@@ -3,7 +3,8 @@
 Heme is an MIT-licensed tensor and neural network library for
 [Blood](https://github.com/anomalyco/blood). Use eager tensors for calculations
 or record a graph once and reuse it for inference, reverse-mode differentiation
-and training. The same graph runs on the CPU or an optional CUDA backend.
+and training. The same graph runs on the CPU or an optional CUDA backend
+[verified on an NVIDIA Tesla T4](#cuda-verification-on-google-colab).
 
 ## Try it
 
@@ -125,5 +126,29 @@ A C++20 compiler and POSIX threads are needed for the host kernel test.
 | `make test-native` | Native interface comparisons and host checks of cuBLAS arguments |
 | `make test-kernels` | CUDA kernel bodies with synchronized C++20 host threads |
 | `make test-cuda` | Native comparisons on a real NVIDIA device, with a nonzero exit if unavailable |
+
+### CUDA verification on Google Colab
+
+On December 28, 2026, Heme passed the [CPU–GPU comparisons](examples/parity.blood)
+on an **NVIDIA Tesla T4** with Blood 0.0.25, CUDA 13.0 (nvcc 13.0.88) and
+NVIDIA driver 580.82.07. All 54 CPU tests also passed.
+
+The CPU and GPU agreed within the test tolerances on graph outputs and
+gradients, including convolution and causal attention. After restoring a
+checkpoint from the GPU, the CPU reproduced the next training loss within
+`0.00001`.
+
+In the [CUDA XOR example](examples/cuda.blood), loss fell from `0.7192862`
+to `0.00045408873` over 200 Adam steps. The model correctly predicted all
+four labels `[0, 1, 1, 0]`.
+
+With the [CUDA toolkit installed](docs/cuda.md#build-and-run-on-linux),
+run these commands to repeat the checks on your GPU.
+
+```sh
+blood test --release
+make -B test-cuda CUDA_ARCH=native
+blood run demo.cuda.main
+```
 
 [MIT license](LICENSE)
