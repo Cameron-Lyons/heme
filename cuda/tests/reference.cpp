@@ -23,13 +23,37 @@ struct Reference {
     }
     int read(const float *src, float *dst, size_t n) { return write(dst, src, n); }
 
+    const float *staged_objective = nullptr;
+
+    template <class Fn>
+    int replay(heme::ReplayKey, Fn &&fn) { return fn(); }
+
+    int execute_forward(const heme::Slot *slots, uint64_t count) {
+        return heme::run_eager(*this, slots, count);
+    }
+
+    int execute_train(const heme::Slot *slots, uint64_t size,
+                      const heme::Update *updates, size_t changes, uint64_t objective) {
+        HE_TRY(heme::run_eager(*this, slots, size));
+        HE_TRY(begin_validation());
+        for (size_t i = 0; i < changes; ++i) {
+            const auto &s = slots[updates[i].source];
+            HE_TRY(check(s.data, s.spec.count));
+        }
+        return stage_validation(slots[objective].data);
+    }
+
     int begin_validation() { finite = true; return HE_OK; }
     int check(const float *data, uint64_t n) {
         for (uint64_t i = 0; i < n; ++i) finite &= std::isfinite(data[i]);
         return HE_OK;
     }
-    int finish_validation(const float *objective, float *loss) {
-        *loss = *objective;
+    int stage_validation(const float *objective) {
+        staged_objective = objective;
+        return HE_OK;
+    }
+    int finish_validation(float *loss) {
+        *loss = *staged_objective;
         return finite ? HE_OK : HE_NONFINITE;
     }
 

@@ -20,6 +20,15 @@ struct Update {
     uint64_t target, source;
 };
 
+struct ReplayKey {
+    uint64_t index;
+    uint8_t phase;
+    bool training;
+    bool operator==(const ReplayKey &o) const {
+        return index == o.index && phase == o.phase && training == o.training;
+    }
+};
+
 // Validate the maximum address reachable by each strided operand. Zero
 // strides (broadcast axes) do not enlarge the required storage.
 inline bool fits(const HemeSpec &s, const uint64_t *strides, uint64_t extent, uint64_t size) {
@@ -81,27 +90,27 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
     return fits(s, s.left, s.count / c, x / a) && fits(s, s.right, s.count / c, y / b);
 }
 
+template <class Runtime>
+inline int run_eager(Runtime &runtime, const Slot *slots, uint64_t count) {
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto &s = slots[i].spec;
+        if (s.op == HE_LEAF) continue;
+        const float *rhs = s.op == HE_MATMUL || (s.op >= HE_ADD && s.op <= HE_DIV)
+                             ? slots[s.b].data : nullptr;
+        HE_TRY(runtime.compute(s, slots[s.a].data, rhs, slots[i].data));
+    }
+    return HE_OK;
+}
+
 // The command order, transfer contract, validation and atomic update protocol
 // are also exercised by the host-only conformance test in ../tests.
 template <class Runtime>
 class Program {
     Runtime runtime{};
     size_t capacity = 0, size = 0, changes = 0;
+    uint8_t phase = 0;
     std::unique_ptr<Slot[]> slots;
     std::unique_ptr<Update[]> updates;
-
-    int run(uint64_t count) {
-        if (count > size || size != capacity) return HE_INVALID;
-        HE_TRY(runtime.activate());
-        for (uint64_t i = 0; i < count; ++i) {
-            const auto &s = slots[i].spec;
-            if (s.op == HE_LEAF) continue;
-            const float *rhs = s.op == HE_MATMUL || (s.op >= HE_ADD && s.op <= HE_DIV)
-                                 ? slots[s.b].data : nullptr;
-            HE_TRY(runtime.compute(s, slots[s.a].data, rhs, slots[i].data));
-        }
-        return HE_OK;
-    }
 
     static int open(int32_t device, size_t capacity, void **out) {
         if (capacity > PTRDIFF_MAX / sizeof(Slot)) return HE_ALLOC;
@@ -142,25 +151,31 @@ class Program {
 
     static int forward(void *ctx, uint64_t count) {
         auto &p = *static_cast<Program *>(ctx);
-        HE_TRY(p.run(count));
+        if (count > p.size || p.size != p.capacity) return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        const ReplayKey key{count, p.phase, false};
+        HE_TRY(p.runtime.replay(key, [&] {
+            return p.runtime.execute_forward(p.slots.get(), count);
+        }));
         return p.runtime.sync();
     }
 
     static int train(void *ctx, uint64_t objective, float *loss) {
         auto &p = *static_cast<Program *>(ctx);
-        if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1) return HE_INVALID;
-        HE_TRY(p.run(p.size));
-        HE_TRY(p.runtime.begin_validation());
-        for (size_t i = 0; i < p.changes; ++i) {
-            const auto &s = p.slots[p.updates[i].source];
-            HE_TRY(p.runtime.check(s.data, s.spec.count));
-        }
-        HE_TRY(p.runtime.finish_validation(p.slots[objective].data, loss));
+        if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1 || p.size != p.capacity)
+            return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        const ReplayKey key{objective, p.phase, true};
+        HE_TRY(p.runtime.replay(key, [&] {
+            return p.runtime.execute_train(p.slots.get(), p.size, p.updates.get(), p.changes, objective);
+        }));
+        HE_TRY(p.runtime.finish_validation(loss));
         if (!std::isfinite(*loss)) return HE_NONFINITE;
         for (size_t i = 0; i < p.changes; ++i) {
             const auto &u = p.updates[i];
             std::swap(p.slots[u.target].data, p.slots[u.source].data);
         }
+        p.phase ^= 1;
         return HE_OK;
     }
 
