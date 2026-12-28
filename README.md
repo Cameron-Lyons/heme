@@ -32,3 +32,25 @@ let b = heme.Tensor.new([3], [0.0, 1.0, 2.0])?
 let probabilities = x.matmul(w)?.add(b)?.softmax(1)?
 assert probabilities.shape().eq([2, 3])
 ```
+
+## Automatic differentiation
+
+Record the derivative once and evaluate it again after each `assign`.
+The reverse pass is a graph of ordinary tensor operations. Shared paths add
+their contributions, and derivative nodes can be differentiated again.
+
+```blood
+let g = heme.Graph.new()
+let x = g.input(heme.Tensor.scalar(3.0))
+let y = g.mul(x, x)?
+let dx = g.backward(y)?.get(x)?
+g.forward()?
+assert g.read(dx)?.item()? == 6.0
+g.assign(x, heme.Tensor.scalar(4.0))?
+g.forward()?
+assert g.read(dx)?.item()? == 8.0
+```
+
+For tensor outputs, `g.vjp(output, seed)?` uses an explicit seed of the same shape.
+`input` and `parameter` leaves participate in differentiation. Constants and
+disconnected values return `NoGradient` on lookup.

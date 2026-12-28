@@ -1,0 +1,181 @@
+namespace heme
+
+/// Derivative expressions keyed by the original graph handles. The result
+/// can itself be differentiated, or evaluated repeatedly with new inputs.
+pub struct Gradients {
+    priv entries: Vec<Option<(Node, Node)>>
+}
+
+pub fn Gradients.get(d: Gradients, x: Node) -> Node fails { Error } {
+    if x.slot < d.entries.len() && d.entries[x.slot] is .Some(pair) {
+        if pair.0 != x { fail .ForeignNode }
+        return pair.1
+    }
+    fail .NoGradient
+}
+
+/// Append the reverse pass for a scalar output. Build once, then call
+/// forward() for each new batch. No numerical gradient state is retained.
+pub fn Graph.backward(mut g: Graph, loss: Node) -> Gradients fails { Error } {
+    if g.shape(loss)?.len() != 0 { fail .NotScalar }
+    if !g.steps[loss.slot].tracked { fail .NoGradient }
+    let seed = g.scalar(1.0)
+    g.vjp(loss, seed)?
+}
+
+/// Compute J(output)^T seed. The seed must have exactly the output shape.
+pub fn Graph.vjp(mut g: Graph, output: Node, seed: Node) -> Gradients fails { Error } {
+    if !g.shape(output)?.eq(g.shape(seed)?) { fail .IncompatibleShapes }
+    if !g.steps[output.slot].tracked { fail .NoGradient }
+    let n = output.slot + 1
+    let d = Gradients { entries: Vec.filled(n, .None) }
+    d.entries[output.slot] = .Some((output, seed))
+    // An expression can have many consumers. Visiting it only after all
+    // of them have contributed handles tied weights and diamonds uniformly.
+    for j in 0..n {
+        let i = n - 1 - j
+        let .Some(pair) = d.entries[i] else { continue }
+        let op = g.steps[i].op
+        propagate(mut g, mut d, pair.0, pair.1, op)?
+    }
+    move d
+}
+
+// The transpose of broadcast sums the axes that were expanded, then
+// removes leading dimensions that did not exist in the source.
+priv fn sum_to(mut g: Graph, value: Node, target: Node) -> Node fails { Error } {
+    let shape = g.shape(value)?.to_vec()
+    let dims = g.shape(target)?.to_vec()
+    if shape == dims { return value }
+    let extra = shape.len() - dims.len()
+    let out = value
+    for i in 0..shape.len() {
+        if shape[i] > 1 && (i < extra || dims[i - extra] == 1) {
+            out = g.sum_axis(out, i)?
+        }
+    }
+    if extra == 0 { out } else { g.reshape(out, dims)? }
+}
+
+priv fn accumulate(mut g: Graph, mut d: Gradients, x: Node, delta: Node) fails { Error } {
+    if !g.steps[x.slot].tracked { return }
+    let contribution = sum_to(mut g, delta, x)?
+    let total = if d.entries[x.slot] is .Some(pair) {
+        g.add(pair.1, contribution)?
+    } else { contribution }
+    d.entries[x.slot] = .Some((x, total))
+}
+
+priv fn unary_vjp(mut g: Graph, x: Node, y: Node, dy: Node, op: Unary) -> Node fails { Error } {
+    match op {
+        .Neg => g.neg(dy)?
+        .Square => {
+            let twice = g.add(x, x)?
+            g.mul(dy, twice)?
+        }
+        .Sqrt => {
+            let twice = g.add(y, y)?
+            g.div(dy, twice)?
+        }
+        .Exp => g.mul(dy, y)?
+        .Log => g.div(dy, x)?
+        .Tanh => {
+            let one = g.scalar(1.0)
+            let yy = g.square(y)?
+            let slope = g.sub(one, yy)?
+            g.mul(dy, slope)?
+        }
+        .Sigmoid => {
+            let one = g.scalar(1.0)
+            let complement = g.sub(one, y)?
+            let slope = g.mul(y, complement)?
+            g.mul(dy, slope)?
+        }
+        .Relu => {
+            let mask = g.unary(x, .Positive)?
+            g.mul(dy, mask)?
+        }
+        .Positive => {
+            let zero = g.scalar(0.0)
+            let shape = g.shape(x)?.to_vec()
+            g.broadcast_to(zero, shape)?
+        }
+    }
+}
+
+priv fn binary_vjp(mut g: Graph, mut d: Gradients, a: Node, b: Node, y: Node, dy: Node, op: Binary) fails { Error } {
+    if g.steps[a.slot].tracked {
+        let da = match op {
+            .Add | .Sub => dy
+            .Mul => g.mul(dy, b)?
+            .Div => g.div(dy, b)?
+        }
+        accumulate(mut g, mut d, a, da)?
+    }
+    if g.steps[b.slot].tracked {
+        let db = match op {
+            .Add => dy
+            .Sub => g.neg(dy)?
+            .Mul => g.mul(dy, a)?
+            .Div => {
+                let ratio = g.div(y, b)?
+                let product = g.mul(dy, ratio)?
+                g.neg(product)?
+            }
+        }
+        accumulate(mut g, mut d, b, db)?
+    }
+}
+
+priv fn propagate(mut g: Graph, mut d: Gradients, y: Node, dy: Node, op: Op) fails { Error } {
+    match op {
+        .Leaf(_) => {}
+        .Unary(x, kind) => {
+            let dx = unary_vjp(mut g, x, y, dy, kind)?
+            accumulate(mut g, mut d, x, dx)?
+        }
+        .Binary(a, b, kind) => binary_vjp(mut g, mut d, a, b, y, dy, kind)?
+        .Matmul(a, b) => {
+            if g.steps[a.slot].tracked {
+                let bt = g.transpose(b)?
+                let da = g.matmul(dy, bt)?
+                accumulate(mut g, mut d, a, da)?
+            }
+            if g.steps[b.slot].tracked {
+                let at = g.transpose(a)?
+                let db = g.matmul(at, dy)?
+                accumulate(mut g, mut d, b, db)?
+            }
+        }
+        .Broadcast(x) => accumulate(mut g, mut d, x, dy)?
+        .Reshape(x) => {
+            let dims = g.shape(x)?.to_vec()
+            let dx = g.reshape(dy, dims)?
+            accumulate(mut g, mut d, x, dx)?
+        }
+        .Permute(x) => {
+            let axes = g.steps[y.slot].axes.view_of()
+            let inverse = Vec.filled<u64>(axes.len(), 0)
+            for i in 0..axes.len() { inverse[axes[i]] = i }
+            let dx = g.permute(dy, inverse)?
+            accumulate(mut g, mut d, x, dx)?
+        }
+        .Reduce(x, kind, axis) => {
+            let dims = g.shape(x)?.to_vec()
+            let scaled = if kind is .Mean {
+                let k = if axis is .Some(i) { dims[i] } else { elements(dims)? }
+                let scale = g.scalar(1.0 / k.to_f32())
+                g.mul(dy, scale)?
+            } else { dy }
+            let dx = g.broadcast_to(scaled, dims)?
+            accumulate(mut g, mut d, x, dx)?
+        }
+        .LogSoftmax(x, axis) => {
+            let total = g.sum_axis(dy, axis)?
+            let p = g.exp(y)?
+            let weighted = g.mul(p, total)?
+            let dx = g.sub(dy, weighted)?
+            accumulate(mut g, mut d, x, dx)?
+        }
+    }
+}
