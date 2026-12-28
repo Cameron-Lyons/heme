@@ -48,3 +48,19 @@ build/kernel-test: cuda/tests/kernels.cpp $(NATIVE)/kernels.cuh $(HEADERS) | bui
 
 test-kernels: build/kernel-test
 	./build/kernel-test
+
+.PHONY: verify
+verify: build
+	blood pkg fetch
+	blood check
+	blood lint
+	blood test --release
+	blood test heme/property_tests.blood --release --seeds 1024
+	blood build demo.xor.main -o build/xor
+	blood build demo.stripes.main -o build/stripes
+	blood build demo.checkpoint.main -o build/checkpoint
+	blood build demo.cuda.main -o build/cuda-demo
+	./build/xor
+	./build/stripes
+	./build/checkpoint
+	$(MAKE) test-native test-kernels

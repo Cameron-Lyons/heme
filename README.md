@@ -1,116 +1,125 @@
 # Heme
 
-A tensor and neural network library for [Blood](https://github.com/anomalyco/blood).
+Heme is an MIT-licensed tensor and neural network library for
+[Blood](https://github.com/anomalyco/blood). Use eager tensors for calculations
+or record a graph once and reuse it for inference, reverse-mode differentiation
+and training. The same graph runs on the CPU or an optional CUDA backend.
 
-Heme stores dense `f32` tensors in row-major order. Scalars use shape `[]`.
-Constructors check dimensions, element counts and overflow before allocation.
+## Try it
 
-```blood
-let x = heme.Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?
-assert x.at([1, 0])? == 3.0
-let row = x.reshape([1, 4])?
-assert row.shape().eq([1, 4])
+Install Blood **0.0.25** and Clang 16 or later. The CPU implementation uses
+Blood's pure BLAS provider and has no GPU or Python requirement.
+
+```sh
+git clone https://github.com/Cameron-Lyons/heme.git
+cd heme
+blood pkg fetch
+blood test
+blood run
 ```
 
-## Development
+The [XOR example](examples/xor.blood) trains a two-layer classifier from a
+fixed seed. A CPU run gives the following output.
 
-Install Blood 0.0.25 and Clang 16 or newer. From a checkout, run
-`blood pkg fetch` and `blood test`. The CPU library uses Blood's BLAS package.
-
-[MIT license](LICENSE)
-
-## Tensor operations
-
-Elementwise arithmetic broadcasts trailing dimensions. `matmul` multiplies
-the final two dimensions and broadcasts any leading batch axes. Axis reductions
-keep singleton dimensions. Global `sum()` and `mean()` return scalar tensors.
-
-```blood
-let x = heme.Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?
-let w = heme.Tensor.ones([2, 3])?
-let b = heme.Tensor.new([3], [0.0, 1.0, 2.0])?
-let probabilities = x.matmul(w)?.add(b)?.softmax(1)?
-assert probabilities.shape().eq([2, 3])
+```text
+step 0    loss 0.71928614
+step 50    loss 0.0045820987
+step 100    loss 0.0010848565
+step 150    loss 0.0006637146
+step 200  loss 0.000454086
+predicted [0, 1, 1, 0]
 ```
 
-## Automatic differentiation
+| Example | Run from this checkout |
+| --- | --- |
+| [Train XOR with Adam](examples/xor.blood) | `blood run` |
+| [Learn stripe orientation from noisy mini-batches](examples/stripes.blood) | `blood run demo.stripes.main` |
+| [Save and resume a SafeTensors checkpoint](examples/checkpoint.blood) | `blood run demo.checkpoint.main` |
+| [Train XOR on an NVIDIA GPU](examples/cuda.blood) | `make cuda && blood run demo.cuda.main` |
 
-Record the derivative once and evaluate it again after each `assign`.
-The reverse pass is a graph of ordinary tensor operations. Shared paths add
-their contributions, and derivative nodes can be differentiated again.
+## Add Heme to a project
+
+In a Blood project, add the CPU library from its workspace directory.
+
+```sh
+blood pkg add github:Cameron-Lyons/heme@v0.1.0 --path heme
+```
+
+This complete program differentiates the sum of squares. Replacing the input
+and running the graph again evaluates the same derivative at a new point.
+
+```blood
+namespace example
+
+pub fn main() fails { heme.Error } {
+    let g = heme.Graph.new()
+    let x = g.input(heme.Tensor.new([3], [1.0, -2.0, 3.0])?)
+    let squares = g.square(x)?
+    let loss = g.sum(squares)?
+    let dx = g.backward(loss)?.get(x)?
+
+    g.forward()?
+    assert g.read(loss)?.item()? == 14.0
+    assert g.read(dx)?.data().eq([2.0, -4.0, 6.0])
+
+    g.assign(x, heme.Tensor.ones([3])?)?
+    g.forward()?
+    assert g.read(dx)?.data().eq([2.0, 2.0, 2.0])
+}
+```
+
+## Train a model
 
 ```blood
 let g = heme.Graph.new()
-let x = g.input(heme.Tensor.scalar(3.0))
-let y = g.mul(x, x)?
-let dx = g.backward(y)?.get(x)?
-g.forward()?
-assert g.read(dx)?.item()? == 6.0
-g.assign(x, heme.Tensor.scalar(4.0))?
-g.forward()?
-assert g.read(dx)?.item()? == 8.0
-```
-
-For tensor outputs, `g.vjp(output, seed)?` uses an explicit seed of the same shape.
-`input` and `parameter` leaves participate in differentiation. Constants and
-disconnected values return `NoGradient` on lookup.
-
-## Train a classifier
-
-Run `blood run` for the complete [XOR example](examples/xor.blood).
-It uses two linear layers, a tanh activation, log-softmax cross entropy and Adam.
-The four correct class predictions are `[0, 1, 1, 0]`.
-
-```blood
-let loss = g.cross_entropy(logits, labels)?
+let x = g.data(heme.Tensor.new([4, 2], [
+    0.0, 0.0,  0.0, 1.0,  1.0, 0.0,  1.0, 1.0,
+])?)
+let y = g.data(heme.Tensor.one_hot([0, 1, 1, 0], 2)?)
+let rng = std.rand.seeded(7)
+let hidden = heme.Linear.new(mut g, 2, 8, mut rng)?
+let output = heme.Linear.new(mut g, 8, 2, mut rng)?
+let model = heme.Sequential { layers: [.Linear(hidden), .Tanh, .Linear(output)] }
+let logits = model.forward(mut g, x)?
+let loss = g.cross_entropy(logits, y)?
 g.minimize(loss, .Adam { lr: 0.05 })?
+
 for _ in 0..200 { let _ = g.train_step()? }
-g.forward()?
-let predictions = g.read(logits)?.argmax()?
+g.forward_to(logits)?
+assert g.read(logits)?.argmax()? == [0, 1, 1, 0]
 ```
 
-`minimize` appends derivatives and update expressions once. Each `train_step`
-returns the pre-update loss, checks every proposed parameter and optimizer
-state for finiteness and commits them together. Use `forward` to inspect
-predictions at the new weights.
+Call `minimize` once. Each step evaluates the recorded gradient and optimizer
+operations, checks the proposed updates for finite values and returns the
+pre-update loss. `forward_to` stops at the requested output so inference can
+skip the training operations.
 
-## CUDA
+## What is included
 
-On Linux, install a CUDA toolkit with cuBLAS and a compatible NVIDIA driver.
-Alternatively, `make cuda-toolkit` installs NVIDIA's compiler and libraries in
-the user cache using `uv`. It does not install a GPU driver.
+| Area | Operations |
+| --- | --- |
+| [Tensors](docs/guide.md#tensors) | Dense row-major `f32`, scalars, broadcasting, reshape, permutations, dot products, batched matrix multiplication, reductions and stable softmax |
+| [Differentiation](docs/guide.md#differentiation) | Reverse mode, explicit vector–Jacobian products, higher derivatives, gradient accumulation on shared paths and detachment |
+| [Networks](docs/guide.md#layers-and-losses) | Linear layers, NHWC convolutions, average pooling, layer normalization, full and causal multi-head attention, activations and losses |
+| [Training](docs/guide.md#training) | Seeded initialization, SGD with momentum, Adam, decoupled weight decay and SafeTensors checkpoints |
+| [CUDA](docs/cuda.md) | Device-resident sessions, cuBLAS matrix products and custom kernels for the other graph operations |
 
-```sh
-make cuda                         # override CUDA_ARCH=sm_89 for a specific GPU
-blood run demo.cuda.main
-```
+The graph has fixed shapes and keeps one result buffer per node. Tensor axes
+must have positive lengths. CUDA supports up to 16 axes. See the
+[guide](docs/guide.md) for conventions and the [CUDA guide](docs/cuda.md)
+for installation, testing and hardware requirements.
 
-The [CUDA example](examples/cuda.blood) opens the same graph on device 0.
-A session uploads leaves once, stores intermediates and optimizer state in
-device memory, and uses cuBLAS SGEMM plus custom kernels. Readback is explicit.
-The loader accepts a trusted shared library path. Missing libraries and devices
-are errors. Tensor rank on CUDA is limited to 16.
+## Verification
 
-`make test-native` compares the Blood implementation with a test-only host
-implementation of the native interface. `make test-cuda` runs the same suite
-against CUDA and requires a working NVIDIA device. Neither command substitutes
-one backend for another.
+Run `make verify` for the CPU examples and host-side native checks.
+A C++20 compiler and POSIX threads are needed for the host kernel test.
 
-## Save and continue
+| Command | Coverage |
+| --- | --- |
+| `blood test --release` | Tensor math, finite differences, model training, checkpoint validation and allocation budgets |
+| `blood test heme/property_tests.blood --release --seeds 1024` | Randomized product and sliding-window identities |
+| `make test-native` | Blood compared with the test-only host implementation of the native interface |
+| `make test-kernels` | CUDA kernel bodies with synchronized C++20 host threads |
+| `make test-cuda` | Native comparisons on a real NVIDIA device, with a nonzero exit if unavailable |
 
-`blood run demo.checkpoint.main` saves a SafeTensors file in
-`build/xor.safetensors`, resumes a fresh graph, and checks the next Adam
-step. Use `graph.checkpoint()?` for full training state or `graph.weights()?`
-for parameters alone. `graph.restore(bytes)?` validates shapes, optimizer
-settings and a payload checksum before changing any values. Rebuild the same
-model in the same parameter order. Use an unconfigured graph to load weights
-alone. For CUDA, call `session.download(mut graph)?` before saving.
-
-[The stripe classifier](examples/stripes.blood) trains a small convolutional
-network on fresh noisy image batches. Run `blood run demo.stripes.main` to
-train and evaluate on a separately seeded batch. No downloads are required.
-
-`make test-kernels` uses a C++20 host block to exercise the actual elementwise,
-reduction, log-softmax and finiteness kernel bodies. This checks work partitioning
-and synchronization logic on the CPU. Real hardware is still needed to test the
-CUDA runtime, driver and cuBLAS.
+[MIT license](LICENSE)
