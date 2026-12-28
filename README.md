@@ -95,3 +95,13 @@ are errors. Tensor rank on CUDA is limited to 16.
 implementation of the native interface. `make test-cuda` runs the same suite
 against CUDA and requires a working NVIDIA device. Neither command substitutes
 one backend for another.
+
+## Save and continue
+
+`blood run demo.checkpoint.main` saves a SafeTensors file in
+`build/xor.safetensors`, resumes a fresh graph, and checks the next Adam
+step. Use `graph.checkpoint()?` for full training state or `graph.weights()?`
+for parameters alone. `graph.restore(bytes)?` validates shapes, optimizer
+settings and a payload checksum before changing any values. Rebuild the same
+model in the same parameter order. Use an unconfigured graph to load weights
+alone. For CUDA, call `session.download(mut graph)?` before saving.
