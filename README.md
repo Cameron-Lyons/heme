@@ -90,3 +90,8 @@ A session uploads leaves once, stores intermediates and optimizer state in
 device memory, and uses cuBLAS SGEMM plus custom kernels. Readback is explicit.
 The loader accepts a trusted shared library path. Missing libraries and devices
 are errors. Tensor rank on CUDA is limited to 16.
+
+`make test-native` compares the Blood implementation with a test-only host
+implementation of the native interface. `make test-cuda` runs the same suite
+against CUDA and requires a working NVIDIA device. Neither command substitutes
+one backend for another.

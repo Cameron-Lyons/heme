@@ -31,3 +31,13 @@ build/libheme_cuda.so: $(NATIVE)/backend.cu $(NATIVE)/kernels.cuh $(HEADERS) | b
 		{ echo 'Install a CUDA toolkit or run make cuda-toolkit first.'; exit 1; }
 	"$(NVCC)" -std=c++17 -O3 -arch=$(CUDA_ARCH) -shared -Xcompiler=-fPIC \
 		$(CUDA_FLAGS) $< $(CUBLAS) -o $@
+
+.PHONY: test-native test-cuda
+build/libheme_reference.so: cuda/tests/reference.cpp $(HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC $< -o $@
+
+test-native: build/libheme_reference.so
+	blood run demo.parity.main -- ./build/libheme_reference.so
+
+test-cuda: cuda
+	blood run demo.parity.main -- ./build/libheme_cuda.so
