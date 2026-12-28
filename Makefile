@@ -13,9 +13,12 @@ else
 CUBLAS ?= -lcublas
 endif
 
-.PHONY: test cuda cuda-toolkit
+.PHONY: test bench cuda cuda-toolkit
 test:
 	blood test
+
+bench:
+	blood bench --samples 15 --warmup-ms 75 --min-ms 10
 
 cuda: build/libheme_cuda.so
 
