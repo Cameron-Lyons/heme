@@ -153,6 +153,13 @@ thread. All session methods complete their host transfers before returning.
   two-stage reduction, strided reduction, register-cached log-softmax and
   finiteness kernel bodies with synchronized C++20 host threads across 32,
   64, 128 and 256 lanes.
+- `make test-sanitizers` compiles and runs the C11 bridge, host reference
+  backend, cuBLAS layout test and C++20 kernel tests under GCC and Clang
+  ASan, UBSan and TSan alongside Blood's VM, guard and sanitizer lanes.
+- `make check-cuda` compiles `cuda/native/backend.cu` for `sm_75`, `sm_80`,
+  `sm_89`, `sm_90` and `sm_120` with `-Werror` and verifies `heme_backend_v1`
+  is exported with zero stack frames and zero register spills across every
+  kernel.
 - `make test-cuda` runs the same [comparison program](../examples/parity.blood)
   as the native test with the CUDA library. Only this test covers GPU execution,
   the driver, cuBLAS and CUDA memory transfers. It fails if no device is usable.

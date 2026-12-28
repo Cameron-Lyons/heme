@@ -140,15 +140,20 @@ docs/                     API guide, CUDA architecture/setup and CPU benchmark m
 
 ## Verification
 
-Run `make verify` for the CPU examples and host-side native checks.
-A C++20 compiler and POSIX threads are needed for the host kernel test.
+Run `make verify` for strict lint checks, release tests, CPU examples, and
+host-side native checks. A C++20 compiler and POSIX threads are needed for the
+host kernel test.
 
 | Command | Coverage |
 | --- | --- |
-| `blood test --release` | Tensor math, finite differences, model training, checkpoint validation and allocation budgets |
-| `blood test heme/property_tests.blood --release --seeds 1024` | Randomized products, broadcasts, permutations and sliding windows |
+| `make check-lint` | Zero Blood lint errors, warnings, and advice findings under [`blood-lint.json`](blood-lint.json) (`"lexicon": true`) |
+| `blood test --release` | Tensor math, finite differences, model training, checkpoint validation, and allocation budgets |
+| `blood test heme/property_tests.blood --release --seeds 1024` | Randomized products, broadcasts, permutations, and sliding windows |
+| `make check-budgets` | Zero heap allocations and zero buffer copies across all nine CPU benchmarks |
 | `make test-native` | Native interface comparisons and host checks of cuBLAS arguments |
 | `make test-kernels` | CUDA kernel bodies with synchronized C++20 host threads |
+| `make test-sanitizers` | Blood VM, guard, ASan, UBSan, TSan, and native C/C++ sanitizer lanes |
+| `make check-cuda` | Multi-architecture (`sm_75`–`sm_120`) `-Werror` and zero-spill `ptxas` checks |
 | `make test-cuda` | Native comparisons on a real NVIDIA device, with a nonzero exit if unavailable |
 
 ### CUDA verification and benchmarks
