@@ -14,12 +14,12 @@ namespace heme {
 HE_INLINE uint64_t offset(const HemeSpec &s, uint64_t i, const uint64_t *stride) {
     if (s.rank == 0) return i;
     uint64_t pos = 0;
-    for (uint64_t d = s.rank; d > 0; --d) {
+    for (uint64_t d = s.rank; d > 1; --d) {
         const uint64_t width = s.dims[d - 1];
         pos += (i % width) * stride[d - 1];
         i /= width;
     }
-    return pos;
+    return pos + i * stride[0];
 }
 
 // NHWC input and [batch, rows, cols, kh, kw, channels] patches.
