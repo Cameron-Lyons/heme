@@ -5,13 +5,33 @@ A session uploads the leaves and replays the same operations for each batch.
 Reshaping and detaching share the source buffer without a device allocation
 or copy. They retain their own shapes and stay read-only.
 
-Matrix products use cuBLAS SGEMM. Pairs of contiguous batches use one
-strided call. With shared right-hand weights, Heme stacks the rows into
-a single matrix product. Mixed broadcasts use individual products.
-CUDA kernels handle broadcasting, activations, permutations, reductions,
-log-softmax and sliding windows. Heme combines contiguous axes before
-launching the kernels. The derivative and optimizer operations come from
-the same Blood graph as the CPU path.
+Matrix products use cuBLAS SGEMM with strict FP32 math (`CUBLAS_PEDANTIC_MATH`).
+Pairs of contiguous batches use one strided call. With shared right-hand
+weights, Heme stacks the rows into a single matrix product. Mixed broadcasts
+use individual products.
+
+Custom CUDA kernels handle elementwise operations, broadcasts, permutations,
+reductions, log-softmax and sliding windows:
+
+- **CUDA Graph replay**: after warming each forward prefix or two-phase
+  training step once, Heme captures the stream (including cuBLAS calls,
+  finiteness checks and pinned D2H validation copies) and replays it with a
+  single `cudaGraphLaunch`, falling back eagerly if capture is unsupported.
+- **Zero-spill kernel fusion**: softmax (`log_softmax` + `exp`), Adam / AdamW
+  and SGD parameter updates (with inline finiteness checks and dead-intermediate
+  elimination during training), LayerNorm affine tails, 2D broadcast + unary
+  chains and attention scale + mask adds fuse into dedicated register-resident
+  kernels.
+- **Reductions and memory layout**: contiguous reductions use `float4` loads,
+  warp-shuffle block combines (`64 B` shared memory), adaptive block sizes
+  (`32`, `128` or `256` threads) and two-stage parallel reductions for wide
+  scalar sums/means; strided reductions (`inner >= 16`) use coalesced 1D/2D
+  column kernels; batched 2D transposes use `32×32` shared-memory tiles; and
+  flat/2D broadcast operations use `float4` vectorization with 32-bit index
+  division for strided and window fallbacks.
+
+The derivative and optimizer operations come from the same Blood graph as the
+CPU path.
 
 ## Build and run on Linux
 
@@ -112,9 +132,11 @@ thread. All session methods complete their host transfers before returning.
   shape and stride translation, training, rejected updates, transfers and
   reshape aliases across updates against Blood. A column-major host
   substitute also checks cuBLAS arguments, dispatch counts and errors.
-- `make test-kernels` runs the elementwise, reduction, log-softmax and finiteness
-  kernel bodies in a synchronized block of 256 C++20 host threads. It covers
-  short and long rows and non-contiguous axes.
+- `make test-kernels` runs the elementwise, vectorized flat/broadcast,
+  tiled transpose, fused optimizer/LayerNorm/attention, warp/block reduction,
+  two-stage reduction, strided reduction, register-cached log-softmax and
+  finiteness kernel bodies with synchronized C++20 host threads across 32,
+  64, 128 and 256 lanes.
 - `make test-cuda` runs the same [comparison program](../examples/parity.blood)
   as the native test with the CUDA library. Only this test covers GPU execution,
   the driver, cuBLAS and CUDA memory transfers. It fails if no device is usable.

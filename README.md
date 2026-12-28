@@ -4,7 +4,7 @@ Heme is an MIT-licensed tensor and neural network library for
 [Blood](https://github.com/anomalyco/blood). Use eager tensors for calculations
 or record a graph once and reuse it for inference, reverse-mode differentiation
 and training. The same graph runs on the CPU or an optional CUDA backend
-[verified on an NVIDIA Tesla T4](#cuda-verification-on-google-colab).
+[verified on Tesla T4, L4 and A100 GPUs](#cuda-verification-and-benchmarks).
 
 ## Try it
 
@@ -127,20 +127,47 @@ A C++20 compiler and POSIX threads are needed for the host kernel test.
 | `make test-kernels` | CUDA kernel bodies with synchronized C++20 host threads |
 | `make test-cuda` | Native comparisons on a real NVIDIA device, with a nonzero exit if unavailable |
 
-### CUDA verification on Google Colab
+### CUDA verification and benchmarks
 
-On December 28, 2026, Heme passed the [CPU–GPU comparisons](examples/parity.blood)
-on an **NVIDIA Tesla T4** with Blood 0.0.25, CUDA 13.0 (nvcc 13.0.88) and
-NVIDIA driver 580.82.07. All 54 CPU tests also passed.
+On December 28, 2026, Heme passed all 54 CPU tests, the
+[CPU–GPU comparisons](examples/parity.blood), 258 double-precision reduction and
+log-softmax shape checks, transpose/broadcast/graph-capture semantics checks and
+the [CUDA XOR example](examples/cuda.blood) (`loss 0.7192862 → 0.00045408073`,
+`predicted [0, 1, 1, 0]`) on three NVIDIA GPU architectures in Google Colab with
+Blood 0.0.25, CUDA 13.0 (`nvcc 13.0.88`) and NVIDIA driver `580.82.07`:
 
-The CPU and GPU agreed within the test tolerances on graph outputs and
-gradients, including convolution and causal attention. After restoring a
-checkpoint from the GPU, the CPU reproduced the next training loss within
-`0.00001`.
+- **NVIDIA Tesla T4** (`sm_75`, 15 GB)
+- **NVIDIA L4** (`sm_89`, 23 GB)
+- **NVIDIA A100-SXM4-40GB** (`sm_80`, 40 GB)
 
-In the [CUDA XOR example](examples/cuda.blood), loss fell from `0.7192862`
-to `0.00045408873` over 200 Adam steps. The model correctly predicted all
-four labels `[0, 1, 1, 0]`.
+The CUDA backend also compiles cleanly for Hopper (`sm_90`) and Blackwell
+(`sm_120`) with zero register spills across all kernels.
+
+Paired 10-round alternating benchmarks (31 warmed samples per round, 27,900
+verified timings total) comparing the optimized CUDA backend (CUDA Graph replay,
+zero-spill kernel fusion, warp-shuffle/two-stage/coalesced reductions, tiled 2D
+transposes and `float4` vectorized ops) against the initial CUDA implementation:
+
+| Workload | Tesla T4 (µs) | NVIDIA L4 (µs) | NVIDIA A100 (µs) |
+| --- | ---: | ---: | ---: |
+| `matmul_128` | 16.33 → 10.37 (1.57×) | 18.07 → 11.93 (1.51×) | 19.58 → 13.31 (1.47×) |
+| `matmul_1024` | 343.54 → 335.56 (1.02×) | 154.90 → 151.85 (1.02×) | 141.62 → 137.01 (1.03×) |
+| `matmul_2048` | 3,640.13 → 3,625.66 (1.00×) | 928.18 → 935.24 (0.99×) | 989.44 → 981.24 (1.01×) |
+| `batched_32x128` | 57.52 → 48.77 (1.18×) | 31.68 → 27.88 (1.14×) | 41.96 → 36.47 (1.15×) |
+| `shared_32x128` | 49.86 → 41.79 (1.19×) | 32.15 → 24.86 (1.29×) | 30.42 → 23.94 (1.27×) |
+| `bias_4096x1024` | 167.25 → 148.31 (1.13×) | 87.07 → 22.07 (3.95×) | 66.25 → 31.01 (2.14×) |
+| `transpose_8x512x512` | 121.82 → 78.23 (1.56×) | 58.96 → 14.87 (3.97×) | 36.59 → 14.82 (2.47×) |
+| `mean_4096x1024` | 193.39 → 131.63 (1.47×) | 104.63 → 72.93 (1.43×) | 24.18 → 14.76 (1.64×) |
+| `softmax_4096x64` | 483.61 → 16.36 (29.6×) | 263.54 → 10.84 (24.3×) | 38.08 → 12.90 (2.95×) |
+| `softmax_4096x1024` | 697.75 → 237.65 (2.94×) | 336.80 → 67.76 (4.97×) | 88.37 → 49.74 (1.78×) |
+| `layernorm_1024x1024` | 319.80 → 205.79 (1.55×) | 153.79 → 63.37 (2.43×) | 110.20 → 33.93 (3.25×) |
+| `conv3x3_backward` | 1,234.52 → 233.69 (5.28×) | 709.20 → 89.65 (7.91×) | 447.81 → 83.19 (5.38×) |
+| `attention_4x128x256` | 734.66 → 252.22 (2.91×) | 397.40 → 103.08 (3.86×) | 199.16 → 125.08 (1.59×) |
+| `adam_batch32` | 425.17 → 147.73 (2.88×) | 330.11 → 84.89 (3.89×) | 412.94 → 100.48 (4.11×) |
+| `adam_batch512` | 665.40 → 330.32 (2.01×) | 431.38 → 166.83 (2.59×) | 558.21 → 174.23 (3.20×) |
+
+At batch 512, Adam training throughput rose to **1.55M examples/s** on Tesla T4,
+**3.07M examples/s** on NVIDIA L4, and **2.94M examples/s** on NVIDIA A100.
 
 With the [CUDA toolkit installed](docs/cuda.md#build-and-run-on-linux),
 run these commands to repeat the checks on your GPU.
