@@ -41,3 +41,10 @@ test-native: build/libheme_reference.so
 
 test-cuda: cuda
 	blood run demo.parity.main -- ./build/libheme_cuda.so
+
+.PHONY: test-kernels
+build/kernel-test: cuda/tests/kernels.cpp $(NATIVE)/kernels.cuh $(HEADERS) | build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread $< -o $@
+
+test-kernels: build/kernel-test
+	./build/kernel-test

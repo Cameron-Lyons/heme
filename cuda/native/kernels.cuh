@@ -1,7 +1,9 @@
 #pragma once
 
+#ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#endif
 #include "math.hpp"
 
 namespace heme {

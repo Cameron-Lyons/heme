@@ -109,3 +109,8 @@ alone. For CUDA, call `session.download(mut graph)?` before saving.
 [The stripe classifier](examples/stripes.blood) trains a small convolutional
 network on fresh noisy image batches. Run `blood run demo.stripes.main` to
 train and evaluate on a separately seeded batch. No downloads are required.
+
+`make test-kernels` uses a C++20 host block to exercise the actual elementwise,
+reduction, log-softmax and finiteness kernel bodies. This checks work partitioning
+and synchronization logic on the CPU. Real hardware is still needed to test the
+CUDA runtime, driver and cuBLAS.
