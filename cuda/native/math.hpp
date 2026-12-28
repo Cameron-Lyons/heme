@@ -22,7 +22,46 @@ HE_INLINE uint64_t offset(const HemeSpec &s, uint64_t i, const uint64_t *stride)
     return pos;
 }
 
+// NHWC input and [batch, rows, cols, kh, kw, channels] patches.
+// Each fold thread owns one pixel, so overlapping windows need no atomics.
+HE_INLINE float window_value(const HemeSpec &s, uint64_t i, const float *src) {
+    const uint64_t h = s.dims[1], w = s.dims[2], channels = s.dims[3];
+    const uint64_t kh = s.left[0], kw = s.left[1], stride = s.left[2], pad = s.left[3];
+    const uint64_t c = i % channels;
+    i /= channels;
+    if (s.op == HE_UNFOLD) {
+        const uint64_t dx = i % kw;
+        i /= kw;
+        const uint64_t dy = i % kh;
+        i /= kh;
+        const uint64_t x = (i % s.cols) * stride + dx;
+        i /= s.cols;
+        const uint64_t y = (i % s.rows) * stride + dy;
+        if (x < pad || y < pad || x - pad >= w || y - pad >= h) return 0;
+        const uint64_t row = (i / s.rows) * h + (y - pad);
+        return src[(row * w + (x - pad)) * channels + c];
+    }
+    const uint64_t x = i % w + pad;
+    const uint64_t y = (i / w) % h + pad;
+    const uint64_t batch = i / (w * h);
+    float sum = 0;
+    for (uint64_t dy = kh; dy-- > 0;) {
+        if (dy > y || (y - dy) % stride) continue;
+        const uint64_t r = (y - dy) / stride;
+        if (r >= s.rows) continue;
+        for (uint64_t dx = kw; dx-- > 0;) {
+            if (dx > x || (x - dx) % stride) continue;
+            const uint64_t col = (x - dx) / stride;
+            if (col >= s.cols) continue;
+            const uint64_t patch = (batch * s.rows + r) * s.cols + col;
+            sum += src[((patch * kh + dy) * kw + dx) * channels + c];
+        }
+    }
+    return sum;
+}
+
 HE_INLINE float pointwise(const HemeSpec &s, uint64_t i, const float *a, const float *b) {
+    if (s.op == HE_UNFOLD || s.op == HE_FOLD) return window_value(s, i, a);
     const float x = a[offset(s, i, s.left)];
     switch (s.op) {
     case HE_COPY:

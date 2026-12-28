@@ -36,11 +36,33 @@ inline bool fits(const HemeSpec &s, const uint64_t *strides, uint64_t extent, ui
     return extent == 1;
 }
 
+inline bool valid_window(const HemeSpec &s, uint64_t x) {
+    if (s.rank != 4 || !s.left[2] || !s.left[0] || !s.left[1]) return false;
+    const uint64_t stride = s.left[2], pad = s.left[3];
+    uint64_t image = s.op == HE_UNFOLD ? x : s.count;
+    uint64_t patches = s.op == HE_UNFOLD ? s.count : x;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!s.dims[i] || image % s.dims[i]) return false;
+        image /= s.dims[i];
+    }
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        const uint64_t d = s.dims[axis + 1], kernel = s.left[axis];
+        if (pad > (UINT64_MAX - d) / 2 || d + pad * 2 < kernel) return false;
+        if ((d + pad * 2 - kernel) / stride + 1 != (axis ? s.cols : s.rows)) return false;
+    }
+    for (uint64_t d : {s.dims[0], s.rows, s.cols, s.left[0], s.left[1], s.dims[3]}) {
+        if (!d || patches % d) return false;
+        patches /= d;
+    }
+    return image == 1 && patches == 1;
+}
+
 inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial) {
     if (!s.count || s.count > SIZE_MAX / sizeof(float) || s.rank > HEME_RANK) return false;
     if (s.op == HE_LEAF) return initial == s.count;
     if (initial || s.a >= i) return false;
     const uint64_t x = slots[s.a].spec.count;
+    if (s.op == HE_UNFOLD || s.op == HE_FOLD) return valid_window(s, x);
     if (s.op == HE_GATHER) return fits(s, s.left, s.count, x);
     if (s.op == HE_COPY || (s.op >= HE_NEG && s.op <= HE_POSITIVE))
         return !s.rank && x == s.count;
