@@ -10,7 +10,7 @@ pre-alpha. To start a separate program, run the following commands.
 blood new example
 cd example
 blood toolchain use 0.0.25
-blood pkg add github:Cameron-Lyons/heme@v0.1.0 --path heme
+blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path heme
 ```
 
 Replace `main.blood` with the [differentiation example](../README.md#add-heme-to-a-project)
@@ -98,8 +98,10 @@ reverse pass can return `NoGradient`.
 `g.read(node)?` borrows the current tensor. Use `.to_owned()` for an independent
 copy. Replacing a leaf invalidates computed values. `forward_to(node)?`
 evaluates the graph prefix through that node and leaves later results unreadable.
-The CPU caches result buffers and strides. Memory scales with the number and
-sizes of recorded tensors.
+The CPU computes strides when recording the graph and allocates each result
+on first evaluation. Later calls reuse those buffers. Memory scales with the
+number and sizes of evaluated tensors. See [performance](performance.md)
+for provider selection and measurement.
 
 ## Layers and losses
 

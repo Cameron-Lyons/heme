@@ -7,8 +7,9 @@ and training. The same graph runs on the CPU or an optional CUDA backend.
 
 ## Try it
 
-Install Blood **0.0.25** and Clang 16 or later. The CPU implementation uses
-Blood's pure BLAS provider and has no GPU or Python requirement.
+Install Blood **0.0.25** and Clang 16 or later. The CPU implementation is
+pure Blood with SIMD matrix kernels. It needs no Python, GPU or external
+BLAS library.
 
 ```sh
 git clone https://github.com/Cameron-Lyons/heme.git
@@ -42,7 +43,7 @@ predicted [0, 1, 1, 0]
 In a Blood project, add the CPU library from its workspace directory.
 
 ```sh
-blood pkg add github:Cameron-Lyons/heme@v0.1.0 --path heme
+blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path heme
 ```
 
 This complete program differentiates the sum of squares. Replacing the input
@@ -104,10 +105,13 @@ skip the training operations.
 | [Training](docs/guide.md#training) | Seeded initialization, SGD with momentum, Adam, decoupled weight decay and SafeTensors checkpoints |
 | [CUDA](docs/cuda.md) | Device-resident sessions, cuBLAS matrix products and custom kernels for the other graph operations |
 
-The graph has fixed shapes and keeps one result buffer per node. Tensor axes
-must have positive lengths. CUDA supports up to 16 axes. See the
-[guide](docs/guide.md) for conventions and the [CUDA guide](docs/cuda.md)
-for installation, testing and hardware requirements.
+Graphs have fixed shapes with positive axis lengths. The CPU allocates
+results on first use and reuses them across steps. CUDA supports up to 16
+axes and shares device storage across reshapes.
+
+Run `make bench` to time nine CPU workloads on your machine. See the
+[benchmark results and methodology](docs/performance.md), [API guide](docs/guide.md)
+and [CUDA setup](docs/cuda.md).
 
 ## Verification
 
@@ -117,8 +121,8 @@ A C++20 compiler and POSIX threads are needed for the host kernel test.
 | Command | Coverage |
 | --- | --- |
 | `blood test --release` | Tensor math, finite differences, model training, checkpoint validation and allocation budgets |
-| `blood test heme/property_tests.blood --release --seeds 1024` | Randomized product and sliding-window identities |
-| `make test-native` | Blood compared with the test-only host implementation of the native interface |
+| `blood test heme/property_tests.blood --release --seeds 1024` | Randomized products, broadcasts, permutations and sliding windows |
+| `make test-native` | Native interface comparisons and host checks of cuBLAS arguments |
 | `make test-kernels` | CUDA kernel bodies with synchronized C++20 host threads |
 | `make test-cuda` | Native comparisons on a real NVIDIA device, with a nonzero exit if unavailable |
 

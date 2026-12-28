@@ -3,11 +3,14 @@
 Heme's optional `heme.cuda` package runs a Blood graph on one NVIDIA GPU.
 A session uploads the leaves and replays the same operations for each batch.
 Reshaping and detaching share the source buffer without a device allocation
-or copy. They retain their own shapes and stay read-only. Matrix products use cuBLAS SGEMM. Pairs of contiguous batches use one
+or copy. They retain their own shapes and stay read-only.
+
+Matrix products use cuBLAS SGEMM. Pairs of contiguous batches use one
 strided call. With shared right-hand weights, Heme stacks the rows into
 a single matrix product. Mixed broadcasts use individual products.
-CUDA kernels handle broadcasting, activations, permutations, reductions, log-softmax
-and sliding windows. The derivative and optimizer operations come from
+CUDA kernels handle broadcasting, activations, permutations, reductions,
+log-softmax and sliding windows. Heme combines contiguous axes before
+launching the kernels. The derivative and optimizer operations come from
 the same Blood graph as the CPU path.
 
 ## Build and run on Linux
@@ -41,8 +44,8 @@ Add both packages from the same version. The CPU package needs no FFI grant.
 The CUDA package builds a small C loader and requires explicit FFI permission.
 
 ```sh
-blood pkg add github:Cameron-Lyons/heme@v0.1.0 --path heme
-blood pkg add github:Cameron-Lyons/heme@v0.1.0 --path cuda --name heme.cuda --allow-ffi
+blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path heme
+blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path cuda --name heme.cuda --allow-ffi
 ```
 
 Build `build/libheme_cuda.so` from a matching checkout and pass its path
