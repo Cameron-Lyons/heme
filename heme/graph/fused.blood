@@ -1,0 +1,955 @@
+/// Fused SIMD CPU kernels for LayerNorm, Softmax, attention masking, activations, and optimizers.
+namespace heme
+
+@inline(always)
+@overflow(wrap)
+priv fn vec8_finite(v: simd<f32, 8>) -> bool {
+    let diff = v - v
+    std.simd.boolx8.all(diff == std.simd.f32x8.splat(0.0))
+}
+
+// Branchless 4x-unrolled SIMD finiteness check: `v - v` is 0.0 for finite lanes and NaN
+// for Inf/NaN lanes, so a single reduction after the loop checks every lane with zero branches.
+@inline(never)
+@overflow(wrap)
+priv fn all_finite_simd(xs: [f32]) -> bool {
+    let n = xs.len()
+    assert n <= MAX_SIMD_LEN
+    let z = std.simd.f32x8.splat(0.0)
+    let b0 = z
+    let b1 = z
+    let b2 = z
+    let b3 = z
+    let v32 = n / 32
+    for q in 0..v32 {
+        let i = q * 32
+        let x0 = std.simd.f32x8.load_slice(xs, i)
+        let x1 = std.simd.f32x8.load_slice(xs, i + 8)
+        let x2 = std.simd.f32x8.load_slice(xs, i + 16)
+        let x3 = std.simd.f32x8.load_slice(xs, i + 24)
+        b0 = b0 + (x0 - x0)
+        b1 = b1 + (x1 - x1)
+        b2 = b2 + (x2 - x2)
+        b3 = b3 + (x3 - x3)
+    }
+    let bad = (b0 + b1) + (b2 + b3)
+    let v8 = n / 8
+    for q in v32 * 4..v8 {
+        let x = std.simd.f32x8.load_slice(xs, q * 8)
+        bad = bad + (x - x)
+    }
+    if !vec8_finite(bad) { return false }
+    for i in v8 * 8..n {
+        if !xs[i].is_finite() { return false }
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_reduce_max_f32x8(v: simd<f32, 8>) -> f32 {
+    let a = v.to_array()
+    let lo = std.simd.f32x4.from_array([a[0], a[1], a[2], a[3]])
+    let hi = std.simd.f32x4.from_array([a[4], a[5], a[6], a[7]])
+    let m4 = std.simd.f32x4.max(lo, hi).to_array()
+    let m01 = if m4[0] > m4[1] { m4[0] } else { m4[1] }
+    let m23 = if m4[2] > m4[3] { m4[2] } else { m4[3] }
+    if m01 > m23 { m01 } else { m23 }
+}
+
+// Fast accurate ln(x) for positive finite f64 sums returning f32 (< 0.5 ULP error in f32).
+// Range-reduces mantissa into [sqrt(0.5), sqrt(2)) and evaluates a 5-term odd polynomial in
+// t = (m - 1)/(m + 1) (|t| <= 0.1716, truncation error < 1e-9), ~5x faster than software f64.ln().
+@inline(always)
+@overflow(wrap)
+priv fn fast_ln_pos_f32(x: f64) -> f32 {
+    if !(x >= 1.0e-30 && x <= 1.0e30) { return x.ln().to_f32() }
+    let xf = x.to_f32()
+    let u = xf.to_bits() + 0x004afb0du32
+    let exp_i = (u >> 23).to_i32() - 127
+    let m_bits = (u & 0x007fffffu32) + 0x3f3504f3u32
+    let m = std.f32.from_bits(m_bits)
+    let t = (m - 1.0) / (m + 1.0)
+    let s = t * t
+    let p = std.f32.fma(s, 0.11111111, 0.14285714)
+    p = std.f32.fma(s, p, 0.2)
+    p = std.f32.fma(s, p, 0.33333334)
+    p = std.f32.fma(s, p, 1.0)
+    std.f32.fma(exp_i.to_f32(), 0.69314718, (2.0 * t) * p)
+}
+
+// --- Fused LayerNorm ---
+
+@inline(always)
+@overflow(wrap)
+priv fn ln_sum_row_f64(xr: [f32]) -> f64 {
+    let n = xr.len()
+    assert n <= MAX_SIMD_LEN
+    let z = std.simd.f64x4.splat(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let c16 = n / 16
+    for q in 0..c16 {
+        let i = q * 16
+        a0 += widen_f32x4(xr, i)
+        a1 += widen_f32x4(xr, i + 4)
+        a2 += widen_f32x4(xr, i + 8)
+        a3 += widen_f32x4(xr, i + 12)
+    }
+    let acc = (a0 + a1) + (a2 + a3)
+    let c4 = n / 4
+    for q in c16 * 4..c4 { acc += widen_f32x4(xr, q * 4) }
+    let s = std.simd.f64x4.reduce_add(acc)
+    for i in c4 * 4..n { s += xr[i].to_f64() }
+    s
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ln_pass2_row(xr: [f32], mu: f32, mut cr: [f32], mut sqr: [f32]) -> f64 {
+    let n = xr.len()
+    assert n <= MAX_SIMD_LEN && cr.len() == n && sqr.len() == n
+    let muv = std.simd.f32x8.splat(mu)
+    let z4 = std.simd.f64x4.splat(0.0)
+    let v_lo = z4
+    let v_hi = z4
+    let v8 = n / 8
+    for q in 0..v8 {
+        let c = q * 8
+        let cen = std.simd.f32x8.load_slice(xr, c) - muv
+        let sq = cen * cen
+        std.simd.f32x8.store_slice(cen, mut cr, c)
+        std.simd.f32x8.store_slice(sq, mut sqr, c)
+        let a = sq.to_array()
+        v_lo += std.simd.f64x4.from_array([
+            a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64(),
+        ])
+        v_hi += std.simd.f64x4.from_array([
+            a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64(),
+        ])
+    }
+    let vsum = std.simd.f64x4.reduce_add(v_lo + v_hi)
+    for c in v8 * 8..n {
+        let cen = xr[c] - mu
+        let sq = cen * cen
+        cr[c] = cen
+        sqr[c] = sq
+        vsum += sq.to_f64()
+    }
+    vsum
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ln_pass3_row(
+    cr: [f32],
+    scale: [f32],
+    bias: [f32],
+    inv_dev: f32,
+    mut nr: [f32],
+    mut scr: [f32],
+    mut yr: [f32],
+) {
+    let n = yr.len()
+    assert cr.len() == n && scale.len() == n && bias.len() == n && nr.len() == n && scr.len() == n
+    for c in 0..n {
+        let norm = cr[c] * inv_dev
+        let sc = norm * scale[c]
+        nr[c] = norm
+        scr[c] = sc
+        yr[c] = sc + bias[c]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ln_final_row(xr: [f32], scale: [f32], bias: [f32], mu: f32, inv_dev: f32, mut yr: [f32]) {
+    let n = yr.len()
+    assert xr.len() == n && scale.len() == n && bias.len() == n
+    for c in 0..n {
+        let norm = (xr[c] - mu) * inv_dev
+        yr[c] = norm * scale[c] + bias[c]
+    }
+}
+
+// Fused LayerNorm keeping each row resident in L1 cache while populating all intermediate
+// buffers with zero inner-loop bounds checks so every graph step stays readable after `forward()`.
+@inline(never)
+@overflow(wrap)
+priv fn layernorm_fused_full(
+    x: [f32],
+    scale: [f32],
+    bias: [f32],
+    eps: f32,
+    rows: u64,
+    width: u64,
+    mut mean_out: [f32],
+    mut centered_out: [f32],
+    mut sq_out: [f32],
+    mut var_out: [f32],
+    mut stab_out: [f32],
+    mut dev_out: [f32],
+    mut norm_out: [f32],
+    mut scaled_out: [f32],
+    mut out: [f32],
+) {
+    let total = rows * width
+    assert total <= MAX_SIMD_LEN && width > 0
+    assert x.len() == total && out.len() == total
+    assert scale.len() == width && bias.len() == width
+    assert mean_out.len() == rows && var_out.len() == rows
+    assert stab_out.len() == rows && dev_out.len() == rows
+    assert centered_out.len() == total && sq_out.len() == total
+    assert norm_out.len() == total && scaled_out.len() == total
+    let inv_w = 1.0 / width.to_f64()
+    for r in 0..rows {
+        let base = r * width
+        let end = base + width
+        let xr = x[base..end]
+        let mu = (ln_sum_row_f64(xr) * inv_w).to_f32()
+        mean_out[r] = mu
+        let vsum = ln_pass2_row(xr, mu, mut centered_out[base..end], mut sq_out[base..end])
+        let var = (vsum * inv_w).to_f32()
+        let stab = var + eps
+        let dev = stab.sqrt()
+        var_out[r] = var
+        stab_out[r] = stab
+        dev_out[r] = dev
+        ln_pass3_row(
+            centered_out[base..end], scale, bias, 1.0 / dev,
+            mut norm_out[base..end],
+            mut scaled_out[base..end],
+            mut out[base..end],
+        )
+    }
+}
+
+// Fused LayerNorm writing only the final output (used when intermediates are dead).
+@inline(never)
+@overflow(wrap)
+priv fn layernorm_fused_final(
+    x: [f32],
+    scale: [f32],
+    bias: [f32],
+    eps: f32,
+    rows: u64,
+    width: u64,
+    mut out: [f32],
+) {
+    let total = rows * width
+    assert total <= MAX_SIMD_LEN && width > 0
+    assert x.len() == total && out.len() == total && scale.len() == width && bias.len() == width
+    let inv_w = 1.0 / width.to_f64()
+    let v8 = width / 8
+    let v8_end = v8 * 8
+    let z4 = std.simd.f64x4.splat(0.0)
+    for r in 0..rows {
+        let base = r * width
+        let end = base + width
+        let xr = x[base..end]
+        let mu = (sum_contiguous_f64(xr) * inv_w).to_f32()
+        let muv = std.simd.f32x8.splat(mu)
+        let v_lo = z4
+        let v_hi = z4
+        for q in 0..v8 {
+            let cen = std.simd.f32x8.load_slice(xr, q * 8) - muv
+            let a = (cen * cen).to_array()
+            v_lo += std.simd.f64x4.from_array([
+                a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64(),
+            ])
+            v_hi += std.simd.f64x4.from_array([
+                a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64(),
+            ])
+        }
+        let vsum = std.simd.f64x4.reduce_add(v_lo + v_hi)
+        for c in v8_end..width {
+            let cen = xr[c] - mu
+            vsum += (cen * cen).to_f64()
+        }
+        let inv_dev = 1.0 / ((vsum * inv_w).to_f32() + eps).sqrt()
+        ln_final_row(xr, scale, bias, mu, inv_dev, mut out[base..end])
+    }
+}
+
+// --- Fused Attention Scale + Mask + LogSoftmax + Exp ---
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_f32x8_as_f64x4(v: simd<f32, 8>) -> simd<f64, 4> {
+    let a = v.to_array()
+    let lo = std.simd.f64x4.from_array([
+        a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64(),
+    ])
+    let hi = std.simd.f64x4.from_array([
+        a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64(),
+    ])
+    lo + hi
+}
+
+// Register-resident 32-element attention row (full intermediates populated):
+// uses fast tree max, zero-spill exp via L1d log_r staging, and fast f32 ln normalizer.
+@inline(always)
+@overflow(wrap)
+priv fn scale_mask_softmax_row32_full(
+    srow: [f32],
+    mrow: [f32],
+    scv: simd<f32, 8>,
+    mut sc_r: [f32],
+    mut lgt_r: [f32],
+    mut log_r: [f32],
+    mut pr_r: [f32],
+) {
+    assert srow.len() == 32 && mrow.len() == 32
+    assert sc_r.len() == 32 && lgt_r.len() == 32 && log_r.len() == 32 && pr_r.len() == 32
+    let s0 = std.simd.f32x8.load_slice(srow, 0) * scv
+    let s1 = std.simd.f32x8.load_slice(srow, 8) * scv
+    let s2 = std.simd.f32x8.load_slice(srow, 16) * scv
+    let s3 = std.simd.f32x8.load_slice(srow, 24) * scv
+    std.simd.f32x8.store_slice(s0, mut sc_r, 0)
+    std.simd.f32x8.store_slice(s1, mut sc_r, 8)
+    std.simd.f32x8.store_slice(s2, mut sc_r, 16)
+    std.simd.f32x8.store_slice(s3, mut sc_r, 24)
+    let l0 = s0 + std.simd.f32x8.load_slice(mrow, 0)
+    let l1 = s1 + std.simd.f32x8.load_slice(mrow, 8)
+    let l2 = s2 + std.simd.f32x8.load_slice(mrow, 16)
+    let l3 = s3 + std.simd.f32x8.load_slice(mrow, 24)
+    std.simd.f32x8.store_slice(l0, mut lgt_r, 0)
+    std.simd.f32x8.store_slice(l1, mut lgt_r, 8)
+    std.simd.f32x8.store_slice(l2, mut lgt_r, 16)
+    std.simd.f32x8.store_slice(l3, mut lgt_r, 24)
+    let peak = fast_reduce_max_f32x8(
+        std.simd.f32x8.max(std.simd.f32x8.max(l0, l1), std.simd.f32x8.max(l2, l3)),
+    )
+    let pv = std.simd.f32x8.splat(peak)
+    let d0 = l0 - pv
+    let d1 = l1 - pv
+    let d2 = l2 - pv
+    let d3 = l3 - pv
+    std.simd.f32x8.store_slice(d0, mut log_r, 0)
+    std.simd.f32x8.store_slice(d1, mut log_r, 8)
+    std.simd.f32x8.store_slice(d2, mut log_r, 16)
+    std.simd.f32x8.store_slice(d3, mut log_r, 24)
+    let e0 = exp_nonpos_f32x8(d0)
+    let e1 = exp_nonpos_f32x8(d1)
+    let e2 = exp_nonpos_f32x8(d2)
+    let e3 = exp_nonpos_f32x8(d3)
+    let acc = (sum_f32x8_as_f64x4(e0) + sum_f32x8_as_f64x4(e1))
+        + (sum_f32x8_as_f64x4(e2) + sum_f32x8_as_f64x4(e3))
+    let total_sum = std.simd.f64x4.reduce_add(acc)
+    let inv_v = std.simd.f32x8.splat((1.0 / total_sum).to_f32())
+    let nv = std.simd.f32x8.splat(fast_ln_pos_f32(total_sum))
+    std.simd.f32x8.store_slice(e0 * inv_v, mut pr_r, 0)
+    std.simd.f32x8.store_slice(e1 * inv_v, mut pr_r, 8)
+    std.simd.f32x8.store_slice(e2 * inv_v, mut pr_r, 16)
+    std.simd.f32x8.store_slice(e3 * inv_v, mut pr_r, 24)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(log_r, 0) - nv, mut log_r, 0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(log_r, 8) - nv, mut log_r, 8)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(log_r, 16) - nv, mut log_r, 16)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(log_r, 24) - nv, mut log_r, 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scale_mask_softmax_row32_final(
+    srow: [f32],
+    mrow: [f32],
+    scv: simd<f32, 8>,
+    mut pr_r: [f32],
+) {
+    assert srow.len() == 32 && mrow.len() == 32 && pr_r.len() == 32
+    let l0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(srow, 0), scv, std.simd.f32x8.load_slice(mrow, 0))
+    let l1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(srow, 8), scv, std.simd.f32x8.load_slice(mrow, 8))
+    let l2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(srow, 16), scv, std.simd.f32x8.load_slice(mrow, 16))
+    let l3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(srow, 24), scv, std.simd.f32x8.load_slice(mrow, 24))
+    let peak = fast_reduce_max_f32x8(
+        std.simd.f32x8.max(std.simd.f32x8.max(l0, l1), std.simd.f32x8.max(l2, l3)),
+    )
+    let pv = std.simd.f32x8.splat(peak)
+    let e0 = exp_nonpos_f32x8(l0 - pv)
+    let e1 = exp_nonpos_f32x8(l1 - pv)
+    let e2 = exp_nonpos_f32x8(l2 - pv)
+    let e3 = exp_nonpos_f32x8(l3 - pv)
+    let acc = (sum_f32x8_as_f64x4(e0) + sum_f32x8_as_f64x4(e1))
+        + (sum_f32x8_as_f64x4(e2) + sum_f32x8_as_f64x4(e3))
+    let inv_v = std.simd.f32x8.splat((1.0 / std.simd.f64x4.reduce_add(acc)).to_f32())
+    std.simd.f32x8.store_slice(e0 * inv_v, mut pr_r, 0)
+    std.simd.f32x8.store_slice(e1 * inv_v, mut pr_r, 8)
+    std.simd.f32x8.store_slice(e2 * inv_v, mut pr_r, 16)
+    std.simd.f32x8.store_slice(e3 * inv_v, mut pr_r, 24)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn scale_mask_softmax_w32(
+    scores: [f32],
+    scale: f32,
+    mask: [f32],
+    batches: u64,
+    seq_rows: u64,
+    mut scaled_out: [f32],
+    mut logits_out: [f32],
+    mut logs_out: [f32],
+    mut probs_out: [f32],
+    write_intermeds: bool,
+) {
+    let plane = seq_rows * 32
+    let total = batches * plane
+    assert total <= MAX_SIMD_LEN && scores.len() == total && probs_out.len() == total && mask.len() == plane
+    let scv = std.simd.f32x8.splat(scale)
+    if write_intermeds {
+        assert scaled_out.len() == total && logits_out.len() == total && logs_out.len() == total
+        for b in 0..batches {
+            let bbase = b * plane
+            for sr in 0..seq_rows {
+                let mbase = sr * 32
+                let base = bbase + mbase
+                scale_mask_softmax_row32_full(
+                    scores[base..base + 32],
+                    mask[mbase..mbase + 32],
+                    scv,
+                    mut scaled_out[base..base + 32],
+                    mut logits_out[base..base + 32],
+                    mut logs_out[base..base + 32],
+                    mut probs_out[base..base + 32],
+                )
+            }
+        }
+    } else {
+        for b in 0..batches {
+            let bbase = b * plane
+            for sr in 0..seq_rows {
+                let mbase = sr * 32
+                let base = bbase + mbase
+                scale_mask_softmax_row32_final(
+                    scores[base..base + 32],
+                    mask[mbase..mbase + 32],
+                    scv,
+                    mut probs_out[base..base + 32],
+                )
+            }
+        }
+    }
+}
+
+// Fused attention tail: scaled = scores * factor, logits = scaled + mask_2d,
+// logs = log_softmax(logits, last_axis), probs = exp(logs) in one L1-resident pass per row.
+@inline(never)
+@overflow(wrap)
+priv fn scale_mask_softmax_fused(
+    scores: [f32],
+    scale: f32,
+    mask: [f32],
+    batches: u64,
+    seq_rows: u64,
+    width: u64,
+    mut scaled_out: [f32],
+    mut logits_out: [f32],
+    mut logs_out: [f32],
+    mut probs_out: [f32],
+    write_intermeds: bool,
+) {
+    if width == 32 {
+        scale_mask_softmax_w32(
+            scores, scale, mask, batches, seq_rows,
+            mut scaled_out, mut logits_out, mut logs_out, mut probs_out, write_intermeds,
+        )
+        return
+    }
+    let plane = seq_rows * width
+    let total = batches * plane
+    assert total <= MAX_SIMD_LEN && width > 0 && seq_rows > 0
+    assert scores.len() == total && probs_out.len() == total && mask.len() == plane
+    if write_intermeds {
+        assert scaled_out.len() == total && logits_out.len() == total && logs_out.len() == total
+    }
+    let scv = std.simd.f32x8.splat(scale)
+    let v8 = width / 8
+    let v8_end = v8 * 8
+    let z4 = std.simd.f64x4.splat(0.0)
+    for b in 0..batches {
+        let bbase = b * plane
+        for sr in 0..seq_rows {
+            let mbase = sr * width
+            let base = bbase + mbase
+            let srow = scores[base..base + width]
+            let mrow = mask[mbase..mbase + width]
+            let peak = srow[0] * scale + mrow[0]
+            if v8 > 0 {
+                let s0 = std.simd.f32x8.load_slice(srow, 0) * scv
+                let l0 = s0 + std.simd.f32x8.load_slice(mrow, 0)
+                if write_intermeds {
+                    std.simd.f32x8.store_slice(s0, mut scaled_out, base)
+                    std.simd.f32x8.store_slice(l0, mut logits_out, base)
+                } else {
+                    std.simd.f32x8.store_slice(l0, mut probs_out, base)
+                }
+                let mv = l0
+                for q in 1..v8 {
+                    let c = q * 8
+                    let sv = std.simd.f32x8.load_slice(srow, c) * scv
+                    let lv = sv + std.simd.f32x8.load_slice(mrow, c)
+                    if write_intermeds {
+                        std.simd.f32x8.store_slice(sv, mut scaled_out, base + c)
+                        std.simd.f32x8.store_slice(lv, mut logits_out, base + c)
+                    } else {
+                        std.simd.f32x8.store_slice(lv, mut probs_out, base + c)
+                    }
+                    mv = std.simd.f32x8.max(mv, lv)
+                }
+                peak = std.simd.f32x8.reduce_max(mv)
+                for c in v8_end..width {
+                    let sv = srow[c] * scale
+                    let lv = sv + mrow[c]
+                    if write_intermeds {
+                        scaled_out[base + c] = sv
+                        logits_out[base + c] = lv
+                    } else {
+                        probs_out[base + c] = lv
+                    }
+                    peak = peak.max(lv)
+                }
+            } else {
+                for c in 0..width {
+                    let sv = srow[c] * scale
+                    let lv = sv + mrow[c]
+                    if write_intermeds {
+                        scaled_out[base + c] = sv
+                        logits_out[base + c] = lv
+                    } else {
+                        probs_out[base + c] = lv
+                    }
+                    if c == 0 { peak = lv } else { peak = peak.max(lv) }
+                }
+            }
+            let pv = std.simd.f32x8.splat(peak)
+            let sum_lo = z4
+            let sum_hi = z4
+            for q in 0..v8 {
+                let c = q * 8
+                let idx = base + c
+                let lv = if write_intermeds {
+                    std.simd.f32x8.load_slice(logits_out, idx)
+                } else {
+                    std.simd.f32x8.load_slice(probs_out, idx)
+                }
+                let d = lv - pv
+                let ev = exp_nonpos_f32x8(d)
+                std.simd.f32x8.store_slice(ev, mut probs_out, idx)
+                if write_intermeds { std.simd.f32x8.store_slice(d, mut logs_out, idx) }
+                let e = ev.to_array()
+                sum_lo += std.simd.f64x4.from_array([
+                    e[0].to_f64(), e[1].to_f64(), e[2].to_f64(), e[3].to_f64(),
+                ])
+                sum_hi += std.simd.f64x4.from_array([
+                    e[4].to_f64(), e[5].to_f64(), e[6].to_f64(), e[7].to_f64(),
+                ])
+            }
+            let total_sum = std.simd.f64x4.reduce_add(sum_lo + sum_hi)
+            for c in v8_end..width {
+                let idx = base + c
+                let lv = if write_intermeds { logits_out[idx] } else { probs_out[idx] }
+                let d = lv - peak
+                let e = d.exp()
+                probs_out[idx] = e
+                if write_intermeds { logs_out[idx] = d }
+                total_sum += e.to_f64()
+            }
+            let inv = (1.0 / total_sum).to_f32()
+            let inv_v = std.simd.f32x8.splat(inv)
+            if write_intermeds {
+                let normalizer = total_sum.ln().to_f32()
+                let nv = std.simd.f32x8.splat(normalizer)
+                for q in 0..v8 {
+                    let idx = base + q * 8
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.load_slice(probs_out, idx) * inv_v,
+                        mut probs_out, idx,
+                    )
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.load_slice(logs_out, idx) - nv,
+                        mut logs_out, idx,
+                    )
+                }
+                for c in v8_end..width {
+                    probs_out[base + c] *= inv
+                    logs_out[base + c] -= normalizer
+                }
+            } else {
+                for q in 0..v8 {
+                    let idx = base + q * 8
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.load_slice(probs_out, idx) * inv_v,
+                        mut probs_out, idx,
+                    )
+                }
+                for c in v8_end..width { probs_out[base + c] *= inv }
+            }
+        }
+    }
+}
+
+// --- Fused Bias + ReduceAll (Sum/Mean) ---
+
+@inline(always)
+@overflow(wrap)
+priv fn bias_sum_row(a: [f32], b: [f32], mut out: [f32]) -> f64 {
+    let n = out.len()
+    assert a.len() == n && b.len() == n
+    let z = std.simd.f64x4.splat(0.0)
+    let lo = z
+    let hi = z
+    let v8 = n / 8
+    for q in 0..v8 {
+        let c = q * 8
+        let y = std.simd.f32x8.load_slice(a, c) + std.simd.f32x8.load_slice(b, c)
+        std.simd.f32x8.store_slice(y, mut out, c)
+        let arr = y.to_array()
+        lo += std.simd.f64x4.from_array([
+            arr[0].to_f64(), arr[1].to_f64(), arr[2].to_f64(), arr[3].to_f64(),
+        ])
+        hi += std.simd.f64x4.from_array([
+            arr[4].to_f64(), arr[5].to_f64(), arr[6].to_f64(), arr[7].to_f64(),
+        ])
+    }
+    let s = std.simd.f64x4.reduce_add(lo + hi)
+    for c in v8 * 8..n {
+        let y = a[c] + b[c]
+        out[c] = y
+        s += y.to_f64()
+    }
+    s
+}
+
+// Fused 2D row bias + global Sum/Mean in one pass while populating both buffers.
+@inline(never)
+@overflow(wrap)
+priv fn bias_reduce_2d_fused(
+    a: [f32],
+    b: [f32],
+    rows: u64,
+    width: u64,
+    op: Reduction,
+    mut bias_out: [f32],
+    mut red_out: [f32],
+) {
+    let total = rows * width
+    assert total <= MAX_SIMD_LEN && total > 0 && a.len() == total && bias_out.len() == total
+    assert b.len() == width && red_out.len() == 1
+    if width == 16 {
+        let b0 = std.simd.f32x8.load_slice(b, 0)
+        let b1 = std.simd.f32x8.load_slice(b, 8)
+        let z = std.simd.f64x4.splat(0.0)
+        let s0 = z
+        let s1 = z
+        let s2 = z
+        let s3 = z
+        for r in 0..rows {
+            let off = r * 16
+            let y0 = std.simd.f32x8.load_slice(a, off) + b0
+            let y1 = std.simd.f32x8.load_slice(a, off + 8) + b1
+            std.simd.f32x8.store_slice(y0, mut bias_out, off)
+            std.simd.f32x8.store_slice(y1, mut bias_out, off + 8)
+            let a0 = y0.to_array()
+            let a1 = y1.to_array()
+            s0 += std.simd.f64x4.from_array([
+                a0[0].to_f64(), a0[1].to_f64(), a0[2].to_f64(), a0[3].to_f64(),
+            ])
+            s1 += std.simd.f64x4.from_array([
+                a0[4].to_f64(), a0[5].to_f64(), a0[6].to_f64(), a0[7].to_f64(),
+            ])
+            s2 += std.simd.f64x4.from_array([
+                a1[0].to_f64(), a1[1].to_f64(), a1[2].to_f64(), a1[3].to_f64(),
+            ])
+            s3 += std.simd.f64x4.from_array([
+                a1[4].to_f64(), a1[5].to_f64(), a1[6].to_f64(), a1[7].to_f64(),
+            ])
+        }
+        let sum = std.simd.f64x4.reduce_add((s0 + s1) + (s2 + s3))
+        red_out[0] = match op {
+            .Sum => sum.to_f32()
+            .Mean => (sum / total.to_f64()).to_f32()
+        }
+        return
+    }
+    let sum: f64 = 0.0
+    for r in 0..rows {
+        let base = r * width
+        sum += bias_sum_row(a[base..base + width], b, mut bias_out[base..base + width])
+    }
+    red_out[0] = match op {
+        .Sum => sum.to_f32()
+        .Mean => (sum / total.to_f64()).to_f32()
+    }
+}
+
+// --- Fused Activations & Losses ---
+
+// Fused 2D row bias + ReLU: out[r, c] = max(0, a[r, c] + b[c]).
+@inline(never)
+@overflow(wrap)
+priv fn bias_relu_2d_fused(
+    a: [f32],
+    b: [f32],
+    rows: u64,
+    width: u64,
+    mut out: [f32],
+) {
+    let total = rows * width
+    assert total <= MAX_SIMD_LEN && a.len() == total && out.len() == total && b.len() == width
+    for r in 0..rows {
+        let base = r * width
+        let ar = a[base..base + width]
+        bias_relu_row(ar, b, mut out[base..base + width])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bias_relu_row(a: [f32], b: [f32], mut out: [f32]) {
+    let n = out.len()
+    assert a.len() == n && b.len() == n
+    for c in 0..n {
+        let s = a[c] + b[c]
+        out[c] = if s < 0.0 { 0.0 } else { s }
+    }
+}
+
+// Fused ReLU backward: dx[i] = if x[i] > 0.0 { dy[i] } else { 0.0 }.
+@inline(never)
+@overflow(wrap)
+priv fn relu_backward_fused(dy: [f32], x: [f32], mut dx: [f32]) {
+    let n = dx.len()
+    assert dy.len() == n && x.len() == n
+    for i in 0..n {
+        dx[i] = if x[i] > 0.0 { dy[i] } else { 0.0 }
+    }
+}
+
+// Fused MSE forward: res[i] = pred[i] - target[i], loss = mean(res^2).
+@inline(never)
+@overflow(wrap)
+priv fn mse_forward_fused(pred: [f32], target: [f32], mut res_out: [f32], mut loss_out: [f32]) {
+    let n = res_out.len()
+    assert n <= MAX_SIMD_LEN && n > 0 && pred.len() == n && target.len() == n && loss_out.len() == 1
+    let v8 = n / 8
+    let v8_end = v8 * 8
+    let sum_lo = std.simd.f64x4.splat(0.0)
+    let sum_hi = std.simd.f64x4.splat(0.0)
+    for q in 0..v8 {
+        let i = q * 8
+        let d = std.simd.f32x8.load_slice(pred, i) - std.simd.f32x8.load_slice(target, i)
+        std.simd.f32x8.store_slice(d, mut res_out, i)
+        let sq = (d * d).to_array()
+        sum_lo += std.simd.f64x4.from_array([
+            sq[0].to_f64(), sq[1].to_f64(), sq[2].to_f64(), sq[3].to_f64(),
+        ])
+        sum_hi += std.simd.f64x4.from_array([
+            sq[4].to_f64(), sq[5].to_f64(), sq[6].to_f64(), sq[7].to_f64(),
+        ])
+    }
+    let total = std.simd.f64x4.reduce_add(sum_lo + sum_hi)
+    for i in v8_end..n {
+        let d = pred[i] - target[i]
+        res_out[i] = d
+        total += (d * d).to_f64()
+    }
+    loss_out[0] = (total / n.to_f64()).to_f32()
+}
+
+// --- Fused Optimizers ---
+
+// Fused Adam bias-correction power update with inline finiteness check.
+@inline(never)
+priv fn adam_powers_fused(
+    p1: f32,
+    b1: f32,
+    one: f32,
+    mut p1_out: [f32],
+    mut c1_out: [f32],
+    p2: f32,
+    b2: f32,
+    mut p2_out: [f32],
+    mut c2_out: [f32],
+) -> bool {
+    let n1 = p1 * b1
+    p1_out[0] = n1
+    c1_out[0] = one - n1
+    let n2 = p2 * b2
+    p2_out[0] = n2
+    c2_out[0] = one - n2
+    n1.is_finite() && n2.is_finite()
+}
+
+// Fused Adam / AdamW parameter update (14 or 16 ops + 3 finite checks -> 1 branchless SIMD pass).
+// Precomputes 1/c1 and 1/c2 outside the loop (eliminating 2 of 3 SIMD divisions per vector) and
+// checks finiteness across all updated moments and parameters via a single branchless NaN sentinel.
+@inline(never)
+@overflow(wrap)
+priv fn adam_step_fused(
+    grad: [f32],
+    m_in: [f32],
+    v_in: [f32],
+    w_in: [f32],
+    mut m_out: [f32],
+    mut v_out: [f32],
+    mut w_out: [f32],
+    a1: f32,
+    a2: f32,
+    b1: f32,
+    b2: f32,
+    c1: f32,
+    c2: f32,
+    eps: f32,
+    lr: f32,
+    wd: f32,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN
+    assert grad.len() == n && m_in.len() == n && v_in.len() == n && w_in.len() == n
+    assert m_out.len() == n && v_out.len() == n
+    let inv_c1 = 1.0 / c1
+    let inv_c2 = 1.0 / c2
+    let v8 = n / 8
+    let v8_end = v8 * 8
+    let va1 = std.simd.f32x8.splat(a1)
+    let va2 = std.simd.f32x8.splat(a2)
+    let vb1 = std.simd.f32x8.splat(b1)
+    let vb2 = std.simd.f32x8.splat(b2)
+    let vic1 = std.simd.f32x8.splat(inv_c1)
+    let vic2 = std.simd.f32x8.splat(inv_c2)
+    let veps = std.simd.f32x8.splat(eps)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let ok = true
+    if has_wd {
+        for q in 0..v8 {
+            let i = q * 8
+            let g = std.simd.f32x8.load_slice(grad, i)
+            let m = std.simd.f32x8.load_slice(m_in, i)
+            let v = std.simd.f32x8.load_slice(v_in, i)
+            let w = std.simd.f32x8.load_slice(w_in, i)
+            let mn = std.simd.f32x8.fma(g, va1, m * vb1)
+            let vn = std.simd.f32x8.fma(g * g, va2, v * vb2)
+            let dir = (mn * vic1) / (std.simd.f32x8.sqrt(vn * vic2) + veps)
+            let delta = std.simd.f32x8.fma(w, vwd, dir)
+            let wn = w - delta * vlr
+            std.simd.f32x8.store_slice(mn, mut m_out, i)
+            std.simd.f32x8.store_slice(vn, mut v_out, i)
+            std.simd.f32x8.store_slice(wn, mut w_out, i)
+            bad = bad + (mn - mn) + (vn - vn) + (wn - wn)
+        }
+        if !vec8_finite(bad) { ok = false }
+        for i in v8_end..n {
+            let g = grad[i]
+            let mn = m_in[i] * b1 + g * a1
+            let vn = v_in[i] * b2 + (g * g) * a2
+            let dir = (mn * inv_c1) / ((vn * inv_c2).sqrt() + eps)
+            let wn = w_in[i] - (dir + w_in[i] * wd) * lr
+            m_out[i] = mn
+            v_out[i] = vn
+            w_out[i] = wn
+            if !mn.is_finite() || !vn.is_finite() || !wn.is_finite() { ok = false }
+        }
+    } else {
+        let vstep = std.simd.f32x8.splat(lr * inv_c1)
+        for q in 0..v8 {
+            let i = q * 8
+            let g = std.simd.f32x8.load_slice(grad, i)
+            let m = std.simd.f32x8.load_slice(m_in, i)
+            let v = std.simd.f32x8.load_slice(v_in, i)
+            let w = std.simd.f32x8.load_slice(w_in, i)
+            let mn = std.simd.f32x8.fma(g, va1, m * vb1)
+            let vn = std.simd.f32x8.fma(g * g, va2, v * vb2)
+            let wn = w - (mn * vstep) / (std.simd.f32x8.sqrt(vn * vic2) + veps)
+            std.simd.f32x8.store_slice(mn, mut m_out, i)
+            std.simd.f32x8.store_slice(vn, mut v_out, i)
+            std.simd.f32x8.store_slice(wn, mut w_out, i)
+            bad = bad + (mn - mn) + (vn - vn) + (wn - wn)
+        }
+        if !vec8_finite(bad) { ok = false }
+        for i in v8_end..n {
+            let g = grad[i]
+            let mn = m_in[i] * b1 + g * a1
+            let vn = v_in[i] * b2 + (g * g) * a2
+            let dir = (mn * inv_c1) / ((vn * inv_c2).sqrt() + eps)
+            let wn = w_in[i] - dir * lr
+            m_out[i] = mn
+            v_out[i] = vn
+            w_out[i] = wn
+            if !mn.is_finite() || !vn.is_finite() || !wn.is_finite() { ok = false }
+        }
+    }
+    ok
+}
+
+// Fused SGD / SGD+momentum / SGD+weight_decay update with branchless SIMD finiteness check.
+@inline(never)
+@overflow(wrap)
+priv fn sgd_step_fused(
+    grad: [f32],
+    m_in: [f32],
+    w_in: [f32],
+    mut m_out: [f32],
+    mut w_out: [f32],
+    beta: f32,
+    lr: f32,
+    wd: f32,
+    has_mom: bool,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && grad.len() == n && w_in.len() == n
+    if has_mom { assert m_in.len() == n && m_out.len() == n }
+    let v8 = n / 8
+    let v8_end = v8 * 8
+    let vbeta = std.simd.f32x8.splat(beta)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let ok = true
+    if has_mom {
+        for q in 0..v8 {
+            let i = q * 8
+            let g = std.simd.f32x8.load_slice(grad, i)
+            let w = std.simd.f32x8.load_slice(w_in, i)
+            let mn = std.simd.f32x8.fma(std.simd.f32x8.load_slice(m_in, i), vbeta, g)
+            std.simd.f32x8.store_slice(mn, mut m_out, i)
+            let delta = if has_wd { std.simd.f32x8.fma(w, vwd, mn) } else { mn }
+            let wn = w - delta * vlr
+            std.simd.f32x8.store_slice(wn, mut w_out, i)
+            bad = bad + (mn - mn) + (wn - wn)
+        }
+    } else {
+        for q in 0..v8 {
+            let i = q * 8
+            let g = std.simd.f32x8.load_slice(grad, i)
+            let w = std.simd.f32x8.load_slice(w_in, i)
+            let delta = if has_wd { std.simd.f32x8.fma(w, vwd, g) } else { g }
+            let wn = w - delta * vlr
+            std.simd.f32x8.store_slice(wn, mut w_out, i)
+            bad = bad + (wn - wn)
+        }
+    }
+    if !vec8_finite(bad) { ok = false }
+    for i in v8_end..n {
+        let g = grad[i]
+        let w = w_in[i]
+        let dir = if has_mom {
+            let mn = m_in[i] * beta + g
+            m_out[i] = mn
+            if !mn.is_finite() { ok = false }
+            mn
+        } else {
+            g
+        }
+        let delta = if has_wd { dir + w * wd } else { dir }
+        let wn = w - delta * lr
+        w_out[i] = wn
+        if !wn.is_finite() { ok = false }
+    }
+    ok
+}
