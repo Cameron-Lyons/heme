@@ -1,0 +1,148 @@
+namespace heme.cuda
+
+/// Positive runtime codes are CUDA error numbers as returned by NVIDIA.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Load
+    IncompatibleBackend
+    NoDevice
+    Allocation
+    InvalidPlan
+    NonFinite
+    Blas
+    Runtime(i32)
+    RankLimit(u64)
+}
+
+// Must match HemeSpec in native/api.h. Unused dimensions stay zero.
+@repr(C)
+priv struct Spec {
+    priv op: u64 = 0
+    priv a: u64 = 0
+    priv b: u64 = 0
+    priv count: u64
+    priv rows: u64 = 0
+    priv cols: u64 = 0
+    priv inner: u64 = 0
+    priv rank: u64 = 0
+    priv dims: [u64; 16] = [0; 16]
+    priv left: [u64; 16] = [0; 16]
+    priv right: [u64; 16] = [0; 16]
+}
+
+/// Wire only at a trusted program or test root. Raw operations are private.
+pub extern service Native {
+    priv fn open(path: std.ffi.CStr, device: i32, count: u64, mut handle: u64) -> i32 = "heme_open";
+    priv fn close(handle: u64) = "heme_close";
+    priv fn append(handle: u64, spec: Spec, data: [f32]) -> i32 = "heme_append";
+    priv fn update(handle: u64, target: u64, source: u64) -> i32 = "heme_update";
+    priv fn forward(handle: u64, count: u64) -> i32 = "heme_forward";
+    priv fn train(handle: u64, objective: u64, mut loss: f32) -> i32 = "heme_train";
+    priv fn write(handle: u64, slot: u64, data: [f32]) -> i32 = "heme_write";
+    priv fn read(handle: u64, slot: u64, mut data: [f32]) -> i32 = "heme_read";
+}
+
+priv fn check_status(status: i32) fails { Error } {
+    match status {
+        0 => {}
+        -1 => fail .Load
+        -2 => fail .IncompatibleBackend
+        -3 => fail .NoDevice
+        -4 => fail .Allocation
+        -5 => fail .InvalidPlan
+        -6 => fail .NonFinite
+        -7 => fail .Blas
+        _ => fail .Runtime(status)
+    }
+}
+
+priv fn open_backend(path: str, device: i32, count: u64) -> u64 needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+        let handle: u64 = 0
+        check_status(Native.open(name, device, count, mut handle))?
+        handle
+    }
+}
+
+test "missing shared library is a typed failure" {
+    provide { Native } {
+        assert (try open_backend("/no/such/heme-backend.so", 0, 1)) is .Err(.Load)
+    }
+}
+
+/// Owns a device allocation per node. The host graph may be dropped after
+/// opening the session. Close the session with defer at the owning scope.
+pub linear struct Session {
+    priv handle: u64
+    priv steps: Vec<heme.Step>
+    priv loss: Option<heme.Node>
+    priv ready: u64
+}
+
+priv fn configure(handle: u64, g: heme.Graph) needs { Native } fails { Error, heme.Error } {
+    for step in g.steps() {
+        let spec = lower(g, step)?
+        if step.op is .Leaf {
+            check_status(Native.append(handle, spec, g.read(step.node)?.data()))?
+        } else {
+            check_status(Native.append(handle, spec, []))?
+        }
+    }
+    for update in g.updates() {
+        check_status(Native.update(handle, update.target.index(), update.source.index()))?
+    }
+}
+
+/// Load an explicitly chosen trusted shared library, then upload the graph's
+/// leaves. There is no automatic fallback when the selected device is absent.
+pub fn Session.open(g: heme.Graph, path: str, device: i32) -> Session needs { Native } fails { Error, heme.Error } {
+    let handle = open_backend(path, device, g.steps().len())?
+    errdefer Native.close(handle)
+    configure(handle, g)?
+    let loss = (try g.objective()).ok()
+    Session { handle, steps: g.steps().to_vec(), loss, ready: 0 }
+}
+
+pub fn Session.close(move session: Session) needs { Native } {
+    let Session { handle, .. } = session
+    Native.close(handle)
+}
+
+priv fn lookup(s: Session, node: heme.Node) -> view heme.Step from { s } fails { heme.Error } {
+    let i = node.index()
+    if i >= s.steps.len() || s.steps[i].node != node { fail .ForeignNode }
+    s.steps[i]
+}
+
+pub fn Session.forward(mut s: Session) needs { Native } fails { Error } {
+    s.ready = 0
+    check_status(Native.forward(s.handle, s.steps.len()))?
+    s.ready = s.steps.len()
+}
+
+/// A training iteration returns only the scalar loss. Intermediate results,
+/// gradients, parameter values and optimizer state all remain on device.
+pub fn Session.train_step(mut s: Session) -> f32 needs { Native } fails { Error, heme.Error } {
+    let .Some(objective) = s.loss else { fail heme.Error.NoOptimizer }
+    let loss: f32 = 0.0
+    s.ready = 0
+    check_status(Native.train(s.handle, objective.index(), mut loss))?
+    loss
+}
+
+pub fn Session.assign(mut s: Session, node: heme.Node, value: heme.Tensor) needs { Native } fails { Error, heme.Error } {
+    let step = lookup(s, node)?
+    if !(step.op is .Leaf(.Input) | .Leaf(.Parameter)) { fail heme.Error.ReadOnly }
+    if !value.shape().eq(step.shape) { fail heme.Error.IncompatibleShapes }
+    s.ready = 0
+    check_status(Native.write(s.handle, node.index(), value.data()))?
+}
+
+pub fn Session.read(s: Session, node: heme.Node) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    let step = lookup(s, node)?
+    if node.index() >= s.ready && !(step.op is .Leaf) { fail heme.Error.NotEvaluated }
+    let values = Vec.filled<f32>(heme.elements(step.shape)?, 0.0)
+    check_status(Native.read(s.handle, node.index(), mut values.view_of_mut()))?
+    heme.Tensor.from_vec(step.shape, move values)?
+}
