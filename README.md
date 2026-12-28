@@ -105,3 +105,7 @@ for parameters alone. `graph.restore(bytes)?` validates shapes, optimizer
 settings and a payload checksum before changing any values. Rebuild the same
 model in the same parameter order. Use an unconfigured graph to load weights
 alone. For CUDA, call `session.download(mut graph)?` before saving.
+
+[The stripe classifier](examples/stripes.blood) trains a small convolutional
+network on fresh noisy image batches. Run `blood run demo.stripes.main` to
+train and evaluate on a separately seeded batch. No downloads are required.
