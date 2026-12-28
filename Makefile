@@ -37,7 +37,7 @@ CUDA_HEADERS := \
 
 # --- Targets ---
 .PHONY: help test bench cuda cuda-toolkit test-native test-kernels test-cuda \
-	test-sanitizers check-budgets check-cuda verify clean
+	test-sanitizers check-lint check-budgets check-cuda verify clean
 
 help:
 	@printf 'Targets:\n'
@@ -49,6 +49,7 @@ help:
 	@printf '  test-kernels     Run synchronized C++20 host tests of CUDA kernel bodies\n'
 	@printf '  test-cuda        Build CUDA library and run GPU parity tests\n'
 	@printf '  test-sanitizers  Run Blood and native C/C++ sanitizer, guard and VM lanes\n'
+	@printf '  check-lint       Assert zero Blood lint errors, warnings and advice findings\n'
 	@printf '  check-budgets    Assert zero heap allocations and buffer copies across CPU benchmarks\n'
 	@printf '  check-cuda       Compile CUDA backend across %s with -Werror and zero-spill checks\n' '$(CUDA_ARCHS)'
 	@printf '  verify           Run full CPU, example, native and kernel verification suite\n'
@@ -93,6 +94,19 @@ test-kernels: build/kernel-test
 
 test-cuda: cuda
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_cuda.so
+
+check-lint:
+	@rc=0; out="$$(blood lint $(BLOOD_FLAGS) --json)" || rc=$$?; \
+	printf '%s' "$$out" | python3 -c '\
+import json, sys; \
+rc = int(sys.argv[1]); \
+text = sys.stdin.read(); \
+data = json.loads(text) if text.strip() else {}; \
+count = data.get("count"); \
+findings = data.get("findings", []); \
+assert rc == 0 and count == 0 and not findings, \
+    f"blood lint failed (exit {rc}): {json.dumps(data, indent=2) if data else text}"; \
+print("Verified 0 lint findings (errors, warnings, and advice).")' "$$rc"
 
 check-budgets:
 	@out="$$(blood bench $(BLOOD_FLAGS) --samples 2 --warmup-ms 5 --min-ms 1 --json)" && \
@@ -170,7 +184,7 @@ print(f"Verified {arch}: {len(entries)} kernels, 0 bytes stack frame, 0 bytes sp
 verify: build
 	blood pkg fetch $(BLOOD_FLAGS)
 	blood check $(BLOOD_FLAGS)
-	blood lint $(BLOOD_FLAGS)
+	$(MAKE) check-lint
 	blood test $(BLOOD_FLAGS) --release
 	blood test $(BLOOD_FLAGS) heme/property_tests.blood --release --seeds 1024
 	blood build $(BLOOD_FLAGS) demo.xor.main -o build/xor

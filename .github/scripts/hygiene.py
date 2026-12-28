@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import sys
@@ -94,7 +95,7 @@ def check_abi_parity() -> None:
         )
 
     pkg_syms = set(re.findall(r'"(heme_\w+)"', pkg_b))
-    abi_syms = set(re.findall(r'=\s*"(heme_\w+)";', abi_b))
+    abi_syms = set(re.findall(r'=\s*"(heme_\w+)"', abi_b))
     c_syms = set(re.findall(r"\b(?:int|void)\s+(heme_\w+)\s*\(", bridge_c))
     assert pkg_syms == abi_syms == c_syms, (
         f"FFI symbol mismatch: package={sorted(pkg_syms)} "
@@ -162,12 +163,150 @@ def check_workflows() -> None:
     )
 
 
+def strip_blood_noncode(text: str) -> str:
+    """Replace Blood comments and string/char literal bodies with spaces, preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        # Line comment: // ...
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # Raw string literal: r#"..."# (with 1+ hashes)
+        if ch == "r" and i + 1 < n and text[i + 1] == "#":
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - (i + 1)
+                closing = '"' + "#" * hashes
+                end = text.find(closing, j + 1)
+                end = n if end == -1 else end + len(closing)
+                for k in range(i, end):
+                    out.append("\n" if text[k] == "\n" else " ")
+                i = end
+                continue
+        # Regular string literal: "..."
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+        # Character literal: '...'
+        if ch == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                elif c == "'":
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def check_blood_style() -> None:
+    lint_cfg = json.loads(read("blood-lint.json"))
+    assert lint_cfg.get("lexicon") is True, (
+        "blood-lint.json must enable Blood lexicon checks (`\"lexicon\": true`)"
+    )
+
+    blood_files = sorted(
+        p for p in ROOT.rglob("*.blood")
+        if not any(part in {".git", ".blood", "build"} for part in p.relative_to(ROOT).parts)
+    )
+    assert blood_files, "expected .blood source files in repository"
+
+    problems: list[str] = []
+    for path in blood_files:
+        rel = path.relative_to(ROOT)
+        raw = path.read_text(encoding="utf-8")
+        if "\r" in raw:
+            problems.append(f"{rel}: contains CR/CRLF line endings")
+        lines = raw.splitlines()
+        for lineno, line in enumerate(lines, 1):
+            if line != line.rstrip(" \t"):
+                problems.append(f"{rel}:{lineno}: trailing whitespace")
+
+        # Validate tuned-kernel 3-line headers (`docs/style.md`).
+        if lines and lines[0].startswith("// Kernel:"):
+            if len(lines) < 4:
+                problems.append(f"{rel}: incomplete tuned-kernel header")
+            else:
+                ref_m = re.match(r"^// Reference: ([^#\s]+)#(.+)$", lines[1])
+                test_m = re.match(r"^// Test: ([^#\s]+)#(.+)$", lines[2])
+                if not ref_m:
+                    problems.append(f"{rel}:2: malformed tuned-kernel Reference line")
+                else:
+                    ref_path, ref_sym = ref_m.group(1), ref_m.group(2)
+                    ref_file = ROOT / ref_path
+                    if not ref_file.is_file():
+                        problems.append(f"{rel}:2: missing Reference file {ref_path}")
+                    else:
+                        ref_text = ref_file.read_text(encoding="utf-8")
+                        sym_pat = rf"\b(?:fn|struct|enum|layer)\s+{re.escape(ref_sym)}\b"
+                        if not re.search(sym_pat, ref_text):
+                            problems.append(
+                                f"{rel}:2: Reference symbol `{ref_sym}` not found in {ref_path}"
+                            )
+                if not test_m:
+                    problems.append(f"{rel}:3: malformed tuned-kernel Test line")
+                else:
+                    test_path, test_title = test_m.group(1), test_m.group(2)
+                    test_file = ROOT / test_path
+                    if not test_file.is_file():
+                        problems.append(f"{rel}:3: missing Test file {test_path}")
+                    else:
+                        test_text = test_file.read_text(encoding="utf-8")
+                        if f'test "{test_title}"' not in test_text:
+                            problems.append(
+                                f"{rel}:3: Test title `{test_title}` not found in {test_path}"
+                            )
+                if not lines[3].startswith("namespace "):
+                    problems.append(
+                        f"{rel}:4: expected `namespace` immediately after 3-line kernel header"
+                    )
+
+        stripped = strip_blood_noncode(raw)
+        for lineno, code_line in enumerate(stripped.splitlines(), 1):
+            if code_line.rstrip().endswith(";"):
+                problems.append(f"{rel}:{lineno}: trailing semicolon in Blood source")
+            if re.search(r"\bunsafe\b", code_line):
+                problems.append(f"{rel}:{lineno}: forbidden `unsafe` token in Blood source")
+            if re.search(r"\.copy\(\s*\)", code_line):
+                problems.append(f"{rel}:{lineno}: use `.clone()` instead of zero-arg `.copy()`")
+
+    assert not problems, "Blood style hygiene failures:\n  " + "\n  ".join(problems)
+
+
 def main() -> int:
     ver = check_versions()
     check_abi_parity()
+    check_blood_style()
     check_markdown_links()
     check_workflows()
-    print(f"Hygiene OK: Blood {ver}, ABI parity, package versions, docs links, and workflows verified.")
+    print(
+        f"Hygiene OK: Blood {ver}, ABI parity, Blood style, package versions, "
+        "docs links, and workflows verified."
+    )
     return 0
 
 

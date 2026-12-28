@@ -182,15 +182,25 @@ void exercise_flat_and_broadcast() {
         a[i] = float(i) * 0.25f - 2.0f;
         b[i] = float(i % 7) + 1.0f;
     }
-    launch({1, 1, 1}, {16, 1, 1}, [&] { heme::flat_map_kernel(HE_RELU, n, heme::FLAT_UNARY, a, nullptr, out); });
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::flat_map_kernel(HE_RELU, n, heme::FLAT_UNARY, a, nullptr, out);
+    });
     for (uint64_t i = 0; i < n; ++i) assert(out[i] == (a[i] < 0 ? 0.0f : a[i]));
-    launch({1, 1, 1}, {16, 1, 1}, [&] { heme::flat_map_kernel(HE_ADD, n, heme::FLAT_BINARY, a, b, out); });
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::flat_map_kernel(HE_ADD, n, heme::FLAT_BINARY, a, b, out);
+    });
     for (uint64_t i = 0; i < n; ++i) assert(out[i] == a[i] + b[i]);
-    launch({1, 1, 1}, {16, 1, 1}, [&] { heme::flat_map_kernel(HE_MUL, n, heme::FLAT_RIGHT_SCALAR, a, b, out); });
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::flat_map_kernel(HE_MUL, n, heme::FLAT_RIGHT_SCALAR, a, b, out);
+    });
     for (uint64_t i = 0; i < n; ++i) assert(out[i] == a[i] * b[0]);
-    launch({1, 1, 1}, {16, 1, 1}, [&] { heme::flat_map_kernel(HE_SUB, n, heme::FLAT_LEFT_SCALAR, a, b, out); });
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::flat_map_kernel(HE_SUB, n, heme::FLAT_LEFT_SCALAR, a, b, out);
+    });
     for (uint64_t i = 0; i < n; ++i) assert(out[i] == a[0] - b[i]);
-    launch({1, 1, 1}, {16, 1, 1}, [&] { heme::flat_map_kernel(HE_GATHER, n, heme::FLAT_FILL, a, nullptr, out); });
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::flat_map_kernel(HE_GATHER, n, heme::FLAT_FILL, a, nullptr, out);
+    });
     for (uint64_t i = 0; i < n; ++i) assert(out[i] == a[0]);
 
     // 2D row and column broadcasts.
