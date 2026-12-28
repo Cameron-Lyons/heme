@@ -8,7 +8,7 @@ and training. The same graph runs on the CPU or an optional CUDA backend
 
 ## Try it
 
-Install Blood **0.0.25** and Clang 16 or later. The CPU implementation is
+Install Blood **0.0.26** and Clang 16 or later. The CPU implementation is
 pure Blood with SIMD matrix kernels. It needs no Python, GPU or external
 BLAS library.
 

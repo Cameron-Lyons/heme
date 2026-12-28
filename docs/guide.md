@@ -2,14 +2,14 @@
 
 ## Setup
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 and Clang 16 or later. The repository pins the compiler because Blood is
 pre-alpha. To start a separate program, run the following commands.
 
 ```sh
 blood new example
 cd example
-blood toolchain use 0.0.25
+blood toolchain use 0.0.26
 blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path heme
 ```
 
