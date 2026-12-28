@@ -1,0 +1,176 @@
+#pragma once
+
+#include "math.hpp"
+#include <climits>
+#include <cmath>
+#include <memory>
+#include <new>
+#include <utility>
+
+#define HE_TRY(expr) do { const int rc_ = (expr); if (rc_ != HE_OK) return rc_; } while (0)
+
+namespace heme {
+
+struct Slot {
+    HemeSpec spec;
+    float *data;
+};
+
+struct Update {
+    uint64_t target, source;
+};
+
+// Validate the maximum address reachable by each strided operand. Zero
+// strides (broadcast axes) do not enlarge the required storage.
+inline bool fits(const HemeSpec &s, const uint64_t *strides, uint64_t extent, uint64_t size) {
+    if (size == 0) return false;
+    if (s.rank == 0) return extent == size;
+    uint64_t available = size - 1;
+    for (uint64_t i = 0; i < s.rank; ++i) {
+        const uint64_t dim = s.dims[i];
+        if (!dim || extent % dim != 0) return false;
+        extent /= dim;
+        if (strides[i] && dim - 1 > available / strides[i]) return false;
+        available -= (dim - 1) * strides[i];
+    }
+    return extent == 1;
+}
+
+inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial) {
+    if (!s.count || s.count > SIZE_MAX / sizeof(float) || s.rank > HEME_RANK) return false;
+    if (s.op == HE_LEAF) return initial == s.count;
+    if (initial || s.a >= i) return false;
+    const uint64_t x = slots[s.a].spec.count;
+    if (s.op == HE_GATHER) return fits(s, s.left, s.count, x);
+    if (s.op == HE_COPY || (s.op >= HE_NEG && s.op <= HE_POSITIVE))
+        return !s.rank && x == s.count;
+    if (s.op == HE_SUM || s.op == HE_MEAN || s.op == HE_LOG_SOFTMAX) {
+        if (s.rank || !s.cols || !s.inner || x % s.cols || (x / s.cols) % s.inner) return false;
+        return s.count == (s.op == HE_LOG_SOFTMAX ? x : x / s.cols);
+    }
+    if (s.b >= i) return false;
+    const uint64_t y = slots[s.b].spec.count;
+    if (s.op >= HE_ADD && s.op <= HE_DIV)
+        return fits(s, s.left, s.count, x) && fits(s, s.right, s.count, y);
+    if (s.op != HE_MATMUL || !s.rows || !s.cols || !s.inner ||
+        s.rows > INT_MAX || s.cols > INT_MAX || s.inner > INT_MAX) return false;
+    const uint64_t a = s.rows * s.inner, b = s.inner * s.cols, c = s.rows * s.cols;
+    if (x % a || y % b || s.count % c) return false;
+    return fits(s, s.left, s.count / c, x / a) && fits(s, s.right, s.count / c, y / b);
+}
+
+// The command order, transfer contract, validation and atomic update protocol
+// are also exercised by the host-only conformance test in ../tests.
+template <class Runtime>
+class Program {
+    Runtime runtime{};
+    size_t capacity = 0, size = 0, changes = 0;
+    std::unique_ptr<Slot[]> slots;
+    std::unique_ptr<Update[]> updates;
+
+    int run(uint64_t count) {
+        if (count > size || size != capacity) return HE_INVALID;
+        HE_TRY(runtime.activate());
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto &s = slots[i].spec;
+            if (s.op == HE_LEAF) continue;
+            const float *rhs = s.op == HE_MATMUL || (s.op >= HE_ADD && s.op <= HE_DIV)
+                                 ? slots[s.b].data : nullptr;
+            HE_TRY(runtime.compute(s, slots[s.a].data, rhs, slots[i].data));
+        }
+        return HE_OK;
+    }
+
+    static int open(int32_t device, size_t capacity, void **out) {
+        if (capacity > PTRDIFF_MAX / sizeof(Slot)) return HE_ALLOC;
+        std::unique_ptr<Program> p(new (std::nothrow) Program);
+        if (!p) return HE_ALLOC;
+        HE_TRY(p->runtime.init(device));
+        p->slots.reset(new (std::nothrow) Slot[capacity]);
+        p->updates.reset(new (std::nothrow) Update[capacity]);
+        if (!p->slots || !p->updates) return HE_ALLOC;
+        p->capacity = capacity;
+        *out = p.release();
+        return HE_OK;
+    }
+
+    static void close(void *p) { delete static_cast<Program *>(p); }
+
+    static int append(void *ctx, const HemeSpec *s, const float *data, size_t n) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (p.size >= p.capacity || !valid(*s, p.slots.get(), p.size, n)) return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        float *buffer = nullptr;
+        HE_TRY(p.runtime.allocate(&buffer, s->count));
+        p.slots[p.size++] = Slot{*s, buffer};
+        if (n) return p.runtime.write(buffer, data, n);
+        return HE_OK;
+    }
+
+    static int update(void *ctx, uint64_t target, uint64_t source) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (target >= p.size || source >= p.size || p.changes >= p.capacity ||
+            p.slots[target].spec.op != HE_LEAF || p.slots[source].spec.op == HE_LEAF ||
+            p.slots[target].spec.count != p.slots[source].spec.count) return HE_INVALID;
+        for (size_t i = 0; i < p.changes; ++i)
+            if (p.updates[i].target == target || p.updates[i].source == source) return HE_INVALID;
+        p.updates[p.changes++] = Update{target, source};
+        return HE_OK;
+    }
+
+    static int forward(void *ctx, uint64_t count) {
+        auto &p = *static_cast<Program *>(ctx);
+        HE_TRY(p.run(count));
+        return p.runtime.sync();
+    }
+
+    static int train(void *ctx, uint64_t objective, float *loss) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1) return HE_INVALID;
+        HE_TRY(p.run(p.size));
+        HE_TRY(p.runtime.begin_validation());
+        for (size_t i = 0; i < p.changes; ++i) {
+            const auto &s = p.slots[p.updates[i].source];
+            HE_TRY(p.runtime.check(s.data, s.spec.count));
+        }
+        HE_TRY(p.runtime.finish_validation(p.slots[objective].data, loss));
+        if (!std::isfinite(*loss)) return HE_NONFINITE;
+        for (size_t i = 0; i < p.changes; ++i) {
+            const auto &u = p.updates[i];
+            std::swap(p.slots[u.target].data, p.slots[u.source].data);
+        }
+        return HE_OK;
+    }
+
+    static int write(void *ctx, uint64_t i, const float *data, size_t n) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (i >= p.size || p.slots[i].spec.op != HE_LEAF || n != p.slots[i].spec.count) return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        return p.runtime.write(p.slots[i].data, data, n);
+    }
+
+    static int read(void *ctx, uint64_t i, float *data, size_t n) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (i >= p.size || n != p.slots[i].spec.count) return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        return p.runtime.read(p.slots[i].data, data, n);
+    }
+
+public:
+    ~Program() {
+        if (size) {
+            runtime.activate();
+            runtime.sync();
+            for (size_t i = 0; i < size; ++i) runtime.release(slots[i].data);
+        }
+    }
+
+    static const HemeApi *api() {
+        static const HemeApi table = {
+            HEME_ABI, sizeof(HemeSpec), open, close, append, update, forward, train, write, read
+        };
+        return &table;
+    }
+};
+
+} // namespace heme

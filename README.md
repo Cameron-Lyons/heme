@@ -73,3 +73,20 @@ let predictions = g.read(logits)?.argmax()?
 returns the pre-update loss, checks every proposed parameter and optimizer
 state for finiteness and commits them together. Use `forward` to inspect
 predictions at the new weights.
+
+## CUDA
+
+On Linux, install a CUDA toolkit with cuBLAS and a compatible NVIDIA driver.
+Alternatively, `make cuda-toolkit` installs NVIDIA's compiler and libraries in
+the user cache using `uv`. It does not install a GPU driver.
+
+```sh
+make cuda                         # override CUDA_ARCH=sm_89 for a specific GPU
+blood run demo.cuda.main
+```
+
+The [CUDA example](examples/cuda.blood) opens the same graph on device 0.
+A session uploads leaves once, stores intermediates and optimizer state in
+device memory, and uses cuBLAS SGEMM plus custom kernels. Readback is explicit.
+The loader accepts a trusted shared library path. Missing libraries and devices
+are errors. Tensor rank on CUDA is limited to 16.
