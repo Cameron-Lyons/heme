@@ -1,6 +1,6 @@
 // Run the actual CUDA kernel bodies on the host with synchronized C++20
-// threads so block reductions, vector paths, tiled transposes and boundary
-// checks are verified without requiring a GPU driver.
+// threads so block reductions, vector paths, tiled transposes, fused kernels
+// and boundary checks are verified without requiring a GPU driver.
 #include <atomic>
 #include <barrier>
 #include <cassert>
@@ -32,6 +32,8 @@ void atomicExch(int *p, int value) { std::atomic_ref<int>(*p).exchange(value); }
 
 namespace {
 
+// --- Host grid launcher and assertions ---
+
 template <class Fn>
 void launch(Index grid, Index block, Fn &&fn) {
     const unsigned total = block.x * block.y * block.z;
@@ -60,6 +62,8 @@ void launch(Index grid, Index block, Fn &&fn) {
 void close(float a, float b, float tol = 1e-5f) {
     assert(std::fabs(a - b) <= tol + tol * std::fabs(b));
 }
+
+// --- Reductions, log-softmax and finiteness ---
 
 void exercise_rows(uint64_t width, unsigned threads) {
     constexpr uint64_t rows = 6, inner = 3;
@@ -168,7 +172,9 @@ void exercise_two_stage_and_strided() {
         }
 }
 
-void exercise_flat_broadcast_transpose() {
+// --- Flat elementwise, 2D broadcast and transpose ---
+
+void exercise_flat_and_broadcast() {
     // Flat unary, binary, right-scalar, left-scalar and fill (including tail elements).
     constexpr uint64_t n = 39;
     alignas(16) float a[40], b[40], out[40];
@@ -203,7 +209,9 @@ void exercise_flat_broadcast_transpose() {
     });
     for (uint64_t r = 0; r < rows; ++r)
         for (uint64_t c = 0; c < cols; ++c) close(mout[r * cols + c], ma[r * cols + c] / cb[r]);
+}
 
+void exercise_transpose() {
     // Tiled batched 2D transpose with non-multiple-of-32 dimensions.
     constexpr uint64_t batches = 2, dst_rows = 35, dst_cols = 37;
     std::vector<float> tin(batches * dst_cols * dst_rows), tout(batches * dst_rows * dst_cols, -1.0f);
@@ -215,9 +223,18 @@ void exercise_flat_broadcast_transpose() {
         for (uint64_t r = 0; r < dst_rows; ++r)
             for (uint64_t c = 0; c < dst_cols; ++c)
                 assert(tout[(k * dst_rows + r) * dst_cols + c] == tin[(k * dst_cols + c) * dst_rows + r]);
+}
 
-    // Fused 2D broadcast+unary, LayerNorm affine tail, attention scale+row add, and Adam/SGD steps.
+// --- Fused layer and optimizer kernels ---
+
+void exercise_fused_layers() {
+    constexpr uint64_t rows = 5, cols = 12, quads = cols / 4;
+    alignas(16) float ma[rows * cols], rb[cols], cb[rows];
     alignas(16) float mid[rows * cols], f2out[rows * cols], norm_o[rows * cols], sc_o[rows * cols];
+    for (uint64_t i = 0; i < rows * cols; ++i) ma[i] = float(i) * 0.5f;
+    for (uint64_t c = 0; c < cols; ++c) rb[c] = float(c + 1);
+    for (uint64_t r = 0; r < rows; ++r) cb[r] = float(r + 2);
+
     launch({1, 1, 1}, {8, 8, 1}, [&] {
         heme::broadcast2d_unary_vec4_kernel(HE_ADD, HE_RELU, rows, quads, false, ma, rb, mid, f2out);
     });
@@ -226,6 +243,7 @@ void exercise_flat_broadcast_transpose() {
             const float v = ma[r * cols + c] + rb[c];
             assert(mid[r * cols + c] == v && f2out[r * cols + c] == (v < 0 ? 0.0f : v));
         }
+
     launch({1, 1, 1}, {8, 8, 1}, [&] {
         heme::norm_affine_vec4_kernel(rows, quads, ma, cb, rb, rb, norm_o, sc_o, f2out);
     });
@@ -236,6 +254,7 @@ void exercise_flat_broadcast_transpose() {
             close(sc_o[r * cols + c], n0 * rb[c]);
             close(f2out[r * cols + c], n0 * rb[c] + rb[c]);
         }
+
     float scv = 0.5f;
     launch({1, 1, 1}, {8, 8, 1}, [&] {
         heme::scale_add_row_vec4_kernel(rows, quads, ma, &scv, rb, sc_o, f2out);
@@ -243,7 +262,9 @@ void exercise_flat_broadcast_transpose() {
     for (uint64_t r = 0; r < rows; ++r)
         for (uint64_t c = 0; c < cols; ++c)
             close(f2out[r * cols + c], ma[r * cols + c] * scv + rb[c]);
+}
 
+void exercise_fused_optimizers() {
     // Fused AdamW step (including tail elements and inline non-finite detection).
     constexpr uint64_t an = 13;
     alignas(16) float ag[16], am[16], av[16], aw[16], am_out[16], av_out[16], aw_out[16];
@@ -270,6 +291,7 @@ void exercise_flat_broadcast_transpose() {
         close(av_out[i], vn);
         close(aw_out[i], wn);
     }
+
     ag[5] = NAN;
     launch({1, 1, 1}, {16, 1, 1}, [&] {
         heme::adam_step_kernel(an, ag, am, av, aw, am_out, av_out, aw_out,
@@ -278,7 +300,7 @@ void exercise_flat_broadcast_transpose() {
     });
     assert(flag == 1);
 
-    // Fused Adam bias-correction powers and SGD with momentum + weight decay.
+    // Fused Adam bias-correction powers.
     float p1 = 0.9f, p2 = 0.999f, one = 1.0f, p1_out = 0, c1_out = 0, p2_out = 0, c2_out = 0;
     flag = 0;
     launch({1, 1, 1}, {1, 1, 1}, [&] {
@@ -291,6 +313,7 @@ void exercise_flat_broadcast_transpose() {
     close(p2_out, p2 * b2);
     close(c2_out, 1.0f - p2 * b2);
 
+    // Fused SGD with momentum and weight decay.
     ag[5] = 0.25f;
     float beta = 0.8f;
     launch({1, 1, 1}, {16, 1, 1}, [&] {
@@ -314,6 +337,9 @@ int main() {
     exercise_rows(heme::block_size * 2 + 7, 128);
     exercise_rows(heme::block_size * 2 + 7, heme::block_size);
     exercise_two_stage_and_strided();
-    exercise_flat_broadcast_transpose();
+    exercise_flat_and_broadcast();
+    exercise_transpose();
+    exercise_fused_layers();
+    exercise_fused_optimizers();
     std::puts("Passed synchronized host tests of CUDA kernel bodies.");
 }

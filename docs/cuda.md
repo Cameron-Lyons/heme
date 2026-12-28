@@ -33,6 +33,22 @@ reductions, log-softmax and sliding windows:
 The derivative and optimizer operations come from the same Blood graph as the
 CPU path.
 
+## Backend layout
+
+| Path | Role |
+| --- | --- |
+| `cuda/abi.blood` | `Error`, ABI constants mirroring `api.h`, `Spec` and `extern service Native` |
+| `cuda/plan.blood` | Physical slot assignment, reshape aliasing and prefix tracking |
+| `cuda/lower.blood` | `Step` to `HemeSpec` lowering with contiguous axis merging |
+| `cuda/session.blood` | Linear `Session` API (`open`, `forward`, `train_step`, `assign`, `read`, `download`) |
+| `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version and `HemeSpec` size |
+| `cuda/native/api.h` | Versioned C ABI (`HemeStatus`, `HemeOp`, `HemeSpec`, `HemeApi`) |
+| `cuda/native/math.hpp`, `engine.hpp`, `gemm.hpp` | Shared host/device math, plan validation, `Program<Runtime>` protocol and cuBLAS dispatch |
+| `cuda/native/kernels/` | Modular CUDA kernels (`common`, `elementwise`, `reduce`, `fused`) via `kernels.cuh` |
+| `cuda/native/launch.cuh`, `graph_cache.hpp`, `fusion.cuh` | Launch helpers, CUDA Graph replay cache and 7 peephole fusion passes |
+| `cuda/native/backend.cu` | `Cuda` runtime lifecycle, single-op dispatch, schedule runner and `heme_backend_v1` export |
+| `cuda/tests/` | Host-only `reference.cpp`, `gemm.cpp` and synchronized C++20 `kernels.cpp` |
+
 ## Build and run on Linux
 
 Use a compatible NVIDIA GPU and driver, a host C++ compiler, and the CUDA

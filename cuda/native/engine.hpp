@@ -11,6 +11,8 @@
 
 namespace heme {
 
+// --- Schedule representation ---
+
 struct Slot {
     HemeSpec spec;
     float *data;
@@ -28,6 +30,8 @@ struct ReplayKey {
         return index == o.index && phase == o.phase && training == o.training;
     }
 };
+
+// --- Plan validation ---
 
 // Validate the maximum address reachable by each strided operand. Zero
 // strides (broadcast axes) do not enlarge the required storage.
@@ -90,6 +94,8 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
     return fits(s, s.left, s.count / c, x / a) && fits(s, s.right, s.count / c, y / b);
 }
 
+// --- Eager reference runner ---
+
 template <class Runtime>
 inline int run_eager(Runtime &runtime, const Slot *slots, uint64_t count) {
     for (uint64_t i = 0; i < count; ++i) {
@@ -101,6 +107,8 @@ inline int run_eager(Runtime &runtime, const Slot *slots, uint64_t count) {
     }
     return HE_OK;
 }
+
+// --- Backend protocol engine ---
 
 // The command order, transfer contract, validation and atomic update protocol
 // are also exercised by the host-only conformance test in ../tests.

@@ -11,6 +11,8 @@
 
 namespace heme {
 
+// --- Strided index arithmetic ---
+
 HE_INLINE uint64_t offset(const HemeSpec &s, uint64_t i, const uint64_t *stride) {
     if (s.rank == 0) return i;
     uint64_t pos = 0;
@@ -67,6 +69,8 @@ HE_INLINE void offsets(const HemeSpec &s, uint64_t i, uint64_t &la, uint64_t &lb
     lb = pb + i * s.right[0];
 }
 
+// --- Sliding window operations ---
+
 // NHWC input and [batch, rows, cols, kh, kw, channels] patches.
 // Each fold thread owns one pixel, so overlapping windows need no atomics.
 template <typename Idx>
@@ -122,6 +126,8 @@ HE_INLINE float window_value(const HemeSpec &s, uint64_t i, const float *src) {
     return window_value_impl<uint64_t>(s, i, src);
 }
 
+// --- Scalar pointwise operations ---
+
 HE_INLINE float apply_unary(uint64_t op, float x) {
     switch (op) {
     case HE_COPY:
@@ -165,6 +171,8 @@ HE_INLINE float pointwise(const HemeSpec &s, uint64_t i, const float *a, const f
                             : offset(s, i, s.left);
     return apply_unary(s.op, a[la]);
 }
+
+// --- Reduction row indexing ---
 
 HE_INLINE uint64_t row_start(const HemeSpec &s, uint64_t row) {
     return (row / s.inner) * s.cols * s.inner + row % s.inner;

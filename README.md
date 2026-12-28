@@ -114,6 +114,30 @@ Run `make bench` to time nine CPU workloads on your machine. See the
 [benchmark results and methodology](docs/performance.md), [API guide](docs/guide.md)
 and [CUDA setup](docs/cuda.md).
 
+## Repository layout
+
+```text
+heme/                     Core pure-Blood library (`heme` package)
+├── error.blood           Unified recoverable error taxonomy
+├── tensor/               Dense f32 storage, strides, elementwise, reductions, SIMD GEMM, sliding windows
+├── graph/                Static graph IR, primitive op builders, CPU evaluator, reverse-mode autodiff
+├── nn/                   Linear, LayerNorm, Conv2d, AvgPool2d, SelfAttention, Sequential, losses
+├── train/                SGD/Adam/AdamW optimizers and SafeTensors checkpoints
+└── property_tests.blood  Randomized cross-subsystem property tests
+
+cuda/                     Optional NVIDIA GPU backend (`heme.cuda` package)
+├── abi.blood             Blood mirror of native/api.h status codes, opcodes and FFI service
+├── plan.blood            Physical device slot assignment and reshape aliasing
+├── lower.blood           Graph-to-HemeSpec schedule lowering
+├── session.blood         Linear GPU session lifecycle and host transfers
+├── bridge.c              Thin C11 dlopen/dlsym loader
+├── native/               CUDA runtime, cuBLAS dispatch, Graph replay, fusion passes and modular kernels/
+└── tests/                Host-side reference backend, cuBLAS layout and C++20 kernel tests
+
+examples/                 Runnable demos, CPU benchmarks and CPU–GPU parity harness
+docs/                     API guide, CUDA architecture/setup and CPU benchmark methodology
+```
+
 ## Verification
 
 Run `make verify` for the CPU examples and host-side native checks.
