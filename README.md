@@ -54,3 +54,22 @@ assert g.read(dx)?.item()? == 8.0
 For tensor outputs, `g.vjp(output, seed)?` uses an explicit seed of the same shape.
 `input` and `parameter` leaves participate in differentiation. Constants and
 disconnected values return `NoGradient` on lookup.
+
+## Train a classifier
+
+Run `blood run demo.xor.main` for the complete [XOR example](examples/xor.blood).
+It uses two linear layers, a tanh activation, log-softmax cross entropy and Adam.
+The four correct class predictions are `[0, 1, 1, 0]`.
+
+```blood
+let loss = g.cross_entropy(logits, labels)?
+g.minimize(loss, .Adam { lr: 0.05 })?
+for _ in 0..200 { let _ = g.train_step()? }
+g.forward()?
+let predictions = g.read(logits)?.argmax()?
+```
+
+`minimize` appends derivatives and update expressions once. Each `train_step`
+returns the pre-update loss, checks every proposed parameter and optimizer
+state for finiteness and commits them together. Use `forward` to inspect
+predictions at the new weights.
