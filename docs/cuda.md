@@ -3,8 +3,10 @@
 Heme's optional `heme.cuda` package runs a Blood graph on one NVIDIA GPU.
 A session uploads the leaves and replays the same operations for each batch.
 Reshaping and detaching share the source buffer without a device allocation
-or copy. They retain their own shapes and stay read-only. Matrix products use cuBLAS SGEMM. CUDA kernels
-handle broadcasting, activations, permutations, reductions, log-softmax
+or copy. They retain their own shapes and stay read-only. Matrix products use cuBLAS SGEMM. Pairs of contiguous batches use one
+strided call. With shared right-hand weights, Heme stacks the rows into
+a single matrix product. Mixed broadcasts use individual products.
+CUDA kernels handle broadcasting, activations, permutations, reductions, log-softmax
 and sliding windows. The derivative and optimizer operations come from
 the same Blood graph as the CPU path.
 
@@ -105,7 +107,8 @@ thread. All session methods complete their host transfers before returning.
 
 - `make test-native` loads a C++17 test library and checks the native interface,
   shape and stride translation, training, rejected updates, transfers and
-  reshape aliases across updates against Blood.
+  reshape aliases across updates against Blood. A column-major host
+  substitute also checks cuBLAS arguments, dispatch counts and errors.
 - `make test-kernels` runs the elementwise, reduction, log-softmax and finiteness
   kernel bodies in a synchronized block of 256 C++20 host threads. It covers
   short and long rows and non-contiguous axes.

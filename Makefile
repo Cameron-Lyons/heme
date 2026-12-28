@@ -29,7 +29,7 @@ cuda-toolkit:
 build:
 	mkdir -p $@
 
-build/libheme_cuda.so: $(NATIVE)/backend.cu $(NATIVE)/kernels.cuh $(HEADERS) | build
+build/libheme_cuda.so: $(NATIVE)/backend.cu $(NATIVE)/gemm.hpp $(NATIVE)/kernels.cuh $(HEADERS) | build
 	@test -x "$(NVCC)" || command -v "$(NVCC)" >/dev/null || \
 		{ echo 'Install a CUDA toolkit or run make cuda-toolkit first.'; exit 1; }
 	"$(NVCC)" -std=c++17 -O3 -arch=$(CUDA_ARCH) -shared -Xcompiler=-fPIC \
@@ -39,7 +39,11 @@ build/libheme_cuda.so: $(NATIVE)/backend.cu $(NATIVE)/kernels.cuh $(HEADERS) | b
 build/libheme_reference.so: cuda/tests/reference.cpp $(HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC $< -o $@
 
-test-native: build/libheme_reference.so
+build/gemm-test: cuda/tests/gemm.cpp $(NATIVE)/gemm.hpp $(NATIVE)/math.hpp $(NATIVE)/api.h | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror $< -o $@
+
+test-native: build/libheme_reference.so build/gemm-test
+	./build/gemm-test
 	blood run demo.parity.main -- ./build/libheme_reference.so
 
 test-cuda: cuda

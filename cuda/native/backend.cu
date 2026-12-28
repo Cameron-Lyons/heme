@@ -1,6 +1,6 @@
 #include "engine.hpp"
 #include "kernels.cuh"
-#include <cublas_v2.h>
+#include "gemm.hpp"
 
 namespace heme {
 
@@ -70,27 +70,8 @@ struct Cuda {
         return failed ? HE_NONFINITE : HE_OK;
     }
 
-    int matmul(const HemeSpec &s, const float *a, const float *b, float *out) {
-        const int m = static_cast<int>(s.rows);
-        const int n = static_cast<int>(s.cols);
-        const int k = static_cast<int>(s.inner);
-        const uint64_t batches = s.count / (s.rows * s.cols);
-        const float alpha = 1.0f, beta = 0.0f;
-        // cuBLAS is column-major. Read row-major buffers as transposes
-        // and form C^T = B^T A^T without allocating transpose buffers.
-        for (uint64_t i = 0; i < batches; ++i) {
-            const float *lhs = a + offset(s, i, s.left) * s.rows * s.inner;
-            const float *rhs = b + offset(s, i, s.right) * s.inner * s.cols;
-            float *dst = out + i * s.rows * s.cols;
-            const auto code = cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N,
-                                          n, m, k, &alpha, rhs, n, lhs, k, &beta, dst, n);
-            if (code != CUBLAS_STATUS_SUCCESS) return HE_BLAS;
-        }
-        return HE_OK;
-    }
-
     int compute(const HemeSpec &s, const float *a, const float *b, float *out) {
-        if (s.op == HE_MATMUL) return matmul(s, a, b, out);
+        if (s.op == HE_MATMUL) return matmul(blas, s, a, b, out);
         if (s.op == HE_COPY)
             return status(cudaMemcpyAsync(out, a, s.count * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         if (s.op == HE_SUM || s.op == HE_MEAN) {
