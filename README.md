@@ -57,7 +57,7 @@ disconnected values return `NoGradient` on lookup.
 
 ## Train a classifier
 
-Run `blood run demo.xor.main` for the complete [XOR example](examples/xor.blood).
+Run `blood run` for the complete [XOR example](examples/xor.blood).
 It uses two linear layers, a tanh activation, log-softmax cross entropy and Adam.
 The four correct class predictions are `[0, 1, 1, 0]`.
 
