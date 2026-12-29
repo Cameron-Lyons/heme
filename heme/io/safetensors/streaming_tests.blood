@@ -258,3 +258,156 @@ test "SafeTensorsIndex rejects unsafe shard names, cleans orphaned shards on rea
     idx2.insert("b", "s2.safetensors")?
     assert idx2.shards().eq(["s2.safetensors"])
 }
+
+priv struct ShortReadByteSource {
+    priv data: Vec<u8>
+    priv max_chunk: u64
+    priv report_total: bool
+    priv read_calls: u64
+    priv total_bytes_read: u64
+}
+
+impl ByteRangeSource for ShortReadByteSource {
+    fn total_len(src: ShortReadByteSource) -> Option<u64> {
+        if src.report_total { .Some(src.data.len()) } else { .None }
+    }
+
+    fn read_range(mut src: ShortReadByteSource, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        src.read_calls += 1
+        if offset >= src.data.len() || len == 0 { return [] }
+        let take = std.num.min(std.num.min(len, src.max_chunk), src.data.len() - offset)
+        src.total_bytes_read += take
+        src.data.view_of()[offset..offset + take].to_vec()
+    }
+}
+
+test "SafeTensorsHeader and SafeTensorsIndex stream out-of-core via ByteRangeSource reading far fewer bytes than file size" {
+    let file = SafeTensorsFile.new()
+    file.insert_metadata("format", "pt")
+    // Large 64 KiB unused tensor + small requested tensors + zero-length tensor.
+    let big_vals = Vec.from_fn(16384) { i => (i % 97).to_f32() * 0.01 }
+    file.insert("big.unused", TypedTensor.from_tensor(Tensor.from_vec([128, 128], move big_vals)?, .F32))
+    file.insert("layers.0.weight", TypedTensor.from_tensor(Tensor.new([2, 3], [1.0, -2.0, 3.0, 4.0, -5.0, 6.0])?, .F16))
+    file.insert("layers.0.bias", TypedTensor.from_tensor(Tensor.new([3], [0.25, -0.5, 0.75])?, .F32))
+    file.insert("layers.1.weight", TypedTensor.from_tensor(Tensor.new([2, 2], [-1.0, 2.5, 0.5, -3.0])?, .BF16))
+    file.insert("empty.buf", TypedTensor { dims: [0, 4], dtype: .F32, bytes: [] })
+    let encoded = file.encode()?
+    let total_size = encoded.len()
+    assert total_size > 65_536
+
+    // 1. Parse header ONLY via SliceByteSource: reads exact 8 + header_len bytes (0 payload bytes!).
+    let src = SliceByteSource.new(encoded.clone())
+    let hdr = SafeTensorsHeader.parse_from_source(mut src)?
+    assert src.total_bytes_read() == hdr.payload_offset
+    assert src.total_bytes_read() * 20 < total_size
+
+    // 2. Single-tensor, f32-tensor, subset, prefix, and zero-length streaming reads.
+    let empty_before = src.total_bytes_read()
+    let empty_t = hdr.read_tensor_from_source(mut src, "empty.buf")?
+    assert empty_t.shape().eq([0, 4]) && empty_t.bytes().is_empty()
+    assert src.total_bytes_read() == empty_before
+
+    let w0 = hdr.read_tensor_from_source(mut src, "layers.0.weight")?
+    assert w0.dtype() == .F16 && w0.to_tensor().data().eq([1.0, -2.0, 3.0, 4.0, -5.0, 6.0])
+    let b0 = hdr.read_f32_tensor_from_source(mut src, "layers.0.bias")?
+    assert b0.data().eq([0.25, -0.5, 0.75])
+    let sub = hdr.read_tensors_from_source(mut src, ["layers.1.weight"])?
+    assert sub.tensor("layers.1.weight")?.data().eq([-1.0, 2.5, 0.5, -3.0])
+    let pref = hdr.read_prefix_from_source(mut src, "layers.0.")?
+    assert pref.names().view_of().eq(["layers.0.weight", "layers.0.bias"])
+    assert (try hdr.read_tensor_from_source(mut src, "missing")) is .Err(.UnknownParameter)
+    // Total bytes read across header + all small reads is STILL < 5% of total_size!
+    assert src.total_bytes_read() * 20 < total_size
+
+    // 3. Valid short-read chunking (13 bytes per call) and open-ended stream (`total_len == .None`).
+    let short_src = ShortReadByteSource {
+        data: encoded.clone(),
+        max_chunk: 13,
+        report_total: false,
+        read_calls: 0,
+        total_bytes_read: 0,
+    }
+    let hdr_short = SafeTensorsHeader.parse_from_source(mut short_src)?
+    let w1_short = hdr_short.read_f32_tensor_from_source(mut short_src, "layers.1.weight")?
+    assert w1_short.data().eq([-1.0, 2.5, 0.5, -3.0])
+    assert short_src.read_calls > 10
+    assert short_src.total_bytes_read == hdr_short.payload_offset + 8
+
+    // 4. Truncated source fails cleanly without panicking.
+    let trunc_src = SliceByteSource.new(encoded.view_of()[0..hdr.payload_offset].to_vec())
+    assert (try SafeTensorsHeader.parse_from_source(mut trunc_src)) is .Err(.BadFormat)
+
+    // 5. Sharded out-of-core loading via SafeTensorsIndex.load_sharded_from_sources & subset/graph import.
+    let s1 = SafeTensorsFile.new()
+    s1.insert("fc1.weight", TypedTensor.from_tensor(Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?, .F32))
+    s1.insert("fc1.unused", TypedTensor.from_tensor(Tensor.zeros([64, 64])?, .F32))
+    let s1_bytes = s1.encode()?
+
+    let s2 = SafeTensorsFile.new()
+    s2.insert("fc2.weight", TypedTensor.from_tensor(Tensor.new([2, 2], [-1.0, 0.5, 0.25, 2.0])?, .F16))
+    s2.insert("fc2.unused", TypedTensor.from_tensor(Tensor.zeros([64, 64])?, .F32))
+    let s2_bytes = s2.encode()?
+
+    let idx = SafeTensorsIndex.new()
+    idx.insert("fc1.weight", "shard-1.safetensors")?
+    idx.insert("fc1.unused", "shard-1.safetensors")?
+    idx.insert("fc2.weight", "shard-2.safetensors")?
+    idx.insert("fc2.unused", "shard-2.safetensors")?
+
+    let sources: Map<str, SliceByteSource> = []
+    sources.insert("shard-1.safetensors", SliceByteSource.new(s1_bytes.clone()))
+    sources.insert("shard-2.safetensors", SliceByteSource.new(s2_bytes.clone()))
+
+    // Single tensor read touches ONLY shard-2 and skips fc2.unused!
+    let single = idx.read_tensor_from_sources(mut sources, "fc2.weight")?
+    assert single.to_tensor().data().eq([-1.0, 0.5, 0.25, 2.0])
+    if sources.get_view("shard-1.safetensors") is .Some(s1_v) {
+        assert s1_v.total_bytes_read() == 0
+    } else {
+        assert false
+    }
+    if sources.get_view("shard-2.safetensors") is .Some(s2_v) {
+        assert s2_v.total_bytes_read() * 10 < s2_bytes.len()
+    } else {
+        assert false
+    }
+
+    // Graph import_sharded_safetensors_from_sources loads ONLY fc1.weight and fc2.weight (skipping 32 KiB unused).
+    let g_sources: Map<str, SliceByteSource> = []
+    g_sources.insert("shard-1.safetensors", SliceByteSource.new(s1_bytes.clone()))
+    g_sources.insert("shard-2.safetensors", SliceByteSource.new(s2_bytes.clone()))
+    let g = Graph.new()
+    let p1 = g.named_parameter("fc1.weight", Tensor.zeros([2, 2])?)?
+    let p2 = g.named_parameter("fc2.weight", Tensor.zeros([2, 2])?)?
+    assert (try g.import_sharded_safetensors_from_sources(idx, mut g_sources, .Strict))
+        is .Err(.UnknownParameter)
+    // Strict failed before issuing ANY source reads!
+    if g_sources.get_view("shard-1.safetensors") is .Some(s1_v) {
+        assert s1_v.total_bytes_read() == 0
+    } else {
+        assert false
+    }
+    let rep = g.import_sharded_safetensors_from_sources(idx, mut g_sources, .NonStrict)?
+    assert rep.loaded.view_of().eq(["fc1.weight", "fc2.weight"])
+    assert g.read(p1)?.data().eq([1.0, 2.0, 3.0, 4.0])
+    assert g.read(p2)?.data().eq([-1.0, 0.5, 0.25, 2.0])
+    if g_sources.get_view("shard-1.safetensors") is .Some(s1_v) {
+        assert s1_v.total_bytes_read() * 10 < s1_bytes.len()
+    } else {
+        assert false
+    }
+    if g_sources.get_view("shard-2.safetensors") is .Some(s2_v) {
+        assert s2_v.total_bytes_read() * 10 < s2_bytes.len()
+    } else {
+        assert false
+    }
+
+    // Full load_sharded_from_sources matches in-memory load_sharded_state_dict identically.
+    let full_sources: Map<str, SliceByteSource> = []
+    full_sources.insert("shard-1.safetensors", SliceByteSource.new(s1_bytes))
+    full_sources.insert("shard-2.safetensors", SliceByteSource.new(s2_bytes))
+    let loaded = idx.load_sharded_from_sources(mut full_sources)?
+    assert loaded.names().view_of().eq(["fc1.weight", "fc1.unused", "fc2.weight", "fc2.unused"])
+    assert loaded.tensor("fc1.weight")?.data().eq([1.0, 2.0, 3.0, 4.0])
+    assert loaded.tensor("fc2.weight")?.data().eq([-1.0, 0.5, 0.25, 2.0])
+}

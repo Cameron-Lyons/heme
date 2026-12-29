@@ -27,19 +27,35 @@ pub struct SafeTensorsHeader {
     priv entries: std.OrderedMap<str, SafeTensorsEntry>
 }
 
-priv fn strm_parse_st_header_inner(
-    bytes: [u8],
-    require_full_payload: bool,
+/// Reads exactly `len` bytes starting at `offset` from a `ByteRangeSource`, resuming
+/// across valid short reads and failing `.BadFormat` on premature EOF or overrun.
+priv fn io_source_read_exact<S: ByteRangeSource>(
+    mut source: S,
+    offset: u64,
+    len: u64,
+) -> Vec<u8> fails { Error } {
+    if len == 0 { return [] }
+    if offset > std.u64.MAX - len { fail .ShapeOverflow }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    while out.len() < len {
+        let want = len - out.len()
+        let chunk = source.read_range(offset + out.len(), want)?
+        if chunk.is_empty() || chunk.len() > want { fail .BadFormat }
+        out.push_bytes(chunk)
+    }
+    out
+}
+
+priv fn strm_parse_st_header_json(
+    header_len: u64,
+    header_bytes: [u8],
+    available_payload: Option<u64>,
 ) -> SafeTensorsHeader fails { Error, std.json.Bad } {
-    if bytes.len() < 8 { fail Error.BadFormat }
-    let header_len = std.bytes.load_u64_le(bytes, 0)
-    if header_len == 0 || header_len > ST_MAX_HEADER_BYTES || header_len > bytes.len() - 8 {
+    if header_len == 0 || header_len > ST_MAX_HEADER_BYTES || header_bytes.len() != header_len {
         fail Error.BadFormat
     }
     let payload_offset = 8 + header_len
-    let header_bytes = bytes[8..payload_offset]
     std.bytes.validate_utf8(header_bytes) catch { std.Malformed => fail Error.BadFormat }
-    let available_payload = bytes.len() - payload_offset
 
     let cursor = std.json.Cursor.new(header_bytes)
     if !(cursor.kind()? is .Object) { fail Error.BadFormat }
@@ -66,7 +82,7 @@ priv fn strm_parse_st_header_inner(
             let start = info.data_offsets[0]
             let end = info.data_offsets[1]
             if start > end { fail Error.BadFormat }
-            if require_full_payload && end > available_payload { fail Error.BadFormat }
+            if available_payload is .Some(avail) && end > avail { fail Error.BadFormat }
             let span_len = end - start
             if span_len % dtype.byte_size() != 0 || span_len != expected_bytes {
                 fail Error.BadFormat
@@ -85,7 +101,7 @@ priv fn strm_parse_st_header_inner(
     if !cursor.at_end() { fail Error.BadFormat }
 
     let payload_bytes: u64 = if spans.is_empty() {
-        if require_full_payload && available_payload != 0 { fail Error.BadFormat }
+        if available_payload is .Some(avail) && avail != 0 { fail Error.BadFormat }
         0
     } else {
         spans.sort_by(io_cmp_span)
@@ -95,7 +111,7 @@ priv fn strm_parse_st_header_inner(
         }
         let total = spans[spans.len() - 1].end
         if total > std.u64.MAX - payload_offset { fail Error.ShapeOverflow }
-        if require_full_payload && total != available_payload { fail Error.BadFormat }
+        if available_payload is .Some(avail) && total != avail { fail Error.BadFormat }
         total
     }
 
@@ -106,6 +122,24 @@ priv fn strm_parse_st_header_inner(
         metadata,
         entries,
     }
+}
+
+priv fn strm_parse_st_header_inner(
+    bytes: [u8],
+    require_full_payload: bool,
+) -> SafeTensorsHeader fails { Error, std.json.Bad } {
+    if bytes.len() < 8 { fail Error.BadFormat }
+    let header_len = std.bytes.load_u64_le(bytes, 0)
+    if header_len == 0 || header_len > ST_MAX_HEADER_BYTES || header_len > bytes.len() - 8 {
+        fail Error.BadFormat
+    }
+    let payload_offset = 8 + header_len
+    let avail: Option<u64> = if require_full_payload {
+        .Some(bytes.len() - payload_offset)
+    } else {
+        .None
+    }
+    strm_parse_st_header_json(header_len, bytes[8..payload_offset], avail)?
 }
 
 /// Parses and validates a SafeTensors v1 buffer's JSON header and offset table
@@ -121,6 +155,31 @@ pub fn SafeTensorsHeader.parse(bytes: [u8]) -> SafeTensorsHeader fails { Error }
 /// validating offset contiguity without requiring the payload bytes to be present yet.
 pub fn SafeTensorsHeader.parse_header_only(bytes: [u8]) -> SafeTensorsHeader fails { Error } {
     strm_parse_st_header_inner(bytes, false) catch {
+        std.json.Bad => fail Error.BadFormat,
+        _ => ?,
+    }
+}
+
+/// Out-of-core SafeTensors v1 header parser over any `ByteRangeSource`.
+/// Reads ONLY the leading 8-byte header length and `header_len` JSON bytes without
+/// reading any tensor payload bytes.
+pub fn SafeTensorsHeader.parse_from_source<S: ByteRangeSource>(
+    mut source: S,
+) -> SafeTensorsHeader fails { Error } {
+    let total_opt = source.total_len()
+    if total_opt is .Some(total) && total < 8 { fail .BadFormat }
+    let len_bytes = io_source_read_exact(mut source, 0, 8)?
+    let header_len = std.bytes.load_u64_le(len_bytes, 0)
+    if header_len == 0 || header_len > ST_MAX_HEADER_BYTES { fail .BadFormat }
+    let avail: Option<u64> = match total_opt {
+        .Some(total) => {
+            if header_len > total - 8 { fail .BadFormat }
+            .Some(total - 8 - header_len)
+        }
+        .None => .None
+    }
+    let header_bytes = io_source_read_exact(mut source, 8, header_len)?
+    strm_parse_st_header_json(header_len, header_bytes, avail) catch {
         std.json.Bad => fail Error.BadFormat,
         _ => ?,
     }
@@ -211,6 +270,82 @@ pub fn SafeTensorsHeader.read_prefix(
             let owned = key.to_owned()
             if std.text.starts_with(owned, prefix) {
                 let tt = h.read_tensor(bytes, owned)?
+                state.insert(owned, move tt)
+            }
+        }
+    }
+    state
+}
+
+/// Out-of-core single-tensor extraction reading ONLY the exact byte range of `name`
+/// from `source` (zero bytes read for zero-length tensors).
+pub fn SafeTensorsHeader.read_tensor_from_source<S: ByteRangeSource>(
+    h: SafeTensorsHeader,
+    mut source: S,
+    name: str,
+) -> TypedTensor fails { Error } {
+    let .Some(entry) = h.entries.get_view(name) else { fail .UnknownParameter }
+    if entry.data_start > std.u64.MAX - h.payload_offset
+        || entry.data_end > std.u64.MAX - h.payload_offset {
+        fail .ShapeOverflow
+    }
+    let abs_start = h.payload_offset + entry.data_start
+    let abs_end = h.payload_offset + entry.data_end
+    if abs_start > abs_end { fail .BadFormat }
+    if source.total_len() is .Some(total) && abs_end > total { fail .BadFormat }
+    if abs_start == abs_end {
+        for d in entry.shape {
+            if d == 0 {
+                return TypedTensor {
+                    dims: entry.shape.clone(),
+                    dtype: entry.dtype,
+                    bytes: [],
+                }
+            }
+        }
+        fail .BadFormat
+    }
+    let raw = io_source_read_exact(mut source, abs_start, abs_end - abs_start)?
+    TypedTensor.from_bytes(entry.shape, entry.dtype, move raw)?
+}
+
+/// Out-of-core single-tensor extraction decoded directly to a dense `f32` `Tensor`.
+pub fn SafeTensorsHeader.read_f32_tensor_from_source<S: ByteRangeSource>(
+    h: SafeTensorsHeader,
+    mut source: S,
+    name: str,
+) -> Tensor fails { Error } {
+    let tt = h.read_tensor_from_source(mut source, name)?
+    sd_typed_to_tensor(tt)?
+}
+
+/// Out-of-core extraction reading ONLY the spans of `names` from `source` into a `StateDict`.
+pub fn SafeTensorsHeader.read_tensors_from_source<S: ByteRangeSource>(
+    h: SafeTensorsHeader,
+    mut source: S,
+    names: [str],
+) -> StateDict fails { Error } {
+    let state = StateDict.with_capacity(names.len())
+    for name in names {
+        let tt = h.read_tensor_from_source(mut source, name)?
+        state.insert(name, move tt)
+    }
+    state
+}
+
+/// Out-of-core extraction reading ONLY tensors whose names start with `prefix` from `source`.
+pub fn SafeTensorsHeader.read_prefix_from_source<S: ByteRangeSource>(
+    h: SafeTensorsHeader,
+    mut source: S,
+    prefix: str,
+) -> StateDict fails { Error } {
+    let state = StateDict.new()
+    let n = h.entries.len()
+    for i in 0..n {
+        if h.entries.key_view_at(i) is .Some(key) {
+            let owned = key.to_owned()
+            if std.text.starts_with(owned, prefix) {
+                let tt = h.read_tensor_from_source(mut source, owned)?
                 state.insert(owned, move tt)
             }
         }
@@ -593,6 +728,102 @@ pub fn load_sharded_state_dict_subset(
         state.insert(name, move tt)
     }
     state
+}
+
+priv fn strm_read_sharded_tensor_from_sources<S: ByteRangeSource>(
+    index: SafeTensorsIndex,
+    mut sources: Map<str, S>,
+    mut headers: Map<str, SafeTensorsHeader>,
+    name: str,
+) -> TypedTensor fails { Error } {
+    let .Some(shard_name) = index.shard_for(name) else { fail .UnknownParameter }
+    let .Some(src) = sources.remove(shard_name) else { fail .BadFormat }
+    let res = try {
+        if !headers.contains(shard_name) {
+            let hdr = SafeTensorsHeader.parse_from_source(mut src)?
+            headers.insert(shard_name.clone(), move hdr)
+        }
+        let .Some(hdr) = headers.get_view(shard_name) else { fail .BadFormat }
+        hdr.read_tensor_from_source(mut src, name)?
+    }
+    sources.insert(shard_name.clone(), move src)
+    res?
+}
+
+/// Out-of-core single-tensor extraction across sharded `ByteRangeSource`s, reading ONLY
+/// the header and requested tensor span of the shard containing `name`.
+pub fn SafeTensorsIndex.read_tensor_from_sources<S: ByteRangeSource>(
+    idx: SafeTensorsIndex,
+    mut sources: Map<str, S>,
+    name: str,
+) -> TypedTensor fails { Error } {
+    let headers: Map<str, SafeTensorsHeader> = []
+    strm_read_sharded_tensor_from_sources(idx, mut sources, mut headers, name)?
+}
+
+/// Out-of-core loader for sharded SafeTensors checkpoints over `ByteRangeSource`s.
+/// Parses each shard header at most once and streams tensor payloads in deterministic
+/// `idx` order without buffering whole shard files.
+pub fn SafeTensorsIndex.load_sharded_from_sources<S: ByteRangeSource>(
+    idx: SafeTensorsIndex,
+    mut sources: Map<str, S>,
+) -> StateDict fails { Error } {
+    let headers: Map<str, SafeTensorsHeader> = []
+    for shard_name in idx.shard_list {
+        let .Some(src) = sources.remove(shard_name) else { fail .BadFormat }
+        let hdr_res = try SafeTensorsHeader.parse_from_source(mut src)
+        sources.insert(shard_name.clone(), move src)
+        let hdr = hdr_res?
+        headers.insert(shard_name.clone(), move hdr)
+    }
+
+    let n = idx.weight_map.len()
+    let state = StateDict.with_capacity(n)
+    for i in 0..n {
+        if idx.weight_map.key_view_at(i) is .Some(k) {
+            let name = k.to_owned()
+            let tt = strm_read_sharded_tensor_from_sources(idx, mut sources, mut headers, name)?
+            state.insert(name, move tt)
+        }
+    }
+    state
+}
+
+/// Out-of-core subset loader reading ONLY the shards and byte ranges for `names`.
+pub fn SafeTensorsIndex.load_subset_from_sources<S: ByteRangeSource>(
+    idx: SafeTensorsIndex,
+    mut sources: Map<str, S>,
+    names: [str],
+) -> StateDict fails { Error } {
+    let headers: Map<str, SafeTensorsHeader> = []
+    let state = StateDict.with_capacity(names.len())
+    for name in names {
+        let tt = strm_read_sharded_tensor_from_sources(idx, mut sources, mut headers, name)?
+        state.insert(name, move tt)
+    }
+    state
+}
+
+/// Out-of-core atomic sharded SafeTensors graph loader over `ByteRangeSource`s.
+/// Validates `Strict` mode against `index` before issuing any reads, then fetches ONLY
+/// headers and byte spans for parameters present in `g`.
+pub fn Graph.import_sharded_safetensors_from_sources<S: ByteRangeSource>(
+    mut g: Graph,
+    index: SafeTensorsIndex,
+    mut sources: Map<str, S>,
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    let plan = strm_plan_graph_load(g, index.tensor_names(), mode)?
+    let headers: Map<str, SafeTensorsHeader> = []
+    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(plan.needed.len())
+    for item in plan.needed {
+        let tt = strm_read_sharded_tensor_from_sources(index, mut sources, mut headers, item.0)?
+        if !tt.shape().eq(g.shape(item.1)?) { fail .IncompatibleShapes }
+        let tensor = sd_typed_to_tensor(tt)?
+        validate_finite_tensor(tensor)?
+        pending.push((item.1, move tensor))
+    }
+    strm_commit_graph_load(mut g, move pending, move plan)
 }
 
 /// Lazily and atomically loads sharded SafeTensors weights into matching graph parameters.

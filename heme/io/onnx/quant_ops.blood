@@ -1,0 +1,1398 @@
+/// Quantized ONNX opset 18 graph builders and importers: `QuantizeLinear`, `DequantizeLinear`,
+/// `MatMulInteger`, `QLinearMatMul`, and `QLinearConv` (per-tensor & per-channel across `I8`/`U8`).
+namespace heme
+
+/// Options for channels-first ONNX-compatible `Graph.qlinear_conv` (1D NCL, 2D NCHW, 3D NCDHW).
+pub struct QLinearConvOptions {
+    pub strides: Vec<u64> = []
+    pub pads: Vec<u64> = []
+    pub dilations: Vec<u64> = []
+    pub groups: u64 = 1
+}
+
+priv fn onnx_broadcast_quant_param(
+    mut g: Graph,
+    param: Node,
+    x_shape: [u64],
+    axis: u64,
+) -> Node fails { Error } {
+    let ps = g.shape(param)?.to_vec()
+    if ps.is_empty() || ps.view_of().eq([1]) { return param }
+    if ps.len() == 1 {
+        if axis >= x_shape.len() { fail .InvalidAxis { axis, rank: x_shape.len() } }
+        if ps[0] != x_shape[axis] { fail .IncompatibleShapes }
+        if x_shape.len() == 1 { return param }
+        let bshape = Vec.filled(x_shape.len(), 1u64)
+        bshape[axis] = ps[0]
+        return g.reshape(param, bshape)?
+    }
+    if ps.len() == x_shape.len() {
+        for d in 0..x_shape.len() {
+            if ps[d] != 1 && ps[d] != x_shape[d] { fail .IncompatibleShapes }
+        }
+        return param
+    }
+    fail .IncompatibleShapes
+}
+
+priv fn onnx_broadcast_matmul_qparam(
+    mut g: Graph,
+    param: Node,
+    tensor_shape: [u64],
+    is_lhs: bool,
+) -> Node fails { Error } {
+    let ps = g.shape(param)?.to_vec()
+    if ps.is_empty() || ps.view_of().eq([1]) { return param }
+    let rank = tensor_shape.len()
+    if rank == 0 { fail .IncompatibleShapes }
+    if ps.len() == 1 {
+        if rank == 1 {
+            if ps[0] != tensor_shape[0] { fail .IncompatibleShapes }
+            return param
+        }
+        let target_ax = if is_lhs { rank - 2 } else { rank - 1 }
+        if ps[0] != tensor_shape[target_ax] { fail .IncompatibleShapes }
+        let bshape = Vec.filled(rank, 1u64)
+        bshape[target_ax] = ps[0]
+        return g.reshape(param, bshape)?
+    }
+    let _ = broadcast_layout(tensor_shape, ps.view_of())?
+    param
+}
+
+priv fn onnx_qparam_shapes_compatible(a: [u64], b: [u64]) -> bool {
+    let a_scalar = a.is_empty() || a.eq([1])
+    let b_scalar = b.is_empty() || b.eq([1])
+    if a_scalar && b_scalar { return true }
+    a.eq(b)
+}
+
+/// ONNX opset 18 `QuantizeLinear`: `y = saturate(round_ties_even(x / scale) + zero_point)`
+/// targeting `I8`, `U8`, `F8E4M3`, or `F8E5M2` (supporting per-tensor and per-channel along `axis`).
+pub fn Graph.quantize_linear(
+    mut g: Graph,
+    x: Node,
+    scale: Node,
+    zero_point: Option<Node>,
+    target_dtype: DType,
+    axis: u64,
+) -> Node fails { Error } {
+    if !(target_dtype is .I8 | .U8 | .F8E4M3 | .F8E5M2) { fail .UnsupportedDType }
+    let xs = g.shape(x)?.to_vec()
+    if zero_point is .Some(zp) {
+        if !onnx_qparam_shapes_compatible(g.shape(scale)?, g.shape(zp)?) {
+            fail .IncompatibleShapes
+        }
+    }
+    let sc = onnx_broadcast_quant_param(mut g, scale, xs, axis)?
+    let scaled = g.div(x, sc)?
+    if target_dtype is .F8E4M3 | .F8E5M2 {
+        let shifted = if zero_point is .Some(zp) {
+            g.add(scaled, onnx_broadcast_quant_param(mut g, zp, xs, axis)?)?
+        } else {
+            scaled
+        }
+        return g.cast(shifted, target_dtype)?
+    }
+    let rounded = onnx_import_round_ties_even(mut g, scaled)?
+    let shifted = if zero_point is .Some(zp) {
+        g.add(rounded, onnx_broadcast_quant_param(mut g, zp, xs, axis)?)?
+    } else {
+        rounded
+    }
+    let clamped = if target_dtype is .I8 {
+        g.clamp(shifted, -128.0, 127.0)?
+    } else {
+        g.clamp(shifted, 0.0, 255.0)?
+    }
+    g.cast(clamped, target_dtype)?
+}
+
+/// ONNX opset 18 `DequantizeLinear`: `y = (x - zero_point) * scale`
+/// supporting per-tensor and per-channel quantization along `axis`.
+pub fn Graph.dequantize_linear(
+    mut g: Graph,
+    x: Node,
+    scale: Node,
+    zero_point: Option<Node>,
+    axis: u64,
+) -> Node fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    if zero_point is .Some(zp) {
+        if !onnx_qparam_shapes_compatible(g.shape(scale)?, g.shape(zp)?) {
+            fail .IncompatibleShapes
+        }
+    }
+    let sc = onnx_broadcast_quant_param(mut g, scale, xs, axis)?
+    let diff = if zero_point is .Some(zp) {
+        g.sub(x, onnx_broadcast_quant_param(mut g, zp, xs, axis)?)?
+    } else {
+        x
+    }
+    let y = g.mul(diff, sc)?
+    let sc_dt = g.dtype(scale)?
+    if sc_dt is .F16 | .BF16 | .F64 { g.cast(y, sc_dt)? } else { y }
+}
+
+/// ONNX `MatMulInteger`: `Y = (A - a_zero_point) @ (B - b_zero_point)` returning `DType.I32`.
+pub fn Graph.matmul_integer(
+    mut g: Graph,
+    a: Node,
+    b: Node,
+    a_zero_point: Option<Node>,
+    b_zero_point: Option<Node>,
+) -> Node fails { Error } {
+    let a_s = g.shape(a)?.to_vec()
+    let b_s = g.shape(b)?.to_vec()
+    let a_adj = if a_zero_point is .Some(azp) {
+        g.sub(a, onnx_broadcast_matmul_qparam(mut g, azp, a_s, true)?)?
+    } else {
+        a
+    }
+    let b_adj = if b_zero_point is .Some(bzp) {
+        g.sub(b, onnx_broadcast_matmul_qparam(mut g, bzp, b_s, false)?)?
+    } else {
+        b
+    }
+    let prod = g.matmul(a_adj, b_adj)?
+    g.cast(prod, .I32)?
+}
+
+/// ONNX `QLinearMatMul`: quantized matrix product across `I8`/`U8` with per-tensor or
+/// per-row/per-column scales and zero-points, re-quantized to `y_zero_point`'s dtype (`I8`/`U8`).
+pub fn Graph.qlinear_matmul(
+    mut g: Graph,
+    a: Node,
+    a_scale: Node,
+    a_zero_point: Node,
+    b: Node,
+    b_scale: Node,
+    b_zero_point: Node,
+    y_scale: Node,
+    y_zero_point: Node,
+) -> Node fails { Error } {
+    let out_dt = g.dtype(y_zero_point)?
+    if !(out_dt is .I8 | .U8) { fail .UnsupportedDType }
+    let a_s = g.shape(a)?.to_vec()
+    let b_s = g.shape(b)?.to_vec()
+    let a_sc = onnx_broadcast_matmul_qparam(mut g, a_scale, a_s, true)?
+    let a_zp = onnx_broadcast_matmul_qparam(mut g, a_zero_point, a_s, true)?
+    let b_sc = onnx_broadcast_matmul_qparam(mut g, b_scale, b_s, false)?
+    let b_zp = onnx_broadcast_matmul_qparam(mut g, b_zero_point, b_s, false)?
+    let a_deq = g.mul(g.sub(a, a_zp)?, a_sc)?
+    let b_deq = g.mul(g.sub(b, b_zp)?, b_sc)?
+    let prod = g.matmul(a_deq, b_deq)?
+    let y_s = g.shape(prod)?.to_vec()
+    let y_sc = onnx_broadcast_matmul_qparam(mut g, y_scale, y_s, false)?
+    let y_zp = onnx_broadcast_matmul_qparam(mut g, y_zero_point, y_s, false)?
+    let scaled = g.div(prod, y_sc)?
+    let rounded = onnx_import_round_ties_even(mut g, scaled)?
+    let shifted = g.add(rounded, y_zp)?
+    let clamped = if out_dt is .I8 {
+        g.clamp(shifted, -128.0, 127.0)?
+    } else {
+        g.clamp(shifted, 0.0, 255.0)?
+    }
+    g.cast(clamped, out_dt)?
+}
+
+/// ONNX channels-first `QLinearConv` (1D NCL, 2D NCHW, 3D NCDHW) supporting per-tensor and
+/// per-output-channel weight quantization, optional `I32` bias, groups, dilations, and asymmetric pads.
+pub fn Graph.qlinear_conv(
+    mut g: Graph,
+    x: Node,
+    x_scale: Node,
+    x_zero_point: Node,
+    w: Node,
+    w_scale: Node,
+    w_zero_point: Node,
+    y_scale: Node,
+    y_zero_point: Node,
+    bias: Option<Node>,
+    options: QLinearConvOptions,
+) -> Node fails { Error } {
+    let out_dt = g.dtype(y_zero_point)?
+    if !(out_dt is .I8 | .U8) { fail .UnsupportedDType }
+    let xs = g.shape(x)?.to_vec()
+    let ws = g.shape(w)?.to_vec()
+    let rank = xs.len()
+    if rank < 3 || rank > 5 || ws.len() != rank { fail .IncompatibleShapes }
+    let sp = rank - 2
+    if options.groups == 0 { fail .InvalidHyperparameter }
+
+    let strides: Vec<u64> = if options.strides.is_empty() {
+        Vec.filled(sp, 1u64)
+    } else {
+        if options.strides.len() != sp { fail .InvalidHyperparameter }
+        options.strides.clone()
+    }
+    let dilations: Vec<u64> = if options.dilations.is_empty() {
+        Vec.filled(sp, 1u64)
+    } else {
+        if options.dilations.len() != sp { fail .InvalidHyperparameter }
+        options.dilations.clone()
+    }
+    let pads: Vec<(u64, u64, u64)> = Vec.with_capacity(sp)
+    if options.pads.is_empty() {
+        for _ in 0..sp { pads.push((0, 0, 0)) }
+    } else if options.pads.len() == sp * 2 {
+        for i in 0..sp { pads.push((options.pads[i], options.pads[sp + i], 0)) }
+    } else {
+        fail .InvalidHyperparameter
+    }
+
+    let x_deq = g.dequantize_linear(x, x_scale, .Some(x_zero_point), 1)?
+    let w_deq = g.dequantize_linear(w, w_scale, .Some(w_zero_point), 0)?
+    let bias_f32: Option<Node> = if bias is .Some(b) {
+        let bs = g.shape(b)?
+        if bs.len() != 1 || bs[0] != ws[0] { fail .IncompatibleShapes }
+        let b_scale = g.mul(x_scale, w_scale)?
+        .Some(g.mul(b, b_scale)?)
+    } else {
+        .None
+    }
+    let y_f32 = onnx_import_conv_core(
+        mut g, x_deq, w_deq, bias_f32, strides, dilations, pads, options.groups,
+    )?
+    g.quantize_linear(y_f32, y_scale, .Some(y_zero_point), out_dt, 1)?
+}
+
+// --- ONNX Importers for Quantized Ops ---
+
+priv fn onnx_resolve_node_dtype(
+    g: Graph,
+    val_dtypes: Map<str, i64>,
+    name: str,
+    node: Node,
+) -> i64 fails { Error } {
+    if val_dtypes.get_cloned(name) is .Some(dt) { return dt }
+    onnx_heme_to_dtype(g.dtype(node)?)
+}
+
+priv fn onnx_import_quantize_linear(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+    val_dtypes: Map<str, i64>,
+) -> (Node, i64) fails { Error } {
+    if node.inputs.len() < 2 || node.inputs.len() > 3 { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let y_scale = onnx_req_input(env, node.inputs, 1)?
+    let zp_opt = onnx_opt_input(env, node.inputs, 2)?
+
+    let out_onnx_dt: i64 = if zp_opt is .Some(zp_n) {
+        onnx_resolve_node_dtype(g, val_dtypes, node.inputs[2], zp_n)?
+    } else if onnx_attr_i64_opt(node.attrs, "output_dtype")? is .Some(odt) {
+        odt
+    } else {
+        ONNX_DTYPE_UINT8
+    }
+    let .Some(target_dt) = onnx_dtype_to_heme(out_onnx_dt) else { fail .UnsupportedDType }
+    if !(target_dt is .I8 | .U8 | .F8E4M3 | .F8E5M2) { fail .UnsupportedDType }
+
+    let xs = g.shape(x)?.to_vec()
+    let sc_shape = g.shape(y_scale)?
+    let ax: u64 = if sc_shape.len() == 1 && sc_shape[0] > 1 {
+        onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", 1i64)?, xs.len())?
+    } else {
+        0
+    }
+    let out = g.quantize_linear(x, y_scale, zp_opt, target_dt, ax)?
+    (out, out_onnx_dt)
+}
+
+priv fn onnx_import_dequantize_linear(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+    val_dtypes: Map<str, i64>,
+) -> (Node, i64) fails { Error } {
+    if node.inputs.len() < 2 || node.inputs.len() > 3 { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let x_scale = onnx_req_input(env, node.inputs, 1)?
+    let zp_opt = onnx_opt_input(env, node.inputs, 2)?
+
+    let xs = g.shape(x)?.to_vec()
+    let sc_shape = g.shape(x_scale)?
+    let ax: u64 = if sc_shape.len() == 1 && sc_shape[0] > 1 {
+        onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", 1i64)?, xs.len())?
+    } else {
+        0
+    }
+    let out = g.dequantize_linear(x, x_scale, zp_opt, ax)?
+    let sc_dt = onnx_resolve_node_dtype(g, val_dtypes, node.inputs[1], x_scale)?
+    (out, sc_dt)
+}
+
+priv fn onnx_import_matmul_integer(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+) -> (Node, i64) fails { Error } {
+    if node.inputs.len() < 2 || node.inputs.len() > 4 { fail .BadFormat }
+    let a = onnx_req_input(env, node.inputs, 0)?
+    let b = onnx_req_input(env, node.inputs, 1)?
+    let azp = onnx_opt_input(env, node.inputs, 2)?
+    let bzp = onnx_opt_input(env, node.inputs, 3)?
+    let out = g.matmul_integer(a, b, azp, bzp)?
+    (out, ONNX_DTYPE_INT32)
+}
+
+priv fn onnx_import_qlinear_matmul(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+    val_dtypes: Map<str, i64>,
+) -> (Node, i64) fails { Error } {
+    if node.inputs.len() != 8 { fail .BadFormat }
+    let a = onnx_req_input(env, node.inputs, 0)?
+    let a_scale = onnx_req_input(env, node.inputs, 1)?
+    let a_zp = onnx_req_input(env, node.inputs, 2)?
+    let b = onnx_req_input(env, node.inputs, 3)?
+    let b_scale = onnx_req_input(env, node.inputs, 4)?
+    let b_zp = onnx_req_input(env, node.inputs, 5)?
+    let y_scale = onnx_req_input(env, node.inputs, 6)?
+    let y_zp = onnx_req_input(env, node.inputs, 7)?
+
+    let out_onnx_dt = onnx_resolve_node_dtype(g, val_dtypes, node.inputs[7], y_zp)?
+    let y_zp_typed = if out_onnx_dt == ONNX_DTYPE_INT8 && g.dtype(y_zp)? != .I8 {
+        g.cast(y_zp, .I8)?
+    } else if out_onnx_dt == ONNX_DTYPE_UINT8 && g.dtype(y_zp)? != .U8 {
+        g.cast(y_zp, .U8)?
+    } else {
+        y_zp
+    }
+    let out = g.qlinear_matmul(a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp_typed)?
+    (out, out_onnx_dt)
+}
+
+priv fn onnx_import_qlinear_conv(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+    val_dtypes: Map<str, i64>,
+) -> (Node, i64) fails { Error } {
+    if node.inputs.len() < 8 || node.inputs.len() > 9 { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let x_scale = onnx_req_input(env, node.inputs, 1)?
+    let x_zp = onnx_req_input(env, node.inputs, 2)?
+    let w = onnx_req_input(env, node.inputs, 3)?
+    let w_scale = onnx_req_input(env, node.inputs, 4)?
+    let w_zp = onnx_req_input(env, node.inputs, 5)?
+    let y_scale = onnx_req_input(env, node.inputs, 6)?
+    let y_zp = onnx_req_input(env, node.inputs, 7)?
+    let bias_opt = onnx_opt_input(env, node.inputs, 8)?
+
+    let out_onnx_dt = onnx_resolve_node_dtype(g, val_dtypes, node.inputs[7], y_zp)?
+    let .Some(out_dt) = onnx_dtype_to_heme(out_onnx_dt) else { fail .UnsupportedDType }
+    if !(out_dt is .I8 | .U8) { fail .UnsupportedDType }
+
+    let ws = g.shape(w)?.to_vec()
+    let x_deq = g.dequantize_linear(x, x_scale, .Some(x_zp), 1)?
+    let w_deq = g.dequantize_linear(w, w_scale, .Some(w_zp), 0)?
+    let bias_f32: Option<Node> = if bias_opt is .Some(b) {
+        let bs = g.shape(b)?
+        if bs.len() != 1 || bs[0] != ws[0] { fail .IncompatibleShapes }
+        let b_scale = g.mul(x_scale, w_scale)?
+        .Some(g.mul(b, b_scale)?)
+    } else {
+        .None
+    }
+    let y_f32 = onnx_import_conv_with_attrs(mut g, x_deq, w_deq, bias_f32, node.attrs)?
+    let y_q = g.quantize_linear(y_f32, y_scale, .Some(y_zp), out_dt, 1)?
+    (y_q, out_onnx_dt)
+}
+
+// --- ONNX Export Pattern Matchers & Emitters for Quantized Ops ---
+
+priv fn onnx_uses_exact(
+    slot: u64,
+    expected: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> bool {
+    !is_output[slot] && uses[slot] == expected && !skip[slot]
+}
+
+priv fn onnx_match_round_ties_even(
+    g: Graph,
+    slot: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(Node, Vec<u64>)> {
+    let .Select(pick_away, away, base) = g.steps[slot].op else { return .None }
+    if !onnx_single_internal(pick_away.slot, is_output, uses, skip) { return .None }
+    if !onnx_single_internal(away.slot, is_output, uses, skip) { return .None }
+    if !onnx_uses_exact(base.slot, 2, is_output, uses, skip) { return .None }
+
+    let .Select(is_neg, ce, fl) = g.steps[base.slot].op else { return .None }
+    let .Select(is_neg2, fl2, ce2) = g.steps[away.slot].op else { return .None }
+    if is_neg2 != is_neg || fl2 != fl || ce2 != ce { return .None }
+    if !onnx_uses_exact(is_neg.slot, 3, is_output, uses, skip) { return .None }
+    if !onnx_uses_exact(ce.slot, 3, is_output, uses, skip) { return .None }
+    if !onnx_uses_exact(fl.slot, 3, is_output, uses, skip) { return .None }
+
+    let .Unary(x, .Floor) = g.steps[fl.slot].op else { return .None }
+    let .Unary(x2, .Ceil) = g.steps[ce.slot].op else { return .None }
+    let .Binary(x3, zero_n, .Lt) = g.steps[is_neg.slot].op else { return .None }
+    if x2 != x || x3 != x { return .None }
+    if !(onnx_read_const_scalar(g, zero_n) is .Some(zv) && zv == 0.0) { return .None }
+
+    let .Binary(gt_half, mul_eq_odd, .Add) = g.steps[pick_away.slot].op else { return .None }
+    if !onnx_single_internal(gt_half.slot, is_output, uses, skip) { return .None }
+    if !onnx_single_internal(mul_eq_odd.slot, is_output, uses, skip) { return .None }
+    let .Binary(eq_half, is_odd, .Mul) = g.steps[mul_eq_odd.slot].op else { return .None }
+    if !onnx_single_internal(eq_half.slot, is_output, uses, skip) { return .None }
+    if !onnx_single_internal(is_odd.slot, is_output, uses, skip) { return .None }
+
+    let .Binary(frac, half1, .Gt) = g.steps[gt_half.slot].op else { return .None }
+    let .Binary(frac2, half2, .Eq) = g.steps[eq_half.slot].op else { return .None }
+    if frac2 != frac { return .None }
+    if !(onnx_read_const_scalar(g, half1) is .Some(h1) && h1 == 0.5) { return .None }
+    if !(onnx_read_const_scalar(g, half2) is .Some(h2) && h2 == 0.5) { return .None }
+    if !onnx_uses_exact(frac.slot, 2, is_output, uses, skip) { return .None }
+
+    let .Select(is_neg3, sub_ce_x, sub_x_fl) = g.steps[frac.slot].op else { return .None }
+    if is_neg3 != is_neg { return .None }
+    if !onnx_single_internal(sub_ce_x.slot, is_output, uses, skip) { return .None }
+    if !onnx_single_internal(sub_x_fl.slot, is_output, uses, skip) { return .None }
+    let .Binary(ce3, x4, .Sub) = g.steps[sub_ce_x.slot].op else { return .None }
+    let .Binary(x5, fl3, .Sub) = g.steps[sub_x_fl.slot].op else { return .None }
+    if ce3 != ce || x4 != x || x5 != x || fl3 != fl { return .None }
+
+    let .Binary(floor_hb, half_base, .Ne) = g.steps[is_odd.slot].op else { return .None }
+    if !onnx_single_internal(floor_hb.slot, is_output, uses, skip) { return .None }
+    if !onnx_uses_exact(half_base.slot, 2, is_output, uses, skip) { return .None }
+    let .Unary(hb2, .Floor) = g.steps[floor_hb.slot].op else { return .None }
+    if hb2 != half_base { return .None }
+    let .Binary(base2, half3, .Mul) = g.steps[half_base.slot].op else { return .None }
+    if base2 != base { return .None }
+    if !(onnx_read_const_scalar(g, half3) is .Some(h3) && h3 == 0.5) { return .None }
+
+    .Some((
+        x,
+        [
+            pick_away.slot,
+            away.slot,
+            base.slot,
+            is_neg.slot,
+            ce.slot,
+            fl.slot,
+            gt_half.slot,
+            mul_eq_odd.slot,
+            eq_half.slot,
+            is_odd.slot,
+            frac.slot,
+            sub_ce_x.slot,
+            sub_x_fl.slot,
+            floor_hb.slot,
+            half_base.slot,
+        ],
+    ))
+}
+
+priv fn onnx_unwrap_qparam(
+    g: Graph,
+    node: Node,
+    x_rank: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> (Node, Option<u64>, Option<u64>) {
+    let sh = g.steps[node.slot].shape.view_of()
+    if onnx_single_internal(node.slot, is_output, uses, skip)
+        && g.steps[node.slot].op is .Reshape(orig)
+        && g.steps[orig.slot].shape.len() == 1
+        && sh.len() == x_rank
+    {
+        let non_one_ax: Option<u64> = .None
+        let valid = for d in 0..sh.len() {
+            if sh[d] != 1 {
+                if non_one_ax.is_some() { break false }
+                non_one_ax = .Some(d)
+            }
+        } else {
+            true
+        }
+        if valid {
+            if non_one_ax is .Some(ax) && sh[ax] == g.steps[orig.slot].shape[0] {
+                return (orig, .Some(ax), .Some(node.slot))
+            }
+        }
+    }
+    if sh.len() == 1 && x_rank == 1 && sh[0] > 1 {
+        return (node, .Some(0), .None)
+    }
+    (node, .None, .None)
+}
+
+priv fn onnx_is_qscale_dtype(dt: DType) -> bool {
+    dt is .F32 | .F16 | .BF16 | .F64
+}
+
+// Validates that an unwrapped ONNX opset 18 quantization parameter is scalar (rank 0 / [1]) or
+// 1D per-axis along either its unwrapped Reshape axis or the trailing broadcast axis.
+priv fn onnx_validate_qparam(
+    g: Graph,
+    orig: Node,
+    unwrapped_ax: Option<u64>,
+    x_shape: [u64],
+) -> Option<Option<u64>> {
+    let ps = g.steps[orig.slot].shape.view_of()
+    if ps.is_empty() || ps.eq([1]) { return .Some(unwrapped_ax) }
+    if ps.len() == 1 {
+        let ax = match unwrapped_ax {
+            .Some(a) => a
+            .None => {
+                if x_shape.is_empty() { return .None }
+                x_shape.len() - 1
+            }
+        }
+        if ax < x_shape.len() && ps[0] == x_shape[ax] { return .Some(.Some(ax)) }
+        return .None
+    }
+    .None
+}
+
+priv fn onnx_validate_matmul_zp(
+    g: Graph,
+    orig: Node,
+    unwrapped_ax: Option<u64>,
+    t_shape: [u64],
+    is_lhs: bool,
+) -> bool {
+    let ps = g.steps[orig.slot].shape.view_of()
+    if ps.is_empty() || ps.eq([1]) { return true }
+    if ps.len() != 1 || t_shape.is_empty() { return false }
+    let target_ax: u64 = if t_shape.len() == 1 {
+        0
+    } else if is_lhs {
+        t_shape.len() - 2
+    } else {
+        t_shape.len() - 1
+    }
+    if unwrapped_ax is .Some(ax) && ax != target_ax { return false }
+    if unwrapped_ax.is_none() && target_ax != t_shape.len() - 1 { return false }
+    ps[0] == t_shape[target_ax]
+}
+
+priv fn onnx_match_quantize_linear_core(
+    g: Graph,
+    slot: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(Node, Node, Option<Node>, DType, u64, Vec<u64>)> {
+    let .Cast(inner, target_dt) = g.steps[slot].op else { return .None }
+    if !(target_dt is .I8 | .U8 | .F8E4M3 | .F8E5M2) { return .None }
+    if !onnx_single_internal(inner.slot, is_output, uses, skip) { return .None }
+    let x_shape = g.steps[slot].shape.view_of()
+    let x_rank = x_shape.len()
+    let internal: Vec<u64> = [inner.slot]
+
+    if target_dt is .F8E4M3 | .F8E5M2 {
+        let (scaled, zp_opt, zp_ax): (Node, Option<Node>, Option<u64>) =
+            if g.steps[inner.slot].op is .Binary(a, b, .Add) {
+                if !onnx_single_internal(a.slot, is_output, uses, skip) { return .None }
+                let (zp_u, zax, zr) = onnx_unwrap_qparam(g, b, x_rank, is_output, uses, skip)
+                if g.steps[zp_u.slot].dtype != target_dt { return .None }
+                let .Some(vz_ax) = onnx_validate_qparam(g, zp_u, zax, x_shape) else {
+                    return .None
+                }
+                if zr is .Some(rs) { internal.push(rs) }
+                internal.push(a.slot)
+                (a, .Some(zp_u), vz_ax)
+            } else {
+                (inner, .None, .None)
+            }
+        let .Binary(x, sc_b, .Div) = g.steps[scaled.slot].op else { return .None }
+        if !g.steps[x.slot].shape.view_of().eq(x_shape) { return .None }
+        let (sc_u, sax, sr) = onnx_unwrap_qparam(g, sc_b, x_rank, is_output, uses, skip)
+        if !onnx_is_qscale_dtype(g.steps[sc_u.slot].dtype) { return .None }
+        let .Some(vsc_ax) = onnx_validate_qparam(g, sc_u, sax, x_shape) else { return .None }
+        if zp_opt is .Some(zp_u) {
+            if !onnx_qparam_shapes_compatible(
+                g.steps[sc_u.slot].shape.view_of(), g.steps[zp_u.slot].shape.view_of(),
+            ) {
+                return .None
+            }
+        }
+        if sr is .Some(rs) { internal.push(rs) }
+        if vsc_ax is .Some(a1) && zp_ax is .Some(a2) && a1 != a2 { return .None }
+        let ax = vsc_ax ?? (zp_ax ?? 1)
+        return .Some((x, sc_u, zp_opt, target_dt, ax, move internal))
+    }
+
+    // I8/U8: Clamp = Maximum(Minimum(shifted, hi), lo).
+    let expected_lo: f32 = if target_dt is .I8 { -128.0 } else { 0.0 }
+    let expected_hi: f32 = if target_dt is .I8 { 127.0 } else { 255.0 }
+    let .Binary(min_n, lo_n, .Max) = g.steps[inner.slot].op else { return .None }
+    if !(onnx_read_const_scalar(g, lo_n) is .Some(lv) && lv == expected_lo) { return .None }
+    if !onnx_single_internal(min_n.slot, is_output, uses, skip) { return .None }
+    let .Binary(shifted, hi_n, .Min) = g.steps[min_n.slot].op else { return .None }
+    if !(onnx_read_const_scalar(g, hi_n) is .Some(hv) && hv == expected_hi) { return .None }
+    if !onnx_single_internal(shifted.slot, is_output, uses, skip) { return .None }
+    internal.push(min_n.slot)
+    internal.push(shifted.slot)
+
+    let (rounded, zp_opt, zp_ax): (Node, Option<Node>, Option<u64>) =
+        if g.steps[shifted.slot].op is .Binary(rnd, zp_b, .Add)
+            && onnx_single_internal(rnd.slot, is_output, uses, skip)
+            && onnx_match_round_ties_even(g, rnd.slot, is_output, uses, skip).is_some()
+        {
+            let (zp_u, zax, zr) = onnx_unwrap_qparam(g, zp_b, x_rank, is_output, uses, skip)
+            let .Some(vz_ax) = onnx_validate_qparam(g, zp_u, zax, x_shape) else { return .None }
+            if zr is .Some(rs) { internal.push(rs) }
+            internal.push(rnd.slot)
+            (rnd, .Some(zp_u), vz_ax)
+        } else {
+            (shifted, .None, .None)
+        }
+
+    let .Some((scaled, rnd_int)) =
+        onnx_match_round_ties_even(g, rounded.slot, is_output, uses, skip) else {
+        return .None
+    }
+    for sl in rnd_int { internal.push(sl) }
+    if !onnx_uses_exact(scaled.slot, 5, is_output, uses, skip) { return .None }
+    let .Binary(x, sc_b, .Div) = g.steps[scaled.slot].op else { return .None }
+    if !g.steps[x.slot].shape.view_of().eq(x_shape) { return .None }
+    internal.push(scaled.slot)
+    let (sc_u, sax, sr) = onnx_unwrap_qparam(g, sc_b, x_rank, is_output, uses, skip)
+    if !onnx_is_qscale_dtype(g.steps[sc_u.slot].dtype) { return .None }
+    let .Some(vsc_ax) = onnx_validate_qparam(g, sc_u, sax, x_shape) else { return .None }
+    if zp_opt is .Some(zp_u) {
+        if !onnx_qparam_shapes_compatible(
+            g.steps[sc_u.slot].shape.view_of(), g.steps[zp_u.slot].shape.view_of(),
+        ) {
+            return .None
+        }
+    }
+    if sr is .Some(rs) { internal.push(rs) }
+    if vsc_ax is .Some(a1) && zp_ax is .Some(a2) && a1 != a2 { return .None }
+    let ax = vsc_ax ?? (zp_ax ?? 1)
+    .Some((x, sc_u, zp_opt, target_dt, ax, move internal))
+}
+
+priv fn onnx_match_dequantize_linear_core(
+    g: Graph,
+    slot: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(Node, Node, Option<Node>, u64, DType, Vec<u64>)> {
+    let internal: Vec<u64> = []
+    let mul_slot = slot
+    let out_dt: DType = .F32
+    if g.steps[slot].op is .Cast(inner, dt) && (dt is .F16 | .BF16 | .F64) {
+        if !onnx_single_internal(inner.slot, is_output, uses, skip) { return .None }
+        out_dt = dt
+        internal.push(inner.slot)
+        mul_slot = inner.slot
+    }
+    let .Binary(lhs, rhs, .Mul) = g.steps[mul_slot].op else { return .None }
+    let x_shape = g.steps[mul_slot].shape.view_of()
+    let x_rank = x_shape.len()
+
+    let pairs: [(Node, Node); 2] = [(lhs, rhs), (rhs, lhs)]
+    for pair in pairs {
+        let cand_diff = pair.0
+        let cand_sc = pair.1
+        let (sc_u, sax, sr) = onnx_unwrap_qparam(g, cand_sc, x_rank, is_output, uses, skip)
+        if !onnx_is_qscale_dtype(g.steps[sc_u.slot].dtype) { continue }
+        if out_dt != .F32 && g.steps[sc_u.slot].dtype != out_dt { continue }
+        let .Some(vsc_ax) = onnx_validate_qparam(g, sc_u, sax, x_shape) else { continue }
+
+        // Case 1: diff = Sub(q, zp_b) where q is quantized (I8/U8/I32/F8E4M3/F8E5M2).
+        if onnx_single_internal(cand_diff.slot, is_output, uses, skip)
+            && g.steps[cand_diff.slot].op is .Binary(q, zp_b, .Sub)
+            && (g.steps[q.slot].dtype is .I8 | .U8 | .I32 | .F8E4M3 | .F8E5M2)
+            && g.steps[q.slot].shape.view_of().eq(x_shape)
+        {
+            let (zp_u, zax, zr) = onnx_unwrap_qparam(g, zp_b, x_rank, is_output, uses, skip)
+            if g.steps[zp_u.slot].dtype != g.steps[q.slot].dtype { continue }
+            let .Some(vz_ax) = onnx_validate_qparam(g, zp_u, zax, x_shape) else { continue }
+            if !onnx_qparam_shapes_compatible(
+                g.steps[sc_u.slot].shape.view_of(), g.steps[zp_u.slot].shape.view_of(),
+            ) {
+                continue
+            }
+            if vsc_ax is .Some(a1) && vz_ax is .Some(a2) && a1 != a2 { continue }
+            let ax = vsc_ax ?? (vz_ax ?? 1)
+            let res_int = internal.clone()
+            res_int.push(cand_diff.slot)
+            if sr is .Some(rs) { res_int.push(rs) }
+            if zr is .Some(rs) { res_int.push(rs) }
+            return .Some((q, sc_u, .Some(zp_u), ax, out_dt, move res_int))
+        }
+
+        // Case 2: direct Mul(q, sc_b) without zero_point.
+        if (g.steps[cand_diff.slot].dtype is .I8 | .U8 | .I32 | .F8E4M3 | .F8E5M2)
+            && g.steps[cand_diff.slot].shape.view_of().eq(x_shape)
+        {
+            let ax = vsc_ax ?? 1
+            let res_int = internal.clone()
+            if sr is .Some(rs) { res_int.push(rs) }
+            return .Some((cand_diff, sc_u, .None, ax, out_dt, move res_int))
+        }
+    }
+    .None
+}
+
+priv fn onnx_match_matmul_integer(
+    g: Graph,
+    slot: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(Node, Node, Option<Node>, Option<Node>, Vec<u64>)> {
+    let .Cast(mm, .I32) = g.steps[slot].op else { return .None }
+    if !onnx_single_internal(mm.slot, is_output, uses, skip) { return .None }
+    let .Matmul(a_adj, b_adj) = g.steps[mm.slot].op else { return .None }
+    let internal: Vec<u64> = [mm.slot]
+
+    let a_shape = g.steps[a_adj.slot].shape.view_of()
+    let b_shape = g.steps[b_adj.slot].shape.view_of()
+    let a_rank = a_shape.len()
+    let b_rank = b_shape.len()
+    let (a, a_zp): (Node, Option<Node>) =
+        if onnx_single_internal(a_adj.slot, is_output, uses, skip)
+            && g.steps[a_adj.slot].op is .Binary(aq, azp_b, .Sub)
+            && (g.steps[aq.slot].dtype is .I8 | .U8)
+            && g.steps[aq.slot].shape.view_of().eq(a_shape)
+        {
+            let (azp_u, az_ax, azr) = onnx_unwrap_qparam(g, azp_b, a_rank, is_output, uses, skip)
+            if !onnx_validate_matmul_zp(g, azp_u, az_ax, a_shape, true) { return .None }
+            internal.push(a_adj.slot)
+            if azr is .Some(rs) { internal.push(rs) }
+            (aq, .Some(azp_u))
+        } else if g.steps[a_adj.slot].dtype is .I8 | .U8 {
+            (a_adj, .None)
+        } else {
+            return .None
+        }
+
+    let (b, b_zp): (Node, Option<Node>) =
+        if onnx_single_internal(b_adj.slot, is_output, uses, skip)
+            && g.steps[b_adj.slot].op is .Binary(bq, bzp_b, .Sub)
+            && (g.steps[bq.slot].dtype is .I8 | .U8)
+            && g.steps[bq.slot].shape.view_of().eq(b_shape)
+        {
+            let (bzp_u, bz_ax, bzr) = onnx_unwrap_qparam(g, bzp_b, b_rank, is_output, uses, skip)
+            if !onnx_validate_matmul_zp(g, bzp_u, bz_ax, b_shape, false) { return .None }
+            internal.push(b_adj.slot)
+            if bzr is .Some(rs) { internal.push(rs) }
+            (bq, .Some(bzp_u))
+        } else if g.steps[b_adj.slot].dtype is .I8 | .U8 {
+            (b_adj, .None)
+        } else {
+            return .None
+        }
+
+    .Some((a, b, a_zp, b_zp, move internal))
+}
+
+priv fn onnx_match_qlinear_matmul(
+    g: Graph,
+    slot: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(OnnxExportPattern, Vec<u64>)> {
+    let .Some((prod, y_scale, .Some(y_zp), out_dt, _, ql_int)) =
+        onnx_match_quantize_linear_core(g, slot, is_output, uses, skip) else {
+        return .None
+    }
+    if !(out_dt is .I8 | .U8) { return .None }
+    if !onnx_single_internal(prod.slot, is_output, uses, skip) { return .None }
+    let .Matmul(a_deq, b_deq) = g.steps[prod.slot].op else { return .None }
+    if !onnx_single_internal(a_deq.slot, is_output, uses, skip) { return .None }
+    if !onnx_single_internal(b_deq.slot, is_output, uses, skip) { return .None }
+
+    let .Some((a, a_scale, .Some(a_zp), _, _, a_int)) =
+        onnx_match_dequantize_linear_core(g, a_deq.slot, is_output, uses, skip) else {
+        return .None
+    }
+    let .Some((b, b_scale, .Some(b_zp), _, _, b_int)) =
+        onnx_match_dequantize_linear_core(g, b_deq.slot, is_output, uses, skip) else {
+        return .None
+    }
+    if !(g.steps[a.slot].dtype is .I8 | .U8) || !(g.steps[b.slot].dtype is .I8 | .U8) {
+        return .None
+    }
+
+    let internal = ql_int
+    internal.push(prod.slot)
+    internal.push(a_deq.slot)
+    internal.push(b_deq.slot)
+    for sl in a_int { internal.push(sl) }
+    for sl in b_int { internal.push(sl) }
+    .Some((
+        .QLinearMatMul { a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp, out_dt },
+        move internal,
+    ))
+}
+
+priv fn onnx_match_qlinear_conv_bias(
+    g: Graph,
+    bias_node: Node,
+    x_scale: Node,
+    w_scale: Node,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(Node, Vec<u64>)> {
+    if !onnx_single_internal(bias_node.slot, is_output, uses, skip) { return .None }
+    let .Binary(p0, p1, .Mul) = g.steps[bias_node.slot].op else { return .None }
+    let pairs: [(Node, Node); 2] = [(p0, p1), (p1, p0)]
+    for pair in pairs {
+        let b_i32 = pair.0
+        let b_sc = pair.1
+        if g.steps[b_i32.slot].dtype != .I32 { continue }
+        if !onnx_single_internal(b_sc.slot, is_output, uses, skip) { continue }
+        let .Binary(s0, s1, .Mul) = g.steps[b_sc.slot].op else { continue }
+        if (s0 == x_scale && s1 == w_scale) || (s0 == w_scale && s1 == x_scale) {
+            return .Some((b_i32, [bias_node.slot, b_sc.slot]))
+        }
+    }
+    .None
+}
+
+priv fn onnx_match_qlinear_conv(
+    g: Graph,
+    slot: u64,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(OnnxExportPattern, Vec<u64>)> {
+    let .Some((y_top, y_scale, .Some(y_zp), out_dt, _, ql_int)) =
+        onnx_match_quantize_linear_core(g, slot, is_output, uses, skip) else {
+        return .None
+    }
+    if !(out_dt is .I8 | .U8) { return .None }
+    let rank = g.steps[y_top.slot].shape.len()
+    if rank < 3 || rank > 5 { return .None }
+    let sp = rank - 2
+    if !onnx_single_internal(y_top.slot, is_output, uses, skip) { return .None }
+
+    let internal = ql_int
+    let channels_first = false
+    let y_cl = y_top
+    if g.steps[y_top.slot].op is .Permute(inner_cl) {
+        let expected_perm: Vec<u64> = if sp == 1 {
+            [0, 2, 1]
+        } else if sp == 2 {
+            [0, 3, 1, 2]
+        } else {
+            [0, 4, 1, 2, 3]
+        }
+        if g.steps[y_top.slot].axes.view_of().eq(expected_perm)
+            && onnx_single_internal(inner_cl.slot, is_output, uses, skip)
+        {
+            channels_first = true
+            internal.push(y_top.slot)
+            y_cl = inner_cl
+        }
+    }
+
+    // Optional Add(conv_cl, bias_f32).
+    let conv_slot = y_cl.slot
+    let raw_bias_opt: Option<Node> = .None
+    if g.steps[y_cl.slot].op is .Binary(lhs, rhs, .Add) {
+        let pairs: [(Node, Node); 2] = [(lhs, rhs), (rhs, lhs)]
+        for pair in pairs {
+            let cn = pair.0
+            let bn = pair.1
+            if !onnx_single_internal(cn.slot, is_output, uses, skip) { continue }
+            let bs = g.steps[bn.slot].shape.view_of()
+            let cs = g.steps[cn.slot].shape.view_of()
+            if bs.len() == 1 && !cs.is_empty() && bs[0] == cs[cs.len() - 1] {
+                internal.push(y_cl.slot)
+                conv_slot = cn.slot
+                raw_bias_opt = .Some(bn)
+                break
+            }
+        }
+    }
+
+    let x_cl_padded: Node = y_cl
+    let w_cl: Node = y_cl
+    let strides: [u32; 3] = [1u32, 1u32, 1u32]
+    let pads_b: [u32; 3] = [0u32, 0u32, 0u32]
+    let pads_e: [u32; 3] = [0u32, 0u32, 0u32]
+    let dilations: [u32; 3] = [1u32, 1u32, 1u32]
+    let groups: u32 = 1u32
+    let max32 = std.u32.MAX.to_u64()
+
+    if sp == 1 {
+        let .Some((xc, wc, st0, pad0, dil0, grp, c_int)) =
+            onnx_match_conv1d_core(g, conv_slot, is_output, uses, skip) else {
+            return .None
+        }
+        if st0 > max32 || pad0 > max32 || dil0 > max32 || grp > max32 { return .None }
+        x_cl_padded = xc
+        w_cl = wc
+        strides[0] = st0.to_u32()
+        pads_b[0] = pad0.to_u32()
+        pads_e[0] = pad0.to_u32()
+        dilations[0] = dil0.to_u32()
+        groups = grp.to_u32()
+        internal.push(conv_slot)
+        for sl in c_int { internal.push(sl) }
+    } else if sp == 2 {
+        let .Some((xc, wc, win, grp, c_int)) =
+            onnx_match_conv2d_core(g, conv_slot, is_output, uses, skip) else {
+            return .None
+        }
+        let sh = win.stride_h()
+        let sw = win.effective_stride_w()
+        let ph = win.padding_h()
+        let pw = win.effective_padding_w()
+        let dh = win.effective_dilation_h()
+        let dw = win.effective_dilation_w()
+        if sh > max32 || sw > max32 || ph > max32 || pw > max32
+            || dh > max32 || dw > max32 || grp > max32
+        {
+            return .None
+        }
+        x_cl_padded = xc
+        w_cl = wc
+        strides[0] = sh.to_u32()
+        strides[1] = sw.to_u32()
+        pads_b[0] = ph.to_u32()
+        pads_e[0] = ph.to_u32()
+        pads_b[1] = pw.to_u32()
+        pads_e[1] = pw.to_u32()
+        dilations[0] = dh.to_u32()
+        dilations[1] = dw.to_u32()
+        groups = grp.to_u32()
+        internal.push(conv_slot)
+        for sl in c_int { internal.push(sl) }
+    } else {
+        let .Some((xc, wc, win3, grp, c_int)) =
+            onnx_match_conv3d_core(g, conv_slot, is_output, uses, skip) else {
+            return .None
+        }
+        if grp > max32 { return .None }
+        x_cl_padded = xc
+        w_cl = wc
+        strides = [win3.stride_d, win3.stride_h, win3.stride_w]
+        pads_b = [win3.padding_d, win3.padding_h, win3.padding_w]
+        pads_e = [win3.padding_d, win3.padding_h, win3.padding_w]
+        dilations = [win3.dilation_d, win3.dilation_h, win3.dilation_w]
+        groups = grp.to_u32()
+        internal.push(conv_slot)
+        for sl in c_int { internal.push(sl) }
+    }
+
+    // Unwind any asymmetric zero-Pad nodes inserted on spatial axes 1..=sp.
+    let x_cl = x_cl_padded
+    let seen_pad: [bool; 3] = [false, false, false]
+    for _ in 0..sp {
+        if !onnx_single_internal(x_cl.slot, is_output, uses, skip) { break }
+        let .Pad(prev, ax, bef, aft, .Constant(fill)) = g.steps[x_cl.slot].op else { break }
+        if fill != 0.0 || ax == 0 || ax > sp { break }
+        let idx = ax - 1
+        if seen_pad[idx] || pads_b[idx] != 0u32 || pads_e[idx] != 0u32 { break }
+        if bef > max32 || aft > max32 { return .None }
+        seen_pad[idx] = true
+        pads_b[idx] = bef.to_u32()
+        pads_e[idx] = aft.to_u32()
+        internal.push(x_cl.slot)
+        x_cl = prev
+    }
+
+    let (x_deq, w_deq): (Node, Node) = if channels_first {
+        if !onnx_single_internal(x_cl.slot, is_output, uses, skip) { return .None }
+        if !onnx_single_internal(w_cl.slot, is_output, uses, skip) { return .None }
+        let .Permute(xd) = g.steps[x_cl.slot].op else { return .None }
+        let .Permute(wd) = g.steps[w_cl.slot].op else { return .None }
+        let exp_x_perm: Vec<u64> = if sp == 1 {
+            [0, 2, 1]
+        } else if sp == 2 {
+            [0, 2, 3, 1]
+        } else {
+            [0, 2, 3, 4, 1]
+        }
+        let exp_w_perm: Vec<u64> = if sp == 1 {
+            [2, 1, 0]
+        } else if sp == 2 {
+            [2, 3, 1, 0]
+        } else {
+            [2, 3, 4, 1, 0]
+        }
+        if !g.steps[x_cl.slot].axes.view_of().eq(exp_x_perm) { return .None }
+        if !g.steps[w_cl.slot].axes.view_of().eq(exp_w_perm) { return .None }
+        internal.push(x_cl.slot)
+        internal.push(w_cl.slot)
+        (xd, wd)
+    } else {
+        (x_cl, w_cl)
+    }
+
+    if !onnx_single_internal(x_deq.slot, is_output, uses, skip) { return .None }
+    if !onnx_single_internal(w_deq.slot, is_output, uses, skip) { return .None }
+    let .Some((x_q, x_scale, .Some(x_zp), _, _, xd_int)) =
+        onnx_match_dequantize_linear_core(g, x_deq.slot, is_output, uses, skip) else {
+        return .None
+    }
+    let .Some((w_q, w_scale, .Some(w_zp), _, _, wd_int)) =
+        onnx_match_dequantize_linear_core(g, w_deq.slot, is_output, uses, skip) else {
+        return .None
+    }
+    if !(g.steps[x_q.slot].dtype is .I8 | .U8) || !(g.steps[w_q.slot].dtype is .I8 | .U8) {
+        return .None
+    }
+    internal.push(x_deq.slot)
+    internal.push(w_deq.slot)
+    for sl in xd_int { internal.push(sl) }
+    for sl in wd_int { internal.push(sl) }
+
+    let bias_i32_opt: Option<Node> = match raw_bias_opt {
+        .None => .None
+        .Some(raw_b) => {
+            let .Some((b_i32, b_int)) = onnx_match_qlinear_conv_bias(
+                g, raw_b, x_scale, w_scale, is_output, uses, skip,
+            ) else {
+                return .None
+            }
+            for sl in b_int { internal.push(sl) }
+            .Some(b_i32)
+        }
+    }
+
+    .Some((
+        .QLinearConv {
+            x: x_q,
+            x_scale,
+            x_zp,
+            w: w_q,
+            w_scale,
+            w_zp,
+            y_scale,
+            y_zp,
+            bias: bias_i32_opt,
+            out_dt,
+            sp_rank: sp.to_u8(),
+            channels_first,
+            strides,
+            pads_b,
+            pads_e,
+            dilations,
+            groups,
+        },
+        move internal,
+    ))
+}
+
+priv fn onnx_emit_quantize_linear(
+    mut st: OnnxExportState,
+    g: Graph,
+    x: Node,
+    scale: Node,
+    zero_point: Option<Node>,
+    target_dt: DType,
+    axis: u64,
+    move out: str,
+) -> i64 {
+    let sc_dt = st.slot_dtype[scale.slot]
+    let in_dt: i64 = if sc_dt == ONNX_DTYPE_FLOAT16 || sc_dt == ONNX_DTYPE_BFLOAT16 {
+        sc_dt
+    } else {
+        ONNX_DTYPE_FLOAT
+    }
+    let xn = onnx_as_dtype(mut st, x, in_dt)
+    let scn = onnx_as_dtype(mut st, scale, in_dt)
+    let target_onnx = onnx_heme_to_dtype(target_dt)
+    let inputs: Vec<str> = [xn, scn]
+    match zero_point {
+        .Some(zp) => inputs.push(onnx_as_dtype(mut st, zp, target_onnx))
+        .None => {
+            if target_dt != .U8 {
+                let sc_sh = g.steps[scale.slot].shape.view_of()
+                let z_t = if sc_sh.len() == 1 && sc_sh[0] > 1 {
+                    TypedTensor.from_tensor(
+                        Tensor { dims: [sc_sh[0]], values: Vec.filled(sc_sh[0], 0.0f32) },
+                        target_dt,
+                    )
+                } else {
+                    TypedTensor.from_tensor(Tensor.scalar(0.0), target_dt)
+                }
+                inputs.push(onnx_emit_const_typed(mut st, z_t))
+            }
+        }
+    }
+    let attrs: Vec<OnnxAttr> = []
+    let sc_sh = g.steps[scale.slot].shape.view_of()
+    if sc_sh.len() == 1 && sc_sh[0] > 1 {
+        attrs.push(onnx_attr_int("axis", axis.to_i64()))
+    }
+    onnx_push_op(mut st, "QuantizeLinear", move inputs, move attrs, move out)
+    target_onnx
+}
+
+priv fn onnx_emit_dequantize_linear(
+    mut st: OnnxExportState,
+    g: Graph,
+    x: Node,
+    scale: Node,
+    zero_point: Option<Node>,
+    axis: u64,
+    out_dt: DType,
+    move out: str,
+) -> i64 {
+    let x_dt = st.slot_dtype[x.slot]
+    let out_onnx = onnx_heme_to_dtype(out_dt)
+    let xn = st.slot_name[x.slot].clone()
+    let scn = onnx_as_dtype(mut st, scale, out_onnx)
+    let inputs: Vec<str> = [xn, scn]
+    if zero_point is .Some(zp) {
+        inputs.push(onnx_as_dtype(mut st, zp, x_dt))
+    }
+    let attrs: Vec<OnnxAttr> = []
+    let sc_sh = g.steps[scale.slot].shape.view_of()
+    if sc_sh.len() == 1 && sc_sh[0] > 1 {
+        attrs.push(onnx_attr_int("axis", axis.to_i64()))
+    }
+    onnx_push_op(mut st, "DequantizeLinear", move inputs, move attrs, move out)
+    out_onnx
+}
+
+priv fn onnx_emit_matmul_integer(
+    mut st: OnnxExportState,
+    a: Node,
+    b: Node,
+    a_zp: Option<Node>,
+    b_zp: Option<Node>,
+    move out: str,
+) -> i64 {
+    let an = st.slot_name[a.slot].clone()
+    let bn = st.slot_name[b.slot].clone()
+    let a_dt = st.slot_dtype[a.slot]
+    let b_dt = st.slot_dtype[b.slot]
+    let inputs: Vec<str> = [an, bn]
+    if a_zp is .Some(az) {
+        inputs.push(onnx_as_dtype(mut st, az, a_dt))
+        if b_zp is .Some(bz) { inputs.push(onnx_as_dtype(mut st, bz, b_dt)) }
+    } else if b_zp is .Some(bz) {
+        inputs.push("")
+        inputs.push(onnx_as_dtype(mut st, bz, b_dt))
+    }
+    onnx_push_op(mut st, "MatMulInteger", move inputs, [], move out)
+    ONNX_DTYPE_INT32
+}
+
+priv fn onnx_emit_qlinear_matmul(
+    mut st: OnnxExportState,
+    a: Node,
+    a_scale: Node,
+    a_zp: Node,
+    b: Node,
+    b_scale: Node,
+    b_zp: Node,
+    y_scale: Node,
+    y_zp: Node,
+    out_dt: DType,
+    move out: str,
+) -> i64 {
+    let a_dt = st.slot_dtype[a.slot]
+    let b_dt = st.slot_dtype[b.slot]
+    let y_dt = onnx_heme_to_dtype(out_dt)
+    let inputs: Vec<str> = [
+        st.slot_name[a.slot].clone(),
+        onnx_as_float(mut st, a_scale),
+        onnx_as_dtype(mut st, a_zp, a_dt),
+        st.slot_name[b.slot].clone(),
+        onnx_as_float(mut st, b_scale),
+        onnx_as_dtype(mut st, b_zp, b_dt),
+        onnx_as_float(mut st, y_scale),
+        onnx_as_dtype(mut st, y_zp, y_dt),
+    ]
+    onnx_push_op(mut st, "QLinearMatMul", move inputs, [], move out)
+    y_dt
+}
+
+priv fn onnx_emit_qlinear_conv(
+    mut st: OnnxExportState,
+    g: Graph,
+    x: Node,
+    x_scale: Node,
+    x_zp: Node,
+    w: Node,
+    w_scale: Node,
+    w_zp: Node,
+    y_scale: Node,
+    y_zp: Node,
+    bias: Option<Node>,
+    out_dt: DType,
+    sp_rank: u8,
+    channels_first: bool,
+    strides: [u32; 3],
+    pads_b: [u32; 3],
+    pads_e: [u32; 3],
+    dilations: [u32; 3],
+    groups: u32,
+    move out: str,
+) -> i64 {
+    let sp = sp_rank.to_u64()
+    let x_dt = st.slot_dtype[x.slot]
+    let w_dt = st.slot_dtype[w.slot]
+    let y_dt = onnx_heme_to_dtype(out_dt)
+    let x_in = st.slot_name[x.slot].clone()
+    let w_in = st.slot_name[w.slot].clone()
+    let ws = g.steps[w.slot].shape.view_of()
+
+    let (x_cf, w_cf, k_dims): (str, str, Vec<i64>) = if channels_first {
+        let kd: Vec<i64> = Vec.with_capacity(sp)
+        for i in 0..sp { kd.push(ws[2 + i].to_i64()) }
+        (x_in, w_in, move kd)
+    } else if sp == 1 {
+        let xc = onnx_emit_transpose(mut st, x_in, [0i64, 2i64, 1i64], onnx_fresh_name(mut st, "_qncl"))
+        let wc = onnx_emit_transpose(mut st, w_in, [2i64, 1i64, 0i64], onnx_fresh_name(mut st, "_qoik"))
+        (xc, wc, [ws[0].to_i64()])
+    } else if sp == 2 {
+        let xc = onnx_emit_transpose(
+            mut st, x_in, [0i64, 3i64, 1i64, 2i64], onnx_fresh_name(mut st, "_qnchw"),
+        )
+        let wc = onnx_emit_transpose(
+            mut st, w_in, [3i64, 2i64, 0i64, 1i64], onnx_fresh_name(mut st, "_qoihw"),
+        )
+        (xc, wc, [ws[0].to_i64(), ws[1].to_i64()])
+    } else {
+        let xc = onnx_emit_transpose(
+            mut st, x_in, [0i64, 4i64, 1i64, 2i64, 3i64], onnx_fresh_name(mut st, "_qncdhw"),
+        )
+        let wc = onnx_emit_transpose(
+            mut st, w_in, [4i64, 3i64, 0i64, 1i64, 2i64], onnx_fresh_name(mut st, "_qoidhw"),
+        )
+        (xc, wc, [ws[0].to_i64(), ws[1].to_i64(), ws[2].to_i64()])
+    }
+
+    let st_i64: Vec<i64> = Vec.with_capacity(sp)
+    let dil_i64: Vec<i64> = Vec.with_capacity(sp)
+    let pad_i64: Vec<i64> = Vec.with_capacity(sp * 2)
+    for i in 0..sp {
+        st_i64.push(strides[i].to_i64())
+        dil_i64.push(dilations[i].to_i64())
+        pad_i64.push(pads_b[i].to_i64())
+    }
+    for i in 0..sp { pad_i64.push(pads_e[i].to_i64()) }
+
+    let inputs: Vec<str> = [
+        x_cf,
+        onnx_as_float(mut st, x_scale),
+        onnx_as_dtype(mut st, x_zp, x_dt),
+        w_cf,
+        onnx_as_float(mut st, w_scale),
+        onnx_as_dtype(mut st, w_zp, w_dt),
+        onnx_as_float(mut st, y_scale),
+        onnx_as_dtype(mut st, y_zp, y_dt),
+    ]
+    if bias is .Some(b) {
+        inputs.push(onnx_as_dtype(mut st, b, ONNX_DTYPE_INT32))
+    }
+    let attrs: Vec<OnnxAttr> = [
+        onnx_attr_int_list("kernel_shape", k_dims),
+        onnx_attr_int_list("strides", st_i64),
+        onnx_attr_int_list("pads", pad_i64),
+        onnx_attr_int_list("dilations", dil_i64),
+        onnx_attr_int("group", groups.to_i64()),
+    ]
+    if channels_first {
+        onnx_push_op(mut st, "QLinearConv", move inputs, move attrs, move out)
+    } else {
+        let y_cf = onnx_push_fresh(mut st, "_qconv", "QLinearConv", move inputs, move attrs)
+        let back_perm: Vec<i64> = if sp == 1 {
+            [0i64, 2i64, 1i64]
+        } else if sp == 2 {
+            [0i64, 2i64, 3i64, 1i64]
+        } else {
+            [0i64, 2i64, 3i64, 4i64, 1i64]
+        }
+        let _ = onnx_emit_transpose(mut st, y_cf, back_perm, move out)
+    }
+    y_dt
+}
+
+priv fn onnx_emit_quantized_leaf(
+    mut st: OnnxExportState,
+    q: QuantizedTensor,
+    preferred: str,
+    weight_dtype: Option<DType>,
+) -> (str, i64) {
+    let out = onnx_claim_name(mut st, preferred, "qweight")
+    if q.is_blockwise() {
+        let dt = weight_dtype ?? .F32
+        let tt = TypedTensor.from_tensor(q.dequantize(), dt)
+        st.initializers.push(onnx_typed_tensor_proto(out, tt))
+        return (move out, onnx_heme_to_dtype(dt))
+    }
+
+    let q_onnx_dt: i64 = if q.bits() == 4u8 || q.is_signed() {
+        ONNX_DTYPE_INT8
+    } else {
+        ONNX_DTYPE_UINT8
+    }
+    let q_bytes: Vec<u8> = if q.bits() == 4u8 {
+        let n = q.numel()
+        let raw = q.bytes()
+        let unpacked: Vec<u8> = Vec.with_capacity(n)
+        for idx in 0..n {
+            let byte = raw[idx / 2]
+            let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
+            let qv: i8 = if (nib & 0x08u8) != 0u8 {
+                (nib.to_i32() - 16).to_i8()
+            } else {
+                nib.to_i8()
+            }
+            unpacked.push_byte(qv.to_u8())
+        }
+        unpacked
+    } else {
+        q.bytes().to_vec()
+    }
+
+    let q_name = onnx_fresh_name(mut st, "${out}_q")
+    let sc_name = onnx_fresh_name(mut st, "${out}_scale")
+    let zp_name = onnx_fresh_name(mut st, "${out}_zp")
+    st.initializers.push(onnx_raw_tensor_proto(
+        q_name.clone(),
+        [d.to_i64() for d in q.shape()],
+        q_onnx_dt,
+        move q_bytes,
+    ))
+
+    let params = q.params()
+    let attrs: Vec<OnnxAttr> = []
+    if q.channel_axis() is .Some(ch_ax) {
+        let scales = [p.scale for p in params]
+        let zps: Vec<u8> = Vec.with_capacity(params.len())
+        for p in params {
+            let zb = if q_onnx_dt == ONNX_DTYPE_INT8 {
+                p.zero_point.to_i8().to_u8()
+            } else {
+                p.zero_point.to_u8()
+            }
+            zps.push_byte(zb)
+        }
+        st.initializers.push(onnx_f32_tensor_proto(sc_name, [scales.len()], scales))
+        st.initializers.push(onnx_raw_tensor_proto(
+            zp_name, [zps.len().to_i64()], q_onnx_dt, move zps,
+        ))
+        attrs.push(onnx_attr_int("axis", ch_ax.to_i64()))
+    } else {
+        let p = params[0]
+        let zb = if q_onnx_dt == ONNX_DTYPE_INT8 {
+            p.zero_point.to_i8().to_u8()
+        } else {
+            p.zero_point.to_u8()
+        }
+        st.initializers.push(onnx_f32_tensor_proto(sc_name, [], [p.scale]))
+        st.initializers.push(onnx_raw_tensor_proto(zp_name, [], q_onnx_dt, [zb]))
+    }
+
+    onnx_push_op(mut st, "DequantizeLinear", [q_name, sc_name, zp_name], move attrs, out.clone())
+    (move out, ONNX_DTYPE_FLOAT)
+}

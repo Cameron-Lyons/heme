@@ -593,9 +593,54 @@ pub fn QloraLinear.from_quantized(
     }
 }
 
-/// Quantizes `weight` (`[in_features, out_features]`) into compressed `QloraStorage` without
-/// allocating a dense `f32` weight constant in `Graph` (`base_weight` is a dummy `g.scalar(0.0)`).
-/// Use `forward_compressed_eager` for on-the-fly block-dequantized execution.
+/// Constructs a compressed `QloraLinear` layer directly from a 2D `[in_features, out_features]`
+/// `QuantizedTensor` stored in `Graph.quantized_weight` (zero dense `f32` weight constant in
+/// `Graph`). `forward` runs compressed in-graph via `Graph.quantized_matmul` and trains
+/// `lora_a`/`lora_b` end-to-end with `g.minimize` and `g.train_step()`.
+pub fn QloraLinear.from_quantized_compressed(
+    mut g: Graph,
+    move quantized_weight: QuantizedTensor,
+    bias: Option<Tensor>,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> QloraLinear fails { Error } {
+    adp_validate_lora_config(config)?
+    if quantized_weight.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: quantized_weight.rank() }
+    }
+    let in_features = quantized_weight.shape()[0]
+    let out_features = quantized_weight.shape()[1]
+    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
+    if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+    let base_weight = g.quantized_weight(quantized_weight.clone())
+    let (base_bias, has_bias) = match bias {
+        .Some(b) => (g.constant(b.clone()), true)
+        .None => (g.scalar(0.0), false)
+    }
+    let (lora_a, lora_b, dropout) =
+        adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
+    let scale = config.alpha / config.rank.to_f32()
+    QloraLinear {
+        quantized_weight,
+        base_weight,
+        base_bias,
+        has_bias,
+        lora_a,
+        lora_b,
+        dropout,
+        rank: config.rank,
+        alpha: config.alpha,
+        scale,
+        compressed_storage: .None,
+        is_compressed: true,
+    }
+}
+
+/// Quantizes `weight` (`[in_features, out_features]`) into compressed storage wired directly to
+/// `Graph.quantized_weight` without allocating a dense `f32` weight constant in `Graph`.
+/// Supports all `QloraQuantMode` formats (`Int4Symmetric`, `Int8Symmetric`, `Int8PerChannel`,
+/// `Nf4Blockwise`, `Nf4DoubleQuant`, `Int4Blockwise`, `Int8Blockwise`) for both in-graph
+/// compressed `forward` / `train_step` (via `Graph.quantized_matmul`) and `forward_compressed_eager`.
 pub fn QloraLinear.from_tensor_compressed(
     mut g: Graph,
     weight: Tensor,
@@ -609,10 +654,18 @@ pub fn QloraLinear.from_tensor_compressed(
     if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
     let in_features = weight.shape()[0]
     let out_features = weight.shape()[1]
+    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
     if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
     let storage = QloraStorage.quantize(weight, mode, block_size)?
-    let dummy_q = QuantizedTensor.quantize_i8_symmetric(Tensor.zeros([1, 1])?)?
-    let base_weight = g.scalar(0.0)
+    let q_tensor: QuantizedTensor = match mode {
+        .Int4Symmetric => QuantizedTensor.quantize_i4_symmetric(weight)?
+        .Int8Symmetric => QuantizedTensor.quantize_i8_symmetric(weight)?
+        .Int8PerChannel => QuantizedTensor.quantize_per_channel_i8(weight, 1)?
+        .Nf4Blockwise | .Nf4DoubleQuant | .Int4Blockwise | .Int8Blockwise => {
+            QuantizedTensor.from_qlora_storage(storage.clone())
+        }
+    }
+    let base_weight = g.quantized_weight(q_tensor.clone())
     let (base_bias, has_bias) = match bias {
         .Some(b) => (g.constant(b.clone()), true)
         .None => (g.scalar(0.0), false)
@@ -621,7 +674,7 @@ pub fn QloraLinear.from_tensor_compressed(
         adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
     let scale = config.alpha / config.rank.to_f32()
     QloraLinear {
-        quantized_weight: dummy_q,
+        quantized_weight: q_tensor,
         base_weight,
         base_bias,
         has_bias,
@@ -695,8 +748,18 @@ pub fn QloraLinear.from_tensor(
 }
 
 /// Forward pass through the frozen quantized base weight plus trainable fp32 LoRA A/B branch.
+/// In compressed mode (`is_compressed == true`), executes on-the-fly dequantized matrix
+/// multiplication via `Graph.quantized_matmul` with zero dense `f32` base weight allocation.
 pub fn QloraLinear.forward(layer: QloraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
-    if layer.is_compressed { fail .UnsupportedOp }
+    if layer.is_compressed {
+        let base = g.quantized_matmul(x, layer.base_weight)?
+        let base_out = if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
+        let h = cw_apply_opt_dropout(mut g, layer.dropout, x)?
+        let low = g.matmul(h, layer.lora_a)?
+        let up = g.matmul(low, layer.lora_b)?
+        let delta = g.mul(up, g.scalar(layer.scale))?
+        return g.add(base_out, delta)?
+    }
     adp_lora_forward(
         mut g, x, layer.base_weight, layer.base_bias, layer.has_bias,
         layer.lora_a, layer.lora_b, layer.dropout, layer.scale, false,
@@ -716,59 +779,63 @@ pub fn QloraLinear.forward_compressed_eager(
         .Some(st) => st.matmul_lhs_f32(x)?
         .None => {
             let q = layer.quantized_weight
-            let in_f = q.shape()[0]
-            let out_f = q.shape()[1]
-            if xs[xs.len() - 1] != in_f { fail .IncompatibleShapes }
-            let rows = x.numel() / in_f
-            let out_dims = xs.to_vec()
-            out_dims[out_dims.len() - 1] = out_f
-            let out = Vec.filled(elements(out_dims.view_of())?, 0.0f32)
-            let acc = Vec.filled(out_f, 0.0f64)
-            let xd = x.data()
-            for v in xd { if !v.is_finite() { fail .NonFinite } }
-            let raw = q.bytes()
-            let params = q.params()
-            let bits = q.bits()
-            let signed = q.is_signed()
-            let ch_ax = q.channel_axis()
-            for r in 0..rows {
-                for o in 0..out_f { acc[o] = 0.0 }
-                let xb = r * in_f
-                for k in 0..in_f {
-                    let xv = xd[xb + k].to_f64()
-                    let wb = k * out_f
-                    for o in 0..out_f {
-                        let idx = wb + o
-                        let p = match ch_ax {
-                            .Some(0) => params[k]
-                            .Some(1) => params[o]
-                            _ => params[0]
-                        }
-                        let wv: f64 = if bits == 4u8 {
-                            let byte = raw[idx / 2]
-                            let nib = if (idx & 1) == 0 {
-                                byte & 0x0Fu8
-                            } else {
-                                (byte >> 4) & 0x0Fu8
+            if q.block_storage is .Some(st) {
+                st.matmul_lhs_f32(x)?
+            } else {
+                let in_f = q.shape()[0]
+                let out_f = q.shape()[1]
+                if xs[xs.len() - 1] != in_f { fail .IncompatibleShapes }
+                let rows = x.numel() / in_f
+                let out_dims = xs.to_vec()
+                out_dims[out_dims.len() - 1] = out_f
+                let out = Vec.filled(elements(out_dims.view_of())?, 0.0f32)
+                let acc = Vec.filled(out_f, 0.0f64)
+                let xd = x.data()
+                for v in xd { if !v.is_finite() { fail .NonFinite } }
+                let raw = q.bytes()
+                let params = q.params()
+                let bits = q.bits()
+                let signed = q.is_signed()
+                let ch_ax = q.channel_axis()
+                for r in 0..rows {
+                    for o in 0..out_f { acc[o] = 0.0 }
+                    let xb = r * in_f
+                    for k in 0..in_f {
+                        let xv = xd[xb + k].to_f64()
+                        let wb = k * out_f
+                        for o in 0..out_f {
+                            let idx = wb + o
+                            let p = match ch_ax {
+                                .Some(0) => params[k]
+                                .Some(1) => params[o]
+                                _ => params[0]
                             }
-                            let qv: i32 = if (nib & 0x08u8) != 0u8 {
-                                nib.to_i32() - 16
+                            let wv: f64 = if bits == 4u8 {
+                                let byte = raw[idx / 2]
+                                let nib = if (idx & 1) == 0 {
+                                    byte & 0x0Fu8
+                                } else {
+                                    (byte >> 4) & 0x0Fu8
+                                }
+                                let qv: i32 = if (nib & 0x08u8) != 0u8 {
+                                    nib.to_i32() - 16
+                                } else {
+                                    nib.to_i32()
+                                }
+                                (qv - p.zero_point).to_f64() * p.scale.to_f64()
+                            } else if signed {
+                                (raw[idx].to_i8().to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
                             } else {
-                                nib.to_i32()
+                                (raw[idx].to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
                             }
-                            (qv - p.zero_point).to_f64() * p.scale.to_f64()
-                        } else if signed {
-                            (raw[idx].to_i8().to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
-                        } else {
-                            (raw[idx].to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
+                            acc[o] += xv * wv
                         }
-                        acc[o] += xv * wv
                     }
+                    let ob = r * out_f
+                    for o in 0..out_f { out[ob + o] = acc[o].to_f32() }
                 }
-                let ob = r * out_f
-                for o in 0..out_f { out[ob + o] = acc[o].to_f32() }
+                Tensor.from_vec(out_dims.view_of(), move out)?
             }
-            Tensor.from_vec(out_dims.view_of(), move out)?
         }
     }
 
@@ -798,7 +865,7 @@ pub fn QloraLinear.forward_compressed_eager(
 pub fn QloraLinear.weight_bytes(layer: QloraLinear) -> u64 {
     match layer.compressed_storage {
         .Some(st) => st.memory_bytes()
-        .None => layer.quantized_weight.bytes().len() + layer.quantized_weight.params().len() * 8
+        .None => layer.quantized_weight.memory_bytes()
     }
 }
 
