@@ -17,6 +17,7 @@ endif
 
 # --- Native backend dependency sets ---
 NATIVE := cuda/native
+METAL_NATIVE := metal/native
 CORE_HEADERS := \
 	$(NATIVE)/api.h \
 	$(NATIVE)/engine.hpp \
@@ -54,8 +55,8 @@ CUDA_HEADERS := \
 	$(NATIVE)/dag.cuh
 
 # --- Targets ---
-.PHONY: help test bench cuda cuda-toolkit test-native test-kernels test-cuda \
-	test-sanitizers check-lint check-budgets check-cuda verify clean
+.PHONY: help test bench cuda cuda-toolkit metal test-native test-kernels test-cuda \
+	test-metal test-sanitizers check-lint check-budgets check-cuda verify clean
 
 help:
 	@printf 'Targets:\n'
@@ -63,9 +64,11 @@ help:
 	@printf '  bench            Run CPU micro-benchmarks\n'
 	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s)\n' '$(CUDA_ARCH)'
 	@printf '  cuda-toolkit     Install CUDA 13 compiler/cuBLAS wheels into %s\n' '$(CUDA_CACHE)'
+	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS)\n'
 	@printf '  test-native      Run host C++ reference parity and cuBLAS layout tests\n'
 	@printf '  test-kernels     Run synchronized C++20 host tests of CUDA kernel bodies\n'
 	@printf '  test-cuda        Build CUDA library and run GPU parity tests\n'
+	@printf '  test-metal       Build Metal library and run Apple GPU parity tests\n'
 	@printf '  test-sanitizers  Run Blood and native C/C++ sanitizer, guard and VM lanes\n'
 	@printf '  check-lint       Assert zero Blood lint errors, warnings and advice findings\n'
 	@printf '  check-budgets    Assert zero heap allocations and buffer copies across CPU benchmarks\n'
@@ -81,6 +84,8 @@ bench:
 
 cuda: build/libheme_cuda.so
 
+metal: build/libheme_metal.dylib
+
 cuda-toolkit:
 	uv pip install --target "$(CUDA_CACHE)" 'nvidia-cuda-nvcc>=13,<14' \
 		'nvidia-cuda-cccl>=13,<14' 'nvidia-cublas>=13,<14'
@@ -93,6 +98,13 @@ build/libheme_cuda.so: $(NATIVE)/backend.cu $(CUDA_HEADERS) | build
 		{ echo 'Install a CUDA toolkit or run make cuda-toolkit first.'; exit 1; }
 	"$(NVCC)" -std=c++17 -O3 -arch=$(CUDA_ARCH) -shared -Xcompiler=-fPIC \
 		$(CUDA_FLAGS) $< $(CUBLAS) -o $@
+
+build/metal_kernels.inc: $(METAL_NATIVE)/kernels.metal | build
+	python3 -c 'import pathlib, sys; data = pathlib.Path(sys.argv[1]).read_bytes(); body = ",".join(str(b) for b in data) + ",0"; pathlib.Path(sys.argv[2]).write_text("static const unsigned char kHemeMetalSourceBytes[] = {" + body + "};\n", encoding="utf-8")' $< $@
+
+build/libheme_metal.dylib: $(METAL_NATIVE)/backend.mm build/metal_kernels.inc $(CORE_HEADERS) | build
+	clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -shared -fPIC \
+		-I build $< -framework Metal -framework MetalPerformanceShaders -framework Foundation -o $@
 
 build/libheme_reference.so: cuda/tests/reference.cpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC $< -o $@
@@ -112,6 +124,9 @@ test-kernels: build/kernel-test
 
 test-cuda: cuda
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_cuda.so
+
+test-metal: metal
+	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_metal.dylib
 
 check-lint:
 	@rc=0; out="$$(blood lint $(BLOOD_FLAGS) --json)" || rc=$$?; \
