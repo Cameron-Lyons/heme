@@ -1,0 +1,327 @@
+/// Unit and integration tests for `EarlyStopping`, `BestCheckpointTracker`,
+/// `MetricRecord`, `MetricHistory`, `JsonlLogBuffer`, `CsvLogBuffer`, and `Trainer`.
+namespace heme
+
+priv fn trnt_close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "EarlyStopping honors Min/Max modes, min_delta, patience, non-finite guards, and reset" {
+    let es_min = EarlyStopping.new(2, 0.01, .Min)?
+    assert es_min.best_value().is_none() && !es_min.should_stop()
+    assert !es_min.observe(1.0)
+    assert es_min.best_value() == .Some(1.0)
+    // Improvement smaller than min_delta -> bad_epochs = 1.
+    assert !es_min.observe(0.995)
+    assert es_min.bad_epochs() == 1
+    // Non-finite -> bad_epochs = 2, best_value uncorrupted.
+    assert !es_min.observe(std.f32.NAN)
+    assert es_min.best_value() == .Some(1.0) && es_min.bad_epochs() == 2
+    // Strict improvement beyond min_delta resets bad_epochs.
+    assert !es_min.observe(0.98)
+    assert es_min.best_value() == .Some(0.98) && es_min.bad_epochs() == 0
+    // 3 consecutive non-improving epochs exceed patience=2 -> stop!
+    assert !es_min.observe(0.98)
+    assert !es_min.observe(0.975)
+    assert es_min.observe(0.99)
+    assert es_min.should_stop()
+
+    es_min.reset()
+    assert es_min.best_value().is_none() && !es_min.should_stop() && es_min.bad_epochs() == 0
+
+    // Max mode with patience = 0 stops on the first non-improving observation.
+    let es_max = EarlyStopping.new(0, 0.05, .Max)?
+    assert !es_max.observe(0.5)
+    assert !es_max.observe(0.6)
+    assert es_max.observe(0.62)
+    assert es_max.best_value() == .Some(0.6) && es_max.should_stop()
+
+    assert (try EarlyStopping.new(1, -0.1, .Min)) is .Err(.InvalidHyperparameter)
+    assert (try EarlyStopping.new(1, std.f32.NAN, .Min)) is .Err(.InvalidHyperparameter)
+}
+
+test "BestCheckpointTracker captures and restores both Full and WeightsOnly snapshots" {
+    let g = Graph.new()
+    let x = g.data(Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?)
+    let y = g.data(Tensor.new([2, 1], [3.0, 7.0])?)
+    let w = g.parameter(Tensor.new([2, 1], [0.5, 0.5])?)
+    let pred = g.matmul(x, w)?
+    let loss = g.mse(pred, y)?
+    g.minimize(loss, .Sgd { lr: 0.05 })?
+
+    let tracker = BestCheckpointTracker.new(.Min, 0.0, .Full)?
+    assert tracker.best_bytes().is_none()
+    assert (try tracker.restore_best(mut g)) is .Err(.BadCheckpoint)
+
+    // Save at metric 0.5, reject worse metric 0.8, save at better metric 0.2.
+    assert tracker.maybe_save_epoch(g, 0, 0.5)?
+    assert tracker.save_count() == 1 && tracker.best_epoch() == .Some(0)
+    let _ = g.train_step()?
+    let best_w = g.read(w)?.data().to_vec()
+    assert tracker.maybe_save_epoch(g, 1, 0.2)?
+    assert tracker.save_count() == 2 && tracker.best_value() == .Some(0.2)
+    assert !tracker.maybe_save_epoch(g, 2, 0.3)?
+    assert !tracker.maybe_save_epoch(g, 3, std.f32.NAN)?
+    assert tracker.save_count() == 2
+
+    // Overwrite weights to garbage and restore best checkpoint -> exact match with best_w!
+    g.assign(w, Tensor.new([2, 1], [-99.0, 99.0])?)?
+    tracker.restore_best(mut g)?
+    assert g.read(w)?.data().eq(best_w)
+
+    // WeightsOnly tracker also restores parameter leaves cleanly onto a configured Graph!
+    let w_tracker = BestCheckpointTracker.new(.Max, 0.0, .WeightsOnly)?
+    assert w_tracker.maybe_save(g, 0.9)?
+    g.assign(w, Tensor.new([2, 1], [123.0, -456.0])?)?
+    w_tracker.restore_best(mut g)?
+    assert g.read(w)?.data().eq(best_w)
+}
+
+test "MetricRecord, MetricHistory, JsonlLogBuffer, and CsvLogBuffer format valid JSONL and CSV" {
+    let hist = MetricHistory.new()
+    let jsonl = JsonlLogBuffer.new()
+    let csv = CsvLogBuffer.new(["train_loss", "val_loss", "note,val"])?
+
+    let r0 = MetricRecord.new(0, 10, "train")
+    r0.add("train_loss", 1.25)
+    r0.add("val_loss", 1.5)
+    r0.add("train_loss", 1.0)
+    assert r0.get("train_loss") == .Some(1.0)
+    jsonl.log(r0)
+    csv.log(r0)
+    hist.push(move r0)
+
+    let r1 = MetricRecord.new(1, 20, "eval \"quoted\", phase")
+    r1.add("train_loss", 0.5)
+    r1.add("val_loss", std.f32.NAN)
+    jsonl.log(r1)
+    csv.log(r1)
+    hist.push(move r1)
+
+    // Every JSONL line parses strictly with std.json.Cursor!
+    let jlines = jsonl.lines()
+    assert jlines.len() == 2 && jsonl.len() == 2
+    for line in jlines {
+        let cur = std.json.Cursor.new(std.bytes.of_str(line))
+        assert cur.kind()? is .Object
+        let epoch_val = cur.field("epoch")?.as_u64()?
+        assert epoch_val == 0 || epoch_val == 1
+        let metrics_cur = cur.field("metrics")?
+        assert metrics_cur.kind()? is .Object
+    }
+    // Non-finite NaN encoded as JSON null.
+    assert jlines[1].contains("\"val_loss\":null")
+    assert jsonl.as_bytes().len() == jsonl.as_str().len()
+
+    // CSV header escaping, RFC 4180 cell quoting, missing/NaN cells empty.
+    let csv_text = csv.as_str()
+    let clines = csv_text.lines()
+    assert clines.len() == 3 && csv.len() == 2
+    assert clines[0] == "epoch,step,phase,train_loss,val_loss,\"note,val\""
+    assert clines[1].starts_with("0,10,train,")
+    assert clines[2].contains("\"eval \"\"quoted\"\", phase\"")
+    assert clines[2].ends_with(",,")
+
+    // History queries and summary.
+    let series = hist.series("train_loss")
+    assert series.len() == 2 && series[0].0 == 10 && series[1].0 == 20
+    assert hist.best("train_loss", .Min) == .Some((1, 0.5))
+    assert hist.best("train_loss", .Max) == .Some((0, 1.0))
+    assert hist.latest("train_loss") == .Some(0.5)
+    let summary = hist.format_summary()
+    assert summary.contains("MetricHistory (2 records)")
+    assert summary.contains("train_loss=0.5")
+
+    // CsvLogBuffer validation.
+    assert (try CsvLogBuffer.new([""])) is .Err(.InvalidHyperparameter)
+    assert (try CsvLogBuffer.new(["loss", "loss"])) is .Err(.DuplicateName)
+    assert (try CsvLogBuffer.new(["epoch"])) is .Err(.DuplicateName)
+}
+
+test "Trainer runs multi-epoch DataLoader train/eval loops with LR schedule, callbacks, and best restore" {
+    // Fit y = 2 * x0 - 3 * x1 across 16 samples (batch_size = 4 -> 4 train batches/epoch).
+    let x_vals: Vec<f32> = []
+    let y_vals: Vec<f32> = []
+    for i in 0..16 {
+        let a = (i.to_f32() - 8.0) * 0.25
+        let b = ((i * 3) % 7).to_f32() * 0.25 - 0.5
+        x_vals.push(a)
+        x_vals.push(b)
+        y_vals.push(2.0 * a - 3.0 * b)
+    }
+    let train_ds = TensorDataset.new(
+        Tensor.from_vec([16, 2], x_vals.clone())?,
+        .Some(Tensor.from_vec([16, 1], y_vals.clone())?),
+    )?
+    let eval_ds = TensorDataset.new(
+        Tensor.from_vec([8, 2], x_vals.view_of()[0..16].to_vec())?,
+        .Some(Tensor.from_vec([8, 1], y_vals.view_of()[0..8].to_vec())?),
+    )?
+    let train_loader = DataLoader.new(move train_ds, 4, shuffle: true, drop_last: true)?
+    let eval_loader = DataLoader.new(move eval_ds, 4, shuffle: false, drop_last: true)?
+
+    let g = Graph.new()
+    let x_in = g.data(Tensor.zeros([4, 2])?)
+    let y_in = g.data(Tensor.zeros([4, 1])?)
+    let w = g.parameter(Tensor.zeros([2, 1])?)
+    let pred = g.matmul(x_in, w)?
+    let loss = g.mse(pred, y_in)?
+    g.minimize(loss, .Adam { lr: 0.1 })?
+
+    let trainer = Trainer.new(
+        epochs: 20,
+        seed: 7,
+        restore_best_on_finish: true,
+    )?
+    trainer.with_extended_lr_schedule(.Wsd {
+        base_lr: 0.2,
+        min_lr: 0.02,
+        warmup_steps: 4,
+        stable_steps: 36,
+        decay_steps: 40,
+    })?
+    trainer.with_checkpoint_tracker(BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+    trainer.with_csv_logger(CsvLogBuffer.new(["train_loss", "eval_loss", "lr"])?)
+
+    let step_lrs: Vec<f32> = []
+    let epoch_count: u64 = 0
+    let summaries = trainer.fit_with_callbacks(
+        mut g,
+        x_in,
+        .Some(y_in),
+        mut train_loader,
+        mut .Some(move eval_loader),
+        { _step, _loss, lr => step_lrs.push(lr) },
+        { _sum, _graph =>
+            epoch_count += 1
+            true
+        },
+    )?
+
+    assert summaries.len() == 20
+    assert epoch_count == 20
+    assert step_lrs.len() == 80
+    // Verify WSD schedule drove LR from 0.0 at step 0 up to 0.2 at step 4 and decayed at end!
+    assert trnt_close(step_lrs[0], 0.0, 1.0e-6)
+    assert trnt_close(step_lrs[4], 0.2, 1.0e-6)
+    assert step_lrs[79] < 0.05
+
+    // Loss drops sharply and parameters approach [2.0, -3.0].
+    let first_eval = summaries[0].eval_loss ?? 999.0
+    let last_eval = summaries[19].eval_loss ?? 999.0
+    assert last_eval < first_eval * 0.05
+    assert trnt_close(g.read(w)?.at([0, 0])?, 2.0, 0.15)
+    assert trnt_close(g.read(w)?.at([1, 0])?, -3.0, 0.15)
+    assert g.is_training()
+
+    // Structured JSONL & CSV logs contain all 20 valid epoch records.
+    assert trainer.history().len() == 20
+    assert trainer.jsonl_log().len() == 20
+    let jlines = trainer.jsonl_log().lines()
+    assert jlines.len() == 20
+    let parsed0 = std.json.Cursor.new(std.bytes.of_str(jlines[0]))
+    assert parsed0.field("epoch")?.as_u64()? == 0
+    if trainer.csv_log() is .Some(csv) {
+        assert csv.len() == 20
+    } else {
+        assert false
+    }
+}
+
+test "Trainer supports IndexedDataLoader, EarlyStopping, ReduceOnPlateau, and callback halt" {
+    // 2-class classification via IndexedDataLoader + one_hot + cross_entropy.
+    let x_t = Tensor.new([8, 2], [
+        1.0, 0.0,   1.2, 0.1,   0.9, -0.1,  1.1, 0.2,
+        -1.0, 0.0, -1.2, -0.1, -0.9, 0.1,  -1.1, -0.2,
+    ])?
+    let y_i = IndexTensor.new([8], [0, 0, 0, 0, 1, 1, 1, 1])?
+    let idx_ds = IndexedDataset.new(move x_t, move y_i)?
+    let idx_loader = IndexedDataLoader.new(move idx_ds, 4, shuffle: true, drop_last: true)?
+
+    let g = Graph.new()
+    let x_in = g.data(Tensor.zeros([4, 2])?)
+    let y_in = g.index_input(IndexTensor.zeros([4])?)?
+    let w = g.parameter(Tensor.zeros([2, 2])?)
+    let logits = g.matmul(x_in, w)?
+    let oh = g.one_hot(y_in, 2)?
+    let loss = g.cross_entropy(logits, oh)?
+    g.minimize(loss, .Sgd { lr: 0.5 })?
+
+    let trainer = Trainer.new(epochs: 15, seed: 3)?
+    let seq = SequentialLrSchedule.from_core(.Constant(0.5))?
+    seq.add_core_segment(10, .Constant(0.25))?
+    trainer.with_sequential_lr_schedule(move seq)
+    trainer.with_checkpoint_tracker(BestCheckpointTracker.new(.Min, 0.0, .WeightsOnly)?)
+
+    // Stop early from epoch callback after epoch 6 (7 epochs total).
+    let summaries = trainer.fit_indexed_with_callbacks(
+        mut g,
+        x_in,
+        y_in,
+        mut idx_loader,
+        mut .None,
+        { _, _, _ => {} },
+        { s, _g => s.epoch < 6 },
+    )?
+    assert summaries.len() == 7
+    assert summaries[6].train_loss < summaries[0].train_loss
+    assert trnt_close(summaries[6].lr, 0.25, 1.0e-6)
+    trainer.restore_best(mut g)?
+
+    // EarlyStopping + ReduceOnPlateau test with zero-gradient plateau (lr=0 or huge min_delta).
+    let g2 = Graph.new()
+    let x2 = g2.data(Tensor.ones([2, 1])?)
+    let y2 = g2.data(Tensor.ones([2, 1])?)
+    let w2 = g2.parameter(Tensor.ones([1, 1])?)
+    let l2 = g2.mse(g2.matmul(x2, w2)?, y2)?
+    g2.minimize(l2, .Sgd { lr: 0.1 })?
+    let ds2 = TensorDataset.new(Tensor.ones([4, 1])?, .Some(Tensor.ones([4, 1])?))?
+    let dl2 = DataLoader.new(move ds2, 2, .{})?
+
+    let t2 = Trainer.new(epochs: 20, seed: 1)?
+    t2.with_plateau_scheduler(ReduceOnPlateau.new(0.1, 0.5, 1, 0.01, 0.0)?)
+    t2.with_early_stopping(EarlyStopping.new(2, 0.0, .Min)?)
+    let sums2 = t2.fit(mut g2, x2, .Some(y2), mut dl2, mut .None)?
+    // Epoch 0 sets best=0.0; epochs 1, 2, 3 are non-improving -> patience 2 exceeded at epoch 3 (4 epochs).
+    assert sums2.len() == 4
+    assert sums2[3].stopped_early
+    // ReduceOnPlateau (patience=1) reduced LR from 0.1 -> 0.05 on epoch 2!
+    assert trnt_close(sums2[2].lr, 0.05, 1.0e-6)
+
+    // Validation errors and skip_partial_batches + resumed multi-call fit.
+    assert (try Trainer.new(epochs: 0)) is .Err(.InvalidHyperparameter)
+    let g_unconf = Graph.new()
+    let u_in = g_unconf.data(Tensor.ones([2, 1])?)
+    let u_ds = TensorDataset.new(Tensor.ones([2, 1])?, .None)?
+    let u_dl = DataLoader.new(move u_ds, 2, .{})?
+    let t_err = Trainer.new(epochs: 1)?
+    assert (try t_err.fit(mut g_unconf, u_in, .None, mut u_dl, mut .None)) is .Err(.NoOptimizer)
+
+    // Partial trailing batch rejected when skip_partial_batches == false, skipped when true.
+    let g3 = Graph.new()
+    let x3 = g3.data(Tensor.ones([2, 1])?)
+    let y3 = g3.index_input(IndexTensor.zeros([2])?)?
+    let w3 = g3.parameter(Tensor.zeros([1, 2])?)
+    let l3 = g3.cross_entropy(g3.matmul(x3, w3)?, g3.one_hot(y3, 2)?)?
+    g3.minimize(l3, .Sgd { lr: 0.1 })?
+
+    let ds3_a = IndexedDataset.new(Tensor.ones([5, 1])?, IndexTensor.new([5], [0, 1, 0, 1, 0])?)?
+    let dl3_strict = IndexedDataLoader.new(move ds3_a, 2, drop_last: false)?
+    let t_strict = Trainer.new(epochs: 1, skip_partial_batches: false)?
+    assert (try t_strict.fit_indexed(mut g3, x3, y3, mut dl3_strict, mut .None))
+        is .Err(.IncompatibleShapes)
+
+    let ds3_b = IndexedDataset.new(Tensor.ones([5, 1])?, IndexTensor.new([5], [0, 1, 0, 1, 0])?)?
+    let ds3_eval = IndexedDataset.new(Tensor.ones([4, 1])?, IndexTensor.new([4], [0, 1, 0, 1])?)?
+    let dl3_skip = IndexedDataLoader.new(move ds3_b, 2, drop_last: false)?
+    let dl3_eval = IndexedDataLoader.new(move ds3_eval, 2, drop_last: true)?
+    let t_skip = Trainer.new(epochs: 2, skip_partial_batches: true)?
+    t_skip.with_lr_schedule(.Constant(0.1))?
+    let s3_a = t_skip.fit_indexed(mut g3, x3, y3, mut dl3_skip, mut .Some(move dl3_eval))?
+    assert s3_a.len() == 2 && s3_a[0].train_batches == 2 && s3_a[0].eval_batches == 2
+    assert s3_a[0].eval_loss.is_some()
+    // Resuming fit_indexed continues epoch numbering (2, 3) and global_step (4 -> 8).
+    let s3_b = t_skip.fit_indexed(mut g3, x3, y3, mut dl3_skip, mut .None)?
+    assert s3_b.len() == 2 && s3_b[0].epoch == 2 && s3_b[1].epoch == 3
+    assert t_skip.epochs_completed() == 4 && t_skip.global_step() == 8
+}
