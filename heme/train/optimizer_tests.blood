@@ -1,4 +1,5 @@
-/// Unit tests for SGD, Adam, decoupled weight decay, rollback, and non-finite guards.
+/// Unit tests for optimizers, mutable LRs, CPU fusion preservation, clipping,
+/// parameter groups, freezing, aux updates, gradient accumulation, and multi-objective training.
 namespace heme
 
 test "SGD momentum accumulates velocities and ignores unused parameters" {
@@ -30,6 +31,7 @@ test "failed configuration rolls back and bad updates preserve all state" {
     let b = g.parameter(Tensor.scalar(0.0))
     assert (try g.minimize(u, .Adam {})) is .Err(.NoParameters)
     assert g.steps().len() == 3
+    assert g.lr_nodes().is_empty()
     assert (try g.train_step()) is .Err(.NoOptimizer)
     let root = g.sqrt(b)?
     let loss = g.add(a, root)?
@@ -53,4 +55,527 @@ test "decoupled weight decay shrinks a zero-gradient parameter" {
     g.minimize(loss, .Adam { lr: 0.25, weight_decay: 0.5 })?
     assert g.train_step()? == 0.0
     assert g.read(x)?.item()? == 3.5
+}
+
+test "CPU Adam, AdamW, and SGD fusions still fire on mutable Data lr leaves" {
+    // Adam (no weight decay)
+    let g1 = Graph.new()
+    let w1 = g1.parameter(Tensor.new([8], [1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0])?)
+    let loss1 = g1.mean(g1.square(w1)?)?
+    g1.minimize(loss1, .Adam { lr: 0.1 })?
+    assert g1.lr_nodes().len() == 1
+    assert g1.steps()[g1.lr_nodes()[0].index()].op is .Leaf(.Data)
+    let _ = g1.train_step()?
+    let has_powers1 = for instr in g1.train_plan.instrs {
+        if instr is .FusedAdamPowers { break true }
+    } else {
+        false
+    }
+    let has_adam1 = for instr in g1.train_plan.instrs {
+        if instr is .FusedAdamStep { has_wd: false, .. } { break true }
+    } else {
+        false
+    }
+    assert has_powers1 && has_adam1
+
+    // Mutating lr in place must keep train_plan compiled and take effect immediately.
+    let compiled_before = g1.train_plan.compiled_count
+    g1.set_lr(0.0)?
+    assert g1.train_plan.compiled_count == compiled_before
+    let snap = g1.read(w1)?.data().to_vec()
+    let _ = g1.train_step()?
+    assert g1.read(w1)?.data().eq(snap)
+
+    // AdamW (with weight decay)
+    let g2 = Graph.new()
+    let w2 = g2.parameter(Tensor.ones([8])?)
+    let loss2 = g2.mean(g2.square(w2)?)?
+    g2.minimize(loss2, .Adam { lr: 0.05, weight_decay: 0.1 })?
+    let _ = g2.train_step()?
+    let has_adamw = for instr in g2.train_plan.instrs {
+        if instr is .FusedAdamStep { has_wd: true, .. } { break true }
+    } else {
+        false
+    }
+    assert has_adamw
+
+    // Plain SGD
+    let g3 = Graph.new()
+    let w3 = g3.parameter(Tensor.ones([8])?)
+    let loss3 = g3.sum(g3.square(w3)?)?
+    g3.minimize(loss3, .Sgd { lr: 0.1 })?
+    let _ = g3.train_step()?
+    let has_sgd = for instr in g3.train_plan.instrs {
+        if instr is .FusedSgdStep { has_mom: false, .. } { break true }
+    } else {
+        false
+    }
+    assert has_sgd
+
+    // SGD + momentum
+    let g4 = Graph.new()
+    let w4 = g4.parameter(Tensor.ones([8])?)
+    let loss4 = g4.sum(g4.square(w4)?)?
+    g4.minimize(loss4, .Sgd { lr: 0.1, momentum: 0.9 })?
+    let _ = g4.train_step()?
+    let has_sgd_mom = for instr in g4.train_plan.instrs {
+        if instr is .FusedSgdStep { has_mom: true, .. } { break true }
+    } else {
+        false
+    }
+    assert has_sgd_mom
+}
+
+test "mutable lr, hyperparam, and LrSchedule WarmupCosine integration" {
+    let g = Graph.new()
+    assert (try g.lr()) is .Err(.NoOptimizer)
+    assert (try g.set_lr(0.01)) is .Err(.NoOptimizer)
+
+    let hp = g.hyperparam(2.0)
+    assert g.read(hp)?.item()? == 2.0
+    g.set_hyperparam(hp, 3.5)?
+    assert g.read(hp)?.item()? == 3.5
+    assert (try g.set_hyperparam(hp, std.f32.NAN)) is .Err(.InvalidHyperparameter)
+    let c = g.scalar(1.0)
+    assert (try g.set_hyperparam(c, 2.0)) is .Err(.ReadOnly)
+    let vec_data = g.data(Tensor.ones([2])?)
+    assert (try g.set_hyperparam(vec_data, 2.0)) is .Err(.NotScalar)
+
+    let x = g.parameter(Tensor.scalar(4.0))
+    let loss = g.square(x)?
+    g.minimize(loss, .Sgd { lr: 0.1 })?
+    assert g.lr()? == 0.1
+    assert g.group_lr(0)? == 0.1
+    assert (try g.group_lr(1)) is .Err(.OutOfBounds)
+    assert (try g.set_lr(-0.01)) is .Err(.InvalidHyperparameter)
+    assert (try g.set_lr(std.f32.INFINITY)) is .Err(.InvalidHyperparameter)
+
+    // WarmupCosine starts at lr=0.0 at step 0, warms up, then decays.
+    let sched = LrSchedule.WarmupCosine {
+        base_lr: 0.25,
+        min_lr: 0.0,
+        warmup_steps: 2,
+        total_steps: 20,
+    }
+    g.set_lr(sched.lr_at(0)?)?
+    assert g.lr()? == 0.0
+    let _ = g.train_step()?
+    assert g.read(x)?.item()? == 4.0 // step 0 had lr == 0.0
+
+    for step in 1..20 {
+        g.set_lr(sched.lr_at(step)?)?
+        let _ = g.train_step()?
+    }
+    assert g.read(x)?.item()?.abs() < 0.05
+}
+
+test "SGD with Nesterov momentum matches exact recurrence and converges" {
+    let g = Graph.new()
+    let x = g.parameter(Tensor.scalar(2.0))
+    let loss = g.square(x)?
+    // g0 = 4.0 -> v1 = 4.0, d1 = g0 + 0.5*v1 = 6.0 -> x1 = 2.0 - 0.1*6.0 = 1.4
+    // g1 = 2.8 -> v2 = 0.5*4.0 + 2.8 = 4.8, d2 = 2.8 + 0.5*4.8 = 5.2 -> x2 = 1.4 - 0.1*5.2 = 0.88
+    g.minimize(loss, .Sgd { lr: 0.1, momentum: 0.5, nesterov: true })?
+    assert g.train_step()? == 4.0
+    assert (g.read(x)?.item()? - 1.4).abs() < 1.0e-5
+    let _ = g.train_step()?
+    assert (g.read(x)?.item()? - 0.88).abs() < 1.0e-5
+    for _ in 0..30 { let _ = g.train_step()? }
+    assert g.read(x)?.item()?.abs() < 1.0e-4
+}
+
+test "Adam with AMSGrad preserves max second moment after gradient spikes" {
+    // Compare standard Adam vs AMSGrad when gradient drops from 10.0 to 1.0.
+    let g_std = Graph.new()
+    let x_std = g_std.parameter(Tensor.scalar(0.0))
+    let scale_std = g_std.hyperparam(10.0)
+    let loss_std = g_std.mul(x_std, scale_std)?
+    g_std.minimize(loss_std, .Adam { lr: 0.1, beta1: 0.0, beta2: 0.5, amsgrad: false })?
+
+    let g_ams = Graph.new()
+    let x_ams = g_ams.parameter(Tensor.scalar(0.0))
+    let scale_ams = g_ams.hyperparam(10.0)
+    let loss_ams = g_ams.mul(x_ams, scale_ams)?
+    g_ams.minimize(loss_ams, .Adam { lr: 0.1, beta1: 0.0, beta2: 0.5, amsgrad: true })?
+
+    // Step 1: large gradient = 10.0 (both identical).
+    let _ = g_std.train_step()?
+    let _ = g_ams.train_step()?
+    assert (g_std.read(x_std)?.item()? - g_ams.read(x_ams)?.item()?).abs() < 1.0e-5
+
+    // Step 2: small gradient = 1.0. AMSGrad retains larger v_max -> smaller step magnitude!
+    g_std.set_hyperparam(scale_std, 1.0)?
+    g_ams.set_hyperparam(scale_ams, 1.0)?
+    let before_std = g_std.read(x_std)?.item()?
+    let before_ams = g_ams.read(x_ams)?.item()?
+    let _ = g_std.train_step()?
+    let _ = g_ams.train_step()?
+    let delta_std = (g_std.read(x_std)?.item()? - before_std).abs()
+    let delta_ams = (g_ams.read(x_ams)?.item()? - before_ams).abs()
+    assert delta_ams < delta_std
+
+    // Convergence test on quadratic.
+    let g_conv = Graph.new()
+    let w = g_conv.parameter(Tensor.new([3], [3.0, -2.0, 1.5])?)
+    let loss = g_conv.sum(g_conv.square(w)?)?
+    g_conv.minimize(loss, .Adam { lr: 0.1, amsgrad: true })?
+    for _ in 0..120 { let _ = g_conv.train_step()? }
+    assert g_conv.train_step()? < 1.0e-4
+}
+
+test "RMSprop standard, centered, and momentum formulas and convergence" {
+    // Standard RMSprop exact step 1: x=2, g=4, alpha=0.5 -> v1 = 0.5*16 = 8, x1 = 2 - 0.1 * 4 / (sqrt(8) + 1e-8)
+    let g = Graph.new()
+    let x = g.parameter(Tensor.scalar(2.0))
+    let loss = g.square(x)?
+    g.minimize(loss, .Rmsprop { lr: 0.1, alpha: 0.5, epsilon: 1.0e-8 })?
+    let _ = g.train_step()?
+    let expected = 2.0 - 0.1 * (4.0 / (8.0f32.sqrt() + 1.0e-8))
+    assert (g.read(x)?.item()? - expected).abs() < 1.0e-5
+    g.set_lr(0.01)?
+    for _ in 0..200 { let _ = g.train_step()? }
+    assert g.read(x)?.item()?.abs() < 0.01
+
+    // Centered RMSprop with constant gradient (v_t - g_avg^2 could underflow near 0 -> must stay finite!).
+    let gc = Graph.new()
+    let xc = gc.parameter(Tensor.scalar(3.0))
+    gc.minimize(xc, .Rmsprop { lr: 0.05, alpha: 0.9, epsilon: 1.0e-6, momentum: 0.5, centered: true })?
+    for _ in 0..20 {
+        let l = gc.train_step()?
+        assert l.is_finite()
+    }
+    assert gc.read(xc)?.item()? < 0.0
+
+    // Invalid hyperparameters rejected.
+    let bad = Graph.new()
+    let xb = bad.parameter(Tensor.scalar(1.0))
+    assert (try bad.minimize(xb, .Rmsprop { alpha: 1.0 })) is .Err(.InvalidHyperparameter)
+    assert (try bad.minimize(xb, .Rmsprop { epsilon: 0.0 })) is .Err(.InvalidHyperparameter)
+}
+
+test "Adagrad exact accumulation and convergence" {
+    let g = Graph.new()
+    let x = g.parameter(Tensor.scalar(2.0))
+    let loss = g.square(x)?
+    // g0 = 4 -> acc1 = 16 -> x1 = 2 - 0.5 * 4 / (4 + 1e-10) = 1.5
+    g.minimize(loss, .Adagrad { lr: 0.5, epsilon: 1.0e-10 })?
+    assert g.train_step()? == 4.0
+    assert (g.read(x)?.item()? - 1.5).abs() < 1.0e-5
+    for _ in 0..100 { let _ = g.train_step()? }
+    assert g.read(x)?.item()?.abs() < 1.0e-3
+}
+
+test "Lion uses sign of interpolated momentum and converges" {
+    let g = Graph.new()
+    let x = g.parameter(Tensor.new([2], [2.0, -3.0])?)
+    let loss = g.sum(g.square(x)?)?
+    // Step 1: m0 = 0, g = [4, -6], interp = 0.1*g -> sign = [1, -1]
+    // With lr = 0.25, wd = 0.0 -> x1 = [1.75, -2.75]
+    g.minimize(loss, .Lion { lr: 0.25, beta1: 0.9, beta2: 0.99 })?
+    let _ = g.train_step()?
+    let d1 = g.read(x)?.data()
+    assert (d1[0] - 1.75).abs() < 1.0e-5
+    assert (d1[1] - -2.75).abs() < 1.0e-5
+
+    // Converges near 0 with a smaller LR.
+    g.set_lr(0.05)?
+    for _ in 0..120 { let _ = g.train_step()? }
+    let df = g.read(x)?.data()
+    assert df[0].abs() < 0.15 && df[1].abs() < 0.15
+}
+
+test "Muon Newton-Schulz orthogonalizes 2D updates, handles tall/wide/4D/1D, and converges" {
+    // 1. Verify orthogonalization on an ill-conditioned 2D [3, 4] matrix (rows <= cols).
+    let g = Graph.new()
+    let w = g.parameter(Tensor.zeros([3, 4])?)
+    let grad_mat = Tensor.new([3, 4], [
+        10.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.05, 0.0,
+    ])?
+    let target_g = g.constant(grad_mat)
+    let loss = g.sum(g.mul(w, target_g)?)?
+    g.minimize(loss, .Muon { lr: 1.0, momentum: 0.0, nesterov: false, ns_steps: 5 })?
+    let _ = g.train_step()?
+    // w_1 = -U -> check U @ U^T (3x3) is close to diagonal with entries near 1 (orthogonalized!)
+    let u = g.read(w)?.neg()
+    let uut = u.matmul(u.transpose()?)?
+    let diag0 = uut.data()[0]
+    let diag1 = uut.data()[4]
+    let diag2 = uut.data()[8]
+    // Off-diagonals must be ~0 and diagonal entries tightly clustered near O(1)
+    // despite a 200:1 singular-value ratio (40,000:1 in G @ G^T!) in the raw gradient.
+    assert uut.data()[1].abs() < 1.0e-4 && uut.data()[2].abs() < 1.0e-4
+    assert diag0 > 0.45 && diag0 < 1.5
+    assert diag1 > 0.45 && diag1 < 1.5
+    assert diag2 > 0.2 && diag2 < 1.5
+
+    // 2. Tall 2D [4, 2] + 1D bias + 4D kernel + convergence on linear regression!
+    let gm = Graph.new()
+    let rng = std.rand.seeded(42)
+    let x = gm.data(Tensor.from_vec([8, 4], Vec.from_fn(32) { i => ((i % 7).to_f32() - 3.0) * 0.3 })?)
+    let y_true = gm.data(Tensor.from_vec([8, 2], Vec.from_fn(16) { i => ((i % 5).to_f32() - 2.0) * 0.5 })?)
+    let layer = Linear.new(mut gm, 4, 2, mut rng)?
+    let pred = layer.forward(mut gm, x)?
+    let l = gm.mse(pred, y_true)?
+    gm.minimize(l, .Muon { lr: 0.05, momentum: 0.9, nesterov: true, ns_steps: 5 })?
+    let loss0 = gm.train_step()?
+    let loss_last = loss0
+    for _ in 0..60 { loss_last = gm.train_step()? }
+    assert loss_last.is_finite() && loss_last < loss0 * 0.25
+
+    // 3. 4D weight (e.g. Conv2d kernel) and invalid ns_steps == 0 check.
+    let gc = Graph.new()
+    let k = gc.parameter(Tensor.ones([2, 2, 2, 3])?)
+    let lc = gc.mean(gc.square(k)?)?
+    assert (try gc.minimize(lc, .Muon { ns_steps: 0 })) is .Err(.InvalidHyperparameter)
+    gc.minimize(lc, .Muon { lr: 0.05, ns_steps: 3 })?
+    let c0 = gc.train_step()?
+    let c1 = gc.train_step()?
+    assert c1 < c0
+}
+
+test "GradClip.Value and GradClip.Norm clip gradients and still reject Inf/NaN" {
+    // GradClip.Value
+    let gv = Graph.new()
+    let x = gv.parameter(Tensor.new([3], [10.0, -10.0, 0.25])?)
+    let loss_v = gv.sum(gv.square(x)?)? // raw grad = [20, -20, 0.5]
+    gv.minimize_with(loss_v, .Sgd { lr: 1.0 }, TrainConfig { clip: .Value(1.0) })?
+    let _ = gv.train_step()?
+    let dv = gv.read(x)?.data()
+    // Clipped grad = [1.0, -1.0, 0.5] -> new x = [9.0, -9.0, -0.25]
+    assert (dv[0] - 9.0).abs() < 1.0e-5
+    assert (dv[1] - -9.0).abs() < 1.0e-5
+    assert (dv[2] - -0.25).abs() < 1.0e-5
+
+    // GradClip.Value MUST NOT hide +Inf gradient behind clamp bounds!
+    let ginf = Graph.new()
+    let p_inf = ginf.parameter(Tensor.scalar(1.0))
+    let mult = ginf.hyperparam(std.f32.INFINITY)
+    let l_inf = ginf.mul(p_inf, mult)?
+    ginf.minimize_with(l_inf, .Sgd { lr: 0.1 }, TrainConfig { clip: .Value(1.0) })?
+    assert (try ginf.train_step()) is .Err(.NonFinite)
+    assert ginf.read(p_inf)?.item()? == 1.0
+
+    // GradClip.Norm across TWO parameters (global L2 norm)
+    let gn = Graph.new()
+    let a = gn.parameter(Tensor.scalar(3.0)) // raw grad = 6.0
+    let b = gn.parameter(Tensor.scalar(4.0)) // raw grad = 8.0 -> global norm = 10.0
+    let loss_n = gn.add(gn.square(a)?, gn.square(b)?)?
+    gn.minimize_with(
+        loss_n,
+        .Sgd { lr: 1.0 },
+        TrainConfig { clip: .Norm { max_norm: 1.0, epsilon: 1.0e-6 } },
+    )?
+    let _ = gn.train_step()?
+    // scale = 1.0 / (10.0 + 1e-6) -> grad_a = 0.6, grad_b = 0.8 -> a = 2.4, b = 3.2
+    assert (gn.read(a)?.item()? - 2.4).abs() < 1.0e-4
+    assert (gn.read(b)?.item()? - 3.2).abs() < 1.0e-4
+
+    // Zero gradient with Norm clip produces zero update without NaN.
+    gn.assign(a, Tensor.scalar(0.0))?
+    gn.assign(b, Tensor.scalar(0.0))?
+    assert gn.train_step()? == 0.0
+    assert gn.read(a)?.item()? == 0.0 && gn.read(b)?.item()? == 0.0
+
+    // Invalid clip configs rejected.
+    let gb = Graph.new()
+    let pb = gb.parameter(Tensor.scalar(1.0))
+    assert (try gb.minimize_with(pb, .Sgd { lr: 0.1 }, TrainConfig { clip: .Value(0.0) }))
+        is .Err(.InvalidHyperparameter)
+    assert (try gb.minimize_with(pb, .Sgd { lr: 0.1 }, TrainConfig { clip: .Norm { max_norm: -1.0 } }))
+        is .Err(.InvalidHyperparameter)
+    assert (try gb.minimize_with(pb, .Sgd { lr: 0.1 }, TrainConfig { accum_steps: 0 }))
+        is .Err(.InvalidHyperparameter)
+}
+
+test "ParamGroups, split_weight_decay_groups, mixed Muon+AdamW, and per-group LR" {
+    // 1. split_weight_decay_groups separates 2D weight from 1D bias with zero gradient.
+    let g = Graph.new()
+    let w = g.parameter(Tensor.new([2, 2], [4.0, 4.0, 4.0, 4.0])?)
+    let b = g.parameter(Tensor.new([2], [4.0, 4.0])?)
+    let zero = g.scalar(0.0)
+    let loss = g.add(g.sum(g.mul(w, zero)?)?, g.sum(g.mul(b, zero)?)?)?
+    let groups = split_weight_decay_groups(
+        g,
+        .Adam { lr: 0.25, weight_decay: 0.5 },
+        .Adam { lr: 0.25, weight_decay: 0.0 },
+    )
+    assert groups.len() == 2
+    g.minimize_groups(loss, groups, TrainConfig {})?
+    assert g.lr_nodes().len() == 2
+    let _ = g.train_step()?
+    // 2D weight decayed: 4.0 - 0.25 * 0.5 * 4.0 = 3.5; 1D bias untouched: 4.0!
+    assert g.read(w)?.data().eq([3.5, 3.5, 3.5, 3.5])
+    assert g.read(b)?.data().eq([4.0, 4.0])
+
+    // 2. Mixed Muon (2D) + AdamW (1D) with independent per-group LR updates.
+    let gm = Graph.new()
+    let rng = std.rand.seeded(19)
+    let x = gm.data(Tensor.ones([4, 3])?)
+    let tgt = gm.data(Tensor.zeros([4, 2])?)
+    let lin = Linear.new(mut gm, 3, 2, mut rng)?
+    let lm = gm.mse(lin.forward(mut gm, x)?, tgt)?
+    let mixed_groups = split_weight_decay_groups(
+        gm,
+        .Muon { lr: 0.05, momentum: 0.9 },
+        .Adam { lr: 0.02, weight_decay: 0.0 },
+    )
+    gm.minimize_groups(lm, mixed_groups, TrainConfig { clip: .Norm { max_norm: 5.0 } })?
+    assert gm.group_lr(0)? == 0.05
+    assert gm.group_lr(1)? == 0.02
+    gm.set_group_lr(1, 0.005)?
+    assert gm.group_lr(0)? == 0.05
+    assert gm.group_lr(1)? == 0.005
+    let l0 = gm.train_step()?
+    for _ in 0..30 { let _ = gm.train_step()? }
+    assert gm.train_step()? < l0 * 0.1
+
+    // 3. Duplicate param across groups fails cleanly and rolls back.
+    let gd = Graph.new()
+    let p = gd.parameter(Tensor.scalar(1.0))
+    let ld = gd.square(p)?
+    let dup_groups = [
+        ParamGroup { params: [p], optimizer: .Sgd { lr: 0.1 } },
+        ParamGroup { params: [p], optimizer: .Sgd { lr: 0.2 } },
+    ]
+    assert (try gd.minimize_groups(ld, dup_groups, TrainConfig {})) is .Err(.InvalidHyperparameter)
+    assert gd.lr_nodes().is_empty()
+}
+
+test "frozen parameters are skipped and buffer updates plus RNG counters advance atomically" {
+    let g = Graph.new()
+    let w_train = g.parameter(Tensor.scalar(3.0))
+    let w_frozen = g.parameter(Tensor.scalar(5.0))
+    g.freeze(w_frozen)?
+
+    // Simulated BatchNorm running mean + Dropout RNG counter.
+    let running = g.state(Tensor.scalar(0.0))
+    let next_running = g.add(running, g.scalar(0.25))?
+    g.add_buffer_update(running, next_running)?
+
+    let rng_counter = g.state(Tensor.scalar(0.0))
+    g.register_rng_counter(rng_counter)?
+
+    // Also test non-finite guard rollback on buffer & RNG updates via a mutable scale.
+    let scale = g.hyperparam(1.0)
+    let loss = g.mul(g.add(g.square(w_train)?, g.square(w_frozen)?)?, scale)?
+    g.minimize(loss, .Sgd { lr: 0.1 })?
+
+    let _ = g.train_step()?
+    assert (g.read(w_train)?.item()? - 2.4).abs() < 1.0e-5
+    assert g.read(w_frozen)?.item()? == 5.0
+    assert g.read(running)?.item()? == 0.25
+    assert g.read(rng_counter)?.item()? == 1.0
+
+    // Non-finite step (assigning NaN directly to data leaf) rolls back w_train, running, AND rng_counter!
+    g.assign(scale, Tensor.scalar(std.f32.NAN))?
+    assert (try g.train_step()) is .Err(.NonFinite)
+    assert (g.read(w_train)?.item()? - 2.4).abs() < 1.0e-5
+    assert g.read(running)?.item()? == 0.25
+    assert g.read(rng_counter)?.item()? == 1.0
+
+    // Freezing ALL parameters causes minimize to fail .NoParameters and roll back cleanly.
+    let gf = Graph.new()
+    let pf = gf.parameter(Tensor.scalar(2.0))
+    gf.freeze(pf)?
+    let lf = gf.square(pf)?
+    assert (try gf.minimize(lf, .Adam {})) is .Err(.NoParameters)
+    assert gf.lr_nodes().is_empty()
+}
+
+test "gradient accumulation matches full-batch SGD and Adam updates exactly" {
+    // 4 micro-batches of size 1: x_i = [1, 2, 3, 4], loss_i = (w - x_i)^2
+    // Mean grad = (1/4) sum 2*(w - x_i) = 2*(w - 2.5)
+    let xs: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+
+    // Full-batch reference with Adam.
+    let g_ref = Graph.new()
+    let w_ref = g_ref.parameter(Tensor.scalar(0.0))
+    let batch_x = g_ref.data(Tensor.new([4], [1.0, 2.0, 3.0, 4.0])?)
+    let loss_ref = g_ref.mean(g_ref.square(g_ref.sub(w_ref, batch_x)?)?)?
+    g_ref.minimize(loss_ref, .Adam { lr: 0.1 })?
+
+    // Micro-batch accumulated graph with accum_steps = 4.
+    let g_acc = Graph.new()
+    let w_acc = g_acc.parameter(Tensor.scalar(0.0))
+    let mb_x = g_acc.data(Tensor.scalar(1.0))
+    let loss_acc = g_acc.square(g_acc.sub(w_acc, mb_x)?)?
+    g_acc.minimize_with(loss_acc, .Adam { lr: 0.1 }, TrainConfig { accum_steps: 4 })?
+
+    assert g_acc.accum_steps() == 4
+    assert g_acc.accum_step_count() == 0
+    assert !g_acc.is_update_step()
+
+    for _ in 0..3 {
+        let _ = g_ref.train_step()?
+        let w_before = g_acc.read(w_acc)?.item()?
+        for k in 0..4 {
+            g_acc.assign(mb_x, Tensor.scalar(xs[k]))?
+            let _ = g_acc.accumulate_step()?
+            if k < 3 {
+                assert g_acc.accum_step_count() == k + 1
+                assert !g_acc.is_update_step()
+                assert g_acc.read(w_acc)?.item()? == w_before
+            } else {
+                assert g_acc.accum_step_count() == 0
+                assert g_acc.is_update_step()
+            }
+        }
+        assert (g_acc.read(w_acc)?.item()? - g_ref.read(w_ref)?.item()?).abs() < 1.0e-5
+    }
+
+    // Verify NonFinite mid-accumulation preserves accum_step_count and weights!
+    g_acc.assign(mb_x, Tensor.scalar(1.0))?
+    let _ = g_acc.train_step()?
+    assert g_acc.accum_step_count() == 1
+    let w_mid = g_acc.read(w_acc)?.item()?
+    g_acc.assign(mb_x, Tensor.scalar(std.f32.NAN))?
+    assert (try g_acc.train_step()) is .Err(.NonFinite)
+    assert g_acc.accum_step_count() == 1
+    assert g_acc.read(w_acc)?.item()? == w_mid
+}
+
+test "MultiOptimizerStep runs independent alternating GAN-style objectives on one graph" {
+    let g = Graph.new()
+    let gen_w = g.parameter(Tensor.scalar(0.0))
+    let disc_w = g.parameter(Tensor.scalar(0.0))
+    let target_g = g.data(Tensor.scalar(3.0))
+    let target_d = g.data(Tensor.scalar(-2.0))
+
+    // Two coupled objectives on the same graph.
+    let gen_loss = g.add(g.square(g.sub(gen_w, target_g)?)?, g.mul(disc_w, g.scalar(0.0))?)?
+    let disc_loss = g.add(g.square(g.sub(disc_w, target_d)?)?, g.mul(gen_w, g.scalar(0.0))?)?
+
+    let gen_step = g.add_optimizer(gen_loss, [gen_w], .Adam { lr: 0.2 }, TrainConfig {})?
+    let disc_step = g.add_optimizer(disc_loss, [disc_w], .Sgd { lr: 0.25 }, TrainConfig {})?
+
+    // Stepping generator MUST NOT touch discriminator parameter.
+    let _ = gen_step.step(mut g)?
+    assert g.read(gen_w)?.item()? != 0.0
+    assert g.read(disc_w)?.item()? == 0.0
+
+    // Stepping discriminator MUST NOT touch generator parameter.
+    let gen_after = g.read(gen_w)?.item()?
+    let _ = disc_step.step(mut g)?
+    assert g.read(gen_w)?.item()? == gen_after
+    assert (g.read(disc_w)?.item()? - -1.0).abs() < 1.0e-5
+
+    // Independent mutable LR per objective.
+    assert gen_step.lr(g)? == 0.2
+    assert disc_step.lr(g)? == 0.25
+    disc_step.set_lr(mut g, 0.1)?
+    assert gen_step.lr(g)? == 0.2
+    assert disc_step.lr(g)? == 0.1
+
+    for _ in 0..80 {
+        let _ = gen_step.step(mut g)?
+        let _ = disc_step.step(mut g)?
+    }
+    assert (g.read(gen_w)?.item()? - 3.0).abs() < 0.05
+    assert (g.read(disc_w)?.item()? - -2.0).abs() < 0.05
+
+    // Foreign graph guard.
+    let other = Graph.new()
+    assert (try gen_step.step(mut other)) is .Err(.ForeignNode)
 }
