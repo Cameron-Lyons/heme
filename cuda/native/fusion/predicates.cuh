@@ -14,11 +14,7 @@ inline bool is_right_scalar_op(const HemeSpec &s, uint64_t op, uint64_t n) {
     return n == 1 && s.rank == 0;
 }
 
-inline bool is_flat_binary_op(const HemeSpec &s, uint64_t op, uint64_t n) {
-    return s.op == op && s.count == n && s.rank == 0;
-}
-
-inline bool is_flat_unary_op(const HemeSpec &s, uint64_t op, uint64_t n) {
+inline bool is_flat_op(const HemeSpec &s, uint64_t op, uint64_t n) {
     return s.op == op && s.count == n && s.rank == 0;
 }
 

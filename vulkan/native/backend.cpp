@@ -197,7 +197,6 @@ struct Vulkan {
     uintptr_t synthetic_va = 0x100000000ULL;
 
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
-    bool pool_active = false;
 
     // --- HAL device discovery ---
 
@@ -605,7 +604,7 @@ struct Vulkan {
         return HE_OK;
     }
 
-    void set_pool_active(bool active) { pool_active = active; }
+    void set_pool_active(bool) {}
     void invalidate_caches() { (void)sync(); }
 
     int sync() {
@@ -733,40 +732,36 @@ struct Vulkan {
         return sync();
     }
 
-    int write(float *dst, const float *src, size_t n) {
+    template <bool ToDevice>
+    int transfer_host(float *dst, const float *src, size_t n) {
         HE_TRY(sync());
         if (n == 0) return HE_OK;
         const VkBufferEntry *entry = nullptr;
         uint32_t off = 0;
-        if (!resolve(dst, entry, off)) return HE_INVALID;
+        if (!resolve(ToDevice ? dst : src, entry, off)) return HE_INVALID;
         const size_t byte_off = static_cast<size_t>(off) * sizeof(float);
         const size_t bytes = n * sizeof(float);
         if (entry->mapped) {
-            std::memcpy(static_cast<uint8_t *>(entry->mapped) + byte_off, src, bytes);
+            if constexpr (ToDevice) {
+                std::memcpy(static_cast<uint8_t *>(entry->mapped) + byte_off, src, bytes);
+            } else {
+                std::memcpy(dst, static_cast<const uint8_t *>(entry->mapped) + byte_off, bytes);
+            }
             return HE_OK;
         }
         HE_TRY(ensure_staging(bytes));
-        std::memcpy(staging_mapped, src, bytes);
-        return submit_transfer(staging_buf, 0, entry->buffer, byte_off, bytes);
+        if constexpr (ToDevice) {
+            std::memcpy(staging_mapped, src, bytes);
+            return submit_transfer(staging_buf, 0, entry->buffer, byte_off, bytes);
+        } else {
+            HE_TRY(submit_transfer(entry->buffer, byte_off, staging_buf, 0, bytes));
+            std::memcpy(dst, staging_mapped, bytes);
+            return HE_OK;
+        }
     }
 
-    int read(const float *src, float *dst, size_t n) {
-        HE_TRY(sync());
-        if (n == 0) return HE_OK;
-        const VkBufferEntry *entry = nullptr;
-        uint32_t off = 0;
-        if (!resolve(src, entry, off)) return HE_INVALID;
-        const size_t byte_off = static_cast<size_t>(off) * sizeof(float);
-        const size_t bytes = n * sizeof(float);
-        if (entry->mapped) {
-            std::memcpy(dst, static_cast<const uint8_t *>(entry->mapped) + byte_off, bytes);
-            return HE_OK;
-        }
-        HE_TRY(ensure_staging(bytes));
-        HE_TRY(submit_transfer(entry->buffer, byte_off, staging_buf, 0, bytes));
-        std::memcpy(dst, staging_mapped, bytes);
-        return HE_OK;
-    }
+    int write(float *dst, const float *src, size_t n) { return transfer_host<true>(dst, src, n); }
+    int read(const float *src, float *dst, size_t n) { return transfer_host<false>(dst, src, n); }
 
     // --- Command buffer recording and compute dispatch ---
 

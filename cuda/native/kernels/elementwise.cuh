@@ -260,11 +260,17 @@ __global__ void permute_0213_kernel(uint64_t d0, uint64_t d1, uint64_t d2, uint6
 
 // Dedicated NHWC unfold: [B, H, W, C] -> [B, out_r, out_c, kh, kw, C].
 // Zero integer divisions; float4-vectorized along contiguous channels C when divisible by 4.
-template <typename T>
-__device__ inline void unfold_impl(uint64_t B, uint64_t H, uint64_t W, uint64_t inner,
-                                   uint64_t out_r, uint64_t out_c,
-                                   uint64_t kh, uint64_t kw, uint64_t stride, uint64_t pad,
-                                   const T *x, T *out) {
+template <typename T, bool General>
+__device__ HEME_FORCEINLINE void unfold_impl(uint64_t B, uint64_t H, uint64_t W, uint64_t inner,
+                                             uint64_t out_r, uint64_t out_c,
+                                             uint64_t kh, uint64_t kw,
+                                             uint64_t stride_h, uint64_t stride_w,
+                                             uint64_t pad_h, uint64_t pad_w,
+                                             uint64_t dil_h, uint64_t dil_w,
+                                             const T *x, T *out) {
+    if constexpr (!General) {
+        (void)stride_w; (void)pad_w; (void)dil_h; (void)dil_w;
+    }
     const T zero{};
     for (uint64_t b = blockIdx.z; b < B; b += gridDim.z) {
         for (uint64_t oh = blockIdx.y; oh < out_r; oh += gridDim.y) {
@@ -273,13 +279,16 @@ __device__ inline void unfold_impl(uint64_t B, uint64_t H, uint64_t W, uint64_t 
                 const uint64_t patch_base = ((b * out_r + oh) * out_c + ow) * kh * kw * inner;
                 uint64_t k_off = 0;
                 for (uint64_t dy = 0; dy < kh; ++dy) {
-                    const uint64_t y_pad = oh * stride + dy;
-                    const bool y_ok = y_pad >= pad && (y_pad - pad) < H;
-                    const uint64_t row_base = y_ok ? (b * H + (y_pad - pad)) * W : 0;
+                    const uint64_t y_pad = General ? (oh * stride_h + dy * dil_h)
+                                                   : (oh * stride_h + dy);
+                    const bool y_ok = y_pad >= pad_h && (y_pad - pad_h) < H;
+                    const uint64_t row_base = y_ok ? (b * H + (y_pad - pad_h)) * W : 0;
                     for (uint64_t dx = 0; dx < kw; ++dx) {
-                        const uint64_t x_pad = ow * stride + dx;
-                        const bool in_bounds = y_ok && x_pad >= pad && (x_pad - pad) < W;
-                        const uint64_t src_base = in_bounds ? (row_base + (x_pad - pad)) * inner : 0;
+                        const uint64_t x_pad = General ? (ow * stride_w + dx * dil_w)
+                                                       : (ow * stride_h + dx);
+                        const uint64_t pw = General ? pad_w : pad_h;
+                        const bool in_bounds = y_ok && x_pad >= pw && (x_pad - pw) < W;
+                        const uint64_t src_base = in_bounds ? (row_base + (x_pad - pw)) * inner : 0;
                         for (uint64_t c = threadIdx.x; c < inner; c += blockDim.x)
                             out[patch_base + k_off + c] = in_bounds ? x[src_base + c] : zero;
                         k_off += inner;
@@ -295,47 +304,82 @@ __global__ void unfold_kernel(uint64_t B, uint64_t H, uint64_t W, uint64_t C,
                               uint64_t kh, uint64_t kw, uint64_t stride, uint64_t pad,
                               const float *x, float *out) {
     if ((C & 3) == 0 && aligned16(x) && aligned16(out)) {
-        unfold_impl(B, H, W, C >> 2, out_r, out_c, kh, kw, stride, pad,
-                    reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
+        unfold_impl<float4, false>(B, H, W, C >> 2, out_r, out_c, kh, kw,
+                                   stride, stride, pad, pad, 1, 1,
+                                   reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
     } else {
-        unfold_impl(B, H, W, C, out_r, out_c, kh, kw, stride, pad, x, out);
+        unfold_impl<float, false>(B, H, W, C, out_r, out_c, kh, kw,
+                                  stride, stride, pad, pad, 1, 1, x, out);
+    }
+}
+
+__global__ void unfold_general_kernel(uint64_t B, uint64_t H, uint64_t W, uint64_t C,
+                                      uint64_t out_r, uint64_t out_c,
+                                      uint64_t kh, uint64_t kw,
+                                      uint64_t stride_h, uint64_t stride_w,
+                                      uint64_t pad_h, uint64_t pad_w,
+                                      uint64_t dil_h, uint64_t dil_w,
+                                      const float *x, float *out) {
+    if ((C & 3) == 0 && aligned16(x) && aligned16(out)) {
+        unfold_impl<float4, true>(B, H, W, C >> 2, out_r, out_c, kh, kw,
+                                  stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
+                                  reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
+    } else {
+        unfold_impl<float, true>(B, H, W, C, out_r, out_c, kh, kw,
+                                 stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, out);
     }
 }
 
 // Dedicated NHWC fold: [B, out_r, out_c, kh, kw, C] -> [B, H, W, C].
 // One thread owns each output pixel/channel group (zero atomics), stride==1 specialized with zero divisions.
-template <typename T>
-__device__ inline void fold_impl(uint64_t B, uint64_t H, uint64_t W, uint64_t inner,
-                                 uint64_t out_r, uint64_t out_c,
-                                 uint64_t kh, uint64_t kw, uint64_t stride, uint64_t pad,
-                                 const T *x, T *out) {
+template <typename T, bool General>
+__device__ HEME_FORCEINLINE void fold_impl(uint64_t B, uint64_t H, uint64_t W, uint64_t inner,
+                                           uint64_t out_r, uint64_t out_c,
+                                           uint64_t kh, uint64_t kw,
+                                           uint64_t stride_h, uint64_t stride_w,
+                                           uint64_t pad_h, uint64_t pad_w,
+                                           uint64_t dil_h, uint64_t dil_w,
+                                           const T *x, T *out) {
+    if constexpr (!General) {
+        (void)stride_w; (void)pad_w; (void)dil_h; (void)dil_w;
+    }
     const uint64_t patch_stride = kh * kw;
+    const uint64_t sw = General ? stride_w : stride_h;
+    const uint64_t pw = General ? pad_w : pad_h;
     for (uint64_t b = blockIdx.z; b < B; b += gridDim.z) {
         for (uint64_t iy = blockIdx.y; iy < H; iy += gridDim.y) {
-            const uint64_t yp = iy + pad;
+            const uint64_t yp = iy + pad_h;
             for (uint64_t ix = uint64_t(blockIdx.x) * blockDim.y + threadIdx.y; ix < W;
                  ix += uint64_t(gridDim.x) * blockDim.y) {
-                const uint64_t xp = ix + pad;
+                const uint64_t xp = ix + pw;
                 const uint64_t dst_base = ((b * H + iy) * W + ix) * inner;
                 for (uint64_t c = threadIdx.x; c < inner; c += blockDim.x) {
                     T sum{};
                     for (uint64_t dy = kh; dy-- > 0;) {
-                        if (dy > yp) continue;
-                        const uint64_t ydiff = yp - dy;
+                        const uint64_t dy_d = General ? (dy * dil_h) : dy;
+                        if (dy_d > yp) continue;
+                        const uint64_t ydiff = yp - dy_d;
                         uint64_t r = ydiff;
-                        if (stride != 1) {
-                            if (ydiff % stride) continue;
-                            r = ydiff / stride;
+                        if constexpr (General) {
+                            if (ydiff % stride_h) continue;
+                            r = ydiff / stride_h;
+                        } else if (stride_h != 1) {
+                            if (ydiff % stride_h) continue;
+                            r = ydiff / stride_h;
                         }
                         if (r >= out_r) continue;
                         const uint64_t r_base = (b * out_r + r) * out_c;
                         for (uint64_t dx = kw; dx-- > 0;) {
-                            if (dx > xp) continue;
-                            const uint64_t xdiff = xp - dx;
+                            const uint64_t dx_d = General ? (dx * dil_w) : dx;
+                            if (dx_d > xp) continue;
+                            const uint64_t xdiff = xp - dx_d;
                             uint64_t col = xdiff;
-                            if (stride != 1) {
-                                if (xdiff % stride) continue;
-                                col = xdiff / stride;
+                            if constexpr (General) {
+                                if (xdiff % sw) continue;
+                                col = xdiff / sw;
+                            } else if (stride_h != 1) {
+                                if (xdiff % stride_h) continue;
+                                col = xdiff / stride_h;
                             }
                             if (col >= out_c) continue;
                             const uint64_t p_idx =
@@ -363,115 +407,12 @@ __global__ void fold_kernel(uint64_t B, uint64_t H, uint64_t W, uint64_t C,
                             uint64_t kh, uint64_t kw, uint64_t stride, uint64_t pad,
                             const float *x, float *out) {
     if ((C & 3) == 0 && aligned16(x) && aligned16(out)) {
-        fold_impl(B, H, W, C >> 2, out_r, out_c, kh, kw, stride, pad,
-                  reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
+        fold_impl<float4, false>(B, H, W, C >> 2, out_r, out_c, kh, kw,
+                                 stride, stride, pad, pad, 1, 1,
+                                 reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
     } else {
-        fold_impl(B, H, W, C, out_r, out_c, kh, kw, stride, pad, x, out);
-    }
-}
-
-// General NHWC unfold supporting asymmetric stride/padding and spatial dilation.
-template <typename T>
-__device__ inline void unfold_general_impl(uint64_t B, uint64_t H, uint64_t W, uint64_t inner,
-                                           uint64_t out_r, uint64_t out_c,
-                                           uint64_t kh, uint64_t kw,
-                                           uint64_t stride_h, uint64_t stride_w,
-                                           uint64_t pad_h, uint64_t pad_w,
-                                           uint64_t dil_h, uint64_t dil_w,
-                                           const T *x, T *out) {
-    const T zero{};
-    for (uint64_t b = blockIdx.z; b < B; b += gridDim.z) {
-        for (uint64_t oh = blockIdx.y; oh < out_r; oh += gridDim.y) {
-            for (uint64_t ow = uint64_t(blockIdx.x) * blockDim.y + threadIdx.y; ow < out_c;
-                 ow += uint64_t(gridDim.x) * blockDim.y) {
-                const uint64_t patch_base = ((b * out_r + oh) * out_c + ow) * kh * kw * inner;
-                uint64_t k_off = 0;
-                for (uint64_t dy = 0; dy < kh; ++dy) {
-                    const uint64_t y_pad = oh * stride_h + dy * dil_h;
-                    const bool y_ok = y_pad >= pad_h && (y_pad - pad_h) < H;
-                    const uint64_t row_base = y_ok ? (b * H + (y_pad - pad_h)) * W : 0;
-                    for (uint64_t dx = 0; dx < kw; ++dx) {
-                        const uint64_t x_pad = ow * stride_w + dx * dil_w;
-                        const bool in_bounds = y_ok && x_pad >= pad_w && (x_pad - pad_w) < W;
-                        const uint64_t src_base = in_bounds ? (row_base + (x_pad - pad_w)) * inner : 0;
-                        for (uint64_t c = threadIdx.x; c < inner; c += blockDim.x)
-                            out[patch_base + k_off + c] = in_bounds ? x[src_base + c] : zero;
-                        k_off += inner;
-                    }
-                }
-            }
-        }
-    }
-}
-
-__global__ void unfold_general_kernel(uint64_t B, uint64_t H, uint64_t W, uint64_t C,
-                                      uint64_t out_r, uint64_t out_c,
-                                      uint64_t kh, uint64_t kw,
-                                      uint64_t stride_h, uint64_t stride_w,
-                                      uint64_t pad_h, uint64_t pad_w,
-                                      uint64_t dil_h, uint64_t dil_w,
-                                      const float *x, float *out) {
-    if ((C & 3) == 0 && aligned16(x) && aligned16(out)) {
-        unfold_general_impl(B, H, W, C >> 2, out_r, out_c, kh, kw,
-                            stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
-                            reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
-    } else {
-        unfold_general_impl(B, H, W, C, out_r, out_c, kh, kw,
-                            stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, out);
-    }
-}
-
-// General NHWC fold supporting asymmetric stride/padding and spatial dilation (zero atomics).
-template <typename T>
-__device__ inline void fold_general_impl(uint64_t B, uint64_t H, uint64_t W, uint64_t inner,
-                                         uint64_t out_r, uint64_t out_c,
-                                         uint64_t kh, uint64_t kw,
-                                         uint64_t stride_h, uint64_t stride_w,
-                                         uint64_t pad_h, uint64_t pad_w,
-                                         uint64_t dil_h, uint64_t dil_w,
-                                         const T *x, T *out) {
-    const uint64_t patch_stride = kh * kw;
-    for (uint64_t b = blockIdx.z; b < B; b += gridDim.z) {
-        for (uint64_t iy = blockIdx.y; iy < H; iy += gridDim.y) {
-            const uint64_t yp = iy + pad_h;
-            for (uint64_t ix = uint64_t(blockIdx.x) * blockDim.y + threadIdx.y; ix < W;
-                 ix += uint64_t(gridDim.x) * blockDim.y) {
-                const uint64_t xp = ix + pad_w;
-                const uint64_t dst_base = ((b * H + iy) * W + ix) * inner;
-                for (uint64_t c = threadIdx.x; c < inner; c += blockDim.x) {
-                    T sum{};
-                    for (uint64_t dy = kh; dy-- > 0;) {
-                        const uint64_t dy_d = dy * dil_h;
-                        if (dy_d > yp) continue;
-                        const uint64_t ydiff = yp - dy_d;
-                        if (ydiff % stride_h) continue;
-                        const uint64_t r = ydiff / stride_h;
-                        if (r >= out_r) continue;
-                        const uint64_t r_base = (b * out_r + r) * out_c;
-                        for (uint64_t dx = kw; dx-- > 0;) {
-                            const uint64_t dx_d = dx * dil_w;
-                            if (dx_d > xp) continue;
-                            const uint64_t xdiff = xp - dx_d;
-                            if (xdiff % stride_w) continue;
-                            const uint64_t col = xdiff / stride_w;
-                            if (col >= out_c) continue;
-                            const uint64_t p_idx =
-                                ((r_base + col) * patch_stride + dy * kw + dx) * inner + c;
-                            const T v = x[p_idx];
-                            if constexpr (std::is_same_v<T, float4>) {
-                                sum.x += v.x;
-                                sum.y += v.y;
-                                sum.z += v.z;
-                                sum.w += v.w;
-                            } else {
-                                sum += v;
-                            }
-                        }
-                    }
-                    out[dst_base + c] = sum;
-                }
-            }
-        }
+        fold_impl<float, false>(B, H, W, C, out_r, out_c, kh, kw,
+                                stride, stride, pad, pad, 1, 1, x, out);
     }
 }
 
@@ -483,12 +424,12 @@ __global__ void fold_general_kernel(uint64_t B, uint64_t H, uint64_t W, uint64_t
                                     uint64_t dil_h, uint64_t dil_w,
                                     const float *x, float *out) {
     if ((C & 3) == 0 && aligned16(x) && aligned16(out)) {
-        fold_general_impl(B, H, W, C >> 2, out_r, out_c, kh, kw,
-                          stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
-                          reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
+        fold_impl<float4, true>(B, H, W, C >> 2, out_r, out_c, kh, kw,
+                                stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
+                                reinterpret_cast<const float4 *>(x), reinterpret_cast<float4 *>(out));
     } else {
-        fold_general_impl(B, H, W, C, out_r, out_c, kh, kw,
-                          stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, out);
+        fold_impl<float, true>(B, H, W, C, out_r, out_c, kh, kw,
+                               stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, out);
     }
 }
 

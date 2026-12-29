@@ -8,6 +8,12 @@
 #include "../math.hpp"
 #include <type_traits>
 
+#ifdef __CUDACC__
+#define HEME_FORCEINLINE __forceinline__
+#else
+#define HEME_FORCEINLINE inline
+#endif
+
 namespace heme {
 
 constexpr unsigned block_size = 256;
@@ -66,14 +72,6 @@ __device__ inline float4 ldg4(const float4 *p) {
 __device__ inline void device_fence() {
 #ifdef __CUDACC__
     __threadfence();
-#endif
-}
-
-__device__ inline void sync_warp() {
-#ifdef __CUDACC__
-    __syncwarp();
-#else
-    __syncthreads();
 #endif
 }
 
@@ -189,11 +187,12 @@ __device__ inline bool warp_any(bool pred, int *host_scratch) {
 
 // One block per logical row. blockDim.x must be a power-of-two multiple of 32
 // (32, 64, 128, or 256) and at most block_size. All threads must participate.
-template <typename T, bool maximum>
-__device__ T combine_block(T value, T *scratch) {
+template <typename T, typename CombineFn>
+__device__ HEME_FORCEINLINE T combine_block_op(T value, T identity, T *scratch,
+                                               CombineFn combine) {
 #ifdef __CUDACC__
     for (unsigned n = warp_size / 2; n; n >>= 1)
-        value = combine_pair<T, maximum>(value, shfl_xor(value, n));
+        value = combine(value, shfl_xor<T>(value, n));
     if (blockDim.x == warp_size) return value;
     const unsigned lane = threadIdx.x & (warp_size - 1);
     const unsigned warp = threadIdx.x / warp_size;
@@ -201,25 +200,32 @@ __device__ T combine_block(T value, T *scratch) {
     if (lane == 0) scratch[warp] = value;
     __syncthreads();
     if (warp == 0) {
-        T v = lane < warps ? scratch[lane] : zero_value<T>();
+        T v = lane < warps ? scratch[lane] : identity;
         for (unsigned n = warps / 2; n; n >>= 1)
-            v = combine_pair<T, maximum>(v, shfl_xor(v, n));
+            v = combine(v, shfl_xor<T>(v, n));
         if (lane == 0) scratch[0] = v;
     }
     __syncthreads();
     return scratch[0];
 #else
+    (void)identity;
     const unsigned t = threadIdx.x;
     scratch[t] = value;
     __syncthreads();
     for (unsigned n = blockDim.x / 2; n; n >>= 1) {
-        if (t < n) scratch[t] = combine_pair<T, maximum>(scratch[t], scratch[t + n]);
+        if (t < n) scratch[t] = combine(scratch[t], scratch[t + n]);
         __syncthreads();
     }
     const T result = scratch[0];
     __syncthreads();
     return result;
 #endif
+}
+
+template <typename T, bool maximum>
+__device__ HEME_FORCEINLINE T combine_block(T value, T *scratch) {
+    return combine_block_op(value, zero_value<T>(), scratch,
+                            [](T a, T b) { return combine_pair<T, maximum>(a, b); });
 }
 
 } // namespace heme

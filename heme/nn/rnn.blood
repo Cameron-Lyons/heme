@@ -200,6 +200,153 @@ priv fn cw_rnn_apply_layer_dropout(
     cw_rnn_split_steps(mut g, dropped, batch, seq_len, feat_dim, true)?
 }
 
+priv fn cw_gated_cell_rel_params(
+    weight_ih: Node,
+    weight_hh: Node,
+    bias_ih: Node,
+    bias_hh: Node,
+    has_bias: bool,
+) -> Vec<(str, Node)> {
+    let out: Vec<(str, Node)> = [("weight_ih", weight_ih), ("weight_hh", weight_hh)]
+    if has_bias {
+        out.push(("bias_ih", bias_ih))
+        out.push(("bias_hh", bias_hh))
+    }
+    out
+}
+
+priv fn cw_append_bi_layer_params(
+    mut out: Vec<(str, Node)>,
+    layer_idx: u64,
+    fwd: [(str, Node)],
+    rev: [(str, Node)],
+) {
+    for p in fwd { out.push(("layer$layer_idx.${p.0}", p.1)) }
+    for p in rev { out.push(("layer${layer_idx}_reverse.${p.0}", p.1)) }
+}
+
+priv fn cw_rnn_prepare_inputs(
+    mut g: Graph,
+    x: Node,
+    batch: u64,
+    seq_len: u64,
+    input_dim: u64,
+    batch_first: bool,
+    step_masks: Option<Vec<Node>>,
+) -> Vec<Node> fails { Error } {
+    let step_inputs = cw_rnn_split_steps(mut g, x, batch, seq_len, input_dim, batch_first)?
+    if step_masks is .Some(masks) {
+        let zero_x = g.constant(Tensor.zeros([batch, input_dim])?)
+        for t in 0..seq_len {
+            step_inputs[t] = g.select(masks[t], step_inputs[t], zero_x)?
+        }
+    }
+    step_inputs
+}
+
+priv fn cw_rnn_mask_step(
+    mut g: Graph,
+    h_cand: Node,
+    h_prev: Node,
+    step_masks: Option<Vec<Node>>,
+    t: u64,
+    zero_h: Option<Node>,
+) -> (Node, Node) fails { Error } {
+    if step_masks is .Some(masks) {
+        let m = masks[t]
+        let h_next = g.select(m, h_cand, h_prev)?
+        let .Some(zh) = zero_h else { fail .NotEvaluated }
+        (h_next, g.select(m, h_next, zh)?)
+    } else {
+        (h_cand, h_cand)
+    }
+}
+
+priv fn cw_rnn_finish_layer(
+    mut g: Graph,
+    move fwd_outs: Vec<Node>,
+    rev_outs: [Node],
+    bidirectional: bool,
+    layer_idx: u64,
+    num_layers: u64,
+    dropouts: [Dropout],
+    batch: u64,
+    seq_len: u64,
+    out_dim: u64,
+) -> Vec<Node> fails { Error } {
+    let next_inputs = if bidirectional {
+        let merged: Vec<Node> = Vec.with_capacity(seq_len)
+        for t in 0..seq_len {
+            merged.push(g.concat([fwd_outs[t], rev_outs[t]], 1)?)
+        }
+        merged
+    } else {
+        move fwd_outs
+    }
+    if layer_idx + 1 < num_layers && !dropouts.is_empty() {
+        next_inputs = cw_rnn_apply_layer_dropout(
+            mut g, dropouts[layer_idx], next_inputs, batch, seq_len, out_dim,
+        )?
+    }
+    next_inputs
+}
+
+priv fn cw_rnn_single_run(
+    mut g: Graph,
+    x: Node,
+    input_dim: u64,
+    hidden_dim: u64,
+    num_layers: u64,
+    bidirectional: bool,
+    batch_first: bool,
+    dropouts: [Dropout],
+    initial_hidden: Option<Node>,
+    step_masks: Option<Vec<Node>>,
+    step_cell: (mut Graph, u64, bool, Node, Node) -> Node fails E,
+) -> (Node, Node) fails { Error, E } {
+    let (batch, seq_len) = cw_rnn_validate_sequence(g, x, input_dim, batch_first)?
+    let dirs: u64 = if bidirectional { 2 } else { 1 }
+    let out_dim = hidden_dim * dirs
+    if initial_hidden is .Some(h0) {
+        rnn_validate_hidden_stack(g, h0, num_layers * dirs, batch, hidden_dim)?
+    }
+    let step_inputs = cw_rnn_prepare_inputs(
+        mut g, x, batch, seq_len, input_dim, batch_first, step_masks,
+    )?
+    let zero_h: Option<Node> = if step_masks.is_some() {
+        .Some(g.constant(Tensor.zeros([batch, hidden_dim])?))
+    } else {
+        .None
+    }
+    let final_hiddens: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    for l in 0..num_layers {
+        let fwd_outs: Vec<Node> = []
+        let rev_outs: Vec<Node> = []
+        for dir in 0..dirs {
+            let reverse = dir == 1
+            let h = rnn_layer_init(mut g, initial_hidden, l * dirs + dir, batch, hidden_dim)?
+            let outs = Vec.filled(seq_len, h)
+            for step in 0..seq_len {
+                let t = if reverse { seq_len - 1 - step } else { step }
+                let h_cand = step_cell(mut g, l, reverse, step_inputs[t], h)?
+                let (h_next, out_t) = cw_rnn_mask_step(mut g, h_cand, h, step_masks, t, zero_h)?
+                h = h_next
+                outs[t] = out_t
+            }
+            final_hiddens.push(h)
+            if reverse { rev_outs = move outs } else { fwd_outs = move outs }
+        }
+        step_inputs = cw_rnn_finish_layer(
+            mut g, move fwd_outs, rev_outs, bidirectional, l, num_layers,
+            dropouts, batch, seq_len, out_dim,
+        )?
+    }
+    let stack_axis: u64 = if batch_first { 1 } else { 0 }
+    let outputs = g.stack(step_inputs, stack_axis)?
+    let final_hidden = g.stack(final_hiddens, 0)?
+    (outputs, final_hidden)
+}
+
 // --- Vanilla RNNCell & RNN ---
 
 /// Single-step Elman recurrent cell: `h_next = act(x @ weight_ih + h @ weight_hh + bias)`.
@@ -416,14 +563,8 @@ pub fn RNN.new_no_bias(
 priv fn cw_rnn_rel_params(layer: RNN) -> Vec<(str, Node)> {
     let out: Vec<(str, Node)> = []
     for l in 0..layer.cells.len() {
-        for p in cw_rnn_cell_rel_params(layer.cells[l]) {
-            out.push(("layer$l.${p.0}", p.1))
-        }
-        if layer.bidirectional {
-            for p in cw_rnn_cell_rel_params(layer.reverse_cells[l]) {
-                out.push(("layer${l}_reverse.${p.0}", p.1))
-            }
-        }
+        let rev = if layer.bidirectional { cw_rnn_cell_rel_params(layer.reverse_cells[l]) } else { [] }
+        cw_append_bi_layer_params(mut out, l, cw_rnn_cell_rel_params(layer.cells[l]), rev)
     }
     out
 }
@@ -448,83 +589,16 @@ priv fn cw_rnn_run(
     initial_hidden: Option<Node>,
     step_masks: Option<Vec<Node>>,
 ) -> (Node, Node) fails { Error } {
-    let (batch, seq_len) = cw_rnn_validate_sequence(g, x, layer.input_dim, layer.batch_first)?
-    let num_layers = layer.cells.len()
-    let dirs = layer.num_directions()
-    let out_dim = layer.hidden_dim * dirs
-    if initial_hidden is .Some(h0) {
-        rnn_validate_hidden_stack(g, h0, num_layers * dirs, batch, layer.hidden_dim)?
-    }
-    let step_inputs = cw_rnn_split_steps(mut g, x, batch, seq_len, layer.input_dim, layer.batch_first)?
-    if step_masks is .Some(masks) {
-        let zero_x = g.constant(Tensor.zeros([batch, layer.input_dim])?)
-        for t in 0..seq_len {
-            step_inputs[t] = g.select(masks[t], step_inputs[t], zero_x)?
-        }
-    }
-    let zero_h: Option<Node> = if step_masks.is_some() {
-        .Some(g.constant(Tensor.zeros([batch, layer.hidden_dim])?))
-    } else {
-        .None
-    }
-    let final_hiddens: Vec<Node> = Vec.with_capacity(num_layers * dirs)
-    for l in 0..num_layers {
-        let cell = layer.cells[l]
-        let h_fwd = rnn_layer_init(mut g, initial_hidden, l * dirs, batch, layer.hidden_dim)?
-        let fwd_outs: Vec<Node> = Vec.with_capacity(seq_len)
-        for t in 0..seq_len {
-            let h_cand = cell.forward(mut g, step_inputs[t], h_fwd)?
-            if step_masks is .Some(masks) {
-                let m = masks[t]
-                h_fwd = g.select(m, h_cand, h_fwd)?
-                let .Some(zh) = zero_h else { fail .NotEvaluated }
-                fwd_outs.push(g.select(m, h_fwd, zh)?)
-            } else {
-                h_fwd = h_cand
-                fwd_outs.push(h_fwd)
-            }
-        }
-        final_hiddens.push(h_fwd)
-
-        let next_inputs: Vec<Node> = if layer.bidirectional {
-            let rcell = layer.reverse_cells[l]
-            let h_rev = rnn_layer_init(mut g, initial_hidden, l * dirs + 1, batch, layer.hidden_dim)?
-            let rev_storage: Vec<Option<Node>> = Vec.filled(seq_len, .None)
-            for rev in 0..seq_len {
-                let t = seq_len - 1 - rev
-                let h_cand = rcell.forward(mut g, step_inputs[t], h_rev)?
-                if step_masks is .Some(masks) {
-                    let m = masks[t]
-                    h_rev = g.select(m, h_cand, h_rev)?
-                    let .Some(zh) = zero_h else { fail .NotEvaluated }
-                    rev_storage[t] = .Some(g.select(m, h_rev, zh)?)
-                } else {
-                    h_rev = h_cand
-                    rev_storage[t] = .Some(h_rev)
-                }
-            }
-            final_hiddens.push(h_rev)
-            let merged: Vec<Node> = Vec.with_capacity(seq_len)
-            for t in 0..seq_len {
-                let .Some(rv) = rev_storage[t] else { fail .NotEvaluated }
-                merged.push(g.concat([fwd_outs[t], rv], 1)?)
-            }
-            merged
+    cw_rnn_single_run(
+        mut g, x, layer.input_dim, layer.hidden_dim, layer.cells.len(),
+        layer.bidirectional, layer.batch_first, layer.dropouts, initial_hidden, step_masks,
+    ) { mut gr, l, reverse, x_t, h_t =>
+        if reverse {
+            layer.reverse_cells[l].forward(mut gr, x_t, h_t)?
         } else {
-            move fwd_outs
+            layer.cells[l].forward(mut gr, x_t, h_t)?
         }
-
-        if l + 1 < num_layers && !layer.dropouts.is_empty() {
-            next_inputs = cw_rnn_apply_layer_dropout(
-                mut g, layer.dropouts[l], next_inputs, batch, seq_len, out_dim,
-            )?
-        }
-        step_inputs = move next_inputs
-    }
-    let stack_axis: u64 = if layer.batch_first { 1 } else { 0 }
-    let outputs = g.stack(step_inputs, stack_axis)?
-    let final_hidden = g.stack(final_hiddens, 0)?
-    (outputs, final_hidden)
+    }?
 }
 
 pub fn RNN.forward(
@@ -634,29 +708,30 @@ pub fn GRUCell.new_no_bias(
     GRUCell.new_with(mut g, input_size, hidden_size, RecurrentOptions { bias: false }, mut rng)?
 }
 
-priv fn cw_gru_cell_rel_params(cell: GRUCell) -> Vec<(str, Node)> {
-    let out: Vec<(str, Node)> = [("weight_ih", cell.weight_ih), ("weight_hh", cell.weight_hh)]
-    if cell.has_bias {
-        out.push(("bias_ih", cell.bias_ih))
-        out.push(("bias_hh", cell.bias_hh))
-    }
-    out
-}
-
 pub fn GRUCell.parameters(cell: GRUCell) -> Vec<Node> {
-    [p.1 for p in cw_gru_cell_rel_params(cell)]
+    if cell.has_bias {
+        [cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh]
+    } else {
+        [cell.weight_ih, cell.weight_hh]
+    }
 }
 
 pub fn GRUCell.buffers(_cell: GRUCell) -> Vec<Node> { [] }
 
 pub fn GRUCell.named_parameters(cell: GRUCell, g: Graph) -> Vec<(str, Node)> {
-    cw_resolve_named(g, cw_gru_cell_rel_params(cell))
+    let entries = cw_gated_cell_rel_params(
+        cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh, cell.has_bias,
+    )
+    cw_resolve_named(g, entries)
 }
 
 pub fn GRUCell.named_buffers(_cell: GRUCell, _g: Graph) -> Vec<(str, Node)> { [] }
 
 pub fn GRUCell.register_names(cell: GRUCell, mut g: Graph, prefix: str) fails { Error } {
-    cw_register_name_pairs(mut g, prefix, cw_gru_cell_rel_params(cell))?
+    let entries = cw_gated_cell_rel_params(
+        cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh, cell.has_bias,
+    )
+    cw_register_name_pairs(mut g, prefix, entries)?
 }
 
 pub fn GRUCell.forward(
@@ -783,14 +858,20 @@ pub fn GRU.new_no_bias(
 priv fn cw_gru_rel_params(layer: GRU) -> Vec<(str, Node)> {
     let out: Vec<(str, Node)> = []
     for l in 0..layer.cells.len() {
-        for p in cw_gru_cell_rel_params(layer.cells[l]) {
-            out.push(("layer$l.${p.0}", p.1))
+        let fwd = cw_gated_cell_rel_params(
+            layer.cells[l].weight_ih, layer.cells[l].weight_hh,
+            layer.cells[l].bias_ih, layer.cells[l].bias_hh, layer.cells[l].has_bias,
+        )
+        let rev = if layer.bidirectional {
+            cw_gated_cell_rel_params(
+                layer.reverse_cells[l].weight_ih, layer.reverse_cells[l].weight_hh,
+                layer.reverse_cells[l].bias_ih, layer.reverse_cells[l].bias_hh,
+                layer.reverse_cells[l].has_bias,
+            )
+        } else {
+            []
         }
-        if layer.bidirectional {
-            for p in cw_gru_cell_rel_params(layer.reverse_cells[l]) {
-                out.push(("layer${l}_reverse.${p.0}", p.1))
-            }
-        }
+        cw_append_bi_layer_params(mut out, l, fwd, rev)
     }
     out
 }
@@ -815,81 +896,16 @@ priv fn cw_gru_run(
     initial_hidden: Option<Node>,
     step_masks: Option<Vec<Node>>,
 ) -> (Node, Node) fails { Error } {
-    let (batch, seq_len) = cw_rnn_validate_sequence(g, x, layer.input_dim, layer.batch_first)?
-    let num_layers = layer.cells.len()
-    let dirs = layer.num_directions()
-    let out_dim = layer.hidden_dim * dirs
-    if initial_hidden is .Some(h0) {
-        rnn_validate_hidden_stack(g, h0, num_layers * dirs, batch, layer.hidden_dim)?
-    }
-    let step_inputs = cw_rnn_split_steps(mut g, x, batch, seq_len, layer.input_dim, layer.batch_first)?
-    if step_masks is .Some(masks) {
-        let zero_x = g.constant(Tensor.zeros([batch, layer.input_dim])?)
-        for t in 0..seq_len {
-            step_inputs[t] = g.select(masks[t], step_inputs[t], zero_x)?
-        }
-    }
-    let zero_h: Option<Node> = if step_masks.is_some() {
-        .Some(g.constant(Tensor.zeros([batch, layer.hidden_dim])?))
-    } else {
-        .None
-    }
-    let final_hiddens: Vec<Node> = Vec.with_capacity(num_layers * dirs)
-    for l in 0..num_layers {
-        let h_fwd = rnn_layer_init(mut g, initial_hidden, l * dirs, batch, layer.hidden_dim)?
-        let fwd_outs: Vec<Node> = Vec.with_capacity(seq_len)
-        for t in 0..seq_len {
-            let h_cand = layer.cells[l].forward(mut g, step_inputs[t], h_fwd)?
-            if step_masks is .Some(masks) {
-                let m = masks[t]
-                h_fwd = g.select(m, h_cand, h_fwd)?
-                let .Some(zh) = zero_h else { fail .NotEvaluated }
-                fwd_outs.push(g.select(m, h_fwd, zh)?)
-            } else {
-                h_fwd = h_cand
-                fwd_outs.push(h_fwd)
-            }
-        }
-        final_hiddens.push(h_fwd)
-
-        let next_inputs: Vec<Node> = if layer.bidirectional {
-            let h_rev = rnn_layer_init(mut g, initial_hidden, l * dirs + 1, batch, layer.hidden_dim)?
-            let rev_storage: Vec<Option<Node>> = Vec.filled(seq_len, .None)
-            for rev in 0..seq_len {
-                let t = seq_len - 1 - rev
-                let h_cand = layer.reverse_cells[l].forward(mut g, step_inputs[t], h_rev)?
-                if step_masks is .Some(masks) {
-                    let m = masks[t]
-                    h_rev = g.select(m, h_cand, h_rev)?
-                    let .Some(zh) = zero_h else { fail .NotEvaluated }
-                    rev_storage[t] = .Some(g.select(m, h_rev, zh)?)
-                } else {
-                    h_rev = h_cand
-                    rev_storage[t] = .Some(h_rev)
-                }
-            }
-            final_hiddens.push(h_rev)
-            let merged: Vec<Node> = Vec.with_capacity(seq_len)
-            for t in 0..seq_len {
-                let .Some(rv) = rev_storage[t] else { fail .NotEvaluated }
-                merged.push(g.concat([fwd_outs[t], rv], 1)?)
-            }
-            merged
+    cw_rnn_single_run(
+        mut g, x, layer.input_dim, layer.hidden_dim, layer.cells.len(),
+        layer.bidirectional, layer.batch_first, layer.dropouts, initial_hidden, step_masks,
+    ) { mut gr, l, reverse, x_t, h_t =>
+        if reverse {
+            layer.reverse_cells[l].forward(mut gr, x_t, h_t)?
         } else {
-            move fwd_outs
+            layer.cells[l].forward(mut gr, x_t, h_t)?
         }
-
-        if l + 1 < num_layers && !layer.dropouts.is_empty() {
-            next_inputs = cw_rnn_apply_layer_dropout(
-                mut g, layer.dropouts[l], next_inputs, batch, seq_len, out_dim,
-            )?
-        }
-        step_inputs = move next_inputs
-    }
-    let stack_axis: u64 = if layer.batch_first { 1 } else { 0 }
-    let outputs = g.stack(step_inputs, stack_axis)?
-    let final_hidden = g.stack(final_hiddens, 0)?
-    (outputs, final_hidden)
+    }?
 }
 
 pub fn GRU.forward(
@@ -996,29 +1012,30 @@ pub fn LSTMCell.new_no_bias(
     LSTMCell.new_with(mut g, input_size, hidden_size, RecurrentOptions { bias: false }, mut rng)?
 }
 
-priv fn cw_lstm_cell_rel_params(cell: LSTMCell) -> Vec<(str, Node)> {
-    let out: Vec<(str, Node)> = [("weight_ih", cell.weight_ih), ("weight_hh", cell.weight_hh)]
-    if cell.has_bias {
-        out.push(("bias_ih", cell.bias_ih))
-        out.push(("bias_hh", cell.bias_hh))
-    }
-    out
-}
-
 pub fn LSTMCell.parameters(cell: LSTMCell) -> Vec<Node> {
-    [p.1 for p in cw_lstm_cell_rel_params(cell)]
+    if cell.has_bias {
+        [cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh]
+    } else {
+        [cell.weight_ih, cell.weight_hh]
+    }
 }
 
 pub fn LSTMCell.buffers(_cell: LSTMCell) -> Vec<Node> { [] }
 
 pub fn LSTMCell.named_parameters(cell: LSTMCell, g: Graph) -> Vec<(str, Node)> {
-    cw_resolve_named(g, cw_lstm_cell_rel_params(cell))
+    let entries = cw_gated_cell_rel_params(
+        cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh, cell.has_bias,
+    )
+    cw_resolve_named(g, entries)
 }
 
 pub fn LSTMCell.named_buffers(_cell: LSTMCell, _g: Graph) -> Vec<(str, Node)> { [] }
 
 pub fn LSTMCell.register_names(cell: LSTMCell, mut g: Graph, prefix: str) fails { Error } {
-    cw_register_name_pairs(mut g, prefix, cw_lstm_cell_rel_params(cell))?
+    let entries = cw_gated_cell_rel_params(
+        cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh, cell.has_bias,
+    )
+    cw_register_name_pairs(mut g, prefix, entries)?
 }
 
 pub fn LSTMCell.forward(
@@ -1152,14 +1169,20 @@ pub fn LSTM.new_no_bias(
 priv fn cw_lstm_rel_params(layer: LSTM) -> Vec<(str, Node)> {
     let out: Vec<(str, Node)> = []
     for l in 0..layer.cells.len() {
-        for p in cw_lstm_cell_rel_params(layer.cells[l]) {
-            out.push(("layer$l.${p.0}", p.1))
+        let fwd = cw_gated_cell_rel_params(
+            layer.cells[l].weight_ih, layer.cells[l].weight_hh,
+            layer.cells[l].bias_ih, layer.cells[l].bias_hh, layer.cells[l].has_bias,
+        )
+        let rev = if layer.bidirectional {
+            cw_gated_cell_rel_params(
+                layer.reverse_cells[l].weight_ih, layer.reverse_cells[l].weight_hh,
+                layer.reverse_cells[l].bias_ih, layer.reverse_cells[l].bias_hh,
+                layer.reverse_cells[l].has_bias,
+            )
+        } else {
+            []
         }
-        if layer.bidirectional {
-            for p in cw_lstm_cell_rel_params(layer.reverse_cells[l]) {
-                out.push(("layer${l}_reverse.${p.0}", p.1))
-            }
-        }
+        cw_append_bi_layer_params(mut out, l, fwd, rev)
     }
     out
 }
@@ -1196,13 +1219,9 @@ priv fn cw_lstm_run(
         init_h = .Some(pair.0)
         init_c = .Some(pair.1)
     }
-    let step_inputs = cw_rnn_split_steps(mut g, x, batch, seq_len, layer.input_dim, layer.batch_first)?
-    if step_masks is .Some(masks) {
-        let zero_x = g.constant(Tensor.zeros([batch, layer.input_dim])?)
-        for t in 0..seq_len {
-            step_inputs[t] = g.select(masks[t], step_inputs[t], zero_x)?
-        }
-    }
+    let step_inputs = cw_rnn_prepare_inputs(
+        mut g, x, batch, seq_len, layer.input_dim, layer.batch_first, step_masks,
+    )?
     let zero_h: Option<Node> = if step_masks.is_some() {
         .Some(g.constant(Tensor.zeros([batch, layer.hidden_dim])?))
     } else {
@@ -1211,63 +1230,33 @@ priv fn cw_lstm_run(
     let final_hs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
     let final_cs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
     for l in 0..num_layers {
-        let h_fwd = rnn_layer_init(mut g, init_h, l * dirs, batch, layer.hidden_dim)?
-        let c_fwd = rnn_layer_init(mut g, init_c, l * dirs, batch, layer.hidden_dim)?
-        let fwd_outs: Vec<Node> = Vec.with_capacity(seq_len)
-        for t in 0..seq_len {
-            let (hn, cn) = layer.cells[l].forward(mut g, step_inputs[t], h_fwd, c_fwd)?
-            if step_masks is .Some(masks) {
-                let m = masks[t]
-                h_fwd = g.select(m, hn, h_fwd)?
-                c_fwd = g.select(m, cn, c_fwd)?
-                let .Some(zh) = zero_h else { fail .NotEvaluated }
-                fwd_outs.push(g.select(m, h_fwd, zh)?)
-            } else {
-                h_fwd = hn
-                c_fwd = cn
-                fwd_outs.push(h_fwd)
-            }
-        }
-        final_hs.push(h_fwd)
-        final_cs.push(c_fwd)
-
-        let next_inputs: Vec<Node> = if layer.bidirectional {
-            let h_rev = rnn_layer_init(mut g, init_h, l * dirs + 1, batch, layer.hidden_dim)?
-            let c_rev = rnn_layer_init(mut g, init_c, l * dirs + 1, batch, layer.hidden_dim)?
-            let rev_storage: Vec<Option<Node>> = Vec.filled(seq_len, .None)
-            for rev in 0..seq_len {
-                let t = seq_len - 1 - rev
-                let (hn, cn) = layer.reverse_cells[l].forward(mut g, step_inputs[t], h_rev, c_rev)?
-                if step_masks is .Some(masks) {
-                    let m = masks[t]
-                    h_rev = g.select(m, hn, h_rev)?
-                    c_rev = g.select(m, cn, c_rev)?
-                    let .Some(zh) = zero_h else { fail .NotEvaluated }
-                    rev_storage[t] = .Some(g.select(m, h_rev, zh)?)
+        let fwd_outs: Vec<Node> = []
+        let rev_outs: Vec<Node> = []
+        for dir in 0..dirs {
+            let reverse = dir == 1
+            let h = rnn_layer_init(mut g, init_h, l * dirs + dir, batch, layer.hidden_dim)?
+            let c = rnn_layer_init(mut g, init_c, l * dirs + dir, batch, layer.hidden_dim)?
+            let outs = Vec.filled(seq_len, h)
+            for step in 0..seq_len {
+                let t = if reverse { seq_len - 1 - step } else { step }
+                let (hn, cn) = if reverse {
+                    layer.reverse_cells[l].forward(mut g, step_inputs[t], h, c)?
                 } else {
-                    h_rev = hn
-                    c_rev = cn
-                    rev_storage[t] = .Some(h_rev)
+                    layer.cells[l].forward(mut g, step_inputs[t], h, c)?
                 }
+                let (h_next, out_t) = cw_rnn_mask_step(mut g, hn, h, step_masks, t, zero_h)?
+                h = h_next
+                c = if step_masks is .Some(masks) { g.select(masks[t], cn, c)? } else { cn }
+                outs[t] = out_t
             }
-            final_hs.push(h_rev)
-            final_cs.push(c_rev)
-            let merged: Vec<Node> = Vec.with_capacity(seq_len)
-            for t in 0..seq_len {
-                let .Some(rv) = rev_storage[t] else { fail .NotEvaluated }
-                merged.push(g.concat([fwd_outs[t], rv], 1)?)
-            }
-            merged
-        } else {
-            move fwd_outs
+            final_hs.push(h)
+            final_cs.push(c)
+            if reverse { rev_outs = move outs } else { fwd_outs = move outs }
         }
-
-        if l + 1 < num_layers && !layer.dropouts.is_empty() {
-            next_inputs = cw_rnn_apply_layer_dropout(
-                mut g, layer.dropouts[l], next_inputs, batch, seq_len, out_dim,
-            )?
-        }
-        step_inputs = move next_inputs
+        step_inputs = cw_rnn_finish_layer(
+            mut g, move fwd_outs, rev_outs, layer.bidirectional, l, num_layers,
+            layer.dropouts, batch, seq_len, out_dim,
+        )?
     }
     let stack_axis: u64 = if layer.batch_first { 1 } else { 0 }
     let outputs = g.stack(step_inputs, stack_axis)?

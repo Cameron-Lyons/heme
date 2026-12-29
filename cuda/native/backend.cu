@@ -229,43 +229,36 @@ struct Cuda {
         }
     }
 
-    int write(float *dst, const float *src, size_t n) {
+    template <bool ToDevice>
+    int staged_memcpy(float *dst, const float *src, size_t n) {
         if (n == 0) return HE_OK;
         ensure_host_stage(n);
+        constexpr cudaMemcpyKind kind = ToDevice ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost;
         if (host_stage && host_stage_floats > 0) {
             size_t off = 0;
             while (off < n) {
                 const size_t chunk = (n - off) < host_stage_floats ? (n - off) : host_stage_floats;
-                std::memcpy(host_stage, src + off, chunk * sizeof(float));
-                HE_TRY(status(cudaMemcpyAsync(
-                    dst + off, host_stage, chunk * sizeof(float), cudaMemcpyHostToDevice, stream)));
-                HE_TRY(sync());
+                if constexpr (ToDevice) {
+                    std::memcpy(host_stage, src + off, chunk * sizeof(float));
+                    HE_TRY(status(cudaMemcpyAsync(
+                        dst + off, host_stage, chunk * sizeof(float), kind, stream)));
+                    HE_TRY(sync());
+                } else {
+                    HE_TRY(status(cudaMemcpyAsync(
+                        host_stage, src + off, chunk * sizeof(float), kind, stream)));
+                    HE_TRY(sync());
+                    std::memcpy(dst + off, host_stage, chunk * sizeof(float));
+                }
                 off += chunk;
             }
             return HE_OK;
         }
-        HE_TRY(status(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyHostToDevice, stream)));
+        HE_TRY(status(cudaMemcpyAsync(dst, src, n * sizeof(float), kind, stream)));
         return sync();
     }
 
-    int read(const float *src, float *dst, size_t n) {
-        if (n == 0) return HE_OK;
-        ensure_host_stage(n);
-        if (host_stage && host_stage_floats > 0) {
-            size_t off = 0;
-            while (off < n) {
-                const size_t chunk = (n - off) < host_stage_floats ? (n - off) : host_stage_floats;
-                HE_TRY(status(cudaMemcpyAsync(
-                    host_stage, src + off, chunk * sizeof(float), cudaMemcpyDeviceToHost, stream)));
-                HE_TRY(sync());
-                std::memcpy(dst + off, host_stage, chunk * sizeof(float));
-                off += chunk;
-            }
-            return HE_OK;
-        }
-        HE_TRY(status(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToHost, stream)));
-        return sync();
-    }
+    int write(float *dst, const float *src, size_t n) { return staged_memcpy<true>(dst, src, n); }
+    int read(const float *src, float *dst, size_t n) { return staged_memcpy<false>(dst, src, n); }
 
     template <class Fn>
     int replay(ReplayKey key, Fn &&fn) {

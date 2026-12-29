@@ -262,7 +262,7 @@ struct ScheduleState {
                                       slots[cur].data) &&
                     sm.dims[1] % Tk == 0) {
                     mask_rows = sm.dims[1] / Tk;
-                } else if (is_flat_binary_op(sm, HE_ADD, s_sc.count)) {
+                } else if (is_flat_op(sm, HE_ADD, s_sc.count)) {
                     mask_rows = batches * Tq;
                 } else {
                     continue;
@@ -281,7 +281,7 @@ struct ScheduleState {
             const uint64_t exp_slot = next_op(ls_slot + 1);
             const uint64_t hd_slot = exp_slot < count ? next_op(exp_slot + 1) : count;
             if (hd_slot >= count) continue;
-            if (!is_flat_unary_op(slots[exp_slot].spec, HE_EXP, s_sc.count) ||
+            if (!is_flat_op(slots[exp_slot].spec, HE_EXP, s_sc.count) ||
                 eff_a[exp_slot] != ls_slot) {
                 continue;
             }
@@ -434,7 +434,7 @@ struct ScheduleState {
                     }
                     // b2: d_ls = dP * probs
                     const auto &sp_b2 = slots[b[2]].spec;
-                    if (!is_flat_binary_op(sp_b2, HE_MUL, s_sc.count) ||
+                    if (!is_flat_op(sp_b2, HE_MUL, s_sc.count) ||
                         !((eff_a[b[2]] == b[0] && eff_b[b[2]] == exp_slot) ||
                           (eff_a[b[2]] == exp_slot && eff_b[b[2]] == b[0]))) {
                         continue;
@@ -458,7 +458,7 @@ struct ScheduleState {
                     if (!b4_ok) continue;
                     // b5: d_logits = d_ls - weighted
                     const auto &sp_b5 = slots[b[5]].spec;
-                    if (!is_flat_binary_op(sp_b5, HE_SUB, s_sc.count) ||
+                    if (!is_flat_op(sp_b5, HE_SUB, s_sc.count) ||
                         eff_a[b[5]] != b[2] || eff_b[b[5]] != b[4]) {
                         continue;
                     }
@@ -583,5 +583,26 @@ struct ScheduleState {
 
     void emit(FusedTask &&task) { tasks.push_back(std::move(task)); }
 };
+
+inline uint64_t collect_leading_reduce_chain(const ScheduleState &st, uint64_t first,
+                                             uint64_t op, bool require_dead,
+                                             std::vector<uint64_t> &chain,
+                                             uint64_t &total_rows) {
+    chain.clear();
+    chain.push_back(first);
+    total_rows = st.slots[first].spec.cols;
+    uint64_t last = first;
+    while (true) {
+        const uint64_t nxt = st.next_op(last + 1);
+        if (nxt >= st.count) break;
+        const auto &sn = st.slots[nxt].spec;
+        if (sn.op != op || st.eff_a[nxt] != last || sn.count != sn.inner) break;
+        if (require_dead && !st.dead_after(last, nxt)) break;
+        total_rows *= sn.cols;
+        last = nxt;
+        chain.push_back(nxt);
+    }
+    return last;
+}
 
 } // namespace heme

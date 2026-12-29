@@ -857,7 +857,6 @@ inline RocmBatchLayout classify_batch_layout(const HemeSpec &s) {
 struct Rocm {
     int device = -1;
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
-    bool pool_active = false;
 
     hipStream_t stream = nullptr;
     rocblas_handle blas = nullptr;
@@ -921,7 +920,7 @@ struct Rocm {
         return HE_OK;
     }
 
-    void set_pool_active(bool active) { pool_active = active; }
+    void set_pool_active(bool) {}
     void invalidate_caches() {
         if (stream) (void)hipStreamSynchronize(stream);
     }

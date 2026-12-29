@@ -13,7 +13,6 @@ struct Reference {
 
     bool finite = true;
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
-    bool pool_active = false;
     const float *staged_objective = nullptr;
 
     static int device_count(int32_t *out) {
@@ -44,7 +43,7 @@ struct Reference {
         return HE_OK;
     }
 
-    void set_pool_active(bool active) { pool_active = active; }
+    void set_pool_active(bool) {}
     void invalidate_caches() {}
 
     int activate() { return HE_OK; }

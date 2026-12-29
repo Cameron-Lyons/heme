@@ -321,47 +321,21 @@ __global__ void mse_fwd_bwd_part_kernel(uint64_t n, uint64_t parts,
     }
 }
 
-// Fused 2D row bias + exact erf GELU activation (vec4).
-__global__ void bias_gelu_vec4_kernel(uint64_t rows, uint64_t quads,
-                                      const float * __restrict__ x,
-                                      const float * __restrict__ bias,
-                                      float * __restrict__ bias_out,
-                                      float * __restrict__ out) {
-    constexpr float inv_sqrt2 = 0.70710678118654752440f;
-    const float4 *px = reinterpret_cast<const float4 *>(x);
-    const float4 *pb = reinterpret_cast<const float4 *>(bias);
-    float4 *ob = bias_out ? reinterpret_cast<float4 *>(bias_out) : nullptr;
-    float4 *dst = reinterpret_cast<float4 *>(out);
-    const uint64_t r_stride = uint64_t(gridDim.y) * blockDim.y;
-    for (uint64_t q = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; q < quads;
-         q += uint64_t(gridDim.x) * blockDim.x) {
-        const float4 b4 = ldg4(&pb[q]);
-        for (uint64_t r = uint64_t(blockIdx.y) * blockDim.y + threadIdx.y; r < rows;
-             r += r_stride) {
-            const uint64_t idx = r * quads + q;
-            const float4 v = ldg4(&px[idx]);
-            const float4 m = {v.x + b4.x, v.y + b4.y, v.z + b4.z, v.w + b4.w};
-            if (ob) ob[idx] = m;
-            dst[idx] = {
-                0.5f * m.x * (1.0f + erff(m.x * inv_sqrt2)),
-                0.5f * m.y * (1.0f + erff(m.y * inv_sqrt2)),
-                0.5f * m.z * (1.0f + erff(m.z * inv_sqrt2)),
-                0.5f * m.w * (1.0f + erff(m.w * inv_sqrt2))
-            };
+template <bool IsGelu>
+__device__ HEME_FORCEINLINE void bias_act_vec4_impl(uint64_t rows, uint64_t quads,
+                                                    const float * __restrict__ x,
+                                                    const float * __restrict__ bias,
+                                                    float * __restrict__ bias_out,
+                                                    float * __restrict__ out) {
+    auto act1 = [](float v) -> float {
+        if constexpr (IsGelu) {
+            constexpr float inv_sqrt2 = 0.70710678118654752440f;
+            return 0.5f * v * (1.0f + erff(v * inv_sqrt2));
+        } else {
+            const float z = expf(-fabsf(v));
+            const float s = v >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
+            return v * s;
         }
-    }
-}
-
-// Fused 2D row bias + SiLU activation (vec4).
-__global__ void bias_silu_vec4_kernel(uint64_t rows, uint64_t quads,
-                                      const float * __restrict__ x,
-                                      const float * __restrict__ bias,
-                                      float * __restrict__ bias_out,
-                                      float * __restrict__ out) {
-    auto silu1 = [](float v) -> float {
-        const float z = expf(-fabsf(v));
-        const float s = v >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
-        return v * s;
     };
     const float4 *px = reinterpret_cast<const float4 *>(x);
     const float4 *pb = reinterpret_cast<const float4 *>(bias);
@@ -377,9 +351,27 @@ __global__ void bias_silu_vec4_kernel(uint64_t rows, uint64_t quads,
             const float4 v = ldg4(&px[idx]);
             const float4 m = {v.x + b4.x, v.y + b4.y, v.z + b4.z, v.w + b4.w};
             if (ob) ob[idx] = m;
-            dst[idx] = {silu1(m.x), silu1(m.y), silu1(m.z), silu1(m.w)};
+            dst[idx] = {act1(m.x), act1(m.y), act1(m.z), act1(m.w)};
         }
     }
+}
+
+// Fused 2D row bias + exact erf GELU activation (vec4).
+__global__ void bias_gelu_vec4_kernel(uint64_t rows, uint64_t quads,
+                                      const float * __restrict__ x,
+                                      const float * __restrict__ bias,
+                                      float * __restrict__ bias_out,
+                                      float * __restrict__ out) {
+    bias_act_vec4_impl<true>(rows, quads, x, bias, bias_out, out);
+}
+
+// Fused 2D row bias + SiLU activation (vec4).
+__global__ void bias_silu_vec4_kernel(uint64_t rows, uint64_t quads,
+                                      const float * __restrict__ x,
+                                      const float * __restrict__ bias,
+                                      float * __restrict__ bias_out,
+                                      float * __restrict__ out) {
+    bias_act_vec4_impl<false>(rows, quads, x, bias, bias_out, out);
 }
 
 } // namespace heme

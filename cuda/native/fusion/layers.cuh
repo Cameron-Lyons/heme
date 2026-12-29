@@ -7,6 +7,49 @@ namespace heme {
 
 // --- LayerNorm fusion passes ---
 
+inline bool match_norm_dgamma_chain(const ScheduleState &st, uint64_t s_dyn, uint64_t dy_slot,
+                                    uint64_t rows, uint64_t cols, uint64_t &norm_slot,
+                                    std::vector<uint64_t> &dg_chain, uint64_t &last_dg) {
+    if (s_dyn >= st.count || !is_flat_op(st.slots[s_dyn].spec, HE_MUL, rows * cols)) return false;
+    if (st.eff_a[s_dyn] == dy_slot) norm_slot = st.eff_b[s_dyn];
+    else if (st.eff_b[s_dyn] == dy_slot) norm_slot = st.eff_a[s_dyn];
+    else return false;
+
+    const uint64_t dg0 = st.next_op(s_dyn + 1);
+    if (dg0 >= st.count || st.slots[dg0].spec.op != HE_SUM || st.eff_a[dg0] != s_dyn ||
+        st.slots[dg0].spec.count != st.slots[dg0].spec.inner) {
+        return false;
+    }
+    uint64_t dg_rows = 0;
+    last_dg = collect_leading_reduce_chain(st, dg0, HE_SUM, false, dg_chain, dg_rows);
+    return dg_rows == rows && st.slots[last_dg].spec.count == cols;
+}
+
+inline void emit_norm_bwd_dgb_task(ScheduleState &st, uint64_t rows, uint64_t cols,
+                                   uint64_t dy_slot, uint64_t norm_slot, uint64_t s_dyn,
+                                   const std::vector<uint64_t> &dg_chain, uint64_t last_dg,
+                                   const std::vector<uint64_t> *db_chain = nullptr,
+                                   uint64_t last_db = 0) {
+    FusedTask t_dgb;
+    st.add_read(t_dgb, dy_slot);
+    st.add_read(t_dgb, norm_slot);
+    if (db_chain) {
+        for (uint64_t s : *db_chain) t_dgb.writes.push_back(s);
+    }
+    t_dgb.writes.push_back(s_dyn);
+    for (uint64_t s : dg_chain) t_dgb.writes.push_back(s);
+    const uint64_t quads = cols >> 2;
+    const float *pdy = st.slots[dy_slot].data;
+    const float *pnorm = st.slots[norm_slot].data;
+    float *pdg = st.slots[last_dg].data;
+    float *pdb = db_chain ? st.slots[last_db].data : nullptr;
+    t_dgb.run = [=](cudaStream_t stream, unsigned) {
+        launch_layernorm_bwd_dgb_vec4(stream, rows, quads, pdy, pnorm, pdg, pdb);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(t_dgb));
+}
+
 // Fuse full LayerNorm (all 9 ops) into a single zero-spill register-cached kernel.
 inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
     const auto &s0 = st.slots[i].spec;
@@ -47,11 +90,11 @@ inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
     const bool mul_ok = is_row_bcast_2d(s7, HE_MUL, rows, cols) && st.eff_a[idx[7]] == idx[6];
     const bool add_ok = is_row_bcast_2d(s8, HE_ADD, rows, cols) && st.eff_a[idx[8]] == idx[7];
     if (!sub_ok || !div_ok || !mul_ok || !add_ok) return false;
-    if (!is_flat_unary_op(s2, HE_SQUARE, total) || st.eff_a[idx[2]] != idx[1]) return false;
+    if (!is_flat_op(s2, HE_SQUARE, total) || st.eff_a[idx[2]] != idx[1]) return false;
     if (s3.op != HE_MEAN || st.eff_a[idx[3]] != idx[2] || s3.count != rows || s3.cols != cols || s3.inner != 1)
         return false;
     if (!is_right_scalar_op(s4, HE_ADD, rows) || st.eff_a[idx[4]] != idx[3]) return false;
-    if (!is_flat_unary_op(s5, HE_SQRT, rows) || st.eff_a[idx[5]] != idx[4]) return false;
+    if (!is_flat_op(s5, HE_SQRT, rows) || st.eff_a[idx[5]] != idx[4]) return false;
 
     const uint64_t eps_slot = st.eff_b[idx[4]];
     const uint64_t gamma_slot = st.eff_b[idx[7]];
@@ -103,54 +146,24 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
     const uint64_t dy_slot = st.eff_a[i];
     const uint64_t total = st.slots[dy_slot].spec.count;
     // Collect leading-axis sum chain for d_beta
-    std::vector<uint64_t> db_chain = {i};
-    uint64_t rows = s0.cols;
-    uint64_t last_db = i;
-    while (true) {
-        const uint64_t nxt = st.next_op(last_db + 1);
-        if (nxt >= st.count) break;
-        const auto &sn = st.slots[nxt].spec;
-        if (sn.op != HE_SUM || st.eff_a[nxt] != last_db || sn.count != sn.inner) break;
-        rows *= sn.cols;
-        last_db = nxt;
-        db_chain.push_back(nxt);
-    }
+    std::vector<uint64_t> db_chain;
+    uint64_t rows = 0;
+    const uint64_t last_db = collect_leading_reduce_chain(st, i, HE_SUM, false, db_chain, rows);
     const uint64_t cols = st.slots[last_db].spec.count;
     if (rows < 2 || cols < 4 || cols > 2048 || (cols & 3) != 0 || rows * cols != total) return false;
 
-    // d_norm = mul(dy, gamma), dy_norm = mul(dy, norm)
+    // d_norm = mul(dy, gamma), dy_norm = mul(dy, norm), and d_gamma leading-axis sum chain
     const uint64_t s_dn = st.next_op(last_db + 1);
     const uint64_t s_dyn = s_dn < st.count ? st.next_op(s_dn + 1) : st.count;
     if (s_dyn >= st.count) return false;
     const auto &sp_dn = st.slots[s_dn].spec;
-    const auto &sp_dyn = st.slots[s_dyn].spec;
     if (!is_row_bcast_2d(sp_dn, HE_MUL, rows, cols) || st.eff_a[s_dn] != dy_slot) return false;
     const uint64_t gamma_slot = st.eff_b[s_dn];
-    if (!is_flat_binary_op(sp_dyn, HE_MUL, total)) return false;
-    uint64_t norm_slot = 0;
-    if (st.eff_a[s_dyn] == dy_slot) norm_slot = st.eff_b[s_dyn];
-    else if (st.eff_b[s_dyn] == dy_slot) norm_slot = st.eff_a[s_dyn];
-    else return false;
 
-    // Collect leading-axis sum chain for d_gamma
-    const uint64_t dg0 = st.next_op(s_dyn + 1);
-    if (dg0 >= st.count || st.slots[dg0].spec.op != HE_SUM || st.eff_a[dg0] != s_dyn ||
-        st.slots[dg0].spec.count != st.slots[dg0].spec.inner) {
+    uint64_t norm_slot = 0, last_dg = 0;
+    std::vector<uint64_t> dg_chain;
+    if (!match_norm_dgamma_chain(st, s_dyn, dy_slot, rows, cols, norm_slot, dg_chain, last_dg))
         return false;
-    }
-    std::vector<uint64_t> dg_chain = {dg0};
-    uint64_t dg_rows = st.slots[dg0].spec.cols;
-    uint64_t last_dg = dg0;
-    while (true) {
-        const uint64_t nxt = st.next_op(last_dg + 1);
-        if (nxt >= st.count) break;
-        const auto &sn = st.slots[nxt].spec;
-        if (sn.op != HE_SUM || st.eff_a[nxt] != last_dg || sn.count != sn.inner) break;
-        dg_rows *= sn.cols;
-        last_dg = nxt;
-        dg_chain.push_back(nxt);
-    }
-    if (dg_rows != rows || st.slots[last_dg].spec.count != cols) return false;
 
     // Next 17 non-leaf ops: k0..k16 computing d_x
     uint64_t k[17];
@@ -188,21 +201,21 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
         st.eff_a[k[1]] != norm_slot || st.eff_b[k[1]] != dev_slot) {
         return false;
     }
-    if (!is_flat_binary_op(sp2, HE_MUL, total) ||
+    if (!is_flat_op(sp2, HE_MUL, total) ||
         !((st.eff_a[k[2]] == s_dn && st.eff_b[k[2]] == k[1]) ||
           (st.eff_a[k[2]] == k[1] && st.eff_b[k[2]] == s_dn))) {
         return false;
     }
-    if (!is_flat_unary_op(sp3, HE_NEG, total) || st.eff_a[k[3]] != k[2]) return false;
+    if (!is_flat_op(sp3, HE_NEG, total) || st.eff_a[k[3]] != k[2]) return false;
     if (sp4.op != HE_SUM || st.eff_a[k[4]] != k[3] ||
         sp4.count != rows || sp4.cols != cols || sp4.inner != 1) {
         return false;
     }
-    if (!is_flat_binary_op(sp5, HE_ADD, rows) ||
+    if (!is_flat_op(sp5, HE_ADD, rows) ||
         st.eff_a[k[5]] != dev_slot || st.eff_b[k[5]] != dev_slot) {
         return false;
     }
-    if (!is_flat_binary_op(sp6, HE_DIV, rows) ||
+    if (!is_flat_op(sp6, HE_DIV, rows) ||
         st.eff_a[k[6]] != k[4] || st.eff_b[k[6]] != k[5]) {
         return false;
     }
@@ -215,7 +228,7 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
         sp8.left[0] != 1 || sp8.left[1] != 0 || st.eff_a[k[8]] != k[7]) {
         return false;
     }
-    if (!is_flat_binary_op(sp9, HE_ADD, total) || st.eff_a[k[9]] != st.eff_b[k[9]]) return false;
+    if (!is_flat_op(sp9, HE_ADD, total) || st.eff_a[k[9]] != st.eff_b[k[9]]) return false;
     const uint64_t centered_slot = st.eff_a[k[9]];
     // Mathematically guarantee norm == centered / dev AND centered == x - mean(x) so sum_c(norm) == 0!
     const auto &sp_norm = st.slots[norm_slot].spec;
@@ -240,17 +253,17 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
         sp_mean.count != rows || sp_mean.cols != cols || sp_mean.inner != 1) {
         return false;
     }
-    if (!is_flat_binary_op(sp10, HE_MUL, total) ||
+    if (!is_flat_op(sp10, HE_MUL, total) ||
         !((st.eff_a[k[10]] == k[8] && st.eff_b[k[10]] == k[9]) ||
           (st.eff_a[k[10]] == k[9] && st.eff_b[k[10]] == k[8]))) {
         return false;
     }
-    if (!is_flat_binary_op(sp11, HE_ADD, total) ||
+    if (!is_flat_op(sp11, HE_ADD, total) ||
         !((st.eff_a[k[11]] == k[0] && st.eff_b[k[11]] == k[10]) ||
           (st.eff_a[k[11]] == k[10] && st.eff_b[k[11]] == k[0]))) {
         return false;
     }
-    if (!is_flat_unary_op(sp12, HE_NEG, total) || st.eff_a[k[12]] != k[11]) return false;
+    if (!is_flat_op(sp12, HE_NEG, total) || st.eff_a[k[12]] != k[11]) return false;
     if (sp13.op != HE_SUM || st.eff_a[k[13]] != k[12] ||
         sp13.count != rows || sp13.cols != cols || sp13.inner != 1) {
         return false;
@@ -264,7 +277,7 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
         sp15.left[0] != 1 || sp15.left[1] != 0 || st.eff_a[k[15]] != k[14]) {
         return false;
     }
-    if (!is_flat_binary_op(sp16, HE_ADD, total) ||
+    if (!is_flat_op(sp16, HE_ADD, total) ||
         !((st.eff_a[k[16]] == k[11] && st.eff_b[k[16]] == k[15]) ||
           (st.eff_a[k[16]] == k[15] && st.eff_b[k[16]] == k[11]))) {
         return false;
@@ -300,20 +313,8 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
     for (unsigned j = 0; j < 16; ++j) st.elided_slots[k[j]] = 1;
 
     // Emit TWO independent tasks so dispatch_dag executes d_gamma/d_beta and d_x in parallel!
-    {
-        FusedTask t_dgb;
-        st.add_read(t_dgb, dy_slot);
-        st.add_read(t_dgb, norm_slot);
-        for (uint64_t s : db_chain) t_dgb.writes.push_back(s);
-        t_dgb.writes.push_back(s_dyn);
-        for (uint64_t s : dg_chain) t_dgb.writes.push_back(s);
-        const uint64_t quads = cols >> 2;
-        t_dgb.run = [=](cudaStream_t stream, unsigned) {
-            launch_layernorm_bwd_dgb_vec4(stream, rows, quads, pdy, pnorm, pdg, pdb);
-            return status(cudaGetLastError());
-        };
-        st.emit(std::move(t_dgb));
-    }
+    emit_norm_bwd_dgb_task(st, rows, cols, dy_slot, norm_slot, s_dyn, dg_chain, last_dg,
+                           &db_chain, last_db);
     {
         FusedTask t_dx;
         st.add_read(t_dx, dy_slot);
@@ -415,7 +416,7 @@ inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
         if (is_row_bcast_vec4(s1, HE_ADD, st.slots[i].data, st.slots[n1_b].data, st.slots[n1].data) &&
             s1.dims[1] % s2.cols == 0) {
             mask_rows = s1.dims[1] / s2.cols;
-        } else if (is_flat_binary_op(s1, HE_ADD, s0.count)) {
+        } else if (is_flat_op(s1, HE_ADD, s0.count)) {
             mask_rows = rows;
         } else {
             return false;
@@ -518,7 +519,7 @@ inline bool try_fuse_softmax_bwd(ScheduleState &st, uint64_t &i) {
     if (!st.training) return false;
     const auto &s0 = st.slots[i].spec;
     const uint64_t n = s0.count;
-    if (!is_flat_binary_op(s0, HE_MUL, n)) return false;
+    if (!is_flat_op(s0, HE_MUL, n)) return false;
 
     const uint64_t n1 = st.next_op(i + 1);
     const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
@@ -547,7 +548,7 @@ inline bool try_fuse_softmax_bwd(ScheduleState &st, uint64_t &i) {
     else if (st.eff_b[i] == probs_slot) dp_slot = st.eff_a[i];
     else return false;
 
-    if (!is_flat_binary_op(s3, HE_SUB, n) || st.eff_a[n3] != i || st.eff_b[n3] != n2) return false;
+    if (!is_flat_op(s3, HE_SUB, n) || st.eff_a[n3] != i || st.eff_b[n3] != n2) return false;
 
     // Optional trailing scalar scale (attention backward: d_scores = d_logits * scale).
     uint64_t end_slot = n3;
@@ -667,7 +668,7 @@ inline bool try_fuse_flash_attn_bwd(ScheduleState &st, uint64_t &i) {
 // Fuse full RMSNorm (6 ops: sq -> mean -> add(eps) -> rsqrt -> mul(x, inv_rms) -> mul(norm, scale)).
 inline bool try_fuse_rmsnorm_full(ScheduleState &st, uint64_t &i) {
     const auto &s0 = st.slots[i].spec;
-    if (!is_flat_unary_op(s0, HE_SQUARE, s0.count)) return false;
+    if (!is_flat_op(s0, HE_SQUARE, s0.count)) return false;
     const uint64_t x_slot = st.eff_a[i];
     if (!aligned16(st.slots[x_slot].data)) return false;
 
@@ -690,7 +691,7 @@ inline bool try_fuse_rmsnorm_full(ScheduleState &st, uint64_t &i) {
     const uint64_t rows = s1.count, cols = s1.cols, total = rows * cols;
     if (s0.count != total) return false;
     if (!is_right_scalar_op(s2, HE_ADD, rows) || st.eff_a[idx[2]] != idx[1]) return false;
-    if (!is_flat_unary_op(s3, HE_RSQRT, rows) || st.eff_a[idx[3]] != idx[2]) return false;
+    if (!is_flat_op(s3, HE_RSQRT, rows) || st.eff_a[idx[3]] != idx[2]) return false;
     const bool mul_x_ok =
         (rows == 1 ? is_right_scalar_op(s4, HE_MUL, total)
                    : is_col_bcast_vec4(s4, HE_MUL, st.slots[x_slot].data, st.slots[idx[4]].data) &&
@@ -746,30 +747,10 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
     const uint64_t scale_slot = st.eff_b[i];
 
     const uint64_t s_dyn = st.next_op(i + 1);
-    if (s_dyn >= st.count || !is_flat_binary_op(st.slots[s_dyn].spec, HE_MUL, total)) return false;
-    uint64_t norm_slot = 0;
-    if (st.eff_a[s_dyn] == dy_slot) norm_slot = st.eff_b[s_dyn];
-    else if (st.eff_b[s_dyn] == dy_slot) norm_slot = st.eff_a[s_dyn];
-    else return false;
-
-    const uint64_t dg0 = st.next_op(s_dyn + 1);
-    if (dg0 >= st.count || st.slots[dg0].spec.op != HE_SUM || st.eff_a[dg0] != s_dyn ||
-        st.slots[dg0].spec.count != st.slots[dg0].spec.inner) {
+    uint64_t norm_slot = 0, last_dg = 0;
+    std::vector<uint64_t> dg_chain;
+    if (!match_norm_dgamma_chain(st, s_dyn, dy_slot, rows, cols, norm_slot, dg_chain, last_dg))
         return false;
-    }
-    std::vector<uint64_t> dg_chain = {dg0};
-    uint64_t dg_rows = st.slots[dg0].spec.cols;
-    uint64_t last_dg = dg0;
-    while (true) {
-        const uint64_t nxt = st.next_op(last_dg + 1);
-        if (nxt >= st.count) break;
-        const auto &sn = st.slots[nxt].spec;
-        if (sn.op != HE_SUM || st.eff_a[nxt] != last_dg || sn.count != sn.inner) break;
-        dg_rows *= sn.cols;
-        last_dg = nxt;
-        dg_chain.push_back(nxt);
-    }
-    if (dg_rows != rows || st.slots[last_dg].spec.count != cols) return false;
 
     uint64_t k[12];
     uint64_t cur = st.next_op(last_dg + 1);
@@ -796,7 +777,7 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
         return false;
     }
     const uint64_t inv_rms_slot = st.eff_b[k[0]];
-    if (!is_flat_binary_op(sp1, HE_MUL, total)) return false;
+    if (!is_flat_op(sp1, HE_MUL, total)) return false;
     uint64_t x_slot = 0;
     if (st.eff_a[k[1]] == i) x_slot = st.eff_b[k[1]];
     else if (st.eff_b[k[1]] == i) x_slot = st.eff_a[k[1]];
@@ -815,8 +796,8 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
         sp2.count != rows || sp2.cols != cols || sp2.inner != 1) {
         return false;
     }
-    if (!is_flat_unary_op(sp3, HE_SQUARE, rows) || st.eff_a[k[3]] != inv_rms_slot) return false;
-    if (!is_flat_binary_op(sp4, HE_MUL, rows) ||
+    if (!is_flat_op(sp3, HE_SQUARE, rows) || st.eff_a[k[3]] != inv_rms_slot) return false;
+    if (!is_flat_op(sp4, HE_MUL, rows) ||
         !((st.eff_a[k[4]] == k[3] && st.eff_b[k[4]] == inv_rms_slot) ||
           (st.eff_a[k[4]] == inv_rms_slot && st.eff_b[k[4]] == k[3]))) {
         return false;
@@ -826,7 +807,7 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
     }
     const uint64_t coeff1_slot = st.eff_b[k[5]];
     if (coeff1_slot >= i && st.slots[coeff1_slot].spec.op != HE_LEAF) return false;
-    if (!is_flat_binary_op(sp6, HE_MUL, rows) ||
+    if (!is_flat_op(sp6, HE_MUL, rows) ||
         !((st.eff_a[k[6]] == k[2] && st.eff_b[k[6]] == k[5]) ||
           (st.eff_a[k[6]] == k[5] && st.eff_b[k[6]] == k[2]))) {
         return false;
@@ -840,16 +821,16 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
         sp8.left[0] != 1 || sp8.left[1] != 0 || st.eff_a[k[8]] != k[7]) {
         return false;
     }
-    if (!is_flat_binary_op(sp9, HE_ADD, total) ||
+    if (!is_flat_op(sp9, HE_ADD, total) ||
         st.eff_a[k[9]] != x_slot || st.eff_b[k[9]] != x_slot) {
         return false;
     }
-    if (!is_flat_binary_op(sp10, HE_MUL, total) ||
+    if (!is_flat_op(sp10, HE_MUL, total) ||
         !((st.eff_a[k[10]] == k[8] && st.eff_b[k[10]] == k[9]) ||
           (st.eff_a[k[10]] == k[9] && st.eff_b[k[10]] == k[8]))) {
         return false;
     }
-    if (!is_flat_binary_op(sp11, HE_ADD, total) ||
+    if (!is_flat_op(sp11, HE_ADD, total) ||
         !((st.eff_a[k[11]] == k[0] && st.eff_b[k[11]] == k[10]) ||
           (st.eff_a[k[11]] == k[10] && st.eff_b[k[11]] == k[0]))) {
         return false;
@@ -880,19 +861,7 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
     st.elided_slots[s_dyn] = 1;
     for (unsigned j = 0; j < 11; ++j) st.elided_slots[k[j]] = 1;
 
-    {
-        FusedTask t_dg;
-        st.add_read(t_dg, dy_slot);
-        st.add_read(t_dg, norm_slot);
-        t_dg.writes.push_back(s_dyn);
-        for (uint64_t s : dg_chain) t_dg.writes.push_back(s);
-        const uint64_t quads = cols >> 2;
-        t_dg.run = [=](cudaStream_t stream, unsigned) {
-            launch_layernorm_bwd_dgb_vec4(stream, rows, quads, pdy, pnorm, pdg, nullptr);
-            return status(cudaGetLastError());
-        };
-        st.emit(std::move(t_dg));
-    }
+    emit_norm_bwd_dgb_task(st, rows, cols, dy_slot, norm_slot, s_dyn, dg_chain, last_dg);
     {
         FusedTask t_dx;
         st.add_read(t_dx, dy_slot);

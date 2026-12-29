@@ -13,15 +13,6 @@ priv fn dx_mix_seed(a: u64, b: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-priv fn dx_tensor_sample_at(t: Tensor, index: u64) -> Tensor fails { Error } {
-    let n = t.shape()[0]
-    if index >= n { fail .OutOfBounds { axis: 0, index } }
-    let stride = t.numel() / n
-    let start = index * stride
-    let sample_shape = t.shape()[1..t.rank()]
-    Tensor.new(sample_shape, t.data()[start..start + stride])?
-}
-
 priv fn dx_index_sample_at(t: IndexTensor, index: u64) -> IndexTensor fails { Error } {
     let n = t.shape()[0]
     if index >= n { fail .OutOfBounds { axis: 0, index } }
@@ -29,26 +20,6 @@ priv fn dx_index_sample_at(t: IndexTensor, index: u64) -> IndexTensor fails { Er
     let start = index * stride
     let sample_shape = t.shape()[1..t.rank()]
     IndexTensor.new(sample_shape, t.data()[start..start + stride])?
-}
-
-priv fn dx_gather_tensor_batch(t: Tensor, indices: [u64]) -> Tensor {
-    let n = t.shape()[0]
-    let stride = t.numel() / n
-    let batch = indices.len()
-    let dims: Vec<u64> = Vec.with_capacity(t.rank())
-    dims.push(batch)
-    for i in 1..t.rank() { dims.push(t.shape()[i]) }
-    let values = Vec.filled(batch * stride, 0.0f32)
-    let src = t.data()
-    for row in 0..batch {
-        let src_start = indices[row] * stride
-        let dst_start = row * stride
-        let _ = std.slice.copy_from(
-            mut values.slice_mut(dst_start, dst_start + stride),
-            src[src_start..src_start + stride],
-        )
-    }
-    Tensor { dims, values }
 }
 
 priv fn dx_gather_index_batch(t: IndexTensor, indices: [u64]) -> IndexTensor {
@@ -80,6 +51,13 @@ priv fn dx_validate_order(order: [u64], limit: u64) fails { Error } {
     for idx in order {
         if idx >= limit { fail .OutOfBounds { axis: 0, index: idx } }
     }
+}
+
+priv fn dx_validate_cursor(state: LoaderCursor, dataset_len: u64) fails { Error } {
+    if state.cursor > state.order.len() {
+        fail .OutOfBounds { axis: 0, index: state.cursor }
+    }
+    dx_validate_order(state.order, dataset_len)?
 }
 
 // --- IndexedDataset, LoaderCursor, and IndexedDataLoader ---
@@ -126,7 +104,7 @@ pub fn IndexedDataset.targets(ds: IndexedDataset) -> view IndexTensor from { ds 
 
 /// Returns the `(feature, target)` sample pair at `index` with axis 0 removed.
 pub fn IndexedDataset.get(ds: IndexedDataset, index: u64) -> (Tensor, IndexTensor) fails { Error } {
-    let x = dx_tensor_sample_at(ds.features, index)?
+    let x = dataset_sample_at(ds.features, index)?
     let y = dx_index_sample_at(ds.targets, index)?
     (move x, move y)
 }
@@ -200,10 +178,7 @@ pub fn IndexedDataLoader.restore_cursor(
     mut loader: IndexedDataLoader,
     state: LoaderCursor,
 ) fails { Error } {
-    if state.cursor > state.order.len() {
-        fail .OutOfBounds { axis: 0, index: state.cursor }
-    }
-    dx_validate_order(state.order, loader.dataset.len())?
+    dx_validate_cursor(state, loader.dataset.len())?
     loader.order = state.order.clone()
     loader.cursor = state.cursor
 }
@@ -220,7 +195,7 @@ pub fn IndexedDataLoader.next_batch(mut loader: IndexedDataLoader) -> Option<(Te
     let take = std.num.min(loader.batch_size, remaining)
     let indices = loader.order.view_of()[loader.cursor..loader.cursor + take]
     loader.cursor += take
-    let x = dx_gather_tensor_batch(loader.dataset.features, indices)
+    let x = loader_gather_batch(loader.dataset.features, indices)
     let y = dx_gather_index_batch(loader.dataset.targets, indices)
     .Some((move x, move y))
 }
@@ -482,10 +457,7 @@ pub fn SequenceDataLoader.restore_cursor(
     mut loader: SequenceDataLoader,
     state: LoaderCursor,
 ) fails { Error } {
-    if state.cursor > state.order.len() {
-        fail .OutOfBounds { axis: 0, index: state.cursor }
-    }
-    dx_validate_order(state.order, loader.dataset.len())?
+    dx_validate_cursor(state, loader.dataset.len())?
     loader.order = state.order.clone()
     loader.cursor = state.cursor
 }
@@ -652,6 +624,18 @@ priv struct DxStreamState {
     priv records_emitted: u64
 }
 
+priv fn DxStreamState.new(format: StreamFormat, chunk_size: u64) -> DxStreamState {
+    DxStreamState {
+        format,
+        chunk_size,
+        pending: [],
+        pos: 0,
+        eof: false,
+        header_done: false,
+        records_emitted: 0,
+    }
+}
+
 priv fn dx_compact_pending(mut st: DxStreamState) {
     if st.pos == 0 { return }
     if st.pos >= st.pending.len() {
@@ -725,16 +709,43 @@ priv fn dx_ensure_bytes(
     true
 }
 
+priv fn dx_skip_csv_header(
+    mut st: DxStreamState,
+    has_header: bool,
+    refill: () -> Option<Vec<u8>> fails E,
+) fails { Error, E } {
+    if has_header && !st.header_done {
+        let _ = dx_pull_line(mut st, refill)?
+        st.header_done = true
+    }
+}
+
+priv fn dx_finish_float_chunk(
+    mut st: DxStreamState,
+    rows: u64,
+    num_features: u64,
+    num_targets: u64,
+    move feat_vals: Vec<f32>,
+    move targ_vals: Vec<f32>,
+) -> Option<StreamChunk> fails { Error } {
+    if rows == 0 { return .None }
+    st.records_emitted += rows
+    let features = Tensor.from_vec([rows, num_features], move feat_vals)?
+    let targets: Option<Tensor> = if num_targets > 0 {
+        .Some(Tensor.from_vec([rows, num_targets], move targ_vals)?)
+    } else {
+        .None
+    }
+    .Some(.Floats { features: move features, targets: move targets })
+}
+
 priv fn dx_read_next_chunk(
     mut st: DxStreamState,
     refill: () -> Option<Vec<u8>> fails E,
 ) -> Option<StreamChunk> fails { Error, E } {
     match st.format {
         .CsvFloats { num_features, num_targets, has_header, delimiter } => {
-            if has_header && !st.header_done {
-                let _ = dx_pull_line(mut st, refill)?
-                st.header_done = true
-            }
+            dx_skip_csv_header(mut st, has_header, refill)?
             let feat_vals: Vec<f32> = []
             let targ_vals: Vec<f32> = []
             let rows: u64 = 0
@@ -752,21 +763,12 @@ priv fn dx_read_next_chunk(
                 )?
                 rows += 1
             }
-            if rows == 0 { return .None }
-            st.records_emitted += rows
-            let features = Tensor.from_vec([rows, num_features], move feat_vals)?
-            let targets: Option<Tensor> = if num_targets > 0 {
-                .Some(Tensor.from_vec([rows, num_targets], move targ_vals)?)
-            } else {
-                .None
-            }
-            .Some(.Floats { features: move features, targets: move targets })
+            dx_finish_float_chunk(
+                mut st, rows, num_features, num_targets, move feat_vals, move targ_vals,
+            )?
         }
         .CsvTokens { has_header, delimiter } => {
-            if has_header && !st.header_done {
-                let _ = dx_pull_line(mut st, refill)?
-                st.header_done = true
-            }
+            dx_skip_csv_header(mut st, has_header, refill)?
             let seqs: Vec<Vec<i64>> = []
             while seqs.len() < st.chunk_size {
                 let .Some(line) = dx_pull_line(mut st, refill)? else { break }
@@ -805,15 +807,9 @@ priv fn dx_read_next_chunk(
                 rows += 1
             }
             dx_compact_pending(mut st)
-            if rows == 0 { return .None }
-            st.records_emitted += rows
-            let features = Tensor.from_vec([rows, num_features], move feat_vals)?
-            let targets: Option<Tensor> = if num_targets > 0 {
-                .Some(Tensor.from_vec([rows, num_targets], move targ_vals)?)
-            } else {
-                .None
-            }
-            .Some(.Floats { features: move features, targets: move targets })
+            dx_finish_float_chunk(
+                mut st, rows, num_features, num_targets, move feat_vals, move targ_vals,
+            )?
         }
         .BinaryI64Tokens { seq_len } => {
             let rec_bytes = seq_len * 8
@@ -843,8 +839,6 @@ priv fn dx_read_next_chunk(
 /// Lazy chunked streaming dataset reading CSV or packed binary float/token records
 /// without materializing the full unpacked dataset tensor in memory at once.
 pub struct ChunkedStreamDataset {
-    priv format: StreamFormat
-    priv chunk_size: u64
     priv backing: Option<Vec<u8>>
     priv source_fn: Option<fn(u64) -> Result<Option<Vec<u8>>, Error>>
     priv source_offset: u64
@@ -861,23 +855,12 @@ pub fn ChunkedStreamDataset.from_bytes(
 ) -> ChunkedStreamDataset fails { Error } {
     dx_validate_stream_format(format)?
     if chunk_size == 0 { fail .InvalidHyperparameter }
-    let state = DxStreamState {
-        format,
-        chunk_size,
-        pending: [],
-        pos: 0,
-        eof: false,
-        header_done: false,
-        records_emitted: 0,
-    }
     ChunkedStreamDataset {
-        format,
-        chunk_size,
         backing: .Some(move bytes),
         source_fn: .None,
         source_offset: 0,
         chunk_calls: 0,
-        state,
+        state: DxStreamState.new(format, chunk_size),
     }
 }
 
@@ -889,23 +872,12 @@ pub fn ChunkedStreamDataset.from_chunk_fn(
 ) -> ChunkedStreamDataset fails { Error } {
     dx_validate_stream_format(format)?
     if chunk_size == 0 { fail .InvalidHyperparameter }
-    let state = DxStreamState {
-        format,
-        chunk_size,
-        pending: [],
-        pos: 0,
-        eof: false,
-        header_done: false,
-        records_emitted: 0,
-    }
     ChunkedStreamDataset {
-        format,
-        chunk_size,
         backing: .None,
         source_fn: .Some(producer),
         source_offset: 0,
         chunk_calls: 0,
-        state,
+        state: DxStreamState.new(format, chunk_size),
     }
 }
 
@@ -915,15 +887,7 @@ priv const DX_MEMORY_WINDOW_BYTES: u64 = 4096
 pub fn ChunkedStreamDataset.reset(mut ds: ChunkedStreamDataset) {
     ds.source_offset = 0
     ds.chunk_calls = 0
-    ds.state = DxStreamState {
-        format: ds.format,
-        chunk_size: ds.chunk_size,
-        pending: [],
-        pos: 0,
-        eof: false,
-        header_done: false,
-        records_emitted: 0,
-    }
+    ds.state = DxStreamState.new(ds.state.format, ds.state.chunk_size)
 }
 
 pub fn ChunkedStreamDataset.records_read(ds: ChunkedStreamDataset) -> u64 {
@@ -976,7 +940,7 @@ pub fn ChunkedStreamDataset.next_chunk(
 pub fn ChunkedStreamDataset.next_float_chunk(
     mut ds: ChunkedStreamDataset,
 ) -> Option<(Tensor, Option<Tensor>)> fails { Error } {
-    if !(ds.format is .CsvFloats | .BinaryF32) { fail .UnsupportedDType }
+    if !(ds.state.format is .CsvFloats | .BinaryF32) { fail .UnsupportedDType }
     match ds.next_chunk()? {
         .Some(.Floats { features, targets }) => .Some((move features, move targets))
         .Some(_) => fail .UnsupportedDType
@@ -988,7 +952,7 @@ pub fn ChunkedStreamDataset.next_float_chunk(
 pub fn ChunkedStreamDataset.next_token_chunk(
     mut ds: ChunkedStreamDataset,
 ) -> Option<IndexTensor> fails { Error } {
-    if !(ds.format is .BinaryI64Tokens) { fail .UnsupportedDType }
+    if !(ds.state.format is .BinaryI64Tokens) { fail .UnsupportedDType }
     match ds.next_chunk()? {
         .Some(.Tokens(tokens)) => .Some(move tokens)
         .Some(_) => fail .UnsupportedDType
@@ -1000,7 +964,7 @@ pub fn ChunkedStreamDataset.next_token_chunk(
 pub fn ChunkedStreamDataset.next_sequence_chunk(
     mut ds: ChunkedStreamDataset,
 ) -> Option<Vec<Vec<i64>>> fails { Error } {
-    if !(ds.format is .CsvTokens) { fail .UnsupportedDType }
+    if !(ds.state.format is .CsvTokens) { fail .UnsupportedDType }
     match ds.next_chunk()? {
         .Some(.Sequences(seqs)) => .Some(move seqs)
         .Some(_) => fail .UnsupportedDType
@@ -1019,15 +983,7 @@ pub fn stream_chunks_from(
 ) -> u64 fails { Error, E } {
     dx_validate_stream_format(format)?
     if chunk_size == 0 { fail Error.InvalidHyperparameter }
-    let st = DxStreamState {
-        format,
-        chunk_size,
-        pending: [],
-        pos: 0,
-        eof: false,
-        header_done: false,
-        records_emitted: 0,
-    }
+    let st = DxStreamState.new(format, chunk_size)
     let call_idx: u64 = 0
     loop {
         let maybe_chunk = dx_read_next_chunk(mut st) { =>
@@ -1663,16 +1619,25 @@ pub fn PrefetchDataLoader.num_batches(loader: PrefetchDataLoader) -> u64 {
     dx_num_batches(loader.order.len(), loader.batch_size, loader.drop_last)
 }
 
-pub fn PrefetchDataLoader.reset(mut loader: PrefetchDataLoader, mut rng: std.rand.Rng) {
-    loader.epoch += 1
-    loader.fetch_cursor = 0
-    loader.consumed_cursor = 0
-    loader.batch_counter = 0
+priv fn dx_clear_prefetch_buffer(mut loader: PrefetchDataLoader) {
     loader.buffer.clear()
     loader.buf_sizes.clear()
     loader.buf_pos = 0
-    loader.order = Vec.from_fn(loader.dataset.len()) { i => i }
-    if loader.shuffle { rng.shuffle(mut loader.order) }
+}
+
+priv fn dx_reset_prefetch_epoch(mut loader: PrefetchDataLoader, move order: Vec<u64>) {
+    loader.epoch += 1
+    loader.order = move order
+    loader.fetch_cursor = 0
+    loader.consumed_cursor = 0
+    loader.batch_counter = 0
+    dx_clear_prefetch_buffer(mut loader)
+}
+
+pub fn PrefetchDataLoader.reset(mut loader: PrefetchDataLoader, mut rng: std.rand.Rng) {
+    let order = Vec.from_fn(loader.dataset.len()) { i => i }
+    if loader.shuffle { rng.shuffle(mut order) }
+    dx_reset_prefetch_epoch(mut loader, move order)
 }
 
 pub fn PrefetchDataLoader.reset_with_order(
@@ -1680,14 +1645,7 @@ pub fn PrefetchDataLoader.reset_with_order(
     order: [u64],
 ) fails { Error } {
     dx_validate_order(order, loader.dataset.len())?
-    loader.epoch += 1
-    loader.order = order.to_vec()
-    loader.fetch_cursor = 0
-    loader.consumed_cursor = 0
-    loader.batch_counter = 0
-    loader.buffer.clear()
-    loader.buf_sizes.clear()
-    loader.buf_pos = 0
+    dx_reset_prefetch_epoch(mut loader, order.to_vec())
 }
 
 pub fn PrefetchDataLoader.save_cursor(loader: PrefetchDataLoader) -> LoaderCursor {
@@ -1702,24 +1660,17 @@ pub fn PrefetchDataLoader.restore_cursor(
     mut loader: PrefetchDataLoader,
     state: LoaderCursor,
 ) fails { Error } {
-    if state.cursor > state.order.len() {
-        fail .OutOfBounds { axis: 0, index: state.cursor }
-    }
-    dx_validate_order(state.order, loader.dataset.len())?
+    dx_validate_cursor(state, loader.dataset.len())?
     loader.order = state.order.clone()
     loader.epoch = state.epoch
     loader.fetch_cursor = state.cursor
     loader.consumed_cursor = state.cursor
     loader.batch_counter = state.cursor / loader.batch_size
-    loader.buffer.clear()
-    loader.buf_sizes.clear()
-    loader.buf_pos = 0
+    dx_clear_prefetch_buffer(mut loader)
 }
 
 priv fn dx_refill_prefetch(mut loader: PrefetchDataLoader) needs { std.tasks.Tasks } {
-    loader.buffer.clear()
-    loader.buf_sizes.clear()
-    loader.buf_pos = 0
+    dx_clear_prefetch_buffer(mut loader)
     let n = loader.order.len()
     let spans: Vec<DxBatchSpan> = Vec.with_capacity(loader.prefetch_batches)
     let cur = loader.fetch_cursor
@@ -1747,9 +1698,9 @@ priv fn dx_refill_prefetch(mut loader: PrefetchDataLoader) needs { std.tasks.Tas
     std.tasks.par_for_chunks_mut(mut prepared.view_of_mut(), 1) { i, mut slot =>
         let sp = spans[i]
         let indices = loader.order.view_of()[sp.start..sp.end]
-        let raw_x = dx_gather_tensor_batch(loader.dataset.features, indices)
+        let raw_x = loader_gather_batch(loader.dataset.features, indices)
         let y: Option<Tensor> = if loader.dataset.targets is .Some(t) {
-            .Some(dx_gather_tensor_batch(t, indices))
+            .Some(loader_gather_batch(t, indices))
         } else {
             .None
         }

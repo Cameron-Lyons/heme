@@ -759,7 +759,6 @@ VkResult vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pF
                          VkBool32 waitAll, uint64_t timeout);
 VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits,
                        VkFence fence);
-VkResult vkQueueWaitIdle(VkQueue queue);
 
 VkResult vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
                            const VkAllocationCallbacks *pAllocator, VkQueryPool *pQueryPool);

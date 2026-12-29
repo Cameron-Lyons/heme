@@ -1,11 +1,9 @@
 // Shared GLSL 450 constants, spec layout, DS compensated arithmetic, and IEEE-safe scalar math
 // for Heme's Vulkan 1.1 compute backend (pure 32-bit uint/int/float — zero optional GPU features).
 
-const uint HEME_RANK_V = 16u;
 const uint WG_SIZE = 256u;
 
 // Opcodes mirroring HemeOp in cuda/native/api.h.
-const uint OP_LEAF          = 0u;
 const uint OP_COPY          = 1u;
 const uint OP_GATHER        = 2u;
 const uint OP_UNFOLD        = 3u;
@@ -34,8 +32,6 @@ const uint OP_DIV           = 23u;
 
 const uint OP_SUM           = 30u;
 const uint OP_MEAN          = 31u;
-const uint OP_LOG_SOFTMAX   = 32u;
-const uint OP_MATMUL        = 33u;
 
 const uint OP_ABS           = 40u;
 const uint OP_SIGN          = 41u;
@@ -73,7 +69,6 @@ const uint OP_TOPK_INDICES  = 84u;
 
 const uint PAD_CONSTANT     = 0u;
 const uint PAD_REFLECT      = 1u;
-const uint PAD_REPLICATE    = 2u;
 
 const uint MATH_PEDANTIC_F32 = 0u;
 const uint MATH_TF32         = 1u;
@@ -379,19 +374,6 @@ uint strided_offset_left(VkOpSpec s, uint i) {
         i = q;
     }
     return pos + i * s.left[0];
-}
-
-uint strided_offset_right(VkOpSpec s, uint i) {
-    if (s.rank == 0u) return i;
-    uint pos = 0u;
-    for (uint d = s.rank; d > 1u; --d) {
-        uint width = s.dims[d - 1u];
-        uint q = i / width;
-        uint r = i - q * width;
-        pos += r * s.right[d - 1u];
-        i = q;
-    }
-    return pos + i * s.right[0];
 }
 
 void strided_offsets(VkOpSpec s, uint i, out uint la, out uint lb) {

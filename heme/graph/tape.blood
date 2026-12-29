@@ -379,24 +379,13 @@ pub fn Tape.narrow(mut t: Tape, x: Var, axis: u64, start: u64, len: u64) -> Var 
 
 /// Inserts a singleton dimension at `axis` (`0 <= axis <= rank`).
 pub fn Tape.unsqueeze(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    let shape = tp_entry(t, x)?.value.shape()
-    if axis > shape.len() { fail .InvalidAxis { axis, rank: shape.len() + 1 } }
-    let dims: Vec<u64> = Vec.with_capacity(shape.len() + 1)
-    for i in 0..axis { dims.push(shape[i]) }
-    dims.push(1)
-    for i in axis..shape.len() { dims.push(shape[i]) }
+    let dims = unsqueeze_shape(tp_entry(t, x)?.value.shape(), axis)?
     t.reshape(x, dims)?
 }
 
 /// Removes a singleton dimension at `axis`, failing `.IncompatibleShapes` if `shape[axis] != 1`.
 pub fn Tape.squeeze(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    let shape = tp_entry(t, x)?.value.shape()
-    let w = axis_width(shape, axis)?
-    if w != 1 { fail .IncompatibleShapes }
-    let dims: Vec<u64> = Vec.with_capacity(shape.len() - 1)
-    for i in 0..shape.len() {
-        if i != axis { dims.push(shape[i]) }
-    }
+    let dims = squeeze_shape(tp_entry(t, x)?.value.shape(), axis)?
     t.reshape(x, dims)?
 }
 
@@ -784,14 +773,6 @@ pub fn Tape.rms_norm(
     t.mul(t.mul(x, inv_rms)?, scale)?
 }
 
-priv fn tp_causal_bias(length: u64, keys: u64) -> Tensor fails { Error } {
-    let bias = Tensor.zeros([length, keys])?
-    for row in 0..length {
-        for col in row + 1..keys { bias.values[row * keys + col] = std.f32.NEG_INFINITY }
-    }
-    bias
-}
-
 /// Scaled dot-product attention over the final two axes with optional causal masking.
 pub fn Tape.attention(
     mut t: Tape,
@@ -813,7 +794,7 @@ pub fn Tape.attention(
     let scores = t.matmul(query, kt)?
     let scaled = t.mul(scores, t.scalar(1.0 / depth.to_f32().sqrt()))?
     let logits = if mask is .Causal {
-        let bias = t.const_var(tp_causal_bias(length, keys)?)
+        let bias = t.const_var(causal_attention_mask(length, keys, 0)?)
         t.add(scaled, bias)?
     } else {
         scaled
@@ -1031,6 +1012,12 @@ priv fn tp_pow_grad_b(a: Tensor, y: Tensor, dy: Tensor) -> Tensor fails { Error 
     valid.select(raw, zero)?
 }
 
+priv fn tp_extrema_mask(va: Tensor, vb: Tensor, is_gt: bool) -> Tensor fails { Error } {
+    let strict = if is_gt { va.gt(vb)? } else { va.lt(vb)? }
+    let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
+    strict.add(tie)?
+}
+
 priv fn tp_binary_vjp(
     t: Tape,
     mut grads: Vec<Option<(Var, Tensor)>>,
@@ -1048,16 +1035,8 @@ priv fn tp_binary_vjp(
             .Mul => dy.mul(vb)?
             .Div => dy.div(vb)?
             .Pow => tp_pow_grad_a(va, vb, dy)?
-            .Min => {
-                let strict = va.lt(vb)?
-                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
-                dy.mul(strict.add(tie)?)?
-            }
-            .Max => {
-                let strict = va.gt(vb)?
-                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
-                dy.mul(strict.add(tie)?)?
-            }
+            .Min => dy.mul(tp_extrema_mask(va, vb, false)?)?
+            .Max => dy.mul(tp_extrema_mask(va, vb, true)?)?
             .Eq | .Ne | .Lt | .Le | .Gt | .Ge => Tensor.zeros(y.shape())?
         }
         tp_accumulate(t, mut grads, a, move da)?
@@ -1069,16 +1048,8 @@ priv fn tp_binary_vjp(
             .Mul => dy.mul(va)?
             .Div => dy.mul(y.div(vb)?)?.neg()
             .Pow => tp_pow_grad_b(va, y, dy)?
-            .Min => {
-                let strict = va.gt(vb)?
-                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
-                dy.mul(strict.add(tie)?)?
-            }
-            .Max => {
-                let strict = va.lt(vb)?
-                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
-                dy.mul(strict.add(tie)?)?
-            }
+            .Min => dy.mul(tp_extrema_mask(va, vb, true)?)?
+            .Max => dy.mul(tp_extrema_mask(va, vb, false)?)?
             .Eq | .Ne | .Lt | .Le | .Gt | .Ge => Tensor.zeros(y.shape())?
         }
         tp_accumulate(t, mut grads, b, move db)?
@@ -1294,13 +1265,6 @@ priv fn tp_propagate(
 
 // --- Eager tape optimizers ---
 
-priv fn tp_is_finite_tensor(t: Tensor) -> bool {
-    for v in t.data() {
-        if !v.is_finite() { return false }
-    }
-    true
-}
-
 priv fn tp_grad_opt(grads: TapeGrads, v: Var) -> Option<Tensor> fails { Error } {
     if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
         if pair.0 != v { fail .ForeignNode }
@@ -1380,7 +1344,7 @@ pub fn EagerSgd.step(
         let .Some(g) = tp_grad_opt(grads, vars[i])? else { continue }
         let p = params[i]
         if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
-        if !tp_is_finite_tensor(g) { fail .NonFinite }
+        if !all_finite_simd(g.data()) { fail .NonFinite }
 
         let len = p.numel()
         let pd = p.data()
@@ -1389,28 +1353,23 @@ pub fn EagerSgd.step(
 
         if mom > 0.0 {
             let new_v = Vec.filled(len, 0.0f32)
+            let has_prev = false
             if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
                 if !prev_v.shape().eq(p.shape()) { fail .IncompatibleShapes }
-                let vd = prev_v.data()
-                for k in 0..len {
-                    let v = mom * vd[k] + gd[k]
-                    let dir = if nesterov { gd[k] + mom * v } else { v }
-                    let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-                    let updated = pd[k] - lr * delta
-                    if !v.is_finite() || !updated.is_finite() { fail .NonFinite }
-                    new_v[k] = v
-                    new_p[k] = updated
+                has_prev = true
+            }
+            for k in 0..len {
+                let v = if has_prev && opt.velocities[i] is .Some(prev_v) {
+                    mom * prev_v.data()[k] + gd[k]
+                } else {
+                    gd[k]
                 }
-            } else {
-                for k in 0..len {
-                    let v = gd[k]
-                    let dir = if nesterov { gd[k] + mom * v } else { v }
-                    let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-                    let updated = pd[k] - lr * delta
-                    if !v.is_finite() || !updated.is_finite() { fail .NonFinite }
-                    new_v[k] = v
-                    new_p[k] = updated
-                }
+                let dir = if nesterov { gd[k] + mom * v } else { v }
+                let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+                let updated = pd[k] - lr * delta
+                if !v.is_finite() || !updated.is_finite() { fail .NonFinite }
+                new_v[k] = v
+                new_p[k] = updated
             }
             next_vels[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_v })
         } else {
@@ -1529,21 +1488,20 @@ pub fn EagerAdam.step(
         let .Some(g) = tp_grad_opt(grads, vars[i])? else { continue }
         let p = params[i]
         if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
-        if !tp_is_finite_tensor(g) { fail .NonFinite }
+        if !all_finite_simd(g.data()) { fail .NonFinite }
 
         let len = p.numel()
         let pd = p.data()
         let gd = g.data()
 
         let prev_steps: u64 = 0
-        let has_prev = i < opt.state.len() && opt.state[i] is .Some(_)
-        if has_prev {
-            if opt.state[i] is .Some(slot) {
-                if !slot.m.shape().eq(p.shape()) || !slot.v.shape().eq(p.shape()) {
-                    fail .IncompatibleShapes
-                }
-                prev_steps = slot.steps
+        let has_prev = false
+        if i < opt.state.len() && opt.state[i] is .Some(slot) {
+            if !slot.m.shape().eq(p.shape()) || !slot.v.shape().eq(p.shape()) {
+                fail .IncompatibleShapes
             }
+            prev_steps = slot.steps
+            has_prev = true
         }
         let step_t = prev_steps + 1
         let c1 = (1.0 - b1.to_f64().pow(step_t.to_f64())).to_f32()
@@ -1554,56 +1512,36 @@ pub fn EagerAdam.step(
         let new_v = Vec.filled(len, 0.0f32)
         let new_vmax: Vec<f32> = if amsgrad { Vec.filled(len, 0.0f32) } else { [] }
 
-        if has_prev && opt.state[i] is .Some(slot) {
-            let md = slot.m.data()
-            let vd = slot.v.data()
-            for k in 0..len {
-                let gk = gd[k]
-                let mk = b1 * md[k] + a1 * gk
-                let vk = b2 * vd[k] + a2 * gk * gk
-                let eff_v = if amsgrad {
-                    let prev_max = if slot.vmax is .Some(vm) { vm.data()[k] } else { 0.0 }
-                    let vmax_k = if vk > prev_max { vk } else { prev_max }
-                    new_vmax[k] = vmax_k
-                    vmax_k
-                } else {
-                    vk
-                }
-                let m_hat = mk / c1
-                let v_hat = eff_v / c2
-                let dir = m_hat / (v_hat.sqrt() + eps)
-                let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-                let updated = pd[k] - lr * delta
-                if !mk.is_finite() || !vk.is_finite() || !updated.is_finite() {
-                    fail .NonFinite
-                }
-                new_m[k] = mk
-                new_v[k] = vk
-                new_p[k] = updated
+        for k in 0..len {
+            let gk = gd[k]
+            let prev_m: f32 = 0.0
+            let prev_v: f32 = 0.0
+            let prev_vmax: f32 = 0.0
+            if has_prev && opt.state[i] is .Some(slot) {
+                prev_m = slot.m.data()[k]
+                prev_v = slot.v.data()[k]
+                if amsgrad && slot.vmax is .Some(vm) { prev_vmax = vm.data()[k] }
             }
-        } else {
-            for k in 0..len {
-                let gk = gd[k]
-                let mk = a1 * gk
-                let vk = a2 * gk * gk
-                let eff_v = if amsgrad {
-                    new_vmax[k] = vk
-                    vk
-                } else {
-                    vk
-                }
-                let m_hat = mk / c1
-                let v_hat = eff_v / c2
-                let dir = m_hat / (v_hat.sqrt() + eps)
-                let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-                let updated = pd[k] - lr * delta
-                if !mk.is_finite() || !vk.is_finite() || !updated.is_finite() {
-                    fail .NonFinite
-                }
-                new_m[k] = mk
-                new_v[k] = vk
-                new_p[k] = updated
+            let mk = if has_prev { b1 * prev_m + a1 * gk } else { a1 * gk }
+            let vk = if has_prev { b2 * prev_v + a2 * gk * gk } else { a2 * gk * gk }
+            let eff_v = if amsgrad {
+                let vmax_k = if !has_prev || vk > prev_vmax { vk } else { prev_vmax }
+                new_vmax[k] = vmax_k
+                vmax_k
+            } else {
+                vk
             }
+            let m_hat = mk / c1
+            let v_hat = eff_v / c2
+            let dir = m_hat / (v_hat.sqrt() + eps)
+            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+            let updated = pd[k] - lr * delta
+            if !mk.is_finite() || !vk.is_finite() || !updated.is_finite() {
+                fail .NonFinite
+            }
+            new_m[k] = mk
+            new_v[k] = vk
+            new_p[k] = updated
         }
 
         let vmax_opt: Option<Tensor> = if amsgrad {

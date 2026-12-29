@@ -10,7 +10,7 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
     if (!st.training) return false;
     const auto &s0 = st.slots[i].spec;
     const uint64_t n = s0.count;
-    if (n < 2 || !is_flat_binary_op(s0, HE_SUB, n)) return false;
+    if (n < 2 || !is_flat_op(s0, HE_SUB, n)) return false;
 
     uint64_t idx[7];
     idx[0] = i;
@@ -25,14 +25,14 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
     const auto &s5 = st.slots[idx[5]].spec;
     const auto &s6 = st.slots[idx[6]].spec;
 
-    if (!is_flat_unary_op(s1, HE_SQUARE, n) || st.eff_a[idx[1]] != idx[0]) return false;
+    if (!is_flat_op(s1, HE_SQUARE, n) || st.eff_a[idx[1]] != idx[0]) return false;
     if (s2.op != HE_MEAN || st.eff_a[idx[2]] != idx[1] || s2.count != 1 || s2.cols != n || s2.inner != 1)
         return false;
-    if (!is_flat_binary_op(s3, HE_MUL, 1)) return false;
+    if (!is_flat_op(s3, HE_MUL, 1)) return false;
     if (s4.op != HE_GATHER || s4.rank != 1 || s4.left[0] != 0 || st.eff_a[idx[4]] != idx[3] || s4.count != n)
         return false;
-    if (!is_flat_binary_op(s5, HE_ADD, n) || st.eff_a[idx[5]] != idx[0] || st.eff_b[idx[5]] != idx[0]) return false;
-    if (!is_flat_binary_op(s6, HE_MUL, n) ||
+    if (!is_flat_op(s5, HE_ADD, n) || st.eff_a[idx[5]] != idx[0] || st.eff_b[idx[5]] != idx[0]) return false;
+    if (!is_flat_op(s6, HE_MUL, n) ||
         !((st.eff_a[idx[6]] == idx[4] && st.eff_b[idx[6]] == idx[5]) ||
           (st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[4]))) {
         return false;
@@ -86,11 +86,11 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
 // Fuse ReLU backward: mask = positive(act); dx = dy * mask.
 inline bool try_fuse_relu_bwd(ScheduleState &st, uint64_t &i) {
     const auto &s0 = st.slots[i].spec;
-    if (!is_flat_unary_op(s0, HE_POSITIVE, s0.count)) return false;
+    if (!is_flat_op(s0, HE_POSITIVE, s0.count)) return false;
     const uint64_t n1 = st.next_op(i + 1);
     if (n1 >= st.count) return false;
     const auto &s1 = st.slots[n1].spec;
-    if (!is_flat_binary_op(s1, HE_MUL, s0.count)) return false;
+    if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
     uint64_t dy_slot = 0;
     if (st.eff_a[n1] == i) dy_slot = st.eff_b[n1];
     else if (st.eff_b[n1] == i) dy_slot = st.eff_a[n1];
@@ -124,19 +124,9 @@ inline bool try_fuse_chained_reduce(ScheduleState &st, uint64_t &i) {
     const auto &s0 = st.slots[i].spec;
     if ((s0.op != HE_SUM && s0.op != HE_MEAN) || s0.count != s0.inner) return false;
 
-    uint64_t total_cols = s0.cols;
-    uint64_t last = i;
-    std::vector<uint64_t> chain = {i};
-    while (true) {
-        const uint64_t nxt = st.next_op(last + 1);
-        if (nxt >= st.count) break;
-        const auto &sn = st.slots[nxt].spec;
-        if (sn.op != s0.op || st.eff_a[nxt] != last || sn.count != sn.inner) break;
-        if (!st.dead_after(last, nxt)) break;
-        total_cols *= sn.cols;
-        last = nxt;
-        chain.push_back(nxt);
-    }
+    std::vector<uint64_t> chain;
+    uint64_t total_cols = 0;
+    const uint64_t last = collect_leading_reduce_chain(st, i, s0.op, true, chain, total_cols);
     if (chain.size() < 2) return false;
     for (size_t j = 0; j + 1 < chain.size(); ++j) st.elided_slots[chain[j]] = 1;
 

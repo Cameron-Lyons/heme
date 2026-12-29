@@ -49,6 +49,37 @@ inline bool can_softmax_vec4(uint64_t cols, const float *x, const float *mask,
            (!ol || aligned16(ol)) && (!oe || aligned16(oe));
 }
 
+template <unsigned V>
+using UInt = std::integral_constant<unsigned, V>;
+
+template <class LaunchWarp, class LaunchBlock>
+inline void dispatch_norm_vec4(uint64_t rows, uint64_t cols,
+                               LaunchWarp &&warp_fn, LaunchBlock &&block_fn) {
+    if (cols <= 256) {
+        const dim3 block(32, 4);
+        const unsigned grid = grid_size((rows + 3) / 4);
+        if (cols <= 128) warp_fn(UInt<1>{}, grid, block);
+        else warp_fn(UInt<2>{}, grid, block);
+    } else if (cols <= 512) {
+        block_fn(UInt<1>{}, grid_size(rows), 128u);
+    } else if (cols <= 1024) {
+        block_fn(UInt<2>{}, grid_size(rows), 128u);
+    } else {
+        block_fn(UInt<2>{}, grid_size(rows), 256u);
+    }
+}
+
+template <class Fn>
+inline void dispatch_flash_cfg(uint32_t Dh, bool interleaved, Fn &&fn) {
+    auto by_layout = [&](auto dh_tag) {
+        if (interleaved) fn(dh_tag, std::true_type{});
+        else fn(dh_tag, std::false_type{});
+    };
+    if (Dh == 32) by_layout(UInt<32>{});
+    else if (Dh == 64) by_layout(UInt<64>{});
+    else if (Dh == 128) by_layout(UInt<128>{});
+}
+
 inline void launch_softmax_vec4(cudaStream_t stream, uint64_t rows, uint64_t cols,
                                 const float *x, const float *scale_ptr,
                                 const float *mask, uint64_t mask_rows,
@@ -60,41 +91,26 @@ inline void launch_softmax_vec4(cudaStream_t stream, uint64_t rows, uint64_t col
         const unsigned grid = grid_size((rows + 7) / 8);
         softmax_vec4_warp_kernel<1, 16><<<grid, block, 0, stream>>>(
             rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
-    } else if (cols <= 128) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        softmax_vec4_warp_kernel<1, 32><<<grid, block, 0, stream>>>(
-            rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
-    } else if (cols <= 256) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        softmax_vec4_warp_kernel<2, 32><<<grid, block, 0, stream>>>(
-            rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
-    } else if (cols <= 512) {
-        if (!scale_ptr && !mask) {
-            softmax_vec4_block_kernel<1, false><<<grid_size(rows), 128, 0, stream>>>(
-                rows, quads, x, nullptr, nullptr, 1, nullptr, nullptr, log_out, exp_out);
-        } else {
-            softmax_vec4_block_kernel<1, true><<<grid_size(rows), 128, 0, stream>>>(
-                rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
-        }
-    } else if (cols <= 1024) {
-        if (!scale_ptr && !mask) {
-            softmax_vec4_block_kernel<2, false><<<grid_size(rows), 128, 0, stream>>>(
-                rows, quads, x, nullptr, nullptr, 1, nullptr, nullptr, log_out, exp_out);
-        } else {
-            softmax_vec4_block_kernel<2, true><<<grid_size(rows), 128, 0, stream>>>(
-                rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
-        }
-    } else {
-        if (!scale_ptr && !mask) {
-            softmax_vec4_block_kernel<2, false><<<grid_size(rows), 256, 0, stream>>>(
-                rows, quads, x, nullptr, nullptr, 1, nullptr, nullptr, log_out, exp_out);
-        } else {
-            softmax_vec4_block_kernel<2, true><<<grid_size(rows), 256, 0, stream>>>(
-                rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
-        }
+        return;
     }
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            softmax_vec4_warp_kernel<decltype(q_tag)::value, 32><<<grid, block, 0, stream>>>(
+                rows, quads, x, scale_ptr, mask, mask_rows,
+                scaled_out, masked_out, log_out, exp_out);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            constexpr unsigned Q = decltype(q_tag)::value;
+            if (!scale_ptr && !mask) {
+                softmax_vec4_block_kernel<Q, false><<<grid, threads, 0, stream>>>(
+                    rows, quads, x, nullptr, nullptr, 1, nullptr, nullptr, log_out, exp_out);
+            } else {
+                softmax_vec4_block_kernel<Q, true><<<grid, threads, 0, stream>>>(
+                    rows, quads, x, scale_ptr, mask, mask_rows,
+                    scaled_out, masked_out, log_out, exp_out);
+            }
+        });
 }
 
 inline void launch_softmax_bwd_vec4(cudaStream_t stream, uint64_t rows, uint64_t cols,
@@ -106,26 +122,18 @@ inline void launch_softmax_bwd_vec4(cudaStream_t stream, uint64_t rows, uint64_t
         const unsigned grid = grid_size((rows + 7) / 8);
         softmax_bwd_vec4_warp_kernel<1, 16><<<grid, block, 0, stream>>>(
             rows, quads, dp, probs, scale_ptr, out);
-    } else if (cols <= 128) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        softmax_bwd_vec4_warp_kernel<1, 32><<<grid, block, 0, stream>>>(
-            rows, quads, dp, probs, scale_ptr, out);
-    } else if (cols <= 256) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        softmax_bwd_vec4_warp_kernel<2, 32><<<grid, block, 0, stream>>>(
-            rows, quads, dp, probs, scale_ptr, out);
-    } else if (cols <= 512) {
-        softmax_bwd_vec4_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dp, probs, scale_ptr, out);
-    } else if (cols <= 1024) {
-        softmax_bwd_vec4_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dp, probs, scale_ptr, out);
-    } else {
-        softmax_bwd_vec4_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-            rows, quads, dp, probs, scale_ptr, out);
+        return;
     }
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            softmax_bwd_vec4_warp_kernel<decltype(q_tag)::value, 32><<<grid, block, 0, stream>>>(
+                rows, quads, dp, probs, scale_ptr, out);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            softmax_bwd_vec4_block_kernel<decltype(q_tag)::value><<<grid, threads, 0, stream>>>(
+                rows, quads, dp, probs, scale_ptr, out);
+        });
 }
 
 inline void launch_layernorm_full_vec4(
@@ -135,31 +143,18 @@ inline void launch_layernorm_full_vec4(
     float *var_out, float *stab_out, float *dev_out,
     float *norm_out, float *scaled_out, float *out) {
     const uint64_t quads = cols >> 2;
-    if (cols <= 128) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        layernorm_full_vec4_warp_kernel<1><<<grid, block, 0, stream>>>(
-            rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
-            var_out, stab_out, dev_out, norm_out, scaled_out, out);
-    } else if (cols <= 256) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        layernorm_full_vec4_warp_kernel<2><<<grid, block, 0, stream>>>(
-            rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
-            var_out, stab_out, dev_out, norm_out, scaled_out, out);
-    } else if (cols <= 512) {
-        layernorm_full_vec4_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
-            var_out, stab_out, dev_out, norm_out, scaled_out, out);
-    } else if (cols <= 1024) {
-        layernorm_full_vec4_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
-            var_out, stab_out, dev_out, norm_out, scaled_out, out);
-    } else {
-        layernorm_full_vec4_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-            rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
-            var_out, stab_out, dev_out, norm_out, scaled_out, out);
-    }
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            layernorm_full_vec4_warp_kernel<decltype(q_tag)::value><<<grid, block, 0, stream>>>(
+                rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
+                var_out, stab_out, dev_out, norm_out, scaled_out, out);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            layernorm_full_vec4_block_kernel<decltype(q_tag)::value><<<grid, threads, 0, stream>>>(
+                rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
+                var_out, stab_out, dev_out, norm_out, scaled_out, out);
+        });
 }
 
 inline void launch_layernorm_bwd_dx_vec4(
@@ -167,26 +162,16 @@ inline void launch_layernorm_bwd_dx_vec4(
     const float *norm, const float *dev, const float *gamma, float *dx,
     const float *scale1_ptr = nullptr, const float *scale2_ptr = nullptr) {
     const uint64_t quads = cols >> 2;
-    if (cols <= 128) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        layernorm_bwd_dx_warp_kernel<1><<<grid, block, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
-    } else if (cols <= 256) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        layernorm_bwd_dx_warp_kernel<2><<<grid, block, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
-    } else if (cols <= 512) {
-        layernorm_bwd_dx_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
-    } else if (cols <= 1024) {
-        layernorm_bwd_dx_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
-    } else {
-        layernorm_bwd_dx_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
-    }
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            layernorm_bwd_dx_warp_kernel<decltype(q_tag)::value><<<grid, block, 0, stream>>>(
+                rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            layernorm_bwd_dx_block_kernel<decltype(q_tag)::value><<<grid, threads, 0, stream>>>(
+                rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
+        });
 }
 
 inline void launch_layernorm_bwd_dgb_vec4(
@@ -207,26 +192,18 @@ inline void launch_rmsnorm_full_vec4(
     float *sq_out, float *mean_sq_out, float *stab_out,
     float *inv_rms_out, float *norm_out, float *out) {
     const uint64_t quads = cols >> 2;
-    if (cols <= 128) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        rmsnorm_full_vec4_warp_kernel<1><<<grid, block, 0, stream>>>(
-            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
-    } else if (cols <= 256) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        rmsnorm_full_vec4_warp_kernel<2><<<grid, block, 0, stream>>>(
-            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
-    } else if (cols <= 512) {
-        rmsnorm_full_vec4_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
-    } else if (cols <= 1024) {
-        rmsnorm_full_vec4_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
-    } else {
-        rmsnorm_full_vec4_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
-    }
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            rmsnorm_full_vec4_warp_kernel<decltype(q_tag)::value><<<grid, block, 0, stream>>>(
+                rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out,
+                inv_rms_out, norm_out, out);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            rmsnorm_full_vec4_block_kernel<decltype(q_tag)::value><<<grid, threads, 0, stream>>>(
+                rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out,
+                inv_rms_out, norm_out, out);
+        });
 }
 
 inline void launch_rmsnorm_bwd_dx_vec4(
@@ -234,26 +211,16 @@ inline void launch_rmsnorm_bwd_dx_vec4(
     const float *norm, const float *inv_rms, const float *scale, float *dx,
     const float *coeff1_ptr = nullptr, const float *coeff2_ptr = nullptr) {
     const uint64_t quads = cols >> 2;
-    if (cols <= 128) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        rmsnorm_bwd_dx_warp_kernel<1><<<grid, block, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
-    } else if (cols <= 256) {
-        const dim3 block(32, 4);
-        const unsigned grid = grid_size((rows + 3) / 4);
-        rmsnorm_bwd_dx_warp_kernel<2><<<grid, block, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
-    } else if (cols <= 512) {
-        rmsnorm_bwd_dx_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
-    } else if (cols <= 1024) {
-        rmsnorm_bwd_dx_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
-    } else {
-        rmsnorm_bwd_dx_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
-    }
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            rmsnorm_bwd_dx_warp_kernel<decltype(q_tag)::value><<<grid, block, 0, stream>>>(
+                rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            rmsnorm_bwd_dx_block_kernel<decltype(q_tag)::value><<<grid, threads, 0, stream>>>(
+                rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
+        });
 }
 
 inline void launch_flash_attn_fwd(
@@ -264,31 +231,11 @@ inline void launch_flash_attn_fwd(
     const dim3 block(32, 4);
     const uint32_t br = (Dh == 128) ? 8u : 16u;
     const dim3 grid(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
-    if (Dh == 32) {
-        if (interleaved) {
-            flash_attn_fwd_kernel<32, true><<<grid, block, 0, stream>>>(
+    dispatch_flash_cfg(Dh, interleaved, [&](auto dh_tag, auto il_tag) {
+        flash_attn_fwd_kernel<decltype(dh_tag)::value, decltype(il_tag)::value>
+            <<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
-        } else {
-            flash_attn_fwd_kernel<32, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
-        }
-    } else if (Dh == 64) {
-        if (interleaved) {
-            flash_attn_fwd_kernel<64, true><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
-        } else {
-            flash_attn_fwd_kernel<64, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
-        }
-    } else if (Dh == 128) {
-        if (interleaved) {
-            flash_attn_fwd_kernel<128, true><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
-        } else {
-            flash_attn_fwd_kernel<128, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
-        }
-    }
+    });
 }
 
 inline void launch_flash_attn_bwd(
@@ -304,55 +251,16 @@ inline void launch_flash_attn_bwd(
     const dim3 grid_dq(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
     const dim3 grid_dkv(grid_size((Tk + bc - 1u) / bc), grid_size(Hkv), grid_size(B));
     const float *lse_for_dkv = lse_in ? lse_in : lse_scratch;
-    if (Dh == 32) {
-        if (interleaved) {
-            flash_attn_bwd_dq_kernel<32, true><<<grid_dq, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
-            flash_attn_bwd_dkv_kernel<32, true><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
-                scale_ptr, mask, mask_rows, dK, dV);
-        } else {
-            flash_attn_bwd_dq_kernel<32, false><<<grid_dq, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
-            flash_attn_bwd_dkv_kernel<32, false><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
-                scale_ptr, mask, mask_rows, dK, dV);
-        }
-    } else if (Dh == 64) {
-        if (interleaved) {
-            flash_attn_bwd_dq_kernel<64, true><<<grid_dq, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
-            flash_attn_bwd_dkv_kernel<64, true><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
-                scale_ptr, mask, mask_rows, dK, dV);
-        } else {
-            flash_attn_bwd_dq_kernel<64, false><<<grid_dq, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
-            flash_attn_bwd_dkv_kernel<64, false><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
-                scale_ptr, mask, mask_rows, dK, dV);
-        }
-    } else if (Dh == 128) {
-        if (interleaved) {
-            flash_attn_bwd_dq_kernel<128, true><<<grid_dq, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
-            flash_attn_bwd_dkv_kernel<128, true><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
-                scale_ptr, mask, mask_rows, dK, dV);
-        } else {
-            flash_attn_bwd_dq_kernel<128, false><<<grid_dq, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
-            flash_attn_bwd_dkv_kernel<128, false><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
-                scale_ptr, mask, mask_rows, dK, dV);
-        }
-    }
+    dispatch_flash_cfg(Dh, interleaved, [&](auto dh_tag, auto il_tag) {
+        constexpr uint32_t D = decltype(dh_tag)::value;
+        constexpr bool IL = decltype(il_tag)::value;
+        flash_attn_bwd_dq_kernel<D, IL><<<grid_dq, block, 0, stream>>>(
+            B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+            lse_in, dQ, lse_scratch, D_scratch);
+        flash_attn_bwd_dkv_kernel<D, IL><<<grid_dkv, block, 0, stream>>>(
+            B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+            scale_ptr, mask, mask_rows, dK, dV);
+    });
 }
 
 inline void launch_implicit_gemm_conv2d(

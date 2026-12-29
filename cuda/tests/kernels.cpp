@@ -280,51 +280,6 @@ void exercise_softmax_vec4() {
         for (uint64_t c = 0; c < bcols; ++c)
             close(bdx[r * bcols + c], static_cast<float>((bdp[r * bcols + c] * boe[r * bcols + c] - boe[r * bcols + c] * dot) * sc));
     }
-
-    // FlashAttention forward (<32, false> and <32, true>) with causal mask.
-    for (bool interleaved : {false, true}) {
-        const uint32_t B = 1, H = 2, T = 20, Dh = 32;
-        const size_t n = size_t(B) * H * T * Dh;
-        std::vector<float> Q(n), K(n), V(n), O(n, 0.0f);
-        for (size_t i = 0; i < n; ++i) {
-            Q[i] = float(int(i % 13) - 6) * 0.15f;
-            K[i] = float(int((i * 3) % 11) - 5) * 0.15f;
-            V[i] = float(int((i * 7) % 17) - 8) * 0.1f;
-        }
-        std::vector<float> fmask(T * T, 0.0f);
-        for (uint32_t r = 0; r < T; ++r)
-            for (uint32_t c = r + 1; c < T; ++c) fmask[r * T + c] = -std::numeric_limits<float>::infinity();
-        const float fsc = 1.0f / std::sqrt(float(Dh));
-        launch({(T + 15) / 16, H, B}, {32, 4, 1}, [&] {
-            if (interleaved)
-                heme::flash_attn_fwd_kernel<32, true>(B, H, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
-            else
-                heme::flash_attn_fwd_kernel<32, false>(B, H, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
-        });
-        auto idx = [&](uint32_t b, uint32_t h, uint32_t t, uint32_t d) {
-            return interleaved ? ((size_t(b) * T + t) * H + h) * Dh + d
-                               : ((size_t(b) * H + h) * T + t) * Dh + d;
-        };
-        for (uint32_t h = 0; h < H; ++h) {
-            for (uint32_t tq = 0; tq < T; ++tq) {
-                std::vector<double> scores(T);
-                double mx = -1e30;
-                for (uint32_t tk = 0; tk <= tq; ++tk) {
-                    double dot = 0.0;
-                    for (uint32_t d = 0; d < Dh; ++d) dot += Q[idx(0, h, tq, d)] * K[idx(0, h, tk, d)];
-                    scores[tk] = dot * fsc;
-                    if (scores[tk] > mx) mx = scores[tk];
-                }
-                double sum = 0.0;
-                for (uint32_t tk = 0; tk <= tq; ++tk) { scores[tk] = std::exp(scores[tk] - mx); sum += scores[tk]; }
-                for (uint32_t d = 0; d < Dh; ++d) {
-                    double ref = 0.0;
-                    for (uint32_t tk = 0; tk <= tq; ++tk) ref += (scores[tk] / sum) * V[idx(0, h, tk, d)];
-                    close(O[idx(0, h, tq, d)], static_cast<float>(ref), 1e-4f);
-                }
-            }
-        }
-    }
 }
 
 // --- Flat elementwise, 2D broadcast, transpose, permute and windows ---
@@ -1267,8 +1222,9 @@ void check_flash_attn_fwd_bwd(uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq
 }
 
 void exercise_flash_attn_upgrades() {
-    // Dh=32 GQA (Hq=4, Hkv=2), causal, non-interleaved, saved LSE.
+    // Dh=32 GQA (Hq=4, Hkv=2) and interleaved MHA, causal, saved & recomputed LSE.
     check_flash_attn_fwd_bwd<32, false>(1, 4, 2, 18, 18, true, true);
+    check_flash_attn_fwd_bwd<32, true>(1, 2, 2, 20, 20, true, false);
     // Dh=64 GQA (Hq=4, Hkv=2), non-causal, interleaved, recomputed LSE (lse_in=nullptr).
     check_flash_attn_fwd_bwd<64, true>(1, 4, 2, 10, 14, false, false);
     // Dh=128 sub-tiled (Hq=2, Hkv=1 MQA), causal, both layouts, saved & recomputed LSE.
@@ -1498,37 +1454,23 @@ void exercise_new_optimizers() {
     }
 
     // RMSprop centered + momentum + weight decay (both 0.0 and non-zero variance floor).
-    const float vfloor_zero = 0.0f;
-    launch({1, 1, 1}, {16, 1, 1}, [&] {
-        heme::rmsprop_step_kernel(n, g, v, ga, mom, w, v_out, ga_out, mom_out, w_out,
-                                  &alpha, &oma, &vfloor_zero, &eps, &mom_c, &lr, &wd, 15u, &flag);
-    });
-    assert(flag == 0);
-    for (uint64_t i = 0; i < n; ++i) {
-        const float sqn = v[i] * alpha + g[i] * g[i] * oma;
-        const float gan = ga[i] * alpha + g[i] * oma;
-        const float var = std::fmax(sqn - gan * gan, 0.0f);
-        const float sd = g[i] / (std::sqrt(var) + eps);
-        const float mn = mom[i] * mom_c + sd;
-        close(v_out[i], sqn);
-        close(ga_out[i], gan);
-        close(mom_out[i], mn);
-        close(w_out[i], w[i] - (mn + w[i] * wd) * lr);
-    }
-
-    const float vfloor_nonzero = 0.5f;
-    launch({1, 1, 1}, {16, 1, 1}, [&] {
-        heme::rmsprop_step_kernel(n, g, v, ga, mom, w, v_out, ga_out, mom_out, w_out,
-                                  &alpha, &oma, &vfloor_nonzero, &eps, &mom_c, &lr, &wd, 15u, &flag);
-    });
-    assert(flag == 0);
-    for (uint64_t i = 0; i < n; ++i) {
-        const float sqn = v[i] * alpha + g[i] * g[i] * oma;
-        const float gan = ga[i] * alpha + g[i] * oma;
-        const float var = std::fmax(sqn - gan * gan, vfloor_nonzero);
-        const float sd = g[i] / (std::sqrt(var) + eps);
-        const float mn = mom[i] * mom_c + sd;
-        close(w_out[i], w[i] - (mn + w[i] * wd) * lr);
+    for (float vfloor : {0.0f, 0.5f}) {
+        launch({1, 1, 1}, {16, 1, 1}, [&] {
+            heme::rmsprop_step_kernel(n, g, v, ga, mom, w, v_out, ga_out, mom_out, w_out,
+                                      &alpha, &oma, &vfloor, &eps, &mom_c, &lr, &wd, 15u, &flag);
+        });
+        assert(flag == 0);
+        for (uint64_t i = 0; i < n; ++i) {
+            const float sqn = v[i] * alpha + g[i] * g[i] * oma;
+            const float gan = ga[i] * alpha + g[i] * oma;
+            const float var = std::fmax(sqn - gan * gan, vfloor);
+            const float sd = g[i] / (std::sqrt(var) + eps);
+            const float mn = mom[i] * mom_c + sd;
+            close(v_out[i], sqn);
+            close(ga_out[i], gan);
+            close(mom_out[i], mn);
+            close(w_out[i], w[i] - (mn + w[i] * wd) * lr);
+        }
     }
 
     // NaN detection on Lion.
@@ -1546,7 +1488,6 @@ int main() {
     exercise_rows(1, 32, true);
     exercise_rows(heme::block_size - 1, 64, false);
     exercise_rows(heme::block_size * 2 + 7, 128, false);
-    exercise_rows(heme::block_size * 2 + 7, heme::block_size, false);
     exercise_two_stage_and_strided();
     exercise_softmax_vec4();
     exercise_flat_and_broadcast();

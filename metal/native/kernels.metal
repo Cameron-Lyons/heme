@@ -8,16 +8,9 @@ using namespace metal;
 constant uint HEME_RANK_M = 16u;
 
 // Opcodes mirroring HemeOp in cuda/native/api.h.
-constant ulong OP_LEAF          = 0ul;
 constant ulong OP_COPY          = 1ul;
 constant ulong OP_GATHER        = 2ul;
 constant ulong OP_UNFOLD        = 3ul;
-constant ulong OP_FOLD          = 4ul;
-constant ulong OP_SLICE         = 5ul;
-constant ulong OP_CONCAT        = 6ul;
-constant ulong OP_PAD           = 7ul;
-constant ulong OP_SELECT        = 8ul;
-constant ulong OP_RAND_UNIFORM  = 9ul;
 
 constant ulong OP_NEG           = 10ul;
 constant ulong OP_SQUARE        = 11ul;
@@ -37,8 +30,6 @@ constant ulong OP_DIV           = 23ul;
 
 constant ulong OP_SUM           = 30ul;
 constant ulong OP_MEAN          = 31ul;
-constant ulong OP_LOG_SOFTMAX   = 32ul;
-constant ulong OP_MATMUL        = 33ul;
 
 constant ulong OP_ABS           = 40ul;
 constant ulong OP_SIGN          = 41ul;
@@ -68,15 +59,8 @@ constant ulong OP_REDUCE_PROD   = 72ul;
 constant ulong OP_ARGMAX        = 73ul;
 constant ulong OP_ARGMIN        = 74ul;
 
-constant ulong OP_GATHER_AXIS   = 80ul;
-constant ulong OP_SCATTER_ADD   = 81ul;
-constant ulong OP_INDEX_SELECT  = 82ul;
-constant ulong OP_INDEX_ADD     = 83ul;
-constant ulong OP_TOPK_INDICES  = 84ul;
-
 constant ulong PAD_CONSTANT     = 0ul;
 constant ulong PAD_REFLECT      = 1ul;
-constant ulong PAD_REPLICATE    = 2ul;
 
 constant uint TG_SIZE = 256u;
 
@@ -1167,25 +1151,6 @@ kernel void round_f32_to_f16_in_f32_kernel(
     ulong i = ulong(gid);
     if (i >= p.count) return;
     dst[i] = float(half(src[i]));
-}
-
-// Exact IEEE-754 Round-to-Nearest-Even FP32 -> BF16 (packed ushort for native macOS 14+ MPSDataTypeBFloat16).
-// Matches heme::f32_to_bf16_rne(x) bit-for-bit.
-kernel void cast_f32_to_bf16_kernel(
-    device const float *src [[buffer(0)]],
-    device ushort *dst [[buffer(1)]],
-    constant CountParams &p [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
-{
-    ulong i = ulong(gid);
-    if (i >= p.count) return;
-    uint bits = as_type<uint>(src[i]);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        dst[i] = ushort((bits >> 16) | 0x0040u);
-        return;
-    }
-    uint rounding_bias = 0x00007fffu + ((bits >> 16) & 1u);
-    dst[i] = ushort((bits + rounding_bias) >> 16);
 }
 
 // Exact IEEE-754 Round-to-Nearest-Even FP32 -> BF16 (stored as FP32 fallback for macOS < 14 MPS GEMM).

@@ -48,7 +48,7 @@ priv fn strm_parse_st_header_inner(
     let metadata: Vec<(str, str)> = []
     let seen_meta = false
     let entries: std.OrderedMap<str, SafeTensorsEntry> = std.OrderedMap.new()
-    let spans: Vec<StSpan> = []
+    let spans: Vec<ByteSpan> = []
 
     while cursor.next_field()? is .Some(field) {
         if field.key_eq("__metadata__") {
@@ -63,7 +63,7 @@ priv fn strm_parse_st_header_inner(
             let .Some(dtype) = DType.from_safetensors_name(info.dtype) else {
                 fail Error.UnsupportedDType
             }
-            let (_, expected_bytes) = st_expected_bytes(info.shape, dtype)?
+            let expected_bytes = st_expected_bytes(info.shape, dtype)?
             let start = info.data_offsets[0]
             let end = info.data_offsets[1]
             if start > end { fail Error.BadFormat }
@@ -72,7 +72,7 @@ priv fn strm_parse_st_header_inner(
             if span_len % dtype.byte_size() != 0 || span_len != expected_bytes {
                 fail Error.BadFormat
             }
-            spans.push(StSpan { start, end })
+            spans.push(ByteSpan { start, end })
             let entry = SafeTensorsEntry {
                 name: name.clone(),
                 dtype,
@@ -89,7 +89,7 @@ priv fn strm_parse_st_header_inner(
         if require_full_payload && available_payload != 0 { fail Error.BadFormat }
         0
     } else {
-        spans.sort_by(st_cmp_span)
+        spans.sort_by(io_cmp_span)
         if spans[0].start != 0 { fail Error.BadFormat }
         for i in 1..spans.len() {
             if spans[i].start != spans[i - 1].end { fail Error.BadFormat }
@@ -142,10 +142,7 @@ pub fn SafeTensorsHeader.entry(
 
 /// Looks up a `__metadata__` string value by key.
 pub fn SafeTensorsHeader.metadata_value(h: SafeTensorsHeader, key: str) -> Option<str> {
-    for entry in h.metadata {
-        if entry.0 == key { return .Some(entry.1.clone()) }
-    }
-    .None
+    io_metadata_value(h.metadata, key)
 }
 
 /// Extracts and copies ONLY the requested tensor `name` from `bytes` on demand.
@@ -469,10 +466,80 @@ pub fn SafeTensorsIndex.tensors_in_shard(idx: SafeTensorsIndex, shard: str) -> V
 
 /// Looks up a metadata entry by key in `idx.metadata`.
 pub fn SafeTensorsIndex.metadata_value(idx: SafeTensorsIndex, key: str) -> Option<str> {
-    for entry in idx.metadata {
-        if entry.0 == key { return .Some(entry.1.clone()) }
+    io_metadata_value(idx.metadata, key)
+}
+
+priv fn strm_read_sharded_tensor(
+    index: SafeTensorsIndex,
+    shards: Map<str, Vec<u8>>,
+    mut headers: Map<str, SafeTensorsHeader>,
+    name: str,
+) -> TypedTensor fails { Error } {
+    let .Some(shard_name) = index.shard_for(name) else { fail .UnknownParameter }
+    let .Some(shard_bytes) = shards.get_view(shard_name) else { fail .BadFormat }
+    if !headers.contains(shard_name) {
+        let hdr = SafeTensorsHeader.parse(shard_bytes.view_of())?
+        headers.insert(shard_name.clone(), move hdr)
     }
-    .None
+    let .Some(hdr) = headers.get_view(shard_name) else { fail .BadFormat }
+    hdr.read_tensor(shard_bytes.view_of(), name)?
+}
+
+priv struct StrmLoadPlan {
+    priv needed: Vec<(str, Node)>
+    priv loaded: Vec<str>
+    priv missing: Vec<str>
+    priv unexpected: Vec<str>
+}
+
+priv fn strm_plan_graph_load(
+    g: Graph,
+    available_names: [str],
+    mode: LoadMode,
+) -> StrmLoadPlan fails { Error } {
+    let params = sd_param_entries(g)
+    let known: Set<str> = Set.new()
+    for entry in params { let _ = known.insert(entry.0.clone()) }
+
+    let available: Set<str> = Set.new()
+    let unexpected: Vec<str> = []
+    for key in available_names {
+        let _ = available.insert(key.clone())
+        if !known.contains(key) { unexpected.push(key.clone()) }
+    }
+
+    let loaded: Vec<str> = []
+    let missing: Vec<str> = []
+    let needed: Vec<(str, Node)> = []
+    for entry in params {
+        if available.contains(entry.0) {
+            needed.push((entry.0.clone(), entry.1))
+            loaded.push(entry.0.clone())
+        } else {
+            missing.push(entry.0.clone())
+        }
+    }
+
+    if mode is .Strict && (!missing.is_empty() || !unexpected.is_empty()) {
+        fail .UnknownParameter
+    }
+    StrmLoadPlan { needed, loaded, missing, unexpected }
+}
+
+priv fn strm_commit_graph_load(
+    mut g: Graph,
+    move pending: Vec<(Node, Tensor)>,
+    move plan: StrmLoadPlan,
+) -> LoadReport {
+    for pair in move pending {
+        g.values[pair.0.slot] = .Some(move pair.1)
+    }
+    if !plan.loaded.is_empty() { g.ready = 0 }
+    LoadReport {
+        loaded: move plan.loaded,
+        missing: move plan.missing,
+        unexpected: move plan.unexpected,
+    }
 }
 
 /// Extracts a single tensor by name from a multi-shard byte map, parsing ONLY the header
@@ -505,14 +572,9 @@ pub fn load_sharded_state_dict(
     let state = StateDict.with_capacity(n)
     for i in 0..n {
         if index.weight_map.key_view_at(i) is .Some(k) {
-            if index.weight_map.value_view_at(i) is .Some(s) {
-                let name = k.to_owned()
-                let shard_name = s.to_owned()
-                let .Some(shard_bytes) = shards.get_view(shard_name) else { fail .BadFormat }
-                let .Some(hdr) = headers.get_view(shard_name) else { fail .BadFormat }
-                let tt = hdr.read_tensor(shard_bytes.view_of(), name)?
-                state.insert(name, move tt)
-            }
+            let name = k.to_owned()
+            let tt = strm_read_sharded_tensor(index, shards, mut headers, name)?
+            state.insert(name, move tt)
         }
     }
     state
@@ -528,14 +590,7 @@ pub fn load_sharded_state_dict_subset(
     let headers: Map<str, SafeTensorsHeader> = []
     let state = StateDict.with_capacity(names.len())
     for name in names {
-        let .Some(shard_name) = index.shard_for(name) else { fail .UnknownParameter }
-        let .Some(shard_bytes) = shards.get_view(shard_name) else { fail .BadFormat }
-        if !headers.contains(shard_name) {
-            let hdr = SafeTensorsHeader.parse(shard_bytes.view_of())?
-            headers.insert(shard_name.clone(), move hdr)
-        }
-        let .Some(hdr) = headers.get_view(shard_name) else { fail .BadFormat }
-        let tt = hdr.read_tensor(shard_bytes.view_of(), name)?
+        let tt = strm_read_sharded_tensor(index, shards, mut headers, name)?
         state.insert(name, move tt)
     }
     state
@@ -550,63 +605,18 @@ pub fn Graph.import_sharded_safetensors(
     shards: Map<str, Vec<u8>>,
     mode: LoadMode,
 ) -> LoadReport fails { Error } {
-    let params = sd_param_entries(g)
-    let known: Set<str> = Set.new()
-    for entry in params { let _ = known.insert(entry.0.clone()) }
-
-    let unexpected: Vec<str> = []
-    let idx_n = index.weight_map.len()
-    for i in 0..idx_n {
-        if index.weight_map.key_view_at(i) is .Some(key) {
-            if !known.contains(key) { unexpected.push(key.to_owned()) }
-        }
-    }
-
-    let loaded_names: Vec<str> = []
-    let missing: Vec<str> = []
-    let needed: Vec<(str, Node)> = []
-    for entry in params {
-        if index.contains(entry.0) {
-            needed.push((entry.0.clone(), entry.1))
-            loaded_names.push(entry.0.clone())
-        } else {
-            missing.push(entry.0.clone())
-        }
-    }
-
-    if mode is .Strict && (!missing.is_empty() || !unexpected.is_empty()) {
-        fail .UnknownParameter
-    }
-
+    let plan = strm_plan_graph_load(g, index.tensor_names(), mode)?
     // Parse headers lazily only for shards containing needed parameters.
     let headers: Map<str, SafeTensorsHeader> = []
-    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(needed.len())
-    for item in needed {
-        let name = item.0
-        let node = item.1
-        let .Some(shard_name) = index.shard_for(name) else { fail .UnknownParameter }
-        let .Some(shard_bytes) = shards.get_view(shard_name) else { fail .BadFormat }
-        if !headers.contains(shard_name) {
-            let hdr = SafeTensorsHeader.parse(shard_bytes.view_of())?
-            headers.insert(shard_name.clone(), move hdr)
-        }
-        let .Some(hdr) = headers.get_view(shard_name) else { fail .BadFormat }
-        let tt = hdr.read_tensor(shard_bytes.view_of(), name)?
-        let expected_shape = g.shape(node)?
-        if !tt.shape().eq(expected_shape) { fail .IncompatibleShapes }
+    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(plan.needed.len())
+    for item in plan.needed {
+        let tt = strm_read_sharded_tensor(index, shards, mut headers, item.0)?
+        if !tt.shape().eq(g.shape(item.1)?) { fail .IncompatibleShapes }
         let tensor = sd_typed_to_tensor(tt)?
-        for v in tensor.data() {
-            if !v.is_finite() { fail .NonFinite }
-        }
-        pending.push((node, move tensor))
+        validate_finite_tensor(tensor)?
+        pending.push((item.1, move tensor))
     }
-
-    for pair in move pending {
-        g.values[pair.0.slot] = .Some(move pair.1)
-    }
-    if !loaded_names.is_empty() { g.ready = 0 }
-
-    LoadReport { loaded: loaded_names, missing, unexpected }
+    strm_commit_graph_load(mut g, move pending, move plan)
 }
 
 priv fn strm_pad_shard_num(n: u64) -> str {
@@ -711,18 +721,6 @@ pub struct GgufIndex {
     priv descriptors: std.OrderedMap<str, GgufTensorDesc>
 }
 
-priv fn strm_gguf_alignment(meta: std.OrderedMap<str, GgufValue>) -> u64 fails { Error } {
-    if meta.get_view("general.alignment") is .Some(v) {
-        if v is .U32(a) {
-            let align = a.to_u64()
-            if align == 0 || (align & (align - 1)) != 0 { fail .BadFormat }
-            return align
-        }
-        fail .BadFormat
-    }
-    GGUF_DEFAULT_ALIGNMENT
-}
-
 priv fn strm_parse_gguf_index_inner(
     bytes: [u8],
     require_full_data: bool,
@@ -747,11 +745,9 @@ priv fn strm_parse_gguf_index_inner(
         metadata_map.insert(move key, move val)
     }
 
-    let alignment = strm_gguf_alignment(metadata_map)?
+    let alignment = gguf_alignment_from_meta(metadata_map)?
     let descriptors: std.OrderedMap<str, GgufTensorDesc> = std.OrderedMap.new()
     if tensor_count > r.remaining() / 24 { fail .BadFormat }
-    let init_cap = if tensor_count < 4096 { tensor_count } else { 4096 }
-    let spans: Vec<GgufSpan> = Vec.with_capacity(init_cap)
 
     for _ in 0..tensor_count {
         let name = gguf_read_str(mut r)?
@@ -777,8 +773,6 @@ priv fn strm_parse_gguf_index_inner(
         let numel = elements(dims)?
         gguf_validate_shape_for_type(dims.view_of(), tensor_type)?
         let byte_len = tensor_type.byte_size(numel)?
-        if offset > std.u64.MAX - byte_len { fail .ShapeOverflow }
-        spans.push(GgufSpan { start: offset, end: offset + byte_len })
         let desc = GgufTensorDesc {
             name: name.clone(),
             dims,
@@ -789,33 +783,43 @@ priv fn strm_parse_gguf_index_inner(
         descriptors.insert(move name, move desc)
     }
 
+    let data_start = gguf_align_up(r.pos(), alignment)?
     if tensor_count == 0 {
-        let aligned_end = gguf_align_up(r.pos(), alignment)?
-        if require_full_data && bytes.len() > aligned_end { fail .BadFormat }
+        if require_full_data && bytes.len() > data_start { fail .BadFormat }
         return GgufIndex {
             version,
             alignment,
-            data_start: aligned_end,
+            data_start,
             total_data_bytes: 0,
             metadata_map,
             descriptors,
         }
     }
 
-    let data_start = gguf_align_up(r.pos(), alignment)?
     if require_full_data && data_start > bytes.len() { fail .BadFormat }
+    let data_len = if require_full_data { bytes.len() - data_start } else { 0 }
 
-    spans.sort_by(gguf_cmp_span)
+    let spans: Vec<ByteSpan> = Vec.with_capacity(descriptors.len())
+    for i in 0..descriptors.len() {
+        if descriptors.value_view_at(i) is .Some(desc) {
+            if require_full_data {
+                if desc.offset > data_len || desc.byte_len > data_len - desc.offset {
+                    fail .BadFormat
+                }
+            } else if desc.offset > std.u64.MAX - desc.byte_len {
+                fail .ShapeOverflow
+            }
+            spans.push(ByteSpan { start: desc.offset, end: desc.offset + desc.byte_len })
+        }
+    }
+
+    spans.sort_by(io_cmp_span)
     let max_end: u64 = 0
     for i in 0..spans.len() {
         if i > 0 && spans[i].start < spans[i - 1].end { fail .BadFormat }
         if spans[i].end > max_end { max_end = spans[i].end }
     }
     if max_end > std.u64.MAX - data_start { fail .ShapeOverflow }
-    if require_full_data {
-        let data_len = bytes.len() - data_start
-        if max_end > data_len { fail .BadFormat }
-    }
 
     GgufIndex {
         version,
@@ -907,52 +911,14 @@ pub fn GgufIndex.load_into_graph(
     mut g: Graph,
     mode: LoadMode,
 ) -> LoadReport fails { Error } {
-    let params = sd_param_entries(g)
-    let known: Set<str> = Set.new()
-    for entry in params { let _ = known.insert(entry.0.clone()) }
-
-    let unexpected: Vec<str> = []
-    let n = idx.descriptors.len()
-    for i in 0..n {
-        if idx.descriptors.key_view_at(i) is .Some(key) {
-            if !known.contains(key) { unexpected.push(key.to_owned()) }
-        }
-    }
-
-    let loaded_names: Vec<str> = []
-    let missing: Vec<str> = []
-    let needed: Vec<(str, Node)> = []
-    for entry in params {
-        if idx.contains(entry.0) {
-            needed.push((entry.0.clone(), entry.1))
-            loaded_names.push(entry.0.clone())
-        } else {
-            missing.push(entry.0.clone())
-        }
-    }
-
-    if mode is .Strict && (!missing.is_empty() || !unexpected.is_empty()) {
-        fail .UnknownParameter
-    }
-
-    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(needed.len())
-    for item in needed {
-        let name = item.0
-        let node = item.1
-        let expected_shape = g.shape(node)?
-        let gt = idx.read_tensor(bytes, name)?
-        if !gt.shape().eq(expected_shape) { fail .IncompatibleShapes }
+    let plan = strm_plan_graph_load(g, idx.tensor_names(), mode)?
+    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(plan.needed.len())
+    for item in plan.needed {
+        let gt = idx.read_tensor(bytes, item.0)?
+        if !gt.shape().eq(g.shape(item.1)?) { fail .IncompatibleShapes }
         let tensor = gt.to_tensor()?
-        for v in tensor.data() {
-            if !v.is_finite() { fail .NonFinite }
-        }
-        pending.push((node, move tensor))
+        validate_finite_tensor(tensor)?
+        pending.push((item.1, move tensor))
     }
-
-    for pair in move pending {
-        g.values[pair.0.slot] = .Some(move pair.1)
-    }
-    if !loaded_names.is_empty() { g.ready = 0 }
-
-    LoadReport { loaded: loaded_names, missing, unexpected }
+    strm_commit_graph_load(mut g, move pending, move plan)
 }

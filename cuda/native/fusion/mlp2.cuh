@@ -31,7 +31,7 @@ inline bool try_match_mlp2_train(const ScheduleState &st, size_t changes, Mlp2Tr
     const uint64_t b1_slot = st.eff_b[ops[1]];
 
     const auto &relu1 = st.slots[ops[2]].spec;
-    if (!is_flat_unary_op(relu1, HE_RELU, B * Hid) || st.eff_a[ops[2]] != ops[1]) return false;
+    if (!is_flat_op(relu1, HE_RELU, B * Hid) || st.eff_a[ops[2]] != ops[1]) return false;
 
     const auto &mm2 = st.slots[ops[3]].spec;
     if (mm2.op != HE_MATMUL || mm2.rank != 0 || st.eff_a[ops[3]] != ops[2] ||
@@ -57,16 +57,16 @@ inline bool try_match_mlp2_train(const ScheduleState &st, size_t changes, Mlp2Tr
     const auto &twice = st.slots[ops[10]].spec;
     const auto &dy = st.slots[ops[11]].spec;
     if (ops[7] != st.objective || bo < 2) return false;
-    if (!is_flat_binary_op(res, HE_SUB, bo) || st.eff_a[ops[5]] != ops[4]) return false;
+    if (!is_flat_op(res, HE_SUB, bo) || st.eff_a[ops[5]] != ops[4]) return false;
     const uint64_t tgt_slot = st.eff_b[ops[5]];
-    if (!is_flat_unary_op(sq, HE_SQUARE, bo) || st.eff_a[ops[6]] != ops[5]) return false;
+    if (!is_flat_op(sq, HE_SQUARE, bo) || st.eff_a[ops[6]] != ops[5]) return false;
     if (loss.op != HE_MEAN || st.eff_a[ops[7]] != ops[6] || loss.count != 1 || loss.cols != bo || loss.inner != 1)
         return false;
-    if (!is_flat_binary_op(d_scale, HE_MUL, 1)) return false;
+    if (!is_flat_op(d_scale, HE_MUL, 1)) return false;
     if (d_sq.op != HE_GATHER || d_sq.rank != 1 || d_sq.left[0] != 0 || st.eff_a[ops[9]] != ops[8] || d_sq.count != bo)
         return false;
-    if (!is_flat_binary_op(twice, HE_ADD, bo) || st.eff_a[ops[10]] != ops[5] || st.eff_b[ops[10]] != ops[5]) return false;
-    if (!is_flat_binary_op(dy, HE_MUL, bo) ||
+    if (!is_flat_op(twice, HE_ADD, bo) || st.eff_a[ops[10]] != ops[5] || st.eff_b[ops[10]] != ops[5]) return false;
+    if (!is_flat_op(dy, HE_MUL, bo) ||
         !((st.eff_a[ops[11]] == ops[9] && st.eff_b[ops[11]] == ops[10]) ||
           (st.eff_a[ops[11]] == ops[10] && st.eff_b[ops[11]] == ops[9]))) {
         return false;
@@ -92,10 +92,10 @@ inline bool try_match_mlp2_train(const ScheduleState &st, size_t changes, Mlp2Tr
     }
 
     const auto &mask = st.slots[ops[15]].spec;
-    if (!is_flat_unary_op(mask, HE_POSITIVE, B * Hid) || st.eff_a[ops[15]] != ops[2]) return false;
+    if (!is_flat_op(mask, HE_POSITIVE, B * Hid) || st.eff_a[ops[15]] != ops[2]) return false;
 
     const auto &dh0 = st.slots[ops[16]].spec;
-    if (!is_flat_binary_op(dh0, HE_MUL, B * Hid) ||
+    if (!is_flat_op(dh0, HE_MUL, B * Hid) ||
         !((st.eff_a[ops[16]] == ops[13] && st.eff_b[ops[16]] == ops[15]) ||
           (st.eff_a[ops[16]] == ops[15] && st.eff_b[ops[16]] == ops[13]))) {
         return false;
@@ -113,18 +113,9 @@ inline bool try_match_mlp2_train(const ScheduleState &st, size_t changes, Mlp2Tr
     }
 
     // Optimizer: adam powers + 4 Adam/AdamW steps covering {W1, b1, W2, b2}
-    const uint64_t p0 = cur;
-    if (p0 >= st.count || !is_flat_binary_op(st.slots[p0].spec, HE_MUL, 1)) return false;
-    const uint64_t p1 = st.next_op(p0 + 1);
-    const uint64_t p2 = p1 < st.count ? st.next_op(p1 + 1) : st.count;
-    const uint64_t p3 = p2 < st.count ? st.next_op(p2 + 1) : st.count;
-    if (p3 >= st.count ||
-        !is_flat_binary_op(st.slots[p1].spec, HE_SUB, 1) || st.eff_b[p1] != p0 ||
-        !is_flat_binary_op(st.slots[p2].spec, HE_MUL, 1) ||
-        !is_flat_binary_op(st.slots[p3].spec, HE_SUB, 1) || st.eff_b[p3] != p2 ||
-        st.eff_a[p1] != st.eff_a[p3]) {
-        return false;
-    }
+    uint64_t p_idx[4]{};
+    if (!match_adam_powers(st, cur, p_idx)) return false;
+    const uint64_t p0 = p_idx[0], p1 = p_idx[1], p2 = p_idx[2], p3 = p_idx[3];
 
     cur = st.next_op(p3 + 1);
     AdamMatch ms[4];
