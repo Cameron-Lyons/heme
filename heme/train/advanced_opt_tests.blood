@@ -234,3 +234,209 @@ test "AmpTrainer.new_groups works with parameter groups and gradient accumulatio
     assert s2.stepped && amp.applied_steps() == 1 && s2.scale == 256.0
     assert s2.loss.is_finite()
 }
+
+priv fn cw_adv_block(
+    mut g: Graph,
+    h: Node,
+    w1: Node,
+    w2: Node,
+) -> Node fails { Error } {
+    let a = g.relu(g.matmul(h, w1)?)?
+    let b = g.tanh(g.matmul(a, w2)?)?
+    g.add(h, b)?
+}
+
+test "activation checkpointing wires into AmpTrainer and Lbfgs with parity and lower peak memory" {
+    let n_blocks: u64 = 5
+    let batch: u64 = 16
+    let dim: u64 = 8
+    let hidden: u64 = 16
+    let rng = std.rand.seeded(6601)
+    let x_t = Tensor.uniform([batch, dim], -0.4, 0.4, mut rng)?
+    let w1s: Vec<Tensor> = []
+    let w2s: Vec<Tensor> = []
+    for _ in 0..n_blocks {
+        w1s.push(Tensor.uniform([dim, hidden], -0.2, 0.2, mut rng)?)
+        w2s.push(Tensor.uniform([hidden, dim], -0.2, 0.2, mut rng)?)
+    }
+
+    // 1. AmpTrainer.new with checkpoint_segment vs plain.
+    let gp = Graph.new()
+    let gc = Graph.new()
+    let hp = gp.data(x_t.clone())
+    let hc = gc.data(x_t.clone())
+    for i in 0..n_blocks {
+        let pw1 = gp.parameter(w1s[i].clone())
+        let pw2 = gp.parameter(w2s[i].clone())
+        hp = cw_adv_block(mut gp, hp, pw1, pw2)?
+
+        let cw1 = gc.parameter(w1s[i].clone())
+        let cw2 = gc.parameter(w2s[i].clone())
+        hc = gc.checkpoint_segment([hc]) { mut g, ins =>
+            cw_adv_block(mut g, ins[0], cw1, cw2)?
+        }?
+    }
+    let lp = gp.mean(gp.square(hp)?)?
+    let lc = gc.mean(gc.square(hc)?)?
+    let scaler = GradScaler.new(256.0, 2.0, 0.5, 4)?
+    let amp_p = AmpTrainer.new(mut gp, lp, .Adam { lr: 0.01 }, TrainConfig {}, scaler)?
+    let amp_c = AmpTrainer.new(mut gc, lc, .Adam { lr: 0.01 }, TrainConfig {}, scaler)?
+    assert gc.memory_stats([])?.peak_bytes < gp.memory_stats([])?.peak_bytes
+    for _ in 0..2 {
+        let op = amp_p.step(mut gp)?
+        let oc = amp_c.step(mut gc)?
+        assert op.stepped && oc.stepped
+        assert (op.loss - oc.loss).abs() < 1.0e-5
+    }
+
+    // 2. Lbfgs.new with checkpoint_segment vs plain.
+    let glp = Graph.new()
+    let glc = Graph.new()
+    let hlp = glp.data(x_t.clone())
+    let hlc = glc.data(x_t)
+    let lp_params: Vec<Node> = []
+    let lc_params: Vec<Node> = []
+    for i in 0..n_blocks {
+        let pw1 = glp.parameter(w1s[i].clone())
+        let pw2 = glp.parameter(w2s[i].clone())
+        lp_params.push(pw1)
+        lp_params.push(pw2)
+        hlp = cw_adv_block(mut glp, hlp, pw1, pw2)?
+
+        let cw1 = glc.parameter(w1s[i].clone())
+        let cw2 = glc.parameter(w2s[i].clone())
+        lc_params.push(cw1)
+        lc_params.push(cw2)
+        hlc = glc.checkpoint_segment([hlc]) { mut g, ins =>
+            cw_adv_block(mut g, ins[0], cw1, cw2)?
+        }?
+    }
+    let llp = glp.mean(glp.square(hlp)?)?
+    let llc = glc.mean(glc.square(hlc)?)?
+    let opt_p = Lbfgs.new(mut glp, llp, LbfgsConfig { history_size: 4 })?
+    let opt_c = Lbfgs.new(mut glc, llc, LbfgsConfig { history_size: 4 })?
+    let p_outs: Vec<Node> = [llp]
+    for gn in opt_p.grad_nodes { p_outs.push(gn) }
+    let c_outs: Vec<Node> = [llc]
+    for gn in opt_c.grad_nodes { c_outs.push(gn) }
+    assert glc.memory_stats(c_outs)?.peak_bytes < glp.memory_stats(p_outs)?.peak_bytes
+    for _ in 0..2 {
+        assert (opt_p.step(mut glp)? - opt_c.step(mut glc)?).abs() < 1.0e-5
+    }
+}
+
+test "state serialization round-trips GradScaler, ReduceOnPlateau, Ema, Lbfgs, and AmpTrainer" {
+    // 1. GradScaler round-trip mid-streak + corruption check.
+    let sc1 = GradScaler.new(512.0, 2.0, 0.5, 3)?
+    sc1.update(false)
+    sc1.update(false)
+    let sc_bytes = sc1.to_bytes()
+    let sc2 = GradScaler.from_bytes(sc_bytes)?
+    assert sc2 == sc1
+    // One more finite step should trigger growth on both!
+    sc1.update(false)
+    sc2.update(false)
+    assert sc1.current_scale() == 1024.0 && sc2.current_scale() == 1024.0
+    let sc_bad = sc_bytes.clone()
+    sc_bad[0] = sc_bad[0] ^ 1u8
+    assert (try GradScaler.from_bytes(sc_bad)) is .Err(.BadCheckpoint)
+
+    // 2. ReduceOnPlateau round-trip mid-patience + corruption check.
+    let rp1 = ReduceOnPlateau.new(0.1, 0.5, 2, 0.001, 0.01)?
+    let _ = rp1.step(1.0)
+    let _ = rp1.step(1.0)
+    let _ = rp1.step(1.0)
+    let rp_bytes = rp1.to_bytes()
+    let rp2 = ReduceOnPlateau.from_bytes(rp_bytes)?
+    assert rp1.step(1.0) == rp2.step(1.0)
+    assert rp2.current_lr() == 0.05
+    let rp_bad = rp_bytes.clone()
+    rp_bad[rp_bad.len() - 1] = rp_bad[rp_bad.len() - 1] ^ 1u8
+    assert (try ReduceOnPlateau.from_bytes(rp_bad)) is .Err(.BadCheckpoint)
+
+    // 3. Ema save_state/load_state (unapplied & applied) + state_dict/load_state_dict.
+    let ge = Graph.new()
+    let ew = ge.named_parameter("w", Tensor.new([2], [1.0, 2.0])?)?
+    let eb = ge.named_parameter("b", Tensor.scalar(4.0))?
+    let ema1 = Ema.new(ge, 0.5)?
+    ge.assign(ew, Tensor.new([2], [5.0, 6.0])?)?
+    ge.assign(eb, Tensor.scalar(8.0))?
+    ema1.update(ge)?
+    ema1.apply_to(mut ge)?
+    let ema_bytes = ema1.save_state()?
+    let ema_sd = ema1.state_dict(ge)?
+    assert ema_sd.tensor("w")?.data().eq([3.0, 4.0])
+
+    let ema2 = Ema.new(ge, 0.9)?
+    ema2.load_state(ema_bytes)?
+    assert ema2.decay() == 0.5 && ema2.updates() == 1 && ema2.is_applied()
+    assert ema2.shadow_values()[0].data().eq([3.0, 4.0])
+    ema2.restore(mut ge)?
+    assert ge.read(ew)?.data().eq([5.0, 6.0])
+    assert ge.read(eb)?.item()? == 8.0
+    let ema3 = Ema.new(ge, 0.5)?
+    ema3.load_state_dict(ge, ema_sd)?
+    assert ema3.shadow_values()[0].data().eq([3.0, 4.0])
+
+    // 4. Lbfgs save_state/load_state mid-optimization.
+    let gl1 = Graph.new()
+    let xy1 = gl1.parameter(Tensor.new([2], [-1.2, 1.0])?)
+    let lx1 = gl1.narrow(xy1, 0, 0, 1)?
+    let ly1 = gl1.narrow(xy1, 0, 1, 1)?
+    let loss1 = gl1.sum(gl1.add(
+        gl1.square(gl1.sub(gl1.scalar(1.0), lx1)?)?,
+        gl1.mul(gl1.scalar(100.0), gl1.square(gl1.sub(ly1, gl1.square(lx1)?)?)?)?,
+    )?)?
+    let lbfgs1 = Lbfgs.new(mut gl1, loss1, LbfgsConfig { history_size: 6 })?
+    for _ in 0..4 { let _ = lbfgs1.step(mut gl1)? }
+    assert lbfgs1.history_len() > 0
+    let lb_w = gl1.weights()?
+    let lb_s = lbfgs1.save_state()?
+
+    let gl2 = Graph.new()
+    let xy2 = gl2.parameter(Tensor.zeros([2])?)
+    let lx2 = gl2.narrow(xy2, 0, 0, 1)?
+    let ly2 = gl2.narrow(xy2, 0, 1, 1)?
+    let loss2 = gl2.sum(gl2.add(
+        gl2.square(gl2.sub(gl2.scalar(1.0), lx2)?)?,
+        gl2.mul(gl2.scalar(100.0), gl2.square(gl2.sub(ly2, gl2.square(lx2)?)?)?)?,
+    )?)?
+    let lbfgs2 = Lbfgs.new(mut gl2, loss2, LbfgsConfig { history_size: 6 })?
+    gl2.restore(lb_w)?
+    lbfgs2.load_state(lb_s)?
+    assert lbfgs2.steps() == lbfgs1.steps() && lbfgs2.history_len() == lbfgs1.history_len()
+    for _ in 0..3 {
+        assert lbfgs1.step(mut gl1)? == lbfgs2.step(mut gl2)?
+    }
+
+    // 5. AmpTrainer save_state/load_state alongside Graph.checkpoint().
+    let ga1 = Graph.new()
+    let xa1 = ga1.parameter(Tensor.scalar(4.0))
+    let amp1 = AmpTrainer.new(
+        mut ga1,
+        ga1.square(xa1)?,
+        .Adam { lr: 0.1 },
+        TrainConfig {},
+        GradScaler.new(1024.0, 2.0, 0.5, 2)?,
+    )?
+    let _ = amp1.step(mut ga1)?
+    let amp_ckpt = ga1.checkpoint()?
+    let amp_bytes = amp1.save_state()
+
+    let ga2 = Graph.new()
+    let xa2 = ga2.parameter(Tensor.scalar(0.0))
+    let amp2 = AmpTrainer.new(
+        mut ga2,
+        ga2.square(xa2)?,
+        .Adam { lr: 0.1 },
+        TrainConfig {},
+        GradScaler.new(64.0, 2.0, 0.5, 5)?,
+    )?
+    ga2.restore(amp_ckpt)?
+    amp2.load_state(mut ga2, amp_bytes)?
+    assert amp2.current_scale() == amp1.current_scale()
+    assert amp2.applied_steps() == amp1.applied_steps()
+    let o1 = amp1.step(mut ga1)?
+    let o2 = amp2.step(mut ga2)?
+    assert o1 == o2
+}

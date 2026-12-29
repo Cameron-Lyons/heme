@@ -287,3 +287,161 @@ test "Graph.scan computes exact forward, VJP, and JVP along arbitrary axes" {
     assert g2.read(ys2)?.data()[0..6].eq([1.0, 2.0, 4.0, 6.0, 9.0, 12.0])
     assert g2.read(fc2)?.data()[0..2].eq([9.0, 12.0])
 }
+
+priv fn cw_dyn_mlp_loss(mut g: Graph, ins: [Node]) -> Result<Node, Error> {
+    try {
+        let rng = std.rand.seeded(707)
+        let l1 = Linear.named_new(mut g, "l1", 4, 6, mut rng)?
+        let l2 = Linear.named_new(mut g, "l2", 6, 2, mut rng)?
+        let h = g.tanh(l1.forward(mut g, ins[0])?)?
+        let pred = l2.forward(mut g, h)?
+        g.mse(pred, ins[1])?
+    }
+}
+
+test "DynamicTrainer syncs parameters and optimizer state across variable shapes and LRU evictions" {
+    assert (try DynamicTrainer.new(0, .Adam { lr: 0.05 }, TrainConfig {})) is .Err(.InvalidHyperparameter)
+
+    let rng = std.rand.seeded(7101)
+    let opt = Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+    let cfg = TrainConfig { clip: .Norm { max_norm: 2.0 } }
+    let trainer = DynamicTrainer.new_with_fn(2, opt, cfg, cw_dyn_mlp_loss)?
+
+    // Variable batch sizes [2, 3, 2, 1, 4, 2] force hits, misses, AND LRU evictions (max_entries=2)!
+    let batch_sizes: [u64; 6] = [2, 3, 2, 1, 4, 2]
+    let lrs: [f32; 6] = [0.05, 0.04, 0.03, 0.02, 0.01, 0.01]
+    let xs: Vec<Tensor> = []
+    let ys: Vec<Tensor> = []
+    for b in batch_sizes {
+        xs.push(Tensor.uniform([b, 4], -1.0, 1.0, mut rng)?)
+        ys.push(Tensor.uniform([b, 2], -0.5, 0.5, mut rng)?)
+    }
+
+    // Reference loop transferring full Graph.checkpoint() across fresh per-step graphs.
+    let ref_ckpt: Option<Vec<u8>> = .None
+    let ref_sd = StateDict.new()
+    for step in 0..batch_sizes.len() {
+        trainer.set_lr(lrs[step])?
+        assert trainer.lr() == lrs[step]
+        let dt_loss = trainer.train_step([xs[step].clone(), ys[step].clone()])?
+
+        let gr = Graph.new()
+        let gx = gr.input(xs[step].clone())
+        let gy = gr.input(ys[step].clone())
+        let rloss = match cw_dyn_mlp_loss(mut gr, [gx, gy]) {
+            .Ok(n) => n
+            .Err(e) => fail e
+        }
+        gr.minimize_with(rloss, opt, cfg)?
+        if ref_ckpt is .Some(bytes) { gr.restore(bytes)? }
+        gr.set_lr(lrs[step])?
+        let ref_loss = gr.train_step()?
+        assert (dt_loss - ref_loss).abs() < 1.0e-5
+        ref_ckpt = .Some(gr.checkpoint()?)
+        ref_sd = gr.state_dict()
+    }
+
+    assert trainer.steps() == 6
+    assert trainer.cache_hits() >= 1 && trainer.cache_misses() >= 3
+    let dt_sd = trainer.state_dict()
+    for name in ref_sd.names() {
+        let a = dt_sd.tensor(name)?.data()
+        let b = ref_sd.tensor(name)?.data()
+        assert a.len() == b.len()
+        for i in 0..a.len() { assert (a[i] - b[i]).abs() < 1.0e-5 }
+    }
+
+    // eval_loss_with does NOT mutate parameters; clear() preserves state; predict_with works on unseen shape!
+    let eval_before = trainer.eval_loss_with([xs[0].clone(), ys[0].clone()]) { mut g, ins =>
+        cw_dyn_mlp_loss(mut g, ins)
+    }?
+    trainer.clear()
+    assert trainer.cached_shapes().is_empty()
+    let eval_after = trainer.eval_loss_with([xs[0].clone(), ys[0].clone()]) { mut g, ins =>
+        cw_dyn_mlp_loss(mut g, ins)
+    }?
+    assert (eval_before - eval_after).abs() < 1.0e-6
+
+    let unseen = Tensor.uniform([5, 4], -0.5, 0.5, mut rng)?
+    let preds = trainer.predict_with([unseen]) { mut g, ins =>
+        try {
+            let r = std.rand.seeded(707)
+            let l1 = Linear.named_new(mut g, "l1", 4, 6, mut r)?
+            let l2 = Linear.named_new(mut g, "l2", 6, 2, mut r)?
+            let h = g.tanh(l1.forward(mut g, ins[0])?)?
+            [l2.forward(mut g, h)?]
+        }
+    }?
+    assert preds.len() == 1 && preds[0].shape().eq([5, 2])
+}
+
+test "DynamicTrainer trains variable-length RNN sequences and syncs BatchNorm buffers across shapes" {
+    let rng = std.rand.seeded(7102)
+
+    // 1. Variable sequence-length RNN training.
+    let rnn_tr = DynamicTrainer.new(3, .Adam { lr: 0.05 }, TrainConfig {})?
+    let seq_lens: [u64; 4] = [3, 5, 4, 3]
+    let first_loss: f32 = 0.0
+    let last_loss: f32 = 0.0
+    for step in 0..20 {
+        let tlen = seq_lens[step % 4]
+        let x = Tensor.full([2, tlen, 2], 0.5)?
+        let target = Tensor.full([2, 2], 1.0)?
+        let loss = rnn_tr.train_step_with([move x, move target]) { mut g, ins =>
+            try {
+                let r = std.rand.seeded(11)
+                let rnn = RNN.named_new(mut g, "rnn", 2, 3, 1, RnnOptions {}, mut r)?
+                let head = Linear.named_new(mut g, "head", 3, 2, mut r)?
+                let (_, fh) = rnn.forward(mut g, ins[0], .None)?
+                let h = g.squeeze(fh, 0)?
+                let pred = head.forward(mut g, h)?
+                g.mse(pred, ins[1])?
+            }
+        }?
+        if step == 0 { first_loss = loss }
+        last_loss = loss
+    }
+    assert rnn_tr.cache_misses() == 3 && rnn_tr.cache_hits() == 17
+    assert last_loss < first_loss * 0.5
+
+    // 2. BatchNorm1d running stats stay synced across variable batch sizes [4, 3] and [2, 3].
+    let bn_tr = DynamicTrainer.new(2, .Sgd { lr: 0.01 }, TrainConfig {})?
+    let x4 = Tensor.new([4, 3], [
+        2.0, 10.0, -4.0,
+        4.0, 12.0, -2.0,
+        6.0, 14.0, 0.0,
+        8.0, 16.0, 2.0,
+    ])?
+    let y4 = Tensor.zeros([4, 2])?
+    let x2 = Tensor.new([2, 3], [4.0, 12.0, -2.0, 6.0, 14.0, 0.0])?
+    let y2 = Tensor.zeros([2, 2])?
+
+    for _ in 0..4 {
+        let _ = bn_tr.train_step_with([x4.clone(), y4.clone()]) { mut g, ins =>
+            try {
+                let r = std.rand.seeded(22)
+                let bn = BatchNorm1d.named_new(mut g, "bn", 3, 0.5, 1.0e-5)?
+                let fc = Linear.named_new(mut g, "fc", 3, 2, mut r)?
+                let b_out = bn.forward(mut g, ins[0])?
+                let pred = fc.forward(mut g, b_out)?
+                g.mse(pred, ins[1])?
+            }
+        }?
+        let _ = bn_tr.train_step_with([x2.clone(), y2.clone()]) { mut g, ins =>
+            try {
+                let r = std.rand.seeded(22)
+                let bn = BatchNorm1d.named_new(mut g, "bn", 3, 0.5, 1.0e-5)?
+                let fc = Linear.named_new(mut g, "fc", 3, 2, mut r)?
+                let b_out = bn.forward(mut g, ins[0])?
+                let pred = fc.forward(mut g, b_out)?
+                g.mse(pred, ins[1])?
+            }
+        }?
+    }
+    let sd = bn_tr.state_dict()
+    assert sd.contains("bn.running_mean") && sd.contains("bn.running_var")
+    assert (sd.tensor("bn.running_mean")?.data()[0] - 5.0).abs() < 0.2
+    assert (sd.tensor("bn.running_mean")?.data()[1] - 13.0).abs() < 0.2
+    assert (sd.tensor("bn.running_mean")?.data()[2] - -1.0).abs() < 0.2
+    let _ = rng
+}
