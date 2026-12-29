@@ -988,13 +988,14 @@ struct Cuda {
         bool has_typed = false;
         HE_TRY(ensure_scratch_for(slots, count, has_typed));
 
-        const bool allow_fusion = !pool_active && !has_typed;
-        const bool eff_elide = allow_fusion && elide_dead;
+        const bool allow_full_fusion = !pool_active && !has_typed;
+        const bool allow_flash_fusion = !pool_active;
+        const bool eff_elide = allow_flash_fusion && elide_dead;
 
         ScheduleState state(slots, count, training, eff_elide, updates, changes, objective,
-                            blas, &lt, reduce_scratch, invalid);
+                            blas, &lt, reduce_scratch, invalid, allow_full_fusion);
 
-        if (training && allow_fusion && math_mode == HE_MATH_PEDANTIC_F32) {
+        if (training && allow_full_fusion && math_mode == HE_MATH_PEDANTIC_F32) {
             Mlp2TrainParams mp{};
             if (try_match_mlp2_train(state, changes, mp)) {
                 const uint64_t row_smem = uint64_t(mp.In + 1) + (mp.Hid + 1) + (mp.Out + 1);
@@ -1043,7 +1044,11 @@ struct Cuda {
                 ++i;
                 continue;
             }
-            if (allow_fusion && try_fuse_next(state, i)) continue;
+            if (allow_full_fusion) {
+                if (try_fuse_next(state, i)) continue;
+            } else if (allow_flash_fusion) {
+                if (try_fuse_flash_attn_fwd(state, i)) continue;
+            }
 
             FusedTask task;
             const bool has_a = ScheduleState::has_a(s);

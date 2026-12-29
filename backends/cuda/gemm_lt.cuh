@@ -105,11 +105,15 @@ class CublasLtEngine {
         cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_b, sizeof(op_b));
         cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_a, sizeof(op_a));
 
-        if (is_fp8_dtype(key.in_a_dtype) || is_fp8_dtype(key.in_b_dtype)) {
-            if (fp8_unit_scale) {
+        if (fp8_unit_scale) {
+            if (is_fp8_dtype(key.in_a_dtype) || is_fp8_dtype(key.in_b_dtype)) {
                 cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                                                &fp8_unit_scale, sizeof(fp8_unit_scale));
                 cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                               &fp8_unit_scale, sizeof(fp8_unit_scale));
+            }
+            if (is_fp8_dtype(key.out_dtype)) {
+                cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER,
                                                &fp8_unit_scale, sizeof(fp8_unit_scale));
             }
         }
@@ -466,8 +470,11 @@ public:
 
         void *lt_out = out;
         uint32_t lt_out_dt = out_dtype;
-        if (out_dtype != HE_DTYPE_F32 &&
-            !(out_dtype == HE_DTYPE_F16 || (out_dtype == HE_DTYPE_BF16 && supports_bf16()))) {
+        const bool direct_step2_out_ok =
+            (out_dtype == HE_DTYPE_F32) ||
+            (target_in_dt != HE_DTYPE_F32 &&
+             (out_dtype == HE_DTYPE_F16 || (out_dtype == HE_DTYPE_BF16 && supports_bf16())));
+        if (!direct_step2_out_ok) {
             HE_TRY(ensure_stream_scratch(stream, stream_idx, 0, 0, out_elems));
             lt_out = out_f32_scratch[stream_idx];
             lt_out_dt = HE_DTYPE_F32;
@@ -476,6 +483,14 @@ public:
         const Key key{m, n, k, batches, trans_a, trans_b, epi, eff_mode,
                       target_in_dt, target_in_dt, lt_out_dt};
         int rc = execute_lt_direct(stream, stream_idx, key, pa, pb, bias, lt_out);
+        if (rc != HE_OK && lt_out_dt != HE_DTYPE_F32) {
+            HE_TRY(ensure_stream_scratch(stream, stream_idx, 0, 0, out_elems));
+            lt_out = out_f32_scratch[stream_idx];
+            lt_out_dt = HE_DTYPE_F32;
+            const Key f32_key{m, n, k, batches, trans_a, trans_b, epi, eff_mode,
+                              target_in_dt, target_in_dt, HE_DTYPE_F32};
+            rc = execute_lt_direct(stream, stream_idx, f32_key, pa, pb, bias, lt_out);
+        }
         if (rc != HE_OK && is_fp8_dtype(target_in_dt)) {
             // Clean fallback from FP8 cuBLASLt (e.g. non-multiple-of-16 dims) to FP16 Tensor Cores.
             HE_TRY(ensure_stream_scratch(stream, stream_idx, a_elems, b_elems));
@@ -485,6 +500,15 @@ public:
                              HE_DTYPE_F16, HE_DTYPE_F16, lt_out_dt};
             rc = execute_lt_direct(stream, stream_idx, fb_key,
                                    cast_a[stream_idx], cast_b[stream_idx], bias, lt_out);
+            if (rc != HE_OK && lt_out_dt != HE_DTYPE_F32) {
+                HE_TRY(ensure_stream_scratch(stream, stream_idx, 0, 0, out_elems));
+                lt_out = out_f32_scratch[stream_idx];
+                lt_out_dt = HE_DTYPE_F32;
+                const Key fb_f32{m, n, k, batches, trans_a, trans_b, epi, HE_MATH_FP16,
+                                 HE_DTYPE_F16, HE_DTYPE_F16, HE_DTYPE_F32};
+                rc = execute_lt_direct(stream, stream_idx, fb_f32,
+                                       cast_a[stream_idx], cast_b[stream_idx], bias, lt_out);
+            }
         }
         if (rc != HE_OK) return rc;
         if (lt_out != out) {

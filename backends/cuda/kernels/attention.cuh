@@ -297,7 +297,7 @@ __global__ void flash_attn_fwd_kernel(
                 for (uint32_t r = 0; r < R; ++r) {
                     const uint32_t qr = q_base + ty * R + r;
                     if (qr < Tq) {
-                        const float inv_l = 1.0f / l_i[r];
+                        const float inv_l = (l_i[r] == 0.0f) ? 0.0f : (1.0f / l_i[r]);
                         float *po = O + q_head_base + uint64_t(qr) * q_row_stride;
 #ifdef __CUDACC__
 #pragma unroll
@@ -1201,10 +1201,11 @@ __global__ void flash_attn_wmma_fwd_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     const uint16_t * __restrict__ Q, const uint16_t * __restrict__ K,
     const uint16_t * __restrict__ V,
-    const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
+    const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
     uint16_t * __restrict__ O, float * __restrict__ LSE = nullptr,
     int32_t window_size = 0, bool causal = false,
-    float dropout_p = 0.0f, uint64_t dropout_seed = 0) {
+    float dropout_p = 0.0f, uint64_t dropout_seed = 0,
+    uint32_t mask_dtype = HE_DTYPE_F32) {
     static constexpr uint32_t Warps = 2;
     static constexpr uint32_t Br = 16 * Warps;
     static constexpr uint32_t Bc = 16;
@@ -1307,9 +1308,17 @@ __global__ void flash_attn_wmma_fwd_kernel(
                                 if (!causal && q_pos + ws <= k_col) allowed = false;
                             }
                             if (allowed) {
-                                const float mv = mask
-                                    ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col]
-                                    : 0.0f;
+                                float mv = 0.0f;
+                                if (mask) {
+                                    const uint64_t mi = uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col;
+                                    if (mask_dtype == HE_DTYPE_F32) {
+                                        mv = static_cast<const float *>(mask)[mi];
+                                    } else if (mask_dtype == HE_DTYPE_BF16) {
+                                        mv = bf16_to_f32(static_cast<const uint16_t *>(mask)[mi]);
+                                    } else {
+                                        mv = f16_to_f32(static_cast<const uint16_t *>(mask)[mi]);
+                                    }
+                                }
                                 sv = (mv != -CUDART_INF_F) ? (sS[ty][r][tx] * scale + mv)
                                                            : -CUDART_INF_F;
                             }

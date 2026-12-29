@@ -246,10 +246,11 @@ inline void launch_flash_attn_wmma_fwd(
     cudaStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t Dh, bool is_bf16, bool interleaved,
     const uint16_t *Q, const uint16_t *K, const uint16_t *V,
-    const float *scale_ptr, const float *mask, uint32_t mask_rows,
+    const float *scale_ptr, const void *mask, uint32_t mask_rows,
     uint16_t *O, float *LSE = nullptr,
     int32_t window_size = 0, bool causal = false,
-    float dropout_p = 0.0f, uint64_t dropout_seed = 0) {
+    float dropout_p = 0.0f, uint64_t dropout_seed = 0,
+    uint32_t mask_dtype = HE_DTYPE_F32) {
     const dim3 block(32, 2);
     const dim3 grid(grid_size((Tq + 31u) / 32u), grid_size(Hq), grid_size(B));
     dispatch_flash_cfg(Dh, interleaved, [&](auto dh_tag, auto il_tag) {
@@ -258,11 +259,11 @@ inline void launch_flash_attn_wmma_fwd(
         if (is_bf16) {
             flash_attn_wmma_fwd_kernel<D, true, IL><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE,
-                window_size, causal, dropout_p, dropout_seed);
+                window_size, causal, dropout_p, dropout_seed, mask_dtype);
         } else {
             flash_attn_wmma_fwd_kernel<D, false, IL><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE,
-                window_size, causal, dropout_p, dropout_seed);
+                window_size, causal, dropout_p, dropout_seed, mask_dtype);
         }
     });
 }

@@ -1598,6 +1598,42 @@ void exercise_flash_attn_v4() {
     check_wmma(std::integral_constant<unsigned, 128>{}, std::false_type{}, std::true_type{}, 10, 12, 0);
     check_wmma(std::integral_constant<unsigned, 256>{}, std::true_type{}, std::false_type{}, 6, 6, 4);
 
+    // 3b. Fully-masked row guard (l_i == 0 -> finite 0.0 output, -INF LSE) + native F16 mask on WMMA.
+    {
+        constexpr uint32_t B = 1, Hq = 1, Hkv = 1, Tq = 4, Tk = 4, Dh = 32;
+        std::vector<float> Qf(Tq * Dh, 0.25f), Kf(Tk * Dh, 0.5f), Vf(Tk * Dh, 1.5f);
+        std::vector<float> mask_f32(Tq * Tk, 0.0f);
+        std::vector<uint16_t> Q16(Tq * Dh), K16(Tk * Dh), V16(Tk * Dh), mask_f16(Tq * Tk), O16(Tq * Dh, 1);
+        for (size_t i = 0; i < Qf.size(); ++i) {
+            Q16[i] = heme::f32_to_f16_rne(Qf[i]);
+            K16[i] = heme::f32_to_f16_rne(Kf[i]);
+            V16[i] = heme::f32_to_f16_rne(Vf[i]);
+        }
+        // Row 0 fully masked with -INF; rows 1..3 partially masked.
+        for (uint32_t c = 0; c < Tk; ++c) mask_f32[c] = -INFINITY;
+        for (size_t i = 0; i < mask_f32.size(); ++i) mask_f16[i] = heme::f32_to_f16_rne(mask_f32[i]);
+        std::vector<float> Of(Tq * Dh, 99.0f), LSEf(Tq, 0.0f), LSE16(Tq, 0.0f);
+        const float fsc = 1.0f / std::sqrt(float(Dh));
+        launch({1, 1, 1}, {32, 4, 1}, [&] {
+            heme::flash_attn_fwd_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Qf.data(), Kf.data(), Vf.data(),
+                &fsc, mask_f32.data(), Tq, Of.data(), LSEf.data());
+        });
+        launch({1, 1, 1}, {32, 2, 1}, [&] {
+            heme::flash_attn_wmma_fwd_kernel<Dh, false, false>(
+                B, Hq, Hkv, Tq, Tk, Q16.data(), K16.data(), V16.data(),
+                &fsc, mask_f16.data(), Tq, O16.data(), LSE16.data(),
+                0, false, 0.0f, 0, HE_DTYPE_F16);
+        });
+        for (uint32_t d = 0; d < Dh; ++d) {
+            assert(std::isfinite(Of[d]) && Of[d] == 0.0f);
+            assert(heme::f16_to_f32(O16[d]) == 0.0f);
+        }
+        assert(std::isinf(LSEf[0]) && LSEf[0] < 0.0f);
+        assert(std::isinf(LSE16[0]) && LSE16[0] < 0.0f);
+        for (uint32_t i = Dh; i < Tq * Dh; ++i) close(heme::f16_to_f32(O16[i]), Of[i], 5e-3f);
+    }
+
     // 4. Packed Variable-Length FlashAttention (`cu_seqlens`, Dh = 64 & 256, GQA, causal, sliding window).
     {
         constexpr uint32_t Dh = 64, Hq = 4, Hkv = 2, num_seqs = 3;

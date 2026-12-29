@@ -21,8 +21,8 @@ void close(float a, float b, float tol = 1e-4f) {
     assert(std::fabs(a - b) <= tol + tol * std::fabs(b));
 }
 
-const HemeApi *load_ref_api(void *&lib_out) {
-    lib_out = dlopen("./build/libheme_reference.so", RTLD_NOW | RTLD_LOCAL);
+const HemeApi *load_ref_api(const char *path, void *&lib_out) {
+    lib_out = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     assert(lib_out != nullptr);
     auto entry = reinterpret_cast<HemeEntry>(dlsym(lib_out, "heme_backend_v1"));
     assert(entry != nullptr);
@@ -667,15 +667,83 @@ void test_collectives_local_and_multirank(const HemeApi *api) {
     }
 }
 
+void test_dtype_validation_rejections(const HemeApi *api) {
+    // Reject quantized & integer dtypes on HE_MATMUL, and quantized dtypes on general v3 ops.
+    void *ctx = nullptr;
+    assert(api->open(0, 12, &ctx) == HE_OK);
+    auto make_leaf = [](uint64_t n, uint32_t dt) {
+        HemeSpec s{};
+        s.op = HE_LEAF;
+        s.count = n;
+        s.dtype = dt;
+        return s;
+    };
+    const std::vector<float> a_f32(32, 1.0f);
+    const std::vector<int32_t> a_i32(32, 1);
+    const std::vector<uint8_t> q4_bytes(18, 0);
+
+    HemeSpec s_f32 = make_leaf(32, HE_DTYPE_F32);
+    HemeSpec s_i32 = make_leaf(32, HE_DTYPE_I32);
+    HemeSpec s_q4 = make_leaf(32, HE_DTYPE_Q4_0);
+    assert(api->append(ctx, &s_f32, a_f32.data(), 32) == HE_OK);                    // slot 0: F32
+    assert(api->append_typed(ctx, &s_i32,
+                             reinterpret_cast<const uint8_t *>(a_i32.data()),
+                             a_i32.size() * sizeof(int32_t)) == HE_OK);             // slot 1: I32
+    assert(api->append_typed(ctx, &s_q4, q4_bytes.data(), q4_bytes.size()) == HE_OK); // slot 2: Q4_0
+
+    // HE_MATMUL with Q4_0 weight or I32 input or Q4_0 output must fail HE_INVALID.
+    HemeSpec mm_q{};
+    mm_q.op = HE_MATMUL; mm_q.count = 1; mm_q.rows = 1; mm_q.cols = 1; mm_q.inner = 32;
+    mm_q.a = 0; mm_q.b = 2; mm_q.dtype = HE_DTYPE_F32;
+    assert(api->append(ctx, &mm_q, nullptr, 0) == HE_INVALID);
+
+    HemeSpec mm_i = mm_q;
+    mm_i.a = 1; mm_i.b = 0;
+    assert(api->append(ctx, &mm_i, nullptr, 0) == HE_INVALID);
+
+    HemeSpec mm_qout{};
+    mm_qout.op = HE_MATMUL; mm_qout.count = 32; mm_qout.rows = 1; mm_qout.cols = 32; mm_qout.inner = 1;
+    mm_qout.a = 0; mm_qout.b = 0; mm_qout.dtype = HE_DTYPE_Q4_0;
+    assert(api->append(ctx, &mm_qout, nullptr, 0) == HE_INVALID);
+
+    // General unary/binary/reduce ops must reject quantized input or output slots.
+    HemeSpec relu_q{};
+    relu_q.op = HE_RELU; relu_q.count = 32; relu_q.a = 2; relu_q.dtype = HE_DTYPE_F32;
+    assert(api->append(ctx, &relu_q, nullptr, 0) == HE_INVALID);
+
+    HemeSpec relu_qout{};
+    relu_qout.op = HE_RELU; relu_qout.count = 32; relu_qout.a = 0; relu_qout.dtype = HE_DTYPE_Q4_0;
+    assert(api->append(ctx, &relu_qout, nullptr, 0) == HE_INVALID);
+
+    HemeSpec add_q{};
+    add_q.op = HE_ADD; add_q.count = 32; add_q.a = 0; add_q.b = 2; add_q.dtype = HE_DTYPE_F32;
+    assert(api->append(ctx, &add_q, nullptr, 0) == HE_INVALID);
+
+    HemeSpec sum_q{};
+    sum_q.op = HE_SUM; sum_q.count = 1; sum_q.cols = 32; sum_q.inner = 1; sum_q.a = 2;
+    sum_q.dtype = HE_DTYPE_F32;
+    assert(api->append(ctx, &sum_q, nullptr, 0) == HE_INVALID);
+
+    // Single-rank collective with invalid slot_id must also fail HE_INVALID.
+    void *one_ctx[1] = {ctx};
+    uint64_t bad_slot = 999;
+    assert(api->collective_allreduce(nullptr, one_ctx, 1, &bad_slot, 1, HE_REDUCE_OP_SUM) == HE_INVALID);
+    assert(api->collective_broadcast(nullptr, one_ctx, 1, bad_slot, 0) == HE_INVALID);
+
+    api->close(ctx);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    const char *path = (argc > 1 && argv[1]) ? argv[1] : "./build/libheme_reference.so";
     void *lib = nullptr;
-    const HemeApi *api = load_ref_api(lib);
+    const HemeApi *api = load_ref_api(path, lib);
     test_native_storage_and_cast(api);
     test_qmatmul(api);
     test_conv3d_moe_paged_attn_custom(api);
     test_collectives_local_and_multirank(api);
+    test_dtype_validation_rejections(api);
     dlclose(lib);
     std::puts("Passed ABI v4 reference backend parity, typed storage, custom op, and collective tests.");
     return 0;

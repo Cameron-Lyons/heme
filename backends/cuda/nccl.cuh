@@ -133,6 +133,7 @@ inline int nccl_comm_destroy(void *comm) {
     auto *rc = static_cast<NcclRankComm *>(comm);
     if (!rc) return HE_OK;
     int status_out = HE_OK;
+    if (rc->device >= 0) (void)cudaSetDevice(rc->device);
     if (rc->comm && ncclCommDestroy(rc->comm) != ncclSuccess) status_out = HE_DEVICE;
     delete rc;
     return status_out;
@@ -189,16 +190,20 @@ inline int nccl_collective_allreduce(void *comm, CudaRuntime **runtimes, void *c
     ncclRedOp_t redop = ncclSum;
     if (!nccl_redop_for(reduce_op, redop)) return HE_INVALID;
 
+    std::vector<ncclDataType_t> nccl_dts(slot_count);
+    for (size_t s = 0; s < slot_count; ++s) {
+        if (!nccl_dtype_for(dtypes[s], nccl_dts[s])) return HE_UNSUPPORTED;
+    }
+
     if (comm != nullptr) {
         auto *rc = static_cast<NcclRankComm *>(comm);
         CudaRuntime *rt = runtimes[0];
+        if (rc->device != rt->device) return HE_INVALID;
         if (rt->begin_comm() != HE_OK) return HE_DEVICE;
         if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
         for (size_t s = 0; s < slot_count; ++s) {
-            ncclDataType_t dt = ncclFloat32;
-            if (!nccl_dtype_for(dtypes[s], dt) ||
-                ncclAllReduce(buffers[s], buffers[s], static_cast<size_t>(counts[s]),
-                              dt, redop, rc->comm, rt->comm_stream) != ncclSuccess) {
+            if (ncclAllReduce(buffers[s], buffers[s], static_cast<size_t>(counts[s]),
+                              nccl_dts[s], redop, rc->comm, rt->comm_stream) != ncclSuccess) {
                 ncclGroupEnd();
                 return HE_DEVICE;
             }
@@ -217,15 +222,10 @@ inline int nccl_collective_allreduce(void *comm, CudaRuntime **runtimes, void *c
     }
     if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
     for (size_t s = 0; s < slot_count; ++s) {
-        ncclDataType_t dt = ncclFloat32;
-        if (!nccl_dtype_for(dtypes[s], dt)) {
-            ncclGroupEnd();
-            return HE_UNSUPPORTED;
-        }
         for (size_t r = 0; r < world_size; ++r) {
             if (cudaSetDevice(runtimes[r]->device) != cudaSuccess ||
                 ncclAllReduce(buffers[r * slot_count + s], buffers[r * slot_count + s],
-                              static_cast<size_t>(counts[s]), dt, redop,
+                              static_cast<size_t>(counts[s]), nccl_dts[s], redop,
                               comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
                 ncclGroupEnd();
                 return HE_DEVICE;
@@ -250,6 +250,7 @@ inline int nccl_collective_broadcast(void *comm, CudaRuntime **runtimes, void **
         auto *rc = static_cast<NcclRankComm *>(comm);
         if (root < 0 || root >= rc->world_size) return HE_INVALID;
         CudaRuntime *rt = runtimes[0];
+        if (rc->device != rt->device) return HE_INVALID;
         if (rt->begin_comm() != HE_OK) return HE_DEVICE;
         if (ncclBroadcast(buffers[0], buffers[0], static_cast<size_t>(count),
                           dt, root, rc->comm, rt->comm_stream) != ncclSuccess) {
@@ -292,6 +293,7 @@ inline int nccl_collective_allgather(void *comm, CudaRuntime **runtimes, void *c
         auto *rc = static_cast<NcclRankComm *>(comm);
         if (recv_count != send_count * static_cast<uint64_t>(rc->world_size)) return HE_INVALID;
         CudaRuntime *rt = runtimes[0];
+        if (rc->device != rt->device) return HE_INVALID;
         if (rt->begin_comm() != HE_OK) return HE_DEVICE;
         if (ncclAllGather(send_bufs[0], recv_bufs[0], static_cast<size_t>(send_count),
                           dt, rc->comm, rt->comm_stream) != ncclSuccess) {
@@ -336,6 +338,7 @@ inline int nccl_collective_reduce_scatter(void *comm, CudaRuntime **runtimes,
         auto *rc = static_cast<NcclRankComm *>(comm);
         if (send_count != recv_count * static_cast<uint64_t>(rc->world_size)) return HE_INVALID;
         CudaRuntime *rt = runtimes[0];
+        if (rc->device != rt->device) return HE_INVALID;
         if (rt->begin_comm() != HE_OK) return HE_DEVICE;
         if (ncclReduceScatter(send_bufs[0], recv_bufs[0], static_cast<size_t>(recv_count),
                               dt, redop, rc->comm, rt->comm_stream) != ncclSuccess) {
@@ -382,6 +385,7 @@ inline int nccl_collective_alltoall(void *comm, CudaRuntime **runtimes, void *co
         uint64_t chunk_bytes = 0;
         if (!dtype_byte_size(dtype, chunk_elems, chunk_bytes)) return HE_INVALID;
         CudaRuntime *rt = runtimes[0];
+        if (rc->device != rt->device) return HE_INVALID;
         if (rt->begin_comm() != HE_OK) return HE_DEVICE;
         const auto *sbase = static_cast<const uint8_t *>(send_bufs[0]);
         auto *rbase = static_cast<uint8_t *>(recv_bufs[0]);
@@ -440,7 +444,9 @@ inline int nccl_p2p_send(CudaRuntime *rt, void *comm, const void *buf,
                          uint64_t count, uint32_t dtype, int32_t peer_rank) {
     auto *rc = static_cast<NcclRankComm *>(comm);
     ncclDataType_t dt = ncclFloat32;
-    if (!rt || !rc || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
+    if (!rt || !rc || rc->device != rt->device || peer_rank < 0 || peer_rank >= rc->world_size) {
+        return HE_INVALID;
+    }
     if (!nccl_dtype_for(dtype, dt)) return HE_UNSUPPORTED;
     if (rt->begin_comm() != HE_OK) return HE_DEVICE;
     if (ncclSend(buf, static_cast<size_t>(count), dt, peer_rank,
@@ -455,7 +461,9 @@ inline int nccl_p2p_recv(CudaRuntime *rt, void *comm, void *buf,
                          uint64_t count, uint32_t dtype, int32_t peer_rank) {
     auto *rc = static_cast<NcclRankComm *>(comm);
     ncclDataType_t dt = ncclFloat32;
-    if (!rt || !rc || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
+    if (!rt || !rc || rc->device != rt->device || peer_rank < 0 || peer_rank >= rc->world_size) {
+        return HE_INVALID;
+    }
     if (!nccl_dtype_for(dtype, dt)) return HE_UNSUPPORTED;
     if (rt->begin_comm() != HE_OK) return HE_DEVICE;
     if (ncclRecv(buf, static_cast<size_t>(count), dt, peer_rank,

@@ -12,12 +12,14 @@ typedef struct PluginLib {
 
 typedef struct {
     void *library;
+    char *path;
     const HemeApi *api;
     void *context;
     PluginLib *plugins;
 } Session;
 
 typedef struct {
+    void *library;
     const HemeApi *api;
     void *comm;
 } CommHandle;
@@ -88,8 +90,17 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
         dlclose(lib);
         return HE_ALLOC;
     }
+    const size_t path_len = strlen(path) + 1;
+    s->path = (char *)malloc(path_len);
+    if (!s->path) {
+        free(s);
+        dlclose(lib);
+        return HE_ALLOC;
+    }
+    memcpy(s->path, path, path_len);
     status = api->open(device, count, &s->context);
     if (status != HE_OK) {
+        free(s->path);
         free(s);
         dlclose(lib);
         return status;
@@ -113,6 +124,7 @@ void heme_close(uint64_t handle) {
         pl = next;
     }
     dlclose(s->library);
+    free(s->path);
     free(s);
 }
 
@@ -332,15 +344,24 @@ int heme_comm_init_rank(
     uint64_t *comm_handle_out
 ) {
     Session *s = (Session *)(uintptr_t)handle;
-    if (!s || !unique_id || id_len == 0 || !comm_handle_out) return HE_INVALID;
+    if (!s || !s->path || !unique_id || id_len == 0 || !comm_handle_out) return HE_INVALID;
     CommHandle *ch = (CommHandle *)calloc(1, sizeof(*ch));
     if (!ch) return HE_ALLOC;
-    int status = s->api->comm_init_rank(s->context, world_size, rank, unique_id, id_len, &ch->comm);
+    void *lib = NULL;
+    const HemeApi *api = NULL;
+    int status = load_api(s->path, &lib, &api);
     if (status != HE_OK) {
         free(ch);
         return status;
     }
-    ch->api = s->api;
+    status = s->api->comm_init_rank(s->context, world_size, rank, unique_id, id_len, &ch->comm);
+    if (status != HE_OK) {
+        dlclose(lib);
+        free(ch);
+        return status;
+    }
+    ch->library = lib;
+    ch->api = api;
     *comm_handle_out = (uintptr_t)ch;
     return HE_OK;
 }
@@ -349,6 +370,7 @@ int heme_comm_destroy(uint64_t comm_handle) {
     if (comm_handle == 0) return HE_OK;
     CommHandle *ch = (CommHandle *)(uintptr_t)comm_handle;
     int status = ch->api->comm_destroy(ch->comm);
+    if (ch->library) dlclose(ch->library);
     free(ch);
     return status;
 }

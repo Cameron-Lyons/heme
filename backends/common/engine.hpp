@@ -275,6 +275,9 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
     if (s.op == HE_GROUPED_GEMM) return valid_grouped_gemm(s, slots, i, out_dt);
     if (s.op == HE_PAGED_ATTN) return valid_paged_attn(s, slots, i, out_dt);
 
+    // General v3 ops (`HE_UNFOLD`..`HE_INDEX_ADD`) operate on scalar elements, never block-quantized buffers.
+    if (is_quant_dtype(out_dt) || is_quant_dtype(slots[s.a].dtype)) return false;
+
     if (s.op == HE_UNFOLD || s.op == HE_FOLD) return valid_window(s, x);
     if (s.op == HE_GATHER) return fits(s, s.left, s.count, x);
     if (s.op == HE_COPY) return !s.rank && x == s.count && slots[s.a].dtype == out_dt;
@@ -301,10 +304,12 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
         if (s.rank || s.flags > 1 || !s.left[0] || s.left[0] > s.cols) return false;
         return prod3_eq(s.rows, s.cols, s.inner, x) && prod3_eq(s.rows, s.left[0], s.inner, s.count);
     }
-    if (s.b >= i) return false;
+    if (s.b >= i || is_quant_dtype(slots[s.b].dtype)) return false;
     const uint64_t y = slots[s.b].spec.count;
     if (is_binary_op(s.op)) return fits(s, s.left, s.count, x) && fits(s, s.right, s.count, y);
     if (s.op == HE_MATMUL) {
+        if (!is_float_dtype(slots[s.a].dtype) || !is_float_dtype(slots[s.b].dtype) ||
+            !is_float_dtype(out_dt)) return false;
         if (!s.rows || !s.cols || !s.inner ||
             s.rows > INT_MAX || s.cols > INT_MAX || s.inner > INT_MAX) return false;
         const uint64_t a = s.rows * s.inner, b = s.inner * s.cols, c = s.rows * s.cols;
@@ -327,7 +332,7 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
         if (s.rank || !s.left[0] || y != s.cols) return false;
         return prod3_eq(s.rows, s.left[0], s.inner, x) && prod3_eq(s.rows, s.cols, s.inner, s.count);
     }
-    if (s.c >= i) return false;
+    if (s.c >= i || is_quant_dtype(slots[s.c].dtype)) return false;
     const uint64_t z = slots[s.c].spec.count;
     if (s.op == HE_SELECT) return !s.rank && x == s.count && y == s.count && z == s.count;
     if (s.op == HE_SCATTER_ADD) {
