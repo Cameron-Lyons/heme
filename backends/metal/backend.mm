@@ -1473,6 +1473,8 @@ struct Metal {
     id<MTLComputePipelineState> pso_copy_bytes = nil;
     id<MTLComputePipelineState> pso_zero_bytes = nil;
     id<MTLComputePipelineState> pso_window = nil;
+    id<MTLComputePipelineState> pso_window_unfold_vec4 = nil;
+    id<MTLComputePipelineState> pso_window_fold_vec4 = nil;
     id<MTLComputePipelineState> pso_slice = nil;
     id<MTLComputePipelineState> pso_concat = nil;
     id<MTLComputePipelineState> pso_pad = nil;
@@ -1490,6 +1492,7 @@ struct Metal {
     id<MTLComputePipelineState> pso_log_softmax_block = nil;
     id<MTLComputePipelineState> pso_log_softmax = nil;
     id<MTLComputePipelineState> pso_reduce_ext = nil;
+    id<MTLComputePipelineState> pso_reduce_ext_strided_2d = nil;
     id<MTLComputePipelineState> pso_gather_axis = nil;
     id<MTLComputePipelineState> pso_scatter_add = nil;
     id<MTLComputePipelineState> pso_index_select = nil;
@@ -1754,6 +1757,8 @@ struct Metal {
                 {&pso_copy_bytes,                @"copy_bytes_kernel"},
                 {&pso_zero_bytes,                @"zero_bytes_kernel"},
                 {&pso_window,                    @"window_kernel"},
+                {&pso_window_unfold_vec4,        @"window_unfold_vec4_kernel"},
+                {&pso_window_fold_vec4,          @"window_fold_vec4_kernel"},
                 {&pso_slice,                     @"slice_kernel"},
                 {&pso_concat,                    @"concat_kernel"},
                 {&pso_pad,                       @"pad_kernel"},
@@ -1771,6 +1776,7 @@ struct Metal {
                 {&pso_log_softmax_block,         @"log_softmax_block_kernel"},
                 {&pso_log_softmax,               @"log_softmax_kernel"},
                 {&pso_reduce_ext,                @"reduce_ext_kernel"},
+                {&pso_reduce_ext_strided_2d,     @"reduce_ext_strided_2d_kernel"},
                 {&pso_gather_axis,               @"gather_axis_kernel"},
                 {&pso_scatter_add,               @"scatter_add_kernel"},
                 {&pso_index_select,              @"index_select_kernel"},
@@ -2497,8 +2503,8 @@ struct Metal {
         const bool huge_pure_mps =
             (epi == kEpiNone && a_dt == HE_DTYPE_F32 && b_dt == HE_DTYPE_F32 &&
              out_dt == HE_DTYPE_F32 && round_mode == 0u &&
-             eff_b == 1 && eff_m >= 1024 && n >= 1024 && k >= 1024 &&
-             work_ops >= 1024ULL * 1024ULL * 1024ULL);
+             eff_b == 1 && eff_m >= 2048 && n >= 2048 && k >= 2048 &&
+             work_ops >= 4ULL * 1024ULL * 1024ULL * 1024ULL);
 
         if (has_simdgroup_matrix && regular_batch && dims_u32 && !huge_pure_mps) {
             const uint32_t align_flags =
@@ -2808,6 +2814,23 @@ struct Metal {
         }
         if (s.op == HE_UNFOLD || s.op == HE_FOLD) {
             BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            if (s.rank == 4 && (s.dims[3] & 3ULL) == 0 &&
+                is_aligned16(off_a) && is_aligned16(off_out) && s.count <= UINT32_MAX) {
+                const uint64_t qC = s.dims[3] >> 2;
+                const uint64_t x_elems = s.dims[0] * s.dims[1] * s.dims[2] * s.dims[3];
+                const uint64_t patches = s.dims[0] * s.rows * s.cols;
+                const uint64_t p_elems = patches * s.left[0] * s.left[1] * s.dims[3];
+                if (x_elems <= UINT32_MAX && p_elems <= UINT32_MAX) {
+                    if (s.op == HE_UNFOLD) {
+                        add_compute_1d(plan, pso_window_unfold_vec4, bs, 2, &s, sizeof(s), 2,
+                                       patches * qC);
+                        return HE_OK;
+                    }
+                    add_compute_1d(plan, pso_window_fold_vec4, bs, 2, &s, sizeof(s), 2,
+                                   s.count >> 2);
+                    return HE_OK;
+                }
+            }
             add_compute_1d(plan, pso_window, bs, 2, &s, sizeof(s), 2, s.count);
             return HE_OK;
         }
@@ -2873,6 +2896,18 @@ struct Metal {
         }
         if (s.op >= HE_REDUCE_MAX && s.op <= HE_ARGMIN) {
             BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            if ((s.op == HE_REDUCE_MAX || s.op == HE_REDUCE_MIN) && s.inner >= 16) {
+                const uint64_t outer = s.count / s.inner;
+                if (outer <= 65535ULL) {
+                    ReduceStridedParams rp{outer, s.cols, s.inner,
+                                           (s.op == HE_REDUCE_MAX) ? 1u : 0u, 0u};
+                    add_compute_grid(plan, pso_reduce_ext_strided_2d, bs, 2, &rp, sizeof(rp), 2,
+                                     MTLSizeMake(static_cast<NSUInteger>((s.inner + 31ULL) >> 5),
+                                                 static_cast<NSUInteger>(outer), 1),
+                                     MTLSizeMake(32, 8, 1));
+                    return HE_OK;
+                }
+            }
             if (s.cols <= 32 && s.count >= 256) {
                 add_compute_1d(plan, pso_reduce_small_rows, bs, 2, &s, sizeof(s), 2, s.count);
             } else {
@@ -3010,7 +3045,9 @@ struct Metal {
                                     ? (s.left[0] ? s.left[0] : K)
                                     : 32ULL;
             const uint32_t per_ch =
-                (s.flags == HE_QUANT_W8A8 && hc && slots[c_slot].spec.count == M + N) ? 1u : 0u;
+                (s.flags == HE_QUANT_W8A8)
+                    ? ((hc && slots[c_slot].spec.count == M + N) ? 1u : 0u)
+                    : (is_aligned16(off_a) ? 1u : 0u);
             QMatmulParams qp{M, N, K, gs, static_cast<uint32_t>(s.flags),
                              slots[a_slot].dtype, dst.dtype, per_ch};
             if (s.flags == HE_QUANT_Q4_0 || s.flags == HE_QUANT_Q8_0 ||
@@ -3329,8 +3366,10 @@ struct Metal {
 
         for (uint64_t e : fm.elided) st.elided_slots[e] = 1;
 
+        const bool qkv_al16 =
+            is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) && is_aligned16(bs[2].offset);
         const uint32_t flags = (fm.has_mask ? 1u : 0u) | (fm.interleaved ? 2u : 0u) |
-                               (fm.save_lse ? 4u : 0u);
+                               (fm.save_lse ? 4u : 0u) | (qkv_al16 ? 8u : 0u);
         FlashAttnParams fp{
             fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.mask_rows, flags,
             st.slots[fm.q_in].dtype,
