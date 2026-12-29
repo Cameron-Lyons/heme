@@ -1,50 +1,80 @@
 # GPU & HAL execution
 
-Heme's optional `heme.cuda` package executes a Blood `Graph` on one or more GPUs
-through any pluggable native shared library implementing **C ABI v3**
-(`HEME_ABI == 3`):
+Heme's optional `heme.cuda` package executes a Blood `Graph` (or define-by-run
+`GpuTape`) on one or more GPUs through any pluggable native shared library
+implementing **C ABI v4** (`HEME_ABI == 4`):
 
-- **NVIDIA CUDA** (`build/libheme_cuda.so`): cuBLAS / cuBLASLt Tensor Cores,
-  4-stream CUDA Graph replay, zero-spill kernel fusion, pinned host staging, and
-  optional NCCL AllReduce.
-- **Apple Metal + MPS** (`build/libheme_metal.dylib`): Apple Silicon / macOS
-  Metal compute + MetalPerformanceShaders (FP32, FP16, and BF16-rounded GEMM).
-- **AMD ROCm** (`build/libheme_rocm.so`): HIP compute kernels + rocBLAS GEMM +
-  optional RCCL AllReduce.
-- **Vulkan 1.1 compute** (`build/libheme_vulkan.so`): portable SPIR-V compute
-  shaders across NVIDIA, AMD, Intel, and software Vulkan devices.
+- **NVIDIA CUDA** (`build/libheme_cuda.so`): 158 zero-spill kernels across
+  `sm_75`–`sm_120`, native low-precision/FP8/quantized storage, cuBLAS/cuBLASLt
+  FP16/BF16/FP8 Tensor Cores, WMMA/varlen/`Dh=256` FlashAttention,
+  PagedAttention, native Conv3d, MoE grouped GEMM, 4-stream CUDA Graph replay,
+  pinned host staging, custom op hooks, and multi-node overlapped NCCL
+  collectives.
+- **Apple Metal + MPS** (`build/libheme_metal.dylib`): 63 compiled MSL kernels,
+  full ABI v4 dtype/op/fusion parity, `CompiledMetalPlan` replay caching,
+  zero-cast native FP16 MPS GEMM, and local/multi-rank unified-memory
+  collectives.
+- **AMD ROCm** (`build/libheme_rocm.so`): full ABI v4 parity, wavefront-size-agnostic
+  fusion (RDNA32 & CDNA64 safe), zero-cast rocBLAS FP16/BF16 GEMM, LRU HIP Graph
+  capture/replay, and cached multi-node RCCL collectives.
+- **Vulkan 1.1+ compute** (`build/libheme_vulkan.so`): 11 embedded SPIR-V
+  compute shaders, full ABI v4 parity, 64-bit lo/hi addressing, register-blocked
+  `64×64` GEMM, kernel fusion, dead-slot elision, reusable `VkCommandBuffer`
+  replay caching, and local/multi-rank collectives across NVIDIA, AMD, Intel,
+  and software Vulkan devices.
 - **Host reference backend** (`build/libheme_reference.so`): 4-virtual-device
-  C++17 reference implementation for CI conformance and distributed tests.
+  C++17 ABI v4 reference implementation for CI conformance and distributed tests.
 
 A `Session` uploads leaves once and replays the schedule for each batch.
 Reshaping and detaching alias the source buffer with zero allocation or copy.
 The derivative and optimizer operations come from the same Blood `Graph` as CPU.
 
-## Precision modes and CUDA kernels
+## Precision modes, native `storage_dtype`, and CUDA kernels
 
-Matrix products use cuBLAS / cuBLASLt (or MPS / rocBLAS / Vulkan GEMM) with
-configurable precision via `MathMode`:
+`SessionOptions { math_mode, enable_buffer_pool, storage_dtype }` configures
+both Tensor Core compute precision (`MathMode`) and native device buffer
+representation (`DType`):
 
-- `MathMode.PedanticF32` (default): strict IEEE-754 FP32 math.
-- `MathMode.Tf32`: TF32 Tensor Cores on Ampere+ (`cc >= 8.0`), falling back to
-  FP32 on Turing (`sm_75`).
-- `MathMode.Fp16`: FP16 mixed-precision Tensor Core operands with FP32
-  accumulation.
-- `MathMode.Bf16`: BF16 mixed-precision Tensor Core operands with FP32
-  accumulation (Ampere+ on CUDA; BF16-rounded operands with FP32 accumulation on
-  Metal MPS).
+- **`MathMode`**:
+  - `MathMode.PedanticF32` (default): strict IEEE-754 FP32 math.
+  - `MathMode.Tf32`: TF32 Tensor Cores on Ampere+ (`cc >= 8.0`), falling back to
+    FP32 on Turing (`sm_75`).
+  - `MathMode.Fp16`: FP16 mixed-precision Tensor Core operands with FP32
+    accumulation.
+  - `MathMode.Bf16`: BF16 mixed-precision Tensor Core operands with FP32
+    accumulation (Ampere+ on CUDA; BF16-rounded operands with FP32 accumulation
+    on Metal MPS).
+  - `MathMode.Fp8E4m3` / `MathMode.Fp8E5m2`: OCP FP8 E4M3FN / E5M2 Tensor Core
+    operands on Ada/Hopper+ (`cc >= 8.9`), with clean fallback on older GPUs.
+- **Native `storage_dtype` (`DType`)**: ABI v4 allocates and executes device
+  slots directly in any of 13 native formats — `F32`, `F16`, `Bf16`, `F8E4m3`,
+  `F8E5m2`, `I32`, `I64`, `I8`, `U8`, `Bool`, and block-quantized `Q4Nf4`,
+  `Q4_0`, `Q8_0` — eliminating per-GEMM scratch casts on cuBLASLt, Metal MPS,
+  and rocBLAS.
 
 cuBLASLt supports zero-copy transpose flags (`TransA`/`TransB`), batched
-`AᵀB + sum` contractions, `matmul + transpose` fusion, and hardware `BIAS` /
-`RELU_BIAS` epilogues. Contiguous batches use strided batched GEMM, and shared
-right-hand weights stack rows into one product.
+`AᵀB + sum` contractions, `matmul + transpose` fusion, native FP16/BF16/FP8
+storage, and hardware `BIAS` / `RELU_BIAS` / `GELU_BIAS` epilogues. Contiguous
+batches use strided batched GEMM, and shared right-hand weights stack rows into
+one product.
 
-Custom CUDA kernels cover the full ABI v3 instruction set — unary, binary,
-comparison, broadcast, permutation, reductions (`sum`, `mean`, `max`, `min`,
-`prod`, `argmax`, `argmin`), log-softmax, normalization, attention, sliding
-windows (`unfold`/`fold`), ternary `select`, structural (`slice`, `concat`,
-`pad`), indexing (`gather`, `scatter_add`, `index_select`, `index_add`,
-`topk_indices`), and deterministic counter-based `rand_uniform`:
+### ABI v4 instruction set and CUDA 158 zero-spill kernels
+
+In addition to all unary, binary, comparison, broadcast, permutation, reduction,
+log-softmax, window (`unfold`/`fold`), ternary `select`, structural (`slice`,
+`concat`, `pad`), indexing (`gather`, `scatter_add`, `index_select`,
+`index_add`, `topk_indices`), and deterministic counter-based `rand_uniform`
+ops, ABI v4 adds native first-class execution for:
+
+- `HE_CAST` (scalar/FP8/int/bool casts & block dequantization),
+- `HE_QMATMUL` (`QuantKind.{W4a16Int4, W4a16Nf4, W8a8, Q4_0, Q8_0}`),
+- `HE_CONV3D` (direct 3D NDHWC convolution),
+- `HE_GROUPED_GEMM` (sparse token-routed MoE grouped GEMM),
+- `HE_PAGED_ATTN` (block-table PagedAttention decode), and
+- `HE_CUSTOM` (user-registered native kernels via `register_custom_op`).
+
+Across CUDA (`sm_75`–`sm_120`), all **158 kernels** are verified by `ptxas` at
+0 stack bytes and 0 register spills:
 
 - **Multi-stream CUDA Graph replay & pinned staging**: after warming each
   forward prefix or two-phase training step once, Heme captures a 4-stream
@@ -58,44 +88,47 @@ windows (`unfold`/`fold`), ternary `select`, structural (`slice`, `concat`,
   runs lifetime live-interval analysis (`backends/common/pool.hpp`) to pack
   non-overlapping intermediates into a single 256-byte-aligned coalescing device
   arena while keeping leaves, update endpoints, objectives, and sinks dedicated.
-- **Zero-spill kernel fusion** (112 kernels verified at 0 stack / 0 spills across
-  `sm_75`–`sm_120`):
-  - **FlashAttention forward & backward**: supports head dimensions up to
-    `Dh = 128`, GQA/MQA head-group broadcasting without K/V materialization,
-    interleaved `[B, T, H, Dh]` head layout, and tiled `dQ` / `dK` / `dV`
-    backward recomputation with zero $O(T^2)$ score allocation.
-  - **Implicit GEMM Conv2d**: fuses `Unfold -> Matmul [+ Bias]` directly over
-    NHWC inputs without materializing the unfolded patch matrix.
-  - **Norms & activations**: full LayerNorm forward & parallel 2-kernel backward,
-    full RMSNorm forward & parallel 2-kernel backward, fused softmax forward &
-    zero-`exp` backward, and vectorized 2D row bias + GELU / SiLU epilogues.
-  - **Fused optimizers**: multi-tensor Adam/AdamW (up to 16 parameters +
-    bias-correction powers in one launch), AMSGrad, Lion, RMSprop (standard,
-    centered, momentum), Adagrad, SGD/momentum, and whole-graph 2-layer ReLU
-    MLP + MSE + Adam/AdamW.
-  - **Reductions & layout**: `float4` loads, double-single (`DS`) accumulators
-    with exact `double` overflow fallback, warp-shuffle / two-stage reductions,
-    `32×32` shared-memory tiled transposes, and double-transpose cancellation.
+- **FlashAttention (register-tiled + FP16/BF16 WMMA) & PagedAttention**:
+  supports head dimensions `Dh = 32, 64, 128, 256`, MHA/GQA/MQA head-group
+  broadcasting without K/V materialization, interleaved `[B, T, H, Dh]` layout,
+  causal & sliding-window masks, Philox attention dropout, variable-length
+  `cu_seqlens` packed attention (`flash_attn_varlen_fwd_kernel`), FP16/BF16
+  Tensor Core WMMA forward (`flash_attn_wmma_fwd_kernel`), tiled `dQ`/`dK`/`dV`
+  backward recomputation with zero $O(T^2)$ score allocation, and block-table
+  `paged_attn_kernel`.
+- **FP8 & quantized GEMM**: native cuBLASLt FP8 (`CUDA_R_8F_E4M3` /
+  `CUDA_R_8F_E5M2`) plus zero-spill dequant-on-the-fly kernels for `W4A16`
+  (INT4 & NF4 blockwise), `W8A8` integer GEMM, GGML `Q4_0`, and GGML `Q8_0`.
+- **Native Conv3d, Implicit GEMM Conv2d & MoE Grouped GEMM**: direct 3D
+  convolution (`conv3d_kernel`), zero-im2col NHWC Conv2d (`implicit_gemm_conv2d_kernel`),
+  and shared-memory tiled sparse MoE `grouped_gemm_kernel`.
+- **Norms, activations, optimizers & reductions**: full LayerNorm and RMSNorm
+  forward & parallel 2-kernel backward, fused softmax forward & zero-`exp`
+  backward, vectorized row bias + GELU/SiLU epilogues, multi-tensor Adam/AdamW,
+  AMSGrad, Lion, RMSprop, Adagrad, SGD/momentum, whole-graph 2-layer MLP+MSE+Adam,
+  `float4` loads, double-single (`DS`) accumulators with exact `double` overflow
+  fallback, warp-shuffle/two-stage reductions, `32×32` tiled transposes, and
+  double-transpose cancellation.
 
 ## Backend layout
 
 | Path | Role |
 | --- | --- |
-| `cuda/api.h` | Versioned C ABI v3 (`HemeStatus`, `HemeMathMode`, `HemeDeviceKind`, `HemePadMode`, `HemeOp`, `HemeSpec`, `HemeSessionOptions`, `HemeDeviceInfo`, `HemeMemoryStats`, `HemeApi`) |
-| `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version (`HEME_ABI == 3`) and `HemeSpec` size |
-| `cuda/abi.blood` | `Error`, `MathMode`, `SessionOptions`, ABI v3 constants mirroring `api.h`, `Spec`, and `extern service Native` |
+| `cuda/api.h` | Versioned C ABI v4 (`HEME_ABI == 4`, `HemeStatus`, `HemeDType`, `HemeMathMode`, `HemeDeviceKind`, `HemePadMode`, `HemeReduceOp`, `HemeQuantKind`, `HemeOp`, `HemeSpec`, `HemeSessionOptions`, `HemeDeviceInfo`, `HemeMemoryStats`, `HemeCustomOpArgs`, `HemeApi`) |
+| `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version (`HEME_ABI == 4`) and `HemeSpec` size |
+| `cuda/abi.blood` | `Error`, `DType`, `MathMode`, `CollectiveOp`, `QuantKind`, `SessionOptions`, ABI v4 constants mirroring `api.h`, `Spec`, and `extern service Native` |
 | `cuda/hal.blood` | Pluggable HAL discovery (`DeviceKind`, `DeviceInfo`, `device_count`, `device_info`, `probe_devices`, `HalRegistry`) |
 | `cuda/plan.blood` | Physical slot assignment, reshape aliasing, prefix tracking, and op/name labels |
-| `cuda/lower.blood` | `Step` to `HemeSpec` lowering with contiguous axis merging across all ABI v3 ops |
-| `cuda/session.blood` | Linear `Session` API (`open`, `open_with`, `open_hal`, `set_math_mode`, `set_lr`, `set_group_lr`, `set_hyperparam`, `set_buffer`, `train`, `eval`, `forward`, `forward_to`, `train_step`, `assign`, `assign_indices`, `read`, `memory_stats`, `profile`, `profile_to`, `download`) |
-| `cuda/training/` | High-level GPU wrappers: `amp.blood` (`GpuAmpTrainer`), `ema.blood` (`GpuEma`), `multistep.blood` (`GpuMultiStep`), and `dynamic.blood` (`DynamicSession`) |
-| `cuda/distributed/` | Multi-device orchestration: `collective.blood`, `data_parallel.blood` (`DistributedSession`), `zero1.blood` (`Zero1DistributedSession`), and `pipeline.blood` (`PipelineSession`) |
-| `backends/common/` | Shared C++17 runtime (`engine.hpp`, `math.hpp`, `pool.hpp`) reused across all native backends |
-| `backends/cuda/` | NVIDIA CUDA runtime (`backend.cu`, `gemm.hpp`, `gemm_lt.cuh`, `nccl.cuh`, `launch.cuh`, `dag.cuh`, `graph_cache.hpp`, `fusion/*.cuh`, `kernels/*.cuh`) |
-| `backends/metal/` | Apple Metal + MPS backend (`backend.mm`, `kernels.metal`) |
-| `backends/rocm/` | AMD ROCm HIP + rocBLAS (+ optional RCCL) backend (`backend.hip`) |
-| `backends/vulkan/` | Vulkan 1.1 compute backend (`backend.cpp`, `vk_abi.h`, `shaders/*.comp` + `common.glsl`) |
-| `backends/tests/` | Host-only ABI v3 `reference.cpp`, `gemm.cpp`, and synchronized C++20 `kernels.cpp` |
+| `cuda/lower.blood` | `Step` to `HemeSpec` lowering (multi-dtype, compressed `HE_QMATMUL`, native `HE_CONV3D`, 3D windows, control-flow staging) |
+| `cuda/session.blood` | Linear `Session` API (typed I/O, `register_custom_op`, telemetry, `download`), `GpuCondSession`/`GpuWhileSession`/`GpuScanSession`, and `CommId`/`Comm` |
+| `cuda/training/` | `amp.blood` (`GpuAmpTrainer`), `ema.blood` (`GpuEma`), `multistep.blood` (`GpuMultiStep`), `dynamic.blood` (`DynamicSession`), `gpu_trainer.blood` (`GpuTrainer`), and `gpu_tape.blood` (`GpuDevice`, `GpuTensor`, `GpuTape`, `GpuSgd`, `GpuAdam`) |
+| `cuda/distributed/` | `collective.blood`, `process_group.blood` (`ProcessGroup`), `data_parallel.blood` (`DistributedSession`), `zero1.blood` (`Zero1DistributedSession`), `zero2.blood` (`Zero2DistributedSession`), `fsdp.blood` (`FsdpSession`), `tensor_parallel.blood` (`ColumnParallelLinear`, `RowParallelLinear`, `SequenceParallelNorm`, `TensorParallelSession`), `context_parallel.blood` (`RingAttentionSession`), `expert_parallel.blood` (`ExpertParallelMoeSession`), and `pipeline.blood` (`PipelineSession`) |
+| `backends/common/` | Shared C++17 ABI v4 runtime (`engine.hpp`, `math.hpp`, `pool.hpp`) reused across all native backends |
+| `backends/cuda/` | NVIDIA CUDA runtime (`backend.cu`, `gemm.hpp`, `gemm_lt.cuh`, `nccl.cuh`, `launch.cuh`, `dag.cuh`, `graph_cache.hpp`, `fusion/*.cuh`, `kernels/*.cuh` incl. `cast`, `conv`, `quant`, `moe`, `attention`) |
+| `backends/metal/` | Apple Metal + MPS ABI v4 backend (`backend.mm`, 63-kernel `kernels.metal`) |
+| `backends/rocm/` | AMD ROCm HIP + rocBLAS + cached RCCL ABI v4 backend (`backend.hip`) |
+| `backends/vulkan/` | Vulkan 1.1+ compute ABI v4 backend (`backend.cpp`, `vk_abi.h`, 11 `shaders/*.comp` + `common.glsl`) |
+| `backends/tests/` | Host-only ABI v4 `reference.cpp`, `abi_v4.cpp`, `vulkan_v4.cpp`, `gemm.cpp`, and synchronized C++20 `kernels.cpp` |
 
 ## Build and run on Linux
 
@@ -108,7 +141,8 @@ blood run demo.cuda.main
 make test-cuda
 ```
 
-Select another compiler, architecture, or enable NCCL device-to-device AllReduce:
+Select another compiler, architecture, or enable multi-node/bucketed NCCL
+collectives:
 
 ```sh
 make -B cuda NVCC=/usr/local/cuda/bin/nvcc CUDA_ARCH=sm_89 USE_NCCL=1
@@ -121,33 +155,45 @@ absent from `PATH`. An NVIDIA driver is still required for GPU execution.
 
 ## Other HAL backends: Metal, ROCm, and Vulkan
 
-All non-CUDA backends implement the same ABI v3 `heme_backend_v1` entry point
-and open transparently through `Session.open_hal` or `HalRegistry`:
+All non-CUDA backends implement the same ABI v4 `heme_backend_v1` entry point
+with full fusion, replay caching, and collective parity, and open transparently
+through `Session.open_hal` or `HalRegistry`:
 
 - **Apple Metal + MPS (macOS)**:
   ```sh
   make metal        # builds build/libheme_metal.dylib (verified on macos-arm64 CI)
   make test-metal   # runs CPU–GPU parity on Apple GPU
   ```
-  Batches each schedule into a single `MTLCommandBuffer`, supports dead-slot
-  elision, fuses LayerNorm, RMSNorm, Softmax, Adam/AdamW, and SGD in Metal
-  compute shaders, and dispatches MPS GEMM across FP32, FP16, and BF16-rounded
-  FP32 accumulation.
+  Compiles **63 embedded MSL kernels** covering all ABI v4 dtypes and ops
+  (`HE_CAST`, `HE_QMATMUL`, `HE_CONV3D`, `HE_GROUPED_GEMM`, `HE_PAGED_ATTN`,
+  `HE_CUSTOM`), caches compiled dispatch plans per `ReplayKey`
+  (`CompiledMetalPlan`), dispatches zero-cast native FP16 MPS GEMM (plus FP32,
+  BF16, and FP8), fuses FlashAttention, Implicit GEMM Conv2d, LayerNorm,
+  RMSNorm, Softmax, and optimizers with dead-slot elision, and implements local
+  & multi-rank unified-memory collectives.
 - **AMD ROCm (HIP + rocBLAS)**:
   ```sh
   make rocm         # builds build/libheme_rocm.so (pass USE_RCCL=1 for RCCL)
   make test-rocm    # runs CPU–GPU parity on AMD GPU
   ```
-  Shares `backends/common/engine.hpp` and `pool.hpp`, dispatches rocBLAS GEMM with
-  `PedanticF32`/`Tf32`/`Fp16`/`Bf16` modes, and optionally hooks RCCL for
-  device-to-device AllReduce.
-- **Vulkan 1.1 compute (cross-vendor)**:
+  Implements full ABI v4 typed storage and compute kernels, wavefront-size-agnostic
+  shared-memory reductions and fusion (safe on both RDNA32 and CDNA64) across
+  FlashAttention fwd/bwd, Implicit GEMM Conv2d, LayerNorm/RMSNorm fwd/bwd,
+  Softmax fwd/bwd, and fused optimizers, zero-cast rocBLAS FP16/BF16 GEMM,
+  bounded LRU **HIP Graph capture & replay** (`HipGraphCache`), and cached
+  multi-node **RCCL** collectives (`AllReduce`, `Broadcast`, `AllGather`,
+  `ReduceScatter`, `AllToAll`, P2P `Send`/`Recv`).
+- **Vulkan 1.1+ compute (cross-vendor)**:
   ```sh
-  make vulkan       # compiles GLSL -> SPIR-V via glslc and builds build/libheme_vulkan.so
-  make test-vulkan  # runs CPU–GPU parity on any Vulkan 1.1+ GPU
+  make vulkan       # compiles 11 GLSL shaders -> SPIR-V via glslc and builds build/libheme_vulkan.so
+  make test-vulkan  # runs vulkan-v4-test (vs reference) and demo.parity.main on any Vulkan 1.1+ GPU
   ```
-  Embeds compiled SPIR-V shaders covering all ABI v3 ops (elementwise,
-  structural, reductions, log-softmax, indexing, tiled GEMM, and validation).
+  Embeds **11 compiled SPIR-V shaders** (`elementwise`, `structural`, `reduce`,
+  `softmax`, `indexing`, `gemm`, `validate`, `v4_ops`, `fused`, `attention`,
+  `optimizer`) covering all ABI v4 dtypes and ops with 64-bit lo/hi addressing,
+  register-blocked `64×64` GEMM, FlashAttention fwd / Implicit GEMM Conv2d /
+  LayerNorm / RMSNorm / Softmax / optimizer fusions, dead-slot elision, reusable
+  `VkCommandBuffer` replay caching, and local/multi-rank collectives.
 
 ## Use in another Blood project
 
@@ -177,6 +223,7 @@ pub fn main() fails { heme.Error, heme.cuda.Error } {
         let opts = heme.cuda.SessionOptions {
             math_mode: .Tf32,
             enable_buffer_pool: true,
+            storage_dtype: .F32,
         }
         let gpu = heme.cuda.Session.open_with(g, "./build/libheme_cuda.so", 0, opts)?
         defer heme.cuda.Session.close(move gpu)
@@ -189,17 +236,22 @@ pub fn main() fails { heme.Error, heme.cuda.Error } {
 
 ## Session lifecycle, telemetry, and GPU training wrappers
 
-1. **Snapshot & updates**: Build the graph and call `backward` or `minimize`
-   before opening `Session`. Update inputs with `assign` / `assign_indices`,
-   learning rates in place with `set_lr(lr)` / `set_group_lr(group, lr)`
-   (accepting non-negative `lr >= 0.0`, including `0.0` during linear warmup),
-   scalar `.Data` leaves via `set_hyperparam(node, value)`, persistent `.State`
-   buffers via `set_buffer(node, tensor)`, training mode via `train()` /
-   `eval()`, and Tensor Core precision via `set_math_mode(mode)`.
-2. **Execution & telemetry**: Run `forward()`, `forward_to(node)`, or
-   `train_step()`. Inspect pool savings via `gpu.memory_stats()?`
-   (`DeviceMemoryStats { total_slots, dedicated_bytes, pooled_arena_bytes, peak_bytes, saved_bytes }`)
-   and measure per-step GPU latency via `gpu.profile()?` / `gpu.profile_to(node)?`
+1. **Snapshot, typed I/O & updates**: Build the graph and call `backward` or
+   `minimize` before opening `Session`. Update inputs with `assign`,
+   `assign_indices`, `assign_typed`, or `write_typed`, read typed outputs with
+   `read`, `read_typed`, `typed_read`, `read_typed_tensor`, `read_i64`, or
+   `read_bool`, update learning rates in place with `set_lr(lr)` /
+   `set_group_lr(group, lr)` (`lr >= 0.0`), scalar `.Data` leaves via
+   `set_hyperparam(node, value)`, persistent `.State` buffers via
+   `set_buffer(node, tensor)`, training mode via `train()` / `eval()`, Tensor
+   Core precision via `set_math_mode(mode)`, and native extensions via
+   `register_custom_op` (`CustomOpId`).
+2. **Execution, GPU control flow & telemetry**: Run `forward()`,
+   `forward_to(node)`, or `train_step()`. Subgraph control flow is supported
+   directly on GPU via `Session` (`cond_eval_counts`, `while_last_iters`) or
+   dedicated `GpuCondSession`, `GpuWhileSession`, and `GpuScanSession`. Inspect
+   pool savings via `gpu.memory_stats()?` (`DeviceMemoryStats`) and measure
+   per-step GPU latency via `gpu.profile()?` / `gpu.profile_to(node)?`
    (`DeviceProfileReport` with `top_slowest(k)` and `to_string()`).
 3. **Download & cleanup**: `gpu.download(mut g)?` copies all parameters,
    persistent model `.State` buffers (e.g. `BatchNorm`), and optimizer state back
@@ -208,6 +260,24 @@ pub fn main() fails { heme.Error, heme.cuda.Error } {
 
 ### High-level GPU wrappers (`cuda/training/`)
 
+- **`GpuTrainer`**: wires `heme.Trainer` (LR schedules, `ReduceOnPlateau`,
+  `EarlyStopping`, `BestCheckpointTracker`, JSONL/CSV loggers,
+  `TensorBoardWriter`, `ChromeTraceBuffer`) directly to any GPU or distributed
+  runtime via `fit_session`, `fit_session_with_callbacks`,
+  `fit_session_with_ema`, `fit_amp`, `fit_amp_with_callbacks`,
+  `fit_distributed`/`fit_distributed_parallel`, `fit_zero1`/`fit_zero1_parallel`,
+  `fit_zero2`/`fit_zero2_parallel`, `fit_fsdp`/`fit_fsdp_parallel`, and
+  `fit_pipeline`/`fit_pipeline_parallel`.
+- **Eager GPU autograd (`GpuDevice`, `GpuTensor`, `GpuTape`, `GpuSgd`, `GpuAdam`)**:
+  define-by-run GPU execution without pre-building a static `Graph`. Create a
+  `GpuDevice` (`new`, `with_options`, `info`), upload tensors into `GpuTensor`
+  (`from_tensor`, `from_typed`, `zeros`, `ones`, `scalar`, `to_tensor`,
+  `to_typed`), record ops on `GpuTape` (`var`, `const_var`, `no_grad`, `detach`,
+  elementwise, `matmul`, `reshape`/`broadcast_to`/`permute`/`transpose`/`slice`/
+  `narrow`/`concat`, reductions, `softmax`/`log_softmax`, `layer_norm`,
+  `rms_norm`, `conv2d`, `attention`, `mse`, `cross_entropy`,
+  `cross_entropy_indices`), differentiate via `tape.backward(loss)?`
+  (`GpuTapeGrads`), and step parameters on device with `GpuSgd` or `GpuAdam`.
 - **`GpuAmpTrainer`**: wraps `heme.AmpTrainer` + `heme.GradScaler` on device
   (`open`, `open_groups`, `from_session`, `step` -> `AmpStepOutcome`,
   `applied_steps`, `skipped_steps`, `current_scale`, `download`). Updates the
@@ -217,7 +287,7 @@ pub fn main() fails { heme.Error, heme.cuda.Error } {
   `Session` (`new`, `new_for_params`, `update`, `update_with_decay`, `apply_to`,
   `restore`, `shadow_values`).
 - **`GpuMultiStep`**: binds a `heme.MultiOptimizerStep` to a `Session` (`new`,
-  `step` via ABI v3 `train_subset`, `set_lr`, `set_group_lr`, `download(s, mut g)`)
+  `step` via `train_subset`, `set_lr`, `set_group_lr`, `download(s, mut g)`)
   for alternating multi-objective training (GANs, actor-critic) on GPU.
 - **`DynamicSession`**: LRU-bounded cache of compiled native sessions keyed by
   input shape signatures (`new`, `empty`, `run`, `run_with`, `cache_hits`,
@@ -228,7 +298,7 @@ pub fn main() fails { heme.Error, heme.cuda.Error } {
 
 ### Hardware Abstraction Layer (`HalRegistry`)
 
-Any shared library exporting `heme_backend_v1` with `HemeApi.abi == 3` can be
+Any shared library exporting `heme_backend_v1` with `HemeApi.abi == 4` can be
 probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulkan, Reference}`):
 
 - `device_count(path)?`, `device_info(path, device)?`, and `probe_devices(path)?`
@@ -236,67 +306,116 @@ probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulk
 - `HalRegistry` maps logical labels to trusted shared library paths (`register`,
   `path_for`, `entries`, `probe`, `open`).
 
-### `DistributedSession`, `Zero1DistributedSession`, and `PipelineSession`
+### Multi-node `ProcessGroup` and collectives
+
+- **`ProcessGroup`** (`cuda/distributed/process_group.blood`) and low-level
+  **`CommId` / `Comm`** (`cuda/session.blood`) expose single-node
+  (`ProcessGroup.local`, `local_with_bucket_bytes`) and multi-node
+  (`CommId.generate`, `ProcessGroup.bootstrap`, `bootstrap_with_bucket_bytes`)
+  collectives across NCCL, RCCL, Metal, Vulkan, and Reference backends:
+  `allreduce` (`CollectiveOp.{Sum, Mean, Max, Min}`), `broadcast`, `allgather`,
+  `reduce_scatter`, `alltoall`, and P2P `send`/`recv` (plus `*_sessions` and
+  `send_local`/`recv_local`) with configurable gradient bucket sizes
+  (`bucket_bytes`/`set_bucket_bytes`).
+
+### Data Parallelism, ZeRO-1, ZeRO-2, and ZeRO-3 (`FsdpSession`)
 
 - **Data-parallel `DistributedSession`**:
-  - `DistributedSession.open_grad_allreduce(mut g, loss, opt, cfg, path, devices, opts)`
+  - `DistributedSession.open_grad_allreduce` / `open_grad_allreduce_bucketed`
     runs in `DistributedMode.GradAllReduce`: computes per-replica gradients
     (automatically honoring `checkpoint_segment`), AllReduces gradients across
-    replicas (via NCCL/RCCL when compiled with `USE_NCCL=1` / `USE_RCCL=1`,
-    or host `f64` binary-tree AllReduce fallback), applies exact synchronized
-    optimizer updates (exact parity for AdamW, Lion, Muon, etc.), and syncs
-    auxiliary model buffers (e.g. `BatchNorm` running stats).
-  - `DistributedSession.open(g, path, devices, opts)` runs in
-    `DistributedMode.ModelAverage`, averaging parameters, buffers, and optimizer
-    state after local steps.
-  - Both modes support concurrent replica execution via `train_step_parallel()`
-    and `forward_shards_parallel(output)` (`needs { std.tasks.Tasks }`), plus
-    `assign_shards`, `assign_index_shards`, `assign_all`, `set_lr`,
-    `set_group_lr`, `set_hyperparam`, `train`/`eval`, `set_math_mode`,
-    `read_replica`, and `download(mut g)`.
-- **ZeRO Stage 1 (`Zero1DistributedSession`)**:
-  `Zero1DistributedSession.open(mut g, loss, opt, cfg, path, devices, opts)`
-  shards optimizer state round-robin across `W` devices (`1/W` optimizer state
-  per rank, queried via `owned_param_count(rank)`), reduce-scatters gradients to
-  owning ranks, runs sharded optimizer updates (sequential `train_step()` or
-  concurrent `train_step_parallel()`), AllGathers updated weights and auxiliary
-  buffers, and rejects non-finite gradients atomically across all ranks.
-- **GPipe pipeline parallelism (`PipelineSession`)**:
-  `PipelineSession.open(mut inter_graphs, inter_specs, mut final_graph, final_spec, opt, cfg, path, devices, opts)`
-  places 2+ sequential model stages across distinct devices (`PipelineStageSpec`,
-  `PipelineFinalStageSpec`), executes micro-batch forward fill (`forward`) and
-  reverse-stage backward drain with gradient accumulation (`train_step`), checks
-  finiteness atomically across all stages, and exposes `set_lr`, `train`/`eval`,
-  and `read_stage_param`.
+    replicas in buckets via device collectives (NCCL/RCCL/Metal/Vulkan or host
+    `f64` fallback), applies exact synchronized optimizer updates, and syncs
+    auxiliary `.State` buffers (e.g. `BatchNorm`).
+  - `DistributedSession.open` runs in `DistributedMode.ModelAverage`, averaging
+    parameters, buffers, and optimizer state after local steps.
+  - Supports `train_step_parallel()`, `forward_shards_parallel(output)`
+    (`needs { std.tasks.Tasks }`), `assign_shards`, `assign_index_shards`,
+    `assign_all`, `set_lr`, `set_group_lr`, `set_hyperparam`, `train`/`eval`,
+    `set_math_mode`, `read_replica`, and `download(mut g)`.
+- **ZeRO Stage 1 (`Zero1DistributedSession`)**: shards optimizer state
+  round-robin across `W` devices (`1/W` optimizer state per rank,
+  `owned_param_count(rank)`), reduce-scatters gradients, steps owned parameters
+  (`train_step` / `train_step_parallel`), AllGathers updated weights and buffers,
+  and rejects non-finite updates atomically.
+- **ZeRO Stage 2 (`Zero2DistributedSession`)**: shards both optimizer state and
+  gradients across ranks (`owned_param_count`, `owned_grad_bytes`,
+  `owned_opt_bytes`, `memory_stats`), executing ReduceScatter gradient sharding
+  and sharded optimizer updates (`forward_shards`/`_parallel`,
+  `train_step`/`_parallel`, `download`).
+- **ZeRO Stage 3 / FSDP (`FsdpSession`)**: shards parameters, gradients, and
+  optimizer state across ranks (`open` or multi-unit `open_units` for
+  layer-by-layer AllGather/free), exposing `owned_param_bytes`,
+  `resident_param_bytes`, `peak_materialized_param_bytes`, `memory_stats`,
+  `forward_shards`/`forward_units` + `_parallel`, `train_step`/
+  `train_step_units` + `_parallel`, `read_param`/`read_unit_param`, and
+  `download`/`download_units`.
+
+### Tensor/Sequence, Ring Attention Context, Expert, and 1F1B Pipeline Parallelism
+
+- **Tensor & Sequence Parallelism (`cuda/distributed/tensor_parallel.blood`)**:
+  Megatron-style `ColumnParallelLinear` (column-sharded weights with optional
+  output AllGather), `RowParallelLinear` (row-sharded weights with output
+  AllReduce), `SequenceParallelNorm` (`LayerNorm`/`RmsNorm` across sequence
+  shards), and end-to-end `TensorParallelSession` (`TpMlpConfig`, `TpWeights`,
+  `TpGradients`, `open`, `open_with_norm_params`, `forward`, `backward`,
+  `train_step`, `set_lr`, `reconstruct_weights`).
+- **Context Parallelism — Ring Attention (`cuda/distributed/context_parallel.blood`)**:
+  `RingAttentionSession` shards long sequences across devices and passes K/V
+  chunks around a P2P ring (`ring_steps`, `chunk_size`, `has_p2p`,
+  `p2p_transfers`) with exact online-softmax accumulation (`forward`,
+  `forward_sharded`, `forward_parallel`).
+- **Expert Parallelism (`cuda/distributed/expert_parallel.blood`)**:
+  `ExpertParallelMoeSession` (`open_swiglu`, `open_mlp`, `from_moe_layer`,
+  `experts_per_rank`) shards MoE experts across devices and dispatches/combines
+  sparse routed tokens via AllToAll (`forward`, `forward_with_stats` ->
+  `EpMoeStats`, `forward_parallel`).
+- **Pipeline Parallelism (`cuda/distributed/pipeline.blood`)**:
+  `PipelineSession` (`open`, `open_with_schedule`, `set_schedule`) places 2+
+  stages (`PipelineStageSpec`, `PipelineFinalStageSpec`) across devices with
+  three schedules — `PipelineSchedule.GPipe`, `PipelineSchedule.OneFOneB`
+  (bounding per-stage in-flight activations to `S - k`), and
+  `PipelineSchedule.Interleaved1F1B { virtual_chunks }` — supporting concurrent
+  stage overlap (`train_step_parallel`), P2P inter-stage transfers
+  (`p2p_transfers`, `overlap_waves`, `peak_in_flight_activations`,
+  `stage_peak_activations`), atomic cross-stage finiteness validation,
+  `set_lr`, `train`/`eval`, `read_stage_param`, and `download`.
 
 ## Diagnostics
 
 | Result | What to check |
 | --- | --- |
 | `Load` | Check the shared library path and `ldd build/libheme_cuda.so`. The CUDA demo exits with code 2. |
-| `IncompatibleBackend` | Rebuild from the same Heme version (`HEME_ABI == 3`) as the Blood packages. |
+| `IncompatibleBackend` | Rebuild from the same Heme version (`HEME_ABI == 4`) as the Blood packages. |
 | `NoDevice` | Check the driver, visible devices and ordinal. The demo and comparison executable exit with code 3. |
-| `RankLimit` or `InvalidPlan` | Check tensor rank (`<= 16`), layout and matrix dimensions (`<= INT_MAX`). |
+| `RankLimit` or `InvalidPlan` | Check tensor rank (`<= 16`), layout, dtype compatibility, and matrix dimensions (`<= INT_MAX`). |
 | `Allocation` | Check available GPU memory and batch size, or enable `enable_buffer_pool`. |
 | `NonFinite` | The objective or proposed state contained an infinity or NaN. The update was rejected atomically. |
 | `Blas` or `Runtime(code)` | Check the toolkit, architecture and driver. Positive runtime codes use NVIDIA's CUDA error numbers. |
 
 ## What the tests cover
 
-- `make test-native` loads the C++17 ABI v3 reference library (4 virtual devices)
-  and verifies all ops, buffer pooling, telemetry, `GpuAmpTrainer`/`GpuEma`/
-  `GpuMultiStep`/`DynamicSession`, HAL discovery, `DistributedSession`
-  (`GradAllReduce` + `ModelAverage` + parallel `Tasks`), `Zero1DistributedSession`,
-  `PipelineSession`, and cuBLAS host layout checks.
+- `make test-native` loads the C++17 ABI v4 reference library (4 virtual
+  devices), runs `abi-v4-test` (native dtypes, `HE_CAST`, `HE_QMATMUL`,
+  `HE_CONV3D`, `HE_GROUPED_GEMM`, `HE_PAGED_ATTN`, `HE_CUSTOM`, local and
+  multi-rank collectives) and `gemm-test`, and verifies `examples/parity.blood`
+  alongside `blood test --release` tests for `GpuTrainer`, `GpuTape`,
+  `GpuAmpTrainer`/`GpuEma`/`GpuMultiStep`/`DynamicSession`, `HalRegistry`,
+  `ProcessGroup`, `DistributedSession`, `Zero1`/`Zero2DistributedSession`,
+  `FsdpSession`, `TensorParallelSession`, `RingAttentionSession`,
+  `ExpertParallelMoeSession`, and `PipelineSession`.
 - `make test-kernels` runs the CUDA kernel bodies (elementwise, vectorized
-  broadcast, indexing/structural/RNG, tiled transpose, FlashAttention fwd/bwd,
-  Implicit GEMM Conv2d, LayerNorm/RMSNorm, fused optimizers, warp/two-stage/
-  strided reductions, log-softmax, finiteness) with synchronized C++20 host
-  threads across 32, 64, 128 and 256 lanes.
+  broadcast, indexing/structural/RNG, tiled transpose, casts/FP8/dequant,
+  quantized GEMM, Conv3d, MoE grouped GEMM, register-tiled & WMMA/varlen
+  FlashAttention fwd/bwd, PagedAttention, Implicit GEMM Conv2d, LayerNorm/RMSNorm,
+  fused optimizers, warp/two-stage/strided reductions, log-softmax, finiteness)
+  with synchronized C++20 host threads across 32, 64, 128 and 256 lanes.
 - `make test-sanitizers` runs Blood VM/guard/ASan/UBSan/TSan and native GCC &
   Clang ASan/UBSan/TSan lanes.
 - `make check-cuda` compiles `backends/cuda/backend.cu` for `sm_75`, `sm_80`,
   `sm_89`, `sm_90` and `sm_120` with `-Werror` and verifies `heme_backend_v1`
-  exports all 112 kernels with zero stack frames and zero register spills.
+  exports all **158 kernels** with zero stack frames and zero register spills.
 - `make test-cuda`, `make test-metal`, `make test-rocm`, and `make test-vulkan`
-  run the [CPU–GPU parity suite](../examples/parity.blood) on real hardware.
+  run the [CPU–GPU parity suite](../examples/parity.blood) on real hardware
+  (with `make test-vulkan` also running `vulkan-v4-test` directly against
+  `build/libheme_reference.so`).

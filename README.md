@@ -2,12 +2,12 @@
 
 Heme is an MIT-licensed tensor and neural network library for
 [Blood](https://github.com/anomalyco/blood). Use eager tensors (and define-by-run
-`Tape` autograd) for interactive calculations, or record a `Graph` once and reuse
-it for inference, reverse- and forward-mode differentiation, training, and model
-export. The same graph runs on single- or multi-threaded CPU or through Heme's
-pluggable GPU HAL — NVIDIA CUDA
+`Tape` / `GpuTape` autograd) for interactive calculations, or record a `Graph`
+once and reuse it for inference, reverse- and forward-mode differentiation,
+training, and model export. The same graph runs on single- or multi-threaded CPU
+or through Heme's pluggable **ABI v4** GPU HAL — NVIDIA CUDA
 ([verified on Tesla T4, L4 and A100 GPUs](#cuda-verification-and-benchmarks)),
-Apple Metal + MPS, AMD ROCm (HIP + rocBLAS), and Vulkan 1.1 compute.
+Apple Metal + MPS, AMD ROCm (HIP + rocBLAS), and Vulkan 1.1+ compute.
 
 ## Try it
 
@@ -40,6 +40,7 @@ predicted [0, 1, 1, 0]
 | [Train XOR with Adam](examples/xor.blood) | `blood run` |
 | [Learn stripe orientation from noisy mini-batches](examples/stripes.blood) | `blood run demo.stripes.main` |
 | [Save and resume a SafeTensors checkpoint](examples/checkpoint.blood) | `blood run demo.checkpoint.main` |
+| [Stream SafeTensors, GGUF, and CSV files out of core](examples/streaming_io.blood) | `blood run demo.streaming_io.main` |
 | [Train XOR on an NVIDIA GPU](examples/cuda.blood) | `make cuda && blood run demo.cuda.main` |
 
 ## Add Heme to a project
@@ -103,20 +104,21 @@ skip the training operations.
 
 | Area | Capabilities |
 | --- | --- |
-| [Tensors, math & dtypes](docs/guide.md#tensors) | Dense `f32`, zero-copy `TensorView`, `IndexTensor`, `MaybeEmptyTensor`, 9-dtype `TypedTensor` with native typed compute, quantized GEMM (`W8A8`, `W4A16`, `Q4_0`/`Q8_0`, `QuantizedLinear`, QAT `fake_quantize_ste`), `linalg` (`svd`, `qr`, `cholesky`, `eigh`, `lu`, `solve`, `triangular_solve`, `inv`, `pinv`, `det`/`slogdet`, norms, `diag`/`trace`/`outer`/`kron`), `ComplexTensor` (`C64`/`C128`) + FFT/RFFT/STFT/ISTFT, `CooTensor`/`CsrTensor`/`CscTensor`/`Structured24Tensor` sparse matrices, `einsum`/`tensordot`, extended sorting/scan/mask/trig/logic/bitwise ops, and full eager NN parity |
-| [Differentiation & distributions](docs/guide.md#differentiation) | Static reverse-mode (`backward`/`vjp`), forward-mode (`jvp`/`jvp_one`), higher derivatives, `detach`, parameter freezing, persistent `.State` buffers (`Graph.buffer`), activation checkpointing (`checkpoint_segment`, auto-wired into training), define-by-run eager autograd (`Tape`/`Var`/`no_grad`/`EagerSgd`/`EagerAdam`), in-graph stochastic ops (`rand_normal`, `bernoulli`, `gumbel`, `gumbel_softmax` STE, `categorical_sample`), and `NormalDist`/`BernoulliDist`/`CategoricalDist`/`UniformDist`/`DirichletDist` + analytical KL divergences |
-| [Networks, LLM & vision](docs/guide.md#layers-and-losses) | `Linear`, `Sequential` & full `Layer` enum with auto-naming/inspection (`.named_new`, `.register_names`, `.parameters()`, `.buffers()`), `LayerNorm`/`RMSNorm`/`BatchNorm1d`/`2d`/`3d`/`GroupNorm`/`InstanceNorm`, `Dropout`/`Dropout2d`/`DropPath`, `Conv1d`/`2d`/`3d` & `ConvTranspose1d`/`2d`/`3d`, 1D/2D/3D pools, `AdaptiveAvgPool2d`/`AdaptiveMaxPool2d`, `Upsample2d`, `PixelShuffle`/`PixelUnshuffle`, differentiable `grid_sample`, NCHW helpers, `Embedding`, ALiBi & RoPE (`Linear`/`Ntk`/`Yarn`), `SwiGLU`, `MultiHeadAttention` (`attn_dropout`, `KvCache`, fixed-shape `StaticKvCache`), `TransformerBlock` (`NormPosition.{Pre, Post}`), `TransformerDecoderBlock`, `LoraLinear`/`QloraLinear`/`MoeLayer`, bidirectional/dropout/`batch_first`/masked `RNN`/`GRU`/`LSTM`, `BpeTokenizer`/`WordPieceTokenizer`/`UnigramTokenizer`, decoding (`SamplingConfig`, `beam_search`, `speculative_verify`), reference models (`ResNet`, `VisionTransformer`, `Gpt2Model`, `LlamaModel`), 10 activations, and 21 losses (including CTC, InfoNCE, triplet, focal, dice/IoU, Gaussian/Poisson NLL, weighted CE) |
-| [Training, data & metrics](docs/guide.md#training) | `Sgd` (Nesterov), `Adam`/`AdamW` (AMSGrad), `Rmsprop`, `Adagrad`, `Lion`, `Muon`, `Lbfgs`, mutable LR (`lr >= 0.0`), `LrSchedule`/`ExtendedLrSchedule` (`OneCycle`, `CosineWarmRestarts`, `PolynomialDecay`, `Wsd`, `MultiStep`)/`SequentialLrSchedule`/`ReduceOnPlateau` (`PlateauState`), `GradClip`, `ParamGroup`, gradient accumulation, `MultiOptimizerStep`, `Ema`, `AmpTrainer`/`GradScaler` (all with CRC32 state serialization), `Trainer` (`EarlyStopping`, `BestCheckpointTracker`, `JsonlLogBuffer`/`CsvLogBuffer`), `IndexedDataset`/`SequenceDataset`/`ChunkedStreamDataset`, `PrefetchDataLoader` (`LoaderCursor`), `WeightedRandomSampler`/`DistributedSampler`, `DataTransform`/`SequenceTransform`, and classification/regression/NLP/vision metrics + streaming `Running*` accumulators |
-| [Runtime & inspection](docs/guide.md#runtime-and-inspection) | `DynamicGraph` & `DynamicTrainer` shape LRU caches, traceable `cond`/`while_loop`/`scan`, lifetime CPU buffer pooling (`plan_memory`, `forward_pooled`), multi-threaded `forward_parallel`/`train_step_parallel`/`DataParallelCpu`, `Graph.summary()`, `Graph.to_dot()`, and `Graph.profile()` |
-| [Checkpoints & I/O](docs/guide.md#checkpoints-and-interchange) | CRC32 Heme checkpoints & `weights()` preserving persistent `.State` buffers, scoped `StateDict`, SafeTensors v1 + lazy/sharded `SafeTensorsHeader`/`SafeTensorsIndex`, GGUF v3 (all 22 GGML formats including `Q4_1`/`Q5_0`/`Q5_1`, `Q2_K`–`Q6_K`, `IQ2_XXS`–`IQ4_XS`) + `GgufIndex`, and pure-Blood ONNX opset 18 export/import (CNNs, pooling, norms, Resize, Dropout, RNN/GRU/LSTM, Einsum, Attention + `import_onnx_with_shapes`) |
-| [GPU & HAL backends](docs/cuda.md) | ABI v3 (`HEME_ABI == 3`) device-resident `Session` (`memory_stats`, `profile`, `set_hyperparam`, `set_buffer`), CUDA (`PedanticF32`/`Tf32`/`Fp16`/`Bf16` cuBLAS/cuBLASLt, `Dh=128` + backward + GQA FlashAttention, Implicit GEMM Conv2d, RMSNorm/Lion/RMSprop/Adagrad/AMSGrad/GELU-SiLU fusions, pinned transfers), `GpuAmpTrainer`/`GpuEma`/`GpuMultiStep`/`DynamicSession`, `DistributedSession` (`GradAllReduce`, `ModelAverage`, parallel `Tasks`, optional NCCL), `Zero1DistributedSession`, `PipelineSession`, pluggable `HalRegistry`, Apple Metal + MPS, AMD ROCm (HIP + rocBLAS), and Vulkan 1.1 compute |
+| [Tensors, math & dtypes](docs/guide.md#tensors) | Dense `f32`, zero-copy strided `TensorView` compute (`unary`, `binary`, reductions, `matmul`), `IndexTensor`, `MaybeEmptyTensor`, 11-dtype `TypedTensor` (adding FP8 `F8E4M3`/`F8E5M2`) with native typed compute, NF4 + double quantization (`Nf4QuantizedTensor`), GPTQ/AWQ `GroupQuantizedTensor`/`GroupQuantizedLinear`, quantized GEMM (`W8A8`, `W4A16`, `Q4_0`/`Q8_0`, `QuantizedLinear`, QAT `fake_quantize_ste`), `linalg` (`svd`, `qr`, `cholesky`, `eigh`, `lu`, `solve`, `triangular_solve`, `inv`, `pinv`, `det`/`slogdet`, norms, `diag`/`trace`/`outer`/`kron`), `ComplexTensor` (`C64`/`C128`) + FFT/RFFT/STFT/ISTFT, `CooTensor`/`CsrTensor`/`CscTensor`/`Structured24Tensor` sparse matrices, `einsum`/`tensordot`, sorting/scan/mask/trig/logic/bitwise ops, and full eager NN parity |
+| [Differentiation & distributions](docs/guide.md#differentiation) | Multi-dtype/integer/bool/quantized `Graph` IR (`quantized_matmul`, differentiable `linalg`/`fft`/`spmm`/`structured24_matmul`), static reverse-mode (`backward`/`vjp`), forward-mode (`jvp`/`jvp_one`), higher derivatives, `detach`, parameter freezing, persistent `.State` buffers (`Graph.buffer`), manual & automatic activation checkpointing (`checkpoint_segment`, `auto_checkpoint_plan`/`apply_auto_checkpoint`/`backward_auto_checkpointed`), complete define-by-run eager autograd (`Tape`/`Var` with full NN ops & all 21 losses, `Tape.jvp`, higher-order AD/`hvp`, `Tape.checkpoint`, and complete eager optimizers `EagerSgd`–`EagerMuon`/`EagerOptimizer`/`EagerGradScaler`/`EagerEma`), in-graph stochastic ops, and `NormalDist`/`BernoulliDist`/`CategoricalDist`/`UniformDist`/`DirichletDist` + analytical KL divergences |
+| [Networks, LLM & vision](docs/guide.md#layers-and-losses) | `Linear`, `Sequential` & `Layer` enum with auto-naming/inspection, `LayerNorm`/`RMSNorm`/`BatchNorm1d`–`3d`/`GroupNorm`/`InstanceNorm`, `Dropout`/`Dropout2d`/`DropPath`, native `Conv3d` + `Conv1d`/`2d` & `ConvTranspose1d`–`3d`, 1D–3D & adaptive pools, `Upsample2d`, `PixelShuffle`/`PixelUnshuffle`, `grid_sample`, NCHW helpers, `Embedding`, ALiBi & RoPE (`Linear`/`Ntk`/`Yarn`), `SwiGLU`, `MultiHeadAttention`, `TransformerBlock`/`DecoderBlock`, `KvCache`/`StaticKvCache`/`SlidingWindowKvCache`/`QuantizedKvCache`, `PagedKvCache` (CoW) + `PrefixCache` + `ContinuousBatchScheduler`, `LoraLinear`, in-graph compressed `QloraLinear`, true sparse token-routed `MoeLayer`, bidirectional/masked `RNN`/`GRU`/`LSTM`, real-world tokenizer & model loaders (HF `tokenizer.json`, `vocab.json`+`merges.txt`, SentencePiece `.model`, GGUF tokenizer, HF `config.json`/SafeTensors/GGUF weight mapping), JSON Schema & regex FSM constrained decoding, `generate`/`generate_static` on `LlamaModel`/`Gpt2Model`, `ResNet`, `VisionTransformer`, `MambaBlock`/`LinearAttention`/`RwkvBlock`, `DiTBlock`/`UNet2d`/DDPM/DDIM/Flow-Matching, `ClipModel`/`RoPE2d`, `WeightNorm`/`SpectralNorm`/`DeformConv2d`/`SparseConv2d`, 10 activations, and 21 losses |
+| [Training, data & metrics](docs/guide.md#training) | `Sgd` (Nesterov), `Adam`/`AdamW` (AMSGrad), `Rmsprop`, `Adagrad`, `Lion`, `Muon`, `Lbfgs`, mutable LR (`lr >= 0.0`), `LrSchedule`/`ExtendedLrSchedule`/`SequentialLrSchedule`/`ReduceOnPlateau`, `GradClip`, `ParamGroup`, gradient accumulation, `MultiOptimizerStep`, `Ema`, `Swa`, `AmpTrainer`/`GradScaler` (all with CRC32 state serialization), RLHF (`DpoTrainer`, `GrpoTrainer`, `PpoTrainer`, `compute_gae`, `AdaptiveKlController`), backend-agnostic `Trainer` (`TrainStepHooks`, `fit_custom`, `EarlyStopping`, `BestCheckpointTracker`, JSONL/CSV loggers, TensorBoard `tfevents` `TensorBoardWriter`, Chrome/Perfetto `ChromeTraceBuffer`), out-of-core `ByteRangeSource` + `StreamingChunkReader`, pure-Blood Parquet/Arrow IPC/WebDataset TAR/PNG/BMP/PPM/PGM/WAV codecs, double-buffered `AsyncPrefetchDataLoader`, `IndexedDataset`/`SequenceDataset`/`PrefetchDataLoader` (`LoaderCursor`), samplers, transforms, and classification/regression/NLP/vision metrics + `Running*` accumulators |
+| [Runtime & inspection](docs/guide.md#runtime-and-inspection) | `DynamicGraph`, `DynamicTrainer`, `SymbolicGraph`/`ShapeBucketCache`, `RaggedTensor`/`NestedTensor`/`varlen_attention`, true runtime subgraph control flow (`cond`/`cond_lazy`, `while_loop`/`while_loop_dynamic`, `scan`/`scan_compact`), lifetime CPU buffer pooling (`plan_memory`, `forward_pooled`, `train_step_pooled`), full parallel CPU op coverage (`forward_parallel`/`train_step_parallel`/`DataParallelCpu`), `Graph.summary()`, `Graph.to_dot()`, and `Graph.profile()` (with `to_chrome_trace_json()`) |
+| [Checkpoints & I/O](docs/guide.md#checkpoints-and-interchange) | CRC32 Heme checkpoints & `weights()` preserving persistent `.State` buffers, scoped `StateDict`, SafeTensors v1 (all 11 `DType`s incl. FP8) + out-of-core `ByteRangeSource` streaming on `SafeTensorsHeader`/`SafeTensorsIndex`, GGUF v3 (all 22 GGML formats) + out-of-core `GgufIndex`, and ONNX opset 18 export/import (`OnnxExportOptions`, quantized `QuantizeLinear`/`DequantizeLinear`/`MatMulInteger`/`QLinearMatMul`/`QLinearConv`, FP8/multi-dtype, `dynamic_axes`, `Conv3d`, `ConvTranspose` 1D–3D, training `Dropout`, `import_onnx_with_shapes`) |
+| [GPU & HAL backends](docs/cuda.md) | ABI v4 (`HEME_ABI == 4`) device-resident `Session` with native `storage_dtype` (13 dtypes incl. FP16/BF16/FP8/int/bool/Q4_NF4/Q4_0/Q8_0) and native `Cast`/`QMatmul`/`Conv3d`/`GroupedGemm`/`PagedAttn`/`Custom` ops, CUDA 158 zero-spill kernels (FP16/BF16 WMMA FlashAttention up to `Dh=256` + dropout/varlen/paged, FP8/W4A16/NF4/W8A8/Q4_0/Q8_0 GEMM, native Conv3d, MoE grouped GEMM), full fusion/replay/collectives parity across Apple Metal + MPS (63 kernels), AMD ROCm (HIP Graphs + cached RCCL), and Vulkan 1.1+ (11 SPIR-V shaders, 64-bit addressing, register-blocked GEMM, command-buffer replay), multi-node `ProcessGroup`, `DistributedSession`, ZeRO-1/ZeRO-2/ZeRO-3 (`FsdpSession`), Tensor/Sequence Parallelism, Ring Attention Context Parallelism, Expert Parallelism, 1F1B/Interleaved/P2P `PipelineSession` + `download`, `GpuTrainer`, and eager `GpuDevice`/`GpuTensor`/`GpuTape` |
 
 Graphs have fixed shapes with positive axis lengths (with `DynamicGraph` /
-`DynamicTrainer` / `DynamicSession` for variable shapes, `Tape` for eager
-autograd, and `MaybeEmptyTensor` for zero-length interchange). The CPU allocates
-results on first use and reuses them across steps, or packs live intervals via
-`forward_pooled`. Native GPU backends support up to 16 axes and share device
-storage across reshapes.
+`DynamicTrainer` / `DynamicSession`, `SymbolicGraph` / `ShapeBucketCache`, and
+`RaggedTensor` for variable shapes, `Tape` / `GpuTape` for eager autograd, and
+`MaybeEmptyTensor` for zero-length interchange). The CPU allocates results on
+first use and reuses them across steps, or packs live intervals via
+`forward_pooled` / `train_step_pooled`. Native GPU backends support up to 16
+axes and share device storage across reshapes.
 
 Run `make bench` to time nine CPU workloads on your machine. See the
 [architecture map](docs/architecture.md), [API guide](docs/guide.md),
@@ -128,48 +130,48 @@ Run `make bench` to time nine CPU workloads on your machine. See the
 heme/                        Core pure-Blood library (`heme` package, `caps: []`)
 ├── error.blood              Unified recoverable error taxonomy
 ├── property_tests.blood     Randomized cross-subsystem property tests
-├── tensor/                  Dense f32 & MaybeEmptyTensor, TensorView, layout, elementwise, reduce, structural, index, sort, window, matmul, SIMD GEMM, einsum, linalg, fft, sparse, dtype, typed_compute, quant
-├── graph/                   Static Graph IR, ops, autodiff (VJP), JVP, control_flow, dynamic shapes, inspect
-│   ├── runtime/             CPU schedule planner, fusion matcher & fused kernels, CPU executor, buffer pooling/checkpointing, parallel CPU
-│   └── tape/                Define-by-run eager autograd (`Tape`/`Var`, backward VJP, `EagerSgd`/`EagerAdam`)
+├── tensor/                  Dense f32 & MaybeEmptyTensor, strided TensorView compute, layout, elementwise, reduce, structural, index, sort, window, matmul, SIMD GEMM, einsum, linalg, fft, sparse, 11-dtype TypedTensor, typed_compute, quant (NF4/GPTQ/AWQ/W8A8/W4A16)
+├── graph/                   Static Graph IR, multi-dtype/linalg/FFT/sparse/quant special_ops, VJP, JVP, subgraph control_flow, symbolic/bucketing, ragged/varlen, auto_checkpoint, dynamic shapes, inspect
+│   ├── runtime/             CPU schedule planner, fusion matcher & fused kernels, CPU executor, pooled forward/training, full parallel CPU ops
+│   └── tape/                Complete eager autograd (`Tape`/`Var`, backward VJP, JVP, higher-order AD/HVP, checkpoint, full NN ops, all 21 losses, full eager optimizers/AMP/EMA)
 ├── nn/                      Init, activations, Linear/Layer/Sequential, norm, dropout, eager parity
 │   ├── losses/              Core losses, metric/segmentation/NLL losses, and CTC loss
-│   ├── vision/              Conv 1d–3d, ConvTranspose 1d–3d, Pool 1d–3d/adaptive, spatial resampling & NCHW helpers
-│   ├── transformer/         Embeddings/RoPE/ALiBi, attention/SDPA, KvCache/StaticKvCache, TransformerBlock/Decoder, LoRA/QLoRA/MoE
+│   ├── vision/              Conv 1d–3d (native 3d), ConvTranspose 1d–3d, Pool 1d–3d/adaptive, spatial resampling & NCHW helpers
+│   ├── transformer/         Embeddings/RoPE/ALiBi, attention/SDPA, KvCache/Static/Sliding/Quantized, PagedKvCache/PrefixCache/ContinuousBatchScheduler, TransformerBlock/Decoder, LoRA/compressed QLoRA/sparse MoE
 │   ├── rnn/                 Shared options and RNN / GRU / LSTM cells & sequence modules
-│   ├── text/                BPE, WordPiece, Unigram tokenizers and decoding (sampling, beam, speculative)
-│   ├── models/              Reference architectures (ResNet, VisionTransformer, GPT-2, Llama)
+│   ├── text/                BPE, WordPiece, Unigram tokenizers, HF/SentencePiece/GGUF loaders, decoding (sampling, beam, speculative), regex/JSON Schema FSM constrained decoding
+│   ├── models/              ResNet, VisionTransformer, GPT-2 & Llama (HF/GGUF + generate), Mamba/LinearAttention/RWKV, DiT/UNet2d/DDPM/DDIM/Flow-Matching, CLIP/RoPE2d, WeightNorm/SpectralNorm/DeformConv2d/SparseConv2d
 │   └── distributions/       Special functions/stochastic ops and differentiable probability distributions + KL
 ├── train/                   LR schedulers, StateDict, CRC32 checkpoints
-│   ├── optimizer/           Core optimizers & minimize/MultiOptimizerStep, L-BFGS, EMA, AMP/GradScaler, CRC32 state codecs
-│   ├── data/                Datasets/loaders, sequences/collation, chunked streaming, samplers, transforms/prefetch
+│   ├── optimizer/           Core optimizers & minimize/MultiOptimizerStep, L-BFGS, EMA, SWA, AMP/GradScaler, RLHF (DPO/GRPO/PPO), CRC32 state codecs
+│   ├── data/                Datasets/loaders, sequences/collation, out-of-core ByteRangeSource streaming, Parquet, Arrow IPC, PNG/BMP/PPM/PGM/WAV/WebDataset TAR decoders, samplers, transforms, double-buffered AsyncPrefetchDataLoader
 │   ├── metrics/             Classification/regression, NLP/vision metrics, and streaming Running* accumulators
-│   └── trainer/             Callbacks (EarlyStopping/BestCheckpointTracker), JSONL/CSV loggers, and Trainer loop
+│   └── trainer/             Callbacks (EarlyStopping/BestCheckpointTracker), JSONL/CSV loggers, TensorBoard tfevents & Chrome/Perfetto exporters, backend-agnostic Trainer loop
 └── io/                      Model interchange codecs grouped by format
-    ├── safetensors/         SafeTensors v1 codec + lazy SafeTensorsHeader and sharded SafeTensorsIndex
-    ├── gguf/                GGUF v3 container, all 22 GGML quant codecs (legacy/K/IQ), and lazy GgufIndex
-    └── onnx/                Pure-Blood Protobuf codec and ONNX opset 18 export & import
+    ├── safetensors/         SafeTensors v1 codec + out-of-core ByteRangeSource SafeTensorsHeader and sharded SafeTensorsIndex
+    ├── gguf/                GGUF v3 container, all 22 GGML quant codecs (legacy/K/IQ), and out-of-core GgufIndex
+    └── onnx/                Pure-Blood Protobuf codec and ONNX opset 18 export/import (quant_ops, FP8/multi-dtype, dynamic_axes, Conv3d/ConvTranspose, training Dropout)
 
 cuda/                        Optional GPU & pluggable HAL package (`heme.cuda`)
-├── api.h                    Canonical versioned C ABI v3 contract (`HEME_ABI == 3`)
-├── bridge.c                 Thin C11 dlopen/dlsym ABI v3 loader
+├── api.h                    Canonical versioned C ABI v4 contract (`HEME_ABI == 4`)
+├── bridge.c                 Thin C11 dlopen/dlsym ABI v4 loader
 ├── abi.blood                Blood mirror of `api.h` and `extern service Native`
 ├── hal.blood                Pluggable HAL device discovery & `HalRegistry`
 ├── plan.blood               Physical device slot assignment and reshape aliasing
-├── lower.blood              Graph-to-HemeSpec schedule lowering
-├── session.blood            Linear GPU `Session` lifecycle, telemetry, and host transfers
-├── training/                `GpuAmpTrainer`, `GpuEma`, `GpuMultiStep`, and `DynamicSession`
-└── distributed/             Shared collectives, `DistributedSession`, `Zero1DistributedSession`, and `PipelineSession`
+├── lower.blood              Graph-to-HemeSpec lowering (multi-dtype, QMatmul, Conv3d, control flow)
+├── session.blood            Linear GPU `Session`, typed I/O, custom ops, `GpuCond`/`While`/`Scan` sessions, `CommId`/`Comm`
+├── training/                `GpuAmpTrainer`, `GpuEma`, `GpuMultiStep`, `DynamicSession`, `GpuTrainer`, and eager `GpuDevice`/`GpuTensor`/`GpuTape`/`GpuSgd`/`GpuAdam`
+└── distributed/             `ProcessGroup`, `DistributedSession`, `Zero1`/`Zero2DistributedSession`, `FsdpSession`, Tensor/Sequence Parallelism, Ring Attention CP, Expert Parallelism, and 1F1B/Interleaved/P2P `PipelineSession`
 
-backends/                    Native ABI v3 implementations & host C++ tests
+backends/                    Native ABI v4 implementations & host C++ tests
 ├── common/                  Shared C++17 schedule engine, math helpers, and lifetime buffer pool (`engine.hpp`, `math.hpp`, `pool.hpp`)
-├── cuda/                    NVIDIA CUDA runtime, cuBLAS/cuBLASLt, DAG/Graph cache, optional NCCL, `fusion/`, and `kernels/`
-├── metal/                   Apple Metal + MPS backend (`backend.mm`, `kernels.metal`)
-├── rocm/                    AMD ROCm HIP + rocBLAS (+ optional RCCL) backend (`backend.hip`)
-├── vulkan/                  Vulkan 1.1 compute backend (`backend.cpp`, `vk_abi.h`, `shaders/`)
-└── tests/                   Host-side reference backend (`reference.cpp`), cuBLAS layout (`gemm.cpp`), and C++20 `kernels.cpp`
+├── cuda/                    NVIDIA CUDA runtime (158 zero-spill kernels), cuBLAS/cuBLASLt FP16/BF16/FP8, DAG/Graph cache, multi-node NCCL, `fusion/`, and `kernels/` (`cast`, `conv`, `quant`, `moe`, `attention`, ...)
+├── metal/                   Apple Metal + MPS ABI v4 backend (`backend.mm`, 63-kernel `kernels.metal`, plan cache, collectives)
+├── rocm/                    AMD ROCm HIP + rocBLAS ABI v4 backend (`backend.hip`, wavefront-agnostic fusion, HIP Graphs, cached RCCL)
+├── vulkan/                  Vulkan 1.1+ compute ABI v4 backend (`backend.cpp`, `vk_abi.h`, 11 SPIR-V `shaders/*.comp`, 64-bit addressing, replay cache)
+└── tests/                   Host-side ABI v4 reference (`reference.cpp`), `abi_v4.cpp`, `vulkan_v4.cpp`, cuBLAS layout (`gemm.cpp`), and C++20 `kernels.cpp`
 
-examples/                    Runnable demos, CPU benchmarks, and CPU–GPU parity harness (`demo` package)
+examples/                    Runnable demos (incl. `streaming_io.blood`), CPU benchmarks, and CPU–GPU parity harness (`demo` package)
 scripts/                     Hygiene, ABI parity, shader/MSL build helpers, lint, budget, and CUDA `ptxas` checks
 docs/                        Architecture map, API guide, GPU/HAL guide, and CPU benchmark methodology
 ```
@@ -182,17 +184,17 @@ host kernel test.
 
 | Command | Coverage |
 | --- | --- |
-| `make check-hygiene` | Toolchain pin, C/Blood ABI parity, Blood style, docs links, and CI workflow checks |
+| `make check-hygiene` | Toolchain pin, C/Blood ABI v4 parity, Blood style, docs links, and CI workflow checks |
 | `make check-lint` | Zero Blood lint errors, warnings, and advice findings under [`blood-lint.json`](blood-lint.json) (`"lexicon": true`) |
 | `blood test --release` | Tensor math, linalg/FFT/sparse, finite differences, autograd, models, I/O, training, and GPU reference tests |
 | `blood test heme/property_tests.blood --release --seeds 1024` | Randomized products, broadcasts, permutations, and sliding windows |
 | `make check-budgets` | Zero heap allocations and zero buffer copies across all nine CPU benchmarks |
-| `make test-native` | Native ABI v3 reference parity and host checks of cuBLAS arguments |
+| `make test-native` | Native ABI v4 conformance (`abi-v4-test`), reference parity, and host checks of cuBLAS arguments |
 | `make test-kernels` | CUDA kernel bodies with synchronized C++20 host threads |
 | `make test-sanitizers` | Blood VM, guard, ASan, UBSan, TSan, and native C/C++ sanitizer lanes |
-| `make check-cuda` | Multi-architecture (`sm_75`–`sm_120`) `-Werror` and zero-spill `ptxas` checks across all 112 CUDA kernels |
+| `make check-cuda` | Multi-architecture (`sm_75`–`sm_120`) `-Werror` and zero-spill `ptxas` checks across all 158 CUDA kernels |
 | `make test-cuda` | Native comparisons on a real NVIDIA device, with a nonzero exit if unavailable |
-| `make test-metal` / `test-rocm` / `test-vulkan` | Build and run CPU–GPU parity on Apple Metal + MPS, AMD ROCm, or Vulkan 1.1 compute |
+| `make test-metal` / `test-rocm` / `test-vulkan` | Build and run ABI v4 & CPU–GPU parity on Apple Metal + MPS, AMD ROCm, or Vulkan 1.1+ (`vulkan-v4-test` + `demo.parity.main`) |
 
 ### CUDA verification and benchmarks
 
@@ -208,7 +210,7 @@ Blood 0.0.25, CUDA 13.0 (`nvcc 13.0.88`) and NVIDIA driver `580.82.07`:
 - **NVIDIA A100-SXM4-40GB** (`sm_80`, 40 GB)
 
 The CUDA backend also compiles cleanly for Hopper (`sm_90`) and Blackwell
-(`sm_120`) with zero register spills across all kernels.
+(`sm_120`) with zero register spills across all 158 kernels.
 
 Paired 10-round alternating benchmarks (31 warmed samples per round, 27,900
 verified timings total) comparing the optimized CUDA backend (CUDA Graph replay,
