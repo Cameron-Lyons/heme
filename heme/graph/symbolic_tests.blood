@@ -148,3 +148,100 @@ test "SymbolicGraph + ShapeBucketCache avoids recompilation thrash with exact ma
     assert r_out[0].shape().eq([3, 6])
     assert r_out[0].data().eq(r_in.data())
 }
+
+test "ShapeBucketCache guarantees exact parity for global/axis reductions, symbolic matmul, concat, and cross-axis reshape" {
+    let rng = std.rand.seeded(977)
+
+    // 1. Global Sum/Mean/Max/Min/Prod + Axis Prod/Argmax/Argmin on shifted negative/positive tensors
+    //    (padded entries receive +bias so unmasked padding would corrupt every reduction!).
+    let sg_red = SymbolicGraph.new()
+    let x = sg_red.input(SymbolicShape.new([.Sym("B"), .Sym("T"), .Static(3)]))
+    let shift = sg_red.constant(Tensor.scalar(-2.5))
+    let shifted = sg_red.add(x, shift)?
+    let g_sum = sg_red.reduce(shifted, .Sum, .None)?
+    let g_mean = sg_red.reduce(shifted, .Mean, .None)?
+    let g_max = sg_red.reduce(shifted, .Max, .None)?
+    let g_min = sg_red.reduce(shifted, .Min, .None)?
+    let g_prod = sg_red.reduce(shifted, .Prod, .None)?
+    let ax_prod = sg_red.reduce(shifted, .Prod, .Some(1))?
+    let ax_argmax = sg_red.reduce(shifted, .Argmax, .Some(1))?
+    let ax_argmin = sg_red.reduce(shifted, .Argmin, .Some(1))?
+    sg_red.set_outputs([g_sum, g_mean, g_max, g_min, g_prod, ax_prod, ax_argmax, ax_argmin])?
+
+    let red_cache = ShapeBucketCache.new(sg_red, 4, .PowerOfTwo { min_size: 4 })?
+    let red_shapes: [(u64, u64); 3] = [(2, 5), (3, 6), (2, 7)]
+    for sh in red_shapes {
+        let inp = Tensor.uniform([sh.0, sh.1, 3], -0.4, 0.4, mut rng)?
+        let outs = red_cache.run([inp.clone()])?
+
+        let rg = Graph.new()
+        let rx = rg.add(rg.input(inp), rg.scalar(-2.5))?
+        let r0 = rg.sum(rx)?
+        let r1 = rg.mean(rx)?
+        let r2 = rg.max(rx)?
+        let r3 = rg.min(rx)?
+        let r4 = rg.prod(rx)?
+        let r5 = rg.prod_axis(rx, 1)?
+        let r6 = rg.argmax(rx, 1)?
+        let r7 = rg.argmin(rx, 1)?
+        rg.forward()?
+        let refs: [Node; 8] = [r0, r1, r2, r3, r4, r5, r6, r7]
+        for k in 0..8 {
+            assert_tensor_close(outs[k], rg.read(refs[k])?.to_owned(), 1e-4, 1e-4)
+        }
+    }
+    // All 3 shapes bucket to [4, 8, 3] -> ONLY 1 compilation!
+    assert red_cache.compilations() == 1 && red_cache.cache_hits() == 2
+
+    // 2. Matmul contracting over bucketed symbolic axis K after non-zero +bias!
+    let sg_mm = SymbolicGraph.new()
+    let ma = sg_mm.input(SymbolicShape.new([.Static(2), .Sym("K")]))
+    let mb = sg_mm.input(SymbolicShape.new([.Sym("K"), .Static(3)]))
+    let ma_b = sg_mm.add(ma, sg_mm.constant(Tensor.scalar(1.2)))?
+    let mb_b = sg_mm.add(mb, sg_mm.constant(Tensor.scalar(-0.7)))?
+    let mc = sg_mm.matmul(ma_b, mb_b)?
+    sg_mm.set_outputs([mc])?
+    let mm_cache = ShapeBucketCache.new(sg_mm, 4, .PowerOfTwo { min_size: 4 })?
+    for k_len in [5u64, 6u64, 7u64] {
+        let ta = Tensor.uniform([2, k_len], -0.5, 0.5, mut rng)?
+        let tb = Tensor.uniform([k_len, 3], -0.5, 0.5, mut rng)?
+        let out = mm_cache.run([ta.clone(), tb.clone()])?
+        let rg = Graph.new()
+        let ra = rg.add(rg.input(ta), rg.scalar(1.2))?
+        let rb = rg.add(rg.input(tb), rg.scalar(-0.7))?
+        let rc = rg.matmul(ra, rb)?
+        rg.forward()?
+        assert_tensor_close(out[0], rg.read(rc)?.to_owned(), 1e-5, 1e-5)
+    }
+    assert mm_cache.compilations() == 1 && mm_cache.cache_hits() == 2
+
+    // 3. Concat along symbolic axis T automatically forces Exact so zero mid-tensor padding leaks!
+    let sg_cat = SymbolicGraph.new()
+    let ca = sg_cat.input(SymbolicShape.new([.Static(2), .Sym("T"), .Static(3)]))
+    let cb = sg_cat.input(SymbolicShape.new([.Static(2), .Sym("T"), .Static(3)]))
+    let cc = sg_cat.concat(ca, cb, 1)?
+    sg_cat.set_outputs([cc])?
+    let cat_cache = ShapeBucketCache.new(sg_cat, 4, .PowerOfTwo { min_size: 4 })?
+    let t_a = Tensor.uniform([2, 5, 3], 1.0, 2.0, mut rng)?
+    let t_b = Tensor.uniform([2, 5, 3], -2.0, -1.0, mut rng)?
+    let cat_out = cat_cache.run([t_a.clone(), t_b.clone()])?
+    let rg_c = Graph.new()
+    let r_cat = rg_c.concat([rg_c.input(t_a), rg_c.input(t_b)], 1)?
+    rg_c.forward()?
+    assert cat_out[0].shape().eq([2, 10, 3])
+    assert_tensor_close(cat_out[0], rg_c.read(r_cat)?.to_owned(), 1e-6, 1e-6)
+
+    // 4. Cross-axis Reshape merging symbolic dim T with outer Static(2) forces Exact cleanly!
+    let sg_flat = SymbolicGraph.new()
+    let fx = sg_flat.input(SymbolicShape.new([.Static(2), .Sym("T"), .Static(3)]))
+    let fy = sg_flat.reshape(
+        fx,
+        SymbolicShape.new([SymDim.mul(.Static(2), .Sym("T")), .Static(3)]),
+    )?
+    sg_flat.set_outputs([fy])?
+    let flat_cache = ShapeBucketCache.new(sg_flat, 4, .PowerOfTwo { min_size: 4 })?
+    let f_in = Tensor.uniform([2, 5, 3], 0.5, 1.5, mut rng)?
+    let f_out = flat_cache.run([f_in.clone()])?
+    assert f_out[0].shape().eq([10, 3])
+    assert f_out[0].data().eq(f_in.data())
+}

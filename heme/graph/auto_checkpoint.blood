@@ -21,8 +21,26 @@ pub struct AutoCheckpointPlan {
     pub estimated_saved_bytes: u64
 }
 
+priv fn ac_is_multi_output_linalg(op: LinalgOp) -> bool {
+    op is .Slogdet | .Qr(_) | .Svd(_) | .Eigh
+}
+
+priv fn ac_is_rematerializable_step(step: Step) -> bool {
+    if step.dtype != .F32 { return false }
+    match step.op {
+        .Leaf(_) => true
+        .QuantizedLeaf(_) | .SparseLeaf(_) | .Structured24Leaf(_) => false
+        .Cast(_, _) => false
+        .AuxOutput(_, _) => false
+        .Linalg { op: lop, .. } => !ac_is_multi_output_linalg(lop)
+        op if step_is_control_flow(op) => false
+        _ => true
+    }
+}
+
 priv fn ac_is_heavy_op(op: Op) -> bool {
-    op is .Matmul(_, _)
+    match op {
+        .Matmul(_, _)
         | .QuantizedMatmul { .. }
         | .SparseMatmul { .. }
         | .Structured24Matmul { .. }
@@ -31,11 +49,10 @@ priv fn ac_is_heavy_op(op: Op) -> bool {
         | .Unfold3d(_, _)
         | .Fold3d(_, _)
         | .LogSoftmax(_, _)
-        | .Linalg { .. }
-        | .Fft { .. }
-        | .Cond(_)
-        | .WhileLoop(_)
-        | .Scan(_)
+        | .Fft { .. } => true
+        .Linalg { op: lop, .. } => !ac_is_multi_output_linalg(lop)
+        _ => false
+    }
 }
 
 priv fn ac_step_bytes(steps: [Step], slot: u64) -> u64 {
@@ -70,9 +87,10 @@ priv fn ac_is_valid_segment_span(
     end: u64,
 ) -> bool {
     if start >= end { return false }
-    if is_leaf_like(steps[end].op) { return false }
+    if is_leaf_like(steps[end].op) || !ac_is_rematerializable_step(steps[end]) { return false }
     let interior_computed: u64 = 0
     for k in start..end {
+        if !ac_is_rematerializable_step(steps[k]) { return false }
         if is_leaf_like(steps[k].op) { continue }
         interior_computed += 1
         if last_use[k] > end { return false }
@@ -113,7 +131,9 @@ priv fn ac_discover_layers(
 ) -> Vec<LayerBlock> {
     let steps = g.steps.view_of()
     let has_any_heavy = for i in 0..loss_slot {
-        if reachable[i] && ac_is_heavy_op(steps[i].op) { break true }
+        if reachable[i] && ac_is_rematerializable_step(steps[i]) && ac_is_heavy_op(steps[i].op) {
+            break true
+        }
     } else {
         false
     }
@@ -121,7 +141,7 @@ priv fn ac_discover_layers(
     let layers: Vec<LayerBlock> = []
     let i: u64 = 0
     while i < loss_slot {
-        if !reachable[i] || is_leaf_like(steps[i].op) {
+        if !reachable[i] || is_leaf_like(steps[i].op) || !ac_is_rematerializable_step(steps[i]) {
             i += 1
             continue
         }
@@ -131,20 +151,29 @@ priv fn ac_discover_layers(
         let computed_in_block: u64 = 1
         let max_interior_use: u64 = 0
         let found_end: Option<u64> = .None
+        let hit_barrier = false
 
         while cur + 1 < loss_slot {
             if !is_leaf_like(steps[cur].op) && last_use[cur] > max_interior_use {
                 max_interior_use = last_use[cur]
+            }
+            if !ac_is_rematerializable_step(steps[cur + 1]) {
+                hit_barrier = true
+                break
             }
             cur += 1
             if !reachable[cur] || is_leaf_like(steps[cur].op) { continue }
             computed_in_block += 1
             if ac_is_heavy_op(steps[cur].op) { heavy_seen = true }
 
-            // Check if the next reachable computed op begins a new heavy layer.
+            // Check if the next reachable computed op begins a new heavy layer or hits a barrier.
             let next_is_heavy = false
             let peek = cur + 1
             while peek < loss_slot {
+                if !ac_is_rematerializable_step(steps[peek]) {
+                    next_is_heavy = true
+                    break
+                }
                 if reachable[peek] && !is_leaf_like(steps[peek].op) {
                     next_is_heavy = ac_is_heavy_op(steps[peek].op)
                     break
@@ -173,9 +202,9 @@ priv fn ac_discover_layers(
             })
             i = end_slot + 1
         } else {
-            // Try closing at the last valid single-exit point before loss_slot.
+            // Try closing at the last valid single-exit point before any barrier or loss_slot.
             let fallback_end: Option<u64> = .None
-            let scan_end = loss_slot - 1
+            let scan_end = if hit_barrier { cur } else { loss_slot - 1 }
             while scan_end > start {
                 if reachable[scan_end] && ac_is_valid_segment_span(steps, last_use, start, scan_end) {
                     fallback_end = .Some(scan_end)
@@ -192,7 +221,7 @@ priv fn ac_discover_layers(
                 })
                 i = end_slot + 1
             } else {
-                break
+                i = if hit_barrier { cur + 1 } else { start + 1 }
             }
         }
     }
@@ -274,9 +303,12 @@ pub fn Graph.auto_checkpoint_plan(
                 let target_end = std.num.min(idx + n, layers.len()) - 1
                 let start = layers[idx].start
                 let end_idx = target_end
-                while end_idx + 1 < layers.len()
+                // Never merge across a non-rematerializable barrier: shrink back to the
+                // furthest valid boundary at or before target_end, else try expanding only
+                // while all steps in the span remain rematerializable.
+                while end_idx > idx
                     && !ac_is_valid_segment_span(steps, last_use.view_of(), start, layers[end_idx].end) {
-                    end_idx += 1
+                    end_idx -= 1
                 }
                 let end = layers[end_idx].end
                 if ac_is_valid_segment_span(steps, last_use.view_of(), start, end) {
@@ -382,12 +414,40 @@ pub fn Graph.apply_auto_checkpoint(
     plan
 }
 
+priv fn ac_loss_uses_aux_output(g: Graph, loss: Node) -> bool {
+    let limit = loss.slot + 1
+    let steps = g.steps.view_of()
+    let reachable = Vec.filled(limit, false)
+    reachable[loss.slot] = true
+    for rev in 0..limit {
+        let i = limit - 1 - rev
+        if !reachable[i] { continue }
+        let op = steps[i].op
+        if op is .AuxOutput(_, _) { return true }
+        let (ins, arity) = op_input_slots(op)
+        for k in 0..arity {
+            if ins[k] < limit { reachable[ins[k]] = true }
+        }
+        if step_is_control_flow(op) {
+            for s in collect_control_flow_inputs(g, op) {
+                if s < limit { reachable[s] = true }
+            }
+        }
+    }
+    false
+}
+
 /// Convenience helper combining `Graph.apply_auto_checkpoint` and `Graph.backward_checkpointed`.
+/// Falls back cleanly to `Graph.backward(loss)` when no safe checkpoint segments are selected
+/// or when `loss` depends on multi-output `.AuxOutput` nodes.
 pub fn Graph.backward_auto_checkpointed(
     mut g: Graph,
     loss: Node,
     policy: CheckpointPolicy,
 ) -> Gradients fails { Error } {
-    let _ = g.apply_auto_checkpoint(loss, policy)?
+    let plan = g.apply_auto_checkpoint(loss, policy)?
+    if plan.segments.is_empty() || ac_loss_uses_aux_output(g, loss) {
+        return g.backward(loss)?
+    }
     g.backward_checkpointed(loss)?
 }
