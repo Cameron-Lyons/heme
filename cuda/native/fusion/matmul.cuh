@@ -95,7 +95,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
             }
         }
 
-        // Pattern C: When raw matmul output is dead, fuse RowBias (+ optional ReLU) into cuBLASLt SASS!
+        // Pattern C: When raw matmul output is dead, fuse RowBias (+ optional ReLU / GELU / SiLU)!
         if (st.elide_dead && eff_B == 1) {
             const uint64_t n1 = st.next_op(i + 1);
             if (n1 < st.count && is_row_bcast_2d(st.slots[n1].spec, HE_ADD, uint64_t(eff_M), N) &&
@@ -103,7 +103,8 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                 const uint64_t bias_slot = st.slots[n1].spec.b;
                 const float *pbias = st.slots[bias_slot].data;
                 const uint64_t n2 = st.next_op(n1 + 1);
-                if (n2 < st.count && is_flat_unary_op(st.slots[n2].spec, HE_RELU, uint64_t(eff_M) * N) &&
+                const uint64_t total_out = uint64_t(eff_M) * N;
+                if (n2 < st.count && is_flat_unary_op(st.slots[n2].spec, HE_RELU, total_out) &&
                     st.slots[n2].spec.a == n1 &&
                     st.dead_after(i, n2) && st.dead_after(n1, n2) &&
                     st.lt->supports_epilogue(eff_M, eff_N, eff_K, trans_a, trans_b, LT_EPI_RELU_BIAS, pbias)) {
@@ -121,6 +122,102 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                     task.run = [=](cudaStream_t stream, unsigned st_idx) -> int {
                         return lt->run_gemm(stream, st_idx, eff_M, eff_N, eff_K, 1,
                                             trans_a, trans_b, LT_EPI_RELU_BIAS, pa, pb, pbias, out);
+                    };
+                    st.emit(std::move(task));
+                    i = n2 + 1;
+                    return true;
+                }
+                if (n2 < st.count && is_flat_unary_op(st.slots[n2].spec, HE_GELU, total_out) &&
+                    st.slots[n2].spec.a == n1 &&
+                    st.dead_after(i, n2) && st.dead_after(n1, n2)) {
+                    if (st.lt->allows_approx_gelu() &&
+                        st.lt->supports_epilogue(eff_M, eff_N, eff_K, trans_a, trans_b,
+                                                 LT_EPI_GELU_BIAS, pbias)) {
+                        st.elided_slots[i] = 1;
+                        st.elided_slots[n1] = 1;
+                        FusedTask task;
+                        st.add_read(task, a_slot);
+                        st.add_read(task, b_slot);
+                        st.add_read(task, bias_slot);
+                        task.writes = {i, n1, n2};
+                        CublasLtEngine *lt = st.lt;
+                        const float *pa = st.slots[a_slot].data;
+                        const float *pb = st.slots[b_slot].data;
+                        float *out = st.slots[n2].data;
+                        task.run = [=](cudaStream_t stream, unsigned st_idx) -> int {
+                            return lt->run_gemm(stream, st_idx, eff_M, eff_N, eff_K, 1,
+                                                trans_a, trans_b, LT_EPI_GELU_BIAS, pa, pb, pbias, out);
+                        };
+                        st.emit(std::move(task));
+                        i = n2 + 1;
+                        return true;
+                    }
+                    if ((N & 3) == 0 && aligned16(st.slots[i].data) &&
+                        aligned16(pbias) && aligned16(st.slots[n2].data)) {
+                        st.elided_slots[n1] = 1;
+                        FusedTask task;
+                        st.add_read(task, a_slot);
+                        st.add_read(task, b_slot);
+                        st.add_read(task, bias_slot);
+                        task.writes = {i, n1, n2};
+                        CublasLtEngine *lt = st.lt;
+                        cublasHandle_t blas = st.blas;
+                        const HemeSpec spec_copy = s;
+                        const float *pa = st.slots[a_slot].data;
+                        const float *pb = st.slots[b_slot].data;
+                        float *mm_out = st.slots[i].data;
+                        float *out = st.slots[n2].data;
+                        const uint64_t rows_u = uint64_t(eff_M), quads_u = N >> 2;
+                        task.run = [=](cudaStream_t stream, unsigned st_idx) -> int {
+                            int rc = lt->run_gemm(stream, st_idx, eff_M, eff_N, eff_K, 1,
+                                                  trans_a, trans_b, LT_EPI_NONE, pa, pb, nullptr, mm_out);
+                            if (rc != HE_OK) {
+                                if (st_idx != 0) return HE_BLAS;
+                                rc = matmul(blas, spec_copy, pa, pb, mm_out, trans_a, trans_b);
+                                if (rc != HE_OK) return rc;
+                            }
+                            dim3 grid, block;
+                            make_grid2d(rows_u, quads_u, grid, block, 4);
+                            bias_gelu_vec4_kernel<<<grid, block, 0, stream>>>(
+                                rows_u, quads_u, mm_out, pbias, nullptr, out);
+                            return status(cudaGetLastError());
+                        };
+                        st.emit(std::move(task));
+                        i = n2 + 1;
+                        return true;
+                    }
+                }
+                if (n2 < st.count && is_flat_unary_op(st.slots[n2].spec, HE_SILU, total_out) &&
+                    st.slots[n2].spec.a == n1 &&
+                    st.dead_after(n1, n2) && (N & 3) == 0 &&
+                    aligned16(st.slots[i].data) && aligned16(pbias) && aligned16(st.slots[n2].data)) {
+                    st.elided_slots[n1] = 1;
+                    FusedTask task;
+                    st.add_read(task, a_slot);
+                    st.add_read(task, b_slot);
+                    st.add_read(task, bias_slot);
+                    task.writes = {i, n1, n2};
+                    CublasLtEngine *lt = st.lt;
+                    cublasHandle_t blas = st.blas;
+                    const HemeSpec spec_copy = s;
+                    const float *pa = st.slots[a_slot].data;
+                    const float *pb = st.slots[b_slot].data;
+                    float *mm_out = st.slots[i].data;
+                    float *out = st.slots[n2].data;
+                    const uint64_t rows_u = uint64_t(eff_M), quads_u = N >> 2;
+                    task.run = [=](cudaStream_t stream, unsigned st_idx) -> int {
+                        int rc = lt->run_gemm(stream, st_idx, eff_M, eff_N, eff_K, 1,
+                                              trans_a, trans_b, LT_EPI_NONE, pa, pb, nullptr, mm_out);
+                        if (rc != HE_OK) {
+                            if (st_idx != 0) return HE_BLAS;
+                            rc = matmul(blas, spec_copy, pa, pb, mm_out, trans_a, trans_b);
+                            if (rc != HE_OK) return rc;
+                        }
+                        dim3 grid, block;
+                        make_grid2d(rows_u, quads_u, grid, block, 4);
+                        bias_silu_vec4_kernel<<<grid, block, 0, stream>>>(
+                            rows_u, quads_u, mm_out, pbias, nullptr, out);
+                        return status(cudaGetLastError());
                     };
                     st.emit(std::move(task));
                     i = n2 + 1;

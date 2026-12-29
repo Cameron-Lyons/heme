@@ -71,6 +71,23 @@ struct Reference {
         return heme::run_eager(*this, slots, count);
     }
 
+    int begin_profile(const heme::Slot *, uint64_t) { return HE_OK; }
+
+    int profile_step(const heme::Slot *, uint64_t, const HemeSpec &s,
+                     const float *a, const float *b, const float *c, float *out,
+                     uint64_t *elapsed_ns) {
+        const auto t0 = std::chrono::steady_clock::now();
+        HE_TRY(compute(s, a, b, c, out));
+        const auto t1 = std::chrono::steady_clock::now();
+        *elapsed_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        return HE_OK;
+    }
+
+    static int allreduce_mean(Reference **, float **, size_t, uint64_t) {
+        return HE_UNSUPPORTED;
+    }
+
     bool slot_elided(uint64_t, uint8_t, uint64_t) const { return false; }
 
     int execute_train(const heme::Slot *slots, uint64_t size,

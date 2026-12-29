@@ -1,0 +1,375 @@
+/// Tests for Session lr=0, set_hyperparam, memory_stats, profile, GpuAmpTrainer, GpuEma,
+/// GpuMultiStep, and DynamicSession against the native reference HAL library.
+namespace heme.cuda
+
+priv fn has_ref_backend(path: str) -> bool needs { Native } fails { Error } {
+    let res = try device_count(path)
+    match res {
+        .Ok(_) => true
+        .Err(.Load) => false
+        .Err(e) => fail e
+    }
+}
+
+test "Session.set_lr accepts 0.0, set_hyperparam mutates scalar Data leaves, and telemetry works" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let g = heme.Graph.new()
+        let x = g.input(heme.Tensor.new([4, 3], [
+            1.0, -0.5, 0.25,
+            -0.25, 1.5, -1.0,
+            0.5, 0.75, -0.5,
+            -1.0, 0.25, 1.0,
+        ])?)
+        let y = g.data(heme.Tensor.new([4, 2], [
+            0.5, -0.5,
+            1.0, 0.0,
+            -0.25, 0.75,
+            0.25, -1.0,
+        ])?)
+        let temp = g.hyperparam(1.0)
+        let w1 = g.named_parameter("w1", heme.Tensor.new([3, 8], Vec.from_fn(24) { i =>
+            (i.to_f32() - 12.0) * 0.05
+        })?)?
+        let w2 = g.named_parameter("w2", heme.Tensor.new([8, 2], Vec.from_fn(16) { i =>
+            (i.to_f32() - 8.0) * 0.05
+        })?)?
+        let h1 = g.relu(g.matmul(x, w1)?)?
+        let h2 = g.gelu(h1)?
+        let pred = g.mul(g.matmul(h2, w2)?, temp)?
+        let loss = g.mse(pred, y)?
+        g.minimize(loss, .Sgd { lr: 0.1 })?
+
+        // Compare memory_stats unpooled vs pooled.
+        let s_unpooled = Session.open_with(
+            g, ref_path, 0, SessionOptions { enable_buffer_pool: false },
+        )?
+        defer Session.close(move s_unpooled)
+        let st_unpooled = s_unpooled.memory_stats()?
+        assert st_unpooled.total_slots > 0
+        assert st_unpooled.pooled_arena_bytes == 0
+        assert st_unpooled.saved_bytes == 0
+        assert st_unpooled.peak_bytes == st_unpooled.dedicated_bytes
+
+        let s_pooled = Session.open_with(
+            g, ref_path, 0, SessionOptions { enable_buffer_pool: true },
+        )?
+        defer Session.close(move s_pooled)
+        let st_pooled = s_pooled.memory_stats()?
+        assert st_pooled.total_slots == st_unpooled.total_slots
+        assert st_pooled.pooled_arena_bytes > 0
+        assert st_pooled.saved_bytes > 0
+        assert st_pooled.peak_bytes < st_unpooled.peak_bytes
+
+        // set_lr(0.0) and set_group_lr(0, 0.0) are valid and leave weights unchanged.
+        let w1_before = s_unpooled.read(w1)?
+        s_unpooled.set_lr(0.0)?
+        s_unpooled.set_group_lr(0, 0.0)?
+        let _ = s_unpooled.train_step()?
+        let w1_after = s_unpooled.read(w1)?
+        assert w1_before.data().eq(w1_after.data())
+
+        // Negative or NaN lr must still be rejected.
+        let neg_lr = try {
+            s_unpooled.set_lr(-0.01)?
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert neg_lr
+
+        // set_hyperparam mutates scalar Data leaf in place and validates constraints.
+        s_unpooled.forward_to(pred)?
+        let p_t1 = s_unpooled.read(pred)?
+        s_unpooled.set_hyperparam(temp, 2.5)?
+        s_unpooled.forward_to(pred)?
+        let p_t25 = s_unpooled.read(pred)?
+        for i in 0..p_t1.numel() {
+            assert (p_t25.data()[i] - p_t1.data()[i] * 2.5).abs() < 0.0001
+        }
+        let non_scalar_hp = try {
+            s_unpooled.set_hyperparam(y, 1.0)?
+            false
+        } catch { heme.Error.NotScalar => true, _ => ? }
+        assert non_scalar_hp
+        let non_data_hp = try {
+            s_unpooled.set_hyperparam(loss, 1.0)?
+            false
+        } catch { heme.Error.ReadOnly => true, _ => ? }
+        assert non_data_hp
+        let nan_hp = try {
+            s_unpooled.set_hyperparam(temp, std.f32.NAN)?
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert nan_hp
+
+        // Device profiling via profile() and profile_to().
+        let rep = s_unpooled.profile_to(pred)?
+        assert rep.steps.len() == pred.index() + 1
+        let top = rep.top_slowest(3)
+        assert top.len() == 3
+        let formatted = rep.to_string()
+        assert formatted.contains("DeviceProfileReport")
+        assert formatted.contains("[w1]")
+        // Profiled output must match forward_to output.
+        let p_prof = s_unpooled.read(pred)?
+        for i in 0..p_t25.numel() {
+            assert (p_prof.data()[i] - p_t25.data()[i]).abs() < 0.0001
+        }
+        let full_rep = s_unpooled.profile()?
+        assert full_rep.steps.len() == g.steps().len()
+    }
+}
+
+test "GpuAmpTrainer scales loss dynamically, matches CPU AmpTrainer, and backs off on overflow" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x_val = heme.Tensor.new([2, 3], [1.0, -0.5, 0.25, -0.75, 0.5, 1.0])?
+        let y_val = heme.Tensor.new([2, 1], [0.8, -0.4])?
+        let w_init = heme.Tensor.new([3, 1], [0.3, -0.2, 0.5])?
+
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x_val.clone())
+        let yc = g_cpu.data(y_val.clone())
+        let wc = g_cpu.parameter(w_init.clone())
+        let lc = g_cpu.mse(g_cpu.matmul(xc, wc)?, yc)?
+        let scaler = heme.GradScaler.new(16.0, 2.0, 0.5, 2)?
+        let cpu_amp = heme.AmpTrainer.new(
+            mut g_cpu, lc, .Adam { lr: 0.05 }, heme.TrainConfig {}, scaler,
+        )?
+
+        let g_gpu = heme.Graph.new()
+        let xg = g_gpu.input(x_val.clone())
+        let yg = g_gpu.data(y_val.clone())
+        let wg = g_gpu.parameter(w_init.clone())
+        let lg = g_gpu.mse(g_gpu.matmul(xg, wg)?, yg)?
+        let gpu_amp = GpuAmpTrainer.open(
+            mut g_gpu,
+            lg,
+            .Adam { lr: 0.05 },
+            heme.TrainConfig {},
+            scaler,
+            ref_path,
+            0,
+            SessionOptions { math_mode: .Fp16 },
+        )?
+        defer GpuAmpTrainer.close(move gpu_amp)
+
+        // Two finite steps grow the dynamic loss scale 16 -> 32.
+        for _ in 0..3 {
+            let oc = cpu_amp.step(mut g_cpu)?
+            let og = gpu_amp.step()?
+            assert oc.stepped && og.stepped
+            assert (oc.loss - og.loss).abs() < 0.01
+            assert og.scale == oc.scale
+        }
+        assert gpu_amp.applied_steps() == 3
+        assert gpu_amp.skipped_steps() == 0
+        assert gpu_amp.current_scale() == 32.0
+
+        // Inject NaN input -> must catch NonFinite atomically, leave weights intact, and back off 32 -> 16!
+        let w_before_nan = gpu_amp.read(wg)?
+        gpu_amp.assign(xg, heme.Tensor.new([2, 3], [std.f32.NAN, 0.0, 0.0, 0.0, 0.0, 0.0])?)?
+        let overflow_out = gpu_amp.step()?
+        assert !overflow_out.stepped
+        assert overflow_out.scale == 16.0
+        assert gpu_amp.skipped_steps() == 1
+        let w_after_nan = gpu_amp.read(wg)?
+        assert w_before_nan.data().eq(w_after_nan.data())
+
+        // Restore valid input -> training resumes smoothly at scale 16.
+        gpu_amp.assign(xg, x_val)?
+        let recovered = gpu_amp.step()?
+        assert recovered.stepped
+        assert recovered.loss.is_finite()
+        assert gpu_amp.applied_steps() == 4
+    }
+}
+
+test "GpuEma tracks device parameters, swaps shadows in for eval, and restores live weights" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let g = heme.Graph.new()
+        let x = g.input(heme.Tensor.new([2, 2], [1.0, 2.0, -1.0, 0.5])?)
+        let y = g.data(heme.Tensor.new([2, 1], [1.0, -0.5])?)
+        let w = g.parameter(heme.Tensor.new([2, 1], [0.5, -0.5])?)
+        let pred = g.matmul(x, w)?
+        let loss = g.mse(pred, y)?
+        g.minimize(loss, .Sgd { lr: 0.2 })?
+
+        let s = Session.open(g, ref_path, 0)?
+        defer Session.close(move s)
+
+        let ema = GpuEma.new(s, 0.9)?
+        assert ema.decay() == 0.9
+        assert ema.updates() == 0
+        assert !ema.is_applied()
+
+        let cpu_ema = heme.Ema.new(g, 0.9)?
+        for _ in 0..5 {
+            let _ = g.train_step()?
+            let _ = s.train_step()?
+            cpu_ema.update(g)?
+            ema.update(s)?
+        }
+        assert ema.updates() == 5
+
+        let live_w = s.read(w)?
+        ema.apply_to(mut s)?
+        assert ema.is_applied()
+        let applied_w = s.read(w)?
+        let expected_shadow = cpu_ema.shadow_values()[0]
+        for i in 0..expected_shadow.numel() {
+            assert (applied_w.data()[i] - expected_shadow.data()[i]).abs() < 0.0001
+        }
+
+        ema.restore(mut s)?
+        assert !ema.is_applied()
+        let restored_w = s.read(w)?
+        assert restored_w.data().eq(live_w.data())
+    }
+}
+
+priv fn build_two_opt_graph(mut g: heme.Graph) -> (
+    heme.Node,
+    heme.Node,
+    heme.Node,
+    heme.MultiOptimizerStep,
+    heme.MultiOptimizerStep,
+) fails { heme.Error } {
+    let x = g.input(heme.Tensor.new([2, 2], [1.0, -0.5, 0.5, 1.0])?)
+    let a = g.parameter(heme.Tensor.new([2, 2], [0.4, -0.3, 0.2, 0.5])?)
+    let b = g.parameter(heme.Tensor.new([2, 2], [-0.2, 0.6, 0.3, -0.4])?)
+    let t1 = g.data(heme.Tensor.new([2, 2], [1.0, 0.0, 0.0, 1.0])?)
+    let t2 = g.data(heme.Tensor.new([2, 2], [0.5, 0.5, -0.5, 0.5])?)
+    let h1 = g.matmul(x, a)?
+    let h2 = g.matmul(h1, b)?
+    let loss_a = g.mse(h1, t1)?
+    let loss_b = g.mse(h2, t2)?
+    let step_a = g.add_optimizer(loss_a, [a], .Adam { lr: 0.05 }, heme.TrainConfig {})?
+    let step_b = g.add_optimizer(loss_b, [b], .Sgd { lr: 0.1, momentum: 0.5 }, heme.TrainConfig {})?
+    (x, a, b, step_a, step_b)
+}
+
+test "GpuMultiStep executes alternating multi-objective steps in exact parity with CPU" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let g_cpu = heme.Graph.new()
+        let (_, ac, bc, sa_c, sb_c) = build_two_opt_graph(mut g_cpu)?
+        let g_gpu = heme.Graph.new()
+        let (xg, ag, bg, sa_g, sb_g) = build_two_opt_graph(mut g_gpu)?
+
+        let s = Session.open_with(
+            g_gpu, ref_path, 0, SessionOptions { enable_buffer_pool: true },
+        )?
+        defer Session.close(move s)
+        let gpu_a = GpuMultiStep.new(s, sa_g)?
+        let gpu_b = GpuMultiStep.new(s, sb_g)?
+
+        for _ in 0..6 {
+            let la_c = sa_c.step(mut g_cpu)?
+            let la_g = gpu_a.step(mut s)?
+            assert (la_c - la_g).abs() < 0.0001
+            let lb_c = sb_c.step(mut g_cpu)?
+            let lb_g = gpu_b.step(mut s)?
+            assert (lb_c - lb_g).abs() < 0.0001
+        }
+        let wa_c = g_cpu.read(ac)?
+        let wb_c = g_cpu.read(bc)?
+        let wa_g = s.read(ag)?
+        let wb_g = s.read(bg)?
+        for i in 0..wa_c.numel() {
+            assert (wa_c.data()[i] - wa_g.data()[i]).abs() < 0.0001
+            assert (wb_c.data()[i] - wb_g.data()[i]).abs() < 0.0001
+        }
+
+        // Verify lr=0.0 works on GpuMultiStep and NonFinite leaves params unchanged.
+        gpu_a.set_lr(mut s, 0.0)?
+        let _ = gpu_a.step(mut s)?
+        assert s.read(ag)?.data().eq(wa_g.data())
+
+        s.assign(xg, heme.Tensor.new([2, 2], [std.f32.NAN, 0.0, 0.0, 0.0])?)?
+        let failed = try {
+            let _ = gpu_b.step(mut s)?
+            false
+        } catch { Error.NonFinite => true, _ => ? }
+        assert failed
+        assert s.read(bg)?.data().eq(wb_g.data())
+    }
+}
+
+priv fn dyn_square_add_builder(
+    mut g: heme.Graph,
+    ins: [heme.Node],
+) -> Result<Vec<heme.Node>, heme.Error> {
+    try {
+        let sq = g.square(ins[0])?
+        let out = g.add(sq, ins[1])?
+        [out]
+    }
+}
+
+test "DynamicSession caches shapes with LRU eviction and matches DynamicGraph" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let zero_err = try {
+            let bad = DynamicSession.empty(0, ref_path, 0, SessionOptions {})?
+            DynamicSession.close(move bad)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert zero_err
+
+        let ds = DynamicSession.new(2, ref_path, 0, SessionOptions {}, dyn_square_add_builder)?
+        defer DynamicSession.close(move ds)
+        let dg = heme.DynamicGraph.new(2, dyn_square_add_builder)?
+
+        let a1 = heme.Tensor.new([2, 3], [1.0, 2.0, 3.0, -1.0, 0.5, 2.0])?
+        let b1 = heme.Tensor.new([2, 3], [0.5, -0.5, 1.0, 2.0, 0.0, -1.0])?
+        let o1_gpu = ds.run([a1.clone(), b1.clone()])?
+        let o1_cpu = dg.run([a1.clone(), b1.clone()])?
+        assert ds.cache_misses() == 1 && ds.cache_hits() == 0
+        assert o1_gpu[0].data().eq(o1_cpu[0].data())
+
+        // Cache hit on same shape with different values!
+        let a1b = heme.Tensor.new([2, 3], [2.0, -1.0, 0.0, 3.0, 1.0, -2.0])?
+        let o1b_gpu = ds.run([a1b.clone(), b1.clone()])?
+        let o1b_cpu = dg.run([a1b.clone(), b1.clone()])?
+        assert ds.cache_misses() == 1 && ds.cache_hits() == 1
+        assert o1b_gpu[0].data().eq(o1b_cpu[0].data())
+
+        // Second shape fills capacity 2.
+        let a2 = heme.Tensor.new([1, 4], [1.0, 2.0, 3.0, 4.0])?
+        let b2 = heme.Tensor.new([1, 4], [4.0, 3.0, 2.0, 1.0])?
+        let o2_gpu = ds.run([a2.clone(), b2.clone()])?
+        let o2_cpu = dg.run([a2.clone(), b2.clone()])?
+        assert ds.cache_misses() == 2 && ds.cache_hits() == 1
+        assert o2_gpu[0].data().eq(o2_cpu[0].data())
+
+        // Re-touch [2, 3] so [1, 4] becomes LRU victim, then insert [3, 2] -> evicts [1, 4].
+        let _ = ds.run([a1.clone(), b1.clone()])?
+        assert ds.cache_hits() == 2
+        let a3 = heme.Tensor.new([3, 2], [1.0, -1.0, 2.0, -2.0, 0.5, 0.5])?
+        let b3 = heme.Tensor.new([3, 2], [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])?
+        let o3_gpu = ds.run([a3.clone(), b3.clone()])?
+        let o3_cpu = dg.run([a3.clone(), b3.clone()])?
+        assert ds.cache_misses() == 3 && ds.cache_hits() == 2
+        for i in 0..o3_cpu[0].numel() {
+            assert (o3_gpu[0].data()[i] - o3_cpu[0].data()[i]).abs() < 0.0001
+        }
+        let cached = ds.cached_shapes()
+        assert cached.len() == 2
+        assert cached[0][0].view_of().eq([3, 2])
+        assert cached[1][0].view_of().eq([2, 3])
+
+        ds.clear()
+        assert ds.cached_shapes().is_empty()
+    }
+}

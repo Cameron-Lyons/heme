@@ -19,7 +19,9 @@ static int load_api(const char *path, void **out_lib, const HemeApi **out_api) {
     if (!api || api->abi != HEME_ABI || api->spec_size != sizeof(HemeSpec) ||
         !api->open || !api->close || !api->append || !api->update ||
         !api->forward || !api->train || !api->write || !api->read ||
-        !api->set_options || !api->device_count || !api->device_info) {
+        !api->set_options || !api->device_count || !api->device_info ||
+        !api->memory_stats || !api->profile || !api->train_subset ||
+        !api->allreduce_mean) {
         dlclose(lib);
         return HE_ABI;
     }
@@ -135,4 +137,70 @@ int heme_device_info(
     if (len > 0 && name != NULL) memcpy(name, info.name, len);
     *name_len = (uint64_t)len;
     return HE_OK;
+}
+
+int heme_memory_stats(
+    uint64_t handle,
+    uint64_t *total_slots,
+    uint64_t *dedicated_bytes,
+    uint64_t *pooled_arena_bytes,
+    uint64_t *peak_bytes,
+    uint64_t *saved_bytes
+) {
+    Session *s = (Session *)(uintptr_t)handle;
+    HemeMemoryStats st;
+    memset(&st, 0, sizeof(st));
+    int status = s->api->memory_stats(s->context, &st);
+    if (status != HE_OK) return status;
+    *total_slots = st.total_slots;
+    *dedicated_bytes = st.dedicated_bytes;
+    *pooled_arena_bytes = st.pooled_arena_bytes;
+    *peak_bytes = st.peak_bytes;
+    *saved_bytes = st.saved_bytes;
+    return HE_OK;
+}
+
+int heme_profile(
+    uint64_t handle,
+    uint64_t count,
+    uint64_t *step_ns,
+    size_t step_ns_len,
+    uint64_t *total_ns
+) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (count > step_ns_len) return HE_INVALID;
+    return s->api->profile(s->context, count, step_ns, total_ns);
+}
+
+int heme_train_subset(
+    uint64_t handle,
+    uint64_t objective,
+    const uint64_t *targets,
+    size_t targets_len,
+    const uint64_t *sources,
+    size_t sources_len,
+    float *loss
+) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (targets_len != sources_len) return HE_INVALID;
+    return s->api->train_subset(s->context, objective, targets, sources, targets_len, loss);
+}
+
+int heme_allreduce_mean(const uint64_t *handles, size_t count, uint64_t slot) {
+    if (!handles || count == 0) return HE_INVALID;
+    Session *first = (Session *)(uintptr_t)handles[0];
+    if (!first || !first->api || !first->api->allreduce_mean) return HE_UNSUPPORTED;
+    void **ctxs = (void **)malloc(count * sizeof(void *));
+    if (!ctxs) return HE_ALLOC;
+    for (size_t i = 0; i < count; ++i) {
+        Session *cur = (Session *)(uintptr_t)handles[i];
+        if (!cur || cur->api != first->api) {
+            free(ctxs);
+            return HE_INVALID;
+        }
+        ctxs[i] = cur->context;
+    }
+    int status = first->api->allreduce_mean(ctxs, count, slot);
+    free(ctxs);
+    return status;
 }

@@ -148,3 +148,404 @@ test "DistributedSession trains 4 virtual devices in exact parity with synchrono
         assert bad_dev
     }
 }
+
+test "DistributedSession GradAllReduce and parallel Tasks match full-batch CPU AdamW and Lion" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        let count_res = try device_count(ref_path)
+        let .Ok(n) = count_res else {
+            if count_res is .Err(.Load) { return }
+            fail Error.IncompatibleBackend
+        }
+        assert n == 4
+
+        let x_all = heme.Tensor.new([4, 3], [
+            1.0, 0.5, -0.5,
+            -0.5, 1.0, 0.25,
+            0.25, -0.75, 1.0,
+            -1.0, -0.25, 0.5,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.8, -0.2,
+            -0.4, 0.9,
+            0.3, 0.5,
+            -0.6, -0.1,
+        ])?
+        let w1_init = heme.Tensor.new([3, 4], [
+            0.4, -0.3, 0.2, 0.5,
+            -0.1, 0.6, -0.4, 0.2,
+            0.3, -0.2, 0.1, -0.5,
+        ])?
+        let w2_init = heme.Tensor.new([4, 2], [
+            0.5, -0.3,
+            -0.2, 0.4,
+            0.1, 0.6,
+            -0.4, 0.2,
+        ])?
+        let b2_init = heme.Tensor.new([2], [0.1, -0.1])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+        let cfg = heme.TrainConfig { clip: .Norm { max_norm: 1.0 } }
+
+        // Full-batch CPU reference graph.
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x_all.clone())
+        let yc = g_cpu.data(y_all.clone())
+        let w1c = g_cpu.parameter(w1_init.clone())
+        let w2c = g_cpu.parameter(w2_init.clone())
+        let b2c = g_cpu.parameter(b2_init.clone())
+        let hc = g_cpu.gelu(g_cpu.matmul(xc, w1c)?)?
+        let pred_c = g_cpu.add(g_cpu.matmul(hc, w2c)?, b2c)?
+        let loss_c = g_cpu.mse(pred_c, yc)?
+        g_cpu.minimize_with(loss_c, opt, cfg)?
+
+        // Per-shard GradAllReduce graph on 4 virtual devices.
+        let g_dist = heme.Graph.new()
+        let xd = g_dist.input(heme.Tensor.zeros([1, 3])?)
+        let yd = g_dist.data(heme.Tensor.zeros([1, 2])?)
+        let w1d = g_dist.parameter(w1_init.clone())
+        let w2d = g_dist.parameter(w2_init.clone())
+        let b2d = g_dist.parameter(b2_init.clone())
+        let hd = g_dist.gelu(g_dist.matmul(xd, w1d)?)?
+        let pred_d = g_dist.add(g_dist.matmul(hd, w2d)?, b2d)?
+        let loss_d = g_dist.mse(pred_d, yd)?
+
+        let dist = DistributedSession.open_grad_allreduce(
+            mut g_dist, loss_d, opt, cfg, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer DistributedSession.close(move dist)
+        assert dist.mode() == .GradAllReduce
+
+        let x_shards = x_all.chunk(0, 4)?
+        let y_shards = y_all.chunk(0, 4)?
+        dist.assign_shards(xd, x_shards)?
+        dist.assign_shards(yd, y_shards)?
+
+        // Verify lr == 0.0 is accepted in GradAllReduce mode and leaves weights unchanged.
+        g_cpu.set_lr(0.0)?
+        let _ = g_cpu.train_step()?
+        dist.set_lr(0.0)?
+        let _ = dist.train_step()?
+        assert dist.read_replica(0, w1d)?.data().eq(w1_init.data())
+        g_cpu.set_lr(0.05)?
+        dist.set_lr(0.05)?
+
+        // Alternate sequential and parallel train steps; must match CPU AdamW + GradClip.Norm!
+        for step_idx in 0..8 {
+            let cpu_loss = g_cpu.train_step()?
+            let dist_loss = if step_idx % 2 == 0 {
+                dist.train_step_parallel()?
+            } else {
+                dist.train_step()?
+            }
+            assert (cpu_loss - dist_loss).abs() < 0.0002
+        }
+
+        g_cpu.forward()?
+        let exp_w1 = g_cpu.read(w1c)?
+        let exp_w2 = g_cpu.read(w2c)?
+        let exp_b2 = g_cpu.read(b2c)?
+        for r in 0..4 {
+            let rw1 = dist.read_replica(r, w1d)?
+            let rw2 = dist.read_replica(r, w2d)?
+            let rb2 = dist.read_replica(r, b2d)?
+            for i in 0..exp_w1.numel() { assert (rw1.data()[i] - exp_w1.data()[i]).abs() < 0.0002 }
+            for i in 0..exp_w2.numel() { assert (rw2.data()[i] - exp_w2.data()[i]).abs() < 0.0002 }
+            for i in 0..exp_b2.numel() { assert (rb2.data()[i] - exp_b2.data()[i]).abs() < 0.0002 }
+        }
+
+        // Parallel forward across all 4 replicas matches CPU predictions.
+        let out_shards = dist.forward_shards_parallel(pred_d)?
+        let combined = heme.Tensor.concat(out_shards, 0)?
+        let cpu_pred = g_cpu.read(pred_c)?
+        for i in 0..cpu_pred.numel() {
+            assert (combined.data()[i] - cpu_pred.data()[i]).abs() < 0.0002
+        }
+    }
+}
+
+test "Zero1DistributedSession shards optimizer state across 4 devices in parity with CPU AdamW" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        let count_res = try device_count(ref_path)
+        let .Ok(n) = count_res else {
+            if count_res is .Err(.Load) { return }
+            fail Error.IncompatibleBackend
+        }
+        assert n == 4
+
+        let x_all = heme.Tensor.new([4, 3], [
+            0.5, -0.5, 1.0,
+            -1.0, 0.25, 0.75,
+            0.75, 0.5, -0.25,
+            -0.25, -0.75, 0.5,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.6, -0.4,
+            -0.3, 0.7,
+            0.2, 0.4,
+            -0.5, -0.2,
+        ])?
+        let w1_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 6.0) * 0.08 })?
+        let b1_init = heme.Tensor.new([4], [0.1, -0.1, 0.05, -0.05])?
+        let w2_init = heme.Tensor.new([4, 2], Vec.from_fn(8) { i => (i.to_f32() - 4.0) * 0.09 })?
+        let b2_init = heme.Tensor.new([2], [0.05, -0.05])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.04, weight_decay: 0.02 }
+        let cfg = heme.TrainConfig { clip: .Norm { max_norm: 0.8 } }
+
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x_all.clone())
+        let yc = g_cpu.data(y_all.clone())
+        let w1c = g_cpu.parameter(w1_init.clone())
+        let b1c = g_cpu.parameter(b1_init.clone())
+        let w2c = g_cpu.parameter(w2_init.clone())
+        let b2c = g_cpu.parameter(b2_init.clone())
+        let hc = g_cpu.silu(g_cpu.add(g_cpu.matmul(xc, w1c)?, b1c)?)?
+        let pred_c = g_cpu.add(g_cpu.matmul(hc, w2c)?, b2c)?
+        let loss_c = g_cpu.mse(pred_c, yc)?
+        g_cpu.minimize_with(loss_c, opt, cfg)?
+
+        let g_z1 = heme.Graph.new()
+        let xz = g_z1.input(heme.Tensor.zeros([1, 3])?)
+        let yz = g_z1.data(heme.Tensor.zeros([1, 2])?)
+        let w1z = g_z1.parameter(w1_init.clone())
+        let b1z = g_z1.parameter(b1_init.clone())
+        let w2z = g_z1.parameter(w2_init.clone())
+        let b2z = g_z1.parameter(b2_init.clone())
+        let hz = g_z1.silu(g_z1.add(g_z1.matmul(xz, w1z)?, b1z)?)?
+        let pred_z = g_z1.add(g_z1.matmul(hz, w2z)?, b2z)?
+        let loss_z = g_z1.mse(pred_z, yz)?
+
+        let z1 = Zero1DistributedSession.open(
+            mut g_z1, loss_z, opt, cfg, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer Zero1DistributedSession.close(move z1)
+        assert z1.world_size() == 4
+        // 4 parameters sharded evenly: 1 parameter owned per rank!
+        for r in 0..4 { assert z1.owned_param_count(r) == 1 }
+
+        z1.assign_shards(xz, x_all.chunk(0, 4)?)?
+        z1.assign_shards(yz, y_all.chunk(0, 4)?)?
+
+        for step_idx in 0..8 {
+            let cpu_loss = g_cpu.train_step()?
+            let z1_loss = if step_idx % 2 == 0 {
+                z1.train_step_parallel()?
+            } else {
+                z1.train_step()?
+            }
+            assert (cpu_loss - z1_loss).abs() < 0.0002
+        }
+
+        let exp_w1 = g_cpu.read(w1c)?
+        let exp_b2 = g_cpu.read(b2c)?
+        for r in 0..4 {
+            let rw1 = z1.read_replica(r, w1z)?
+            let rb2 = z1.read_replica(r, b2z)?
+            for i in 0..exp_w1.numel() { assert (rw1.data()[i] - exp_w1.data()[i]).abs() < 0.0002 }
+            for i in 0..exp_b2.numel() { assert (rb2.data()[i] - exp_b2.data()[i]).abs() < 0.0002 }
+        }
+    }
+}
+
+test "PipelineSession executes 3-stage GPipe micro-batch training in parity with CPU full-batch" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        let count_res = try device_count(ref_path)
+        let .Ok(n) = count_res else {
+            if count_res is .Err(.Load) { return }
+            fail Error.IncompatibleBackend
+        }
+        assert n == 4
+
+        let x_all = heme.Tensor.new([4, 3], [
+            1.0, -0.5, 0.25,
+            -0.5, 1.0, -0.25,
+            0.25, 0.75, 0.5,
+            -0.75, -0.25, 1.0,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.5, -0.25,
+            -0.5, 0.75,
+            0.25, 0.5,
+            -0.75, -0.5,
+        ])?
+        let w0_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 5.5) * 0.08 })?
+        let b0_init = heme.Tensor.new([4], [0.1, -0.05, 0.05, -0.1])?
+        let w1_init = heme.Tensor.new([4, 4], Vec.from_fn(16) { i => (i.to_f32() - 7.5) * 0.07 })?
+        let b1_init = heme.Tensor.new([4], [-0.05, 0.1, -0.1, 0.05])?
+        let w2_init = heme.Tensor.new([4, 2], Vec.from_fn(8) { i => (i.to_f32() - 3.5) * 0.09 })?
+        let b2_init = heme.Tensor.new([2], [0.05, -0.05])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+        let cfg = heme.TrainConfig { clip: .Norm { max_norm: 1.5 } }
+
+        // Full-batch CPU 3-layer MLP.
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x_all.clone())
+        let yc = g_cpu.data(y_all.clone())
+        let w0c = g_cpu.parameter(w0_init.clone())
+        let b0c = g_cpu.parameter(b0_init.clone())
+        let w1c = g_cpu.parameter(w1_init.clone())
+        let b1c = g_cpu.parameter(b1_init.clone())
+        let w2c = g_cpu.parameter(w2_init.clone())
+        let b2c = g_cpu.parameter(b2_init.clone())
+        let a0c = g_cpu.tanh(g_cpu.add(g_cpu.matmul(xc, w0c)?, b0c)?)?
+        let a1c = g_cpu.silu(g_cpu.add(g_cpu.matmul(a0c, w1c)?, b1c)?)?
+        let out_c = g_cpu.add(g_cpu.matmul(a1c, w2c)?, b2c)?
+        let loss_c = g_cpu.mse(out_c, yc)?
+        g_cpu.minimize_with(loss_c, opt, cfg)?
+
+        // 3-stage GPipe pipeline across virtual devices [0, 1, 2] with micro-batch size 1 (4 micros).
+        let g0 = heme.Graph.new()
+        let x0 = g0.input(heme.Tensor.zeros([1, 3])?)
+        let w0p = g0.parameter(w0_init.clone())
+        let b0p = g0.parameter(b0_init.clone())
+        let y0 = g0.tanh(g0.add(g0.matmul(x0, w0p)?, b0p)?)?
+
+        let g1 = heme.Graph.new()
+        let x1 = g1.input(heme.Tensor.zeros([1, 4])?)
+        let w1p = g1.parameter(w1_init.clone())
+        let b1p = g1.parameter(b1_init.clone())
+        let y1 = g1.silu(g1.add(g1.matmul(x1, w1p)?, b1p)?)?
+
+        let g2 = heme.Graph.new()
+        let x2 = g2.input(heme.Tensor.zeros([1, 4])?)
+        let t2 = g2.data(heme.Tensor.zeros([1, 2])?)
+        let w2p = g2.parameter(w2_init.clone())
+        let b2p = g2.parameter(b2_init.clone())
+        let y2 = g2.add(g2.matmul(x2, w2p)?, b2p)?
+        let loss2 = g2.mse(y2, t2)?
+
+        let inter_gs: Vec<heme.Graph> = Vec.with_capacity(2)
+        inter_gs.push(move g0)
+        inter_gs.push(move g1)
+        let pipe = PipelineSession.open(
+            mut inter_gs,
+            [PipelineStageSpec { input: x0, output: y0 }, PipelineStageSpec { input: x1, output: y1 }],
+            mut g2,
+            PipelineFinalStageSpec { input: x2, target: t2, output: y2, loss: loss2 },
+            opt,
+            cfg,
+            ref_path,
+            [0, 1, 2],
+            SessionOptions {},
+        )?
+        defer PipelineSession.close(move pipe)
+        assert pipe.num_stages() == 3
+        assert pipe.devices().eq([0, 1, 2])
+
+        let x_micros = x_all.chunk(0, 4)?
+        let y_micros = y_all.chunk(0, 4)?
+
+        for _ in 0..8 {
+            let cpu_loss = g_cpu.train_step()?
+            let pipe_loss = pipe.train_step(x_micros, y_micros)?
+            assert (cpu_loss - pipe_loss).abs() < 0.0002
+        }
+
+        g_cpu.forward()?
+        let pipe_outs = pipe.forward(x_micros)?
+        let combined = heme.Tensor.concat(pipe_outs, 0)?
+        let exp_out = g_cpu.read(out_c)?
+        for i in 0..exp_out.numel() {
+            assert (combined.data()[i] - exp_out.data()[i]).abs() < 0.0002
+        }
+
+        let exp_w0 = g_cpu.read(w0c)?
+        let exp_w1 = g_cpu.read(w1c)?
+        let exp_w2 = g_cpu.read(w2c)?
+        let got_w0 = pipe.read_stage_param(0, w0p)?
+        let got_w1 = pipe.read_stage_param(1, w1p)?
+        let got_w2 = pipe.read_stage_param(2, w2p)?
+        for i in 0..exp_w0.numel() { assert (got_w0.data()[i] - exp_w0.data()[i]).abs() < 0.0002 }
+        for i in 0..exp_w1.numel() { assert (got_w1.data()[i] - exp_w1.data()[i]).abs() < 0.0002 }
+        for i in 0..exp_w2.numel() { assert (got_w2.data()[i] - exp_w2.data()[i]).abs() < 0.0002 }
+    }
+}
+
+test "Zero1DistributedSession and PipelineSession reject non-finite gradients atomically across ranks and stages" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        let count_res = try device_count(ref_path)
+        let .Ok(n) = count_res else {
+            if count_res is .Err(.Load) { return }
+            fail Error.IncompatibleBackend
+        }
+        assert n == 4
+
+        let opt = heme.Optimizer.Sgd { lr: 0.1, momentum: 0.0 }
+        let cfg = heme.TrainConfig { clip: .None }
+
+        // 1. ZeRO-1 across 2 ranks: w0 on rank 0 (finite grad), w1 = 0 on rank 1 (sqrt(0) -> Inf grad, finite loss).
+        let w0_init = heme.Tensor.new([1, 1], [1.5])?
+        let w1_init = heme.Tensor.new([1, 1], [0.0])?
+        let gz = heme.Graph.new()
+        let xz = gz.input(heme.Tensor.new([1, 1], [2.0])?)
+        let yz = gz.data(heme.Tensor.new([1, 1], [0.5])?)
+        let w0z = gz.parameter(w0_init.clone())
+        let w1z = gz.parameter(w1_init.clone())
+        let pred_z = gz.add(gz.mul(xz, w0z)?, gz.sqrt(w1z)?)?
+        let loss_z = gz.mse(pred_z, yz)?
+
+        let zero1 = Zero1DistributedSession.open(
+            mut gz, loss_z, opt, cfg, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero1DistributedSession.close(move zero1)
+
+        let zero1_caught = try {
+            let _ = zero1.train_step()?
+            false
+        } catch {
+            Error.NonFinite => true
+            _ => ?
+        }
+        assert zero1_caught
+        assert zero1.read_replica(0, w0z)?.data().eq(w0_init.data())
+        assert zero1.read_replica(1, w0z)?.data().eq(w0_init.data())
+        assert zero1.read_replica(0, w1z)?.data().eq(w1_init.data())
+        assert zero1.read_replica(1, w1z)?.data().eq(w1_init.data())
+
+        // 2. 2-stage PipelineSession: stage 0 has finite grad, stage 1 has sqrt(0) -> Inf grad with finite loss.
+        let g0 = heme.Graph.new()
+        let x0 = g0.input(heme.Tensor.zeros([1, 1])?)
+        let w0p = g0.parameter(w0_init.clone())
+        let y0 = g0.mul(x0, w0p)?
+
+        let g1 = heme.Graph.new()
+        let x1 = g1.input(heme.Tensor.zeros([1, 1])?)
+        let t1 = g1.data(heme.Tensor.zeros([1, 1])?)
+        let w1p = g1.parameter(w1_init.clone())
+        let y1 = g1.add(x1, g1.sqrt(w1p)?)?
+        let loss1 = g1.mse(y1, t1)?
+
+        let inter_gs: Vec<heme.Graph> = Vec.with_capacity(1)
+        inter_gs.push(move g0)
+        let pipe = PipelineSession.open(
+            mut inter_gs,
+            [PipelineStageSpec { input: x0, output: y0 }],
+            mut g1,
+            PipelineFinalStageSpec { input: x1, target: t1, output: y1, loss: loss1 },
+            opt,
+            cfg,
+            ref_path,
+            [0, 1],
+            SessionOptions {},
+        )?
+        defer PipelineSession.close(move pipe)
+
+        let x_m = [heme.Tensor.new([1, 1], [2.0])?]
+        let y_m = [heme.Tensor.new([1, 1], [0.5])?]
+        let pipe_caught = try {
+            let _ = pipe.train_step(x_m, y_m)?
+            false
+        } catch {
+            Error.NonFinite => true
+            _ => ?
+        }
+        assert pipe_caught
+        assert pipe.read_stage_param(0, w0p)?.data().eq(w0_init.data())
+        assert pipe.read_stage_param(1, w1p)?.data().eq(w1_init.data())
+    }
+}

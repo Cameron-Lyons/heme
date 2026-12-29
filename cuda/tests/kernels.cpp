@@ -297,9 +297,9 @@ void exercise_softmax_vec4() {
         const float fsc = 1.0f / std::sqrt(float(Dh));
         launch({(T + 15) / 16, H, B}, {32, 4, 1}, [&] {
             if (interleaved)
-                heme::flash_attn_fwd_kernel<32, true>(B, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
+                heme::flash_attn_fwd_kernel<32, true>(B, H, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
             else
-                heme::flash_attn_fwd_kernel<32, false>(B, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
+                heme::flash_attn_fwd_kernel<32, false>(B, H, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
         });
         auto idx = [&](uint32_t b, uint32_t h, uint32_t t, uint32_t d) {
             return interleaved ? ((size_t(b) * T + t) * H + h) * Dh + d
@@ -1127,6 +1127,341 @@ void exercise_buffer_pool() {
     assert(pinned.logical_floats == 6 * 1024);
 }
 
+template <unsigned Dh, bool Interleaved>
+void check_flash_attn_fwd_bwd(uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
+                              bool causal, bool pass_saved_lse) {
+    const size_t q_n = size_t(B) * Hq * Tq * Dh;
+    const size_t kv_n = size_t(B) * Hkv * Tk * Dh;
+    std::vector<float> Q(q_n), K(kv_n), V(kv_n), O(q_n, 0.0f), dO(q_n);
+    std::vector<float> LSE(size_t(B) * Hq * Tq, 0.0f);
+    std::vector<float> LSE_tmp(size_t(B) * Hq * Tq, 0.0f);
+    std::vector<float> D_tmp(size_t(B) * Hq * Tq, 0.0f);
+    std::vector<float> dQ(q_n, -9.0f), dK(kv_n, -9.0f), dV(kv_n, -9.0f);
+    for (size_t i = 0; i < q_n; ++i) {
+        Q[i] = float(int((i * 5) % 13) - 6) * 0.12f;
+        dO[i] = float(int((i * 11) % 15) - 7) * 0.1f;
+    }
+    for (size_t i = 0; i < kv_n; ++i) {
+        K[i] = float(int((i * 3) % 11) - 5) * 0.12f;
+        V[i] = float(int((i * 7) % 17) - 8) * 0.08f;
+    }
+    std::vector<float> fmask;
+    const float *mask_ptr = nullptr;
+    uint32_t mask_rows = 1;
+    if (causal) {
+        fmask.assign(size_t(Tq) * Tk, 0.0f);
+        for (uint32_t r = 0; r < Tq; ++r) {
+            for (uint32_t c = r + 1; c < Tk; ++c) {
+                fmask[size_t(r) * Tk + c] = -std::numeric_limits<float>::infinity();
+            }
+        }
+        mask_ptr = fmask.data();
+        mask_rows = Tq;
+    }
+    const float fsc = 1.0f / std::sqrt(float(Dh));
+    const uint32_t br = (Dh == 128) ? 8u : 16u;
+    const uint32_t bc = (Dh == 128) ? 8u : 16u;
+
+    launch({(Tq + br - 1) / br, Hq, B}, {32, 4, 1}, [&] {
+        heme::flash_attn_fwd_kernel<Dh, Interleaved>(
+            B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), &fsc, mask_ptr, mask_rows,
+            O.data(), pass_saved_lse ? LSE.data() : nullptr);
+    });
+    launch({(Tq + br - 1) / br, Hq, B}, {32, 4, 1}, [&] {
+        heme::flash_attn_bwd_dq_kernel<Dh, Interleaved>(
+            B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), O.data(), dO.data(),
+            &fsc, mask_ptr, mask_rows, pass_saved_lse ? LSE.data() : nullptr,
+            dQ.data(), pass_saved_lse ? nullptr : LSE_tmp.data(), D_tmp.data());
+    });
+    const float *lse_ref_ptr = pass_saved_lse ? LSE.data() : LSE_tmp.data();
+    launch({(Tk + bc - 1) / bc, Hkv, B}, {32, 4, 1}, [&] {
+        heme::flash_attn_bwd_dkv_kernel<Dh, Interleaved>(
+            B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), dO.data(),
+            lse_ref_ptr, D_tmp.data(), &fsc, mask_ptr, mask_rows, dK.data(), dV.data());
+    });
+
+    auto q_idx = [&](uint32_t b, uint32_t h, uint32_t t, uint32_t d) {
+        return Interleaved ? ((size_t(b) * Tq + t) * Hq + h) * Dh + d
+                           : ((size_t(b) * Hq + h) * Tq + t) * Dh + d;
+    };
+    auto kv_idx = [&](uint32_t b, uint32_t h, uint32_t t, uint32_t d) {
+        return Interleaved ? ((size_t(b) * Tk + t) * Hkv + h) * Dh + d
+                           : ((size_t(b) * Hkv + h) * Tk + t) * Dh + d;
+    };
+
+    const uint32_t group = Hq / Hkv;
+    std::vector<double> ref_dQ(q_n, 0.0), ref_dK(kv_n, 0.0), ref_dV(kv_n, 0.0);
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t h = 0; h < Hq; ++h) {
+            const uint32_t hkv = h / group;
+            for (uint32_t tq = 0; tq < Tq; ++tq) {
+                std::vector<double> scores(Tk, -1e300);
+                double mx = -1e300;
+                for (uint32_t tk = 0; tk < Tk; ++tk) {
+                    if (causal && tk > tq) continue;
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < Dh; ++d) {
+                        dot += double(Q[q_idx(b, h, tq, d)]) * double(K[kv_idx(b, hkv, tk, d)]);
+                    }
+                    scores[tk] = dot * double(fsc);
+                    if (scores[tk] > mx) mx = scores[tk];
+                }
+                double sum = 0.0;
+                std::vector<double> probs(Tk, 0.0);
+                for (uint32_t tk = 0; tk < Tk; ++tk) {
+                    if (causal && tk > tq) continue;
+                    probs[tk] = std::exp(scores[tk] - mx);
+                    sum += probs[tk];
+                }
+                for (uint32_t tk = 0; tk < Tk; ++tk) probs[tk] /= sum;
+
+                std::vector<double> o_ref(Dh, 0.0);
+                double Di = 0.0;
+                for (uint32_t d = 0; d < Dh; ++d) {
+                    for (uint32_t tk = 0; tk < Tk; ++tk) o_ref[d] += probs[tk] * double(V[kv_idx(b, hkv, tk, d)]);
+                    close(O[q_idx(b, h, tq, d)], static_cast<float>(o_ref[d]), 1e-4f);
+                    Di += double(dO[q_idx(b, h, tq, d)]) * o_ref[d];
+                }
+
+                for (uint32_t tk = 0; tk < Tk; ++tk) {
+                    double dp = 0.0;
+                    for (uint32_t d = 0; d < Dh; ++d) {
+                        dp += double(dO[q_idx(b, h, tq, d)]) * double(V[kv_idx(b, hkv, tk, d)]);
+                        ref_dV[kv_idx(b, hkv, tk, d)] += probs[tk] * double(dO[q_idx(b, h, tq, d)]);
+                    }
+                    const double ds = probs[tk] * (dp - Di) * double(fsc);
+                    for (uint32_t d = 0; d < Dh; ++d) {
+                        ref_dQ[q_idx(b, h, tq, d)] += ds * double(K[kv_idx(b, hkv, tk, d)]);
+                        ref_dK[kv_idx(b, hkv, tk, d)] += ds * double(Q[q_idx(b, h, tq, d)]);
+                    }
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < q_n; ++i) close(dQ[i], static_cast<float>(ref_dQ[i]), 1e-4f);
+    for (size_t i = 0; i < kv_n; ++i) {
+        close(dK[i], static_cast<float>(ref_dK[i]), 1e-4f);
+        close(dV[i], static_cast<float>(ref_dV[i]), 1e-4f);
+    }
+}
+
+void exercise_flash_attn_upgrades() {
+    // Dh=32 GQA (Hq=4, Hkv=2), causal, non-interleaved, saved LSE.
+    check_flash_attn_fwd_bwd<32, false>(1, 4, 2, 18, 18, true, true);
+    // Dh=64 GQA (Hq=4, Hkv=2), non-causal, interleaved, recomputed LSE (lse_in=nullptr).
+    check_flash_attn_fwd_bwd<64, true>(1, 4, 2, 10, 14, false, false);
+    // Dh=128 sub-tiled (Hq=2, Hkv=1 MQA), causal, both layouts, saved & recomputed LSE.
+    check_flash_attn_fwd_bwd<128, false>(1, 2, 1, 10, 10, true, true);
+    check_flash_attn_fwd_bwd<128, true>(1, 2, 1, 9, 11, false, false);
+}
+
+void exercise_implicit_gemm_conv2d() {
+    constexpr uint64_t B = 2, H = 5, W = 6, C_in = 3, C_out = 5;
+    constexpr uint64_t kh = 2, kw = 3, sh = 1, sw = 2, ph = 1, pw = 1, dh = 2, dw = 1;
+    const uint64_t eff_kh = (kh - 1) * dh + 1;
+    const uint64_t eff_kw = (kw - 1) * dw + 1;
+    const uint64_t out_h = (H + 2 * ph - eff_kh) / sh + 1;
+    const uint64_t out_w = (W + 2 * pw - eff_kw) / sw + 1;
+    const uint64_t M = B * out_h * out_w;
+    const uint64_t K = kh * kw * C_in;
+
+    std::vector<float> x(B * H * W * C_in), w(K * C_out), bias(C_out);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 13) - 6) * 0.25f;
+    for (size_t i = 0; i < w.size(); ++i) w[i] = float(int((i * 3) % 11) - 5) * 0.2f;
+    for (size_t i = 0; i < bias.size(); ++i) bias[i] = float(i) * 0.3f - 0.5f;
+
+    std::vector<float> out_b(M * C_out, -1.0f), out_nb(M * C_out, -1.0f);
+    launch({unsigned((C_out + 31) / 32), unsigned((M + 31) / 32), 1}, {16, 16, 1}, [&] {
+        heme::implicit_gemm_conv2d_kernel(
+            B, H, W, C_in, out_h, out_w, C_out, kh, kw, sh, sw, ph, pw, dh, dw,
+            x.data(), w.data(), bias.data(), out_b.data());
+        heme::implicit_gemm_conv2d_kernel(
+            B, H, W, C_in, out_h, out_w, C_out, kh, kw, sh, sw, ph, pw, dh, dw,
+            x.data(), w.data(), nullptr, out_nb.data());
+    });
+
+    HemeSpec su{};
+    su.op = HE_UNFOLD;
+    su.count = M * K;
+    su.rank = 4;
+    su.dims[0] = B; su.dims[1] = H; su.dims[2] = W; su.dims[3] = C_in;
+    su.rows = out_h; su.cols = out_w;
+    su.left[0] = kh; su.left[1] = kw; su.left[2] = sh; su.left[3] = ph;
+    su.left[4] = sw; su.left[5] = pw; su.left[6] = dh; su.left[7] = dw;
+
+    for (uint64_t m = 0; m < M; ++m) {
+        for (uint64_t oc = 0; oc < C_out; ++oc) {
+            double acc = 0.0;
+            for (uint64_t k = 0; k < K; ++k) {
+                acc += double(heme::window_value(su, m * K + k, x.data())) * double(w[k * C_out + oc]);
+            }
+            close(out_nb[m * C_out + oc], static_cast<float>(acc), 1e-4f);
+            close(out_b[m * C_out + oc], static_cast<float>(acc + bias[oc]), 1e-4f);
+        }
+    }
+}
+
+void exercise_rmsnorm_and_bias_act() {
+    // RMSNorm warp (cols=16) and block (cols=32) forward + backward.
+    constexpr uint64_t rows = 5, cols = 16, quads = cols / 4;
+    alignas(16) float x[rows * cols], sc[cols], dy[rows * cols];
+    alignas(16) float sq[rows * cols], norm[rows * cols], out[rows * cols], dx[rows * cols];
+    alignas(16) float dsc[cols]{};
+    float msq[rows]{}, stab[rows]{}, inv_r[rows]{};
+    for (uint64_t i = 0; i < rows * cols; ++i) {
+        x[i] = float(int(i % 17) - 8) * 0.25f;
+        dy[i] = float(int((i * 5) % 13) - 6) * 0.15f;
+    }
+    for (uint64_t c = 0; c < cols; ++c) sc[c] = 0.75f + float(c) * 0.05f;
+    const float eps = 1e-5f;
+
+    launch({2, 1, 1}, {32, 4, 1}, [&] {
+        heme::rmsnorm_full_vec4_warp_kernel<1>(
+            rows, quads, x, &eps, sc, sq, msq, stab, inv_r, norm, out);
+        heme::rmsnorm_bwd_dx_warp_kernel<1>(rows, quads, dy, norm, inv_r, sc, dx);
+    });
+    launch({1, 1, 1}, {4, 4, 1}, [&] {
+        heme::layernorm_bwd_dgb_kernel(rows, quads, dy, norm, dsc, nullptr);
+    });
+
+    alignas(16) float bout[rows * cols], bdx[rows * cols];
+    launch({rows, 1, 1}, {32, 1, 1}, [&] {
+        heme::rmsnorm_full_vec4_block_kernel<1>(
+            rows, quads, x, &eps, sc, nullptr, nullptr, nullptr, nullptr, nullptr, bout);
+        heme::rmsnorm_bwd_dx_block_kernel<1>(rows, quads, dy, norm, inv_r, sc, bdx);
+    });
+
+    std::vector<double> ref_dsc(cols, 0.0);
+    for (uint64_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (uint64_t c = 0; c < cols; ++c) ss += double(x[r * cols + c]) * double(x[r * cols + c]);
+        const double mean_sq = ss / double(cols);
+        const double ir = 1.0 / std::sqrt(mean_sq + double(eps));
+        close(msq[r], static_cast<float>(mean_sq));
+        close(stab[r], static_cast<float>(mean_sq + eps));
+        close(inv_r[r], static_cast<float>(ir));
+        double dot = 0.0;
+        for (uint64_t c = 0; c < cols; ++c) {
+            const double nv = double(x[r * cols + c]) * ir;
+            close(norm[r * cols + c], static_cast<float>(nv));
+            close(out[r * cols + c], static_cast<float>(nv * sc[c]));
+            close(bout[r * cols + c], static_cast<float>(nv * sc[c]));
+            dot += double(dy[r * cols + c]) * double(sc[c]) * nv;
+            ref_dsc[c] += double(dy[r * cols + c]) * nv;
+        }
+        const double m2 = dot / double(cols);
+        for (uint64_t c = 0; c < cols; ++c) {
+            const double nv = double(x[r * cols + c]) * ir;
+            const double ref_dx = (double(dy[r * cols + c]) * double(sc[c]) - nv * m2) * ir;
+            close(dx[r * cols + c], static_cast<float>(ref_dx), 1e-4f);
+            close(bdx[r * cols + c], static_cast<float>(ref_dx), 1e-4f);
+        }
+    }
+    for (uint64_t c = 0; c < cols; ++c) close(dsc[c], static_cast<float>(ref_dsc[c]), 1e-4f);
+
+    // Fused bias + GELU and bias + SiLU.
+    alignas(16) float bias_out[rows * cols], gelu_out[rows * cols], silu_out[rows * cols];
+    launch({1, 2, 1}, {4, 4, 1}, [&] {
+        heme::bias_gelu_vec4_kernel(rows, quads, x, sc, bias_out, gelu_out);
+        heme::bias_silu_vec4_kernel(rows, quads, x, sc, nullptr, silu_out);
+    });
+    for (uint64_t r = 0; r < rows; ++r) {
+        for (uint64_t c = 0; c < cols; ++c) {
+            const float v = x[r * cols + c] + sc[c];
+            close(bias_out[r * cols + c], v);
+            close(gelu_out[r * cols + c], heme::apply_unary(HE_GELU, v));
+            close(silu_out[r * cols + c], heme::apply_unary(HE_SILU, v));
+        }
+    }
+}
+
+void exercise_new_optimizers() {
+    constexpr uint64_t n = 13;
+    float g[n], m[n], v[n], vm[n], w[n], ga[n], mom[n];
+    float m_out[n], v_out[n], vm_out[n], w_out[n], ga_out[n], mom_out[n];
+    for (uint64_t i = 0; i < n; ++i) {
+        g[i] = float(int(i) - 6) * 0.2f;
+        m[i] = float(i) * 0.03f;
+        v[i] = float(i + 1) * 0.04f;
+        vm[i] = float(i + 1) * 0.05f;
+        w[i] = float(i) * 0.25f - 1.5f;
+        ga[i] = float(int(i) - 5) * 0.02f;
+        mom[i] = float(i) * 0.01f;
+    }
+    const float b1 = 0.9f, a1 = 0.1f, b2 = 0.999f, a2 = 0.001f;
+    const float c1 = 0.19f, c2 = 0.001999f, eps = 1e-8f, lr = 0.01f, wd = 0.05f;
+    const float alpha = 0.99f, oma = 0.01f, mom_c = 0.5f;
+    int flag = 0;
+
+    // AMSGrad with weight decay.
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::amsgrad_step_kernel(n, g, m, v, vm, w, m_out, v_out, vm_out, w_out,
+                                  &a1, &a2, &b1, &b2, &c1, &c2, &eps, &lr, &wd, 15u, &flag);
+    });
+    assert(flag == 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        const float mn = m[i] * b1 + g[i] * a1;
+        const float vn = v[i] * b2 + g[i] * g[i] * a2;
+        const float vmn = std::fmax(vm[i], vn);
+        const float wn = w[i] - ((mn / c1) / (std::sqrt(vmn / c2) + eps) + w[i] * wd) * lr;
+        close(m_out[i], mn);
+        close(v_out[i], vn);
+        close(vm_out[i], vmn);
+        close(w_out[i], wn);
+    }
+
+    // Lion with weight decay.
+    const float lb1 = 0.9f, la1 = 0.1f, lb2 = 0.99f, la2 = 0.01f;
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::lion_step_kernel(n, g, m, w, m_out, w_out,
+                               &lb1, &la1, &lb2, &la2, &lr, &wd, true, true, &flag);
+    });
+    assert(flag == 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        const float interp = m[i] * lb1 + g[i] * la1;
+        const float dir = interp > 0.0f ? 1.0f : (interp < 0.0f ? -1.0f : 0.0f);
+        close(m_out[i], m[i] * lb2 + g[i] * la2);
+        close(w_out[i], w[i] - (dir + w[i] * wd) * lr);
+    }
+
+    // Adagrad with weight decay.
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::adagrad_step_kernel(n, g, v, w, v_out, w_out, &eps, &lr, &wd, true, true, &flag);
+    });
+    assert(flag == 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        const float an = v[i] + g[i] * g[i];
+        close(v_out[i], an);
+        close(w_out[i], w[i] - (g[i] / (std::sqrt(an) + eps) + w[i] * wd) * lr);
+    }
+
+    // RMSprop centered + momentum + weight decay.
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::rmsprop_step_kernel(n, g, v, ga, mom, w, v_out, ga_out, mom_out, w_out,
+                                  &alpha, &oma, &eps, &mom_c, &lr, &wd, 15u, &flag);
+    });
+    assert(flag == 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        const float sqn = v[i] * alpha + g[i] * g[i] * oma;
+        const float gan = ga[i] * alpha + g[i] * oma;
+        const float var = std::fmax(sqn - gan * gan, 0.0f);
+        const float sd = g[i] / (std::sqrt(var) + eps);
+        const float mn = mom[i] * mom_c + sd;
+        close(v_out[i], sqn);
+        close(ga_out[i], gan);
+        close(mom_out[i], mn);
+        close(w_out[i], w[i] - (mn + w[i] * wd) * lr);
+    }
+
+    // NaN detection on Lion.
+    g[3] = NAN;
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::lion_step_kernel(n, g, m, w, m_out, w_out,
+                               &lb1, &la1, &lb2, &la2, &lr, nullptr, true, true, &flag);
+    });
+    assert(flag == 1);
+}
+
 } // namespace
 
 int main() {
@@ -1146,5 +1481,9 @@ int main() {
     exercise_extended_reductions();
     exercise_indexing_and_structural();
     exercise_buffer_pool();
+    exercise_flash_attn_upgrades();
+    exercise_implicit_gemm_conv2d();
+    exercise_rmsnorm_and_bias_act();
+    exercise_new_optimizers();
     std::puts("Passed synchronized host tests of CUDA kernel bodies.");
 }

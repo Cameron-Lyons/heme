@@ -167,6 +167,192 @@ __global__ void sgd_step_kernel(
     }
 }
 
+__global__ void amsgrad_step_kernel(
+    uint64_t n,
+    const float * __restrict__ grad,
+    const float * __restrict__ m_in,
+    const float * __restrict__ v_in,
+    const float * __restrict__ vmax_in,
+    const float * __restrict__ w_in,
+    float * __restrict__ m_out,
+    float * __restrict__ v_out,
+    float * __restrict__ vmax_out,
+    float * __restrict__ w_out,
+    const float * __restrict__ a1p,
+    const float * __restrict__ a2p,
+    const float * __restrict__ b1p,
+    const float * __restrict__ b2p,
+    const float * __restrict__ c1p,
+    const float * __restrict__ c2p,
+    const float * __restrict__ epsp,
+    const float * __restrict__ lrp,
+    const float * __restrict__ wdp,
+    uint32_t check_flags,
+    int *invalid) {
+    const float a1 = *a1p, a2 = *a2p, b1 = *b1p, b2 = *b2p;
+    const float inv_c1 = 1.0f / (*c1p), inv_c2 = 1.0f / (*c2p);
+    const float eps = *epsp, lr = *lrp;
+    const float wd = wdp ? *wdp : 0.0f;
+    const bool has_wd = wdp != nullptr;
+    const bool chk_m = (check_flags & 1u) != 0;
+    const bool chk_v = (check_flags & 2u) != 0;
+    const bool chk_vm = (check_flags & 4u) != 0;
+    const bool chk_w = (check_flags & 8u) != 0;
+
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        const float g = grad[i];
+        const float mn = m_in[i] * b1 + g * a1;
+        const float vn = v_in[i] * b2 + (g * g) * a2;
+        const float vp = vmax_in[i];
+        const float vmn = (vp != vp) ? vp : ((vn != vn) ? vn : (vp > vn ? vp : vn));
+        const float dir = (mn * inv_c1) / (sqrtf(vmn * inv_c2) + eps);
+        const float w = w_in[i];
+        const float delta = has_wd ? (dir + w * wd) : dir;
+        const float wn = w - delta * lr;
+        m_out[i] = mn;
+        v_out[i] = vn;
+        vmax_out[i] = vmn;
+        w_out[i] = wn;
+        if ((chk_m && !isfinite(mn)) || (chk_v && !isfinite(vn)) ||
+            (chk_vm && !isfinite(vmn)) || (chk_w && !isfinite(wn))) {
+            atomicExch(invalid, 1);
+        }
+    }
+}
+
+__global__ void lion_step_kernel(
+    uint64_t n,
+    const float * __restrict__ grad,
+    const float * __restrict__ m_in,
+    const float * __restrict__ w_in,
+    float * __restrict__ m_out,
+    float * __restrict__ w_out,
+    const float * __restrict__ b1p,
+    const float * __restrict__ a1p,
+    const float * __restrict__ b2p,
+    const float * __restrict__ a2p,
+    const float * __restrict__ lrp,
+    const float * __restrict__ wdp,
+    bool check_m,
+    bool check_w,
+    int *invalid) {
+    const float b1 = *b1p, a1 = *a1p, b2 = *b2p, a2 = *a2p;
+    const float lr = *lrp;
+    const float wd = wdp ? *wdp : 0.0f;
+    const bool has_wd = wdp != nullptr;
+
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        const float g = grad[i];
+        const float m = m_in[i];
+        const float w = w_in[i];
+        const float interp = m * b1 + g * a1;
+        const float dir = interp > 0.0f ? 1.0f : (interp < 0.0f ? -1.0f : (interp == 0.0f ? 0.0f : interp));
+        const float mn = m * b2 + g * a2;
+        const float delta = has_wd ? (dir + w * wd) : dir;
+        const float wn = w - delta * lr;
+        m_out[i] = mn;
+        w_out[i] = wn;
+        if ((check_m && !isfinite(mn)) || (check_w && !isfinite(wn))) {
+            atomicExch(invalid, 1);
+        }
+    }
+}
+
+__global__ void adagrad_step_kernel(
+    uint64_t n,
+    const float * __restrict__ grad,
+    const float * __restrict__ acc_in,
+    const float * __restrict__ w_in,
+    float * __restrict__ acc_out,
+    float * __restrict__ w_out,
+    const float * __restrict__ epsp,
+    const float * __restrict__ lrp,
+    const float * __restrict__ wdp,
+    bool check_acc,
+    bool check_w,
+    int *invalid) {
+    const float eps = *epsp, lr = *lrp;
+    const float wd = wdp ? *wdp : 0.0f;
+    const bool has_wd = wdp != nullptr;
+
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        const float g = grad[i];
+        const float w = w_in[i];
+        const float an = acc_in[i] + g * g;
+        const float dir = g / (sqrtf(an) + eps);
+        const float delta = has_wd ? (dir + w * wd) : dir;
+        const float wn = w - delta * lr;
+        acc_out[i] = an;
+        w_out[i] = wn;
+        if ((check_acc && !isfinite(an)) || (check_w && !isfinite(wn))) {
+            atomicExch(invalid, 1);
+        }
+    }
+}
+
+__global__ void rmsprop_step_kernel(
+    uint64_t n,
+    const float * __restrict__ grad,
+    const float * __restrict__ sq_in,
+    const float * __restrict__ gavg_in,
+    const float * __restrict__ mom_in,
+    const float * __restrict__ w_in,
+    float * __restrict__ sq_out,
+    float * __restrict__ gavg_out,
+    float * __restrict__ mom_out,
+    float * __restrict__ w_out,
+    const float * __restrict__ alphap,
+    const float * __restrict__ one_minus_ap,
+    const float * __restrict__ epsp,
+    const float * __restrict__ momp,
+    const float * __restrict__ lrp,
+    const float * __restrict__ wdp,
+    uint32_t check_flags,
+    int *invalid) {
+    const float alpha = *alphap, oma = *one_minus_ap, eps = *epsp, lr = *lrp;
+    const float mom = momp ? *momp : 0.0f;
+    const float wd = wdp ? *wdp : 0.0f;
+    const bool centered = gavg_in != nullptr;
+    const bool has_mom = mom_in != nullptr;
+    const bool has_wd = wdp != nullptr;
+    const bool chk_sq = (check_flags & 1u) != 0;
+    const bool chk_ga = (check_flags & 2u) != 0;
+    const bool chk_m = (check_flags & 4u) != 0;
+    const bool chk_w = (check_flags & 8u) != 0;
+
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        const float g = grad[i];
+        const float w = w_in[i];
+        const float sqn = sq_in[i] * alpha + (g * g) * oma;
+        sq_out[i] = sqn;
+        float var = sqn;
+        if (centered) {
+            const float gan = gavg_in[i] * alpha + g * oma;
+            gavg_out[i] = gan;
+            if (chk_ga && !isfinite(gan)) atomicExch(invalid, 1);
+            const float raw_var = sqn - gan * gan;
+            var = (raw_var != raw_var) ? raw_var : (raw_var > 0.0f ? raw_var : 0.0f);
+        }
+        const float step_dir = g / (sqrtf(var) + eps);
+        float dir = step_dir;
+        if (has_mom) {
+            dir = mom_in[i] * mom + step_dir;
+            mom_out[i] = dir;
+            if (chk_m && !isfinite(dir)) atomicExch(invalid, 1);
+        }
+        const float delta = has_wd ? (dir + w * wd) : dir;
+        const float wn = w - delta * lr;
+        w_out[i] = wn;
+        if ((chk_sq && !isfinite(sqn)) || (chk_w && !isfinite(wn))) {
+            atomicExch(invalid, 1);
+        }
+    }
+}
+
 __global__ void pack_validation_kernel(const int *invalid, const float *objective,
                                        HostValidation *dst) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {

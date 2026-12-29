@@ -3,6 +3,7 @@
 
 #include "math.hpp"
 #include "pool.hpp"
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <memory>
@@ -188,10 +189,23 @@ class Program {
     uint8_t phase = 0;
     HemeSessionOptions options{HE_MATH_PEDANTIC_F32, 0};
     bool pool_materialized = false;
+    uint64_t pool_arena_floats = 0;
     float *pool_arena = nullptr;
     std::vector<uint8_t> slot_dedicated;
     std::unique_ptr<Slot[]> slots;
     std::unique_ptr<Update[]> updates;
+
+    int ensure_dedicated(uint64_t slot_idx) {
+        if (!options.enable_buffer_pool || !pool_materialized) return HE_OK;
+        if (slot_idx >= size || slot_dedicated[slot_idx]) return HE_OK;
+        float *buffer = nullptr;
+        HE_TRY(runtime.allocate(&buffer, slots[slot_idx].spec.count));
+        runtime.invalidate_caches();
+        slots[slot_idx].data = buffer;
+        slot_dedicated[slot_idx] = 1;
+        lazy_count = 0;
+        return HE_OK;
+    }
 
     int materialize_pool(uint64_t pinned_slot = UINT64_MAX) {
         if (!options.enable_buffer_pool) return HE_OK;
@@ -201,6 +215,7 @@ class Program {
             if (plan.arena_floats > 0) {
                 HE_TRY(runtime.allocate(&pool_arena, plan.arena_floats));
             }
+            pool_arena_floats = plan.arena_floats;
             for (size_t i = 0; i < size; ++i) {
                 if (slots[i].data != nullptr) continue;
                 if (plan.dedicated[i]) {
@@ -220,12 +235,7 @@ class Program {
         // of the shared arena into a dedicated buffer so reverse-pass intermediates cannot
         // overwrite it before stage_validation reads *slots[objective].data.
         if (pinned_slot < size && !slot_dedicated[pinned_slot]) {
-            float *buffer = nullptr;
-            HE_TRY(runtime.allocate(&buffer, slots[pinned_slot].spec.count));
-            runtime.invalidate_caches();
-            slots[pinned_slot].data = buffer;
-            slot_dedicated[pinned_slot] = 1;
-            lazy_count = 0;
+            HE_TRY(ensure_dedicated(pinned_slot));
         }
         return HE_OK;
     }
@@ -352,6 +362,140 @@ class Program {
         return Runtime::device_info(device, out);
     }
 
+    static int memory_stats(void *ctx, HemeMemoryStats *out) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!out) return HE_INVALID;
+        uint64_t logical_bytes = 0;
+        uint64_t dedicated_bytes = 0;
+        uint64_t arena_bytes = 0;
+        for (size_t i = 0; i < p.size; ++i) {
+            logical_bytes += p.slots[i].spec.count * sizeof(float);
+        }
+        if (!p.options.enable_buffer_pool) {
+            dedicated_bytes = logical_bytes;
+            arena_bytes = 0;
+        } else if (p.pool_materialized) {
+            for (size_t i = 0; i < p.size; ++i) {
+                if (p.slot_dedicated[i]) {
+                    dedicated_bytes += p.slots[i].spec.count * sizeof(float);
+                }
+            }
+            arena_bytes = p.pool_arena_floats * sizeof(float);
+        } else {
+            const PoolPlan plan =
+                plan_buffer_pool(p.slots.get(), p.size, p.updates.get(), p.changes);
+            for (size_t i = 0; i < p.size; ++i) {
+                if (plan.dedicated[i]) {
+                    dedicated_bytes += p.slots[i].spec.count * sizeof(float);
+                }
+            }
+            arena_bytes = plan.arena_floats * sizeof(float);
+        }
+        const uint64_t peak_bytes = dedicated_bytes + arena_bytes;
+        const uint64_t saved_bytes = logical_bytes > peak_bytes ? (logical_bytes - peak_bytes) : 0;
+        out->total_slots = static_cast<uint64_t>(p.size);
+        out->dedicated_bytes = dedicated_bytes;
+        out->pooled_arena_bytes = arena_bytes;
+        out->peak_bytes = peak_bytes;
+        out->saved_bytes = saved_bytes;
+        return HE_OK;
+    }
+
+    static int profile(void *ctx, uint64_t count, uint64_t *step_ns, uint64_t *total_ns) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (count > p.size || p.size != p.capacity || !total_ns || (count > 0 && !step_ns))
+            return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        HE_TRY(p.materialize_pool());
+        p.lazy_count = 0;
+        HE_TRY(p.runtime.begin_profile(p.slots.get(), count));
+        const auto t_start = std::chrono::steady_clock::now();
+        uint64_t sum_ns = 0;
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto &s = p.slots[i].spec;
+            if (s.op == HE_LEAF) {
+                step_ns[i] = 0;
+                continue;
+            }
+            const float *rhs = has_b_operand(s.op) ? p.slots[s.b].data : nullptr;
+            const float *aux = has_c_operand(s.op) ? p.slots[s.c].data : nullptr;
+            uint64_t ns = 0;
+            HE_TRY(p.runtime.profile_step(p.slots.get(), i, s, p.slots[s.a].data, rhs, aux,
+                                          p.slots[i].data, &ns));
+            step_ns[i] = ns;
+            sum_ns += ns;
+        }
+        HE_TRY(p.runtime.sync());
+        const auto t_end = std::chrono::steady_clock::now();
+        const uint64_t wall_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+        *total_ns = wall_ns > sum_ns ? wall_ns : sum_ns;
+        return HE_OK;
+    }
+
+    static int train_subset(void *ctx, uint64_t objective,
+                            const uint64_t *targets, const uint64_t *sources, size_t count,
+                            float *loss) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!count || !targets || !sources || !loss || objective >= p.size ||
+            p.slots[objective].spec.count != 1 || p.size != p.capacity) {
+            return HE_INVALID;
+        }
+        std::vector<Update> sub(count);
+        uint64_t exec_limit = objective + 1;
+        for (size_t k = 0; k < count; ++k) {
+            const uint64_t t = targets[k];
+            const uint64_t src = sources[k];
+            if (t >= p.size || src >= p.size ||
+                p.slots[t].spec.op != HE_LEAF || p.slots[src].spec.op == HE_LEAF ||
+                p.slots[t].spec.count != p.slots[src].spec.count) {
+                return HE_INVALID;
+            }
+            for (size_t prev = 0; prev < k; ++prev) {
+                if (sub[prev].target == t || sub[prev].source == src) return HE_INVALID;
+            }
+            sub[k] = Update{t, src};
+            if (src + 1 > exec_limit) exec_limit = src + 1;
+        }
+        HE_TRY(p.runtime.activate());
+        HE_TRY(p.materialize_pool(objective));
+        for (size_t k = 0; k < count; ++k) {
+            HE_TRY(p.ensure_dedicated(sub[k].target));
+            HE_TRY(p.ensure_dedicated(sub[k].source));
+        }
+        p.lazy_count = 0;
+        HE_TRY(p.runtime.execute_train(p.slots.get(), exec_limit, sub.data(), count, objective));
+        HE_TRY(p.runtime.finish_validation(loss));
+        if (!std::isfinite(*loss)) return HE_NONFINITE;
+        p.runtime.invalidate_caches();
+        for (size_t k = 0; k < count; ++k) {
+            std::swap(p.slots[sub[k].target].data, p.slots[sub[k].source].data);
+        }
+        p.phase ^= 1;
+        return HE_OK;
+    }
+
+    static int allreduce_mean(void *const *contexts, size_t world_size, uint64_t slot) {
+        if (!contexts || world_size == 0) return HE_INVALID;
+        if (world_size == 1) return HE_OK;
+        auto *p0 = static_cast<Program *>(contexts[0]);
+        if (!p0 || slot >= p0->size || !p0->slots[slot].data) return HE_INVALID;
+        const uint64_t count = p0->slots[slot].spec.count;
+        std::vector<Runtime *> runtimes(world_size);
+        std::vector<float *> buffers(world_size);
+        for (size_t r = 0; r < world_size; ++r) {
+            auto *pr = static_cast<Program *>(contexts[r]);
+            if (!pr || slot >= pr->size || pr->slots[slot].spec.count != count ||
+                !pr->slots[slot].data) {
+                return HE_INVALID;
+            }
+            runtimes[r] = &pr->runtime;
+            buffers[r] = pr->slots[slot].data;
+            pr->lazy_count = 0;
+        }
+        return Runtime::allreduce_mean(runtimes.data(), buffers.data(), world_size, count);
+    }
+
 public:
     ~Program() {
         if (size || pool_arena) {
@@ -368,7 +512,8 @@ public:
         static const HemeApi table = {
             HEME_ABI, sizeof(HemeSpec),
             open, close, append, update, forward, train, write, read,
-            set_options, device_count, device_info
+            set_options, device_count, device_info,
+            memory_stats, profile, train_subset, allreduce_mean
         };
         return &table;
     }

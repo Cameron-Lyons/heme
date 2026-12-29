@@ -24,9 +24,22 @@ struct FusedTask {
 struct FlashAttnMatch {
     uint64_t end_slot = 0;
     uint64_t q_in = 0, k_in = 0, v_in = 0, scale_slot = 0, mask_slot = 0, out_slot = 0;
-    uint32_t B = 0, H = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
+    uint64_t lse_slot = 0;
+    uint32_t B = 0, Hq = 0, Hkv = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
     bool has_mask = false;
     bool interleaved = false;
+    bool save_lse = false;
+    std::vector<uint64_t> all_writes;
+    std::vector<uint64_t> elided;
+};
+
+struct FlashAttnBwdMatch {
+    uint64_t end_slot = 0;
+    uint64_t q_in = 0, k_in = 0, v_in = 0, o_slot = 0, do_slot = 0;
+    uint64_t scale_slot = 0, mask_slot = 0, lse_slot = 0, d_scratch_slot = 0;
+    uint64_t dq_slot = 0, dk_slot = 0, dv_slot = 0;
+    uint32_t B = 0, Hq = 0, Hkv = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
+    bool has_mask = false;
     std::vector<uint64_t> all_writes;
     std::vector<uint64_t> elided;
 };
@@ -54,6 +67,8 @@ struct ScheduleState {
     std::vector<uint8_t> elided_slots;
     std::vector<int> flash_match_idx;
     std::vector<FlashAttnMatch> flash_matches;
+    std::vector<int> flash_bwd_match_idx;
+    std::vector<FlashAttnBwdMatch> flash_bwd_matches;
     std::vector<FusedTask> tasks;
 
     static bool has_b(const HemeSpec &sp) { return has_b_operand(sp.op); }
@@ -73,6 +88,7 @@ struct ScheduleState {
         elide_op.assign(count, 0);
         elided_slots.assign(count, 0);
         flash_match_idx.assign(count, -1);
+        flash_bwd_match_idx.assign(count, -1);
         for (uint64_t j = 0; j < count; ++j) {
             eff_a[j] = slots[j].spec.a;
             eff_b[j] = slots[j].spec.b;
@@ -205,108 +221,128 @@ struct ScheduleState {
             }
         }
 
-        // Pre-pass 3 (forward-fast): detect FlashAttention blocks (scores = Q @ K^T -> scale ->
-        // [mask] -> log_softmax -> exp -> probs @ V [-> permute_0213]) and elide Q/K/V permutes!
-        if (!training) {
-            for (uint64_t i = 0; i < count; ++i) {
-                if (elide_op[i] || elide_transpose[i]) continue;
-                const auto &s_sc = slots[i].spec;
-                if (s_sc.op != HE_MATMUL) continue;
-                const uint64_t Dh = s_sc.inner;
-                if (Dh != 32 && Dh != 64) continue;
-                const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
-                // Below Tk=256, scores fit in L2 and cuBLAS+elided softmax outruns FP32 FlashAttention.
-                if (Tk < 256) continue;
-                const uint64_t batches = s_sc.count / (Tq * Tk);
-                if (batches == 0 || (batches > 1 && batch_layout(s_sc) != BatchLayout::Paired))
-                    continue;
-                const uint64_t raw_a = eff_a[i], raw_b = eff_b[i];
-                if (elide_transpose[raw_a] || !elide_transpose[raw_b]) continue;
-                const uint64_t q_slot = raw_a;
-                const uint64_t k_slot = eff_a[raw_b];
+        // Pre-pass 3: detect FlashAttention blocks (forward inference with Dh=32/64/128,
+        // GQA repeat_interleave elision & head-permute elision; AND training forward+backward
+        // tiled recomputation eliminating O(T^2) scores/probs/dP/dS materialization!).
+        for (uint64_t i = 0; i < count; ++i) {
+            if (elide_op[i] || elide_transpose[i]) continue;
+            const auto &s_sc = slots[i].spec;
+            if (s_sc.op != HE_MATMUL) continue;
+            const uint64_t Dh = s_sc.inner;
+            if (Dh != 32 && Dh != 64 && Dh != 128) continue;
+            const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
+            if (Tk < 64) continue;
+            const uint64_t batches = s_sc.count / (Tq * Tk);
+            if (batches == 0 || (batches > 1 && batch_layout(s_sc) != BatchLayout::Paired))
+                continue;
+            const uint64_t raw_a = eff_a[i], raw_b = eff_b[i];
+            if (elide_transpose[raw_a] || !elide_transpose[raw_b]) continue;
+            const uint64_t q_slot = raw_a;
+            const uint64_t k_slot = eff_a[raw_b];
 
-                const uint64_t n_sc = next_op(i + 1);
-                if (n_sc >= count) continue;
-                const auto &sp_sc = slots[n_sc].spec;
-                if (sp_sc.op != HE_MUL || sp_sc.rank != 1 || sp_sc.left[0] != 1 ||
-                    sp_sc.right[0] != 0 || eff_a[n_sc] != i || sp_sc.count != s_sc.count) {
-                    continue;
-                }
-                const uint64_t scale_slot = sp_sc.b;
+            const uint64_t n_sc = next_op(i + 1);
+            if (n_sc >= count) continue;
+            const auto &sp_sc = slots[n_sc].spec;
+            if (sp_sc.op != HE_MUL || sp_sc.rank != 1 || sp_sc.left[0] != 1 ||
+                sp_sc.right[0] != 0 || eff_a[n_sc] != i || sp_sc.count != s_sc.count) {
+                continue;
+            }
+            const uint64_t scale_slot = sp_sc.b;
 
-                uint64_t cur = next_op(n_sc + 1);
-                if (cur >= count) continue;
-                bool has_mask = false;
-                uint64_t mask_slot = 0, masked_slot = 0, mask_rows = 1;
-                uint64_t ls_slot = cur;
-                if (slots[cur].spec.op == HE_ADD && eff_a[cur] == n_sc &&
-                    slots[cur].spec.count == s_sc.count) {
-                    const auto &sm = slots[cur].spec;
-                    if (is_row_bcast_vec4(sm, HE_ADD, slots[n_sc].data, slots[sm.b].data,
-                                          slots[cur].data) &&
-                        sm.dims[1] % Tk == 0) {
-                        mask_rows = sm.dims[1] / Tk;
-                    } else if (is_flat_binary_op(sm, HE_ADD, s_sc.count)) {
-                        mask_rows = batches * Tq;
-                    } else {
-                        continue;
-                    }
-                    has_mask = true;
-                    mask_slot = sm.b;
-                    masked_slot = cur;
-                    ls_slot = next_op(cur + 1);
-                }
-                if (ls_slot >= count) continue;
-                const auto &sp_ls = slots[ls_slot].spec;
-                if (sp_ls.op != HE_LOG_SOFTMAX || eff_a[ls_slot] != (has_mask ? masked_slot : n_sc) ||
-                    sp_ls.inner != 1 || sp_ls.cols != Tk || sp_ls.count != s_sc.count) {
+            uint64_t cur = next_op(n_sc + 1);
+            if (cur >= count) continue;
+            bool has_mask = false;
+            uint64_t mask_slot = 0, masked_slot = 0, mask_rows = 1;
+            uint64_t ls_slot = cur;
+            if (slots[cur].spec.op == HE_ADD && eff_a[cur] == n_sc &&
+                slots[cur].spec.count == s_sc.count) {
+                const auto &sm = slots[cur].spec;
+                if (is_row_bcast_vec4(sm, HE_ADD, slots[n_sc].data, slots[sm.b].data,
+                                      slots[cur].data) &&
+                    sm.dims[1] % Tk == 0) {
+                    mask_rows = sm.dims[1] / Tk;
+                } else if (is_flat_binary_op(sm, HE_ADD, s_sc.count)) {
+                    mask_rows = batches * Tq;
+                } else {
                     continue;
                 }
-                const uint64_t exp_slot = next_op(ls_slot + 1);
-                const uint64_t hd_slot = exp_slot < count ? next_op(exp_slot + 1) : count;
-                if (hd_slot >= count) continue;
-                if (!is_flat_unary_op(slots[exp_slot].spec, HE_EXP, s_sc.count) ||
-                    eff_a[exp_slot] != ls_slot) {
-                    continue;
-                }
-                const auto &sp_hd = slots[hd_slot].spec;
-                if (sp_hd.op != HE_MATMUL || eff_a[hd_slot] != exp_slot ||
-                    elide_transpose[eff_b[hd_slot]] || sp_hd.rows != Tq ||
-                    sp_hd.inner != Tk || sp_hd.cols != Dh ||
-                    sp_hd.count != batches * Tq * Dh ||
-                    (batches > 1 && batch_layout(sp_hd) != BatchLayout::Paired)) {
-                    continue;
-                }
-                const uint64_t v_slot = eff_b[hd_slot];
+                has_mask = true;
+                mask_slot = sm.b;
+                masked_slot = cur;
+                ls_slot = next_op(cur + 1);
+            }
+            if (ls_slot >= count) continue;
+            const auto &sp_ls = slots[ls_slot].spec;
+            if (sp_ls.op != HE_LOG_SOFTMAX || eff_a[ls_slot] != (has_mask ? masked_slot : n_sc) ||
+                sp_ls.inner != 1 || sp_ls.cols != Tk || sp_ls.count != s_sc.count) {
+                continue;
+            }
+            const uint64_t exp_slot = next_op(ls_slot + 1);
+            const uint64_t hd_slot = exp_slot < count ? next_op(exp_slot + 1) : count;
+            if (hd_slot >= count) continue;
+            if (!is_flat_unary_op(slots[exp_slot].spec, HE_EXP, s_sc.count) ||
+                eff_a[exp_slot] != ls_slot) {
+                continue;
+            }
+            const auto &sp_hd = slots[hd_slot].spec;
+            if (sp_hd.op != HE_MATMUL || eff_a[hd_slot] != exp_slot ||
+                elide_transpose[eff_b[hd_slot]] || sp_hd.rows != Tq ||
+                sp_hd.inner != Tk || sp_hd.cols != Dh ||
+                sp_hd.count != batches * Tq * Dh ||
+                (batches > 1 && batch_layout(sp_hd) != BatchLayout::Paired)) {
+                continue;
+            }
+            const uint64_t v_slot = eff_b[hd_slot];
 
-                // Check if Q, K, V came from single-use permute_0213 and heads goes to permute_0213!
+            if (!training) {
+                // Check for GQA repeat_interleave on K and V (`[B, Hkv, Tk, Dh] -> [B, Hq, Tk, Dh]`).
+                uint64_t kv_batches = batches, gqa_group = 1;
+                bool elide_gqa = false;
+                uint64_t k_src = k_slot, v_src = v_slot;
+                uint64_t kb_k = 0, grp_k = 1, kb_v = 0, grp_v = 1;
+                if (match_gqa_repeat_spec(slots[k_slot].spec, batches, Tk * Dh, kb_k, grp_k) &&
+                    match_gqa_repeat_spec(slots[v_slot].spec, batches, Tk * Dh, kb_v, grp_v) &&
+                    kb_k == kb_v && grp_k == grp_v &&
+                    use_count[k_slot] == 2 && use_count[v_slot] == 1 &&
+                    can_elide_slot(k_slot) && can_elide_slot(v_slot)) {
+                    elide_gqa = true;
+                    kv_batches = kb_k;
+                    gqa_group = grp_k;
+                    k_src = eff_a[k_slot];
+                    v_src = eff_a[v_slot];
+                }
+
+                // Check if Q, K_src, V_src came from single-use permute_0213 and heads goes to permute_0213!
                 bool interleaved = false;
                 uint64_t out_slot = hd_slot, end_slot = hd_slot;
-                uint64_t q_in = q_slot, k_in = k_slot, v_in = v_slot;
-                uint32_t B_dim = static_cast<uint32_t>(batches), H_dim = 1;
+                uint64_t q_in = q_slot, k_in = k_src, v_in = v_src;
+                uint32_t B_dim = 1, Hq_dim = static_cast<uint32_t>(batches);
+                uint32_t Hkv_dim = static_cast<uint32_t>(kv_batches);
 
                 const uint64_t mg_slot = next_op(hd_slot + 1);
                 if (mg_slot < count) {
                     uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
+                    const uint32_t expected_k_uses = elide_gqa ? 1u : 2u;
                     if (match_permute_0213_spec(slots[q_slot].spec, q0, q1, q2, q3) &&
-                        match_permute_0213_spec(slots[k_slot].spec, k0, k1, k2, k3) &&
-                        match_permute_0213_spec(slots[v_slot].spec, v0, v1, v2, v3) &&
+                        match_permute_0213_spec(slots[k_src].spec, k0, k1, k2, k3) &&
+                        match_permute_0213_spec(slots[v_src].spec, v0, v1, v2, v3) &&
                         match_permute_0213_spec(slots[mg_slot].spec, m0, m1, m2, m3) &&
                         eff_a[mg_slot] == hd_slot &&
                         q0 * q1 == batches && q2 == Tq && q3 == Dh &&
-                        k0 == q0 && k1 == q1 && k2 == Tk && k3 == Dh &&
-                        v0 == q0 && v1 == q1 && v2 == Tk && v3 == Dh &&
+                        k0 == q0 && k1 * gqa_group == q1 && k2 == Tk && k3 == Dh &&
+                        v0 == q0 && v1 == k1 && v2 == Tk && v3 == Dh &&
                         m0 == q0 && m1 == Tq && m2 == q1 && m3 == Dh &&
-                        use_count[q_slot] == 1 && use_count[k_slot] == 2 && use_count[v_slot] == 1 &&
-                        can_elide_slot(q_slot) && can_elide_slot(k_slot) &&
-                        can_elide_slot(v_slot) && dead_after(hd_slot, mg_slot)) {
-                        // Note: k_slot had use_count == 1 (from K_t) + 1 (propagated from elide_transpose[K_t]) == 2!
+                        use_count[q_slot] == 1 && use_count[k_src] == expected_k_uses &&
+                        use_count[v_src] == 1 &&
+                        can_elide_slot(q_slot) && can_elide_slot(k_src) &&
+                        can_elide_slot(v_src) && dead_after(hd_slot, mg_slot)) {
                         interleaved = true;
                         B_dim = static_cast<uint32_t>(q0);
-                        H_dim = static_cast<uint32_t>(q1);
+                        Hq_dim = static_cast<uint32_t>(q1);
+                        Hkv_dim = static_cast<uint32_t>(k1);
                         q_in = eff_a[q_slot];
-                        k_in = eff_a[k_slot];
-                        v_in = eff_a[v_slot];
+                        k_in = eff_a[k_src];
+                        v_in = eff_a[v_src];
                         out_slot = mg_slot;
                         end_slot = mg_slot;
                     }
@@ -322,24 +358,31 @@ struct ScheduleState {
                 fm.end_slot = end_slot;
                 fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
                 fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = out_slot;
-                fm.B = B_dim; fm.H = H_dim;
+                fm.B = B_dim; fm.Hq = Hq_dim; fm.Hkv = Hkv_dim;
                 fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
                 fm.Dh = static_cast<uint32_t>(Dh);
                 fm.mask_rows = static_cast<uint32_t>(mask_rows);
                 fm.has_mask = has_mask;
                 fm.interleaved = interleaved;
+                fm.save_lse = false;
                 fm.all_writes = {i, n_sc};
                 fm.elided = {i, n_sc};
                 if (has_mask) { fm.all_writes.push_back(masked_slot); fm.elided.push_back(masked_slot); }
                 fm.all_writes.push_back(ls_slot); fm.elided.push_back(ls_slot);
                 fm.all_writes.push_back(exp_slot); fm.elided.push_back(exp_slot);
                 fm.all_writes.push_back(hd_slot);
+                if (elide_gqa) {
+                    elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
+                    elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
+                    if (end_slot > last_user[k_src]) last_user[k_src] = end_slot;
+                    if (end_slot > last_user[v_src]) last_user[v_src] = end_slot;
+                }
                 if (interleaved) {
                     fm.elided.push_back(hd_slot);
                     fm.all_writes.push_back(mg_slot);
                     elide_op[q_slot] = 1; elided_slots[q_slot] = 1;
-                    elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
-                    elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
+                    elide_op[k_src] = 1; elided_slots[k_src] = 1;
+                    elide_op[v_src] = 1; elided_slots[v_src] = 1;
                     if (end_slot > last_user[q_in]) last_user[q_in] = end_slot;
                     if (end_slot > last_user[k_in]) last_user[k_in] = end_slot;
                     if (end_slot > last_user[v_in]) last_user[v_in] = end_slot;
@@ -347,6 +390,159 @@ struct ScheduleState {
                 flash_match_idx[i] = static_cast<int>(flash_matches.size());
                 flash_matches.push_back(std::move(fm));
                 i = end_slot;
+            } else {
+                // Training mode: match joint FlashAttention forward + backward!
+                // Forward intermediates i, n_sc, [masked_slot], ls_slot must be dead after exp_slot,
+                // and exp_slot (probs) must only be consumed by hd_slot and the matching backward block.
+                if (!dead_after(i, exp_slot) || !dead_after(n_sc, exp_slot) ||
+                    (has_mask && !dead_after(masked_slot, exp_slot)) ||
+                    !dead_after(ls_slot, exp_slot) || !can_elide_slot(exp_slot)) {
+                    continue;
+                }
+                // Find the matching backward block starting at b0: dP = dO @ V^T.
+                for (uint64_t b0 = next_op(hd_slot + 1); b0 < count; b0 = next_op(b0 + 1)) {
+                    if (flash_bwd_match_idx[b0] >= 0) continue;
+                    const auto &sp_b0 = slots[b0].spec;
+                    if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
+                        sp_b0.inner != Dh || sp_b0.count != s_sc.count ||
+                        (batches != 1 && batch_layout(sp_b0) != BatchLayout::Paired)) {
+                        continue;
+                    }
+                    const uint64_t raw_b0b = eff_b[b0];
+                    if (!elide_transpose[raw_b0b] || eff_a[raw_b0b] != v_slot) continue;
+                    const uint64_t do_slot = eff_a[b0];
+                    if (elide_transpose[do_slot]) continue;
+
+                    uint64_t b[10];
+                    b[0] = b0;
+                    bool seq_ok = true;
+                    for (unsigned k = 1; k < 10; ++k) {
+                        b[k] = next_op(b[k - 1] + 1);
+                        if (b[k] >= count) { seq_ok = false; break; }
+                    }
+                    if (!seq_ok) continue;
+
+                    // b1: dV = probs^T @ dO
+                    const auto &sp_b1 = slots[b[1]].spec;
+                    if (sp_b1.op != HE_MATMUL || !elide_transpose[eff_a[b[1]]] ||
+                        eff_a[eff_a[b[1]]] != exp_slot || eff_b[b[1]] != do_slot ||
+                        sp_b1.rows != Tk || sp_b1.inner != Tq || sp_b1.cols != Dh ||
+                        sp_b1.count != batches * Tk * Dh ||
+                        (batches != 1 && batch_layout(sp_b1) != BatchLayout::Paired)) {
+                        continue;
+                    }
+                    // b2: d_ls = dP * probs
+                    const auto &sp_b2 = slots[b[2]].spec;
+                    if (!is_flat_binary_op(sp_b2, HE_MUL, s_sc.count) ||
+                        !((eff_a[b[2]] == b[0] && eff_b[b[2]] == exp_slot) ||
+                          (eff_a[b[2]] == exp_slot && eff_b[b[2]] == b[0]))) {
+                        continue;
+                    }
+                    // b3: total = sum_axis(d_ls, last_axis)
+                    const auto &sp_b3 = slots[b[3]].spec;
+                    if (sp_b3.op != HE_SUM || eff_a[b[3]] != b[2] || sp_b3.inner != 1 ||
+                        sp_b3.cols != Tk || sp_b3.count != batches * Tq) {
+                        continue;
+                    }
+                    // b4: weighted = probs * total
+                    const auto &sp_b4 = slots[b[4]].spec;
+                    const bool b4_ok =
+                        ((batches * Tq == 1)
+                             ? is_right_scalar_op(sp_b4, HE_MUL, s_sc.count)
+                             : (sp_b4.op == HE_MUL && sp_b4.rank == 2 &&
+                                sp_b4.dims[0] == batches * Tq && sp_b4.dims[1] == Tk &&
+                                sp_b4.left[0] == Tk && sp_b4.left[1] == 1 &&
+                                sp_b4.right[0] == 1 && sp_b4.right[1] == 0)) &&
+                        eff_a[b[4]] == exp_slot && eff_b[b[4]] == b[3];
+                    if (!b4_ok) continue;
+                    // b5: d_logits = d_ls - weighted
+                    const auto &sp_b5 = slots[b[5]].spec;
+                    if (!is_flat_binary_op(sp_b5, HE_SUB, s_sc.count) ||
+                        eff_a[b[5]] != b[2] || eff_b[b[5]] != b[4]) {
+                        continue;
+                    }
+                    // b6: d_scores = d_logits * scale
+                    const auto &sp_b6 = slots[b[6]].spec;
+                    if (!is_right_scalar_op(sp_b6, HE_MUL, s_sc.count) ||
+                        eff_a[b[6]] != b[5] || eff_b[b[6]] != scale_slot) {
+                        continue;
+                    }
+                    // b7: dQ = d_scores @ K
+                    const auto &sp_b7 = slots[b[7]].spec;
+                    if (sp_b7.op != HE_MATMUL || eff_a[b[7]] != b[6] ||
+                        elide_transpose[eff_b[b[7]]] || eff_b[b[7]] != k_slot ||
+                        sp_b7.rows != Tq || sp_b7.inner != Tk || sp_b7.cols != Dh ||
+                        sp_b7.count != batches * Tq * Dh ||
+                        (batches != 1 && batch_layout(sp_b7) != BatchLayout::Paired)) {
+                        continue;
+                    }
+                    // b8: d_kt = Q^T @ d_scores
+                    const auto &sp_b8 = slots[b[8]].spec;
+                    if (sp_b8.op != HE_MATMUL || !elide_transpose[eff_a[b[8]]] ||
+                        eff_a[eff_a[b[8]]] != q_slot || eff_b[b[8]] != b[6] ||
+                        sp_b8.rows != Dh || sp_b8.inner != Tq || sp_b8.cols != Tk ||
+                        sp_b8.count != batches * Dh * Tk ||
+                        (batches != 1 && batch_layout(sp_b8) != BatchLayout::Paired)) {
+                        continue;
+                    }
+                    // b9: dK = transpose(d_kt)
+                    uint64_t tb9 = 0, tr9 = 0, tc9 = 0;
+                    if (!match_transpose_spec(slots[b[9]].spec, tb9, tr9, tc9) ||
+                        eff_a[b[9]] != b[8] || tb9 != batches || tr9 != Tk || tc9 != Dh) {
+                        continue;
+                    }
+
+                    // Ensure exp_slot is used ONLY by hd_slot, pt/b1, b2, b4 (use_count == 5)
+                    // and all backward intermediates are dead after b9.
+                    if (use_count[exp_slot] != 5 || !dead_after(exp_slot, b[9])) continue;
+                    if (!dead_after(b[0], b[9]) || !dead_after(b[2], b[9]) ||
+                        !dead_after(b[3], b[9]) || !dead_after(b[4], b[9]) ||
+                        !dead_after(b[5], b[9]) || !dead_after(b[6], b[9]) ||
+                        !dead_after(b[8], b[9])) {
+                        continue;
+                    }
+
+                    FlashAttnMatch fm;
+                    fm.end_slot = hd_slot;
+                    fm.q_in = q_slot; fm.k_in = k_slot; fm.v_in = v_slot;
+                    fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = hd_slot;
+                    fm.lse_slot = ls_slot;
+                    fm.B = 1; fm.Hq = static_cast<uint32_t>(batches); fm.Hkv = fm.Hq;
+                    fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
+                    fm.Dh = static_cast<uint32_t>(Dh);
+                    fm.mask_rows = static_cast<uint32_t>(mask_rows);
+                    fm.has_mask = has_mask;
+                    fm.interleaved = false;
+                    fm.save_lse = true;
+                    fm.all_writes = {i, n_sc};
+                    fm.elided = {i, n_sc};
+                    if (has_mask) { fm.all_writes.push_back(masked_slot); fm.elided.push_back(masked_slot); }
+                    fm.all_writes.push_back(ls_slot); fm.elided.push_back(ls_slot);
+                    fm.all_writes.push_back(exp_slot); fm.elided.push_back(exp_slot);
+                    fm.all_writes.push_back(hd_slot);
+
+                    FlashAttnBwdMatch bm;
+                    bm.end_slot = b[9];
+                    bm.q_in = q_slot; bm.k_in = k_slot; bm.v_in = v_slot;
+                    bm.o_slot = hd_slot; bm.do_slot = do_slot;
+                    bm.scale_slot = scale_slot; bm.mask_slot = mask_slot;
+                    bm.lse_slot = ls_slot; bm.d_scratch_slot = i;
+                    bm.dq_slot = b[7]; bm.dk_slot = b[9]; bm.dv_slot = b[1];
+                    bm.B = 1; bm.Hq = static_cast<uint32_t>(batches); bm.Hkv = bm.Hq;
+                    bm.Tq = static_cast<uint32_t>(Tq); bm.Tk = static_cast<uint32_t>(Tk);
+                    bm.Dh = static_cast<uint32_t>(Dh);
+                    bm.mask_rows = static_cast<uint32_t>(mask_rows);
+                    bm.has_mask = has_mask;
+                    bm.all_writes = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]};
+                    bm.elided = {b[0], b[2], b[3], b[4], b[5], b[6], b[8]};
+
+                    flash_match_idx[i] = static_cast<int>(flash_matches.size());
+                    flash_matches.push_back(std::move(fm));
+                    flash_bwd_match_idx[b[0]] = static_cast<int>(flash_bwd_matches.size());
+                    flash_bwd_matches.push_back(std::move(bm));
+                    i = hd_slot;
+                    break;
+                }
             }
         }
     }

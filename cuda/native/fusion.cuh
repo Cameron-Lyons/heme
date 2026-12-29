@@ -13,8 +13,12 @@ namespace heme {
 
 inline bool try_fuse_next(ScheduleState &st, uint64_t &i) {
     return try_fuse_flash_attn_fwd(st, i) ||
+           try_fuse_flash_attn_bwd(st, i) ||
+           try_fuse_implicit_gemm_conv2d(st, i) ||
            try_fuse_layernorm_full(st, i) ||
            try_fuse_layernorm_bwd(st, i) ||
+           try_fuse_rmsnorm_full(st, i) ||
+           try_fuse_rmsnorm_bwd(st, i) ||
            try_fuse_scale_mask_softmax(st, i) ||
            try_fuse_softmax(st, i) ||
            try_fuse_softmax_bwd(st, i) ||
@@ -23,8 +27,13 @@ inline bool try_fuse_next(ScheduleState &st, uint64_t &i) {
            try_fuse_mse_fwd_bwd(st, i) ||
            try_fuse_relu_bwd(st, i) ||
            try_fuse_adam_multi(st, i) ||
+           try_fuse_amsgrad_step(st, i) ||
+           try_fuse_rmsprop_step(st, i) ||
+           try_fuse_adagrad_step(st, i) ||
+           try_fuse_lion_step(st, i) ||
            try_fuse_chained_reduce(st, i) ||
            try_fuse_norm_affine(st, i) ||
+           try_fuse_bias_ext_act(st, i) ||
            try_fuse_broadcast_unary(st, i) ||
            try_fuse_scale_add_row(st, i) ||
            try_fuse_scalar_op_fill(st, i) ||
