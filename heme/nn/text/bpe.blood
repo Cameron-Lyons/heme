@@ -197,8 +197,8 @@ priv fn tok_merge_seq_in_place(mut seq: Vec<u64>, left: u64, right: u64, merged_
 // --- Byte-level / Merge-rank BPE Tokenizer ---
 
 /// Byte-level and merge-rank Byte-Pair Encoding (BPE) tokenizer supporting corpus training,
-/// explicit vocab/merge loading, special token handling (BOS/EOS/PAD/UNK), and lossless UTF-8
-/// round-trip encoding/decoding.
+/// explicit vocab/merge loading, GPT-2 byte-level encoding, SentencePiece BPE, special token
+/// handling (BOS/EOS/PAD/UNK), and lossless UTF-8 round-trip encoding/decoding.
 pub struct BpeTokenizer {
     priv vocab_bytes: Vec<Vec<u8>>
     priv token_to_id: Map<Vec<u8>, u64>
@@ -207,6 +207,51 @@ pub struct BpeTokenizer {
     priv byte_to_id: [u64; 256]
     priv special: SpecialTokens
     priv special_literals: Vec<(str, u64)>
+    priv is_byte_level: bool = false
+    priv spm_mode: bool = false
+    priv add_dummy_prefix: bool = false
+    priv byte_fallback: bool = false
+    priv use_score_merges: bool = false
+    priv piece_scores: Vec<f32> = []
+}
+
+priv fn tok_gpt2_codepoint_to_byte(cp: u32) -> Option<u8> {
+    if cp >= 33u32 && cp <= 126u32 { return .Some(cp.to_u8()) }
+    if cp >= 161u32 && cp <= 172u32 { return .Some(cp.to_u8()) }
+    if cp >= 174u32 && cp <= 255u32 { return .Some(cp.to_u8()) }
+    if cp >= 256u32 && cp <= 288u32 { return .Some((cp - 256u32).to_u8()) }
+    if cp >= 289u32 && cp <= 322u32 { return .Some((cp - 289u32 + 127u32).to_u8()) }
+    if cp == 323u32 { return .Some(173u8) }
+    .None
+}
+
+priv fn tok_gpt2_unicode_to_bytes(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for cp in s.chars() {
+        let .Some(b) = tok_gpt2_codepoint_to_byte(cp) else { return .None }
+        out.push_byte(b)
+    }
+    .Some(move out)
+}
+
+priv fn tok_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    .None
+}
+
+priv fn tok_parse_spm_byte_piece(s: str) -> Option<u8> {
+    if s.len() != 6 { return .None }
+    if std.text.byte(s, 0) != 60u8
+        || std.text.byte(s, 1) != 48u8
+        || std.text.byte(s, 2) != 120u8
+        || std.text.byte(s, 5) != 62u8 {
+        return .None
+    }
+    let .Some(hi) = tok_hex_digit(std.text.byte(s, 3)) else { return .None }
+    let .Some(lo) = tok_hex_digit(std.text.byte(s, 4)) else { return .None }
+    .Some((hi << 4) | lo)
 }
 
 priv fn tok_register_special_literal(
@@ -471,7 +516,120 @@ pub fn BpeTokenizer.token_str(tok: BpeTokenizer, id: u64) -> str fails { Error }
 pub fn BpeTokenizer.id_of(tok: BpeTokenizer, token: str) -> Option<u64> {
     let b = std.bytes.Bytes.new()
     b.push_str(token)
-    tok.token_to_id.get_cloned(b.into_vec())
+    if tok.token_to_id.get_cloned(b.into_vec()) is .Some(id) {
+        return .Some(id)
+    }
+    if tok.is_byte_level {
+        if tok_gpt2_unicode_to_bytes(token) is .Some(decoded) {
+            if tok.token_to_id.get_cloned(decoded) is .Some(id) {
+                return .Some(id)
+            }
+        }
+    }
+    for entry in tok.special_literals {
+        if entry.0 == token { return .Some(entry.1) }
+    }
+    .None
+}
+
+priv fn tok_bpe_run_merges(tok: BpeTokenizer, mut seq: Vec<u64>) {
+    if tok.use_score_merges {
+        while seq.len() >= 2 {
+            let best_score = std.f32.NEG_INFINITY
+            let best_left: u64 = 0
+            let best_right: u64 = 0
+            let best_merged: u64 = 0
+            let found = false
+            for i in 0..seq.len() - 1 {
+                let l = seq[i]
+                let r = seq[i + 1]
+                let combined: Vec<u8> = Vec.with_capacity(
+                    tok.vocab_bytes[l].len() + tok.vocab_bytes[r].len(),
+                )
+                combined.push_bytes(tok.vocab_bytes[l].view_of())
+                combined.push_bytes(tok.vocab_bytes[r].view_of())
+                if tok.token_to_id.get_cloned(combined) is .Some(mid) {
+                    let sc = tok.piece_scores[mid]
+                    if !found || sc > best_score {
+                        best_score = sc
+                        best_left = l
+                        best_right = r
+                        best_merged = mid
+                        found = true
+                    }
+                }
+            }
+            if !found { break }
+            tok_merge_seq_in_place(mut seq, best_left, best_right, best_merged)
+        }
+        return
+    }
+    while seq.len() >= 2 {
+        let best_rank = std.u64.MAX
+        let best_left: u64 = 0
+        let best_right: u64 = 0
+        let best_merged: u64 = 0
+        for i in 0..seq.len() - 1 {
+            let key = tok_pack_pair(seq[i], seq[i + 1])
+            if tok.merge_ranks.get_cloned(key) is .Some(info) {
+                if info.rank < best_rank {
+                    best_rank = info.rank
+                    best_left = seq[i]
+                    best_right = seq[i + 1]
+                    best_merged = info.merged_id
+                }
+            }
+        }
+        if best_rank == std.u64.MAX { break }
+        tok_merge_seq_in_place(mut seq, best_left, best_right, best_merged)
+    }
+}
+
+priv fn tok_bpe_encode_spm_plain(
+    tok: BpeTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+    mut out: Vec<u64>,
+) fails { Error } {
+    if start >= end { return }
+    let sub_b = std.text.Builder.with_capacity(end - start)
+    sub_b.push_str_range(text, start, end - start)
+    let sub = sub_b.finish()
+    let norm = tok_unigram_normalize(sub, tok.add_dummy_prefix)
+    let norm_buf = std.bytes.Bytes.new()
+    norm_buf.push_str(norm)
+    let norm_raw = norm_buf.view_of()
+    let bounds = tok_char_boundaries(norm)
+    let n_chars = bounds.len() - 1
+    let seq: Vec<u64> = Vec.with_capacity(n_chars)
+    for c in 0..n_chars {
+        let b0 = bounds[c]
+        let b1 = bounds[c + 1]
+        let key = norm_raw[b0..b1].to_vec()
+        if tok.token_to_id.get_cloned(key) is .Some(cid) {
+            seq.push(cid)
+        } else if tok.byte_fallback {
+            let all_ok = for k in b0..b1 {
+                if tok.byte_to_id[norm_raw[k].to_u64()] == TOK_NO_BYTE_ID { break false }
+            } else {
+                true
+            }
+            if all_ok {
+                for k in b0..b1 { seq.push(tok.byte_to_id[norm_raw[k].to_u64()]) }
+            } else if tok.special.unk is .Some(uid) {
+                seq.push(uid)
+            } else {
+                fail .BadFormat
+            }
+        } else if tok.special.unk is .Some(uid) {
+            seq.push(uid)
+        } else {
+            fail .BadFormat
+        }
+    }
+    tok_bpe_run_merges(tok, mut seq)
+    for id in seq { out.push(id) }
 }
 
 priv fn tok_bpe_encode_chunk(
@@ -517,25 +675,7 @@ priv fn tok_bpe_encode_chunk(
         }
         i += span_len
     }
-    while seq.len() >= 2 {
-        let best_rank = std.u64.MAX
-        let best_left: u64 = 0
-        let best_right: u64 = 0
-        let best_merged: u64 = 0
-        for i in 0..seq.len() - 1 {
-            let key = tok_pack_pair(seq[i], seq[i + 1])
-            if tok.merge_ranks.get_cloned(key) is .Some(info) {
-                if info.rank < best_rank {
-                    best_rank = info.rank
-                    best_left = seq[i]
-                    best_right = seq[i + 1]
-                    best_merged = info.merged_id
-                }
-            }
-        }
-        if best_rank == std.u64.MAX { break }
-        tok_merge_seq_in_place(mut seq, best_left, best_right, best_merged)
-    }
+    tok_bpe_run_merges(tok, mut seq)
     for id in seq { out.push(id) }
 }
 
@@ -560,7 +700,13 @@ pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> fails { Err
     let raw = raw_buf.view_of()
     for seg in tok_split_specials(text, tok.special_literals.view_of()) {
         match seg {
-            .Plain(start, end) => tok_bpe_encode_plain(tok, raw[start..end], mut out)?
+            .Plain(start, end) => {
+                if tok.spm_mode {
+                    tok_bpe_encode_spm_plain(tok, text, start, end, mut out)?
+                } else {
+                    tok_bpe_encode_plain(tok, raw[start..end], mut out)?
+                }
+            }
             .Special(id) => out.push(id)
         }
     }
@@ -604,7 +750,17 @@ priv fn tok_bpe_decode_inner(
         if skip_special && tok_is_special_id(tok.special, id) { continue }
         out.push_bytes(tok.vocab_bytes[id].view_of())
     }
-    out.into_str_lossy()
+    let decoded = out.into_str_lossy()
+    if tok.spm_mode {
+        let spaced = std.text.replace(decoded, TOK_SP_SPACE, " ")
+        if tok.add_dummy_prefix && std.text.starts_with(spaced, " ") {
+            let trimmed = std.text.Builder.with_capacity(spaced.len() - 1)
+            trimmed.push_str_range(spaced, 1, spaced.len() - 1)
+            return trimmed.finish()
+        }
+        return spaced
+    }
+    decoded
 }
 
 /// Decodes BPE token IDs back into a UTF-8 string (lossless for all valid UTF-8 encodings).

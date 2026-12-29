@@ -1,0 +1,1160 @@
+/// Constrained and structured decoding: `RegexFsm` (Thompson NFA -> pruned byte DFA),
+/// `JsonSchema` / `JsonSchemaConstraint`, and `GrammarConstraint` logits processor.
+namespace heme
+
+priv const CST_DEAD_STATE: u64 = std.u64.MAX
+priv const CST_MAX_NFA_STATES: u64 = 4096
+priv const CST_MAX_DFA_STATES: u64 = 4096
+priv const CST_MAX_REPEAT: u64 = 64
+
+// --- 256-bit ByteSet ---
+
+@derive(Copy, Eq)
+priv struct CstByteSet {
+    priv w0: u64 = 0
+    priv w1: u64 = 0
+    priv w2: u64 = 0
+    priv w3: u64 = 0
+}
+
+priv fn cst_bs_empty() -> CstByteSet { CstByteSet {} }
+
+priv fn cst_bs_set(mut bs: CstByteSet, b: u8) {
+    let idx = b.to_u64()
+    let bit = 1u64 << (idx & 63u64)
+    let word = idx >> 6
+    if word == 0 {
+        bs.w0 = bs.w0 | bit
+    } else if word == 1 {
+        bs.w1 = bs.w1 | bit
+    } else if word == 2 {
+        bs.w2 = bs.w2 | bit
+    } else {
+        bs.w3 = bs.w3 | bit
+    }
+}
+
+priv fn cst_bs_contains(bs: CstByteSet, b: u8) -> bool {
+    let idx = b.to_u64()
+    let bit = 1u64 << (idx & 63u64)
+    let word = idx >> 6
+    if word == 0 {
+        (bs.w0 & bit) != 0
+    } else if word == 1 {
+        (bs.w1 & bit) != 0
+    } else if word == 2 {
+        (bs.w2 & bit) != 0
+    } else {
+        (bs.w3 & bit) != 0
+    }
+}
+
+priv fn cst_bs_single(b: u8) -> CstByteSet {
+    let bs = cst_bs_empty()
+    cst_bs_set(mut bs, b)
+    bs
+}
+
+priv fn cst_bs_range(lo: u8, hi: u8) -> CstByteSet {
+    let bs = cst_bs_empty()
+    let cur = lo.to_u64()
+    let end = hi.to_u64()
+    while cur <= end {
+        cst_bs_set(mut bs, cur.to_u8())
+        cur += 1
+    }
+    bs
+}
+
+priv fn cst_bs_union(a: CstByteSet, b: CstByteSet) -> CstByteSet {
+    CstByteSet {
+        w0: a.w0 | b.w0,
+        w1: a.w1 | b.w1,
+        w2: a.w2 | b.w2,
+        w3: a.w3 | b.w3,
+    }
+}
+
+priv fn cst_bs_invert(bs: CstByteSet) -> CstByteSet {
+    CstByteSet {
+        w0: bs.w0 ^ std.u64.MAX,
+        w1: bs.w1 ^ std.u64.MAX,
+        w2: bs.w2 ^ std.u64.MAX,
+        w3: bs.w3 ^ std.u64.MAX,
+    }
+}
+
+priv fn cst_bs_digits() -> CstByteSet { cst_bs_range(48u8, 57u8) }
+
+priv fn cst_bs_word() -> CstByteSet {
+    let a = cst_bs_union(cst_bs_range(48u8, 57u8), cst_bs_range(65u8, 90u8))
+    let b = cst_bs_union(cst_bs_range(97u8, 122u8), cst_bs_single(95u8))
+    cst_bs_union(a, b)
+}
+
+priv fn cst_bs_space() -> CstByteSet {
+    let bs = cst_bs_empty()
+    cst_bs_set(mut bs, 32u8)
+    cst_bs_set(mut bs, 9u8)
+    cst_bs_set(mut bs, 10u8)
+    cst_bs_set(mut bs, 13u8)
+    bs
+}
+
+priv fn cst_bs_dot() -> CstByteSet {
+    // Any byte except newline '\n'.
+    cst_bs_invert(cst_bs_single(10u8))
+}
+
+// --- Thompson NFA ---
+
+priv struct CstNfaState {
+    priv eps: Vec<u64>
+    priv edges: Vec<(CstByteSet, u64)>
+}
+
+priv struct CstNfa {
+    priv states: Vec<CstNfaState>
+}
+
+@derive(Copy)
+priv struct CstFrag {
+    priv start: u64
+    priv end: u64
+}
+
+priv fn cst_nfa_add_state(mut nfa: CstNfa) -> u64 fails { Error } {
+    if nfa.states.len() >= CST_MAX_NFA_STATES { fail .InvalidHyperparameter }
+    let id = nfa.states.len()
+    nfa.states.push(CstNfaState { eps: [], edges: [] })
+    id
+}
+
+priv fn cst_nfa_eps(mut nfa: CstNfa, from: u64, to: u64) {
+    nfa.states[from].eps.push(to)
+}
+
+priv fn cst_nfa_edge(mut nfa: CstNfa, from: u64, bs: CstByteSet, to: u64) {
+    nfa.states[from].edges.push((bs, to))
+}
+
+// --- Regex AST & Recursive-Descent Parser ---
+
+priv enum CstAst {
+    Empty
+    Class(CstByteSet)
+    Concat(Vec<CstAst>)
+    Alt(Vec<CstAst>)
+    Repeat { inner: Vec<CstAst>, min: u64, max: Option<u64> }
+}
+
+priv struct CstParser {
+    priv src: Vec<u8>
+    priv pos: u64
+}
+
+priv fn cst_parse_hex_byte(p: CstParser) -> Option<u8> {
+    if p.pos + 2 > p.src.len() { return .None }
+    let .Some(hi) = tok_hex_digit(p.src[p.pos]) else { return .None }
+    let .Some(lo) = tok_hex_digit(p.src[p.pos + 1]) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+priv fn cst_parse_escape_bs(mut p: CstParser) -> CstByteSet fails { Error } {
+    if p.pos >= p.src.len() { fail .BadFormat }
+    let b = p.src[p.pos]
+    p.pos += 1
+    if b == 100u8 { return cst_bs_digits() }       // \d
+    if b == 68u8 { return cst_bs_invert(cst_bs_digits()) } // \D
+    if b == 119u8 { return cst_bs_word() }         // \w
+    if b == 87u8 { return cst_bs_invert(cst_bs_word()) }   // \W
+    if b == 115u8 { return cst_bs_space() }        // \s
+    if b == 83u8 { return cst_bs_invert(cst_bs_space()) }  // \S
+    if b == 110u8 { return cst_bs_single(10u8) }   // \n
+    if b == 114u8 { return cst_bs_single(13u8) }   // \r
+    if b == 116u8 { return cst_bs_single(9u8) }    // \t
+    if b == 120u8 {                                // \xHH
+        let .Some(hx) = cst_parse_hex_byte(p) else { fail .BadFormat }
+        p.pos += 2
+        return cst_bs_single(hx)
+    }
+    cst_bs_single(b)
+}
+
+priv fn cst_parse_class_atom(mut p: CstParser) -> (CstByteSet, Option<u8>) fails { Error } {
+    if p.pos >= p.src.len() { fail .BadFormat }
+    let b = p.src[p.pos]
+    p.pos += 1
+    if b == 92u8 { // '\\'
+        if p.pos >= p.src.len() { fail .BadFormat }
+        let nxt = p.src[p.pos]
+        if nxt == 100u8 || nxt == 68u8 || nxt == 119u8 || nxt == 87u8 || nxt == 115u8 || nxt == 83u8 {
+            return (cst_parse_escape_bs(mut p)?, .None)
+        }
+        let bs = cst_parse_escape_bs(mut p)?
+        // Recover single byte value for range endpoints like `\x00-\x1f`.
+        let single: Option<u8> = for c in 0u64..256u64 {
+            if cst_bs_contains(bs, c.to_u8()) { break .Some(c.to_u8()) }
+        } else {
+            .None
+        }
+        return (bs, single)
+    }
+    (cst_bs_single(b), .Some(b))
+}
+
+priv fn cst_parse_char_class(mut p: CstParser) -> CstAst fails { Error } {
+    // Opening '[' already consumed.
+    if p.pos >= p.src.len() { fail .BadFormat }
+    let negate = false
+    if p.src[p.pos] == 94u8 { // '^'
+        negate = true
+        p.pos += 1
+    }
+    let acc = cst_bs_empty()
+    let has_any = false
+    while p.pos < p.src.len() {
+        if p.src[p.pos] == 93u8 && has_any { // ']'
+            p.pos += 1
+            let final_bs = if negate { cst_bs_invert(acc) } else { acc }
+            return .Class(final_bs)
+        }
+        let (bs1, b1_opt) = cst_parse_class_atom(mut p)?
+        has_any = true
+        if p.pos + 1 < p.src.len() && p.src[p.pos] == 45u8 && p.src[p.pos + 1] != 93u8 {
+            // Range lo-hi.
+            p.pos += 1
+            let (_, b2_opt) = cst_parse_class_atom(mut p)?
+            let .Some(lo) = b1_opt else { fail .BadFormat }
+            let .Some(hi) = b2_opt else { fail .BadFormat }
+            if lo > hi { fail .BadFormat }
+            acc = cst_bs_union(acc, cst_bs_range(lo, hi))
+        } else {
+            acc = cst_bs_union(acc, bs1)
+        }
+    }
+    fail .BadFormat
+}
+
+priv fn cst_parse_uint(mut p: CstParser) -> u64 fails { Error } {
+    let start = p.pos
+    let val: u64 = 0
+    while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+        val = val * 10 + (p.src[p.pos] - 48u8).to_u64()
+        if val > CST_MAX_REPEAT { fail .InvalidHyperparameter }
+        p.pos += 1
+    }
+    if p.pos == start { fail .BadFormat }
+    val
+}
+
+priv fn cst_parse_atom(mut p: CstParser, depth: u64) -> Option<CstAst> fails { Error } {
+    if p.pos >= p.src.len() { return .None }
+    let b = p.src[p.pos]
+    if b == 124u8 || b == 41u8 { return .None } // '|' or ')'
+    if b == 42u8 || b == 43u8 || b == 63u8 || b == 123u8 { fail .BadFormat }
+    if b == 40u8 { // '('
+        if depth > 64 { fail .BadFormat }
+        p.pos += 1
+        // Support non-capturing `(?:...)` cleanly.
+        if p.pos + 1 < p.src.len() && p.src[p.pos] == 63u8 && p.src[p.pos + 1] == 58u8 {
+            p.pos += 2
+        }
+        let inner = cst_parse_expr(mut p, depth + 1)?
+        if p.pos >= p.src.len() || p.src[p.pos] != 41u8 { fail .BadFormat }
+        p.pos += 1
+        return .Some(move inner)
+    }
+    if b == 91u8 { // '['
+        p.pos += 1
+        return .Some(cst_parse_char_class(mut p)?)
+    }
+    if b == 46u8 { // '.'
+        p.pos += 1
+        return .Some(.Class(cst_bs_dot()))
+    }
+    if b == 92u8 { // '\\'
+        p.pos += 1
+        return .Some(.Class(cst_parse_escape_bs(mut p)?))
+    }
+    if b == 94u8 || b == 36u8 { // '^' or '$' anchors (whole-string match)
+        p.pos += 1
+        return .Some(.Empty)
+    }
+    p.pos += 1
+    .Some(.Class(cst_bs_single(b)))
+}
+
+priv fn cst_parse_branch(mut p: CstParser, depth: u64) -> CstAst fails { Error } {
+    let items: Vec<CstAst> = []
+    while cst_parse_atom(mut p, depth)? is .Some(atom) {
+        let cur = atom
+        while p.pos < p.src.len() {
+            let b = p.src[p.pos]
+            if b == 42u8 { // '*'
+                p.pos += 1
+                cur = .Repeat { inner: [move cur], min: 0, max: .None }
+            } else if b == 43u8 { // '+'
+                p.pos += 1
+                cur = .Repeat { inner: [move cur], min: 1, max: .None }
+            } else if b == 63u8 { // '?'
+                p.pos += 1
+                cur = .Repeat { inner: [move cur], min: 0, max: .Some(1) }
+            } else if b == 123u8 { // '{m}', '{m,}', '{m,n}'
+                p.pos += 1
+                let min_v = cst_parse_uint(mut p)?
+                let max_v: Option<u64> = if p.pos < p.src.len() && p.src[p.pos] == 44u8 {
+                    p.pos += 1
+                    if p.pos < p.src.len() && p.src[p.pos] == 125u8 {
+                        .None
+                    } else {
+                        let hi = cst_parse_uint(mut p)?
+                        if hi < min_v { fail .BadFormat }
+                        .Some(hi)
+                    }
+                } else {
+                    .Some(min_v)
+                }
+                if p.pos >= p.src.len() || p.src[p.pos] != 125u8 { fail .BadFormat }
+                p.pos += 1
+                cur = .Repeat { inner: [move cur], min: min_v, max: max_v }
+            } else {
+                break
+            }
+        }
+        items.push(move cur)
+    }
+    if items.is_empty() {
+        .Empty
+    } else if items.len() == 1 {
+        items[0].clone()
+    } else {
+        .Concat(move items)
+    }
+}
+
+priv fn cst_parse_expr(mut p: CstParser, depth: u64) -> CstAst fails { Error } {
+    let branches: Vec<CstAst> = [cst_parse_branch(mut p, depth)?]
+    while p.pos < p.src.len() && p.src[p.pos] == 124u8 { // '|'
+        p.pos += 1
+        branches.push(cst_parse_branch(mut p, depth)?)
+    }
+    if branches.len() == 1 { branches[0].clone() } else { .Alt(move branches) }
+}
+
+priv fn cst_build_nfa(mut nfa: CstNfa, ast: CstAst) -> CstFrag fails { Error } {
+    match ast {
+        .Empty => {
+            let s = cst_nfa_add_state(mut nfa)?
+            let e = cst_nfa_add_state(mut nfa)?
+            cst_nfa_eps(mut nfa, s, e)
+            CstFrag { start: s, end: e }
+        }
+        .Class(bs) => {
+            let s = cst_nfa_add_state(mut nfa)?
+            let e = cst_nfa_add_state(mut nfa)?
+            cst_nfa_edge(mut nfa, s, bs, e)
+            CstFrag { start: s, end: e }
+        }
+        .Concat(items) => {
+            if items.is_empty() { return cst_build_nfa(mut nfa, .Empty)? }
+            let cur = cst_build_nfa(mut nfa, items[0])?
+            for i in 1..items.len() {
+                let nxt = cst_build_nfa(mut nfa, items[i])?
+                cst_nfa_eps(mut nfa, cur.end, nxt.start)
+                cur = CstFrag { start: cur.start, end: nxt.end }
+            }
+            cur
+        }
+        .Alt(branches) => {
+            let s = cst_nfa_add_state(mut nfa)?
+            let e = cst_nfa_add_state(mut nfa)?
+            for b in branches {
+                let f = cst_build_nfa(mut nfa, b)?
+                cst_nfa_eps(mut nfa, s, f.start)
+                cst_nfa_eps(mut nfa, f.end, e)
+            }
+            CstFrag { start: s, end: e }
+        }
+        .Repeat { inner, min, max } => {
+            let body = inner[0]
+            let s = cst_nfa_add_state(mut nfa)?
+            let cur_end = s
+            for _ in 0..min {
+                let f = cst_build_nfa(mut nfa, body)?
+                cst_nfa_eps(mut nfa, cur_end, f.start)
+                cur_end = f.end
+            }
+            match max {
+                .None => {
+                    let loop_f = cst_build_nfa(mut nfa, body)?
+                    let out_e = cst_nfa_add_state(mut nfa)?
+                    cst_nfa_eps(mut nfa, cur_end, loop_f.start)
+                    cst_nfa_eps(mut nfa, cur_end, out_e)
+                    cst_nfa_eps(mut nfa, loop_f.end, loop_f.start)
+                    cst_nfa_eps(mut nfa, loop_f.end, out_e)
+                    CstFrag { start: s, end: out_e }
+                }
+                .Some(hi) => {
+                    let out_e = cst_nfa_add_state(mut nfa)?
+                    cst_nfa_eps(mut nfa, cur_end, out_e)
+                    for _ in min..hi {
+                        let f = cst_build_nfa(mut nfa, body)?
+                        cst_nfa_eps(mut nfa, cur_end, f.start)
+                        cst_nfa_eps(mut nfa, f.end, out_e)
+                        cur_end = f.end
+                    }
+                    CstFrag { start: s, end: out_e }
+                }
+            }
+        }
+    }
+}
+
+priv fn cst_eps_closure(nfa: CstNfa, seeds: [u64]) -> Vec<u64> {
+    let seen = Vec.filled(nfa.states.len(), false)
+    let stack: Vec<u64> = []
+    for s in seeds {
+        if !seen[s] {
+            seen[s] = true
+            stack.push(s)
+        }
+    }
+    let idx: u64 = 0
+    while idx < stack.len() {
+        let cur = stack[idx]
+        idx += 1
+        for nxt in nfa.states[cur].eps {
+            if !seen[nxt] {
+                seen[nxt] = true
+                stack.push(nxt)
+            }
+        }
+    }
+    stack.sort()
+    stack
+}
+
+/// Deterministic finite automaton compiled from a regular expression over raw bytes (`0..256`),
+/// with dead-state liveness pruning so every reachable state can reach an accepting state.
+pub struct RegexFsm {
+    priv transitions: Vec<u64>
+    priv accepting: Vec<bool>
+    priv num_states: u64
+    priv start: u64
+    priv live_start: bool
+}
+
+/// Compiles `pattern` into a pruned byte-level deterministic finite state machine (`RegexFsm`).
+pub fn RegexFsm.compile(pattern: str) -> RegexFsm fails { Error } {
+    let parser = CstParser { src: std.bytes.of_str(pattern), pos: 0 }
+    let ast = cst_parse_expr(mut parser, 0)?
+    if parser.pos != parser.src.len() { fail .BadFormat }
+
+    let nfa = CstNfa { states: [] }
+    let frag = cst_build_nfa(mut nfa, ast)?
+    let accept_nfa = frag.end
+
+    let start_set = cst_eps_closure(nfa, [frag.start])
+    let state_ids: Map<Vec<u64>, u64> = Map.new()
+    let dfa_sets: Vec<Vec<u64>> = []
+    let transitions: Vec<u64> = []
+    let accepting: Vec<bool> = []
+
+    state_ids.insert(start_set.clone(), 0)
+    dfa_sets.push(move start_set)
+    for _ in 0..256 { transitions.push(CST_DEAD_STATE) }
+    accepting.push(dfa_sets[0].contains(accept_nfa))
+
+    let cursor: u64 = 0
+    while cursor < dfa_sets.len() {
+        let cur_set = dfa_sets[cursor].clone()
+        // Gather outgoing targets per byte value from all NFA states in `cur_set`.
+        let buckets: Vec<Vec<u64>> = Vec.filled(256, [])
+        let active_bytes: Vec<u8> = []
+        let has_byte = Vec.filled(256, false)
+        for ns in cur_set {
+            for edge in nfa.states[ns].edges {
+                let bs = edge.0
+                let target = edge.1
+                for b in 0u64..256u64 {
+                    if cst_bs_contains(bs, b.to_u8()) {
+                        if !has_byte[b] {
+                            has_byte[b] = true
+                            active_bytes.push(b.to_u8())
+                        }
+                        if !buckets[b].contains(target) {
+                            buckets[b].push(target)
+                        }
+                    }
+                }
+            }
+        }
+        let base = cursor * 256
+        let closure_cache: Map<Vec<u64>, u64> = Map.new()
+        for b in active_bytes {
+            let raw_targets = buckets[b.to_u64()].clone()
+            raw_targets.sort()
+            let next_dfa: u64 = if closure_cache.get_cloned(raw_targets) is .Some(cached) {
+                cached
+            } else {
+                let closed = cst_eps_closure(nfa, raw_targets.view_of())
+                let did = if state_ids.get_cloned(closed) is .Some(existing) {
+                    existing
+                } else {
+                    if dfa_sets.len() >= CST_MAX_DFA_STATES { fail .InvalidHyperparameter }
+                    let nid = dfa_sets.len()
+                    let is_acc = closed.contains(accept_nfa)
+                    state_ids.insert(closed.clone(), nid)
+                    dfa_sets.push(move closed)
+                    for _ in 0..256 { transitions.push(CST_DEAD_STATE) }
+                    accepting.push(is_acc)
+                    nid
+                }
+                closure_cache.insert(move raw_targets, did)
+                did
+            }
+            transitions[base + b.to_u64()] = next_dfa
+        }
+        cursor += 1
+    }
+
+    // Backward BFS from accepting states to prune dead states.
+    let num_states = dfa_sets.len()
+    let rev_adj: Vec<Vec<u64>> = Vec.filled(num_states, [])
+    for s in 0..num_states {
+        let base = s * 256
+        for b in 0..256 {
+            let nxt = transitions[base + b]
+            if nxt != CST_DEAD_STATE {
+                if !rev_adj[nxt].contains(s) { rev_adj[nxt].push(s) }
+            }
+        }
+    }
+    let live = Vec.filled(num_states, false)
+    let q: Vec<u64> = []
+    for s in 0..num_states {
+        if accepting[s] {
+            live[s] = true
+            q.push(s)
+        }
+    }
+    let head: u64 = 0
+    while head < q.len() {
+        let cur = q[head]
+        head += 1
+        for prev in rev_adj[cur] {
+            if !live[prev] {
+                live[prev] = true
+                q.push(prev)
+            }
+        }
+    }
+    for s in 0..num_states {
+        let base = s * 256
+        for b in 0..256 {
+            let nxt = transitions[base + b]
+            if nxt != CST_DEAD_STATE && !live[nxt] {
+                transitions[base + b] = CST_DEAD_STATE
+            }
+        }
+    }
+
+    RegexFsm {
+        transitions,
+        accepting,
+        num_states,
+        start: 0,
+        live_start: live[0],
+    }
+}
+
+pub fn RegexFsm.num_states(fsm: RegexFsm) -> u64 { fsm.num_states }
+pub fn RegexFsm.start_state(fsm: RegexFsm) -> u64 { fsm.start }
+
+pub fn RegexFsm.is_accepting(fsm: RegexFsm, state: u64) -> bool {
+    state < fsm.num_states && fsm.accepting[state]
+}
+
+/// Advances `state` by one byte `b`, returning `.None` if no live continuation exists.
+pub fn RegexFsm.step_byte(fsm: RegexFsm, state: u64, b: u8) -> Option<u64> {
+    if !fsm.live_start || state >= fsm.num_states { return .None }
+    let nxt = fsm.transitions[state * 256 + b.to_u64()]
+    if nxt == CST_DEAD_STATE { .None } else { .Some(nxt) }
+}
+
+/// Advances `state` across all bytes in `bytes`, returning `.None` on the first dead transition.
+pub fn RegexFsm.step_bytes(fsm: RegexFsm, state: u64, bytes: [u8]) -> Option<u64> {
+    if !fsm.live_start || state >= fsm.num_states { return .None }
+    let cur = state
+    for b in bytes {
+        let nxt = fsm.transitions[cur * 256 + b.to_u64()]
+        if nxt == CST_DEAD_STATE { return .None }
+        cur = nxt
+    }
+    .Some(cur)
+}
+
+/// Returns true iff `text` is completely matched by `fsm`.
+pub fn RegexFsm.matches(fsm: RegexFsm, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    if fsm.step_bytes(fsm.start, bytes.view_of()) is .Some(end_state) {
+        fsm.is_accepting(end_state)
+    } else {
+        false
+    }
+}
+
+/// Computes a per-token boolean allowance mask from `state` over `vocab`.
+/// `eos_id` is allowed iff `fsm.is_accepting(state)`; empty non-EOS tokens are rejected.
+pub fn RegexFsm.allowed_token_mask(
+    fsm: RegexFsm,
+    state: u64,
+    vocab: [Vec<u8>],
+    eos_id: Option<u64>,
+) -> Vec<bool> {
+    let mask = Vec.filled(vocab.len(), false)
+    if !fsm.live_start || state >= fsm.num_states { return mask }
+    for id in 0..vocab.len() {
+        if eos_id is .Some(eos) && id == eos {
+            mask[id] = fsm.accepting[state]
+        } else if !vocab[id].is_empty() {
+            mask[id] = fsm.step_bytes(state, vocab[id].view_of()).is_some()
+        }
+    }
+    mask
+}
+
+// --- JSON Schema Representation & Compiler ---
+
+/// Named property descriptor for `JsonSchema.Object`.
+pub struct JsonSchemaProp {
+    pub name: str
+    pub schema: JsonSchema
+    pub required: bool = true
+}
+
+/// Structured JSON Schema specification compiled to a `RegexFsm` for guaranteed valid JSON output.
+pub enum JsonSchema {
+    String
+    StringPattern(str)
+    StringEnum(Vec<str>)
+    Integer
+    Number
+    Boolean
+    Null
+    Array { item: Vec<JsonSchema>, min_items: u64, max_items: Option<u64> }
+    Object(Vec<JsonSchemaProp>)
+    AnyOf(Vec<JsonSchema>)
+}
+
+priv fn cst_escape_regex_literal(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len() * 2)
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == 92u8
+            || b == 46u8
+            || b == 43u8
+            || b == 42u8
+            || b == 63u8
+            || b == 40u8
+            || b == 41u8
+            || b == 91u8
+            || b == 93u8
+            || b == 123u8
+            || b == 125u8
+            || b == 124u8
+            || b == 94u8
+            || b == 36u8 {
+            out.push_str("\\")
+        }
+        out.push_str_range(s, i, 1)
+    }
+    out.finish()
+}
+
+priv fn cst_json_literal_regex(s: str) -> str {
+    let encoded = std.json.encode(s)
+    cst_escape_regex_literal(encoded)
+}
+
+priv fn cst_schema_to_regex_inner(schema: JsonSchema, depth: u64) -> str fails { Error } {
+    if depth > 16 { fail .InvalidHyperparameter }
+    match schema {
+        .Null => "null"
+        .Boolean => "(true|false)"
+        .Integer => "-?(0|[1-9][0-9]*)"
+        .Number => "-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?"
+        .String => "\"([^\"\\\\\\x00-\\x1f]|\\\\[\"\\\\/bfnrt])*\""
+        .StringPattern(pat) => {
+            let b = std.text.Builder.with_capacity(pat.len() + 4)
+            b.push_str("\"")
+            b.push_str(pat)
+            b.push_str("\"")
+            b.finish()
+        }
+        .StringEnum(values) => {
+            if values.is_empty() { fail .InvalidHyperparameter }
+            let b = std.text.Builder.new()
+            b.push_str("(")
+            for i in 0..values.len() {
+                if i > 0 { b.push_str("|") }
+                b.push_str(cst_json_literal_regex(values[i]))
+            }
+            b.push_str(")")
+            b.finish()
+        }
+        .Array { item, min_items, max_items } => {
+            if item.len() != 1 { fail .InvalidHyperparameter }
+            let item_re = cst_schema_to_regex_inner(item[0], depth + 1)?
+            if max_items is .Some(hi) && hi < min_items { fail .InvalidHyperparameter }
+            let b = std.text.Builder.new()
+            b.push_str("\\[")
+            if max_items is .Some(0) {
+                b.push_str("\\]")
+                return b.finish()
+            }
+            if min_items == 0 {
+                match max_items {
+                    .None => {
+                        b.push_str("(")
+                        b.push_str(item_re)
+                        b.push_str("(, ")
+                        b.push_str(item_re)
+                        b.push_str(")*)?")
+                    }
+                    .Some(hi) => {
+                        b.push_str("(")
+                        b.push_str(item_re)
+                        if hi > 1 {
+                            let rem = hi - 1
+                            b.push_str("(, ")
+                            b.push_str(item_re)
+                            b.push_str("){0,$rem}")
+                        }
+                        b.push_str(")?")
+                    }
+                }
+            } else {
+                b.push_str(item_re)
+                let rem_min = min_items - 1
+                match max_items {
+                    .None => {
+                        b.push_str("(, ")
+                        b.push_str(item_re)
+                        b.push_str("){$rem_min,}")
+                    }
+                    .Some(hi) => {
+                        let rem_max = hi - 1
+                        b.push_str("(, ")
+                        b.push_str(item_re)
+                        b.push_str("){$rem_min,$rem_max}")
+                    }
+                }
+            }
+            b.push_str("\\]")
+            b.finish()
+        }
+        .Object(props) => {
+            let req_parts: Vec<str> = []
+            let opt_parts: Vec<str> = []
+            for prop in props {
+                let kv = std.text.Builder.new()
+                kv.push_str(cst_json_literal_regex(prop.name))
+                kv.push_str(": ?")
+                kv.push_str(cst_schema_to_regex_inner(prop.schema, depth + 1)?)
+                if prop.required {
+                    req_parts.push(kv.finish())
+                } else {
+                    opt_parts.push(kv.finish())
+                }
+            }
+            let b = std.text.Builder.new()
+            b.push_str("\\{")
+            if !req_parts.is_empty() {
+                for i in 0..req_parts.len() {
+                    if i > 0 { b.push_str(", ?") }
+                    b.push_str(req_parts[i])
+                }
+                for opt in opt_parts {
+                    b.push_str("(, ?")
+                    b.push_str(opt)
+                    b.push_str(")?")
+                }
+            } else if !opt_parts.is_empty() {
+                // All properties optional: allow empty `{}` or any non-empty subset without stray commas.
+                b.push_str("(")
+                for first in 0..opt_parts.len() {
+                    if first > 0 { b.push_str("|") }
+                    b.push_str(opt_parts[first])
+                    for rest in first + 1..opt_parts.len() {
+                        b.push_str("(, ?")
+                        b.push_str(opt_parts[rest])
+                        b.push_str(")?")
+                    }
+                }
+                b.push_str(")?")
+            }
+            b.push_str("\\}")
+            b.finish()
+        }
+        .AnyOf(variants) => {
+            if variants.is_empty() { fail .InvalidHyperparameter }
+            let b = std.text.Builder.new()
+            b.push_str("(")
+            for i in 0..variants.len() {
+                if i > 0 { b.push_str("|") }
+                b.push_str(cst_schema_to_regex_inner(variants[i], depth + 1)?)
+            }
+            b.push_str(")")
+            b.finish()
+        }
+    }
+}
+
+/// Converts `schema` into an RFC 8259 JSON regular expression.
+pub fn JsonSchema.to_regex(schema: JsonSchema) -> str fails { Error } {
+    cst_schema_to_regex_inner(schema, 0)?
+}
+
+priv fn cst_parse_json_schema_cur(
+    cur: std.json.Cursor,
+    depth: u64,
+) -> JsonSchema fails { Error, std.json.Bad } {
+    if depth > 16 { fail Error.BadFormat }
+    if !(cur.kind()? is .Object) { fail Error.BadFormat }
+    let obj = cur
+    let type_str: Option<str> = .None
+    let pattern_str: Option<str> = .None
+    let enum_vals: Option<Vec<str>> = .None
+    let item_schema: Option<JsonSchema> = .None
+    let min_items: u64 = 0
+    let max_items: Option<u64> = .None
+    let raw_props: Vec<(str, JsonSchema)> = []
+    let req_set: Set<str> = Set.new()
+    let has_req = false
+    let any_of: Option<Vec<JsonSchema>> = .None
+
+    while obj.next_field()? is .Some(field) {
+        if field.key_eq("type") {
+            type_str = .Some(field.value.as_str()?)
+        } else if field.key_eq("pattern") {
+            pattern_str = .Some(field.value.as_str()?)
+        } else if field.key_eq("enum") {
+            if !(field.value.kind()? is .Array) { fail Error.BadFormat }
+            let arr = field.value
+            let vals: Vec<str> = []
+            while arr.next_elem()? is .Some(e) {
+                vals.push(e.as_str()?)
+            }
+            enum_vals = .Some(move vals)
+        } else if field.key_eq("items") {
+            item_schema = .Some(cst_parse_json_schema_cur(field.value, depth + 1)?)
+        } else if field.key_eq("minItems") {
+            min_items = field.value.as_u64()?
+        } else if field.key_eq("maxItems") {
+            max_items = .Some(field.value.as_u64()?)
+        } else if field.key_eq("properties") {
+            if !(field.value.kind()? is .Object) { fail Error.BadFormat }
+            let pobj = field.value
+            while pobj.next_field()? is .Some(pf) {
+                let pname = pf.key_str()?
+                let pschema = cst_parse_json_schema_cur(pf.value, depth + 1)?
+                raw_props.push((move pname, move pschema))
+            }
+        } else if field.key_eq("required") {
+            if !(field.value.kind()? is .Array) { fail Error.BadFormat }
+            has_req = true
+            let rarr = field.value
+            while rarr.next_elem()? is .Some(e) {
+                let _ = req_set.insert(e.as_str()?)
+            }
+        } else if field.key_eq("anyOf") || field.key_eq("oneOf") {
+            if !(field.value.kind()? is .Array) { fail Error.BadFormat }
+            let aarr = field.value
+            let vars: Vec<JsonSchema> = []
+            while aarr.next_elem()? is .Some(e) {
+                vars.push(cst_parse_json_schema_cur(e, depth + 1)?)
+            }
+            any_of = .Some(move vars)
+        } else {
+            let v = field.value
+            v.skip_value()?
+        }
+    }
+
+    if any_of is .Some(vars) {
+        return .AnyOf(move vars)
+    }
+    if enum_vals is .Some(vals) {
+        return .StringEnum(move vals)
+    }
+    let .Some(t) = type_str else { fail Error.BadFormat }
+    if t == "string" {
+        if pattern_str is .Some(pat) { return .StringPattern(move pat) }
+        return .String
+    }
+    if t == "integer" { return .Integer }
+    if t == "number" { return .Number }
+    if t == "boolean" { return .Boolean }
+    if t == "null" { return .Null }
+    if t == "array" {
+        let .Some(it) = item_schema else { fail Error.BadFormat }
+        return .Array { item: [move it], min_items, max_items }
+    }
+    if t == "object" {
+        let props: Vec<JsonSchemaProp> = Vec.with_capacity(raw_props.len())
+        for rp in move raw_props {
+            let req = if has_req { req_set.contains(rp.0) } else { true }
+            props.push(JsonSchemaProp { name: move rp.0, schema: move rp.1, required: req })
+        }
+        return .Object(move props)
+    }
+    fail Error.BadFormat
+}
+
+/// Parses a JSON Schema string into a `JsonSchema`.
+pub fn JsonSchema.from_json(schema_json: str) -> JsonSchema fails { Error } {
+    let bytes = std.bytes.of_str(schema_json)
+    if bytes.is_empty() { fail .BadFormat }
+    let cur = std.json.Cursor.new(bytes)
+    cst_parse_json_schema_cur(cur, 0) catch {
+        std.json.Bad => fail Error.BadFormat,
+        _ => ?,
+    }
+}
+
+/// Compiled JSON Schema structured-output constraint backed by `RegexFsm`.
+pub struct JsonSchemaConstraint {
+    pub regex_pattern: str
+    pub fsm: RegexFsm
+}
+
+pub fn JsonSchemaConstraint.from_schema(schema: JsonSchema) -> JsonSchemaConstraint fails { Error } {
+    let regex_pattern = schema.to_regex()?
+    let fsm = RegexFsm.compile(regex_pattern)?
+    JsonSchemaConstraint { regex_pattern, fsm }
+}
+
+pub fn JsonSchemaConstraint.from_json(schema_json: str) -> JsonSchemaConstraint fails { Error } {
+    let schema = JsonSchema.from_json(schema_json)?
+    JsonSchemaConstraint.from_schema(schema)?
+}
+
+pub fn JsonSchemaConstraint.matches(c: JsonSchemaConstraint, text: str) -> bool {
+    c.fsm.matches(text)
+}
+
+/// Converts this JSON Schema constraint into a stateful vocabulary-level `GrammarConstraint`.
+pub fn JsonSchemaConstraint.to_grammar_constraint(
+    c: JsonSchemaConstraint,
+    vocab: [Vec<u8>],
+    eos_id: Option<u64>,
+) -> GrammarConstraint fails { Error } {
+    GrammarConstraint.from_fsm(c.fsm.clone(), vocab, eos_id, [])?
+}
+
+// --- Stateful Vocabulary GrammarConstraint Logits Processor ---
+
+/// Stateful constrained decoding logits processor wrapping a compiled `RegexFsm` and
+/// vocabulary byte table. Masks invalid vocabulary tokens to `-infinity` at every decoding
+/// step so greedy and stochastic sampling are guaranteed to stay within the grammar.
+pub struct GrammarConstraint {
+    priv fsm: RegexFsm
+    priv vocab: Vec<Vec<u8>>
+    priv eos_id: Option<u64>
+    priv banned: Vec<bool>
+    priv state: u64
+    priv finished: bool
+}
+
+/// Constructs a `GrammarConstraint` from a compiled `RegexFsm`, vocabulary byte slices,
+/// optional `eos_id`, and optional banned token IDs (e.g. `<bos>`, `<pad>`, `<unk>`).
+pub fn GrammarConstraint.from_fsm(
+    move fsm: RegexFsm,
+    vocab: [Vec<u8>],
+    eos_id: Option<u64>,
+    banned_ids: [u64],
+) -> GrammarConstraint fails { Error } {
+    if vocab.is_empty() { fail .InvalidHyperparameter }
+    if eos_id is .Some(e) && e >= vocab.len() { fail .OutOfBounds { axis: 0, index: e } }
+    let banned = Vec.filled(vocab.len(), false)
+    for bid in banned_ids {
+        if bid >= vocab.len() { fail .OutOfBounds { axis: 0, index: bid } }
+        if eos_id is .Some(e) && bid == e { continue }
+        banned[bid] = true
+    }
+    let start = fsm.start_state()
+    let owned_vocab: Vec<Vec<u8>> = Vec.with_capacity(vocab.len())
+    for v in vocab { owned_vocab.push(v.clone()) }
+    GrammarConstraint {
+        fsm,
+        vocab: owned_vocab,
+        eos_id,
+        banned,
+        state: start,
+        finished: false,
+    }
+}
+
+/// Constructs a `GrammarConstraint` from a regex pattern, vocabulary byte table, and optional EOS.
+pub fn GrammarConstraint.from_regex(
+    pattern: str,
+    vocab: [Vec<u8>],
+    eos_id: Option<u64>,
+) -> GrammarConstraint fails { Error } {
+    let fsm = RegexFsm.compile(pattern)?
+    GrammarConstraint.from_fsm(move fsm, vocab, eos_id, [])?
+}
+
+/// Constructs a `GrammarConstraint` from a `JsonSchema`, vocabulary byte table, and optional EOS.
+pub fn GrammarConstraint.from_json_schema(
+    schema: JsonSchema,
+    vocab: [Vec<u8>],
+    eos_id: Option<u64>,
+) -> GrammarConstraint fails { Error } {
+    let jc = JsonSchemaConstraint.from_schema(schema)?
+    jc.to_grammar_constraint(vocab, eos_id)?
+}
+
+/// Constructs a `GrammarConstraint` from a JSON Schema string, vocabulary byte table, and optional EOS.
+pub fn GrammarConstraint.from_json_schema_str(
+    schema_json: str,
+    vocab: [Vec<u8>],
+    eos_id: Option<u64>,
+) -> GrammarConstraint fails { Error } {
+    let jc = JsonSchemaConstraint.from_json(schema_json)?
+    jc.to_grammar_constraint(vocab, eos_id)?
+}
+
+priv fn cst_banned_from_specials(sp: SpecialTokens) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if sp.bos is .Some(v) { out.push(v) }
+    if sp.pad is .Some(v) { out.push(v) }
+    if sp.unk is .Some(v) { out.push(v) }
+    out
+}
+
+/// Convenience constructor binding a regex pattern to a `BpeTokenizer`'s vocabulary & specials.
+pub fn GrammarConstraint.from_regex_for_bpe(
+    pattern: str,
+    tok: BpeTokenizer,
+) -> GrammarConstraint fails { Error } {
+    let fsm = RegexFsm.compile(pattern)?
+    let sp = tok.special_tokens()
+    let banned = cst_banned_from_specials(sp)
+    let loaded = LoadedTokenizer.Bpe(tok.clone())
+    let vocab = loaded.vocab_bytes()
+    GrammarConstraint.from_fsm(move fsm, vocab.view_of(), sp.eos, banned.view_of())?
+}
+
+/// Convenience constructor binding a `JsonSchema` to a `BpeTokenizer`'s vocabulary & specials.
+pub fn GrammarConstraint.from_json_schema_for_bpe(
+    schema: JsonSchema,
+    tok: BpeTokenizer,
+) -> GrammarConstraint fails { Error } {
+    let pat = schema.to_regex()?
+    GrammarConstraint.from_regex_for_bpe(pat, tok)?
+}
+
+/// Convenience constructor binding a regex pattern to any `LoadedTokenizer`.
+pub fn GrammarConstraint.from_regex_for_tokenizer(
+    pattern: str,
+    tok: LoadedTokenizer,
+) -> GrammarConstraint fails { Error } {
+    let fsm = RegexFsm.compile(pattern)?
+    let sp = tok.special_tokens()
+    let banned = cst_banned_from_specials(sp)
+    let vocab = tok.vocab_bytes()
+    GrammarConstraint.from_fsm(move fsm, vocab.view_of(), sp.eos, banned.view_of())?
+}
+
+/// Convenience constructor binding a `JsonSchema` to any `LoadedTokenizer`.
+pub fn GrammarConstraint.from_json_schema_for_tokenizer(
+    schema: JsonSchema,
+    tok: LoadedTokenizer,
+) -> GrammarConstraint fails { Error } {
+    let pat = schema.to_regex()?
+    GrammarConstraint.from_regex_for_tokenizer(pat, tok)?
+}
+
+pub fn GrammarConstraint.vocab_size(c: GrammarConstraint) -> u64 { c.vocab.len() }
+pub fn GrammarConstraint.is_complete(c: GrammarConstraint) -> bool {
+    c.finished || c.fsm.is_accepting(c.state)
+}
+pub fn GrammarConstraint.is_finished(c: GrammarConstraint) -> bool { c.finished }
+
+/// Resets the constraint state back to the beginning of the grammar.
+pub fn GrammarConstraint.reset(mut c: GrammarConstraint) {
+    c.state = c.fsm.start_state()
+    c.finished = false
+}
+
+/// Returns all vocabulary token IDs allowed from the current grammar state.
+pub fn GrammarConstraint.allowed_tokens(c: GrammarConstraint) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if c.finished { return out }
+    let mask = c.fsm.allowed_token_mask(c.state, c.vocab.view_of(), c.eos_id)
+    for id in 0..mask.len() {
+        if mask[id] && !c.banned[id] { out.push(id) }
+    }
+    out
+}
+
+/// Masks a 1D `[vocab_size]` logits tensor in place of invalid continuations by setting
+/// disallowed token logits to `-infinity`. Fails `.InvalidHyperparameter` if no valid
+/// token exists in the vocabulary from the current state.
+pub fn GrammarConstraint.mask_logits(
+    c: GrammarConstraint,
+    logits: Tensor,
+) -> Tensor fails { Error } {
+    if logits.rank() != 1 { fail .RankMismatch { expected: 1, actual: logits.rank() } }
+    let vocab = logits.numel()
+    if vocab != c.vocab.len() { fail .IncompatibleShapes }
+    if c.finished { fail .InvalidHyperparameter }
+
+    let mask = c.fsm.allowed_token_mask(c.state, c.vocab.view_of(), c.eos_id)
+    let src = logits.data()
+    let out = Vec.filled(vocab, std.f32.NEG_INFINITY)
+    let any_valid = false
+    for id in 0..vocab {
+        if mask[id] && !c.banned[id] {
+            if !src[id].is_finite() && src[id] != std.f32.NEG_INFINITY { fail .NonFinite }
+            out[id] = src[id]
+            if src[id].is_finite() { any_valid = true }
+        }
+    }
+    if !any_valid { fail .InvalidHyperparameter }
+    Tensor.from_vec([vocab], move out)?
+}
+
+/// Advances the constraint automaton upon emitting `token_id`.
+pub fn GrammarConstraint.advance(mut c: GrammarConstraint, token_id: u64) fails { Error } {
+    if c.finished { fail .InvalidHyperparameter }
+    if token_id >= c.vocab.len() { fail .OutOfBounds { axis: 0, index: token_id } }
+    if c.eos_id is .Some(eos) && token_id == eos {
+        if !c.fsm.is_accepting(c.state) { fail .InvalidHyperparameter }
+        c.finished = true
+        return
+    }
+    if c.banned[token_id] || c.vocab[token_id].is_empty() { fail .InvalidHyperparameter }
+    let .Some(nxt) = c.fsm.step_bytes(c.state, c.vocab[token_id].view_of()) else {
+        fail .InvalidHyperparameter
+    }
+    c.state = nxt
+}
+
+/// Masks `logits` with `constraint`, applies `SamplingConfig` (`sample_next_token`),
+/// advances `constraint` on the chosen token, and returns the guaranteed-valid token ID.
+pub fn sample_next_token_constrained(
+    logits: Tensor,
+    generated_ids: [u64],
+    config: SamplingConfig,
+    mut constraint: GrammarConstraint,
+    mut rng: std.rand.Rng,
+) -> u64 fails { Error } {
+    let masked = constraint.mask_logits(logits)?
+    let tok = sample_next_token(masked, generated_ids, config, mut rng)?
+    constraint.advance(tok)?
+    tok
+}

@@ -225,6 +225,10 @@ pub struct UnigramTokenizer {
     priv unk_penalty: f64
     priv add_dummy_prefix: bool
     priv special: SpecialTokens
+    priv special_literals: Vec<(str, u64)> = []
+    priv byte_fallback: bool = false
+    priv byte_to_id: [u64; 256] = [TOK_NO_BYTE_ID; 256]
+    priv byte_values: Vec<Option<u8>> = []
 }
 
 /// Constructs a `UnigramTokenizer` from `(piece, log_prob)` entries with explicit dummy-prefix
@@ -324,23 +328,27 @@ priv fn tok_unigram_normalize(text: str, add_dummy_prefix: bool) -> str {
     out.finish()
 }
 
-/// Runs exact Viterbi dynamic programming to find the highest log-probability segmentation
-/// of `text`, returning `(token_ids, total_log_prob)`.
-pub fn UnigramTokenizer.encode_scored(tok: UnigramTokenizer, text: str) -> (Vec<u64>, f64) {
-    if text.is_empty() { return ([], 0.0) }
-    let norm = tok_unigram_normalize(text, tok.add_dummy_prefix)
+priv fn tok_unigram_viterbi_plain(
+    tok: UnigramTokenizer,
+    plain: str,
+    mut out: Vec<u64>,
+) -> f64 {
+    if plain.is_empty() { return 0.0 }
+    let norm = tok_unigram_normalize(plain, tok.add_dummy_prefix)
     let bounds = tok_char_boundaries(norm)
     let n = bounds.len() - 1
-    if n == 0 { return ([], 0.0) }
+    if n == 0 { return 0.0 }
 
     let best_score = Vec.filled(n + 1, std.f64.NEG_INFINITY)
     let best_prev = Vec.filled(n + 1, 0u64)
     let best_id = Vec.filled(n + 1, tok.unk_id)
+    let best_is_fallback = Vec.filled(n + 1, false)
     best_score[0] = 0.0
 
     for i in 0..n {
         let cur = best_score[i]
         if !cur.is_finite() { continue }
+        let matched_any = false
         for j in i + 1..n + 1 {
             let b0 = bounds[i]
             let b1 = bounds[j]
@@ -350,34 +358,88 @@ pub fn UnigramTokenizer.encode_scored(tok: UnigramTokenizer, text: str) -> (Vec<
             cand_b.push_str_range(norm, b0, byte_len)
             let cand_str = cand_b.finish()
             if tok.token_to_id.get_cloned(cand_str) is .Some(tid) {
+                matched_any = true
                 let score = cur + tok.scores[tid]
                 if score > best_score[j] {
                     best_score[j] = score
                     best_prev[j] = i
                     best_id[j] = tid
+                    best_is_fallback[j] = false
                 }
             }
         }
-        // Single-character UNK fallback guarantees reachability on any input.
+        // Single-character UNK / byte-fallback guarantees reachability on any input.
         let unk_score = cur + tok.unk_penalty
         if unk_score > best_score[i + 1] {
             best_score[i + 1] = unk_score
             best_prev[i + 1] = i
             best_id[i + 1] = tok.unk_id
+            best_is_fallback[i + 1] = tok.byte_fallback && !matched_any
         }
     }
 
-    let rev: Vec<u64> = []
+    let rev_ids: Vec<u64> = []
+    let rev_pos: Vec<u64> = []
+    let rev_fb: Vec<bool> = []
     let pos = n
     while pos > 0 {
-        rev.push(best_id[pos])
-        pos = best_prev[pos]
+        let prev = best_prev[pos]
+        rev_ids.push(best_id[pos])
+        rev_pos.push(prev)
+        rev_fb.push(best_is_fallback[pos])
+        pos = prev
     }
-    let ids: Vec<u64> = Vec.with_capacity(rev.len())
-    for k in 0..rev.len() {
-        ids.push(rev[rev.len() - 1 - k])
+    let norm_buf = std.bytes.Bytes.new()
+    norm_buf.push_str(norm)
+    let norm_raw = norm_buf.view_of()
+    for k in 0..rev_ids.len() {
+        let idx = rev_ids.len() - 1 - k
+        if rev_fb[idx] {
+            let ci = rev_pos[idx]
+            let b0 = bounds[ci]
+            let b1 = bounds[ci + 1]
+            let all_ok = for b in b0..b1 {
+                if tok.byte_to_id[norm_raw[b].to_u64()] == TOK_NO_BYTE_ID { break false }
+            } else {
+                true
+            }
+            if all_ok {
+                for b in b0..b1 { out.push(tok.byte_to_id[norm_raw[b].to_u64()]) }
+            } else {
+                out.push(tok.unk_id)
+            }
+        } else {
+            out.push(rev_ids[idx])
+        }
     }
-    (move ids, best_score[n])
+    best_score[n]
+}
+
+/// Runs exact Viterbi dynamic programming to find the highest log-probability segmentation
+/// of `text`, returning `(token_ids, total_log_prob)`.
+pub fn UnigramTokenizer.encode_scored(tok: UnigramTokenizer, text: str) -> (Vec<u64>, f64) {
+    if text.is_empty() { return ([], 0.0) }
+    if tok.special_literals.is_empty() {
+        let ids: Vec<u64> = []
+        let score = tok_unigram_viterbi_plain(tok, text, mut ids)
+        return (move ids, score)
+    }
+    let ids: Vec<u64> = []
+    let total_score: f64 = 0.0
+    for seg in tok_split_specials(text, tok.special_literals.view_of()) {
+        match seg {
+            .Plain(start, end) => {
+                let sb = std.text.Builder.with_capacity(end - start)
+                sb.push_str_range(text, start, end - start)
+                total_score += tok_unigram_viterbi_plain(tok, sb.finish(), mut ids)
+            }
+            .Special(sid) => {
+                ids.push(sid)
+                total_score += tok.scores[sid]
+            }
+        }
+    }
+    (move ids, total_score)
 }
 
 /// Encodes `text` into the Viterbi-optimal Unigram token ID sequence.
@@ -391,13 +453,17 @@ priv fn tok_unigram_decode_inner(
     ids: [u64],
     skip_special: bool,
 ) -> str fails { Error } {
-    let raw = std.text.Builder.new()
+    let raw = std.bytes.Bytes.new()
     for id in ids {
         if id >= tok.pieces.len() { fail .OutOfBounds { axis: 0, index: id } }
         if skip_special && tok_is_special_id(tok.special, id) { continue }
-        raw.push_str(tok.pieces[id])
+        if id < tok.byte_values.len() && tok.byte_values[id] is .Some(bv) {
+            raw.push_byte(bv)
+        } else {
+            raw.push_str(tok.pieces[id])
+        }
     }
-    let joined = raw.finish()
+    let joined = raw.into_str_lossy()
     let spaced = std.text.replace(joined, TOK_SP_SPACE, " ")
     if tok.add_dummy_prefix && std.text.starts_with(spaced, " ") {
         let out = std.text.Builder.with_capacity(spaced.len() - 1)
