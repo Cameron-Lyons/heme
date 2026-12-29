@@ -4582,6 +4582,29 @@ inline void flash_load_tile(
     }
 }
 
+inline bool flash_load_tile_chk(
+    device const uchar *src, ulong base_off, ulong row_stride,
+    uint row_start, uint max_rows, uint col_start,
+    uint tile_rows, uint tile_cols, uint smem_stride,
+    uint lid, uint num_threads, uint dtype,
+    threadgroup float *dst)
+{
+    uint total = tile_rows * tile_cols;
+    bool nonfinite = false;
+    for (uint idx = lid; idx < total; idx += num_threads) {
+        uint r = idx / tile_cols;
+        uint c = idx - r * tile_cols;
+        uint gr = row_start + r;
+        float v = 0.0f;
+        if (gr < max_rows) {
+            v = load_scalar_as_f32(src, dtype, base_off + ulong(gr) * row_stride + ulong(col_start + c));
+            if (!isfinite(v)) nonfinite = true;
+        }
+        dst[r * smem_stride + c] = v;
+    }
+    return nonfinite;
+}
+
 // simdgroup_float8x8 FlashAttention-2 Forward for Dh = 32, 64, 128 (Q & O resident in registers!).
 // Threadgroup = (32, 4, 1) = 128 threads, Br = 32 (8 rows/simdgroup), Bc = 32.
 template <uint Dh, uint Dtile>
@@ -4629,6 +4652,7 @@ inline void flash_attn_fwd_sg_impl(
     threadgroup float *sP = smem + Bc * KVStride;
     threadgroup float *sDiag = sP + Br * PStride;
     threadgroup uint *sAny = (threadgroup uint *)(sDiag + 256u);
+    threadgroup uint *sVBad = sAny + 4u;
     threadgroup float *sDiag_sg = sDiag + sg_id * 64u;
 
     for (uint b = tgid.z; b < p.B; b += ntg.z) {
@@ -4657,6 +4681,7 @@ inline void flash_attn_fwd_sg_impl(
                 // Zero this simdgroup's 8x8 diagonal matrix buffer once.
                 sDiag_sg[tx] = 0.0f;
                 sDiag_sg[tx + 32u] = 0.0f;
+                if (lid == 0u) sVBad[0] = 0u;
 
                 simdgroup_float8x8 o_acc[Dh / 8u];
                 for (uint d = 0u; d < Dh / 8u; ++d) {
@@ -4669,6 +4694,7 @@ inline void flash_attn_fwd_sg_impl(
                     l_i[r] = 0.0f;
                 }
                 bool o_has_data = false;
+                bool o_nonfinite = false;
 
                 for (uint k0 = 0u; k0 < p.Tk; k0 += Bc) {
                     if (has_mask) {
@@ -4749,9 +4775,9 @@ inline void flash_attn_fwd_sg_impl(
                     simdgroup_barrier(mem_flags::mem_threadgroup);
 
                     // 4) Rescale register-resident o_acc with ZERO threadgroup barriers!
-                    // Fast path: diagonal 8x8 simdgroup_multiply; rare NaN/Inf path: row-isolated in private sDiag_sg.
+                    // Fast path: diagonal 8x8 simdgroup_multiply; rare NaN/Inf path (Q/K/mask/V): row-isolated in private sDiag_sg.
                     if (o_has_data && need_rescale) {
-                        if (!any_nonfinite) {
+                        if (!any_nonfinite && !o_nonfinite) {
                             if (tx < 8u) sDiag_sg[tx * 9u] = alpha[tx];
                             simdgroup_barrier(mem_flags::mem_threadgroup);
                             simdgroup_float8x8 d_frag;
@@ -4788,9 +4814,11 @@ inline void flash_attn_fwd_sg_impl(
 
                     for (uint dc = 0u; dc < Dchunks; ++dc) {
                         uint d_off = dc * Dtile;
-                        flash_load_tile(V, kv_base, kv_row_stride, k0, p.Tk, d_off,
-                                        Bc, Dtile, KVStride, lid, 128u, p.q_dtype, 1.0f, sKV);
+                        bool v_bad = flash_load_tile_chk(V, kv_base, kv_row_stride, k0, p.Tk, d_off,
+                                                         Bc, Dtile, KVStride, lid, 128u, p.q_dtype, sKV);
+                        if (simd_any(v_bad) && tx == 0u) sVBad[0] = 1u;
                         threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (sVBad[0] != 0u) o_nonfinite = true;
 
                         for (uint d = 0u; d < Dtile / 8u; ++d) {
                             uint d_reg = dc * (Dtile / 8u) + d;

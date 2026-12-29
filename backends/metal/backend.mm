@@ -1425,6 +1425,12 @@ struct CompiledMetalPlan {
         retain_buf(buf);
         id<MTLResource> __unsafe_unretained r = buf;
         if (writable) {
+            for (auto it = use_ro_res.begin(); it != use_ro_res.end(); ++it) {
+                if (*it == r) {
+                    use_ro_res.erase(it);
+                    break;
+                }
+            }
             for (auto x : use_rw_res) if (x == r) return;
             use_rw_res.push_back(r);
         } else {
@@ -1596,11 +1602,9 @@ struct Metal {
     bool has_recording_key = false;
     ReplayKey recording_key{0, 0, false};
 
-    // Forward dead-intermediate elision masks + zero-copy active mask fast path.
+    // Forward dead-intermediate elision masks + O(1) index fast path (never raw pointers).
     std::vector<ForwardMask> forward_masks;
-    uint64_t active_fwd_count = 0;
-    uint8_t active_fwd_phase = 0;
-    const std::vector<uint8_t> *active_fwd_mask = nullptr;
+    size_t active_fwd_idx = SIZE_MAX;
 
     // Registered custom operators.
     std::vector<CustomOpEntry> custom_ops;
@@ -1896,7 +1900,7 @@ struct Metal {
     void clear_plans() {
         plan_cache.clear();
         forward_masks.clear();
-        active_fwd_mask = nullptr;
+        active_fwd_idx = SIZE_MAX;
     }
 
     int activate() { return device ? HE_OK : HE_DEVICE; }
@@ -2029,6 +2033,7 @@ struct Metal {
                            uint64_t *op_id_out) {
         for (size_t i = 0; i < custom_ops.size(); ++i) {
             if (custom_ops[i].name == name) {
+                HE_TRY(sync());
                 custom_ops[i].fn = fn;
                 custom_ops[i].user_data = user_data;
                 clear_plans();
@@ -2117,8 +2122,11 @@ struct Metal {
                 const uint32_t adt = slots[s.a].dtype;
                 const uint32_t bdt = slots[s.b].dtype;
                 const uint32_t odt = slots[j].dtype;
-                if (has_simdgroup_matrix && s.rows <= 64 && s.cols <= 64 && s.inner >= 1024) {
-                    const size_t sk_bytes = 16ULL * static_cast<size_t>(s.rows * s.cols) * sizeof(float);
+                const uint64_t mn = s.rows * s.cols;
+                const uint64_t batches = (mn > 0) ? (s.count / mn) : 1ULL;
+                const uint64_t eff_k = (batches > 1) ? (batches * s.inner) : s.inner;
+                if (has_simdgroup_matrix && s.rows <= 128 && s.cols <= 128 && eff_k >= 1024) {
+                    const size_t sk_bytes = 16ULL * static_cast<size_t>(mn) * sizeof(float);
                     if (sk_bytes > max_gemm_out) max_gemm_out = sk_bytes;
                 }
                 const bool need_ab_scratch =
@@ -2518,8 +2526,8 @@ struct Metal {
                 }
             }
 
-            // Regime 2: Tall-skinny Split-K (batches == 1, M <= 64, N <= 64, K >= 1024).
-            if (eff_b == 1 && eff_m <= 64 && n <= 64 && k >= 1024 && gemm_scratch_out &&
+            // Regime 2: Tall-skinny Split-K (batches == 1, M <= 128, N <= 128, K >= 1024).
+            if (eff_b == 1 && eff_m <= 128 && n <= 128 && k >= 1024 && gemm_scratch_out &&
                 pso_gemm_splitk_reduce) {
                 uint32_t sk = static_cast<uint32_t>(std::min<uint64_t>(16ULL, k / 256ULL));
                 if (sk >= 2u &&
@@ -4558,11 +4566,21 @@ struct Metal {
         while (matches.size() < kMaxMultiOptBatch && cur < st.count) {
             AdamMatch m;
             if (!match_adam_step_at(st, cur, m)) break;
+            if (!st.is_external(m.grad, i) || !st.is_external(m.m_in, i) ||
+                !st.is_external(m.v_in, i) || !st.is_external(m.w_in, i) ||
+                !st.is_external(m.a1, i) || !st.is_external(m.a2, i) ||
+                !st.is_external(m.b1, i) || !st.is_external(m.b2, i) ||
+                !st.is_external(m.eps, i) || !st.is_external(m.lr, i) ||
+                (m.has_wd && !st.is_external(m.wd, i))) {
+                break;
+            }
             if (has_powers) {
                 if (m.b1 != st.eff_b[p_idx[0]] || m.b2 != st.eff_b[p_idx[2]] ||
                     m.c1 != p_idx[1] || m.c2 != p_idx[3]) {
                     break;
                 }
+            } else {
+                if (!st.is_external(m.c1, i) || !st.is_external(m.c2, i)) break;
             }
             if (!matches.empty()) {
                 const auto &m0 = matches[0];
@@ -5127,6 +5145,12 @@ struct Metal {
         while (matches.size() < kMaxMultiOptBatch && cur < st.count) {
             SgdMatch m;
             if (!match_sgd_step_at(st, cur, m)) break;
+            if (!st.is_external(m.grad, i) || !st.is_external(m.w_in, i) ||
+                !st.is_external(m.lr, i) ||
+                (m.has_mom && (!st.is_external(m.m_in, i) || !st.is_external(m.beta, i))) ||
+                (m.has_wd && !st.is_external(m.wd, i))) {
+                break;
+            }
             if (!matches.empty() && m.lr != matches[0].lr) break;
             if (m.has_mom) {
                 if (any_mom && m.beta != shared_beta) break;
@@ -5556,6 +5580,23 @@ struct Metal {
         if (idx_W1 < 0 || idx_b1 < 0 || idx_W2 < 0 || idx_b2 < 0 || cur < st.count) return false;
 
         const auto &mW1 = ms[idx_W1], &mb1 = ms[idx_b1], &mW2 = ms[idx_W2], &mb2 = ms[idx_b2];
+        auto is_leaf = [&](uint64_t sid) -> bool {
+            return sid < st.count && st.slots[sid].spec.op == HE_LEAF;
+        };
+        if (!is_leaf(x_slot) || !is_leaf(tgt_slot) ||
+            !is_leaf(W1_slot) || !is_leaf(b1_slot) || !is_leaf(W2_slot) || !is_leaf(b2_slot) ||
+            !is_leaf(mW1.m_in) || !is_leaf(mW1.v_in) ||
+            !is_leaf(mb1.m_in) || !is_leaf(mb1.v_in) ||
+            !is_leaf(mW2.m_in) || !is_leaf(mW2.v_in) ||
+            !is_leaf(mb2.m_in) || !is_leaf(mb2.v_in) ||
+            !is_leaf(st.eff_a[p0]) || !is_leaf(st.eff_b[p0]) ||
+            !is_leaf(st.eff_a[p1]) || !is_leaf(st.eff_a[p2]) || !is_leaf(st.eff_b[p2]) ||
+            !is_leaf(ms[0].a1) || !is_leaf(ms[0].a2) ||
+            !is_leaf(ms[0].eps) || !is_leaf(ms[0].lr) ||
+            (ms[0].has_wd && !is_leaf(ms[0].wd)) ||
+            !is_leaf(st.eff_a[ops[8]]) || !is_leaf(st.eff_b[ops[8]])) {
+            return false;
+        }
         if (!st.is_update_src[p0] || !st.is_update_src[p2] ||
             !st.is_update_src[mW1.m_out] || !st.is_update_src[mW1.v_out] || !st.is_update_src[mW1.w_out] ||
             !st.is_update_src[mb1.m_out] || !st.is_update_src[mb1.v_out] || !st.is_update_src[mb1.w_out] ||
@@ -5618,25 +5659,24 @@ struct Metal {
     // --- Schedule compilation, zero-churn plan replay, and execution ---
 
     void record_forward_mask(uint64_t count, uint8_t phase, const std::vector<uint8_t> &mask) {
-        for (auto &fm : forward_masks) {
-            if (fm.count == count && fm.phase == phase) {
-                fm.elided = mask;
-                active_fwd_count = count;
-                active_fwd_phase = phase;
-                active_fwd_mask = &fm.elided;
+        for (size_t idx = 0; idx < forward_masks.size(); ++idx) {
+            if (forward_masks[idx].count == count && forward_masks[idx].phase == phase) {
+                forward_masks[idx].elided = mask;
+                active_fwd_idx = idx;
                 return;
             }
         }
         forward_masks.push_back(ForwardMask{count, phase, mask});
-        active_fwd_count = count;
-        active_fwd_phase = phase;
-        active_fwd_mask = &forward_masks.back().elided;
+        active_fwd_idx = forward_masks.size() - 1;
     }
 
     bool slot_elided(uint64_t count, uint8_t phase, uint64_t slot_id) const {
         if (pool_active) return false;
-        if (active_fwd_mask && active_fwd_count == count && active_fwd_phase == phase) {
-            return slot_id < active_fwd_mask->size() && (*active_fwd_mask)[slot_id] != 0;
+        if (active_fwd_idx < forward_masks.size()) {
+            const auto &fm = forward_masks[active_fwd_idx];
+            if (fm.count == count && fm.phase == phase) {
+                return slot_id < fm.elided.size() && fm.elided[slot_id] != 0;
+            }
         }
         for (const auto &fm : forward_masks) {
             if (fm.count == count && fm.phase == phase) {
@@ -5771,16 +5811,26 @@ struct Metal {
 
     int run_plan(const CompiledMetalPlan &plan) {
         @autoreleasepool {
+            if (plan.steps.empty()) return HE_OK;
+            id<MTLCommandBuffer> prev_cmd = nil;
             if (plan.training && !plan.skip_initial_invalid_clear) {
                 HE_TRY(sync());
                 *static_cast<int32_t *>(invalid_buf.contents) = 0;
             } else if (active_cmd) {
                 // Single MTLCommandQueue guarantees FIFO execution & full coherence;
-                // drop prior committed handle to pipeline consecutive forward() calls!
+                // retain prior committed handle locally until a new CB is committed!
                 commit_cmd();
+                prev_cmd = active_cmd;
                 active_cmd = nil;
                 cmd_committed = false;
             }
+            auto restore_on_err = [&](int rc) -> int {
+                if (!active_cmd && prev_cmd) {
+                    active_cmd = prev_cmd;
+                    cmd_committed = true;
+                }
+                return rc;
+            };
             const bool unretained = !plan.has_mps && !plan.has_custom;
             id<MTLComputePipelineState> __unsafe_unretained last_pso = nil;
             bool bound_indirect_res = false;
@@ -5788,7 +5838,8 @@ struct Metal {
 
             for (const auto &step : plan.steps) {
                 if (step.kind == StepKind::Compute) {
-                    HE_TRY(ensure_enc(unretained));
+                    const int rc = ensure_enc(unretained);
+                    if (rc != HE_OK) return restore_on_err(rc);
                     if (!bound_indirect_res) {
                         if (!plan.use_ro_res.empty()) {
                             [active_enc useResources:plan.use_ro_res.data()
@@ -5833,7 +5884,8 @@ struct Metal {
                     end_enc();
                     last_pso = nil;
                     bound_indirect_res = false;
-                    HE_TRY(ensure_cmd(false));
+                    const int rc = ensure_cmd(false);
+                    if (rc != HE_OK) return restore_on_err(rc);
                     step.mm.batchStart = 0;
                     step.mm.batchSize = step.mps_batches;
                     [step.mm encodeToCommandBuffer:active_cmd
@@ -5841,6 +5893,11 @@ struct Metal {
                                        rightMatrix:step.mB
                                       resultMatrix:step.mC];
                 } else {
+                    if (!active_cmd && prev_cmd) {
+                        active_cmd = prev_cmd;
+                        cmd_committed = true;
+                        prev_cmd = nil;
+                    }
                     commit_cmd();
                     HE_TRY(sync());
                     last_pso = nil;
@@ -5864,6 +5921,10 @@ struct Metal {
                 }
             }
             commit_cmd();
+            if (!active_cmd && prev_cmd) {
+                active_cmd = prev_cmd;
+                cmd_committed = true;
+            }
             return HE_OK;
         }
     }
@@ -5873,9 +5934,13 @@ struct Metal {
         for (const auto &plan : plan_cache) {
             if (plan.key == key) {
                 if (!plan.training && !plan.elided_slots.empty()) {
-                    active_fwd_count = plan.key.index;
-                    active_fwd_phase = plan.key.phase;
-                    active_fwd_mask = &plan.elided_slots;
+                    const bool hit =
+                        active_fwd_idx < forward_masks.size() &&
+                        forward_masks[active_fwd_idx].count == plan.key.index &&
+                        forward_masks[active_fwd_idx].phase == plan.key.phase;
+                    if (!hit) {
+                        record_forward_mask(plan.key.index, plan.key.phase, plan.elided_slots);
+                    }
                 }
                 return run_plan(plan);
             }
@@ -5895,13 +5960,11 @@ struct Metal {
             if (has_recording_key && !recording_key.training &&
                 recording_key.index == count && recording_key.phase == phase) {
                 plan.key = recording_key;
-                if (plan_cache.size() >= 32u) plan_cache.erase(plan_cache.begin());
-                plan_cache.push_back(std::move(plan));
-                if (!plan_cache.back().elided_slots.empty()) {
-                    active_fwd_count = count;
-                    active_fwd_phase = phase;
-                    active_fwd_mask = &plan_cache.back().elided_slots;
+                if (plan_cache.size() >= 32u) {
+                    HE_TRY(sync());
+                    plan_cache.erase(plan_cache.begin());
                 }
+                plan_cache.push_back(std::move(plan));
             }
             return HE_OK;
         }
@@ -5923,7 +5986,10 @@ struct Metal {
             HE_TRY(run_plan(plan));
             if (has_recording_key && recording_key.training && recording_key.index == objective) {
                 plan.key = recording_key;
-                if (plan_cache.size() >= 32u) plan_cache.erase(plan_cache.begin());
+                if (plan_cache.size() >= 32u) {
+                    HE_TRY(sync());
+                    plan_cache.erase(plan_cache.begin());
+                }
                 plan_cache.push_back(std::move(plan));
             }
             return HE_OK;
