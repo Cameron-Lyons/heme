@@ -5,30 +5,43 @@ A session uploads the leaves and replays the same operations for each batch.
 Reshaping and detaching share the source buffer without a device allocation
 or copy. They retain their own shapes and stay read-only.
 
-Matrix products use cuBLAS SGEMM with strict FP32 math (`CUBLAS_PEDANTIC_MATH`).
-Pairs of contiguous batches use one strided call. With shared right-hand
-weights, Heme stacks the rows into a single matrix product. Mixed broadcasts
-use individual products.
+Matrix products use cuBLAS and cuBLASLt SGEMM with strict FP32 math
+(`CUBLAS_PEDANTIC_MATH` / `CUBLAS_COMPUTE_32F_PEDANTIC`), supporting zero-copy
+transpose flags (`TransA`/`TransB`), batched `AᵀB + sum` contractions,
+`matmul + transpose` fusion, and hardware `BIAS` / `RELU_BIAS` epilogues when
+intermediate outputs are dead. Pairs of contiguous batches use one strided call.
+With shared right-hand weights, Heme stacks the rows into a single matrix
+product. Mixed broadcasts use individual products.
 
 Custom CUDA kernels handle elementwise operations, broadcasts, permutations,
-reductions, log-softmax and sliding windows:
+reductions, log-softmax, normalization, attention and sliding windows:
 
-- **CUDA Graph replay**: after warming each forward prefix or two-phase
-  training step once, Heme captures the stream (including cuBLAS calls,
-  finiteness checks and pinned D2H validation copies) and replays it with a
-  single `cudaGraphLaunch`, falling back eagerly if capture is unsupported.
-- **Zero-spill kernel fusion**: softmax (`log_softmax` + `exp`), Adam / AdamW
-  and SGD parameter updates (with inline finiteness checks and dead-intermediate
-  elimination during training), LayerNorm affine tails, 2D broadcast + unary
-  chains and attention scale + mask adds fuse into dedicated register-resident
-  kernels.
+- **Multi-stream CUDA Graph replay**: after warming each forward prefix or
+  two-phase training step once, Heme captures a 4-stream fork-join DAG
+  (including cuBLAS/cuBLASLt calls, finiteness checks and zero-copy mapped
+  host validation writes) and replays it with a single `cudaGraphLaunch`,
+  falling back eagerly if capture is unsupported. Forward passes elide dead
+  internal intermediates while materializing all graph sinks, lazily
+  re-evaluating the full prefix on demand if a caller reads an elided internal
+  node.
+- **Zero-spill kernel fusion**: full 9-op LayerNorm forward and parallel
+  2-kernel LayerNorm backward (`d_gamma`/`d_beta` + `d_x`), softmax
+  (`scale + mask + log_softmax + exp`) and zero-`exp` softmax backward,
+  long-sequence FlashAttention forward (`Tk >= 256`, reading/writing
+  interleaved `[B, T, H, Dh]` heads directly), multi-tensor Adam / AdamW (up
+  to 16 parameters + bias-correction powers in one launch), whole-graph 2-layer
+  ReLU MLP + MSE + Adam/AdamW training, fused MSE forward+backward, ReLU
+  backward, SGD updates, `bias + permute_0213`, chained leading-axis reductions,
+  2D broadcast + unary chains and dead-intermediate elementwise pairs fuse into
+  dedicated register-resident kernels.
 - **Reductions and memory layout**: contiguous reductions use `float4` loads,
-  warp-shuffle block combines (`64 B` shared memory), adaptive block sizes
-  (`32`, `128` or `256` threads) and two-stage parallel reductions for wide
-  scalar sums/means; strided reductions (`inner >= 16`) use coalesced 1D/2D
-  column kernels; batched 2D transposes use `32×32` shared-memory tiles; and
-  flat/2D broadcast operations use `float4` vectorization with 32-bit index
-  division for strided and window fallbacks.
+  4-way ILP FP32 double-single (`DS`) accumulators with exact `double` overflow
+  fallback, zero-barrier warp/sub-warp reductions, warp-shuffle block combines
+  and two-stage parallel reductions for wide scalar sums/means; strided
+  reductions use multi-block vectorized `float4` and coalesced 1D/2D column
+  kernels; batched 2D transposes use `32×32` shared-memory tiles; `[0, 2, 1, 3]`
+  head permutations and `unfold`/`fold` windows use dedicated zero-division
+  vectorized kernels; and double transposes are cancelled before dispatch.
 
 The derivative and optimizer operations come from the same Blood graph as the
 CPU path.
@@ -43,9 +56,9 @@ CPU path.
 | `cuda/session.blood` | Linear `Session` API (`open`, `forward`, `train_step`, `assign`, `read`, `download`) |
 | `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version and `HemeSpec` size |
 | `cuda/native/api.h` | Versioned C ABI (`HemeStatus`, `HemeOp`, `HemeSpec`, `HemeApi`) |
-| `cuda/native/math.hpp`, `engine.hpp`, `gemm.hpp` | Shared host/device math, plan validation, `Program<Runtime>` protocol and cuBLAS dispatch |
+| `cuda/native/math.hpp`, `engine.hpp`, `gemm.hpp`, `gemm_lt.cuh` | Shared host/device math, plan validation, `Program<Runtime>` protocol, cuBLAS and multi-stream cuBLASLt dispatch |
 | `cuda/native/kernels/` | Modular CUDA kernels (`common`, `elementwise`, `reduce`, `fused`) via `kernels.cuh` |
-| `cuda/native/launch.cuh`, `graph_cache.hpp`, `fusion.cuh` | Launch helpers, CUDA Graph replay cache and 7 peephole fusion passes |
+| `cuda/native/launch.cuh`, `graph_cache.hpp`, `fusion.cuh` | Launch helpers, CUDA Graph replay cache, transpose/double-transpose elision and fusion passes |
 | `cuda/native/backend.cu` | `Cuda` runtime lifecycle, single-op dispatch, schedule runner and `heme_backend_v1` export |
 | `cuda/tests/` | Host-only `reference.cpp`, `gemm.cpp` and synchronized C++20 `kernels.cpp` |
 

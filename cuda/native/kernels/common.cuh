@@ -39,13 +39,162 @@ inline bool aligned16(const void *p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
+// Fast exponential on device (~2 ULP, well within parity tolerance); exact expf on host.
+__device__ inline float fast_expf(float x) {
+#ifdef __CUDACC__
+    return __expf(x);
+#else
+    return expf(x);
+#endif
+}
+
+// Read-only cache load and cache-streaming store for float4 vectors.
+__device__ inline float4 ldg4(const float4 *p) {
+#ifdef __CUDACC__
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ inline void stcs4(float4 *p, float4 v) {
+#ifdef __CUDACC__
+    __stcs(p, v);
+#else
+    *p = v;
+#endif
+}
+
+__device__ inline void device_fence() {
+#ifdef __CUDACC__
+    __threadfence();
+#endif
+}
+
+__device__ inline void sync_warp() {
+#ifdef __CUDACC__
+    __syncwarp();
+#else
+    __syncthreads();
+#endif
+}
+
+// Double-single (48-bit mantissa) accumulator built strictly from FP32 ops.
+// Eliminates 1/64-rate FP64 bottlenecks on T4/L4 while retaining near-FP64
+// cancellation accuracy; non-finite overflows fall back to exact double.
+struct DS {
+    float hi;
+    float lo;
+};
+
+__device__ inline float fadd_rn(float a, float b) {
+#ifdef __CUDACC__
+    return __fadd_rn(a, b);
+#else
+    return a + b;
+#endif
+}
+
+__device__ inline float fsub_rn(float a, float b) {
+#ifdef __CUDACC__
+    return __fsub_rn(a, b);
+#else
+    return a - b;
+#endif
+}
+
+__device__ inline DS ds_add_f(DS a, float b) {
+    const float s = fadd_rn(a.hi, b);
+    const float v = fsub_rn(s, a.hi);
+    const float e = fadd_rn(fsub_rn(a.hi, fsub_rn(s, v)), fsub_rn(b, v));
+    return {s, fadd_rn(a.lo, e)};
+}
+
+__device__ inline DS ds_add(DS a, DS b) {
+    const float s = fadd_rn(a.hi, b.hi);
+    const float v = fsub_rn(s, a.hi);
+    const float e = fadd_rn(fsub_rn(a.hi, fsub_rn(s, v)), fsub_rn(b.hi, v));
+    const float t = fadd_rn(fadd_rn(a.lo, b.lo), e);
+    const float hi = fadd_rn(s, t);
+    const float lo = fadd_rn(t, fsub_rn(s, hi));
+    return {hi, lo};
+}
+
+__device__ inline DS ds_add_float4(DS acc, float4 v) {
+    acc = ds_add_f(acc, v.x);
+    acc = ds_add_f(acc, v.y);
+    acc = ds_add_f(acc, v.z);
+    acc = ds_add_f(acc, v.w);
+    return acc;
+}
+
+__device__ inline double ds_to_double(DS a) {
+    return static_cast<double>(a.hi) + static_cast<double>(a.lo);
+}
+
 template <typename T, bool maximum>
 __device__ inline T combine_pair(T a, T b) {
-    if constexpr (maximum) {
+    if constexpr (std::is_same_v<T, DS>) {
+        return ds_add(a, b);
+    } else if constexpr (maximum) {
         if constexpr (std::is_same_v<T, float>) return fmaxf(a, b);
         else return fmax(a, b);
+    } else {
+        return a + b;
     }
-    return a + b;
+}
+
+template <typename T>
+__device__ inline T zero_value() {
+    if constexpr (std::is_same_v<T, DS>) return {0.0f, 0.0f};
+    else return T(0);
+}
+
+#ifdef __CUDACC__
+template <typename T>
+__device__ inline T shfl_xor(T v, unsigned mask, unsigned width = warp_size) {
+    if constexpr (std::is_same_v<T, DS>) {
+        return {__shfl_xor_sync(0xffffffffu, v.hi, mask, width),
+                __shfl_xor_sync(0xffffffffu, v.lo, mask, width)};
+    } else {
+        return __shfl_xor_sync(0xffffffffu, v, mask, width);
+    }
+}
+#endif
+
+// Sub-warp or full-warp reduction (Width = 16 or 32) across threadIdx.x in [0, Width).
+// Zero shared memory and zero barriers on device; uses host_scratch on CPU thread tests.
+template <typename T, bool maximum, unsigned Width>
+__device__ inline T combine_subwarp(T value, T *host_scratch) {
+#ifdef __CUDACC__
+    (void)host_scratch;
+    for (unsigned n = Width / 2; n; n >>= 1)
+        value = combine_pair<T, maximum>(value, shfl_xor(value, n, Width));
+    return value;
+#else
+    const unsigned base = threadIdx.y * Width;
+    const unsigned lane = threadIdx.x;
+    host_scratch[base + lane] = value;
+    __syncthreads();
+    for (unsigned n = Width / 2; n; n >>= 1) {
+        if (lane < n)
+            host_scratch[base + lane] =
+                combine_pair<T, maximum>(host_scratch[base + lane], host_scratch[base + lane + n]);
+        __syncthreads();
+    }
+    const T result = host_scratch[base];
+    __syncthreads();
+    return result;
+#endif
+}
+
+__device__ inline bool warp_any(bool pred, int *host_scratch) {
+#ifdef __CUDACC__
+    (void)host_scratch;
+    return __any_sync(0xffffffffu, pred) != 0;
+#else
+    return combine_subwarp<int, true, warp_size>(pred ? 1 : 0, host_scratch) != 0;
+#endif
 }
 
 // One block per logical row. blockDim.x must be a power-of-two multiple of 32
@@ -54,7 +203,7 @@ template <typename T, bool maximum>
 __device__ T combine_block(T value, T *scratch) {
 #ifdef __CUDACC__
     for (unsigned n = warp_size / 2; n; n >>= 1)
-        value = combine_pair<T, maximum>(value, __shfl_xor_sync(0xffffffffu, value, n));
+        value = combine_pair<T, maximum>(value, shfl_xor(value, n));
     if (blockDim.x == warp_size) return value;
     const unsigned lane = threadIdx.x & (warp_size - 1);
     const unsigned warp = threadIdx.x / warp_size;
@@ -62,9 +211,9 @@ __device__ T combine_block(T value, T *scratch) {
     if (lane == 0) scratch[warp] = value;
     __syncthreads();
     if (warp == 0) {
-        T v = lane < warps ? scratch[lane] : T(0);
+        T v = lane < warps ? scratch[lane] : zero_value<T>();
         for (unsigned n = warps / 2; n; n >>= 1)
-            v = combine_pair<T, maximum>(v, __shfl_xor_sync(0xffffffffu, v, n));
+            v = combine_pair<T, maximum>(v, shfl_xor(v, n));
         if (lane == 0) scratch[0] = v;
     }
     __syncthreads();

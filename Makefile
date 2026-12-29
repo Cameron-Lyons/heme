@@ -10,9 +10,9 @@ BLOOD_FLAGS ?=
 CXX ?= c++
 
 ifeq ($(NVCC),$(CACHED_CUDA)/bin/nvcc)
-CUBLAS ?= -l:libcublas.so.13 -Xlinker -rpath -Xlinker $(CACHED_CUDA)/lib
+CUBLAS ?= -l:libcublas.so.13 -l:libcublasLt.so.13 -Xlinker -rpath -Xlinker $(CACHED_CUDA)/lib
 else
-CUBLAS ?= -lcublas
+CUBLAS ?= -lcublas -lcublasLt
 endif
 
 # --- Native backend dependency sets ---
@@ -31,6 +31,7 @@ CUDA_HEADERS := \
 	$(CORE_HEADERS) \
 	$(KERNEL_HEADERS) \
 	$(NATIVE)/gemm.hpp \
+	$(NATIVE)/gemm_lt.cuh \
 	$(NATIVE)/launch.cuh \
 	$(NATIVE)/graph_cache.hpp \
 	$(NATIVE)/fusion.cuh

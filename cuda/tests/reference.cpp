@@ -28,9 +28,15 @@ struct Reference {
     template <class Fn>
     int replay(heme::ReplayKey, Fn &&fn) { return fn(); }
 
-    int execute_forward(const heme::Slot *slots, uint64_t count) {
+    int execute_forward(const heme::Slot *slots, uint64_t count, uint8_t) {
         return heme::run_eager(*this, slots, count);
     }
+
+    int execute_forward_full(const heme::Slot *slots, uint64_t count) {
+        return heme::run_eager(*this, slots, count);
+    }
+
+    bool slot_elided(uint64_t, uint8_t, uint64_t) const { return false; }
 
     int execute_train(const heme::Slot *slots, uint64_t size,
                       const heme::Update *updates, size_t changes, uint64_t objective) {

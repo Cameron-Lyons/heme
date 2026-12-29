@@ -116,6 +116,7 @@ template <class Runtime>
 class Program {
     Runtime runtime{};
     size_t capacity = 0, size = 0, changes = 0;
+    uint64_t lazy_count = 0;
     uint8_t phase = 0;
     std::unique_ptr<Slot[]> slots;
     std::unique_ptr<Update[]> updates;
@@ -161,11 +162,14 @@ class Program {
         auto &p = *static_cast<Program *>(ctx);
         if (count > p.size || p.size != p.capacity) return HE_INVALID;
         HE_TRY(p.runtime.activate());
+        p.lazy_count = 0;
         const ReplayKey key{count, p.phase, false};
         HE_TRY(p.runtime.replay(key, [&] {
-            return p.runtime.execute_forward(p.slots.get(), count);
+            return p.runtime.execute_forward(p.slots.get(), count, p.phase);
         }));
-        return p.runtime.sync();
+        HE_TRY(p.runtime.sync());
+        p.lazy_count = count;
+        return HE_OK;
     }
 
     static int train(void *ctx, uint64_t objective, float *loss) {
@@ -173,6 +177,7 @@ class Program {
         if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1 || p.size != p.capacity)
             return HE_INVALID;
         HE_TRY(p.runtime.activate());
+        p.lazy_count = 0;
         const ReplayKey key{objective, p.phase, true};
         HE_TRY(p.runtime.replay(key, [&] {
             return p.runtime.execute_train(p.slots.get(), p.size, p.updates.get(), p.changes, objective);
@@ -191,6 +196,7 @@ class Program {
         auto &p = *static_cast<Program *>(ctx);
         if (i >= p.size || p.slots[i].spec.op != HE_LEAF || n != p.slots[i].spec.count) return HE_INVALID;
         HE_TRY(p.runtime.activate());
+        p.lazy_count = 0;
         return p.runtime.write(p.slots[i].data, data, n);
     }
 
@@ -198,6 +204,12 @@ class Program {
         auto &p = *static_cast<Program *>(ctx);
         if (i >= p.size || n != p.slots[i].spec.count) return HE_INVALID;
         HE_TRY(p.runtime.activate());
+        if (p.lazy_count > 0 && i < p.lazy_count &&
+            p.runtime.slot_elided(p.lazy_count, p.phase, i)) {
+            HE_TRY(p.runtime.execute_forward_full(p.slots.get(), p.lazy_count));
+            HE_TRY(p.runtime.sync());
+            p.lazy_count = 0;
+        }
         return p.runtime.read(p.slots[i].data, data, n);
     }
 

@@ -10,45 +10,53 @@ struct Calls {
     bool fail = false;
 };
 using cublasHandle_t = Calls *;
-enum { CUBLAS_OP_N, CUBLAS_STATUS_SUCCESS = 0 };
+enum cublasOperation_t { CUBLAS_OP_N = 0, CUBLAS_OP_T = 1 };
+enum { CUBLAS_STATUS_SUCCESS = 0 };
 
-static void multiply(int m, int n, int k, const float *a, int lda,
+static void multiply(int ta, int tb, int m, int n, int k, const float *a, int lda,
                      const float *b, int ldb, float *c, int ldc) {
-    assert(lda >= m && ldb >= k && ldc >= m);
+    assert(lda >= (ta == CUBLAS_OP_N ? m : k));
+    assert(ldb >= (tb == CUBLAS_OP_N ? k : n));
+    assert(ldc >= m);
     for (int j = 0; j < n; ++j)
         for (int i = 0; i < m; ++i) {
             float sum = 0;
-            for (int p = 0; p < k; ++p) sum += a[i + p * lda] * b[p + j * ldb];
+            for (int p = 0; p < k; ++p) {
+                const float av = ta == CUBLAS_OP_N ? a[i + p * lda] : a[p + i * lda];
+                const float bv = tb == CUBLAS_OP_N ? b[p + j * ldb] : b[j + p * ldb];
+                sum += av * bv;
+            }
             c[i + j * ldc] = sum;
         }
 }
 
-static int cublasSgemm(Calls *calls, int ta, int tb, int m, int n, int k,
+static int cublasSgemm(Calls *calls, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
                        const float *alpha, const float *a, int lda, const float *b, int ldb,
                        const float *beta, float *c, int ldc) {
-    assert(ta == CUBLAS_OP_N && tb == CUBLAS_OP_N && *alpha == 1 && *beta == 0);
+    assert(*alpha == 1 && *beta == 0);
     ++calls->single;
     if (calls->fail) return 1;
-    multiply(m, n, k, a, lda, b, ldb, c, ldc);
+    multiply(ta, tb, m, n, k, a, lda, b, ldb, c, ldc);
     return CUBLAS_STATUS_SUCCESS;
 }
 
 static int cublasSgemmStridedBatched(
-    Calls *calls, int ta, int tb, int m, int n, int k, const float *alpha,
+    Calls *calls, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const float *alpha,
     const float *a, int lda, long long sa, const float *b, int ldb, long long sb,
     const float *beta, float *c, int ldc, long long sc, int count) {
-    assert(ta == CUBLAS_OP_N && tb == CUBLAS_OP_N && *alpha == 1 && *beta == 0);
+    assert(*alpha == 1 && *beta == 0);
     assert(sa > 0 && sb > 0 && sc > 0);
     ++calls->batched;
     if (calls->fail) return 1;
     for (int i = 0; i < count; ++i)
-        multiply(m, n, k, a + i * sa, lda, b + i * sb, ldb, c + i * sc, ldc);
+        multiply(ta, tb, m, n, k, a + i * sa, lda, b + i * sb, ldb, c + i * sc, ldc);
     return CUBLAS_STATUS_SUCCESS;
 }
 
 #include "../native/gemm.hpp"
 
-static void check(uint64_t ax, uint64_t ay, uint64_t bx, uint64_t by, int single, int batched) {
+static void check(uint64_t ax, uint64_t ay, uint64_t bx, uint64_t by,
+                  bool trans_a, bool trans_b, int single, int batched) {
     constexpr uint64_t m = 2, n = 5, k = 3;
     const auto x = ax > bx ? ax : bx, y = ay > by ? ay : by;
     HemeSpec s{};
@@ -69,7 +77,7 @@ static void check(uint64_t ax, uint64_t ay, uint64_t bx, uint64_t by, int single
     for (unsigned i = 0; i < a.size(); ++i) a[i] = float(i) - 5;
     for (unsigned i = 0; i < b.size(); ++i) b[i] = float(i) + 1;
     Calls calls;
-    assert(heme::matmul(&calls, s, a.data(), b.data(), out.data()) == HE_OK);
+    assert(heme::matmul(&calls, s, a.data(), b.data(), out.data(), trans_a, trans_b) == HE_OK);
     assert(calls.single == single && calls.batched == batched);
     for (uint64_t batch = 0; batch < x * y; ++batch) {
         const auto ai = (batch / y % ax * ay + batch % y % ay) * m * k;
@@ -77,21 +85,33 @@ static void check(uint64_t ax, uint64_t ay, uint64_t bx, uint64_t by, int single
         for (uint64_t i = 0; i < m; ++i)
             for (uint64_t j = 0; j < n; ++j) {
                 float sum = 0;
-                for (uint64_t p = 0; p < k; ++p) sum += a[ai + i * k + p] * b[bi + p * n + j];
+                for (uint64_t p = 0; p < k; ++p) {
+                    const float av = trans_a ? a[ai + p * m + i] : a[ai + i * k + p];
+                    const float bv = trans_b ? b[bi + j * k + p] : b[bi + p * n + j];
+                    sum += av * bv;
+                }
                 assert(out[(batch * m + i) * n + j] == sum);
             }
     }
     calls.fail = true;
-    assert(heme::matmul(&calls, s, a.data(), b.data(), out.data()) == HE_BLAS);
+    assert(heme::matmul(&calls, s, a.data(), b.data(), out.data(), trans_a, trans_b) == HE_BLAS);
     assert(calls.single + calls.batched == single + batched + 1);
 }
 
 int main() {
-    check(1, 1, 1, 1, 1, 0);
-    check(2, 3, 2, 3, 0, 1);
-    check(2, 3, 1, 1, 1, 0);
-    check(2, 1, 1, 3, 6, 0);
-    check(2, 3, 2, 1, 6, 0);
-    check(1, 1, 2, 3, 6, 0);
-    std::puts("Passed host checks of cuBLAS argument layout, call counts and failures.");
+    check(1, 1, 1, 1, false, false, 1, 0);
+    check(1, 1, 1, 1, true, false, 1, 0);
+    check(1, 1, 1, 1, false, true, 1, 0);
+    check(1, 1, 1, 1, true, true, 1, 0);
+    check(2, 3, 2, 3, false, false, 0, 1);
+    check(2, 3, 2, 3, true, false, 0, 1);
+    check(2, 3, 2, 3, false, true, 0, 1);
+    check(2, 3, 2, 3, true, true, 0, 1);
+    check(2, 3, 1, 1, false, false, 1, 0);
+    check(2, 3, 1, 1, false, true, 1, 0);
+    check(2, 3, 1, 1, true, false, 6, 0);
+    check(2, 1, 1, 3, false, false, 6, 0);
+    check(2, 3, 2, 1, false, false, 6, 0);
+    check(1, 1, 2, 3, false, false, 6, 0);
+    std::puts("Passed host checks of cuBLAS argument layout, transpose modes, call counts and failures.");
 }
