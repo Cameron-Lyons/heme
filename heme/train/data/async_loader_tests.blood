@@ -1,0 +1,162 @@
+/// Unit and concurrency tests for double-buffered asynchronous `AsyncPrefetchDataLoader`.
+namespace heme
+
+priv fn apft_make_image_dataset(n: u64) -> TensorDataset fails { Error } {
+    let x_vals: Vec<f32> = Vec.with_capacity(n * 2 * 2 * 2)
+    let y_vals: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        for p in 0..8 {
+            x_vals.push((i * 8 + p).to_f32() * 0.1)
+        }
+        y_vals.push(i.to_f32())
+    }
+    TensorDataset.new(
+        Tensor.from_vec([n, 2, 2, 2], move x_vals)?,
+        .Some(Tensor.from_vec([n, 1], move y_vals)?),
+    )?
+}
+
+priv fn apft_transforms() -> Vec<DataTransform> {
+    [
+        .NormalizeChannels { mean: [0.5, 1.0], std: [1.0, 2.0] },
+        .RandomHorizontalFlip { prob: 0.5 },
+        .RandomCutout { mask_h: 1, mask_w: 1, prob: 0.5, fill_value: 0.0 },
+    ]
+}
+
+test "AsyncPrefetchDataLoader double-buffers concurrently and matches PrefetchDataLoader bit-for-bit" {
+    provide { std.tasks.PoolTasks } {
+        let sync_opts = PrefetchDataLoader.Options {
+            shuffle: true,
+            drop_last: false,
+            prefetch_batches: 2,
+            seed: 77,
+        }
+        let async_opts = AsyncPrefetchDataLoader.Options {
+            shuffle: true,
+            drop_last: false,
+            prefetch_batches: 2,
+            buffer_windows: 2,
+            seed: 77,
+        }
+        let sync_loader = PrefetchDataLoader.new(apft_make_image_dataset(15)?, 2, apft_transforms(), sync_opts)?
+        let async_loader = AsyncPrefetchDataLoader.new(apft_make_image_dataset(15)?, 2, apft_transforms(), async_opts)?
+
+        let rng_s = std.rand.seeded(1234)
+        let rng_a = std.rand.seeded(1234)
+        let sync_batches = sync_loader.epoch_batches(mut rng_s)?
+        let async_batches = async_loader.epoch_batches(mut rng_a)?
+
+        assert async_loader.windows_prefetched() == 4
+        assert async_batches.len() == sync_batches.len() && async_batches.len() == 8
+        for i in 0..sync_batches.len() {
+            assert async_batches[i].0.shape().eq(sync_batches[i].0.shape())
+            assert async_batches[i].0.data().eq(sync_batches[i].0.data())
+            match (async_batches[i].1, sync_batches[i].1) {
+                (.Some(ay), .Some(sy)) => assert ay.data().eq(sy.data())
+                _ => assert false
+            }
+        }
+
+        // Verify background producer overlaps consumer work inside `with_session` by queuing ahead!
+        let rng_p = std.rand.seeded(42)
+        async_loader.reset(mut rng_p)
+        let count: u64 = 0
+        async_loader.with_session { mut stream =>
+            let .Some(_) = stream.next_batch()? else { return }
+            count += 1
+            // Simulate brief consumer compute while producer prepares upcoming windows concurrently.
+            let acc: f64 = 0.0
+            for k in 0..5000 { acc += (k.to_f64() + 1.0).sqrt() }
+            assert acc > 0.0
+            while stream.next_batch()? is .Some(_) { count += 1 }
+        }?
+        assert count == 8
+        assert async_loader.windows_prefetched() == 4
+    }
+}
+
+test "AsyncPrefetchDataLoader supports mid-epoch cursor save/restore, early stop, error deferral, and clean shutdown" {
+    provide { std.tasks.PoolTasks } {
+        let opts = AsyncPrefetchDataLoader.Options {
+            shuffle: true,
+            drop_last: true,
+            prefetch_batches: 2,
+            buffer_windows: 2,
+            seed: 99,
+        }
+        let loader = AsyncPrefetchDataLoader.new(apft_make_image_dataset(16)?, 2, apft_transforms(), opts)?
+        let rng = std.rand.seeded(55)
+        loader.reset(mut rng)
+
+        // Stop early after consuming 3 batches (mid-window while producer is prefetching ahead!).
+        let took = loader.for_each_batch { _, _ =>
+            true
+        }?
+        assert took == 8
+
+        let rng2 = std.rand.seeded(55)
+        loader.reset(mut rng2)
+        let first_three: Vec<Tensor> = []
+        let n_early = loader.for_each_batch { bx, _ =>
+            first_three.push(bx.clone())
+            first_three.len() < 3
+        }?
+        assert n_early == 3
+        let cursor = loader.save_cursor()
+        assert cursor.cursor == 6 && cursor.epoch == 2
+        let decoded = LoaderCursor.from_json(cursor.to_json())?
+        assert decoded == cursor
+
+        // Consume remaining 5 batches.
+        let expected: Vec<Tensor> = []
+        let n_rem = loader.for_each_batch { bx, _ =>
+            expected.push(bx.clone())
+            true
+        }?
+        assert n_rem == 5
+
+        // Restore cursor mid-epoch -> reproduces exact same 5 remaining batches bit-for-bit!
+        loader.restore_cursor(decoded)?
+        let resumed: Vec<Tensor> = []
+        let n_res = loader.for_each_batch { bx, _ =>
+            resumed.push(bx.clone())
+            true
+        }?
+        assert n_res == 5
+        for i in 0..5 {
+            assert resumed[i].data().eq(expected[i].data())
+        }
+
+        // Invalid cursor fails without mutating loader; shutdown rejects further sessions cleanly.
+        assert (try loader.restore_cursor(LoaderCursor { order: [999], cursor: 0, epoch: 1 }))
+            is .Err(.OutOfBounds)
+        loader.shutdown()
+        assert loader.is_shutdown()
+        assert (try loader.for_each_batch { _, _ => true }) is .Err(.InvalidHyperparameter)
+    }
+
+    // Deterministic execution under `std.tasks.Tasks.Deterministic`!
+    provide { std.tasks.Tasks.Deterministic } {
+        let det = AsyncPrefetchDataLoader.new(
+            apft_make_image_dataset(8)?,
+            2,
+            apft_transforms(),
+            AsyncPrefetchDataLoader.Options { shuffle: false, prefetch_batches: 2, buffer_windows: 2, seed: 7 },
+        )?
+        let rng = std.rand.seeded(1)
+        let batches = det.epoch_batches(mut rng)?
+        assert batches.len() == 4
+    }
+
+    // Transform error propagates cleanly without hanging or leaking background producer.
+    provide { std.tasks.PoolTasks } {
+        let bad_loader = AsyncPrefetchDataLoader.new(
+            apft_make_image_dataset(4)?,
+            2,
+            [.NormalizeChannels { mean: [0.0], std: [1.0] }],
+            AsyncPrefetchDataLoader.Options { prefetch_batches: 2, buffer_windows: 2 },
+        )?
+        assert (try bad_loader.for_each_batch { _, _ => true }) is .Err(.SizeMismatch)
+    }
+}

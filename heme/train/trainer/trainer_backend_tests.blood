@@ -1,0 +1,464 @@
+/// Integration tests for backend-agnostic `Trainer` (`fit_custom`, `fit_custom_closures`,
+/// `fit_dynamic`, `fit_amp`, `with_ema`, `with_swa`, `fit_sequences`, `fit_prefetch`,
+/// `fit_async_prefetch`, `with_tensorboard`, and `with_chrome_trace`).
+namespace heme
+
+// =========================================================================
+// 1. Custom Backend via `TrainStepHooks<Context>` + `fit_custom`
+// =========================================================================
+
+@derive(Copy)
+priv struct MockSessionContext {
+    priv weight: f32
+    priv lr: f32
+    priv mode: TrainMode
+    priv mode_switches: u64
+    priv batches_per_epoch: u64
+    priv ckpt_saves: u64
+    priv restored: bool
+}
+
+priv fn mock_begin_epoch(mut ctx: MockSessionContext, _epoch: u64, _seed: u64) -> Result<u64, Error> {
+    .Ok(ctx.batches_per_epoch)
+}
+
+priv fn mock_train_batch(
+    mut ctx: MockSessionContext,
+    _bidx: u64,
+) -> Result<Option<TrainStepResult>, Error> {
+    // Minimize f(w) = (w - 3.0)^2 with gradient 2 * (w - 3.0).
+    let diff = ctx.weight - 3.0
+    let loss = diff * diff
+    ctx.weight -= ctx.lr * 2.0 * diff
+    .Ok(.Some(TrainStepResult { loss, did_update: true, skipped: false }))
+}
+
+priv fn mock_eval_batch(
+    mut ctx: MockSessionContext,
+    _eseed: u64,
+    bidx: u64,
+) -> Result<Option<f32>, Error> {
+    if bidx >= 1 { return .Ok(.None) }
+    let diff = ctx.weight - 3.0
+    .Ok(.Some(diff * diff))
+}
+
+priv fn mock_set_lr(mut ctx: MockSessionContext, lr: f32) -> Result<(), Error> {
+    ctx.lr = lr
+    .Ok(())
+}
+
+priv fn mock_get_lr(ctx: MockSessionContext) -> Result<f32, Error> {
+    .Ok(ctx.lr)
+}
+
+priv fn mock_set_mode(mut ctx: MockSessionContext, mode: TrainMode) -> Result<(), Error> {
+    ctx.mode = mode
+    ctx.mode_switches += 1
+    .Ok(())
+}
+
+priv fn mock_checkpoint(ctx: MockSessionContext) -> Result<Vec<u8>, Error> {
+    let out: Vec<u8> = Vec.with_capacity(4)
+    out.push_u32_le(ctx.weight.to_bits())
+    .Ok(move out)
+}
+
+priv fn mock_restore(mut ctx: MockSessionContext, move bytes: Vec<u8>) -> Result<(), Error> {
+    if bytes.len() != 4 { return .Err(.BadCheckpoint) }
+    ctx.weight = std.f32.from_bits(std.bytes.load_u32_le(bytes, 0))
+    ctx.restored = true
+    .Ok(())
+}
+
+test "Trainer.fit_custom orchestrates arbitrary backends via TrainStepHooks with schedulers, checkpointing, TensorBoard, and ChromeTrace" {
+    let ctx = MockSessionContext {
+        weight: -2.0,
+        lr: 0.2,
+        mode: .Train,
+        mode_switches: 0,
+        batches_per_epoch: 3,
+        ckpt_saves: 0,
+        restored: false,
+    }
+    let hooks = TrainStepHooks<MockSessionContext> {
+        begin_epoch: mock_begin_epoch,
+        train_batch: mock_train_batch,
+        eval_batch: .Some(mock_eval_batch),
+        set_lr: mock_set_lr,
+        get_lr: mock_get_lr,
+        set_mode: mock_set_mode,
+        checkpoint: .Some(mock_checkpoint),
+        restore: .Some(mock_restore),
+    }
+
+    let trainer = Trainer.new(epochs: 10, seed: 7, restore_best_on_finish: true)?
+    trainer.with_lr_schedule(.CosineAnnealing { base_lr: 0.2, min_lr: 0.02, total_steps: 30 })?
+    trainer.with_checkpoint_tracker(BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+    trainer.with_early_stopping(EarlyStopping.new(10, 0.0, .Min)?)
+    trainer.with_tensorboard(TensorBoardWriter.with_wall_time(1_700_000_000.0)?)
+    trainer.with_chrome_trace(ChromeTraceBuffer.new())
+
+    let summaries = trainer.fit_custom(mut ctx, hooks)?
+    assert summaries.len() == 10
+    assert trainer.global_step() == 30
+    assert ctx.mode == .Train && ctx.mode_switches >= 30
+    assert ctx.restored
+    assert (ctx.weight - 3.0).abs() < 0.05
+    assert (summaries[9].eval_loss ?? 999.0) < 0.01
+
+    // Verify TensorBoard recorded header + 10 epoch events and parses cleanly!
+    if trainer.tensorboard() is .Some(tb) {
+        let recs = decode_tfrecords(tb.as_bytes())?
+        assert recs.len() == 11
+    } else {
+        assert false
+    }
+
+    // Verify ChromeTraceBuffer emitted valid JSON with train_step + epoch spans and counters!
+    if trainer.chrome_trace() is .Some(ct) {
+        assert ct.len() >= 80
+        let cur = std.json.Cursor.new(std.bytes.of_str(ct.to_json()))
+        assert cur.field("traceEvents")?.kind()? is .Array
+    } else {
+        assert false
+    }
+}
+
+// =========================================================================
+// 2. Eager `Tape` + `EagerSgd` Plugged Directly into `Trainer.fit_custom_closures`
+// =========================================================================
+
+test "Trainer.fit_custom_closures drives eager Tape + EagerSgd end-to-end with LR schedule and best restore" {
+    // Fit y = 2 * x0 - x1 via eager reverse-mode Tape inside Trainer.
+    let x_t = Tensor.new([8, 2], [
+        1.0, 0.0,   0.0, 1.0,   1.0, 1.0,   2.0, -1.0,
+        -1.0, 2.0,  0.5, 0.5,  -0.5, 1.5,   1.5, -0.5,
+    ])?
+    let y_t = Tensor.new([8, 1], [2.0, -1.0, 1.0, 5.0, -4.0, 0.5, -2.5, 3.5])?
+    let ds = TensorDataset.new(move x_t, .Some(move y_t))?
+    let loader = DataLoader.new(move ds, 4, shuffle: true, drop_last: true)?
+
+    let params: Vec<Tensor> = [Tensor.zeros([2, 1])?]
+    let opt = EagerSgd.new(EagerSgdConfig { lr: 0.25, momentum: 0.5 })?
+
+    let trainer = Trainer.new(epochs: 15, seed: 13, restore_best_on_finish: true)?
+    trainer.with_lr_schedule(.StepDecay { base_lr: 0.25, gamma: 0.8, step_size: 10 })?
+    trainer.with_checkpoint_tracker(BestCheckpointTracker.new(.Min, 0.0, .WeightsOnly)?)
+
+    let sums = trainer.fit_custom_closures(
+        { op =>
+            match op {
+                .BeginEpoch { seed, .. } => {
+                    let rng = std.rand.seeded(seed)
+                    loader.reset(mut rng)
+                    .Ok(.Count(loader.num_batches()))
+                }
+                .TrainBatch(_) => {
+                    let .Some((bx, by_opt)) = loader.next_batch() else { return .Ok(.Step(.None)) }
+                    let .Some(by) = move by_opt else { return .Err(.IncompatibleShapes) }
+                    match try {
+                        let tape = Tape.new()
+                        let w_var = tape.var(params[0])
+                        let x_var = tape.const_var(bx)
+                        let y_var = tape.const_var(by)
+                        let pred = tape.matmul(x_var, w_var)?
+                        let diff = tape.sub(pred, y_var)?
+                        let loss = tape.mean(tape.square(diff)?)?
+                        let loss_val = tape.value(loss)?.item()?
+                        let grads = tape.backward(loss)?
+                        opt.step(mut params, [w_var], grads)?
+                        loss_val
+                    } {
+                        .Ok(lv) => .Ok(.Step(.Some(TrainStepResult { loss: lv, did_update: true, skipped: false })))
+                        .Err(e) => .Err(e)
+                    }
+                }
+                .EvalBatch { .. } => .Ok(.EvalLoss(.None))
+                .SetLr(lr) => match try opt.set_lr(lr) {
+                    .Ok(_) => .Ok(.Ok)
+                    .Err(e) => .Err(e)
+                }
+                .GetLr => .Ok(.Lr(opt.lr()))
+                .SetMode(_) => .Ok(.Ok)
+                .Checkpoint => {
+                    let sd = StateDict.new()
+                    sd.insert_f32("w", params[0])
+                    match try SafeTensorsFile.from_state_dict(move sd).encode() {
+                        .Ok(bs) => .Ok(.Bytes(move bs))
+                        .Err(e) => .Err(e)
+                    }
+                }
+                .Restore(bs) => {
+                    match try {
+                        let sf = SafeTensorsFile.decode(bs)?
+                        params[0] = sf.tensor("w")?
+                    } {
+                        .Ok(_) => .Ok(.Ok)
+                        .Err(e) => .Err(e)
+                    }
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    assert sums.len() == 15
+    assert sums[14].train_loss < sums[0].train_loss * 0.05
+    assert test_close_abs(params[0].at([0, 0])?, 2.0, 0.15)
+    assert test_close_abs(params[0].at([1, 0])?, -1.0, 0.15)
+}
+
+// =========================================================================
+// 3. First-Class `Trainer.fit_dynamic` (`DynamicTrainer`)
+// =========================================================================
+
+test "Trainer.fit_dynamic trains variable-batch DynamicTrainer with LR schedule and SafeTensors best restore" {
+    // 10 samples with batch_size=4, drop_last=false => batches of size 4, 4, 2 (variable shapes!).
+    let x_vals: Vec<f32> = []
+    let y_vals: Vec<f32> = []
+    for i in 0..10 {
+        let a = (i.to_f32() - 4.5) * 0.3
+        let b = ((i * 3) % 5).to_f32() * 0.3 - 0.5
+        x_vals.push(a)
+        x_vals.push(b)
+        y_vals.push(1.5 * a - 2.0 * b)
+    }
+    let train_ds = TensorDataset.new(
+        Tensor.from_vec([10, 2], x_vals.clone())?,
+        .Some(Tensor.from_vec([10, 1], y_vals.clone())?),
+    )?
+    let eval_ds = TensorDataset.new(
+        Tensor.from_vec([5, 2], x_vals.view_of()[0..10].to_vec())?,
+        .Some(Tensor.from_vec([5, 1], y_vals.view_of()[0..5].to_vec())?),
+    )?
+    let train_dl = DataLoader.new(move train_ds, 4, shuffle: true, drop_last: false)?
+    let eval_dl = DataLoader.new(move eval_ds, 3, shuffle: false, drop_last: false)?
+
+    let dyn_t = DynamicTrainer.new(8, .Adam { lr: 0.15 }, TrainConfig {})?
+    let trainer = Trainer.new(epochs: 12, seed: 5, restore_best_on_finish: true)?
+    trainer.with_lr_schedule(.CosineAnnealing { base_lr: 0.15, min_lr: 0.02, total_steps: 36 })?
+    trainer.with_checkpoint_tracker(BestCheckpointTracker.new(.Min, 0.0, .WeightsOnly)?)
+
+    let sums = trainer.fit_dynamic(
+        mut dyn_t,
+        mut train_dl,
+        mut .Some(move eval_dl),
+    ) { mut g, ins =>
+        try {
+            let w = g.named_parameter("w", Tensor.zeros([2, 1])?)?
+            let pred = g.matmul(ins[0], w)?
+            g.mse(pred, ins[1])?
+        }
+    }?
+
+    assert sums.len() == 12
+    assert dyn_t.cache_hits() > 0 && dyn_t.cached_shapes().len() >= 2
+    let first_ev = sums[0].eval_loss ?? 999.0
+    let last_ev = sums[11].eval_loss ?? 999.0
+    assert last_ev < first_ev * 0.1
+    let sd = dyn_t.state_dict()
+    let w_final = sd.tensor("w")?
+    assert test_close_abs(w_final.at([0, 0])?, 1.5, 0.25)
+    assert test_close_abs(w_final.at([1, 0])?, -2.0, 0.25)
+}
+
+// =========================================================================
+// 4. First-Class `Trainer.fit_amp` (`AmpTrainer`), `with_ema`, and `with_swa`
+// =========================================================================
+
+test "Trainer.fit_amp trains with GradScaler, handles overflow skips cleanly, and integrates EMA and SWA" {
+    let x_vals: Vec<f32> = []
+    let y_vals: Vec<f32> = []
+    for i in 0..12 {
+        let a = (i.to_f32() - 5.5) * 0.2
+        let b = ((i * 5) % 7).to_f32() * 0.2 - 0.5
+        x_vals.push(a)
+        x_vals.push(b)
+        y_vals.push(2.0 * a + 1.0 * b)
+    }
+    let train_ds = TensorDataset.new(
+        Tensor.from_vec([12, 2], x_vals.clone())?,
+        .Some(Tensor.from_vec([12, 1], y_vals.clone())?),
+    )?
+    let eval_ds = TensorDataset.new(
+        Tensor.from_vec([4, 2], x_vals.view_of()[0..8].to_vec())?,
+        .Some(Tensor.from_vec([4, 1], y_vals.view_of()[0..4].to_vec())?),
+    )?
+    let train_dl = DataLoader.new(move train_ds, 4, shuffle: true, drop_last: true)?
+    let eval_dl = DataLoader.new(move eval_ds, 4, shuffle: false, drop_last: true)?
+
+    let g = Graph.new()
+    let x_in = g.data(Tensor.zeros([4, 2])?)
+    let y_in = g.data(Tensor.zeros([4, 1])?)
+    let w = g.parameter(Tensor.zeros([2, 1])?)
+    let loss = g.mse(g.matmul(x_in, w)?, y_in)?
+
+    // Start with a huge init_scale=1e38 so step 0 overflows and backs off cleanly, then converges!
+    let scaler = GradScaler.new(1.0e38, 2.0, 0.25, 2)?
+    let amp = AmpTrainer.new(mut g, loss, .Adam { lr: 0.15 }, TrainConfig {}, scaler)?
+
+    let ema = Ema.new(g, 0.9)?
+    let swa = Swa.new(g, 5)?
+
+    let trainer = Trainer.new(epochs: 12, seed: 21)?
+    trainer.with_ema(move ema)
+    trainer.with_ema_for_eval(true)
+    trainer.with_swa(move swa)
+
+    let skipped_seen: u64 = 0
+    let sums = trainer.fit_amp_with_callbacks(
+        mut g,
+        mut amp,
+        x_in,
+        .Some(y_in),
+        mut train_dl,
+        mut .Some(move eval_dl),
+        { _step, outcome, _lr =>
+            if !outcome.stepped { skipped_seen += 1 }
+        },
+        { _, _, _ => true },
+    )?
+
+    assert sums.len() == 12
+    assert skipped_seen >= 1 && amp.skipped_steps() >= 1 && amp.applied_steps() > 0
+    // global_step and EMA updates equal exact number of applied (non-skipped) steps!
+    assert trainer.global_step() == amp.applied_steps()
+    if trainer.ema() is .Some(e) {
+        assert e.updates() == amp.applied_steps()
+        assert !e.is_applied()
+    } else {
+        assert false
+    }
+    // SWA started at epoch 5 -> epochs 5..11 = 7 averaged snapshots!
+    if trainer.swa() is .Some(s) {
+        assert s.n_averaged() == 7
+    } else {
+        assert false
+    }
+    let last_ev = sums[11].eval_loss ?? 999.0
+    assert last_ev < 0.2
+
+    // Apply and restore EMA & SWA weights cleanly.
+    let live_w = g.read(w)?.data().to_vec()
+    trainer.apply_ema(mut g)?
+    trainer.restore_ema(mut g)?
+    assert g.read(w)?.data().eq(live_w)
+    trainer.apply_swa(mut g)?
+    trainer.restore_swa(mut g)?
+    assert g.read(w)?.data().eq(live_w)
+}
+
+// =========================================================================
+// 5. First-Class `Trainer.fit_sequences` (`SequenceDataLoader`)
+// =========================================================================
+
+test "Trainer.fit_sequences trains masked sequence classifier over SequenceDataLoader" {
+    // 2 classes: sequences of tokens {1, 2} -> class 0; sequences of tokens {3, 4} -> class 1.
+    let seqs: Vec<Vec<i64>> = [
+        [1i64, 2i64],
+        [1i64, 1i64, 2i64],
+        [2i64, 1i64],
+        [1i64, 2i64, 1i64, 2i64],
+        [3i64, 4i64],
+        [3i64, 3i64, 4i64],
+        [4i64, 3i64],
+        [3i64, 4i64, 3i64, 4i64],
+    ]
+    let labels: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 1i64, 1i64]
+    let train_ds = SequenceDataset.with_labels(seqs.clone(), labels.clone())?
+    let eval_ds = SequenceDataset.with_labels(move seqs, move labels)?
+    let train_dl = SequenceDataLoader.new(move train_ds, 4, 0i64, .Some(4), shuffle: true, drop_last: true)?
+    let eval_dl = SequenceDataLoader.new(move eval_ds, 4, 0i64, .Some(4), shuffle: false, drop_last: true)?
+
+    // Graph: tokens [4, 4] -> Embedding(5, 4) -> masked mean over seq len -> Linear(4, 2) -> CE.
+    let g = Graph.new()
+    let tok_in = g.index_input(IndexTensor.zeros([4, 4])?)?
+    let mask_in = g.data(Tensor.ones([4, 4])?)
+    let tgt_in = g.index_input(IndexTensor.zeros([4])?)?
+    let emb_rng = std.rand.seeded(42)
+    let emb = Embedding.new(mut g, 5, 4, mut emb_rng)?
+    let head_w = g.parameter(Tensor.zeros([4, 2])?)
+    let embedded = emb.forward(mut g, tok_in)?
+    let mask_exp = g.unsqueeze(mask_in, 2)?
+    let pooled = g.mean_axis(g.mul(embedded, mask_exp)?, 1)?
+    let pooled2d = g.squeeze(pooled, 1)?
+    let logits = g.matmul(pooled2d, head_w)?
+    let loss = g.cross_entropy(logits, g.one_hot(tgt_in, 2)?)?
+    g.minimize(loss, .Adam { lr: 0.1 })?
+
+    let trainer = Trainer.new(epochs: 12, seed: 3)?
+    let sums = trainer.fit_sequences(
+        mut g, tok_in, .Some(mask_in), .Some(tgt_in),
+        mut train_dl, mut .Some(move eval_dl),
+    )?
+    assert sums.len() == 12
+    assert sums[11].train_loss < sums[0].train_loss * 0.3
+    assert (sums[11].eval_loss ?? 999.0) < 0.2
+}
+
+// =========================================================================
+// 6. First-Class `Trainer.fit_prefetch` & `Trainer.fit_async_prefetch`
+// =========================================================================
+
+priv fn trnbt_make_img_model() -> (Graph, Node, Node, Node) fails { Error } {
+    let g = Graph.new()
+    let xi = g.data(Tensor.zeros([4, 2, 2, 1])?)
+    let yi = g.data(Tensor.zeros([4, 1])?)
+    let w = g.parameter(Tensor.zeros([4, 1])?)
+    let flat = g.reshape(xi, [4, 4])?
+    let loss = g.mse(g.matmul(flat, w)?, yi)?
+    g.minimize(loss, .Adam { lr: 0.1 })?
+    (move g, xi, yi, w)
+}
+
+test "Trainer.fit_prefetch and Trainer.fit_async_prefetch train identically with parallel image transforms" {
+    provide { std.tasks.PoolTasks } {
+        // 8 NHWC [2, 2, 1] images -> target = mean pixel value * 2.0.
+        let x_vals: Vec<f32> = Vec.with_capacity(8 * 4)
+        let y_vals: Vec<f32> = Vec.with_capacity(8)
+        for i in 0..8 {
+            let base = (i.to_f32() - 3.5) * 0.3
+            for k in 0..4 { x_vals.push(base + k.to_f32() * 0.05) }
+            y_vals.push(base * 2.0)
+        }
+        let x_t = Tensor.from_vec([8, 2, 2, 1], move x_vals)?
+        let y_t = Tensor.from_vec([8, 1], move y_vals)?
+
+        // 1. PrefetchDataLoader
+        let (g1, x1, y1, w1) = trnbt_make_img_model()?
+        let ds1 = TensorDataset.new(x_t.clone(), .Some(y_t.clone()))?
+        let ev1 = TensorDataset.new(x_t.clone(), .Some(y_t.clone()))?
+        let pf_tr = PrefetchDataLoader.new(
+            move ds1, 4, [.NormalizeChannels { mean: [0.0], std: [1.0] }],
+            PrefetchDataLoader.Options { shuffle: true, drop_last: true, prefetch_batches: 2, seed: 17 },
+        )?
+        let pf_ev = PrefetchDataLoader.new(
+            move ev1, 4, [.NormalizeChannels { mean: [0.0], std: [1.0] }],
+            PrefetchDataLoader.Options { shuffle: false, drop_last: true, prefetch_batches: 2, seed: 17 },
+        )?
+        let t1 = Trainer.new(epochs: 10, seed: 9)?
+        let s1 = t1.fit_prefetch(mut g1, x1, .Some(y1), mut pf_tr, mut .Some(move pf_ev))?
+
+        // 2. AsyncPrefetchDataLoader
+        let (g2, x2, y2, w2) = trnbt_make_img_model()?
+        let ds2 = TensorDataset.new(x_t.clone(), .Some(y_t.clone()))?
+        let ev2 = TensorDataset.new(move x_t, .Some(move y_t))?
+        let apf_tr = AsyncPrefetchDataLoader.new(
+            move ds2, 4, [.NormalizeChannels { mean: [0.0], std: [1.0] }],
+            AsyncPrefetchDataLoader.Options { shuffle: true, drop_last: true, prefetch_batches: 2, buffer_windows: 2, seed: 17 },
+        )?
+        let apf_ev = AsyncPrefetchDataLoader.new(
+            move ev2, 4, [.NormalizeChannels { mean: [0.0], std: [1.0] }],
+            AsyncPrefetchDataLoader.Options { shuffle: false, drop_last: true, prefetch_batches: 2, buffer_windows: 2, seed: 17 },
+        )?
+        let t2 = Trainer.new(epochs: 10, seed: 9)?
+        let s2 = t2.fit_async_prefetch(mut g2, x2, .Some(y2), mut apf_tr, mut .Some(move apf_ev))?
+
+        assert s1.len() == 10 && s2.len() == 10
+        assert (s1[9].eval_loss ?? 999.0) < (s1[0].eval_loss ?? 0.0) * 0.25
+        // Deterministic parity: sync PrefetchDataLoader and AsyncPrefetchDataLoader produce exact same weights!
+        assert g1.read(w1)?.data().eq(g2.read(w2)?.data())
+        assert s1[9].train_loss == s2[9].train_loss
+    }
+}

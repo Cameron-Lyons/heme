@@ -1,0 +1,1705 @@
+/// Pure-Blood Apache Parquet reader & writer (`caps: []`):
+/// - PAR1 leading/trailing magic & footer framing
+/// - Thrift Compact Protocol (`FileMetaData`, `SchemaElement`, `RowGroup`, `ColumnChunk`, `ColumnMetaData`, `PageHeader`)
+/// - UNCOMPRESSED and Snappy compression (`snappy_decompress`, `snappy_compress`)
+/// - PLAIN and RLE_DICTIONARY / PLAIN_DICTIONARY encodings (including RLE/Bit-Packed Hybrid & optional definition levels)
+/// - `FLOAT`, `DOUBLE`, `INT32`, `INT64`, `BYTE_ARRAY` columns into `Tensor`, `IndexTensor`, and `Vec<str>`
+/// - Supports both in-memory `[u8]` and true out-of-core `ByteRangeSource` column-range reads
+namespace heme
+
+// =========================================================================
+// 1. Pure-Blood Snappy Decompressor & Compressor
+// =========================================================================
+
+priv const SNAPPY_MAX_UNCOMPRESSED: u64 = 268_435_456
+
+priv fn snappy_read_varint(data: [u8], mut pos: u64) -> u64 fails { Error } {
+    let val: u64 = 0
+    let shift: u64 = 0
+    while shift < 35 {
+        if pos >= data.len() { fail .BadFormat }
+        let b = data[pos]
+        pos += 1
+        if shift == 28 && b > 0x0Fu8 { fail .BadFormat }
+        val = val | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { return val }
+        shift += 7
+    }
+    fail .BadFormat
+}
+
+priv fn snappy_push_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Decompresses a raw Google Snappy block (`varint uncompressed_len` + literal/copy stream).
+pub fn snappy_decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    let pos: u64 = 0
+    let expected = snappy_read_varint(data, mut pos)?
+    if expected > SNAPPY_MAX_UNCOMPRESSED { fail .BadFormat }
+    let out: Vec<u8> = Vec.with_capacity(expected)
+
+    while pos < data.len() {
+        let tag = data[pos]
+        pos += 1
+        let kind = tag & 3u8
+        if kind == 0u8 {
+            // Literal run.
+            let len_code = (tag >> 2).to_u64()
+            let lit_len: u64 = if len_code < 60 {
+                len_code + 1
+            } else {
+                let nbytes = len_code - 59
+                if nbytes > data.len() - pos { fail .BadFormat }
+                let acc: u64 = 0
+                for i in 0..nbytes {
+                    acc = acc | (data[pos + i].to_u64() << (i * 8))
+                }
+                pos += nbytes
+                acc + 1
+            }
+            if lit_len > data.len() - pos || lit_len > expected - out.len() { fail .BadFormat }
+            out.push_bytes(data[pos..pos + lit_len])
+            pos += lit_len
+        } else {
+            let (length, offset): (u64, u64) = if kind == 1u8 {
+                if pos >= data.len() { fail .BadFormat }
+                let l = ((tag >> 2) & 7u8).to_u64() + 4
+                let off = (((tag >> 5) & 7u8).to_u64() << 8) | data[pos].to_u64()
+                pos += 1
+                (l, off)
+            } else if kind == 2u8 {
+                if data.len() - pos < 2 { fail .BadFormat }
+                let l = (tag >> 2).to_u64() + 1
+                let off = std.bytes.load_u16_le(data, pos).to_u64()
+                pos += 2
+                (l, off)
+            } else {
+                if data.len() - pos < 4 { fail .BadFormat }
+                let l = (tag >> 2).to_u64() + 1
+                let off = std.bytes.load_u32_le(data, pos).to_u64()
+                pos += 4
+                (l, off)
+            }
+            if offset == 0 || offset > out.len() || length > expected - out.len() {
+                fail .BadFormat
+            }
+            for _ in 0..length {
+                let b = out[out.len() - offset]
+                out.push_byte(b)
+            }
+        }
+    }
+    if out.len() != expected { fail .BadFormat }
+    out
+}
+
+priv fn snappy_emit_literal(mut out: Vec<u8>, src: [u8]) {
+    if src.is_empty() { return }
+    let n = src.len() - 1
+    if n < 60 {
+        out.push_byte((n.to_u8()) << 2)
+    } else if n < 256 {
+        out.push_byte((60u8 << 2))
+        out.push_byte(n.to_u8())
+    } else if n < 65536 {
+        out.push_byte((61u8 << 2))
+        out.push_u16_le(n.to_u16())
+    } else if n < 16_777_216 {
+        out.push_byte((62u8 << 2))
+        out.push_byte((n & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16) & 0xFFu64).to_u8())
+    } else {
+        out.push_byte((63u8 << 2))
+        out.push_u32_le(n.to_u32())
+    }
+    out.push_bytes(src)
+}
+
+priv fn snappy_emit_copy(mut out: Vec<u8>, offset: u64, length: u64) {
+    let rem = length
+    while rem > 0 {
+        if rem >= 4 && rem <= 11 && offset < 2048 {
+            let tag = (((offset >> 8) & 7u64) << 5) | (((rem - 4) & 7u64) << 2) | 1u64
+            out.push_byte(tag.to_u8())
+            out.push_byte((offset & 0xFFu64).to_u8())
+            rem = 0
+        } else {
+            let take = std.num.min(rem, 64)
+            if offset < 65536 {
+                out.push_byte((((take - 1) << 2) | 2u64).to_u8())
+                out.push_u16_le(offset.to_u16())
+            } else {
+                out.push_byte((((take - 1) << 2) | 3u64).to_u8())
+                out.push_u32_le(offset.to_u32())
+            }
+            rem -= take
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn snappy_hash4(data: [u8], pos: u64) -> u64 {
+    let v = std.bytes.load_u32_le(data, pos)
+    ((v * 0x1e35_a7bdu32) >> 20).to_u64()
+}
+
+/// Compresses `data` into the raw Google Snappy block format using a 4 KiB hash-table LZ77 encoder.
+pub fn snappy_compress(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 16)
+    snappy_push_varint(mut out, data.len())
+    let n = data.len()
+    if n < 8 {
+        snappy_emit_literal(mut out, data)
+        return out
+    }
+    let table = Vec.filled(4096, 0u64)
+    let has_entry = Vec.filled(4096, false)
+    let lit_start: u64 = 0
+    let ip: u64 = 0
+    let limit = n - 4
+
+    while ip <= limit {
+        let h = snappy_hash4(data, ip)
+        let cand = table[h]
+        let valid = has_entry[h]
+        table[h] = ip
+        has_entry[h] = true
+        if valid && ip > cand && ip - cand < 65536
+            && data[cand] == data[ip]
+            && data[cand + 1] == data[ip + 1]
+            && data[cand + 2] == data[ip + 2]
+            && data[cand + 3] == data[ip + 3]
+        {
+            if ip > lit_start {
+                snappy_emit_literal(mut out, data[lit_start..ip])
+            }
+            let offset = ip - cand
+            let mlen: u64 = 4
+            while ip + mlen < n && data[cand + mlen] == data[ip + mlen] {
+                mlen += 1
+            }
+            snappy_emit_copy(mut out, offset, mlen)
+            ip += mlen
+            lit_start = ip
+        } else {
+            ip += 1
+        }
+    }
+    if lit_start < n {
+        snappy_emit_literal(mut out, data[lit_start..n])
+    }
+    out
+}
+
+// =========================================================================
+// 2. Thrift Compact Protocol (TCompactProtocol) Reader & Writer
+// =========================================================================
+
+priv const TC_BOOL_TRUE: u8 = 1u8
+priv const TC_BOOL_FALSE: u8 = 2u8
+priv const TC_BYTE: u8 = 3u8
+priv const TC_I16: u8 = 4u8
+priv const TC_I32: u8 = 5u8
+priv const TC_I64: u8 = 6u8
+priv const TC_DOUBLE: u8 = 7u8
+priv const TC_BINARY: u8 = 8u8
+priv const TC_LIST: u8 = 9u8
+priv const TC_SET: u8 = 10u8
+priv const TC_MAP: u8 = 11u8
+priv const TC_STRUCT: u8 = 12u8
+
+@overflow(wrap)
+priv fn pq_zigzag_decode_i64(n: u64) -> i64 {
+    ((n >> 1) ^ (0u64 - (n & 1u64))).cast_signed()
+}
+
+@overflow(wrap)
+priv fn pq_zigzag_encode_i64(v: i64) -> u64 {
+    let u = v.cast_unsigned()
+    let sign_mask = if v < 0i64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    (u << 1) ^ sign_mask
+}
+
+priv fn pq_tc_read_uvarint(data: [u8], mut pos: u64) -> u64 fails { Error } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        if pos >= data.len() { fail .BadFormat }
+        let b = data[pos]
+        pos += 1
+        if shift == 63 && b > 1u8 { fail .BadFormat }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { return result }
+        shift += 7
+    }
+    fail .BadFormat
+}
+
+priv fn pq_tc_read_zigzag(data: [u8], mut pos: u64) -> i64 fails { Error } {
+    pq_zigzag_decode_i64(pq_tc_read_uvarint(data, mut pos)?)
+}
+
+priv fn pq_tc_read_field_header(
+    data: [u8],
+    mut pos: u64,
+    mut last_id: i32,
+) -> Option<(i32, u8)> fails { Error } {
+    if pos >= data.len() { fail .BadFormat }
+    let b = data[pos]
+    pos += 1
+    if b == 0u8 { return .None }
+    let ftype = b & 0x0Fu8
+    let delta = (b >> 4).to_i32()
+    let fid = if delta != 0i32 {
+        last_id + delta
+    } else {
+        pq_tc_read_zigzag(data, mut pos)?.to_i32()
+    }
+    last_id = fid
+    .Some((fid, ftype))
+}
+
+priv fn pq_tc_read_bytes(data: [u8], mut pos: u64) -> [u8] from { data } fails { Error } {
+    let len = pq_tc_read_uvarint(data, mut pos)?
+    if len > data.len() - pos { fail .BadFormat }
+    let start = pos
+    pos += len
+    data[start..pos]
+}
+
+priv fn pq_tc_read_str(data: [u8], mut pos: u64) -> str fails { Error } {
+    let slice = pq_tc_read_bytes(data, mut pos)?
+    std.bytes.to_str(slice) catch { std.Malformed => fail Error.BadFormat }
+}
+
+priv fn pq_tc_read_list_header(data: [u8], mut pos: u64) -> (u64, u8) fails { Error } {
+    if pos >= data.len() { fail .BadFormat }
+    let b = data[pos]
+    pos += 1
+    let etype = b & 0x0Fu8
+    let size_nibble = (b >> 4).to_u64()
+    let count = if size_nibble == 15 {
+        pq_tc_read_uvarint(data, mut pos)?
+    } else {
+        size_nibble
+    }
+    (count, etype)
+}
+
+priv fn pq_tc_skip_value(
+    data: [u8],
+    mut pos: u64,
+    ftype: u8,
+    in_struct: bool,
+    depth: u64,
+) fails { Error } {
+    if depth > 64 { fail .BadFormat }
+    match ftype {
+        TC_BOOL_TRUE | TC_BOOL_FALSE => {
+            if !in_struct {
+                if pos >= data.len() { fail .BadFormat }
+                pos += 1
+            }
+        }
+        TC_BYTE => {
+            if pos >= data.len() { fail .BadFormat }
+            pos += 1
+        }
+        TC_I16 | TC_I32 | TC_I64 => {
+            let _ = pq_tc_read_uvarint(data, mut pos)?
+        }
+        TC_DOUBLE => {
+            if data.len() - pos < 8 { fail .BadFormat }
+            pos += 8
+        }
+        TC_BINARY => {
+            let _ = pq_tc_read_bytes(data, mut pos)?
+        }
+        TC_LIST | TC_SET => {
+            let (count, etype) = pq_tc_read_list_header(data, mut pos)?
+            for _ in 0..count {
+                pq_tc_skip_value(data, mut pos, etype, false, depth + 1)?
+            }
+        }
+        TC_MAP => {
+            let count = pq_tc_read_uvarint(data, mut pos)?
+            if count > 0 {
+                if pos >= data.len() { fail .BadFormat }
+                let kv = data[pos]
+                pos += 1
+                let kt = kv >> 4
+                let vt = kv & 0x0Fu8
+                for _ in 0..count {
+                    pq_tc_skip_value(data, mut pos, kt, false, depth + 1)?
+                    pq_tc_skip_value(data, mut pos, vt, false, depth + 1)?
+                }
+            }
+        }
+        TC_STRUCT => {
+            let last_id: i32 = 0i32
+            while pq_tc_read_field_header(data, mut pos, mut last_id)? is .Some((_, child_t)) {
+                pq_tc_skip_value(data, mut pos, child_t, true, depth + 1)?
+            }
+        }
+        _ => fail .BadFormat
+    }
+}
+
+priv fn pq_tc_write_uvarint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn pq_tc_write_zigzag(mut out: Vec<u8>, val: i64) {
+    pq_tc_write_uvarint(mut out, pq_zigzag_encode_i64(val))
+}
+
+priv fn pq_tc_write_field_hdr(mut out: Vec<u8>, fid: i32, ftype: u8, mut last_id: i32) {
+    let delta = fid - last_id
+    if delta > 0i32 && delta <= 15i32 {
+        out.push_byte(((delta.to_u8()) << 4) | ftype)
+    } else {
+        out.push_byte(ftype)
+        pq_tc_write_zigzag(mut out, fid.to_i64())
+    }
+    last_id = fid
+}
+
+priv fn pq_tc_write_i32_field(mut out: Vec<u8>, fid: i32, val: i32, mut last_id: i32) {
+    pq_tc_write_field_hdr(mut out, fid, TC_I32, mut last_id)
+    pq_tc_write_zigzag(mut out, val.to_i64())
+}
+
+priv fn pq_tc_write_i64_field(mut out: Vec<u8>, fid: i32, val: i64, mut last_id: i32) {
+    pq_tc_write_field_hdr(mut out, fid, TC_I64, mut last_id)
+    pq_tc_write_zigzag(mut out, val)
+}
+
+priv fn pq_tc_write_str_field(mut out: Vec<u8>, fid: i32, s: str, mut last_id: i32) {
+    pq_tc_write_field_hdr(mut out, fid, TC_BINARY, mut last_id)
+    let bs = std.bytes.of_str(s)
+    pq_tc_write_uvarint(mut out, bs.len())
+    out.push_bytes(bs)
+}
+
+priv fn pq_tc_write_list_hdr(mut out: Vec<u8>, count: u64, etype: u8) {
+    if count < 15 {
+        out.push_byte((count.to_u8() << 4) | etype)
+    } else {
+        out.push_byte(0xF0u8 | etype)
+        pq_tc_write_uvarint(mut out, count)
+    }
+}
+
+// =========================================================================
+// 3. Parquet Metadata Types & Footer Decoder
+// =========================================================================
+
+/// Physical primitive storage types supported by Heme's Parquet reader/writer.
+@derive(Copy, Eq, Show)
+pub enum ParquetPhysicalType {
+    Boolean
+    Int32
+    Int64
+    Float
+    Double
+    ByteArray
+}
+
+/// Page compression codecs supported by Heme's Parquet reader/writer.
+@derive(Copy, Eq, Show)
+pub enum ParquetCompression {
+    Uncompressed
+    Snappy
+}
+
+/// Page value encodings supported by Heme's Parquet reader/writer.
+@derive(Copy, Eq, Show)
+pub enum ParquetEncoding {
+    Plain
+    PlainDictionary
+    RleDictionary
+}
+
+priv fn pq_type_from_i32(v: i32) -> ParquetPhysicalType fails { Error } {
+    match v {
+        0i32 => .Boolean
+        1i32 => .Int32
+        2i32 => .Int64
+        4i32 => .Float
+        5i32 => .Double
+        6i32 => .ByteArray
+        _ => fail .UnsupportedDType
+    }
+}
+
+priv fn pq_type_to_i32(t: ParquetPhysicalType) -> i32 {
+    match t {
+        .Boolean => 0i32
+        .Int32 => 1i32
+        .Int64 => 2i32
+        .Float => 4i32
+        .Double => 5i32
+        .ByteArray => 6i32
+    }
+}
+
+priv fn pq_codec_from_i32(v: i32) -> ParquetCompression fails { Error } {
+    match v {
+        0i32 => .Uncompressed
+        1i32 => .Snappy
+        _ => fail .UnsupportedOp
+    }
+}
+
+priv fn pq_codec_to_i32(c: ParquetCompression) -> i32 {
+    match c {
+        .Uncompressed => 0i32
+        .Snappy => 1i32
+    }
+}
+
+/// Schema descriptor for a leaf column in a Parquet file.
+@derive(Show)
+pub struct ParquetColumnSchema {
+    pub name: str
+    pub physical_type: ParquetPhysicalType
+    pub optional: bool
+}
+
+/// Byte-range and encoding metadata for one column chunk within a Parquet row group.
+@derive(Show)
+pub struct ParquetColumnChunkMeta {
+    pub name: str
+    pub physical_type: ParquetPhysicalType
+    pub codec: ParquetCompression
+    pub num_values: u64
+    pub total_compressed_size: u64
+    pub data_page_offset: u64
+    pub dictionary_page_offset: Option<u64>
+}
+
+/// Row-group metadata inside a Parquet file.
+@derive(Show)
+pub struct ParquetRowGroupMeta {
+    pub num_rows: u64
+    pub columns: Vec<ParquetColumnChunkMeta>
+}
+
+/// Parsed Apache Parquet `FileMetaData` (footer schema and row-group byte-range directory).
+pub struct ParquetFile {
+    pub version: i32
+    pub num_rows: u64
+    pub schema: Vec<ParquetColumnSchema>
+    pub row_groups: Vec<ParquetRowGroupMeta>
+}
+
+priv fn pq_decode_schema_elem(
+    data: [u8],
+    mut pos: u64,
+) -> (str, Option<i32>, Option<i32>, i32) fails { Error } {
+    let name = ""
+    let ptype: Option<i32> = .None
+    let rep: Option<i32> = .None
+    let num_children: i32 = 0i32
+    let last_id: i32 = 0i32
+    while pq_tc_read_field_header(data, mut pos, mut last_id)? is .Some((fid, ftype)) {
+        match fid {
+            1i32 if ftype == TC_I32 => ptype = .Some(pq_tc_read_zigzag(data, mut pos)?.to_i32())
+            3i32 if ftype == TC_I32 => rep = .Some(pq_tc_read_zigzag(data, mut pos)?.to_i32())
+            4i32 if ftype == TC_BINARY => name = pq_tc_read_str(data, mut pos)?
+            5i32 if ftype == TC_I32 => num_children = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+            _ => pq_tc_skip_value(data, mut pos, ftype, true, 0)?
+        }
+    }
+    (move name, ptype, rep, num_children)
+}
+
+priv fn pq_decode_col_meta(data: [u8], mut pos: u64) -> ParquetColumnChunkMeta fails { Error } {
+    let ptype_i: i32 = -1i32
+    let path: Vec<str> = []
+    let codec_i: i32 = 0i32
+    let num_values: i64 = 0i64
+    let comp_size: i64 = 0i64
+    let data_off: i64 = 0i64
+    let dict_off: Option<u64> = .None
+    let last_id: i32 = 0i32
+    while pq_tc_read_field_header(data, mut pos, mut last_id)? is .Some((fid, ftype)) {
+        match fid {
+            1i32 if ftype == TC_I32 => ptype_i = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+            3i32 if ftype == TC_LIST => {
+                let (cnt, etype) = pq_tc_read_list_header(data, mut pos)?
+                if etype != TC_BINARY { fail .BadFormat }
+                for _ in 0..cnt { path.push(pq_tc_read_str(data, mut pos)?) }
+            }
+            4i32 if ftype == TC_I32 => codec_i = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+            5i32 if ftype == TC_I64 => num_values = pq_tc_read_zigzag(data, mut pos)?
+            7i32 if ftype == TC_I64 => comp_size = pq_tc_read_zigzag(data, mut pos)?
+            9i32 if ftype == TC_I64 => data_off = pq_tc_read_zigzag(data, mut pos)?
+            11i32 if ftype == TC_I64 => {
+                let d = pq_tc_read_zigzag(data, mut pos)?
+                if d < 0i64 { fail .BadFormat }
+                dict_off = .Some(d.to_u64())
+            }
+            _ => pq_tc_skip_value(data, mut pos, ftype, true, 0)?
+        }
+    }
+    if num_values < 0i64 || comp_size < 0i64 || data_off < 0i64 || path.is_empty() {
+        fail .BadFormat
+    }
+    let full_name = std.text.join(path, ".")
+    ParquetColumnChunkMeta {
+        name: move full_name,
+        physical_type: pq_type_from_i32(ptype_i)?,
+        codec: pq_codec_from_i32(codec_i)?,
+        num_values: num_values.to_u64(),
+        total_compressed_size: comp_size.to_u64(),
+        data_page_offset: data_off.to_u64(),
+        dictionary_page_offset: dict_off,
+    }
+}
+
+priv fn pq_decode_col_chunk(data: [u8], mut pos: u64) -> ParquetColumnChunkMeta fails { Error } {
+    let meta: Option<ParquetColumnChunkMeta> = .None
+    let last_id: i32 = 0i32
+    while pq_tc_read_field_header(data, mut pos, mut last_id)? is .Some((fid, ftype)) {
+        if fid == 3i32 && ftype == TC_STRUCT {
+            meta = .Some(pq_decode_col_meta(data, mut pos)?)
+        } else {
+            pq_tc_skip_value(data, mut pos, ftype, true, 0)?
+        }
+    }
+    let .Some(m) = move meta else { fail .BadFormat }
+    m
+}
+
+priv fn pq_decode_row_group(data: [u8], mut pos: u64) -> ParquetRowGroupMeta fails { Error } {
+    let columns: Vec<ParquetColumnChunkMeta> = []
+    let num_rows: i64 = 0i64
+    let last_id: i32 = 0i32
+    while pq_tc_read_field_header(data, mut pos, mut last_id)? is .Some((fid, ftype)) {
+        match fid {
+            1i32 if ftype == TC_LIST => {
+                let (cnt, etype) = pq_tc_read_list_header(data, mut pos)?
+                if etype != TC_STRUCT { fail .BadFormat }
+                for _ in 0..cnt { columns.push(pq_decode_col_chunk(data, mut pos)?) }
+            }
+            3i32 if ftype == TC_I64 => num_rows = pq_tc_read_zigzag(data, mut pos)?
+            _ => pq_tc_skip_value(data, mut pos, ftype, true, 0)?
+        }
+    }
+    if num_rows < 0i64 { fail .BadFormat }
+    ParquetRowGroupMeta { num_rows: num_rows.to_u64(), columns }
+}
+
+priv fn pq_decode_file_metadata(footer: [u8]) -> ParquetFile fails { Error } {
+    let pos: u64 = 0
+    let version: i32 = 0i32
+    let num_rows: i64 = 0i64
+    let schema: Vec<ParquetColumnSchema> = []
+    let row_groups: Vec<ParquetRowGroupMeta> = []
+    let last_id: i32 = 0i32
+
+    while pq_tc_read_field_header(footer, mut pos, mut last_id)? is .Some((fid, ftype)) {
+        match fid {
+            1i32 if ftype == TC_I32 => version = pq_tc_read_zigzag(footer, mut pos)?.to_i32()
+            2i32 if ftype == TC_LIST => {
+                let (cnt, etype) = pq_tc_read_list_header(footer, mut pos)?
+                if etype != TC_STRUCT { fail .BadFormat }
+                for idx in 0..cnt {
+                    let (name, ptype_opt, rep_opt, nchild) = pq_decode_schema_elem(footer, mut pos)?
+                    if idx == 0 && nchild > 0i32 && ptype_opt.is_none() {
+                        continue
+                    }
+                    if ptype_opt is .Some(pt) {
+                        schema.push(ParquetColumnSchema {
+                            name: move name,
+                            physical_type: pq_type_from_i32(pt)?,
+                            optional: (rep_opt ?? 0i32) == 1i32,
+                        })
+                    }
+                }
+            }
+            3i32 if ftype == TC_I64 => num_rows = pq_tc_read_zigzag(footer, mut pos)?
+            4i32 if ftype == TC_LIST => {
+                let (cnt, etype) = pq_tc_read_list_header(footer, mut pos)?
+                if etype != TC_STRUCT { fail .BadFormat }
+                for _ in 0..cnt { row_groups.push(pq_decode_row_group(footer, mut pos)?) }
+            }
+            _ => pq_tc_skip_value(footer, mut pos, ftype, true, 0)?
+        }
+    }
+    if num_rows < 0i64 { fail .BadFormat }
+    ParquetFile { version, num_rows: num_rows.to_u64(), schema, row_groups }
+}
+
+priv fn pq_check_magic(slice: [u8]) -> bool {
+    slice.len() == 4
+        && slice[0] == 80u8
+        && slice[1] == 65u8
+        && slice[2] == 82u8
+        && slice[3] == 49u8
+}
+
+/// Parses a Parquet file's `PAR1` magic and Thrift Compact `FileMetaData` footer.
+pub fn ParquetFile.parse(bytes: [u8]) -> ParquetFile fails { Error } {
+    if bytes.len() < 12 { fail .BadFormat }
+    if !pq_check_magic(bytes[0..4]) || !pq_check_magic(bytes[bytes.len() - 4..bytes.len()]) {
+        fail .BadFormat
+    }
+    let footer_len = std.bytes.load_u32_le(bytes, bytes.len() - 8).to_u64()
+    if footer_len == 0 || footer_len > bytes.len() - 12 { fail .BadFormat }
+    let footer_start = bytes.len() - 8 - footer_len
+    pq_decode_file_metadata(bytes[footer_start..bytes.len() - 8])?
+}
+
+/// Out-of-core Parquet metadata reader: reads ONLY the leading 4-byte magic, 8-byte trailer,
+/// and Thrift footer range from `source` without reading any column payloads.
+pub fn ParquetFile.parse_from_source<S: ByteRangeSource>(mut source: S) -> ParquetFile fails { Error } {
+    let .Some(total) = source.total_len() else { fail .BadFormat }
+    if total < 12 { fail .BadFormat }
+    let head = source.read_range(0, 4)?
+    if !pq_check_magic(head) { fail .BadFormat }
+    let tail = source.read_range(total - 8, 8)?
+    if tail.len() != 8 || !pq_check_magic(tail.view_of()[4..8]) { fail .BadFormat }
+    let footer_len = std.bytes.load_u32_le(tail, 0).to_u64()
+    if footer_len == 0 || footer_len > total - 12 { fail .BadFormat }
+    let footer = source.read_range(total - 8 - footer_len, footer_len)?
+    if footer.len() != footer_len { fail .BadFormat }
+    pq_decode_file_metadata(footer)?
+}
+
+pub fn ParquetFile.column_names(pf: ParquetFile) -> Vec<str> {
+    [col.name.clone() for col in pf.schema]
+}
+
+// =========================================================================
+// 4. Parquet Page Decoding (PLAIN, RLE_DICTIONARY, RLE/Bit-Packed Hybrid)
+// =========================================================================
+
+@derive(Copy)
+priv struct PqPageHeader {
+    priv page_type: i32
+    priv uncompressed_size: u64
+    priv compressed_size: u64
+    priv num_values: u64
+    priv encoding: i32
+    priv def_levels_bytes: u64
+    priv rep_levels_bytes: u64
+    priv v2_compressed: bool
+}
+
+priv fn pq_decode_page_header(data: [u8], mut pos: u64) -> PqPageHeader fails { Error } {
+    let page_type: i32 = -1i32
+    let uncomp: i32 = 0i32
+    let comp: i32 = 0i32
+    let num_values: i32 = 0i32
+    let encoding: i32 = 0i32
+    let def_bytes: i32 = 0i32
+    let rep_bytes: i32 = 0i32
+    let v2_comp = true
+    let last_id: i32 = 0i32
+
+    while pq_tc_read_field_header(data, mut pos, mut last_id)? is .Some((fid, ftype)) {
+        match fid {
+            1i32 if ftype == TC_I32 => page_type = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+            2i32 if ftype == TC_I32 => uncomp = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+            3i32 if ftype == TC_I32 => comp = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+            5i32 if ftype == TC_STRUCT => {
+                // DataPageHeader (v1)
+                let sub_last: i32 = 0i32
+                while pq_tc_read_field_header(data, mut pos, mut sub_last)? is .Some((sf, st)) {
+                    match sf {
+                        1i32 if st == TC_I32 => num_values = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        2i32 if st == TC_I32 => encoding = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        _ => pq_tc_skip_value(data, mut pos, st, true, 0)?
+                    }
+                }
+            }
+            7i32 if ftype == TC_STRUCT => {
+                // DictionaryPageHeader
+                let sub_last: i32 = 0i32
+                while pq_tc_read_field_header(data, mut pos, mut sub_last)? is .Some((sf, st)) {
+                    match sf {
+                        1i32 if st == TC_I32 => num_values = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        2i32 if st == TC_I32 => encoding = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        _ => pq_tc_skip_value(data, mut pos, st, true, 0)?
+                    }
+                }
+            }
+            8i32 if ftype == TC_STRUCT => {
+                // DataPageHeaderV2
+                let sub_last: i32 = 0i32
+                while pq_tc_read_field_header(data, mut pos, mut sub_last)? is .Some((sf, st)) {
+                    match sf {
+                        1i32 if st == TC_I32 => num_values = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        4i32 if st == TC_I32 => encoding = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        5i32 if st == TC_I32 => def_bytes = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        6i32 if st == TC_I32 => rep_bytes = pq_tc_read_zigzag(data, mut pos)?.to_i32()
+                        7i32 if st == TC_BOOL_TRUE => v2_comp = true
+                        7i32 if st == TC_BOOL_FALSE => v2_comp = false
+                        _ => pq_tc_skip_value(data, mut pos, st, true, 0)?
+                    }
+                }
+            }
+            _ => pq_tc_skip_value(data, mut pos, ftype, true, 0)?
+        }
+    }
+    if uncomp < 0i32 || comp < 0i32 || num_values < 0i32 || def_bytes < 0i32 || rep_bytes < 0i32 {
+        fail .BadFormat
+    }
+    PqPageHeader {
+        page_type,
+        uncompressed_size: uncomp.to_u64(),
+        compressed_size: comp.to_u64(),
+        num_values: num_values.to_u64(),
+        encoding,
+        def_levels_bytes: def_bytes.to_u64(),
+        rep_levels_bytes: rep_bytes.to_u64(),
+        v2_compressed: v2_comp,
+    }
+}
+
+/// Decodes `count` integers using Parquet's RLE/Bit-Packed Hybrid encoding at `bit_width` bits.
+priv fn pq_decode_rle_hybrid(
+    data: [u8],
+    bit_width: u64,
+    count: u64,
+) -> Vec<u32> fails { Error } {
+    if bit_width > 32 { fail .BadFormat }
+    if count == 0 || bit_width == 0 {
+        return Vec.filled(count, 0u32)
+    }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    let pos: u64 = 0
+    let byte_width = (bit_width + 7) / 8
+    let mask: u64 = if bit_width == 32 { 0xFFFF_FFFFu64 } else { (1u64 << bit_width) - 1u64 }
+
+    while out.len() < count {
+        let header = pq_tc_read_uvarint(data, mut pos)?
+        if (header & 1u64) == 0u64 {
+            // RLE run.
+            let run = header >> 1
+            if byte_width > data.len() - pos { fail .BadFormat }
+            let val: u32 = 0u32
+            for i in 0..byte_width {
+                val = val | (data[pos + i].to_u32() << (i * 8).to_u32())
+            }
+            pos += byte_width
+            let take = std.num.min(run, count - out.len())
+            for _ in 0..take { out.push(val) }
+        } else {
+            // Bit-packed run of `groups * 8` values packed `bit_width` bits LSB-first.
+            let groups = header >> 1
+            if groups > (data.len() - pos) / bit_width || groups > std.u64.MAX / 8 {
+                fail .BadFormat
+            }
+            let total_bytes = groups * bit_width
+            let total_vals = groups * 8
+            let bit_pos: u64 = 0
+            let take = std.num.min(total_vals, count - out.len())
+            for _ in 0..take {
+                let byte_idx = pos + (bit_pos / 8)
+                let bit_off = bit_pos % 8
+                let acc: u64 = 0
+                let loaded: u64 = 0
+                while loaded * 8 < bit_off + bit_width {
+                    if byte_idx + loaded >= data.len() { fail .BadFormat }
+                    acc = acc | (data[byte_idx + loaded].to_u64() << (loaded * 8))
+                    loaded += 1
+                }
+                out.push(((acc >> bit_off) & mask).to_u32())
+                bit_pos += bit_width
+            }
+            pos += total_bytes
+        }
+    }
+    out
+}
+
+priv enum PqDecodedValues {
+    F32(Vec<f32>)
+    I64(Vec<i64>)
+    Str(Vec<str>)
+}
+
+priv fn pq_decode_plain_values(
+    data: [u8],
+    ptype: ParquetPhysicalType,
+    count: u64,
+) -> PqDecodedValues fails { Error } {
+    match ptype {
+        .Float => {
+            if count > data.len() / 4 { fail .BadFormat }
+            let out: Vec<f32> = Vec.with_capacity(count)
+            for i in 0..count {
+                out.push(std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)))
+            }
+            .F32(move out)
+        }
+        .Double => {
+            if count > data.len() / 8 { fail .BadFormat }
+            let out: Vec<f32> = Vec.with_capacity(count)
+            for i in 0..count {
+                let v = std.f64.from_bits(std.bytes.load_u64_le(data, i * 8))
+                out.push(v.to_f32())
+            }
+            .F32(move out)
+        }
+        .Int32 => {
+            if count > data.len() / 4 { fail .BadFormat }
+            let out: Vec<i64> = Vec.with_capacity(count)
+            for i in 0..count {
+                out.push(std.bytes.load_i32_le(data, i * 4).to_i64())
+            }
+            .I64(move out)
+        }
+        .Int64 => {
+            if count > data.len() / 8 { fail .BadFormat }
+            let out: Vec<i64> = Vec.with_capacity(count)
+            for i in 0..count {
+                out.push(std.bytes.load_i64_le(data, i * 8))
+            }
+            .I64(move out)
+        }
+        .ByteArray => {
+            let out: Vec<str> = Vec.with_capacity(count)
+            let pos: u64 = 0
+            for _ in 0..count {
+                if data.len() - pos < 4 { fail .BadFormat }
+                let slen = std.bytes.load_u32_le(data, pos).to_u64()
+                pos += 4
+                if slen > data.len() - pos { fail .BadFormat }
+                let s = std.bytes.to_str(data[pos..pos + slen]) catch {
+                    std.Malformed => fail Error.BadFormat
+                }
+                pos += slen
+                out.push(move s)
+            }
+            .Str(move out)
+        }
+        .Boolean => fail .UnsupportedDType
+    }
+}
+
+priv fn pq_decompress_page(
+    raw: [u8],
+    codec: ParquetCompression,
+    expected_uncomp: u64,
+) -> Vec<u8> fails { Error } {
+    match codec {
+        .Uncompressed => {
+            if raw.len() != expected_uncomp { fail .BadFormat }
+            raw.to_vec()
+        }
+        .Snappy => {
+            let dec = snappy_decompress(raw)?
+            if dec.len() != expected_uncomp { fail .BadFormat }
+            dec
+        }
+    }
+}
+
+priv fn pq_decode_chunk_pages(
+    chunk_bytes: [u8],
+    meta: ParquetColumnChunkMeta,
+    is_optional: bool,
+    mut f32_out: Vec<f32>,
+    mut i64_out: Vec<i64>,
+    mut str_out: Vec<str>,
+) fails { Error } {
+    let pos: u64 = 0
+    let values_read: u64 = 0
+    let dict: Option<PqDecodedValues> = .None
+
+    while values_read < meta.num_values {
+        let ph = pq_decode_page_header(chunk_bytes, mut pos)?
+        if ph.compressed_size > chunk_bytes.len() - pos { fail .BadFormat }
+        let page_raw = chunk_bytes[pos..pos + ph.compressed_size]
+        pos += ph.compressed_size
+
+        if ph.page_type == 2i32 {
+            // DICTIONARY_PAGE
+            let body = pq_decompress_page(page_raw, meta.codec, ph.uncompressed_size)?
+            dict = .Some(pq_decode_plain_values(body, meta.physical_type, ph.num_values)?)
+            continue
+        }
+        if ph.page_type != 0i32 && ph.page_type != 3i32 {
+            // Skip INDEX_PAGE etc.
+            continue
+        }
+
+        let (val_bytes, present_count, def_levels): (Vec<u8>, u64, Option<Vec<u32>>) = if ph.page_type == 0i32 {
+            let body = pq_decompress_page(page_raw, meta.codec, ph.uncompressed_size)?
+            let bpos: u64 = 0
+            if is_optional {
+                if body.len() - bpos < 4 { fail .BadFormat }
+                let dlen = std.bytes.load_u32_le(body, bpos).to_u64()
+                bpos += 4
+                if dlen > body.len() - bpos { fail .BadFormat }
+                let defs = pq_decode_rle_hybrid(body.view_of()[bpos..bpos + dlen], 1, ph.num_values)?
+                bpos += dlen
+                let present: u64 = 0
+                for d in defs { if d != 0u32 { present += 1 } }
+                (body.view_of()[bpos..body.len()].to_vec(), present, .Some(move defs))
+            } else {
+                (move body, ph.num_values, .None)
+            }
+        } else {
+            // DATA_PAGE_V2: rep + def levels uncompressed first, then optionally compressed values.
+            if ph.rep_levels_bytes > std.u64.MAX - ph.def_levels_bytes { fail .BadFormat }
+            let lvl_total = ph.rep_levels_bytes + ph.def_levels_bytes
+            if lvl_total > page_raw.len() || lvl_total > ph.uncompressed_size { fail .BadFormat }
+            let (present, defs_opt): (u64, Option<Vec<u32>>) = if is_optional && ph.def_levels_bytes > 0 {
+                let dslice = page_raw[ph.rep_levels_bytes..lvl_total]
+                let defs = pq_decode_rle_hybrid(dslice, 1, ph.num_values)?
+                let p: u64 = 0
+                for d in defs { if d != 0u32 { p += 1 } }
+                (p, .Some(move defs))
+            } else {
+                (ph.num_values, .None)
+            }
+            let enc_vals = page_raw[lvl_total..page_raw.len()]
+            let expected_val_uncomp = ph.uncompressed_size - lvl_total
+            let body = if ph.v2_compressed {
+                pq_decompress_page(enc_vals, meta.codec, expected_val_uncomp)?
+            } else {
+                enc_vals.to_vec()
+            }
+            (move body, present, move defs_opt)
+        }
+
+        let decoded: PqDecodedValues = if ph.encoding == 0i32 {
+            pq_decode_plain_values(val_bytes, meta.physical_type, present_count)?
+        } else if ph.encoding == 2i32 || ph.encoding == 8i32 {
+            // PLAIN_DICTIONARY / RLE_DICTIONARY
+            let .Some(dvals) = dict else { fail .BadFormat }
+            if present_count == 0 {
+                match meta.physical_type {
+                    .Float | .Double => .F32([])
+                    .Int32 | .Int64 => .I64([])
+                    .ByteArray => .Str([])
+                    .Boolean => fail .UnsupportedDType
+                }
+            } else {
+                if val_bytes.is_empty() { fail .BadFormat }
+                let bw = val_bytes[0].to_u64()
+                let idxs = pq_decode_rle_hybrid(val_bytes.view_of()[1..val_bytes.len()], bw, present_count)?
+                match dvals {
+                    .F32(dv) => {
+                        let out: Vec<f32> = Vec.with_capacity(present_count)
+                        for idx in idxs {
+                            if idx.to_u64() >= dv.len() { fail .BadFormat }
+                            out.push(dv[idx.to_u64()])
+                        }
+                        .F32(move out)
+                    }
+                    .I64(dv) => {
+                        let out: Vec<i64> = Vec.with_capacity(present_count)
+                        for idx in idxs {
+                            if idx.to_u64() >= dv.len() { fail .BadFormat }
+                            out.push(dv[idx.to_u64()])
+                        }
+                        .I64(move out)
+                    }
+                    .Str(dv) => {
+                        let out: Vec<str> = Vec.with_capacity(present_count)
+                        for idx in idxs {
+                            if idx.to_u64() >= dv.len() { fail .BadFormat }
+                            out.push(dv[idx.to_u64()].clone())
+                        }
+                        .Str(move out)
+                    }
+                }
+            }
+        } else {
+            fail .UnsupportedOp
+        }
+
+        // Expand optional nulls with zero/empty defaults if present, otherwise append directly.
+        match move decoded {
+            .F32(vs) => {
+                if def_levels is .Some(defs) {
+                    let vi: u64 = 0
+                    for d in defs {
+                        if d != 0u32 {
+                            f32_out.push(vs[vi])
+                            vi += 1
+                        } else {
+                            f32_out.push(0.0f32)
+                        }
+                    }
+                } else {
+                    for v in vs { f32_out.push(v) }
+                }
+            }
+            .I64(vs) => {
+                if def_levels is .Some(defs) {
+                    let vi: u64 = 0
+                    for d in defs {
+                        if d != 0u32 {
+                            i64_out.push(vs[vi])
+                            vi += 1
+                        } else {
+                            i64_out.push(0i64)
+                        }
+                    }
+                } else {
+                    for v in vs { i64_out.push(v) }
+                }
+            }
+            .Str(vs) => {
+                if def_levels is .Some(defs) {
+                    let vi: u64 = 0
+                    for d in defs {
+                        if d != 0u32 {
+                            str_out.push(vs[vi].clone())
+                            vi += 1
+                        } else {
+                            str_out.push("")
+                        }
+                    }
+                } else {
+                    for s in move vs { str_out.push(move s) }
+                }
+            }
+        }
+        values_read += ph.num_values
+    }
+}
+
+priv fn pq_find_column_schema(pf: ParquetFile, col_name: str) -> ParquetColumnSchema fails { Error } {
+    for c in pf.schema {
+        if c.name == col_name { return c.clone() }
+    }
+    fail .UnknownParameter
+}
+
+priv fn pq_chunk_span(meta: ParquetColumnChunkMeta) -> (u64, u64) {
+    let start = if meta.dictionary_page_offset is .Some(doff) {
+        std.num.min(doff, meta.data_page_offset)
+    } else {
+        meta.data_page_offset
+    }
+    (start, meta.total_compressed_size)
+}
+
+priv fn pq_read_column_from_source<S: ByteRangeSource>(
+    pf: ParquetFile,
+    mut source: S,
+    col_name: str,
+    mut f32_out: Vec<f32>,
+    mut i64_out: Vec<i64>,
+    mut str_out: Vec<str>,
+) -> ParquetPhysicalType fails { Error } {
+    let col_schema = pq_find_column_schema(pf, col_name)?
+    for rg in pf.row_groups {
+        let found: Option<ParquetColumnChunkMeta> = .None
+        for cc in rg.columns {
+            if cc.name == col_name {
+                found = .Some(cc.clone())
+                break
+            }
+        }
+        let .Some(meta) = move found else { fail .UnknownParameter }
+        let (start, len) = pq_chunk_span(meta)
+        let chunk_bytes = source.read_range(start, len)?
+        if chunk_bytes.len() != len { fail .BadFormat }
+        pq_decode_chunk_pages(
+            chunk_bytes, meta, col_schema.optional, mut f32_out, mut i64_out, mut str_out,
+        )?
+    }
+    col_schema.physical_type
+}
+
+/// Reads a `FLOAT` or `DOUBLE` column into a 1D `[num_rows]` `Tensor` from a `ByteRangeSource`,
+/// fetching ONLY the byte ranges of that column's chunks.
+pub fn ParquetFile.read_f32_column_from_source<S: ByteRangeSource>(
+    pf: ParquetFile,
+    mut source: S,
+    col_name: str,
+) -> Tensor fails { Error } {
+    let f32s: Vec<f32> = Vec.with_capacity(pf.num_rows)
+    let i64s: Vec<i64> = []
+    let strs: Vec<str> = []
+    let ptype = pq_read_column_from_source(pf, mut source, col_name, mut f32s, mut i64s, mut strs)?
+    if !(ptype is .Float | .Double) { fail .UnsupportedDType }
+    Tensor.from_vec([f32s.len()], move f32s)?
+}
+
+/// Reads an `INT32` or `INT64` column into a 1D `[num_rows]` `IndexTensor` from a `ByteRangeSource`.
+pub fn ParquetFile.read_i64_column_from_source<S: ByteRangeSource>(
+    pf: ParquetFile,
+    mut source: S,
+    col_name: str,
+) -> IndexTensor fails { Error } {
+    let f32s: Vec<f32> = []
+    let i64s: Vec<i64> = Vec.with_capacity(pf.num_rows)
+    let strs: Vec<str> = []
+    let ptype = pq_read_column_from_source(pf, mut source, col_name, mut f32s, mut i64s, mut strs)?
+    if !(ptype is .Int32 | .Int64) { fail .UnsupportedDType }
+    IndexTensor.from_vec([i64s.len()], move i64s)?
+}
+
+/// Reads a `BYTE_ARRAY` string column into `Vec<str>` from a `ByteRangeSource`.
+pub fn ParquetFile.read_str_column_from_source<S: ByteRangeSource>(
+    pf: ParquetFile,
+    mut source: S,
+    col_name: str,
+) -> Vec<str> fails { Error } {
+    let f32s: Vec<f32> = []
+    let i64s: Vec<i64> = []
+    let strs: Vec<str> = Vec.with_capacity(pf.num_rows)
+    let ptype = pq_read_column_from_source(pf, mut source, col_name, mut f32s, mut i64s, mut strs)?
+    if !(ptype is .ByteArray) { fail .UnsupportedDType }
+    strs
+}
+
+/// Reads a `FLOAT` or `DOUBLE` column into a 1D `[num_rows]` `Tensor` from an in-memory Parquet buffer.
+pub fn ParquetFile.read_f32_column(pf: ParquetFile, bytes: [u8], col_name: str) -> Tensor fails { Error } {
+    let src = SliceByteSource.new(bytes.to_vec())
+    pf.read_f32_column_from_source(mut src, col_name)?
+}
+
+/// Reads an `INT32` or `INT64` column into a 1D `[num_rows]` `IndexTensor` from an in-memory Parquet buffer.
+pub fn ParquetFile.read_i64_column(pf: ParquetFile, bytes: [u8], col_name: str) -> IndexTensor fails { Error } {
+    let src = SliceByteSource.new(bytes.to_vec())
+    pf.read_i64_column_from_source(mut src, col_name)?
+}
+
+/// Reads a `BYTE_ARRAY` column into `Vec<str>` from an in-memory Parquet buffer.
+pub fn ParquetFile.read_str_column(pf: ParquetFile, bytes: [u8], col_name: str) -> Vec<str> fails { Error } {
+    let src = SliceByteSource.new(bytes.to_vec())
+    pf.read_str_column_from_source(mut src, col_name)?
+}
+
+/// Reads multiple `FLOAT`/`DOUBLE` columns into a row-major `[num_rows, col_names.len()]` `Tensor`.
+pub fn ParquetFile.read_f32_matrix(
+    pf: ParquetFile,
+    bytes: [u8],
+    col_names: [str],
+) -> Tensor fails { Error } {
+    if col_names.is_empty() { fail .EmptyAxis(1) }
+    let cols: Vec<Tensor> = Vec.with_capacity(col_names.len())
+    for name in col_names { cols.push(pf.read_f32_column(bytes, name)?) }
+    let rows = cols[0].shape()[0]
+    let ncols = cols.len()
+    let out = Vec.filled(rows * ncols, 0.0f32)
+    for c in 0..ncols {
+        if cols[c].shape()[0] != rows { fail .IncompatibleShapes }
+        let cd = cols[c].data()
+        for r in 0..rows { out[r * ncols + c] = cd[r] }
+    }
+    Tensor.from_vec([rows, ncols], move out)?
+}
+
+// =========================================================================
+// 5. Pure-Blood Parquet Writer (PLAIN & RLE_DICTIONARY, UNCOMPRESSED & SNAPPY)
+// =========================================================================
+
+priv enum PqWriteColData {
+    Float(Vec<f32>)
+    Double(Vec<f64>)
+    Int32(Vec<i32>)
+    Int64(Vec<i64>)
+    Str(Vec<str>)
+}
+
+priv struct PqWriteColSpec {
+    priv name: str
+    priv ptype: ParquetPhysicalType
+    priv encoding: ParquetEncoding
+    priv codec: ParquetCompression
+    priv data: PqWriteColData
+}
+
+/// Pure-Blood Parquet file encoder supporting `FLOAT`, `DOUBLE`, `INT32`, `INT64`, `BYTE_ARRAY`,
+/// `PLAIN` & `RLE_DICTIONARY` encodings, `UNCOMPRESSED` & `SNAPPY` compression, and multi-row-group files.
+pub struct ParquetWriter {
+    priv cols: Vec<PqWriteColSpec>
+    priv num_rows: Option<u64>
+    priv row_group_rows: u64
+}
+
+pub fn ParquetWriter.new() -> ParquetWriter {
+    ParquetWriter { cols: [], num_rows: .None, row_group_rows: 0 }
+}
+
+/// Splits encoded columns across multiple row groups of at most `max_rows` rows each.
+pub fn ParquetWriter.set_row_group_rows(mut w: ParquetWriter, max_rows: u64) fails { Error } {
+    if max_rows == 0 { fail .InvalidHyperparameter }
+    w.row_group_rows = max_rows
+}
+
+priv fn pq_writer_check_rows(mut w: ParquetWriter, n: u64) fails { Error } {
+    if n == 0 { fail .EmptyAxis(0) }
+    match w.num_rows {
+        .Some(prev) => if prev != n { fail .IncompatibleShapes }
+        .None => w.num_rows = .Some(n)
+    }
+}
+
+pub fn ParquetWriter.add_f32_column(
+    mut w: ParquetWriter,
+    name: str,
+    values: [f32],
+    encoding: ParquetEncoding,
+    codec: ParquetCompression,
+) fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    pq_writer_check_rows(mut w, values.len())?
+    w.cols.push(PqWriteColSpec {
+        name: name.clone(),
+        ptype: .Float,
+        encoding,
+        codec,
+        data: .Float(values.to_vec()),
+    })
+}
+
+pub fn ParquetWriter.add_f64_column(
+    mut w: ParquetWriter,
+    name: str,
+    values: [f64],
+    encoding: ParquetEncoding,
+    codec: ParquetCompression,
+) fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    pq_writer_check_rows(mut w, values.len())?
+    w.cols.push(PqWriteColSpec {
+        name: name.clone(),
+        ptype: .Double,
+        encoding,
+        codec,
+        data: .Double(values.to_vec()),
+    })
+}
+
+pub fn ParquetWriter.add_i32_column(
+    mut w: ParquetWriter,
+    name: str,
+    values: [i32],
+    encoding: ParquetEncoding,
+    codec: ParquetCompression,
+) fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    pq_writer_check_rows(mut w, values.len())?
+    w.cols.push(PqWriteColSpec {
+        name: name.clone(),
+        ptype: .Int32,
+        encoding,
+        codec,
+        data: .Int32(values.to_vec()),
+    })
+}
+
+pub fn ParquetWriter.add_i64_column(
+    mut w: ParquetWriter,
+    name: str,
+    values: [i64],
+    encoding: ParquetEncoding,
+    codec: ParquetCompression,
+) fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    pq_writer_check_rows(mut w, values.len())?
+    w.cols.push(PqWriteColSpec {
+        name: name.clone(),
+        ptype: .Int64,
+        encoding,
+        codec,
+        data: .Int64(values.to_vec()),
+    })
+}
+
+pub fn ParquetWriter.add_str_column(
+    mut w: ParquetWriter,
+    name: str,
+    values: [str],
+    encoding: ParquetEncoding,
+    codec: ParquetCompression,
+) fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    pq_writer_check_rows(mut w, values.len())?
+    let owned = [s.clone() for s in values]
+    w.cols.push(PqWriteColSpec {
+        name: name.clone(),
+        ptype: .ByteArray,
+        encoding,
+        codec,
+        data: .Str(move owned),
+    })
+}
+
+priv fn pq_encode_rle_indices(indices: [u32], bit_width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(bit_width.to_u8())
+    if indices.is_empty() || bit_width == 0 { return out }
+    let byte_width = (bit_width + 7) / 8
+    // Emit RLE runs for repeated indices and bit-packed groups for mixed sequences.
+    let i: u64 = 0
+    let n = indices.len()
+    while i < n {
+        let run: u64 = 1
+        while i + run < n && indices[i + run] == indices[i] { run += 1 }
+        if run >= 3 || n - i < 8 {
+            pq_tc_write_uvarint(mut out, run << 1)
+            let v = indices[i]
+            for b in 0..byte_width { out.push_byte(((v >> (b * 8).to_u32()) & 0xFFu32).to_u8()) }
+            i += run
+        } else {
+            // Bit-pack one group of 8 values.
+            pq_tc_write_uvarint(mut out, (1u64 << 1) | 1u64)
+            let group_bytes = Vec.filled(bit_width, 0u8)
+            let bit_pos: u64 = 0
+            for k in 0..8 {
+                let v = indices[i + k].to_u64()
+                for b in 0..bit_width {
+                    if ((v >> b) & 1u64) != 0u64 {
+                        let byte_i = (bit_pos + b) / 8
+                        let bit_i = (bit_pos + b) % 8
+                        group_bytes[byte_i] = group_bytes[byte_i] | (1u8 << bit_i.to_u8())
+                    }
+                }
+                bit_pos += bit_width
+            }
+            out.push_bytes(group_bytes)
+            i += 8
+        }
+    }
+    out
+}
+
+priv fn pq_bits_needed(max_val: u64) -> u64 {
+    if max_val == 0 { return 0 }
+    let b: u64 = 0
+    let v = max_val
+    while v > 0 {
+        b += 1
+        v = v >> 1
+    }
+    b
+}
+
+priv fn pq_compress_page(raw: [u8], codec: ParquetCompression) -> Vec<u8> {
+    match codec {
+        .Uncompressed => raw.to_vec()
+        .Snappy => snappy_compress(raw)
+    }
+}
+
+priv fn pq_write_page_header(
+    mut out: Vec<u8>,
+    page_type: i32,
+    uncomp_size: u64,
+    comp_size: u64,
+    num_values: u64,
+    encoding_code: i32,
+) {
+    let last: i32 = 0i32
+    pq_tc_write_i32_field(mut out, 1i32, page_type, mut last)
+    pq_tc_write_i32_field(mut out, 2i32, uncomp_size.to_i32(), mut last)
+    pq_tc_write_i32_field(mut out, 3i32, comp_size.to_i32(), mut last)
+    if page_type == 2i32 {
+        // DictionaryPageHeader (field 7)
+        pq_tc_write_field_hdr(mut out, 7i32, TC_STRUCT, mut last)
+        let sub: i32 = 0i32
+        pq_tc_write_i32_field(mut out, 1i32, num_values.to_i32(), mut sub)
+        pq_tc_write_i32_field(mut out, 2i32, 0i32, mut sub)
+        out.push_byte(0u8)
+    } else {
+        // DataPageHeader (field 5)
+        pq_tc_write_field_hdr(mut out, 5i32, TC_STRUCT, mut last)
+        let sub: i32 = 0i32
+        pq_tc_write_i32_field(mut out, 1i32, num_values.to_i32(), mut sub)
+        pq_tc_write_i32_field(mut out, 2i32, encoding_code, mut sub)
+        pq_tc_write_i32_field(mut out, 3i32, 3i32, mut sub)
+        pq_tc_write_i32_field(mut out, 4i32, 3i32, mut sub)
+        out.push_byte(0u8)
+    }
+    out.push_byte(0u8)
+}
+
+priv fn pq_encode_col_slice_plain(col: PqWriteColSpec, start: u64, end: u64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    match col.data {
+        .Float(vs) => {
+            for i in start..end { raw.push_u32_le(vs[i].to_bits()) }
+        }
+        .Double(vs) => {
+            for i in start..end { raw.push_u64_le(vs[i].to_bits()) }
+        }
+        .Int32(vs) => {
+            for i in start..end { raw.push_u32_le(vs[i].cast_unsigned()) }
+        }
+        .Int64(vs) => {
+            for i in start..end { raw.push_u64_le(vs[i].cast_unsigned()) }
+        }
+        .Str(vs) => {
+            for i in start..end {
+                let bs = std.bytes.of_str(vs[i])
+                raw.push_u32_le(bs.len().to_u32())
+                raw.push_bytes(bs)
+            }
+        }
+    }
+    raw
+}
+
+priv fn pq_encode_col_slice_dict(
+    col: PqWriteColSpec,
+    start: u64,
+    end: u64,
+) -> (Vec<u8>, u64, Vec<u8>) {
+    let dict_raw: Vec<u8> = []
+    let indices: Vec<u32> = Vec.with_capacity(end - start)
+    let dict_count: u64 = 0
+
+    match col.data {
+        .Float(vs) => {
+            let map: Map<u32, u32> = Map.new()
+            for i in start..end {
+                let bits = vs[i].to_bits()
+                let idx = if map.get_view(bits) is .Some(found) {
+                    found
+                } else {
+                    let id = dict_count.to_u32()
+                    map.insert(bits, id)
+                    dict_raw.push_u32_le(bits)
+                    dict_count += 1
+                    id
+                }
+                indices.push(idx)
+            }
+        }
+        .Double(vs) => {
+            let map: Map<u64, u32> = Map.new()
+            for i in start..end {
+                let bits = vs[i].to_bits()
+                let idx = if map.get_view(bits) is .Some(found) {
+                    found
+                } else {
+                    let id = dict_count.to_u32()
+                    map.insert(bits, id)
+                    dict_raw.push_u64_le(bits)
+                    dict_count += 1
+                    id
+                }
+                indices.push(idx)
+            }
+        }
+        .Int32(vs) => {
+            let map: Map<i32, u32> = Map.new()
+            for i in start..end {
+                let v = vs[i]
+                let idx = if map.get_view(v) is .Some(found) {
+                    found
+                } else {
+                    let id = dict_count.to_u32()
+                    map.insert(v, id)
+                    dict_raw.push_u32_le(v.cast_unsigned())
+                    dict_count += 1
+                    id
+                }
+                indices.push(idx)
+            }
+        }
+        .Int64(vs) => {
+            let map: Map<i64, u32> = Map.new()
+            for i in start..end {
+                let v = vs[i]
+                let idx = if map.get_view(v) is .Some(found) {
+                    found
+                } else {
+                    let id = dict_count.to_u32()
+                    map.insert(v, id)
+                    dict_raw.push_u64_le(v.cast_unsigned())
+                    dict_count += 1
+                    id
+                }
+                indices.push(idx)
+            }
+        }
+        .Str(vs) => {
+            let map: Map<str, u32> = Map.new()
+            for i in start..end {
+                let s = vs[i]
+                let idx = if map.get_view(s) is .Some(found) {
+                    found
+                } else {
+                    let id = dict_count.to_u32()
+                    map.insert(s.clone(), id)
+                    let bs = std.bytes.of_str(s)
+                    dict_raw.push_u32_le(bs.len().to_u32())
+                    dict_raw.push_bytes(bs)
+                    dict_count += 1
+                    id
+                }
+                indices.push(idx)
+            }
+        }
+    }
+    let bw = pq_bits_needed(if dict_count > 0 { dict_count - 1 } else { 0 })
+    let idx_raw = pq_encode_rle_indices(indices, bw)
+    (move dict_raw, dict_count, move idx_raw)
+}
+
+priv struct PqWrittenChunk {
+    priv name: str
+    priv ptype: ParquetPhysicalType
+    priv codec: ParquetCompression
+    priv num_values: u64
+    priv total_uncomp: u64
+    priv total_comp: u64
+    priv data_off: u64
+    priv dict_off: Option<u64>
+}
+
+/// Encodes all added columns into a spec-compliant Apache Parquet binary buffer (`PAR1` ... `PAR1`).
+pub fn ParquetWriter.encode(w: ParquetWriter) -> Vec<u8> fails { Error } {
+    if w.cols.is_empty() { fail .EmptyAxis(1) }
+    let .Some(total_rows) = w.num_rows else { fail .EmptyAxis(0) }
+    let rg_cap = if w.row_group_rows > 0 { w.row_group_rows } else { total_rows }
+
+    let out: Vec<u8> = []
+    out.push_str("PAR1")
+
+    let rg_metas: Vec<(u64, Vec<PqWrittenChunk>)> = []
+    let row_start: u64 = 0
+    while row_start < total_rows {
+        let row_end = std.num.min(row_start + rg_cap, total_rows)
+        let rg_rows = row_end - row_start
+        let chunks: Vec<PqWrittenChunk> = []
+        for col in w.cols {
+            let chunk_start = out.len()
+            let (dict_off, data_off, total_uncomp): (Option<u64>, u64, u64) = match col.encoding {
+                .Plain => {
+                    let raw = pq_encode_col_slice_plain(col, row_start, row_end)
+                    let comp = pq_compress_page(raw, col.codec)
+                    let hdr_start = out.len()
+                    pq_write_page_header(mut out, 0i32, raw.len(), comp.len(), rg_rows, 0i32)
+                    let hdr_len = out.len() - hdr_start
+                    out.push_bytes(comp)
+                    (.None, chunk_start, hdr_len + raw.len())
+                }
+                .PlainDictionary | .RleDictionary => {
+                    let enc_code = if col.encoding is .PlainDictionary { 2i32 } else { 8i32 }
+                    let (dict_raw, dict_cnt, idx_raw) = pq_encode_col_slice_dict(col, row_start, row_end)
+                    let dict_comp = pq_compress_page(dict_raw, col.codec)
+                    let d_hdr_start = out.len()
+                    pq_write_page_header(mut out, 2i32, dict_raw.len(), dict_comp.len(), dict_cnt, 0i32)
+                    let d_hdr_len = out.len() - d_hdr_start
+                    out.push_bytes(dict_comp)
+
+                    let data_page_pos = out.len()
+                    let idx_comp = pq_compress_page(idx_raw, col.codec)
+                    let p_hdr_start = out.len()
+                    pq_write_page_header(mut out, 0i32, idx_raw.len(), idx_comp.len(), rg_rows, enc_code)
+                    let p_hdr_len = out.len() - p_hdr_start
+                    out.push_bytes(idx_comp)
+                    (.Some(chunk_start), data_page_pos, d_hdr_len + dict_raw.len() + p_hdr_len + idx_raw.len())
+                }
+            }
+            let total_comp = out.len() - chunk_start
+            chunks.push(PqWrittenChunk {
+                name: col.name.clone(),
+                ptype: col.ptype,
+                codec: col.codec,
+                num_values: rg_rows,
+                total_uncomp,
+                total_comp,
+                data_off,
+                dict_off,
+            })
+        }
+        rg_metas.push((rg_rows, move chunks))
+        row_start = row_end
+    }
+
+    // Encode FileMetaData via Thrift Compact Protocol.
+    let footer: Vec<u8> = []
+    let flast: i32 = 0i32
+    // 1: version = 1
+    pq_tc_write_i32_field(mut footer, 1i32, 1i32, mut flast)
+    // 2: schema = [root, leaf_0, ...]
+    pq_tc_write_field_hdr(mut footer, 2i32, TC_LIST, mut flast)
+    pq_tc_write_list_hdr(mut footer, 1 + w.cols.len(), TC_STRUCT)
+    // Root schema element
+    let rlast: i32 = 0i32
+    pq_tc_write_str_field(mut footer, 4i32, "schema", mut rlast)
+    pq_tc_write_i32_field(mut footer, 5i32, w.cols.len().to_i32(), mut rlast)
+    footer.push_byte(0u8)
+    for col in w.cols {
+        let slast: i32 = 0i32
+        pq_tc_write_i32_field(mut footer, 1i32, pq_type_to_i32(col.ptype), mut slast)
+        pq_tc_write_i32_field(mut footer, 3i32, 0i32, mut slast)
+        pq_tc_write_str_field(mut footer, 4i32, col.name, mut slast)
+        footer.push_byte(0u8)
+    }
+    // 3: num_rows
+    pq_tc_write_i64_field(mut footer, 3i32, total_rows.to_i64(), mut flast)
+    // 4: row_groups
+    pq_tc_write_field_hdr(mut footer, 4i32, TC_LIST, mut flast)
+    pq_tc_write_list_hdr(mut footer, rg_metas.len(), TC_STRUCT)
+    for rg in rg_metas {
+        let rglast: i32 = 0i32
+        // 1: columns
+        pq_tc_write_field_hdr(mut footer, 1i32, TC_LIST, mut rglast)
+        pq_tc_write_list_hdr(mut footer, rg.1.len(), TC_STRUCT)
+        let rg_bytes: u64 = 0
+        for ch in rg.1 {
+            rg_bytes += ch.total_uncomp
+            let cclast: i32 = 0i32
+            pq_tc_write_i64_field(mut footer, 2i32, ch.data_off.to_i64(), mut cclast)
+            pq_tc_write_field_hdr(mut footer, 3i32, TC_STRUCT, mut cclast)
+            let mlast: i32 = 0i32
+            pq_tc_write_i32_field(mut footer, 1i32, pq_type_to_i32(ch.ptype), mut mlast)
+            // 2: encodings = [PLAIN]
+            pq_tc_write_field_hdr(mut footer, 2i32, TC_LIST, mut mlast)
+            pq_tc_write_list_hdr(mut footer, 1, TC_I32)
+            pq_tc_write_zigzag(mut footer, 0i64)
+            // 3: path_in_schema = [name]
+            pq_tc_write_field_hdr(mut footer, 3i32, TC_LIST, mut mlast)
+            pq_tc_write_list_hdr(mut footer, 1, TC_BINARY)
+            let nbs = std.bytes.of_str(ch.name)
+            pq_tc_write_uvarint(mut footer, nbs.len())
+            footer.push_bytes(nbs)
+            // 4: codec
+            pq_tc_write_i32_field(mut footer, 4i32, pq_codec_to_i32(ch.codec), mut mlast)
+            // 5: num_values
+            pq_tc_write_i64_field(mut footer, 5i32, ch.num_values.to_i64(), mut mlast)
+            // 6: total_uncompressed_size
+            pq_tc_write_i64_field(mut footer, 6i32, ch.total_uncomp.to_i64(), mut mlast)
+            // 7: total_compressed_size
+            pq_tc_write_i64_field(mut footer, 7i32, ch.total_comp.to_i64(), mut mlast)
+            // 9: data_page_offset
+            pq_tc_write_i64_field(mut footer, 9i32, ch.data_off.to_i64(), mut mlast)
+            // 11: dictionary_page_offset (optional)
+            if ch.dict_off is .Some(doff) {
+                pq_tc_write_i64_field(mut footer, 11i32, doff.to_i64(), mut mlast)
+            }
+            footer.push_byte(0u8)
+            footer.push_byte(0u8)
+        }
+        // 2: total_byte_size, 3: num_rows
+        pq_tc_write_i64_field(mut footer, 2i32, rg_bytes.to_i64(), mut rglast)
+        pq_tc_write_i64_field(mut footer, 3i32, rg.0.to_i64(), mut rglast)
+        footer.push_byte(0u8)
+    }
+    footer.push_byte(0u8)
+
+    out.push_bytes(footer)
+    out.push_u32_le(footer.len().to_u32())
+    out.push_str("PAR1")
+    out
+}

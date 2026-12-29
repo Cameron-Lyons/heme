@@ -1,7 +1,11 @@
-/// High-level epoch training loop (`TrainLoopConfig`, `EpochSummary`, `Trainer`).
+/// High-level backend-agnostic multi-epoch training loop (`TrainLoopConfig`, `EpochSummary`,
+/// `TrainMode`, `TrainStepResult`, `TrainStepHooks`, `Trainer`).
+/// Supports CPU `Graph`, `DynamicTrainer`, `AmpTrainer`, `SequenceDataLoader`, `PrefetchDataLoader`,
+/// `AsyncPrefetchDataLoader`, and arbitrary custom backends (`Session`, `GpuAmpTrainer`,
+/// `DistributedSession`, `Zero1`/`Zero2`/`Fsdp`/`Pipeline`, `Tape`) via `fit_custom` / `fit_custom_closures`.
 namespace heme
 
-// --- Trainer, TrainLoopConfig, and EpochSummary ---
+// --- Trainer, TrainLoopConfig, EpochSummary, and Backend-Agnostic Hooks ---
 
 /// Configuration for multi-epoch `Trainer` runs.
 @derive(Copy, Eq, Show)
@@ -14,7 +18,7 @@ pub struct TrainLoopConfig {
     /// input/target leaves (otherwise mismatched batches fail `.IncompatibleShapes`).
     pub skip_partial_batches: bool = false
     /// When `true` and a `BestCheckpointTracker` captured a checkpoint, restores the best
-    /// weights/state onto the graph before returning.
+    /// weights/state onto the model/backend before returning.
     pub restore_best_on_finish: bool = false
 }
 
@@ -33,6 +37,51 @@ pub struct EpochSummary {
     pub elapsed_ns: u64
 }
 
+/// Execution mode passed to backend adapters (`Train` vs `Eval`).
+@derive(Copy, Eq, Show)
+pub enum TrainMode {
+    Train
+    Eval
+}
+
+/// Outcome of one backend-agnostic training batch step.
+@derive(Copy, Show)
+pub struct TrainStepResult {
+    /// Pre-update scalar loss observed on this batch.
+    pub loss: f32
+    /// `true` when an optimizer step committed (advances `global_step` and step LR schedule);
+    /// `false` for gradient-accumulation micro-batches or AMP overflow skips.
+    pub did_update: bool = true
+    /// `true` when the batch overflowed or was skipped (e.g. AMP `GradScaler` backoff),
+    /// excluding non-finite diagnostic loss from the epoch mean.
+    pub skipped: bool = false
+}
+
+/// Backend-agnostic function-table adapter plugging ANY training backend (`Session`,
+/// `GpuAmpTrainer`, `DistributedSession`, `Zero1`/`Zero2`/`Fsdp`/`Pipeline`,
+/// `DynamicTrainer`, `Tape`, or custom host loops) into `Trainer.fit_custom`.
+@derive(Copy)
+pub struct TrainStepHooks<Context> {
+    /// Called once at the start of each epoch with `(ctx, epoch, train_seed)`.
+    /// Returns the maximum number of training batches to run in this epoch (return
+    /// `std.u64.MAX` to stream until `train_batch` returns `.None`).
+    pub begin_epoch: fn(mut Context, u64, u64) -> Result<u64, Error>
+    /// Runs one training batch `(ctx, batch_index)`, returning `.None` when the epoch ends.
+    pub train_batch: fn(mut Context, u64) -> Result<Option<TrainStepResult>, Error>
+    /// Optional evaluation batch hook `(ctx, eval_seed, batch_index)`, returning `.None` at eval end.
+    pub eval_batch: Option<fn(mut Context, u64, u64) -> Result<Option<f32>, Error>> = .None
+    /// Updates the backend's learning rate.
+    pub set_lr: fn(mut Context, f32) -> Result<(), Error>
+    /// Reads the backend's current learning rate.
+    pub get_lr: fn(Context) -> Result<f32, Error>
+    /// Switches the backend between `.Train` and `.Eval` mode.
+    pub set_mode: fn(mut Context, TrainMode) -> Result<(), Error>
+    /// Optional checkpoint serializer invoked by `BestCheckpointTracker` upon metric improvement.
+    pub checkpoint: Option<fn(Context) -> Result<Vec<u8>, Error>> = .None
+    /// Optional checkpoint restorer invoked when `restore_best_on_finish` is `true`.
+    pub restore: Option<fn(mut Context, move Vec<u8>) -> Result<(), Error>> = .None
+}
+
 priv enum TrnStepSchedule {
     None
     Single(AnyLrSchedule)
@@ -47,19 +96,26 @@ priv fn trn_eval_step_schedule(sched: TrnStepSchedule, step: u64) -> Option<f32>
     }
 }
 
-/// High-level multi-epoch trainer orchestrating `Graph` forward/train loops over
-/// `DataLoader` or `IndexedDataLoader`, per-step LR schedules, plateau decay,
-/// `EarlyStopping`, `BestCheckpointTracker`, structured `JsonlLogBuffer`/`CsvLogBuffer`
-/// logging, and user step/epoch callback hooks.
+/// High-level backend-agnostic multi-epoch trainer orchestrating training/evaluation loops
+/// over CPU `Graph`, `DynamicTrainer`, `AmpTrainer`, `SequenceDataLoader`, `PrefetchDataLoader`,
+/// `AsyncPrefetchDataLoader`, or arbitrary custom backends via `fit_custom` / `fit_custom_closures`,
+/// with per-step LR schedules, plateau decay, `EarlyStopping`, `BestCheckpointTracker`,
+/// `Ema`, `Swa`, structured JSONL/CSV logs, TensorBoard `tfevents`, and Chrome/Perfetto traces.
 pub struct Trainer {
     priv config: TrainLoopConfig
     priv step_schedule: TrnStepSchedule
     priv plateau: Option<ReduceOnPlateau>
     priv early_stopping: Option<EarlyStopping>
     priv checkpoint_tracker: Option<BestCheckpointTracker>
+    priv ema: Option<Ema>
+    priv eval_with_ema: bool
+    priv swa: Option<Swa>
     priv history: MetricHistory
     priv jsonl: JsonlLogBuffer
     priv csv: Option<CsvLogBuffer>
+    priv tensorboard: Option<TensorBoardWriter>
+    priv chrome_trace: Option<ChromeTraceBuffer>
+    priv trace_origin_ns: u64
     priv global_step: u64
     priv epochs_done: u64
 }
@@ -72,9 +128,15 @@ pub fn Trainer.new(config: TrainLoopConfig) -> Trainer fails { Error } {
         plateau: .None,
         early_stopping: .None,
         checkpoint_tracker: .None,
+        ema: .None,
+        eval_with_ema: false,
+        swa: .None,
         history: MetricHistory.new(),
         jsonl: JsonlLogBuffer.new(),
         csv: .None,
+        tensorboard: .None,
+        chrome_trace: .None,
+        trace_origin_ns: std.perf.now_ns(),
         global_step: 0,
         epochs_done: 0,
     }
@@ -127,8 +189,37 @@ pub fn Trainer.with_checkpoint_tracker(
     t.checkpoint_tracker = .Some(move tracker)
 }
 
+/// Attaches an `Ema` shadow parameter tracker updated automatically after every optimizer
+/// update step on `Graph`-backed `Trainer` loops.
+pub fn Trainer.with_ema(mut t: Trainer, move ema: Ema) {
+    t.ema = .Some(move ema)
+}
+
+/// Controls whether attached `Ema` shadow weights are swapped into `g` during evaluation passes
+/// and restored immediately afterward.
+pub fn Trainer.with_ema_for_eval(mut t: Trainer, enabled: bool) {
+    t.eval_with_ema = enabled
+}
+
+/// Attaches an `Swa` (Stochastic Weight Averaging) tracker updated automatically at the end
+/// of every epoch via `Swa.maybe_update(g, epoch)`.
+pub fn Trainer.with_swa(mut t: Trainer, move swa: Swa) {
+    t.swa = .Some(move swa)
+}
+
 pub fn Trainer.with_csv_logger(mut t: Trainer, move csv: CsvLogBuffer) {
     t.csv = .Some(move csv)
+}
+
+/// Attaches a `TensorBoardWriter` receiving per-epoch scalar summaries automatically.
+pub fn Trainer.with_tensorboard(mut t: Trainer, move tb: TensorBoardWriter) {
+    t.tensorboard = .Some(move tb)
+}
+
+/// Attaches a `ChromeTraceBuffer` recording step/epoch duration spans and metric counters.
+pub fn Trainer.with_chrome_trace(mut t: Trainer, move trace: ChromeTraceBuffer) {
+    t.chrome_trace = .Some(move trace)
+    t.trace_origin_ns = std.perf.now_ns()
 }
 
 pub fn Trainer.history(t: Trainer) -> view MetricHistory from { t } { t.history }
@@ -136,6 +227,22 @@ pub fn Trainer.jsonl_log(t: Trainer) -> view JsonlLogBuffer from { t } { t.jsonl
 
 pub fn Trainer.csv_log(t: Trainer) -> Option<view CsvLogBuffer> from { t } {
     if t.csv is .Some(c) { .Some(c) } else { .None }
+}
+
+pub fn Trainer.tensorboard(t: Trainer) -> Option<view TensorBoardWriter> from { t } {
+    if t.tensorboard is .Some(tb) { .Some(tb) } else { .None }
+}
+
+pub fn Trainer.chrome_trace(t: Trainer) -> Option<view ChromeTraceBuffer> from { t } {
+    if t.chrome_trace is .Some(ct) { .Some(ct) } else { .None }
+}
+
+pub fn Trainer.ema(t: Trainer) -> Option<view Ema> from { t } {
+    if t.ema is .Some(e) { .Some(e) } else { .None }
+}
+
+pub fn Trainer.swa(t: Trainer) -> Option<view Swa> from { t } {
+    if t.swa is .Some(s) { .Some(s) } else { .None }
 }
 
 pub fn Trainer.checkpoint_tracker(
@@ -148,11 +255,45 @@ pub fn Trainer.early_stopping(t: Trainer) -> Option<EarlyStopping> { t.early_sto
 pub fn Trainer.global_step(t: Trainer) -> u64 { t.global_step }
 pub fn Trainer.epochs_completed(t: Trainer) -> u64 { t.epochs_done }
 
-/// Restores the best checkpoint saved by the trainer's `BestCheckpointTracker`.
+/// Restores the best checkpoint saved by the trainer's `BestCheckpointTracker` onto `g`.
 pub fn Trainer.restore_best(t: Trainer, mut g: Graph) fails { Error } {
     let .Some(tr) = t.checkpoint_tracker else { fail .BadCheckpoint }
     tr.restore_best(mut g)?
 }
+
+/// Applies the attached `Ema` shadow weights onto `g` (backing up live parameters).
+pub fn Trainer.apply_ema(mut t: Trainer, mut g: Graph) fails { Error } {
+    let .Some(e) = move t.ema.take() else { fail .BadCheckpoint }
+    let res = try e.apply_to(mut g)
+    t.ema = .Some(move e)
+    res?
+}
+
+/// Restores live training parameters backed up by `apply_ema`.
+pub fn Trainer.restore_ema(mut t: Trainer, mut g: Graph) fails { Error } {
+    let .Some(e) = move t.ema.take() else { fail .BadCheckpoint }
+    let res = try e.restore(mut g)
+    t.ema = .Some(move e)
+    res?
+}
+
+/// Applies the attached `Swa` averaged weights onto `g` (backing up live parameters).
+pub fn Trainer.apply_swa(mut t: Trainer, mut g: Graph) fails { Error } {
+    let .Some(s) = move t.swa.take() else { fail .BadCheckpoint }
+    let res = try s.apply_to(mut g)
+    t.swa = .Some(move s)
+    res?
+}
+
+/// Restores live training parameters backed up by `apply_swa`.
+pub fn Trainer.restore_swa(mut t: Trainer, mut g: Graph) fails { Error } {
+    let .Some(s) = move t.swa.take() else { fail .BadCheckpoint }
+    let res = try s.restore(mut g)
+    t.swa = .Some(move s)
+    res?
+}
+
+// --- Internal helpers (prefix: trn_) ---
 
 priv fn trn_validate_nodes(
     g: Graph,
@@ -163,6 +304,174 @@ priv fn trn_validate_nodes(
     let _ = g.step(input_node)?
     if target_node is .Some(tn) { let _ = g.step(tn)? }
     loss_node
+}
+
+priv fn trn_update_ema(mut t: Trainer, g: Graph) fails { Error } {
+    if move t.ema.take() is .Some(e) {
+        let res = try e.update(g)
+        t.ema = .Some(move e)
+        res?
+    }
+}
+
+priv fn trn_update_swa(mut t: Trainer, g: Graph, epoch: u64) fails { Error } {
+    if move t.swa.take() is .Some(s) {
+        let res = try s.maybe_update(g, epoch)
+        t.swa = .Some(move s)
+        let _ = res?
+    }
+}
+
+priv fn trn_maybe_apply_ema_for_eval(mut t: Trainer, mut g: Graph) -> bool fails { Error } {
+    if !t.eval_with_ema { return false }
+    if move t.ema.take() is .Some(e) {
+        let res = try e.apply_to(mut g)
+        t.ema = .Some(move e)
+        res?
+        return true
+    }
+    false
+}
+
+priv fn trn_maybe_restore_ema_after_eval(mut t: Trainer, mut g: Graph, applied: bool) fails { Error } {
+    if !applied { return }
+    if move t.ema.take() is .Some(e) {
+        let res = try e.restore(mut g)
+        t.ema = .Some(move e)
+        res?
+    }
+}
+
+priv fn trn_trace_step(
+    mut t: Trainer,
+    step_idx: u64,
+    start_ns: u64,
+    dur_ns: u64,
+    loss: f32,
+    lr: f32,
+) {
+    if move t.chrome_trace.take() is .Some(ct) {
+        let rel = if start_ns >= t.trace_origin_ns { start_ns - t.trace_origin_ns } else { 0 }
+        ct.record_span_ns(
+            "train_step",
+            "train",
+            rel,
+            dur_ns,
+            1,
+            0,
+            [("step", .Int(step_idx.to_i64()))],
+        )
+        ct.record_counter_ns(
+            "step_metrics",
+            "train",
+            rel + dur_ns,
+            1,
+            0,
+            [("loss", loss.to_f64()), ("lr", lr.to_f64())],
+        )
+        t.chrome_trace = .Some(move ct)
+    }
+}
+
+priv fn trn_record_epoch_logs(
+    mut t: Trainer,
+    epoch: u64,
+    train_batches: u64,
+    effective_train_loss: f32,
+    eval_batches: u64,
+    eval_loss: Option<f32>,
+    cur_lr: f32,
+    improved: bool,
+    stopped: bool,
+    t0: u64,
+    elapsed_ns: u64,
+) -> EpochSummary fails { Error } {
+    t.epochs_done += 1
+    let rec = MetricRecord.new(epoch, t.global_step, "epoch")
+    rec.add("train_loss", effective_train_loss)
+    if eval_loss is .Some(vl) { rec.add("eval_loss", vl) }
+    rec.add("lr", cur_lr)
+    t.jsonl.log(rec)
+    if move t.csv.take() is .Some(csv_buf) {
+        csv_buf.log(rec)
+        t.csv = .Some(move csv_buf)
+    }
+    if move t.tensorboard.take() is .Some(tb) {
+        let res = try tb.log_record(rec)
+        t.tensorboard = .Some(move tb)
+        res?
+    }
+    if move t.chrome_trace.take() is .Some(ct) {
+        let rel = if t0 >= t.trace_origin_ns { t0 - t.trace_origin_ns } else { 0 }
+        ct.record_span_ns(
+            "epoch",
+            "train",
+            rel,
+            elapsed_ns,
+            1,
+            0,
+            [("epoch", .Int(epoch.to_i64())), ("batches", .Int(train_batches.to_i64()))],
+        )
+        let counters: Vec<(str, f64)> = [
+            ("train_loss", effective_train_loss.to_f64()),
+            ("lr", cur_lr.to_f64()),
+        ]
+        if eval_loss is .Some(vl) { counters.push(("eval_loss", vl.to_f64())) }
+        ct.record_counter_ns("epoch_metrics", "train", rel + elapsed_ns, 1, 0, counters)
+        t.chrome_trace = .Some(move ct)
+    }
+    t.history.push(move rec)
+    EpochSummary {
+        epoch,
+        global_step: t.global_step,
+        train_batches,
+        train_loss: effective_train_loss,
+        eval_batches,
+        eval_loss,
+        lr: cur_lr,
+        improved_best: improved,
+        stopped_early: stopped,
+        elapsed_ns,
+    }
+}
+
+priv fn trn_finalize_epoch(
+    mut t: Trainer,
+    mut g: Graph,
+    epoch: u64,
+    train_batches: u64,
+    train_loss: f32,
+    eval_batches: u64,
+    eval_loss: Option<f32>,
+    t0: u64,
+    elapsed_ns: u64,
+) -> EpochSummary fails { Error } {
+    trn_update_swa(mut t, g, epoch)?
+    let effective_train_loss = if train_batches > 0 { train_loss } else { std.f32.NAN }
+    let monitored = eval_loss ?? effective_train_loss
+    if t.plateau is .Some(p) {
+        let plateau = p
+        let next_lr = plateau.step(monitored)
+        t.plateau = .Some(plateau)
+        g.set_lr(next_lr)?
+    }
+    let improved = false
+    if move t.checkpoint_tracker.take() is .Some(tr) {
+        let res = try tr.maybe_save_epoch(g, epoch, monitored)
+        t.checkpoint_tracker = .Some(move tr)
+        improved = res?
+    }
+    let stopped = false
+    if t.early_stopping is .Some(es) {
+        let stopper = es
+        stopped = stopper.observe(monitored)
+        t.early_stopping = .Some(stopper)
+    }
+    let cur_lr = g.lr()?
+    trn_record_epoch_logs(
+        mut t, epoch, train_batches, effective_train_loss, eval_batches, eval_loss,
+        cur_lr, improved, stopped, t0, elapsed_ns,
+    )?
 }
 
 priv fn trn_count_matching_batches(
@@ -208,62 +517,6 @@ priv fn trn_count_matching_batches(
         }
     }
     valid
-}
-
-priv fn trn_finalize_epoch(
-    mut t: Trainer,
-    mut g: Graph,
-    epoch: u64,
-    train_batches: u64,
-    train_loss: f32,
-    eval_batches: u64,
-    eval_loss: Option<f32>,
-    elapsed_ns: u64,
-) -> EpochSummary fails { Error } {
-    let effective_train_loss = if train_batches > 0 { train_loss } else { std.f32.NAN }
-    let monitored = eval_loss ?? effective_train_loss
-    if t.plateau is .Some(p) {
-        let plateau = p
-        let next_lr = plateau.step(monitored)
-        t.plateau = .Some(plateau)
-        g.set_lr(next_lr)?
-    }
-    let improved = false
-    if move t.checkpoint_tracker.take() is .Some(tr) {
-        let res = try tr.maybe_save_epoch(g, epoch, monitored)
-        t.checkpoint_tracker = .Some(move tr)
-        improved = res?
-    }
-    let stopped = false
-    if t.early_stopping is .Some(es) {
-        let stopper = es
-        stopped = stopper.observe(monitored)
-        t.early_stopping = .Some(stopper)
-    }
-    let cur_lr = g.lr()?
-    t.epochs_done += 1
-    let rec = MetricRecord.new(epoch, t.global_step, "epoch")
-    rec.add("train_loss", effective_train_loss)
-    if eval_loss is .Some(vl) { rec.add("eval_loss", vl) }
-    rec.add("lr", cur_lr)
-    t.jsonl.log(rec)
-    if move t.csv.take() is .Some(csv_buf) {
-        csv_buf.log(rec)
-        t.csv = .Some(move csv_buf)
-    }
-    t.history.push(move rec)
-    EpochSummary {
-        epoch,
-        global_step: t.global_step,
-        train_batches,
-        train_loss: effective_train_loss,
-        eval_batches,
-        eval_loss,
-        lr: cur_lr,
-        improved_best: improved,
-        stopped_early: stopped,
-        elapsed_ns,
-    }
 }
 
 priv fn trn_assign_dense_batch(
@@ -317,6 +570,70 @@ priv fn trn_next_indexed_batch(
         g.assign(input_node, move bx)?
         g.assign_indices(target_node, by)?
         return true
+    }
+}
+
+priv fn trn_assign_sequence_batch(
+    mut g: Graph,
+    tokens_node: Node,
+    mask_node: Option<Node>,
+    target_node: Option<Node>,
+    tok_shape: [u64],
+    mask_shape: Option<Vec<u64>>,
+    tgt_shape: Option<Vec<u64>>,
+    skip_partial: bool,
+    move batch: PaddedBatch,
+    move labels: Option<IndexTensor>,
+) -> bool fails { Error } {
+    if !batch.tokens.shape().eq(tok_shape) {
+        if skip_partial { return false }
+        fail .IncompatibleShapes
+    }
+    if mask_node is .Some(_) {
+        let .Some(ref_ms) = mask_shape else { fail .IncompatibleShapes }
+        if !batch.mask.shape().eq(ref_ms) {
+            if skip_partial { return false }
+            fail .IncompatibleShapes
+        }
+    }
+    if target_node is .Some(_) {
+        let .Some(ref_ts) = tgt_shape else { fail .IncompatibleShapes }
+        let .Some(lbl) = labels else { fail .IncompatibleShapes }
+        if !lbl.shape().eq(ref_ts) {
+            if skip_partial { return false }
+            fail .IncompatibleShapes
+        }
+    }
+    g.assign_indices(tokens_node, batch.tokens)?
+    if mask_node is .Some(mn) {
+        g.assign(mn, move batch.mask)?
+    }
+    if target_node is .Some(tn) {
+        let .Some(lbl) = move labels else { fail .IncompatibleShapes }
+        g.assign_indices(tn, lbl)?
+    }
+    true
+}
+
+priv fn trn_next_sequence_batch(
+    mut loader: SequenceDataLoader,
+    mut g: Graph,
+    tokens_node: Node,
+    mask_node: Option<Node>,
+    target_node: Option<Node>,
+    tok_shape: [u64],
+    mask_shape: Option<Vec<u64>>,
+    tgt_shape: Option<Vec<u64>>,
+    skip_partial: bool,
+) -> bool fails { Error } {
+    loop {
+        let .Some((batch, labels)) = loader.next_batch()? else { return false }
+        if trn_assign_sequence_batch(
+            mut g, tokens_node, mask_node, target_node,
+            tok_shape, mask_shape, tgt_shape, skip_partial, move batch, move labels,
+        )? {
+            return true
+        }
     }
 }
 
@@ -383,15 +700,25 @@ priv fn trn_fit_loop(
                 g.set_lr(sched_lr)?
             }
             let step_lr = g.lr()?
+            let step_t0 = std.perf.now_ns()
             let step_loss = g.train_step()?
+            let step_dur = std.perf.now_ns() - step_t0
             train_mean.update(step_loss)?
             train_batches += 1
             let step_idx = t.global_step
-            if g.is_update_step() { t.global_step += 1 }
+            if g.is_update_step() {
+                t.global_step += 1
+                trn_update_ema(mut t, g)?
+            }
+            trn_trace_step(mut t, step_idx, step_t0, step_dur, step_loss, step_lr)
             on_step(step_idx, step_loss, step_lr)?
         }
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
 
-        let (eval_batches, eval_loss) = match eval_op(eval_seed, mut g) {
+        let ema_swapped = trn_maybe_apply_ema_for_eval(mut t, mut g)?
+        let eval_res = eval_op(eval_seed, mut g)
+        trn_maybe_restore_ema_after_eval(mut t, mut g, ema_swapped)?
+        let (eval_batches, eval_loss) = match eval_res {
             .Ok(v) => v
             .Err(e) => fail e
         }
@@ -399,7 +726,7 @@ priv fn trn_fit_loop(
         let elapsed = std.perf.now_ns() - t0
         let summary = trn_finalize_epoch(
             mut t, mut g, epoch, train_batches, train_mean.compute(),
-            eval_batches, eval_loss, elapsed,
+            eval_batches, eval_loss, t0, elapsed,
         )?
         summaries.push(summary)
         let keep_going = on_epoch(summary, g)?
@@ -413,6 +740,660 @@ priv fn trn_fit_loop(
     }
     summaries
 }
+
+// =========================================================================
+// 1. Backend-Agnostic `fit_custom` / `fit_custom_closures`
+// =========================================================================
+
+/// Action dispatched to a capturing-closure backend adapter in `Trainer.fit_custom_closures`.
+pub enum CustomBackendOp {
+    /// Start of epoch `(epoch, train_seed)` — return `CustomBackendReply.Count(max_batches)`.
+    BeginEpoch { epoch: u64, seed: u64 }
+    /// Execute training batch `batch_index` — return `.Step(Some(TrainStepResult))` or `.Step(None)`.
+    TrainBatch(u64)
+    /// Execute evaluation batch `(eval_seed, batch_index)` — return `.EvalLoss(Some(loss))` or `.EvalLoss(None)`.
+    EvalBatch { seed: u64, batch_index: u64 }
+    /// Update learning rate to `lr` — return `.Ok`.
+    SetLr(f32)
+    /// Query current learning rate — return `.Lr(lr)`.
+    GetLr
+    /// Switch mode (`.Train` or `.Eval`) — return `.Ok`.
+    SetMode(TrainMode)
+    /// Serialize checkpoint bytes — return `.Bytes(bytes)` or `.Ok` if unsupported.
+    Checkpoint
+    /// Restore previously serialized checkpoint bytes — return `.Ok`.
+    Restore(Vec<u8>)
+}
+
+/// Response returned by a capturing-closure backend adapter in `Trainer.fit_custom_closures`.
+pub enum CustomBackendReply {
+    Ok
+    Count(u64)
+    Step(Option<TrainStepResult>)
+    EvalLoss(Option<f32>)
+    Lr(f32)
+    Bytes(Vec<u8>)
+}
+
+/// Runs a backend-agnostic multi-epoch training loop driven by a single capturing `dispatch`
+/// closure (so the closure can freely mutate arbitrary captured backend state such as a GPU
+/// `Session`, `GpuAmpTrainer`, `DistributedSession`, `DynamicTrainer`, or `Tape` without
+/// multi-closure mutable-borrow conflicts!).
+pub fn Trainer.fit_custom_closures(
+    mut t: Trainer,
+    dispatch: (CustomBackendOp) -> Result<CustomBackendReply, Error>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (EpochSummary) -> bool fails E,
+) -> Vec<EpochSummary> fails { Error, E } {
+    let summaries: Vec<EpochSummary> = Vec.with_capacity(t.config.epochs)
+
+    for _ in 0..t.config.epochs {
+        let epoch = t.epochs_done
+        let t0 = std.perf.now_ns()
+        let train_seed = dx_mix_seed(t.config.seed, epoch)
+        let eval_seed = dx_mix_seed(t.config.seed ^ 0x517c_c1b7_2722_0a95u64, epoch)
+
+        match dispatch(.SetMode(.Train)) {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        let max_batches: u64 = match dispatch(.BeginEpoch { epoch, seed: train_seed }) {
+            .Ok(.Count(n)) => n
+            .Ok(_) => fail Error.BadFormat
+            .Err(e) => fail e
+        }
+        if max_batches == 0 { fail Error.EmptyAxis(0) }
+        if t.plateau is .Some(p) {
+            match dispatch(.SetLr(p.current_lr())) {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+
+        let train_mean = RunningMean.new()
+        let train_batches: u64 = 0
+        let finite_batches: u64 = 0
+
+        loop {
+            if train_batches >= max_batches { break }
+            if trn_eval_step_schedule(t.step_schedule, t.global_step)? is .Some(sched_lr) {
+                match dispatch(.SetLr(sched_lr)) {
+                    .Ok(_) => {}
+                    .Err(e) => fail e
+                }
+            }
+            let step_lr: f32 = match dispatch(.GetLr) {
+                .Ok(.Lr(v)) => v
+                .Ok(_) => fail Error.BadFormat
+                .Err(e) => fail e
+            }
+            let step_t0 = std.perf.now_ns()
+            let maybe_res: Option<TrainStepResult> = match dispatch(.TrainBatch(train_batches)) {
+                .Ok(.Step(s)) => s
+                .Ok(_) => fail Error.BadFormat
+                .Err(e) => fail e
+            }
+            let step_dur = std.perf.now_ns() - step_t0
+            let .Some(res) = maybe_res else { break }
+            train_batches += 1
+            if !res.skipped && res.loss.is_finite() {
+                train_mean.update(res.loss)?
+                finite_batches += 1
+            }
+            let step_idx = t.global_step
+            if res.did_update { t.global_step += 1 }
+            trn_trace_step(mut t, step_idx, step_t0, step_dur, res.loss, step_lr)
+            on_step(step_idx, res.loss, step_lr)?
+        }
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
+
+        match dispatch(.SetMode(.Eval)) {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        let eval_batches: u64 = 0
+        let eval_mean = RunningMean.new()
+        let eval_err: Option<Error> = .None
+        loop {
+            match dispatch(.EvalBatch { seed: eval_seed, batch_index: eval_batches }) {
+                .Ok(.EvalLoss(.Some(v))) => {
+                    if (try eval_mean.update(v)) is .Err(e) {
+                        eval_err = .Some(e)
+                        break
+                    }
+                    eval_batches += 1
+                }
+                .Ok(.EvalLoss(.None)) | .Ok(.Ok) => break
+                .Ok(_) => {
+                    eval_err = .Some(Error.BadFormat)
+                    break
+                }
+                .Err(e) => {
+                    eval_err = .Some(e)
+                    break
+                }
+            }
+        }
+        let restore_mode_res = dispatch(.SetMode(.Train))
+        if eval_err is .Some(e) { fail e }
+        if restore_mode_res is .Err(e) { fail e }
+        let eval_loss: Option<f32> = if eval_batches > 0 { .Some(eval_mean.compute()) } else { .None }
+
+        let effective_train_loss = if finite_batches > 0 { train_mean.compute() } else { std.f32.NAN }
+        let monitored = eval_loss ?? effective_train_loss
+        if t.plateau is .Some(p) {
+            let plateau = p
+            let next_lr = plateau.step(monitored)
+            t.plateau = .Some(plateau)
+            if dispatch(.SetLr(next_lr)) is .Err(e) { fail e }
+        }
+
+        let improved = false
+        if move t.checkpoint_tracker.take() is .Some(tr) {
+            if trn_is_improved(tr.mode, monitored, tr.best, tr.has_best, tr.min_delta) {
+                let ckpt_res = dispatch(.Checkpoint)
+                match move ckpt_res {
+                    .Ok(.Bytes(bytes)) => {
+                        improved = tr.maybe_save_bytes(epoch, monitored, move bytes)
+                        t.checkpoint_tracker = .Some(move tr)
+                    }
+                    .Ok(.Ok) => {
+                        improved = tr.maybe_save_bytes(epoch, monitored, [])
+                        t.checkpoint_tracker = .Some(move tr)
+                    }
+                    .Ok(_) => {
+                        t.checkpoint_tracker = .Some(move tr)
+                        fail Error.BadFormat
+                    }
+                    .Err(e) => {
+                        t.checkpoint_tracker = .Some(move tr)
+                        fail e
+                    }
+                }
+            } else {
+                t.checkpoint_tracker = .Some(move tr)
+            }
+        }
+
+        let stopped = false
+        if t.early_stopping is .Some(es) {
+            let stopper = es
+            stopped = stopper.observe(monitored)
+            t.early_stopping = .Some(stopper)
+        }
+        let cur_lr: f32 = match dispatch(.GetLr) {
+            .Ok(.Lr(v)) => v
+            .Ok(_) => fail Error.BadFormat
+            .Err(e) => fail e
+        }
+        let elapsed = std.perf.now_ns() - t0
+        let summary = trn_record_epoch_logs(
+            mut t, epoch, train_batches, effective_train_loss, eval_batches, eval_loss,
+            cur_lr, improved, stopped, t0, elapsed,
+        )?
+        summaries.push(summary)
+        let keep_going = on_epoch(summary)?
+        if summary.stopped_early || !keep_going { break }
+    }
+
+    if t.config.restore_best_on_finish {
+        if t.checkpoint_tracker is .Some(tr) && tr.save_count() > 0 {
+            if tr.best_bytes() is .Some(bytes) && !bytes.is_empty() {
+                if dispatch(.Restore(bytes.to_vec())) is .Err(e) { fail e }
+            }
+        }
+    }
+    summaries
+}
+
+/// Runs a backend-agnostic multi-epoch training loop over `ctx` driven by `TrainStepHooks<Context>`
+/// with per-step and per-epoch callbacks.
+pub fn Trainer.fit_custom_with_callbacks<Context>(
+    mut t: Trainer,
+    mut ctx: Context,
+    hooks: TrainStepHooks<Context>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (EpochSummary) -> bool fails E,
+) -> Vec<EpochSummary> fails { Error, E } {
+    let begin_fn = hooks.begin_epoch
+    let train_fn = hooks.train_batch
+    let eval_fn_opt = hooks.eval_batch
+    let set_lr_fn = hooks.set_lr
+    let get_lr_fn = hooks.get_lr
+    let set_mode_fn = hooks.set_mode
+    let ckpt_fn_opt = hooks.checkpoint
+    let restore_fn_opt = hooks.restore
+    let summaries: Vec<EpochSummary> = Vec.with_capacity(t.config.epochs)
+
+    for _ in 0..t.config.epochs {
+        let epoch = t.epochs_done
+        let t0 = std.perf.now_ns()
+        let train_seed = dx_mix_seed(t.config.seed, epoch)
+        let eval_seed = dx_mix_seed(t.config.seed ^ 0x517c_c1b7_2722_0a95u64, epoch)
+
+        if set_mode_fn(mut ctx, .Train) is .Err(e) { fail e }
+        let max_batches = match begin_fn(mut ctx, epoch, train_seed) {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+        if max_batches == 0 { fail Error.EmptyAxis(0) }
+        if t.plateau is .Some(p) {
+            if set_lr_fn(mut ctx, p.current_lr()) is .Err(e) { fail e }
+        }
+
+        let train_mean = RunningMean.new()
+        let train_batches: u64 = 0
+        let finite_batches: u64 = 0
+
+        loop {
+            if train_batches >= max_batches { break }
+            if trn_eval_step_schedule(t.step_schedule, t.global_step)? is .Some(sched_lr) {
+                if set_lr_fn(mut ctx, sched_lr) is .Err(e) { fail e }
+            }
+            let step_lr = match get_lr_fn(ctx) {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            let step_t0 = std.perf.now_ns()
+            let maybe_res = match train_fn(mut ctx, train_batches) {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            let step_dur = std.perf.now_ns() - step_t0
+            let .Some(res) = maybe_res else { break }
+            train_batches += 1
+            if !res.skipped && res.loss.is_finite() {
+                train_mean.update(res.loss)?
+                finite_batches += 1
+            }
+            let step_idx = t.global_step
+            if res.did_update { t.global_step += 1 }
+            trn_trace_step(mut t, step_idx, step_t0, step_dur, res.loss, step_lr)
+            on_step(step_idx, res.loss, step_lr)?
+        }
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
+
+        let eval_batches: u64 = 0
+        let eval_mean = RunningMean.new()
+        if eval_fn_opt is .Some(eval_fn) {
+            if set_mode_fn(mut ctx, .Eval) is .Err(e) { fail e }
+            let eval_err: Option<Error> = .None
+            loop {
+                match eval_fn(mut ctx, eval_seed, eval_batches) {
+                    .Ok(.Some(v)) => {
+                        if (try eval_mean.update(v)) is .Err(e) {
+                            eval_err = .Some(e)
+                            break
+                        }
+                        eval_batches += 1
+                    }
+                    .Ok(.None) => break
+                    .Err(e) => {
+                        eval_err = .Some(e)
+                        break
+                    }
+                }
+            }
+            let mode_back = set_mode_fn(mut ctx, .Train)
+            if eval_err is .Some(e) { fail e }
+            if mode_back is .Err(e) { fail e }
+        }
+        let eval_loss: Option<f32> = if eval_batches > 0 { .Some(eval_mean.compute()) } else { .None }
+
+        let effective_train_loss = if finite_batches > 0 { train_mean.compute() } else { std.f32.NAN }
+        let monitored = eval_loss ?? effective_train_loss
+        if t.plateau is .Some(p) {
+            let plateau = p
+            let next_lr = plateau.step(monitored)
+            t.plateau = .Some(plateau)
+            if set_lr_fn(mut ctx, next_lr) is .Err(e) { fail e }
+        }
+
+        let improved = false
+        if move t.checkpoint_tracker.take() is .Some(tr) {
+            if trn_is_improved(tr.mode, monitored, tr.best, tr.has_best, tr.min_delta) {
+                match ckpt_fn_opt {
+                    .Some(cf) => match cf(ctx) {
+                        .Ok(bytes) => {
+                            improved = tr.maybe_save_bytes(epoch, monitored, bytes.clone())
+                            t.checkpoint_tracker = .Some(move tr)
+                        }
+                        .Err(e) => {
+                            t.checkpoint_tracker = .Some(move tr)
+                            fail e
+                        }
+                    }
+                    .None => {
+                        improved = tr.maybe_save_bytes(epoch, monitored, [])
+                        t.checkpoint_tracker = .Some(move tr)
+                    }
+                }
+            } else {
+                t.checkpoint_tracker = .Some(move tr)
+            }
+        }
+
+        let stopped = false
+        if t.early_stopping is .Some(es) {
+            let stopper = es
+            stopped = stopper.observe(monitored)
+            t.early_stopping = .Some(stopper)
+        }
+        let cur_lr = match get_lr_fn(ctx) {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+        let elapsed = std.perf.now_ns() - t0
+        let summary = trn_record_epoch_logs(
+            mut t, epoch, train_batches, effective_train_loss, eval_batches, eval_loss,
+            cur_lr, improved, stopped, t0, elapsed,
+        )?
+        summaries.push(summary)
+        let keep_going = on_epoch(summary)?
+        if summary.stopped_early || !keep_going { break }
+    }
+
+    if t.config.restore_best_on_finish {
+        if t.checkpoint_tracker is .Some(tr) && tr.save_count() > 0 {
+            if tr.best_bytes() is .Some(bytes) && !bytes.is_empty() {
+                if restore_fn_opt is .Some(rf) {
+                    if rf(mut ctx, move bytes.to_vec()) is .Err(e) { fail e }
+                }
+            }
+        }
+    }
+    summaries
+}
+
+/// Runs a backend-agnostic multi-epoch training loop over `ctx` driven by `TrainStepHooks<Context>`.
+pub fn Trainer.fit_custom<Context>(
+    mut t: Trainer,
+    mut ctx: Context,
+    hooks: TrainStepHooks<Context>,
+) -> Vec<EpochSummary> fails { Error } {
+    t.fit_custom_with_callbacks(
+        mut ctx,
+        hooks,
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+}
+
+// =========================================================================
+// 2. First-Class `DynamicTrainer` Integration (`fit_dynamic`)
+// =========================================================================
+
+/// Trains a variable-shape `DynamicTrainer` across multiple epochs over `DataLoader`
+/// (natively handling variable batch sizes, LR schedules, `ReduceOnPlateau`, `EarlyStopping`,
+/// SafeTensors `BestCheckpointTracker` save/restore, structured logs, TensorBoard, and Chrome traces).
+pub fn Trainer.fit_dynamic_with_callbacks(
+    mut t: Trainer,
+    mut dyn_trainer: DynamicTrainer,
+    mut train_loader: DataLoader,
+    mut eval_loader: Option<DataLoader>,
+    builder: (mut Graph, [Node]) -> Result<Node, Error>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (EpochSummary) -> bool fails E,
+) -> Vec<EpochSummary> fails { Error, E } {
+    t.fit_custom_closures(
+        { op =>
+            match op {
+                .BeginEpoch { seed, .. } => {
+                    let rng = std.rand.seeded(seed)
+                    train_loader.reset(mut rng)
+                    let nb = train_loader.num_batches()
+                    if nb == 0 { .Err(.EmptyAxis(0)) } else { .Ok(.Count(nb)) }
+                }
+                .TrainBatch(_) => {
+                    let .Some((bx, by)) = train_loader.next_batch() else { return .Ok(.Step(.None)) }
+                    let inputs: Vec<Tensor> = match move by {
+                        .Some(yt) => [move bx, move yt]
+                        .None => [move bx]
+                    }
+                    match try dyn_trainer.train_step_with(inputs, builder) {
+                        .Ok(loss) => .Ok(.Step(.Some(TrainStepResult { loss, did_update: true, skipped: false })))
+                        .Err(e) => .Err(e)
+                    }
+                }
+                .EvalBatch { seed, batch_index } => {
+                    if move eval_loader.take() is .Some(ev) {
+                        if batch_index == 0 {
+                            let rng = std.rand.seeded(seed)
+                            ev.reset(mut rng)
+                        }
+                        let res: Result<CustomBackendReply, Error> = match ev.next_batch() {
+                            .None => .Ok(.EvalLoss(.None))
+                            .Some((bx, by)) => {
+                                let inputs: Vec<Tensor> = match move by {
+                                    .Some(yt) => [move bx, move yt]
+                                    .None => [move bx]
+                                }
+                                match try dyn_trainer.eval_loss_with(inputs, builder) {
+                                    .Ok(loss) => .Ok(.EvalLoss(.Some(loss)))
+                                    .Err(e) => .Err(e)
+                                }
+                            }
+                        }
+                        eval_loader = .Some(move ev)
+                        res
+                    } else {
+                        .Ok(.EvalLoss(.None))
+                    }
+                }
+                .SetLr(lr) => match try dyn_trainer.set_lr(lr) {
+                    .Ok(_) => .Ok(.Ok)
+                    .Err(e) => .Err(e)
+                }
+                .GetLr => .Ok(.Lr(dyn_trainer.lr()))
+                .SetMode(mode) => {
+                    match mode {
+                        .Train => dyn_trainer.train()
+                        .Eval => dyn_trainer.eval()
+                    }
+                    .Ok(.Ok)
+                }
+                .Checkpoint => {
+                    let sf = SafeTensorsFile.from_state_dict(dyn_trainer.state_dict())
+                    match try sf.encode() {
+                        .Ok(bytes) => .Ok(.Bytes(move bytes))
+                        .Err(e) => .Err(e)
+                    }
+                }
+                .Restore(bytes) => {
+                    match try {
+                        let sf = SafeTensorsFile.decode(bytes)?
+                        dyn_trainer.load_state_dict(move sf.tensors)?
+                    } {
+                        .Ok(_) => .Ok(.Ok)
+                        .Err(e) => .Err(e)
+                    }
+                }
+            }
+        },
+        on_step,
+        on_epoch,
+    )?
+}
+
+/// Trains a variable-shape `DynamicTrainer` over `DataLoader` with default hooks.
+pub fn Trainer.fit_dynamic(
+    mut t: Trainer,
+    mut dyn_trainer: DynamicTrainer,
+    mut train_loader: DataLoader,
+    mut eval_loader: Option<DataLoader>,
+    builder: (mut Graph, [Node]) -> Result<Node, Error>,
+) -> Vec<EpochSummary> fails { Error } {
+    t.fit_dynamic_with_callbacks(
+        mut dyn_trainer,
+        mut train_loader,
+        mut eval_loader,
+        builder,
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+}
+
+// =========================================================================
+// 3. First-Class `AmpTrainer` Integration (`fit_amp`)
+// =========================================================================
+
+/// Trains a mixed-precision `AmpTrainer`-configured `Graph` over `DataLoader`,
+/// automatically handling dynamic `GradScaler` overflow skips (preserving `global_step` and
+/// EMA consistency), evaluating the unscaled `amp.loss_node()`, and updating EMA/SWA/logs.
+pub fn Trainer.fit_amp_with_callbacks(
+    mut t: Trainer,
+    mut g: Graph,
+    mut amp: AmpTrainer,
+    input_node: Node,
+    target_node: Option<Node>,
+    mut train_loader: DataLoader,
+    mut eval_loader: Option<DataLoader>,
+    on_step: (u64, AmpStepOutcome, f32) -> () fails E,
+    on_epoch: (EpochSummary, Graph, AmpTrainer) -> bool fails E,
+) -> Vec<EpochSummary> fails { Error, E } {
+    let _ = trn_validate_nodes(g, input_node, target_node)?
+    let eval_loss_node = amp.loss_node()
+    let _ = g.step(eval_loss_node)?
+    let in_shape = g.shape(input_node)?.to_vec()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(g.shape(tn)?.to_vec())
+    } else {
+        .None
+    }
+    let skip_partial = t.config.skip_partial_batches
+    let accum = g.accum_steps()
+    let summaries: Vec<EpochSummary> = Vec.with_capacity(t.config.epochs)
+
+    for _ in 0..t.config.epochs {
+        let epoch = t.epochs_done
+        let t0 = std.perf.now_ns()
+        let train_seed = dx_mix_seed(t.config.seed, epoch)
+        let eval_seed = dx_mix_seed(t.config.seed ^ 0x517c_c1b7_2722_0a95u64, epoch)
+        g.train()
+
+        let rng = std.rand.seeded(train_seed)
+        train_loader.reset(mut rng)
+        let ds_tgt: Option<[u64]> = if train_loader.dataset.targets is .Some(tt) {
+            .Some(tt.shape())
+        } else {
+            .None
+        }
+        let ref_tgt: Option<[u64]> = if tgt_shape is .Some(ts) {
+            .Some(ts.view_of())
+        } else {
+            .None
+        }
+        let valid_batches = trn_count_matching_batches(
+            train_loader.order.len(), train_loader.batch_size,
+            train_loader.drop_last, train_loader.dataset.features.shape(),
+            ds_tgt, in_shape, ref_tgt, skip_partial,
+        )?
+        let max_batches = if accum > 1 { (valid_batches / accum) * accum } else { valid_batches }
+        if max_batches == 0 { fail Error.EmptyAxis(0) }
+        if t.plateau is .Some(p) { g.set_lr(p.current_lr())? }
+        if accum > 1 && g.accum_step_count() != 0 { g.reset_accumulation() }
+
+        let train_mean = RunningMean.new()
+        let train_batches: u64 = 0
+        let finite_batches: u64 = 0
+
+        loop {
+            if train_batches >= max_batches { break }
+            if !trn_next_dense_batch(
+                mut train_loader, mut g, input_node, target_node,
+                in_shape, tgt_shape, skip_partial,
+            )? {
+                break
+            }
+            if trn_eval_step_schedule(t.step_schedule, t.global_step)? is .Some(sched_lr) {
+                g.set_lr(sched_lr)?
+            }
+            let step_lr = g.lr()?
+            let step_t0 = std.perf.now_ns()
+            let outcome = amp.step(mut g)?
+            let step_dur = std.perf.now_ns() - step_t0
+            train_batches += 1
+            if outcome.loss.is_finite() {
+                train_mean.update(outcome.loss)?
+                finite_batches += 1
+            }
+            let step_idx = t.global_step
+            if outcome.stepped {
+                t.global_step += 1
+                trn_update_ema(mut t, g)?
+            }
+            trn_trace_step(mut t, step_idx, step_t0, step_dur, outcome.loss, step_lr)
+            on_step(step_idx, outcome, step_lr)?
+        }
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
+
+        let ema_swapped = trn_maybe_apply_ema_for_eval(mut t, mut g)?
+        let eval_res: Result<(u64, Option<f32>), Error> = if move eval_loader.take() is .Some(ev) {
+            let erng = std.rand.seeded(eval_seed)
+            ev.reset(mut erng)
+            let res: Result<(u64, Option<f32>), Error> =
+                try trn_eval_batches(mut g, eval_loss_node) { mut eval_graph =>
+                    try trn_next_dense_batch(
+                        mut ev, mut eval_graph, input_node, target_node,
+                        in_shape, tgt_shape, skip_partial,
+                    )
+                }
+            eval_loader = .Some(move ev)
+            res
+        } else {
+            .Ok((0u64, .None))
+        }
+        trn_maybe_restore_ema_after_eval(mut t, mut g, ema_swapped)?
+        let (eval_batches, eval_loss) = match eval_res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+
+        let elapsed = std.perf.now_ns() - t0
+        let epoch_train_loss = if finite_batches > 0 { train_mean.compute() } else { std.f32.NAN }
+        let summary = trn_finalize_epoch(
+            mut t, mut g, epoch, train_batches, epoch_train_loss,
+            eval_batches, eval_loss, t0, elapsed,
+        )?
+        summaries.push(summary)
+        let keep_going = on_epoch(summary, g, amp)?
+        if summary.stopped_early || !keep_going { break }
+    }
+
+    if t.config.restore_best_on_finish {
+        if t.checkpoint_tracker is .Some(tr) && tr.save_count() > 0 {
+            tr.restore_best(mut g)?
+        }
+    }
+    summaries
+}
+
+/// Trains a mixed-precision `AmpTrainer`-configured `Graph` over `DataLoader` with default hooks.
+pub fn Trainer.fit_amp(
+    mut t: Trainer,
+    mut g: Graph,
+    mut amp: AmpTrainer,
+    input_node: Node,
+    target_node: Option<Node>,
+    mut train_loader: DataLoader,
+    mut eval_loader: Option<DataLoader>,
+) -> Vec<EpochSummary> fails { Error } {
+    t.fit_amp_with_callbacks(
+        mut g,
+        mut amp,
+        input_node,
+        target_node,
+        mut train_loader,
+        mut eval_loader,
+        { _, _, _ => {} },
+        { _, _, _ => true },
+    )?
+}
+
+// =========================================================================
+// 4. First-Class `DataLoader`, `IndexedDataLoader`, `SequenceDataLoader`,
+//    `PrefetchDataLoader`, and `AsyncPrefetchDataLoader` Integration
+// =========================================================================
 
 /// Runs multi-epoch training (and optional evaluation) over `DataLoader` with per-step
 /// callback `on_step(step, loss, lr)` and per-epoch callback `on_epoch(summary, g) -> bool`
@@ -580,6 +1561,513 @@ pub fn Trainer.fit_indexed(
     mut eval_loader: Option<IndexedDataLoader>,
 ) -> Vec<EpochSummary> fails { Error } {
     t.fit_indexed_with_callbacks(
+        mut g,
+        input_node,
+        target_node,
+        mut train_loader,
+        mut eval_loader,
+        { _, _, _ => {} },
+        { _, _ => true },
+    )?
+}
+
+/// Runs multi-epoch training (and optional evaluation) over `SequenceDataLoader` (assigning
+/// padded token indices to `tokens_node`, optional validity masks to `mask_node`, and optional
+/// sequence labels to `target_node`) with step and epoch callbacks.
+pub fn Trainer.fit_sequences_with_callbacks(
+    mut t: Trainer,
+    mut g: Graph,
+    tokens_node: Node,
+    mask_node: Option<Node>,
+    target_node: Option<Node>,
+    mut train_loader: SequenceDataLoader,
+    mut eval_loader: Option<SequenceDataLoader>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (EpochSummary, Graph) -> bool fails E,
+) -> Vec<EpochSummary> fails { Error, E } {
+    let loss_node = trn_validate_nodes(g, tokens_node, target_node)?
+    if mask_node is .Some(mn) { let _ = g.step(mn)? }
+    let tok_shape = g.shape(tokens_node)?.to_vec()
+    let mask_shape: Option<Vec<u64>> = if mask_node is .Some(mn) {
+        .Some(g.shape(mn)?.to_vec())
+    } else {
+        .None
+    }
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(g.shape(tn)?.to_vec())
+    } else {
+        .None
+    }
+    let skip_partial = t.config.skip_partial_batches
+
+    trn_fit_loop(
+        mut t,
+        mut g,
+        { seed_opt, mut graph =>
+            try {
+                match seed_opt {
+                    .Some(seed) => {
+                        let rng = std.rand.seeded(seed)
+                        train_loader.reset(mut rng)
+                        train_loader.num_batches()
+                    }
+                    .None => if trn_next_sequence_batch(
+                        mut train_loader, mut graph, tokens_node, mask_node, target_node,
+                        tok_shape, mask_shape, tgt_shape, skip_partial,
+                    )? { 1u64 } else { 0u64 }
+                }
+            }
+        },
+        { seed, mut graph =>
+            if move eval_loader.take() is .Some(ev) {
+                let rng = std.rand.seeded(seed)
+                ev.reset(mut rng)
+                let res: Result<(u64, Option<f32>), Error> =
+                    try trn_eval_batches(mut graph, loss_node) { mut eval_graph =>
+                        try trn_next_sequence_batch(
+                            mut ev, mut eval_graph, tokens_node, mask_node, target_node,
+                            tok_shape, mask_shape, tgt_shape, skip_partial,
+                        )
+                    }
+                eval_loader = .Some(move ev)
+                res
+            } else {
+                .Ok((0u64, .None))
+            }
+        },
+        on_step,
+        on_epoch,
+    )?
+}
+
+/// Runs multi-epoch training over `SequenceDataLoader` with default hooks.
+pub fn Trainer.fit_sequences(
+    mut t: Trainer,
+    mut g: Graph,
+    tokens_node: Node,
+    mask_node: Option<Node>,
+    target_node: Option<Node>,
+    mut train_loader: SequenceDataLoader,
+    mut eval_loader: Option<SequenceDataLoader>,
+) -> Vec<EpochSummary> fails { Error } {
+    t.fit_sequences_with_callbacks(
+        mut g,
+        tokens_node,
+        mask_node,
+        target_node,
+        mut train_loader,
+        mut eval_loader,
+        { _, _, _ => {} },
+        { _, _ => true },
+    )?
+}
+
+/// Runs multi-epoch training (and optional evaluation) over parallel `PrefetchDataLoader`
+/// (`needs { std.tasks.Tasks }`) with full LR scheduler, EMA, SWA, checkpointing, and logging support.
+pub fn Trainer.fit_prefetch_with_callbacks(
+    mut t: Trainer,
+    mut g: Graph,
+    input_node: Node,
+    target_node: Option<Node>,
+    mut train_loader: PrefetchDataLoader,
+    mut eval_loader: Option<PrefetchDataLoader>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (EpochSummary, Graph) -> bool fails E,
+) -> Vec<EpochSummary> needs { std.tasks.Tasks } fails { Error, E } {
+    let loss_node = trn_validate_nodes(g, input_node, target_node)?
+    let in_shape = g.shape(input_node)?.to_vec()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(g.shape(tn)?.to_vec())
+    } else {
+        .None
+    }
+    let skip_partial = t.config.skip_partial_batches
+    let accum = g.accum_steps()
+    let summaries: Vec<EpochSummary> = Vec.with_capacity(t.config.epochs)
+
+    for _ in 0..t.config.epochs {
+        let epoch = t.epochs_done
+        let t0 = std.perf.now_ns()
+        let train_seed = dx_mix_seed(t.config.seed, epoch)
+        let eval_seed = dx_mix_seed(t.config.seed ^ 0x517c_c1b7_2722_0a95u64, epoch)
+        g.train()
+
+        let rng = std.rand.seeded(train_seed)
+        train_loader.reset(mut rng)
+        let nb = train_loader.num_batches()
+        let max_batches = if accum > 1 { (nb / accum) * accum } else { nb }
+        if max_batches == 0 { fail Error.EmptyAxis(0) }
+        if t.plateau is .Some(p) { g.set_lr(p.current_lr())? }
+        if accum > 1 && g.accum_step_count() != 0 { g.reset_accumulation() }
+
+        let train_mean = RunningMean.new()
+        let train_batches: u64 = 0
+        loop {
+            if train_batches >= max_batches { break }
+            let .Some((bx, by)) = train_loader.next_batch()? else { break }
+            if !trn_assign_dense_batch(
+                mut g, input_node, target_node, in_shape, tgt_shape, skip_partial, move bx, move by,
+            )? {
+                continue
+            }
+            if trn_eval_step_schedule(t.step_schedule, t.global_step)? is .Some(sched_lr) {
+                g.set_lr(sched_lr)?
+            }
+            let step_lr = g.lr()?
+            let step_t0 = std.perf.now_ns()
+            let step_loss = g.train_step()?
+            let step_dur = std.perf.now_ns() - step_t0
+            train_mean.update(step_loss)?
+            train_batches += 1
+            let step_idx = t.global_step
+            if g.is_update_step() {
+                t.global_step += 1
+                trn_update_ema(mut t, g)?
+            }
+            trn_trace_step(mut t, step_idx, step_t0, step_dur, step_loss, step_lr)
+            on_step(step_idx, step_loss, step_lr)?
+        }
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
+
+        let ema_swapped = trn_maybe_apply_ema_for_eval(mut t, mut g)?
+        let eval_batches: u64 = 0
+        let eval_mean = RunningMean.new()
+        let eval_err: Option<Error> = .None
+        if move eval_loader.take() is .Some(ev) {
+            let erng = std.rand.seeded(eval_seed)
+            ev.reset(mut erng)
+            g.eval()
+            loop {
+                match try ev.next_batch() {
+                    .Ok(.Some((bx, by))) => {
+                        let assign_res = try trn_assign_dense_batch(
+                            mut g, input_node, target_node, in_shape, tgt_shape, skip_partial,
+                            move bx, move by,
+                        )
+                        match assign_res {
+                            .Ok(true) => {
+                                let fwd_res: Result<(), Error> = try {
+                                    g.forward_to(loss_node)?
+                                    eval_mean.update(g.read(loss_node)?.item()?)?
+                                }
+                                if fwd_res is .Err(e) {
+                                    eval_err = .Some(e)
+                                    break
+                                }
+                                eval_batches += 1
+                            }
+                            .Ok(false) => {}
+                            .Err(e) => {
+                                eval_err = .Some(e)
+                                break
+                            }
+                        }
+                    }
+                    .Ok(.None) => break
+                    .Err(e) => {
+                        eval_err = .Some(e)
+                        break
+                    }
+                }
+            }
+            g.train()
+            eval_loader = .Some(move ev)
+        }
+        trn_maybe_restore_ema_after_eval(mut t, mut g, ema_swapped)?
+        if eval_err is .Some(e) { fail e }
+        let eval_loss: Option<f32> = if eval_batches > 0 { .Some(eval_mean.compute()) } else { .None }
+
+        let elapsed = std.perf.now_ns() - t0
+        let summary = trn_finalize_epoch(
+            mut t, mut g, epoch, train_batches, train_mean.compute(),
+            eval_batches, eval_loss, t0, elapsed,
+        )?
+        summaries.push(summary)
+        let keep_going = on_epoch(summary, g)?
+        if summary.stopped_early || !keep_going { break }
+    }
+
+    if t.config.restore_best_on_finish {
+        if t.checkpoint_tracker is .Some(tr) && tr.save_count() > 0 {
+            tr.restore_best(mut g)?
+        }
+    }
+    summaries
+}
+
+/// Runs multi-epoch training over `PrefetchDataLoader` with default hooks.
+pub fn Trainer.fit_prefetch(
+    mut t: Trainer,
+    mut g: Graph,
+    input_node: Node,
+    target_node: Option<Node>,
+    mut train_loader: PrefetchDataLoader,
+    mut eval_loader: Option<PrefetchDataLoader>,
+) -> Vec<EpochSummary> needs { std.tasks.Tasks } fails { Error } {
+    t.fit_prefetch_with_callbacks(
+        mut g,
+        input_node,
+        target_node,
+        mut train_loader,
+        mut eval_loader,
+        { _, _, _ => {} },
+        { _, _ => true },
+    )?
+}
+
+/// Runs a backend-agnostic multi-epoch training loop over `AsyncPrefetchDataLoader`
+/// (`needs { std.tasks.Tasks }`), overlapping background batch preparation with graph execution.
+priv fn trn_run_async_train_epoch(
+    mut t: Trainer,
+    mut g: Graph,
+    input_node: Node,
+    target_node: Option<Node>,
+    in_shape: [u64],
+    tgt_shape: Option<Vec<u64>>,
+    skip_partial: bool,
+    max_batches: u64,
+    mut train_loader: AsyncPrefetchDataLoader,
+    on_step: (u64, f32, f32) -> () fails E,
+) -> (u64, f32) needs { std.tasks.Tasks } fails { Error, E } {
+    if train_loader.closed { fail Error.InvalidHyperparameter }
+    let start_cursor = train_loader.consumed_cursor
+    let start_bidx = start_cursor / train_loader.batch_size
+    let epoch_seed = dx_mix_seed(train_loader.base_seed, train_loader.epoch)
+    let batch_size = train_loader.batch_size
+    let prefetch_batches = train_loader.prefetch_batches
+    let buffer_windows = train_loader.buffer_windows
+    let drop_last = train_loader.drop_last
+
+    let final_cursor = start_cursor
+    let final_windows: u64 = 0
+    let final_peak: u64 = 0
+    defer {
+        train_loader.consumed_cursor = final_cursor
+        train_loader.last_windows_prefetched = final_windows
+        train_loader.last_peak_queued = final_peak
+    }
+
+    let train_mean = RunningMean.new()
+    let train_batches: u64 = 0
+
+    scope {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let rx: std.sync.Channel<AsyncBatchWindow> = std.sync.Channel.new(buffer_windows)
+        defer std.sync.Channel.release(move rx)
+
+        let producer = fork {
+            let cancel_worker = cancel.share()
+            defer std.tasks.CancelSource.close(move cancel_worker)
+            let tx = rx.sink()
+            defer std.sync.Sink.release(move tx)
+            apf_producer_loop(
+                train_loader.dataset,
+                train_loader.pipeline,
+                train_loader.order,
+                batch_size,
+                prefetch_batches,
+                drop_last,
+                start_cursor,
+                start_bidx,
+                epoch_seed,
+                cancel_worker,
+                tx,
+            )
+        }
+        defer {
+            cancel.cancel()
+            rx.close()
+            std.tasks.Task.join_ok(move producer)
+        }
+
+        let ready_buf: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>> = []
+        let ready_sizes: Vec<u64> = []
+        let ready_pos: u64 = 0
+        let consumed_cursor = start_cursor
+        let windows_received: u64 = 0
+        let max_channel_depth: u64 = 0
+        defer {
+            final_cursor = consumed_cursor
+            final_windows = windows_received
+            final_peak = max_channel_depth
+        }
+
+        loop {
+            if train_batches >= max_batches { break }
+            let q = rx.len()
+            if q > max_channel_depth { max_channel_depth = q }
+            while ready_pos >= ready_buf.len() {
+                ready_buf.clear()
+                ready_sizes.clear()
+                ready_pos = 0
+                let win: Option<AsyncBatchWindow> = try {
+                    .Some(rx.recv()?)
+                } catch {
+                    std.sync.ChannelClosed => .None
+                }
+                let .Some(w) = move win else { break }
+                ready_buf = move w.batches
+                ready_sizes = move w.sizes
+                ready_pos = 0
+                windows_received += 1
+            }
+            if ready_pos >= ready_buf.len() { break }
+            let idx = ready_pos
+            match ready_buf[idx] {
+                .Some(.Err(e)) => fail e
+                .None => fail Error.IncompatibleShapes
+                .Some(.Ok(_)) => {}
+            }
+            ready_pos += 1
+            consumed_cursor += ready_sizes[idx]
+            let (bx, by) = match move ready_buf[idx].take() {
+                .Some(.Ok(pair)) => pair
+                _ => fail Error.IncompatibleShapes
+            }
+            if !trn_assign_dense_batch(
+                mut g, input_node, target_node, in_shape, tgt_shape, skip_partial, move bx, move by,
+            )? {
+                continue
+            }
+            if trn_eval_step_schedule(t.step_schedule, t.global_step)? is .Some(sched_lr) {
+                g.set_lr(sched_lr)?
+            }
+            let step_lr = g.lr()?
+            let step_t0 = std.perf.now_ns()
+            let step_loss = g.train_step()?
+            let step_dur = std.perf.now_ns() - step_t0
+            train_mean.update(step_loss)?
+            train_batches += 1
+            let step_idx = t.global_step
+            if g.is_update_step() {
+                t.global_step += 1
+                trn_update_ema(mut t, g)?
+            }
+            trn_trace_step(mut t, step_idx, step_t0, step_dur, step_loss, step_lr)
+            on_step(step_idx, step_loss, step_lr)?
+        }
+    }
+    (train_batches, train_mean.compute())
+}
+
+priv fn trn_run_async_eval_epoch(
+    mut g: Graph,
+    loss_node: Node,
+    input_node: Node,
+    target_node: Option<Node>,
+    in_shape: [u64],
+    tgt_shape: Option<Vec<u64>>,
+    skip_partial: bool,
+    mut eval_loader: AsyncPrefetchDataLoader,
+) -> (u64, Option<f32>) needs { std.tasks.Tasks } fails { Error } {
+    g.eval()
+    defer g.train()
+    let eval_batches: u64 = 0
+    let eval_mean = RunningMean.new()
+    eval_loader.with_session { mut stream =>
+        loop {
+            let .Some((bx, by)) = stream.next_batch()? else { break }
+            if trn_assign_dense_batch(
+                mut g, input_node, target_node, in_shape, tgt_shape, skip_partial, move bx, move by,
+            )? {
+                g.forward_to(loss_node)?
+                eval_mean.update(g.read(loss_node)?.item()?)?
+                eval_batches += 1
+            }
+        }
+    }?
+    (eval_batches, if eval_batches > 0 { .Some(eval_mean.compute()) } else { .None })
+}
+
+pub fn Trainer.fit_async_prefetch_with_callbacks(
+    mut t: Trainer,
+    mut g: Graph,
+    input_node: Node,
+    target_node: Option<Node>,
+    mut train_loader: AsyncPrefetchDataLoader,
+    mut eval_loader: Option<AsyncPrefetchDataLoader>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (EpochSummary, Graph) -> bool fails E,
+) -> Vec<EpochSummary> needs { std.tasks.Tasks } fails { Error, E } {
+    let loss_node = trn_validate_nodes(g, input_node, target_node)?
+    let in_shape = g.shape(input_node)?.to_vec()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(g.shape(tn)?.to_vec())
+    } else {
+        .None
+    }
+    let skip_partial = t.config.skip_partial_batches
+    let accum = g.accum_steps()
+    let summaries: Vec<EpochSummary> = Vec.with_capacity(t.config.epochs)
+
+    for _ in 0..t.config.epochs {
+        let epoch = t.epochs_done
+        let t0 = std.perf.now_ns()
+        let train_seed = dx_mix_seed(t.config.seed, epoch)
+        let eval_seed = dx_mix_seed(t.config.seed ^ 0x517c_c1b7_2722_0a95u64, epoch)
+        g.train()
+
+        let rng = std.rand.seeded(train_seed)
+        train_loader.reset(mut rng)
+        let nb = train_loader.num_batches()
+        let max_batches = if accum > 1 { (nb / accum) * accum } else { nb }
+        if max_batches == 0 { fail Error.EmptyAxis(0) }
+        if t.plateau is .Some(p) { g.set_lr(p.current_lr())? }
+        if accum > 1 && g.accum_step_count() != 0 { g.reset_accumulation() }
+
+        let (train_batches, train_loss) = trn_run_async_train_epoch(
+            mut t, mut g, input_node, target_node, in_shape, tgt_shape, skip_partial,
+            max_batches, mut train_loader, on_step,
+        )?
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
+
+        let ema_swapped = trn_maybe_apply_ema_for_eval(mut t, mut g)?
+        let eval_res: Result<(u64, Option<f32>), Error> = if move eval_loader.take() is .Some(ev) {
+            let erng = std.rand.seeded(eval_seed)
+            ev.reset(mut erng)
+            let res = try trn_run_async_eval_epoch(
+                mut g, loss_node, input_node, target_node, in_shape, tgt_shape, skip_partial, mut ev,
+            )
+            eval_loader = .Some(move ev)
+            res
+        } else {
+            .Ok((0u64, .None))
+        }
+        trn_maybe_restore_ema_after_eval(mut t, mut g, ema_swapped)?
+        let (eval_batches, eval_loss) = match eval_res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+
+        let elapsed = std.perf.now_ns() - t0
+        let summary = trn_finalize_epoch(
+            mut t, mut g, epoch, train_batches, train_loss,
+            eval_batches, eval_loss, t0, elapsed,
+        )?
+        summaries.push(summary)
+        let keep_going = on_epoch(summary, g)?
+        if summary.stopped_early || !keep_going { break }
+    }
+
+    if t.config.restore_best_on_finish {
+        if t.checkpoint_tracker is .Some(tr) && tr.save_count() > 0 {
+            tr.restore_best(mut g)?
+        }
+    }
+    summaries
+}
+
+/// Runs multi-epoch training over `AsyncPrefetchDataLoader` with default hooks.
+pub fn Trainer.fit_async_prefetch(
+    mut t: Trainer,
+    mut g: Graph,
+    input_node: Node,
+    target_node: Option<Node>,
+    mut train_loader: AsyncPrefetchDataLoader,
+    mut eval_loader: Option<AsyncPrefetchDataLoader>,
+) -> Vec<EpochSummary> needs { std.tasks.Tasks } fails { Error } {
+    t.fit_async_prefetch_with_callbacks(
         mut g,
         input_node,
         target_node,

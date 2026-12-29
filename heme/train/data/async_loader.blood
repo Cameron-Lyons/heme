@@ -1,0 +1,503 @@
+/// True asynchronous double-buffered producer-consumer `AsyncPrefetchDataLoader` using `std.tasks.Tasks` (`caps: []`).
+/// Runs a background producer task inside a structured `scope` connected by a bounded
+/// double-buffer `std.sync.Channel` so the next window of gathered and transformed batches is
+/// prepared concurrently while the consumer executes training/evaluation on the current window.
+/// Preserves deterministic seeded reproducibility matching `PrefetchDataLoader`, supports
+/// mid-epoch cursor save/restore, and guarantees leak-free shutdown on completion or early exit.
+namespace heme
+
+/// Configuration for `AsyncPrefetchDataLoader.new`.
+@derive(Copy, Eq, Show)
+pub struct AsyncPrefetchDataLoader.Options {
+    pub shuffle: bool = false
+    pub drop_last: bool = false
+    /// Number of batches prepared per prefetched window (`>= 1`).
+    pub prefetch_batches: u64 = 4
+    /// Bounded channel depth in windows (`>= 1`, default `2` for double-buffering).
+    pub buffer_windows: u64 = 2
+    /// Deterministic base seed for stochastic transforms.
+    pub seed: u64 = 0
+}
+
+priv struct AsyncBatchWindow {
+    priv batches: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>>
+    priv sizes: Vec<u64>
+}
+
+/// Active pull-based consumer handle yielded inside `AsyncPrefetchDataLoader.with_session`.
+/// Reads batches from the front buffer while the background producer fills the bounded
+/// double-buffer channel concurrently.
+pub struct AsyncPrefetchStream {
+    priv rx: view std.sync.Channel<AsyncBatchWindow>
+    priv order: Vec<u64>
+    priv epoch: u64
+    priv consumed_cursor: u64
+    priv ready_buf: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>>
+    priv ready_sizes: Vec<u64>
+    priv ready_pos: u64
+    priv windows_received: u64
+    priv max_channel_depth: u64
+}
+
+/// Number of already-prepared windows currently queued in the background channel.
+pub fn AsyncPrefetchStream.queued_windows(s: AsyncPrefetchStream) -> u64 {
+    s.rx.len()
+}
+
+/// Peak number of ready windows observed queued in the background channel during this session.
+pub fn AsyncPrefetchStream.peak_queued_windows(s: AsyncPrefetchStream) -> u64 {
+    s.max_channel_depth
+}
+
+/// Number of windows transferred from the background producer to the consumer so far.
+pub fn AsyncPrefetchStream.windows_received(s: AsyncPrefetchStream) -> u64 {
+    s.windows_received
+}
+
+/// Exact consumer cursor (order, consumed sample count, epoch) at the current point in the stream.
+pub fn AsyncPrefetchStream.save_cursor(s: AsyncPrefetchStream) -> LoaderCursor {
+    LoaderCursor {
+        order: s.order.clone(),
+        cursor: s.consumed_cursor,
+        epoch: s.epoch,
+    }
+}
+
+/// Pulls the next transformed mini-batch from the front buffer, seamlessly swapping in
+/// the next asynchronously prefetched window from the background channel when empty.
+/// Per-batch transform errors are deferred until that batch is consumed.
+pub fn AsyncPrefetchStream.next_batch(
+    mut s: AsyncPrefetchStream,
+) -> Option<(Tensor, Option<Tensor>)> fails { Error } {
+    let q = s.rx.len()
+    if q > s.max_channel_depth { s.max_channel_depth = q }
+    while s.ready_pos >= s.ready_buf.len() {
+        s.ready_buf.clear()
+        s.ready_sizes.clear()
+        s.ready_pos = 0
+        let win: Option<AsyncBatchWindow> = try {
+            .Some(s.rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed => .None
+        }
+        let .Some(w) = move win else { return .None }
+        s.ready_buf = move w.batches
+        s.ready_sizes = move w.sizes
+        s.ready_pos = 0
+        s.windows_received += 1
+        let q2 = s.rx.len()
+        if q2 > s.max_channel_depth { s.max_channel_depth = q2 }
+    }
+    let idx = s.ready_pos
+    match s.ready_buf[idx] {
+        .Some(.Err(e)) => fail e
+        .None => fail .IncompatibleShapes
+        .Some(.Ok(_)) => {}
+    }
+    s.ready_pos += 1
+    s.consumed_cursor += s.ready_sizes[idx]
+    match move s.ready_buf[idx].take() {
+        .Some(.Ok(pair)) => .Some(move pair)
+        _ => fail .IncompatibleShapes
+    }
+}
+
+/// Double-buffered asynchronous producer-consumer data loader (`caps: []`, `needs { std.tasks.Tasks }`).
+/// Spawns a zero-copy background producer task inside `with_session` / `for_each_batch` /
+/// `epoch_batches` that prepares the next window of transformed batches concurrently while
+/// the consumer trains on the current window, with deterministic seeded reproducibility,
+/// mid-epoch cursor save/restore, and guaranteed leak-free shutdown.
+pub struct AsyncPrefetchDataLoader {
+    priv dataset: TensorDataset
+    priv pipeline: TransformPipeline
+    priv batch_size: u64
+    priv prefetch_batches: u64
+    priv buffer_windows: u64
+    priv shuffle: bool
+    priv drop_last: bool
+    priv base_seed: u64
+    priv epoch: u64
+    priv order: Vec<u64>
+    priv consumed_cursor: u64
+    priv last_windows_prefetched: u64
+    priv last_peak_queued: u64
+    priv closed: bool
+}
+
+/// Creates a new double-buffered `AsyncPrefetchDataLoader`.
+/// Fails `.InvalidHyperparameter` if `batch_size == 0`, `prefetch_batches == 0`, or `buffer_windows == 0`.
+pub fn AsyncPrefetchDataLoader.new(
+    move dataset: TensorDataset,
+    batch_size: u64,
+    move transforms: Vec<DataTransform>,
+    options: AsyncPrefetchDataLoader.Options,
+) -> AsyncPrefetchDataLoader fails { Error } {
+    if batch_size == 0 || options.prefetch_batches == 0 || options.buffer_windows == 0 {
+        fail .InvalidHyperparameter
+    }
+    let n = dataset.len()
+    let order = Vec.from_fn(n) { i => i }
+    AsyncPrefetchDataLoader {
+        dataset,
+        pipeline: TransformPipeline.from_vec(move transforms),
+        batch_size,
+        prefetch_batches: options.prefetch_batches,
+        buffer_windows: options.buffer_windows,
+        shuffle: options.shuffle,
+        drop_last: options.drop_last,
+        base_seed: options.seed,
+        epoch: 0,
+        order,
+        consumed_cursor: 0,
+        last_windows_prefetched: 0,
+        last_peak_queued: 0,
+        closed: false,
+    }
+}
+
+pub fn AsyncPrefetchDataLoader.num_batches(loader: AsyncPrefetchDataLoader) -> u64 {
+    dx_num_batches(loader.order.len(), loader.batch_size, loader.drop_last)
+}
+
+pub fn AsyncPrefetchDataLoader.dataset_len(loader: AsyncPrefetchDataLoader) -> u64 {
+    loader.dataset.len()
+}
+
+pub fn AsyncPrefetchDataLoader.windows_prefetched(loader: AsyncPrefetchDataLoader) -> u64 {
+    loader.last_windows_prefetched
+}
+
+pub fn AsyncPrefetchDataLoader.peak_queued_windows(loader: AsyncPrefetchDataLoader) -> u64 {
+    loader.last_peak_queued
+}
+
+pub fn AsyncPrefetchDataLoader.is_shutdown(loader: AsyncPrefetchDataLoader) -> bool {
+    loader.closed
+}
+
+/// Marks the loader cleanly shut down (idempotent; no new sessions may start after shutdown).
+pub fn AsyncPrefetchDataLoader.shutdown(mut loader: AsyncPrefetchDataLoader) {
+    loader.closed = true
+}
+
+/// Resets iteration to the start of a new epoch (shuffling when enabled) and re-opens the loader.
+pub fn AsyncPrefetchDataLoader.reset(mut loader: AsyncPrefetchDataLoader, mut rng: std.rand.Rng) {
+    let order = Vec.from_fn(loader.dataset.len()) { i => i }
+    if loader.shuffle { rng.shuffle(mut order) }
+    loader.epoch += 1
+    loader.order = move order
+    loader.consumed_cursor = 0
+    loader.closed = false
+}
+
+/// Resets iteration with an explicit sample ordering and re-opens the loader.
+pub fn AsyncPrefetchDataLoader.reset_with_order(
+    mut loader: AsyncPrefetchDataLoader,
+    order: [u64],
+) fails { Error } {
+    dx_validate_order(order, loader.dataset.len())?
+    loader.epoch += 1
+    loader.order = order.to_vec()
+    loader.consumed_cursor = 0
+    loader.closed = false
+}
+
+/// Captures the current epoch ordering, consumer offset, and epoch counter for exact resumption.
+pub fn AsyncPrefetchDataLoader.save_cursor(loader: AsyncPrefetchDataLoader) -> LoaderCursor {
+    LoaderCursor {
+        order: loader.order.clone(),
+        cursor: loader.consumed_cursor,
+        epoch: loader.epoch,
+    }
+}
+
+/// Validates and restores a previously saved `LoaderCursor` for exact mid-epoch resumption.
+pub fn AsyncPrefetchDataLoader.restore_cursor(
+    mut loader: AsyncPrefetchDataLoader,
+    state: LoaderCursor,
+) fails { Error } {
+    dx_validate_cursor(state, loader.dataset.len())?
+    loader.order = state.order.clone()
+    loader.epoch = state.epoch
+    loader.consumed_cursor = state.cursor
+    loader.closed = false
+}
+
+priv fn apf_prepare_window_parallel(
+    dataset: TensorDataset,
+    pipeline: TransformPipeline,
+    order: [u64],
+    spans: [DxBatchSpan],
+    epoch_seed: u64,
+) -> AsyncBatchWindow needs { std.tasks.Tasks } {
+    let count = spans.len()
+    let has_transforms = pipeline.len() > 0
+    let prepared: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>> =
+        Vec.from_fn(count) { _ => .None }
+    std.tasks.par_for_chunks_mut(mut prepared.view_of_mut(), 1) { i, mut slot =>
+        let sp = spans[i]
+        let indices = order[sp.start..sp.end]
+        let raw_x = loader_gather_batch(dataset.features, indices)
+        let y: Option<Tensor> = if dataset.targets is .Some(t) {
+            .Some(loader_gather_batch(t, indices))
+        } else {
+            .None
+        }
+        let res: Result<(Tensor, Option<Tensor>), Error> = if has_transforms {
+            let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
+            match try pipeline.apply(raw_x, mut rng) {
+                .Ok(tx) => .Ok((move tx, move y))
+                .Err(e) => .Err(e)
+            }
+        } else {
+            .Ok((move raw_x, move y))
+        }
+        slot[0] = .Some(move res)
+    }
+    let sizes: Vec<u64> = Vec.with_capacity(count)
+    for sp in spans { sizes.push(sp.end - sp.start) }
+    AsyncBatchWindow { batches: prepared, sizes }
+}
+
+priv fn apf_producer_loop(
+    dataset: TensorDataset,
+    pipeline: TransformPipeline,
+    order: [u64],
+    batch_size: u64,
+    prefetch_batches: u64,
+    drop_last: bool,
+    start_cursor: u64,
+    start_batch_idx: u64,
+    epoch_seed: u64,
+    cancel: std.tasks.CancelSource,
+    tx: std.sync.Sink<AsyncBatchWindow>,
+) needs { std.tasks.Tasks } {
+    let n = order.len()
+    let cur = start_cursor
+    let bidx = start_batch_idx
+
+    while cur < n && !cancel.is_cancelled() {
+        let spans: Vec<DxBatchSpan> = Vec.with_capacity(prefetch_batches)
+        while spans.len() < prefetch_batches && cur < n {
+            let rem = n - cur
+            if drop_last && rem < batch_size {
+                cur = n
+                break
+            }
+            let take = std.num.min(batch_size, rem)
+            spans.push(DxBatchSpan { start: cur, end: cur + take, batch_idx: bidx })
+            cur += take
+            bidx += 1
+        }
+        if spans.is_empty() || cancel.is_cancelled() { break }
+        let window = apf_prepare_window_parallel(dataset, pipeline, order, spans, epoch_seed)
+        if cancel.is_cancelled() { break }
+        if tx.send(move window) is .Err(_) { break }
+    }
+}
+
+/// Opens a structured asynchronous double-buffered prefetch session backed by a zero-copy
+/// concurrent background producer task on `std.tasks.Tasks` and a bounded channel of
+/// `buffer_windows` prepared batch windows. On normal completion, early exit, or error,
+/// the background producer is cancelled and joined cleanly and the exact consumer cursor
+/// is saved back onto `loader`.
+@inline
+pub fn AsyncPrefetchDataLoader.with_session(
+    mut loader: AsyncPrefetchDataLoader,
+    body: (mut AsyncPrefetchStream) -> () fails E,
+) needs { std.tasks.Tasks } fails { Error, E } {
+    if loader.closed { fail Error.InvalidHyperparameter }
+
+    let start_cursor = loader.consumed_cursor
+    let start_bidx = start_cursor / loader.batch_size
+    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
+    let batch_size = loader.batch_size
+    let prefetch_batches = loader.prefetch_batches
+    let buffer_windows = loader.buffer_windows
+    let drop_last = loader.drop_last
+
+    let final_cursor = start_cursor
+    let final_windows: u64 = 0
+    let final_peak: u64 = 0
+    defer {
+        loader.consumed_cursor = final_cursor
+        loader.last_windows_prefetched = final_windows
+        loader.last_peak_queued = final_peak
+    }
+
+    scope {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let rx: std.sync.Channel<AsyncBatchWindow> = std.sync.Channel.new(buffer_windows)
+        defer std.sync.Channel.release(move rx)
+
+        let producer = fork {
+            let cancel_worker = cancel.share()
+            defer std.tasks.CancelSource.close(move cancel_worker)
+            let tx = rx.sink()
+            defer std.sync.Sink.release(move tx)
+            apf_producer_loop(
+                loader.dataset,
+                loader.pipeline,
+                loader.order,
+                batch_size,
+                prefetch_batches,
+                drop_last,
+                start_cursor,
+                start_bidx,
+                epoch_seed,
+                cancel_worker,
+                tx,
+            )
+        }
+        defer {
+            cancel.cancel()
+            rx.close()
+            std.tasks.Task.join_ok(move producer)
+        }
+
+        let stream = AsyncPrefetchStream {
+            rx,
+            order: loader.order.clone(),
+            epoch: loader.epoch,
+            consumed_cursor: start_cursor,
+            ready_buf: [],
+            ready_sizes: [],
+            ready_pos: 0,
+            windows_received: 0,
+            max_channel_depth: 0,
+        }
+        defer {
+            final_cursor = stream.consumed_cursor
+            final_windows = stream.windows_received
+            final_peak = stream.max_channel_depth
+        }
+        body(mut stream)?
+    }
+}
+
+/// Streams transformed mini-batches asynchronously from the current cursor into `on_batch`,
+/// stopping cleanly if `on_batch` returns `false`. Returns the number of batches consumed.
+@inline
+pub fn AsyncPrefetchDataLoader.for_each_batch(
+    mut loader: AsyncPrefetchDataLoader,
+    on_batch: (Tensor, Option<Tensor>) -> bool fails E,
+) -> u64 needs { std.tasks.Tasks } fails { Error, E } {
+    if loader.closed { fail Error.InvalidHyperparameter }
+
+    let start_cursor = loader.consumed_cursor
+    let start_bidx = start_cursor / loader.batch_size
+    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
+    let batch_size = loader.batch_size
+    let prefetch_batches = loader.prefetch_batches
+    let buffer_windows = loader.buffer_windows
+    let drop_last = loader.drop_last
+
+    let final_cursor = start_cursor
+    let final_windows: u64 = 0
+    let final_peak: u64 = 0
+    defer {
+        loader.consumed_cursor = final_cursor
+        loader.last_windows_prefetched = final_windows
+        loader.last_peak_queued = final_peak
+    }
+
+    scope {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let rx: std.sync.Channel<AsyncBatchWindow> = std.sync.Channel.new(buffer_windows)
+        defer std.sync.Channel.release(move rx)
+
+        let producer = fork {
+            let cancel_worker = cancel.share()
+            defer std.tasks.CancelSource.close(move cancel_worker)
+            let tx = rx.sink()
+            defer std.sync.Sink.release(move tx)
+            apf_producer_loop(
+                loader.dataset,
+                loader.pipeline,
+                loader.order,
+                batch_size,
+                prefetch_batches,
+                drop_last,
+                start_cursor,
+                start_bidx,
+                epoch_seed,
+                cancel_worker,
+                tx,
+            )
+        }
+        defer {
+            cancel.cancel()
+            rx.close()
+            std.tasks.Task.join_ok(move producer)
+        }
+
+        let ready_buf: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>> = []
+        let ready_sizes: Vec<u64> = []
+        let ready_pos: u64 = 0
+        let consumed_cursor = start_cursor
+        let windows_received: u64 = 0
+        let max_channel_depth: u64 = 0
+        defer {
+            final_cursor = consumed_cursor
+            final_windows = windows_received
+            final_peak = max_channel_depth
+        }
+        let consumed: u64 = 0
+        loop {
+            let q = rx.len()
+            if q > max_channel_depth { max_channel_depth = q }
+            while ready_pos >= ready_buf.len() {
+                ready_buf.clear()
+                ready_sizes.clear()
+                ready_pos = 0
+                let win: Option<AsyncBatchWindow> = try {
+                    .Some(rx.recv()?)
+                } catch {
+                    std.sync.ChannelClosed => .None
+                }
+                let .Some(w) = move win else { break }
+                ready_buf = move w.batches
+                ready_sizes = move w.sizes
+                ready_pos = 0
+                windows_received += 1
+                let q2 = rx.len()
+                if q2 > max_channel_depth { max_channel_depth = q2 }
+            }
+            if ready_pos >= ready_buf.len() { break }
+            let idx = ready_pos
+            match ready_buf[idx] {
+                .Some(.Err(e)) => fail e
+                .None => fail Error.IncompatibleShapes
+                .Some(.Ok(_)) => {}
+            }
+            ready_pos += 1
+            consumed_cursor += ready_sizes[idx]
+            let (bx, by) = match move ready_buf[idx].take() {
+                .Some(.Ok(pair)) => pair
+                _ => fail Error.IncompatibleShapes
+            }
+            consumed += 1
+            if !on_batch(bx, by)? { break }
+        }
+        consumed
+    }
+}
+
+/// Resets the loader with `rng` and materializes all asynchronously prefetched mini-batches
+/// for one epoch.
+pub fn AsyncPrefetchDataLoader.epoch_batches(
+    mut loader: AsyncPrefetchDataLoader,
+    mut rng: std.rand.Rng,
+) -> Vec<(Tensor, Option<Tensor>)> needs { std.tasks.Tasks } fails { Error } {
+    loader.reset(mut rng)
+    let out: Vec<(Tensor, Option<Tensor>)> = Vec.with_capacity(loader.num_batches())
+    loader.with_session { mut stream =>
+        loop {
+            let .Some(batch) = stream.next_batch()? else { break }
+            out.push(move batch)
+        }
+    }?
+    out
+}

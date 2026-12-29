@@ -1,0 +1,635 @@
+/// Pure-Blood TensorBoard `tfevents` (TFRecord + Event/Summary protobuf) writer and Chrome Trace / Perfetto JSON exporter.
+namespace heme
+
+// =========================================================================
+// 1. TFRecord Framing (u64 LE length + masked CRC32C + payload + masked CRC32C)
+// =========================================================================
+
+priv const TF_CRC_MASK_DELTA: u32 = 0xa282_ead8u32
+
+/// Computes TensorFlow's masked CRC32C checksum:
+/// `(((crc >> 15) | (crc << 17)) + 0xA282EAD8)` mod `2^32`.
+@overflow(wrap)
+pub fn masked_crc32c(data: [u8]) -> u32 {
+    let crc = std.hash.crc32c(data)
+    ((crc >> 15) | (crc << 17)) + TF_CRC_MASK_DELTA
+}
+
+/// Appends one TFRecord-framed payload (`u64_le len + u32_le masked_crc32c(len) + payload + u32_le masked_crc32c(payload)`).
+pub fn push_tfrecord(mut out: Vec<u8>, payload: [u8]) {
+    let len_bytes: Vec<u8> = Vec.with_capacity(8)
+    len_bytes.push_u64_le(payload.len())
+    let len_crc = masked_crc32c(len_bytes)
+    let data_crc = masked_crc32c(payload)
+    out.push_bytes(len_bytes)
+    out.push_u32_le(len_crc)
+    out.push_bytes(payload)
+    out.push_u32_le(data_crc)
+}
+
+/// Encodes a single payload as a TFRecord-framed byte vector.
+pub fn encode_tfrecord(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16 + payload.len())
+    push_tfrecord(mut out, payload)
+    out
+}
+
+/// Decodes and CRC32C-verifies a sequence of concatenated TFRecord entries.
+pub fn decode_tfrecords(bytes: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let records: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    let total = bytes.len()
+    while pos < total {
+        if total - pos < 12 { fail .BadFormat }
+        let len_slice = bytes[pos..pos + 8]
+        let len = std.bytes.load_u64_le(len_slice, 0)
+        let got_len_crc = std.bytes.load_u32_le(bytes, pos + 8)
+        if masked_crc32c(len_slice) != got_len_crc { fail .BadFormat }
+        pos += 12
+        if len > total - pos || (total - pos) - len < 4 { fail .BadFormat }
+        let payload = bytes[pos..pos + len]
+        pos += len
+        let got_data_crc = std.bytes.load_u32_le(bytes, pos)
+        if masked_crc32c(payload) != got_data_crc { fail .BadFormat }
+        pos += 4
+        records.push(payload.to_vec())
+    }
+    records
+}
+
+// =========================================================================
+// 2. TensorBoard `tfevents` Writer (Event / Summary / HistogramProto / Text)
+// =========================================================================
+
+priv fn tb_pb_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn tb_pb_tag(mut out: Vec<u8>, field: u64, wire: u64) {
+    tb_pb_varint(mut out, (field << 3) | wire)
+}
+
+priv fn tb_pb_i64(mut out: Vec<u8>, field: u64, val: i64) {
+    tb_pb_tag(mut out, field, 0)
+    tb_pb_varint(mut out, val.cast_unsigned())
+}
+
+priv fn tb_pb_f64(mut out: Vec<u8>, field: u64, val: f64) {
+    tb_pb_tag(mut out, field, 1)
+    out.push_u64_le(val.to_bits())
+}
+
+priv fn tb_pb_f32(mut out: Vec<u8>, field: u64, val: f32) {
+    tb_pb_tag(mut out, field, 5)
+    out.push_u32_le(val.to_bits())
+}
+
+priv fn tb_pb_bytes(mut out: Vec<u8>, field: u64, data: [u8]) {
+    tb_pb_tag(mut out, field, 2)
+    tb_pb_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn tb_pb_str(mut out: Vec<u8>, field: u64, text: str) {
+    tb_pb_bytes(mut out, field, std.bytes.of_str(text))
+}
+
+priv fn tb_pb_packed_f64(mut out: Vec<u8>, field: u64, vals: [f64]) {
+    let buf: Vec<u8> = Vec.with_capacity(vals.len() * 8)
+    for v in vals { buf.push_u64_le(v.to_bits()) }
+    tb_pb_bytes(mut out, field, buf)
+}
+
+priv fn tb_encode_event_header(wall_time: f64) -> Vec<u8> {
+    let ev: Vec<u8> = []
+    tb_pb_f64(mut ev, 1, wall_time)
+    tb_pb_str(mut ev, 3, "brain.Event:2")
+    ev
+}
+
+priv fn tb_encode_event_summary(wall_time: f64, step: u64, summary_bytes: [u8]) -> Vec<u8> {
+    let ev: Vec<u8> = []
+    tb_pb_f64(mut ev, 1, wall_time)
+    tb_pb_i64(mut ev, 2, step.cast_signed())
+    tb_pb_bytes(mut ev, 5, summary_bytes)
+    ev
+}
+
+priv fn tb_encode_scalar_value(tag: str, value: f32) -> Vec<u8> {
+    let sv: Vec<u8> = []
+    tb_pb_str(mut sv, 1, tag)
+    tb_pb_f32(mut sv, 2, value)
+    sv
+}
+
+priv fn tb_encode_histogram_value(
+    tag: str,
+    values: [f32],
+    num_bins: u64,
+) -> Vec<u8> fails { Error } {
+    if num_bins == 0 { fail .InvalidHyperparameter }
+    let finite: Vec<f64> = []
+    let min_v: f64 = 0.0
+    let max_v: f64 = 0.0
+    let sum_v: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    for v in values {
+        if !v.is_finite() { continue }
+        let vf = v.to_f64()
+        if finite.is_empty() {
+            min_v = vf
+            max_v = vf
+        } else {
+            if vf < min_v { min_v = vf }
+            if vf > max_v { max_v = vf }
+        }
+        sum_v += vf
+        sum_sq += vf * vf
+        finite.push(vf)
+    }
+    if finite.is_empty() { fail .EmptyAxis(0) }
+
+    let bins = num_bins
+    let limits: Vec<f64> = Vec.with_capacity(bins)
+    let counts = Vec.filled(bins, 0.0f64)
+    let span = max_v - min_v
+    if span == 0.0 {
+        for i in 0..bins {
+            limits.push(min_v + (i + 1).to_f64() * 1.0e-6)
+        }
+        counts[0] = finite.len().to_f64()
+    } else {
+        let step_w = span / bins.to_f64()
+        for i in 0..bins {
+            let edge = if i + 1 == bins { max_v } else { min_v + (i + 1).to_f64() * step_w }
+            limits.push(edge)
+        }
+        for vf in finite {
+            let raw_idx = ((vf - min_v) / step_w).floor()
+            let idx = if raw_idx <= 0.0 {
+                0u64
+            } else if raw_idx >= (bins - 1).to_f64() {
+                bins - 1
+            } else {
+                raw_idx.to_u64()
+            }
+            counts[idx] += 1.0
+        }
+    }
+
+    let histo: Vec<u8> = []
+    tb_pb_f64(mut histo, 1, min_v)
+    tb_pb_f64(mut histo, 2, max_v)
+    tb_pb_f64(mut histo, 3, finite.len().to_f64())
+    tb_pb_f64(mut histo, 4, sum_v)
+    tb_pb_f64(mut histo, 5, sum_sq)
+    tb_pb_packed_f64(mut histo, 6, limits)
+    tb_pb_packed_f64(mut histo, 7, counts)
+
+    let sv: Vec<u8> = []
+    tb_pb_str(mut sv, 1, tag)
+    tb_pb_bytes(mut sv, 5, histo)
+    sv
+}
+
+priv fn tb_encode_text_value(tag: str, text: str) -> Vec<u8> {
+    // SummaryMetadata { plugin_data: PluginData { plugin_name: "text" }, data_class: TENSOR (2) }
+    let plugin: Vec<u8> = []
+    tb_pb_str(mut plugin, 1, "text")
+    let metadata: Vec<u8> = []
+    tb_pb_bytes(mut metadata, 1, plugin)
+    tb_pb_i64(mut metadata, 3, 2i64)
+
+    // TensorProto { dtype: DT_STRING (7), tensor_shape: TensorShapeProto {}, string_val: [text] }
+    let tensor: Vec<u8> = []
+    tb_pb_i64(mut tensor, 1, 7i64)
+    tb_pb_bytes(mut tensor, 2, [])
+    tb_pb_str(mut tensor, 8, text)
+
+    let sv: Vec<u8> = []
+    tb_pb_str(mut sv, 1, tag)
+    tb_pb_bytes(mut sv, 8, tensor)
+    tb_pb_bytes(mut sv, 9, metadata)
+    sv
+}
+
+/// Pure-Blood TensorBoard `tfevents` binary writer (`caps: []`).
+/// Emits valid TFRecord-framed TensorFlow `Event` / `Summary` protobuf payloads
+/// supporting scalar metrics, histograms, and text logs.
+pub struct TensorBoardWriter {
+    priv buf: Vec<u8>
+    priv events: u64
+    priv base_wall_time: f64
+    priv base_ns: u64
+    priv deterministic_clock: bool
+}
+
+/// Creates a new `TensorBoardWriter` initialized with the `brain.Event:2` file header event.
+pub fn TensorBoardWriter.new() -> TensorBoardWriter {
+    let base_ns = std.perf.now_ns()
+    let wall = base_ns.to_f64() * 1.0e-9
+    let buf: Vec<u8> = []
+    push_tfrecord(mut buf, tb_encode_event_header(wall))
+    TensorBoardWriter {
+        buf,
+        events: 1,
+        base_wall_time: wall,
+        base_ns,
+        deterministic_clock: false,
+    }
+}
+
+/// Creates a `TensorBoardWriter` using a fixed starting `wall_time` (seconds since epoch)
+/// for deterministic byte output in reproducible logs and tests.
+pub fn TensorBoardWriter.with_wall_time(wall_time: f64) -> TensorBoardWriter fails { Error } {
+    if !wall_time.is_finite() || wall_time < 0.0 { fail .InvalidHyperparameter }
+    let buf: Vec<u8> = []
+    push_tfrecord(mut buf, tb_encode_event_header(wall_time))
+    TensorBoardWriter {
+        buf,
+        events: 1,
+        base_wall_time: wall_time,
+        base_ns: 0,
+        deterministic_clock: true,
+    }
+}
+
+priv fn tb_current_wall_time(w: TensorBoardWriter) -> f64 {
+    if w.deterministic_clock {
+        w.base_wall_time + w.events.to_f64()
+    } else {
+        let dt = std.perf.now_ns() - w.base_ns
+        w.base_wall_time + dt.to_f64() * 1.0e-9
+    }
+}
+
+priv fn tb_push_summary_event(mut w: TensorBoardWriter, wall_time: f64, step: u64, summary_bytes: [u8]) {
+    let ev = tb_encode_event_summary(wall_time, step, summary_bytes)
+    push_tfrecord(mut w.buf, ev)
+    w.events += 1
+}
+
+/// Records one scalar metric at `step` with an explicit `wall_time`.
+pub fn TensorBoardWriter.add_scalar_at(
+    mut w: TensorBoardWriter,
+    tag: str,
+    value: f32,
+    step: u64,
+    wall_time: f64,
+) fails { Error } {
+    if tag.is_empty() || !wall_time.is_finite() { fail .InvalidHyperparameter }
+    if !value.is_finite() { fail .NonFinite }
+    let summary: Vec<u8> = []
+    tb_pb_bytes(mut summary, 1, tb_encode_scalar_value(tag, value))
+    tb_push_summary_event(mut w, wall_time, step, summary)
+}
+
+/// Records one scalar metric at `step`.
+pub fn TensorBoardWriter.add_scalar(
+    mut w: TensorBoardWriter,
+    tag: str,
+    value: f32,
+    step: u64,
+) fails { Error } {
+    let wt = tb_current_wall_time(w)
+    w.add_scalar_at(tag, value, step, wt)?
+}
+
+/// Records a batch of named scalar metrics in a single `Event`/`Summary` record at `step`.
+pub fn TensorBoardWriter.add_scalars(
+    mut w: TensorBoardWriter,
+    prefix: str,
+    metrics: [(str, f32)],
+    step: u64,
+) fails { Error } {
+    let summary: Vec<u8> = []
+    let added: u64 = 0
+    for entry in metrics {
+        if !entry.1.is_finite() { continue }
+        let tag = if prefix.is_empty() { entry.0.clone() } else { "${prefix}/${entry.0}" }
+        if tag.is_empty() { fail .InvalidHyperparameter }
+        tb_pb_bytes(mut summary, 1, tb_encode_scalar_value(tag, entry.1))
+        added += 1
+    }
+    if added == 0 { return }
+    let wt = tb_current_wall_time(w)
+    tb_push_summary_event(mut w, wt, step, summary)
+}
+
+/// Records a histogram summary over all finite elements in `values` at `step` with `num_bins` bins.
+pub fn TensorBoardWriter.add_histogram(
+    mut w: TensorBoardWriter,
+    tag: str,
+    values: [f32],
+    step: u64,
+    num_bins: u64,
+) fails { Error } {
+    if tag.is_empty() { fail .InvalidHyperparameter }
+    let hv = tb_encode_histogram_value(tag, values, num_bins)?
+    let summary: Vec<u8> = []
+    tb_pb_bytes(mut summary, 1, hv)
+    let wt = tb_current_wall_time(w)
+    tb_push_summary_event(mut w, wt, step, summary)
+}
+
+/// Records a text log entry compatible with TensorBoard's Text plugin at `step`.
+pub fn TensorBoardWriter.add_text(
+    mut w: TensorBoardWriter,
+    tag: str,
+    text: str,
+    step: u64,
+) fails { Error } {
+    if tag.is_empty() { fail .InvalidHyperparameter }
+    let tv = tb_encode_text_value(tag, text)
+    let summary: Vec<u8> = []
+    tb_pb_bytes(mut summary, 1, tv)
+    let wt = tb_current_wall_time(w)
+    tb_push_summary_event(mut w, wt, step, summary)
+}
+
+/// Logs every finite scalar metric from `rec` under `<phase>/<metric_name>` at `rec.step`.
+pub fn TensorBoardWriter.log_record(mut w: TensorBoardWriter, rec: MetricRecord) fails { Error } {
+    w.add_scalars(rec.phase, rec.metrics, rec.step)?
+}
+
+pub fn TensorBoardWriter.event_count(w: TensorBoardWriter) -> u64 { w.events }
+pub fn TensorBoardWriter.byte_len(w: TensorBoardWriter) -> u64 { w.buf.len() }
+pub fn TensorBoardWriter.as_bytes(w: TensorBoardWriter) -> [u8] from { w } { w.buf.view_of() }
+pub fn TensorBoardWriter.to_bytes(w: TensorBoardWriter) -> Vec<u8> { w.buf.clone() }
+
+/// Clears recorded events and re-emits the `brain.Event:2` file header event.
+pub fn TensorBoardWriter.clear(mut w: TensorBoardWriter) {
+    w.buf.clear()
+    push_tfrecord(mut w.buf, tb_encode_event_header(w.base_wall_time))
+    w.events = 1
+}
+
+// =========================================================================
+// 3. Chrome Trace / Perfetto JSON Exporter (`TraceEvent`, `ChromeTraceBuffer`)
+// =========================================================================
+
+/// Typed metadata or counter argument attached to a `TraceEvent`.
+@derive(Show)
+pub enum TraceArgValue {
+    Number(f64)
+    Int(i64)
+    Text(str)
+    Bool(bool)
+}
+
+/// One Chrome Trace Event Format / Perfetto JSON event entry.
+@derive(Show)
+pub struct TraceEvent {
+    pub name: str
+    pub cat: str
+    pub ph: str
+    pub ts_us: f64
+    pub dur_us: Option<f64>
+    pub pid: u64
+    pub tid: u64
+    pub args: Vec<(str, TraceArgValue)>
+}
+
+priv fn ct_format_f64(v: f64) -> str {
+    if v.is_finite() { "$v" } else { "0" }
+}
+
+priv fn ct_push_event_json(mut out: str, ev: TraceEvent) {
+    out.push("{\"name\":")
+    out.push(std.json.encode(ev.name))
+    out.push(",\"cat\":")
+    out.push(std.json.encode(ev.cat))
+    out.push(",\"ph\":")
+    out.push(std.json.encode(ev.ph))
+    out.push(",\"ts\":")
+    out.push(ct_format_f64(ev.ts_us))
+    if ev.dur_us is .Some(d) {
+        out.push(",\"dur\":")
+        out.push(ct_format_f64(d))
+    }
+    out.push(",\"pid\":${ev.pid},\"tid\":${ev.tid}")
+    if ev.ph == "i" {
+        out.push(",\"s\":\"t\"")
+    }
+    if !ev.args.is_empty() {
+        out.push(",\"args\":{")
+        for i in 0..ev.args.len() {
+            if i > 0 { out.push(",") }
+            out.push(std.json.encode(ev.args[i].0))
+            out.push(":")
+            match ev.args[i].1 {
+                .Number(n) => out.push(ct_format_f64(n))
+                .Int(v) => out.push("$v")
+                .Text(s) => out.push(std.json.encode(s))
+                .Bool(b) => out.push(if b { "true" } else { "false" })
+            }
+        }
+        out.push("}")
+    }
+    out.push("}")
+}
+
+/// Pure-Blood Chrome Trace / Perfetto JSON trace recorder (`caps: []`).
+/// Captures duration spans (`ph: "X"`), counters (`ph: "C"`), instant markers (`ph: "i"`),
+/// and process/thread track metadata (`ph: "M"`).
+pub struct ChromeTraceBuffer {
+    priv events: Vec<TraceEvent>
+    priv display_time_unit: str
+}
+
+pub fn ChromeTraceBuffer.new() -> ChromeTraceBuffer {
+    ChromeTraceBuffer {
+        events: [],
+        display_time_unit: "ms",
+    }
+}
+
+pub fn ChromeTraceBuffer.with_time_unit(unit: str) -> ChromeTraceBuffer fails { Error } {
+    if unit != "ms" && unit != "ns" { fail .InvalidHyperparameter }
+    ChromeTraceBuffer {
+        events: [],
+        display_time_unit: unit.clone(),
+    }
+}
+
+/// Emits a Perfetto/Chrome Trace process track metadata event (`ph: "M"`).
+pub fn ChromeTraceBuffer.set_process_name(
+    mut buf: ChromeTraceBuffer,
+    pid: u64,
+    name: str,
+) {
+    buf.events.push(TraceEvent {
+        name: "process_name",
+        cat: "__metadata",
+        ph: "M",
+        ts_us: 0.0,
+        dur_us: .None,
+        pid,
+        tid: 0,
+        args: [("name", .Text(name.clone()))],
+    })
+}
+
+/// Emits a Perfetto/Chrome Trace thread track metadata event (`ph: "M"`).
+pub fn ChromeTraceBuffer.set_thread_name(
+    mut buf: ChromeTraceBuffer,
+    pid: u64,
+    tid: u64,
+    name: str,
+) {
+    buf.events.push(TraceEvent {
+        name: "thread_name",
+        cat: "__metadata",
+        ph: "M",
+        ts_us: 0.0,
+        dur_us: .None,
+        pid,
+        tid,
+        args: [("name", .Text(name.clone()))],
+    })
+}
+
+/// Records a complete duration span (`ph: "X"`) with timestamps in microseconds.
+pub fn ChromeTraceBuffer.record_span_us(
+    mut buf: ChromeTraceBuffer,
+    name: str,
+    cat: str,
+    ts_us: f64,
+    dur_us: f64,
+    pid: u64,
+    tid: u64,
+    move args: Vec<(str, TraceArgValue)>,
+) {
+    let safe_ts = if ts_us.is_finite() && ts_us >= 0.0 { ts_us } else { 0.0 }
+    let safe_dur = if dur_us.is_finite() && dur_us >= 0.0 { dur_us } else { 0.0 }
+    buf.events.push(TraceEvent {
+        name: name.clone(),
+        cat: cat.clone(),
+        ph: "X",
+        ts_us: safe_ts,
+        dur_us: .Some(safe_dur),
+        pid,
+        tid,
+        args,
+    })
+}
+
+/// Records a complete duration span (`ph: "X"`) converting nanosecond timestamps to microseconds.
+pub fn ChromeTraceBuffer.record_span_ns(
+    mut buf: ChromeTraceBuffer,
+    name: str,
+    cat: str,
+    ts_ns: u64,
+    dur_ns: u64,
+    pid: u64,
+    tid: u64,
+    move args: Vec<(str, TraceArgValue)>,
+) {
+    buf.record_span_us(
+        name,
+        cat,
+        ts_ns.to_f64() * 0.001,
+        dur_ns.to_f64() * 0.001,
+        pid,
+        tid,
+        move args,
+    )
+}
+
+/// Records a counter sample (`ph: "C"`) at `ts_us` microseconds with numeric series in `args`.
+pub fn ChromeTraceBuffer.record_counter_us(
+    mut buf: ChromeTraceBuffer,
+    name: str,
+    cat: str,
+    ts_us: f64,
+    pid: u64,
+    tid: u64,
+    series: [(str, f64)],
+) {
+    let safe_ts = if ts_us.is_finite() && ts_us >= 0.0 { ts_us } else { 0.0 }
+    let args: Vec<(str, TraceArgValue)> = Vec.with_capacity(series.len())
+    for entry in series {
+        args.push((entry.0.clone(), .Number(entry.1)))
+    }
+    buf.events.push(TraceEvent {
+        name: name.clone(),
+        cat: cat.clone(),
+        ph: "C",
+        ts_us: safe_ts,
+        dur_us: .None,
+        pid,
+        tid,
+        args,
+    })
+}
+
+/// Records a counter sample (`ph: "C"`) converting nanosecond timestamp `ts_ns` to microseconds.
+pub fn ChromeTraceBuffer.record_counter_ns(
+    mut buf: ChromeTraceBuffer,
+    name: str,
+    cat: str,
+    ts_ns: u64,
+    pid: u64,
+    tid: u64,
+    series: [(str, f64)],
+) {
+    buf.record_counter_us(name, cat, ts_ns.to_f64() * 0.001, pid, tid, series)
+}
+
+/// Records an instant marker event (`ph: "i"`) at `ts_us` microseconds.
+pub fn ChromeTraceBuffer.record_instant_us(
+    mut buf: ChromeTraceBuffer,
+    name: str,
+    cat: str,
+    ts_us: f64,
+    pid: u64,
+    tid: u64,
+    move args: Vec<(str, TraceArgValue)>,
+) {
+    let safe_ts = if ts_us.is_finite() && ts_us >= 0.0 { ts_us } else { 0.0 }
+    buf.events.push(TraceEvent {
+        name: name.clone(),
+        cat: cat.clone(),
+        ph: "i",
+        ts_us: safe_ts,
+        dur_us: .None,
+        pid,
+        tid,
+        args,
+    })
+}
+
+/// Appends a raw `TraceEvent` directly into the trace buffer.
+pub fn ChromeTraceBuffer.push_event(mut buf: ChromeTraceBuffer, move ev: TraceEvent) {
+    buf.events.push(move ev)
+}
+
+pub fn ChromeTraceBuffer.len(buf: ChromeTraceBuffer) -> u64 { buf.events.len() }
+pub fn ChromeTraceBuffer.is_empty(buf: ChromeTraceBuffer) -> bool { buf.events.is_empty() }
+pub fn ChromeTraceBuffer.events(buf: ChromeTraceBuffer) -> [TraceEvent] from { buf } {
+    buf.events.view_of()
+}
+pub fn ChromeTraceBuffer.clear(mut buf: ChromeTraceBuffer) { buf.events.clear() }
+
+/// Serializes all recorded events into a valid Perfetto / Chrome Trace Event Format JSON document.
+pub fn ChromeTraceBuffer.to_json(buf: ChromeTraceBuffer) -> str {
+    let out = "{\"traceEvents\":["
+    for i in 0..buf.events.len() {
+        if i > 0 { out.push(",") }
+        ct_push_event_json(mut out, buf.events[i])
+    }
+    out.push("],\"displayTimeUnit\":")
+    out.push(std.json.encode(buf.display_time_unit))
+    out.push("}")
+    out
+}
+
+/// Serializes all recorded events into UTF-8 JSON bytes ready to write to disk.
+pub fn ChromeTraceBuffer.to_bytes(buf: ChromeTraceBuffer) -> Vec<u8> {
+    std.bytes.of_str(buf.to_json())
+}
