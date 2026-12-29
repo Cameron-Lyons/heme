@@ -1357,6 +1357,73 @@ void test_more_fusions_optimizers_typed_train_and_profile(const HemeApi *vk, con
         vk->close(cv);
         ref->close(cr);
     }
+
+    // 7. Regression tests for verifier-sys #61:
+    //    (a) M == 1 Conv2d UNFOLD -> MATMUL(n1) -> ADD(n1, n1) must NOT mis-fuse as bias!
+    {
+        constexpr uint64_t B = 1, H = 3, W = 3, Cin = 2, Cout = 4, kh = 3, kw = 3;
+        const uint64_t M = 1, K = kh * kw * Cin;
+        std::vector<float> x(B * H * W * Cin), w(K * Cout);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = float(i + 1) * 0.1f;
+        for (size_t i = 0; i < w.size(); ++i) w[i] = float(int(i % 7) - 3) * 0.2f;
+        void *cv = nullptr, *cr = nullptr;
+        assert(vk->open(0, 5, &cv) == HE_OK);
+        assert(ref->open(0, 5, &cr) == HE_OK);
+        HemeSpec sx{}; sx.op = HE_LEAF; sx.count = x.size();
+        HemeSpec sw_s{}; sw_s.op = HE_LEAF; sw_s.count = w.size();
+        HemeSpec su{}; su.op = HE_UNFOLD; su.a = 0; su.rows = 1; su.cols = 1; su.count = M * K;
+        su.rank = 4; su.dims[0] = B; su.dims[1] = H; su.dims[2] = W; su.dims[3] = Cin;
+        su.left[0] = kh; su.left[1] = kw; su.left[2] = 1; su.left[3] = 0;
+        HemeSpec sm{}; sm.op = HE_MATMUL; sm.a = 2; sm.b = 1;
+        sm.rows = M; sm.cols = Cout; sm.inner = K; sm.count = M * Cout;
+        HemeSpec sa{}; sa.op = HE_ADD; sa.a = 3; sa.b = 3; sa.count = M * Cout;
+        sa.rank = 2; sa.dims[0] = M; sa.dims[1] = Cout;
+        sa.left[0] = Cout; sa.left[1] = 1; sa.right[0] = 0; sa.right[1] = 1;
+        for (void *ctx : {cv, cr}) {
+            const HemeApi *api = (ctx == cv) ? vk : ref;
+            assert(api->append(ctx, &sx, x.data(), x.size()) == HE_OK);
+            assert(api->append(ctx, &sw_s, w.data(), w.size()) == HE_OK);
+            assert(api->append(ctx, &su, nullptr, 0) == HE_OK);
+            assert(api->append(ctx, &sm, nullptr, 0) == HE_OK);
+            assert(api->append(ctx, &sa, nullptr, 0) == HE_OK);
+            assert(api->forward(ctx, 5) == HE_OK);
+        }
+        std::vector<float> ov(Cout), or_(Cout);
+        assert(vk->read(cv, 4, ov.data(), Cout) == HE_OK);
+        assert(ref->read(cr, 4, or_.data(), Cout) == HE_OK);
+        for (size_t i = 0; i < Cout; ++i) close(ov[i], or_[i], 1e-4f);
+        vk->close(cv);
+        ref->close(cr);
+    }
+
+    //    (b) HE_PAGED_ATTN with DTYPE_I64 block ID >= 2^31 must NOT wrap to block 0!
+    {
+        constexpr uint64_t S = 1, Hq = 1, Hkv = 1, Dh = 4, num_blks = 2, blk_sz = 2, max_blks = 1;
+        std::vector<float> Q(Dh, 1.0f);
+        std::vector<float> KV(2 * num_blks * Hkv * blk_sz * Dh, 5.0f);
+        // meta: ctx_len = 2, block_table[0] = (1LL << 32) | 0 (high 32 bits non-zero -> invalid!).
+        const int64_t meta[2] = {2, (int64_t(1) << 32)};
+        void *cv = nullptr;
+        assert(vk->open(0, 4, &cv) == HE_OK);
+        HemeSpec sq{}; sq.op = HE_LEAF; sq.count = Q.size();
+        HemeSpec skv{}; skv.op = HE_LEAF; skv.count = KV.size();
+        HemeSpec sm{}; sm.op = HE_LEAF; sm.count = 2; sm.dtype = HE_DTYPE_I64;
+        HemeSpec sp{}; sp.op = HE_PAGED_ATTN; sp.a = 0; sp.b = 1; sp.c = 2;
+        sp.rows = S; sp.cols = Hq; sp.inner = Dh; sp.count = S * Hq * Dh;
+        sp.rank = 8;
+        sp.dims[0] = S; sp.dims[1] = Hq; sp.dims[2] = Hkv; sp.dims[3] = Dh;
+        sp.dims[4] = num_blks; sp.dims[5] = blk_sz; sp.dims[6] = max_blks; sp.dims[7] = 0;
+        assert(vk->append(cv, &sq, Q.data(), Q.size()) == HE_OK);
+        assert(vk->append(cv, &skv, KV.data(), KV.size()) == HE_OK);
+        assert(vk->append_typed(cv, &sm, reinterpret_cast<const uint8_t *>(meta), sizeof(meta)) == HE_OK);
+        assert(vk->append(cv, &sp, nullptr, 0) == HE_OK);
+        assert(vk->forward(cv, 4) == HE_OK);
+        std::vector<float> ov(Dh, 99.0f);
+        assert(vk->read(cv, 3, ov.data(), Dh) == HE_OK);
+        // Must NOT have wrapped to block 0 (which would produce 5.0f)!
+        for (size_t i = 0; i < Dh; ++i) close(ov[i], 0.0f, 1e-6f);
+        vk->close(cv);
+    }
 }
 
 void test_vulkan_collectives(const HemeApi *vk) {

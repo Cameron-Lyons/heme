@@ -832,6 +832,7 @@ struct MetalScheduleState {
             const auto &sp_sc = slots[n_sc].spec;
             if (!is_right_scalar_op(sp_sc, HE_MUL, s_sc.count) || eff_a[n_sc] != i) continue;
             const uint64_t scale_slot = eff_b[n_sc];
+            if (!is_external(scale_slot, i) || scale_slot == raw_b) continue;
 
             uint64_t cur = next_op(n_sc + 1);
             if (cur >= count) continue;
@@ -850,6 +851,7 @@ struct MetalScheduleState {
                 } else {
                     continue;
                 }
+                if (!is_external(cur_b, i) || cur_b == raw_b) continue;
                 has_mask = true;
                 mask_slot = cur_b;
                 masked_slot = cur;
@@ -877,6 +879,7 @@ struct MetalScheduleState {
                 continue;
             }
             const uint64_t v_slot = eff_b[hd_slot];
+            if (!is_external(v_slot, i) || v_slot == raw_b) continue;
 
             if (!training) {
                 uint64_t kv_batches = batches, gqa_group = 1;
@@ -2760,13 +2763,14 @@ struct Metal {
         const uint64_t C_out = sm.cols;
         const uint64_t x_slot = st.eff_a[i];
         const uint64_t w_slot = st.eff_b[n1];
+        if (!st.is_external(w_slot, i)) return false;
 
         uint64_t end_slot = n1;
         bool has_bias = false;
         uint64_t bias_slot = 0;
         const uint64_t n2 = st.next_op(n1 + 1);
         if (n2 < st.count && is_row_bcast_2d(st.slots[n2].spec, HE_ADD, M, C_out) &&
-            st.eff_a[n2] == n1 && st.dead_after(n1, n2)) {
+            st.eff_a[n2] == n1 && st.is_external(st.eff_b[n2], i) && st.dead_after(n1, n2)) {
             has_bias = true;
             bias_slot = st.eff_b[n2];
             end_slot = n2;

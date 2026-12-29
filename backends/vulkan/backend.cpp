@@ -113,6 +113,7 @@ struct VkBufRef {
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceSize desc_off = 0;
     VkDeviceSize desc_range = VK_WHOLE_SIZE;
+    VkDeviceSize buf_bytes = 0;
     uint32_t sub_off = 0;
     uint64_t total_byte_off = 0;
 };
@@ -316,6 +317,7 @@ struct VkScheduleState {
             const auto &sp_sc = slots[n_sc].spec;
             if (!vk_is_right_scalar(sp_sc, HE_MUL, s_sc.count) || sp_sc.a != i) continue;
             const uint64_t scale_slot = sp_sc.b;
+            if (!is_external(scale_slot, i) || scale_slot == kt_slot) continue;
 
             uint64_t cur = next_op(n_sc + 1);
             if (cur >= count) continue;
@@ -333,6 +335,7 @@ struct VkScheduleState {
                 } else {
                     continue;
                 }
+                if (!is_external(sm.b, i) || sm.b == kt_slot) continue;
                 has_mask = true;
                 mask_slot = sm.b;
                 masked_slot = cur;
@@ -359,6 +362,7 @@ struct VkScheduleState {
                 continue;
             }
             const uint64_t v_slot = sp_hd.b;
+            if (!is_external(v_slot, i) || v_slot == kt_slot) continue;
 
             uint64_t kv_batches = batches, gqa_group = 1;
             bool elide_gqa = false;
@@ -418,6 +422,9 @@ struct VkScheduleState {
             const uint32_t dt = slots[q_in].dtype;
             const bool dt_ok =
                 (dt == HE_DTYPE_F32 || dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16) &&
+                slots[q_slot].dtype == dt && slots[k_slot].dtype == dt &&
+                slots[v_slot].dtype == dt && slots[k_src].dtype == dt &&
+                slots[v_src].dtype == dt && slots[hd_slot].dtype == dt &&
                 slots[k_in].dtype == dt && slots[v_in].dtype == dt &&
                 slots[out_slot].dtype == dt &&
                 slots[scale_slot].dtype == HE_DTYPE_F32 &&
@@ -1640,6 +1647,7 @@ struct Vulkan {
         out_ref.buf = it->buffer;
         out_ref.desc_off = desc_off;
         out_ref.desc_range = (avail <= max_ssbo_range) ? VK_WHOLE_SIZE : (max_ssbo_range & ~VkDeviceSize(3u));
+        out_ref.buf_bytes = static_cast<VkDeviceSize>(it->bytes);
         out_ref.sub_off = static_cast<uint32_t>(delta - static_cast<uint64_t>(desc_off));
         out_ref.total_byte_off = delta;
         return true;
@@ -1650,11 +1658,33 @@ struct Vulkan {
         return resolve_raw(ptr, e, out_ref);
     }
 
+    VkBufRef slice_buf_ref(const VkBufRef &r, uint64_t byte_delta) const {
+        VkBufRef out = r;
+        const VkDeviceSize align_mask = min_ssbo_align - 1u;
+        const uint64_t abs_b = r.total_byte_off + byte_delta;
+        out.desc_off = static_cast<VkDeviceSize>(abs_b) & ~align_mask;
+        out.sub_off = static_cast<uint32_t>(abs_b - static_cast<uint64_t>(out.desc_off));
+        out.total_byte_off = abs_b;
+        if (out.buf_bytes > out.desc_off) {
+            const VkDeviceSize avail = out.buf_bytes - out.desc_off;
+            out.desc_range = (avail <= max_ssbo_range)
+                                 ? VK_WHOLE_SIZE
+                                 : (max_ssbo_range & ~VkDeviceSize(3u));
+        } else {
+            out.desc_range = VK_WHOLE_SIZE;
+        }
+        return out;
+    }
+
     VkBufRef make_tmp_ref(int idx) const {
         VkBufRef r{};
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(f32_tmp_cap_floats) * sizeof(float);
         r.buf = f32_tmp_buf[idx];
         r.desc_off = 0;
-        r.desc_range = VK_WHOLE_SIZE;
+        r.buf_bytes = bytes;
+        r.desc_range = (bytes <= max_ssbo_range)
+                           ? VK_WHOLE_SIZE
+                           : (max_ssbo_range & ~VkDeviceSize(3u));
         r.sub_off = 0;
         r.total_byte_off = 0;
         return r;
@@ -1970,19 +2000,11 @@ struct Vulkan {
                                dtype_byte_size(src_dt, 1, elem_b_src) &&
                                dtype_byte_size(dst_dt, 1, elem_b_dst);
         if (can_chunk && count > kVkChunkElems) {
-            const VkDeviceSize align_mask = min_ssbo_align - 1u;
             uint64_t done = 0;
             while (done < count) {
                 const uint64_t chunk = std::min<uint64_t>(count - done, kVkChunkElems);
-                const uint64_t s_abs = src.total_byte_off + done * elem_b_src;
-                const uint64_t d_abs = dst.total_byte_off + done * elem_b_dst;
-                VkBufRef sc = src, dc = dst;
-                sc.desc_off = s_abs & ~align_mask;
-                sc.sub_off = static_cast<uint32_t>(s_abs - sc.desc_off);
-                sc.total_byte_off = s_abs;
-                dc.desc_off = d_abs & ~align_mask;
-                dc.sub_off = static_cast<uint32_t>(d_abs - dc.desc_off);
-                dc.total_byte_off = d_abs;
+                VkBufRef sc = slice_buf_ref(src, done * elem_b_src);
+                VkBufRef dc = slice_buf_ref(dst, done * elem_b_dst);
                 VkOpSpec sp{};
                 sp.op = HE_CAST;
                 sp.a_dtype = src_dt;
@@ -2024,26 +2046,15 @@ struct Vulkan {
         // Chunked 1D dispatch for huge elementwise tensors (> kVkChunkElems).
         if ((s.op == HE_SELECT || s.op == HE_RAND_UNIFORM || is_unary_op(s.op) ||
              (is_binary_op(s.op) && s.rank == 0)) && s.count > kVkChunkElems) {
-            const VkDeviceSize align_mask = min_ssbo_align - 1u;
             uint64_t done = 0;
             while (done < s.count) {
                 const uint64_t chunk = std::min<uint64_t>(s.count - done, kVkChunkElems);
                 const uint64_t off_b = done * sizeof(float);
-                auto slice_ref = [&](const VkBufRef &r, bool advance) {
-                    VkBufRef out = r;
-                    if (advance) {
-                        const uint64_t abs_b = r.total_byte_off + off_b;
-                        out.desc_off = abs_b & ~align_mask;
-                        out.sub_off = static_cast<uint32_t>(abs_b - out.desc_off);
-                        out.total_byte_off = abs_b;
-                    }
-                    return out;
-                };
                 const bool adv_inputs = (s.op != HE_RAND_UNIFORM);
-                VkBufRef ra = slice_ref(ba, adv_inputs);
-                VkBufRef rb = slice_ref(bb, adv_inputs && has_b_operand(s.op));
-                VkBufRef rcr = slice_ref(bc, adv_inputs && has_c_operand(s.op));
-                VkBufRef ro = slice_ref(bout, true);
+                VkBufRef ra = adv_inputs ? slice_buf_ref(ba, off_b) : ba;
+                VkBufRef rb = (adv_inputs && has_b_operand(s.op)) ? slice_buf_ref(bb, off_b) : bb;
+                VkBufRef rcr = (adv_inputs && has_c_operand(s.op)) ? slice_buf_ref(bc, off_b) : bc;
+                VkBufRef ro = slice_buf_ref(bout, off_b);
                 HemeSpec sub = s;
                 sub.count = chunk;
                 VkOpSpec sp{};
@@ -2375,13 +2386,15 @@ struct Vulkan {
         const uint64_t C_out = sm.cols;
         const uint64_t x_slot = su.a;
         const uint64_t w_slot = sm.b;
+        if (!st.is_external(w_slot, i)) return false;
 
         uint64_t end_slot = n1;
         bool has_bias = false;
         uint64_t bias_slot = 0;
         const uint64_t n2 = st.next_op(n1 + 1);
         if (n2 < st.count && vk_is_row_bcast_2d(st.slots[n2].spec, HE_ADD, M, C_out) &&
-            st.slots[n2].spec.a == n1 && st.dead_after(n1, n2)) {
+            st.slots[n2].spec.a == n1 && st.is_external(st.slots[n2].spec.b, i) &&
+            st.dead_after(n1, n2)) {
             has_bias = true;
             bias_slot = st.slots[n2].spec.b;
             end_slot = n2;
@@ -2722,7 +2735,8 @@ struct Vulkan {
         return true;
     }
 
-    static bool match_descend_tail(const VkScheduleState &st, uint64_t start_pos, uint64_t n,
+    static bool match_descend_tail(const VkScheduleState &st, uint64_t match_start,
+                                   uint64_t start_pos, uint64_t n,
                                    uint64_t dir_slot, uint64_t &w_in, uint64_t &w_out,
                                    uint64_t &lr_slot, bool &has_wd, uint64_t &wd_slot,
                                    uint64_t tail_slots[4], unsigned &tail_len) {
@@ -2733,7 +2747,9 @@ struct Vulkan {
         const auto &o0 = st.slots[t0].spec;
         const auto &o1 = st.slots[t1].spec;
         if (vk_is_right_scalar(o0, HE_MUL, n) && o0.a == dir_slot &&
-            vk_is_flat(o1, HE_SUB, n) && o1.b == t0) {
+            st.is_external(o0.b, match_start) &&
+            vk_is_flat(o1, HE_SUB, n) && o1.b == t0 &&
+            st.is_external(o1.a, match_start)) {
             w_in = o1.a;
             w_out = t1;
             lr_slot = o0.b;
@@ -2750,8 +2766,10 @@ struct Vulkan {
         const auto &o2 = st.slots[t2].spec;
         const auto &o3 = st.slots[t3].spec;
         if (vk_is_right_scalar(o0, HE_MUL, n) &&
+            st.is_external(o0.a, match_start) && st.is_external(o0.b, match_start) &&
             vk_is_flat(o1, HE_ADD, n) && o1.a == dir_slot && o1.b == t0 &&
             vk_is_right_scalar(o2, HE_MUL, n) && o2.a == t1 &&
+            st.is_external(o2.b, match_start) &&
             vk_is_flat(o3, HE_SUB, n) && o3.a == o0.a && o3.b == t2) {
             w_in = o3.a;
             w_out = t3;
@@ -2858,7 +2876,7 @@ struct Vulkan {
         bool has_wd = false;
         uint64_t tail[4]{};
         unsigned tail_len = 0;
-        if (!match_descend_tail(st, st.next_op(idx[11] + 1), n, idx[11],
+        if (!match_descend_tail(st, i, st.next_op(idx[11] + 1), n, idx[11],
                                 w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
             return false;
         }
@@ -2958,7 +2976,7 @@ struct Vulkan {
         bool has_wd = false;
         uint64_t tail[4]{};
         unsigned tail_len = 0;
-        if (!match_descend_tail(st, st.next_op(idx[12] + 1), n, idx[12],
+        if (!match_descend_tail(st, i, st.next_op(idx[12] + 1), n, idx[12],
                                 w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
             return false;
         }
@@ -3037,11 +3055,13 @@ struct Vulkan {
         const auto &o6 = st.slots[idx[6]].spec;
         const uint64_t grad = o1.a;
         const bool head_ok =
+            st.is_external(s0.b, i) &&
             vk_is_right_scalar(o1, HE_MUL, n) &&
+            st.is_external(o1.a, i) && st.is_external(o1.b, i) &&
             vk_is_flat(o2, HE_ADD, n) && o2.a == idx[0] && o2.b == idx[1] &&
             vk_is_flat(o3, HE_SIGN, n) && o3.a == idx[2] &&
-            vk_is_right_scalar(o4, HE_MUL, n) && o4.a == m_in &&
-            vk_is_right_scalar(o5, HE_MUL, n) && o5.a == grad &&
+            vk_is_right_scalar(o4, HE_MUL, n) && o4.a == m_in && st.is_external(o4.b, i) &&
+            vk_is_right_scalar(o5, HE_MUL, n) && o5.a == grad && st.is_external(o5.b, i) &&
             vk_is_flat(o6, HE_ADD, n) && o6.a == idx[4] && o6.b == idx[5];
         if (!head_ok) return false;
 
@@ -3049,7 +3069,7 @@ struct Vulkan {
         bool has_wd = false;
         uint64_t tail[4]{};
         unsigned tail_len = 0;
-        if (!match_descend_tail(st, st.next_op(idx[6] + 1), n, idx[3],
+        if (!match_descend_tail(st, i, st.next_op(idx[6] + 1), n, idx[3],
                                 w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
             return false;
         }
@@ -3118,8 +3138,8 @@ struct Vulkan {
         const auto &o1 = st.slots[head[1]].spec;
         const auto &o2 = st.slots[head[2]].spec;
         const auto &o3 = st.slots[head[3]].spec;
-        if (!vk_is_right_scalar(o1, HE_MUL, n) || o1.a != head[0] ||
-            !vk_is_right_scalar(o2, HE_MUL, n) ||
+        if (!vk_is_right_scalar(o1, HE_MUL, n) || o1.a != head[0] || !st.is_external(o1.b, i) ||
+            !vk_is_right_scalar(o2, HE_MUL, n) || !st.is_external(o2.a, i) || !st.is_external(o2.b, i) ||
             !vk_is_flat(o3, HE_ADD, n) || o3.a != head[2] || o3.b != head[1]) {
             return false;
         }
@@ -3141,6 +3161,7 @@ struct Vulkan {
                 if (c[k] >= st.count) return false;
             }
             if (!vk_is_right_scalar(st.slots[c[1]].spec, HE_MUL, n) ||
+                !st.is_external(st.slots[c[1]].spec.a, i) ||
                 st.slots[c[1]].spec.b != alpha_slot ||
                 !vk_is_flat(st.slots[c[2]].spec, HE_ADD, n) ||
                 st.slots[c[2]].spec.a != c[1] || st.slots[c[2]].spec.b != c[0] ||
@@ -3149,7 +3170,7 @@ struct Vulkan {
                 !vk_is_flat(st.slots[c[4]].spec, HE_SUB, n) ||
                 st.slots[c[4]].spec.a != sq_out || st.slots[c[4]].spec.b != c[3] ||
                 !vk_is_right_scalar(st.slots[c[5]].spec, HE_MAX, n) ||
-                st.slots[c[5]].spec.a != c[4]) {
+                st.slots[c[5]].spec.a != c[4] || !st.is_external(st.slots[c[5]].spec.b, i)) {
                 return false;
             }
             centered = true;
@@ -3167,6 +3188,7 @@ struct Vulkan {
         if (sd_slot >= st.count) return false;
         if (!vk_is_flat(st.slots[r_slot].spec, HE_SQRT, n) || st.slots[r_slot].spec.a != var_slot ||
             !vk_is_right_scalar(st.slots[d_slot].spec, HE_ADD, n) || st.slots[d_slot].spec.a != r_slot ||
+            !st.is_external(st.slots[d_slot].spec.b, i) ||
             !vk_is_flat(st.slots[sd_slot].spec, HE_DIV, n) ||
             st.slots[sd_slot].spec.a != grad || st.slots[sd_slot].spec.b != d_slot) {
             return false;
@@ -3184,6 +3206,7 @@ struct Vulkan {
         const uint64_t m1 = st.next_op(cur + 1);
         if (m1 < st.count &&
             vk_is_right_scalar(st.slots[cur].spec, HE_MUL, n) &&
+            st.is_external(st.slots[cur].spec.a, i) && st.is_external(st.slots[cur].spec.b, i) &&
             vk_is_flat(st.slots[m1].spec, HE_ADD, n) &&
             st.slots[m1].spec.a == cur && st.slots[m1].spec.b == sd_slot) {
             has_mom = true;
@@ -3199,7 +3222,7 @@ struct Vulkan {
         bool has_wd = false;
         uint64_t tail[4]{};
         unsigned tail_len = 0;
-        if (!match_descend_tail(st, cur, n, dir_slot,
+        if (!match_descend_tail(st, i, cur, n, dir_slot,
                                 w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
             return false;
         }
@@ -3287,9 +3310,9 @@ struct Vulkan {
         const auto &o3 = st.slots[idx[3]].spec;
         const auto &o4 = st.slots[idx[4]].spec;
         const bool head_ok =
-            vk_is_flat(o1, HE_ADD, n) && o1.b == idx[0] &&
+            vk_is_flat(o1, HE_ADD, n) && st.is_external(o1.a, i) && o1.b == idx[0] &&
             vk_is_flat(o2, HE_SQRT, n) && o2.a == idx[1] &&
-            vk_is_right_scalar(o3, HE_ADD, n) && o3.a == idx[2] &&
+            vk_is_right_scalar(o3, HE_ADD, n) && o3.a == idx[2] && st.is_external(o3.b, i) &&
             vk_is_flat(o4, HE_DIV, n) && o4.a == grad && o4.b == idx[3];
         if (!head_ok) return false;
 
@@ -3297,7 +3320,7 @@ struct Vulkan {
         bool has_wd = false;
         uint64_t tail[4]{};
         unsigned tail_len = 0;
-        if (!match_descend_tail(st, st.next_op(idx[4] + 1), n, idx[4],
+        if (!match_descend_tail(st, i, st.next_op(idx[4] + 1), n, idx[4],
                                 w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
             return false;
         }

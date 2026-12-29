@@ -4366,6 +4366,7 @@ struct RocmScheduleState {
                 continue;
             }
             const uint64_t scale_slot = eff_b[n_sc];
+            if (!is_external(scale_slot, i) || scale_slot == raw_b) continue;
 
             uint64_t cur = next_op(n_sc + 1);
             if (cur >= count) continue;
@@ -4384,6 +4385,7 @@ struct RocmScheduleState {
                 } else {
                     continue;
                 }
+                if (!is_external(cur_b, i) || cur_b == raw_b) continue;
                 has_mask = true;
                 mask_slot = cur_b;
                 masked_slot = cur;
@@ -4411,6 +4413,7 @@ struct RocmScheduleState {
                 continue;
             }
             const uint64_t v_slot = eff_b[hd_slot];
+            if (!is_external(v_slot, i) || v_slot == raw_b) continue;
 
             if (!training) {
                 uint64_t kv_batches = batches, gqa_group = 1;
@@ -4648,6 +4651,10 @@ struct RocmScheduleState {
         return pos;
     }
 
+    bool is_external(uint64_t slot, uint64_t match_start) const {
+        return slot < match_start || slots[slot].spec.op == HE_LEAF;
+    }
+
     bool dead_after(uint64_t slot_id, uint64_t end_slot) const {
         if (!elide_dead) return false;
         if (training) {
@@ -4765,13 +4772,14 @@ inline bool try_fuse_implicit_gemm_conv2d(RocmScheduleState &st, uint64_t &i) {
     const uint64_t C_out = sm.cols;
     const uint64_t x_slot = st.eff_a[i];
     const uint64_t w_slot = st.eff_b[n1];
+    if (!st.is_external(w_slot, i)) return false;
 
     uint64_t end_slot = n1;
     bool has_bias = false;
     uint64_t bias_slot = 0;
     const uint64_t n2 = st.next_op(n1 + 1);
     if (n2 < st.count && is_row_bcast_2d(st.slots[n2].spec, HE_ADD, M, C_out) &&
-        st.eff_a[n2] == n1 && st.dead_after(n1, n2)) {
+        st.eff_a[n2] == n1 && st.is_external(st.eff_b[n2], i) && st.dead_after(n1, n2)) {
         has_bias = true;
         bias_slot = st.eff_b[n2];
         end_slot = n2;
@@ -4828,15 +4836,18 @@ inline bool try_fuse_layernorm_full(RocmScheduleState &st, uint64_t &i) {
                    : is_col_bcast_vec4(s6, HE_DIV, st.slots[idx[1]].data, st.slots[idx[6]].data) &&
                          s6.dims[0] == rows && s6.dims[1] == cols) &&
         st.eff_a[idx[6]] == idx[1] && st.eff_b[idx[6]] == idx[5];
-    const bool mul_ok = is_row_bcast_2d(s7, HE_MUL, rows, cols) && st.eff_a[idx[7]] == idx[6];
-    const bool add_ok = is_row_bcast_2d(s8, HE_ADD, rows, cols) && st.eff_a[idx[8]] == idx[7];
+    const bool mul_ok = is_row_bcast_2d(s7, HE_MUL, rows, cols) && st.eff_a[idx[7]] == idx[6] &&
+                        st.is_external(st.eff_b[idx[7]], i);
+    const bool add_ok = is_row_bcast_2d(s8, HE_ADD, rows, cols) && st.eff_a[idx[8]] == idx[7] &&
+                        st.is_external(st.eff_b[idx[8]], i);
     if (!sub_ok || !div_ok || !mul_ok || !add_ok) return false;
     if (!is_flat_op(s2, HE_SQUARE, total) || st.eff_a[idx[2]] != idx[1]) return false;
     if (s3.op != HE_MEAN || st.eff_a[idx[3]] != idx[2] || s3.count != rows ||
         s3.cols != cols || s3.inner != 1) {
         return false;
     }
-    if (!is_right_scalar_op(s4, HE_ADD, rows) || st.eff_a[idx[4]] != idx[3]) return false;
+    if (!is_right_scalar_op(s4, HE_ADD, rows) || st.eff_a[idx[4]] != idx[3] ||
+        !st.is_external(st.eff_b[idx[4]], i)) return false;
     if (!is_flat_op(s5, HE_SQRT, rows) || st.eff_a[idx[5]] != idx[4]) return false;
 
     const float *x_ptr = st.slots[x_slot].data;
@@ -5064,6 +5075,7 @@ inline bool try_fuse_norm_affine(RocmScheduleState &st, uint64_t &i) {
     }
     const uint64_t g_slot = st.eff_b[n1];
     const uint64_t b_slot = st.eff_b[n2];
+    if (!st.is_external(g_slot, i) || !st.is_external(b_slot, i)) return false;
     if (!is_row_bcast_vec4(st.slots[n1].spec, HE_MUL, st.slots[i].data,
                            st.slots[g_slot].data, st.slots[n1].data) ||
         !is_row_bcast_vec4(st.slots[n2].spec, HE_ADD, st.slots[n1].data,
@@ -5107,7 +5119,8 @@ inline bool try_fuse_rmsnorm_full(RocmScheduleState &st, uint64_t &i) {
     }
     const uint64_t rows = s1.count, cols = s1.cols, total = rows * cols;
     if (s0.count != total) return false;
-    if (!is_right_scalar_op(s2, HE_ADD, rows) || st.eff_a[idx[2]] != idx[1]) return false;
+    if (!is_right_scalar_op(s2, HE_ADD, rows) || st.eff_a[idx[2]] != idx[1] ||
+        !st.is_external(st.eff_b[idx[2]], i)) return false;
     if (!is_flat_op(s3, HE_RSQRT, rows) || st.eff_a[idx[3]] != idx[2]) return false;
     const bool mul_x_ok =
         (rows == 1 ? is_right_scalar_op(s4, HE_MUL, total)
@@ -5115,7 +5128,8 @@ inline bool try_fuse_rmsnorm_full(RocmScheduleState &st, uint64_t &i) {
                          s4.dims[0] == rows && s4.dims[1] == cols) &&
         st.eff_a[idx[4]] == x_slot && st.eff_b[idx[4]] == idx[3];
     if (!mul_x_ok) return false;
-    if (!is_row_bcast_2d(s5, HE_MUL, rows, cols) || st.eff_a[idx[5]] != idx[4]) return false;
+    if (!is_row_bcast_2d(s5, HE_MUL, rows, cols) || st.eff_a[idx[5]] != idx[4] ||
+        !st.is_external(st.eff_b[idx[5]], i)) return false;
 
     const float *x_ptr = st.slots[x_slot].data;
     const float *eps_ptr = st.slots[st.eff_b[idx[2]]].data;
@@ -5309,6 +5323,7 @@ inline bool try_fuse_scale_mask_softmax(RocmScheduleState &st, uint64_t &i) {
         }
         has_mask = true;
         mask_slot = n1_b;
+        if (!st.is_external(mask_slot, i)) return false;
         ls_slot = n2;
         exp_slot = n3;
     } else if (s1.op == HE_LOG_SOFTMAX && st.eff_a[n1] == i && s1.inner == 1) {
@@ -5412,7 +5427,7 @@ inline bool try_fuse_softmax_bwd(RocmScheduleState &st, uint64_t &i) {
     uint64_t scale_slot = 0;
     const uint64_t n4 = st.next_op(n3 + 1);
     if (n4 < st.count && is_right_scalar_op(st.slots[n4].spec, HE_MUL, n) &&
-        st.eff_a[n4] == n3 && st.dead_after(n3, n4)) {
+        st.eff_a[n4] == n3 && st.is_external(st.eff_b[n4], i) && st.dead_after(n3, n4)) {
         has_scale = true;
         scale_slot = st.eff_b[n4];
         end_slot = n4;
@@ -5441,7 +5456,8 @@ inline bool try_fuse_softmax_bwd(RocmScheduleState &st, uint64_t &i) {
 
 // --- Fused Optimizer Matchers ---
 
-inline bool match_descend_tail(const RocmScheduleState &st, uint64_t start_pos, uint64_t n,
+inline bool match_descend_tail(const RocmScheduleState &st, uint64_t match_start,
+                               uint64_t start_pos, uint64_t n,
                                uint64_t dir_slot, uint64_t &w_in, uint64_t &w_out,
                                uint64_t &lr_slot, bool &has_wd, uint64_t &wd_slot,
                                uint64_t tail_slots[4], unsigned &tail_len) {
@@ -5452,7 +5468,9 @@ inline bool match_descend_tail(const RocmScheduleState &st, uint64_t start_pos, 
     const auto &o0 = st.slots[t0].spec;
     const auto &o1 = st.slots[t1].spec;
     if (is_right_scalar_op(o0, HE_MUL, n) && st.eff_a[t0] == dir_slot &&
-        is_flat_op(o1, HE_SUB, n) && st.eff_b[t1] == t0) {
+        st.is_external(st.eff_b[t0], match_start) &&
+        is_flat_op(o1, HE_SUB, n) && st.eff_b[t1] == t0 &&
+        st.is_external(st.eff_a[t1], match_start)) {
         w_in = st.eff_a[t1];
         w_out = t1;
         lr_slot = st.eff_b[t0];
@@ -5469,8 +5487,10 @@ inline bool match_descend_tail(const RocmScheduleState &st, uint64_t start_pos, 
     const auto &o2 = st.slots[t2].spec;
     const auto &o3 = st.slots[t3].spec;
     if (is_right_scalar_op(o0, HE_MUL, n) &&
+        st.is_external(st.eff_a[t0], match_start) && st.is_external(st.eff_b[t0], match_start) &&
         is_flat_op(o1, HE_ADD, n) && st.eff_a[t1] == dir_slot && st.eff_b[t1] == t0 &&
         is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[t2] == t1 &&
+        st.is_external(st.eff_b[t2], match_start) &&
         is_flat_op(o3, HE_SUB, n) && st.eff_a[t3] == st.eff_a[t0] && st.eff_b[t3] == t2) {
         w_in = st.eff_a[t3];
         w_out = t3;
@@ -5494,7 +5514,9 @@ inline bool match_adam_powers(const RocmScheduleState &st, uint64_t pos, uint64_
     const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
     if (k3 >= st.count ||
         !is_flat_op(st.slots[k1].spec, HE_SUB, 1) || st.eff_b[k1] != pos ||
+        !st.is_external(st.eff_a[k1], pos) ||
         !is_flat_op(st.slots[k2].spec, HE_MUL, 1) ||
+        !st.is_external(st.eff_a[k2], pos) || !st.is_external(st.eff_b[k2], pos) ||
         !is_flat_op(st.slots[k3].spec, HE_SUB, 1) || st.eff_b[k3] != k2 ||
         st.eff_a[k1] != st.eff_a[k3]) {
         return false;
@@ -5539,16 +5561,16 @@ inline bool match_adam_step_at(const RocmScheduleState &st, uint64_t i, AdamMatc
     const auto &o10 = st.slots[idx[10]].spec;
     const auto &o11 = st.slots[idx[11]].spec;
     const bool head_ok =
-        is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad &&
-        is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] &&
-        is_right_scalar_op(o3, HE_MUL, n) &&
+        is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad && st.is_external(st.eff_b[idx[1]], i) &&
+        is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] && st.is_external(st.eff_b[idx[2]], i) &&
+        is_right_scalar_op(o3, HE_MUL, n) && st.is_external(st.eff_a[idx[3]], i) && st.is_external(st.eff_b[idx[3]], i) &&
         is_flat_op(o4, HE_ADD, n) && st.eff_a[idx[4]] == idx[3] && st.eff_b[idx[4]] == idx[1] &&
-        is_right_scalar_op(o5, HE_MUL, n) &&
+        is_right_scalar_op(o5, HE_MUL, n) && st.is_external(st.eff_a[idx[5]], i) && st.is_external(st.eff_b[idx[5]], i) &&
         is_flat_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[2] &&
-        is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] &&
-        is_right_scalar_op(o8, HE_DIV, n) && st.eff_a[idx[8]] == idx[6] &&
+        is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] && st.is_external(st.eff_b[idx[7]], i) &&
+        is_right_scalar_op(o8, HE_DIV, n) && st.eff_a[idx[8]] == idx[6] && st.is_external(st.eff_b[idx[8]], i) &&
         is_flat_op(o9, HE_SQRT, n) && st.eff_a[idx[9]] == idx[8] &&
-        is_right_scalar_op(o10, HE_ADD, n) && st.eff_a[idx[10]] == idx[9] &&
+        is_right_scalar_op(o10, HE_ADD, n) && st.eff_a[idx[10]] == idx[9] && st.is_external(st.eff_b[idx[10]], i) &&
         is_flat_op(o11, HE_DIV, n) && st.eff_a[idx[11]] == idx[7] && st.eff_b[idx[11]] == idx[10];
     if (!head_ok) return false;
 
@@ -5556,7 +5578,7 @@ inline bool match_adam_step_at(const RocmScheduleState &st, uint64_t i, AdamMatc
     bool has_wd = false;
     uint64_t tail[4]{};
     unsigned tail_len = 0;
-    if (!match_descend_tail(st, st.next_op(idx[11] + 1), n, idx[11],
+    if (!match_descend_tail(st, i, st.next_op(idx[11] + 1), n, idx[11],
                             w_slot, w_out_slot, lr_slot, has_wd, wd_slot, tail, tail_len)) {
         return false;
     }
@@ -5603,9 +5625,24 @@ inline bool try_fuse_adam_multi(RocmScheduleState &st, uint64_t &i) {
     while (cur < st.count && nmatch < rocm_dev::kMaxAdamBatch) {
         AdamMatch m{};
         if (!match_adam_step_at(st, cur, m)) break;
+        // All tensor/scalar inputs to parallel Adam matches must be strictly external to `i`
+        // (disjoint from `p_idx[0..3]` and all earlier `matches[0..nmatch-1]` outputs) except
+        // `c1`/`c2` which match `p_idx[1]`/`p_idx[3]` when `has_powers` is true.
+        if (!st.is_external(m.grad, i) || !st.is_external(m.m_in, i) ||
+            !st.is_external(m.v_in, i) || !st.is_external(m.w_in, i) ||
+            !st.is_external(m.a1, i) || !st.is_external(m.a2, i) ||
+            !st.is_external(m.b1, i) || !st.is_external(m.b2, i) ||
+            !st.is_external(m.eps, i) || !st.is_external(m.lr, i) ||
+            (m.has_wd && !st.is_external(m.wd, i))) {
+            break;
+        }
         if (has_powers) {
             if (m.b1 != st.eff_b[p_idx[0]] || m.b2 != st.eff_b[p_idx[2]] ||
                 m.c1 != p_idx[1] || m.c2 != p_idx[3]) {
+                break;
+            }
+        } else {
+            if (!st.is_external(m.c1, i) || !st.is_external(m.c2, i)) {
                 break;
             }
         }
@@ -5720,17 +5757,17 @@ inline bool try_fuse_amsgrad_step(RocmScheduleState &st, uint64_t &i) {
     const auto &o11 = st.slots[idx[11]].spec;
     const auto &o12 = st.slots[idx[12]].spec;
     const bool head_ok =
-        is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad &&
-        is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] &&
-        is_right_scalar_op(o3, HE_MUL, n) &&
+        is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad && st.is_external(st.eff_b[idx[1]], i) &&
+        is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] && st.is_external(st.eff_b[idx[2]], i) &&
+        is_right_scalar_op(o3, HE_MUL, n) && st.is_external(st.eff_a[idx[3]], i) && st.is_external(st.eff_b[idx[3]], i) &&
         is_flat_op(o4, HE_ADD, n) && st.eff_a[idx[4]] == idx[3] && st.eff_b[idx[4]] == idx[1] &&
-        is_right_scalar_op(o5, HE_MUL, n) &&
+        is_right_scalar_op(o5, HE_MUL, n) && st.is_external(st.eff_a[idx[5]], i) && st.is_external(st.eff_b[idx[5]], i) &&
         is_flat_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[2] &&
-        is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] &&
-        is_flat_op(o8, HE_MAX, n) && st.eff_b[idx[8]] == idx[6] &&
-        is_right_scalar_op(o9, HE_DIV, n) && st.eff_a[idx[9]] == idx[8] &&
+        is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] && st.is_external(st.eff_b[idx[7]], i) &&
+        is_flat_op(o8, HE_MAX, n) && st.is_external(st.eff_a[idx[8]], i) && st.eff_b[idx[8]] == idx[6] &&
+        is_right_scalar_op(o9, HE_DIV, n) && st.eff_a[idx[9]] == idx[8] && st.is_external(st.eff_b[idx[9]], i) &&
         is_flat_op(o10, HE_SQRT, n) && st.eff_a[idx[10]] == idx[9] &&
-        is_right_scalar_op(o11, HE_ADD, n) && st.eff_a[idx[11]] == idx[10] &&
+        is_right_scalar_op(o11, HE_ADD, n) && st.eff_a[idx[11]] == idx[10] && st.is_external(st.eff_b[idx[11]], i) &&
         is_flat_op(o12, HE_DIV, n) && st.eff_a[idx[12]] == idx[7] && st.eff_b[idx[12]] == idx[11];
     if (!head_ok) return false;
 
@@ -5738,7 +5775,7 @@ inline bool try_fuse_amsgrad_step(RocmScheduleState &st, uint64_t &i) {
     bool has_wd = false;
     uint64_t tail[4]{};
     unsigned tail_len = 0;
-    if (!match_descend_tail(st, st.next_op(idx[12] + 1), n, idx[12],
+    if (!match_descend_tail(st, i, st.next_op(idx[12] + 1), n, idx[12],
                             w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
         return false;
     }
@@ -5788,12 +5825,16 @@ inline bool try_fuse_lion_step(RocmScheduleState &st, uint64_t &i) {
     const uint64_t m_in = st.eff_a[idx[0]];
     const uint64_t grad = st.eff_a[idx[1]];
     const bool head_ok =
+        st.is_external(st.eff_b[idx[0]], i) &&
         is_right_scalar_op(st.slots[idx[1]].spec, HE_MUL, n) &&
+        st.is_external(grad, i) && st.is_external(st.eff_b[idx[1]], i) &&
         is_flat_op(st.slots[idx[2]].spec, HE_ADD, n) &&
         st.eff_a[idx[2]] == idx[0] && st.eff_b[idx[2]] == idx[1] &&
         is_flat_op(st.slots[idx[3]].spec, HE_SIGN, n) && st.eff_a[idx[3]] == idx[2] &&
         is_right_scalar_op(st.slots[idx[4]].spec, HE_MUL, n) && st.eff_a[idx[4]] == m_in &&
+        st.is_external(st.eff_b[idx[4]], i) &&
         is_right_scalar_op(st.slots[idx[5]].spec, HE_MUL, n) && st.eff_a[idx[5]] == grad &&
+        st.is_external(st.eff_b[idx[5]], i) &&
         is_flat_op(st.slots[idx[6]].spec, HE_ADD, n) &&
         st.eff_a[idx[6]] == idx[4] && st.eff_b[idx[6]] == idx[5];
     if (!head_ok) return false;
@@ -5802,7 +5843,7 @@ inline bool try_fuse_lion_step(RocmScheduleState &st, uint64_t &i) {
     bool has_wd = false;
     uint64_t tail[4]{};
     unsigned tail_len = 0;
-    if (!match_descend_tail(st, st.next_op(idx[6] + 1), n, idx[3],
+    if (!match_descend_tail(st, i, st.next_op(idx[6] + 1), n, idx[3],
                             w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
         return false;
     }
@@ -5843,9 +5884,11 @@ inline bool try_fuse_adagrad_step(RocmScheduleState &st, uint64_t &i) {
     }
     const uint64_t grad = st.eff_a[idx[0]];
     const bool head_ok =
-        is_flat_op(st.slots[idx[1]].spec, HE_ADD, n) && st.eff_b[idx[1]] == idx[0] &&
+        is_flat_op(st.slots[idx[1]].spec, HE_ADD, n) &&
+        st.is_external(st.eff_a[idx[1]], i) && st.eff_b[idx[1]] == idx[0] &&
         is_flat_op(st.slots[idx[2]].spec, HE_SQRT, n) && st.eff_a[idx[2]] == idx[1] &&
         is_right_scalar_op(st.slots[idx[3]].spec, HE_ADD, n) && st.eff_a[idx[3]] == idx[2] &&
+        st.is_external(st.eff_b[idx[3]], i) &&
         is_flat_op(st.slots[idx[4]].spec, HE_DIV, n) &&
         st.eff_a[idx[4]] == grad && st.eff_b[idx[4]] == idx[3];
     if (!head_ok) return false;
@@ -5854,7 +5897,7 @@ inline bool try_fuse_adagrad_step(RocmScheduleState &st, uint64_t &i) {
     bool has_wd = false;
     uint64_t tail[4]{};
     unsigned tail_len = 0;
-    if (!match_descend_tail(st, st.next_op(idx[4] + 1), n, idx[4],
+    if (!match_descend_tail(st, i, st.next_op(idx[4] + 1), n, idx[4],
                             w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
         return false;
     }
@@ -5894,7 +5937,9 @@ inline bool try_fuse_rmsprop_step(RocmScheduleState &st, uint64_t &i) {
     }
     const uint64_t grad = st.eff_a[head[0]];
     if (!is_right_scalar_op(st.slots[head[1]].spec, HE_MUL, n) || st.eff_a[head[1]] != head[0] ||
+        !st.is_external(st.eff_b[head[1]], i) ||
         !is_right_scalar_op(st.slots[head[2]].spec, HE_MUL, n) ||
+        !st.is_external(st.eff_a[head[2]], i) || !st.is_external(st.eff_b[head[2]], i) ||
         !is_flat_op(st.slots[head[3]].spec, HE_ADD, n) ||
         st.eff_a[head[3]] != head[2] || st.eff_b[head[3]] != head[1]) {
         return false;
@@ -5920,13 +5965,15 @@ inline bool try_fuse_rmsprop_step(RocmScheduleState &st, uint64_t &i) {
             if (c[k] >= st.count) return false;
         }
         if (!is_right_scalar_op(st.slots[c[1]].spec, HE_MUL, n) ||
+            !st.is_external(st.eff_a[c[1]], i) ||
             st.eff_b[c[1]] != alpha_slot ||
             !is_flat_op(st.slots[c[2]].spec, HE_ADD, n) ||
             st.eff_a[c[2]] != c[1] || st.eff_b[c[2]] != c[0] ||
             !is_flat_op(st.slots[c[3]].spec, HE_SQUARE, n) || st.eff_a[c[3]] != c[2] ||
             !is_flat_op(st.slots[c[4]].spec, HE_SUB, n) ||
             st.eff_a[c[4]] != sq_out || st.eff_b[c[4]] != c[3] ||
-            !is_right_scalar_op(st.slots[c[5]].spec, HE_MAX, n) || st.eff_a[c[5]] != c[4]) {
+            !is_right_scalar_op(st.slots[c[5]].spec, HE_MAX, n) || st.eff_a[c[5]] != c[4] ||
+            !st.is_external(st.eff_b[c[5]], i)) {
             return false;
         }
         centered = true;
@@ -5948,6 +5995,7 @@ inline bool try_fuse_rmsprop_step(RocmScheduleState &st, uint64_t &i) {
     if (sd_slot >= st.count) return false;
     if (!is_flat_op(st.slots[r_slot].spec, HE_SQRT, n) || st.eff_a[r_slot] != var_slot ||
         !is_right_scalar_op(st.slots[d_slot].spec, HE_ADD, n) || st.eff_a[d_slot] != r_slot ||
+        !st.is_external(st.eff_b[d_slot], i) ||
         !is_flat_op(st.slots[sd_slot].spec, HE_DIV, n) ||
         st.eff_a[sd_slot] != grad || st.eff_b[sd_slot] != d_slot) {
         return false;
@@ -5966,6 +6014,7 @@ inline bool try_fuse_rmsprop_step(RocmScheduleState &st, uint64_t &i) {
     const uint64_t m1 = st.next_op(cur + 1);
     if (m1 < st.count &&
         is_right_scalar_op(st.slots[cur].spec, HE_MUL, n) &&
+        st.is_external(st.eff_a[cur], i) && st.is_external(st.eff_b[cur], i) &&
         is_flat_op(st.slots[m1].spec, HE_ADD, n) &&
         st.eff_a[m1] == cur && st.eff_b[m1] == sd_slot) {
         has_mom = true;
@@ -5981,7 +6030,7 @@ inline bool try_fuse_rmsprop_step(RocmScheduleState &st, uint64_t &i) {
     bool has_wd = false;
     uint64_t tail[4]{};
     unsigned tail_len = 0;
-    if (!match_descend_tail(st, cur, n, dir_slot,
+    if (!match_descend_tail(st, i, cur, n, dir_slot,
                             w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
         return false;
     }
@@ -6027,12 +6076,13 @@ inline bool try_fuse_sgd_step(RocmScheduleState &st, uint64_t &i) {
 
     // Case 1: SGD + momentum (+ optional weight decay):
     //   k0 = mul(m, beta), k1 = add(k0, grad), then descend_into(w, k1, lr, [wd]).
-    if (is_flat_op(st.slots[k1].spec, HE_ADD, n) && st.eff_a[k1] == i) {
+    if (is_flat_op(st.slots[k1].spec, HE_ADD, n) && st.eff_a[k1] == i &&
+        st.is_external(st.eff_b[k1], i)) {
         uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
         bool has_wd = false;
         uint64_t tail[4]{};
         unsigned tail_len = 0;
-        if (match_descend_tail(st, st.next_op(k1 + 1), n, k1,
+        if (match_descend_tail(st, i, st.next_op(k1 + 1), n, k1,
                                w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
             bool all_dead = st.dead_after(i, w_out);
             for (unsigned t = 0; t + 1 < tail_len && all_dead; ++t) {
@@ -6057,11 +6107,13 @@ inline bool try_fuse_sgd_step(RocmScheduleState &st, uint64_t &i) {
 
     // Case 2: Plain SGD + weight decay:
     //   t0 = mul(w, wd), t1 = add(grad, t0), t2 = mul(t1, lr), t3 = sub(w, t2).
-    if (is_flat_op(st.slots[k1].spec, HE_ADD, n) && st.eff_b[k1] == i) {
+    if (is_flat_op(st.slots[k1].spec, HE_ADD, n) && st.eff_b[k1] == i &&
+        st.is_external(st.eff_a[k1], i)) {
         const uint64_t k2 = st.next_op(k1 + 1);
         const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
         if (k3 < st.count &&
             is_right_scalar_op(st.slots[k2].spec, HE_MUL, n) && st.eff_a[k2] == k1 &&
+            st.is_external(st.eff_b[k2], i) &&
             is_flat_op(st.slots[k3].spec, HE_SUB, n) &&
             st.eff_a[k3] == st.eff_a[i] && st.eff_b[k3] == k2 &&
             st.dead_after(i, k3) && st.dead_after(k1, k3) && st.dead_after(k2, k3)) {
@@ -6081,7 +6133,7 @@ inline bool try_fuse_sgd_step(RocmScheduleState &st, uint64_t &i) {
     // Case 3: Plain SGD (no momentum, no weight decay):
     //   k0 = mul(grad, lr), k1 = sub(w, k0).
     if (is_flat_op(st.slots[k1].spec, HE_SUB, n) &&
-        st.eff_b[k1] == i && st.dead_after(i, k1)) {
+        st.is_external(st.eff_a[k1], i) && st.eff_b[k1] == i && st.dead_after(i, k1)) {
         const bool chk_w = st.consume_update_check(k1);
         const unsigned blocks =
             rocm_dev::grid_size((n + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
