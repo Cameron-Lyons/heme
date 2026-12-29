@@ -1,0 +1,382 @@
+/// Reverse-mode VJP and backward pass engine for eager `Tape` autograd.
+namespace heme
+
+// --- Reverse-mode backward pass and VJP ---
+
+/// Computes reverse-mode gradients for a scalar loss variable on `t`.
+pub fn Tape.backward(t: Tape, loss: Var) -> TapeGrads fails { Error } {
+    let entry = tp_entry(t, loss)?
+    if entry.value.rank() != 0 { fail .NotScalar }
+    if !entry.requires_grad { fail .NoGradient }
+    t.vjp(loss, Tensor.scalar(1.0))?
+}
+
+/// Computes `J(output)^T seed` on `t`. `seed` must match `output`'s shape.
+pub fn Tape.vjp(t: Tape, output: Var, seed: Tensor) -> TapeGrads fails { Error } {
+    let entry = tp_entry(t, output)?
+    if !entry.value.shape().eq(seed.shape()) { fail .IncompatibleShapes }
+    if !entry.requires_grad { fail .NoGradient }
+    let n = output.slot + 1
+    let grads: Vec<Option<(Var, Tensor)>> = Vec.filled(n, .None)
+    grads[output.slot] = .Some((output, seed.clone()))
+    for j in 0..n {
+        let i = n - 1 - j
+        let pair_opt = move grads[i].take()
+        let .Some(pair) = pair_opt else { continue }
+        let var = pair.0
+        let dy = move pair.1
+        tp_propagate(t, mut grads, var, dy)?
+        grads[i] = .Some((var, move dy))
+    }
+    TapeGrads { entries: move grads }
+}
+
+priv fn tp_sum_to(move delta: Tensor, target_shape: [u64]) -> Tensor fails { Error } {
+    if delta.shape().eq(target_shape) { return delta }
+    let rank = delta.rank()
+    let extra = rank - target_shape.len()
+    let cur = move delta
+    for i in 0..rank {
+        let expanded = i < extra || target_shape[i - extra] == 1
+        if expanded && cur.shape()[i] > 1 {
+            cur = cur.sum_axis(i)?
+        }
+    }
+    if extra == 0 { cur } else { cur.reshape(target_shape)? }
+}
+
+priv fn tp_accumulate(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    x: Var,
+    move delta: Tensor,
+) fails { Error } {
+    let ex = t.entries[x.slot]
+    if !ex.requires_grad { return }
+    let contrib = tp_sum_to(move delta, ex.value.shape())?
+    match move grads[x.slot].take() {
+        .Some(pair) => {
+            let total = pair.1.add(contrib)?
+            grads[x.slot] = .Some((x, move total))
+        }
+        .None => {
+            grads[x.slot] = .Some((x, move contrib))
+        }
+    }
+}
+
+priv fn tp_unary_vjp(x: Tensor, y: Tensor, dy: Tensor, op: Unary) -> Tensor fails { Error } {
+    let one = Tensor.scalar(1.0)
+    match op {
+        .Neg => dy.neg()
+        .Square => dy.mul(x.add(x)?)?
+        .Sqrt => dy.div(y.add(y)?)?
+        .Exp => dy.mul(y)?
+        .Log => dy.div(x)?
+        .Tanh => {
+            let slope = one.sub(y.square())?
+            dy.mul(slope)?
+        }
+        .Sigmoid => {
+            let slope = y.mul(one.sub(y)?)?
+            dy.mul(slope)?
+        }
+        .Softplus => dy.mul(x.sigmoid())?
+        .Relu => dy.mul(x.unary(.Positive))?
+        .Positive | .Sign | .Floor | .Ceil | .Round => Tensor.zeros(x.shape())?
+        .Abs => dy.mul(x.sign())?
+        .Sin => dy.mul(x.cos())?
+        .Cos => dy.mul(x.sin())?.neg()
+        .Erf => {
+            let slope = x.square().neg().exp().mul(Tensor.scalar(TP_TWO_OVER_SQRT_PI))?
+            dy.mul(slope)?
+        }
+        .Rsqrt => {
+            let y3 = y.square().mul(y)?
+            dy.mul(y3.mul(Tensor.scalar(-0.5))?)?
+        }
+        .Silu => {
+            let s = x.sigmoid()
+            let inner = one.add(x.mul(one.sub(s)?)?)?
+            dy.mul(s.mul(inner)?)?
+        }
+        .Gelu => {
+            let cdf = one.add(x.mul(Tensor.scalar(TP_INV_SQRT2))?.erf())?.mul(Tensor.scalar(0.5))?
+            let pdf = x.square().mul(Tensor.scalar(-0.5))?.exp().mul(Tensor.scalar(TP_INV_SQRT_2PI))?
+            let slope = cdf.add(x.mul(pdf)?)?
+            dy.mul(slope)?
+        }
+    }
+}
+
+priv fn tp_pow_grad_a(a: Tensor, b: Tensor, dy: Tensor) -> Tensor fails { Error } {
+    let zero = Tensor.scalar(0.0)
+    let one = Tensor.scalar(1.0)
+    let b_zero = b.eq(zero)?
+    let bm1 = b.sub(one)?
+    let safe_a = b_zero.select(one, a)?
+    let raw = dy.mul(b.mul(safe_a.pow(bm1)?)?)?
+    b_zero.select(zero, raw)?
+}
+
+priv fn tp_pow_grad_b(a: Tensor, y: Tensor, dy: Tensor) -> Tensor fails { Error } {
+    let zero = Tensor.scalar(0.0)
+    let one = Tensor.scalar(1.0)
+    let a_pos = a.gt(zero)?
+    let y_nz = y.ne(zero)?
+    let valid = a_pos.mul(y_nz)?
+    let safe_a = a_pos.select(a, one)?
+    let raw = dy.mul(y.mul(safe_a.log())?)?
+    valid.select(raw, zero)?
+}
+
+priv fn tp_extrema_mask(va: Tensor, vb: Tensor, is_gt: bool) -> Tensor fails { Error } {
+    let strict = if is_gt { va.gt(vb)? } else { va.lt(vb)? }
+    let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
+    strict.add(tie)?
+}
+
+priv fn tp_binary_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    a: Var,
+    b: Var,
+    y: Tensor,
+    dy: Tensor,
+    op: Binary,
+) fails { Error } {
+    let va = t.entries[a.slot].value
+    let vb = t.entries[b.slot].value
+    if t.entries[a.slot].requires_grad {
+        let da = match op {
+            .Add | .Sub => dy.clone()
+            .Mul => dy.mul(vb)?
+            .Div => dy.div(vb)?
+            .Pow => tp_pow_grad_a(va, vb, dy)?
+            .Min => dy.mul(tp_extrema_mask(va, vb, false)?)?
+            .Max => dy.mul(tp_extrema_mask(va, vb, true)?)?
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => Tensor.zeros(y.shape())?
+        }
+        tp_accumulate(t, mut grads, a, move da)?
+    }
+    if t.entries[b.slot].requires_grad {
+        let db = match op {
+            .Add => dy.clone()
+            .Sub => dy.neg()
+            .Mul => dy.mul(va)?
+            .Div => dy.mul(y.div(vb)?)?.neg()
+            .Pow => tp_pow_grad_b(va, y, dy)?
+            .Min => dy.mul(tp_extrema_mask(va, vb, true)?)?
+            .Max => dy.mul(tp_extrema_mask(va, vb, false)?)?
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => Tensor.zeros(y.shape())?
+        }
+        tp_accumulate(t, mut grads, b, move db)?
+    }
+}
+
+priv fn tp_propagate(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    y_var: Var,
+    dy: Tensor,
+) fails { Error } {
+    let entry = t.entries[y_var.slot]
+    let y = entry.value
+    match entry.op {
+        .Leaf => {}
+        .Unary(x, kind) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = tp_unary_vjp(t.entries[x.slot].value, y, dy, kind)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Binary(a, b, kind) => tp_binary_vjp(t, mut grads, a, b, y, dy, kind)?
+        .Matmul(a, b) => {
+            if t.entries[a.slot].requires_grad {
+                let da = dy.matmul(t.entries[b.slot].value.transpose()?)?
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+            if t.entries[b.slot].requires_grad {
+                let db = t.entries[a.slot].value.transpose()?.matmul(dy)?
+                tp_accumulate(t, mut grads, b, move db)?
+            }
+        }
+        .Broadcast(x) => tp_accumulate(t, mut grads, x, dy.clone())?
+        .Reshape(x) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = dy.clone().reshape(t.entries[x.slot].value.shape())?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Permute(x, axes) => {
+            if t.entries[x.slot].requires_grad {
+                let inverse = Vec.filled(axes.len(), 0u64)
+                for i in 0..axes.len() { inverse[axes[i]] = i }
+                let dx = dy.permute(inverse)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Reduce(x, kind, axis) => {
+            if !t.entries[x.slot].requires_grad { return }
+            let vx = t.entries[x.slot].value
+            match kind {
+                .Sum | .Mean => {
+                    let scaled = if kind is .Mean {
+                        let k = if axis is .Some(i) { vx.shape()[i] } else { vx.numel() }
+                        dy.mul(Tensor.scalar(1.0 / k.to_f32()))?
+                    } else {
+                        dy.clone()
+                    }
+                    let dx = scaled.broadcast_to(vx.shape())?
+                    tp_accumulate(t, mut grads, x, move dx)?
+                }
+                .Max | .Min => {
+                    let mask = vx.eq(y)?
+                    let count = if axis is .Some(i) { mask.sum_axis(i)? } else { mask.sum() }
+                    let weights = mask.div(count)?
+                    let dx = dy.mul(weights)?
+                    tp_accumulate(t, mut grads, x, move dx)?
+                }
+                .Prod => {
+                    let zero = Tensor.scalar(0.0)
+                    let one = Tensor.scalar(1.0)
+                    let is_zero = vx.eq(zero)?
+                    let zero_count = if axis is .Some(i) {
+                        is_zero.sum_axis(i)?
+                    } else {
+                        is_zero.sum()
+                    }
+                    let safe_x = is_zero.select(one, vx)?
+                    let nz_prod = if axis is .Some(i) {
+                        safe_x.prod_axis(i)?
+                    } else {
+                        safe_x.prod()
+                    }
+                    let has_no_zeros = zero_count.eq(zero)?
+                    let has_one_zero = zero_count.eq(one)?
+                    let grad_no_zeros = nz_prod.div(safe_x)?
+                    let grad_one_zero = is_zero.select(nz_prod, zero)?
+                    let fallback = has_one_zero.select(grad_one_zero, zero)?
+                    let local = has_no_zeros.select(grad_no_zeros, fallback)?
+                    let dx = dy.mul(local)?
+                    tp_accumulate(t, mut grads, x, move dx)?
+                }
+                .Argmax | .Argmin => {}
+            }
+        }
+        .LogSoftmax(x, axis) => {
+            if t.entries[x.slot].requires_grad {
+                let total = dy.sum_axis(axis)?
+                let p = y.exp()
+                let dx = dy.sub(p.mul(total)?)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Unfold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = dy.fold(t.entries[x.slot].value.shape(), window)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Fold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = dy.unfold(window)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Select(cond, a, b) => {
+            let vc = t.entries[cond.slot].value
+            let zero = Tensor.scalar(0.0)
+            if t.entries[a.slot].requires_grad {
+                let da = vc.select(dy, zero)?
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+            if t.entries[b.slot].requires_grad {
+                let db = vc.select(zero, dy)?
+                tp_accumulate(t, mut grads, b, move db)?
+            }
+        }
+        .Gather(src, index, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = Tensor.zeros(t.entries[src.slot].value.shape())?
+                let dsrc = zeros.scatter_add(index, dy, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .ScatterAdd(dst, index, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                tp_accumulate(t, mut grads, dst, dy.clone())?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = dy.gather(index, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .IndexSelect(src, indices, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = Tensor.zeros(t.entries[src.slot].value.shape())?
+                let dsrc = zeros.index_add(indices, dy, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .IndexAdd(dst, indices, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                tp_accumulate(t, mut grads, dst, dy.clone())?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = dy.index_select(indices, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .Slice { x, axis, start, len, stride } => {
+            if t.entries[x.slot].requires_grad {
+                let src_shape = t.entries[x.slot].value.shape()
+                let src_len = src_shape[axis]
+                let dx = if stride == 1 {
+                    if start == 0 && len == src_len {
+                        dy.clone()
+                    } else {
+                        dy.pad_axis(axis, start, src_len - start - len, .Constant(0.0))?
+                    }
+                } else {
+                    let idx_vals = Vec.from_fn(len) { j => (start + j * stride).to_i64() }
+                    let indices = IndexTensor.from_vec([len], move idx_vals)?
+                    let zeros = Tensor.zeros(src_shape)?
+                    zeros.index_add(indices, dy, axis)?
+                }
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Concat(inputs, axis) => {
+            let offset: u64 = 0
+            for v in inputs {
+                let len = t.entries[v.slot].value.shape()[axis]
+                if t.entries[v.slot].requires_grad {
+                    let dv = dy.narrow(axis, offset, len)?
+                    tp_accumulate(t, mut grads, v, move dv)?
+                }
+                offset += len
+            }
+        }
+        .Pad(x, axis, before, after, mode) => {
+            if t.entries[x.slot].requires_grad {
+                let src_shape = t.entries[x.slot].value.shape()
+                let src_len = src_shape[axis]
+                let dx = if before == 0 && after == 0 {
+                    dy.clone()
+                } else if mode is .Constant(_) {
+                    dy.narrow(axis, before, src_len)?
+                } else {
+                    let out_len = src_len + before + after
+                    let idx_vals = Vec.from_fn(out_len) { i =>
+                        pad_source_index(i, src_len, before, mode).to_i64()
+                    }
+                    let indices = IndexTensor.from_vec([out_len], move idx_vals)?
+                    let zeros = Tensor.zeros(src_shape)?
+                    zeros.index_add(indices, dy, axis)?
+                }
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+    }
+}

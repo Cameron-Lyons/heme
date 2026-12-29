@@ -1,0 +1,524 @@
+/// Lazy streaming dataset (`StreamFormat`, `StreamChunk`, `ChunkedStreamDataset`) for CSV and binary float/token files.
+namespace heme
+
+// --- ChunkedStreamDataset (lazy CSV / binary float & token streaming) ---
+
+/// Record encoding parsed lazily by `ChunkedStreamDataset` and `stream_chunks_from`.
+@derive(Copy, Eq, Show)
+pub enum StreamFormat {
+    /// Delimited text rows of `num_features + num_targets` finite `f32` values.
+    CsvFloats {
+        num_features: u64
+        num_targets: u64 = 0
+        has_header: bool = false
+        delimiter: u8 = 44
+    }
+    /// Tightly packed little-endian `f32` records of `num_features + num_targets` values.
+    BinaryF32 {
+        num_features: u64
+        num_targets: u64 = 0
+    }
+    /// Tightly packed little-endian `i64` token records of fixed length `seq_len`.
+    BinaryI64Tokens {
+        seq_len: u64
+    }
+    /// Delimited text rows of variable-length `i64` token IDs.
+    CsvTokens {
+        has_header: bool = false
+        delimiter: u8 = 44
+    }
+}
+
+/// Decoded chunk emitted by a lazy streaming reader.
+pub enum StreamChunk {
+    Floats { features: Tensor, targets: Option<Tensor> }
+    Tokens(IndexTensor)
+    Sequences(Vec<Vec<i64>>)
+}
+
+priv fn dx_validate_stream_format(fmt: StreamFormat) fails { Error } {
+    match fmt {
+        .CsvFloats { num_features, num_targets, delimiter, .. } => {
+            if num_features == 0 { fail .InvalidHyperparameter }
+            if num_features > std.u64.MAX - num_targets { fail .ShapeOverflow }
+            if delimiter == 0 || delimiter == 10 || delimiter == 13 {
+                fail .InvalidHyperparameter
+            }
+        }
+        .BinaryF32 { num_features, num_targets } => {
+            if num_features == 0 { fail .InvalidHyperparameter }
+            if num_features > std.u64.MAX - num_targets { fail .ShapeOverflow }
+            let cols = num_features + num_targets
+            if cols > std.u64.MAX / 4 { fail .ShapeOverflow }
+        }
+        .BinaryI64Tokens { seq_len } => {
+            if seq_len == 0 { fail .InvalidHyperparameter }
+            if seq_len > std.u64.MAX / 8 { fail .ShapeOverflow }
+        }
+        .CsvTokens { delimiter, .. } => {
+            if delimiter == 0 || delimiter == 10 || delimiter == 13 {
+                fail .InvalidHyperparameter
+            }
+        }
+    }
+}
+
+priv fn dx_is_trim_ws(b: u8, delimiter: u8) -> bool {
+    b != delimiter && (b == 32 || b == 9 || b == 13)
+}
+
+priv fn dx_trim_bytes_except(line: [u8], delimiter: u8) -> [u8] {
+    let lo: u64 = 0
+    let hi = line.len()
+    while lo < hi && dx_is_trim_ws(line[lo], delimiter) { lo += 1 }
+    while hi > lo && dx_is_trim_ws(line[hi - 1], delimiter) { hi -= 1 }
+    line[lo..hi]
+}
+
+priv fn dx_parse_csv_float_line(
+    line: [u8],
+    delimiter: u8,
+    num_features: u64,
+    num_targets: u64,
+    mut feat_out: Vec<f32>,
+    mut targ_out: Vec<f32>,
+) fails { Error } {
+    let expected = num_features + num_targets
+    let col: u64 = 0
+    let start: u64 = 0
+    let n = line.len()
+    for i in 0..=n {
+        if i == n || line[i] == delimiter {
+            let field_bytes = dx_trim_bytes_except(line[start..i], delimiter)
+            if field_bytes.is_empty() { fail .BadFormat }
+            let field_str = std.bytes.to_str(field_bytes) catch {
+                std.Malformed => fail Error.BadFormat
+            }
+            let val_f64 = std.num.parse_f64(field_str) catch {
+                std.Malformed => fail Error.BadFormat
+            }
+            let val = val_f64.to_f32()
+            if !val.is_finite() { fail .NonFinite }
+            if col < num_features {
+                feat_out.push(val)
+            } else if col < expected {
+                targ_out.push(val)
+            }
+            col += 1
+            start = i + 1
+        }
+    }
+    if col != expected {
+        fail .SizeMismatch { expected, actual: col }
+    }
+}
+
+priv fn dx_parse_csv_token_line(line: [u8], delimiter: u8) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = []
+    let start: u64 = 0
+    let n = line.len()
+    for i in 0..=n {
+        if i == n || line[i] == delimiter {
+            let field_bytes = dx_trim_bytes_except(line[start..i], delimiter)
+            if field_bytes.is_empty() { fail .BadFormat }
+            let field_str = std.bytes.to_str(field_bytes) catch {
+                std.Malformed => fail Error.BadFormat
+            }
+            let tok = std.num.parse_i64(field_str) catch {
+                std.Malformed => fail Error.BadFormat
+                std.Overflow => fail Error.BadFormat
+            }
+            out.push(tok)
+            start = i + 1
+        }
+    }
+    if out.is_empty() { fail .BadFormat }
+    out
+}
+
+priv struct DxStreamState {
+    priv format: StreamFormat
+    priv chunk_size: u64
+    priv pending: Vec<u8>
+    priv pos: u64
+    priv eof: bool
+    priv header_done: bool
+    priv records_emitted: u64
+}
+
+priv fn DxStreamState.new(format: StreamFormat, chunk_size: u64) -> DxStreamState {
+    DxStreamState {
+        format,
+        chunk_size,
+        pending: [],
+        pos: 0,
+        eof: false,
+        header_done: false,
+        records_emitted: 0,
+    }
+}
+
+priv fn dx_compact_pending(mut st: DxStreamState) {
+    if st.pos == 0 { return }
+    if st.pos >= st.pending.len() {
+        st.pending.clear()
+        st.pos = 0
+        return
+    }
+    if st.pos >= 4096 || st.pos * 2 >= st.pending.len() {
+        let rem = st.pending.view_of()[st.pos..st.pending.len()].to_vec()
+        st.pending = move rem
+        st.pos = 0
+    }
+}
+
+priv fn dx_find_newline(buf: [u8], from: u64) -> Option<u64> {
+    for i in from..buf.len() {
+        if buf[i] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dx_pull_line(
+    mut st: DxStreamState,
+    refill: () -> Option<Vec<u8>> fails E,
+) -> Option<Vec<u8>> fails { Error, E } {
+    loop {
+        if dx_find_newline(st.pending, st.pos) is .Some(nl) {
+            let end = if nl > st.pos && st.pending[nl - 1] == 13u8 { nl - 1 } else { nl }
+            let line = st.pending.view_of()[st.pos..end].to_vec()
+            st.pos = nl + 1
+            dx_compact_pending(mut st)
+            return .Some(move line)
+        }
+        if st.eof {
+            if st.pos < st.pending.len() {
+                let end = if st.pending[st.pending.len() - 1] == 13u8 {
+                    st.pending.len() - 1
+                } else {
+                    st.pending.len()
+                }
+                let line = st.pending.view_of()[st.pos..end].to_vec()
+                st.pos = st.pending.len()
+                dx_compact_pending(mut st)
+                return .Some(move line)
+            }
+            return .None
+        }
+        match refill()? {
+            .Some(more) => {
+                if !more.is_empty() { st.pending.push_bytes(more) }
+            }
+            .None => { st.eof = true }
+        }
+    }
+}
+
+priv fn dx_ensure_bytes(
+    mut st: DxStreamState,
+    need: u64,
+    refill: () -> Option<Vec<u8>> fails E,
+) -> bool fails { Error, E } {
+    while st.pending.len() - st.pos < need {
+        if st.eof { return false }
+        match refill()? {
+            .Some(more) => {
+                if !more.is_empty() { st.pending.push_bytes(more) }
+            }
+            .None => { st.eof = true }
+        }
+    }
+    true
+}
+
+priv fn dx_skip_csv_header(
+    mut st: DxStreamState,
+    has_header: bool,
+    refill: () -> Option<Vec<u8>> fails E,
+) fails { Error, E } {
+    if has_header && !st.header_done {
+        let _ = dx_pull_line(mut st, refill)?
+        st.header_done = true
+    }
+}
+
+priv fn dx_finish_float_chunk(
+    mut st: DxStreamState,
+    rows: u64,
+    num_features: u64,
+    num_targets: u64,
+    move feat_vals: Vec<f32>,
+    move targ_vals: Vec<f32>,
+) -> Option<StreamChunk> fails { Error } {
+    if rows == 0 { return .None }
+    st.records_emitted += rows
+    let features = Tensor.from_vec([rows, num_features], move feat_vals)?
+    let targets: Option<Tensor> = if num_targets > 0 {
+        .Some(Tensor.from_vec([rows, num_targets], move targ_vals)?)
+    } else {
+        .None
+    }
+    .Some(.Floats { features: move features, targets: move targets })
+}
+
+priv fn dx_read_next_chunk(
+    mut st: DxStreamState,
+    refill: () -> Option<Vec<u8>> fails E,
+) -> Option<StreamChunk> fails { Error, E } {
+    match st.format {
+        .CsvFloats { num_features, num_targets, has_header, delimiter } => {
+            dx_skip_csv_header(mut st, has_header, refill)?
+            let feat_vals: Vec<f32> = []
+            let targ_vals: Vec<f32> = []
+            let rows: u64 = 0
+            while rows < st.chunk_size {
+                let .Some(line) = dx_pull_line(mut st, refill)? else { break }
+                let trimmed = dx_trim_bytes_except(line, delimiter)
+                if trimmed.is_empty() { continue }
+                dx_parse_csv_float_line(
+                    trimmed,
+                    delimiter,
+                    num_features,
+                    num_targets,
+                    mut feat_vals,
+                    mut targ_vals,
+                )?
+                rows += 1
+            }
+            dx_finish_float_chunk(
+                mut st, rows, num_features, num_targets, move feat_vals, move targ_vals,
+            )?
+        }
+        .CsvTokens { has_header, delimiter } => {
+            dx_skip_csv_header(mut st, has_header, refill)?
+            let seqs: Vec<Vec<i64>> = []
+            while seqs.len() < st.chunk_size {
+                let .Some(line) = dx_pull_line(mut st, refill)? else { break }
+                let trimmed = dx_trim_bytes_except(line, delimiter)
+                if trimmed.is_empty() { continue }
+                seqs.push(dx_parse_csv_token_line(trimmed, delimiter)?)
+            }
+            if seqs.is_empty() { return .None }
+            st.records_emitted += seqs.len()
+            .Some(.Sequences(move seqs))
+        }
+        .BinaryF32 { num_features, num_targets } => {
+            let rec_bytes = (num_features + num_targets) * 4
+            let feat_vals: Vec<f32> = []
+            let targ_vals: Vec<f32> = []
+            let rows: u64 = 0
+            while rows < st.chunk_size {
+                if !dx_ensure_bytes(mut st, rec_bytes, refill)? {
+                    if st.pending.len() - st.pos > 0 { fail Error.BadFormat }
+                    break
+                }
+                let off = st.pos
+                for c in 0..num_features {
+                    let v = std.f32.from_bits(std.bytes.load_u32_le(st.pending, off + c * 4))
+                    if !v.is_finite() { fail Error.NonFinite }
+                    feat_vals.push(v)
+                }
+                for c in 0..num_targets {
+                    let v = std.f32.from_bits(
+                        std.bytes.load_u32_le(st.pending, off + (num_features + c) * 4),
+                    )
+                    if !v.is_finite() { fail Error.NonFinite }
+                    targ_vals.push(v)
+                }
+                st.pos += rec_bytes
+                rows += 1
+            }
+            dx_compact_pending(mut st)
+            dx_finish_float_chunk(
+                mut st, rows, num_features, num_targets, move feat_vals, move targ_vals,
+            )?
+        }
+        .BinaryI64Tokens { seq_len } => {
+            let rec_bytes = seq_len * 8
+            let tok_vals: Vec<i64> = []
+            let rows: u64 = 0
+            while rows < st.chunk_size {
+                if !dx_ensure_bytes(mut st, rec_bytes, refill)? {
+                    if st.pending.len() - st.pos > 0 { fail Error.BadFormat }
+                    break
+                }
+                let off = st.pos
+                for c in 0..seq_len {
+                    tok_vals.push(std.bytes.load_i64_le(st.pending, off + c * 8))
+                }
+                st.pos += rec_bytes
+                rows += 1
+            }
+            dx_compact_pending(mut st)
+            if rows == 0 { return .None }
+            st.records_emitted += rows
+            let tokens = IndexTensor.from_vec([rows, seq_len], move tok_vals)?
+            .Some(.Tokens(move tokens))
+        }
+    }
+}
+
+/// Lazy chunked streaming dataset reading CSV or packed binary float/token records
+/// without materializing the full unpacked dataset tensor in memory at once.
+pub struct ChunkedStreamDataset {
+    priv backing: Option<Vec<u8>>
+    priv source_fn: Option<fn(u64) -> Result<Option<Vec<u8>>, Error>>
+    priv source_offset: u64
+    priv chunk_calls: u64
+    priv state: DxStreamState
+}
+
+/// Creates a lazy chunked reader over an in-memory byte stream (`bytes` stays packed;
+/// only `chunk_size` records are parsed per `next_*` call).
+pub fn ChunkedStreamDataset.from_bytes(
+    move bytes: Vec<u8>,
+    format: StreamFormat,
+    chunk_size: u64,
+) -> ChunkedStreamDataset fails { Error } {
+    dx_validate_stream_format(format)?
+    if chunk_size == 0 { fail .InvalidHyperparameter }
+    ChunkedStreamDataset {
+        backing: .Some(move bytes),
+        source_fn: .None,
+        source_offset: 0,
+        chunk_calls: 0,
+        state: DxStreamState.new(format, chunk_size),
+    }
+}
+
+/// Creates a lazy chunked reader pulling raw byte chunks on demand from `producer(chunk_index)`.
+pub fn ChunkedStreamDataset.from_chunk_fn(
+    producer: fn(u64) -> Result<Option<Vec<u8>>, Error>,
+    format: StreamFormat,
+    chunk_size: u64,
+) -> ChunkedStreamDataset fails { Error } {
+    dx_validate_stream_format(format)?
+    if chunk_size == 0 { fail .InvalidHyperparameter }
+    ChunkedStreamDataset {
+        backing: .None,
+        source_fn: .Some(producer),
+        source_offset: 0,
+        chunk_calls: 0,
+        state: DxStreamState.new(format, chunk_size),
+    }
+}
+
+priv const DX_MEMORY_WINDOW_BYTES: u64 = 4096
+
+/// Resets the stream cursor to the beginning of the backing bytes or chunk producer index 0.
+pub fn ChunkedStreamDataset.reset(mut ds: ChunkedStreamDataset) {
+    ds.source_offset = 0
+    ds.chunk_calls = 0
+    ds.state = DxStreamState.new(ds.state.format, ds.state.chunk_size)
+}
+
+pub fn ChunkedStreamDataset.records_read(ds: ChunkedStreamDataset) -> u64 {
+    ds.state.records_emitted
+}
+
+pub fn ChunkedStreamDataset.is_exhausted(ds: ChunkedStreamDataset) -> bool {
+    ds.state.eof && ds.state.pos >= ds.state.pending.len()
+}
+
+/// Pulls the next decoded `StreamChunk` lazily from the underlying byte source.
+pub fn ChunkedStreamDataset.next_chunk(
+    mut ds: ChunkedStreamDataset,
+) -> Option<StreamChunk> fails { Error } {
+    match ds.source_fn {
+        .Some(src_fn) => {
+            let calls = ds.chunk_calls
+            let res = try dx_read_next_chunk(mut ds.state) { =>
+                let idx = calls
+                calls += 1
+                match src_fn(idx) {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            }
+            ds.chunk_calls = calls
+            res?
+        }
+        .None => {
+            let .Some(buf) = ds.backing else { return .None }
+            let off = ds.source_offset
+            let total = buf.len()
+            let res = try dx_read_next_chunk(mut ds.state) { =>
+                if off >= total {
+                    .None
+                } else {
+                    let take = std.num.min(DX_MEMORY_WINDOW_BYTES, total - off)
+                    let slice = buf.view_of()[off..off + take].to_vec()
+                    off += take
+                    .Some(move slice)
+                }
+            }
+            ds.source_offset = off
+            res?
+        }
+    }
+}
+
+/// Pulls the next `(features, targets)` chunk for `.CsvFloats` or `.BinaryF32` streams.
+pub fn ChunkedStreamDataset.next_float_chunk(
+    mut ds: ChunkedStreamDataset,
+) -> Option<(Tensor, Option<Tensor>)> fails { Error } {
+    if !(ds.state.format is .CsvFloats | .BinaryF32) { fail .UnsupportedDType }
+    match ds.next_chunk()? {
+        .Some(.Floats { features, targets }) => .Some((move features, move targets))
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Pulls the next fixed-width `[R, seq_len]` `IndexTensor` chunk for `.BinaryI64Tokens` streams.
+pub fn ChunkedStreamDataset.next_token_chunk(
+    mut ds: ChunkedStreamDataset,
+) -> Option<IndexTensor> fails { Error } {
+    if !(ds.state.format is .BinaryI64Tokens) { fail .UnsupportedDType }
+    match ds.next_chunk()? {
+        .Some(.Tokens(tokens)) => .Some(move tokens)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Pulls the next variable-length token sequence chunk for `.CsvTokens` streams.
+pub fn ChunkedStreamDataset.next_sequence_chunk(
+    mut ds: ChunkedStreamDataset,
+) -> Option<Vec<Vec<i64>>> fails { Error } {
+    if !(ds.state.format is .CsvTokens) { fail .UnsupportedDType }
+    match ds.next_chunk()? {
+        .Some(.Sequences(seqs)) => .Some(move seqs)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Streams records lazily from a caller-supplied capturing byte-chunk producer closure
+/// `producer(chunk_idx)` into `on_chunk(chunk)`, stopping early if `on_chunk` returns `false`.
+/// Returns total decoded records emitted.
+pub fn stream_chunks_from(
+    format: StreamFormat,
+    chunk_size: u64,
+    producer: (u64) -> Option<Vec<u8>> fails E,
+    on_chunk: (StreamChunk) -> bool fails E,
+) -> u64 fails { Error, E } {
+    dx_validate_stream_format(format)?
+    if chunk_size == 0 { fail Error.InvalidHyperparameter }
+    let st = DxStreamState.new(format, chunk_size)
+    let call_idx: u64 = 0
+    loop {
+        let maybe_chunk = dx_read_next_chunk(mut st) { =>
+            let idx = call_idx
+            call_idx += 1
+            producer(idx)?
+        }?
+        match move maybe_chunk {
+            .Some(chunk) => {
+                if !on_chunk(chunk)? { break }
+            }
+            .None => break
+        }
+    }
+    st.records_emitted
+}

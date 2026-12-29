@@ -1,0 +1,358 @@
+/// Limited-memory BFGS (`LbfgsConfig`, `Lbfgs`) quasi-Newton optimizer with Armijo line search.
+namespace heme
+
+// --- Limited-memory BFGS (two-loop recursion + Armijo backtracking line search) ---
+
+/// Configuration for `Lbfgs` quasi-Newton optimization.
+@derive(Copy, Eq, Show)
+pub struct LbfgsConfig {
+    pub lr: f32 = 1.0
+    pub history_size: u64 = 10
+    pub max_line_search: u64 = 20
+    pub c1: f32 = 1.0e-4
+    pub shrink: f32 = 0.5
+    pub tolerance_grad: f32 = 1.0e-6
+    pub tolerance_change: f32 = 1.0e-9
+}
+
+/// Limited-memory BFGS optimizer over a `Graph` objective and its unfrozen parameters.
+/// Uses double-precision curvature pairs and backtracking Armijo line search.
+pub struct Lbfgs {
+    priv objective: Node
+    priv params: Vec<Node>
+    priv grad_nodes: Vec<Node>
+    priv total_dims: u64
+    priv config: LbfgsConfig
+    priv s_history: Vec<Vec<f64>>
+    priv y_history: Vec<Vec<f64>>
+    priv rho_history: Vec<f64>
+    priv steps_taken: u64
+    priv converged: bool
+}
+
+priv fn validate_lbfgs_config(cfg: LbfgsConfig) fails { Error } {
+    let ok = cfg.lr.is_finite() && cfg.lr > 0.0
+        && cfg.history_size >= 1
+        && cfg.max_line_search >= 1
+        && cfg.c1.is_finite() && cfg.c1 > 0.0 && cfg.c1 < 0.5
+        && cfg.shrink.is_finite() && cfg.shrink > 0.0 && cfg.shrink < 1.0
+        && cfg.tolerance_grad.is_finite() && cfg.tolerance_grad >= 0.0
+        && cfg.tolerance_change.is_finite() && cfg.tolerance_change >= 0.0
+    if !ok { fail .InvalidHyperparameter }
+}
+
+priv fn dot_f64(a: [f64], b: [f64]) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..a.len() { total += a[i] * b[i] }
+    total
+}
+
+priv fn axpy_f64(mut dst: [f64], scale: f64, src: [f64]) {
+    for i in 0..dst.len() { dst[i] += scale * src[i] }
+}
+
+priv fn max_abs_f64(xs: [f64]) -> f64 {
+    let peak: f64 = 0.0
+    for v in xs {
+        let a = v.abs()
+        if a > peak { peak = a }
+    }
+    peak
+}
+
+priv fn read_flat_f64(g: Graph, nodes: [Node], total: u64) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.with_capacity(total)
+    for node in nodes {
+        for v in g.read(node)?.data() {
+            if !v.is_finite() { fail .NonFinite }
+            out.push(v.to_f64())
+        }
+    }
+    out
+}
+
+priv fn write_flat_params_f64(mut g: Graph, params: [Node], values: [f64]) fails { Error } {
+    for v in values {
+        if !v.to_f32().is_finite() { fail .NonFinite }
+    }
+    let offset: u64 = 0
+    for param in params {
+        let shape = g.shape(param)?.to_vec()
+        let n = elements(shape)?
+        let buf = Vec.from_fn(n) { i => values[offset + i].to_f32() }
+        g.assign(param, Tensor { dims: move shape, values: buf })?
+        offset += n
+    }
+}
+
+priv fn lbfgs_from_pairs(
+    g: Graph,
+    loss: Node,
+    pairs: [(Node, Node)],
+    config: LbfgsConfig,
+) -> Lbfgs fails { Error } {
+    if pairs.is_empty() { fail .NoParameters }
+    let params: Vec<Node> = Vec.with_capacity(pairs.len())
+    let grad_nodes: Vec<Node> = Vec.with_capacity(pairs.len())
+    let total_dims: u64 = 0
+    for pair in pairs {
+        params.push(pair.0)
+        grad_nodes.push(pair.1)
+        total_dims += elements(g.shape(pair.0)?)?
+    }
+    Lbfgs {
+        objective: loss,
+        params,
+        grad_nodes,
+        total_dims,
+        config,
+        s_history: [],
+        y_history: [],
+        rho_history: [],
+        steps_taken: 0,
+        converged: false,
+    }
+}
+
+/// Configures L-BFGS over all unfrozen parameters reaching scalar `loss`.
+pub fn Lbfgs.new(mut g: Graph, loss: Node, config: LbfgsConfig) -> Lbfgs fails { Error } {
+    validate_lbfgs_config(config)?
+    let count = g.steps.len()
+    errdefer discard_graph_steps(mut g, count)
+    let gradients = cw_backward_for_training(mut g, loss)?
+    let pairs = collect_all_pairs(g, gradients)
+    lbfgs_from_pairs(g, loss, pairs, config)?
+}
+
+/// Configures L-BFGS over an explicit subset of unfrozen parameter leaves reaching `loss`.
+pub fn Lbfgs.new_for_params(
+    mut g: Graph,
+    loss: Node,
+    target_params: [Node],
+    config: LbfgsConfig,
+) -> Lbfgs fails { Error } {
+    validate_lbfgs_config(config)?
+    if target_params.is_empty() { fail .NoParameters }
+    let seen = Vec.filled(g.steps.len(), false)
+    for param in target_params {
+        let step = g.step(param)?
+        if !(step.op is .Leaf(.Parameter)) { fail .ReadOnly }
+        if seen[param.slot] { fail .InvalidHyperparameter }
+        seen[param.slot] = true
+    }
+    let count = g.steps.len()
+    errdefer discard_graph_steps(mut g, count)
+    let gradients = cw_backward_for_training(mut g, loss)?
+    let pairs: Vec<(Node, Node)> = []
+    for param in target_params {
+        if g.is_frozen(param) { continue }
+        if param.slot < gradients.entries.len() && gradients.entries[param.slot] is .Some(pair) {
+            if pair.0 == param { pairs.push(pair) }
+        }
+    }
+    lbfgs_from_pairs(g, loss, pairs, config)?
+}
+
+priv fn lbfgs_direction(opt: Lbfgs, g0: [f64]) -> Vec<f64> {
+    let m = opt.s_history.len()
+    let q = g0.to_vec()
+    let alphas = Vec.filled(m, 0.0f64)
+    for rev in 0..m {
+        let idx = m - 1 - rev
+        let a = opt.rho_history[idx] * dot_f64(opt.s_history[idx], q)
+        alphas[idx] = a
+        axpy_f64(mut q, -a, opt.y_history[idx])
+    }
+    let gamma: f64 = if m > 0 {
+        let last = m - 1
+        let sy = dot_f64(opt.s_history[last], opt.y_history[last])
+        let yy = dot_f64(opt.y_history[last], opt.y_history[last])
+        if yy > 1.0e-30 && sy > 0.0 { sy / yy } else { 1.0 }
+    } else {
+        1.0
+    }
+    let r = [gamma * qi for qi in q]
+    for idx in 0..m {
+        let b = opt.rho_history[idx] * dot_f64(opt.y_history[idx], r)
+        axpy_f64(mut r, alphas[idx] - b, opt.s_history[idx])
+    }
+    [-ri for ri in r]
+}
+
+priv fn push_curvature_pair(mut opt: Lbfgs, move s: Vec<f64>, move y: Vec<f64>) {
+    let sy = dot_f64(s, y)
+    let ss = dot_f64(s, s)
+    let yy = dot_f64(y, y)
+    let scale = (ss * yy).sqrt()
+    if !(sy.is_finite() && yy.is_finite() && sy > 1.0e-12 && sy > 1.0e-10 * scale) {
+        return
+    }
+    let cap = opt.config.history_size
+    if opt.s_history.len() >= cap {
+        let next_s: Vec<Vec<f64>> = Vec.with_capacity(cap)
+        let next_y: Vec<Vec<f64>> = Vec.with_capacity(cap)
+        let next_rho: Vec<f64> = Vec.with_capacity(cap)
+        for i in 1..opt.s_history.len() {
+            next_s.push(opt.s_history[i].clone())
+            next_y.push(opt.y_history[i].clone())
+            next_rho.push(opt.rho_history[i])
+        }
+        opt.s_history = move next_s
+        opt.y_history = move next_y
+        opt.rho_history = move next_rho
+    }
+    opt.s_history.push(move s)
+    opt.y_history.push(move y)
+    opt.rho_history.push(1.0 / sy)
+}
+
+priv struct LineSearchResult {
+    priv accepted: bool
+    priv has_best: bool
+    priv f_new: f64
+    priv best_x: Vec<f64>
+}
+
+priv fn armijo_line_search(
+    opt: Lbfgs,
+    mut g: Graph,
+    x0: [f64],
+    f0: f64,
+    d: [f64],
+    dir_deriv: f64,
+    init_alpha: f64,
+) -> LineSearchResult fails { Error } {
+    let alpha = init_alpha
+    let c1 = opt.config.c1.to_f64()
+    let shrink = opt.config.shrink.to_f64()
+    let accepted = false
+    let best_loss = f0
+    let best_x = x0.to_vec()
+    let has_best = false
+    let f_new = f0
+
+    for _ in 0..opt.config.max_line_search {
+        let cand = Vec.from_fn(opt.total_dims) { i => x0[i] + alpha * d[i] }
+        let write_ok = try write_flat_params_f64(mut g, opt.params, cand)
+        if write_ok.is_ok() {
+            let eval_ok = try g.forward_to(opt.objective)
+            if eval_ok.is_ok() {
+                let f_cand = g.read(opt.objective)?.item()?.to_f64()
+                if f_cand.is_finite() {
+                    if f_cand < best_loss {
+                        best_loss = f_cand
+                        best_x = cand.clone()
+                        has_best = true
+                    }
+                    if f_cand <= f0 + c1 * alpha * dir_deriv {
+                        f_new = f_cand
+                        accepted = true
+                        break
+                    }
+                }
+            }
+        }
+        alpha *= shrink
+    }
+    LineSearchResult { accepted, has_best, f_new, best_x }
+}
+
+/// Runs one L-BFGS iteration with backtracking Armijo line search and returns the updated loss.
+pub fn Lbfgs.step(mut opt: Lbfgs, mut g: Graph) -> f32 fails { Error } {
+    let _ = g.step(opt.objective)?
+    for param in opt.params { let _ = g.step(param)? }
+    for grad in opt.grad_nodes { let _ = g.step(grad)? }
+    opt.converged = false
+
+    g.forward()?
+    let f0 = g.read(opt.objective)?.item()?.to_f64()
+    if !f0.is_finite() { fail .NonFinite }
+    let x0 = read_flat_f64(g, opt.params, opt.total_dims)?
+    errdefer {
+        let _ = try write_flat_params_f64(mut g, opt.params, x0)
+    }
+    let g0 = read_flat_f64(g, opt.grad_nodes, opt.total_dims)?
+
+    if max_abs_f64(g0) <= opt.config.tolerance_grad.to_f64() {
+        opt.converged = true
+        return f0.to_f32()
+    }
+
+    let g_sq = dot_f64(g0, g0)
+    let g_norm = g_sq.sqrt()
+    let sd_alpha = if g_norm > 1.0 {
+        opt.config.lr.to_f64() / g_norm
+    } else {
+        opt.config.lr.to_f64()
+    }
+    let used_history = !opt.s_history.is_empty()
+    let d = lbfgs_direction(opt, g0)
+    let dir_deriv = dot_f64(g0, d)
+    if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+        opt.reset_history()
+        used_history = false
+        d = [-gi for gi in g0]
+        dir_deriv = -g_sq
+    }
+
+    let init_alpha = if used_history { opt.config.lr.to_f64() } else { sd_alpha }
+    let ls = armijo_line_search(opt, mut g, x0, f0, d, dir_deriv, init_alpha)?
+    if !ls.accepted && !ls.has_best && used_history {
+        // Stale curvature direction failed to decrease loss: reset and retry steepest descent.
+        opt.reset_history()
+        let sd = [-gi for gi in g0]
+        ls = armijo_line_search(opt, mut g, x0, f0, sd, -g_sq, sd_alpha)?
+    }
+    let f_new = if ls.accepted {
+        ls.f_new
+    } else if ls.has_best {
+        write_flat_params_f64(mut g, opt.params, ls.best_x)?
+        g.forward_to(opt.objective)?
+        g.read(opt.objective)?.item()?.to_f64()
+    } else {
+        write_flat_params_f64(mut g, opt.params, x0)?
+        opt.converged = true
+        return f0.to_f32()
+    }
+
+    g.forward()?
+    let x1 = read_flat_f64(g, opt.params, opt.total_dims)?
+    let g1 = read_flat_f64(g, opt.grad_nodes, opt.total_dims)?
+    let s = Vec.from_fn(opt.total_dims) { i => x1[i] - x0[i] }
+    let y = Vec.from_fn(opt.total_dims) { i => g1[i] - g0[i] }
+    let step_inf = max_abs_f64(s)
+    push_curvature_pair(mut opt, move s, move y)
+
+    opt.steps_taken += 1
+    if max_abs_f64(g1) <= opt.config.tolerance_grad.to_f64()
+        || (step_inf <= opt.config.tolerance_change.to_f64()
+            && (f0 - f_new).abs() <= opt.config.tolerance_change.to_f64()) {
+        opt.converged = true
+    }
+    f_new.to_f32()
+}
+
+/// Runs up to `max_iters` L-BFGS iterations, stopping early once converged.
+pub fn Lbfgs.optimize(mut opt: Lbfgs, mut g: Graph, max_iters: u64) -> f32 fails { Error } {
+    if max_iters == 0 {
+        g.forward_to(opt.objective)?
+        return g.read(opt.objective)?.item()?
+    }
+    let last: f32 = 0.0
+    for _ in 0..max_iters {
+        last = opt.step(mut g)?
+        if opt.converged { break }
+    }
+    last
+}
+
+pub fn Lbfgs.steps(opt: Lbfgs) -> u64 { opt.steps_taken }
+pub fn Lbfgs.history_len(opt: Lbfgs) -> u64 { opt.s_history.len() }
+pub fn Lbfgs.is_converged(opt: Lbfgs) -> bool { opt.converged }
+
+pub fn Lbfgs.reset_history(mut opt: Lbfgs) {
+    opt.s_history.clear()
+    opt.y_history.clear()
+    opt.rho_history.clear()
+    opt.converged = false
+}

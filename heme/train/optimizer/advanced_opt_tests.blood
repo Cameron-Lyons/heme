@@ -1,0 +1,593 @@
+/// Unit and convergence tests for L-BFGS, EMA, and AmpTrainer (`GradScaler`).
+namespace heme
+
+// --- L-BFGS tests ---
+
+test "Lbfgs solves ill-conditioned 2D quadratic in a few quasi-Newton steps" {
+    // f(x, y) = 0.5 * (20 * (x - 2)^2 + (y + 3)^2) -> minimum 0 at (2, -3).
+    let g = Graph.new()
+    let x = g.parameter(Tensor.scalar(-5.0))
+    let y = g.parameter(Tensor.scalar(4.0))
+    let dx = g.sub(x, g.scalar(2.0))?
+    let dy = g.sub(y, g.scalar(-3.0))?
+    let term1 = g.mul(g.square(dx)?, g.scalar(10.0))?
+    let term2 = g.mul(g.square(dy)?, g.scalar(0.5))?
+    let loss = g.add(term1, term2)?
+
+    let opt = Lbfgs.new(mut g, loss, LbfgsConfig { history_size: 5 })?
+    let final_loss = opt.optimize(mut g, 15)?
+    assert final_loss < 1.0e-8
+    assert opt.is_converged()
+    assert opt.steps() <= 12
+    assert (g.read(x)?.item()? - 2.0).abs() < 1.0e-3
+    assert (g.read(y)?.item()? - -3.0).abs() < 1.0e-3
+}
+
+priv fn adv_rosenbrock_graph(init: [f32]) -> (Graph, Node, Node) fails { Error } {
+    let g = Graph.new()
+    let xy = g.parameter(Tensor.new([2], init)?)
+    let x = g.narrow(xy, 0, 0, 1)?
+    let y = g.narrow(xy, 0, 1, 1)?
+    let a = g.square(g.sub(g.scalar(1.0), x)?)?
+    let b = g.mul(g.scalar(100.0), g.square(g.sub(y, g.square(x)?)?)?)?
+    let loss = g.sum(g.add(a, b)?)?
+    (move g, xy, loss)
+}
+
+test "Lbfgs converges on non-convex 2D Rosenbrock banana function" {
+    // f(x, y) = (1 - x)^2 + 100 * (y - x^2)^2, starting at (-1.2, 1.0) -> (1.0, 1.0).
+    let (g, xy, loss) = adv_rosenbrock_graph([-1.2, 1.0])?
+
+    let opt = Lbfgs.new(mut g, loss, LbfgsConfig { history_size: 8, max_line_search: 25 })?
+    let final_loss = opt.optimize(mut g, 60)?
+    assert final_loss < 1.0e-5
+    assert opt.history_len() <= 8
+    let sol = g.read(xy)?.data()
+    assert (sol[0] - 1.0).abs() < 1.0e-2
+    assert (sol[1] - 1.0).abs() < 1.0e-2
+}
+
+test "Lbfgs respects frozen params, line-search domain safety, and error checks" {
+    // Frozen parameter stays untouched; new_for_params targets subset only.
+    let g = Graph.new()
+    let a = g.parameter(Tensor.scalar(4.0))
+    let b = g.parameter(Tensor.scalar(7.0))
+    g.freeze(b)?
+    let loss = g.add(g.square(a)?, g.square(b)?)?
+    let opt = Lbfgs.new(mut g, loss, LbfgsConfig {})?
+    let _ = opt.optimize(mut g, 10)?
+    assert g.read(a)?.item()?.abs() < 1.0e-4
+    assert g.read(b)?.item()? == 7.0
+
+    // Already at optimum -> immediate convergence with 0 steps.
+    let g0 = Graph.new()
+    let z = g0.parameter(Tensor.scalar(0.0))
+    let l0 = g0.square(z)?
+    let opt0 = Lbfgs.new(mut g0, l0, LbfgsConfig {})?
+    assert opt0.step(mut g0)? == 0.0
+    assert opt0.is_converged() && opt0.steps() == 0
+
+    // Line search backtracks cleanly out of NaN domain: f(x) = x - log(x) (min at x=1, NaN for x<=0).
+    let glog = Graph.new()
+    let xl = glog.parameter(Tensor.scalar(0.2))
+    let llog = glog.sub(xl, glog.log(xl)?)?
+    let opt_log = Lbfgs.new(mut glog, llog, LbfgsConfig { lr: 1.0, max_line_search: 25 })?
+    let final_log = opt_log.optimize(mut glog, 20)?
+    assert final_log.is_finite()
+    assert (glog.read(xl)?.item()? - 1.0).abs() < 1.0e-3
+
+    // Validation & foreign graph guards.
+    assert (try Lbfgs.new(mut g0, l0, LbfgsConfig { lr: 0.0 })) is .Err(.InvalidHyperparameter)
+    assert (try Lbfgs.new(mut g0, l0, LbfgsConfig { history_size: 0 })) is .Err(.InvalidHyperparameter)
+    assert (try Lbfgs.new(mut g0, l0, LbfgsConfig { c1: 0.5 })) is .Err(.InvalidHyperparameter)
+    assert (try Lbfgs.new(mut g0, l0, LbfgsConfig { shrink: 1.0 })) is .Err(.InvalidHyperparameter)
+    assert (try opt.step(mut g0)) is .Err(.ForeignNode)
+    opt.reset_history()
+    assert opt.history_len() == 0
+}
+
+// --- EMA tests ---
+
+test "Ema tracks exact shadow weights, swaps via apply_to, and restores cleanly" {
+    let g = Graph.new()
+    let w = g.parameter(Tensor.new([2], [1.0, 2.0])?)
+    let b = g.parameter(Tensor.scalar(10.0))
+
+    let ema = Ema.new(g, 0.5)?
+    assert ema.decay() == 0.5
+    assert ema.updates() == 0
+    assert !ema.is_applied()
+    assert ema.shadow_values().len() == 2
+    assert ema.shadow_values()[0].data().eq([1.0, 2.0])
+    assert ema.shadow_values()[1].data().eq([10.0])
+
+    // Update 1: w -> [3.0, 6.0], b -> 2.0 => shadow_w = [2.0, 4.0], shadow_b = 6.0
+    g.assign(w, Tensor.new([2], [3.0, 6.0])?)?
+    g.assign(b, Tensor.scalar(2.0))?
+    ema.update(g)?
+    assert ema.updates() == 1
+    assert ema.shadow_values()[0].data().eq([2.0, 4.0])
+    assert ema.shadow_values()[1].data().eq([6.0])
+
+    // Apply shadow weights to graph (verify double apply_to preserves original backup!).
+    ema.apply_to(mut g)?
+    assert ema.is_applied()
+    assert g.read(w)?.data().eq([2.0, 4.0])
+    assert g.read(b)?.item()? == 6.0
+    ema.apply_to(mut g)?
+    assert g.read(w)?.data().eq([2.0, 4.0])
+
+    // Restore original training weights bit-for-bit.
+    ema.restore(mut g)?
+    assert !ema.is_applied()
+    assert g.read(w)?.data().eq([3.0, 6.0])
+    assert g.read(b)?.item()? == 2.0
+
+    // Custom decay update.
+    g.assign(w, Tensor.new([2], [10.0, 20.0])?)?
+    ema.update_with_decay(g, 0.75)?
+    // 0.75 * [2, 4] + 0.25 * [10, 20] = [4.0, 8.0]
+    assert ema.shadow_values()[0].data().eq([4.0, 8.0])
+
+    // Validation & foreign graph guards.
+    assert (try Ema.new(g, 1.0)) is .Err(.InvalidHyperparameter)
+    assert (try Ema.new(g, -0.1)) is .Err(.InvalidHyperparameter)
+    let empty = Graph.new()
+    assert (try Ema.new(empty, 0.9)) is .Err(.NoParameters)
+    assert (try ema.update(empty)) is .Err(.ForeignNode)
+    assert (try ema.apply_to(mut empty)) is .Err(.ForeignNode)
+    assert (try ema.restore(mut empty)) is .Err(.ForeignNode)
+}
+
+// --- AmpTrainer tests ---
+
+test "AmpTrainer scales loss, unscales gradients, converges, and grows scale on finite streaks" {
+    let g = Graph.new()
+    let x = g.parameter(Tensor.scalar(4.0))
+    let loss = g.square(x)?
+    let scaler = GradScaler.new(1024.0, 2.0, 0.5, 3)?
+    let amp = AmpTrainer.new(mut g, loss, .Sgd { lr: 0.1 }, TrainConfig {}, scaler)?
+
+    // Reference unscaled graph for exact parity check.
+    let g_ref = Graph.new()
+    let x_ref = g_ref.parameter(Tensor.scalar(4.0))
+    let loss_ref = g_ref.square(x_ref)?
+    g_ref.minimize(loss_ref, .Sgd { lr: 0.1 })?
+
+    // 3 finite steps -> scale grows from 1024.0 to 2048.0 on step 3!
+    for i in 0..3 {
+        let out = amp.step(mut g)?
+        let ref_loss = g_ref.train_step()?
+        assert out.stepped
+        assert (out.loss - ref_loss).abs() < 1.0e-4
+        assert (g.read(x)?.item()? - g_ref.read(x_ref)?.item()?).abs() < 1.0e-5
+        if i < 2 {
+            assert out.scale == 1024.0
+        } else {
+            assert out.scale == 2048.0
+        }
+    }
+    assert amp.applied_steps() == 3 && amp.skipped_steps() == 0
+    assert amp.current_scale() == 2048.0
+}
+
+test "AmpTrainer skips overflow steps atomically, backs off scale, and recovers even with Value clip" {
+    // Choose initial scale = 1.0e35 with grad = 2 * 5.0e4 = 1.0e5 -> scaled grad = 1.0e40 (+Inf)!
+    // Also test with GradClip.Value(1000.0) to prove +Inf is NOT masked by value clipping.
+    let g = Graph.new()
+    let x = g.parameter(Tensor.scalar(5.0e4))
+    let loss = g.square(x)?
+    let scaler = GradScaler.new(1.0e35, 2.0, 0.25, 2)?
+    let amp = AmpTrainer.new(
+        mut g,
+        loss,
+        .Adam { lr: 10.0 },
+        TrainConfig { clip: .Value(1000.0) },
+        scaler,
+    )?
+
+    // First steps overflow: weights stay untouched, skipped_steps increases, scale backs off!
+    let first = amp.step(mut g)?
+    assert !first.stepped
+    assert g.read(x)?.item()? == 5.0e4
+    assert amp.skipped_steps() == 1 && amp.applied_steps() == 0
+    assert first.scale < 1.0e35
+
+    // Keep stepping: backoff shrinks scale until scaled_loss & scaled_grad become finite, then recovers!
+    let recovered = false
+    for _ in 0..40 {
+        let out = amp.step(mut g)?
+        if out.stepped {
+            recovered = true
+            break
+        }
+    }
+    assert recovered
+    assert amp.applied_steps() >= 1 && amp.skipped_steps() >= 1
+    assert g.read(x)?.item()? < 5.0e4
+
+    // External gradient slice unscaling helper delegates to GradScaler.
+    let host_grads: [f32; 2] = [amp.current_scale() * 2.0, amp.current_scale() * -3.0]
+    assert amp.unscale_slice(mut host_grads)
+    assert (host_grads[0] - 2.0).abs() < 1.0e-4
+    assert (host_grads[1] - -3.0).abs() < 1.0e-4
+}
+
+test "AmpTrainer.new_groups works with parameter groups and gradient accumulation" {
+    let g = Graph.new()
+    let w = g.parameter(Tensor.new([2, 2], [2.0, -2.0, 1.0, -1.0])?)
+    let b = g.parameter(Tensor.new([2], [1.0, -1.0])?)
+    let loss = g.add(g.mean(g.square(w)?)?, g.mean(g.square(b)?)?)?
+    let groups = split_weight_decay_groups(
+        g,
+        .Adam { lr: 0.1, weight_decay: 0.01 },
+        .Adam { lr: 0.1, weight_decay: 0.0 },
+    )
+    let scaler = GradScaler.new(256.0, 2.0, 0.5, 2)?
+    let amp = AmpTrainer.new_groups(
+        mut g, loss, groups, TrainConfig { accum_steps: 2 }, scaler,
+    )?
+
+    // Micro-batch 1: accumulates without stepping scaler.
+    let s1 = amp.step(mut g)?
+    assert !s1.stepped && amp.applied_steps() == 0 && s1.scale == 256.0
+
+    // Micro-batch 2: applies update and increments applied_steps.
+    let s2 = amp.step(mut g)?
+    assert s2.stepped && amp.applied_steps() == 1 && s2.scale == 256.0
+    assert s2.loss.is_finite()
+}
+
+test "activation checkpointing wires into AmpTrainer and Lbfgs with parity and lower peak memory" {
+    // 1. AmpTrainer.new with checkpoint_segment vs plain.
+    let (gp, gc, lp, lc) = opt_build_ckpt_mlp_pair(5, 16, 8, 16, false, 6601)?
+    let scaler = GradScaler.new(256.0, 2.0, 0.5, 4)?
+    let amp_p = AmpTrainer.new(mut gp, lp, .Adam { lr: 0.01 }, TrainConfig {}, scaler)?
+    let amp_c = AmpTrainer.new(mut gc, lc, .Adam { lr: 0.01 }, TrainConfig {}, scaler)?
+    assert gc.memory_stats([])?.peak_bytes < gp.memory_stats([])?.peak_bytes
+    for _ in 0..2 {
+        let op = amp_p.step(mut gp)?
+        let oc = amp_c.step(mut gc)?
+        assert op.stepped && oc.stepped
+        assert (op.loss - oc.loss).abs() < 1.0e-5
+    }
+
+    // 2. Lbfgs.new with checkpoint_segment vs plain.
+    let (glp, glc, llp, llc) = opt_build_ckpt_mlp_pair(5, 16, 8, 16, false, 6601)?
+    let opt_p = Lbfgs.new(mut glp, llp, LbfgsConfig { history_size: 4 })?
+    let opt_c = Lbfgs.new(mut glc, llc, LbfgsConfig { history_size: 4 })?
+    let p_outs: Vec<Node> = [llp]
+    for gn in opt_p.grad_nodes { p_outs.push(gn) }
+    let c_outs: Vec<Node> = [llc]
+    for gn in opt_c.grad_nodes { c_outs.push(gn) }
+    assert glc.memory_stats(c_outs)?.peak_bytes < glp.memory_stats(p_outs)?.peak_bytes
+    for _ in 0..2 {
+        assert (opt_p.step(mut glp)? - opt_c.step(mut glc)?).abs() < 1.0e-5
+    }
+}
+
+test "state serialization round-trips GradScaler, ReduceOnPlateau, Ema, Lbfgs, and AmpTrainer" {
+    // 1. GradScaler round-trip mid-streak + corruption check.
+    let sc1 = GradScaler.new(512.0, 2.0, 0.5, 3)?
+    sc1.update(false)
+    sc1.update(false)
+    let sc_bytes = sc1.to_bytes()
+    let sc2 = GradScaler.from_bytes(sc_bytes)?
+    assert sc2 == sc1
+    // One more finite step should trigger growth on both!
+    sc1.update(false)
+    sc2.update(false)
+    assert sc1.current_scale() == 1024.0 && sc2.current_scale() == 1024.0
+    let sc_bad = sc_bytes.clone()
+    sc_bad[0] = sc_bad[0] ^ 1u8
+    assert (try GradScaler.from_bytes(sc_bad)) is .Err(.BadCheckpoint)
+
+    // 2. ReduceOnPlateau round-trip mid-patience + corruption check.
+    let rp1 = ReduceOnPlateau.new(0.1, 0.5, 2, 0.001, 0.01)?
+    let _ = rp1.step(1.0)
+    let _ = rp1.step(1.0)
+    let _ = rp1.step(1.0)
+    let rp_bytes = rp1.to_bytes()
+    let rp2 = ReduceOnPlateau.from_bytes(rp_bytes)?
+    assert rp1.step(1.0) == rp2.step(1.0)
+    assert rp2.current_lr() == 0.05
+    let rp_bad = rp_bytes.clone()
+    rp_bad[rp_bad.len() - 1] = rp_bad[rp_bad.len() - 1] ^ 1u8
+    assert (try ReduceOnPlateau.from_bytes(rp_bad)) is .Err(.BadCheckpoint)
+
+    // 3. Ema save_state/load_state (unapplied & applied) + state_dict/load_state_dict.
+    let ge = Graph.new()
+    let ew = ge.named_parameter("w", Tensor.new([2], [1.0, 2.0])?)?
+    let eb = ge.named_parameter("b", Tensor.scalar(4.0))?
+    let ema1 = Ema.new(ge, 0.5)?
+    ge.assign(ew, Tensor.new([2], [5.0, 6.0])?)?
+    ge.assign(eb, Tensor.scalar(8.0))?
+    ema1.update(ge)?
+    ema1.apply_to(mut ge)?
+    let ema_bytes = ema1.save_state()?
+    let ema_sd = ema1.state_dict(ge)?
+    assert ema_sd.tensor("w")?.data().eq([3.0, 4.0])
+
+    let ema2 = Ema.new(ge, 0.9)?
+    ema2.load_state(ema_bytes)?
+    assert ema2.decay() == 0.5 && ema2.updates() == 1 && ema2.is_applied()
+    assert ema2.shadow_values()[0].data().eq([3.0, 4.0])
+    ema2.restore(mut ge)?
+    assert ge.read(ew)?.data().eq([5.0, 6.0])
+    assert ge.read(eb)?.item()? == 8.0
+    let ema3 = Ema.new(ge, 0.5)?
+    ema3.load_state_dict(ge, ema_sd)?
+    assert ema3.shadow_values()[0].data().eq([3.0, 4.0])
+
+    // 4. Lbfgs save_state/load_state mid-optimization.
+    let (gl1, _, loss1) = adv_rosenbrock_graph([-1.2, 1.0])?
+    let lbfgs1 = Lbfgs.new(mut gl1, loss1, LbfgsConfig { history_size: 6 })?
+    for _ in 0..4 { let _ = lbfgs1.step(mut gl1)? }
+    assert lbfgs1.history_len() > 0
+    let lb_w = gl1.weights()?
+    let lb_s = lbfgs1.save_state()?
+
+    let (gl2, _, loss2) = adv_rosenbrock_graph([0.0, 0.0])?
+    let lbfgs2 = Lbfgs.new(mut gl2, loss2, LbfgsConfig { history_size: 6 })?
+    gl2.restore(lb_w)?
+    lbfgs2.load_state(lb_s)?
+    assert lbfgs2.steps() == lbfgs1.steps() && lbfgs2.history_len() == lbfgs1.history_len()
+    for _ in 0..3 {
+        assert lbfgs1.step(mut gl1)? == lbfgs2.step(mut gl2)?
+    }
+
+    // 5. AmpTrainer save_state/load_state alongside Graph.checkpoint().
+    let ga1 = Graph.new()
+    let xa1 = ga1.parameter(Tensor.scalar(4.0))
+    let amp1 = AmpTrainer.new(
+        mut ga1,
+        ga1.square(xa1)?,
+        .Adam { lr: 0.1 },
+        TrainConfig {},
+        GradScaler.new(1024.0, 2.0, 0.5, 2)?,
+    )?
+    let _ = amp1.step(mut ga1)?
+    let amp_ckpt = ga1.checkpoint()?
+    let amp_bytes = amp1.save_state()
+
+    let ga2 = Graph.new()
+    let xa2 = ga2.parameter(Tensor.scalar(0.0))
+    let amp2 = AmpTrainer.new(
+        mut ga2,
+        ga2.square(xa2)?,
+        .Adam { lr: 0.1 },
+        TrainConfig {},
+        GradScaler.new(64.0, 2.0, 0.5, 5)?,
+    )?
+    ga2.restore(amp_ckpt)?
+    amp2.load_state(mut ga2, amp_bytes)?
+    assert amp2.current_scale() == amp1.current_scale()
+    assert amp2.applied_steps() == amp1.applied_steps()
+    let o1 = amp1.step(mut ga1)?
+    let o2 = amp2.step(mut ga2)?
+    assert o1 == o2
+}
+
+test "Lbfgs rolls back params on post-line-search NonFinite gradient and clears converged on reuse" {
+    // 1. f(x) = sqrt(x) from x0 = 0.25: line search accepts x1 = 0.0 (f(0) = 0 finite),
+    //    then post-line-search gradient 1/(2*sqrt(0)) = +Inf fails .NonFinite -> x MUST roll back to 0.25!
+    let gs = Graph.new()
+    let xs = gs.parameter(Tensor.scalar(0.25))
+    let ls = gs.sqrt(xs)?
+    let opt_s = Lbfgs.new(mut gs, ls, LbfgsConfig { lr: 0.25, max_line_search: 5 })?
+    assert (try opt_s.step(mut gs)) is .Err(.NonFinite)
+    assert gs.read(xs)?.item()? == 0.25
+
+    // 2. Multi-batch reuse: converging on target=2.0 sets converged=true; changing target=5.0
+    //    and calling optimize must clear converged and solve to 5.0 cleanly!
+    let gb = Graph.new()
+    let xb = gb.parameter(Tensor.scalar(0.0))
+    let tgt = gb.data(Tensor.scalar(2.0))
+    let lb = gb.square(gb.sub(xb, tgt)?)?
+    let opt_b = Lbfgs.new(mut gb, lb, LbfgsConfig { history_size: 4 })?
+    let _ = opt_b.optimize(mut gb, 15)?
+    assert opt_b.is_converged()
+    assert (gb.read(xb)?.item()? - 2.0).abs() < 1.0e-4
+
+    // reset_history must also clear converged.
+    opt_b.reset_history()
+    assert !opt_b.is_converged()
+
+    // Re-converge on target=2.0 so converged==true, then switch target=5.0 WITHOUT reset_history.
+    let _ = opt_b.optimize(mut gb, 10)?
+    assert opt_b.is_converged()
+    gb.assign(tgt, Tensor.scalar(5.0))?
+    let final_b = opt_b.optimize(mut gb, 20)?
+    assert final_b < 1.0e-6
+    assert (gb.read(xb)?.item()? - 5.0).abs() < 1.0e-3
+}
+
+priv fn adv_signed_packet(magic: u64, fill: (mut Vec<u8>) -> ()) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push_u64_le(magic)
+    fill(mut buf)
+    let crc = std.hash.crc32(buf)
+    buf.push_u32_le(crc)
+    buf
+}
+
+priv fn adv_plateau_packet(
+    lr: f32,
+    min_lr: f32,
+    patience: u64,
+    best: f32,
+    bad_epochs: u64,
+    has_best: u8,
+) -> Vec<u8> {
+    adv_signed_packet(CW_PLATEAU_MAGIC) { mut buf =>
+        buf.push_u32_le(lr.to_bits())
+        buf.push_u32_le(0.5f32.to_bits())
+        buf.push_u64_le(patience)
+        buf.push_u32_le(min_lr.to_bits())
+        buf.push_u32_le(0.0f32.to_bits())
+        buf.push_u32_le(best.to_bits())
+        buf.push_u64_le(bad_epochs)
+        buf.push(has_best)
+    }
+}
+
+priv fn adv_push_scaler(mut buf: Vec<u8>, interval: u64, tracker: u64) {
+    buf.push_u32_le(1024.0f32.to_bits())
+    buf.push_u32_le(2.0f32.to_bits())
+    buf.push_u32_le(0.5f32.to_bits())
+    buf.push_u64_le(interval)
+    buf.push_u64_le(tracker)
+}
+
+test "Serialization handles underflowed ReduceOnPlateau lr=0, bounds counters, and guards Lbfgs OOM" {
+    // 1. ReduceOnPlateau decayed until f32 lr underflows to 0.0 round-trips cleanly.
+    let rp = ReduceOnPlateau.new(1.0e-35, 0.1, 0, 0.0, 0.0)?
+    for _ in 0..20 { let _ = rp.step(1.0) }
+    assert rp.current_lr() == 0.0
+    let rp_zero_bytes = rp.to_bytes()
+    let rp_restored = ReduceOnPlateau.from_bytes(rp_zero_bytes)?
+    assert rp_restored.current_lr() == 0.0
+    assert rp_restored.step(1.0) == 0.0
+
+    // lr == 0.0 with min_lr > 0.0 must still fail .BadCheckpoint.
+    let bad_zero = adv_plateau_packet(0.0, 1.0e-4, 1, std.f32.INFINITY, 0, 0u8)
+    assert (try ReduceOnPlateau.from_bytes(bad_zero)) is .Err(.BadCheckpoint)
+
+    // 2. Crafted GradScaler payload with growth_tracker == growth_interval or u64.MAX fails .BadCheckpoint.
+    for bad_tracker in [3u64, std.u64.MAX] {
+        let gs_bad = adv_signed_packet(CW_GRAD_SCALER_MAGIC) { mut buf =>
+            adv_push_scaler(mut buf, 3, bad_tracker)
+        }
+        assert (try GradScaler.from_bytes(gs_bad)) is .Err(.BadCheckpoint)
+    }
+
+    // 3. Crafted ReduceOnPlateau payload with bad_epochs > patience or u64.MAX fails .BadCheckpoint.
+    for (pat, bad_ep) in [(2u64, 3u64), (std.u64.MAX, std.u64.MAX)] {
+        let rp_bad = adv_plateau_packet(0.1, 0.0, pat, 1.0, bad_ep, 1u8)
+        assert (try ReduceOnPlateau.from_bytes(rp_bad)) is .Err(.BadCheckpoint)
+    }
+
+    // 4. Crafted tiny Lbfgs payload with huge m = 10_000_000 fails .BadCheckpoint before allocating.
+    let g_lb = Graph.new()
+    let x_lb = g_lb.parameter(Tensor.scalar(1.0))
+    let opt_lb = Lbfgs.new(
+        mut g_lb,
+        g_lb.square(x_lb)?,
+        LbfgsConfig { history_size: 10_000_000 },
+    )?
+    let lb_bad = adv_signed_packet(CW_LBFGS_MAGIC) { mut buf =>
+        buf.push_u64_le(1)
+        buf.push_u64_le(10_000_000)
+        buf.push_u64_le(0)
+        buf.push(0u8)
+        buf.push_u64_le(10_000_000)
+    }
+    assert (try opt_lb.load_state(lb_bad)) is .Err(.BadCheckpoint)
+
+    // 5. AmpTrainer.load_state also rejects growth_tracker >= growth_interval, and
+    //    AmpTrainer with GradClip.Norm backs off cleanly on scaled gradient overflow (+Inf).
+    let g_amp = Graph.new()
+    let x_amp = g_amp.parameter(Tensor.scalar(5.0e4))
+    let amp_norm = AmpTrainer.new(
+        mut g_amp,
+        g_amp.square(x_amp)?,
+        .Sgd { lr: 0.1 },
+        TrainConfig { clip: .Norm { max_norm: 1.0, epsilon: 1.0e-6 } },
+        GradScaler.new(1.0e35, 2.0, 0.25, 2)?,
+    )?
+    let bad_amp = adv_signed_packet(CW_AMP_MAGIC) { mut buf =>
+        buf.push_u64_le(0)
+        buf.push_u64_le(0)
+        adv_push_scaler(mut buf, 2, std.u64.MAX)
+    }
+    assert (try amp_norm.load_state(mut g_amp, bad_amp)) is .Err(.BadCheckpoint)
+
+    // Overflow with GradClip.Norm must NOT silently zero out gradients; AmpTrainer must skip & back off!
+    let step_ov = amp_norm.step(mut g_amp)?
+    assert !step_ov.stepped && amp_norm.skipped_steps() == 1 && step_ov.scale < 1.0e35
+    assert g_amp.read(x_amp)?.item()? == 5.0e4
+}
+
+// --- GradScaler ---
+
+test "GradScaler validates hyperparameters, scales, unscales, grows, and backs off" {
+    // Invalid hyperparameters fail.
+    assert (try GradScaler.new(0.0, 2.0, 0.5, 10)) is .Err(.InvalidHyperparameter)
+    assert (try GradScaler.new(-1.0, 2.0, 0.5, 10)) is .Err(.InvalidHyperparameter)
+    assert (try GradScaler.new(std.f32.NAN, 2.0, 0.5, 10)) is .Err(.InvalidHyperparameter)
+    assert (try GradScaler.new(1024.0, 1.0, 0.5, 10)) is .Err(.InvalidHyperparameter)
+    assert (try GradScaler.new(1024.0, 2.0, 0.0, 10)) is .Err(.InvalidHyperparameter)
+    assert (try GradScaler.new(1024.0, 2.0, 1.0, 10)) is .Err(.InvalidHyperparameter)
+    assert (try GradScaler.new(1024.0, 2.0, 0.5, 0)) is .Err(.InvalidHyperparameter)
+
+    let scaler = GradScaler.new(1024.0, 2.0, 0.5, 3)?
+    assert scaler.current_scale() == 1024.0
+    assert scaler.scale_loss(0.25) == 256.0
+    assert scaler.inv_scale() == 1.0 / 1024.0
+
+    // Finite gradients unscale cleanly and return true.
+    let grads: Vec<f32> = [512.0, -1024.0, 256.0]
+    let ok = scaler.unscale_slice(mut grads.slice_mut(0, 3))
+    assert ok
+    assert grads[0] == 0.5
+    assert grads[1] == -1.0
+    assert grads[2] == 0.25
+
+    // Two finite steps do not grow yet (growth_interval = 3).
+    scaler.update(false)
+    assert scaler.current_scale() == 1024.0
+    scaler.update(false)
+    assert scaler.current_scale() == 1024.0
+    // Third consecutive finite step doubles scale and resets counter.
+    scaler.update(false)
+    assert scaler.current_scale() == 2048.0
+
+    // Two more finite steps then an overflow resets streak and halves scale.
+    scaler.update(false)
+    scaler.update(false)
+    assert scaler.current_scale() == 2048.0
+
+    let bad_grads: Vec<f32> = [2048.0, std.f32.INFINITY, -4096.0]
+    let ok_inf = scaler.unscale_slice(mut bad_grads.slice_mut(0, 3))
+    assert !ok_inf
+    assert bad_grads[0] == 1.0
+    assert bad_grads[2] == -2.0
+    scaler.update(!ok_inf)
+    assert scaler.current_scale() == 1024.0
+
+    // NaN gradient also triggers backoff.
+    let nan_grads: Vec<f32> = [std.f32.NAN, 1024.0]
+    assert !scaler.unscale_slice(mut nan_grads.slice_mut(0, 2))
+    scaler.update(true)
+    assert scaler.current_scale() == 512.0
+
+    // Streak was reset by overflow: needs 3 full finite steps again to grow.
+    scaler.update(false)
+    scaler.update(false)
+    assert scaler.current_scale() == 512.0
+    scaler.update(false)
+    assert scaler.current_scale() == 1024.0
+
+    // Scale stays finite at extreme upper and lower bounds.
+    let huge = GradScaler.new(std.f32.MAX / 1.5, 2.0, 0.5, 1)?
+    huge.update(false)
+    assert huge.current_scale().is_finite()
+    assert huge.current_scale() == std.f32.MAX / 1.5
+    let huge_g: Vec<f32> = [huge.current_scale()]
+    assert huge.unscale_slice(mut huge_g.slice_mut(0, 1))
+    assert (huge_g[0] - 1.0).abs() < 1.0e-6
+
+    let tiny = GradScaler.new(std.f32.MIN_POSITIVE, 2.0, 0.5, 1)?
+    tiny.update(true)
+    assert tiny.current_scale() == std.f32.MIN_POSITIVE
+    assert tiny.inv_scale().is_finite()
+
+    // Empty slice and overflow during unscaling when scale < 1.
+    let empty: Vec<f32> = []
+    assert scaler.unscale_slice(mut empty.slice_mut(0, 0))
+    let small = GradScaler.new(0.25, 2.0, 0.5, 1)?
+    let overflow_g: Vec<f32> = [std.f32.MAX]
+    assert !small.unscale_slice(mut overflow_g.slice_mut(0, 1))
+    let neg_inf_g: Vec<f32> = [std.f32.NEG_INFINITY]
+    assert !scaler.unscale_slice(mut neg_inf_g.slice_mut(0, 1))
+}

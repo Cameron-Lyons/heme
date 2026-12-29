@@ -1,5 +1,5 @@
 // C11 dlopen/dlsym FFI bridge between Blood (`cuda/abi.blood`) and native HAL libraries.
-#include "native/api.h"
+#include "api.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>

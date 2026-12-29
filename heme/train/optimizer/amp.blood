@@ -1,0 +1,258 @@
+/// Mixed-precision training utilities: `GradScaler` dynamic loss scaling and `AmpTrainer`.
+namespace heme
+
+// --- Mixed-precision dynamic loss scaler ---
+
+/// Dynamic loss scaler for mixed-precision (`f16`/`bf16`) training.
+@derive(Copy, Eq, Show)
+pub struct GradScaler {
+    priv scale: f32
+    priv growth_factor: f32
+    priv backoff_factor: f32
+    priv growth_interval: u64
+    priv growth_tracker: u64
+}
+
+/// Creates a validated `GradScaler`: `init_scale > 0`, `growth_factor > 1`,
+/// `0 < backoff_factor < 1`, and `growth_interval >= 1`.
+pub fn GradScaler.new(
+    init_scale: f32,
+    growth_factor: f32,
+    backoff_factor: f32,
+    growth_interval: u64,
+) -> GradScaler fails { Error } {
+    if !init_scale.is_finite() || init_scale <= 0.0 { fail .InvalidHyperparameter }
+    if !growth_factor.is_finite() || growth_factor <= 1.0 { fail .InvalidHyperparameter }
+    if !backoff_factor.is_finite() || backoff_factor <= 0.0 || backoff_factor >= 1.0 {
+        fail .InvalidHyperparameter
+    }
+    if growth_interval == 0 { fail .InvalidHyperparameter }
+    GradScaler {
+        scale: init_scale,
+        growth_factor,
+        backoff_factor,
+        growth_interval,
+        growth_tracker: 0,
+    }
+}
+
+/// Scales a scalar loss by the current loss scale factor.
+pub fn GradScaler.scale_loss(scaler: GradScaler, loss: f32) -> f32 {
+    loss * scaler.scale
+}
+
+/// Reciprocal of the current loss scale factor.
+pub fn GradScaler.inv_scale(scaler: GradScaler) -> f32 {
+    1.0 / scaler.scale
+}
+
+/// Divides gradients in-place by the current loss scale. Returns `true` if all
+/// unscaled gradients are finite, or `false` if any `NaN` or infinity occurred.
+pub fn GradScaler.unscale_slice(scaler: GradScaler, mut grads: [f32]) -> bool {
+    let inv = 1.0 / scaler.scale
+    let use_inv = inv >= std.f32.MIN_POSITIVE && inv.is_finite()
+    let all_finite = true
+    for i in 0..grads.len() {
+        let g = if use_inv { grads[i] * inv } else { grads[i] / scaler.scale }
+        grads[i] = g
+        if !g.is_finite() { all_finite = false }
+    }
+    all_finite
+}
+
+/// Updates the dynamic scale after a training step. On overflow (`found_inf`),
+/// backs off immediately and resets the streak counter; otherwise grows the
+/// scale after `growth_interval` consecutive finite steps.
+pub fn GradScaler.update(mut scaler: GradScaler, found_inf: bool) {
+    if found_inf {
+        let next = scaler.scale * scaler.backoff_factor
+        if next >= std.f32.MIN_POSITIVE && next.is_finite() {
+            scaler.scale = next
+        } else {
+            scaler.scale = std.f32.MIN_POSITIVE
+        }
+        scaler.growth_tracker = 0
+    } else {
+        scaler.growth_tracker += 1
+        if scaler.growth_tracker >= scaler.growth_interval {
+            let next = scaler.scale * scaler.growth_factor
+            if next.is_finite() {
+                scaler.scale = next
+            }
+            scaler.growth_tracker = 0
+        }
+    }
+}
+
+/// Current loss scale factor.
+pub fn GradScaler.current_scale(scaler: GradScaler) -> f32 {
+    scaler.scale
+}
+
+// --- Automatic Mixed-Precision Trainer (`AmpTrainer`) ---
+
+/// Result of one `AmpTrainer.step` call.
+@derive(Copy, Eq, Show)
+pub struct AmpStepOutcome {
+    /// Unscaled pre-update loss (or `NaN`/non-finite diagnostic if the step overflowed).
+    pub loss: f32
+    /// `true` if gradients were finite and an optimizer update was committed on this step.
+    pub stepped: bool
+    /// Dynamic loss scale factor after this step's `GradScaler.update`.
+    pub scale: f32
+}
+
+/// Integrates `GradScaler` dynamic loss scaling with `Graph` training steps:
+/// scales the loss before backpropagation, unscales gradients before clipping and
+/// optimizer updates, skips non-finite steps atomically, and adapts the loss scale.
+pub struct AmpTrainer {
+    priv raw_loss: Node
+    priv scale_node: Node
+    priv scaler: GradScaler
+    priv applied: u64
+    priv skipped: u64
+}
+
+priv fn unscale_gradient_groups(
+    mut g: Graph,
+    raw_groups: [Vec<(Node, Node)>],
+    scale_node: Node,
+) -> Vec<Vec<(Node, Node)>> fails { Error } {
+    let out: Vec<Vec<(Node, Node)>> = Vec.with_capacity(raw_groups.len())
+    for pairs in raw_groups {
+        let next_pairs: Vec<(Node, Node)> = Vec.with_capacity(pairs.len())
+        for pair in pairs {
+            let unscaled = g.div(pair.1, scale_node)?
+            next_pairs.push((pair.0, unscaled))
+        }
+        out.push(move next_pairs)
+    }
+    out
+}
+
+priv fn amp_init(
+    mut g: Graph,
+    loss: Node,
+    config: TrainConfig,
+    scaler: GradScaler,
+    single_opt: Option<Optimizer>,
+    groups: [ParamGroup],
+) -> AmpTrainer fails { Error } {
+    if g.shape(loss)?.len() != 0 { fail .NotScalar }
+    let count = g.steps.len()
+    let lr_count = g.lr_nodes.len()
+    errdefer discard_optimizer(mut g, count, lr_count)
+    let scale_node = g.hyperparam(scaler.current_scale())
+    let scaled_loss = g.mul(loss, scale_node)?
+    let gradients = cw_backward_for_training(mut g, scaled_loss)?
+    let (raw_groups, group_opts, multi_group): (
+        Vec<Vec<(Node, Node)>>,
+        Vec<Optimizer>,
+        bool,
+    ) = match single_opt {
+        .Some(optimizer) => {
+            let pairs = collect_all_pairs(g, gradients)
+            if pairs.is_empty() { fail .NoParameters }
+            ([move pairs], [optimizer], false)
+        }
+        .None => {
+            let (group_pairs, opts, total_active) = collect_group_pairs(g, gradients, groups)
+            if total_active == 0 { fail .NoParameters }
+            (move group_pairs, move opts, groups.len() > 1)
+        }
+    }
+    let unscaled = unscale_gradient_groups(mut g, raw_groups, scale_node)?
+    finalize_graph_training(
+        mut g, scaled_loss, unscaled, group_opts, config, multi_group,
+    )?
+    AmpTrainer {
+        raw_loss: loss,
+        scale_node,
+        scaler,
+        applied: 0,
+        skipped: 0,
+    }
+}
+
+/// Configures `g` for dynamic loss-scaled training with a single optimizer.
+pub fn AmpTrainer.new(
+    mut g: Graph,
+    loss: Node,
+    optimizer: Optimizer,
+    config: TrainConfig,
+    scaler: GradScaler,
+) -> AmpTrainer fails { Error } {
+    if g.objective.is_some() { fail .AlreadyConfigured }
+    validate_optimizer(optimizer)?
+    validate_train_config(config)?
+    amp_init(mut g, loss, config, scaler, .Some(optimizer), [])?
+}
+
+/// Configures `g` for dynamic loss-scaled training with multiple parameter groups.
+pub fn AmpTrainer.new_groups(
+    mut g: Graph,
+    loss: Node,
+    groups: [ParamGroup],
+    config: TrainConfig,
+    scaler: GradScaler,
+) -> AmpTrainer fails { Error } {
+    if g.objective.is_some() { fail .AlreadyConfigured }
+    validate_train_config(config)?
+    validate_param_groups(g, groups)?
+    amp_init(mut g, loss, config, scaler, .None, groups)?
+}
+
+/// Runs one dynamically scaled training step on `g`. On overflow or non-finite gradients,
+/// all parameters and optimizer state remain unchanged, `skipped_steps` increments, and
+/// the `GradScaler` backs off automatically.
+pub fn AmpTrainer.step(mut amp: AmpTrainer, mut g: Graph) -> AmpStepOutcome fails { Error } {
+    let _ = g.step(amp.raw_loss)?
+    let _ = g.step(amp.scale_node)?
+    let used_scale = amp.scaler.current_scale()
+    g.set_hyperparam(amp.scale_node, used_scale)?
+
+    let outcome = try g.train_step()
+    match outcome {
+        .Ok(scaled_val) => {
+            let inv = amp.scaler.inv_scale()
+            let raw_val = if inv >= std.f32.MIN_POSITIVE && inv.is_finite() {
+                scaled_val * inv
+            } else {
+                scaled_val / used_scale
+            }
+            let did_update = g.is_update_step()
+            if did_update {
+                amp.scaler.update(false)
+                g.set_hyperparam(amp.scale_node, amp.scaler.current_scale())?
+                amp.applied += 1
+            }
+            AmpStepOutcome {
+                loss: raw_val,
+                stepped: did_update,
+                scale: amp.scaler.current_scale(),
+            }
+        }
+        .Err(.NonFinite) => {
+            let diag_loss = read_state_scalar(g, amp.raw_loss.slot) ?? std.f32.NAN
+            amp.scaler.update(true)
+            g.set_hyperparam(amp.scale_node, amp.scaler.current_scale())?
+            amp.skipped += 1
+            AmpStepOutcome {
+                loss: diag_loss,
+                stepped: false,
+                scale: amp.scaler.current_scale(),
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Unscales an external host gradient slice in place using the trainer's `GradScaler`.
+pub fn AmpTrainer.unscale_slice(amp: AmpTrainer, mut grads: [f32]) -> bool {
+    amp.scaler.unscale_slice(mut grads)
+}
+
+pub fn AmpTrainer.scaler(amp: AmpTrainer) -> GradScaler { amp.scaler }
+pub fn AmpTrainer.current_scale(amp: AmpTrainer) -> f32 { amp.scaler.current_scale() }
+pub fn AmpTrainer.applied_steps(amp: AmpTrainer) -> u64 { amp.applied }
+pub fn AmpTrainer.skipped_steps(amp: AmpTrainer) -> u64 { amp.skipped }

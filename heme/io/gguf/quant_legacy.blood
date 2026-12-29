@@ -1,0 +1,282 @@
+/// Shared GGML block helpers and legacy block quantization codecs (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1).
+namespace heme
+
+priv fn gguf_f32_to_f16_finite(v: f32) -> u16 fails { Error } {
+    if !v.is_finite() { fail .NonFinite }
+    let bits = f32_to_f16_bits(v)
+    if !f16_bits_to_f32(bits).is_finite() { fail .NonFinite }
+    bits
+}
+
+priv fn gguf_check_block_finite(values: [f32], base: u64, count: u64) fails { Error } {
+    for j in 0..count {
+        if !values[base + j].is_finite() { fail .NonFinite }
+    }
+}
+
+priv fn gguf_block_signed_amax_f64(values: [f32], base: u64, count: u64) -> (f64, f64) {
+    let amax: f64 = 0.0
+    let signed_max: f64 = 0.0
+    for i in 0..count {
+        let xi = values[base + i].to_f64()
+        let ax = xi.abs()
+        if ax > amax {
+            amax = ax
+            signed_max = xi
+        }
+    }
+    (amax, signed_max)
+}
+
+priv fn gguf_round_clamp_i32(v: f32, lo: i32, hi: i32) -> i32 {
+    gguf_round_clamp_f64_i32(v.to_f64(), lo, hi)
+}
+
+priv fn gguf_round_clamp_f64_i32(v: f64, lo: i32, hi: i32) -> i32 {
+    if !v.is_finite() {
+        return if v > 0.0 { hi } else { lo }
+    }
+    let q = v.clamp(lo.to_f64(), hi.to_f64()).round().to_i32()
+    if q < lo { lo } else if q > hi { hi } else { q }
+}
+
+priv fn gguf_quantize_q8_0(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 32 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 32
+    let out: Vec<u8> = Vec.with_capacity(blocks * 34)
+    for b in 0..blocks {
+        let base = b * 32
+        gguf_check_block_finite(values, base, 32)?
+        let (amax, _) = gguf_block_signed_amax_f64(values, base, 32)
+        let d_bits = gguf_f32_to_f16_finite(amax.to_f32() / 127.0)?
+        let d_actual = f16_bits_to_f32(d_bits)
+        let inv_d: f32 = if d_actual != 0.0 { 1.0 / d_actual } else { 0.0 }
+        out.push_u16_le(d_bits)
+        for j in 0..32 {
+            let q = (values[base + j] * inv_d).round().clamp(-127.0, 127.0).to_i8()
+            out.push_byte(q.to_u8())
+        }
+    }
+    out
+}
+
+priv fn gguf_dequantize_q8_0(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 32
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    for b in 0..blocks {
+        let off = b * 34
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off))
+        for j in 0..32 {
+            out.push(raw[off + 2 + j].to_i8().to_f32() * d)
+        }
+    }
+    out
+}
+
+// GGML Q4_0 block (32 elements -> 18 bytes): f16 scale `d` + 16 packed bytes.
+// Low nibble of `qs[j]` stores element `j` (0..16); high nibble stores element `j + 16` (16..32),
+// each biased by +8 (`value = (nibble - 8) * d`).
+priv fn gguf_quantize_q4_0(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 32 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 32
+    let out: Vec<u8> = Vec.with_capacity(blocks * 18)
+    for b in 0..blocks {
+        let base = b * 32
+        gguf_check_block_finite(values, base, 32)?
+        let (_, signed_max) = gguf_block_signed_amax_f64(values, base, 32)
+        let d_bits = gguf_f32_to_f16_finite(signed_max.to_f32() / -8.0)?
+        let d_actual = f16_bits_to_f32(d_bits)
+        let inv_d: f32 = if d_actual != 0.0 { 1.0 / d_actual } else { 0.0 }
+        out.push_u16_le(d_bits)
+        for j in 0..16 {
+            let x0 = values[base + j] * inv_d
+            let x1 = values[base + j + 16] * inv_d
+            let q0 = (x0 + 8.5).floor().clamp(0.0, 15.0).to_u8()
+            let q1 = (x1 + 8.5).floor().clamp(0.0, 15.0).to_u8()
+            out.push_byte(q0 | (q1 << 4))
+        }
+    }
+    out
+}
+
+priv fn gguf_dequantize_q4_0(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 32
+    let out = Vec.filled(numel, 0.0f32)
+    for b in 0..blocks {
+        let off = b * 18
+        let base = b * 32
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off))
+        for j in 0..16 {
+            let packed = raw[off + 2 + j]
+            let lo = (packed & 0x0Fu8).to_i32() - 8
+            let hi = (packed >> 4).to_i32() - 8
+            out[base + j] = lo.to_f32() * d
+            out[base + j + 16] = hi.to_f32() * d
+        }
+    }
+    out
+}
+
+// GGML Q4_1 block (32 elements -> 20 bytes): f16 scale `d`, f16 min `m`, 16 packed nibbles.
+// Value = nibble * d + m (split-half layout: low nibble -> j, high nibble -> j + 16).
+priv fn gguf_quantize_q4_1(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 32 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 32
+    let out: Vec<u8> = Vec.with_capacity(blocks * 20)
+    for b in 0..blocks {
+        let base = b * 32
+        gguf_check_block_finite(values, base, 32)?
+        let vmin = values[base]
+        let vmax = vmin
+        for j in 1..32 {
+            let v = values[base + j]
+            if v < vmin { vmin = v }
+            if v > vmax { vmax = v }
+        }
+        let d = ((vmax.to_f64() - vmin.to_f64()) / 15.0).to_f32()
+        let d_bits = gguf_f32_to_f16_finite(d)?
+        let m_bits = gguf_f32_to_f16_finite(vmin)?
+        let d_actual = f16_bits_to_f32(d_bits)
+        let m_actual = f16_bits_to_f32(m_bits)
+        let inv_d: f32 = if d_actual != 0.0 { 1.0 / d_actual } else { 0.0 }
+        out.push_u16_le(d_bits)
+        out.push_u16_le(m_bits)
+        for j in 0..16 {
+            let x0 = (values[base + j] - m_actual) * inv_d
+            let x1 = (values[base + j + 16] - m_actual) * inv_d
+            let q0 = (x0 + 0.5).floor().clamp(0.0, 15.0).to_u8()
+            let q1 = (x1 + 0.5).floor().clamp(0.0, 15.0).to_u8()
+            out.push_byte(q0 | (q1 << 4))
+        }
+    }
+    out
+}
+
+priv fn gguf_dequantize_q4_1(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 32
+    let out = Vec.filled(numel, 0.0f32)
+    for b in 0..blocks {
+        let off = b * 20
+        let base = b * 32
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off))
+        let m = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 2))
+        for j in 0..16 {
+            let packed = raw[off + 4 + j]
+            let lo = (packed & 0x0Fu8).to_i32()
+            let hi = (packed >> 4).to_i32()
+            out[base + j] = lo.to_f32() * d + m
+            out[base + j + 16] = hi.to_f32() * d + m
+        }
+    }
+    out
+}
+
+// GGML Q5_0 block (32 elements -> 22 bytes): f16 `d`, u32 LE `qh` (5th bits), 16 bytes `qs`.
+priv fn gguf_quantize_q5_0(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 32 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 32
+    let out: Vec<u8> = Vec.with_capacity(blocks * 22)
+    for b in 0..blocks {
+        let base = b * 32
+        gguf_check_block_finite(values, base, 32)?
+        let (amax, signed_max) = gguf_block_signed_amax_f64(values, base, 32)
+        let d: f32 = if amax == 0.0 { 0.0 } else { signed_max.to_f32() / -16.0 }
+        let d_bits = gguf_f32_to_f16_finite(d)?
+        let d_actual = f16_bits_to_f32(d_bits)
+        let inv_d: f32 = if d_actual != 0.0 { 1.0 / d_actual } else { 0.0 }
+        let qh: u32 = 0u32
+        let qs: [u8; 16] = [0u8; 16]
+        for j in 0..16 {
+            let xi0 = (values[base + j] * inv_d + 16.5).floor().clamp(0.0, 31.0).to_u32()
+            let xi1 = (values[base + j + 16] * inv_d + 16.5).floor().clamp(0.0, 31.0).to_u32()
+            qs[j] = ((xi0 & 0x0Fu32) | ((xi1 & 0x0Fu32) << 4)).to_u8()
+            qh |= ((xi0 >> 4) & 1u32) << j.to_u32()
+            qh |= ((xi1 >> 4) & 1u32) << (j + 16).to_u32()
+        }
+        out.push_u16_le(d_bits)
+        out.push_u32_le(qh)
+        for j in 0..16 { out.push_byte(qs[j]) }
+    }
+    out
+}
+
+priv fn gguf_dequantize_q5_0(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 32
+    let out = Vec.filled(numel, 0.0f32)
+    for b in 0..blocks {
+        let off = b * 22
+        let base = b * 32
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off))
+        let qh = std.bytes.load_u32_le(raw, off + 2)
+        for j in 0..16 {
+            let packed = raw[off + 6 + j]
+            let xh0 = ((qh >> j.to_u32()) << 4) & 0x10u32
+            let xh1 = (qh >> (j + 12).to_u32()) & 0x10u32
+            let x0 = ((packed & 0x0Fu8).to_u32() | xh0).to_i32() - 16
+            let x1 = ((packed >> 4).to_u32() | xh1).to_i32() - 16
+            out[base + j] = x0.to_f32() * d
+            out[base + j + 16] = x1.to_f32() * d
+        }
+    }
+    out
+}
+
+// GGML Q5_1 block (32 elements -> 24 bytes): f16 `d`, f16 `m`, u32 LE `qh`, 16 bytes `qs`.
+priv fn gguf_quantize_q5_1(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 32 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 32
+    let out: Vec<u8> = Vec.with_capacity(blocks * 24)
+    for b in 0..blocks {
+        let base = b * 32
+        gguf_check_block_finite(values, base, 32)?
+        let vmin = values[base]
+        let vmax = vmin
+        for j in 1..32 {
+            let v = values[base + j]
+            if v < vmin { vmin = v }
+            if v > vmax { vmax = v }
+        }
+        let d = ((vmax.to_f64() - vmin.to_f64()) / 31.0).to_f32()
+        let d_bits = gguf_f32_to_f16_finite(d)?
+        let m_bits = gguf_f32_to_f16_finite(vmin)?
+        let d_actual = f16_bits_to_f32(d_bits)
+        let m_actual = f16_bits_to_f32(m_bits)
+        let inv_d: f32 = if d_actual != 0.0 { 1.0 / d_actual } else { 0.0 }
+        let qh: u32 = 0u32
+        let qs: [u8; 16] = [0u8; 16]
+        for j in 0..16 {
+            let xi0 = ((values[base + j] - m_actual) * inv_d + 0.5).floor().clamp(0.0, 31.0).to_u32()
+            let xi1 = ((values[base + j + 16] - m_actual) * inv_d + 0.5).floor().clamp(0.0, 31.0).to_u32()
+            qs[j] = ((xi0 & 0x0Fu32) | ((xi1 & 0x0Fu32) << 4)).to_u8()
+            qh |= ((xi0 >> 4) & 1u32) << j.to_u32()
+            qh |= ((xi1 >> 4) & 1u32) << (j + 16).to_u32()
+        }
+        out.push_u16_le(d_bits)
+        out.push_u16_le(m_bits)
+        out.push_u32_le(qh)
+        for j in 0..16 { out.push_byte(qs[j]) }
+    }
+    out
+}
+
+priv fn gguf_dequantize_q5_1(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 32
+    let out = Vec.filled(numel, 0.0f32)
+    for b in 0..blocks {
+        let off = b * 24
+        let base = b * 32
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off))
+        let m = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 2))
+        let qh = std.bytes.load_u32_le(raw, off + 4)
+        for j in 0..16 {
+            let packed = raw[off + 8 + j]
+            let xh0 = ((qh >> j.to_u32()) << 4) & 0x10u32
+            let xh1 = (qh >> (j + 12).to_u32()) & 0x10u32
+            let x0 = ((packed & 0x0Fu8).to_u32() | xh0).to_i32()
+            let x1 = ((packed >> 4).to_u32() | xh1).to_i32()
+            out[base + j] = x0.to_f32() * d + m
+            out[base + j + 16] = x1.to_f32() * d + m
+        }
+    }
+    out
+}

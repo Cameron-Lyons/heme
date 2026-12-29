@@ -1,0 +1,295 @@
+/// Reference decoder-only language models: `Gpt2Model` and `LlamaModel`.
+namespace heme
+
+// =========================================================================
+// 3. GPT-2 Causal Language Model (`Gpt2Config`, `Gpt2Model`)
+// =========================================================================
+
+/// Configuration for `Gpt2Model.new`.
+@derive(Copy, Show)
+pub struct Gpt2Config {
+    pub vocab_size: u64
+    pub max_seq_len: u64
+    pub dim: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    pub ffn_dim: u64
+    pub dropout: f32 = 0.0
+    pub norm_epsilon: f32 = 1.0e-5
+    pub tie_weights: bool = true
+}
+
+/// Pre-norm GPT-2 autoregressive Transformer language model with token + learned positional
+/// embeddings, LayerNorm + GELU MLP causal blocks, final LayerNorm, and optional weight-tied
+/// LM head. Scoped names follow `wte`, `wpe`, `h.<i...>`, `ln_f`, and optional `lm_head`.
+pub struct Gpt2Model {
+    pub wte: Embedding
+    pub wpe: LearnedPositionalEmbedding
+    pub embed_dropout: Option<Dropout>
+    pub blocks: Vec<TransformerBlock>
+    pub ln_f: LayerNorm
+    pub lm_head: Option<Linear>
+    pub config: Gpt2Config
+}
+
+pub fn Gpt2Model.new(
+    mut g: Graph,
+    config: Gpt2Config,
+    mut rng: std.rand.Rng,
+) -> Gpt2Model fails { Error } {
+    if config.vocab_size == 0
+        || config.max_seq_len == 0
+        || config.dim == 0
+        || config.num_layers == 0
+        || config.num_heads == 0
+        || config.dim % config.num_heads != 0
+        || config.ffn_dim == 0
+        || !config.dropout.is_finite()
+        || config.dropout < 0.0
+        || config.dropout >= 1.0
+        || !config.norm_epsilon.is_finite()
+        || config.norm_epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let wte = g.with_scope<Embedding, Error>("wte") { mut g =>
+        let e = Embedding.new(mut g, config.vocab_size, config.dim, mut rng)?
+        mdl_name_if_unnamed(mut g, e.weight, "weight")?
+        e
+    }?
+    let wpe = g.with_scope<LearnedPositionalEmbedding, Error>("wpe") { mut g =>
+        let p = LearnedPositionalEmbedding.new(mut g, config.max_seq_len, config.dim, mut rng)?
+        mdl_name_if_unnamed(mut g, p.weight, "weight")?
+        p
+    }?
+    let embed_dropout = cw_opt_dropout(mut g, config.dropout, mut rng)?
+
+    let blk_cfg = TransformerConfig {
+        dim: config.dim,
+        num_heads: config.num_heads,
+        hidden_dim: config.ffn_dim,
+        norm: .LayerNorm,
+        ffn: .Mlp,
+        norm_epsilon: config.norm_epsilon,
+        dropout: config.dropout,
+        bias: true,
+    }
+    let blocks = mdl_scoped_blocks(mut g, "h", config.num_layers, blk_cfg, mut rng)?
+
+    let ln_f = g.with_scope<LayerNorm, Error>("ln_f") { mut g =>
+        let ln = LayerNorm.new(mut g, config.dim, config.norm_epsilon)?
+        mdl_name_layernorm(mut g, ln)?
+        ln
+    }?
+    let lm_head: Option<Linear> = if config.tie_weights {
+        .None
+    } else {
+        .Some(g.with_scope<Linear, Error>("lm_head") { mut g =>
+            let l = Linear.new_no_bias(mut g, config.dim, config.vocab_size, mut rng)?
+            mdl_name_weight_bias(mut g, l.weight, l.bias, l.has_bias)?
+            l
+        }?)
+    }
+
+    Gpt2Model { wte, wpe, embed_dropout, blocks, ln_f, lm_head, config }
+}
+
+/// Allocates one empty `KvCache` per GPT-2 layer for incremental decoding.
+pub fn Gpt2Model.new_caches(model: Gpt2Model) -> Vec<KvCache> {
+    Vec.from_fn(model.blocks.len()) { _ => KvCache.new() }
+}
+
+priv fn mdl_project_lm_head(
+    mut g: Graph,
+    h: Node,
+    embed_weight: Node,
+    lm_head: Option<Linear>,
+) -> Node fails { Error } {
+    match lm_head {
+        .Some(head) => head.forward(mut g, h)?
+        .None => g.matmul(h, g.transpose(embed_weight)?)?
+    }
+}
+
+/// Full causal forward pass over `[B, T]` integer `token_ids` -> `[B, T, vocab_size]` logits.
+pub fn Gpt2Model.forward(
+    model: Gpt2Model,
+    mut g: Graph,
+    token_ids: Node,
+) -> Node fails { Error } {
+    let shape = g.shape(token_ids)?
+    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    let seq_len = shape[1]
+    if seq_len > model.config.max_seq_len {
+        fail .OutOfBounds { axis: 1, index: seq_len }
+    }
+    let tok = model.wte.forward(mut g, token_ids)?
+    let h = model.wpe.add_to(mut g, tok, 0)?
+    if model.embed_dropout is .Some(drop) { h = drop.forward(mut g, h)? }
+    for block in model.blocks {
+        h = block.forward(mut g, h, .Causal)?
+    }
+    let normed = model.ln_f.forward(mut g, h)?
+    mdl_project_lm_head(mut g, normed, model.wte.weight, model.lm_head)?
+}
+
+/// Incremental KV-cached autoregressive decoding step over `[B, T_new]` `token_ids`.
+pub fn Gpt2Model.forward_cached(
+    model: Gpt2Model,
+    mut g: Graph,
+    token_ids: Node,
+    mut caches: [KvCache],
+) -> Node fails { Error } {
+    let offset = mdl_validate_cached_step(
+        g, token_ids, caches, model.blocks.len(), model.config.max_seq_len,
+    )?
+    let tok = model.wte.forward(mut g, token_ids)?
+    let h = model.wpe.add_to(mut g, tok, offset)?
+    if model.embed_dropout is .Some(drop) { h = drop.forward(mut g, h)? }
+    for i in 0..model.blocks.len() {
+        h = model.blocks[i].forward_cached(mut g, h, mut caches[i])?
+    }
+    let normed = model.ln_f.forward(mut g, h)?
+    mdl_project_lm_head(mut g, normed, model.wte.weight, model.lm_head)?
+}
+
+// =========================================================================
+// 4. Llama Causal Language Model (`LlamaConfig`, `LlamaModel`)
+// =========================================================================
+
+/// Configuration for `LlamaModel.new`.
+@derive(Show)
+pub struct LlamaConfig {
+    pub vocab_size: u64
+    pub max_seq_len: u64
+    pub dim: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    pub num_kv_heads: u64
+    pub hidden_dim: u64
+    pub rope_theta: f32 = 10000.0
+    pub norm_epsilon: f32 = 1.0e-5
+    pub dropout: f32 = 0.0
+    pub tie_weights: bool = false
+}
+
+/// Llama-family causal language model with RMSNorm, Grouped-Query Attention (GQA),
+/// Rotary Position Embeddings (RoPE), SwiGLU feed-forward blocks, optional weight tying,
+/// and both full forward & `KvCache` incremental autoregressive decoding.
+/// Scoped names follow `model.embed_tokens`, `model.layers.<i...>`, `model.norm`, and `lm_head`.
+pub struct LlamaModel {
+    pub embed_tokens: Embedding
+    pub layers: Vec<TransformerBlock>
+    pub norm: RMSNorm
+    pub lm_head: Option<Linear>
+    pub rope: RotaryCache
+    pub config: LlamaConfig
+}
+
+pub fn LlamaModel.new(
+    mut g: Graph,
+    config: LlamaConfig,
+    mut rng: std.rand.Rng,
+) -> LlamaModel fails { Error } {
+    if config.vocab_size == 0
+        || config.max_seq_len == 0
+        || config.dim == 0
+        || config.num_layers == 0
+        || config.num_heads == 0
+        || config.num_kv_heads == 0
+        || config.dim % config.num_heads != 0
+        || config.num_heads % config.num_kv_heads != 0
+        || config.hidden_dim == 0
+        || !config.dropout.is_finite()
+        || config.dropout < 0.0
+        || config.dropout >= 1.0
+        || !config.norm_epsilon.is_finite()
+        || config.norm_epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let head_dim = config.dim / config.num_heads
+    let rope = RotaryCache.new(config.max_seq_len, head_dim, config.rope_theta)?
+
+    let (embed_tokens, layers, norm) =
+        g.with_scope<(Embedding, Vec<TransformerBlock>, RMSNorm), Error>("model") { mut g =>
+            let emb = g.with_scope<Embedding, Error>("embed_tokens") { mut g =>
+                let e = Embedding.new(mut g, config.vocab_size, config.dim, mut rng)?
+                mdl_name_if_unnamed(mut g, e.weight, "weight")?
+                e
+            }?
+
+            let blk_cfg = TransformerConfig {
+                dim: config.dim,
+                num_heads: config.num_heads,
+                num_kv_heads: .Some(config.num_kv_heads),
+                hidden_dim: config.hidden_dim,
+                norm: .RmsNorm,
+                ffn: .SwiGlu,
+                norm_epsilon: config.norm_epsilon,
+                dropout: config.dropout,
+                bias: false,
+            }
+            let blks = mdl_scoped_blocks(mut g, "layers", config.num_layers, blk_cfg, mut rng)?
+
+            let final_norm = g.with_scope<RMSNorm, Error>("norm") { mut g =>
+                let rn = RMSNorm.new(mut g, config.dim, config.norm_epsilon)?
+                mdl_name_rmsnorm(mut g, rn)?
+                rn
+            }?
+            (emb, move blks, final_norm)
+        }?
+
+    let lm_head: Option<Linear> = if config.tie_weights {
+        .None
+    } else {
+        .Some(g.with_scope<Linear, Error>("lm_head") { mut g =>
+            let l = Linear.new_no_bias(mut g, config.dim, config.vocab_size, mut rng)?
+            mdl_name_weight_bias(mut g, l.weight, l.bias, l.has_bias)?
+            l
+        }?)
+    }
+
+    LlamaModel { embed_tokens, layers, norm, lm_head, rope, config: config.clone() }
+}
+
+/// Allocates one empty `KvCache` per Llama layer for incremental decoding.
+pub fn LlamaModel.new_caches(model: LlamaModel) -> Vec<KvCache> {
+    Vec.from_fn(model.layers.len()) { _ => KvCache.new() }
+}
+
+/// Full causal forward pass with RoPE over `[B, T]` integer `token_ids` -> `[B, T, vocab_size]`.
+pub fn LlamaModel.forward(
+    model: LlamaModel,
+    mut g: Graph,
+    token_ids: Node,
+) -> Node fails { Error } {
+    let shape = g.shape(token_ids)?
+    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    let seq_len = shape[1]
+    if seq_len > model.config.max_seq_len {
+        fail .OutOfBounds { axis: 1, index: seq_len }
+    }
+    let h = model.embed_tokens.forward(mut g, token_ids)?
+    for layer in model.layers {
+        h = layer.forward_with_rope(mut g, h, .Causal, model.rope)?
+    }
+    let normed = model.norm.forward(mut g, h)?
+    mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+}
+
+/// Incremental RoPE + GQA + `KvCache` autoregressive decoding step over `[B, T_new]` `token_ids`.
+pub fn LlamaModel.forward_cached(
+    model: LlamaModel,
+    mut g: Graph,
+    token_ids: Node,
+    mut caches: [KvCache],
+) -> Node fails { Error } {
+    let _ = mdl_validate_cached_step(
+        g, token_ids, caches, model.layers.len(), model.config.max_seq_len,
+    )?
+    let h = model.embed_tokens.forward(mut g, token_ids)?
+    for i in 0..model.layers.len() {
+        h = model.layers[i].forward_cached_with_rope(mut g, h, mut caches[i], model.rope)?
+    }
+    let normed = model.norm.forward(mut g, h)?
+    mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+}

@@ -1,0 +1,695 @@
+/// Optimizer types (`Optimizer`, `GradClip`, `ParamGroup`, `TrainConfig`, `Update`, `MultiOptimizerStep`),
+/// mutable LR/accumulation metadata queries, validation, and static-graph optimizer primitives.
+namespace heme
+
+/// Weight decay is decoupled from moment estimates across all algorithms.
+/// With nonzero `weight_decay`, `Adam` implements AdamW.
+@derive(Copy, Eq, Show)
+pub enum Optimizer {
+    Sgd {
+        lr: f32
+        momentum: f32 = 0.0
+        weight_decay: f32 = 0.0
+        nesterov: bool = false
+    }
+    Adam {
+        lr: f32 = 0.001
+        beta1: f32 = 0.9
+        beta2: f32 = 0.999
+        epsilon: f32 = 1.0e-8
+        weight_decay: f32 = 0.0
+        amsgrad: bool = false
+    }
+    Rmsprop {
+        lr: f32 = 0.01
+        alpha: f32 = 0.99
+        epsilon: f32 = 1.0e-8
+        momentum: f32 = 0.0
+        weight_decay: f32 = 0.0
+        centered: bool = false
+    }
+    Adagrad {
+        lr: f32 = 0.01
+        epsilon: f32 = 1.0e-10
+        weight_decay: f32 = 0.0
+    }
+    Lion {
+        lr: f32 = 1.0e-4
+        beta1: f32 = 0.9
+        beta2: f32 = 0.99
+        weight_decay: f32 = 0.0
+    }
+    Muon {
+        lr: f32 = 0.02
+        momentum: f32 = 0.95
+        nesterov: bool = true
+        ns_steps: u64 = 5
+        weight_decay: f32 = 0.0
+    }
+}
+
+/// Graph-recorded gradient clipping applied before optimizer updates.
+@derive(Copy, Eq, Show)
+pub enum GradClip {
+    None
+    Value(f32)
+    Norm { max_norm: f32, epsilon: f32 = 1.0e-6 }
+}
+
+/// Parameter subset paired with its own optimizer and mutable learning rate.
+pub struct ParamGroup {
+    pub params: Vec<Node>
+    pub optimizer: Optimizer
+}
+
+/// Training loop options recorded directly into the static computation graph.
+@derive(Copy, Eq, Show)
+pub struct TrainConfig {
+    pub clip: GradClip = .None
+    pub accum_steps: u64 = 1
+}
+
+/// Compute all source nodes at the old parameter values, then swap all
+/// destinations together. Targets are distinct parameter or state leaves.
+@derive(Copy)
+pub struct Update {
+    pub target: Node
+    pub source: Node
+}
+
+/// Independent objective and optimizer step recorded on a shared `Graph`
+/// for alternating multi-objective training (such as GANs or actor-critic).
+pub struct MultiOptimizerStep {
+    priv objective: Node
+    priv updates: Vec<Update>
+    priv lr_nodes: Vec<Node>
+    priv eval_slots: Vec<u64>
+    priv accum_steps: u64
+    priv accum_counter: Option<Node>
+    priv last_updated: Option<Node>
+    priv config_meta: Vec<u64>
+}
+
+// --- Internal metadata encoding on the primary LR leaf ---
+
+priv const TRAIN_META_MAGIC: u64 = 0x4845_4d45_5452_4e31u64
+priv const MAX_ACCUM_STEPS: u64 = 16_777_216u64
+priv const META_NO_SLOT: u64 = std.u64.MAX
+priv const META_HEADER_LEN: u64 = 8
+priv const META_GROUP_STRIDE: u64 = 8
+
+priv fn encode_optimizer_words(opt: Optimizer, count: u64) -> Vec<u64> {
+    match opt {
+        .Sgd { lr, momentum, weight_decay, nesterov } => [
+            0u64,
+            lr.to_bits().to_u64(),
+            momentum.to_bits().to_u64(),
+            weight_decay.to_bits().to_u64(),
+            if nesterov { 1u64 } else { 0u64 },
+            0u64,
+            0u64,
+            count,
+        ]
+        .Adam { lr, beta1, beta2, epsilon, weight_decay, amsgrad } => [
+            1u64,
+            lr.to_bits().to_u64(),
+            beta1.to_bits().to_u64(),
+            beta2.to_bits().to_u64(),
+            epsilon.to_bits().to_u64(),
+            weight_decay.to_bits().to_u64(),
+            if amsgrad { 1u64 } else { 0u64 },
+            count,
+        ]
+        .Rmsprop { lr, alpha, epsilon, momentum, weight_decay, centered } => [
+            2u64,
+            lr.to_bits().to_u64(),
+            alpha.to_bits().to_u64(),
+            epsilon.to_bits().to_u64(),
+            momentum.to_bits().to_u64(),
+            weight_decay.to_bits().to_u64(),
+            if centered { 1u64 } else { 0u64 },
+            count,
+        ]
+        .Adagrad { lr, epsilon, weight_decay } => [
+            3u64,
+            lr.to_bits().to_u64(),
+            epsilon.to_bits().to_u64(),
+            weight_decay.to_bits().to_u64(),
+            0u64,
+            0u64,
+            0u64,
+            count,
+        ]
+        .Lion { lr, beta1, beta2, weight_decay } => [
+            4u64,
+            lr.to_bits().to_u64(),
+            beta1.to_bits().to_u64(),
+            beta2.to_bits().to_u64(),
+            weight_decay.to_bits().to_u64(),
+            0u64,
+            0u64,
+            count,
+        ]
+        .Muon { lr, momentum, nesterov, ns_steps, weight_decay } => [
+            5u64,
+            lr.to_bits().to_u64(),
+            momentum.to_bits().to_u64(),
+            if nesterov { 1u64 } else { 0u64 },
+            ns_steps,
+            weight_decay.to_bits().to_u64(),
+            0u64,
+            count,
+        ]
+    }
+}
+
+priv fn encode_train_metadata(
+    config: TrainConfig,
+    accum_counter: Option<Node>,
+    last_updated: Option<Node>,
+    group_opts: [Optimizer],
+    group_counts: [u64],
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(META_HEADER_LEN + group_opts.len() * META_GROUP_STRIDE)
+    out.push(TRAIN_META_MAGIC)
+    out.push(config.accum_steps)
+    out.push(if accum_counter is .Some(n) { n.slot } else { META_NO_SLOT })
+    out.push(if last_updated is .Some(n) { n.slot } else { META_NO_SLOT })
+    match config.clip {
+        .None => {
+            out.push(0u64)
+            out.push(0u64)
+            out.push(0u64)
+        }
+        .Value(limit) => {
+            out.push(1u64)
+            out.push(limit.to_bits().to_u64())
+            out.push(0u64)
+        }
+        .Norm { max_norm, epsilon } => {
+            out.push(2u64)
+            out.push(max_norm.to_bits().to_u64())
+            out.push(epsilon.to_bits().to_u64())
+        }
+    }
+    out.push(group_opts.len())
+    for i in 0..group_opts.len() {
+        for word in encode_optimizer_words(group_opts[i], group_counts[i]) {
+            out.push(word)
+        }
+    }
+    out
+}
+
+priv fn train_metadata_slice(g: Graph) -> Option<[u64]> from { g } {
+    for node in g.lr_nodes {
+        let slot = node.slot
+        if slot >= g.steps.len() { continue }
+        let meta = g.steps[slot].right_strides.view_of()
+        if meta.len() >= META_HEADER_LEN && meta[0] == TRAIN_META_MAGIC {
+            return .Some(meta)
+        }
+    }
+    .None
+}
+
+// --- Graph inspection, mutable LR, hyperparameter, and accumulation queries ---
+
+pub fn Graph.parameters(g: Graph) -> Vec<Node> {
+    [step.node for step in g.steps if step.op is .Leaf(.Parameter)]
+}
+
+pub fn Graph.updates(g: Graph) -> [Update] { g.updates.view_of() }
+
+pub fn Graph.objective(g: Graph) -> Node fails { Error } {
+    let .Some(loss) = g.objective else { fail .NoOptimizer }
+    loss
+}
+
+/// Returns the learning rate of parameter group `group`.
+pub fn Graph.group_lr(g: Graph, group: u64) -> f32 fails { Error } {
+    if g.lr_nodes.is_empty() { fail .NoOptimizer }
+    if group >= g.lr_nodes.len() { fail .OutOfBounds { axis: 0, index: group } }
+    value_at(g.values, g.lr_nodes[group])?.item()?
+}
+
+/// Updates the learning rate of parameter group `group` in place without rebuilding the graph.
+/// Non-negative finite values (including `0.0` during linear warmup) are accepted.
+pub fn Graph.set_group_lr(mut g: Graph, group: u64, lr: f32) fails { Error } {
+    if g.lr_nodes.is_empty() { fail .NoOptimizer }
+    if group >= g.lr_nodes.len() { fail .OutOfBounds { axis: 0, index: group } }
+    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    let node = g.lr_nodes[group]
+    set_scalar_leaf(mut g, node, lr)
+}
+
+/// Returns the primary (group 0) learning rate of the configured optimizer.
+pub fn Graph.lr(g: Graph) -> f32 fails { Error } {
+    g.group_lr(0)?
+}
+
+/// Sets the learning rate across all configured parameter groups in place.
+pub fn Graph.set_lr(mut g: Graph, lr: f32) fails { Error } {
+    if g.lr_nodes.is_empty() { fail .NoOptimizer }
+    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    for i in 0..g.lr_nodes.len() {
+        let node = g.lr_nodes[i]
+        set_scalar_leaf(mut g, node, lr)
+    }
+}
+
+/// Creates a mutable scalar `.Data` leaf for runtime-adjustable hyperparameters.
+pub fn Graph.hyperparam(mut g: Graph, value: f32) -> Node {
+    g.data(Tensor.scalar(value))
+}
+
+/// Mutates a scalar `.Data` hyperparameter leaf in place with zero allocations.
+pub fn Graph.set_hyperparam(mut g: Graph, node: Node, value: f32) fails { Error } {
+    let step = g.step(node)?
+    if !step.shape.is_empty() { fail .NotScalar }
+    if !(step.op is .Leaf(.Data)) { fail .ReadOnly }
+    if !value.is_finite() { fail .InvalidHyperparameter }
+    set_scalar_leaf(mut g, node, value)
+}
+
+/// Number of micro-batches per optimizer update (`1` when accumulation is disabled).
+pub fn Graph.accum_steps(g: Graph) -> u64 {
+    if train_metadata_slice(g) is .Some(meta) { meta[1] } else { 1 }
+}
+
+priv fn read_state_scalar(g: Graph, slot: u64) -> Option<f32> {
+    if slot == META_NO_SLOT || slot >= g.values.len() { return .None }
+    if g.values[slot] is .Some(t) && !t.values.is_empty() {
+        .Some(t.values[0])
+    } else {
+        .None
+    }
+}
+
+/// Number of micro-batches currently accumulated in the active cycle (`0..accum_steps`).
+pub fn Graph.accum_step_count(g: Graph) -> u64 {
+    let .Some(meta) = train_metadata_slice(g) else { return 0 }
+    (read_state_scalar(g, meta[2]) ?? 0.0f32).round().to_u64()
+}
+
+/// True when the most recent training step applied a parameter update (always true for
+/// configured graphs with `accum_steps == 1`, and true on every `accum_steps`-th call
+/// when gradient accumulation is enabled).
+pub fn Graph.is_update_step(g: Graph) -> bool {
+    if g.objective.is_none() { return false }
+    let .Some(meta) = train_metadata_slice(g) else { return true }
+    if meta[1] <= 1 { return true }
+    (read_state_scalar(g, meta[3]) ?? 0.0f32) != 0.0
+}
+
+/// Runs one micro-batch accumulation / training step and returns the micro-batch loss.
+/// Equivalent to `train_step()`, updating weights every `accum_steps` calls.
+pub fn Graph.accumulate_step(mut g: Graph) -> f32 fails { Error } {
+    g.train_step()?
+}
+
+/// Resets partially accumulated micro-batch gradients and the accumulation counter to zero.
+/// No-op when `accum_steps() <= 1`.
+pub fn Graph.reset_accumulation(mut g: Graph) {
+    let counter_slot = META_NO_SLOT
+    let updated_slot = META_NO_SLOT
+    let total_params: u64 = 0
+    if train_metadata_slice(g) is .Some(meta) {
+        if meta[1] <= 1 { return }
+        counter_slot = meta[2]
+        updated_slot = meta[3]
+        let num_groups = meta[7]
+        if meta.len() >= META_HEADER_LEN + num_groups * META_GROUP_STRIDE {
+            for i in 0..num_groups {
+                total_params += meta[META_HEADER_LEN + i * META_GROUP_STRIDE + 7]
+            }
+        }
+    } else {
+        return
+    }
+    if counter_slot != META_NO_SLOT && counter_slot < g.values.len() {
+        set_scalar_leaf(mut g, g.steps[counter_slot].node, 0.0)
+    }
+    if updated_slot != META_NO_SLOT && updated_slot < g.values.len() {
+        set_scalar_leaf(mut g, g.steps[updated_slot].node, 0.0)
+    }
+    let acc_end = std.num.min(2 + total_params, g.updates.len())
+    for i in 2..acc_end {
+        let slot = g.updates[i].target.slot
+        if slot < g.values.len() {
+            if move g.values[slot].take() is .Some(buf) {
+                std.slice.fill(mut buf.values.view_of_mut(), 0.0f32)
+                g.values[slot] = .Some(move buf)
+            }
+        }
+    }
+    g.ready = 0
+}
+
+// --- Hyperparameter validation ---
+
+priv fn valid_decay(v: f32) -> bool { v >= 0.0 && v < 1.0 }
+
+priv fn valid_rate(lr: f32, decay: f32) -> bool {
+    lr > 0.0 && lr.is_finite() && decay >= 0.0 && decay.is_finite()
+}
+
+priv fn optimizer_lr(opt: Optimizer) -> f32 {
+    match opt {
+        .Sgd { lr, .. } => lr
+        .Adam { lr, .. } => lr
+        .Rmsprop { lr, .. } => lr
+        .Adagrad { lr, .. } => lr
+        .Lion { lr, .. } => lr
+        .Muon { lr, .. } => lr
+    }
+}
+
+priv fn validate_optimizer(opt: Optimizer) fails { Error } {
+    let valid = match opt {
+        .Sgd { lr, momentum, weight_decay, .. } => {
+            valid_rate(lr, weight_decay) && valid_decay(momentum)
+        }
+        .Adam { lr, beta1, beta2, epsilon, weight_decay, .. } => {
+            valid_rate(lr, weight_decay) && valid_decay(beta1) && valid_decay(beta2)
+                && epsilon.is_finite() && epsilon > 0.0
+        }
+        .Rmsprop { lr, alpha, epsilon, momentum, weight_decay, .. } => {
+            valid_rate(lr, weight_decay) && valid_decay(alpha) && valid_decay(momentum)
+                && epsilon.is_finite() && epsilon > 0.0
+        }
+        .Adagrad { lr, epsilon, weight_decay } => {
+            valid_rate(lr, weight_decay) && epsilon.is_finite() && epsilon > 0.0
+        }
+        .Lion { lr, beta1, beta2, weight_decay } => {
+            valid_rate(lr, weight_decay) && valid_decay(beta1) && valid_decay(beta2)
+        }
+        .Muon { lr, momentum, ns_steps, weight_decay, .. } => {
+            valid_rate(lr, weight_decay) && valid_decay(momentum) && ns_steps > 0
+        }
+    }
+    if !valid { fail .InvalidHyperparameter }
+}
+
+priv fn validate_clip(clip: GradClip) fails { Error } {
+    let valid = match clip {
+        .None => true
+        .Value(limit) => limit.is_finite() && limit > 0.0
+        .Norm { max_norm, epsilon } => {
+            max_norm.is_finite() && max_norm > 0.0 && epsilon.is_finite() && epsilon > 0.0
+        }
+    }
+    if !valid { fail .InvalidHyperparameter }
+}
+
+priv fn validate_train_config(config: TrainConfig) fails { Error } {
+    validate_clip(config.clip)?
+    if config.accum_steps == 0 || config.accum_steps > MAX_ACCUM_STEPS {
+        fail .InvalidHyperparameter
+    }
+}
+
+// --- Optimizer graph-recording primitives ---
+
+priv fn cw_opt_state_leaf(mut g: Graph, move value: Tensor) -> Node {
+    let node = leaf(mut g, .State, move value)
+    g.steps[node.slot].right_strides = [CW_OPT_STATE_MAGIC]
+    node
+}
+
+priv fn cw_backward_for_training(mut g: Graph, loss: Node) -> Gradients fails { Error } {
+    if !g.segments().is_empty() {
+        g.backward_checkpointed(loss)?
+    } else {
+        g.backward(loss)?
+    }
+}
+
+priv fn stage_into(mut updates: Vec<Update>, target: Node, source: Node) {
+    updates.push(Update { target, source })
+}
+
+priv fn moment_into(
+    mut g: Graph,
+    mut updates: Vec<Update>,
+    current: Node,
+    decay: Node,
+) -> Node fails { Error } {
+    let init = Tensor.zeros(g.shape(current)?)?
+    let previous = cw_opt_state_leaf(mut g, move init)
+    let history = g.mul(previous, decay)?
+    let next = g.add(history, current)?
+    stage_into(mut updates, previous, next)
+    next
+}
+
+// One scalar power per beta shared by every parameter in the group. Advancing
+// the powers is part of the same transaction as updating the weights.
+priv fn correction_into(
+    mut g: Graph,
+    mut updates: Vec<Update>,
+    beta: Node,
+    one: Node,
+) -> Node fails { Error } {
+    let power = cw_opt_state_leaf(mut g, Tensor.scalar(1.0))
+    let next = g.mul(power, beta)?
+    stage_into(mut updates, power, next)
+    g.sub(one, next)?
+}
+
+priv fn coefficient(mut g: Graph, value: f32) -> Option<Node> {
+    if value == 0.0 { .None } else { .Some(g.scalar(value)) }
+}
+
+priv fn descend_into(
+    mut g: Graph,
+    mut updates: Vec<Update>,
+    weight: Node,
+    direction: Node,
+    rate: Node,
+    decay: Option<Node>,
+) fails { Error } {
+    let delta = if decay is .Some(factor) {
+        let penalty = g.mul(weight, factor)?
+        g.add(direction, penalty)?
+    } else {
+        direction
+    }
+    let step = g.mul(delta, rate)?
+    let next = g.sub(weight, step)?
+    stage_into(mut updates, weight, next)
+}
+
+// Quintic Newton-Schulz orthogonalization for 2D+ matrices (Muon).
+priv fn newton_schulz_matrix(
+    mut g: Graph,
+    u: Node,
+    ns_steps: u64,
+    coeff_a: Node,
+    coeff_b: Node,
+    coeff_c: Node,
+    eps: Node,
+) -> Node fails { Error } {
+    let orig_shape = g.shape(u)?.to_vec()
+    let rank = orig_shape.len()
+    let cols = orig_shape[rank - 1]
+    let rows = elements(orig_shape[0..rank - 1])?
+    let mat = if rank == 2 { u } else { g.reshape(u, [rows, cols])? }
+    let transposed = rows > cols
+    let x = if transposed { g.transpose(mat)? } else { mat }
+    // Rescale by max(|x|) before squaring so finite gradients with ||x||_F > sqrt(f32::MAX)
+    // do not overflow `square(x)` to +Inf (which would silently zero out `x / +Inf`),
+    // while non-finite inputs still propagate NaN through `(+Inf)/(+Inf)` or `NaN`.
+    let zero = g.scalar(0.0)
+    let one = g.scalar(1.0)
+    let max_abs = g.max(g.abs(x)?)?
+    let is_pos = g.gt(max_abs, zero)?
+    let safe_max = g.select(is_pos, max_abs, one)?
+    let x_scaled = g.div(x, safe_max)?
+    let sq = g.square(x_scaled)?
+    let sum_sq = g.sum(sq)?
+    let unit_frob = g.sqrt(sum_sq)?
+    let eps_scaled = g.div(eps, safe_max)?
+    let norm = g.add(unit_frob, eps_scaled)?
+    x = g.div(x_scaled, norm)?
+    for _ in 0..ns_steps {
+        let xt = g.transpose(x)?
+        let a_mat = g.matmul(x, xt)?
+        let a2 = g.matmul(a_mat, a_mat)?
+        let b_term = g.mul(a_mat, coeff_b)?
+        let c_term = g.mul(a2, coeff_c)?
+        let b_mat = g.add(b_term, c_term)?
+        let ax = g.mul(x, coeff_a)?
+        let bx = g.matmul(b_mat, x)?
+        x = g.add(ax, bx)?
+    }
+    if transposed { x = g.transpose(x)? }
+    if rows > cols {
+        let aspect = g.scalar((rows.to_f64() / cols.to_f64()).sqrt().to_f32())
+        x = g.mul(x, aspect)?
+    }
+    if rank == 2 { x } else { g.reshape(x, orig_shape)? }
+}
+
+priv fn momentum_direction_into(
+    mut g: Graph,
+    mut updates: Vec<Update>,
+    grad: Node,
+    beta: Option<Node>,
+    nesterov: bool,
+) -> Node fails { Error } {
+    let .Some(b) = beta else { return grad }
+    let vel = moment_into(mut g, mut updates, grad, b)?
+    if nesterov {
+        let lookahead = g.mul(vel, b)?
+        g.add(grad, lookahead)?
+    } else {
+        vel
+    }
+}
+
+priv fn build_optimizer_group(
+    mut g: Graph,
+    mut updates: Vec<Update>,
+    mut lr_nodes: Vec<Node>,
+    pairs: [(Node, Node)],
+    opt: Optimizer,
+) fails { Error } {
+    let rate = g.data(Tensor.scalar(optimizer_lr(opt)))
+    lr_nodes.push(rate)
+    if pairs.is_empty() { return }
+    match opt {
+        .Sgd { momentum, weight_decay, nesterov, .. } => {
+            let beta = coefficient(mut g, momentum)
+            let decay = coefficient(mut g, weight_decay)
+            for pair in pairs {
+                let direction = momentum_direction_into(
+                    mut g, mut updates, pair.1, beta, nesterov,
+                )?
+                descend_into(mut g, mut updates, pair.0, direction, rate, decay)?
+            }
+        }
+        .Adam { beta1, beta2, epsilon, weight_decay, amsgrad, .. } => {
+            let decay = coefficient(mut g, weight_decay)
+            let one = g.scalar(1.0)
+            let eps = g.scalar(epsilon)
+            let b1 = g.scalar(beta1)
+            let b2 = g.scalar(beta2)
+            let a1 = g.scalar(1.0 - beta1)
+            let a2 = g.scalar(1.0 - beta2)
+            let c1 = correction_into(mut g, mut updates, b1, one)?
+            let c2 = correction_into(mut g, mut updates, b2, one)?
+            for pair in pairs {
+                let grad = pair.1
+                let square = g.square(grad)?
+                let weighted_grad = g.mul(grad, a1)?
+                let weighted_square = g.mul(square, a2)?
+                let m = moment_into(mut g, mut updates, weighted_grad, b1)?
+                let v = moment_into(mut g, mut updates, weighted_square, b2)?
+                let corrected_m = g.div(m, c1)?
+                let effective_v = if amsgrad {
+                    let vmax_init = Tensor.zeros(g.shape(grad)?)?
+                    let vmax_prev = cw_opt_state_leaf(mut g, move vmax_init)
+                    let vmax_next = g.maximum(vmax_prev, v)?
+                    stage_into(mut updates, vmax_prev, vmax_next)
+                    vmax_next
+                } else {
+                    v
+                }
+                let corrected_v = g.div(effective_v, c2)?
+                let rms = g.sqrt(corrected_v)?
+                let denominator = g.add(rms, eps)?
+                let direction = g.div(corrected_m, denominator)?
+                descend_into(mut g, mut updates, pair.0, direction, rate, decay)?
+            }
+        }
+        .Rmsprop { alpha, epsilon, momentum, weight_decay, centered, .. } => {
+            let decay = coefficient(mut g, weight_decay)
+            let mom = coefficient(mut g, momentum)
+            let a = g.scalar(alpha)
+            let one_minus_a = g.scalar(1.0 - alpha)
+            let eps = g.scalar(epsilon)
+            let zero = g.scalar(0.0)
+            for pair in pairs {
+                let grad = pair.1
+                let square = g.square(grad)?
+                let weighted_sq = g.mul(square, one_minus_a)?
+                let sq_avg = moment_into(mut g, mut updates, weighted_sq, a)?
+                let variance = if centered {
+                    let weighted_g = g.mul(grad, one_minus_a)?
+                    let g_avg = moment_into(mut g, mut updates, weighted_g, a)?
+                    let g_avg_sq = g.square(g_avg)?
+                    let raw_var = g.sub(sq_avg, g_avg_sq)?
+                    // Clamp tiny negative floating-point rounding residuals to zero.
+                    g.maximum(raw_var, zero)?
+                } else {
+                    sq_avg
+                }
+                let rms = g.sqrt(variance)?
+                let denom = g.add(rms, eps)?
+                let step_dir = g.div(grad, denom)?
+                let direction = if mom is .Some(m_coeff) {
+                    moment_into(mut g, mut updates, step_dir, m_coeff)?
+                } else {
+                    step_dir
+                }
+                descend_into(mut g, mut updates, pair.0, direction, rate, decay)?
+            }
+        }
+        .Adagrad { epsilon, weight_decay, .. } => {
+            let decay = coefficient(mut g, weight_decay)
+            let eps = g.scalar(epsilon)
+            for pair in pairs {
+                let grad = pair.1
+                let square = g.square(grad)?
+                let acc_init = Tensor.zeros(g.shape(grad)?)?
+                let acc_prev = cw_opt_state_leaf(mut g, move acc_init)
+                let acc_next = g.add(acc_prev, square)?
+                stage_into(mut updates, acc_prev, acc_next)
+                let rms = g.sqrt(acc_next)?
+                let denom = g.add(rms, eps)?
+                let direction = g.div(grad, denom)?
+                descend_into(mut g, mut updates, pair.0, direction, rate, decay)?
+            }
+        }
+        .Lion { beta1, beta2, weight_decay, .. } => {
+            let decay = coefficient(mut g, weight_decay)
+            let b1 = g.scalar(beta1)
+            let a1 = g.scalar(1.0 - beta1)
+            let b2 = g.scalar(beta2)
+            let a2 = g.scalar(1.0 - beta2)
+            for pair in pairs {
+                let grad = pair.1
+                let m_init = Tensor.zeros(g.shape(grad)?)?
+                let m_prev = cw_opt_state_leaf(mut g, move m_init)
+                // Compute update direction from the previous momentum state before updating it.
+                let prev_b1 = g.mul(m_prev, b1)?
+                let grad_a1 = g.mul(grad, a1)?
+                let interp = g.add(prev_b1, grad_a1)?
+                let direction = g.sign(interp)?
+                let prev_b2 = g.mul(m_prev, b2)?
+                let grad_a2 = g.mul(grad, a2)?
+                let m_next = g.add(prev_b2, grad_a2)?
+                stage_into(mut updates, m_prev, m_next)
+                descend_into(mut g, mut updates, pair.0, direction, rate, decay)?
+            }
+        }
+        .Muon { momentum, nesterov, ns_steps, weight_decay, .. } => {
+            let beta = coefficient(mut g, momentum)
+            let decay = coefficient(mut g, weight_decay)
+            let coeff_a = g.scalar(3.4445)
+            let coeff_b = g.scalar(-4.7750)
+            let coeff_c = g.scalar(2.0315)
+            let eps = g.scalar(1.0e-7)
+            for pair in pairs {
+                let u = momentum_direction_into(mut g, mut updates, pair.1, beta, nesterov)?
+                let direction = if g.shape(pair.0)?.len() >= 2 {
+                    newton_schulz_matrix(mut g, u, ns_steps, coeff_a, coeff_b, coeff_c, eps)?
+                } else {
+                    u
+                }
+                descend_into(mut g, mut updates, pair.0, direction, rate, decay)?
+            }
+        }
+    }
+}

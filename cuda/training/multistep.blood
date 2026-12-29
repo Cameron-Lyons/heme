@@ -1,0 +1,154 @@
+/// GPU multi-objective / alternating optimizer wrapper (`GpuMultiStep`).
+namespace heme.cuda
+
+/// Binds a `heme.MultiOptimizerStep` objective and update subset to a device `Session`,
+/// executing it atomically on device via ABI v3 `train_subset` (e.g. GANs or actor-critic).
+pub struct GpuMultiStep {
+    priv objective: heme.Node
+    priv objective_slot: u64
+    priv target_nodes: Vec<heme.Node>
+    priv target_slots: Vec<u64>
+    priv source_slots: Vec<u64>
+    priv lr_nodes: Vec<heme.Node>
+}
+
+/// Resolves and validates `step` against `s`'s physical device slot table.
+pub fn GpuMultiStep.new(
+    s: Session,
+    step: heme.MultiOptimizerStep,
+) -> GpuMultiStep fails { heme.Error } {
+    let obj = step.objective()
+    let obj_b = plan_lookup(s.plan, obj)?
+    if !obj_b.shape.is_empty() { fail .NotScalar }
+    let updates = step.updates()
+    if updates.is_empty() { fail .NoOptimizer }
+    let target_nodes: Vec<heme.Node> = Vec.with_capacity(updates.len())
+    let target_slots: Vec<u64> = Vec.with_capacity(updates.len())
+    let source_slots: Vec<u64> = Vec.with_capacity(updates.len())
+    for u in updates {
+        let tb = plan_lookup(s.plan, u.target)?
+        let sb = plan_lookup(s.plan, u.source)?
+        if tb.leaf.is_none() || sb.leaf.is_some() { fail .ReadOnly }
+        if !tb.shape.view_of().eq(sb.shape) { fail .IncompatibleShapes }
+        target_nodes.push(u.target)
+        target_slots.push(tb.slot)
+        source_slots.push(sb.slot)
+    }
+    let lr_nodes = step.lr_nodes().to_vec()
+    for node in lr_nodes { let _ = plan_lookup(s.plan, node)? }
+    GpuMultiStep {
+        objective: obj,
+        objective_slot: obj_b.slot,
+        target_nodes,
+        target_slots,
+        source_slots,
+        lr_nodes,
+    }
+}
+
+/// Executes this objective and applies only its registered update subset atomically on `s`.
+pub fn GpuMultiStep.step(
+    ms: GpuMultiStep,
+    mut s: Session,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let _ = plan_lookup(s.plan, ms.objective)?
+    let loss: f32 = 0.0
+    s.ready = 0
+    check_status(Native.train_subset(
+        s.handle,
+        ms.objective_slot,
+        ms.target_slots.view_of(),
+        ms.source_slots.view_of(),
+        mut loss,
+    ))?
+    loss
+}
+
+/// Updates all learning-rate leaves belonging to this `GpuMultiStep` in place on `s`.
+pub fn GpuMultiStep.set_lr(
+    ms: GpuMultiStep,
+    mut s: Session,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_lr(lr)?
+    if ms.lr_nodes.is_empty() { fail heme.Error.NoOptimizer }
+    let scalar: [f32; 1] = [lr]
+    for node in ms.lr_nodes {
+        let b = plan_lookup(s.plan, node)?
+        check_status(Native.write(s.handle, b.slot, scalar))?
+    }
+    s.ready = 0
+}
+
+/// Updates one parameter group's learning-rate leaf belonging to this `GpuMultiStep` in place on `s`.
+pub fn GpuMultiStep.set_group_lr(
+    ms: GpuMultiStep,
+    mut s: Session,
+    group: u64,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_lr(lr)?
+    if group >= ms.lr_nodes.len() { fail heme.Error.OutOfBounds { axis: 0, index: group } }
+    let b = plan_lookup(s.plan, ms.lr_nodes[group])?
+    let scalar: [f32; 1] = [lr]
+    check_status(Native.write(s.handle, b.slot, scalar))?
+    s.ready = 0
+}
+
+/// Atomically copies this `GpuMultiStep`'s parameters, model buffers, optimizer state, and
+/// learning-rate leaves from `s` back into the originating host graph `g`.
+pub fn GpuMultiStep.download(
+    ms: GpuMultiStep,
+    s: Session,
+    mut g: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    if s.plan.nodes.len() != g.steps().len() { fail heme.Error.IncompatibleCheckpoint }
+    let _ = plan_lookup(s.plan, ms.objective)?
+    let _ = g.step(ms.objective)?
+
+    let lr_vals: Vec<f32> = Vec.with_capacity(ms.lr_nodes.len())
+    for node in ms.lr_nodes {
+        let lr_step = g.step(node)?
+        if !lr_step.shape.is_empty() || !(lr_step.op is .Leaf(.Data)) {
+            fail heme.Error.IncompatibleCheckpoint
+        }
+        let lr = s.read(node)?.item()?
+        if !lr.is_finite() || lr < 0.0 { fail heme.Error.NonFinite }
+        lr_vals.push(lr)
+    }
+
+    let state_vals: Vec<heme.Tensor> = Vec.with_capacity(ms.target_nodes.len())
+    let is_state_leaf: Vec<bool> = Vec.with_capacity(ms.target_nodes.len())
+    for node in ms.target_nodes {
+        let host_step = g.step(node)?
+        let kind_is_state = match host_step.op {
+            .Leaf(.State) => true
+            .Leaf(.Parameter) | .Leaf(.Data) => false
+            _ => fail heme.Error.IncompatibleCheckpoint
+        }
+        let t = s.read(node)?
+        if !t.shape().eq(host_step.shape) { fail heme.Error.IncompatibleCheckpoint }
+        for v in t.data() {
+            if !v.is_finite() { fail heme.Error.NonFinite }
+        }
+        state_vals.push(move t)
+        is_state_leaf.push(kind_is_state)
+    }
+
+    for i in 0..lr_vals.len() {
+        g.set_hyperparam(ms.lr_nodes[i], lr_vals[i])?
+    }
+    let idx: u64 = 0
+    for tensor in move state_vals {
+        let target = ms.target_nodes[idx]
+        if is_state_leaf[idx] {
+            g.set_buffer(target, move tensor)?
+        } else {
+            g.assign(target, move tensor)?
+        }
+        idx += 1
+    }
+}
+
+pub fn GpuMultiStep.objective(ms: GpuMultiStep) -> heme.Node { ms.objective }
+pub fn GpuMultiStep.lr_nodes(ms: GpuMultiStep) -> [heme.Node] from { ms } { ms.lr_nodes.view_of() }

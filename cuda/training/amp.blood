@@ -1,0 +1,232 @@
+/// GPU automatic mixed-precision trainer (`GpuAmpTrainer`).
+namespace heme.cuda
+
+/// Integrates `heme.GradScaler` dynamic loss scaling with a device `Session` (e.g. `MathMode.Fp16`
+/// or `MathMode.Bf16`), updating the scale leaf in place via `Session.set_hyperparam` without
+/// invalidating CUDA Graphs and catching `.NonFinite` overflows automatically.
+pub linear struct GpuAmpTrainer {
+    priv session: Session
+    priv scale_node: heme.Node
+    priv scaler: heme.GradScaler
+    priv accum_steps: u64
+    priv accum_tick: u64
+    priv applied: u64
+    priv skipped: u64
+}
+
+priv fn finish_amp_open(
+    g: heme.Graph,
+    before: u64,
+    accum_steps: u64,
+    scaler: heme.GradScaler,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> GpuAmpTrainer needs { Native } fails { Error, heme.Error } {
+    let scale_node = g.steps()[before].node
+    let session = Session.open_with(g, path, device, options)?
+    GpuAmpTrainer {
+        session,
+        scale_node,
+        scaler,
+        accum_steps,
+        accum_tick: 0,
+        applied: 0,
+        skipped: 0,
+    }
+}
+
+/// Configures `g` with `heme.AmpTrainer.new`, opens a device `Session` with `options`, and wraps
+/// it in a `GpuAmpTrainer` driving the device-resident loss scale leaf.
+pub fn GpuAmpTrainer.open(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    scaler: heme.GradScaler,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> GpuAmpTrainer needs { Native } fails { Error, heme.Error } {
+    let before = g.steps().len()
+    let _ = heme.AmpTrainer.new(mut g, loss, optimizer, config, scaler)?
+    finish_amp_open(g, before, config.accum_steps, scaler, path, device, options)?
+}
+
+/// Configures `g` with `heme.AmpTrainer.new_groups` and opens a `GpuAmpTrainer` on `device`.
+pub fn GpuAmpTrainer.open_groups(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    groups: [heme.ParamGroup],
+    config: heme.TrainConfig,
+    scaler: heme.GradScaler,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> GpuAmpTrainer needs { Native } fails { Error, heme.Error } {
+    let before = g.steps().len()
+    let _ = heme.AmpTrainer.new_groups(mut g, loss, groups, config, scaler)?
+    finish_amp_open(g, before, config.accum_steps, scaler, path, device, options)?
+}
+
+/// Wraps an already-opened `Session` with an explicit scalar `.Data` `scale_node` leaf and `scaler`.
+pub fn GpuAmpTrainer.from_session(
+    move session: Session,
+    scale_node: heme.Node,
+    scaler: heme.GradScaler,
+    accum_steps: u64,
+) -> GpuAmpTrainer needs { Native } fails { Error, heme.Error } {
+    errdefer Session.close(move session)
+    if accum_steps == 0 { fail heme.Error.InvalidHyperparameter }
+    session.set_hyperparam(scale_node, scaler.current_scale())?
+    GpuAmpTrainer {
+        session,
+        scale_node,
+        scaler,
+        accum_steps,
+        accum_tick: 0,
+        applied: 0,
+        skipped: 0,
+    }
+}
+
+pub fn GpuAmpTrainer.close(move amp: GpuAmpTrainer) needs { Native } {
+    let GpuAmpTrainer { session, .. } = amp
+    Session.close(move session)
+}
+
+/// Runs one dynamically loss-scaled training step on device.
+/// Catches `Error.NonFinite` atomically (leaving device parameters and optimizer moments unchanged),
+/// backs off `GradScaler`, updates `scale_node` via `set_hyperparam`, and increments `skipped_steps`.
+pub fn GpuAmpTrainer.step(
+    mut amp: GpuAmpTrainer,
+) -> heme.AmpStepOutcome needs { Native } fails { Error, heme.Error } {
+    let used_scale = amp.scaler.current_scale()
+    amp.session.set_hyperparam(amp.scale_node, used_scale)?
+    let scaled_opt: Option<f32> = try {
+        .Some(amp.session.train_step()?)
+    } catch {
+        Error.NonFinite => .None
+        _ => ?
+    }
+    if scaled_opt is .Some(scaled_val) {
+        let inv = amp.scaler.inv_scale()
+        let raw_val = if inv >= std.f32.MIN_POSITIVE && inv.is_finite() {
+            scaled_val * inv
+        } else {
+            scaled_val / used_scale
+        }
+        amp.accum_tick += 1
+        let did_update = amp.accum_steps <= 1 || amp.accum_tick >= amp.accum_steps
+        if did_update {
+            amp.accum_tick = 0
+            amp.scaler.update(false)
+            amp.session.set_hyperparam(amp.scale_node, amp.scaler.current_scale())?
+            amp.applied += 1
+        }
+        return heme.AmpStepOutcome {
+            loss: raw_val,
+            stepped: did_update,
+            scale: amp.scaler.current_scale(),
+        }
+    }
+    amp.scaler.update(true)
+    amp.session.set_hyperparam(amp.scale_node, amp.scaler.current_scale())?
+    amp.skipped += 1
+    heme.AmpStepOutcome {
+        loss: std.f32.NAN,
+        stepped: false,
+        scale: amp.scaler.current_scale(),
+    }
+}
+
+pub fn GpuAmpTrainer.assign(
+    mut amp: GpuAmpTrainer,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    amp.session.assign(node, value)?
+}
+
+pub fn GpuAmpTrainer.assign_indices(
+    mut amp: GpuAmpTrainer,
+    node: heme.Node,
+    indices: heme.IndexTensor,
+) needs { Native } fails { Error, heme.Error } {
+    amp.session.assign_indices(node, indices)?
+}
+
+pub fn GpuAmpTrainer.set_lr(
+    mut amp: GpuAmpTrainer,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    amp.session.set_lr(lr)?
+}
+
+pub fn GpuAmpTrainer.set_group_lr(
+    mut amp: GpuAmpTrainer,
+    group: u64,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    amp.session.set_group_lr(group, lr)?
+}
+
+pub fn GpuAmpTrainer.set_hyperparam(
+    mut amp: GpuAmpTrainer,
+    node: heme.Node,
+    value: f32,
+) needs { Native } fails { Error, heme.Error } {
+    amp.session.set_hyperparam(node, value)?
+}
+
+pub fn GpuAmpTrainer.train(mut amp: GpuAmpTrainer) needs { Native } fails { Error } {
+    amp.session.train()?
+}
+
+pub fn GpuAmpTrainer.eval(mut amp: GpuAmpTrainer) needs { Native } fails { Error } {
+    amp.session.eval()?
+}
+
+pub fn GpuAmpTrainer.forward(mut amp: GpuAmpTrainer) needs { Native } fails { Error } {
+    amp.session.forward()?
+}
+
+pub fn GpuAmpTrainer.forward_to(
+    mut amp: GpuAmpTrainer,
+    output: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    amp.session.forward_to(output)?
+}
+
+pub fn GpuAmpTrainer.read(
+    amp: GpuAmpTrainer,
+    node: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    amp.session.read(node)?
+}
+
+pub fn GpuAmpTrainer.download(
+    amp: GpuAmpTrainer,
+    mut g: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    amp.session.download(mut g)?
+}
+
+pub fn GpuAmpTrainer.memory_stats(
+    amp: GpuAmpTrainer,
+) -> DeviceMemoryStats needs { Native } fails { Error } {
+    amp.session.memory_stats()?
+}
+
+pub fn GpuAmpTrainer.profile(
+    mut amp: GpuAmpTrainer,
+) -> DeviceProfileReport needs { Native } fails { Error } {
+    amp.session.profile()?
+}
+
+pub fn GpuAmpTrainer.options(amp: GpuAmpTrainer) -> SessionOptions { amp.session.options() }
+pub fn GpuAmpTrainer.scaler(amp: GpuAmpTrainer) -> heme.GradScaler { amp.scaler }
+pub fn GpuAmpTrainer.current_scale(amp: GpuAmpTrainer) -> f32 { amp.scaler.current_scale() }
+pub fn GpuAmpTrainer.applied_steps(amp: GpuAmpTrainer) -> u64 { amp.applied }
+pub fn GpuAmpTrainer.skipped_steps(amp: GpuAmpTrainer) -> u64 { amp.skipped }
+pub fn GpuAmpTrainer.scale_node(amp: GpuAmpTrainer) -> heme.Node { amp.scale_node }

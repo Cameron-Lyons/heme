@@ -1,0 +1,226 @@
+/// LRU shape-cached dynamic GPU session (`DynamicSession`).
+namespace heme.cuda
+
+priv struct SessionCacheEntry {
+    priv shapes: Vec<Vec<u64>>
+    priv handle: u64
+    priv plan: Plan
+    priv input_slots: Vec<u64>
+    priv output_slots: Vec<u64>
+    priv output_shapes: Vec<Vec<u64>>
+    priv last_used: u64
+}
+
+/// LRU-bounded cache of compiled native device sessions keyed by input shape signatures,
+/// analogous to `heme.DynamicGraph` for variable batch sizes and sequence lengths on GPU.
+/// Close with `defer DynamicSession.close(move ds)` at the owning scope.
+pub linear struct DynamicSession {
+    priv max_entries: u64
+    priv path: str
+    priv device: i32
+    priv options: SessionOptions
+    priv builder: Option<fn(mut heme.Graph, [heme.Node]) -> Result<Vec<heme.Node>, heme.Error>>
+    priv entries: Vec<SessionCacheEntry>
+    priv hits: u64
+    priv misses: u64
+    priv tick: u64
+}
+
+/// Creates a `DynamicSession` backed by a function/non-capturing graph builder.
+pub fn DynamicSession.new(
+    max_entries: u64,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+    builder: fn(mut heme.Graph, [heme.Node]) -> Result<Vec<heme.Node>, heme.Error>,
+) -> DynamicSession fails { heme.Error } {
+    let ds = DynamicSession.empty(max_entries, path, device, options)?
+    ds.builder = .Some(builder)
+    ds
+}
+
+/// Creates a `DynamicSession` without a stored builder, for use with `run_with` and capturing closures.
+pub fn DynamicSession.empty(
+    max_entries: u64,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> DynamicSession fails { heme.Error } {
+    if max_entries == 0 { fail .InvalidHyperparameter }
+    DynamicSession {
+        max_entries,
+        path: path.clone(),
+        device,
+        options,
+        builder: .None,
+        entries: [],
+        hits: 0,
+        misses: 0,
+        tick: 0,
+    }
+}
+
+priv fn dyn_shapes_signature(inputs: [heme.Tensor]) -> Vec<Vec<u64>> {
+    [t.shape().to_vec() for t in inputs]
+}
+
+priv fn dyn_signature_matches(cached: [Vec<u64>], inputs: [heme.Tensor]) -> bool {
+    if cached.len() != inputs.len() { return false }
+    for i in 0..cached.len() {
+        if !cached[i].view_of().eq(inputs[i].shape()) { return false }
+    }
+    true
+}
+
+priv fn dyn_find_entry(entries: [SessionCacheEntry], inputs: [heme.Tensor]) -> Option<u64> {
+    for i in 0..entries.len() {
+        if dyn_signature_matches(entries[i].shapes, inputs) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dyn_evict_index(entries: [SessionCacheEntry]) -> u64 {
+    let victim: u64 = 0
+    let oldest = entries[0].last_used
+    for i in 1..entries.len() {
+        if entries[i].last_used < oldest {
+            oldest = entries[i].last_used
+            victim = i
+        }
+    }
+    victim
+}
+
+priv fn forward_and_read_outputs(
+    handle: u64,
+    count: u64,
+    output_slots: [u64],
+    output_shapes: [Vec<u64>],
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    check_status(Native.forward(handle, count))?
+    let out: Vec<heme.Tensor> = Vec.with_capacity(output_slots.len())
+    for i in 0..output_slots.len() {
+        let shape = output_shapes[i]
+        let buf = Vec.filled(heme.elements(shape)?, 0.0f32)
+        check_status(Native.read(handle, output_slots[i], mut buf.view_of_mut()))?
+        out.push(heme.Tensor.from_vec(shape, move buf)?)
+    }
+    out
+}
+
+priv fn run_cached_session_entry(
+    entry: SessionCacheEntry,
+    inputs: [heme.Tensor],
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    for i in 0..inputs.len() {
+        check_status(Native.write(entry.handle, entry.input_slots[i], inputs[i].data()))?
+    }
+    forward_and_read_outputs(entry.handle, entry.plan.count, entry.output_slots, entry.output_shapes)?
+}
+
+/// Evaluates `inputs` on the cached native device session matching their shape signature,
+/// or traces, compiles, and caches a new device session via `builder` on a miss.
+pub fn DynamicSession.run_with(
+    mut ds: DynamicSession,
+    inputs: [heme.Tensor],
+    builder: (mut heme.Graph, [heme.Node]) -> Vec<heme.Node> fails E,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error, E } {
+    if dyn_find_entry(ds.entries, inputs) is .Some(idx) {
+        ds.hits += 1
+        ds.tick += 1
+        ds.entries[idx].last_used = ds.tick
+        return run_cached_session_entry(ds.entries[idx], inputs)?
+    }
+
+    let g = heme.Graph.new()
+    let input_nodes: Vec<heme.Node> = Vec.with_capacity(inputs.len())
+    for t in inputs {
+        input_nodes.push(g.input(t.clone()))
+    }
+    let output_nodes = builder(mut g, input_nodes)?
+    let sink_outputs: Vec<heme.Node> = Vec.with_capacity(output_nodes.len())
+    for node in output_nodes {
+        let _ = g.step(node)?
+        sink_outputs.push(ensure_sink(mut g, node)?)
+    }
+
+    let plan = build_plan(g)?
+    let handle = open_native(ds.path, ds.device, plan.count)?
+    errdefer Native.close(handle)
+    apply_options(handle, ds.options)?
+    configure(handle, g, plan)?
+
+    let input_slots = [slot(plan, n) for n in input_nodes]
+    let output_slots = [slot(plan, n) for n in sink_outputs]
+    let output_shapes = [g.shape(n)?.to_vec() for n in sink_outputs]
+    let out = forward_and_read_outputs(handle, plan.count, output_slots, output_shapes)?
+
+    ds.misses += 1
+    ds.tick += 1
+    let entry = SessionCacheEntry {
+        shapes: dyn_shapes_signature(inputs),
+        handle,
+        plan,
+        input_slots,
+        output_slots,
+        output_shapes,
+        last_used: ds.tick,
+    }
+    if ds.entries.len() < ds.max_entries {
+        ds.entries.push(move entry)
+    } else {
+        let victim = dyn_evict_index(ds.entries)
+        Native.close(ds.entries[victim].handle)
+        ds.entries[victim] = move entry
+    }
+    out
+}
+
+/// Evaluates `inputs` using the builder supplied to `DynamicSession.new`.
+pub fn DynamicSession.run(
+    mut ds: DynamicSession,
+    inputs: [heme.Tensor],
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    let .Some(build_fn) = ds.builder else { fail heme.Error.InvalidHyperparameter }
+    ds.run_with(inputs) { mut g, ins =>
+        match build_fn(mut g, ins) {
+            .Ok(nodes) => nodes.clone()
+            .Err(e) => fail e
+        }
+    }?
+}
+
+pub fn DynamicSession.cache_hits(ds: DynamicSession) -> u64 { ds.hits }
+pub fn DynamicSession.cache_misses(ds: DynamicSession) -> u64 { ds.misses }
+pub fn DynamicSession.max_entries(ds: DynamicSession) -> u64 { ds.max_entries }
+
+/// Returns currently cached input shape signatures ordered from most-recently used to least.
+pub fn DynamicSession.cached_shapes(ds: DynamicSession) -> Vec<Vec<Vec<u64>>> {
+    let order = Vec.from_fn(ds.entries.len()) { i => i }
+    for i in 0..order.len() {
+        let best = i
+        for j in i + 1..order.len() {
+            if ds.entries[order[j]].last_used > ds.entries[order[best]].last_used {
+                best = j
+            }
+        }
+        if best != i { order.swap(i, best) }
+    }
+    let out: Vec<Vec<Vec<u64>>> = Vec.with_capacity(order.len())
+    for idx in order {
+        out.push(ds.entries[idx].shapes.clone())
+    }
+    out
+}
+
+/// Closes and evicts all cached device sessions while preserving hit/miss counters.
+pub fn DynamicSession.clear(mut ds: DynamicSession) needs { Native } {
+    for entry in ds.entries { Native.close(entry.handle) }
+    ds.entries.clear()
+}
+
+/// Closes all cached device sessions and consumes `ds`.
+pub fn DynamicSession.close(move ds: DynamicSession) needs { Native } {
+    let DynamicSession { entries, .. } = ds
+    for entry in entries { Native.close(entry.handle) }
+}

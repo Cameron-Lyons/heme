@@ -119,38 +119,59 @@ results on first use and reuses them across steps, or packs live intervals via
 storage across reshapes.
 
 Run `make bench` to time nine CPU workloads on your machine. See the
-[benchmark results and methodology](docs/performance.md), [API guide](docs/guide.md)
-and [GPU & HAL guide](docs/cuda.md).
+[architecture map](docs/architecture.md), [API guide](docs/guide.md),
+[GPU & HAL guide](docs/cuda.md), and [CPU benchmark methodology](docs/performance.md).
 
 ## Repository layout
 
 ```text
-heme/                     Core pure-Blood library (`heme` package)
-├── error.blood           Unified recoverable error taxonomy
-├── tensor/               Dense f32, TensorView, TypedTensor & native/quantized compute, linalg, ComplexTensor/FFT/STFT, sparse (COO/CSR/CSC/2:4), einsum/tensordot, extended ops, SIMD GEMM, sliding windows
-├── graph/                Static graph IR, op builders, VJP/JVP autodiff, define-by-run Tape/Var, CPU plan/fusion/runtime, dynamic shapes/DynamicTrainer/control flow, memory pooling/checkpointing, parallel CPU, inspection/profiling
-├── nn/                   Linear/Sequential/Layer auto-naming, activations, norms/BatchNorm1d–3d/Dropout2d/DropPath, Conv/ConvTranspose 1d–3d, pooling/upsample/PixelShuffle/grid_sample/NCHW, attention/RoPE/ALiBi/StaticKvCache/TransformerBlock/Decoder, LoRA/QLoRA/MoE, RNN/GRU/LSTM, BPE/WordPiece/Unigram tokenizers, decoding/beam/speculative, ResNet/ViT/GPT-2/Llama, distributions, 21 losses, eager parity
-├── train/                Optimizers (SGD/Adam/RMSprop/Adagrad/Lion/Muon/L-BFGS), EMA, AMP, CRC32 state serialization, LR schedulers, datasets/samplers/transforms/prefetch loaders, metrics + Running* accumulators, Trainer/EarlyStopping/BestCheckpointTracker/loggers, StateDict/buffers, checkpoints
-├── io/                   SafeTensors v1, GGUF v3 (all 22 GGML formats), lazy/sharded SafeTensorsHeader/SafeTensorsIndex/GgufIndex, and pure-Blood ONNX opset 18 codecs
-└── property_tests.blood  Randomized cross-subsystem property tests
+heme/                        Core pure-Blood library (`heme` package, `caps: []`)
+├── error.blood              Unified recoverable error taxonomy
+├── property_tests.blood     Randomized cross-subsystem property tests
+├── tensor/                  Dense f32 & MaybeEmptyTensor, TensorView, layout, elementwise, reduce, structural, index, sort, window, matmul, SIMD GEMM, einsum, linalg, fft, sparse, dtype, typed_compute, quant
+├── graph/                   Static Graph IR, ops, autodiff (VJP), JVP, control_flow, dynamic shapes, inspect
+│   ├── runtime/             CPU schedule planner, fusion matcher & fused kernels, CPU executor, buffer pooling/checkpointing, parallel CPU
+│   └── tape/                Define-by-run eager autograd (`Tape`/`Var`, backward VJP, `EagerSgd`/`EagerAdam`)
+├── nn/                      Init, activations, Linear/Layer/Sequential, norm, dropout, eager parity
+│   ├── losses/              Core losses, metric/segmentation/NLL losses, and CTC loss
+│   ├── vision/              Conv 1d–3d, ConvTranspose 1d–3d, Pool 1d–3d/adaptive, spatial resampling & NCHW helpers
+│   ├── transformer/         Embeddings/RoPE/ALiBi, attention/SDPA, KvCache/StaticKvCache, TransformerBlock/Decoder, LoRA/QLoRA/MoE
+│   ├── rnn/                 Shared options and RNN / GRU / LSTM cells & sequence modules
+│   ├── text/                BPE, WordPiece, Unigram tokenizers and decoding (sampling, beam, speculative)
+│   ├── models/              Reference architectures (ResNet, VisionTransformer, GPT-2, Llama)
+│   └── distributions/       Special functions/stochastic ops and differentiable probability distributions + KL
+├── train/                   LR schedulers, StateDict, CRC32 checkpoints
+│   ├── optimizer/           Core optimizers & minimize/MultiOptimizerStep, L-BFGS, EMA, AMP/GradScaler, CRC32 state codecs
+│   ├── data/                Datasets/loaders, sequences/collation, chunked streaming, samplers, transforms/prefetch
+│   ├── metrics/             Classification/regression, NLP/vision metrics, and streaming Running* accumulators
+│   └── trainer/             Callbacks (EarlyStopping/BestCheckpointTracker), JSONL/CSV loggers, and Trainer loop
+└── io/                      Model interchange codecs grouped by format
+    ├── safetensors/         SafeTensors v1 codec + lazy SafeTensorsHeader and sharded SafeTensorsIndex
+    ├── gguf/                GGUF v3 container, all 22 GGML quant codecs (legacy/K/IQ), and lazy GgufIndex
+    └── onnx/                Pure-Blood Protobuf codec and ONNX opset 18 export & import
 
-cuda/                     Optional GPU & pluggable HAL package (`heme.cuda`)
-├── abi.blood             Blood mirror of native/api.h ABI v3 status codes, opcodes, math modes, and FFI service
-├── plan.blood            Physical device slot assignment, reshape aliasing, and op/name metadata
-├── lower.blood           Graph-to-HemeSpec schedule lowering
-├── session.blood         Linear GPU Session lifecycle, in-place LR/hyperparam/buffer updates, telemetry (`memory_stats`, `profile`), and host transfers
-├── training.blood        `GpuAmpTrainer`, `GpuEma`, `GpuMultiStep`, and LRU shape-cached `DynamicSession`
-├── hal.blood             Pluggable HAL discovery (`device_count`, `device_info`, `probe_devices`, `HalRegistry`)
-├── distributed.blood     `DistributedSession` (`GradAllReduce`/`ModelAverage`, parallel `Tasks`, optional NCCL), `Zero1DistributedSession`, and GPipe `PipelineSession`
-├── bridge.c              Thin C11 dlopen/dlsym ABI v3 loader
-├── native/               CUDA runtime, cuBLAS/cuBLASLt Tensor Core dispatch, pinned staging, buffer pool (`pool.hpp`), DAG scheduler, Graph cache, optional NCCL (`nccl.cuh`), fusion/ and kernels/
-└── tests/                Host-side reference backend, cuBLAS layout and C++20 kernel tests
+cuda/                        Optional GPU & pluggable HAL package (`heme.cuda`)
+├── api.h                    Canonical versioned C ABI v3 contract (`HEME_ABI == 3`)
+├── bridge.c                 Thin C11 dlopen/dlsym ABI v3 loader
+├── abi.blood                Blood mirror of `api.h` and `extern service Native`
+├── hal.blood                Pluggable HAL device discovery & `HalRegistry`
+├── plan.blood               Physical device slot assignment and reshape aliasing
+├── lower.blood              Graph-to-HemeSpec schedule lowering
+├── session.blood            Linear GPU `Session` lifecycle, telemetry, and host transfers
+├── training/                `GpuAmpTrainer`, `GpuEma`, `GpuMultiStep`, and `DynamicSession`
+└── distributed/             Shared collectives, `DistributedSession`, `Zero1DistributedSession`, and `PipelineSession`
 
-metal/native/             Apple Metal + MPS ABI v3 backend (`libheme_metal.dylib`)
-rocm/native/              AMD ROCm HIP + rocBLAS (+ optional RCCL) ABI v3 backend (`libheme_rocm.so`)
-vulkan/native/            Vulkan 1.1 compute ABI v3 backend and GLSL/SPIR-V shaders (`libheme_vulkan.so`)
-examples/                 Runnable demos, CPU benchmarks and CPU–GPU parity harness
-docs/                     API guide, GPU/HAL architecture & setup, and CPU benchmark methodology
+backends/                    Native ABI v3 implementations & host C++ tests
+├── common/                  Shared C++17 schedule engine, math helpers, and lifetime buffer pool (`engine.hpp`, `math.hpp`, `pool.hpp`)
+├── cuda/                    NVIDIA CUDA runtime, cuBLAS/cuBLASLt, DAG/Graph cache, optional NCCL, `fusion/`, and `kernels/`
+├── metal/                   Apple Metal + MPS backend (`backend.mm`, `kernels.metal`)
+├── rocm/                    AMD ROCm HIP + rocBLAS (+ optional RCCL) backend (`backend.hip`)
+├── vulkan/                  Vulkan 1.1 compute backend (`backend.cpp`, `vk_abi.h`, `shaders/`)
+└── tests/                   Host-side reference backend (`reference.cpp`), cuBLAS layout (`gemm.cpp`), and C++20 `kernels.cpp`
+
+examples/                    Runnable demos, CPU benchmarks, and CPU–GPU parity harness (`demo` package)
+scripts/                     Hygiene, ABI parity, shader/MSL build helpers, lint, budget, and CUDA `ptxas` checks
+docs/                        Architecture map, API guide, GPU/HAL guide, and CPU benchmark methodology
 ```
 
 ## Verification
@@ -161,6 +182,7 @@ host kernel test.
 
 | Command | Coverage |
 | --- | --- |
+| `make check-hygiene` | Toolchain pin, C/Blood ABI parity, Blood style, docs links, and CI workflow checks |
 | `make check-lint` | Zero Blood lint errors, warnings, and advice findings under [`blood-lint.json`](blood-lint.json) (`"lexicon": true`) |
 | `blood test --release` | Tensor math, linalg/FFT/sparse, finite differences, autograd, models, I/O, training, and GPU reference tests |
 | `blood test heme/property_tests.blood --release --seeds 1024` | Randomized products, broadcasts, permutations, and sliding windows |

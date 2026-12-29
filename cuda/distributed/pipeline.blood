@@ -1,0 +1,495 @@
+/// 2+ stage micro-batch GPipe pipeline-parallel GPU session (`PipelineSession`).
+namespace heme.cuda
+
+/// Input/output node endpoints for an intermediate pipeline stage (`0..S-1`).
+@derive(Copy, Eq, Show)
+pub struct PipelineStageSpec {
+    pub input: heme.Node
+    pub output: heme.Node
+}
+
+/// Input, target, prediction output, and scalar loss endpoints for the final pipeline stage (`S-1`).
+@derive(Copy, Eq, Show)
+pub struct PipelineFinalStageSpec {
+    pub input: heme.Node
+    pub target: heme.Node
+    pub output: heme.Node
+    pub loss: heme.Node
+}
+
+priv struct CompiledStage {
+    priv handle: u64
+    priv plan: Plan
+    priv input_slot: u64
+    priv input_shape: Vec<u64>
+    priv target_slot: Option<u64>
+    priv target_shape: Vec<u64>
+    priv output_slot: u64
+    priv output_shape: Vec<u64>
+    priv loss_slot: Option<u64>
+    priv grad_out_slot: Option<u64>
+    priv grad_in_slot: Option<u64>
+    priv output_prefix: u64
+    priv fwd_prefix: u64
+    priv mode_node: Option<heme.Node>
+    priv aux_target_slots: Vec<u64>
+    priv aux_source_slots: Vec<u64>
+    priv aux_elems: Vec<u64>
+    priv rng_counter_slots: Vec<u64>
+    priv param_slots: Vec<u64>
+    priv param_elems: Vec<u64>
+    priv grad_slots: Vec<u64>
+}
+
+priv struct StageEndpoints {
+    priv input: heme.Node
+    priv target: Option<heme.Node>
+    priv output: heme.Node
+    priv loss: Option<heme.Node>
+    priv grad_out: Option<heme.Node>
+    priv grad_in: Option<heme.Node>
+}
+
+/// 2+ stage GPipe micro-batch pipeline parallel trainer across distinct device ordinals.
+/// Executes forward across all stages for `M` micro-batches, backpropagates activation gradients
+/// in reverse stage order accumulating parameter gradients across micro-batches, and applies
+/// synchronized per-stage optimizer updates.
+pub linear struct PipelineSession {
+    priv stages: Vec<CompiledStage>
+    priv opts: Vec<SurrogateOpt>
+    priv devices: Vec<i32>
+    priv accum: HostAccum
+}
+
+priv fn close_compiled_stages(stages: [CompiledStage]) needs { Native } {
+    for st in stages {
+        if st.handle != 0 { Native.close(st.handle) }
+    }
+}
+
+priv fn opt_slot(plan: Plan, node: Option<heme.Node>) -> Option<u64> {
+    if node is .Some(n) { .Some(slot(plan, n)) } else { .None }
+}
+
+priv fn compile_pipeline_stage(
+    mut g: heme.Graph,
+    grads: heme.Gradients,
+    ep: StageEndpoints,
+    optimizer: heme.Optimizer,
+    local_cfg: heme.TrainConfig,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> (CompiledStage, SurrogateOpt) needs { Native } fails { Error, heme.Error } {
+    let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
+        collect_grad_targets(mut g, grads, false)?
+    let input_shape = g.shape(ep.input)?.to_vec()
+    let target_shape = if ep.target is .Some(n) { g.shape(n)?.to_vec() } else { [] }
+    let output_shape = g.shape(ep.output)?.to_vec()
+    let plan = build_plan(g)?
+
+    let aux_target_slots = [slot(plan, u.target) for u in aux_updates]
+    let aux_source_slots = [slot(plan, u.source) for u in aux_updates]
+    let aux_elems = [heme.elements(g.shape(u.source)?)? for u in aux_updates]
+    let rng_counter_slots = [slot(plan, n) for n in rng_counters]
+    let param_slots = [slot(plan, p) for p in param_nodes]
+    let param_elems = [heme.elements(g.shape(p)?)? for p in param_nodes]
+    let grad_slots = [slot(plan, gn) for gn in grad_nodes]
+
+    let out_slot = slot(plan, ep.output)
+    let target_slot = opt_slot(plan, ep.target)
+    let loss_slot = opt_slot(plan, ep.loss)
+    let grad_out_slot = opt_slot(plan, ep.grad_out)
+    let grad_in_slot = opt_slot(plan, ep.grad_in)
+    // Stop right at output_slot for inference (never executing loss/reading stale target or
+    // letting pooled loss intermediates overwrite output_slot), and stop right at loss_slot
+    // for final-stage training forward so pooled backward ops cannot overwrite loss_slot.
+    let output_prefix = out_slot + 1
+    let fwd_prefix = if loss_slot is .Some(ls) { ls + 1 } else { output_prefix }
+
+    let handle = open_native(path, device, plan.count)?
+    errdefer Native.close(handle)
+    apply_options(handle, options)?
+    configure(handle, g, plan)?
+
+    let opt = if !init_params.is_empty() {
+        open_surrogate_optimizer(init_params, optimizer, local_cfg, path, device, options)?
+    } else {
+        empty_surrogate_opt()
+    }
+
+    let stage = CompiledStage {
+        handle,
+        plan,
+        input_slot: slot(plan, ep.input),
+        input_shape,
+        target_slot,
+        target_shape,
+        output_slot: out_slot,
+        output_shape,
+        loss_slot,
+        grad_out_slot,
+        grad_in_slot,
+        output_prefix,
+        fwd_prefix,
+        mode_node: g.mode_node(),
+        aux_target_slots,
+        aux_source_slots,
+        aux_elems,
+        rng_counter_slots,
+        param_slots,
+        param_elems,
+        grad_slots,
+    }
+    (move stage, move opt)
+}
+
+/// Opens a GPipe `PipelineSession` with `inter_graphs.len() + 1 >= 2` stages across `devices`.
+/// Each stage graph `k` is compiled onto `devices[k]`, with `vjp` appended to intermediate stages
+/// `0..S-1` and `backward` appended to `final_graph` (`S-1`).
+pub fn PipelineSession.open(
+    mut inter_graphs: Vec<heme.Graph>,
+    inter_specs: [PipelineStageSpec],
+    mut final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> PipelineSession needs { Native } fails { Error, heme.Error } {
+    let n_inter = inter_graphs.len()
+    let total_stages = n_inter + 1
+    if n_inter == 0 || inter_specs.len() != n_inter || devices.len() != total_stages {
+        fail heme.Error.InvalidHyperparameter
+    }
+    validate_devices(devices)?
+    validate_dist_train_config(config)?
+
+    // Validate adjacent stage activation shapes match before allocating device handles.
+    for k in 0..n_inter {
+        let out_sh = inter_graphs[k].shape(inter_specs[k].output)?
+        let next_in_sh = if k + 1 < n_inter {
+            inter_graphs[k + 1].shape(inter_specs[k + 1].input)?
+        } else {
+            final_graph.shape(final_spec.input)?
+        }
+        if !out_sh.eq(next_in_sh) { fail heme.Error.IncompatibleShapes }
+    }
+
+    let local_cfg = sharded_local_config(config)
+    let stages: Vec<CompiledStage> = Vec.with_capacity(total_stages)
+    let opts: Vec<SurrogateOpt> = Vec.with_capacity(total_stages)
+    errdefer {
+        close_surrogate_opts(opts)
+        close_compiled_stages(stages)
+    }
+
+    // Compile intermediate stages 0..n_inter with VJP for activation & parameter gradients.
+    for k in 0..n_inter {
+        let spec = inter_specs[k]
+        let out_shape = inter_graphs[k].shape(spec.output)?.to_vec()
+        let _ = inter_graphs[k].shape(spec.input)?
+        let grad_out_leaf = inter_graphs[k].input(heme.Tensor.zeros(out_shape)?)
+        let grads = inter_graphs[k].vjp(spec.output, grad_out_leaf)?
+        let grad_in: Option<heme.Node> = if (try grads.get(spec.input)) is .Ok(gi) {
+            .Some(ensure_sink(mut inter_graphs[k], gi)?)
+        } else {
+            .None
+        }
+        if k > 0 && grad_in.is_none() { fail heme.Error.NoGradient }
+        let ep = StageEndpoints {
+            input: spec.input,
+            target: .None,
+            output: spec.output,
+            loss: .None,
+            grad_out: .Some(grad_out_leaf),
+            grad_in,
+        }
+        let (st, opt) = compile_pipeline_stage(
+            mut inter_graphs[k], grads, ep, optimizer, local_cfg, path, devices[k], options,
+        )?
+        stages.push(move st)
+        opts.push(move opt)
+    }
+
+    // Compile final stage S-1 with full reverse-mode backward from scalar `loss`.
+    let _ = final_graph.shape(final_spec.target)?
+    let _ = final_graph.shape(final_spec.output)?
+    let final_grads = dist_backward(mut final_graph, final_spec.loss)?
+    let final_grad_in = ensure_sink(mut final_graph, final_grads.get(final_spec.input)?)?
+    let final_ep = StageEndpoints {
+        input: final_spec.input,
+        target: .Some(final_spec.target),
+        output: final_spec.output,
+        loss: .Some(final_spec.loss),
+        grad_out: .None,
+        grad_in: .Some(final_grad_in),
+    }
+    let (final_st, final_opt) = compile_pipeline_stage(
+        mut final_graph, final_grads, final_ep, optimizer, local_cfg, path, devices[n_inter], options,
+    )?
+    stages.push(move final_st)
+    opts.push(move final_opt)
+
+    let param_elems: Vec<u64> = []
+    for st in stages {
+        for elems in st.param_elems { param_elems.push(elems) }
+    }
+    PipelineSession {
+        stages,
+        opts,
+        devices: devices.to_vec(),
+        accum: host_accum_new(config, param_elems),
+    }
+}
+
+pub fn PipelineSession.close(move p: PipelineSession) needs { Native } {
+    let PipelineSession { stages, opts, .. } = p
+    close_surrogate_opts(opts)
+    close_compiled_stages(stages)
+}
+
+pub fn PipelineSession.num_stages(p: PipelineSession) -> u64 { p.stages.len() }
+pub fn PipelineSession.devices(p: PipelineSession) -> [i32] from { p } { p.devices.view_of() }
+
+/// Runs forward inference for `input_micros` across all pipeline stages and returns final outputs.
+pub fn PipelineSession.forward(
+    mut p: PipelineSession,
+    input_micros: [heme.Tensor],
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    if input_micros.is_empty() { fail heme.Error.InvalidHyperparameter }
+    let n_stages = p.stages.len()
+    let results: Vec<heme.Tensor> = Vec.with_capacity(input_micros.len())
+    for micro in input_micros {
+        if !micro.shape().eq(p.stages[0].input_shape) { fail heme.Error.IncompatibleShapes }
+        let cur = micro.data().to_vec()
+        for k in 0..n_stages {
+            let st = p.stages[k]
+            check_status(Native.write(st.handle, st.input_slot, cur))?
+            check_status(Native.forward(st.handle, st.output_prefix))?
+            cur = read_slot_vec(st.handle, st.output_slot, heme.elements(st.output_shape)?)?
+        }
+        results.push(heme.Tensor.from_vec(p.stages[n_stages - 1].output_shape, move cur)?)
+    }
+    results
+}
+
+priv fn pipeline_commit_aux_and_rng(
+    p: PipelineSession,
+    stage_aux_vals: [Vec<Vec<f32>>],
+    stage_next_rngs: [Vec<f32>],
+) needs { Native } fails { Error } {
+    for k in 0..p.stages.len() {
+        let st = p.stages[k]
+        for ai in 0..st.aux_target_slots.len() {
+            check_status(Native.write(st.handle, st.aux_target_slots[ai], stage_aux_vals[k][ai]))?
+        }
+        if !st.rng_counter_slots.is_empty() {
+            write_rng_values(st.handle, st.rng_counter_slots, stage_next_rngs[k])?
+        }
+    }
+}
+
+/// Runs one GPipe micro-batch training step over `input_micros` and `target_micros`:
+/// forward fill across stages 0..S-1, backward drain across stages S-1..0 with micro-batch
+/// gradient accumulation, optional global norm clipping, and synchronized per-stage updates.
+pub fn PipelineSession.train_step(
+    mut p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let n_micro = input_micros.len()
+    if n_micro == 0 || target_micros.len() != n_micro { fail heme.Error.IncompatibleShapes }
+    let n_stages = p.stages.len()
+    let last = n_stages - 1
+    for m in 0..n_micro {
+        if !input_micros[m].shape().eq(p.stages[0].input_shape) {
+            fail heme.Error.IncompatibleShapes
+        }
+        if !target_micros[m].shape().eq(p.stages[last].target_shape) {
+            fail heme.Error.IncompatibleShapes
+        }
+    }
+
+    // 1. GPipe forward phase: cache stage inputs `[stage][micro]` and collect micro-batch losses.
+    let saved_inputs: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_stages)
+    for _ in 0..n_stages { saved_inputs.push(Vec.with_capacity(n_micro)) }
+
+    let loss_sum: f64 = 0.0
+    let scalar: [f32; 1] = [0.0]
+    for m in 0..n_micro {
+        let act = input_micros[m].data().to_vec()
+        for k in 0..n_stages {
+            saved_inputs[k].push(act.clone())
+            let st = p.stages[k]
+            check_status(Native.write(st.handle, st.input_slot, act))?
+            if k == last {
+                if st.target_slot is .Some(tslot) {
+                    check_status(Native.write(st.handle, tslot, target_micros[m].data()))?
+                }
+                check_status(Native.forward(st.handle, st.fwd_prefix))?
+                if st.loss_slot is .Some(lslot) {
+                    check_status(Native.read(st.handle, lslot, mut scalar))?
+                    if !scalar[0].is_finite() { fail Error.NonFinite }
+                    loss_sum += scalar[0].to_f64()
+                }
+            } else {
+                check_status(Native.forward(st.handle, st.fwd_prefix))?
+                act = read_slot_vec(st.handle, st.output_slot, heme.elements(st.output_shape)?)?
+            }
+        }
+    }
+    let mean_loss = (loss_sum / n_micro.to_f64()).to_f32()
+    if !mean_loss.is_finite() { fail Error.NonFinite }
+
+    // 2. GPipe backward phase: reverse stage walk accumulating parameter gradients and
+    // per-stage auxiliary buffer updates (e.g. BatchNorm running stats) in `f64`.
+    let acc_grads: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_stages)
+    let acc_aux: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_stages)
+    for k in 0..n_stages {
+        acc_grads.push([Vec.filled(elems, 0.0f64) for elems in p.stages[k].param_elems])
+        acc_aux.push([Vec.filled(elems, 0.0f64) for elems in p.stages[k].aux_elems])
+    }
+
+    for m in 0..n_micro {
+        let grad_act: Vec<f32> = []
+        for rev in 0..n_stages {
+            let k = n_stages - 1 - rev
+            let st = p.stages[k]
+            check_status(Native.write(st.handle, st.input_slot, saved_inputs[k][m]))?
+            if k == last {
+                if st.target_slot is .Some(tslot) {
+                    check_status(Native.write(st.handle, tslot, target_micros[m].data()))?
+                }
+            } else if st.grad_out_slot is .Some(go_slot) {
+                check_status(Native.write(st.handle, go_slot, grad_act))?
+            }
+            check_status(Native.forward(st.handle, st.plan.count))?
+
+            for pi in 0..st.grad_slots.len() {
+                let gbuf = read_slot_vec(st.handle, st.grad_slots[pi], acc_grads[k][pi].len())?
+                let dst = acc_grads[k][pi].view_of_mut()
+                for j in 0..dst.len() { dst[j] += gbuf[j].to_f64() }
+            }
+            for ai in 0..st.aux_source_slots.len() {
+                let abuf = read_slot_vec(st.handle, st.aux_source_slots[ai], acc_aux[k][ai].len())?
+                let dst = acc_aux[k][ai].view_of_mut()
+                for j in 0..dst.len() { dst[j] += abuf[j].to_f64() }
+            }
+
+            if k > 0 {
+                let .Some(gi_slot) = st.grad_in_slot else { fail heme.Error.NoGradient }
+                grad_act = read_slot_vec(st.handle, gi_slot, heme.elements(st.input_shape)?)?
+            }
+        }
+    }
+
+    // 3. Average gradients & aux buffers across micro-batches and validate ALL finiteness
+    // BEFORE mutating any stage optimizer or device handle.
+    let inv_m = 1.0 / n_micro.to_f64()
+    let flat_grads: Vec<Vec<f32>> = []
+    for k in 0..n_stages {
+        for pi in 0..acc_grads[k].len() {
+            let src = acc_grads[k][pi]
+            flat_grads.push(Vec.from_fn(src.len()) { j => (src[j] * inv_m).to_f32() })
+        }
+    }
+    check_grads_finite(flat_grads)?
+
+    let stage_aux_vals: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_stages)
+    for k in 0..n_stages {
+        let k_vals: Vec<Vec<f32>> = Vec.with_capacity(acc_aux[k].len())
+        for ai in 0..acc_aux[k].len() {
+            let src = acc_aux[k][ai]
+            k_vals.push(Vec.from_fn(src.len()) { j => (src[j] * inv_m).to_f32() })
+        }
+        check_grads_finite(k_vals)?
+        stage_aux_vals.push(move k_vals)
+    }
+
+    let stage_next_rngs: Vec<Vec<f32>> = Vec.with_capacity(n_stages)
+    for k in 0..n_stages {
+        let st = p.stages[k]
+        if !st.rng_counter_slots.is_empty() {
+            stage_next_rngs.push(read_next_rng_values(st.handle, st.rng_counter_slots)?)
+        } else {
+            stage_next_rngs.push([])
+        }
+    }
+
+    // 4. Optional coordinator-side accumulation and global L2 norm clipping.
+    let HostAccumResult { should_step, next_acc, step_grads } =
+        host_accum_prepare(p.accum, move flat_grads)?
+    if !should_step {
+        host_accum_commit_pending(mut p.accum, move next_acc)
+        pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
+        return mean_loss
+    }
+
+    // 5. Phase 1: stage gradients and step ALL stage optimizers atomically (rolling back earlier
+    // stages if any later stage fails NonFinite) before touching any stage handle weights.
+    let cursor: u64 = 0
+    for k in 0..n_stages {
+        let n_p = p.stages[k].param_slots.len()
+        if n_p == 0 { continue }
+        for pi in 0..n_p {
+            check_status(Native.write(
+                p.opts[k].handle, p.opts[k].grad_slots[pi], step_grads[cursor],
+            ))?
+            cursor += 1
+        }
+    }
+    step_multi_opt_seq(p.opts)?
+
+    // 6. Phase 2: all stage optimizers succeeded — commit updated weights, aux buffers, and RNGs.
+    host_accum_reset(mut p.accum)
+    for k in 0..n_stages {
+        let st = p.stages[k]
+        for pi in 0..st.param_slots.len() {
+            let updated = read_slot_vec(
+                p.opts[k].handle, p.opts[k].param_slots[pi], st.param_elems[pi],
+            )?
+            check_status(Native.write(st.handle, st.param_slots[pi], updated))?
+        }
+    }
+    pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
+    mean_loss
+}
+
+pub fn PipelineSession.set_lr(
+    mut p: PipelineSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    set_multi_opt_lr(p.opts, lr)?
+}
+
+priv fn pipeline_set_mode(stages: [CompiledStage], value: f32) needs { Native } fails { Error } {
+    let scalar: [f32; 1] = [value]
+    for st in stages {
+        if st.mode_node is .Some(node) {
+            check_status(Native.write(st.handle, slot(st.plan, node), scalar))?
+        }
+    }
+}
+
+pub fn PipelineSession.train(mut p: PipelineSession) needs { Native } fails { Error } {
+    pipeline_set_mode(p.stages, 1.0)?
+}
+
+pub fn PipelineSession.eval(mut p: PipelineSession) needs { Native } fails { Error } {
+    pipeline_set_mode(p.stages, 0.0)?
+}
+
+/// Reads a parameter leaf from pipeline stage `stage`.
+pub fn PipelineSession.read_stage_param(
+    p: PipelineSession,
+    stage: u64,
+    param: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if stage >= p.stages.len() { fail heme.Error.OutOfBounds { axis: 0, index: stage } }
+    let st = p.stages[stage]
+    let b = plan_lookup(st.plan, param)?
+    if b.leaf.is_none() { fail heme.Error.NotEvaluated }
+    read_slot_tensor(st.handle, b.slot, b.shape)?
+}

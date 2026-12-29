@@ -1,0 +1,382 @@
+/// Dynamic `KvCache` and fixed-shape CUDA-Graph-compatible `StaticKvCache` for autoregressive decoding.
+namespace heme
+
+/// Key/value sequence cache (`[batch, num_kv_heads, seq_len, head_dim]`) for autoregressive
+/// decoding across incremental graph steps or eager tensor handoffs.
+@derive(Copy)
+pub struct KvCache {
+    pub keys: Option<Node>
+    pub values: Option<Node>
+    pub seq_len: u64
+}
+
+/// Creates an empty KV cache.
+pub fn KvCache.new() -> KvCache {
+    KvCache { keys: .None, values: .None, seq_len: 0 }
+}
+
+/// Returns the number of cached sequence positions.
+pub fn KvCache.len(cache: KvCache) -> u64 { cache.seq_len }
+
+/// Returns true when no keys or values have been appended yet.
+pub fn KvCache.is_empty(cache: KvCache) -> bool { cache.seq_len == 0 }
+
+/// Clears the cached key and value handles and resets `seq_len` to zero.
+pub fn KvCache.reset(mut cache: KvCache) {
+    cache.keys = .None
+    cache.values = .None
+    cache.seq_len = 0
+}
+
+/// Seeds a KV cache on `g` from materialized `[batch, num_kv_heads, seq_len, head_dim]` tensors.
+pub fn KvCache.from_tensors(
+    mut g: Graph,
+    move keys: Tensor,
+    move values: Tensor,
+) -> KvCache fails { Error } {
+    if keys.rank() != 4 || !keys.shape().eq(values.shape()) { fail .IncompatibleShapes }
+    let seq_len = keys.shape()[2]
+    let k_node = g.data(move keys)
+    let v_node = g.data(move values)
+    KvCache { keys: .Some(k_node), values: .Some(v_node), seq_len }
+}
+
+/// Reads back materialized `(keys, values)` tensors from `g`, or `.None` when empty.
+pub fn KvCache.to_tensors(
+    cache: KvCache,
+    g: Graph,
+) -> Option<(Tensor, Tensor)> fails { Error } {
+    match (cache.keys, cache.values) {
+        (.Some(k), .Some(v)) => .Some((g.read(k)?.to_owned(), g.read(v)?.to_owned()))
+        _ => .None
+    }
+}
+
+/// Appends `[batch, num_kv_heads, new_len, head_dim]` keys and values along sequence axis 2,
+/// updating the cache and returning the concatenated `(full_keys, full_values)` nodes.
+pub fn KvCache.append(
+    mut cache: KvCache,
+    mut g: Graph,
+    new_k: Node,
+    new_v: Node,
+) -> (Node, Node) fails { Error } {
+    let ks = g.shape(new_k)?
+    let vs = g.shape(new_v)?
+    if ks.len() != 4 || !ks.eq(vs) { fail .IncompatibleShapes }
+    let add_len = ks[2]
+    let (full_k, full_v) = match (cache.keys, cache.values) {
+        (.Some(prev_k), .Some(prev_v)) => {
+            let ck = g.concat([prev_k, new_k], 2)?
+            let cv = g.concat([prev_v, new_v], 2)?
+            (ck, cv)
+        }
+        (.None, .None) => (new_k, new_v)
+        _ => fail .IncompatibleShapes
+    }
+    cache.keys = .Some(full_k)
+    cache.values = .Some(full_v)
+    cache.seq_len += add_len
+    (full_k, full_v)
+}
+
+/// Appends `(new_k, new_v)` and returns `(full_keys, full_values, position_offset)` where
+/// `position_offset` is the cache length prior to appending.
+pub fn KvCache.step(
+    mut cache: KvCache,
+    mut g: Graph,
+    new_k: Node,
+    new_v: Node,
+) -> (Node, Node, u64) fails { Error } {
+    let offset = cache.seq_len
+    let (full_k, full_v) = cache.append(mut g, new_k, new_v)?
+    (full_k, full_v, offset)
+}
+
+// --- Static fixed-shape KV Cache (CUDA Graph / static-graph compatible) ---
+
+/// Pre-allocated fixed-shape KV cache (`[batch, num_kv_heads, max_seq_len, head_dim]`)
+/// stored in `.State` buffers and indexed by a mutable scalar `position` leaf.
+/// Updated in place via masking + `scatter_add` + `Graph.add_buffer_update`, enabling
+/// autoregressive decoding on a single static graph without rebuilding shapes.
+pub struct StaticKvCache {
+    pub keys: Node
+    pub values: Node
+    pub position: Node
+    pub batch_size: u64
+    pub num_kv_heads: u64
+    pub max_seq_len: u64
+    pub head_dim: u64
+}
+
+/// Allocates fixed-shape zero-initialized key/value `.State` buffers and a mutable
+/// scalar `position` leaf initialized to `0.0`.
+pub fn StaticKvCache.new(
+    mut g: Graph,
+    batch_size: u64,
+    num_kv_heads: u64,
+    max_seq_len: u64,
+    head_dim: u64,
+) -> StaticKvCache fails { Error } {
+    if batch_size == 0 || num_kv_heads == 0 || max_seq_len == 0 || head_dim == 0 {
+        fail .InvalidHyperparameter
+    }
+    let shape: [u64; 4] = [batch_size, num_kv_heads, max_seq_len, head_dim]
+    let keys = g.buffer(Tensor.zeros(shape)?)
+    let values = g.buffer(Tensor.zeros(shape)?)
+    let position = g.hyperparam(0.0)
+    StaticKvCache { keys, values, position, batch_size, num_kv_heads, max_seq_len, head_dim }
+}
+
+pub fn StaticKvCache.buffers(cache: StaticKvCache) -> Vec<Node> {
+    [cache.keys, cache.values]
+}
+
+pub fn StaticKvCache.named_buffers(cache: StaticKvCache, g: Graph) -> Vec<(str, Node)> {
+    cw_resolve_named(g, [("keys", cache.keys), ("values", cache.values)])
+}
+
+pub fn StaticKvCache.register_names(
+    cache: StaticKvCache,
+    mut g: Graph,
+    prefix: str,
+) fails { Error } {
+    cw_register_name_pairs(mut g, prefix, [("keys", cache.keys), ("values", cache.values)])?
+}
+
+/// Reads the current zero-based sequence position stored on `cache.position`.
+pub fn StaticKvCache.position_value(cache: StaticKvCache, g: Graph) -> u64 fails { Error } {
+    let v = g.read(cache.position)?.item()?
+    if !v.is_finite() || v < 0.0 { fail .InvalidHyperparameter }
+    v.round().to_u64()
+}
+
+/// Updates the runtime write position in place (`0 <= pos < max_seq_len`) without rebuilding `g`.
+pub fn StaticKvCache.set_position(
+    cache: StaticKvCache,
+    mut g: Graph,
+    pos: u64,
+) fails { Error } {
+    if pos >= cache.max_seq_len {
+        fail .OutOfBounds { axis: 2, index: pos }
+    }
+    g.set_hyperparam(cache.position, pos.to_f32())?
+}
+
+/// Advances the runtime write position by `delta` (`pos + delta <= max_seq_len`).
+pub fn StaticKvCache.advance(
+    cache: StaticKvCache,
+    mut g: Graph,
+    delta: u64,
+) fails { Error } {
+    let cur = cache.position_value(g)?
+    if delta > cache.max_seq_len {
+        fail .OutOfBounds { axis: 2, index: delta }
+    }
+    if cur > cache.max_seq_len - delta {
+        fail .OutOfBounds { axis: 2, index: cur + delta }
+    }
+    g.set_hyperparam(cache.position, (cur + delta).to_f32())?
+}
+
+/// Zeroes both key/value `.State` buffers and resets `position` back to `0`.
+pub fn StaticKvCache.reset(cache: StaticKvCache, mut g: Graph) fails { Error } {
+    let shape: [u64; 4] = [cache.batch_size, cache.num_kv_heads, cache.max_seq_len, cache.head_dim]
+    g.set_buffer(cache.keys, Tensor.zeros(shape)?)?
+    g.set_buffer(cache.values, Tensor.zeros(shape)?)?
+    g.set_hyperparam(cache.position, 0.0)?
+}
+
+/// Reads back materialized `(keys, values)` cache tensors of shape `[B, kv_heads, max_len, Dh]`.
+pub fn StaticKvCache.to_tensors(
+    cache: StaticKvCache,
+    g: Graph,
+) -> (Tensor, Tensor) fails { Error } {
+    (g.read(cache.keys)?.to_owned(), g.read(cache.values)?.to_owned())
+}
+
+/// Records fixed-shape in-place cache write (`mask + scatter_add + add_buffer_update`) for
+/// `new_k`/`new_v` (`[B, kv_heads, q_len, Dh]`) at runtime `cache.position`, returning
+/// `(updated_keys, updated_values, causal_bias)` where `causal_bias` has shape
+/// `[1, 1, q_len, max_seq_len]` (`0.0` for `k_pos <= position + q_row`, else `-inf`).
+pub fn StaticKvCache.update(
+    cache: StaticKvCache,
+    mut g: Graph,
+    new_k: Node,
+    new_v: Node,
+) -> (Node, Node, Node) fails { Error } {
+    let ks = g.shape(new_k)?
+    let vs = g.shape(new_v)?
+    if ks.len() != 4 || !ks.eq(vs) { fail .IncompatibleShapes }
+    if ks[0] != cache.batch_size
+        || ks[1] != cache.num_kv_heads
+        || ks[3] != cache.head_dim {
+        fail .IncompatibleShapes
+    }
+    let q_len = ks[2]
+    if q_len > cache.max_seq_len {
+        fail .OutOfBounds { axis: 2, index: q_len }
+    }
+    let max_len = cache.max_seq_len
+    let max_grid_t = Tensor.from_vec(
+        [1, 1, max_len, 1],
+        Vec.from_fn(max_len) { i => i.to_f32() },
+    )?
+    let pos_grid = g.constant(move max_grid_t)
+    let q_off_t = Tensor.from_vec(
+        [1, 1, q_len, 1],
+        Vec.from_fn(q_len) { i => i.to_f32() },
+    )?
+    let q_offsets = g.constant(move q_off_t)
+    let write_pos = g.add(cache.position, q_offsets)?
+    let write_idx = g.broadcast_to(
+        write_pos,
+        [cache.batch_size, cache.num_kv_heads, q_len, cache.head_dim],
+    )?
+
+    let in_lo = g.ge(pos_grid, cache.position)?
+    let in_hi = g.lt(pos_grid, g.add(cache.position, g.scalar(q_len.to_f32()))?)?
+    let in_window = g.mul(in_lo, in_hi)?
+    let zero = g.scalar(0.0)
+    let cleared_k = g.select(in_window, zero, cache.keys)?
+    let cleared_v = g.select(in_window, zero, cache.values)?
+
+    let updated_k = g.scatter_add(cleared_k, write_idx, new_k, 2)?
+    let updated_v = g.scatter_add(cleared_v, write_idx, new_v, 2)?
+    g.add_buffer_update(cache.keys, g.detach(updated_k)?)?
+    g.add_buffer_update(cache.values, g.detach(updated_v)?)?
+
+    let k_pos = g.reshape(pos_grid, [1, 1, 1, max_len])?
+    let allowed = g.le(k_pos, write_pos)?
+    let causal_bias = g.select(allowed, zero, g.scalar(std.f32.NEG_INFINITY))?
+    (updated_k, updated_v, causal_bias)
+}
+
+priv fn cw_latest_buffer_source(g: Graph, target: Node) -> Option<Node> {
+    let n = g.buffer_updates.len()
+    for rev in 0..n {
+        let u = g.buffer_updates[n - 1 - rev]
+        if u.target == target { return .Some(u.source) }
+    }
+    .None
+}
+
+priv fn cw_copy_buffer_in_place(mut g: Graph, target: Node, src: Tensor) fails { Error } {
+    let step = g.step(target)?
+    if !src.shape().eq(step.shape) { fail .IncompatibleShapes }
+    match move g.values[target.slot].take() {
+        .Some(dst) => {
+            let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src.data())
+            g.values[target.slot] = .Some(move dst)
+        }
+        .None => {
+            g.values[target.slot] = .Some(Tensor {
+                dims: src.dims.clone(),
+                values: src.values.clone(),
+            })
+        }
+    }
+}
+
+priv fn cw_static_kv_read_staged(
+    cache: StaticKvCache,
+    g: Graph,
+) -> (Tensor, Tensor) fails { Error } {
+    let k_step = g.step(cache.keys)?
+    let v_step = g.step(cache.values)?
+    let .Some(src_k) = cw_latest_buffer_source(g, cache.keys) else { fail .NotEvaluated }
+    let .Some(src_v) = cw_latest_buffer_source(g, cache.values) else { fail .NotEvaluated }
+    let k_val = g.read(src_k)?.to_owned()
+    let v_val = g.read(src_v)?.to_owned()
+    if !k_val.shape().eq(k_step.shape) || !v_val.shape().eq(v_step.shape) {
+        fail .IncompatibleShapes
+    }
+    for v in k_val.data() { if !v.is_finite() { fail .NonFinite } }
+    for v in v_val.data() { if !v.is_finite() { fail .NonFinite } }
+    (move k_val, move v_val)
+}
+
+priv fn cw_static_kv_validate_advance(
+    cache: StaticKvCache,
+    g: Graph,
+    delta: u64,
+) -> u64 fails { Error } {
+    let pos_step = g.step(cache.position)?
+    if !pos_step.shape.is_empty() { fail .NotScalar }
+    if !(pos_step.op is .Leaf(.Data)) { fail .ReadOnly }
+    let cur = cache.position_value(g)?
+    if delta > cache.max_seq_len {
+        fail .OutOfBounds { axis: 2, index: delta }
+    }
+    if cur > cache.max_seq_len - delta {
+        fail .OutOfBounds { axis: 2, index: cur + delta }
+    }
+    let next_pos = cur + delta
+    if !next_pos.to_f32().is_finite() { fail .InvalidHyperparameter }
+    next_pos
+}
+
+/// Commits the latest evaluated `StaticKvCache` buffer updates on `g` into `cache.keys`
+/// and `cache.values` in place (for inference loops calling `Graph.forward()`).
+pub fn StaticKvCache.commit(cache: StaticKvCache, mut g: Graph) fails { Error } {
+    let (k_val, v_val) = cw_static_kv_read_staged(cache, g)?
+    cw_copy_buffer_in_place(mut g, cache.keys, k_val)?
+    cw_copy_buffer_in_place(mut g, cache.values, v_val)?
+    g.ready = 0
+}
+
+/// Commits the updated KV cache buffers and advances `cache.position` by `delta` atomically.
+pub fn StaticKvCache.commit_and_advance(
+    cache: StaticKvCache,
+    mut g: Graph,
+    delta: u64,
+) fails { Error } {
+    let next_pos = cw_static_kv_validate_advance(cache, g, delta)?
+    let (k_val, v_val) = cw_static_kv_read_staged(cache, g)?
+    cw_copy_buffer_in_place(mut g, cache.keys, k_val)?
+    cw_copy_buffer_in_place(mut g, cache.values, v_val)?
+    g.set_hyperparam(cache.position, next_pos.to_f32())?
+    g.ready = 0
+}
+
+/// Atomically commits all `StaticKvCache` buffer updates produced by a single `Graph.forward()`.
+/// Reads and validates finiteness and shapes for every cache before mutating any buffer,
+/// then copies all buffers and resets `g.ready = 0` once at the end.
+pub fn StaticKvCache.commit_all(caches: [StaticKvCache], mut g: Graph) fails { Error } {
+    if caches.is_empty() { return }
+    let staged: Vec<(Tensor, Tensor)> = Vec.with_capacity(caches.len())
+    for i in 0..caches.len() {
+        staged.push(cw_static_kv_read_staged(caches[i], g)?)
+    }
+    for i in 0..caches.len() {
+        cw_copy_buffer_in_place(mut g, caches[i].keys, staged[i].0)?
+        cw_copy_buffer_in_place(mut g, caches[i].values, staged[i].1)?
+    }
+    g.ready = 0
+}
+
+/// Atomically commits all `StaticKvCache` buffer updates produced by a single `Graph.forward()`
+/// and advances every cache's `position` by `delta`. Validates every position bound and staged
+/// tensor before mutating any buffer or position, resetting `g.ready = 0` once at the end.
+pub fn StaticKvCache.commit_all_and_advance(
+    caches: [StaticKvCache],
+    mut g: Graph,
+    delta: u64,
+) fails { Error } {
+    if caches.is_empty() { return }
+    let next_positions: Vec<u64> = Vec.with_capacity(caches.len())
+    let staged: Vec<(Tensor, Tensor)> = Vec.with_capacity(caches.len())
+    for i in 0..caches.len() {
+        next_positions.push(cw_static_kv_validate_advance(caches[i], g, delta)?)
+    }
+    for i in 0..caches.len() {
+        staged.push(cw_static_kv_read_staged(caches[i], g)?)
+    }
+    for i in 0..caches.len() {
+        cw_copy_buffer_in_place(mut g, caches[i].keys, staged[i].0)?
+        cw_copy_buffer_in_place(mut g, caches[i].values, staged[i].1)?
+    }
+    for i in 0..caches.len() {
+        g.set_hyperparam(caches[i].position, next_positions[i].to_f32())?
+    }
+    g.ready = 0
+}

@@ -1,0 +1,476 @@
+/// `Graph.export_onnx` serializer targeting ONNX opset 18.
+namespace heme
+
+/// Exports the reachable subgraph feeding `outputs` into a binary ONNX `ModelProto` (opset 18).
+pub fn Graph.export_onnx(
+    g: Graph,
+    outputs: [Node],
+    model_name: str,
+) -> Vec<u8> fails { Error } {
+    if outputs.is_empty() { fail .InvalidHyperparameter }
+    let n_steps = g.steps.len()
+    let reachable = Vec.filled(n_steps, false)
+    let is_output = Vec.filled(n_steps, false)
+    let uses = Vec.filled(n_steps, 0u64)
+
+    for out_node in outputs {
+        let _ = g.step(out_node)?
+        reachable[out_node.slot] = true
+        is_output[out_node.slot] = true
+    }
+    for k in 0..n_steps {
+        let i = n_steps - 1 - k
+        if reachable[i] {
+            onnx_mark_step_inputs(g.steps[i].op, mut reachable, mut uses)
+        }
+    }
+
+    // Match high-level patterns in reverse topological order so outer fusions
+    // (Conv1d+bias, Conv2d+bias, ConvTranspose2d+bias, pools, dropout, Gemm) win cleanly.
+    let patterns = Vec.filled(n_steps, OnnxExportPattern.None)
+    let skip = Vec.filled(n_steps, false)
+
+    for k in 0..n_steps {
+        let i = n_steps - 1 - k
+        if !reachable[i] || skip[i] { continue }
+        let op = g.steps[i].op
+
+        // Check bias-fused Conv1d / Conv2d / ConvTranspose2d / Gemm on Binary(_, _, .Add).
+        if op is .Binary(lhs, rhs, .Add) {
+            let matched_add = false
+            let pairs: [(Node, Node); 2] = [(lhs, rhs), (rhs, lhs)]
+            for pair in pairs {
+                let cnode = pair.0
+                let bnode = pair.1
+                if !onnx_single_internal(cnode.slot, is_output, uses, skip) { continue }
+                let bs = g.steps[bnode.slot].shape.view_of()
+                let cs = g.steps[cnode.slot].shape.view_of()
+                if bs.len() == 1 && !cs.is_empty() && bs[0] == cs[cs.len() - 1] {
+                    if onnx_match_conv_pattern(g, cnode.slot, .Some(bnode), is_output, uses, skip)
+                        is .Some((pat, internal))
+                    {
+                        patterns[i] = pat
+                        skip[cnode.slot] = true
+                        for sl in internal { skip[sl] = true }
+                        matched_add = true
+                        break
+                    }
+                }
+            }
+            if matched_add { continue }
+            if !skip[lhs.slot] && onnx_match_gemm(g, lhs, rhs, is_output, uses) is .Some((a, b, c)) {
+                patterns[i] = .Gemm { a, b, c }
+                skip[lhs.slot] = true
+                continue
+            }
+            if !skip[rhs.slot] && onnx_match_gemm(g, rhs, lhs, is_output, uses) is .Some((a, b, c)) {
+                patterns[i] = .Gemm { a, b, c }
+                skip[rhs.slot] = true
+                continue
+            }
+        }
+
+        if onnx_match_conv_pattern(g, i, .None, is_output, uses, skip) is .Some((pat, internal)) {
+            patterns[i] = pat
+            for sl in internal { skip[sl] = true }
+            continue
+        }
+        if onnx_match_avg_pool2d(g, i, is_output, uses, skip) is .Some((x, win, internal)) {
+            patterns[i] = .AvgPool2d { x, window: win }
+            for sl in internal { skip[sl] = true }
+            continue
+        }
+        if onnx_match_max_pool2d(g, i, is_output, uses, skip)
+            is .Some((x, win, pt, pb, pl, pr, internal))
+        {
+            patterns[i] = .MaxPool2d {
+                x,
+                window: win,
+                pad_top: pt,
+                pad_bottom: pb,
+                pad_left: pl,
+                pad_right: pr,
+            }
+            for sl in internal { skip[sl] = true }
+            continue
+        }
+        if onnx_match_dropout(g, i, is_output, uses, skip) is .Some((x, flag, ratio, internal)) {
+            patterns[i] = .Dropout { x, flag, ratio }
+            for sl in internal { skip[sl] = true }
+            continue
+        }
+    }
+
+    // Recompute active reachability over post-fusion dependencies so absorbed constants
+    // and unused RNG/dropout helper leaves are pruned cleanly.
+    let active = Vec.filled(n_steps, false)
+    let dummy_uses = Vec.filled(n_steps, 0u64)
+    for out_node in outputs { active[out_node.slot] = true }
+    for k in 0..n_steps {
+        let i = n_steps - 1 - k
+        if !active[i] { continue }
+        match patterns[i] {
+            .Conv1d { x, w, bias, .. }
+            | .Conv2d { x, w, bias, .. }
+            | .ConvTranspose2d { x, w, bias, .. } => {
+                active[x.slot] = true
+                active[w.slot] = true
+                if bias is .Some(b) { active[b.slot] = true }
+            }
+            .AvgPool2d { x, .. } | .MaxPool2d { x, .. } => {
+                active[x.slot] = true
+            }
+            .Dropout { x, flag, .. } => {
+                active[x.slot] = true
+                let is_mode = g.mode_node() is .Some(mn) && mn == flag
+                if !is_mode { active[flag.slot] = true }
+            }
+            .Gemm { a, b, c } => {
+                active[a.slot] = true
+                active[b.slot] = true
+                active[c.slot] = true
+            }
+            .None => {
+                if !(g.steps[i].op is .RandUniform(_, _)) {
+                    onnx_mark_step_inputs(g.steps[i].op, mut active, mut dummy_uses)
+                }
+            }
+        }
+    }
+
+    // Build deterministic parameter name lookup aligned with `Graph.state_dict`.
+    let param_name_map: Map<u64, str> = []
+    for entry in sd_param_entries(g) {
+        param_name_map.insert(entry.1.slot, entry.0.clone())
+    }
+
+    let st = OnnxExportState {
+        nodes: [],
+        initializers: [],
+        inputs: [],
+        used_names: Set.new(),
+        counter: 0,
+        slot_name: Vec.filled(n_steps, ""),
+        slot_kind: Vec.filled(n_steps, ONNX_VAL_FLOAT),
+    }
+
+    for i in 0..n_steps {
+        if !active[i] { continue }
+        let step = g.steps[i]
+        let preferred = if i < g.node_names.len() && g.node_names[i] is .Some(nm) {
+            nm.clone()
+        } else {
+            ""
+        }
+
+        if !(patterns[i] is .None) {
+            let out = onnx_claim_name(mut st, preferred, "n")
+            match patterns[i] {
+                .Conv1d { x, w, bias, stride, padding, dilation, groups } => {
+                    onnx_emit_conv1d(
+                        mut st, g, x, w, bias, stride, padding, dilation, groups, out.clone(),
+                    )
+                }
+                .Conv2d { x, w, bias, window, groups } => {
+                    onnx_emit_conv2d_like(
+                        mut st, "Conv", "_conv2d", "_oihw", x, w, bias, window, .None, groups, out.clone(),
+                    )
+                }
+                .ConvTranspose2d { x, w, bias, window, output_padding_h, output_padding_w, groups } => {
+                    onnx_emit_conv2d_like(
+                        mut st,
+                        "ConvTranspose",
+                        "_convt2d",
+                        "_iohw",
+                        x,
+                        w,
+                        bias,
+                        window,
+                        .Some((output_padding_h, output_padding_w)),
+                        groups,
+                        out.clone(),
+                    )
+                }
+                .AvgPool2d { x, window } => {
+                    onnx_emit_avg_pool2d(mut st, x, window, out.clone())
+                }
+                .MaxPool2d { x, window, pad_top, pad_bottom, pad_left, pad_right } => {
+                    onnx_emit_max_pool2d(
+                        mut st, x, window, pad_top, pad_bottom, pad_left, pad_right, out.clone(),
+                    )
+                }
+                .Dropout { x, flag, ratio } => {
+                    onnx_emit_dropout(mut st, g, x, flag, ratio, out.clone())
+                }
+                .Gemm { a, b, c } => {
+                    let an = onnx_as_float(mut st, a)
+                    let bn = onnx_as_float(mut st, b)
+                    let cn = onnx_as_float(mut st, c)
+                    onnx_push_op(
+                        mut st,
+                        "Gemm",
+                        [an, bn, cn],
+                        [
+                            onnx_attr_float("alpha", 1.0),
+                            onnx_attr_float("beta", 1.0),
+                            onnx_attr_int("transA", 0i64),
+                            onnx_attr_int("transB", 0i64),
+                        ],
+                        out.clone(),
+                    )
+                }
+                .None => {}
+            }
+            st.slot_name[i] = move out
+            st.slot_kind[i] = ONNX_VAL_FLOAT
+            continue
+        }
+
+        if step.op is .Leaf(leaf_kind) {
+            let name = match leaf_kind {
+                .Input | .Data => {
+                    if g.mode_node() is .Some(mn) && mn.slot == i {
+                        let nm = onnx_claim_name(mut st, preferred, "training_mode")
+                        let tensor = g.read(step.node)?
+                        let tp = onnx_f32_tensor_proto("", tensor.shape(), tensor.data())
+                        onnx_push_op(
+                            mut st, "Constant", [], [onnx_attr_tensor("value", move tp)], nm.clone(),
+                        )
+                        nm
+                    } else {
+                        let nm = onnx_claim_name(mut st, preferred, "input")
+                        st.inputs.push((nm.clone(), step.shape.clone()))
+                        nm
+                    }
+                }
+                .Parameter | .State => {
+                    let pref = if param_name_map.get_cloned(i) is .Some(pn) { pn } else { preferred }
+                    let fallback = if leaf_kind is .Parameter { "param" } else { "state" }
+                    let nm = onnx_claim_name(mut st, pref, fallback)
+                    let tensor = g.read(step.node)?
+                    st.initializers.push(onnx_f32_tensor_proto(nm, tensor.shape(), tensor.data()))
+                    nm
+                }
+                .Constant => {
+                    let nm = onnx_claim_name(mut st, preferred, "const")
+                    let tensor = g.read(step.node)?
+                    let tp = onnx_f32_tensor_proto("", tensor.shape(), tensor.data())
+                    onnx_push_op(
+                        mut st, "Constant", [], [onnx_attr_tensor("value", move tp)], nm.clone(),
+                    )
+                    nm
+                }
+            }
+            st.slot_name[i] = move name
+            st.slot_kind[i] = ONNX_VAL_FLOAT
+            continue
+        }
+
+        if step.op is .IndexAdd(_, indices, _, _) && g.steps[indices.slot].shape.len() != 1 {
+            fail .UnsupportedOp
+        }
+        let out = onnx_claim_name(mut st, preferred, "n")
+        let kind: u8 = match step.op {
+            .Leaf(_) => ONNX_VAL_FLOAT
+            .Unary(x, op) => onnx_emit_unary(mut st, x, op, out.clone())
+            .Binary(a, b, op) => onnx_emit_binary(mut st, a, b, op, out.clone())
+            .Matmul(a, b) => {
+                let an = onnx_as_float(mut st, a)
+                let bn = onnx_as_float(mut st, b)
+                onnx_push_op(mut st, "MatMul", [an, bn], [], out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .Reshape(x) => {
+                let xn = onnx_as_float(mut st, x)
+                let dims_i64 = [d.to_i64() for d in step.shape]
+                let _ = onnx_emit_reshape_i64(mut st, xn, dims_i64, out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .Broadcast(x) => {
+                let xn = onnx_as_float(mut st, x)
+                let dims_i64 = [d.to_i64() for d in step.shape]
+                let _ = onnx_emit_expand_i64(mut st, xn, dims_i64, out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .Permute(x) => {
+                let xn = onnx_as_float(mut st, x)
+                let perm = [a.to_i64() for a in step.axes]
+                let _ = onnx_emit_transpose(mut st, xn, perm, out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .Reduce(x, op, axis) => onnx_emit_reduce(mut st, x, op, axis, out.clone())
+            .LogSoftmax(x, axis) => {
+                let xn = onnx_as_float(mut st, x)
+                onnx_push_op(
+                    mut st, "LogSoftmax", [xn], [onnx_attr_int("axis", axis.to_i64())], out.clone(),
+                )
+                ONNX_VAL_FLOAT
+            }
+            .Select(cond, a, b) => {
+                let cn = onnx_as_bool(mut st, cond)
+                let an = onnx_as_float(mut st, a)
+                let bn = onnx_as_float(mut st, b)
+                onnx_push_op(mut st, "Where", [cn, an, bn], [], out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .Gather(src, idx, axis) => {
+                let sn = onnx_as_float(mut st, src)
+                let iname = onnx_as_i64(mut st, idx)
+                onnx_push_op(
+                    mut st, "GatherElements", [sn, iname], [onnx_attr_int("axis", axis.to_i64())], out.clone(),
+                )
+                ONNX_VAL_FLOAT
+            }
+            .ScatterAdd(dst, idx, src, axis) => {
+                let dn = onnx_as_float(mut st, dst)
+                let iname = onnx_as_i64(mut st, idx)
+                let sn = onnx_as_float(mut st, src)
+                onnx_push_op(
+                    mut st,
+                    "ScatterElements",
+                    [dn, iname, sn],
+                    [onnx_attr_int("axis", axis.to_i64()), onnx_attr_string("reduction", "add")],
+                    out.clone(),
+                )
+                ONNX_VAL_FLOAT
+            }
+            .IndexSelect(src, indices, axis) => {
+                let sn = onnx_as_float(mut st, src)
+                let iname = onnx_as_i64(mut st, indices)
+                onnx_push_op(
+                    mut st, "Gather", [sn, iname], [onnx_attr_int("axis", axis.to_i64())], out.clone(),
+                )
+                ONNX_VAL_FLOAT
+            }
+            .IndexAdd(dst, indices, src, axis) => {
+                let dn = onnx_as_float(mut st, dst)
+                let iname = onnx_as_i64(mut st, indices)
+                let sn = onnx_as_float(mut st, src)
+                let src_shape = g.steps[src.slot].shape.view_of()
+                let rshape = Vec.filled(src_shape.len(), 1i64)
+                rshape[axis] = g.steps[indices.slot].shape[0].to_i64()
+                let reshaped_idx = onnx_emit_reshape_i64(
+                    mut st, iname, rshape, onnx_fresh_name(mut st, "_iadd_r"),
+                )
+                let exp_shape = [d.to_i64() for d in src_shape]
+                let expanded_idx = onnx_emit_expand_i64(
+                    mut st, reshaped_idx, exp_shape, onnx_fresh_name(mut st, "_iadd_e"),
+                )
+                onnx_push_op(
+                    mut st,
+                    "ScatterElements",
+                    [dn, expanded_idx, sn],
+                    [onnx_attr_int("axis", axis.to_i64()), onnx_attr_string("reduction", "add")],
+                    out.clone(),
+                )
+                ONNX_VAL_FLOAT
+            }
+            .Slice { x, axis, start, len, stride } => {
+                let xn = onnx_as_float(mut st, x)
+                let end_val = start + (len - 1) * stride + 1
+                let starts_c = onnx_emit_const_i64(mut st, [1i64], [start.to_i64()])
+                let ends_c = onnx_emit_const_i64(mut st, [1i64], [end_val.to_i64()])
+                let axes_c = onnx_emit_const_i64(mut st, [1i64], [axis.to_i64()])
+                let steps_c = onnx_emit_const_i64(mut st, [1i64], [stride.to_i64()])
+                onnx_push_op(mut st, "Slice", [xn, starts_c, ends_c, axes_c, steps_c], [], out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .Concat(a, b, axis) => {
+                let an = onnx_as_float(mut st, a)
+                let bn = onnx_as_float(mut st, b)
+                onnx_push_op(
+                    mut st, "Concat", [an, bn], [onnx_attr_int("axis", axis.to_i64())], out.clone(),
+                )
+                ONNX_VAL_FLOAT
+            }
+            .Pad(x, axis, before, after, mode) => {
+                let xn = onnx_as_float(mut st, x)
+                let rank = g.steps[x.slot].shape.len()
+                let pads = Vec.filled(rank * 2, 0i64)
+                pads[axis] = before.to_i64()
+                pads[rank + axis] = after.to_i64()
+                let pads_c = onnx_emit_const_i64(mut st, [pads.len().to_i64()], pads)
+                let pad_inputs: Vec<str> = [xn, pads_c]
+                let mode_str: str = match mode {
+                    .Constant(fill) => {
+                        pad_inputs.push(onnx_emit_const_f32(mut st, [], [fill]))
+                        "constant"
+                    }
+                    .Reflect => "reflect"
+                    .Replicate => "edge"
+                }
+                onnx_push_op(
+                    mut st, "Pad", move pad_inputs, [onnx_attr_string("mode", mode_str)], out.clone(),
+                )
+                ONNX_VAL_FLOAT
+            }
+            .TopKIndices(x, axis, k, order) => {
+                let out_val = onnx_fresh_name(mut st, "_topk_val")
+                let xn = onnx_as_float(mut st, x)
+                let kc = onnx_emit_const_i64(mut st, [1i64], [k.to_i64()])
+                let largest: i64 = if order is .Largest { 1i64 } else { 0i64 }
+                st.nodes.push(OnnxNodeProto {
+                    inputs: [xn, kc],
+                    outputs: [out_val, out.clone()],
+                    name: out.clone(),
+                    op_type: "TopK",
+                    attrs: [
+                        onnx_attr_int("axis", axis.to_i64()),
+                        onnx_attr_int("largest", largest),
+                        onnx_attr_int("sorted", 1i64),
+                    ],
+                    domain: "",
+                })
+                ONNX_VAL_INT64
+            }
+            .Unfold(x, win) => {
+                onnx_emit_unfold(mut st, g, x, win, step.shape.view_of(), out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .Fold(patches, win) => {
+                onnx_emit_fold(mut st, g, patches, win, step.shape.view_of(), out.clone())
+                ONNX_VAL_FLOAT
+            }
+            .RandUniform(seed, counter) => {
+                onnx_emit_rand_uniform(mut st, g, seed, counter, step.shape.view_of(), out.clone())
+                ONNX_VAL_FLOAT
+            }
+        }
+        st.slot_name[i] = move out
+        st.slot_kind[i] = kind
+    }
+
+    let graph_outputs: Vec<(str, Vec<u64>)> = []
+    let emitted_outputs: Set<str> = Set.new()
+    for out_node in outputs {
+        let oname = onnx_as_float(mut st, out_node)
+        let final_name = if emitted_outputs.contains(oname) {
+            onnx_push_fresh(mut st, "output", "Identity", [oname], [])
+        } else {
+            oname
+        }
+        let _ = emitted_outputs.insert(final_name.clone())
+        graph_outputs.push((move final_name, g.steps[out_node.slot].shape.clone()))
+    }
+
+    let g_name = if model_name.is_empty() { "heme_graph" } else { model_name }
+    let graph_buf: Vec<u8> = []
+    for node in st.nodes { pb_push_bytes(mut graph_buf, 1, onnx_encode_node(node)) }
+    pb_push_str(mut graph_buf, 2, g_name)
+    for init in st.initializers { pb_push_bytes(mut graph_buf, 5, onnx_encode_tensor_proto(init)) }
+    for inp in st.inputs {
+        pb_push_bytes(mut graph_buf, 11, onnx_encode_value_info(inp.0, ONNX_DTYPE_FLOAT, inp.1))
+    }
+    for outp in graph_outputs {
+        pb_push_bytes(mut graph_buf, 12, onnx_encode_value_info(outp.0, ONNX_DTYPE_FLOAT, outp.1))
+    }
+
+    let model_buf: Vec<u8> = []
+    pb_push_i64(mut model_buf, 1, ONNX_IR_VERSION)
+    pb_push_str(mut model_buf, 2, "heme")
+    pb_push_str(mut model_buf, 3, "0.1.1")
+    pb_push_i64(mut model_buf, 5, 1i64)
+    pb_push_bytes(mut model_buf, 7, graph_buf)
+    pb_push_bytes(mut model_buf, 8, onnx_encode_opset("", ONNX_OPSET_VERSION))
+    model_buf
+}

@@ -55,7 +55,7 @@ windows (`unfold`/`fold`), ternary `select`, structural (`slice`, `concat`,
   materializing sinks, lazily falling back to full evaluation if a caller reads
   an elided internal slot.
 - **Opt-in device buffer pooling**: `SessionOptions { enable_buffer_pool: true }`
-  runs lifetime live-interval analysis (`cuda/native/pool.hpp`) to pack
+  runs lifetime live-interval analysis (`backends/common/pool.hpp`) to pack
   non-overlapping intermediates into a single 256-byte-aligned coalescing device
   arena while keeping leaves, update endpoints, objectives, and sinks dedicated.
 - **Zero-spill kernel fusion** (112 kernels verified at 0 stack / 0 spills across
@@ -81,20 +81,21 @@ windows (`unfold`/`fold`), ternary `select`, structural (`slice`, `concat`,
 
 | Path | Role |
 | --- | --- |
+| `cuda/api.h` | Versioned C ABI v3 (`HemeStatus`, `HemeMathMode`, `HemeDeviceKind`, `HemePadMode`, `HemeOp`, `HemeSpec`, `HemeSessionOptions`, `HemeDeviceInfo`, `HemeMemoryStats`, `HemeApi`) |
+| `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version (`HEME_ABI == 3`) and `HemeSpec` size |
 | `cuda/abi.blood` | `Error`, `MathMode`, `SessionOptions`, ABI v3 constants mirroring `api.h`, `Spec`, and `extern service Native` |
+| `cuda/hal.blood` | Pluggable HAL discovery (`DeviceKind`, `DeviceInfo`, `device_count`, `device_info`, `probe_devices`, `HalRegistry`) |
 | `cuda/plan.blood` | Physical slot assignment, reshape aliasing, prefix tracking, and op/name labels |
 | `cuda/lower.blood` | `Step` to `HemeSpec` lowering with contiguous axis merging across all ABI v3 ops |
 | `cuda/session.blood` | Linear `Session` API (`open`, `open_with`, `open_hal`, `set_math_mode`, `set_lr`, `set_group_lr`, `set_hyperparam`, `set_buffer`, `train`, `eval`, `forward`, `forward_to`, `train_step`, `assign`, `assign_indices`, `read`, `memory_stats`, `profile`, `profile_to`, `download`) |
-| `cuda/training.blood` | `GpuAmpTrainer`, `GpuEma`, `GpuMultiStep`, and LRU shape-cached `DynamicSession` |
-| `cuda/hal.blood` | Pluggable HAL discovery (`DeviceKind`, `DeviceInfo`, `device_count`, `device_info`, `probe_devices`, `HalRegistry`) |
-| `cuda/distributed.blood` | `DistributedSession` (`GradAllReduce` / `ModelAverage`, parallel `Tasks`, optional NCCL), `Zero1DistributedSession`, and GPipe `PipelineSession` |
-| `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version (`HEME_ABI == 3`) and `HemeSpec` size |
-| `cuda/native/api.h` | Versioned C ABI v3 (`HemeStatus`, `HemeMathMode`, `HemeDeviceKind`, `HemePadMode`, `HemeOp`, `HemeSpec`, `HemeSessionOptions`, `HemeDeviceInfo`, `HemeMemoryStats`, `HemeApi`) |
-| `cuda/native/` | Shared `math.hpp`, `engine.hpp`, `pool.hpp`, `gemm.hpp`, `gemm_lt.cuh`, `nccl.cuh`, `launch.cuh`, `dag.cuh`, `graph_cache.hpp`, `backend.cu`, `fusion/*.cuh`, and `kernels/*.cuh` (including `conv.cuh`) |
-| `cuda/tests/` | Host-only ABI v3 `reference.cpp`, `gemm.cpp`, and synchronized C++20 `kernels.cpp` |
-| `metal/native/` | Apple Metal + MPS backend (`backend.mm`, `kernels.metal`) |
-| `rocm/native/` | AMD ROCm HIP + rocBLAS (+ optional RCCL) backend (`backend.hip`) |
-| `vulkan/native/` | Vulkan 1.1 compute backend (`backend.cpp`, `vk_abi.h`, `shaders/*.comp` + `common.glsl`) |
+| `cuda/training/` | High-level GPU wrappers: `amp.blood` (`GpuAmpTrainer`), `ema.blood` (`GpuEma`), `multistep.blood` (`GpuMultiStep`), and `dynamic.blood` (`DynamicSession`) |
+| `cuda/distributed/` | Multi-device orchestration: `collective.blood`, `data_parallel.blood` (`DistributedSession`), `zero1.blood` (`Zero1DistributedSession`), and `pipeline.blood` (`PipelineSession`) |
+| `backends/common/` | Shared C++17 runtime (`engine.hpp`, `math.hpp`, `pool.hpp`) reused across all native backends |
+| `backends/cuda/` | NVIDIA CUDA runtime (`backend.cu`, `gemm.hpp`, `gemm_lt.cuh`, `nccl.cuh`, `launch.cuh`, `dag.cuh`, `graph_cache.hpp`, `fusion/*.cuh`, `kernels/*.cuh`) |
+| `backends/metal/` | Apple Metal + MPS backend (`backend.mm`, `kernels.metal`) |
+| `backends/rocm/` | AMD ROCm HIP + rocBLAS (+ optional RCCL) backend (`backend.hip`) |
+| `backends/vulkan/` | Vulkan 1.1 compute backend (`backend.cpp`, `vk_abi.h`, `shaders/*.comp` + `common.glsl`) |
+| `backends/tests/` | Host-only ABI v3 `reference.cpp`, `gemm.cpp`, and synchronized C++20 `kernels.cpp` |
 
 ## Build and run on Linux
 
@@ -137,7 +138,7 @@ and open transparently through `Session.open_hal` or `HalRegistry`:
   make rocm         # builds build/libheme_rocm.so (pass USE_RCCL=1 for RCCL)
   make test-rocm    # runs CPU–GPU parity on AMD GPU
   ```
-  Shares `cuda/native/engine.hpp` and `pool.hpp`, dispatches rocBLAS GEMM with
+  Shares `backends/common/engine.hpp` and `pool.hpp`, dispatches rocBLAS GEMM with
   `PedanticF32`/`Tf32`/`Fp16`/`Bf16` modes, and optionally hooks RCCL for
   device-to-device AllReduce.
 - **Vulkan 1.1 compute (cross-vendor)**:
@@ -205,7 +206,7 @@ pub fn main() fails { heme.Error, heme.cuda.Error } {
    into `g` atomically before checkpointing or CPU inference. Always close linear
    sessions with `defer Session.close(move gpu)`.
 
-### High-level GPU wrappers (`cuda/training.blood`)
+### High-level GPU wrappers (`cuda/training/`)
 
 - **`GpuAmpTrainer`**: wraps `heme.AmpTrainer` + `heme.GradScaler` on device
   (`open`, `open_groups`, `from_session`, `step` -> `AmpStepOutcome`,
@@ -294,7 +295,7 @@ probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulk
   threads across 32, 64, 128 and 256 lanes.
 - `make test-sanitizers` runs Blood VM/guard/ASan/UBSan/TSan and native GCC &
   Clang ASan/UBSan/TSan lanes.
-- `make check-cuda` compiles `cuda/native/backend.cu` for `sm_75`, `sm_80`,
+- `make check-cuda` compiles `backends/cuda/backend.cu` for `sm_75`, `sm_80`,
   `sm_89`, `sm_90` and `sm_120` with `-Werror` and verifies `heme_backend_v1`
   exports all 112 kernels with zero stack frames and zero register spills.
 - `make test-cuda`, `make test-metal`, `make test-rocm`, and `make test-vulkan`

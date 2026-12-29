@@ -1,0 +1,250 @@
+/// ZeRO Stage 1 optimizer-state sharded distributed GPU session (`Zero1DistributedSession`).
+namespace heme.cuda
+
+/// Data-parallel session implementing ZeRO Stage 1 optimizer-state sharding:
+/// each rank `r` owns optimizer state and executes parameter updates ONLY for its `1/W`
+/// shard of parameters (`pi % W == r`), then broadcasts updated weights back to all replicas.
+pub linear struct Zero1DistributedSession {
+    priv handles: Vec<u64>
+    priv devices: Vec<i32>
+    priv plan: Plan
+    priv loss: heme.Node
+    priv param_nodes: Vec<heme.Node>
+    priv grad_nodes: Vec<heme.Node>
+    priv aux_updates: Vec<heme.Update>
+    priv rng_counters: Vec<heme.Node>
+    priv mode_node: Option<heme.Node>
+    priv accum: HostAccum
+    priv ready: Vec<u64>
+    // Per-rank sharded optimizer sessions (`handle == 0` if rank owns 0 parameters).
+    priv opts: Vec<SurrogateOpt>
+    priv param_owner: Vec<u64>
+    priv param_opt_slot: Vec<u64>
+    priv grad_opt_slot: Vec<u64>
+    priv owned_counts: Vec<u64>
+}
+
+/// Opens a ZeRO-1 sharded distributed session across `devices` (`1/W` optimizer state per rank).
+pub fn Zero1DistributedSession.open(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> Zero1DistributedSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    validate_dist_train_config(config)?
+    let gradients = dist_backward(mut g, loss)?
+    let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
+        collect_grad_targets(mut g, gradients, true)?
+    let world = devices.len()
+    let loss_sink = ensure_sink(mut g, loss)?
+    let param_elems = [heme.elements(t.shape())? for t in init_params]
+    let plan = build_plan(g)?
+    let handles = open_replicas(g, plan, path, devices, options)?
+    let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
+    errdefer {
+        close_surrogate_opts(opts)
+        close_handles(handles)
+    }
+
+    // Partition parameters round-robin across ranks: parameter `pi` is owned by rank `pi % world`.
+    let n_params = param_nodes.len()
+    let param_owner = Vec.from_fn(n_params) { pi => pi % world }
+    let param_opt_slot = Vec.filled(n_params, 0u64)
+    let grad_opt_slot = Vec.filled(n_params, 0u64)
+    let owned_counts = Vec.filled(world, 0u64)
+    let local_cfg = sharded_local_config(config)
+
+    for r in 0..world {
+        let shard_indices: Vec<u64> = []
+        let shard_tensors: Vec<heme.Tensor> = []
+        for pi in 0..n_params {
+            if param_owner[pi] == r {
+                shard_indices.push(pi)
+                shard_tensors.push(init_params[pi].clone())
+            }
+        }
+        owned_counts[r] = shard_indices.len()
+        if shard_tensors.is_empty() {
+            opts.push(empty_surrogate_opt())
+            continue
+        }
+        let surr = open_surrogate_optimizer(
+            shard_tensors, optimizer, local_cfg, path, devices[r], options,
+        )?
+        for local_i in 0..shard_indices.len() {
+            let pi = shard_indices[local_i]
+            param_opt_slot[pi] = surr.param_slots[local_i]
+            grad_opt_slot[pi] = surr.grad_slots[local_i]
+        }
+        opts.push(move surr)
+    }
+
+    Zero1DistributedSession {
+        handles,
+        devices: devices.to_vec(),
+        plan,
+        loss: loss_sink,
+        param_nodes,
+        grad_nodes,
+        aux_updates,
+        rng_counters,
+        mode_node: g.mode_node(),
+        accum: host_accum_new(config, param_elems),
+        ready: Vec.filled(world, 0u64),
+        opts,
+        param_owner,
+        param_opt_slot,
+        grad_opt_slot,
+        owned_counts,
+    }
+}
+
+pub fn Zero1DistributedSession.close(move s: Zero1DistributedSession) needs { Native } {
+    let Zero1DistributedSession { handles, opts, .. } = s
+    close_surrogate_opts(opts)
+    close_handles(handles)
+}
+
+pub fn Zero1DistributedSession.world_size(s: Zero1DistributedSession) -> u64 { s.handles.len() }
+pub fn Zero1DistributedSession.devices(s: Zero1DistributedSession) -> [i32] from { s } {
+    s.devices.view_of()
+}
+pub fn Zero1DistributedSession.owned_param_count(s: Zero1DistributedSession, rank: u64) -> u64 {
+    if rank >= s.owned_counts.len() { 0 } else { s.owned_counts[rank] }
+}
+
+pub fn Zero1DistributedSession.assign_shards(
+    mut s: Zero1DistributedSession,
+    node: heme.Node,
+    shards: [heme.Tensor],
+) needs { Native } fails { Error, heme.Error } {
+    let target_slot = validate_assign_shards_slot(s.plan, s.handles.len(), node, shards)?
+    reset_ready(mut s.ready.view_of_mut())
+    write_shards(s.handles, target_slot, shards)?
+}
+
+pub fn Zero1DistributedSession.assign_all(
+    mut s: Zero1DistributedSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let target_slot = assign_leaf_slot(s.plan, node, value.shape())?
+    reset_ready(mut s.ready.view_of_mut())
+    broadcast_to_handles(s.handles, target_slot, value.data())?
+    for pi in 0..s.param_nodes.len() {
+        if s.param_nodes[pi] == node {
+            let owner = s.param_owner[pi]
+            check_status(Native.write(s.opts[owner].handle, s.param_opt_slot[pi], value.data()))?
+            break
+        }
+    }
+}
+
+priv fn zero1_prepare_and_stage(
+    mut s: Zero1DistributedSession,
+) -> Option<ReplicaAuxRng> needs { Native } fails { Error, heme.Error } {
+    let ReducedReplicaStep { grads, aux_rng } = reduce_replica_grads_and_aux(
+        s.handles, s.plan, s.grad_nodes, s.aux_updates, s.rng_counters,
+    )?
+    let HostAccumResult { should_step, next_acc, step_grads } = host_accum_prepare(s.accum, move grads)?
+    if !should_step {
+        host_accum_commit_pending(mut s.accum, move next_acc)
+        commit_replica_aux_and_rng(s.handles, aux_rng)?
+        return .None
+    }
+    for pi in 0..s.param_nodes.len() {
+        let owner = s.param_owner[pi]
+        check_status(Native.write(s.opts[owner].handle, s.grad_opt_slot[pi], step_grads[pi]))?
+    }
+    .Some(move aux_rng)
+}
+
+priv fn zero1_finish_step(
+    mut s: Zero1DistributedSession,
+    aux_rng: ReplicaAuxRng,
+) needs { Native } fails { Error, heme.Error } {
+    host_accum_reset(mut s.accum)
+    for pi in 0..s.param_nodes.len() {
+        let pstep = plan_lookup(s.plan, s.param_nodes[pi])?
+        let owner = s.param_owner[pi]
+        let updated = read_slot_vec(
+            s.opts[owner].handle, s.param_opt_slot[pi], heme.elements(pstep.shape)?,
+        )?
+        broadcast_to_handles(s.handles, pstep.slot, updated)?
+    }
+    commit_replica_aux_and_rng(s.handles, aux_rng)?
+}
+
+/// Runs one ZeRO-1 sharded training step: forward+backward on all replicas, reduce-scatter
+/// gradients to owning ranks, sharded optimizer step per rank, and AllGather updated weights.
+pub fn Zero1DistributedSession.train_step(
+    mut s: Zero1DistributedSession,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    reset_ready(mut s.ready.view_of_mut())
+    let mean_loss = seq_forward_mean_loss(s.handles, s.plan.count, slot(s.plan, s.loss))?
+    let .Some(aux_rng) = zero1_prepare_and_stage(mut s)? else { return mean_loss }
+    step_multi_opt_seq(s.opts)?
+    zero1_finish_step(mut s, aux_rng)?
+    mean_loss
+}
+
+/// Runs one ZeRO-1 sharded training step executing replica forward+backward passes AND per-rank
+/// sharded optimizer steps concurrently across host threads via `std.tasks.Tasks`.
+pub fn Zero1DistributedSession.train_step_parallel(
+    mut s: Zero1DistributedSession,
+) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    reset_ready(mut s.ready.view_of_mut())
+    let mean_loss = par_forward_mean_loss(s.handles, s.plan.count, slot(s.plan, s.loss))?
+    let .Some(aux_rng) = zero1_prepare_and_stage(mut s)? else { return mean_loss }
+    step_multi_opt_par(s.opts)?
+    zero1_finish_step(mut s, aux_rng)?
+    mean_loss
+}
+
+pub fn Zero1DistributedSession.set_lr(
+    mut s: Zero1DistributedSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    set_multi_opt_lr(s.opts, lr)?
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+pub fn Zero1DistributedSession.set_hyperparam(
+    mut s: Zero1DistributedSession,
+    node: heme.Node,
+    value: f32,
+) needs { Native } fails { Error, heme.Error } {
+    replicas_set_hyperparam(s.handles, s.plan, node, value)?
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+pub fn Zero1DistributedSession.train(mut s: Zero1DistributedSession) needs { Native } fails { Error } {
+    if replicas_set_mode(s.handles, s.plan, s.mode_node, 1.0)? {
+        reset_ready(mut s.ready.view_of_mut())
+    }
+}
+
+pub fn Zero1DistributedSession.eval(mut s: Zero1DistributedSession) needs { Native } fails { Error } {
+    if replicas_set_mode(s.handles, s.plan, s.mode_node, 0.0)? {
+        reset_ready(mut s.ready.view_of_mut())
+    }
+}
+
+pub fn Zero1DistributedSession.read_replica(
+    s: Zero1DistributedSession,
+    replica: u64,
+    node: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    replicas_read_node(s.handles, s.plan, s.ready, replica, node)?
+}
+
+pub fn Zero1DistributedSession.download(
+    s: Zero1DistributedSession,
+    mut g: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    replicas_download(s.handles, s.plan, s.ready, mut g)?
+}

@@ -1,0 +1,652 @@
+/// Self-attention, scaled dot-product attention, and multi-head / GQA / MQA attention.
+namespace heme
+
+// --- Self-Attention ---
+
+@derive(Copy, Eq, Show)
+pub enum AttentionMask { Full, Causal }
+
+/// Scaled dot-product attention over the final two axes. Leading batch and
+/// head axes broadcast. Causal attention requires equal sequence lengths.
+pub fn Graph.attention(
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMask,
+) -> Node fails { Error } {
+    let spec: AttentionMaskSpec = match mask {
+        .Full => .Full
+        .Causal => .Causal
+    }
+    g.scaled_dot_product_attention(query, key, value, spec)?
+}
+
+/// Projects `[batch, tokens, features]` into independent attention heads,
+/// concatenates their outputs, and applies a final linear projection.
+pub struct SelfAttention {
+    pub query: Linear
+    pub key: Linear
+    pub value: Linear
+    pub output: Linear
+    priv features: u64
+    priv heads: u64
+}
+
+pub fn SelfAttention.new(
+    mut g: Graph,
+    features: u64,
+    heads: u64,
+    mut rng: std.rand.Rng,
+) -> SelfAttention fails { Error } {
+    if features == 0 || heads == 0 || features % heads != 0 { fail .InvalidHyperparameter }
+    let query = Linear.new(mut g, features, features, mut rng)?
+    let key = Linear.new(mut g, features, features, mut rng)?
+    let value = Linear.new(mut g, features, features, mut rng)?
+    let output = Linear.new(mut g, features, features, mut rng)?
+    SelfAttention { query, key, value, output, features, heads }
+}
+
+priv fn split_heads(
+    mut g: Graph,
+    projection: Linear,
+    x: Node,
+    shape: [u64],
+) -> Node fails { Error } {
+    let projected = projection.forward(mut g, x)?
+    let split = g.reshape(projected, shape)?
+    g.permute(split, [0, 2, 1, 3])?
+}
+
+pub fn SelfAttention.forward(
+    layer: SelfAttention,
+    mut g: Graph,
+    x: Node,
+    mask: AttentionMask,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    if shape.len() != 3 || shape[2] != layer.features { fail .IncompatibleShapes }
+    let dims: [u64; 4] = [shape[0], shape[1], layer.heads, layer.features / layer.heads]
+    let q = split_heads(mut g, layer.query, x, dims)?
+    let k = split_heads(mut g, layer.key, x, dims)?
+    let v = split_heads(mut g, layer.value, x, dims)?
+    let heads = g.attention(q, k, v, mask)?
+    let merged = g.permute(heads, [0, 2, 1, 3])?
+    let combined = g.reshape(merged, [dims[0], dims[1], layer.features])?
+    layer.output.forward(mut g, combined)?
+}
+
+pub fn SelfAttention.named_new(
+    mut g: Graph,
+    name: str,
+    features: u64,
+    heads: u64,
+    mut rng: std.rand.Rng,
+) -> SelfAttention fails { Error } {
+    let layer = SelfAttention.new(mut g, features, heads, mut rng)?
+    layer.register_names(mut g, name)?
+    layer
+}
+
+priv fn cw_self_attn_rel_params(layer: SelfAttention) -> Vec<(str, Node)> {
+    cw_qkv_out_rel_params(layer.query, layer.key, layer.value, layer.output)
+}
+
+pub fn SelfAttention.parameters(layer: SelfAttention) -> Vec<Node> {
+    [p.1 for p in cw_self_attn_rel_params(layer)]
+}
+
+pub fn SelfAttention.buffers(_layer: SelfAttention) -> Vec<Node> { [] }
+
+pub fn SelfAttention.named_parameters(layer: SelfAttention, g: Graph) -> Vec<(str, Node)> {
+    cw_resolve_named(g, cw_self_attn_rel_params(layer))
+}
+
+pub fn SelfAttention.named_buffers(_layer: SelfAttention, _g: Graph) -> Vec<(str, Node)> { [] }
+
+pub fn SelfAttention.register_names(
+    layer: SelfAttention,
+    mut g: Graph,
+    prefix: str,
+) fails { Error } {
+    cw_register_name_pairs(mut g, prefix, cw_self_attn_rel_params(layer))?
+}
+
+
+// --- Attention Masks, SDPA, KV Cache, and MultiHeadAttention ---
+
+/// Masking specification for `Graph.scaled_dot_product_attention` and `MultiHeadAttention`.
+@derive(Copy, Eq, Show)
+pub enum AttentionMaskSpec {
+    /// No masking (full bidirectional or cross-attention).
+    Full
+    /// Lower-triangular causal mask requiring `q_len == kv_len`.
+    Causal
+    /// Causal mask where query row `r` sits at absolute position `offset + r`
+    /// and attends to key positions `col <= offset + r`.
+    CausalOffset(u64)
+    /// Arbitrary broadcastable additive score bias (e.g., padding, causal+padding, or ALiBi).
+    Additive(Node)
+}
+
+/// Builds a `[q_len, kv_len]` additive causal mask (`0.0` where `col <= offset + row`, else `-inf`).
+pub fn causal_attention_mask(q_len: u64, kv_len: u64, offset: u64) -> Tensor fails { Error } {
+    let mask = Tensor.zeros([q_len, kv_len])?
+    for row in 0..q_len {
+        let base = row * kv_len
+        for col in 0..kv_len {
+            if col > offset && col - offset > row {
+                mask.values[base + col] = std.f32.NEG_INFINITY
+            }
+        }
+    }
+    mask
+}
+
+/// Converts a `[batch, kv_len]` validity mask (`!= 0.0` for valid tokens, `0.0` for padding)
+/// into a `[batch, 1, 1, kv_len]` additive attention bias (`0.0` for valid, `-inf` for padded).
+pub fn padding_attention_mask(valid_mask: Tensor) -> Tensor fails { Error } {
+    if valid_mask.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: valid_mask.rank() }
+    }
+    let batch = valid_mask.dims[0]
+    let kv_len = valid_mask.dims[1]
+    let src = valid_mask.data()
+    let values = Vec.filled(src.len(), 0.0f32)
+    for i in 0..src.len() {
+        values[i] = if src[i] != 0.0 { 0.0 } else { std.f32.NEG_INFINITY }
+    }
+    Tensor.from_vec([batch, 1, 1, kv_len], move values)?
+}
+
+/// Builds a `[seq_len, seq_len]` causal sliding-window additive mask allowing keys within
+/// `0 <= row - col < window_size`.
+pub fn sliding_window_mask(seq_len: u64, window_size: u64) -> Tensor fails { Error } {
+    if window_size == 0 { fail .InvalidHyperparameter }
+    let mask = Tensor.zeros([seq_len, seq_len])?
+    for row in 0..seq_len {
+        let base = row * seq_len
+        for col in 0..seq_len {
+            if col > row || row - col >= window_size {
+                mask.values[base + col] = std.f32.NEG_INFINITY
+            }
+        }
+    }
+    mask
+}
+
+/// Computes the standard ALiBi geometric head slopes (Press et al., 2022) for `num_heads`.
+pub fn alibi_slopes(num_heads: u64) -> Vec<f32> fails { Error } {
+    if num_heads == 0 { fail .InvalidHyperparameter }
+    let closest_pow2: u64 = 1
+    while closest_pow2 <= num_heads / 2 { closest_pow2 *= 2 }
+    let out: Vec<f32> = Vec.with_capacity(num_heads)
+    let log2 = (2.0f64).ln()
+    let base_exp = -8.0 / closest_pow2.to_f64()
+    for i in 0..closest_pow2 {
+        out.push((log2 * base_exp * (i + 1).to_f64()).exp().to_f32())
+    }
+    if closest_pow2 < num_heads {
+        let extra = num_heads - closest_pow2
+        let extra_exp = -4.0 / closest_pow2.to_f64()
+        for j in 0..extra {
+            out.push((log2 * extra_exp * (2 * j + 1).to_f64()).exp().to_f32())
+        }
+    }
+    out
+}
+
+priv fn cw_alibi_bias(num_heads: u64, seq_len: u64, causal: bool) -> Tensor fails { Error } {
+    if num_heads == 0 || seq_len == 0 { fail .InvalidHyperparameter }
+    let slopes = alibi_slopes(num_heads)?
+    let n = elements([1, num_heads, seq_len, seq_len])?
+    let values = Vec.filled(n, 0.0f32)
+    let plane = seq_len * seq_len
+    for h in 0..num_heads {
+        let m = slopes[h].to_f64()
+        let h_off = h * plane
+        for row in 0..seq_len {
+            let r_off = h_off + row * seq_len
+            for col in 0..seq_len {
+                values[r_off + col] = if causal && col > row {
+                    std.f32.NEG_INFINITY
+                } else {
+                    let dist = if row >= col { row - col } else { col - row }
+                    (-m * dist.to_f64()).to_f32()
+                }
+            }
+        }
+    }
+    Tensor.from_vec([1, num_heads, seq_len, seq_len], move values)?
+}
+
+/// Builds a `[1, num_heads, seq_len, seq_len]` Attention with Linear Biases (ALiBi)
+/// additive distance bias tensor: `bias[0, h, i, j] = -m_h * |i - j|`.
+pub fn alibi_attention_bias(num_heads: u64, seq_len: u64) -> Tensor fails { Error } {
+    cw_alibi_bias(num_heads, seq_len, false)?
+}
+
+/// Builds a causal `[1, num_heads, seq_len, seq_len]` ALiBi additive attention bias:
+/// `-m_h * (row - col)` for `col <= row`, and `-inf` for `col > row`.
+pub fn alibi_causal_attention_bias(num_heads: u64, seq_len: u64) -> Tensor fails { Error } {
+    cw_alibi_bias(num_heads, seq_len, true)?
+}
+
+/// Scaled dot-product attention with optional attention-weight dropout applied after softmax.
+pub fn Graph.scaled_dot_product_attention_with_dropout(
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+    attn_dropout: Option<Dropout>,
+) -> Node fails { Error } {
+    let q = g.shape(query)?
+    let k = g.shape(key)?
+    let v = g.shape(value)?
+    if q.len() < 2 || k.len() < 2 || v.len() < 2 { fail .IncompatibleShapes }
+    let depth = q[q.len() - 1]
+    let q_len = q[q.len() - 2]
+    let kv_len = k[k.len() - 2]
+    if k[k.len() - 1] != depth || v[v.len() - 2] != kv_len { fail .IncompatibleShapes }
+    if mask is .Causal && q_len != kv_len { fail .IncompatibleShapes }
+
+    let kt = g.transpose(key)?
+    let scores = g.matmul(query, kt)?
+    let scaled = g.mul(scores, g.scalar(1.0 / depth.to_f32().sqrt()))?
+    let scaled_shape = g.shape(scaled)?.to_vec()
+
+    let logits = match mask {
+        .Full => scaled
+        .Causal => {
+            let bias = g.constant(causal_attention_mask(q_len, kv_len, 0)?)
+            g.add(scaled, bias)?
+        }
+        .CausalOffset(offset) => {
+            let bias = g.constant(causal_attention_mask(q_len, kv_len, offset)?)
+            g.add(scaled, bias)?
+        }
+        .Additive(bias_node) => {
+            let added = g.add(scaled, bias_node)?
+            if !g.shape(added)?.eq(scaled_shape) { fail .IncompatibleShapes }
+            added
+        }
+    }
+    let axis = g.shape(logits)?.len() - 1
+    let probs = g.softmax(logits, axis)?
+    let dropped_probs = if attn_dropout is .Some(drop) {
+        drop.forward(mut g, probs)?
+    } else {
+        probs
+    }
+    g.matmul(dropped_probs, value)?
+}
+
+/// Scaled dot-product attention over `[..., q_len, depth]`, `[..., kv_len, depth]`,
+/// `[..., kv_len, v_depth]` supporting full, causal, offset-causal, and additive masks.
+pub fn Graph.scaled_dot_product_attention(
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    g.scaled_dot_product_attention_with_dropout(query, key, value, mask, .None)?
+}
+
+
+/// Configuration options for `MultiHeadAttention.new_with`.
+@derive(Copy, Eq, Show)
+pub struct AttentionOptions {
+    pub num_kv_heads: Option<u64> = .None
+    pub kv_dim: Option<u64> = .None
+    pub bias: bool = true
+    pub attn_dropout: f32 = 0.0
+}
+
+/// Multi-head attention supporting self-attention, cross-attention, grouped-query (GQA)
+/// and multi-query (MQA) attention via `repeat_interleave`, optional attention dropout,
+/// optional RoPE, and dynamic or static KV caching.
+pub struct MultiHeadAttention {
+    pub query: Linear
+    pub key: Linear
+    pub value: Linear
+    pub output: Linear
+    pub attn_dropout: Option<Dropout> = .None
+    pub dim: u64
+    pub kv_dim: u64
+    pub num_heads: u64
+    pub num_kv_heads: u64
+    pub head_dim: u64
+}
+
+priv fn cw_opt_dropout(
+    mut g: Graph,
+    p: f32,
+    mut rng: std.rand.Rng,
+) -> Option<Dropout> fails { Error } {
+    if p > 0.0 {
+        .Some(Dropout.new(mut g, p, rng.below(0x0100_0000u64))?)
+    } else {
+        .None
+    }
+}
+
+priv fn make_linear(
+    mut g: Graph,
+    inputs: u64,
+    outputs: u64,
+    with_bias: bool,
+    mut rng: std.rand.Rng,
+) -> Linear fails { Error } {
+    if with_bias {
+        Linear.new(mut g, inputs, outputs, mut rng)?
+    } else {
+        Linear.new_no_bias(mut g, inputs, outputs, mut rng)?
+    }
+}
+
+pub fn MultiHeadAttention.new_with(
+    mut g: Graph,
+    dim: u64,
+    num_heads: u64,
+    options: AttentionOptions,
+    mut rng: std.rand.Rng,
+) -> MultiHeadAttention fails { Error } {
+    let num_kv_heads = match options.num_kv_heads {
+        .Some(h) => h
+        .None => num_heads
+    }
+    let kv_dim = match options.kv_dim {
+        .Some(d) => d
+        .None => dim
+    }
+    if dim == 0
+        || kv_dim == 0
+        || num_heads == 0
+        || num_kv_heads == 0
+        || dim % num_heads != 0
+        || num_heads % num_kv_heads != 0
+        || !options.attn_dropout.is_finite()
+        || options.attn_dropout < 0.0
+        || options.attn_dropout >= 1.0 {
+        fail .InvalidHyperparameter
+    }
+    let head_dim = dim / num_heads
+    let kv_proj_dim = num_kv_heads * head_dim
+    let query = make_linear(mut g, dim, dim, options.bias, mut rng)?
+    let key = make_linear(mut g, kv_dim, kv_proj_dim, options.bias, mut rng)?
+    let value = make_linear(mut g, kv_dim, kv_proj_dim, options.bias, mut rng)?
+    let output = make_linear(mut g, dim, dim, options.bias, mut rng)?
+    let attn_dropout = cw_opt_dropout(mut g, options.attn_dropout, mut rng)?
+    MultiHeadAttention {
+        query,
+        key,
+        value,
+        output,
+        attn_dropout,
+        dim,
+        kv_dim,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    }
+}
+
+pub fn MultiHeadAttention.new(
+    mut g: Graph,
+    dim: u64,
+    num_heads: u64,
+    mut rng: std.rand.Rng,
+) -> MultiHeadAttention fails { Error } {
+    MultiHeadAttention.new_with(mut g, dim, num_heads, AttentionOptions {}, mut rng)?
+}
+
+pub fn MultiHeadAttention.named_new(
+    mut g: Graph,
+    name: str,
+    dim: u64,
+    num_heads: u64,
+    options: AttentionOptions,
+    mut rng: std.rand.Rng,
+) -> MultiHeadAttention fails { Error } {
+    let layer = MultiHeadAttention.new_with(mut g, dim, num_heads, options, mut rng)?
+    layer.register_names(mut g, name)?
+    layer
+}
+
+priv fn cw_mha_rel_params(layer: MultiHeadAttention) -> Vec<(str, Node)> {
+    cw_qkv_out_rel_params(layer.query, layer.key, layer.value, layer.output)
+}
+
+pub fn MultiHeadAttention.parameters(layer: MultiHeadAttention) -> Vec<Node> {
+    [p.1 for p in cw_mha_rel_params(layer)]
+}
+
+pub fn MultiHeadAttention.buffers(_layer: MultiHeadAttention) -> Vec<Node> { [] }
+
+pub fn MultiHeadAttention.named_parameters(
+    layer: MultiHeadAttention,
+    g: Graph,
+) -> Vec<(str, Node)> {
+    cw_resolve_named(g, cw_mha_rel_params(layer))
+}
+
+pub fn MultiHeadAttention.named_buffers(
+    _layer: MultiHeadAttention,
+    _g: Graph,
+) -> Vec<(str, Node)> { [] }
+
+pub fn MultiHeadAttention.register_names(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    prefix: str,
+) fails { Error } {
+    cw_register_name_pairs(mut g, prefix, cw_mha_rel_params(layer))?
+}
+
+/// Constructs a grouped-query (`num_kv_heads < num_heads`) or multi-query (`num_kv_heads == 1`)
+/// attention layer.
+pub fn MultiHeadAttention.new_gqa(
+    mut g: Graph,
+    dim: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    mut rng: std.rand.Rng,
+) -> MultiHeadAttention fails { Error } {
+    MultiHeadAttention.new_with(
+        mut g,
+        dim,
+        num_heads,
+        AttentionOptions { num_kv_heads: .Some(num_kv_heads) },
+        mut rng,
+    )?
+}
+
+priv fn project_heads(
+    mut g: Graph,
+    proj: Linear,
+    x: Node,
+    heads: u64,
+    head_dim: u64,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    let batch = shape[0]
+    let seq = shape[1]
+    let linear = proj.forward(mut g, x)?
+    let split = g.reshape(linear, [batch, seq, heads, head_dim])?
+    g.permute(split, [0, 2, 1, 3])?
+}
+
+priv fn cw_mha_project_qkv(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+) -> (Node, Node, Node, u64, u64) fails { Error } {
+    let qs = g.shape(query)?
+    let ks = g.shape(key)?
+    let vs = g.shape(value)?
+    if qs.len() != 3 || ks.len() != 3 || vs.len() != 3 { fail .IncompatibleShapes }
+    if qs[0] != ks[0] || qs[0] != vs[0] || ks[1] != vs[1] { fail .IncompatibleShapes }
+    if qs[2] != layer.dim || ks[2] != layer.kv_dim || vs[2] != layer.kv_dim {
+        fail .IncompatibleShapes
+    }
+    let batch = qs[0]
+    let q_len = qs[1]
+    let q = project_heads(mut g, layer.query, query, layer.num_heads, layer.head_dim)?
+    let k = project_heads(mut g, layer.key, key, layer.num_kv_heads, layer.head_dim)?
+    let v = project_heads(mut g, layer.value, value, layer.num_kv_heads, layer.head_dim)?
+    (q, k, v, batch, q_len)
+}
+
+priv fn cw_mha_project_self(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+) -> (Node, Node, Node, u64, u64) fails { Error } {
+    let xs = g.shape(x)?
+    if xs.len() != 3 || xs[2] != layer.dim || layer.kv_dim != layer.dim {
+        fail .IncompatibleShapes
+    }
+    let batch = xs[0]
+    let q_len = xs[1]
+    let q = project_heads(mut g, layer.query, x, layer.num_heads, layer.head_dim)?
+    let k = project_heads(mut g, layer.key, x, layer.num_kv_heads, layer.head_dim)?
+    let v = project_heads(mut g, layer.value, x, layer.num_kv_heads, layer.head_dim)?
+    (q, k, v, batch, q_len)
+}
+
+priv fn cw_mha_attend(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    q: Node,
+    k: Node,
+    v: Node,
+    mask: AttentionMaskSpec,
+    batch: u64,
+    q_len: u64,
+) -> Node fails { Error } {
+    let repeats = layer.num_heads / layer.num_kv_heads
+    let k_exp = if repeats == 1 { k } else { g.repeat_interleave(k, repeats, 1)? }
+    let v_exp = if repeats == 1 { v } else { g.repeat_interleave(v, repeats, 1)? }
+    let attn = g.scaled_dot_product_attention_with_dropout(
+        q, k_exp, v_exp, mask, layer.attn_dropout,
+    )?
+    let trans = g.permute(attn, [0, 2, 1, 3])?
+    let merged = g.reshape(trans, [batch, q_len, layer.dim])?
+    layer.output.forward(mut g, merged)?
+}
+
+/// Computes multi-head attention for self-attention (`query == key == value`) or cross-attention
+/// (`query: [B, T_q, dim]`, `key/value: [B, T_kv, kv_dim]`).
+pub fn MultiHeadAttention.forward(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let (q, k, v, batch, q_len) = cw_mha_project_qkv(layer, mut g, query, key, value)?
+    cw_mha_attend(layer, mut g, q, k, v, mask, batch, q_len)?
+}
+
+/// Computes multi-head attention with RoPE applied to projected queries and keys at `offset`.
+pub fn MultiHeadAttention.forward_with_rope(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+    rope: RotaryCache,
+    offset: u64,
+) -> Node fails { Error } {
+    let (q0, k0, v, batch, q_len) = cw_mha_project_qkv(layer, mut g, query, key, value)?
+    let q = apply_rope(mut g, q0, rope, offset)?
+    let k = apply_rope(mut g, k0, rope, offset)?
+    cw_mha_attend(layer, mut g, q, k, v, mask, batch, q_len)?
+}
+
+/// Incremental self-attention step with explicit mask override (e.g., causal + padding).
+pub fn MultiHeadAttention.forward_cached_with_mask(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let (q, k, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
+    let (full_k, full_v) = cache.append(mut g, k, v)?
+    cw_mha_attend(layer, mut g, q, full_k, full_v, mask, batch, q_len)?
+}
+
+/// Incremental self-attention step with RoPE (borrowed by view) and explicit mask override.
+pub fn MultiHeadAttention.forward_cached_with_rope_and_mask(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+    rope: RotaryCache,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let (q0, k0, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
+    let offset = cache.seq_len
+    let q = apply_rope(mut g, q0, rope, offset)?
+    let k = apply_rope(mut g, k0, rope, offset)?
+    let (full_k, full_v) = cache.append(mut g, k, v)?
+    cw_mha_attend(layer, mut g, q, full_k, full_v, mask, batch, q_len)?
+}
+
+/// Autoregressive causal self-attention decoding step using `cache` (no RoPE).
+pub fn MultiHeadAttention.forward_cached(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+) -> Node fails { Error } {
+    let offset = cache.seq_len
+    layer.forward_cached_with_mask(mut g, x, mut cache, .CausalOffset(offset))?
+}
+
+/// Autoregressive causal self-attention decoding step using `cache` and borrowed `rope`.
+pub fn MultiHeadAttention.forward_cached_with_rope(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+    rope: RotaryCache,
+) -> Node fails { Error } {
+    let offset = cache.seq_len
+    layer.forward_cached_with_rope_and_mask(mut g, x, mut cache, rope, .CausalOffset(offset))?
+}
+
+/// Fixed-shape static-graph autoregressive self-attention decoding step using `StaticKvCache`.
+pub fn MultiHeadAttention.forward_static_cached(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    cache: StaticKvCache,
+) -> Node fails { Error } {
+    let (q, k, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
+    let (full_k, full_v, causal_bias) = cache.update(mut g, k, v)?
+    cw_mha_attend(layer, mut g, q, full_k, full_v, .Additive(causal_bias), batch, q_len)?
+}
+
+/// Fixed-shape static-graph autoregressive self-attention decoding step with dynamic RoPE
+/// and `StaticKvCache`.
+pub fn MultiHeadAttention.forward_static_cached_with_rope(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    cache: StaticKvCache,
+    rope: RotaryCache,
+) -> Node fails { Error } {
+    let (q0, k0, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
+    let q = apply_rope_dynamic(mut g, q0, rope, cache.position)?
+    let k = apply_rope_dynamic(mut g, k0, rope, cache.position)?
+    let (full_k, full_v, causal_bias) = cache.update(mut g, k, v)?
+    cw_mha_attend(layer, mut g, q, full_k, full_v, .Additive(causal_bias), batch, q_len)?
+}

@@ -1,0 +1,719 @@
+/// GGML K-quant super-block quantization codecs (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K).
+namespace heme
+
+priv fn gguf_get_scale_min_k4(j: u64, raw: [u8], sc_off: u64) -> (u8, u8) {
+    if j < 4 {
+        (raw[sc_off + j] & 63u8, raw[sc_off + j + 4] & 63u8)
+    } else {
+        let d = (raw[sc_off + j + 4] & 0x0Fu8) | ((raw[sc_off + j - 4] >> 6) << 4)
+        let m = (raw[sc_off + j + 4] >> 4) | ((raw[sc_off + j] >> 6) << 4)
+        (d, m)
+    }
+}
+
+priv fn gguf_pack_scales_k4(ls: [u8; 8], lm: [u8; 8]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for j in 0..4 {
+        out[j] = ls[j] & 63u8
+        out[j + 4] = lm[j] & 63u8
+    }
+    for j in 4..8 {
+        let s = ls[j] & 63u8
+        let m = lm[j] & 63u8
+        out[j + 4] = (s & 0x0Fu8) | ((m & 0x0Fu8) << 4)
+        out[j - 4] |= (s >> 4) << 6
+        out[j] |= (m >> 4) << 6
+    }
+    out
+}
+
+priv fn gguf_make_qkx2_quants(
+    values: [f32],
+    base: u64,
+    n: u64,
+    weights: [f64],
+    nmax: i32,
+    rmin: f64,
+    rdelta: f64,
+    nstep: i32,
+    use_mad: bool,
+) -> (f64, f64) {
+    let vmin = values[base].to_f64()
+    let vmax = vmin
+    let sum_w = weights[0]
+    let sum_x = sum_w * vmin
+    for i in 1..n {
+        let xi = values[base + i].to_f64()
+        if xi < vmin { vmin = xi }
+        if xi > vmax { vmax = xi }
+        let w = weights[i]
+        sum_w += w
+        sum_x += w * xi
+    }
+    if vmin > 0.0 { vmin = 0.0 }
+    if vmax <= vmin {
+        return (0.0, if vmin == 0.0 { 0.0 } else { -vmin })
+    }
+    let nmax_f = nmax.to_f64()
+    let iscale = nmax_f / (vmax - vmin)
+    let scale = 1.0 / iscale
+    let best_error: f64 = 0.0
+    for i in 0..n {
+        let xi = values[base + i].to_f64()
+        let l = gguf_round_clamp_f64_i32(iscale * (xi - vmin), 0, nmax)
+        let diff = scale * l.to_f64() + vmin - xi
+        let err = if use_mad { diff.abs() } else { diff * diff }
+        best_error += weights[i] * err
+    }
+    let laux: [u8; 32] = [0u8; 32]
+    for step in 0..(nstep + 1) {
+        let step_iscale = (rmin + rdelta * step.to_f64() + nmax_f) / (vmax - vmin)
+        let sum_l: f64 = 0.0
+        let sum_l2: f64 = 0.0
+        let sum_xl: f64 = 0.0
+        for i in 0..n {
+            let xi = values[base + i].to_f64()
+            let l = gguf_round_clamp_f64_i32(step_iscale * (xi - vmin), 0, nmax)
+            laux[i] = l.to_u8()
+            let lf = l.to_f64()
+            let w = weights[i]
+            sum_l += w * lf
+            sum_l2 += w * lf * lf
+            sum_xl += w * lf * xi
+        }
+        let det = sum_w * sum_l2 - sum_l * sum_l
+        if det > 0.0 && sum_l2 > 0.0 {
+            let this_scale = (sum_w * sum_xl - sum_x * sum_l) / det
+            let this_min = (sum_l2 * sum_x - sum_l * sum_xl) / det
+            if this_min > 0.0 {
+                this_min = 0.0
+                this_scale = sum_xl / sum_l2
+            }
+            if this_scale >= 0.0 {
+                let cur_error: f64 = 0.0
+                for i in 0..n {
+                    let xi = values[base + i].to_f64()
+                    let diff = this_scale * laux[i].to_f64() + this_min - xi
+                    let err = if use_mad { diff.abs() } else { diff * diff }
+                    cur_error += weights[i] * err
+                }
+                if cur_error < best_error {
+                    best_error = cur_error
+                    scale = this_scale
+                    vmin = this_min
+                }
+            }
+        }
+    }
+    (scale, if vmin == 0.0 { 0.0 } else { -vmin })
+}
+
+priv fn gguf_make_q3_quants(values: [f32], base: u64) -> f64 {
+    let (amax, signed_max) = gguf_block_signed_amax_f64(values, base, 16)
+    if amax < GGUF_GROUP_MAX_EPS { return 0.0 }
+    let iscale = -4.0 / signed_max
+    let ls: [i32; 16] = [0i32; 16]
+    let sumlx: f64 = 0.0
+    let suml2: f64 = 0.0
+    for i in 0..16 {
+        let xi = values[base + i].to_f64()
+        let l = gguf_round_clamp_f64_i32(iscale * xi, -4, 3)
+        ls[i] = l
+        let w = xi * xi
+        let lf = l.to_f64()
+        sumlx += w * xi * lf
+        suml2 += w * lf * lf
+    }
+    for _ in 0..5 {
+        let changed = false
+        for i in 0..16 {
+            let xi = values[base + i].to_f64()
+            let w = xi * xi
+            let old_l = ls[i]
+            let old_lf = old_l.to_f64()
+            let slx = sumlx - w * xi * old_lf
+            if slx > 0.0 {
+                let sl2 = suml2 - w * old_lf * old_lf
+                let new_l = gguf_round_clamp_f64_i32(xi * sl2 / slx, -4, 3)
+                if new_l != old_l {
+                    let new_lf = new_l.to_f64()
+                    let cand_slx = slx + w * xi * new_lf
+                    let cand_sl2 = sl2 + w * new_lf * new_lf
+                    if cand_sl2 > 0.0 && cand_slx * cand_slx * suml2 > sumlx * sumlx * cand_sl2 {
+                        ls[i] = new_l
+                        sumlx = cand_slx
+                        suml2 = cand_sl2
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    if suml2 > 0.0 { sumlx / suml2 } else { 0.0 }
+}
+
+priv fn gguf_make_qx_quants(values: [f32], base: u64) -> f64 {
+    let (amax, signed_max) = gguf_block_signed_amax_f64(values, base, 16)
+    if amax < GGUF_GROUP_MAX_EPS { return 0.0 }
+    let iscale = -32.0 / signed_max
+    let sumlx: f64 = 0.0
+    let suml2: f64 = 0.0
+    for i in 0..16 {
+        let xi = values[base + i].to_f64()
+        let l = gguf_round_clamp_f64_i32(iscale * xi, -32, 31)
+        let w = xi * xi
+        let lf = l.to_f64()
+        sumlx += w * xi * lf
+        suml2 += w * lf * lf
+    }
+    let scale = if suml2 > 0.0 { sumlx / suml2 } else { 0.0 }
+    let best = scale * sumlx
+    for step in 0..19 {
+        let is_step = step.to_i32() - 9
+        if is_step == 0 { continue }
+        let cand_iscale = -(32.0 + 0.1 * is_step.to_f64()) / signed_max
+        let c_sumlx: f64 = 0.0
+        let c_suml2: f64 = 0.0
+        for i in 0..16 {
+            let xi = values[base + i].to_f64()
+            let l = gguf_round_clamp_f64_i32(cand_iscale * xi, -32, 31)
+            let w = xi * xi
+            let lf = l.to_f64()
+            c_sumlx += w * xi * lf
+            c_suml2 += w * lf * lf
+        }
+        if c_suml2 > 0.0 && c_sumlx * c_sumlx > best * c_suml2 {
+            scale = c_sumlx / c_suml2
+            best = scale * c_sumlx
+        }
+    }
+    scale
+}
+
+// GGML Q2_K super-block (256 elements -> 84 bytes):
+// scales[16], qs[64], f16 d, f16 dmin.
+priv fn gguf_quantize_q2_k(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 256 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 256
+    let out: Vec<u8> = Vec.with_capacity(blocks * 84)
+    let quants: [u8; 256] = [0u8; 256]
+    let weights: [f64; 16] = [0.0; 16]
+    let scales: [f64; 16] = [0.0; 16]
+    let mins: [f64; 16] = [0.0; 16]
+    let sc_bytes: [u8; 16] = [0u8; 16]
+    for b in 0..blocks {
+        let base = b * 256
+        gguf_check_block_finite(values, base, 256)?
+        let max_scale: f64 = 0.0
+        let max_min: f64 = 0.0
+        for j in 0..16 {
+            let sub_base = base + j * 16
+            for l in 0..16 { weights[l] = values[sub_base + l].to_f64().abs() }
+            let pair = gguf_make_qkx2_quants(
+                values, sub_base, 16, weights, 3, -0.5, 0.1, 15, true,
+            )
+            scales[j] = pair.0
+            mins[j] = pair.1
+            if pair.0 > max_scale { max_scale = pair.0 }
+            if pair.1 > max_min { max_min = pair.1 }
+        }
+
+        let d_bits: u16 = if max_scale > 0.0 {
+            let iscale = 15.0 / max_scale
+            for j in 0..16 {
+                sc_bytes[j] = gguf_round_clamp_f64_i32(iscale * scales[j], 0, 15).to_u8()
+            }
+            gguf_f32_to_f16_finite((max_scale / 15.0).to_f32())?
+        } else {
+            for j in 0..16 { sc_bytes[j] = 0u8 }
+            0u16
+        }
+
+        let dmin_bits: u16 = if max_min > 0.0 {
+            let iscale = 15.0 / max_min
+            for j in 0..16 {
+                let lm = gguf_round_clamp_f64_i32(iscale * mins[j], 0, 15).to_u8()
+                sc_bytes[j] |= lm << 4
+            }
+            gguf_f32_to_f16_finite((max_min / 15.0).to_f32())?
+        } else {
+            0u16
+        }
+
+        let d_actual = f16_bits_to_f32(d_bits)
+        let dmin_actual = f16_bits_to_f32(dmin_bits)
+        for j in 0..16 {
+            let dl = d_actual * (sc_bytes[j] & 0x0Fu8).to_i32().to_f32()
+            let ml = dmin_actual * (sc_bytes[j] >> 4).to_i32().to_f32()
+            if dl != 0.0 {
+                for ii in 0..16 {
+                    let q = gguf_round_clamp_i32((values[base + j * 16 + ii] + ml) / dl, 0, 3)
+                    quants[j * 16 + ii] = q.to_u8()
+                }
+            } else {
+                for ii in 0..16 { quants[j * 16 + ii] = 0u8 }
+            }
+        }
+
+        for j in 0..16 { out.push_byte(sc_bytes[j]) }
+        for half in 0..2 {
+            let j0 = half * 128
+            for l in 0..32 {
+                let packed = quants[j0 + l]
+                    | (quants[j0 + l + 32] << 2)
+                    | (quants[j0 + l + 64] << 4)
+                    | (quants[j0 + l + 96] << 6)
+                out.push_byte(packed)
+            }
+        }
+        out.push_u16_le(d_bits)
+        out.push_u16_le(dmin_bits)
+    }
+    out
+}
+
+priv fn gguf_dequantize_q2_k(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 256
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    for b in 0..blocks {
+        let off = b * 84
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 80))
+        let dmin = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 82))
+        let sc_idx: u64 = 0
+        for half in 0..2 {
+            let q_off = off + 16 + half * 32
+            for j in 0..4 {
+                let shift = (j * 2).to_u8()
+                let sc0 = raw[off + sc_idx]
+                sc_idx += 1
+                let dl0 = d * (sc0 & 0x0Fu8).to_i32().to_f32()
+                let ml0 = dmin * (sc0 >> 4).to_i32().to_f32()
+                for l in 0..16 {
+                    let qv = ((raw[q_off + l] >> shift) & 3u8).to_i32().to_f32()
+                    out.push(dl0 * qv - ml0)
+                }
+                let sc1 = raw[off + sc_idx]
+                sc_idx += 1
+                let dl1 = d * (sc1 & 0x0Fu8).to_i32().to_f32()
+                let ml1 = dmin * (sc1 >> 4).to_i32().to_f32()
+                for l in 0..16 {
+                    let qv = ((raw[q_off + 16 + l] >> shift) & 3u8).to_i32().to_f32()
+                    out.push(dl1 * qv - ml1)
+                }
+            }
+        }
+    }
+    out
+}
+
+// GGML Q3_K super-block (256 elements -> 110 bytes):
+// hmask[32], qs[64], scales[12], f16 d.
+priv fn gguf_quantize_q3_k(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 256 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 256
+    let out: Vec<u8> = Vec.with_capacity(blocks * 110)
+    let quants: [u8; 256] = [0u8; 256]
+    let scales: [f64; 16] = [0.0; 16]
+    let sc_bytes: [u8; 12] = [0u8; 12]
+    let hmask: [u8; 32] = [0u8; 32]
+    for b in 0..blocks {
+        let base = b * 256
+        gguf_check_block_finite(values, base, 256)?
+        let amax: f64 = 0.0
+        let max_scale: f64 = 0.0
+        for j in 0..16 {
+            let sc = gguf_make_q3_quants(values, base + j * 16)
+            scales[j] = sc
+            let asc = sc.abs()
+            if asc > amax {
+                amax = asc
+                max_scale = sc
+            }
+        }
+        for k in 0..12 { sc_bytes[k] = 0u8 }
+        let d_bits: u16 = if amax > 0.0 {
+            let d_f32 = (max_scale / -32.0).to_f32()
+            let bits = gguf_f32_to_f16_finite(d_f32)?
+            let d_actual = f16_bits_to_f32(bits)
+            let iscale: f64 = if d_actual != 0.0 { 1.0 / d_actual.to_f64() } else { 0.0 }
+            for j in 0..16 {
+                let l = (gguf_round_clamp_f64_i32(iscale * scales[j], -32, 31) + 32).to_u8()
+                if j < 8 {
+                    sc_bytes[j] = l & 0x0Fu8
+                } else {
+                    sc_bytes[j - 8] |= (l & 0x0Fu8) << 4
+                }
+                sc_bytes[8 + (j % 4)] |= ((l >> 4) & 3u8) << (2 * (j / 4)).to_u8()
+            }
+            bits
+        } else {
+            0u16
+        }
+        let d_actual = f16_bits_to_f32(d_bits)
+        for j in 0..16 {
+            let lo = if j < 8 { sc_bytes[j] & 0x0Fu8 } else { sc_bytes[j - 8] >> 4 }
+            let hi = (sc_bytes[8 + (j % 4)] >> (2 * (j / 4)).to_u8()) & 3u8
+            let sc = (lo | (hi << 4)).to_i32() - 32
+            let dl = d_actual * sc.to_f32()
+            if dl != 0.0 {
+                for ii in 0..16 {
+                    let q = gguf_round_clamp_i32(values[base + j * 16 + ii] / dl, -4, 3) + 4
+                    quants[j * 16 + ii] = q.to_u8()
+                }
+            } else {
+                for ii in 0..16 { quants[j * 16 + ii] = 4u8 }
+            }
+        }
+        for k in 0..32 { hmask[k] = 0u8 }
+        for grp in 0..8 {
+            let hm = 1u8 << grp.to_u8()
+            for m in 0..32 {
+                let idx = grp * 32 + m
+                if quants[idx] > 3u8 {
+                    hmask[m] |= hm
+                    quants[idx] -= 4u8
+                }
+            }
+        }
+        for k in 0..32 { out.push_byte(hmask[k]) }
+        for half in 0..2 {
+            let j0 = half * 128
+            for l in 0..32 {
+                let packed = quants[j0 + l]
+                    | (quants[j0 + l + 32] << 2)
+                    | (quants[j0 + l + 64] << 4)
+                    | (quants[j0 + l + 96] << 6)
+                out.push_byte(packed)
+            }
+        }
+        for k in 0..12 { out.push_byte(sc_bytes[k]) }
+        out.push_u16_le(d_bits)
+    }
+    out
+}
+
+priv fn gguf_dequantize_q3_k(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 256
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    let scales: [i32; 16] = [0i32; 16]
+    for b in 0..blocks {
+        let off = b * 110
+        let hm_off = off
+        let qs_off = off + 32
+        let sc_off = off + 96
+        let d_all = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 108))
+        for j in 0..16 {
+            let lo = if j < 8 { raw[sc_off + j] & 0x0Fu8 } else { raw[sc_off + j - 8] >> 4 }
+            let hi = (raw[sc_off + 8 + (j % 4)] >> (2 * (j / 4)).to_u8()) & 3u8
+            scales[j] = (lo | (hi << 4)).to_i32() - 32
+        }
+        let sc_idx: u64 = 0
+        for half in 0..2 {
+            let q_off = qs_off + half * 32
+            for j in 0..4 {
+                let shift = (j * 2).to_u8()
+                let m = 1u8 << (half * 4 + j).to_u8()
+                let dl0 = d_all * scales[sc_idx].to_f32()
+                sc_idx += 1
+                for l in 0..16 {
+                    let qv = ((raw[q_off + l] >> shift) & 3u8).to_i32()
+                        - if (raw[hm_off + l] & m) != 0u8 { 0 } else { 4 }
+                    out.push(dl0 * qv.to_f32())
+                }
+                let dl1 = d_all * scales[sc_idx].to_f32()
+                sc_idx += 1
+                for l in 0..16 {
+                    let qv = ((raw[q_off + 16 + l] >> shift) & 3u8).to_i32()
+                        - if (raw[hm_off + 16 + l] & m) != 0u8 { 0 } else { 4 }
+                    out.push(dl1 * qv.to_f32())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn gguf_quantize_k45_block(
+    values: [f32],
+    base: u64,
+    nmax: i32,
+    rmin: f64,
+    nstep: i32,
+    mut quants: [u8; 256],
+    mut out: Vec<u8>,
+) fails { Error } {
+    gguf_check_block_finite(values, base, 256)?
+    let weights: [f64; 32] = [0.0; 32]
+    let scales: [f64; 8] = [0.0; 8]
+    let mins: [f64; 8] = [0.0; 8]
+    let ls_arr: [u8; 8] = [0u8; 8]
+    let lm_arr: [u8; 8] = [0u8; 8]
+    let max_scale: f64 = 0.0
+    let max_min: f64 = 0.0
+    for j in 0..8 {
+        let sub_base = base + j * 32
+        let sum_x2: f64 = 0.0
+        for l in 0..32 {
+            let xi = values[sub_base + l].to_f64()
+            sum_x2 += xi * xi
+        }
+        let av_x = (sum_x2 / 32.0).sqrt()
+        for l in 0..32 {
+            weights[l] = av_x + values[sub_base + l].to_f64().abs()
+        }
+        let pair = gguf_make_qkx2_quants(
+            values, sub_base, 32, weights, nmax, rmin, 0.1, nstep, false,
+        )
+        scales[j] = pair.0
+        mins[j] = pair.1
+        if pair.0 > max_scale { max_scale = pair.0 }
+        if pair.1 > max_min { max_min = pair.1 }
+    }
+    let inv_scale: f64 = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 }
+    let inv_min: f64 = if max_min > 0.0 { 63.0 / max_min } else { 0.0 }
+    for j in 0..8 {
+        ls_arr[j] = gguf_round_clamp_f64_i32(inv_scale * scales[j], 0, 63).to_u8()
+        lm_arr[j] = gguf_round_clamp_f64_i32(inv_min * mins[j], 0, 63).to_u8()
+    }
+    let sc_bytes = gguf_pack_scales_k4(ls_arr, lm_arr)
+    let d_bits = gguf_f32_to_f16_finite((max_scale / 63.0).to_f32())?
+    let dmin_bits = gguf_f32_to_f16_finite((max_min / 63.0).to_f32())?
+    let d_actual = f16_bits_to_f32(d_bits)
+    let dmin_actual = f16_bits_to_f32(dmin_bits)
+    for j in 0..8 {
+        let dl = d_actual * ls_arr[j].to_i32().to_f32()
+        let ml = dmin_actual * lm_arr[j].to_i32().to_f32()
+        if dl != 0.0 {
+            for ii in 0..32 {
+                let q = gguf_round_clamp_i32((values[base + j * 32 + ii] + ml) / dl, 0, nmax)
+                quants[j * 32 + ii] = q.to_u8()
+            }
+        } else {
+            for ii in 0..32 { quants[j * 32 + ii] = 0u8 }
+        }
+    }
+    out.push_u16_le(d_bits)
+    out.push_u16_le(dmin_bits)
+    for k in 0..12 { out.push_byte(sc_bytes[k]) }
+}
+
+// GGML Q4_K super-block (256 elements -> 144 bytes):
+// f16 d, f16 dmin, scales[12], qs[128].
+priv fn gguf_quantize_q4_k(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 256 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 256
+    let out: Vec<u8> = Vec.with_capacity(blocks * 144)
+    let quants: [u8; 256] = [0u8; 256]
+    for b in 0..blocks {
+        gguf_quantize_k45_block(values, b * 256, 15, -1.0, 20, mut quants, mut out)?
+        for chunk in 0..4 {
+            let j0 = chunk * 64
+            for l in 0..32 {
+                out.push_byte(quants[j0 + l] | (quants[j0 + l + 32] << 4))
+            }
+        }
+    }
+    out
+}
+
+priv fn gguf_dequantize_q4_k(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 256
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    for b in 0..blocks {
+        let off = b * 144
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off))
+        let dmin = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 2))
+        let sc_off = off + 4
+        for chunk in 0..4 {
+            let q_off = off + 16 + chunk * 32
+            let p0 = gguf_get_scale_min_k4(chunk * 2, raw, sc_off)
+            let p1 = gguf_get_scale_min_k4(chunk * 2 + 1, raw, sc_off)
+            let d1 = d * p0.0.to_i32().to_f32()
+            let m1 = dmin * p0.1.to_i32().to_f32()
+            let d2 = d * p1.0.to_i32().to_f32()
+            let m2 = dmin * p1.1.to_i32().to_f32()
+            for l in 0..32 {
+                out.push(d1 * (raw[q_off + l] & 0x0Fu8).to_i32().to_f32() - m1)
+            }
+            for l in 0..32 {
+                out.push(d2 * (raw[q_off + l] >> 4).to_i32().to_f32() - m2)
+            }
+        }
+    }
+    out
+}
+
+// GGML Q5_K super-block (256 elements -> 176 bytes):
+// f16 d, f16 dmin, scales[12], qh[32], qs[128].
+priv fn gguf_quantize_q5_k(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 256 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 256
+    let out: Vec<u8> = Vec.with_capacity(blocks * 176)
+    let quants: [u8; 256] = [0u8; 256]
+    let qh: [u8; 32] = [0u8; 32]
+    let ql: [u8; 128] = [0u8; 128]
+    for b in 0..blocks {
+        gguf_quantize_k45_block(values, b * 256, 31, -0.5, 15, mut quants, mut out)?
+        for k in 0..32 { qh[k] = 0u8 }
+        for chunk in 0..4 {
+            let m1 = 1u8 << (chunk * 2).to_u8()
+            let m2 = 2u8 << (chunk * 2).to_u8()
+            let n0 = chunk * 64
+            let ql_off = chunk * 32
+            for j in 0..32 {
+                let l1 = quants[n0 + j]
+                if l1 > 15u8 {
+                    l1 -= 16u8
+                    qh[j] |= m1
+                }
+                let l2 = quants[n0 + j + 32]
+                if l2 > 15u8 {
+                    l2 -= 16u8
+                    qh[j] |= m2
+                }
+                ql[ql_off + j] = l1 | (l2 << 4)
+            }
+        }
+        for k in 0..32 { out.push_byte(qh[k]) }
+        for k in 0..128 { out.push_byte(ql[k]) }
+    }
+    out
+}
+
+priv fn gguf_dequantize_q5_k(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 256
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    for b in 0..blocks {
+        let off = b * 176
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off))
+        let dmin = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 2))
+        let sc_off = off + 4
+        let qh_off = off + 16
+        for chunk in 0..4 {
+            let ql_off = off + 48 + chunk * 32
+            let u1 = 1u8 << (chunk * 2).to_u8()
+            let u2 = 2u8 << (chunk * 2).to_u8()
+            let p0 = gguf_get_scale_min_k4(chunk * 2, raw, sc_off)
+            let p1 = gguf_get_scale_min_k4(chunk * 2 + 1, raw, sc_off)
+            let d1 = d * p0.0.to_i32().to_f32()
+            let m1 = dmin * p0.1.to_i32().to_f32()
+            let d2 = d * p1.0.to_i32().to_f32()
+            let m2 = dmin * p1.1.to_i32().to_f32()
+            for l in 0..32 {
+                let q = (raw[ql_off + l] & 0x0Fu8).to_i32()
+                    + if (raw[qh_off + l] & u1) != 0u8 { 16 } else { 0 }
+                out.push(d1 * q.to_f32() - m1)
+            }
+            for l in 0..32 {
+                let q = (raw[ql_off + l] >> 4).to_i32()
+                    + if (raw[qh_off + l] & u2) != 0u8 { 16 } else { 0 }
+                out.push(d2 * q.to_f32() - m2)
+            }
+        }
+    }
+    out
+}
+
+// GGML Q6_K super-block (256 elements -> 210 bytes):
+// ql[128], qh[64], scales[16] (i8), f16 d.
+priv fn gguf_quantize_q6_k(values: [f32]) -> Vec<u8> fails { Error } {
+    if values.len() % 256 != 0 { fail .IncompatibleShapes }
+    let blocks = values.len() / 256
+    let out: Vec<u8> = Vec.with_capacity(blocks * 210)
+    let quants: [u8; 256] = [0u8; 256]
+    let scales: [f64; 16] = [0.0; 16]
+    let sc_i8: [i8; 16] = [0i8; 16]
+    let ql: [u8; 128] = [0u8; 128]
+    let qh: [u8; 64] = [0u8; 64]
+    for b in 0..blocks {
+        let base = b * 256
+        gguf_check_block_finite(values, base, 256)?
+        let max_scale: f64 = 0.0
+        let max_abs_scale: f64 = 0.0
+        for ib in 0..16 {
+            let sc = gguf_make_qx_quants(values, base + ib * 16)
+            scales[ib] = sc
+            let asc = sc.abs()
+            if asc > max_abs_scale {
+                max_abs_scale = asc
+                max_scale = sc
+            }
+        }
+        if max_abs_scale < GGUF_GROUP_MAX_EPS {
+            for _ in 0..210 { out.push_byte(0u8) }
+            continue
+        }
+        let d_bits = gguf_f32_to_f16_finite((max_scale / -128.0).to_f32())?
+        let d_actual = f16_bits_to_f32(d_bits)
+        let iscale: f64 = if d_actual != 0.0 { 1.0 / d_actual.to_f64() } else { 0.0 }
+        for ib in 0..16 {
+            sc_i8[ib] = gguf_round_clamp_f64_i32(iscale * scales[ib], -128, 127).to_i8()
+        }
+        for ib in 0..16 {
+            let dl = d_actual * sc_i8[ib].to_f32()
+            if dl != 0.0 {
+                for ii in 0..16 {
+                    let q = gguf_round_clamp_i32(values[base + ib * 16 + ii] / dl, -32, 31) + 32
+                    quants[ib * 16 + ii] = q.to_u8()
+                }
+            } else {
+                for ii in 0..16 { quants[ib * 16 + ii] = 32u8 }
+            }
+        }
+        for half in 0..2 {
+            let j = half * 128
+            let ql_base = half * 64
+            let qh_base = half * 32
+            for l in 0..32 {
+                let l0 = quants[j + l]
+                let l1 = quants[j + l + 32]
+                let l2 = quants[j + l + 64]
+                let l3 = quants[j + l + 96]
+                ql[ql_base + l] = (l0 & 0x0Fu8) | ((l2 & 0x0Fu8) << 4)
+                ql[ql_base + l + 32] = (l1 & 0x0Fu8) | ((l3 & 0x0Fu8) << 4)
+                qh[qh_base + l] = (l0 >> 4) | ((l1 >> 4) << 2) | ((l2 >> 4) << 4) | ((l3 >> 4) << 6)
+            }
+        }
+        for k in 0..128 { out.push_byte(ql[k]) }
+        for k in 0..64 { out.push_byte(qh[k]) }
+        for k in 0..16 { out.push_byte(sc_i8[k].to_u8()) }
+        out.push_u16_le(d_bits)
+    }
+    out
+}
+
+priv fn gguf_dequantize_q6_k(raw: [u8], numel: u64) -> Vec<f32> {
+    let blocks = numel / 256
+    let out = Vec.filled(numel, 0.0f32)
+    for b in 0..blocks {
+        let off = b * 210
+        let base = b * 256
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 208))
+        for half in 0..2 {
+            let y_base = base + half * 128
+            let ql_off = off + half * 64
+            let qh_off = off + 128 + half * 32
+            let sc_off = off + 192 + half * 8
+            for l in 0..32 {
+                let sc_idx = l / 16
+                let ql0 = raw[ql_off + l]
+                let ql32 = raw[ql_off + l + 32]
+                let qhv = raw[qh_off + l]
+                let q1 = ((ql0 & 0x0Fu8) | ((qhv & 3u8) << 4)).to_i32() - 32
+                let q2 = ((ql32 & 0x0Fu8) | (((qhv >> 2) & 3u8) << 4)).to_i32() - 32
+                let q3 = ((ql0 >> 4) | (((qhv >> 4) & 3u8) << 4)).to_i32() - 32
+                let q4 = ((ql32 >> 4) | (((qhv >> 6) & 3u8) << 4)).to_i32() - 32
+                let s0 = raw[sc_off + sc_idx].to_i8().to_f32()
+                let s2 = raw[sc_off + sc_idx + 2].to_i8().to_f32()
+                let s4 = raw[sc_off + sc_idx + 4].to_i8().to_f32()
+                let s6 = raw[sc_off + sc_idx + 6].to_i8().to_f32()
+                out[y_base + l] = d * s0 * q1.to_f32()
+                out[y_base + l + 32] = d * s2 * q2.to_f32()
+                out[y_base + l + 64] = d * s4 * q3.to_f32()
+                out[y_base + l + 96] = d * s6 * q4.to_f32()
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,709 @@
+/// Weighted CE, focal, segmentation (Dice/IoU), metric-learning (InfoNCE/triplet/margin/cosine), and Gaussian/Poisson NLL losses.
+namespace heme
+
+// --- 1. Weighted Cross-Entropy ---
+
+/// Weighted sparse cross-entropy loss from `logits` (`[..., C]`), integer `targets` (`[...]`),
+/// and per-class `class_weights` (`[C]`). Supports `ignore_index` (zero-safe when all targets
+/// are ignored or total weight is zero), `label_smoothing`, and `LossReduction.{Mean, Sum, None}`.
+pub fn Graph.cross_entropy_weighted(
+    mut g: Graph,
+    logits: Node,
+    targets: Node,
+    class_weights: Node,
+    options: CrossEntropyOptions,
+) -> Node fails { Error } {
+    validate_ce_options(options)?
+    let ls = g.shape(logits)?.to_vec()
+    let ts = g.shape(targets)?
+    let ws = g.shape(class_weights)?
+    if ls.is_empty() { fail .NotClasses }
+    let class_axis = ls.len() - 1
+    let classes = ls[class_axis]
+    if ts.len() != class_axis || ws.len() != 1 || ws[0] != classes {
+        fail .IncompatibleShapes
+    }
+    for i in 0..class_axis {
+        if ts[i] != ls[i] { fail .IncompatibleShapes }
+    }
+
+    let log_probs = g.log_softmax(logits, class_axis)?
+    let zero = g.scalar(0.0)
+    let one = g.scalar(1.0)
+    let valid_opt: Option<Node> = if options.ignore_index is .Some(ign) {
+        .Some(g.ne(targets, g.scalar(ign.to_f32()))?)
+    } else {
+        .None
+    }
+    let safe_targets = if valid_opt is .Some(valid) {
+        g.select(valid, targets, zero)?
+    } else {
+        targets
+    }
+
+    let idx_exp = g.unsqueeze(safe_targets, class_axis)?
+    let picked = g.squeeze(g.gather(log_probs, idx_exp, class_axis)?, class_axis)?
+    let tgt_weight = g.index_select(class_weights, safe_targets, 0)?
+    let nll = g.neg(g.mul(picked, tgt_weight)?)?
+
+    let raw = if options.label_smoothing > 0.0 {
+        let eps = options.label_smoothing
+        let weighted_lp = g.mul(log_probs, class_weights)?
+        let smooth_mean = g.squeeze(g.mean_axis(weighted_lp, class_axis)?, class_axis)?
+        let smooth_loss = g.neg(smooth_mean)?
+        g.add(g.mul(nll, g.scalar(1.0 - eps))?, g.mul(smooth_loss, g.scalar(eps))?)?
+    } else {
+        nll
+    }
+
+    let sample_weight = if options.label_smoothing > 0.0 {
+        let eps = options.label_smoothing
+        let mean_w = g.mean(class_weights)?
+        g.add(g.mul(tgt_weight, g.scalar(1.0 - eps))?, g.mul(mean_w, g.scalar(eps))?)?
+    } else {
+        tgt_weight
+    }
+
+    let masked = if valid_opt is .Some(valid) { g.select(valid, raw, zero)? } else { raw }
+    let eff_weight = if valid_opt is .Some(valid) {
+        g.select(valid, sample_weight, zero)?
+    } else {
+        sample_weight
+    }
+
+    match options.reduction {
+        .None => masked
+        .Sum => g.sum(masked)?
+        .Mean => {
+            let total = g.sum(masked)?
+            let w_sum = g.sum(eff_weight)?
+            let has_w = g.gt(w_sum, zero)?
+            let safe_w = g.select(has_w, w_sum, one)?
+            let avg = g.div(total, safe_w)?
+            g.select(has_w, avg, zero)?
+        }
+    }
+}
+
+/// Eager weighted sparse cross-entropy matching `Graph.cross_entropy_weighted`.
+pub fn Tensor.cross_entropy_weighted(
+    logits: Tensor,
+    targets: IndexTensor,
+    class_weights: Tensor,
+    options: CrossEntropyOptions,
+) -> Tensor fails { Error } {
+    validate_ce_options(options)?
+    if logits.rank() == 0 { fail .NotClasses }
+    let class_axis = logits.rank() - 1
+    let classes = logits.dims[class_axis]
+    if targets.rank() != class_axis || class_weights.rank() != 1 || class_weights.dims[0] != classes {
+        fail .IncompatibleShapes
+    }
+    for i in 0..class_axis {
+        if targets.shape()[i] != logits.dims[i] { fail .IncompatibleShapes }
+    }
+    let log_probs = logits.log_softmax(class_axis)?
+    let lp = log_probs.data()
+    let td = targets.data()
+    let wd = class_weights.data()
+    let outer = targets.numel()
+    let eps = options.label_smoothing.to_f64()
+    let inv_c = 1.0 / classes.to_f64()
+    let mean_w: f64 = 0.0
+    if eps > 0.0 {
+        let w_tot: f64 = 0.0
+        for c in 0..classes { w_tot += wd[c].to_f64() }
+        mean_w = w_tot * inv_c
+    }
+
+    let per_elem = Vec.filled(outer, 0.0f32)
+    let total: f64 = 0.0
+    let weight_sum: f64 = 0.0
+    for r in 0..outer {
+        let tgt = td[r]
+        if options.ignore_index is .Some(ign) && tgt == ign {
+            per_elem[r] = 0.0
+            continue
+        }
+        let idx = check_i64_index(tgt, class_axis, classes)?
+        let base = r * classes
+        let w = wd[idx].to_f64()
+        let nll = -w * lp[base + idx].to_f64()
+        let loss_r = if eps > 0.0 {
+            let sw: f64 = 0.0
+            for c in 0..classes { sw += wd[c].to_f64() * lp[base + c].to_f64() }
+            let smooth = -(sw * inv_c)
+            (1.0 - eps) * nll + eps * smooth
+        } else {
+            nll
+        }
+        let eff_w = if eps > 0.0 { (1.0 - eps) * w + eps * mean_w } else { w }
+        per_elem[r] = loss_r.to_f32()
+        total += loss_r
+        weight_sum += eff_w
+    }
+    match options.reduction {
+        .None => Tensor.from_vec(targets.shape(), move per_elem)?
+        .Sum => Tensor.scalar(total.to_f32())
+        .Mean => {
+            if weight_sum <= 0.0 {
+                Tensor.scalar(0.0)
+            } else {
+                Tensor.scalar((total / weight_sum).to_f32())
+            }
+        }
+    }
+}
+
+// --- 2. Multi-class Focal Loss ---
+
+/// Multi-class focal loss `-alpha * (1 - p_t)^gamma * log(p_t)` over logits `[..., C]` and
+/// integer class `targets` `[...]`.
+pub fn Graph.focal_loss(
+    mut g: Graph,
+    logits: Node,
+    targets: Node,
+    alpha: f32,
+    gamma: f32,
+    reduction: LossReduction,
+) -> Node fails { Error } {
+    if !alpha.is_finite() || alpha <= 0.0 || !gamma.is_finite() || gamma < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let ls = g.shape(logits)?.to_vec()
+    let ts = g.shape(targets)?
+    if ls.is_empty() { fail .NotClasses }
+    let class_axis = ls.len() - 1
+    if ts.len() != class_axis { fail .IncompatibleShapes }
+    for i in 0..class_axis {
+        if ts[i] != ls[i] { fail .IncompatibleShapes }
+    }
+
+    let log_probs = g.log_softmax(logits, class_axis)?
+    let idx_exp = g.unsqueeze(targets, class_axis)?
+    let log_pt = g.squeeze(g.gather(log_probs, idx_exp, class_axis)?, class_axis)?
+    let neg_log_pt = g.neg(log_pt)?
+    let raw = if gamma == 0.0 {
+        g.mul(neg_log_pt, g.scalar(alpha))?
+    } else {
+        let pt = g.exp(log_pt)?
+        let one_minus_pt = g.maximum(g.sub(g.scalar(1.0), pt)?, g.scalar(1.0e-7))?
+        let modulating = g.pow(one_minus_pt, g.scalar(gamma))?
+        g.mul(g.mul(modulating, neg_log_pt)?, g.scalar(alpha))?
+    }
+    reduce_graph_loss(mut g, raw, reduction)?
+}
+
+/// Eager multi-class focal loss matching `Graph.focal_loss`.
+pub fn Tensor.focal_loss(
+    logits: Tensor,
+    targets: IndexTensor,
+    alpha: f32,
+    gamma: f32,
+    reduction: LossReduction,
+) -> Tensor fails { Error } {
+    if !alpha.is_finite() || alpha <= 0.0 || !gamma.is_finite() || gamma < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    if logits.rank() == 0 { fail .NotClasses }
+    let class_axis = logits.rank() - 1
+    let classes = logits.dims[class_axis]
+    if targets.rank() != class_axis { fail .IncompatibleShapes }
+    for i in 0..class_axis {
+        if targets.shape()[i] != logits.dims[i] { fail .IncompatibleShapes }
+    }
+    let log_probs = logits.log_softmax(class_axis)?
+    let lp = log_probs.data()
+    let td = targets.data()
+    let outer = targets.numel()
+    let alpha64 = alpha.to_f64()
+    let gamma64 = gamma.to_f64()
+    let values = Vec.filled(outer, 0.0f32)
+    for r in 0..outer {
+        let idx = check_i64_index(td[r], class_axis, classes)?
+        let log_pt = lp[r * classes + idx].to_f64()
+        let v = if gamma == 0.0 {
+            -alpha64 * log_pt
+        } else {
+            let one_minus_pt = std.f64.max(1.0 - log_pt.exp(), 1.0e-7)
+            -alpha64 * std.f64.pow(one_minus_pt, gamma64) * log_pt
+        }
+        values[r] = v.to_f32()
+    }
+    reduce_tensor_loss(Tensor.from_vec(targets.shape(), move values)?, reduction)
+}
+
+// --- 3. Soft Dice & IoU (Jaccard) Segmentation Losses ---
+
+priv fn lx_overlap_loss_graph(
+    mut g: Graph,
+    probs: Node,
+    targets: Node,
+    smooth: f32,
+    is_dice: bool,
+) -> Node fails { Error } {
+    if !smooth.is_finite() || smooth < 0.0 { fail .InvalidHyperparameter }
+    if !g.shape(probs)?.eq(g.shape(targets)?) { fail .IncompatibleShapes }
+    let zero = g.scalar(0.0)
+    let one = g.scalar(1.0)
+    let inter = g.sum(g.mul(probs, targets)?)?
+    let sum_pt = g.add(g.sum(probs)?, g.sum(targets)?)?
+    let sm = g.scalar(smooth)
+    let (num, den) = if is_dice {
+        (g.add(g.mul(inter, g.scalar(2.0))?, sm)?, g.add(sum_pt, sm)?)
+    } else {
+        (g.add(inter, sm)?, g.add(g.sub(sum_pt, inter)?, sm)?)
+    }
+    let pos = g.gt(den, zero)?
+    let safe_den = g.select(pos, den, one)?
+    let loss = g.sub(one, g.div(num, safe_den)?)?
+    g.select(pos, loss, zero)?
+}
+
+priv fn lx_overlap_stats_eager(
+    probs: Tensor,
+    targets: Tensor,
+    smooth: f32,
+) -> (f64, f64, f64) fails { Error } {
+    if !smooth.is_finite() || smooth < 0.0 { fail .InvalidHyperparameter }
+    if !probs.shape().eq(targets.shape()) { fail .IncompatibleShapes }
+    let pd = probs.data()
+    let td = targets.data()
+    let inter: f64 = 0.0
+    let sp: f64 = 0.0
+    let st: f64 = 0.0
+    for i in 0..pd.len() {
+        let p = pd[i].to_f64()
+        let t = td[i].to_f64()
+        inter += p * t
+        sp += p
+        st += t
+    }
+    (inter, sp, st)
+}
+
+/// Soft Dice segmentation loss `1 - (2 * sum(p * t) + smooth) / (sum(p) + sum(t) + smooth)`.
+pub fn Graph.dice_loss(
+    mut g: Graph,
+    probs: Node,
+    targets: Node,
+    smooth: f32,
+) -> Node fails { Error } {
+    lx_overlap_loss_graph(mut g, probs, targets, smooth, true)?
+}
+
+/// Eager soft Dice segmentation loss matching `Graph.dice_loss`.
+pub fn Tensor.dice_loss(
+    probs: Tensor,
+    targets: Tensor,
+    smooth: f32,
+) -> Tensor fails { Error } {
+    let (inter, sp, st) = lx_overlap_stats_eager(probs, targets, smooth)?
+    let sm = smooth.to_f64()
+    let den = sp + st + sm
+    if den <= 0.0 { return Tensor.scalar(0.0) }
+    let dice = (2.0 * inter + sm) / den
+    Tensor.scalar((1.0 - dice).to_f32())
+}
+
+/// Soft IoU (Jaccard) segmentation loss
+/// `1 - (sum(p * t) + smooth) / (sum(p) + sum(t) - sum(p * t) + smooth)`.
+pub fn Graph.iou_loss(
+    mut g: Graph,
+    probs: Node,
+    targets: Node,
+    smooth: f32,
+) -> Node fails { Error } {
+    lx_overlap_loss_graph(mut g, probs, targets, smooth, false)?
+}
+
+/// Eager soft IoU (Jaccard) segmentation loss matching `Graph.iou_loss`.
+pub fn Tensor.iou_loss(
+    probs: Tensor,
+    targets: Tensor,
+    smooth: f32,
+) -> Tensor fails { Error } {
+    let (inter, sp, st) = lx_overlap_stats_eager(probs, targets, smooth)?
+    let sm = smooth.to_f64()
+    let den = sp + st - inter + sm
+    if den <= 0.0 { return Tensor.scalar(0.0) }
+    let iou = (inter + sm) / den
+    Tensor.scalar((1.0 - iou).to_f32())
+}
+
+// --- 4. Contrastive InfoNCE / NT-Xent Loss ---
+
+/// Contrastive InfoNCE (NT-Xent) loss over L2-normalized `[N, D]` `query` and `positive_key`
+/// embeddings scaled by `1 / temperature`, using diagonal in-batch positives.
+pub fn Graph.info_nce_loss(
+    mut g: Graph,
+    query: Node,
+    positive_key: Node,
+    temperature: f32,
+) -> Node fails { Error } {
+    if !temperature.is_finite() || temperature <= 0.0 { fail .InvalidHyperparameter }
+    let qs = g.shape(query)?.to_vec()
+    if qs.len() != 2 || !qs.view_of().eq(g.shape(positive_key)?) { fail .IncompatibleShapes }
+    let n = qs[0]
+    let q_norm = g.div(query, safe_l2_norm(mut g, query, 1, 1.0e-8)?)?
+    let k_norm = g.div(positive_key, safe_l2_norm(mut g, positive_key, 1, 1.0e-8)?)?
+    let sim = g.matmul(q_norm, g.transpose(k_norm)?)?
+    let logits = g.div(sim, g.scalar(temperature))?
+    let targets = g.index_constant(IndexTensor.arange(0, n.to_i64())?)?
+    g.cross_entropy_indices(logits, targets, CrossEntropyOptions {})?
+}
+
+priv fn lx_l2_normalize_rows(t: Tensor, eps: f32) -> Tensor {
+    let n = t.dims[0]
+    let d = t.dims[1]
+    let src = t.data()
+    let out = Vec.filled(src.len(), 0.0f32)
+    for r in 0..n {
+        let base = r * d
+        let sq: f64 = 0.0
+        for c in 0..d {
+            let v = src[base + c].to_f64()
+            sq += v * v
+        }
+        let norm = sq.sqrt().to_f32().max(eps)
+        let inv = 1.0 / norm
+        for c in 0..d { out[base + c] = src[base + c] * inv }
+    }
+    Tensor { dims: t.dims.clone(), values: out }
+}
+
+/// Eager InfoNCE contrastive loss matching `Graph.info_nce_loss`.
+pub fn Tensor.info_nce_loss(
+    query: Tensor,
+    positive_key: Tensor,
+    temperature: f32,
+) -> Tensor fails { Error } {
+    if !temperature.is_finite() || temperature <= 0.0 { fail .InvalidHyperparameter }
+    if query.rank() != 2 || !query.shape().eq(positive_key.shape()) { fail .IncompatibleShapes }
+    let n = query.dims[0]
+    let qn = lx_l2_normalize_rows(query, 1.0e-8)
+    let kn = lx_l2_normalize_rows(positive_key, 1.0e-8)
+    let logits = qn.matmul(kn.transpose()?)?.div(Tensor.scalar(temperature))?
+    let targets = IndexTensor.arange(0, n.to_i64())?
+    logits.cross_entropy_indices(targets, CrossEntropyOptions {})?
+}
+
+// --- 5. Triplet Margin Loss (p = 2) ---
+
+/// L2 (`p = 2`) triplet margin loss `max(0, d(anchor, positive) - d(anchor, negative) + margin)`
+/// where distances are computed along the final axis with smooth stabilizer `eps > 0`.
+pub fn Graph.triplet_margin_loss(
+    mut g: Graph,
+    anchor: Node,
+    positive: Node,
+    negative: Node,
+    margin: f32,
+    eps: f32,
+    reduction: LossReduction,
+) -> Node fails { Error } {
+    let eps_sq_f32 = eps * eps
+    if !margin.is_finite()
+        || !eps.is_finite()
+        || eps <= 0.0
+        || !eps_sq_f32.is_finite()
+        || eps_sq_f32 <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let shape = g.shape(anchor)?.to_vec()
+    if shape.is_empty()
+        || !shape.view_of().eq(g.shape(positive)?)
+        || !shape.view_of().eq(g.shape(negative)?) {
+        fail .IncompatibleShapes
+    }
+    let last = shape.len() - 1
+    let eps_sq = g.scalar(eps_sq_f32)
+    let d_ap_sq = g.sum_axis(g.square(g.sub(anchor, positive)?)?, last)?
+    let d_an_sq = g.sum_axis(g.square(g.sub(anchor, negative)?)?, last)?
+    let d_ap = g.sqrt(g.add(d_ap_sq, eps_sq)?)?
+    let d_an = g.sqrt(g.add(d_an_sq, eps_sq)?)?
+    let raw = g.relu(g.add(g.sub(d_ap, d_an)?, g.scalar(margin))?)?
+    let elem = g.squeeze(raw, last)?
+    reduce_graph_loss(mut g, elem, reduction)?
+}
+
+/// Eager L2 triplet margin loss matching `Graph.triplet_margin_loss`.
+pub fn Tensor.triplet_margin_loss(
+    anchor: Tensor,
+    positive: Tensor,
+    negative: Tensor,
+    margin: f32,
+    eps: f32,
+    reduction: LossReduction,
+) -> Tensor fails { Error } {
+    let eps_sq_f32 = eps * eps
+    if !margin.is_finite()
+        || !eps.is_finite()
+        || eps <= 0.0
+        || !eps_sq_f32.is_finite()
+        || eps_sq_f32 <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let shape = anchor.shape()
+    if shape.is_empty()
+        || !shape.eq(positive.shape())
+        || !shape.eq(negative.shape()) {
+        fail .IncompatibleShapes
+    }
+    let last = shape.len() - 1
+    let width = shape[last]
+    let outer = anchor.numel() / width
+    let out_dims: Vec<u64> = Vec.with_capacity(last)
+    for i in 0..last { out_dims.push(shape[i]) }
+    let ad = anchor.data()
+    let pd = positive.data()
+    let nd = negative.data()
+    let eps_sq = eps_sq_f32.to_f64()
+    let margin64 = margin.to_f64()
+    let values = Vec.filled(outer, 0.0f32)
+    for r in 0..outer {
+        let base = r * width
+        let sap: f64 = 0.0
+        let san: f64 = 0.0
+        for c in 0..width {
+            let a = ad[base + c].to_f64()
+            let dap = a - pd[base + c].to_f64()
+            let dan = a - nd[base + c].to_f64()
+            sap += dap * dap
+            san += dan * dan
+        }
+        let v = (sap + eps_sq).sqrt() - (san + eps_sq).sqrt() + margin64
+        values[r] = if v > 0.0 { v.to_f32() } else { 0.0 }
+    }
+    reduce_tensor_loss(Tensor { dims: out_dims, values }, reduction)
+}
+
+// --- 6. Margin Ranking Loss ---
+
+/// Margin ranking loss `max(0, -y * (x1 - x2) + margin)` for `y in {-1, +1}`.
+pub fn Graph.margin_ranking_loss(
+    mut g: Graph,
+    x1: Node,
+    x2: Node,
+    y: Node,
+    margin: f32,
+    reduction: LossReduction,
+) -> Node fails { Error } {
+    if !margin.is_finite() { fail .InvalidHyperparameter }
+    let shape = g.shape(x1)?
+    if !shape.eq(g.shape(x2)?) || !shape.eq(g.shape(y)?) { fail .IncompatibleShapes }
+    let diff = g.sub(x1, x2)?
+    let raw = g.add(g.neg(g.mul(y, diff)?)?, g.scalar(margin))?
+    let elem = g.relu(raw)?
+    reduce_graph_loss(mut g, elem, reduction)?
+}
+
+/// Eager margin ranking loss matching `Graph.margin_ranking_loss`.
+pub fn Tensor.margin_ranking_loss(
+    x1: Tensor,
+    x2: Tensor,
+    y: Tensor,
+    margin: f32,
+    reduction: LossReduction,
+) -> Tensor fails { Error } {
+    if !margin.is_finite() { fail .InvalidHyperparameter }
+    if !x1.shape().eq(x2.shape()) || !x1.shape().eq(y.shape()) { fail .IncompatibleShapes }
+    let d1 = x1.data()
+    let d2 = x2.data()
+    let dy = y.data()
+    let values = Vec.filled(d1.len(), 0.0f32)
+    for i in 0..d1.len() {
+        let v = -dy[i] * (d1[i] - d2[i]) + margin
+        values[i] = if v > 0.0 { v } else { 0.0 }
+    }
+    reduce_tensor_loss(Tensor { dims: x1.dims.clone(), values }, reduction)
+}
+
+// --- 7. Cosine Embedding Loss ---
+
+/// Cosine embedding loss over `[..., D]` vectors `x1`, `x2` and `[...]` labels `y in {-1, +1}`:
+/// `1 - cos(x1, x2)` when `y > 0`, `max(0, cos(x1, x2) - margin)` when `y <= 0`.
+pub fn Graph.cosine_embedding_loss(
+    mut g: Graph,
+    x1: Node,
+    x2: Node,
+    y: Node,
+    margin: f32,
+    reduction: LossReduction,
+) -> Node fails { Error } {
+    if !margin.is_finite() { fail .InvalidHyperparameter }
+    let s1 = g.shape(x1)?.to_vec()
+    if s1.is_empty() || !s1.view_of().eq(g.shape(x2)?) { fail .IncompatibleShapes }
+    let last = s1.len() - 1
+    let sy = g.shape(y)?
+    if sy.len() != last { fail .IncompatibleShapes }
+    for i in 0..last {
+        if sy[i] != s1[i] { fail .IncompatibleShapes }
+    }
+    let cos = g.cosine_similarity(x1, x2, last, 1.0e-8)?
+    let zero = g.scalar(0.0)
+    let one = g.scalar(1.0)
+    let is_pos = g.gt(y, zero)?
+    let pos_loss = g.sub(one, cos)?
+    let neg_loss = g.relu(g.sub(cos, g.scalar(margin))?)?
+    let elem = g.select(is_pos, pos_loss, neg_loss)?
+    reduce_graph_loss(mut g, elem, reduction)?
+}
+
+/// Eager cosine embedding loss matching `Graph.cosine_embedding_loss`.
+pub fn Tensor.cosine_embedding_loss(
+    x1: Tensor,
+    x2: Tensor,
+    y: Tensor,
+    margin: f32,
+    reduction: LossReduction,
+) -> Tensor fails { Error } {
+    if !margin.is_finite() { fail .InvalidHyperparameter }
+    if x1.rank() == 0 || !x1.shape().eq(x2.shape()) { fail .IncompatibleShapes }
+    let last = x1.rank() - 1
+    if y.rank() != last { fail .IncompatibleShapes }
+    for i in 0..last {
+        if y.shape()[i] != x1.dims[i] { fail .IncompatibleShapes }
+    }
+    let cos = x1.cosine_similarity(x2, last, 1.0e-8)?
+    let cd = cos.data()
+    let yd = y.data()
+    let values = Vec.filled(cd.len(), 0.0f32)
+    for i in 0..cd.len() {
+        values[i] = if yd[i] > 0.0 {
+            1.0 - cd[i]
+        } else {
+            let v = cd[i] - margin
+            if v > 0.0 { v } else { 0.0 }
+        }
+    }
+    reduce_tensor_loss(Tensor { dims: y.dims.clone(), values }, reduction)
+}
+
+// --- 8. Gaussian & Poisson NLL Losses ---
+
+/// Gaussian negative log-likelihood loss:
+/// `0.5 * (log(max(var, eps)) + (input - target)^2 / max(var, eps))` (+ `0.5 * ln(2*pi)` if `full`).
+/// Supports `var` having the same shape as `input` or broadcasting into `input`'s shape.
+pub fn Graph.gaussian_nll_loss(
+    mut g: Graph,
+    input: Node,
+    target: Node,
+    var: Node,
+    eps: f32,
+    full: bool,
+    reduction: LossReduction,
+) -> Node fails { Error } {
+    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
+    let shape = g.shape(input)?.to_vec()
+    if !shape.view_of().eq(g.shape(target)?) { fail .IncompatibleShapes }
+    let (bshape, _, _) = broadcast_layout(shape, g.shape(var)?)?
+    if !bshape.view_of().eq(shape) { fail .IncompatibleShapes }
+
+    let clamped_var = g.maximum(var, g.scalar(eps))?
+    let sq_err = g.square(g.sub(input, target)?)?
+    let inner = g.add(g.log(clamped_var)?, g.div(sq_err, clamped_var)?)?
+    let base = g.mul(inner, g.scalar(0.5))?
+    let elem = if full { g.add(base, g.scalar(DIST_HALF_LOG_2PI))? } else { base }
+    reduce_graph_loss(mut g, elem, reduction)?
+}
+
+/// Eager Gaussian NLL loss matching `Graph.gaussian_nll_loss`.
+pub fn Tensor.gaussian_nll_loss(
+    input: Tensor,
+    target: Tensor,
+    var: Tensor,
+    eps: f32,
+    full: bool,
+    reduction: LossReduction,
+) -> Tensor fails { Error } {
+    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
+    if !input.shape().eq(target.shape()) { fail .IncompatibleShapes }
+    let v_bcast = var.broadcast_to(input.shape())?
+    let id = input.data()
+    let td = target.data()
+    let vd = v_bcast.data()
+    let values = Vec.filled(id.len(), 0.0f32)
+    let eps64 = eps.to_f64()
+    let full_term: f64 = if full { DIST_HALF_LOG_2PI.to_f64() } else { 0.0 }
+    for i in 0..id.len() {
+        if !vd[i].is_finite() || vd[i] < 0.0 { fail .InvalidHyperparameter }
+        let v = std.f64.max(vd[i].to_f64(), eps64)
+        let d = id[i].to_f64() - td[i].to_f64()
+        values[i] = (0.5 * (v.ln() + (d * d) / v) + full_term).to_f32()
+    }
+    reduce_tensor_loss(Tensor { dims: input.dims.clone(), values }, reduction)
+}
+
+/// Configuration options for `poisson_nll_loss`.
+@derive(Copy, Show)
+pub struct PoissonNllOptions {
+    pub log_input: bool = true
+    pub full: bool = false
+    pub eps: f32 = 1.0e-8
+    pub reduction: LossReduction = .Mean
+}
+
+/// Poisson negative log-likelihood loss:
+/// - `log_input == true`: `exp(input) - target * input`
+/// - `log_input == false`: `input - target * log(input + eps)`
+/// When `full == true`, adds Stirling's `target * log(target) - target + 0.5 * log(2*pi*target)`
+/// for entries where `target > 1`.
+pub fn Graph.poisson_nll_loss(
+    mut g: Graph,
+    input: Node,
+    target: Node,
+    options: PoissonNllOptions,
+) -> Node fails { Error } {
+    if !options.eps.is_finite() || options.eps <= 0.0 { fail .InvalidHyperparameter }
+    if !g.shape(input)?.eq(g.shape(target)?) { fail .IncompatibleShapes }
+    let base = if options.log_input {
+        g.sub(g.exp(input)?, g.mul(target, input)?)?
+    } else {
+        let log_in = g.log(g.add(input, g.scalar(options.eps))?)?
+        g.sub(input, g.mul(target, log_in)?)?
+    }
+    let elem = if options.full {
+        let one = g.scalar(1.0)
+        let zero = g.scalar(0.0)
+        let gt_one = g.gt(target, one)?
+        let safe_t = g.select(gt_one, target, one)?
+        let stirling = g.add(
+            g.sub(g.mul(safe_t, g.log(safe_t)?)?, safe_t)?,
+            g.mul(g.scalar(0.5), g.log(g.mul(safe_t, g.scalar(DIST_TAU))?)?)?,
+        )?
+        let masked_stirling = g.select(gt_one, stirling, zero)?
+        g.add(base, masked_stirling)?
+    } else {
+        base
+    }
+    reduce_graph_loss(mut g, elem, options.reduction)?
+}
+
+/// Eager Poisson NLL loss matching `Graph.poisson_nll_loss`.
+pub fn Tensor.poisson_nll_loss(
+    input: Tensor,
+    target: Tensor,
+    options: PoissonNllOptions,
+) -> Tensor fails { Error } {
+    if !options.eps.is_finite() || options.eps <= 0.0 { fail .InvalidHyperparameter }
+    if !input.shape().eq(target.shape()) { fail .IncompatibleShapes }
+    let id = input.data()
+    let td = target.data()
+    let values = Vec.filled(id.len(), 0.0f32)
+    let eps64 = options.eps.to_f64()
+    let two_pi = DIST_TAU.to_f64()
+    for i in 0..id.len() {
+        let x = id[i].to_f64()
+        let y = td[i].to_f64()
+        let v = if options.log_input {
+            x.exp() - y * x
+        } else {
+            x - y * (x + eps64).ln()
+        }
+        if options.full && y > 1.0 {
+            v += y * y.ln() - y + 0.5 * (two_pi * y).ln()
+        }
+        values[i] = v.to_f32()
+    }
+    reduce_tensor_loss(Tensor { dims: input.dims.clone(), values }, options.reduction)
+}

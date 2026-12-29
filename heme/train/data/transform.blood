@@ -1,0 +1,566 @@
+/// Composable NHWC image & sequence transforms (`DataTransform`, `TransformPipeline`, `SequenceTransform`) and parallel `PrefetchDataLoader`.
+namespace heme
+
+// --- Composable NHWC image & sequence transforms ---
+
+priv fn dx_nhwc_dims(x: Tensor) -> (bool, u64, u64, u64, u64) fails { Error } {
+    if x.rank() == 3 {
+        (false, 1, x.shape()[0], x.shape()[1], x.shape()[2])
+    } else if x.rank() == 4 {
+        (true, x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3])
+    } else {
+        fail .RankMismatch { expected: 4, actual: x.rank() }
+    }
+}
+
+/// Normalizes an NHWC image (`[H, W, C]`) or batch (`[N, H, W, C]`) per channel:
+/// `(x[..., c] - mean[c]) / std[c]`.
+pub fn normalize_channels(x: Tensor, mean: [f32], std: [f32]) -> Tensor fails { Error } {
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    if mean.len() != c { fail .SizeMismatch { expected: c, actual: mean.len() } }
+    if std.len() != c { fail .SizeMismatch { expected: c, actual: std.len() } }
+    let inv_std: Vec<f64> = Vec.with_capacity(c)
+    for ch in 0..c {
+        if !mean[ch].is_finite() || !std[ch].is_finite() || std[ch] <= 0.0 {
+            fail .InvalidHyperparameter
+        }
+        inv_std.push(1.0 / std[ch].to_f64())
+    }
+    let src = x.data()
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    let pixels = n * h * w
+    for p in 0..pixels {
+        let base = p * c
+        for ch in 0..c {
+            let v = src[base + ch]
+            if !v.is_finite() { fail .NonFinite }
+            let norm = ((v.to_f64() - mean[ch].to_f64()) * inv_std[ch]).to_f32()
+            if !norm.is_finite() { fail .NonFinite }
+            out.push(norm)
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+/// Randomly flips each NHWC image horizontally along the width axis with probability `prob`.
+pub fn random_horizontal_flip(
+    x: Tensor,
+    prob: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if !prob.is_finite() || prob < 0.0 || prob > 1.0 { fail .InvalidHyperparameter }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    let out = Vec.filled(src.len(), 0.0f32)
+    let img_stride = h * w * c
+    let row_stride = w * c
+    for b in 0..n {
+        let img_off = b * img_stride
+        let flip = rng.unit_f32() < prob
+        if !flip {
+            let _ = std.slice.copy_from(
+                mut out.slice_mut(img_off, img_off + img_stride),
+                src[img_off..img_off + img_stride],
+            )
+        } else {
+            for y in 0..h {
+                let row_off = img_off + y * row_stride
+                for col in 0..w {
+                    let src_px = row_off + (w - 1 - col) * c
+                    let dst_px = row_off + col * c
+                    let _ = std.slice.copy_from(
+                        mut out.slice_mut(dst_px, dst_px + c),
+                        src[src_px..src_px + c],
+                    )
+                }
+            }
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+/// Conceptually pads each NHWC image on all 4 sides by `pad` with `pad_value`, then extracts
+/// a random `[crop_h, crop_w, C]` crop per image.
+pub fn random_crop_pad(
+    x: Tensor,
+    crop_h: u64,
+    crop_w: u64,
+    pad: u64,
+    pad_value: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if crop_h == 0 || crop_w == 0 || !pad_value.is_finite() { fail .InvalidHyperparameter }
+    let (batched, n, h, w, c) = dx_nhwc_dims(x)?
+    if pad > (std.u64.MAX - h) / 2 || pad > (std.u64.MAX - w) / 2 { fail .ShapeOverflow }
+    let padded_h = h + 2 * pad
+    let padded_w = w + 2 * pad
+    if crop_h > padded_h || crop_w > padded_w { fail .IncompatibleShapes }
+    let out_shape: Vec<u64> = if batched { [n, crop_h, crop_w, c] } else { [crop_h, crop_w, c] }
+    let total = elements(out_shape)?
+    let out = Vec.filled(total, pad_value)
+    let src = x.data()
+    let src_img_stride = h * w * c
+    let dst_img_stride = crop_h * crop_w * c
+    let max_top = padded_h - crop_h
+    let max_left = padded_w - crop_w
+    for b in 0..n {
+        let top = rng.below(max_top + 1)
+        let left = rng.below(max_left + 1)
+        let src_img = b * src_img_stride
+        let dst_img = b * dst_img_stride
+        for dy in 0..crop_h {
+            let py = top + dy
+            if py < pad || py >= pad + h { continue }
+            let sy = py - pad
+            for dx_col in 0..crop_w {
+                let px = left + dx_col
+                if px < pad || px >= pad + w { continue }
+                let sx = px - pad
+                let s_off = src_img + (sy * w + sx) * c
+                let d_off = dst_img + (dy * crop_w + dx_col) * c
+                let _ = std.slice.copy_from(
+                    mut out.slice_mut(d_off, d_off + c),
+                    src[s_off..s_off + c],
+                )
+            }
+        }
+    }
+    Tensor.from_vec(out_shape, move out)?
+}
+
+/// Randomly erases a `[min(mask_h, H), min(mask_w, W), C]` patch in each NHWC image with
+/// `fill_value` independently with probability `prob`.
+pub fn random_cutout(
+    x: Tensor,
+    mask_h: u64,
+    mask_w: u64,
+    prob: f32,
+    fill_value: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if mask_h == 0 || mask_w == 0 || !prob.is_finite() || prob < 0.0 || prob > 1.0
+        || !fill_value.is_finite()
+    {
+        fail .InvalidHyperparameter
+    }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let out = x.data().to_vec()
+    let eff_h = std.num.min(mask_h, h)
+    let eff_w = std.num.min(mask_w, w)
+    let img_stride = h * w * c
+    for b in 0..n {
+        if rng.unit_f32() >= prob { continue }
+        let top = rng.below(h - eff_h + 1)
+        let left = rng.below(w - eff_w + 1)
+        let img_off = b * img_stride
+        for dy in 0..eff_h {
+            let row_off = img_off + ((top + dy) * w + left) * c
+            std.slice.fill(mut out.slice_mut(row_off, row_off + eff_w * c), fill_value)
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+/// Pads a token sequence on the right with `pad_value` or truncates it to `target_len`.
+pub fn pad_or_truncate(seq: [i64], target_len: u64, pad_value: i64) -> Vec<i64> fails { Error } {
+    if target_len == 0 { fail .InvalidHyperparameter }
+    let out = Vec.filled(target_len, pad_value)
+    let keep = std.num.min(seq.len(), target_len)
+    for i in 0..keep { out[i] = seq[i] }
+    out
+}
+
+/// Applies BERT-style Masked Language Modeling (MLM) token masking to `tokens`:
+/// each non-pad position is selected with probability `mask_prob`; selected positions
+/// preserve their original ID in `labels` (others receive `ignore_index`) and are
+/// replaced 80% with `mask_token_id`, 10% with a random token in `0..vocab_size`,
+/// and 10% left unchanged.
+pub fn random_token_mask(
+    tokens: [i64],
+    mask_prob: f32,
+    mask_token_id: i64,
+    vocab_size: u64,
+    ignore_index: i64,
+    pad_token_id: Option<i64>,
+    mut rng: std.rand.Rng,
+) -> (Vec<i64>, Vec<i64>) fails { Error } {
+    if !mask_prob.is_finite() || mask_prob < 0.0 || mask_prob > 1.0
+        || vocab_size == 0 || vocab_size > std.i64.MAX.to_u64()
+    {
+        fail .InvalidHyperparameter
+    }
+    let n = tokens.len()
+    let masked = tokens.to_vec()
+    let labels = Vec.filled(n, ignore_index)
+    for i in 0..n {
+        if pad_token_id is .Some(pad_id) && tokens[i] == pad_id { continue }
+        if rng.unit_f32() < mask_prob {
+            labels[i] = tokens[i]
+            let choice = rng.unit_f32()
+            if choice < 0.8 {
+                masked[i] = mask_token_id
+            } else if choice < 0.9 {
+                masked[i] = rng.below(vocab_size).to_i64()
+            }
+        }
+    }
+    (move masked, move labels)
+}
+
+/// Composable NHWC image transform step.
+@derive(Show)
+pub enum DataTransform {
+    NormalizeChannels { mean: Vec<f32>, std: Vec<f32> }
+    RandomHorizontalFlip { prob: f32 }
+    RandomCropPad { crop_h: u64, crop_w: u64, pad: u64, pad_value: f32 = 0.0 }
+    RandomCutout { mask_h: u64, mask_w: u64, prob: f32, fill_value: f32 = 0.0 }
+}
+
+pub fn DataTransform.apply(
+    t: DataTransform,
+    x: Tensor,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    match t {
+        .NormalizeChannels { mean, std } => normalize_channels(x, mean, std)?
+        .RandomHorizontalFlip { prob } => random_horizontal_flip(x, prob, mut rng)?
+        .RandomCropPad { crop_h, crop_w, pad, pad_value } => {
+            random_crop_pad(x, crop_h, crop_w, pad, pad_value, mut rng)?
+        }
+        .RandomCutout { mask_h, mask_w, prob, fill_value } => {
+            random_cutout(x, mask_h, mask_w, prob, fill_value, mut rng)?
+        }
+    }
+}
+
+/// Ordered pipeline of `DataTransform` steps applied sequentially to an image or batch.
+pub struct TransformPipeline {
+    priv transforms: Vec<DataTransform>
+}
+
+pub fn TransformPipeline.new() -> TransformPipeline {
+    TransformPipeline { transforms: [] }
+}
+
+pub fn TransformPipeline.from_vec(move transforms: Vec<DataTransform>) -> TransformPipeline {
+    TransformPipeline { transforms }
+}
+
+pub fn TransformPipeline.push(mut p: TransformPipeline, move t: DataTransform) {
+    p.transforms.push(move t)
+}
+
+pub fn TransformPipeline.len(p: TransformPipeline) -> u64 { p.transforms.len() }
+
+pub fn TransformPipeline.apply(
+    p: TransformPipeline,
+    x: Tensor,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    let cur = Tensor { dims: x.shape().to_vec(), values: x.data().to_vec() }
+    for t in p.transforms {
+        cur = t.apply(cur, mut rng)?
+    }
+    cur
+}
+
+/// Applies the pipeline to each sample of a 4D NHWC batch `[N, H, W, C]` in parallel using
+/// `std.tasks.par_for_chunks_mut` and deterministic per-sample RNG seeds.
+pub fn TransformPipeline.apply_parallel(
+    p: TransformPipeline,
+    x: Tensor,
+    seed: u64,
+) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    if x.rank() != 4 { fail .RankMismatch { expected: 4, actual: x.rank() } }
+    let n = x.shape()[0]
+    let sample_shape = x.shape()[1..4]
+    let sample_stride = x.numel() / n
+    let src = x.data()
+    let results: Vec<Option<Result<Tensor, Error>>> = Vec.from_fn(n) { _ => .None }
+    std.tasks.par_for_chunks_mut(mut results.view_of_mut(), 1) { idx, mut slot =>
+        let start = idx * sample_stride
+        let sample = Tensor {
+            dims: sample_shape.to_vec(),
+            values: src[start..start + sample_stride].to_vec(),
+        }
+        let rng = std.rand.seeded(dx_mix_seed(seed, idx))
+        slot[0] = .Some(try p.apply(sample, mut rng))
+    }
+    let first = match move results[0].take() {
+        .Some(.Ok(t)) => t
+        .Some(.Err(e)) => fail e
+        .None => fail .IncompatibleShapes
+    }
+    let out_tail = first.shape().to_vec()
+    let out_stride = first.numel()
+    let out_shape: Vec<u64> = Vec.with_capacity(out_tail.len() + 1)
+    out_shape.push(n)
+    for d in out_tail { out_shape.push(d) }
+    let total = elements(out_shape)?
+    let out_vals = Vec.filled(total, 0.0f32)
+    let _ = std.slice.copy_from(mut out_vals.slice_mut(0, out_stride), first.data())
+    for i in 1..n {
+        let t = match move results[i].take() {
+            .Some(.Ok(v)) => v
+            .Some(.Err(e)) => fail e
+            .None => fail .IncompatibleShapes
+        }
+        if !t.shape().eq(out_tail) { fail .IncompatibleShapes }
+        let dst = i * out_stride
+        let _ = std.slice.copy_from(mut out_vals.slice_mut(dst, dst + out_stride), t.data())
+    }
+    Tensor.from_vec(out_shape, move out_vals)?
+}
+
+/// Composable token-sequence transform step.
+@derive(Copy, Show)
+pub enum SequenceTransform {
+    PadOrTruncate { target_len: u64, pad_value: i64 }
+    RandomTokenMask {
+        mask_prob: f32
+        mask_token_id: i64
+        vocab_size: u64
+        ignore_index: i64
+        pad_token_id: Option<i64> = .None
+    }
+}
+
+pub fn SequenceTransform.apply(
+    t: SequenceTransform,
+    tokens: [i64],
+    mut rng: std.rand.Rng,
+) -> (Vec<i64>, Option<Vec<i64>>) fails { Error } {
+    match t {
+        .PadOrTruncate { target_len, pad_value } => {
+            (pad_or_truncate(tokens, target_len, pad_value)?, .None)
+        }
+        .RandomTokenMask { mask_prob, mask_token_id, vocab_size, ignore_index, pad_token_id } => {
+            let (masked, labels) = random_token_mask(
+                tokens,
+                mask_prob,
+                mask_token_id,
+                vocab_size,
+                ignore_index,
+                pad_token_id,
+                mut rng,
+            )?
+            (move masked, .Some(move labels))
+        }
+    }
+}
+
+// --- PrefetchDataLoader (parallel chunk collation & transform via std.tasks.Tasks) ---
+
+/// Configuration for `PrefetchDataLoader.new`.
+@derive(Copy, Eq, Show)
+pub struct PrefetchDataLoader.Options {
+    pub shuffle: bool = false
+    pub drop_last: bool = false
+    pub prefetch_batches: u64 = 4
+    pub seed: u64 = 0
+}
+
+@derive(Copy)
+priv struct DxBatchSpan {
+    priv start: u64
+    priv end: u64
+    priv batch_idx: u64
+}
+
+/// Parallel prefetching mini-batch loader that gathers and transforms windows of up to
+/// `prefetch_batches` batches concurrently via `std.tasks.par_for_chunks_mut` (`caps: []`).
+pub struct PrefetchDataLoader {
+    priv dataset: TensorDataset
+    priv batch_size: u64
+    priv prefetch_batches: u64
+    priv shuffle: bool
+    priv drop_last: bool
+    priv base_seed: u64
+    priv epoch: u64
+    priv order: Vec<u64>
+    priv fetch_cursor: u64
+    priv consumed_cursor: u64
+    priv batch_counter: u64
+    priv pipeline: TransformPipeline
+    priv buffer: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>>
+    priv buf_sizes: Vec<u64>
+    priv buf_pos: u64
+}
+
+pub fn PrefetchDataLoader.new(
+    move dataset: TensorDataset,
+    batch_size: u64,
+    move transforms: Vec<DataTransform>,
+    options: PrefetchDataLoader.Options,
+) -> PrefetchDataLoader fails { Error } {
+    if batch_size == 0 || options.prefetch_batches == 0 { fail .InvalidHyperparameter }
+    let n = dataset.len()
+    let order = Vec.from_fn(n) { i => i }
+    PrefetchDataLoader {
+        dataset,
+        batch_size,
+        prefetch_batches: options.prefetch_batches,
+        shuffle: options.shuffle,
+        drop_last: options.drop_last,
+        base_seed: options.seed,
+        epoch: 0,
+        order,
+        fetch_cursor: 0,
+        consumed_cursor: 0,
+        batch_counter: 0,
+        pipeline: TransformPipeline.from_vec(move transforms),
+        buffer: [],
+        buf_sizes: [],
+        buf_pos: 0,
+    }
+}
+
+pub fn PrefetchDataLoader.num_batches(loader: PrefetchDataLoader) -> u64 {
+    dx_num_batches(loader.order.len(), loader.batch_size, loader.drop_last)
+}
+
+priv fn dx_clear_prefetch_buffer(mut loader: PrefetchDataLoader) {
+    loader.buffer.clear()
+    loader.buf_sizes.clear()
+    loader.buf_pos = 0
+}
+
+priv fn dx_reset_prefetch_epoch(mut loader: PrefetchDataLoader, move order: Vec<u64>) {
+    loader.epoch += 1
+    loader.order = move order
+    loader.fetch_cursor = 0
+    loader.consumed_cursor = 0
+    loader.batch_counter = 0
+    dx_clear_prefetch_buffer(mut loader)
+}
+
+pub fn PrefetchDataLoader.reset(mut loader: PrefetchDataLoader, mut rng: std.rand.Rng) {
+    let order = Vec.from_fn(loader.dataset.len()) { i => i }
+    if loader.shuffle { rng.shuffle(mut order) }
+    dx_reset_prefetch_epoch(mut loader, move order)
+}
+
+pub fn PrefetchDataLoader.reset_with_order(
+    mut loader: PrefetchDataLoader,
+    order: [u64],
+) fails { Error } {
+    dx_validate_order(order, loader.dataset.len())?
+    dx_reset_prefetch_epoch(mut loader, order.to_vec())
+}
+
+pub fn PrefetchDataLoader.save_cursor(loader: PrefetchDataLoader) -> LoaderCursor {
+    LoaderCursor {
+        order: loader.order.clone(),
+        cursor: loader.consumed_cursor,
+        epoch: loader.epoch,
+    }
+}
+
+pub fn PrefetchDataLoader.restore_cursor(
+    mut loader: PrefetchDataLoader,
+    state: LoaderCursor,
+) fails { Error } {
+    dx_validate_cursor(state, loader.dataset.len())?
+    loader.order = state.order.clone()
+    loader.epoch = state.epoch
+    loader.fetch_cursor = state.cursor
+    loader.consumed_cursor = state.cursor
+    loader.batch_counter = state.cursor / loader.batch_size
+    dx_clear_prefetch_buffer(mut loader)
+}
+
+priv fn dx_refill_prefetch(mut loader: PrefetchDataLoader) needs { std.tasks.Tasks } {
+    dx_clear_prefetch_buffer(mut loader)
+    let n = loader.order.len()
+    let spans: Vec<DxBatchSpan> = Vec.with_capacity(loader.prefetch_batches)
+    let cur = loader.fetch_cursor
+    let bidx = loader.batch_counter
+    while spans.len() < loader.prefetch_batches && cur < n {
+        let rem = n - cur
+        if loader.drop_last && rem < loader.batch_size {
+            cur = n
+            break
+        }
+        let take = std.num.min(loader.batch_size, rem)
+        spans.push(DxBatchSpan { start: cur, end: cur + take, batch_idx: bidx })
+        cur += take
+        bidx += 1
+    }
+    if spans.is_empty() {
+        loader.fetch_cursor = cur
+        return
+    }
+    let count = spans.len()
+    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
+    let prepared: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>> =
+        Vec.from_fn(count) { _ => .None }
+    let has_transforms = loader.pipeline.len() > 0
+    std.tasks.par_for_chunks_mut(mut prepared.view_of_mut(), 1) { i, mut slot =>
+        let sp = spans[i]
+        let indices = loader.order.view_of()[sp.start..sp.end]
+        let raw_x = loader_gather_batch(loader.dataset.features, indices)
+        let y: Option<Tensor> = if loader.dataset.targets is .Some(t) {
+            .Some(loader_gather_batch(t, indices))
+        } else {
+            .None
+        }
+        let res: Result<(Tensor, Option<Tensor>), Error> = if has_transforms {
+            let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
+            match try loader.pipeline.apply(raw_x, mut rng) {
+                .Ok(tx) => .Ok((move tx, move y))
+                .Err(e) => .Err(e)
+            }
+        } else {
+            .Ok((move raw_x, move y))
+        }
+        slot[0] = .Some(move res)
+    }
+    let sizes: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        sizes.push(spans[i].end - spans[i].start)
+    }
+    loader.fetch_cursor = cur
+    loader.batch_counter = bidx
+    loader.buffer = move prepared
+    loader.buf_sizes = move sizes
+}
+
+/// Yields the next prefetched and transformed mini-batch, refilling the parallel prefetch
+/// buffer when empty. Per-batch transform errors are deferred until that batch is consumed
+/// so earlier valid batches in the prefetch window are preserved.
+pub fn PrefetchDataLoader.next_batch(
+    mut loader: PrefetchDataLoader,
+) -> Option<(Tensor, Option<Tensor>)> needs { std.tasks.Tasks } fails { Error } {
+    if loader.buf_pos >= loader.buffer.len() {
+        dx_refill_prefetch(mut loader)
+    }
+    if loader.buf_pos >= loader.buffer.len() { return .None }
+    let idx = loader.buf_pos
+    match loader.buffer[idx] {
+        .Some(.Err(e)) => fail e
+        .None => fail .IncompatibleShapes
+        .Some(.Ok(_)) => {}
+    }
+    loader.buf_pos += 1
+    loader.consumed_cursor += loader.buf_sizes[idx]
+    match move loader.buffer[idx].take() {
+        .Some(.Ok(pair)) => .Some(move pair)
+        _ => fail .IncompatibleShapes
+    }
+}
+
+/// Resets the loader with `rng` and materializes all transformed batches for one epoch.
+pub fn PrefetchDataLoader.epoch_batches(
+    mut loader: PrefetchDataLoader,
+    mut rng: std.rand.Rng,
+) -> Vec<(Tensor, Option<Tensor>)> needs { std.tasks.Tasks } fails { Error } {
+    loader.reset(mut rng)
+    let out: Vec<(Tensor, Option<Tensor>)> = Vec.with_capacity(loader.num_batches())
+    loop {
+        match loader.next_batch()? {
+            .Some(batch) => out.push(move batch)
+            .None => break
+        }
+    }
+    out
+}

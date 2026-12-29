@@ -1,0 +1,455 @@
+/// Multi-device data-parallel GPU session (`DistributedMode`, `DistributedSession`).
+namespace heme.cuda
+
+/// Synchronization strategy for `DistributedSession`.
+@derive(Copy, Eq, Show)
+pub enum DistributedMode {
+    /// Reads per-replica gradients before optimizer update, AllReduces gradients across replicas,
+    /// and applies identical synchronized optimizer updates (exact parity for Adam, Lion, Muon, etc.).
+    GradAllReduce
+    /// Runs local `train_step` on every replica and averages parameters + optimizer state via AllReduce.
+    ModelAverage
+}
+
+/// Manages `N` independent device replicas executing the same graph across distinct device
+/// ordinals, supporting both synchronous `GradAllReduce` and `ModelAverage` modes, optional
+/// native NCCL device-to-device AllReduce with host tree fallback, and concurrent `Tasks` execution.
+pub linear struct DistributedSession {
+    priv mode: DistributedMode
+    priv handles: Vec<u64>
+    priv devices: Vec<i32>
+    priv plan: Plan
+    priv loss: Option<heme.Node>
+    priv state_nodes: Vec<heme.Node>
+    priv update_target_nodes: Vec<heme.Node>
+    priv lr_nodes: Vec<heme.Node>
+    priv mode_node: Option<heme.Node>
+    priv options: SessionOptions
+    priv ready: Vec<u64>
+    // GradAllReduce-mode fields (empty / 0 handle in ModelAverage mode).
+    priv param_nodes: Vec<heme.Node>
+    priv grad_nodes: Vec<heme.Node>
+    priv aux_updates: Vec<heme.Update>
+    priv rng_counters: Vec<heme.Node>
+    priv opt: SurrogateOpt
+}
+
+
+/// Opens `devices.len()` replicated sessions in `DistributedMode.ModelAverage` across distinct
+/// device ordinals using an already-configured training graph `g`.
+pub fn DistributedSession.open(
+    g: heme.Graph,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    let plan = build_plan(g)?
+    let handles = open_replicas(g, plan, path, devices, options)?
+    DistributedSession {
+        mode: .ModelAverage,
+        handles,
+        devices: devices.to_vec(),
+        plan,
+        loss: (try g.objective()).ok(),
+        state_nodes: g.state_nodes(),
+        update_target_nodes: [u.target for u in g.updates()],
+        lr_nodes: g.lr_nodes().to_vec(),
+        mode_node: g.mode_node(),
+        options,
+        ready: Vec.filled(devices.len(), 0u64),
+        param_nodes: [],
+        grad_nodes: [],
+        aux_updates: [],
+        rng_counters: [],
+        opt: empty_surrogate_opt(),
+    }
+}
+
+/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce`:
+/// appends reverse-mode gradients for `loss` on `g`, computes per-replica gradients before the
+/// optimizer step, AllReduces gradients across replicas (using NCCL when enabled or host tree
+/// reduction), and applies identical synchronized `optimizer` updates (exact for Adam/Lion/Muon).
+pub fn DistributedSession.open_grad_allreduce(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    validate_dist_train_config(config)?
+    let gradients = dist_backward(mut g, loss)?
+    let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
+        collect_grad_targets(mut g, gradients, true)?
+    let loss_sink = ensure_sink(mut g, loss)?
+    let plan = build_plan(g)?
+    let handles = open_replicas(g, plan, path, devices, options)?
+    errdefer close_handles(handles)
+    let opt = open_surrogate_optimizer(init_params, optimizer, config, path, devices[0], options)?
+    DistributedSession {
+        mode: .GradAllReduce,
+        handles,
+        devices: devices.to_vec(),
+        plan,
+        loss: .Some(loss_sink),
+        state_nodes: g.state_nodes(),
+        update_target_nodes: [],
+        lr_nodes: [],
+        mode_node: g.mode_node(),
+        options,
+        ready: Vec.filled(devices.len(), 0u64),
+        param_nodes,
+        grad_nodes,
+        aux_updates,
+        rng_counters,
+        opt,
+    }
+}
+
+pub fn DistributedSession.close(move s: DistributedSession) needs { Native } {
+    let DistributedSession { handles, opt, .. } = s
+    if opt.handle != 0 { Native.close(opt.handle) }
+    close_handles(handles)
+}
+
+pub fn DistributedSession.mode(s: DistributedSession) -> DistributedMode { s.mode }
+pub fn DistributedSession.world_size(s: DistributedSession) -> u64 { s.handles.len() }
+
+pub fn DistributedSession.devices(s: DistributedSession) -> [i32] from { s } {
+    s.devices.view_of()
+}
+
+pub fn DistributedSession.options(s: DistributedSession) -> SessionOptions { s.options }
+
+/// Uploads distinct per-device data shards to an input/data/parameter leaf on every replica.
+pub fn DistributedSession.assign_shards(
+    mut s: DistributedSession,
+    node: heme.Node,
+    shards: [heme.Tensor],
+) needs { Native } fails { Error, heme.Error } {
+    let target_slot = validate_assign_shards_slot(s.plan, s.handles.len(), node, shards)?
+    reset_ready(mut s.ready.view_of_mut())
+    write_shards(s.handles, target_slot, shards)?
+}
+
+/// Uploads distinct per-device integer index shards to an index leaf on every replica.
+pub fn DistributedSession.assign_index_shards(
+    mut s: DistributedSession,
+    node: heme.Node,
+    shards: [heme.IndexTensor],
+) needs { Native } fails { Error, heme.Error } {
+    if shards.len() != s.handles.len() { fail heme.Error.IncompatibleShapes }
+    let converted: Vec<heme.Tensor> = Vec.with_capacity(shards.len())
+    for shard in shards { converted.push(shard.to_tensor()?) }
+    s.assign_shards(node, converted)?
+}
+
+/// Broadcasts the same tensor value to an input/data/parameter leaf across all replicas.
+pub fn DistributedSession.assign_all(
+    mut s: DistributedSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let target_slot = assign_leaf_slot(s.plan, node, value.shape())?
+    reset_ready(mut s.ready.view_of_mut())
+    broadcast_to_handles(s.handles, target_slot, value.data())?
+    if s.mode is .GradAllReduce && s.opt.handle != 0 {
+        for pi in 0..s.param_nodes.len() {
+            if s.param_nodes[pi] == node {
+                check_status(Native.write(s.opt.handle, s.opt.param_slots[pi], value.data()))?
+                break
+            }
+        }
+    }
+}
+
+/// Runs forward evaluation up to `output` on every replica and collects each shard's result.
+pub fn DistributedSession.forward_shards(
+    mut s: DistributedSession,
+    output: heme.Node,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    let step = plan_lookup(s.plan, output)?
+    let prefix = step.prefix
+    let out_slot = step.slot
+    let shape = step.shape.clone()
+    let n = heme.elements(shape)?
+    let results: Vec<heme.Tensor> = Vec.with_capacity(s.handles.len())
+    for r in 0..s.handles.len() {
+        s.ready[r] = 0
+        check_status(Native.forward(s.handles[r], prefix))?
+        s.ready[r] = output.index() + 1
+        let values = read_slot_vec(s.handles[r], out_slot, n)?
+        results.push(heme.Tensor.from_vec(shape, move values)?)
+    }
+    results
+}
+
+/// Runs forward evaluation up to `output` across all replicas concurrently via `std.tasks.Tasks`.
+pub fn DistributedSession.forward_shards_parallel(
+    mut s: DistributedSession,
+    output: heme.Node,
+) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let step = plan_lookup(s.plan, output)?
+    let prefix = step.prefix
+    let out_slot = step.slot
+    let shape = step.shape.clone()
+    let n = heme.elements(shape)?
+    let world = s.handles.len()
+    reset_ready(mut s.ready.view_of_mut())
+    let raw = par_forward_read_replicas(s.handles, prefix, out_slot, n)
+    let results: Vec<heme.Tensor> = Vec.with_capacity(world)
+    for r in 0..world {
+        check_status(raw[r].rc)?
+        s.ready[r] = output.index() + 1
+        results.push(heme.Tensor.from_vec(shape, raw[r].values.clone())?)
+    }
+    results
+}
+
+priv fn finish_grad_allreduce_step(
+    s: DistributedSession,
+    mean_loss: f32,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let reduced = reduce_replica_grads_and_aux(
+        s.handles, s.plan, s.grad_nodes, s.aux_updates, s.rng_counters,
+    )?
+    for pi in 0..s.param_nodes.len() {
+        check_status(Native.write(s.opt.handle, s.opt.grad_slots[pi], reduced.grads[pi]))?
+    }
+    let dummy_loss: f32 = 0.0
+    check_status(Native.train(s.opt.handle, s.opt.obj_slot, mut dummy_loss))?
+    for pi in 0..s.param_nodes.len() {
+        let pstep = plan_lookup(s.plan, s.param_nodes[pi])?
+        let updated = read_slot_vec(s.opt.handle, s.opt.param_slots[pi], heme.elements(pstep.shape)?)?
+        broadcast_to_handles(s.handles, pstep.slot, updated)?
+    }
+    commit_replica_aux_and_rng(s.handles, reduced.aux_rng)?
+    mean_loss
+}
+
+priv fn snapshot_model_avg(
+    s: DistributedSession,
+) -> (Vec<u64>, Vec<Vec<Vec<f32>>>) needs { Native } fails { Error, heme.Error } {
+    let snap_slots: Vec<u64> = Vec.with_capacity(s.update_target_nodes.len())
+    let snap_elems: Vec<u64> = Vec.with_capacity(s.update_target_nodes.len())
+    for node in s.update_target_nodes {
+        let step = plan_lookup(s.plan, node)?
+        snap_slots.push(step.slot)
+        snap_elems.push(heme.elements(step.shape)?)
+    }
+    let snapshots: Vec<Vec<Vec<f32>>> = Vec.with_capacity(s.handles.len())
+    for h in s.handles {
+        snapshots.push(snapshot_slots(h, snap_slots, snap_elems)?)
+    }
+    (move snap_slots, move snapshots)
+}
+
+priv fn finish_model_average(
+    s: DistributedSession,
+    snap_slots: [u64],
+    snapshots: [Vec<Vec<f32>>],
+    succeeded: [bool],
+    first_err: i32,
+    loss_sum: f64,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let world = s.handles.len()
+    let mean_loss = (loss_sum / world.to_f64()).to_f32()
+    if first_err != STATUS_OK || !mean_loss.is_finite() {
+        for r in 0..world {
+            if succeeded[r] {
+                restore_slots(s.handles[r], snap_slots, snapshots[r])?
+            }
+        }
+        if first_err != STATUS_OK { check_status(first_err)? }
+        fail Error.NonFinite
+    }
+    for node in s.state_nodes {
+        let step = plan_lookup(s.plan, node)?
+        allreduce_slot_in_place(s.handles, step.slot, heme.elements(step.shape)?)?
+    }
+    mean_loss
+}
+
+/// Executes one training step across all replicas using the configured `DistributedMode`
+/// (`GradAllReduce` or `ModelAverage`) and returns the mean pre-update scalar loss.
+pub fn DistributedSession.train_step(
+    mut s: DistributedSession,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let .Some(objective) = s.loss else { fail heme.Error.NoOptimizer }
+    let obj_slot = slot(s.plan, objective)
+    let world = s.handles.len()
+    reset_ready(mut s.ready.view_of_mut())
+
+    match s.mode {
+        .ModelAverage => {
+            if world == 1 {
+                let local_loss: f32 = 0.0
+                check_status(Native.train(s.handles[0], obj_slot, mut local_loss))?
+                return local_loss
+            }
+            let (snap_slots, snapshots) = snapshot_model_avg(s)?
+            let succeeded = Vec.filled(world, false)
+            let loss_sum: f64 = 0.0
+            let first_err: i32 = STATUS_OK
+            for r in 0..world {
+                let local_loss: f32 = 0.0
+                let rc = Native.train(s.handles[r], obj_slot, mut local_loss)
+                if rc == STATUS_OK {
+                    succeeded[r] = true
+                    loss_sum += local_loss.to_f64()
+                } else {
+                    first_err = rc
+                    break
+                }
+            }
+            finish_model_average(s, snap_slots, snapshots, succeeded, first_err, loss_sum)?
+        }
+        .GradAllReduce => {
+            let mean_loss = seq_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
+            finish_grad_allreduce_step(s, mean_loss)?
+        }
+    }
+}
+
+/// Executes one distributed training step running all replicas concurrently on host threads
+/// via `std.tasks.Tasks`, then synchronizing via AllReduce.
+pub fn DistributedSession.train_step_parallel(
+    mut s: DistributedSession,
+) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let .Some(objective) = s.loss else { fail heme.Error.NoOptimizer }
+    let obj_slot = slot(s.plan, objective)
+    let world = s.handles.len()
+    reset_ready(mut s.ready.view_of_mut())
+
+    match s.mode {
+        .ModelAverage => {
+            if world == 1 {
+                let outcomes = par_train_replicas(s.handles, obj_slot)
+                check_status(outcomes[0].0)?
+                return outcomes[0].1
+            }
+            let (snap_slots, snapshots) = snapshot_model_avg(s)?
+            let outcomes = par_train_replicas(s.handles, obj_slot)
+            let succeeded = Vec.filled(world, false)
+            let loss_sum: f64 = 0.0
+            let first_err: i32 = STATUS_OK
+            for r in 0..world {
+                if outcomes[r].0 == STATUS_OK {
+                    succeeded[r] = true
+                    loss_sum += outcomes[r].1.to_f64()
+                } else if first_err == STATUS_OK {
+                    first_err = outcomes[r].0
+                }
+            }
+            finish_model_average(s, snap_slots, snapshots, succeeded, first_err, loss_sum)?
+        }
+        .GradAllReduce => {
+            let mean_loss = par_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
+            finish_grad_allreduce_step(s, mean_loss)?
+        }
+    }
+}
+
+/// Updates all registered optimizer learning-rate leaves in place across replicas.
+/// Non-negative finite values (including `0.0` during linear warmup) are accepted.
+pub fn DistributedSession.set_lr(
+    mut s: DistributedSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_lr(lr)?
+    let scalar: [f32; 1] = [lr]
+    match s.mode {
+        .ModelAverage => {
+            if s.lr_nodes.is_empty() { fail heme.Error.NoOptimizer }
+            for node in s.lr_nodes {
+                broadcast_to_handles(s.handles, slot(s.plan, node), scalar)?
+            }
+        }
+        .GradAllReduce => {
+            if s.opt.lr_slots.is_empty() { fail heme.Error.NoOptimizer }
+            for lr_slot in s.opt.lr_slots {
+                check_status(Native.write(s.opt.handle, lr_slot, scalar))?
+            }
+        }
+    }
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+/// Updates one parameter group's learning-rate leaf in place across replicas.
+/// Non-negative finite values (including `0.0` during linear warmup) are accepted.
+pub fn DistributedSession.set_group_lr(
+    mut s: DistributedSession,
+    group: u64,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_lr(lr)?
+    let scalar: [f32; 1] = [lr]
+    match s.mode {
+        .ModelAverage => {
+            if group >= s.lr_nodes.len() { fail heme.Error.OutOfBounds { axis: 0, index: group } }
+            broadcast_to_handles(s.handles, slot(s.plan, s.lr_nodes[group]), scalar)?
+        }
+        .GradAllReduce => {
+            if group >= s.opt.lr_slots.len() {
+                fail heme.Error.OutOfBounds { axis: 0, index: group }
+            }
+            check_status(Native.write(s.opt.handle, s.opt.lr_slots[group], scalar))?
+        }
+    }
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+/// Updates a runtime scalar `.Data` hyperparameter leaf in place across all replicas.
+pub fn DistributedSession.set_hyperparam(
+    mut s: DistributedSession,
+    node: heme.Node,
+    value: f32,
+) needs { Native } fails { Error, heme.Error } {
+    replicas_set_hyperparam(s.handles, s.plan, node, value)?
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+pub fn DistributedSession.train(mut s: DistributedSession) needs { Native } fails { Error } {
+    if replicas_set_mode(s.handles, s.plan, s.mode_node, 1.0)? {
+        reset_ready(mut s.ready.view_of_mut())
+    }
+}
+
+pub fn DistributedSession.eval(mut s: DistributedSession) needs { Native } fails { Error } {
+    if replicas_set_mode(s.handles, s.plan, s.mode_node, 0.0)? {
+        reset_ready(mut s.ready.view_of_mut())
+    }
+}
+
+pub fn DistributedSession.set_math_mode(
+    mut s: DistributedSession,
+    mode: MathMode,
+) needs { Native } fails { Error } {
+    let next = SessionOptions {
+        math_mode: mode,
+        enable_buffer_pool: s.options.enable_buffer_pool,
+    }
+    for h in s.handles { apply_options(h, next)? }
+    if s.opt.handle != 0 { apply_options(s.opt.handle, next)? }
+    s.options = next
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+pub fn DistributedSession.read_replica(
+    s: DistributedSession,
+    replica: u64,
+    node: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    replicas_read_node(s.handles, s.plan, s.ready, replica, node)?
+}
+
+/// Copies synchronized parameters and state from replica 0 into the host graph.
+pub fn DistributedSession.download(
+    s: DistributedSession,
+    mut g: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    replicas_download(s.handles, s.plan, s.ready, mut g)?
+}

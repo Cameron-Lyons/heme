@@ -1,0 +1,1383 @@
+/// ONNX neural-network operator importers (Conv, ConvTranspose, Pool, Norms, Resize, RNN/GRU/LSTM, Attention).
+namespace heme
+
+priv fn onnx_spatial_u64_list(
+    attrs: [OnnxAttr],
+    name: str,
+    rank: u64,
+    default_val: u64,
+    allow_zero: bool,
+) -> Vec<u64> fails { Error } {
+    if onnx_attr_ints(attrs, name)? is .Some(raw) {
+        if raw.len() != rank { fail .BadFormat }
+        let out: Vec<u64> = Vec.with_capacity(rank)
+        for v in raw {
+            if v < 0i64 || (!allow_zero && v == 0i64) { fail .InvalidHyperparameter }
+            out.push(v.to_u64())
+        }
+        return out
+    }
+    Vec.filled(rank, default_val)
+}
+
+priv fn onnx_split_auto_pad(total: u64, same_lower: bool) -> (u64, u64) {
+    let half = total / 2
+    if same_lower { (total - half, half) } else { (half, total - half) }
+}
+
+priv fn onnx_pad_if_asym(
+    mut g: Graph,
+    mut x: Node,
+    axis: u64,
+    before: u64,
+    after: u64,
+    fill: f32,
+) -> u64 fails { Error } {
+    if before == after { return before }
+    x = g.pad_axis(x, axis, before, after, .Constant(fill))?
+    0
+}
+
+// Computes per-axis `(pad_begin, pad_end_explicit, ceil_extra)` for ONNX Conv / MaxPool / AveragePool,
+// handling `auto_pad` (`NOTSET`, `VALID`, `SAME_UPPER`, `SAME_LOWER`) and `ceil_mode` with overflow guards.
+priv fn onnx_compute_spatial_pads(
+    in_dims: [u64],
+    k_dims: [u64],
+    strides: [u64],
+    dilations: [u64],
+    attrs: [OnnxAttr],
+    ceil_mode: bool,
+) -> Vec<(u64, u64, u64)> fails { Error } {
+    let sp = in_dims.len()
+    let auto_pad = onnx_attr_str(attrs, "auto_pad", "NOTSET")?
+    let pads: Vec<(u64, u64, u64)> = Vec.with_capacity(sp)
+
+    if auto_pad == "VALID" {
+        for _ in 0..sp { pads.push((0, 0, 0)) }
+    } else if auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER" {
+        let same_lower = auto_pad == "SAME_LOWER"
+        for i in 0..sp {
+            if in_dims[i] == 0 { fail .EmptyAxis(i) }
+            if k_dims[i] == 0 || strides[i] == 0 || dilations[i] == 0 { fail .InvalidHyperparameter }
+            let eff_k = onnx_checked_add_u64(onnx_checked_mul_u64(k_dims[i] - 1, dilations[i])?, 1)?
+            let out_i = (in_dims[i] - 1) / strides[i] + 1
+            let needed = onnx_checked_add_u64(onnx_checked_mul_u64(out_i - 1, strides[i])?, eff_k)?
+            let total = if needed > in_dims[i] { needed - in_dims[i] } else { 0 }
+            let (pb, pe) = onnx_split_auto_pad(total, same_lower)
+            pads.push((pb, pe, 0))
+        }
+    } else if auto_pad == "NOTSET" {
+        if onnx_attr_ints(attrs, "pads")? is .Some(raw) {
+            if raw.len() != sp * 2 { fail .BadFormat }
+            for i in 0..sp {
+                let b = raw[i]
+                let e = raw[sp + i]
+                if b < 0i64 || e < 0i64 { fail .InvalidHyperparameter }
+                pads.push((b.to_u64(), e.to_u64(), 0))
+            }
+        } else {
+            for _ in 0..sp { pads.push((0, 0, 0)) }
+        }
+    } else {
+        fail .UnsupportedOp
+    }
+
+    if ceil_mode {
+        for i in 0..sp {
+            if k_dims[i] == 0 || strides[i] == 0 || dilations[i] == 0 { fail .InvalidHyperparameter }
+            let eff_k = onnx_checked_add_u64(onnx_checked_mul_u64(k_dims[i] - 1, dilations[i])?, 1)?
+            let pb = pads[i].0
+            let pe = pads[i].1
+            let in_plus_pb = onnx_checked_add_u64(in_dims[i], pb)?
+            let total = onnx_checked_add_u64(in_plus_pb, pe)?
+            if total < eff_k { fail .IncompatibleShapes }
+            let numer = total - eff_k
+            let rem = numer % strides[i]
+            if rem != 0 {
+                let extra = strides[i] - rem
+                let out_floor = numer / strides[i] + 1
+                // ONNX ceil_mode only adds the last window if its start falls inside padded input.
+                let last_start = onnx_checked_mul_u64(out_floor, strides[i])?
+                if last_start < in_plus_pb {
+                    let _ = onnx_checked_add_u64(pe, extra)?
+                    pads[i] = (pb, pe, extra)
+                }
+            }
+        }
+    }
+    pads
+}
+
+priv fn onnx_import_conv(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+) -> Node fails { Error } {
+    if node.inputs.len() < 2 || node.inputs.len() > 3 { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let w = onnx_req_input(env, node.inputs, 1)?
+    let xs = g.shape(x)?.to_vec()
+    let ws = g.shape(w)?.to_vec()
+    let rank = xs.len()
+    if rank < 3 || rank > 5 || ws.len() != rank { fail .IncompatibleShapes }
+    let sp = rank - 2
+
+    let group_i64 = onnx_attr_i64(node.attrs, "group", 1i64)?
+    if group_i64 <= 0i64 { fail .InvalidHyperparameter }
+    let groups = group_i64.to_u64()
+
+    let k_dims: Vec<u64> = Vec.with_capacity(sp)
+    for i in 0..sp { k_dims.push(ws[2 + i]) }
+    if onnx_attr_ints(node.attrs, "kernel_shape")? is .Some(ks) {
+        if ks.len() != sp { fail .BadFormat }
+        for i in 0..sp {
+            if ks[i] <= 0i64 || ks[i].to_u64() != k_dims[i] { fail .IncompatibleShapes }
+        }
+    }
+    let strides = onnx_spatial_u64_list(node.attrs, "strides", sp, 1, false)?
+    let dilations = onnx_spatial_u64_list(node.attrs, "dilations", sp, 1, false)?
+    let in_sp: Vec<u64> = Vec.with_capacity(sp)
+    for i in 0..sp { in_sp.push(xs[2 + i]) }
+    let pads = onnx_compute_spatial_pads(in_sp, k_dims, strides, dilations, node.attrs, false)?
+
+    let has_bias = node.inputs.len() == 3 && !node.inputs[2].is_empty()
+    let bias_node: Option<Node> = if has_bias {
+        let b = onnx_req_input(env, node.inputs, 2)?
+        let bs = g.shape(b)?
+        if bs.len() != 1 || bs[0] != ws[0] { fail .IncompatibleShapes }
+        .Some(b)
+    } else {
+        .None
+    }
+
+    if sp == 1 {
+        let x_nlc = g.permute(x, [0, 2, 1])?
+        let w_kio = g.permute(w, [2, 1, 0])?
+        let pad_sym = onnx_pad_if_asym(mut g, mut x_nlc, 1, pads[0].0, pads[0].1, 0.0)?
+        let y_nlc = g.conv1d_with(x_nlc, w_kio, strides[0], pad_sym, dilations[0], groups)?
+        if bias_node is .Some(b) { y_nlc = g.add(y_nlc, b)? }
+        return g.permute(y_nlc, [0, 2, 1])?
+    }
+
+    if sp == 2 {
+        let x_nhwc = g.permute(x, [0, 2, 3, 1])?
+        let w_hwio = g.permute(w, [2, 3, 1, 0])?
+        let ph = onnx_pad_if_asym(mut g, mut x_nhwc, 1, pads[0].0, pads[0].1, 0.0)?
+        let pw = onnx_pad_if_asym(mut g, mut x_nhwc, 2, pads[1].0, pads[1].1, 0.0)?
+        let win = Window.asymmetric(
+            k_dims[0],
+            k_dims[1],
+            strides[0],
+            strides[1],
+            ph,
+            pw,
+            dilations[0],
+            dilations[1],
+        )?
+        let y_nhwc = g.conv2d_with(x_nhwc, w_hwio, win, groups)?
+        if bias_node is .Some(b) { y_nhwc = g.add(y_nhwc, b)? }
+        return g.permute(y_nhwc, [0, 3, 1, 2])?
+    }
+
+    // 3D Conv (NCDHW -> NDHWC -> NCDHW)
+    let x_ndhwc = g.permute(x, [0, 2, 3, 4, 1])?
+    let w_dhwio = g.permute(w, [2, 3, 4, 1, 0])?
+    let pd = onnx_pad_if_asym(mut g, mut x_ndhwc, 1, pads[0].0, pads[0].1, 0.0)?
+    let ph = onnx_pad_if_asym(mut g, mut x_ndhwc, 2, pads[1].0, pads[1].1, 0.0)?
+    let pw = onnx_pad_if_asym(mut g, mut x_ndhwc, 3, pads[2].0, pads[2].1, 0.0)?
+    let max32 = std.u32.MAX.to_u64()
+    if strides[0] > max32 || strides[1] > max32 || strides[2] > max32
+        || pd > max32 || ph > max32 || pw > max32
+        || dilations[0] > max32 || dilations[1] > max32 || dilations[2] > max32
+        || groups > max32
+    {
+        fail .InvalidHyperparameter
+    }
+    let opts = Conv3dOptions {
+        stride_d: strides[0].to_u32(),
+        stride_h: strides[1].to_u32(),
+        stride_w: strides[2].to_u32(),
+        padding_d: pd.to_u32(),
+        padding_h: ph.to_u32(),
+        padding_w: pw.to_u32(),
+        dilation_d: dilations[0].to_u32(),
+        dilation_h: dilations[1].to_u32(),
+        dilation_w: dilations[2].to_u32(),
+        groups: groups.to_u32(),
+        bias: false,
+    }
+    let y_ndhwc = g.conv3d_with(x_ndhwc, w_dhwio, opts)?
+    if bias_node is .Some(b) { y_ndhwc = g.add(y_ndhwc, b)? }
+    g.permute(y_ndhwc, [0, 4, 1, 2, 3])?
+}
+
+priv fn onnx_import_conv_transpose(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+) -> Node fails { Error } {
+    if node.inputs.len() < 2 || node.inputs.len() > 3 { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let w = onnx_req_input(env, node.inputs, 1)?
+    let xs = g.shape(x)?.to_vec()
+    let ws = g.shape(w)?.to_vec()
+    if xs.len() != 4 || ws.len() != 4 { fail .UnsupportedOp }
+
+    let group_i64 = onnx_attr_i64(node.attrs, "group", 1i64)?
+    if group_i64 <= 0i64 { fail .InvalidHyperparameter }
+    let groups = group_i64.to_u64()
+    let kh = ws[2]
+    let kw = ws[3]
+    if onnx_attr_ints(node.attrs, "kernel_shape")? is .Some(ks) {
+        if ks.len() != 2 || ks[0] <= 0i64 || ks[1] <= 0i64
+            || ks[0].to_u64() != kh || ks[1].to_u64() != kw
+        {
+            fail .IncompatibleShapes
+        }
+    }
+    let strides = onnx_spatial_u64_list(node.attrs, "strides", 2, 1, false)?
+    let dilations = onnx_spatial_u64_list(node.attrs, "dilations", 2, 1, false)?
+    let out_pads = onnx_spatial_u64_list(node.attrs, "output_padding", 2, 0, true)?
+    let auto_pad = onnx_attr_str(node.attrs, "auto_pad", "NOTSET")?
+
+    let pt: u64 = 0
+    let pb: u64 = 0
+    let pl: u64 = 0
+    let pr: u64 = 0
+    let eff_kh = onnx_checked_add_u64(onnx_checked_mul_u64(kh - 1, dilations[0])?, 1)?
+    let eff_kw = onnx_checked_add_u64(onnx_checked_mul_u64(kw - 1, dilations[1])?, 1)?
+
+    let osh_opt = onnx_attr_ints(node.attrs, "output_shape")?
+    if osh_opt.is_some() || auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER" {
+        let (th, tw, strict_bound): (u64, u64, bool) = if osh_opt is .Some(osh) {
+            let (h_i, w_i): (i64, i64) = if osh.len() == 2 {
+                (osh[0], osh[1])
+            } else if osh.len() == 4 {
+                (osh[2], osh[3])
+            } else {
+                fail .BadFormat
+            }
+            if h_i <= 0i64 || w_i <= 0i64 { fail .BadFormat }
+            (h_i.to_u64(), w_i.to_u64(), true)
+        } else {
+            (onnx_checked_mul_u64(xs[2], strides[0])?, onnx_checked_mul_u64(xs[3], strides[1])?, false)
+        }
+        let raw_h = onnx_checked_add_u64(
+            onnx_checked_add_u64(onnx_checked_mul_u64(strides[0], xs[2] - 1)?, out_pads[0])?,
+            eff_kh,
+        )?
+        let raw_w = onnx_checked_add_u64(
+            onnx_checked_add_u64(onnx_checked_mul_u64(strides[1], xs[3] - 1)?, out_pads[1])?,
+            eff_kw,
+        )?
+        if strict_bound && (raw_h < th || raw_w < tw) { fail .IncompatibleShapes }
+        let tot_h = if raw_h > th { raw_h - th } else { 0 }
+        let tot_w = if raw_w > tw { raw_w - tw } else { 0 }
+        let same_lo = auto_pad == "SAME_LOWER"
+        let (t_h, b_h) = onnx_split_auto_pad(tot_h, same_lo)
+        let (l_w, r_w) = onnx_split_auto_pad(tot_w, same_lo)
+        pt = t_h
+        pb = b_h
+        pl = l_w
+        pr = r_w
+    } else if auto_pad == "NOTSET" {
+        if onnx_attr_ints(node.attrs, "pads")? is .Some(raw) {
+            if raw.len() != 4 { fail .BadFormat }
+            for v in raw { if v < 0i64 { fail .InvalidHyperparameter } }
+            pt = raw[0].to_u64()
+            pl = raw[1].to_u64()
+            pb = raw[2].to_u64()
+            pr = raw[3].to_u64()
+        }
+    } else if auto_pad != "VALID" {
+        fail .UnsupportedOp
+    }
+
+    let x_nhwc = g.permute(x, [0, 2, 3, 1])?
+    let w_hwoi = g.permute(w, [2, 3, 1, 0])?
+    let sym_pads = pt == pb && pl == pr
+    let valid_native_op = out_pads[0] < strides[0] && out_pads[1] < strides[1]
+    let max32 = std.u32.MAX.to_u64()
+    if strides[0] > max32 || strides[1] > max32 || dilations[0] > max32 || dilations[1] > max32
+        || groups > max32 || pt > max32 || pb > max32 || pl > max32 || pr > max32
+        || out_pads[0] > max32 || out_pads[1] > max32
+    {
+        fail .InvalidHyperparameter
+    }
+
+    let y_nhwc = if sym_pads && valid_native_op {
+        let opts = ConvTranspose2dOptions {
+            stride_h: strides[0].to_u32(),
+            stride_w: strides[1].to_u32(),
+            padding_h: pt.to_u32(),
+            padding_w: pl.to_u32(),
+            output_padding_h: out_pads[0].to_u32(),
+            output_padding_w: out_pads[1].to_u32(),
+            dilation_h: dilations[0].to_u32(),
+            dilation_w: dilations[1].to_u32(),
+            groups: groups.to_u32(),
+            bias: false,
+        }
+        g.conv_transpose2d_with(x_nhwc, w_hwoi, opts)?
+    } else {
+        let opts = ConvTranspose2dOptions {
+            stride_h: strides[0].to_u32(),
+            stride_w: strides[1].to_u32(),
+            padding_h: 0u32,
+            padding_w: 0u32,
+            output_padding_h: 0u32,
+            output_padding_w: 0u32,
+            dilation_h: dilations[0].to_u32(),
+            dilation_w: dilations[1].to_u32(),
+            groups: groups.to_u32(),
+            bias: false,
+        }
+        let full = g.conv_transpose2d_with(x_nhwc, w_hwoi, opts)?
+        if out_pads[0] > 0 { full = g.pad_axis(full, 1, 0, out_pads[0], .Constant(0.0))? }
+        if out_pads[1] > 0 { full = g.pad_axis(full, 2, 0, out_pads[1], .Constant(0.0))? }
+        let fs = g.shape(full)?.to_vec()
+        let sum_ph = onnx_checked_add_u64(pt, pb)?
+        let sum_pw = onnx_checked_add_u64(pl, pr)?
+        if fs[1] <= sum_ph || fs[2] <= sum_pw { fail .IncompatibleShapes }
+        if pt > 0 || pb > 0 { full = g.narrow(full, 1, pt, fs[1] - sum_ph)? }
+        if pl > 0 || pr > 0 { full = g.narrow(full, 2, pl, fs[2] - sum_pw)? }
+        full
+    }
+
+    if node.inputs.len() == 3 && !node.inputs[2].is_empty() {
+        let b = onnx_req_input(env, node.inputs, 2)?
+        let out_ch = onnx_checked_mul_u64(ws[1], groups)?
+        let bs = g.shape(b)?
+        if bs.len() != 1 || bs[0] != out_ch { fail .IncompatibleShapes }
+        y_nhwc = g.add(y_nhwc, b)?
+    }
+    g.permute(y_nhwc, [0, 3, 1, 2])?
+}
+
+priv fn onnx_import_max_pool(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+) -> Node fails { Error } {
+    if node.inputs.len() != 1 { fail .BadFormat }
+    if node.outputs.len() >= 2 && !node.outputs[1].is_empty() { fail .UnsupportedOp }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() != 4 { fail .UnsupportedOp }
+
+    let .Some(ks_raw) = onnx_attr_ints(node.attrs, "kernel_shape")? else { fail .BadFormat }
+    if ks_raw.len() != 2 || ks_raw[0] <= 0i64 || ks_raw[1] <= 0i64 { fail .InvalidHyperparameter }
+    let k_dims: Vec<u64> = [ks_raw[0].to_u64(), ks_raw[1].to_u64()]
+    let strides = onnx_spatial_u64_list(node.attrs, "strides", 2, 1, false)?
+    let dilations = onnx_spatial_u64_list(node.attrs, "dilations", 2, 1, false)?
+    let ceil_mode = onnx_attr_i64(node.attrs, "ceil_mode", 0i64)? != 0i64
+    let pads = onnx_compute_spatial_pads([xs[2], xs[3]], k_dims, strides, dilations, node.attrs, ceil_mode)?
+    let pt = pads[0].0
+    let pb = onnx_checked_add_u64(pads[0].1, pads[0].2)?
+    let pl = pads[1].0
+    let pr = onnx_checked_add_u64(pads[1].1, pads[1].2)?
+
+    let x_nhwc = g.permute(x, [0, 2, 3, 1])?
+    let ph = onnx_pad_if_asym(mut g, mut x_nhwc, 1, pt, pb, std.f32.NEG_INFINITY)?
+    let pw = onnx_pad_if_asym(mut g, mut x_nhwc, 2, pl, pr, std.f32.NEG_INFINITY)?
+    let win = Window.asymmetric(
+        k_dims[0],
+        k_dims[1],
+        strides[0],
+        strides[1],
+        ph,
+        pw,
+        dilations[0],
+        dilations[1],
+    )?
+    let y_nhwc = g.max_pool2d(x_nhwc, win)?
+    g.permute(y_nhwc, [0, 3, 1, 2])?
+}
+
+priv fn onnx_import_avg_pool(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+) -> Node fails { Error } {
+    if node.inputs.len() != 1 { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() != 4 { fail .UnsupportedOp }
+
+    let .Some(ks_raw) = onnx_attr_ints(node.attrs, "kernel_shape")? else { fail .BadFormat }
+    if ks_raw.len() != 2 || ks_raw[0] <= 0i64 || ks_raw[1] <= 0i64 { fail .InvalidHyperparameter }
+    let kh = ks_raw[0].to_u64()
+    let kw = ks_raw[1].to_u64()
+    let strides = onnx_spatial_u64_list(node.attrs, "strides", 2, 1, false)?
+    let dilations = onnx_spatial_u64_list(node.attrs, "dilations", 2, 1, false)?
+    let ceil_mode = onnx_attr_i64(node.attrs, "ceil_mode", 0i64)? != 0i64
+    let count_include_pad = onnx_attr_i64(node.attrs, "count_include_pad", 0i64)? != 0i64
+    let pads = onnx_compute_spatial_pads([xs[2], xs[3]], [kh, kw], strides, dilations, node.attrs, ceil_mode)?
+    let pt = pads[0].0
+    let pb_exp = pads[0].1
+    let eh = pads[0].2
+    let pb_tot = onnx_checked_add_u64(pb_exp, eh)?
+    let pl = pads[1].0
+    let pr_exp = pads[1].1
+    let ew = pads[1].2
+    let pr_tot = onnx_checked_add_u64(pr_exp, ew)?
+    let has_explicit_pad = pt > 0 || pb_exp > 0 || pl > 0 || pr_exp > 0
+    let has_ceil_extra = eh > 0 || ew > 0
+
+    let x_nhwc = g.permute(x, [0, 2, 3, 1])?
+    let y_nhwc = if !has_ceil_extra && (count_include_pad || !has_explicit_pad) {
+        let ph = onnx_pad_if_asym(mut g, mut x_nhwc, 1, pt, pb_exp, 0.0)?
+        let pw = onnx_pad_if_asym(mut g, mut x_nhwc, 2, pl, pr_exp, 0.0)?
+        let win = Window.asymmetric(kh, kw, strides[0], strides[1], ph, pw, dilations[0], dilations[1])?
+        g.avg_pool2d(x_nhwc, win)?
+    } else {
+        // Divide each window by exact valid count:
+        // - count_include_pad == 0: positions inside [pt, pt + in_h) x [pl, pl + in_w)
+        // - count_include_pad == 1 with ceil_mode overhang: positions inside [0, pt + in_h + pb_exp) x [0, pl + in_w + pr_exp)
+        let padded = x_nhwc
+        if pt > 0 || pb_tot > 0 { padded = g.pad_axis(padded, 1, pt, pb_tot, .Constant(0.0))? }
+        if pl > 0 || pr_tot > 0 { padded = g.pad_axis(padded, 2, pl, pr_tot, .Constant(0.0))? }
+        let win = Window.asymmetric(kh, kw, strides[0], strides[1], 0, 0, dilations[0], dilations[1])?
+        let patches = g.unfold(padded, win)?
+        let ps = g.shape(patches)?.to_vec()
+        let n = ps[0]
+        let oh = ps[1]
+        let ow = ps[2]
+        let c = ps[5]
+        let flat = g.reshape(patches, [n, oh, ow, kh * kw, c])?
+        let sums = g.sum_axis(flat, 3)?
+        let sums4 = g.reshape(sums, [n, oh, ow, c])?
+
+        let in_h = xs[2]
+        let in_w = xs[3]
+        let lo_h: u64 = if count_include_pad { 0 } else { pt }
+        let hi_h: u64 = if count_include_pad {
+            onnx_checked_add_u64(onnx_checked_add_u64(pt, in_h)?, pb_exp)?
+        } else {
+            onnx_checked_add_u64(pt, in_h)?
+        }
+        let lo_w: u64 = if count_include_pad { 0 } else { pl }
+        let hi_w: u64 = if count_include_pad {
+            onnx_checked_add_u64(onnx_checked_add_u64(pl, in_w)?, pr_exp)?
+        } else {
+            onnx_checked_add_u64(pl, in_w)?
+        }
+        if onnx_checked_mul_u64(oh, ow)? > ONNX_MAX_STATIC_ELEMS { fail .ShapeOverflow }
+        let counts: Vec<f32> = Vec.with_capacity(oh * ow)
+        for r in 0..oh {
+            let valid_h: u64 = 0
+            for ky in 0..kh {
+                let iy = r * strides[0] + ky * dilations[0]
+                if iy >= lo_h && iy < hi_h { valid_h += 1 }
+            }
+            for col in 0..ow {
+                let valid_w: u64 = 0
+                for kx in 0..kw {
+                    let ix = col * strides[1] + kx * dilations[1]
+                    if ix >= lo_w && ix < hi_w { valid_w += 1 }
+                }
+                let denom = valid_h * valid_w
+                counts.push(if denom > 0 { denom.to_f32() } else { 1.0f32 })
+            }
+        }
+        let denom_node = g.constant(Tensor.from_vec([1, oh, ow, 1], move counts)?)
+        g.div(sums4, denom_node)?
+    }
+    g.permute(y_nhwc, [0, 3, 1, 2])?
+}
+
+priv fn onnx_import_batch_norm(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    mut env: Map<str, Node>,
+) fails { Error } {
+    if node.inputs.len() != 5 || node.outputs.is_empty() { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let scale = onnx_req_input(env, node.inputs, 1)?
+    let bias = onnx_req_input(env, node.inputs, 2)?
+    let mean = onnx_req_input(env, node.inputs, 3)?
+    let var_ = onnx_req_input(env, node.inputs, 4)?
+    let eps = onnx_attr_f32(node.attrs, "epsilon", 1.0e-5)?
+    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
+    let training_mode = onnx_attr_i64(node.attrs, "training_mode", 0i64)?
+    if training_mode != 0i64 && training_mode != 1i64 { fail .InvalidHyperparameter }
+
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() < 2 { fail .IncompatibleShapes }
+    let c = xs[1]
+    if !g.shape(scale)?.eq([c])
+        || !g.shape(bias)?.eq([c])
+        || !g.shape(mean)?.eq([c])
+        || !g.shape(var_)?.eq([c])
+    {
+        fail .IncompatibleShapes
+    }
+    let bshape = Vec.filled(xs.len(), 1u64)
+    bshape[1] = c
+    let s_r = g.reshape(scale, bshape)?
+    let b_r = g.reshape(bias, bshape)?
+
+    let (use_mean, use_var, mom): (Node, Node, f32) = if training_mode == 0i64 {
+        for k in 1..node.outputs.len() {
+            if !node.outputs[k].is_empty() { fail .BadFormat }
+        }
+        (mean, var_, 0.0)
+    } else {
+        for k in 3..node.outputs.len() {
+            if !node.outputs[k].is_empty() { fail .UnsupportedOp }
+        }
+        let m = onnx_attr_f32(node.attrs, "momentum", 0.9)?
+        if !m.is_finite() { fail .InvalidHyperparameter }
+        let n = xs[0]
+        let spatial = elements(xs[2..xs.len()])?
+        let ns = onnx_checked_mul_u64(n, spatial)?
+        let x_ncs = g.reshape(x, [n, c, spatial])?
+        let x_cns = g.reshape(g.permute(x_ncs, [1, 0, 2])?, [c, ns])?
+        let b_mean_2d = g.mean_axis(x_cns, 1)?
+        let centered = g.sub(x_cns, b_mean_2d)?
+        let b_var_2d = g.mean_axis(g.square(centered)?, 1)?
+        (g.reshape(b_mean_2d, [c])?, g.reshape(b_var_2d, [c])?, m)
+    }
+
+    let m_r = g.reshape(use_mean, bshape)?
+    let v_r = g.reshape(use_var, bshape)?
+    let inv_std = g.rsqrt(g.add(v_r, g.scalar(eps))?)?
+    let norm = g.mul(g.sub(x, m_r)?, inv_std)?
+    let y = g.add(g.mul(norm, s_r)?, b_r)?
+    if !node.outputs[0].is_empty() { env.insert(node.outputs[0].clone(), y) }
+    if training_mode == 1i64 {
+        if node.outputs.len() >= 2 && !node.outputs[1].is_empty() {
+            let run_mean = g.add(g.mul(mean, g.scalar(mom))?, g.mul(use_mean, g.scalar(1.0 - mom))?)?
+            env.insert(node.outputs[1].clone(), run_mean)
+        }
+        if node.outputs.len() >= 3 && !node.outputs[2].is_empty() {
+            let run_var = g.add(g.mul(var_, g.scalar(mom))?, g.mul(use_var, g.scalar(1.0 - mom))?)?
+            env.insert(node.outputs[2].clone(), run_var)
+        }
+    }
+}
+
+priv fn onnx_import_layer_norm(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    mut env: Map<str, Node>,
+) fails { Error } {
+    if node.inputs.len() < 2 || node.inputs.len() > 3 || node.outputs.is_empty() {
+        fail .BadFormat
+    }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let scale = onnx_req_input(env, node.inputs, 1)?
+    let xs = g.shape(x)?.to_vec()
+    let rank = xs.len()
+    let ax = onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", -1i64)?, rank)?
+    let eps = onnx_attr_f32(node.attrs, "epsilon", 1.0e-5)?
+    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
+
+    let outer = elements(xs[0..ax])?
+    let inner = elements(xs[ax..rank])?
+    let flat = g.reshape(x, [outer, inner])?
+    let mean_f = g.mean_axis(flat, 1)?
+    let centered = g.sub(flat, mean_f)?
+    let var_f = g.mean_axis(g.square(centered)?, 1)?
+    let inv_std_f = g.rsqrt(g.add(var_f, g.scalar(eps))?)?
+    let norm_f = g.mul(centered, inv_std_f)?
+    let norm = g.reshape(norm_f, xs)?
+    let y = g.mul(norm, scale)?
+    if node.inputs.len() == 3 && !node.inputs[2].is_empty() {
+        y = g.add(y, onnx_req_input(env, node.inputs, 2)?)?
+    }
+
+    if !node.outputs[0].is_empty() { env.insert(node.outputs[0].clone(), y) }
+    if node.outputs.len() >= 2 && (!node.outputs[1].is_empty()
+        || (node.outputs.len() >= 3 && !node.outputs[2].is_empty()))
+    {
+        let stat_shape: Vec<u64> = Vec.with_capacity(rank)
+        for d in 0..ax { stat_shape.push(xs[d]) }
+        for _ in ax..rank { stat_shape.push(1) }
+        if !node.outputs[1].is_empty() {
+            env.insert(node.outputs[1].clone(), g.reshape(mean_f, stat_shape)?)
+        }
+        if node.outputs.len() >= 3 && !node.outputs[2].is_empty() {
+            env.insert(node.outputs[2].clone(), g.reshape(inv_std_f, stat_shape)?)
+        }
+    }
+}
+
+priv fn onnx_import_instance_norm(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+) -> Node fails { Error } {
+    if node.inputs.len() != 3 { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let scale = onnx_req_input(env, node.inputs, 1)?
+    let bias = onnx_req_input(env, node.inputs, 2)?
+    let eps = onnx_attr_f32(node.attrs, "epsilon", 1.0e-5)?
+    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
+
+    let xs = g.shape(x)?.to_vec()
+    let rank = xs.len()
+    if rank < 3 { fail .IncompatibleShapes }
+    let n = xs[0]
+    let c = xs[1]
+    if !g.shape(scale)?.eq([c]) || !g.shape(bias)?.eq([c]) { fail .IncompatibleShapes }
+    let spatial = elements(xs[2..rank])?
+
+    let flat = g.reshape(x, [n, c, spatial])?
+    let mean = g.mean_axis(flat, 2)?
+    let centered = g.sub(flat, mean)?
+    let var_ = g.mean_axis(g.square(centered)?, 2)?
+    let inv_std = g.rsqrt(g.add(var_, g.scalar(eps))?)?
+    let norm = g.reshape(g.mul(centered, inv_std)?, xs)?
+
+    let bshape = Vec.filled(rank, 1u64)
+    bshape[1] = c
+    let s_r = g.reshape(scale, bshape)?
+    let b_r = g.reshape(bias, bshape)?
+    g.add(g.mul(norm, s_r)?, b_r)?
+}
+
+priv fn onnx_resize_coord(
+    j: u64,
+    in_len: u64,
+    out_len: u64,
+    scale: f64,
+    coord_mode: str,
+) -> f64 fails { Error } {
+    let jf = j.to_f64()
+    if coord_mode == "half_pixel" {
+        (jf + 0.5) / scale - 0.5
+    } else if coord_mode == "pytorch_half_pixel" {
+        if out_len > 1 { (jf + 0.5) / scale - 0.5 } else { 0.0 }
+    } else if coord_mode == "asymmetric" {
+        jf / scale
+    } else if coord_mode == "align_corners" {
+        if out_len <= 1 {
+            0.0
+        } else {
+            jf * (in_len - 1).to_f64() / (out_len - 1).to_f64()
+        }
+    } else {
+        fail .UnsupportedOp
+    }
+}
+
+priv fn onnx_import_resize(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    env: Map<str, Node>,
+    const_i64: Map<str, Vec<i64>>,
+    const_f32: Map<str, Tensor>,
+) -> Node fails { Error } {
+    if node.inputs.is_empty() { fail .BadFormat }
+    let x = onnx_req_input(env, node.inputs, 0)?
+    let xs = g.shape(x)?.to_vec()
+    let rank = xs.len()
+
+    let mode = onnx_attr_str(node.attrs, "mode", "nearest")?
+    if mode != "nearest" && mode != "linear" { fail .UnsupportedOp }
+    let coord_mode = onnx_attr_str(node.attrs, "coordinate_transformation_mode", "half_pixel")?
+    if coord_mode != "half_pixel"
+        && coord_mode != "pytorch_half_pixel"
+        && coord_mode != "asymmetric"
+        && coord_mode != "align_corners"
+    {
+        fail .UnsupportedOp
+    }
+    let nearest_mode = onnx_attr_str(node.attrs, "nearest_mode", "round_prefer_floor")?
+    if mode == "nearest"
+        && nearest_mode != "floor"
+        && nearest_mode != "ceil"
+        && nearest_mode != "round_prefer_floor"
+        && nearest_mode != "round_prefer_ceil"
+    {
+        fail .UnsupportedOp
+    }
+    let antialias = onnx_attr_i64(node.attrs, "antialias", 0i64)?
+    if antialias != 0i64 { fail .UnsupportedOp }
+    let keep_aspect = onnx_attr_str(node.attrs, "keep_aspect_ratio_policy", "stretch")?
+    if keep_aspect != "stretch" { fail .UnsupportedOp }
+    let exclude_outside = onnx_attr_i64(node.attrs, "exclude_outside", 0i64)?
+    if exclude_outside != 0i64 { fail .UnsupportedOp }
+
+    let target_axes: Vec<u64> = if onnx_attr_ints(node.attrs, "axes")? is .Some(raw_ax) {
+        let out_ax: Vec<u64> = Vec.with_capacity(raw_ax.len())
+        for a in raw_ax {
+            let na = onnx_norm_axis(a, rank)?
+            if out_ax.contains(na) { fail .BadFormat }
+            out_ax.push(na)
+        }
+        out_ax
+    } else {
+        Vec.from_fn(rank) { i => i }
+    }
+
+    let out_dims = xs.clone()
+    let explicit_scales = Vec.filled(rank, 0.0f64)
+    let has_sizes = node.inputs.len() >= 4
+        && !node.inputs[3].is_empty()
+        && !(const_i64.get_view(node.inputs[3]) is .Some(sz_v) && sz_v.is_empty())
+    let has_scales = node.inputs.len() >= 3
+        && !node.inputs[2].is_empty()
+        && const_f32.contains(node.inputs[2])
+
+    if has_sizes {
+        let sz = onnx_lookup_i64(const_i64, node.inputs[3])?
+        if sz.len() != target_axes.len() { fail .BadFormat }
+        for k in 0..sz.len() {
+            if sz[k] <= 0i64 { fail .InvalidHyperparameter }
+            let ax = target_axes[k]
+            let od = sz[k].to_u64()
+            if od > ONNX_MAX_STATIC_ELEMS { fail .ShapeOverflow }
+            out_dims[ax] = od
+            explicit_scales[ax] = od.to_f64() / xs[ax].to_f64()
+        }
+    } else if has_scales {
+        let .Some(sc_t) = const_f32.get_view(node.inputs[2]) else { fail .BadFormat }
+        if sc_t.numel() != target_axes.len() { fail .BadFormat }
+        for k in 0..target_axes.len() {
+            let s = sc_t.data()[k].to_f64()
+            if !s.is_finite() || s <= 0.0 { fail .InvalidHyperparameter }
+            let ax = target_axes[k]
+            let od = (xs[ax].to_f64() * s).floor()
+            if !od.is_finite() || od > ONNX_MAX_STATIC_ELEMS.to_f64() { fail .ShapeOverflow }
+            if od < 1.0 { fail .EmptyAxis(ax) }
+            out_dims[ax] = od.to_u64()
+            explicit_scales[ax] = s
+        }
+    } else {
+        fail .BadFormat
+    }
+
+    let total_out = elements(out_dims)?
+    if total_out > ONNX_MAX_STATIC_ELEMS { fail .ShapeOverflow }
+
+    let cur = x
+    for ax in 0..rank {
+        let in_len = xs[ax]
+        let out_len = out_dims[ax]
+        let scale = if explicit_scales[ax] > 0.0 {
+            explicit_scales[ax]
+        } else {
+            out_len.to_f64() / in_len.to_f64()
+        }
+        if in_len == out_len && (scale == 1.0 || coord_mode == "align_corners") { continue }
+        let max_coord = (in_len - 1).to_f64()
+        if mode == "nearest" {
+            let idxs: Vec<i64> = Vec.with_capacity(out_len)
+            for j in 0..out_len {
+                let raw = onnx_resize_coord(j, in_len, out_len, scale, coord_mode)?
+                let mapped = if nearest_mode == "floor" {
+                    raw.floor()
+                } else if nearest_mode == "ceil" {
+                    raw.ceil()
+                } else if nearest_mode == "round_prefer_floor" {
+                    (raw - 0.5).ceil()
+                } else if nearest_mode == "round_prefer_ceil" {
+                    (raw + 0.5).floor()
+                } else {
+                    fail .UnsupportedOp
+                }
+                let clamped = std.f64.max(0.0, std.f64.min(mapped, max_coord))
+                idxs.push(clamped.to_i64())
+            }
+            let idx_node = g.index_constant(IndexTensor.from_vec([out_len], move idxs)?)?
+            cur = g.index_select(cur, idx_node, ax)?
+        } else {
+            let i0s: Vec<i64> = Vec.with_capacity(out_len)
+            let i1s: Vec<i64> = Vec.with_capacity(out_len)
+            let w0s: Vec<f32> = Vec.with_capacity(out_len)
+            let w1s: Vec<f32> = Vec.with_capacity(out_len)
+            for j in 0..out_len {
+                if in_len == 1 {
+                    i0s.push(0i64)
+                    i1s.push(0i64)
+                    w0s.push(1.0)
+                    w1s.push(0.0)
+                } else {
+                    let raw = onnx_resize_coord(j, in_len, out_len, scale, coord_mode)?
+                    let clamped = std.f64.max(0.0, std.f64.min(raw, max_coord))
+                    let lo = clamped.floor().to_u64()
+                    let hi = std.num.min(lo + 1, in_len - 1)
+                    let alpha = (clamped - lo.to_f64()).to_f32()
+                    i0s.push(lo.to_i64())
+                    i1s.push(hi.to_i64())
+                    w0s.push(1.0 - alpha)
+                    w1s.push(alpha)
+                }
+            }
+            let wshape = Vec.filled(rank, 1u64)
+            wshape[ax] = out_len
+            let i0_n = g.index_constant(IndexTensor.from_vec([out_len], move i0s)?)?
+            let i1_n = g.index_constant(IndexTensor.from_vec([out_len], move i1s)?)?
+            let w0_n = g.constant(Tensor.from_vec(wshape, move w0s)?)
+            let w1_n = g.constant(Tensor.from_vec(wshape, move w1s)?)
+            let v0 = g.index_select(cur, i0_n, ax)?
+            let v1 = g.index_select(cur, i1_n, ax)?
+            cur = g.add(g.mul(v0, w0_n)?, g.mul(v1, w1_n)?)?
+        }
+    }
+    cur
+}
+
+priv fn onnx_apply_act(mut g: Graph, x: Node, name: str) -> Node fails { Error } {
+    if name == "Tanh" {
+        g.tanh(x)?
+    } else if name == "Relu" {
+        g.relu(x)?
+    } else if name == "Sigmoid" {
+        g.sigmoid(x)?
+    } else {
+        fail .UnsupportedOp
+    }
+}
+
+priv fn onnx_maybe_clip(mut g: Graph, x: Node, clip: Option<f32>) -> Node fails { Error } {
+    if clip is .Some(c) {
+        if !c.is_finite() || c < 0.0 { fail .InvalidHyperparameter }
+        return g.clamp(x, -c, c)?
+    }
+    x
+}
+
+priv fn onnx_slice_dir_2d(mut g: Graph, t: Node, d: u64) -> Node fails { Error } {
+    let s = g.shape(t)?.to_vec()
+    let sl = g.narrow(t, 0, d, 1)?
+    g.reshape(sl, s[1..s.len()])?
+}
+
+priv fn onnx_recurrent_init_state(
+    mut g: Graph,
+    opt: Option<Node>,
+    layout: i64,
+    num_dirs: u64,
+    batch: u64,
+    hidden_size: u64,
+) -> Option<Node> fails { Error } {
+    let .Some(s) = opt else { return .None }
+    let sh = g.shape(s)?
+    if sh.len() != 3 { fail .IncompatibleShapes }
+    if layout == 0i64 {
+        if !sh.eq([num_dirs, batch, hidden_size]) { fail .IncompatibleShapes }
+        .Some(s)
+    } else {
+        if !sh.eq([batch, num_dirs, hidden_size]) { fail .IncompatibleShapes }
+        .Some(g.permute(s, [1, 0, 2])?)
+    }
+}
+
+priv fn onnx_import_recurrent(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    mut env: Map<str, Node>,
+    kind: str,
+) fails { Error } {
+    if node.inputs.len() < 3 || node.outputs.is_empty() { fail .BadFormat }
+    if node.inputs.len() >= 5 && !node.inputs[4].is_empty() { fail .UnsupportedOp }
+    let x_raw = onnx_req_input(env, node.inputs, 0)?
+    let w = onnx_req_input(env, node.inputs, 1)?
+    let r = onnx_req_input(env, node.inputs, 2)?
+    let bias_opt = onnx_opt_input(env, node.inputs, 3)?
+    let init_h_opt = onnx_opt_input(env, node.inputs, 5)?
+    let init_c_opt: Option<Node> = if kind == "LSTM" { onnx_opt_input(env, node.inputs, 6)? } else { .None }
+    let peep_opt: Option<Node> = if kind == "LSTM" { onnx_opt_input(env, node.inputs, 7)? } else { .None }
+
+    let direction = onnx_attr_str(node.attrs, "direction", "forward")?
+    let num_dirs: u64 = if direction == "forward" || direction == "reverse" {
+        1
+    } else if direction == "bidirectional" {
+        2
+    } else {
+        fail .UnsupportedOp
+    }
+    let layout = onnx_attr_i64(node.attrs, "layout", 0i64)?
+    if layout != 0i64 && layout != 1i64 { fail .UnsupportedOp }
+    let clip = onnx_attr_f32_opt(node.attrs, "clip")?
+
+    let x_s = g.shape(x_raw)?.to_vec()
+    if x_s.len() != 3 { fail .IncompatibleShapes }
+    let (seq_len, batch, input_size): (u64, u64, u64) = if layout == 0i64 {
+        (x_s[0], x_s[1], x_s[2])
+    } else {
+        (x_s[1], x_s[0], x_s[2])
+    }
+    let x_sbf = if layout == 0i64 { x_raw } else { g.permute(x_raw, [1, 0, 2])? }
+
+    let ws = g.shape(w)?.to_vec()
+    let rs = g.shape(r)?.to_vec()
+    if ws.len() != 3 || rs.len() != 3 || ws[0] != num_dirs || rs[0] != num_dirs {
+        fail .IncompatibleShapes
+    }
+    let gate_mult: u64 = if kind == "RNN" { 1 } else if kind == "GRU" { 3 } else { 4 }
+    let hidden_size = rs[2]
+    if onnx_attr_i64_opt(node.attrs, "hidden_size")? is .Some(hs) {
+        if hs <= 0i64 || hs.to_u64() != hidden_size { fail .IncompatibleShapes }
+    }
+    if ws[1] != gate_mult * hidden_size || ws[2] != input_size || rs[1] != gate_mult * hidden_size {
+        fail .IncompatibleShapes
+    }
+    if bias_opt is .Some(b) {
+        let expected_b = onnx_checked_mul_u64(2, onnx_checked_mul_u64(gate_mult, hidden_size)?)?
+        if !g.shape(b)?.eq([num_dirs, expected_b]) { fail .IncompatibleShapes }
+    }
+    if peep_opt is .Some(p) {
+        let expected_p = onnx_checked_mul_u64(3, hidden_size)?
+        if !g.shape(p)?.eq([num_dirs, expected_p]) { fail .IncompatibleShapes }
+    }
+
+    let init_h_dbh = onnx_recurrent_init_state(mut g, init_h_opt, layout, num_dirs, batch, hidden_size)?
+    let init_c_dbh = onnx_recurrent_init_state(mut g, init_c_opt, layout, num_dirs, batch, hidden_size)?
+
+    // Extract per-timestep [batch, input_size] slices.
+    if seq_len > ONNX_MAX_STATIC_ELEMS { fail .ShapeOverflow }
+    if (init_h_dbh.is_none() || (kind == "LSTM" && init_c_dbh.is_none()))
+        && onnx_checked_mul_u64(batch, hidden_size)? > ONNX_MAX_STATIC_ELEMS
+    {
+        fail .ShapeOverflow
+    }
+    let x_steps: Vec<Node> = Vec.with_capacity(seq_len)
+    for t in 0..seq_len {
+        let sl = g.narrow(x_sbf, 0, t, 1)?
+        x_steps.push(g.reshape(sl, [batch, input_size])?)
+    }
+
+    let acts_opt = onnx_attr_strings(node.attrs, "activations")?
+    let lbr = onnx_attr_i64(node.attrs, "linear_before_reset", 0i64)? != 0i64
+    let input_forget = onnx_attr_i64(node.attrs, "input_forget", 0i64)? != 0i64
+
+    let dir_ys: Vec<Node> = Vec.with_capacity(num_dirs)
+    let dir_yhs: Vec<Node> = Vec.with_capacity(num_dirs)
+    let dir_ycs: Vec<Node> = Vec.with_capacity(num_dirs)
+
+    for d in 0..num_dirs {
+        let is_rev = direction == "reverse" || (direction == "bidirectional" && d == 1)
+        let wd_t = g.transpose(onnx_slice_dir_2d(mut g, w, d)?)?
+        let rd_t = g.transpose(onnx_slice_dir_2d(mut g, r, d)?)?
+        let h = if init_h_dbh is .Some(ih) {
+            onnx_slice_dir_2d(mut g, ih, d)?
+        } else {
+            g.constant(Tensor.zeros([batch, hidden_size])?)
+        }
+        let c = if kind == "LSTM" {
+            if init_c_dbh is .Some(ic) {
+                onnx_slice_dir_2d(mut g, ic, d)?
+            } else {
+                g.constant(Tensor.zeros([batch, hidden_size])?)
+            }
+        } else {
+            h
+        }
+
+        let bd_opt: Option<Node> = if bias_opt is .Some(b) {
+            .Some(onnx_slice_dir_2d(mut g, b, d)?)
+        } else {
+            .None
+        }
+
+        let step_hs: Vec<Node> = Vec.with_capacity(seq_len)
+        if kind == "RNN" {
+            let act_name: str = if acts_opt is .Some(acts) && d < acts.len() {
+                acts[d].clone()
+            } else {
+                "Tanh"
+            }
+            let b_sum: Option<Node> = if bd_opt is .Some(bd) {
+                let parts = g.chunk(bd, 0, 2)?
+                .Some(g.add(parts[0], parts[1])?)
+            } else {
+                .None
+            }
+            for step in 0..seq_len {
+                let t = if is_rev { seq_len - 1 - step } else { step }
+                let pre = g.add(g.matmul(x_steps[t], wd_t)?, g.matmul(h, rd_t)?)?
+                if b_sum is .Some(bs) { pre = g.add(pre, bs)? }
+                pre = onnx_maybe_clip(mut g, pre, clip)?
+                h = onnx_apply_act(mut g, pre, act_name)?
+                step_hs.push(h)
+            }
+        } else if kind == "GRU" {
+            // ONNX GRU gate order: z (update), r (reset), h (candidate).
+            let act_f: str = if acts_opt is .Some(acts) && d * 2 < acts.len() {
+                acts[d * 2].clone()
+            } else {
+                "Sigmoid"
+            }
+            let act_g: str = if acts_opt is .Some(acts) && d * 2 + 1 < acts.len() {
+                acts[d * 2 + 1].clone()
+            } else {
+                "Tanh"
+            }
+            let w_chunks = g.chunk(wd_t, 1, 3)?
+            let r_chunks = g.chunk(rd_t, 1, 3)?
+            let b_chunks: Option<Vec<Node>> = if bd_opt is .Some(bd) {
+                .Some(g.chunk(bd, 0, 6)?)
+            } else {
+                .None
+            }
+            for step in 0..seq_len {
+                let t = if is_rev { seq_len - 1 - step } else { step }
+                let xt = x_steps[t]
+                let z_pre = g.add(g.matmul(xt, w_chunks[0])?, g.matmul(h, r_chunks[0])?)?
+                let r_pre = g.add(g.matmul(xt, w_chunks[1])?, g.matmul(h, r_chunks[1])?)?
+                if b_chunks is .Some(bc) {
+                    z_pre = g.add(z_pre, g.add(bc[0], bc[3])?)?
+                    r_pre = g.add(r_pre, g.add(bc[1], bc[4])?)?
+                }
+                let z_g = onnx_apply_act(mut g, onnx_maybe_clip(mut g, z_pre, clip)?, act_f)?
+                let r_g = onnx_apply_act(mut g, onnx_maybe_clip(mut g, r_pre, clip)?, act_f)?
+
+                let h_pre = if lbr {
+                    let hr = g.matmul(h, r_chunks[2])?
+                    if b_chunks is .Some(bc) { hr = g.add(hr, bc[5])? }
+                    let xw = g.matmul(xt, w_chunks[2])?
+                    if b_chunks is .Some(bc) { xw = g.add(xw, bc[2])? }
+                    g.add(xw, g.mul(r_g, hr)?)?
+                } else {
+                    let xw = g.matmul(xt, w_chunks[2])?
+                    let hr = g.matmul(g.mul(r_g, h)?, r_chunks[2])?
+                    let s = g.add(xw, hr)?
+                    if b_chunks is .Some(bc) { s = g.add(s, g.add(bc[2], bc[5])?)? }
+                    s
+                }
+                let h_cand = onnx_apply_act(mut g, onnx_maybe_clip(mut g, h_pre, clip)?, act_g)?
+                let one_minus_z = g.sub(g.scalar(1.0), z_g)?
+                h = g.add(g.mul(one_minus_z, h_cand)?, g.mul(z_g, h)?)?
+                step_hs.push(h)
+            }
+        } else {
+            // ONNX LSTM gate order: i (input), o (output), f (forget), c (cell).
+            let act_f: str = if acts_opt is .Some(acts) && d * 3 < acts.len() {
+                acts[d * 3].clone()
+            } else {
+                "Sigmoid"
+            }
+            let act_g: str = if acts_opt is .Some(acts) && d * 3 + 1 < acts.len() {
+                acts[d * 3 + 1].clone()
+            } else {
+                "Tanh"
+            }
+            let act_h: str = if acts_opt is .Some(acts) && d * 3 + 2 < acts.len() {
+                acts[d * 3 + 2].clone()
+            } else {
+                "Tanh"
+            }
+            let b_sum: Option<Node> = if bd_opt is .Some(bd) {
+                let halves = g.chunk(bd, 0, 2)?
+                .Some(g.add(halves[0], halves[1])?)
+            } else {
+                .None
+            }
+            let p_chunks: Option<Vec<Node>> = if peep_opt is .Some(p) {
+                let pd = onnx_slice_dir_2d(mut g, p, d)?
+                .Some(g.chunk(pd, 0, 3)?)
+            } else {
+                .None
+            }
+            for step in 0..seq_len {
+                let t = if is_rev { seq_len - 1 - step } else { step }
+                let gates = g.add(g.matmul(x_steps[t], wd_t)?, g.matmul(h, rd_t)?)?
+                if b_sum is .Some(bs) { gates = g.add(gates, bs)? }
+                let gparts = g.chunk(gates, 1, 4)?
+                let gi = gparts[0]
+                let go = gparts[1]
+                let gf = gparts[2]
+                let gc = gparts[3]
+                if p_chunks is .Some(pc) {
+                    gi = g.add(gi, g.mul(pc[0], c)?)?
+                    gf = g.add(gf, g.mul(pc[2], c)?)?
+                }
+                let i_gate = onnx_apply_act(mut g, onnx_maybe_clip(mut g, gi, clip)?, act_f)?
+                let f_gate = if input_forget {
+                    g.sub(g.scalar(1.0), i_gate)?
+                } else {
+                    onnx_apply_act(mut g, onnx_maybe_clip(mut g, gf, clip)?, act_f)?
+                }
+                let c_gate = onnx_apply_act(mut g, onnx_maybe_clip(mut g, gc, clip)?, act_g)?
+                c = g.add(g.mul(f_gate, c)?, g.mul(i_gate, c_gate)?)?
+                if p_chunks is .Some(pc) {
+                    go = g.add(go, g.mul(pc[1], c)?)?
+                }
+                let o_gate = onnx_apply_act(mut g, onnx_maybe_clip(mut g, go, clip)?, act_f)?
+                h = g.mul(o_gate, onnx_apply_act(mut g, c, act_h)?)?
+                step_hs.push(h)
+            }
+            dir_ycs.push(c)
+        }
+
+        let ordered_hs: Vec<Node> = if is_rev {
+            Vec.from_fn(seq_len) { k => step_hs[seq_len - 1 - k] }
+        } else {
+            move step_hs
+        }
+        dir_ys.push(g.stack(ordered_hs, 0)?)
+        dir_yhs.push(h)
+    }
+
+    // Y_sdbh: [seq_len, num_dirs, batch, hidden_size]
+    let y_out = g.stack(dir_ys, 1)?
+    let yh_out = g.stack(dir_yhs, 0)?
+    if layout == 1i64 {
+        y_out = g.permute(y_out, [2, 0, 1, 3])?
+        yh_out = g.permute(yh_out, [1, 0, 2])?
+    }
+    if !node.outputs[0].is_empty() { env.insert(node.outputs[0].clone(), y_out) }
+    if node.outputs.len() >= 2 && !node.outputs[1].is_empty() {
+        env.insert(node.outputs[1].clone(), yh_out)
+    }
+    if kind == "LSTM" && node.outputs.len() >= 3 && !node.outputs[2].is_empty() {
+        let yc_out = g.stack(dir_ycs, 0)?
+        if layout == 1i64 { yc_out = g.permute(yc_out, [1, 0, 2])? }
+        env.insert(node.outputs[2].clone(), yc_out)
+    }
+}
+
+priv fn onnx_attn_split_heads(mut g: Graph, x: Node, num_heads: u64) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 3 || sh[2] % num_heads != 0 { fail .IncompatibleShapes }
+    g.permute(g.reshape(x, [sh[0], sh[1], num_heads, sh[2] / num_heads])?, [0, 2, 1, 3])?
+}
+
+priv fn onnx_import_attention(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    mut env: Map<str, Node>,
+    bool_vals: Set<str>,
+) fails { Error } {
+    if node.inputs.is_empty() || node.outputs.is_empty() { fail .BadFormat }
+    let op = node.op_type
+
+    let q_in = onnx_req_input(env, node.inputs, 0)?
+    let qs0 = g.shape(q_in)?.to_vec()
+    let is_causal = onnx_attr_i64(node.attrs, "is_causal", 0i64)? != 0i64
+    let custom_scale = onnx_attr_f32_opt(node.attrs, "scale")?
+    if custom_scale is .Some(sc) {
+        if !sc.is_finite() { fail .InvalidHyperparameter }
+    }
+    if onnx_attr_f32_opt(node.attrs, "softcap")? is .Some(cap) {
+        if cap != 0.0 { fail .UnsupportedOp }
+    }
+
+    // Handle fused com.microsoft::Attention(X: [B,S,D], W: [D,3*D], B?: [3*D], mask_index?, past?, attention_bias?, ...)
+    let is_fused_qkv = op == "Attention"
+        && (node.domain == "com.microsoft"
+            || (node.inputs.len() >= 2
+                && qs0.len() == 3
+                && g.shape(onnx_req_input(env, node.inputs, 1)?)?.len() == 2))
+
+    let (q4, k4, v4, return_3d, attn_mask_opt, mask_is_bool): (
+        Node,
+        Node,
+        Node,
+        bool,
+        Option<Node>,
+        bool,
+    ) = if is_fused_qkv {
+        if node.inputs.len() < 2 { fail .BadFormat }
+        if onnx_attr_ints(node.attrs, "qkv_hidden_sizes")?.is_some() { fail .UnsupportedOp }
+        if onnx_attr_i64(node.attrs, "do_rotary", 0i64)? != 0i64 { fail .UnsupportedOp }
+        if onnx_attr_i64(node.attrs, "past_present_share_buffer", 0i64)? != 0i64 {
+            fail .UnsupportedOp
+        }
+        if onnx_attr_i64(node.attrs, "rotary_embedding_dim", 0i64)? != 0i64 { fail .UnsupportedOp }
+        if onnx_find_attr(node.attrs, "mask_filter_value").is_some() { fail .UnsupportedOp }
+        if onnx_attr_i64(node.attrs, "unidirectional", 0i64)? != 0i64 { is_causal = true }
+
+        // Reject unsupported inputs: inputs[3]=mask_index, inputs[4]=past, inputs[>=6]=past_seq_len/etc.
+        if node.inputs.len() >= 4 && !node.inputs[3].is_empty() { fail .UnsupportedOp }
+        if node.inputs.len() >= 5 && !node.inputs[4].is_empty() { fail .UnsupportedOp }
+        for k in 6..node.inputs.len() {
+            if !node.inputs[k].is_empty() { fail .UnsupportedOp }
+        }
+        for k in 2..node.outputs.len() {
+            if !node.outputs[k].is_empty() { fail .UnsupportedOp }
+        }
+
+        let w_qkv = onnx_req_input(env, node.inputs, 1)?
+        let ws = g.shape(w_qkv)?.to_vec()
+        if qs0.len() != 3 || ws.len() != 2 || qs0[2] != ws[0] { fail .IncompatibleShapes }
+        let proj_dim = ws[1]
+        if proj_dim == 0 || proj_dim % 3 != 0 { fail .IncompatibleShapes }
+
+        let proj = g.matmul(q_in, w_qkv)?
+        if node.inputs.len() >= 3 && !node.inputs[2].is_empty() {
+            let bias = onnx_req_input(env, node.inputs, 2)?
+            if !g.shape(bias)?.eq([proj_dim]) { fail .IncompatibleShapes }
+            proj = g.add(proj, bias)?
+        }
+        let qkv_parts = g.chunk(proj, 2, 3)?
+        let num_heads_i = onnx_attr_i64(node.attrs, "num_heads", 1i64)?
+        if num_heads_i <= 0i64 { fail .InvalidHyperparameter }
+        let nh = num_heads_i.to_u64()
+        let qh = onnx_attn_split_heads(mut g, qkv_parts[0], nh)?
+        let kh = onnx_attn_split_heads(mut g, qkv_parts[1], nh)?
+        let vh = onnx_attn_split_heads(mut g, qkv_parts[2], nh)?
+        let m_opt: Option<Node> = if node.inputs.len() >= 6 && !node.inputs[5].is_empty() {
+            if bool_vals.contains(node.inputs[5]) { fail .UnsupportedOp }
+            .Some(onnx_req_input(env, node.inputs, 5)?)
+        } else {
+            .None
+        }
+        (qh, kh, vh, true, m_opt, false)
+    } else {
+        // Standard 3-input Q, K, V Attention (opset 23) or MultiHeadAttention (com.microsoft).
+        if node.inputs.len() < 3 { fail .BadFormat }
+        let q = q_in
+        let k = onnx_req_input(env, node.inputs, 1)?
+        let v = onnx_req_input(env, node.inputs, 2)?
+        let qsh = g.shape(q)?.to_vec()
+        let ksh = g.shape(k)?.to_vec()
+        let vsh = g.shape(v)?.to_vec()
+        if (qsh.len() != 3 && qsh.len() != 4)
+            || ksh.len() != qsh.len()
+            || vsh.len() != qsh.len()
+        {
+            fail .IncompatibleShapes
+        }
+
+        let (mask_opt, is_bool_m): (Option<Node>, bool) = if op == "MultiHeadAttention" {
+            // com.microsoft MultiHeadAttention inputs: (Q, K, V, bias?, key_padding_mask?, attention_bias?, past_key?, past_value?, ...)
+            if onnx_attr_i64(node.attrs, "unidirectional", 0i64)? != 0i64 { is_causal = true }
+            if onnx_find_attr(node.attrs, "mask_filter_value").is_some() { fail .UnsupportedOp }
+            if onnx_attr_i64(node.attrs, "do_rotary", 0i64)? != 0i64 { fail .UnsupportedOp }
+            if onnx_attr_ints(node.attrs, "qkv_hidden_sizes")?.is_some() { fail .UnsupportedOp }
+            if node.inputs.len() >= 5 && !node.inputs[4].is_empty() { fail .UnsupportedOp }
+            for idx in 6..node.inputs.len() {
+                if !node.inputs[idx].is_empty() { fail .UnsupportedOp }
+            }
+            for idx in 3..node.outputs.len() {
+                if !node.outputs[idx].is_empty() { fail .UnsupportedOp }
+            }
+            if node.inputs.len() >= 4 && !node.inputs[3].is_empty() {
+                if qsh.len() != 3 { fail .IncompatibleShapes }
+                let bias = onnx_req_input(env, node.inputs, 3)?
+                let qd = qsh[2]
+                let kd = ksh[2]
+                let vd = vsh[2]
+                let sum_d = onnx_checked_add_u64(onnx_checked_add_u64(qd, kd)?, vd)?
+                if !g.shape(bias)?.eq([sum_d]) { fail .IncompatibleShapes }
+                let b_parts = g.split(bias, 0, [qd, kd, vd])?
+                q = g.add(q, b_parts[0])?
+                k = g.add(k, b_parts[1])?
+                v = g.add(v, b_parts[2])?
+            }
+            if node.inputs.len() >= 6 && !node.inputs[5].is_empty() {
+                if bool_vals.contains(node.inputs[5]) { fail .UnsupportedOp }
+                (.Some(onnx_req_input(env, node.inputs, 5)?), false)
+            } else {
+                (.None, false)
+            }
+        } else {
+            // Opset-23 ai.onnx::Attention: (Q, K, V, attn_mask?, past_key?, past_value?, nonpad_kv_seqlen?)
+            let sm_prec = onnx_attr_i64(node.attrs, "softmax_precision", 0i64)?
+            if sm_prec != 0i64 && sm_prec != ONNX_DTYPE_FLOAT { fail .UnsupportedOp }
+            if onnx_attr_i64(node.attrs, "qk_matmul_output_mode", 0i64)? != 0i64 {
+                fail .UnsupportedOp
+            }
+            for idx in 4..node.inputs.len() {
+                if !node.inputs[idx].is_empty() { fail .UnsupportedOp }
+            }
+            for idx in 3..node.outputs.len() {
+                if !node.outputs[idx].is_empty() { fail .UnsupportedOp }
+            }
+            if node.inputs.len() >= 4 && !node.inputs[3].is_empty() {
+                let m_node = onnx_req_input(env, node.inputs, 3)?
+                (.Some(m_node), bool_vals.contains(node.inputs[3]))
+            } else {
+                (.None, false)
+            }
+        }
+
+        if qsh.len() == 4 {
+            (q, k, v, false, mask_opt, is_bool_m)
+        } else {
+            let q_nh_i = if onnx_attr_i64_opt(node.attrs, "q_num_heads")? is .Some(x) {
+                x
+            } else {
+                onnx_attr_i64(node.attrs, "num_heads", 1i64)?
+            }
+            let kv_nh_i = if onnx_attr_i64_opt(node.attrs, "kv_num_heads")? is .Some(x) {
+                x
+            } else {
+                q_nh_i
+            }
+            if q_nh_i <= 0i64 || kv_nh_i <= 0i64 { fail .InvalidHyperparameter }
+            let q_nh = q_nh_i.to_u64()
+            let kv_nh = kv_nh_i.to_u64()
+            let qh = onnx_attn_split_heads(mut g, q, q_nh)?
+            let kh = onnx_attn_split_heads(mut g, k, kv_nh)?
+            let vh = onnx_attn_split_heads(mut g, v, kv_nh)?
+            (qh, kh, vh, true, mask_opt, is_bool_m)
+        }
+    }
+
+    // Save pre-GQA K/V for present_key / present_value outputs before repeat_interleave.
+    let pre_k4 = k4
+    let pre_v4 = v4
+
+    let q4s = g.shape(q4)?.to_vec()
+    let k4s = g.shape(k4)?.to_vec()
+    let v4s = g.shape(v4)?.to_vec()
+    if q4s[0] != k4s[0] || q4s[0] != v4s[0] || k4s[1] != v4s[1] || k4s[2] != v4s[2]
+        || q4s[3] != k4s[3]
+    {
+        fail .IncompatibleShapes
+    }
+    let q_heads = q4s[1]
+    let kv_heads = k4s[1]
+    if q_heads != kv_heads {
+        if kv_heads == 0 || q_heads % kv_heads != 0 { fail .IncompatibleShapes }
+        let reps = q_heads / kv_heads
+        k4 = g.repeat_interleave(k4, reps, 1)?
+        v4 = g.repeat_interleave(v4, reps, 1)?
+    }
+
+    let dh = q4s[3]
+    let seq_q = q4s[2]
+    let seq_k = k4s[2]
+    let scale = if custom_scale is .Some(sc) { sc } else { 1.0 / dh.to_f32().sqrt() }
+    let scores = g.mul(g.matmul(q4, g.transpose(k4)?)?, g.scalar(scale))?
+    if attn_mask_opt is .Some(m) {
+        if mask_is_bool {
+            let mask_bias = g.select(
+                g.ne(m, g.scalar(0.0))?,
+                g.scalar(0.0),
+                g.scalar(std.f32.NEG_INFINITY),
+            )?
+            scores = g.add(scores, mask_bias)?
+        } else {
+            scores = g.add(scores, m)?
+        }
+    }
+    if is_causal {
+        if onnx_checked_mul_u64(seq_q, seq_k)? > ONNX_MAX_STATIC_ELEMS { fail .ShapeOverflow }
+        let bias = Tensor.zeros([seq_q, seq_k])?
+        for row in 0..seq_q {
+            for col in row + 1..seq_k {
+                bias.values[row * seq_k + col] = std.f32.NEG_INFINITY
+            }
+        }
+        scores = g.add(scores, g.constant(move bias))?
+    }
+    let probs = g.softmax(scores, 3)?
+    let out4 = g.matmul(probs, v4)?
+    let final_out = if return_3d {
+        let merged = g.permute(out4, [0, 2, 1, 3])?
+        g.reshape(merged, [q4s[0], seq_q, q_heads * v4s[3]])?
+    } else {
+        out4
+    }
+    if !node.outputs[0].is_empty() { env.insert(node.outputs[0].clone(), final_out) }
+    if is_fused_qkv {
+        if node.outputs.len() >= 2 && !node.outputs[1].is_empty() {
+            let present = g.stack([pre_k4, pre_v4], 0)?
+            env.insert(node.outputs[1].clone(), present)
+        }
+    } else {
+        if node.outputs.len() >= 2 && !node.outputs[1].is_empty() {
+            env.insert(node.outputs[1].clone(), pre_k4)
+        }
+        if node.outputs.len() >= 3 && !node.outputs[2].is_empty() {
+            env.insert(node.outputs[2].clone(), pre_v4)
+        }
+    }
+}

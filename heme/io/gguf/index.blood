@@ -1,0 +1,227 @@
+/// Lazy GGUF v3 index and on-demand streaming tensor extraction.
+namespace heme
+
+// --- Lazy GGUF v3 index & streaming tensor extraction ---
+
+/// Descriptor for a single tensor inside a GGUF v3 file without copying tensor bytes.
+pub struct GgufTensorDesc {
+    pub name: str
+    pub dims: Vec<u64>
+    pub tensor_type: GgufTensorType
+    pub offset: u64
+    pub byte_len: u64
+}
+
+/// Parsed GGUF v3 header, metadata KV store, and validated tensor descriptor table.
+/// Copies ZERO tensor payload bytes during `parse`, allowing on-demand single-tensor
+/// extraction (`read_tensor`) and streaming layer-by-layer loading.
+pub struct GgufIndex {
+    pub version: u32
+    pub alignment: u64
+    pub data_start: u64
+    pub total_data_bytes: u64
+    priv metadata_map: std.OrderedMap<str, GgufValue>
+    priv descriptors: std.OrderedMap<str, GgufTensorDesc>
+}
+
+priv fn strm_parse_gguf_index_inner(
+    bytes: [u8],
+    require_full_data: bool,
+) -> GgufIndex fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.take(4) else { fail .BadFormat }
+    if !magic.eq([0x47u8, 0x47u8, 0x55u8, 0x46u8]) { fail .BadFormat }
+    let .Some(version) = r.u32_le() else { fail .BadFormat }
+    if version != GGUF_VERSION { fail .BadFormat }
+    let .Some(tensor_count) = r.u64_le() else { fail .BadFormat }
+    let .Some(kv_count) = r.u64_le() else { fail .BadFormat }
+    if kv_count > r.remaining() / 13 || tensor_count > r.remaining() / 24 { fail .BadFormat }
+    if kv_count * 13 > r.remaining() - tensor_count * 24 { fail .BadFormat }
+
+    let metadata_map: std.OrderedMap<str, GgufValue> = std.OrderedMap.new()
+    for _ in 0..kv_count {
+        let key = gguf_read_str(mut r)?
+        if metadata_map.contains(key) { fail .DuplicateName }
+        let .Some(vtype_code) = r.u32_le() else { fail .BadFormat }
+        let .Some(vt) = GgufValueType.from_code(vtype_code) else { fail .BadFormat }
+        let val = gguf_decode_value(mut r, vt, 0)?
+        metadata_map.insert(move key, move val)
+    }
+
+    let alignment = gguf_alignment_from_meta(metadata_map)?
+    let descriptors: std.OrderedMap<str, GgufTensorDesc> = std.OrderedMap.new()
+    if tensor_count > r.remaining() / 24 { fail .BadFormat }
+
+    for _ in 0..tensor_count {
+        let name = gguf_read_str(mut r)?
+        if descriptors.contains(name) { fail .DuplicateName }
+        let .Some(n_dims) = r.u32_le() else { fail .BadFormat }
+        if n_dims > GGUF_MAX_RANK { fail .BadFormat }
+        let rank = n_dims.to_u64()
+        let ggml_dims: Vec<u64> = Vec.with_capacity(rank)
+        for _ in 0..rank {
+            let .Some(d) = r.u64_le() else { fail .BadFormat }
+            ggml_dims.push(d)
+        }
+        let dims: Vec<u64> = Vec.with_capacity(rank)
+        for j in 0..rank { dims.push(ggml_dims[rank - 1 - j]) }
+
+        let .Some(tt_code) = r.u32_le() else { fail .BadFormat }
+        let .Some(tensor_type) = GgufTensorType.from_code(tt_code) else {
+            fail .UnsupportedDType
+        }
+        let .Some(offset) = r.u64_le() else { fail .BadFormat }
+        if offset % alignment != 0 { fail .BadFormat }
+
+        let numel = elements(dims)?
+        gguf_validate_shape_for_type(dims.view_of(), tensor_type)?
+        let byte_len = tensor_type.byte_size(numel)?
+        let desc = GgufTensorDesc {
+            name: name.clone(),
+            dims,
+            tensor_type,
+            offset,
+            byte_len,
+        }
+        descriptors.insert(move name, move desc)
+    }
+
+    let data_start = gguf_align_up(r.pos(), alignment)?
+    if tensor_count == 0 {
+        if require_full_data && bytes.len() > data_start { fail .BadFormat }
+        return GgufIndex {
+            version,
+            alignment,
+            data_start,
+            total_data_bytes: 0,
+            metadata_map,
+            descriptors,
+        }
+    }
+
+    if require_full_data && data_start > bytes.len() { fail .BadFormat }
+    let data_len = if require_full_data { bytes.len() - data_start } else { 0 }
+
+    let spans: Vec<ByteSpan> = Vec.with_capacity(descriptors.len())
+    for i in 0..descriptors.len() {
+        if descriptors.value_view_at(i) is .Some(desc) {
+            if require_full_data {
+                if desc.offset > data_len || desc.byte_len > data_len - desc.offset {
+                    fail .BadFormat
+                }
+            } else if desc.offset > std.u64.MAX - desc.byte_len {
+                fail .ShapeOverflow
+            }
+            spans.push(ByteSpan { start: desc.offset, end: desc.offset + desc.byte_len })
+        }
+    }
+
+    spans.sort_by(io_cmp_span)
+    let max_end: u64 = 0
+    for i in 0..spans.len() {
+        if i > 0 && spans[i].start < spans[i - 1].end { fail .BadFormat }
+        if spans[i].end > max_end { max_end = spans[i].end }
+    }
+    if max_end > std.u64.MAX - data_start { fail .ShapeOverflow }
+
+    GgufIndex {
+        version,
+        alignment,
+        data_start,
+        total_data_bytes: max_end,
+        metadata_map,
+        descriptors,
+    }
+}
+
+/// Parses a GGUF v3 file's metadata and tensor descriptors without copying tensor data.
+pub fn GgufIndex.parse(bytes: [u8]) -> GgufIndex fails { Error } {
+    strm_parse_gguf_index_inner(bytes, true)?
+}
+
+/// Parses ONLY the leading GGUF v3 header, metadata, and tensor table from a stream prefix
+/// without requiring the full tensor data section to be buffered yet.
+pub fn GgufIndex.parse_header_only(bytes: [u8]) -> GgufIndex fails { Error } {
+    strm_parse_gguf_index_inner(bytes, false)?
+}
+
+pub fn GgufIndex.metadata(idx: GgufIndex, key: str) -> Option<view GgufValue> from { idx } {
+    idx.metadata_map.get_view(key)
+}
+pub fn GgufIndex.metadata_keys(idx: GgufIndex) -> Vec<str> { idx.metadata_map.keys() }
+pub fn GgufIndex.metadata_len(idx: GgufIndex) -> u64 { idx.metadata_map.len() }
+
+pub fn GgufIndex.tensor_desc(
+    idx: GgufIndex,
+    name: str,
+) -> Option<view GgufTensorDesc> from { idx } {
+    idx.descriptors.get_view(name)
+}
+pub fn GgufIndex.tensor_names(idx: GgufIndex) -> Vec<str> { idx.descriptors.keys() }
+pub fn GgufIndex.tensor_len(idx: GgufIndex) -> u64 { idx.descriptors.len() }
+pub fn GgufIndex.contains(idx: GgufIndex, name: str) -> bool { idx.descriptors.contains(name) }
+
+/// Extracts and copies ONLY the requested tensor `name` from `bytes` on demand.
+pub fn GgufIndex.read_tensor(
+    idx: GgufIndex,
+    bytes: [u8],
+    name: str,
+) -> GgufTensor fails { Error } {
+    let .Some(desc) = idx.descriptors.get_view(name) else { fail .UnknownParameter }
+    if desc.offset > std.u64.MAX - idx.data_start { fail .ShapeOverflow }
+    let start = idx.data_start + desc.offset
+    if desc.byte_len > std.u64.MAX - start { fail .ShapeOverflow }
+    let end = start + desc.byte_len
+    if end > bytes.len() { fail .BadFormat }
+    let raw = bytes[start..end].to_vec()
+    GgufTensor.from_bytes(desc.dims, desc.tensor_type, move raw)?
+}
+
+/// Extracts and dequantizes a single tensor `name` from `bytes` into an `f32` `Tensor`.
+pub fn GgufIndex.read_f32_tensor(
+    idx: GgufIndex,
+    bytes: [u8],
+    name: str,
+) -> Tensor fails { Error } {
+    idx.read_tensor(bytes, name)?.to_tensor()?
+}
+
+/// Streams only tensors whose names begin with `prefix` (e.g. `"blk.0."`) into a `StateDict`.
+pub fn GgufIndex.read_prefix(
+    idx: GgufIndex,
+    bytes: [u8],
+    prefix: str,
+) -> StateDict fails { Error } {
+    let state = StateDict.new()
+    let n = idx.descriptors.len()
+    for i in 0..n {
+        if idx.descriptors.key_view_at(i) is .Some(key) {
+            let owned = key.to_owned()
+            if std.text.starts_with(owned, prefix) {
+                let gt = idx.read_tensor(bytes, owned)?
+                state.insert(owned, gt.to_typed_tensor()?)
+            }
+        }
+    }
+    state
+}
+
+/// Lazily and atomically loads ONLY matching graph parameters from a GGUF v3 buffer via `idx`,
+/// without decoding or dequantizing tensors unused by `g`.
+pub fn GgufIndex.load_into_graph(
+    idx: GgufIndex,
+    bytes: [u8],
+    mut g: Graph,
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    let plan = strm_plan_graph_load(g, idx.tensor_names(), mode)?
+    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(plan.needed.len())
+    for item in plan.needed {
+        let gt = idx.read_tensor(bytes, item.0)?
+        if !gt.shape().eq(g.shape(item.1)?) { fail .IncompatibleShapes }
+        let tensor = gt.to_tensor()?
+        validate_finite_tensor(tensor)?
+        pending.push((item.1, move tensor))
+    }
+    strm_commit_graph_load(mut g, move pending, move plan)
+}

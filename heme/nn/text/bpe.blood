@@ -1,0 +1,618 @@
+/// Tokenizer options, shared special-token helpers, and byte-level BPE tokenizer (`BpeTokenizer`).
+namespace heme
+
+priv const TOK_MAX_VOCAB: u64 = 0xFFFF_FFFFu64
+priv const TOK_NO_BYTE_ID: u64 = std.u64.MAX
+priv const TOK_SP_SPACE: str = "\u{2581}"
+
+/// Optional special token identifiers shared across tokenizers.
+@derive(Copy, Eq, Show)
+pub struct SpecialTokens {
+    pub bos: Option<u64> = .None
+    pub eos: Option<u64> = .None
+    pub pad: Option<u64> = .None
+    pub unk: Option<u64> = .None
+}
+
+/// Options for `BpeTokenizer.encode_with_options`.
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    pub add_bos: bool = false
+    pub add_eos: bool = false
+}
+
+/// Optional special token literal strings used when training a `BpeTokenizer`.
+pub struct BpeSpecialNames {
+    pub pad: Option<str> = .Some("<pad>")
+    pub unk: Option<str> = .Some("<unk>")
+    pub bos: Option<str> = .Some("<bos>")
+    pub eos: Option<str> = .Some("<eos>")
+}
+
+@derive(Copy)
+priv struct TokMergeInfo {
+    priv rank: u64
+    priv merged_id: u64
+}
+
+priv fn tok_pack_pair(left: u64, right: u64) -> u64 {
+    (left << 32) | right
+}
+
+priv fn tok_is_special_id(special: SpecialTokens, id: u64) -> bool {
+    if special.bos is .Some(v) && v == id { return true }
+    if special.eos is .Some(v) && v == id { return true }
+    if special.pad is .Some(v) && v == id { return true }
+    if special.unk is .Some(v) && v == id { return true }
+    false
+}
+
+priv fn tok_validate_special(special: SpecialTokens, vocab_len: u64) fails { Error } {
+    if special.bos is .Some(v) && v >= vocab_len { fail .OutOfBounds { axis: 0, index: v } }
+    if special.eos is .Some(v) && v >= vocab_len { fail .OutOfBounds { axis: 0, index: v } }
+    if special.pad is .Some(v) && v >= vocab_len { fail .OutOfBounds { axis: 0, index: v } }
+    if special.unk is .Some(v) && v >= vocab_len { fail .OutOfBounds { axis: 0, index: v } }
+}
+
+priv fn tok_push_unique_special(mut list: Vec<(str, u64)>, lit: str, id: u64) {
+    for entry in list {
+        if entry.1 == id { return }
+    }
+    list.push((lit.clone(), id))
+}
+
+priv fn tok_collect_special_literals(
+    vocab: [str],
+    special: SpecialTokens,
+) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if special.pad is .Some(id) { tok_push_unique_special(mut out, vocab[id], id) }
+    if special.unk is .Some(id) { tok_push_unique_special(mut out, vocab[id], id) }
+    if special.bos is .Some(id) { tok_push_unique_special(mut out, vocab[id], id) }
+    if special.eos is .Some(id) { tok_push_unique_special(mut out, vocab[id], id) }
+    out
+}
+
+@derive(Copy)
+priv enum TokSegment {
+    Plain(u64, u64)
+    Special(u64)
+}
+
+priv fn tok_match_special_at(
+    text: str,
+    pos: u64,
+    special_literals: [(str, u64)],
+) -> Option<(u64, u64)> {
+    if (std.text.byte(text, pos) & 0xC0u8) == 0x80u8 { return .None }
+    let matched_len: u64 = 0
+    let matched_id: u64 = 0
+    for entry in special_literals {
+        let lit = entry.0
+        if !lit.is_empty()
+            && lit.len() > matched_len
+            && std.text.matches_at(text, pos, lit) {
+            matched_len = lit.len()
+            matched_id = entry.1
+        }
+    }
+    if matched_len > 0 { .Some((matched_len, matched_id)) } else { .None }
+}
+
+priv fn tok_split_specials(
+    text: str,
+    special_literals: [(str, u64)],
+) -> Vec<TokSegment> {
+    let segs: Vec<TokSegment> = []
+    if text.is_empty() { return segs }
+    if special_literals.is_empty() {
+        segs.push(.Plain(0, text.len()))
+        return segs
+    }
+    let pos: u64 = 0
+    let plain_start: u64 = 0
+    while pos < text.len() {
+        if tok_match_special_at(text, pos, special_literals) is .Some(m) {
+            if pos > plain_start { segs.push(.Plain(plain_start, pos)) }
+            segs.push(.Special(m.1))
+            pos += m.0
+            plain_start = pos
+        } else {
+            pos += 1
+        }
+    }
+    if plain_start < text.len() { segs.push(.Plain(plain_start, text.len())) }
+    segs
+}
+
+// Collects UTF-8 character byte boundaries `[0, b1, ..., s.len()]` for a valid UTF-8 string.
+priv fn tok_char_boundaries(s: str) -> Vec<u64> {
+    let bounds: Vec<u64> = Vec.with_capacity(s.len() + 1)
+    bounds.push(0)
+    for i in 1..s.len() {
+        if (std.text.byte(s, i) & 0xC0u8) != 0x80u8 {
+            bounds.push(i)
+        }
+    }
+    if !s.is_empty() { bounds.push(s.len()) }
+    bounds
+}
+
+priv fn tok_is_ascii_punct(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8)
+        || (b >= 58u8 && b <= 64u8)
+        || (b >= 91u8 && b <= 96u8)
+        || (b >= 123u8 && b <= 126u8)
+}
+
+// Splits UTF-8 bytes into lossless GPT-2-style chunks: a single leading ASCII space
+// attaches to the following non-whitespace run, while standalone whitespace runs stay intact.
+// Concatenating all chunks reproduces `src` byte-for-byte.
+priv fn tok_pretokenize_bytes(src: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        if src[i] == 32u8 && i + 1 < n && !std.text.is_ascii_space(src[i + 1]) {
+            i += 1
+            while i < n && !std.text.is_ascii_space(src[i]) { i += 1 }
+            spans.push((start, i))
+        } else if std.text.is_ascii_space(src[i]) {
+            while i < n && std.text.is_ascii_space(src[i]) {
+                // Leave a final single space to attach to the next word if one follows.
+                if src[i] == 32u8 && i > start && i + 1 < n && !std.text.is_ascii_space(src[i + 1]) {
+                    break
+                }
+                i += 1
+            }
+            spans.push((start, i))
+        } else {
+            while i < n && !std.text.is_ascii_space(src[i]) { i += 1 }
+            spans.push((start, i))
+        }
+    }
+    spans
+}
+
+priv fn tok_merge_seq_in_place(mut seq: Vec<u64>, left: u64, right: u64, merged_id: u64) {
+    let n = seq.len()
+    if n < 2 { return }
+    let write: u64 = 0
+    let read: u64 = 0
+    while read < n {
+        if read + 1 < n && seq[read] == left && seq[read + 1] == right {
+            seq[write] = merged_id
+            write += 1
+            read += 2
+        } else {
+            seq[write] = seq[read]
+            write += 1
+            read += 1
+        }
+    }
+    seq.truncate(write)
+}
+
+// --- Byte-level / Merge-rank BPE Tokenizer ---
+
+/// Byte-level and merge-rank Byte-Pair Encoding (BPE) tokenizer supporting corpus training,
+/// explicit vocab/merge loading, special token handling (BOS/EOS/PAD/UNK), and lossless UTF-8
+/// round-trip encoding/decoding.
+pub struct BpeTokenizer {
+    priv vocab_bytes: Vec<Vec<u8>>
+    priv token_to_id: Map<Vec<u8>, u64>
+    priv merge_list: Vec<(u64, u64)>
+    priv merge_ranks: Map<u64, TokMergeInfo>
+    priv byte_to_id: [u64; 256]
+    priv special: SpecialTokens
+    priv special_literals: Vec<(str, u64)>
+}
+
+priv fn tok_register_special_literal(
+    mut vocab_bytes: Vec<Vec<u8>>,
+    mut token_to_id: Map<Vec<u8>, u64>,
+    mut special_literals: Vec<(str, u64)>,
+    name: str,
+) -> u64 fails { Error } {
+    if name.len() <= 1 { fail .InvalidHyperparameter }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(name)
+    let key = raw.into_vec()
+    if token_to_id.contains(key) { fail .DuplicateName }
+    let id = vocab_bytes.len()
+    vocab_bytes.push(key.clone())
+    token_to_id.insert(move key, id)
+    special_literals.push((name.clone(), id))
+    id
+}
+
+/// Trains a byte-level BPE tokenizer on `corpus` up to `vocab_size` tokens with explicit
+/// optional special token names. Minimum `vocab_size` is `256 + number of configured specials`.
+pub fn BpeTokenizer.train_with_special(
+    corpus: [str],
+    vocab_size: u64,
+    special_names: BpeSpecialNames,
+) -> BpeTokenizer fails { Error } {
+    if vocab_size > TOK_MAX_VOCAB { fail .InvalidHyperparameter }
+    let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(vocab_size)
+    let token_to_id: Map<Vec<u8>, u64> = Map.with_capacity(vocab_size)
+    let special_literals: Vec<(str, u64)> = []
+
+    let pad_id: Option<u64> = if special_names.pad is .Some(s) {
+        .Some(tok_register_special_literal(mut vocab_bytes, mut token_to_id, mut special_literals, s)?)
+    } else {
+        .None
+    }
+    let unk_id: Option<u64> = if special_names.unk is .Some(s) {
+        .Some(tok_register_special_literal(mut vocab_bytes, mut token_to_id, mut special_literals, s)?)
+    } else {
+        .None
+    }
+    let bos_id: Option<u64> = if special_names.bos is .Some(s) {
+        .Some(tok_register_special_literal(mut vocab_bytes, mut token_to_id, mut special_literals, s)?)
+    } else {
+        .None
+    }
+    let eos_id: Option<u64> = if special_names.eos is .Some(s) {
+        .Some(tok_register_special_literal(mut vocab_bytes, mut token_to_id, mut special_literals, s)?)
+    } else {
+        .None
+    }
+
+    let base_min = vocab_bytes.len() + 256
+    if vocab_size < base_min { fail .InvalidHyperparameter }
+
+    let byte_to_id: [u64; 256] = [TOK_NO_BYTE_ID; 256]
+    for b in 0u64..256u64 {
+        let id = vocab_bytes.len()
+        let entry: Vec<u8> = [b.to_u8()]
+        byte_to_id[b] = id
+        vocab_bytes.push(entry.clone())
+        token_to_id.insert(move entry, id)
+    }
+
+    // Build chunked token sequences with multiplicity counts for fast deterministic BPE training,
+    // splitting around registered special literals so training never merges across or duplicates them.
+    let chunk_counts: std.OrderedMap<Vec<u8>, u64> = std.OrderedMap.new()
+    for doc in corpus {
+        let doc_bytes = std.bytes.Bytes.new()
+        doc_bytes.push_str(doc)
+        let raw = doc_bytes.view_of()
+        for seg in tok_split_specials(doc, special_literals.view_of()) {
+            if seg is .Plain(p0, p1) {
+                let sub = raw[p0..p1]
+                let spans = tok_pretokenize_bytes(sub)
+                for span in spans {
+                    let chunk = sub[span.0..span.1].to_vec()
+                    if chunk_counts.get_cloned(chunk) is .Some(cnt) {
+                        chunk_counts.insert(move chunk, cnt + 1)
+                    } else {
+                        chunk_counts.insert(move chunk, 1)
+                    }
+                }
+            }
+        }
+    }
+
+    let seqs: Vec<Vec<u64>> = Vec.with_capacity(chunk_counts.len())
+    let weights: Vec<u64> = Vec.with_capacity(chunk_counts.len())
+    for idx in 0..chunk_counts.len() {
+        if chunk_counts.key_view_at(idx) is .Some(chunk) {
+            let freq = chunk_counts.value_view_at(idx)
+            if freq is .Some(f) {
+                let ids: Vec<u64> = Vec.with_capacity(chunk.len())
+                for b in chunk { ids.push(byte_to_id[b.to_u64()]) }
+                seqs.push(move ids)
+                weights.push(f)
+            }
+        }
+    }
+
+    let merge_list: Vec<(u64, u64)> = []
+    let merge_ranks: Map<u64, TokMergeInfo> = Map.new()
+
+    while vocab_bytes.len() < vocab_size {
+        let pair_counts: Map<u64, u64> = Map.new()
+        let pair_keys: Vec<u64> = []
+        for s_idx in 0..seqs.len() {
+            let seq = seqs[s_idx].view_of()
+            if seq.len() < 2 { continue }
+            let w = weights[s_idx]
+            for i in 0..seq.len() - 1 {
+                let key = tok_pack_pair(seq[i], seq[i + 1])
+                if pair_counts.get_cloned(key) is .Some(prev) {
+                    pair_counts.insert(key, prev + w)
+                } else {
+                    pair_counts.insert(key, w)
+                    pair_keys.push(key)
+                }
+            }
+        }
+        let best_count: u64 = 0
+        let best_key: u64 = 0
+        let found = false
+        for key in pair_keys {
+            if pair_counts.get_cloned(key) is .Some(cnt) {
+                if cnt >= 2 && (!found || cnt > best_count || (cnt == best_count && key < best_key)) {
+                    let cand_left = key >> 32
+                    let cand_right = key & 0xFFFF_FFFFu64
+                    let cand_bytes: Vec<u8> = Vec.with_capacity(
+                        vocab_bytes[cand_left].len() + vocab_bytes[cand_right].len(),
+                    )
+                    cand_bytes.push_bytes(vocab_bytes[cand_left].view_of())
+                    cand_bytes.push_bytes(vocab_bytes[cand_right].view_of())
+                    if !token_to_id.contains(cand_bytes) {
+                        best_count = cnt
+                        best_key = key
+                        found = true
+                    }
+                }
+            }
+        }
+        if !found { break }
+
+        let left = best_key >> 32
+        let right = best_key & 0xFFFF_FFFFu64
+        let combined: Vec<u8> = Vec.with_capacity(vocab_bytes[left].len() + vocab_bytes[right].len())
+        combined.push_bytes(vocab_bytes[left].view_of())
+        combined.push_bytes(vocab_bytes[right].view_of())
+        let merged_id = vocab_bytes.len()
+        vocab_bytes.push(combined.clone())
+        token_to_id.insert(move combined, merged_id)
+        let rank = merge_list.len()
+        merge_list.push((left, right))
+        merge_ranks.insert(best_key, TokMergeInfo { rank, merged_id })
+
+        for s_idx in 0..seqs.len() {
+            tok_merge_seq_in_place(mut seqs[s_idx], left, right, merged_id)
+        }
+    }
+
+    let special = SpecialTokens { bos: bos_id, eos: eos_id, pad: pad_id, unk: unk_id }
+    BpeTokenizer {
+        vocab_bytes,
+        token_to_id,
+        merge_list,
+        merge_ranks,
+        byte_to_id,
+        special,
+        special_literals,
+    }
+}
+
+/// Trains a byte-level BPE tokenizer on `corpus` with default `<pad>`, `<unk>`, `<bos>`, `<eos>`
+/// special tokens (`vocab_size >= 260`).
+pub fn BpeTokenizer.train(corpus: [str], vocab_size: u64) -> BpeTokenizer fails { Error } {
+    BpeTokenizer.train_with_special(corpus, vocab_size, BpeSpecialNames {})?
+}
+
+/// Constructs a BPE tokenizer from an explicit vocabulary list, ordered `(left, right)` merge
+/// strings, and `SpecialTokens` indices.
+pub fn BpeTokenizer.from_vocab(
+    vocab: [str],
+    merges: [(str, str)],
+    special: SpecialTokens,
+) -> BpeTokenizer fails { Error } {
+    if vocab.is_empty() || vocab.len() > TOK_MAX_VOCAB { fail .InvalidHyperparameter }
+    tok_validate_special(special, vocab.len())?
+
+    let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(vocab.len())
+    let token_to_id: Map<Vec<u8>, u64> = Map.with_capacity(vocab.len())
+    let byte_to_id: [u64; 256] = [TOK_NO_BYTE_ID; 256]
+
+    for id in 0..vocab.len() {
+        let b = std.bytes.Bytes.new()
+        b.push_str(vocab[id])
+        let raw = b.into_vec()
+        if token_to_id.contains(raw) { fail .DuplicateName }
+        if raw.len() == 1 {
+            byte_to_id[raw[0].to_u64()] = id
+        }
+        vocab_bytes.push(raw.clone())
+        token_to_id.insert(move raw, id)
+    }
+
+    let merge_list: Vec<(u64, u64)> = Vec.with_capacity(merges.len())
+    let merge_ranks: Map<u64, TokMergeInfo> = Map.with_capacity(merges.len())
+    for rank in 0..merges.len() {
+        let pair = merges[rank]
+        let lb = std.bytes.Bytes.new()
+        lb.push_str(pair.0)
+        let lv = lb.into_vec()
+        let rb = std.bytes.Bytes.new()
+        rb.push_str(pair.1)
+        let rv = rb.into_vec()
+        let .Some(lid) = token_to_id.get_cloned(lv) else { fail .BadFormat }
+        let .Some(rid) = token_to_id.get_cloned(rv) else { fail .BadFormat }
+        let merged: Vec<u8> = Vec.with_capacity(lv.len() + rv.len())
+        merged.push_bytes(lv.view_of())
+        merged.push_bytes(rv.view_of())
+        let .Some(mid) = token_to_id.get_cloned(merged) else { fail .BadFormat }
+        let key = tok_pack_pair(lid, rid)
+        if !merge_ranks.contains(key) {
+            merge_ranks.insert(key, TokMergeInfo { rank: merge_list.len(), merged_id: mid })
+            merge_list.push((lid, rid))
+        }
+    }
+
+    let special_literals = tok_collect_special_literals(vocab, special)
+
+    BpeTokenizer {
+        vocab_bytes,
+        token_to_id,
+        merge_list,
+        merge_ranks,
+        byte_to_id,
+        special,
+        special_literals,
+    }
+}
+
+pub fn BpeTokenizer.vocab_size(tok: BpeTokenizer) -> u64 { tok.vocab_bytes.len() }
+pub fn BpeTokenizer.vocab(tok: BpeTokenizer) -> [Vec<u8>] from { tok } {
+    tok.vocab_bytes.view_of()
+}
+pub fn BpeTokenizer.special_tokens(tok: BpeTokenizer) -> SpecialTokens { tok.special }
+pub fn BpeTokenizer.merges(tok: BpeTokenizer) -> [(u64, u64)] from { tok } {
+    tok.merge_list.view_of()
+}
+
+pub fn BpeTokenizer.token_bytes(tok: BpeTokenizer, id: u64) -> [u8] from { tok } fails { Error } {
+    if id >= tok.vocab_bytes.len() { fail .OutOfBounds { axis: 0, index: id } }
+    tok.vocab_bytes[id].view_of()
+}
+
+pub fn BpeTokenizer.token_str(tok: BpeTokenizer, id: u64) -> str fails { Error } {
+    let raw = tok.token_bytes(id)?
+    std.text.from_utf8_lossy(raw)
+}
+
+pub fn BpeTokenizer.id_of(tok: BpeTokenizer, token: str) -> Option<u64> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(token)
+    tok.token_to_id.get_cloned(b.into_vec())
+}
+
+priv fn tok_bpe_encode_chunk(
+    tok: BpeTokenizer,
+    chunk: [u8],
+    mut out: Vec<u64>,
+) fails { Error } {
+    if chunk.is_empty() { return }
+    let seq: Vec<u64> = Vec.with_capacity(chunk.len())
+    let i: u64 = 0
+    while i < chunk.len() {
+        let b = chunk[i]
+        let bid = tok.byte_to_id[b.to_u64()]
+        if bid != TOK_NO_BYTE_ID {
+            seq.push(bid)
+            i += 1
+            continue
+        }
+        let clen: u64 = if b < 0x80u8 {
+            1
+        } else if (b & 0xE0u8) == 0xC0u8 && i + 2 <= chunk.len() {
+            2
+        } else if (b & 0xF0u8) == 0xE0u8 && i + 3 <= chunk.len() {
+            3
+        } else if (b & 0xF8u8) == 0xF0u8 && i + 4 <= chunk.len() {
+            4
+        } else {
+            1
+        }
+        let valid_utf8 = for k in 1..clen {
+            if (chunk[i + k] & 0xC0u8) != 0x80u8 { break false }
+        } else {
+            true
+        }
+        let span_len = if valid_utf8 { clen } else { 1 }
+        let char_key = chunk[i..i + span_len].to_vec()
+        if tok.token_to_id.get_cloned(char_key) is .Some(cid) {
+            seq.push(cid)
+        } else if tok.special.unk is .Some(uid) {
+            seq.push(uid)
+        } else {
+            fail .BadFormat
+        }
+        i += span_len
+    }
+    while seq.len() >= 2 {
+        let best_rank = std.u64.MAX
+        let best_left: u64 = 0
+        let best_right: u64 = 0
+        let best_merged: u64 = 0
+        for i in 0..seq.len() - 1 {
+            let key = tok_pack_pair(seq[i], seq[i + 1])
+            if tok.merge_ranks.get_cloned(key) is .Some(info) {
+                if info.rank < best_rank {
+                    best_rank = info.rank
+                    best_left = seq[i]
+                    best_right = seq[i + 1]
+                    best_merged = info.merged_id
+                }
+            }
+        }
+        if best_rank == std.u64.MAX { break }
+        tok_merge_seq_in_place(mut seq, best_left, best_right, best_merged)
+    }
+    for id in seq { out.push(id) }
+}
+
+priv fn tok_bpe_encode_plain(
+    tok: BpeTokenizer,
+    span: [u8],
+    mut out: Vec<u64>,
+) fails { Error } {
+    let chunks = tok_pretokenize_bytes(span)
+    for c in chunks {
+        tok_bpe_encode_chunk(tok, span[c.0..c.1], mut out)?
+    }
+}
+
+/// Encodes `text` into BPE token IDs using greedy lowest-rank merges, preserving registered
+/// special token literals (e.g. `<bos>`, `<eos>`) atomically.
+pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    if text.is_empty() { return out }
+    let raw_buf = std.bytes.Bytes.new()
+    raw_buf.push_str(text)
+    let raw = raw_buf.view_of()
+    for seg in tok_split_specials(text, tok.special_literals.view_of()) {
+        match seg {
+            .Plain(start, end) => tok_bpe_encode_plain(tok, raw[start..end], mut out)?
+            .Special(id) => out.push(id)
+        }
+    }
+    out
+}
+
+/// Encodes `text` and optionally wraps the result with configured BOS / EOS token IDs.
+pub fn BpeTokenizer.encode_with_options(
+    tok: BpeTokenizer,
+    text: str,
+    options: EncodeOptions,
+) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    if options.add_bos {
+        if tok.special.bos is .Some(bos) {
+            out.push(bos)
+        } else {
+            fail .InvalidHyperparameter
+        }
+    }
+    let body = tok.encode(text)?
+    for id in body { out.push(id) }
+    if options.add_eos {
+        if tok.special.eos is .Some(eos) {
+            out.push(eos)
+        } else {
+            fail .InvalidHyperparameter
+        }
+    }
+    out
+}
+
+priv fn tok_bpe_decode_inner(
+    tok: BpeTokenizer,
+    ids: [u64],
+    skip_special: bool,
+) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id >= tok.vocab_bytes.len() { fail .OutOfBounds { axis: 0, index: id } }
+        if skip_special && tok_is_special_id(tok.special, id) { continue }
+        out.push_bytes(tok.vocab_bytes[id].view_of())
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes BPE token IDs back into a UTF-8 string (lossless for all valid UTF-8 encodings).
+pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u64]) -> str fails { Error } {
+    tok_bpe_decode_inner(tok, ids, false)?
+}
+
+/// Decodes BPE token IDs while omitting BOS/EOS/PAD/UNK special tokens.
+pub fn BpeTokenizer.decode_skip_special(tok: BpeTokenizer, ids: [u64]) -> str fails { Error } {
+    tok_bpe_decode_inner(tok, ids, true)?
+}
