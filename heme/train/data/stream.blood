@@ -1,4 +1,6 @@
-/// Lazy streaming dataset (`StreamFormat`, `StreamChunk`, `ChunkedStreamDataset`) for CSV and binary float/token files.
+/// Lazy streaming dataset (`StreamFormat`, `StreamChunk`, `ChunkedStreamDataset`) and out-of-core
+/// bounded-buffer streaming (`ByteRangeSource`, `SliceByteSource`, `FnByteSource`, `StreamCursor`,
+/// `StreamingChunkReader`) for CSV and binary float/token files (`caps: []`).
 namespace heme
 
 // --- ChunkedStreamDataset (lazy CSV / binary float & token streaming) ---
@@ -141,6 +143,8 @@ priv struct DxStreamState {
     priv chunk_size: u64
     priv pending: Vec<u8>
     priv pos: u64
+    priv buf_base_offset: u64
+    priv max_buffer_bytes: u64
     priv eof: bool
     priv header_done: bool
     priv records_emitted: u64
@@ -152,24 +156,52 @@ priv fn DxStreamState.new(format: StreamFormat, chunk_size: u64) -> DxStreamStat
         chunk_size,
         pending: [],
         pos: 0,
+        buf_base_offset: 0,
+        max_buffer_bytes: 0,
         eof: false,
         header_done: false,
         records_emitted: 0,
     }
 }
 
-priv fn dx_compact_pending(mut st: DxStreamState) {
+priv fn dx_compact_pending_force(mut st: DxStreamState) {
     if st.pos == 0 { return }
+    st.buf_base_offset += st.pos
     if st.pos >= st.pending.len() {
         st.pending.clear()
         st.pos = 0
         return
     }
-    if st.pos >= 4096 || st.pos * 2 >= st.pending.len() {
-        let rem = st.pending.view_of()[st.pos..st.pending.len()].to_vec()
-        st.pending = move rem
+    let rem = st.pending.view_of()[st.pos..st.pending.len()].to_vec()
+    st.pending = move rem
+    st.pos = 0
+}
+
+priv fn dx_compact_pending(mut st: DxStreamState) {
+    if st.pos == 0 { return }
+    if st.pos >= st.pending.len() {
+        st.buf_base_offset += st.pos
+        st.pending.clear()
         st.pos = 0
+        return
     }
+    if st.pos >= 4096 || st.pos * 2 >= st.pending.len() {
+        dx_compact_pending_force(mut st)
+    }
+}
+
+priv fn dx_append_pending(mut st: DxStreamState, more: [u8]) fails { Error } {
+    if more.is_empty() { return }
+    if st.max_buffer_bytes > 0 {
+        let unread = st.pending.len() - st.pos
+        if unread > st.max_buffer_bytes || more.len() > st.max_buffer_bytes - unread {
+            fail .BadFormat
+        }
+        if st.pending.len() + more.len() > st.max_buffer_bytes {
+            dx_compact_pending_force(mut st)
+        }
+    }
+    st.pending.push_bytes(more)
 }
 
 priv fn dx_find_newline(buf: [u8], from: u64) -> Option<u64> {
@@ -179,9 +211,29 @@ priv fn dx_find_newline(buf: [u8], from: u64) -> Option<u64> {
     .None
 }
 
+priv fn dx_request_refill(
+    mut st: DxStreamState,
+    refill: (u64) -> Option<Vec<u8>> fails E,
+) fails { Error, E } {
+    if st.max_buffer_bytes > 0 {
+        let unread = st.pending.len() - st.pos
+        if unread >= st.max_buffer_bytes { fail Error.BadFormat }
+        let room = st.max_buffer_bytes - unread
+        match refill(room)? {
+            .Some(more) => dx_append_pending(mut st, more)?
+            .None => { st.eof = true }
+        }
+    } else {
+        match refill(0)? {
+            .Some(more) => dx_append_pending(mut st, more)?
+            .None => { st.eof = true }
+        }
+    }
+}
+
 priv fn dx_pull_line(
     mut st: DxStreamState,
-    refill: () -> Option<Vec<u8>> fails E,
+    refill: (u64) -> Option<Vec<u8>> fails E,
 ) -> Option<Vec<u8>> fails { Error, E } {
     loop {
         if dx_find_newline(st.pending, st.pos) is .Some(nl) {
@@ -205,28 +257,18 @@ priv fn dx_pull_line(
             }
             return .None
         }
-        match refill()? {
-            .Some(more) => {
-                if !more.is_empty() { st.pending.push_bytes(more) }
-            }
-            .None => { st.eof = true }
-        }
+        dx_request_refill(mut st, refill)?
     }
 }
 
 priv fn dx_ensure_bytes(
     mut st: DxStreamState,
     need: u64,
-    refill: () -> Option<Vec<u8>> fails E,
+    refill: (u64) -> Option<Vec<u8>> fails E,
 ) -> bool fails { Error, E } {
     while st.pending.len() - st.pos < need {
         if st.eof { return false }
-        match refill()? {
-            .Some(more) => {
-                if !more.is_empty() { st.pending.push_bytes(more) }
-            }
-            .None => { st.eof = true }
-        }
+        dx_request_refill(mut st, refill)?
     }
     true
 }
@@ -234,7 +276,7 @@ priv fn dx_ensure_bytes(
 priv fn dx_skip_csv_header(
     mut st: DxStreamState,
     has_header: bool,
-    refill: () -> Option<Vec<u8>> fails E,
+    refill: (u64) -> Option<Vec<u8>> fails E,
 ) fails { Error, E } {
     if has_header && !st.header_done {
         let _ = dx_pull_line(mut st, refill)?
@@ -263,7 +305,7 @@ priv fn dx_finish_float_chunk(
 
 priv fn dx_read_next_chunk(
     mut st: DxStreamState,
-    refill: () -> Option<Vec<u8>> fails E,
+    refill: (u64) -> Option<Vec<u8>> fails E,
 ) -> Option<StreamChunk> fails { Error, E } {
     match st.format {
         .CsvFloats { num_features, num_targets, has_header, delimiter } => {
@@ -427,7 +469,7 @@ pub fn ChunkedStreamDataset.next_chunk(
     match ds.source_fn {
         .Some(src_fn) => {
             let calls = ds.chunk_calls
-            let res = try dx_read_next_chunk(mut ds.state) { =>
+            let res = try dx_read_next_chunk(mut ds.state) { _ =>
                 let idx = calls
                 calls += 1
                 match src_fn(idx) {
@@ -442,7 +484,7 @@ pub fn ChunkedStreamDataset.next_chunk(
             let .Some(buf) = ds.backing else { return .None }
             let off = ds.source_offset
             let total = buf.len()
-            let res = try dx_read_next_chunk(mut ds.state) { =>
+            let res = try dx_read_next_chunk(mut ds.state) { _ =>
                 if off >= total {
                     .None
                 } else {
@@ -508,7 +550,7 @@ pub fn stream_chunks_from(
     let st = DxStreamState.new(format, chunk_size)
     let call_idx: u64 = 0
     loop {
-        let maybe_chunk = dx_read_next_chunk(mut st) { =>
+        let maybe_chunk = dx_read_next_chunk(mut st) { _ =>
             let idx = call_idx
             call_idx += 1
             producer(idx)?
@@ -521,4 +563,265 @@ pub fn stream_chunks_from(
         }
     }
     st.records_emitted
+}
+
+// =========================================================================
+// True Out-of-Core ByteRangeSource & Bounded-Buffer StreamingChunkReader
+// =========================================================================
+
+/// Pure-Blood (`caps: []`) abstraction over an arbitrary external byte-range source
+/// (disk files, memory-mapped files, HTTP range requests, object storage, etc.).
+pub trait ByteRangeSource {
+    /// Total length in bytes if known up front, or `.None` for open-ended streams.
+    fn total_len(src: Self) -> Option<u64>
+    /// Reads up to `len` bytes starting at `offset`. Returning an empty `Vec<u8>`
+    /// signals end-of-stream (`EOF`); returning fewer than `len` bytes is treated as
+    /// a valid short read and resumed at `offset + returned.len()`.
+    fn read_range(mut src: Self, offset: u64, len: u64) -> Vec<u8> fails { Error }
+}
+
+/// In-memory `ByteRangeSource` backed by a byte buffer, tracking read telemetry
+/// (`read_calls`, `total_bytes_read`, `max_request_len`) for bounded-I/O verification.
+pub struct SliceByteSource {
+    priv data: Vec<u8>
+    priv read_calls: u64
+    priv total_bytes_read: u64
+    priv max_request_len: u64
+}
+
+pub fn SliceByteSource.new(move data: Vec<u8>) -> SliceByteSource {
+    SliceByteSource {
+        data,
+        read_calls: 0,
+        total_bytes_read: 0,
+        max_request_len: 0,
+    }
+}
+
+pub fn SliceByteSource.read_calls(src: SliceByteSource) -> u64 { src.read_calls }
+pub fn SliceByteSource.total_bytes_read(src: SliceByteSource) -> u64 { src.total_bytes_read }
+pub fn SliceByteSource.max_request_len(src: SliceByteSource) -> u64 { src.max_request_len }
+
+impl ByteRangeSource for SliceByteSource {
+    fn total_len(src: SliceByteSource) -> Option<u64> {
+        .Some(src.data.len())
+    }
+
+    fn read_range(mut src: SliceByteSource, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        src.read_calls += 1
+        if len > src.max_request_len { src.max_request_len = len }
+        if offset >= src.data.len() || len == 0 { return [] }
+        let take = std.num.min(len, src.data.len() - offset)
+        src.total_bytes_read += take
+        src.data.view_of()[offset..offset + take].to_vec()
+    }
+}
+
+/// Function-pointer adapter implementing `ByteRangeSource` for non-capturing external readers.
+@derive(Copy)
+pub struct FnByteSource {
+    priv total: Option<u64>
+    priv reader_fn: fn(u64, u64) -> Result<Vec<u8>, Error>
+}
+
+pub fn FnByteSource.new(
+    total: Option<u64>,
+    reader_fn: fn(u64, u64) -> Result<Vec<u8>, Error>,
+) -> FnByteSource {
+    FnByteSource { total, reader_fn }
+}
+
+impl ByteRangeSource for FnByteSource {
+    fn total_len(src: FnByteSource) -> Option<u64> { src.total }
+
+    fn read_range(mut src: FnByteSource, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        let f = src.reader_fn
+        match f(offset, len) {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Resumable exact byte-offset cursor for `StreamingChunkReader`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StreamCursor {
+    /// Exact byte offset in the external source where the next unread record begins.
+    pub byte_offset: u64 = 0
+    /// Cumulative decoded records emitted prior to this cursor.
+    pub records_emitted: u64 = 0
+    /// Whether a leading CSV header row has already been skipped.
+    pub header_done: bool = false
+}
+
+pub fn StreamCursor.to_json(cursor: StreamCursor) -> str {
+    std.json.encode(cursor)
+}
+
+pub fn StreamCursor.from_json(text: str) -> StreamCursor fails { Error } {
+    std.json.decode<StreamCursor>(text) catch { std.json.Bad => fail Error.BadFormat }
+}
+
+/// Out-of-core incremental streaming reader over any `ByteRangeSource` or `(offset, len)`
+/// range callback. Never holds the full source in memory: reads in windows of at most
+/// `read_window_bytes`, enforces a strict `max_buffer_bytes` ceiling on its internal
+/// scratch buffer, and maintains exact resumable byte-offset cursors.
+pub struct StreamingChunkReader {
+    priv read_window_bytes: u64
+    priv max_buffer_bytes: u64
+    priv next_read_offset: u64
+    priv peak_buffer_bytes: u64
+    priv state: DxStreamState
+}
+
+/// Creates a bounded-buffer out-of-core `StreamingChunkReader`.
+/// Requires `chunk_size >= 1`, `read_window_bytes >= 1`, and `max_buffer_bytes >= read_window_bytes`.
+pub fn StreamingChunkReader.new(
+    format: StreamFormat,
+    chunk_size: u64,
+    read_window_bytes: u64,
+    max_buffer_bytes: u64,
+) -> StreamingChunkReader fails { Error } {
+    dx_validate_stream_format(format)?
+    if chunk_size == 0 || read_window_bytes == 0 || max_buffer_bytes < read_window_bytes {
+        fail .InvalidHyperparameter
+    }
+    let st = DxStreamState.new(format, chunk_size)
+    st.max_buffer_bytes = max_buffer_bytes
+    StreamingChunkReader {
+        read_window_bytes,
+        max_buffer_bytes,
+        next_read_offset: 0,
+        peak_buffer_bytes: 0,
+        state: move st,
+    }
+}
+
+pub fn StreamingChunkReader.byte_offset(r: StreamingChunkReader) -> u64 {
+    r.state.buf_base_offset + r.state.pos
+}
+
+pub fn StreamingChunkReader.records_read(r: StreamingChunkReader) -> u64 {
+    r.state.records_emitted
+}
+
+pub fn StreamingChunkReader.buffer_bytes(r: StreamingChunkReader) -> u64 {
+    r.state.pending.len()
+}
+
+pub fn StreamingChunkReader.peak_buffer_bytes(r: StreamingChunkReader) -> u64 {
+    r.peak_buffer_bytes
+}
+
+pub fn StreamingChunkReader.max_buffer_bytes(r: StreamingChunkReader) -> u64 {
+    r.max_buffer_bytes
+}
+
+pub fn StreamingChunkReader.is_exhausted(r: StreamingChunkReader) -> bool {
+    r.state.eof && r.state.pos >= r.state.pending.len()
+}
+
+/// Captures an exact byte-offset cursor for resuming mid-stream without re-reading prior data.
+pub fn StreamingChunkReader.save_cursor(r: StreamingChunkReader) -> StreamCursor {
+    StreamCursor {
+        byte_offset: r.state.buf_base_offset + r.state.pos,
+        records_emitted: r.state.records_emitted,
+        header_done: r.state.header_done,
+    }
+}
+
+/// Seeks the reader directly to `cursor.byte_offset` and clears any buffered lookahead.
+pub fn StreamingChunkReader.restore_cursor(
+    mut r: StreamingChunkReader,
+    cursor: StreamCursor,
+) {
+    r.next_read_offset = cursor.byte_offset
+    let st = DxStreamState.new(r.state.format, r.state.chunk_size)
+    st.buf_base_offset = cursor.byte_offset
+    st.max_buffer_bytes = r.max_buffer_bytes
+    st.records_emitted = cursor.records_emitted
+    st.header_done = cursor.header_done
+    r.state = move st
+}
+
+/// Resets the reader back to byte offset 0.
+pub fn StreamingChunkReader.reset(mut r: StreamingChunkReader) {
+    r.restore_cursor(StreamCursor {})
+}
+
+/// Reads the next decoded `StreamChunk` using a capturing `(offset, len) -> Vec<u8>` callback.
+pub fn StreamingChunkReader.next_chunk_with(
+    mut r: StreamingChunkReader,
+    read_range: (u64, u64) -> Vec<u8> fails E,
+) -> Option<StreamChunk> fails { Error, E } {
+    let off = r.next_read_offset
+    let win = r.read_window_bytes
+    let cap = r.max_buffer_bytes
+    let peak = r.peak_buffer_bytes
+    defer {
+        r.next_read_offset = off
+        if r.state.pending.len() > peak { peak = r.state.pending.len() }
+        r.peak_buffer_bytes = peak
+    }
+    dx_read_next_chunk(mut r.state) { room =>
+        let want = if room > 0 { std.num.min(win, room) } else { win }
+        let bytes = read_range(off, want)?
+        if bytes.is_empty() {
+            .None
+        } else {
+            off += bytes.len()
+            let est = if room > 0 { cap - room + bytes.len() } else { bytes.len() }
+            if est > peak { peak = est }
+            .Some(move bytes)
+        }
+    }?
+}
+
+/// Reads the next decoded `StreamChunk` incrementally from any `ByteRangeSource`.
+pub fn StreamingChunkReader.next_chunk<S: ByteRangeSource>(
+    mut r: StreamingChunkReader,
+    mut source: S,
+) -> Option<StreamChunk> fails { Error } {
+    r.next_chunk_with { offset, len =>
+        source.read_range(offset, len)?
+    }?
+}
+
+/// Reads the next `(features, targets)` chunk for `.CsvFloats` or `.BinaryF32` streams.
+pub fn StreamingChunkReader.next_float_chunk<S: ByteRangeSource>(
+    mut r: StreamingChunkReader,
+    mut source: S,
+) -> Option<(Tensor, Option<Tensor>)> fails { Error } {
+    if !(r.state.format is .CsvFloats | .BinaryF32) { fail .UnsupportedDType }
+    match r.next_chunk(mut source)? {
+        .Some(.Floats { features, targets }) => .Some((move features, move targets))
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Reads the next fixed-width `[R, seq_len]` `IndexTensor` chunk for `.BinaryI64Tokens` streams.
+pub fn StreamingChunkReader.next_token_chunk<S: ByteRangeSource>(
+    mut r: StreamingChunkReader,
+    mut source: S,
+) -> Option<IndexTensor> fails { Error } {
+    if !(r.state.format is .BinaryI64Tokens) { fail .UnsupportedDType }
+    match r.next_chunk(mut source)? {
+        .Some(.Tokens(tokens)) => .Some(move tokens)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Reads the next variable-length token sequence chunk for `.CsvTokens` streams.
+pub fn StreamingChunkReader.next_sequence_chunk<S: ByteRangeSource>(
+    mut r: StreamingChunkReader,
+    mut source: S,
+) -> Option<Vec<Vec<i64>>> fails { Error } {
+    if !(r.state.format is .CsvTokens) { fail .UnsupportedDType }
+    match r.next_chunk(mut source)? {
+        .Some(.Sequences(seqs)) => .Some(move seqs)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
 }

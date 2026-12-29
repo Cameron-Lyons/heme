@@ -1,0 +1,439 @@
+/// Unit, gradcheck, and convergence tests for `Swa`, DPO, GRPO, and PPO (`rlhf.blood`).
+namespace heme
+
+// --- SWA Tests ---
+
+test "Swa computes exact running equal-weight average, respects start_step/interval, swaps and restores cleanly" {
+    let g = Graph.new()
+    let w = g.named_parameter("w", Tensor.new([2], [10.0, 20.0])?)?
+    let b = g.named_parameter("b", Tensor.scalar(100.0))?
+
+    let swa = Swa.new_with_interval(g, 2, 2)?
+    assert swa.start_step() == 2 && swa.update_interval() == 2
+    assert swa.n_averaged() == 0 && !swa.is_applied()
+
+    // Steps 0 and 1 are below start_step -> skipped.
+    assert !swa.maybe_update(g, 0)?
+    assert !swa.maybe_update(g, 1)?
+    assert swa.n_averaged() == 0
+
+    // Step 2: first sample [1.0, 5.0], 2.0 -> avg = [1.0, 5.0], 2.0.
+    g.assign(w, Tensor.new([2], [1.0, 5.0])?)?
+    g.assign(b, Tensor.scalar(2.0))?
+    assert swa.maybe_update(g, 2)?
+    assert swa.n_averaged() == 1
+    assert swa.averaged_values()[0].data().eq([1.0, 5.0])
+    assert swa.averaged_values()[1].data().eq([2.0])
+
+    // Step 3: off-interval -> skipped.
+    g.assign(w, Tensor.new([2], [999.0, 999.0])?)?
+    assert !swa.maybe_update(g, 3)?
+    assert swa.n_averaged() == 1
+
+    // Step 4: second sample [3.0, 9.0], 6.0 -> avg = [2.0, 7.0], 4.0.
+    g.assign(w, Tensor.new([2], [3.0, 9.0])?)?
+    g.assign(b, Tensor.scalar(6.0))?
+    assert swa.maybe_update(g, 4)?
+    assert swa.n_averaged() == 2
+    assert test_close_abs(swa.averaged_values()[0].at([0])?, 2.0, 1.0e-6)
+    assert test_close_abs(swa.averaged_values()[0].at([1])?, 7.0, 1.0e-6)
+    assert test_close_abs(swa.averaged_values()[1].item()?, 4.0, 1.0e-6)
+
+    // Step 6: third sample [5.0, 10.0], 10.0 -> avg = [3.0, 8.0], 6.0.
+    g.assign(w, Tensor.new([2], [5.0, 10.0])?)?
+    g.assign(b, Tensor.scalar(10.0))?
+    assert swa.maybe_update(g, 6)?
+    assert swa.n_averaged() == 3
+    assert test_close_abs(swa.averaged_values()[0].at([0])?, 3.0, 1.0e-6)
+    assert test_close_abs(swa.averaged_values()[0].at([1])?, 8.0, 1.0e-6)
+    assert test_close_abs(swa.averaged_values()[1].item()?, 6.0, 1.0e-6)
+
+    // Move live weights to [50.0, 60.0], 70.0; apply_to swaps in SWA; double apply_to keeps live backup.
+    g.assign(w, Tensor.new([2], [50.0, 60.0])?)?
+    g.assign(b, Tensor.scalar(70.0))?
+    swa.apply_to(mut g)?
+    assert swa.is_applied()
+    assert test_close_abs(g.read(w)?.at([0])?, 3.0, 1.0e-6)
+    assert test_close_abs(g.read(b)?.item()?, 6.0, 1.0e-6)
+    swa.apply_to(mut g)?
+    assert test_close_abs(g.read(w)?.at([0])?, 3.0, 1.0e-6)
+
+    // Serialize SWA state while applied (verifies CRC32, backup preservation, and corruption check).
+    let snap = swa.save_state()?
+    let swa2 = Swa.new(g, 0)?
+    swa2.load_state(snap)?
+    assert swa2.is_applied() && swa2.n_averaged() == 3 && swa2.start_step() == 2 && swa2.update_interval() == 2
+    swa2.restore(mut g)?
+    assert !swa2.is_applied()
+    assert g.read(w)?.data().eq([50.0, 60.0])
+    assert g.read(b)?.item()? == 70.0
+
+    // Corrupted byte fails CRC32 atomically.
+    let bad = snap.clone()
+    bad[10] = bad[10] ^ 0xFFu8
+    assert (try swa2.load_state(bad)) is .Err(.BadCheckpoint)
+
+    // StateDict round-trip.
+    let sd = swa.state_dict(g)?
+    assert sd.contains("w") && sd.contains("b")
+    let swa3 = Swa.new(g, 1)?
+    swa3.load_state_dict(g, sd)?
+    assert test_close_abs(swa3.averaged_values()[0].at([0])?, 3.0, 1.0e-6)
+    assert test_close_abs(swa3.averaged_values()[1].item()?, 6.0, 1.0e-6)
+
+    // Validation errors.
+    assert (try Swa.new_with_interval(g, 0, 0)) is .Err(.InvalidHyperparameter)
+    assert (try Swa.new_for_params(g, [w, w], 0, 1)) is .Err(.InvalidHyperparameter)
+    swa.reset()
+    assert swa.n_averaged() == 0
+}
+
+// --- DPO Tests ---
+
+test "DPO Graph.dpo_loss matches eager dpo_loss, passes finite-difference gradcheck, and DpoTrainer improves reward margin" {
+    let pc_vals = [-1.2f32, -2.5, -0.8, -1.7]
+    let pr_vals = [-2.0f32, -1.5, -1.4, -1.1]
+    let rc_vals = [-1.5f32, -2.0, -1.0, -1.5]
+    let rr_vals = [-1.8f32, -1.7, -1.2, -1.4]
+
+    let cfg = DpoConfig { beta: 0.25, label_smoothing: 0.1, reference_free: false }
+    let eager = dpo_loss(
+        Tensor.new([4], pc_vals)?,
+        Tensor.new([4], pr_vals)?,
+        Tensor.new([4], rc_vals)?,
+        Tensor.new([4], rr_vals)?,
+        cfg,
+    )?
+
+    let g = Graph.new()
+    let pc = g.parameter(Tensor.new([4], pc_vals)?)
+    let pr = g.parameter(Tensor.new([4], pr_vals)?)
+    let rc = g.data(Tensor.new([4], rc_vals)?)
+    let rr = g.data(Tensor.new([4], rr_vals)?)
+    let loss = g.dpo_loss(pc, pr, rc, rr, cfg)?
+    g.forward()?
+    assert test_close_abs(g.read(loss)?.item()?, eager.loss, 1.0e-5)
+
+    // Verify reward margins and accuracy:
+    // margins = 0.25 * [(-1.2 - -2.0) - (-1.5 - -1.8), (-2.5 - -1.5) - (-2.0 - -1.7), (-0.8 - -1.4) - (-1.0 - -1.2), (-1.7 - -1.1) - (-1.5 - -1.4)]
+    // = 0.25 * [0.5, -0.7, 0.4, -0.5] -> 2 positive, 2 negative => accuracy = 0.5!
+    assert test_close_abs(eager.reward_accuracy, 0.5, 1.0e-6)
+    assert test_close_abs(eager.reward_margin_mean, 0.25 * (0.5 - 0.7 + 0.4 - 0.5) / 4.0, 1.0e-5)
+
+    // Finite-difference gradcheck on pc and pr.
+    let grads = g.backward(loss)?
+    let g_pc_node = grads.get(pc)?
+    let g_pr_node = grads.get(pr)?
+    g.forward()?
+    let ana_pc = g.read(g_pc_node)?.data().to_vec()
+    let ana_pr = g.read(g_pr_node)?.data().to_vec()
+    let eps: f32 = 1.0e-3
+    for i in 0..4 {
+        let p_plus = pc_vals
+        p_plus[i] += eps
+        let p_minus = pc_vals
+        p_minus[i] -= eps
+        let l_plus = dpo_loss(
+            Tensor.new([4], p_plus)?, Tensor.new([4], pr_vals)?,
+            Tensor.new([4], rc_vals)?, Tensor.new([4], rr_vals)?, cfg,
+        )?.loss
+        let l_minus = dpo_loss(
+            Tensor.new([4], p_minus)?, Tensor.new([4], pr_vals)?,
+            Tensor.new([4], rc_vals)?, Tensor.new([4], rr_vals)?, cfg,
+        )?.loss
+        let num_g = (l_plus - l_minus) / (2.0 * eps)
+        assert test_close_abs(ana_pc[i], num_g, 5.0e-4)
+
+        let r_plus = pr_vals
+        r_plus[i] += eps
+        let r_minus = pr_vals
+        r_minus[i] -= eps
+        let rl_plus = dpo_loss(
+            Tensor.new([4], pc_vals)?, Tensor.new([4], r_plus)?,
+            Tensor.new([4], rc_vals)?, Tensor.new([4], rr_vals)?, cfg,
+        )?.loss
+        let rl_minus = dpo_loss(
+            Tensor.new([4], pc_vals)?, Tensor.new([4], r_minus)?,
+            Tensor.new([4], rc_vals)?, Tensor.new([4], rr_vals)?, cfg,
+        )?.loss
+        let num_rg = (rl_plus - rl_minus) / (2.0 * eps)
+        assert test_close_abs(ana_pr[i], num_rg, 5.0e-4)
+    }
+
+    // DpoTrainer trains linear scorer to prefer chosen over rejected sequences!
+    let gt = Graph.new()
+    let w = gt.parameter(Tensor.zeros([2, 1])?)
+    let x_chosen = gt.data(Tensor.new([4, 2], [1.0, 0.2, 0.9, 0.1, 1.2, -0.1, 0.8, 0.3])?)
+    let x_rejected = gt.data(Tensor.new([4, 2], [-1.0, 0.1, -0.8, -0.2, -1.1, 0.2, -0.9, -0.1])?)
+    let pi_c = gt.squeeze(gt.matmul(x_chosen, w)?, 1)?
+    let pi_r = gt.squeeze(gt.matmul(x_rejected, w)?, 1)?
+    let ref_c = gt.data(Tensor.zeros([4])?)
+    let ref_r = gt.data(Tensor.zeros([4])?)
+    let dpo = DpoTrainer.new(
+        mut gt, pi_c, pi_r, ref_c, ref_r,
+        DpoConfig { beta: 0.5 }, .Adam { lr: 0.2 }, TrainConfig {},
+    )?
+    let m0 = dpo.eval_step(mut gt)?
+    let last = m0
+    for _ in 0..25 { last = dpo.step(mut gt)? }
+    let m_end = dpo.eval_step(mut gt)?
+    assert dpo.steps() == 25
+    assert m_end.loss < m0.loss * 0.2
+    assert m_end.reward_margin_mean > 1.0
+    assert m_end.reward_accuracy == 1.0
+    assert last.loss.is_finite()
+
+    // Reference-free mode and validation errors.
+    let rf_cfg = DpoConfig { beta: 0.1, reference_free: true }
+    let rf_m = dpo_loss(
+        Tensor.new([2], [0.5, -0.2])?, Tensor.new([2], [-0.5, 0.2])?,
+        Tensor.new([2], [99.0, -99.0])?, Tensor.new([2], [-50.0, 50.0])?, rf_cfg,
+    )?
+    assert test_close_abs(rf_m.reward_accuracy, 0.5, 1.0e-6)
+    assert (try dpo_loss(
+        Tensor.new([2], [0.0, 0.0])?, Tensor.new([2], [0.0, 0.0])?,
+        Tensor.new([2], [0.0, 0.0])?, Tensor.new([2], [0.0, 0.0])?,
+        DpoConfig { beta: 0.0 },
+    )) is .Err(.InvalidHyperparameter)
+}
+
+// --- GRPO Tests ---
+
+test "GRPO group advantages, Graph.grpo_loss parity + gradcheck, and GrpoTrainer convergence" {
+    // 2 prompts x 4 completions each.
+    let rewards = Tensor.new([2, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0])?
+    let adv = grpo_group_advantages(rewards, 1.0e-6, true)?
+    assert adv.shape().eq([2, 4])
+    // Group 0 mean = 2.5, std = sqrt(1.25) ~= 1.118034; sum of advantages == 0.
+    let sum0 = adv.at([0, 0])? + adv.at([0, 1])? + adv.at([0, 2])? + adv.at([0, 3])?
+    assert sum0.abs() < 1.0e-5
+    assert adv.at([0, 3])? > adv.at([0, 0])?
+    // Group 1 all equal -> all advantages == 0 without NaN!
+    for j in 0..4 { assert test_close_abs(adv.at([1, j])?, 0.0, 1.0e-6) }
+
+    // Dr.GRPO (normalize_std = false) subtracts only mean.
+    let adv_unnorm = grpo_group_advantages(Tensor.new([4], [1.0, 2.0, 3.0, 4.0])?, 1.0e-6, false)?
+    assert test_close_abs(adv_unnorm.at([0])?, -1.5, 1.0e-6)
+    assert test_close_abs(adv_unnorm.at([3])?, 1.5, 1.0e-6)
+
+    // Parity between Graph.grpo_loss and eager grpo_loss with mask + clipping + KL penalty.
+    let pl_vals = [-1.0f32, -0.5, -2.0, -1.3]
+    let ol_vals = [-1.05f32, -0.9, -1.8, -1.2]
+    let rl_vals = [-1.1f32, -0.7, -1.9, -1.0]
+    let adv_vals = [1.2f32, 0.8, -1.0, 0.5]
+    let mask_vals = [1.0f32, 1.0, 1.0, 0.0]
+    let cfg = GrpoConfig { clip_eps: 0.2, clip_eps_high: 0.25, kl_beta: 0.1 }
+
+    let eager = grpo_loss(
+        Tensor.new([4], pl_vals)?,
+        Tensor.new([4], ol_vals)?,
+        Tensor.new([4], rl_vals)?,
+        Tensor.new([4], adv_vals)?,
+        .Some(Tensor.new([4], mask_vals)?),
+        cfg,
+    )?
+    // Index 1 has ratio = exp(0.4) ~= 1.4918 > 1.25 -> clipped! 1 of 3 active items clipped.
+    assert test_close_abs(eager.clip_fraction, 1.0 / 3.0, 1.0e-5)
+    assert eager.kl_mean >= 0.0
+
+    let g = Graph.new()
+    let pl = g.parameter(Tensor.new([4], pl_vals)?)
+    let ol = g.data(Tensor.new([4], ol_vals)?)
+    let rl = g.data(Tensor.new([4], rl_vals)?)
+    let ad = g.data(Tensor.new([4], adv_vals)?)
+    let mk = g.data(Tensor.new([4], mask_vals)?)
+    let loss = g.grpo_loss(pl, ol, rl, ad, .Some(mk), cfg)?
+    g.forward()?
+    assert test_close_abs(g.read(loss)?.item()?, eager.loss, 1.0e-5)
+
+    // Gradcheck on pl (including masked element i=3 having exact 0 gradient!).
+    let grads = g.backward(loss)?
+    let g_pl_node = grads.get(pl)?
+    g.forward()?
+    let ana = g.read(g_pl_node)?.data().to_vec()
+    assert test_close_abs(ana[3], 0.0, 1.0e-6)
+    let eps: f32 = 1.0e-3
+    for i in 0..3 {
+        let p_plus = pl_vals
+        p_plus[i] += eps
+        let p_minus = pl_vals
+        p_minus[i] -= eps
+        let lp = grpo_loss(
+            Tensor.new([4], p_plus)?, Tensor.new([4], ol_vals)?,
+            Tensor.new([4], rl_vals)?, Tensor.new([4], adv_vals)?,
+            .Some(Tensor.new([4], mask_vals)?), cfg,
+        )?.loss
+        let lm = grpo_loss(
+            Tensor.new([4], p_minus)?, Tensor.new([4], ol_vals)?,
+            Tensor.new([4], rl_vals)?, Tensor.new([4], adv_vals)?,
+            .Some(Tensor.new([4], mask_vals)?), cfg,
+        )?.loss
+        assert test_close_abs(ana[i], (lp - lm) / (2.0 * eps), 1.0e-3)
+    }
+
+    // GrpoTrainer moves policy logps toward high-advantage actions while KL anchors near ref.
+    let gt = Graph.new()
+    let theta = gt.parameter(Tensor.new([4], [-1.0, -1.0, -1.0, -1.0])?)
+    let old_n = gt.data(Tensor.new([4], [-1.0, -1.0, -1.0, -1.0])?)
+    let ref_n = gt.data(Tensor.new([4], [-1.0, -1.0, -1.0, -1.0])?)
+    let adv_n = gt.data(Tensor.new([4], [1.5, 0.5, -0.5, -1.5])?)
+    let grpo = GrpoTrainer.new(
+        mut gt, theta, old_n, ref_n, adv_n, .None,
+        GrpoConfig { clip_eps: 0.2, clip_eps_high: 0.2, kl_beta: 0.05 },
+        .Adam { lr: 0.05 },
+        TrainConfig {},
+    )?
+    let g0 = grpo.eval_step(mut gt)?
+    for _ in 0..10 { let _ = grpo.step(mut gt)? }
+    let g1 = grpo.eval_step(mut gt)?
+    assert grpo.steps() == 10
+    assert g1.loss < g0.loss
+    let trained = gt.read(theta)?.data()
+    assert trained[0] > trained[3]
+}
+
+// --- PPO + GAE + Adaptive KL Controller Tests ---
+
+test "compute_gae matches hand-computed GAE-lambda across terminal boundaries and batches" {
+    // 1D rollout T=3 with terminal at t=1:
+    // r = [1, 2, 3], v = [0.5, 1.0, 1.5], done = [0, 1, 0], next_v = 2.0, gamma = 0.9, lam = 0.8
+    // t=2: delta2 = 3 + 0.9*2.0*1 - 1.5 = 3.3; A2 = 3.3; R2 = 4.8
+    // t=1: done=1 => non_term=0 => delta1 = 2 + 0 - 1.0 = 1.0; A1 = 1.0; R1 = 2.0
+    // t=0: delta0 = 1 + 0.9*1.0*1 - 0.5 = 1.4; A0 = 1.4 + 0.9*0.8*1.0 = 2.12; R0 = 2.62
+    let (adv, ret) = compute_gae(
+        Tensor.new([3], [1.0, 2.0, 3.0])?,
+        Tensor.new([3], [0.5, 1.0, 1.5])?,
+        Tensor.new([3], [0.0, 1.0, 0.0])?,
+        Tensor.scalar(2.0),
+        0.9,
+        0.8,
+    )?
+    assert test_close_abs(adv.at([2])?, 3.3, 1.0e-5)
+    assert test_close_abs(adv.at([1])?, 1.0, 1.0e-5)
+    assert test_close_abs(adv.at([0])?, 2.12, 1.0e-5)
+    assert test_close_abs(ret.at([2])?, 4.8, 1.0e-5)
+    assert test_close_abs(ret.at([1])?, 2.0, 1.0e-5)
+    assert test_close_abs(ret.at([0])?, 2.62, 1.0e-5)
+
+    // Batched [2, 3] GAE verifies independent batch lanes.
+    let (badv, bret) = compute_gae(
+        Tensor.new([2, 3], [1.0, 2.0, 3.0, 0.0, 0.0, 1.0])?,
+        Tensor.new([2, 3], [0.5, 1.0, 1.5, 0.0, 0.0, 0.0])?,
+        Tensor.new([2, 3], [0.0, 1.0, 0.0, 0.0, 0.0, 1.0])?,
+        Tensor.new([2], [2.0, 99.0])?,
+        0.9,
+        0.8,
+    )?
+    assert test_close_abs(badv.at([0, 0])?, 2.12, 1.0e-5)
+    assert test_close_abs(badv.at([1, 2])?, 1.0, 1.0e-5)
+    assert test_close_abs(badv.at([1, 1])?, 0.72, 1.0e-5)
+    assert test_close_abs(bret.at([1, 0])?, 0.5184, 1.0e-4)
+
+    let norm = normalize_advantages(adv, 1.0e-8)?
+    let mean = (norm.at([0])? + norm.at([1])? + norm.at([2])?) / 3.0
+    assert mean.abs() < 1.0e-5
+}
+
+test "PPO clip/value loss parity, gradcheck, AdaptiveKlController, and PpoTrainer step" {
+    let pl_vals = [-1.0f32, -0.7, -1.5, -1.1]
+    let ol_vals = [-1.0f32, -1.0, -1.2, -1.1]
+    let adv_vals = [1.0f32, 1.5, -0.8, 0.2]
+    let val_vals = [1.4f32, 0.5, 2.1, -0.3]
+    let old_val_vals = [1.0f32, 0.6, 1.7, -0.2]
+    let ret_vals = [1.2f32, 0.9, 1.5, -0.5]
+
+    let (e_pol, e_clip, e_kl) = ppo_clip_loss(
+        Tensor.new([4], pl_vals)?,
+        Tensor.new([4], ol_vals)?,
+        Tensor.new([4], adv_vals)?,
+        0.2,
+        .None,
+    )?
+    let e_vf = ppo_value_loss(
+        Tensor.new([4], val_vals)?,
+        Tensor.new([4], old_val_vals)?,
+        Tensor.new([4], ret_vals)?,
+        .Some(0.2),
+        .None,
+    )?
+    assert e_clip > 0.0 && e_kl >= 0.0 && e_vf > 0.0
+
+    let g = Graph.new()
+    let pl = g.parameter(Tensor.new([4], pl_vals)?)
+    let ol = g.data(Tensor.new([4], ol_vals)?)
+    let adv = g.data(Tensor.new([4], adv_vals)?)
+    let v = g.parameter(Tensor.new([4], val_vals)?)
+    let ov = g.data(Tensor.new([4], old_val_vals)?)
+    let r = g.data(Tensor.new([4], ret_vals)?)
+    let pol_node = g.ppo_clip_loss(pl, ol, adv, 0.2, .None)?
+    let vf_node = g.ppo_value_loss(v, ov, r, .Some(0.2), .None)?
+    let total_node = g.add(pol_node, vf_node)?
+    g.forward()?
+    assert test_close_abs(g.read(pol_node)?.item()?, e_pol, 1.0e-5)
+    assert test_close_abs(g.read(vf_node)?.item()?, e_vf, 1.0e-5)
+
+    // Finite-difference gradcheck on value loss.
+    let grads = g.backward(total_node)?
+    let g_v_node = grads.get(v)?
+    g.forward()?
+    let ana_v = g.read(g_v_node)?.data().to_vec()
+    let eps: f32 = 1.0e-3
+    for i in 0..4 {
+        let vp = val_vals
+        vp[i] += eps
+        let vm = val_vals
+        vm[i] -= eps
+        let lp = ppo_value_loss(
+            Tensor.new([4], vp)?, Tensor.new([4], old_val_vals)?,
+            Tensor.new([4], ret_vals)?, .Some(0.2), .None,
+        )?
+        let lm = ppo_value_loss(
+            Tensor.new([4], vm)?, Tensor.new([4], old_val_vals)?,
+            Tensor.new([4], ret_vals)?, .Some(0.2), .None,
+        )?
+        assert test_close_abs(ana_v[i], (lp - lm) / (2.0 * eps), 1.0e-3)
+    }
+
+    // AdaptiveKlController increases beta when KL > target and decreases when KL < target.
+    let kl_ctrl = AdaptiveKlController.new(0.1, 0.02, 100.0, 1.0e-4, 10.0)?
+    let higher = kl_ctrl.update(0.05, 50)
+    assert higher > 0.1
+    let lower = kl_ctrl.update(0.005, 50)
+    assert lower < higher
+
+    // PpoTrainer updates policy + value params and dynamically adapts kl_coef!
+    let gp = Graph.new()
+    let p_pl = gp.parameter(Tensor.new([4], [-1.0, -0.7, -1.5, -1.1])?)
+    let p_ol = gp.data(Tensor.new([4], [-1.0, -1.0, -1.2, -1.1])?)
+    let p_adv = gp.data(Tensor.new([4], [1.0, 1.5, -0.8, 0.2])?)
+    let p_v = gp.parameter(Tensor.new([4], [1.4, 0.5, 2.1, -0.3])?)
+    let p_ov = gp.data(Tensor.new([4], [1.0, 0.6, 1.7, -0.2])?)
+    let p_ret = gp.data(Tensor.new([4], [1.2, 0.9, 1.5, -0.5])?)
+    let p_ent = gp.data(Tensor.new([4], [0.5, 0.6, 0.7, 0.4])?)
+    let ppo = PpoTrainer.new(
+        mut gp,
+        p_pl, p_ol, p_adv, p_v, p_ov, p_ret,
+        .Some(p_ent),
+        .None,
+        PpoConfig {
+            clip_eps: 0.2,
+            value_clip_eps: .Some(0.2),
+            vf_coef: 0.5,
+            entropy_coef: 0.01,
+            kl_coef: 0.2,
+            target_kl: .Some(0.005),
+            kl_horizon: 10.0,
+        },
+        .Adam { lr: 0.05 },
+        TrainConfig {},
+    )?
+    let p0 = ppo.eval_step(mut gp)?
+    assert test_close_abs(p0.entropy_mean, 0.55, 1.0e-5)
+    assert test_close_abs(ppo.kl_coef(), 0.2, 1.0e-6)
+    let m1 = ppo.step(mut gp)?
+    assert ppo.steps() == 1
+    assert m1.kl_coef > 0.2
+    for _ in 0..15 { let _ = ppo.step(mut gp)? }
+    let p_end = ppo.eval_step(mut gp)?
+    assert p_end.value_loss < p0.value_loss
+}

@@ -1,0 +1,1479 @@
+/// Pure-Blood media and archive decoders/encoders (`caps: []`):
+/// - WebDataset TAR (USTAR/PAX streaming with stem-key sample grouping)
+/// - Images -> NHWC `Tensor` (`[H, W, C]` in `[0, 1]`): PPM/PGM (P5/P6), BMP (24/32-bit),
+///   and PNG (signature, IHDR/PLTE/tRNS/IDAT/IEND, pure-Blood RFC 1950/1951 zlib/DEFLATE
+///   with stored/fixed/dynamic Huffman blocks + all 5 scanline unfilters None/Sub/Up/Average/Paeth)
+/// - Audio -> `[samples, channels]` `Tensor` + sample rate: WAV (RIFF/WAVE PCM 8/16/24/32-bit & IEEE float32)
+namespace heme
+
+// =========================================================================
+// 1. Pure-Blood RFC 1950 (zlib) + RFC 1951 (DEFLATE) Codec
+// =========================================================================
+
+priv const ADLER32_MOD: u32 = 65521u32
+priv const DEFLATE_MAX_BITS: u64 = 15
+
+/// Computes the RFC 1950 Adler-32 checksum of `data`.
+pub fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    for b in data {
+        s1 = (s1 + b.to_u32()) % ADLER32_MOD
+        s2 = (s2 + s1) % ADLER32_MOD
+    }
+    (s2 << 16) | s1
+}
+
+@derive(Copy)
+priv struct DeflateBitReader {
+    priv pos: u64
+    priv bits: u64
+    priv nbits: u64
+}
+
+priv fn DeflateBitReader.new() -> DeflateBitReader {
+    DeflateBitReader { pos: 0, bits: 0, nbits: 0 }
+}
+
+priv fn def_ensure_bits(mut br: DeflateBitReader, data: [u8], need: u64) fails { Error } {
+    while br.nbits < need {
+        if br.pos >= data.len() { fail .BadFormat }
+        br.bits = br.bits | (data[br.pos].to_u64() << br.nbits)
+        br.pos += 1
+        br.nbits += 8
+    }
+}
+
+priv fn def_read_bits(mut br: DeflateBitReader, data: [u8], n: u64) -> u32 fails { Error } {
+    if n == 0 { return 0u32 }
+    def_ensure_bits(mut br, data, n)?
+    let mask = (1u64 << n) - 1u64
+    let val = (br.bits & mask).to_u32()
+    br.bits = br.bits >> n
+    br.nbits -= n
+    val
+}
+
+priv fn def_align_byte(mut br: DeflateBitReader) {
+    let drop = br.nbits & 7u64
+    br.bits = br.bits >> drop
+    br.nbits -= drop
+}
+
+priv fn def_read_aligned_u16_le(mut br: DeflateBitReader, data: [u8]) -> u16 fails { Error } {
+    let lo = def_read_bits(mut br, data, 8)?
+    let hi = def_read_bits(mut br, data, 8)?
+    (lo | (hi << 8)).to_u16()
+}
+
+priv struct DeflateHuffTree {
+    priv counts: Vec<u32>
+    priv first_code: Vec<u32>
+    priv first_sym: Vec<u64>
+    priv symbols: Vec<u16>
+    priv max_bits: u64
+}
+
+priv fn def_build_huff_tree(lengths: [u8]) -> DeflateHuffTree fails { Error } {
+    let counts = Vec.filled(DEFLATE_MAX_BITS + 1, 0u32)
+    let max_bits: u64 = 0
+    for l in lengths {
+        let lu = l.to_u64()
+        if lu > DEFLATE_MAX_BITS { fail .BadFormat }
+        if lu > 0 {
+            counts[lu] += 1u32
+            if lu > max_bits { max_bits = lu }
+        }
+    }
+    let first_code = Vec.filled(DEFLATE_MAX_BITS + 1, 0u32)
+    let first_sym = Vec.filled(DEFLATE_MAX_BITS + 1, 0u64)
+    let code: u32 = 0u32
+    let total_syms: u64 = 0
+    let left: i64 = 1i64
+    for bits in 1..=DEFLATE_MAX_BITS {
+        left = left * 2i64 - counts[bits].to_i64()
+        if left < 0i64 { fail .BadFormat }
+        first_code[bits] = code
+        first_sym[bits] = total_syms
+        code = (code + counts[bits]) << 1
+        total_syms += counts[bits].to_u64()
+    }
+    let symbols = Vec.filled(total_syms, 0u16)
+    let offsets = first_sym.clone()
+    for sym in 0..lengths.len() {
+        let lu = lengths[sym].to_u64()
+        if lu > 0 {
+            symbols[offsets[lu]] = sym.to_u16()
+            offsets[lu] += 1
+        }
+    }
+    DeflateHuffTree { counts, first_code, first_sym, symbols, max_bits }
+}
+
+priv fn def_decode_sym(
+    mut br: DeflateBitReader,
+    data: [u8],
+    tree: DeflateHuffTree,
+) -> u16 fails { Error } {
+    if tree.max_bits == 0 { fail .BadFormat }
+    let code: u32 = 0u32
+    for len in 1..=tree.max_bits {
+        let bit = def_read_bits(mut br, data, 1)?
+        code = (code << 1) | bit
+        let cnt = tree.counts[len]
+        if cnt > 0u32 && code >= tree.first_code[len] {
+            let diff = code - tree.first_code[len]
+            if diff < cnt {
+                return tree.symbols[tree.first_sym[len] + diff.to_u64()]
+            }
+        }
+    }
+    fail .BadFormat
+}
+
+priv fn def_fixed_trees() -> (DeflateHuffTree, DeflateHuffTree) fails { Error } {
+    let lit_lens = Vec.filled(288, 0u8)
+    for i in 0..144 { lit_lens[i] = 8u8 }
+    for i in 144..256 { lit_lens[i] = 9u8 }
+    for i in 256..280 { lit_lens[i] = 7u8 }
+    for i in 280..288 { lit_lens[i] = 8u8 }
+    let dist_lens = Vec.filled(32, 5u8)
+    (def_build_huff_tree(lit_lens)?, def_build_huff_tree(dist_lens)?)
+}
+
+priv fn def_read_dynamic_trees(
+    mut br: DeflateBitReader,
+    data: [u8],
+) -> (DeflateHuffTree, DeflateHuffTree) fails { Error } {
+    let hlit = def_read_bits(mut br, data, 5)?.to_u64() + 257
+    let hdist = def_read_bits(mut br, data, 5)?.to_u64() + 1
+    let hclen = def_read_bits(mut br, data, 4)?.to_u64() + 4
+    if hlit > 286 || hdist > 30 { fail .BadFormat }
+
+    let cl_order: [u64; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ]
+    let cl_lens = Vec.filled(19, 0u8)
+    for i in 0..hclen {
+        cl_lens[cl_order[i]] = def_read_bits(mut br, data, 3)?.to_u8()
+    }
+    let cl_tree = def_build_huff_tree(cl_lens)?
+
+    let total = hlit + hdist
+    let all_lens = Vec.filled(total, 0u8)
+    let idx: u64 = 0
+    while idx < total {
+        let sym = def_decode_sym(mut br, data, cl_tree)?.to_u64()
+        if sym < 16 {
+            all_lens[idx] = sym.to_u8()
+            idx += 1
+        } else if sym == 16 {
+            if idx == 0 { fail .BadFormat }
+            let rep = def_read_bits(mut br, data, 2)?.to_u64() + 3
+            if idx + rep > total { fail .BadFormat }
+            let prev = all_lens[idx - 1]
+            for _ in 0..rep {
+                all_lens[idx] = prev
+                idx += 1
+            }
+        } else if sym == 17 {
+            let rep = def_read_bits(mut br, data, 3)?.to_u64() + 3
+            if idx + rep > total { fail .BadFormat }
+            for _ in 0..rep {
+                all_lens[idx] = 0u8
+                idx += 1
+            }
+        } else if sym == 18 {
+            let rep = def_read_bits(mut br, data, 7)?.to_u64() + 11
+            if idx + rep > total { fail .BadFormat }
+            for _ in 0..rep {
+                all_lens[idx] = 0u8
+                idx += 1
+            }
+        } else {
+            fail .BadFormat
+        }
+    }
+    if all_lens[256] == 0u8 { fail .BadFormat }
+    let lit_tree = def_build_huff_tree(all_lens.view_of()[0..hlit])?
+    let dist_tree = def_build_huff_tree(all_lens.view_of()[hlit..total])?
+    (move lit_tree, move dist_tree)
+}
+
+priv fn def_decode_huff_block(
+    mut br: DeflateBitReader,
+    data: [u8],
+    lit_tree: DeflateHuffTree,
+    dist_tree: DeflateHuffTree,
+    mut out: Vec<u8>,
+) fails { Error } {
+    let len_base: [u64; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ]
+    let len_extra: [u64; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ]
+    let dist_base: [u64; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+        8193, 12289, 16385, 24577,
+    ]
+    let dist_extra: [u64; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ]
+
+    loop {
+        let sym = def_decode_sym(mut br, data, lit_tree)?.to_u64()
+        if sym < 256 {
+            out.push_byte(sym.to_u8())
+        } else if sym == 256 {
+            break
+        } else if sym <= 285 {
+            let lidx = sym - 257
+            let length = len_base[lidx] + def_read_bits(mut br, data, len_extra[lidx])?.to_u64()
+            let dsym = def_decode_sym(mut br, data, dist_tree)?.to_u64()
+            if dsym >= 30 { fail .BadFormat }
+            let dist = dist_base[dsym] + def_read_bits(mut br, data, dist_extra[dsym])?.to_u64()
+            if dist == 0 || dist > out.len() { fail .BadFormat }
+            for _ in 0..length {
+                let b = out[out.len() - dist]
+                out.push_byte(b)
+            }
+        } else {
+            fail .BadFormat
+        }
+    }
+}
+
+/// Pure-Blood RFC 1951 raw DEFLATE decompressor (stored, fixed Huffman, and dynamic Huffman blocks).
+/// Returns `(decompressed_bytes, bytes_consumed_from_input)`.
+pub fn inflate_deflate(data: [u8]) -> (Vec<u8>, u64) fails { Error } {
+    let br = DeflateBitReader.new()
+    let out: Vec<u8> = []
+    loop {
+        let bfinal = def_read_bits(mut br, data, 1)?
+        let btype = def_read_bits(mut br, data, 2)?
+        if btype == 0u32 {
+            def_align_byte(mut br)
+            let len = def_read_aligned_u16_le(mut br, data)?.to_u64()
+            let nlen = def_read_aligned_u16_le(mut br, data)?.to_u64()
+            if (len ^ 0xFFFFu64) != nlen { fail .BadFormat }
+            // Drain any already-buffered full bytes first, then copy directly from data.
+            let rem = len
+            while rem > 0 && br.nbits >= 8 {
+                let b = def_read_bits(mut br, data, 8)?.to_u8()
+                out.push_byte(b)
+                rem -= 1
+            }
+            if rem > data.len() - br.pos { fail .BadFormat }
+            if rem > 0 {
+                out.push_bytes(data[br.pos..br.pos + rem])
+                br.pos += rem
+            }
+        } else if btype == 1u32 {
+            let (lt, dt) = def_fixed_trees()?
+            def_decode_huff_block(mut br, data, lt, dt, mut out)?
+        } else if btype == 2u32 {
+            let (lt, dt) = def_read_dynamic_trees(mut br, data)?
+            def_decode_huff_block(mut br, data, lt, dt, mut out)?
+        } else {
+            fail .BadFormat
+        }
+        if bfinal != 0u32 { break }
+    }
+    def_align_byte(mut br)
+    let consumed = br.pos - (br.nbits / 8)
+    (move out, consumed)
+}
+
+/// Pure-Blood RFC 1950 zlib decompressor (validates CMF/FLG check bits, inflates DEFLATE stream,
+/// and verifies trailing big-endian Adler-32 checksum).
+pub fn decompress_zlib(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() < 6 { fail .BadFormat }
+    let cmf = data[0].to_u32()
+    let flg = data[1].to_u32()
+    if (cmf & 0x0Fu32) != 8u32 || (cmf >> 4) > 7u32 { fail .BadFormat }
+    if ((cmf * 256u32 + flg) % 31u32) != 0u32 { fail .BadFormat }
+    if (flg & 0x20u32) != 0u32 { fail .UnsupportedOp }
+    let deflate_slice = data[2..data.len() - 4]
+    let (out, consumed) = inflate_deflate(deflate_slice)?
+    if 2 + consumed + 4 > data.len() { fail .BadFormat }
+    let expected_adler = std.bytes.load_u32_be(data, 2 + consumed)
+    if adler32(out) != expected_adler { fail .BadFormat }
+    out
+}
+
+/// Encodes `payload` into a spec-compliant RFC 1950 zlib stream using RFC 1951 stored DEFLATE blocks.
+pub fn compress_zlib_stored(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 16)
+    // CMF = 0x78 (DEFLATE, 32 KiB window), FLG = 0x01 ((0x78 * 256 + 0x01) % 31 == 0).
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    let pos: u64 = 0
+    let total = payload.len()
+    loop {
+        let rem = total - pos
+        let take = std.num.min(rem, 65535u64)
+        let is_final = pos + take >= total
+        out.push_byte(if is_final { 1u8 } else { 0u8 })
+        let len16 = take.to_u16()
+        let nlen16 = (len16 ^ 0xFFFFu16)
+        out.push_u16_le(len16)
+        out.push_u16_le(nlen16)
+        if take > 0 {
+            out.push_bytes(payload[pos..pos + take])
+            pos += take
+        }
+        if is_final { break }
+    }
+    out.push_u32_be(adler32(payload))
+    out
+}
+
+// =========================================================================
+// 2. Image Decoders & Encoders -> NHWC Tensor ([H, W, C] in [0.0, 1.0])
+// =========================================================================
+
+priv fn img_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn img_skip_pnm_ws(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if img_is_ws(b) {
+            pos += 1
+        } else if b == 35u8 {
+            // '#' comment runs to end of line.
+            while pos < bytes.len() && bytes[pos] != 10u8 { pos += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn img_read_pnm_u64(bytes: [u8], mut pos: u64) -> u64 fails { Error } {
+    img_skip_pnm_ws(bytes, mut pos)
+    let start = pos
+    let val: u64 = 0
+    while pos < bytes.len() && bytes[pos] >= 48u8 && bytes[pos] <= 57u8 {
+        let d = (bytes[pos] - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10 { fail .BadFormat }
+        val = val * 10 + d
+        pos += 1
+    }
+    if pos == start { fail .BadFormat }
+    val
+}
+
+priv fn img_decode_pnm(bytes: [u8], expected_magic: u8, channels: u64) -> Tensor fails { Error } {
+    if bytes.len() < 3 || bytes[0] != 80u8 || bytes[1] != expected_magic { fail .BadFormat }
+    let pos: u64 = 2
+    let width = img_read_pnm_u64(bytes, mut pos)?
+    let height = img_read_pnm_u64(bytes, mut pos)?
+    let maxval = img_read_pnm_u64(bytes, mut pos)?
+    if width == 0 || height == 0 || maxval == 0 || maxval > 65535 { fail .BadFormat }
+    if pos >= bytes.len() || !img_is_ws(bytes[pos]) { fail .BadFormat }
+    pos += 1
+
+    let total_elems = elements([height, width, channels])?
+    let sample_bytes: u64 = if maxval < 256 { 1 } else { 2 }
+    if total_elems > (bytes.len() - pos) / sample_bytes { fail .BadFormat }
+    let inv_max = 1.0 / maxval.to_f64()
+    let out: Vec<f32> = Vec.with_capacity(total_elems)
+    if sample_bytes == 1 {
+        for i in 0..total_elems {
+            let v = bytes[pos + i].to_u64()
+            if v > maxval { fail .BadFormat }
+            out.push((v.to_f64() * inv_max).to_f32())
+        }
+    } else {
+        for i in 0..total_elems {
+            let v = std.bytes.load_u16_be(bytes, pos + i * 2).to_u64()
+            if v > maxval { fail .BadFormat }
+            out.push((v.to_f64() * inv_max).to_f32())
+        }
+    }
+    Tensor.from_vec([height, width, channels], move out)?
+}
+
+priv fn img_f32_to_u8(v: f32) -> u8 fails { Error } {
+    if !v.is_finite() { fail .NonFinite }
+    let scaled = (std.num.clamp(v.to_f64(), 0.0, 1.0) * 255.0).round()
+    std.num.clamp(scaled, 0.0, 255.0).to_u8()
+}
+
+/// Decodes a binary PGM (Netpbm `P5`, 8-bit or 16-bit) image into an NHWC `[H, W, 1]` `Tensor` in `[0, 1]`.
+pub fn decode_pgm(bytes: [u8]) -> Tensor fails { Error } {
+    img_decode_pnm(bytes, 53u8, 1)?
+}
+
+/// Encodes an NHWC `[H, W, 1]` `Tensor` (values clamped to `[0, 1]`) as a binary PGM (`P5`) image.
+pub fn encode_pgm(img: Tensor) -> Vec<u8> fails { Error } {
+    if img.rank() != 3 { fail .RankMismatch { expected: 3, actual: img.rank() } }
+    let h = img.shape()[0]
+    let w = img.shape()[1]
+    let c = img.shape()[2]
+    if c != 1 { fail .IncompatibleShapes }
+    let header = "P5\n$w $h\n255\n"
+    let out: Vec<u8> = Vec.with_capacity(header.len() + img.numel())
+    out.push_str(header)
+    for v in img.data() { out.push_byte(img_f32_to_u8(v)?) }
+    out
+}
+
+/// Decodes a binary PPM (Netpbm `P6`, 8-bit or 16-bit) image into an NHWC `[H, W, 3]` `Tensor` in `[0, 1]`.
+pub fn decode_ppm(bytes: [u8]) -> Tensor fails { Error } {
+    img_decode_pnm(bytes, 54u8, 3)?
+}
+
+/// Encodes an NHWC `[H, W, 3]` `Tensor` (values clamped to `[0, 1]`) as a binary PPM (`P6`) image.
+pub fn encode_ppm(img: Tensor) -> Vec<u8> fails { Error } {
+    if img.rank() != 3 { fail .RankMismatch { expected: 3, actual: img.rank() } }
+    let h = img.shape()[0]
+    let w = img.shape()[1]
+    let c = img.shape()[2]
+    if c != 3 { fail .IncompatibleShapes }
+    let header = "P6\n$w $h\n255\n"
+    let out: Vec<u8> = Vec.with_capacity(header.len() + img.numel())
+    out.push_str(header)
+    for v in img.data() { out.push_byte(img_f32_to_u8(v)?) }
+    out
+}
+
+/// Decodes a 24-bit BGR or 32-bit BGRA uncompressed BMP image (bottom-up or top-down)
+/// into an NHWC `[H, W, 3]` (RGB) or `[H, W, 4]` (RGBA) `Tensor` in `[0, 1]`.
+pub fn decode_bmp(bytes: [u8]) -> Tensor fails { Error } {
+    if bytes.len() < 54 { fail .BadFormat }
+    if bytes[0] != 66u8 || bytes[1] != 77u8 { fail .BadFormat }
+    let pixel_offset = std.bytes.load_u32_le(bytes, 10).to_u64()
+    let dib_size = std.bytes.load_u32_le(bytes, 14).to_u64()
+    if dib_size < 40 || pixel_offset < 14 + dib_size || pixel_offset > bytes.len() {
+        fail .BadFormat
+    }
+    let width_i = std.bytes.load_i32_le(bytes, 18)
+    let height_i = std.bytes.load_i32_le(bytes, 22)
+    let planes = std.bytes.load_u16_le(bytes, 26)
+    let bpp = std.bytes.load_u16_le(bytes, 28)
+    let compression = std.bytes.load_u32_le(bytes, 30)
+    if width_i <= 0i32 || height_i == 0i32 || planes != 1u16 { fail .BadFormat }
+    if bpp != 24u16 && bpp != 32u16 { fail .UnsupportedDType }
+    if compression != 0u32 && !(compression == 3u32 && bpp == 32u16) { fail .UnsupportedOp }
+
+    let width = width_i.to_u64()
+    let top_down = height_i < 0i32
+    let height: u64 = if top_down { (-height_i.to_i64()).to_u64() } else { height_i.to_u64() }
+    let channels: u64 = if bpp == 24u16 { 3 } else { 4 }
+    let raw_row = width * channels
+    let row_stride = ((raw_row + 3) / 4) * 4
+    if row_stride > (bytes.len() - pixel_offset) / height { fail .BadFormat }
+
+    let total_elems = elements([height, width, channels])?
+    let out = Vec.filled(total_elems, 0.0f32)
+    let inv255 = 1.0 / 255.0
+    for y in 0..height {
+        let src_row = if top_down { y } else { height - 1 - y }
+        let row_off = pixel_offset + src_row * row_stride
+        let dst_row = y * width * channels
+        for x in 0..width {
+            let sp = row_off + x * channels
+            let dp = dst_row + x * channels
+            let b = bytes[sp].to_f64() * inv255
+            let g = bytes[sp + 1].to_f64() * inv255
+            let r = bytes[sp + 2].to_f64() * inv255
+            out[dp] = r.to_f32()
+            out[dp + 1] = g.to_f32()
+            out[dp + 2] = b.to_f32()
+            if channels == 4 {
+                out[dp + 3] = (bytes[sp + 3].to_f64() * inv255).to_f32()
+            }
+        }
+    }
+    Tensor.from_vec([height, width, channels], move out)?
+}
+
+/// Encodes an NHWC `[H, W, 3]` (RGB) or `[H, W, 4]` (RGBA) `Tensor` in `[0, 1]`
+/// as an uncompressed 24-bit or 32-bit bottom-up BMP image.
+pub fn encode_bmp(img: Tensor) -> Vec<u8> fails { Error } {
+    if img.rank() != 3 { fail .RankMismatch { expected: 3, actual: img.rank() } }
+    let h = img.shape()[0]
+    let w = img.shape()[1]
+    let c = img.shape()[2]
+    if c != 3 && c != 4 { fail .IncompatibleShapes }
+    if w > 0x7FFF_FFFFu64 || h > 0x7FFF_FFFFu64 { fail .ShapeOverflow }
+
+    let raw_row = w * c
+    let row_stride = ((raw_row + 3) / 4) * 4
+    let pad = row_stride - raw_row
+    let pixel_bytes = row_stride * h
+    let file_size = 54 + pixel_bytes
+    if file_size > std.u32.MAX.to_u64() { fail .ShapeOverflow }
+
+    let out: Vec<u8> = Vec.with_capacity(file_size)
+    // BITMAPFILEHEADER (14 bytes)
+    out.push_byte(66u8)
+    out.push_byte(77u8)
+    out.push_u32_le(file_size.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(54u32)
+    // BITMAPINFOHEADER (40 bytes)
+    out.push_u32_le(40u32)
+    out.push_u32_le(w.to_u32())
+    out.push_u32_le(h.to_u32())
+    out.push_u16_le(1u16)
+    out.push_u16_le((c * 8).to_u16())
+    out.push_u32_le(0u32)
+    out.push_u32_le(pixel_bytes.to_u32())
+    out.push_u32_le(2835u32)
+    out.push_u32_le(2835u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+
+    let data = img.data()
+    for rev in 0..h {
+        let y = h - 1 - rev
+        let row_off = y * w * c
+        for x in 0..w {
+            let p = row_off + x * c
+            let r = img_f32_to_u8(data[p])?
+            let g = img_f32_to_u8(data[p + 1])?
+            let b = img_f32_to_u8(data[p + 2])?
+            out.push_byte(b)
+            out.push_byte(g)
+            out.push_byte(r)
+            if c == 4 { out.push_byte(img_f32_to_u8(data[p + 3])?) }
+        }
+        for _ in 0..pad { out.push_byte(0u8) }
+    }
+    out
+}
+
+priv fn png_paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = (p - ai).abs()
+    let pb = (p - bi).abs()
+    let pc = (p - ci).abs()
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+@overflow(wrap)
+priv fn png_add_u8(a: u8, b: u8) -> u8 { a + b }
+
+@overflow(wrap)
+priv fn png_sub_u8(a: u8, b: u8) -> u8 { a - b }
+
+priv fn png_unfilter_scanlines(
+    raw: [u8],
+    height: u64,
+    row_bytes: u64,
+    bpp: u64,
+) -> Vec<u8> fails { Error } {
+    let expected = height * (row_bytes + 1)
+    if raw.len() != expected { fail .BadFormat }
+    let out = Vec.filled(height * row_bytes, 0u8)
+    for y in 0..height {
+        let src_row = y * (row_bytes + 1)
+        let ftype = raw[src_row]
+        let dst_row = y * row_bytes
+        for i in 0..row_bytes {
+            let x = raw[src_row + 1 + i]
+            let left: u8 = if i >= bpp { out[dst_row + i - bpp] } else { 0u8 }
+            let up: u8 = if y > 0 { out[(y - 1) * row_bytes + i] } else { 0u8 }
+            let up_left: u8 = if y > 0 && i >= bpp {
+                out[(y - 1) * row_bytes + i - bpp]
+            } else {
+                0u8
+            }
+            let recon: u8 = match ftype {
+                0u8 => x
+                1u8 => png_add_u8(x, left)
+                2u8 => png_add_u8(x, up)
+                3u8 => png_add_u8(x, ((left.to_u32() + up.to_u32()) >> 1).to_u8())
+                4u8 => png_add_u8(x, png_paeth_predictor(left, up, up_left))
+                _ => fail .BadFormat
+            }
+            out[dst_row + i] = recon
+        }
+    }
+    out
+}
+
+priv fn png_chunk_tag_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[off] == a && bytes[off + 1] == b && bytes[off + 2] == c && bytes[off + 3] == d
+}
+
+/// Pure-Blood PNG decoder validating signature, chunk CRC32s, IHDR/PLTE/tRNS/IDAT/IEND,
+/// decompressing RFC 1950/1951 zlib/DEFLATE streams (stored, fixed, and dynamic Huffman),
+/// and unfiltering all 5 PNG scanline filters (None, Sub, Up, Average, Paeth).
+/// Returns an NHWC `[H, W, C]` `Tensor` with values normalized to `[0.0, 1.0]`.
+pub fn decode_png(bytes: [u8]) -> Tensor fails { Error } {
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if bytes.len() < 33 || !bytes[0..8].eq(sig) { fail .BadFormat }
+
+    let pos: u64 = 8
+    let saw_ihdr = false
+    let saw_iend = false
+    let width: u64 = 0
+    let height: u64 = 0
+    let bit_depth: u8 = 0u8
+    let color_type: u8 = 0u8
+    let idat: Vec<u8> = []
+    let plte: Vec<u8> = []
+    let trns: Vec<u8> = []
+
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12 { fail .BadFormat }
+        let clen = std.bytes.load_u32_be(bytes, pos).to_u64()
+        let tag_off = pos + 4
+        let data_off = pos + 8
+        if clen > bytes.len() - data_off || (bytes.len() - data_off) - clen < 4 {
+            fail .BadFormat
+        }
+        let crc_off = data_off + clen
+        let expected_crc = std.bytes.load_u32_be(bytes, crc_off)
+        if std.hash.crc32(bytes[tag_off..crc_off]) != expected_crc { fail .BadFormat }
+
+        if png_chunk_tag_eq(bytes, tag_off, 73u8, 72u8, 68u8, 82u8) {
+            // IHDR
+            if saw_ihdr || clen != 13 { fail .BadFormat }
+            width = std.bytes.load_u32_be(bytes, data_off).to_u64()
+            height = std.bytes.load_u32_be(bytes, data_off + 4).to_u64()
+            bit_depth = bytes[data_off + 8]
+            color_type = bytes[data_off + 9]
+            let comp = bytes[data_off + 10]
+            let flt = bytes[data_off + 11]
+            let interlace = bytes[data_off + 12]
+            if width == 0 || height == 0 || comp != 0u8 || flt != 0u8 { fail .BadFormat }
+            if interlace != 0u8 { fail .UnsupportedOp }
+            if bit_depth != 8u8 && bit_depth != 16u8 { fail .UnsupportedDType }
+            if color_type == 3u8 && bit_depth != 8u8 { fail .UnsupportedDType }
+            if color_type != 0u8 && color_type != 2u8 && color_type != 3u8
+                && color_type != 4u8 && color_type != 6u8
+            {
+                fail .UnsupportedOp
+            }
+            saw_ihdr = true
+        } else if png_chunk_tag_eq(bytes, tag_off, 80u8, 76u8, 84u8, 69u8) {
+            // PLTE
+            if !saw_ihdr || clen == 0 || clen % 3 != 0 { fail .BadFormat }
+            plte = bytes[data_off..crc_off].to_vec()
+        } else if png_chunk_tag_eq(bytes, tag_off, 116u8, 82u8, 78u8, 83u8) {
+            // tRNS
+            if !saw_ihdr { fail .BadFormat }
+            trns = bytes[data_off..crc_off].to_vec()
+        } else if png_chunk_tag_eq(bytes, tag_off, 73u8, 68u8, 65u8, 84u8) {
+            // IDAT
+            if !saw_ihdr { fail .BadFormat }
+            idat.push_bytes(bytes[data_off..crc_off])
+        } else if png_chunk_tag_eq(bytes, tag_off, 73u8, 69u8, 78u8, 68u8) {
+            // IEND
+            if !saw_ihdr || clen != 0 { fail .BadFormat }
+            saw_iend = true
+            break
+        } else {
+            if !saw_ihdr { fail .BadFormat }
+        }
+        pos = crc_off + 4
+    }
+    if !saw_ihdr || !saw_iend || idat.is_empty() { fail .BadFormat }
+
+    let raw_channels: u64 = match color_type {
+        0u8 => 1
+        2u8 => 3
+        3u8 => 1
+        4u8 => 2
+        6u8 => 4
+        _ => fail .UnsupportedOp
+    }
+    let sample_bytes: u64 = (bit_depth / 8u8).to_u64()
+    let bpp = raw_channels * sample_bytes
+    let row_bytes = elements([width, bpp])?
+    let decompressed = decompress_zlib(idat)?
+    let pixels = png_unfilter_scanlines(decompressed, height, row_bytes, bpp)?
+
+    if color_type == 3u8 {
+        if plte.is_empty() { fail .BadFormat }
+        let num_entries = plte.len() / 3
+        let out_ch: u64 = if trns.is_empty() { 3 } else { 4 }
+        let out: Vec<f32> = Vec.with_capacity(elements([height, width, out_ch])?)
+        let inv255 = 1.0 / 255.0
+        for p in pixels {
+            let idx = p.to_u64()
+            if idx >= num_entries { fail .BadFormat }
+            out.push((plte[idx * 3].to_f64() * inv255).to_f32())
+            out.push((plte[idx * 3 + 1].to_f64() * inv255).to_f32())
+            out.push((plte[idx * 3 + 2].to_f64() * inv255).to_f32())
+            if out_ch == 4 {
+                let a = if idx < trns.len() { trns[idx] } else { 255u8 }
+                out.push((a.to_f64() * inv255).to_f32())
+            }
+        }
+        return Tensor.from_vec([height, width, out_ch], move out)?
+    }
+
+    let total_elems = elements([height, width, raw_channels])?
+    let out: Vec<f32> = Vec.with_capacity(total_elems)
+    if sample_bytes == 1 {
+        let inv255 = 1.0 / 255.0
+        for p in pixels { out.push((p.to_f64() * inv255).to_f32()) }
+    } else {
+        let inv65535 = 1.0 / 65535.0
+        for i in 0..total_elems {
+            let v = std.bytes.load_u16_be(pixels, i * 2)
+            out.push((v.to_f64() * inv65535).to_f32())
+        }
+    }
+    Tensor.from_vec([height, width, raw_channels], move out)?
+}
+
+priv fn png_push_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+/// Encodes an NHWC `[H, W, C]` (`C` in `{1, 2, 3, 4}`) `Tensor` in `[0, 1]` as an 8-bit PNG
+/// using the specified PNG scanline filter type (`0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth`).
+pub fn encode_png_with_filter(img: Tensor, filter_type: u8) -> Vec<u8> fails { Error } {
+    if filter_type > 4u8 { fail .InvalidHyperparameter }
+    if img.rank() != 3 { fail .RankMismatch { expected: 3, actual: img.rank() } }
+    let h = img.shape()[0]
+    let w = img.shape()[1]
+    let c = img.shape()[2]
+    let color_type: u8 = match c {
+        1 => 0u8
+        2 => 4u8
+        3 => 2u8
+        4 => 6u8
+        _ => fail .IncompatibleShapes
+    }
+    if w > std.u32.MAX.to_u64() || h > std.u32.MAX.to_u64() { fail .ShapeOverflow }
+
+    let row_bytes = elements([w, c])?
+    let raw_pixels: Vec<u8> = Vec.with_capacity(img.numel())
+    for v in img.data() { raw_pixels.push_byte(img_f32_to_u8(v)?) }
+
+    let filtered: Vec<u8> = Vec.with_capacity(h * (row_bytes + 1))
+    for y in 0..h {
+        filtered.push_byte(filter_type)
+        let row_off = y * row_bytes
+        for i in 0..row_bytes {
+            let x = raw_pixels[row_off + i]
+            let left: u8 = if i >= c { raw_pixels[row_off + i - c] } else { 0u8 }
+            let up: u8 = if y > 0 { raw_pixels[(y - 1) * row_bytes + i] } else { 0u8 }
+            let up_left: u8 = if y > 0 && i >= c {
+                raw_pixels[(y - 1) * row_bytes + i - c]
+            } else {
+                0u8
+            }
+            let enc: u8 = match filter_type {
+                0u8 => x
+                1u8 => png_sub_u8(x, left)
+                2u8 => png_sub_u8(x, up)
+                3u8 => png_sub_u8(x, ((left.to_u32() + up.to_u32()) >> 1).to_u8())
+                4u8 => png_sub_u8(x, png_paeth_predictor(left, up, up_left))
+                _ => fail .InvalidHyperparameter
+            }
+            filtered.push_byte(enc)
+        }
+    }
+
+    let zbytes = compress_zlib_stored(filtered)
+    let out: Vec<u8> = Vec.with_capacity(64 + zbytes.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+
+    let ihdr: Vec<u8> = Vec.with_capacity(13)
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    png_push_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr)
+    png_push_chunk(mut out, [73u8, 68u8, 65u8, 84u8], zbytes)
+    png_push_chunk(mut out, [73u8, 69u8, 78u8, 68u8], [])
+    out
+}
+
+/// Encodes an NHWC `[H, W, C]` (`C` in `{1, 2, 3, 4}`) `Tensor` in `[0, 1]` as an 8-bit PNG.
+pub fn encode_png(img: Tensor) -> Vec<u8> fails { Error } {
+    encode_png_with_filter(img, 0u8)?
+}
+
+/// Auto-detects PNG, BMP, PPM (`P6`), or PGM (`P5`) magic bytes and decodes into an NHWC `[H, W, C]` `Tensor`.
+pub fn decode_image(bytes: [u8]) -> Tensor fails { Error } {
+    if bytes.len() >= 8 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 {
+        return decode_png(bytes)?
+    }
+    if bytes.len() >= 2 && bytes[0] == 66u8 && bytes[1] == 77u8 {
+        return decode_bmp(bytes)?
+    }
+    if bytes.len() >= 2 && bytes[0] == 80u8 && bytes[1] == 54u8 {
+        return decode_ppm(bytes)?
+    }
+    if bytes.len() >= 2 && bytes[0] == 80u8 && bytes[1] == 53u8 {
+        return decode_pgm(bytes)?
+    }
+    fail .BadFormat
+}
+
+// =========================================================================
+// 3. Audio WAV Decoder & Encoder (RIFF/WAVE PCM 8/16/24/32 & IEEE float32)
+// =========================================================================
+
+/// Sample encoding stored in a RIFF/WAVE audio file.
+@derive(Copy, Eq, Show)
+pub enum WavSampleFormat {
+    Pcm8
+    Pcm16
+    Pcm24
+    Pcm32
+    Float32
+}
+
+/// Decoded WAV waveform (`samples` has shape `[num_frames, channels]` in `[-1.0, 1.0]`).
+pub struct WavAudio {
+    pub samples: Tensor
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub format: WavSampleFormat
+}
+
+priv fn wav_fourcc_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[off] == a && bytes[off + 1] == b && bytes[off + 2] == c && bytes[off + 3] == d
+}
+
+/// Decodes a RIFF/WAVE audio buffer (PCM 8/16/24/32-bit or IEEE float32) into a
+/// `[num_frames, channels]` `Tensor` normalized to `[-1.0, 1.0]` plus sample rate metadata.
+pub fn decode_wav(bytes: [u8]) -> WavAudio fails { Error } {
+    if bytes.len() < 12 { fail .BadFormat }
+    if !wav_fourcc_eq(bytes, 0, 82u8, 73u8, 70u8, 70u8)
+        || !wav_fourcc_eq(bytes, 8, 87u8, 65u8, 86u8, 69u8)
+    {
+        fail .BadFormat
+    }
+
+    let pos: u64 = 12
+    let saw_fmt = false
+    let saw_data = false
+    let audio_fmt: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits_per_sample: u16 = 0u16
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+
+    while pos + 8 <= bytes.len() {
+        let csize = std.bytes.load_u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if csize > bytes.len() - body { fail .BadFormat }
+
+        if wav_fourcc_eq(bytes, pos, 102u8, 109u8, 116u8, 32u8) {
+            // "fmt "
+            if csize < 16 { fail .BadFormat }
+            audio_fmt = std.bytes.load_u16_le(bytes, body)
+            channels = std.bytes.load_u16_le(bytes, body + 2)
+            sample_rate = std.bytes.load_u32_le(bytes, body + 4)
+            bits_per_sample = std.bytes.load_u16_le(bytes, body + 14)
+            if audio_fmt == 0xFFFEu16 {
+                // WAVE_FORMAT_EXTENSIBLE: check SubFormat first 2 bytes (1=PCM, 3=IEEE float).
+                if csize < 40 { fail .BadFormat }
+                audio_fmt = std.bytes.load_u16_le(bytes, body + 24)
+            }
+            saw_fmt = true
+        } else if wav_fourcc_eq(bytes, pos, 100u8, 97u8, 116u8, 97u8) {
+            // "data"
+            data_start = body
+            data_len = csize
+            saw_data = true
+            break
+        }
+        let step = csize + (csize & 1u64)
+        if step > bytes.len() - body { break }
+        pos = body + step
+    }
+
+    if !saw_fmt || !saw_data || channels == 0u16 || sample_rate == 0u32 { fail .BadFormat }
+    let format: WavSampleFormat = if audio_fmt == 1u16 {
+        match bits_per_sample {
+            8u16 => .Pcm8
+            16u16 => .Pcm16
+            24u16 => .Pcm24
+            32u16 => .Pcm32
+            _ => fail .UnsupportedDType
+        }
+    } else if audio_fmt == 3u16 && bits_per_sample == 32u16 {
+        .Float32
+    } else {
+        fail .UnsupportedDType
+    }
+
+    let bytes_per_sample = (bits_per_sample / 8u16).to_u64()
+    let frame_bytes = channels.to_u64() * bytes_per_sample
+    if data_len == 0 || data_len % frame_bytes != 0 { fail .BadFormat }
+    let num_frames = data_len / frame_bytes
+    let total_samples = elements([num_frames, channels.to_u64()])?
+    let out: Vec<f32> = Vec.with_capacity(total_samples)
+
+    match format {
+        .Pcm8 => {
+            for i in 0..total_samples {
+                let s = (bytes[data_start + i].to_f64() - 128.0) / 128.0
+                out.push(s.to_f32())
+            }
+        }
+        .Pcm16 => {
+            for i in 0..total_samples {
+                let v = std.bytes.load_i16_le(bytes, data_start + i * 2)
+                out.push((v.to_f64() / 32768.0).to_f32())
+            }
+        }
+        .Pcm24 => {
+            for i in 0..total_samples {
+                let off = data_start + i * 3
+                let u = bytes[off].to_u32()
+                    | (bytes[off + 1].to_u32() << 8)
+                    | (bytes[off + 2].to_u32() << 16)
+                let signed_u = if (u & 0x0080_0000u32) != 0u32 {
+                    u | 0xFF00_0000u32
+                } else {
+                    u
+                }
+                let v = signed_u.cast_signed()
+                out.push((v.to_f64() / 8388608.0).to_f32())
+            }
+        }
+        .Pcm32 => {
+            for i in 0..total_samples {
+                let v = std.bytes.load_i32_le(bytes, data_start + i * 4)
+                out.push((v.to_f64() / 2147483648.0).to_f32())
+            }
+        }
+        .Float32 => {
+            for i in 0..total_samples {
+                let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, data_start + i * 4))
+                if !v.is_finite() { fail .NonFinite }
+                out.push(v)
+            }
+        }
+    }
+
+    WavAudio {
+        samples: Tensor.from_vec([num_frames, channels.to_u64()], move out)?,
+        sample_rate,
+        channels,
+        bits_per_sample,
+        format,
+    }
+}
+
+/// Encodes a `[num_frames, channels]` `Tensor` (or `[num_frames]` mono `Tensor`) into a
+/// RIFF/WAVE file using `format` (`Pcm8`, `Pcm16`, `Pcm24`, `Pcm32`, or `Float32`).
+pub fn encode_wav(
+    samples: Tensor,
+    sample_rate: u32,
+    format: WavSampleFormat,
+) -> Vec<u8> fails { Error } {
+    if sample_rate == 0u32 { fail .InvalidHyperparameter }
+    let (num_frames, channels): (u64, u64) = if samples.rank() == 1 {
+        (samples.shape()[0], 1)
+    } else if samples.rank() == 2 {
+        (samples.shape()[0], samples.shape()[1])
+    } else {
+        fail .RankMismatch { expected: 2, actual: samples.rank() }
+    }
+    if channels == 0 || channels > 65535 { fail .InvalidHyperparameter }
+    let (fmt_tag, bps): (u16, u16) = match format {
+        .Pcm8 => (1u16, 8u16)
+        .Pcm16 => (1u16, 16u16)
+        .Pcm24 => (1u16, 24u16)
+        .Pcm32 => (1u16, 32u16)
+        .Float32 => (3u16, 32u16)
+    }
+    let bytes_per_sample = (bps / 8u16).to_u64()
+    let block_align = channels * bytes_per_sample
+    let data_bytes = num_frames * block_align
+    if data_bytes > std.u32.MAX.to_u64() - 36 { fail .ShapeOverflow }
+    let byte_rate = sample_rate.to_u64() * block_align
+    if byte_rate > std.u32.MAX.to_u64() { fail .ShapeOverflow }
+
+    let out: Vec<u8> = Vec.with_capacity(44 + data_bytes)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + data_bytes).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(fmt_tag)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate.to_u32())
+    out.push_u16_le(block_align.to_u16())
+    out.push_u16_le(bps)
+    out.push_str("data")
+    out.push_u32_le(data_bytes.to_u32())
+
+    for v in samples.data() {
+        if !v.is_finite() { fail .NonFinite }
+        let c = std.num.clamp(v.to_f64(), -1.0, 1.0)
+        match format {
+            .Pcm8 => {
+                let q = std.num.clamp((c * 128.0 + 128.0).round(), 0.0, 255.0).to_u8()
+                out.push_byte(q)
+            }
+            .Pcm16 => {
+                let q = std.num.clamp((c * 32768.0).round(), -32768.0, 32767.0).to_i64()
+                out.push_u16_le(q.cast_unsigned().to_u16())
+            }
+            .Pcm24 => {
+                let q = std.num.clamp((c * 8388608.0).round(), -8388608.0, 8388607.0).to_i64()
+                let u = q.to_i32().cast_unsigned()
+                out.push_byte((u & 0xFFu32).to_u8())
+                out.push_byte(((u >> 8) & 0xFFu32).to_u8())
+                out.push_byte(((u >> 16) & 0xFFu32).to_u8())
+            }
+            .Pcm32 => {
+                let q = std.num.clamp((c * 2147483648.0).round(), -2147483648.0, 2147483647.0).to_i64()
+                out.push_u32_le(q.to_i32().cast_unsigned())
+            }
+            .Float32 => {
+                out.push_u32_le(v.to_bits())
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// 4. WebDataset USTAR / PAX TAR Streaming Reader & Writer
+// =========================================================================
+
+/// One raw file entry read from a USTAR/PAX TAR archive.
+pub struct TarEntry {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+/// One grouped WebDataset sample sharing a common stem key (e.g. `"0001"` grouping `"0001.ppm"` and `"0001.cls"`).
+pub struct WebDatasetSample {
+    pub key: str
+    priv fields: std.OrderedMap<str, Vec<u8>>
+}
+
+pub fn WebDatasetSample.extensions(s: WebDatasetSample) -> Vec<str> {
+    s.fields.keys()
+}
+
+pub fn WebDatasetSample.contains(s: WebDatasetSample, ext: str) -> bool {
+    s.fields.contains(ext)
+}
+
+pub fn WebDatasetSample.field_bytes(
+    s: WebDatasetSample,
+    ext: str,
+) -> Option<[u8]> from { s } {
+    if s.fields.get_view(ext) is .Some(v) { .Some(v.view_of()) } else { .None }
+}
+
+pub fn WebDatasetSample.field_str(s: WebDatasetSample, ext: str) -> str fails { Error } {
+    let .Some(b) = s.fields.get_view(ext) else { fail .UnknownParameter }
+    std.bytes.to_str(b.view_of()) catch { std.Malformed => fail Error.BadFormat }
+}
+
+pub fn WebDatasetSample.field_i64(s: WebDatasetSample, ext: str) -> i64 fails { Error } {
+    let text = s.field_str(ext)?
+    std.num.parse_i64(text.trim()) catch {
+        std.Malformed => fail Error.BadFormat
+        std.Overflow => fail Error.BadFormat
+    }
+}
+
+priv fn tar_is_zero_block(block: [u8]) -> bool {
+    for b in block {
+        if b != 0u8 { return false }
+    }
+    true
+}
+
+priv fn tar_parse_octal_or_base256(field: [u8]) -> u64 fails { Error } {
+    if field.is_empty() { fail .BadFormat }
+    if (field[0] & 0x80u8) != 0u8 {
+        // GNU base-256 big-endian integer.
+        let val: u64 = (field[0] & 0x7Fu8).to_u64()
+        for i in 1..field.len() {
+            if val > std.u64.MAX / 256 { fail .ShapeOverflow }
+            val = (val << 8) | field[i].to_u64()
+        }
+        return val
+    }
+    let val: u64 = 0
+    let saw_digit = false
+    for b in field {
+        if b == 0u8 || b == 32u8 {
+            if saw_digit { break }
+            continue
+        }
+        if b < 48u8 || b > 55u8 { fail .BadFormat }
+        saw_digit = true
+        if val > std.u64.MAX / 8 { fail .ShapeOverflow }
+        val = (val << 3) | (b - 48u8).to_u64()
+    }
+    val
+}
+
+priv fn tar_read_cstr(field: [u8]) -> str fails { Error } {
+    let end = field.len()
+    for i in 0..field.len() {
+        if field[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    std.bytes.to_str(field[0..end]) catch { std.Malformed => fail Error.BadFormat }
+}
+
+priv fn tar_verify_checksum(hdr: [u8]) fails { Error } {
+    let expected = tar_parse_octal_or_base256(hdr[148..156])?
+    let sum: u64 = 0
+    for i in 0..512 {
+        let b = if i >= 148 && i < 156 { 32u64 } else { hdr[i].to_u64() }
+        sum += b
+    }
+    if sum != expected { fail .BadFormat }
+}
+
+priv fn tar_parse_pax_records(
+    payload: [u8],
+    mut path_out: Option<str>,
+    mut size_out: Option<u64>,
+) fails { Error } {
+    let pos: u64 = 0
+    let n = payload.len()
+    while pos < n {
+        let sp = pos
+        while sp < n && payload[sp] != 32u8 { sp += 1 }
+        if sp == pos || sp >= n { fail .BadFormat }
+        let len_str = std.bytes.to_str(payload[pos..sp]) catch {
+            std.Malformed => fail Error.BadFormat
+        }
+        let rec_len = std.num.parse_u64(len_str) catch {
+            std.Malformed => fail Error.BadFormat
+            std.Overflow => fail Error.BadFormat
+        }
+        if rec_len < (sp - pos) + 2 || rec_len > n - pos { fail .BadFormat }
+        let rec_end = pos + rec_len
+        if payload[rec_end - 1] != 10u8 { fail .BadFormat }
+        let kv = payload[sp + 1..rec_end - 1]
+        let eq: Option<u64> = .None
+        for i in 0..kv.len() {
+            if kv[i] == 61u8 {
+                eq = .Some(i)
+                break
+            }
+        }
+        if eq is .Some(ei) {
+            let key = std.bytes.to_str(kv[0..ei]) catch {
+                std.Malformed => fail Error.BadFormat
+            }
+            let val = std.bytes.to_str(kv[ei + 1..kv.len()]) catch {
+                std.Malformed => fail Error.BadFormat
+            }
+            if key == "path" {
+                path_out = .Some(move val)
+            } else if key == "size" {
+                let sz = std.num.parse_u64(val) catch {
+                    std.Malformed => fail Error.BadFormat
+                    std.Overflow => fail Error.BadFormat
+                }
+                size_out = .Some(sz)
+            }
+        }
+        pos = rec_end
+    }
+}
+
+priv fn tar_split_stem_ext(path: str) -> (str, str) {
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if bytes[i] == 47u8 { last_slash = .Some(i) }
+    }
+    let base_start = if last_slash is .Some(s) { s + 1 } else { 0 }
+    let first_dot: Option<u64> = .None
+    for i in base_start..n {
+        if bytes[i] == 46u8 && i > base_start {
+            first_dot = .Some(i)
+            break
+        }
+    }
+    match first_dot {
+        .Some(dot) => (path[0..dot].clone(), path[dot + 1..n].clone())
+        .None => (path.clone(), "")
+    }
+}
+
+priv fn tar_read_exact<S: ByteRangeSource>(
+    mut source: S,
+    mut offset: u64,
+    need: u64,
+) -> Option<Vec<u8>> fails { Error } {
+    if need == 0 { return .Some([]) }
+    let out: Vec<u8> = Vec.with_capacity(need)
+    while out.len() < need {
+        let chunk = source.read_range(offset, need - out.len())?
+        if chunk.is_empty() {
+            if out.is_empty() { return .None }
+            fail .BadFormat
+        }
+        offset += chunk.len()
+        out.push_bytes(chunk)
+    }
+    .Some(move out)
+}
+
+/// Streaming USTAR/PAX TAR WebDataset reader grouping consecutive entries by stem key
+/// (e.g. `0001.ppm` + `0001.cls` -> key `"0001"`). Supports both in-memory slices and
+/// incremental out-of-core `ByteRangeSource` streaming.
+pub struct WebDatasetReader {
+    priv offset: u64
+    priv eof: bool
+    priv global_pax_path: Option<str>
+    priv global_pax_size: Option<u64>
+    priv pending_entry: Option<TarEntry>
+}
+
+pub fn WebDatasetReader.new() -> WebDatasetReader {
+    WebDatasetReader {
+        offset: 0,
+        eof: false,
+        global_pax_path: .None,
+        global_pax_size: .None,
+        pending_entry: .None,
+    }
+}
+
+pub fn WebDatasetReader.byte_offset(r: WebDatasetReader) -> u64 { r.offset }
+
+priv fn tar_next_regular_entry<S: ByteRangeSource>(
+    mut r: WebDatasetReader,
+    mut source: S,
+) -> Option<TarEntry> fails { Error } {
+    if r.eof { return .None }
+    let next_pax_path: Option<str> = .None
+    let next_pax_size: Option<u64> = .None
+    let next_gnu_name: Option<str> = .None
+
+    loop {
+        let .Some(hdr) = tar_read_exact(mut source, mut r.offset, 512)? else {
+            r.eof = true
+            return .None
+        }
+        if tar_is_zero_block(hdr) {
+            r.eof = true
+            return .None
+        }
+        tar_verify_checksum(hdr)?
+        let raw_size = tar_parse_octal_or_base256(hdr[124..136])?
+        let tflag = hdr[156]
+        let name = tar_read_cstr(hdr[0..100])?
+        let prefix = tar_read_cstr(hdr[345..500])?
+        let full_name = if !prefix.is_empty() { "${prefix}/${name}" } else { move name }
+
+        let size = if next_pax_size is .Some(sz) {
+            sz
+        } else if r.global_pax_size is .Some(gsz) {
+            gsz
+        } else {
+            raw_size
+        }
+        let padded = ((size + 511) / 512) * 512
+        let .Some(payload) = tar_read_exact(mut source, mut r.offset, size)? else {
+            fail .BadFormat
+        }
+        let pad_len = padded - size
+        if pad_len > 0 {
+            let .Some(_) = tar_read_exact(mut source, mut r.offset, pad_len)? else {
+                fail .BadFormat
+            }
+        }
+
+        if tflag == 120u8 {
+            // 'x': PAX extended header for next entry.
+            tar_parse_pax_records(payload, mut next_pax_path, mut next_pax_size)?
+            continue
+        }
+        if tflag == 103u8 {
+            // 'g': PAX global extended header.
+            tar_parse_pax_records(payload, mut r.global_pax_path, mut r.global_pax_size)?
+            continue
+        }
+        if tflag == 76u8 {
+            // 'L': GNU LongName for next entry.
+            next_gnu_name = .Some(tar_read_cstr(payload)?)
+            continue
+        }
+        if tflag == 48u8 || tflag == 0u8 {
+            // Regular file.
+            let final_path = if move next_pax_path.take() is .Some(pp) {
+                move pp
+            } else if move next_gnu_name.take() is .Some(gn) {
+                move gn
+            } else if r.global_pax_path is .Some(gp) {
+                gp.clone()
+            } else {
+                move full_name
+            }
+            return .Some(TarEntry { path: move final_path, data: move payload })
+        }
+        // Skip directories ('5'), symlinks, etc., clearing per-entry overrides.
+        next_pax_path = .None
+        next_pax_size = .None
+        next_gnu_name = .None
+    }
+}
+
+/// Streams the next grouped `WebDatasetSample` incrementally from any `ByteRangeSource`.
+pub fn WebDatasetReader.next_sample_from_source<S: ByteRangeSource>(
+    mut r: WebDatasetReader,
+    mut source: S,
+) -> Option<WebDatasetSample> fails { Error } {
+    let first = match move r.pending_entry.take() {
+        .Some(e) => move e
+        .None => {
+            let .Some(e) = tar_next_regular_entry(mut r, mut source)? else { return .None }
+            move e
+        }
+    }
+    let (key, ext0) = tar_split_stem_ext(first.path)
+    let fields: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    fields.insert(move ext0, move first.data)
+
+    loop {
+        let .Some(next) = tar_next_regular_entry(mut r, mut source)? else { break }
+        let (nkey, next_ext) = tar_split_stem_ext(next.path)
+        if nkey == key {
+            fields.insert(move next_ext, move next.data)
+        } else {
+            r.pending_entry = .Some(move next)
+            break
+        }
+    }
+    .Some(WebDatasetSample { key, fields })
+}
+
+/// Decodes all grouped `WebDatasetSample`s from an in-memory USTAR/PAX TAR archive.
+pub fn read_webdataset_tar(bytes: [u8]) -> Vec<WebDatasetSample> fails { Error } {
+    let src = SliceByteSource.new(bytes.to_vec())
+    let reader = WebDatasetReader.new()
+    let samples: Vec<WebDatasetSample> = []
+    while reader.next_sample_from_source(mut src)? is .Some(s) {
+        samples.push(move s)
+    }
+    samples
+}
+
+/// Pure-Blood USTAR/PAX TAR writer for constructing WebDataset shards.
+pub struct TarWriter {
+    priv buf: Vec<u8>
+}
+
+pub fn TarWriter.new() -> TarWriter { TarWriter { buf: [] } }
+
+priv fn tar_write_octal(mut hdr: [u8], off: u64, width: u64, value: u64) {
+    let v = value
+    let digits = width - 1
+    for rev in 0..digits {
+        let idx = off + digits - 1 - rev
+        hdr[idx] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3
+    }
+    hdr[off + width - 1] = 0u8
+}
+
+priv fn tar_push_header(mut out: Vec<u8>, name: str, size: u64, typeflag: u8) fails { Error } {
+    let nbytes = std.bytes.of_str(name)
+    if nbytes.len() > 100 { fail .InvalidHyperparameter }
+    let hdr = Vec.filled(512, 0u8)
+    for i in 0..nbytes.len() { hdr[i] = nbytes[i] }
+    tar_write_octal(mut hdr.view_of_mut(), 100, 8, 0o644u64)
+    tar_write_octal(mut hdr.view_of_mut(), 108, 8, 0u64)
+    tar_write_octal(mut hdr.view_of_mut(), 116, 8, 0u64)
+    tar_write_octal(mut hdr.view_of_mut(), 124, 12, size)
+    tar_write_octal(mut hdr.view_of_mut(), 136, 12, 0u64)
+    for i in 148..156 { hdr[i] = 32u8 }
+    hdr[156] = typeflag
+    let magic = std.bytes.of_str("ustar")
+    for i in 0..5 { hdr[257 + i] = magic[i] }
+    hdr[263] = 48u8
+    hdr[264] = 48u8
+
+    let sum: u64 = 0
+    for b in hdr { sum += b.to_u64() }
+    tar_write_octal(mut hdr.view_of_mut(), 148, 7, sum)
+    hdr[155] = 32u8
+    out.push_bytes(hdr)
+}
+
+priv fn tar_push_padded_payload(mut out: Vec<u8>, data: [u8]) {
+    out.push_bytes(data)
+    let rem = data.len() % 512
+    if rem != 0 {
+        for _ in 0..512 - rem { out.push_byte(0u8) }
+    }
+}
+
+priv fn tar_build_pax_record(key: str, val: str) -> str {
+    let body = " ${key}=${val}\n"
+    let est = body.len() + 1
+    loop {
+        let s = "$est"
+        let total = s.len() + body.len()
+        if total == est {
+            let out = s
+            out.push(body)
+            return out
+        }
+        est = total
+    }
+}
+
+/// Appends one regular file entry, automatically emitting a PAX `'x'` extended header
+/// when `path.len() > 100`.
+pub fn TarWriter.add_file(mut w: TarWriter, path: str, data: [u8]) fails { Error } {
+    if path.is_empty() { fail .InvalidHyperparameter }
+    if path.len() > 100 {
+        let pax = std.bytes.of_str(tar_build_pax_record("path", path))
+        tar_push_header(mut w.buf, "PaxHeader/entry", pax.len(), 120u8)?
+        tar_push_padded_payload(mut w.buf, pax)
+        let short_name = "pax_file"
+        tar_push_header(mut w.buf, short_name, data.len(), 48u8)?
+    } else {
+        tar_push_header(mut w.buf, path, data.len(), 48u8)?
+    }
+    tar_push_padded_payload(mut w.buf, data)
+}
+
+/// Finalizes the TAR archive with two 512-byte zero blocks and returns its bytes.
+pub fn TarWriter.finish(move w: TarWriter) -> Vec<u8> {
+    let end_blocks = Vec.filled(1024, 0u8)
+    w.buf.push_bytes(end_blocks)
+    w.buf
+}

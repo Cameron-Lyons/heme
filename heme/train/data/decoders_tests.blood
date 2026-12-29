@@ -1,0 +1,483 @@
+/// Unit tests for out-of-core `ByteRangeSource` / `StreamingChunkReader`, Parquet, Arrow IPC,
+/// WebDataset TAR, image codecs (PPM/PGM, BMP, PNG + RFC 1950/1951 zlib/DEFLATE), and WAV audio.
+namespace heme
+
+// =========================================================================
+// 1. Out-of-Core ByteRangeSource & StreamingChunkReader Tests
+// =========================================================================
+
+test "StreamingChunkReader reads CSV and binary streams with bounded buffer and exact byte-offset resumption" {
+    // CSV with header, CRLF, and 6 rows (total ~90 bytes), read in tiny 12-byte windows with max 32-byte buffer!
+    let csv = "x0,x1,y\r\n1.0,2.0,3.0\n4.0,5.0,9.0\r\n7.0,8.0,15.0\n10.0,11.0,21.0\n13.0,14.0,27.0\n16.0,17.0,33.0\n"
+    let csv_bytes = std.bytes.of_str(csv)
+    let src = SliceByteSource.new(csv_bytes.clone())
+    let fmt = StreamFormat.CsvFloats { num_features: 2, num_targets: 1, has_header: true }
+
+    let reader = StreamingChunkReader.new(fmt, 2, 12, 32)?
+    let .Some((f0, t0_opt)) = reader.next_float_chunk(mut src)? else { assert false; return }
+    assert f0.shape().eq([2, 2]) && f0.data().eq([1.0, 2.0, 4.0, 5.0])
+    if t0_opt is .Some(t0) { assert t0.data().eq([3.0, 9.0]) } else { assert false }
+    assert reader.records_read() == 2
+    assert reader.peak_buffer_bytes() <= 32
+    assert src.max_request_len() <= 12
+
+    // Save exact byte-offset cursor after 2 records, serialize through JSON, and verify resumption!
+    let saved = reader.save_cursor()
+    assert saved.byte_offset > 0 && saved.records_emitted == 2 && saved.header_done
+    let restored_cursor = StreamCursor.from_json(saved.to_json())?
+    assert restored_cursor == saved
+
+    // Finish reading remaining 4 rows on live reader.
+    let .Some((f1, _)) = reader.next_float_chunk(mut src)? else { assert false; return }
+    let .Some((f2, _)) = reader.next_float_chunk(mut src)? else { assert false; return }
+    assert (reader.next_float_chunk(mut src)?).is_none()
+    assert reader.is_exhausted() && reader.records_read() == 6
+
+    // Create a BRAND NEW reader & source, seek directly to saved byte_offset without re-reading prefix!
+    let src2 = SliceByteSource.new(csv_bytes)
+    let reader2 = StreamingChunkReader.new(fmt, 2, 12, 32)?
+    reader2.restore_cursor(restored_cursor)
+    let .Some((r1, _)) = reader2.next_float_chunk(mut src2)? else { assert false; return }
+    let .Some((r2, _)) = reader2.next_float_chunk(mut src2)? else { assert false; return }
+    assert (reader2.next_float_chunk(mut src2)?).is_none()
+    assert r1.data().eq(f1.data()) && r2.data().eq(f2.data())
+    assert src2.total_bytes_read() == csv.len() - saved.byte_offset
+
+    // Binary i64 token stream via capturing closure `next_chunk_with` + cursor resumption.
+    let tok_bytes: Vec<u8> = []
+    for i in 0..12 { tok_bytes.push_u64_le((1000 + i).to_i64().cast_unsigned()) }
+    let tok_reader = StreamingChunkReader.new(.BinaryI64Tokens { seq_len: 3 }, 2, 16, 48)?
+    let .Some(.Tokens(tk0)) = tok_reader.next_chunk_with { off, len =>
+        if off >= tok_bytes.len() { [] } else {
+            let take = std.num.min(len, tok_bytes.len() - off)
+            tok_bytes.view_of()[off..off + take].to_vec()
+        }
+    }? else { assert false; return }
+    assert tk0.shape().eq([2, 3]) && tk0.data().eq([1000, 1001, 1002, 1003, 1004, 1005])
+    let tok_cursor = tok_reader.save_cursor()
+    assert tok_cursor.byte_offset == 48
+
+    let tok_src = SliceByteSource.new(tok_bytes)
+    let tok_reader2 = StreamingChunkReader.new(.BinaryI64Tokens { seq_len: 3 }, 2, 16, 48)?
+    tok_reader2.restore_cursor(tok_cursor)
+    let .Some(tk1) = tok_reader2.next_token_chunk(mut tok_src)? else { assert false; return }
+    assert tk1.data().eq([1006, 1007, 1008, 1009, 1010, 1011])
+    assert tok_src.total_bytes_read() == 48
+
+    // Line exceeding max_buffer_bytes fails .BadFormat cleanly instead of growing unbounded.
+    let huge_line = SliceByteSource.new(std.bytes.of_str("1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0\n"))
+    let tiny_reader = StreamingChunkReader.new(.CsvFloats { num_features: 2 }, 1, 8, 16)?
+    assert (try tiny_reader.next_float_chunk(mut huge_line)) is .Err(.BadFormat)
+}
+
+// =========================================================================
+// 2. Pure-Blood RFC 1950/1951 zlib/DEFLATE + Image Codecs (PPM, PGM, BMP, PNG)
+// =========================================================================
+
+test "Pure-Blood RFC 1950/1951 zlib/DEFLATE decodes stored, fixed Huffman, and dynamic Huffman streams" {
+    // 1. Stored block round-trip.
+    let msg = std.bytes.of_str("Stored DEFLATE block round-trip test!")
+    let z_stored = compress_zlib_stored(msg)
+    let dec_stored = decompress_zlib(z_stored)?
+    assert dec_stored.view_of().eq(msg)
+
+    // 2. Real Python-zlib BTYPE=1 (fixed Huffman) stream.
+    let z_fixed: [u8; 49] = [
+        120, 218, 115, 116, 116, 116, 116, 114, 114, 114, 118, 118, 113, 28, 50, 44,
+        3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 71, 39, 103, 23, 87, 55,
+        82, 249, 81, 96, 16, 9, 2, 17, 32, 64, 136, 15, 0, 217, 242, 77, 164,
+    ]
+    let dec_fixed = decompress_zlib(z_fixed)?
+    assert dec_fixed.len() == 292
+    assert dec_fixed.view_of()[0..10].eq(std.bytes.of_str("AAAABBBCCD"))
+
+    // 3. Real Python-zlib BTYPE=2 (dynamic Huffman + LZ77 backreferences) stream!
+    let z_dyn: [u8; 156] = [
+        120, 218, 53, 80, 1, 18, 192, 32, 8, 122, 155, 64, 237, 250, 255, 135,
+        38, 88, 187, 110, 166, 32, 98, 197, 2, 33, 21, 234, 35, 138, 85, 46,
+        116, 214, 39, 177, 193, 74, 218, 208, 124, 83, 238, 40, 214, 215, 151, 15,
+        36, 204, 10, 209, 192, 208, 129, 213, 64, 69, 147, 69, 249, 198, 210, 173,
+        96, 248, 60, 30, 212, 170, 107, 244, 85, 233, 55, 41, 118, 112, 147, 248,
+        26, 253, 158, 133, 212, 59, 168, 150, 27, 20, 9, 4, 162, 33, 14, 187,
+        235, 39, 244, 172, 48, 187, 153, 181, 61, 207, 194, 194, 177, 96, 12, 49,
+        195, 223, 12, 219, 64, 155, 62, 210, 180, 102, 186, 12, 104, 93, 75, 86,
+        27, 247, 211, 168, 141, 11, 244, 111, 243, 61, 99, 54, 63, 184, 235, 229,
+        149, 240, 58, 110, 28, 90, 119, 254, 209, 56, 103, 30,
+    ]
+    let dec_dyn = decompress_zlib(z_dyn)?
+    assert dec_dyn.len() == 400
+    assert adler32(dec_dyn) == 3_510_134_558u32
+
+    // Bad Adler-32 fails cleanly.
+    let bad_z = z_stored.clone()
+    bad_z[bad_z.len() - 1] = bad_z[bad_z.len() - 1] ^ 1u8
+    assert (try decompress_zlib(bad_z)) is .Err(.BadFormat)
+}
+
+test "Image decoders and encoders handle PPM, PGM, BMP (24/32-bit), and PNG (all 5 filters + zlib)" {
+    // 1. PGM (P5) with comments & round-trip.
+    let gray = Tensor.new([2, 3, 1], [0.0, 0.5, 1.0, 0.25, 0.75, 0.1])?
+    let pgm_bytes = encode_pgm(gray)?
+    let pgm_dec = decode_image(pgm_bytes)?
+    assert pgm_dec.shape().eq([2, 3, 1])
+    for i in 0..gray.numel() { assert test_close_abs(pgm_dec.data()[i], gray.data()[i], 0.01) }
+
+    let pgm_comment = Vec.new<u8>()
+    pgm_comment.push_str("P5\n# header comment\n2 1\n255\n")
+    pgm_comment.push_byte(0u8)
+    pgm_comment.push_byte(255u8)
+    let pgm_c = decode_pgm(pgm_comment)?
+    assert pgm_c.data().eq([0.0, 1.0])
+
+    // 2. PPM (P6) round-trip.
+    let rgb = Tensor.new([2, 2, 3], [
+        1.0, 0.0, 0.0,   0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,   0.5, 0.25, 0.75,
+    ])?
+    let ppm_dec = decode_image(encode_ppm(rgb)?)?
+    assert ppm_dec.shape().eq([2, 2, 3])
+    for i in 0..rgb.numel() { assert test_close_abs(ppm_dec.data()[i], rgb.data()[i], 0.01) }
+
+    // 3. BMP 24-bit (odd width = 3 -> exercises 4-byte row padding!) & 32-bit RGBA round-trip.
+    let rgb3 = Tensor.new([2, 3, 3], [
+        1.0, 0.0, 0.0,   0.0, 1.0, 0.0,   0.0, 0.0, 1.0,
+        0.2, 0.4, 0.6,   0.8, 0.6, 0.4,   1.0, 1.0, 0.0,
+    ])?
+    let bmp24 = encode_bmp(rgb3)?
+    let bmp24_dec = decode_image(bmp24)?
+    assert bmp24_dec.shape().eq([2, 3, 3])
+    for i in 0..rgb3.numel() { assert test_close_abs(bmp24_dec.data()[i], rgb3.data()[i], 0.01) }
+
+    let rgba = Tensor.new([2, 2, 4], [
+        1.0, 0.0, 0.0, 1.0,   0.0, 1.0, 0.0, 0.5,
+        0.0, 0.0, 1.0, 0.25,  1.0, 1.0, 1.0, 0.0,
+    ])?
+    let bmp32_dec = decode_bmp(encode_bmp(rgba)?)?
+    assert bmp32_dec.shape().eq([2, 2, 4])
+    for i in 0..rgba.numel() { assert test_close_abs(bmp32_dec.data()[i], rgba.data()[i], 0.01) }
+
+    // 4. PNG round-trip across ALL 5 scanline filters (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth) + Gray/RGBA!
+    for ftype in 0..5 {
+        let png_rgb = encode_png_with_filter(rgb3, ftype.to_u8())?
+        let dec = decode_image(png_rgb)?
+        assert dec.shape().eq([2, 3, 3])
+        for i in 0..rgb3.numel() { assert test_close_abs(dec.data()[i], rgb3.data()[i], 0.01) }
+    }
+    let png_gray = decode_png(encode_png(gray)?)?
+    assert png_gray.shape().eq([2, 3, 1])
+    let png_rgba = decode_png(encode_png_with_filter(rgba, 4u8)?)?
+    assert png_rgba.shape().eq([2, 2, 4])
+
+    // 5. Real Python-zlib compressed RGBA PNG with Paeth filter (external interop vector!).
+    let ext_png: [u8; 94] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+        0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0, 180, 244, 174,
+        198, 0, 0, 0, 37, 73, 68, 65, 84, 120, 156, 99, 97, 224, 98, 248,
+        111, 195, 160, 209, 8, 196, 245, 32, 154, 69, 36, 64, 163, 81, 4, 200,
+        1, 98, 48, 13, 18, 128, 115, 64, 52, 0, 10, 100, 10, 67, 65, 73,
+        197, 4, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+    let ext_px: [u8; 48] = [
+        0, 10, 0, 255, 60, 10, 40, 128, 120, 10, 80, 255, 180, 10, 120, 128,
+        20, 90, 40, 128, 80, 90, 80, 255, 140, 90, 120, 128, 200, 90, 160, 255,
+        40, 170, 80, 255, 100, 170, 120, 128, 160, 170, 160, 255, 220, 170, 200, 128,
+    ]
+    let ext_dec = decode_png(ext_png)?
+    assert ext_dec.shape().eq([3, 4, 4])
+    for i in 0..48 {
+        assert test_close_abs(ext_dec.data()[i], ext_px[i].to_f32() / 255.0, 1.0e-5)
+    }
+
+    // Corrupted PNG chunk CRC fails .BadFormat!
+    let bad_png = ext_png.to_vec()
+    bad_png[20] = bad_png[20] ^ 0xFFu8
+    assert (try decode_png(bad_png)) is .Err(.BadFormat)
+
+    // 6. 16-bit PGM (P5), top-down (negative height) BMP, and indexed PLTE+tRNS PNG!
+    let pgm16: Vec<u8> = []
+    pgm16.push_str("P5\n2 1\n65535\n")
+    pgm16.push_u16_be(0u16)
+    pgm16.push_u16_be(65535u16)
+    let p16_dec = decode_pgm(pgm16)?
+    assert p16_dec.shape().eq([1, 2, 1])
+    assert test_close_abs(p16_dec.at([0, 0, 0])?, 0.0, 1.0e-5)
+    assert test_close_abs(p16_dec.at([0, 1, 0])?, 1.0, 1.0e-5)
+
+    // Flip BMP height negative (-2) to verify top-down row order.
+    let td_bmp = encode_bmp(Tensor.new([2, 1, 3], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0])?)?
+    td_bmp.put_u32_le(22, (-2i32).cast_unsigned())
+    let td_dec = decode_bmp(td_bmp)?
+    // Bottom-up row 0 was blue, so reading top-down puts blue at row 0 and red at row 1!
+    assert test_close_abs(td_dec.at([0, 0, 2])?, 1.0, 0.01)
+    assert test_close_abs(td_dec.at([1, 0, 0])?, 1.0, 0.01)
+
+    // Indexed-color (color_type=3) PNG with PLTE + tRNS chunks.
+    let idx_png: Vec<u8> = []
+    idx_png.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let idx_ihdr: Vec<u8> = []
+    idx_ihdr.push_u32_be(2u32)
+    idx_ihdr.push_u32_be(1u32)
+    idx_ihdr.push_bytes([8u8, 3u8, 0u8, 0u8, 0u8])
+    png_push_chunk(mut idx_png, [73u8, 72u8, 68u8, 82u8], idx_ihdr)
+    png_push_chunk(mut idx_png, [80u8, 76u8, 84u8, 69u8], [255u8, 0u8, 0u8, 0u8, 255u8, 0u8])
+    png_push_chunk(mut idx_png, [116u8, 82u8, 78u8, 83u8], [255u8, 0u8])
+    let idx_z = compress_zlib_stored([0u8, 0u8, 1u8])
+    png_push_chunk(mut idx_png, [73u8, 68u8, 65u8, 84u8], idx_z)
+    png_push_chunk(mut idx_png, [73u8, 69u8, 78u8, 68u8], [])
+    let idx_dec = decode_png(idx_png)?
+    assert idx_dec.shape().eq([1, 2, 4])
+    assert test_close_abs(idx_dec.at([0, 0, 0])?, 1.0, 1.0e-5)
+    assert test_close_abs(idx_dec.at([0, 0, 3])?, 1.0, 1.0e-5)
+    assert test_close_abs(idx_dec.at([0, 1, 1])?, 1.0, 1.0e-5)
+    assert test_close_abs(idx_dec.at([0, 1, 3])?, 0.0, 1.0e-5)
+}
+
+// =========================================================================
+// 3. Audio WAV Decoder & Encoder Tests
+// =========================================================================
+
+test "WAV decoder and encoder round-trip PCM 8/16/24/32-bit and IEEE float32 stereo waveforms" {
+    let wave = Tensor.new([4, 2], [
+        0.0, -0.5,
+        0.25, 0.75,
+        -0.75, 0.5,
+        0.5, -0.25,
+    ])?
+
+    let fmts: [(WavSampleFormat, f32); 5] = [
+        (.Pcm8, 0.02),
+        (.Pcm16, 1.0e-4),
+        (.Pcm24, 1.0e-6),
+        (.Pcm32, 1.0e-6),
+        (.Float32, 1.0e-6),
+    ]
+    for entry in fmts {
+        let encoded = encode_wav(wave, 16_000u32, entry.0)?
+        let decoded = decode_wav(encoded)?
+        assert decoded.sample_rate == 16_000u32
+        assert decoded.channels == 2u16
+        assert decoded.format == entry.0
+        assert decoded.samples.shape().eq([4, 2])
+        for i in 0..wave.numel() {
+            assert test_close_abs(decoded.samples.data()[i], wave.data()[i], entry.1)
+        }
+    }
+
+    // Auxiliary JUNK chunk before data is skipped cleanly; invalid WAV header fails .BadFormat.
+    let wav_junk: Vec<u8> = []
+    let base_wav = encode_wav(wave, 8000u32, .Pcm16)?
+    wav_junk.push_str("RIFF")
+    wav_junk.push_u32_le((base_wav.len() - 8 + 12).to_u32())
+    wav_junk.push_str("WAVE")
+    wav_junk.push_bytes(base_wav.view_of()[12..36])
+    wav_junk.push_str("JUNK")
+    wav_junk.push_u32_le(3u32)
+    wav_junk.push_bytes([1u8, 2u8, 3u8, 0u8])
+    wav_junk.push_bytes(base_wav.view_of()[36..base_wav.len()])
+    let junk_dec = decode_wav(wav_junk)?
+    assert junk_dec.sample_rate == 8000u32 && junk_dec.samples.shape().eq([4, 2])
+
+    assert (try decode_wav(std.bytes.of_str("NOT_A_WAV_FILE_HEADER"))) is .Err(.BadFormat)
+}
+
+// =========================================================================
+// 4. WebDataset USTAR / PAX TAR Streaming Tests
+// =========================================================================
+
+test "WebDataset TAR reader streams USTAR and PAX long-path archives grouped by stem key" {
+    let img0 = encode_ppm(Tensor.new([1, 2, 3], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0])?)?
+    let img1 = encode_png(Tensor.new([1, 2, 3], [0.0, 1.0, 0.0, 1.0, 1.0, 0.0])?)?
+    let long_prefix = "dataset/shard_00000/very_deep_hierarchical_directory_name_to_trigger_pax_extended_header_over_100_chars/sample_0002"
+
+    let tw = TarWriter.new()
+    tw.add_file("0001.ppm", img0)?
+    tw.add_file("0001.cls", std.bytes.of_str("7\n"))?
+    tw.add_file("0001.txt", std.bytes.of_str("red blue"))?
+    tw.add_file("${long_prefix}.png", img1)?
+    tw.add_file("${long_prefix}.cls", std.bytes.of_str("42"))?
+    let tar_bytes = tw.finish()
+
+    // Stream incrementally via ByteRangeSource.
+    let src = SliceByteSource.new(tar_bytes.clone())
+    let reader = WebDatasetReader.new()
+    let .Some(s0) = reader.next_sample_from_source(mut src)? else { assert false; return }
+    assert s0.key == "0001"
+    assert s0.contains("ppm") && s0.contains("cls") && s0.contains("txt")
+    assert s0.field_i64("cls")? == 7i64
+    assert s0.field_str("txt")? == "red blue"
+    if s0.field_bytes("ppm") is .Some(pb) {
+        let t0 = decode_image(pb)?
+        assert t0.shape().eq([1, 2, 3]) && test_close_abs(t0.at([0, 0, 0])?, 1.0, 1.0e-5)
+    } else {
+        assert false
+    }
+
+    let .Some(s1) = reader.next_sample_from_source(mut src)? else { assert false; return }
+    assert s1.key == long_prefix
+    assert s1.field_i64("cls")? == 42i64
+    if s1.field_bytes("png") is .Some(pb) {
+        let t1 = decode_image(pb)?
+        assert t1.shape().eq([1, 2, 3]) && test_close_abs(t1.at([0, 0, 1])?, 1.0, 1.0e-5)
+    } else {
+        assert false
+    }
+    assert (reader.next_sample_from_source(mut src)?).is_none()
+
+    // Convenience full-buffer helper returns the same 2 grouped samples.
+    let all = read_webdataset_tar(tar_bytes.clone())?
+    assert all.len() == 2 && all[0].key == "0001" && all[1].key == long_prefix
+
+    // Corrupted TAR header checksum fails cleanly.
+    let bad_tar = tar_bytes
+    bad_tar[0] = bad_tar[0] ^ 0xFFu8
+    assert (try read_webdataset_tar(bad_tar)) is .Err(.BadFormat)
+}
+
+// =========================================================================
+// 5. Parquet Reader & Writer Tests (PLAIN, RLE_DICTIONARY, UNCOMPRESSED, SNAPPY)
+// =========================================================================
+
+test "Snappy compress and decompress handle literals, short/long backrefs, and overlapping RLE copies" {
+    let payload: Vec<u8> = []
+    for _ in 0..20 { payload.push_str("Heme Parquet Snappy compression test payload! ") }
+    for _ in 0..100 { payload.push_byte(65u8) }
+    let comp = snappy_compress(payload)
+    assert comp.len() < payload.len()
+    let decomp = snappy_decompress(comp)?
+    assert decomp.view_of().eq(payload)
+
+    // Corrupted length fails cleanly.
+    let bad = comp.clone()
+    bad[0] = bad[0] ^ 0x40u8
+    assert (try snappy_decompress(bad)) is .Err(.BadFormat)
+}
+
+test "Parquet reader decodes multi-row-group PLAIN and RLE_DICTIONARY columns with UNCOMPRESSED and SNAPPY codecs" {
+    let floats: Vec<f32> = [1.5, -2.25, 3.0, 1.5, 4.75, -2.25, 1.5, 0.0, 9.25, 1.5]
+    let doubles: Vec<f64> = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    let ints32: Vec<i32> = [10i32, 20i32, 10i32, 30i32, 20i32, 10i32, 10i32, 10i32, 30i32, 20i32]
+    let ints64: Vec<i64> = [1_000_000_001i64, -500i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9_000_000_009i64]
+    let labels: Vec<str> = ["cat", "dog", "cat", "bird", "cat", "dog", "cat", "cat", "bird", "dog"]
+
+    let pw = ParquetWriter.new()
+    pw.set_row_group_rows(4)?
+    pw.add_f32_column("feat_a", floats, .Plain, .Uncompressed)?
+    pw.add_f64_column("feat_b", doubles, .Plain, .Snappy)?
+    pw.add_i32_column("class_id", ints32, .RleDictionary, .Uncompressed)?
+    pw.add_i64_column("sample_id", ints64, .Plain, .Snappy)?
+    pw.add_str_column("label", labels, .RleDictionary, .Snappy)?
+    let pq_bytes = pw.encode()?
+
+    // 1. Out-of-core footer-only parse reads only magic + footer, NOT column payloads!
+    let src = SliceByteSource.new(pq_bytes.clone())
+    let pf = ParquetFile.parse_from_source(mut src)?
+    assert pf.num_rows == 10
+    assert pf.row_groups.len() == 3
+    assert pf.column_names().view_of().eq(["feat_a", "feat_b", "class_id", "sample_id", "label"])
+    assert src.total_bytes_read() < pq_bytes.len()
+
+    // 2. Column-selective out-of-core read reads ONLY the requested column!
+    let before_bytes = src.total_bytes_read()
+    let col_a = pf.read_f32_column_from_source(mut src, "feat_a")?
+    let read_a = src.total_bytes_read() - before_bytes
+    assert read_a < pq_bytes.len() / 2
+    assert col_a.shape().eq([10]) && col_a.data().eq(floats)
+
+    // 3. Verify all 5 physical types, PLAIN + RLE_DICTIONARY, UNCOMPRESSED + SNAPPY, and matrix assembly.
+    let col_b = pf.read_f32_column(pq_bytes, "feat_b")?
+    for i in 0..10 { assert test_close_abs(col_b.data()[i], doubles[i].to_f32(), 1.0e-6) }
+
+    let col_cls = pf.read_i64_column(pq_bytes, "class_id")?
+    for i in 0..10 { assert col_cls.data()[i] == ints32[i].to_i64() }
+
+    let col_sid = pf.read_i64_column(pq_bytes, "sample_id")?
+    assert col_sid.data().eq(ints64)
+
+    let col_lbl = pf.read_str_column(pq_bytes, "label")?
+    assert col_lbl.view_of().eq(labels)
+
+    let mat = pf.read_f32_matrix(pq_bytes, ["feat_a", "feat_b"])?
+    assert mat.shape().eq([10, 2])
+    assert test_close_abs(mat.at([0, 0])?, 1.5, 1.0e-6)
+    assert test_close_abs(mat.at([9, 1])?, 1.0, 1.0e-6)
+
+    // Bad magic / unknown column fail cleanly.
+    assert (try ParquetFile.parse(std.bytes.of_str("NOT_PARQUET_DATA"))) is .Err(.BadFormat)
+    assert (try pf.read_f32_column(pq_bytes, "missing")) is .Err(.UnknownParameter)
+
+    // Exercise bit-packed 8-value RLE_DICTIONARY groups across 20 non-repeating dictionary entries!
+    let mixed_ids: Vec<i32> = [
+        0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32,
+        7i32, 6i32, 5i32, 4i32, 3i32, 2i32, 1i32, 0i32,
+        2i32, 2i32, 2i32, 2i32,
+    ]
+    let mixed_strs: Vec<str> = [
+        "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7",
+        "k8", "k9", "k0", "k1", "k2", "k3", "k4", "k5",
+        "k6", "k6", "k6", "k6",
+    ]
+    let pw2 = ParquetWriter.new()
+    pw2.add_i32_column("bp_id", mixed_ids, .RleDictionary, .Snappy)?
+    pw2.add_str_column("bp_str", mixed_strs, .RleDictionary, .Uncompressed)?
+    let pq2_bytes = pw2.encode()?
+    let pf2 = ParquetFile.parse(pq2_bytes)?
+    let got_ids = pf2.read_i64_column(pq2_bytes, "bp_id")?
+    for i in 0..20 { assert got_ids.data()[i] == mixed_ids[i].to_i64() }
+    assert pf2.read_str_column(pq2_bytes, "bp_str")?.view_of().eq(mixed_strs)
+}
+
+// =========================================================================
+// 6. Arrow IPC Stream & File Reader Tests
+// =========================================================================
+
+test "Arrow IPC stream and file readers decode numeric, string, and fixed-size list columns" {
+    let aw = ArrowIpcWriter.new()
+    aw.add_f32_column("score", [0.25, -1.5, 3.75, 0.0])?
+    aw.add_i64_column("token_id", [100i64, 9_000_000_000_123i64, -7i64, 42i64])?
+    aw.add_str_column("text", ["alpha", "", "gamma", "delta!"])?
+    aw.add_fixed_list_f32_column("embedding", Tensor.new([4, 3], [
+        1.0, 2.0, 3.0,
+        4.0, 5.0, 6.0,
+        -1.0, 0.5, 2.5,
+        0.0, 0.0, 1.0,
+    ])?)?
+    aw.add_fixed_list_i64_column("tokens", IndexTensor.new([4, 2], [
+        10i64, 20i64,
+        30i64, 40i64,
+        50i64, 60i64,
+        70i64, 80i64,
+    ])?)?
+
+    // 1. Arrow IPC Stream format round-trip.
+    let stream_bytes = aw.encode_stream()?
+    let s_batches = read_arrow_ipc(stream_bytes)?
+    assert s_batches.len() == 1
+    let sb = s_batches[0]
+    assert sb.num_rows == 4 && sb.num_columns() == 5
+    assert sb.column_names().view_of().eq(["score", "token_id", "text", "embedding", "tokens"])
+    assert sb.f32_column("score")?.data().eq([0.25, -1.5, 3.75, 0.0])
+    assert sb.i64_column("token_id")?.data().eq([100i64, 9_000_000_000_123i64, -7i64, 42i64])
+    assert sb.str_column("text")?.view_of().eq(["alpha", "", "gamma", "delta!"])
+    let emb = sb.f32_column("embedding")?
+    assert emb.shape().eq([4, 3])
+    assert test_close_abs(emb.at([1, 2])?, 6.0, 1.0e-6)
+    assert test_close_abs(emb.at([2, 1])?, 0.5, 1.0e-6)
+    let toks = sb.i64_column("tokens")?
+    assert toks.shape().eq([4, 2]) && toks.data().eq([10, 20, 30, 40, 50, 60, 70, 80])
+
+    // 2. Arrow IPC File format (`ARROW1` magic + footer) round-trip.
+    let file_bytes = aw.encode_file()?
+    let f_batches = read_arrow_ipc(file_bytes)?
+    assert f_batches.len() == 1
+    let fb = f_batches[0]
+    assert fb.num_rows == 4
+    assert fb.f32_column("score")?.data().eq([0.25, -1.5, 3.75, 0.0])
+    assert fb.i64_column("token_id")?.data().eq([100i64, 9_000_000_000_123i64, -7i64, 42i64])
+    assert fb.str_column("text")?.view_of().eq(["alpha", "", "gamma", "delta!"])
+    assert fb.f32_column("embedding")?.shape().eq([4, 3])
+
+    // Type mismatch & corrupted inputs fail cleanly.
+    assert (try fb.f32_column("token_id")) is .Err(.UnsupportedDType)
+    assert (try fb.i64_column("score")) is .Err(.UnsupportedDType)
+    assert (try read_arrow_ipc_file(std.bytes.of_str("BAD_ARROW_FILE_BYTES"))) is .Err(.BadFormat)
+}
