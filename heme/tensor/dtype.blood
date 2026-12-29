@@ -1,0 +1,965 @@
+/// Multi-dtype tensor storage, IEEE-754 `f16`/`bf16` bit conversion, integer
+/// quantization, and mixed-precision dynamic loss scaling (`GradScaler`).
+namespace heme
+
+// --- Element data types ---
+
+/// Element storage type for typed host tensors and SafeTensors interchange.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    F32
+    F16
+    BF16
+    F64
+    I32
+    I64
+    I8
+    U8
+    Bool
+}
+
+/// Number of bytes occupied by one element of `dt`.
+pub fn DType.byte_size(dt: DType) -> u64 {
+    match dt {
+        .F32 | .I32 => 4
+        .F16 | .BF16 => 2
+        .F64 | .I64 => 8
+        .I8 | .U8 | .Bool => 1
+    }
+}
+
+/// Canonical SafeTensors dtype string for `dt`.
+pub fn DType.safetensors_name(dt: DType) -> str {
+    match dt {
+        .F32 => "F32"
+        .F16 => "F16"
+        .BF16 => "BF16"
+        .F64 => "F64"
+        .I32 => "I32"
+        .I64 => "I64"
+        .I8 => "I8"
+        .U8 => "U8"
+        .Bool => "BOOL"
+    }
+}
+
+/// Parses a SafeTensors dtype string into a `DType`, returning `.None` if unknown.
+pub fn DType.from_safetensors_name(name: str) -> Option<DType> {
+    if name == "F32" {
+        .Some(.F32)
+    } else if name == "F16" {
+        .Some(.F16)
+    } else if name == "BF16" {
+        .Some(.BF16)
+    } else if name == "F64" {
+        .Some(.F64)
+    } else if name == "I32" {
+        .Some(.I32)
+    } else if name == "I64" {
+        .Some(.I64)
+    } else if name == "I8" {
+        .Some(.I8)
+    } else if name == "U8" {
+        .Some(.U8)
+    } else if name == "BOOL" {
+        .Some(.Bool)
+    } else {
+        .None
+    }
+}
+
+/// True for floating-point formats (`F32`, `F16`, `BF16`, `F64`).
+pub fn DType.is_floating(dt: DType) -> bool {
+    match dt {
+        .F32 | .F16 | .BF16 | .F64 => true
+        .I32 | .I64 | .I8 | .U8 | .Bool => false
+    }
+}
+
+/// True for signed and unsigned integer formats (`I32`, `I64`, `I8`, `U8`).
+pub fn DType.is_integer(dt: DType) -> bool {
+    match dt {
+        .I32 | .I64 | .I8 | .U8 => true
+        .F32 | .F16 | .BF16 | .F64 | .Bool => false
+    }
+}
+
+// --- Bit-exact IEEE-754 binary16 (f16) and bfloat16 (bf16) conversions ---
+
+/// Converts an `f32` to IEEE-754 binary16 bits using round-to-nearest-even,
+/// preserving signed zeros, subnormals, infinities, and quiet NaNs.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = ((bits >> 16) & 0x8000u32).to_u16()
+    let exp = (bits >> 23) & 0xFFu32
+    let mant = bits & 0x007F_FFFFu32
+
+    if exp == 0xFFu32 {
+        if mant == 0u32 {
+            // Infinity.
+            return sign | 0x7C00u16
+        }
+        // Quiet NaN, preserving sign and upper payload bits.
+        let payload = ((mant >> 13) & 0x03FFu32).to_u16()
+        return sign | 0x7E00u16 | payload
+    }
+
+    if exp >= 143u32 {
+        // Strictly above max normal f16 range (2^16 = 65536.0) -> infinity.
+        return sign | 0x7C00u16
+    }
+
+    if exp >= 113u32 {
+        // Normal f16 range (exp_16 in 1..=30). Carry may promote 0x7BFF -> 0x7C00 (Inf).
+        let h_exp = exp - 112u32
+        let h_mant = mant >> 13
+        let rem = mant & 0x1FFFu32
+        let round_up = rem > 0x1000u32 || (rem == 0x1000u32 && (h_mant & 1u32) != 0u32)
+        let combined = ((h_exp << 10) | h_mant) + (if round_up { 1u32 } else { 0u32 })
+        return sign | combined.to_u16()
+    }
+
+    if exp < 102u32 {
+        // Strictly less than half the smallest f16 subnormal (2^-25) -> signed zero.
+        return sign
+    }
+
+    // Subnormal f16 range (exp in 102..=112 -> shift in 14..=24).
+    // Rounding may carry max subnormal (0x03FF) cleanly into min normal (0x0400).
+    let sig = 0x0080_0000u32 | mant
+    let shift = 126u32 - exp
+    let h_mant = sig >> shift
+    let half = 1u32 << (shift - 1u32)
+    let mask = (1u32 << shift) - 1u32
+    let rem = sig & mask
+    let round_up = rem > half || (rem == half && (h_mant & 1u32) != 0u32)
+    let combined = h_mant + (if round_up { 1u32 } else { 0u32 })
+    sign | combined.to_u16()
+}
+
+/// Converts IEEE-754 binary16 bits to `f32`, preserving signed zeros,
+/// subnormals, infinities, and quiet NaNs.
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let h = bits.to_u32()
+    let sign = (h & 0x8000u32) << 16
+    let exp = (h >> 10) & 0x1Fu32
+    let mant = h & 0x03FFu32
+
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        // Normalize subnormal f16 significand into an f32 normal number.
+        let m = mant
+        let e: u32 = 113u32
+        while (m & 0x0400u32) == 0u32 {
+            m = m << 1
+            e -= 1u32
+        }
+        return std.f32.from_bits(sign | (e << 23) | ((m & 0x03FFu32) << 13))
+    }
+
+    if exp == 0x1Fu32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7F80_0000u32)
+        }
+        return std.f32.from_bits(sign | 0x7FC0_0000u32 | (mant << 13))
+    }
+
+    let f32_exp = exp + 112u32
+    std.f32.from_bits(sign | (f32_exp << 23) | (mant << 13))
+}
+
+/// Converts an `f32` to `bfloat16` bits using round-to-nearest-even,
+/// preserving signed zeros, subnormals, infinities, and quiet NaNs.
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = x.to_bits()
+    if (bits & 0x7FFF_FFFFu32) > 0x7F80_0000u32 {
+        // Quiet NaN, preserving sign and upper payload bits.
+        return ((bits >> 16) | 0x0040u32).to_u16()
+    }
+    let lsb = (bits >> 16) & 1u32
+    let round_bias = 0x7FFFu32 + lsb
+    ((bits + round_bias) >> 16).to_u16()
+}
+
+/// Converts `bfloat16` bits to `f32` by placing the 16 bits in the upper half.
+pub fn bf16_bits_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16)
+}
+
+// --- Multi-dtype host tensor ---
+
+/// Dense row-major tensor storing raw little-endian bytes tagged with a `DType`.
+pub struct TypedTensor {
+    priv dims: Vec<u64>
+    priv dtype: DType
+    priv bytes: Vec<u8>
+}
+
+priv fn typed_layout(shape: [u64], dtype: DType) -> (u64, u64) fails { Error } {
+    let n = elements(shape)?
+    let elem_bytes = dtype.byte_size()
+    if n > std.i64.MAX.to_u64() / elem_bytes { fail .ShapeOverflow }
+    (n, n * elem_bytes)
+}
+
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    let lo = std.i32.MIN.to_i64()
+    let hi = std.i32.MAX.to_i64()
+    if v < lo {
+        std.i32.MIN
+    } else if v > hi {
+        std.i32.MAX
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn clamp_i64_to_i8(v: i64) -> i8 {
+    if v < -128i64 {
+        std.i8.MIN
+    } else if v > 127i64 {
+        std.i8.MAX
+    } else {
+        v.to_i8()
+    }
+}
+
+priv fn clamp_i64_to_u8(v: i64) -> u8 {
+    if v < 0i64 {
+        0u8
+    } else if v > 255i64 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn encode_f32_slice(values: [f32], dtype: DType) -> Vec<u8> {
+    let n = values.len()
+    let out: Vec<u8> = Vec.with_capacity(n * dtype.byte_size())
+    match dtype {
+        .F32 => {
+            for v in values { out.push_u32_le(v.to_bits()) }
+        }
+        .F16 => {
+            for v in values { out.push_u16_le(f32_to_f16_bits(v)) }
+        }
+        .BF16 => {
+            for v in values { out.push_u16_le(f32_to_bf16_bits(v)) }
+        }
+        .F64 => {
+            for v in values { out.push_u64_le(v.to_f64().to_bits()) }
+        }
+        .I32 => {
+            for v in values { out.push_u32_le(v.to_i32().cast_unsigned()) }
+        }
+        .I64 => {
+            for v in values { out.push_u64_le(v.to_i64().cast_unsigned()) }
+        }
+        .I8 => {
+            for v in values { out.push_byte(v.to_i8().to_u8()) }
+        }
+        .U8 => {
+            for v in values { out.push_byte(v.to_u8()) }
+        }
+        .Bool => {
+            for v in values { out.push_byte(if v != 0.0 { 1u8 } else { 0u8 }) }
+        }
+    }
+    out
+}
+
+priv fn encode_f64_slice(values: [f64], dtype: DType) -> Vec<u8> {
+    let n = values.len()
+    let out: Vec<u8> = Vec.with_capacity(n * dtype.byte_size())
+    match dtype {
+        .F32 => {
+            for v in values { out.push_u32_le(v.to_f32().to_bits()) }
+        }
+        .F16 => {
+            for v in values { out.push_u16_le(f32_to_f16_bits(v.to_f32())) }
+        }
+        .BF16 => {
+            for v in values { out.push_u16_le(f32_to_bf16_bits(v.to_f32())) }
+        }
+        .F64 => {
+            for v in values { out.push_u64_le(v.to_bits()) }
+        }
+        .I32 => {
+            for v in values { out.push_u32_le(v.to_i32().cast_unsigned()) }
+        }
+        .I64 => {
+            for v in values { out.push_u64_le(v.to_i64().cast_unsigned()) }
+        }
+        .I8 => {
+            for v in values { out.push_byte(v.to_i8().to_u8()) }
+        }
+        .U8 => {
+            for v in values { out.push_byte(v.to_u8()) }
+        }
+        .Bool => {
+            for v in values { out.push_byte(if v != 0.0 { 1u8 } else { 0u8 }) }
+        }
+    }
+    out
+}
+
+priv fn encode_i64_slice(values: [i64], dtype: DType) -> Vec<u8> {
+    let n = values.len()
+    let out: Vec<u8> = Vec.with_capacity(n * dtype.byte_size())
+    match dtype {
+        .F32 => {
+            for v in values { out.push_u32_le(v.to_f32().to_bits()) }
+        }
+        .F16 => {
+            for v in values { out.push_u16_le(f32_to_f16_bits(v.to_f32())) }
+        }
+        .BF16 => {
+            for v in values { out.push_u16_le(f32_to_bf16_bits(v.to_f32())) }
+        }
+        .F64 => {
+            for v in values { out.push_u64_le(v.to_f64().to_bits()) }
+        }
+        .I32 => {
+            for v in values { out.push_u32_le(clamp_i64_to_i32(v).cast_unsigned()) }
+        }
+        .I64 => {
+            for v in values { out.push_u64_le(v.cast_unsigned()) }
+        }
+        .I8 => {
+            for v in values { out.push_byte(clamp_i64_to_i8(v).to_u8()) }
+        }
+        .U8 => {
+            for v in values { out.push_byte(clamp_i64_to_u8(v)) }
+        }
+        .Bool => {
+            for v in values { out.push_byte(if v != 0i64 { 1u8 } else { 0u8 }) }
+        }
+    }
+    out
+}
+
+/// Converts an `f32` `Tensor` into a `TypedTensor` of the requested `dtype`.
+pub fn TypedTensor.from_tensor(t: Tensor, dtype: DType) -> TypedTensor {
+    TypedTensor {
+        dims: t.shape().to_vec(),
+        dtype,
+        bytes: encode_f32_slice(t.data(), dtype),
+    }
+}
+
+/// Takes ownership of little-endian raw bytes after validating shape and byte length.
+pub fn TypedTensor.from_bytes(
+    shape: [u64],
+    dtype: DType,
+    move bytes: Vec<u8>,
+) -> TypedTensor fails { Error } {
+    let (_, expected) = typed_layout(shape, dtype)?
+    if bytes.len() != expected {
+        fail .SizeMismatch { expected, actual: bytes.len() }
+    }
+    TypedTensor { dims: shape.to_vec(), dtype, bytes }
+}
+
+/// Constructs an `I64` typed tensor from signed 64-bit integer values.
+pub fn TypedTensor.from_i64(shape: [u64], values: [i64]) -> TypedTensor fails { Error } {
+    let (n, byte_len) = typed_layout(shape, .I64)?
+    if values.len() != n { fail .SizeMismatch { expected: n, actual: values.len() } }
+    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for v in values { bytes.push_u64_le(v.cast_unsigned()) }
+    TypedTensor { dims: shape.to_vec(), dtype: .I64, bytes }
+}
+
+/// Constructs an `I32` typed tensor from signed 32-bit integer values.
+pub fn TypedTensor.from_i32(shape: [u64], values: [i32]) -> TypedTensor fails { Error } {
+    let (n, byte_len) = typed_layout(shape, .I32)?
+    if values.len() != n { fail .SizeMismatch { expected: n, actual: values.len() } }
+    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for v in values { bytes.push_u32_le(v.cast_unsigned()) }
+    TypedTensor { dims: shape.to_vec(), dtype: .I32, bytes }
+}
+
+/// Constructs an `I64` index tensor from non-negative `u64` indices (must fit in `i64`).
+pub fn TypedTensor.from_u64_indices(shape: [u64], values: [u64]) -> TypedTensor fails { Error } {
+    let (n, byte_len) = typed_layout(shape, .I64)?
+    if values.len() != n { fail .SizeMismatch { expected: n, actual: values.len() } }
+    let limit = std.i64.MAX.to_u64()
+    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for v in values {
+        if v > limit { fail .OutOfBounds { axis: 0, index: v } }
+        bytes.push_u64_le(v)
+    }
+    TypedTensor { dims: shape.to_vec(), dtype: .I64, bytes }
+}
+
+/// Constructs a `Bool` typed tensor (`0u8` for `false`, `1u8` for `true`).
+pub fn TypedTensor.from_bool(shape: [u64], values: [bool]) -> TypedTensor fails { Error } {
+    let (n, byte_len) = typed_layout(shape, .Bool)?
+    if values.len() != n { fail .SizeMismatch { expected: n, actual: values.len() } }
+    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for v in values { bytes.push_byte(if v { 1u8 } else { 0u8 }) }
+    TypedTensor { dims: shape.to_vec(), dtype: .Bool, bytes }
+}
+
+/// Constructs an `F64` typed tensor from 64-bit floating-point values.
+pub fn TypedTensor.from_f64(shape: [u64], values: [f64]) -> TypedTensor fails { Error } {
+    let (n, byte_len) = typed_layout(shape, .F64)?
+    if values.len() != n { fail .SizeMismatch { expected: n, actual: values.len() } }
+    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for v in values { bytes.push_u64_le(v.to_bits()) }
+    TypedTensor { dims: shape.to_vec(), dtype: .F64, bytes }
+}
+
+pub fn TypedTensor.shape(t: TypedTensor) -> [u64] { t.dims.view_of() }
+pub fn TypedTensor.dtype(t: TypedTensor) -> DType { t.dtype }
+pub fn TypedTensor.bytes(t: TypedTensor) -> [u8] { t.bytes.view_of() }
+pub fn TypedTensor.numel(t: TypedTensor) -> u64 { t.bytes.len() / t.dtype.byte_size() }
+pub fn TypedTensor.rank(t: TypedTensor) -> u64 { t.dims.len() }
+
+/// Converts any `TypedTensor` into a dense `f32` `Tensor`.
+pub fn TypedTensor.to_tensor(t: TypedTensor) -> Tensor {
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let values: Vec<f32> = Vec.with_capacity(n)
+    match t.dtype {
+        .F32 => {
+            for i in 0..n { values.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))) }
+        }
+        .F16 => {
+            for i in 0..n { values.push(f16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2))) }
+        }
+        .BF16 => {
+            for i in 0..n { values.push(bf16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2))) }
+        }
+        .F64 => {
+            for i in 0..n {
+                values.push(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)).to_f32())
+            }
+        }
+        .I32 => {
+            for i in 0..n { values.push(std.bytes.load_i32_le(raw, i * 4).to_f32()) }
+        }
+        .I64 => {
+            for i in 0..n { values.push(std.bytes.load_i64_le(raw, i * 8).to_f32()) }
+        }
+        .I8 => {
+            for i in 0..n { values.push(raw[i].to_i8().to_f32()) }
+        }
+        .U8 => {
+            for i in 0..n { values.push(raw[i].to_f32()) }
+        }
+        .Bool => {
+            for i in 0..n { values.push(if raw[i] != 0u8 { 1.0 } else { 0.0 }) }
+        }
+    }
+    Tensor { dims: t.dims.clone(), values }
+}
+
+/// Decodes elements as `i64` (floating-point values saturate on overflow and map NaN to 0).
+pub fn TypedTensor.to_i64_vec(t: TypedTensor) -> Vec<i64> {
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let out: Vec<i64> = Vec.with_capacity(n)
+    match t.dtype {
+        .F32 => {
+            for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)).to_i64()) }
+        }
+        .F16 => {
+            for i in 0..n { out.push(f16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)).to_i64()) }
+        }
+        .BF16 => {
+            for i in 0..n { out.push(bf16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)).to_i64()) }
+        }
+        .F64 => {
+            for i in 0..n { out.push(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)).to_i64()) }
+        }
+        .I32 => {
+            for i in 0..n { out.push(std.bytes.load_i32_le(raw, i * 4).to_i64()) }
+        }
+        .I64 => {
+            for i in 0..n { out.push(std.bytes.load_i64_le(raw, i * 8)) }
+        }
+        .I8 => {
+            for i in 0..n { out.push(raw[i].to_i8().to_i64()) }
+        }
+        .U8 => {
+            for i in 0..n { out.push(raw[i].to_i64()) }
+        }
+        .Bool => {
+            for i in 0..n { out.push(if raw[i] != 0u8 { 1i64 } else { 0i64 }) }
+        }
+    }
+    out
+}
+
+/// Decodes elements as `u64` (negative values and NaN saturate to `0`).
+pub fn TypedTensor.to_u64_vec(t: TypedTensor) -> Vec<u64> {
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    match t.dtype {
+        .F32 => {
+            for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)).to_u64()) }
+        }
+        .F16 => {
+            for i in 0..n { out.push(f16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)).to_u64()) }
+        }
+        .BF16 => {
+            for i in 0..n { out.push(bf16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)).to_u64()) }
+        }
+        .F64 => {
+            for i in 0..n { out.push(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)).to_u64()) }
+        }
+        .I32 => {
+            for i in 0..n {
+                let v = std.bytes.load_i32_le(raw, i * 4)
+                out.push(if v < 0i32 { 0u64 } else { v.to_u64() })
+            }
+        }
+        .I64 => {
+            for i in 0..n {
+                let v = std.bytes.load_i64_le(raw, i * 8)
+                out.push(if v < 0i64 { 0u64 } else { v.to_u64() })
+            }
+        }
+        .I8 => {
+            for i in 0..n {
+                let v = raw[i].to_i8()
+                out.push(if v < 0i8 { 0u64 } else { v.to_u64() })
+            }
+        }
+        .U8 => {
+            for i in 0..n { out.push(raw[i].to_u64()) }
+        }
+        .Bool => {
+            for i in 0..n { out.push(if raw[i] != 0u8 { 1u64 } else { 0u64 }) }
+        }
+    }
+    out
+}
+
+/// Decodes elements as booleans (`false` for zero, `true` for any non-zero or NaN value).
+pub fn TypedTensor.to_bool_vec(t: TypedTensor) -> Vec<bool> {
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let out: Vec<bool> = Vec.with_capacity(n)
+    match t.dtype {
+        .F32 => {
+            for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) != 0.0) }
+        }
+        .F16 => {
+            for i in 0..n { out.push(f16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)) != 0.0) }
+        }
+        .BF16 => {
+            for i in 0..n { out.push(bf16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)) != 0.0) }
+        }
+        .F64 => {
+            for i in 0..n { out.push(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)) != 0.0) }
+        }
+        .I32 => {
+            for i in 0..n { out.push(std.bytes.load_u32_le(raw, i * 4) != 0u32) }
+        }
+        .I64 => {
+            for i in 0..n { out.push(std.bytes.load_u64_le(raw, i * 8) != 0u64) }
+        }
+        .I8 | .U8 | .Bool => {
+            for i in 0..n { out.push(raw[i] != 0u8) }
+        }
+    }
+    out
+}
+
+/// Decodes elements as `f64`, preserving full double precision for `F64` and `I32`.
+pub fn TypedTensor.to_f64_vec(t: TypedTensor) -> Vec<f64> {
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    match t.dtype {
+        .F32 => {
+            for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)).to_f64()) }
+        }
+        .F16 => {
+            for i in 0..n { out.push(f16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)).to_f64()) }
+        }
+        .BF16 => {
+            for i in 0..n { out.push(bf16_bits_to_f32(std.bytes.load_u16_le(raw, i * 2)).to_f64()) }
+        }
+        .F64 => {
+            for i in 0..n { out.push(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8))) }
+        }
+        .I32 => {
+            for i in 0..n { out.push(std.bytes.load_i32_le(raw, i * 4).to_f64()) }
+        }
+        .I64 => {
+            for i in 0..n { out.push(std.bytes.load_i64_le(raw, i * 8).to_f64()) }
+        }
+        .I8 => {
+            for i in 0..n { out.push(raw[i].to_i8().to_f64()) }
+        }
+        .U8 => {
+            for i in 0..n { out.push(raw[i].to_f64()) }
+        }
+        .Bool => {
+            for i in 0..n { out.push(if raw[i] != 0u8 { 1.0 } else { 0.0 }) }
+        }
+    }
+    out
+}
+
+/// Casts a `TypedTensor` to `dtype`, preserving precision across 64-bit integer and `F64` paths.
+pub fn TypedTensor.cast(t: TypedTensor, dtype: DType) -> TypedTensor {
+    if t.dtype == dtype {
+        return TypedTensor { dims: t.dims.clone(), dtype, bytes: t.bytes.clone() }
+    }
+    if t.dtype == .F64 || dtype == .F64 {
+        let vals = t.to_f64_vec()
+        return TypedTensor {
+            dims: t.dims.clone(),
+            dtype,
+            bytes: encode_f64_slice(vals.view_of(), dtype),
+        }
+    }
+    if !t.dtype.is_floating() && !dtype.is_floating() {
+        let vals = t.to_i64_vec()
+        return TypedTensor {
+            dims: t.dims.clone(),
+            dtype,
+            bytes: encode_i64_slice(vals.view_of(), dtype),
+        }
+    }
+    let tensor = t.to_tensor()
+    TypedTensor.from_tensor(tensor, dtype)
+}
+
+// --- Affine and symmetric integer quantization ---
+
+/// Linear quantization parameters (`value ~= (q - zero_point) * scale`).
+@derive(Copy, Eq, Show)
+pub struct QuantParams {
+    pub scale: f32
+    pub zero_point: i32
+    pub bits: u8
+}
+
+/// Quantized tensor supporting per-tensor `i8`, `u8`, packed `i4`, and per-channel `i8`.
+pub struct QuantizedTensor {
+    priv dims: Vec<u64>
+    priv count: u64
+    priv data: Vec<u8>
+    priv params: Vec<QuantParams>
+    priv signed: bool
+    priv channel_axis: Option<u64>
+}
+
+priv fn validate_finite_tensor(t: Tensor) fails { Error } {
+    for v in t.data() {
+        if !v.is_finite() { fail .NonFinite }
+    }
+}
+
+/// Per-tensor symmetric signed 8-bit quantization (`q in [-127, 127]`, `zero_point = 0`).
+pub fn QuantizedTensor.quantize_i8_symmetric(t: Tensor) -> QuantizedTensor fails { Error } {
+    validate_finite_tensor(t)?
+    let vals = t.data()
+    let max_abs: f32 = 0.0
+    for v in vals {
+        let a = v.abs()
+        if a > max_abs { max_abs = a }
+    }
+    let raw_scale = max_abs / 127.0
+    let scale = if raw_scale == 0.0 { 1.0 } else { raw_scale }
+    let data: Vec<u8> = Vec.with_capacity(vals.len())
+    for v in vals {
+        let q = (v / scale).round().clamp(-127.0, 127.0).to_i8()
+        data.push_byte(q.to_u8())
+    }
+    QuantizedTensor {
+        dims: t.shape().to_vec(),
+        count: vals.len(),
+        data,
+        params: [QuantParams { scale, zero_point: 0, bits: 8 }],
+        signed: true,
+        channel_axis: .None,
+    }
+}
+
+/// Per-tensor asymmetric unsigned 8-bit quantization (`q in [0, 255]`, `0.0` preserved exactly).
+pub fn QuantizedTensor.quantize_u8_asymmetric(t: Tensor) -> QuantizedTensor fails { Error } {
+    validate_finite_tensor(t)?
+    let vals = t.data()
+    let min_val = vals[0]
+    let max_val = vals[0]
+    for i in 1..vals.len() {
+        let v = vals[i]
+        if v < min_val { min_val = v }
+        if v > max_val { max_val = v }
+    }
+    let rmin = std.f32.min(min_val, 0.0).to_f64()
+    let rmax = std.f32.max(max_val, 0.0).to_f64()
+    let span = rmax - rmin
+    let scale_f64 = span / 255.0
+    let scale_f32 = scale_f64.to_f32()
+    let scale: f32 = if span == 0.0 || scale_f32 == 0.0 { 1.0 } else { scale_f32 }
+    let zero_point: i32 = if span == 0.0 || scale_f32 == 0.0 {
+        0
+    } else {
+        (-rmin / scale.to_f64()).round().clamp(0.0, 255.0).to_i32()
+    }
+    let data: Vec<u8> = Vec.with_capacity(vals.len())
+    let inv_scale = 1.0 / scale.to_f64()
+    let zp = zero_point.to_f64()
+    for v in vals {
+        let q = ((v.to_f64() * inv_scale).round() + zp).clamp(0.0, 255.0).to_u8()
+        data.push_byte(q)
+    }
+    QuantizedTensor {
+        dims: t.shape().to_vec(),
+        count: vals.len(),
+        data,
+        params: [QuantParams { scale, zero_point, bits: 8 }],
+        signed: false,
+        channel_axis: .None,
+    }
+}
+
+/// Per-tensor symmetric signed 4-bit quantization (`q in [-7, 7]`, packed 2 values per byte).
+pub fn QuantizedTensor.quantize_i4_symmetric(t: Tensor) -> QuantizedTensor fails { Error } {
+    validate_finite_tensor(t)?
+    let vals = t.data()
+    let max_abs: f32 = 0.0
+    for v in vals {
+        let a = v.abs()
+        if a > max_abs { max_abs = a }
+    }
+    let raw_scale = max_abs / 7.0
+    let scale = if raw_scale == 0.0 { 1.0 } else { raw_scale }
+    let n = vals.len()
+    let packed_len = (n + 1) / 2
+    let data: Vec<u8> = Vec.with_capacity(packed_len)
+    let i: u64 = 0
+    while i < n {
+        let q0 = (vals[i] / scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+        let q1: u8 = if i + 1 < n {
+            (vals[i + 1] / scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+        } else {
+            0u8
+        }
+        data.push_byte(q0 | (q1 << 4))
+        i += 2
+    }
+    QuantizedTensor {
+        dims: t.shape().to_vec(),
+        count: n,
+        data,
+        params: [QuantParams { scale, zero_point: 0, bits: 4 }],
+        signed: true,
+        channel_axis: .None,
+    }
+}
+
+/// Per-channel symmetric signed 8-bit quantization along `axis`.
+pub fn QuantizedTensor.quantize_per_channel_i8(
+    t: Tensor,
+    axis: u64,
+) -> QuantizedTensor fails { Error } {
+    let shape = t.shape()
+    if axis >= shape.len() { fail .InvalidAxis { axis, rank: shape.len() } }
+    validate_finite_tensor(t)?
+
+    let channels = shape[axis]
+    let outer: u64 = 1
+    for i in 0..axis { outer *= shape[i] }
+    let inner: u64 = 1
+    for i in axis + 1..shape.len() { inner *= shape[i] }
+
+    let vals = t.data()
+    let max_abs = Vec.filled(channels, 0.0f32)
+    for o in 0..outer {
+        for c in 0..channels {
+            let base = (o * channels + c) * inner
+            for k in 0..inner {
+                let a = vals[base + k].abs()
+                if a > max_abs[c] { max_abs[c] = a }
+            }
+        }
+    }
+
+    let params: Vec<QuantParams> = Vec.with_capacity(channels)
+    for c in 0..channels {
+        let raw = max_abs[c] / 127.0
+        let scale = if raw == 0.0 { 1.0 } else { raw }
+        params.push(QuantParams { scale, zero_point: 0, bits: 8 })
+    }
+
+    let data = Vec.filled(vals.len(), 0u8)
+    for o in 0..outer {
+        for c in 0..channels {
+            let scale = params[c].scale
+            let base = (o * channels + c) * inner
+            for k in 0..inner {
+                let idx = base + k
+                data[idx] = (vals[idx] / scale).round().clamp(-127.0, 127.0).to_i8().to_u8()
+            }
+        }
+    }
+
+    QuantizedTensor {
+        dims: shape.to_vec(),
+        count: vals.len(),
+        data,
+        params,
+        signed: true,
+        channel_axis: .Some(axis),
+    }
+}
+
+/// Reconstructs an approximate `f32` `Tensor` from a `QuantizedTensor`.
+pub fn QuantizedTensor.dequantize(q: QuantizedTensor) -> Tensor {
+    let n = q.count
+    let raw = q.data.view_of()
+    if q.channel_axis is .Some(axis) {
+        let channels = q.dims[axis]
+        let outer: u64 = 1
+        for i in 0..axis { outer *= q.dims[i] }
+        let inner: u64 = 1
+        for i in axis + 1..q.dims.len() { inner *= q.dims[i] }
+        let values = Vec.filled(n, 0.0f32)
+        for o in 0..outer {
+            for c in 0..channels {
+                let p = q.params[c]
+                let base = (o * channels + c) * inner
+                for k in 0..inner {
+                    let idx = base + k
+                    let qv = if q.signed { raw[idx].to_i8().to_i32() } else { raw[idx].to_i32() }
+                    values[idx] = (qv - p.zero_point).to_f32() * p.scale
+                }
+            }
+        }
+        return Tensor { dims: q.dims.clone(), values }
+    }
+
+    let p = q.params[0]
+    let values: Vec<f32> = Vec.with_capacity(n)
+    if p.bits == 4u8 {
+        for i in 0..n {
+            let byte = raw[i / 2]
+            let nib = if (i & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
+            let qv: i32 = if q.signed {
+                if (nib & 0x08u8) != 0u8 { nib.to_i32() - 16 } else { nib.to_i32() }
+            } else {
+                nib.to_i32()
+            }
+            values.push((qv - p.zero_point).to_f32() * p.scale)
+        }
+    } else if q.signed {
+        for i in 0..n {
+            let qv = raw[i].to_i8().to_i32()
+            values.push((qv - p.zero_point).to_f32() * p.scale)
+        }
+    } else {
+        for i in 0..n {
+            let qv = raw[i].to_i32()
+            values.push((qv - p.zero_point).to_f32() * p.scale)
+        }
+    }
+    Tensor { dims: q.dims.clone(), values }
+}
+
+pub fn QuantizedTensor.shape(q: QuantizedTensor) -> [u64] { q.dims.view_of() }
+pub fn QuantizedTensor.bytes(q: QuantizedTensor) -> [u8] { q.data.view_of() }
+pub fn QuantizedTensor.params(q: QuantizedTensor) -> [QuantParams] { q.params.view_of() }
+pub fn QuantizedTensor.channel_axis(q: QuantizedTensor) -> Option<u64> { q.channel_axis }
+pub fn QuantizedTensor.is_signed(q: QuantizedTensor) -> bool { q.signed }
+pub fn QuantizedTensor.bits(q: QuantizedTensor) -> u8 { q.params[0].bits }
+pub fn QuantizedTensor.numel(q: QuantizedTensor) -> u64 { q.count }
+pub fn QuantizedTensor.rank(q: QuantizedTensor) -> u64 { q.dims.len() }
+
+// --- Mixed-precision dynamic loss scaler ---
+
+/// Dynamic loss scaler for mixed-precision (`f16`/`bf16`) training.
+@derive(Copy, Eq, Show)
+pub struct GradScaler {
+    priv scale: f32
+    priv growth_factor: f32
+    priv backoff_factor: f32
+    priv growth_interval: u64
+    priv growth_tracker: u64
+}
+
+/// Creates a validated `GradScaler`: `init_scale > 0`, `growth_factor > 1`,
+/// `0 < backoff_factor < 1`, and `growth_interval >= 1`.
+pub fn GradScaler.new(
+    init_scale: f32,
+    growth_factor: f32,
+    backoff_factor: f32,
+    growth_interval: u64,
+) -> GradScaler fails { Error } {
+    if !init_scale.is_finite() || init_scale <= 0.0 { fail .InvalidHyperparameter }
+    if !growth_factor.is_finite() || growth_factor <= 1.0 { fail .InvalidHyperparameter }
+    if !backoff_factor.is_finite() || backoff_factor <= 0.0 || backoff_factor >= 1.0 {
+        fail .InvalidHyperparameter
+    }
+    if growth_interval == 0 { fail .InvalidHyperparameter }
+    GradScaler {
+        scale: init_scale,
+        growth_factor,
+        backoff_factor,
+        growth_interval,
+        growth_tracker: 0,
+    }
+}
+
+/// Scales a scalar loss by the current loss scale factor.
+pub fn GradScaler.scale_loss(scaler: GradScaler, loss: f32) -> f32 {
+    loss * scaler.scale
+}
+
+/// Reciprocal of the current loss scale factor.
+pub fn GradScaler.inv_scale(scaler: GradScaler) -> f32 {
+    1.0 / scaler.scale
+}
+
+/// Divides gradients in-place by the current loss scale. Returns `true` if all
+/// unscaled gradients are finite, or `false` if any `NaN` or infinity occurred.
+pub fn GradScaler.unscale_slice(scaler: GradScaler, mut grads: [f32]) -> bool {
+    let inv = 1.0 / scaler.scale
+    let use_inv = inv >= std.f32.MIN_POSITIVE && inv.is_finite()
+    let all_finite = true
+    for i in 0..grads.len() {
+        let g = if use_inv { grads[i] * inv } else { grads[i] / scaler.scale }
+        grads[i] = g
+        if !g.is_finite() { all_finite = false }
+    }
+    all_finite
+}
+
+/// Updates the dynamic scale after a training step. On overflow (`found_inf`),
+/// backs off immediately and resets the streak counter; otherwise grows the
+/// scale after `growth_interval` consecutive finite steps.
+pub fn GradScaler.update(mut scaler: GradScaler, found_inf: bool) {
+    if found_inf {
+        let next = scaler.scale * scaler.backoff_factor
+        if next >= std.f32.MIN_POSITIVE && next.is_finite() {
+            scaler.scale = next
+        } else {
+            scaler.scale = std.f32.MIN_POSITIVE
+        }
+        scaler.growth_tracker = 0
+    } else {
+        scaler.growth_tracker += 1
+        if scaler.growth_tracker >= scaler.growth_interval {
+            let next = scaler.scale * scaler.growth_factor
+            if next.is_finite() {
+                scaler.scale = next
+            }
+            scaler.growth_tracker = 0
+        }
+    }
+}
+
+/// Current loss scale factor.
+pub fn GradScaler.current_scale(scaler: GradScaler) -> f32 {
+    scaler.scale
+}
