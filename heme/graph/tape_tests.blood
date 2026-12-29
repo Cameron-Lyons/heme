@@ -1,0 +1,641 @@
+/// Comprehensive unit tests, finite-difference gradchecks, dynamic control-flow tests,
+/// and eager optimizer parity/training tests for `Tape`, `Var`, `EagerSgd`, and `EagerAdam`.
+namespace heme
+
+priv fn tp_assert_close(actual: f32, expected: f32, atol: f32, rtol: f32) {
+    assert actual.is_finite() && expected.is_finite()
+    assert (actual - expected).abs() <= atol + rtol * expected.abs()
+}
+
+priv fn tp_assert_tensor_close(actual: Tensor, expected: Tensor, atol: f32, rtol: f32) {
+    assert actual.shape().eq(expected.shape())
+    let a = actual.data()
+    let e = expected.data()
+    for i in 0..a.len() { tp_assert_close(a[i], e[i], atol, rtol) }
+}
+
+// Centered finite-difference gradcheck for an eager tape function `f(mut tape, inputs) -> loss`.
+priv fn tp_gradcheck(
+    inputs: [Tensor],
+    f: (mut Tape, [Var]) -> Var fails E,
+) fails { Error, E } {
+    let h: f32 = 0.001
+    let t0 = Tape.new()
+    let vs = t0.vars(inputs)
+    let loss0 = f(mut t0, vs)?
+    let grads = t0.backward(loss0)?
+
+    for k in 0..inputs.len() {
+        let analytic = grads.get(vs[k])?
+        assert analytic.shape().eq(inputs[k].shape())
+        let orig = inputs[k]
+        for idx in 0..orig.numel() {
+            let plus_ins: Vec<Tensor> = [x.clone() for x in inputs]
+            let minus_ins: Vec<Tensor> = [x.clone() for x in inputs]
+            plus_ins[k].values[idx] += h
+            minus_ins[k].values[idx] -= h
+
+            let tp = Tape.new()
+            let vp = tp.vars(plus_ins)
+            let lp = f(mut tp, vp)?
+            let val_p = tp.value(lp)?.item()?
+
+            let tm = Tape.new()
+            let vm = tm.vars(minus_ins)
+            let lm = f(mut tm, vm)?
+            let val_m = tm.value(lm)?.item()?
+
+            let numerical = (val_p - val_m) / (2.0 * h)
+            tp_assert_close(analytic.values[idx], numerical, 0.001, 0.003)
+        }
+    }
+}
+
+test "tape basics: var, const_var, detach, no_grad, foreign var, and error cases" {
+    let t = Tape.new()
+    assert t.is_recording() && t.len() == 0
+
+    let x = t.var(Tensor.new([3], [1.0, 2.0, 3.0])?)
+    let c = t.const_var(Tensor.new([3], [4.0, 5.0, 6.0])?)
+    assert x.index() == 0 && c.index() == 1
+    assert t.requires_grad(x)? && !t.requires_grad(c)?
+    assert t.shape(x)?.eq([3])
+    assert t.value(x)?.data().eq([1.0, 2.0, 3.0])
+    assert t.value_view(c)?.data().eq([4.0, 5.0, 6.0])
+
+    // Detach cuts gradients while preserving values.
+    let xd = t.detach(x)?
+    assert !t.requires_grad(xd)?
+    assert t.value(xd)?.data().eq([1.0, 2.0, 3.0])
+    let y = t.add(t.mul(x, xd)?, c)?
+    let loss = t.sum(y)?
+    let grads = t.backward(loss)?
+    // d/dx sum(x * detach(x) + c) = detach(x) = [1, 2, 3], NOT 2*x!
+    assert grads.get(x)?.data().eq([1.0, 2.0, 3.0])
+    assert !grads.has(c) && !grads.has(xd)
+    assert (try grads.get(c)) is .Err(.NoGradient)
+    assert (try t.backward(y)) is .Err(.NotScalar)
+    assert (try t.backward(t.sum(c)?)) is .Err(.NoGradient)
+
+    // Foreign var detection across tapes.
+    let other = Tape.new()
+    let foreign = other.var(Tensor.scalar(2.0))
+    assert (try t.value(foreign)) is .Err(.ForeignNode)
+    assert (try t.add(x, foreign)) is .Err(.ForeignNode)
+    assert (try grads.get(foreign)) is .Err(.ForeignNode)
+
+    // no_grad disables recording, nests cleanly, and restores recording even on error.
+    let ng_out = t.no_grad<Var> { mut t =>
+        assert !t.is_recording()
+        let inner = t.no_grad<Var> { mut t =>
+            assert !t.is_recording()
+            t.mul(x, x)?
+        }?
+        assert !t.is_recording()
+        t.add(inner, x)?
+    }?
+    assert t.is_recording()
+    assert !t.requires_grad(ng_out)?
+    assert t.value(ng_out)?.data().eq([2.0, 6.0, 12.0])
+
+    let fail_ng = try t.no_grad<Var> { mut t =>
+        assert !t.is_recording()
+        t.reshape(x, [2, 2])?
+    }
+    assert fail_ng is .Err(.SizeMismatch)
+    assert t.is_recording()
+
+    // Combining a no_grad value with a tracked var only flows gradients through the tracked path.
+    let combined = t.sum(t.add(ng_out, x)?)?
+    let g2 = t.backward(combined)?
+    assert g2.get(x)?.data().eq([1.0, 1.0, 1.0])
+    assert !g2.has(ng_out)
+
+    t.clear()
+    assert t.len() == 0
+}
+
+test "tape unary arithmetic and activation ops match finite differences" {
+    let pos_x = Tensor.new([3], [0.25, 0.85, 1.55])?
+    let ops: Vec<Unary> = [
+        .Neg, .Square, .Sqrt, .Rsqrt, .Exp, .Log, .Abs,
+        .Sin, .Cos, .Erf, .Tanh, .Sigmoid, .Softplus, .Relu, .Silu, .Gelu,
+    ]
+    for op in ops {
+        tp_gradcheck([pos_x.clone()]) { mut t, vs =>
+            t.mean(t.unary(vs[0], op)?)?
+        }?
+    }
+
+    // Negative and mixed inputs for smooth/piecewise activations.
+    let mixed = Tensor.new([4], [-1.35, -0.45, 0.35, 1.25])?
+    tp_gradcheck([mixed.clone()]) { mut t, vs => t.mean(t.leaky_relu(vs[0], 0.15)?)? }?
+    tp_gradcheck([mixed.clone()]) { mut t, vs => t.mean(t.elu(vs[0], 1.2)?)? }?
+    tp_gradcheck([mixed.clone()]) { mut t, vs => t.mean(t.mish(vs[0])?)? }?
+    tp_gradcheck([mixed.clone()]) { mut t, vs => t.mean(t.hardswish(vs[0])?)? }?
+    tp_gradcheck([mixed.clone()]) { mut t, vs => t.mean(t.clamp(vs[0], -0.8, 0.9)?)? }?
+
+    // Large positive input through ELU must remain finite in both forward and backward.
+    let t_elu = Tape.new()
+    let big = t_elu.var(Tensor.new([2], [100.0, -2.0])?)
+    let out_elu = t_elu.elu(big, 1.0)?
+    let g_elu = t_elu.backward(t_elu.sum(out_elu)?)?.get(big)?
+    tp_assert_close(g_elu.data()[0], 1.0, 1.0e-6, 0.0)
+    tp_assert_close(g_elu.data()[1], (-2.0f32).exp(), 1.0e-6, 1.0e-5)
+
+    // ReLU subgradient at 0 is 0.
+    let t_relu = Tape.new()
+    let z = t_relu.var(Tensor.new([3], [-1.0, 0.0, 2.0])?)
+    let g_relu = t_relu.backward(t_relu.sum(t_relu.relu(z)?)?)?.get(z)?
+    assert g_relu.data().eq([0.0, 0.0, 1.0])
+}
+
+test "tape binary arithmetic, broadcasting, fan-out, and select match finite differences" {
+    let a = Tensor.new([2, 1], [0.65, 1.45])?
+    let b = Tensor.new([1, 3], [0.4, 0.95, 1.75])?
+    let bin_ops: Vec<Binary> = [.Add, .Sub, .Mul, .Div, .Pow, .Min, .Max]
+    for op in bin_ops {
+        tp_gradcheck([a.clone(), b.clone()]) { mut t, vs =>
+            let y = t.binary(vs[0], vs[1], op)?
+            t.mean(t.square(y)?)?
+        }?
+    }
+
+    // Shared variable fan-out (diamond DAG) and select with broadcasting.
+    let x = Tensor.new([2, 3], [-0.8, 0.25, 1.1, -0.35, 0.75, 1.6])?
+    let w = Tensor.new([1, 3], [0.4, -0.5, 0.9])?
+    tp_gradcheck([x, w]) { mut t, vs =>
+        let branch1 = t.mul(vs[0], vs[1])?
+        let branch2 = t.add(vs[0], vs[1])?
+        let cond = t.const_var(Tensor.new([2, 1], [1.0, 0.0])?)
+        let picked = t.select(cond, branch1, branch2)?
+        let merged = t.add(picked, t.square(vs[0])?)?
+        t.sum(merged)?
+    }?
+}
+
+test "tape matmul, layout, slicing, concat, stack, and pad match finite differences" {
+    // Batched broadcasted matmul + 1D vector matmul.
+    let ma = Tensor.from_vec([2, 1, 2, 3], Vec.from_fn(12) { i => i.to_f32() / 7.0 - 0.5 })?
+    let mb = Tensor.from_vec([3, 3, 2], Vec.from_fn(18) { i => i.to_f32() / 9.0 - 0.8 })?
+    tp_gradcheck([ma, mb]) { mut t, vs =>
+        t.mean(t.square(t.matmul(vs[0], vs[1])?)?)?
+    }?
+
+    let v1 = Tensor.new([3], [0.4, -0.7, 1.2])?
+    let m2 = Tensor.new([3, 2], [0.5, -0.3, 0.8, 0.2, -0.6, 0.9])?
+    let v2 = Tensor.new([2], [0.7, -0.4])?
+    tp_gradcheck([v1, m2, v2]) { mut t, vs =>
+        let row = t.matmul(vs[0], vs[1])?
+        t.matmul(row, vs[2])?
+    }?
+
+    // Reshape, transpose, permute, broadcast_to, slice, narrow, concat, stack, pad, unsqueeze/squeeze/flatten.
+    let x = Tensor.new([2, 5], [
+        0.2, -0.4, 0.7, -0.1, 0.9,
+        -0.6, 0.3, 0.5, -0.8, 0.1,
+    ])?
+    let y = Tensor.new([2, 2], [0.4, -0.3, 0.2, 0.6])?
+    tp_gradcheck([x, y]) { mut t, vs =>
+        let s1 = t.narrow(vs[0], 1, 1, 3)?
+        let s2 = t.slice(vs[0], 1, 0, 3, 2)?
+        let cat = t.concat([s1, s2, vs[1]], 1)?
+        let r = t.reshape(cat, [2, 2, 4])?
+        let p = t.permute(r, [0, 2, 1])?
+        let tr = t.transpose(p)?
+        let unsq = t.unsqueeze(tr, 1)?
+        let sq = t.squeeze(unsq, 1)?
+        let flat = t.flatten(sq)?
+        let st = t.stack([vs[1], t.neg(vs[1])?], 0)?
+        let bcast = t.broadcast_to(t.unsqueeze(vs[1], 0)?, [2, 2, 2])?
+        let pad_c = t.pad(st, [(0, 1), (1, 0), (1, 1)], .Constant(0.25))?
+        let pad_r = t.pad(vs[0], [(1, 1), (2, 1)], .Reflect)?
+        let pad_e = t.pad(vs[0], [(1, 2), (1, 2)], .Replicate)?
+        let l1 = t.add(t.sum(t.square(flat)?)?, t.sum(t.mul(st, bcast)?)?)?
+        let l2 = t.add(t.sum(t.square(pad_c)?)?, t.sum(t.square(pad_r)?)?)?
+        t.add(t.add(l1, l2)?, t.sum(t.square(pad_e)?)?)?
+    }?
+}
+
+test "tape reductions, softmax, var_axis, indexing, and embedding match finite differences" {
+    let x = Tensor.new([2, 3], [0.4, 1.2, -0.7, 1.5, -0.3, 0.9])?
+    tp_gradcheck([x]) { mut t, vs =>
+        let r1 = t.sum(vs[0])?
+        let r2 = t.sum(t.sum_axis(vs[0], 1)?)?
+        let r3 = t.mean(vs[0])?
+        let r4 = t.sum(t.mean_axis(vs[0], 0)?)?
+        let r5 = t.sum(t.max_axis(vs[0], 1)?)?
+        let r6 = t.sum(t.min_axis(vs[0], 0)?)?
+        let r7 = t.sum(t.var_axis(vs[0], 1)?)?
+        let r8 = t.sum(t.square(t.log_softmax(vs[0], 1)?)?)?
+        let r9 = t.sum(t.square(t.softmax(vs[0], 1)?)?)?
+        let a = t.add(t.add(r1, r2)?, t.add(r3, r4)?)?
+        let b = t.add(t.add(r5, r6)?, t.add(r7, t.add(r8, r9)?)?)?
+        t.add(a, b)?
+    }?
+
+    // index_select, gather, embedding (with repeated indices to verify gradient accumulation).
+    let table = Tensor.new([4, 3], [
+        0.3, -0.7, 1.1,
+        -0.4, 0.9, -1.2,
+        0.8, 0.1, 0.6,
+        -0.2, 0.5, -0.5,
+    ])?
+    let tok_idx = IndexTensor.new([2, 3], [2, 0, 2, 3, 1, 0])?
+    let g_idx = IndexTensor.new([4, 2], [2, 0, 1, 1, 0, 2, 2, 1])?
+    tp_gradcheck([table]) { mut t, vs =>
+        let emb = t.embedding(vs[0], tok_idx)?
+        let sel = t.index_select(vs[0], IndexTensor.new([3], [1, 3, 1])?, 0)?
+        let gat = t.gather(vs[0], g_idx, 1)?
+        t.add(t.sum(t.square(emb)?)?, t.add(t.sum(t.square(sel)?)?, t.sum(t.square(gat)?)?)?)?
+    }?
+}
+
+test "tape conv2d and pooling match finite differences" {
+    let img = Tensor.from_vec([1, 4, 4, 2], Vec.from_fn(32) { i =>
+        let f = i.to_f32()
+        (f * 0.37).sin() * 0.9 + (f * 0.13).cos() * 0.3
+    })?
+    let kernel = Tensor.from_vec([2, 2, 2, 3], Vec.from_fn(24) { i =>
+        let f = i.to_f32()
+        (f * 0.53).cos() * 0.5 + 0.1
+    })?
+    let win_pool = Window { height: 2, width: 2, stride: 1, padding: 1 }
+    tp_gradcheck([img, kernel]) { mut t, vs =>
+        let c = t.conv2d(vs[0], vs[1], 1, 1)?
+        let ap = t.avg_pool2d(c, win_pool)?
+        let mp = t.max_pool2d(c, win_pool)?
+        t.add(t.mean(t.square(ap)?)?, t.mean(t.square(mp)?)?)?
+    }?
+}
+
+test "tape layer_norm, rms_norm, and attention match finite differences" {
+    let x = Tensor.new([2, 3, 4], [
+        0.2, -0.5, 0.8, 0.1,
+        -0.3, 0.7, -0.2, 0.9,
+        0.6, -0.4, 0.3, -0.8,
+        -0.1, 0.5, -0.6, 0.4,
+        0.9, -0.2, 0.1, -0.7,
+        -0.4, 0.3, 0.8, 0.2,
+    ])?
+    let scale = Tensor.new([4], [1.1, 0.9, 1.2, 0.8])?
+    let bias = Tensor.new([4], [0.1, -0.2, 0.05, 0.15])?
+    tp_gradcheck([x, scale, bias]) { mut t, vs =>
+        let ln = t.layer_norm(vs[0], vs[1], vs[2], 1.0e-5)?
+        let rn = t.rms_norm(vs[0], vs[1], 1.0e-5)?
+        let af = t.attention(ln, rn, vs[0], .Full)?
+        let ac = t.attention(rn, ln, vs[0], .Causal)?
+        t.add(t.mean(t.square(af)?)?, t.mean(t.square(ac)?)?)?
+    }?
+}
+
+test "tape mse, cross_entropy, bce_with_logits, l1_loss, and huber_loss match finite differences" {
+    let pred = Tensor.new([2, 3], [0.6, -0.4, 1.1, -0.9, 0.3, 0.8])?
+    let target_reg = Tensor.new([2, 3], [0.1, 0.2, -0.3, 0.4, -0.5, 0.2])?
+    let target_ce = Tensor.new([2, 3], [0.0, 1.0, 0.0, 0.2, 0.3, 0.5])?
+    let target_bce = Tensor.new([2, 3], [1.0, 0.0, 1.0, 0.0, 1.0, 0.0])?
+    tp_gradcheck([pred]) { mut t, vs =>
+        let tr = t.const_var(target_reg)
+        let tce = t.const_var(target_ce)
+        let tbce = t.const_var(target_bce)
+        let l_mse = t.mse(vs[0], tr)?
+        let l_ce = t.cross_entropy(vs[0], tce)?
+        let l_bce = t.bce_with_logits(vs[0], tbce)?
+        let l_l1 = t.l1_loss(vs[0], tr, .Mean)?
+        let l_hub = t.huber_loss(vs[0], tr, 0.5, .Mean)?
+        let s1 = t.add(l_mse, l_ce)?
+        let s2 = t.add(l_bce, t.add(l_l1, l_hub)?)?
+        t.add(s1, s2)?
+    }?
+}
+
+test "tape supports native Blood if, for, and while dynamic control flow" {
+    // Data-dependent `if` branch + `while` loop count + `for` recurrence!
+    let w_pos = Tensor.new([2, 2], [0.6, -0.3, 0.4, 0.7])?
+    let w_neg = Tensor.new([2, 2], [-0.5, 0.4, 0.2, -0.6])?
+    let x_pos = Tensor.new([1, 2], [0.8, 0.5])?
+    let x_neg = Tensor.new([1, 2], [-0.8, -0.5])?
+
+    // Positive input mean -> takes `if` branch (w_pos) and runs `while` loop until norm >= 1.5.
+    tp_gradcheck([x_pos.clone(), w_pos.clone()]) { mut t, vs =>
+        let h = vs[0]
+        let wn = t.var(w_neg)
+        if t.value(h)?.mean().item()? > 0.0 {
+            h = t.matmul(h, vs[1])?
+        } else {
+            h = t.matmul(h, wn)?
+        }
+        let steps: u64 = 0
+        while t.value(h)?.square().sum().item()? < 1.5 && steps < 4 {
+            h = t.mul(h, t.scalar(1.35))?
+            h = t.add(h, t.tanh(h)?)?
+            steps += 1
+        }
+        for _ in 0..2 {
+            h = t.silu(t.add(h, t.scalar(0.1))?)?
+        }
+        t.sum(t.square(h)?)?
+    }?
+
+    // Negative input mean -> takes `else` branch (w_neg).
+    tp_gradcheck([x_neg, w_neg.clone()]) { mut t, vs =>
+        let h = vs[0]
+        let wp = t.var(w_pos)
+        if t.value(h)?.mean().item()? > 0.0 {
+            h = t.matmul(h, wp)?
+        } else {
+            h = t.matmul(h, vs[1])?
+        }
+        for _ in 0..2 {
+            h = t.silu(t.add(h, t.scalar(0.1))?)?
+        }
+        t.sum(t.square(h)?)?
+    }?
+
+    // Verify unused branch weight `w_neg` has NO gradient when positive branch is taken.
+    let t1 = Tape.new()
+    let vx = t1.var(x_pos)
+    let vp = t1.var(w_pos)
+    let vn = t1.var(w_neg)
+    let h = if t1.value(vx)?.mean().item()? > 0.0 {
+        t1.matmul(vx, vp)?
+    } else {
+        t1.matmul(vx, vn)?
+    }
+    let g1 = t1.backward(t1.sum(h)?)?
+    assert g1.has(vx) && g1.has(vp) && !g1.has(vn)
+}
+
+test "EagerSgd and EagerAdam match static Graph optimizers numerically" {
+    let w_init = Tensor.new([2, 3], [0.4, -0.3, 0.6, -0.2, 0.5, -0.7])?
+    let b_init = Tensor.new([3], [0.1, -0.2, 0.3])?
+    let x_data = Tensor.new([2, 2], [1.0, -0.5, 0.25, 0.75])?
+    let y_data = Tensor.new([2, 3], [0.5, -0.1, 0.8, -0.4, 0.6, 0.2])?
+
+    // 1. EagerSgd (momentum + nesterov + weight_decay) vs Graph Optimizer.Sgd.
+    let g_sgd = Graph.new()
+    let gx = g_sgd.data(x_data.clone())
+    let gy = g_sgd.data(y_data.clone())
+    let gw = g_sgd.parameter(w_init.clone())
+    let gb = g_sgd.parameter(b_init.clone())
+    let g_loss = g_sgd.mse(g_sgd.add(g_sgd.matmul(gx, gw)?, gb)?, gy)?
+    g_sgd.minimize(g_loss, .Sgd {
+        lr: 0.08,
+        momentum: 0.85,
+        weight_decay: 0.02,
+        nesterov: true,
+    })?
+
+    let sgd_params: Vec<Tensor> = [w_init.clone(), b_init.clone()]
+    let sgd_opt = EagerSgd.new(EagerSgdConfig {
+        lr: 0.08,
+        momentum: 0.85,
+        weight_decay: 0.02,
+        nesterov: true,
+    })?
+    assert sgd_opt.lr() == 0.08 && sgd_opt.step_count() == 0
+
+    for _ in 0..5 {
+        let _ = g_sgd.train_step()?
+        let t = Tape.new()
+        let vs = t.vars(sgd_params)
+        let tx = t.const_var(x_data)
+        let ty = t.const_var(y_data)
+        let pred = t.add(t.matmul(tx, vs[0])?, vs[1])?
+        let loss = t.mse(pred, ty)?
+        let grads = t.backward(loss)?
+        sgd_opt.step(mut sgd_params, vs, grads)?
+    }
+    assert sgd_opt.step_count() == 5
+    tp_assert_tensor_close(sgd_params[0], g_sgd.read(gw)?.to_owned(), 1.0e-5, 1.0e-5)
+    tp_assert_tensor_close(sgd_params[1], g_sgd.read(gb)?.to_owned(), 1.0e-5, 1.0e-5)
+
+    // 2. EagerAdam (AdamW + amsgrad) vs Graph Optimizer.Adam.
+    let g_adam = Graph.new()
+    let ax = g_adam.data(x_data.clone())
+    let ay = g_adam.data(y_data.clone())
+    let aw = g_adam.parameter(w_init.clone())
+    let ab = g_adam.parameter(b_init.clone())
+    let a_loss = g_adam.mse(g_adam.add(g_adam.matmul(ax, aw)?, ab)?, ay)?
+    g_adam.minimize(a_loss, .Adam {
+        lr: 0.05,
+        beta1: 0.9,
+        beta2: 0.99,
+        epsilon: 1.0e-8,
+        weight_decay: 0.03,
+        amsgrad: true,
+    })?
+
+    let adam_params: Vec<Tensor> = [w_init.clone(), b_init.clone()]
+    let adam_opt = EagerAdam.new(EagerAdamConfig {
+        lr: 0.05,
+        beta1: 0.9,
+        beta2: 0.99,
+        epsilon: 1.0e-8,
+        weight_decay: 0.03,
+        amsgrad: true,
+    })?
+
+    for _ in 0..6 {
+        let _ = g_adam.train_step()?
+        let t = Tape.new()
+        let vs = t.vars(adam_params)
+        let tx = t.const_var(x_data)
+        let ty = t.const_var(y_data)
+        let pred = t.add(t.matmul(tx, vs[0])?, vs[1])?
+        let loss = t.mse(pred, ty)?
+        let grads = t.backward(loss)?
+        adam_opt.step(mut adam_params, vs, grads)?
+    }
+    assert adam_opt.step_count() == 6
+    tp_assert_tensor_close(adam_params[0], g_adam.read(aw)?.to_owned(), 1.0e-5, 1.0e-5)
+    tp_assert_tensor_close(adam_params[1], g_adam.read(ab)?.to_owned(), 1.0e-5, 1.0e-5)
+
+    // Non-finite gradient rejection leaves parameters untouched.
+    let snap0 = adam_params[0].clone()
+    let t_bad = Tape.new()
+    let bad_vs = t_bad.vars(adam_params)
+    let bad_loss = t_bad.sum(t_bad.mul(bad_vs[0], t_bad.scalar(std.f32.INFINITY))?)?
+    let bad_grads = t_bad.backward(bad_loss)?
+    assert (try adam_opt.step(mut adam_params, bad_vs, bad_grads)) is .Err(.NonFinite)
+    assert adam_params[0].data().eq(snap0.data())
+
+    adam_opt.set_lr(0.0)?
+    assert adam_opt.lr() == 0.0
+    adam_opt.reset()
+    assert adam_opt.step_count() == 0
+    assert (try EagerSgd.new(EagerSgdConfig { lr: 0.0 })) is .Err(.InvalidHyperparameter)
+    assert (try EagerAdam.new(EagerAdamConfig { beta1: 1.0 })) is .Err(.InvalidHyperparameter)
+}
+
+test "end-to-end training of a dynamic-control-flow model with EagerAdam" {
+    // Dynamic routed model:
+    //   if x[0] >= 0: y_hat = (x @ W_pos + b_pos) iterated 2 residual tanh steps
+    //   else:         y_hat = (x @ W_neg + b_neg) iterated 1 residual tanh step
+    // True targets: positive regime -> 2*x0 - x1 + 0.5; negative regime -> -x0 + 3*x1 - 0.5.
+    let xs: Vec<Tensor> = [
+        Tensor.new([1, 2], [1.0, 0.5])?,
+        Tensor.new([1, 2], [0.5, -1.0])?,
+        Tensor.new([1, 2], [-1.0, 0.5])?,
+        Tensor.new([1, 2], [-0.5, -1.0])?,
+    ]
+    let ys: Vec<Tensor> = [
+        Tensor.new([1, 1], [2.0])?,
+        Tensor.new([1, 1], [2.5])?,
+        Tensor.new([1, 1], [2.0])?,
+        Tensor.new([1, 1], [-3.0])?,
+    ]
+
+    let rng = std.rand.seeded(42)
+    // params = [w_pos(2x4), b_pos(4), w_neg(2x4), b_neg(4), w_res(4x4), w_out(4x1), b_out(1)]
+    let params: Vec<Tensor> = [
+        Initializer.GlorotUniform.sample([2, 4], mut rng)?,
+        Tensor.zeros([4])?,
+        Initializer.GlorotUniform.sample([2, 4], mut rng)?,
+        Tensor.zeros([4])?,
+        Initializer.Normal { mean: 0.0, std: 0.2 }.sample([4, 4], mut rng)?,
+        Initializer.GlorotUniform.sample([4, 1], mut rng)?,
+        Tensor.zeros([1])?,
+    ]
+
+    let opt = EagerAdam.new(EagerAdamConfig { lr: 0.05, weight_decay: 0.001 })?
+    let first_epoch_loss: f32 = 0.0
+    let last_epoch_loss: f32 = 0.0
+
+    for epoch in 0..80 {
+        let epoch_loss: f32 = 0.0
+        for sample in 0..xs.len() {
+            let t = Tape.new()
+            let vs = t.vars(params)
+            let x = t.const_var(xs[sample])
+            let target = t.const_var(ys[sample])
+
+            let x0 = t.value(x)?.data()[0]
+            let is_pos = x0 >= 0.0
+            let h = if is_pos {
+                t.add(t.matmul(x, vs[0])?, vs[1])?
+            } else {
+                t.add(t.matmul(x, vs[2])?, vs[3])?
+            }
+            let depth: u64 = if is_pos { 2 } else { 1 }
+            for _ in 0..depth {
+                h = t.add(h, t.tanh(t.matmul(h, vs[4])?)?)?
+            }
+            let pred = t.add(t.matmul(h, vs[5])?, vs[6])?
+            let loss = t.mse(pred, target)?
+            epoch_loss += t.value(loss)?.item()?
+            let grads = t.backward(loss)?
+            // Only the active branch's parameters have gradients; EagerAdam skips inactive ones.
+            if is_pos {
+                assert grads.has(vs[0]) && !grads.has(vs[2])
+            } else {
+                assert !grads.has(vs[0]) && grads.has(vs[2])
+            }
+            opt.step(mut params, vs, grads)?
+        }
+        if epoch == 0 { first_epoch_loss = epoch_loss }
+        if epoch == 79 { last_epoch_loss = epoch_loss }
+    }
+    assert first_epoch_loss > 5.0
+    assert last_epoch_loss < 0.05
+}
+
+test "tape vjp, grouped dilated conv2d_with, tie-splitting, and Graph parity" {
+    // 1. Non-scalar VJP with custom seed.
+    let x_t = Tensor.new([2, 3], [0.5, -0.3, 0.8, -0.2, 0.7, 1.1])?
+    let seed = Tensor.new([2, 3], [1.0, -2.0, 0.5, 0.25, -1.5, 3.0])?
+    let t = Tape.new()
+    let vx = t.var(x_t)
+    let vy = t.silu(t.square(vx)?)?
+    let vjp_g = t.vjp(vy, seed)?.get(vx)?
+
+    let t2 = Tape.new()
+    let vx2 = t2.var(x_t)
+    let vy2 = t2.silu(t2.square(vx2)?)?
+    let vs2 = t2.const_var(seed)
+    let back_g = t2.backward(t2.sum(t2.mul(vy2, vs2)?)?)?.get(vx2)?
+    tp_assert_tensor_close(vjp_g, back_g, 1.0e-6, 1.0e-6)
+
+    // 2. Grouped, asymmetric, dilated conv2d_with gradcheck.
+    let img = Tensor.from_vec([1, 5, 5, 4], Vec.from_fn(100) { i =>
+        let f = i.to_f32()
+        (f * 0.29).sin() * 0.7 + (f * 0.17).cos() * 0.3
+    })?
+    let k = Tensor.from_vec([2, 3, 2, 6], Vec.from_fn(72) { i =>
+        let f = i.to_f32()
+        (f * 0.41).cos() * 0.4 - 0.1
+    })?
+    let w_asym = Window.asymmetric(2, 3, 2, 1, 1, 1, 2, 1)?
+    tp_gradcheck([img, k]) { mut tape, vs =>
+        let out = tape.conv2d_with(vs[0], vs[1], w_asym, 2)?
+        tape.mean(tape.square(out)?)?
+    }?
+
+    // 3. Exact tie-splitting for max_axis / min_axis / minimum / maximum and pow(a, 0).
+    let tt = Tape.new()
+    let tied = tt.var(Tensor.new([1, 4], [2.0, 2.0, -1.0, -1.0])?)
+    let g_max = tt.backward(tt.sum(tt.max_axis(tied, 1)?)?)?.get(tied)?
+    assert g_max.data().eq([0.5, 0.5, 0.0, 0.0])
+    let g_min = tt.backward(tt.sum(tt.min_axis(tied, 1)?)?)?.get(tied)?
+    assert g_min.data().eq([0.0, 0.0, 0.5, 0.5])
+
+    let tp = Tape.new()
+    let base = tp.var(Tensor.new([3], [0.0, -2.0, 3.0])?)
+    let exp0 = tp.var(Tensor.zeros([3])?)
+    let p0 = tp.pow(base, exp0)?
+    let gp = tp.backward(tp.sum(p0)?)?
+    assert gp.get(base)?.data().eq([0.0, 0.0, 0.0])
+    tp_assert_close(gp.get(exp0)?.data()[0], 0.0, 1.0e-6, 0.0)
+    tp_assert_close(gp.get(exp0)?.data()[1], 0.0, 1.0e-6, 0.0)
+    tp_assert_close(gp.get(exp0)?.data()[2], 3.0f32.ln(), 1.0e-5, 1.0e-5)
+
+    // 4. Direct numerical parity between static Graph and eager Tape on a composite model.
+    let x_in = Tensor.new([2, 3, 4], [
+        0.3, -0.5, 0.8, 0.2, -0.4, 0.7, -0.1, 0.6, 0.5, -0.2, 0.4, -0.7,
+        -0.2, 0.9, -0.3, 0.5, 0.6, -0.4, 0.2, -0.8, -0.1, 0.3, 0.7, 0.4,
+    ])?
+    let w_in = Tensor.new([4, 4], [
+        0.4, -0.2, 0.3, 0.1, -0.3, 0.5, -0.1, 0.2,
+        0.2, 0.1, -0.4, 0.6, -0.5, 0.3, 0.2, -0.1,
+    ])?
+    let sc = Tensor.new([4], [1.1, 0.9, 1.05, 0.95])?
+    let bs = Tensor.new([4], [0.05, -0.1, 0.2, -0.05])?
+    let tgt = Tensor.new([2, 3, 4], [
+        0.25, 0.25, 0.25, 0.25, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.1, 0.2, 0.3, 0.4,
+    ])?
+
+    let g = Graph.new()
+    let gx = g.input(x_in.clone())
+    let gw = g.parameter(w_in.clone())
+    let gsc = g.parameter(sc.clone())
+    let gbs = g.parameter(bs.clone())
+    let gtgt = g.constant(tgt.clone())
+    let gh = g.gelu(g.matmul(gx, gw)?)?
+    let gmean = g.mean_axis(gh, 2)?
+    let gcent = g.sub(gh, gmean)?
+    let gvar = g.mean_axis(g.square(gcent)?, 2)?
+    let gln = g.add(g.mul(g.div(gcent, g.sqrt(g.add(gvar, g.scalar(1.0e-5))?)?)?, gsc)?, gbs)?
+    let gatt = g.attention(gln, gln, gh, .Causal)?
+    let gloss = g.cross_entropy(gatt, gtgt)?
+    let ggrads = g.backward(gloss)?
+    g.forward()?
+
+    let te = Tape.new()
+    let tx = te.var(x_in)
+    let tw = te.var(w_in)
+    let tsc = te.var(sc)
+    let tbs = te.var(bs)
+    let ttgt = te.const_var(tgt)
+    let th = te.gelu(te.matmul(tx, tw)?)?
+    let tln = te.layer_norm(th, tsc, tbs, 1.0e-5)?
+    let tatt = te.attention(tln, tln, th, .Causal)?
+    let tloss = te.cross_entropy(tatt, ttgt)?
+    let tgrads = te.backward(tloss)?
+
+    tp_assert_close(te.value(tloss)?.item()?, g.read(gloss)?.item()?, 1.0e-5, 1.0e-5)
+    tp_assert_tensor_close(tgrads.get(tx)?, g.read(ggrads.get(gx)?)?.to_owned(), 1.0e-5, 1.0e-5)
+    tp_assert_tensor_close(tgrads.get(tw)?, g.read(ggrads.get(gw)?)?.to_owned(), 1.0e-5, 1.0e-5)
+    tp_assert_tensor_close(tgrads.get(tsc)?, g.read(ggrads.get(gsc)?)?.to_owned(), 1.0e-5, 1.0e-5)
+    tp_assert_tensor_close(tgrads.get(tbs)?, g.read(ggrads.get(gbs)?)?.to_owned(), 1.0e-5, 1.0e-5)
+}

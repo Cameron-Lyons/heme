@@ -1,0 +1,1636 @@
+/// Define-by-run eager automatic differentiation (`Tape`, `Var`, `TapeGrads`)
+/// and eager tape optimizers (`EagerSgd`, `EagerAdam`).
+///
+/// Operations execute immediately on dense `Tensor` values while recording a
+/// dynamic tape of primitive backward edges when `recording` is enabled and at
+/// least one operand requires gradients. Native Blood control flow (`if`, `for`,
+/// `while`) works directly over `tape.value(v)` during forward execution.
+namespace heme
+
+priv const TP_INV_SQRT2: f32 = 0.7071067811865475
+priv const TP_INV_SQRT_2PI: f32 = 0.3989422804014327
+priv const TP_TWO_OVER_SQRT_PI: f32 = 1.1283791670955126
+
+/// Opaque handle to one eagerly evaluated tensor value on a `Tape`.
+/// Copying a handle shares the value and accumulates all gradient paths.
+@derive(Copy, Eq, Show)
+pub struct Var {
+    priv slot: u64
+    priv id: u64
+}
+
+/// Returns the zero-based tape slot index of `v`.
+pub fn Var.index(v: Var) -> u64 { v.slot }
+
+priv enum tp_Op {
+    Leaf
+    Unary(Var, Unary)
+    Binary(Var, Var, Binary)
+    Matmul(Var, Var)
+    Reshape(Var)
+    Broadcast(Var)
+    Permute(Var, Vec<u64>)
+    Reduce(Var, Reduction, Option<u64>)
+    LogSoftmax(Var, u64)
+    Unfold(Var, Window)
+    Fold(Var, Window)
+    Select(Var, Var, Var)
+    Gather(Var, IndexTensor, u64)
+    ScatterAdd(Var, IndexTensor, Var, u64)
+    IndexSelect(Var, IndexTensor, u64)
+    IndexAdd(Var, IndexTensor, Var, u64)
+    Slice { x: Var, axis: u64, start: u64, len: u64, stride: u64 }
+    Concat(Vec<Var>, u64)
+    Pad(Var, u64, u64, u64, PadMode)
+}
+
+priv struct tp_Entry {
+    priv var: Var
+    priv value: Tensor
+    priv op: tp_Op
+    priv requires_grad: bool
+}
+
+/// Dynamic define-by-run reverse-mode autograd tape.
+pub struct Tape {
+    priv entries: Vec<tp_Entry>
+    priv recording: bool
+}
+
+/// Reverse-mode gradients produced by `Tape.backward` or `Tape.vjp`.
+pub struct TapeGrads {
+    priv entries: Vec<Option<(Var, Tensor)>>
+}
+
+/// Returns a cloned gradient tensor for `v`, failing `.ForeignNode` if `v` belongs
+/// to another tape or `.NoGradient` if `v` did not contribute to the differentiated output.
+pub fn TapeGrads.get(grads: TapeGrads, v: Var) -> Tensor fails { Error } {
+    if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+        if pair.0 != v { fail .ForeignNode }
+        return pair.1.clone()
+    }
+    fail .NoGradient
+}
+
+/// Returns `true` when `grads` contains a computed gradient for `v`.
+pub fn TapeGrads.has(grads: TapeGrads, v: Var) -> bool {
+    v.slot < grads.entries.len()
+        && grads.entries[v.slot] is .Some(pair)
+        && pair.0 == v
+}
+
+// --- Core tape lifecycle and variable creation ---
+
+/// Creates an empty eager autograd tape with recording enabled.
+pub fn Tape.new() -> Tape {
+    Tape { entries: [], recording: true }
+}
+
+priv fn tp_entry(t: Tape, v: Var) -> view tp_Entry from { t } fails { Error } {
+    if v.slot >= t.entries.len() || t.entries[v.slot].var != v { fail .ForeignNode }
+    t.entries[v.slot]
+}
+
+priv fn tp_push(
+    mut t: Tape,
+    move value: Tensor,
+    move op: tp_Op,
+    requires_grad: bool,
+) -> Var {
+    let slot = t.entries.len()
+    let var = Var { slot, id: std.sync.next_unique_id() }
+    let recorded_op = if requires_grad { move op } else { tp_Op.Leaf }
+    t.entries.push(tp_Entry { var, value, op: move recorded_op, requires_grad })
+    var
+}
+
+priv fn tp_set_recording(mut t: Tape, enabled: bool) {
+    t.recording = enabled
+}
+
+/// Creates a differentiable leaf variable (`requires_grad = true`).
+pub fn Tape.var(mut t: Tape, value: Tensor) -> Var {
+    tp_push(mut t, value.clone(), .Leaf, true)
+}
+
+/// Wraps every tensor in `values` as a differentiable leaf variable in order.
+pub fn Tape.vars(mut t: Tape, values: [Tensor]) -> Vec<Var> {
+    let out: Vec<Var> = Vec.with_capacity(values.len())
+    for v in values { out.push(t.var(v)) }
+    out
+}
+
+/// Creates a non-differentiable constant leaf variable (`requires_grad = false`).
+pub fn Tape.const_var(mut t: Tape, value: Tensor) -> Var {
+    tp_push(mut t, value.clone(), .Leaf, false)
+}
+
+/// Creates a non-differentiable scalar constant leaf variable.
+pub fn Tape.scalar(mut t: Tape, value: f32) -> Var {
+    tp_push(mut t, Tensor.scalar(value), .Leaf, false)
+}
+
+/// Runs `body` with tape recording temporarily disabled, always restoring the
+/// prior recording state even if `body` fails. Nested calls compose cleanly.
+pub fn Tape.no_grad<T>(
+    mut t: Tape,
+    body: (mut Tape) -> T fails E,
+) -> T fails E {
+    let prev = t.recording
+    t.recording = false
+    defer tp_set_recording(mut t, prev)
+    body(mut t)?
+}
+
+/// Returns `true` when operations on `t` are currently recording backward edges.
+pub fn Tape.is_recording(t: Tape) -> bool { t.recording }
+
+/// Returns a cloned `Tensor` holding the eagerly evaluated value of `v`.
+pub fn Tape.value(t: Tape, v: Var) -> Tensor fails { Error } {
+    tp_entry(t, v)?.value.clone()
+}
+
+/// Borrows the eagerly evaluated `Tensor` value of `v` without copying.
+pub fn Tape.value_view(t: Tape, v: Var) -> view Tensor from { t } fails { Error } {
+    tp_entry(t, v)?.value
+}
+
+/// Returns the shape slice of `v`.
+pub fn Tape.shape(t: Tape, v: Var) -> [u64] from { t } fails { Error } {
+    tp_entry(t, v)?.value.shape()
+}
+
+/// Returns whether `v` tracks gradients on `t`.
+pub fn Tape.requires_grad(t: Tape, v: Var) -> bool fails { Error } {
+    tp_entry(t, v)?.requires_grad
+}
+
+/// Creates a new untracked leaf variable sharing `v`'s current tensor value,
+/// cutting the gradient path cleanly.
+pub fn Tape.detach(mut t: Tape, v: Var) -> Var fails { Error } {
+    let val = tp_entry(t, v)?.value.clone()
+    tp_push(mut t, move val, .Leaf, false)
+}
+
+/// Returns the number of variable entries currently held by `t`.
+pub fn Tape.len(t: Tape) -> u64 { t.entries.len() }
+
+/// Clears all recorded entries on `t` while keeping its current recording flag.
+pub fn Tape.clear(mut t: Tape) {
+    t.entries.clear()
+}
+
+// --- Arithmetic, broadcasts, comparisons, and activations ---
+
+/// Applies a primitive elementwise unary operation eagerly.
+pub fn Tape.unary(mut t: Tape, x: Var, op: Unary) -> Var fails { Error } {
+    let entry = tp_entry(t, x)?
+    let out = entry.value.unary(op)
+    let tracked = t.recording && entry.requires_grad
+    tp_push(mut t, move out, .Unary(x, op), tracked)
+}
+
+/// Applies a primitive broadcasting elementwise binary operation eagerly.
+pub fn Tape.binary(mut t: Tape, x: Var, y: Var, op: Binary) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let ey = tp_entry(t, y)?
+    let out = ex.value.binary(ey.value, op)?
+    let tracked = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+        false
+    } else {
+        t.recording && (ex.requires_grad || ey.requires_grad)
+    }
+    tp_push(mut t, move out, .Binary(x, y, op), tracked)
+}
+
+pub fn Tape.add(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Add)? }
+pub fn Tape.sub(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Sub)? }
+pub fn Tape.mul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Mul)? }
+pub fn Tape.div(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Div)? }
+pub fn Tape.pow(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Pow)? }
+pub fn Tape.minimum(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Min)? }
+pub fn Tape.maximum(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Max)? }
+pub fn Tape.eq(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Eq)? }
+pub fn Tape.ne(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Ne)? }
+pub fn Tape.lt(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Lt)? }
+pub fn Tape.le(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Le)? }
+pub fn Tape.gt(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Gt)? }
+pub fn Tape.ge(mut t: Tape, x: Var, y: Var) -> Var fails { Error } { t.binary(x, y, .Ge)? }
+
+pub fn Tape.neg(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Neg)? }
+pub fn Tape.square(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Square)? }
+pub fn Tape.sqrt(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Sqrt)? }
+pub fn Tape.rsqrt(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Rsqrt)? }
+pub fn Tape.exp(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Exp)? }
+pub fn Tape.log(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Log)? }
+pub fn Tape.abs(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Abs)? }
+pub fn Tape.sign(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Sign)? }
+pub fn Tape.sin(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Sin)? }
+pub fn Tape.cos(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Cos)? }
+pub fn Tape.erf(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Erf)? }
+pub fn Tape.tanh(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Tanh)? }
+pub fn Tape.sigmoid(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Sigmoid)? }
+pub fn Tape.softplus(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Softplus)? }
+pub fn Tape.relu(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Relu)? }
+pub fn Tape.silu(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Silu)? }
+pub fn Tape.gelu(mut t: Tape, x: Var) -> Var fails { Error } { t.unary(x, .Gelu)? }
+
+/// Clamps each element to `[lo, hi]`, failing `.InvalidHyperparameter` if `lo > hi` or NaN.
+pub fn Tape.clamp(mut t: Tape, x: Var, lo: f32, hi: f32) -> Var fails { Error } {
+    if lo.is_nan() || hi.is_nan() || lo > hi { fail .InvalidHyperparameter }
+    let hi_v = t.scalar(hi)
+    let lo_v = t.scalar(lo)
+    let upper = t.minimum(x, hi_v)?
+    t.maximum(upper, lo_v)?
+}
+
+/// Elementwise ternary selection: picks `a` where `cond != 0.0`, else `b`.
+/// Broadcasts `cond`, `a`, and `b` to their common shape.
+pub fn Tape.select(mut t: Tape, cond: Var, a: Var, b: Var) -> Var fails { Error } {
+    let cs = tp_entry(t, cond)?.value.shape().to_vec()
+    let as_ = tp_entry(t, a)?.value.shape().to_vec()
+    let bs = tp_entry(t, b)?.value.shape().to_vec()
+    let (d1, _, _) = broadcast_layout(cs, as_)?
+    let (dims, _, _) = broadcast_layout(d1, bs)?
+    let _ = elements(dims)?
+    let cb = if cs.view_of().eq(dims) { cond } else { t.broadcast_to(cond, dims)? }
+    let ab = if as_.view_of().eq(dims) { a } else { t.broadcast_to(a, dims)? }
+    let bb = if bs.view_of().eq(dims) { b } else { t.broadcast_to(b, dims)? }
+    let ec = tp_entry(t, cb)?
+    let ea = tp_entry(t, ab)?
+    let eb = tp_entry(t, bb)?
+    let out = ec.value.select(ea.value, eb.value)?
+    let tracked = t.recording && (ea.requires_grad || eb.requires_grad)
+    tp_push(mut t, move out, .Select(cb, ab, bb), tracked)
+}
+
+/// Leaky ReLU activation: `x` for `x > 0`, `negative_slope * x` otherwise.
+pub fn Tape.leaky_relu(mut t: Tape, x: Var, negative_slope: f32) -> Var fails { Error } {
+    if !negative_slope.is_finite() { fail .InvalidHyperparameter }
+    let zero = t.scalar(0.0)
+    let pos = t.gt(x, zero)?
+    let neg_branch = t.mul(x, t.scalar(negative_slope))?
+    t.select(pos, x, neg_branch)?
+}
+
+/// Exponential linear unit: `x` for `x > 0`, `alpha * (exp(x) - 1)` otherwise.
+/// Masks the `exp` argument to `<= 0` so large positive inputs never overflow during backward.
+pub fn Tape.elu(mut t: Tape, x: Var, alpha: f32) -> Var fails { Error } {
+    if !alpha.is_finite() || alpha < 0.0 { fail .InvalidHyperparameter }
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let pos = t.gt(x, zero)?
+    let safe_neg_x = t.select(pos, zero, x)?
+    let exp_m1 = t.sub(t.exp(safe_neg_x)?, one)?
+    let neg_branch = t.mul(t.scalar(alpha), exp_m1)?
+    t.select(pos, x, neg_branch)?
+}
+
+/// Mish activation: `x * tanh(softplus(x))`.
+pub fn Tape.mish(mut t: Tape, x: Var) -> Var fails { Error } {
+    let sp = t.softplus(x)?
+    let gate = t.tanh(sp)?
+    t.mul(x, gate)?
+}
+
+/// Hard-Swish activation: `x * clamp(x + 3, 0, 6) / 6`.
+pub fn Tape.hardswish(mut t: Tape, x: Var) -> Var fails { Error } {
+    let shifted = t.add(x, t.scalar(3.0))?
+    let clamped = t.clamp(shifted, 0.0, 6.0)?
+    let gate = t.mul(clamped, t.scalar(1.0 / 6.0))?
+    t.mul(x, gate)?
+}
+
+// --- Matrix products and layout transforms ---
+
+/// Batched matrix product `[..., m, k] @ [..., k, n]` with 1D vector and batch broadcasting.
+pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
+    let sx = tp_entry(t, x)?.value.shape().to_vec()
+    let sy = tp_entry(t, y)?.value.shape().to_vec()
+    let p = product_shape(sx, sy)?
+    let _ = elements(p.output)?
+    if !p.left_vector && !p.right_vector {
+        let ex = tp_entry(t, x)?
+        let ey = tp_entry(t, y)?
+        let out = ex.value.matmul(ey.value)?
+        let tracked = t.recording && (ex.requires_grad || ey.requires_grad)
+        return tp_push(mut t, move out, .Matmul(x, y), tracked)
+    }
+    let lhs = if p.left_vector { t.reshape(x, [1, p.inner])? } else { x }
+    let rhs = if p.right_vector { t.reshape(y, [p.inner, 1])? } else { y }
+    let ex = tp_entry(t, lhs)?
+    let ey = tp_entry(t, rhs)?
+    let prod_val = ex.value.matmul(ey.value)?
+    let tracked = t.recording && (ex.requires_grad || ey.requires_grad)
+    let product = tp_push(mut t, move prod_val, .Matmul(lhs, rhs), tracked)
+    t.reshape(product, p.output)?
+}
+
+/// Reshapes `x` to `shape` while preserving element count and gradient flow.
+pub fn Tape.reshape(mut t: Tape, x: Var, shape: [u64]) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.clone().reshape(shape)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Reshape(x), tracked)
+}
+
+/// Broadcasts `x` to `shape` using right-aligned broadcasting rules.
+pub fn Tape.broadcast_to(mut t: Tape, x: Var, shape: [u64]) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.broadcast_to(shape)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Broadcast(x), tracked)
+}
+
+/// Permutes the axes of `x` according to bijection `axes`.
+pub fn Tape.permute(mut t: Tape, x: Var, axes: [u64]) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.permute(axes)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Permute(x, axes.to_vec()), tracked)
+}
+
+/// Exchanges the two innermost axes of `x`.
+pub fn Tape.transpose(mut t: Tape, x: Var) -> Var fails { Error } {
+    let rank = tp_entry(t, x)?.value.rank()
+    let axes = transpose_order(rank)?
+    t.permute(x, axes)?
+}
+
+/// Strided slice along `axis` starting at `start` with `len` elements and step `stride`.
+pub fn Tape.slice(
+    mut t: Tape,
+    x: Var,
+    axis: u64,
+    start: u64,
+    len: u64,
+    stride: u64,
+) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.slice(axis, start, len, stride)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Slice { x, axis, start, len, stride }, tracked)
+}
+
+/// Contiguous slice along `axis` starting at `start` of length `len`.
+pub fn Tape.narrow(mut t: Tape, x: Var, axis: u64, start: u64, len: u64) -> Var fails { Error } {
+    t.slice(x, axis, start, len, 1)?
+}
+
+/// Inserts a singleton dimension at `axis` (`0 <= axis <= rank`).
+pub fn Tape.unsqueeze(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let shape = tp_entry(t, x)?.value.shape()
+    if axis > shape.len() { fail .InvalidAxis { axis, rank: shape.len() + 1 } }
+    let dims: Vec<u64> = Vec.with_capacity(shape.len() + 1)
+    for i in 0..axis { dims.push(shape[i]) }
+    dims.push(1)
+    for i in axis..shape.len() { dims.push(shape[i]) }
+    t.reshape(x, dims)?
+}
+
+/// Removes a singleton dimension at `axis`, failing `.IncompatibleShapes` if `shape[axis] != 1`.
+pub fn Tape.squeeze(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let shape = tp_entry(t, x)?.value.shape()
+    let w = axis_width(shape, axis)?
+    if w != 1 { fail .IncompatibleShapes }
+    let dims: Vec<u64> = Vec.with_capacity(shape.len() - 1)
+    for i in 0..shape.len() {
+        if i != axis { dims.push(shape[i]) }
+    }
+    t.reshape(x, dims)?
+}
+
+/// Concatenates one or more variables along `axis`.
+pub fn Tape.concat(mut t: Tape, vars: [Var], axis: u64) -> Var fails { Error } {
+    if vars.is_empty() { fail .IncompatibleShapes }
+    let tensors: Vec<Tensor> = Vec.with_capacity(vars.len())
+    let any_tracked = false
+    for v in vars {
+        let ev = tp_entry(t, v)?
+        if ev.requires_grad { any_tracked = true }
+        tensors.push(ev.value.clone())
+    }
+    let out = Tensor.concat(tensors, axis)?
+    let tracked = t.recording && any_tracked
+    tp_push(mut t, move out, .Concat(vars.to_vec(), axis), tracked)
+}
+
+/// Stacks equal-shaped variables along a newly inserted `axis` (`0 <= axis <= rank`).
+pub fn Tape.stack(mut t: Tape, vars: [Var], axis: u64) -> Var fails { Error } {
+    if vars.is_empty() { fail .IncompatibleShapes }
+    let first = tp_entry(t, vars[0])?.value.shape().to_vec()
+    if axis > first.len() { fail .InvalidAxis { axis, rank: first.len() + 1 } }
+    for i in 1..vars.len() {
+        if !tp_entry(t, vars[i])?.value.shape().eq(first) { fail .IncompatibleShapes }
+    }
+    let expanded: Vec<Var> = Vec.with_capacity(vars.len())
+    for v in vars { expanded.push(t.unsqueeze(v, axis)?) }
+    t.concat(expanded, axis)?
+}
+
+/// Pads `x` along a single `axis` with `before` leading and `after` trailing entries.
+pub fn Tape.pad_axis(
+    mut t: Tape,
+    x: Var,
+    axis: u64,
+    before: u64,
+    after: u64,
+    mode: PadMode,
+) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.pad_axis(axis, before, after, mode)?
+    if before == 0 && after == 0 {
+        if t.recording || !ex.requires_grad { return x }
+        return tp_push(mut t, move out, .Leaf, false)
+    }
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Pad(x, axis, before, after, mode), tracked)
+}
+
+/// Pads `x` along every axis using `(before, after)` pairs in axis order `0..rank`.
+pub fn Tape.pad(
+    mut t: Tape,
+    x: Var,
+    pads: [(u64, u64)],
+    mode: PadMode,
+) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let rank = ex.value.rank()
+    let req = ex.requires_grad
+    if pads.len() != rank { fail .RankMismatch { expected: rank, actual: pads.len() } }
+    let cur = x
+    let changed = false
+    for axis in 0..pads.len() {
+        let p = pads[axis]
+        if p.0 > 0 || p.1 > 0 {
+            cur = t.pad_axis(cur, axis, p.0, p.1, mode)?
+            changed = true
+        }
+    }
+    if !changed && !t.recording && req {
+        return t.detach(cur)?
+    }
+    cur
+}
+
+/// Preserves axis 0 (batch) and flattens all remaining axes into axis 1.
+pub fn Tape.flatten(mut t: Tape, x: Var) -> Var fails { Error } {
+    let dims = tp_entry(t, x)?.value.shape()
+    if dims.is_empty() { fail .IncompatibleShapes }
+    let batch = dims[0]
+    let width = elements(dims[1..dims.len()])?
+    t.reshape(x, [batch, width])?
+}
+
+// --- Reductions and softmax ---
+
+priv fn tp_reduce(
+    mut t: Tape,
+    x: Var,
+    op: Reduction,
+    axis: Option<u64>,
+) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = if axis is .Some(i) {
+        ex.value.reduce(i, op)?
+    } else {
+        match op {
+            .Sum => ex.value.sum()
+            .Mean => ex.value.mean()
+            .Max => ex.value.max()
+            .Min => ex.value.min()
+            .Prod => ex.value.prod()
+            .Argmax | .Argmin => fail .InvalidHyperparameter
+        }
+    }
+    let tracked = t.recording && ex.requires_grad && !(op is .Argmax | .Argmin)
+    tp_push(mut t, move out, .Reduce(x, op, axis), tracked)
+}
+
+pub fn Tape.sum(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Sum, .None)? }
+
+pub fn Tape.sum_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    tp_reduce(mut t, x, .Sum, .Some(axis))?
+}
+
+pub fn Tape.mean(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Mean, .None)? }
+
+pub fn Tape.mean_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    tp_reduce(mut t, x, .Mean, .Some(axis))?
+}
+
+pub fn Tape.max(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Max, .None)? }
+
+pub fn Tape.max_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    tp_reduce(mut t, x, .Max, .Some(axis))?
+}
+
+pub fn Tape.min(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Min, .None)? }
+
+pub fn Tape.min_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    tp_reduce(mut t, x, .Min, .Some(axis))?
+}
+
+/// Population variance along `axis`, preserving a singleton dimension.
+pub fn Tape.var_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let mu = t.mean_axis(x, axis)?
+    let centered = t.sub(x, mu)?
+    let sq = t.square(centered)?
+    t.mean_axis(sq, axis)?
+}
+
+/// Numerically stable log-softmax along `axis`.
+pub fn Tape.log_softmax(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.log_softmax(axis)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .LogSoftmax(x, axis), tracked)
+}
+
+/// Numerically stable softmax along `axis`.
+pub fn Tape.softmax(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let logs = t.log_softmax(x, axis)?
+    t.exp(logs)?
+}
+
+// --- Indexing, sliding windows, and neural network operations ---
+
+/// Selects slices from `src` along `axis` at positions given by `indices`.
+pub fn Tape.index_select(
+    mut t: Tape,
+    src: Var,
+    indices: IndexTensor,
+    axis: u64,
+) -> Var fails { Error } {
+    let es = tp_entry(t, src)?
+    let out = es.value.index_select(indices, axis)?
+    let tracked = t.recording && es.requires_grad
+    tp_push(mut t, move out, .IndexSelect(src, indices.clone(), axis), tracked)
+}
+
+/// Copies `dst` and adds slices of `src` into positions specified by `indices` along `axis`.
+pub fn Tape.index_add(
+    mut t: Tape,
+    dst: Var,
+    indices: IndexTensor,
+    src: Var,
+    axis: u64,
+) -> Var fails { Error } {
+    let ed = tp_entry(t, dst)?
+    let es = tp_entry(t, src)?
+    let out = ed.value.index_add(indices, es.value, axis)?
+    let tracked = t.recording && (ed.requires_grad || es.requires_grad)
+    tp_push(mut t, move out, .IndexAdd(dst, indices.clone(), src, axis), tracked)
+}
+
+/// Gathers elements from `src` along `axis` at coordinates given by same-rank `index`.
+pub fn Tape.gather(
+    mut t: Tape,
+    src: Var,
+    index: IndexTensor,
+    axis: u64,
+) -> Var fails { Error } {
+    let es = tp_entry(t, src)?
+    let out = es.value.gather(index, axis)?
+    let tracked = t.recording && es.requires_grad
+    tp_push(mut t, move out, .Gather(src, index.clone(), axis), tracked)
+}
+
+/// Copies `dst` and adds elements of `src` at coordinates given by `index` along `axis`.
+pub fn Tape.scatter_add(
+    mut t: Tape,
+    dst: Var,
+    index: IndexTensor,
+    src: Var,
+    axis: u64,
+) -> Var fails { Error } {
+    let ed = tp_entry(t, dst)?
+    let es = tp_entry(t, src)?
+    let out = ed.value.scatter_add(index, es.value, axis)?
+    let tracked = t.recording && (ed.requires_grad || es.requires_grad)
+    tp_push(mut t, move out, .ScatterAdd(dst, index.clone(), src, axis), tracked)
+}
+
+/// Looks up rows of a 2D `[vocab, dim]` embedding table `weight` for arbitrary-rank `indices`.
+pub fn Tape.embedding(mut t: Tape, weight: Var, indices: IndexTensor) -> Var fails { Error } {
+    let rank = tp_entry(t, weight)?.value.rank()
+    if rank != 2 { fail .RankMismatch { expected: 2, actual: rank } }
+    t.index_select(weight, indices, 0)?
+}
+
+/// Extracts NHWC sliding-window patches `[N, out_h, out_w, kh, kw, C]`.
+pub fn Tape.unfold(mut t: Tape, x: Var, window: Window) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.unfold(window)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Unfold(x, window), tracked)
+}
+
+/// Adjoint of `unfold`, accumulating overlapping patches back into `shape`.
+pub fn Tape.fold(mut t: Tape, x: Var, shape: [u64], window: Window) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = ex.value.fold(shape, window)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Fold(x, window), tracked)
+}
+
+/// General NHWC 2D cross-correlation supporting asymmetric stride/padding, dilation, and groups.
+pub fn Tape.conv2d_with(
+    mut t: Tape,
+    x: Var,
+    weight: Var,
+    window: Window,
+    groups: u64,
+) -> Var fails { Error } {
+    if groups == 0 { fail .InvalidHyperparameter }
+    let image = tp_entry(t, x)?.value.shape().to_vec()
+    let kernel = tp_entry(t, weight)?.value.shape().to_vec()
+    if image.len() != 4
+        || kernel.len() != 4
+        || kernel[0] != window.height
+        || kernel[1] != window.width
+        || image[3] % groups != 0
+        || kernel[3] % groups != 0
+        || image[3] / groups != kernel[2] {
+        fail .IncompatibleShapes
+    }
+    let patches = t.unfold(x, window)?
+    let dims = tp_entry(t, patches)?.value.shape().to_vec()
+    let rows = dims[0] * dims[1] * dims[2]
+    let in_ch = image[3]
+    let k0 = kernel[0]
+    let k1 = kernel[1]
+    let in_per_group = kernel[2]
+    let outputs = kernel[3]
+    let out_shape: [u64; 4] = [dims[0], dims[1], dims[2], outputs]
+    let _ = elements(out_shape)?
+    if groups == 1 {
+        let width = k0 * k1 * in_ch
+        let matrix = t.reshape(patches, [rows, width])?
+        let weights = t.reshape(weight, [width, outputs])?
+        let result = t.matmul(matrix, weights)?
+        return t.reshape(result, out_shape)?
+    }
+    let out_per_group = outputs / groups
+    let k_area = k0 * k1
+    let group_k = k_area * in_per_group
+    let split_patches = t.reshape(patches, [rows, k_area, groups, in_per_group])?
+    let grouped_patches = t.permute(split_patches, [2, 0, 1, 3])?
+    let lhs = t.reshape(grouped_patches, [groups, rows, group_k])?
+    let split_w = t.reshape(weight, [group_k, groups, out_per_group])?
+    let rhs = t.permute(split_w, [1, 0, 2])?
+    let prod = t.matmul(lhs, rhs)?
+    let merged = t.permute(prod, [1, 0, 2])?
+    t.reshape(merged, out_shape)?
+}
+
+/// Ungrouped, undilated NHWC 2D cross-correlation.
+pub fn Tape.conv2d(
+    mut t: Tape,
+    x: Var,
+    weight: Var,
+    stride: u64,
+    padding: u64,
+) -> Var fails { Error } {
+    let kernel = tp_entry(t, weight)?.value.shape()
+    if kernel.len() != 4 { fail .IncompatibleShapes }
+    let window = Window { height: kernel[0], width: kernel[1], stride, padding }
+    t.conv2d_with(x, weight, window, 1)?
+}
+
+/// NHWC 2D average pooling over `[N, H, W, C]`.
+pub fn Tape.avg_pool2d(mut t: Tape, x: Var, window: Window) -> Var fails { Error } {
+    let patches = t.unfold(x, window)?
+    let dims = tp_entry(t, patches)?.value.shape().to_vec()
+    let output: [u64; 4] = [dims[0], dims[1], dims[2], dims[5]]
+    let flat_win: [u64; 5] = [dims[0], dims[1], dims[2], dims[3] * dims[4], dims[5]]
+    let windows = t.reshape(patches, flat_win)?
+    let means = t.mean_axis(windows, 3)?
+    t.reshape(means, output)?
+}
+
+/// NHWC 2D max pooling over `[N, H, W, C]` with `-infinity` spatial padding.
+pub fn Tape.max_pool2d(mut t: Tape, x: Var, window: Window) -> Var fails { Error } {
+    let dims = patch_shape(tp_entry(t, x)?.value.shape(), window)?
+    let pad_h = window.padding_h()
+    let pad_w = window.effective_padding_w()
+    let patches = if pad_h > 0 || pad_w > 0 {
+        let padded = t.pad(
+            x,
+            [(0, 0), (pad_h, pad_h), (pad_w, pad_w), (0, 0)],
+            .Constant(std.f32.NEG_INFINITY),
+        )?
+        let unpadded = Window {
+            height: window.height,
+            width: window.width,
+            stride: window.stride,
+            padding: 0,
+            stride_w: window.stride_w,
+            padding_w: .None,
+            dilation_h: window.dilation_h,
+            dilation_w: window.dilation_w,
+        }
+        t.unfold(padded, unpadded)?
+    } else {
+        t.unfold(x, window)?
+    }
+    let output: [u64; 4] = [dims[0], dims[1], dims[2], dims[5]]
+    let flat_win: [u64; 5] = [dims[0], dims[1], dims[2], dims[3] * dims[4], dims[5]]
+    let windows = t.reshape(patches, flat_win)?
+    let pooled = t.max_axis(windows, 3)?
+    t.reshape(pooled, output)?
+}
+
+/// Last-axis layer normalization with learnable per-feature `scale` and `bias`.
+pub fn Tape.layer_norm(
+    mut t: Tape,
+    x: Var,
+    scale: Var,
+    bias: Var,
+    epsilon: f32,
+) -> Var fails { Error } {
+    if !epsilon.is_finite() || epsilon <= 0.0 { fail .InvalidHyperparameter }
+    let shape = tp_entry(t, x)?.value.shape()
+    if shape.is_empty() { fail .IncompatibleShapes }
+    let features = shape[shape.len() - 1]
+    if !tp_entry(t, scale)?.value.shape().eq([features])
+        || !tp_entry(t, bias)?.value.shape().eq([features]) {
+        fail .IncompatibleShapes
+    }
+    let axis = shape.len() - 1
+    let mean = t.mean_axis(x, axis)?
+    let centered = t.sub(x, mean)?
+    let variance = t.mean_axis(t.square(centered)?, axis)?
+    let deviation = t.sqrt(t.add(variance, t.scalar(epsilon))?)?
+    let normalized = t.div(centered, deviation)?
+    t.add(t.mul(normalized, scale)?, bias)?
+}
+
+/// Last-axis Root Mean Square Layer Normalization with learnable per-feature `scale`.
+pub fn Tape.rms_norm(
+    mut t: Tape,
+    x: Var,
+    scale: Var,
+    epsilon: f32,
+) -> Var fails { Error } {
+    if !epsilon.is_finite() || epsilon <= 0.0 { fail .InvalidHyperparameter }
+    let shape = tp_entry(t, x)?.value.shape()
+    if shape.is_empty() { fail .IncompatibleShapes }
+    let features = shape[shape.len() - 1]
+    if !tp_entry(t, scale)?.value.shape().eq([features]) { fail .IncompatibleShapes }
+    let axis = shape.len() - 1
+    let mean_sq = t.mean_axis(t.square(x)?, axis)?
+    let inv_rms = t.rsqrt(t.add(mean_sq, t.scalar(epsilon))?)?
+    t.mul(t.mul(x, inv_rms)?, scale)?
+}
+
+priv fn tp_causal_bias(length: u64, keys: u64) -> Tensor fails { Error } {
+    let bias = Tensor.zeros([length, keys])?
+    for row in 0..length {
+        for col in row + 1..keys { bias.values[row * keys + col] = std.f32.NEG_INFINITY }
+    }
+    bias
+}
+
+/// Scaled dot-product attention over the final two axes with optional causal masking.
+pub fn Tape.attention(
+    mut t: Tape,
+    query: Var,
+    key: Var,
+    value: Var,
+    mask: AttentionMask,
+) -> Var fails { Error } {
+    let q = tp_entry(t, query)?.value.shape().to_vec()
+    let k = tp_entry(t, key)?.value.shape().to_vec()
+    let v = tp_entry(t, value)?.value.shape().to_vec()
+    if q.len() < 2 || k.len() < 2 || v.len() < 2 { fail .IncompatibleShapes }
+    let depth = q[q.len() - 1]
+    let length = q[q.len() - 2]
+    let keys = k[k.len() - 2]
+    if k[k.len() - 1] != depth || v[v.len() - 2] != keys { fail .IncompatibleShapes }
+    if mask is .Causal && length != keys { fail .IncompatibleShapes }
+    let kt = t.transpose(key)?
+    let scores = t.matmul(query, kt)?
+    let scaled = t.mul(scores, t.scalar(1.0 / depth.to_f32().sqrt()))?
+    let logits = if mask is .Causal {
+        let bias = t.const_var(tp_causal_bias(length, keys)?)
+        t.add(scaled, bias)?
+    } else {
+        scaled
+    }
+    let axis = tp_entry(t, logits)?.value.rank() - 1
+    let probs = t.softmax(logits, axis)?
+    t.matmul(probs, value)?
+}
+
+// --- Loss functions ---
+
+/// Mean squared error between equal-shaped `predicted` and `target`.
+pub fn Tape.mse(mut t: Tape, predicted: Var, target: Var) -> Var fails { Error } {
+    if !tp_entry(t, predicted)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let diff = t.sub(predicted, target)?
+    t.mean(t.square(diff)?)?
+}
+
+/// Mean cross entropy from `logits` and probability/one-hot `target` along the final axis.
+pub fn Tape.cross_entropy(mut t: Tape, logits: Var, target: Var) -> Var fails { Error } {
+    let shape = tp_entry(t, logits)?.value.shape()
+    if !shape.eq(tp_entry(t, target)?.value.shape()) { fail .IncompatibleShapes }
+    if shape.is_empty() { fail .NotClasses }
+    let axis = shape.len() - 1
+    let logs = t.log_softmax(logits, axis)?
+    let weighted = t.mul(logs, target)?
+    let scores = t.sum_axis(weighted, axis)?
+    t.neg(t.mean(scores)?)?
+}
+
+/// Mean binary cross entropy with logits using numerically stable softplus terms.
+pub fn Tape.bce_with_logits(mut t: Tape, logits: Var, target: Var) -> Var fails { Error } {
+    if !tp_entry(t, logits)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let one = t.scalar(1.0)
+    let complement = t.sub(one, target)?
+    let positive = t.softplus(t.neg(logits)?)?
+    let negative = t.softplus(logits)?
+    let loss = t.add(t.mul(target, positive)?, t.mul(complement, negative)?)?
+    t.mean(loss)?
+}
+
+priv fn tp_reduce_loss(mut t: Tape, elem: Var, reduction: LossReduction) -> Var fails { Error } {
+    match reduction {
+        .None => elem
+        .Sum => t.sum(elem)?
+        .Mean => t.mean(elem)?
+    }
+}
+
+/// L1 (absolute error) loss with configurable `LossReduction`.
+pub fn Tape.l1_loss(
+    mut t: Tape,
+    pred: Var,
+    target: Var,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !tp_entry(t, pred)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let elem = t.abs(t.sub(pred, target)?)?
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Huber loss with positive transition threshold `delta > 0` and configurable `LossReduction`.
+pub fn Tape.huber_loss(
+    mut t: Tape,
+    pred: Var,
+    target: Var,
+    delta: f32,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !delta.is_finite() || delta <= 0.0 { fail .InvalidHyperparameter }
+    if !tp_entry(t, pred)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let diff = t.sub(pred, target)?
+    let abs_d = t.abs(diff)?
+    let small = t.lt(abs_d, t.scalar(delta))?
+    let quad = t.mul(t.square(diff)?, t.scalar(0.5))?
+    let linear = t.mul(t.scalar(delta), t.sub(abs_d, t.scalar(0.5 * delta))?)?
+    let elem = t.select(small, quad, linear)?
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+// --- Reverse-mode backward pass and VJP ---
+
+/// Computes reverse-mode gradients for a scalar loss variable on `t`.
+pub fn Tape.backward(t: Tape, loss: Var) -> TapeGrads fails { Error } {
+    let entry = tp_entry(t, loss)?
+    if entry.value.rank() != 0 { fail .NotScalar }
+    if !entry.requires_grad { fail .NoGradient }
+    t.vjp(loss, Tensor.scalar(1.0))?
+}
+
+/// Computes `J(output)^T seed` on `t`. `seed` must match `output`'s shape.
+pub fn Tape.vjp(t: Tape, output: Var, seed: Tensor) -> TapeGrads fails { Error } {
+    let entry = tp_entry(t, output)?
+    if !entry.value.shape().eq(seed.shape()) { fail .IncompatibleShapes }
+    if !entry.requires_grad { fail .NoGradient }
+    let n = output.slot + 1
+    let grads: Vec<Option<(Var, Tensor)>> = Vec.filled(n, .None)
+    grads[output.slot] = .Some((output, seed.clone()))
+    for j in 0..n {
+        let i = n - 1 - j
+        let pair_opt = move grads[i].take()
+        let .Some(pair) = pair_opt else { continue }
+        let var = pair.0
+        let dy = move pair.1
+        tp_propagate(t, mut grads, var, dy)?
+        grads[i] = .Some((var, move dy))
+    }
+    TapeGrads { entries: move grads }
+}
+
+priv fn tp_sum_to(move delta: Tensor, target_shape: [u64]) -> Tensor fails { Error } {
+    if delta.shape().eq(target_shape) { return delta }
+    let rank = delta.rank()
+    let extra = rank - target_shape.len()
+    let cur = move delta
+    for i in 0..rank {
+        let expanded = i < extra || target_shape[i - extra] == 1
+        if expanded && cur.shape()[i] > 1 {
+            cur = cur.sum_axis(i)?
+        }
+    }
+    if extra == 0 { cur } else { cur.reshape(target_shape)? }
+}
+
+priv fn tp_accumulate(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    x: Var,
+    move delta: Tensor,
+) fails { Error } {
+    let ex = t.entries[x.slot]
+    if !ex.requires_grad { return }
+    let contrib = tp_sum_to(move delta, ex.value.shape())?
+    match move grads[x.slot].take() {
+        .Some(pair) => {
+            let total = pair.1.add(contrib)?
+            grads[x.slot] = .Some((x, move total))
+        }
+        .None => {
+            grads[x.slot] = .Some((x, move contrib))
+        }
+    }
+}
+
+priv fn tp_unary_vjp(x: Tensor, y: Tensor, dy: Tensor, op: Unary) -> Tensor fails { Error } {
+    let one = Tensor.scalar(1.0)
+    match op {
+        .Neg => dy.neg()
+        .Square => dy.mul(x.add(x)?)?
+        .Sqrt => dy.div(y.add(y)?)?
+        .Exp => dy.mul(y)?
+        .Log => dy.div(x)?
+        .Tanh => {
+            let slope = one.sub(y.square())?
+            dy.mul(slope)?
+        }
+        .Sigmoid => {
+            let slope = y.mul(one.sub(y)?)?
+            dy.mul(slope)?
+        }
+        .Softplus => dy.mul(x.sigmoid())?
+        .Relu => dy.mul(x.unary(.Positive))?
+        .Positive | .Sign | .Floor | .Ceil | .Round => Tensor.zeros(x.shape())?
+        .Abs => dy.mul(x.sign())?
+        .Sin => dy.mul(x.cos())?
+        .Cos => dy.mul(x.sin())?.neg()
+        .Erf => {
+            let slope = x.square().neg().exp().mul(Tensor.scalar(TP_TWO_OVER_SQRT_PI))?
+            dy.mul(slope)?
+        }
+        .Rsqrt => {
+            let y3 = y.square().mul(y)?
+            dy.mul(y3.mul(Tensor.scalar(-0.5))?)?
+        }
+        .Silu => {
+            let s = x.sigmoid()
+            let inner = one.add(x.mul(one.sub(s)?)?)?
+            dy.mul(s.mul(inner)?)?
+        }
+        .Gelu => {
+            let cdf = one.add(x.mul(Tensor.scalar(TP_INV_SQRT2))?.erf())?.mul(Tensor.scalar(0.5))?
+            let pdf = x.square().mul(Tensor.scalar(-0.5))?.exp().mul(Tensor.scalar(TP_INV_SQRT_2PI))?
+            let slope = cdf.add(x.mul(pdf)?)?
+            dy.mul(slope)?
+        }
+    }
+}
+
+priv fn tp_pow_grad_a(a: Tensor, b: Tensor, dy: Tensor) -> Tensor fails { Error } {
+    let zero = Tensor.scalar(0.0)
+    let one = Tensor.scalar(1.0)
+    let b_zero = b.eq(zero)?
+    let bm1 = b.sub(one)?
+    let safe_a = b_zero.select(one, a)?
+    let raw = dy.mul(b.mul(safe_a.pow(bm1)?)?)?
+    b_zero.select(zero, raw)?
+}
+
+priv fn tp_pow_grad_b(a: Tensor, y: Tensor, dy: Tensor) -> Tensor fails { Error } {
+    let zero = Tensor.scalar(0.0)
+    let one = Tensor.scalar(1.0)
+    let a_pos = a.gt(zero)?
+    let y_nz = y.ne(zero)?
+    let valid = a_pos.mul(y_nz)?
+    let safe_a = a_pos.select(a, one)?
+    let raw = dy.mul(y.mul(safe_a.log())?)?
+    valid.select(raw, zero)?
+}
+
+priv fn tp_binary_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    a: Var,
+    b: Var,
+    y: Tensor,
+    dy: Tensor,
+    op: Binary,
+) fails { Error } {
+    let va = t.entries[a.slot].value
+    let vb = t.entries[b.slot].value
+    if t.entries[a.slot].requires_grad {
+        let da = match op {
+            .Add | .Sub => dy.clone()
+            .Mul => dy.mul(vb)?
+            .Div => dy.div(vb)?
+            .Pow => tp_pow_grad_a(va, vb, dy)?
+            .Min => {
+                let strict = va.lt(vb)?
+                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
+                dy.mul(strict.add(tie)?)?
+            }
+            .Max => {
+                let strict = va.gt(vb)?
+                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
+                dy.mul(strict.add(tie)?)?
+            }
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => Tensor.zeros(y.shape())?
+        }
+        tp_accumulate(t, mut grads, a, move da)?
+    }
+    if t.entries[b.slot].requires_grad {
+        let db = match op {
+            .Add => dy.clone()
+            .Sub => dy.neg()
+            .Mul => dy.mul(va)?
+            .Div => dy.mul(y.div(vb)?)?.neg()
+            .Pow => tp_pow_grad_b(va, y, dy)?
+            .Min => {
+                let strict = va.gt(vb)?
+                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
+                dy.mul(strict.add(tie)?)?
+            }
+            .Max => {
+                let strict = va.lt(vb)?
+                let tie = va.eq(vb)?.mul(Tensor.scalar(0.5))?
+                dy.mul(strict.add(tie)?)?
+            }
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => Tensor.zeros(y.shape())?
+        }
+        tp_accumulate(t, mut grads, b, move db)?
+    }
+}
+
+priv fn tp_propagate(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    y_var: Var,
+    dy: Tensor,
+) fails { Error } {
+    let entry = t.entries[y_var.slot]
+    let y = entry.value
+    match entry.op {
+        .Leaf => {}
+        .Unary(x, kind) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = tp_unary_vjp(t.entries[x.slot].value, y, dy, kind)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Binary(a, b, kind) => tp_binary_vjp(t, mut grads, a, b, y, dy, kind)?
+        .Matmul(a, b) => {
+            if t.entries[a.slot].requires_grad {
+                let da = dy.matmul(t.entries[b.slot].value.transpose()?)?
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+            if t.entries[b.slot].requires_grad {
+                let db = t.entries[a.slot].value.transpose()?.matmul(dy)?
+                tp_accumulate(t, mut grads, b, move db)?
+            }
+        }
+        .Broadcast(x) => tp_accumulate(t, mut grads, x, dy.clone())?
+        .Reshape(x) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = dy.clone().reshape(t.entries[x.slot].value.shape())?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Permute(x, axes) => {
+            if t.entries[x.slot].requires_grad {
+                let inverse = Vec.filled(axes.len(), 0u64)
+                for i in 0..axes.len() { inverse[axes[i]] = i }
+                let dx = dy.permute(inverse)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Reduce(x, kind, axis) => {
+            if !t.entries[x.slot].requires_grad { return }
+            let vx = t.entries[x.slot].value
+            match kind {
+                .Sum | .Mean => {
+                    let scaled = if kind is .Mean {
+                        let k = if axis is .Some(i) { vx.shape()[i] } else { vx.numel() }
+                        dy.mul(Tensor.scalar(1.0 / k.to_f32()))?
+                    } else {
+                        dy.clone()
+                    }
+                    let dx = scaled.broadcast_to(vx.shape())?
+                    tp_accumulate(t, mut grads, x, move dx)?
+                }
+                .Max | .Min => {
+                    let mask = vx.eq(y)?
+                    let count = if axis is .Some(i) { mask.sum_axis(i)? } else { mask.sum() }
+                    let weights = mask.div(count)?
+                    let dx = dy.mul(weights)?
+                    tp_accumulate(t, mut grads, x, move dx)?
+                }
+                .Prod => {
+                    let zero = Tensor.scalar(0.0)
+                    let one = Tensor.scalar(1.0)
+                    let is_zero = vx.eq(zero)?
+                    let zero_count = if axis is .Some(i) {
+                        is_zero.sum_axis(i)?
+                    } else {
+                        is_zero.sum()
+                    }
+                    let safe_x = is_zero.select(one, vx)?
+                    let nz_prod = if axis is .Some(i) {
+                        safe_x.prod_axis(i)?
+                    } else {
+                        safe_x.prod()
+                    }
+                    let has_no_zeros = zero_count.eq(zero)?
+                    let has_one_zero = zero_count.eq(one)?
+                    let grad_no_zeros = nz_prod.div(safe_x)?
+                    let grad_one_zero = is_zero.select(nz_prod, zero)?
+                    let fallback = has_one_zero.select(grad_one_zero, zero)?
+                    let local = has_no_zeros.select(grad_no_zeros, fallback)?
+                    let dx = dy.mul(local)?
+                    tp_accumulate(t, mut grads, x, move dx)?
+                }
+                .Argmax | .Argmin => {}
+            }
+        }
+        .LogSoftmax(x, axis) => {
+            if t.entries[x.slot].requires_grad {
+                let total = dy.sum_axis(axis)?
+                let p = y.exp()
+                let dx = dy.sub(p.mul(total)?)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Unfold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = dy.fold(t.entries[x.slot].value.shape(), window)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Fold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = dy.unfold(window)?
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Select(cond, a, b) => {
+            let vc = t.entries[cond.slot].value
+            let zero = Tensor.scalar(0.0)
+            if t.entries[a.slot].requires_grad {
+                let da = vc.select(dy, zero)?
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+            if t.entries[b.slot].requires_grad {
+                let db = vc.select(zero, dy)?
+                tp_accumulate(t, mut grads, b, move db)?
+            }
+        }
+        .Gather(src, index, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = Tensor.zeros(t.entries[src.slot].value.shape())?
+                let dsrc = zeros.scatter_add(index, dy, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .ScatterAdd(dst, index, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                tp_accumulate(t, mut grads, dst, dy.clone())?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = dy.gather(index, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .IndexSelect(src, indices, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = Tensor.zeros(t.entries[src.slot].value.shape())?
+                let dsrc = zeros.index_add(indices, dy, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .IndexAdd(dst, indices, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                tp_accumulate(t, mut grads, dst, dy.clone())?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = dy.index_select(indices, axis)?
+                tp_accumulate(t, mut grads, src, move dsrc)?
+            }
+        }
+        .Slice { x, axis, start, len, stride } => {
+            if t.entries[x.slot].requires_grad {
+                let src_shape = t.entries[x.slot].value.shape()
+                let src_len = src_shape[axis]
+                let dx = if stride == 1 {
+                    if start == 0 && len == src_len {
+                        dy.clone()
+                    } else {
+                        dy.pad_axis(axis, start, src_len - start - len, .Constant(0.0))?
+                    }
+                } else {
+                    let idx_vals = Vec.from_fn(len) { j => (start + j * stride).to_i64() }
+                    let indices = IndexTensor.from_vec([len], move idx_vals)?
+                    let zeros = Tensor.zeros(src_shape)?
+                    zeros.index_add(indices, dy, axis)?
+                }
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+        .Concat(inputs, axis) => {
+            let offset: u64 = 0
+            for v in inputs {
+                let len = t.entries[v.slot].value.shape()[axis]
+                if t.entries[v.slot].requires_grad {
+                    let dv = dy.narrow(axis, offset, len)?
+                    tp_accumulate(t, mut grads, v, move dv)?
+                }
+                offset += len
+            }
+        }
+        .Pad(x, axis, before, after, mode) => {
+            if t.entries[x.slot].requires_grad {
+                let src_shape = t.entries[x.slot].value.shape()
+                let src_len = src_shape[axis]
+                let dx = if before == 0 && after == 0 {
+                    dy.clone()
+                } else if mode is .Constant(_) {
+                    dy.narrow(axis, before, src_len)?
+                } else {
+                    let out_len = src_len + before + after
+                    let idx_vals = Vec.from_fn(out_len) { i =>
+                        pad_source_index(i, src_len, before, mode).to_i64()
+                    }
+                    let indices = IndexTensor.from_vec([out_len], move idx_vals)?
+                    let zeros = Tensor.zeros(src_shape)?
+                    zeros.index_add(indices, dy, axis)?
+                }
+                tp_accumulate(t, mut grads, x, move dx)?
+            }
+        }
+    }
+}
+
+// --- Eager tape optimizers ---
+
+priv fn tp_is_finite_tensor(t: Tensor) -> bool {
+    for v in t.data() {
+        if !v.is_finite() { return false }
+    }
+    true
+}
+
+priv fn tp_grad_opt(grads: TapeGrads, v: Var) -> Option<Tensor> fails { Error } {
+    if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+        if pair.0 != v { fail .ForeignNode }
+        return .Some(pair.1.clone())
+    }
+    .None
+}
+
+/// Configuration for `EagerSgd` (SGD with optional momentum, Nesterov lookahead,
+/// and decoupled weight decay matching `Optimizer.Sgd`).
+@derive(Copy, Eq, Show)
+pub struct EagerSgdConfig {
+    pub lr: f32
+    pub momentum: f32 = 0.0
+    pub weight_decay: f32 = 0.0
+    pub nesterov: bool = false
+}
+
+/// Eager SGD optimizer updating `Vec<Tensor>` parameters directly from `TapeGrads`.
+/// Parameters unused on a given dynamic control-flow step are skipped cleanly.
+pub struct EagerSgd {
+    priv config: EagerSgdConfig
+    priv velocities: Vec<Option<Tensor>>
+    priv steps: u64
+}
+
+/// Constructs an `EagerSgd` optimizer, validating hyperparameters.
+pub fn EagerSgd.new(config: EagerSgdConfig) -> EagerSgd fails { Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0
+        || !config.momentum.is_finite()
+        || config.momentum < 0.0
+        || config.momentum >= 1.0 {
+        fail .InvalidHyperparameter
+    }
+    EagerSgd { config, velocities: [], steps: 0 }
+}
+
+pub fn EagerSgd.lr(opt: EagerSgd) -> f32 { opt.config.lr }
+
+/// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
+pub fn EagerSgd.set_lr(mut opt: EagerSgd, lr: f32) fails { Error } {
+    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    opt.config.lr = lr
+}
+
+pub fn EagerSgd.step_count(opt: EagerSgd) -> u64 { opt.steps }
+
+/// Clears accumulated velocity buffers and resets the step counter.
+pub fn EagerSgd.reset(mut opt: EagerSgd) {
+    opt.velocities.clear()
+    opt.steps = 0
+}
+
+/// Applies one transactional SGD update to `params` using gradients for `vars` in `grads`.
+/// Rejects non-finite gradients or updates with `.NonFinite` without mutating any parameter.
+pub fn EagerSgd.step(
+    mut opt: EagerSgd,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+    if !opt.velocities.is_empty() && opt.velocities.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_vels: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let mom = opt.config.momentum
+    let wd = opt.config.weight_decay
+    let nesterov = opt.config.nesterov
+
+    for i in 0..n {
+        let .Some(g) = tp_grad_opt(grads, vars[i])? else { continue }
+        let p = params[i]
+        if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
+        if !tp_is_finite_tensor(g) { fail .NonFinite }
+
+        let len = p.numel()
+        let pd = p.data()
+        let gd = g.data()
+        let new_p = Vec.filled(len, 0.0f32)
+
+        if mom > 0.0 {
+            let new_v = Vec.filled(len, 0.0f32)
+            if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
+                if !prev_v.shape().eq(p.shape()) { fail .IncompatibleShapes }
+                let vd = prev_v.data()
+                for k in 0..len {
+                    let v = mom * vd[k] + gd[k]
+                    let dir = if nesterov { gd[k] + mom * v } else { v }
+                    let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+                    let updated = pd[k] - lr * delta
+                    if !v.is_finite() || !updated.is_finite() { fail .NonFinite }
+                    new_v[k] = v
+                    new_p[k] = updated
+                }
+            } else {
+                for k in 0..len {
+                    let v = gd[k]
+                    let dir = if nesterov { gd[k] + mom * v } else { v }
+                    let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+                    let updated = pd[k] - lr * delta
+                    if !v.is_finite() || !updated.is_finite() { fail .NonFinite }
+                    new_v[k] = v
+                    new_p[k] = updated
+                }
+            }
+            next_vels[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_v })
+        } else {
+            for k in 0..len {
+                let delta = if wd > 0.0 { gd[k] + wd * pd[k] } else { gd[k] }
+                let updated = pd[k] - lr * delta
+                if !updated.is_finite() { fail .NonFinite }
+                new_p[k] = updated
+            }
+        }
+        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+    }
+
+    // Commit atomically after all validations pass.
+    if opt.velocities.is_empty() && mom > 0.0 {
+        opt.velocities = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move next_params[i].take() is .Some(np) {
+            params[i] = move np
+        }
+        if mom > 0.0 && move next_vels[i].take() is .Some(nv) {
+            opt.velocities[i] = .Some(move nv)
+        }
+    }
+    opt.steps += 1
+}
+
+/// Configuration for `EagerAdam` (Adam / decoupled AdamW with optional AMSGrad
+/// matching `Optimizer.Adam`).
+@derive(Copy, Eq, Show)
+pub struct EagerAdamConfig {
+    pub lr: f32 = 0.001
+    pub beta1: f32 = 0.9
+    pub beta2: f32 = 0.999
+    pub epsilon: f32 = 1.0e-8
+    pub weight_decay: f32 = 0.0
+    pub amsgrad: bool = false
+}
+
+priv struct tp_AdamSlot {
+    priv m: Tensor
+    priv v: Tensor
+    priv vmax: Option<Tensor>
+    priv steps: u64
+}
+
+/// Eager Adam / AdamW optimizer updating `Vec<Tensor>` parameters directly from `TapeGrads`.
+/// Tracks per-parameter moment buffers and step counts so unused dynamic-branch parameters
+/// preserve exact bias correction across steps.
+pub struct EagerAdam {
+    priv config: EagerAdamConfig
+    priv state: Vec<Option<tp_AdamSlot>>
+    priv steps: u64
+}
+
+/// Constructs an `EagerAdam` optimizer, validating hyperparameters.
+pub fn EagerAdam.new(config: EagerAdamConfig) -> EagerAdam fails { Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0
+        || !config.beta1.is_finite()
+        || config.beta1 < 0.0
+        || config.beta1 >= 1.0
+        || !config.beta2.is_finite()
+        || config.beta2 < 0.0
+        || config.beta2 >= 1.0
+        || !config.epsilon.is_finite()
+        || config.epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    EagerAdam { config, state: [], steps: 0 }
+}
+
+pub fn EagerAdam.lr(opt: EagerAdam) -> f32 { opt.config.lr }
+
+/// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
+pub fn EagerAdam.set_lr(mut opt: EagerAdam, lr: f32) fails { Error } {
+    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    opt.config.lr = lr
+}
+
+pub fn EagerAdam.step_count(opt: EagerAdam) -> u64 { opt.steps }
+
+/// Clears accumulated moment buffers and resets the step counter.
+pub fn EagerAdam.reset(mut opt: EagerAdam) {
+    opt.state.clear()
+    opt.steps = 0
+}
+
+/// Applies one transactional Adam / AdamW update to `params` using gradients for `vars` in `grads`.
+/// Rejects non-finite gradients or updates with `.NonFinite` without mutating any parameter.
+pub fn EagerAdam.step(
+    mut opt: EagerAdam,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+    if !opt.state.is_empty() && opt.state.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_slots: Vec<Option<tp_AdamSlot>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let b1 = opt.config.beta1
+    let b2 = opt.config.beta2
+    let a1 = 1.0 - b1
+    let a2 = 1.0 - b2
+    let eps = opt.config.epsilon
+    let wd = opt.config.weight_decay
+    let amsgrad = opt.config.amsgrad
+
+    for i in 0..n {
+        let .Some(g) = tp_grad_opt(grads, vars[i])? else { continue }
+        let p = params[i]
+        if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
+        if !tp_is_finite_tensor(g) { fail .NonFinite }
+
+        let len = p.numel()
+        let pd = p.data()
+        let gd = g.data()
+
+        let prev_steps: u64 = 0
+        let has_prev = i < opt.state.len() && opt.state[i] is .Some(_)
+        if has_prev {
+            if opt.state[i] is .Some(slot) {
+                if !slot.m.shape().eq(p.shape()) || !slot.v.shape().eq(p.shape()) {
+                    fail .IncompatibleShapes
+                }
+                prev_steps = slot.steps
+            }
+        }
+        let step_t = prev_steps + 1
+        let c1 = (1.0 - b1.to_f64().pow(step_t.to_f64())).to_f32()
+        let c2 = (1.0 - b2.to_f64().pow(step_t.to_f64())).to_f32()
+
+        let new_p = Vec.filled(len, 0.0f32)
+        let new_m = Vec.filled(len, 0.0f32)
+        let new_v = Vec.filled(len, 0.0f32)
+        let new_vmax: Vec<f32> = if amsgrad { Vec.filled(len, 0.0f32) } else { [] }
+
+        if has_prev && opt.state[i] is .Some(slot) {
+            let md = slot.m.data()
+            let vd = slot.v.data()
+            for k in 0..len {
+                let gk = gd[k]
+                let mk = b1 * md[k] + a1 * gk
+                let vk = b2 * vd[k] + a2 * gk * gk
+                let eff_v = if amsgrad {
+                    let prev_max = if slot.vmax is .Some(vm) { vm.data()[k] } else { 0.0 }
+                    let vmax_k = if vk > prev_max { vk } else { prev_max }
+                    new_vmax[k] = vmax_k
+                    vmax_k
+                } else {
+                    vk
+                }
+                let m_hat = mk / c1
+                let v_hat = eff_v / c2
+                let dir = m_hat / (v_hat.sqrt() + eps)
+                let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+                let updated = pd[k] - lr * delta
+                if !mk.is_finite() || !vk.is_finite() || !updated.is_finite() {
+                    fail .NonFinite
+                }
+                new_m[k] = mk
+                new_v[k] = vk
+                new_p[k] = updated
+            }
+        } else {
+            for k in 0..len {
+                let gk = gd[k]
+                let mk = a1 * gk
+                let vk = a2 * gk * gk
+                let eff_v = if amsgrad {
+                    new_vmax[k] = vk
+                    vk
+                } else {
+                    vk
+                }
+                let m_hat = mk / c1
+                let v_hat = eff_v / c2
+                let dir = m_hat / (v_hat.sqrt() + eps)
+                let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+                let updated = pd[k] - lr * delta
+                if !mk.is_finite() || !vk.is_finite() || !updated.is_finite() {
+                    fail .NonFinite
+                }
+                new_m[k] = mk
+                new_v[k] = vk
+                new_p[k] = updated
+            }
+        }
+
+        let vmax_opt: Option<Tensor> = if amsgrad {
+            .Some(Tensor { dims: p.dims.clone(), values: move new_vmax })
+        } else {
+            .None
+        }
+        next_slots[i] = .Some(tp_AdamSlot {
+            m: Tensor { dims: p.dims.clone(), values: move new_m },
+            v: Tensor { dims: p.dims.clone(), values: move new_v },
+            vmax: move vmax_opt,
+            steps: step_t,
+        })
+        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+    }
+
+    // Commit atomically after all validations pass.
+    if opt.state.is_empty() {
+        opt.state = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move next_params[i].take() is .Some(np) {
+            params[i] = move np
+        }
+        if move next_slots[i].take() is .Some(ns) {
+            opt.state[i] = .Some(move ns)
+        }
+    }
+    opt.steps += 1
+}
