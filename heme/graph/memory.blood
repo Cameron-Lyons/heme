@@ -1,0 +1,733 @@
+/// Lifetime-based CPU buffer pooling (`MemoryPlan`, `MemoryStats`, `forward_pooled`)
+/// and activation checkpointing with subgraph rematerialization (`checkpoint_segment`,
+/// `backward_checkpointed`).
+namespace heme
+
+// --- Memory planning types ---
+
+/// Summary statistics for lifetime-based buffer pooling over a static graph.
+@derive(Copy, Show)
+pub struct MemoryStats {
+    pub total_slots: u64
+    pub pool_buffers: u64
+    pub unpooled_bytes: u64
+    pub pooled_bytes: u64
+    pub peak_bytes: u64
+    pub saved_bytes: u64
+    pub compression_ratio: f64
+}
+
+/// Exact live-interval coloring plan assigning non-overlapping computed graph slots
+/// to reusable physical CPU pool buffers.
+pub struct MemoryPlan {
+    pub total_slots: u64
+    pub pool_buffers: u64
+    pub unpooled_bytes: u64
+    pub pooled_bytes: u64
+    pub peak_bytes: u64
+    pub saved_bytes: u64
+    pub compression_ratio: f64
+    priv slot_to_pool: Vec<Option<u64>>
+    priv pool_capacities: Vec<u64>
+    priv live_start: Vec<u64>
+    priv live_end: Vec<u64>
+}
+
+pub fn MemoryPlan.stats(plan: MemoryPlan) -> MemoryStats {
+    MemoryStats {
+        total_slots: plan.total_slots,
+        pool_buffers: plan.pool_buffers,
+        unpooled_bytes: plan.unpooled_bytes,
+        pooled_bytes: plan.pooled_bytes,
+        peak_bytes: plan.peak_bytes,
+        saved_bytes: plan.saved_bytes,
+        compression_ratio: plan.compression_ratio,
+    }
+}
+
+pub fn MemoryPlan.pool_for(plan: MemoryPlan, node: Node) -> Option<u64> {
+    if node.slot >= plan.slot_to_pool.len() { return .None }
+    plan.slot_to_pool[node.slot]
+}
+
+pub fn MemoryPlan.live_range(plan: MemoryPlan, node: Node) -> Option<(u64, u64)> {
+    if node.slot >= plan.live_start.len() { return .None }
+    if plan.slot_to_pool[node.slot].is_none() { return .None }
+    .Some((plan.live_start[node.slot], plan.live_end[node.slot]))
+}
+
+pub fn MemoryPlan.pool_capacity_bytes(plan: MemoryPlan, pool_id: u64) -> Option<u64> {
+    if pool_id >= plan.pool_capacities.len() { return .None }
+    .Some(plan.pool_capacities[pool_id] * 4)
+}
+
+// --- Operand traversal and live-interval analysis ---
+
+priv fn mark_use(steps: [Step], mut last_use: Vec<u64>, operand: Node, user_slot: u64) {
+    let s = operand.slot
+    if s < steps.len() && !(steps[s].op is .Leaf) && user_slot > last_use[s] {
+        last_use[s] = user_slot
+    }
+}
+
+priv fn record_step_uses(steps: [Step], mut last_use: Vec<u64>, user_slot: u64) {
+    match steps[user_slot].op {
+        .Leaf(_) => {}
+        .Unary(x, _)
+        | .Reshape(x)
+        | .Broadcast(x)
+        | .Permute(x)
+        | .Reduce(x, _, _)
+        | .LogSoftmax(x, _)
+        | .Unfold(x, _)
+        | .Fold(x, _)
+        | .Slice { x, .. }
+        | .Pad(x, _, _, _, _)
+        | .TopKIndices(x, _, _, _) => {
+            mark_use(steps, mut last_use, x, user_slot)
+        }
+        .Binary(x, y, _)
+        | .Matmul(x, y)
+        | .Gather(x, y, _)
+        | .IndexSelect(x, y, _)
+        | .Concat(x, y, _)
+        | .RandUniform(x, y) => {
+            mark_use(steps, mut last_use, x, user_slot)
+            mark_use(steps, mut last_use, y, user_slot)
+        }
+        .Select(x, y, z)
+        | .ScatterAdd(x, y, z, _)
+        | .IndexAdd(x, y, z, _) => {
+            mark_use(steps, mut last_use, x, user_slot)
+            mark_use(steps, mut last_use, y, user_slot)
+            mark_use(steps, mut last_use, z, user_slot)
+        }
+    }
+}
+
+/// Computes exact `[def, last_use]` live intervals over `g.steps()` (pinning leaves,
+/// objective, update sources, buffer updates, and requested `outputs`) and assigns
+/// non-overlapping intermediates to shared pool slots via best-fit interval coloring.
+pub fn Graph.plan_memory(g: Graph, outputs: [Node]) -> MemoryPlan fails { Error } {
+    for node in outputs { let _ = g.step(node)? }
+    let steps = g.steps.view_of()
+    let n = steps.len()
+    let live_start = Vec.from_fn(n) { i => i }
+    let live_end = Vec.from_fn(n) { i => i }
+
+    for j in 0..n {
+        record_step_uses(steps, mut live_end, j)
+    }
+
+    // Pin objective, update sources, buffer updates, and requested outputs through execution end.
+    if g.objective is .Some(obj) && obj.slot < n && !(steps[obj.slot].op is .Leaf) {
+        live_end[obj.slot] = n
+    }
+    for u in g.updates {
+        if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
+            live_end[u.source.slot] = n
+        }
+    }
+    for u in g.buffer_updates {
+        if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
+            live_end[u.source.slot] = n
+        }
+    }
+    for node in outputs {
+        if !(steps[node.slot].op is .Leaf) {
+            live_end[node.slot] = n
+        }
+    }
+
+    // Exact peak concurrent live bytes across all execution steps using a sweep line.
+    let elems_per_slot = Vec.from_fn(n) { i =>
+        if steps[i].op is .Leaf { 0u64 } else { shape_numel(steps[i].shape) }
+    }
+    let free_at: Vec<u64> = Vec.filled(n + 1, 0u64)
+    let current_live_bytes: u64 = 0
+    let peak_bytes: u64 = 0
+    let unpooled_bytes: u64 = 0
+    for i in 0..n {
+        if !(steps[i].op is .Leaf) {
+            let b = elems_per_slot[i] * 4
+            unpooled_bytes += b
+            current_live_bytes += b
+            if current_live_bytes > peak_bytes { peak_bytes = current_live_bytes }
+            let end_slot = live_end[i]
+            if end_slot < n { free_at[end_slot] += b }
+        }
+        current_live_bytes -= free_at[i]
+    }
+
+    // Greedy interval coloring: best-fit free buffer >= need, else largest free buffer grown, else new.
+    let slot_to_pool: Vec<Option<u64>> = Vec.filled(n, .None)
+    let pool_capacities: Vec<u64> = []
+    let pool_free_after: Vec<u64> = []
+    for i in 0..n {
+        if steps[i].op is .Leaf { continue }
+        let need = elems_per_slot[i]
+        let best_fit: Option<u64> = .None
+        let best_fit_cap: u64 = std.u64.MAX
+        let best_grow: Option<u64> = .None
+        let best_grow_cap: u64 = 0
+        for p in 0..pool_capacities.len() {
+            if pool_free_after[p] >= i { continue }
+            let cap = pool_capacities[p]
+            if cap >= need {
+                if cap < best_fit_cap {
+                    best_fit_cap = cap
+                    best_fit = .Some(p)
+                }
+            } else if cap >= best_grow_cap {
+                best_grow_cap = cap
+                best_grow = .Some(p)
+            }
+        }
+        let chosen: u64 = if best_fit is .Some(p) {
+            p
+        } else if best_grow is .Some(p) {
+            pool_capacities[p] = need
+            p
+        } else {
+            let p = pool_capacities.len()
+            pool_capacities.push(need)
+            pool_free_after.push(0)
+            p
+        }
+        pool_free_after[chosen] = live_end[i]
+        slot_to_pool[i] = .Some(chosen)
+    }
+
+    let pooled_bytes: u64 = 0
+    for cap in pool_capacities { pooled_bytes += cap * 4 }
+    let saved_bytes = if unpooled_bytes >= pooled_bytes { unpooled_bytes - pooled_bytes } else { 0 }
+    let compression_ratio = if pooled_bytes == 0 {
+        1.0
+    } else {
+        unpooled_bytes.to_f64() / pooled_bytes.to_f64()
+    }
+
+    MemoryPlan {
+        total_slots: n,
+        pool_buffers: pool_capacities.len(),
+        unpooled_bytes,
+        pooled_bytes,
+        peak_bytes,
+        saved_bytes,
+        compression_ratio,
+        slot_to_pool,
+        pool_capacities,
+        live_start,
+        live_end,
+    }
+}
+
+pub fn Graph.memory_stats(g: Graph, outputs: [Node]) -> MemoryStats fails { Error } {
+    g.plan_memory(outputs)?.stats()
+}
+
+// --- Pooled CPU forward execution ---
+
+priv fn pooled_lookup(
+    leaves: [Option<Tensor>],
+    pool_slots: [Option<Tensor>],
+    steps: [Step],
+    node: Node,
+) -> view Tensor from { leaves, pool_slots } fails { Error } {
+    if steps[node.slot].op is .Leaf {
+        let .Some(t) = leaves[node.slot] else { fail .NotEvaluated }
+        t
+    } else {
+        let .Some(t) = pool_slots[node.slot] else { fail .NotEvaluated }
+        t
+    }
+}
+
+priv fn execute_pooled_step(
+    s: Step,
+    steps: [Step],
+    leaves: [Option<Tensor>],
+    pool_slots: [Option<Tensor>],
+    mut out: Tensor,
+) needs { blas.Blas } fails { Error } {
+    match s.op {
+        .Leaf(_) => {}
+        .Unary(x, op) => {
+            unary_into(
+                pooled_lookup(leaves, pool_slots, steps, x)?.data(),
+                op,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Binary(x, y, op) => {
+            binary_into(
+                pooled_lookup(leaves, pool_slots, steps, x)?.data(),
+                pooled_lookup(leaves, pool_slots, steps, y)?.data(),
+                op,
+                s.shape,
+                s.left_strides,
+                s.right_strides,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Matmul(x, y) => {
+            let rank = s.shape.len()
+            let batch = s.shape.view_of()[0..rank - 2]
+            let lhs = pooled_lookup(leaves, pool_slots, steps, x)?
+            let rhs = pooled_lookup(leaves, pool_slots, steps, y)?
+            let k = lhs.shape()[lhs.rank() - 1]
+            matmul_into(
+                lhs.data(),
+                rhs.data(),
+                s.shape[rank - 2],
+                s.shape[rank - 1],
+                k,
+                batch,
+                s.left_strides,
+                s.right_strides,
+                mut out.values,
+            )?
+        }
+        .Reshape(x) => {
+            let _ = std.slice.copy_from(
+                mut out.values.view_of_mut(),
+                pooled_lookup(leaves, pool_slots, steps, x)?.data(),
+            )
+        }
+        .Broadcast(x) | .Permute(x) => {
+            gather_into(
+                pooled_lookup(leaves, pool_slots, steps, x)?.data(),
+                s.shape,
+                s.left_strides,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Reduce(x, op, .Some(axis)) => {
+            reduce_into(
+                pooled_lookup(leaves, pool_slots, steps, x)?,
+                axis,
+                op,
+                mut out.values.view_of_mut(),
+            )?
+        }
+        .Reduce(x, op, .None) => {
+            let data = pooled_lookup(leaves, pool_slots, steps, x)?.data()
+            out.values[0] = aggregate(data, 0, data.len(), 1, op)
+        }
+        .LogSoftmax(x, axis) => {
+            log_softmax_into(
+                pooled_lookup(leaves, pool_slots, steps, x)?,
+                axis,
+                mut out.values.view_of_mut(),
+            )?
+        }
+        .Unfold(x, w) => {
+            unfold_into(
+                pooled_lookup(leaves, pool_slots, steps, x)?,
+                s.shape,
+                w,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Fold(x, w) => {
+            fold_into(
+                pooled_lookup(leaves, pool_slots, steps, x)?,
+                s.shape,
+                w,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Select(cond, a, b) => {
+            select_flat(
+                pooled_lookup(leaves, pool_slots, steps, cond)?.data(),
+                pooled_lookup(leaves, pool_slots, steps, a)?.data(),
+                pooled_lookup(leaves, pool_slots, steps, b)?.data(),
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Gather(src, index, axis) => {
+            let st = pooled_lookup(leaves, pool_slots, steps, src)?
+            let it = pooled_lookup(leaves, pool_slots, steps, index)?
+            let (_, outer, src_axis, idx_axis, inner) = gather_layout(st.shape(), it.shape(), axis)?
+            gather_axis_into(
+                st.data(), it.data(), outer, src_axis, idx_axis, inner, axis,
+                mut out.values.view_of_mut(),
+            )?
+        }
+        .ScatterAdd(dst, index, src, axis) => {
+            let dt = pooled_lookup(leaves, pool_slots, steps, dst)?
+            let it = pooled_lookup(leaves, pool_slots, steps, index)?
+            let st = pooled_lookup(leaves, pool_slots, steps, src)?
+            let (_, outer, dst_axis, idx_axis, inner) =
+                scatter_add_layout(dt.shape(), it.shape(), st.shape(), axis)?
+            scatter_add_into(
+                dt.data(), it.data(), st.data(), outer, dst_axis, idx_axis, inner, axis,
+                mut out.values.view_of_mut(),
+            )?
+        }
+        .IndexSelect(src, indices, axis) => {
+            let st = pooled_lookup(leaves, pool_slots, steps, src)?
+            let it = pooled_lookup(leaves, pool_slots, steps, indices)?
+            let (_, outer, src_axis, idx_n, inner) =
+                index_select_layout(st.shape(), it.shape(), axis)?
+            index_select_into(
+                st.data(), it.data(), outer, src_axis, idx_n, inner, axis,
+                mut out.values.view_of_mut(),
+            )?
+        }
+        .IndexAdd(dst, indices, src, axis) => {
+            let dt = pooled_lookup(leaves, pool_slots, steps, dst)?
+            let it = pooled_lookup(leaves, pool_slots, steps, indices)?
+            let st = pooled_lookup(leaves, pool_slots, steps, src)?
+            let (_, outer, dst_axis, idx_n, inner) =
+                index_add_layout(dt.shape(), it.shape(), st.shape(), axis)?
+            index_add_into(
+                dt.data(), it.data(), st.data(), outer, dst_axis, idx_n, inner, axis,
+                mut out.values.view_of_mut(),
+            )?
+        }
+        .Slice { x, axis, start, len, stride } => {
+            let xt = pooled_lookup(leaves, pool_slots, steps, x)?
+            let (_, outer, src_axis, inner) = slice_layout(xt.shape(), axis, start, len, stride)?
+            slice_into(
+                xt.data(), outer, src_axis, start, len, stride, inner,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Concat(a, b, axis) => {
+            let at = pooled_lookup(leaves, pool_slots, steps, a)?
+            let bt = pooled_lookup(leaves, pool_slots, steps, b)?
+            let (_, outer, a_axis, b_axis, inner) = concat_layout(at.shape(), bt.shape(), axis)?
+            concat_into(at.data(), bt.data(), outer, a_axis, b_axis, inner, mut out.values.view_of_mut())
+        }
+        .Pad(x, axis, before, after, mode) => {
+            let xt = pooled_lookup(leaves, pool_slots, steps, x)?
+            let (_, outer, src_axis, inner) =
+                pad_axis_layout(xt.shape(), axis, before, after, mode)?
+            pad_into(
+                xt.data(), outer, src_axis, before, after, inner, mode,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .TopKIndices(x, axis, k, order) => {
+            let xt = pooled_lookup(leaves, pool_slots, steps, x)?
+            let (_, outer, src_axis, inner) = topk_layout(xt.shape(), axis, k)?
+            topk_indices_into(
+                xt.data(), outer, src_axis, k, inner, order,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .RandUniform(seed, counter) => {
+            let s_val = pooled_lookup(leaves, pool_slots, steps, seed)?.data()[0]
+            let c_val = pooled_lookup(leaves, pool_slots, steps, counter)?.data()[0]
+            rand_uniform_into(s_val, c_val, mut out.values.view_of_mut())
+        }
+    }
+}
+
+priv fn resize_pool_vec(mut values: Vec<f32>, need: u64) {
+    if values.len() > need {
+        values.truncate(need)
+    } else if values.len() < need {
+        values.reserve(need - values.len())
+        while values.len() < need { values.push(0.0f32) }
+    }
+}
+
+/// Executes `g` allocating only `plan.pool_buffers` reusable CPU activation buffers,
+/// returning requested `outputs` with results bit-identical to unfused `Graph.forward()`.
+pub fn Graph.forward_pooled(mut g: Graph, outputs: [Node]) -> Vec<Tensor> fails { Error } {
+    let plan = g.plan_memory(outputs)?
+    let n = g.steps.len()
+    let pool_free: Vec<Option<Vec<f32>>> = Vec.with_capacity(plan.pool_buffers)
+    for cap in plan.pool_capacities {
+        pool_free.push(.Some(Vec.with_capacity(cap)))
+    }
+    let pool_owner: Vec<Option<u64>> = Vec.filled(plan.pool_buffers, .None)
+    let live_slots: Vec<Option<Tensor>> = Vec.filled(n, .None)
+
+    provide { blas.Ref, DenseGemm } {
+        for i in 0..n {
+            if g.steps[i].op is .Leaf { continue }
+            let .Some(pid) = plan.slot_to_pool[i] else { fail .NotEvaluated }
+            let need = shape_numel(g.steps[i].shape)
+            let buf: Vec<f32> = if pool_owner[pid] is .Some(prev_slot) {
+                let .Some(prev_tensor) = live_slots[prev_slot].take() else { fail .NotEvaluated }
+                move prev_tensor.values
+            } else {
+                let .Some(fresh) = pool_free[pid].take() else { fail .NotEvaluated }
+                move fresh
+            }
+            resize_pool_vec(mut buf, need)
+            let out = Tensor { dims: g.steps[i].shape.clone(), values: move buf }
+            execute_pooled_step(g.steps[i], g.steps, g.values, live_slots, mut out)?
+            live_slots[i] = .Some(move out)
+            pool_owner[pid] = .Some(i)
+        }
+    }
+
+    let results: Vec<Tensor> = Vec.with_capacity(outputs.len())
+    for node in outputs {
+        let t = pooled_lookup(g.values, live_slots, g.steps, node)?
+        results.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+    }
+    results
+}
+
+// --- Activation / gradient checkpointing ---
+
+/// Executes `body` to trace a subgraph and records its span as a `CheckpointSegment` on `g`
+/// so `Graph.backward_checkpointed` can rematerialize its interior activations during reverse AD.
+pub fn Graph.checkpoint_segment(
+    mut g: Graph,
+    inputs: [Node],
+    body: (mut Graph, [Node]) -> Node fails E,
+) -> Node fails { Error, E } {
+    for inp in inputs { let _ = g.step(inp)? }
+    let start = g.steps.len()
+    let out = body(mut g, inputs)?
+    let _ = g.step(out)?
+    let total = g.steps.len()
+    if total > start && out.slot >= start {
+        g.record_segment(CheckpointSegment {
+            start,
+            end: total - 1,
+            inputs: inputs.to_vec(),
+            output: out,
+        })?
+    }
+    out
+}
+
+priv fn remap_node(node: Node, start: u64, end: u64, remapped: [Option<Node>]) -> Node {
+    if node.slot >= start && node.slot <= end {
+        if remapped[node.slot - start] is .Some(cloned) {
+            return cloned
+        }
+    }
+    node
+}
+
+priv fn remap_op(op: Op, start: u64, end: u64, remapped: [Option<Node>]) -> Op {
+    match op {
+        .Leaf(kind) => .Leaf(kind)
+        .Unary(x, kind) => .Unary(remap_node(x, start, end, remapped), kind)
+        .Binary(a, b, kind) => .Binary(
+            remap_node(a, start, end, remapped),
+            remap_node(b, start, end, remapped),
+            kind,
+        )
+        .Matmul(a, b) => .Matmul(
+            remap_node(a, start, end, remapped),
+            remap_node(b, start, end, remapped),
+        )
+        .Reshape(x) => .Reshape(remap_node(x, start, end, remapped))
+        .Broadcast(x) => .Broadcast(remap_node(x, start, end, remapped))
+        .Permute(x) => .Permute(remap_node(x, start, end, remapped))
+        .Reduce(x, kind, axis) => .Reduce(remap_node(x, start, end, remapped), kind, axis)
+        .LogSoftmax(x, axis) => .LogSoftmax(remap_node(x, start, end, remapped), axis)
+        .Unfold(x, w) => .Unfold(remap_node(x, start, end, remapped), w)
+        .Fold(x, w) => .Fold(remap_node(x, start, end, remapped), w)
+        .Select(c, a, b) => .Select(
+            remap_node(c, start, end, remapped),
+            remap_node(a, start, end, remapped),
+            remap_node(b, start, end, remapped),
+        )
+        .Gather(src, idx, axis) => .Gather(
+            remap_node(src, start, end, remapped),
+            remap_node(idx, start, end, remapped),
+            axis,
+        )
+        .ScatterAdd(dst, idx, src, axis) => .ScatterAdd(
+            remap_node(dst, start, end, remapped),
+            remap_node(idx, start, end, remapped),
+            remap_node(src, start, end, remapped),
+            axis,
+        )
+        .IndexSelect(src, idx, axis) => .IndexSelect(
+            remap_node(src, start, end, remapped),
+            remap_node(idx, start, end, remapped),
+            axis,
+        )
+        .IndexAdd(dst, idx, src, axis) => .IndexAdd(
+            remap_node(dst, start, end, remapped),
+            remap_node(idx, start, end, remapped),
+            remap_node(src, start, end, remapped),
+            axis,
+        )
+        .Slice { x, axis, start: sl_start, len, stride } => .Slice {
+            x: remap_node(x, start, end, remapped),
+            axis,
+            start: sl_start,
+            len,
+            stride,
+        }
+        .Concat(a, b, axis) => .Concat(
+            remap_node(a, start, end, remapped),
+            remap_node(b, start, end, remapped),
+            axis,
+        )
+        .Pad(x, axis, before, after, mode) => .Pad(
+            remap_node(x, start, end, remapped),
+            axis,
+            before,
+            after,
+            mode,
+        )
+        .TopKIndices(x, axis, k, order) => .TopKIndices(
+            remap_node(x, start, end, remapped),
+            axis,
+            k,
+            order,
+        )
+        .RandUniform(seed, counter) => .RandUniform(
+            remap_node(seed, start, end, remapped),
+            remap_node(counter, start, end, remapped),
+        )
+    }
+}
+
+priv fn is_interior_computed(steps: [Step], slot: u64, start: u64, end: u64, output_slot: u64) -> bool {
+    slot >= start && slot <= end && slot != output_slot && !(steps[slot].op is .Leaf)
+}
+
+priv fn op_uses_interior(steps: [Step], op: Op, start: u64, end: u64, output_slot: u64) -> bool {
+    match op {
+        .Leaf(_) => false
+        .Unary(x, _)
+        | .Reshape(x)
+        | .Broadcast(x)
+        | .Permute(x)
+        | .Reduce(x, _, _)
+        | .LogSoftmax(x, _)
+        | .Unfold(x, _)
+        | .Fold(x, _)
+        | .Slice { x, .. }
+        | .Pad(x, _, _, _, _)
+        | .TopKIndices(x, _, _, _) => {
+            is_interior_computed(steps, x.slot, start, end, output_slot)
+        }
+        .Binary(x, y, _)
+        | .Matmul(x, y)
+        | .Gather(x, y, _)
+        | .IndexSelect(x, y, _)
+        | .Concat(x, y, _)
+        | .RandUniform(x, y) => {
+            is_interior_computed(steps, x.slot, start, end, output_slot)
+                || is_interior_computed(steps, y.slot, start, end, output_slot)
+        }
+        .Select(x, y, z)
+        | .ScatterAdd(x, y, z, _)
+        | .IndexAdd(x, y, z, _) => {
+            is_interior_computed(steps, x.slot, start, end, output_slot)
+                || is_interior_computed(steps, y.slot, start, end, output_slot)
+                || is_interior_computed(steps, z.slot, start, end, output_slot)
+        }
+    }
+}
+
+priv fn segment_has_external_interior_use(
+    steps: [Step],
+    start: u64,
+    end: u64,
+    output_slot: u64,
+    limit: u64,
+) -> bool {
+    for j in end + 1..limit {
+        if op_uses_interior(steps, steps[j].op, start, end, output_slot) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_segment_for_output(
+    segments: [CheckpointSegment],
+    output_slot: u64,
+) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for seg in segments {
+        if seg.output.slot == output_slot && seg.start <= output_slot && output_slot <= seg.end {
+            if found is .Some(prev) {
+                // Pick the outermost segment (smallest start) if segments are nested.
+                if seg.start < prev.0 { found = .Some((seg.start, output_slot)) }
+            } else {
+                found = .Some((seg.start, output_slot))
+            }
+        }
+    }
+    found
+}
+
+priv fn rematerialize_segment(
+    mut g: Graph,
+    start: u64,
+    end: u64,
+) -> (u64, u64, Node) {
+    let span = end - start + 1
+    let remapped: Vec<Option<Node>> = Vec.filled(span, .None)
+    let clone_start = g.steps.len()
+    for orig in start..end + 1 {
+        let orig_op = g.steps[orig].op
+        if orig_op is .Leaf {
+            remapped[orig - start] = .Some(g.steps[orig].node)
+            continue
+        }
+        let new_op = remap_op(orig_op, start, end, remapped)
+        let dims = g.steps[orig].shape.clone()
+        let axes = g.steps[orig].axes.clone()
+        let left = g.steps[orig].left_strides.clone()
+        let right = g.steps[orig].right_strides.clone()
+        let tracked = g.steps[orig].tracked
+        let cloned = mapped(mut g, new_op, move dims, tracked, move left, move right)
+        g.steps[cloned.slot].axes = move axes
+        remapped[orig - start] = .Some(cloned)
+    }
+    let clone_end = g.steps.len()
+    let out_node = if remapped[end - start] is .Some(n) { n } else { g.steps[end].node }
+    (clone_start, clone_end, out_node)
+}
+
+/// Appends the reverse pass for scalar `loss`, rematerializing any recorded
+/// `CheckpointSegment` subgraphs as the backward walk reaches each segment output.
+/// Original interior segment activations remain dead after their forward segment finishes,
+/// reducing live-range peak memory visible to `Graph.plan_memory` and `Graph.memory_stats`.
+pub fn Graph.backward_checkpointed(mut g: Graph, loss: Node) -> Gradients fails { Error } {
+    if g.shape(loss)?.len() != 0 { fail .NotScalar }
+    if !g.steps[loss.slot].tracked { fail .NoGradient }
+    let seed = g.scalar(1.0)
+    let n = loss.slot + 1
+    let d = Gradients { entries: Vec.filled(n, .None) }
+    d.entries[loss.slot] = .Some((loss, seed))
+
+    for j in 0..n {
+        let i = n - 1 - j
+        let .Some(pair) = d.entries[i] else { continue }
+        if find_segment_for_output(g.segments, i) is .Some(span) {
+            let seg_start = span.0
+            let seg_end = span.1
+            if !segment_has_external_interior_use(g.steps, seg_start, seg_end, i, n) {
+                let (clone_start, clone_end, cloned_out) = rematerialize_segment(mut g, seg_start, seg_end)
+                if clone_end > clone_start {
+                    if d.entries.len() < clone_end {
+                        d.entries.reserve(clone_end - d.entries.len())
+                        while d.entries.len() < clone_end { d.entries.push(.None) }
+                    }
+                    d.entries[cloned_out.slot] = .Some((cloned_out, pair.1))
+                    let count = clone_end - clone_start
+                    for m in 0..count {
+                        let k = clone_end - 1 - m
+                        let .Some(local_pair) = d.entries[k] else { continue }
+                        let op = g.steps[k].op
+                        propagate(mut g, mut d, local_pair.0, local_pair.1, op)?
+                    }
+                    continue
+                }
+            }
+        }
+        let op = g.steps[i].op
+        propagate(mut g, mut d, pair.0, pair.1, op)?
+    }
+    d.entries.truncate(n)
+    d
+}

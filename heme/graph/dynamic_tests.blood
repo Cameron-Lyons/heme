@@ -1,0 +1,289 @@
+/// Unit tests for `DynamicGraph` LRU shape caching, traceable control flow
+/// (`cond`, `cond_many`, `while_loop`, `scan`), and zero-length `MaybeEmptyTensor`.
+namespace heme
+
+priv fn dyn_scale_relu(mut g: Graph, ins: [Node]) -> Result<Vec<Node>, Error> {
+    try {
+        let two = g.scalar(2.0)
+        let scaled = g.mul(ins[0], two)?
+        let out = g.relu(scaled)?
+        [out]
+    }
+}
+
+priv fn dyn_add_two(mut g: Graph, ins: [Node]) -> Result<Vec<Node>, Error> {
+    try {
+        let sum = g.add(ins[0], ins[1])?
+        let prod = g.mul(ins[0], ins[1])?
+        [sum, prod]
+    }
+}
+
+test "elements_allow_empty and MaybeEmptyTensor preserve Tensor non-empty invariant" {
+    assert elements_allow_empty([])? == 1
+    assert elements_allow_empty([0])? == 0
+    assert elements_allow_empty([3, 0, 5])? == 0
+    assert elements_allow_empty([2, 3, 4])? == 24
+    assert (try elements_allow_empty([10_000_000_000, 10_000_000_000])) is .Err(.ShapeOverflow)
+
+    // Existing Tensor invariant remains untouched.
+    assert (try Tensor.zeros([0, 4])) is .Err(.EmptyAxis(0))
+    assert (try Tensor.zeros([3, 0, 2])) is .Err(.EmptyAxis(1))
+
+    // Zero-length MaybeEmptyTensor construction and metadata.
+    let empty = MaybeEmptyTensor.new([0, 4], [])?
+    assert empty.is_empty()
+    assert empty.shape().eq([0, 4])
+    assert empty.data().is_empty()
+    assert empty.numel() == 0
+    assert empty.rank() == 2
+    assert (try empty.to_tensor()) is .Err(.EmptyAxis(0))
+
+    let empty_mid = MaybeEmptyTensor.zeros([3, 0, 2])?
+    assert empty_mid.is_empty() && empty_mid.shape().eq([3, 0, 2])
+    assert (try empty_mid.into_tensor()) is .Err(.EmptyAxis(1))
+    assert (try MaybeEmptyTensor.new([0, 4], [1.0])) is .Err(.SizeMismatch)
+
+    // Non-empty round-trip with Tensor.
+    let dense = Tensor.new([2, 2], [1.5, -2.0, 3.25, 0.0])?
+    let wrapped = MaybeEmptyTensor.from_tensor(dense)
+    assert !wrapped.is_empty()
+    assert wrapped.shape().eq([2, 2])
+    assert wrapped.data().eq([1.5, -2.0, 3.25, 0.0])
+    let back = wrapped.to_tensor()?
+    assert back.shape().eq([2, 2]) && back.data().eq([1.5, -2.0, 3.25, 0.0])
+    let moved = wrapped.into_tensor()?
+    assert moved.data().eq([1.5, -2.0, 3.25, 0.0])
+}
+
+test "DynamicGraph caches compiled graphs by shape signature with exact LRU eviction" {
+    assert (try DynamicGraph.new(0, dyn_scale_relu)) is .Err(.InvalidHyperparameter)
+    assert (try DynamicGraph.empty(0)) is .Err(.InvalidHyperparameter)
+
+    let dg = DynamicGraph.new(2, dyn_scale_relu)?
+    assert dg.max_entries() == 2
+    assert dg.cache_hits() == 0 && dg.cache_misses() == 0
+    assert dg.cached_shapes().is_empty()
+
+    // Shape A: [2, 2] -> miss #1.
+    let out_a1 = dg.run([Tensor.new([2, 2], [-1.0, 2.0, 0.5, -3.0])?])?
+    assert out_a1.len() == 1 && out_a1[0].data().eq([0.0, 4.0, 1.0, 0.0])
+    assert dg.cache_misses() == 1 && dg.cache_hits() == 0
+
+    // Shape B: [3, 2] -> miss #2.
+    let out_b1 = dg.run([Tensor.new([3, 2], [1.0, -1.0, 2.0, 3.0, -4.0, 0.25])?])?
+    assert out_b1[0].shape().eq([3, 2])
+    assert out_b1[0].data().eq([2.0, 0.0, 4.0, 6.0, 0.0, 0.5])
+    assert dg.cache_misses() == 2 && dg.cache_hits() == 0
+
+    // Shape A again with different values -> hit #1 (refreshes A to MRU!).
+    let out_a2 = dg.run([Tensor.new([2, 2], [3.0, -0.5, 4.0, 1.0])?])?
+    assert out_a2[0].data().eq([6.0, 0.0, 8.0, 2.0])
+    assert dg.cache_misses() == 2 && dg.cache_hits() == 1
+
+    // Shape C: [1, 4] -> miss #3, must evict LRU shape B ([3, 2]), keeping A ([2, 2]).
+    let out_c = dg.run([Tensor.new([1, 4], [1.0, 2.0, -1.0, 3.0])?])?
+    assert out_c[0].shape().eq([1, 4]) && out_c[0].data().eq([2.0, 4.0, 0.0, 6.0])
+    assert dg.cache_misses() == 3 && dg.cache_hits() == 1
+    let shapes = dg.cached_shapes()
+    assert shapes.len() == 2
+    assert shapes[0].len() == 1 && shapes[0][0].view_of().eq([1, 4])
+    assert shapes[1].len() == 1 && shapes[1][0].view_of().eq([2, 2])
+
+    // Shape A is still cached -> hit #2.
+    let out_a3 = dg.run([Tensor.new([2, 2], [0.5, 0.5, -1.0, 2.0])?])?
+    assert out_a3[0].data().eq([1.0, 1.0, 0.0, 4.0])
+    assert dg.cache_misses() == 3 && dg.cache_hits() == 2
+
+    // Shape B was evicted -> miss #4.
+    let _ = dg.run([Tensor.ones([3, 2])?])?
+    assert dg.cache_misses() == 4 && dg.cache_hits() == 2
+
+    // Multi-input, multi-output DynamicGraph + capturing run_with.
+    let multi = DynamicGraph.new(2, dyn_add_two)?
+    let m_out = multi.run([Tensor.new([2], [3.0, 4.0])?, Tensor.new([2], [5.0, 6.0])?])?
+    assert m_out.len() == 2
+    assert m_out[0].data().eq([8.0, 10.0])
+    assert m_out[1].data().eq([15.0, 24.0])
+
+    let factor: f32 = 3.5
+    let cap_dg = DynamicGraph.empty(2)?
+    let cap_out = cap_dg.run_with([Tensor.new([3], [1.0, 2.0, 4.0])?]) { mut g, ins =>
+        let k = g.scalar(factor)
+        [g.mul(ins[0], k)?]
+    }?
+    assert cap_out[0].data().eq([3.5, 7.0, 14.0])
+    assert cap_dg.cache_misses() == 1 && cap_dg.cache_hits() == 0
+    let cap_hit = cap_dg.run_with([Tensor.new([3], [2.0, 0.0, -2.0])?]) { mut g, ins =>
+        let k = g.scalar(factor)
+        [g.mul(ins[0], k)?]
+    }?
+    assert cap_hit[0].data().eq([7.0, 0.0, -7.0])
+    assert cap_dg.cache_misses() == 1 && cap_dg.cache_hits() == 1
+    cap_dg.clear()
+    assert cap_dg.cached_shapes().is_empty()
+}
+
+test "Graph.cond and Graph.cond_many switch branches and preserve VJP and JVP" {
+    let g = Graph.new()
+    let pred = g.data(Tensor.scalar(1.0))
+    let x = g.input(Tensor.new([3], [2.0, 3.0, 4.0])?)
+    let a = g.parameter(Tensor.scalar(5.0))
+    let b = g.parameter(Tensor.scalar(7.0))
+
+    let y = g.cond(
+        pred,
+        { mut g => g.mul(x, a)? },
+        { mut g => g.mul(x, b)? },
+    )?
+    let loss = g.sum(y)?
+    let grads = g.backward(loss)?
+    let dx_t = g.constant(Tensor.new([3], [1.0, 0.0, 2.0])?)
+    let jvp_loss = g.jvp_one(loss, x, dx_t)?
+
+    // Predicate = 1.0 -> true branch (x * a): y = [10, 15, 20], dloss/dx = [5,5,5], dloss/da = 9, dloss/db = 0.
+    g.forward()?
+    assert g.read(y)?.data().eq([10.0, 15.0, 20.0])
+    assert g.read(grads.get(x)?)?.data().eq([5.0, 5.0, 5.0])
+    assert g.read(grads.get(a)?)?.item()? == 9.0
+    assert g.read(grads.get(b)?)?.item()? == 0.0
+    assert g.read(jvp_loss)?.item()? == 15.0
+
+    // Flip predicate to 0.0 on the SAME static graph -> false branch (x * b).
+    g.assign(pred, Tensor.scalar(0.0))?
+    g.forward()?
+    assert g.read(y)?.data().eq([14.0, 21.0, 28.0])
+    assert g.read(grads.get(x)?)?.data().eq([7.0, 7.0, 7.0])
+    assert g.read(grads.get(a)?)?.item()? == 0.0
+    assert g.read(grads.get(b)?)?.item()? == 9.0
+    assert g.read(jvp_loss)?.item()? == 21.0
+
+    // cond_many with heterogeneous output shapes.
+    let g2 = Graph.new()
+    let flag = g2.data(Tensor.scalar(1.0))
+    let u = g2.input(Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?)
+    let v = g2.input(Tensor.new([3], [10.0, 20.0, 30.0])?)
+    let outs = g2.cond_many(
+        flag,
+        { mut g => [g.add(u, g.scalar(1.0))?, g.mul(v, g.scalar(2.0))?] },
+        { mut g => [g.neg(u)?, g.add(v, g.scalar(-5.0))?] },
+    )?
+    g2.forward()?
+    assert outs.len() == 2
+    assert g2.read(outs[0])?.data().eq([2.0, 3.0, 4.0, 5.0])
+    assert g2.read(outs[1])?.data().eq([20.0, 40.0, 60.0])
+    g2.assign(flag, Tensor.scalar(0.0))?
+    g2.forward()?
+    assert g2.read(outs[0])?.data().eq([-1.0, -2.0, -3.0, -4.0])
+    assert g2.read(outs[1])?.data().eq([5.0, 15.0, 25.0])
+
+    // Shape mismatch between branches is rejected.
+    let bad = try g2.cond(
+        flag,
+        { mut _g => u },
+        { mut _g => v },
+    )
+    assert bad is .Err(.IncompatibleShapes)
+}
+
+test "Graph.while_loop stops at dynamic predicate with exact masked gradients" {
+    // Recurrence: x_{t+1} = x_t * w + 1.0, step_{t+1} = step_t + 1.0 while step < limit.
+    let g = Graph.new()
+    let x0 = g.input(Tensor.scalar(2.0))
+    let w = g.parameter(Tensor.scalar(3.0))
+    let limit = g.data(Tensor.scalar(3.0))
+    let step0 = g.scalar(0.0)
+
+    let final_state = g.while_loop(
+        [x0, step0],
+        6,
+        { mut g, st => g.lt(st[1], limit)? },
+        { mut g, st =>
+            let nx = g.add(g.mul(st[0], w)?, g.scalar(1.0))?
+            let ns = g.add(st[1], g.scalar(1.0))?
+            [nx, ns]
+        },
+    )?
+    let x_out = final_state[0]
+    let s_out = final_state[1]
+    let grads = g.backward(x_out)?
+
+    // limit = 3: x3 = 2*3^3 + 3^2 + 3 + 1 = 54 + 9 + 3 + 1 = 67.
+    // dx3/dx0 = 3^3 = 27; dx3/dw = 3*2*3^2 + 2*3 + 1 = 54 + 6 + 1 = 61.
+    g.forward()?
+    assert g.read(x_out)?.item()? == 67.0
+    assert g.read(s_out)?.item()? == 3.0
+    assert g.read(grads.get(x0)?)?.item()? == 27.0
+    assert g.read(grads.get(w)?)?.item()? == 61.0
+
+    // limit = 0: zero iterations executed -> x_out = x0 = 2.0, dx/dx0 = 1.0, dx/dw = 0.0.
+    g.assign(limit, Tensor.scalar(0.0))?
+    g.forward()?
+    assert g.read(x_out)?.item()? == 2.0
+    assert g.read(s_out)?.item()? == 0.0
+    assert g.read(grads.get(x0)?)?.item()? == 1.0
+    assert g.read(grads.get(w)?)?.item()? == 0.0
+
+    // limit = 10 (> max_iters = 6): caps at 6 iterations.
+    g.assign(limit, Tensor.scalar(10.0))?
+    g.forward()?
+    assert g.read(s_out)?.item()? == 6.0
+    assert g.read(grads.get(x0)?)?.item()? == 729.0
+}
+
+test "Graph.scan computes exact forward, VJP, and JVP along arbitrary axes" {
+    // Axis 0 scan: carry_{t+1} = carry_t * a + x_t, y_t = carry_{t+1}.
+    let g = Graph.new()
+    let init_c = g.input(Tensor.new([2], [1.0, -1.0])?)
+    let a = g.parameter(Tensor.scalar(2.0))
+    let xs = g.input(Tensor.new([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?)
+
+    let (final_c, ys) = g.scan(init_c, xs, 0) { mut g, carry, xt =>
+        let next = g.add(g.mul(carry, a)?, xt)?
+        (next, next)
+    }?
+    let loss = g.add(g.sum(ys)?, g.sum(final_c)?)?
+    let grads = g.backward(loss)?
+    let d_init_v = g.constant(Tensor.new([2], [1.0, 0.5])?)
+    let jvp_out = g.jvp_one(loss, init_c, d_init_v)?
+
+    g.forward()?
+    // t=0: [1*2+1, -1*2+2] = [3, 0]
+    // t=1: [3*2+3,  0*2+4] = [9, 4]
+    // t=2: [9*2+5,  4*2+6] = [23, 14]
+    assert g.read(final_c)?.data().eq([23.0, 14.0])
+    assert g.read(ys)?.shape().eq([3, 2])
+    assert g.read(ys)?.data().eq([3.0, 0.0, 9.0, 4.0, 23.0, 14.0])
+
+    // Check VJP/JVP duality: <dloss/dinit_c, d_init_v> == jvp_out.
+    let g_init = g.read(grads.get(init_c)?)?.data()
+    let expected_dot = g_init[0] * 1.0 + g_init[1] * 0.5
+    assert (g.read(jvp_out)?.item()? - expected_dot).abs() < 0.0001
+
+    // Check dloss/da against central finite differences.
+    let analytic_da = g.read(grads.get(a)?)?.item()?
+    let eps: f32 = 0.001
+    g.assign(a, Tensor.scalar(2.0 + eps))?
+    g.forward()?
+    let lp = g.read(loss)?.item()?
+    g.assign(a, Tensor.scalar(2.0 - eps))?
+    g.forward()?
+    let lm = g.read(loss)?.item()?
+    let num_da = (lp - lm) / (2.0 * eps)
+    assert (analytic_da - num_da).abs() < 0.05
+
+    // Axis 1 scan over [B=2, T=3, D=2] -> ys shape [2, 3, 2].
+    let g2 = Graph.new()
+    let c0 = g2.input(Tensor.zeros([2, 2])?)
+    let seq = g2.input(Tensor.from_vec([2, 3, 2], Vec.from_fn(12) { i => (i + 1).to_f32() })?)
+    let (fc2, ys2) = g2.scan(c0, seq, 1) { mut g, carry, xt =>
+        let next = g.add(carry, xt)?
+        (next, next)
+    }?
+    g2.forward()?
+    assert g2.read(fc2)?.shape().eq([2, 2])
+    assert g2.read(ys2)?.shape().eq([2, 3, 2])
+    // Batch 0 cumulative sum over [[1,2],[3,4],[5,6]] -> [[1,2],[4,6],[9,12]].
+    assert g2.read(ys2)?.data()[0..6].eq([1.0, 2.0, 4.0, 6.0, 9.0, 12.0])
+    assert g2.read(fc2)?.data()[0..2].eq([9.0, 12.0])
+}

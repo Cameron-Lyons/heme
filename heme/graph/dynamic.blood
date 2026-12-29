@@ -1,0 +1,372 @@
+/// Dynamic shape graph caching (`DynamicGraph`), traceable control-flow combinators
+/// (`cond`, `cond_many`, `while_loop`, `scan`), and zero-length tensor interoperability
+/// (`MaybeEmptyTensor`, `elements_allow_empty`).
+namespace heme
+
+// --- Zero-length tensor interoperability ---
+
+/// Computes total element count for `shape`, returning `0` if any axis has length zero
+/// while preserving `elements()` overflow validation for non-empty shapes.
+pub fn elements_allow_empty(shape: [u64]) -> u64 fails { Error } {
+    for d in shape {
+        if d == 0 { return 0 }
+    }
+    elements(shape)?
+}
+
+/// Dense row-major `f32` tensor permitting zero-length axes for external interchange
+/// (such as SafeTensors or ONNX) without weakening `Tensor`'s non-empty invariant.
+pub struct MaybeEmptyTensor {
+    priv dims: Vec<u64>
+    priv values: Vec<f32>
+}
+
+pub fn MaybeEmptyTensor.new(shape: [u64], values: [f32]) -> MaybeEmptyTensor fails { Error } {
+    let n = elements_allow_empty(shape)?
+    if n != values.len() { fail .SizeMismatch { expected: n, actual: values.len() } }
+    MaybeEmptyTensor { dims: shape.to_vec(), values: values.to_vec() }
+}
+
+pub fn MaybeEmptyTensor.from_vec(
+    shape: [u64],
+    move values: Vec<f32>,
+) -> MaybeEmptyTensor fails { Error } {
+    let n = elements_allow_empty(shape)?
+    if n != values.len() { fail .SizeMismatch { expected: n, actual: values.len() } }
+    MaybeEmptyTensor { dims: shape.to_vec(), values }
+}
+
+pub fn MaybeEmptyTensor.zeros(shape: [u64]) -> MaybeEmptyTensor fails { Error } {
+    let n = elements_allow_empty(shape)?
+    MaybeEmptyTensor { dims: shape.to_vec(), values: Vec.filled(n, 0.0f32) }
+}
+
+pub fn MaybeEmptyTensor.is_empty(t: MaybeEmptyTensor) -> bool { t.values.is_empty() }
+pub fn MaybeEmptyTensor.shape(t: MaybeEmptyTensor) -> [u64] { t.dims.view_of() }
+pub fn MaybeEmptyTensor.data(t: MaybeEmptyTensor) -> [f32] { t.values.view_of() }
+pub fn MaybeEmptyTensor.numel(t: MaybeEmptyTensor) -> u64 { t.values.len() }
+pub fn MaybeEmptyTensor.rank(t: MaybeEmptyTensor) -> u64 { t.dims.len() }
+
+/// Converts a non-empty `MaybeEmptyTensor` into a `Tensor`, failing `.EmptyAxis` if empty.
+pub fn MaybeEmptyTensor.to_tensor(t: MaybeEmptyTensor) -> Tensor fails { Error } {
+    Tensor.new(t.dims, t.values)?
+}
+
+/// Moves a non-empty `MaybeEmptyTensor`'s buffer into a `Tensor` without copying,
+/// failing `.EmptyAxis` if any axis is zero.
+pub fn MaybeEmptyTensor.into_tensor(move t: MaybeEmptyTensor) -> Tensor fails { Error } {
+    Tensor.from_vec(t.dims, move t.values)?
+}
+
+/// Wraps a dense `Tensor` as a `MaybeEmptyTensor`.
+pub fn MaybeEmptyTensor.from_tensor(t: Tensor) -> MaybeEmptyTensor {
+    MaybeEmptyTensor { dims: t.dims.clone(), values: t.values.clone() }
+}
+
+// --- Traceable static-graph control-flow combinators ---
+
+/// Traces both branches and combines their outputs with `Graph.select`, preserving full
+/// reverse-mode and forward-mode differentiation as well as static-graph / CUDA compatibility.
+pub fn Graph.cond(
+    mut g: Graph,
+    predicate: Node,
+    true_branch: (mut Graph) -> Node fails E,
+    false_branch: (mut Graph) -> Node fails E,
+) -> Node fails { Error, E } {
+    let _ = g.step(predicate)?
+    let t_val = true_branch(mut g)?
+    let f_val = false_branch(mut g)?
+    let t_shape = g.shape(t_val)?.to_vec()
+    let f_shape = g.shape(f_val)?
+    if !t_shape.view_of().eq(f_shape) { fail .IncompatibleShapes }
+    let (merged, _, _) = broadcast_layout(g.shape(predicate)?, t_shape)?
+    if !merged.view_of().eq(t_shape) { fail .IncompatibleShapes }
+    g.select(predicate, t_val, f_val)?
+}
+
+/// Multi-output conditional tracing both branches and combining each output pair with `Graph.select`.
+pub fn Graph.cond_many(
+    mut g: Graph,
+    predicate: Node,
+    true_branch: (mut Graph) -> Vec<Node> fails E,
+    false_branch: (mut Graph) -> Vec<Node> fails E,
+) -> Vec<Node> fails { Error, E } {
+    let _ = g.step(predicate)?
+    let p_shape = g.shape(predicate)?.to_vec()
+    let ts = true_branch(mut g)?
+    let fs = false_branch(mut g)?
+    if ts.len() != fs.len() { fail .IncompatibleShapes }
+    let out: Vec<Node> = Vec.with_capacity(ts.len())
+    for i in 0..ts.len() {
+        let t_shape = g.shape(ts[i])?.to_vec()
+        let f_shape = g.shape(fs[i])?
+        if !t_shape.view_of().eq(f_shape) { fail .IncompatibleShapes }
+        let (merged, _, _) = broadcast_layout(p_shape, t_shape)?
+        if !merged.view_of().eq(t_shape) { fail .IncompatibleShapes }
+        out.push(g.select(predicate, ts[i], fs[i])?)
+    }
+    out
+}
+
+/// Bounded unrolled differentiable loop with per-iteration masking once the scalar
+/// predicate returned by `cond` turns false (`0.0`).
+pub fn Graph.while_loop(
+    mut g: Graph,
+    init: Vec<Node>,
+    max_iters: u64,
+    cond: (mut Graph, [Node]) -> Node fails E,
+    body: (mut Graph, [Node]) -> Vec<Node> fails E,
+) -> Vec<Node> fails { Error, E } {
+    for node in init { let _ = g.step(node)? }
+    let state = init.clone()
+    if max_iters == 0 { return state }
+    let zero = g.scalar(0.0)
+    let active = g.scalar(1.0)
+    for _ in 0..max_iters {
+        let pred = cond(mut g, state)?
+        if !g.shape(pred)?.is_empty() { fail .NotScalar }
+        let pred_mask = g.ne(pred, zero)?
+        active = g.mul(active, pred_mask)?
+        let proposed = body(mut g, state)?
+        if proposed.len() != state.len() { fail .IncompatibleShapes }
+        let next_state: Vec<Node> = Vec.with_capacity(state.len())
+        for j in 0..state.len() {
+            let cur_shape = g.shape(state[j])?.to_vec()
+            let new_shape = g.shape(proposed[j])?
+            if !cur_shape.view_of().eq(new_shape) { fail .IncompatibleShapes }
+            next_state.push(g.select(active, proposed[j], state[j])?)
+        }
+        state = move next_state
+    }
+    state
+}
+
+/// Scans `step(mut g, carry, x_t) -> (next_carry, y_t)` across slices of `xs` along `axis`,
+/// returning `(final_carry, stacked_outputs)`. Stacked outputs are placed along `axis` when
+/// `axis <= y_t.rank()`, or axis `0` otherwise. Fully differentiable via `narrow`/`squeeze`/`stack`.
+pub fn Graph.scan(
+    mut g: Graph,
+    init_carry: Node,
+    xs: Node,
+    axis: u64,
+    step: (mut Graph, Node, Node) -> (Node, Node) fails E,
+) -> (Node, Node) fails { Error, E } {
+    let carry_shape = g.shape(init_carry)?.to_vec()
+    let steps_len = axis_width(g.shape(xs)?, axis)?
+    let carry = init_carry
+    let ys: Vec<Node> = Vec.with_capacity(steps_len)
+    for t in 0..steps_len {
+        let sliced = g.narrow(xs, axis, t, 1)?
+        let x_t = g.squeeze(sliced, axis)?
+        let (next_carry, y_t) = step(mut g, carry, x_t)?
+        if !g.shape(next_carry)?.eq(carry_shape) { fail .IncompatibleShapes }
+        let _ = g.step(y_t)?
+        if !ys.is_empty() && !g.shape(y_t)?.eq(g.shape(ys[0])?) { fail .IncompatibleShapes }
+        carry = next_carry
+        ys.push(y_t)
+    }
+    let y_rank = g.shape(ys[0])?.len()
+    let stack_axis = if axis <= y_rank { axis } else { 0 }
+    let stacked = g.stack(ys, stack_axis)?
+    (carry, stacked)
+}
+
+// --- Dynamic shape LRU-cached static graph runner ---
+
+priv struct ShapeCacheEntry {
+    priv shapes: Vec<Vec<u64>>
+    priv graph: Graph
+    priv input_nodes: Vec<Node>
+    priv output_nodes: Vec<Node>
+    priv last_used: u64
+}
+
+/// LRU-bounded cache of compiled static `Graph` instances keyed by input shape signatures.
+/// Automatically builds and caches specialized graphs as batch sizes or sequence lengths change.
+pub struct DynamicGraph {
+    priv max_entries: u64
+    priv builder: Option<fn(mut Graph, [Node]) -> Result<Vec<Node>, Error>>
+    priv entries: Vec<ShapeCacheEntry>
+    priv hits: u64
+    priv misses: u64
+    priv tick: u64
+}
+
+/// Creates a `DynamicGraph` backed by a function or non-capturing builder returning
+/// `Result<Vec<Node>, Error>` (e.g. `|mut g, ins| try { ... }`).
+/// Fails `.InvalidHyperparameter` if `max_entries == 0`.
+pub fn DynamicGraph.new(
+    max_entries: u64,
+    builder: fn(mut Graph, [Node]) -> Result<Vec<Node>, Error>,
+) -> DynamicGraph fails { Error } {
+    if max_entries == 0 { fail .InvalidHyperparameter }
+    DynamicGraph {
+        max_entries,
+        builder: .Some(builder),
+        entries: [],
+        hits: 0,
+        misses: 0,
+        tick: 0,
+    }
+}
+
+/// Creates a `DynamicGraph` without a stored builder, for use with `run_with` and capturing closures.
+/// Fails `.InvalidHyperparameter` if `max_entries == 0`.
+pub fn DynamicGraph.empty(max_entries: u64) -> DynamicGraph fails { Error } {
+    if max_entries == 0 { fail .InvalidHyperparameter }
+    DynamicGraph {
+        max_entries,
+        builder: .None,
+        entries: [],
+        hits: 0,
+        misses: 0,
+        tick: 0,
+    }
+}
+
+priv fn shapes_signature(inputs: [Tensor]) -> Vec<Vec<u64>> {
+    [t.shape().to_vec() for t in inputs]
+}
+
+priv fn signature_matches(cached: [Vec<u64>], inputs: [Tensor]) -> bool {
+    if cached.len() != inputs.len() { return false }
+    for i in 0..cached.len() {
+        if !cached[i].view_of().eq(inputs[i].shape()) { return false }
+    }
+    true
+}
+
+priv fn find_cached_entry(entries: [ShapeCacheEntry], inputs: [Tensor]) -> Option<u64> {
+    for i in 0..entries.len() {
+        if signature_matches(entries[i].shapes, inputs) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn overwrite_leaf_in_place(mut g: Graph, node: Node, src: Tensor) fails { Error } {
+    let step = g.step(node)?
+    if !src.shape().eq(step.shape) { fail .IncompatibleShapes }
+    match move g.values[node.slot].take() {
+        .Some(dst) => {
+            let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src.data())
+            g.values[node.slot] = .Some(move dst)
+        }
+        .None => {
+            g.values[node.slot] = .Some(Tensor {
+                dims: src.dims.clone(),
+                values: src.values.clone(),
+            })
+        }
+    }
+    g.ready = 0
+}
+
+priv fn run_cached_entry(mut entry: ShapeCacheEntry, inputs: [Tensor]) -> Vec<Tensor> fails { Error } {
+    for i in 0..inputs.len() {
+        overwrite_leaf_in_place(mut entry.graph, entry.input_nodes[i], inputs[i])?
+    }
+    entry.graph.forward()?
+    let out: Vec<Tensor> = Vec.with_capacity(entry.output_nodes.len())
+    for node in entry.output_nodes {
+        let t = entry.graph.read(node)?
+        out.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+    }
+    out
+}
+
+priv fn evict_index(entries: [ShapeCacheEntry]) -> u64 {
+    let victim: u64 = 0
+    let oldest = entries[0].last_used
+    for i in 1..entries.len() {
+        if entries[i].last_used < oldest {
+            oldest = entries[i].last_used
+            victim = i
+        }
+    }
+    victim
+}
+
+/// Evaluates `inputs` using the cached static graph for their shape signature, or builds
+/// and caches a new static graph via `builder` on a cache miss.
+pub fn DynamicGraph.run_with(
+    mut d: DynamicGraph,
+    inputs: [Tensor],
+    builder: (mut Graph, [Node]) -> Vec<Node> fails E,
+) -> Vec<Tensor> fails { Error, E } {
+    if find_cached_entry(d.entries, inputs) is .Some(idx) {
+        d.hits += 1
+        d.tick += 1
+        d.entries[idx].last_used = d.tick
+        return run_cached_entry(mut d.entries[idx], inputs)?
+    }
+
+    let g = Graph.new()
+    let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
+    for t in inputs {
+        input_nodes.push(g.input(Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+    }
+    let output_nodes = builder(mut g, input_nodes)?
+    for node in output_nodes { let _ = g.step(node)? }
+    g.forward()?
+    let out: Vec<Tensor> = Vec.with_capacity(output_nodes.len())
+    for node in output_nodes {
+        let t = g.read(node)?
+        out.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+    }
+
+    d.misses += 1
+    d.tick += 1
+    let entry = ShapeCacheEntry {
+        shapes: shapes_signature(inputs),
+        graph: move g,
+        input_nodes,
+        output_nodes,
+        last_used: d.tick,
+    }
+    if d.entries.len() < d.max_entries {
+        d.entries.push(move entry)
+    } else {
+        let victim = evict_index(d.entries)
+        d.entries[victim] = move entry
+    }
+    out
+}
+
+/// Evaluates `inputs` using the builder supplied to `DynamicGraph.new`.
+pub fn DynamicGraph.run(mut d: DynamicGraph, inputs: [Tensor]) -> Vec<Tensor> fails { Error } {
+    let .Some(build_fn) = d.builder else { fail .InvalidHyperparameter }
+    d.run_with(inputs) { mut g, ins =>
+        match build_fn(mut g, ins) {
+            .Ok(nodes) => nodes.clone()
+            .Err(e) => fail e
+        }
+    }?
+}
+
+pub fn DynamicGraph.cache_hits(d: DynamicGraph) -> u64 { d.hits }
+pub fn DynamicGraph.cache_misses(d: DynamicGraph) -> u64 { d.misses }
+pub fn DynamicGraph.max_entries(d: DynamicGraph) -> u64 { d.max_entries }
+
+/// Returns currently cached input shape signatures ordered from most-recently used to least.
+pub fn DynamicGraph.cached_shapes(d: DynamicGraph) -> Vec<Vec<Vec<u64>>> {
+    let order = Vec.from_fn(d.entries.len()) { i => i }
+    for i in 0..order.len() {
+        let best = i
+        for j in i + 1..order.len() {
+            if d.entries[order[j]].last_used > d.entries[order[best]].last_used {
+                best = j
+            }
+        }
+        if best != i { order.swap(i, best) }
+    }
+    let out: Vec<Vec<Vec<u64>>> = Vec.with_capacity(order.len())
+    for idx in order {
+        out.push(d.entries[idx].shapes.clone())
+    }
+    out
+}
+
+/// Evicts all cached static graphs while preserving hit/miss counters.
+pub fn DynamicGraph.clear(mut d: DynamicGraph) {
+    d.entries.clear()
+}

@@ -1,0 +1,220 @@
+/// Unit tests for lifetime-based CPU buffer pooling (`MemoryPlan`, `MemoryStats`,
+/// `forward_pooled`) and activation checkpointing (`checkpoint_segment`, `backward_checkpointed`).
+namespace heme
+
+priv fn build_deep_mlp_block(
+    mut g: Graph,
+    h: Node,
+    w1: Node,
+    b1: Node,
+    w2: Node,
+    b2: Node,
+) -> Node fails { Error } {
+    let z1 = g.add(g.matmul(h, w1)?, b1)?
+    let a1 = g.relu(z1)?
+    let z2 = g.add(g.matmul(a1, w2)?, b2)?
+    let a2 = g.tanh(z2)?
+    g.add(h, a2)?
+}
+
+test "MemoryPlan colors disjoint intervals and forward_pooled cuts peak memory bit-identically" {
+    let rng = std.rand.seeded(42)
+    let g = Graph.new()
+    let x = g.input(Tensor.from_vec([8, 16], Vec.from_fn(128) { _ => rng.range_f32(-0.5, 0.5) })?)
+    let h = x
+    for _ in 0..8 {
+        let lin = Linear.new(mut g, 16, 16, mut rng)?
+        h = g.relu(lin.forward(mut g, h)?)?
+    }
+    let out = g.sum(h)?
+
+    let plan = g.plan_memory([out])?
+    let stats = g.memory_stats([out])?
+    assert stats.total_slots == g.steps().len()
+    assert stats.pool_buffers == plan.pool_buffers
+    assert stats.pool_buffers > 0 && stats.pool_buffers <= 4
+    assert stats.peak_bytes <= stats.pooled_bytes
+    assert stats.pooled_bytes < stats.unpooled_bytes
+    assert stats.saved_bytes == stats.unpooled_bytes - stats.pooled_bytes
+    assert stats.compression_ratio > 4.0
+
+    // Verify no two overlapping live intervals share the same physical pool buffer.
+    let steps = g.steps()
+    for i in 0..steps.len() {
+        let .Some(pi) = plan.pool_for(steps[i].node) else { continue }
+        let .Some(ri) = plan.live_range(steps[i].node) else { assert false; continue }
+        for j in i + 1..steps.len() {
+            let .Some(pj) = plan.pool_for(steps[j].node) else { continue }
+            if pi != pj { continue }
+            let .Some(rj) = plan.live_range(steps[j].node) else { assert false; continue }
+            assert ri.1 < rj.0 || rj.1 < ri.0
+        }
+    }
+
+    // Pooled execution must not allocate N per-step buffers on g.values and must match unfused forward bit-identically.
+    let pooled_outs = g.forward_pooled([out, h])?
+    assert pooled_outs.len() == 2
+    assert g.values[h.index()].is_none()
+    assert g.values[out.index()].is_none()
+
+    provide { blas.Ref, DenseGemm } {
+        evaluate_unfused(mut g, g.steps().len())?
+    }
+    assert pooled_outs[0].data().eq(g.read(out)?.data())
+    assert pooled_outs[1].data().eq(g.read(h)?.data())
+}
+
+test "forward_pooled matches forward across attention, layernorm, conv2d, and indexing ops" {
+    let rng = std.rand.seeded(101)
+    let g = Graph.new()
+    let x = g.input(Tensor.from_vec([1, 8, 16], Vec.from_fn(128) { _ => rng.range_f32(-0.5, 0.5) })?)
+    let attn = SelfAttention.new(mut g, 16, 2, mut rng)?
+    let ln = LayerNorm.new(mut g, 16, 0.00001)?
+    let h1 = attn.forward(mut g, x, .Causal)?
+    let h2 = ln.forward(mut g, h1)?
+    let (tk_val, tk_idx) = g.topk(h2, 2, 4, .Largest)?
+    let padded = g.pad_axis(tk_val, 2, 1, 1, .Reflect)?
+    let sliced = g.slice(padded, 2, 0, 3, 2)?
+    let mask = g.gt(sliced, g.scalar(0.0))?
+    let picked = g.select(mask, g.gelu(sliced)?, g.silu(sliced)?)?
+    let seed = g.scalar(7.0)
+    let ctr = g.state(Tensor.scalar(2.0))
+    let noise = g.rand_uniform([1, 8, 3], seed, ctr)?
+    let final_out = g.add(picked, noise)?
+
+    let plan = g.plan_memory([final_out, tk_idx])?
+    assert plan.pooled_bytes < plan.unpooled_bytes
+    assert plan.compression_ratio > 1.5
+
+    let pooled = g.forward_pooled([final_out, tk_idx, x])?
+    assert pooled.len() == 3
+    provide { blas.Ref, DenseGemm } {
+        evaluate_unfused(mut g, g.steps().len())?
+    }
+    assert pooled[0].data().eq(g.read(final_out)?.data())
+    assert pooled[1].data().eq(g.read(tk_idx)?.data())
+    assert pooled[2].data().eq(g.read(x)?.data())
+}
+
+test "checkpoint_segment and backward_checkpointed match backward exactly with lower peak memory" {
+    let n_blocks: u64 = 6
+    let batch: u64 = 32
+    let width: u64 = 16
+    let hidden: u64 = 32
+    let rng = std.rand.seeded(55)
+    let x_init = Tensor.from_vec([batch, width], Vec.from_fn(batch * width) { _ => rng.range_f32(-0.4, 0.4) })?
+    let w1s: Vec<Tensor> = []
+    let b1s: Vec<Tensor> = []
+    let w2s: Vec<Tensor> = []
+    let b2s: Vec<Tensor> = []
+    for _ in 0..n_blocks {
+        w1s.push(Tensor.from_vec([width, hidden], Vec.from_fn(width * hidden) { _ => rng.range_f32(-0.2, 0.2) })?)
+        b1s.push(Tensor.from_vec([hidden], Vec.from_fn(hidden) { _ => rng.range_f32(-0.1, 0.1) })?)
+        w2s.push(Tensor.from_vec([hidden, width], Vec.from_fn(hidden * width) { _ => rng.range_f32(-0.2, 0.2) })?)
+        b2s.push(Tensor.from_vec([width], Vec.from_fn(width) { _ => rng.range_f32(-0.1, 0.1) })?)
+    }
+
+    // 1. Plain (non-checkpointed) graph.
+    let g_plain = Graph.new()
+    let xp = g_plain.input(Tensor { dims: x_init.dims.clone(), values: x_init.values.clone() })
+    let hp = xp
+    let plain_params: Vec<Node> = []
+    for bi in 0..n_blocks {
+        let pw1 = g_plain.parameter(Tensor { dims: w1s[bi].dims.clone(), values: w1s[bi].values.clone() })
+        let pb1 = g_plain.parameter(Tensor { dims: b1s[bi].dims.clone(), values: b1s[bi].values.clone() })
+        let pw2 = g_plain.parameter(Tensor { dims: w2s[bi].dims.clone(), values: w2s[bi].values.clone() })
+        let pb2 = g_plain.parameter(Tensor { dims: b2s[bi].dims.clone(), values: b2s[bi].values.clone() })
+        plain_params.push(pw1)
+        plain_params.push(pb1)
+        plain_params.push(pw2)
+        plain_params.push(pb2)
+        hp = build_deep_mlp_block(mut g_plain, hp, pw1, pb1, pw2, pb2)?
+    }
+    let loss_p = g_plain.mean(g_plain.square(hp)?)?
+    let grads_p = g_plain.backward(loss_p)?
+    let plain_outs: Vec<Node> = [loss_p, grads_p.get(xp)?]
+    for p in plain_params { plain_outs.push(grads_p.get(p)?) }
+
+    // 2. Checkpointed graph with identical weights & inputs.
+    let g_ckpt = Graph.new()
+    let xc = g_ckpt.input(Tensor { dims: x_init.dims.clone(), values: x_init.values.clone() })
+    let hc = xc
+    let ckpt_params: Vec<Node> = []
+    for bi in 0..n_blocks {
+        let cw1 = g_ckpt.parameter(Tensor { dims: w1s[bi].dims.clone(), values: w1s[bi].values.clone() })
+        let cb1 = g_ckpt.parameter(Tensor { dims: b1s[bi].dims.clone(), values: b1s[bi].values.clone() })
+        let cw2 = g_ckpt.parameter(Tensor { dims: w2s[bi].dims.clone(), values: w2s[bi].values.clone() })
+        let cb2 = g_ckpt.parameter(Tensor { dims: b2s[bi].dims.clone(), values: b2s[bi].values.clone() })
+        ckpt_params.push(cw1)
+        ckpt_params.push(cb1)
+        ckpt_params.push(cw2)
+        ckpt_params.push(cb2)
+        hc = g_ckpt.checkpoint_segment([hc]) { mut g, ins =>
+            build_deep_mlp_block(mut g, ins[0], cw1, cb1, cw2, cb2)?
+        }?
+    }
+    assert g_ckpt.segments().len() == n_blocks
+    let loss_c = g_ckpt.mean(g_ckpt.square(hc)?)?
+    let grads_c = g_ckpt.backward_checkpointed(loss_c)?
+    let ckpt_outs: Vec<Node> = [loss_c, grads_c.get(xc)?]
+    for p in ckpt_params { ckpt_outs.push(grads_c.get(p)?) }
+
+    // Peak live bytes and pooled bytes MUST be strictly lower with activation checkpointing!
+    let stats_plain = g_plain.memory_stats(plain_outs)?
+    let stats_ckpt = g_ckpt.memory_stats(ckpt_outs)?
+    assert stats_ckpt.peak_bytes < stats_plain.peak_bytes
+    assert stats_ckpt.pooled_bytes < stats_plain.pooled_bytes
+
+    // Gradients and loss must be bit-identical between plain backward, checkpointed backward, and forward_pooled!
+    let pooled_ckpt = g_ckpt.forward_pooled(ckpt_outs)?
+    g_plain.forward()?
+    g_ckpt.forward()?
+    assert g_ckpt.read(loss_c)?.data().eq(g_plain.read(loss_p)?.data())
+    assert pooled_ckpt[0].data().eq(g_plain.read(loss_p)?.data())
+    for k in 1..plain_outs.len() {
+        let expected = g_plain.read(plain_outs[k])?.data()
+        let actual_fwd = g_ckpt.read(ckpt_outs[k])?.data()
+        let actual_pool = pooled_ckpt[k].data()
+        assert expected.len() == actual_fwd.len() && expected.len() == actual_pool.len()
+        for j in 0..expected.len() {
+            assert (actual_fwd[j] - expected[j]).abs() < 0.00001
+            assert (actual_pool[j] - expected[j]).abs() < 0.00001
+        }
+    }
+}
+
+test "checkpoint_segment handles identity body, shared outputs, and nested segments" {
+    let g = Graph.new()
+    let x = g.input(Tensor.new([2, 3], [1.0, -2.0, 3.0, 0.5, -1.5, 2.0])?)
+    let w = g.parameter(Tensor.new([3, 3], [0.2, -0.1, 0.3, 0.4, 0.1, -0.2, -0.3, 0.5, 0.2])?)
+
+    // Empty/identity segment records nothing and passes x through.
+    let same = g.checkpoint_segment([x]) { mut _g, ins => ins[0] }?
+    assert same == x && g.segments().is_empty()
+
+    // Nested segment with multi-consumer output (residual skip + direct use).
+    let seg_out = g.checkpoint_segment([x]) { mut g, ins =>
+        let inner = g.checkpoint_segment([ins[0]]) { mut g, inner_in =>
+            g.relu(g.matmul(inner_in[0], w)?)?
+        }?
+        g.add(inner, g.square(ins[0])?)?
+    }?
+    let loss = g.add(g.sum(seg_out)?, g.sum(g.mul(seg_out, seg_out)?)?)?
+    let grads_ckpt = g.backward_checkpointed(loss)?
+    let g_ref = Graph.new()
+    let xr = g_ref.input(Tensor.new([2, 3], [1.0, -2.0, 3.0, 0.5, -1.5, 2.0])?)
+    let wr = g_ref.parameter(Tensor.new([3, 3], [0.2, -0.1, 0.3, 0.4, 0.1, -0.2, -0.3, 0.5, 0.2])?)
+    let out_r = g_ref.add(g_ref.relu(g_ref.matmul(xr, wr)?)?, g_ref.square(xr)?)?
+    let loss_r = g_ref.add(g_ref.sum(out_r)?, g_ref.sum(g_ref.mul(out_r, out_r)?)?)?
+    let grads_r = g_ref.backward(loss_r)?
+
+    g.forward()?
+    g_ref.forward()?
+    assert (g.read(loss)?.item()? - g_ref.read(loss_r)?.item()?).abs() < 0.00001
+    let gwc = g.read(grads_ckpt.get(w)?)?.data()
+    let gwr = g_ref.read(grads_r.get(wr)?)?.data()
+    for i in 0..gwc.len() { assert (gwc[i] - gwr[i]).abs() < 0.00001 }
+    let gxc = g.read(grads_ckpt.get(x)?)?.data()
+    let gxr = g_ref.read(grads_r.get(xr)?)?.data()
+    for i in 0..gxc.len() { assert (gxc[i] - gxr[i]).abs() < 0.00001 }
+}

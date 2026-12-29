@@ -1,0 +1,633 @@
+/// Multi-threaded CPU execution (`Tensor.matmul_parallel`, `Graph.forward_parallel`,
+/// `Graph.train_step_parallel`), collective tensor reductions (`allreduce_sum`,
+/// `allreduce_mean`), and CPU data-parallel training (`DataParallelCpu`).
+///
+/// All parallel execution depends strictly on `needs { std.tasks.Tasks }`, keeping
+/// `heme` completely pure (`caps: []`, zero FFI, zero `unsafe`).
+namespace heme
+
+priv const PARALLEL_ELEMWISE_THRESHOLD: u64 = 4096
+priv const PARALLEL_MATMUL_MIN_ROWS: u64 = 12
+
+// --- Parallel GEMM kernels ---
+
+@inline(always)
+priv fn sgemm_block(a: [f32], b: [f32], mut c: [f32], m: u64, n: u64, k: u64) {
+    if n >= 8 {
+        dense_product(a, b, mut c, m, n, k)
+    } else if n >= 4 {
+        narrow_product(a, b, mut c, m, n, k)
+    } else {
+        for i in 0..m {
+            let a_row = i * k
+            let c_row = i * n
+            for j in 0..n {
+                let acc: f32 = 0.0
+                for p in 0..k { acc += a[a_row + p] * b[p * n + j] }
+                c[c_row + j] = acc
+            }
+        }
+    }
+}
+
+priv fn choose_row_chunk(rows: u64, width: u64) -> u64 {
+    let target_chunks = width * 2
+    let raw = (rows + target_chunks - 1) / target_chunks
+    // Align to 6 rows so every Tile6x16 microkernel executes the exact same FMA order.
+    let aligned = ((raw + 5) / 6) * 6
+    if aligned < 6 { 6 } else { aligned }
+}
+
+priv fn matmul_2d_parallel_into(
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    if m < PARALLEL_MATMUL_MIN_ROWS {
+        sgemm_block(a[0..m * k], b[0..k * n], mut out[0..m * n], m, n, k)
+        return
+    }
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    let rows_per_chunk = choose_row_chunk(m, w)
+    if rows_per_chunk >= m {
+        sgemm_block(a[0..m * k], b[0..k * n], mut out[0..m * n], m, n, k)
+        return
+    }
+    let chunk_elems = rows_per_chunk * n
+    std.tasks.par_for_chunks_mut(mut out[0..m * n], chunk_elems) { chunk_idx, mut c_chunk =>
+        let r0 = chunk_idx * rows_per_chunk
+        let rm = c_chunk.len() / n
+        sgemm_block(a[r0 * k..(r0 + rm) * k], b[0..k * n], mut c_chunk, rm, n, k)
+    }
+}
+
+priv fn matmul_parallel_into(
+    a: [f32],
+    b: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    batch: [u64],
+    left: [u64],
+    right: [u64],
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    let mn = m * n
+    let batches = out.len() / mn
+    if batches == 1 {
+        matmul_2d_parallel_into(a, b, mut out, m, n, k)
+        return
+    }
+    if is_shared_right_batch(batch, left, right) {
+        matmul_2d_parallel_into(a, b, mut out, batches * m, n, k)
+        return
+    }
+    let mk = m * k
+    let kn = k * n
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    if is_contiguous_batch(batch, left, right) {
+        let b_per_chunk = if batches <= w * 2 { 1 } else { (batches + w * 2 - 1) / (w * 2) }
+        std.tasks.par_for_chunks_mut(mut out, b_per_chunk * mn) { chunk_idx, mut c_chunk =>
+            let b0 = chunk_idx * b_per_chunk
+            let count = c_chunk.len() / mn
+            for local in 0..count {
+                let bi = b0 + local
+                let z = local * mn
+                sgemm_block(
+                    a[bi * mk..(bi + 1) * mk],
+                    b[bi * kn..(bi + 1) * kn],
+                    mut c_chunk[z..z + mn],
+                    m, n, k,
+                )
+            }
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, mn) { bi, mut c_chunk =>
+        let x = source_index(bi, batch, left) * mk
+        let y = source_index(bi, batch, right) * kn
+        sgemm_block(a[x..x + mk], b[y..y + kn], mut c_chunk, m, n, k)
+    }
+}
+
+/// Multiplies `[..., m, k]` by `[..., k, n]` in parallel across batch items or M-row blocks,
+/// invoking the SIMD GEMM microkernels on each chunk for bit-accurate parity with `Tensor.matmul`.
+pub fn Tensor.matmul_parallel(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let p = product_shape(a.shape(), b.shape())?
+    let batch = p.output.view_of()[0..p.batch_rank]
+    let out = Vec.filled(elements(p.output)?, 0.0f32)
+    matmul_parallel_into(
+        a.data(),
+        b.data(),
+        p.rows,
+        p.cols,
+        p.inner,
+        batch,
+        p.left,
+        p.right,
+        mut out.view_of_mut(),
+    )
+    Tensor { dims: move p.output, values: out }
+}
+
+// --- Parallel elementwise and levelized Graph execution ---
+
+priv fn parallel_chunk_len(n: u64, width: u64) -> u64 {
+    let target = width * 2
+    let raw = (n + target - 1) / target
+    // Align to 8 floats (1 AVX2 vector) for aligned SIMD inner loops.
+    let aligned = ((raw + 7) / 8) * 8
+    if aligned < 64 { 64 } else { aligned }
+}
+
+priv fn execute_step_parallel_op(
+    s: Step,
+    inputs: [Option<Tensor>],
+    mut out: Tensor,
+) needs { std.tasks.Tasks } fails { Error } {
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    match s.op {
+        .Leaf(_) => {}
+        .Unary(x, op) => {
+            let src = value_at(inputs, x)?.data()
+            let n = out.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut out.values.view_of_mut(), clen) { idx, mut dst =>
+                    let lo = idx * clen
+                    unary_into(src[lo..lo + dst.len()], op, mut dst)
+                }
+            } else {
+                unary_into(src, op, mut out.values.view_of_mut())
+            }
+        }
+        .Binary(x, y, op) => {
+            let ad = value_at(inputs, x)?.data()
+            let bd = value_at(inputs, y)?.data()
+            let n = out.values.len()
+            if s.left_strides.is_empty() && n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut out.values.view_of_mut(), clen) { idx, mut dst =>
+                    let lo = idx * clen
+                    let hi = lo + dst.len()
+                    binary_flat(ad[lo..hi], bd[lo..hi], op, mut dst)
+                }
+            } else {
+                binary_into(ad, bd, op, s.shape, s.left_strides, s.right_strides, mut out.values.view_of_mut())
+            }
+        }
+        .Matmul(x, y) => {
+            let rank = s.shape.len()
+            let batch = s.shape.view_of()[0..rank - 2]
+            let lhs = value_at(inputs, x)?
+            let rhs = value_at(inputs, y)?
+            let k = lhs.shape()[lhs.rank() - 1]
+            matmul_parallel_into(
+                lhs.data(),
+                rhs.data(),
+                s.shape[rank - 2],
+                s.shape[rank - 1],
+                k,
+                batch,
+                s.left_strides,
+                s.right_strides,
+                mut out.values.view_of_mut(),
+            )
+        }
+        .Select(cond, a, b) => {
+            let cd = value_at(inputs, cond)?.data()
+            let ad = value_at(inputs, a)?.data()
+            let bd = value_at(inputs, b)?.data()
+            let n = out.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut out.values.view_of_mut(), clen) { idx, mut dst =>
+                    let lo = idx * clen
+                    let hi = lo + dst.len()
+                    select_flat(cd[lo..hi], ad[lo..hi], bd[lo..hi], mut dst)
+                }
+            } else {
+                select_flat(cd, ad, bd, mut out.values.view_of_mut())
+            }
+        }
+        .Reshape(_)
+        | .Broadcast(_)
+        | .Permute(_)
+        | .Reduce(_, _, _)
+        | .LogSoftmax(_, _)
+        | .Unfold(_, _)
+        | .Fold(_, _)
+        | .Gather(_, _, _)
+        | .ScatterAdd(_, _, _, _)
+        | .IndexSelect(_, _, _)
+        | .IndexAdd(_, _, _, _)
+        | .Slice { .. }
+        | .Concat(_, _, _)
+        | .Pad(_, _, _, _, _)
+        | .TopKIndices(_, _, _, _)
+        | .RandUniform(_, _) => {
+            provide { blas.Ref, DenseGemm } {
+                execute(s, inputs, mut out)?
+            }
+        }
+    }
+}
+
+priv fn step_level(op: Op, levels: [u64]) -> u64 {
+    match op {
+        .Leaf(_) => 0
+        .Unary(x, _)
+        | .Reshape(x)
+        | .Broadcast(x)
+        | .Permute(x)
+        | .Reduce(x, _, _)
+        | .LogSoftmax(x, _)
+        | .Unfold(x, _)
+        | .Fold(x, _)
+        | .Slice { x, .. }
+        | .Pad(x, _, _, _, _)
+        | .TopKIndices(x, _, _, _) => levels[x.slot] + 1
+        .Binary(x, y, _)
+        | .Matmul(x, y)
+        | .Gather(x, y, _)
+        | .IndexSelect(x, y, _)
+        | .Concat(x, y, _)
+        | .RandUniform(x, y) => std.num.max(levels[x.slot], levels[y.slot]) + 1
+        .Select(x, y, z)
+        | .ScatterAdd(x, y, z, _)
+        | .IndexAdd(x, y, z, _) => {
+            std.num.max(levels[x.slot], std.num.max(levels[y.slot], levels[z.slot])) + 1
+        }
+    }
+}
+
+priv fn build_dag_levels(steps: [Step]) -> Vec<Vec<u64>> {
+    let n = steps.len()
+    let depth = Vec.filled(n, 0u64)
+    let max_depth: u64 = 0
+    for i in 0..n {
+        let d = step_level(steps[i].op, depth)
+        depth[i] = d
+        if d > max_depth { max_depth = d }
+    }
+    let groups: Vec<Vec<u64>> = Vec.with_capacity(max_depth)
+    for _ in 0..max_depth { groups.push([]) }
+    for i in 0..n {
+        if depth[i] > 0 { groups[depth[i] - 1].push(i) }
+    }
+    groups
+}
+
+priv struct ParallelWorkItem {
+    priv slot: u64
+    priv buf: Tensor
+    priv err: Option<Error>
+}
+
+/// Evaluates `g` using levelized parallel DAG scheduling across independent graph operations
+/// together with parallel matmul and elementwise chunk execution.
+pub fn Graph.forward_parallel(mut g: Graph) needs { std.tasks.Tasks } fails { Error } {
+    let count = g.steps.len()
+    g.ready = 0
+    let levels = build_dag_levels(g.steps)
+    for level in levels {
+        if level.is_empty() { continue }
+        if level.len() == 1 {
+            let slot = level[0]
+            let dst = take_buf(mut g, slot)?
+            let outcome = try execute_step_parallel_op(g.steps[slot], g.values, mut dst)
+            g.values[slot] = .Some(move dst)
+            outcome?
+            continue
+        }
+        // Multiple independent ops at this DAG level: extract destination buffers,
+        // run all ops concurrently with read-only access to prior levels, then restore.
+        let items: Vec<ParallelWorkItem> = Vec.with_capacity(level.len())
+        for slot in level {
+            let dst = take_buf(mut g, slot)?
+            items.push(ParallelWorkItem { slot, buf: move dst, err: .None })
+        }
+        let steps_view = g.steps.view_of()
+        let vals_view = g.values.view_of()
+        std.tasks.par_for_chunks_mut(mut items.view_of_mut(), 1) { _, mut chunk =>
+            let s = steps_view[chunk[0].slot]
+            let outcome = try execute_step_parallel_op(s, vals_view, mut chunk[0].buf)
+            if outcome is .Err(e) { chunk[0].err = .Some(e) }
+        }
+        let first_err: Option<Error> = .None
+        for item in move items {
+            g.values[item.slot] = .Some(move item.buf)
+            if first_err.is_none() && item.err is .Some(e) { first_err = .Some(e) }
+        }
+        if first_err is .Some(e) { fail e }
+    }
+    g.ready = count
+}
+
+/// Executes one training step in parallel across independent ops and matrix/elementwise chunks,
+/// preserving `Graph.train_step`'s atomic non-finite rollback guarantee.
+pub fn Graph.train_step_parallel(mut g: Graph) -> f32 needs { std.tasks.Tasks } fails { Error } {
+    let loss = g.objective()?
+    g.forward_parallel()?
+    let value = value_at(g.values, loss)?.item()?
+    if !value.is_finite() {
+        g.ready = 0
+        fail .NonFinite
+    }
+    for update in g.updates {
+        if !all_finite_simd(value_at(g.values, update.source)?.data()) {
+            g.ready = 0
+            fail .NonFinite
+        }
+    }
+    for update in g.updates { g.values.swap(update.target.slot, update.source.slot) }
+    g.ready = 0
+    value
+}
+
+// --- Collective reductions ---
+
+/// Elementwise sum across one or more equal-shaped tensor shards, accumulated in `f64`.
+pub fn allreduce_sum(shards: [Tensor]) -> Tensor fails { Error } {
+    if shards.is_empty() { fail .IncompatibleShapes }
+    let shape = shards[0].shape()
+    let n = shards[0].numel()
+    for i in 1..shards.len() {
+        if !shards[i].shape().eq(shape) { fail .IncompatibleShapes }
+    }
+    if shards.len() == 1 {
+        return Tensor { dims: shape.to_vec(), values: shards[0].data().to_vec() }
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for j in 0..n {
+        let acc: f64 = 0.0
+        for s in 0..shards.len() { acc += shards[s].values[j].to_f64() }
+        out.push(acc.to_f32())
+    }
+    Tensor { dims: shape.to_vec(), values: out }
+}
+
+/// Elementwise arithmetic mean across one or more equal-shaped tensor shards, accumulated in `f64`.
+pub fn allreduce_mean(shards: [Tensor]) -> Tensor fails { Error } {
+    if shards.is_empty() { fail .IncompatibleShapes }
+    let shape = shards[0].shape()
+    let n = shards[0].numel()
+    for i in 1..shards.len() {
+        if !shards[i].shape().eq(shape) { fail .IncompatibleShapes }
+    }
+    if shards.len() == 1 {
+        return Tensor { dims: shape.to_vec(), values: shards[0].data().to_vec() }
+    }
+    let inv = 1.0 / shards.len().to_f64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for j in 0..n {
+        let acc: f64 = 0.0
+        for s in 0..shards.len() { acc += shards[s].values[j].to_f64() }
+        out.push((acc * inv).to_f32())
+    }
+    Tensor { dims: shape.to_vec(), values: out }
+}
+
+// --- Data-parallel CPU trainer ---
+
+/// Handles returned by a `DataParallelCpu` replica builder naming the shard input,
+/// shard target, and scalar loss nodes on one replica graph.
+@derive(Copy, Eq, Show)
+pub struct ReplicaSpec {
+    pub input: Node
+    pub target: Node
+    pub loss: Node
+}
+
+priv struct CpuReplica {
+    priv graph: Graph
+    priv spec: ReplicaSpec
+    priv param_nodes: Vec<Node>
+    priv grad_nodes: Vec<Node>
+    priv last_loss: f32
+    priv last_grads: Vec<Tensor>
+    priv last_err: Option<Error>
+}
+
+/// Multi-replica synchronous data-parallel CPU trainer.
+/// Splits each mini-batch across `N` replicas, runs forward+backward in parallel via
+/// `std.tasks.Tasks`, averages gradients with `allreduce_mean`, applies the configured
+/// `Optimizer` via an internal parameter-update graph (supporting every `Optimizer`
+/// variant automatically), and synchronizes updated weights across all replicas.
+pub struct DataParallelCpu {
+    priv replicas: Vec<CpuReplica>
+    priv opt_graph: Graph
+    priv opt_params: Vec<Node>
+    priv opt_grads: Vec<Node>
+}
+
+priv fn build_replica(
+    builder: (mut Graph) -> ReplicaSpec fails E,
+) -> CpuReplica fails { Error, E } {
+    let g = Graph.new()
+    let spec = builder(mut g)?
+    let _ = g.step(spec.input)?
+    let _ = g.step(spec.target)?
+    let grads = g.backward(spec.loss)?
+    let param_nodes: Vec<Node> = []
+    let grad_nodes: Vec<Node> = []
+    for p in g.parameters() {
+        if g.is_frozen(p) { continue }
+        if (try grads.get(p)) is .Ok(gn) {
+            param_nodes.push(p)
+            grad_nodes.push(gn)
+        }
+    }
+    if param_nodes.is_empty() { fail .NoParameters }
+    CpuReplica {
+        graph: move g,
+        spec,
+        param_nodes,
+        grad_nodes,
+        last_loss: 0.0,
+        last_grads: [],
+        last_err: .None,
+    }
+}
+
+/// Constructs `num_replicas` synchronized model replicas using `builder` and `optimizer`.
+/// Replicas `1..num_replicas` are initialized with identical parameter values from replica `0`.
+pub fn DataParallelCpu.new(
+    num_replicas: u64,
+    optimizer: Optimizer,
+    builder: (mut Graph) -> ReplicaSpec fails E,
+) -> DataParallelCpu fails { Error, E } {
+    if num_replicas == 0 { fail .InvalidHyperparameter }
+
+    let replicas: Vec<CpuReplica> = Vec.with_capacity(num_replicas)
+    for _ in 0..num_replicas {
+        replicas.push(build_replica(builder)?)
+    }
+
+    // Verify all replicas share identical parameter layouts and sync initial weights from replica 0.
+    let ref_count = replicas[0].param_nodes.len()
+    let ref_params: Vec<Tensor> = Vec.with_capacity(ref_count)
+    for p in replicas[0].param_nodes {
+        let t = replicas[0].graph.read(p)?
+        ref_params.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+    }
+    for r in 1..num_replicas {
+        if replicas[r].param_nodes.len() != ref_count { fail .IncompatibleShapes }
+        for pi in 0..ref_count {
+            let pnode = replicas[r].param_nodes[pi]
+            let src = ref_params[pi]
+            replicas[r].graph.assign(
+                pnode,
+                Tensor { dims: src.dims.clone(), values: src.values.clone() },
+            )?
+        }
+    }
+
+    // Build a lightweight surrogate-loss optimizer graph (`sum_i <w_i, g_i>`) so `dL/dw_i == g_i`
+    // and every `Optimizer` variant uses `Graph.minimize` / `Graph.train_step` natively.
+    let opt_graph = Graph.new()
+    let opt_params: Vec<Node> = Vec.with_capacity(ref_count)
+    let opt_grads: Vec<Node> = Vec.with_capacity(ref_count)
+    let surrogate: Option<Node> = .None
+    for src in ref_params {
+        let w = opt_graph.parameter(Tensor { dims: src.dims.clone(), values: src.values.clone() })
+        let g_in = opt_graph.data(Tensor.zeros(src.shape())?)
+        let term = opt_graph.sum(opt_graph.mul(w, g_in)?)?
+        surrogate = if surrogate is .Some(acc) {
+            .Some(opt_graph.add(acc, term)?)
+        } else {
+            .Some(term)
+        }
+        opt_params.push(w)
+        opt_grads.push(g_in)
+    }
+    let .Some(loss_node) = surrogate else { fail .NoParameters }
+    opt_graph.minimize(loss_node, optimizer)?
+
+    DataParallelCpu {
+        replicas,
+        opt_graph,
+        opt_params,
+        opt_grads,
+    }
+}
+
+pub fn DataParallelCpu.num_replicas(dp: DataParallelCpu) -> u64 { dp.replicas.len() }
+
+/// Returns the current synchronized parameter tensors (from replica 0).
+pub fn DataParallelCpu.parameters(dp: DataParallelCpu) -> Vec<Tensor> fails { Error } {
+    let out: Vec<Tensor> = Vec.with_capacity(dp.opt_params.len())
+    for p in dp.opt_params {
+        let t = dp.opt_graph.read(p)?
+        out.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+    }
+    out
+}
+
+priv fn run_one_replica(mut rep: CpuReplica, x: Tensor, y: Tensor) fails { Error } {
+    rep.graph.assign(rep.spec.input, Tensor { dims: x.dims.clone(), values: x.values.clone() })?
+    rep.graph.assign(rep.spec.target, Tensor { dims: y.dims.clone(), values: y.values.clone() })?
+    rep.graph.forward()?
+    let loss_val = rep.graph.read(rep.spec.loss)?.item()?
+    if !loss_val.is_finite() { fail .NonFinite }
+    rep.last_loss = loss_val
+    rep.last_grads.clear()
+    for gn in rep.grad_nodes {
+        let gt = rep.graph.read(gn)?
+        if !all_finite_simd(gt.data()) { fail .NonFinite }
+        rep.last_grads.push(Tensor { dims: gt.dims.clone(), values: gt.values.clone() })
+    }
+}
+
+priv fn apply_data_parallel_update(
+    mut dp: DataParallelCpu,
+    avg_grads: [Tensor],
+) fails { Error } {
+    let n_params = avg_grads.len()
+    for pi in 0..n_params {
+        let g = avg_grads[pi]
+        dp.opt_graph.assign(
+            dp.opt_grads[pi],
+            Tensor { dims: g.dims.clone(), values: g.values.clone() },
+        )?
+    }
+    let _ = dp.opt_graph.train_step()?
+    // Broadcast updated parameters from opt_graph to every replica.
+    for pi in 0..n_params {
+        let updated = dp.opt_graph.read(dp.opt_params[pi])?
+        for r in 0..dp.replicas.len() {
+            let pnode = dp.replicas[r].param_nodes[pi]
+            dp.replicas[r].graph.assign(
+                pnode,
+                Tensor { dims: updated.dims.clone(), values: updated.values.clone() },
+            )?
+        }
+    }
+}
+
+/// Runs one synchronous data-parallel step on already-split `input_shards` and `target_shards`,
+/// executing all replicas concurrently via `std.tasks.Tasks`, AllReducing gradients with
+/// `allreduce_mean`, and synchronizing the updated parameters across every replica.
+pub fn DataParallelCpu.step_shards(
+    mut dp: DataParallelCpu,
+    input_shards: [Tensor],
+    target_shards: [Tensor],
+) -> f32 needs { std.tasks.Tasks } fails { Error } {
+    let n_rep = dp.replicas.len()
+    if input_shards.len() != n_rep || target_shards.len() != n_rep {
+        fail .IncompatibleShapes
+    }
+
+    std.tasks.par_for_chunks_mut(mut dp.replicas.view_of_mut(), 1) { r, mut chunk =>
+        chunk[0].last_err = .None
+        let outcome = try run_one_replica(mut chunk[0], input_shards[r], target_shards[r])
+        if outcome is .Err(e) { chunk[0].last_err = .Some(e) }
+    }
+
+    for r in 0..n_rep {
+        if dp.replicas[r].last_err is .Some(e) { fail e }
+    }
+
+    let n_params = dp.replicas[0].param_nodes.len()
+    let avg_grads: Vec<Tensor> = Vec.with_capacity(n_params)
+    for pi in 0..n_params {
+        let shards: Vec<Tensor> = Vec.with_capacity(n_rep)
+        for r in 0..n_rep {
+            let g = dp.replicas[r].last_grads[pi]
+            shards.push(Tensor { dims: g.dims.clone(), values: g.values.clone() })
+        }
+        avg_grads.push(allreduce_mean(shards)?)
+    }
+
+    let total_loss: f64 = 0.0
+    for r in 0..n_rep { total_loss += dp.replicas[r].last_loss.to_f64() }
+    let mean_loss = (total_loss / n_rep.to_f64()).to_f32()
+    if !mean_loss.is_finite() { fail .NonFinite }
+
+    apply_data_parallel_update(mut dp, avg_grads)?
+    mean_loss
+}
+
+/// Splits `batch_input` and `batch_target` evenly along axis `0` across all replicas and
+/// executes one synchronous data-parallel training step.
+pub fn DataParallelCpu.train_step(
+    mut dp: DataParallelCpu,
+    batch_input: Tensor,
+    batch_target: Tensor,
+) -> f32 needs { std.tasks.Tasks } fails { Error } {
+    let n_rep = dp.replicas.len()
+    if batch_input.rank() == 0 || batch_target.rank() == 0 {
+        fail .RankMismatch { expected: 1, actual: 0 }
+    }
+    let bx = batch_input.shape()[0]
+    let by = batch_target.shape()[0]
+    if bx != by || bx < n_rep || bx % n_rep != 0 { fail .IncompatibleShapes }
+    let input_shards = batch_input.chunk(0, n_rep)?
+    let target_shards = batch_target.chunk(0, n_rep)?
+    dp.step_shards(input_shards, target_shards)?
+}

@@ -1,0 +1,246 @@
+/// Unit tests for multi-threaded CPU execution (`Tensor.matmul_parallel`,
+/// `Graph.forward_parallel`, `Graph.train_step_parallel`), collectives (`allreduce_sum`,
+/// `allreduce_mean`), and `DataParallelCpu`.
+///
+/// Uses `std.tasks.PoolTasks` under `test_caps: [.Scheduler]` (while `heme` library code
+/// keeps `caps: []`) so tests exercise real multi-threaded CPU execution across `--release`,
+/// `--tsan`, and `BLOOD_TEST_VM=1`.
+namespace heme
+
+priv fn assert_close_slice(actual: [f32], expected: [f32], tol: f32) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        let a = actual[i]
+        let e = expected[i]
+        if a == e { continue }
+        assert (a - e).abs() <= tol + tol * e.abs()
+    }
+}
+
+priv fn check_matmul_pair(a: Tensor, b: Tensor) needs { std.tasks.Tasks } fails { Error } {
+    let ref_c = a.matmul(b)?
+    let par_c = a.matmul_parallel(b)?
+    assert par_c.shape().eq(ref_c.shape())
+    assert_close_slice(par_c.data(), ref_c.data(), 0.00001)
+    if ref_c.rank() >= 2 && ref_c.shape()[ref_c.rank() - 1] >= 4 {
+        // SIMD GEMM tiles align on 6-row boundaries for bit-exact parity.
+        assert par_c.data().eq(ref_c.data())
+    }
+}
+
+test "Tensor.matmul_parallel matches Tensor.matmul across 1D, 2D, and batched shapes" {
+    let rng = std.rand.seeded(2025)
+    let a2d = Tensor.from_vec([30, 17], Vec.from_fn(30 * 17) { _ => rng.range_f32(-1.0, 1.0) })?
+    let b2d = Tensor.from_vec([17, 25], Vec.from_fn(17 * 25) { _ => rng.range_f32(-1.0, 1.0) })?
+    let a_nar = Tensor.from_vec([25, 11], Vec.from_fn(25 * 11) { _ => rng.range_f32(-1.0, 1.0) })?
+    let b_nar = Tensor.from_vec([11, 5], Vec.from_fn(11 * 5) { _ => rng.range_f32(-1.0, 1.0) })?
+    let a_tiny = Tensor.from_vec([19, 7], Vec.from_fn(19 * 7) { _ => rng.range_f32(-1.0, 1.0) })?
+    let b_tiny = Tensor.from_vec([7, 3], Vec.from_fn(7 * 3) { _ => rng.range_f32(-1.0, 1.0) })?
+    let v1 = Tensor.from_vec([16], Vec.from_fn(16) { _ => rng.range_f32(-1.0, 1.0) })?
+    let v2 = Tensor.from_vec([16], Vec.from_fn(16) { _ => rng.range_f32(-1.0, 1.0) })?
+    let mv = Tensor.from_vec([18, 16], Vec.from_fn(18 * 16) { _ => rng.range_f32(-1.0, 1.0) })?
+    let a_cb = Tensor.from_vec([6, 12, 9], Vec.from_fn(6 * 12 * 9) { _ => rng.range_f32(-0.5, 0.5) })?
+    let b_cb = Tensor.from_vec([6, 9, 11], Vec.from_fn(6 * 9 * 11) { _ => rng.range_f32(-0.5, 0.5) })?
+    let a_sr = Tensor.from_vec([5, 8, 13], Vec.from_fn(5 * 8 * 13) { _ => rng.range_f32(-0.5, 0.5) })?
+    let b_sr = Tensor.from_vec([13, 19], Vec.from_fn(13 * 19) { _ => rng.range_f32(-0.5, 0.5) })?
+    let a_gb = Tensor.from_vec([3, 1, 7, 5], Vec.from_fn(3 * 7 * 5) { _ => rng.range_f32(-0.5, 0.5) })?
+    let b_gb = Tensor.from_vec([1, 4, 5, 9], Vec.from_fn(4 * 5 * 9) { _ => rng.range_f32(-0.5, 0.5) })?
+
+    provide { std.tasks.PoolTasks } {
+        check_matmul_pair(a2d, b2d)?
+        check_matmul_pair(a_nar, b_nar)?
+        check_matmul_pair(a_tiny, b_tiny)?
+        check_matmul_pair(v1, v2)?
+        check_matmul_pair(mv, v1)?
+        check_matmul_pair(a_cb, b_cb)?
+        check_matmul_pair(a_sr, b_sr)?
+        check_matmul_pair(a_gb, b_gb)?
+    }
+}
+
+test "Graph.forward_parallel matches Graph.forward on wide DAGs and large elementwise ops" {
+    let rng = std.rand.seeded(314)
+    let g = Graph.new()
+    // Wide multi-branch DAG with independent matmuls, attention, and >=4096-element ops.
+    let x = g.input(Tensor.from_vec([64, 64], Vec.from_fn(4096) { _ => rng.range_f32(-0.5, 0.5) })?)
+    let w1 = g.parameter(Tensor.from_vec([64, 64], Vec.from_fn(4096) { _ => rng.range_f32(-0.1, 0.1) })?)
+    let w2 = g.parameter(Tensor.from_vec([64, 64], Vec.from_fn(4096) { _ => rng.range_f32(-0.1, 0.1) })?)
+    let w3 = g.parameter(Tensor.from_vec([64, 64], Vec.from_fn(4096) { _ => rng.range_f32(-0.1, 0.1) })?)
+
+    // Three independent branches at the exact same DAG levels.
+    let b1 = g.gelu(g.matmul(x, w1)?)?
+    let b2 = g.silu(g.matmul(x, w2)?)?
+    let b3 = g.tanh(g.matmul(x, w3)?)?
+    let mask = g.gt(b3, g.scalar(0.0))?
+    let chosen = g.select(mask, b1, b2)?
+    let combined = g.add(chosen, b3)?
+    let out = g.sum(combined)?
+
+    // Reference sequential evaluation.
+    g.forward()?
+    let expected: Vec<Vec<f32>> = [g.read(s.node)?.data().to_vec() for s in g.steps()]
+
+    // Deterministic parallel evaluation across levelized branches & chunked elementwise ops.
+    provide { std.tasks.PoolTasks } {
+        g.forward_parallel()?
+    }
+    for i in 0..g.steps().len() {
+        assert_close_slice(g.read(g.steps()[i].node)?.data(), expected[i], 0.00005)
+    }
+    assert (g.read(out)?.item()? - expected[out.index()][0]).abs() < 0.001
+
+    // Runtime error propagation across parallel level preserves buffers and reports error.
+    let g_err = Graph.new()
+    let src = g_err.input(Tensor.ones([2, 3])?)
+    let bad_idx = g_err.index_input(IndexTensor.new([2, 2], [0, 9, 1, 2])?)?
+    let _ = g_err.relu(src)?
+    let _ = g_err.gather(src, bad_idx, 1)?
+    provide { std.tasks.PoolTasks } {
+        assert (try g_err.forward_parallel()) is .Err(.OutOfBounds)
+    }
+}
+
+test "Graph.train_step_parallel matches Graph.train_step and rolls back non-finite updates" {
+    let rng = std.rand.seeded(88)
+    let x_t = Tensor.from_vec([16, 8], Vec.from_fn(128) { _ => rng.range_f32(-0.5, 0.5) })?
+    let y_t = Tensor.from_vec([16, 4], Vec.from_fn(64) { _ => rng.range_f32(-0.5, 0.5) })?
+    let w1_init = Tensor.from_vec([8, 12], Vec.from_fn(96) { _ => rng.range_f32(-0.2, 0.2) })?
+    let b1_init = Tensor.zeros([12])?
+    let w2_init = Tensor.from_vec([12, 4], Vec.from_fn(48) { _ => rng.range_f32(-0.2, 0.2) })?
+    let b2_init = Tensor.zeros([4])?
+
+    let g_seq = Graph.new()
+    let xs = g_seq.data(Tensor { dims: x_t.dims.clone(), values: x_t.values.clone() })
+    let ys = g_seq.data(Tensor { dims: y_t.dims.clone(), values: y_t.values.clone() })
+    let sw1 = g_seq.parameter(Tensor { dims: w1_init.dims.clone(), values: w1_init.values.clone() })
+    let sb1 = g_seq.parameter(Tensor { dims: b1_init.dims.clone(), values: b1_init.values.clone() })
+    let sw2 = g_seq.parameter(Tensor { dims: w2_init.dims.clone(), values: w2_init.values.clone() })
+    let sb2 = g_seq.parameter(Tensor { dims: b2_init.dims.clone(), values: b2_init.values.clone() })
+    let hs = g_seq.relu(g_seq.add(g_seq.matmul(xs, sw1)?, sb1)?)?
+    let ps = g_seq.add(g_seq.matmul(hs, sw2)?, sb2)?
+    let ls = g_seq.mse(ps, ys)?
+    g_seq.minimize(ls, .Adam { lr: 0.01, weight_decay: 0.01 })?
+
+    let g_par = Graph.new()
+    let xp = g_par.data(Tensor { dims: x_t.dims.clone(), values: x_t.values.clone() })
+    let yp = g_par.data(Tensor { dims: y_t.dims.clone(), values: y_t.values.clone() })
+    let pw1 = g_par.parameter(Tensor { dims: w1_init.dims.clone(), values: w1_init.values.clone() })
+    let pb1 = g_par.parameter(Tensor { dims: b1_init.dims.clone(), values: b1_init.values.clone() })
+    let pw2 = g_par.parameter(Tensor { dims: w2_init.dims.clone(), values: w2_init.values.clone() })
+    let pb2 = g_par.parameter(Tensor { dims: b2_init.dims.clone(), values: b2_init.values.clone() })
+    let hp = g_par.relu(g_par.add(g_par.matmul(xp, pw1)?, pb1)?)?
+    let pp = g_par.add(g_par.matmul(hp, pw2)?, pb2)?
+    let lp = g_par.mse(pp, yp)?
+    g_par.minimize(lp, .Adam { lr: 0.01, weight_decay: 0.01 })?
+
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..3 {
+            let l_seq = g_seq.train_step()?
+            let l_par = g_par.train_step_parallel()?
+            assert (l_par - l_seq).abs() < 0.0001
+        }
+        assert_close_slice(g_par.read(pw1)?.data(), g_seq.read(sw1)?.data(), 0.0001)
+        assert_close_slice(g_par.read(pw2)?.data(), g_seq.read(sw2)?.data(), 0.0001)
+
+        // Atomic rollback on non-finite batch.
+        let saved = g_par.read(pw1)?.data().to_vec()
+        g_par.assign(xp, Tensor.full([16, 8], std.f32.INFINITY)?)?
+        assert (try g_par.train_step_parallel()) is .Err(.NonFinite)
+        assert g_par.read(pw1)?.data().eq(saved)
+    }
+}
+
+test "allreduce_sum and allreduce_mean aggregate shards accurately" {
+    let shards: Vec<Tensor> = [
+        Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?,
+        Tensor.new([2, 2], [5.0, 6.0, 7.0, 8.0])?,
+        Tensor.new([2, 2], [9.0, 10.0, 11.0, 12.0])?,
+    ]
+    let summed = allreduce_sum(shards)?
+    assert summed.shape().eq([2, 2])
+    assert summed.data().eq([15.0, 18.0, 21.0, 24.0])
+    let averaged = allreduce_mean(shards)?
+    assert averaged.data().eq([5.0, 6.0, 7.0, 8.0])
+
+    let single = allreduce_mean(shards[0..1])?
+    assert single.data().eq([1.0, 2.0, 3.0, 4.0])
+
+    assert (try allreduce_sum([])) is .Err(.IncompatibleShapes)
+    assert (try allreduce_mean([Tensor.ones([2, 2])?, Tensor.ones([4])?])) is .Err(.IncompatibleShapes)
+}
+
+test "DataParallelCpu matches single-graph full-batch training for SGD and AdamW" {
+    let rng = std.rand.seeded(777)
+    let full_x = Tensor.from_vec([8, 4], Vec.from_fn(32) { _ => rng.range_f32(-0.6, 0.6) })?
+    let full_y = Tensor.from_vec([8, 2], Vec.from_fn(16) { _ => rng.range_f32(-0.6, 0.6) })?
+    let w1_init = Tensor.from_vec([4, 6], Vec.from_fn(24) { _ => rng.range_f32(-0.3, 0.3) })?
+    let b1_init = Tensor.from_vec([6], Vec.from_fn(6) { _ => rng.range_f32(-0.1, 0.1) })?
+    let w2_init = Tensor.from_vec([6, 2], Vec.from_fn(12) { _ => rng.range_f32(-0.3, 0.3) })?
+    let b2_init = Tensor.from_vec([2], Vec.from_fn(2) { _ => rng.range_f32(-0.1, 0.1) })?
+
+    let opts: [Optimizer; 2] = [
+        .Sgd { lr: 0.05, momentum: 0.9, weight_decay: 0.01 },
+        .Adam { lr: 0.02, weight_decay: 0.01 },
+    ]
+    for opt in opts {
+        // Reference single-graph full batch (size 8).
+        let g_ref = Graph.new()
+        let xr = g_ref.data(Tensor { dims: full_x.dims.clone(), values: full_x.values.clone() })
+        let yr = g_ref.data(Tensor { dims: full_y.dims.clone(), values: full_y.values.clone() })
+        let rw1 = g_ref.parameter(Tensor { dims: w1_init.dims.clone(), values: w1_init.values.clone() })
+        let rb1 = g_ref.parameter(Tensor { dims: b1_init.dims.clone(), values: b1_init.values.clone() })
+        let rw2 = g_ref.parameter(Tensor { dims: w2_init.dims.clone(), values: w2_init.values.clone() })
+        let rb2 = g_ref.parameter(Tensor { dims: b2_init.dims.clone(), values: b2_init.values.clone() })
+        let hr = g_ref.relu(g_ref.add(g_ref.matmul(xr, rw1)?, rb1)?)?
+        let pr = g_ref.add(g_ref.matmul(hr, rw2)?, rb2)?
+        let lr = g_ref.mse(pr, yr)?
+        g_ref.minimize(lr, opt)?
+
+        // 4-replica DataParallelCpu (each replica runs shard size 2).
+        let dp = DataParallelCpu.new(4, opt) { mut g =>
+            let x = g.data(Tensor.zeros([2, 4])?)
+            let y = g.data(Tensor.zeros([2, 2])?)
+            let w1 = g.parameter(Tensor { dims: w1_init.dims.clone(), values: w1_init.values.clone() })
+            let b1 = g.parameter(Tensor { dims: b1_init.dims.clone(), values: b1_init.values.clone() })
+            let w2 = g.parameter(Tensor { dims: w2_init.dims.clone(), values: w2_init.values.clone() })
+            let b2 = g.parameter(Tensor { dims: b2_init.dims.clone(), values: b2_init.values.clone() })
+            let h = g.relu(g.add(g.matmul(x, w1)?, b1)?)?
+            let pred = g.add(g.matmul(h, w2)?, b2)?
+            let loss = g.mse(pred, y)?
+            ReplicaSpec { input: x, target: y, loss }
+        }?
+        assert dp.num_replicas() == 4
+
+        provide { std.tasks.PoolTasks } {
+            let prev_loss: f32 = 1.0e9
+            for _ in 0..4 {
+                let ref_loss = g_ref.train_step()?
+                let dp_loss = dp.train_step(full_x, full_y)?
+                assert (dp_loss - ref_loss).abs() < 0.0001
+                assert dp_loss < prev_loss
+                prev_loss = dp_loss
+            }
+            let dp_params = dp.parameters()?
+            assert dp_params.len() == 4
+            assert_close_slice(dp_params[0].data(), g_ref.read(rw1)?.data(), 0.0001)
+            assert_close_slice(dp_params[1].data(), g_ref.read(rb1)?.data(), 0.0001)
+            assert_close_slice(dp_params[2].data(), g_ref.read(rw2)?.data(), 0.0001)
+            assert_close_slice(dp_params[3].data(), g_ref.read(rb2)?.data(), 0.0001)
+
+            // Non-finite batch leaves all replica weights unchanged.
+            let before = dp.parameters()?
+            let bad_x = Tensor.full([8, 4], std.f32.INFINITY)?
+            assert (try dp.train_step(bad_x, full_y)) is .Err(.NonFinite)
+            let after = dp.parameters()?
+            assert after[0].data().eq(before[0].data())
+
+            // Direct step_shards and shape validation errors.
+            let x_shards = full_x.chunk(0, 4)?
+            let y_shards = full_y.chunk(0, 4)?
+            let shard_loss = dp.step_shards(x_shards, y_shards)?
+            assert shard_loss.is_finite()
+            assert (try dp.step_shards(x_shards[0..2], y_shards)) is .Err(.IncompatibleShapes)
+            assert (try dp.train_step(Tensor.zeros([3, 4])?, Tensor.zeros([3, 2])?)) is .Err(.IncompatibleShapes)
+        }
+    }
+}
