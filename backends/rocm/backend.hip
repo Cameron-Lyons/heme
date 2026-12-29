@@ -18,6 +18,7 @@
 #endif
 
 #include "../common/engine.hpp"
+#include "../common/patterns.hpp"
 
 #include <climits>
 #include <cmath>
@@ -58,303 +59,7 @@ __host__ __device__ inline bool aligned16(const void *p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-// --- Device-side bit/dtype, math, indexing, and window helpers ---
-// Defined explicitly with `__device__` because `backends/common/math.hpp` only annotates
-// `HE_INLINE` with `__device__` under `__CUDACC__`. Matches `backends/common/math.hpp` bit-for-bit.
-
-__device__ inline uint32_t d_float_to_bits(float v) {
-    return __float_as_uint(v);
-}
-
-__device__ inline float d_bits_to_float(uint32_t u) {
-    return __uint_as_float(u);
-}
-
-__device__ inline uint16_t d_f32_to_bf16_rne(float x) {
-    const uint32_t bits = d_float_to_bits(x);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
-    }
-    const uint32_t rounding_bias = 0x00007fffu + ((bits >> 16) & 1u);
-    return static_cast<uint16_t>((bits + rounding_bias) >> 16);
-}
-
-__device__ inline float d_bf16_to_f32(uint16_t h) {
-    return d_bits_to_float(static_cast<uint32_t>(h) << 16);
-}
-
-__device__ inline uint16_t d_f32_to_f16_rne(float x) {
-    const uint32_t bits = d_float_to_bits(x);
-    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
-    const uint32_t abs_bits = bits & 0x7fffffffu;
-    if (abs_bits > 0x7f800000u) {
-        const uint16_t payload = static_cast<uint16_t>((abs_bits >> 13) & 0x03ffu);
-        return static_cast<uint16_t>(sign | 0x7e00u | payload);
-    }
-    if (abs_bits >= 0x47800000u) return static_cast<uint16_t>(sign | 0x7c00u);
-    if (abs_bits < 0x38800000u) {
-        if (abs_bits < 0x33000000u) return sign;
-        const int exp = static_cast<int>(abs_bits >> 23) - 127;
-        const uint32_t mant = (abs_bits & 0x007fffffu) | 0x00800000u;
-        const unsigned shift = static_cast<unsigned>(-14 - exp + 13);
-        const uint32_t half_ulp = 1u << (shift - 1u);
-        const uint32_t rem_mask = (1u << shift) - 1u;
-        const uint32_t rem = mant & rem_mask;
-        uint32_t q = mant >> shift;
-        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
-        return static_cast<uint16_t>(sign | q);
-    }
-    const uint32_t exp = (abs_bits >> 23) - 127u + 15u;
-    const uint32_t mant = abs_bits & 0x007fffffu;
-    const uint32_t rounded = mant + 0x00000fffu + ((mant >> 13) & 1u);
-    const uint32_t h_exp = exp + (rounded >> 23);
-    if (h_exp >= 31u) return static_cast<uint16_t>(sign | 0x7c00u);
-    return static_cast<uint16_t>(sign | (h_exp << 10) | ((rounded >> 13) & 0x03ffu));
-}
-
-__device__ inline float d_f16_to_f32(uint16_t h) {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1fu;
-    const uint32_t mant = h & 0x03ffu;
-    if (exp == 0u) {
-        if (mant == 0u) return d_bits_to_float(sign);
-        uint32_t m = mant;
-        int e = -14;
-        while ((m & 0x0400u) == 0u) {
-            m <<= 1;
-            --e;
-        }
-        m &= 0x03ffu;
-        return d_bits_to_float(sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13));
-    }
-    if (exp == 31u) {
-        if (mant == 0u) return d_bits_to_float(sign | 0x7f800000u);
-        return d_bits_to_float(sign | 0x7fc00000u | (mant << 13));
-    }
-    return d_bits_to_float(sign | ((exp + 112u) << 23) | (mant << 13));
-}
-
-__device__ inline float d_f32_round_tf32(float x) {
-    const uint32_t bits = d_float_to_bits(x);
-    if ((bits & 0x7f800000u) == 0x7f800000u) return x;
-    const uint32_t bias = 0x00000fffu + ((bits >> 13) & 1u);
-    return d_bits_to_float((bits + bias) & ~0x00001fffu);
-}
-
-// OCP FP8 E4M3FN (1 sign, 4 exp bias 7, 3 mant; no Inf, 0x7F/0xFF = NaN, max = 448.0).
-__device__ inline uint8_t d_f32_to_f8_e4m3_rne(float x) {
-    const uint32_t bits = d_float_to_bits(x);
-    const uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
-    const uint32_t abs_bits = bits & 0x7fffffffu;
-    if (abs_bits >= 0x7f800000u) return static_cast<uint8_t>(sign | 0x7fu);
-    if (abs_bits >= 0x43e00000u) return static_cast<uint8_t>(sign | 0x7eu);
-    if (abs_bits < 0x3c800000u) {
-        if (abs_bits < 0x3a800000u) return sign;
-        const int exp = static_cast<int>(abs_bits >> 23) - 127;
-        const uint32_t sig = (abs_bits & 0x007fffffu) | 0x00800000u;
-        const unsigned shift = static_cast<unsigned>(14 - exp);
-        const uint32_t half_ulp = 1u << (shift - 1u);
-        const uint32_t rem_mask = (1u << shift) - 1u;
-        const uint32_t rem = sig & rem_mask;
-        uint32_t q = sig >> shift;
-        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
-        return static_cast<uint8_t>(sign | q);
-    }
-    const uint32_t exp = (abs_bits >> 23) - 120u;
-    const uint32_t mant = abs_bits & 0x007fffffu;
-    const uint32_t rounded = mant + 0x0007ffffu + ((mant >> 20) & 1u);
-    const uint32_t e_out = exp + (rounded >> 23);
-    const uint32_t m_out = (rounded >> 20) & 0x07u;
-    if (e_out > 15u || (e_out == 15u && m_out >= 7u)) return static_cast<uint8_t>(sign | 0x7eu);
-    return static_cast<uint8_t>(sign | (e_out << 3) | m_out);
-}
-
-__device__ inline float d_f8_e4m3_to_f32(uint8_t v) {
-    const uint32_t sign = static_cast<uint32_t>(v & 0x80u) << 24;
-    const uint32_t exp = (v >> 3) & 0x0fu;
-    const uint32_t mant = v & 0x07u;
-    if (exp == 0x0fu && mant == 0x07u) return d_bits_to_float(sign | 0x7fc00000u);
-    if (exp == 0u) {
-        if (mant == 0u) return d_bits_to_float(sign);
-        uint32_t m = mant;
-        int e = -6;
-        while ((m & 0x08u) == 0u) {
-            m <<= 1;
-            --e;
-        }
-        m &= 0x07u;
-        return d_bits_to_float(sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 20));
-    }
-    return d_bits_to_float(sign | ((exp + 120u) << 23) | (mant << 20));
-}
-
-// OCP FP8 E5M2 (1 sign, 5 exp bias 15, 2 mant; Inf = 0x7C/0xFC, NaN = 0x7D..0x7F, max = 57344.0).
-__device__ inline uint8_t d_f32_to_f8_e5m2_rne(float x) {
-    const uint32_t bits = d_float_to_bits(x);
-    const uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
-    const uint32_t abs_bits = bits & 0x7fffffffu;
-    if (abs_bits > 0x7f800000u) return static_cast<uint8_t>(sign | 0x7fu);
-    if (abs_bits >= 0x47800000u) return static_cast<uint8_t>(sign | 0x7cu);
-    if (abs_bits < 0x38800000u) {
-        if (abs_bits < 0x37000000u) return sign;
-        const int exp = static_cast<int>(abs_bits >> 23) - 127;
-        const uint32_t sig = (abs_bits & 0x007fffffu) | 0x00800000u;
-        const unsigned shift = static_cast<unsigned>(7 - exp);
-        const uint32_t half_ulp = 1u << (shift - 1u);
-        const uint32_t rem_mask = (1u << shift) - 1u;
-        const uint32_t rem = sig & rem_mask;
-        uint32_t q = sig >> shift;
-        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
-        return static_cast<uint8_t>(sign | q);
-    }
-    const uint32_t exp = (abs_bits >> 23) - 112u;
-    const uint32_t mant = abs_bits & 0x007fffffu;
-    const uint32_t rounded = mant + 0x000fffffu + ((mant >> 21) & 1u);
-    const uint32_t e_out = exp + (rounded >> 23);
-    const uint32_t m_out = (rounded >> 21) & 0x03u;
-    if (e_out >= 31u) return static_cast<uint8_t>(sign | 0x7cu);
-    return static_cast<uint8_t>(sign | (e_out << 2) | m_out);
-}
-
-__device__ inline float d_f8_e5m2_to_f32(uint8_t v) {
-    const uint32_t sign = static_cast<uint32_t>(v & 0x80u) << 24;
-    const uint32_t exp = (v >> 2) & 0x1fu;
-    const uint32_t mant = v & 0x03u;
-    if (exp == 31u) {
-        if (mant == 0u) return d_bits_to_float(sign | 0x7f800000u);
-        return d_bits_to_float(sign | 0x7fc00000u | (mant << 21));
-    }
-    if (exp == 0u) {
-        if (mant == 0u) return d_bits_to_float(sign);
-        uint32_t m = mant;
-        int e = -14;
-        while ((m & 0x04u) == 0u) {
-            m <<= 1;
-            --e;
-        }
-        m &= 0x03u;
-        return d_bits_to_float(sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 21));
-    }
-    return d_bits_to_float(sign | ((exp + 112u) << 23) | (mant << 21));
-}
-
-__device__ inline float d_nf4_dequant_nibble(uint8_t q) {
-    switch (q & 0x0fu) {
-    case 0:  return -1.0f;
-    case 1:  return -0.6961928009986877f;
-    case 2:  return -0.5250730514526367f;
-    case 3:  return -0.39491748809814453f;
-    case 4:  return -0.28444138169288635f;
-    case 5:  return -0.18477343022823334f;
-    case 6:  return -0.09105003625154495f;
-    case 7:  return  0.0f;
-    case 8:  return  0.07958029955625534f;
-    case 9:  return  0.16093020141124725f;
-    case 10: return  0.24611230194568634f;
-    case 11: return  0.33791524171829224f;
-    case 12: return  0.44070982933044434f;
-    case 13: return  0.5626170039176941f;
-    case 14: return  0.7229568362236023f;
-    default: return  1.0f;
-    }
-}
-
-__device__ inline uint16_t d_load_u16_le(const uint8_t *p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-__device__ inline float d_load_scalar_as_f32(const void *buf, uint32_t dtype, uint64_t idx) {
-    switch (dtype) {
-    case HE_DTYPE_F32: return static_cast<const float *>(buf)[idx];
-    case HE_DTYPE_F16: return d_f16_to_f32(static_cast<const uint16_t *>(buf)[idx]);
-    case HE_DTYPE_BF16: return d_bf16_to_f32(static_cast<const uint16_t *>(buf)[idx]);
-    case HE_DTYPE_F8_E4M3: return d_f8_e4m3_to_f32(static_cast<const uint8_t *>(buf)[idx]);
-    case HE_DTYPE_F8_E5M2: return d_f8_e5m2_to_f32(static_cast<const uint8_t *>(buf)[idx]);
-    case HE_DTYPE_I32: return static_cast<float>(static_cast<const int32_t *>(buf)[idx]);
-    case HE_DTYPE_I64: return static_cast<float>(static_cast<const int64_t *>(buf)[idx]);
-    case HE_DTYPE_I8: return static_cast<float>(static_cast<const int8_t *>(buf)[idx]);
-    case HE_DTYPE_U8: return static_cast<float>(static_cast<const uint8_t *>(buf)[idx]);
-    case HE_DTYPE_BOOL: return static_cast<const uint8_t *>(buf)[idx] ? 1.0f : 0.0f;
-    default: return 0.0f;
-    }
-}
-
-__device__ inline void d_store_f32_as_scalar(void *buf, uint32_t dtype, uint64_t idx, float v) {
-    switch (dtype) {
-    case HE_DTYPE_F32:
-        static_cast<float *>(buf)[idx] = v;
-        break;
-    case HE_DTYPE_F16:
-        static_cast<uint16_t *>(buf)[idx] = d_f32_to_f16_rne(v);
-        break;
-    case HE_DTYPE_BF16:
-        static_cast<uint16_t *>(buf)[idx] = d_f32_to_bf16_rne(v);
-        break;
-    case HE_DTYPE_F8_E4M3:
-        static_cast<uint8_t *>(buf)[idx] = d_f32_to_f8_e4m3_rne(v);
-        break;
-    case HE_DTYPE_F8_E5M2:
-        static_cast<uint8_t *>(buf)[idx] = d_f32_to_f8_e5m2_rne(v);
-        break;
-    case HE_DTYPE_I32:
-        static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(v);
-        break;
-    case HE_DTYPE_I64:
-        static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(v);
-        break;
-    case HE_DTYPE_I8:
-        static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v);
-        break;
-    case HE_DTYPE_U8:
-        static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v);
-        break;
-    case HE_DTYPE_BOOL:
-        static_cast<uint8_t *>(buf)[idx] = (v != 0.0f) ? 1u : 0u;
-        break;
-    default:
-        break;
-    }
-}
-
-__device__ inline int64_t d_load_index_i64(const void *buf, uint32_t dtype, uint64_t idx) {
-    if (dtype == HE_DTYPE_I32) return static_cast<int64_t>(static_cast<const int32_t *>(buf)[idx]);
-    if (dtype == HE_DTYPE_I64) return static_cast<const int64_t *>(buf)[idx];
-    return static_cast<int64_t>(static_cast<const float *>(buf)[idx]);
-}
-
-__device__ inline bool d_decode_index(float v, uint64_t limit, uint64_t &out_idx) {
-    if (!(v >= 0.0f) || v > 16777216.0f) return false;
-    const uint64_t idx = static_cast<uint64_t>(v);
-    if (static_cast<float>(idx) != v || idx >= limit) return false;
-    out_idx = idx;
-    return true;
-}
-
-__device__ inline uint64_t d_rand_uniform_base(float seed, float counter) {
-    const uint64_t s = static_cast<uint64_t>(d_float_to_bits(seed));
-    const uint64_t c = static_cast<uint64_t>(d_float_to_bits(counter));
-    return 0x9e3779b97f4a7c15ULL +
-           s * 0xbf58476d1ce4e5b9ULL +
-           c * 0x94d049bb133111ebULL;
-}
-
-__device__ inline float d_rand_uniform_value(uint64_t base, uint64_t i) {
-    uint64_t z = i + base;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    z = z ^ (z >> 31);
-    return static_cast<float>(static_cast<uint32_t>(z >> 40)) * 5.9604644775390625e-8f;
-}
-
-__device__ inline bool d_topk_better(float va, uint64_t ia, float vb, uint64_t ib, bool largest) {
-    const bool a_nan = (va != va);
-    const bool b_nan = (vb != vb);
-    if (a_nan && b_nan) return ia < ib;
-    if (a_nan) return false;
-    if (b_nan) return true;
-    if (va == vb) return ia < ib;
-    return largest ? (va > vb) : (va < vb);
-}
+// --- ROCm-specific device helpers (shared bit/dtype/math/indexing/window come from `../common/math.hpp`) ---
 
 __device__ inline int d_arg_rank(float v, uint64_t idx) {
     if (v != v) return idx == 0 ? 2 : 0;
@@ -379,100 +84,6 @@ __device__ inline float d_max_nan(float x, float y) {
     if (x != x) return x;
     if (y != y) return y;
     return x > y ? x : y;
-}
-
-__device__ inline uint64_t d_offset(const HemeSpec &s, uint64_t i, const uint64_t *stride) {
-    if (s.rank == 0) return i;
-    uint64_t pos = 0;
-    for (uint64_t d = s.rank; d > 1; --d) {
-        const uint64_t width = s.dims[d - 1];
-        pos += (i % width) * stride[d - 1];
-        i /= width;
-    }
-    return pos + i * stride[0];
-}
-
-__device__ inline void d_offsets(const HemeSpec &s, uint64_t i, uint64_t &la, uint64_t &lb) {
-    if (s.rank == 0) {
-        la = lb = i;
-        return;
-    }
-    uint64_t pa = 0, pb = 0;
-    for (uint64_t d = s.rank; d > 1; --d) {
-        const uint64_t width = s.dims[d - 1];
-        const uint64_t q = i / width;
-        const uint64_t r = i - q * width;
-        pa += r * s.left[d - 1];
-        pb += r * s.right[d - 1];
-        i = q;
-    }
-    la = pa + i * s.left[0];
-    lb = pb + i * s.right[0];
-}
-
-__device__ inline uint64_t d_row_start(uint64_t row, uint64_t cols, uint64_t inner) {
-    return (row / inner) * cols * inner + (row % inner);
-}
-
-__device__ inline float d_apply_unary(uint64_t op, float x) {
-    switch (op) {
-    case HE_COPY:
-    case HE_GATHER: return x;
-    case HE_NEG: return -x;
-    case HE_SQUARE: return x * x;
-    case HE_SQRT: return sqrtf(x);
-    case HE_EXP: return expf(x);
-    case HE_LOG: return logf(x);
-    case HE_TANH: return tanhf(x);
-    case HE_SIGMOID: {
-        const float z = expf(-fabsf(x));
-        return x >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
-    }
-    case HE_SOFTPLUS: return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
-    case HE_RELU: return x < 0.0f ? 0.0f : x;
-    case HE_POSITIVE: return x > 0.0f ? 1.0f : 0.0f;
-    case HE_ABS: return fabsf(x);
-    case HE_SIGN:
-        if (x > 0.0f) return 1.0f;
-        if (x < 0.0f) return -1.0f;
-        return x == 0.0f ? 0.0f : x;
-    case HE_SIN: return sinf(x);
-    case HE_COS: return cosf(x);
-    case HE_ERF: return erff(x);
-    case HE_RSQRT: return 1.0f / sqrtf(x);
-    case HE_FLOOR: return floorf(x);
-    case HE_CEIL: return ceilf(x);
-    case HE_ROUND: return roundf(x);
-    case HE_SILU: {
-        const float z = expf(-fabsf(x));
-        const float s = x >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
-        return x * s;
-    }
-    case HE_GELU: {
-        constexpr float inv_sqrt2 = 0.70710678118654752440f;
-        return 0.5f * x * (1.0f + erff(x * inv_sqrt2));
-    }
-    default: return NAN;
-    }
-}
-
-__device__ inline float d_apply_binary(uint64_t op, float x, float y) {
-    switch (op) {
-    case HE_ADD: return x + y;
-    case HE_SUB: return x - y;
-    case HE_MUL: return x * y;
-    case HE_DIV: return x / y;
-    case HE_POW: return powf(x, y);
-    case HE_MIN: return d_min_nan(x, y);
-    case HE_MAX: return d_max_nan(x, y);
-    case HE_EQ: return x == y ? 1.0f : 0.0f;
-    case HE_NE: return x != y ? 1.0f : 0.0f;
-    case HE_LT: return x < y ? 1.0f : 0.0f;
-    case HE_LE: return x <= y ? 1.0f : 0.0f;
-    case HE_GT: return x > y ? 1.0f : 0.0f;
-    case HE_GE: return x >= y ? 1.0f : 0.0f;
-    default: return NAN;
-    }
 }
 
 // --- Wavefront-size-agnostic shared-memory reduction primitives (RDNA32 & CDNA64 safe) ---
@@ -503,47 +114,20 @@ __device__ inline float d_block_reduce_max_f32(float val, float *smem) {
     return res;
 }
 
-template <unsigned Rows>
-__device__ inline float d_row32_reduce_sum(float val, float (&smem)[Rows][32]) {
+template <unsigned Rows, bool IsMax = false, typename T>
+__device__ inline T d_row32_reduce(T val, T (&smem)[Rows][32]) {
     const unsigned ty = threadIdx.y;
     const unsigned tx = threadIdx.x;
     smem[ty][tx] = val;
     __syncthreads();
     for (unsigned s = 16u; s > 0u; s >>= 1) {
-        if (tx < s) smem[ty][tx] += smem[ty][tx + s];
+        if (tx < s) {
+            if constexpr (IsMax) smem[ty][tx] = fmaxf(smem[ty][tx], smem[ty][tx + s]);
+            else smem[ty][tx] += smem[ty][tx + s];
+        }
         __syncthreads();
     }
-    const float res = smem[ty][0];
-    __syncthreads();
-    return res;
-}
-
-template <unsigned Rows>
-__device__ inline float d_row32_reduce_max(float val, float (&smem)[Rows][32]) {
-    const unsigned ty = threadIdx.y;
-    const unsigned tx = threadIdx.x;
-    smem[ty][tx] = val;
-    __syncthreads();
-    for (unsigned s = 16u; s > 0u; s >>= 1) {
-        if (tx < s) smem[ty][tx] = fmaxf(smem[ty][tx], smem[ty][tx + s]);
-        __syncthreads();
-    }
-    const float res = smem[ty][0];
-    __syncthreads();
-    return res;
-}
-
-template <unsigned Rows>
-__device__ inline int64_t d_row32_reduce_sum_i64(int64_t val, int64_t (&smem)[Rows][32]) {
-    const unsigned ty = threadIdx.y;
-    const unsigned tx = threadIdx.x;
-    smem[ty][tx] = val;
-    __syncthreads();
-    for (unsigned s = 16u; s > 0u; s >>= 1) {
-        if (tx < s) smem[ty][tx] += smem[ty][tx + s];
-        __syncthreads();
-    }
-    const int64_t res = smem[ty][0];
+    const T res = smem[ty][0];
     __syncthreads();
     return res;
 }
@@ -554,7 +138,7 @@ __global__ void unary_kernel(uint64_t op, uint64_t count, const float * __restri
                              float * __restrict__ out) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        out[i] = d_apply_unary(op, a[i]);
+        out[i] = apply_unary(op, a[i]);
     }
 }
 
@@ -564,7 +148,7 @@ __global__ void binary_flat_kernel(uint64_t op, uint64_t count,
                                    float * __restrict__ out) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        out[i] = d_apply_binary(op, a[i], b[i]);
+        out[i] = apply_binary(op, a[i], b[i]);
     }
 }
 
@@ -575,8 +159,8 @@ __global__ void binary_strided_kernel(HemeSpec spec,
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < spec.count;
          i += uint64_t(gridDim.x) * blockDim.x) {
         uint64_t la = 0, lb = 0;
-        d_offsets(spec, i, la, lb);
-        out[i] = d_apply_binary(spec.op, a[la], b[lb]);
+        offsets(spec, i, la, lb);
+        out[i] = apply_binary(spec.op, a[la], b[lb]);
     }
 }
 
@@ -585,74 +169,15 @@ __global__ void gather_strided_kernel(HemeSpec spec,
                                       float * __restrict__ out) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < spec.count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        out[i] = a[d_offset(spec, i, spec.left)];
+        out[i] = a[offset(spec, i, spec.left)];
     }
 }
 
 __global__ void window_kernel(HemeSpec spec, const float * __restrict__ src,
                               float * __restrict__ out) {
-    const uint64_t h = spec.dims[1];
-    const uint64_t w = spec.dims[2];
-    const uint64_t channels = spec.dims[3];
-    const uint64_t kh = spec.left[0];
-    const uint64_t kw = spec.left[1];
-    const uint64_t stride_h = spec.left[2];
-    const uint64_t pad_h = spec.left[3];
-    uint64_t stride_w = stride_h;
-    uint64_t pad_w = pad_h;
-    uint64_t dil_h = 1;
-    uint64_t dil_w = 1;
-    if (spec.left[6] != 0 || spec.left[7] != 0 || spec.left[4] != 0 || spec.left[5] != 0) {
-        stride_w = spec.left[4] ? spec.left[4] : stride_h;
-        pad_w = spec.left[5];
-        dil_h = spec.left[6] ? spec.left[6] : 1;
-        dil_w = spec.left[7] ? spec.left[7] : 1;
-    }
-
     for (uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < spec.count;
          idx += uint64_t(gridDim.x) * blockDim.x) {
-        uint64_t t = idx;
-        const uint64_t c = t % channels;
-        t /= channels;
-        if (spec.op == HE_UNFOLD) {
-            const uint64_t dx = t % kw;
-            t /= kw;
-            const uint64_t dy = t % kh;
-            t /= kh;
-            const uint64_t col = t % spec.cols;
-            t /= spec.cols;
-            const uint64_t row = t % spec.rows;
-            const uint64_t batch = t / spec.rows;
-            const uint64_t x = col * stride_w + dx * dil_w;
-            const uint64_t y = row * stride_h + dy * dil_h;
-            if (x < pad_w || y < pad_h || (x - pad_w) >= w || (y - pad_h) >= h) {
-                out[idx] = 0.0f;
-            } else {
-                const uint64_t r = batch * h + (y - pad_h);
-                out[idx] = src[(r * w + (x - pad_w)) * channels + c];
-            }
-        } else {
-            const uint64_t x = (t % w) + pad_w;
-            t /= w;
-            const uint64_t y = (t % h) + pad_h;
-            const uint64_t batch = t / h;
-            float sum = 0.0f;
-            for (uint64_t dy = kh; dy-- > 0;) {
-                const uint64_t oy = dy * dil_h;
-                if (oy > y || (y - oy) % stride_h != 0) continue;
-                const uint64_t r = (y - oy) / stride_h;
-                if (r >= spec.rows) continue;
-                for (uint64_t dx = kw; dx-- > 0;) {
-                    const uint64_t ox = dx * dil_w;
-                    if (ox > x || (x - ox) % stride_w != 0) continue;
-                    const uint64_t col = (x - ox) / stride_w;
-                    if (col >= spec.cols) continue;
-                    const uint64_t patch = (batch * spec.rows + r) * spec.cols + col;
-                    sum += src[((patch * kh + dy) * kw + dx) * channels + c];
-                }
-            }
-            out[idx] = sum;
-        }
+        out[idx] = window_value(spec, idx, src);
     }
 }
 
@@ -694,7 +219,7 @@ __global__ void pad_kernel(uint64_t outer, uint64_t src_axis, uint64_t before, u
                            const float * __restrict__ src, float * __restrict__ out) {
     const uint64_t out_axis = src_axis + before + after;
     const uint64_t count = outer * out_axis * inner;
-    const float fill = d_bits_to_float(fill_bits);
+    const float fill = bits_to_float(fill_bits);
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
         const uint64_t k = i % inner;
@@ -728,10 +253,10 @@ __global__ void select_kernel(uint64_t count, const float * __restrict__ cond,
 __global__ void rand_uniform_kernel(uint64_t count, const float * __restrict__ seed_ptr,
                                     const float * __restrict__ counter_ptr,
                                     float * __restrict__ out) {
-    const uint64_t base = d_rand_uniform_base(*seed_ptr, *counter_ptr);
+    const uint64_t base = rand_uniform_base(*seed_ptr, *counter_ptr);
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        out[i] = d_rand_uniform_value(base, i);
+        out[i] = rand_uniform_value(base, i);
     }
 }
 
@@ -749,7 +274,7 @@ __global__ void reduce_sum_mean_kernel(HemeSpec spec, const float * __restrict__
             const float *src = x + row * cols;
             for (uint64_t j = tid; j < cols; j += kBlockSize) acc += static_cast<double>(src[j]);
         } else {
-            const uint64_t start = d_row_start(row, cols, inner);
+            const uint64_t start = row_start(spec, row);
             for (uint64_t j = tid; j < cols; j += kBlockSize) {
                 acc += static_cast<double>(x[start + j * inner]);
             }
@@ -799,7 +324,7 @@ __global__ void log_softmax_kernel(HemeSpec spec, const float * __restrict__ x,
     const uint64_t rows = spec.count / cols;
     const unsigned tid = threadIdx.x;
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const uint64_t start = (inner == 1) ? (row * cols) : d_row_start(row, cols, inner);
+        const uint64_t start = (inner == 1) ? (row * cols) : row_start(spec, row);
         float local_max = -INFINITY;
         bool has_val = false;
         for (uint64_t j = tid; j < cols; j += kBlockSize) {
@@ -846,7 +371,7 @@ __global__ void reduce_minmax_kernel(HemeSpec spec, const float * __restrict__ x
     const uint64_t inner = spec.inner;
     const unsigned tid = threadIdx.x;
     for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
-        const uint64_t start = (inner == 1) ? (row * cols) : d_row_start(row, cols, inner);
+        const uint64_t start = (inner == 1) ? (row * cols) : row_start(spec, row);
         float best = 0.0f;
         bool has_val = false;
         for (uint64_t j = tid; j < cols; j += kBlockSize) {
@@ -885,7 +410,7 @@ __global__ void reduce_prod_kernel(HemeSpec spec, const float * __restrict__ x,
     const uint64_t inner = spec.inner;
     const unsigned tid = threadIdx.x;
     for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
-        const uint64_t start = (inner == 1) ? (row * cols) : d_row_start(row, cols, inner);
+        const uint64_t start = (inner == 1) ? (row * cols) : row_start(spec, row);
         double acc = 1.0;
         for (uint64_t j = tid; j < cols; j += kBlockSize) {
             acc *= static_cast<double>(x[start + j * inner]);
@@ -911,7 +436,7 @@ __global__ void reduce_arg_kernel(HemeSpec spec, const float * __restrict__ x,
     const uint64_t inner = spec.inner;
     const unsigned tid = threadIdx.x;
     for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
-        const uint64_t start = (inner == 1) ? (row * cols) : d_row_start(row, cols, inner);
+        const uint64_t start = (inner == 1) ? (row * cols) : row_start(spec, row);
         float best_v = 0.0f;
         uint64_t best_i = 0;
         bool has_val = false;
@@ -954,7 +479,7 @@ __global__ void gather_axis_kernel(uint64_t outer, uint64_t src_axis, uint64_t i
         const uint64_t k = i % inner;
         const uint64_t o = (i / inner) / idx_axis;
         uint64_t idx = 0;
-        if (d_decode_index(index[i], src_axis, idx)) {
+        if (decode_index(index[i], src_axis, idx)) {
             out[i] = src[(o * src_axis + idx) * inner + k];
         } else {
             out[i] = 0.0f;
@@ -971,7 +496,7 @@ __global__ void scatter_add_kernel(uint64_t outer, uint64_t dst_axis, uint64_t i
         const uint64_t k = i % inner;
         const uint64_t o = (i / inner) / idx_axis;
         uint64_t idx = 0;
-        if (d_decode_index(index[i], dst_axis, idx)) {
+        if (decode_index(index[i], dst_axis, idx)) {
             atomicAdd(&out[(o * dst_axis + idx) * inner + k], src[i]);
         }
     }
@@ -989,7 +514,7 @@ __global__ void index_select_kernel(uint64_t outer, uint64_t src_axis, uint64_t 
         const uint64_t j = t % idx_n;
         const uint64_t o = t / idx_n;
         uint64_t idx = 0;
-        if (d_decode_index(indices[j], src_axis, idx)) {
+        if (decode_index(indices[j], src_axis, idx)) {
             out[i] = src[(o * src_axis + idx) * inner + k];
         } else {
             out[i] = 0.0f;
@@ -1008,7 +533,7 @@ __global__ void index_add_kernel(uint64_t outer, uint64_t dst_axis, uint64_t idx
         const uint64_t j = t % idx_n;
         const uint64_t o = t / idx_n;
         uint64_t idx = 0;
-        if (d_decode_index(indices[j], dst_axis, idx)) {
+        if (decode_index(indices[j], dst_axis, idx)) {
             atomicAdd(&out[(o * dst_axis + idx) * inner + k], src[i]);
         }
     }
@@ -1035,8 +560,8 @@ __global__ void topk_indices_kernel(uint64_t outer, uint64_t src_axis, uint64_t 
             uint64_t best_idx = 0;
             for (uint64_t j = 0; j < src_axis; ++j) {
                 const float v = src[sbase + j * inner];
-                if (has_prev && !d_topk_better(prev_val, prev_idx, v, j, largest)) continue;
-                if (!found || d_topk_better(v, j, best_val, best_idx, largest)) {
+                if (has_prev && !topk_better(prev_val, prev_idx, v, j, largest)) continue;
+                if (!found || topk_better(v, j, best_val, best_idx, largest)) {
                     best_val = v;
                     best_idx = j;
                     found = true;
@@ -1052,104 +577,48 @@ __global__ void topk_indices_kernel(uint64_t outer, uint64_t src_axis, uint64_t 
 
 // --- ABI v4 Cast, Dequant, Mixed-Precision Rounding & Finiteness Kernels ---
 
-__global__ void cast_f32_to_f16_kernel(uint64_t count, const float * __restrict__ src,
-                                       uint16_t * __restrict__ dst) {
+template <uint32_t SrcDt, uint32_t DstDt>
+__global__ void cast_fast_kernel(uint64_t count, const void * __restrict__ src,
+                                 void * __restrict__ dst) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f32_to_f16_rne(src[i]);
-    }
-}
-
-__global__ void f16_to_f32_kernel(uint64_t count, const uint16_t * __restrict__ src,
-                                  float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f16_to_f32(src[i]);
-    }
-}
-
-__global__ void cast_f32_to_bf16_kernel(uint64_t count, const float * __restrict__ src,
-                                        uint16_t * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f32_to_bf16_rne(src[i]);
-    }
-}
-
-__global__ void bf16_to_f32_kernel(uint64_t count, const uint16_t * __restrict__ src,
-                                   float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_bf16_to_f32(src[i]);
-    }
-}
-
-__global__ void f32_to_f8_e4m3_kernel(uint64_t count, const float * __restrict__ src,
-                                      uint8_t * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f32_to_f8_e4m3_rne(src[i]);
-    }
-}
-
-__global__ void f8_e4m3_to_f32_kernel(uint64_t count, const uint8_t * __restrict__ src,
-                                      float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f8_e4m3_to_f32(src[i]);
-    }
-}
-
-__global__ void f32_to_f8_e5m2_kernel(uint64_t count, const float * __restrict__ src,
-                                      uint8_t * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f32_to_f8_e5m2_rne(src[i]);
-    }
-}
-
-__global__ void f8_e5m2_to_f32_kernel(uint64_t count, const uint8_t * __restrict__ src,
-                                      float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f8_e5m2_to_f32(src[i]);
-    }
-}
-
-__global__ void round_f32_to_tf32_kernel(uint64_t count, const float * __restrict__ src,
-                                         float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f32_round_tf32(src[i]);
-    }
-}
-
-__global__ void round_f32_to_f8_e4m3_kernel(uint64_t count, const float * __restrict__ src,
-                                            float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f8_e4m3_to_f32(d_f32_to_f8_e4m3_rne(src[i]));
-    }
-}
-
-__global__ void round_f32_to_f8_e5m2_kernel(uint64_t count, const float * __restrict__ src,
-                                            float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = d_f8_e5m2_to_f32(d_f32_to_f8_e5m2_rne(src[i]));
-    }
-}
-
-__global__ void cast_int32_int64_kernel(bool i32_to_i64, uint64_t count,
-                                        const void * __restrict__ src, void * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        if (i32_to_i64) {
+        if constexpr (SrcDt == HE_DTYPE_I32 && DstDt == HE_DTYPE_I64) {
             static_cast<int64_t *>(dst)[i] =
                 static_cast<int64_t>(static_cast<const int32_t *>(src)[i]);
-        } else {
+        } else if constexpr (SrcDt == HE_DTYPE_I64 && DstDt == HE_DTYPE_I32) {
             static_cast<int32_t *>(dst)[i] =
                 static_cast<int32_t>(static_cast<const int64_t *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_F32 && DstDt == HE_DTYPE_F16) {
+            static_cast<uint16_t *>(dst)[i] = f32_to_f16_rne(static_cast<const float *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_F16 && DstDt == HE_DTYPE_F32) {
+            static_cast<float *>(dst)[i] = f16_to_f32(static_cast<const uint16_t *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_F32 && DstDt == HE_DTYPE_BF16) {
+            static_cast<uint16_t *>(dst)[i] = f32_to_bf16_rne(static_cast<const float *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_BF16 && DstDt == HE_DTYPE_F32) {
+            static_cast<float *>(dst)[i] = bf16_to_f32(static_cast<const uint16_t *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_F32 && DstDt == HE_DTYPE_F8_E4M3) {
+            static_cast<uint8_t *>(dst)[i] = f32_to_f8_e4m3_rne(static_cast<const float *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_F8_E4M3 && DstDt == HE_DTYPE_F32) {
+            static_cast<float *>(dst)[i] = f8_e4m3_to_f32(static_cast<const uint8_t *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_F32 && DstDt == HE_DTYPE_F8_E5M2) {
+            static_cast<uint8_t *>(dst)[i] = f32_to_f8_e5m2_rne(static_cast<const float *>(src)[i]);
+        } else if constexpr (SrcDt == HE_DTYPE_F8_E5M2 && DstDt == HE_DTYPE_F32) {
+            static_cast<float *>(dst)[i] = f8_e5m2_to_f32(static_cast<const uint8_t *>(src)[i]);
+        }
+    }
+}
+
+template <uint32_t Mode>
+__global__ void round_f32_kernel(uint64_t count, const float * __restrict__ src,
+                                 float * __restrict__ dst) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        if constexpr (Mode == HE_MATH_TF32) {
+            dst[i] = f32_round_tf32(src[i]);
+        } else if constexpr (Mode == HE_MATH_FP8_E4M3) {
+            dst[i] = f8_e4m3_to_f32(f32_to_f8_e4m3_rne(src[i]));
+        } else {
+            dst[i] = f8_e5m2_to_f32(f32_to_f8_e5m2_rne(src[i]));
         }
     }
 }
@@ -1158,15 +627,15 @@ __global__ void cast_scalar_kernel(uint32_t src_dtype, uint32_t dst_dtype, uint6
                                    const void * __restrict__ src, void * __restrict__ dst) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        const float v = d_load_scalar_as_f32(src, src_dtype, i);
-        d_store_f32_as_scalar(dst, dst_dtype, i, v);
+        const float v = load_scalar_as_f32(src, src_dtype, i);
+        store_f32_as_scalar(dst, dst_dtype, i, v);
     }
 }
 
 __global__ void dequant_block_kernel(uint32_t src_dtype, uint32_t dst_dtype, uint64_t count,
                                      const uint8_t * __restrict__ src, void * __restrict__ dst) {
     __shared__ float sNf4[16];
-    if (threadIdx.x < 16u) sNf4[threadIdx.x] = d_nf4_dequant_nibble(static_cast<uint8_t>(threadIdx.x));
+    if (threadIdx.x < 16u) sNf4[threadIdx.x] = nf4_dequant_nibble(static_cast<uint8_t>(threadIdx.x));
     __syncthreads();
 
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
@@ -1176,82 +645,49 @@ __global__ void dequant_block_kernel(uint32_t src_dtype, uint32_t dst_dtype, uin
         float val = 0.0f;
         if (src_dtype == HE_DTYPE_Q4_0) {
             const uint8_t *p = src + blk * 18ULL;
-            const float d = d_f16_to_f32(d_load_u16_le(p));
+            const float d = f16_to_f32(load_u16_le(p));
             const uint8_t packed = p[2 + (lane & 15u)];
             const int nib = (lane < 16u ? (packed & 0x0Fu) : (packed >> 4)) - 8;
             val = static_cast<float>(nib) * d;
         } else if (src_dtype == HE_DTYPE_Q4_NF4) {
             const uint8_t *p = src + blk * 18ULL;
-            const float d = d_f16_to_f32(d_load_u16_le(p));
+            const float d = f16_to_f32(load_u16_le(p));
             const uint8_t packed = p[2 + (lane >> 1)];
             const uint32_t nib = (lane & 1u) == 0u ? (packed & 0x0Fu) : (packed >> 4);
             val = sNf4[nib] * d;
         } else if (src_dtype == HE_DTYPE_Q8_0) {
             const uint8_t *p = src + blk * 34ULL;
-            const float d = d_f16_to_f32(d_load_u16_le(p));
+            const float d = f16_to_f32(load_u16_le(p));
             val = static_cast<float>(static_cast<int8_t>(p[2 + lane])) * d;
         }
-        d_store_f32_as_scalar(dst, dst_dtype, i, val);
+        store_f32_as_scalar(dst, dst_dtype, i, val);
     }
 }
 
 // --- ABI v4 Quantized GEMM Kernels (wavefront-size agnostic shared-memory reductions) ---
 
-__global__ void qmatmul_q4_0_kernel(
+template <uint32_t Kind>
+__global__ void qmatmul_block_kernel(
     uint64_t M, uint64_t N, uint64_t K,
     uint32_t a_dtype, uint32_t out_dtype,
     const void * __restrict__ A,
     const uint8_t * __restrict__ W,
     void * __restrict__ Out) {
     constexpr uint32_t Rows = 4u;
+    constexpr uint64_t kBlockBytes = (Kind == HE_QUANT_Q8_0) ? 34ULL : 18ULL;
+    __shared__ float sNf4[Kind == HE_QUANT_W4A16_NF4 ? 16 : 1];
     __shared__ float sRed[Rows][32];
     const uint32_t tx = threadIdx.x;
     const uint32_t ty = threadIdx.y;
-    const uint64_t n_blocks_k = K >> 5;
-    const uint64_t row_bytes = n_blocks_k * 18ULL;
-
-    for (uint64_t m = blockIdx.y; m < M; m += gridDim.y) {
-        const uint64_t a_row = m * K;
-        for (uint64_t n_base = uint64_t(blockIdx.x) * Rows; n_base < N;
-             n_base += uint64_t(gridDim.x) * Rows) {
-            const uint64_t n = n_base + ty;
-            float acc = 0.0f;
-            if (n < N) {
-                const uint8_t *w_row = W + n * row_bytes;
-                for (uint64_t blk = 0; blk < n_blocks_k; ++blk) {
-                    const uint8_t *p = w_row + blk * 18ULL;
-                    const float d = d_f16_to_f32(d_load_u16_le(p));
-                    const uint8_t packed = p[2 + (tx & 15u)];
-                    const int nib = (tx < 16u ? (packed & 0x0Fu) : (packed >> 4)) - 8;
-                    const float wv = static_cast<float>(nib) * d;
-                    const float av = d_load_scalar_as_f32(A, a_dtype, a_row + (blk << 5) + tx);
-                    acc = fmaf(av, wv, acc);
-                }
-            }
-            const float sum = d_row32_reduce_sum<Rows>(acc, sRed);
-            if (n < N && tx == 0u) {
-                d_store_f32_as_scalar(Out, out_dtype, m * N + n, sum);
-            }
-        }
+    if constexpr (Kind == HE_QUANT_W4A16_NF4) {
+        if (ty == 0u && tx < 16u) sNf4[tx] = nf4_dequant_nibble(static_cast<uint8_t>(tx));
+        __syncthreads();
+    } else {
+        (void)sNf4;
     }
-}
-
-__global__ void qmatmul_nf4_kernel(
-    uint64_t M, uint64_t N, uint64_t K,
-    uint32_t a_dtype, uint32_t out_dtype,
-    const void * __restrict__ A,
-    const uint8_t * __restrict__ W,
-    void * __restrict__ Out) {
-    constexpr uint32_t Rows = 4u;
-    __shared__ float sNf4[16];
-    __shared__ float sRed[Rows][32];
-    const uint32_t tx = threadIdx.x;
-    const uint32_t ty = threadIdx.y;
-    if (ty == 0u && tx < 16u) sNf4[tx] = d_nf4_dequant_nibble(static_cast<uint8_t>(tx));
-    __syncthreads();
 
     const uint64_t n_blocks_k = K >> 5;
-    const uint64_t row_bytes = n_blocks_k * 18ULL;
+    const uint64_t row_bytes = n_blocks_k * kBlockBytes;
 
     for (uint64_t m = blockIdx.y; m < M; m += gridDim.y) {
         const uint64_t a_row = m * K;
@@ -1262,55 +698,27 @@ __global__ void qmatmul_nf4_kernel(
             if (n < N) {
                 const uint8_t *w_row = W + n * row_bytes;
                 for (uint64_t blk = 0; blk < n_blocks_k; ++blk) {
-                    const uint8_t *p = w_row + blk * 18ULL;
-                    const float d = d_f16_to_f32(d_load_u16_le(p));
-                    const uint8_t packed = p[2 + (tx >> 1)];
-                    const uint32_t nib = (tx & 1u) == 0u ? (packed & 0x0Fu) : (packed >> 4);
-                    const float wv = sNf4[nib] * d;
-                    const float av = d_load_scalar_as_f32(A, a_dtype, a_row + (blk << 5) + tx);
+                    const uint8_t *p = w_row + blk * kBlockBytes;
+                    const float d = f16_to_f32(load_u16_le(p));
+                    float wv = 0.0f;
+                    if constexpr (Kind == HE_QUANT_Q4_0) {
+                        const uint8_t packed = p[2 + (tx & 15u)];
+                        const int nib = (tx < 16u ? (packed & 0x0Fu) : (packed >> 4)) - 8;
+                        wv = static_cast<float>(nib) * d;
+                    } else if constexpr (Kind == HE_QUANT_W4A16_NF4) {
+                        const uint8_t packed = p[2 + (tx >> 1)];
+                        const uint32_t nib = (tx & 1u) == 0u ? (packed & 0x0Fu) : (packed >> 4);
+                        wv = sNf4[nib] * d;
+                    } else {
+                        wv = static_cast<float>(static_cast<int8_t>(p[2 + tx])) * d;
+                    }
+                    const float av = load_scalar_as_f32(A, a_dtype, a_row + (blk << 5) + tx);
                     acc = fmaf(av, wv, acc);
                 }
             }
-            const float sum = d_row32_reduce_sum<Rows>(acc, sRed);
+            const float sum = d_row32_reduce<Rows>(acc, sRed);
             if (n < N && tx == 0u) {
-                d_store_f32_as_scalar(Out, out_dtype, m * N + n, sum);
-            }
-        }
-    }
-}
-
-__global__ void qmatmul_q8_0_kernel(
-    uint64_t M, uint64_t N, uint64_t K,
-    uint32_t a_dtype, uint32_t out_dtype,
-    const void * __restrict__ A,
-    const uint8_t * __restrict__ W,
-    void * __restrict__ Out) {
-    constexpr uint32_t Rows = 4u;
-    __shared__ float sRed[Rows][32];
-    const uint32_t tx = threadIdx.x;
-    const uint32_t ty = threadIdx.y;
-    const uint64_t n_blocks_k = K >> 5;
-    const uint64_t row_bytes = n_blocks_k * 34ULL;
-
-    for (uint64_t m = blockIdx.y; m < M; m += gridDim.y) {
-        const uint64_t a_row = m * K;
-        for (uint64_t n_base = uint64_t(blockIdx.x) * Rows; n_base < N;
-             n_base += uint64_t(gridDim.x) * Rows) {
-            const uint64_t n = n_base + ty;
-            float acc = 0.0f;
-            if (n < N) {
-                const uint8_t *w_row = W + n * row_bytes;
-                for (uint64_t blk = 0; blk < n_blocks_k; ++blk) {
-                    const uint8_t *p = w_row + blk * 34ULL;
-                    const float d = d_f16_to_f32(d_load_u16_le(p));
-                    const float wv = static_cast<float>(static_cast<int8_t>(p[2 + tx])) * d;
-                    const float av = d_load_scalar_as_f32(A, a_dtype, a_row + (blk << 5) + tx);
-                    acc = fmaf(av, wv, acc);
-                }
-            }
-            const float sum = d_row32_reduce_sum<Rows>(acc, sRed);
-            if (n < N && tx == 0u) {
-                d_store_f32_as_scalar(Out, out_dtype, m * N + n, sum);
+                store_f32_as_scalar(Out, out_dtype, m * N + n, sum);
             }
         }
     }
@@ -1343,13 +751,13 @@ __global__ void qmatmul_w4a16_int4_kernel(
                     const uint8_t packed = w_row[k >> 1];
                     const int nib = ((k & 1ULL) == 0ULL ? (packed & 0x0Fu) : (packed >> 4)) - 8;
                     const float wv = static_cast<float>(nib) * sc_row[k / group_size];
-                    const float av = d_load_scalar_as_f32(A, a_dtype, a_row + k);
+                    const float av = load_scalar_as_f32(A, a_dtype, a_row + k);
                     acc = fmaf(av, wv, acc);
                 }
             }
-            const float sum = d_row32_reduce_sum<Rows>(acc, sRed);
+            const float sum = d_row32_reduce<Rows>(acc, sRed);
             if (n < N && tx == 0u) {
-                d_store_f32_as_scalar(Out, out_dtype, m * N + n, sum);
+                store_f32_as_scalar(Out, out_dtype, m * N + n, sum);
             }
         }
     }
@@ -1380,10 +788,10 @@ __global__ void qmatmul_w8a8_kernel(
                     acc += static_cast<int64_t>(a_row[k]) * static_cast<int64_t>(w_row[k]);
                 }
             }
-            const int64_t sum = d_row32_reduce_sum_i64<Rows>(acc, sRed);
+            const int64_t sum = d_row32_reduce<Rows>(acc, sRed);
             if (n < N && tx == 0u) {
                 const float sb = per_channel ? scales[M + n] : scales[1];
-                d_store_f32_as_scalar(Out, out_dtype, m * N + n, static_cast<float>(sum) * sa * sb);
+                store_f32_as_scalar(Out, out_dtype, m * N + n, static_cast<float>(sum) * sa * sb);
             }
         }
     }
@@ -1474,7 +882,7 @@ __global__ void conv3d_kernel(
                                 const uint64_t x_off =
                                     (((bn * p.D + sd_i) * p.H + sh_i) * p.W + sw_i) * p.C_in +
                                     ic_base + ic;
-                                aval = d_load_scalar_as_f32(x, p.x_dtype, x_off);
+                                aval = load_scalar_as_f32(x, p.x_dtype, x_off);
                             }
                         }
                     }
@@ -1484,10 +892,10 @@ __global__ void conv3d_kernel(
                     float b0 = 0.0f, b1 = 0.0f;
                     if (k_b < K) {
                         if (oc0_local < c_out_g) {
-                            b0 = d_load_scalar_as_f32(weight, p.w_dtype, uint64_t(k_b) * p.C_out + oc0);
+                            b0 = load_scalar_as_f32(weight, p.w_dtype, uint64_t(k_b) * p.C_out + oc0);
                         }
                         if (oc1_local < c_out_g) {
-                            b1 = d_load_scalar_as_f32(weight, p.w_dtype, uint64_t(k_b) * p.C_out + oc1);
+                            b1 = load_scalar_as_f32(weight, p.w_dtype, uint64_t(k_b) * p.C_out + oc1);
                         }
                     }
                     sB[ty][tx] = b0;
@@ -1505,12 +913,12 @@ __global__ void conv3d_kernel(
                 if (m_idx < M) {
                     const uint64_t out_row = m_idx * p.C_out;
                     if (oc0_local < c_out_g) {
-                        const float bv = bias ? d_load_scalar_as_f32(bias, p.b_dtype, oc0) : 0.0f;
-                        d_store_f32_as_scalar(out, p.out_dtype, out_row + oc0, acc0 + bv);
+                        const float bv = bias ? load_scalar_as_f32(bias, p.b_dtype, oc0) : 0.0f;
+                        store_f32_as_scalar(out, p.out_dtype, out_row + oc0, acc0 + bv);
                     }
                     if (oc1_local < c_out_g) {
-                        const float bv = bias ? d_load_scalar_as_f32(bias, p.b_dtype, oc1) : 0.0f;
-                        d_store_f32_as_scalar(out, p.out_dtype, out_row + oc1, acc1 + bv);
+                        const float bv = bias ? load_scalar_as_f32(bias, p.b_dtype, oc1) : 0.0f;
+                        store_f32_as_scalar(out, p.out_dtype, out_row + oc1, acc1 + bv);
                     }
                 }
             }
@@ -1537,8 +945,8 @@ __global__ void grouped_gemm_kernel(
     const uint32_t ty = threadIdx.y;
 
     for (uint32_t e = blockIdx.z; e < E; e += gridDim.z) {
-        const int64_t start_i = d_load_index_i64(offsets, off_dtype, e);
-        const int64_t end_i = d_load_index_i64(offsets, off_dtype, e + 1u);
+        const int64_t start_i = load_index_i64(offsets, off_dtype, e);
+        const int64_t end_i = load_index_i64(offsets, off_dtype, e + 1u);
         if (start_i < 0 || end_i <= start_i) continue;
         const uint64_t t_start = static_cast<uint64_t>(start_i);
         const uint64_t t_end = static_cast<uint64_t>(end_i) < total_tokens
@@ -1559,7 +967,7 @@ __global__ void grouped_gemm_kernel(
                 for (uint64_t k_base = 0; k_base < K; k_base += Tk) {
                     const uint64_t k_a = k_base + tx;
                     sA[ty][tx] = (m_tok < t_end && k_a < K)
-                                     ? d_load_scalar_as_f32(X, x_dtype, m_tok * K + k_a)
+                                     ? load_scalar_as_f32(X, x_dtype, m_tok * K + k_a)
                                      : 0.0f;
 
                     const uint64_t k_b = k_base + ty;
@@ -1570,12 +978,12 @@ __global__ void grouped_gemm_kernel(
                         if (n0 < N) {
                             const uint64_t wi = trans_b ? (w_base + n0 * K + k_b)
                                                         : (w_base + k_b * N + n0);
-                            b0 = d_load_scalar_as_f32(W, w_dtype, wi);
+                            b0 = load_scalar_as_f32(W, w_dtype, wi);
                         }
                         if (n1 < N) {
                             const uint64_t wi = trans_b ? (w_base + n1 * K + k_b)
                                                         : (w_base + k_b * N + n1);
-                            b1 = d_load_scalar_as_f32(W, w_dtype, wi);
+                            b1 = load_scalar_as_f32(W, w_dtype, wi);
                         }
                     }
                     sB[ty][tx] = b0;
@@ -1593,8 +1001,8 @@ __global__ void grouped_gemm_kernel(
                 if (m_tok < t_end) {
                     const uint64_t n0 = n_base + tx;
                     const uint64_t n1 = n0 + 16u;
-                    if (n0 < N) d_store_f32_as_scalar(Out, out_dtype, m_tok * N + n0, acc0);
-                    if (n1 < N) d_store_f32_as_scalar(Out, out_dtype, m_tok * N + n1, acc1);
+                    if (n0 < N) store_f32_as_scalar(Out, out_dtype, m_tok * N + n0, acc0);
+                    if (n1 < N) store_f32_as_scalar(Out, out_dtype, m_tok * N + n1, acc1);
                 }
             }
         }
@@ -1639,10 +1047,10 @@ __global__ void paged_attn_kernel(
     const uint64_t kv_block_stride = 2ULL * kv_plane_stride;
 
     for (uint32_t seq = blockIdx.y; seq < p.num_seqs; seq += gridDim.y) {
-        const int64_t ctx_i = d_load_index_i64(meta, p.meta_dtype, seq);
+        const int64_t ctx_i = load_index_i64(meta, p.meta_dtype, seq);
         const uint32_t max_ctx = p.max_blocks_per_seq * p.block_size;
         const uint32_t ctx_len = (ctx_i > 0)
-            ? (static_cast<uint32_t>(ctx_i) < max_ctx ? static_cast<uint32_t>(ctx_i) : max_ctx)
+            ? (static_cast<uint64_t>(ctx_i) < max_ctx ? static_cast<uint32_t>(ctx_i) : max_ctx)
             : 0u;
         const uint32_t start_tok =
             (p.sliding_window > 0u && ctx_len > p.sliding_window) ? (ctx_len - p.sliding_window) : 0u;
@@ -1652,7 +1060,7 @@ __global__ void paged_attn_kernel(
             const uint64_t q_base = (uint64_t(seq) * p.Hq + h) * p.Dh;
 
             if (tid < p.Dh) {
-                sQ[tid] = d_load_scalar_as_f32(Q, p.q_dtype, q_base + tid) * p.scale;
+                sQ[tid] = load_scalar_as_f32(Q, p.q_dtype, q_base + tid) * p.scale;
             }
             __syncthreads();
 
@@ -1670,10 +1078,10 @@ __global__ void paged_attn_kernel(
                 if (valid_tok) {
                     const uint32_t lblk = tok / p.block_size;
                     const uint32_t boff = tok - lblk * p.block_size;
-                    const int64_t pblk_i = d_load_index_i64(
+                    const int64_t pblk_i = load_index_i64(
                         meta, p.meta_dtype,
                         uint64_t(p.num_seqs) + uint64_t(seq) * p.max_blocks_per_seq + lblk);
-                    if (pblk_i >= 0 && static_cast<uint32_t>(pblk_i) < p.num_blocks) {
+                    if (pblk_i >= 0 && static_cast<uint64_t>(pblk_i) < p.num_blocks) {
                         valid_blk = true;
                         const uint64_t off_in_plane = (uint64_t(h_kv) * p.block_size + boff) * p.Dh;
                         k_base = uint64_t(pblk_i) * kv_block_stride + off_in_plane;
@@ -1686,12 +1094,12 @@ __global__ void paged_attn_kernel(
                     for (uint32_t c = 0; c < 8u; ++c) {
                         const uint32_t d = tx + c * 32u;
                         if (d < p.Dh) {
-                            const float kv = d_load_scalar_as_f32(KV_pool, p.kv_dtype, k_base + d);
+                            const float kv = load_scalar_as_f32(KV_pool, p.kv_dtype, k_base + d);
                             dot = fmaf(sQ[d], kv, dot);
                         }
                     }
                 }
-                const float score = d_row32_reduce_sum<Groups>(dot, sDot);
+                const float score = d_row32_reduce<Groups>(dot, sDot);
                 if (valid_blk) {
                     const float m_new = fmaxf(m_w, score);
                     const float al = (m_w == -INFINITY || m_new == -INFINITY)
@@ -1703,7 +1111,7 @@ __global__ void paged_attn_kernel(
                     for (uint32_t c = 0; c < 8u; ++c) {
                         const uint32_t d = tx + c * 32u;
                         if (d < p.Dh) {
-                            const float vv = d_load_scalar_as_f32(KV_pool, p.kv_dtype, v_base + d);
+                            const float vv = load_scalar_as_f32(KV_pool, p.kv_dtype, v_base + d);
                             acc[c] = fmaf(pv, vv, acc[c] * al);
                         }
                     }
@@ -1737,7 +1145,7 @@ __global__ void paged_attn_kernel(
                     }
                 }
                 const float out_v = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
-                d_store_f32_as_scalar(O, p.out_dtype, q_base + tid, out_v);
+                store_f32_as_scalar(O, p.out_dtype, q_base + tid, out_v);
             }
             __syncthreads();
         }
@@ -1943,7 +1351,7 @@ __global__ void flash_attn_fwd_kernel(
                                 }
                             }
                         }
-                        const float w_sum = d_row32_reduce_sum<Groups>(any_w ? 1.0f : 0.0f, sRed);
+                        const float w_sum = d_row32_reduce<Groups>(any_w ? 1.0f : 0.0f, sRed);
                         if (tx == 0u) sP[ty][0] = (w_sum > 0.0f) ? 1.0f : 0.0f;
                         __syncthreads();
                         const bool tile_active =
@@ -2004,13 +1412,13 @@ __global__ void flash_attn_fwd_kernel(
                                 sv = (mv != -INFINITY) ? (s[r] + mv) : -INFINITY;
                             }
                         }
-                        const float tmax = d_row32_reduce_max<Groups>(sv, sRed);
+                        const float tmax = d_row32_reduce<Groups, true>(sv, sRed);
                         const float m_new = fmaxf(m_i[r], tmax);
                         const float al = (m_i[r] == -INFINITY || m_new == -INFINITY)
                                              ? 0.0f
                                              : expf(m_i[r] - m_new);
                         const float pv = (sv == -INFINITY) ? 0.0f : expf(sv - m_new);
-                        const float lsum = d_row32_reduce_sum<Groups>(pv, sRed);
+                        const float lsum = d_row32_reduce<Groups>(pv, sRed);
                         l_i[r] = l_i[r] * al + lsum;
                         m_i[r] = m_new;
                         alpha[r] = al;
@@ -2140,7 +1548,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                             sdO[lr][d] = 0.0f;
                         }
                     }
-                    D_i[r] = d_row32_reduce_sum<Groups>(dot, sRed);
+                    D_i[r] = d_row32_reduce<Groups>(dot, sRed);
                     if (qr < Tq) {
                         if (D_out && tx == 0u) D_out[bh_tq + qr] = D_i[r];
                         lse_i[r] = lse_in ? lse_in[bh_tq + qr] : -INFINITY;
@@ -2190,13 +1598,13 @@ __global__ void flash_attn_bwd_dq_kernel(
                                     mask ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col] : 0.0f;
                                 sv = (mv != -INFINITY) ? (s[r] + mv) : -INFINITY;
                             }
-                            const float tmax = d_row32_reduce_max<Groups>(sv, sRed);
+                            const float tmax = d_row32_reduce<Groups, true>(sv, sRed);
                             const float m_new = fmaxf(m_i[r], tmax);
                             const float al = (m_i[r] == -INFINITY || m_new == -INFINITY)
                                                  ? 0.0f
                                                  : expf(m_i[r] - m_new);
                             const float pv = (sv == -INFINITY) ? 0.0f : expf(sv - m_new);
-                            const float lsum = d_row32_reduce_sum<Groups>(pv, sRed);
+                            const float lsum = d_row32_reduce<Groups>(pv, sRed);
                             l_i[r] = l_i[r] * al + lsum;
                             m_i[r] = m_new;
                         }
@@ -2226,7 +1634,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                                 }
                             }
                         }
-                        const float w_sum = d_row32_reduce_sum<Groups>(any_w ? 1.0f : 0.0f, sRed);
+                        const float w_sum = d_row32_reduce<Groups>(any_w ? 1.0f : 0.0f, sRed);
                         if (tx == 0u) sDS[ty][0] = (w_sum > 0.0f) ? 1.0f : 0.0f;
                         __syncthreads();
                         const bool tile_active =
@@ -2442,7 +1850,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
                                     }
                                 }
                             }
-                            const float w_sum = d_row32_reduce_sum<Groups>(any_w ? 1.0f : 0.0f, sRed);
+                            const float w_sum = d_row32_reduce<Groups>(any_w ? 1.0f : 0.0f, sRed);
                             if (tx == 0u) sP[ty][0] = (w_sum > 0.0f) ? 1.0f : 0.0f;
                             __syncthreads();
                             const bool tile_active =
@@ -3478,7 +2886,7 @@ __global__ void finite_typed_kernel(uint32_t dtype, const void * __restrict__ x,
                                     uint64_t count, int32_t * __restrict__ invalid) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        if (!isfinite(d_load_scalar_as_f32(x, dtype, i))) atomicExch(invalid, 1);
+        if (!isfinite(load_scalar_as_f32(x, dtype, i))) atomicExch(invalid, 1);
     }
 }
 
@@ -3487,7 +2895,7 @@ __global__ void pack_validation_kernel(const int32_t * __restrict__ invalid,
                                        const void * __restrict__ objective,
                                        HostValidation * __restrict__ dst) {
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
-        const float loss = d_load_scalar_as_f32(objective, obj_dtype, 0ULL);
+        const float loss = load_scalar_as_f32(objective, obj_dtype, 0ULL);
         dst->failed = (*invalid != 0 || !isfinite(loss)) ? 1 : 0;
         dst->loss = loss;
     }
@@ -3501,8 +2909,8 @@ __global__ void scale_typed_inplace_kernel(uint32_t dtype, void * __restrict__ d
         if (dtype == HE_DTYPE_F32) {
             static_cast<float *>(data)[i] *= inv_world;
         } else {
-            const float v = d_load_scalar_as_f32(data, dtype, i);
-            d_store_f32_as_scalar(data, dtype, i, v * inv_world);
+            const float v = load_scalar_as_f32(data, dtype, i);
+            store_f32_as_scalar(data, dtype, i, v * inv_world);
         }
     }
 }
@@ -3534,12 +2942,6 @@ inline unsigned norm_block_threads(uint64_t cols) {
     return 256u;
 }
 
-inline unsigned reg_softmax_threads(uint64_t cols) {
-    if (cols <= 256) return 64u;
-    if (cols <= 512) return 128u;
-    return 256u;
-}
-
 inline bool can_softmax_vec4(uint64_t cols, const float *x, const float *mask,
                              const float *os, const float *om,
                              const float *ol, const float *oe) {
@@ -3563,33 +2965,25 @@ inline int launch_cast(hipStream_t stream, uint32_t src_dtype, uint32_t dst_dtyp
         dequant_block_kernel<<<blocks, kBlockSize, 0, stream>>>(
             src_dtype, dst_dtype, count, static_cast<const uint8_t *>(src), dst);
     } else if (src_dtype == HE_DTYPE_I32 && dst_dtype == HE_DTYPE_I64) {
-        cast_int32_int64_kernel<<<blocks, kBlockSize, 0, stream>>>(true, count, src, dst);
+        cast_fast_kernel<HE_DTYPE_I32, HE_DTYPE_I64><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_I64 && dst_dtype == HE_DTYPE_I32) {
-        cast_int32_int64_kernel<<<blocks, kBlockSize, 0, stream>>>(false, count, src, dst);
+        cast_fast_kernel<HE_DTYPE_I64, HE_DTYPE_I32><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_F16) {
-        cast_f32_to_f16_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const float *>(src), static_cast<uint16_t *>(dst));
+        cast_fast_kernel<HE_DTYPE_F32, HE_DTYPE_F16><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_F16 && dst_dtype == HE_DTYPE_F32) {
-        f16_to_f32_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const uint16_t *>(src), static_cast<float *>(dst));
+        cast_fast_kernel<HE_DTYPE_F16, HE_DTYPE_F32><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_BF16) {
-        cast_f32_to_bf16_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const float *>(src), static_cast<uint16_t *>(dst));
+        cast_fast_kernel<HE_DTYPE_F32, HE_DTYPE_BF16><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_BF16 && dst_dtype == HE_DTYPE_F32) {
-        bf16_to_f32_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const uint16_t *>(src), static_cast<float *>(dst));
+        cast_fast_kernel<HE_DTYPE_BF16, HE_DTYPE_F32><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_F8_E4M3) {
-        f32_to_f8_e4m3_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const float *>(src), static_cast<uint8_t *>(dst));
+        cast_fast_kernel<HE_DTYPE_F32, HE_DTYPE_F8_E4M3><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_F8_E4M3 && dst_dtype == HE_DTYPE_F32) {
-        f8_e4m3_to_f32_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const uint8_t *>(src), static_cast<float *>(dst));
+        cast_fast_kernel<HE_DTYPE_F8_E4M3, HE_DTYPE_F32><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_F8_E5M2) {
-        f32_to_f8_e5m2_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const float *>(src), static_cast<uint8_t *>(dst));
+        cast_fast_kernel<HE_DTYPE_F32, HE_DTYPE_F8_E5M2><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else if (src_dtype == HE_DTYPE_F8_E5M2 && dst_dtype == HE_DTYPE_F32) {
-        f8_e5m2_to_f32_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            count, static_cast<const uint8_t *>(src), static_cast<float *>(dst));
+        cast_fast_kernel<HE_DTYPE_F8_E5M2, HE_DTYPE_F32><<<blocks, kBlockSize, 0, stream>>>(count, src, dst);
     } else {
         cast_scalar_kernel<<<blocks, kBlockSize, 0, stream>>>(src_dtype, dst_dtype, count, src, dst);
     }
@@ -3602,15 +2996,15 @@ inline int launch_qmatmul(hipStream_t stream, const HemeSpec &s,
     const dim3 block(32u, 4u);
     const dim3 grid(grid_size((s.cols + 3ULL) / 4ULL), grid_size(s.rows));
     if (s.flags == HE_QUANT_Q4_0) {
-        qmatmul_q4_0_kernel<<<grid, block, 0, stream>>>(
+        qmatmul_block_kernel<HE_QUANT_Q4_0><<<grid, block, 0, stream>>>(
             s.rows, s.cols, s.inner, a_dtype, out_dtype,
             A, static_cast<const uint8_t *>(B), Out);
     } else if (s.flags == HE_QUANT_W4A16_NF4) {
-        qmatmul_nf4_kernel<<<grid, block, 0, stream>>>(
+        qmatmul_block_kernel<HE_QUANT_W4A16_NF4><<<grid, block, 0, stream>>>(
             s.rows, s.cols, s.inner, a_dtype, out_dtype,
             A, static_cast<const uint8_t *>(B), Out);
     } else if (s.flags == HE_QUANT_Q8_0) {
-        qmatmul_q8_0_kernel<<<grid, block, 0, stream>>>(
+        qmatmul_block_kernel<HE_QUANT_Q8_0><<<grid, block, 0, stream>>>(
             s.rows, s.cols, s.inner, a_dtype, out_dtype,
             A, static_cast<const uint8_t *>(B), Out);
     } else if (s.flags == HE_QUANT_W4A16_INT4) {
@@ -3691,41 +3085,21 @@ inline int launch_flash_attn_fwd(
     const dim3 block(32u, 4u);
     const uint32_t br = (Dh == 256u) ? 4u : ((Dh == 128u) ? 8u : 16u);
     const dim3 grid(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
-    if (Dh == 32u) {
+    auto run = [&](auto dh_tag) {
+        constexpr unsigned D = decltype(dh_tag)::value;
         if (interleaved) {
-            flash_attn_fwd_kernel<32u, true><<<grid, block, 0, stream>>>(
+            flash_attn_fwd_kernel<D, true><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
         } else {
-            flash_attn_fwd_kernel<32u, false><<<grid, block, 0, stream>>>(
+            flash_attn_fwd_kernel<D, false><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
         }
-    } else if (Dh == 64u) {
-        if (interleaved) {
-            flash_attn_fwd_kernel<64u, true><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
-        } else {
-            flash_attn_fwd_kernel<64u, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
-        }
-    } else if (Dh == 128u) {
-        if (interleaved) {
-            flash_attn_fwd_kernel<128u, true><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
-        } else {
-            flash_attn_fwd_kernel<128u, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
-        }
-    } else if (Dh == 256u) {
-        if (interleaved) {
-            flash_attn_fwd_kernel<256u, true><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
-        } else {
-            flash_attn_fwd_kernel<256u, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
-        }
-    } else {
-        return HE_INVALID;
-    }
+    };
+    if (Dh == 32u) run(std::integral_constant<unsigned, 32u>{});
+    else if (Dh == 64u) run(std::integral_constant<unsigned, 64u>{});
+    else if (Dh == 128u) run(std::integral_constant<unsigned, 128u>{});
+    else if (Dh == 256u) run(std::integral_constant<unsigned, 256u>{});
+    else return HE_INVALID;
     return hip_status(hipGetLastError());
 }
 
@@ -3921,33 +3295,7 @@ inline int launch_softmax_bwd_vec4(hipStream_t stream, uint64_t rows, uint64_t c
 
 namespace rocm_detail {
 
-enum class RocmBatchLayout { Paired, SharedRight, Irregular };
-
-inline RocmBatchLayout classify_batch_layout(const HemeSpec &s) {
-    uint64_t stride = 1;
-    bool paired = true, shared = true;
-    for (uint64_t i = s.rank; i-- > 0;) {
-        if (s.dims[i] == 1) continue;
-        if (s.left[i] != stride) return RocmBatchLayout::Irregular;
-        paired &= (s.right[i] == stride);
-        shared &= (s.right[i] == 0);
-        stride *= s.dims[i];
-    }
-    if (paired) return RocmBatchLayout::Paired;
-    return shared ? RocmBatchLayout::SharedRight : RocmBatchLayout::Irregular;
-}
-
-// --- Fusion pattern predicates ---
-
-inline bool is_right_scalar_op(const HemeSpec &s, uint64_t op, uint64_t n) {
-    if (s.op != op || s.count != n) return false;
-    if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0) return true;
-    return n == 1 && s.rank == 0;
-}
-
-inline bool is_flat_op(const HemeSpec &s, uint64_t op, uint64_t n) {
-    return s.op == op && s.count == n && s.rank == 0;
-}
+// --- ROCm-specific vectorized fusion predicates (general predicates come from `../common/patterns.hpp`) ---
 
 inline bool is_row_bcast_vec4(const HemeSpec &s, uint64_t op,
                               const float *a, const float *b, const float *out) {
@@ -3956,80 +3304,11 @@ inline bool is_row_bcast_vec4(const HemeSpec &s, uint64_t op,
            rocm_dev::aligned16(a) && rocm_dev::aligned16(b) && rocm_dev::aligned16(out);
 }
 
-inline bool is_row_bcast_2d(const HemeSpec &s, uint64_t op, uint64_t rows, uint64_t cols) {
-    if (s.op != op || s.count != rows * cols) return false;
-    if (rows == 1) return s.rank == 0;
-    return s.rank == 2 && s.dims[0] == rows && s.dims[1] == cols &&
-           s.left[0] == cols && s.left[1] == 1 && s.right[0] == 0 && s.right[1] == 1;
-}
-
 inline bool is_col_bcast_vec4(const HemeSpec &s, uint64_t op,
                               const float *a, const float *out) {
     return s.op == op && s.rank == 2 && s.left[0] == s.dims[1] && s.left[1] == 1 &&
            s.right[0] == 1 && s.right[1] == 0 && (s.dims[1] & 3ULL) == 0ULL &&
            rocm_dev::aligned16(a) && rocm_dev::aligned16(out);
-}
-
-inline bool match_transpose_spec(const HemeSpec &s, uint64_t &batches,
-                                 uint64_t &dst_rows, uint64_t &dst_cols) {
-    if (s.op != HE_GATHER) return false;
-    if (s.rank == 2 && s.left[0] == 1 && s.left[1] == s.dims[0]) {
-        batches = 1;
-        dst_rows = s.dims[0];
-        dst_cols = s.dims[1];
-        return true;
-    }
-    if (s.rank == 3 && s.left[1] == 1 && s.left[2] == s.dims[1] &&
-        s.left[0] == s.dims[1] * s.dims[2]) {
-        batches = s.dims[0];
-        dst_rows = s.dims[1];
-        dst_cols = s.dims[2];
-        return true;
-    }
-    return false;
-}
-
-inline bool match_permute_0213_spec(const HemeSpec &s, uint64_t &d0, uint64_t &d1,
-                                    uint64_t &d2, uint64_t &d3) {
-    if (s.op != HE_GATHER) return false;
-    if (s.rank == 4 && s.left[3] == 1 && s.left[1] == s.dims[3] &&
-        s.left[2] == s.dims[1] * s.dims[3] &&
-        s.left[0] == s.dims[1] * s.dims[2] * s.dims[3]) {
-        d0 = s.dims[0];
-        d1 = s.dims[1];
-        d2 = s.dims[2];
-        d3 = s.dims[3];
-        return true;
-    }
-    if (s.rank == 3 && s.left[2] == 1 && s.left[0] == s.dims[2] &&
-        s.left[1] == s.dims[0] * s.dims[2]) {
-        d0 = 1;
-        d1 = s.dims[0];
-        d2 = s.dims[1];
-        d3 = s.dims[2];
-        return true;
-    }
-    return false;
-}
-
-inline bool match_gqa_repeat_spec(const HemeSpec &s, uint64_t batches_q, uint64_t tk_dh,
-                                  uint64_t &kv_batches, uint64_t &group) {
-    if (s.op != HE_GATHER || s.count != batches_q * tk_dh) return false;
-    if (s.rank == 3 && s.dims[2] == tk_dh &&
-        s.left[0] == tk_dh && s.left[1] == 0 && s.left[2] == 1 &&
-        s.dims[1] > 1 && s.dims[0] * s.dims[1] == batches_q) {
-        kv_batches = s.dims[0];
-        group = s.dims[1];
-        return true;
-    }
-    if (s.rank == 2 && s.dims[1] == tk_dh &&
-        s.left[0] == 0 && s.left[1] == 1 &&
-        s.dims[0] == batches_q && batches_q > 1) {
-        kv_batches = 1;
-        group = batches_q;
-        return true;
-    }
-    return false;
 }
 
 // --- Bounded LRU HIP Graph Capture & Replay Cache ---
@@ -4315,19 +3594,19 @@ struct RocmScheduleState {
                 }
                 const uint64_t dst_size = sp.rows * sp.cols;
                 const uint64_t mm_batches = sp.count / dst_size;
-                const auto layout = mm_batches == 1 ? RocmBatchLayout::Paired
-                                                    : classify_batch_layout(sp);
+                const auto layout = mm_batches == 1 ? BatchLayout::Paired
+                                                    : batch_layout(sp);
                 if (uses_a) {
                     const bool shape_ok = (tr == sp.rows && tc == sp.inner);
                     const bool batch_ok = (tb == 1 && mm_batches == 1) ||
-                                          (tb == mm_batches && layout == RocmBatchLayout::Paired);
+                                          (tb == mm_batches && layout == BatchLayout::Paired);
                     if (!shape_ok || !batch_ok) ok = false;
                 }
                 if (uses_b) {
                     const bool shape_ok = (tr == sp.inner && tc == sp.cols);
                     const bool batch_ok =
-                        (tb == 1 && (mm_batches == 1 || layout == RocmBatchLayout::SharedRight)) ||
-                        (tb == mm_batches && layout == RocmBatchLayout::Paired);
+                        (tb == 1 && (mm_batches == 1 || layout == BatchLayout::SharedRight)) ||
+                        (tb == mm_batches && layout == BatchLayout::Paired);
                     if (!shape_ok || !batch_ok) ok = false;
                 }
             }
@@ -4351,7 +3630,7 @@ struct RocmScheduleState {
             const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
             if (Tk < 64) continue;
             const uint64_t batches = s_sc.count / (Tq * Tk);
-            if (batches == 0 || (batches > 1 && classify_batch_layout(s_sc) != RocmBatchLayout::Paired))
+            if (batches == 0 || (batches > 1 && batch_layout(s_sc) != BatchLayout::Paired))
                 continue;
             const uint64_t raw_a = eff_a[i], raw_b = eff_b[i];
             if (elide_transpose[raw_a] || !elide_transpose[raw_b]) continue;
@@ -4409,7 +3688,7 @@ struct RocmScheduleState {
                 elide_transpose[eff_b[hd_slot]] || sp_hd.rows != Tq ||
                 sp_hd.inner != Tk || sp_hd.cols != Dh ||
                 sp_hd.count != batches * Tq * Dh ||
-                (batches > 1 && classify_batch_layout(sp_hd) != RocmBatchLayout::Paired)) {
+                (batches > 1 && batch_layout(sp_hd) != BatchLayout::Paired)) {
                 continue;
             }
             const uint64_t v_slot = eff_b[hd_slot];
@@ -4517,7 +3796,7 @@ struct RocmScheduleState {
                     const auto &sp_b0 = slots[b0].spec;
                     if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
                         sp_b0.inner != Dh || sp_b0.count != s_sc.count ||
-                        (batches != 1 && classify_batch_layout(sp_b0) != RocmBatchLayout::Paired)) {
+                        (batches != 1 && batch_layout(sp_b0) != BatchLayout::Paired)) {
                         continue;
                     }
                     const uint64_t raw_b0b = eff_b[b0];
@@ -4539,7 +3818,7 @@ struct RocmScheduleState {
                         eff_a[eff_a[b[1]]] != exp_slot || eff_b[b[1]] != do_slot ||
                         sp_b1.rows != Tk || sp_b1.inner != Tq || sp_b1.cols != Dh ||
                         sp_b1.count != batches * Tk * Dh ||
-                        (batches != 1 && classify_batch_layout(sp_b1) != RocmBatchLayout::Paired)) {
+                        (batches != 1 && batch_layout(sp_b1) != BatchLayout::Paired)) {
                         continue;
                     }
                     const auto &sp_b2 = slots[b[2]].spec;
@@ -4578,7 +3857,7 @@ struct RocmScheduleState {
                         elide_transpose[eff_b[b[7]]] || eff_b[b[7]] != k_slot ||
                         sp_b7.rows != Tq || sp_b7.inner != Tk || sp_b7.cols != Dh ||
                         sp_b7.count != batches * Tq * Dh ||
-                        (batches != 1 && classify_batch_layout(sp_b7) != RocmBatchLayout::Paired)) {
+                        (batches != 1 && batch_layout(sp_b7) != BatchLayout::Paired)) {
                         continue;
                     }
                     const auto &sp_b8 = slots[b[8]].spec;
@@ -4586,7 +3865,7 @@ struct RocmScheduleState {
                         eff_a[eff_a[b[8]]] != q_slot || eff_b[b[8]] != b[6] ||
                         sp_b8.rows != Dh || sp_b8.inner != Tq || sp_b8.cols != Tk ||
                         sp_b8.count != batches * Dh * Tk ||
-                        (batches != 1 && classify_batch_layout(sp_b8) != RocmBatchLayout::Paired)) {
+                        (batches != 1 && batch_layout(sp_b8) != BatchLayout::Paired)) {
                         continue;
                     }
                     uint64_t tb9 = 0, tr9 = 0, tc9 = 0;
@@ -5380,7 +4659,7 @@ inline bool try_fuse_softmax(RocmScheduleState &st, uint64_t &i) {
         return true;
     }
 
-    const unsigned threads = rocm_dev::reg_softmax_threads(s.cols);
+    const unsigned threads = rocm_dev::norm_block_threads(s.cols);
     if (s.cols > 8ULL * threads) return false;
     st.elide_if_dead(i, n1);
     st.error = rocm_dev::launch_log_softmax_reg(st.stream, s, rows, threads, x_ptr, log_dst, exp_dst);
@@ -6336,6 +5615,30 @@ inline int rccl_comm_destroy(void *comm) {
     return status_out;
 }
 
+template <class RocmRuntime, class GroupFn, class PostFn>
+inline int rccl_run_local_group(RocmRuntime **runtimes, size_t world_size,
+                                GroupFn &&group_fn, PostFn &&post_fn) {
+    std::vector<ncclComm_t> comms;
+    HE_TRY(rccl_resolve_local_comms(runtimes, world_size, comms));
+    for (size_t r = 0; r < world_size; ++r) HE_TRY(runtimes[r]->begin_comm());
+    if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
+    const bool ok = group_fn(comms);
+    if (ncclGroupEnd() != ncclSuccess || !ok) return HE_DEVICE;
+    HE_TRY(post_fn());
+    for (size_t r = 0; r < world_size; ++r) HE_TRY(runtimes[r]->end_comm());
+    return HE_OK;
+}
+
+template <class RocmRuntime>
+inline int rccl_copy_self(RocmRuntime *rt, const void *src, void *dst, uint64_t bytes) {
+    if (src == dst || bytes == 0) return HE_OK;
+    HE_TRY(rt->activate());
+    HE_TRY(rocm_dev::hip_status(
+        hipMemcpyAsync(dst, src, static_cast<size_t>(bytes),
+                       hipMemcpyDeviceToDevice, rt->stream)));
+    return rt->sync();
+}
+
 template <class RocmRuntime>
 inline int rccl_allreduce_mean(RocmRuntime **runtimes, float **buffers,
                                size_t world_size, uint64_t count) {
@@ -6348,32 +5651,27 @@ inline int rccl_allreduce_mean(RocmRuntime **runtimes, float **buffers,
     bool needs_scale = false;
     (void)rccl_redop_for(HE_REDUCE_OP_MEAN, redop, needs_scale);
 
-    std::vector<ncclComm_t> comms;
-    HE_TRY(rccl_resolve_local_comms(runtimes, world_size, comms));
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->begin_comm());
-    }
-    if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
-            ncclAllReduce(buffers[r], buffers[r], static_cast<size_t>(count),
-                          ncclFloat32, redop, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
-            (void)ncclGroupEnd();
-            return HE_DEVICE;
-        }
-    }
-    if (ncclGroupEnd() != ncclSuccess) return HE_DEVICE;
-    if (needs_scale) {
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(rccl_scale_post_mean(runtimes[r]->device, runtimes[r]->comm_stream,
-                                        HE_DTYPE_F32, buffers[r], count,
-                                        static_cast<int>(world_size)));
-        }
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->end_comm());
-    }
-    return HE_OK;
+    return rccl_run_local_group(
+        runtimes, world_size,
+        [&](const std::vector<ncclComm_t> &comms) {
+            for (size_t r = 0; r < world_size; ++r) {
+                if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
+                    ncclAllReduce(buffers[r], buffers[r], static_cast<size_t>(count),
+                                  ncclFloat32, redop, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        [&]() -> int {
+            if (!needs_scale) return HE_OK;
+            for (size_t r = 0; r < world_size; ++r) {
+                HE_TRY(rccl_scale_post_mean(runtimes[r]->device, runtimes[r]->comm_stream,
+                                            HE_DTYPE_F32, buffers[r], count,
+                                            static_cast<int>(world_size)));
+            }
+            return HE_OK;
+        });
 }
 
 template <class RocmRuntime>
@@ -6427,37 +5725,32 @@ inline int rccl_collective_allreduce(void *comm, RocmRuntime **runtimes, void *c
     }
     if (world_size <= 1) return HE_OK;
 
-    std::vector<ncclComm_t> comms;
-    HE_TRY(rccl_resolve_local_comms(runtimes, world_size, comms));
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->begin_comm());
-    }
-    if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
-    for (size_t s = 0; s < slot_count; ++s) {
-        for (size_t r = 0; r < world_size; ++r) {
-            if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
-                ncclAllReduce(buffers[r * slot_count + s], buffers[r * slot_count + s],
-                              static_cast<size_t>(counts[s]), rccl_dts[s], redop,
-                              comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
-                (void)ncclGroupEnd();
-                return HE_DEVICE;
+    return rccl_run_local_group(
+        runtimes, world_size,
+        [&](const std::vector<ncclComm_t> &comms) {
+            for (size_t s = 0; s < slot_count; ++s) {
+                for (size_t r = 0; r < world_size; ++r) {
+                    if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
+                        ncclAllReduce(buffers[r * slot_count + s], buffers[r * slot_count + s],
+                                      static_cast<size_t>(counts[s]), rccl_dts[s], redop,
+                                      comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
+                        return false;
+                    }
+                }
             }
-        }
-    }
-    if (ncclGroupEnd() != ncclSuccess) return HE_DEVICE;
-    if (needs_scale) {
-        for (size_t s = 0; s < slot_count; ++s) {
-            for (size_t r = 0; r < world_size; ++r) {
-                HE_TRY(rccl_scale_post_mean(runtimes[r]->device, runtimes[r]->comm_stream,
-                                            dtypes[s], buffers[r * slot_count + s],
-                                            counts[s], static_cast<int>(world_size)));
+            return true;
+        },
+        [&]() -> int {
+            if (!needs_scale) return HE_OK;
+            for (size_t s = 0; s < slot_count; ++s) {
+                for (size_t r = 0; r < world_size; ++r) {
+                    HE_TRY(rccl_scale_post_mean(runtimes[r]->device, runtimes[r]->comm_stream,
+                                                dtypes[s], buffers[r * slot_count + s],
+                                                counts[s], static_cast<int>(world_size)));
+                }
             }
-        }
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->end_comm());
-    }
-    return HE_OK;
+            return HE_OK;
+        });
 }
 
 template <class RocmRuntime>
@@ -6487,25 +5780,19 @@ inline int rccl_collective_broadcast(void *comm, RocmRuntime **runtimes, void **
     }
     if (world_size <= 1) return HE_OK;
 
-    std::vector<ncclComm_t> comms;
-    HE_TRY(rccl_resolve_local_comms(runtimes, world_size, comms));
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->begin_comm());
-    }
-    if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
-            ncclBroadcast(buffers[r], buffers[r], static_cast<size_t>(count),
-                          dt, root, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
-            (void)ncclGroupEnd();
-            return HE_DEVICE;
-        }
-    }
-    if (ncclGroupEnd() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->end_comm());
-    }
-    return HE_OK;
+    return rccl_run_local_group(
+        runtimes, world_size,
+        [&](const std::vector<ncclComm_t> &comms) {
+            for (size_t r = 0; r < world_size; ++r) {
+                if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
+                    ncclBroadcast(buffers[r], buffers[r], static_cast<size_t>(count),
+                                  dt, root, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        []() { return HE_OK; });
 }
 
 template <class RocmRuntime>
@@ -6534,37 +5821,24 @@ inline int rccl_collective_allgather(void *comm, RocmRuntime **runtimes, void *c
         if (!runtimes[r] || !send_bufs[r] || !recv_bufs[r]) return HE_INVALID;
     }
     if (world_size == 1) {
-        if (send_bufs[0] != recv_bufs[0]) {
-            uint64_t bytes = 0;
-            if (!dtype_byte_size(dtype, send_count, bytes)) return HE_INVALID;
-            HE_TRY(runtimes[0]->activate());
-            HE_TRY(rocm_dev::hip_status(
-                hipMemcpyAsync(recv_bufs[0], send_bufs[0], static_cast<size_t>(bytes),
-                               hipMemcpyDeviceToDevice, runtimes[0]->stream)));
-            return runtimes[0]->sync();
-        }
-        return HE_OK;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, send_count, bytes)) return HE_INVALID;
+        return rccl_copy_self(runtimes[0], send_bufs[0], recv_bufs[0], bytes);
     }
 
-    std::vector<ncclComm_t> comms;
-    HE_TRY(rccl_resolve_local_comms(runtimes, world_size, comms));
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->begin_comm());
-    }
-    if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
-            ncclAllGather(send_bufs[r], recv_bufs[r], static_cast<size_t>(send_count),
-                          dt, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
-            (void)ncclGroupEnd();
-            return HE_DEVICE;
-        }
-    }
-    if (ncclGroupEnd() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->end_comm());
-    }
-    return HE_OK;
+    return rccl_run_local_group(
+        runtimes, world_size,
+        [&](const std::vector<ncclComm_t> &comms) {
+            for (size_t r = 0; r < world_size; ++r) {
+                if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
+                    ncclAllGather(send_bufs[r], recv_bufs[r], static_cast<size_t>(send_count),
+                                  dt, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        []() { return HE_OK; });
 }
 
 template <class RocmRuntime>
@@ -6601,44 +5875,32 @@ inline int rccl_collective_reduce_scatter(void *comm, RocmRuntime **runtimes,
         if (!runtimes[r] || !send_bufs[r] || !recv_bufs[r]) return HE_INVALID;
     }
     if (world_size == 1) {
-        if (send_bufs[0] != recv_bufs[0]) {
-            uint64_t bytes = 0;
-            if (!dtype_byte_size(dtype, recv_count, bytes)) return HE_INVALID;
-            HE_TRY(runtimes[0]->activate());
-            HE_TRY(rocm_dev::hip_status(
-                hipMemcpyAsync(recv_bufs[0], send_bufs[0], static_cast<size_t>(bytes),
-                               hipMemcpyDeviceToDevice, runtimes[0]->stream)));
-            return runtimes[0]->sync();
-        }
-        return HE_OK;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, recv_count, bytes)) return HE_INVALID;
+        return rccl_copy_self(runtimes[0], send_bufs[0], recv_bufs[0], bytes);
     }
 
-    std::vector<ncclComm_t> comms;
-    HE_TRY(rccl_resolve_local_comms(runtimes, world_size, comms));
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->begin_comm());
-    }
-    if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
-            ncclReduceScatter(send_bufs[r], recv_bufs[r], static_cast<size_t>(recv_count),
-                              dt, redop, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
-            (void)ncclGroupEnd();
-            return HE_DEVICE;
-        }
-    }
-    if (ncclGroupEnd() != ncclSuccess) return HE_DEVICE;
-    if (needs_scale) {
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(rccl_scale_post_mean(runtimes[r]->device, runtimes[r]->comm_stream,
-                                        dtype, recv_bufs[r], recv_count,
-                                        static_cast<int>(world_size)));
-        }
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->end_comm());
-    }
-    return HE_OK;
+    return rccl_run_local_group(
+        runtimes, world_size,
+        [&](const std::vector<ncclComm_t> &comms) {
+            for (size_t r = 0; r < world_size; ++r) {
+                if (hipSetDevice(runtimes[r]->device) != hipSuccess ||
+                    ncclReduceScatter(send_bufs[r], recv_bufs[r], static_cast<size_t>(recv_count),
+                                      dt, redop, comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        [&]() -> int {
+            if (!needs_scale) return HE_OK;
+            for (size_t r = 0; r < world_size; ++r) {
+                HE_TRY(rccl_scale_post_mean(runtimes[r]->device, runtimes[r]->comm_stream,
+                                            dtype, recv_bufs[r], recv_count,
+                                            static_cast<int>(world_size)));
+            }
+            return HE_OK;
+        });
 }
 
 template <class RocmRuntime>
@@ -6684,45 +5946,29 @@ inline int rccl_collective_alltoall(void *comm, RocmRuntime **runtimes, void *co
         if (!runtimes[r] || !send_bufs[r] || !recv_bufs[r]) return HE_INVALID;
     }
     if (world_size == 1) {
-        if (send_bufs[0] != recv_bufs[0]) {
-            HE_TRY(runtimes[0]->activate());
-            HE_TRY(rocm_dev::hip_status(
-                hipMemcpyAsync(recv_bufs[0], send_bufs[0], static_cast<size_t>(chunk_bytes),
-                               hipMemcpyDeviceToDevice, runtimes[0]->stream)));
-            return runtimes[0]->sync();
-        }
-        return HE_OK;
+        return rccl_copy_self(runtimes[0], send_bufs[0], recv_bufs[0], chunk_bytes);
     }
 
-    std::vector<ncclComm_t> comms;
-    HE_TRY(rccl_resolve_local_comms(runtimes, world_size, comms));
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->begin_comm());
-    }
-    if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        if (hipSetDevice(runtimes[r]->device) != hipSuccess) {
-            (void)ncclGroupEnd();
-            return HE_DEVICE;
-        }
-        const auto *sbase = static_cast<const uint8_t *>(send_bufs[r]);
-        auto *rbase = static_cast<uint8_t *>(recv_bufs[r]);
-        for (size_t p = 0; p < world_size; ++p) {
-            const size_t off = p * static_cast<size_t>(chunk_bytes);
-            if (ncclSend(sbase + off, static_cast<size_t>(chunk_elems), dt, static_cast<int>(p),
-                         comms[r], runtimes[r]->comm_stream) != ncclSuccess ||
-                ncclRecv(rbase + off, static_cast<size_t>(chunk_elems), dt, static_cast<int>(p),
-                         comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
-                (void)ncclGroupEnd();
-                return HE_DEVICE;
+    return rccl_run_local_group(
+        runtimes, world_size,
+        [&](const std::vector<ncclComm_t> &comms) {
+            for (size_t r = 0; r < world_size; ++r) {
+                if (hipSetDevice(runtimes[r]->device) != hipSuccess) return false;
+                const auto *sbase = static_cast<const uint8_t *>(send_bufs[r]);
+                auto *rbase = static_cast<uint8_t *>(recv_bufs[r]);
+                for (size_t p = 0; p < world_size; ++p) {
+                    const size_t off = p * static_cast<size_t>(chunk_bytes);
+                    if (ncclSend(sbase + off, static_cast<size_t>(chunk_elems), dt, static_cast<int>(p),
+                                 comms[r], runtimes[r]->comm_stream) != ncclSuccess ||
+                        ncclRecv(rbase + off, static_cast<size_t>(chunk_elems), dt, static_cast<int>(p),
+                                 comms[r], runtimes[r]->comm_stream) != ncclSuccess) {
+                        return false;
+                    }
+                }
             }
-        }
-    }
-    if (ncclGroupEnd() != ncclSuccess) return HE_DEVICE;
-    for (size_t r = 0; r < world_size; ++r) {
-        HE_TRY(runtimes[r]->end_comm());
-    }
-    return HE_OK;
+            return true;
+        },
+        []() { return HE_OK; });
 }
 
 template <class RocmRuntime>
@@ -7078,45 +6324,28 @@ struct Rocm {
 
     // --- Capture-safe reusable scratch allocators ---
 
-    int ensure_cast_scratch(size_t need_a_bytes, size_t need_b_bytes) {
-        if (cast_a_bytes >= need_a_bytes && cast_b_bytes >= need_b_bytes) return HE_OK;
+    template <typename T>
+    int grow_dev_buf(T *&ptr, size_t &cap, size_t need) {
+        if (need == 0 || cap >= need) return HE_OK;
         if (is_capturing()) return HE_ALLOC;
-        if (cast_a_bytes < need_a_bytes) {
-            if (cast_a) {
-                invalidate_caches();
-                (void)hipFree(cast_a);
-                cast_a = nullptr;
-                cast_a_bytes = 0;
-            }
-            HE_TRY(rocm_dev::hip_status(hipMalloc(&cast_a, need_a_bytes)));
-            cast_a_bytes = need_a_bytes;
+        if (ptr) {
+            invalidate_caches();
+            (void)hipFree(ptr);
+            ptr = nullptr;
+            cap = 0;
         }
-        if (cast_b_bytes < need_b_bytes) {
-            if (cast_b) {
-                invalidate_caches();
-                (void)hipFree(cast_b);
-                cast_b = nullptr;
-                cast_b_bytes = 0;
-            }
-            HE_TRY(rocm_dev::hip_status(hipMalloc(&cast_b, need_b_bytes)));
-            cast_b_bytes = need_b_bytes;
-        }
+        HE_TRY(rocm_dev::hip_status(hipMalloc(reinterpret_cast<void **>(&ptr), need)));
+        cap = need;
         return HE_OK;
     }
 
+    int ensure_cast_scratch(size_t need_a_bytes, size_t need_b_bytes) {
+        HE_TRY(grow_dev_buf(cast_a, cast_a_bytes, need_a_bytes));
+        return grow_dev_buf(cast_b, cast_b_bytes, need_b_bytes);
+    }
+
     int ensure_gemm_out_scratch(size_t need_bytes) {
-        if (need_bytes == 0 || gemm_out_bytes >= need_bytes) return HE_OK;
-        if (is_capturing()) return HE_ALLOC;
-        if (gemm_out_f32) {
-            invalidate_caches();
-            (void)hipFree(gemm_out_f32);
-            gemm_out_f32 = nullptr;
-            gemm_out_bytes = 0;
-        }
-        HE_TRY(rocm_dev::hip_status(
-            hipMalloc(reinterpret_cast<void **>(&gemm_out_f32), need_bytes)));
-        gemm_out_bytes = need_bytes;
-        return HE_OK;
+        return grow_dev_buf(gemm_out_f32, gemm_out_bytes, need_bytes);
     }
 
     int ensure_f32_tmp(size_t needed_floats) {
@@ -7225,13 +6454,13 @@ struct Rocm {
             rocm_dev::grid_size((cnt + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
         auto *fdst = static_cast<float *>(scratch);
         if (math_mode == HE_MATH_TF32) {
-            rocm_dev::round_f32_to_tf32_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+            rocm_dev::round_f32_kernel<HE_MATH_TF32><<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
                 cnt, fsrc, fdst);
         } else if (math_mode == HE_MATH_FP8_E4M3) {
-            rocm_dev::round_f32_to_f8_e4m3_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+            rocm_dev::round_f32_kernel<HE_MATH_FP8_E4M3><<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
                 cnt, fsrc, fdst);
         } else if (math_mode == HE_MATH_FP8_E5M2) {
-            rocm_dev::round_f32_to_f8_e5m2_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+            rocm_dev::round_f32_kernel<HE_MATH_FP8_E5M2><<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
                 cnt, fsrc, fdst);
         } else {
             out_ptr = fsrc;
@@ -7245,7 +6474,6 @@ struct Rocm {
     int launch_matmul_typed(const HemeSpec &s, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
                             const void *a, const void *b, void *out,
                             bool trans_a = false, bool trans_b = false) {
-        const rocblas_int m = static_cast<rocblas_int>(s.rows);
         const rocblas_int n = static_cast<rocblas_int>(s.cols);
         const rocblas_int k = static_cast<rocblas_int>(s.inner);
         const uint64_t lhs_elems = s.rows * s.inner;
@@ -7265,62 +6493,67 @@ struct Rocm {
 
         // Row-major C[rows, n] = op(A)[rows, k] * op(B)[k, n]
         // becomes col-major C^T[n, rows] = op(B)^T[n, k] * op(A)^T[k, rows].
-        auto run_single = [&](const void *lhs, const void *rhs, void *dst,
-                              uint64_t eff_rows) -> int {
+        auto run_gemm = [&](const void *lhs, const void *rhs, void *dst,
+                            uint64_t eff_rows, uint64_t bc_u64, bool batched) -> int {
             const rocblas_int rm = static_cast<rocblas_int>(eff_rows);
             const rocblas_int lda = trans_a ? rm : k;
-            const uint64_t a_cnt = eff_rows * s.inner;
-            const uint64_t b_cnt = s.inner * s.cols;
-            const uint64_t o_cnt = eff_rows * s.cols;
+            const rocblas_int bc = static_cast<rocblas_int>(bc_u64);
+            const rocblas_stride sa = static_cast<rocblas_stride>(lhs_elems);
+            const rocblas_stride sb = static_cast<rocblas_stride>(rhs_elems);
+            const rocblas_stride sc = static_cast<rocblas_stride>(dst_elems);
+            const uint64_t a_cnt = bc_u64 * eff_rows * s.inner;
+            const uint64_t b_cnt = bc_u64 * s.inner * s.cols;
+            const uint64_t o_cnt = bc_u64 * eff_rows * s.cols;
 
-            if (native_half) {
-                const rocblas_datatype in_rb = rb_dtype_for(a_dt);
-                if (out_dt == HE_DTYPE_F32 || out_dt == a_dt) {
-                    const rocblas_datatype out_rb = rb_dtype_for(out_dt);
-                    const rocblas_status st = rocblas_gemm_ex(
+            auto emit_ex = [&](const void *rhs_p, const void *lhs_p, rocblas_datatype in_rb,
+                               void *dst_p, rocblas_datatype out_rb) -> rocblas_status {
+                if (batched) {
+                    return rocblas_gemm_strided_batched_ex(
                         blas, op_b, op_a, n, rm, k, &alpha,
-                        rhs, in_rb, ldb, lhs, in_rb, lda, &beta,
-                        dst, out_rb, n, dst, out_rb, n,
-                        rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
+                        rhs_p, in_rb, ldb, sb, lhs_p, in_rb, lda, sa, &beta,
+                        dst_p, out_rb, n, sc, dst_p, out_rb, n, sc,
+                        bc, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
+                }
+                return rocblas_gemm_ex(
+                    blas, op_b, op_a, n, rm, k, &alpha,
+                    rhs_p, in_rb, ldb, lhs_p, in_rb, lda, &beta,
+                    dst_p, out_rb, n, dst_p, out_rb, n,
+                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
+            };
+            auto emit_sgemm = [&](const float *fb, const float *fa, float *dst_p) -> rocblas_status {
+                if (batched) {
+                    return rocblas_sgemm_strided_batched(
+                        blas, op_b, op_a, n, rm, k, &alpha,
+                        fb, ldb, sb, fa, lda, sa, &beta, dst_p, n, sc, bc);
+                }
+                return rocblas_sgemm(blas, op_b, op_a, n, rm, k, &alpha,
+                                     fb, ldb, fa, lda, &beta, dst_p, n);
+            };
+
+            if (native_half || f32_to_half) {
+                const uint32_t half_dt = native_half
+                    ? a_dt
+                    : ((math_mode == HE_MATH_FP16) ? HE_DTYPE_F16 : HE_DTYPE_BF16);
+                const rocblas_datatype in_rb = rb_dtype_for(half_dt);
+                const void *lhs_h = lhs;
+                const void *rhs_h = rhs;
+                if (!native_half) {
+                    HE_TRY(ensure_cast_scratch(static_cast<size_t>(a_cnt) * sizeof(uint16_t),
+                                               static_cast<size_t>(b_cnt) * sizeof(uint16_t)));
+                    HE_TRY(rocm_dev::launch_cast(stream, HE_DTYPE_F32, half_dt, a_cnt, lhs, cast_a));
+                    HE_TRY(rocm_dev::launch_cast(stream, HE_DTYPE_F32, half_dt, b_cnt, rhs, cast_b));
+                    lhs_h = cast_a;
+                    rhs_h = cast_b;
+                }
+                if (out_dt == HE_DTYPE_F32 || out_dt == half_dt) {
+                    const rocblas_status st = emit_ex(rhs_h, lhs_h, in_rb, dst, rb_dtype_for(out_dt));
                     if (st == rocblas_status_success) return HE_OK;
                     if (out_dt == HE_DTYPE_F32) return HE_BLAS;
                 }
                 HE_TRY(ensure_gemm_out_scratch(static_cast<size_t>(o_cnt) * sizeof(float)));
-                const rocblas_status st = rocblas_gemm_ex(
-                    blas, op_b, op_a, n, rm, k, &alpha,
-                    rhs, in_rb, ldb, lhs, in_rb, lda, &beta,
-                    gemm_out_f32, rocblas_datatype_f32_r, n,
-                    gemm_out_f32, rocblas_datatype_f32_r, n,
-                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
-                if (st != rocblas_status_success) return HE_BLAS;
-                return rocm_dev::launch_cast(stream, HE_DTYPE_F32, out_dt, o_cnt, gemm_out_f32, dst);
-            }
-
-            if (f32_to_half) {
-                const uint32_t cast_dt = (math_mode == HE_MATH_FP16) ? HE_DTYPE_F16 : HE_DTYPE_BF16;
-                const rocblas_datatype in_rb = rb_dtype_for(cast_dt);
-                HE_TRY(ensure_cast_scratch(static_cast<size_t>(a_cnt) * sizeof(uint16_t),
-                                           static_cast<size_t>(b_cnt) * sizeof(uint16_t)));
-                HE_TRY(rocm_dev::launch_cast(stream, HE_DTYPE_F32, cast_dt, a_cnt, lhs, cast_a));
-                HE_TRY(rocm_dev::launch_cast(stream, HE_DTYPE_F32, cast_dt, b_cnt, rhs, cast_b));
-                if (out_dt == HE_DTYPE_F32 || out_dt == cast_dt) {
-                    const rocblas_datatype out_rb = rb_dtype_for(out_dt);
-                    const rocblas_status st = rocblas_gemm_ex(
-                        blas, op_b, op_a, n, rm, k, &alpha,
-                        cast_b, in_rb, ldb, cast_a, in_rb, lda, &beta,
-                        dst, out_rb, n, dst, out_rb, n,
-                        rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
-                    if (st == rocblas_status_success) return HE_OK;
-                    if (out_dt == HE_DTYPE_F32) return HE_BLAS;
+                if (emit_ex(rhs_h, lhs_h, in_rb, gemm_out_f32, rocblas_datatype_f32_r) != rocblas_status_success) {
+                    return HE_BLAS;
                 }
-                HE_TRY(ensure_gemm_out_scratch(static_cast<size_t>(o_cnt) * sizeof(float)));
-                const rocblas_status st = rocblas_gemm_ex(
-                    blas, op_b, op_a, n, rm, k, &alpha,
-                    cast_b, in_rb, ldb, cast_a, in_rb, lda, &beta,
-                    gemm_out_f32, rocblas_datatype_f32_r, n,
-                    gemm_out_f32, rocblas_datatype_f32_r, n,
-                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
-                if (st != rocblas_status_success) return HE_BLAS;
                 return rocm_dev::launch_cast(stream, HE_DTYPE_F32, out_dt, o_cnt, gemm_out_f32, dst);
             }
 
@@ -7336,113 +6569,24 @@ struct Rocm {
             HE_TRY(prepare_f32_gemm_operand(b_dt, b_cnt, rhs, cast_b, fb));
 
             if (out_dt == HE_DTYPE_F32) {
-                const rocblas_status st = rocblas_sgemm(
-                    blas, op_b, op_a, n, rm, k, &alpha,
-                    fb, ldb, fa, lda, &beta, static_cast<float *>(dst), n);
-                return st == rocblas_status_success ? HE_OK : HE_BLAS;
+                return emit_sgemm(fb, fa, static_cast<float *>(dst)) == rocblas_status_success
+                    ? HE_OK : HE_BLAS;
             }
             HE_TRY(ensure_gemm_out_scratch(static_cast<size_t>(o_cnt) * sizeof(float)));
-            const rocblas_status st = rocblas_sgemm(
-                blas, op_b, op_a, n, rm, k, &alpha,
-                fb, ldb, fa, lda, &beta, gemm_out_f32, n);
-            if (st != rocblas_status_success) return HE_BLAS;
+            if (emit_sgemm(fb, fa, gemm_out_f32) != rocblas_status_success) return HE_BLAS;
             return rocm_dev::launch_cast(stream, HE_DTYPE_F32, out_dt, o_cnt, gemm_out_f32, dst);
         };
 
-        if (batches == 1) return run_single(a, b, out, s.rows);
+        if (batches == 1) return run_gemm(a, b, out, s.rows, 1ULL, false);
 
-        const RocmBatchLayout layout = classify_batch_layout(s);
-        if (layout == RocmBatchLayout::SharedRight && !trans_a &&
+        const BatchLayout layout = batch_layout(s);
+        if (layout == BatchLayout::SharedRight && !trans_a &&
             batches <= static_cast<uint64_t>(INT_MAX) / s.rows) {
-            return run_single(a, b, out, batches * s.rows);
+            return run_gemm(a, b, out, batches * s.rows, 1ULL, false);
         }
 
-        if (layout == RocmBatchLayout::Paired && batches <= static_cast<uint64_t>(INT_MAX)) {
-            const rocblas_int bc = static_cast<rocblas_int>(batches);
-            const rocblas_int lda = trans_a ? m : k;
-            const rocblas_stride sa = static_cast<rocblas_stride>(lhs_elems);
-            const rocblas_stride sb = static_cast<rocblas_stride>(rhs_elems);
-            const rocblas_stride sc = static_cast<rocblas_stride>(dst_elems);
-            const uint64_t a_cnt = batches * lhs_elems;
-            const uint64_t b_cnt = batches * rhs_elems;
-            const uint64_t o_cnt = batches * dst_elems;
-
-            if (native_half) {
-                const rocblas_datatype in_rb = rb_dtype_for(a_dt);
-                if (out_dt == HE_DTYPE_F32 || out_dt == a_dt) {
-                    const rocblas_datatype out_rb = rb_dtype_for(out_dt);
-                    const rocblas_status st = rocblas_gemm_strided_batched_ex(
-                        blas, op_b, op_a, n, m, k, &alpha,
-                        b, in_rb, ldb, sb, a, in_rb, lda, sa, &beta,
-                        out, out_rb, n, sc, out, out_rb, n, sc,
-                        bc, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
-                    if (st == rocblas_status_success) return HE_OK;
-                    if (out_dt == HE_DTYPE_F32) return HE_BLAS;
-                }
-                HE_TRY(ensure_gemm_out_scratch(static_cast<size_t>(o_cnt) * sizeof(float)));
-                const rocblas_status st = rocblas_gemm_strided_batched_ex(
-                    blas, op_b, op_a, n, m, k, &alpha,
-                    b, in_rb, ldb, sb, a, in_rb, lda, sa, &beta,
-                    gemm_out_f32, rocblas_datatype_f32_r, n, sc,
-                    gemm_out_f32, rocblas_datatype_f32_r, n, sc,
-                    bc, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
-                if (st != rocblas_status_success) return HE_BLAS;
-                return rocm_dev::launch_cast(stream, HE_DTYPE_F32, out_dt, o_cnt, gemm_out_f32, out);
-            }
-
-            if (f32_to_half) {
-                const uint32_t cast_dt = (math_mode == HE_MATH_FP16) ? HE_DTYPE_F16 : HE_DTYPE_BF16;
-                const rocblas_datatype in_rb = rb_dtype_for(cast_dt);
-                HE_TRY(ensure_cast_scratch(static_cast<size_t>(a_cnt) * sizeof(uint16_t),
-                                           static_cast<size_t>(b_cnt) * sizeof(uint16_t)));
-                HE_TRY(rocm_dev::launch_cast(stream, HE_DTYPE_F32, cast_dt, a_cnt, a, cast_a));
-                HE_TRY(rocm_dev::launch_cast(stream, HE_DTYPE_F32, cast_dt, b_cnt, b, cast_b));
-                if (out_dt == HE_DTYPE_F32 || out_dt == cast_dt) {
-                    const rocblas_datatype out_rb = rb_dtype_for(out_dt);
-                    const rocblas_status st = rocblas_gemm_strided_batched_ex(
-                        blas, op_b, op_a, n, m, k, &alpha,
-                        cast_b, in_rb, ldb, sb, cast_a, in_rb, lda, sa, &beta,
-                        out, out_rb, n, sc, out, out_rb, n, sc,
-                        bc, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
-                    if (st == rocblas_status_success) return HE_OK;
-                    if (out_dt == HE_DTYPE_F32) return HE_BLAS;
-                }
-                HE_TRY(ensure_gemm_out_scratch(static_cast<size_t>(o_cnt) * sizeof(float)));
-                const rocblas_status st = rocblas_gemm_strided_batched_ex(
-                    blas, op_b, op_a, n, m, k, &alpha,
-                    cast_b, in_rb, ldb, sb, cast_a, in_rb, lda, sa, &beta,
-                    gemm_out_f32, rocblas_datatype_f32_r, n, sc,
-                    gemm_out_f32, rocblas_datatype_f32_r, n, sc,
-                    bc, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0u);
-                if (st != rocblas_status_success) return HE_BLAS;
-                return rocm_dev::launch_cast(stream, HE_DTYPE_F32, out_dt, o_cnt, gemm_out_f32, out);
-            }
-
-            const bool need_a = (a_dt != HE_DTYPE_F32) || (math_mode != HE_MATH_PEDANTIC_F32);
-            const bool need_b = (b_dt != HE_DTYPE_F32) || (math_mode != HE_MATH_PEDANTIC_F32);
-            if (need_a || need_b) {
-                HE_TRY(ensure_cast_scratch(need_a ? static_cast<size_t>(a_cnt) * sizeof(float) : 0,
-                                           need_b ? static_cast<size_t>(b_cnt) * sizeof(float) : 0));
-            }
-            const float *fa = nullptr;
-            const float *fb = nullptr;
-            HE_TRY(prepare_f32_gemm_operand(a_dt, a_cnt, a, cast_a, fa));
-            HE_TRY(prepare_f32_gemm_operand(b_dt, b_cnt, b, cast_b, fb));
-
-            if (out_dt == HE_DTYPE_F32) {
-                const rocblas_status st = rocblas_sgemm_strided_batched(
-                    blas, op_b, op_a, n, m, k, &alpha,
-                    fb, ldb, sb, fa, lda, sa, &beta,
-                    static_cast<float *>(out), n, sc, bc);
-                return st == rocblas_status_success ? HE_OK : HE_BLAS;
-            }
-            HE_TRY(ensure_gemm_out_scratch(static_cast<size_t>(o_cnt) * sizeof(float)));
-            const rocblas_status st = rocblas_sgemm_strided_batched(
-                blas, op_b, op_a, n, m, k, &alpha,
-                fb, ldb, sb, fa, lda, sa, &beta,
-                gemm_out_f32, n, sc, bc);
-            if (st != rocblas_status_success) return HE_BLAS;
-            return rocm_dev::launch_cast(stream, HE_DTYPE_F32, out_dt, o_cnt, gemm_out_f32, out);
+        if (layout == BatchLayout::Paired && batches <= static_cast<uint64_t>(INT_MAX)) {
+            return run_gemm(a, b, out, s.rows, batches, true);
         }
 
         uint64_t a_mat_b = 0, b_mat_b = 0, o_mat_b = 0;
@@ -7455,7 +6599,7 @@ struct Rocm {
         for (uint64_t bi = 0; bi < batches; ++bi) {
             const void *lhs = a_u8 + offset(s, bi, s.left) * a_mat_b;
             const void *rhs = b_u8 + offset(s, bi, s.right) * b_mat_b;
-            HE_TRY(run_single(lhs, rhs, o_u8 + bi * o_mat_b, s.rows));
+            HE_TRY(run_gemm(lhs, rhs, o_u8 + bi * o_mat_b, s.rows, 1ULL, false));
         }
         return HE_OK;
     }
@@ -7739,33 +6883,20 @@ struct Rocm {
         const float *pa = nullptr;
         const float *pb = nullptr;
         const float *pc = nullptr;
-        if (has_a) {
-            if (slots[a_slot].dtype == HE_DTYPE_F32) {
-                pa = slots[a_slot].data;
-            } else {
-                HE_TRY(rocm_dev::launch_cast(stream, slots[a_slot].dtype, HE_DTYPE_F32,
-                                             slots[a_slot].spec.count, slots[a_slot].raw(), f32_tmp_a));
-                pa = f32_tmp_a;
+        auto stage_in = [&](bool has, uint64_t sid, float *tmp, const float *&p) -> int {
+            if (!has) return HE_OK;
+            if (slots[sid].dtype == HE_DTYPE_F32) {
+                p = slots[sid].data;
+                return HE_OK;
             }
-        }
-        if (has_b) {
-            if (slots[b_slot].dtype == HE_DTYPE_F32) {
-                pb = slots[b_slot].data;
-            } else {
-                HE_TRY(rocm_dev::launch_cast(stream, slots[b_slot].dtype, HE_DTYPE_F32,
-                                             slots[b_slot].spec.count, slots[b_slot].raw(), f32_tmp_b));
-                pb = f32_tmp_b;
-            }
-        }
-        if (has_c) {
-            if (slots[c_slot].dtype == HE_DTYPE_F32) {
-                pc = slots[c_slot].data;
-            } else {
-                HE_TRY(rocm_dev::launch_cast(stream, slots[c_slot].dtype, HE_DTYPE_F32,
-                                             slots[c_slot].spec.count, slots[c_slot].raw(), f32_tmp_c));
-                pc = f32_tmp_c;
-            }
-        }
+            HE_TRY(rocm_dev::launch_cast(stream, slots[sid].dtype, HE_DTYPE_F32,
+                                         slots[sid].spec.count, slots[sid].raw(), tmp));
+            p = tmp;
+            return HE_OK;
+        };
+        HE_TRY(stage_in(has_a, a_slot, f32_tmp_a, pa));
+        HE_TRY(stage_in(has_b, b_slot, f32_tmp_b, pb));
+        HE_TRY(stage_in(has_c, c_slot, f32_tmp_c, pc));
         float *pout = (dst.dtype == HE_DTYPE_F32) ? dst.data : f32_tmp_out;
         HE_TRY(compute(s, pa, pb, pc, pout));
         if (dst.dtype != HE_DTYPE_F32) {

@@ -2,30 +2,13 @@
 #pragma once
 
 #include "../common/math.hpp"
+#include "../common/patterns.hpp"
 #include <climits>
 #ifdef __CUDACC__
 #include <cublas_v2.h>
 #endif
 
 namespace heme {
-
-// A batch can advance both operands, or advance only the left operand
-// when all matrices share one set of weights. Ignore singleton axes.
-enum class BatchLayout { Paired, SharedRight, Irregular };
-
-inline BatchLayout batch_layout(const HemeSpec &s) {
-    uint64_t stride = 1;
-    bool paired = true, shared = true;
-    for (uint64_t i = s.rank; i-- > 0;) {
-        if (s.dims[i] == 1) continue;
-        if (s.left[i] != stride) return BatchLayout::Irregular;
-        paired &= s.right[i] == stride;
-        shared &= s.right[i] == 0;
-        stride *= s.dims[i];
-    }
-    if (paired) return BatchLayout::Paired;
-    return shared ? BatchLayout::SharedRight : BatchLayout::Irregular;
-}
 
 inline int matmul(cublasHandle_t blas, const HemeSpec &s, const float *a, const float *b,
                   float *out, bool trans_a = false, bool trans_b = false) {

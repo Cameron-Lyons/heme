@@ -220,12 +220,6 @@ uvec2 u64_shr(uvec2 a, uint s) {
     return uvec2(a.y >> (s - 32u), 0u);
 }
 
-uvec2 u64_shl(uvec2 a, uint s) {
-    if (s == 0u) return a;
-    if (s < 32u) return uvec2(a.x << s, (a.y << s) | (a.x >> (32u - s)));
-    return uvec2(0u, a.x << (s - 32u));
-}
-
 void u64_divmod(uvec2 n, uvec2 d, out uvec2 q, out uvec2 r) {
     if (n.y == 0u && d.y == 0u) {
         uint qx = n.x / d.x;

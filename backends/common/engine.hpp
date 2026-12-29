@@ -346,21 +346,6 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
     return false;
 }
 
-// --- Eager reference runner ---
-
-template <class Runtime>
-inline int run_eager(Runtime &runtime, const Slot *slots, uint64_t count) {
-    for (uint64_t i = 0; i < count; ++i) {
-        const auto &s = slots[i].spec;
-        if (s.op == HE_LEAF) continue;
-        const float *lhs = has_a_operand(s) ? slots[s.a].data : nullptr;
-        const float *rhs = has_b_operand(s) ? slots[s.b].data : nullptr;
-        const float *aux = has_c_operand(s) ? slots[s.c].data : nullptr;
-        HE_TRY(runtime.compute(s, lhs, rhs, aux, slots[i].data));
-    }
-    return HE_OK;
-}
-
 // --- Host float <-> typed storage conversion helpers ---
 
 inline void host_pack_floats(const float *src, size_t n, uint32_t dtype, std::vector<uint8_t> &out) {
@@ -539,73 +524,64 @@ class Program {
         return HE_OK;
     }
 
-    static int append(void *ctx, const HemeSpec *s, const float *data, size_t n) {
-        auto &p = *static_cast<Program *>(ctx);
-        if (!s || p.size >= p.capacity ||
-            !valid(*s, p.slots.get(), p.size, n, false, p.options.storage_dtype)) {
+    template <class WriteFn>
+    int append_slot_impl(const HemeSpec *s, size_t payload_len, bool raw_bytes, WriteFn &&write_fn) {
+        if (!s || size >= capacity ||
+            !valid(*s, slots.get(), size, payload_len, raw_bytes, options.storage_dtype)) {
             return HE_INVALID;
         }
-        const uint32_t slot_dt = resolve_slot_dtype(*s, p.options.storage_dtype);
+        const uint32_t slot_dt = resolve_slot_dtype(*s, options.storage_dtype);
         uint64_t bytes = 0;
         dtype_byte_size(slot_dt, s->count, bytes);
-        HE_TRY(p.runtime.activate());
-        if (!p.options.enable_buffer_pool || s->op == HE_LEAF) {
+        HE_TRY(runtime.activate());
+        if (!options.enable_buffer_pool || s->op == HE_LEAF) {
             float *buffer = nullptr;
             uint8_t is_b = 0;
-            HE_TRY(p.alloc_slot_storage(slot_dt, s->count, bytes, buffer, is_b));
-            p.slots[p.size] = Slot{*s, buffer, slot_dt, bytes};
-            p.slot_dedicated[p.size] = 1;
-            p.slot_is_bytes[p.size] = is_b;
-            ++p.size;
-            if (n) {
-                if (slot_dt == HE_DTYPE_F32) return p.runtime.write(buffer, data, n);
-                std::vector<uint8_t> packed;
-                host_pack_floats(data, n, slot_dt, packed);
-                return p.runtime.write_bytes(static_cast<void *>(buffer), packed.data(), packed.size());
-            }
-            return HE_OK;
+            HE_TRY(alloc_slot_storage(slot_dt, s->count, bytes, buffer, is_b));
+            slots[size] = Slot{*s, buffer, slot_dt, bytes};
+            slot_dedicated[size] = 1;
+            slot_is_bytes[size] = is_b;
+            ++size;
+            return payload_len ? write_fn(buffer, slot_dt) : HE_OK;
         }
-        p.slots[p.size] = Slot{*s, nullptr, slot_dt, bytes};
-        p.slot_dedicated[p.size] = 0;
-        p.slot_is_bytes[p.size] = slot_dt != HE_DTYPE_F32 ? 1 : 0;
-        ++p.size;
+        slots[size] = Slot{*s, nullptr, slot_dt, bytes};
+        slot_dedicated[size] = 0;
+        slot_is_bytes[size] = slot_dt != HE_DTYPE_F32 ? 1 : 0;
+        ++size;
         return HE_OK;
     }
 
-    static int append_typed(void *ctx, const HemeSpec *s, const uint8_t *data, size_t byte_len) {
-        auto &p = *static_cast<Program *>(ctx);
-        if (!s || p.size >= p.capacity ||
-            !valid(*s, p.slots.get(), p.size, byte_len, true, p.options.storage_dtype)) {
-            return HE_INVALID;
+    int ensure_materialized_slot(uint64_t i) {
+        HE_TRY(runtime.activate());
+        if (lazy_count > 0 && i < lazy_count && runtime.slot_elided(lazy_count, phase, i)) {
+            HE_TRY(runtime.execute_forward_full(slots.get(), lazy_count));
+            HE_TRY(runtime.sync());
+            lazy_count = 0;
         }
-        if (byte_len > 0 && !data) return HE_INVALID;
-        const uint32_t slot_dt = resolve_slot_dtype(*s, p.options.storage_dtype);
-        uint64_t bytes = 0;
-        dtype_byte_size(slot_dt, s->count, bytes);
-        HE_TRY(p.runtime.activate());
-        if (!p.options.enable_buffer_pool || s->op == HE_LEAF) {
-            float *buffer = nullptr;
-            uint8_t is_b = 0;
-            HE_TRY(p.alloc_slot_storage(slot_dt, s->count, bytes, buffer, is_b));
-            p.slots[p.size] = Slot{*s, buffer, slot_dt, bytes};
-            p.slot_dedicated[p.size] = 1;
-            p.slot_is_bytes[p.size] = is_b;
-            ++p.size;
-            if (byte_len) {
-                if (slot_dt == HE_DTYPE_F32) {
-                    std::vector<float> tmp(static_cast<size_t>(s->count));
-                    std::memcpy(tmp.data(), data, byte_len);
-                    return p.runtime.write(buffer, tmp.data(), tmp.size());
-                }
-                return p.runtime.write_bytes(static_cast<void *>(buffer), data, byte_len);
-            }
-            return HE_OK;
-        }
-        p.slots[p.size] = Slot{*s, nullptr, slot_dt, bytes};
-        p.slot_dedicated[p.size] = 0;
-        p.slot_is_bytes[p.size] = slot_dt != HE_DTYPE_F32 ? 1 : 0;
-        ++p.size;
         return HE_OK;
+    }
+
+    static int append(void *ctx, const HemeSpec *s, const float *data, size_t n) {
+        auto &p = *static_cast<Program *>(ctx);
+        return p.append_slot_impl(s, n, false, [&](float *buffer, uint32_t slot_dt) {
+            if (slot_dt == HE_DTYPE_F32) return p.runtime.write(buffer, data, n);
+            std::vector<uint8_t> packed;
+            host_pack_floats(data, n, slot_dt, packed);
+            return p.runtime.write_bytes(static_cast<void *>(buffer), packed.data(), packed.size());
+        });
+    }
+
+    static int append_typed(void *ctx, const HemeSpec *s, const uint8_t *data, size_t byte_len) {
+        if (byte_len > 0 && !data) return HE_INVALID;
+        auto &p = *static_cast<Program *>(ctx);
+        return p.append_slot_impl(s, byte_len, true, [&](float *buffer, uint32_t slot_dt) {
+            if (slot_dt == HE_DTYPE_F32) {
+                std::vector<float> tmp(static_cast<size_t>(s->count));
+                std::memcpy(tmp.data(), data, byte_len);
+                return p.runtime.write(buffer, tmp.data(), tmp.size());
+            }
+            return p.runtime.write_bytes(static_cast<void *>(buffer), data, byte_len);
+        });
     }
 
     static int update(void *ctx, uint64_t target, uint64_t source) {
@@ -676,13 +652,7 @@ class Program {
         auto &p = *static_cast<Program *>(ctx);
         if (i >= p.size || n != p.slots[i].spec.count || !p.slots[i].data ||
             !is_float_dtype(p.slots[i].dtype)) return HE_INVALID;
-        HE_TRY(p.runtime.activate());
-        if (p.lazy_count > 0 && i < p.lazy_count &&
-            p.runtime.slot_elided(p.lazy_count, p.phase, i)) {
-            HE_TRY(p.runtime.execute_forward_full(p.slots.get(), p.lazy_count));
-            HE_TRY(p.runtime.sync());
-            p.lazy_count = 0;
-        }
+        HE_TRY(p.ensure_materialized_slot(i));
         if (p.slots[i].dtype == HE_DTYPE_F32) {
             return p.runtime.read(p.slots[i].data, data, n);
         }
@@ -710,13 +680,7 @@ class Program {
         auto &p = *static_cast<Program *>(ctx);
         if (i >= p.size || byte_len != p.slots[i].byte_size || !p.slots[i].data ||
             (byte_len > 0 && !data)) return HE_INVALID;
-        HE_TRY(p.runtime.activate());
-        if (p.lazy_count > 0 && i < p.lazy_count &&
-            p.runtime.slot_elided(p.lazy_count, p.phase, i)) {
-            HE_TRY(p.runtime.execute_forward_full(p.slots.get(), p.lazy_count));
-            HE_TRY(p.runtime.sync());
-            p.lazy_count = 0;
-        }
+        HE_TRY(p.ensure_materialized_slot(i));
         if (p.slots[i].dtype == HE_DTYPE_F32) {
             std::vector<float> tmp(static_cast<size_t>(p.slots[i].spec.count));
             HE_TRY(p.runtime.read(p.slots[i].data, tmp.data(), tmp.size()));
@@ -968,22 +932,29 @@ class Program {
                                              world_size, count, dtype, root);
     }
 
-    static int collective_allgather(void *comm, void *const *contexts, size_t world_size,
-                                    uint64_t send_slot, uint64_t recv_slot) {
+    template <class CheckCountsFn>
+    static int gather_two_slot_collectives(void *comm, void *const *contexts, size_t world_size,
+                                           uint64_t send_slot, uint64_t recv_slot,
+                                           CheckCountsFn &&check_counts,
+                                           std::vector<Runtime *> &runtimes,
+                                           std::vector<void *> &send_bufs,
+                                           std::vector<void *> &recv_bufs,
+                                           uint64_t &send_count, uint64_t &recv_count,
+                                           uint32_t &dtype) {
         if (!contexts || world_size == 0) return HE_INVALID;
         if (comm != nullptr && world_size != 1) return HE_INVALID;
         auto *p0 = static_cast<Program *>(contexts[0]);
         if (!p0 || send_slot >= p0->size || recv_slot >= p0->size ||
             !p0->slots[send_slot].data || !p0->slots[recv_slot].data) return HE_INVALID;
-        const uint64_t send_count = p0->slots[send_slot].spec.count;
-        const uint64_t recv_count = p0->slots[recv_slot].spec.count;
-        const uint32_t dtype = p0->slots[send_slot].dtype;
-        if (p0->slots[recv_slot].dtype != dtype) return HE_INVALID;
-        if (comm == nullptr && recv_count != send_count * world_size) return HE_INVALID;
-        if (comm != nullptr && (recv_count == 0 || (recv_count % send_count) != 0)) return HE_INVALID;
-        std::vector<Runtime *> runtimes(world_size);
-        std::vector<void *> send_bufs(world_size);
-        std::vector<void *> recv_bufs(world_size);
+        send_count = p0->slots[send_slot].spec.count;
+        recv_count = p0->slots[recv_slot].spec.count;
+        dtype = p0->slots[send_slot].dtype;
+        if (p0->slots[recv_slot].dtype != dtype || !check_counts(send_count, recv_count)) {
+            return HE_INVALID;
+        }
+        runtimes.resize(world_size);
+        send_bufs.resize(world_size);
+        recv_bufs.resize(world_size);
         for (size_t r = 0; r < world_size; ++r) {
             auto *pr = static_cast<Program *>(contexts[r]);
             if (!pr || send_slot >= pr->size || recv_slot >= pr->size ||
@@ -998,6 +969,22 @@ class Program {
             recv_bufs[r] = pr->slots[recv_slot].raw();
             pr->lazy_count = 0;
         }
+        return HE_OK;
+    }
+
+    static int collective_allgather(void *comm, void *const *contexts, size_t world_size,
+                                    uint64_t send_slot, uint64_t recv_slot) {
+        std::vector<Runtime *> runtimes;
+        std::vector<void *> send_bufs, recv_bufs;
+        uint64_t send_count = 0, recv_count = 0;
+        uint32_t dtype = 0;
+        HE_TRY(gather_two_slot_collectives(
+            comm, contexts, world_size, send_slot, recv_slot,
+            [&](uint64_t sc, uint64_t rc) {
+                return comm == nullptr ? (rc == sc * world_size)
+                                       : (rc > 0 && sc > 0 && (rc % sc) == 0);
+            },
+            runtimes, send_bufs, recv_bufs, send_count, recv_count, dtype));
         return Runtime::collective_allgather(comm, runtimes.data(), send_bufs.data(),
                                              recv_bufs.data(), world_size, send_count, recv_count,
                                              dtype);
@@ -1006,34 +993,18 @@ class Program {
     static int collective_reduce_scatter(void *comm, void *const *contexts, size_t world_size,
                                          uint64_t send_slot, uint64_t recv_slot,
                                          uint32_t reduce_op) {
-        if (!contexts || world_size == 0 || reduce_op > HE_REDUCE_OP_MIN) return HE_INVALID;
-        if (comm != nullptr && world_size != 1) return HE_INVALID;
-        auto *p0 = static_cast<Program *>(contexts[0]);
-        if (!p0 || send_slot >= p0->size || recv_slot >= p0->size ||
-            !p0->slots[send_slot].data || !p0->slots[recv_slot].data) return HE_INVALID;
-        const uint64_t send_count = p0->slots[send_slot].spec.count;
-        const uint64_t recv_count = p0->slots[recv_slot].spec.count;
-        const uint32_t dtype = p0->slots[send_slot].dtype;
-        if (p0->slots[recv_slot].dtype != dtype) return HE_INVALID;
-        if (comm == nullptr && send_count != recv_count * world_size) return HE_INVALID;
-        if (comm != nullptr && (send_count == 0 || (send_count % recv_count) != 0)) return HE_INVALID;
-        std::vector<Runtime *> runtimes(world_size);
-        std::vector<void *> send_bufs(world_size);
-        std::vector<void *> recv_bufs(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            auto *pr = static_cast<Program *>(contexts[r]);
-            if (!pr || send_slot >= pr->size || recv_slot >= pr->size ||
-                !pr->slots[send_slot].data || !pr->slots[recv_slot].data ||
-                pr->slots[send_slot].spec.count != send_count ||
-                pr->slots[recv_slot].spec.count != recv_count ||
-                pr->slots[send_slot].dtype != dtype || pr->slots[recv_slot].dtype != dtype) {
-                return HE_INVALID;
-            }
-            runtimes[r] = &pr->runtime;
-            send_bufs[r] = pr->slots[send_slot].raw();
-            recv_bufs[r] = pr->slots[recv_slot].raw();
-            pr->lazy_count = 0;
-        }
+        if (reduce_op > HE_REDUCE_OP_MIN) return HE_INVALID;
+        std::vector<Runtime *> runtimes;
+        std::vector<void *> send_bufs, recv_bufs;
+        uint64_t send_count = 0, recv_count = 0;
+        uint32_t dtype = 0;
+        HE_TRY(gather_two_slot_collectives(
+            comm, contexts, world_size, send_slot, recv_slot,
+            [&](uint64_t sc, uint64_t rc) {
+                return comm == nullptr ? (sc == rc * world_size)
+                                       : (sc > 0 && rc > 0 && (sc % rc) == 0);
+            },
+            runtimes, send_bufs, recv_bufs, send_count, recv_count, dtype));
         return Runtime::collective_reduce_scatter(comm, runtimes.data(), send_bufs.data(),
                                                   recv_bufs.data(), world_size, send_count,
                                                   recv_count, dtype, reduce_op);
@@ -1041,36 +1012,18 @@ class Program {
 
     static int collective_alltoall(void *comm, void *const *contexts, size_t world_size,
                                    uint64_t send_slot, uint64_t recv_slot) {
-        if (!contexts || world_size == 0) return HE_INVALID;
-        if (comm != nullptr && world_size != 1) return HE_INVALID;
-        auto *p0 = static_cast<Program *>(contexts[0]);
-        if (!p0 || send_slot >= p0->size || recv_slot >= p0->size ||
-            !p0->slots[send_slot].data || !p0->slots[recv_slot].data) return HE_INVALID;
-        const uint64_t count = p0->slots[send_slot].spec.count;
-        const uint32_t dtype = p0->slots[send_slot].dtype;
-        if (p0->slots[recv_slot].spec.count != count || p0->slots[recv_slot].dtype != dtype) {
-            return HE_INVALID;
-        }
-        if (comm == nullptr && (count % world_size) != 0) return HE_INVALID;
-        std::vector<Runtime *> runtimes(world_size);
-        std::vector<void *> send_bufs(world_size);
-        std::vector<void *> recv_bufs(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            auto *pr = static_cast<Program *>(contexts[r]);
-            if (!pr || send_slot >= pr->size || recv_slot >= pr->size ||
-                !pr->slots[send_slot].data || !pr->slots[recv_slot].data ||
-                pr->slots[send_slot].spec.count != count ||
-                pr->slots[recv_slot].spec.count != count ||
-                pr->slots[send_slot].dtype != dtype || pr->slots[recv_slot].dtype != dtype) {
-                return HE_INVALID;
-            }
-            runtimes[r] = &pr->runtime;
-            send_bufs[r] = pr->slots[send_slot].raw();
-            recv_bufs[r] = pr->slots[recv_slot].raw();
-            pr->lazy_count = 0;
-        }
+        std::vector<Runtime *> runtimes;
+        std::vector<void *> send_bufs, recv_bufs;
+        uint64_t send_count = 0, recv_count = 0;
+        uint32_t dtype = 0;
+        HE_TRY(gather_two_slot_collectives(
+            comm, contexts, world_size, send_slot, recv_slot,
+            [&](uint64_t sc, uint64_t rc) {
+                return sc == rc && (comm != nullptr || (sc % world_size) == 0);
+            },
+            runtimes, send_bufs, recv_bufs, send_count, recv_count, dtype));
         return Runtime::collective_alltoall(comm, runtimes.data(), send_bufs.data(),
-                                            recv_bufs.data(), world_size, count, dtype);
+                                            recv_bufs.data(), world_size, send_count, dtype);
     }
 
     static int collective_p2p_send(void *comm, void *ctx, uint64_t slot_id, int32_t peer_rank) {

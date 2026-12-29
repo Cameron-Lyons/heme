@@ -1701,7 +1701,7 @@ __global__ void paged_attn_kernel(
         const int64_t ctx_i = load_index_i64(meta, p.meta_dtype, seq);
         const uint32_t max_ctx = p.max_blocks_per_seq * p.block_size;
         const uint32_t ctx_len = (ctx_i > 0)
-            ? (static_cast<uint32_t>(ctx_i) < max_ctx ? static_cast<uint32_t>(ctx_i) : max_ctx)
+            ? (static_cast<uint64_t>(ctx_i) < max_ctx ? static_cast<uint32_t>(ctx_i) : max_ctx)
             : 0u;
         const uint32_t start_tok =
             (p.sliding_window > 0u && ctx_len > p.sliding_window) ? (ctx_len - p.sliding_window) : 0u;
@@ -1736,7 +1736,7 @@ __global__ void paged_attn_kernel(
                     const int64_t pblk_i = load_index_i64(
                         meta, p.meta_dtype,
                         uint64_t(p.num_seqs) + uint64_t(seq) * p.max_blocks_per_seq + lblk);
-                    if (pblk_i >= 0 && static_cast<uint32_t>(pblk_i) < p.num_blocks) {
+                    if (pblk_i >= 0 && static_cast<uint64_t>(pblk_i) < p.num_blocks) {
                         valid_blk = true;
                         const uint64_t off_in_plane = (uint64_t(h_kv) * p.block_size + boff) * p.Dh;
                         k_base = uint64_t(pblk_i) * kv_block_stride + off_in_plane;

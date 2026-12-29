@@ -484,35 +484,23 @@ struct Cuda {
         const bool all_f32 =
             a_dtype == HE_DTYPE_F32 && b_dtype == HE_DTYPE_F32 && out_dtype == HE_DTYPE_F32;
 
-        if (batches == 1) {
-            const int rc = lt.run_gemm_typed(st, st_idx, int(M), int(N), int(K), 1,
+        auto try_lt = [&](int m, int nb, const void *pa, const void *pb, void *po) -> int {
+            const int rc = lt.run_gemm_typed(st, st_idx, m, int(N), int(K), nb,
                                              false, false, LT_EPI_NONE,
-                                             a_dtype, b_dtype, out_dtype, a, b, nullptr, out);
+                                             a_dtype, b_dtype, out_dtype, pa, pb, nullptr, po);
             if (rc == HE_OK) return HE_OK;
             return (all_f32 && st_idx == 0)
                 ? matmul(blas, s, static_cast<const float *>(a), static_cast<const float *>(b),
                          static_cast<float *>(out))
                 : HE_BLAS;
-        }
+        };
+
+        if (batches == 1) return try_lt(int(M), 1, a, b, out);
         if (layout == BatchLayout::SharedRight && batches <= static_cast<uint64_t>(INT_MAX) / M) {
-            const int rc = lt.run_gemm_typed(st, st_idx, int(batches * M), int(N), int(K), 1,
-                                             false, false, LT_EPI_NONE,
-                                             a_dtype, b_dtype, out_dtype, a, b, nullptr, out);
-            if (rc == HE_OK) return HE_OK;
-            return (all_f32 && st_idx == 0)
-                ? matmul(blas, s, static_cast<const float *>(a), static_cast<const float *>(b),
-                         static_cast<float *>(out))
-                : HE_BLAS;
+            return try_lt(int(batches * M), 1, a, b, out);
         }
         if (layout == BatchLayout::Paired && batches <= static_cast<uint64_t>(INT_MAX)) {
-            const int rc = lt.run_gemm_typed(st, st_idx, int(M), int(N), int(K), int(batches),
-                                             false, false, LT_EPI_NONE,
-                                             a_dtype, b_dtype, out_dtype, a, b, nullptr, out);
-            if (rc == HE_OK) return HE_OK;
-            return (all_f32 && st_idx == 0)
-                ? matmul(blas, s, static_cast<const float *>(a), static_cast<const float *>(b),
-                         static_cast<float *>(out))
-                : HE_BLAS;
+            return try_lt(int(M), int(batches), a, b, out);
         }
         if (!all_f32 || lt.uses_low_precision_cast()) {
             uint64_t a_elem_b = 0, b_elem_b = 0, o_elem_b = 0;
@@ -525,16 +513,7 @@ struct Cuda {
             for (uint64_t bi = 0; bi < batches; ++bi) {
                 const void *lhs = a_u8 + offset(s, bi, s.left) * a_elem_b;
                 const void *rhs = b_u8 + offset(s, bi, s.right) * b_elem_b;
-                const int rc = lt.run_gemm_typed(st, st_idx, int(M), int(N), int(K), 1,
-                                                 false, false, LT_EPI_NONE,
-                                                 a_dtype, b_dtype, out_dtype,
-                                                 lhs, rhs, nullptr, o_u8 + bi * o_elem_b);
-                if (rc != HE_OK) {
-                    return (all_f32 && st_idx == 0)
-                        ? matmul(blas, s, static_cast<const float *>(a),
-                                 static_cast<const float *>(b), static_cast<float *>(out))
-                        : HE_BLAS;
-                }
+                HE_TRY(try_lt(int(M), 1, lhs, rhs, o_u8 + bi * o_elem_b));
             }
             return HE_OK;
         }
@@ -862,54 +841,26 @@ struct Cuda {
         const float *pa = nullptr;
         const float *pb = nullptr;
         const float *pc = nullptr;
-        if (has_a) {
-            if (slots[a_slot].dtype == HE_DTYPE_F32) {
-                pa = slots[a_slot].data;
-            } else {
-                HE_TRY(launch_cast(st, slots[a_slot].dtype, HE_DTYPE_F32,
-                                   slots[a_slot].spec.count, slots[a_slot].raw(), f32_tmp_a[st_idx]));
-                pa = f32_tmp_a[st_idx];
+        auto stage_in = [&](bool present, uint64_t slot_id, float *tmp, const float *&out_ptr) -> int {
+            if (!present) return HE_OK;
+            if (slots[slot_id].dtype == HE_DTYPE_F32) {
+                out_ptr = slots[slot_id].data;
+                return HE_OK;
             }
-        }
-        if (has_b) {
-            if (slots[b_slot].dtype == HE_DTYPE_F32) {
-                pb = slots[b_slot].data;
-            } else {
-                HE_TRY(launch_cast(st, slots[b_slot].dtype, HE_DTYPE_F32,
-                                   slots[b_slot].spec.count, slots[b_slot].raw(), f32_tmp_b[st_idx]));
-                pb = f32_tmp_b[st_idx];
-            }
-        }
-        if (has_c) {
-            if (slots[c_slot].dtype == HE_DTYPE_F32) {
-                pc = slots[c_slot].data;
-            } else {
-                HE_TRY(launch_cast(st, slots[c_slot].dtype, HE_DTYPE_F32,
-                                   slots[c_slot].spec.count, slots[c_slot].raw(), f32_tmp_c[st_idx]));
-                pc = f32_tmp_c[st_idx];
-            }
-        }
+            HE_TRY(launch_cast(st, slots[slot_id].dtype, HE_DTYPE_F32,
+                               slots[slot_id].spec.count, slots[slot_id].raw(), tmp));
+            out_ptr = tmp;
+            return HE_OK;
+        };
+        HE_TRY(stage_in(has_a, a_slot, f32_tmp_a[st_idx], pa));
+        HE_TRY(stage_in(has_b, b_slot, f32_tmp_b[st_idx], pb));
+        HE_TRY(stage_in(has_c, c_slot, f32_tmp_c[st_idx], pc));
         float *pout = dst.dtype == HE_DTYPE_F32 ? dst.data : f32_tmp_out[st_idx];
         HE_TRY(compute_on(st, st_idx, s, pa, pb, pc, pout));
         if (dst.dtype != HE_DTYPE_F32) {
             HE_TRY(launch_cast(st, HE_DTYPE_F32, dst.dtype, s.count, pout, dst.raw()));
         }
         return HE_OK;
-    }
-
-    // Exported varlen FlashAttention launcher helper (ensures varlen kernels for Dh=32..256
-    // are compiled and ptxas zero-spill verified across sm_75..sm_120).
-    int run_flash_attn_varlen(uint32_t num_seqs, uint32_t max_seqlen_q,
-                              uint32_t Hq, uint32_t Hkv, uint32_t Dh,
-                              const int32_t *cu_seqlens_q, const int32_t *cu_seqlens_k,
-                              const float *Q, const float *K, const float *V,
-                              float scale, int32_t window_size, bool causal,
-                              float dropout_p, uint64_t dropout_seed,
-                              float *O, float *LSE = nullptr) {
-        launch_flash_attn_varlen_fwd(stream, num_seqs, max_seqlen_q, Hq, Hkv, Dh,
-                                     cu_seqlens_q, cu_seqlens_k, Q, K, V, scale,
-                                     window_size, causal, dropout_p, dropout_seed, O, LSE);
-        return status(cudaGetLastError());
     }
 
     // --- Fused schedule execution ---

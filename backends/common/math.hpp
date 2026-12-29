@@ -7,6 +7,8 @@
 
 #ifdef __CUDACC__
 #include <cuda_fp16.h>
+#endif
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define HE_INLINE __host__ __device__ inline
 #else
 #define HE_INLINE inline
@@ -142,7 +144,7 @@ HE_INLINE bool dtype_byte_size(uint32_t dtype, uint64_t count, uint64_t &bytes_o
 // --- Bit conversion and mixed-precision rounding helpers ---
 
 HE_INLINE uint32_t float_to_bits(float v) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return static_cast<uint32_t>(__float_as_uint(v));
 #else
     uint32_t u = 0;
@@ -152,7 +154,7 @@ HE_INLINE uint32_t float_to_bits(float v) {
 }
 
 HE_INLINE float bits_to_float(uint32_t u) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __uint_as_float(u);
 #else
     float v = 0.0f;

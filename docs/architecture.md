@@ -51,7 +51,7 @@ Outside the Blood workspace packages sit:
   │   ├── losses/    Core, metric/seg, CTC                      ▼
   │   ├── vision/    Conv 1d–3d (native 3d), TransConv,  backends/ (C ABI v4 implementations)
   │   │              Pool, spatial resampling            ├── common/  engine.hpp, math.hpp, pool.hpp
-  │   ├── transformer/ Embed/Attn/KV/Paged+Serving/      ├── cuda/    158 kernels, cuBLASLt FP8,
+  │   ├── transformer/ Embed/Attn/KV/Paged+Serving/      ├── cuda/    156 kernels, cuBLASLt FP8,
   │   │              Block/LoRA/QLoRA/sparse MoE         │            WMMA FlashAttn, NCCL, fusion/
   │   ├── rnn/       RNN, GRU, LSTM                      ├── metal/   Apple Metal + MPS (63 kernels)
   │   ├── text/      Tokenizers, HF/SP/GGUF loaders,     ├── rocm/    AMD HIP + rocBLAS + HIP Graphs

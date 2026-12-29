@@ -421,10 +421,7 @@ pub fn Zero2DistributedSession.assign_index_shards(
     node: heme.Node,
     shards: [heme.IndexTensor],
 ) needs { Native } fails { Error, heme.Error } {
-    if shards.len() != s.fwd_handles.len() { fail heme.Error.IncompatibleShapes }
-    let converted: Vec<heme.Tensor> = Vec.with_capacity(shards.len())
-    for shard in shards { converted.push(shard.to_tensor()?) }
-    s.assign_shards(node, converted)?
+    s.assign_shards(node, convert_index_shards(shards, s.fwd_handles.len())?)?
 }
 
 pub fn Zero2DistributedSession.assign_all(
@@ -449,20 +446,7 @@ pub fn Zero2DistributedSession.forward_shards(
     mut s: Zero2DistributedSession,
     output: heme.Node,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    let step = plan_lookup(s.fwd_plan, output)?
-    let prefix = step.prefix
-    let out_slot = step.slot
-    let shape = step.shape.clone()
-    let n = heme.elements(shape)?
-    let results: Vec<heme.Tensor> = Vec.with_capacity(s.fwd_handles.len())
-    for r in 0..s.fwd_handles.len() {
-        s.ready[r] = 0
-        check_status(Native.forward(s.fwd_handles[r], prefix))?
-        s.ready[r] = output.index() + 1
-        let values = read_slot_vec(s.fwd_handles[r], out_slot, n)?
-        results.push(heme.Tensor.from_vec(shape, move values)?)
-    }
-    results
+    replicas_forward_shards(s.fwd_handles, s.fwd_plan, mut s.ready.view_of_mut(), output)?
 }
 
 /// Evaluates the forward graph up to `output` concurrently across all replicas via `Tasks`.
@@ -470,21 +454,7 @@ pub fn Zero2DistributedSession.forward_shards_parallel(
     mut s: Zero2DistributedSession,
     output: heme.Node,
 ) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    let step = plan_lookup(s.fwd_plan, output)?
-    let prefix = step.prefix
-    let out_slot = step.slot
-    let shape = step.shape.clone()
-    let n = heme.elements(shape)?
-    let world = s.fwd_handles.len()
-    reset_ready(mut s.ready.view_of_mut())
-    let raw = par_forward_read_replicas(s.fwd_handles, prefix, out_slot, n)
-    let results: Vec<heme.Tensor> = Vec.with_capacity(world)
-    for r in 0..world {
-        check_status(raw[r].rc)?
-        s.ready[r] = output.index() + 1
-        results.push(heme.Tensor.from_vec(shape, raw[r].values.clone())?)
-    }
-    results
+    replicas_forward_shards_parallel(s.fwd_handles, s.fwd_plan, mut s.ready.view_of_mut(), output)?
 }
 
 // Opens ephemeral buffer-pooled backward handles populated from each rank's current forward leaves.
@@ -514,18 +484,7 @@ priv fn zero2_open_bwd_handles(
                 }
                 continue
             }
-            match op.init {
-                .None => {
-                    if op.use_typed {
-                        check_status(Native.append_typed(h, op.spec, []))?
-                    } else {
-                        check_status(Native.append(h, op.spec, []))?
-                    }
-                }
-                .F32(vals) => { check_status(Native.append(h, op.spec, vals))? }
-                .Bytes(raw) => { check_status(Native.append_typed(h, op.spec, raw))? }
-                .GraphLeaf(_) => { fail Error.InvalidPlan }
-            }
+            append_baked_op(h, op)?
         }
     }
     handles
@@ -537,32 +496,9 @@ priv fn zero2_collect_bwd_and_scatter(
     mean_loss: f32,
 ) -> Zero2BwdResult needs { Native } fails { Error, heme.Error } {
     let world = bwd_handles.len()
-    let shard_len = s.comm_buf.shard_elems
-    let full_len = s.comm_buf.full_elems
-    let n_params = s.param_nodes.len()
-
-    // Pack per-rank gradients in owner-grouped layout `[owner * shard_len + offset]` and run
-    // device-side ReduceScatter (MEAN) directly into each rank's owned gradient shard.
-    let rank_full: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for r in 0..world {
-        let flat = Vec.filled(full_len, 0.0f32)
-        for pi in 0..n_params {
-            let gvec = read_slot_vec(bwd_handles[r], s.grad_bwd_slots[pi], s.param_elems[pi])?
-            let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
-            for j in 0..gvec.len() { flat[base + j] = gvec[j] }
-        }
-        rank_full.push(move flat)
-    }
-
-    let shards = flat_reduce_scatter(s.comm_buf, rank_full, .Mean)?
-    let grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
-    for pi in 0..n_params {
-        let owner = s.param_owner[pi]
-        let off = s.param_shard_offset[pi]
-        let len = s.param_elems[pi]
-        grads.push(shards[owner].view_of()[off..off + len].to_vec())
-    }
-    check_grads_finite(grads)?
+    let grads = reduce_scatter_sharded_grads(
+        s.comm_buf, bwd_handles, s.grad_bwd_slots, s.param_elems, s.param_owner, s.param_shard_offset,
+    )?
 
     let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_bwd_slots.len())
     for ai in 0..s.aux_src_bwd_slots.len() {
@@ -634,25 +570,10 @@ priv fn zero2_finish_step(
     aux_rng: ReplicaAuxRng,
 ) needs { Native } fails { Error, heme.Error } {
     host_accum_reset(mut s.accum)
-    let world = s.fwd_handles.len()
     let shard_len = s.comm_buf.shard_elems
-    let rank_shards: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for r in 0..world {
-        let sh = Vec.filled(shard_len, 0.0f32)
-        for pi in 0..s.param_nodes.len() {
-            if s.param_owner[pi] == r {
-                let updated = read_slot_vec(
-                    s.opts[r].handle, s.param_opt_slot[pi], s.param_elems[pi],
-                )?
-                let off = s.param_shard_offset[pi]
-                for j in 0..updated.len() { sh[off + j] = updated[j] }
-            }
-        }
-        rank_shards.push(move sh)
-    }
-
-    // Device-side AllGather reconstructs updated weights across all forward-only replicas.
-    let gathered = flat_allgather(s.comm_buf, rank_shards)?
+    let gathered = allgather_sharded_params(
+        s.comm_buf, s.opts, s.param_elems, s.param_owner, s.param_opt_slot, s.param_shard_offset,
+    )?
     for pi in 0..s.param_nodes.len() {
         let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
         let len = s.param_elems[pi]

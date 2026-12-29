@@ -53,22 +53,6 @@ __global__ void f8_e5m2_to_f32_kernel(uint64_t count, const uint8_t * __restrict
     }
 }
 
-__global__ void cast_to_f32_kernel(uint32_t src_dtype, uint64_t count,
-                                   const void * __restrict__ src, float * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        dst[i] = load_scalar_as_f32(src, src_dtype, i);
-    }
-}
-
-__global__ void cast_from_f32_kernel(uint32_t dst_dtype, uint64_t count,
-                                     const float * __restrict__ src, void * __restrict__ dst) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        store_f32_as_scalar(dst, dst_dtype, i, src[i]);
-    }
-}
-
 __global__ void cast_int32_int64_kernel(bool i32_to_i64, uint64_t count,
                                         const void * __restrict__ src, void * __restrict__ dst) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;

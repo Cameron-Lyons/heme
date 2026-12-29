@@ -381,15 +381,7 @@ pub fn ProcessGroup.allgather_sessions(
     if recv_elems != send_elems * sessions.len() { fail heme.Error.IncompatibleShapes }
     let handles = [s.handle for s in sessions]
     for i in 0..sessions.len() { sessions[i].ready = 0 }
-    let rc = Native.collective_allgather(0, handles, send_slot, recv_slot)
-    if rc == STATUS_OK { return }
-    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
-    let gathered: Vec<f32> = Vec.with_capacity(recv_elems)
-    for h in handles {
-        let part = read_slot_vec(h, send_slot, send_elems)?
-        for v in part { gathered.push(v) }
-    }
-    broadcast_to_handles(handles, recv_slot, gathered)?
+    device_allgather_slot(handles, send_slot, recv_slot, send_elems)?
 }
 
 /// Reduces `send_node` across all local `sessions` (`op`) and scatters rank shards into `recv_node`.
@@ -410,17 +402,7 @@ pub fn ProcessGroup.reduce_scatter_sessions(
     if send_elems != recv_elems * sessions.len() { fail heme.Error.IncompatibleShapes }
     let handles = [s.handle for s in sessions]
     for i in 0..sessions.len() { sessions[i].ready = 0 }
-    let rc = Native.collective_reduce_scatter(
-        0, handles, send_slot, recv_slot, collective_op_code(op),
-    )
-    if rc == STATUS_OK { return }
-    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
-    let all_sends: Vec<Vec<f32>> = Vec.with_capacity(handles.len())
-    for h in handles { all_sends.push(read_slot_vec(h, send_slot, send_elems)?) }
-    let shards = host_reduce_scatter_vecs(all_sends, recv_elems, op)?
-    for r in 0..handles.len() {
-        check_status(Native.write(handles[r], recv_slot, shards[r]))?
-    }
+    device_reduce_scatter_slot(handles, send_slot, recv_slot, send_elems, recv_elems, op)?
 }
 
 /// Exchanges equal-sized chunks of `send_node` across all local `sessions` into `recv_node`.
@@ -496,10 +478,71 @@ pub fn ProcessGroup.recv_local(
 
 // --- Internal low-level P2P transfer helpers for Pipeline / Ring Attention ---
 
-// Sequential single-thread transfer: uses device P2P only on non-blocking mailbox backends
-// (Reference / Vulkan / Metal) and falls back to host staging on blocking CUDA NCCL / ROCm RCCL
-// communicators so sequential callers can never deadlock on same-thread send-then-recv.
-// Returns `true` when native P2P was used and `false` when host fallback ran.
+// Attempts device P2P send+recv on a single thread (only on non-blocking mailbox backends so
+// blocking NCCL/RCCL communicators never deadlock on same-thread send-then-recv).
+priv fn pg_try_p2p_send_recv_seq(
+    pg: ProcessGroup,
+    src_rank: u64,
+    src_handle: u64,
+    src_slot: u64,
+    dst_rank: u64,
+    dst_handle: u64,
+    dst_slot: u64,
+) -> bool needs { Native } fails { Error } {
+    if !pg.is_local_group || pg.blocking_p2p || pg.local_comms.is_empty()
+        || src_rank >= pg.local_comms.len()
+        || dst_rank >= pg.local_comms.len() {
+        return false
+    }
+    let rc_s = Native.collective_p2p_send(
+        pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
+    )
+    if rc_s == STATUS_UNSUPPORTED { return false }
+    check_status(rc_s)?
+    let rc_r = Native.collective_p2p_recv(
+        pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
+    )
+    if rc_r == STATUS_UNSUPPORTED { return false }
+    check_status(rc_r)?
+    true
+}
+
+// Attempts concurrent paired P2P send+recv across two `std.tasks.Tasks` threads (deadlock-free
+// on blocking CUDA NCCL / ROCm RCCL communicators whenever `Tasks.width() >= 2`).
+priv fn pg_try_p2p_send_recv_par(
+    pg: ProcessGroup,
+    src_rank: u64,
+    src_handle: u64,
+    src_slot: u64,
+    dst_rank: u64,
+    dst_handle: u64,
+    dst_slot: u64,
+) -> bool needs { Native, std.tasks.Tasks } fails { Error } {
+    if !pg.is_local_group || pg.local_comms.is_empty()
+        || src_rank >= pg.local_comms.len()
+        || dst_rank >= pg.local_comms.len()
+        || (pg.blocking_p2p && std.tasks.Tasks.width() < 2) {
+        return false
+    }
+    let rcs = Vec.filled(2, STATUS_OK)
+    std.tasks.par_for_chunks_mut(mut rcs.view_of_mut(), 1) { idx, mut out =>
+        if idx == 0 {
+            out[0] = Native.collective_p2p_send(
+                pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
+            )
+        } else {
+            out[0] = Native.collective_p2p_recv(
+                pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
+            )
+        }
+    }
+    if rcs[0] == STATUS_OK && rcs[1] == STATUS_OK { return true }
+    if rcs[0] == STATUS_UNSUPPORTED || rcs[1] == STATUS_UNSUPPORTED { return false }
+    if rcs[0] != STATUS_OK { check_status(rcs[0])? }
+    check_status(rcs[1])?
+    false
+}
+
 priv fn pg_p2p_transfer_slot_checked(
     pg: ProcessGroup,
     src_rank: u64,
@@ -510,45 +553,14 @@ priv fn pg_p2p_transfer_slot_checked(
     dst_slot: u64,
     elems: u64,
 ) -> bool needs { Native } fails { Error } {
-    if pg.is_local_group && !pg.blocking_p2p && !pg.local_comms.is_empty()
-        && src_rank < pg.local_comms.len()
-        && dst_rank < pg.local_comms.len() {
-        let rc_s = Native.collective_p2p_send(
-            pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
-        )
-        if rc_s == STATUS_OK {
-            let rc_r = Native.collective_p2p_recv(
-                pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
-            )
-            if rc_r == STATUS_OK { return true }
-            if rc_r != STATUS_UNSUPPORTED { check_status(rc_r)? }
-        } else if rc_s != STATUS_UNSUPPORTED {
-            check_status(rc_s)?
-        }
+    if pg_try_p2p_send_recv_seq(pg, src_rank, src_handle, src_slot, dst_rank, dst_handle, dst_slot)? {
+        return true
     }
     let tmp = read_slot_vec(src_handle, src_slot, elems)?
     check_status(Native.write(dst_handle, dst_slot, tmp))?
     false
 }
 
-priv fn pg_p2p_transfer_slot(
-    pg: ProcessGroup,
-    src_rank: u64,
-    src_handle: u64,
-    src_slot: u64,
-    dst_rank: u64,
-    dst_handle: u64,
-    dst_slot: u64,
-    elems: u64,
-) needs { Native } fails { Error } {
-    let _ = pg_p2p_transfer_slot_checked(
-        pg, src_rank, src_handle, src_slot, dst_rank, dst_handle, dst_slot, elems,
-    )?
-}
-
-// Concurrent paired P2P send+recv across two `std.tasks.Tasks` worker threads (deadlock-free
-// on blocking CUDA NCCL / ROCm RCCL communicators whenever `Tasks.width() >= 2`, falling back
-// cleanly to host staging when unsupported or on a single-threaded executor).
 priv fn pg_p2p_transfer_slot_parallel(
     pg: ProcessGroup,
     src_rank: u64,
@@ -559,29 +571,8 @@ priv fn pg_p2p_transfer_slot_parallel(
     dst_slot: u64,
     elems: u64,
 ) -> bool needs { Native, std.tasks.Tasks } fails { Error } {
-    let can_p2p = pg.is_local_group
-        && !pg.local_comms.is_empty()
-        && src_rank < pg.local_comms.len()
-        && dst_rank < pg.local_comms.len()
-        && (!pg.blocking_p2p || std.tasks.Tasks.width() >= 2)
-    if can_p2p {
-        let rcs = Vec.filled(2, STATUS_OK)
-        std.tasks.par_for_chunks_mut(mut rcs.view_of_mut(), 1) { idx, mut out =>
-            if idx == 0 {
-                out[0] = Native.collective_p2p_send(
-                    pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
-                )
-            } else {
-                out[0] = Native.collective_p2p_recv(
-                    pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
-                )
-            }
-        }
-        if rcs[0] == STATUS_OK && rcs[1] == STATUS_OK { return true }
-        if rcs[0] != STATUS_UNSUPPORTED && rcs[1] != STATUS_UNSUPPORTED {
-            if rcs[0] != STATUS_OK { check_status(rcs[0])? }
-            check_status(rcs[1])?
-        }
+    if pg_try_p2p_send_recv_par(pg, src_rank, src_handle, src_slot, dst_rank, dst_handle, dst_slot)? {
+        return true
     }
     let tmp = read_slot_vec(src_handle, src_slot, elems)?
     check_status(Native.write(dst_handle, dst_slot, tmp))?

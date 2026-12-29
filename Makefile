@@ -49,7 +49,9 @@ BACKEND_TESTS := backends/tests
 CORE_HEADERS := \
 	cuda/api.h \
 	$(BACKEND_COMMON)/engine.hpp \
+	$(BACKEND_COMMON)/host_comm.hpp \
 	$(BACKEND_COMMON)/math.hpp \
+	$(BACKEND_COMMON)/patterns.hpp \
 	$(BACKEND_COMMON)/pool.hpp
 
 CUDA_KERNEL_HEADERS := \
@@ -186,10 +188,10 @@ build/libheme_reference.so: $(BACKEND_TESTS)/reference.cpp $(CORE_HEADERS) | bui
 build/gemm-test: $(BACKEND_TESTS)/gemm.cpp $(CUDA_BACKEND)/gemm.hpp $(BACKEND_COMMON)/math.hpp cuda/api.h | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror $< -o $@
 
-build/abi-v4-test: $(BACKEND_TESTS)/abi_v4.cpp $(CORE_HEADERS) | build
+build/abi-v4-test: $(BACKEND_TESTS)/abi_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
-build/vulkan-v4-test: $(BACKEND_TESTS)/vulkan_v4.cpp $(CORE_HEADERS) | build
+build/vulkan-v4-test: $(BACKEND_TESTS)/vulkan_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
 build/kernel-test: $(BACKEND_TESTS)/kernels.cpp $(CUDA_KERNEL_HEADERS) $(CORE_HEADERS) | build

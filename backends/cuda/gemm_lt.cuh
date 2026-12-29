@@ -166,6 +166,20 @@ class CublasLtEngine {
         if (desc) cublasLtMatmulDescDestroy(desc);
     }
 
+    template <class T>
+    static int grow_dev_buf(T *&ptr, size_t &cap, size_t need, bool *reallocated) {
+        if (cap >= need) return HE_OK;
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
+        if (reallocated) *reallocated = true;
+        HE_TRY(status(cudaMalloc(&ptr, need * sizeof(T))));
+        cap = need;
+        return HE_OK;
+    }
+
     int ensure_stream_scratch(cudaStream_t stream, unsigned stream_idx,
                               size_t need_a, size_t need_b, size_t need_out_f32 = 0,
                               bool *reallocated = nullptr) {
@@ -178,37 +192,10 @@ class CublasLtEngine {
             cap_st != cudaStreamCaptureStatusNone) {
             return HE_BLAS;
         }
-        if (cast_a_cap[stream_idx] < need_a) {
-            if (cast_a[stream_idx]) {
-                cudaFree(cast_a[stream_idx]);
-                cast_a[stream_idx] = nullptr;
-                cast_a_cap[stream_idx] = 0;
-            }
-            if (reallocated) *reallocated = true;
-            HE_TRY(status(cudaMalloc(&cast_a[stream_idx], need_a * sizeof(uint16_t))));
-            cast_a_cap[stream_idx] = need_a;
-        }
-        if (cast_b_cap[stream_idx] < need_b) {
-            if (cast_b[stream_idx]) {
-                cudaFree(cast_b[stream_idx]);
-                cast_b[stream_idx] = nullptr;
-                cast_b_cap[stream_idx] = 0;
-            }
-            if (reallocated) *reallocated = true;
-            HE_TRY(status(cudaMalloc(&cast_b[stream_idx], need_b * sizeof(uint16_t))));
-            cast_b_cap[stream_idx] = need_b;
-        }
-        if (out_f32_cap[stream_idx] < need_out_f32) {
-            if (out_f32_scratch[stream_idx]) {
-                cudaFree(out_f32_scratch[stream_idx]);
-                out_f32_scratch[stream_idx] = nullptr;
-                out_f32_cap[stream_idx] = 0;
-            }
-            if (reallocated) *reallocated = true;
-            HE_TRY(status(cudaMalloc(&out_f32_scratch[stream_idx], need_out_f32 * sizeof(float))));
-            out_f32_cap[stream_idx] = need_out_f32;
-        }
-        return HE_OK;
+        HE_TRY(grow_dev_buf(cast_a[stream_idx], cast_a_cap[stream_idx], need_a, reallocated));
+        HE_TRY(grow_dev_buf(cast_b[stream_idx], cast_b_cap[stream_idx], need_b, reallocated));
+        return grow_dev_buf(out_f32_scratch[stream_idx], out_f32_cap[stream_idx],
+                            need_out_f32, reallocated);
     }
 
     const CachedAlgo &lookup_or_tune(const Key &key, cublasLtMatmulDesc_t desc,

@@ -4,7 +4,7 @@ Heme's optional `heme.cuda` package executes a Blood `Graph` (or define-by-run
 `GpuTape`) on one or more GPUs through any pluggable native shared library
 implementing **C ABI v4** (`HEME_ABI == 4`):
 
-- **NVIDIA CUDA** (`build/libheme_cuda.so`): 158 zero-spill kernels across
+- **NVIDIA CUDA** (`build/libheme_cuda.so`): 156 zero-spill kernels across
   `sm_75`–`sm_120`, native low-precision/FP8/quantized storage, cuBLAS/cuBLASLt
   FP16/BF16/FP8 Tensor Cores, WMMA/varlen/`Dh=256` FlashAttention,
   PagedAttention, native Conv3d, MoE grouped GEMM, 4-stream CUDA Graph replay,
@@ -58,7 +58,7 @@ storage, and hardware `BIAS` / `RELU_BIAS` / `GELU_BIAS` epilogues. Contiguous
 batches use strided batched GEMM, and shared right-hand weights stack rows into
 one product.
 
-### ABI v4 instruction set and CUDA 158 zero-spill kernels
+### ABI v4 instruction set and CUDA 156 zero-spill kernels
 
 In addition to all unary, binary, comparison, broadcast, permutation, reduction,
 log-softmax, window (`unfold`/`fold`), ternary `select`, structural (`slice`,
@@ -73,7 +73,7 @@ ops, ABI v4 adds native first-class execution for:
 - `HE_PAGED_ATTN` (block-table PagedAttention decode), and
 - `HE_CUSTOM` (user-registered native kernels via `register_custom_op`).
 
-Across CUDA (`sm_75`–`sm_120`), all **158 kernels** are verified by `ptxas` at
+Across CUDA (`sm_75`–`sm_120`), all **156 kernels** are verified by `ptxas` at
 0 stack bytes and 0 register spills:
 
 - **Multi-stream CUDA Graph replay & pinned staging**: after warming each
@@ -414,7 +414,7 @@ probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulk
   Clang ASan/UBSan/TSan lanes.
 - `make check-cuda` compiles `backends/cuda/backend.cu` for `sm_75`, `sm_80`,
   `sm_89`, `sm_90` and `sm_120` with `-Werror` and verifies `heme_backend_v1`
-  exports all **158 kernels** with zero stack frames and zero register spills.
+  exports all **156 kernels** with zero stack frames and zero register spills.
 - `make test-cuda`, `make test-metal`, `make test-rocm`, and `make test-vulkan`
   run the [CPU–GPU parity suite](../examples/parity.blood) on real hardware
   (with `make test-vulkan` also running `vulkan-v4-test` directly against

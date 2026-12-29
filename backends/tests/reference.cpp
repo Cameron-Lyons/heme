@@ -3,270 +3,17 @@
 // (0..3) and implements native typed storage, all ABI v4 compute ops (Cast, QMatmul,
 // Conv3d, GroupedGemm, PagedAttn, Custom), and both local and multi-rank simulated collectives.
 #include "../common/engine.hpp"
+#include "../common/host_comm.hpp"
 #include <algorithm>
-#include <atomic>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <limits>
-#include <map>
-#include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
 namespace {
 
-// --- Collective math helpers (shared by local and multi-rank RefCommGroup) ---
-
-double read_elem_f64(const void *buf, uint32_t dtype, uint64_t idx) {
-    return static_cast<double>(heme::load_scalar_as_f32(buf, dtype, idx));
-}
-
-void write_elem_f64(void *buf, uint32_t dtype, uint64_t idx, double v) {
-    if (dtype == HE_DTYPE_I64) {
-        static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(std::llround(v));
-    } else if (dtype == HE_DTYPE_I32) {
-        static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(std::llround(v));
-    } else {
-        heme::store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v));
-    }
-}
-
-int reduce_buffers_in_place(void *const *bufs, size_t world_size, uint64_t count,
-                            uint32_t dtype, uint32_t reduce_op) {
-    if (!heme::is_scalar_dtype(dtype)) return HE_INVALID;
-    const double inv_world = 1.0 / static_cast<double>(world_size);
-    for (uint64_t k = 0; k < count; ++k) {
-        double acc = read_elem_f64(bufs[0], dtype, k);
-        for (size_t r = 1; r < world_size; ++r) {
-            const double v = read_elem_f64(bufs[r], dtype, k);
-            if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) {
-                acc += v;
-            } else if (reduce_op == HE_REDUCE_OP_MAX) {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v > acc) acc = v;
-            } else {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v < acc) acc = v;
-            }
-        }
-        if (reduce_op == HE_REDUCE_OP_MEAN) acc *= inv_world;
-        for (size_t r = 0; r < world_size; ++r) {
-            write_elem_f64(bufs[r], dtype, k, acc);
-        }
-    }
-    return HE_OK;
-}
-
-int do_broadcast_bufs(void *const *bufs, size_t world_size, uint64_t count,
-                      uint32_t dtype, int32_t root) {
-    if (root < 0 || static_cast<size_t>(root) >= world_size) return HE_INVALID;
-    uint64_t bytes = 0;
-    if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-    const void *src = bufs[static_cast<size_t>(root)];
-    for (size_t r = 0; r < world_size; ++r) {
-        if (static_cast<int32_t>(r) != root && bytes > 0) {
-            std::memcpy(bufs[r], src, static_cast<size_t>(bytes));
-        }
-    }
-    return HE_OK;
-}
-
-int do_allgather_bufs(void *const *send_bufs, void *const *recv_bufs, size_t world_size,
-                      uint64_t send_count, uint32_t dtype) {
-    uint64_t chunk_bytes = 0;
-    if (!heme::dtype_byte_size(dtype, send_count, chunk_bytes)) return HE_INVALID;
-    std::vector<uint8_t> gathered(static_cast<size_t>(chunk_bytes * world_size));
-    for (size_t r = 0; r < world_size; ++r) {
-        if (chunk_bytes > 0) {
-            std::memcpy(gathered.data() + r * static_cast<size_t>(chunk_bytes),
-                        send_bufs[r], static_cast<size_t>(chunk_bytes));
-        }
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        if (!gathered.empty()) {
-            std::memcpy(recv_bufs[r], gathered.data(), gathered.size());
-        }
-    }
-    return HE_OK;
-}
-
-int do_reduce_scatter_bufs(void *const *send_bufs, void *const *recv_bufs, size_t world_size,
-                           uint64_t recv_count, uint32_t dtype, uint32_t reduce_op) {
-    if (!heme::is_scalar_dtype(dtype)) return HE_INVALID;
-    const uint64_t total_count = recv_count * static_cast<uint64_t>(world_size);
-    const double inv_world = 1.0 / static_cast<double>(world_size);
-    std::vector<double> reduced(static_cast<size_t>(total_count));
-    for (uint64_t k = 0; k < total_count; ++k) {
-        double acc = read_elem_f64(send_bufs[0], dtype, k);
-        for (size_t r = 1; r < world_size; ++r) {
-            const double v = read_elem_f64(send_bufs[r], dtype, k);
-            if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) {
-                acc += v;
-            } else if (reduce_op == HE_REDUCE_OP_MAX) {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v > acc) acc = v;
-            } else {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v < acc) acc = v;
-            }
-        }
-        if (reduce_op == HE_REDUCE_OP_MEAN) acc *= inv_world;
-        reduced[static_cast<size_t>(k)] = acc;
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        const uint64_t base = static_cast<uint64_t>(r) * recv_count;
-        for (uint64_t j = 0; j < recv_count; ++j) {
-            write_elem_f64(recv_bufs[r], dtype, j, reduced[static_cast<size_t>(base + j)]);
-        }
-    }
-    return HE_OK;
-}
-
-int do_alltoall_bufs(void *const *send_bufs, void *const *recv_bufs, size_t world_size,
-                     uint64_t total_count, uint32_t dtype) {
-    if ((total_count % world_size) != 0) return HE_INVALID;
-    const uint64_t chunk_elems = total_count / static_cast<uint64_t>(world_size);
-    uint64_t chunk_bytes = 0;
-    if (!heme::dtype_byte_size(dtype, chunk_elems, chunk_bytes)) return HE_INVALID;
-    const size_t cb = static_cast<size_t>(chunk_bytes);
-    std::vector<std::vector<uint8_t>> staged(world_size, std::vector<uint8_t>(cb * world_size));
-    for (size_t src = 0; src < world_size; ++src) {
-        const auto *sptr = static_cast<const uint8_t *>(send_bufs[src]);
-        for (size_t dst = 0; dst < world_size; ++dst) {
-            if (cb > 0) {
-                std::memcpy(staged[dst].data() + src * cb, sptr + dst * cb, cb);
-            }
-        }
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        if (!staged[r].empty()) {
-            std::memcpy(recv_bufs[r], staged[r].data(), staged[r].size());
-        }
-    }
-    return HE_OK;
-}
-
-// --- Simulated multi-rank in-process communicator group ---
-
-struct RefCommGroup {
-    std::string key;
-    int32_t world_size = 0;
-
-    std::mutex reg_mu;
-    std::vector<uint8_t> rank_taken;
-    int32_t live_ranks = 0;
-
-    // Collective rendezvous barrier state.
-    std::mutex coll_mu;
-    std::condition_variable coll_cv;
-    uint64_t generation = 0;
-    int32_t arrived = 0;
-    int last_rc = HE_OK;
-    std::vector<std::vector<void *>> rank_send_bufs;
-    std::vector<void *> rank_recv_bufs;
-
-    // Point-to-point FIFO mailboxes indexed by [src * world_size + dst].
-    std::mutex p2p_mu;
-    std::condition_variable p2p_cv;
-    std::vector<std::deque<std::vector<uint8_t>>> mailboxes;
-
-    RefCommGroup(std::string k, int32_t ws)
-        : key(std::move(k)), world_size(ws),
-          rank_taken(static_cast<size_t>(ws), 0),
-          rank_send_bufs(static_cast<size_t>(ws)),
-          rank_recv_bufs(static_cast<size_t>(ws), nullptr),
-          mailboxes(static_cast<size_t>(ws) * static_cast<size_t>(ws)) {}
-
-    template <class LeaderFn>
-    int rendezvous(int32_t rank, std::vector<void *> sends, void *recv, LeaderFn &&leader_fn) {
-        std::unique_lock<std::mutex> lock(coll_mu);
-        const uint64_t my_gen = generation;
-        rank_send_bufs[static_cast<size_t>(rank)] = std::move(sends);
-        rank_recv_bufs[static_cast<size_t>(rank)] = recv;
-        ++arrived;
-        if (arrived == world_size) {
-            last_rc = leader_fn(rank_send_bufs, rank_recv_bufs);
-            arrived = 0;
-            ++generation;
-            coll_cv.notify_all();
-            return last_rc;
-        }
-        coll_cv.wait(lock, [&] { return generation != my_gen; });
-        return last_rc;
-    }
-};
-
-struct RefCommRegistry {
-    std::mutex mu;
-    std::map<std::string, std::shared_ptr<RefCommGroup>> groups;
-    std::atomic<uint64_t> next_id{1};
-
-    int create_unique_id(uint8_t *out, size_t *len_inout) {
-        constexpr size_t kIdLen = 16;
-        if (*len_inout < kIdLen) return HE_INVALID;
-        const uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t tag = 0x48454D4552454634ULL; // "HEMEREF4"
-        std::memcpy(out, &tag, 8);
-        std::memcpy(out + 8, &id, 8);
-        *len_inout = kIdLen;
-        return HE_OK;
-    }
-
-    int join(int32_t world_size, int32_t rank, const uint8_t *uid, size_t id_len,
-             std::shared_ptr<RefCommGroup> &out) {
-        const std::string key(reinterpret_cast<const char *>(uid), id_len);
-        std::shared_ptr<RefCommGroup> grp;
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            auto it = groups.find(key);
-            if (it == groups.end()) {
-                grp = std::make_shared<RefCommGroup>(key, world_size);
-                groups.emplace(key, grp);
-            } else {
-                grp = it->second;
-                if (grp->world_size != world_size) return HE_INVALID;
-            }
-        }
-        std::lock_guard<std::mutex> glock(grp->reg_mu);
-        if (grp->rank_taken[static_cast<size_t>(rank)]) return HE_INVALID;
-        grp->rank_taken[static_cast<size_t>(rank)] = 1;
-        ++grp->live_ranks;
-        out = grp;
-        return HE_OK;
-    }
-
-    void leave(const std::shared_ptr<RefCommGroup> &grp, int32_t rank) {
-        bool erase = false;
-        {
-            std::lock_guard<std::mutex> glock(grp->reg_mu);
-            grp->rank_taken[static_cast<size_t>(rank)] = 0;
-            --grp->live_ranks;
-            erase = (grp->live_ranks <= 0);
-        }
-        if (erase) {
-            std::lock_guard<std::mutex> lock(mu);
-            auto it = groups.find(grp->key);
-            if (it != groups.end() && it->second == grp) {
-                std::lock_guard<std::mutex> glock(grp->reg_mu);
-                if (grp->live_ranks <= 0) groups.erase(it);
-            }
-        }
-    }
-};
-
-RefCommRegistry &ref_comm_registry() {
-    static RefCommRegistry reg;
-    return reg;
-}
-
-struct RefComm {
-    std::shared_ptr<RefCommGroup> group;
-    int32_t world_size = 0;
-    int32_t rank = 0;
-};
+using RefCommRegistry = heme::HostCommRegistry<0x48454D4552454634ULL>; // "HEMEREF4"
 
 struct CustomOpEntry {
     std::string name;
@@ -315,7 +62,6 @@ struct Reference {
     int32_t device = 0;
     bool finite = true;
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
-    uint32_t storage_dtype = HE_DTYPE_F32;
     const float *staged_objective = nullptr;
     std::vector<CustomOpEntry> custom_ops;
 
@@ -346,7 +92,6 @@ struct Reference {
 
     int set_options(const HemeSessionOptions *opt) {
         math_mode = opt->math_mode;
-        storage_dtype = opt->storage_dtype;
         return HE_OK;
     }
 
@@ -441,23 +186,23 @@ struct Reference {
     // --- ABI v4 Communicator & Collectives ---
 
     static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
-        return ref_comm_registry().create_unique_id(id_out, len_inout);
+        return RefCommRegistry::instance().create_unique_id(id_out, len_inout);
     }
 
     int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
                        size_t id_len, void **comm_out) {
-        std::shared_ptr<RefCommGroup> grp;
-        HE_TRY(ref_comm_registry().join(world_size, rank, unique_id, id_len, grp));
-        auto *c = new (std::nothrow) RefComm{std::move(grp), world_size, rank};
+        std::shared_ptr<heme::HostCommGroup> grp;
+        HE_TRY(RefCommRegistry::instance().join(world_size, rank, unique_id, id_len, grp));
+        auto *c = new (std::nothrow) heme::HostComm{std::move(grp), world_size, rank};
         if (!c) return HE_ALLOC;
         *comm_out = c;
         return HE_OK;
     }
 
     static int comm_destroy(void *comm) {
-        auto *c = static_cast<RefComm *>(comm);
+        auto *c = static_cast<heme::HostComm *>(comm);
         if (c) {
-            if (c->group) ref_comm_registry().leave(c->group, c->rank);
+            if (c->group) RefCommRegistry::instance().leave(c->group, c->rank);
             delete c;
         }
         return HE_OK;
@@ -467,7 +212,7 @@ struct Reference {
                                     const uint64_t *counts, const uint32_t *dtypes,
                                     size_t world_size, size_t slot_count, uint32_t reduce_op) {
         if (comm != nullptr) {
-            auto *rc = static_cast<RefComm *>(comm);
+            auto *rc = static_cast<heme::HostComm *>(comm);
             std::vector<void *> my_slots(buffers, buffers + slot_count);
             return rc->group->rendezvous(
                 rc->rank, std::move(my_slots), nullptr,
@@ -480,8 +225,8 @@ struct Reference {
                             if (all_sends[r].size() != slot_count) return HE_INVALID;
                             per_rank[r] = all_sends[r][s];
                         }
-                        HE_TRY(reduce_buffers_in_place(per_rank.data(), ws, counts[s],
-                                                       dtypes[s], reduce_op));
+                        HE_TRY(heme::host_reduce_in_place(per_rank.data(), ws, counts[s],
+                                                          dtypes[s], reduce_op));
                     }
                     return HE_OK;
                 });
@@ -491,8 +236,8 @@ struct Reference {
             for (size_t r = 0; r < world_size; ++r) {
                 per_rank[r] = buffers[r * slot_count + s];
             }
-            HE_TRY(reduce_buffers_in_place(per_rank.data(), world_size, counts[s],
-                                           dtypes[s], reduce_op));
+            HE_TRY(heme::host_reduce_in_place(per_rank.data(), world_size, counts[s],
+                                              dtypes[s], reduce_op));
         }
         return HE_OK;
     }
@@ -501,7 +246,7 @@ struct Reference {
                                     size_t world_size, uint64_t count,
                                     uint32_t dtype, int32_t root) {
         if (comm != nullptr) {
-            auto *rc = static_cast<RefComm *>(comm);
+            auto *rc = static_cast<heme::HostComm *>(comm);
             if (root < 0 || root >= rc->world_size) return HE_INVALID;
             return rc->group->rendezvous(
                 rc->rank, {buffers[0]}, nullptr,
@@ -510,20 +255,18 @@ struct Reference {
                     const size_t ws = static_cast<size_t>(rc->world_size);
                     std::vector<void *> per_rank(ws);
                     for (size_t r = 0; r < ws; ++r) per_rank[r] = all_sends[r][0];
-                    return do_broadcast_bufs(per_rank.data(), ws, count, dtype, root);
+                    return heme::host_broadcast_bufs(per_rank.data(), ws, count, dtype, root);
                 });
         }
-        return do_broadcast_bufs(buffers, world_size, count, dtype, root);
+        return heme::host_broadcast_bufs(buffers, world_size, count, dtype, root);
     }
 
-    static int collective_allgather(void *comm, Reference **, void *const *send_bufs,
-                                    void **recv_bufs, size_t world_size,
-                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
+    template <class CheckFn, class OpFn>
+    static int run_two_slot_coll(void *comm, void *const *send_bufs, void **recv_bufs,
+                                 size_t world_size, CheckFn &&check_comm, OpFn &&op_fn) {
         if (comm != nullptr) {
-            auto *rc = static_cast<RefComm *>(comm);
-            if (recv_count != send_count * static_cast<uint64_t>(rc->world_size)) {
-                return HE_INVALID;
-            }
+            auto *rc = static_cast<heme::HostComm *>(comm);
+            if (!check_comm(rc->world_size)) return HE_INVALID;
             return rc->group->rendezvous(
                 rc->rank, {send_bufs[0]}, recv_bufs[0],
                 [&](const std::vector<std::vector<void *>> &all_sends,
@@ -531,89 +274,66 @@ struct Reference {
                     const size_t ws = static_cast<size_t>(rc->world_size);
                     std::vector<void *> sb(ws);
                     for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return do_allgather_bufs(sb.data(), all_recvs.data(), ws, send_count, dtype);
+                    return op_fn(sb.data(), all_recvs.data(), ws);
                 });
         }
-        return do_allgather_bufs(send_bufs, recv_bufs, world_size, send_count, dtype);
+        return op_fn(send_bufs, recv_bufs, world_size);
+    }
+
+    static int collective_allgather(void *comm, Reference **, void *const *send_bufs,
+                                    void **recv_bufs, size_t world_size,
+                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
+        return run_two_slot_coll(
+            comm, send_bufs, recv_bufs, world_size,
+            [&](int32_t ws) { return recv_count == send_count * static_cast<uint64_t>(ws); },
+            [&](void *const *sb, void *const *rb, size_t ws) {
+                return heme::host_allgather_bufs(sb, rb, ws, send_count, dtype);
+            });
     }
 
     static int collective_reduce_scatter(void *comm, Reference **, void *const *send_bufs,
                                          void **recv_bufs, size_t world_size,
                                          uint64_t send_count, uint64_t recv_count,
                                          uint32_t dtype, uint32_t reduce_op) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<RefComm *>(comm);
-            if (send_count != recv_count * static_cast<uint64_t>(rc->world_size)) {
-                return HE_INVALID;
-            }
-            return rc->group->rendezvous(
-                rc->rank, {send_bufs[0]}, recv_bufs[0],
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &all_recvs) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sb(ws);
-                    for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return do_reduce_scatter_bufs(sb.data(), all_recvs.data(), ws, recv_count,
-                                                  dtype, reduce_op);
-                });
-        }
-        return do_reduce_scatter_bufs(send_bufs, recv_bufs, world_size, recv_count,
-                                      dtype, reduce_op);
+        return run_two_slot_coll(
+            comm, send_bufs, recv_bufs, world_size,
+            [&](int32_t ws) { return send_count == recv_count * static_cast<uint64_t>(ws); },
+            [&](void *const *sb, void *const *rb, size_t ws) {
+                return heme::host_reduce_scatter_bufs(sb, rb, ws, recv_count, dtype, reduce_op);
+            });
     }
 
     static int collective_alltoall(void *comm, Reference **, void *const *send_bufs,
                                    void **recv_bufs, size_t world_size,
                                    uint64_t total_count, uint32_t dtype) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<RefComm *>(comm);
-            if ((total_count % static_cast<uint64_t>(rc->world_size)) != 0) return HE_INVALID;
-            return rc->group->rendezvous(
-                rc->rank, {send_bufs[0]}, recv_bufs[0],
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &all_recvs) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sb(ws);
-                    for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return do_alltoall_bufs(sb.data(), all_recvs.data(), ws, total_count, dtype);
-                });
-        }
-        return do_alltoall_bufs(send_bufs, recv_bufs, world_size, total_count, dtype);
+        return run_two_slot_coll(
+            comm, send_bufs, recv_bufs, world_size,
+            [&](int32_t ws) { return (total_count % static_cast<uint64_t>(ws)) == 0; },
+            [&](void *const *sb, void *const *rb, size_t ws) {
+                return heme::host_alltoall_bufs(sb, rb, ws, total_count, dtype);
+            });
     }
 
     int collective_p2p_send(void *comm, const void *buf, uint64_t count,
                             uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<RefComm *>(comm);
+        auto *rc = static_cast<heme::HostComm *>(comm);
         if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
         uint64_t bytes = 0;
         if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
         std::vector<uint8_t> payload(static_cast<size_t>(bytes));
         if (bytes > 0) std::memcpy(payload.data(), buf, static_cast<size_t>(bytes));
-        const size_t idx = static_cast<size_t>(rc->rank) * static_cast<size_t>(rc->world_size) +
-                           static_cast<size_t>(peer_rank);
-        {
-            std::lock_guard<std::mutex> lock(rc->group->p2p_mu);
-            rc->group->mailboxes[idx].push_back(std::move(payload));
-        }
-        rc->group->p2p_cv.notify_all();
+        rc->group->p2p_push(rc->rank, peer_rank, std::move(payload));
         return HE_OK;
     }
 
     int collective_p2p_recv(void *comm, void *buf, uint64_t count,
                             uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<RefComm *>(comm);
+        auto *rc = static_cast<heme::HostComm *>(comm);
         if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
         uint64_t bytes = 0;
         if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        const size_t idx = static_cast<size_t>(peer_rank) * static_cast<size_t>(rc->world_size) +
-                           static_cast<size_t>(rc->rank);
         std::vector<uint8_t> payload;
-        {
-            std::unique_lock<std::mutex> lock(rc->group->p2p_mu);
-            rc->group->p2p_cv.wait(lock, [&] { return !rc->group->mailboxes[idx].empty(); });
-            payload = std::move(rc->group->mailboxes[idx].front());
-            rc->group->mailboxes[idx].pop_front();
-        }
-        if (payload.size() != static_cast<size_t>(bytes)) return HE_INVALID;
+        HE_TRY(rc->group->p2p_pop(peer_rank, rc->rank, static_cast<size_t>(bytes), payload));
         if (bytes > 0) std::memcpy(buf, payload.data(), static_cast<size_t>(bytes));
         return HE_OK;
     }
@@ -995,42 +715,17 @@ struct Reference {
 
         // Native low-precision storage path: unpack inputs to f32, run exact op, pack back to dst.dtype.
         std::vector<float> tmp_a, tmp_b, tmp_c, tmp_out;
-        const float *pa = nullptr;
-        const float *pb = nullptr;
-        const float *pc = nullptr;
-        if (has_a) {
-            if (slots[s.a].dtype == HE_DTYPE_F32) {
-                pa = slots[s.a].data;
-            } else {
-                tmp_a.resize(static_cast<size_t>(slots[s.a].spec.count));
-                for (size_t k = 0; k < tmp_a.size(); ++k) {
-                    tmp_a[k] = heme::load_scalar_as_f32(slots[s.a].raw(), slots[s.a].dtype, k);
-                }
-                pa = tmp_a.data();
-            }
-        }
-        if (has_b) {
-            if (slots[s.b].dtype == HE_DTYPE_F32) {
-                pb = slots[s.b].data;
-            } else {
-                tmp_b.resize(static_cast<size_t>(slots[s.b].spec.count));
-                for (size_t k = 0; k < tmp_b.size(); ++k) {
-                    tmp_b[k] = heme::load_scalar_as_f32(slots[s.b].raw(), slots[s.b].dtype, k);
-                }
-                pb = tmp_b.data();
-            }
-        }
-        if (has_c) {
-            if (slots[s.c].dtype == HE_DTYPE_F32) {
-                pc = slots[s.c].data;
-            } else {
-                tmp_c.resize(static_cast<size_t>(slots[s.c].spec.count));
-                for (size_t k = 0; k < tmp_c.size(); ++k) {
-                    tmp_c[k] = heme::load_scalar_as_f32(slots[s.c].raw(), slots[s.c].dtype, k);
-                }
-                pc = tmp_c.data();
-            }
-        }
+        auto unpack_in = [&](bool present, uint64_t slot_id, std::vector<float> &buf) -> const float * {
+            if (!present) return nullptr;
+            if (slots[slot_id].dtype == HE_DTYPE_F32) return slots[slot_id].data;
+            buf.resize(static_cast<size_t>(slots[slot_id].spec.count));
+            heme::host_unpack_floats(static_cast<const uint8_t *>(slots[slot_id].raw()),
+                                     buf.size(), slots[slot_id].dtype, buf.data());
+            return buf.data();
+        };
+        const float *pa = unpack_in(has_a, s.a, tmp_a);
+        const float *pb = unpack_in(has_b, s.b, tmp_b);
+        const float *pc = unpack_in(has_c, s.c, tmp_c);
         float *pout = dst.data;
         if (dst.dtype != HE_DTYPE_F32) {
             tmp_out.resize(static_cast<size_t>(s.count));

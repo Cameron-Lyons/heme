@@ -401,70 +401,6 @@ pub fn PipelineSession.set_schedule(
     p.schedule_kind = schedule
 }
 
-// --- Stage-to-stage device P2P transfer helpers with host fallback ---
-
-priv fn pipe_p2p_send_recv_seq(
-    pg: ProcessGroup,
-    src_rank: u64,
-    src_handle: u64,
-    src_slot: u64,
-    dst_rank: u64,
-    dst_handle: u64,
-    dst_slot: u64,
-) -> bool needs { Native } fails { Error } {
-    // Skip same-thread send-then-recv on blocking CUDA NCCL / ROCm RCCL comms to prevent hang.
-    if !pg.is_local_group || pg.blocking_p2p || pg.local_comms.is_empty()
-        || src_rank >= pg.local_comms.len()
-        || dst_rank >= pg.local_comms.len() {
-        return false
-    }
-    let rc_s = Native.collective_p2p_send(
-        pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
-    )
-    if rc_s == STATUS_UNSUPPORTED { return false }
-    check_status(rc_s)?
-    let rc_r = Native.collective_p2p_recv(
-        pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
-    )
-    if rc_r == STATUS_UNSUPPORTED { return false }
-    check_status(rc_r)?
-    true
-}
-
-priv fn pipe_p2p_send_recv_par(
-    pg: ProcessGroup,
-    src_rank: u64,
-    src_handle: u64,
-    src_slot: u64,
-    dst_rank: u64,
-    dst_handle: u64,
-    dst_slot: u64,
-) -> bool needs { Native, std.tasks.Tasks } fails { Error } {
-    if !pg.is_local_group || pg.local_comms.is_empty()
-        || src_rank >= pg.local_comms.len()
-        || dst_rank >= pg.local_comms.len()
-        || (pg.blocking_p2p && std.tasks.Tasks.width() < 2) {
-        return false
-    }
-    let rcs = Vec.filled(2, STATUS_OK)
-    std.tasks.par_for_chunks_mut(mut rcs.view_of_mut(), 1) { idx, mut out =>
-        if idx == 0 {
-            out[0] = Native.collective_p2p_send(
-                pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
-            )
-        } else {
-            out[0] = Native.collective_p2p_recv(
-                pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
-            )
-        }
-    }
-    if rcs[0] == STATUS_OK && rcs[1] == STATUS_OK { return true }
-    if rcs[0] == STATUS_UNSUPPORTED || rcs[1] == STATUS_UNSUPPORTED { return false }
-    if rcs[0] != STATUS_OK { check_status(rcs[0])? }
-    check_status(rcs[1])?
-    false
-}
-
 /// Runs forward inference for `input_micros` across all pipeline stages using device P2P
 /// `send`/`recv` between stages (falling back cleanly to host transfers when unsupported).
 pub fn PipelineSession.forward(
@@ -482,7 +418,7 @@ pub fn PipelineSession.forward(
             check_status(Native.forward(st.handle, st.output_prefix))?
             if k + 1 < n_stages {
                 let next_st = p.stages[k + 1]
-                let used_p2p = pipe_p2p_send_recv_seq(
+                let used_p2p = pg_try_p2p_send_recv_seq(
                     p.pg, k, st.handle, st.output_slot,
                     k + 1, next_st.handle, next_st.input_slot,
                 )?
@@ -743,11 +679,19 @@ priv fn alloc_stage_accums(
     (move acc_grads, move acc_aux)
 }
 
-priv fn run_pipeline_waves_seq(
+priv fn run_pipeline_waves_core(
     p: PipelineSession,
     input_micros: [heme.Tensor],
     target_micros: [heme.Tensor],
-) -> PipelineWaveResult needs { Native } fails { Error, heme.Error } {
+    run_wave: (
+        [CompiledStage],
+        [StageAction],
+        [Vec<Option<Vec<f32>>>],
+        [Vec<Option<Vec<f32>>>],
+        [heme.Tensor],
+    ) -> Vec<StageWaveOutcome>,
+    p2p_fn: (ProcessGroup, u64, u64, u64, u64, u64, u64) -> bool fails E,
+) -> PipelineWaveResult needs { Native } fails { Error, heme.Error, E } {
     let n_stages = p.stages.len()
     let last = n_stages - 1
     let n_micro = input_micros.len()
@@ -777,123 +721,9 @@ priv fn run_pipeline_waves_seq(
             mut cur_inflight, mut stage_peaks, mut total_peak,
         )?
 
-        let outcomes = make_wave_outcomes(n_stages)
-        for k in 0..n_stages {
-            exec_stage_wave(
-                p.stages[k], k == last, actions[k], saved_inputs[k], bwd_queue[k],
-                target_micros, mut outcomes[k],
-            )
-        }
-        for k in 0..n_stages { check_status(outcomes[k].rc)? }
-
-        for k in 0..n_stages {
-            match actions[k] {
-                .Idle => {}
-                .Forward(m) => {
-                    if k == last {
-                        loss_sum += outcomes[k].loss.to_f64()
-                    } else {
-                        let st = p.stages[k]
-                        let next_st = p.stages[k + 1]
-                        let used = pipe_p2p_send_recv_seq(
-                            p.pg, k, st.handle, st.output_slot,
-                            k + 1, next_st.p2p_handle, P2P_FWD_SLOT,
-                        )?
-                        let act = if used {
-                            p2p_count += 1
-                            read_slot_vec(next_st.p2p_handle, P2P_FWD_SLOT, st.output_elems)?
-                        } else {
-                            read_slot_vec(st.handle, st.output_slot, st.output_elems)?
-                        }
-                        fwd_queue[k + 1][m] = .Some(move act)
-                    }
-                    next_fwd[k] += 1
-                }
-                .Backward(m) => {
-                    for pi in 0..outcomes[k].grads.len() {
-                        let gbuf = outcomes[k].grads[pi]
-                        let dst = acc_grads[k][pi].view_of_mut()
-                        for j in 0..dst.len() { dst[j] += gbuf[j].to_f64() }
-                    }
-                    for ai in 0..outcomes[k].aux.len() {
-                        let abuf = outcomes[k].aux[ai]
-                        let dst = acc_aux[k][ai].view_of_mut()
-                        for j in 0..dst.len() { dst[j] += abuf[j].to_f64() }
-                    }
-                    // Free saved activation and incoming activation gradient immediately!
-                    saved_inputs[k][m] = .None
-                    if k < last { bwd_queue[k][m] = .None }
-                    cur_inflight[k] -= 1
-                    if k > 0 {
-                        let st = p.stages[k]
-                        let prev_st = p.stages[k - 1]
-                        let .Some(gi_slot) = st.grad_in_slot else { fail heme.Error.NoGradient }
-                        let used = pipe_p2p_send_recv_seq(
-                            p.pg, k, st.handle, gi_slot,
-                            k - 1, prev_st.p2p_handle, P2P_BWD_SLOT,
-                        )?
-                        let gact = if used {
-                            p2p_count += 1
-                            read_slot_vec(prev_st.p2p_handle, P2P_BWD_SLOT, st.input_elems)?
-                        } else {
-                            read_slot_vec(st.handle, gi_slot, st.input_elems)?
-                        }
-                        bwd_queue[k - 1][m] = .Some(move gact)
-                    }
-                    next_bwd[k] += 1
-                }
-            }
-        }
-    }
-    let mean_loss = (loss_sum / n_micro.to_f64()).to_f32()
-    if !mean_loss.is_finite() { fail Error.NonFinite }
-    PipelineWaveResult {
-        mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
-    }
-}
-
-priv fn run_pipeline_waves_par(
-    p: PipelineSession,
-    input_micros: [heme.Tensor],
-    target_micros: [heme.Tensor],
-) -> PipelineWaveResult needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    let n_stages = p.stages.len()
-    let last = n_stages - 1
-    let n_micro = input_micros.len()
-    let caps = stage_inflight_caps(p.schedule_kind, n_stages, n_micro)
-    let next_fwd = Vec.filled(n_stages, 0u64)
-    let next_bwd = Vec.filled(n_stages, 0u64)
-    let cur_inflight = Vec.filled(n_stages, 0u64)
-    let stage_peaks = Vec.filled(n_stages, 0u64)
-    let total_peak: u64 = 0
-    let p2p_count: u64 = 0
-    let overlap_waves: u64 = 0
-    let loss_sum: f64 = 0.0
-
-    let saved_inputs = alloc_micro_queues(n_stages, n_micro)
-    let fwd_queue = alloc_micro_queues(n_stages, n_micro)
-    let bwd_queue = alloc_micro_queues(n_stages, n_micro)
-    let (acc_grads, acc_aux) = alloc_stage_accums(p.stages)
-
-    while next_bwd[0] < n_micro {
-        let (actions, active) = select_wave_actions(
-            p.schedule_kind, n_stages, n_micro, caps, next_fwd, next_bwd, cur_inflight,
+        let outcomes = run_wave(
+            p.stages, actions, saved_inputs, bwd_queue, target_micros,
         )
-        if active == 0 { fail Error.InvalidPlan }
-        if active >= 2 { overlap_waves += 1 }
-        prepare_wave_inputs(
-            actions, input_micros, mut fwd_queue, mut saved_inputs,
-            mut cur_inflight, mut stage_peaks, mut total_peak,
-        )?
-
-        // Execute all active stages in this wave concurrently across `std.tasks.Tasks` threads.
-        let outcomes = make_wave_outcomes(n_stages)
-        std.tasks.par_for_chunks_mut(mut outcomes.view_of_mut(), 1) { k, mut chunk =>
-            exec_stage_wave(
-                p.stages[k], k == last, actions[k], saved_inputs[k], bwd_queue[k],
-                target_micros, mut chunk[0],
-            )
-        }
         for k in 0..n_stages { check_status(outcomes[k].rc)? }
 
         for k in 0..n_stages {
@@ -905,7 +735,7 @@ priv fn run_pipeline_waves_par(
                     } else {
                         let st = p.stages[k]
                         let next_st = p.stages[k + 1]
-                        let used = pipe_p2p_send_recv_par(
+                        let used = p2p_fn(
                             p.pg, k, st.handle, st.output_slot,
                             k + 1, next_st.p2p_handle, P2P_FWD_SLOT,
                         )?
@@ -930,7 +760,6 @@ priv fn run_pipeline_waves_par(
                         let dst = acc_aux[k][ai].view_of_mut()
                         for j in 0..dst.len() { dst[j] += abuf[j].to_f64() }
                     }
-                    // Free saved activation and incoming activation gradient immediately!
                     saved_inputs[k][m] = .None
                     if k < last { bwd_queue[k][m] = .None }
                     cur_inflight[k] -= 1
@@ -938,7 +767,7 @@ priv fn run_pipeline_waves_par(
                         let st = p.stages[k]
                         let prev_st = p.stages[k - 1]
                         let .Some(gi_slot) = st.grad_in_slot else { fail heme.Error.NoGradient }
-                        let used = pipe_p2p_send_recv_par(
+                        let used = p2p_fn(
                             p.pg, k, st.handle, gi_slot,
                             k - 1, prev_st.p2p_handle, P2P_BWD_SLOT,
                         )?
@@ -1072,22 +901,18 @@ priv fn commit_pipeline_weights_and_stats(
     p.last_overlap_waves = overlap_waves
 }
 
-/// Runs one micro-batch pipeline training step honoring `p.schedule()` (`GPipe`, `OneFOneB`,
-/// or `Interleaved1F1B`) with device P2P activation/gradient transfers (falling back cleanly
-/// to host transfers when unsupported), optional global norm clipping, and atomic updates.
-pub fn PipelineSession.train_step(
+priv fn finish_pipeline_train_step(
     mut p: PipelineSession,
-    input_micros: [heme.Tensor],
-    target_micros: [heme.Tensor],
-) -> f32 needs { Native } fails { Error, heme.Error } {
-    validate_pipeline_micros(p, input_micros, target_micros)?
+    n_micro: u64,
+    move wave: PipelineWaveResult,
+    step_opts: ([SurrogateOpt]) -> () fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
     let PipelineWaveResult {
         mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
-    } = run_pipeline_waves_seq(p, input_micros, target_micros)?
-
+    } = wave
     let PipelinePreparedCommit {
         should_step, next_acc, step_grads, stage_aux_vals, stage_next_rngs,
-    } = prepare_pipeline_commit(p, input_micros.len(), acc_grads, acc_aux)?
+    } = prepare_pipeline_commit(p, n_micro, acc_grads, acc_aux)?
     if !should_step {
         host_accum_commit_pending(mut p.accum, move next_acc)
         pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
@@ -1097,14 +922,39 @@ pub fn PipelineSession.train_step(
         p.last_overlap_waves = overlap_waves
         return mean_loss
     }
-
     stage_pipeline_opt_grads(p, step_grads)?
-    step_multi_opt_seq(p.opts)?
+    step_opts(p.opts)?
     commit_pipeline_weights_and_stats(
         mut p, stage_aux_vals, stage_next_rngs, total_peak, move stage_peaks,
         p2p_count, overlap_waves,
     )?
     mean_loss
+}
+
+/// Runs one micro-batch pipeline training step honoring `p.schedule()` (`GPipe`, `OneFOneB`,
+/// or `Interleaved1F1B`) with device P2P activation/gradient transfers (falling back cleanly
+/// to host transfers when unsupported), optional global norm clipping, and atomic updates.
+pub fn PipelineSession.train_step(
+    mut p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    validate_pipeline_micros(p, input_micros, target_micros)?
+    let last = p.stages.len() - 1
+    let wave = run_pipeline_waves_core(
+        p, input_micros, target_micros,
+        { stages, acts, saved, bwdq, tgts =>
+            let outs = make_wave_outcomes(stages.len())
+            for k in 0..stages.len() {
+                exec_stage_wave(stages[k], k == last, acts[k], saved[k], bwdq[k], tgts, mut outs[k])
+            }
+            outs
+        },
+        { pg, sr, sh, ss, dr, dh, ds => pg_try_p2p_send_recv_seq(pg, sr, sh, ss, dr, dh, ds)? },
+    )?
+    finish_pipeline_train_step(mut p, input_micros.len(), move wave) { opts =>
+        step_multi_opt_seq(opts)?
+    }?
 }
 
 /// Runs one micro-batch pipeline training step with **concurrent multi-stage overlap** across
@@ -1116,30 +966,21 @@ pub fn PipelineSession.train_step_parallel(
     target_micros: [heme.Tensor],
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
     validate_pipeline_micros(p, input_micros, target_micros)?
-    let PipelineWaveResult {
-        mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
-    } = run_pipeline_waves_par(p, input_micros, target_micros)?
-
-    let PipelinePreparedCommit {
-        should_step, next_acc, step_grads, stage_aux_vals, stage_next_rngs,
-    } = prepare_pipeline_commit(p, input_micros.len(), acc_grads, acc_aux)?
-    if !should_step {
-        host_accum_commit_pending(mut p.accum, move next_acc)
-        pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
-        p.last_peak_in_flight = total_peak
-        p.last_stage_peaks = move stage_peaks
-        p.p2p_transfer_count += p2p_count
-        p.last_overlap_waves = overlap_waves
-        return mean_loss
-    }
-
-    stage_pipeline_opt_grads(p, step_grads)?
-    step_multi_opt_par(p.opts)?
-    commit_pipeline_weights_and_stats(
-        mut p, stage_aux_vals, stage_next_rngs, total_peak, move stage_peaks,
-        p2p_count, overlap_waves,
+    let last = p.stages.len() - 1
+    let wave = run_pipeline_waves_core(
+        p, input_micros, target_micros,
+        { stages, acts, saved, bwdq, tgts =>
+            let outs = make_wave_outcomes(stages.len())
+            std.tasks.par_for_chunks_mut(mut outs.view_of_mut(), 1) { k, mut chunk =>
+                exec_stage_wave(stages[k], k == last, acts[k], saved[k], bwdq[k], tgts, mut chunk[0])
+            }
+            outs
+        },
+        { pg, sr, sh, ss, dr, dh, ds => pg_try_p2p_send_recv_par(pg, sr, sh, ss, dr, dh, ds)? },
     )?
-    mean_loss
+    finish_pipeline_train_step(mut p, input_micros.len(), move wave) { opts =>
+        step_multi_opt_par(opts)?
+    }?
 }
 
 pub fn PipelineSession.set_lr(

@@ -56,8 +56,13 @@ priv fn adp_lora_forward(
     dropout: Option<Dropout>,
     scale: f32,
     merged: bool,
+    compressed: bool,
 ) -> Node fails { Error } {
-    let base = g.matmul(x, base_weight)?
+    let base = if compressed {
+        g.quantized_matmul(x, base_weight)?
+    } else {
+        g.matmul(x, base_weight)?
+    }
     let base_out = if has_bias { g.add(base, base_bias)? } else { base }
     if merged { return base_out }
     let h = cw_apply_opt_dropout(mut g, dropout, x)?
@@ -149,7 +154,7 @@ pub fn LoraLinear.new(
 pub fn LoraLinear.forward(layer: LoraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
     adp_lora_forward(
         mut g, x, layer.base_weight, layer.base_bias, layer.has_bias,
-        layer.lora_a, layer.lora_b, layer.dropout, layer.scale, layer.merged,
+        layer.lora_a, layer.lora_b, layer.dropout, layer.scale, layer.merged, false,
     )?
 }
 
@@ -202,40 +207,16 @@ pub enum QloraQuantMode {
     Int8Blockwise
 }
 
-// Exact 16-level Dettmers et al. (2023) NormalFloat4 (NF4) quantization codebook in [-1, 1].
-priv const QLR_NF4_CODEBOOK: [f32; 16] = [
-    -1.0,
-    -0.6961928009986877,
-    -0.5250730514526367,
-    -0.39491748809814453,
-    -0.28444138169288635,
-    -0.18477343022823334,
-    -0.09105003625154495,
-    0.0,
-    0.07958029955625534,
-    0.16093020141124725,
-    0.24611230194568634,
-    0.33791524171829224,
-    0.44070982933044434,
-    0.5626170039176941,
-    0.7229568362236023,
-    1.0,
-]
-
 priv const QLR_DEFAULT_BLOCK_SIZE: u64 = 64
 priv const QLR_DOUBLE_QUANT_GROUP_SIZE: u64 = 256
 
-priv fn qlr_nearest_nf4(x: f32) -> u8 {
-    let best_idx: u8 = 0u8
-    let best_dist = (x - QLR_NF4_CODEBOOK[0]).abs()
-    for i in 1..16 {
-        let d = (x - QLR_NF4_CODEBOOK[i]).abs()
-        if d < best_dist {
-            best_dist = d
-            best_idx = i.to_u8()
-        }
+@inline(always)
+priv fn qlr_pack_nibble(val: f32, scale: f32, is_nf4: bool) -> u8 {
+    if is_nf4 {
+        nf4_encode_unit(val / scale) & 0x0Fu8
+    } else {
+        (val / scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
     }
-    best_idx
 }
 
 /// Compressed block-quantized weight storage for `QloraLinear` holding packed 4-bit
@@ -269,29 +250,15 @@ priv fn qlr_decode_elem(st: QloraStorage, idx: u64, col: u64) -> f32 {
     let raw = st.packed_data.view_of()
     match st.mode {
         .Nf4Blockwise | .Nf4DoubleQuant => {
-            let blk = idx / st.block_size
-            let scale = qlr_block_scale(st, blk)
-            let byte = raw[idx / 2]
-            let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
-            QLR_NF4_CODEBOOK[nib.to_u64()] * scale
+            let scale = qlr_block_scale(st, idx / st.block_size)
+            NF4_TABLE[q_read_nibble(raw, idx).to_u64()] * scale
         }
         .Int4Blockwise | .Int4Symmetric => {
-            let blk = idx / st.block_size
-            let scale = st.block_scales[blk]
-            let byte = raw[idx / 2]
-            let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
-            let qv: i32 = if (nib & 0x08u8) != 0u8 { nib.to_i32() - 16 } else { nib.to_i32() }
-            qv.to_f32() * scale
+            let scale = st.block_scales[idx / st.block_size]
+            q_sign_extend_i4(q_read_nibble(raw, idx)).to_f32() * scale
         }
-        .Int8Blockwise | .Int8Symmetric => {
-            let blk = idx / st.block_size
-            let scale = st.block_scales[blk]
-            raw[idx].to_i8().to_f32() * scale
-        }
-        .Int8PerChannel => {
-            let scale = st.block_scales[col]
-            raw[idx].to_i8().to_f32() * scale
-        }
+        .Int8Blockwise | .Int8Symmetric => raw[idx].to_i8().to_f32() * st.block_scales[idx / st.block_size]
+        .Int8PerChannel => raw[idx].to_i8().to_f32() * st.block_scales[col]
     }
 }
 
@@ -306,8 +273,8 @@ pub fn QloraStorage.quantize(
     let in_features = weight.shape()[0]
     let out_features = weight.shape()[1]
     if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
+    validate_finite_tensor(weight)?
     let vals = weight.data()
-    for v in vals { if !v.is_finite() { fail .NonFinite } }
     let n = vals.len()
 
     if mode is .Int8PerChannel {
@@ -373,27 +340,16 @@ pub fn QloraStorage.quantize(
         }
     }
 
-    let is_4bit = mode is .Nf4Blockwise | .Nf4DoubleQuant | .Int4Blockwise | .Int4Symmetric
+    let is_nf4 = mode is .Nf4Blockwise | .Nf4DoubleQuant
+    let is_4bit = is_nf4 || mode is .Int4Blockwise | .Int4Symmetric
     let packed_data: Vec<u8> = if is_4bit {
         let packed_len = (n + 1) / 2
         let buf: Vec<u8> = Vec.with_capacity(packed_len)
         let i: u64 = 0
         while i < n {
-            let b0 = i / eff_block_size
-            let s0 = raw_scales[b0]
-            let q0: u8 = if mode is .Nf4Blockwise | .Nf4DoubleQuant {
-                qlr_nearest_nf4(vals[i] / s0) & 0x0Fu8
-            } else {
-                (vals[i] / s0).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
-            }
+            let q0 = qlr_pack_nibble(vals[i], raw_scales[i / eff_block_size], is_nf4)
             let q1: u8 = if i + 1 < n {
-                let b1 = (i + 1) / eff_block_size
-                let s1 = raw_scales[b1]
-                if mode is .Nf4Blockwise | .Nf4DoubleQuant {
-                    qlr_nearest_nf4(vals[i + 1] / s1) & 0x0Fu8
-                } else {
-                    (vals[i + 1] / s1).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
-                }
+                qlr_pack_nibble(vals[i + 1], raw_scales[(i + 1) / eff_block_size], is_nf4)
             } else {
                 0u8
             }
@@ -511,8 +467,8 @@ pub fn QloraStorage.dequantize(st: QloraStorage) -> Tensor fails { Error } {
 pub fn QloraStorage.matmul_lhs_f32(st: QloraStorage, x: Tensor) -> Tensor fails { Error } {
     let xs = x.shape()
     if xs.is_empty() || xs[xs.len() - 1] != st.in_features { fail .IncompatibleShapes }
+    validate_finite_tensor(x)?
     let x_data = x.data()
-    for v in x_data { if !v.is_finite() { fail .NonFinite } }
     let rows = x.numel() / st.in_features
     let out_dims = xs.to_vec()
     out_dims[out_dims.len() - 1] = st.out_features
@@ -553,32 +509,24 @@ pub struct QloraLinear {
     pub is_compressed: bool = false
 }
 
-/// Constructs a `QloraLinear` layer directly from a 2D `[in_features, out_features]`
-/// `QuantizedTensor` and optional frozen bias tensor.
-pub fn QloraLinear.from_quantized(
+priv fn adp_build_qlora_linear(
     mut g: Graph,
+    in_features: u64,
+    out_features: u64,
     move quantized_weight: QuantizedTensor,
+    base_weight: Node,
     bias: Option<Tensor>,
     config: LoraConfig,
     mut rng: std.rand.Rng,
+    move compressed_storage: Option<QloraStorage>,
+    is_compressed: bool,
 ) -> QloraLinear fails { Error } {
-    adp_validate_lora_config(config)?
-    if quantized_weight.rank() != 2 {
-        fail .RankMismatch { expected: 2, actual: quantized_weight.rank() }
-    }
-    let in_features = quantized_weight.shape()[0]
-    let out_features = quantized_weight.shape()[1]
-    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
-    if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
-    let dequant = quantized_weight.dequantize()
-    let base_weight = g.constant(move dequant)
     let (base_bias, has_bias) = match bias {
         .Some(b) => (g.constant(b.clone()), true)
         .None => (g.scalar(0.0), false)
     }
     let (lora_a, lora_b, dropout) =
         adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
-    let scale = config.alpha / config.rank.to_f32()
     QloraLinear {
         quantized_weight,
         base_weight,
@@ -589,8 +537,39 @@ pub fn QloraLinear.from_quantized(
         dropout,
         rank: config.rank,
         alpha: config.alpha,
-        scale,
+        scale: config.alpha / config.rank.to_f32(),
+        compressed_storage,
+        is_compressed,
     }
+}
+
+priv fn adp_validate_2d_qlora(
+    rank: u64,
+    shape: [u64],
+    bias: Option<Tensor>,
+    config: LoraConfig,
+) -> (u64, u64) fails { Error } {
+    adp_validate_lora_config(config)?
+    if rank != 2 { fail .RankMismatch { expected: 2, actual: rank } }
+    let in_features = shape[0]
+    let out_features = shape[1]
+    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
+    if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+    (in_features, out_features)
+}
+
+/// Constructs a `QloraLinear` layer directly from a 2D `[in_features, out_features]`
+/// `QuantizedTensor` and optional frozen bias tensor.
+pub fn QloraLinear.from_quantized(
+    mut g: Graph,
+    move quantized_weight: QuantizedTensor,
+    bias: Option<Tensor>,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> QloraLinear fails { Error } {
+    let (in_f, out_f) = adp_validate_2d_qlora(quantized_weight.rank(), quantized_weight.shape(), bias, config)?
+    let base_weight = g.constant(quantized_weight.dequantize())
+    adp_build_qlora_linear(mut g, in_f, out_f, move quantized_weight, base_weight, bias, config, mut rng, .None, false)?
 }
 
 /// Constructs a compressed `QloraLinear` layer directly from a 2D `[in_features, out_features]`
@@ -604,36 +583,9 @@ pub fn QloraLinear.from_quantized_compressed(
     config: LoraConfig,
     mut rng: std.rand.Rng,
 ) -> QloraLinear fails { Error } {
-    adp_validate_lora_config(config)?
-    if quantized_weight.rank() != 2 {
-        fail .RankMismatch { expected: 2, actual: quantized_weight.rank() }
-    }
-    let in_features = quantized_weight.shape()[0]
-    let out_features = quantized_weight.shape()[1]
-    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
-    if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+    let (in_f, out_f) = adp_validate_2d_qlora(quantized_weight.rank(), quantized_weight.shape(), bias, config)?
     let base_weight = g.quantized_weight(quantized_weight.clone())
-    let (base_bias, has_bias) = match bias {
-        .Some(b) => (g.constant(b.clone()), true)
-        .None => (g.scalar(0.0), false)
-    }
-    let (lora_a, lora_b, dropout) =
-        adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
-    let scale = config.alpha / config.rank.to_f32()
-    QloraLinear {
-        quantized_weight,
-        base_weight,
-        base_bias,
-        has_bias,
-        lora_a,
-        lora_b,
-        dropout,
-        rank: config.rank,
-        alpha: config.alpha,
-        scale,
-        compressed_storage: .None,
-        is_compressed: true,
-    }
+    adp_build_qlora_linear(mut g, in_f, out_f, move quantized_weight, base_weight, bias, config, mut rng, .None, true)?
 }
 
 /// Quantizes `weight` (`[in_features, out_features]`) into compressed storage wired directly to
@@ -650,12 +602,7 @@ pub fn QloraLinear.from_tensor_compressed(
     config: LoraConfig,
     mut rng: std.rand.Rng,
 ) -> QloraLinear fails { Error } {
-    adp_validate_lora_config(config)?
-    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
-    let in_features = weight.shape()[0]
-    let out_features = weight.shape()[1]
-    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
-    if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+    let (in_f, out_f) = adp_validate_2d_qlora(weight.rank(), weight.shape(), bias, config)?
     let storage = QloraStorage.quantize(weight, mode, block_size)?
     let q_tensor: QuantizedTensor = match mode {
         .Int4Symmetric => QuantizedTensor.quantize_i4_symmetric(weight)?
@@ -666,27 +613,9 @@ pub fn QloraLinear.from_tensor_compressed(
         }
     }
     let base_weight = g.quantized_weight(q_tensor.clone())
-    let (base_bias, has_bias) = match bias {
-        .Some(b) => (g.constant(b.clone()), true)
-        .None => (g.scalar(0.0), false)
-    }
-    let (lora_a, lora_b, dropout) =
-        adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
-    let scale = config.alpha / config.rank.to_f32()
-    QloraLinear {
-        quantized_weight: q_tensor,
-        base_weight,
-        base_bias,
-        has_bias,
-        lora_a,
-        lora_b,
-        dropout,
-        rank: config.rank,
-        alpha: config.alpha,
-        scale,
-        compressed_storage: .Some(move storage),
-        is_compressed: true,
-    }
+    adp_build_qlora_linear(
+        mut g, in_f, out_f, move q_tensor, base_weight, bias, config, mut rng, .Some(move storage), true,
+    )?
 }
 
 /// Quantizes `weight` (`[in_features, out_features]`) according to `mode` and creates a
@@ -714,35 +643,13 @@ pub fn QloraLinear.from_tensor(
             QloraLinear.from_quantized(mut g, move q, bias, config, mut rng)?
         }
         .Nf4Blockwise | .Nf4DoubleQuant | .Int4Blockwise | .Int8Blockwise => {
-            adp_validate_lora_config(config)?
-            let in_features = weight.shape()[0]
-            let out_features = weight.shape()[1]
-            if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+            let (in_f, out_f) = adp_validate_2d_qlora(weight.rank(), weight.shape(), bias, config)?
             let storage = QloraStorage.quantize(weight, mode, QLR_DEFAULT_BLOCK_SIZE)?
-            let dequant = storage.dequantize()?
             let dummy_q = QuantizedTensor.quantize_i8_symmetric(Tensor.zeros([1, 1])?)?
-            let base_weight = g.constant(move dequant)
-            let (base_bias, has_bias) = match bias {
-                .Some(b) => (g.constant(b.clone()), true)
-                .None => (g.scalar(0.0), false)
-            }
-            let (lora_a, lora_b, dropout) =
-                adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
-            let scale = config.alpha / config.rank.to_f32()
-            QloraLinear {
-                quantized_weight: dummy_q,
-                base_weight,
-                base_bias,
-                has_bias,
-                lora_a,
-                lora_b,
-                dropout,
-                rank: config.rank,
-                alpha: config.alpha,
-                scale,
-                compressed_storage: .Some(move storage),
-                is_compressed: false,
-            }
+            let base_weight = g.constant(storage.dequantize()?)
+            adp_build_qlora_linear(
+                mut g, in_f, out_f, move dummy_q, base_weight, bias, config, mut rng, .Some(move storage), false,
+            )?
         }
     }
 }
@@ -751,18 +658,9 @@ pub fn QloraLinear.from_tensor(
 /// In compressed mode (`is_compressed == true`), executes on-the-fly dequantized matrix
 /// multiplication via `Graph.quantized_matmul` with zero dense `f32` base weight allocation.
 pub fn QloraLinear.forward(layer: QloraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
-    if layer.is_compressed {
-        let base = g.quantized_matmul(x, layer.base_weight)?
-        let base_out = if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
-        let h = cw_apply_opt_dropout(mut g, layer.dropout, x)?
-        let low = g.matmul(h, layer.lora_a)?
-        let up = g.matmul(low, layer.lora_b)?
-        let delta = g.mul(up, g.scalar(layer.scale))?
-        return g.add(base_out, delta)?
-    }
     adp_lora_forward(
         mut g, x, layer.base_weight, layer.base_bias, layer.has_bias,
-        layer.lora_a, layer.lora_b, layer.dropout, layer.scale, false,
+        layer.lora_a, layer.lora_b, layer.dropout, layer.scale, false, layer.is_compressed,
     )?
 }
 
@@ -791,7 +689,7 @@ pub fn QloraLinear.forward_compressed_eager(
                 let out = Vec.filled(elements(out_dims.view_of())?, 0.0f32)
                 let acc = Vec.filled(out_f, 0.0f64)
                 let xd = x.data()
-                for v in xd { if !v.is_finite() { fail .NonFinite } }
+                validate_finite_tensor(x)?
                 let raw = q.bytes()
                 let params = q.params()
                 let bits = q.bits()
@@ -810,25 +708,14 @@ pub fn QloraLinear.forward_compressed_eager(
                                 .Some(1) => params[o]
                                 _ => params[0]
                             }
-                            let wv: f64 = if bits == 4u8 {
-                                let byte = raw[idx / 2]
-                                let nib = if (idx & 1) == 0 {
-                                    byte & 0x0Fu8
-                                } else {
-                                    (byte >> 4) & 0x0Fu8
-                                }
-                                let qv: i32 = if (nib & 0x08u8) != 0u8 {
-                                    nib.to_i32() - 16
-                                } else {
-                                    nib.to_i32()
-                                }
-                                (qv - p.zero_point).to_f64() * p.scale.to_f64()
+                            let qv: i32 = if bits == 4u8 {
+                                q_sign_extend_i4(q_read_nibble(raw, idx))
                             } else if signed {
-                                (raw[idx].to_i8().to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
+                                raw[idx].to_i8().to_i32()
                             } else {
-                                (raw[idx].to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
+                                raw[idx].to_i32()
                             }
-                            acc[o] += xv * wv
+                            acc[o] += xv * ((qv - p.zero_point).to_f64() * p.scale.to_f64())
                         }
                     }
                     let ob = r * out_f

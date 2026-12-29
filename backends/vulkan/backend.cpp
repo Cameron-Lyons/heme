@@ -11,6 +11,8 @@
 #endif
 
 #include "../common/engine.hpp"
+#include "../common/host_comm.hpp"
+#include "../common/patterns.hpp"
 #include "vulkan_shaders.inc"
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -21,19 +23,13 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <limits>
-#include <map>
-#include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -130,105 +126,32 @@ struct VkForwardMask {
     std::vector<uint8_t> elided;
 };
 
-// --- Pattern predicates for Vulkan schedule fusion ---
+// --- Pattern predicates for Vulkan schedule fusion (shared via common/patterns.hpp) ---
 
 inline bool vk_is_right_scalar(const HemeSpec &s, uint64_t op, uint64_t n) {
-    if (s.op != op || s.count != n) return false;
-    if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0) return true;
-    return n == 1 && s.rank == 0;
+    return is_right_scalar_op(s, op, n);
 }
-
 inline bool vk_is_flat(const HemeSpec &s, uint64_t op, uint64_t n) {
-    return s.op == op && s.count == n && s.rank == 0;
+    return is_flat_op(s, op, n);
 }
-
 inline bool vk_is_row_bcast_2d(const HemeSpec &s, uint64_t op, uint64_t rows, uint64_t cols) {
-    if (s.op != op || s.count != rows * cols) return false;
-    if (rows == 1) return s.rank == 0;
-    if (cols == 1) return vk_is_right_scalar(s, op, rows);
-    return s.rank == 2 && s.dims[0] == rows && s.dims[1] == cols &&
-           s.left[0] == cols && s.left[1] == 1 && s.right[0] == 0 && s.right[1] == 1;
+    return is_row_bcast_2d(s, op, rows, cols, true);
 }
-
 inline bool vk_is_col_bcast_2d(const HemeSpec &s, uint64_t op, uint64_t rows, uint64_t cols) {
-    if (s.op != op || s.count != rows * cols) return false;
-    if (rows == 1) return vk_is_right_scalar(s, op, cols);
-    if (cols == 1) return s.rank == 0;
-    return s.rank == 2 && s.dims[0] == rows && s.dims[1] == cols &&
-           s.left[0] == cols && s.left[1] == 1 && s.right[0] == 1 && s.right[1] == 0;
+    return is_col_bcast_2d(s, op, rows, cols);
 }
-
-inline bool vk_match_transpose(const HemeSpec &s, uint64_t &batches,
-                               uint64_t &dst_rows, uint64_t &dst_cols) {
-    if (s.op != HE_GATHER) return false;
-    if (s.rank == 2 && s.left[0] == 1 && s.left[1] == s.dims[0]) {
-        batches = 1;
-        dst_rows = s.dims[0];
-        dst_cols = s.dims[1];
-        return true;
-    }
-    if (s.rank == 3 && s.left[1] == 1 && s.left[2] == s.dims[1] &&
-        s.left[0] == s.dims[1] * s.dims[2]) {
-        batches = s.dims[0];
-        dst_rows = s.dims[1];
-        dst_cols = s.dims[2];
-        return true;
-    }
-    return false;
+inline bool vk_match_transpose(const HemeSpec &s, uint64_t &b, uint64_t &r, uint64_t &c) {
+    return match_transpose_spec(s, b, r, c);
 }
-
 inline bool vk_match_permute_0213(const HemeSpec &s, uint64_t &d0, uint64_t &d1,
                                   uint64_t &d2, uint64_t &d3) {
-    if (s.op != HE_GATHER) return false;
-    if (s.rank == 4 && s.left[3] == 1 && s.left[1] == s.dims[3] &&
-        s.left[2] == s.dims[1] * s.dims[3] &&
-        s.left[0] == s.dims[1] * s.dims[2] * s.dims[3]) {
-        d0 = s.dims[0];
-        d1 = s.dims[1];
-        d2 = s.dims[2];
-        d3 = s.dims[3];
-        return true;
-    }
-    if (s.rank == 3 && s.left[2] == 1 && s.left[0] == s.dims[2] &&
-        s.left[1] == s.dims[0] * s.dims[2]) {
-        d0 = 1;
-        d1 = s.dims[0];
-        d2 = s.dims[1];
-        d3 = s.dims[2];
-        return true;
-    }
-    return false;
+    return match_permute_0213_spec(s, d0, d1, d2, d3);
 }
-
-inline bool vk_match_gqa_repeat(const HemeSpec &s, uint64_t batches_q, uint64_t tk_dh,
-                                uint64_t &kv_batches, uint64_t &group) {
-    if (s.op != HE_GATHER || s.count != batches_q * tk_dh) return false;
-    if (s.rank == 3 && s.dims[2] == tk_dh &&
-        s.left[0] == tk_dh && s.left[1] == 0 && s.left[2] == 1 &&
-        s.dims[1] > 1 && s.dims[0] * s.dims[1] == batches_q) {
-        kv_batches = s.dims[0];
-        group = s.dims[1];
-        return true;
-    }
-    if (s.rank == 2 && s.dims[1] == tk_dh &&
-        s.left[0] == 0 && s.left[1] == 1 &&
-        s.dims[0] == batches_q && batches_q > 1) {
-        kv_batches = 1;
-        group = batches_q;
-        return true;
-    }
-    return false;
+inline bool vk_match_gqa_repeat(const HemeSpec &s, uint64_t bq, uint64_t td,
+                                uint64_t &kvb, uint64_t &grp) {
+    return match_gqa_repeat_spec(s, bq, td, kvb, grp);
 }
-
-inline bool vk_is_paired_batch(const HemeSpec &s) {
-    uint64_t stride = 1;
-    for (uint64_t i = s.rank; i-- > 0;) {
-        if (s.dims[i] == 1) continue;
-        if (s.left[i] != stride || s.right[i] != stride) return false;
-        stride *= s.dims[i];
-    }
-    return true;
-}
+inline bool vk_is_paired_batch(const HemeSpec &s) { return is_paired_batch_spec(s); }
 
 struct VkFlashAttnMatch {
     uint64_t end_slot = 0;
@@ -504,247 +427,7 @@ struct VkScheduleState {
     }
 };
 
-// --- Host-staged collective math & multi-rank rendezvous (matching reference.cpp) ---
-
-inline double vk_read_elem_f64(const void *buf, uint32_t dtype, uint64_t idx) {
-    return static_cast<double>(load_scalar_as_f32(buf, dtype, idx));
-}
-
-inline void vk_write_elem_f64(void *buf, uint32_t dtype, uint64_t idx, double v) {
-    if (dtype == HE_DTYPE_I64) {
-        static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(std::llround(v));
-    } else if (dtype == HE_DTYPE_I32) {
-        static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(std::llround(v));
-    } else {
-        store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v));
-    }
-}
-
-inline int vk_reduce_host_in_place(void *const *bufs, size_t world_size, uint64_t count,
-                                   uint32_t dtype, uint32_t reduce_op) {
-    if (!is_scalar_dtype(dtype)) return HE_INVALID;
-    const double inv_world = 1.0 / static_cast<double>(world_size);
-    for (uint64_t k = 0; k < count; ++k) {
-        double acc = vk_read_elem_f64(bufs[0], dtype, k);
-        for (size_t r = 1; r < world_size; ++r) {
-            const double v = vk_read_elem_f64(bufs[r], dtype, k);
-            if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) {
-                acc += v;
-            } else if (reduce_op == HE_REDUCE_OP_MAX) {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v > acc) acc = v;
-            } else {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v < acc) acc = v;
-            }
-        }
-        if (reduce_op == HE_REDUCE_OP_MEAN) acc *= inv_world;
-        for (size_t r = 0; r < world_size; ++r) {
-            vk_write_elem_f64(bufs[r], dtype, k, acc);
-        }
-    }
-    return HE_OK;
-}
-
-inline int vk_broadcast_host(void *const *bufs, size_t world_size, uint64_t count,
-                             uint32_t dtype, int32_t root) {
-    if (root < 0 || static_cast<size_t>(root) >= world_size) return HE_INVALID;
-    uint64_t bytes = 0;
-    if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-    const void *src = bufs[static_cast<size_t>(root)];
-    for (size_t r = 0; r < world_size; ++r) {
-        if (static_cast<int32_t>(r) != root && bytes > 0) {
-            std::memcpy(bufs[r], src, static_cast<size_t>(bytes));
-        }
-    }
-    return HE_OK;
-}
-
-inline int vk_allgather_host(void *const *send_bufs, void *const *recv_bufs, size_t world_size,
-                             uint64_t send_count, uint32_t dtype) {
-    uint64_t chunk_bytes = 0;
-    if (!dtype_byte_size(dtype, send_count, chunk_bytes)) return HE_INVALID;
-    std::vector<uint8_t> gathered(static_cast<size_t>(chunk_bytes * world_size));
-    for (size_t r = 0; r < world_size; ++r) {
-        if (chunk_bytes > 0) {
-            std::memcpy(gathered.data() + r * static_cast<size_t>(chunk_bytes),
-                        send_bufs[r], static_cast<size_t>(chunk_bytes));
-        }
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        if (!gathered.empty()) {
-            std::memcpy(recv_bufs[r], gathered.data(), gathered.size());
-        }
-    }
-    return HE_OK;
-}
-
-inline int vk_reduce_scatter_host(void *const *send_bufs, void *const *recv_bufs, size_t world_size,
-                                  uint64_t recv_count, uint32_t dtype, uint32_t reduce_op) {
-    if (!is_scalar_dtype(dtype)) return HE_INVALID;
-    const uint64_t total_count = recv_count * static_cast<uint64_t>(world_size);
-    const double inv_world = 1.0 / static_cast<double>(world_size);
-    std::vector<double> reduced(static_cast<size_t>(total_count));
-    for (uint64_t k = 0; k < total_count; ++k) {
-        double acc = vk_read_elem_f64(send_bufs[0], dtype, k);
-        for (size_t r = 1; r < world_size; ++r) {
-            const double v = vk_read_elem_f64(send_bufs[r], dtype, k);
-            if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) {
-                acc += v;
-            } else if (reduce_op == HE_REDUCE_OP_MAX) {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v > acc) acc = v;
-            } else {
-                if (std::isnan(acc) || std::isnan(v)) acc = std::numeric_limits<double>::quiet_NaN();
-                else if (v < acc) acc = v;
-            }
-        }
-        if (reduce_op == HE_REDUCE_OP_MEAN) acc *= inv_world;
-        reduced[static_cast<size_t>(k)] = acc;
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        const uint64_t base = static_cast<uint64_t>(r) * recv_count;
-        for (uint64_t j = 0; j < recv_count; ++j) {
-            vk_write_elem_f64(recv_bufs[r], dtype, j, reduced[static_cast<size_t>(base + j)]);
-        }
-    }
-    return HE_OK;
-}
-
-inline int vk_alltoall_host(void *const *send_bufs, void *const *recv_bufs, size_t world_size,
-                            uint64_t total_count, uint32_t dtype) {
-    if ((total_count % world_size) != 0) return HE_INVALID;
-    const uint64_t chunk_elems = total_count / static_cast<uint64_t>(world_size);
-    uint64_t chunk_bytes = 0;
-    if (!dtype_byte_size(dtype, chunk_elems, chunk_bytes)) return HE_INVALID;
-    const size_t cb = static_cast<size_t>(chunk_bytes);
-    std::vector<std::vector<uint8_t>> staged(world_size, std::vector<uint8_t>(cb * world_size));
-    for (size_t src = 0; src < world_size; ++src) {
-        const auto *sptr = static_cast<const uint8_t *>(send_bufs[src]);
-        for (size_t dst = 0; dst < world_size; ++dst) {
-            if (cb > 0) std::memcpy(staged[dst].data() + src * cb, sptr + dst * cb, cb);
-        }
-    }
-    for (size_t r = 0; r < world_size; ++r) {
-        if (!staged[r].empty()) std::memcpy(recv_bufs[r], staged[r].data(), staged[r].size());
-    }
-    return HE_OK;
-}
-
-struct VkCommGroup {
-    std::string key;
-    int32_t world_size = 0;
-
-    std::mutex reg_mu;
-    std::vector<uint8_t> rank_taken;
-    int32_t live_ranks = 0;
-
-    std::mutex coll_mu;
-    std::condition_variable coll_cv;
-    uint64_t generation = 0;
-    int32_t arrived = 0;
-    int last_rc = HE_OK;
-    std::vector<std::vector<void *>> rank_send_bufs;
-    std::vector<void *> rank_recv_bufs;
-
-    std::mutex p2p_mu;
-    std::condition_variable p2p_cv;
-    std::vector<std::deque<std::vector<uint8_t>>> mailboxes;
-
-    VkCommGroup(std::string k, int32_t ws)
-        : key(std::move(k)), world_size(ws),
-          rank_taken(static_cast<size_t>(ws), 0),
-          rank_send_bufs(static_cast<size_t>(ws)),
-          rank_recv_bufs(static_cast<size_t>(ws), nullptr),
-          mailboxes(static_cast<size_t>(ws) * static_cast<size_t>(ws)) {}
-
-    template <class LeaderFn>
-    int rendezvous(int32_t rank, std::vector<void *> sends, void *recv, LeaderFn &&leader_fn) {
-        std::unique_lock<std::mutex> lock(coll_mu);
-        const uint64_t my_gen = generation;
-        rank_send_bufs[static_cast<size_t>(rank)] = std::move(sends);
-        rank_recv_bufs[static_cast<size_t>(rank)] = recv;
-        ++arrived;
-        if (arrived == world_size) {
-            last_rc = leader_fn(rank_send_bufs, rank_recv_bufs);
-            arrived = 0;
-            ++generation;
-            coll_cv.notify_all();
-            return last_rc;
-        }
-        coll_cv.wait(lock, [&] { return generation != my_gen; });
-        return last_rc;
-    }
-};
-
-struct VkCommRegistry {
-    std::mutex mu;
-    std::map<std::string, std::shared_ptr<VkCommGroup>> groups;
-    std::atomic<uint64_t> next_id{1};
-
-    int create_unique_id(uint8_t *out, size_t *len_inout) {
-        constexpr size_t kIdLen = 16;
-        if (*len_inout < kIdLen) return HE_INVALID;
-        const uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t tag = 0x48454D45564B3034ULL; // "HEMEVK04"
-        std::memcpy(out, &tag, 8);
-        std::memcpy(out + 8, &id, 8);
-        *len_inout = kIdLen;
-        return HE_OK;
-    }
-
-    int join(int32_t world_size, int32_t rank, const uint8_t *uid, size_t id_len,
-             std::shared_ptr<VkCommGroup> &out) {
-        const std::string key(reinterpret_cast<const char *>(uid), id_len);
-        std::shared_ptr<VkCommGroup> grp;
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            auto it = groups.find(key);
-            if (it == groups.end()) {
-                grp = std::make_shared<VkCommGroup>(key, world_size);
-                groups.emplace(key, grp);
-            } else {
-                grp = it->second;
-                if (grp->world_size != world_size) return HE_INVALID;
-            }
-        }
-        std::lock_guard<std::mutex> glock(grp->reg_mu);
-        if (grp->rank_taken[static_cast<size_t>(rank)]) return HE_INVALID;
-        grp->rank_taken[static_cast<size_t>(rank)] = 1;
-        ++grp->live_ranks;
-        out = grp;
-        return HE_OK;
-    }
-
-    void leave(const std::shared_ptr<VkCommGroup> &grp, int32_t rank) {
-        bool erase = false;
-        {
-            std::lock_guard<std::mutex> glock(grp->reg_mu);
-            grp->rank_taken[static_cast<size_t>(rank)] = 0;
-            --grp->live_ranks;
-            erase = (grp->live_ranks <= 0);
-        }
-        if (erase) {
-            std::lock_guard<std::mutex> lock(mu);
-            auto it = groups.find(grp->key);
-            if (it != groups.end() && it->second == grp) {
-                std::lock_guard<std::mutex> glock(grp->reg_mu);
-                if (grp->live_ranks <= 0) groups.erase(it);
-            }
-        }
-    }
-};
-
-VkCommRegistry &vk_comm_registry() {
-    static VkCommRegistry reg;
-    return reg;
-}
-
-struct VkComm {
-    std::shared_ptr<VkCommGroup> group;
-    int32_t world_size = 0;
-    int32_t rank = 0;
-};
+using VkCommRegistry = HostCommRegistry<0x48454D45564B3034ULL>; // "HEMEVK04"
 
 // --- Vulkan instance & device enumeration ---
 
@@ -838,7 +521,6 @@ struct VkRecordCtx {
     VkBuffer opt_scalars_buf = VK_NULL_HANDLE;
     size_t opt_scalars_cap = 0;
     uint32_t opt_scalars_used = 0;
-    bool is_cached = false;
 };
 
 struct VkCmdCacheEntry {
@@ -1262,6 +944,35 @@ struct Vulkan {
         }
     }
 
+    int create_ssbo_layout(uint32_t binding_count, VkDescriptorSetLayout &dsl_out,
+                           VkPipelineLayout &pl_out) const {
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(uint32_t);
+        std::vector<VkDescriptorSetLayoutBinding> bindings(binding_count);
+        for (uint32_t b = 0; b < binding_count; ++b) {
+            bindings[b].binding = b;
+            bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[b].descriptorCount = 1;
+            bindings[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = binding_count;
+        dslci.pBindings = bindings.data();
+        if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &dsl_out) != VK_SUCCESS) {
+            return HE_DEVICE;
+        }
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &dsl_out;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        return vkCreatePipelineLayout(device, &plci, nullptr, &pl_out) == VK_SUCCESS ? HE_OK : HE_DEVICE;
+    }
+
     // --- Lifecycle ---
 
     int init(int32_t ordinal) {
@@ -1308,37 +1019,7 @@ struct Vulkan {
         if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) return HE_DEVICE;
         vkGetDeviceQueue(device, queue_family, 0, &queue);
 
-        VkPushConstantRange pcr{};
-        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        pcr.offset = 0;
-        pcr.size = sizeof(uint32_t);
-
-        // Standard 5-binding layout (0..3 data + 4 SpecBuf).
-        {
-            VkDescriptorSetLayoutBinding bindings[kVkStdBindings]{};
-            for (uint32_t b = 0; b < kVkStdBindings; ++b) {
-                bindings[b].binding = b;
-                bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                bindings[b].descriptorCount = 1;
-                bindings[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-            }
-            VkDescriptorSetLayoutCreateInfo dslci{};
-            dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-            dslci.bindingCount = kVkStdBindings;
-            dslci.pBindings = bindings;
-            if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &desc_layout) != VK_SUCCESS) {
-                return HE_DEVICE;
-            }
-            VkPipelineLayoutCreateInfo plci{};
-            plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-            plci.setLayoutCount = 1;
-            plci.pSetLayouts = &desc_layout;
-            plci.pushConstantRangeCount = 1;
-            plci.pPushConstantRanges = &pcr;
-            if (vkCreatePipelineLayout(device, &plci, nullptr, &pipe_layout) != VK_SUCCESS) {
-                return HE_DEVICE;
-            }
-        }
+        HE_TRY(create_ssbo_layout(kVkStdBindings, desc_layout, pipe_layout));
 
         HE_TRY(create_compute_pipeline(pipe_layout, kVkShader_elementwise, kVkShader_elementwise_size, pipe_elementwise));
         HE_TRY(create_compute_pipeline(pipe_layout, kVkShader_structural, kVkShader_structural_size, pipe_structural));
@@ -1351,29 +1032,7 @@ struct Vulkan {
 
         // Extended 14-binding layout (0..12 data + 13 SpecBuf) for fused, attention, and optimizer shaders.
         if (supports_fused) {
-            VkDescriptorSetLayoutBinding bindings[kVkFusedBindings]{};
-            for (uint32_t b = 0; b < kVkFusedBindings; ++b) {
-                bindings[b].binding = b;
-                bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                bindings[b].descriptorCount = 1;
-                bindings[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-            }
-            VkDescriptorSetLayoutCreateInfo dslci{};
-            dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-            dslci.bindingCount = kVkFusedBindings;
-            dslci.pBindings = bindings;
-            if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &fused_desc_layout) != VK_SUCCESS) {
-                return HE_DEVICE;
-            }
-            VkPipelineLayoutCreateInfo plci{};
-            plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-            plci.setLayoutCount = 1;
-            plci.pSetLayouts = &fused_desc_layout;
-            plci.pushConstantRangeCount = 1;
-            plci.pPushConstantRanges = &pcr;
-            if (vkCreatePipelineLayout(device, &plci, nullptr, &fused_pipe_layout) != VK_SUCCESS) {
-                return HE_DEVICE;
-            }
+            HE_TRY(create_ssbo_layout(kVkFusedBindings, fused_desc_layout, fused_pipe_layout));
             HE_TRY(create_compute_pipeline(fused_pipe_layout, kVkShader_fused, kVkShader_fused_size, pipe_fused));
             HE_TRY(create_compute_pipeline(fused_pipe_layout, kVkShader_optimizer, kVkShader_optimizer_size, pipe_optimizer));
             if (supports_flash) {
@@ -1804,7 +1463,6 @@ struct Vulkan {
         rc.opt_scalars_buf = opt_scalars_buf;
         rc.opt_scalars_cap = opt_scalars_cap;
         rc.opt_scalars_used = 0;
-        rc.is_cached = false;
         return HE_OK;
     }
 
@@ -1854,30 +1512,30 @@ struct Vulkan {
         return HE_OK;
     }
 
-    int record_std_dispatch(VkRecordCtx &rc, VkPipeline pipe,
-                            const VkBufRef &ba, const VkBufRef &bb,
-                            const VkBufRef &bc, const VkBufRef &bout,
-                            const VkOpSpec &spec, uint32_t gx, uint32_t gy, uint32_t gz) {
+    template <uint32_t DataBindings>
+    int record_dispatch(VkRecordCtx &rc, VkDescriptorSetLayout dsl, VkPipelineLayout pl,
+                        VkPipeline pipe, const VkBufRef *refs, const VkOpSpec &spec,
+                        uint32_t gx, uint32_t gy, uint32_t gz) {
+        constexpr uint32_t TotalBindings = DataBindings + 1u;
         if (rc.params_used >= rc.params_cap) return HE_ALLOC;
         const uint32_t idx = rc.params_used++;
         rc.params_mapped[idx] = spec;
 
         VkDescriptorSet ds = VK_NULL_HANDLE;
-        HE_TRY(alloc_desc_set(rc, desc_layout, ds));
+        HE_TRY(alloc_desc_set(rc, dsl, ds));
 
-        const VkBufRef refs[4] = {ba, bb, bc, bout};
-        VkDescriptorBufferInfo binfo[kVkStdBindings]{};
-        VkWriteDescriptorSet writes[kVkStdBindings]{};
-        for (uint32_t i = 0; i < 4u; ++i) {
+        VkDescriptorBufferInfo binfo[TotalBindings]{};
+        VkWriteDescriptorSet writes[TotalBindings]{};
+        for (uint32_t i = 0; i < DataBindings; ++i) {
             binfo[i].buffer = refs[i].buf;
             binfo[i].offset = refs[i].desc_off;
             binfo[i].range = refs[i].desc_range;
         }
-        binfo[4].buffer = rc.params_buf;
-        binfo[4].offset = 0;
-        binfo[4].range = VK_WHOLE_SIZE;
+        binfo[DataBindings].buffer = rc.params_buf;
+        binfo[DataBindings].offset = 0;
+        binfo[DataBindings].range = VK_WHOLE_SIZE;
 
-        for (uint32_t i = 0; i < kVkStdBindings; ++i) {
+        for (uint32_t i = 0; i < TotalBindings; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = ds;
             writes[i].dstBinding = i;
@@ -1885,53 +1543,29 @@ struct Vulkan {
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &binfo[i];
         }
-        vkUpdateDescriptorSets(device, kVkStdBindings, writes, 0, nullptr);
+        vkUpdateDescriptorSets(device, TotalBindings, writes, 0, nullptr);
 
         vkCmdBindPipeline(rc.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-        vkCmdBindDescriptorSets(rc.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &ds, 0, nullptr);
-        vkCmdPushConstants(rc.cb, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &idx);
+        vkCmdBindDescriptorSets(rc.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+        vkCmdPushConstants(rc.cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &idx);
         vkCmdDispatch(rc.cb, gx, gy, gz);
         emit_barrier(rc.cb);
         return HE_OK;
     }
 
+    int record_std_dispatch(VkRecordCtx &rc, VkPipeline pipe,
+                            const VkBufRef &ba, const VkBufRef &bb,
+                            const VkBufRef &bc, const VkBufRef &bout,
+                            const VkOpSpec &spec, uint32_t gx, uint32_t gy, uint32_t gz) {
+        const VkBufRef refs[4] = {ba, bb, bc, bout};
+        return record_dispatch<4u>(rc, desc_layout, pipe_layout, pipe, refs, spec, gx, gy, gz);
+    }
+
     int record_fused_dispatch(VkRecordCtx &rc, VkPipeline pipe,
                               const VkBufRef refs[13], const VkOpSpec &spec,
                               uint32_t gx, uint32_t gy, uint32_t gz) {
-        if (rc.params_used >= rc.params_cap) return HE_ALLOC;
-        const uint32_t idx = rc.params_used++;
-        rc.params_mapped[idx] = spec;
-
-        VkDescriptorSet ds = VK_NULL_HANDLE;
-        HE_TRY(alloc_desc_set(rc, fused_desc_layout, ds));
-
-        VkDescriptorBufferInfo binfo[kVkFusedBindings]{};
-        VkWriteDescriptorSet writes[kVkFusedBindings]{};
-        for (uint32_t i = 0; i < 13u; ++i) {
-            binfo[i].buffer = refs[i].buf;
-            binfo[i].offset = refs[i].desc_off;
-            binfo[i].range = refs[i].desc_range;
-        }
-        binfo[13].buffer = rc.params_buf;
-        binfo[13].offset = 0;
-        binfo[13].range = VK_WHOLE_SIZE;
-
-        for (uint32_t i = 0; i < kVkFusedBindings; ++i) {
-            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = ds;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &binfo[i];
-        }
-        vkUpdateDescriptorSets(device, kVkFusedBindings, writes, 0, nullptr);
-
-        vkCmdBindPipeline(rc.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-        vkCmdBindDescriptorSets(rc.cb, VK_PIPELINE_BIND_POINT_COMPUTE, fused_pipe_layout, 0, 1, &ds, 0, nullptr);
-        vkCmdPushConstants(rc.cb, fused_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &idx);
-        vkCmdDispatch(rc.cb, gx, gy, gz);
-        emit_barrier(rc.cb);
-        return HE_OK;
+        return record_dispatch<13u>(rc, fused_desc_layout, fused_pipe_layout, pipe, refs, spec,
+                                    gx, gy, gz);
     }
 
     uint32_t groups_1d(uint64_t work) const {
@@ -2786,6 +2420,21 @@ struct Vulkan {
         return false;
     }
 
+    int dispatch_fused_opt(VkRecordCtx &rc, uint32_t opt_op, uint64_t n, uint32_t flags,
+                           uint32_t scalar_base, VkBufRef refs[13], uint32_t gx) {
+        refs[9] = make_raw_ref(rc.opt_scalars_buf);
+        refs[10] = make_raw_ref(invalid_buf);
+        refs[11] = refs[10];
+        refs[12] = refs[10];
+        VkOpSpec sp{};
+        sp.op = opt_op;
+        sp.count = vk_u64(n);
+        sp.aux = flags;
+        sp.left[0] = vk_u64(scalar_base);
+        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
+        return record_fused_dispatch(rc, pipe_optimizer, refs, sp, gx, 1u, 1u);
+    }
+
     bool try_fuse_adam_powers(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
         if (!st.training) return false;
         const auto &s0 = st.slots[i].spec;
@@ -2813,24 +2462,12 @@ struct Vulkan {
         uint32_t sb = 0;
         if (!copy_opt_scalars(rc, st.slots, sc_slots, 5, sb)) return false;
 
-        const VkBufRef inv_r = make_raw_ref(invalid_buf);
         const VkBufRef sc_r = make_raw_ref(rc.opt_scalars_buf);
         for (int b = 0; b < 5; ++b) refs[b] = sc_r;
-        refs[9] = sc_r;
-        refs[10] = inv_r;
-        refs[11] = inv_r;
-        refs[12] = inv_r;
 
-        const bool chk1 = st.consume_update_check(i);
-        const bool chk2 = st.consume_update_check(k2);
-        VkOpSpec sp{};
-        sp.op = kOptAdamPowers;
-        sp.count = vk_u64(1u);
-        sp.aux = (chk1 ? 1u : 0u) | (chk2 ? 2u : 0u);
-        sp.left[0] = vk_u64(sb);
-        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_optimizer, refs, sp, 1u, 1u, 1u);
+        const uint32_t fl = (st.consume_update_check(i) ? 1u : 0u) |
+                            (st.consume_update_check(k2) ? 2u : 0u);
+        err = dispatch_fused_opt(rc, kOptAdamPowers, 1u, fl, sb, refs, 1u);
         i = k3 + 1;
         return true;
     }
@@ -2907,10 +2544,6 @@ struct Vulkan {
 
         refs[3] = refs[2];
         refs[7] = refs[6];
-        refs[9] = make_raw_ref(rc.opt_scalars_buf);
-        refs[10] = make_raw_ref(invalid_buf);
-        refs[11] = refs[10];
-        refs[12] = refs[10];
 
         for (unsigned k = 0; k < 12; ++k) {
             if (k != 4 && k != 6) st.elide_if_dead(idx[k], end_pos);
@@ -2921,14 +2554,7 @@ struct Vulkan {
                             (st.consume_update_check(idx[4]) ? 2u : 0u) |
                             (st.consume_update_check(idx[6]) ? 4u : 0u) |
                             (st.consume_update_check(w_out) ? 8u : 0u);
-        VkOpSpec sp{};
-        sp.op = kOptAdam;
-        sp.count = vk_u64(n);
-        sp.aux = fl;
-        sp.left[0] = vk_u64(sb);
-        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_optimizer, refs, sp, groups_1d(n), 1u, 1u);
+        err = dispatch_fused_opt(rc, kOptAdam, n, fl, sb, refs, groups_1d(n));
         i = end_pos + 1;
         return true;
     }
@@ -3007,11 +2633,6 @@ struct Vulkan {
         uint32_t sb = 0;
         if (!copy_opt_scalars(rc, st.slots, sc_slots, 9, sb)) return false;
 
-        refs[9] = make_raw_ref(rc.opt_scalars_buf);
-        refs[10] = make_raw_ref(invalid_buf);
-        refs[11] = refs[10];
-        refs[12] = refs[10];
-
         for (unsigned k = 0; k < 13; ++k) {
             if (k != 4 && k != 6 && k != 8) st.elide_if_dead(idx[k], end_pos);
         }
@@ -3022,14 +2643,7 @@ struct Vulkan {
                             (st.consume_update_check(idx[6]) ? 4u : 0u) |
                             (st.consume_update_check(idx[8]) ? 8u : 0u) |
                             (st.consume_update_check(w_out) ? 16u : 0u);
-        VkOpSpec sp{};
-        sp.op = kOptAmsgrad;
-        sp.count = vk_u64(n);
-        sp.aux = fl;
-        sp.left[0] = vk_u64(sb);
-        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_optimizer, refs, sp, groups_1d(n), 1u, 1u);
+        err = dispatch_fused_opt(rc, kOptAmsgrad, n, fl, sb, refs, groups_1d(n));
         i = end_pos + 1;
         return true;
     }
@@ -3099,10 +2713,6 @@ struct Vulkan {
         refs[3] = refs[1];
         refs[6] = refs[5];
         refs[7] = refs[5];
-        refs[9] = make_raw_ref(rc.opt_scalars_buf);
-        refs[10] = make_raw_ref(invalid_buf);
-        refs[11] = refs[10];
-        refs[12] = refs[10];
 
         for (unsigned k = 0; k < 6; ++k) st.elide_if_dead(idx[k], end_pos);
         for (unsigned k = 0; k + 1 < tail_len; ++k) st.elide_if_dead(tail[k], end_pos);
@@ -3110,14 +2720,7 @@ struct Vulkan {
         const uint32_t fl = (has_wd ? 1u : 0u) |
                             (st.consume_update_check(idx[6]) ? 2u : 0u) |
                             (st.consume_update_check(w_out) ? 4u : 0u);
-        VkOpSpec sp{};
-        sp.op = kOptLion;
-        sp.count = vk_u64(n);
-        sp.aux = fl;
-        sp.left[0] = vk_u64(sb);
-        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_optimizer, refs, sp, groups_1d(n), 1u, 1u);
+        err = dispatch_fused_opt(rc, kOptLion, n, fl, sb, refs, groups_1d(n));
         i = end_pos + 1;
         return true;
     }
@@ -3267,11 +2870,6 @@ struct Vulkan {
         uint32_t sb = 0;
         if (!copy_opt_scalars(rc, st.slots, sc_slots, 7, sb)) return false;
 
-        refs[9] = make_raw_ref(rc.opt_scalars_buf);
-        refs[10] = make_raw_ref(invalid_buf);
-        refs[11] = refs[10];
-        refs[12] = refs[10];
-
         for (uint64_t ds : dead_slots) st.elide_if_dead(ds, end_pos);
         for (unsigned k = 0; k + 1 < tail_len; ++k) st.elide_if_dead(tail[k], end_pos);
 
@@ -3280,14 +2878,7 @@ struct Vulkan {
                             ((centered && st.consume_update_check(gavg_out)) ? 16u : 0u) |
                             ((has_mom && st.consume_update_check(mom_out)) ? 32u : 0u) |
                             (st.consume_update_check(w_out) ? 64u : 0u);
-        VkOpSpec sp{};
-        sp.op = kOptRmsprop;
-        sp.count = vk_u64(n);
-        sp.aux = fl;
-        sp.left[0] = vk_u64(sb);
-        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_optimizer, refs, sp, groups_1d(n), 1u, 1u);
+        err = dispatch_fused_opt(rc, kOptRmsprop, n, fl, sb, refs, groups_1d(n));
         i = end_pos + 1;
         return true;
     }
@@ -3349,10 +2940,6 @@ struct Vulkan {
         refs[3] = refs[1];
         refs[6] = refs[5];
         refs[7] = refs[5];
-        refs[9] = make_raw_ref(rc.opt_scalars_buf);
-        refs[10] = make_raw_ref(invalid_buf);
-        refs[11] = refs[10];
-        refs[12] = refs[10];
 
         for (unsigned k = 0; k < 5; ++k) {
             if (k != 1) st.elide_if_dead(idx[k], end_pos);
@@ -3362,14 +2949,7 @@ struct Vulkan {
         const uint32_t fl = (has_wd ? 1u : 0u) |
                             (st.consume_update_check(idx[1]) ? 2u : 0u) |
                             (st.consume_update_check(w_out) ? 4u : 0u);
-        VkOpSpec sp{};
-        sp.op = kOptAdagrad;
-        sp.count = vk_u64(n);
-        sp.aux = fl;
-        sp.left[0] = vk_u64(sb);
-        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_optimizer, refs, sp, groups_1d(n), 1u, 1u);
+        err = dispatch_fused_opt(rc, kOptAdagrad, n, fl, sb, refs, groups_1d(n));
         i = end_pos + 1;
         return true;
     }
@@ -3411,23 +2991,12 @@ struct Vulkan {
             refs[3] = refs[1];
             refs[6] = refs[5];
             refs[7] = refs[5];
-            refs[9] = make_raw_ref(rc.opt_scalars_buf);
-            refs[10] = make_raw_ref(invalid_buf);
-            refs[11] = refs[10];
-            refs[12] = refs[10];
 
             for (unsigned e = 0; e < elide_n; ++e) st.elide_if_dead(elide_list[e], end_pos);
             const uint32_t fl = (has_mom ? 1u : 0u) | (has_wd ? 2u : 0u) |
                                 ((has_mom && st.consume_update_check(m_out_s)) ? 4u : 0u) |
                                 (st.consume_update_check(w_out_s) ? 8u : 0u);
-            VkOpSpec sp{};
-            sp.op = kOptSgd;
-            sp.count = vk_u64(n);
-            sp.aux = fl;
-            sp.left[0] = vk_u64(sb);
-            for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-            err = record_fused_dispatch(rc, pipe_optimizer, refs, sp, groups_1d(n), 1u, 1u);
+            err = dispatch_fused_opt(rc, kOptSgd, n, fl, sb, refs, groups_1d(n));
             i = end_pos + 1;
             return true;
         };
@@ -3713,7 +3282,6 @@ struct Vulkan {
             rc.params_cap = entry->params_cap;
             rc.opt_scalars_buf = entry->opt_scalars_buf;
             rc.opt_scalars_cap = entry->opt_scalars_cap;
-            rc.is_cached = true;
 
             const int rec_rc = record_schedule_body(
                 rc, slots, count, training, elide_dead, has_typed,
@@ -3825,23 +3393,23 @@ struct Vulkan {
     // --- Local & Multi-Rank Collectives (thread-safe host-staged over Vulkan buffers) ---
 
     static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
-        return vk_comm_registry().create_unique_id(id_out, len_inout);
+        return VkCommRegistry::instance().create_unique_id(id_out, len_inout);
     }
 
     int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
                        size_t id_len, void **comm_out) {
-        std::shared_ptr<VkCommGroup> grp;
-        HE_TRY(vk_comm_registry().join(world_size, rank, unique_id, id_len, grp));
-        auto *c = new (std::nothrow) VkComm{std::move(grp), world_size, rank};
+        std::shared_ptr<HostCommGroup> grp;
+        HE_TRY(VkCommRegistry::instance().join(world_size, rank, unique_id, id_len, grp));
+        auto *c = new (std::nothrow) HostComm{std::move(grp), world_size, rank};
         if (!c) return HE_ALLOC;
         *comm_out = c;
         return HE_OK;
     }
 
     static int comm_destroy(void *comm) {
-        auto *c = static_cast<VkComm *>(comm);
+        auto *c = static_cast<HostComm *>(comm);
         if (c) {
-            if (c->group) vk_comm_registry().leave(c->group, c->rank);
+            if (c->group) VkCommRegistry::instance().leave(c->group, c->rank);
             delete c;
         }
         return HE_OK;
@@ -3867,7 +3435,7 @@ struct Vulkan {
             }
         }
         if (comm != nullptr) {
-            auto *vc = static_cast<VkComm *>(comm);
+            auto *vc = static_cast<HostComm *>(comm);
             Vulkan *rt = runtimes[0];
             std::vector<std::vector<uint8_t>> host_slots(slot_count);
             std::vector<void *> my_ptrs(slot_count);
@@ -3889,8 +3457,8 @@ struct Vulkan {
                             if (all_sends[r].size() != slot_count) return HE_INVALID;
                             per_rank[r] = all_sends[r][s];
                         }
-                        HE_TRY(vk_reduce_host_in_place(per_rank.data(), ws, counts[s],
-                                                       dtypes[s], reduce_op));
+                        HE_TRY(host_reduce_in_place(per_rank.data(), ws, counts[s],
+                                                    dtypes[s], reduce_op));
                     }
                     return HE_OK;
                 });
@@ -3903,7 +3471,6 @@ struct Vulkan {
             return HE_OK;
         }
 
-        // Local multi-context collective.
         std::vector<std::vector<uint8_t>> staged(world_size * slot_count);
         for (size_t r = 0; r < world_size; ++r) {
             for (size_t s = 0; s < slot_count; ++s) {
@@ -3919,8 +3486,8 @@ struct Vulkan {
             for (size_t r = 0; r < world_size; ++r) {
                 per_rank[r] = staged[r * slot_count + s].data();
             }
-            HE_TRY(vk_reduce_host_in_place(per_rank.data(), world_size, counts[s],
-                                           dtypes[s], reduce_op));
+            HE_TRY(host_reduce_in_place(per_rank.data(), world_size, counts[s],
+                                        dtypes[s], reduce_op));
         }
         for (size_t r = 0; r < world_size; ++r) {
             for (size_t s = 0; s < slot_count; ++s) {
@@ -3939,7 +3506,7 @@ struct Vulkan {
         uint64_t bytes = 0;
         if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
         if (comm != nullptr) {
-            auto *vc = static_cast<VkComm *>(comm);
+            auto *vc = static_cast<HostComm *>(comm);
             if (root < 0 || root >= vc->world_size) return HE_INVALID;
             Vulkan *rt = runtimes[0];
             std::vector<uint8_t> host_buf(static_cast<size_t>(bytes));
@@ -3953,7 +3520,7 @@ struct Vulkan {
                     const size_t ws = static_cast<size_t>(vc->world_size);
                     std::vector<void *> per_rank(ws);
                     for (size_t r = 0; r < ws; ++r) per_rank[r] = all_sends[r][0];
-                    return vk_broadcast_host(per_rank.data(), ws, count, dtype, root);
+                    return host_broadcast_bufs(per_rank.data(), ws, count, dtype, root);
                 });
             HE_TRY(rrc);
             if (vc->rank != root && !host_buf.empty()) {
@@ -3975,17 +3542,14 @@ struct Vulkan {
         return HE_OK;
     }
 
-    static int collective_allgather(void *comm, Vulkan **runtimes, void *const *send_bufs,
-                                    void **recv_bufs, size_t world_size,
-                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
-        uint64_t send_bytes = 0, recv_bytes = 0;
-        if (!dtype_byte_size(dtype, send_count, send_bytes) ||
-            !dtype_byte_size(dtype, recv_count, recv_bytes)) {
-            return HE_INVALID;
-        }
+    template <class CheckFn, class OpFn>
+    static int run_host_two_slot_coll(void *comm, Vulkan **runtimes,
+                                      void *const *send_bufs, void **recv_bufs,
+                                      size_t world_size, uint64_t send_bytes, uint64_t recv_bytes,
+                                      CheckFn &&check_comm, OpFn &&op_fn) {
         if (comm != nullptr) {
-            auto *vc = static_cast<VkComm *>(comm);
-            if (recv_count != send_count * static_cast<uint64_t>(vc->world_size)) return HE_INVALID;
+            auto *vc = static_cast<HostComm *>(comm);
+            if (!check_comm(vc->world_size)) return HE_INVALID;
             Vulkan *rt = runtimes[0];
             std::vector<uint8_t> hs(static_cast<size_t>(send_bytes));
             std::vector<uint8_t> hr(static_cast<size_t>(recv_bytes));
@@ -3997,54 +3561,7 @@ struct Vulkan {
                     const size_t ws = static_cast<size_t>(vc->world_size);
                     std::vector<void *> sb(ws);
                     for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return vk_allgather_host(sb.data(), all_recvs.data(), ws, send_count, dtype);
-                });
-            HE_TRY(rrc);
-            if (!hr.empty()) HE_TRY(rt->write_bytes(recv_bufs[0], hr.data(), hr.size()));
-            return HE_OK;
-        }
-        std::vector<uint8_t> gathered(static_cast<size_t>(send_bytes * world_size));
-        for (size_t r = 0; r < world_size; ++r) {
-            if (send_bytes > 0) {
-                HE_TRY(runtimes[r]->read_bytes(
-                    send_bufs[r], gathered.data() + r * static_cast<size_t>(send_bytes),
-                    static_cast<size_t>(send_bytes)));
-            }
-        }
-        for (size_t r = 0; r < world_size; ++r) {
-            if (!gathered.empty()) {
-                HE_TRY(runtimes[r]->write_bytes(recv_bufs[r], gathered.data(), gathered.size()));
-            }
-        }
-        return HE_OK;
-    }
-
-    static int collective_reduce_scatter(void *comm, Vulkan **runtimes, void *const *send_bufs,
-                                         void **recv_bufs, size_t world_size,
-                                         uint64_t send_count, uint64_t recv_count,
-                                         uint32_t dtype, uint32_t reduce_op) {
-        uint64_t send_bytes = 0, recv_bytes = 0;
-        if (!is_scalar_dtype(dtype) ||
-            !dtype_byte_size(dtype, send_count, send_bytes) ||
-            !dtype_byte_size(dtype, recv_count, recv_bytes)) {
-            return HE_INVALID;
-        }
-        if (comm != nullptr) {
-            auto *vc = static_cast<VkComm *>(comm);
-            if (send_count != recv_count * static_cast<uint64_t>(vc->world_size)) return HE_INVALID;
-            Vulkan *rt = runtimes[0];
-            std::vector<uint8_t> hs(static_cast<size_t>(send_bytes));
-            std::vector<uint8_t> hr(static_cast<size_t>(recv_bytes));
-            if (!hs.empty()) HE_TRY(rt->read_bytes(send_bufs[0], hs.data(), hs.size()));
-            const int rrc = vc->group->rendezvous(
-                vc->rank, {hs.data()}, hr.data(),
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &all_recvs) -> int {
-                    const size_t ws = static_cast<size_t>(vc->world_size);
-                    std::vector<void *> sb(ws);
-                    for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return vk_reduce_scatter_host(sb.data(), all_recvs.data(), ws, recv_count,
-                                                  dtype, reduce_op);
+                    return op_fn(sb.data(), all_recvs.data(), ws);
                 });
             HE_TRY(rrc);
             if (!hr.empty()) HE_TRY(rt->write_bytes(recv_bufs[0], hr.data(), hr.size()));
@@ -4058,11 +3575,41 @@ struct Vulkan {
             sb[r] = sends[r].data();
             rb[r] = recvs[r].data();
         }
-        HE_TRY(vk_reduce_scatter_host(sb.data(), rb.data(), world_size, recv_count, dtype, reduce_op));
+        HE_TRY(op_fn(sb.data(), rb.data(), world_size));
         for (size_t r = 0; r < world_size; ++r) {
             if (!recvs[r].empty()) HE_TRY(runtimes[r]->write_bytes(recv_bufs[r], recvs[r].data(), recvs[r].size()));
         }
         return HE_OK;
+    }
+
+    static int collective_allgather(void *comm, Vulkan **runtimes, void *const *send_bufs,
+                                    void **recv_bufs, size_t world_size,
+                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
+        uint64_t send_bytes = 0, recv_bytes = 0;
+        if (!dtype_byte_size(dtype, send_count, send_bytes) ||
+            !dtype_byte_size(dtype, recv_count, recv_bytes)) return HE_INVALID;
+        return run_host_two_slot_coll(
+            comm, runtimes, send_bufs, recv_bufs, world_size, send_bytes, recv_bytes,
+            [&](int32_t ws) { return recv_count == send_count * static_cast<uint64_t>(ws); },
+            [&](void *const *sb, void *const *rb, size_t ws) {
+                return host_allgather_bufs(sb, rb, ws, send_count, dtype);
+            });
+    }
+
+    static int collective_reduce_scatter(void *comm, Vulkan **runtimes, void *const *send_bufs,
+                                         void **recv_bufs, size_t world_size,
+                                         uint64_t send_count, uint64_t recv_count,
+                                         uint32_t dtype, uint32_t reduce_op) {
+        uint64_t send_bytes = 0, recv_bytes = 0;
+        if (!is_scalar_dtype(dtype) ||
+            !dtype_byte_size(dtype, send_count, send_bytes) ||
+            !dtype_byte_size(dtype, recv_count, recv_bytes)) return HE_INVALID;
+        return run_host_two_slot_coll(
+            comm, runtimes, send_bufs, recv_bufs, world_size, send_bytes, recv_bytes,
+            [&](int32_t ws) { return send_count == recv_count * static_cast<uint64_t>(ws); },
+            [&](void *const *sb, void *const *rb, size_t ws) {
+                return host_reduce_scatter_bufs(sb, rb, ws, recv_count, dtype, reduce_op);
+            });
     }
 
     static int collective_alltoall(void *comm, Vulkan **runtimes, void *const *send_bufs,
@@ -4070,75 +3617,34 @@ struct Vulkan {
                                    uint64_t total_count, uint32_t dtype) {
         uint64_t bytes = 0;
         if (!dtype_byte_size(dtype, total_count, bytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *vc = static_cast<VkComm *>(comm);
-            if ((total_count % static_cast<uint64_t>(vc->world_size)) != 0) return HE_INVALID;
-            Vulkan *rt = runtimes[0];
-            std::vector<uint8_t> hs(static_cast<size_t>(bytes));
-            std::vector<uint8_t> hr(static_cast<size_t>(bytes));
-            if (!hs.empty()) HE_TRY(rt->read_bytes(send_bufs[0], hs.data(), hs.size()));
-            const int rrc = vc->group->rendezvous(
-                vc->rank, {hs.data()}, hr.data(),
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &all_recvs) -> int {
-                    const size_t ws = static_cast<size_t>(vc->world_size);
-                    std::vector<void *> sb(ws);
-                    for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return vk_alltoall_host(sb.data(), all_recvs.data(), ws, total_count, dtype);
-                });
-            HE_TRY(rrc);
-            if (!hr.empty()) HE_TRY(rt->write_bytes(recv_bufs[0], hr.data(), hr.size()));
-            return HE_OK;
-        }
-        std::vector<std::vector<uint8_t>> sends(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-        std::vector<std::vector<uint8_t>> recvs(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-        std::vector<void *> sb(world_size), rb(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            if (!sends[r].empty()) HE_TRY(runtimes[r]->read_bytes(send_bufs[r], sends[r].data(), sends[r].size()));
-            sb[r] = sends[r].data();
-            rb[r] = recvs[r].data();
-        }
-        HE_TRY(vk_alltoall_host(sb.data(), rb.data(), world_size, total_count, dtype));
-        for (size_t r = 0; r < world_size; ++r) {
-            if (!recvs[r].empty()) HE_TRY(runtimes[r]->write_bytes(recv_bufs[r], recvs[r].data(), recvs[r].size()));
-        }
-        return HE_OK;
+        return run_host_two_slot_coll(
+            comm, runtimes, send_bufs, recv_bufs, world_size, bytes, bytes,
+            [&](int32_t ws) { return (total_count % static_cast<uint64_t>(ws)) == 0; },
+            [&](void *const *sb, void *const *rb, size_t ws) {
+                return host_alltoall_bufs(sb, rb, ws, total_count, dtype);
+            });
     }
 
     int collective_p2p_send(void *comm, const void *buf, uint64_t count,
                             uint32_t dtype, int32_t peer_rank) {
-        auto *vc = static_cast<VkComm *>(comm);
+        auto *vc = static_cast<HostComm *>(comm);
         if (!vc || !vc->group || peer_rank < 0 || peer_rank >= vc->world_size) return HE_INVALID;
         uint64_t bytes = 0;
         if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
         std::vector<uint8_t> payload(static_cast<size_t>(bytes));
         if (!payload.empty()) HE_TRY(read_bytes(buf, payload.data(), payload.size()));
-        const size_t idx = static_cast<size_t>(vc->rank) * static_cast<size_t>(vc->world_size) +
-                           static_cast<size_t>(peer_rank);
-        {
-            std::lock_guard<std::mutex> lock(vc->group->p2p_mu);
-            vc->group->mailboxes[idx].push_back(std::move(payload));
-        }
-        vc->group->p2p_cv.notify_all();
+        vc->group->p2p_push(vc->rank, peer_rank, std::move(payload));
         return HE_OK;
     }
 
     int collective_p2p_recv(void *comm, void *buf, uint64_t count,
                             uint32_t dtype, int32_t peer_rank) {
-        auto *vc = static_cast<VkComm *>(comm);
+        auto *vc = static_cast<HostComm *>(comm);
         if (!vc || !vc->group || peer_rank < 0 || peer_rank >= vc->world_size) return HE_INVALID;
         uint64_t bytes = 0;
         if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        const size_t idx = static_cast<size_t>(peer_rank) * static_cast<size_t>(vc->world_size) +
-                           static_cast<size_t>(vc->rank);
         std::vector<uint8_t> payload;
-        {
-            std::unique_lock<std::mutex> lock(vc->group->p2p_mu);
-            vc->group->p2p_cv.wait(lock, [&] { return !vc->group->mailboxes[idx].empty(); });
-            payload = std::move(vc->group->mailboxes[idx].front());
-            vc->group->mailboxes[idx].pop_front();
-        }
-        if (payload.size() != static_cast<size_t>(bytes)) return HE_INVALID;
+        HE_TRY(vc->group->p2p_pop(peer_rank, vc->rank, static_cast<size_t>(bytes), payload));
         if (!payload.empty()) HE_TRY(write_bytes(buf, payload.data(), payload.size()));
         return HE_OK;
     }

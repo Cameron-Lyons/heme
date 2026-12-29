@@ -268,10 +268,6 @@ priv fn allreduce_tree_op(replicas: [Vec<f32>], op: CollectiveOp) -> Vec<f32> fa
     out
 }
 
-priv fn allreduce_tree_mean(replicas: [Vec<f32>]) -> Vec<f32> fails { heme.Error } {
-    allreduce_tree_op(replicas, .Mean)?
-}
-
 priv fn host_allreduce_slot_op(
     handles: [u64],
     target_slot: u64,
@@ -363,6 +359,171 @@ priv fn device_broadcast_slot(
     if rc != STATUS_UNSUPPORTED { check_status(rc)? }
     let src = read_slot_vec(handles[root.to_u64()], target_slot, elems)?
     broadcast_to_handles(handles, target_slot, src)?
+}
+
+priv fn device_allgather_slot(
+    handles: [u64],
+    send_slot: u64,
+    recv_slot: u64,
+    send_elems: u64,
+) needs { Native } fails { Error } {
+    let world = handles.len()
+    if world == 0 { return }
+    if world == 1 {
+        let vals = read_slot_vec(handles[0], send_slot, send_elems)?
+        check_status(Native.write(handles[0], recv_slot, vals))?
+        return
+    }
+    let rc = Native.collective_allgather(0, handles, send_slot, recv_slot)
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let gathered: Vec<f32> = Vec.with_capacity(send_elems * world)
+    for h in handles {
+        let part = read_slot_vec(h, send_slot, send_elems)?
+        for v in part { gathered.push(v) }
+    }
+    broadcast_to_handles(handles, recv_slot, gathered)?
+}
+
+priv fn device_reduce_scatter_slot(
+    handles: [u64],
+    send_slot: u64,
+    recv_slot: u64,
+    send_elems: u64,
+    recv_elems: u64,
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    let world = handles.len()
+    if world == 0 { return }
+    if world == 1 {
+        let vals = read_slot_vec(handles[0], send_slot, send_elems)?
+        check_status(Native.write(handles[0], recv_slot, vals))?
+        return
+    }
+    let rc = Native.collective_reduce_scatter(
+        0, handles, send_slot, recv_slot, collective_op_code(op),
+    )
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let all_sends: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for h in handles { all_sends.push(read_slot_vec(h, send_slot, send_elems)?) }
+    let shards = host_reduce_scatter_vecs(all_sends, recv_elems, op)?
+    for r in 0..world {
+        check_status(Native.write(handles[r], recv_slot, shards[r]))?
+    }
+}
+
+priv fn reduce_scatter_sharded_grads(
+    comm_buf: FlatCollectiveBuf,
+    handles: [u64],
+    grad_slots: [u64],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_shard_offset: [u64],
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    let world = handles.len()
+    let shard_len = comm_buf.shard_elems
+    let full_len = comm_buf.full_elems
+    let n_params = param_elems.len()
+    let rank_full: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for r in 0..world {
+        let flat = Vec.filled(full_len, 0.0f32)
+        for pi in 0..n_params {
+            let gvec = read_slot_vec(handles[r], grad_slots[pi], param_elems[pi])?
+            let base = param_owner[pi] * shard_len + param_shard_offset[pi]
+            for j in 0..gvec.len() { flat[base + j] = gvec[j] }
+        }
+        rank_full.push(move flat)
+    }
+    let shards = flat_reduce_scatter(comm_buf, rank_full, .Mean)?
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
+    for pi in 0..n_params {
+        let owner = param_owner[pi]
+        let off = param_shard_offset[pi]
+        grads.push(shards[owner].view_of()[off..off + param_elems[pi]].to_vec())
+    }
+    check_grads_finite(grads)?
+    grads
+}
+
+priv fn allgather_sharded_params(
+    comm_buf: FlatCollectiveBuf,
+    opts: [SurrogateOpt],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_opt_slot: [u64],
+    param_shard_offset: [u64],
+) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
+    let world = opts.len()
+    let shard_len = comm_buf.shard_elems
+    let rank_shards: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for r in 0..world {
+        let sh = Vec.filled(shard_len, 0.0f32)
+        for pi in 0..param_elems.len() {
+            if param_owner[pi] == r {
+                let updated = read_slot_vec(opts[r].handle, param_opt_slot[pi], param_elems[pi])?
+                let off = param_shard_offset[pi]
+                for j in 0..updated.len() { sh[off + j] = updated[j] }
+            }
+        }
+        rank_shards.push(move sh)
+    }
+    flat_allgather(comm_buf, rank_shards)?
+}
+
+priv fn convert_index_shards(
+    shards: [heme.IndexTensor],
+    world: u64,
+) -> Vec<heme.Tensor> fails { heme.Error } {
+    if shards.len() != world { fail heme.Error.IncompatibleShapes }
+    let converted: Vec<heme.Tensor> = Vec.with_capacity(world)
+    for shard in shards { converted.push(shard.to_tensor()?) }
+    converted
+}
+
+priv fn replicas_forward_shards(
+    handles: [u64],
+    plan: Plan,
+    mut ready: [u64],
+    output: heme.Node,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    let step = plan_lookup(plan, output)?
+    let prefix = step.prefix
+    let out_slot = step.slot
+    let shape = step.shape.clone()
+    let n = heme.elements(shape)?
+    let results: Vec<heme.Tensor> = Vec.with_capacity(handles.len())
+    for r in 0..handles.len() {
+        ready[r] = 0
+        check_status(Native.forward(handles[r], prefix))?
+        ready[r] = output.index() + 1
+        let values = read_slot_vec(handles[r], out_slot, n)?
+        results.push(heme.Tensor.from_vec(shape, move values)?)
+    }
+    results
+}
+
+priv fn replicas_forward_shards_parallel(
+    handles: [u64],
+    plan: Plan,
+    mut ready: [u64],
+    output: heme.Node,
+) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let step = plan_lookup(plan, output)?
+    let prefix = step.prefix
+    let out_slot = step.slot
+    let shape = step.shape.clone()
+    let n = heme.elements(shape)?
+    let world = handles.len()
+    reset_ready(mut ready)
+    let raw = par_forward_read_replicas(handles, prefix, out_slot, n)
+    let results: Vec<heme.Tensor> = Vec.with_capacity(world)
+    for r in 0..world {
+        check_status(raw[r].rc)?
+        ready[r] = output.index() + 1
+        results.push(heme.Tensor.from_vec(shape, raw[r].values.clone())?)
+    }
+    results
 }
 
 // Attempts native device-to-device AllReduce (ABI v4 `collective_allreduce` -> legacy
@@ -999,18 +1160,6 @@ priv fn reduce_replica_grads_and_aux_bucketed(
         grads,
         aux_rng: ReplicaAuxRng { aux_bufs, aux_target_slots, rng_slots, next_rngs },
     }
-}
-
-priv fn reduce_replica_grads_and_aux(
-    handles: [u64],
-    plan: Plan,
-    grad_nodes: [heme.Node],
-    aux_updates: [heme.Update],
-    rng_counters: [heme.Node],
-) -> ReducedReplicaStep needs { Native } fails { Error, heme.Error } {
-    reduce_replica_grads_and_aux_bucketed(
-        handles, plan, grad_nodes, aux_updates, rng_counters, 26_214_400,
-    )?
 }
 
 priv fn commit_replica_aux_and_rng(

@@ -217,21 +217,7 @@ struct FlashAttnParams {
     uint pad;
 };
 
-struct LayerNormParams {
-    ulong rows;
-    ulong cols;
-    uint write_mask;
-    uint pad;
-};
-
-struct RmsNormParams {
-    ulong rows;
-    ulong cols;
-    uint write_mask;
-    uint pad;
-};
-
-struct NormBwdParams {
+struct NormParams {
     ulong rows;
     ulong cols;
     uint flags;
@@ -254,18 +240,6 @@ struct SoftmaxBwdParams {
 };
 
 struct AdamPowersParams {
-    uint flags;
-    uint pad;
-};
-
-struct AdamParams {
-    ulong count;
-    uint flags;
-    uint pad;
-};
-
-struct SgdParams {
-    ulong count;
     uint flags;
     uint pad;
 };
@@ -565,7 +539,8 @@ inline long load_index_i64(device const uchar *buf, uint dtype, ulong idx) {
 // --- Portable 32-lane sub-group and 128-thread threadgroup reductions ---
 // Never depends on hardware simdgroup width; every barrier is threadgroup-uniform.
 
-inline float subwarp32_sum(float v, uint ty, uint tx, threadgroup float *sRed) {
+template <typename T>
+inline T subwarp32_sum(T v, uint ty, uint tx, threadgroup T *sRed) {
     uint base = ty * 32u;
     sRed[base + tx] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -573,7 +548,19 @@ inline float subwarp32_sum(float v, uint ty, uint tx, threadgroup float *sRed) {
         if (tx < s) sRed[base + tx] += sRed[base + tx + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float res = sRed[base];
+    T res = sRed[base];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+inline DS tg256_sum_ds(DS val, uint tid, threadgroup DS *sdata) {
+    sdata[tid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
+        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    DS res = sdata[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return res;
 }
@@ -696,6 +683,27 @@ inline float heme_max_nan(float x, float y) {
     if (isnan(x)) return x;
     if (isnan(y)) return y;
     return x > y ? x : y;
+}
+
+inline float tg256_max_nan(float val, bool has_val, uint tid,
+                           threadgroup float *mdata, threadgroup uchar *vdata) {
+    mdata[tid] = val;
+    vdata[tid] = has_val ? 1 : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
+        if (tid < s && vdata[tid + s] != 0) {
+            if (vdata[tid] == 0) {
+                mdata[tid] = mdata[tid + s];
+                vdata[tid] = 1;
+            } else {
+                mdata[tid] = heme_max_nan(mdata[tid], mdata[tid + s]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float res = mdata[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
 }
 
 inline float apply_unary(ulong op, float x) {
@@ -1211,16 +1219,8 @@ kernel void reduce_sum_mean_kernel(
             acc = ds_add_f(acc, x[start + j * inner]);
         }
     }
-    sdata[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = TG_SIZE >> 1; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            sdata[tid] = ds_add(sdata[tid], sdata[tid + stride]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    DS sum = tg256_sum_ds(acc, tid, sdata);
     if (tid == 0u) {
-        DS sum = sdata[0];
         out[row] = (spec.op == OP_MEAN) ? ds_div_ulong(sum, cols) : ds_to_float(sum);
     }
 }
@@ -1243,16 +1243,9 @@ kernel void reduce_part_kernel(
     for (ulong j = part * ulong(TG_SIZE) + ulong(tid); j < p.cols; j += stride) {
         acc = ds_add_f(acc, src[j]);
     }
-    sdata[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    DS sum = tg256_sum_ds(acc, tid, sdata);
     if (tid == 0u) {
-        partial[row * p.parts + part] = sdata[0];
+        partial[row * p.parts + part] = sum;
     }
 }
 
@@ -1271,16 +1264,8 @@ kernel void reduce_finish_kernel(
     for (ulong j = ulong(tid); j < p.parts; j += ulong(TG_SIZE)) {
         acc = ds_add(acc, src[j]);
     }
-    sdata[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    DS sum = tg256_sum_ds(acc, tid, sdata);
     if (tid == 0u) {
-        DS sum = sdata[0];
         out[row] = (p.is_mean != 0ul) ? ds_div_ulong(sum, p.cols) : ds_to_float(sum);
     }
 }
@@ -1351,36 +1336,14 @@ kernel void log_softmax_kernel(
         local_max = has_val ? heme_max_nan(local_max, v) : v;
         has_val = true;
     }
-    mdata[tid] = local_max;
-    vdata[tid] = has_val ? 1 : 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s && vdata[tid + s] != 0) {
-            if (vdata[tid] == 0) {
-                mdata[tid] = mdata[tid + s];
-                vdata[tid] = 1;
-            } else {
-                mdata[tid] = heme_max_nan(mdata[tid], mdata[tid + s]);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float peak = mdata[0];
+    float peak = tg256_max_nan(local_max, has_val, tid, mdata, vdata);
 
     DS local_sum = {0.0f, 0.0f};
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
         float v = x[start + j * inner];
         local_sum = ds_add_f(local_sum, exp(v - peak));
     }
-    sdata[tid] = local_sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float shift = log(ds_to_float(sdata[0]));
+    float shift = log(ds_to_float(tg256_sum_ds(local_sum, tid, sdata)));
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
         ulong idx = start + j * inner;
         out[idx] = (x[idx] - peak) - shift;
@@ -1776,18 +1739,11 @@ kernel void qmatmul_w8a8_kernel(
                     acc += long(int(a_row[k]) * int(w_row[k]));
                 }
             }
-            uint base = ty * 32u;
-            sIRed[base + tx] = acc;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint s = 16u; s > 0u; s >>= 1) {
-                if (tx < s) sIRed[base + tx] += sIRed[base + tx + s];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+            long sum = subwarp32_sum(acc, ty, tx, sIRed);
             if (n < p.N && tx == 0u) {
                 float sb = per_ch ? scales[p.M + n] : scales[1];
-                store_f32_as_scalar(Out, p.out_dtype, m * p.N + n, float(sIRed[base]) * sa * sb);
+                store_f32_as_scalar(Out, p.out_dtype, m * p.N + n, float(sum) * sa * sb);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
@@ -3139,7 +3095,7 @@ kernel void flash_attn_bwd_dkv_d256_kernel(
 // --- Fused LayerNorm, RMSNorm, Softmax (Fwd & Bwd), and Optimizer Kernels ---
 
 // Fused LayerNorm forward: mean -> sub -> sq -> mean -> add(eps) -> sqrt -> div -> mul(gamma) -> add(beta).
-// write_mask bits: 0=mean, 1=centered, 2=sq, 3=var, 4=stab, 5=dev, 6=norm, 7=scaled.
+// flags bits: 0=mean, 1=centered, 2=sq, 3=var, 4=stab, 5=dev, 6=norm, 7=scaled.
 kernel void layernorm_fwd_kernel(
     device const float *x [[buffer(0)]],
     device const float *eps_ptr [[buffer(1)]],
@@ -3154,7 +3110,7 @@ kernel void layernorm_fwd_kernel(
     device float *dev_out [[buffer(10)]],
     device float *norm_out [[buffer(11)]],
     device float *scaled_out [[buffer(12)]],
-    constant LayerNormParams &p [[buffer(13)]],
+    constant NormParams &p [[buffer(13)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
@@ -3168,54 +3124,41 @@ kernel void layernorm_fwd_kernel(
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
         sum_acc = ds_add_f(sum_acc, x[base + j]);
     }
-    sdata[tid] = sum_acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float mean = ds_div_ulong(sdata[0], cols);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = ds_div_ulong(tg256_sum_ds(sum_acc, tid, sdata), cols);
 
     DS var_acc = {0.0f, 0.0f};
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
         ulong idx = base + j;
         float c = x[idx] - mean;
-        if ((p.write_mask & 2u) != 0u) centered_out[idx] = c;
+        if ((p.flags & 2u) != 0u) centered_out[idx] = c;
         float sq = c * c;
-        if ((p.write_mask & 4u) != 0u) sq_out[idx] = sq;
+        if ((p.flags & 4u) != 0u) sq_out[idx] = sq;
         var_acc = ds_add_f(var_acc, sq);
     }
-    sdata[tid] = var_acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float var = ds_div_ulong(sdata[0], cols);
+    float var = ds_div_ulong(tg256_sum_ds(var_acc, tid, sdata), cols);
     float stab = var + eps_ptr[0];
     float dev = sqrt(stab);
 
     if (tid == 0u) {
-        if ((p.write_mask & 1u) != 0u) mean_out[row] = mean;
-        if ((p.write_mask & 8u) != 0u) var_out[row] = var;
-        if ((p.write_mask & 16u) != 0u) stab_out[row] = stab;
-        if ((p.write_mask & 32u) != 0u) dev_out[row] = dev;
+        if ((p.flags & 1u) != 0u) mean_out[row] = mean;
+        if ((p.flags & 8u) != 0u) var_out[row] = var;
+        if ((p.flags & 16u) != 0u) stab_out[row] = stab;
+        if ((p.flags & 32u) != 0u) dev_out[row] = dev;
     }
 
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
         ulong idx = base + j;
         float c = x[idx] - mean;
         float n = c / dev;
-        if ((p.write_mask & 64u) != 0u) norm_out[idx] = n;
+        if ((p.flags & 64u) != 0u) norm_out[idx] = n;
         float sc = n * gamma[j];
-        if ((p.write_mask & 128u) != 0u) scaled_out[idx] = sc;
+        if ((p.flags & 128u) != 0u) scaled_out[idx] = sc;
         out[idx] = sc + beta[j];
     }
 }
 
 // Fused RMSNorm forward: sq -> mean -> add(eps) -> rsqrt -> mul(x, inv_rms) -> mul(scale).
-// write_mask bits: 0=sq, 1=mean_sq, 2=stab, 3=inv_rms, 4=norm.
+// flags bits: 0=sq, 1=mean_sq, 2=stab, 3=inv_rms, 4=norm.
 kernel void rmsnorm_fwd_kernel(
     device const float *x [[buffer(0)]],
     device const float *eps_ptr [[buffer(1)]],
@@ -3226,7 +3169,7 @@ kernel void rmsnorm_fwd_kernel(
     device float *stab_out [[buffer(6)]],
     device float *inv_rms_out [[buffer(7)]],
     device float *norm_out [[buffer(8)]],
-    constant RmsNormParams &p [[buffer(9)]],
+    constant NormParams &p [[buffer(9)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
@@ -3241,29 +3184,23 @@ kernel void rmsnorm_fwd_kernel(
         ulong idx = base + j;
         float v = x[idx];
         float sq = v * v;
-        if ((p.write_mask & 1u) != 0u) sq_out[idx] = sq;
+        if ((p.flags & 1u) != 0u) sq_out[idx] = sq;
         sq_acc = ds_add_f(sq_acc, sq);
     }
-    sdata[tid] = sq_acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float mean_sq = ds_div_ulong(sdata[0], cols);
+    float mean_sq = ds_div_ulong(tg256_sum_ds(sq_acc, tid, sdata), cols);
     float stab = mean_sq + eps_ptr[0];
     float inv_rms = 1.0f / sqrt(stab);
 
     if (tid == 0u) {
-        if ((p.write_mask & 2u) != 0u) mean_sq_out[row] = mean_sq;
-        if ((p.write_mask & 4u) != 0u) stab_out[row] = stab;
-        if ((p.write_mask & 8u) != 0u) inv_rms_out[row] = inv_rms;
+        if ((p.flags & 2u) != 0u) mean_sq_out[row] = mean_sq;
+        if ((p.flags & 4u) != 0u) stab_out[row] = stab;
+        if ((p.flags & 8u) != 0u) inv_rms_out[row] = inv_rms;
     }
 
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
         ulong idx = base + j;
         float n = x[idx] * inv_rms;
-        if ((p.write_mask & 16u) != 0u) norm_out[idx] = n;
+        if ((p.flags & 16u) != 0u) norm_out[idx] = n;
         out[idx] = n * scale[j];
     }
 }
@@ -3275,7 +3212,7 @@ kernel void norm_bwd_dgb_kernel(
     device const float *norm [[buffer(1)]],
     device float *dgamma [[buffer(2)]],
     device float *dbeta [[buffer(3)]],
-    constant NormBwdParams &p [[buffer(4)]],
+    constant NormParams &p [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
@@ -3325,7 +3262,7 @@ kernel void layernorm_bwd_dx_kernel(
     device const float *scale1_ptr [[buffer(4)]],
     device const float *scale2_ptr [[buffer(5)]],
     device float *dx [[buffer(6)]],
-    constant NormBwdParams &p [[buffer(7)]],
+    constant NormParams &p [[buffer(7)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint ntg [[threadgroups_per_grid]])
@@ -3378,7 +3315,7 @@ kernel void rmsnorm_bwd_dx_kernel(
     device const float *coeff1_ptr [[buffer(4)]],
     device const float *coeff2_ptr [[buffer(5)]],
     device float *dx [[buffer(6)]],
-    constant NormBwdParams &p [[buffer(7)]],
+    constant NormParams &p [[buffer(7)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint ntg [[threadgroups_per_grid]])
@@ -3395,20 +3332,13 @@ kernel void rmsnorm_bwd_dx_kernel(
             float dg = dy[idx] * scale[j];
             s2 = ds_add_f(s2, dg * norm[idx]);
         }
-        s2_buf[tid] = s2;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-            if (tid < s) s2_buf[tid] = ds_add(s2_buf[tid], s2_buf[tid + s]);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float m2 = ds_to_float(s2_buf[0]) * scale_m2;
+        float m2 = ds_to_float(tg256_sum_ds(s2, tid, s2_buf)) * scale_m2;
         float r = inv_rms[row];
         for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
             ulong idx = base + j;
             float dg = dy[idx] * scale[j];
             dx[idx] = (dg + norm[idx] * m2) * r;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -3455,21 +3385,7 @@ kernel void softmax_fused_kernel(
         local_max = has_val ? heme_max_nan(local_max, v) : v;
         has_val = true;
     }
-    mdata[tid] = local_max;
-    vdata[tid] = has_val ? 1 : 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s && vdata[tid + s] != 0) {
-            if (vdata[tid] == 0) {
-                mdata[tid] = mdata[tid + s];
-                vdata[tid] = 1;
-            } else {
-                mdata[tid] = heme_max_nan(mdata[tid], mdata[tid + s]);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float peak = mdata[0];
+    float peak = tg256_max_nan(local_max, has_val, tid, mdata, vdata);
 
     DS local_sum = {0.0f, 0.0f};
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
@@ -3479,13 +3395,7 @@ kernel void softmax_fused_kernel(
         if (has_mask) v = v + mask[mbase + j];
         local_sum = ds_add_f(local_sum, exp(v - peak));
     }
-    sdata[tid] = local_sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float shift = log(ds_to_float(sdata[0]));
+    float shift = log(ds_to_float(tg256_sum_ds(local_sum, tid, sdata)));
 
     for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
         ulong idx = base + j;
@@ -3521,19 +3431,12 @@ kernel void softmax_bwd_kernel(
             ulong idx = base + j;
             acc = ds_add_f(acc, dp[idx] * probs[idx]);
         }
-        sdata[tid] = acc;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
-            if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float dot = ds_to_float(sdata[0]);
+        float dot = ds_to_float(tg256_sum_ds(acc, tid, sdata));
         for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
             ulong idx = base + j;
             float pr = probs[idx];
             out[idx] = (dp[idx] * pr - pr * dot) * sc;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -3587,7 +3490,7 @@ kernel void adam_step_kernel(
     device const float *lr_ptr [[buffer(14)]],
     device const float *wd_ptr [[buffer(15)]],
     device atomic_int *invalid [[buffer(16)]],
-    constant AdamParams &p [[buffer(17)]],
+    constant OptStepParams &p [[buffer(17)]],
     uint gid [[thread_position_in_grid]])
 {
     ulong i = ulong(gid);
@@ -3802,7 +3705,7 @@ kernel void sgd_step_kernel(
     device const float *lr_ptr [[buffer(6)]],
     device const float *wd_ptr [[buffer(7)]],
     device atomic_int *invalid [[buffer(8)]],
-    constant SgdParams &p [[buffer(9)]],
+    constant OptStepParams &p [[buffer(9)]],
     uint gid [[thread_position_in_grid]])
 {
     ulong i = ulong(gid);

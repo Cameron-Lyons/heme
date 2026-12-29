@@ -110,7 +110,7 @@ skip the training operations.
 | [Training, data & metrics](docs/guide.md#training) | `Sgd` (Nesterov), `Adam`/`AdamW` (AMSGrad), `Rmsprop`, `Adagrad`, `Lion`, `Muon`, `Lbfgs`, mutable LR (`lr >= 0.0`), `LrSchedule`/`ExtendedLrSchedule`/`SequentialLrSchedule`/`ReduceOnPlateau`, `GradClip`, `ParamGroup`, gradient accumulation, `MultiOptimizerStep`, `Ema`, `Swa`, `AmpTrainer`/`GradScaler` (all with CRC32 state serialization), RLHF (`DpoTrainer`, `GrpoTrainer`, `PpoTrainer`, `compute_gae`, `AdaptiveKlController`), backend-agnostic `Trainer` (`TrainStepHooks`, `fit_custom`, `EarlyStopping`, `BestCheckpointTracker`, JSONL/CSV loggers, TensorBoard `tfevents` `TensorBoardWriter`, Chrome/Perfetto `ChromeTraceBuffer`), out-of-core `ByteRangeSource` + `StreamingChunkReader`, pure-Blood Parquet/Arrow IPC/WebDataset TAR/PNG/BMP/PPM/PGM/WAV codecs, double-buffered `AsyncPrefetchDataLoader`, `IndexedDataset`/`SequenceDataset`/`PrefetchDataLoader` (`LoaderCursor`), samplers, transforms, and classification/regression/NLP/vision metrics + `Running*` accumulators |
 | [Runtime & inspection](docs/guide.md#runtime-and-inspection) | `DynamicGraph`, `DynamicTrainer`, `SymbolicGraph`/`ShapeBucketCache`, `RaggedTensor`/`NestedTensor`/`varlen_attention`, true runtime subgraph control flow (`cond`/`cond_lazy`, `while_loop`/`while_loop_dynamic`, `scan`/`scan_compact`), lifetime CPU buffer pooling (`plan_memory`, `forward_pooled`, `train_step_pooled`), full parallel CPU op coverage (`forward_parallel`/`train_step_parallel`/`DataParallelCpu`), `Graph.summary()`, `Graph.to_dot()`, and `Graph.profile()` (with `to_chrome_trace_json()`) |
 | [Checkpoints & I/O](docs/guide.md#checkpoints-and-interchange) | CRC32 Heme checkpoints & `weights()` preserving persistent `.State` buffers, scoped `StateDict`, SafeTensors v1 (all 11 `DType`s incl. FP8) + out-of-core `ByteRangeSource` streaming on `SafeTensorsHeader`/`SafeTensorsIndex`, GGUF v3 (all 22 GGML formats) + out-of-core `GgufIndex`, and ONNX opset 18 export/import (`OnnxExportOptions`, quantized `QuantizeLinear`/`DequantizeLinear`/`MatMulInteger`/`QLinearMatMul`/`QLinearConv`, FP8/multi-dtype, `dynamic_axes`, `Conv3d`, `ConvTranspose` 1D–3D, training `Dropout`, `import_onnx_with_shapes`) |
-| [GPU & HAL backends](docs/cuda.md) | ABI v4 (`HEME_ABI == 4`) device-resident `Session` with native `storage_dtype` (13 dtypes incl. FP16/BF16/FP8/int/bool/Q4_NF4/Q4_0/Q8_0) and native `Cast`/`QMatmul`/`Conv3d`/`GroupedGemm`/`PagedAttn`/`Custom` ops, CUDA 158 zero-spill kernels (FP16/BF16 WMMA FlashAttention up to `Dh=256` + dropout/varlen/paged, FP8/W4A16/NF4/W8A8/Q4_0/Q8_0 GEMM, native Conv3d, MoE grouped GEMM), full fusion/replay/collectives parity across Apple Metal + MPS (63 kernels), AMD ROCm (HIP Graphs + cached RCCL), and Vulkan 1.1+ (11 SPIR-V shaders, 64-bit addressing, register-blocked GEMM, command-buffer replay), multi-node `ProcessGroup`, `DistributedSession`, ZeRO-1/ZeRO-2/ZeRO-3 (`FsdpSession`), Tensor/Sequence Parallelism, Ring Attention Context Parallelism, Expert Parallelism, 1F1B/Interleaved/P2P `PipelineSession` + `download`, `GpuTrainer`, and eager `GpuDevice`/`GpuTensor`/`GpuTape` |
+| [GPU & HAL backends](docs/cuda.md) | ABI v4 (`HEME_ABI == 4`) device-resident `Session` with native `storage_dtype` (13 dtypes incl. FP16/BF16/FP8/int/bool/Q4_NF4/Q4_0/Q8_0) and native `Cast`/`QMatmul`/`Conv3d`/`GroupedGemm`/`PagedAttn`/`Custom` ops, CUDA 156 zero-spill kernels (FP16/BF16 WMMA FlashAttention up to `Dh=256` + dropout/varlen/paged, FP8/W4A16/NF4/W8A8/Q4_0/Q8_0 GEMM, native Conv3d, MoE grouped GEMM), full fusion/replay/collectives parity across Apple Metal + MPS (63 kernels), AMD ROCm (HIP Graphs + cached RCCL), and Vulkan 1.1+ (11 SPIR-V shaders, 64-bit addressing, register-blocked GEMM, command-buffer replay), multi-node `ProcessGroup`, `DistributedSession`, ZeRO-1/ZeRO-2/ZeRO-3 (`FsdpSession`), Tensor/Sequence Parallelism, Ring Attention Context Parallelism, Expert Parallelism, 1F1B/Interleaved/P2P `PipelineSession` + `download`, `GpuTrainer`, and eager `GpuDevice`/`GpuTensor`/`GpuTape` |
 
 Graphs have fixed shapes with positive axis lengths (with `DynamicGraph` /
 `DynamicTrainer` / `DynamicSession`, `SymbolicGraph` / `ShapeBucketCache`, and
@@ -165,7 +165,7 @@ cuda/                        Optional GPU & pluggable HAL package (`heme.cuda`)
 
 backends/                    Native ABI v4 implementations & host C++ tests
 ├── common/                  Shared C++17 schedule engine, math helpers, and lifetime buffer pool (`engine.hpp`, `math.hpp`, `pool.hpp`)
-├── cuda/                    NVIDIA CUDA runtime (158 zero-spill kernels), cuBLAS/cuBLASLt FP16/BF16/FP8, DAG/Graph cache, multi-node NCCL, `fusion/`, and `kernels/` (`cast`, `conv`, `quant`, `moe`, `attention`, ...)
+├── cuda/                    NVIDIA CUDA runtime (156 zero-spill kernels), cuBLAS/cuBLASLt FP16/BF16/FP8, DAG/Graph cache, multi-node NCCL, `fusion/`, and `kernels/` (`cast`, `conv`, `quant`, `moe`, `attention`, ...)
 ├── metal/                   Apple Metal + MPS ABI v4 backend (`backend.mm`, 63-kernel `kernels.metal`, plan cache, collectives)
 ├── rocm/                    AMD ROCm HIP + rocBLAS ABI v4 backend (`backend.hip`, wavefront-agnostic fusion, HIP Graphs, cached RCCL)
 ├── vulkan/                  Vulkan 1.1+ compute ABI v4 backend (`backend.cpp`, `vk_abi.h`, 11 SPIR-V `shaders/*.comp`, 64-bit addressing, replay cache)
@@ -192,7 +192,7 @@ host kernel test.
 | `make test-native` | Native ABI v4 conformance (`abi-v4-test`), reference parity, and host checks of cuBLAS arguments |
 | `make test-kernels` | CUDA kernel bodies with synchronized C++20 host threads |
 | `make test-sanitizers` | Blood VM, guard, ASan, UBSan, TSan, and native C/C++ sanitizer lanes |
-| `make check-cuda` | Multi-architecture (`sm_75`–`sm_120`) `-Werror` and zero-spill `ptxas` checks across all 158 CUDA kernels |
+| `make check-cuda` | Multi-architecture (`sm_75`–`sm_120`) `-Werror` and zero-spill `ptxas` checks across all 156 CUDA kernels |
 | `make test-cuda` | Native comparisons on a real NVIDIA device, with a nonzero exit if unavailable |
 | `make test-metal` / `test-rocm` / `test-vulkan` | Build and run ABI v4 & CPU–GPU parity on Apple Metal + MPS, AMD ROCm, or Vulkan 1.1+ (`vulkan-v4-test` + `demo.parity.main`) |
 
@@ -210,7 +210,7 @@ Blood 0.0.25, CUDA 13.0 (`nvcc 13.0.88`) and NVIDIA driver `580.82.07`:
 - **NVIDIA A100-SXM4-40GB** (`sm_80`, 40 GB)
 
 The CUDA backend also compiles cleanly for Hopper (`sm_90`) and Blackwell
-(`sm_120`) with zero register spills across all 158 kernels.
+(`sm_120`) with zero register spills across all 156 kernels.
 
 Paired 10-round alternating benchmarks (31 warmed samples per round, 27,900
 verified timings total) comparing the optimized CUDA backend (CUDA Graph replay,

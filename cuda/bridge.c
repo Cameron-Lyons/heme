@@ -375,6 +375,24 @@ int heme_comm_destroy(uint64_t comm_handle) {
     return status;
 }
 
+static int prepare_collective(
+    uint64_t comm_handle,
+    const uint64_t *handles,
+    size_t count,
+    const HemeApi **api_out,
+    void ***ctxs_out,
+    void **comm_out
+) {
+    int status = gather_contexts(handles, count, api_out, ctxs_out);
+    if (status != HE_OK) return status;
+    status = resolve_comm_arg(comm_handle, *api_out, comm_out);
+    if (status != HE_OK) {
+        free(*ctxs_out);
+        *ctxs_out = NULL;
+    }
+    return status;
+}
+
 int heme_collective_allreduce(
     uint64_t comm_handle,
     const uint64_t *handles,
@@ -385,13 +403,10 @@ int heme_collective_allreduce(
 ) {
     const HemeApi *api = NULL;
     void **ctxs = NULL;
-    int status = gather_contexts(handles, count, &api, &ctxs);
-    if (status != HE_OK) return status;
     void *comm = NULL;
-    status = resolve_comm_arg(comm_handle, api, &comm);
-    if (status == HE_OK) {
-        status = api->collective_allreduce(comm, ctxs, count, slots, slot_count, reduce_op);
-    }
+    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    if (status != HE_OK) return status;
+    status = api->collective_allreduce(comm, ctxs, count, slots, slot_count, reduce_op);
     free(ctxs);
     return status;
 }
@@ -405,13 +420,10 @@ int heme_collective_broadcast(
 ) {
     const HemeApi *api = NULL;
     void **ctxs = NULL;
-    int status = gather_contexts(handles, count, &api, &ctxs);
-    if (status != HE_OK) return status;
     void *comm = NULL;
-    status = resolve_comm_arg(comm_handle, api, &comm);
-    if (status == HE_OK) {
-        status = api->collective_broadcast(comm, ctxs, count, slot, root);
-    }
+    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    if (status != HE_OK) return status;
+    status = api->collective_broadcast(comm, ctxs, count, slot, root);
     free(ctxs);
     return status;
 }
@@ -425,13 +437,10 @@ int heme_collective_allgather(
 ) {
     const HemeApi *api = NULL;
     void **ctxs = NULL;
-    int status = gather_contexts(handles, count, &api, &ctxs);
-    if (status != HE_OK) return status;
     void *comm = NULL;
-    status = resolve_comm_arg(comm_handle, api, &comm);
-    if (status == HE_OK) {
-        status = api->collective_allgather(comm, ctxs, count, send_slot, recv_slot);
-    }
+    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    if (status != HE_OK) return status;
+    status = api->collective_allgather(comm, ctxs, count, send_slot, recv_slot);
     free(ctxs);
     return status;
 }
@@ -446,13 +455,10 @@ int heme_collective_reduce_scatter(
 ) {
     const HemeApi *api = NULL;
     void **ctxs = NULL;
-    int status = gather_contexts(handles, count, &api, &ctxs);
-    if (status != HE_OK) return status;
     void *comm = NULL;
-    status = resolve_comm_arg(comm_handle, api, &comm);
-    if (status == HE_OK) {
-        status = api->collective_reduce_scatter(comm, ctxs, count, send_slot, recv_slot, reduce_op);
-    }
+    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    if (status != HE_OK) return status;
+    status = api->collective_reduce_scatter(comm, ctxs, count, send_slot, recv_slot, reduce_op);
     free(ctxs);
     return status;
 }
@@ -466,13 +472,10 @@ int heme_collective_alltoall(
 ) {
     const HemeApi *api = NULL;
     void **ctxs = NULL;
-    int status = gather_contexts(handles, count, &api, &ctxs);
-    if (status != HE_OK) return status;
     void *comm = NULL;
-    status = resolve_comm_arg(comm_handle, api, &comm);
-    if (status == HE_OK) {
-        status = api->collective_alltoall(comm, ctxs, count, send_slot, recv_slot);
-    }
+    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    if (status != HE_OK) return status;
+    status = api->collective_alltoall(comm, ctxs, count, send_slot, recv_slot);
     free(ctxs);
     return status;
 }
