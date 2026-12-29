@@ -1,0 +1,496 @@
+/// Packed variable-length ragged / nested tensors (`RaggedTensor`, `NestedTensor`, `RaggedNode`),
+/// padding-free `ragged_linear`, and padding-free variable-length scaled dot-product attention
+/// (`varlen_attention` eager + `Graph.varlen_attention` differentiable).
+namespace heme
+
+// --- RaggedTensor: packed contiguous values + cumulative offsets (`cu_seqlens`) ---
+
+/// Variable-length sequence batch stored contiguously as packed `values` of shape
+/// `[total_tokens, ...inner]` alongside cumulative sequence offsets `offsets` (`cu_seqlens`)
+/// of length `batch_size + 1` with `offsets[0] == 0` and `offsets[batch_size] == total_tokens`.
+pub struct RaggedTensor {
+    priv values: Tensor
+    priv offsets: Vec<u64>
+}
+
+priv fn validate_offsets(offsets: [u64], total_len: u64) fails { Error } {
+    if offsets.len() < 2 { fail .InvalidHyperparameter }
+    if offsets[0] != 0 { fail .InvalidHyperparameter }
+    for i in 1..offsets.len() {
+        if offsets[i] < offsets[i - 1] { fail .InvalidHyperparameter }
+    }
+    if offsets[offsets.len() - 1] != total_len { fail .IncompatibleShapes }
+}
+
+/// Constructs a `RaggedTensor` from packed contiguous `values` (`[total_len, ...inner]`) and
+/// cumulative sequence offsets `offsets` (`[0, l0, l0 + l1, ..., total_len]`).
+pub fn RaggedTensor.new(move values: Tensor, offsets: [u64]) -> RaggedTensor fails { Error } {
+    if values.rank() == 0 { fail .RankMismatch { expected: 1, actual: 0 } }
+    validate_offsets(offsets, values.shape()[0])?
+    RaggedTensor { values, offsets: offsets.to_vec() }
+}
+
+/// Packs a non-empty list of variable-length tensors (`[L_i, ...inner]`) with identical rank
+/// and trailing feature dimensions into a single contiguous `RaggedTensor`.
+pub fn RaggedTensor.from_tensors(tensors: [Tensor]) -> RaggedTensor fails { Error } {
+    if tensors.is_empty() { fail .EmptyAxis(0) }
+    let first_shape = tensors[0].shape()
+    if first_shape.is_empty() { fail .RankMismatch { expected: 1, actual: 0 } }
+    let rank = first_shape.len()
+    let inner_shape = first_shape[1..rank]
+    let inner_elems = elements(inner_shape)?
+
+    let offsets: Vec<u64> = Vec.with_capacity(tensors.len() + 1)
+    offsets.push(0)
+    let total_len: u64 = 0
+    for i in 0..tensors.len() {
+        let s = tensors[i].shape()
+        if s.len() != rank { fail .RankMismatch { expected: rank, actual: s.len() } }
+        if !s[1..rank].eq(inner_shape) { fail .IncompatibleShapes }
+        if total_len > std.u64.MAX - s[0] { fail .ShapeOverflow }
+        total_len += s[0]
+        offsets.push(total_len)
+    }
+
+    let packed_shape: Vec<u64> = Vec.with_capacity(rank)
+    packed_shape.push(total_len)
+    for d in inner_shape { packed_shape.push(d) }
+    let total_elems = elements(packed_shape.view_of())?
+    let buf: Vec<f32> = Vec.with_capacity(total_elems)
+    for t in tensors {
+        for v in t.data() { buf.push(v) }
+    }
+    let _ = inner_elems
+    RaggedTensor { values: Tensor { dims: packed_shape, values: buf }, offsets }
+}
+
+/// Splits a `RaggedTensor` back into its constituent variable-length `Tensor`s.
+/// Fails `.EmptyAxis(0)` if any constituent sequence has length 0.
+pub fn RaggedTensor.unbind(r: RaggedTensor) -> Vec<Tensor> fails { Error } {
+    let b = r.batch_size()
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let src = r.values.data()
+    let out: Vec<Tensor> = Vec.with_capacity(b)
+    for i in 0..b {
+        let s = r.offsets[i]
+        let e = r.offsets[i + 1]
+        let len = e - s
+        let item_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+        item_shape.push(len)
+        for d in inner_shape { item_shape.push(d) }
+        let _ = elements(item_shape.view_of())?
+        let slice_vals = src[s * inner_elems..e * inner_elems].to_vec()
+        out.push(Tensor { dims: item_shape, values: slice_vals })
+    }
+    out
+}
+
+pub fn RaggedTensor.values(r: RaggedTensor) -> view Tensor from { r } { r.values }
+pub fn RaggedTensor.offsets(r: RaggedTensor) -> [u64] { r.offsets.view_of() }
+pub fn RaggedTensor.cu_seqlens(r: RaggedTensor) -> [u64] { r.offsets.view_of() }
+pub fn RaggedTensor.batch_size(r: RaggedTensor) -> u64 { r.offsets.len() - 1 }
+pub fn RaggedTensor.total_len(r: RaggedTensor) -> u64 { r.offsets[r.offsets.len() - 1] }
+pub fn RaggedTensor.inner_shape(r: RaggedTensor) -> [u64] {
+    r.values.shape()[1..r.values.rank()]
+}
+
+pub fn RaggedTensor.lengths(r: RaggedTensor) -> Vec<u64> {
+    let b = r.batch_size()
+    Vec.from_fn(b) { i => r.offsets[i + 1] - r.offsets[i] }
+}
+
+pub fn RaggedTensor.max_seqlen(r: RaggedTensor) -> u64 {
+    let best: u64 = 0
+    for i in 0..r.batch_size() {
+        let len = r.offsets[i + 1] - r.offsets[i]
+        if len > best { best = len }
+    }
+    best
+}
+
+/// Extracts item `batch_idx` from the packed buffer.
+pub fn RaggedTensor.slice_item(r: RaggedTensor, batch_idx: u64) -> Tensor fails { Error } {
+    let b = r.batch_size()
+    if batch_idx >= b { fail .OutOfBounds { axis: 0, index: batch_idx } }
+    let s = r.offsets[batch_idx]
+    let e = r.offsets[batch_idx + 1]
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let item_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    item_shape.push(e - s)
+    for d in inner_shape { item_shape.push(d) }
+    let _ = elements(item_shape.view_of())?
+    let vals = r.values.data()[s * inner_elems..e * inner_elems].to_vec()
+    Tensor { dims: item_shape, values: vals }
+}
+
+/// Converts a `RaggedTensor` into a dense padded tensor `[B, max_len, ...inner]` filled with
+/// `pad_value` alongside a `[B, max_len]` `0.0`/`1.0` validity mask.
+pub fn RaggedTensor.to_padded(r: RaggedTensor, pad_value: f32) -> (Tensor, Tensor) fails { Error } {
+    let b = r.batch_size()
+    let max_l = r.max_seqlen()
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 2)
+    out_shape.push(b)
+    out_shape.push(max_l)
+    for d in inner_shape { out_shape.push(d) }
+    let padded = Tensor.full(out_shape.view_of(), pad_value)?
+    let mask = Tensor.zeros([b, max_l])?
+    let src = r.values.data()
+    for i in 0..b {
+        let s = r.offsets[i]
+        let len = r.offsets[i + 1] - s
+        for t in 0..len {
+            mask.values[i * max_l + t] = 1.0
+            let src_off = (s + t) * inner_elems
+            let dst_off = (i * max_l + t) * inner_elems
+            let _ = std.slice.copy_from(
+                mut padded.values.slice_mut(dst_off, dst_off + inner_elems),
+                src[src_off..src_off + inner_elems],
+            )
+        }
+    }
+    (move padded, move mask)
+}
+
+// --- Elementwise and reduction ops on `RaggedTensor` ---
+
+pub fn RaggedTensor.unary(r: RaggedTensor, op: Unary) -> RaggedTensor {
+    let out_vals = Vec.filled(r.values.numel(), 0.0f32)
+    unary_into(r.values.data(), op, mut out_vals.view_of_mut())
+    RaggedTensor {
+        values: Tensor { dims: r.values.dims.clone(), values: out_vals },
+        offsets: r.offsets.clone(),
+    }
+}
+
+pub fn RaggedTensor.relu(r: RaggedTensor) -> RaggedTensor { r.unary(.Relu) }
+pub fn RaggedTensor.gelu(r: RaggedTensor) -> RaggedTensor { r.unary(.Gelu) }
+pub fn RaggedTensor.silu(r: RaggedTensor) -> RaggedTensor { r.unary(.Silu) }
+pub fn RaggedTensor.tanh(r: RaggedTensor) -> RaggedTensor { r.unary(.Tanh) }
+pub fn RaggedTensor.sigmoid(r: RaggedTensor) -> RaggedTensor { r.unary(.Sigmoid) }
+pub fn RaggedTensor.neg(r: RaggedTensor) -> RaggedTensor { r.unary(.Neg) }
+
+pub fn RaggedTensor.scale(r: RaggedTensor, factor: f32) -> RaggedTensor fails { Error } {
+    let v = r.values.mul(Tensor.scalar(factor))?
+    RaggedTensor { values: move v, offsets: r.offsets.clone() }
+}
+
+priv fn ragged_binary(a: RaggedTensor, b: RaggedTensor, op: Binary) -> RaggedTensor fails { Error } {
+    if !a.offsets.view_of().eq(b.offsets.view_of()) { fail .IncompatibleShapes }
+    let v = a.values.binary(b.values, op)?
+    RaggedTensor { values: move v, offsets: a.offsets.clone() }
+}
+
+pub fn RaggedTensor.add(a: RaggedTensor, b: RaggedTensor) -> RaggedTensor fails { Error } {
+    ragged_binary(a, b, .Add)?
+}
+
+pub fn RaggedTensor.sub(a: RaggedTensor, b: RaggedTensor) -> RaggedTensor fails { Error } {
+    ragged_binary(a, b, .Sub)?
+}
+
+pub fn RaggedTensor.mul(a: RaggedTensor, b: RaggedTensor) -> RaggedTensor fails { Error } {
+    ragged_binary(a, b, .Mul)?
+}
+
+pub fn RaggedTensor.div(a: RaggedTensor, b: RaggedTensor) -> RaggedTensor fails { Error } {
+    ragged_binary(a, b, .Div)?
+}
+
+/// Broadcasts a feature-shaped `bias` across every packed element of `r`.
+pub fn RaggedTensor.add_bias(r: RaggedTensor, bias: Tensor) -> RaggedTensor fails { Error } {
+    let v = r.values.add(bias)?
+    if v.shape()[0] != r.total_len() { fail .IncompatibleShapes }
+    RaggedTensor { values: move v, offsets: r.offsets.clone() }
+}
+
+/// Reduces each variable-length sequence by sum (or mean) into `[B, ...inner]`.
+priv fn ragged_reduce_per_item(r: RaggedTensor, mean: bool) -> Tensor fails { Error } {
+    let b = r.batch_size()
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    out_shape.push(b)
+    for d in inner_shape { out_shape.push(d) }
+    let out = Vec.filled(b * inner_elems, 0.0f32)
+    let src = r.values.data()
+    for i in 0..b {
+        let s = r.offsets[i]
+        let e = r.offsets[i + 1]
+        let len = e - s
+        if len == 0 { continue }
+        let inv = if mean { 1.0 / len.to_f64() } else { 1.0 }
+        let ob = i * inner_elems
+        for k in 0..inner_elems {
+            let acc: f64 = 0.0
+            for t in s..e { acc += src[t * inner_elems + k].to_f64() }
+            out[ob + k] = (acc * inv).to_f32()
+        }
+    }
+    Tensor { dims: out_shape, values: out }
+}
+
+pub fn RaggedTensor.sum_per_item(r: RaggedTensor) -> Tensor fails { Error } {
+    ragged_reduce_per_item(r, false)?
+}
+
+pub fn RaggedTensor.mean_per_item(r: RaggedTensor) -> Tensor fails { Error } {
+    ragged_reduce_per_item(r, true)?
+}
+
+// --- NestedTensor wrapper (PyTorch NestedTensor naming parity) ---
+
+/// Nested jagged tensor storing variable-length sequences contiguously (`RaggedTensor` companion).
+pub struct NestedTensor {
+    priv inner: RaggedTensor
+}
+
+pub fn NestedTensor.from_tensors(tensors: [Tensor]) -> NestedTensor fails { Error } {
+    NestedTensor { inner: RaggedTensor.from_tensors(tensors)? }
+}
+
+pub fn NestedTensor.from_ragged(move r: RaggedTensor) -> NestedTensor {
+    NestedTensor { inner: move r }
+}
+
+pub fn NestedTensor.into_ragged(move nt: NestedTensor) -> RaggedTensor { nt.inner }
+pub fn NestedTensor.ragged(nt: NestedTensor) -> view RaggedTensor from { nt } { nt.inner }
+pub fn NestedTensor.values(nt: NestedTensor) -> view Tensor from { nt } { nt.inner.values }
+pub fn NestedTensor.offsets(nt: NestedTensor) -> [u64] { nt.inner.offsets.view_of() }
+pub fn NestedTensor.cu_seqlens(nt: NestedTensor) -> [u64] { nt.inner.offsets.view_of() }
+pub fn NestedTensor.lengths(nt: NestedTensor) -> Vec<u64> { nt.inner.lengths() }
+pub fn NestedTensor.batch_size(nt: NestedTensor) -> u64 { nt.inner.batch_size() }
+pub fn NestedTensor.unbind(nt: NestedTensor) -> Vec<Tensor> fails { Error } { nt.inner.unbind()? }
+
+// --- Padding-free `ragged_linear` and `varlen_attention` (eager) ---
+
+/// Padding-free linear projection `y = x @ weight (+ bias)` executed as a single packed GEMM
+/// over `[total_tokens, ..., in_features]` without allocating or computing on padding tokens.
+pub fn ragged_linear(
+    x: RaggedTensor,
+    weight: Tensor,
+    bias: Option<Tensor>,
+) -> RaggedTensor fails { Error } {
+    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
+    let out_v = x.values.matmul(weight)?
+    let final_v = if bias is .Some(b) {
+        if b.rank() != 1 || b.shape()[0] != weight.shape()[1] { fail .IncompatibleShapes }
+        out_v.add(b)?
+    } else {
+        move out_v
+    }
+    RaggedTensor { values: move final_v, offsets: x.offsets.clone() }
+}
+
+priv fn varlen_sdpa_slice(
+    q_data: [f32],
+    k_data: [f32],
+    v_data: [f32],
+    q_start: u64,
+    q_len: u64,
+    kv_start: u64,
+    kv_len: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    head_dim: u64,
+    v_dim: u64,
+    causal: bool,
+    mut out: [f32],
+) {
+    let scale = 1.0 / head_dim.to_f64().sqrt()
+    let repeats = num_heads / num_kv_heads
+    let q_tok_stride = num_heads * head_dim
+    let k_tok_stride = num_kv_heads * head_dim
+    let v_tok_stride = num_kv_heads * v_dim
+    let o_tok_stride = num_heads * v_dim
+    let scores = Vec.filled(kv_len, 0.0f64)
+
+    for h in 0..num_heads {
+        let kvh = h / repeats
+        for qi in 0..q_len {
+            let q_off = (q_start + qi) * q_tok_stride + h * head_dim
+            let max_s = std.f64.NEG_INFINITY
+            let limit = if causal { std.num.min(qi + 1, kv_len) } else { kv_len }
+            for ki in 0..limit {
+                let k_off = (kv_start + ki) * k_tok_stride + kvh * head_dim
+                let dot: f64 = 0.0
+                for d in 0..head_dim {
+                    dot += q_data[q_off + d].to_f64() * k_data[k_off + d].to_f64()
+                }
+                let sc = dot * scale
+                scores[ki] = sc
+                if sc > max_s { max_s = sc }
+            }
+            let sum_exp: f64 = 0.0
+            for ki in 0..limit {
+                let e = (scores[ki] - max_s).exp()
+                scores[ki] = e
+                sum_exp += e
+            }
+            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
+            let o_off = (q_start + qi) * o_tok_stride + h * v_dim
+            for d in 0..v_dim {
+                let acc: f64 = 0.0
+                for ki in 0..limit {
+                    let v_off = (kv_start + ki) * v_tok_stride + kvh * v_dim
+                    acc += (scores[ki] * inv_sum) * v_data[v_off + d].to_f64()
+                }
+                out[o_off + d] = acc.to_f32()
+            }
+        }
+    }
+}
+
+/// Padding-free variable-length scaled dot-product attention across a packed batch of sequences.
+/// Supports `[total_tokens, D]` (single head) and `[total_tokens, H, Dh]` (multi-head & GQA)
+/// layouts, executing attention strictly within each sequence's `[offsets[b]..offsets[b+1]]`
+/// bounds with zero padding compute and zero cross-sequence leakage.
+pub fn varlen_attention(
+    q: RaggedTensor,
+    k: RaggedTensor,
+    v: RaggedTensor,
+    causal: bool,
+) -> RaggedTensor fails { Error } {
+    let batch = q.batch_size()
+    if k.batch_size() != batch || v.batch_size() != batch { fail .IncompatibleShapes }
+    if !k.offsets.view_of().eq(v.offsets.view_of()) { fail .IncompatibleShapes }
+    let qs = q.values.shape()
+    let ks = k.values.shape()
+    let vs = v.values.shape()
+    if qs.len() != ks.len() || qs.len() != vs.len() { fail .IncompatibleShapes }
+    if qs.len() != 2 && qs.len() != 3 { fail .RankMismatch { expected: 3, actual: qs.len() } }
+
+    let (num_heads, num_kv_heads, head_dim, v_dim): (u64, u64, u64, u64) = if qs.len() == 2 {
+        if ks[1] != qs[1] { fail .IncompatibleShapes }
+        (1, 1, qs[1], vs[1])
+    } else {
+        if ks[1] != vs[1] || ks[2] != qs[2] || qs[1] % ks[1] != 0 { fail .IncompatibleShapes }
+        (qs[1], ks[1], qs[2], vs[2])
+    }
+
+    if causal {
+        for b in 0..batch {
+            let ql = q.offsets[b + 1] - q.offsets[b]
+            let kl = k.offsets[b + 1] - k.offsets[b]
+            if ql != kl { fail .IncompatibleShapes }
+        }
+    }
+
+    let out_shape: Vec<u64> = if qs.len() == 2 {
+        [q.total_len(), v_dim]
+    } else {
+        [q.total_len(), num_heads, v_dim]
+    }
+    let out_buf = Vec.filled(elements(out_shape.view_of())?, 0.0f32)
+    let qd = q.values.data()
+    let kd = k.values.data()
+    let vd = v.values.data()
+    for b in 0..batch {
+        let qs_i = q.offsets[b]
+        let ql = q.offsets[b + 1] - qs_i
+        let ks_i = k.offsets[b]
+        let kl = k.offsets[b + 1] - ks_i
+        if ql == 0 || kl == 0 { continue }
+        varlen_sdpa_slice(
+            qd, kd, vd, qs_i, ql, ks_i, kl,
+            num_heads, num_kv_heads, head_dim, v_dim, causal,
+            mut out_buf.view_of_mut(),
+        )
+    }
+    RaggedTensor {
+        values: Tensor { dims: out_shape, values: out_buf },
+        offsets: q.offsets.clone(),
+    }
+}
+
+// --- Differentiable Graph-level Ragged ops (`RaggedNode`, `Graph.ragged_linear`, `Graph.varlen_attention`) ---
+
+/// Graph handle representing a packed variable-length batch (`values` `Node` + static `offsets`).
+pub struct RaggedNode {
+    pub values: Node
+    pub offsets: Vec<u64>
+}
+
+pub fn Graph.ragged_input(mut g: Graph, move r: RaggedTensor) -> RaggedNode {
+    let offsets = r.offsets.clone()
+    let values = g.input(move r.values)
+    RaggedNode { values, offsets }
+}
+
+pub fn Graph.read_ragged(g: Graph, rn: RaggedNode) -> RaggedTensor fails { Error } {
+    let t = g.read(rn.values)?.to_owned()
+    RaggedTensor.new(move t, rn.offsets.view_of())?
+}
+
+/// Differentiable padding-free linear layer on packed `RaggedNode` (single GEMM + optional bias).
+pub fn Graph.ragged_linear(
+    mut g: Graph,
+    x: RaggedNode,
+    weight: Node,
+    bias: Option<Node>,
+) -> RaggedNode fails { Error } {
+    let y = g.matmul(x.values, weight)?
+    let out = if bias is .Some(b) { g.add(y, b)? } else { y }
+    RaggedNode { values: out, offsets: x.offsets.clone() }
+}
+
+/// Differentiable padding-free variable-length scaled dot-product attention in `Graph` IR.
+/// Supports `[total_tokens, D]` and `[total_tokens, H, Dh]` (including GQA) with full VJP & JVP
+/// and strict per-sequence isolation.
+pub fn Graph.varlen_attention(
+    mut g: Graph,
+    q: RaggedNode,
+    k: RaggedNode,
+    v: RaggedNode,
+    causal: bool,
+) -> RaggedNode fails { Error } {
+    let batch = q.offsets.len() - 1
+    if k.offsets.len() != q.offsets.len() || v.offsets.len() != q.offsets.len() {
+        fail .IncompatibleShapes
+    }
+    if !k.offsets.view_of().eq(v.offsets.view_of()) { fail .IncompatibleShapes }
+    let qs = g.shape(q.values)?.to_vec()
+    let ks = g.shape(k.values)?.to_vec()
+    let vs = g.shape(v.values)?.to_vec()
+    if qs.len() != ks.len() || qs.len() != vs.len() { fail .IncompatibleShapes }
+    if qs.len() != 2 && qs.len() != 3 { fail .RankMismatch { expected: 3, actual: qs.len() } }
+
+    let is_multihead = qs.len() == 3
+    let repeats: u64 = if is_multihead {
+        if ks[1] != vs[1] || ks[2] != qs[2] || qs[1] % ks[1] != 0 { fail .IncompatibleShapes }
+        qs[1] / ks[1]
+    } else {
+        if ks[1] != qs[1] { fail .IncompatibleShapes }
+        1
+    }
+
+    let mask_spec: AttentionMaskSpec = if causal { .Causal } else { .Full }
+    let seq_outs: Vec<Node> = Vec.with_capacity(batch)
+    for b in 0..batch {
+        let q0 = q.offsets[b]
+        let ql = q.offsets[b + 1] - q0
+        let k0 = k.offsets[b]
+        let kl = k.offsets[b + 1] - k0
+        if ql == 0 || kl == 0 { fail .EmptyAxis(0) }
+        if causal && ql != kl { fail .IncompatibleShapes }
+        let qb = g.narrow(q.values, 0, q0, ql)?
+        let kb = g.narrow(k.values, 0, k0, kl)?
+        let vb = g.narrow(v.values, 0, k0, kl)?
+        if is_multihead {
+            let qt = g.permute(qb, [1, 0, 2])?
+            let kt0 = g.permute(kb, [1, 0, 2])?
+            let vt0 = g.permute(vb, [1, 0, 2])?
+            let kt = if repeats == 1 { kt0 } else { g.repeat_interleave(kt0, repeats, 0)? }
+            let vt = if repeats == 1 { vt0 } else { g.repeat_interleave(vt0, repeats, 0)? }
+            let attn = g.scaled_dot_product_attention(qt, kt, vt, mask_spec)?
+            seq_outs.push(g.permute(attn, [1, 0, 2])?)
+        } else {
+            seq_outs.push(g.scaled_dot_product_attention(qb, kb, vb, mask_spec)?)
+        }
+    }
+    let packed = g.concat(seq_outs, 0)?
+    RaggedNode { values: packed, offsets: q.offsets.clone() }
+}

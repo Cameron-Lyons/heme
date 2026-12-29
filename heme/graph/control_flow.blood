@@ -1,38 +1,680 @@
-/// Traceable static-graph control-flow combinators (`cond`, `cond_many`, `while_loop`, `scan`).
+/// True runtime control-flow subgraph IR (`Op.Cond`, `Op.WhileLoop`, `Op.Scan`) with lazy branch
+/// evaluation, dynamic early-exit looping, compact O(1)-IR scanning, and exact VJP + JVP.
 namespace heme
 
-// --- Traceable static-graph control-flow combinators ---
+// --- Subgraph IR payloads stored in side tables on `Graph` ---
 
-/// Traces both branches and combines their outputs with `Graph.select`, preserving full
-/// reverse-mode and forward-mode differentiation as well as static-graph / CUDA compatibility.
-pub fn Graph.cond(
-    mut g: Graph,
-    predicate: Node,
-    true_branch: (mut Graph) -> Node fails E,
-    false_branch: (mut Graph) -> Node fails E,
-) -> Node fails { Error, E } {
-    let _ = g.step(predicate)?
-    let t_val = true_branch(mut g)?
-    let f_val = false_branch(mut g)?
-    let t_shape = g.shape(t_val)?.to_vec()
-    let f_shape = g.shape(f_val)?
-    if !t_shape.view_of().eq(f_shape) { fail .IncompatibleShapes }
-    let (merged, _, _) = broadcast_layout(g.shape(predicate)?, t_shape)?
-    if !merged.view_of().eq(t_shape) { fail .IncompatibleShapes }
-    g.select(predicate, t_val, f_val)?
+priv struct CondOp {
+    priv pred: Node
+    priv captures: Vec<Node>
+    priv true_sub: Graph
+    priv true_inputs: Vec<Option<Node>>
+    priv true_outputs: Vec<Node>
+    priv false_sub: Graph
+    priv false_inputs: Vec<Option<Node>>
+    priv false_outputs: Vec<Node>
+    priv output_nodes: Vec<Node>
+    priv true_eval_count: u64 = 0
+    priv false_eval_count: u64 = 0
 }
 
-/// Multi-output conditional tracing both branches and combining each output pair with `Graph.select`.
-pub fn Graph.cond_many(
+priv struct WhileLoopOp {
+    priv init: Vec<Node>
+    priv captures: Vec<Node>
+    priv max_iters: u64
+    priv cond_sub: Graph
+    priv cond_state_inputs: Vec<Node>
+    priv cond_capture_inputs: Vec<Option<Node>>
+    priv cond_output: Node
+    priv body_sub: Graph
+    priv body_state_inputs: Vec<Node>
+    priv body_capture_inputs: Vec<Option<Node>>
+    priv body_outputs: Vec<Node>
+    priv output_nodes: Vec<Node>
+    priv last_iters: u64 = 0
+    priv last_states: Vec<Vec<Tensor>> = []
+}
+
+priv struct WhileLoopBwdOp {
+    priv fwd_id: u64
+    priv d_outputs: Vec<Option<Node>>
+    priv bwd_sub: Graph
+    priv bwd_state_inputs: Vec<Node>
+    priv bwd_capture_inputs: Vec<Option<Node>>
+    priv bwd_dnext_inputs: Vec<Node>
+    priv bwd_dstate_outputs: Vec<Option<Node>>
+    priv bwd_dcapture_outputs: Vec<Option<Node>>
+    priv init_out_pos: Vec<Option<u64>>
+    priv capture_out_pos: Vec<Option<u64>>
+    priv output_nodes: Vec<Node>
+}
+
+priv struct WhileLoopJvpOp {
+    priv fwd_id: u64
+    priv d_init: Vec<Option<Node>>
+    priv d_captures: Vec<Option<Node>>
+    priv jvp_sub: Graph
+    priv jvp_state_inputs: Vec<Node>
+    priv jvp_capture_inputs: Vec<Option<Node>>
+    priv jvp_dstate_inputs: Vec<Node>
+    priv jvp_dcapture_inputs: Vec<Option<Node>>
+    priv jvp_dnext_outputs: Vec<Option<Node>>
+    priv output_nodes: Vec<Node>
+}
+
+priv struct ScanOp {
+    priv init_carry: Node
+    priv xs: Node
+    priv axis: u64
+    priv stack_axis: u64
+    priv steps_len: u64
+    priv captures: Vec<Node>
+    priv body_sub: Graph
+    priv body_carry_input: Node
+    priv body_x_input: Node
+    priv body_capture_inputs: Vec<Option<Node>>
+    priv body_carry_output: Node
+    priv body_y_output: Node
+    priv output_nodes: Vec<Node>
+    priv last_carries: Vec<Tensor> = []
+}
+
+priv struct ScanBwdOp {
+    priv fwd_id: u64
+    priv d_final_carry: Option<Node>
+    priv d_ys: Option<Node>
+    priv bwd_sub: Graph
+    priv bwd_carry_input: Node
+    priv bwd_x_input: Node
+    priv bwd_capture_inputs: Vec<Option<Node>>
+    priv bwd_dcarry_next_input: Node
+    priv bwd_dy_input: Node
+    priv bwd_dcarry_output: Option<Node>
+    priv bwd_dx_output: Option<Node>
+    priv bwd_dcapture_outputs: Vec<Option<Node>>
+    priv init_out_pos: Option<u64>
+    priv xs_out_pos: Option<u64>
+    priv capture_out_pos: Vec<Option<u64>>
+    priv output_nodes: Vec<Node>
+}
+
+priv struct ScanJvpOp {
+    priv fwd_id: u64
+    priv d_init_carry: Option<Node>
+    priv d_xs: Option<Node>
+    priv d_captures: Vec<Option<Node>>
+    priv jvp_sub: Graph
+    priv jvp_carry_input: Node
+    priv jvp_x_input: Node
+    priv jvp_capture_inputs: Vec<Option<Node>>
+    priv jvp_dcarry_input: Node
+    priv jvp_dx_input: Node
+    priv jvp_dcapture_inputs: Vec<Option<Node>>
+    priv jvp_dcarry_output: Option<Node>
+    priv jvp_dy_output: Option<Node>
+    priv output_nodes: Vec<Node>
+}
+
+// --- Subgraph snapshot, extraction, and remapping helpers ---
+
+priv struct GraphMark {
+    priv steps: u64
+    priv quant: u64
+    priv sparse: u64
+    priv s24: u64
+    priv conds: u64
+    priv whiles: u64
+    priv while_bwds: u64
+    priv while_jvps: u64
+    priv scans: u64
+    priv scan_bwds: u64
+    priv scan_jvps: u64
+    priv rng_counters: u64
+    priv buffer_updates: u64
+    priv segments: u64
+}
+
+priv fn mark_graph(g: Graph) -> GraphMark {
+    GraphMark {
+        steps: g.steps.len(),
+        quant: g.quant_weights.len(),
+        sparse: g.sparse_weights.len(),
+        s24: g.s24_weights.len(),
+        conds: g.cond_ops.len(),
+        whiles: g.while_ops.len(),
+        while_bwds: g.while_bwd_ops.len(),
+        while_jvps: g.while_jvp_ops.len(),
+        scans: g.scan_ops.len(),
+        scan_bwds: g.scan_bwd_ops.len(),
+        scan_jvps: g.scan_jvp_ops.len(),
+        rng_counters: g.rng_counters.len(),
+        buffer_updates: g.buffer_updates.len(),
+        segments: g.segments.len(),
+    }
+}
+
+priv fn rollback_graph(mut g: Graph, m: GraphMark) {
+    g.steps.truncate(m.steps)
+    g.values.truncate(m.steps)
+    if g.typed_values.len() > m.steps { g.typed_values.truncate(m.steps) }
+    if g.aux_outputs.len() > m.steps { g.aux_outputs.truncate(m.steps) }
+    if g.aux_typed_outputs.len() > m.steps { g.aux_typed_outputs.truncate(m.steps) }
+    if g.aux_nodes.len() > m.steps { g.aux_nodes.truncate(m.steps) }
+    if g.frozen.len() > m.steps { g.frozen.truncate(m.steps) }
+    if g.node_names.len() > m.steps { g.node_names.truncate(m.steps) }
+    g.quant_weights.truncate(m.quant)
+    g.sparse_weights.truncate(m.sparse)
+    g.s24_weights.truncate(m.s24)
+    g.cond_ops.truncate(m.conds)
+    g.while_ops.truncate(m.whiles)
+    g.while_bwd_ops.truncate(m.while_bwds)
+    g.while_jvp_ops.truncate(m.while_jvps)
+    g.scan_ops.truncate(m.scans)
+    g.scan_bwd_ops.truncate(m.scan_bwds)
+    g.scan_jvp_ops.truncate(m.scan_jvps)
+    g.rng_counters.truncate(m.rng_counters)
+    g.buffer_updates.truncate(m.buffer_updates)
+    g.segments.truncate(m.segments)
+    invalidate_plan(mut g.forward_plan)
+    invalidate_plan(mut g.train_plan)
+    g.ready = 0
+}
+
+priv fn cf_collect_outer_refs(
+    g: Graph,
+    start: u64,
+    end: u64,
+    raw_outputs: [Node],
+) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let refs: Vec<u64> = []
+    for i in start..end {
+        let op = g.steps[i].op
+        let (slots, arity) = op_input_slots(op)
+        for k in 0..arity {
+            let s = slots[k]
+            if s < start && seen.insert(s) { refs.push(s) }
+        }
+        if step_is_control_flow(op) {
+            for s in collect_control_flow_inputs(g, op) {
+                if s < start && seen.insert(s) { refs.push(s) }
+            }
+        }
+    }
+    for out in raw_outputs {
+        if out.slot < start && seen.insert(out.slot) { refs.push(out.slot) }
+    }
+    refs.sort()
+    refs
+}
+
+priv fn cf_lookup_map(node: Node, outer_map: Map<u64, Node>, start: u64, inner_map: [Option<Node>]) -> Node {
+    if node.slot >= start {
+        if inner_map[node.slot - start] is .Some(n) { return n }
+    }
+    if outer_map.get_cloned(node.slot) is .Some(n) { return n }
+    node
+}
+
+priv fn cf_remap_all_op(
+    op: Op,
+    outer_map: Map<u64, Node>,
+    start: u64,
+    inner_map: [Option<Node>],
+) -> Op {
+    match op {
+        .Leaf(kind) => .Leaf(kind)
+        .Unary(x, kind) => .Unary(cf_lookup_map(x, outer_map, start, inner_map), kind)
+        .Binary(a, b, kind) => .Binary(
+            cf_lookup_map(a, outer_map, start, inner_map),
+            cf_lookup_map(b, outer_map, start, inner_map),
+            kind,
+        )
+        .Matmul(a, b) => .Matmul(
+            cf_lookup_map(a, outer_map, start, inner_map),
+            cf_lookup_map(b, outer_map, start, inner_map),
+        )
+        .Reshape(x) => .Reshape(cf_lookup_map(x, outer_map, start, inner_map))
+        .Broadcast(x) => .Broadcast(cf_lookup_map(x, outer_map, start, inner_map))
+        .Permute(x) => .Permute(cf_lookup_map(x, outer_map, start, inner_map))
+        .Reduce(x, kind, axis) => .Reduce(cf_lookup_map(x, outer_map, start, inner_map), kind, axis)
+        .LogSoftmax(x, axis) => .LogSoftmax(cf_lookup_map(x, outer_map, start, inner_map), axis)
+        .Unfold(x, w) => .Unfold(cf_lookup_map(x, outer_map, start, inner_map), w)
+        .Fold(x, w) => .Fold(cf_lookup_map(x, outer_map, start, inner_map), w)
+        .Select(c, a, b) => .Select(
+            cf_lookup_map(c, outer_map, start, inner_map),
+            cf_lookup_map(a, outer_map, start, inner_map),
+            cf_lookup_map(b, outer_map, start, inner_map),
+        )
+        .Gather(src, idx, axis) => .Gather(
+            cf_lookup_map(src, outer_map, start, inner_map),
+            cf_lookup_map(idx, outer_map, start, inner_map),
+            axis,
+        )
+        .ScatterAdd(dst, idx, src, axis) => .ScatterAdd(
+            cf_lookup_map(dst, outer_map, start, inner_map),
+            cf_lookup_map(idx, outer_map, start, inner_map),
+            cf_lookup_map(src, outer_map, start, inner_map),
+            axis,
+        )
+        .IndexSelect(src, idx, axis) => .IndexSelect(
+            cf_lookup_map(src, outer_map, start, inner_map),
+            cf_lookup_map(idx, outer_map, start, inner_map),
+            axis,
+        )
+        .IndexAdd(dst, idx, src, axis) => .IndexAdd(
+            cf_lookup_map(dst, outer_map, start, inner_map),
+            cf_lookup_map(idx, outer_map, start, inner_map),
+            cf_lookup_map(src, outer_map, start, inner_map),
+            axis,
+        )
+        .Slice { x, axis, start: sl_start, len, stride } => .Slice {
+            x: cf_lookup_map(x, outer_map, start, inner_map),
+            axis,
+            start: sl_start,
+            len,
+            stride,
+        }
+        .Concat(a, b, axis) => .Concat(
+            cf_lookup_map(a, outer_map, start, inner_map),
+            cf_lookup_map(b, outer_map, start, inner_map),
+            axis,
+        )
+        .Pad(x, axis, before, after, mode) => .Pad(
+            cf_lookup_map(x, outer_map, start, inner_map),
+            axis,
+            before,
+            after,
+            mode,
+        )
+        .TopKIndices(x, axis, k, order) => .TopKIndices(
+            cf_lookup_map(x, outer_map, start, inner_map),
+            axis,
+            k,
+            order,
+        )
+        .RandUniform(s, c) => .RandUniform(
+            cf_lookup_map(s, outer_map, start, inner_map),
+            cf_lookup_map(c, outer_map, start, inner_map),
+        )
+        .Cast(x, dt) => .Cast(cf_lookup_map(x, outer_map, start, inner_map), dt)
+        .QuantizedMatmul { x, weight, transpose_w } => .QuantizedMatmul {
+            x: cf_lookup_map(x, outer_map, start, inner_map),
+            weight: cf_lookup_map(weight, outer_map, start, inner_map),
+            transpose_w,
+        }
+        .SparseMatmul { sparse, dense, transpose_s } => .SparseMatmul {
+            sparse: cf_lookup_map(sparse, outer_map, start, inner_map),
+            dense: cf_lookup_map(dense, outer_map, start, inner_map),
+            transpose_s,
+        }
+        .Structured24Matmul { x, weight, transpose_w } => .Structured24Matmul {
+            x: cf_lookup_map(x, outer_map, start, inner_map),
+            weight: cf_lookup_map(weight, outer_map, start, inner_map),
+            transpose_w,
+        }
+        .Linalg { a, b, op: lop } => .Linalg {
+            a: cf_lookup_map(a, outer_map, start, inner_map),
+            b: if b is .Some(bn) { .Some(cf_lookup_map(bn, outer_map, start, inner_map)) } else { .None },
+            op: lop,
+        }
+        .Fft { x, op: fop, axis } => .Fft {
+            x: cf_lookup_map(x, outer_map, start, inner_map),
+            op: fop,
+            axis,
+        }
+        .Unfold3d(x, w) => .Unfold3d(cf_lookup_map(x, outer_map, start, inner_map), w)
+        .Fold3d(x, w) => .Fold3d(cf_lookup_map(x, outer_map, start, inner_map), w)
+        .AuxOutput(p, idx) => .AuxOutput(cf_lookup_map(p, outer_map, start, inner_map), idx)
+        _ => op
+    }
+}
+
+priv struct ExtractedSubgraph {
+    priv sub: Graph
+    priv explicit_inputs: Vec<Node>
+    priv outer_captures: Vec<Node>
+    priv capture_inputs: Vec<Node>
+    priv outputs: Vec<Node>
+}
+
+// Extracts steps `[body_start..g.steps.len())` into an isolated `Graph`, binding
+// `explicit_placeholders` (created at `explicit_start..body_start`) as leading inputs and
+// capturing any referenced outer nodes `< explicit_start`.
+priv fn extract_subgraph(
+    g: Graph,
+    explicit_start: u64,
+    explicit_placeholders: [Node],
+    force_explicit_tracked: bool,
+    body_start: u64,
+    raw_outputs: [Node],
+) -> ExtractedSubgraph fails { Error } {
+    let end = g.steps.len()
+    let sub = Graph.new()
+    let outer_map: Map<u64, Node> = []
+    let explicit_inputs: Vec<Node> = Vec.with_capacity(explicit_placeholders.len())
+
+    for ph in explicit_placeholders {
+        let st = g.steps[ph.slot]
+        let dims = st.shape.clone()
+        let tracked = force_explicit_tracked || st.tracked
+        let dummy = Tensor.zeros(dims.view_of())?
+        let inner = record_with_dtype(mut sub, .Leaf(.Input), move dims, st.dtype, tracked, .Some(move dummy))
+        if ph.slot < g.typed_values.len() && g.typed_values[ph.slot] is .Some(tt) {
+            set_typed_value(mut sub, inner.slot, tt.clone())
+        }
+        outer_map.insert(ph.slot, inner)
+        explicit_inputs.push(inner)
+    }
+
+    let ref_slots = cf_collect_outer_refs(g, body_start, end, raw_outputs)
+    let outer_captures: Vec<Node> = []
+    let capture_inputs: Vec<Node> = []
+    for s in ref_slots {
+        if s >= explicit_start { continue }
+        let st = g.steps[s]
+        match st.op {
+            .QuantizedLeaf(qid) => {
+                let inner = sub.quantized_weight(g.quant_weights[qid].clone())
+                outer_map.insert(s, inner)
+            }
+            .SparseLeaf(sid) => {
+                let inner = sub.sparse_weight(g.sparse_weights[sid].csr.clone())
+                outer_map.insert(s, inner)
+            }
+            .Structured24Leaf(sid) => {
+                let inner = sub.structured24_weight(g.s24_weights[sid].clone())
+                outer_map.insert(s, inner)
+            }
+            _ => {
+                let dims = st.shape.clone()
+                let dummy = Tensor.zeros(dims.view_of())?
+                let inner = record_with_dtype(
+                    mut sub, .Leaf(.Input), move dims, st.dtype, st.tracked, .Some(move dummy),
+                )
+                if s < g.typed_values.len() && g.typed_values[s] is .Some(tt) {
+                    set_typed_value(mut sub, inner.slot, tt.clone())
+                }
+                outer_map.insert(s, inner)
+                outer_captures.push(st.node)
+                capture_inputs.push(inner)
+            }
+        }
+    }
+
+    let span = end - body_start
+    let inner_map: Vec<Option<Node>> = Vec.filled(span, .None)
+    for i in body_start..end {
+        let st = g.steps[i]
+        let mapped_op: Op = match st.op {
+            .QuantizedLeaf(qid) => {
+                let inner = sub.quantized_weight(g.quant_weights[qid].clone())
+                inner_map[i - body_start] = .Some(inner)
+                continue
+            }
+            .SparseLeaf(sid) => {
+                let inner = sub.sparse_weight(g.sparse_weights[sid].csr.clone())
+                inner_map[i - body_start] = .Some(inner)
+                continue
+            }
+            .Structured24Leaf(sid) => {
+                let inner = sub.structured24_weight(g.s24_weights[sid].clone())
+                inner_map[i - body_start] = .Some(inner)
+                continue
+            }
+            .Cond(cid) => {
+                let c = g.cond_ops[cid].clone()
+                c.pred = cf_lookup_map(c.pred, outer_map, body_start, inner_map)
+                for ci in 0..c.captures.len() {
+                    c.captures[ci] = cf_lookup_map(c.captures[ci], outer_map, body_start, inner_map)
+                }
+                c.output_nodes.clear()
+                let new_cid = sub.cond_ops.len()
+                sub.cond_ops.push(move c)
+                .Cond(new_cid)
+            }
+            .WhileLoop(wid) => {
+                let w = g.while_ops[wid].clone()
+                for wi in 0..w.init.len() {
+                    w.init[wi] = cf_lookup_map(w.init[wi], outer_map, body_start, inner_map)
+                }
+                for ci in 0..w.captures.len() {
+                    w.captures[ci] = cf_lookup_map(w.captures[ci], outer_map, body_start, inner_map)
+                }
+                w.output_nodes.clear()
+                let new_wid = sub.while_ops.len()
+                sub.while_ops.push(move w)
+                .WhileLoop(new_wid)
+            }
+            .Scan(sid) => {
+                let sc = g.scan_ops[sid].clone()
+                sc.init_carry = cf_lookup_map(sc.init_carry, outer_map, body_start, inner_map)
+                sc.xs = cf_lookup_map(sc.xs, outer_map, body_start, inner_map)
+                for ci in 0..sc.captures.len() {
+                    sc.captures[ci] = cf_lookup_map(sc.captures[ci], outer_map, body_start, inner_map)
+                }
+                sc.output_nodes.clear()
+                let new_sid = sub.scan_ops.len()
+                sub.scan_ops.push(move sc)
+                .Scan(new_sid)
+            }
+            other => cf_remap_all_op(other, outer_map, body_start, inner_map)
+        }
+
+        let val_opt: Option<Tensor> = if st.op is .Leaf {
+            if g.values[i] is .Some(t) { .Some(t.clone()) } else { .None }
+        } else {
+            .None
+        }
+        let cloned = record_with_dtype(
+            mut sub, mapped_op, st.shape.clone(), st.dtype, st.tracked, move val_opt,
+        )
+        sub.steps[cloned.slot].axes = st.axes.clone()
+        sub.steps[cloned.slot].left_strides = st.left_strides.clone()
+        sub.steps[cloned.slot].right_strides = st.right_strides.clone()
+        if st.op is .Leaf && i < g.typed_values.len() && g.typed_values[i] is .Some(tt) {
+            set_typed_value(mut sub, cloned.slot, tt.clone())
+        }
+        match mapped_op {
+            .AuxOutput(primary, _) => {
+                register_aux_node(mut sub, primary, cloned)
+                match sub.steps[primary.slot].op {
+                    .Cond(cid) => { sub.cond_ops[cid].output_nodes.push(cloned) }
+                    .WhileLoop(wid) => { sub.while_ops[wid].output_nodes.push(cloned) }
+                    .Scan(sid) => { sub.scan_ops[sid].output_nodes.push(cloned) }
+                    _ => {}
+                }
+            }
+            .Cond(cid) => { sub.cond_ops[cid].output_nodes.push(cloned) }
+            .WhileLoop(wid) => { sub.while_ops[wid].output_nodes.push(cloned) }
+            .Scan(sid) => { sub.scan_ops[sid].output_nodes.push(cloned) }
+            _ => {}
+        }
+        inner_map[i - body_start] = .Some(cloned)
+    }
+
+    let outputs: Vec<Node> = Vec.with_capacity(raw_outputs.len())
+    for out in raw_outputs {
+        outputs.push(cf_lookup_map(out, outer_map, body_start, inner_map))
+    }
+
+    ExtractedSubgraph { sub, explicit_inputs, outer_captures, capture_inputs, outputs }
+}
+
+priv fn cf_copy_outer_into_sub(
+    outer: Graph,
+    outer_node: Node,
+    mut sub: Graph,
+    sub_node: Node,
+) fails { Error } {
+    let t = value_at_slot(outer.values, outer_node.slot)?
+    sub.values[sub_node.slot] = .Some(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+    if outer.steps[outer_node.slot].dtype != .F32 {
+        let tt = read_slot_typed(outer, outer_node.slot)?
+        set_typed_value(mut sub, sub_node.slot, move tt)
+    } else {
+        clear_typed_value(mut sub, sub_node.slot)
+    }
+    sub.ready = 0
+}
+
+priv fn cf_set_sub_tensor(mut sub: Graph, sub_node: Node, src: Tensor) {
+    sub.values[sub_node.slot] = .Some(Tensor { dims: src.dims.clone(), values: src.values.clone() })
+    clear_typed_value(mut sub, sub_node.slot)
+    sub.ready = 0
+}
+
+priv fn cf_set_sub_typed(
+    mut sub: Graph,
+    sub_node: Node,
+    src: Tensor,
+    typed_opt: Option<TypedTensor>,
+) {
+    sub.values[sub_node.slot] = .Some(Tensor { dims: src.dims.clone(), values: src.values.clone() })
+    if typed_opt is .Some(tt) {
+        set_typed_value(mut sub, sub_node.slot, tt.clone())
+    } else {
+        clear_typed_value(mut sub, sub_node.slot)
+    }
+    sub.ready = 0
+}
+
+priv fn cf_read_sub_tensor(sub: Graph, sub_node: Node) -> Tensor fails { Error } {
+    let t = sub.read(sub_node)?
+    Tensor { dims: t.dims.clone(), values: t.values.clone() }
+}
+
+priv fn cf_read_typed_opt(g: Graph, node: Node) -> Option<TypedTensor> fails { Error } {
+    if g.steps[node.slot].dtype != .F32 {
+        .Some(read_slot_typed(g, node.slot)?)
+    } else {
+        .None
+    }
+}
+
+priv fn cf_slice_typed_along_axis(
+    src: TypedTensor,
+    t: u64,
+    outer: u64,
+    steps_len: u64,
+    inner: u64,
+    out_shape: [u64],
+) -> TypedTensor {
+    let esz = src.dtype.byte_size()
+    let sb = src.bytes.view_of()
+    let out = Vec.filled(outer * inner * esz, 0u8)
+    let src_outer_stride = steps_len * inner
+    let chunk = inner * esz
+    for o in 0..outer {
+        let s_off = (o * src_outer_stride + t * inner) * esz
+        let d_off = (o * inner) * esz
+        let _ = std.slice.copy_from(mut out.slice_mut(d_off, d_off + chunk), sb[s_off..s_off + chunk])
+    }
+    TypedTensor { dims: out_shape.to_vec(), dtype: src.dtype, bytes: out }
+}
+
+priv fn cf_write_typed_slice_along_axis(
+    src: TypedTensor,
+    t: u64,
+    outer: u64,
+    steps_len: u64,
+    inner: u64,
+    mut dst: [u8],
+) {
+    let esz = src.dtype.byte_size()
+    let sb = src.bytes.view_of()
+    let dst_outer_stride = steps_len * inner
+    let chunk = inner * esz
+    for o in 0..outer {
+        let s_off = (o * inner) * esz
+        let d_off = (o * dst_outer_stride + t * inner) * esz
+        let _ = std.slice.copy_from(mut dst[d_off..d_off + chunk], sb[s_off..s_off + chunk])
+    }
+}
+
+priv fn cf_merge_captures(
+    a_outer: [Node],
+    a_inner: [Node],
+    b_outer: [Node],
+    b_inner: [Node],
+) -> (Vec<Node>, Vec<Option<Node>>, Vec<Option<Node>>) {
+    let merged: Vec<Node> = []
+    let map_a: Vec<Option<Node>> = []
+    let map_b: Vec<Option<Node>> = []
+    let pos_by_slot: Map<u64, u64> = []
+    for i in 0..a_outer.len() {
+        let idx = merged.len()
+        pos_by_slot.insert(a_outer[i].slot, idx)
+        merged.push(a_outer[i])
+        map_a.push(.Some(a_inner[i]))
+        map_b.push(.None)
+    }
+    for i in 0..b_outer.len() {
+        if pos_by_slot.get_cloned(b_outer[i].slot) is .Some(idx) {
+            map_b[idx] = .Some(b_inner[i])
+        } else {
+            let idx = merged.len()
+            pos_by_slot.insert(b_outer[i].slot, idx)
+            merged.push(b_outer[i])
+            map_a.push(.None)
+            map_b.push(.Some(b_inner[i]))
+        }
+    }
+    (move merged, move map_a, move map_b)
+}
+
+// --- Slice / scatter helpers along an arbitrary axis for Scan ---
+
+priv fn cf_slice_along_axis(
+    src: Tensor,
+    t: u64,
+    outer: u64,
+    steps_len: u64,
+    inner: u64,
+    out_shape: [u64],
+) -> Tensor {
+    let sd = src.data()
+    let out = Vec.filled(outer * inner, 0.0f32)
+    let src_outer_stride = steps_len * inner
+    for o in 0..outer {
+        let sb = o * src_outer_stride + t * inner
+        let db = o * inner
+        let _ = std.slice.copy_from(mut out.slice_mut(db, db + inner), sd[sb..sb + inner])
+    }
+    Tensor { dims: out_shape.to_vec(), values: out }
+}
+
+priv fn cf_write_slice_along_axis(
+    src: Tensor,
+    t: u64,
+    outer: u64,
+    steps_len: u64,
+    inner: u64,
+    mut dst: [f32],
+) {
+    let sd = src.data()
+    let dst_outer_stride = steps_len * inner
+    for o in 0..outer {
+        let sb = o * inner
+        let db = o * dst_outer_stride + t * inner
+        let _ = std.slice.copy_from(mut dst[db..db + inner], sd[sb..sb + inner])
+    }
+}
+
+priv fn cf_add_tensor_inplace(mut dst: Tensor, src: Tensor) {
+    let sd = src.data()
+    for i in 0..dst.values.len() { dst.values[i] += sd[i] }
+}
+
+// --- Public Control Flow Builders (`cond`, `cond_many`, `while_loop`, `scan`) ---
+
+priv fn cf_cond_elementwise(
     mut g: Graph,
     predicate: Node,
-    true_branch: (mut Graph) -> Vec<Node> fails E,
-    false_branch: (mut Graph) -> Vec<Node> fails E,
-) -> Vec<Node> fails { Error, E } {
-    let _ = g.step(predicate)?
+    ts: [Node],
+    fs: [Node],
+) -> Vec<Node> fails { Error } {
     let p_shape = g.shape(predicate)?.to_vec()
-    let ts = true_branch(mut g)?
-    let fs = false_branch(mut g)?
     if ts.len() != fs.len() { fail .IncompatibleShapes }
     let out: Vec<Node> = Vec.with_capacity(ts.len())
     for i in 0..ts.len() {
@@ -46,8 +688,113 @@ pub fn Graph.cond_many(
     out
 }
 
-/// Bounded unrolled differentiable loop with per-iteration masking once the scalar
-/// predicate returned by `cond` turns false (`0.0`).
+/// True runtime multi-output conditional backed by nested subgraph IR (`Op.Cond`).
+/// For scalar predicates, ONLY the taken branch is evaluated at runtime (in both forward and
+/// backward/JVP passes). Tensor-valued predicates fall back to elementwise `Graph.select`.
+pub fn Graph.cond_many(
+    mut g: Graph,
+    predicate: Node,
+    true_branch: (mut Graph) -> Vec<Node> fails E,
+    false_branch: (mut Graph) -> Vec<Node> fails E,
+) -> Vec<Node> fails { Error, E } {
+    let _ = g.step(predicate)?
+    if !g.shape(predicate)?.is_empty() {
+        let ts = true_branch(mut g)?
+        let fs = false_branch(mut g)?
+        return cf_cond_elementwise(mut g, predicate, ts, fs)?
+    }
+
+    let mark = mark_graph(g)
+    let start = mark.steps
+    errdefer rollback_graph(mut g, mark)
+    let ts = true_branch(mut g)?
+    for n in ts { let _ = g.step(n)? }
+    let true_shapes: Vec<Vec<u64>> = [g.steps[n.slot].shape.clone() for n in ts]
+    let true_dtypes: Vec<DType> = [g.steps[n.slot].dtype for n in ts]
+    let true_tracked: Vec<bool> = [g.steps[n.slot].tracked for n in ts]
+    let ext_t = extract_subgraph(g, start, [], false, start, ts)?
+    rollback_graph(mut g, mark)
+
+    let fs = false_branch(mut g)?
+    if fs.len() != true_shapes.len() { fail Error.IncompatibleShapes }
+    let false_tracked: Vec<bool> = Vec.with_capacity(fs.len())
+    for i in 0..fs.len() {
+        let _ = g.step(fs[i])?
+        if !g.steps[fs[i].slot].shape.view_of().eq(true_shapes[i]) {
+            fail Error.IncompatibleShapes
+        }
+        if g.steps[fs[i].slot].dtype != true_dtypes[i] {
+            fail Error.UnsupportedDType
+        }
+        false_tracked.push(g.steps[fs[i].slot].tracked)
+    }
+    let ext_f = extract_subgraph(g, start, [], false, start, fs)?
+    rollback_graph(mut g, mark)
+
+    if true_shapes.is_empty() { return [] }
+
+    let (captures, true_inputs, false_inputs) = cf_merge_captures(
+        ext_t.outer_captures, ext_t.capture_inputs,
+        ext_f.outer_captures, ext_f.capture_inputs,
+    )
+    let cid = g.cond_ops.len()
+    g.cond_ops.push(CondOp {
+        pred: predicate,
+        captures,
+        true_sub: move ext_t.sub,
+        true_inputs,
+        true_outputs: move ext_t.outputs,
+        false_sub: move ext_f.sub,
+        false_inputs,
+        false_outputs: move ext_f.outputs,
+        output_nodes: [],
+    })
+    let out_nodes: Vec<Node> = Vec.with_capacity(true_shapes.len())
+    let p_tracked = true_tracked[0] || false_tracked[0]
+    let primary = record_with_dtype(
+        mut g, .Cond(cid), true_shapes[0].clone(), true_dtypes[0], p_tracked, .None,
+    )
+    out_nodes.push(primary)
+    for i in 1..true_shapes.len() {
+        let tr = true_tracked[i] || false_tracked[i]
+        let aux = emit_aux_output(
+            mut g, primary, i - 1, true_shapes[i].clone(), true_dtypes[i], tr,
+        )
+        out_nodes.push(aux)
+    }
+    g.cond_ops[cid].output_nodes = out_nodes.clone()
+    out_nodes
+}
+
+/// True runtime single-output conditional backed by nested subgraph IR (`Op.Cond`).
+/// Evaluates ONLY the taken branch at runtime for scalar predicates, preserving exact VJP & JVP.
+pub fn Graph.cond(
+    mut g: Graph,
+    predicate: Node,
+    true_branch: (mut Graph) -> Node fails E,
+    false_branch: (mut Graph) -> Node fails E,
+) -> Node fails { Error, E } {
+    let outs = g.cond_many(
+        predicate,
+        { mut g => [true_branch(mut g)?] },
+        { mut g => [false_branch(mut g)?] },
+    )?
+    outs[0]
+}
+
+/// Explicit alias for lazy runtime-branched `Graph.cond`.
+pub fn Graph.cond_lazy(
+    mut g: Graph,
+    predicate: Node,
+    true_branch: (mut Graph) -> Node fails E,
+    false_branch: (mut Graph) -> Node fails E,
+) -> Node fails { Error, E } {
+    g.cond(predicate, true_branch, false_branch)?
+}
+
+/// True runtime dynamic-trip-count loop backed by nested subgraph IR (`Op.WhileLoop`).
+/// Exits immediately at runtime when `cond` returns `0.0` / `false` (never executing unused
+/// iterations up to `max_iters`), with compact O(1) IR and exact reverse-mode VJP & JVP.
 pub fn Graph.while_loop(
     mut g: Graph,
     init: Vec<Node>,
@@ -56,32 +803,106 @@ pub fn Graph.while_loop(
     body: (mut Graph, [Node]) -> Vec<Node> fails E,
 ) -> Vec<Node> fails { Error, E } {
     for node in init { let _ = g.step(node)? }
-    let state = init.clone()
-    if max_iters == 0 { return state }
-    let zero = g.scalar(0.0)
-    let active = g.scalar(1.0)
-    for _ in 0..max_iters {
-        let pred = cond(mut g, state)?
-        if !g.shape(pred)?.is_empty() { fail .NotScalar }
-        let pred_mask = g.ne(pred, zero)?
-        active = g.mul(active, pred_mask)?
-        let proposed = body(mut g, state)?
-        if proposed.len() != state.len() { fail .IncompatibleShapes }
-        let next_state: Vec<Node> = Vec.with_capacity(state.len())
-        for j in 0..state.len() {
-            let cur_shape = g.shape(state[j])?.to_vec()
-            let new_shape = g.shape(proposed[j])?
-            if !cur_shape.view_of().eq(new_shape) { fail .IncompatibleShapes }
-            next_state.push(g.select(active, proposed[j], state[j])?)
-        }
-        state = move next_state
+    if max_iters == 0 || init.is_empty() { return init.clone() }
+
+    let mark = mark_graph(g)
+    let explicit_start = mark.steps
+    errdefer rollback_graph(mut g, mark)
+    let state_shapes: Vec<Vec<u64>> = [g.steps[n.slot].shape.clone() for n in init]
+    let state_dtypes: Vec<DType> = [g.steps[n.slot].dtype for n in init]
+
+    let placeholders: Vec<Node> = Vec.with_capacity(init.len())
+    for i in 0..init.len() {
+        let dummy = Tensor.zeros(state_shapes[i].view_of())?
+        let ph = record_with_dtype(
+            mut g, .Leaf(.Input), state_shapes[i].clone(), state_dtypes[i], true, .Some(move dummy),
+        )
+        placeholders.push(ph)
     }
-    state
+    let body_mark = mark_graph(g)
+    let body_start = body_mark.steps
+
+    // Trace condition subgraph.
+    let pred = cond(mut g, placeholders)?
+    let _ = g.step(pred)?
+    if !g.steps[pred.slot].shape.is_empty() { fail Error.NotScalar }
+    let ext_cond = extract_subgraph(g, explicit_start, placeholders, false, body_start, [pred])?
+    rollback_graph(mut g, body_mark)
+
+    // Trace loop body subgraph.
+    let proposed = body(mut g, placeholders)?
+    if proposed.len() != init.len() { fail Error.IncompatibleShapes }
+    for j in 0..init.len() {
+        let _ = g.step(proposed[j])?
+        if !g.steps[proposed[j].slot].shape.view_of().eq(state_shapes[j]) {
+            fail Error.IncompatibleShapes
+        }
+        if g.steps[proposed[j].slot].dtype != state_dtypes[j] {
+            fail Error.UnsupportedDType
+        }
+    }
+    let ext_body = extract_subgraph(g, explicit_start, placeholders, true, body_start, proposed)?
+    rollback_graph(mut g, mark)
+
+    let (captures, cond_cap_in, body_cap_in) = cf_merge_captures(
+        ext_cond.outer_captures, ext_cond.capture_inputs,
+        ext_body.outer_captures, ext_body.capture_inputs,
+    )
+    let any_tracked = for n in init {
+        if g.steps[n.slot].tracked { break true }
+    } else {
+        for c in captures {
+            if g.steps[c.slot].tracked { break true }
+        } else {
+            false
+        }
+    }
+
+    let wid = g.while_ops.len()
+    g.while_ops.push(WhileLoopOp {
+        init: init.clone(),
+        captures,
+        max_iters,
+        cond_sub: move ext_cond.sub,
+        cond_state_inputs: move ext_cond.explicit_inputs,
+        cond_capture_inputs: cond_cap_in,
+        cond_output: ext_cond.outputs[0],
+        body_sub: move ext_body.sub,
+        body_state_inputs: move ext_body.explicit_inputs,
+        body_capture_inputs: body_cap_in,
+        body_outputs: move ext_body.outputs,
+        output_nodes: [],
+    })
+
+    let out_nodes: Vec<Node> = Vec.with_capacity(init.len())
+    let primary = record_with_dtype(
+        mut g, .WhileLoop(wid), state_shapes[0].clone(), state_dtypes[0], any_tracked, .None,
+    )
+    out_nodes.push(primary)
+    for j in 1..init.len() {
+        let aux = emit_aux_output(
+            mut g, primary, j - 1, state_shapes[j].clone(), state_dtypes[j], any_tracked,
+        )
+        out_nodes.push(aux)
+    }
+    g.while_ops[wid].output_nodes = out_nodes.clone()
+    out_nodes
 }
 
-/// Scans `step(mut g, carry, x_t) -> (next_carry, y_t)` across slices of `xs` along `axis`,
-/// returning `(final_carry, stacked_outputs)`. Stacked outputs are placed along `axis` when
-/// `axis <= y_t.rank()`, or axis `0` otherwise. Fully differentiable via `narrow`/`squeeze`/`stack`.
+/// Explicit alias for dynamic early-exit `Graph.while_loop`.
+pub fn Graph.while_loop_dynamic(
+    mut g: Graph,
+    init: Vec<Node>,
+    max_iters: u64,
+    cond: (mut Graph, [Node]) -> Node fails E,
+    body: (mut Graph, [Node]) -> Vec<Node> fails E,
+) -> Vec<Node> fails { Error, E } {
+    g.while_loop(init, max_iters, cond, body)?
+}
+
+/// Compact O(1)-IR scan backed by a single body subgraph (`Op.Scan`).
+/// Executes `step(mut g, carry, x_t) -> (next_carry, y_t)` across all `T` slices of `xs` along
+/// `axis` without duplicating the body IR `T` times, with exact reverse-mode VJP and forward-mode JVP.
 pub fn Graph.scan(
     mut g: Graph,
     init_carry: Node,
@@ -90,21 +911,1362 @@ pub fn Graph.scan(
     step: (mut Graph, Node, Node) -> (Node, Node) fails E,
 ) -> (Node, Node) fails { Error, E } {
     let carry_shape = g.shape(init_carry)?.to_vec()
-    let steps_len = axis_width(g.shape(xs)?, axis)?
-    let carry = init_carry
-    let ys: Vec<Node> = Vec.with_capacity(steps_len)
-    for t in 0..steps_len {
-        let sliced = g.narrow(xs, axis, t, 1)?
-        let x_t = g.squeeze(sliced, axis)?
-        let (next_carry, y_t) = step(mut g, carry, x_t)?
-        if !g.shape(next_carry)?.eq(carry_shape) { fail .IncompatibleShapes }
-        let _ = g.step(y_t)?
-        if !ys.is_empty() && !g.shape(y_t)?.eq(g.shape(ys[0])?) { fail .IncompatibleShapes }
-        carry = next_carry
-        ys.push(y_t)
+    let carry_dtype = g.steps[init_carry.slot].dtype
+    let xs_shape = g.shape(xs)?.to_vec()
+    let xs_dtype = g.steps[xs.slot].dtype
+    let steps_len = axis_width(xs_shape.view_of(), axis)?
+
+    let xt_shape: Vec<u64> = Vec.with_capacity(xs_shape.len() - 1)
+    for d in 0..xs_shape.len() {
+        if d != axis { xt_shape.push(xs_shape[d]) }
     }
-    let y_rank = g.shape(ys[0])?.len()
-    let stack_axis = if axis <= y_rank { axis } else { 0 }
-    let stacked = g.stack(ys, stack_axis)?
-    (carry, stacked)
+
+    let mark = mark_graph(g)
+    let explicit_start = mark.steps
+    errdefer rollback_graph(mut g, mark)
+    let carry_ph = record_with_dtype(
+        mut g, .Leaf(.Input), carry_shape.clone(), carry_dtype, true, .Some(Tensor.zeros(carry_shape)?),
+    )
+    let xt_ph = record_with_dtype(
+        mut g, .Leaf(.Input), xt_shape.clone(), xs_dtype, true, .Some(Tensor.zeros(xt_shape)?),
+    )
+    let body_start = g.steps.len()
+
+    let (next_carry, y_t) = step(mut g, carry_ph, xt_ph)?
+    let _ = g.step(next_carry)?
+    let _ = g.step(y_t)?
+    if !g.steps[next_carry.slot].shape.view_of().eq(carry_shape) {
+        fail Error.IncompatibleShapes
+    }
+    if g.steps[next_carry.slot].dtype != carry_dtype {
+        fail Error.UnsupportedDType
+    }
+    let yt_shape = g.steps[y_t.slot].shape.clone()
+    let yt_dtype = g.steps[y_t.slot].dtype
+    let ext = extract_subgraph(
+        g, explicit_start, [carry_ph, xt_ph], true, body_start, [next_carry, y_t],
+    )?
+    rollback_graph(mut g, mark)
+
+    let stack_axis = if axis <= yt_shape.len() { axis } else { 0 }
+    let ys_shape: Vec<u64> = Vec.with_capacity(yt_shape.len() + 1)
+    for d in 0..stack_axis { ys_shape.push(yt_shape[d]) }
+    ys_shape.push(steps_len)
+    for d in stack_axis..yt_shape.len() { ys_shape.push(yt_shape[d]) }
+    let _ = elements(ys_shape)?
+
+    let cap_in: Vec<Option<Node>> = [.Some(n) for n in ext.capture_inputs]
+    let any_tracked = g.steps[init_carry.slot].tracked || g.steps[xs.slot].tracked || (
+        for c in ext.outer_captures {
+            if g.steps[c.slot].tracked { break true }
+        } else {
+            false
+        }
+    )
+
+    let sid = g.scan_ops.len()
+    g.scan_ops.push(ScanOp {
+        init_carry,
+        xs,
+        axis,
+        stack_axis,
+        steps_len,
+        captures: move ext.outer_captures,
+        body_sub: move ext.sub,
+        body_carry_input: ext.explicit_inputs[0],
+        body_x_input: ext.explicit_inputs[1],
+        body_capture_inputs: cap_in,
+        body_carry_output: ext.outputs[0],
+        body_y_output: ext.outputs[1],
+        output_nodes: [],
+    })
+
+    let final_carry = record_with_dtype(
+        mut g, .Scan(sid), carry_shape, carry_dtype, any_tracked, .None,
+    )
+    let ys = emit_aux_output(mut g, final_carry, 0, move ys_shape, yt_dtype, any_tracked)
+    g.scan_ops[sid].output_nodes = [final_carry, ys]
+    (final_carry, ys)
+}
+
+/// Explicit alias for compact single-subgraph `Graph.scan`.
+pub fn Graph.scan_compact(
+    mut g: Graph,
+    init_carry: Node,
+    xs: Node,
+    axis: u64,
+    step: (mut Graph, Node, Node) -> (Node, Node) fails E,
+) -> (Node, Node) fails { Error, E } {
+    g.scan(init_carry, xs, axis, step)?
+}
+
+// --- Control-Flow Inspection Telemetry ---
+
+/// Returns `(true_eval_count, false_eval_count)` for an `Op.Cond` node.
+pub fn Graph.cond_eval_counts(g: Graph, node: Node) -> (u64, u64) fails { Error } {
+    let step = g.step(node)?
+    let .Cond(cid) = step.op else { fail .UnsupportedOp }
+    (g.cond_ops[cid].true_eval_count, g.cond_ops[cid].false_eval_count)
+}
+
+/// Returns the actual dynamic iteration count executed during the last `forward()` of a `while_loop`.
+pub fn Graph.while_last_iters(g: Graph, node: Node) -> u64 fails { Error } {
+    let step = g.step(node)?
+    let wid: u64 = match step.op {
+        .WhileLoop(id) => id
+        .AuxOutput(primary, _) => {
+            let .WhileLoop(id) = g.steps[primary.slot].op else { fail .UnsupportedOp }
+            id
+        }
+        _ => fail .UnsupportedOp
+    }
+    g.while_ops[wid].last_iters
+}
+
+/// Returns the step count of the compact single body subgraph inside a `scan` node.
+pub fn Graph.scan_body_step_count(g: Graph, node: Node) -> u64 fails { Error } {
+    let step = g.step(node)?
+    let sid: u64 = match step.op {
+        .Scan(id) => id
+        .AuxOutput(primary, _) => {
+            let .Scan(id) = g.steps[primary.slot].op else { fail .UnsupportedOp }
+            id
+        }
+        _ => fail .UnsupportedOp
+    }
+    g.scan_ops[sid].body_sub.steps.len()
+}
+
+// --- Runtime Execution of Control-Flow Ops ---
+
+@inline(never)
+priv fn exec_cond_step(mut g: Graph, slot: u64, cid: u64) fails { Error } {
+    let taken = read_slot_bool_mask(g, g.cond_ops[cid].pred.slot)?[0]
+    let captures = g.cond_ops[cid].captures.clone()
+    let (outs, typed_outs): (Vec<Tensor>, Vec<Option<TypedTensor>>) = if taken {
+        let sub = g.cond_ops[cid].true_sub.clone()
+        let inputs = g.cond_ops[cid].true_inputs.clone()
+        let out_nodes = g.cond_ops[cid].true_outputs.clone()
+        for k in 0..captures.len() {
+            if inputs[k] is .Some(in_n) {
+                cf_copy_outer_into_sub(g, captures[k], mut sub, in_n)?
+            }
+        }
+        sub.ready = 0
+        sub.forward()?
+        let res = [cf_read_sub_tensor(sub, n)? for n in out_nodes]
+        let tres = [cf_read_typed_opt(sub, n)? for n in out_nodes]
+        g.cond_ops[cid].true_sub = move sub
+        g.cond_ops[cid].true_eval_count += 1
+        (res, tres)
+    } else {
+        let sub = g.cond_ops[cid].false_sub.clone()
+        let inputs = g.cond_ops[cid].false_inputs.clone()
+        let out_nodes = g.cond_ops[cid].false_outputs.clone()
+        for k in 0..captures.len() {
+            if inputs[k] is .Some(in_n) {
+                cf_copy_outer_into_sub(g, captures[k], mut sub, in_n)?
+            }
+        }
+        sub.ready = 0
+        sub.forward()?
+        let res = [cf_read_sub_tensor(sub, n)? for n in out_nodes]
+        let tres = [cf_read_typed_opt(sub, n)? for n in out_nodes]
+        g.cond_ops[cid].false_sub = move sub
+        g.cond_ops[cid].false_eval_count += 1
+        (res, tres)
+    }
+    let primary_t = outs[0].clone()
+    g.values[slot] = .Some(move primary_t)
+    if typed_outs[0] is .Some(tt) {
+        set_typed_value(mut g, slot, tt.clone())
+    } else {
+        clear_typed_value(mut g, slot)
+    }
+    if outs.len() > 1 {
+        let aux: Vec<Tensor> = Vec.with_capacity(outs.len() - 1)
+        let aux_t: Vec<Option<TypedTensor>> = Vec.with_capacity(outs.len() - 1)
+        for i in 1..outs.len() {
+            aux.push(outs[i].clone())
+            aux_t.push(typed_outs[i].clone())
+        }
+        set_aux_outputs(mut g, slot, move aux)
+        set_aux_typed_outputs(mut g, slot, move aux_t)
+    }
+}
+
+@inline(never)
+priv fn exec_while_step(mut g: Graph, slot: u64, wid: u64) fails { Error } {
+    let init_nodes = g.while_ops[wid].init.clone()
+    let captures = g.while_ops[wid].captures.clone()
+    let max_iters = g.while_ops[wid].max_iters
+    let cond_sub = g.while_ops[wid].cond_sub.clone()
+    let cond_st_in = g.while_ops[wid].cond_state_inputs.clone()
+    let cond_cap_in = g.while_ops[wid].cond_capture_inputs.clone()
+    let cond_out = g.while_ops[wid].cond_output
+    let body_sub = g.while_ops[wid].body_sub.clone()
+    let body_st_in = g.while_ops[wid].body_state_inputs.clone()
+    let body_cap_in = g.while_ops[wid].body_capture_inputs.clone()
+    let body_outs = g.while_ops[wid].body_outputs.clone()
+
+    for k in 0..captures.len() {
+        if cond_cap_in[k] is .Some(in_n) {
+            cf_copy_outer_into_sub(g, captures[k], mut cond_sub, in_n)?
+        }
+        if body_cap_in[k] is .Some(in_n) {
+            cf_copy_outer_into_sub(g, captures[k], mut body_sub, in_n)?
+        }
+    }
+
+    let cur_state: Vec<Tensor> = [value_at_slot(g.values, n.slot)?.to_owned() for n in init_nodes]
+    let cur_typed: Vec<Option<TypedTensor>> = [cf_read_typed_opt(g, n)? for n in init_nodes]
+    let saved_states: Vec<Vec<Tensor>> = []
+    let iters: u64 = 0
+    while iters < max_iters {
+        for j in 0..cur_state.len() {
+            cf_set_sub_typed(mut cond_sub, cond_st_in[j], cur_state[j], cur_typed[j])
+        }
+        cond_sub.forward()?
+        let keep_going = read_slot_bool_mask(cond_sub, cond_out.slot)?[0]
+        if !keep_going { break }
+        saved_states.push([t.clone() for t in cur_state])
+        for j in 0..cur_state.len() {
+            cf_set_sub_typed(mut body_sub, body_st_in[j], cur_state[j], cur_typed[j])
+        }
+        body_sub.forward()?
+        let next_state: Vec<Tensor> = [cf_read_sub_tensor(body_sub, n)? for n in body_outs]
+        let next_typed: Vec<Option<TypedTensor>> = [cf_read_typed_opt(body_sub, n)? for n in body_outs]
+        cur_state = move next_state
+        cur_typed = move next_typed
+        iters += 1
+    }
+
+    g.while_ops[wid].cond_sub = move cond_sub
+    g.while_ops[wid].body_sub = move body_sub
+    g.while_ops[wid].last_iters = iters
+    g.while_ops[wid].last_states = move saved_states
+
+    g.values[slot] = .Some(cur_state[0].clone())
+    if cur_typed[0] is .Some(tt) {
+        set_typed_value(mut g, slot, tt.clone())
+    } else {
+        clear_typed_value(mut g, slot)
+    }
+    if cur_state.len() > 1 {
+        let aux: Vec<Tensor> = Vec.with_capacity(cur_state.len() - 1)
+        let aux_t: Vec<Option<TypedTensor>> = Vec.with_capacity(cur_state.len() - 1)
+        for i in 1..cur_state.len() {
+            aux.push(cur_state[i].clone())
+            aux_t.push(cur_typed[i].clone())
+        }
+        set_aux_outputs(mut g, slot, move aux)
+        set_aux_typed_outputs(mut g, slot, move aux_t)
+    }
+}
+
+@inline(never)
+priv fn exec_while_bwd_step(mut g: Graph, slot: u64, bid: u64) fails { Error } {
+    let fwd_id = g.while_bwd_ops[bid].fwd_id
+    let iters = g.while_ops[fwd_id].last_iters
+    let saved_states = g.while_ops[fwd_id].last_states.clone()
+    let init_nodes = g.while_ops[fwd_id].init.clone()
+    let captures = g.while_ops[fwd_id].captures.clone()
+    let d_outputs = g.while_bwd_ops[bid].d_outputs.clone()
+    let bwd_sub = g.while_bwd_ops[bid].bwd_sub.clone()
+    let st_in = g.while_bwd_ops[bid].bwd_state_inputs.clone()
+    let cap_in = g.while_bwd_ops[bid].bwd_capture_inputs.clone()
+    let dnext_in = g.while_bwd_ops[bid].bwd_dnext_inputs.clone()
+    let dstate_out = g.while_bwd_ops[bid].bwd_dstate_outputs.clone()
+    let dcap_out = g.while_bwd_ops[bid].bwd_dcapture_outputs.clone()
+    let init_pos = g.while_bwd_ops[bid].init_out_pos.clone()
+    let cap_pos = g.while_bwd_ops[bid].capture_out_pos.clone()
+    let total_outs = g.while_bwd_ops[bid].output_nodes.len()
+
+    for k in 0..captures.len() {
+        if cap_in[k] is .Some(in_n) {
+            cf_copy_outer_into_sub(g, captures[k], mut bwd_sub, in_n)?
+        }
+    }
+
+    let adj_state: Vec<Tensor> = Vec.with_capacity(init_nodes.len())
+    for j in 0..init_nodes.len() {
+        if d_outputs[j] is .Some(dn) {
+            adj_state.push(value_at_slot(g.values, dn.slot)?.to_owned())
+        } else {
+            adj_state.push(Tensor.zeros(g.steps[init_nodes[j].slot].shape)?)
+        }
+    }
+    let adj_caps: Vec<Tensor> = [Tensor.zeros(g.steps[c.slot].shape)? for c in captures]
+
+    for rev in 0..iters {
+        let t = iters - 1 - rev
+        for j in 0..init_nodes.len() {
+            cf_set_sub_tensor(mut bwd_sub, st_in[j], saved_states[t][j])
+            cf_set_sub_tensor(mut bwd_sub, dnext_in[j], adj_state[j])
+        }
+        bwd_sub.forward()?
+        let next_adj: Vec<Tensor> = Vec.with_capacity(init_nodes.len())
+        for j in 0..init_nodes.len() {
+            if dstate_out[j] is .Some(dn) {
+                next_adj.push(cf_read_sub_tensor(bwd_sub, dn)?)
+            } else {
+                next_adj.push(Tensor.zeros(g.steps[init_nodes[j].slot].shape)?)
+            }
+        }
+        adj_state = move next_adj
+        for k in 0..captures.len() {
+            if dcap_out[k] is .Some(dn) {
+                let dc = cf_read_sub_tensor(bwd_sub, dn)?
+                cf_add_tensor_inplace(mut adj_caps[k], dc)
+            }
+        }
+    }
+
+    g.while_bwd_ops[bid].bwd_sub = move bwd_sub
+    let packed: Vec<Tensor> = Vec.with_capacity(total_outs)
+    for _ in 0..total_outs { packed.push(Tensor.scalar(0.0)) }
+    for j in 0..init_nodes.len() {
+        if init_pos[j] is .Some(p) { packed[p] = adj_state[j].clone() }
+    }
+    for k in 0..captures.len() {
+        if cap_pos[k] is .Some(p) { packed[p] = adj_caps[k].clone() }
+    }
+    g.values[slot] = .Some(packed[0].clone())
+    if packed.len() > 1 {
+        let aux: Vec<Tensor> = Vec.with_capacity(packed.len() - 1)
+        for i in 1..packed.len() { aux.push(packed[i].clone()) }
+        set_aux_outputs(mut g, slot, move aux)
+    }
+}
+
+@inline(never)
+priv fn exec_while_jvp_step(mut g: Graph, slot: u64, jid: u64) fails { Error } {
+    let fwd_id = g.while_jvp_ops[jid].fwd_id
+    let iters = g.while_ops[fwd_id].last_iters
+    let saved_states = g.while_ops[fwd_id].last_states.clone()
+    let init_nodes = g.while_ops[fwd_id].init.clone()
+    let captures = g.while_ops[fwd_id].captures.clone()
+    let d_init = g.while_jvp_ops[jid].d_init.clone()
+    let d_caps = g.while_jvp_ops[jid].d_captures.clone()
+    let jvp_sub = g.while_jvp_ops[jid].jvp_sub.clone()
+    let st_in = g.while_jvp_ops[jid].jvp_state_inputs.clone()
+    let cap_in = g.while_jvp_ops[jid].jvp_capture_inputs.clone()
+    let dst_in = g.while_jvp_ops[jid].jvp_dstate_inputs.clone()
+    let dcap_in = g.while_jvp_ops[jid].jvp_dcapture_inputs.clone()
+    let dnext_out = g.while_jvp_ops[jid].jvp_dnext_outputs.clone()
+
+    for k in 0..captures.len() {
+        if cap_in[k] is .Some(in_n) {
+            cf_copy_outer_into_sub(g, captures[k], mut jvp_sub, in_n)?
+        }
+        if dcap_in[k] is .Some(in_n) {
+            if d_caps[k] is .Some(dc) {
+                cf_copy_outer_into_sub(g, dc, mut jvp_sub, in_n)?
+            } else {
+                cf_set_sub_tensor(mut jvp_sub, in_n, Tensor.zeros(g.steps[captures[k].slot].shape)?)
+            }
+        }
+    }
+
+    let cur_tan: Vec<Tensor> = Vec.with_capacity(init_nodes.len())
+    for j in 0..init_nodes.len() {
+        if d_init[j] is .Some(dn) {
+            cur_tan.push(value_at_slot(g.values, dn.slot)?.to_owned())
+        } else {
+            cur_tan.push(Tensor.zeros(g.steps[init_nodes[j].slot].shape)?)
+        }
+    }
+
+    for t in 0..iters {
+        for j in 0..init_nodes.len() {
+            cf_set_sub_tensor(mut jvp_sub, st_in[j], saved_states[t][j])
+            cf_set_sub_tensor(mut jvp_sub, dst_in[j], cur_tan[j])
+        }
+        jvp_sub.forward()?
+        let next_tan: Vec<Tensor> = Vec.with_capacity(init_nodes.len())
+        for j in 0..init_nodes.len() {
+            if dnext_out[j] is .Some(dn) {
+                next_tan.push(cf_read_sub_tensor(jvp_sub, dn)?)
+            } else {
+                next_tan.push(Tensor.zeros(g.steps[init_nodes[j].slot].shape)?)
+            }
+        }
+        cur_tan = move next_tan
+    }
+
+    g.while_jvp_ops[jid].jvp_sub = move jvp_sub
+    g.values[slot] = .Some(cur_tan[0].clone())
+    if cur_tan.len() > 1 {
+        let aux: Vec<Tensor> = Vec.with_capacity(cur_tan.len() - 1)
+        for i in 1..cur_tan.len() { aux.push(cur_tan[i].clone()) }
+        set_aux_outputs(mut g, slot, move aux)
+    }
+}
+
+@inline(never)
+priv fn exec_scan_step(mut g: Graph, slot: u64, sid: u64) fails { Error } {
+    let init_carry = g.scan_ops[sid].init_carry
+    let xs_node = g.scan_ops[sid].xs
+    let axis = g.scan_ops[sid].axis
+    let stack_axis = g.scan_ops[sid].stack_axis
+    let steps_len = g.scan_ops[sid].steps_len
+    let captures = g.scan_ops[sid].captures.clone()
+    let body_sub = g.scan_ops[sid].body_sub.clone()
+    let carry_in = g.scan_ops[sid].body_carry_input
+    let x_in = g.scan_ops[sid].body_x_input
+    let cap_in = g.scan_ops[sid].body_capture_inputs.clone()
+    let carry_out = g.scan_ops[sid].body_carry_output
+    let y_out = g.scan_ops[sid].body_y_output
+    let ys_node = g.scan_ops[sid].output_nodes[1]
+
+    for k in 0..captures.len() {
+        if cap_in[k] is .Some(in_n) {
+            cf_copy_outer_into_sub(g, captures[k], mut body_sub, in_n)?
+        }
+    }
+
+    let xs_t = value_at_slot(g.values, xs_node.slot)?.to_owned()
+    let xs_typed = cf_read_typed_opt(g, xs_node)?
+    let xs_shape = xs_t.shape()
+    let x_outer = elements(xs_shape[0..axis])?
+    let x_inner = elements(xs_shape[axis + 1..xs_shape.len()])?
+    let xt_shape = body_sub.steps[x_in.slot].shape.clone()
+
+    let ys_shape = g.steps[ys_node.slot].shape.clone()
+    let ys_dtype = g.steps[ys_node.slot].dtype
+    let y_outer = elements(ys_shape.view_of()[0..stack_axis])?
+    let y_inner = elements(ys_shape.view_of()[stack_axis + 1..ys_shape.len()])?
+    let ys_numel = elements(ys_shape)?
+    let ys_buf = Vec.filled(ys_numel, 0.0f32)
+    let ys_typed_bytes: Vec<u8> = if ys_dtype != .F32 {
+        Vec.filled(ys_numel * ys_dtype.byte_size(), 0u8)
+    } else {
+        []
+    }
+
+    let cur_carry = value_at_slot(g.values, init_carry.slot)?.to_owned()
+    let cur_carry_typed = cf_read_typed_opt(g, init_carry)?
+    let saved_carries: Vec<Tensor> = Vec.with_capacity(steps_len)
+
+    for t in 0..steps_len {
+        saved_carries.push(cur_carry.clone())
+        let x_t = cf_slice_along_axis(xs_t, t, x_outer, steps_len, x_inner, xt_shape)
+        let x_t_typed: Option<TypedTensor> = if xs_typed is .Some(xtt) {
+            .Some(cf_slice_typed_along_axis(xtt, t, x_outer, steps_len, x_inner, xt_shape))
+        } else {
+            .None
+        }
+        cf_set_sub_typed(mut body_sub, carry_in, cur_carry, cur_carry_typed)
+        cf_set_sub_typed(mut body_sub, x_in, x_t, x_t_typed)
+        body_sub.forward()?
+        cur_carry = cf_read_sub_tensor(body_sub, carry_out)?
+        cur_carry_typed = cf_read_typed_opt(body_sub, carry_out)?
+        let y_t = cf_read_sub_tensor(body_sub, y_out)?
+        cf_write_slice_along_axis(y_t, t, y_outer, steps_len, y_inner, mut ys_buf.view_of_mut())
+        if ys_dtype != .F32 {
+            let y_t_tt = read_slot_typed(body_sub, y_out.slot)?
+            cf_write_typed_slice_along_axis(
+                y_t_tt, t, y_outer, steps_len, y_inner, mut ys_typed_bytes.view_of_mut(),
+            )
+        }
+    }
+
+    g.scan_ops[sid].body_sub = move body_sub
+    g.scan_ops[sid].last_carries = move saved_carries
+    g.values[slot] = .Some(move cur_carry)
+    if cur_carry_typed is .Some(tt) {
+        set_typed_value(mut g, slot, move tt)
+    } else {
+        clear_typed_value(mut g, slot)
+    }
+    set_aux_outputs(mut g, slot, [Tensor { dims: ys_shape.clone(), values: ys_buf }])
+    if ys_dtype != .F32 {
+        set_aux_typed_outputs(
+            mut g,
+            slot,
+            [.Some(TypedTensor { dims: ys_shape, dtype: ys_dtype, bytes: ys_typed_bytes })],
+        )
+    } else {
+        set_aux_typed_outputs(mut g, slot, [.None])
+    }
+}
+
+@inline(never)
+priv fn exec_scan_bwd_step(mut g: Graph, slot: u64, bid: u64) fails { Error } {
+    let fwd_id = g.scan_bwd_ops[bid].fwd_id
+    let saved_carries = g.scan_ops[fwd_id].last_carries.clone()
+    let init_carry = g.scan_ops[fwd_id].init_carry
+    let xs_node = g.scan_ops[fwd_id].xs
+    let axis = g.scan_ops[fwd_id].axis
+    let stack_axis = g.scan_ops[fwd_id].stack_axis
+    let steps_len = g.scan_ops[fwd_id].steps_len
+    let captures = g.scan_ops[fwd_id].captures.clone()
+    let ys_node = g.scan_ops[fwd_id].output_nodes[1]
+
+    let d_fc = g.scan_bwd_ops[bid].d_final_carry
+    let d_ys = g.scan_bwd_ops[bid].d_ys
+    let bwd_sub = g.scan_bwd_ops[bid].bwd_sub.clone()
+    let carry_in = g.scan_bwd_ops[bid].bwd_carry_input
+    let x_in = g.scan_bwd_ops[bid].bwd_x_input
+    let cap_in = g.scan_bwd_ops[bid].bwd_capture_inputs.clone()
+    let dcarry_in = g.scan_bwd_ops[bid].bwd_dcarry_next_input
+    let dy_in = g.scan_bwd_ops[bid].bwd_dy_input
+    let dcarry_out = g.scan_bwd_ops[bid].bwd_dcarry_output
+    let dx_out = g.scan_bwd_ops[bid].bwd_dx_output
+    let dcap_out = g.scan_bwd_ops[bid].bwd_dcapture_outputs.clone()
+    let init_pos = g.scan_bwd_ops[bid].init_out_pos
+    let xs_pos = g.scan_bwd_ops[bid].xs_out_pos
+    let cap_pos = g.scan_bwd_ops[bid].capture_out_pos.clone()
+    let total_outs = g.scan_bwd_ops[bid].output_nodes.len()
+
+    for k in 0..captures.len() {
+        if cap_in[k] is .Some(in_n) {
+            cf_copy_outer_into_sub(g, captures[k], mut bwd_sub, in_n)?
+        }
+    }
+
+    let xs_t = value_at_slot(g.values, xs_node.slot)?.to_owned()
+    let xs_shape = xs_t.shape().to_vec()
+    let x_outer = elements(xs_shape.view_of()[0..axis])?
+    let x_inner = elements(xs_shape.view_of()[axis + 1..xs_shape.len()])?
+    let xt_shape = bwd_sub.steps[x_in.slot].shape.clone()
+
+    let ys_shape = g.steps[ys_node.slot].shape.clone()
+    let y_outer = elements(ys_shape.view_of()[0..stack_axis])?
+    let y_inner = elements(ys_shape.view_of()[stack_axis + 1..ys_shape.len()])?
+    let yt_shape = bwd_sub.steps[dy_in.slot].shape.clone()
+
+    let dys_t: Option<Tensor> = if d_ys is .Some(dn) {
+        .Some(value_at_slot(g.values, dn.slot)?.to_owned())
+    } else {
+        .None
+    }
+
+    let adj_carry = if d_fc is .Some(dn) {
+        value_at_slot(g.values, dn.slot)?.to_owned()
+    } else {
+        Tensor.zeros(g.steps[init_carry.slot].shape)?
+    }
+    let dxs_buf = Vec.filled(elements(xs_shape)?, 0.0f32)
+    let adj_caps: Vec<Tensor> = [Tensor.zeros(g.steps[c.slot].shape)? for c in captures]
+
+    for rev in 0..steps_len {
+        let t = steps_len - 1 - rev
+        let x_t = cf_slice_along_axis(xs_t, t, x_outer, steps_len, x_inner, xt_shape)
+        let dy_t = if dys_t is .Some(dys) {
+            cf_slice_along_axis(dys, t, y_outer, steps_len, y_inner, yt_shape)
+        } else {
+            Tensor.zeros(yt_shape)?
+        }
+        cf_set_sub_tensor(mut bwd_sub, carry_in, saved_carries[t])
+        cf_set_sub_tensor(mut bwd_sub, x_in, x_t)
+        cf_set_sub_tensor(mut bwd_sub, dcarry_in, adj_carry)
+        cf_set_sub_tensor(mut bwd_sub, dy_in, dy_t)
+        bwd_sub.forward()?
+
+        adj_carry = if dcarry_out is .Some(dn) {
+            cf_read_sub_tensor(bwd_sub, dn)?
+        } else {
+            Tensor.zeros(g.steps[init_carry.slot].shape)?
+        }
+        if dx_out is .Some(dn) {
+            let dx_t = cf_read_sub_tensor(bwd_sub, dn)?
+            cf_write_slice_along_axis(dx_t, t, x_outer, steps_len, x_inner, mut dxs_buf.view_of_mut())
+        }
+        for k in 0..captures.len() {
+            if dcap_out[k] is .Some(dn) {
+                let dc = cf_read_sub_tensor(bwd_sub, dn)?
+                cf_add_tensor_inplace(mut adj_caps[k], dc)
+            }
+        }
+    }
+
+    g.scan_bwd_ops[bid].bwd_sub = move bwd_sub
+    let packed: Vec<Tensor> = Vec.with_capacity(total_outs)
+    for _ in 0..total_outs { packed.push(Tensor.scalar(0.0)) }
+    if init_pos is .Some(p) { packed[p] = move adj_carry }
+    if xs_pos is .Some(p) { packed[p] = Tensor { dims: xs_shape, values: dxs_buf } }
+    for k in 0..captures.len() {
+        if cap_pos[k] is .Some(p) { packed[p] = adj_caps[k].clone() }
+    }
+    g.values[slot] = .Some(packed[0].clone())
+    if packed.len() > 1 {
+        let aux: Vec<Tensor> = Vec.with_capacity(packed.len() - 1)
+        for i in 1..packed.len() { aux.push(packed[i].clone()) }
+        set_aux_outputs(mut g, slot, move aux)
+    }
+}
+
+@inline(never)
+priv fn exec_scan_jvp_step(mut g: Graph, slot: u64, jid: u64) fails { Error } {
+    let fwd_id = g.scan_jvp_ops[jid].fwd_id
+    let saved_carries = g.scan_ops[fwd_id].last_carries.clone()
+    let init_carry = g.scan_ops[fwd_id].init_carry
+    let xs_node = g.scan_ops[fwd_id].xs
+    let axis = g.scan_ops[fwd_id].axis
+    let stack_axis = g.scan_ops[fwd_id].stack_axis
+    let steps_len = g.scan_ops[fwd_id].steps_len
+    let captures = g.scan_ops[fwd_id].captures.clone()
+    let ys_node = g.scan_ops[fwd_id].output_nodes[1]
+
+    let d_ic = g.scan_jvp_ops[jid].d_init_carry
+    let d_xs = g.scan_jvp_ops[jid].d_xs
+    let d_caps = g.scan_jvp_ops[jid].d_captures.clone()
+    let jvp_sub = g.scan_jvp_ops[jid].jvp_sub.clone()
+    let carry_in = g.scan_jvp_ops[jid].jvp_carry_input
+    let x_in = g.scan_jvp_ops[jid].jvp_x_input
+    let cap_in = g.scan_jvp_ops[jid].jvp_capture_inputs.clone()
+    let dcarry_in = g.scan_jvp_ops[jid].jvp_dcarry_input
+    let dx_in = g.scan_jvp_ops[jid].jvp_dx_input
+    let dcap_in = g.scan_jvp_ops[jid].jvp_dcapture_inputs.clone()
+    let dcarry_out = g.scan_jvp_ops[jid].jvp_dcarry_output
+    let dy_out = g.scan_jvp_ops[jid].jvp_dy_output
+
+    for k in 0..captures.len() {
+        if cap_in[k] is .Some(in_n) {
+            cf_copy_outer_into_sub(g, captures[k], mut jvp_sub, in_n)?
+        }
+        if dcap_in[k] is .Some(in_n) {
+            if d_caps[k] is .Some(dc) {
+                cf_copy_outer_into_sub(g, dc, mut jvp_sub, in_n)?
+            } else {
+                cf_set_sub_tensor(mut jvp_sub, in_n, Tensor.zeros(g.steps[captures[k].slot].shape)?)
+            }
+        }
+    }
+
+    let xs_t = value_at_slot(g.values, xs_node.slot)?.to_owned()
+    let xs_shape = xs_t.shape()
+    let x_outer = elements(xs_shape[0..axis])?
+    let x_inner = elements(xs_shape[axis + 1..xs_shape.len()])?
+    let xt_shape = jvp_sub.steps[x_in.slot].shape.clone()
+
+    let dxs_t: Option<Tensor> = if d_xs is .Some(dn) {
+        .Some(value_at_slot(g.values, dn.slot)?.to_owned())
+    } else {
+        .None
+    }
+
+    let ys_shape = g.steps[ys_node.slot].shape.clone()
+    let y_outer = elements(ys_shape.view_of()[0..stack_axis])?
+    let y_inner = elements(ys_shape.view_of()[stack_axis + 1..ys_shape.len()])?
+    let dys_buf = Vec.filled(elements(ys_shape)?, 0.0f32)
+
+    let cur_dcarry = if d_ic is .Some(dn) {
+        value_at_slot(g.values, dn.slot)?.to_owned()
+    } else {
+        Tensor.zeros(g.steps[init_carry.slot].shape)?
+    }
+
+    for t in 0..steps_len {
+        let x_t = cf_slice_along_axis(xs_t, t, x_outer, steps_len, x_inner, xt_shape)
+        let dx_t = if dxs_t is .Some(dxs) {
+            cf_slice_along_axis(dxs, t, x_outer, steps_len, x_inner, xt_shape)
+        } else {
+            Tensor.zeros(xt_shape)?
+        }
+        cf_set_sub_tensor(mut jvp_sub, carry_in, saved_carries[t])
+        cf_set_sub_tensor(mut jvp_sub, x_in, x_t)
+        cf_set_sub_tensor(mut jvp_sub, dcarry_in, cur_dcarry)
+        cf_set_sub_tensor(mut jvp_sub, dx_in, dx_t)
+        jvp_sub.forward()?
+
+        cur_dcarry = if dcarry_out is .Some(dn) {
+            cf_read_sub_tensor(jvp_sub, dn)?
+        } else {
+            Tensor.zeros(g.steps[init_carry.slot].shape)?
+        }
+        if dy_out is .Some(dn) {
+            let dy_t = cf_read_sub_tensor(jvp_sub, dn)?
+            cf_write_slice_along_axis(dy_t, t, y_outer, steps_len, y_inner, mut dys_buf.view_of_mut())
+        }
+    }
+
+    g.scan_jvp_ops[jid].jvp_sub = move jvp_sub
+    g.values[slot] = .Some(move cur_dcarry)
+    set_aux_outputs(mut g, slot, [Tensor { dims: ys_shape, values: dys_buf }])
+}
+
+// --- Analytical VJP and JVP for `Op.Cond`, `Op.WhileLoop`, `Op.Scan` ---
+
+priv fn cf_build_vjp_sub(
+    orig_sub: Graph,
+    orig_outputs: [Node],
+    active_seeds: [bool],
+    target_inputs: [Option<Node>],
+    target_shapes: [Vec<u64>],
+) -> (Graph, Vec<Option<Node>>, Vec<Node>) fails { Error } {
+    let bwd = orig_sub.clone()
+    bwd.ready = 0
+    invalidate_plan(mut bwd.forward_plan)
+    invalidate_plan(mut bwd.train_plan)
+
+    let seed_inputs: Vec<Option<Node>> = Vec.with_capacity(orig_outputs.len())
+    let surrogate: Option<Node> = .None
+    for i in 0..orig_outputs.len() {
+        if !active_seeds[i] {
+            seed_inputs.push(.None)
+            continue
+        }
+        let sh = bwd.steps[orig_outputs[i].slot].shape.clone()
+        let seed_in = bwd.input(Tensor.zeros(sh)?)
+        seed_inputs.push(.Some(seed_in))
+        if bwd.steps[orig_outputs[i].slot].tracked {
+            let term = bwd.sum(bwd.mul(orig_outputs[i], seed_in)?)?
+            surrogate = match surrogate {
+                .Some(prev) => .Some(bwd.add(prev, term)?)
+                .None => .Some(term)
+            }
+        }
+    }
+
+    let grads_opt: Option<Gradients> = if surrogate is .Some(obj) {
+        .Some(bwd.backward(obj)?)
+    } else {
+        .None
+    }
+
+    let grad_outputs: Vec<Node> = Vec.with_capacity(target_inputs.len())
+    for k in 0..target_inputs.len() {
+        let g_node: Option<Node> = match (grads_opt, target_inputs[k]) {
+            (.Some(gs), .Some(tn)) => match (try gs.get(tn)) {
+                .Ok(gn) => .Some(gn)
+                .Err(_) => .None
+            }
+            _ => .None
+        }
+        if g_node is .Some(gn) {
+            grad_outputs.push(gn)
+        } else {
+            grad_outputs.push(bwd.constant(Tensor.zeros(target_shapes[k])?))
+        }
+    }
+    (move bwd, seed_inputs, grad_outputs)
+}
+
+priv fn cond_vjp(mut g: Graph, mut d: Gradients, dy_opt: Option<Node>, cid: u64) fails { Error } {
+    let pred = g.cond_ops[cid].pred
+    let captures = g.cond_ops[cid].captures.clone()
+    let out_nodes = g.cond_ops[cid].output_nodes.clone()
+    let num_outs = out_nodes.len()
+
+    let outer_seeds: Vec<Option<Node>> = Vec.with_capacity(num_outs)
+    let active_seeds: Vec<bool> = Vec.with_capacity(num_outs)
+    let any_seed = false
+    for i in 0..num_outs {
+        let gn = if i == 0 { dy_opt } else { grad_entry_opt(d, out_nodes[i]) }
+        if gn.is_some() { any_seed = true }
+        active_seeds.push(gn.is_some())
+        outer_seeds.push(gn)
+    }
+    if !any_seed { return }
+
+    let tracked_idx: Vec<u64> = []
+    let tracked_shapes: Vec<Vec<u64>> = []
+    let t_targets: Vec<Option<Node>> = []
+    let f_targets: Vec<Option<Node>> = []
+    for k in 0..captures.len() {
+        if g.steps[captures[k].slot].tracked {
+            tracked_idx.push(k)
+            tracked_shapes.push(g.steps[captures[k].slot].shape.clone())
+            t_targets.push(g.cond_ops[cid].true_inputs[k])
+            f_targets.push(g.cond_ops[cid].false_inputs[k])
+        }
+    }
+    if tracked_idx.is_empty() { return }
+
+    let (t_bwd, t_seed_in, t_grad_out) = cf_build_vjp_sub(
+        g.cond_ops[cid].true_sub, g.cond_ops[cid].true_outputs,
+        active_seeds, t_targets, tracked_shapes,
+    )?
+    let (f_bwd, f_seed_in, f_grad_out) = cf_build_vjp_sub(
+        g.cond_ops[cid].false_sub, g.cond_ops[cid].false_outputs,
+        active_seeds, f_targets, tracked_shapes,
+    )?
+
+    let bwd_captures = captures.clone()
+    let t_inputs = g.cond_ops[cid].true_inputs.clone()
+    let f_inputs = g.cond_ops[cid].false_inputs.clone()
+    for i in 0..num_outs {
+        if outer_seeds[i] is .Some(sn) {
+            bwd_captures.push(sn)
+            t_inputs.push(t_seed_in[i])
+            f_inputs.push(f_seed_in[i])
+        }
+    }
+
+    let bwd_cid = g.cond_ops.len()
+    g.cond_ops.push(CondOp {
+        pred,
+        captures: bwd_captures,
+        true_sub: move t_bwd,
+        true_inputs: t_inputs,
+        true_outputs: move t_grad_out,
+        false_sub: move f_bwd,
+        false_inputs: f_inputs,
+        false_outputs: move f_grad_out,
+        output_nodes: [],
+    })
+
+    let bwd_outs: Vec<Node> = Vec.with_capacity(tracked_idx.len())
+    let p_tracked = g.cond_ops[bwd_cid].true_sub.steps[g.cond_ops[bwd_cid].true_outputs[0].slot].tracked
+        || g.cond_ops[bwd_cid].false_sub.steps[g.cond_ops[bwd_cid].false_outputs[0].slot].tracked
+    let primary = record_with_dtype(
+        mut g, .Cond(bwd_cid), tracked_shapes[0].clone(), .F32, p_tracked, .None,
+    )
+    bwd_outs.push(primary)
+    for m in 1..tracked_idx.len() {
+        let tr = g.cond_ops[bwd_cid].true_sub.steps[g.cond_ops[bwd_cid].true_outputs[m].slot].tracked
+            || g.cond_ops[bwd_cid].false_sub.steps[g.cond_ops[bwd_cid].false_outputs[m].slot].tracked
+        bwd_outs.push(emit_aux_output(mut g, primary, m - 1, tracked_shapes[m].clone(), .F32, tr))
+    }
+    g.cond_ops[bwd_cid].output_nodes = bwd_outs.clone()
+
+    for m in 0..tracked_idx.len() {
+        accumulate(mut g, mut d, captures[tracked_idx[m]], bwd_outs[m])?
+    }
+}
+
+priv fn cf_build_jvp_sub(
+    orig_sub: Graph,
+    orig_inputs: [Option<Node>],
+    active_tangents: [bool],
+    orig_outputs: [Node],
+) -> (Graph, Vec<Option<Node>>, Vec<Node>) fails { Error } {
+    let jvp = orig_sub.clone()
+    jvp.ready = 0
+    invalidate_plan(mut jvp.forward_plan)
+    invalidate_plan(mut jvp.train_plan)
+
+    let tan_inputs: Vec<Option<Node>> = Vec.with_capacity(orig_inputs.len())
+    let pairs: Vec<(Node, Node)> = []
+    for k in 0..orig_inputs.len() {
+        if active_tangents[k] && orig_inputs[k] is .Some(in_n) {
+            let sh = jvp.steps[in_n.slot].shape.clone()
+            let t_in = jvp.input(Tensor.zeros(sh)?)
+            tan_inputs.push(.Some(t_in))
+            pairs.push((in_n, t_in))
+        } else {
+            tan_inputs.push(.None)
+        }
+    }
+
+    let max_out_slot: u64 = 0
+    let max_out_node = orig_outputs[0]
+    for n in orig_outputs {
+        if n.slot >= max_out_slot {
+            max_out_slot = n.slot
+            max_out_node = n
+        }
+    }
+
+    let tans_opt: Option<Tangents> = if !pairs.is_empty() {
+        .Some(jvp.jvp(max_out_node, pairs)?)
+    } else {
+        .None
+    }
+
+    let tan_outputs: Vec<Node> = Vec.with_capacity(orig_outputs.len())
+    for n in orig_outputs {
+        let tn: Option<Node> = if tans_opt is .Some(ts) {
+            match (try ts.get(n)) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        if tn is .Some(v) {
+            tan_outputs.push(v)
+        } else {
+            let sh = jvp.steps[n.slot].shape.clone()
+            tan_outputs.push(jvp.constant(Tensor.zeros(sh)?))
+        }
+    }
+    (move jvp, tan_inputs, tan_outputs)
+}
+
+priv fn cond_jvp(mut g: Graph, mut t: Tangents, cid: u64) -> Option<Node> fails { Error } {
+    let pred = g.cond_ops[cid].pred
+    let captures = g.cond_ops[cid].captures.clone()
+    let out_nodes = g.cond_ops[cid].output_nodes.clone()
+
+    let active_tans: Vec<bool> = Vec.with_capacity(captures.len())
+    let outer_tans: Vec<Option<Node>> = Vec.with_capacity(captures.len())
+    let any_tan = false
+    for k in 0..captures.len() {
+        let tn = tangent_of(t, captures[k])
+        if tn.is_some() { any_tan = true }
+        active_tans.push(tn.is_some())
+        outer_tans.push(tn)
+    }
+    if !any_tan { return .None }
+
+    let (t_jvp, t_tan_in, t_tan_out) = cf_build_jvp_sub(
+        g.cond_ops[cid].true_sub, g.cond_ops[cid].true_inputs,
+        active_tans, g.cond_ops[cid].true_outputs,
+    )?
+    let (f_jvp, f_tan_in, f_tan_out) = cf_build_jvp_sub(
+        g.cond_ops[cid].false_sub, g.cond_ops[cid].false_inputs,
+        active_tans, g.cond_ops[cid].false_outputs,
+    )?
+
+    let jvp_captures = captures.clone()
+    let t_inputs = g.cond_ops[cid].true_inputs.clone()
+    let f_inputs = g.cond_ops[cid].false_inputs.clone()
+    for k in 0..captures.len() {
+        if outer_tans[k] is .Some(tn) {
+            jvp_captures.push(tn)
+            t_inputs.push(t_tan_in[k])
+            f_inputs.push(f_tan_in[k])
+        }
+    }
+
+    let jvp_cid = g.cond_ops.len()
+    g.cond_ops.push(CondOp {
+        pred,
+        captures: jvp_captures,
+        true_sub: move t_jvp,
+        true_inputs: t_inputs,
+        true_outputs: move t_tan_out,
+        false_sub: move f_jvp,
+        false_inputs: f_inputs,
+        false_outputs: move f_tan_out,
+        output_nodes: [],
+    })
+
+    let jvp_outs: Vec<Node> = Vec.with_capacity(out_nodes.len())
+    let sh0 = g.steps[out_nodes[0].slot].shape.clone()
+    let tr0 = g.cond_ops[jvp_cid].true_sub.steps[g.cond_ops[jvp_cid].true_outputs[0].slot].tracked
+        || g.cond_ops[jvp_cid].false_sub.steps[g.cond_ops[jvp_cid].false_outputs[0].slot].tracked
+    let primary = record_with_dtype(mut g, .Cond(jvp_cid), move sh0, .F32, tr0, .None)
+    jvp_outs.push(primary)
+    for i in 1..out_nodes.len() {
+        let shi = g.steps[out_nodes[i].slot].shape.clone()
+        let tri = g.cond_ops[jvp_cid].true_sub.steps[g.cond_ops[jvp_cid].true_outputs[i].slot].tracked
+            || g.cond_ops[jvp_cid].false_sub.steps[g.cond_ops[jvp_cid].false_outputs[i].slot].tracked
+        let aux = emit_aux_output(mut g, primary, i - 1, move shi, .F32, tri)
+        jvp_outs.push(aux)
+        set_or_add_tangent(mut g, mut t, out_nodes[i], aux)?
+    }
+    g.cond_ops[jvp_cid].output_nodes = jvp_outs
+    .Some(primary)
+}
+
+priv fn while_vjp(mut g: Graph, mut d: Gradients, dy_opt: Option<Node>, wid: u64) fails { Error } {
+    let init_nodes = g.while_ops[wid].init.clone()
+    let captures = g.while_ops[wid].captures.clone()
+    let out_nodes = g.while_ops[wid].output_nodes.clone()
+    let num_st = init_nodes.len()
+
+    let d_outputs: Vec<Option<Node>> = Vec.with_capacity(num_st)
+    let any_seed = false
+    for j in 0..num_st {
+        let gn = if j == 0 { dy_opt } else { grad_entry_opt(d, out_nodes[j]) }
+        if gn.is_some() { any_seed = true }
+        d_outputs.push(gn)
+    }
+    if !any_seed { return }
+
+    let out_shapes: Vec<Vec<u64>> = []
+    let init_out_pos: Vec<Option<u64>> = Vec.with_capacity(num_st)
+    for j in 0..num_st {
+        if g.steps[init_nodes[j].slot].tracked {
+            init_out_pos.push(.Some(out_shapes.len()))
+            out_shapes.push(g.steps[init_nodes[j].slot].shape.clone())
+        } else {
+            init_out_pos.push(.None)
+        }
+    }
+    let cap_out_pos: Vec<Option<u64>> = Vec.with_capacity(captures.len())
+    for k in 0..captures.len() {
+        if g.steps[captures[k].slot].tracked {
+            cap_out_pos.push(.Some(out_shapes.len()))
+            out_shapes.push(g.steps[captures[k].slot].shape.clone())
+        } else {
+            cap_out_pos.push(.None)
+        }
+    }
+    if out_shapes.is_empty() { return }
+
+    // Build compact single-step reverse body subgraph.
+    let bwd = g.while_ops[wid].body_sub.clone()
+    bwd.ready = 0
+    invalidate_plan(mut bwd.forward_plan)
+    invalidate_plan(mut bwd.train_plan)
+    let body_outs = g.while_ops[wid].body_outputs.clone()
+    let body_st_in = g.while_ops[wid].body_state_inputs.clone()
+    let body_cap_in = g.while_ops[wid].body_capture_inputs.clone()
+
+    let dnext_inputs: Vec<Node> = Vec.with_capacity(num_st)
+    let surrogate: Option<Node> = .None
+    for j in 0..num_st {
+        let sh = bwd.steps[body_outs[j].slot].shape.clone()
+        let dn_in = bwd.input(Tensor.zeros(sh)?)
+        dnext_inputs.push(dn_in)
+        if bwd.steps[body_outs[j].slot].tracked {
+            let term = bwd.sum(bwd.mul(body_outs[j], dn_in)?)?
+            surrogate = match surrogate {
+                .Some(prev) => .Some(bwd.add(prev, term)?)
+                .None => .Some(term)
+            }
+        }
+    }
+    let grads_opt: Option<Gradients> = if surrogate is .Some(obj) {
+        .Some(bwd.backward(obj)?)
+    } else {
+        .None
+    }
+    let dstate_outs: Vec<Option<Node>> = Vec.with_capacity(num_st)
+    for j in 0..num_st {
+        let gn: Option<Node> = if grads_opt is .Some(gs) {
+            match (try gs.get(body_st_in[j])) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        dstate_outs.push(gn)
+    }
+    let dcap_outs: Vec<Option<Node>> = Vec.with_capacity(captures.len())
+    for k in 0..captures.len() {
+        let gn: Option<Node> = match (grads_opt, body_cap_in[k]) {
+            (.Some(gs), .Some(cn)) => match (try gs.get(cn)) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            _ => .None
+        }
+        dcap_outs.push(gn)
+    }
+
+    let bid = g.while_bwd_ops.len()
+    g.while_bwd_ops.push(WhileLoopBwdOp {
+        fwd_id: wid,
+        d_outputs,
+        bwd_sub: move bwd,
+        bwd_state_inputs: body_st_in,
+        bwd_capture_inputs: body_cap_in,
+        bwd_dnext_inputs: dnext_inputs,
+        bwd_dstate_outputs: dstate_outs,
+        bwd_dcapture_outputs: dcap_outs,
+        init_out_pos: init_out_pos.clone(),
+        capture_out_pos: cap_out_pos.clone(),
+        output_nodes: [],
+    })
+
+    let bwd_outs: Vec<Node> = Vec.with_capacity(out_shapes.len())
+    let primary = record_with_dtype(mut g, .WhileLoopBwd(bid), out_shapes[0].clone(), .F32, false, .None)
+    bwd_outs.push(primary)
+    for m in 1..out_shapes.len() {
+        bwd_outs.push(emit_aux_output(mut g, primary, m - 1, out_shapes[m].clone(), .F32, false))
+    }
+    g.while_bwd_ops[bid].output_nodes = bwd_outs.clone()
+
+    for j in 0..num_st {
+        if init_out_pos[j] is .Some(p) {
+            accumulate(mut g, mut d, init_nodes[j], bwd_outs[p])?
+        }
+    }
+    for k in 0..captures.len() {
+        if cap_out_pos[k] is .Some(p) {
+            accumulate(mut g, mut d, captures[k], bwd_outs[p])?
+        }
+    }
+}
+
+priv fn while_jvp(mut g: Graph, mut t: Tangents, wid: u64) -> Option<Node> fails { Error } {
+    let init_nodes = g.while_ops[wid].init.clone()
+    let captures = g.while_ops[wid].captures.clone()
+    let out_nodes = g.while_ops[wid].output_nodes.clone()
+    let num_st = init_nodes.len()
+
+    let d_init: Vec<Option<Node>> = [tangent_of(t, n) for n in init_nodes]
+    let d_caps: Vec<Option<Node>> = [tangent_of(t, n) for n in captures]
+    let any_tan = for dn in d_init {
+        if dn.is_some() { break true }
+    } else {
+        for dn in d_caps {
+            if dn.is_some() { break true }
+        } else {
+            false
+        }
+    }
+    if !any_tan { return .None }
+
+    let jvp = g.while_ops[wid].body_sub.clone()
+    jvp.ready = 0
+    invalidate_plan(mut jvp.forward_plan)
+    invalidate_plan(mut jvp.train_plan)
+    let body_st_in = g.while_ops[wid].body_state_inputs.clone()
+    let body_cap_in = g.while_ops[wid].body_capture_inputs.clone()
+    let body_outs = g.while_ops[wid].body_outputs.clone()
+
+    let dst_in: Vec<Node> = Vec.with_capacity(num_st)
+    let pairs: Vec<(Node, Node)> = []
+    for j in 0..num_st {
+        let sh = jvp.steps[body_st_in[j].slot].shape.clone()
+        let tin = jvp.input(Tensor.zeros(sh)?)
+        dst_in.push(tin)
+        pairs.push((body_st_in[j], tin))
+    }
+    let dcap_in: Vec<Option<Node>> = Vec.with_capacity(captures.len())
+    for k in 0..captures.len() {
+        if body_cap_in[k] is .Some(cn) && d_caps[k].is_some() {
+            let sh = jvp.steps[cn.slot].shape.clone()
+            let tin = jvp.input(Tensor.zeros(sh)?)
+            dcap_in.push(.Some(tin))
+            pairs.push((cn, tin))
+        } else {
+            dcap_in.push(.None)
+        }
+    }
+    let max_out = body_outs[0]
+    for n in body_outs {
+        if n.slot >= max_out.slot { max_out = n }
+    }
+    let tans = jvp.jvp(max_out, pairs)?
+    let dnext_outs: Vec<Option<Node>> = Vec.with_capacity(num_st)
+    for j in 0..num_st {
+        let tn: Option<Node> = match (try tans.get(body_outs[j])) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+        dnext_outs.push(tn)
+    }
+
+    let jid = g.while_jvp_ops.len()
+    g.while_jvp_ops.push(WhileLoopJvpOp {
+        fwd_id: wid,
+        d_init,
+        d_captures: d_caps,
+        jvp_sub: move jvp,
+        jvp_state_inputs: body_st_in,
+        jvp_capture_inputs: body_cap_in,
+        jvp_dstate_inputs: dst_in,
+        jvp_dcapture_inputs: dcap_in,
+        jvp_dnext_outputs: dnext_outs,
+        output_nodes: [],
+    })
+
+    let jvp_outs: Vec<Node> = Vec.with_capacity(num_st)
+    let sh0 = g.steps[out_nodes[0].slot].shape.clone()
+    let primary = record_with_dtype(mut g, .WhileLoopJvp(jid), move sh0, .F32, false, .None)
+    jvp_outs.push(primary)
+    for j in 1..num_st {
+        let shj = g.steps[out_nodes[j].slot].shape.clone()
+        let aux = emit_aux_output(mut g, primary, j - 1, move shj, .F32, false)
+        jvp_outs.push(aux)
+        set_or_add_tangent(mut g, mut t, out_nodes[j], aux)?
+    }
+    g.while_jvp_ops[jid].output_nodes = jvp_outs
+    .Some(primary)
+}
+
+priv fn scan_vjp(mut g: Graph, mut d: Gradients, dy_opt: Option<Node>, sid: u64) fails { Error } {
+    let init_carry = g.scan_ops[sid].init_carry
+    let xs_node = g.scan_ops[sid].xs
+    let captures = g.scan_ops[sid].captures.clone()
+    let ys_node = g.scan_ops[sid].output_nodes[1]
+
+    let d_fc = dy_opt
+    let d_ys = grad_entry_opt(d, ys_node)
+    if d_fc.is_none() && d_ys.is_none() { return }
+
+    let out_shapes: Vec<Vec<u64>> = []
+    let init_pos: Option<u64> = if g.steps[init_carry.slot].tracked {
+        let p = out_shapes.len()
+        out_shapes.push(g.steps[init_carry.slot].shape.clone())
+        .Some(p)
+    } else {
+        .None
+    }
+    let xs_pos: Option<u64> = if g.steps[xs_node.slot].tracked {
+        let p = out_shapes.len()
+        out_shapes.push(g.steps[xs_node.slot].shape.clone())
+        .Some(p)
+    } else {
+        .None
+    }
+    let cap_pos: Vec<Option<u64>> = Vec.with_capacity(captures.len())
+    for k in 0..captures.len() {
+        if g.steps[captures[k].slot].tracked {
+            cap_pos.push(.Some(out_shapes.len()))
+            out_shapes.push(g.steps[captures[k].slot].shape.clone())
+        } else {
+            cap_pos.push(.None)
+        }
+    }
+    if out_shapes.is_empty() { return }
+
+    let bwd = g.scan_ops[sid].body_sub.clone()
+    bwd.ready = 0
+    invalidate_plan(mut bwd.forward_plan)
+    invalidate_plan(mut bwd.train_plan)
+    let carry_in = g.scan_ops[sid].body_carry_input
+    let x_in = g.scan_ops[sid].body_x_input
+    let cap_in = g.scan_ops[sid].body_capture_inputs.clone()
+    let carry_out = g.scan_ops[sid].body_carry_output
+    let y_out = g.scan_ops[sid].body_y_output
+
+    let dcarry_in = bwd.input(Tensor.zeros(bwd.steps[carry_out.slot].shape)?)
+    let dy_in = bwd.input(Tensor.zeros(bwd.steps[y_out.slot].shape)?)
+    let surrogate: Option<Node> = .None
+    if bwd.steps[carry_out.slot].tracked {
+        surrogate = .Some(bwd.sum(bwd.mul(carry_out, dcarry_in)?)?)
+    }
+    if bwd.steps[y_out.slot].tracked {
+        let term = bwd.sum(bwd.mul(y_out, dy_in)?)?
+        surrogate = match surrogate {
+            .Some(prev) => .Some(bwd.add(prev, term)?)
+            .None => .Some(term)
+        }
+    }
+    let grads_opt: Option<Gradients> = if surrogate is .Some(obj) {
+        .Some(bwd.backward(obj)?)
+    } else {
+        .None
+    }
+    let dcarry_out: Option<Node> = if grads_opt is .Some(gs) {
+        match (try gs.get(carry_in)) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let dx_out: Option<Node> = if grads_opt is .Some(gs) {
+        match (try gs.get(x_in)) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let dcap_outs: Vec<Option<Node>> = Vec.with_capacity(captures.len())
+    for k in 0..captures.len() {
+        let gn: Option<Node> = match (grads_opt, cap_in[k]) {
+            (.Some(gs), .Some(cn)) => match (try gs.get(cn)) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+            _ => .None
+        }
+        dcap_outs.push(gn)
+    }
+
+    let bid = g.scan_bwd_ops.len()
+    g.scan_bwd_ops.push(ScanBwdOp {
+        fwd_id: sid,
+        d_final_carry: d_fc,
+        d_ys,
+        bwd_sub: move bwd,
+        bwd_carry_input: carry_in,
+        bwd_x_input: x_in,
+        bwd_capture_inputs: cap_in,
+        bwd_dcarry_next_input: dcarry_in,
+        bwd_dy_input: dy_in,
+        bwd_dcarry_output: dcarry_out,
+        bwd_dx_output: dx_out,
+        bwd_dcapture_outputs: dcap_outs,
+        init_out_pos: init_pos,
+        xs_out_pos: xs_pos,
+        capture_out_pos: cap_pos.clone(),
+        output_nodes: [],
+    })
+
+    let bwd_outs: Vec<Node> = Vec.with_capacity(out_shapes.len())
+    let primary = record_with_dtype(mut g, .ScanBwd(bid), out_shapes[0].clone(), .F32, false, .None)
+    bwd_outs.push(primary)
+    for m in 1..out_shapes.len() {
+        bwd_outs.push(emit_aux_output(mut g, primary, m - 1, out_shapes[m].clone(), .F32, false))
+    }
+    g.scan_bwd_ops[bid].output_nodes = bwd_outs.clone()
+
+    if init_pos is .Some(p) { accumulate(mut g, mut d, init_carry, bwd_outs[p])? }
+    if xs_pos is .Some(p) { accumulate(mut g, mut d, xs_node, bwd_outs[p])? }
+    for k in 0..captures.len() {
+        if cap_pos[k] is .Some(p) { accumulate(mut g, mut d, captures[k], bwd_outs[p])? }
+    }
+}
+
+priv fn scan_jvp(mut g: Graph, mut t: Tangents, sid: u64) -> Option<Node> fails { Error } {
+    let init_carry = g.scan_ops[sid].init_carry
+    let xs_node = g.scan_ops[sid].xs
+    let captures = g.scan_ops[sid].captures.clone()
+    let fc_node = g.scan_ops[sid].output_nodes[0]
+    let ys_node = g.scan_ops[sid].output_nodes[1]
+
+    let d_ic = tangent_of(t, init_carry)
+    let d_xs = tangent_of(t, xs_node)
+    let d_caps: Vec<Option<Node>> = [tangent_of(t, n) for n in captures]
+    let any_tan = d_ic.is_some() || d_xs.is_some() || (
+        for dn in d_caps {
+            if dn.is_some() { break true }
+        } else {
+            false
+        }
+    )
+    if !any_tan { return .None }
+
+    let jvp = g.scan_ops[sid].body_sub.clone()
+    jvp.ready = 0
+    invalidate_plan(mut jvp.forward_plan)
+    invalidate_plan(mut jvp.train_plan)
+    let carry_in = g.scan_ops[sid].body_carry_input
+    let x_in = g.scan_ops[sid].body_x_input
+    let cap_in = g.scan_ops[sid].body_capture_inputs.clone()
+    let carry_out = g.scan_ops[sid].body_carry_output
+    let y_out = g.scan_ops[sid].body_y_output
+
+    let dcarry_in = jvp.input(Tensor.zeros(jvp.steps[carry_in.slot].shape)?)
+    let dx_in = jvp.input(Tensor.zeros(jvp.steps[x_in.slot].shape)?)
+    let pairs: Vec<(Node, Node)> = [(carry_in, dcarry_in), (x_in, dx_in)]
+    let dcap_in: Vec<Option<Node>> = Vec.with_capacity(captures.len())
+    for k in 0..captures.len() {
+        if cap_in[k] is .Some(cn) && d_caps[k].is_some() {
+            let tin = jvp.input(Tensor.zeros(jvp.steps[cn.slot].shape)?)
+            dcap_in.push(.Some(tin))
+            pairs.push((cn, tin))
+        } else {
+            dcap_in.push(.None)
+        }
+    }
+    let max_out = if carry_out.slot >= y_out.slot { carry_out } else { y_out }
+    let tans = jvp.jvp(max_out, pairs)?
+    let dcarry_out: Option<Node> = match (try tans.get(carry_out)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+    let dy_out: Option<Node> = match (try tans.get(y_out)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+
+    let jid = g.scan_jvp_ops.len()
+    g.scan_jvp_ops.push(ScanJvpOp {
+        fwd_id: sid,
+        d_init_carry: d_ic,
+        d_xs,
+        d_captures: d_caps,
+        jvp_sub: move jvp,
+        jvp_carry_input: carry_in,
+        jvp_x_input: x_in,
+        jvp_capture_inputs: cap_in,
+        jvp_dcarry_input: dcarry_in,
+        jvp_dx_input: dx_in,
+        jvp_dcapture_inputs: dcap_in,
+        jvp_dcarry_output: dcarry_out,
+        jvp_dy_output: dy_out,
+        output_nodes: [],
+    })
+
+    let fc_sh = g.steps[fc_node.slot].shape.clone()
+    let ys_sh = g.steps[ys_node.slot].shape.clone()
+    let d_fc_node = record_with_dtype(mut g, .ScanJvp(jid), move fc_sh, .F32, false, .None)
+    let d_ys_node = emit_aux_output(mut g, d_fc_node, 0, move ys_sh, .F32, false)
+    g.scan_jvp_ops[jid].output_nodes = [d_fc_node, d_ys_node]
+    set_or_add_tangent(mut g, mut t, ys_node, d_ys_node)?
+    .Some(d_fc_node)
 }

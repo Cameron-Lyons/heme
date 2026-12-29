@@ -1,0 +1,183 @@
+/// Unit tests and finite-difference gradchecks for `RaggedTensor`, `NestedTensor`,
+/// elementwise ops, `ragged_linear`, and padding-free `varlen_attention`.
+namespace heme
+
+test "RaggedTensor and NestedTensor pack, unbind, slice, pad, and compute elementwise/reduction ops" {
+    let t0 = Tensor.new([2, 3], [1.0, -2.0, 3.0, 4.0, 0.0, -1.0])?
+    let t1 = Tensor.new([4, 3], [
+        0.5, 1.5, -0.5,
+        2.0, -1.0, 0.0,
+        -3.0, 2.5, 1.0,
+        0.25, -0.75, 2.0,
+    ])?
+    let t2 = Tensor.new([1, 3], [5.0, -4.0, 6.0])?
+
+    let r = RaggedTensor.from_tensors([t0.clone(), t1.clone(), t2.clone()])?
+    assert r.batch_size() == 3
+    assert r.total_len() == 7
+    assert r.max_seqlen() == 4
+    assert r.offsets().eq([0, 2, 6, 7])
+    assert r.cu_seqlens().eq([0, 2, 6, 7])
+    assert r.lengths().view_of().eq([2, 4, 1])
+    assert r.inner_shape().eq([3])
+    assert r.values().shape().eq([7, 3])
+
+    let parts = r.unbind()?
+    assert parts.len() == 3
+    assert parts[0].data().eq(t0.data())
+    assert parts[1].data().eq(t1.data())
+    assert parts[2].data().eq(t2.data())
+    assert r.slice_item(1)?.data().eq(t1.data())
+
+    let (padded, mask) = r.to_padded(-9.0)?
+    assert padded.shape().eq([3, 4, 3])
+    assert mask.shape().eq([3, 4])
+    assert mask.data().eq([
+        1.0, 1.0, 0.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+        1.0, 0.0, 0.0, 0.0,
+    ])
+    assert padded.at([0, 2, 0])? == -9.0
+    assert padded.at([2, 0, 2])? == 6.0
+
+    // Elementwise ops + per-item sum/mean.
+    let rel = r.relu()
+    assert rel.slice_item(0)?.data().eq([1.0, 0.0, 3.0, 4.0, 0.0, 0.0])
+    let doubled = r.add(r)?
+    assert doubled.slice_item(2)?.data().eq([10.0, -8.0, 12.0])
+    let means = r.mean_per_item()?
+    assert means.shape().eq([3, 3])
+    assert_close_f32(means.data()[0..3], [2.5, -1.0, 1.0], 1e-6)
+    assert_close_f32(means.data()[6..9], [5.0, -4.0, 6.0], 1e-6)
+
+    // NestedTensor companion round-trip.
+    let nt = NestedTensor.from_tensors([t0.clone(), t1.clone()])?
+    assert nt.batch_size() == 2 && nt.lengths().view_of().eq([2, 4])
+    assert nt.unbind()?[0].data().eq(t0.data())
+    let back = nt.into_ragged()
+    assert back.total_len() == 6
+
+    // Invalid offsets rejected.
+    assert (try RaggedTensor.new(Tensor.ones([4, 2])?, [1, 4])) is .Err(.InvalidHyperparameter)
+    assert (try RaggedTensor.new(Tensor.ones([4, 2])?, [0, 3, 2, 4])) is .Err(.InvalidHyperparameter)
+    assert (try RaggedTensor.new(Tensor.ones([4, 2])?, [0, 2, 5])) is .Err(.IncompatibleShapes)
+}
+
+test "ragged_linear matches per-sequence dense linear and passes gradcheck" {
+    let rng = std.rand.seeded(1001)
+    let s0 = Tensor.uniform([2, 4], -0.8, 0.8, mut rng)?
+    let s1 = Tensor.uniform([5, 4], -0.8, 0.8, mut rng)?
+    let s2 = Tensor.uniform([3, 4], -0.8, 0.8, mut rng)?
+    let w = Tensor.uniform([4, 3], -0.6, 0.6, mut rng)?
+    let b = Tensor.uniform([3], -0.3, 0.3, mut rng)?
+
+    let r = RaggedTensor.from_tensors([s0.clone(), s1.clone(), s2.clone()])?
+    let out_eager = ragged_linear(r, w, .Some(b.clone()))?
+    let unb = out_eager.unbind()?
+    assert_tensor_close(unb[0], s0.matmul(w)?.add(b)?, 1e-5, 1e-5)
+    assert_tensor_close(unb[1], s1.matmul(w)?.add(b)?, 1e-5, 1e-5)
+    assert_tensor_close(unb[2], s2.matmul(w)?.add(b)?, 1e-5, 1e-5)
+
+    // Differentiable in-graph ragged_linear.
+    let g = Graph.new()
+    let rx = g.ragged_input(r)
+    let gw = g.parameter(w)
+    let gb = g.parameter(b)
+    let ry = g.ragged_linear(rx, gw, .Some(gb))?
+    let loss = g.sum(g.square(ry.values)?)?
+    let d = g.backward(loss)?
+    g.forward()?
+    assert_tensor_close(g.read_ragged(ry)?.values().to_owned(), out_eager.values().to_owned(), 1e-5, 1e-5)
+    gradcheck(mut g, loss, rx.values, d.get(rx.values)?)?
+    gradcheck(mut g, loss, gw, d.get(gw)?)?
+    gradcheck(mut g, loss, gb, d.get(gb)?)?
+}
+
+test "varlen_attention (eager and Graph) matches per-sequence SDPA with zero cross-sequence leakage and passes gradcheck" {
+    let rng = std.rand.seeded(1009)
+    // Multi-head GQA: H_q = 4, H_kv = 2, Dh = 3, variable sequence lengths [2, 5, 3].
+    let lens: [u64; 3] = [2, 5, 3]
+    let qs: Vec<Tensor> = [Tensor.uniform([l, 4, 3], -0.8, 0.8, mut rng)? for l in lens]
+    let ks: Vec<Tensor> = [Tensor.uniform([l, 2, 3], -0.8, 0.8, mut rng)? for l in lens]
+    let vs: Vec<Tensor> = [Tensor.uniform([l, 2, 3], -0.8, 0.8, mut rng)? for l in lens]
+
+    let rq = RaggedTensor.from_tensors(qs.view_of())?
+    let rk = RaggedTensor.from_tensors(ks.view_of())?
+    let rv = RaggedTensor.from_tensors(vs.view_of())?
+
+    for causal in [false, true] {
+        let eager_out = varlen_attention(rq, rk, rv, causal)?
+        let eager_parts = eager_out.unbind()?
+
+        // Compute independent per-sequence reference via Graph.scaled_dot_product_attention.
+        let mask_spec: AttentionMaskSpec = if causal { .Causal } else { .Full }
+        for b in 0..3 {
+            let rg = Graph.new()
+            let qb = rg.permute(rg.input(qs[b].clone()), [1, 0, 2])?
+            let kb = rg.repeat_interleave(rg.permute(rg.input(ks[b].clone()), [1, 0, 2])?, 2, 0)?
+            let vb = rg.repeat_interleave(rg.permute(rg.input(vs[b].clone()), [1, 0, 2])?, 2, 0)?
+            let ob = rg.permute(rg.scaled_dot_product_attention(qb, kb, vb, mask_spec)?, [1, 0, 2])?
+            rg.forward()?
+            assert_tensor_close(eager_parts[b], rg.read(ob)?.to_owned(), 1e-5, 1e-5)
+        }
+
+        // In-graph differentiable varlen_attention matches eager and passes gradcheck + JVP duality!
+        let g = Graph.new()
+        let gq = g.ragged_input(rq.clone())
+        let gk = g.ragged_input(rk.clone())
+        let gv = g.ragged_input(rv.clone())
+        let gout = g.varlen_attention(gq, gk, gv, causal)?
+        let loss = g.sum(g.square(gout.values)?)?
+        let d = g.backward(loss)?
+        let dq_dir = g.constant(Tensor.uniform([10, 4, 3], -0.4, 0.4, mut rng)?)
+        let jvp_l = g.jvp_one(loss, gq.values, dq_dir)?
+        g.forward()?
+
+        assert_tensor_close(g.read_ragged(gout)?.values().to_owned(), eager_out.values().to_owned(), 1e-5, 1e-5)
+        let dot = test_dot_f64(g.read(d.get(gq.values)?)?.data(), g.read(dq_dir)?.data())
+        assert (dot - g.read(jvp_l)?.item()?.to_f64()).abs() < 1e-3
+        gradcheck_tol(mut g, loss, gq.values, d.get(gq.values)?, 0.002, 0.005)?
+        gradcheck_tol(mut g, loss, gk.values, d.get(gk.values)?, 0.002, 0.005)?
+        gradcheck_tol(mut g, loss, gv.values, d.get(gv.values)?, 0.002, 0.005)?
+    }
+
+    // Zero cross-sequence leakage: heavily perturbing sequence 0 MUST NOT alter sequences 1 or 2!
+    let base_out = varlen_attention(rq, rk, rv, true)?.unbind()?
+    let qs_mut = [
+        Tensor.full([2, 4, 3], 50.0)?,
+        qs[1].clone(),
+        qs[2].clone(),
+    ]
+    let vs_mut = [
+        Tensor.full([2, 2, 3], -99.0)?,
+        vs[1].clone(),
+        vs[2].clone(),
+    ]
+    let pert_out = varlen_attention(
+        RaggedTensor.from_tensors(qs_mut)?,
+        rk,
+        RaggedTensor.from_tensors(vs_mut)?,
+        true,
+    )?.unbind()?
+    assert pert_out[1].data().eq(base_out[1].data())
+    assert pert_out[2].data().eq(base_out[2].data())
+
+    // Single-head 2D [total, D] varlen_attention (eager + Graph + gradcheck).
+    let q2: Vec<Tensor> = [Tensor.uniform([l, 4], -0.8, 0.8, mut rng)? for l in lens]
+    let k2: Vec<Tensor> = [Tensor.uniform([l, 4], -0.8, 0.8, mut rng)? for l in lens]
+    let v2: Vec<Tensor> = [Tensor.uniform([l, 4], -0.8, 0.8, mut rng)? for l in lens]
+    let rq2 = RaggedTensor.from_tensors(q2.view_of())?
+    let rk2 = RaggedTensor.from_tensors(k2.view_of())?
+    let rv2 = RaggedTensor.from_tensors(v2.view_of())?
+    let eager2 = varlen_attention(rq2, rk2, rv2, true)?
+    let g2 = Graph.new()
+    let gq2 = g2.ragged_input(rq2)
+    let gk2 = g2.ragged_input(rk2)
+    let gv2 = g2.ragged_input(rv2)
+    let go2 = g2.varlen_attention(gq2, gk2, gv2, true)?
+    let l2 = g2.sum(g2.square(go2.values)?)?
+    let d2 = g2.backward(l2)?
+    g2.forward()?
+    assert_tensor_close(g2.read_ragged(go2)?.values().to_owned(), eager2.values().to_owned(), 1e-5, 1e-5)
+    gradcheck_tol(mut g2, l2, gq2.values, d2.get(gq2.values)?, 0.002, 0.005)?
+}

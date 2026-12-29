@@ -1,0 +1,617 @@
+/// Unit tests, JVP duality checks, and finite-difference gradchecks for multi-dtype leaves/casts,
+/// native I64/Bool nodes, quantized matmul, in-graph linalg, FFT, and sparse ops.
+namespace heme
+
+// --- 1. Native Multi-DType, I64/I32, Bool, and Cast (STE) ---
+
+test "Graph typed leaves preserve exact DType bytes, round F16/BF16, and check assign dtypes" {
+    let g = Graph.new()
+    let f16_in = g.typed_input(TypedTensor.from_tensor(Tensor.new([3], [1.0, 1.5, -2.25])?, .F16))
+    let bf16_p = g.typed_parameter(TypedTensor.from_tensor(Tensor.new([3], [0.5, -0.75, 2.0])?, .BF16))
+    let f64_c = g.typed_constant(TypedTensor.from_f64([2], [1.0000000001234567, -2.5])?)
+    let i32_in = g.i32_input([2], [-42i32, 1000000i32])?
+    let b_in = g.bool_input([3], [true, false, true])?
+
+    assert g.dtype(f16_in)? == .F16
+    assert g.dtype(bf16_p)? == .BF16
+    assert g.dtype(f64_c)? == .F64
+    assert g.dtype(i32_in)? == .I32
+    assert g.dtype(b_in)? == .Bool
+
+    let r_f16 = g.typed_read(f16_in)?
+    assert r_f16.dtype() == .F16 && r_f16.bytes().len() == 6
+    let r_f64 = g.typed_read(f64_c)?
+    assert r_f64.dtype() == .F64 && (r_f64.to_f64_vec()[0] - 1.0000000001234567).abs() < 1e-15
+    assert g.read_bool(b_in)?.view_of().eq([true, false, true])
+    assert g.read_i64(i32_in)?.data().eq([-42i64, 1000000i64])
+
+    // typed_assign validates dtype and shape.
+    assert (try g.typed_assign(f16_in, TypedTensor.from_tensor(Tensor.ones([3])?, .BF16))) is .Err(.UnsupportedDType)
+    assert (try g.typed_assign(f16_in, TypedTensor.from_tensor(Tensor.ones([2])?, .F16))) is .Err(.IncompatibleShapes)
+    assert (try g.typed_assign(f64_c, TypedTensor.from_f64([2], [0.0, 0.0])?)) is .Err(.ReadOnly)
+    g.typed_assign(f16_in, TypedTensor.from_tensor(Tensor.new([3], [3.0, -1.0, 0.25])?, .F16))?
+    assert g.typed_read(f16_in)?.to_tensor().data().eq([3.0, -1.0, 0.25])
+}
+
+test "Graph.cast preserves IEEE rounding and provides differentiable STE VJP and JVP" {
+    let g = Graph.new()
+    let x = g.input(Tensor.new([3], [0.33333334, -1.25, 2.75])?)
+    let x_f16 = g.cast(x, .F16)?
+    let x_back = g.cast(x_f16, .F32)?
+    assert g.dtype(x_f16)? == .F16
+    assert g.dtype(x_back)? == .F32
+
+    let loss = g.sum(g.square(x_back)?)?
+    let dx = g.backward(loss)?.get(x)?
+    let dir = g.constant(Tensor.new([3], [0.5, -0.25, 1.0])?)
+    let jvp_y = g.jvp_one(x_back, x, dir)?
+    g.forward()?
+
+    // Verify F16 quantization occurred in forward pass.
+    let expected_f16 = f16_bits_to_f32(f32_to_f16_bits(0.33333334))
+    assert g.read(x_back)?.data()[0] == expected_f16
+    assert g.typed_read(x_f16)?.dtype() == .F16
+    // Verify STE backward: d(sum(x_q^2))/dx = 2 * x_q.
+    let xq = g.read(x_back)?.data()
+    let gx = g.read(dx)?.data()
+    for i in 0..3 { assert (gx[i] - 2.0 * xq[i]).abs() < 1e-5 }
+    // Verify JVP of cast(F16) -> cast(F32) matches f16-rounded tangent.
+    assert_close_f32(g.read(jvp_y)?.data(), [0.5, -0.25, 1.0], 1e-3)
+
+    // Smooth F32 -> F64 -> F32 cast passes finite-difference gradcheck.
+    let g2 = Graph.new()
+    let u = g2.input(Tensor.new([3], [0.4, -0.9, 1.3])?)
+    let u64 = g2.cast(u, .F64)?
+    let u32 = g2.cast(u64, .F32)?
+    let l2 = g2.sum(g2.sin(u32)?)?
+    let du = g2.backward(l2)?.get(u)?
+    gradcheck(mut g2, l2, u, du)?
+
+    // Non-floating cast stops gradients.
+    let u_i64 = g2.cast(u, .I64)?
+    let u_bool = g2.cast(u, .Bool)?
+    assert (try g2.backward(g2.sum(u_i64)?)) is .Err(.NoGradient)
+    assert (try g2.backward(g2.sum(u_bool)?)) is .Err(.NoGradient)
+}
+
+test "native I64 index nodes avoid f32 2^24 truncation and differentiate gather/index_select/embedding" {
+    let g = Graph.new()
+    let big_a: i64 = 16_777_216
+    let big_b: i64 = 16_777_217
+    let huge: i64 = 1_000_000_000_001
+    let a = g.i64_input(IndexTensor.new([2], [big_a, huge])?)?
+    let b = g.i64_constant(IndexTensor.new([2], [big_b, huge])?)?
+    let reshaped = g.reshape(a, [1, 2])?
+    let sliced = g.slice(a, 0, 1, 1, 1)?
+    let eq_ab = g.eq(a, b)?
+    g.forward()?
+
+    // Exact i64 preserved through reshape, slice, and comparison (> 2^24).
+    assert g.dtype(reshaped)? == .I64
+    assert g.read_i64(reshaped)?.data().eq([big_a, huge])
+    assert g.read_i64(sliced)?.data().eq([huge])
+    // In f32, 16_777_216 == 16_777_217 would wrongly evaluate to 1.0! Native I64 gets 0.0!
+    assert g.read(eq_ab)?.data().eq([0.0, 1.0])
+
+    // Native I64 indices work with gather, index_select, scatter_add, index_add, Embedding, and one_hot.
+    let g2 = Graph.new()
+    let tbl = g2.input(Tensor.new([4, 3], [
+        0.2, -0.5, 0.8,
+        -0.4, 0.7, 0.1,
+        0.9, 0.3, -0.6,
+        -0.2, 0.4, 0.5,
+    ])?)
+    let tok = g2.i64_input(IndexTensor.new([2, 2], [2, 0, 3, 1])?)?
+    let g_idx = g2.i64_constant(IndexTensor.new([4, 2], [2, 0, 1, 2, 0, 1, 2, 1])?)?
+    let picked = g2.index_select(tbl, tok, 0)?
+    let gath = g2.gather(tbl, g_idx, 1)?
+    let oh = g2.one_hot(tok, 4)?
+    let loss = g2.add(g2.sum(g2.square(picked)?)?, g2.sum(g2.square(gath)?)?)?
+    let dtbl = g2.backward(loss)?.get(tbl)?
+    gradcheck(mut g2, loss, tbl, dtbl)?
+    g2.forward()?
+    assert g2.read(oh)?.shape().eq([2, 2, 4])
+    assert g2.read(oh)?.data()[0..4].eq([0.0, 0.0, 1.0, 0.0])
+
+    // Exact OOB check on I64 index > 2^24.
+    g2.assign_indices(tok, IndexTensor.new([2, 2], [big_b, 0, 1, 2])?)?
+    assert (try g2.forward_to(picked)) is .Err(.OutOfBounds)
+
+    // Native Bool mask node with select (+ native I64 select and Embedding.forward with I64 tokens).
+    let gb = Graph.new()
+    let mask = gb.bool_input([3], [true, false, true])?
+    let x = gb.input(Tensor.new([3], [1.5, -2.0, 0.75])?)
+    let y = gb.input(Tensor.new([3], [-0.5, 3.0, 2.0])?)
+    let sel = gb.select(mask, x, y)?
+    let ia = gb.i64_constant(IndexTensor.new([3], [big_a, big_a, huge])?)?
+    let ib = gb.i64_constant(IndexTensor.new([3], [big_b, big_b, 7])?)?
+    let isel = gb.select(mask, ia, ib)?
+    let emb_rng = std.rand.seeded(313)
+    let emb = Embedding.new(mut gb, 6, 4, mut emb_rng)?
+    let emb_tok = gb.i64_input(IndexTensor.new([2, 3], [5, 0, 2, 1, 4, 3])?)?
+    let emb_out = emb.forward(mut gb, emb_tok)?
+    let bl = gb.add(gb.sum(gb.square(sel)?)?, gb.sum(gb.square(emb_out)?)?)?
+    let bd = gb.backward(bl)?
+    gb.forward()?
+    assert gb.dtype(isel)? == .I64
+    assert gb.read_i64(isel)?.data().eq([big_a, big_b, huge])
+    gradcheck(mut gb, bl, x, bd.get(x)?)?
+    gradcheck(mut gb, bl, y, bd.get(y)?)?
+    gradcheck(mut gb, bl, emb.weight, bd.get(emb.weight)?)?
+}
+
+// --- 2. Compressed Quantized Weight Leaves & `Graph.quantized_matmul` ---
+
+test "Graph.quantized_weight and quantized_matmul execute compressed with exact VJP and JVP" {
+    let rng = std.rand.seeded(401)
+    let w_f32 = Tensor.uniform([6, 4], -1.2, 1.2, mut rng)?
+    let q_modes: Vec<QuantizedTensor> = [
+        QuantizedTensor.quantize_i8_symmetric(w_f32)?,
+        QuantizedTensor.quantize_u8_asymmetric(w_f32)?,
+        QuantizedTensor.quantize_i4_symmetric(w_f32)?,
+        QuantizedTensor.quantize_per_channel_i8(w_f32, 0)?,
+        QuantizedTensor.quantize_per_channel_i8(w_f32, 1)?,
+    ]
+
+    for q in q_modes {
+        let g = Graph.new()
+        let x_t = Tensor.uniform([2, 3, 6], -0.8, 0.8, mut rng)?
+        let x = g.input(x_t.clone())
+        let qw = g.quantized_weight(q.clone())
+        // Compressed leaf must NOT materialize a dense f32 buffer on g.values!
+        assert g.values[qw.index()].is_none()
+        assert g.read_quantized(qw)?.shape().eq([6, 4])
+
+        let y = g.quantized_matmul(x, qw)?
+        let loss = g.sum(g.square(y)?)?
+        let dx = g.backward(loss)?.get(x)?
+        let dir = g.constant(Tensor.uniform([2, 3, 6], -0.5, 0.5, mut rng)?)
+        let jvp_y = g.jvp_one(y, x, dir)?
+        g.forward()?
+
+        // Exact numerical parity with x @ q.dequantize().
+        let ref_y = x_t.matmul(q.dequantize())?
+        assert_tensor_close(g.read(y)?.to_owned(), ref_y, 1e-4, 1e-4)
+
+        // Finite-difference gradcheck and JVP check!
+        gradcheck(mut g, loss, x, dx)?
+        jvp_check(mut g, y, x, dir, jvp_y)?
+    }
+}
+
+// --- 3. In-Graph Differentiable Linear Algebra Ops (all 8) ---
+
+test "Graph.cholesky, triangular_solve, solve, inv, and slogdet pass VJP gradcheck and JVP check" {
+    // 1. Cholesky on 3x3 SPD matrix A = M @ M^T + 1.5*I.
+    let g = Graph.new()
+    let m_t = Tensor.new([3, 3], [
+        1.1, 0.3, -0.2,
+        -0.4, 0.9, 0.5,
+        0.2, -0.3, 1.2,
+    ])?
+    let spd_t = m_t.matmul(m_t.transpose()?)?.add(Tensor.eye(3)?.mul(Tensor.scalar(1.5))?)?
+    let a = g.input(spd_t.clone())
+    let l = g.cholesky(a)?
+    let w_chol = g.constant(Tensor.new([3, 3], [0.7, 0.0, 0.0, -0.5, 1.2, 0.0, 0.3, -0.8, 0.9])?)
+    let loss_chol = g.sum(g.mul(g.square(l)?, w_chol)?)?
+    let da_chol = g.backward(loss_chol)?.get(a)?
+    let dir_a = g.constant(Tensor.new([3, 3], [0.2, -0.1, 0.3, -0.1, 0.4, -0.2, 0.3, -0.2, 0.15])?)
+    let jvp_l = g.jvp_one(l, a, dir_a)?
+    g.forward()?
+    let l_val = g.read(l)?.to_owned()
+    assert_tensor_close(l_val.matmul(l_val.transpose()?)?, spd_t, 1e-4, 1e-4)
+    gradcheck_tol(mut g, loss_chol, a, da_chol, 0.002, 0.005)?
+    jvp_check(mut g, l, a, dir_a, jvp_l)?
+
+    // 2. Triangular solve: Lower/Upper, unit_diag false/true, 1D and 2D RHS.
+    let tri_cases: [(TriangularSide, bool); 4] = [
+        (.Lower, false), (.Lower, true), (.Upper, false), (.Upper, true),
+    ]
+    for tc in tri_cases {
+        let gt = Graph.new()
+        let ta = gt.input(Tensor.new([3, 3], [
+            2.1, 0.4, -0.3,
+            -0.5, 1.8, 0.6,
+            0.3, -0.7, 2.4,
+        ])?)
+        let tb2 = gt.input(Tensor.new([3, 2], [0.5, -0.8, 1.1, 0.4, -0.6, 0.9])?)
+        let tb1 = gt.input(Tensor.new([3], [0.7, -0.3, 1.2])?)
+        let x2 = gt.triangular_solve(ta, tb2, tc.0, tc.1)?
+        let x1 = gt.triangular_solve(ta, tb1, tc.0, tc.1)?
+        let loss_t = gt.add(gt.sum(gt.square(x2)?)?, gt.sum(gt.square(x1)?)?)?
+        let dt = gt.backward(loss_t)?
+        gradcheck_tol(mut gt, loss_t, ta, dt.get(ta)?, 0.002, 0.005)?
+        gradcheck_tol(mut gt, loss_t, tb2, dt.get(tb2)?, 0.002, 0.005)?
+        gradcheck_tol(mut gt, loss_t, tb1, dt.get(tb1)?, 0.002, 0.005)?
+        let da_t = gt.constant(Tensor.new([3, 3], [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.15, 0.25])?)
+        let db_t = gt.constant(Tensor.new([3, 2], [0.2, 0.1, -0.3, 0.4, 0.15, -0.25])?)
+        let jvp_x2 = gt.jvp(x2, [(ta, da_t), (tb2, db_t)])?.get(x2)?
+        let seed_t = gt.constant(Tensor.new([3, 2], [0.6, -0.4, 0.3, 0.8, -0.5, 0.2])?)
+        let vjp_t = gt.vjp(x2, seed_t)?
+        gt.forward()?
+        let lhs_d = test_dot_f64(gt.read(seed_t)?.data(), gt.read(jvp_x2)?.data())
+        let rhs_d = test_dot_f64(gt.read(vjp_t.get(ta)?)?.data(), gt.read(da_t)?.data())
+            + test_dot_f64(gt.read(vjp_t.get(tb2)?)?.data(), gt.read(db_t)?.data())
+        assert (lhs_d - rhs_d).abs() < 1e-4
+    }
+
+    // 3. Solve, Inv, and Slogdet (negative det matrix to exercise sign = -1!).
+    let gs = Graph.new()
+    let mat_t = Tensor.new([3, 3], [
+        0.5, 2.1, -0.4,
+        1.9, -0.3, 0.8,
+        -0.6, 0.7, 1.7,
+    ])?
+    let ma = gs.input(mat_t.clone())
+    let mb = gs.input(Tensor.new([3, 2], [1.0, -0.5, 0.8, 1.2, -0.3, 0.7])?)
+    let mb1 = gs.input(Tensor.new([3], [0.4, -0.9, 1.1])?)
+    let sol2 = gs.solve(ma, mb)?
+    let sol1 = gs.solve(ma, mb1)?
+    let inv_a = gs.inv(ma)?
+    let (sgn, logabsdet) = gs.slogdet(ma)?
+    let loss_s = gs.add(
+        gs.add(gs.sum(gs.square(sol2)?)?, gs.sum(gs.square(sol1)?)?)?,
+        gs.add(gs.sum(gs.square(inv_a)?)?, gs.mul(logabsdet, gs.scalar(1.3))?)?,
+    )?
+    let ds = gs.backward(loss_s)?
+    assert (try ds.get(sgn)) is .Err(.NoGradient)
+    let da_dir = gs.constant(Tensor.new([3, 3], [0.2, -0.1, 0.15, -0.2, 0.3, -0.1, 0.1, 0.2, -0.25])?)
+    let jvp_inv = gs.jvp_one(inv_a, ma, da_dir)?
+    let jvp_ld = gs.jvp_one(logabsdet, ma, da_dir)?
+    let jvp_sol = gs.jvp_one(sol2, ma, da_dir)?
+    gs.forward()?
+
+    let ref_sd = linalg_slogdet(mat_t)?
+    assert gs.read(sgn)?.item()? == ref_sd.sign
+    assert (gs.read(logabsdet)?.item()? - ref_sd.logabsdet).abs() < 1e-5
+    assert_tensor_close(mat_t.matmul(gs.read(inv_a)?.to_owned())?, Tensor.eye(3)?, 1e-4, 1e-4)
+
+    gradcheck_tol(mut gs, loss_s, ma, ds.get(ma)?, 0.003, 0.008)?
+    gradcheck_tol(mut gs, loss_s, mb, ds.get(mb)?, 0.002, 0.005)?
+    gradcheck_tol(mut gs, loss_s, mb1, ds.get(mb1)?, 0.002, 0.005)?
+    jvp_check(mut gs, inv_a, ma, da_dir, jvp_inv)?
+    jvp_check(mut gs, logabsdet, ma, da_dir, jvp_ld)?
+    jvp_check(mut gs, sol2, ma, da_dir, jvp_sol)?
+}
+
+test "Graph.qr, svd, and eigh pass forward parity, VJP gradchecks, and JVP duality across shapes" {
+    // 1. QR: square [3,3], tall [4,3] (Reduced + Complete), wide [3,4] (Reduced).
+    let qr_shapes: [(u64, u64, QrMode); 4] = [
+        (3, 3, .Reduced),
+        (4, 3, .Reduced),
+        (3, 4, .Reduced),
+        (4, 3, .Complete),
+    ]
+    let rng = std.rand.seeded(509)
+    for case in qr_shapes {
+        let m = case.0
+        let n = case.1
+        let mode = case.2
+        let g = Graph.new()
+        let a_t = Tensor.uniform([m, n], -1.0, 1.0, mut rng)?
+        let a = g.input(a_t.clone())
+        let (q, r) = g.qr(a, mode)?
+        let wq = g.constant(Tensor.uniform(g.shape(q)?, -0.8, 0.8, mut rng)?)
+        let wr = g.constant(Tensor.uniform(g.shape(r)?, -0.8, 0.8, mut rng)?)
+        // For Complete mode with m > n, use gauge-invariant Q1, R1, and Q2 @ Q2^T.
+        let loss = if mode is .Complete && m > n {
+            let q1 = g.narrow(q, 1, 0, n)?
+            let q2 = g.narrow(q, 1, n, m - n)?
+            let proj2 = g.matmul(q2, g.transpose(q2)?)?
+            let wp = g.constant(Tensor.uniform([m, m], -0.5, 0.5, mut rng)?)
+            let wq1 = g.constant(Tensor.uniform([m, n], -0.8, 0.8, mut rng)?)
+            g.add(
+                g.add(g.sum(g.mul(q1, wq1)?)?, g.sum(g.mul(r, wr)?)?)?,
+                g.sum(g.mul(proj2, wp)?)?,
+            )?
+        } else {
+            g.add(g.sum(g.mul(q, wq)?)?, g.sum(g.mul(r, wr)?)?)?
+        }
+        let da = g.backward(loss)?.get(a)?
+        let dir = g.constant(Tensor.uniform([m, n], -0.5, 0.5, mut rng)?)
+        let jvp_l = g.jvp_one(loss, a, dir)?
+        g.forward()?
+        assert_tensor_close(g.read(q)?.to_owned().matmul(g.read(r)?.to_owned())?, a_t, 1e-4, 1e-4)
+        // VJP/JVP duality on scalar loss: <da, dir> == jvp_l.
+        let dot = test_dot_f64(g.read(da)?.data(), g.read(dir)?.data())
+        assert (dot - g.read(jvp_l)?.item()?.to_f64()).abs() < 1e-3
+        gradcheck_tol(mut g, loss, a, da, 0.004, 0.01)?
+    }
+
+    // 2. SVD: square [3,3], tall [4,3] Thin/Full, wide [3,4] Thin/Full, plus s-only VJP!
+    let svd_cases: [(u64, u64, SvdMode); 5] = [
+        (3, 3, .Thin),
+        (4, 3, .Thin),
+        (3, 4, .Thin),
+        (4, 3, .Full),
+        (3, 4, .Full),
+    ]
+    for case in svd_cases {
+        let m = case.0
+        let n = case.1
+        let mode = case.2
+        let k = std.num.min(m, n)
+        let g = Graph.new()
+        let a_t = Tensor.uniform([m, n], -1.2, 1.2, mut rng)?
+        let a = g.input(a_t.clone())
+        let (u, s, vt) = g.svd(a, mode)?
+        let ws = g.constant(Tensor.uniform([k], 0.3, 1.2, mut rng)?)
+        // Use sign-invariant U[:, :k] @ diag(ws) @ Vt[:k, :] + sum(s^2) (+ null-space projector for Full).
+        let uk = if mode is .Full && m > k { g.narrow(u, 1, 0, k)? } else { u }
+        let vtk = if mode is .Full && n > k { g.narrow(vt, 0, 0, k)? } else { vt }
+        let weighted_rec = g.matmul(g.mul(uk, g.reshape(ws, [1, k])?)?, vtk)?
+        let w_rec = g.constant(Tensor.uniform([m, n], -0.6, 0.6, mut rng)?)
+        let base_loss = g.add(g.sum(g.mul(weighted_rec, w_rec)?)?, g.sum(g.square(s)?)?)?
+        let loss = if mode is .Full && m > k {
+            let u2 = g.narrow(u, 1, k, m - k)?
+            let p2 = g.matmul(u2, g.transpose(u2)?)?
+            let wp = g.constant(Tensor.uniform([m, m], -0.5, 0.5, mut rng)?)
+            g.add(base_loss, g.sum(g.mul(p2, wp)?)?)?
+        } else if mode is .Full && n > k {
+            let v2 = g.transpose(g.narrow(vt, 0, k, n - k)?)?
+            let p2 = g.matmul(v2, g.transpose(v2)?)?
+            let wp = g.constant(Tensor.uniform([n, n], -0.5, 0.5, mut rng)?)
+            g.add(base_loss, g.sum(g.mul(p2, wp)?)?)?
+        } else {
+            base_loss
+        }
+        let da = g.backward(loss)?.get(a)?
+        let dir = g.constant(Tensor.uniform([m, n], -0.5, 0.5, mut rng)?)
+        let jvp_l = g.jvp_one(loss, a, dir)?
+        g.forward()?
+        let dot = test_dot_f64(g.read(da)?.data(), g.read(dir)?.data())
+        assert (dot - g.read(jvp_l)?.item()?.to_f64()).abs() < 1e-3
+        gradcheck_tol(mut g, loss, a, da, 0.005, 0.015)?
+    }
+
+    // SVD singular-values-only VJP (including nuclear norm on AuxOutput 0 without using primary U!).
+    let g_nuc = Graph.new()
+    let an = g_nuc.input(Tensor.new([3, 2], [1.2, -0.5, 0.4, 1.5, -0.8, 0.6])?)
+    let (_, sn, _) = g_nuc.svd(an, .Thin)?
+    let nuc_loss = g_nuc.sum(sn)?
+    let dan = g_nuc.backward(nuc_loss)?.get(an)?
+    gradcheck_tol(mut g_nuc, nuc_loss, an, dan, 0.002, 0.005)?
+
+    // 3. Eigh: eigenvalues-only AND full (eigenvalues + eigenvectors) VJP & JVP!
+    let ge = Graph.new()
+    let e_mat = Tensor.new([3, 3], [
+        2.5, 0.6, -0.4,
+        0.6, -1.2, 0.8,
+        -0.4, 0.8, 0.7,
+    ])?
+    let ea = ge.input(e_mat.clone())
+    let (evals, evecs) = ge.eigh(ea)?
+    // Sign-invariant eigenvector functional: sum(W * (V @ diag(c) @ V^T)) + sum(evals^2).
+    let c_w = ge.constant(Tensor.new([1, 3], [0.5, -0.9, 1.4])?)
+    let v_proj = ge.matmul(ge.mul(evecs, c_w)?, ge.transpose(evecs)?)?
+    let w_e = ge.constant(Tensor.new([3, 3], [0.3, -0.7, 0.2, 0.5, 0.8, -0.4, -0.6, 0.1, 0.9])?)
+    let loss_e = ge.add(ge.sum(ge.square(evals)?)?, ge.sum(ge.mul(v_proj, w_e)?)?)?
+    let dea = ge.backward(loss_e)?.get(ea)?
+    let dir_e = ge.constant(Tensor.new([3, 3], [0.2, -0.3, 0.1, -0.3, 0.4, 0.2, 0.1, 0.2, -0.15])?)
+    let jvp_e = ge.jvp_one(loss_e, ea, dir_e)?
+    ge.forward()?
+    let dot_e = test_dot_f64(ge.read(dea)?.data(), ge.read(dir_e)?.data())
+    assert (dot_e - ge.read(jvp_e)?.item()?.to_f64()).abs() < 1e-3
+    gradcheck_tol(mut ge, loss_e, ea, dea, 0.003, 0.008)?
+
+    // Eigenvalues-only VJP with repeated eigenvalues (identity matrix).
+    let ge_deg = Graph.new()
+    let id_a = ge_deg.input(Tensor.eye(3)?)
+    let (id_w, _) = ge_deg.eigh(id_a)?
+    let tr_loss = ge_deg.sum(id_w)?
+    let d_id = ge_deg.backward(tr_loss)?.get(id_a)?
+    ge_deg.forward()?
+    // d(trace(A))/dA = I_3!
+    assert_tensor_close(ge_deg.read(d_id)?.to_owned(), Tensor.eye(3)?, 1e-5, 1e-5)
+}
+
+// --- 4. In-Graph Differentiable FFT Ops (Radix-2 and Bluestein) ---
+
+test "Graph.fft, ifft, rfft, irfft and pair helpers pass round-trips, gradchecks, and JVP duality" {
+    let rng = std.rand.seeded(613)
+    // Test both power-of-2 (4) and arbitrary Bluestein odd/even lengths (5, 6)!
+    let lens: [u64; 3] = [4, 5, 6]
+    for n in lens {
+        // 1. Complex FFT & IFFT on [2, n, 2] along axis 1.
+        let g = Graph.new()
+        let x_t = Tensor.uniform([2, n, 2], -1.0, 1.0, mut rng)?
+        let x = g.input(x_t.clone())
+        let fx = g.fft(x, 1)?
+        let rec = g.ifft(fx, 1)?
+        let wf = g.constant(Tensor.uniform([2, n, 2], -0.8, 0.8, mut rng)?)
+        let wi = g.constant(Tensor.uniform([2, n, 2], -0.8, 0.8, mut rng)?)
+        let loss_c = g.add(g.sum(g.mul(fx, wf)?)?, g.sum(g.mul(g.ifft(x, 1)?, wi)?)?)?
+        let dx = g.backward(loss_c)?.get(x)?
+        let dir = g.constant(Tensor.uniform([2, n, 2], -0.5, 0.5, mut rng)?)
+        let jvp_l = g.jvp_one(loss_c, x, dir)?
+        g.forward()?
+        assert_tensor_close(g.read(rec)?.to_owned(), x_t, 1e-4, 1e-4)
+        let dot = test_dot_f64(g.read(dx)?.data(), g.read(dir)?.data())
+        assert (dot - g.read(jvp_l)?.item()?.to_f64()).abs() < 1e-3
+        gradcheck_tol(mut g, loss_c, x, dx, 0.003, 0.006)?
+
+        // 2. Real RFFT & IRFFT on [2, n] along axis 1.
+        let gr = Graph.new()
+        let rx_t = Tensor.uniform([2, n], -1.0, 1.0, mut rng)?
+        let rx = gr.input(rx_t.clone())
+        let rf = gr.rfft(rx, 1)?
+        let rrec = gr.irfft(rf, 1, .Some(n))?
+        let bins = n / 2 + 1
+        let wrf = gr.constant(Tensor.uniform([2, bins, 2], -0.8, 0.8, mut rng)?)
+        let loss_rfft = gr.sum(gr.mul(rf, wrf)?)?
+        let drx = gr.backward(loss_rfft)?.get(rx)?
+        let rdir = gr.constant(Tensor.uniform([2, n], -0.5, 0.5, mut rng)?)
+        let jvp_rf = gr.jvp_one(loss_rfft, rx, rdir)?
+        gr.forward()?
+        assert_tensor_close(gr.read(rrec)?.to_owned(), rx_t, 1e-4, 1e-4)
+        let rdot = test_dot_f64(gr.read(drx)?.data(), gr.read(rdir)?.data())
+        assert (rdot - gr.read(jvp_rf)?.item()?.to_f64()).abs() < 1e-3
+        gradcheck_tol(mut gr, loss_rfft, rx, drx, 0.003, 0.006)?
+
+        // 3. Standalone IRFFT gradcheck & JVP check directly wrt complex spectrum!
+        let gi = Graph.new()
+        let spec_t = Tensor.uniform([2, bins, 2], -1.0, 1.0, mut rng)?
+        let spec = gi.input(spec_t)
+        let sig = gi.irfft(spec, 1, .Some(n))?
+        let ws = gi.constant(Tensor.uniform([2, n], -0.8, 0.8, mut rng)?)
+        let loss_i = gi.sum(gi.mul(sig, ws)?)?
+        let dspec = gi.backward(loss_i)?.get(spec)?
+        let sdir = gi.constant(Tensor.uniform([2, bins, 2], -0.5, 0.5, mut rng)?)
+        let jvp_i = gi.jvp_one(loss_i, spec, sdir)?
+        gi.forward()?
+        let idot = test_dot_f64(gi.read(dspec)?.data(), gi.read(sdir)?.data())
+        assert (idot - gi.read(jvp_i)?.item()?.to_f64()).abs() < 1e-3
+        gradcheck_tol(mut gi, loss_i, spec, dspec, 0.003, 0.006)?
+    }
+
+    // 4. Paired real/imag FFT helpers round-trip and gradcheck along axis 0.
+    let gp = Graph.new()
+    let re = gp.input(Tensor.uniform([5, 2], -1.0, 1.0, mut rng)?)
+    let im = gp.input(Tensor.uniform([5, 2], -1.0, 1.0, mut rng)?)
+    let (fre, fim) = gp.fft_pair(re, im, 0)?
+    let (rre, rim) = gp.ifft_pair(fre, fim, 0)?
+    let (r_re, r_im) = gp.rfft_pair(re, 0)?
+    let r_back = gp.irfft_pair(r_re, r_im, 0, .Some(5))?
+    let lp = gp.add(gp.sum(gp.square(fre)?)?, gp.sum(gp.square(r_im)?)?)?
+    let dp = gp.backward(lp)?
+    gp.forward()?
+    assert_tensor_close(gp.read(rre)?.to_owned(), gp.read(re)?.to_owned(), 1e-4, 1e-4)
+    assert_tensor_close(gp.read(rim)?.to_owned(), gp.read(im)?.to_owned(), 1e-4, 1e-4)
+    assert_tensor_close(gp.read(r_back)?.to_owned(), gp.read(re)?.to_owned(), 1e-4, 1e-4)
+    gradcheck_tol(mut gp, lp, re, dp.get(re)?, 0.003, 0.006)?
+    gradcheck_tol(mut gp, lp, im, dp.get(im)?, 0.003, 0.006)?
+}
+
+// --- 5. In-Graph Differentiable Sparse CSR & Structured 2:4 Ops ---
+
+test "Graph.sparse_weight/spmm and structured24_weight/structured24_matmul pass parity, VJP, and JVP" {
+    let rng = std.rand.seeded(719)
+
+    // 1. CSR sparse_weight + spmm (1D, 2D, and 3D batched).
+    let dense_s = Tensor.new([4, 5], [
+        1.2, 0.0, -0.7, 0.0, 0.4,
+        0.0, 0.0, 0.9, -1.1, 0.0,
+        0.5, -0.3, 0.0, 0.0, 1.5,
+        0.0, 0.8, 0.0, 0.6, -0.2,
+    ])?
+    let csr = CsrTensor.from_dense(dense_s, 0.0)?
+    let g = Graph.new()
+    let sw = g.sparse_weight(csr.clone())
+    assert g.values[sw.index()].is_none()
+    assert g.read_sparse(sw)?.nnz() == csr.nnz()
+
+    let x2_t = Tensor.uniform([5, 3], -0.8, 0.8, mut rng)?
+    let x1_t = Tensor.uniform([5], -0.8, 0.8, mut rng)?
+    let x3_t = Tensor.uniform([2, 5, 3], -0.8, 0.8, mut rng)?
+    let x2 = g.input(x2_t.clone())
+    let x1 = g.input(x1_t.clone())
+    let x3 = g.input(x3_t.clone())
+    let y2 = g.spmm(sw, x2)?
+    let y1 = g.spmm(sw, x1)?
+    let y3 = g.spmm(sw, x3)?
+    let loss = g.add(g.add(g.sum(g.square(y2)?)?, g.sum(g.square(y1)?)?)?, g.sum(g.square(y3)?)?)?
+    let d = g.backward(loss)?
+    let dir2 = g.constant(Tensor.uniform([5, 3], -0.5, 0.5, mut rng)?)
+    let jvp_y2 = g.jvp_one(y2, x2, dir2)?
+    g.forward()?
+
+    assert_tensor_close(g.read(y2)?.to_owned(), dense_s.matmul(x2_t)?, 1e-5, 1e-5)
+    assert_tensor_close(g.read(y1)?.to_owned(), dense_s.matmul(x1_t)?, 1e-5, 1e-5)
+    assert_tensor_close(g.read(y3)?.to_owned(), dense_s.matmul(x3_t)?, 1e-5, 1e-5)
+    let ref_dx2 = dense_s.transpose()?.matmul(dense_s.matmul(x2_t)?)?.mul(Tensor.scalar(2.0))?
+    assert_tensor_close(g.read(d.get(x2)?)?.to_owned(), ref_dx2, 1e-4, 1e-4)
+    gradcheck_tol(mut g, loss, x2, d.get(x2)?, 0.004, 0.008)?
+    gradcheck_tol(mut g, loss, x1, d.get(x1)?, 0.004, 0.008)?
+    gradcheck_tol(mut g, loss, x3, d.get(x3)?, 0.004, 0.008)?
+    jvp_check(mut g, y2, x2, dir2, jvp_y2)?
+
+    // 2. Structured 2:4 weight + structured24_matmul (1D, 2D, and 3D batched).
+    let raw_w = Tensor.uniform([6, 8], -1.0, 1.0, mut rng)?
+    let s24 = Structured24Tensor.prune(raw_w)?
+    let s24_dense = s24.to_dense()?
+
+    let gs = Graph.new()
+    let s24_node = gs.structured24_weight(s24.clone())
+    assert gs.values[s24_node.index()].is_none()
+    assert gs.read_structured24(s24_node)?.shape().eq([6, 8])
+
+    let sx_t = Tensor.uniform([2, 3, 6], -0.8, 0.8, mut rng)?
+    let sx1_t = Tensor.uniform([6], -0.8, 0.8, mut rng)?
+    let sx = gs.input(sx_t.clone())
+    let sx1 = gs.input(sx1_t.clone())
+    let sy = gs.structured24_matmul(sx, s24_node)?
+    let sy1 = gs.structured24_matmul(sx1, s24_node)?
+    let sloss = gs.add(gs.sum(gs.square(sy)?)?, gs.sum(gs.square(sy1)?)?)?
+    let sd = gs.backward(sloss)?
+    let sdir = gs.constant(Tensor.uniform([2, 3, 6], -0.5, 0.5, mut rng)?)
+    let jvp_sy = gs.jvp_one(sy, sx, sdir)?
+    gs.forward()?
+
+    let ref_sy = sx_t.matmul(s24_dense)?
+    assert_tensor_close(gs.read(sy)?.to_owned(), ref_sy, 1e-5, 1e-5)
+    assert_tensor_close(gs.read(sy1)?.to_owned(), sx1_t.matmul(s24_dense)?, 1e-5, 1e-5)
+    let ref_dsx = ref_sy.matmul(s24_dense.transpose()?)?.mul(Tensor.scalar(2.0))?
+    assert_tensor_close(gs.read(sd.get(sx)?)?.to_owned(), ref_dsx, 1e-4, 1e-4)
+    gradcheck_tol(mut gs, sloss, sx, sd.get(sx)?, 0.004, 0.008)?
+    gradcheck_tol(mut gs, sloss, sx1, sd.get(sx1)?, 0.004, 0.008)?
+    jvp_check(mut gs, sy, sx, sdir, jvp_sy)?
+}
+
+test "training mode (minimize + step) works cleanly with i64_input/index_select/reshape and bool_input/select/reshape" {
+    let table_init = Tensor.new([4, 3], [
+        0.5, -0.3, 0.2,
+        -0.4, 0.6, 0.1,
+        0.7, -0.2, -0.5,
+        0.1, 0.4, -0.6,
+    ])?
+    let w_init = Tensor.new([6, 2], [
+        0.2, -0.1,
+        0.3, 0.4,
+        -0.5, 0.2,
+        0.1, -0.3,
+        0.4, 0.5,
+        -0.2, 0.3,
+    ])?
+    let bias_init = Tensor.new([2, 3], [0.1, -0.2, 0.3, -0.1, 0.2, -0.3])?
+    let idx_t = IndexTensor.new([2], [2, 0])?
+    let mask_vals: [bool; 6] = [true, false, true, false, true, false]
+
+    // Training graph (exercises training-mode Reshape aliasing + extended-op no_alias).
+    let g = Graph.new()
+    let tbl = g.parameter(table_init.clone())
+    let w = g.parameter(w_init.clone())
+    let bias = g.parameter(bias_init.clone())
+    let tok = g.i64_input(idx_t)?
+    let mask = g.bool_input([6], mask_vals)?
+    let picked = g.index_select(tbl, tok, 0)?
+    let flat_picked = g.reshape(picked, [6])?
+    let flat_bias = g.reshape(bias, [6])?
+    let chosen = g.select(mask, flat_picked, flat_bias)?
+    let proj = g.matmul(g.reshape(chosen, [1, 6])?, w)?
+    let loss = g.mean(g.square(proj)?)?
+    g.minimize(loss, .Sgd { lr: 0.05 })?
+
+    // Reference non-training forward + explicit SGD update.
+    let gref = Graph.new()
+    let rtbl = gref.parameter(table_init)
+    let rw = gref.parameter(w_init)
+    let rbias = gref.parameter(bias_init)
+    let rtok = gref.i64_input(idx_t)?
+    let rmask = gref.bool_input([6], mask_vals)?
+    let rpicked = gref.index_select(rtbl, rtok, 0)?
+    let rchosen = gref.select(rmask, gref.reshape(rpicked, [6])?, gref.reshape(rbias, [6])?)?
+    let rproj = gref.matmul(gref.reshape(rchosen, [1, 6])?, rw)?
+    let rloss = gref.mean(gref.square(rproj)?)?
+    let rd = gref.backward(rloss)?
+    gref.forward()?
+    let expected_loss = gref.read(rloss)?.item()?
+    let expected_tbl = gref.read(rtbl)?.to_owned().sub(gref.read(rd.get(rtbl)?)?.to_owned().mul(Tensor.scalar(0.05))?)?
+    let expected_w = gref.read(rw)?.to_owned().sub(gref.read(rd.get(rw)?)?.to_owned().mul(Tensor.scalar(0.05))?)?
+    let expected_b = gref.read(rbias)?.to_owned().sub(gref.read(rd.get(rbias)?)?.to_owned().mul(Tensor.scalar(0.05))?)?
+
+    let step_loss = g.train_step()?
+    assert (step_loss - expected_loss).abs() < 1e-6
+    assert_tensor_close(g.read(tbl)?.to_owned(), expected_tbl, 1e-5, 1e-5)
+    assert_tensor_close(g.read(w)?.to_owned(), expected_w, 1e-5, 1e-5)
+    assert_tensor_close(g.read(bias)?.to_owned(), expected_b, 1e-5, 1e-5)
+}

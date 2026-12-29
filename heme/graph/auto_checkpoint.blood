@@ -1,0 +1,453 @@
+/// Automatic activation-checkpointing planner (`CheckpointPolicy`, `AutoCheckpointPlan`,
+/// `Graph.auto_checkpoint_plan`, `Graph.apply_auto_checkpoint`, `Graph.backward_auto_checkpointed`).
+namespace heme
+
+/// Strategy for selecting activation-checkpointing segment boundaries along a forward graph.
+@derive(Copy, Eq, Show)
+pub enum CheckpointPolicy {
+    /// Insert a checkpoint segment across every `N` consecutive layer blocks (`N >= 1`).
+    EveryNLayers(u64)
+    /// Insert checkpoint segments until estimated live activation memory fits within `bytes`.
+    MemoryBudgetBytes(u64)
+    /// Checkpoint only layer blocks containing compute-heavy ops (matmul, conv/window, softmax, linalg, fft).
+    HeavyOpsOnly
+}
+
+/// Planned activation-checkpointing segments and estimated activation memory savings.
+pub struct AutoCheckpointPlan {
+    pub segments: Vec<CheckpointSegment>
+    pub estimated_uncheckpointed_bytes: u64
+    pub estimated_checkpointed_bytes: u64
+    pub estimated_saved_bytes: u64
+}
+
+priv fn ac_is_multi_output_linalg(op: LinalgOp) -> bool {
+    op is .Slogdet | .Qr(_) | .Svd(_) | .Eigh
+}
+
+priv fn ac_is_rematerializable_step(step: Step) -> bool {
+    if step.dtype != .F32 { return false }
+    match step.op {
+        .Leaf(_) => true
+        .QuantizedLeaf(_) | .SparseLeaf(_) | .Structured24Leaf(_) => false
+        .Cast(_, _) => false
+        .AuxOutput(_, _) => false
+        .Linalg { op: lop, .. } => !ac_is_multi_output_linalg(lop)
+        op if step_is_control_flow(op) => false
+        _ => true
+    }
+}
+
+priv fn ac_is_heavy_op(op: Op) -> bool {
+    match op {
+        .Matmul(_, _)
+        | .QuantizedMatmul { .. }
+        | .SparseMatmul { .. }
+        | .Structured24Matmul { .. }
+        | .Unfold(_, _)
+        | .Fold(_, _)
+        | .Unfold3d(_, _)
+        | .Fold3d(_, _)
+        | .LogSoftmax(_, _)
+        | .Fft { .. } => true
+        .Linalg { op: lop, .. } => !ac_is_multi_output_linalg(lop)
+        _ => false
+    }
+}
+
+priv fn ac_step_bytes(steps: [Step], slot: u64) -> u64 {
+    if is_leaf_like(steps[slot].op) { return 0 }
+    sat_mul_u64(shape_numel(steps[slot].shape), steps[slot].dtype.byte_size())
+}
+
+priv fn ac_collect_segment_inputs(g: Graph, start: u64, end: u64) -> Vec<Node> {
+    let seen: Set<u64> = Set.new()
+    let slots: Vec<u64> = []
+    for i in start..=end {
+        let op = g.steps[i].op
+        let (ins, arity) = op_input_slots(op)
+        for k in 0..arity {
+            let s = ins[k]
+            if s < start && seen.insert(s) { slots.push(s) }
+        }
+        if step_is_control_flow(op) {
+            for s in collect_control_flow_inputs(g, op) {
+                if s < start && seen.insert(s) { slots.push(s) }
+            }
+        }
+    }
+    slots.sort()
+    [g.steps[s].node for s in slots]
+}
+
+priv fn ac_is_valid_segment_span(
+    steps: [Step],
+    last_use: [u64],
+    start: u64,
+    end: u64,
+) -> bool {
+    if start >= end { return false }
+    if is_leaf_like(steps[end].op) || !ac_is_rematerializable_step(steps[end]) { return false }
+    let interior_computed: u64 = 0
+    for k in start..end {
+        if !ac_is_rematerializable_step(steps[k]) { return false }
+        if is_leaf_like(steps[k].op) { continue }
+        interior_computed += 1
+        if last_use[k] > end { return false }
+    }
+    interior_computed > 0
+}
+
+priv fn ac_span_interior_bytes(steps: [Step], start: u64, end: u64) -> u64 {
+    let total: u64 = 0
+    for k in start..end {
+        if !is_leaf_like(steps[k].op) {
+            total = sat_add_u64(total, ac_step_bytes(steps, k))
+        }
+    }
+    total
+}
+
+priv fn ac_span_has_heavy(steps: [Step], start: u64, end: u64) -> bool {
+    for k in start..=end {
+        if ac_is_heavy_op(steps[k].op) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct LayerBlock {
+    priv start: u64
+    priv end: u64
+    priv interior_bytes: u64
+    priv has_heavy: bool
+}
+
+priv fn ac_discover_layers(
+    g: Graph,
+    loss_slot: u64,
+    reachable: [bool],
+    last_use: [u64],
+) -> Vec<LayerBlock> {
+    let steps = g.steps.view_of()
+    let has_any_heavy = for i in 0..loss_slot {
+        if reachable[i] && ac_is_rematerializable_step(steps[i]) && ac_is_heavy_op(steps[i].op) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let layers: Vec<LayerBlock> = []
+    let i: u64 = 0
+    while i < loss_slot {
+        if !reachable[i] || is_leaf_like(steps[i].op) || !ac_is_rematerializable_step(steps[i]) {
+            i += 1
+            continue
+        }
+        let start = i
+        let cur = i
+        let heavy_seen = ac_is_heavy_op(steps[cur].op)
+        let computed_in_block: u64 = 1
+        let max_interior_use: u64 = 0
+        let found_end: Option<u64> = .None
+        let hit_barrier = false
+
+        while cur + 1 < loss_slot {
+            if !is_leaf_like(steps[cur].op) && last_use[cur] > max_interior_use {
+                max_interior_use = last_use[cur]
+            }
+            if !ac_is_rematerializable_step(steps[cur + 1]) {
+                hit_barrier = true
+                break
+            }
+            cur += 1
+            if !reachable[cur] || is_leaf_like(steps[cur].op) { continue }
+            computed_in_block += 1
+            if ac_is_heavy_op(steps[cur].op) { heavy_seen = true }
+
+            // Check if the next reachable computed op begins a new heavy layer or hits a barrier.
+            let next_is_heavy = false
+            let peek = cur + 1
+            while peek < loss_slot {
+                if !ac_is_rematerializable_step(steps[peek]) {
+                    next_is_heavy = true
+                    break
+                }
+                if reachable[peek] && !is_leaf_like(steps[peek].op) {
+                    next_is_heavy = ac_is_heavy_op(steps[peek].op)
+                    break
+                }
+                peek += 1
+            }
+
+            let valid_cut = max_interior_use <= cur
+            let ready_to_cut = if has_any_heavy {
+                valid_cut && heavy_seen && computed_in_block >= 2 && (next_is_heavy || peek >= loss_slot)
+            } else {
+                valid_cut && computed_in_block >= 2
+            }
+            if ready_to_cut {
+                found_end = .Some(cur)
+                break
+            }
+        }
+
+        if found_end is .Some(end_slot) {
+            layers.push(LayerBlock {
+                start,
+                end: end_slot,
+                interior_bytes: ac_span_interior_bytes(steps, start, end_slot),
+                has_heavy: heavy_seen,
+            })
+            i = end_slot + 1
+        } else {
+            // Try closing at the last valid single-exit point before any barrier or loss_slot.
+            let fallback_end: Option<u64> = .None
+            let scan_end = if hit_barrier { cur } else { loss_slot - 1 }
+            while scan_end > start {
+                if reachable[scan_end] && ac_is_valid_segment_span(steps, last_use, start, scan_end) {
+                    fallback_end = .Some(scan_end)
+                    break
+                }
+                scan_end -= 1
+            }
+            if fallback_end is .Some(end_slot) {
+                layers.push(LayerBlock {
+                    start,
+                    end: end_slot,
+                    interior_bytes: ac_span_interior_bytes(steps, start, end_slot),
+                    has_heavy: ac_span_has_heavy(steps, start, end_slot),
+                })
+                i = end_slot + 1
+            } else {
+                i = if hit_barrier { cur + 1 } else { start + 1 }
+            }
+        }
+    }
+    layers
+}
+
+priv fn ac_make_segment(g: Graph, start: u64, end: u64) -> CheckpointSegment {
+    CheckpointSegment {
+        start,
+        end,
+        inputs: ac_collect_segment_inputs(g, start, end),
+        output: g.steps[end].node,
+    }
+}
+
+/// Analyzes the forward subgraph feeding `loss` and generates a valid activation-checkpointing
+/// plan under `policy` without mutating `g`. Every generated segment is guaranteed to be a
+/// single-exit subgraph eligible for rematerialization by `Graph.backward_checkpointed`.
+pub fn Graph.auto_checkpoint_plan(
+    g: Graph,
+    loss: Node,
+    policy: CheckpointPolicy,
+) -> AutoCheckpointPlan fails { Error } {
+    let _ = g.step(loss)?
+    if policy is .EveryNLayers(0) { fail .InvalidHyperparameter }
+
+    let limit = loss.slot + 1
+    let steps = g.steps.view_of()
+    let reachable = Vec.filled(limit, false)
+    reachable[loss.slot] = true
+    for rev in 0..limit {
+        let i = limit - 1 - rev
+        if !reachable[i] { continue }
+        let op = steps[i].op
+        let (ins, arity) = op_input_slots(op)
+        for k in 0..arity {
+            if ins[k] < limit { reachable[ins[k]] = true }
+        }
+        if step_is_control_flow(op) {
+            for s in collect_control_flow_inputs(g, op) {
+                if s < limit { reachable[s] = true }
+            }
+        }
+    }
+
+    let last_use = Vec.from_fn(limit) { i => i }
+    for j in 0..limit {
+        let op = steps[j].op
+        let (ins, arity) = op_input_slots(op)
+        for k in 0..arity {
+            let s = ins[k]
+            if s < limit && !is_leaf_like(steps[s].op) && j > last_use[s] {
+                last_use[s] = j
+            }
+        }
+        if step_is_control_flow(op) {
+            for s in collect_control_flow_inputs(g, op) {
+                if s < limit && !is_leaf_like(steps[s].op) && j > last_use[s] {
+                    last_use[s] = j
+                }
+            }
+        }
+    }
+
+    let uncheckpointed_bytes: u64 = 0
+    for i in 0..limit {
+        if reachable[i] && !is_leaf_like(steps[i].op) {
+            uncheckpointed_bytes = sat_add_u64(uncheckpointed_bytes, ac_step_bytes(steps, i))
+        }
+    }
+
+    let layers = ac_discover_layers(g, loss.slot, reachable.view_of(), last_use.view_of())
+    let segments: Vec<CheckpointSegment> = []
+
+    match policy {
+        .EveryNLayers(n) => {
+            let idx: u64 = 0
+            while idx < layers.len() {
+                let target_end = std.num.min(idx + n, layers.len()) - 1
+                let start = layers[idx].start
+                let end_idx = target_end
+                // Never merge across a non-rematerializable barrier: shrink back to the
+                // furthest valid boundary at or before target_end, else try expanding only
+                // while all steps in the span remain rematerializable.
+                while end_idx > idx
+                    && !ac_is_valid_segment_span(steps, last_use.view_of(), start, layers[end_idx].end) {
+                    end_idx -= 1
+                }
+                let end = layers[end_idx].end
+                if ac_is_valid_segment_span(steps, last_use.view_of(), start, end) {
+                    segments.push(ac_make_segment(g, start, end))
+                }
+                idx = end_idx + 1
+            }
+        }
+        .HeavyOpsOnly => {
+            for blk in layers {
+                if blk.has_heavy && blk.interior_bytes > 0
+                    && ac_is_valid_segment_span(steps, last_use.view_of(), blk.start, blk.end) {
+                    segments.push(ac_make_segment(g, blk.start, blk.end))
+                }
+            }
+        }
+        .MemoryBudgetBytes(budget) => {
+            if uncheckpointed_bytes > budget && !layers.is_empty() {
+                // First try checkpointing individual highest-memory layers.
+                let order = Vec.from_fn(layers.len()) { i => i }
+                for a in 0..order.len() {
+                    let best = a
+                    for b in a + 1..order.len() {
+                        if layers[order[b]].interior_bytes > layers[order[best]].interior_bytes {
+                            best = b
+                        }
+                    }
+                    if best != a { order.swap(a, best) }
+                }
+
+                let selected = Vec.filled(layers.len(), false)
+                let est_live = uncheckpointed_bytes
+                for k in 0..order.len() {
+                    if est_live <= budget { break }
+                    let li = order[k]
+                    if layers[li].interior_bytes == 0 { continue }
+                    if ac_is_valid_segment_span(steps, last_use.view_of(), layers[li].start, layers[li].end) {
+                        selected[li] = true
+                        est_live = if est_live > layers[li].interior_bytes {
+                            est_live - layers[li].interior_bytes
+                        } else {
+                            0
+                        }
+                    }
+                }
+
+                // If budget is still exceeded, merge adjacent selected layers into coarser segments
+                // so boundary activations between merged layers are also reclaimed.
+                let idx: u64 = 0
+                while idx < layers.len() {
+                    if !selected[idx] {
+                        idx += 1
+                        continue
+                    }
+                    let start = layers[idx].start
+                    let end_idx = idx
+                    while est_live > budget && end_idx + 1 < layers.len() && selected[end_idx + 1] {
+                        let cand_end = layers[end_idx + 1].end
+                        if ac_is_valid_segment_span(steps, last_use.view_of(), start, cand_end) {
+                            let boundary_saved = ac_step_bytes(steps, layers[end_idx].end)
+                            end_idx += 1
+                            est_live = if est_live > boundary_saved { est_live - boundary_saved } else { 0 }
+                        } else {
+                            break
+                        }
+                    }
+                    segments.push(ac_make_segment(g, start, layers[end_idx].end))
+                    idx = end_idx + 1
+                }
+            }
+        }
+    }
+
+    let saved: u64 = 0
+    for seg in segments {
+        saved = sat_add_u64(saved, ac_span_interior_bytes(steps, seg.start, seg.end))
+    }
+    let checkpointed_bytes = if uncheckpointed_bytes >= saved {
+        uncheckpointed_bytes - saved
+    } else {
+        0
+    }
+
+    AutoCheckpointPlan {
+        segments,
+        estimated_uncheckpointed_bytes: uncheckpointed_bytes,
+        estimated_checkpointed_bytes: checkpointed_bytes,
+        estimated_saved_bytes: saved,
+    }
+}
+
+/// Computes an `AutoCheckpointPlan` for `loss` under `policy` and inserts all planned
+/// `CheckpointSegment`s onto `g`.
+pub fn Graph.apply_auto_checkpoint(
+    mut g: Graph,
+    loss: Node,
+    policy: CheckpointPolicy,
+) -> AutoCheckpointPlan fails { Error } {
+    let plan = g.auto_checkpoint_plan(loss, policy)?
+    for seg in plan.segments {
+        g.record_segment(seg.clone())?
+    }
+    plan
+}
+
+priv fn ac_loss_uses_aux_output(g: Graph, loss: Node) -> bool {
+    let limit = loss.slot + 1
+    let steps = g.steps.view_of()
+    let reachable = Vec.filled(limit, false)
+    reachable[loss.slot] = true
+    for rev in 0..limit {
+        let i = limit - 1 - rev
+        if !reachable[i] { continue }
+        let op = steps[i].op
+        if op is .AuxOutput(_, _) { return true }
+        let (ins, arity) = op_input_slots(op)
+        for k in 0..arity {
+            if ins[k] < limit { reachable[ins[k]] = true }
+        }
+        if step_is_control_flow(op) {
+            for s in collect_control_flow_inputs(g, op) {
+                if s < limit { reachable[s] = true }
+            }
+        }
+    }
+    false
+}
+
+/// Convenience helper combining `Graph.apply_auto_checkpoint` and `Graph.backward_checkpointed`.
+/// Falls back cleanly to `Graph.backward(loss)` when no safe checkpoint segments are selected
+/// or when `loss` depends on multi-output `.AuxOutput` nodes.
+pub fn Graph.backward_auto_checkpointed(
+    mut g: Graph,
+    loss: Node,
+    policy: CheckpointPolicy,
+) -> Gradients fails { Error } {
+    let plan = g.apply_auto_checkpoint(loss, policy)?
+    if plan.segments.is_empty() || ac_loss_uses_aux_output(g, loss) {
+        return g.backward(loss)?
+    }
+    g.backward_checkpointed(loss)?
+}
