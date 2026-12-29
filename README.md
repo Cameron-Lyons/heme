@@ -2,8 +2,9 @@
 
 Heme is an MIT-licensed tensor and neural network library for
 [Blood](https://github.com/anomalyco/blood). Use eager tensors for calculations
-or record a graph once and reuse it for inference, reverse-mode differentiation
-and training. The same graph runs on the CPU or an optional CUDA backend
+or record a graph once and reuse it for inference, reverse- and forward-mode
+differentiation, training, and model export. The same graph runs on single- or
+multi-threaded CPU or an optional CUDA/HAL backend
 [verified on Tesla T4, L4 and A100 GPUs](#cuda-verification-and-benchmarks).
 
 ## Try it
@@ -100,15 +101,19 @@ skip the training operations.
 
 | Area | Operations |
 | --- | --- |
-| [Tensors](docs/guide.md#tensors) | Dense row-major `f32`, scalars, broadcasting, reshape, permutations, dot products, batched matrix multiplication, reductions and stable softmax |
-| [Differentiation](docs/guide.md#differentiation) | Reverse mode, explicit vector–Jacobian products, higher derivatives, gradient accumulation on shared paths and detachment |
-| [Networks](docs/guide.md#layers-and-losses) | Linear layers, NHWC convolutions, average pooling, layer normalization, full and causal multi-head attention, activations and losses |
-| [Training](docs/guide.md#training) | Seeded initialization, SGD with momentum, Adam, decoupled weight decay and SafeTensors checkpoints |
-| [CUDA](docs/cuda.md) | Device-resident sessions, cuBLAS matrix products and custom kernels for the other graph operations |
+| [Tensors & dtypes](docs/guide.md#tensors) | Dense row-major `f32`, `IndexTensor`, `MaybeEmptyTensor`, 9-dtype `TypedTensor` (bit-exact `f16`/`bf16`), `QuantizedTensor` (int8/uint8/int4 & per-channel), initializers, broadcasting, permutations, batched SIMD `matmul`, reductions, indexing (`gather`, `scatter_add`, `index_select`, `index_add`, `topk`), structural ops (`slice`, `concat`, `stack`, `pad`, `tile`, `repeat_interleave`), and eager NN parity |
+| [Differentiation](docs/guide.md#differentiation) | Reverse-mode `backward`/`vjp`, forward-mode `jvp`/`jvp_one` (composable for HVPs), higher derivatives, gradient accumulation, `detach`, parameter freezing, and activation checkpointing (`checkpoint_segment`, `backward_checkpointed`) |
+| [Networks](docs/guide.md#layers-and-losses) | `Linear`, `Sequential`, `LayerNorm`, `RMSNorm`, `BatchNorm1d`/`2d`, `GroupNorm`, `InstanceNorm`, `Dropout`, `Conv1d`/`2d`/`3d` (grouped/depthwise/dilated), `ConvTranspose2d`, `AvgPool2d`/`MaxPool2d`/`AdaptiveAvgPool2d`, `Upsample2d`, `Embedding`, RoPE, `SwiGLU`, `MultiHeadAttention` (self/cross/GQA/MQA + `KvCache`), `TransformerBlock`, `RNN`/`GRU`/`LSTM`, 10 activations, and 10 losses |
+| [Training & data](docs/guide.md#training) | `Sgd` (Nesterov), `Adam`/`AdamW` (AMSGrad), `Rmsprop`, `Adagrad`, `Lion`, `Muon`, `Lbfgs`, mutable LR & `LrSchedule`/`ReduceOnPlateau`, `GradClip`, `ParamGroup` & `split_weight_decay_groups`, gradient accumulation, `MultiOptimizerStep`, `Ema`, `AmpTrainer`/`GradScaler`, `TensorDataset`/`DataLoader`, and classification/LM metrics |
+| [Runtime & inspection](docs/guide.md#runtime-and-inspection) | `DynamicGraph` shape LRU cache, traceable `cond`/`while_loop`/`scan`, lifetime CPU buffer pooling (`plan_memory`, `forward_pooled`), multi-threaded `forward_parallel`/`train_step_parallel`/`DataParallelCpu`, `Graph.summary()`, `Graph.to_dot()`, and `Graph.profile()` |
+| [Checkpoints & I/O](docs/guide.md#checkpoints-and-interchange) | CRC32-validated Heme checkpoints, scoped `StateDict`, generic SafeTensors v1 (`SafeTensorsFile`, all 9 dtypes), GGUF v3 (`GgufFile`, `Q8_0`/`Q4_0` block quantization), and pure-Blood ONNX opset 18 export/import |
+| [CUDA & HAL](docs/cuda.md) | ABI v2 device-resident `Session`, cuBLAS/cuBLASLt with `PedanticF32`/`Tf32`/`Fp16`/`Bf16` Tensor Core math modes, opt-in device buffer pool, pluggable `HalRegistry`, and multi-device `DistributedSession` |
 
-Graphs have fixed shapes with positive axis lengths. The CPU allocates
-results on first use and reuses them across steps. CUDA supports up to 16
-axes and shares device storage across reshapes.
+Graphs have fixed shapes with positive axis lengths (with `DynamicGraph` for
+variable shapes and `MaybeEmptyTensor` for zero-length interchange). The CPU
+allocates results on first use and reuses them across steps, or packs live
+intervals via `forward_pooled`. CUDA supports up to 16 axes and shares device
+storage across reshapes.
 
 Run `make bench` to time nine CPU workloads on your machine. See the
 [benchmark results and methodology](docs/performance.md), [API guide](docs/guide.md)
@@ -119,19 +124,22 @@ and [CUDA setup](docs/cuda.md).
 ```text
 heme/                     Core pure-Blood library (`heme` package)
 ├── error.blood           Unified recoverable error taxonomy
-├── tensor/               Dense f32 storage, strides, elementwise, reductions, SIMD GEMM, sliding windows
-├── graph/                Static graph IR, op builders, reverse-mode autodiff, CPU plan/fusion/runtime, SIMD fused kernels
-├── nn/                   Linear, LayerNorm, Conv2d, AvgPool2d, SelfAttention, Sequential, losses
-├── train/                SGD/Adam/AdamW optimizers and SafeTensors checkpoints
+├── tensor/               Dense f32, multi-dtype/quantization/GradScaler, elementwise, reductions, indexing, structural, SIMD GEMM, sliding windows
+├── graph/                Static graph IR, op builders, VJP/JVP autodiff, CPU plan/fusion/runtime, dynamic shapes/control flow, memory pooling/checkpointing, parallel CPU, inspection/profiling
+├── nn/                   Linear, Sequential, activations, normalization/Dropout, Conv1d/2d/3d/Transpose/pooling/upsample, attention/Transformer/RoPE/KvCache, RNN/GRU/LSTM, initializers, losses, eager parity
+├── train/                Optimizers (SGD/Adam/RMSprop/Adagrad/Lion/Muon/L-BFGS), EMA, AMP, LR schedulers, DataLoader, metrics, StateDict, checkpoints
+├── io/                   Generic SafeTensors v1, GGUF v3 (Q8_0/Q4_0), and pure-Blood ONNX opset 18 codecs
 └── property_tests.blood  Randomized cross-subsystem property tests
 
-cuda/                     Optional NVIDIA GPU backend (`heme.cuda` package)
-├── abi.blood             Blood mirror of native/api.h status codes, opcodes and FFI service
+cuda/                     Optional NVIDIA GPU & pluggable HAL backend (`heme.cuda` package)
+├── abi.blood             Blood mirror of native/api.h ABI v2 status codes, opcodes, math modes, and FFI service
 ├── plan.blood            Physical device slot assignment and reshape aliasing
 ├── lower.blood           Graph-to-HemeSpec schedule lowering
-├── session.blood         Linear GPU session lifecycle and host transfers
-├── bridge.c              Thin C11 dlopen/dlsym loader
-├── native/               CUDA runtime, cuBLAS/cuBLASLt dispatch, DAG scheduler, Graph cache, fusion/ and kernels/
+├── session.blood         Linear GPU Session lifecycle, in-place LR/mode updates, math modes, and host transfers
+├── hal.blood             Pluggable HAL device discovery (`device_count`, `device_info`, `probe_devices`, `HalRegistry`)
+├── distributed.blood     Multi-device `DistributedSession` with tree AllReduce synchronization
+├── bridge.c              Thin C11 dlopen/dlsym ABI v2 loader
+├── native/               CUDA runtime, cuBLAS/cuBLASLt Tensor Core dispatch, buffer pool (`pool.hpp`), DAG scheduler, Graph cache, fusion/ and kernels/
 └── tests/                Host-side reference backend, cuBLAS layout and C++20 kernel tests
 
 examples/                 Runnable demos, CPU benchmarks and CPU–GPU parity harness

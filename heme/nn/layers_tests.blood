@@ -1,5 +1,98 @@
-/// Unit tests for `Linear`, `LayerNorm`, `Sequential`, and shared parameter gradients.
+/// Unit and cross-subsystem integration tests for `Linear`, `LayerNorm`, `Layer`, and `Sequential`.
 namespace heme
+
+priv fn layers_test_close(a: Tensor, b: Tensor, tol: f32) -> bool {
+    if !a.shape().eq(b.shape()) { return false }
+    let xs = a.data()
+    let ys = b.data()
+    for i in 0..xs.len() {
+        if (xs[i] - ys[i]).abs() > tol { return false }
+    }
+    true
+}
+
+priv fn layers_test_max_diff(a: Tensor, b: Tensor) -> f32 {
+    assert a.shape().eq(b.shape())
+    let xs = a.data()
+    let ys = b.data()
+    let peak: f32 = 0.0
+    for i in 0..xs.len() {
+        let diff = (xs[i] - ys[i]).abs()
+        if diff > peak { peak = diff }
+    }
+    peak
+}
+
+priv fn layers_test_build_transformer(
+    mut g: Graph,
+    batch: u64,
+    seq_len: u64,
+    dropout_prob: f32,
+    seed: u64,
+) -> (Node, Node) fails { Error } {
+    let rng = std.rand.seeded(seed)
+    let tokens = g.data(Tensor.zeros([batch, seq_len])?)
+    g.name_node(tokens, "tokens")?
+
+    let emb = g.with_scope<Embedding, Error>("embed") { mut g =>
+        let table = Embedding.new(mut g, 8, 8, mut rng)?
+        g.name_node(table.weight, "weight")?
+        table
+    }?
+
+    let block = g.with_scope<TransformerBlock, Error>("block0") { mut g =>
+        let cfg = TransformerConfig {
+            dim: 8,
+            num_heads: 2,
+            num_kv_heads: .Some(1),
+            hidden_dim: 16,
+            norm: .RmsNorm,
+            ffn: .SwiGlu,
+            norm_epsilon: 1.0e-5,
+            dropout: dropout_prob,
+            bias: false,
+        }
+        let blk = TransformerBlock.new(mut g, cfg, mut rng)?
+        if blk.norm1 is .Rms(rn1) { g.name_node(rn1.scale, "norm1.scale")? }
+        g.name_node(blk.attn.query.weight, "attn.q")?
+        g.name_node(blk.attn.key.weight, "attn.k")?
+        g.name_node(blk.attn.value.weight, "attn.v")?
+        g.name_node(blk.attn.output.weight, "attn.o")?
+        if blk.norm2 is .Rms(rn2) { g.name_node(rn2.scale, "norm2.scale")? }
+        if blk.ffn is .SwiGlu(sw) {
+            g.name_node(sw.gate_proj.weight, "ffn.gate")?
+            g.name_node(sw.up_proj.weight, "ffn.up")?
+            g.name_node(sw.down_proj.weight, "ffn.down")?
+        }
+        blk
+    }?
+
+    let (final_norm, head_proj) = g.with_scope<(RMSNorm, Linear), Error>("head") { mut g =>
+        let norm = RMSNorm.new(mut g, 8, 1.0e-5)?
+        g.name_node(norm.scale, "norm.scale")?
+        let proj = Linear.new(mut g, 8, 4, mut rng)?
+        g.name_node(proj.weight, "proj.weight")?
+        g.name_node(proj.bias, "proj.bias")?
+        (norm, proj)
+    }?
+
+    let flat_tokens = g.reshape(tokens, [batch * seq_len])?
+    let flat_emb = emb.forward(mut g, flat_tokens)?
+    let hidden = g.reshape(flat_emb, [batch, seq_len, 8])?
+    let rope = RotaryCache.new(seq_len, 4, 10000.0)?
+    let transformed = block.forward_with_rope(mut g, hidden, .Causal, rope)?
+    let normalized = final_norm.forward(mut g, transformed)?
+    let pooled = g.squeeze(g.mean_axis(normalized, 1)?, 1)?
+    let head_layers: Vec<Layer> = if dropout_prob > 0.0 {
+        let drop = Dropout.new(mut g, dropout_prob, seed + 17)?
+        [.Dropout(drop), .Linear(head_proj)]
+    } else {
+        [.Linear(head_proj)]
+    }
+    let head_seq = Sequential { layers: move head_layers }
+    let logits = head_seq.forward(mut g, pooled)?
+    (tokens, logits)
+}
 
 test "sequential modules share parameters across applications" {
     let g = Graph.new()
@@ -28,4 +121,399 @@ test "layer normalization is stable on constant input and differentiable" {
     let d = g.backward(loss)?
     gradcheck(mut g, loss, x, d.get(x)?)?
     gradcheck(mut g, loss, layer.scale, d.get(layer.scale)?)?
+}
+
+test "sequential executes new activation, normalization, and dropout variants" {
+    // 1. Parity between Sequential variants and direct composition in eval mode + gradcheck.
+    let g = Graph.new()
+    let rng = std.rand.seeded(101)
+    let linear1 = Linear.new(mut g, 4, 4, mut rng)?
+    let rms = RMSNorm.new(mut g, 4, 1.0e-5)?
+    let bn1 = BatchNorm1d.new(mut g, 4, 0.2, 1.0e-5)?
+    let bn1_scale = bn1.scale
+    let bn1_mean = bn1.running_mean
+    let bn1_var = bn1.running_var
+    let drop = Dropout.new(mut g, 0.5, 77)?
+    let linear2 = Linear.new(mut g, 4, 3, mut rng)?
+
+    let x = g.input(Tensor.new([3, 4], [
+        0.4, -0.7, 1.2, -0.3,
+        -0.9, 0.6, -0.4, 1.1,
+        0.8, 0.2, -1.1, 0.5,
+    ])?)
+
+    let model = Sequential {
+        layers: [
+            .Linear(linear1),
+            .RmsNorm(rms),
+            .Gelu,
+            .BatchNorm1d(move bn1),
+            .LeakyRelu(0.1),
+            .Elu(1.0),
+            .Mish,
+            .Hardswish,
+            .Dropout(drop),
+            .Linear(linear2),
+        ],
+    }
+    let seq_out = model.forward(mut g, x)?
+
+    // Reference direct forward using the exact same layers and eval-mode identity for Dropout.
+    let h = linear1.forward(mut g, x)?
+    h = rms.forward(mut g, h)?
+    h = g.gelu(h)?
+    let bn_ref = g.mul(g.sub(h, bn1_mean)?, g.rsqrt(g.add(bn1_var, g.scalar(1.0e-5))?)?)?
+    h = g.add(g.mul(bn_ref, bn1_scale)?, g.scalar(0.0))?
+    h = g.leaky_relu(h, 0.1)?
+    h = g.elu(h, 1.0)?
+    h = g.mish(h)?
+    h = g.hardswish(h)?
+    let ref_out = linear2.forward(mut g, h)?
+
+    // Verify train vs eval mode switching for Dropout and BatchNorm1d.
+    g.eval()
+    g.forward_to(ref_out)?
+    let eval_seq_0 = g.read(seq_out)?.to_owned()
+    let eval_ref = g.read(ref_out)?.to_owned()
+    assert layers_test_close(eval_seq_0, eval_ref, 1.0e-5)
+
+    // Advancing RNG in eval mode must leave outputs unchanged.
+    g.advance_rng()?
+    g.forward_to(seq_out)?
+    assert layers_test_close(g.read(seq_out)?.to_owned(), eval_seq_0, 0.0)
+
+    // In train mode, Dropout + batch statistics alter output and advance_rng changes the mask.
+    g.train()
+    g.forward_to(seq_out)?
+    let train_seq_0 = g.read(seq_out)?.to_owned()
+    assert !layers_test_close(train_seq_0, eval_seq_0, 1.0e-4)
+
+    g.advance_rng()?
+    g.forward_to(seq_out)?
+    let train_seq_1 = g.read(seq_out)?.to_owned()
+    assert !layers_test_close(train_seq_1, train_seq_0, 1.0e-4)
+
+    // Verify differentiability of the full Sequential stack in eval mode.
+    g.eval()
+    let loss = g.mean(seq_out)?
+    let grads = g.backward(loss)?
+    gradcheck(mut g, loss, x, grads.get(x)?)?
+    gradcheck(mut g, loss, rms.scale, grads.get(rms.scale)?)?
+    gradcheck(mut g, loss, bn1_scale, grads.get(bn1_scale)?)?
+
+    // Verify BatchNorm1d running stats update during train_step and freeze in eval mode.
+    let g_bn = Graph.new()
+    let bx = g_bn.data(Tensor.new([4, 2], [
+        1.0, 10.0,
+        3.0, 12.0,
+        5.0, 14.0,
+        7.0, 16.0,
+    ])?)
+    let bt = g_bn.data(Tensor.zeros([4, 2])?)
+    let bn = BatchNorm1d.new(mut g_bn, 2, 0.5, 1.0e-5)?
+    let rm_node = bn.running_mean
+    let rv_node = bn.running_var
+    let bn_seq = Sequential { layers: [.BatchNorm1d(move bn), .Gelu] }
+    let by = bn_seq.forward(mut g_bn, bx)?
+    let bloss = g_bn.mse(by, bt)?
+    g_bn.minimize(bloss, .Sgd { lr: 0.01 })?
+
+    g_bn.train()
+    let _ = g_bn.train_step()?
+    let mean_after = g_bn.read(rm_node)?.to_owned()
+    let var_after = g_bn.read(rv_node)?.to_owned()
+    // Batch means are [4.0, 13.0]; with momentum 0.5 from 0.0 -> [2.0, 6.5].
+    assert (mean_after.data()[0] - 2.0).abs() < 1.0e-4
+    assert (mean_after.data()[1] - 6.5).abs() < 1.0e-4
+    assert var_after.data()[0] > 1.5
+
+    // In eval mode, forward_to uses running stats and leaves running buffers frozen.
+    g_bn.eval()
+    g_bn.forward_to(by)?
+    assert layers_test_close(g_bn.read(rm_node)?.to_owned(), mean_after, 0.0)
+    assert layers_test_close(g_bn.read(rv_node)?.to_owned(), var_after, 0.0)
+}
+
+test "sequential executes 2d vision normalization and pooling variants" {
+    let g = Graph.new()
+    let rng = std.rand.seeded(202)
+    let conv = Conv2d.new(mut g, 2, 4, Window { height: 3, width: 3, padding: 1 }, mut rng)?
+    let bn2 = BatchNorm2d.new(mut g, 4, 0.5, 1.0e-5)?
+    let bn2_mean = bn2.running_mean
+    let bn2_scale = bn2.scale
+    let gn = GroupNorm.new(mut g, 2, 4, 1.0e-5)?
+    let inorm = InstanceNorm.new(mut g, 4, 1.0e-5)?
+    let adaptive = AdaptiveAvgPool2d.new(1, 1)?
+    let head = Linear.new(mut g, 4, 3, mut rng)?
+
+    let image_vals = Vec.from_fn(2 * 4 * 4 * 2) { i =>
+        let centered = (i % 13).to_f32() - 6.0
+        centered * 0.17 + (i / 13).to_f32() * 0.09 + 0.05
+    }
+    let x = g.input(Tensor.from_vec([2, 4, 4, 2], move image_vals)?)
+
+    let model = Sequential {
+        layers: [
+            .Conv2d(conv),
+            .GroupNorm(gn),
+            .Gelu,
+            .InstanceNorm(inorm),
+            .Mish,
+            .BatchNorm2d(move bn2),
+            .MaxPool2d(Window { height: 2, width: 2, stride: 2 }),
+            .AdaptiveAvgPool2d(adaptive),
+            .Flatten,
+            .Linear(head),
+        ],
+    }
+    let out = model.forward(mut g, x)?
+    assert g.shape(out)?.eq([2, 3])
+
+    // Verify finite output and differentiability through every 2D layer in eval mode.
+    g.eval()
+    let loss = g.mean(out)?
+    let grads = g.backward(loss)?
+    gradcheck(mut g, loss, bn2_scale, grads.get(bn2_scale)?)?
+    gradcheck(mut g, loss, gn.scale, grads.get(gn.scale)?)?
+    gradcheck(mut g, loss, inorm.scale, grads.get(inorm.scale)?)?
+    gradcheck(mut g, loss, head.weight, grads.get(head.weight)?)?
+
+    // Verify BatchNorm2d running stats update during training and switch output between modes.
+    let target = g.data(Tensor.zeros([2, 3])?)
+    let train_loss = g.mse(out, target)?
+    g.minimize(train_loss, .Adam { lr: 0.01 })?
+    g.train()
+    let _ = g.train_step()?
+    let updated_mean = g.read(bn2_mean)?.to_owned()
+    let any_nonzero = false
+    for v in updated_mean.data() {
+        if v.abs() > 1.0e-6 { any_nonzero = true }
+    }
+    assert any_nonzero
+
+    g.train()
+    g.forward_to(out)?
+    let train_out = g.read(out)?.to_owned()
+    g.eval()
+    g.forward_to(out)?
+    let eval_out = g.read(out)?.to_owned()
+    assert !layers_test_close(train_out, eval_out, 1.0e-5)
+}
+
+test "end-to-end transformer training, ema, inspection, pooled forward, and io round-trips" {
+    let batch: u64 = 4
+    let seq_len: u64 = 4
+    let g = Graph.new()
+    let (tokens, logits) = layers_test_build_transformer(mut g, batch, seq_len, 0.25, 303)?
+    let targets = g.data(Tensor.zeros([batch, 4])?)
+    g.name_node(targets, "targets")?
+    let loss = g.cross_entropy(logits, targets)?
+
+    // Named scoped parameters are registered and discoverable.
+    assert g.named_parameters().len() == 13
+    let _ = g.parameter_by_name("embed.weight")?
+    let _ = g.parameter_by_name("block0.attn.q")?
+    let _ = g.parameter_by_name("block0.ffn.gate")?
+    let _ = g.parameter_by_name("head.proj.weight")?
+
+    // Split 2D weights (decayed) from 1D scales/biases (undecayed).
+    let groups = split_weight_decay_groups(
+        g,
+        .Adam { lr: 0.04, weight_decay: 0.01 },
+        .Adam { lr: 0.04, weight_decay: 0.0 },
+    )
+    assert groups.len() == 2
+    assert groups[0].params.len() == 9
+    assert groups[1].params.len() == 4
+
+    g.minimize_groups(
+        loss,
+        groups,
+        TrainConfig { clip: .Norm { max_norm: 1.0 } },
+    )?
+
+    // Separable sequence dataset: each class owns a distinct pair of tokens.
+    let all_features = Tensor.new([8, 4], [
+        0.0, 1.0, 0.0, 1.0,
+        2.0, 3.0, 2.0, 3.0,
+        4.0, 5.0, 4.0, 5.0,
+        6.0, 7.0, 6.0, 7.0,
+        1.0, 0.0, 1.0, 0.0,
+        3.0, 2.0, 3.0, 2.0,
+        5.0, 4.0, 5.0, 4.0,
+        7.0, 6.0, 7.0, 6.0,
+    ])?
+    let all_labels: [u64; 8] = [0, 1, 2, 3, 0, 1, 2, 3]
+    let all_targets = Tensor.one_hot(all_labels, 4)?
+    let dataset = TensorDataset.new(all_features.clone(), .Some(all_targets.clone()))?
+    let loader = DataLoader.new(
+        move dataset,
+        batch,
+        DataLoader.Options { shuffle: true, drop_last: true },
+    )?
+    assert loader.num_batches() == 2
+
+    let schedule = LrSchedule.WarmupCosine {
+        base_lr: 0.06,
+        min_lr: 0.01,
+        warmup_steps: 2,
+        total_steps: 24,
+    }
+    let ema = Ema.new(g, 0.8)?
+    let data_rng = std.rand.seeded(909)
+
+    let eval_batch_x = Tensor.new([4, 4], [
+        0.0, 1.0, 0.0, 1.0,
+        2.0, 3.0, 2.0, 3.0,
+        4.0, 5.0, 4.0, 5.0,
+        6.0, 7.0, 6.0, 7.0,
+    ])?
+    let eval_batch_labels: [u64; 4] = [0, 1, 2, 3]
+    let eval_batch_y = Tensor.one_hot(eval_batch_labels, 4)?
+
+    g.eval()
+    g.assign(tokens, eval_batch_x.clone())?
+    g.assign(targets, eval_batch_y.clone())?
+    g.forward_to(loss)?
+    let initial_eval_loss = g.read(loss)?.item()?
+
+    // Train for 12 epochs (24 mini-batches) with LR scheduling, gradient norm clipping, and EMA.
+    g.train()
+    let step_idx: u64 = 0
+    for _ in 0..12 {
+        loader.reset(mut data_rng)
+        while loader.next_batch() is .Some(pair) {
+            let lr = schedule.lr_at(step_idx)?
+            g.set_lr(lr)?
+            g.assign(tokens, move pair.0)?
+            let .Some(target_batch) = pair.1 else { fail Error.IncompatibleShapes }
+            g.assign(targets, move target_batch)?
+            let step_loss = g.train_step()?
+            assert step_loss.is_finite()
+            ema.update(g)?
+            step_idx += 1
+        }
+    }
+    assert step_idx == 24
+    assert ema.updates() == 24
+
+    // Verify Dropout switches cleanly between train and eval modes on the trained model.
+    g.assign(tokens, eval_batch_x.clone())?
+    g.assign(targets, eval_batch_y.clone())?
+
+    g.eval()
+    g.forward_to(logits)?
+    let eval_logits_0 = g.read(logits)?.to_owned()
+    g.advance_rng()?
+    g.forward_to(logits)?
+    assert layers_test_close(g.read(logits)?.to_owned(), eval_logits_0, 0.0)
+
+    g.train()
+    g.forward_to(logits)?
+    let train_logits_0 = g.read(logits)?.to_owned()
+    assert !layers_test_close(train_logits_0, eval_logits_0, 1.0e-5)
+
+    // Evaluate with accuracy and perplexity under live weights and EMA weights.
+    g.eval()
+    g.forward_to(loss)?
+    let trained_eval_loss = g.read(loss)?.item()?
+    assert trained_eval_loss < initial_eval_loss
+    let trained_logits = g.read(logits)?.to_owned()
+    let trained_acc = accuracy(trained_logits, eval_batch_labels)?
+    let trained_ppl = perplexity(trained_eval_loss)?
+    assert trained_acc >= 0.75
+    assert trained_ppl >= 1.0 && trained_ppl < perplexity(initial_eval_loss)?
+
+    let live_embed = g.read(g.parameter_by_name("embed.weight")?)?.to_owned()
+    ema.apply_to(mut g)?
+    assert ema.is_applied()
+    g.forward_to(loss)?
+    let ema_eval_loss = g.read(loss)?.item()?
+    assert ema_eval_loss.is_finite() && ema_eval_loss < initial_eval_loss
+    let ema_acc = accuracy(g.read(logits)?.to_owned(), eval_batch_labels)?
+    let ema_ppl = perplexity(ema_eval_loss)?
+    assert ema_acc >= 0.75
+    assert ema_ppl >= 1.0
+    ema.restore(mut g)?
+    assert !ema.is_applied()
+    assert layers_test_close(g.read(g.parameter_by_name("embed.weight")?)?.to_owned(), live_embed, 0.0)
+
+    // Graph inspection: summary() and to_dot().
+    let summary = g.summary()
+    assert summary.parameter_tensors == 13
+    assert summary.parameter_count > 500
+    assert summary.estimated_flops > 0
+    assert !summary.to_string().is_empty()
+    let dot = g.to_dot()
+    assert std.text.contains(dot, "digraph heme_graph")
+    assert std.text.contains(dot, "embed.weight")
+    assert std.text.contains(dot, "head.proj.weight")
+    assert std.text.contains(dot, "update")
+
+    // Memory-pooled execution matches standard forward_to in eval mode.
+    g.eval()
+    g.forward_to(logits)?
+    let expected_logits = g.read(logits)?.to_owned()
+    let pooled_outputs = g.forward_pooled([logits])?
+    assert pooled_outputs.len() == 1
+    assert layers_test_close(pooled_outputs[0], expected_logits, 1.0e-5)
+
+    // External SafeTensors v1 export in BF16 and strict import into a fresh inference graph.
+    let st_bytes = g.export_safetensors(.BF16)?
+    let st_file = SafeTensorsFile.decode(st_bytes)?
+    let .Some(st_embed) = st_file.get("embed.weight") else { fail Error.UnknownParameter }
+    assert st_embed.dtype() == .BF16
+
+    let g_st = Graph.new()
+    let (st_tokens, st_logits) = layers_test_build_transformer(mut g_st, batch, seq_len, 0.0, 999)?
+    let st_report = g_st.import_safetensors(st_bytes, .Strict)?
+    assert st_report.loaded.len() == 13
+    assert st_report.missing.is_empty()
+    assert st_report.unexpected.is_empty()
+    g_st.assign(st_tokens, eval_batch_x.clone())?
+    g_st.forward_to(st_logits)?
+    let st_out = g_st.read(st_logits)?.to_owned()
+    assert layers_test_max_diff(st_out, expected_logits) < 0.08
+    assert accuracy(st_out, eval_batch_labels)? == trained_acc
+
+    // External GGUF v3 export in Q8_0 (2D weights quantized, 1D norms/biases F32) and strict import.
+    let gguf_bytes = g.export_gguf(.Q8_0)?
+    let gguf_file = GgufFile.decode(gguf_bytes)?
+    let .Some(gguf_embed) = gguf_file.tensor("embed.weight") else { fail Error.UnknownParameter }
+    assert gguf_embed.tensor_type() == .Q8_0
+    let .Some(gguf_norm) = gguf_file.tensor("head.norm.scale") else { fail Error.UnknownParameter }
+    assert gguf_norm.tensor_type() == .F32
+
+    let g_gguf = Graph.new()
+    let (gguf_tokens, gguf_logits) =
+        layers_test_build_transformer(mut g_gguf, batch, seq_len, 0.0, 888)?
+    let gguf_report = g_gguf.import_gguf(gguf_bytes, .Strict)?
+    assert gguf_report.loaded.len() == 13
+    assert gguf_report.missing.is_empty()
+    assert gguf_report.unexpected.is_empty()
+    g_gguf.assign(gguf_tokens, eval_batch_x.clone())?
+    g_gguf.forward_to(gguf_logits)?
+    let gguf_out = g_gguf.read(gguf_logits)?.to_owned()
+    assert layers_test_max_diff(gguf_out, expected_logits) < 0.08
+    assert accuracy(gguf_out, eval_batch_labels)? == trained_acc
+
+    // ONNX opset 18 export and import round-trip of the trained inference Transformer graph.
+    let g_inf = Graph.new()
+    let (inf_tokens, inf_logits) = layers_test_build_transformer(mut g_inf, batch, seq_len, 0.0, 777)?
+    let f32_state = g.state_dict()
+    let inf_report = g_inf.load_state_dict(f32_state, .Strict)?
+    assert inf_report.loaded.len() == 13
+    g_inf.assign(inf_tokens, eval_batch_x.clone())?
+    g_inf.forward_to(inf_logits)?
+    let inf_out = g_inf.read(inf_logits)?.to_owned()
+    assert layers_test_close(inf_out, expected_logits, 1.0e-5)
+
+    let onnx_bytes = g_inf.export_onnx([inf_logits], "mini_transformer")?
+    let imported = import_onnx(onnx_bytes)?
+    assert imported.inputs.len() == 1
+    assert imported.outputs.len() == 1
+    imported.graph.assign(imported.inputs[0].1, eval_batch_x)?
+    imported.graph.forward_to(imported.outputs[0].1)?
+    let onnx_out = imported.graph.read(imported.outputs[0].1)?.to_owned()
+    assert layers_test_close(onnx_out, expected_logits, 1.0e-4)
 }
