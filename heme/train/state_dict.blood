@@ -73,6 +73,167 @@ pub fn StateDict.names(s: StateDict) -> Vec<str> {
     s.entries.keys()
 }
 
+// --- Model buffer registration and inspection ---
+
+priv const CW_MODEL_BUFFER_MAGIC: u64 = 0x4845_4d45_4255_4631u64
+priv const CW_OPT_STATE_MAGIC: u64 = 0x4845_4d45_4f50_5431u64
+
+priv fn cw_is_opt_state(step: Step) -> bool {
+    !step.right_strides.is_empty() && step.right_strides[0] == CW_OPT_STATE_MAGIC
+}
+
+priv fn cw_is_tagged_buffer(step: Step) -> bool {
+    !step.right_strides.is_empty() && step.right_strides[0] == CW_MODEL_BUFFER_MAGIC
+}
+
+priv fn cw_model_buffer_flags(g: Graph) -> Vec<bool> {
+    let n = g.steps.len()
+    let is_rng = Vec.filled(n, false)
+    for c in g.rng_counters {
+        if c.slot < n { is_rng[c.slot] = true }
+    }
+    let flags = Vec.filled(n, false)
+    for i in 0..n {
+        if g.steps[i].op is .Leaf(.State) && cw_is_tagged_buffer(g.steps[i]) {
+            flags[i] = true
+        }
+    }
+    for u in g.buffer_updates {
+        let s = u.target.slot
+        if s < n
+            && g.steps[s].op is .Leaf(.State)
+            && !is_rng[s]
+            && !cw_is_opt_state(g.steps[s]) {
+            flags[s] = true
+        }
+    }
+    flags
+}
+
+/// Creates a persistent model buffer `.State` leaf (such as BatchNorm running statistics
+/// or a static KV cache) preserved in `Graph.buffers()`, `Graph.state_dict()`, and `Graph.weights()`.
+pub fn Graph.buffer(mut g: Graph, move value: Tensor) -> Node {
+    let node = g.state(move value)
+    g.steps[node.slot].right_strides = [CW_MODEL_BUFFER_MAGIC]
+    node
+}
+
+/// Creates a scoped named model buffer `.State` leaf tracked by `Graph.buffers()` and `StateDict`.
+pub fn Graph.named_buffer(
+    mut g: Graph,
+    name: str,
+    move value: Tensor,
+) -> Node fails { Error } {
+    let full = qualify_name(g.name_scopes, name)?
+    if g.param_names.contains(full) { fail .DuplicateName }
+    let node = g.buffer(move value)
+    let need = node.slot + 1
+    if g.node_names.len() < need {
+        g.node_names.reserve(need - g.node_names.len())
+        while g.node_names.len() < need { g.node_names.push(.None) }
+    }
+    g.param_names.insert(full.clone(), node)
+    g.node_names[node.slot] = .Some(move full)
+    node
+}
+
+/// Marks an existing `.State` leaf on `g` as a persistent model buffer.
+pub fn Graph.register_buffer(mut g: Graph, node: Node) fails { Error } {
+    let step = g.step(node)?
+    if !(step.op is .Leaf(.State)) { fail .ReadOnly }
+    g.steps[node.slot].right_strides = [CW_MODEL_BUFFER_MAGIC]
+}
+
+/// Replaces the tensor value of an existing `.State` leaf in place without changing its shape.
+pub fn Graph.set_buffer(mut g: Graph, node: Node, move value: Tensor) fails { Error } {
+    let step = g.step(node)?
+    if !(step.op is .Leaf(.State)) { fail .ReadOnly }
+    if !value.shape().eq(step.shape) { fail .IncompatibleShapes }
+    g.values[node.slot] = .Some(move value)
+    g.ready = 0
+}
+
+/// Returns all persistent model buffer `.State` leaves on `g` in creation order,
+/// excluding optimizer state and RNG counters.
+pub fn Graph.buffers(g: Graph) -> Vec<Node> {
+    let flags = cw_model_buffer_flags(g)
+    let out: Vec<Node> = []
+    for i in 0..g.steps.len() {
+        if flags[i] { out.push(g.steps[i].node) }
+    }
+    out
+}
+
+/// Returns all named persistent model buffer `.State` leaves as `(name, node)` pairs.
+pub fn Graph.named_buffers(g: Graph) -> Vec<(str, Node)> {
+    let flags = cw_model_buffer_flags(g)
+    let out: Vec<(str, Node)> = []
+    let limit = std.num.min(g.steps.len(), g.node_names.len())
+    for i in 0..limit {
+        if flags[i] && g.node_names[i] is .Some(name) {
+            out.push((name.clone(), g.steps[i].node))
+        }
+    }
+    out
+}
+
+// --- Shared layer naming helpers ---
+
+priv fn cw_resolve_named(g: Graph, entries: [(str, Node)]) -> Vec<(str, Node)> {
+    let out: Vec<(str, Node)> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let name = if g.node_name(entry.1) is .Some(assigned) {
+            assigned
+        } else {
+            entry.0.clone()
+        }
+        out.push((move name, entry.1))
+    }
+    out
+}
+
+priv fn cw_register_name_pairs(
+    mut g: Graph,
+    prefix: str,
+    entries: [(str, Node)],
+) fails { Error } {
+    if prefix.is_empty() && g.name_scopes.is_empty() {
+        fail .InvalidHyperparameter
+    }
+    let pushed = !prefix.is_empty()
+    if pushed { g.push_scope(prefix)? }
+    defer {
+        if pushed { g.pop_scope() }
+    }
+    let full_names: Vec<str> = Vec.with_capacity(entries.len())
+    let seen: Set<str> = Set.new()
+    for entry in entries {
+        let _ = g.step(entry.1)?
+        let full = qualify_name(g.name_scopes, entry.0)?
+        if seen.contains(full) { fail .DuplicateName }
+        if g.param_names.get_cloned(full) is .Some(existing) && existing != entry.1 {
+            fail .DuplicateName
+        }
+        let _ = seen.insert(full.clone())
+        full_names.push(move full)
+    }
+    for i in 0..entries.len() {
+        let node = entries[i].1
+        let full = full_names[i].clone()
+        let need = node.slot + 1
+        if g.node_names.len() < need {
+            g.node_names.reserve(need - g.node_names.len())
+            while g.node_names.len() < need { g.node_names.push(.None) }
+        }
+        if g.node_names[node.slot] is .Some(old) {
+            if old == full { continue }
+            let _ = g.param_names.remove(old)
+        }
+        g.param_names.insert(full.clone(), node)
+        g.node_names[node.slot] = .Some(move full)
+    }
+}
+
 // --- Internal helpers ---
 
 priv fn sd_typed_to_tensor(tt: TypedTensor) -> Tensor fails { Error } {
@@ -84,10 +245,12 @@ priv fn sd_typed_to_tensor(tt: TypedTensor) -> Tensor fails { Error } {
 }
 
 priv fn sd_param_entries(g: Graph) -> Vec<(str, Node)> {
+    let buf_flags = cw_model_buffer_flags(g)
     let used: Set<str> = Set.new()
     let limit = std.num.min(g.steps.len(), g.node_names.len())
     for i in 0..limit {
-        if g.steps[i].op is .Leaf(.Parameter) && g.node_names[i] is .Some(name) {
+        if (g.steps[i].op is .Leaf(.Parameter) || buf_flags[i])
+            && g.node_names[i] is .Some(name) {
             let _ = used.insert(name.clone())
         }
     }
@@ -110,18 +273,39 @@ priv fn sd_param_entries(g: Graph) -> Vec<(str, Node)> {
         }
         param_idx += 1
     }
+    let buf_idx: u64 = 0
+    for i in 0..g.steps.len() {
+        if !buf_flags[i] { continue }
+        let node = g.steps[i].node
+        if i < g.node_names.len() && g.node_names[i] is .Some(name) {
+            out.push((name.clone(), node))
+        } else {
+            let fallback = "buffer.$buf_idx"
+            if used.contains(fallback) {
+                let extra = buf_idx
+                while used.contains("buffer.$extra") { extra += 1 }
+                fallback = "buffer.$extra"
+            }
+            let _ = used.insert(fallback.clone())
+            out.push((move fallback, node))
+        }
+        buf_idx += 1
+    }
     out
 }
 
 // --- Graph integration ---
 
-/// Exports every `.Parameter` leaf of `g` as `DType.F32` in deterministic creation order.
-/// Named parameters keep their full scoped names; unnamed parameters fall back to `parameter.<idx>`.
+/// Exports every `.Parameter` leaf and persistent model buffer of `g` as `DType.F32`
+/// in deterministic creation order (excluding optimizer state and RNG counters).
+/// Named entries keep their full scoped names; unnamed entries fall back to
+/// `parameter.<idx>` / `buffer.<idx>`.
 pub fn Graph.state_dict(g: Graph) -> StateDict {
     g.state_dict_as(.F32)
 }
 
-/// Exports every `.Parameter` leaf of `g` cast to `dtype` in deterministic creation order.
+/// Exports every `.Parameter` leaf and persistent model buffer of `g` cast to `dtype`
+/// in deterministic creation order.
 pub fn Graph.state_dict_as(g: Graph, dtype: DType) -> StateDict {
     let params = sd_param_entries(g)
     let state = StateDict.with_capacity(params.len())
@@ -133,9 +317,9 @@ pub fn Graph.state_dict_as(g: Graph, dtype: DType) -> StateDict {
     state
 }
 
-/// Atomically validates and loads tensors from `state` into matching `.Parameter` leaves of `g`.
-/// Converts any `DType` to `f32`, rejects shape mismatches and non-finite values, and leaves
-/// all graph parameters untouched if any check fails.
+/// Atomically validates and loads tensors from `state` into matching `.Parameter` leaves
+/// and persistent model buffers of `g`. Converts any `DType` to `f32`, rejects shape
+/// mismatches and non-finite values, and leaves all graph state untouched if any check fails.
 pub fn Graph.load_state_dict(
     mut g: Graph,
     state: StateDict,

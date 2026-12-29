@@ -240,3 +240,138 @@ test "eager mse, cross_entropy, and bce_with_logits match graph execution" {
     assert (try Tensor.scalar(1.0).cross_entropy(Tensor.scalar(1.0))) is .Err(.NotClasses)
     assert (try bce_logits.bce_with_logits(Tensor.zeros([2])?)) is .Err(.IncompatibleShapes)
 }
+
+test "eager conv3d, instance_norm, batch_norm, sdpa, apply_rope, and embedding match graph execution" {
+    let rng = std.rand.seeded(1005)
+
+    // 1. Conv3d & Conv3d_with (grouped + asymmetric stride/pad/dilation).
+    let vol = Tensor.uniform([1, 4, 5, 5, 4], -1.0, 1.0, mut rng)?
+    let w3 = Tensor.uniform([2, 3, 3, 4, 3], -0.4, 0.4, mut rng)?
+    let w3_grp = Tensor.uniform([2, 2, 2, 2, 6], -0.4, 0.4, mut rng)?
+    let opts3 = Conv3dOptions {
+        stride_d: 1,
+        stride_h: 2,
+        stride_w: 1,
+        padding_d: 1,
+        padding_h: 0,
+        padding_w: 1,
+        dilation_d: 2,
+        dilation_h: 1,
+        dilation_w: 1,
+        groups: 2,
+        bias: false,
+    }
+    let g = Graph.new()
+    let gvol = g.input(vol.clone())
+    let gw3 = g.input(w3.clone())
+    let gw3g = g.input(w3_grp.clone())
+    let gy_c3 = g.conv3d(gvol, gw3, 2, 1)?
+    let gy_c3w = g.conv3d_with(gvol, gw3g, opts3)?
+
+    // 2. InstanceNorm & BatchNorm (train + eval + running-stats update).
+    let x_nhwc = Tensor.uniform([2, 3, 3, 4], -2.0, 2.0, mut rng)?
+    let scale4 = Tensor.uniform([4], 0.5, 1.5, mut rng)?
+    let bias4 = Tensor.uniform([4], -0.5, 0.5, mut rng)?
+    let rmean = Tensor.new([4], [0.2, -0.3, 0.5, -0.1])?
+    let rvar = Tensor.new([4], [1.2, 0.8, 1.5, 0.9])?
+    let inorm = InstanceNorm.new(mut g, 4, 1.0e-5)?
+    g.assign(inorm.scale, scale4.clone())?
+    g.assign(inorm.bias, bias4.clone())?
+    let gx_nhwc = g.input(x_nhwc.clone())
+    let gy_in = inorm.forward(mut g, gx_nhwc)?
+
+    let bn = BatchNorm2d.new(mut g, 4, 0.25, 1.0e-5)?
+    g.assign(bn.scale, scale4.clone())?
+    g.assign(bn.bias, bias4.clone())?
+    g.set_buffer(bn.running_mean, rmean.clone())?
+    g.set_buffer(bn.running_var, rvar.clone())?
+    let gy_bn = bn.forward(mut g, gx_nhwc)?
+
+    // 3. Scaled dot-product attention (Full, Causal, CausalOffset, Additive).
+    let q = Tensor.uniform([2, 2, 3, 4], -1.0, 1.0, mut rng)?
+    let k_full = Tensor.uniform([2, 2, 5, 4], -1.0, 1.0, mut rng)?
+    let v_full = Tensor.uniform([2, 2, 5, 6], -1.0, 1.0, mut rng)?
+    let k_sq = Tensor.uniform([2, 2, 3, 4], -1.0, 1.0, mut rng)?
+    let v_sq = Tensor.uniform([2, 2, 3, 6], -1.0, 1.0, mut rng)?
+    let add_bias = Tensor.uniform([1, 2, 3, 5], -1.0, 0.0, mut rng)?
+    let gq = g.input(q.clone())
+    let gkf = g.input(k_full.clone())
+    let gvf = g.input(v_full.clone())
+    let gks = g.input(k_sq.clone())
+    let gvs = g.input(v_sq.clone())
+    let gbias = g.input(add_bias.clone())
+    let gy_sdpa_full = g.scaled_dot_product_attention(gq, gkf, gvf, .Full)?
+    let gy_sdpa_causal = g.scaled_dot_product_attention(gq, gks, gvs, .Causal)?
+    let gy_sdpa_off = g.scaled_dot_product_attention(gq, gkf, gvf, .CausalOffset(2))?
+    let gy_sdpa_add = g.scaled_dot_product_attention(gq, gkf, gvf, .Additive(gbias))?
+
+    // 4. RoPE (rank-4 with offset=2 and rank-3 with YaRN scaling).
+    let rope = RotaryCache.new(16, 4, 10000.0)?
+    let gy_rope = apply_rope(mut g, gq, rope, 2)?
+
+    // 5. Embedding lookup (2D token indices).
+    let emb_w = Tensor.uniform([7, 4], -0.5, 0.5, mut rng)?
+    let idx = IndexTensor.new([2, 3], [0, 6, 2, 5, 1, 2])?
+    let gemb = Embedding { weight: g.input(emb_w.clone()), vocab_size: 7, dim: 4 }
+    let gidx = g.index_input(idx)?
+    let gy_emb = gemb.forward(mut g, gidx)?
+
+    g.train()
+    g.forward()?
+
+    eager_test_assert_close(vol.conv3d(w3, 2, 1)?, g.read(gy_c3)?.to_owned(), 1.0e-5)
+    eager_test_assert_close(vol.conv3d_with(w3_grp, opts3)?, g.read(gy_c3w)?.to_owned(), 1.0e-5)
+    eager_test_assert_close(
+        x_nhwc.instance_norm(scale4, bias4, 1.0e-5)?,
+        g.read(gy_in)?.to_owned(),
+        1.0e-5,
+    )
+    // BatchNorm train mode parity + running stats update parity.
+    let rm_upd = rmean.clone()
+    let rv_upd = rvar.clone()
+    let eager_bn_train = x_nhwc.batch_norm_update(
+        scale4, bias4, mut rm_upd, mut rv_upd, true, 0.25, 1.0e-5,
+    )?
+    eager_test_assert_close(eager_bn_train, g.read(gy_bn)?.to_owned(), 1.0e-5)
+    let bufs = g.buffer_updates()
+    eager_test_assert_close(rm_upd, g.read(bufs[0].source)?.to_owned(), 1.0e-5)
+    eager_test_assert_close(rv_upd, g.read(bufs[1].source)?.to_owned(), 1.0e-5)
+
+    // BatchNorm eval mode parity.
+    g.eval()
+    g.forward()?
+    eager_test_assert_close(
+        x_nhwc.batch_norm(scale4, bias4, rmean, rvar, false, 1.0e-5)?,
+        g.read(gy_bn)?.to_owned(),
+        1.0e-5,
+    )
+
+    eager_test_assert_close(
+        q.scaled_dot_product_attention(k_full, v_full, .Full)?,
+        g.read(gy_sdpa_full)?.to_owned(),
+        1.0e-5,
+    )
+    eager_test_assert_close(
+        q.scaled_dot_product_attention(k_sq, v_sq, .Causal)?,
+        g.read(gy_sdpa_causal)?.to_owned(),
+        1.0e-5,
+    )
+    eager_test_assert_close(
+        q.scaled_dot_product_attention(k_full, v_full, .CausalOffset(2))?,
+        g.read(gy_sdpa_off)?.to_owned(),
+        1.0e-5,
+    )
+    eager_test_assert_close(
+        q.scaled_dot_product_attention(k_full, v_full, .Additive(add_bias))?,
+        g.read(gy_sdpa_add)?.to_owned(),
+        1.0e-5,
+    )
+    eager_test_assert_close(q.apply_rope(rope, 2)?, g.read(gy_rope)?.to_owned(), 1.0e-6)
+    eager_test_assert_close(emb_w.embedding(idx)?, g.read(gy_emb)?.to_owned(), 1.0e-6)
+
+    // Error guards.
+    assert (try Tensor.zeros([2, 2])?.instance_norm(scale4, bias4, 1.0e-5)) is .Err(.IncompatibleShapes)
+    assert (try Tensor.zeros([2, 2, 2])?.embedding(IndexTensor.new([1], [0])?)) is .Err(.RankMismatch)
+    assert (try q.scaled_dot_product_attention(k_full, v_full, .Causal)) is .Err(.IncompatibleShapes)
+    assert (try q.apply_rope(rope, 15)) is .Err(.OutOfBounds)
+}

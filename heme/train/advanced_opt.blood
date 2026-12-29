@@ -98,7 +98,7 @@ pub fn Lbfgs.new(mut g: Graph, loss: Node, config: LbfgsConfig) -> Lbfgs fails {
     validate_lbfgs_config(config)?
     let count = g.steps.len()
     errdefer discard_lbfgs_setup(mut g, count)
-    let gradients = g.backward(loss)?
+    let gradients = cw_backward_for_training(mut g, loss)?
     let pairs = collect_all_pairs(g, gradients)
     if pairs.is_empty() { fail .NoParameters }
     let params: Vec<Node> = Vec.with_capacity(pairs.len())
@@ -141,7 +141,7 @@ pub fn Lbfgs.new_for_params(
     }
     let count = g.steps.len()
     errdefer discard_lbfgs_setup(mut g, count)
-    let gradients = g.backward(loss)?
+    let gradients = cw_backward_for_training(mut g, loss)?
     let params: Vec<Node> = []
     let grad_nodes: Vec<Node> = []
     let total_dims: u64 = 0
@@ -569,7 +569,7 @@ pub fn AmpTrainer.new(
     errdefer discard_optimizer(mut g, count, lr_count)
     let scale_node = g.hyperparam(scaler.current_scale())
     let scaled_loss = g.mul(loss, scale_node)?
-    let gradients = g.backward(scaled_loss)?
+    let gradients = cw_backward_for_training(mut g, scaled_loss)?
     let pairs = collect_all_pairs(g, gradients)
     if pairs.is_empty() { fail .NoParameters }
     let unscaled = unscale_gradient_groups(mut g, [move pairs], scale_node)?
@@ -600,7 +600,7 @@ pub fn AmpTrainer.new_groups(
     errdefer discard_optimizer(mut g, count, lr_count)
     let scale_node = g.hyperparam(scaler.current_scale())
     let scaled_loss = g.mul(loss, scale_node)?
-    let gradients = g.backward(scaled_loss)?
+    let gradients = cw_backward_for_training(mut g, scaled_loss)?
     let (group_pairs, group_opts, total_active) = collect_group_pairs(g, gradients, groups)
     if total_active == 0 { fail .NoParameters }
     let unscaled = unscale_gradient_groups(mut g, group_pairs, scale_node)?
@@ -674,3 +674,364 @@ pub fn AmpTrainer.scaler(amp: AmpTrainer) -> GradScaler { amp.scaler }
 pub fn AmpTrainer.current_scale(amp: AmpTrainer) -> f32 { amp.scaler.current_scale() }
 pub fn AmpTrainer.applied_steps(amp: AmpTrainer) -> u64 { amp.applied }
 pub fn AmpTrainer.skipped_steps(amp: AmpTrainer) -> u64 { amp.skipped }
+
+// --- State serialization & restore for GradScaler, ReduceOnPlateau, Ema, Lbfgs, AmpTrainer ---
+
+priv const CW_GRAD_SCALER_MAGIC: u64 = 0x484d_4753_3030_3031u64
+priv const CW_PLATEAU_MAGIC: u64 = 0x484d_5250_3030_3031u64
+priv const CW_EMA_MAGIC: u64 = 0x484d_454d_3030_3031u64
+priv const CW_LBFGS_MAGIC: u64 = 0x484d_4c42_3030_3031u64
+priv const CW_AMP_MAGIC: u64 = 0x484d_414d_3030_3031u64
+
+priv fn cw_verify_crc_and_magic(bytes: [u8], expected_magic: u64) -> [u8] from { bytes } fails { Error } {
+    if bytes.len() < 12 { fail .BadCheckpoint }
+    let payload_len = bytes.len() - 4
+    let expected_crc = std.bytes.load_u32_le(bytes, payload_len)
+    if std.hash.crc32(bytes[0..payload_len]) != expected_crc { fail .BadCheckpoint }
+    let magic = std.bytes.load_u64_le(bytes, 0)
+    if magic != expected_magic { fail .BadCheckpoint }
+    bytes[8..payload_len]
+}
+
+priv fn cw_push_f32_tensor(mut out: Vec<u8>, t: Tensor) fails { Error } {
+    out.push_u64_le(t.rank())
+    for d in t.shape() { out.push_u64_le(d) }
+    for v in t.data() {
+        if !v.is_finite() { fail .NonFinite }
+        out.push_u32_le(v.to_bits())
+    }
+}
+
+priv fn cw_read_f32_tensor(mut r: std.bytes.Reader, expected_shape: [u64]) -> Tensor fails { Error } {
+    let .Some(rank) = r.u64_le() else { fail .BadCheckpoint }
+    if rank > r.remaining() / 8 { fail .BadCheckpoint }
+    let dims: Vec<u64> = Vec.with_capacity(rank)
+    for _ in 0..rank {
+        let .Some(d) = r.u64_le() else { fail .BadCheckpoint }
+        dims.push(d)
+    }
+    if !dims.view_of().eq(expected_shape) { fail .IncompatibleCheckpoint }
+    let numel = elements(dims)?
+    if numel > r.remaining() / 4 { fail .BadCheckpoint }
+    let vals: Vec<f32> = Vec.with_capacity(numel)
+    for _ in 0..numel {
+        let .Some(bits) = r.u32_le() else { fail .BadCheckpoint }
+        let v = std.f32.from_bits(bits)
+        if !v.is_finite() { fail .NonFinite }
+        vals.push(v)
+    }
+    Tensor { dims, values: vals }
+}
+
+priv fn cw_encode_grad_scaler_fields(mut out: Vec<u8>, scaler: GradScaler) {
+    out.push_u32_le(scaler.scale.to_bits())
+    out.push_u32_le(scaler.growth_factor.to_bits())
+    out.push_u32_le(scaler.backoff_factor.to_bits())
+    out.push_u64_le(scaler.growth_interval)
+    out.push_u64_le(scaler.growth_tracker)
+}
+
+priv fn cw_decode_grad_scaler_fields(mut r: std.bytes.Reader) -> GradScaler fails { Error } {
+    let .Some(s_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(gf_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(bf_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(growth_interval) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(growth_tracker) = r.u64_le() else { fail .BadCheckpoint }
+    let scale = std.f32.from_bits(s_bits)
+    let growth_factor = std.f32.from_bits(gf_bits)
+    let backoff_factor = std.f32.from_bits(bf_bits)
+    let restored = GradScaler.new(scale, growth_factor, backoff_factor, growth_interval) catch {
+        _ => fail Error.BadCheckpoint
+    }
+    restored.growth_tracker = growth_tracker
+    restored
+}
+
+/// Serializes `GradScaler` configuration and internal streak state into CRC32-verified bytes.
+pub fn GradScaler.to_bytes(scaler: GradScaler) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(40)
+    out.push_u64_le(CW_GRAD_SCALER_MAGIC)
+    cw_encode_grad_scaler_fields(mut out, scaler)
+    let crc = std.hash.crc32(out)
+    out.push_u32_le(crc)
+    out
+}
+
+/// Restores a validated `GradScaler` from bytes produced by `GradScaler.to_bytes`.
+pub fn GradScaler.from_bytes(bytes: [u8]) -> GradScaler fails { Error } {
+    let body = cw_verify_crc_and_magic(bytes, CW_GRAD_SCALER_MAGIC)?
+    let r = std.bytes.Reader.new(body)
+    let restored = cw_decode_grad_scaler_fields(mut r)?
+    if r.remaining() != 0 { fail .BadCheckpoint }
+    restored
+}
+
+/// Alias for `GradScaler.to_bytes`.
+pub fn GradScaler.save_state(scaler: GradScaler) -> Vec<u8> { scaler.to_bytes() }
+
+/// Atomically restores `GradScaler` state from serialized bytes.
+pub fn GradScaler.load_state(mut scaler: GradScaler, bytes: [u8]) fails { Error } {
+    let restored = GradScaler.from_bytes(bytes)?
+    scaler = restored
+}
+
+/// Serializes `ReduceOnPlateau` hyperparameters and metric tracking state into CRC32-verified bytes.
+pub fn ReduceOnPlateau.to_bytes(sched: ReduceOnPlateau) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(53)
+    out.push_u64_le(CW_PLATEAU_MAGIC)
+    out.push_u32_le(sched.lr.to_bits())
+    out.push_u32_le(sched.factor.to_bits())
+    out.push_u64_le(sched.patience)
+    out.push_u32_le(sched.min_lr.to_bits())
+    out.push_u32_le(sched.threshold.to_bits())
+    out.push_u32_le(sched.best.to_bits())
+    out.push_u64_le(sched.bad_epochs)
+    out.push(if sched.has_best { 1u8 } else { 0u8 })
+    let crc = std.hash.crc32(out)
+    out.push_u32_le(crc)
+    out
+}
+
+/// Restores a validated `ReduceOnPlateau` scheduler from bytes produced by `ReduceOnPlateau.to_bytes`.
+pub fn ReduceOnPlateau.from_bytes(bytes: [u8]) -> ReduceOnPlateau fails { Error } {
+    let body = cw_verify_crc_and_magic(bytes, CW_PLATEAU_MAGIC)?
+    let r = std.bytes.Reader.new(body)
+    let .Some(lr_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(fac_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(patience) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(min_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(thr_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(best_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(bad_epochs) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(has_best_byte) = r.u8() else { fail .BadCheckpoint }
+    if r.remaining() != 0 || has_best_byte > 1 { fail .BadCheckpoint }
+    let lr = std.f32.from_bits(lr_bits)
+    let factor = std.f32.from_bits(fac_bits)
+    let min_lr = std.f32.from_bits(min_bits)
+    let threshold = std.f32.from_bits(thr_bits)
+    let best = std.f32.from_bits(best_bits)
+    let has_best = has_best_byte == 1
+    if has_best && !best.is_finite() { fail .BadCheckpoint }
+    let sched = ReduceOnPlateau.new(lr, factor, patience, min_lr, threshold) catch {
+        _ => fail Error.BadCheckpoint
+    }
+    sched.best = best
+    sched.bad_epochs = bad_epochs
+    sched.has_best = has_best
+    sched
+}
+
+/// Alias for `ReduceOnPlateau.to_bytes`.
+pub fn ReduceOnPlateau.save_state(sched: ReduceOnPlateau) -> Vec<u8> { sched.to_bytes() }
+
+/// Atomically restores `ReduceOnPlateau` state from serialized bytes.
+pub fn ReduceOnPlateau.load_state(mut sched: ReduceOnPlateau, bytes: [u8]) fails { Error } {
+    let restored = ReduceOnPlateau.from_bytes(bytes)?
+    sched = restored
+}
+
+/// Serializes `Ema` shadow weights (and live backup when applied), decay, and update count
+/// into CRC32-verified bytes.
+pub fn Ema.save_state(ema: Ema) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    out.push_u64_le(CW_EMA_MAGIC)
+    out.push_u32_le(ema.decay.to_bits())
+    out.push_u64_le(ema.num_updates)
+    out.push(if ema.applied { 1u8 } else { 0u8 })
+    out.push_u64_le(ema.shadows.len())
+    for sh in ema.shadows { cw_push_f32_tensor(mut out, sh)? }
+    if ema.applied {
+        if ema.backup.len() != ema.shadows.len() { fail .IncompatibleCheckpoint }
+        for bk in ema.backup { cw_push_f32_tensor(mut out, bk)? }
+    }
+    let crc = std.hash.crc32(out)
+    out.push_u32_le(crc)
+    out
+}
+
+/// Alias for `Ema.save_state`.
+pub fn Ema.to_bytes(ema: Ema) -> Vec<u8> fails { Error } { ema.save_state()? }
+
+/// Atomically validates and restores `Ema` shadow state from bytes produced by `Ema.save_state`.
+pub fn Ema.load_state(mut ema: Ema, bytes: [u8]) fails { Error } {
+    let body = cw_verify_crc_and_magic(bytes, CW_EMA_MAGIC)?
+    let r = std.bytes.Reader.new(body)
+    let .Some(decay_bits) = r.u32_le() else { fail .BadCheckpoint }
+    let .Some(num_updates) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(applied_byte) = r.u8() else { fail .BadCheckpoint }
+    let .Some(param_count) = r.u64_le() else { fail .BadCheckpoint }
+    let decay = std.f32.from_bits(decay_bits)
+    if !decay.is_finite() || decay < 0.0 || decay >= 1.0 || applied_byte > 1 {
+        fail .BadCheckpoint
+    }
+    if param_count != ema.shadows.len() { fail .IncompatibleCheckpoint }
+    let shadows: Vec<Tensor> = Vec.with_capacity(param_count)
+    for i in 0..param_count {
+        shadows.push(cw_read_f32_tensor(mut r, ema.shadows[i].shape())?)
+    }
+    let applied = applied_byte == 1
+    let backup: Vec<Tensor> = []
+    if applied {
+        backup.reserve(param_count)
+        for i in 0..param_count {
+            backup.push(cw_read_f32_tensor(mut r, ema.shadows[i].shape())?)
+        }
+    }
+    if r.remaining() != 0 { fail .BadCheckpoint }
+    ema.shadows = move shadows
+    ema.backup = move backup
+    ema.decay = decay
+    ema.num_updates = num_updates
+    ema.applied = applied
+}
+
+/// Exports `Ema` shadow tensors as a `StateDict` keyed by `g`'s parameter names.
+pub fn Ema.state_dict(ema: Ema, g: Graph) -> StateDict fails { Error } {
+    for p in ema.params { let _ = g.step(p)? }
+    let sd = StateDict.with_capacity(ema.params.len())
+    for i in 0..ema.params.len() {
+        let key = if g.node_name(ema.params[i]) is .Some(nm) {
+            nm
+        } else {
+            "ema.param.$i"
+        }
+        sd.insert_f32(key, ema.shadows[i])
+    }
+    sd
+}
+
+/// Atomically loads `Ema` shadow tensors from a `StateDict` keyed by `g`'s parameter names.
+pub fn Ema.load_state_dict(mut ema: Ema, g: Graph, state: StateDict) fails { Error } {
+    for p in ema.params { let _ = g.step(p)? }
+    let pending: Vec<Tensor> = Vec.with_capacity(ema.params.len())
+    for i in 0..ema.params.len() {
+        let key = if g.node_name(ema.params[i]) is .Some(nm) {
+            nm
+        } else {
+            "ema.param.$i"
+        }
+        let tensor = state.tensor(key)?
+        if !tensor.shape().eq(ema.shadows[i].shape()) { fail .IncompatibleShapes }
+        for v in tensor.data() {
+            if !v.is_finite() { fail .NonFinite }
+        }
+        pending.push(move tensor)
+    }
+    ema.shadows = move pending
+}
+
+/// Serializes `Lbfgs` curvature pairs (`s`, `y`, `rho`), step counter, and convergence status
+/// into CRC32-verified bytes.
+pub fn Lbfgs.save_state(opt: Lbfgs) -> Vec<u8> fails { Error } {
+    let m = opt.s_history.len()
+    let out: Vec<u8> = []
+    out.push_u64_le(CW_LBFGS_MAGIC)
+    out.push_u64_le(opt.total_dims)
+    out.push_u64_le(opt.config.history_size)
+    out.push_u64_le(opt.steps_taken)
+    out.push(if opt.converged { 1u8 } else { 0u8 })
+    out.push_u64_le(m)
+    for k in 0..m {
+        let rho = opt.rho_history[k]
+        if !rho.is_finite() || rho <= 0.0 { fail .NonFinite }
+        out.push_u64_le(rho.to_bits())
+        for v in opt.s_history[k] {
+            if !v.is_finite() { fail .NonFinite }
+            out.push_u64_le(v.to_bits())
+        }
+        for v in opt.y_history[k] {
+            if !v.is_finite() { fail .NonFinite }
+            out.push_u64_le(v.to_bits())
+        }
+    }
+    let crc = std.hash.crc32(out)
+    out.push_u32_le(crc)
+    out
+}
+
+/// Alias for `Lbfgs.save_state`.
+pub fn Lbfgs.to_bytes(opt: Lbfgs) -> Vec<u8> fails { Error } { opt.save_state()? }
+
+/// Atomically validates and restores `Lbfgs` curvature history and step state.
+pub fn Lbfgs.load_state(mut opt: Lbfgs, bytes: [u8]) fails { Error } {
+    let body = cw_verify_crc_and_magic(bytes, CW_LBFGS_MAGIC)?
+    let r = std.bytes.Reader.new(body)
+    let .Some(total_dims) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(hist_cap) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(steps_taken) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(conv_byte) = r.u8() else { fail .BadCheckpoint }
+    let .Some(m) = r.u64_le() else { fail .BadCheckpoint }
+    if conv_byte > 1 { fail .BadCheckpoint }
+    if total_dims != opt.total_dims || m > opt.config.history_size || m > hist_cap {
+        fail .IncompatibleCheckpoint
+    }
+    let s_history: Vec<Vec<f64>> = Vec.with_capacity(m)
+    let y_history: Vec<Vec<f64>> = Vec.with_capacity(m)
+    let rho_history: Vec<f64> = Vec.with_capacity(m)
+    for _ in 0..m {
+        let .Some(rho_bits) = r.u64_le() else { fail .BadCheckpoint }
+        let rho = std.f64.from_bits(rho_bits)
+        if !rho.is_finite() || rho <= 0.0 { fail .NonFinite }
+        if total_dims > r.remaining() / 8 { fail .BadCheckpoint }
+        let s: Vec<f64> = Vec.with_capacity(total_dims)
+        for _ in 0..total_dims {
+            let .Some(bits) = r.u64_le() else { fail .BadCheckpoint }
+            let v = std.f64.from_bits(bits)
+            if !v.is_finite() { fail .NonFinite }
+            s.push(v)
+        }
+        if total_dims > r.remaining() / 8 { fail .BadCheckpoint }
+        let y: Vec<f64> = Vec.with_capacity(total_dims)
+        for _ in 0..total_dims {
+            let .Some(bits) = r.u64_le() else { fail .BadCheckpoint }
+            let v = std.f64.from_bits(bits)
+            if !v.is_finite() { fail .NonFinite }
+            y.push(v)
+        }
+        rho_history.push(rho)
+        s_history.push(move s)
+        y_history.push(move y)
+    }
+    if r.remaining() != 0 { fail .BadCheckpoint }
+    opt.s_history = move s_history
+    opt.y_history = move y_history
+    opt.rho_history = move rho_history
+    opt.steps_taken = steps_taken
+    opt.converged = conv_byte == 1
+}
+
+/// Serializes `AmpTrainer`'s `GradScaler` state and applied/skipped step counters
+/// into CRC32-verified bytes.
+pub fn AmpTrainer.save_state(amp: AmpTrainer) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(56)
+    out.push_u64_le(CW_AMP_MAGIC)
+    out.push_u64_le(amp.applied)
+    out.push_u64_le(amp.skipped)
+    cw_encode_grad_scaler_fields(mut out, amp.scaler)
+    let crc = std.hash.crc32(out)
+    out.push_u32_le(crc)
+    out
+}
+
+/// Alias for `AmpTrainer.save_state`.
+pub fn AmpTrainer.to_bytes(amp: AmpTrainer) -> Vec<u8> { amp.save_state() }
+
+/// Atomically restores `AmpTrainer`'s `GradScaler` and counters and syncs `g`'s loss-scale leaf.
+pub fn AmpTrainer.load_state(
+    mut amp: AmpTrainer,
+    mut g: Graph,
+    bytes: [u8],
+) fails { Error } {
+    let _ = g.step(amp.raw_loss)?
+    let _ = g.step(amp.scale_node)?
+    let body = cw_verify_crc_and_magic(bytes, CW_AMP_MAGIC)?
+    let r = std.bytes.Reader.new(body)
+    let .Some(applied) = r.u64_le() else { fail .BadCheckpoint }
+    let .Some(skipped) = r.u64_le() else { fail .BadCheckpoint }
+    let scaler = cw_decode_grad_scaler_fields(mut r)?
+    if r.remaining() != 0 { fail .BadCheckpoint }
+    g.set_hyperparam(amp.scale_node, scaler.current_scale())?
+    amp.scaler = scaler
+    amp.applied = applied
+    amp.skipped = skipped
+}

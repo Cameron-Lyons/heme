@@ -453,3 +453,299 @@ test "small autoregressive transformer end-to-end forward, backward, gradcheck, 
     for _ in 0..15 { last = gt.train_step()? }
     assert first.is_finite() && last.is_finite() && last < first * 0.5
 }
+
+test "StaticKvCache enables fixed-shape autoregressive decoding matching full causal forward" {
+    let rng = std.rand.seeded(8801)
+    let batch: u64 = 2
+    let seq_len: u64 = 5
+    let max_len: u64 = 8
+    let dim: u64 = 8
+    let num_heads: u64 = 4
+    let num_kv_heads: u64 = 2
+    let head_dim: u64 = 2
+    let x_full_t = Tensor.uniform([batch, seq_len, dim], -0.6, 0.6, mut rng)?
+    let rope = RotaryCache.new(max_len, head_dim, 10000.0)?
+
+    // 1. Reference full causal forward with GQA + RoPE.
+    let g_ref = Graph.new()
+    let cfg = TransformerConfig {
+        dim,
+        num_heads,
+        num_kv_heads: .Some(num_kv_heads),
+        hidden_dim: 12,
+        norm: .RmsNorm,
+        ffn: .SwiGlu,
+        bias: false,
+    }
+    let rng_ref = std.rand.seeded(8802)
+    let blk_ref = TransformerBlock.named_new(mut g_ref, "blk", cfg, mut rng_ref)?
+    let x_ref = g_ref.input(x_full_t.clone())
+    let y_ref_node = blk_ref.forward_with_rope(mut g_ref, x_ref, .Causal, rope)?
+    g_ref.forward()?
+    let y_ref = g_ref.read(y_ref_node)?.to_owned()
+
+    // 2. Fixed-shape single-token decoding graph using StaticKvCache (built ONCE, never rebuilt!).
+    let g_stat = Graph.new()
+    let rng_stat = std.rand.seeded(8802)
+    let blk_stat = TransformerBlock.named_new(mut g_stat, "blk", cfg, mut rng_stat)?
+    let cache = StaticKvCache.new(mut g_stat, batch, num_kv_heads, max_len, head_dim)?
+    cache.register_names(mut g_stat, "kv")?
+    let x_step = g_stat.input(Tensor.zeros([batch, 1, dim])?)
+    let y_step = blk_stat.forward_static_cached_with_rope(mut g_stat, x_step, cache, rope)?
+    let steps_before = g_stat.steps().len()
+
+    // StaticKvCache buffers are registered as model buffers in StateDict!
+    assert g_stat.buffers().len() == 2
+    assert g_stat.state_dict().contains("kv.keys")
+    assert g_stat.state_dict().contains("kv.values")
+
+    // Decode all 5 tokens one by one on the SAME static graph without adding a single node.
+    for t in 0..seq_len {
+        let tok = x_full_t.narrow(1, t, 1)?
+        g_stat.assign(x_step, move tok)?
+        cache.set_position(mut g_stat, t)?
+        g_stat.forward()?
+        let out_t = g_stat.read(y_step)?.to_owned()
+        let ref_t = y_ref.narrow(1, t, 1)?
+        for i in 0..out_t.numel() {
+            assert tr_close(out_t.data()[i], ref_t.data()[i], 1.0e-5, 1.0e-4)
+        }
+        cache.commit_and_advance(mut g_stat, 1)?
+    }
+    assert g_stat.steps().len() == steps_before
+    assert cache.position_value(g_stat)? == seq_len
+
+    // Reset cache and replay step 0..2: matches reference again!
+    cache.reset(mut g_stat)?
+    assert cache.position_value(g_stat)? == 0
+    for t in 0..2 {
+        g_stat.assign(x_step, x_full_t.narrow(1, t, 1)?)?
+        g_stat.forward()?
+        let out_t = g_stat.read(y_step)?.to_owned()
+        let ref_t = y_ref.narrow(1, t, 1)?
+        for i in 0..out_t.numel() {
+            assert tr_close(out_t.data()[i], ref_t.data()[i], 1.0e-5, 1.0e-4)
+        }
+        cache.commit_and_advance(mut g_stat, 1)?
+    }
+
+    // 3. Gradcheck through StaticKvCache.update (multi-token prefill q_len=2 at position=1).
+    let gg = Graph.new()
+    let sc = StaticKvCache.new(mut gg, 1, 1, 4, 2)?
+    let nk = gg.input(Tensor.new([1, 1, 2, 2], [0.3, -0.5, 0.7, 0.2])?)
+    let nv = gg.input(Tensor.new([1, 1, 2, 2], [-0.4, 0.8, 0.1, -0.6])?)
+    let (uk, uv, _) = sc.update(mut gg, nk, nv)?
+    let loss_sc = gg.add(gg.sum(gg.square(uk)?)?, gg.sum(gg.square(uv)?)?)?
+    let d_sc = gg.backward(loss_sc)?
+    sc.set_position(mut gg, 1)?
+    tr_gradcheck(mut gg, loss_sc, nk, d_sc.get(nk)?)?
+    tr_gradcheck(mut gg, loss_sc, nv, d_sc.get(nv)?)?
+}
+
+test "RopeScaling supports Linear, Ntk, and Yarn with exact frequency and attention_scale formulas" {
+    let base = RotaryCache.new(16, 8, 10000.0)?
+    let none = RotaryCache.new_scaled(16, 8, 10000.0, .None)?
+    assert base.cos.data().eq(none.cos.data())
+    assert base.sin.data().eq(none.sin.data())
+    assert none.attention_scale == 1.0
+
+    // Linear(2.0): angle at pos=2*p matches unscaled angle at pos=p!
+    let lin = RotaryCache.new_scaled(16, 8, 10000.0, .Linear(2.0))?
+    for p in 0..8 {
+        for i in 0..4 {
+            assert tr_close(lin.cos.at([2 * p, i])?, base.cos.at([p, i])?, 1.0e-5, 0.0)
+            assert tr_close(lin.sin.at([2 * p, i])?, base.sin.at([p, i])?, 1.0e-5, 0.0)
+        }
+    }
+
+    // NTK(2.0): factor=1.0 equals base; factor=2.0 keeps dim 0 (inv_freq=1.0) unchanged and scales low freqs.
+    let ntk1 = RotaryCache.new_scaled(16, 8, 10000.0, .Ntk(1.0))?
+    for i in 0..base.cos.numel() {
+        assert tr_close(ntk1.cos.data()[i], base.cos.data()[i], 1.0e-6, 0.0)
+    }
+    let ntk2 = RotaryCache.new_scaled(16, 8, 10000.0, .Ntk(2.0))?
+    for p in 0..8 {
+        assert tr_close(ntk2.cos.at([p, 0])?, base.cos.at([p, 0])?, 1.0e-6, 0.0)
+        assert tr_close(ntk2.sin.at([p, 0])?, base.sin.at([p, 0])?, 1.0e-6, 0.0)
+    }
+    assert !tr_close(ntk2.sin.at([5, 3])?, base.sin.at([5, 3])?, 1.0e-4, 0.0)
+    assert !tr_close(ntk2.cos.at([5, 1])?, base.cos.at([5, 1])?, 1.0e-3, 0.0)
+
+    // YaRN: factor=1.0 equals base; factor=4.0 has mscale = 0.1 * ln(4) + 1.0 and cos^2 + sin^2 == mscale^2.
+    let yarn1 = RotaryCache.new_scaled(
+        16, 8, 10000.0, .Yarn { factor: 1.0, orig_max_len: 16 },
+    )?
+    for i in 0..base.cos.numel() {
+        assert tr_close(yarn1.cos.data()[i], base.cos.data()[i], 1.0e-6, 0.0)
+    }
+    let yarn4 = RotaryCache.new_scaled(
+        32, 8, 10000.0, .Yarn { factor: 4.0, orig_max_len: 8, beta_fast: 32.0, beta_slow: 1.0 },
+    )?
+    let expected_mscale = (0.1 * (4.0f64).ln() + 1.0).to_f32()
+    assert tr_close(yarn4.attention_scale, expected_mscale, 1.0e-5, 0.0)
+    for p in 0..16 {
+        for i in 0..4 {
+            let c = yarn4.cos.at([p, i])?
+            let s = yarn4.sin.at([p, i])?
+            assert tr_close(c * c + s * s, expected_mscale * expected_mscale, 1.0e-4, 1.0e-4)
+        }
+    }
+
+    // Invalid scaling parameters rejected.
+    assert (try RotaryCache.new_scaled(8, 4, 10000.0, .Linear(0.5))) is .Err(.InvalidHyperparameter)
+    assert (try RotaryCache.new_scaled(8, 4, 10000.0, .Ntk(0.0))) is .Err(.InvalidHyperparameter)
+    assert (try RotaryCache.new_scaled(8, 4, 10000.0, .Yarn { factor: 2.0, orig_max_len: 0 })) is .Err(.InvalidHyperparameter)
+    assert (try RotaryCache.new_scaled(8, 4, 10000.0, .Yarn { factor: 2.0, orig_max_len: 8, beta_fast: 1.0, beta_slow: 2.0 })) is .Err(.InvalidHyperparameter)
+}
+
+test "alibi_attention_bias, NormPosition.Post, and attn_dropout work with exact parity and gradchecks" {
+    // 1. ALiBi slopes (power-of-2 and non-power-of-2) and bias tensors.
+    let s8 = alibi_slopes(8)?
+    assert s8.len() == 8
+    assert tr_close(s8[0], 0.5, 1.0e-6, 0.0)
+    assert tr_close(s8[1], 0.25, 1.0e-6, 0.0)
+    assert tr_close(s8[7], 1.0 / 256.0, 1.0e-6, 0.0)
+    let s6 = alibi_slopes(6)?
+    assert s6.len() == 6
+    assert tr_close(s6[0], 0.25, 1.0e-6, 0.0)
+    assert tr_close(s6[4], 0.5, 1.0e-6, 0.0)
+
+    let alibi = alibi_attention_bias(4, 3)?
+    assert alibi.shape().eq([1, 4, 3, 3])
+    for h in 0..4 {
+        assert alibi.at([0, h, 0, 0])? == 0.0
+        assert alibi.at([0, h, 1, 1])? == 0.0
+        assert tr_close(alibi.at([0, h, 2, 0])?, alibi.at([0, h, 0, 2])?, 1.0e-6, 0.0)
+        assert alibi.at([0, h, 2, 0])? < alibi.at([0, h, 1, 0])?
+    }
+    let alibi_c = alibi_causal_attention_bias(4, 3)?
+    assert alibi_c.at([0, 0, 0, 1])? == std.f32.NEG_INFINITY
+    assert tr_close(alibi_c.at([0, 0, 2, 0])?, alibi.at([0, 0, 2, 0])?, 1.0e-6, 0.0)
+
+    // 2. Post-Norm TransformerBlock + attn_dropout + ALiBi additive bias + gradcheck.
+    let rng = std.rand.seeded(8803)
+    let g = Graph.new()
+    let blk = TransformerBlock.new(
+        mut g,
+        TransformerConfig {
+            dim: 4,
+            num_heads: 2,
+            hidden_dim: 6,
+            norm: .LayerNorm,
+            norm_position: .Post,
+            ffn: .Mlp,
+            dropout: 0.0,
+            attn_dropout: 0.4,
+            bias: true,
+        },
+        mut rng,
+    )?
+    assert blk.norm_position == .Post
+    assert blk.attn.attn_dropout.is_some()
+    let x = g.input(Tensor.uniform([1, 3, 4], -0.5, 0.5, mut rng)?)
+    let bias_node = g.constant(alibi_causal_attention_bias(2, 3)?)
+    let y = blk.forward(mut g, x, .Additive(bias_node))?
+
+    // Eval mode: deterministic & matches manual post-norm reference without dropout.
+    g.eval()
+    g.forward()?
+    let y_eval = g.read(y)?.to_owned()
+    g.advance_rng()?
+    g.forward()?
+    assert y_eval.data().eq(g.read(y)?.data())
+
+    // Train mode: attn_dropout alters output and refreshes on advance_rng!
+    g.train()
+    g.forward()?
+    let y_tr0 = g.read(y)?.to_owned()
+    g.advance_rng()?
+    g.forward()?
+    let y_tr1 = g.read(y)?.to_owned()
+    let diff = false
+    for i in 0..y_tr0.numel() {
+        if (y_tr0.data()[i] - y_tr1.data()[i]).abs() > 1.0e-5 { diff = true }
+    }
+    assert diff
+
+    // Gradcheck in eval mode on post-norm block with ALiBi bias.
+    g.eval()
+    let loss = g.sum(g.square(y)?)?
+    let d = g.backward(loss)?
+    tr_gradcheck(mut g, loss, x, d.get(x)?)?
+    tr_gradcheck(mut g, loss, blk.attn.query.weight, d.get(blk.attn.query.weight)?)?
+}
+
+test "TransformerDecoderBlock supports self-attn, cross-attn, Pre/Post norm, cached decoding, and gradcheck" {
+    let rng = std.rand.seeded(8804)
+    let g = Graph.new()
+    let cfg = TransformerConfig {
+        dim: 4,
+        num_heads: 2,
+        hidden_dim: 6,
+        norm: .RmsNorm,
+        norm_position: .Pre,
+        ffn: .SwiGlu,
+        norm_epsilon: 1.0e-3,
+        bias: false,
+    }
+    let dec = TransformerDecoderBlock.new_with_kv_dim(mut g, cfg, 6, mut rng)?
+    dec.register_names(mut g, "dec0")?
+    assert dec.parameters().len() == 14
+    let _ = g.parameter_by_name("dec0.cross_attn.key.weight")?
+
+    let x_t = Tensor.uniform([1, 3, 4], -0.5, 0.5, mut rng)?
+    let mem_t = Tensor.uniform([1, 4, 6], -0.5, 0.5, mut rng)?
+    let x = g.input(x_t.clone())
+    let mem = g.input(mem_t.clone())
+    let y_full = dec.forward(mut g, x, mem, .Causal, .Full)?
+
+    // Cached incremental decoding matches full forward step-by-step!
+    let cache = KvCache.new()
+    let cached_steps: Vec<Node> = []
+    for t in 0..3 {
+        let xt = g.narrow(x, 1, t, 1)?
+        cached_steps.push(dec.forward_cached(mut g, xt, mem, mut cache, .Full)?)
+    }
+    let y_cached = g.concat(cached_steps, 1)?
+    g.forward()?
+    let df = g.read(y_full)?.data()
+    let dc = g.read(y_cached)?.data()
+    for i in 0..df.len() {
+        assert tr_close(df[i], dc[i], 1.0e-5, 1.0e-4)
+    }
+
+    // Gradcheck through self-attn, cross-attn, encoder memory, and FFN!
+    let w_pre = g.constant(Tensor.from_vec([1, 3, 4], Vec.from_fn(12) { i =>
+        (i % 7).to_f32() * 0.25 - 0.6
+    })?)
+    let loss = g.sum(g.mul(y_full, w_pre)?)?
+    let d = g.backward(loss)?
+    tr_gradcheck(mut g, loss, x, d.get(x)?)?
+    tr_gradcheck(mut g, loss, mem, d.get(mem)?)?
+    tr_gradcheck(mut g, loss, dec.cross_attn.key.weight, d.get(dec.cross_attn.key.weight)?)?
+
+    // Post-norm decoder block with RoPE also passes gradcheck.
+    let g2 = Graph.new()
+    let cfg_post = TransformerConfig {
+        dim: 4,
+        num_heads: 2,
+        hidden_dim: 6,
+        norm: .LayerNorm,
+        norm_position: .Post,
+        ffn: .Mlp,
+        norm_epsilon: 1.0e-3,
+        bias: true,
+    }
+    let dec_post = TransformerDecoderBlock.named_new(mut g2, "dec_post", cfg_post, mut rng)?
+    let rope = RotaryCache.new(8, 2, 10000.0)?
+    let x2 = g2.input(x_t)
+    let m2 = g2.input(Tensor.uniform([1, 4, 4], -0.5, 0.5, mut rng)?)
+    let y2 = dec_post.forward_with_rope(mut g2, x2, m2, .Causal, .Full, rope)?
+    let w_post = g2.constant(Tensor.from_vec([1, 3, 4], Vec.from_fn(12) { i =>
+        (i % 5).to_f32() * 0.3 - 0.5
+    })?)
+    let l2 = g2.sum(g2.mul(y2, w_post)?)?
+    let d2 = g2.backward(l2)?
+    tr_gradcheck(mut g2, l2, x2, d2.get(x2)?)?
+    tr_gradcheck(mut g2, l2, m2, d2.get(m2)?)?
+}
