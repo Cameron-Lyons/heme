@@ -1,0 +1,374 @@
+/// End-to-end tests for upgraded `PipelineSession`: `GPipe`, `OneFOneB`, `Interleaved1F1B`,
+/// concurrent multi-stage overlap (`train_step_parallel`), lower peak activation memory,
+/// device P2P `send`/`recv` transfers, atomic `NonFinite` rollback, and `download`.
+namespace heme.cuda
+
+priv struct Pipe3Setup {
+    priv inter_gs: Vec<heme.Graph>
+    priv inter_specs: Vec<PipelineStageSpec>
+    priv final_g: heme.Graph
+    priv final_spec: PipelineFinalStageSpec
+    priv w0: heme.Node
+    priv w1: heme.Node
+    priv w2: heme.Node
+}
+
+priv fn build_pipe3_setup(
+    w0_init: heme.Tensor,
+    b0_init: heme.Tensor,
+    w1_init: heme.Tensor,
+    b1_init: heme.Tensor,
+    w2_init: heme.Tensor,
+    b2_init: heme.Tensor,
+) -> Pipe3Setup fails { heme.Error } {
+    let g0 = heme.Graph.new()
+    let x0 = g0.input(heme.Tensor.zeros([1, 3])?)
+    let (w0, _, z0) = dist_affine_layer(mut g0, x0, w0_init, b0_init)?
+    let y0 = g0.tanh(z0)?
+
+    let g1 = heme.Graph.new()
+    let x1 = g1.input(heme.Tensor.zeros([1, 4])?)
+    let (w1, _, z1) = dist_affine_layer(mut g1, x1, w1_init, b1_init)?
+    let y1 = g1.silu(z1)?
+
+    let g2 = heme.Graph.new()
+    let x2 = g2.input(heme.Tensor.zeros([1, 4])?)
+    let t2 = g2.data(heme.Tensor.zeros([1, 2])?)
+    let (w2, _, y2) = dist_affine_layer(mut g2, x2, w2_init, b2_init)?
+    let loss2 = g2.mse(y2, t2)?
+
+    let inter_gs: Vec<heme.Graph> = Vec.with_capacity(2)
+    inter_gs.push(move g0)
+    inter_gs.push(move g1)
+    let inter_specs: Vec<PipelineStageSpec> = [
+        PipelineStageSpec { input: x0, output: y0 },
+        PipelineStageSpec { input: x1, output: y1 },
+    ]
+    let final_spec = PipelineFinalStageSpec { input: x2, target: t2, output: y2, loss: loss2 }
+    Pipe3Setup { inter_gs, inter_specs, final_g: move g2, final_spec, w0, w1, w2 }
+}
+
+test "PipelineSession GPipe, OneFOneB, and Interleaved1F1B match CPU with lower peak memory and P2P overlap" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 6 micro-batches across 3 pipeline stages (devices [0, 1, 2]).
+        let x_all = heme.Tensor.new([6, 3], [
+            1.0, -0.5, 0.25,
+            -0.5, 1.0, -0.25,
+            0.25, 0.75, 0.5,
+            -0.75, -0.25, 1.0,
+            0.5, 0.25, -0.75,
+            -0.25, -0.75, 0.5,
+        ])?
+        let y_all = heme.Tensor.new([6, 2], [
+            0.5, -0.25,
+            -0.5, 0.75,
+            0.25, 0.5,
+            -0.75, -0.5,
+            0.4, 0.1,
+            -0.3, 0.6,
+        ])?
+        let w0_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 5.5) * 0.08 })?
+        let b0_init = heme.Tensor.new([4], [0.1, -0.05, 0.05, -0.1])?
+        let w1_init = heme.Tensor.new([4, 4], Vec.from_fn(16) { i => (i.to_f32() - 7.5) * 0.07 })?
+        let b1_init = heme.Tensor.new([4], [-0.05, 0.1, -0.1, 0.05])?
+        let w2_init = heme.Tensor.new([4, 2], Vec.from_fn(8) { i => (i.to_f32() - 3.5) * 0.09 })?
+        let b2_init = heme.Tensor.new([2], [0.05, -0.05])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.04, weight_decay: 0.01 }
+        let cfg = heme.TrainConfig { clip: .Norm { max_norm: 1.5 } }
+
+        // Full-batch CPU 3-layer MLP reference.
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x_all.clone())
+        let yc = g_cpu.data(y_all.clone())
+        let (w0c, _, z0c) = dist_affine_layer(mut g_cpu, xc, w0_init, b0_init)?
+        let a0c = g_cpu.tanh(z0c)?
+        let (w1c, _, z1c) = dist_affine_layer(mut g_cpu, a0c, w1_init, b1_init)?
+        let a1c = g_cpu.silu(z1c)?
+        let (w2c, _, out_c) = dist_affine_layer(mut g_cpu, a1c, w2_init, b2_init)?
+        let loss_c = g_cpu.mse(out_c, yc)?
+        g_cpu.minimize_with(loss_c, opt, cfg)?
+
+        // 1. GPipe (sequential).
+        let s_gp = build_pipe3_setup(w0_init, b0_init, w1_init, b1_init, w2_init, b2_init)?
+        let p_gp = PipelineSession.open_with_schedule(
+            mut s_gp.inter_gs, s_gp.inter_specs, mut s_gp.final_g, s_gp.final_spec,
+            opt, cfg, ref_path, [0, 1, 2], SessionOptions {}, .GPipe,
+        )?
+        defer PipelineSession.close(move p_gp)
+
+        // 2. OneFOneB (parallel multi-stage overlap).
+        let s_1f1b = build_pipe3_setup(w0_init, b0_init, w1_init, b1_init, w2_init, b2_init)?
+        let p_1f1b = PipelineSession.open_with_schedule(
+            mut s_1f1b.inter_gs, s_1f1b.inter_specs, mut s_1f1b.final_g, s_1f1b.final_spec,
+            opt, cfg, ref_path, [0, 1, 2], SessionOptions {}, .OneFOneB,
+        )?
+        defer PipelineSession.close(move p_1f1b)
+
+        // 3. Interleaved1F1B (parallel multi-stage overlap, virtual_chunks = 2).
+        let s_il = build_pipe3_setup(w0_init, b0_init, w1_init, b1_init, w2_init, b2_init)?
+        let p_il = PipelineSession.open_with_schedule(
+            mut s_il.inter_gs, s_il.inter_specs, mut s_il.final_g, s_il.final_spec,
+            opt, cfg, ref_path, [0, 1, 2], SessionOptions {}, .Interleaved1F1B { virtual_chunks: 2 },
+        )?
+        defer PipelineSession.close(move p_il)
+
+        assert p_gp.schedule() == .GPipe
+        assert p_1f1b.schedule() == .OneFOneB
+        assert p_il.schedule() == .Interleaved1F1B { virtual_chunks: 2 }
+
+        let x_micros = x_all.chunk(0, 6)?
+        let y_micros = y_all.chunk(0, 6)?
+
+        for _ in 0..6 {
+            let l_cpu = g_cpu.train_step()?
+            let l_gp = p_gp.train_step(x_micros, y_micros)?
+            let l_1f1b = p_1f1b.train_step_parallel(x_micros, y_micros)?
+            let l_il = p_il.train_step_parallel(x_micros, y_micros)?
+            assert (l_cpu - l_gp).abs() < 0.0002
+            assert (l_gp - l_1f1b).abs() < 0.00001
+            assert (l_gp - l_il).abs() < 0.00001
+        }
+
+        // Verify peak in-flight activation memory:
+        // GPipe (S=3, M=6): [6, 6, 6] => total 18.
+        // OneFOneB: [3, 2, 1] => total 6 (< 18).
+        // Interleaved1F1B(2): [2, 1, 1] => total 4 (< 6 < 18).
+        assert p_gp.peak_in_flight_activations() == 18
+        assert p_gp.stage_peak_activations(0)? == 6
+        assert p_1f1b.peak_in_flight_activations() == 6
+        assert p_1f1b.stage_peak_activations(0)? == 3
+        assert p_1f1b.stage_peak_activations(1)? == 2
+        assert p_1f1b.stage_peak_activations(2)? == 1
+        assert p_1f1b.peak_in_flight_activations() < p_gp.peak_in_flight_activations()
+        assert p_il.peak_in_flight_activations() < p_1f1b.peak_in_flight_activations()
+        assert p_il.stage_peak_activations(0)? == 2
+
+        // Verify genuine multi-stage overlap AND native device P2P transfers (24 per step * 6 = 144).
+        assert p_1f1b.overlap_waves() > 0
+        assert p_il.overlap_waves() > 0
+        assert p_gp.p2p_transfers() == 144
+        assert p_1f1b.p2p_transfers() == 144
+        assert p_il.p2p_transfers() == 144
+
+        // Verify exact parameter & forward parity across all three schedules vs CPU.
+        g_cpu.forward()?
+        let cpu_out = g_cpu.read(out_c)?
+        let out_1f1b = heme.Tensor.concat(p_1f1b.forward(x_micros)?, 0)?
+        let out_il = heme.Tensor.concat(p_il.forward(x_micros)?, 0)?
+        cuda_assert_close(out_1f1b, cpu_out, 0.0002)
+        cuda_assert_close(out_il, cpu_out, 0.0002)
+        cuda_assert_close(p_1f1b.read_stage_param(0, s_1f1b.w0)?, g_cpu.read(w0c)?, 0.0002)
+        cuda_assert_close(p_1f1b.read_stage_param(1, s_1f1b.w1)?, g_cpu.read(w1c)?, 0.0002)
+        cuda_assert_close(p_1f1b.read_stage_param(2, s_1f1b.w2)?, g_cpu.read(w2c)?, 0.0002)
+        cuda_assert_close(p_il.read_stage_param(0, s_il.w0)?, g_cpu.read(w0c)?, 0.0002)
+        cuda_assert_close(p_il.read_stage_param(1, s_il.w1)?, g_cpu.read(w1c)?, 0.0002)
+        cuda_assert_close(p_il.read_stage_param(2, s_il.w2)?, g_cpu.read(w2c)?, 0.0002)
+    }
+}
+
+test "PipelineSession.download syncs parameters and BatchNorm .State buffers across all stages" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let w0_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 5.5) * 0.1 })?
+        let w1_init = heme.Tensor.new([4, 3], Vec.from_fn(12) { i => (i.to_f32() - 4.5) * 0.1 })?
+
+        // Stage 0: Linear -> BatchNorm1d -> Tanh; Stage 1: Linear -> BatchNorm1d -> MSE.
+        let g0 = heme.Graph.new()
+        let x0 = g0.input(heme.Tensor.zeros([2, 3])?)
+        let w0 = g0.parameter(w0_init.clone())
+        let bn0 = heme.BatchNorm1d.named_new(mut g0, "bn0", 4, 0.25, 1.0e-5)?
+        let mm0 = g0.matmul(x0, w0)?
+        let h0 = bn0.forward(mut g0, mm0)?
+        let y0 = g0.tanh(h0)?
+
+        let g1 = heme.Graph.new()
+        let x1 = g1.input(heme.Tensor.zeros([2, 4])?)
+        let t1 = g1.data(heme.Tensor.zeros([2, 3])?)
+        let w1 = g1.parameter(w1_init.clone())
+        let bn1 = heme.BatchNorm1d.named_new(mut g1, "bn1", 3, 0.25, 1.0e-5)?
+        let mm1 = g1.matmul(x1, w1)?
+        let y1 = bn1.forward(mut g1, mm1)?
+        let loss1 = g1.mse(y1, t1)?
+
+        let inter_gs: Vec<heme.Graph> = Vec.with_capacity(1)
+        inter_gs.push(move g0)
+        let pipe = PipelineSession.open_with_schedule(
+            mut inter_gs,
+            [PipelineStageSpec { input: x0, output: y0 }],
+            mut g1,
+            PipelineFinalStageSpec { input: x1, target: t1, output: y1, loss: loss1 },
+            .Adam { lr: 0.05 },
+            heme.TrainConfig {},
+            ref_path,
+            [0, 1],
+            SessionOptions {},
+            .OneFOneB,
+        )?
+        defer PipelineSession.close(move pipe)
+
+        let x_micros = [
+            heme.Tensor.new([2, 3], [1.0, 2.0, -1.0, 0.5, -0.5, 1.5])?,
+            heme.Tensor.new([2, 3], [-1.0, 0.5, 2.0, 1.5, -1.5, 0.25])?,
+            heme.Tensor.new([2, 3], [0.25, -1.0, 0.75, -0.5, 1.25, -0.75])?,
+        ]
+        let y_micros = [
+            heme.Tensor.new([2, 3], [0.2, -0.1, 0.3, -0.2, 0.4, -0.3])?,
+            heme.Tensor.new([2, 3], [-0.1, 0.3, -0.2, 0.4, -0.3, 0.1])?,
+            heme.Tensor.new([2, 3], [0.3, 0.2, -0.1, -0.3, 0.1, 0.2])?,
+        ]
+
+        pipe.train()?
+        for _ in 0..4 {
+            let l = pipe.train_step_parallel(x_micros, y_micros)?
+            assert l.is_finite()
+        }
+
+        // Download trained parameters & BatchNorm running stats back into stage graphs.
+        pipe.download(mut inter_gs, mut g1)?
+        cuda_assert_close(inter_gs[0].read(w0)?, pipe.read_stage_param(0, w0)?, 0.000001)
+        cuda_assert_close(
+            inter_gs[0].read(bn0.running_mean)?,
+            pipe.read_stage_param(0, bn0.running_mean)?,
+            0.000001,
+        )
+        cuda_assert_close(
+            inter_gs[0].read(bn0.running_var)?,
+            pipe.read_stage_param(0, bn0.running_var)?,
+            0.000001,
+        )
+        cuda_assert_close(g1.read(w1)?, pipe.read_stage_param(1, w1)?, 0.000001)
+        cuda_assert_close(
+            g1.read(bn1.running_mean)?,
+            pipe.read_stage_param(1, bn1.running_mean)?,
+            0.000001,
+        )
+        cuda_assert_close(
+            g1.read(bn1.running_var)?,
+            pipe.read_stage_param(1, bn1.running_var)?,
+            0.000001,
+        )
+
+        // Verify downloaded CPU graphs produce identical eval predictions as GPU `pipe.forward`.
+        pipe.eval()?
+        inter_gs[0].eval()
+        g1.eval()
+        let gpu_eval = pipe.forward([x_micros[0].clone()])?
+        inter_gs[0].assign(x0, x_micros[0].clone())?
+        inter_gs[0].forward()?
+        let mid_cpu = inter_gs[0].read(y0)?.to_owned()
+        g1.assign(x1, move mid_cpu)?
+        g1.forward()?
+        cuda_assert_close(gpu_eval[0], g1.read(y1)?, 0.0001)
+
+        // Atomic NonFinite rollback: bad micro-batch leaves stage parameters unchanged.
+        pipe.train()?
+        let w0_before = pipe.read_stage_param(0, w0)?
+        let w1_before = pipe.read_stage_param(1, w1)?
+        let bad_y = [
+            y_micros[0].clone(),
+            heme.Tensor.new([2, 3], [std.f32.NAN, 0.0, 0.0, 0.0, 0.0, 0.0])?,
+            y_micros[2].clone(),
+        ]
+        let saw_nonfinite = false
+        try {
+            let _ = pipe.train_step_parallel(x_micros, bad_y)?
+        } catch {
+            Error.NonFinite => { saw_nonfinite = true }
+            _ => ?
+        }
+        assert saw_nonfinite
+        assert pipe.read_stage_param(0, w0)?.data().eq(w0_before.data())
+        assert pipe.read_stage_param(1, w1)?.data().eq(w1_before.data())
+
+        // Verify schedule switching and validation.
+        pipe.set_schedule(.Interleaved1F1B { virtual_chunks: 2 })?
+        assert pipe.schedule() == .Interleaved1F1B { virtual_chunks: 2 }
+        let bad_sched = false
+        try {
+            pipe.set_schedule(.Interleaved1F1B { virtual_chunks: 0 })?
+        } catch {
+            heme.Error.InvalidHyperparameter => { bad_sched = true }
+            _ => ?
+        }
+        assert bad_sched
+    }
+}
+
+test "PipelineSession scales to 4 virtual devices under OneFOneB and Interleaved1F1B" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+        if device_count(ref_path)? < 4 { return }
+
+        let x_all = heme.Tensor.new([8, 2], Vec.from_fn(16) { i => (i.to_f32() - 7.5) * 0.15 })?
+        let y_all = heme.Tensor.new([8, 2], Vec.from_fn(16) { i => (7.5 - i.to_f32()) * 0.1 })?
+        let w0_init = heme.Tensor.new([2, 3], [0.2, -0.1, 0.3, -0.2, 0.4, -0.3])?
+        let w1_init = heme.Tensor.new([3, 3], Vec.from_fn(9) { i => (i.to_f32() - 4.0) * 0.1 })?
+        let w2_init = heme.Tensor.new([3, 3], Vec.from_fn(9) { i => (4.0 - i.to_f32()) * 0.1 })?
+        let w3_init = heme.Tensor.new([3, 2], [0.3, -0.2, 0.1, 0.4, -0.3, 0.2])?
+
+        let g0 = heme.Graph.new()
+        let x0 = g0.input(heme.Tensor.zeros([1, 2])?)
+        let w0 = g0.parameter(w0_init.clone())
+        let y0 = g0.tanh(g0.matmul(x0, w0)?)?
+
+        let g1 = heme.Graph.new()
+        let x1 = g1.input(heme.Tensor.zeros([1, 3])?)
+        let w1 = g1.parameter(w1_init.clone())
+        let y1 = g1.silu(g1.matmul(x1, w1)?)?
+
+        let g2 = heme.Graph.new()
+        let x2 = g2.input(heme.Tensor.zeros([1, 3])?)
+        let w2 = g2.parameter(w2_init.clone())
+        let y2 = g2.tanh(g2.matmul(x2, w2)?)?
+
+        let g3 = heme.Graph.new()
+        let x3 = g3.input(heme.Tensor.zeros([1, 3])?)
+        let t3 = g3.data(heme.Tensor.zeros([1, 2])?)
+        let w3 = g3.parameter(w3_init.clone())
+        let y3 = g3.matmul(x3, w3)?
+        let l3 = g3.mse(y3, t3)?
+
+        let inter_gs: Vec<heme.Graph> = Vec.with_capacity(3)
+        inter_gs.push(move g0)
+        inter_gs.push(move g1)
+        inter_gs.push(move g2)
+        let pipe = PipelineSession.open_with_schedule(
+            mut inter_gs,
+            [
+                PipelineStageSpec { input: x0, output: y0 },
+                PipelineStageSpec { input: x1, output: y1 },
+                PipelineStageSpec { input: x2, output: y2 },
+            ],
+            mut g3,
+            PipelineFinalStageSpec { input: x3, target: t3, output: y3, loss: l3 },
+            .Sgd { lr: 0.05 },
+            heme.TrainConfig {},
+            ref_path,
+            [0, 1, 2, 3],
+            SessionOptions {},
+            .OneFOneB,
+        )?
+        defer PipelineSession.close(move pipe)
+
+        let xm = x_all.chunk(0, 8)?
+        let ym = y_all.chunk(0, 8)?
+        let l1 = pipe.train_step_parallel(xm, ym)?
+        assert l1.is_finite()
+        // S=4, M=8 OneFOneB peaks at 4 + 3 + 2 + 1 = 10 (vs GPipe 4 * 8 = 32).
+        assert pipe.peak_in_flight_activations() == 10
+        assert pipe.p2p_transfers() == 48
+
+        pipe.set_schedule(.Interleaved1F1B { virtual_chunks: 2 })?
+        let l2 = pipe.train_step_parallel(xm, ym)?
+        assert l2.is_finite()
+        // S=4, M=8 Interleaved1F1B(2) peaks at 2 + 2 + 1 + 1 = 6 (< 10).
+        assert pipe.peak_in_flight_activations() == 6
+    }
+}
