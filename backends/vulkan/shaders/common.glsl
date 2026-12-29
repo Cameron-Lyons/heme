@@ -1,5 +1,6 @@
-// Shared GLSL 450 constants, spec layout, DS compensated arithmetic, and IEEE-safe scalar math
-// for Heme's Vulkan 1.1 compute backend (pure 32-bit uint/int/float — zero optional GPU features).
+// Shared GLSL 450 constants, 64-bit lo/hi spec layout, ABI v4 dtype bit conversions,
+// DS compensated arithmetic, and IEEE-safe scalar math for Heme's Vulkan 1.1 compute backend
+// (pure 32-bit uint/int/float — zero optional GPU extensions or features required).
 
 const uint WG_SIZE = 256u;
 
@@ -67,6 +68,26 @@ const uint OP_INDEX_SELECT  = 82u;
 const uint OP_INDEX_ADD     = 83u;
 const uint OP_TOPK_INDICES  = 84u;
 
+const uint OP_CAST          = 90u;
+const uint OP_QMATMUL       = 91u;
+const uint OP_CONV3D        = 92u;
+const uint OP_GROUPED_GEMM  = 93u;
+const uint OP_PAGED_ATTN    = 94u;
+
+// Fused shader sub-opcodes (fused.comp & optimizer.comp).
+const uint FUSED_LAYERNORM_FWD  = 1u;
+const uint FUSED_RMSNORM_FWD    = 2u;
+const uint FUSED_SOFTMAX        = 3u;
+const uint FUSED_CONV2D_IMPLICIT = 4u;
+
+const uint OPT_ADAM_POWERS  = 1u;
+const uint OPT_ADAM         = 2u;
+const uint OPT_AMSGRAD      = 3u;
+const uint OPT_LION         = 4u;
+const uint OPT_RMSPROP      = 5u;
+const uint OPT_ADAGRAD      = 6u;
+const uint OPT_SGD          = 7u;
+
 const uint PAD_CONSTANT     = 0u;
 const uint PAD_REFLECT      = 1u;
 
@@ -74,27 +95,62 @@ const uint MATH_PEDANTIC_F32 = 0u;
 const uint MATH_TF32         = 1u;
 const uint MATH_FP16         = 2u;
 const uint MATH_BF16         = 3u;
+const uint MATH_FP8_E4M3     = 4u;
+const uint MATH_FP8_E5M2     = 5u;
 
-// Matches VkOpSpec in backends/vulkan/backend.cpp (std430, 240 bytes).
+// DType enums mirroring HemeDType in cuda/api.h.
+const uint DTYPE_F32        = 0u;
+const uint DTYPE_F16        = 1u;
+const uint DTYPE_BF16       = 2u;
+const uint DTYPE_F8_E4M3    = 3u;
+const uint DTYPE_F8_E5M2    = 4u;
+const uint DTYPE_I32        = 5u;
+const uint DTYPE_I64        = 6u;
+const uint DTYPE_I8         = 7u;
+const uint DTYPE_U8         = 8u;
+const uint DTYPE_BOOL       = 9u;
+const uint DTYPE_Q4_NF4     = 10u;
+const uint DTYPE_Q4_0       = 11u;
+const uint DTYPE_Q8_0       = 12u;
+
+// Quantization kinds mirroring HemeQuantKind in cuda/api.h.
+const uint QUANT_W4A16_INT4 = 0u;
+const uint QUANT_W4A16_NF4  = 1u;
+const uint QUANT_W8A8       = 2u;
+const uint QUANT_Q4_0       = 3u;
+const uint QUANT_Q8_0       = 4u;
+
+// Matches VkOpSpec in backends/vulkan/backend.cpp (std430, 496 bytes, 8-byte aligned).
+// All count/shape/stride/flag/offset fields use 64-bit lo/hi `uvec2` pairs to lift UINT32_MAX limits.
 struct VkOpSpec {
     uint op;
-    uint count;
-    uint rows;
-    uint cols;
-    uint inner;
     uint rank;
-    uint flags;
     uint math_mode;
-    uint a_off;
-    uint b_off;
-    uint c_off;
-    uint out_off;
-    uint dims[16];
-    uint left[16];
-    uint right[16];
+    uint aux;
+    uint a_dtype;
+    uint b_dtype;
+    uint c_dtype;
+    uint out_dtype;
+    uvec2 count;
+    uvec2 rows;
+    uvec2 cols;
+    uvec2 inner;
+    uvec2 flags;
+    uvec2 a_off;
+    uvec2 b_off;
+    uvec2 c_off;
+    uvec2 out_off;
+    uvec2 base_idx;
+    uvec2 dims[16];
+    uvec2 left[16];
+    uvec2 right[16];
 };
 
-layout(std430, set = 0, binding = 4) readonly buffer SpecBuf {
+#ifndef HEME_SPEC_BINDING
+#define HEME_SPEC_BINDING 4
+#endif
+
+layout(std430, set = 0, binding = HEME_SPEC_BINDING) readonly buffer SpecBuf {
     VkOpSpec specs[];
 };
 
@@ -132,6 +188,288 @@ float heme_copysign(float mag, float sgn) {
     uint m = floatBitsToUint(mag) & 0x7fffffffu;
     uint s = floatBitsToUint(sgn) & 0x80000000u;
     return uintBitsToFloat(m | s);
+}
+
+// --- 64-bit unsigned arithmetic emulated via uvec2(lo, hi) ---
+
+uvec2 u64_add(uvec2 a, uvec2 b) {
+    uint lo = a.x + b.x;
+    uint carry = (lo < a.x) ? 1u : 0u;
+    return uvec2(lo, a.y + b.y + carry);
+}
+
+uvec2 u64_sub(uvec2 a, uvec2 b) {
+    uint borrow = (a.x < b.x) ? 1u : 0u;
+    return uvec2(a.x - b.x, a.y - b.y - borrow);
+}
+
+bool u64_lt(uvec2 a, uvec2 b) {
+    return (a.y < b.y) || (a.y == b.y && a.x < b.x);
+}
+
+uvec2 u64_mul(uvec2 a, uvec2 b) {
+    uint hi0, lo0;
+    umulExtended(a.x, b.x, hi0, lo0);
+    uint hi = hi0 + a.x * b.y + a.y * b.x;
+    return uvec2(lo0, hi);
+}
+
+uvec2 u64_shr(uvec2 a, uint s) {
+    if (s == 0u) return a;
+    if (s < 32u) return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+    return uvec2(a.y >> (s - 32u), 0u);
+}
+
+uvec2 u64_shl(uvec2 a, uint s) {
+    if (s == 0u) return a;
+    if (s < 32u) return uvec2(a.x << s, (a.y << s) | (a.x >> (32u - s)));
+    return uvec2(0u, a.x << (s - 32u));
+}
+
+void u64_divmod(uvec2 n, uvec2 d, out uvec2 q, out uvec2 r) {
+    if (n.y == 0u && d.y == 0u) {
+        uint qx = n.x / d.x;
+        q = uvec2(qx, 0u);
+        r = uvec2(n.x - qx * d.x, 0u);
+        return;
+    }
+    q = uvec2(0u, 0u);
+    r = uvec2(0u, 0u);
+    for (int bit = 63; bit >= 0; --bit) {
+        r = uvec2(r.x << 1u, (r.y << 1u) | (r.x >> 31u));
+        uint nb = (bit >= 32) ? ((n.y >> uint(bit - 32)) & 1u) : ((n.x >> uint(bit)) & 1u);
+        r.x |= nb;
+        if (!u64_lt(r, d)) {
+            r = u64_sub(r, d);
+            if (bit >= 32) q.y |= (1u << uint(bit - 32));
+            else q.x |= (1u << uint(bit));
+        }
+    }
+}
+
+// --- ABI v4 bit-exact scalar & block-quantized dtype conversions ---
+
+uint f32_to_bf16_rne(float x) {
+    uint bits = floatBitsToUint(x);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return ((bits >> 16u) | 0x0040u) & 0xffffu;
+    }
+    uint bias = 0x00007fffu + ((bits >> 16u) & 1u);
+    return ((bits + bias) >> 16u) & 0xffffu;
+}
+
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat((h & 0xffffu) << 16u);
+}
+
+uint f32_to_f16_rne(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) {
+        return sign | 0x7e00u | ((abs_bits >> 13u) & 0x03ffu);
+    }
+    if (abs_bits >= 0x47800000u) {
+        return sign | 0x7c00u;
+    }
+    if (abs_bits < 0x38800000u) {
+        if (abs_bits < 0x33000000u) return sign;
+        int exp_i = int(abs_bits >> 23u) - 127;
+        uint mant = (abs_bits & 0x007fffffu) | 0x00800000u;
+        uint shift = uint(-14 - exp_i + 13);
+        uint half_ulp = 1u << (shift - 1u);
+        uint rem = mant & ((1u << shift) - 1u);
+        uint q = mant >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
+        return sign | q;
+    }
+    uint exp_u = (abs_bits >> 23u) - 127u + 15u;
+    uint mant = abs_bits & 0x007fffffu;
+    uint rounded = mant + 0x00000fffu + ((mant >> 13u) & 1u);
+    uint h_exp = exp_u + (rounded >> 23u);
+    if (h_exp >= 31u) return sign | 0x7c00u;
+    return sign | (h_exp << 10u) | ((rounded >> 13u) & 0x03ffu);
+}
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp_u = (h >> 10u) & 0x1fu;
+    uint mant = h & 0x03ffu;
+    if (exp_u == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        uint m = mant;
+        int e = -14;
+        while ((m & 0x0400u) == 0u) {
+            m <<= 1u;
+            --e;
+        }
+        m &= 0x03ffu;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | (m << 13u));
+    }
+    if (exp_u == 31u) {
+        if (mant == 0u) return uintBitsToFloat(sign | 0x7f800000u);
+        return uintBitsToFloat(sign | 0x7fc00000u | (mant << 13u));
+    }
+    return uintBitsToFloat(sign | ((exp_u + 112u) << 23u) | (mant << 13u));
+}
+
+uint f32_to_f8_e4m3_rne(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 24u) & 0x80u;
+    uint abs_bits = bits & 0x7fffffffu;
+    if (abs_bits >= 0x7f800000u) return sign | 0x7fu;
+    if (abs_bits >= 0x43e00000u) return sign | 0x7eu;
+    if (abs_bits < 0x3c800000u) {
+        if (abs_bits < 0x3a800000u) return sign;
+        int exp_i = int(abs_bits >> 23u) - 127;
+        uint sig = (abs_bits & 0x007fffffu) | 0x00800000u;
+        uint shift = uint(14 - exp_i);
+        uint half_ulp = 1u << (shift - 1u);
+        uint rem = sig & ((1u << shift) - 1u);
+        uint q = sig >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
+        return sign | q;
+    }
+    uint exp_u = (abs_bits >> 23u) - 120u;
+    uint mant = abs_bits & 0x007fffffu;
+    uint rounded = mant + 0x0007ffffu + ((mant >> 20u) & 1u);
+    uint e_out = exp_u + (rounded >> 23u);
+    uint m_out = (rounded >> 20u) & 0x07u;
+    if (e_out > 15u || (e_out == 15u && m_out >= 7u)) return sign | 0x7eu;
+    return sign | (e_out << 3u) | m_out;
+}
+
+float f8_e4m3_to_f32(uint v) {
+    uint sign = (v & 0x80u) << 24u;
+    uint exp_u = (v >> 3u) & 0x0fu;
+    uint mant = v & 0x07u;
+    if (exp_u == 0x0fu && mant == 0x07u) return uintBitsToFloat(sign | 0x7fc00000u);
+    if (exp_u == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        uint m = mant;
+        int e = -6;
+        while ((m & 0x08u) == 0u) {
+            m <<= 1u;
+            --e;
+        }
+        m &= 0x07u;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | (m << 20u));
+    }
+    return uintBitsToFloat(sign | ((exp_u + 120u) << 23u) | (mant << 20u));
+}
+
+uint f32_to_f8_e5m2_rne(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 24u) & 0x80u;
+    uint abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) return sign | 0x7fu;
+    if (abs_bits >= 0x47800000u) return sign | 0x7cu;
+    if (abs_bits < 0x38800000u) {
+        if (abs_bits < 0x37000000u) return sign;
+        int exp_i = int(abs_bits >> 23u) - 127;
+        uint sig = (abs_bits & 0x007fffffu) | 0x00800000u;
+        uint shift = uint(7 - exp_i);
+        uint half_ulp = 1u << (shift - 1u);
+        uint rem = sig & ((1u << shift) - 1u);
+        uint q = sig >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
+        return sign | q;
+    }
+    uint exp_u = (abs_bits >> 23u) - 112u;
+    uint mant = abs_bits & 0x007fffffu;
+    uint rounded = mant + 0x000fffffu + ((mant >> 21u) & 1u);
+    uint e_out = exp_u + (rounded >> 23u);
+    uint m_out = (rounded >> 21u) & 0x03u;
+    if (e_out >= 31u) return sign | 0x7cu;
+    return sign | (e_out << 2u) | m_out;
+}
+
+float f8_e5m2_to_f32(uint v) {
+    uint sign = (v & 0x80u) << 24u;
+    uint exp_u = (v >> 2u) & 0x1fu;
+    uint mant = v & 0x03u;
+    if (exp_u == 31u) {
+        if (mant == 0u) return uintBitsToFloat(sign | 0x7f800000u);
+        return uintBitsToFloat(sign | 0x7fc00000u | (mant << 21u));
+    }
+    if (exp_u == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        uint m = mant;
+        int e = -14;
+        while ((m & 0x04u) == 0u) {
+            m <<= 1u;
+            --e;
+        }
+        m &= 0x03u;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | (m << 21u));
+    }
+    return uintBitsToFloat(sign | ((exp_u + 112u) << 23u) | (mant << 21u));
+}
+
+float nf4_dequant_nibble(uint q) {
+    switch (q & 0x0fu) {
+        case 0u:  return -1.0;
+        case 1u:  return -0.6961928009986877;
+        case 2u:  return -0.5250730514526367;
+        case 3u:  return -0.39491748809814453;
+        case 4u:  return -0.28444138169288635;
+        case 5u:  return -0.18477343022823334;
+        case 6u:  return -0.09105003625154495;
+        case 7u:  return  0.0;
+        case 8u:  return  0.07958029955625534;
+        case 9u:  return  0.16093020141124725;
+        case 10u: return  0.24611230194568634;
+        case 11u: return  0.33791524171829224;
+        case 12u: return  0.44070982933044434;
+        case 13u: return  0.5626170039176941;
+        case 14u: return  0.7229568362236023;
+        default:  return  1.0;
+    }
+}
+
+float i64_to_f32(uvec2 v) {
+    bool neg = (v.y & 0x80000000u) != 0u;
+    uvec2 mag = v;
+    if (neg) {
+        uint lo = (~v.x) + 1u;
+        uint hi = (~v.y) + ((lo == 0u) ? 1u : 0u);
+        mag = uvec2(lo, hi);
+    }
+    float res = float(mag.y) * 4294967296.0 + float(mag.x);
+    return neg ? -res : res;
+}
+
+uvec2 f32_to_i64(float x) {
+    if (!heme_isfinite(x)) return uvec2(0u, 0u);
+    bool neg = x < 0.0;
+    float ax = abs(x);
+    float hi_f = floor(ax * 2.3283064365386963e-10); // / 2^32
+    uint hi = uint(hi_f);
+    uint lo = uint(ax - float(hi) * 4294967296.0);
+    if (neg) {
+        uint nlo = (~lo) + 1u;
+        uint nhi = (~hi) + ((nlo == 0u) ? 1u : 0u);
+        return uvec2(nlo, nhi);
+    }
+    return uvec2(lo, hi);
+}
+
+int sign_extend_i8(uint b) {
+    uint u = b & 0xffu;
+    return (u >= 128u) ? (int(u) - 256) : int(u);
+}
+
+uint encode_u8_from_f32(uint dt, float v) {
+    if (dt == DTYPE_F8_E4M3) return f32_to_f8_e4m3_rne(v);
+    if (dt == DTYPE_F8_E5M2) return f32_to_f8_e5m2_rne(v);
+    if (dt == DTYPE_I8) return uint(int(v)) & 0xffu;
+    if (dt == DTYPE_U8) return uint(int(v)) & 0xffu;
+    if (dt == DTYPE_BOOL) return (v != 0.0) ? 1u : 0u;
+    return 0u;
+}
+
+uint encode_u16_from_f32(uint dt, float v) {
+    return (dt == DTYPE_F16) ? f32_to_f16_rne(v) : f32_to_bf16_rne(v);
 }
 
 // --- Double-Single (48-bit mantissa) compensated arithmetic with NoContraction (`precise`) ---
@@ -249,7 +587,6 @@ float heme_log1p(float x) {
 }
 
 float heme_round_ties_away(float x) {
-    // Matches C99 roundf() (ties away from zero, unlike GLSL roundEven).
     if (!heme_isfinite(x) || x == 0.0 || abs(x) >= 8388608.0) return x;
     float t = trunc(x);
     float f = x - t;
@@ -347,7 +684,7 @@ float apply_binary(uint op, float x, float y) {
     }
 }
 
-// --- Indexing, strided arithmetic, ordering, and 64-bit emulated SplitMix64 ---
+// --- Indexing, 64-bit strided arithmetic, ordering, and SplitMix64 ---
 
 bool decode_index(float v, uint limit, out uint out_idx) {
     if (!(v >= 0.0) || v > 16777216.0) {
@@ -363,37 +700,66 @@ bool decode_index(float v, uint limit, out uint out_idx) {
     return true;
 }
 
-uint strided_offset_left(VkOpSpec s, uint i) {
-    if (s.rank == 0u) return i;
-    uint pos = 0u;
+uint strided_offset_left(VkOpSpec s, uvec2 idx64) {
+    if (s.rank == 0u) return idx64.x;
+    if (idx64.y == 0u) {
+        uint i = idx64.x;
+        uint pos = 0u;
+        for (uint d = s.rank; d > 1u; --d) {
+            uint width = s.dims[d - 1u].x;
+            uint q = i / width;
+            uint r = i - q * width;
+            pos += r * s.left[d - 1u].x;
+            i = q;
+        }
+        return pos + i * s.left[0].x;
+    }
+    uvec2 i = idx64;
+    uvec2 pos = uvec2(0u, 0u);
     for (uint d = s.rank; d > 1u; --d) {
-        uint width = s.dims[d - 1u];
-        uint q = i / width;
-        uint r = i - q * width;
-        pos += r * s.left[d - 1u];
+        uvec2 q, r;
+        u64_divmod(i, s.dims[d - 1u], q, r);
+        pos = u64_add(pos, u64_mul(r, s.left[d - 1u]));
         i = q;
     }
-    return pos + i * s.left[0];
+    pos = u64_add(pos, u64_mul(i, s.left[0]));
+    return pos.x;
 }
 
-void strided_offsets(VkOpSpec s, uint i, out uint la, out uint lb) {
+void strided_offsets(VkOpSpec s, uvec2 idx64, out uint la, out uint lb) {
     if (s.rank == 0u) {
-        la = i;
-        lb = i;
+        la = idx64.x;
+        lb = idx64.x;
         return;
     }
-    uint pa = 0u;
-    uint pb = 0u;
+    if (idx64.y == 0u) {
+        uint i = idx64.x;
+        uint pa = 0u;
+        uint pb = 0u;
+        for (uint d = s.rank; d > 1u; --d) {
+            uint width = s.dims[d - 1u].x;
+            uint q = i / width;
+            uint r = i - q * width;
+            pa += r * s.left[d - 1u].x;
+            pb += r * s.right[d - 1u].x;
+            i = q;
+        }
+        la = pa + i * s.left[0].x;
+        lb = pb + i * s.right[0].x;
+        return;
+    }
+    uvec2 i = idx64;
+    uvec2 pa = uvec2(0u, 0u);
+    uvec2 pb = uvec2(0u, 0u);
     for (uint d = s.rank; d > 1u; --d) {
-        uint width = s.dims[d - 1u];
-        uint q = i / width;
-        uint r = i - q * width;
-        pa += r * s.left[d - 1u];
-        pb += r * s.right[d - 1u];
+        uvec2 q, r;
+        u64_divmod(i, s.dims[d - 1u], q, r);
+        pa = u64_add(pa, u64_mul(r, s.left[d - 1u]));
+        pb = u64_add(pb, u64_mul(r, s.right[d - 1u]));
         i = q;
     }
-    la = pa + i * s.left[0];
-    lb = pb + i * s.right[0];
+    la = u64_add(pa, u64_mul(i, s.left[0])).x;
+    lb = u64_add(pb, u64_mul(i, s.right[0])).x;
 }
 
 uint row_start(uint row, uint cols, uint inner) {
@@ -423,34 +789,14 @@ bool arg_better(float va, uint ia, float vb, uint ib, bool is_max) {
     return ia < ib;
 }
 
-// 64-bit unsigned arithmetic emulated via uvec2(lo, hi) for bit-exact SplitMix64.
-uvec2 u64_add(uvec2 a, uvec2 b) {
-    uint lo = a.x + b.x;
-    uint carry = (lo < a.x) ? 1u : 0u;
-    return uvec2(lo, a.y + b.y + carry);
-}
-
-uvec2 u64_mul(uvec2 a, uvec2 b) {
-    uint hi0, lo0;
-    umulExtended(a.x, b.x, hi0, lo0);
-    uint hi = hi0 + a.x * b.y + a.y * b.x;
-    return uvec2(lo0, hi);
-}
-
-uvec2 u64_shr(uvec2 a, uint s) {
-    if (s == 0u) return a;
-    if (s < 32u) return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
-    return uvec2(a.y >> (s - 32u), 0u);
-}
-
-float rand_uniform_u64(float seed, float counter, uint i) {
+float rand_uniform_u64(float seed, float counter, uvec2 idx64) {
     uvec2 c_gold = uvec2(0x7f4a7c15u, 0x9e3779b9u);
     uvec2 c_m1   = uvec2(0x1ce4e5b9u, 0xbf58476du);
     uvec2 c_m2   = uvec2(0x133111ebu, 0x94d049bbu);
     uvec2 s = uvec2(floatBitsToUint(seed), 0u);
     uvec2 c = uvec2(floatBitsToUint(counter), 0u);
     uvec2 base = u64_add(u64_add(c_gold, u64_mul(s, c_m1)), u64_mul(c, c_m2));
-    uvec2 z = u64_add(uvec2(i, 0u), base);
+    uvec2 z = u64_add(idx64, base);
     z = u64_mul(z ^ u64_shr(z, 30u), c_m1);
     z = u64_mul(z ^ u64_shr(z, 27u), c_m2);
     z = z ^ u64_shr(z, 31u);
@@ -462,69 +808,15 @@ float rand_uniform_u64(float seed, float counter, uint i) {
 
 float quantize_gemm_operand(float x, uint mode) {
     if (mode == MATH_PEDANTIC_F32) return x;
-    uint bits = floatBitsToUint(x);
     if (mode == MATH_TF32) {
+        uint bits = floatBitsToUint(x);
         if ((bits & 0x7f800000u) == 0x7f800000u) return x;
         uint bias = 0x00000fffu + ((bits >> 13u) & 1u);
         return uintBitsToFloat((bits + bias) & ~0x00001fffu);
     }
-    if (mode == MATH_BF16) {
-        if ((bits & 0x7fffffffu) > 0x7f800000u) {
-            return uintBitsToFloat(((bits >> 16u) | 0x0040u) << 16u);
-        }
-        uint bias = 0x00007fffu + ((bits >> 16u) & 1u);
-        return uintBitsToFloat(((bits + bias) >> 16u) << 16u);
-    }
-    // MATH_FP16: IEEE-754 RNE f32 -> f16 -> f32.
-    uint sign = (bits >> 16u) & 0x8000u;
-    uint abs_bits = bits & 0x7fffffffu;
-    uint h = 0u;
-    if (abs_bits > 0x7f800000u) {
-        h = sign | 0x7e00u | ((abs_bits >> 13u) & 0x03ffu);
-    } else if (abs_bits >= 0x47800000u) {
-        h = sign | 0x7c00u;
-    } else if (abs_bits < 0x38800000u) {
-        if (abs_bits < 0x33000000u) {
-            h = sign;
-        } else {
-            int exp_i = int(abs_bits >> 23u) - 127;
-            uint mant = (abs_bits & 0x007fffffu) | 0x00800000u;
-            uint shift = uint(-14 - exp_i + 13);
-            uint half_ulp = 1u << (shift - 1u);
-            uint rem = mant & ((1u << shift) - 1u);
-            uint q = mant >> shift;
-            if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
-            h = sign | q;
-        }
-    } else {
-        uint exp_u = (abs_bits >> 23u) - 127u + 15u;
-        uint mant = abs_bits & 0x007fffffu;
-        uint rounded = mant + 0x00000fffu + ((mant >> 13u) & 1u);
-        uint h_exp = exp_u + (rounded >> 23u);
-        if (h_exp >= 31u) {
-            h = sign | 0x7c00u;
-        } else {
-            h = sign | (h_exp << 10u) | ((rounded >> 13u) & 0x03ffu);
-        }
-    }
-    // Decode f16 -> f32.
-    uint f_sign = (h & 0x8000u) << 16u;
-    uint f_exp = (h >> 10u) & 0x1fu;
-    uint f_mant = h & 0x03ffu;
-    if (f_exp == 0u) {
-        if (f_mant == 0u) return uintBitsToFloat(f_sign);
-        uint m = f_mant;
-        int e = -14;
-        while ((m & 0x0400u) == 0u) {
-            m <<= 1u;
-            --e;
-        }
-        m &= 0x03ffu;
-        return uintBitsToFloat(f_sign | (uint(e + 127) << 23u) | (m << 13u));
-    }
-    if (f_exp == 31u) {
-        if (f_mant == 0u) return uintBitsToFloat(f_sign | 0x7f800000u);
-        return uintBitsToFloat(f_sign | 0x7fc00000u | (f_mant << 13u));
-    }
-    return uintBitsToFloat(f_sign | ((f_exp + 112u) << 23u) | (f_mant << 13u));
+    if (mode == MATH_FP16) return f16_to_f32(f32_to_f16_rne(x));
+    if (mode == MATH_BF16) return bf16_to_f32(f32_to_bf16_rne(x));
+    if (mode == MATH_FP8_E4M3) return f8_e4m3_to_f32(f32_to_f8_e4m3_rne(x));
+    if (mode == MATH_FP8_E5M2) return f8_e5m2_to_f32(f32_to_f8_e5m2_rne(x));
+    return x;
 }

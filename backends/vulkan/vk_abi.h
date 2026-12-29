@@ -207,6 +207,7 @@ typedef enum VkCommandPoolCreateFlagBits {
 
 typedef enum VkCommandBufferUsageFlagBits {
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001,
+    VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT = 0x00000004,
     VK_COMMAND_BUFFER_USAGE_FLAG_BITS_MAX_ENUM = 0x7FFFFFFF
 } VkCommandBufferUsageFlagBits;
 
@@ -723,6 +724,9 @@ void vkDestroyCommandPool(VkDevice device, VkCommandPool commandPool,
 VkResult vkAllocateCommandBuffers(VkDevice device,
                                   const VkCommandBufferAllocateInfo *pAllocateInfo,
                                   VkCommandBuffer *pCommandBuffers);
+void vkFreeCommandBuffers(VkDevice device, VkCommandPool commandPool,
+                          uint32_t commandBufferCount,
+                          const VkCommandBuffer *pCommandBuffers);
 VkResult vkResetCommandBuffer(VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags);
 VkResult vkBeginCommandBuffer(VkCommandBuffer commandBuffer,
                               const VkCommandBufferBeginInfo *pBeginInfo);
