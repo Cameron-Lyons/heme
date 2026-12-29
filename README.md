@@ -1,5 +1,7 @@
 # Heme
 
+[![BloodPkg](https://bloodpkg.org/badge/cameron-lyons/heme.svg)](https://bloodpkg.org/pkg/cameron-lyons/heme/)
+
 Heme is an MIT-licensed tensor and neural network library for
 [Blood](https://github.com/anomalyco/blood). Use eager tensors (and define-by-run
 `Tape` autograd) for interactive calculations, or record a `Graph` once and reuse
