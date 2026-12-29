@@ -237,3 +237,199 @@ test "DataParallelCpu matches single-graph full-batch training for SGD and AdamW
         }
     }
 }
+
+priv fn assert_graph_parallel_parity(
+    mut g: Graph,
+    nodes: [Node],
+    tol: f32,
+) needs { std.tasks.Tasks } fails { Error } {
+    g.forward()?
+    let refs: Vec<Vec<f32>> = [g.read(n)?.data().to_vec() for n in nodes]
+    g.forward_parallel()?
+    for i in 0..nodes.len() {
+        let got = g.read(nodes[i])?.data()
+        assert_close_rel_f32(got, refs[i], tol, tol)
+    }
+}
+
+test "Graph.forward_parallel covers Reduce, LogSoftmax, Permute, and Broadcast above threshold" {
+    let rng = std.rand.seeded(4101)
+    let g = Graph.new()
+    // [4, 32, 40] = 5120 elements (>= 4096 parallel threshold).
+    let x = g.input(Tensor.from_vec([4, 32, 40], Vec.from_fn(5120) { _ => rng.range_f32(-0.8, 0.8) })?)
+    let x_pos = g.input(Tensor.from_vec([4, 32, 40], Vec.from_fn(5120) { _ => rng.range_f32(0.95, 1.05) })?)
+    let small_b = g.input(Tensor.from_vec([1, 32, 1], Vec.from_fn(32) { _ => rng.range_f32(-0.5, 0.5) })?)
+
+    // Global & per-axis (contiguous last-axis, strided middle-axis, and outer=1 axis-0) reductions across all 7 ops.
+    let r_sum_all = g.sum(x)?
+    let r_mean_all = g.mean(x)?
+    let r_max_all = g.max(x)?
+    let r_min_all = g.min(x)?
+    let r_prod_all = g.prod(x_pos)?
+    let r_argmax_all = g.argmax_all(x)?
+    let r_argmin_all = g.argmin_all(x)?
+    let r_argmax_last = g.argmax(x, 2)?
+    let r_argmin_last = g.argmin(x, 2)?
+    let r_sum_last = g.sum_axis(x, 2)?
+    let r_mean_mid = g.mean_axis(x, 1)?
+    let r_max_mid = g.max_axis(x, 1)?
+    let r_min_ax0 = g.min_axis(x, 0)?
+    let r_sum_ax0 = g.sum_axis(x, 0)?
+    let r_prod_last = g.prod_axis(x_pos, 2)?
+    let r_argmax_ax0 = g.argmax(x, 0)?
+    let r_argmin_mid = g.argmin(x, 1)?
+
+    // Contiguous (axis 2), multi-outer strided (axis 1), and outer=1 strided (axis 0) LogSoftmax.
+    let lsm2 = g.log_softmax(x, 2)?
+    let lsm1 = g.log_softmax(x, 1)?
+    let lsm0 = g.log_softmax(x, 0)?
+
+    // Permute (batched transpose, 4D block permute, and general 3D permute) and Broadcast.
+    let perm_tr = g.transpose(x)?
+    let perm_gen = g.permute(x, [2, 0, 1])?
+    let x4 = g.reshape(x, [4, 8, 4, 40])?
+    let perm_4d = g.permute(x4, [0, 2, 1, 3])?
+    let bcast = g.broadcast_to(small_b, [4, 32, 40])?
+    let bcast_add = g.add(x, small_b)?
+
+    let checks: Vec<Node> = [
+        r_sum_all, r_mean_all, r_max_all, r_min_all, r_prod_all,
+        r_argmax_all, r_argmin_all,
+        r_argmax_last, r_argmin_last, r_sum_last, r_mean_mid, r_max_mid,
+        r_min_ax0, r_sum_ax0, r_prod_last, r_argmax_ax0, r_argmin_mid,
+        lsm2, lsm1, lsm0, perm_tr, perm_gen, perm_4d, bcast, bcast_add,
+    ]
+    provide { std.tasks.PoolTasks } {
+        assert_graph_parallel_parity(mut g, checks.view_of(), 1e-5)?
+    }
+
+    // Global argmax/argmin NaN edge cases (NaN at chunk boundary vs NaN at index 0).
+    let g_nan = Graph.new()
+    let v_mid_nan = Vec.from_fn(5000) { i => (i % 100).to_f32() }
+    v_mid_nan[2048] = std.f32.NAN
+    v_mid_nan[3500] = 500.0
+    let x_mn = g_nan.input(Tensor.from_vec([5000], move v_mid_nan)?)
+    let v_head_nan = Vec.from_fn(5000) { i => i.to_f32() }
+    v_head_nan[0] = std.f32.NAN
+    let x_hn = g_nan.input(Tensor.from_vec([5000], move v_head_nan)?)
+    let am_mn = g_nan.argmax_all(x_mn)?
+    let an_mn = g_nan.argmin_all(x_mn)?
+    let am_hn = g_nan.argmax_all(x_hn)?
+    let an_hn = g_nan.argmin_all(x_hn)?
+    provide { std.tasks.PoolTasks } {
+        assert_graph_parallel_parity(mut g_nan, [am_mn, an_mn, am_hn, an_hn], 0.0)?
+    }
+    assert g_nan.read(am_mn)?.item()? == 3500.0
+    assert g_nan.read(am_hn)?.item()? == 0.0
+}
+
+test "Graph.forward_parallel covers Unfold, Fold, Gather, IndexSelect, ScatterAdd, IndexAdd, Slice, Concat, Pad, TopKIndices, and RandUniform" {
+    let rng = std.rand.seeded(4202)
+    let g = Graph.new()
+
+    // 1. Unfold & Fold (symmetric stride-1 multi-batch, single-batch, and dilated asymmetric).
+    let img_b = g.input(Tensor.from_vec([4, 16, 16, 8], Vec.from_fn(8192) { _ => rng.range_f32(-0.5, 0.5) })?)
+    let win1 = Window { height: 3, width: 3, stride: 1, padding: 1 }
+    let uf_b = g.unfold(img_b, win1)?
+    let fd_b = g.fold(uf_b, [4, 16, 16, 8], win1)?
+
+    let img_1 = g.input(Tensor.from_vec([1, 24, 24, 8], Vec.from_fn(4608) { _ => rng.range_f32(-0.5, 0.5) })?)
+    let win_dil = Window.asymmetric(3, 3, 2, 1, 1, 2, 2, 1)?
+    let uf_1 = g.unfold(img_1, win_dil)?
+    let fd_1 = g.fold(uf_1, [1, 24, 24, 8], win_dil)?
+
+    // 2. Gather & ScatterAdd (outer > 1 and outer == 1).
+    let tbl = g.input(Tensor.from_vec([4, 32, 40], Vec.from_fn(5120) { _ => rng.range_f32(-1.0, 1.0) })?)
+    let g_idx_t = IndexTensor.from_vec([4, 32, 40], Vec.from_fn(5120) { i => ((i * 7 + 3) % 32).to_i64() })?
+    let g_idx = g.index_input(g_idx_t)?
+    let gathered = g.gather(tbl, g_idx, 1)?
+    let scat_base = g.input(Tensor.zeros([4, 32, 40])?)
+    let scattered = g.scatter_add(scat_base, g_idx, tbl, 1)?
+
+    let tbl2d = g.input(Tensor.from_vec([64, 80], Vec.from_fn(5120) { _ => rng.range_f32(-1.0, 1.0) })?)
+    let g2_idx = g.index_input(IndexTensor.from_vec([64, 80], Vec.from_fn(5120) { i => ((i * 11) % 64).to_i64() })?)?
+    let scat2d = g.scatter_add(g.input(Tensor.zeros([64, 80])?), g2_idx, tbl2d, 0)?
+
+    // 3. IndexSelect & IndexAdd (embedding lookup + backward outer == 1 and outer > 1).
+    let emb_idx = g.index_input(IndexTensor.from_vec([96], Vec.from_fn(96) { i => ((i * 13 + 5) % 64).to_i64() })?)?
+    let isel_0 = g.index_select(tbl2d, emb_idx, 0)?
+    let iadd_0 = g.index_add(g.input(Tensor.zeros([64, 80])?), emb_idx, isel_0, 0)?
+    let sub_idx = g.index_input(IndexTensor.from_vec([24], Vec.from_fn(24) { i => ((i * 5 + 1) % 32).to_i64() })?)?
+    let isel_1 = g.index_select(tbl, sub_idx, 1)?
+    let iadd_1 = g.index_add(g.input(Tensor.zeros([4, 32, 40])?), sub_idx, isel_1, 1)?
+
+    // 4. Slice, Concat, Pad (Constant, Reflect, Replicate; both outer > 1 and outer == 1).
+    let sl_mid = g.slice(tbl, 1, 2, 14, 2)?
+    let sl_ax0 = g.slice(tbl2d, 0, 1, 30, 2)?
+    let cat_mid = g.concat([tbl, tbl], 1)?
+    let cat_ax0 = g.concat([tbl2d, tbl2d], 0)?
+    let pad_const = g.pad_axis(tbl, 2, 3, 5, .Constant(-1.0))?
+    let pad_refl = g.pad_axis(tbl2d, 0, 4, 4, .Reflect)?
+    let pad_repl = g.pad_axis(tbl2d, 0, 3, 5, .Replicate)?
+
+    // 5. TopKIndices (outer > 1 on last axis, and outer == 1 with inner > 1 on axis 0).
+    let tk_last = g.topk_indices(tbl, 2, 5, .Largest)?
+    let tk_ax0 = g.topk_indices(tbl2d, 0, 4, .Smallest)?
+
+    // 6. RandUniform above threshold.
+    let rnd = g.rand_uniform([64, 80], g.scalar(17.0), g.scalar(3.0))?
+
+    let checks: Vec<Node> = [
+        uf_b, fd_b, uf_1, fd_1,
+        gathered, scattered, scat2d,
+        isel_0, iadd_0, isel_1, iadd_1,
+        sl_mid, sl_ax0, cat_mid, cat_ax0,
+        pad_const, pad_refl, pad_repl,
+        tk_last, tk_ax0, rnd,
+    ]
+    provide { std.tasks.PoolTasks } {
+        assert_graph_parallel_parity(mut g, checks.view_of(), 1e-5)?
+    }
+
+    // Out-of-bounds error propagation in parallel Gather / IndexSelect / ScatterAdd / IndexAdd.
+    let g_o = Graph.new()
+    let s_big = g_o.input(Tensor.ones([64, 80])?)
+    let bad_vals = Vec.filled(5120, 0i64)
+    bad_vals[4999] = 99
+    let bad_g = g_o.index_input(IndexTensor.from_vec([64, 80], move bad_vals)?)?
+    let _ = g_o.gather(s_big, bad_g, 0)?
+    provide { std.tasks.PoolTasks } {
+        assert (try g_o.forward_parallel()) is .Err(.OutOfBounds)
+    }
+}
+
+test "Graph.train_step_parallel matches Graph.train_step on conv2d + log_softmax + gather model" {
+    let rng = std.rand.seeded(4303)
+    let x_t = Tensor.from_vec([4, 16, 16, 4], Vec.from_fn(4096) { _ => rng.range_f32(-0.4, 0.4) })?
+    let k_init = Tensor.from_vec([3, 3, 4, 4], Vec.from_fn(144) { _ => rng.range_f32(-0.2, 0.2) })?
+    let b_init = Tensor.zeros([4])?
+    let y_idx = IndexTensor.from_vec([4, 16, 16, 1], Vec.from_fn(1024) { i => (i % 4).to_i64() })?
+
+    let g_seq = Graph.new()
+    let xs = g_seq.data(x_t.clone())
+    let ks = g_seq.parameter(k_init.clone())
+    let bs = g_seq.parameter(b_init.clone())
+    let is_ = g_seq.index_input(y_idx)?
+    let cs = g_seq.add(g_seq.conv2d(xs, ks, 1, 1)?, bs)?
+    let ls = g_seq.neg(g_seq.mean(g_seq.gather(g_seq.log_softmax(cs, 3)?, is_, 3)?)?)?
+    g_seq.minimize(ls, .Sgd { lr: 0.05, momentum: 0.9, weight_decay: 0.0 })?
+
+    let g_par = Graph.new()
+    let xp = g_par.data(x_t.clone())
+    let kp = g_par.parameter(k_init.clone())
+    let bp = g_par.parameter(b_init.clone())
+    let ip = g_par.index_input(y_idx)?
+    let cp = g_par.add(g_par.conv2d(xp, kp, 1, 1)?, bp)?
+    let lp = g_par.neg(g_par.mean(g_par.gather(g_par.log_softmax(cp, 3)?, ip, 3)?)?)?
+    g_par.minimize(lp, .Sgd { lr: 0.05, momentum: 0.9, weight_decay: 0.0 })?
+
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..3 {
+            let l_seq = g_seq.train_step()?
+            let l_par = g_par.train_step_parallel()?
+            assert (l_par - l_seq).abs() < 1e-4
+        }
+        assert_close_rel_f32(g_par.read(kp)?.data(), g_seq.read(ks)?.data(), 1e-4, 1e-4)
+        assert_close_rel_f32(g_par.read(bp)?.data(), g_seq.read(bs)?.data(), 1e-4, 1e-4)
+    }
+}

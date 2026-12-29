@@ -306,3 +306,209 @@ test "quantized_matmul_i8_requant rejects non-finite products for explicit and d
     let raw = quantized_matmul_i8(a, b)?
     assert_close_f32(req.dequantize().data(), raw.data(), 0.06)
 }
+
+test "Nf4QuantizedTensor plain and double quantization dequantize and direct matmul_f32" {
+    let cb = nf4_codebook()
+    assert cb[0] == -1.0 && cb[7] == 0.0 && cb[15] == 1.0
+    for i in 1..16 { assert cb[i] > cb[i - 1] }
+
+    // Non-multiple-of-block-size weight matrix [5, 37] and activations [37, 4].
+    let rng = std.rand.seeded(404)
+    let w = Tensor.from_vec([5, 37], Vec.from_fn(5 * 37) { _ => rng.range_f32(-1.5, 1.5) })?
+    let x = Tensor.from_vec([37, 4], Vec.from_fn(37 * 4) { _ => rng.range_f32(-0.8, 0.8) })?
+
+    let q_plain = Nf4QuantizedTensor.quantize(w, 16)?
+    assert q_plain.shape().eq([5, 37])
+    assert q_plain.numel() == 185
+    assert q_plain.rank() == 2
+    assert q_plain.block_size() == 16
+    assert q_plain.num_blocks() == 12
+    assert !q_plain.is_double_quant()
+    assert q_plain.bytes().len() == 93
+
+    let dq_plain = q_plain.dequantize()
+    assert dq_plain.shape().eq([5, 37])
+    // Direct compressed matmul_f32 must match dequantize().matmul(x) exactly!
+    let mm_plain = q_plain.matmul_f32(x)?
+    let ref_plain = dq_plain.matmul(x)?
+    assert mm_plain.shape().eq([5, 4])
+    assert_close_f32(mm_plain.data(), ref_plain.data(), 1e-4)
+
+    // 1D RHS vector matmul_f32 and F16 W4A16 matmul_f16.
+    let v = Tensor.from_vec([37], Vec.from_fn(37) { _ => rng.range_f32(-0.5, 0.5) })?
+    assert_close_f32(q_plain.matmul_f32(v)?.data(), dq_plain.matmul(v)?.data(), 1e-4)
+    let x_f16 = TypedTensor.from_tensor(x, .F16)
+    let mm_f16 = q_plain.matmul_f16(x_f16)?
+    assert mm_f16.dtype() == .F16
+    assert_close_f32(mm_f16.to_tensor().data(), dq_plain.matmul(x_f16.to_tensor())?.data(), 0.02)
+
+    // Double quantization on a larger tensor reduces metadata footprint while preserving accuracy.
+    let big_w = Tensor.from_vec([16, 128], Vec.from_fn(2048) { i =>
+        let blk_scale = 0.25 + ((i / 32) % 7).to_f32() * 0.2
+        rng.range_f32(-1.0, 1.0) * blk_scale
+    })?
+    let q_p = Nf4QuantizedTensor.quantize_with(big_w, 32, false)?
+    let q_dq = Nf4QuantizedTensor.quantize_double(big_w, 32, 16)?
+    assert q_dq.is_double_quant()
+    assert q_dq.num_blocks() == 64
+    assert q_dq.memory_bytes() < q_p.memory_bytes()
+    // Block scales reconstructed from 8-bit DQ stay close to original FP32 block scales.
+    for b in 0..q_p.num_blocks() {
+        assert (q_dq.block_scale(b)? - q_p.block_scale(b)?).abs() < 0.02
+    }
+    let x_big = Tensor.from_vec([128, 3], Vec.from_fn(384) { _ => rng.range_f32(-0.5, 0.5) })?
+    let mm_dq = q_dq.matmul_f32(x_big)?
+    assert_close_f32(mm_dq.data(), q_dq.dequantize().matmul(x_big)?.data(), 1e-4)
+    assert_close_f32(mm_dq.data(), q_p.matmul_f32(x_big)?.data(), 0.15)
+
+    // linear_forward with batch dims and bias.
+    let batch_x = Tensor.from_vec([2, 3, 128], Vec.from_fn(768) { _ => rng.range_f32(-0.4, 0.4) })?
+    let bias = Tensor.from_vec([16], Vec.from_fn(16) { i => (i.to_f32() - 8.0) * 0.05 })?
+    let lin_out = q_dq.linear_forward(batch_x, .Some(bias.clone()))?
+    let lin_ref = batch_x.matmul(q_dq.dequantize().transpose()?)?.add(bias)?
+    assert lin_out.shape().eq([2, 3, 16])
+    assert_close_f32(lin_out.data(), lin_ref.data(), 1e-4)
+
+    // All-zero tensor, single-block constant scales, and validation errors.
+    let qz = Nf4QuantizedTensor.quantize_double(Tensor.zeros([4, 16])?, 8, 4)?
+    for val in qz.dequantize().data() { assert val == 0.0 }
+    assert (try Nf4QuantizedTensor.quantize(w, 0)) is .Err(.InvalidHyperparameter)
+    assert (try Nf4QuantizedTensor.quantize_double(w, 16, 0)) is .Err(.InvalidHyperparameter)
+    assert (try q_dq.block_scale(64)) is .Err(.OutOfBounds)
+    let nan_t = Tensor.new([4], [1.0, std.f32.NAN, 0.0, 2.0])?
+    assert (try Nf4QuantizedTensor.quantize(nan_t, 4)) is .Err(.NonFinite)
+}
+
+test "group-wise W4A16 GPTQ (with g_idx) and AWQ (with activation scaling) and GroupQuantizedLinear" {
+    let rng = std.rand.seeded(515)
+    let w_out_in = Tensor.from_vec([6, 20], Vec.from_fn(120) { _ => rng.range_f32(-1.2, 1.2) })?
+    let rhs = Tensor.from_vec([20, 4], Vec.from_fn(80) { _ => rng.range_f32(-0.7, 0.7) })?
+    let rhs_f16 = TypedTensor.from_tensor(rhs, .F16)
+
+    // 1. GPTQ contiguous groups (non-multiple group_size = 8 on in_features = 20 -> 3 groups).
+    let q_gptq = GroupQuantizedTensor.quantize_gptq(w_out_in, 8, .None)?
+    assert q_gptq.scheme() == .Gptq
+    assert q_gptq.group_size() == 8
+    assert q_gptq.num_groups() == 3
+    assert q_gptq.qweight().len() == 60
+    assert_close_f32(
+        q_gptq.matmul_f32(rhs)?.data(),
+        q_gptq.dequantize().matmul(rhs)?.data(),
+        1e-4,
+    )
+    let gptq_w4a16 = q_gptq.matmul_f16(rhs_f16)?
+    assert gptq_w4a16.dtype() == .F16
+    assert_close_f32(
+        gptq_w4a16.to_tensor().data(),
+        q_gptq.dequantize().matmul(rhs_f16.to_tensor())?.data(),
+        0.02,
+    )
+
+    // 2. GPTQ with desc_act / g_idx channel permutation.
+    let importance = Vec.from_fn(20) { i => ((i * 7 + 3) % 20).to_f32() }
+    let q_act = GroupQuantizedTensor.quantize_gptq_act_order(w_out_in, 8, importance.view_of())?
+    assert q_act.scheme() == .Gptq
+    assert_close_f32(
+        q_act.matmul_f32(rhs)?.data(),
+        q_act.dequantize().matmul(rhs)?.data(),
+        1e-4,
+    )
+    assert_close_f32(
+        q_act.matmul_f16(rhs_f16)?.to_tensor().data(),
+        q_act.dequantize().matmul(rhs_f16.to_tensor())?.data(),
+        0.02,
+    )
+
+    // 3. AWQ with salient outlier activation channels improves output error vs unscaled 4-bit.
+    let w_sal = Tensor.from_vec([4, 16], Vec.from_fn(64) { i =>
+        let c = i % 16
+        if c == 2 || c == 11 {
+            // Salient channels have smaller weight magnitude mixed with larger neighbors.
+            ((i % 5).to_f32() - 2.0) * 0.08
+        } else {
+            ((i % 7).to_f32() - 3.0) * 1.2
+        }
+    })?
+    let x_sal = Tensor.from_vec([3, 16], Vec.from_fn(48) { i =>
+        let c = i % 16
+        if c == 2 || c == 11 { 40.0 * (((i % 3).to_f32()) - 1.0 + 0.5) } else { 0.25 }
+    })?
+    let act_mags = Vec.from_fn(16) { c => if c == 2 || c == 11 { 40.0f32 } else { 0.25f32 } }
+    let awq_scales = awq_compute_channel_scales(act_mags.view_of(), 0.75)?
+    let q_awq_scaled = GroupQuantizedTensor.quantize_awq(w_sal, 16, .Some(awq_scales.view_of()))?
+    let q_awq_plain = GroupQuantizedTensor.quantize_awq(w_sal, 16, .None)?
+    let y_exact = x_sal.matmul(w_sal.transpose()?)?
+    let y_scaled = q_awq_scaled.project_f32(x_sal, .None)?
+    let y_plain = q_awq_plain.project_f32(x_sal, .None)?
+    let err_scaled: f32 = 0.0
+    let err_plain: f32 = 0.0
+    for i in 0..y_exact.numel() {
+        err_scaled += (y_scaled.data()[i] - y_exact.data()[i]).abs()
+        err_plain += (y_plain.data()[i] - y_exact.data()[i]).abs()
+    }
+    assert err_scaled < err_plain
+    // Direct project_f32 & project_f16 match dequantized weight projection.
+    assert_close_f32(y_scaled.data(), x_sal.matmul(q_awq_scaled.dequantize().transpose()?)?.data(), 1e-3)
+    let x_sal_f16 = TypedTensor.from_tensor(x_sal, .F16)
+    let y_scaled_f16 = q_awq_scaled.project_f16(x_sal_f16, .None)?
+    assert y_scaled_f16.dtype() == .F16
+    assert_close_f32(
+        y_scaled_f16.to_tensor().data(),
+        x_sal_f16.to_tensor().matmul(q_awq_scaled.dequantize().transpose()?)?.data(),
+        0.15,
+    )
+
+    // 4. GroupQuantizedLinear (GPTQ and AWQ) across batched 3D inputs in both F32 and W4A16 F16.
+    let w_in_out = w_out_in.transpose()?
+    let bias = Tensor.new([6], [0.1, -0.2, 0.3, -0.1, 0.05, -0.15])?
+    let x_batch = Tensor.from_vec([2, 3, 20], Vec.from_fn(120) { _ => rng.range_f32(-0.5, 0.5) })?
+    let x_batch_f16 = TypedTensor.from_tensor(x_batch, .F16)
+
+    let g_idx_custom: [u64; 20] = [
+        2, 0, 1, 2, 0, 1, 0, 2, 1, 0,
+        1, 2, 0, 1, 0, 2, 1, 0, 2, 1,
+    ]
+    let lin_gptq = GroupQuantizedLinear.from_weights_gptq(
+        w_in_out, .Some(bias.clone()), 8, .Some(g_idx_custom),
+    )?
+    assert lin_gptq.in_features() == 20 && lin_gptq.out_features() == 6
+    assert lin_gptq.group_size() == 8 && lin_gptq.scheme() == .Gptq
+    let y_g_f32 = lin_gptq.forward(x_batch)?
+    let y_g_ref = x_batch.matmul(lin_gptq.weight().dequantize().transpose()?)?.add(bias)?
+    assert y_g_f32.shape().eq([2, 3, 6])
+    assert_close_f32(y_g_f32.data(), y_g_ref.data(), 1e-4)
+    let y_g_f16 = lin_gptq.forward_f16(x_batch_f16)?
+    assert y_g_f16.dtype() == .F16
+    assert_close_f32(
+        y_g_f16.to_tensor().data(),
+        x_batch_f16.to_tensor().matmul(lin_gptq.weight().dequantize().transpose()?)?.add(bias)?.data(),
+        0.03,
+    )
+
+    let ch_scales = Vec.from_fn(20) { i => 0.5 + (i % 5).to_f32() * 0.3 }
+    let lin_awq = GroupQuantizedLinear.from_weights_awq(
+        w_in_out, .Some(bias.clone()), 10, .Some(ch_scales.view_of()),
+    )?
+    assert lin_awq.scheme() == .Awq && lin_awq.memory_bytes() > 0
+    assert_close_f32(
+        lin_awq.forward(x_batch)?.data(),
+        x_batch.matmul(lin_awq.weight().dequantize().transpose()?)?.add(bias)?.data(),
+        1e-4,
+    )
+    assert_close_f32(
+        lin_awq.forward_f16(x_batch_f16)?.to_tensor().data(),
+        x_batch_f16.to_tensor().matmul(lin_awq.weight().dequantize().transpose()?)?.add(bias)?.data(),
+        0.03,
+    )
+
+    // Validation errors (bad group_size, out-of-bounds g_idx, bad zeros, non-positive AWQ scale).
+    assert (try GroupQuantizedTensor.quantize_gptq(w_out_in, 0, .None)) is .Err(.InvalidHyperparameter)
+    assert (try GroupQuantizedTensor.quantize_gptq(w_out_in, 8, .Some([0, 1]))) is .Err(.IncompatibleShapes)
+    let bad_gidx = Vec.filled(20, 3u64)
+    assert (try GroupQuantizedTensor.quantize_gptq(w_out_in, 8, .Some(bad_gidx.view_of()))) is .Err(.OutOfBounds)
+    let bad_awq_s = Vec.filled(20, 0.0f32)
+    assert (try GroupQuantizedTensor.quantize_awq(w_out_in, 8, .Some(bad_awq_s.view_of()))) is .Err(.InvalidHyperparameter)
+    assert (try GroupQuantizedTensor.from_packed(
+        2, 4, 4, .Gptq, Vec.filled(4, 0u8), [1.0, 1.0], [0u8, 16u8], .None, .None,
+    )) is .Err(.InvalidHyperparameter)
+}

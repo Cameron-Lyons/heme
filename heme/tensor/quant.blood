@@ -647,3 +647,957 @@ pub fn Graph.fake_quantize_symmetric_ste(
     let zp = g.scalar(0.0)
     g.fake_quantize_ste(x, scale, zp, qmin, qmax)?
 }
+
+// --- QLoRA NF4 (4-bit NormalFloat) and Double Quantization ---
+
+// Canonical 16-entry NormalFloat (NF4) quantization codebook (Dettmers et al., QLoRA).
+priv const NF4_TABLE: [f32; 16] = [
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+    0.0,
+    0.07958029955625534,
+    0.16093020141124725,
+    0.24611230194568634,
+    0.33791524171829224,
+    0.44070982933044434,
+    0.5626170039176941,
+    0.7229568362236023,
+    1.0,
+]
+
+/// Returns the canonical 16-entry QLoRA NormalFloat4 (`NF4`) lookup table.
+pub fn nf4_codebook() -> [f32; 16] { NF4_TABLE }
+
+@inline(always)
+priv fn nf4_encode_unit(v: f32) -> u8 {
+    let best: u64 = 0
+    let best_err = (v - NF4_TABLE[0]).abs()
+    for i in 1..16 {
+        let err = (v - NF4_TABLE[i]).abs()
+        if err < best_err {
+            best_err = err
+            best = i
+        }
+    }
+    best.to_u8()
+}
+
+/// Second-level 8-bit quantization of FP32 block absmax scales (QLoRA double quantization).
+pub struct DoubleQuantScales {
+    pub q_scales: Vec<u8>
+    pub second_scales: Vec<f32>
+    pub second_offset: f32
+    pub dq_block_size: u64
+}
+
+/// Block scale storage for `Nf4QuantizedTensor`: either raw FP32 scales or double-quantized 8-bit scales.
+pub enum Nf4Scales {
+    Plain(Vec<f32>)
+    DoubleQuant(DoubleQuantScales)
+}
+
+/// Block-wise 4-bit NormalFloat (`NF4`) quantized tensor with optional QLoRA double quantization
+/// of block scales and direct compressed matrix multiplication without dense materialization.
+pub struct Nf4QuantizedTensor {
+    priv dims: Vec<u64>
+    priv count: u64
+    priv block_size: u64
+    priv num_blocks: u64
+    priv data: Vec<u8>
+    priv scales: Nf4Scales
+}
+
+priv fn nf4_quantize_blocks(t: Tensor, block_size: u64) -> (Vec<u8>, Vec<f32>) fails { Error } {
+    if block_size == 0 { fail .InvalidHyperparameter }
+    validate_finite_tensor(t)?
+    let vals = t.data()
+    let n = vals.len()
+    let num_blocks = (n + block_size - 1) / block_size
+    let scales: Vec<f32> = Vec.with_capacity(num_blocks)
+    let packed: Vec<u8> = Vec.filled((n + 1) / 2, 0u8)
+
+    for b in 0..num_blocks {
+        let start = b * block_size
+        let end = std.num.min(start + block_size, n)
+        let absmax: f32 = 0.0
+        for i in start..end {
+            let a = vals[i].abs()
+            if a > absmax { absmax = a }
+        }
+        scales.push(absmax)
+        for i in start..end {
+            let code: u8 = if absmax == 0.0 {
+                7u8
+            } else {
+                nf4_encode_unit(vals[i] / absmax)
+            }
+            let byte_idx = i / 2
+            if (i & 1) == 0 {
+                packed[byte_idx] = (packed[byte_idx] & 0xF0u8) | (code & 0x0Fu8)
+            } else {
+                packed[byte_idx] = (packed[byte_idx] & 0x0Fu8) | ((code & 0x0Fu8) << 4)
+            }
+        }
+    }
+    (move packed, move scales)
+}
+
+priv fn nf4_double_quantize_scales(
+    scales: [f32],
+    dq_block_size: u64,
+) -> DoubleQuantScales fails { Error } {
+    if dq_block_size == 0 { fail .InvalidHyperparameter }
+    let nb = scales.len()
+    let sum_s: f64 = 0.0
+    for s in scales { sum_s += s.to_f64() }
+    let offset = (sum_s / nb.to_f64()).to_f32()
+    let num_sb = (nb + dq_block_size - 1) / dq_block_size
+    let q_scales: Vec<u8> = Vec.with_capacity(nb)
+    let second_scales: Vec<f32> = Vec.with_capacity(num_sb)
+
+    for sb in 0..num_sb {
+        let start = sb * dq_block_size
+        let end = std.num.min(start + dq_block_size, nb)
+        let cmax: f32 = 0.0
+        for b in start..end {
+            let d = (scales[b] - offset).abs()
+            if d > cmax { cmax = d }
+        }
+        let s2: f32 = if cmax == 0.0 { 0.0 } else { cmax / 127.0 }
+        second_scales.push(s2)
+        for b in start..end {
+            let q: i8 = if s2 == 0.0 {
+                0i8
+            } else {
+                ((scales[b] - offset) / s2).round().clamp(-127.0, 127.0).to_i8()
+            }
+            q_scales.push_byte(q.to_u8())
+        }
+    }
+    DoubleQuantScales { q_scales, second_scales, second_offset: offset, dq_block_size }
+}
+
+@inline(always)
+priv fn nf4_scale_at(scales: Nf4Scales, block_idx: u64) -> f32 {
+    match scales {
+        .Plain(s) => s[block_idx]
+        .DoubleQuant(dq) => {
+            let sb = block_idx / dq.dq_block_size
+            let raw = dq.second_offset + dq.q_scales[block_idx].to_i8().to_f32() * dq.second_scales[sb]
+            if raw < 0.0 { 0.0 } else { raw }
+        }
+    }
+}
+
+@inline(always)
+priv fn nf4_nibble_at(raw: [u8], idx: u64) -> u64 {
+    let byte = raw[idx / 2]
+    let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
+    nib.to_u64()
+}
+
+/// Block-wise NF4 quantization with FP32 block scales and configurable `block_size`.
+pub fn Nf4QuantizedTensor.quantize(
+    t: Tensor,
+    block_size: u64,
+) -> Nf4QuantizedTensor fails { Error } {
+    let (data, scales) = nf4_quantize_blocks(t, block_size)?
+    let num_blocks = scales.len()
+    Nf4QuantizedTensor {
+        dims: t.shape().to_vec(),
+        count: t.numel(),
+        block_size,
+        num_blocks,
+        data,
+        scales: .Plain(move scales),
+    }
+}
+
+/// Block-wise NF4 quantization with QLoRA double quantization of block scales into
+/// 8-bit quantized scales plus FP32 second-level scales (`dq_block_size` scales per super-block)
+/// and a global scale offset.
+pub fn Nf4QuantizedTensor.quantize_double(
+    t: Tensor,
+    block_size: u64,
+    dq_block_size: u64,
+) -> Nf4QuantizedTensor fails { Error } {
+    let (data, raw_scales) = nf4_quantize_blocks(t, block_size)?
+    let num_blocks = raw_scales.len()
+    let dq = nf4_double_quantize_scales(raw_scales.view_of(), dq_block_size)?
+    Nf4QuantizedTensor {
+        dims: t.shape().to_vec(),
+        count: t.numel(),
+        block_size,
+        num_blocks,
+        data,
+        scales: .DoubleQuant(move dq),
+    }
+}
+
+/// Convenience block-wise NF4 quantization with optional double quantization (`dq_block_size = 256`).
+pub fn Nf4QuantizedTensor.quantize_with(
+    t: Tensor,
+    block_size: u64,
+    double_quant: bool,
+) -> Nf4QuantizedTensor fails { Error } {
+    if double_quant {
+        Nf4QuantizedTensor.quantize_double(t, block_size, 256)?
+    } else {
+        Nf4QuantizedTensor.quantize(t, block_size)?
+    }
+}
+
+pub fn Nf4QuantizedTensor.shape(q: Nf4QuantizedTensor) -> [u64] { q.dims.view_of() }
+pub fn Nf4QuantizedTensor.numel(q: Nf4QuantizedTensor) -> u64 { q.count }
+pub fn Nf4QuantizedTensor.rank(q: Nf4QuantizedTensor) -> u64 { q.dims.len() }
+pub fn Nf4QuantizedTensor.block_size(q: Nf4QuantizedTensor) -> u64 { q.block_size }
+pub fn Nf4QuantizedTensor.num_blocks(q: Nf4QuantizedTensor) -> u64 { q.num_blocks }
+pub fn Nf4QuantizedTensor.bytes(q: Nf4QuantizedTensor) -> [u8] { q.data.view_of() }
+
+pub fn Nf4QuantizedTensor.is_double_quant(q: Nf4QuantizedTensor) -> bool {
+    q.scales is .DoubleQuant(_)
+}
+
+/// Total compressed storage footprint in bytes (packed 4-bit weights + scale metadata).
+pub fn Nf4QuantizedTensor.memory_bytes(q: Nf4QuantizedTensor) -> u64 {
+    let scale_bytes = match q.scales {
+        .Plain(s) => s.len() * 4
+        .DoubleQuant(dq) => dq.q_scales.len() + dq.second_scales.len() * 4 + 4
+    }
+    q.data.len() + scale_bytes
+}
+
+/// Returns the effective FP32 scale for block `block_idx`.
+pub fn Nf4QuantizedTensor.block_scale(q: Nf4QuantizedTensor, block_idx: u64) -> f32 fails { Error } {
+    if block_idx >= q.num_blocks { fail .OutOfBounds { axis: 0, index: block_idx } }
+    nf4_scale_at(q.scales, block_idx)
+}
+
+/// Dequantizes an `Nf4QuantizedTensor` back into a dense `f32` `Tensor`.
+pub fn Nf4QuantizedTensor.dequantize(q: Nf4QuantizedTensor) -> Tensor {
+    let n = q.count
+    let raw = q.data.view_of()
+    let values: Vec<f32> = Vec.with_capacity(n)
+    for b in 0..q.num_blocks {
+        let s = nf4_scale_at(q.scales, b)
+        let start = b * q.block_size
+        let end = std.num.min(start + q.block_size, n)
+        for i in start..end {
+            values.push(NF4_TABLE[nf4_nibble_at(raw, i)] * s)
+        }
+    }
+    Tensor { dims: q.dims.clone(), values }
+}
+
+/// Direct compressed NF4 × `f32` matrix multiplication `C = Q @ rhs` without materializing
+/// full dense weights (`q`: `[m, k]`, `rhs`: `[k]` or `[k, n]`).
+pub fn Nf4QuantizedTensor.matmul_f32(
+    q: Nf4QuantizedTensor,
+    rhs: Tensor,
+) -> Tensor fails { Error } {
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.shape())?
+    let out_elems = elements(out_shape.view_of())?
+    let raw = q.data.view_of()
+    let b = rhs.data()
+    let out = Vec.filled(out_elems, 0.0f32)
+    let row_acc = Vec.filled(n, 0.0f64)
+    let bsize = q.block_size
+
+    for r in 0..m {
+        for c in 0..n { row_acc[c] = 0.0 }
+        let row_base = r * k
+        let cached_blk: u64 = std.u64.MAX
+        let cached_scale: f64 = 0.0
+        for t in 0..k {
+            let idx = row_base + t
+            let blk = idx / bsize
+            if blk != cached_blk {
+                cached_blk = blk
+                cached_scale = nf4_scale_at(q.scales, blk).to_f64()
+            }
+            let wv = NF4_TABLE[nf4_nibble_at(raw, idx)].to_f64() * cached_scale
+            let b_base = t * n
+            for c in 0..n { row_acc[c] += wv * b[b_base + c].to_f64() }
+        }
+        let o_base = r * n
+        for c in 0..n { out[o_base + c] = row_acc[c].to_f32() }
+    }
+    Tensor.from_vec(out_shape.view_of(), move out)?
+}
+
+/// Direct compressed NF4 × `F16` (`W4A16`) matrix multiplication `C = Q @ rhs`,
+/// accumulating in `f32` and returning an `F16` `TypedTensor`.
+pub fn Nf4QuantizedTensor.matmul_f16(
+    q: Nf4QuantizedTensor,
+    rhs: TypedTensor,
+) -> TypedTensor fails { Error } {
+    if rhs.dtype != .F16 { fail .UnsupportedDType }
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.dims.view_of())?
+    let (_, out_bytes) = typed_layout(out_shape.view_of(), .F16)?
+    let raw = q.data.view_of()
+    let bb = rhs.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(out_bytes)
+    let row_acc = Vec.filled(n, 0.0f32)
+    let bsize = q.block_size
+
+    for r in 0..m {
+        for c in 0..n { row_acc[c] = 0.0 }
+        let row_base = r * k
+        let cached_blk: u64 = std.u64.MAX
+        let cached_scale: f32 = 0.0
+        for t in 0..k {
+            let idx = row_base + t
+            let blk = idx / bsize
+            if blk != cached_blk {
+                cached_blk = blk
+                cached_scale = nf4_scale_at(q.scales, blk)
+            }
+            let wv = NF4_TABLE[nf4_nibble_at(raw, idx)] * cached_scale
+            let b_base = t * n
+            for c in 0..n {
+                let bv = f16_bits_to_f32(std.bytes.load_u16_le(bb, (b_base + c) * 2))
+                row_acc[c] += wv * bv
+            }
+        }
+        for c in 0..n { out.push_u16_le(f32_to_f16_bits(row_acc[c])) }
+    }
+    TypedTensor { dims: out_shape, dtype: .F16, bytes: out }
+}
+
+/// Direct compressed linear projection `Y = X @ Q^T + bias` for `[..., in_features]`
+/// where `q` stores `[out_features, in_features]` NF4 weights.
+pub fn Nf4QuantizedTensor.linear_forward(
+    q: Nf4QuantizedTensor,
+    x: Tensor,
+    bias: Option<Tensor>,
+) -> Tensor fails { Error } {
+    if q.dims.len() != 2 { fail .RankMismatch { expected: 2, actual: q.dims.len() } }
+    let out_features = q.dims[0]
+    let in_features = q.dims[1]
+    tc_check_linear_bias(bias, out_features)?
+    let x_shape = x.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != in_features {
+        fail .IncompatibleShapes
+    }
+    let rows = x.numel() / in_features
+    let out_dims = x_shape.to_vec()
+    out_dims[out_dims.len() - 1] = out_features
+    let out_elems = elements(out_dims.view_of())?
+    let out = Vec.filled(out_elems, 0.0f32)
+    let x_data = x.data()
+    let raw = q.data.view_of()
+    let bsize = q.block_size
+
+    for r in 0..rows {
+        let x_base = r * in_features
+        let o_base = r * out_features
+        for o in 0..out_features {
+            let w_base = o * in_features
+            let acc: f64 = 0.0
+            let cached_blk: u64 = std.u64.MAX
+            let cached_scale: f64 = 0.0
+            for k in 0..in_features {
+                let idx = w_base + k
+                let blk = idx / bsize
+                if blk != cached_blk {
+                    cached_blk = blk
+                    cached_scale = nf4_scale_at(q.scales, blk).to_f64()
+                }
+                let wv = NF4_TABLE[nf4_nibble_at(raw, idx)].to_f64() * cached_scale
+                acc += x_data[x_base + k].to_f64() * wv
+            }
+            let val = if bias is .Some(b) { acc + b.data()[o].to_f64() } else { acc }
+            out[o_base + o] = val.to_f32()
+        }
+    }
+    Tensor.from_vec(out_dims.view_of(), move out)?
+}
+
+// --- Group-wise W4A16 Quantized GEMM (GPTQ & AWQ) and GroupQuantizedLinear ---
+
+/// Group-wise 4-bit weight quantization scheme (`GPTQ` or `AWQ`).
+@derive(Copy, Eq, Show)
+pub enum GroupQuantScheme {
+    Gptq
+    Awq
+}
+
+/// 2D `[out_features, in_features]` group-wise asymmetric 4-bit quantized weight matrix
+/// supporting GPTQ (per-group scale + zero-point + optional `g_idx` channel permutation)
+/// and AWQ (per-group scale + zero-point + optional per-input-channel activation scaling).
+pub struct GroupQuantizedTensor {
+    priv dims: Vec<u64>
+    priv group_size: u64
+    priv num_groups: u64
+    priv scheme: GroupQuantScheme
+    priv qweight: Vec<u8>
+    priv scales: Vec<f32>
+    priv zeros: Vec<u8>
+    priv g_idx: Option<Vec<u64>>
+    priv act_scales: Option<Vec<f32>>
+}
+
+/// Computes positive, geometric-mean-normalized AWQ per-input-channel weight scaling factors
+/// `s[k] = max(act_magnitudes[k], 1e-4)^alpha / sqrt(min * max)` for salience-aware quantization.
+pub fn awq_compute_channel_scales(
+    act_magnitudes: [f32],
+    alpha: f32,
+) -> Vec<f32> fails { Error } {
+    if act_magnitudes.is_empty() || !alpha.is_finite() || alpha < 0.0 || alpha > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    let raw: Vec<f32> = Vec.with_capacity(act_magnitudes.len())
+    let min_v = std.f32.INFINITY
+    let max_v: f32 = 0.0
+    for m in act_magnitudes {
+        if !m.is_finite() || m < 0.0 { fail .InvalidHyperparameter }
+        let clamped = if m < 1.0e-4f32 { 1.0e-4f32 } else { m }
+        let s = clamped.pow(alpha)
+        if !s.is_finite() || s <= 0.0 { fail .InvalidHyperparameter }
+        if s < min_v { min_v = s }
+        if s > max_v { max_v = s }
+        raw.push(s)
+    }
+    let norm = (min_v.to_f64() * max_v.to_f64()).sqrt()
+    let out: Vec<f32> = Vec.with_capacity(raw.len())
+    for s in raw {
+        out.push((s.to_f64() / norm).to_f32())
+    }
+    out
+}
+
+priv fn gq_quantize_rows_u4(
+    vals: [f32],
+    out_features: u64,
+    in_features: u64,
+    group_size: u64,
+    g_idx: Option<[u64]>,
+    col_mul: Option<[f32]>,
+) -> (Vec<u8>, Vec<f32>, Vec<u8>, u64) fails { Error } {
+    if group_size == 0 { fail .InvalidHyperparameter }
+    let num_groups = (in_features + group_size - 1) / group_size
+    if g_idx is .Some(gi) {
+        if gi.len() != in_features { fail .IncompatibleShapes }
+        for g in gi {
+            if g >= num_groups { fail .OutOfBounds { axis: 1, index: g } }
+        }
+    }
+    let total = out_features * in_features
+    let qweight = Vec.filled((total + 1) / 2, 0u8)
+    let scales = Vec.filled(out_features * num_groups, 1.0f32)
+    let zeros = Vec.filled(out_features * num_groups, 0u8)
+    let g_min = Vec.filled(num_groups, 0.0f32)
+    let g_max = Vec.filled(num_groups, 0.0f32)
+    let g_has = Vec.filled(num_groups, false)
+
+    for o in 0..out_features {
+        for g in 0..num_groups {
+            g_min[g] = 0.0
+            g_max[g] = 0.0
+            g_has[g] = false
+        }
+        let rbase = o * in_features
+        for k in 0..in_features {
+            let v = if col_mul is .Some(cm) { vals[rbase + k] * cm[k] } else { vals[rbase + k] }
+            if !v.is_finite() { fail .NonFinite }
+            let g = if g_idx is .Some(gi) { gi[k] } else { k / group_size }
+            if !g_has[g] {
+                g_min[g] = v
+                g_max[g] = v
+                g_has[g] = true
+            } else {
+                if v < g_min[g] { g_min[g] = v }
+                if v > g_max[g] { g_max[g] = v }
+            }
+        }
+        let sbase = o * num_groups
+        for g in 0..num_groups {
+            if !g_has[g] {
+                scales[sbase + g] = 1.0
+                zeros[sbase + g] = 0u8
+                continue
+            }
+            let rmin = std.f32.min(g_min[g], 0.0).to_f64()
+            let rmax = std.f32.max(g_max[g], 0.0).to_f64()
+            let span = rmax - rmin
+            let scale_f32 = (span / 15.0).to_f32()
+            let scale: f32 = if span == 0.0 || scale_f32 == 0.0 { 1.0 } else { scale_f32 }
+            let zp: u8 = if span == 0.0 || scale_f32 == 0.0 {
+                0u8
+            } else {
+                (-rmin / scale.to_f64()).round().clamp(0.0, 15.0).to_u8()
+            }
+            scales[sbase + g] = scale
+            zeros[sbase + g] = zp
+        }
+        for k in 0..in_features {
+            let idx = rbase + k
+            let v = if col_mul is .Some(cm) { vals[idx] * cm[k] } else { vals[idx] }
+            let g = if g_idx is .Some(gi) { gi[k] } else { k / group_size }
+            let scale = scales[sbase + g].to_f64()
+            let zp = zeros[sbase + g].to_f64()
+            let q = ((v.to_f64() / scale).round() + zp).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            let byte_idx = idx / 2
+            if (idx & 1) == 0 {
+                qweight[byte_idx] = (qweight[byte_idx] & 0xF0u8) | q
+            } else {
+                qweight[byte_idx] = (qweight[byte_idx] & 0x0Fu8) | (q << 4)
+            }
+        }
+    }
+    (move qweight, move scales, move zeros, num_groups)
+}
+
+/// Constructs a validated `GroupQuantizedTensor` from pre-quantized packed 4-bit weights,
+/// per-group scales, per-group unsigned 4-bit zero-points (`0..=15`), optional GPTQ `g_idx`
+/// channel permutation, and optional AWQ per-input-channel activation scaling factors.
+pub fn GroupQuantizedTensor.from_packed(
+    out_features: u64,
+    in_features: u64,
+    group_size: u64,
+    scheme: GroupQuantScheme,
+    move qweight: Vec<u8>,
+    move scales: Vec<f32>,
+    move zeros: Vec<u8>,
+    move g_idx: Option<Vec<u64>>,
+    move act_scales: Option<Vec<f32>>,
+) -> GroupQuantizedTensor fails { Error } {
+    let total = elements([out_features, in_features])?
+    if group_size == 0 { fail .InvalidHyperparameter }
+    let num_groups = (in_features + group_size - 1) / group_size
+    let expected_packed = (total + 1) / 2
+    if qweight.len() != expected_packed {
+        fail .SizeMismatch { expected: expected_packed, actual: qweight.len() }
+    }
+    let expected_meta = out_features * num_groups
+    if scales.len() != expected_meta {
+        fail .SizeMismatch { expected: expected_meta, actual: scales.len() }
+    }
+    if zeros.len() != expected_meta {
+        fail .SizeMismatch { expected: expected_meta, actual: zeros.len() }
+    }
+    for s in scales {
+        if !s.is_finite() || s < 0.0 { fail .InvalidHyperparameter }
+    }
+    for z in zeros {
+        if z > 15u8 { fail .InvalidHyperparameter }
+    }
+    if g_idx is .Some(gi) {
+        if gi.len() != in_features {
+            fail .SizeMismatch { expected: in_features, actual: gi.len() }
+        }
+        for g in gi {
+            if g >= num_groups { fail .OutOfBounds { axis: 1, index: g } }
+        }
+    }
+    if act_scales is .Some(asc) {
+        if asc.len() != in_features {
+            fail .SizeMismatch { expected: in_features, actual: asc.len() }
+        }
+        for a in asc {
+            if !a.is_finite() { fail .NonFinite }
+        }
+    }
+    GroupQuantizedTensor {
+        dims: [out_features, in_features],
+        group_size,
+        num_groups,
+        scheme,
+        qweight,
+        scales,
+        zeros,
+        g_idx,
+        act_scales,
+    }
+}
+
+/// Group-wise GPTQ asymmetric 4-bit quantization of a `[out_features, in_features]` weight matrix
+/// with configurable `group_size` and optional `g_idx` input-channel group assignment.
+pub fn GroupQuantizedTensor.quantize_gptq(
+    weight_out_in: Tensor,
+    group_size: u64,
+    g_idx: Option<[u64]>,
+) -> GroupQuantizedTensor fails { Error } {
+    if weight_out_in.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_out_in.rank() }
+    }
+    validate_finite_tensor(weight_out_in)?
+    let out_features = weight_out_in.shape()[0]
+    let in_features = weight_out_in.shape()[1]
+    let (qweight, scales, zeros, num_groups) = gq_quantize_rows_u4(
+        weight_out_in.data(), out_features, in_features, group_size, g_idx, .None,
+    )?
+    let stored_g_idx: Option<Vec<u64>> = match g_idx {
+        .Some(gi) => .Some(gi.to_vec())
+        .None => .None
+    }
+    GroupQuantizedTensor {
+        dims: [out_features, in_features],
+        group_size,
+        num_groups,
+        scheme: .Gptq,
+        qweight,
+        scales,
+        zeros,
+        g_idx: stored_g_idx,
+        act_scales: .None,
+    }
+}
+
+/// Group-wise GPTQ asymmetric 4-bit quantization with automatic `desc_act` (`g_idx`) permutation
+/// grouping input channels in descending order of `act_importance`.
+pub fn GroupQuantizedTensor.quantize_gptq_act_order(
+    weight_out_in: Tensor,
+    group_size: u64,
+    act_importance: [f32],
+) -> GroupQuantizedTensor fails { Error } {
+    if weight_out_in.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_out_in.rank() }
+    }
+    let in_features = weight_out_in.shape()[1]
+    if act_importance.len() != in_features { fail .IncompatibleShapes }
+    if group_size == 0 { fail .InvalidHyperparameter }
+    for v in act_importance {
+        if !v.is_finite() { fail .NonFinite }
+    }
+    let order = Vec.from_fn(in_features) { i => i }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        let va = act_importance[a]
+        let vb = act_importance[b]
+        if va > vb {
+            .Less
+        } else if va < vb {
+            .Greater
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let g_idx = Vec.filled(in_features, 0u64)
+    for rank in 0..in_features {
+        g_idx[order[rank]] = rank / group_size
+    }
+    GroupQuantizedTensor.quantize_gptq(weight_out_in, group_size, .Some(g_idx.view_of()))?
+}
+
+/// Group-wise AWQ asymmetric 4-bit quantization of a `[out_features, in_features]` weight matrix
+/// with optional positive per-input-channel weight scaling `channel_scales` (the inverse
+/// `1 / channel_scales` is stored and fused into activation channel scaling during GEMM).
+pub fn GroupQuantizedTensor.quantize_awq(
+    weight_out_in: Tensor,
+    group_size: u64,
+    channel_scales: Option<[f32]>,
+) -> GroupQuantizedTensor fails { Error } {
+    if weight_out_in.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_out_in.rank() }
+    }
+    validate_finite_tensor(weight_out_in)?
+    let out_features = weight_out_in.shape()[0]
+    let in_features = weight_out_in.shape()[1]
+    let inv_act: Option<Vec<f32>> = match channel_scales {
+        .None => .None
+        .Some(cs) => {
+            if cs.len() != in_features { fail .IncompatibleShapes }
+            let inv: Vec<f32> = Vec.with_capacity(in_features)
+            for s in cs {
+                if !s.is_finite() || s <= 0.0 { fail .InvalidHyperparameter }
+                inv.push((1.0 / s.to_f64()).to_f32())
+            }
+            .Some(move inv)
+        }
+    }
+    let (qweight, scales, zeros, num_groups) = gq_quantize_rows_u4(
+        weight_out_in.data(), out_features, in_features, group_size, .None, channel_scales,
+    )?
+    GroupQuantizedTensor {
+        dims: [out_features, in_features],
+        group_size,
+        num_groups,
+        scheme: .Awq,
+        qweight,
+        scales,
+        zeros,
+        g_idx: .None,
+        act_scales: inv_act,
+    }
+}
+
+pub fn GroupQuantizedTensor.shape(q: GroupQuantizedTensor) -> [u64] { q.dims.view_of() }
+pub fn GroupQuantizedTensor.group_size(q: GroupQuantizedTensor) -> u64 { q.group_size }
+pub fn GroupQuantizedTensor.num_groups(q: GroupQuantizedTensor) -> u64 { q.num_groups }
+pub fn GroupQuantizedTensor.scheme(q: GroupQuantizedTensor) -> GroupQuantScheme { q.scheme }
+pub fn GroupQuantizedTensor.qweight(q: GroupQuantizedTensor) -> [u8] { q.qweight.view_of() }
+pub fn GroupQuantizedTensor.scales(q: GroupQuantizedTensor) -> [f32] { q.scales.view_of() }
+pub fn GroupQuantizedTensor.zeros(q: GroupQuantizedTensor) -> [u8] { q.zeros.view_of() }
+
+/// Total compressed storage footprint in bytes (packed 4-bit weights + scales + zero-points + metadata).
+pub fn GroupQuantizedTensor.memory_bytes(q: GroupQuantizedTensor) -> u64 {
+    let g_bytes = if q.g_idx is .Some(gi) { gi.len() * 8 } else { 0 }
+    let a_bytes = if q.act_scales is .Some(asc) { asc.len() * 4 } else { 0 }
+    q.qweight.len() + q.scales.len() * 4 + q.zeros.len() + g_bytes + a_bytes
+}
+
+@inline(always)
+priv fn gq_decode_unscaled(q: GroupQuantizedTensor, row: u64, col: u64, cols: u64) -> f32 {
+    let idx = row * cols + col
+    let byte = q.qweight[idx / 2]
+    let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
+    let g = if q.g_idx is .Some(gi) { gi[col] } else { col / q.group_size }
+    let meta_idx = row * q.num_groups + g
+    let zp = q.zeros[meta_idx].to_i32()
+    (nib.to_i32() - zp).to_f32() * q.scales[meta_idx]
+}
+
+@inline(always)
+priv fn gq_decode_effective(q: GroupQuantizedTensor, row: u64, col: u64, cols: u64) -> f32 {
+    let raw = gq_decode_unscaled(q, row, col, cols)
+    if q.act_scales is .Some(asc) { raw * asc[col] } else { raw }
+}
+
+/// Dequantizes a `GroupQuantizedTensor` back into its effective `[out_features, in_features]` `f32` `Tensor`
+/// (applying GPTQ `g_idx` mapping and AWQ activation-channel rescaling when present).
+pub fn GroupQuantizedTensor.dequantize(q: GroupQuantizedTensor) -> Tensor {
+    let rows = q.dims[0]
+    let cols = q.dims[1]
+    let values: Vec<f32> = Vec.with_capacity(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            values.push(gq_decode_effective(q, r, c, cols))
+        }
+    }
+    Tensor { dims: q.dims.clone(), values }
+}
+
+/// Direct group-wise W4A32 matrix multiplication `C = Q @ rhs` (`q`: `[m, k]`, `rhs`: `[k]` or `[k, n]`)
+/// without materializing dense weights.
+pub fn GroupQuantizedTensor.matmul_f32(
+    q: GroupQuantizedTensor,
+    rhs: Tensor,
+) -> Tensor fails { Error } {
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.shape())?
+    let out_elems = elements(out_shape.view_of())?
+    let b = rhs.data()
+    let out = Vec.filled(out_elems, 0.0f32)
+    let row_acc = Vec.filled(n, 0.0f64)
+
+    for r in 0..m {
+        for c in 0..n { row_acc[c] = 0.0 }
+        for t in 0..k {
+            let wv = gq_decode_effective(q, r, t, k).to_f64()
+            let b_base = t * n
+            for c in 0..n { row_acc[c] += wv * b[b_base + c].to_f64() }
+        }
+        let o_base = r * n
+        for c in 0..n { out[o_base + c] = row_acc[c].to_f32() }
+    }
+    Tensor.from_vec(out_shape.view_of(), move out)?
+}
+
+/// Direct group-wise W4A16 matrix multiplication `C = Q @ rhs` (`q`: `[m, k]`, `rhs`: `F16` `[k]` or `[k, n]`),
+/// accumulating in `f32` and returning an `F16` `TypedTensor` without materializing dense weights.
+pub fn GroupQuantizedTensor.matmul_f16(
+    q: GroupQuantizedTensor,
+    rhs: TypedTensor,
+) -> TypedTensor fails { Error } {
+    if rhs.dtype != .F16 { fail .UnsupportedDType }
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.dims.view_of())?
+    let (_, out_bytes) = typed_layout(out_shape.view_of(), .F16)?
+    let bb = rhs.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(out_bytes)
+    let row_acc = Vec.filled(n, 0.0f32)
+
+    for r in 0..m {
+        for c in 0..n { row_acc[c] = 0.0 }
+        for t in 0..k {
+            let wv = gq_decode_effective(q, r, t, k)
+            let b_base = t * n
+            for c in 0..n {
+                let bv = f16_bits_to_f32(std.bytes.load_u16_le(bb, (b_base + c) * 2))
+                row_acc[c] += wv * bv
+            }
+        }
+        for c in 0..n { out.push_u16_le(f32_to_f16_bits(row_acc[c])) }
+    }
+    TypedTensor { dims: out_shape, dtype: .F16, bytes: out }
+}
+
+/// Direct group-wise W4A32 linear projection `Y = X @ Q^T + bias` for `[..., in_features]`,
+/// fusing AWQ activation channel scaling once per input row and dequantizing 4-bit weights on the fly.
+pub fn GroupQuantizedTensor.project_f32(
+    q: GroupQuantizedTensor,
+    x: Tensor,
+    bias: Option<Tensor>,
+) -> Tensor fails { Error } {
+    let out_features = q.dims[0]
+    let in_features = q.dims[1]
+    tc_check_linear_bias(bias, out_features)?
+    let x_shape = x.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != in_features {
+        fail .IncompatibleShapes
+    }
+    let rows = x.numel() / in_features
+    let out_dims = x_shape.to_vec()
+    out_dims[out_dims.len() - 1] = out_features
+    let out_elems = elements(out_dims.view_of())?
+    let out = Vec.filled(out_elems, 0.0f32)
+    let x_data = x.data()
+    let x_row = Vec.filled(in_features, 0.0f64)
+
+    for r in 0..rows {
+        let x_base = r * in_features
+        let o_base = r * out_features
+        if q.act_scales is .Some(asc) {
+            for k in 0..in_features { x_row[k] = x_data[x_base + k].to_f64() * asc[k].to_f64() }
+        } else {
+            for k in 0..in_features { x_row[k] = x_data[x_base + k].to_f64() }
+        }
+        for o in 0..out_features {
+            let acc: f64 = 0.0
+            for k in 0..in_features {
+                acc += x_row[k] * gq_decode_unscaled(q, o, k, in_features).to_f64()
+            }
+            let val = if bias is .Some(b) { acc + b.data()[o].to_f64() } else { acc }
+            out[o_base + o] = val.to_f32()
+        }
+    }
+    Tensor.from_vec(out_dims.view_of(), move out)?
+}
+
+/// Direct group-wise W4A16 linear projection `Y = X @ Q^T + bias` for `F16` `[..., in_features]`,
+/// fusing AWQ activation channel scaling once per input row, accumulating in `f32`,
+/// and returning an `F16` `TypedTensor`.
+pub fn GroupQuantizedTensor.project_f16(
+    q: GroupQuantizedTensor,
+    x: TypedTensor,
+    bias: Option<Tensor>,
+) -> TypedTensor fails { Error } {
+    if x.dtype != .F16 { fail .UnsupportedDType }
+    let out_features = q.dims[0]
+    let in_features = q.dims[1]
+    tc_check_linear_bias(bias, out_features)?
+    let x_shape = x.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != in_features {
+        fail .IncompatibleShapes
+    }
+    let rows = x.numel() / in_features
+    let out_dims = x_shape.to_vec()
+    out_dims[out_dims.len() - 1] = out_features
+    let (_, out_bytes) = typed_layout(out_dims.view_of(), .F16)?
+    let out: Vec<u8> = Vec.with_capacity(out_bytes)
+    let xb = x.bytes.view_of()
+    let x_row = Vec.filled(in_features, 0.0f32)
+
+    for r in 0..rows {
+        let x_base = r * in_features
+        if q.act_scales is .Some(asc) {
+            for k in 0..in_features {
+                let xv = f16_bits_to_f32(std.bytes.load_u16_le(xb, (x_base + k) * 2))
+                x_row[k] = xv * asc[k]
+            }
+        } else {
+            for k in 0..in_features {
+                x_row[k] = f16_bits_to_f32(std.bytes.load_u16_le(xb, (x_base + k) * 2))
+            }
+        }
+        for o in 0..out_features {
+            let acc: f32 = 0.0
+            for k in 0..in_features {
+                acc += x_row[k] * gq_decode_unscaled(q, o, k, in_features)
+            }
+            let val = if bias is .Some(b) { acc + b.data()[o] } else { acc }
+            out.push_u16_le(f32_to_f16_bits(val))
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: .F16, bytes: out }
+}
+
+/// Eager group-wise 4-bit quantized linear layer (`y = x @ W + b`) supporting GPTQ
+/// (per-group asymmetric scale/zero + optional `g_idx`) and AWQ (per-group asymmetric
+/// scale/zero + optional activation channel scaling) for both W4A32 (`forward`) and W4A16 (`forward_f16`).
+pub struct GroupQuantizedLinear {
+    priv weight: GroupQuantizedTensor
+    priv bias: Option<Tensor>
+    priv in_features: u64
+    priv out_features: u64
+}
+
+/// Quantizes an `f32` weight matrix `[in_features, out_features]` into a GPTQ `GroupQuantizedLinear`.
+pub fn GroupQuantizedLinear.from_weights_gptq(
+    weight_in_out: Tensor,
+    bias: Option<Tensor>,
+    group_size: u64,
+    g_idx: Option<[u64]>,
+) -> GroupQuantizedLinear fails { Error } {
+    if weight_in_out.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_in_out.rank() }
+    }
+    let in_features = weight_in_out.shape()[0]
+    let out_features = weight_in_out.shape()[1]
+    tc_check_linear_bias(bias, out_features)?
+    let wt = weight_in_out.transpose()?
+    let q = GroupQuantizedTensor.quantize_gptq(wt, group_size, g_idx)?
+    GroupQuantizedLinear { weight: q, bias: bias.clone(), in_features, out_features }
+}
+
+/// Quantizes an `f32` weight matrix `[in_features, out_features]` into an AWQ `GroupQuantizedLinear`
+/// with optional per-input-channel scaling `channel_scales`.
+pub fn GroupQuantizedLinear.from_weights_awq(
+    weight_in_out: Tensor,
+    bias: Option<Tensor>,
+    group_size: u64,
+    channel_scales: Option<[f32]>,
+) -> GroupQuantizedLinear fails { Error } {
+    if weight_in_out.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_in_out.rank() }
+    }
+    let in_features = weight_in_out.shape()[0]
+    let out_features = weight_in_out.shape()[1]
+    tc_check_linear_bias(bias, out_features)?
+    let wt = weight_in_out.transpose()?
+    let q = GroupQuantizedTensor.quantize_awq(wt, group_size, channel_scales)?
+    GroupQuantizedLinear { weight: q, bias: bias.clone(), in_features, out_features }
+}
+
+/// Wraps an already-quantized `[out_features, in_features]` `GroupQuantizedTensor` and optional bias.
+pub fn GroupQuantizedLinear.from_quantized(
+    weight_out_in: GroupQuantizedTensor,
+    bias: Option<Tensor>,
+) -> GroupQuantizedLinear fails { Error } {
+    let out_features = weight_out_in.dims[0]
+    let in_features = weight_out_in.dims[1]
+    tc_check_linear_bias(bias, out_features)?
+    GroupQuantizedLinear { weight: weight_out_in.clone(), bias: bias.clone(), in_features, out_features }
+}
+
+pub fn GroupQuantizedLinear.in_features(l: GroupQuantizedLinear) -> u64 { l.in_features }
+pub fn GroupQuantizedLinear.out_features(l: GroupQuantizedLinear) -> u64 { l.out_features }
+pub fn GroupQuantizedLinear.group_size(l: GroupQuantizedLinear) -> u64 { l.weight.group_size }
+pub fn GroupQuantizedLinear.scheme(l: GroupQuantizedLinear) -> GroupQuantScheme { l.weight.scheme }
+pub fn GroupQuantizedLinear.weight(l: GroupQuantizedLinear) -> view GroupQuantizedTensor from { l } {
+    l.weight
+}
+pub fn GroupQuantizedLinear.memory_bytes(l: GroupQuantizedLinear) -> u64 { l.weight.memory_bytes() }
+
+/// Eager W4A32 forward pass `y = x @ W + b` on `[..., in_features]` without dense materialization.
+pub fn GroupQuantizedLinear.forward(
+    layer: GroupQuantizedLinear,
+    x: Tensor,
+) -> Tensor fails { Error } {
+    layer.weight.project_f32(x, layer.bias)?
+}
+
+/// Eager W4A16 forward pass `y = x @ W + b` on `F16` `[..., in_features]` without dense materialization.
+pub fn GroupQuantizedLinear.forward_f16(
+    layer: GroupQuantizedLinear,
+    x: TypedTensor,
+) -> TypedTensor fails { Error } {
+    layer.weight.project_f16(x, layer.bias)?
+}
