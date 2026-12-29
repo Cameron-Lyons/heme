@@ -40,6 +40,7 @@ pub linear struct RingAttentionSession {
     priv acc_state_slot: u64
     priv out_slot: u64
     priv obj_slot: u64
+    priv p2p_transfer_count: u64
 }
 
 /// Opens a `RingAttentionSession` for `[batch, heads, seq_len, head_dim]` across `devices`
@@ -156,6 +157,7 @@ pub fn RingAttentionSession.open(
         acc_state_slot,
         out_slot: slot(plan, out_sink),
         obj_slot: slot(plan, obj_node),
+        p2p_transfer_count: 0,
     }
 }
 
@@ -172,6 +174,7 @@ pub fn RingAttentionSession.devices(s: RingAttentionSession) -> [i32] from { s }
 pub fn RingAttentionSession.chunk_size(s: RingAttentionSession) -> u64 { s.chunk_len }
 pub fn RingAttentionSession.ring_steps(s: RingAttentionSession) -> u64 { s.handles.len() }
 pub fn RingAttentionSession.has_p2p(s: RingAttentionSession) -> bool { s.pg.has_p2p() }
+pub fn RingAttentionSession.p2p_transfers(s: RingAttentionSession) -> u64 { s.p2p_transfer_count }
 
 priv fn cp_init_chunks(
     s: RingAttentionSession,
@@ -218,7 +221,7 @@ priv fn cp_configure_step_flags(
 }
 
 priv fn cp_rotate_kv_ring(
-    s: RingAttentionSession,
+    mut s: RingAttentionSession,
     step: u64,
 ) needs { Native } fails { Error } {
     let world = s.handles.len()
@@ -231,12 +234,45 @@ priv fn cp_rotate_kv_ring(
     let v_dst = s.v_slots[nxt]
     for r in 0..world {
         let dst = (r + 1) % world
-        pg_p2p_transfer_slot(
+        if pg_p2p_transfer_slot_checked(
             s.pg, r, s.handles[r], k_src, dst, s.handles[dst], k_dst, s.kv_elems,
-        )?
-        pg_p2p_transfer_slot(
+        )? {
+            s.p2p_transfer_count += 1
+        }
+        if pg_p2p_transfer_slot_checked(
             s.pg, r, s.handles[r], v_src, dst, s.handles[dst], v_dst, s.kv_elems,
-        )?
+        )? {
+            s.p2p_transfer_count += 1
+        }
+    }
+}
+
+// Concurrent paired P2P ring rotation for K/V across `std.tasks.Tasks` threads so blocking
+// CUDA NCCL and ROCm RCCL communicators execute send+recv simultaneously without deadlock.
+priv fn cp_rotate_kv_ring_parallel(
+    mut s: RingAttentionSession,
+    step: u64,
+) needs { Native, std.tasks.Tasks } fails { Error } {
+    let world = s.handles.len()
+    if world <= 1 { return }
+    let cur = step % 2
+    let nxt = (step + 1) % 2
+    let k_src = s.k_slots[cur]
+    let k_dst = s.k_slots[nxt]
+    let v_src = s.v_slots[cur]
+    let v_dst = s.v_slots[nxt]
+    for r in 0..world {
+        let dst = (r + 1) % world
+        if pg_p2p_transfer_slot_parallel(
+            s.pg, r, s.handles[r], k_src, dst, s.handles[dst], k_dst, s.kv_elems,
+        )? {
+            s.p2p_transfer_count += 1
+        }
+        if pg_p2p_transfer_slot_parallel(
+            s.pg, r, s.handles[r], v_src, dst, s.handles[dst], v_dst, s.kv_elems,
+        )? {
+            s.p2p_transfer_count += 1
+        }
     }
 }
 
@@ -277,7 +313,7 @@ pub fn RingAttentionSession.forward_sharded(
             }
         }
         if step + 1 < world {
-            cp_rotate_kv_ring(s, step)?
+            cp_rotate_kv_ring(mut s, step)?
         }
     }
     cp_read_output_chunks(s)?
@@ -323,11 +359,11 @@ pub fn RingAttentionSession.forward_parallel(
     let v_chunks = v.chunk(2, world)?
     cp_init_chunks(s, q_chunks, k_chunks, v_chunks)?
 
-    let handles_view = s.handles.view_of()
-    let obj_slot = s.obj_slot
     for step in 0..world {
         cp_configure_step_flags(s, step, mask)?
         let codes = Vec.filled(world, STATUS_OK)
+        let handles_view = s.handles.view_of()
+        let obj_slot = s.obj_slot
         std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
             if cp_rank_active(r, world, step, mask) {
                 let dummy: f32 = 0.0
@@ -336,7 +372,7 @@ pub fn RingAttentionSession.forward_parallel(
         }
         for rc in codes { check_status(rc)? }
         if step + 1 < world {
-            cp_rotate_kv_ring(s, step)?
+            cp_rotate_kv_ring_parallel(mut s, step)?
         }
     }
     let out_chunks = cp_read_output_chunks(s)?
