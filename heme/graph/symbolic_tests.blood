@@ -1,0 +1,150 @@
+/// Unit tests for symbolic dimension algebra (`SymDim`, `SymbolicShape`), symbolic graph
+/// trace-time validation (`SymbolicGraph`), and bucketed compilation (`BucketPolicy`, `ShapeBucketCache`).
+namespace heme
+
+test "SymDim arithmetic, constant folding, evaluation, and SymbolicShape rules" {
+    let b = SymDim.sym("B")
+    let t = SymDim.sym("T")
+    let d_expr = SymDim.div(SymDim.add(SymDim.mul(t, .Static(2)), .Static(4)), .Static(2))?
+    assert !d_expr.is_static()
+    assert d_expr.symbols().view_of().eq(["T"])
+    assert SymDim.add(.Static(3), .Static(5)) == .Static(8)
+    assert SymDim.mul(b, .Static(1)) == b
+    assert SymDim.mul(b, .Static(0)) == .Static(0)
+    assert SymDim.div(b, .Static(1))? == b
+    assert (try SymDim.div(b, .Static(0))) is .Err(.InvalidHyperparameter)
+
+    let env: Map<str, u64> = []
+    env.insert("B", 3)
+    env.insert("T", 7)
+    // (7 * 2 + 4) / 2 = 9.
+    assert d_expr.eval(env)? == 9
+    assert (try SymDim.sym("Z").eval(env)) is .Err(.UnknownParameter)
+
+    // SymbolicShape inference and validation.
+    let s_a = SymbolicShape.new([b.clone(), t.clone(), .Static(8)])
+    let s_b = SymbolicShape.new([.Static(1), t.clone(), .Static(8)])
+    let s_w = SymbolicShape.new([.Static(8), .Static(4)])
+    assert SymbolicShape.broadcast(s_a, s_b)? == s_a
+    let mm = SymbolicShape.matmul(s_a, s_w)?
+    assert mm == SymbolicShape.new([b.clone(), t.clone(), .Static(4)])
+    let cat = SymbolicShape.concat(s_a, s_a, 1)?
+    assert cat.eval(env)?.view_of().eq([3, 14, 8])
+
+    // Incompatible contracting dim rejected at trace time.
+    assert (try SymbolicShape.matmul(s_a, SymbolicShape.from_static([5, 4]))) is .Err(.IncompatibleShapes)
+
+    // Unification detects inconsistent symbol bindings.
+    let inf: Map<str, u64> = []
+    let pat = SymbolicShape.new([b.clone(), b.clone()])
+    assert (try pat.infer_bindings([3, 4], mut inf)) is .Err(.IncompatibleShapes)
+    let inf2: Map<str, u64> = []
+    pat.infer_bindings([5, 5], mut inf2)?
+    assert inf2.get_cloned("B") == .Some(5)
+}
+
+test "BucketPolicy maps dimensions cleanly across Exact, PowerOfTwo, MultipleOf, and Custom" {
+    assert BucketPolicy.Exact.bucket_dim(5)? == 5
+    let p2 = BucketPolicy.PowerOfTwo { min_size: 4 }
+    assert p2.bucket_dim(1)? == 4
+    assert p2.bucket_dim(4)? == 4
+    assert p2.bucket_dim(5)? == 8
+    assert p2.bucket_dim(8)? == 8
+    assert p2.bucket_dim(9)? == 16
+
+    let m8 = BucketPolicy.MultipleOf(8)
+    assert m8.bucket_dim(1)? == 8
+    assert m8.bucket_dim(8)? == 8
+    assert m8.bucket_dim(9)? == 16
+    assert (try BucketPolicy.MultipleOf(0).bucket_dim(4)) is .Err(.InvalidHyperparameter)
+
+    let cust = BucketPolicy.Custom([4, 12, 32])
+    assert cust.bucket_dim(3)? == 4
+    assert cust.bucket_dim(5)? == 12
+    assert cust.bucket_dim(12)? == 12
+    assert cust.bucket_dim(20)? == 32
+    assert cust.bucket_dim(40)? == 40
+}
+
+test "SymbolicGraph + ShapeBucketCache avoids recompilation thrash with exact masked reductions" {
+    let rng = std.rand.seeded(911)
+    let w_t = Tensor.uniform([6, 4], -0.5, 0.5, mut rng)?
+    let b_t = Tensor.uniform([4], -0.2, 0.2, mut rng)?
+
+    // Build symbolic graph: x: [B, T, 6] -> h = relu(x @ w + b) -> (h, mean_axis(h, 1), softmax(h, 1)).
+    let sg = SymbolicGraph.new()
+    let x = sg.input(SymbolicShape.new([.Sym("B"), .Sym("T"), .Static(6)]))
+    let w = sg.parameter(w_t.clone())
+    let b = sg.parameter(b_t.clone())
+    let h = sg.relu(sg.add(sg.matmul(x, w)?, b)?)?
+    let mean_t = sg.mean_axis(h, 1)?
+    let sm_t = sg.softmax(h, 1)?
+    sg.set_outputs([h, mean_t, sm_t])?
+
+    // Power-of-2 bucketing on T (min 4), Exact on B.
+    let cache = ShapeBucketCache.new(sg, 2, .PowerOfTwo { min_size: 4 })?
+    cache.set_symbol_policy("B", .Exact)
+
+    // Sequence lengths 5, 6, 7, 8 ALL map to bucket [2, 8, 6] -> ONLY 1 compilation!
+    let seq_lens: [u64; 4] = [5, 6, 7, 8]
+    for sl in seq_lens {
+        let inp = Tensor.uniform([2, sl, 6], -1.0, 1.0, mut rng)?
+        let outs = cache.run([inp.clone()])?
+        assert outs.len() == 3
+        assert outs[0].shape().eq([2, sl, 4])
+        assert outs[1].shape().eq([2, 1, 4])
+        assert outs[2].shape().eq([2, sl, 4])
+
+        // Verify exact numerical parity against fresh unpadded concrete Graph!
+        let ref_g = Graph.new()
+        let rx = ref_g.input(inp)
+        let rw = ref_g.constant(w_t.clone())
+        let rb = ref_g.constant(b_t.clone())
+        let rh = ref_g.relu(ref_g.add(ref_g.matmul(rx, rw)?, rb)?)?
+        let rmean = ref_g.mean_axis(rh, 1)?
+        let rsm = ref_g.softmax(rh, 1)?
+        ref_g.forward()?
+        assert_tensor_close(outs[0], ref_g.read(rh)?.to_owned(), 1e-5, 1e-5)
+        assert_tensor_close(outs[1], ref_g.read(rmean)?.to_owned(), 1e-5, 1e-5)
+        assert_tensor_close(outs[2], ref_g.read(rsm)?.to_owned(), 1e-5, 1e-5)
+    }
+
+    assert cache.compilations() == 1
+    assert cache.cache_misses() == 1
+    assert cache.cache_hits() == 3
+
+    // Sequence length 10 -> bucket [2, 16, 6] -> miss #2.
+    let inp10 = Tensor.uniform([2, 10, 6], -1.0, 1.0, mut rng)?
+    let out10 = cache.run([inp10])?
+    assert out10[0].shape().eq([2, 10, 4])
+    assert cache.compilations() == 2
+
+    // Sequence length 14 -> ALSO bucket [2, 16, 6] -> hit #4!
+    let inp14 = Tensor.uniform([2, 14, 6], -1.0, 1.0, mut rng)?
+    let out14 = cache.run([inp14])?
+    assert out14[0].shape().eq([2, 14, 4])
+    assert cache.compilations() == 2 && cache.cache_hits() == 4
+    assert cache.cached_buckets().len() == 2
+
+    // Sequence length 20 -> bucket [2, 32, 6] -> miss #3, LRU evicts bucket [2, 8, 6]!
+    let inp20 = Tensor.uniform([2, 20, 6], -1.0, 1.0, mut rng)?
+    let out20 = cache.run([inp20])?
+    assert out20[0].shape().eq([2, 20, 4])
+    assert cache.compilations() == 3 && cache.cached_buckets().len() == 2
+
+    // Bucket [2, 16, 6] is still hot (hit #5), whereas [2, 8, 6] was evicted (miss #4).
+    let out12 = cache.run([Tensor.uniform([2, 12, 6], -1.0, 1.0, mut rng)?])?
+    assert out12[0].shape().eq([2, 12, 4])
+    assert cache.compilations() == 3 && cache.cache_hits() == 5
+
+    // SymbolicGraph.reshape with symbolic dim product.
+    let sg_r = SymbolicGraph.new()
+    let rx = sg_r.input(SymbolicShape.new([.Sym("B"), .Static(2), .Static(3)]))
+    let flat = sg_r.reshape(rx, SymbolicShape.new([.Sym("B"), .Static(6)]))?
+    sg_r.set_outputs([flat])?
+    let r_cache = ShapeBucketCache.new(sg_r, 4, .PowerOfTwo { min_size: 2 })?
+    let r_in = Tensor.uniform([3, 2, 3], -1.0, 1.0, mut rng)?
+    let r_out = r_cache.run([r_in.clone()])?
+    assert r_out[0].shape().eq([3, 6])
+    assert r_out[0].data().eq(r_in.data())
+}

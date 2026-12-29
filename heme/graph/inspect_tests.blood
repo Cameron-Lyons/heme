@@ -118,3 +118,143 @@ test "Graph.profile and Graph.profile_to measure per-step timings and respect pr
     g.forward()?
     assert (profiled_loss - g.read(loss)?.item()?).abs() < 0.00001
 }
+
+@derive(std.Json)
+priv struct ChromeTraceEventArgs {
+    priv slot: u64
+    priv op: str
+    priv shape: Vec<u64>
+    priv flops: u64
+    priv elapsed_ns: u64
+}
+
+@derive(std.Json)
+priv struct ChromeTraceEvent {
+    priv name: str
+    priv cat: str
+    priv ph: str
+    priv ts: f64
+    priv dur: f64
+    priv pid: u64
+    priv tid: u64
+    priv args: ChromeTraceEventArgs
+}
+
+@derive(std.Json)
+priv struct ChromeTraceDocument {
+    priv traceEvents: Vec<ChromeTraceEvent>
+    priv displayTimeUnit: str
+}
+
+test "ProfileReport.to_chrome_trace_json emits valid Perfetto/Chrome Trace JSON" {
+    let g = Graph.new()
+    let x = g.input(Tensor.ones([4, 6])?)
+    let w = g.named_parameter("enc.\"w0\"", Tensor.full([6, 4], 0.25)?)?
+    let y = g.relu(g.matmul(x, w)?)?
+    let loss = g.sum(y)?
+
+    let rep = g.profile_to(loss)?
+    let json_text = rep.to_chrome_trace_json()
+
+    // Parse emitted JSON back with std.json to prove strict validity.
+    let json_bytes = std.bytes.of_str(json_text)
+    let cursor = std.json.Cursor.new(json_bytes.view_of())
+    let doc = cursor.decode<ChromeTraceDocument>() catch {
+        _ => {
+            assert false
+            ChromeTraceDocument { traceEvents: [], displayTimeUnit: "" }
+        }
+    }
+    assert doc.displayTimeUnit == "ns"
+    assert doc.traceEvents.len() == rep.steps.len()
+    let prev_ts: f64 = 0.0
+    for i in 0..doc.traceEvents.len() {
+        let ev = doc.traceEvents[i]
+        assert ev.ph == "X"
+        assert ev.pid == 1 && ev.tid == 1
+        assert ev.ts >= prev_ts
+        assert ev.dur >= 0.0
+        assert ev.args.slot == i
+        assert ev.args.elapsed_ns == rep.steps[i].elapsed_ns
+        prev_ts = ev.ts
+    }
+    assert doc.traceEvents[w.index()].name == "enc.\"w0\" (Leaf.Parameter)"
+    assert doc.traceEvents[w.index()].cat == "leaf"
+    let mm_ev = doc.traceEvents[w.index() + 1]
+    assert mm_ev.cat == "matmul" && mm_ev.args.op == "Matmul" && mm_ev.args.flops == 2 * 4 * 4 * 6
+}
+
+test "CheckpointPolicy auto_checkpoint_plan and backward_auto_checkpointed match backward with lower peak memory" {
+    let rng = std.rand.seeded(1207)
+    let x_init = Tensor.uniform([32, 16], -0.4, 0.4, mut rng)?
+    let ws: Vec<Tensor> = [Tensor.uniform([16, 16], -0.2, 0.2, mut rng)? for _ in 0..6]
+    let bs: Vec<Tensor> = [Tensor.uniform([16], -0.1, 0.1, mut rng)? for _ in 0..6]
+
+    // Build baseline uncheckpointed 6-layer residual SiLU MLP.
+    let g_ref = Graph.new()
+    let xr = g_ref.input(x_init.clone())
+    let hr = xr
+    let ref_params: Vec<Node> = []
+    for i in 0..6 {
+        let w = g_ref.parameter(ws[i].clone())
+        let b = g_ref.parameter(bs[i].clone())
+        ref_params.push(w)
+        ref_params.push(b)
+        let z = g_ref.add(g_ref.matmul(hr, w)?, b)?
+        let act = g_ref.mul(z, g_ref.sigmoid(z)?)?
+        hr = g_ref.add(hr, act)?
+    }
+    let loss_ref = g_ref.mean(g_ref.square(hr)?)?
+    let grads_ref = g_ref.backward(loss_ref)?
+    let ref_outs: Vec<Node> = [loss_ref, grads_ref.get(xr)?]
+    for p in ref_params { ref_outs.push(grads_ref.get(p)?) }
+    let ref_stats = g_ref.memory_stats(ref_outs)?
+    g_ref.forward()?
+
+    // Invalid EveryNLayers(0) fails cleanly.
+    assert (try g_ref.auto_checkpoint_plan(loss_ref, .EveryNLayers(0))) is .Err(.InvalidHyperparameter)
+
+    // Generous MemoryBudgetBytes produces zero segments.
+    let no_op_plan = g_ref.auto_checkpoint_plan(loss_ref, .MemoryBudgetBytes(100_000_000))?
+    assert no_op_plan.segments.is_empty() && no_op_plan.estimated_saved_bytes == 0
+
+    // Test ALL THREE policies: EveryNLayers(2), MemoryBudgetBytes(tight), HeavyOpsOnly!
+    let policies: [CheckpointPolicy; 3] = [
+        .EveryNLayers(2),
+        .MemoryBudgetBytes(ref_stats.peak_bytes / 4),
+        .HeavyOpsOnly,
+    ]
+    for policy in policies {
+        let g = Graph.new()
+        let x = g.input(x_init.clone())
+        let h = x
+        let params: Vec<Node> = []
+        for i in 0..6 {
+            let w = g.parameter(ws[i].clone())
+            let b = g.parameter(bs[i].clone())
+            params.push(w)
+            params.push(b)
+            let z = g.add(g.matmul(h, w)?, b)?
+            let act = g.mul(z, g.sigmoid(z)?)?
+            h = g.add(h, act)?
+        }
+        let loss = g.mean(g.square(h)?)?
+        let plan = g.auto_checkpoint_plan(loss, policy)?
+        assert !plan.segments.is_empty()
+        assert plan.estimated_saved_bytes > 0
+        assert plan.estimated_checkpointed_bytes < plan.estimated_uncheckpointed_bytes
+
+        let grads = g.backward_auto_checkpointed(loss, policy)?
+        let outs: Vec<Node> = [loss, grads.get(x)?]
+        for p in params { outs.push(grads.get(p)?) }
+        let ckpt_stats = g.memory_stats(outs)?
+        assert ckpt_stats.peak_bytes < ref_stats.peak_bytes
+        assert ckpt_stats.pooled_bytes < ref_stats.pooled_bytes
+
+        g.forward()?
+        assert (g.read(loss)?.item()? - g_ref.read(loss_ref)?.item()?).abs() < 1e-6
+        for k in 1..outs.len() {
+            assert_close_f32(g.read(outs[k])?.data(), g_ref.read(ref_outs[k])?.data(), 1e-5)
+        }
+    }
+}

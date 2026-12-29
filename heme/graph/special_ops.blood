@@ -1,0 +1,1872 @@
+/// In-graph differentiable special operations: quantized matmul, sparse CSR & 2:4 matmul,
+/// numerical linear algebra (`cholesky`, `triangular_solve`, `solve`, `inv`, `slogdet`, `qr`,
+/// `svd`, `eigh`), FFT (`fft`, `ifft`, `rfft`, `irfft`), native 3D windows (`unfold3d`/`fold3d`),
+/// and native multi-dtype / `I64` / `Bool` CPU execution helpers.
+namespace heme
+
+// --- Native 3D sliding windows (`Unfold3d` / `Fold3d`) ---
+
+priv fn patch_shape_3d(vol: [u64], w: Window3d) -> Vec<u64> fails { Error } {
+    if vol.len() != 5 { fail .RankMismatch { expected: 5, actual: vol.len() } }
+    let _ = elements(vol)?
+    let od = window_axis_count(
+        vol[1], w.depth.to_u64(), w.stride_d.to_u64(), w.padding_d.to_u64(), w.dilation_d.to_u64(),
+    )?
+    let oh = window_axis_count(
+        vol[2], w.height.to_u64(), w.stride_h.to_u64(), w.padding_h.to_u64(), w.dilation_h.to_u64(),
+    )?
+    let ow = window_axis_count(
+        vol[3], w.width.to_u64(), w.stride_w.to_u64(), w.padding_w.to_u64(), w.dilation_w.to_u64(),
+    )?
+    let dims: Vec<u64> = [
+        vol[0], od, oh, ow,
+        w.depth.to_u64(), w.height.to_u64(), w.width.to_u64(), vol[4],
+    ]
+    let _ = elements(dims)?
+    dims
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn window3d_into(
+    src: [f32],
+    batches: u64,
+    in_d: u64,
+    in_h: u64,
+    in_w: u64,
+    out_d: u64,
+    out_h: u64,
+    out_w: u64,
+    channels: u64,
+    w: Window3d,
+    is_fold: bool,
+    mut out: [f32],
+) {
+    let kd = w.depth.to_u64()
+    let kh = w.height.to_u64()
+    let kw = w.width.to_u64()
+    let sd = w.stride_d.to_u64()
+    let sh = w.stride_h.to_u64()
+    let sw = w.stride_w.to_u64()
+    let pd = w.padding_d.to_u64()
+    let ph = w.padding_h.to_u64()
+    let pw = w.padding_w.to_u64()
+    let dd = w.dilation_d.to_u64()
+    let dh = w.dilation_h.to_u64()
+    let dw = w.dilation_w.to_u64()
+
+    let kw_c = kw * channels
+    let kh_kw_c = kh * kw_c
+    let patch_size = kd * kh_kw_c
+    let vol_w_stride = in_w * channels
+    let vol_h_stride = in_h * vol_w_stride
+    let vol_d_stride = in_d * vol_h_stride
+    let out_w_stride = out_w * patch_size
+    let out_h_stride = out_h * out_w_stride
+    let out_d_stride = out_d * out_h_stride
+
+    out.fill(0.0)
+    for b in 0..batches {
+        let vb = b * vol_d_stride
+        let ob = b * out_d_stride
+        for od in 0..out_d {
+            let d_base = od * sd
+            let ob_d = ob + od * out_h_stride
+            for oh in 0..out_h {
+                let h_base = oh * sh
+                let ob_dh = ob_d + oh * out_w_stride
+                for ow in 0..out_w {
+                    let w_base = ow * sw
+                    let pbase = ob_dh + ow * patch_size
+                    for td in 0..kd {
+                        let id = d_base + td * dd
+                        if id < pd || id >= pd + in_d { continue }
+                        let v_d = vb + (id - pd) * vol_h_stride
+                        let p_d = pbase + td * kh_kw_c
+                        for th in 0..kh {
+                            let ih = h_base + th * dh
+                            if ih < ph || ih >= ph + in_h { continue }
+                            let v_dh = v_d + (ih - ph) * vol_w_stride
+                            let p_dh = p_d + th * kw_c
+                            for tw in 0..kw {
+                                let iw = w_base + tw * dw
+                                if iw < pw || iw >= pw + in_w { continue }
+                                let v_off = v_dh + (iw - pw) * channels
+                                let p_off = p_dh + tw * channels
+                                if is_fold {
+                                    add_run(
+                                        mut out[v_off..v_off + channels],
+                                        src[p_off..p_off + channels],
+                                    )
+                                } else {
+                                    copy_run(
+                                        src[v_off..v_off + channels],
+                                        mut out[p_off..p_off + channels],
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn unfold3d_into(t: Tensor, dims: [u64], w: Window3d, mut out: [f32]) {
+    window3d_into(
+        t.data(),
+        dims[0], t.dims[1], t.dims[2], t.dims[3],
+        dims[1], dims[2], dims[3], dims[7],
+        w, false, mut out,
+    )
+}
+
+priv fn fold3d_into(t: Tensor, shape: [u64], w: Window3d, mut out: [f32]) {
+    let pshape = t.shape()
+    window3d_into(
+        t.data(),
+        shape[0], shape[1], shape[2], shape[3],
+        pshape[1], pshape[2], pshape[3], shape[4],
+        w, true, mut out,
+    )
+}
+
+// --- Compressed Quantized Matmul ---
+
+priv fn quantized_matmul_node(
+    mut g: Graph,
+    x: Node,
+    weight: Node,
+    transpose_w: bool,
+) -> Node fails { Error } {
+    let w_step = g.step(weight)?
+    if !(w_step.op is .QuantizedLeaf(_)) { fail .UnsupportedOp }
+    let w_shape = w_step.shape.view_of()
+    if w_shape.len() != 2 { fail .RankMismatch { expected: 2, actual: w_shape.len() } }
+    let w_rows = w_shape[0]
+    let w_cols = w_shape[1]
+    let k = if transpose_w { w_cols } else { w_rows }
+    let n = if transpose_w { w_rows } else { w_cols }
+    let x_shape = g.shape(x)?.to_vec()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != k { fail .IncompatibleShapes }
+    let out_shape = x_shape.clone()
+    out_shape[out_shape.len() - 1] = n
+    let _ = elements(out_shape)?
+    let tracked = g.steps[x.slot].tracked
+    expression(mut g, .QuantizedMatmul { x, weight, transpose_w }, move out_shape, tracked)
+}
+
+/// Compressed dequant-on-the-fly matrix multiplication `y = x @ dequant(qweight)` without
+/// materializing a dense `f32` weight buffer. Supports 1D `[k]` or arbitrary `[..., m, k]` inputs
+/// with 2D `[k, n]` `QuantizedTensor` weights, exact input VJP (`dy @ W^T`), and JVP (`dx @ W`).
+pub fn Graph.quantized_matmul(mut g: Graph, x: Node, qweight: Node) -> Node fails { Error } {
+    quantized_matmul_node(mut g, x, qweight, false)?
+}
+
+@inline(never)
+priv fn exec_quantized_matmul(
+    g: Graph,
+    x: Node,
+    weight: Node,
+    transpose_w: bool,
+    mut out: [f32],
+) fails { Error } {
+    let .QuantizedLeaf(qid) = g.steps[weight.slot].op else { fail .UnsupportedOp }
+    let q = g.quant_weights[qid]
+    let xt = value_at_slot(g.values, x.slot)?
+    let xd = xt.data()
+    let w_rows = q.dims[0]
+    let w_cols = q.dims[1]
+    let k = if transpose_w { w_cols } else { w_rows }
+    let n = if transpose_w { w_rows } else { w_cols }
+    let rows = xd.len() / k
+    let row_acc = Vec.filled(n, 0.0f64)
+
+    if !transpose_w {
+        // Y[r, c] = sum_t X[r, t] * Q[t, c], Q is [k, n].
+        for r in 0..rows {
+            for c in 0..n { row_acc[c] = 0.0 }
+            let x_base = r * k
+            for t in 0..k {
+                let xv = xd[x_base + t].to_f64()
+                for c in 0..n {
+                    row_acc[c] += xv * tc_q_elem_2d(q, t, c, w_cols).to_f64()
+                }
+            }
+            let o_base = r * n
+            for c in 0..n { out[o_base + c] = row_acc[c].to_f32() }
+        }
+    } else {
+        // Y[r, c] = sum_t X[r, t] * Q[c, t], Q is [n, k].
+        for r in 0..rows {
+            let x_base = r * k
+            let o_base = r * n
+            for c in 0..n {
+                let acc: f64 = 0.0
+                for t in 0..k {
+                    acc += xd[x_base + t].to_f64() * tc_q_elem_2d(q, c, t, w_cols).to_f64()
+                }
+                out[o_base + c] = acc.to_f32()
+            }
+        }
+    }
+}
+
+// --- Compressed Sparse CSR & 2:4 Structured Sparse Matmul ---
+
+priv fn spmm_node(
+    mut g: Graph,
+    sparse_w: Node,
+    dense_x: Node,
+    transpose_s: bool,
+) -> Node fails { Error } {
+    let s_step = g.step(sparse_w)?
+    if !(s_step.op is .SparseLeaf(_)) { fail .UnsupportedOp }
+    let s_rows = s_step.shape[0]
+    let s_cols = s_step.shape[1]
+    let out_m = if transpose_s { s_cols } else { s_rows }
+    let in_k = if transpose_s { s_rows } else { s_cols }
+    let x_shape = g.shape(dense_x)?.to_vec()
+    let rank = x_shape.len()
+    if rank == 0 { fail .RankMismatch { expected: 2, actual: 0 } }
+    let out_shape: Vec<u64> = if rank == 1 {
+        if x_shape[0] != in_k { fail .IncompatibleShapes }
+        [out_m]
+    } else {
+        if x_shape[rank - 2] != in_k { fail .IncompatibleShapes }
+        let d = x_shape.clone()
+        d[rank - 2] = out_m
+        d
+    }
+    let _ = elements(out_shape)?
+    let tracked = g.steps[dense_x.slot].tracked
+    expression(mut g, .SparseMatmul { sparse: sparse_w, dense: dense_x, transpose_s }, move out_shape, tracked)
+}
+
+/// Differentiable sparse-dense matrix product `Y = sparse_w @ dense_x` directly over CSR storage.
+/// Supports 1D `[k]`, 2D `[k, n]`, and batched `[..., k, n]` dense inputs with exact VJP (`S^T @ dY`) and JVP (`S @ dX`).
+pub fn Graph.spmm(mut g: Graph, sparse_w: Node, dense_x: Node) -> Node fails { Error } {
+    spmm_node(mut g, sparse_w, dense_x, false)?
+}
+
+@inline(never)
+priv fn exec_sparse_matmul(
+    g: Graph,
+    sparse_w: Node,
+    dense_x: Node,
+    transpose_s: bool,
+    mut out: [f32],
+) fails { Error } {
+    let .SparseLeaf(sid) = g.steps[sparse_w.slot].op else { fail .UnsupportedOp }
+    let entry = g.sparse_weights[sid]
+    let csr = if transpose_s { entry.csr_t } else { entry.csr }
+    let xt = value_at_slot(g.values, dense_x.slot)?
+    let x_shape = xt.shape()
+    let rank = x_shape.len()
+    let n: u64 = if rank == 1 { 1 } else { x_shape[rank - 1] }
+    let in_k = csr.cols
+    let out_m = csr.rows
+    let batches = xt.numel() / (in_k * n)
+    let xd = xt.data()
+    let row_acc = Vec.filled(n, 0.0f64)
+    let x_stride = in_k * n
+    let o_stride = out_m * n
+
+    for bi in 0..batches {
+        let xb = bi * x_stride
+        let ob = bi * o_stride
+        for r in 0..out_m {
+            for col in 0..n { row_acc[col] = 0.0 }
+            for k in csr.row_ptrs[r]..csr.row_ptrs[r + 1] {
+                let v = csr.values[k].to_f64()
+                let b_base = xb + csr.col_indices[k] * n
+                for col in 0..n {
+                    row_acc[col] += v * xd[b_base + col].to_f64()
+                }
+            }
+            let out_base = ob + r * n
+            for col in 0..n { out[out_base + col] = row_acc[col].to_f32() }
+        }
+    }
+}
+
+priv fn s24_matmul_node(
+    mut g: Graph,
+    x: Node,
+    weight: Node,
+    transpose_w: bool,
+) -> Node fails { Error } {
+    let w_step = g.step(weight)?
+    if !(w_step.op is .Structured24Leaf(_)) { fail .UnsupportedOp }
+    let w_rows = w_step.shape[0]
+    let w_cols = w_step.shape[1]
+    let in_k = if transpose_w { w_cols } else { w_rows }
+    let out_n = if transpose_w { w_rows } else { w_cols }
+    let x_shape = g.shape(x)?.to_vec()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != in_k { fail .IncompatibleShapes }
+    let out_shape = x_shape.clone()
+    out_shape[out_shape.len() - 1] = out_n
+    let _ = elements(out_shape)?
+    let tracked = g.steps[x.slot].tracked
+    expression(mut g, .Structured24Matmul { x, weight, transpose_w }, move out_shape, tracked)
+}
+
+/// Differentiable 2:4 structured sparse matmul `Y = x @ s24_w` skipping all pruned zeros.
+/// `x` has shape `[..., m, k]` (or `[k]`), `s24_w` has shape `[k, n]` (`n % 4 == 0`).
+pub fn Graph.structured24_matmul(mut g: Graph, x: Node, s24_w: Node) -> Node fails { Error } {
+    s24_matmul_node(mut g, x, s24_w, false)?
+}
+
+@inline(never)
+priv fn exec_s24_matmul(
+    g: Graph,
+    x: Node,
+    weight: Node,
+    transpose_w: bool,
+    mut out: [f32],
+) fails { Error } {
+    let .Structured24Leaf(sid) = g.steps[weight.slot].op else { fail .UnsupportedOp }
+    let s24 = g.s24_weights[sid]
+    let xt = value_at_slot(g.values, x.slot)?
+    let xd = xt.data()
+    let w_rows = s24.rows
+    let w_cols = s24.cols
+    let groups_per_row = w_cols / 4
+
+    if !transpose_w {
+        // Y[r, c] = sum_t X[r, t] * S24[t, c]; scatter along 2:4 nonzeros per row t of S24.
+        let rows = xd.len() / w_rows
+        let row_acc = Vec.filled(w_cols, 0.0f64)
+        for r in 0..rows {
+            for c in 0..w_cols { row_acc[c] = 0.0 }
+            let x_base = r * w_rows
+            let g_idx: u64 = 0
+            for t in 0..w_rows {
+                let xv = xd[x_base + t].to_f64()
+                for grp in 0..groups_per_row {
+                    let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
+                    let cbase = grp * 4
+                    row_acc[cbase + i0] += xv * v0.to_f64()
+                    row_acc[cbase + i1] += xv * v1.to_f64()
+                    g_idx += 1
+                }
+            }
+            let o_base = r * w_cols
+            for c in 0..w_cols { out[o_base + c] = row_acc[c].to_f32() }
+        }
+    } else {
+        // Y[r, c] = sum_t X[r, t] * S24[c, t]; direct 2:4 dot product along row c of S24.
+        let rows = xd.len() / w_cols
+        for r in 0..rows {
+            let x_base = r * w_cols
+            let o_base = r * w_rows
+            let g_idx: u64 = 0
+            for c in 0..w_rows {
+                let acc: f64 = 0.0
+                for grp in 0..groups_per_row {
+                    let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
+                    let tbase = x_base + grp * 4
+                    acc += xd[tbase + i0].to_f64() * v0.to_f64()
+                        + xd[tbase + i1].to_f64() * v1.to_f64()
+                    g_idx += 1
+                }
+                out[o_base + c] = acc.to_f32()
+            }
+        }
+    }
+}
+
+// --- In-Graph Differentiable Linear Algebra Ops ---
+
+priv fn linalg_require_2d_shape(s: [u64]) -> (u64, u64) fails { Error } {
+    if s.len() != 2 { fail .RankMismatch { expected: 2, actual: s.len() } }
+    (s[0], s[1])
+}
+
+priv fn linalg_require_square_shape(s: [u64]) -> u64 fails { Error } {
+    let (m, n) = linalg_require_2d_shape(s)?
+    if m != n { fail .IncompatibleShapes }
+    n
+}
+
+priv fn linalg_require_rhs_shape(b: [u64], n: u64) fails { Error } {
+    if b.len() != 1 && b.len() != 2 {
+        fail .RankMismatch { expected: 2, actual: b.len() }
+    }
+    if b[0] != n { fail .IncompatibleShapes }
+}
+
+/// Differentiable lower-triangular Cholesky factorization `L` (`L @ L^T = 0.5 * (A + A^T)`).
+pub fn Graph.cholesky(mut g: Graph, a: Node) -> Node fails { Error } {
+    let n = linalg_require_square_shape(g.shape(a)?)?
+    let tracked = g.steps[a.slot].tracked
+    expression(mut g, .Linalg { a, b: .None, op: .Cholesky }, [n, n], tracked)
+}
+
+/// Differentiable triangular system solve `A @ X = B` (`A: [n, n]`, `B: [n]` or `[n, nrhs]`).
+pub fn Graph.triangular_solve(
+    mut g: Graph,
+    a: Node,
+    b: Node,
+    side: TriangularSide,
+    unit_diag: bool,
+) -> Node fails { Error } {
+    let n = linalg_require_square_shape(g.shape(a)?)?
+    let b_shape = g.shape(b)?.to_vec()
+    linalg_require_rhs_shape(b_shape.view_of(), n)?
+    let tracked = g.steps[a.slot].tracked || g.steps[b.slot].tracked
+    expression(
+        mut g,
+        .Linalg { a, b: .Some(b), op: .TriangularSolve { side, unit_diag } },
+        move b_shape,
+        tracked,
+    )
+}
+
+/// Differentiable linear system solve `A @ X = B` via partial-pivoting LU (`A: [n, n]`, `B: [n]` or `[n, nrhs]`).
+pub fn Graph.solve(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let n = linalg_require_square_shape(g.shape(a)?)?
+    let b_shape = g.shape(b)?.to_vec()
+    linalg_require_rhs_shape(b_shape.view_of(), n)?
+    let tracked = g.steps[a.slot].tracked || g.steps[b.slot].tracked
+    expression(mut g, .Linalg { a, b: .Some(b), op: .Solve }, move b_shape, tracked)
+}
+
+/// Differentiable matrix inverse `A^{-1}` for a square `[n, n]` matrix.
+pub fn Graph.inv(mut g: Graph, a: Node) -> Node fails { Error } {
+    let n = linalg_require_square_shape(g.shape(a)?)?
+    let tracked = g.steps[a.slot].tracked
+    expression(mut g, .Linalg { a, b: .None, op: .Inv }, [n, n], tracked)
+}
+
+/// Differentiable sign and log-absolute-determinant `(sign, logabsdet)` of square `[n, n]` matrix `A`.
+pub fn Graph.slogdet(mut g: Graph, a: Node) -> (Node, Node) fails { Error } {
+    let _ = linalg_require_square_shape(g.shape(a)?)?
+    let tracked = g.steps[a.slot].tracked
+    // Primary output is differentiable `logabsdet`; auxiliary output 0 is untracked `sign`.
+    let logabsdet = expression(mut g, .Linalg { a, b: .None, op: .Slogdet }, [], tracked)
+    let sign = emit_aux_output(mut g, logabsdet, 0, [], .F32, false)
+    (sign, logabsdet)
+}
+
+/// Differentiable Householder QR decomposition `(Q, R)` (`A = Q @ R`) of `[m, n]` matrix `A`.
+pub fn Graph.qr(mut g: Graph, a: Node, mode: QrMode) -> (Node, Node) fails { Error } {
+    let (m, n) = linalg_require_2d_shape(g.shape(a)?)?
+    let k = std.num.min(m, n)
+    let q_cols = if mode is .Reduced { k } else { m }
+    let r_rows = if mode is .Reduced { k } else { m }
+    let tracked = g.steps[a.slot].tracked
+    let q = expression(mut g, .Linalg { a, b: .None, op: .Qr(mode) }, [m, q_cols], tracked)
+    let r = emit_aux_output(mut g, q, 0, [r_rows, n], .F32, tracked)
+    (q, r)
+}
+
+/// Differentiable singular value decomposition `(U, S, Vt)` (`A = U @ diag(S) @ Vt`) of `[m, n]` matrix `A`.
+pub fn Graph.svd(mut g: Graph, a: Node, mode: SvdMode) -> (Node, Node, Node) fails { Error } {
+    let (m, n) = linalg_require_2d_shape(g.shape(a)?)?
+    let k = std.num.min(m, n)
+    let u_cols = if mode is .Thin { k } else { m }
+    let vt_rows = if mode is .Thin { k } else { n }
+    let tracked = g.steps[a.slot].tracked
+    let u = expression(mut g, .Linalg { a, b: .None, op: .Svd(mode) }, [m, u_cols], tracked)
+    let s = emit_aux_output(mut g, u, 0, [k], .F32, tracked)
+    let vt = emit_aux_output(mut g, u, 1, [vt_rows, n], .F32, tracked)
+    (u, s, vt)
+}
+
+/// Differentiable symmetric eigendecomposition `(eigenvalues, eigenvectors)` of `[n, n]` symmetric matrix `A`.
+pub fn Graph.eigh(mut g: Graph, a: Node) -> (Node, Node) fails { Error } {
+    let n = linalg_require_square_shape(g.shape(a)?)?
+    let tracked = g.steps[a.slot].tracked
+    let evals = expression(mut g, .Linalg { a, b: .None, op: .Eigh }, [n], tracked)
+    let evecs = emit_aux_output(mut g, evals, 0, [n, n], .F32, tracked)
+    (evals, evecs)
+}
+
+priv fn symmetrize_2d_tensor(a: Tensor) -> Tensor fails { Error } {
+    let n = la_require_square(a)?
+    let d = a.data()
+    let out = Vec.filled(n * n, 0.0f32)
+    for r in 0..n {
+        for c in 0..n {
+            out[r * n + c] = (0.5 * (d[r * n + c].to_f64() + d[c * n + r].to_f64())).to_f32()
+        }
+    }
+    Tensor.from_vec([n, n], move out)?
+}
+
+@inline(never)
+priv fn exec_linalg_step(mut g: Graph, slot: u64, a: Node, b: Option<Node>, op: LinalgOp) fails { Error } {
+    let at = value_at_slot(g.values, a.slot)?.to_owned()
+    match op {
+        .Cholesky => {
+            let sym = symmetrize_2d_tensor(at)?
+            let l = linalg_cholesky(sym)?
+            g.values[slot] = .Some(move l)
+        }
+        .TriangularSolve { side, unit_diag } => {
+            let .Some(bn) = b else { fail .UnsupportedOp }
+            let bt = value_at_slot(g.values, bn.slot)?.to_owned()
+            let x = linalg_triangular_solve(at, bt, side, unit_diag)?
+            g.values[slot] = .Some(move x)
+        }
+        .Solve => {
+            let .Some(bn) = b else { fail .UnsupportedOp }
+            let bt = value_at_slot(g.values, bn.slot)?.to_owned()
+            let x = linalg_solve(at, bt)?
+            g.values[slot] = .Some(move x)
+        }
+        .Inv => {
+            let inv_a = linalg_inv(at)?
+            g.values[slot] = .Some(move inv_a)
+        }
+        .Slogdet => {
+            let res = linalg_slogdet(at)?
+            g.values[slot] = .Some(Tensor.scalar(res.logabsdet))
+            set_aux_outputs(mut g, slot, [Tensor.scalar(res.sign)])
+        }
+        .Qr(mode) => {
+            let res = linalg_qr(at, mode)?
+            g.values[slot] = .Some(move res.q)
+            set_aux_outputs(mut g, slot, [move res.r])
+        }
+        .Svd(mode) => {
+            let res = linalg_svd(at, mode)?
+            g.values[slot] = .Some(move res.u)
+            set_aux_outputs(mut g, slot, [move res.s, move res.vt])
+        }
+        .Eigh => {
+            let res = linalg_eigh(at)?
+            g.values[slot] = .Some(move res.eigenvalues)
+            set_aux_outputs(mut g, slot, [move res.eigenvectors])
+        }
+    }
+}
+
+// --- Linalg graph mask & algebraic helpers for exact analytical VJP & JVP ---
+
+priv fn graph_mask_2d(mut g: Graph, rows: u64, cols: u64, f: (u64, u64) -> f32) -> Node fails { Error } {
+    let vals = Vec.filled(rows * cols, 0.0f32)
+    for r in 0..rows {
+        for c in 0..cols { vals[r * cols + c] = f(r, c) }
+    }
+    g.constant(Tensor.from_vec([rows, cols], move vals)?)
+}
+
+priv fn graph_tril_half_diag(mut g: Graph, m: Node, n: u64) -> Node fails { Error } {
+    let mask = graph_mask_2d(mut g, n, n) { r, c =>
+        if r > c { 1.0 } else if r == c { 0.5 } else { 0.0 }
+    }?
+    g.mul(m, mask)?
+}
+
+priv fn graph_strict_tril(mut g: Graph, m: Node, n: u64) -> Node fails { Error } {
+    let mask = graph_mask_2d(mut g, n, n) { r, c => if r > c { 1.0 } else { 0.0 } }?
+    g.mul(m, mask)?
+}
+
+priv fn graph_triu(mut g: Graph, m: Node, n: u64) -> Node fails { Error } {
+    let mask = graph_mask_2d(mut g, n, n) { r, c => if r <= c { 1.0 } else { 0.0 } }?
+    g.mul(m, mask)?
+}
+
+priv fn graph_strict_triu(mut g: Graph, m: Node, n: u64) -> Node fails { Error } {
+    let mask = graph_mask_2d(mut g, n, n) { r, c => if r < c { 1.0 } else { 0.0 } }?
+    g.mul(m, mask)?
+}
+
+priv fn graph_tri_mask(
+    mut g: Graph,
+    m: Node,
+    n: u64,
+    side: TriangularSide,
+    unit_diag: bool,
+) -> Node fails { Error } {
+    let upper = side is .Upper
+    let mask = graph_mask_2d(mut g, n, n) { r, c =>
+        if r == c {
+            if unit_diag { 0.0 } else { 1.0 }
+        } else if upper {
+            if r < c { 1.0 } else { 0.0 }
+        } else {
+            if r > c { 1.0 } else { 0.0 }
+        }
+    }?
+    g.mul(m, mask)?
+}
+
+priv fn graph_sym(mut g: Graph, m: Node) -> Node fails { Error } {
+    let mt = g.transpose(m)?
+    g.mul(g.add(m, mt)?, g.scalar(0.5))?
+}
+
+priv fn graph_diag_embed(mut g: Graph, v: Node, n: u64) -> Node fails { Error } {
+    let eye = g.constant(Tensor.eye(n)?)
+    let v_col = g.reshape(v, [n, 1])?
+    g.mul(eye, v_col)?
+}
+
+priv fn graph_diag_extract(mut g: Graph, m: Node, n: u64) -> Node fails { Error } {
+    let eye = g.constant(Tensor.eye(n)?)
+    let prod = g.mul(m, eye)?
+    let row_sum = g.sum_axis(prod, 1)?
+    g.reshape(row_sum, [n])?
+}
+
+priv fn graph_inv_diff_matrix(mut g: Graph, vals: Node, n: u64, squared: bool) -> Node fails { Error } {
+    let v = if squared { g.square(vals)? } else { vals }
+    let v_col = g.reshape(v, [n, 1])?
+    let v_row = g.reshape(v, [1, n])?
+    // Entry [i, j] = v[j] - v[i].
+    let diff = g.sub(v_row, v_col)?
+    let eye = g.constant(Tensor.eye(n)?)
+    let tiny = g.le(g.abs(diff)?, g.scalar(1.0e-12))?
+    let mask = g.logical_or(eye, tiny)?
+    let safe_diff = g.select(mask, g.scalar(1.0), diff)?
+    let inv = g.div(g.scalar(1.0), safe_diff)?
+    g.select(mask, g.scalar(0.0), inv)?
+}
+
+priv fn graph_safe_inv_vec(mut g: Graph, s: Node) -> Node fails { Error } {
+    let tiny = g.le(g.abs(s)?, g.scalar(1.0e-12))?
+    let safe_s = g.select(tiny, g.scalar(1.0), s)?
+    g.select(tiny, g.scalar(0.0), g.div(g.scalar(1.0), safe_s)?)?
+}
+
+priv fn qr_vjp_tall(
+    mut g: Graph,
+    q: Node,
+    r: Node,
+    dq: Option<Node>,
+    dr: Option<Node>,
+    k: u64,
+) -> Node fails { Error } {
+    // K = dr @ R^T - Q^T @ dq
+    let k_mat: Node = match (dq, dr) {
+        (.Some(dq_n), .Some(dr_n)) => {
+            g.sub(g.matmul(dr_n, g.transpose(r)?)?, g.matmul(g.transpose(q)?, dq_n)?)?
+        }
+        (.None, .Some(dr_n)) => g.matmul(dr_n, g.transpose(r)?)?
+        (.Some(dq_n), .None) => g.neg(g.matmul(g.transpose(q)?, dq_n)?)?
+        (.None, .None) => g.constant(Tensor.zeros([k, k])?)
+    }
+    // C = triu(K) + triu(K, 1)^T (symmetric matrix copying upper triangle into lower).
+    let upper_k = graph_triu(mut g, k_mat, k)?
+    let strict_upper_k = graph_strict_triu(mut g, k_mat, k)?
+    let c_mat = g.add(upper_k, g.transpose(strict_upper_k)?)?
+    let qc = g.matmul(q, c_mat)?
+    let rhs = if dq is .Some(dq_n) { g.add(dq_n, qc)? } else { qc }
+    // Solve R @ dA^T = rhs^T -> dA = (triangular_solve(R, rhs^T, .Upper, false))^T.
+    let da_t = g.triangular_solve(r, g.transpose(rhs)?, .Upper, false)?
+    g.transpose(da_t)?
+}
+
+priv fn qr_jvp_tall(
+    mut g: Graph,
+    q: Node,
+    r: Node,
+    da: Node,
+    k: u64,
+) -> (Node, Node) fails { Error } {
+    // P = dA @ R^{-1}  <=>  R^T @ P^T = dA^T
+    let rt = g.transpose(r)?
+    let pt = g.triangular_solve(rt, g.transpose(da)?, .Lower, false)?
+    let p = g.transpose(pt)?
+    let m_mat = g.matmul(g.transpose(q)?, p)?
+    let sl = graph_strict_tril(mut g, m_mat, k)?
+    let omega = g.sub(sl, g.transpose(sl)?)?
+    let dr = g.matmul(g.sub(m_mat, omega)?, r)?
+    let dq = g.add(g.matmul(q, omega)?, g.sub(p, g.matmul(q, m_mat)?)?)?
+    (dq, dr)
+}
+
+priv fn linalg_vjp(
+    mut g: Graph,
+    mut d: Gradients,
+    y: Node,
+    dy_opt: Option<Node>,
+    a: Node,
+    b: Option<Node>,
+    op: LinalgOp,
+) fails { Error } {
+    match op {
+        .Cholesky => {
+            let .Some(dl) = dy_opt else { return }
+            if !g.steps[a.slot].tracked { return }
+            let n = g.shape(a)?[0]
+            // P = Phi(L^T @ dL), S = 0.5 * (P + P^T), dA = L^{-T} S L^{-1}.
+            let lt = g.transpose(y)?
+            let p = graph_tril_half_diag(mut g, g.matmul(lt, dl)?, n)?
+            let s = graph_sym(mut g, p)?
+            let zt = g.triangular_solve(lt, s, .Upper, false)?
+            let da = g.triangular_solve(lt, g.transpose(zt)?, .Upper, false)?
+            accumulate(mut g, mut d, a, da)?
+        }
+        .TriangularSolve { side, unit_diag } => {
+            let .Some(dx) = dy_opt else { return }
+            let .Some(bn) = b else { return }
+            let n = g.shape(a)?[0]
+            let is_1d = g.shape(bn)?.len() == 1
+            let flip_side: TriangularSide = if side is .Lower { .Upper } else { .Lower }
+            let at = g.transpose(a)?
+            let g_sol = g.triangular_solve(at, dx, flip_side, unit_diag)?
+            if g.steps[bn.slot].tracked {
+                accumulate(mut g, mut d, bn, g_sol)?
+            }
+            if g.steps[a.slot].tracked {
+                let g2 = if is_1d { g.reshape(g_sol, [n, 1])? } else { g_sol }
+                let x2 = if is_1d { g.reshape(y, [n, 1])? } else { y }
+                let raw_da = g.neg(g.matmul(g2, g.transpose(x2)?)?)?
+                let da = graph_tri_mask(mut g, raw_da, n, side, unit_diag)?
+                accumulate(mut g, mut d, a, da)?
+            }
+        }
+        .Solve => {
+            let .Some(dx) = dy_opt else { return }
+            let .Some(bn) = b else { return }
+            let n = g.shape(a)?[0]
+            let is_1d = g.shape(bn)?.len() == 1
+            let at = g.transpose(a)?
+            let g_sol = g.solve(at, dx)?
+            if g.steps[bn.slot].tracked {
+                accumulate(mut g, mut d, bn, g_sol)?
+            }
+            if g.steps[a.slot].tracked {
+                let g2 = if is_1d { g.reshape(g_sol, [n, 1])? } else { g_sol }
+                let x2 = if is_1d { g.reshape(y, [n, 1])? } else { y }
+                let da = g.neg(g.matmul(g2, g.transpose(x2)?)?)?
+                accumulate(mut g, mut d, a, da)?
+            }
+        }
+        .Inv => {
+            let .Some(dy) = dy_opt else { return }
+            if !g.steps[a.slot].tracked { return }
+            let yt = g.transpose(y)?
+            let da = g.neg(g.matmul(g.matmul(yt, dy)?, yt)?)?
+            accumulate(mut g, mut d, a, da)?
+        }
+        .Slogdet => {
+            let .Some(d_logabsdet) = dy_opt else { return }
+            if !g.steps[a.slot].tracked { return }
+            let inv_a = g.inv(a)?
+            let da = g.mul(d_logabsdet, g.transpose(inv_a)?)?
+            accumulate(mut g, mut d, a, da)?
+        }
+        .Qr(mode) => {
+            if !g.steps[a.slot].tracked { return }
+            let a_shape = g.shape(a)?
+            let m = a_shape[0]
+            let n = a_shape[1]
+            let r_node = g.aux_nodes[y.slot][0]
+            let dq_opt = dy_opt
+            let dr_opt = grad_entry_opt(d, r_node)
+            if dq_opt.is_none() && dr_opt.is_none() { return }
+            if m >= n {
+                let q1 = if mode is .Complete && m > n { g.narrow(y, 1, 0, n)? } else { y }
+                let r1 = if mode is .Complete && m > n { g.narrow(r_node, 0, 0, n)? } else { r_node }
+                let dq1: Option<Node> = match dq_opt {
+                    .Some(dq_full) => {
+                        if mode is .Complete && m > n {
+                            let dq_left = g.narrow(dq_full, 1, 0, n)?
+                            let dq2 = g.narrow(dq_full, 1, n, m - n)?
+                            let q2 = g.narrow(y, 1, n, m - n)?
+                            // Gauge-consistent null-space coupling: -Q2 @ (dQ2^T @ Q1).
+                            let corr = g.matmul(q2, g.matmul(g.transpose(dq2)?, q1)?)?
+                            .Some(g.sub(dq_left, corr)?)
+                        } else {
+                            .Some(dq_full)
+                        }
+                    }
+                    .None => .None
+                }
+                let dr1: Option<Node> = match dr_opt {
+                    .Some(dr_full) => {
+                        if mode is .Complete && m > n {
+                            .Some(g.narrow(dr_full, 0, 0, n)?)
+                        } else {
+                            .Some(dr_full)
+                        }
+                    }
+                    .None => .None
+                }
+                let da = qr_vjp_tall(mut g, q1, r1, dq1, dr1, n)?
+                accumulate(mut g, mut d, a, da)?
+            } else {
+                // Wide matrix m < n: A = [A1 | A2], R = [R1 | R2], R2 = Q^T @ A2.
+                let r1 = g.narrow(r_node, 1, 0, m)?
+                let a2 = g.narrow(a, 1, m, n - m)?
+                let dr1: Option<Node> = if dr_opt is .Some(dr_n) {
+                    .Some(g.narrow(dr_n, 1, 0, m)?)
+                } else {
+                    .None
+                }
+                let dr2: Option<Node> = if dr_opt is .Some(dr_n) {
+                    .Some(g.narrow(dr_n, 1, m, n - m)?)
+                } else {
+                    .None
+                }
+                let dq_tot: Option<Node> = match (dq_opt, dr2) {
+                    (.Some(dq_n), .Some(dr2_n)) => {
+                        .Some(g.add(dq_n, g.matmul(a2, g.transpose(dr2_n)?)?)?)
+                    }
+                    (.Some(dq_n), .None) => .Some(dq_n)
+                    (.None, .Some(dr2_n)) => .Some(g.matmul(a2, g.transpose(dr2_n)?)?)
+                    (.None, .None) => .None
+                }
+                let da1 = qr_vjp_tall(mut g, y, r1, dq_tot, dr1, m)?
+                let da2 = if dr2 is .Some(dr2_n) {
+                    g.matmul(y, dr2_n)?
+                } else {
+                    g.constant(Tensor.zeros([m, n - m])?)
+                }
+                let da = g.concat([da1, da2], 1)?
+                accumulate(mut g, mut d, a, da)?
+            }
+        }
+        .Svd(mode) => {
+            if !g.steps[a.slot].tracked { return }
+            let a_shape = g.shape(a)?
+            let m = a_shape[0]
+            let n = a_shape[1]
+            let k = std.num.min(m, n)
+            let s_node = g.aux_nodes[y.slot][0]
+            let vt_node = g.aux_nodes[y.slot][1]
+            let du_opt = dy_opt
+            let ds_opt = grad_entry_opt(d, s_node)
+            let dvt_opt = grad_entry_opt(d, vt_node)
+            if du_opt.is_none() && ds_opt.is_none() && dvt_opt.is_none() { return }
+
+            let uk = if mode is .Full && m > k { g.narrow(y, 1, 0, k)? } else { y }
+            let vtk = if mode is .Full && n > k { g.narrow(vt_node, 0, 0, k)? } else { vt_node }
+            let vk = g.transpose(vtk)?
+            let s_inv = graph_safe_inv_vec(mut g, s_node)?
+            let s_inv_row = g.reshape(s_inv, [1, k])?
+            let s_col = g.reshape(s_node, [k, 1])?
+            let s_row = g.reshape(s_node, [1, k])?
+
+            let core: Option<Node> = if ds_opt is .Some(ds_n) {
+                .Some(graph_diag_embed(mut g, ds_n, k)?)
+            } else {
+                .None
+            }
+            let extra_da: Option<Node> = .None
+            let f_mat: Option<Node> = if du_opt.is_some() || dvt_opt.is_some() {
+                .Some(graph_inv_diff_matrix(mut g, s_node, k, true)?)
+            } else {
+                .None
+            }
+
+            if du_opt is .Some(du_full) {
+                let du_k = if mode is .Full && m > k {
+                    let du1 = g.narrow(du_full, 1, 0, k)?
+                    let du2 = g.narrow(du_full, 1, k, m - k)?
+                    let u2 = g.narrow(y, 1, k, m - k)?
+                    g.sub(du1, g.matmul(u2, g.matmul(g.transpose(du2)?, uk)?)?)?
+                } else {
+                    du_full
+                }
+                let gu = g.matmul(g.transpose(uk)?, du_k)?
+                if f_mat is .Some(fm) {
+                    let ju = g.mul(fm, g.sub(gu, g.transpose(gu)?)?)?
+                    // J_U @ diag(s)
+                    let ju_s = g.mul(ju, s_row)?
+                    core = match core {
+                        .Some(c) => .Some(g.add(c, ju_s)?)
+                        .None => .Some(ju_s)
+                    }
+                }
+                if m > k {
+                    // (dU_k - U_k @ G_u) @ diag(s^{-1}) @ V_k^T
+                    let du_perp = g.sub(du_k, g.matmul(uk, gu)?)?
+                    let term_u = g.matmul(g.mul(du_perp, s_inv_row)?, vtk)?
+                    extra_da = .Some(term_u)
+                }
+            }
+
+            if dvt_opt is .Some(dvt_full) {
+                let dv_k = if mode is .Full && n > k {
+                    let dv1 = g.transpose(g.narrow(dvt_full, 0, 0, k)?)?
+                    let dv2 = g.transpose(g.narrow(dvt_full, 0, k, n - k)?)?
+                    let v2 = g.transpose(g.narrow(vt_node, 0, k, n - k)?)?
+                    g.sub(dv1, g.matmul(v2, g.matmul(g.transpose(dv2)?, vk)?)?)?
+                } else {
+                    g.transpose(dvt_full)?
+                }
+                let gv = g.matmul(g.transpose(vk)?, dv_k)?
+                if f_mat is .Some(fm) {
+                    let jv = g.mul(fm, g.sub(gv, g.transpose(gv)?)?)?
+                    // diag(s) @ J_V
+                    let s_jv = g.mul(s_col, jv)?
+                    core = match core {
+                        .Some(c) => .Some(g.add(c, s_jv)?)
+                        .None => .Some(s_jv)
+                    }
+                }
+                if n > k {
+                    // U_k @ diag(s^{-1}) @ (dV_k - V_k @ G_v)^T
+                    let dv_perp = g.sub(dv_k, g.matmul(vk, gv)?)?
+                    let term_v = g.matmul(g.mul(uk, s_inv_row)?, g.transpose(dv_perp)?)?
+                    extra_da = match extra_da {
+                        .Some(prev) => .Some(g.add(prev, term_v)?)
+                        .None => .Some(term_v)
+                    }
+                }
+            }
+
+            let da_core: Option<Node> = if core is .Some(cm) {
+                .Some(g.matmul(g.matmul(uk, cm)?, vtk)?)
+            } else {
+                .None
+            }
+            let da_opt = add_opt(mut g, da_core, extra_da)?
+            if da_opt is .Some(da) {
+                accumulate(mut g, mut d, a, da)?
+            }
+        }
+        .Eigh => {
+            if !g.steps[a.slot].tracked { return }
+            let n = g.shape(a)?[0]
+            let v_node = g.aux_nodes[y.slot][0]
+            let dw_opt = dy_opt
+            let dv_opt = grad_entry_opt(d, v_node)
+            if dw_opt.is_none() && dv_opt.is_none() { return }
+
+            let mid: Option<Node> = if dw_opt is .Some(dw) {
+                .Some(graph_diag_embed(mut g, dw, n)?)
+            } else {
+                .None
+            }
+            if dv_opt is .Some(dv) {
+                let f_mat = graph_inv_diff_matrix(mut g, y, n, false)?
+                let vt_dv = g.matmul(g.transpose(v_node)?, dv)?
+                let k_mat = g.mul(f_mat, vt_dv)?
+                let sym_k = graph_sym(mut g, k_mat)?
+                mid = match mid {
+                    .Some(prev) => .Some(g.add(prev, sym_k)?)
+                    .None => .Some(sym_k)
+                }
+            }
+            if mid is .Some(m_mat) {
+                let da = g.matmul(g.matmul(v_node, m_mat)?, g.transpose(v_node)?)?
+                accumulate(mut g, mut d, a, da)?
+            }
+        }
+    }
+}
+
+priv fn linalg_jvp(
+    mut g: Graph,
+    mut t: Tangents,
+    y: Node,
+    a: Node,
+    b: Option<Node>,
+    op: LinalgOp,
+) -> Option<Node> fails { Error } {
+    let da_opt = tangent_of(t, a)
+    let db_opt: Option<Node> = if b is .Some(bn) { tangent_of(t, bn) } else { .None }
+    if da_opt.is_none() && db_opt.is_none() { return .None }
+    match op {
+        .Cholesky => {
+            let .Some(da) = da_opt else { return .None }
+            let n = g.shape(a)?[0]
+            let da_sym = graph_sym(mut g, da)?
+            // S = L^{-1} dA_sym L^{-T}
+            let tmp = g.triangular_solve(y, da_sym, .Lower, false)?
+            let s = g.triangular_solve(y, g.transpose(tmp)?, .Lower, false)?
+            let phi = graph_tril_half_diag(mut g, s, n)?
+            .Some(g.matmul(y, phi)?)
+        }
+        .TriangularSolve { side, unit_diag } => {
+            let n = g.shape(a)?[0]
+            let rhs: Node = match (da_opt, db_opt) {
+                (.Some(da), .Some(db)) => {
+                    let dt = graph_tri_mask(mut g, da, n, side, unit_diag)?
+                    g.sub(db, g.matmul(dt, y)?)?
+                }
+                (.Some(da), .None) => {
+                    let dt = graph_tri_mask(mut g, da, n, side, unit_diag)?
+                    g.neg(g.matmul(dt, y)?)?
+                }
+                (.None, .Some(db)) => db
+                (.None, .None) => return .None
+            }
+            .Some(g.triangular_solve(a, rhs, side, unit_diag)?)
+        }
+        .Solve => {
+            let rhs: Node = match (da_opt, db_opt) {
+                (.Some(da), .Some(db)) => g.sub(db, g.matmul(da, y)?)?
+                (.Some(da), .None) => g.neg(g.matmul(da, y)?)?
+                (.None, .Some(db)) => db
+                (.None, .None) => return .None
+            }
+            .Some(g.solve(a, rhs)?)
+        }
+        .Inv => {
+            let .Some(da) = da_opt else { return .None }
+            .Some(g.neg(g.matmul(g.matmul(y, da)?, y)?)?)
+        }
+        .Slogdet => {
+            let .Some(da) = da_opt else { return .None }
+            let inv_a = g.inv(a)?
+            .Some(g.sum(g.mul(g.transpose(inv_a)?, da)?)?)
+        }
+        .Qr(mode) => {
+            let .Some(da) = da_opt else { return .None }
+            let a_shape = g.shape(a)?
+            let m = a_shape[0]
+            let n = a_shape[1]
+            let r_node = g.aux_nodes[y.slot][0]
+            if m >= n {
+                let q1 = if mode is .Complete && m > n { g.narrow(y, 1, 0, n)? } else { y }
+                let r1 = if mode is .Complete && m > n { g.narrow(r_node, 0, 0, n)? } else { r_node }
+                let (dq1, dr1) = qr_jvp_tall(mut g, q1, r1, da, n)?
+                if mode is .Complete && m > n {
+                    let q2 = g.narrow(y, 1, n, m - n)?
+                    // dQ2 = -Q1 @ (dQ1^T @ Q2) preserves Q^T Q = I gauge-consistently.
+                    let dq2 = g.neg(g.matmul(q1, g.matmul(g.transpose(dq1)?, q2)?)?)?
+                    let dq_full = g.concat([dq1, dq2], 1)?
+                    let dr_zeros = g.constant(Tensor.zeros([m - n, n])?)
+                    let dr_full = g.concat([dr1, dr_zeros], 0)?
+                    set_or_add_tangent(mut g, mut t, r_node, dr_full)?
+                    .Some(dq_full)
+                } else {
+                    set_or_add_tangent(mut g, mut t, r_node, dr1)?
+                    .Some(dq1)
+                }
+            } else {
+                let r1 = g.narrow(r_node, 1, 0, m)?
+                let a2 = g.narrow(a, 1, m, n - m)?
+                let da1 = g.narrow(da, 1, 0, m)?
+                let da2 = g.narrow(da, 1, m, n - m)?
+                let (dq, dr1) = qr_jvp_tall(mut g, y, r1, da1, m)?
+                let dr2 = g.add(g.matmul(g.transpose(dq)?, a2)?, g.matmul(g.transpose(y)?, da2)?)?
+                let dr = g.concat([dr1, dr2], 1)?
+                set_or_add_tangent(mut g, mut t, r_node, dr)?
+                .Some(dq)
+            }
+        }
+        .Svd(mode) => {
+            let .Some(da) = da_opt else { return .None }
+            let a_shape = g.shape(a)?
+            let m = a_shape[0]
+            let n = a_shape[1]
+            let k = std.num.min(m, n)
+            let s_node = g.aux_nodes[y.slot][0]
+            let vt_node = g.aux_nodes[y.slot][1]
+            let uk = if mode is .Full && m > k { g.narrow(y, 1, 0, k)? } else { y }
+            let vtk = if mode is .Full && n > k { g.narrow(vt_node, 0, 0, k)? } else { vt_node }
+            let vk = g.transpose(vtk)?
+
+            let p = g.matmul(g.matmul(g.transpose(uk)?, da)?, vk)?
+            let pt = g.transpose(p)?
+            let ds = graph_diag_extract(mut g, p, k)?
+
+            let f_mat = graph_inv_diff_matrix(mut g, s_node, k, true)?
+            let s_row = g.reshape(s_node, [1, k])?
+            let s_col = g.reshape(s_node, [k, 1])?
+            let s_inv_row = g.reshape(graph_safe_inv_vec(mut g, s_node)?, [1, k])?
+
+            let omega_u = g.mul(f_mat, g.add(g.mul(p, s_row)?, g.mul(s_col, pt)?)?)?
+            let omega_v = g.mul(f_mat, g.add(g.mul(s_col, p)?, g.mul(pt, s_row)?)?)?
+
+            let du_tan = g.matmul(uk, omega_u)?
+            let du_k = if m > k {
+                let du_perp = g.mul(g.sub(g.matmul(da, vk)?, g.matmul(uk, p)?)?, s_inv_row)?
+                g.add(du_tan, du_perp)?
+            } else {
+                du_tan
+            }
+            let dv_tan = g.matmul(vk, omega_v)?
+            let dv_k = if n > k {
+                let dv_perp = g.mul(g.sub(g.matmul(g.transpose(da)?, uk)?, g.matmul(vk, pt)?)?, s_inv_row)?
+                g.add(dv_tan, dv_perp)?
+            } else {
+                dv_tan
+            }
+
+            let du_out = if mode is .Full && m > k {
+                let u2 = g.narrow(y, 1, k, m - k)?
+                let du2 = g.neg(g.matmul(uk, g.matmul(g.transpose(du_k)?, u2)?)?)?
+                g.concat([du_k, du2], 1)?
+            } else {
+                du_k
+            }
+            let dvt_k = g.transpose(dv_k)?
+            let dvt_out = if mode is .Full && n > k {
+                let v2 = g.transpose(g.narrow(vt_node, 0, k, n - k)?)?
+                let dv2 = g.neg(g.matmul(vk, g.matmul(g.transpose(dv_k)?, v2)?)?)?
+                g.concat([dvt_k, g.transpose(dv2)?], 0)?
+            } else {
+                dvt_k
+            }
+            set_or_add_tangent(mut g, mut t, s_node, ds)?
+            set_or_add_tangent(mut g, mut t, vt_node, dvt_out)?
+            .Some(du_out)
+        }
+        .Eigh => {
+            let .Some(da) = da_opt else { return .None }
+            let n = g.shape(a)?[0]
+            let v_node = g.aux_nodes[y.slot][0]
+            let da_sym = graph_sym(mut g, da)?
+            let m_mat = g.matmul(g.matmul(g.transpose(v_node)?, da_sym)?, v_node)?
+            let dw = graph_diag_extract(mut g, m_mat, n)?
+            let f_mat = graph_inv_diff_matrix(mut g, y, n, false)?
+            let dv = g.matmul(v_node, g.mul(f_mat, m_mat)?)?
+            set_or_add_tangent(mut g, mut t, v_node, dv)?
+            .Some(dw)
+        }
+    }
+}
+
+// --- In-Graph Differentiable FFT Ops (`[..., N, 2]` complex representation + pair helpers) ---
+
+priv fn fft_validate_complex_shape(shape: [u64], axis: u64) -> u64 fails { Error } {
+    let rank = shape.len()
+    if rank < 2 || shape[rank - 1] != 2 { fail .IncompatibleShapes }
+    if axis >= rank - 1 { fail .InvalidAxis { axis, rank: rank - 1 } }
+    axis_width(shape[0..rank - 1], axis)?
+}
+
+/// Differentiable complex-to-complex FFT along `axis` on `[..., N, ..., 2]` (real/imag last dim).
+pub fn Graph.fft(mut g: Graph, x: Node, axis: u64) -> Node fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    let _ = fft_validate_complex_shape(dims.view_of(), axis)?
+    let tracked = g.steps[x.slot].tracked
+    expression(mut g, .Fft { x, op: .Fft, axis }, move dims, tracked)
+}
+
+/// Differentiable complex-to-complex inverse FFT (`1/N` normalized) along `axis` on `[..., N, ..., 2]`.
+pub fn Graph.ifft(mut g: Graph, x: Node, axis: u64) -> Node fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    let _ = fft_validate_complex_shape(dims.view_of(), axis)?
+    let tracked = g.steps[x.slot].tracked
+    expression(mut g, .Fft { x, op: .Ifft, axis }, move dims, tracked)
+}
+
+/// Differentiable real-to-complex FFT along `axis`, mapping `[..., N, ...]` -> `[..., N/2 + 1, ..., 2]`.
+pub fn Graph.rfft(mut g: Graph, x: Node, axis: u64) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    let n = axis_width(shape, axis)?
+    let out_dims = shape.to_vec()
+    out_dims[axis] = n / 2 + 1
+    out_dims.push(2)
+    let _ = elements(out_dims)?
+    let tracked = g.steps[x.slot].tracked
+    expression(mut g, .Fft { x, op: .Rfft, axis }, move out_dims, tracked)
+}
+
+/// Differentiable inverse real FFT along `axis`, mapping `[..., bins, ..., 2]` -> `[..., out_n, ...]`.
+pub fn Graph.irfft(mut g: Graph, x: Node, axis: u64, n: Option<u64>) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    let bins = fft_validate_complex_shape(shape, axis)?
+    let out_len: u64 = match n {
+        .Some(target) => {
+            if target == 0 { fail .EmptyAxis(axis) }
+            if target / 2 + 1 != bins { fail .IncompatibleShapes }
+            target
+        }
+        .None => if bins == 1 { 1 } else { 2 * (bins - 1) }
+    }
+    let out_dims = shape[0..shape.len() - 1].to_vec()
+    out_dims[axis] = out_len
+    let _ = elements(out_dims)?
+    let tracked = g.steps[x.slot].tracked
+    expression(mut g, .Fft { x, op: .Irfft(out_len), axis }, move out_dims, tracked)
+}
+
+priv fn pack_complex_pair(mut g: Graph, re: Node, im: Node) -> Node fails { Error } {
+    let rank = g.shape(re)?.len()
+    g.stack([re, im], rank)?
+}
+
+priv fn unpack_complex_pair(mut g: Graph, c: Node) -> (Node, Node) fails { Error } {
+    let last = g.shape(c)?.len() - 1
+    let re = g.squeeze(g.narrow(c, last, 0, 1)?, last)?
+    let im = g.squeeze(g.narrow(c, last, 1, 1)?, last)?
+    (re, im)
+}
+
+/// Convenience paired real/imag FFT returning `(re_out, im_out)`.
+pub fn Graph.fft_pair(mut g: Graph, re: Node, im: Node, axis: u64) -> (Node, Node) fails { Error } {
+    let c = pack_complex_pair(mut g, re, im)?
+    let y = g.fft(c, axis)?
+    unpack_complex_pair(mut g, y)?
+}
+
+/// Convenience paired real/imag inverse FFT returning `(re_out, im_out)`.
+pub fn Graph.ifft_pair(mut g: Graph, re: Node, im: Node, axis: u64) -> (Node, Node) fails { Error } {
+    let c = pack_complex_pair(mut g, re, im)?
+    let y = g.ifft(c, axis)?
+    unpack_complex_pair(mut g, y)?
+}
+
+/// Convenience real-to-complex FFT returning `(re_out, im_out)`.
+pub fn Graph.rfft_pair(mut g: Graph, x: Node, axis: u64) -> (Node, Node) fails { Error } {
+    let y = g.rfft(x, axis)?
+    unpack_complex_pair(mut g, y)?
+}
+
+/// Convenience paired complex-to-real inverse FFT returning real signal `Node`.
+pub fn Graph.irfft_pair(
+    mut g: Graph,
+    re: Node,
+    im: Node,
+    axis: u64,
+    n: Option<u64>,
+) -> Node fails { Error } {
+    let c = pack_complex_pair(mut g, re, im)?
+    g.irfft(c, axis, n)?
+}
+
+@inline(never)
+priv fn exec_fft_step(
+    xt: Tensor,
+    op: FftOp,
+    axis: u64,
+    mut out: [f32],
+) fails { Error } {
+    let shape = xt.shape()
+    let src = xt.data()
+    match op {
+        .Fft | .Ifft => {
+            let inverse = op is .Ifft
+            let c_rank = shape.len() - 1
+            let axis_len = shape[axis]
+            let outer = elements(shape[0..axis])?
+            let inner = elements(shape[axis + 1..c_rank])?
+            let line_re = Vec.filled(axis_len, 0.0f64)
+            let line_im = Vec.filled(axis_len, 0.0f64)
+            let block = axis_len * inner
+            for o in 0..outer {
+                let obase = o * block
+                for k in 0..inner {
+                    for j in 0..axis_len {
+                        let idx = (obase + j * inner + k) * 2
+                        line_re[j] = src[idx].to_f64()
+                        line_im[j] = src[idx + 1].to_f64()
+                    }
+                    let (fr, fi) = fft_1d(line_re.view_of(), line_im.view_of(), inverse)
+                    for j in 0..axis_len {
+                        let idx = (obase + j * inner + k) * 2
+                        out[idx] = fr[j].to_f32()
+                        out[idx + 1] = fi[j].to_f32()
+                    }
+                }
+            }
+        }
+        .Rfft => {
+            let axis_len = shape[axis]
+            let out_len = axis_len / 2 + 1
+            let outer = elements(shape[0..axis])?
+            let inner = elements(shape[axis + 1..shape.len()])?
+            let line_re = Vec.filled(axis_len, 0.0f64)
+            let line_im = Vec.filled(axis_len, 0.0f64)
+            let src_block = axis_len * inner
+            let out_block = out_len * inner
+            for o in 0..outer {
+                let sbase = o * src_block
+                let dbase = o * out_block
+                for k in 0..inner {
+                    for j in 0..axis_len {
+                        line_re[j] = src[sbase + j * inner + k].to_f64()
+                        line_im[j] = 0.0
+                    }
+                    let (fr, fi) = fft_1d(line_re.view_of(), line_im.view_of(), false)
+                    for j in 0..out_len {
+                        let idx = (dbase + j * inner + k) * 2
+                        out[idx] = fr[j].to_f32()
+                        out[idx + 1] = fi[j].to_f32()
+                    }
+                }
+            }
+        }
+        .Irfft(out_len) => {
+            let c_rank = shape.len() - 1
+            let bins = shape[axis]
+            let outer = elements(shape[0..axis])?
+            let inner = elements(shape[axis + 1..c_rank])?
+            let full_re = Vec.filled(out_len, 0.0f64)
+            let full_im = Vec.filled(out_len, 0.0f64)
+            let src_block = bins * inner
+            let out_block = out_len * inner
+            for o in 0..outer {
+                let sbase = o * src_block
+                let dbase = o * out_block
+                for k in 0..inner {
+                    // Unpack Hermitian-symmetric spectrum directly from interleaved [re, im].
+                    let base0 = (sbase + k) * 2
+                    full_re[0] = src[base0].to_f64()
+                    full_im[0] = 0.0
+                    for j in 1..bins {
+                        let idx = (sbase + j * inner + k) * 2
+                        let r = src[idx].to_f64()
+                        let im_v = src[idx + 1].to_f64()
+                        full_re[j] = r
+                        if (out_len & 1) == 0 && j == bins - 1 {
+                            full_im[j] = 0.0
+                        } else {
+                            full_im[j] = im_v
+                            let mirror = out_len - j
+                            if mirror < out_len && mirror != j {
+                                full_re[mirror] = r
+                                full_im[mirror] = -im_v
+                            }
+                        }
+                    }
+                    let (tr, _) = fft_1d(full_re.view_of(), full_im.view_of(), true)
+                    for j in 0..out_len {
+                        out[dbase + j * inner + k] = tr[j].to_f32()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn fft_hermitian_weights(
+    mut g: Graph,
+    complex_rank: u64,
+    axis: u64,
+    bins: u64,
+    n_time: u64,
+    dc_nyquist_w: f32,
+    interior_w: f32,
+) -> Node fails { Error } {
+    let w_shape = Vec.filled(complex_rank, 1u64)
+    w_shape[axis] = bins
+    let is_even = (n_time & 1) == 0
+    let vals = Vec.from_fn(bins) { k =>
+        if k == 0 || (is_even && k == bins - 1) { dc_nyquist_w } else { interior_w }
+    }
+    g.constant(Tensor.from_vec(w_shape.view_of(), move vals)?)
+}
+
+priv fn fft_vjp(
+    mut g: Graph,
+    mut d: Gradients,
+    dy: Node,
+    x: Node,
+    op: FftOp,
+    axis: u64,
+) fails { Error } {
+    if !g.steps[x.slot].tracked { return }
+    match op {
+        .Fft => {
+            let n = g.shape(x)?[axis]
+            let dx = g.mul(g.ifft(dy, axis)?, g.scalar(n.to_f32()))?
+            accumulate(mut g, mut d, x, dx)?
+        }
+        .Ifft => {
+            let n = g.shape(x)?[axis]
+            let dx = g.mul(g.fft(dy, axis)?, g.scalar(1.0 / n.to_f32()))?
+            accumulate(mut g, mut d, x, dx)?
+        }
+        .Rfft => {
+            let n = g.shape(x)?[axis]
+            let dy_shape = g.shape(dy)?.to_vec()
+            let bins = dy_shape[axis]
+            let scale = fft_hermitian_weights(
+                mut g, dy_shape.len(), axis, bins, n, 1.0, 0.5,
+            )?
+            let scaled_dy = g.mul(dy, scale)?
+            let dx = g.mul(g.irfft(scaled_dy, axis, .Some(n))?, g.scalar(n.to_f32()))?
+            accumulate(mut g, mut d, x, dx)?
+        }
+        .Irfft(out_len) => {
+            let x_shape = g.shape(x)?.to_vec()
+            let bins = x_shape[axis]
+            let inv_n = 1.0 / out_len.to_f32()
+            let weights = fft_hermitian_weights(
+                mut g, x_shape.len(), axis, bins, out_len, inv_n, 2.0 * inv_n,
+            )?
+            let dx = g.mul(g.rfft(dy, axis)?, weights)?
+            accumulate(mut g, mut d, x, dx)?
+        }
+    }
+}
+
+priv fn fft_jvp(
+    mut g: Graph,
+    t: Tangents,
+    x: Node,
+    op: FftOp,
+    axis: u64,
+) -> Option<Node> fails { Error } {
+    let .Some(dx) = tangent_of(t, x) else { return .None }
+    match op {
+        .Fft => .Some(g.fft(dx, axis)?)
+        .Ifft => .Some(g.ifft(dx, axis)?)
+        .Rfft => .Some(g.rfft(dx, axis)?)
+        .Irfft(n) => .Some(g.irfft(dx, axis, .Some(n))?)
+    }
+}
+
+// --- Native Multi-DType, I64 Index, and Bool Execution Helpers ---
+
+priv fn read_slot_typed(g: Graph, slot: u64) -> TypedTensor fails { Error } {
+    if slot < g.typed_values.len() && g.typed_values[slot] is .Some(tt) {
+        return TypedTensor {
+            dims: tt.dims.clone(),
+            dtype: tt.dtype,
+            bytes: tt.bytes.clone(),
+        }
+    }
+    let t = value_at_slot(g.values, slot)?
+    TypedTensor.from_tensor(t, g.steps[slot].dtype)
+}
+
+priv fn read_slot_i64_indices(g: Graph, slot: u64) -> Vec<i64> fails { Error } {
+    if slot < g.typed_values.len() && g.typed_values[slot] is .Some(tt) {
+        return tt.to_i64_vec()
+    }
+    let t = value_at_slot(g.values, slot)?
+    let d = t.data()
+    let out: Vec<i64> = Vec.with_capacity(d.len())
+    for v in d {
+        if !v.is_finite() || v.floor() != v { fail .OutOfBounds { axis: 0, index: std.u64.MAX } }
+        out.push(v.to_i64())
+    }
+    out
+}
+
+priv fn read_slot_bool_mask(g: Graph, slot: u64) -> Vec<bool> fails { Error } {
+    if slot < g.typed_values.len() && g.typed_values[slot] is .Some(tt) {
+        return tt.to_bool_vec()
+    }
+    let t = value_at_slot(g.values, slot)?
+    let d = t.data()
+    Vec.from_fn(d.len()) { i => d[i] != 0.0 }
+}
+
+priv fn step_needs_typed_exec(steps: [Step], slot: u64) -> bool {
+    let s = steps[slot]
+    if s.dtype != .F32 { return true }
+    match s.op {
+        .Cast(_, _)
+        | .QuantizedMatmul { .. }
+        | .SparseMatmul { .. }
+        | .Structured24Matmul { .. }
+        | .Linalg { .. }
+        | .Fft { .. }
+        | .Unfold3d(_, _)
+        | .Fold3d(_, _)
+        | .AuxOutput(_, _)
+        | .Cond(_)
+        | .WhileLoop(_)
+        | .WhileLoopBwd(_)
+        | .WhileLoopJvp(_)
+        | .Scan(_)
+        | .ScanBwd(_)
+        | .ScanJvp(_) => true
+        .Gather(_, idx, _) | .ScatterAdd(_, idx, _, _)
+        | .IndexSelect(_, idx, _) | .IndexAdd(_, idx, _, _) => {
+            steps[idx.slot].dtype is .I64 | .I32 | .I8 | .U8
+        }
+        .Select(cond, a, b) => {
+            steps[cond.slot].dtype != .F32 || steps[a.slot].dtype != .F32 || steps[b.slot].dtype != .F32
+        }
+        .Binary(a, b, op) => {
+            (op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge)
+                && (steps[a.slot].dtype is .I64 | .I32 | .F64 | .Bool
+                    || steps[b.slot].dtype is .I64 | .I32 | .F64 | .Bool)
+        }
+        _ => false
+    }
+}
+
+priv fn typed_elem_copy(src: [u8], src_idx: u64, mut dst: [u8], dst_idx: u64, esz: u64) {
+    let s0 = src_idx * esz
+    let d0 = dst_idx * esz
+    for b in 0..esz { dst[d0 + b] = src[s0 + b] }
+}
+
+@inline(never)
+priv fn exec_typed_gather_index(mut g: Graph, slot: u64) fails { Error } {
+    let s = g.steps[slot]
+    match s.op {
+        .Gather(src, index, axis) => {
+            let st = value_at_slot(g.values, src.slot)?
+            let idx_vals = read_slot_i64_indices(g, index.slot)?
+            let (_, outer, src_axis, idx_axis, inner) =
+                gather_layout(st.shape(), g.steps[index.slot].shape, axis)?
+            let dst = take_buf(mut g, slot)?
+            let outcome = try {
+                let sd = value_at_slot(g.values, src.slot)?.data()
+                let src_stride = src_axis * inner
+                let idx_stride = idx_axis * inner
+                for o in 0..outer {
+                    let sbase = o * src_stride
+                    let ibase = o * idx_stride
+                    for j in 0..idx_axis {
+                        let row = ibase + j * inner
+                        for k in 0..inner {
+                            let idx = check_i64_index(idx_vals[row + k], axis, src_axis)?
+                            dst.values[row + k] = sd[sbase + idx * inner + k]
+                        }
+                    }
+                }
+            }
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        .ScatterAdd(dst_n, index, src, axis) => {
+            let idx_vals = read_slot_i64_indices(g, index.slot)?
+            let (_, outer, dst_axis, idx_axis, inner) = scatter_add_layout(
+                g.steps[dst_n.slot].shape, g.steps[index.slot].shape, g.steps[src.slot].shape, axis,
+            )?
+            let dst = take_buf(mut g, slot)?
+            let outcome = try {
+                let dd = value_at_slot(g.values, dst_n.slot)?.data()
+                let sd = value_at_slot(g.values, src.slot)?.data()
+                let _ = std.slice.copy_from(mut dst.values.view_of_mut(), dd)
+                let dst_stride = dst_axis * inner
+                let idx_stride = idx_axis * inner
+                for o in 0..outer {
+                    let dbase = o * dst_stride
+                    let ibase = o * idx_stride
+                    for j in 0..idx_axis {
+                        let row = ibase + j * inner
+                        for k in 0..inner {
+                            let idx = check_i64_index(idx_vals[row + k], axis, dst_axis)?
+                            dst.values[dbase + idx * inner + k] += sd[row + k]
+                        }
+                    }
+                }
+            }
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        .IndexSelect(src, indices, axis) => {
+            let idx_vals = read_slot_i64_indices(g, indices.slot)?
+            let (_, outer, src_axis, idx_n, inner) =
+                index_select_layout(g.steps[src.slot].shape, g.steps[indices.slot].shape, axis)?
+            let dst = take_buf(mut g, slot)?
+            let outcome = try {
+                let sd = value_at_slot(g.values, src.slot)?.data()
+                let src_stride = src_axis * inner
+                let out_stride = idx_n * inner
+                for o in 0..outer {
+                    let sbase = o * src_stride
+                    let obase = o * out_stride
+                    for j in 0..idx_n {
+                        let idx = check_i64_index(idx_vals[j], axis, src_axis)?
+                        let so = sbase + idx * inner
+                        let d_off = obase + j * inner
+                        let _ = std.slice.copy_from(
+                            mut dst.values.slice_mut(d_off, d_off + inner),
+                            sd[so..so + inner],
+                        )
+                    }
+                }
+            }
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        .IndexAdd(dst_n, indices, src, axis) => {
+            let idx_vals = read_slot_i64_indices(g, indices.slot)?
+            let (_, outer, dst_axis, idx_n, inner) = index_add_layout(
+                g.steps[dst_n.slot].shape, g.steps[indices.slot].shape, g.steps[src.slot].shape, axis,
+            )?
+            let dst = take_buf(mut g, slot)?
+            let outcome = try {
+                let dd = value_at_slot(g.values, dst_n.slot)?.data()
+                let sd = value_at_slot(g.values, src.slot)?.data()
+                let _ = std.slice.copy_from(mut dst.values.view_of_mut(), dd)
+                let dst_stride = dst_axis * inner
+                let src_stride = idx_n * inner
+                for o in 0..outer {
+                    let dbase = o * dst_stride
+                    let sbase = o * src_stride
+                    for j in 0..idx_n {
+                        let idx = check_i64_index(idx_vals[j], axis, dst_axis)?
+                        let d_off = dbase + idx * inner
+                        let so = sbase + j * inner
+                        for k in 0..inner { dst.values[d_off + k] += sd[so + k] }
+                    }
+                }
+            }
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        _ => fail .UnsupportedOp
+    }
+}
+
+@inline(never)
+priv fn exec_typed_cmp_i64(mut g: Graph, slot: u64, a: Node, b: Node, op: Binary) fails { Error } {
+    let av = read_slot_i64_indices(g, a.slot)?
+    let bv = read_slot_i64_indices(g, b.slot)?
+    let dst = take_buf(mut g, slot)?
+    let s = g.steps[slot]
+    let n = dst.values.len()
+    let flat = s.left_strides.is_empty()
+    for i in 0..n {
+        let ia = if flat { i } else { source_index(i, s.shape, s.left_strides) }
+        let ib = if flat { i } else { source_index(i, s.shape, s.right_strides) }
+        let hit = match op {
+            .Eq => av[ia] == bv[ib]
+            .Ne => av[ia] != bv[ib]
+            .Lt => av[ia] < bv[ib]
+            .Le => av[ia] <= bv[ib]
+            .Gt => av[ia] > bv[ib]
+            .Ge => av[ia] >= bv[ib]
+            _ => false
+        }
+        dst.values[i] = if hit { 1.0 } else { 0.0 }
+    }
+    g.values[slot] = .Some(move dst)
+}
+
+@inline(never)
+priv fn exec_typed_cmp_f64(mut g: Graph, slot: u64, a: Node, b: Node, op: Binary) fails { Error } {
+    let av = read_slot_typed(g, a.slot)?.to_f64_vec()
+    let bv = read_slot_typed(g, b.slot)?.to_f64_vec()
+    let dst = take_buf(mut g, slot)?
+    let s = g.steps[slot]
+    let n = dst.values.len()
+    let flat = s.left_strides.is_empty()
+    for i in 0..n {
+        let ia = if flat { i } else { source_index(i, s.shape, s.left_strides) }
+        let ib = if flat { i } else { source_index(i, s.shape, s.right_strides) }
+        let hit = match op {
+            .Eq => av[ia] == bv[ib]
+            .Ne => av[ia] != bv[ib]
+            .Lt => av[ia] < bv[ib]
+            .Le => av[ia] <= bv[ib]
+            .Gt => av[ia] > bv[ib]
+            .Ge => av[ia] >= bv[ib]
+            _ => false
+        }
+        dst.values[i] = if hit { 1.0 } else { 0.0 }
+    }
+    g.values[slot] = .Some(move dst)
+}
+
+@inline(never)
+priv fn exec_typed_layout(mut g: Graph, slot: u64) fails { Error } {
+    let s = g.steps[slot]
+    let dt = s.dtype
+    let esz = dt.byte_size()
+    let out_shape = s.shape.clone()
+    let out_n = elements(out_shape)?
+    match s.op {
+        .Reshape(x) => {
+            let src_tt = read_slot_typed(g, x.slot)?
+            let out_tt = TypedTensor { dims: out_shape, dtype: dt, bytes: src_tt.bytes.clone() }
+            let f32_t = out_tt.to_tensor()
+            g.values[slot] = .Some(move f32_t)
+            set_typed_value(mut g, slot, move out_tt)
+        }
+        .Broadcast(x) | .Permute(x) => {
+            let src_tt = read_slot_typed(g, x.slot)?
+            let out_bytes = Vec.filled(out_n * esz, 0u8)
+            for i in 0..out_n {
+                let si = source_index(i, s.shape, s.left_strides)
+                typed_elem_copy(src_tt.bytes.view_of(), si, mut out_bytes.view_of_mut(), i, esz)
+            }
+            let out_tt = TypedTensor { dims: out_shape, dtype: dt, bytes: out_bytes }
+            let f32_t = out_tt.to_tensor()
+            g.values[slot] = .Some(move f32_t)
+            set_typed_value(mut g, slot, move out_tt)
+        }
+        .Slice { x, axis, start, len, stride } => {
+            let src_tt = read_slot_typed(g, x.slot)?
+            let (_, outer, src_axis, inner) =
+                slice_layout(g.steps[x.slot].shape, axis, start, len, stride)?
+            let out_bytes = Vec.filled(out_n * esz, 0u8)
+            let src_stride = src_axis * inner
+            let dst_stride = len * inner
+            for o in 0..outer {
+                let sb = o * src_stride
+                let db = o * dst_stride
+                for j in 0..len {
+                    let s_row = sb + (start + j * stride) * inner
+                    let d_row = db + j * inner
+                    for k in 0..inner {
+                        typed_elem_copy(src_tt.bytes.view_of(), s_row + k, mut out_bytes.view_of_mut(), d_row + k, esz)
+                    }
+                }
+            }
+            let out_tt = TypedTensor { dims: out_shape, dtype: dt, bytes: out_bytes }
+            let f32_t = out_tt.to_tensor()
+            g.values[slot] = .Some(move f32_t)
+            set_typed_value(mut g, slot, move out_tt)
+        }
+        .Concat(a, b, axis) => {
+            let att = read_slot_typed(g, a.slot)?
+            let btt = read_slot_typed(g, b.slot)?
+            let (_, outer, a_axis, b_axis, inner) =
+                concat_layout(g.steps[a.slot].shape, g.steps[b.slot].shape, axis)?
+            let out_bytes = Vec.filled(out_n * esz, 0u8)
+            let a_stride = a_axis * inner
+            let b_stride = b_axis * inner
+            let d_stride = (a_axis + b_axis) * inner
+            for o in 0..outer {
+                let ab = o * a_stride
+                let bb = o * b_stride
+                let db = o * d_stride
+                for k in 0..a_stride {
+                    typed_elem_copy(att.bytes.view_of(), ab + k, mut out_bytes.view_of_mut(), db + k, esz)
+                }
+                for k in 0..b_stride {
+                    typed_elem_copy(btt.bytes.view_of(), bb + k, mut out_bytes.view_of_mut(), db + a_stride + k, esz)
+                }
+            }
+            let out_tt = TypedTensor { dims: out_shape, dtype: dt, bytes: out_bytes }
+            let f32_t = out_tt.to_tensor()
+            g.values[slot] = .Some(move f32_t)
+            set_typed_value(mut g, slot, move out_tt)
+        }
+        _ => fail .UnsupportedOp
+    }
+}
+
+/// Unified out-of-line executor for all extended ops (Cast, QuantizedMatmul, SparseMatmul,
+/// Structured24Matmul, Linalg, Fft, Unfold3d/Fold3d, AuxOutput, Control Flow, and native I64/Bool ops).
+/// Kept `@inline(never)` so the hot `f32` CPU benchmark schedule never bloats or allocates.
+@inline(never)
+priv fn exec_extended_step(mut g: Graph, slot: u64) needs { blas.Blas } fails { Error } {
+    let op = g.steps[slot].op
+    match op {
+        .Cast(x, dst_dt) => {
+            let src_tt = read_slot_typed(g, x.slot)?
+            let casted = src_tt.cast(dst_dt)
+            let f32_t = casted.to_tensor()
+            g.values[slot] = .Some(move f32_t)
+            set_typed_value(mut g, slot, move casted)
+        }
+        .QuantizedMatmul { x, weight, transpose_w } => {
+            let dst = take_buf(mut g, slot)?
+            let outcome = try exec_quantized_matmul(
+                g, x, weight, transpose_w, mut dst.values.view_of_mut(),
+            )
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        .SparseMatmul { sparse, dense, transpose_s } => {
+            let dst = take_buf(mut g, slot)?
+            let outcome = try exec_sparse_matmul(
+                g, sparse, dense, transpose_s, mut dst.values.view_of_mut(),
+            )
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        .Structured24Matmul { x, weight, transpose_w } => {
+            let dst = take_buf(mut g, slot)?
+            let outcome = try exec_s24_matmul(
+                g, x, weight, transpose_w, mut dst.values.view_of_mut(),
+            )
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        .Linalg { a, b, op: lop } => {
+            exec_linalg_step(mut g, slot, a, b, lop)?
+        }
+        .Fft { x, op: fop, axis } => {
+            let xt = value_at_slot(g.values, x.slot)?.to_owned()
+            let dst = take_buf(mut g, slot)?
+            let outcome = try exec_fft_step(xt, fop, axis, mut dst.values.view_of_mut())
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+        .Unfold3d(x, w) => {
+            let dst = take_buf(mut g, slot)?
+            unfold3d_into(
+                value_at_slot(g.values, x.slot)?,
+                g.steps[slot].shape,
+                w,
+                mut dst.values.view_of_mut(),
+            )
+            g.values[slot] = .Some(move dst)
+        }
+        .Fold3d(x, w) => {
+            let dst = take_buf(mut g, slot)?
+            fold3d_into(
+                value_at_slot(g.values, x.slot)?,
+                g.steps[slot].shape,
+                w,
+                mut dst.values.view_of_mut(),
+            )
+            g.values[slot] = .Some(move dst)
+        }
+        .AuxOutput(primary, idx) => {
+            if primary.slot >= g.aux_outputs.len() || idx >= g.aux_outputs[primary.slot].len() {
+                fail .NotEvaluated
+            }
+            let src = g.aux_outputs[primary.slot][idx]
+            let dst = take_buf(mut g, slot)?
+            let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src.data())
+            g.values[slot] = .Some(move dst)
+        }
+        .Cond(id) => exec_cond_step(mut g, slot, id)?
+        .WhileLoop(id) => exec_while_step(mut g, slot, id)?
+        .WhileLoopBwd(id) => exec_while_bwd_step(mut g, slot, id)?
+        .WhileLoopJvp(id) => exec_while_jvp_step(mut g, slot, id)?
+        .Scan(id) => exec_scan_step(mut g, slot, id)?
+        .ScanBwd(id) => exec_scan_bwd_step(mut g, slot, id)?
+        .ScanJvp(id) => exec_scan_jvp_step(mut g, slot, id)?
+        .Gather(_, _, _) | .ScatterAdd(_, _, _, _)
+        | .IndexSelect(_, _, _) | .IndexAdd(_, _, _, _) => {
+            exec_typed_gather_index(mut g, slot)?
+        }
+        .Select(cond, a, b) => {
+            let mask = read_slot_bool_mask(g, cond.slot)?
+            let dst = take_buf(mut g, slot)?
+            let ad = value_at_slot(g.values, a.slot)?.data()
+            let bd = value_at_slot(g.values, b.slot)?.data()
+            for i in 0..dst.values.len() {
+                dst.values[i] = if mask[i] { ad[i] } else { bd[i] }
+            }
+            let out_dt = g.steps[slot].dtype
+            if out_dt != .F32 {
+                let att = read_slot_typed(g, a.slot)?
+                let btt = read_slot_typed(g, b.slot)?
+                let esz = out_dt.byte_size()
+                let out_bytes = Vec.filled(mask.len() * esz, 0u8)
+                for i in 0..mask.len() {
+                    if mask[i] {
+                        typed_elem_copy(att.bytes.view_of(), i, mut out_bytes.view_of_mut(), i, esz)
+                    } else {
+                        typed_elem_copy(btt.bytes.view_of(), i, mut out_bytes.view_of_mut(), i, esz)
+                    }
+                }
+                set_typed_value(
+                    mut g,
+                    slot,
+                    TypedTensor { dims: g.steps[slot].shape.clone(), dtype: out_dt, bytes: out_bytes },
+                )
+            }
+            g.values[slot] = .Some(move dst)
+        }
+        .Binary(a, b, bop) => {
+            if g.steps[a.slot].dtype is .F64 || g.steps[b.slot].dtype is .F64 {
+                exec_typed_cmp_f64(mut g, slot, a, b, bop)?
+            } else if g.steps[a.slot].dtype is .I64 | .I32 | .Bool
+                || g.steps[b.slot].dtype is .I64 | .I32 | .Bool {
+                exec_typed_cmp_i64(mut g, slot, a, b, bop)?
+            } else {
+                let dst = take_buf(mut g, slot)?
+                let outcome = try execute(g.steps[slot], g.values, mut dst)
+                g.values[slot] = .Some(move dst)
+                outcome?
+            }
+        }
+        .Reshape(_) | .Broadcast(_) | .Permute(_) | .Slice { .. } | .Concat(_, _, _) => {
+            if g.steps[slot].dtype != .F32 {
+                exec_typed_layout(mut g, slot)?
+            } else {
+                let dst = take_buf(mut g, slot)?
+                let outcome = try execute(g.steps[slot], g.values, mut dst)
+                g.values[slot] = .Some(move dst)
+                outcome?
+            }
+        }
+        _ => {
+            let dst = take_buf(mut g, slot)?
+            let outcome = try execute(g.steps[slot], g.values, mut dst)
+            g.values[slot] = .Some(move dst)
+            outcome?
+        }
+    }
+}

@@ -1,0 +1,217 @@
+/// Unit tests and finite-difference gradchecks for true runtime control-flow subgraph IR
+/// (`Op.Cond`, `Op.WhileLoop`, `Op.Scan`): lazy branch evaluation, dynamic early exit,
+/// compact O(1)-IR scanning, nested control flow, VJP, and JVP.
+namespace heme
+
+test "Op.Cond evaluates ONLY the taken branch (skips untaken errors/NaNs in forward and backward)" {
+    let g = Graph.new()
+    let pred = g.bool_input([], [true])?
+    let x = g.input(Tensor.new([3], [1.0, 2.0, 3.0])?)
+    let w = g.parameter(Tensor.new([3], [0.5, -1.0, 2.0])?)
+    // Untaken branch uses an out-of-bounds index AND a 0/0 NaN!
+    let bad_idx = g.i64_constant(IndexTensor.new([3], [99, 0, 0])?)?
+
+    let y = g.cond_lazy(
+        pred,
+        { mut g => g.mul(x, w)? },
+        { mut g =>
+            let oob = g.gather(x, bad_idx, 0)?
+            let nan_val = g.div(g.scalar(0.0), g.scalar(0.0))?
+            g.add(oob, nan_val)?
+        },
+    )?
+    let loss = g.sum(g.square(y)?)?
+    let grads = g.backward(loss)?
+    let dir = g.constant(Tensor.new([3], [0.3, -0.5, 0.2])?)
+    let jvp_y = g.jvp_one(y, x, dir)?
+
+    // Pred = true: false branch MUST NEVER execute (otherwise gather fails OutOfBounds & NaN poisons grad!).
+    g.forward()?
+    assert g.cond_eval_counts(y)? == (1, 0)
+    assert g.read(y)?.data().eq([0.5, -2.0, 6.0])
+    assert g.read(grads.get(x)?)?.data().eq([0.5, 4.0, 24.0])
+    assert g.read(grads.get(w)?)?.data().eq([1.0, -8.0, 36.0])
+    assert_close_f32(g.read(jvp_y)?.data(), [0.15, 0.5, 0.4], 1e-5)
+
+    // Flipping pred to false NOW triggers the false branch's OOB error, proving laziness!
+    g.typed_assign(pred, TypedTensor.from_bool([], [false])?)?
+    assert (try g.forward()) is .Err(.OutOfBounds)
+
+    // Two safe branches verify exact (true_count, false_count) telemetry and nested conds.
+    let g2 = Graph.new()
+    let p1 = g2.data(Tensor.scalar(1.0))
+    let p2 = g2.data(Tensor.scalar(0.0))
+    let u = g2.input(Tensor.new([2], [2.0, -3.0])?)
+    let out2 = g2.cond(
+        p1,
+        { mut g =>
+            g.cond(
+                p2,
+                { mut g => g.mul(u, g.scalar(10.0))? },
+                { mut g => g.mul(u, g.scalar(3.0))? },
+            )?
+        },
+        { mut g => g.neg(u)? },
+    )?
+    let l2 = g2.sum(g2.square(out2)?)?
+    let du2 = g2.backward(l2)?.get(u)?
+    g2.forward()?
+    assert g2.cond_eval_counts(out2)? == (1, 0)
+    assert g2.read(out2)?.data().eq([6.0, -9.0])
+    gradcheck(mut g2, l2, u, du2)?
+    let (true_after_gc, false_after_gc) = g2.cond_eval_counts(out2)?
+    assert true_after_gc > 1 && false_after_gc == 0
+
+    g2.assign(p1, Tensor.scalar(0.0))?
+    g2.forward()?
+    assert g2.cond_eval_counts(out2)? == (true_after_gc, 1)
+    assert g2.read(out2)?.data().eq([-2.0, 3.0])
+    gradcheck(mut g2, l2, u, du2)?
+
+    // Multi-output cond_many VJP when loss depends ONLY on aux output 1 (primary unused!).
+    let g3 = Graph.new()
+    let p3 = g3.bool_input([], [false])?
+    let v3 = g3.input(Tensor.new([2], [1.5, -2.0])?)
+    let outs3 = g3.cond_many(
+        p3,
+        { mut g => [g.add(v3, g.scalar(1.0))?, g.mul(v3, g.scalar(4.0))?] },
+        { mut g => [g.sub(v3, g.scalar(1.0))?, g.mul(v3, g.scalar(-3.0))?] },
+    )?
+    let l3 = g3.sum(g3.square(outs3[1])?)?
+    let dv3 = g3.backward(l3)?.get(v3)?
+    g3.forward()?
+    assert g3.read(outs3[1])?.data().eq([-4.5, 6.0])
+    gradcheck(mut g3, l3, v3, dv3)?
+}
+
+test "Op.WhileLoop exits early at dynamic runtime trip count without executing unused iterations" {
+    // Table has length 3. If iteration 3 ever executed, index_select at step=3 would fail OutOfBounds!
+    let g = Graph.new()
+    let table = g.constant(Tensor.new([3], [1.5, -0.5, 2.0])?)
+    let x0 = g.input(Tensor.scalar(1.0))
+    let w = g.parameter(Tensor.scalar(1.25))
+    let limit = g.data(Tensor.scalar(2.0))
+    let step0 = g.scalar(0.0)
+
+    let steps_before = g.steps().len()
+    let out = g.while_loop_dynamic(
+        [x0, step0],
+        20,
+        { mut g, st => g.lt(st[1], limit)? },
+        { mut g, st =>
+            let idx = g.reshape(st[1], [1])?
+            let elem = g.reshape(g.index_select(table, idx, 0)?, [])?
+            let nx = g.add(g.mul(st[0], w)?, elem)?
+            let ns = g.add(st[1], g.scalar(1.0))?
+            [nx, ns]
+        },
+    )?
+    // Compact O(1) outer IR regardless of max_iters = 20!
+    assert g.steps().len() - steps_before == 2
+
+    let x_out = out[0]
+    let grads = g.backward(x_out)?
+    let dx_dir = g.constant(Tensor.scalar(0.7))
+    let dw_dir = g.constant(Tensor.scalar(-0.4))
+    let jvp_out = g.jvp(x_out, [(x0, dx_dir), (w, dw_dir)])?.get(x_out)?
+
+    // limit = 2: runs ONLY 2 iterations (never hits table[3] OOB!).
+    // t=0: 1.0 * 1.25 + 1.5 = 2.75
+    // t=1: 2.75 * 1.25 - 0.5 = 2.9375
+    g.forward()?
+    assert g.while_last_iters(x_out)? == 2
+    assert (g.read(x_out)?.item()? - 2.9375).abs() < 1e-5
+    let dual = g.read(grads.get(x0)?)?.item()?.to_f64() * 0.7
+        + g.read(grads.get(w)?)?.item()?.to_f64() * -0.4
+    assert (dual - g.read(jvp_out)?.item()?.to_f64()).abs() < 1e-4
+    gradcheck(mut g, x_out, x0, grads.get(x0)?)?
+    gradcheck(mut g, x_out, w, grads.get(w)?)?
+
+    // limit = 3: runs 3 iterations cleanly.
+    g.assign(limit, Tensor.scalar(3.0))?
+    g.forward()?
+    assert g.while_last_iters(x_out)? == 3
+    gradcheck(mut g, x_out, x0, grads.get(x0)?)?
+    gradcheck(mut g, x_out, w, grads.get(w)?)?
+
+    // limit = 0: runs 0 iterations -> x_out == x0, dx/dx0 == 1, dx/dw == 0.
+    g.assign(limit, Tensor.scalar(0.0))?
+    g.forward()?
+    assert g.while_last_iters(x_out)? == 0
+    assert g.read(x_out)?.item()? == 1.0
+    assert g.read(grads.get(x0)?)?.item()? == 1.0
+    assert g.read(grads.get(w)?)?.item()? == 0.0
+    assert (g.read(jvp_out)?.item()? - 0.7).abs() < 1e-5
+
+    // limit = 4: iteration 3 accesses table[3] -> OutOfBounds!
+    g.assign(limit, Tensor.scalar(4.0))?
+    assert (try g.forward()) is .Err(.OutOfBounds)
+}
+
+test "Op.Scan stores a single compact body subgraph (O(1) IR for any T) with exact VJP and JVP" {
+    // Compare outer graph size for T=4 vs T=64: MUST be identical O(1)!
+    let g_small = Graph.new()
+    let c_s = g_small.input(Tensor.zeros([2])?)
+    let x_s = g_small.input(Tensor.ones([4, 2])?)
+    let w_s = g_small.parameter(Tensor.new([2, 2], [0.4, -0.2, 0.3, 0.5])?)
+    let (fc_s, _) = g_small.scan_compact(c_s, x_s, 0) { mut g, carry, xt =>
+        let nxt = g.tanh(g.add(g.matmul(carry, w_s)?, xt)?)?
+        (nxt, nxt)
+    }?
+
+    let g_big = Graph.new()
+    let c_b = g_big.input(Tensor.zeros([2])?)
+    let x_b = g_big.input(Tensor.ones([64, 2])?)
+    let w_b = g_big.parameter(Tensor.new([2, 2], [0.4, -0.2, 0.3, 0.5])?)
+    let (fc_b, ys_b) = g_big.scan_compact(c_b, x_b, 0) { mut g, carry, xt =>
+        let nxt = g.tanh(g.add(g.matmul(carry, w_b)?, xt)?)?
+        (nxt, nxt)
+    }?
+    assert g_small.steps().len() == g_big.steps().len()
+    assert g_small.scan_body_step_count(fc_s)? == g_big.scan_body_step_count(fc_b)?
+    g_big.forward()?
+    assert g_big.read(ys_b)?.shape().eq([64, 2])
+
+    // Nonlinear recurrent scan along axis 1 on [B=2, T=5, D=3]: full VJP gradcheck & JVP duality,
+    // including constant (untracked) init_carry so gradients still propagate across all T steps!
+    let rng = std.rand.seeded(827)
+    let g = Graph.new()
+    let c0 = g.constant(Tensor.zeros([2, 3])?)
+    let xs = g.input(Tensor.uniform([2, 5, 3], -0.6, 0.6, mut rng)?)
+    let wh = g.parameter(Tensor.uniform([3, 3], -0.4, 0.4, mut rng)?)
+    let b = g.parameter(Tensor.uniform([1, 3], -0.2, 0.2, mut rng)?)
+
+    let (fc, ys) = g.scan(c0, xs, 1) { mut g, carry, xt =>
+        let h = g.tanh(g.add(g.add(g.matmul(carry, wh)?, xt)?, b)?)?
+        let y = g.silu(h)?
+        (h, y)
+    }?
+    // Case A: loss depends ONLY on ys (AuxOutput 0, NOT primary fc!).
+    let loss_ys = g.sum(g.square(ys)?)?
+    let d_ys = g.backward(loss_ys)?
+    let dir_xs = g.constant(Tensor.uniform([2, 5, 3], -0.5, 0.5, mut rng)?)
+    let dir_wh = g.constant(Tensor.uniform([3, 3], -0.5, 0.5, mut rng)?)
+    let jvp_ys = g.jvp(loss_ys, [(xs, dir_xs), (wh, dir_wh)])?.get(loss_ys)?
+    g.forward()?
+    let dual_ys = test_dot_f64(g.read(d_ys.get(xs)?)?.data(), g.read(dir_xs)?.data())
+        + test_dot_f64(g.read(d_ys.get(wh)?)?.data(), g.read(dir_wh)?.data())
+    assert (dual_ys - g.read(jvp_ys)?.item()?.to_f64()).abs() < 1e-3
+    gradcheck_tol(mut g, loss_ys, xs, d_ys.get(xs)?, 0.002, 0.005)?
+    gradcheck_tol(mut g, loss_ys, wh, d_ys.get(wh)?, 0.002, 0.005)?
+    gradcheck_tol(mut g, loss_ys, b, d_ys.get(b)?, 0.002, 0.005)?
+
+    // Case B: loss depends ONLY on fc, with tracked init_carry!
+    let g2 = Graph.new()
+    let c2 = g2.input(Tensor.uniform([2, 3], -0.5, 0.5, mut rng)?)
+    let xs2 = g2.input(Tensor.uniform([2, 4, 3], -0.5, 0.5, mut rng)?)
+    let wh2 = g2.parameter(Tensor.uniform([3, 3], -0.4, 0.4, mut rng)?)
+    let (fc2, _) = g2.scan(c2, xs2, 1) { mut g, carry, xt =>
+        let h = g.tanh(g.add(g.matmul(carry, wh2)?, xt)?)?
+        (h, h)
+    }?
+    let loss_fc = g2.sum(g2.square(fc2)?)?
+    let d_fc = g2.backward(loss_fc)?
+    gradcheck_tol(mut g2, loss_fc, c2, d_fc.get(c2)?, 0.002, 0.005)?
+    gradcheck_tol(mut g2, loss_fc, xs2, d_fc.get(xs2)?, 0.002, 0.005)?
+    gradcheck_tol(mut g2, loss_fc, wh2, d_fc.get(wh2)?, 0.002, 0.005)?
+}

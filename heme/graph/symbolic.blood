@@ -1,0 +1,953 @@
+/// Symbolic shape algebra (`SymDim`, `SymbolicShape`), symbolic graph IR (`SymbolicGraph`),
+/// and bucketed static-graph compilation cache (`BucketPolicy`, `ShapeBucketCache`).
+namespace heme
+
+// --- Symbolic dimension algebra ---
+
+/// Symbolic tensor dimension supporting static sizes, named variables, and arithmetic expressions.
+@derive(Eq, Show)
+pub enum SymDim {
+    Static(u64)
+    Sym(str)
+    Add(SymDim, SymDim)
+    Mul(SymDim, SymDim)
+    Div(SymDim, SymDim)
+}
+
+pub fn SymDim.static_dim(n: u64) -> SymDim { .Static(n) }
+
+pub fn SymDim.sym(name: str) -> SymDim { .Sym(name.clone()) }
+
+/// Symbolic addition with constant folding and identity simplification.
+pub fn SymDim.add(a: SymDim, b: SymDim) -> SymDim {
+    match (a, b) {
+        (.Static(x), .Static(y)) => .Static(sat_add_u64(x, y))
+        (.Static(0), rhs) => rhs.clone()
+        (lhs, .Static(0)) => lhs.clone()
+        (lhs, rhs) => .Add(lhs.clone(), rhs.clone())
+    }
+}
+
+/// Symbolic multiplication with constant folding and identity simplification.
+pub fn SymDim.mul(a: SymDim, b: SymDim) -> SymDim {
+    match (a, b) {
+        (.Static(x), .Static(y)) => .Static(sat_mul_u64(x, y))
+        (.Static(0), _) | (_, .Static(0)) => .Static(0)
+        (.Static(1), rhs) => rhs.clone()
+        (lhs, .Static(1)) => lhs.clone()
+        (lhs, rhs) => .Mul(lhs.clone(), rhs.clone())
+    }
+}
+
+/// Symbolic integer floor division with constant folding and `/ 1` simplification.
+pub fn SymDim.div(a: SymDim, b: SymDim) -> SymDim fails { Error } {
+    if b is .Static(0) { fail .InvalidHyperparameter }
+    match (a, b) {
+        (.Static(x), .Static(y)) => .Static(x / y)
+        (lhs, .Static(1)) => lhs.clone()
+        (lhs, rhs) => .Div(lhs.clone(), rhs.clone())
+    }
+}
+
+pub fn SymDim.is_static(d: SymDim) -> bool {
+    match d {
+        .Static(_) => true
+        .Sym(_) => false
+        .Add(a, b) | .Mul(a, b) | .Div(a, b) => a.is_static() && b.is_static()
+    }
+}
+
+/// Evaluates `d` under concrete symbol bindings `env`.
+pub fn SymDim.eval(d: SymDim, env: Map<str, u64>) -> u64 fails { Error } {
+    match d {
+        .Static(n) => n
+        .Sym(name) => {
+            let .Some(v) = env.get_cloned(name) else { fail .UnknownParameter }
+            v
+        }
+        .Add(a, b) => {
+            let av = a.eval(env)?
+            let bv = b.eval(env)?
+            if av > std.u64.MAX - bv { fail .ShapeOverflow }
+            av + bv
+        }
+        .Mul(a, b) => {
+            let av = a.eval(env)?
+            let bv = b.eval(env)?
+            if av > 0 && bv > std.u64.MAX / av { fail .ShapeOverflow }
+            av * bv
+        }
+        .Div(a, b) => {
+            let av = a.eval(env)?
+            let bv = b.eval(env)?
+            if bv == 0 { fail .InvalidHyperparameter }
+            av / bv
+        }
+    }
+}
+
+priv fn sym_collect_names(d: SymDim, mut seen: Set<str>, mut out: Vec<str>) {
+    match d {
+        .Static(_) => {}
+        .Sym(name) => {
+            if seen.insert(name.clone()) { out.push(name.clone()) }
+        }
+        .Add(a, b) | .Mul(a, b) | .Div(a, b) => {
+            sym_collect_names(a, mut seen, mut out)
+            sym_collect_names(b, mut seen, mut out)
+        }
+    }
+}
+
+/// Returns all distinct symbol names referenced by `d` in encounter order.
+pub fn SymDim.symbols(d: SymDim) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    sym_collect_names(d, mut seen, mut out)
+    out
+}
+
+pub fn SymDim.to_string(d: SymDim) -> str {
+    match d {
+        .Static(n) => "$n"
+        .Sym(name) => name.clone()
+        .Add(a, b) => "(${a.to_string()} + ${b.to_string()})"
+        .Mul(a, b) => "(${a.to_string()} * ${b.to_string()})"
+        .Div(a, b) => "(${a.to_string()} / ${b.to_string()})"
+    }
+}
+
+// --- Symbolic shapes and shape-inference rules ---
+
+/// Tensor shape whose axes may be static integers or symbolic `SymDim` expressions.
+@derive(Eq, Show)
+pub struct SymbolicShape {
+    pub dims: Vec<SymDim>
+}
+
+pub fn SymbolicShape.new(move dims: Vec<SymDim>) -> SymbolicShape {
+    SymbolicShape { dims }
+}
+
+pub fn SymbolicShape.from_static(dims: [u64]) -> SymbolicShape {
+    SymbolicShape { dims: [.Static(d) for d in dims] }
+}
+
+pub fn SymbolicShape.rank(s: SymbolicShape) -> u64 { s.dims.len() }
+
+pub fn SymbolicShape.symbols(s: SymbolicShape) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for d in s.dims { sym_collect_names(d, mut seen, mut out) }
+    out
+}
+
+/// Evaluates all axes under `env` and validates positive dimensions and addressable size.
+pub fn SymbolicShape.eval(s: SymbolicShape, env: Map<str, u64>) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = Vec.with_capacity(s.dims.len())
+    for d in s.dims { out.push(d.eval(env)?) }
+    let _ = elements(out.view_of())?
+    out
+}
+
+/// Unifies symbolic pattern `s` against concrete dimensions, inserting new symbol bindings
+/// into `env` and verifying consistency against existing bindings and static/compound axes.
+pub fn SymbolicShape.infer_bindings(
+    s: SymbolicShape,
+    concrete: [u64],
+    mut env: Map<str, u64>,
+) fails { Error } {
+    if s.dims.len() != concrete.len() {
+        fail .RankMismatch { expected: s.dims.len(), actual: concrete.len() }
+    }
+    // Pass 1: bind direct `Sym(name)` dimensions and check `Static(n)`.
+    for i in 0..s.dims.len() {
+        match s.dims[i] {
+            .Static(n) => {
+                if n != concrete[i] { fail .IncompatibleShapes }
+            }
+            .Sym(name) => {
+                if env.get_cloned(name) is .Some(prev) {
+                    if prev != concrete[i] { fail .IncompatibleShapes }
+                } else {
+                    if concrete[i] == 0 { fail .EmptyAxis(i) }
+                    env.insert(name.clone(), concrete[i])
+                }
+            }
+            _ => {}
+        }
+    }
+    // Pass 2: validate compound `Add`/`Mul`/`Div` expressions against resolved bindings.
+    for i in 0..s.dims.len() {
+        match s.dims[i] {
+            .Static(_) | .Sym(_) => {}
+            expr => {
+                let expected = expr.eval(env)?
+                if expected != concrete[i] { fail .IncompatibleShapes }
+            }
+        }
+    }
+}
+
+priv fn sym_broadcast_dim(a: SymDim, b: SymDim) -> SymDim fails { Error } {
+    if a == b { return a.clone() }
+    if a is .Static(1) { return b.clone() }
+    if b is .Static(1) { return a.clone() }
+    fail .IncompatibleShapes
+}
+
+/// Validates and infers the NumPy-broadcasted symbolic shape of `a` and `b`.
+pub fn SymbolicShape.broadcast(a: SymbolicShape, b: SymbolicShape) -> SymbolicShape fails { Error } {
+    let ra = a.dims.len()
+    let rb = b.dims.len()
+    let rank = std.num.max(ra, rb)
+    let out: Vec<SymDim> = Vec.with_capacity(rank)
+    for i in 0..rank {
+        let da: SymDim = if i + ra >= rank { a.dims[i + ra - rank].clone() } else { .Static(1) }
+        let db: SymDim = if i + rb >= rank { b.dims[i + rb - rank].clone() } else { .Static(1) }
+        out.push(sym_broadcast_dim(da, db)?)
+    }
+    SymbolicShape { dims: out }
+}
+
+/// Validates and infers the symbolic output shape of batched/2D/1D `matmul(a, b)`.
+pub fn SymbolicShape.matmul(a: SymbolicShape, b: SymbolicShape) -> SymbolicShape fails { Error } {
+    let ra = a.dims.len()
+    let rb = b.dims.len()
+    if ra == 0 || rb == 0 { fail .IncompatibleShapes }
+    if ra == 1 && rb == 1 {
+        if a.dims[0] != b.dims[0] { fail .IncompatibleShapes }
+        return SymbolicShape { dims: [] }
+    }
+    if ra == 1 {
+        let k = a.dims[0].clone()
+        if b.dims[rb - 2] != k { fail .IncompatibleShapes }
+        let out: Vec<SymDim> = Vec.with_capacity(rb - 1)
+        for i in 0..rb - 2 { out.push(b.dims[i].clone()) }
+        out.push(b.dims[rb - 1].clone())
+        return SymbolicShape { dims: out }
+    }
+    if rb == 1 {
+        let k = b.dims[0].clone()
+        if a.dims[ra - 1] != k { fail .IncompatibleShapes }
+        let out: Vec<SymDim> = Vec.with_capacity(ra - 1)
+        for i in 0..ra - 1 { out.push(a.dims[i].clone()) }
+        return SymbolicShape { dims: out }
+    }
+    if a.dims[ra - 1] != b.dims[rb - 2] { fail .IncompatibleShapes }
+    let batch_a = SymbolicShape { dims: a.dims[0..ra - 2].to_vec() }
+    let batch_b = SymbolicShape { dims: b.dims[0..rb - 2].to_vec() }
+    let merged = SymbolicShape.broadcast(batch_a, batch_b)?
+    let out = merged.dims
+    out.push(a.dims[ra - 2].clone())
+    out.push(b.dims[rb - 1].clone())
+    SymbolicShape { dims: out }
+}
+
+pub fn SymbolicShape.transpose(a: SymbolicShape) -> SymbolicShape fails { Error } {
+    let r = a.dims.len()
+    if r < 2 { fail .RankMismatch { expected: 2, actual: r } }
+    let out = a.dims.clone()
+    out.swap(r - 2, r - 1)
+    SymbolicShape { dims: out }
+}
+
+pub fn SymbolicShape.permute(a: SymbolicShape, axes: [u64]) -> SymbolicShape fails { Error } {
+    let r = a.dims.len()
+    if axes.len() != r { fail .RankMismatch { expected: r, actual: axes.len() } }
+    let seen = Vec.filled(r, false)
+    let out: Vec<SymDim> = Vec.with_capacity(r)
+    for ax in axes {
+        if ax >= r || seen[ax] { fail .InvalidPermutation }
+        seen[ax] = true
+        out.push(a.dims[ax].clone())
+    }
+    SymbolicShape { dims: out }
+}
+
+pub fn SymbolicShape.reduce(a: SymbolicShape, axis: Option<u64>) -> SymbolicShape fails { Error } {
+    match axis {
+        .None => SymbolicShape { dims: [] }
+        .Some(ax) => {
+            if ax >= a.dims.len() { fail .InvalidAxis { axis: ax, rank: a.dims.len() } }
+            let out = a.dims.clone()
+            out[ax] = .Static(1)
+            SymbolicShape { dims: out }
+        }
+    }
+}
+
+pub fn SymbolicShape.concat(
+    a: SymbolicShape,
+    b: SymbolicShape,
+    axis: u64,
+) -> SymbolicShape fails { Error } {
+    let r = a.dims.len()
+    if b.dims.len() != r { fail .RankMismatch { expected: r, actual: b.dims.len() } }
+    if axis >= r { fail .InvalidAxis { axis, rank: r } }
+    let out: Vec<SymDim> = Vec.with_capacity(r)
+    for i in 0..r {
+        if i == axis {
+            out.push(SymDim.add(a.dims[i], b.dims[i]))
+        } else {
+            if a.dims[i] != b.dims[i] { fail .IncompatibleShapes }
+            out.push(a.dims[i].clone())
+        }
+    }
+    SymbolicShape { dims: out }
+}
+
+pub fn SymbolicShape.numel_dim(s: SymbolicShape) -> SymDim {
+    let acc: SymDim = .Static(1)
+    for d in s.dims { acc = SymDim.mul(acc, d) }
+    acc
+}
+
+pub fn SymbolicShape.to_string(s: SymbolicShape) -> str {
+    let out = "["
+    for i in 0..s.dims.len() {
+        if i > 0 { out.push(", ") }
+        out.push(s.dims[i].to_string())
+    }
+    out.push("]")
+    out
+}
+
+// --- Bucketing policy ---
+
+/// Dimension bucketing strategy used by `ShapeBucketCache` to avoid per-shape recompilation thrash.
+pub enum BucketPolicy {
+    /// Compile for the exact concrete dimension (no padding).
+    Exact
+    /// Round up to the smallest power of two `>= max(dim, min_size)`.
+    PowerOfTwo { min_size: u64 = 1 }
+    /// Round up to the smallest positive multiple of `step`.
+    MultipleOf(u64)
+    /// Round up to the smallest bucket in `buckets` that is `>= dim` (or `dim` if larger than all).
+    Custom(Vec<u64>)
+}
+
+/// Maps concrete positive dimension `dim` to its bucketed target size under `policy`.
+pub fn BucketPolicy.bucket_dim(policy: BucketPolicy, dim: u64) -> u64 fails { Error } {
+    if dim == 0 { fail .EmptyAxis(0) }
+    match policy {
+        .Exact => dim
+        .PowerOfTwo { min_size } => {
+            let floor_v = std.num.max(dim, std.num.max(min_size, 1))
+            let p: u64 = 1
+            while p < floor_v {
+                if p > std.u64.MAX / 2 { fail .ShapeOverflow }
+                p = p << 1
+            }
+            p
+        }
+        .MultipleOf(step) => {
+            if step == 0 { fail .InvalidHyperparameter }
+            let rem = dim % step
+            if rem == 0 {
+                dim
+            } else {
+                let add = step - rem
+                if dim > std.u64.MAX - add { fail .ShapeOverflow }
+                dim + add
+            }
+        }
+        .Custom(buckets) => {
+            let best: Option<u64> = .None
+            for b in buckets {
+                if b >= dim {
+                    best = match best {
+                        .Some(prev) => .Some(std.num.min(prev, b))
+                        .None => .Some(b)
+                    }
+                }
+            }
+            match best {
+                .Some(b) => b
+                .None => dim
+            }
+        }
+    }
+}
+
+// --- Symbolic computation graph IR ---
+
+/// Opaque node handle inside a `SymbolicGraph`.
+@derive(Copy, Eq, Show)
+pub struct SymNode {
+    priv slot: u64
+    priv id: u64
+}
+
+pub fn SymNode.index(n: SymNode) -> u64 { n.slot }
+
+priv enum SymOp {
+    Input(u64)
+    Parameter(u64)
+    Constant(u64)
+    Unary(SymNode, Unary)
+    Binary(SymNode, SymNode, Binary)
+    Matmul(SymNode, SymNode)
+    Reshape(SymNode)
+    Transpose(SymNode)
+    Permute(SymNode, Vec<u64>)
+    Reduce(SymNode, Reduction, Option<u64>)
+    LogSoftmax(SymNode, u64)
+    Concat(SymNode, SymNode, u64)
+}
+
+priv struct SymStep {
+    priv node: SymNode
+    priv op: SymOp
+    priv shape: SymbolicShape
+}
+
+/// Symbolic computation graph validating symbolic shape rules at trace time and lowering
+/// to concrete static `Graph` instances via `bind` or bucketed `ShapeBucketCache`.
+pub struct SymbolicGraph {
+    priv steps: Vec<SymStep>
+    priv input_nodes: Vec<SymNode>
+    priv param_values: Vec<Tensor>
+    priv const_values: Vec<Tensor>
+    priv outputs: Vec<SymNode>
+}
+
+pub fn SymbolicGraph.new() -> SymbolicGraph {
+    SymbolicGraph {
+        steps: [],
+        input_nodes: [],
+        param_values: [],
+        const_values: [],
+        outputs: [],
+    }
+}
+
+priv fn sg_check(sg: SymbolicGraph, n: SymNode) -> view SymStep from { sg } fails { Error } {
+    if n.slot >= sg.steps.len() || sg.steps[n.slot].node != n { fail .ForeignNode }
+    sg.steps[n.slot]
+}
+
+priv fn sg_push(mut sg: SymbolicGraph, move op: SymOp, move shape: SymbolicShape) -> SymNode {
+    let slot = sg.steps.len()
+    let node = SymNode { slot, id: std.sync.next_unique_id() }
+    sg.steps.push(SymStep { node, op, shape })
+    node
+}
+
+pub fn SymbolicGraph.shape(sg: SymbolicGraph, n: SymNode) -> view SymbolicShape from { sg } fails { Error } {
+    sg_check(sg, n)?.shape
+}
+
+pub fn SymbolicGraph.input(mut sg: SymbolicGraph, move shape: SymbolicShape) -> SymNode {
+    let idx = sg.input_nodes.len()
+    let node = sg_push(mut sg, .Input(idx), move shape)
+    sg.input_nodes.push(node)
+    node
+}
+
+pub fn SymbolicGraph.parameter(mut sg: SymbolicGraph, move value: Tensor) -> SymNode {
+    let sh = SymbolicShape.from_static(value.shape())
+    let idx = sg.param_values.len()
+    sg.param_values.push(move value)
+    sg_push(mut sg, .Parameter(idx), move sh)
+}
+
+pub fn SymbolicGraph.constant(mut sg: SymbolicGraph, move value: Tensor) -> SymNode {
+    let sh = SymbolicShape.from_static(value.shape())
+    let idx = sg.const_values.len()
+    sg.const_values.push(move value)
+    sg_push(mut sg, .Constant(idx), move sh)
+}
+
+pub fn SymbolicGraph.scalar(mut sg: SymbolicGraph, v: f32) -> SymNode {
+    sg.constant(Tensor.scalar(v))
+}
+
+pub fn SymbolicGraph.unary(mut sg: SymbolicGraph, x: SymNode, op: Unary) -> SymNode fails { Error } {
+    let sh = sg_check(sg, x)?.shape.clone()
+    sg_push(mut sg, .Unary(x, op), move sh)
+}
+
+pub fn SymbolicGraph.binary(
+    mut sg: SymbolicGraph,
+    a: SymNode,
+    b: SymNode,
+    op: Binary,
+) -> SymNode fails { Error } {
+    let sa = sg_check(sg, a)?.shape.clone()
+    let sb = sg_check(sg, b)?.shape.clone()
+    let merged = SymbolicShape.broadcast(sa, sb)?
+    sg_push(mut sg, .Binary(a, b, op), move merged)
+}
+
+pub fn SymbolicGraph.add(mut sg: SymbolicGraph, a: SymNode, b: SymNode) -> SymNode fails { Error } {
+    sg.binary(a, b, .Add)?
+}
+
+pub fn SymbolicGraph.sub(mut sg: SymbolicGraph, a: SymNode, b: SymNode) -> SymNode fails { Error } {
+    sg.binary(a, b, .Sub)?
+}
+
+pub fn SymbolicGraph.mul(mut sg: SymbolicGraph, a: SymNode, b: SymNode) -> SymNode fails { Error } {
+    sg.binary(a, b, .Mul)?
+}
+
+pub fn SymbolicGraph.div(mut sg: SymbolicGraph, a: SymNode, b: SymNode) -> SymNode fails { Error } {
+    sg.binary(a, b, .Div)?
+}
+
+pub fn SymbolicGraph.relu(mut sg: SymbolicGraph, x: SymNode) -> SymNode fails { Error } {
+    sg.unary(x, .Relu)?
+}
+
+pub fn SymbolicGraph.gelu(mut sg: SymbolicGraph, x: SymNode) -> SymNode fails { Error } {
+    sg.unary(x, .Gelu)?
+}
+
+pub fn SymbolicGraph.silu(mut sg: SymbolicGraph, x: SymNode) -> SymNode fails { Error } {
+    sg.unary(x, .Silu)?
+}
+
+pub fn SymbolicGraph.tanh(mut sg: SymbolicGraph, x: SymNode) -> SymNode fails { Error } {
+    sg.unary(x, .Tanh)?
+}
+
+pub fn SymbolicGraph.sigmoid(mut sg: SymbolicGraph, x: SymNode) -> SymNode fails { Error } {
+    sg.unary(x, .Sigmoid)?
+}
+
+pub fn SymbolicGraph.matmul(mut sg: SymbolicGraph, a: SymNode, b: SymNode) -> SymNode fails { Error } {
+    let sa = sg_check(sg, a)?.shape.clone()
+    let sb = sg_check(sg, b)?.shape.clone()
+    let out = SymbolicShape.matmul(sa, sb)?
+    sg_push(mut sg, .Matmul(a, b), move out)
+}
+
+pub fn SymbolicGraph.reshape(
+    mut sg: SymbolicGraph,
+    x: SymNode,
+    move target: SymbolicShape,
+) -> SymNode fails { Error } {
+    let src = sg_check(sg, x)?.shape.clone()
+    let src_n = src.numel_dim()
+    let dst_n = target.numel_dim()
+    if src_n.is_static() && dst_n.is_static() && src_n != dst_n {
+        fail .IncompatibleShapes
+    }
+    sg_push(mut sg, .Reshape(x), move target)
+}
+
+pub fn SymbolicGraph.transpose(mut sg: SymbolicGraph, x: SymNode) -> SymNode fails { Error } {
+    let sh = SymbolicShape.transpose(sg_check(sg, x)?.shape.clone())?
+    sg_push(mut sg, .Transpose(x), move sh)
+}
+
+pub fn SymbolicGraph.permute(
+    mut sg: SymbolicGraph,
+    x: SymNode,
+    axes: [u64],
+) -> SymNode fails { Error } {
+    let sh = SymbolicShape.permute(sg_check(sg, x)?.shape.clone(), axes)?
+    sg_push(mut sg, .Permute(x, axes.to_vec()), move sh)
+}
+
+pub fn SymbolicGraph.reduce(
+    mut sg: SymbolicGraph,
+    x: SymNode,
+    op: Reduction,
+    axis: Option<u64>,
+) -> SymNode fails { Error } {
+    let sh = SymbolicShape.reduce(sg_check(sg, x)?.shape.clone(), axis)?
+    sg_push(mut sg, .Reduce(x, op, axis), move sh)
+}
+
+pub fn SymbolicGraph.sum_axis(mut sg: SymbolicGraph, x: SymNode, axis: u64) -> SymNode fails { Error } {
+    sg.reduce(x, .Sum, .Some(axis))?
+}
+
+pub fn SymbolicGraph.mean_axis(mut sg: SymbolicGraph, x: SymNode, axis: u64) -> SymNode fails { Error } {
+    sg.reduce(x, .Mean, .Some(axis))?
+}
+
+pub fn SymbolicGraph.log_softmax(mut sg: SymbolicGraph, x: SymNode, axis: u64) -> SymNode fails { Error } {
+    let sh = sg_check(sg, x)?.shape.clone()
+    if axis >= sh.dims.len() { fail .InvalidAxis { axis, rank: sh.dims.len() } }
+    sg_push(mut sg, .LogSoftmax(x, axis), move sh)
+}
+
+pub fn SymbolicGraph.softmax(mut sg: SymbolicGraph, x: SymNode, axis: u64) -> SymNode fails { Error } {
+    let lsm = sg.log_softmax(x, axis)?
+    sg.unary(lsm, .Exp)?
+}
+
+pub fn SymbolicGraph.concat(
+    mut sg: SymbolicGraph,
+    a: SymNode,
+    b: SymNode,
+    axis: u64,
+) -> SymNode fails { Error } {
+    let sa = sg_check(sg, a)?.shape.clone()
+    let sb = sg_check(sg, b)?.shape.clone()
+    let out = SymbolicShape.concat(sa, sb, axis)?
+    sg_push(mut sg, .Concat(a, b, axis), move out)
+}
+
+/// Registers the output nodes produced when lowering or executing `sg`.
+pub fn SymbolicGraph.set_outputs(mut sg: SymbolicGraph, outputs: [SymNode]) fails { Error } {
+    for n in outputs { let _ = sg_check(sg, n)? }
+    sg.outputs = outputs.to_vec()
+}
+
+pub fn SymbolicGraph.outputs(sg: SymbolicGraph) -> [SymNode] { sg.outputs.view_of() }
+
+/// Concrete lowered `Graph` produced by binding concrete symbol values into a `SymbolicGraph`.
+pub struct BoundGraph {
+    pub graph: Graph
+    pub input_nodes: Vec<Node>
+    pub output_nodes: Vec<Node>
+    pub env: Map<str, u64>
+    priv exact_dim_nodes: Map<str, Node>
+}
+
+priv fn sg_make_axis_mask(
+    mut g: Graph,
+    shape: [u64],
+    axis: u64,
+    exact_len: Node,
+    mask_val: f32,
+) -> Node fails { Error } {
+    let ax_len = shape[axis]
+    let pos_vals = Vec.from_fn(ax_len) { i => i.to_f32() }
+    let pos_shape = Vec.filled(shape.len(), 1u64)
+    pos_shape[axis] = ax_len
+    let pos = g.constant(Tensor.from_vec(pos_shape.view_of(), move pos_vals)?)
+    let valid = g.lt(pos, exact_len)?
+    g.select(valid, g.scalar(0.0), g.scalar(mask_val))?
+}
+
+priv fn sg_make_valid_01(
+    mut g: Graph,
+    shape: [u64],
+    axis: u64,
+    exact_len: Node,
+) -> Node fails { Error } {
+    let ax_len = shape[axis]
+    let pos_vals = Vec.from_fn(ax_len) { i => i.to_f32() }
+    let pos_shape = Vec.filled(shape.len(), 1u64)
+    pos_shape[axis] = ax_len
+    let pos = g.constant(Tensor.from_vec(pos_shape.view_of(), move pos_vals)?)
+    g.lt(pos, exact_len)?
+}
+
+/// Lowers `sg` into a concrete static `Graph` for symbol bindings `env`.
+pub fn SymbolicGraph.bind(sg: SymbolicGraph, env: Map<str, u64>) -> BoundGraph fails { Error } {
+    let g = Graph.new()
+    let exact_dim_nodes: Map<str, Node> = []
+    for k in env.keys() {
+        if env.get_cloned(k) is .Some(v) {
+            exact_dim_nodes.insert(k.clone(), g.data(Tensor.scalar(v.to_f32())))
+        }
+    }
+
+    let lowered: Vec<Node> = Vec.with_capacity(sg.steps.len())
+    let input_nodes: Vec<Node> = Vec.with_capacity(sg.input_nodes.len())
+
+    for st in sg.steps {
+        let concrete_shape = st.shape.eval(env)?
+        let node: Node = match st.op {
+            .Input(_) => {
+                let n = g.input(Tensor.zeros(concrete_shape.view_of())?)
+                input_nodes.push(n)
+                n
+            }
+            .Parameter(pid) => g.parameter(sg.param_values[pid].clone())
+            .Constant(cid) => g.constant(sg.const_values[cid].clone())
+            .Unary(x, uop) => g.unary(lowered[x.slot], uop)?
+            .Binary(a, b, bop) => g.binary(lowered[a.slot], lowered[b.slot], bop)?
+            .Matmul(a, b) => g.matmul(lowered[a.slot], lowered[b.slot])?
+            .Reshape(x) => g.reshape(lowered[x.slot], concrete_shape.view_of())?
+            .Transpose(x) => g.transpose(lowered[x.slot])?
+            .Permute(x, axes) => g.permute(lowered[x.slot], axes.view_of())?
+            .Reduce(x, rop, axis) => {
+                let lx = lowered[x.slot]
+                if axis is .Some(ax) && sg.steps[x.slot].shape.dims[ax] is .Sym(sym_name) {
+                    if exact_dim_nodes.get_cloned(sym_name) is .Some(len_node) {
+                        let x_sh = g.shape(lx)?.to_vec()
+                        match rop {
+                            .Sum => {
+                                let valid = sg_make_valid_01(mut g, x_sh.view_of(), ax, len_node)?
+                                g.sum_axis(g.mul(lx, valid)?, ax)?
+                            }
+                            .Mean => {
+                                let valid = sg_make_valid_01(mut g, x_sh.view_of(), ax, len_node)?
+                                let s = g.sum_axis(g.mul(lx, valid)?, ax)?
+                                g.div(s, len_node)?
+                            }
+                            .Max => {
+                                let bias = sg_make_axis_mask(
+                                    mut g, x_sh.view_of(), ax, len_node, std.f32.NEG_INFINITY,
+                                )?
+                                g.max_axis(g.add(lx, bias)?, ax)?
+                            }
+                            .Min => {
+                                let bias = sg_make_axis_mask(
+                                    mut g, x_sh.view_of(), ax, len_node, std.f32.INFINITY,
+                                )?
+                                g.min_axis(g.add(lx, bias)?, ax)?
+                            }
+                            _ => g.reduce(lx, rop, axis)?
+                        }
+                    } else {
+                        g.reduce(lx, rop, axis)?
+                    }
+                } else {
+                    g.reduce(lx, rop, axis)?
+                }
+            }
+            .LogSoftmax(x, ax) => {
+                let lx = lowered[x.slot]
+                if sg.steps[x.slot].shape.dims[ax] is .Sym(sym_name) {
+                    if exact_dim_nodes.get_cloned(sym_name) is .Some(len_node) {
+                        let x_sh = g.shape(lx)?.to_vec()
+                        let bias = sg_make_axis_mask(
+                            mut g, x_sh.view_of(), ax, len_node, -1.0e30,
+                        )?
+                        g.log_softmax(g.add(lx, bias)?, ax)?
+                    } else {
+                        g.log_softmax(lx, ax)?
+                    }
+                } else {
+                    g.log_softmax(lx, ax)?
+                }
+            }
+            .Concat(a, b, ax) => g.concat([lowered[a.slot], lowered[b.slot]], ax)?
+        }
+        lowered.push(node)
+    }
+
+    let output_nodes: Vec<Node> = [lowered[n.slot] for n in sg.outputs]
+    BoundGraph { graph: move g, input_nodes, output_nodes, env: env.clone(), exact_dim_nodes }
+}
+
+// --- Bucketed Shape Compilation Cache (`ShapeBucketCache`) ---
+
+priv struct BucketCacheEntry {
+    priv bucket_shapes: Vec<Vec<u64>>
+    priv bound: BoundGraph
+    priv last_used: u64
+}
+
+/// LRU-bounded compiled static-graph cache backed by `SymbolicGraph` and per-symbol `BucketPolicy`
+/// rules, padding inputs to bucketed shapes and slicing outputs back to exact unpadded dimensions.
+pub struct ShapeBucketCache {
+    priv sym_graph: SymbolicGraph
+    priv max_entries: u64
+    priv default_policy: BucketPolicy
+    priv symbol_policies: Map<str, BucketPolicy>
+    priv entries: Vec<BucketCacheEntry>
+    priv hits: u64
+    priv misses: u64
+    priv tick: u64
+}
+
+/// Creates a `ShapeBucketCache` for `sym_graph` with LRU capacity `max_entries` and `default_policy`.
+pub fn ShapeBucketCache.new(
+    move sym_graph: SymbolicGraph,
+    max_entries: u64,
+    move default_policy: BucketPolicy,
+) -> ShapeBucketCache fails { Error } {
+    if max_entries == 0 { fail .InvalidHyperparameter }
+    ShapeBucketCache {
+        sym_graph,
+        max_entries,
+        default_policy,
+        symbol_policies: [],
+        entries: [],
+        hits: 0,
+        misses: 0,
+        tick: 0,
+    }
+}
+
+/// Sets a custom `BucketPolicy` for symbolic dimension `symbol_name`.
+pub fn ShapeBucketCache.set_symbol_policy(
+    mut cache: ShapeBucketCache,
+    symbol_name: str,
+    move policy: BucketPolicy,
+) {
+    cache.symbol_policies.insert(symbol_name.clone(), move policy)
+}
+
+priv fn pad_tensor_to_shape(src: Tensor, target_shape: [u64]) -> Tensor fails { Error } {
+    let s_shape = src.shape()
+    if s_shape.eq(target_shape) { return src.clone() }
+    if s_shape.len() != target_shape.len() {
+        fail .RankMismatch { expected: target_shape.len(), actual: s_shape.len() }
+    }
+    let rank = s_shape.len()
+    for d in 0..rank {
+        if s_shape[d] > target_shape[d] { fail .IncompatibleShapes }
+    }
+    let dst_n = elements(target_shape)?
+    let out = Vec.filled(dst_n, 0.0f32)
+    let src_n = src.numel()
+    let sd = src.data()
+    let dst_strides = strides_for(target_shape, target_shape)?
+    for flat in 0..src_n {
+        let q = flat
+        let dst_off: u64 = 0
+        for step in 0..rank {
+            let ax = rank - 1 - step
+            let coord = q % s_shape[ax]
+            q /= s_shape[ax]
+            dst_off += coord * dst_strides[ax]
+        }
+        out[dst_off] = sd[flat]
+    }
+    Tensor { dims: target_shape.to_vec(), values: out }
+}
+
+priv fn slice_tensor_to_shape(src: Tensor, target_shape: [u64]) -> Tensor fails { Error } {
+    let s_shape = src.shape()
+    if s_shape.eq(target_shape) { return src.clone() }
+    if s_shape.len() != target_shape.len() {
+        fail .RankMismatch { expected: target_shape.len(), actual: s_shape.len() }
+    }
+    let rank = s_shape.len()
+    for d in 0..rank {
+        if target_shape[d] > s_shape[d] { fail .IncompatibleShapes }
+    }
+    let dst_n = elements(target_shape)?
+    let out = Vec.filled(dst_n, 0.0f32)
+    let sd = src.data()
+    let src_strides = strides_for(s_shape, s_shape)?
+    for flat in 0..dst_n {
+        let q = flat
+        let src_off: u64 = 0
+        for step in 0..rank {
+            let ax = rank - 1 - step
+            let coord = q % target_shape[ax]
+            q /= target_shape[ax]
+            src_off += coord * src_strides[ax]
+        }
+        out[flat] = sd[src_off]
+    }
+    Tensor { dims: target_shape.to_vec(), values: out }
+}
+
+priv fn bucket_env_for(cache: ShapeBucketCache, exact_env: Map<str, u64>) -> Map<str, u64> fails { Error } {
+    let out: Map<str, u64> = []
+    for name in exact_env.keys() {
+        if exact_env.get_cloned(name) is .Some(v) {
+            let b = if cache.symbol_policies.get_view(name) is .Some(pol) {
+                pol.bucket_dim(v)?
+            } else {
+                cache.default_policy.bucket_dim(v)?
+            }
+            out.insert(name.clone(), b)
+        }
+    }
+    out
+}
+
+priv fn bucket_shapes_match(a: [Vec<u64>], b: [Vec<u64>]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !a[i].view_of().eq(b[i].view_of()) { return false }
+    }
+    true
+}
+
+priv fn exec_bucket_entry(
+    mut entry: BucketCacheEntry,
+    inputs: [Tensor],
+    exact_env: Map<str, u64>,
+    exact_out_shapes: [Vec<u64>],
+) -> Vec<Tensor> fails { Error } {
+    for name in exact_env.keys() {
+        if exact_env.get_cloned(name) is .Some(v) {
+            if entry.bound.exact_dim_nodes.get_cloned(name) is .Some(dn) {
+                overwrite_leaf_in_place(mut entry.bound.graph, dn, Tensor.scalar(v.to_f32()))?
+            }
+        }
+    }
+    for i in 0..inputs.len() {
+        let padded = pad_tensor_to_shape(inputs[i], entry.bucket_shapes[i].view_of())?
+        overwrite_leaf_in_place(mut entry.bound.graph, entry.bound.input_nodes[i], padded)?
+    }
+    entry.bound.graph.forward()?
+    let outs: Vec<Tensor> = Vec.with_capacity(entry.bound.output_nodes.len())
+    for k in 0..entry.bound.output_nodes.len() {
+        let raw = entry.bound.graph.read(entry.bound.output_nodes[k])?.to_owned()
+        outs.push(slice_tensor_to_shape(raw, exact_out_shapes[k].view_of())?)
+    }
+    outs
+}
+
+/// Evaluates `inputs` against `cache`, bucketing symbolic dimensions to reuse compiled static
+/// graphs without per-shape recompilation thrash and returning exact unpadded output shapes.
+pub fn ShapeBucketCache.run(
+    mut cache: ShapeBucketCache,
+    inputs: [Tensor],
+) -> Vec<Tensor> fails { Error } {
+    if inputs.len() != cache.sym_graph.input_nodes.len() { fail .IncompatibleShapes }
+    let exact_env: Map<str, u64> = []
+    for i in 0..inputs.len() {
+        let sym_sh = cache.sym_graph.steps[cache.sym_graph.input_nodes[i].slot].shape
+        sym_sh.infer_bindings(inputs[i].shape(), mut exact_env)?
+    }
+    let bucket_env = bucket_env_for(cache, exact_env)?
+    let bucket_shapes: Vec<Vec<u64>> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        let sym_sh = cache.sym_graph.steps[cache.sym_graph.input_nodes[i].slot].shape
+        bucket_shapes.push(sym_sh.eval(bucket_env)?)
+    }
+    let exact_out_shapes: Vec<Vec<u64>> = Vec.with_capacity(cache.sym_graph.outputs.len())
+    for out_n in cache.sym_graph.outputs {
+        exact_out_shapes.push(cache.sym_graph.steps[out_n.slot].shape.eval(exact_env)?)
+    }
+
+    let hit = find_lru_index(cache.entries.len()) { i =>
+        bucket_shapes_match(cache.entries[i].bucket_shapes, bucket_shapes)
+    }
+    if hit is .Some(idx) {
+        cache.hits += 1
+        cache.tick += 1
+        cache.entries[idx].last_used = cache.tick
+        return exec_bucket_entry(
+            mut cache.entries[idx], inputs, exact_env, exact_out_shapes.view_of(),
+        )?
+    }
+
+    let bound = cache.sym_graph.bind(bucket_env)?
+    cache.misses += 1
+    cache.tick += 1
+    let entry = BucketCacheEntry {
+        bucket_shapes,
+        bound: move bound,
+        last_used: cache.tick,
+    }
+    let idx: u64 = if cache.entries.len() < cache.max_entries {
+        let pos = cache.entries.len()
+        cache.entries.push(move entry)
+        pos
+    } else {
+        let victim = evict_lru_index(cache.entries.len()) { i => cache.entries[i].last_used }
+        cache.entries[victim] = move entry
+        victim
+    }
+    exec_bucket_entry(mut cache.entries[idx], inputs, exact_env, exact_out_shapes.view_of())?
+}
+
+pub fn ShapeBucketCache.cache_hits(cache: ShapeBucketCache) -> u64 { cache.hits }
+pub fn ShapeBucketCache.cache_misses(cache: ShapeBucketCache) -> u64 { cache.misses }
+pub fn ShapeBucketCache.compilations(cache: ShapeBucketCache) -> u64 { cache.misses }
+
+pub fn ShapeBucketCache.cached_buckets(cache: ShapeBucketCache) -> Vec<Vec<Vec<u64>>> {
+    let order = lru_order_desc(cache.entries.len()) { i => cache.entries[i].last_used }
+    [cache.entries[idx].bucket_shapes.clone() for idx in order]
+}
+
+pub fn ShapeBucketCache.clear(mut cache: ShapeBucketCache) {
+    cache.entries.clear()
+}
