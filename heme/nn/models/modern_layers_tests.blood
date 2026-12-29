@@ -1,0 +1,307 @@
+/// Tests for `WeightNorm`/`WeightNormLinear`, `SpectralNorm`/`SpectralNormLinear`,
+/// `DeformConv2d`, and `SparseTensor2d`/`SparseConv2d`.
+namespace heme
+
+priv fn modl_apply_buffers(mut g: Graph) {
+    let updates = g.buffer_updates().to_vec()
+    for u in updates {
+        g.values.swap(u.target.slot, u.source.slot)
+    }
+    g.ready = 0
+}
+
+test "weight_norm and weight_norm_linear scale exact L2 norms along axis and pass gradcheck" {
+    let rng = std.rand.seeded(731)
+    let axes: [u64; 2] = [0, 1]
+    for axis in axes {
+        let g = Graph.new()
+        let layer = WeightNormLinear.new_with(mut g, 4, 3, axis, true, 1.0e-8, mut rng)?
+        let w_node = layer.weight(mut g)?
+        let x = g.input(Tensor.randn([2, 4], mut rng)?)
+        let y = layer.forward(mut g, x)?
+        let w_loss = g.constant(Tensor.randn([2, 3], mut rng)?)
+        let loss = g.mean(g.mul(y, w_loss)?)?
+        let grads = g.backward(loss)?
+
+        // Assign explicit target magnitudes to weight_g and verify exact slice L2 norms.
+        let g_target = if axis == 1 {
+            Tensor.new([1, 3], [0.5, 2.0, 3.5])?
+        } else {
+            Tensor.new([4, 1], [0.5, 1.5, 2.5, 4.0])?
+        }
+        g.assign(layer.weight_norm.weight_g, g_target.clone())?
+        g.forward()?
+        let wt = g.read(w_node)?.to_owned()
+        if axis == 1 {
+            for col in 0..3 {
+                let sq: f64 = 0.0
+                for row in 0..4 {
+                    let v = wt.at([row, col])?.to_f64()
+                    sq += v * v
+                }
+                assert test_close(sq.sqrt().to_f32(), g_target.at([0, col])?, 1.0e-5, 1.0e-5)
+            }
+        } else {
+            for row in 0..4 {
+                let sq: f64 = 0.0
+                for col in 0..3 {
+                    let v = wt.at([row, col])?.to_f64()
+                    sq += v * v
+                }
+                assert test_close(sq.sqrt().to_f32(), g_target.at([row, 0])?, 1.0e-5, 1.0e-5)
+            }
+        }
+
+        // Scaling weight_v by a positive constant leaves effective weight w invariant (up to eps).
+        let v_orig = g.read(layer.weight_norm.weight_v)?.to_owned()
+        let v_scaled = v_orig.mul(Tensor.scalar(5.0))?
+        g.assign(layer.weight_norm.weight_v, move v_scaled)?
+        g.forward()?
+        assert_tensor_close(g.read(w_node)?.to_owned(), wt, 1.0e-5, 1.0e-5)
+        g.assign(layer.weight_norm.weight_v, move v_orig)?
+
+        gradcheck_tol(mut g, loss, x, grads.get(x)?, 0.002, 0.005)?
+        gradcheck_tol(
+            mut g, loss, layer.weight_norm.weight_g, grads.get(layer.weight_norm.weight_g)?, 0.002, 0.005,
+        )?
+        gradcheck_tol(
+            mut g, loss, layer.weight_norm.weight_v, grads.get(layer.weight_norm.weight_v)?, 0.002, 0.005,
+        )?
+        gradcheck_tol(mut g, loss, layer.bias, grads.get(layer.bias)?, 0.002, 0.005)?
+    }
+}
+
+test "spectral_norm converges top singular value to <= 1.0, persists buffer u, and flows gradients" {
+    let rng = std.rand.seeded(732)
+    let g = Graph.new()
+    // Build a weight matrix with large top singular value (> 4.0).
+    let raw_w = Tensor.new([4, 3], [
+        3.0, -1.0,  2.0,
+        1.5,  2.5, -0.5,
+       -2.0,  1.0,  3.5,
+        0.5, -2.0,  1.0,
+    ])?
+    let svd_raw = linalg_svd(raw_w, .Thin)?
+    let true_sigma = svd_raw.s.at([0])?
+    assert true_sigma > 4.0
+
+    let sn = SpectralNorm.new_with_iters(mut g, raw_w, 1, 1.0e-5, mut rng)?
+    sn.register_names(mut g, "sn")?
+    assert g.buffers().len() == 1
+    assert g.state_dict().contains("sn.u")
+    let (w_norm, sigma_node) = sn.weight_and_sigma(mut g)?
+    assert g.buffer_updates().len() == 1
+
+    g.train()
+    let u_initial = g.read(sn.u)?.data().to_vec()
+    for _ in 0..80 {
+        g.forward()?
+        modl_apply_buffers(mut g)
+    }
+    g.forward()?
+    let u_converged = g.read(sn.u)?.data().to_vec()
+    assert !u_converged.eq(u_initial)
+
+    let est_sigma = g.read(sigma_node)?.item()?
+    assert test_close(est_sigma, true_sigma, 1.0e-3, 1.0e-3)
+
+    let wn_t = g.read(w_norm)?.to_owned()
+    let svd_norm = linalg_svd(wn_t, .Thin)?
+    let top_sv = svd_norm.s.at([0])?
+    assert top_sv <= 1.0
+    assert test_close(top_sv, 1.0, 1.0e-3, 0.0)
+
+    // In eval mode, buffer u stays frozen even if staged updates are applied.
+    g.eval()
+    g.forward()?
+    modl_apply_buffers(mut g)
+    assert g.read(sn.u)?.data().eq(u_converged)
+
+    // SpectralNormLinear gradients and optimizer train_step.
+    let gl = Graph.new()
+    let lin = SpectralNormLinear.named_new(mut gl, "sn_lin", 4, 3, mut rng)?
+    gl.assign(lin.spectral_norm.weight, raw_w)?
+    let x = gl.input(Tensor.randn([3, 4], mut rng)?)
+    let y = lin.forward(mut gl, x)?
+    let target = gl.data(Tensor.randn([3, 3], mut rng)?)
+    let loss = gl.mse(y, target)?
+    let grads = gl.backward(loss)?
+    gl.forward()?
+
+    for v in gl.read(grads.get(x)?)?.data() { assert v.is_finite() }
+    let w_grad = gl.read(grads.get(lin.spectral_norm.weight)?)?.data()
+    let max_wg: f32 = 0.0
+    for v in w_grad {
+        assert v.is_finite()
+        if v.abs() > max_wg { max_wg = v.abs() }
+    }
+    assert max_wg > 1.0e-5
+
+    let gt = Graph.new()
+    let tlin = SpectralNormLinear.new(mut gt, 4, 3, mut rng)?
+    let tx = gt.data(Tensor.randn([4, 4], mut rng)?)
+    let ty = tlin.forward(mut gt, tx)?
+    let tt = gt.data(Tensor.randn([4, 3], mut rng)?)
+    let tloss = gt.mse(ty, tt)?
+    gt.minimize(tloss, .Adam { lr: 0.05 })?
+    let l0 = gt.train_step()?
+    let l1 = l0
+    for _ in 0..10 { l1 = gt.train_step()? }
+    assert l1 < l0
+}
+
+test "deform_conv2d zero offsets match conv2d exactly and pass gradcheck wrt input, kernel, offsets, mask" {
+    let rng = std.rand.seeded(733)
+    // 1. Exact parity with standard Conv2d when offsets == 0 (stride=1/pad=1 and stride=2/pad=1).
+    let windows: [Window; 2] = [
+        Window { height: 3, width: 3, stride: 1, padding: 1 },
+        Window { height: 3, width: 3, stride: 2, padding: 1 },
+    ]
+    for win in windows {
+        let g = Graph.new()
+        let x = g.input(Tensor.randn([2, 6, 7, 3], mut rng)?)
+        let dcn = DeformConv2d.new(mut g, 3, 4, win, mut rng)?
+        let y_dcn = dcn.forward(mut g, x)?
+        let y_std = g.add(g.conv2d_with(x, dcn.weight, win, 1)?, dcn.bias)?
+        g.forward()?
+        assert_tensor_close(g.read(y_dcn)?.to_owned(), g.read(y_std)?.to_owned(), 1.0e-5, 1.0e-5)
+    }
+
+    // 2. Functional gradcheck_tol wrt input, kernel, offsets, AND DCNv2 mask
+    //    (non-integer offsets strictly inside bilinear cells avoid floor kinks).
+    let gg = Graph.new()
+    let win2 = Window { height: 2, width: 2, stride: 1, padding: 1 }
+    let x2 = gg.input(Tensor.randn([1, 4, 4, 2], mut rng)?)
+    let w2 = gg.input(Tensor.randn([2, 2, 2, 2], mut rng)?)
+    // Offsets in [0.15, 0.85] -> all pixel coordinates stay strictly fractional!
+    let off2 = gg.input(Tensor.uniform([1, 5, 5, 8], 0.15, 0.85, mut rng)?)
+    let mask2 = gg.input(Tensor.uniform([1, 5, 5, 4], 0.2, 0.9, mut rng)?)
+    let y2 = gg.deform_conv2d(x2, w2, off2, .Some(mask2), win2)?
+    let weight_l = gg.constant(Tensor.randn([1, 5, 5, 2], mut rng)?)
+    let loss2 = gg.mean(gg.mul(y2, weight_l)?)?
+    let grads2 = gg.backward(loss2)?
+    gradcheck_tol(mut gg, loss2, x2, grads2.get(x2)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, loss2, w2, grads2.get(w2)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, loss2, off2, grads2.get(off2)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, loss2, mask2, grads2.get(mask2)?, 0.002, 0.005)?
+
+    // 3. Modulated DeformConv2d layer end-to-end forward + backward.
+    let gm = Graph.new()
+    let dcn2 = DeformConv2d.named_new(
+        mut gm,
+        "dcnv2",
+        2,
+        3,
+        Window { height: 2, width: 2, stride: 1, padding: 0 },
+        DeformConv2dOptions { modulated: true },
+        mut rng,
+    )?
+    assert gm.state_dict().contains("dcnv2.offset_conv.weight")
+    assert gm.state_dict().contains("dcnv2.mask_conv.weight")
+    // Nudge offset bias to fractional values so layer-level gradcheck is smooth.
+    gm.assign(dcn2.offset_conv.bias, Tensor.full([8], 0.35)?)?
+    let xm = gm.input(Tensor.randn([1, 4, 4, 2], mut rng)?)
+    let ym = dcn2.forward(mut gm, xm)?
+    let wm = gm.constant(Tensor.randn([1, 3, 3, 3], mut rng)?)
+    let lm = gm.mean(gm.mul(ym, wm)?)?
+    let d_m = gm.backward(lm)?
+    gradcheck_tol(mut gm, lm, xm, d_m.get(xm)?, 0.002, 0.005)?
+    gradcheck_tol(mut gm, lm, dcn2.weight, d_m.get(dcn2.weight)?, 0.002, 0.005)?
+    gradcheck_tol(
+        mut gm, lm, dcn2.offset_conv.bias, d_m.get(dcn2.offset_conv.bias)?, 0.002, 0.005,
+    )?
+}
+
+test "sparse_conv2d regular and submanifold match dense Tensor.conv2d and pass gradcheck" {
+    let rng = std.rand.seeded(734)
+
+    // Construct a genuinely sparse NHWC [2, 5, 5, 3] tensor with 5 active sites.
+    let coords: Vec<[u64; 3]> = [
+        [0, 0, 1],
+        [0, 2, 2],
+        [0, 4, 3],
+        [1, 1, 0],
+        [1, 3, 4],
+    ]
+    let feats = Tensor.randn([5, 3], mut rng)?
+    let st = SparseTensor2d.new(2, 5, 5, coords, feats)?
+    let dense_in = st.to_dense()?
+    let roundtrip = SparseTensor2d.from_dense(dense_in, 0.0)?
+    assert roundtrip.num_active() == 5
+    assert_tensor_close(roundtrip.to_dense()?, dense_in, 0.0, 0.0)
+
+    // Duplicate coordinates must be rejected.
+    assert (try SparseTensor2d.new(2, 5, 5, [[0, 1, 1], [0, 1, 1]], Tensor.ones([2, 3])?))
+        is .Err(.InvalidHyperparameter)
+
+    // 1. Regular (active-coordinate) SparseConv2d matches dense Tensor.conv2d_with identically!
+    let reg_wins: [Window; 2] = [
+        Window { height: 3, width: 3, stride: 1, padding: 1 },
+        Window { height: 3, width: 3, stride: 2, padding: 1 },
+    ]
+    for win in reg_wins {
+        let g = Graph.new()
+        let sconv = SparseConv2d.new_no_bias(mut g, 3, 4, win, .Regular, mut rng)?
+        let w_t = g.read(sconv.weight)?.to_owned()
+        let dense_ref = dense_in.conv2d_with(w_t, win, 1)?
+
+        let out_eager = sconv.forward_eager(g, st)?
+        assert_tensor_close(out_eager.to_dense()?, dense_ref, 1.0e-5, 1.0e-5)
+
+        let rb = sconv.build_rulebook(st)?
+        let in_node = g.input(st.features.clone())
+        let out_node = sconv.forward_graph(mut g, in_node, rb)?
+        let lw = g.constant(Tensor.randn([rb.num_out(), 4], mut rng)?)
+        let loss = g.mean(g.mul(out_node, lw)?)?
+        let grads = g.backward(loss)?
+        g.forward()?
+
+        assert_tensor_close(g.read(out_node)?.to_owned(), out_eager.features, 1.0e-5, 1.0e-5)
+        gradcheck_tol(mut g, loss, in_node, grads.get(in_node)?, 0.002, 0.005)?
+        gradcheck_tol(mut g, loss, sconv.weight, grads.get(sconv.weight)?, 0.002, 0.005)?
+    }
+
+    // 2. Submanifold SparseConv2d preserves exact input coordinates, matches dense conv2d at active sites,
+    //    and passes gradcheck with bias!
+    let gs = Graph.new()
+    let sub_win = Window { height: 3, width: 3, stride: 1, padding: 1 }
+    let sub_conv = SparseConv2d.named_new(mut gs, "subm", 3, 4, sub_win, .Submanifold, mut rng)?
+    assert gs.state_dict().contains("subm.weight")
+    assert gs.state_dict().contains("subm.bias")
+    gs.assign(sub_conv.bias, Tensor.randn([4], mut rng)?)?
+
+    let sub_eager = sub_conv.forward_eager(gs, st)?
+    assert sub_eager.num_active() == st.num_active()
+    for i in 0..st.num_active() {
+        assert sub_eager.coords[i][0] == st.coords[i][0]
+        assert sub_eager.coords[i][1] == st.coords[i][1]
+        assert sub_eager.coords[i][2] == st.coords[i][2]
+    }
+    let dense_sub = dense_in
+        .conv2d_with(gs.read(sub_conv.weight)?.to_owned(), sub_win, 1)?
+        .add(gs.read(sub_conv.bias)?.to_owned())?
+    for i in 0..sub_eager.num_active() {
+        let c = sub_eager.coords[i]
+        for ch in 0..4 {
+            assert test_close(
+                sub_eager.features.at([i, ch])?,
+                dense_sub.at([c[0], c[1], c[2], ch])?,
+                1.0e-5,
+                1.0e-5,
+            )
+        }
+    }
+
+    let sub_rb = sub_conv.build_rulebook(st)?
+    let sub_in = gs.input(st.features.clone())
+    let sub_out = sub_conv.forward_graph(mut gs, sub_in, sub_rb)?
+    let sub_lw = gs.constant(Tensor.randn([5, 4], mut rng)?)
+    let sub_loss = gs.mean(gs.mul(sub_out, sub_lw)?)?
+    let sub_grads = gs.backward(sub_loss)?
+    gs.forward()?
+
+    assert_tensor_close(gs.read(sub_out)?.to_owned(), sub_eager.features, 1.0e-5, 1.0e-5)
+    gradcheck_tol(mut gs, sub_loss, sub_in, sub_grads.get(sub_in)?, 0.002, 0.005)?
+    gradcheck_tol(mut gs, sub_loss, sub_conv.weight, sub_grads.get(sub_conv.weight)?, 0.002, 0.005)?
+    gradcheck_tol(mut gs, sub_loss, sub_conv.bias, sub_grads.get(sub_conv.bias)?, 0.002, 0.005)?
+}
