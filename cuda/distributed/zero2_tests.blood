@@ -1,0 +1,626 @@
+/// Unit and multi-device tests for `Zero2DistributedSession` (ZeRO Stage 2: sharded gradients
+/// and sharded optimizer states with forward-only persistent replicas and immediate reclamation
+/// of non-owned gradient slots).
+namespace heme.cuda
+
+priv fn z2t_four_layer_mlp(
+    mut g: heme.Graph,
+    x_val: heme.Tensor,
+    y_val: heme.Tensor,
+    w_inits: [heme.Tensor],
+    b_inits: [heme.Tensor],
+) -> (heme.Node, heme.Node, Vec<heme.Node>, heme.Node, heme.Node) fails { heme.Error } {
+    let x = g.input(x_val.clone())
+    let y = g.data(y_val.clone())
+    let params: Vec<heme.Node> = []
+    let h = x
+    for i in 0..w_inits.len() {
+        let w = g.parameter(w_inits[i].clone())
+        let b = g.parameter(b_inits[i].clone())
+        params.push(w)
+        params.push(b)
+        let z = g.add(g.matmul(h, w)?, b)?
+        h = if i + 1 < w_inits.len() { g.tanh(z)? } else { z }
+    }
+    let loss = g.mse(h, y)?
+    (x, y, params, h, loss)
+}
+
+test "Zero2DistributedSession validates devices, configs, and missing libraries" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+
+        let g_empty = heme.Graph.new()
+        let w_e = g_empty.parameter(heme.Tensor.ones([1, 1])?)
+        let l_e = g_empty.sum(w_e)?
+        let empty_err = try {
+            let s = Zero2DistributedSession.open(
+                mut g_empty, l_e, .Sgd { lr: 0.1 }, heme.TrainConfig {},
+                "/no/such/lib.so", [], SessionOptions {},
+            )?
+            Zero2DistributedSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert empty_err
+
+        let g_dup = heme.Graph.new()
+        let w_d = g_dup.parameter(heme.Tensor.ones([1, 1])?)
+        let l_d = g_dup.sum(w_d)?
+        let dup_err = try {
+            let s = Zero2DistributedSession.open(
+                mut g_dup, l_d, .Sgd { lr: 0.1 }, heme.TrainConfig {},
+                "/no/such/lib.so", [0, 1, 0], SessionOptions {},
+            )?
+            Zero2DistributedSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert dup_err
+
+        let g_cfg = heme.Graph.new()
+        let w_c = g_cfg.parameter(heme.Tensor.ones([1, 1])?)
+        let l_c = g_cfg.sum(w_c)?
+        let cfg_err = try {
+            let s = Zero2DistributedSession.open(
+                mut g_cfg, l_c, .Sgd { lr: 0.1 },
+                heme.TrainConfig { clip: .Norm { max_norm: 1.0, epsilon: 0.0 } },
+                "/no/such/lib.so", [0, 1], SessionOptions {},
+            )?
+            Zero2DistributedSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert cfg_err
+
+        let g_load = heme.Graph.new()
+        let w_l = g_load.parameter(heme.Tensor.ones([1, 1])?)
+        let l_l = g_load.sum(w_l)?
+        let load_err = try {
+            let s = Zero2DistributedSession.open(
+                mut g_load, l_l, .Sgd { lr: 0.1 }, heme.TrainConfig {},
+                "/no/such/lib.so", [0, 1], SessionOptions {},
+            )?
+            Zero2DistributedSession.close(move s)
+            false
+        } catch { Error.Load => true, _ => ? }
+        assert load_err
+
+        if !has_ref_backend(ref_path)? { return }
+        let g_dev = heme.Graph.new()
+        let w_dv = g_dev.parameter(heme.Tensor.ones([1, 1])?)
+        let l_dv = g_dev.sum(w_dv)?
+        let dev_err = try {
+            let s = Zero2DistributedSession.open(
+                mut g_dev, l_dv, .Sgd { lr: 0.1 }, heme.TrainConfig {},
+                ref_path, [0, 1, 9], SessionOptions {},
+            )?
+            Zero2DistributedSession.close(move s)
+            false
+        } catch { Error.NoDevice => true, _ => ? }
+        assert dev_err
+    }
+}
+
+test "Zero2DistributedSession matches full-batch CPU AdamW + GradClip.Norm across 4 devices (seq and parallel)" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x_all = heme.Tensor.new([4, 3], [
+            0.5, -0.5, 1.0,
+            -1.0, 0.25, 0.75,
+            0.75, 0.5, -0.25,
+            -0.25, -0.75, 0.5,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.6, -0.4,
+            -0.3, 0.7,
+            0.2, 0.4,
+            -0.5, -0.2,
+        ])?
+        let w1_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 6.0) * 0.08 })?
+        let b1_init = heme.Tensor.new([4], [0.1, -0.1, 0.05, -0.05])?
+        let w2_init = heme.Tensor.new([4, 2], Vec.from_fn(8) { i => (i.to_f32() - 4.0) * 0.09 })?
+        let b2_init = heme.Tensor.new([2], [0.05, -0.05])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.04, weight_decay: 0.02 }
+        let cfg = heme.TrainConfig { clip: .Norm { max_norm: 0.8 } }
+
+        let g_cpu = heme.Graph.new()
+        let gc = dist_silu_mlp_graph(
+            mut g_cpu, x_all, y_all, w1_init, b1_init, w2_init, b2_init,
+        )?
+        g_cpu.minimize_with(gc.loss, opt, cfg)?
+
+        let g_z2 = heme.Graph.new()
+        let gz = dist_silu_mlp_graph(
+            mut g_z2, heme.Tensor.zeros([1, 3])?, heme.Tensor.zeros([1, 2])?,
+            w1_init, b1_init, w2_init, b2_init,
+        )?
+
+        let z2 = Zero2DistributedSession.open(
+            mut g_z2, gz.loss, opt, cfg, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2)
+        assert z2.world_size() == 4
+        assert z2.devices().eq([0, 1, 2, 3])
+        for r in 0..4 { assert z2.owned_param_count(r) == 1 }
+
+        z2.assign_shards(gz.x, x_all.chunk(0, 4)?)?
+        z2.assign_shards(gz.y, y_all.chunk(0, 4)?)?
+
+        // Verify set_lr(0.0) freezes weights, then restore LR to 0.04.
+        z2.set_lr(0.0)?
+        let _ = z2.train_step()?
+        assert z2.read_replica(0, gz.params[0])?.data().eq(w1_init.data())
+        z2.set_lr(0.04)?
+        g_cpu.set_lr(0.0)?
+        let _ = g_cpu.train_step()?
+        g_cpu.set_lr(0.04)?
+
+        for step_idx in 0..8 {
+            let cpu_loss = g_cpu.train_step()?
+            let z2_loss = if step_idx % 2 == 0 {
+                z2.train_step_parallel()?
+            } else {
+                z2.train_step()?
+            }
+            assert (cpu_loss - z2_loss).abs() < 0.0002
+        }
+
+        g_cpu.forward()?
+        for pi in 0..4 {
+            let exp_p = g_cpu.read(gc.params[pi])?
+            for r in 0..4 {
+                cuda_assert_close(z2.read_replica(r, gz.params[pi])?, exp_p, 0.0002)
+            }
+        }
+
+        // Verify forward_shards (seq & parallel) and download() full-model reconstruction.
+        let fwd_seq = z2.forward_shards(gz.pred)?
+        let fwd_par = z2.forward_shards_parallel(gz.pred)?
+        cuda_assert_close(heme.Tensor.concat(fwd_seq, 0)?, g_cpu.read(gc.pred)?, 0.0002)
+        cuda_assert_close(heme.Tensor.concat(fwd_par, 0)?, g_cpu.read(gc.pred)?, 0.0002)
+
+        z2.download(mut g_z2)?
+        for pi in 0..4 {
+            cuda_assert_close(g_z2.read(gz.params[pi])?, g_cpu.read(gc.params[pi])?, 0.0002)
+        }
+
+        // Verify set_hyperparam scales a runtime scalar .Data loss multiplier.
+        let g_hp = heme.Graph.new()
+        let xh = g_hp.input(heme.Tensor.new([1, 2], [1.0, 2.0])?)
+        let wh = g_hp.parameter(heme.Tensor.new([2, 1], [0.5, -0.5])?)
+        let scale = g_hp.data(heme.Tensor.scalar(1.0))
+        let lh = g_hp.mul(g_hp.sum(g_hp.square(g_hp.matmul(xh, wh)?)?)?, scale)?
+        let z2_hp = Zero2DistributedSession.open(
+            mut g_hp, lh, .Sgd { lr: 0.1 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2_hp)
+        z2_hp.set_lr(0.0)?
+        let l1 = z2_hp.train_step()?
+        z2_hp.set_hyperparam(scale, 3.0)?
+        let l3 = z2_hp.train_step()?
+        assert (l3 - l1 * 3.0).abs() < 0.0001
+    }
+}
+
+test "Zero2DistributedSession owned_grad_bytes, owned_opt_bytes, and memory_stats scale as 1/W" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 4 layers of (W [8, 8], b [8]) -> 8 params = 4*(64 + 8) = 288 floats = 1152 bytes.
+        let w_inits: Vec<heme.Tensor> = Vec.with_capacity(4)
+        let b_inits: Vec<heme.Tensor> = Vec.with_capacity(4)
+        for i in 0..4 {
+            let off = i.to_f32() * 0.01
+            w_inits.push(heme.Tensor.new([8, 8], Vec.from_fn(64) { j => (j.to_f32() - 32.0) * 0.01 + off })?)
+            b_inits.push(heme.Tensor.new([8], Vec.from_fn(8) { j => j.to_f32() * 0.02 - 0.05 })?)
+        }
+
+        let opt = heme.Optimizer.Adam { lr: 0.01, weight_decay: 0.01 }
+        let cfg = heme.TrainConfig {}
+
+        let g1 = heme.Graph.new()
+        let (_, _, _, _, l1) = z2t_four_layer_mlp(
+            mut g1, heme.Tensor.zeros([1, 8])?, heme.Tensor.zeros([1, 8])?, w_inits, b_inits,
+        )?
+        let s1 = Zero2DistributedSession.open(mut g1, l1, opt, cfg, ref_path, [0], SessionOptions {})?
+        defer Zero2DistributedSession.close(move s1)
+
+        let g2 = heme.Graph.new()
+        let (_, _, _, _, l2) = z2t_four_layer_mlp(
+            mut g2, heme.Tensor.zeros([1, 8])?, heme.Tensor.zeros([1, 8])?, w_inits, b_inits,
+        )?
+        let s2 = Zero2DistributedSession.open(mut g2, l2, opt, cfg, ref_path, [0, 1], SessionOptions {})?
+        defer Zero2DistributedSession.close(move s2)
+
+        let g4 = heme.Graph.new()
+        let (_, _, _, _, l4) = z2t_four_layer_mlp(
+            mut g4, heme.Tensor.zeros([1, 8])?, heme.Tensor.zeros([1, 8])?, w_inits, b_inits,
+        )?
+        let s4 = Zero2DistributedSession.open(
+            mut g4, l4, opt, cfg, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move s4)
+
+        // Exact 1/W scaling of owned_param_count and owned_grad_bytes!
+        assert s1.owned_param_count(0) == 8
+        assert s1.owned_grad_bytes(0) == 1152
+        assert s1.owned_param_count(1) == 0
+        assert s1.owned_grad_bytes(1) == 0
+        assert s1.owned_opt_bytes(1) == 0
+
+        for r in 0..2 {
+            assert s2.owned_param_count(r) == 4
+            assert s2.owned_grad_bytes(r) == 576
+        }
+        let sum_grad_4: u64 = 0
+        for r in 0..4 {
+            assert s4.owned_param_count(r) == 2
+            assert s4.owned_grad_bytes(r) == 288
+            sum_grad_4 += s4.owned_grad_bytes(r)
+        }
+        assert sum_grad_4 == 1152
+
+        // Combined sharded (owned_grad_bytes + owned_opt_bytes) scales strictly as ~1/W!
+        let sh1 = s1.owned_grad_bytes(0) + s1.owned_opt_bytes(0)
+        let sh2 = s2.owned_grad_bytes(0) + s2.owned_opt_bytes(0)
+        let sh4 = s4.owned_grad_bytes(0) + s4.owned_opt_bytes(0)
+        assert s1.owned_opt_bytes(0) > 0 && s4.owned_opt_bytes(0) > 0
+        assert sh4 * 3 < sh1 + 256
+        assert sh2 < sh1 && sh4 < sh2
+
+        // Persistent device memory_stats() per rank decreases monotonically with world size W.
+        let ms1 = s1.memory_stats()?
+        let ms2 = s2.memory_stats()?
+        let ms4 = s4.memory_stats()?
+        assert ms1.len() == 1 && ms2.len() == 2 && ms4.len() == 4
+        for r in 0..4 {
+            assert ms4[r].peak_bytes > 0
+            assert ms4[r].peak_bytes < ms2[0].peak_bytes
+            assert ms2[0].peak_bytes < ms1[0].peak_bytes
+        }
+    }
+}
+
+test "Zero2DistributedSession accum_steps > 1 with GradClip.Norm matches CPU full-batch" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x_step0 = heme.Tensor.new([4, 2], [
+            4.0, -3.0,
+            2.0, -5.0,
+            3.0, -2.0,
+            1.5, -4.0,
+        ])?
+        let y_step0 = heme.Tensor.new([4, 2], [
+            10.0, -8.0,
+            6.0, -12.0,
+            8.0, -6.0,
+            5.0, -9.0,
+        ])?
+        let x_step1 = heme.Tensor.new([4, 2], [
+            -3.5, 2.5,
+            -1.5, 4.5,
+            -2.5, 1.5,
+            -1.0, 3.5,
+        ])?
+        let y_step1 = heme.Tensor.new([4, 2], [
+            9.0, -7.0,
+            5.0, -11.0,
+            7.0, -5.0,
+            4.0, -8.0,
+        ])?
+        let w0_init = heme.Tensor.new([2, 2], [0.4, -0.2, 0.3, 0.5])?
+        let w1_init = heme.Tensor.new([2, 2], [-0.3, 0.6, 0.2, -0.4])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.1, weight_decay: 0.01 }
+        let cfg = heme.TrainConfig { clip: .Norm { max_norm: 0.5, epsilon: 1.0e-6 }, accum_steps: 2 }
+
+        let g_cpu = heme.Graph.new()
+        let (xc, yc, w0c, w1c, lc) = dist_two_matmul_graph(mut g_cpu, x_step0, y_step0, w0_init, w1_init)?
+        g_cpu.minimize_with(lc, opt, cfg)?
+
+        let g_z2 = heme.Graph.new()
+        let (xz, yz, w0z, w1z, lz) = dist_two_matmul_graph(
+            mut g_z2, heme.Tensor.zeros([1, 2])?, heme.Tensor.zeros([1, 2])?, w0_init, w1_init,
+        )?
+        let z2 = Zero2DistributedSession.open(
+            mut g_z2, lz, opt, cfg, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2)
+
+        for step in 0..4 {
+            let xb = if step % 2 == 0 { x_step0.clone() } else { x_step1.clone() }
+            let yb = if step % 2 == 0 { y_step0.clone() } else { y_step1.clone() }
+            let x_sh = xb.chunk(0, 4)?
+            let y_sh = yb.chunk(0, 4)?
+            g_cpu.assign(xc, xb)?
+            g_cpu.assign(yc, yb)?
+            z2.assign_shards(xz, x_sh)?
+            z2.assign_shards(yz, y_sh)?
+
+            let l_cpu = g_cpu.train_step()?
+            let l_z2 = if step < 2 { z2.train_step()? } else { z2.train_step_parallel()? }
+            assert (l_cpu - l_z2).abs() < 0.001
+
+            // Odd micro-step 0 must NOT update weights yet!
+            if step == 0 {
+                assert z2.read_replica(0, w0z)?.data().eq(w0_init.data())
+                assert z2.read_replica(3, w1z)?.data().eq(w1_init.data())
+            }
+        }
+
+        let ew0 = g_cpu.read(w0c)?
+        let ew1 = g_cpu.read(w1c)?
+        for r in 0..4 {
+            cuda_assert_close(z2.read_replica(r, w0z)?, ew0, 0.0005)
+            cuda_assert_close(z2.read_replica(r, w1z)?, ew1, 0.0005)
+        }
+    }
+}
+
+test "Zero2DistributedSession preserves BatchNorm1d aux buffers, Dropout RNG, train/eval, and checkpointing" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. BatchNorm1d running_mean sync + train/eval toggle + download.
+        let g_bn = heme.Graph.new()
+        let xb = g_bn.input(heme.Tensor.zeros([2, 3])?)
+        let yb = g_bn.data(heme.Tensor.zeros([2, 3])?)
+        let bn = heme.BatchNorm1d.named_new(mut g_bn, "bn", 3, 0.25, 1.0e-5)?
+        let ob = bn.forward(mut g_bn, xb)?
+        let lb = g_bn.mse(ob, yb)?
+
+        let z2_bn = Zero2DistributedSession.open(
+            mut g_bn, lb, .Sgd { lr: 0.1 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions { enable_buffer_pool: true },
+        )?
+        defer Zero2DistributedSession.close(move z2_bn)
+
+        let bn_x = [
+            heme.Tensor.new([2, 3], [1.0, 2.0, 3.0, 3.0, 4.0, 5.0])?,
+            heme.Tensor.new([2, 3], [5.0, 6.0, 7.0, 7.0, 8.0, 9.0])?,
+        ]
+        z2_bn.assign_shards(xb, bn_x)?
+        z2_bn.assign_shards(yb, [heme.Tensor.zeros([2, 3])?, heme.Tensor.zeros([2, 3])?])?
+        let _ = z2_bn.train_step()?
+        let expected_rm = heme.Tensor.new([3], [1.0, 1.25, 1.5])?
+        cuda_assert_close(z2_bn.read_replica(0, bn.running_mean)?, expected_rm, 0.0002)
+        cuda_assert_close(z2_bn.read_replica(1, bn.running_mean)?, expected_rm, 0.0002)
+
+        // Eval mode freezes running_mean; train mode resumes updates.
+        z2_bn.eval()?
+        let eval_outs = z2_bn.forward_shards(ob)?
+        assert eval_outs.len() == 2
+        cuda_assert_close(z2_bn.read_replica(0, bn.running_mean)?, expected_rm, 0.0002)
+        z2_bn.download(mut g_bn)?
+        cuda_assert_close(g_bn.read(bn.running_mean)?, expected_rm, 0.0002)
+
+        z2_bn.train()?
+        let _ = z2_bn.train_step_parallel()?
+        assert !z2_bn.read_replica(0, bn.running_mean)?.data().eq(expected_rm.data())
+
+        // 2. Dropout RNG counter advances across all replicas on seq and parallel steps.
+        let dw_init = heme.Tensor.new([4, 2], [0.2, -0.3, 0.4, -0.1, 0.3, 0.2, -0.2, 0.5])?
+        let g_drop = heme.Graph.new()
+        let (xd, yd, ld, rngd) = dist_dropout_graph(mut g_drop, dw_init)?
+        let z2_drop = Zero2DistributedSession.open(
+            mut g_drop, ld, .Sgd { lr: 0.05 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2_drop)
+        z2_drop.assign_shards(xd, [
+            heme.Tensor.new([2, 4], [1.0, 2.0, -1.0, 0.5, 0.25, -0.5, 1.5, -1.0])?,
+            heme.Tensor.new([2, 4], [-0.5, 1.0, 0.5, 2.0, -1.0, 0.75, -0.25, 1.0])?,
+        ])?
+        z2_drop.assign_shards(yd, [heme.Tensor.ones([2, 2])?, heme.Tensor.zeros([2, 2])?])?
+        assert z2_drop.read_replica(0, rngd)?.item()? == 0.0
+        let _ = z2_drop.train_step()?
+        assert z2_drop.read_replica(0, rngd)?.item()? == 1.0
+        assert z2_drop.read_replica(1, rngd)?.item()? == 1.0
+        let _ = z2_drop.train_step_parallel()?
+        assert z2_drop.read_replica(0, rngd)?.item()? == 2.0
+        assert z2_drop.read_replica(1, rngd)?.item()? == 2.0
+
+        // 3. Checkpointed non-sink sqrt(mse + 0.25) loss parity with Zero1 (same 2-shard split).
+        let x_all = heme.Tensor.new([4, 3], [
+            1.0, -0.5, 0.25,
+            -0.5, 1.0, -0.25,
+            0.25, 0.75, 0.5,
+            -0.75, -0.25, 1.0,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.6, -0.3,
+            -0.4, 0.8,
+            0.2, 0.5,
+            -0.7, -0.2,
+        ])?
+        let w1_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 5.5) * 0.08 })?
+        let w2_init = heme.Tensor.new([4, 2], Vec.from_fn(8) { i => (i.to_f32() - 3.5) * 0.09 })?
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+
+        let g_z1c = heme.Graph.new()
+        let (xz1, yz1, lz1) = dist_ckpt_sqrt_graph(
+            mut g_z1c, heme.Tensor.zeros([2, 3])?, heme.Tensor.zeros([2, 2])?, w1_init, w2_init,
+        )?
+        let z1_ckpt = Zero1DistributedSession.open(
+            mut g_z1c, lz1, opt, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions { enable_buffer_pool: true },
+        )?
+        defer Zero1DistributedSession.close(move z1_ckpt)
+
+        let g_z2c = heme.Graph.new()
+        let (xzc, yzc, lzc) = dist_ckpt_sqrt_graph(
+            mut g_z2c, heme.Tensor.zeros([2, 3])?, heme.Tensor.zeros([2, 2])?, w1_init, w2_init,
+        )?
+        let z2_ckpt = Zero2DistributedSession.open(
+            mut g_z2c, lzc, opt, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions { enable_buffer_pool: true },
+        )?
+        defer Zero2DistributedSession.close(move z2_ckpt)
+        let x_sh = x_all.chunk(0, 2)?
+        let y_sh = y_all.chunk(0, 2)?
+        z1_ckpt.assign_shards(xz1, x_sh)?
+        z1_ckpt.assign_shards(yz1, y_sh)?
+        z2_ckpt.assign_shards(xzc, x_sh)?
+        z2_ckpt.assign_shards(yzc, y_sh)?
+        for _ in 0..4 {
+            let l_1 = z1_ckpt.train_step()?
+            let l_2 = z2_ckpt.train_step()?
+            assert l_2 >= 0.49
+            assert (l_1 - l_2).abs() < 0.0002
+        }
+    }
+}
+
+test "Zero2DistributedSession atomic NonFinite rollback preserves weights, Adam moments, aux buffers, and RNG" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. Pre-step Inf gradient via sqrt(0): weights strictly unchanged.
+        let w0_init = heme.Tensor.new([1, 1], [1.5])?
+        let w1_init = heme.Tensor.new([1, 1], [0.0])?
+        let g_pre = heme.Graph.new()
+        let x_pre = g_pre.input(heme.Tensor.new([1, 1], [2.0])?)
+        let y_pre = g_pre.data(heme.Tensor.new([1, 1], [0.5])?)
+        let w0_pre = g_pre.parameter(w0_init.clone())
+        let w1_pre = g_pre.parameter(w1_init.clone())
+        let l_pre = g_pre.mse(g_pre.add(g_pre.mul(x_pre, w0_pre)?, g_pre.sqrt(w1_pre)?)?, y_pre)?
+        let z2_pre = Zero2DistributedSession.open(
+            mut g_pre, l_pre, .Sgd { lr: 0.1 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2_pre)
+        let caught_pre = try {
+            let _ = z2_pre.train_step()?
+            false
+        } catch { Error.NonFinite => true, _ => ? }
+        assert caught_pre
+        assert z2_pre.read_replica(0, w0_pre)?.data().eq(w0_init.data())
+        assert z2_pre.read_replica(1, w1_pre)?.data().eq(w1_init.data())
+
+        // 2. Mid-step Adam overflow (rank 0 finite, rank 1 g*g = Inf) with BatchNorm + Dropout:
+        // BOTH sequential and parallel MUST roll back weights, Adam moments, aux buffers, and RNG!
+        let opt_adam = heme.Optimizer.Adam { lr: 0.1 }
+        let huge_scale = 2.0e20f32
+
+        let g_ovf = heme.Graph.new()
+        let xo = g_ovf.input(heme.Tensor.new([1, 1], [1.0])?)
+        let so = g_ovf.data(heme.Tensor.new([1, 1], [huge_scale])?)
+        let yo = g_ovf.data(heme.Tensor.new([1, 1], [0.5])?)
+        let w0o = g_ovf.parameter(heme.Tensor.new([1, 1], [1.0])?)
+        let w1o = g_ovf.parameter(heme.Tensor.new([1, 1], [0.0])?)
+        // Side-branch BatchNorm running stats + Dropout RNG registered on the same graph.
+        let aux_in = g_ovf.input(heme.Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?)
+        let bn = heme.BatchNorm1d.named_new(mut g_ovf, "bn_ovf", 2, 0.5, 1.0e-5)?
+        let _ = bn.forward(mut g_ovf, aux_in)?
+        let drop = heme.Dropout.new(mut g_ovf, 0.5, 99)?
+        let _ = drop.forward(mut g_ovf, aux_in)?
+        let rng_o = g_ovf.rng_counters()[0]
+        let pred_o = g_ovf.add(g_ovf.mul(xo, w0o)?, g_ovf.mul(so, w1o)?)?
+        let loss_o = g_ovf.mse(pred_o, yo)?
+
+        let z2_ovf = Zero2DistributedSession.open(
+            mut g_ovf, loss_o, opt_adam, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2_ovf)
+
+        let rm_before = z2_ovf.read_replica(0, bn.running_mean)?
+        let seq_ovf = try {
+            let _ = z2_ovf.train_step()?
+            false
+        } catch { Error.NonFinite => true, _ => ? }
+        assert seq_ovf
+        assert z2_ovf.read_replica(0, w0o)?.data()[0] == 1.0
+        assert z2_ovf.read_replica(1, w0o)?.data()[0] == 1.0
+        assert z2_ovf.read_replica(0, bn.running_mean)?.data().eq(rm_before.data())
+        assert z2_ovf.read_replica(0, rng_o)?.item()? == 0.0
+
+        let par_ovf = try {
+            let _ = z2_ovf.train_step_parallel()?
+            false
+        } catch { Error.NonFinite => true, _ => ? }
+        assert par_ovf
+        assert z2_ovf.read_replica(0, w0o)?.data()[0] == 1.0
+        assert z2_ovf.read_replica(0, bn.running_mean)?.data().eq(rm_before.data())
+        assert z2_ovf.read_replica(0, rng_o)?.item()? == 0.0
+
+        // Follow-up finite step must match a fresh step-1 Adam update (proving moments rolled back!).
+        z2_ovf.assign_all(so, heme.Tensor.new([1, 1], [1.0])?)?
+        let _ = z2_ovf.train_step()?
+        let w0_after = z2_ovf.read_replica(0, w0o)?.data()[0]
+
+        let g_ctrl = heme.Graph.new()
+        let (_, w0c, lc) = dist_scaled_sum_graph(mut g_ctrl, 1.0)?
+        g_ctrl.minimize(lc, opt_adam)?
+        let _ = g_ctrl.train_step()?
+        assert (w0_after - g_ctrl.read(w0c)?.data()[0]).abs() < 0.0001
+        assert z2_ovf.read_replica(0, rng_o)?.item()? == 1.0
+    }
+}
+
+test "Zero2DistributedSession handles frozen parameters, n_params < world, and native accum_steps > 1" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x_all = heme.Tensor.new([4, 2], [
+            1.0, -0.5,
+            -0.5, 1.0,
+            0.5, 0.5,
+            -1.0, -0.25,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.4, -0.2,
+            -0.3, 0.6,
+            0.2, 0.3,
+            -0.5, -0.1,
+        ])?
+        let w_frozen_init = heme.Tensor.new([2, 2], [0.5, -0.25, 0.25, 0.5])?
+        let w_train_init = heme.Tensor.new([2, 2], [0.3, 0.1, -0.2, 0.4])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+        // Native SurrogateOpt accumulation (clip: .None, accum_steps: 2) with 1 trainable param across 4 devices!
+        let cfg = heme.TrainConfig { clip: .None, accum_steps: 2 }
+
+        let g_cpu = heme.Graph.new()
+        let (xc, yc, w0c, w1c, lc) = dist_two_matmul_graph(mut g_cpu, x_all, y_all, w_frozen_init, w_train_init)?
+        g_cpu.freeze(w0c)?
+        g_cpu.minimize_with(lc, opt, cfg)?
+
+        let g_z2 = heme.Graph.new()
+        let (xz, yz, w0z, w1z, lz) = dist_two_matmul_graph(
+            mut g_z2, heme.Tensor.zeros([1, 2])?, heme.Tensor.zeros([1, 2])?, w_frozen_init, w_train_init,
+        )?
+        g_z2.freeze(w0z)?
+        let z2 = Zero2DistributedSession.open(
+            mut g_z2, lz, opt, cfg, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2)
+        // Only 1 trainable param across 4 devices -> rank 0 owns 1, ranks 1..3 own 0.
+        assert z2.owned_param_count(0) == 1
+        assert z2.owned_param_count(1) == 0 && z2.owned_grad_bytes(1) == 0 && z2.owned_opt_bytes(1) == 0
+
+        z2.assign_shards(xz, x_all.chunk(0, 4)?)?
+        z2.assign_shards(yz, y_all.chunk(0, 4)?)?
+        for step in 0..4 {
+            let lc_v = g_cpu.train_step()?
+            let lz_v = z2.train_step()?
+            assert (lc_v - lz_v).abs() < 0.0002
+            if step == 0 {
+                assert z2.read_replica(0, w1z)?.data().eq(w_train_init.data())
+            }
+        }
+        assert z2.read_replica(0, w0z)?.data().eq(w_frozen_init.data())
+        cuda_assert_close(z2.read_replica(3, w1z)?, g_cpu.read(w1c)?, 0.0002)
+        z2.download(mut g_z2)?
+        assert g_z2.read(w0z)?.data().eq(w_frozen_init.data())
+        cuda_assert_close(g_z2.read(w1z)?, g_cpu.read(w1c)?, 0.0002)
+    }
+}

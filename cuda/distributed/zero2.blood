@@ -1,0 +1,753 @@
+/// ZeRO Stage 2 gradient- and optimizer-state-sharded distributed GPU session
+/// (`Zero2DistributedSession`), executing forward-only persistent replicas with ephemeral
+/// pooled backward passes that immediately release non-owned gradient slots after device-side
+/// `flat_reduce_scatter(..., .Mean)`, followed by sharded per-rank optimizer steps and
+/// `flat_allgather` parameter synchronization.
+namespace heme.cuda
+
+// --- Shared ZeRO-2 / FSDP internal memory, partitioning, and plan helpers ---
+
+priv fn dist_zero_memory_stats() -> DeviceMemoryStats {
+    DeviceMemoryStats {
+        total_slots: 0,
+        dedicated_bytes: 0,
+        pooled_arena_bytes: 0,
+        peak_bytes: 0,
+        saved_bytes: 0,
+    }
+}
+
+priv fn dist_add_memory_stats(a: DeviceMemoryStats, b: DeviceMemoryStats) -> DeviceMemoryStats {
+    DeviceMemoryStats {
+        total_slots: a.total_slots + b.total_slots,
+        dedicated_bytes: a.dedicated_bytes + b.dedicated_bytes,
+        pooled_arena_bytes: a.pooled_arena_bytes + b.pooled_arena_bytes,
+        peak_bytes: a.peak_bytes + b.peak_bytes,
+        saved_bytes: a.saved_bytes + b.saved_bytes,
+    }
+}
+
+priv fn dist_query_memory_stats(
+    handle: u64,
+) -> DeviceMemoryStats needs { Native } fails { Error } {
+    if handle == 0 { return dist_zero_memory_stats() }
+    let total_slots: u64 = 0
+    let dedicated_bytes: u64 = 0
+    let pooled_arena_bytes: u64 = 0
+    let peak_bytes: u64 = 0
+    let saved_bytes: u64 = 0
+    check_status(Native.memory_stats(
+        handle,
+        mut total_slots,
+        mut dedicated_bytes,
+        mut pooled_arena_bytes,
+        mut peak_bytes,
+        mut saved_bytes,
+    ))?
+    DeviceMemoryStats {
+        total_slots,
+        dedicated_bytes,
+        pooled_arena_bytes,
+        peak_bytes,
+        saved_bytes,
+    }
+}
+
+priv fn dist_surrogate_opt_state_bytes(opt: SurrogateOpt) -> u64 {
+    if opt.handle == 0 { return 0 }
+    let bytes: u64 = 0
+    for i in 0..opt.state_slots.len() {
+        let s_slot = opt.state_slots[i]
+        let is_param = for ps in opt.param_slots {
+            if ps == s_slot { break true }
+        } else {
+            false
+        }
+        if !is_param { bytes += opt.state_elems[i] * 4 }
+    }
+    bytes
+}
+
+// Longest-Processing-Time-first (LPT) parameter partitioning across `world` ranks so each rank
+// owns ~`1/W` bytes (avoiding `(W, b)` parity imbalance from naive `pi % W` round-robin).
+priv fn dist_lpt_assign_owners(param_elems: [u64], world: u64) -> Vec<u64> {
+    let n = param_elems.len()
+    let order = Vec.from_fn(n) { i => i }
+    for i in 1..n {
+        let key = order[i]
+        let key_sz = param_elems[key]
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            let prev_sz = param_elems[prev]
+            if prev_sz < key_sz {
+                order[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key
+    }
+    let rank_load = Vec.filled(world, 0u64)
+    let owners = Vec.filled(n, 0u64)
+    for idx in order {
+        let best_r: u64 = 0
+        let best_load = rank_load[0]
+        for r in 1..world {
+            if rank_load[r] < best_load {
+                best_load = rank_load[r]
+                best_r = r
+            }
+        }
+        owners[idx] = best_r
+        rank_load[best_r] += param_elems[idx]
+    }
+    owners
+}
+
+// Converts a `compile_plan` output into self-contained `EmittedOp`s without retaining a host
+// `heme.Graph`, dropping initial data for slots listed in `skip_slots`.
+priv fn dist_bake_plan_ops(
+    g: heme.Graph,
+    plan: Plan,
+    skip_slots: [bool],
+) -> Vec<EmittedOp> fails { heme.Error } {
+    let out: Vec<EmittedOp> = Vec.with_capacity(plan.ops.len())
+    for slot_id in 0..plan.ops.len() {
+        let op = plan.ops[slot_id]
+        if slot_id < skip_slots.len() && skip_slots[slot_id] {
+            out.push(EmittedOp { spec: op.spec, init: .None, use_typed: op.use_typed })
+            continue
+        }
+        let baked_init: EmittedInit = match op.init {
+            .None => .None
+            .F32(vals) => .F32(vals.clone())
+            .Bytes(raw) => .Bytes(raw.clone())
+            .GraphLeaf(node) => .F32(g.read(node)?.data().to_vec())
+        }
+        out.push(EmittedOp { spec: op.spec, init: move baked_init, use_typed: op.use_typed })
+    }
+    out
+}
+
+priv fn dist_write_host_leaf(
+    mut g: heme.Graph,
+    node: heme.Node,
+    move value: heme.Tensor,
+) fails { heme.Error } {
+    if g.step(node)?.op is .Leaf(.State) {
+        g.set_buffer(node, move value)?
+    } else {
+        g.assign(node, move value)?
+    }
+}
+
+priv fn dist_par_forward_only(
+    handles: [u64],
+    count: u64,
+) -> Vec<i32> needs { Native, std.tasks.Tasks } {
+    let codes = Vec.filled(handles.len(), STATUS_OK)
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
+        out[0] = Native.forward(handles[r], count)
+    }
+    codes
+}
+
+// --- Zero2DistributedSession ---
+
+@derive(Copy)
+priv struct Zero2LeafSync {
+    priv fwd_slot: u64
+    priv elems: u64
+    priv native_dtype: DType
+}
+
+priv struct Zero2BwdResult {
+    priv mean_loss: f32
+    priv grads: Vec<Vec<f32>>
+    priv aux_rng: ReplicaAuxRng
+}
+
+/// Data-parallel distributed GPU session implementing ZeRO Stage 2 (gradient + optimizer state
+/// sharding):
+/// - Each rank persistently holds ONLY a forward-only replica (weights + forward state, zero
+///   backward/gradient slots) plus its `1/W` sharded optimizer and `1/W` owned gradient shard.
+/// - During each training step, ephemeral buffer-pooled backward handles compute per-rank
+///   gradients, device-side `flat_reduce_scatter(..., .Mean)` delivers each rank's `1/W` owned
+///   gradient shard, and ALL backward handles and non-owned gradient slots are immediately
+///   closed and freed BEFORE stepping the sharded per-rank optimizers and `flat_allgather`ing
+///   updated weights.
+pub linear struct Zero2DistributedSession {
+    priv path: str
+    priv bwd_options: SessionOptions
+    priv fwd_handles: Vec<u64>
+    priv devices: Vec<i32>
+    priv fwd_plan: Plan
+    priv bwd_plan: Plan
+    priv bwd_slot_sync: Vec<Option<Zero2LeafSync>>
+    priv loss_bwd_slot: u64
+    priv param_nodes: Vec<heme.Node>
+    priv param_fwd_slots: Vec<u64>
+    priv grad_bwd_slots: Vec<u64>
+    priv param_elems: Vec<u64>
+    priv aux_src_bwd_slots: Vec<u64>
+    priv aux_tgt_fwd_slots: Vec<u64>
+    priv aux_elems: Vec<u64>
+    priv rng_nodes: Vec<heme.Node>
+    priv rng_fwd_slots: Vec<u64>
+    priv mode_node: Option<heme.Node>
+    priv accum: HostAccum
+    priv ready: Vec<u64>
+    // Per-rank `1/W` sharded optimizer + owned gradient shard sessions (`handle == 0` if empty).
+    priv opts: Vec<SurrogateOpt>
+    priv param_owner: Vec<u64>
+    priv param_opt_slot: Vec<u64>
+    priv grad_opt_slot: Vec<u64>
+    priv param_shard_offset: Vec<u64>
+    priv owned_counts: Vec<u64>
+    priv owned_grad_byte_counts: Vec<u64>
+    priv owned_opt_byte_counts: Vec<u64>
+    // Flat collective staging buffer for device-side ReduceScatter + AllGather.
+    priv comm_buf: FlatCollectiveBuf
+}
+
+/// Opens a ZeRO Stage 2 sharded distributed session across `devices` (`1/W` gradient shard +
+/// `1/W` optimizer state per rank, with forward-only persistent replicas).
+pub fn Zero2DistributedSession.open(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> Zero2DistributedSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    validate_dist_train_config(config)?
+    let world = devices.len()
+
+    // Snapshot and compile the forward-only graph BEFORE appending backward ops so persistent
+    // replicas never allocate or retain backward activations or full gradient slots.
+    let fwd_g = g.clone()
+    let fwd_plan = compile_plan(fwd_g, options)?
+
+    let gradients = dist_backward(mut g, loss)?
+    let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
+        collect_grad_targets(mut g, gradients, true)?
+    let loss_sink = ensure_sink(mut g, loss)?
+    let param_elems = [heme.elements(t.shape())? for t in init_params]
+
+    let bwd_options = SessionOptions {
+        math_mode: options.math_mode,
+        enable_buffer_pool: true,
+        storage_dtype: options.storage_dtype,
+    }
+    let raw_bwd_plan = compile_plan(g, bwd_options)?
+    let bwd_slot_sync: Vec<Option<Zero2LeafSync>> = Vec.filled(raw_bwd_plan.count, .None)
+    let skip_slots = Vec.filled(raw_bwd_plan.count, false)
+    for i in 0..fwd_plan.nodes.len() {
+        let fb = fwd_plan.nodes[i]
+        let bb = raw_bwd_plan.nodes[i]
+        if (fb.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State))
+            && !fb.is_reshape
+            && !fb.is_virtual
+            && !bb.is_reshape
+            && !bb.is_virtual {
+            bwd_slot_sync[bb.slot] = .Some(Zero2LeafSync {
+                fwd_slot: fb.slot,
+                elems: heme.elements(fb.shape)?,
+                native_dtype: fb.native_dtype,
+            })
+            skip_slots[bb.slot] = true
+        }
+    }
+    let baked_ops = dist_bake_plan_ops(g, raw_bwd_plan, skip_slots)?
+    let bwd_plan = Plan {
+        nodes: raw_bwd_plan.nodes,
+        count: raw_bwd_plan.count,
+        ops: move baked_ops,
+        cf_entries: raw_bwd_plan.cf_entries,
+    }
+
+    let loss_bwd_slot = slot(bwd_plan, loss_sink)
+    let param_fwd_slots = [slot(fwd_plan, p) for p in param_nodes]
+    let grad_bwd_slots = [slot(bwd_plan, gn) for gn in grad_nodes]
+    let aux_src_bwd_slots = [slot(bwd_plan, u.source) for u in aux_updates]
+    let aux_tgt_fwd_slots = [slot(fwd_plan, u.target) for u in aux_updates]
+    let aux_elems = [heme.elements(plan_lookup(bwd_plan, u.source)?.shape)? for u in aux_updates]
+    let rng_fwd_slots = [slot(fwd_plan, n) for n in rng_counters]
+
+    // Open forward-only replicas and `1/W` sharded per-rank optimizers with full linear cleanup.
+    let fwd_handles = open_replicas(fwd_g, fwd_plan, path, devices, options)?
+    let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
+    errdefer {
+        close_surrogate_opts(opts)
+        close_handles(fwd_handles)
+    }
+
+    let n_params = param_nodes.len()
+    let param_owner = dist_lpt_assign_owners(param_elems, world)
+    let param_opt_slot = Vec.filled(n_params, 0u64)
+    let grad_opt_slot = Vec.filled(n_params, 0u64)
+    let param_shard_offset = Vec.filled(n_params, 0u64)
+    let owned_counts = Vec.filled(world, 0u64)
+    let owned_grad_byte_counts = Vec.filled(world, 0u64)
+    let owned_opt_byte_counts = Vec.filled(world, 0u64)
+    let max_shard_elems: u64 = 1
+    let local_cfg = sharded_local_config(config)
+
+    for r in 0..world {
+        let shard_indices: Vec<u64> = []
+        let shard_tensors: Vec<heme.Tensor> = []
+        let rank_off: u64 = 0
+        for pi in 0..n_params {
+            if param_owner[pi] == r {
+                shard_indices.push(pi)
+                shard_tensors.push(init_params[pi].clone())
+                param_shard_offset[pi] = rank_off
+                rank_off += param_elems[pi]
+            }
+        }
+        if rank_off > max_shard_elems { max_shard_elems = rank_off }
+        owned_counts[r] = shard_indices.len()
+        owned_grad_byte_counts[r] = rank_off * 4
+        if shard_tensors.is_empty() {
+            opts.push(empty_surrogate_opt())
+            continue
+        }
+        let surr = open_surrogate_optimizer(
+            shard_tensors, optimizer, local_cfg, path, devices[r], options,
+        )?
+        owned_opt_byte_counts[r] = dist_surrogate_opt_state_bytes(surr)
+        for local_i in 0..shard_indices.len() {
+            let pi = shard_indices[local_i]
+            param_opt_slot[pi] = surr.param_slots[local_i]
+            grad_opt_slot[pi] = surr.grad_slots[local_i]
+        }
+        opts.push(move surr)
+    }
+
+    let comm_buf = open_flat_collective_buf(path, devices, max_shard_elems)?
+    Zero2DistributedSession {
+        path: path.clone(),
+        bwd_options,
+        fwd_handles,
+        devices: devices.to_vec(),
+        fwd_plan,
+        bwd_plan,
+        bwd_slot_sync,
+        loss_bwd_slot,
+        param_nodes,
+        param_fwd_slots,
+        grad_bwd_slots,
+        param_elems,
+        aux_src_bwd_slots,
+        aux_tgt_fwd_slots,
+        aux_elems,
+        rng_nodes: rng_counters,
+        rng_fwd_slots,
+        mode_node: g.mode_node(),
+        accum: host_accum_new(config, param_elems),
+        ready: Vec.filled(world, 0u64),
+        opts,
+        param_owner,
+        param_opt_slot,
+        grad_opt_slot,
+        param_shard_offset,
+        owned_counts,
+        owned_grad_byte_counts,
+        owned_opt_byte_counts,
+        comm_buf,
+    }
+}
+
+pub fn Zero2DistributedSession.close(move s: Zero2DistributedSession) needs { Native } {
+    let Zero2DistributedSession { fwd_handles, opts, comm_buf, .. } = s
+    close_flat_collective_buf(comm_buf)
+    close_surrogate_opts(opts)
+    close_handles(fwd_handles)
+}
+
+pub fn Zero2DistributedSession.world_size(s: Zero2DistributedSession) -> u64 {
+    s.fwd_handles.len()
+}
+
+pub fn Zero2DistributedSession.devices(s: Zero2DistributedSession) -> [i32] from { s } {
+    s.devices.view_of()
+}
+
+pub fn Zero2DistributedSession.owned_param_count(s: Zero2DistributedSession, rank: u64) -> u64 {
+    if rank >= s.owned_counts.len() { 0 } else { s.owned_counts[rank] }
+}
+
+/// Returns the byte size of the persistent gradient shard owned by `rank` (`~1/W` of full grads).
+pub fn Zero2DistributedSession.owned_grad_bytes(s: Zero2DistributedSession, rank: u64) -> u64 {
+    if rank >= s.owned_grad_byte_counts.len() { 0 } else { s.owned_grad_byte_counts[rank] }
+}
+
+/// Returns the byte size of the persistent optimizer state owned by `rank` (`~1/W` of opt state).
+pub fn Zero2DistributedSession.owned_opt_bytes(s: Zero2DistributedSession, rank: u64) -> u64 {
+    if rank >= s.owned_opt_byte_counts.len() { 0 } else { s.owned_opt_byte_counts[rank] }
+}
+
+/// Returns per-rank persistent device memory statistics (forward-only replica + `1/W` sharded
+/// optimizer and gradient shard; excludes reclaimed ephemeral backward graphs).
+pub fn Zero2DistributedSession.memory_stats(
+    s: Zero2DistributedSession,
+) -> Vec<DeviceMemoryStats> needs { Native } fails { Error } {
+    let world = s.fwd_handles.len()
+    let out: Vec<DeviceMemoryStats> = Vec.with_capacity(world)
+    for r in 0..world {
+        let fwd_st = dist_query_memory_stats(s.fwd_handles[r])?
+        let opt_st = dist_query_memory_stats(s.opts[r].handle)?
+        out.push(dist_add_memory_stats(fwd_st, opt_st))
+    }
+    out
+}
+
+pub fn Zero2DistributedSession.assign_shards(
+    mut s: Zero2DistributedSession,
+    node: heme.Node,
+    shards: [heme.Tensor],
+) needs { Native } fails { Error, heme.Error } {
+    let target_slot = validate_assign_shards_slot(s.fwd_plan, s.fwd_handles.len(), node, shards)?
+    reset_ready(mut s.ready.view_of_mut())
+    write_shards(s.fwd_handles, target_slot, shards)?
+}
+
+pub fn Zero2DistributedSession.assign_index_shards(
+    mut s: Zero2DistributedSession,
+    node: heme.Node,
+    shards: [heme.IndexTensor],
+) needs { Native } fails { Error, heme.Error } {
+    if shards.len() != s.fwd_handles.len() { fail heme.Error.IncompatibleShapes }
+    let converted: Vec<heme.Tensor> = Vec.with_capacity(shards.len())
+    for shard in shards { converted.push(shard.to_tensor()?) }
+    s.assign_shards(node, converted)?
+}
+
+pub fn Zero2DistributedSession.assign_all(
+    mut s: Zero2DistributedSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let target_slot = assign_leaf_slot(s.fwd_plan, node, value.shape())?
+    reset_ready(mut s.ready.view_of_mut())
+    broadcast_to_handles(s.fwd_handles, target_slot, value.data())?
+    for pi in 0..s.param_nodes.len() {
+        if s.param_nodes[pi] == node {
+            let owner = s.param_owner[pi]
+            check_status(Native.write(s.opts[owner].handle, s.param_opt_slot[pi], value.data()))?
+            break
+        }
+    }
+}
+
+/// Evaluates the forward graph up to `output` on all forward-only replicas.
+pub fn Zero2DistributedSession.forward_shards(
+    mut s: Zero2DistributedSession,
+    output: heme.Node,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    let step = plan_lookup(s.fwd_plan, output)?
+    let prefix = step.prefix
+    let out_slot = step.slot
+    let shape = step.shape.clone()
+    let n = heme.elements(shape)?
+    let results: Vec<heme.Tensor> = Vec.with_capacity(s.fwd_handles.len())
+    for r in 0..s.fwd_handles.len() {
+        s.ready[r] = 0
+        check_status(Native.forward(s.fwd_handles[r], prefix))?
+        s.ready[r] = output.index() + 1
+        let values = read_slot_vec(s.fwd_handles[r], out_slot, n)?
+        results.push(heme.Tensor.from_vec(shape, move values)?)
+    }
+    results
+}
+
+/// Evaluates the forward graph up to `output` concurrently across all replicas via `Tasks`.
+pub fn Zero2DistributedSession.forward_shards_parallel(
+    mut s: Zero2DistributedSession,
+    output: heme.Node,
+) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let step = plan_lookup(s.fwd_plan, output)?
+    let prefix = step.prefix
+    let out_slot = step.slot
+    let shape = step.shape.clone()
+    let n = heme.elements(shape)?
+    let world = s.fwd_handles.len()
+    reset_ready(mut s.ready.view_of_mut())
+    let raw = par_forward_read_replicas(s.fwd_handles, prefix, out_slot, n)
+    let results: Vec<heme.Tensor> = Vec.with_capacity(world)
+    for r in 0..world {
+        check_status(raw[r].rc)?
+        s.ready[r] = output.index() + 1
+        results.push(heme.Tensor.from_vec(shape, raw[r].values.clone())?)
+    }
+    results
+}
+
+// Opens ephemeral buffer-pooled backward handles populated from each rank's current forward leaves.
+priv fn zero2_open_bwd_handles(
+    s: Zero2DistributedSession,
+) -> Vec<u64> needs { Native } fails { Error } {
+    let world = s.fwd_handles.len()
+    let handles: Vec<u64> = Vec.with_capacity(world)
+    errdefer close_handles(handles)
+    for r in 0..world {
+        let h = open_native(s.path, s.devices[r], s.bwd_plan.count)?
+        handles.push(h)
+        apply_options(h, s.bwd_options)?
+        for slot_id in 0..s.bwd_plan.ops.len() {
+            let op = s.bwd_plan.ops[slot_id]
+            if s.bwd_slot_sync[slot_id] is .Some(sync) {
+                if is_float_cuda_dtype(sync.native_dtype) && !op.use_typed {
+                    let cur = read_slot_vec(s.fwd_handles[r], sync.fwd_slot, sync.elems)?
+                    check_status(Native.append(h, op.spec, cur))?
+                } else {
+                    let expected = sync.native_dtype.byte_size(sync.elems)?
+                    let raw = Vec.filled(expected, 0u8)
+                    check_status(Native.read_bytes(
+                        s.fwd_handles[r], sync.fwd_slot, mut raw.view_of_mut(),
+                    ))?
+                    check_status(Native.append_typed(h, op.spec, raw))?
+                }
+                continue
+            }
+            match op.init {
+                .None => {
+                    if op.use_typed {
+                        check_status(Native.append_typed(h, op.spec, []))?
+                    } else {
+                        check_status(Native.append(h, op.spec, []))?
+                    }
+                }
+                .F32(vals) => { check_status(Native.append(h, op.spec, vals))? }
+                .Bytes(raw) => { check_status(Native.append_typed(h, op.spec, raw))? }
+                .GraphLeaf(_) => { fail Error.InvalidPlan }
+            }
+        }
+    }
+    handles
+}
+
+priv fn zero2_collect_bwd_and_scatter(
+    s: Zero2DistributedSession,
+    bwd_handles: [u64],
+    mean_loss: f32,
+) -> Zero2BwdResult needs { Native } fails { Error, heme.Error } {
+    let world = bwd_handles.len()
+    let shard_len = s.comm_buf.shard_elems
+    let full_len = s.comm_buf.full_elems
+    let n_params = s.param_nodes.len()
+
+    // Pack per-rank gradients in owner-grouped layout `[owner * shard_len + offset]` and run
+    // device-side ReduceScatter (MEAN) directly into each rank's owned gradient shard.
+    let rank_full: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for r in 0..world {
+        let flat = Vec.filled(full_len, 0.0f32)
+        for pi in 0..n_params {
+            let gvec = read_slot_vec(bwd_handles[r], s.grad_bwd_slots[pi], s.param_elems[pi])?
+            let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
+            for j in 0..gvec.len() { flat[base + j] = gvec[j] }
+        }
+        rank_full.push(move flat)
+    }
+
+    let shards = flat_reduce_scatter(s.comm_buf, rank_full, .Mean)?
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
+    for pi in 0..n_params {
+        let owner = s.param_owner[pi]
+        let off = s.param_shard_offset[pi]
+        let len = s.param_elems[pi]
+        grads.push(shards[owner].view_of()[off..off + len].to_vec())
+    }
+    check_grads_finite(grads)?
+
+    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_bwd_slots.len())
+    for ai in 0..s.aux_src_bwd_slots.len() {
+        aux_bufs.push(allreduce_slot_to_host(
+            bwd_handles, s.aux_src_bwd_slots[ai], s.aux_elems[ai],
+        )?)
+    }
+    check_grads_finite(aux_bufs)?
+
+    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(world)
+    if !s.rng_fwd_slots.is_empty() {
+        for h in s.fwd_handles {
+            next_rngs.push(read_next_rng_values(h, s.rng_fwd_slots)?)
+        }
+    }
+    Zero2BwdResult {
+        mean_loss,
+        grads,
+        aux_rng: ReplicaAuxRng {
+            aux_bufs,
+            aux_target_slots: s.aux_tgt_fwd_slots.clone(),
+            rng_slots: s.rng_fwd_slots.clone(),
+            next_rngs,
+        },
+    }
+}
+
+// Runs ephemeral pooled forward+backward, ReduceScatters gradients into owning-rank shards,
+// and IMMEDIATELY closes all backward handles (reclaiming all non-owned gradient slots) on exit.
+priv fn zero2_bwd_scatter_seq(
+    s: Zero2DistributedSession,
+) -> Zero2BwdResult needs { Native } fails { Error, heme.Error } {
+    let bwd_handles = zero2_open_bwd_handles(s)?
+    defer close_handles(bwd_handles)
+    let mean_loss = seq_forward_mean_loss(bwd_handles, s.bwd_plan.count, s.loss_bwd_slot)?
+    zero2_collect_bwd_and_scatter(s, bwd_handles, mean_loss)?
+}
+
+priv fn zero2_bwd_scatter_par(
+    s: Zero2DistributedSession,
+) -> Zero2BwdResult needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let bwd_handles = zero2_open_bwd_handles(s)?
+    defer close_handles(bwd_handles)
+    let mean_loss = par_forward_mean_loss(bwd_handles, s.bwd_plan.count, s.loss_bwd_slot)?
+    zero2_collect_bwd_and_scatter(s, bwd_handles, mean_loss)?
+}
+
+priv fn zero2_stage_sharded_grads(
+    mut s: Zero2DistributedSession,
+    move grads: Vec<Vec<f32>>,
+    move aux_rng: ReplicaAuxRng,
+) -> Option<ReplicaAuxRng> needs { Native } fails { Error } {
+    let HostAccumResult { should_step, next_acc, step_grads } =
+        host_accum_prepare(s.accum, move grads)?
+    if !should_step {
+        host_accum_commit_pending(mut s.accum, move next_acc)
+        commit_replica_aux_and_rng(s.fwd_handles, aux_rng)?
+        return .None
+    }
+    for pi in 0..s.param_nodes.len() {
+        let owner = s.param_owner[pi]
+        check_status(Native.write(s.opts[owner].handle, s.grad_opt_slot[pi], step_grads[pi]))?
+    }
+    .Some(move aux_rng)
+}
+
+priv fn zero2_finish_step(
+    mut s: Zero2DistributedSession,
+    aux_rng: ReplicaAuxRng,
+) needs { Native } fails { Error, heme.Error } {
+    host_accum_reset(mut s.accum)
+    let world = s.fwd_handles.len()
+    let shard_len = s.comm_buf.shard_elems
+    let rank_shards: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for r in 0..world {
+        let sh = Vec.filled(shard_len, 0.0f32)
+        for pi in 0..s.param_nodes.len() {
+            if s.param_owner[pi] == r {
+                let updated = read_slot_vec(
+                    s.opts[r].handle, s.param_opt_slot[pi], s.param_elems[pi],
+                )?
+                let off = s.param_shard_offset[pi]
+                for j in 0..updated.len() { sh[off + j] = updated[j] }
+            }
+        }
+        rank_shards.push(move sh)
+    }
+
+    // Device-side AllGather reconstructs updated weights across all forward-only replicas.
+    let gathered = flat_allgather(s.comm_buf, rank_shards)?
+    for pi in 0..s.param_nodes.len() {
+        let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
+        let len = s.param_elems[pi]
+        broadcast_to_handles(
+            s.fwd_handles, s.param_fwd_slots[pi], gathered.view_of()[base..base + len],
+        )?
+    }
+    commit_replica_aux_and_rng(s.fwd_handles, aux_rng)?
+}
+
+/// Runs one ZeRO Stage 2 training step: ephemeral pooled forward+backward -> device-side
+/// `flat_reduce_scatter(..., .Mean)` -> immediate reclamation of all non-owned gradient slots ->
+/// atomic sharded per-rank optimizer step -> device-side `flat_allgather` of updated weights.
+pub fn Zero2DistributedSession.train_step(
+    mut s: Zero2DistributedSession,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    reset_ready(mut s.ready.view_of_mut())
+    let Zero2BwdResult { mean_loss, grads, aux_rng } = zero2_bwd_scatter_seq(s)?
+    let .Some(staged_aux) = zero2_stage_sharded_grads(mut s, move grads, move aux_rng)? else {
+        return mean_loss
+    }
+    step_multi_opt_seq(s.opts)?
+    zero2_finish_step(mut s, staged_aux)?
+    mean_loss
+}
+
+/// Runs one ZeRO Stage 2 training step executing ephemeral pooled replica forward+backward passes
+/// AND per-rank sharded optimizer steps concurrently across host threads via `std.tasks.Tasks`.
+pub fn Zero2DistributedSession.train_step_parallel(
+    mut s: Zero2DistributedSession,
+) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    reset_ready(mut s.ready.view_of_mut())
+    let Zero2BwdResult { mean_loss, grads, aux_rng } = zero2_bwd_scatter_par(s)?
+    let .Some(staged_aux) = zero2_stage_sharded_grads(mut s, move grads, move aux_rng)? else {
+        return mean_loss
+    }
+    step_multi_opt_par(s.opts)?
+    zero2_finish_step(mut s, staged_aux)?
+    mean_loss
+}
+
+pub fn Zero2DistributedSession.set_lr(
+    mut s: Zero2DistributedSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    set_multi_opt_lr(s.opts, lr)?
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+pub fn Zero2DistributedSession.set_hyperparam(
+    mut s: Zero2DistributedSession,
+    node: heme.Node,
+    value: f32,
+) needs { Native } fails { Error, heme.Error } {
+    replicas_set_hyperparam(s.fwd_handles, s.fwd_plan, node, value)?
+    reset_ready(mut s.ready.view_of_mut())
+}
+
+pub fn Zero2DistributedSession.train(mut s: Zero2DistributedSession) needs { Native } fails { Error } {
+    if replicas_set_mode(s.fwd_handles, s.fwd_plan, s.mode_node, 1.0)? {
+        reset_ready(mut s.ready.view_of_mut())
+    }
+}
+
+pub fn Zero2DistributedSession.eval(mut s: Zero2DistributedSession) needs { Native } fails { Error } {
+    if replicas_set_mode(s.fwd_handles, s.fwd_plan, s.mode_node, 0.0)? {
+        reset_ready(mut s.ready.view_of_mut())
+    }
+}
+
+pub fn Zero2DistributedSession.read_replica(
+    s: Zero2DistributedSession,
+    replica: u64,
+    node: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    replicas_read_node(s.fwd_handles, s.fwd_plan, s.ready, replica, node)?
+}
+
+pub fn Zero2DistributedSession.download(
+    s: Zero2DistributedSession,
+    mut g: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    if s.bwd_plan.nodes.len() != g.steps().len() { fail heme.Error.IncompatibleCheckpoint }
+    let values = [
+        replicas_read_node(s.fwd_handles, s.fwd_plan, s.ready, 0, node)?
+        for node in g.state_nodes()
+    ]
+    let rng_vals = [
+        replicas_read_node(s.fwd_handles, s.fwd_plan, s.ready, 0, node)?
+        for node in s.rng_nodes
+    ]
+    g.set_state(move values)?
+    let ri: u64 = 0
+    for rv in move rng_vals {
+        dist_write_host_leaf(mut g, s.rng_nodes[ri], move rv)?
+        ri += 1
+    }
+}
