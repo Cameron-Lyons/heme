@@ -190,11 +190,11 @@ for _ in 0..20 {
 
 ### Core layers, normalization, dropout, and auto-naming
 
-All major layers (`Linear`, `LayerNorm`, `RMSNorm`, `BatchNorm1d`/`2d`,
-`GroupNorm`, `InstanceNorm`, `Conv1d`/`2d`/`3d`, `ConvTranspose2d`, `Embedding`,
-`SwiGLU`, `Mlp`, `SelfAttention`, `MultiHeadAttention`, `TransformerBlock`,
-`TransformerDecoderBlock`, `RNN`/`GRU`/`LSTM`, `Sequential`, and `Layer`) support
-auto-naming and inspection via `.named_new(mut g, prefix, ...)`,
+All major layers (`Linear`, `LayerNorm`, `RMSNorm`, `BatchNorm1d`/`2d`/`3d`,
+`GroupNorm`, `InstanceNorm`, `Conv1d`/`2d`/`3d`, `ConvTranspose1d`/`2d`/`3d`,
+`Embedding`, `SwiGLU`, `Mlp`, `SelfAttention`, `MultiHeadAttention`,
+`TransformerBlock`, `TransformerDecoderBlock`, `RNN`/`GRU`/`LSTM`, `Sequential`,
+and `Layer`) support auto-naming and inspection via `.named_new(mut g, prefix, ...)`,
 `.register_names(mut g, prefix)`, `.parameters()`, `.buffers()`,
 `.named_parameters(g)`, and `.named_buffers(g)`.
 
@@ -205,7 +205,7 @@ auto-naming and inspection via `.named_new(mut g, prefix, ...)`,
 | `BatchNorm1d` / `2d` / `3d` | Channels-last `[N, C]`/`[N, L, C]`, NHWC `[N, H, W, C]`, or NDHWC `[N, D, H, W, C]`. Running stats are persistent `Graph.buffer` leaves updated in `.train()` mode and applied in `.eval()` mode. |
 | `GroupNorm` / `InstanceNorm` | Channels-last group or per-channel spatial normalization (`[N, ..., C]`). |
 | `Dropout` / `Dropout2d` / `DropPath` | Inverted elementwise dropout, spatial channel dropout (NHWC), and stochastic depth backed by deterministic `rand_uniform` and `training_flag()`. |
-| `Sequential` & `Layer` | Full `Layer` enum covering `Linear`, norms, `Dropout`, `Conv1d`/`2d`/`3d`, `ConvTranspose2d`, `Upsample2d`, pools, `Embedding`, `SwiGLU`, `Mlp`, `SelfAttention`, `MultiHeadAttention`, `TransformerBlock`, `RNN`/`GRU`/`LSTM`, `Flatten`, and activations. |
+| `Sequential` & `Layer` | Full `Layer` enum covering `Linear`, norms (`LayerNorm`, `RmsNorm`, `BatchNorm1d`/`2d`/`3d`, `GroupNorm`, `InstanceNorm`), `Dropout`/`Dropout2d`/`DropPath`, `Conv1d`/`2d`/`3d`, `ConvTranspose1d`/`2d`/`3d`, `Upsample2d`, `PixelShuffle`/`PixelUnshuffle`, 1D/2D/3D and adaptive pools, `Embedding`, `SwiGLU`, `Mlp`, `SelfAttention`, `MultiHeadAttention`, `TransformerBlock`, `RNN`/`GRU`/`LSTM`, `Flatten`, and activations. |
 | `Activation` | Unified enum (`Relu`, `Sigmoid`, `Tanh`, `Silu`, `Gelu`, `GeluTanh`, `LeakyRelu`, `Elu`, `Mish`, `Hardswish`) with `.forward(mut g, x)` and `.apply_tensor(t)`. |
 
 ### Vision and recurrent layers
@@ -223,7 +223,7 @@ auto-naming and inspection via `.named_new(mut g, prefix, ...)`,
 | Component | Behavior |
 | --- | --- |
 | `Embedding` & positional encodings | `Embedding`, `sinusoidal_positional_encoding`, `LearnedPositionalEmbedding`, ALiBi (`alibi_slopes`, `alibi_attention_bias`, `alibi_causal_attention_bias`), and RoPE (`RotaryCache.new`, `RotaryCache.new_scaled` with `RopeScaling.{None, Linear, Ntk, Yarn}`, `apply_rope`, `apply_rope_dynamic`). |
-| `MultiHeadAttention` & KV caches | Self/cross/GQA/MQA attention (`AttentionOptions { attn_dropout, ... }`, `scaled_dot_product_attention_with_dropout`), dynamic `KvCache` (`forward_cached*`), and fixed-shape `StaticKvCache` (persistent `.State` buffers + mutable `position` leaf for zero-recompilation decoding via `forward_static_cached*`, `commit_and_advance`, `reset`). |
+| `MultiHeadAttention` & KV caches | Self/cross/GQA/MQA attention (`AttentionOptions { attn_dropout, ... }`, `scaled_dot_product_attention_with_dropout`), dynamic `KvCache` (`forward_cached*`), and fixed-shape `StaticKvCache` (persistent `.State` buffers + mutable `position` leaf for zero-recompilation decoding via `forward_static_cached*`, `commit`, `commit_and_advance`, atomic multi-layer `commit_all`/`commit_all_and_advance`, and `reset`). |
 | `TransformerBlock` & `TransformerDecoderBlock` | Configurable via `TransformerConfig` (`NormKind.{LayerNorm, RmsNorm}`, `NormPosition.{Pre, Post}`, `FfnKind.{Mlp, SwiGlu}`, GQA, `dropout`, `attn_dropout`, `bias`). `TransformerDecoderBlock` adds cross-attention over encoder states. |
 | Adapters & MoE | `LoraLinear` (`LoraConfig`, `from_linear`, `merge_weight`, `unmerge_weight`, `effective_weight`), `QloraLinear` (`QloraQuantMode.{Int4Symmetric, Int8Symmetric, Int8PerChannel}`), and `MoeLayer` (`MoeConfig`, `MoeExpertKind.{SwiGlu, Mlp}`, top-k routing + auxiliary load-balancing loss). |
 | Tokenizers & decoding | `BpeTokenizer` (`train`, `from_vocab`, `encode_with_options`, `decode_skip_special`), `WordPieceTokenizer`, `UnigramTokenizer` (Viterbi `encode_scored`); decoding via `SamplingConfig` (`temperature`, `top_k`, `top_p`, `min_p`, repetition/presence/frequency penalties, `sample_next_token`), `beam_search` (`BeamSearchConfig`, `BeamHypothesis`), and `speculative_verify`. |
@@ -261,7 +261,9 @@ Configure training once outside the loop with `g.minimize(loss, optimizer)?`,
 - **Parameter groups, clipping & accumulation**: `split_weight_decay_groups`
   separates 2D+ weights from 0D/1D biases/norm scales; `GradClip.Value(limit)`
   and `GradClip.Norm { max_norm, epsilon }` clip gradients inside the graph;
-  `TrainConfig { accum_steps: k }` averages gradients across `k` micro-batches.
+  `TrainConfig { accum_steps: k }` averages gradients across `k` micro-batches
+  (`g.accum_steps()`, `g.accum_step_count()`, `g.is_update_step()`,
+  `g.reset_accumulation()`).
 - **Mutable LR & schedulers**: update learning rates in place with zero graph
   rebuilds via `g.set_lr(lr)?` / `g.set_group_lr(group, lr)?` (non-negative
   `lr >= 0.0`, including `0.0` at warmup step 0). Schedules include `LrSchedule`
@@ -280,9 +282,14 @@ Configure training once outside the loop with `g.minimize(loss, optimizer)?`,
   `save_state` / `load_state` (`to_bytes` / `from_bytes`) binary serialization.
 - **High-level `Trainer` loop**: `Trainer` (`TrainLoopConfig`, `fit`,
   `fit_with_callbacks`, `fit_indexed`, `fit_indexed_with_callbacks`, `EpochSummary`)
-  composes LR schedules, `EarlyStopping` (`MonitorMode`),
-  `BestCheckpointTracker` (`CheckpointKind`), `MetricRecord` / `MetricHistory`,
-  `JsonlLogBuffer`, and `CsvLogBuffer`.
+  composes mutually exclusive per-optimizer-step LR schedules
+  (`with_lr_schedule`, `with_extended_lr_schedule`, `with_sequential_lr_schedule`)
+  or epoch-level `ReduceOnPlateau` (`with_plateau_scheduler`), `EarlyStopping`
+  (`MonitorMode`), `BestCheckpointTracker` (`CheckpointKind`), `MetricRecord` /
+  `MetricHistory`, `JsonlLogBuffer`, and `CsvLogBuffer`. When `accum_steps > 1`,
+  `Trainer` aligns epochs to full accumulation cycles (`g.reset_accumulation()`)
+  and advances `global_step` and step schedules on optimizer updates
+  (`g.is_update_step()`).
 - **Datasets, samplers, transforms & loaders**: `TensorDataset`/`DataLoader`,
   `IndexedDataset`/`IndexedDataLoader`, `SequenceDataset`/`SequenceDataLoader`
   (`PaddedBatch`, `PaddedTensorBatch`, `collate_padded_sequences`/`tensors`),
