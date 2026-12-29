@@ -1,0 +1,427 @@
+/// End-to-end tests for `GpuTrainer` wiring `heme.Trainer` directly to `Session`, `GpuEma`,
+/// `GpuAmpTrainer`, `DistributedSession`, `Zero1DistributedSession`, and `PipelineSession`
+/// (with `Zero2DistributedSession` and `FsdpSession` verified alongside them).
+namespace heme.cuda
+
+priv fn gt_make_linear_dataset() -> (heme.Tensor, heme.Tensor) fails { heme.Error } {
+    // Fit y = [2*x0 - x1, -0.5*x0 + 1.5*x1] over 8 samples.
+    let x = heme.Tensor.new([8, 2], [
+        1.0, 0.0,
+        0.0, 1.0,
+        1.0, 1.0,
+        2.0, -1.0,
+        -1.0, 2.0,
+        0.5, 0.5,
+        -0.5, 1.5,
+        1.5, -0.5,
+    ])?
+    let y = heme.Tensor.new([8, 2], [
+        2.0, -0.5,
+        -1.0, 1.5,
+        1.0, 1.0,
+        5.0, -2.5,
+        -4.0, 3.5,
+        0.5, 0.5,
+        -2.5, 2.5,
+        3.5, -1.5,
+    ])?
+    (move x, move y)
+}
+
+test "GpuTrainer.fit_session wires LR schedule, EarlyStopping, BestCheckpointTracker, JSONL/CSV/TensorBoard/ChromeTrace" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let (x_all, y_all) = gt_make_linear_dataset()?
+        let ds_tr = heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?
+        let ds_ev = heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?
+        let train_loader = heme.DataLoader.new(move ds_tr, 4, shuffle: true, drop_last: true)?
+        let eval_loader = heme.DataLoader.new(move ds_ev, 4, shuffle: false, drop_last: true)?
+
+        let g = heme.Graph.new()
+        let x = g.input(heme.Tensor.zeros([4, 2])?)
+        let y = g.data(heme.Tensor.zeros([4, 2])?)
+        let w = g.parameter(heme.Tensor.zeros([2, 2])?)
+        let pred = g.matmul(x, w)?
+        let loss = g.mse(pred, y)?
+        g.minimize_with(loss, .Adam { lr: 0.25 }, heme.TrainConfig {})?
+
+        let sess = Session.open(g, ref_path, 0)?
+        defer Session.close(move sess)
+
+        let gt = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 12,
+            seed: 42,
+            restore_best_on_finish: true,
+        })?
+        gt.with_lr_schedule(.CosineAnnealing { base_lr: 0.25, min_lr: 0.05, total_steps: 24 })?
+        gt.with_early_stopping(heme.EarlyStopping.new(20, 0.0, .Min)?)
+        gt.with_checkpoint_tracker(heme.BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+        gt.with_csv_logger(heme.CsvLogBuffer.new(["train_loss", "eval_loss", "lr"])?)
+        gt.with_tensorboard(heme.TensorBoardWriter.with_wall_time(1_700_000_000.0)?)
+        gt.with_chrome_trace(heme.ChromeTraceBuffer.new())
+
+        let ev_opt: Option<heme.DataLoader> = .Some(move eval_loader)
+        let sums = gt.fit_session(mut sess, x, .Some(y), mut train_loader, mut ev_opt)?
+        assert sums.len() == 12
+        assert gt.global_step() == 24
+        assert gt.epochs_completed() == 12
+        assert sums[11].train_loss < sums[0].train_loss
+        assert (sums[11].eval_loss ?? 999.0) < 0.25
+
+        // Verify LR schedule decayed lr over the run.
+        assert sums[11].lr < sums[0].lr
+        // Verify BestCheckpointTracker captured checkpoints.
+        if gt.checkpoint_tracker() is .Some(tr) {
+            assert tr.save_count() >= 1
+        } else {
+            assert false
+        }
+        // Verify JSONL, CSV, TensorBoard, and ChromeTrace loggers recorded every epoch.
+        assert gt.jsonl_log().len() == 12
+        if gt.csv_log() is .Some(csv) {
+            assert csv.len() == 12
+        } else {
+            assert false
+        }
+        if gt.tensorboard() is .Some(tb) {
+            let recs = heme.decode_tfrecords(tb.as_bytes())?
+            assert recs.len() == 13
+        } else {
+            assert false
+        }
+        if gt.chrome_trace() is .Some(ct) {
+            assert ct.len() >= 24
+        } else {
+            assert false
+        }
+
+        // Verify EarlyStopping triggers cleanly when patience is small and loss is already converged.
+        let ds_es = heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?
+        let es_loader = heme.DataLoader.new(move ds_es, 4, shuffle: false, drop_last: true)?
+        let gt_es = GpuTrainer.new(heme.TrainLoopConfig { epochs: 20, seed: 7 })?
+        gt_es.with_early_stopping(heme.EarlyStopping.new(2, 100.0, .Min)?)
+        let no_ev: Option<heme.DataLoader> = .None
+        let es_sums = gt_es.fit_session(mut sess, x, .Some(y), mut es_loader, mut no_ev)?
+        assert es_sums.len() < 20
+        assert es_sums[es_sums.len() - 1].stopped_early
+    }
+}
+
+test "GpuTrainer.fit_session_with_ema and fit_amp train cleanly on GPU" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let (x_all, y_all) = gt_make_linear_dataset()?
+
+        // 1. Session + GpuEma (eval_with_ema = true).
+        let g_ema = heme.Graph.new()
+        let xe = g_ema.input(heme.Tensor.zeros([4, 2])?)
+        let ye = g_ema.data(heme.Tensor.zeros([4, 2])?)
+        let we = g_ema.parameter(heme.Tensor.zeros([2, 2])?)
+        let le = g_ema.mse(g_ema.matmul(xe, we)?, ye)?
+        g_ema.minimize_with(le, .Adam { lr: 0.2 }, heme.TrainConfig {})?
+
+        let sess_ema = Session.open(g_ema, ref_path, 0)?
+        defer Session.close(move sess_ema)
+        let ema = GpuEma.new(sess_ema, 0.8)?
+
+        let ds_tr1 = heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?
+        let ds_ev1 = heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?
+        let tr1 = heme.DataLoader.new(move ds_tr1, 4, shuffle: true, drop_last: true)?
+        let ev1: Option<heme.DataLoader> = .Some(
+            heme.DataLoader.new(move ds_ev1, 4, shuffle: false, drop_last: true)?,
+        )
+
+        let gt1 = GpuTrainer.new(heme.TrainLoopConfig { epochs: 6, seed: 11 })?
+        let (sums1, out_ema) = gt1.fit_session_with_ema(
+            mut sess_ema, move ema, true, xe, .Some(ye), mut tr1, mut ev1,
+        )?
+        assert sums1.len() == 6
+        assert out_ema.updates() == 12
+        assert !out_ema.is_applied()
+        assert sums1[5].train_loss < sums1[0].train_loss
+        assert (sums1[5].eval_loss ?? 999.0) < (sums1[0].eval_loss ?? 999.0)
+
+        // 2. GpuAmpTrainer (MathMode.Fp16 + GradScaler + BestCheckpointTracker).
+        let g_amp = heme.Graph.new()
+        let xa = g_amp.input(heme.Tensor.zeros([4, 2])?)
+        let ya = g_amp.data(heme.Tensor.zeros([4, 2])?)
+        let wa = g_amp.parameter(heme.Tensor.zeros([2, 2])?)
+        let la = g_amp.mse(g_amp.matmul(xa, wa)?, ya)?
+        let scaler = heme.GradScaler.new(128.0, 2.0, 0.5, 4)?
+        let amp = GpuAmpTrainer.open(
+            mut g_amp, la, .Adam { lr: 0.2 }, heme.TrainConfig {}, scaler,
+            ref_path, 0, SessionOptions { math_mode: .Fp16 },
+        )?
+        defer GpuAmpTrainer.close(move amp)
+
+        let ds_tr2 = heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?
+        let ds_ev2 = heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?
+        let tr2 = heme.DataLoader.new(move ds_tr2, 4, shuffle: true, drop_last: true)?
+        let ev2: Option<heme.DataLoader> = .Some(
+            heme.DataLoader.new(move ds_ev2, 4, shuffle: false, drop_last: true)?,
+        )
+
+        let gt2 = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 8,
+            seed: 13,
+            restore_best_on_finish: true,
+        })?
+        gt2.with_checkpoint_tracker(heme.BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+        let sums2 = gt2.fit_amp(mut amp, la, xa, .Some(ya), mut tr2, mut ev2)?
+        assert sums2.len() == 8
+        assert amp.applied_steps() == 16
+        assert sums2[7].train_loss < sums2[0].train_loss
+    }
+}
+
+test "GpuTrainer drives DistributedSession, Zero1, Zero2, FsdpSession, and PipelineSession end-to-end" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let (x_all, y_all) = gt_make_linear_dataset()?
+
+        // 1. DistributedSession (GradAllReduce, 2 devices, parallel).
+        let g_dp = heme.Graph.new()
+        let xdp = g_dp.input(heme.Tensor.zeros([2, 2])?)
+        let ydp = g_dp.data(heme.Tensor.zeros([2, 2])?)
+        let wdp = g_dp.parameter(heme.Tensor.zeros([2, 2])?)
+        let ldp = g_dp.mse(g_dp.matmul(xdp, wdp)?, ydp)?
+        let dist = DistributedSession.open_grad_allreduce(
+            mut g_dp, ldp, .Adam { lr: 0.25 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer DistributedSession.close(move dist)
+
+        let tr_dp = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: true, drop_last: true,
+        )?
+        let ev_dp: Option<heme.DataLoader> = .Some(heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?)
+        let gt_dp = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 8,
+            seed: 5,
+            restore_best_on_finish: true,
+        })?
+        gt_dp.with_lr_schedule(.StepDecay { base_lr: 0.25, gamma: 0.8, step_size: 8 })?
+        gt_dp.with_checkpoint_tracker(heme.BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+        let dp_sums = gt_dp.fit_distributed_parallel(
+            mut dist, xdp, .Some(ydp), mut tr_dp, mut ev_dp,
+        )?
+        assert dp_sums.len() == 8
+        assert dp_sums[7].train_loss < dp_sums[0].train_loss
+        assert (dp_sums[7].eval_loss ?? 999.0) < 0.5
+
+        // 2. Zero1DistributedSession (2 devices, parallel).
+        let g_z1 = heme.Graph.new()
+        let xz1 = g_z1.input(heme.Tensor.zeros([2, 2])?)
+        let yz1 = g_z1.data(heme.Tensor.zeros([2, 2])?)
+        let wz1 = g_z1.parameter(heme.Tensor.zeros([2, 2])?)
+        let bz1 = g_z1.parameter(heme.Tensor.zeros([2])?)
+        let z1_mm = g_z1.matmul(xz1, wz1)?
+        let z1_b = g_z1.broadcast_to(bz1, [2, 2])?
+        let lz1 = g_z1.mse(g_z1.add(z1_mm, z1_b)?, yz1)?
+        let z1 = Zero1DistributedSession.open(
+            mut g_z1, lz1, .Adam { lr: 0.25 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero1DistributedSession.close(move z1)
+
+        let tr_z1 = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: true, drop_last: true,
+        )?
+        let ev_z1: Option<heme.DataLoader> = .Some(heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?)
+        let gt_z1 = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 8,
+            seed: 5,
+            restore_best_on_finish: true,
+        })?
+        gt_z1.with_checkpoint_tracker(heme.BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+        let z1_sums = gt_z1.fit_zero1_parallel(
+            mut z1, xz1, .Some(yz1), mut tr_z1, mut ev_z1,
+        )?
+        assert z1_sums.len() == 8
+        assert z1_sums[7].train_loss < z1_sums[0].train_loss
+
+        // 3. PipelineSession (2 stages, OneFOneB, parallel).
+        let g0 = heme.Graph.new()
+        let x0 = g0.input(heme.Tensor.zeros([1, 2])?)
+        let w0 = g0.parameter(heme.Tensor.new([2, 3], [0.2, -0.1, 0.3, -0.2, 0.1, 0.2])?)
+        let y0 = g0.tanh(g0.matmul(x0, w0)?)?
+
+        let g1 = heme.Graph.new()
+        let x1 = g1.input(heme.Tensor.zeros([1, 3])?)
+        let t1 = g1.data(heme.Tensor.zeros([1, 2])?)
+        let w1 = g1.parameter(heme.Tensor.new([3, 2], [0.1, -0.2, 0.3, 0.1, -0.1, 0.2])?)
+        let y1 = g1.matmul(x1, w1)?
+        let l1 = g1.mse(y1, t1)?
+
+        let inter_gs: Vec<heme.Graph> = Vec.with_capacity(1)
+        inter_gs.push(move g0)
+        let pipe = PipelineSession.open_with_schedule(
+            mut inter_gs,
+            [PipelineStageSpec { input: x0, output: y0 }],
+            mut g1,
+            PipelineFinalStageSpec { input: x1, target: t1, output: y1, loss: l1 },
+            .Adam { lr: 0.15 },
+            heme.TrainConfig {},
+            ref_path,
+            [0, 1],
+            SessionOptions {},
+            .OneFOneB,
+        )?
+        defer PipelineSession.close(move pipe)
+
+        let tr_pp = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: true, drop_last: true,
+        )?
+        let ev_pp: Option<heme.DataLoader> = .Some(heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?)
+        let gt_pp = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 8,
+            seed: 9,
+            restore_best_on_finish: true,
+        })?
+        gt_pp.with_checkpoint_tracker(heme.BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+        let pp_sums = gt_pp.fit_pipeline_parallel(mut pipe, mut tr_pp, mut ev_pp)?
+        assert pp_sums.len() == 8
+        assert pp_sums[7].train_loss < pp_sums[0].train_loss
+        assert pipe.p2p_transfers() > 0
+
+        // 4. Zero2DistributedSession (2 devices, parallel).
+        let g_z2 = heme.Graph.new()
+        let xz2 = g_z2.input(heme.Tensor.zeros([2, 2])?)
+        let yz2 = g_z2.data(heme.Tensor.zeros([2, 2])?)
+        let wz2 = g_z2.parameter(heme.Tensor.zeros([2, 2])?)
+        let bz2 = g_z2.parameter(heme.Tensor.zeros([2])?)
+        let z2_mm = g_z2.matmul(xz2, wz2)?
+        let z2_b = g_z2.broadcast_to(bz2, [2, 2])?
+        let lz2 = g_z2.mse(g_z2.add(z2_mm, z2_b)?, yz2)?
+        let z2 = Zero2DistributedSession.open(
+            mut g_z2, lz2, .Adam { lr: 0.25 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2)
+
+        let tr_z2 = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: true, drop_last: true,
+        )?
+        let ev_z2: Option<heme.DataLoader> = .Some(heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?)
+        let gt_z2 = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 8,
+            seed: 5,
+            restore_best_on_finish: true,
+        })?
+        gt_z2.with_checkpoint_tracker(heme.BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+        let z2_sums = gt_z2.fit_zero2_parallel(
+            mut z2, lz2, xz2, .Some(yz2), mut tr_z2, mut ev_z2,
+        )?
+        assert z2_sums.len() == 8
+        assert z2_sums[7].train_loss < z2_sums[0].train_loss
+        assert (z2_sums[7].eval_loss ?? 999.0) < 0.5
+
+        // 5. FsdpSession (ZeRO Stage 3, 2 devices, parallel).
+        let g_fs = heme.Graph.new()
+        let xfs = g_fs.input(heme.Tensor.zeros([2, 2])?)
+        let yfs = g_fs.data(heme.Tensor.zeros([2, 2])?)
+        let wfs = g_fs.parameter(heme.Tensor.zeros([2, 2])?)
+        let bfs = g_fs.parameter(heme.Tensor.zeros([2])?)
+        let fs_mm = g_fs.matmul(xfs, wfs)?
+        let fs_b = g_fs.broadcast_to(bfs, [2, 2])?
+        let lfs = g_fs.mse(g_fs.add(fs_mm, fs_b)?, yfs)?
+        let fsdp = FsdpSession.open(
+            mut g_fs, lfs, .Adam { lr: 0.25 }, heme.TrainConfig {},
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer FsdpSession.close(move fsdp)
+
+        let tr_fs = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: true, drop_last: true,
+        )?
+        let ev_fs: Option<heme.DataLoader> = .Some(heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?)
+        let gt_fs = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 8,
+            seed: 5,
+            restore_best_on_finish: true,
+        })?
+        gt_fs.with_lr_schedule(.StepDecay { base_lr: 0.25, gamma: 0.85, step_size: 8 })?
+        gt_fs.with_checkpoint_tracker(heme.BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+        let fs_sums = gt_fs.fit_fsdp_parallel(
+            mut fsdp, lfs, xfs, .Some(yfs), mut tr_fs, mut ev_fs,
+        )?
+        assert fs_sums.len() == 8
+        assert fs_sums[7].train_loss < fs_sums[0].train_loss
+        assert (fs_sums[7].eval_loss ?? 999.0) < 0.5
+        // Verify ZeRO-2 and FSDP match each other closely when trained on the same seed/batches.
+        assert (z2_sums[0].train_loss - fs_sums[0].train_loss).abs() < 0.001
+
+        // 6. Exercise sequential adapters + ReduceOnPlateau + skip_partial_batches.
+        let x9 = heme.Tensor.concat([x_all.clone(), heme.Tensor.new([1, 2], [0.5, -0.5])?], 0)?
+        let y9 = heme.Tensor.concat([y_all.clone(), heme.Tensor.new([1, 2], [1.5, -1.0])?], 0)?
+        let no_ev: Option<heme.DataLoader> = .None
+        let tr_seq_dp = heme.DataLoader.new(
+            heme.TensorDataset.new(x9.clone(), .Some(y9.clone()))?,
+            4, shuffle: false, drop_last: false,
+        )?
+        let gt_seq = GpuTrainer.new(heme.TrainLoopConfig {
+            epochs: 2,
+            seed: 3,
+            skip_partial_batches: true,
+        })?
+        gt_seq.with_plateau_scheduler(heme.ReduceOnPlateau.new(0.1, 0.5, 1, 0.001, 0.0)?)
+        let seq_dp_sums = gt_seq.fit_distributed(
+            mut dist, xdp, .Some(ydp), mut tr_seq_dp, mut no_ev,
+        )?
+        assert seq_dp_sums.len() == 2 && seq_dp_sums[0].train_batches == 2
+
+        let tr_seq_z1 = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?
+        let gt_seq1 = GpuTrainer.new(heme.TrainLoopConfig { epochs: 2, seed: 3 })?
+        assert gt_seq1.fit_zero1(mut z1, xz1, .Some(yz1), mut tr_seq_z1, mut no_ev)?.len() == 2
+
+        let tr_seq_z2 = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?
+        let gt_seq2 = GpuTrainer.new(heme.TrainLoopConfig { epochs: 2, seed: 3 })?
+        assert gt_seq2.fit_zero2(mut z2, lz2, xz2, .Some(yz2), mut tr_seq_z2, mut no_ev)?.len() == 2
+
+        let tr_seq_fs = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?
+        let gt_seq3 = GpuTrainer.new(heme.TrainLoopConfig { epochs: 2, seed: 3 })?
+        assert gt_seq3.fit_fsdp(mut fsdp, lfs, xfs, .Some(yfs), mut tr_seq_fs, mut no_ev)?.len() == 2
+
+        let tr_seq_pp = heme.DataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?,
+            4, shuffle: false, drop_last: true,
+        )?
+        let gt_seq4 = GpuTrainer.new(heme.TrainLoopConfig { epochs: 2, seed: 3 })?
+        assert gt_seq4.fit_pipeline(mut pipe, mut tr_seq_pp, mut no_ev)?.len() == 2
+    }
+}
