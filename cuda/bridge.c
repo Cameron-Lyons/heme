@@ -1,15 +1,26 @@
-// C11 dlopen/dlsym FFI bridge between Blood (`cuda/abi.blood`) and native HAL libraries.
+// C11 dlopen/dlsym FFI bridge between Blood (`cuda/abi.blood`) and native HAL libraries (ABI v4).
 #include "api.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct PluginLib {
+    void *library;
+    struct PluginLib *next;
+} PluginLib;
+
 typedef struct {
     void *library;
     const HemeApi *api;
     void *context;
+    PluginLib *plugins;
 } Session;
+
+typedef struct {
+    const HemeApi *api;
+    void *comm;
+} CommHandle;
 
 static int load_api(const char *path, void **out_lib, const HemeApi **out_api) {
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -21,7 +32,12 @@ static int load_api(const char *path, void **out_lib, const HemeApi **out_api) {
         !api->forward || !api->train || !api->write || !api->read ||
         !api->set_options || !api->device_count || !api->device_info ||
         !api->memory_stats || !api->profile || !api->train_subset ||
-        !api->allreduce_mean) {
+        !api->allreduce_mean || !api->append_typed || !api->write_bytes ||
+        !api->read_bytes || !api->register_custom_op || !api->comm_unique_id ||
+        !api->comm_init_rank || !api->comm_destroy || !api->collective_allreduce ||
+        !api->collective_broadcast || !api->collective_allgather ||
+        !api->collective_reduce_scatter || !api->collective_alltoall ||
+        !api->collective_p2p_send || !api->collective_p2p_recv) {
         dlclose(lib);
         return HE_ABI;
     }
@@ -30,7 +46,39 @@ static int load_api(const char *path, void **out_lib, const HemeApi **out_api) {
     return HE_OK;
 }
 
+static int gather_contexts(const uint64_t *handles, size_t count,
+                           const HemeApi **api_out, void ***ctxs_out) {
+    if (!handles || count == 0) return HE_INVALID;
+    Session *first = (Session *)(uintptr_t)handles[0];
+    if (!first || !first->api) return HE_INVALID;
+    void **ctxs = (void **)malloc(count * sizeof(void *));
+    if (!ctxs) return HE_ALLOC;
+    for (size_t i = 0; i < count; ++i) {
+        Session *cur = (Session *)(uintptr_t)handles[i];
+        if (!cur || cur->api != first->api) {
+            free(ctxs);
+            return HE_INVALID;
+        }
+        ctxs[i] = cur->context;
+    }
+    *api_out = first->api;
+    *ctxs_out = ctxs;
+    return HE_OK;
+}
+
+static int resolve_comm_arg(uint64_t comm_handle, const HemeApi *expected_api, void **comm_out) {
+    if (comm_handle == 0) {
+        *comm_out = NULL;
+        return HE_OK;
+    }
+    CommHandle *ch = (CommHandle *)(uintptr_t)comm_handle;
+    if (!ch || !ch->comm || (expected_api && ch->api != expected_api)) return HE_INVALID;
+    *comm_out = ch->comm;
+    return HE_OK;
+}
+
 int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle) {
+    if (!path || !handle) return HE_INVALID;
     void *lib = NULL;
     const HemeApi *api = NULL;
     int status = load_api(path, &lib, &api);
@@ -48,28 +96,44 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
     }
     s->library = lib;
     s->api = api;
+    s->plugins = NULL;
     *handle = (uintptr_t)s;
     return HE_OK;
 }
 
 void heme_close(uint64_t handle) {
     Session *s = (Session *)(uintptr_t)handle;
+    if (!s) return;
     s->api->close(s->context);
+    PluginLib *pl = s->plugins;
+    while (pl) {
+        PluginLib *next = pl->next;
+        if (pl->library) dlclose(pl->library);
+        free(pl);
+        pl = next;
+    }
     dlclose(s->library);
     free(s);
 }
 
-int heme_set_options(uint64_t handle, uint32_t math_mode, uint32_t enable_buffer_pool) {
+int heme_set_options(uint64_t handle, uint32_t math_mode, uint32_t enable_buffer_pool,
+                     uint32_t storage_dtype) {
     Session *s = (Session *)(uintptr_t)handle;
     HemeSessionOptions opts;
     opts.math_mode = math_mode;
     opts.enable_buffer_pool = enable_buffer_pool;
+    opts.storage_dtype = storage_dtype;
     return s->api->set_options(s->context, &opts);
 }
 
 int heme_append(uint64_t handle, const HemeSpec *op, const float *data, size_t size) {
     Session *s = (Session *)(uintptr_t)handle;
     return s->api->append(s->context, op, data, size);
+}
+
+int heme_append_typed(uint64_t handle, const HemeSpec *op, const uint8_t *data, size_t byte_len) {
+    Session *s = (Session *)(uintptr_t)handle;
+    return s->api->append_typed(s->context, op, data, byte_len);
 }
 
 int heme_update(uint64_t handle, uint64_t dst, uint64_t src) {
@@ -95,6 +159,53 @@ int heme_write(uint64_t handle, uint64_t slot, const float *data, size_t size) {
 int heme_read(uint64_t handle, uint64_t slot, float *data, size_t size) {
     Session *s = (Session *)(uintptr_t)handle;
     return s->api->read(s->context, slot, data, size);
+}
+
+int heme_write_bytes(uint64_t handle, uint64_t slot, const uint8_t *data, size_t byte_len) {
+    Session *s = (Session *)(uintptr_t)handle;
+    return s->api->write_bytes(s->context, slot, data, byte_len);
+}
+
+int heme_read_bytes(uint64_t handle, uint64_t slot, uint8_t *data, size_t byte_len) {
+    Session *s = (Session *)(uintptr_t)handle;
+    return s->api->read_bytes(s->context, slot, data, byte_len);
+}
+
+int heme_register_custom_op_lib(
+    uint64_t handle,
+    const char *name,
+    const char *lib_path,
+    const char *symbol,
+    uint64_t *op_id_out
+) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !name || !lib_path || !symbol || !op_id_out) return HE_INVALID;
+    void *plib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!plib) return HE_LOAD;
+    void *sym = dlsym(plib, symbol);
+    if (!sym) {
+        dlclose(plib);
+        return HE_LOAD;
+    }
+    HemeCustomOpFn fn = NULL;
+    memcpy(&fn, &sym, sizeof(fn));
+    PluginLib *node = (PluginLib *)malloc(sizeof(*node));
+    if (!node) {
+        dlclose(plib);
+        return HE_ALLOC;
+    }
+    uint64_t op_id = 0;
+    int status = s->api->register_custom_op(s->context, name, fn, NULL, &op_id);
+    if (status != HE_OK) {
+        free(node);
+        dlclose(plib);
+        return status;
+    }
+    node->library = plib;
+    node->next = s->plugins;
+    s->plugins = node;
+    *op_id_out = op_id;
+    return HE_OK;
 }
 
 int heme_device_count(const char *path, int32_t *out) {
@@ -187,20 +298,177 @@ int heme_train_subset(
 }
 
 int heme_allreduce_mean(const uint64_t *handles, size_t count, uint64_t slot) {
-    if (!handles || count == 0) return HE_INVALID;
-    Session *first = (Session *)(uintptr_t)handles[0];
-    if (!first || !first->api || !first->api->allreduce_mean) return HE_UNSUPPORTED;
-    void **ctxs = (void **)malloc(count * sizeof(void *));
-    if (!ctxs) return HE_ALLOC;
-    for (size_t i = 0; i < count; ++i) {
-        Session *cur = (Session *)(uintptr_t)handles[i];
-        if (!cur || cur->api != first->api) {
-            free(ctxs);
-            return HE_INVALID;
-        }
-        ctxs[i] = cur->context;
-    }
-    int status = first->api->allreduce_mean(ctxs, count, slot);
+    const HemeApi *api = NULL;
+    void **ctxs = NULL;
+    int status = gather_contexts(handles, count, &api, &ctxs);
+    if (status != HE_OK) return status;
+    status = api->allreduce_mean(ctxs, count, slot);
     free(ctxs);
     return status;
+}
+
+// --- ABI v4 Communicator & Collective FFI wrappers ---
+
+int heme_comm_unique_id(const char *path, uint8_t *id_out, size_t id_cap, uint64_t *len_out) {
+    if (!path || !id_out || !len_out || id_cap == 0) return HE_INVALID;
+    void *lib = NULL;
+    const HemeApi *api = NULL;
+    int status = load_api(path, &lib, &api);
+    if (status != HE_OK) return status;
+    size_t len = id_cap;
+    status = api->comm_unique_id(id_out, &len);
+    dlclose(lib);
+    if (status != HE_OK) return status;
+    *len_out = (uint64_t)len;
+    return HE_OK;
+}
+
+int heme_comm_init_rank(
+    uint64_t handle,
+    int32_t world_size,
+    int32_t rank,
+    const uint8_t *unique_id,
+    size_t id_len,
+    uint64_t *comm_handle_out
+) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !unique_id || id_len == 0 || !comm_handle_out) return HE_INVALID;
+    CommHandle *ch = (CommHandle *)calloc(1, sizeof(*ch));
+    if (!ch) return HE_ALLOC;
+    int status = s->api->comm_init_rank(s->context, world_size, rank, unique_id, id_len, &ch->comm);
+    if (status != HE_OK) {
+        free(ch);
+        return status;
+    }
+    ch->api = s->api;
+    *comm_handle_out = (uintptr_t)ch;
+    return HE_OK;
+}
+
+int heme_comm_destroy(uint64_t comm_handle) {
+    if (comm_handle == 0) return HE_OK;
+    CommHandle *ch = (CommHandle *)(uintptr_t)comm_handle;
+    int status = ch->api->comm_destroy(ch->comm);
+    free(ch);
+    return status;
+}
+
+int heme_collective_allreduce(
+    uint64_t comm_handle,
+    const uint64_t *handles,
+    size_t count,
+    const uint64_t *slots,
+    size_t slot_count,
+    uint32_t reduce_op
+) {
+    const HemeApi *api = NULL;
+    void **ctxs = NULL;
+    int status = gather_contexts(handles, count, &api, &ctxs);
+    if (status != HE_OK) return status;
+    void *comm = NULL;
+    status = resolve_comm_arg(comm_handle, api, &comm);
+    if (status == HE_OK) {
+        status = api->collective_allreduce(comm, ctxs, count, slots, slot_count, reduce_op);
+    }
+    free(ctxs);
+    return status;
+}
+
+int heme_collective_broadcast(
+    uint64_t comm_handle,
+    const uint64_t *handles,
+    size_t count,
+    uint64_t slot,
+    int32_t root
+) {
+    const HemeApi *api = NULL;
+    void **ctxs = NULL;
+    int status = gather_contexts(handles, count, &api, &ctxs);
+    if (status != HE_OK) return status;
+    void *comm = NULL;
+    status = resolve_comm_arg(comm_handle, api, &comm);
+    if (status == HE_OK) {
+        status = api->collective_broadcast(comm, ctxs, count, slot, root);
+    }
+    free(ctxs);
+    return status;
+}
+
+int heme_collective_allgather(
+    uint64_t comm_handle,
+    const uint64_t *handles,
+    size_t count,
+    uint64_t send_slot,
+    uint64_t recv_slot
+) {
+    const HemeApi *api = NULL;
+    void **ctxs = NULL;
+    int status = gather_contexts(handles, count, &api, &ctxs);
+    if (status != HE_OK) return status;
+    void *comm = NULL;
+    status = resolve_comm_arg(comm_handle, api, &comm);
+    if (status == HE_OK) {
+        status = api->collective_allgather(comm, ctxs, count, send_slot, recv_slot);
+    }
+    free(ctxs);
+    return status;
+}
+
+int heme_collective_reduce_scatter(
+    uint64_t comm_handle,
+    const uint64_t *handles,
+    size_t count,
+    uint64_t send_slot,
+    uint64_t recv_slot,
+    uint32_t reduce_op
+) {
+    const HemeApi *api = NULL;
+    void **ctxs = NULL;
+    int status = gather_contexts(handles, count, &api, &ctxs);
+    if (status != HE_OK) return status;
+    void *comm = NULL;
+    status = resolve_comm_arg(comm_handle, api, &comm);
+    if (status == HE_OK) {
+        status = api->collective_reduce_scatter(comm, ctxs, count, send_slot, recv_slot, reduce_op);
+    }
+    free(ctxs);
+    return status;
+}
+
+int heme_collective_alltoall(
+    uint64_t comm_handle,
+    const uint64_t *handles,
+    size_t count,
+    uint64_t send_slot,
+    uint64_t recv_slot
+) {
+    const HemeApi *api = NULL;
+    void **ctxs = NULL;
+    int status = gather_contexts(handles, count, &api, &ctxs);
+    if (status != HE_OK) return status;
+    void *comm = NULL;
+    status = resolve_comm_arg(comm_handle, api, &comm);
+    if (status == HE_OK) {
+        status = api->collective_alltoall(comm, ctxs, count, send_slot, recv_slot);
+    }
+    free(ctxs);
+    return status;
+}
+
+int heme_collective_p2p_send(uint64_t comm_handle, uint64_t handle, uint64_t slot, int32_t peer_rank) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    void *comm = NULL;
+    int status = resolve_comm_arg(comm_handle, s->api, &comm);
+    if (status != HE_OK) return status;
+    return s->api->collective_p2p_send(comm, s->context, slot, peer_rank);
+}
+
+int heme_collective_p2p_recv(uint64_t comm_handle, uint64_t handle, uint64_t slot, int32_t peer_rank) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    void *comm = NULL;
+    int status = resolve_comm_arg(comm_handle, s->api, &comm);
+    if (status != HE_OK) return status;
+    return s->api->collective_p2p_recv(comm, s->context, slot, peer_rank);
 }

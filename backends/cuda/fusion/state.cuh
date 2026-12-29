@@ -71,8 +71,9 @@ struct ScheduleState {
     std::vector<FlashAttnBwdMatch> flash_bwd_matches;
     std::vector<FusedTask> tasks;
 
-    static bool has_b(const HemeSpec &sp) { return has_b_operand(sp.op); }
-    static bool has_c(const HemeSpec &sp) { return has_c_operand(sp.op); }
+    static bool has_a(const HemeSpec &sp) { return has_a_operand(sp); }
+    static bool has_b(const HemeSpec &sp) { return has_b_operand(sp); }
+    static bool has_c(const HemeSpec &sp) { return has_c_operand(sp); }
 
     ScheduleState(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                   const Update *updates, size_t changes, uint64_t objective,
@@ -229,7 +230,7 @@ struct ScheduleState {
             const auto &s_sc = slots[i].spec;
             if (s_sc.op != HE_MATMUL) continue;
             const uint64_t Dh = s_sc.inner;
-            if (Dh != 32 && Dh != 64 && Dh != 128) continue;
+            if (Dh != 32 && Dh != 64 && Dh != 128 && Dh != 256) continue;
             const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
             if (Tk < 64) continue;
             const uint64_t batches = s_sc.count / (Tq * Tk);

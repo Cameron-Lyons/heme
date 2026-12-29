@@ -1,4 +1,5 @@
-/// Linear device-resident native session lifecycle, execution, math modes, telemetry, and host transfers.
+/// Linear device-resident native session lifecycle, execution, math modes, native typed storage,
+/// custom kernel hooks, multi-node communicators/collectives, telemetry, and host transfers.
 namespace heme.cuda
 
 /// Device memory allocation and buffer-pool statistics reported by a native `Session`.
@@ -26,6 +27,50 @@ pub struct DeviceStepProfile {
 pub struct DeviceProfileReport {
     pub total_ns: u64
     pub steps: Vec<DeviceStepProfile>
+}
+
+/// Opaque identifier returned by `Session.register_custom_op` for `HE_CUSTOM` dispatch.
+@derive(Copy, Eq, Show)
+pub struct CustomOpId {
+    pub id: u64
+}
+
+/// Serializable unique collective communicator group identifier (e.g. NCCL unique ID bytes)
+/// suitable for out-of-band multi-node exchange across ranks.
+@derive(Eq, Show)
+pub struct CommId {
+    priv bytes: Vec<u8>
+}
+
+/// Generates a fresh unique communicator ID from the native HAL shared library at `path`.
+pub fn CommId.generate(path: str) -> CommId needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+        let buf: [u8; 128] = [0u8; 128]
+        let out_len: u64 = 0
+        check_status(Native.comm_unique_id(cpath, mut buf, mut out_len))?
+        if out_len == 0 || out_len > COMM_ID_MAX { fail Error.IncompatibleBackend }
+        CommId { bytes: buf[0..out_len].to_vec() }
+    }
+}
+
+/// Reconstructs a `CommId` from raw bytes received out-of-band (e.g., over TCP/env/file).
+pub fn CommId.from_bytes(raw: [u8]) -> CommId fails { Error } {
+    if raw.is_empty() || raw.len() > COMM_ID_MAX { fail Error.InvalidPlan }
+    CommId { bytes: raw.to_vec() }
+}
+
+pub fn CommId.as_bytes(id: CommId) -> [u8] from { id } {
+    id.bytes.view_of()
+}
+
+/// Linear handle to a rank communicator bound to a `Session` for multi-node or multi-rank
+/// NCCL / native collective operations (`allreduce`, `broadcast`, `allgather`,
+/// `reduce_scatter`, `alltoall`, `send`, `recv`). Close with `defer Comm.close(move comm)`.
+pub linear struct Comm {
+    priv handle: u64
+    priv world_size: i32
+    priv rank: i32
 }
 
 priv fn format_device_shape(shape: [u64]) -> str {
@@ -116,7 +161,7 @@ priv fn validate_lr(lr: f32) fails { heme.Error } {
 }
 
 /// Loads an explicitly chosen trusted shared library with default options (`PedanticF32`,
-/// buffer pooling disabled), then uploads the graph's leaves.
+/// `F32` storage, buffer pooling disabled), then uploads the graph's leaves.
 pub fn Session.open(
     g: heme.Graph,
     path: str,
@@ -125,7 +170,7 @@ pub fn Session.open(
     Session.open_with(g, path, device, SessionOptions {})?
 }
 
-/// Loads a trusted native shared library with explicit math-mode and buffer-pool options.
+/// Loads a trusted native shared library with explicit math-mode, buffer-pool, and storage-dtype options.
 pub fn Session.open_with(
     g: heme.Graph,
     path: str,
@@ -143,7 +188,7 @@ pub fn Session.open_with(
     Session { handle, plan, loss, lr_nodes, mode_node, options, ready: 0 }
 }
 
-/// Opens a session against any pluggable HAL shared library implementing `HemeApi` v3.
+/// Opens a session against any pluggable HAL shared library implementing `HemeApi` v4.
 pub fn Session.open_hal(
     g: heme.Graph,
     path: str,
@@ -160,7 +205,16 @@ pub fn Session.close(move session: Session) needs { Native } {
 
 pub fn Session.options(s: Session) -> SessionOptions { s.options }
 
-/// Switches the active matrix-multiplication math mode (`PedanticF32`, `Tf32`, `Fp16`, `Bf16`).
+/// Returns the native device storage dtype configured for this session.
+pub fn Session.storage_dtype(s: Session) -> DType { s.options.storage_dtype }
+
+/// Returns the physical native slot index backing `node` inside `s`.
+pub fn Session.slot_of(s: Session, node: heme.Node) -> u64 fails { heme.Error } {
+    plan_lookup(s.plan, node)?.slot
+}
+
+/// Switches the active matrix-multiplication math mode (`PedanticF32`, `Tf32`, `Fp16`, `Bf16`,
+/// `Fp8E4m3`, `Fp8E5m2`) while preserving buffer-pool and storage-dtype settings.
 pub fn Session.set_math_mode(
     mut s: Session,
     mode: MathMode,
@@ -168,6 +222,7 @@ pub fn Session.set_math_mode(
     let next = SessionOptions {
         math_mode: mode,
         enable_buffer_pool: s.options.enable_buffer_pool,
+        storage_dtype: s.options.storage_dtype,
     }
     apply_options(s.handle, next)?
     s.options = next
@@ -308,6 +363,57 @@ pub fn Session.set_buffer(
     write_session_leaf(mut s, node, value, true)?
 }
 
+/// Writes raw native-dtype bytes directly into a leaf slot on device without FP32 round-tripping.
+pub fn Session.write_typed(
+    mut s: Session,
+    node: heme.Node,
+    dtype: DType,
+    raw: [u8],
+) needs { Native } fails { Error, heme.Error } {
+    let step = plan_lookup(s.plan, node)?
+    if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State)) {
+        fail heme.Error.ReadOnly
+    }
+    let expected = dtype.byte_size(heme.elements(step.shape)?)?
+    if raw.len() != expected { fail heme.Error.IncompatibleShapes }
+    let target_slot = step.slot
+    s.ready = 0
+    check_status(Native.write_bytes(s.handle, target_slot, raw))?
+}
+
+/// Reads raw native-dtype bytes directly from `node`'s device buffer without FP32 conversion.
+pub fn Session.read_typed(
+    s: Session,
+    node: heme.Node,
+    dtype: DType,
+) -> Vec<u8> needs { Native } fails { Error, heme.Error } {
+    let step = plan_lookup(s.plan, node)?
+    if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
+    let expected = dtype.byte_size(heme.elements(step.shape)?)?
+    let out = Vec.filled(expected, 0u8)
+    check_status(Native.read_bytes(s.handle, step.slot, mut out.view_of_mut()))?
+    out
+}
+
+/// Registers a native custom kernel callback `symbol` exported by the trusted shared library
+/// `lib_path` under `name`, returning a `CustomOpId` for `HE_CUSTOM` execution.
+pub fn Session.register_custom_op(
+    mut s: Session,
+    name: str,
+    lib_path: str,
+    symbol: str,
+) -> CustomOpId needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) catch { std.Malformed => fail Error.InvalidPlan }
+        let clib = std.ffi.CStr.from_str(lib_path) catch { std.Malformed => fail Error.Load }
+        let csym = std.ffi.CStr.from_str(symbol) catch { std.Malformed => fail Error.Load }
+        let op_id: u64 = 0
+        check_status(Native.register_custom_op_lib(s.handle, cname, clib, csym, mut op_id))?
+        s.ready = 0
+        CustomOpId { id: op_id }
+    }
+}
+
 pub fn Session.read(
     s: Session,
     node: heme.Node,
@@ -396,4 +502,140 @@ pub fn Session.download(
     if s.plan.nodes.len() != g.steps().len() { fail heme.Error.IncompatibleCheckpoint }
     let values = [s.read(node)? for node in g.state_nodes()]
     g.set_state(move values)?
+}
+
+// --- ABI v4 Multi-Rank / Multi-Node Communicator (`Comm`) wrappers ---
+
+/// Joins a collective communicator group (`world_size`, `rank`, shared `id`) bound to `session`.
+pub fn Comm.init_rank(
+    session: Session,
+    world_size: i32,
+    rank: i32,
+    id: CommId,
+) -> Comm needs { Native } fails { Error } {
+    if world_size <= 0 || rank < 0 || rank >= world_size { fail Error.InvalidPlan }
+    let comm_handle: u64 = 0
+    check_status(Native.comm_init_rank(
+        session.handle,
+        world_size,
+        rank,
+        id.as_bytes(),
+        mut comm_handle,
+    ))?
+    Comm { handle: comm_handle, world_size, rank }
+}
+
+pub fn Comm.close(move comm: Comm) needs { Native } {
+    let Comm { handle, .. } = comm
+    let _ = Native.comm_destroy(handle)
+}
+
+pub fn Comm.world_size(c: Comm) -> i32 { c.world_size }
+pub fn Comm.rank(c: Comm) -> i32 { c.rank }
+
+/// Runs a bucketed in-place AllReduce (`Sum`, `Mean`, `Max`, or `Min`) over `nodes` in `session`.
+pub fn Comm.allreduce(
+    c: Comm,
+    mut session: Session,
+    nodes: [heme.Node],
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    if nodes.is_empty() { fail Error.InvalidPlan }
+    let slots: Vec<u64> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        slots.push(plan_lookup(session.plan, n)?.slot)
+    }
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_allreduce(
+        c.handle,
+        handles,
+        slots,
+        collective_op_code(op),
+    ))?
+}
+
+/// Broadcasts `node`'s buffer from `root` rank to all ranks in `c`.
+pub fn Comm.broadcast(
+    c: Comm,
+    mut session: Session,
+    node: heme.Node,
+    root: i32,
+) needs { Native } fails { Error, heme.Error } {
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_broadcast(c.handle, handles, slot_id, root))?
+}
+
+/// Gathers `send_node` shards from all ranks into `recv_node` on every rank in `c`.
+pub fn Comm.allgather(
+    c: Comm,
+    mut session: Session,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    let send_slot = plan_lookup(session.plan, send_node)?.slot
+    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_allgather(c.handle, handles, send_slot, recv_slot))?
+}
+
+/// Reduces `send_node` across all ranks (`op`) and scatters rank-local shards into `recv_node`.
+pub fn Comm.reduce_scatter(
+    c: Comm,
+    mut session: Session,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    let send_slot = plan_lookup(session.plan, send_node)?.slot
+    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_reduce_scatter(
+        c.handle,
+        handles,
+        send_slot,
+        recv_slot,
+        collective_op_code(op),
+    ))?
+}
+
+/// Exchanges equal-sized chunks of `send_node` across all ranks into `recv_node`.
+pub fn Comm.alltoall(
+    c: Comm,
+    mut session: Session,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    let send_slot = plan_lookup(session.plan, send_node)?.slot
+    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_alltoall(c.handle, handles, send_slot, recv_slot))?
+}
+
+/// Sends `node`'s buffer point-to-point to `peer_rank` in `c`.
+pub fn Comm.send(
+    c: Comm,
+    session: Session,
+    node: heme.Node,
+    peer_rank: i32,
+) needs { Native } fails { Error, heme.Error } {
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    check_status(Native.collective_p2p_send(c.handle, session.handle, slot_id, peer_rank))?
+}
+
+/// Receives point-to-point data from `peer_rank` in `c` into `node`'s buffer.
+pub fn Comm.recv(
+    c: Comm,
+    mut session: Session,
+    node: heme.Node,
+    peer_rank: i32,
+) needs { Native } fails { Error, heme.Error } {
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    session.ready = 0
+    check_status(Native.collective_p2p_recv(c.handle, session.handle, slot_id, peer_rank))?
 }

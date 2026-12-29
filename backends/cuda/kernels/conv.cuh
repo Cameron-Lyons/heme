@@ -128,4 +128,136 @@ __global__ void implicit_gemm_conv2d_kernel(
     }
 }
 
+// Native NDHWC 3D convolution CUDA kernel (`HE_CONV3D`) via shared-memory tiled implicit GEMM.
+// Supports arbitrary strides, padding, dilation, groups >= 1, optional bias, and F32/F16/BF16 storage.
+// Block = (16, 16) = 256 threads; tile = Tm(16) voxels x Tn(32) out channels x Tk(16) -> 0 spills.
+struct Conv3dParams {
+    uint32_t N, D, H, W, C_in;
+    uint32_t out_D, out_H, out_W, C_out;
+    uint32_t kD, kH, kW;
+    uint32_t sd, sh, sw;
+    uint32_t pd, ph, pw;
+    uint32_t dd, dh, dw;
+    uint32_t groups;
+    uint32_t x_dtype, w_dtype, b_dtype, out_dtype;
+};
+
+__global__ void conv3d_kernel(
+    Conv3dParams p,
+    const void * __restrict__ x,
+    const void * __restrict__ weight,
+    const void * __restrict__ bias,
+    void * __restrict__ out) {
+    static constexpr uint32_t Tm = 16;
+    static constexpr uint32_t Tn = 32;
+    static constexpr uint32_t Tk = 16;
+
+    __shared__ float sA[Tm][Tk + 1];
+    __shared__ float sB[Tk][Tn + 1];
+
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
+
+    const uint32_t c_in_g = p.C_in / p.groups;
+    const uint32_t c_out_g = p.C_out / p.groups;
+    const uint32_t hw_out = p.out_H * p.out_W;
+    const uint32_t dhw_out = p.out_D * hw_out;
+    const uint32_t M = p.N * dhw_out;
+    const uint32_t kw_c = p.kW * c_in_g;
+    const uint32_t khw_c = p.kH * kw_c;
+    const uint32_t K = p.kD * khw_c;
+
+    for (uint32_t g = blockIdx.z; g < p.groups; g += gridDim.z) {
+        const uint32_t ic_base = g * c_in_g;
+        const uint32_t oc_base = g * c_out_g;
+
+        for (uint32_t m_base = blockIdx.y * Tm; m_base < M; m_base += gridDim.y * Tm) {
+            const uint32_t m_idx = m_base + ty;
+            uint32_t bn = 0, od = 0, oh = 0, ow = 0;
+            if (m_idx < M) {
+                bn = m_idx / dhw_out;
+                const uint32_t rem_d = m_idx - bn * dhw_out;
+                od = rem_d / hw_out;
+                const uint32_t rem_h = rem_d - od * hw_out;
+                oh = rem_h / p.out_W;
+                ow = rem_h - oh * p.out_W;
+            }
+
+            for (uint32_t n_base = blockIdx.x * Tn; n_base < c_out_g; n_base += gridDim.x * Tn) {
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                const uint32_t oc0_local = n_base + tx;
+                const uint32_t oc1_local = oc0_local + 16u;
+                const uint32_t oc0 = oc_base + oc0_local;
+                const uint32_t oc1 = oc_base + oc1_local;
+
+                for (uint32_t k_base = 0; k_base < K; k_base += Tk) {
+                    const uint32_t k_a = k_base + tx;
+                    float aval = 0.0f;
+                    if (m_idx < M && k_a < K) {
+                        const uint32_t kd = k_a / khw_c;
+                        const uint32_t rem_k = k_a - kd * khw_c;
+                        const uint32_t kh = rem_k / kw_c;
+                        const uint32_t rem_w = rem_k - kh * kw_c;
+                        const uint32_t kw = rem_w / c_in_g;
+                        const uint32_t ic = rem_w - kw * c_in_g;
+
+                        const uint32_t id = od * p.sd + kd * p.dd;
+                        const uint32_t ih = oh * p.sh + kh * p.dh;
+                        const uint32_t iw = ow * p.sw + kw * p.dw;
+                        if (id >= p.pd && ih >= p.ph && iw >= p.pw) {
+                            const uint32_t sd_i = id - p.pd;
+                            const uint32_t sh_i = ih - p.ph;
+                            const uint32_t sw_i = iw - p.pw;
+                            if (sd_i < p.D && sh_i < p.H && sw_i < p.W) {
+                                const uint64_t x_off =
+                                    (((uint64_t(bn) * p.D + sd_i) * p.H + sh_i) * p.W + sw_i) * p.C_in +
+                                    ic_base + ic;
+                                aval = load_scalar_as_f32(x, p.x_dtype, x_off);
+                            }
+                        }
+                    }
+                    sA[ty][tx] = aval;
+
+                    const uint32_t k_b = k_base + ty;
+                    float b0 = 0.0f, b1 = 0.0f;
+                    if (k_b < K) {
+                        if (oc0_local < c_out_g) {
+                            b0 = load_scalar_as_f32(weight, p.w_dtype, uint64_t(k_b) * p.C_out + oc0);
+                        }
+                        if (oc1_local < c_out_g) {
+                            b1 = load_scalar_as_f32(weight, p.w_dtype, uint64_t(k_b) * p.C_out + oc1);
+                        }
+                    }
+                    sB[ty][tx] = b0;
+                    sB[ty][tx + 16u] = b1;
+                    __syncthreads();
+
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                    for (uint32_t kk = 0; kk < Tk; ++kk) {
+                        const float av = sA[ty][kk];
+                        acc0 = fmaf(av, sB[kk][tx], acc0);
+                        acc1 = fmaf(av, sB[kk][tx + 16u], acc1);
+                    }
+                    __syncthreads();
+                }
+
+                if (m_idx < M) {
+                    const uint64_t out_row = uint64_t(m_idx) * p.C_out;
+                    if (oc0_local < c_out_g) {
+                        const float bv = bias ? load_scalar_as_f32(bias, p.b_dtype, oc0) : 0.0f;
+                        store_f32_as_scalar(out, p.out_dtype, out_row + oc0, acc0 + bv);
+                    }
+                    if (oc1_local < c_out_g) {
+                        const float bv = bias ? load_scalar_as_f32(bias, p.b_dtype, oc1) : 0.0f;
+                        store_f32_as_scalar(out, p.out_dtype, out_row + oc1, acc1 + bv);
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace heme

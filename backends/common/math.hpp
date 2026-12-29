@@ -44,15 +44,99 @@ HE_INLINE bool is_reduce_op(uint64_t op) {
     return op == HE_SUM || op == HE_MEAN || (op >= HE_REDUCE_MAX && op <= HE_ARGMIN);
 }
 
+HE_INLINE bool has_a_operand(const HemeSpec &s) {
+    if (s.op == HE_LEAF) return false;
+    if (s.op == HE_CUSTOM) return s.left[0] == 0 || (s.left[0] & 1ULL) != 0;
+    return true;
+}
+
 HE_INLINE bool has_b_operand(uint64_t op) {
     return op == HE_MATMUL || is_binary_op(op) ||
            op == HE_SELECT || op == HE_CONCAT || op == HE_RAND_UNIFORM ||
            op == HE_GATHER_AXIS || op == HE_SCATTER_ADD ||
-           op == HE_INDEX_SELECT || op == HE_INDEX_ADD;
+           op == HE_INDEX_SELECT || op == HE_INDEX_ADD ||
+           op == HE_QMATMUL || op == HE_CONV3D ||
+           op == HE_GROUPED_GEMM || op == HE_PAGED_ATTN;
+}
+
+HE_INLINE bool has_b_operand(const HemeSpec &s) {
+    if (s.op == HE_CUSTOM) return (s.left[0] & 2ULL) != 0;
+    return has_b_operand(s.op);
 }
 
 HE_INLINE bool has_c_operand(uint64_t op) {
-    return op == HE_SELECT || op == HE_SCATTER_ADD || op == HE_INDEX_ADD;
+    return op == HE_SELECT || op == HE_SCATTER_ADD || op == HE_INDEX_ADD ||
+           op == HE_GROUPED_GEMM || op == HE_PAGED_ATTN;
+}
+
+HE_INLINE bool has_c_operand(const HemeSpec &s) {
+    if (s.op == HE_QMATMUL) {
+        return s.flags == HE_QUANT_W4A16_INT4 || s.flags == HE_QUANT_W8A8;
+    }
+    if (s.op == HE_CONV3D) return (s.flags & 1ULL) != 0;
+    if (s.op == HE_CUSTOM) return (s.left[0] & 4ULL) != 0;
+    return has_c_operand(s.op);
+}
+
+// --- ABI v4 dtype metadata and byte-size helpers ---
+
+HE_INLINE bool is_valid_dtype(uint32_t dt) {
+    return dt <= HE_DTYPE_Q8_0;
+}
+
+HE_INLINE bool is_float_dtype(uint32_t dt) {
+    return dt <= HE_DTYPE_F8_E5M2;
+}
+
+HE_INLINE bool is_scalar_dtype(uint32_t dt) {
+    return dt <= HE_DTYPE_BOOL;
+}
+
+HE_INLINE bool is_quant_dtype(uint32_t dt) {
+    return dt == HE_DTYPE_Q4_NF4 || dt == HE_DTYPE_Q4_0 || dt == HE_DTYPE_Q8_0;
+}
+
+HE_INLINE bool dtype_byte_size(uint32_t dtype, uint64_t count, uint64_t &bytes_out) {
+    if (count == 0) {
+        bytes_out = 0;
+        return true;
+    }
+    switch (dtype) {
+    case HE_DTYPE_F32:
+    case HE_DTYPE_I32:
+        if (count > UINT64_MAX / 4ULL) return false;
+        bytes_out = count * 4ULL;
+        return true;
+    case HE_DTYPE_F16:
+    case HE_DTYPE_BF16:
+        if (count > UINT64_MAX / 2ULL) return false;
+        bytes_out = count * 2ULL;
+        return true;
+    case HE_DTYPE_F8_E4M3:
+    case HE_DTYPE_F8_E5M2:
+    case HE_DTYPE_I8:
+    case HE_DTYPE_U8:
+    case HE_DTYPE_BOOL:
+        bytes_out = count;
+        return true;
+    case HE_DTYPE_I64:
+        if (count > UINT64_MAX / 8ULL) return false;
+        bytes_out = count * 8ULL;
+        return true;
+    case HE_DTYPE_Q4_NF4:
+    case HE_DTYPE_Q4_0:
+        if ((count & 31ULL) != 0) return false;
+        if ((count >> 5) > UINT64_MAX / 18ULL) return false;
+        bytes_out = (count >> 5) * 18ULL;
+        return true;
+    case HE_DTYPE_Q8_0:
+        if ((count & 31ULL) != 0) return false;
+        if ((count >> 5) > UINT64_MAX / 34ULL) return false;
+        bytes_out = (count >> 5) * 34ULL;
+        return true;
+    default:
+        return false;
+    }
 }
 
 // --- Bit conversion and mixed-precision rounding helpers ---
@@ -157,6 +241,209 @@ HE_INLINE float f32_round_tf32(float x) {
     if ((bits & 0x7f800000u) == 0x7f800000u) return x;
     const uint32_t bias = 0x00000fffu + ((bits >> 13) & 1u);
     return bits_to_float((bits + bias) & ~0x00001fffu);
+}
+
+// OCP FP8 E4M3FN (1 sign, 4 exp bias 7, 3 mant; no Inf, 0x7F/0xFF = NaN, max = 448.0).
+HE_INLINE uint8_t f32_to_f8_e4m3_rne(float x) {
+    const uint32_t bits = float_to_bits(x);
+    const uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
+    const uint32_t abs_bits = bits & 0x7fffffffu;
+    if (abs_bits >= 0x7f800000u) return static_cast<uint8_t>(sign | 0x7fu); // NaN / Inf -> NaN
+    if (abs_bits >= 0x43e00000u) return static_cast<uint8_t>(sign | 0x7eu); // Saturate to 448.0
+    if (abs_bits < 0x3c800000u) {
+        if (abs_bits < 0x3a800000u) return sign;
+        const int exp = static_cast<int>(abs_bits >> 23) - 127;
+        const uint32_t sig = (abs_bits & 0x007fffffu) | 0x00800000u;
+        const unsigned shift = static_cast<unsigned>(14 - exp);
+        const uint32_t half_ulp = 1u << (shift - 1u);
+        const uint32_t rem_mask = (1u << shift) - 1u;
+        const uint32_t rem = sig & rem_mask;
+        uint32_t q = sig >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
+        return static_cast<uint8_t>(sign | q);
+    }
+    const uint32_t exp = (abs_bits >> 23) - 120u;
+    const uint32_t mant = abs_bits & 0x007fffffu;
+    const uint32_t rounded = mant + 0x0007ffffu + ((mant >> 20) & 1u);
+    const uint32_t e_out = exp + (rounded >> 23);
+    const uint32_t m_out = (rounded >> 20) & 0x07u;
+    if (e_out > 15u || (e_out == 15u && m_out >= 7u)) return static_cast<uint8_t>(sign | 0x7eu);
+    return static_cast<uint8_t>(sign | (e_out << 3) | m_out);
+}
+
+HE_INLINE float f8_e4m3_to_f32(uint8_t v) {
+    const uint32_t sign = static_cast<uint32_t>(v & 0x80u) << 24;
+    const uint32_t exp = (v >> 3) & 0x0fu;
+    const uint32_t mant = v & 0x07u;
+    if (exp == 0x0fu && mant == 0x07u) return bits_to_float(sign | 0x7fc00000u);
+    if (exp == 0u) {
+        if (mant == 0u) return bits_to_float(sign);
+        uint32_t m = mant;
+        int e = -6;
+        while ((m & 0x08u) == 0u) {
+            m <<= 1;
+            --e;
+        }
+        m &= 0x07u;
+        return bits_to_float(sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 20));
+    }
+    return bits_to_float(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+// OCP FP8 E5M2 (1 sign, 5 exp bias 15, 2 mant; Inf = 0x7C/0xFC, NaN = 0x7D..0x7F, max = 57344.0).
+HE_INLINE uint8_t f32_to_f8_e5m2_rne(float x) {
+    const uint32_t bits = float_to_bits(x);
+    const uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
+    const uint32_t abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) return static_cast<uint8_t>(sign | 0x7fu);
+    if (abs_bits >= 0x47800000u) return static_cast<uint8_t>(sign | 0x7cu);
+    if (abs_bits < 0x38800000u) {
+        if (abs_bits < 0x37000000u) return sign;
+        const int exp = static_cast<int>(abs_bits >> 23) - 127;
+        const uint32_t sig = (abs_bits & 0x007fffffu) | 0x00800000u;
+        const unsigned shift = static_cast<unsigned>(7 - exp);
+        const uint32_t half_ulp = 1u << (shift - 1u);
+        const uint32_t rem_mask = (1u << shift) - 1u;
+        const uint32_t rem = sig & rem_mask;
+        uint32_t q = sig >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
+        return static_cast<uint8_t>(sign | q);
+    }
+    const uint32_t exp = (abs_bits >> 23) - 112u;
+    const uint32_t mant = abs_bits & 0x007fffffu;
+    const uint32_t rounded = mant + 0x000fffffu + ((mant >> 21) & 1u);
+    const uint32_t e_out = exp + (rounded >> 23);
+    const uint32_t m_out = (rounded >> 21) & 0x03u;
+    if (e_out >= 31u) return static_cast<uint8_t>(sign | 0x7cu);
+    return static_cast<uint8_t>(sign | (e_out << 2) | m_out);
+}
+
+HE_INLINE float f8_e5m2_to_f32(uint8_t v) {
+    const uint32_t sign = static_cast<uint32_t>(v & 0x80u) << 24;
+    const uint32_t exp = (v >> 2) & 0x1fu;
+    const uint32_t mant = v & 0x03u;
+    if (exp == 31u) {
+        if (mant == 0u) return bits_to_float(sign | 0x7f800000u);
+        return bits_to_float(sign | 0x7fc00000u | (mant << 21));
+    }
+    if (exp == 0u) {
+        if (mant == 0u) return bits_to_float(sign);
+        uint32_t m = mant;
+        int e = -14;
+        while ((m & 0x04u) == 0u) {
+            m <<= 1;
+            --e;
+        }
+        m &= 0x03u;
+        return bits_to_float(sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 21));
+    }
+    return bits_to_float(sign | ((exp + 112u) << 23) | (mant << 21));
+}
+
+// QLoRA 4-bit NormalFloat codebook (pure constant switch -> zero local stack frame on CUDA).
+HE_INLINE float nf4_dequant_nibble(uint8_t q) {
+    switch (q & 0x0fu) {
+    case 0:  return -1.0f;
+    case 1:  return -0.6961928009986877f;
+    case 2:  return -0.5250730514526367f;
+    case 3:  return -0.39491748809814453f;
+    case 4:  return -0.28444138169288635f;
+    case 5:  return -0.18477343022823334f;
+    case 6:  return -0.09105003625154495f;
+    case 7:  return  0.0f;
+    case 8:  return  0.07958029955625534f;
+    case 9:  return  0.16093020141124725f;
+    case 10: return  0.24611230194568634f;
+    case 11: return  0.33791524171829224f;
+    case 12: return  0.44070982933044434f;
+    case 13: return  0.5626170039176941f;
+    case 14: return  0.7229568362236023f;
+    default: return  1.0f;
+    }
+}
+
+HE_INLINE uint16_t load_u16_le(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+// Generic scalar dtype load/store helpers for host & device.
+HE_INLINE float load_scalar_as_f32(const void *buf, uint32_t dtype, uint64_t idx) {
+    switch (dtype) {
+    case HE_DTYPE_F32: return static_cast<const float *>(buf)[idx];
+    case HE_DTYPE_F16: return f16_to_f32(static_cast<const uint16_t *>(buf)[idx]);
+    case HE_DTYPE_BF16: return bf16_to_f32(static_cast<const uint16_t *>(buf)[idx]);
+    case HE_DTYPE_F8_E4M3: return f8_e4m3_to_f32(static_cast<const uint8_t *>(buf)[idx]);
+    case HE_DTYPE_F8_E5M2: return f8_e5m2_to_f32(static_cast<const uint8_t *>(buf)[idx]);
+    case HE_DTYPE_I32: return static_cast<float>(static_cast<const int32_t *>(buf)[idx]);
+    case HE_DTYPE_I64: return static_cast<float>(static_cast<const int64_t *>(buf)[idx]);
+    case HE_DTYPE_I8: return static_cast<float>(static_cast<const int8_t *>(buf)[idx]);
+    case HE_DTYPE_U8: return static_cast<float>(static_cast<const uint8_t *>(buf)[idx]);
+    case HE_DTYPE_BOOL: return static_cast<const uint8_t *>(buf)[idx] ? 1.0f : 0.0f;
+    default: return 0.0f;
+    }
+}
+
+HE_INLINE void store_f32_as_scalar(void *buf, uint32_t dtype, uint64_t idx, float v) {
+    switch (dtype) {
+    case HE_DTYPE_F32:
+        static_cast<float *>(buf)[idx] = v;
+        break;
+    case HE_DTYPE_F16:
+        static_cast<uint16_t *>(buf)[idx] = f32_to_f16_rne(v);
+        break;
+    case HE_DTYPE_BF16:
+        static_cast<uint16_t *>(buf)[idx] = f32_to_bf16_rne(v);
+        break;
+    case HE_DTYPE_F8_E4M3:
+        static_cast<uint8_t *>(buf)[idx] = f32_to_f8_e4m3_rne(v);
+        break;
+    case HE_DTYPE_F8_E5M2:
+        static_cast<uint8_t *>(buf)[idx] = f32_to_f8_e5m2_rne(v);
+        break;
+    case HE_DTYPE_I32:
+        static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(v);
+        break;
+    case HE_DTYPE_I64:
+        static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(v);
+        break;
+    case HE_DTYPE_I8:
+        static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v);
+        break;
+    case HE_DTYPE_U8:
+        static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v);
+        break;
+    case HE_DTYPE_BOOL:
+        static_cast<uint8_t *>(buf)[idx] = (v != 0.0f) ? 1u : 0u;
+        break;
+    default:
+        break;
+    }
+}
+
+HE_INLINE int64_t load_index_i64(const void *buf, uint32_t dtype, uint64_t idx) {
+    if (dtype == HE_DTYPE_I32) return static_cast<int64_t>(static_cast<const int32_t *>(buf)[idx]);
+    if (dtype == HE_DTYPE_I64) return static_cast<const int64_t *>(buf)[idx];
+    return static_cast<int64_t>(static_cast<const float *>(buf)[idx]);
+}
+
+// Deterministic Philox-2x32-10 counter-based RNG in [0, 1) for in-kernel FlashAttention dropout.
+HE_INLINE float philox_uniform(uint64_t seed, uint64_t subseq, uint64_t index) {
+    uint32_t c0 = static_cast<uint32_t>(index);
+    uint32_t c1 = static_cast<uint32_t>(index >> 32) ^ static_cast<uint32_t>(subseq);
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    const uint32_t k1 = static_cast<uint32_t>(seed >> 32) ^ static_cast<uint32_t>(subseq >> 32);
+    constexpr uint32_t M0 = 0xD256D193u;
+    constexpr uint32_t W0 = 0x9E3779B9u;
+    for (int round = 0; round < 10; ++round) {
+        const uint64_t prod = static_cast<uint64_t>(M0) * static_cast<uint64_t>(c0);
+        const uint32_t hi = static_cast<uint32_t>(prod >> 32);
+        const uint32_t lo = static_cast<uint32_t>(prod);
+        c0 = hi ^ k0 ^ c1;
+        c1 = lo;
+        k0 += W0;
+    }
+    const uint32_t r = c0 ^ k1;
+    return static_cast<float>(r >> 8) * 5.9604644775390625e-8f;
 }
 
 // --- Bounds-checked integer index decoding (f32 exact integer in [0, limit)) ---

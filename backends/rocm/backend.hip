@@ -912,12 +912,54 @@ struct Rocm {
     int activate() { return rocm_dev::hip_status(hipSetDevice(device)); }
 
     int set_options(const HemeSessionOptions *opt) {
-        if (!opt || opt->math_mode > HE_MATH_BF16 || opt->enable_buffer_pool > 1) return HE_INVALID;
+        if (!opt || opt->enable_buffer_pool > 1) return HE_INVALID;
+        if (opt->math_mode > HE_MATH_BF16 || opt->storage_dtype != HE_DTYPE_F32) {
+            return HE_UNSUPPORTED;
+        }
         if (opt->math_mode != math_mode) {
             HE_TRY(sync());
             math_mode = opt->math_mode;
         }
         return HE_OK;
+    }
+
+    int allocate_bytes(void **, size_t) { return HE_UNSUPPORTED; }
+    void release_bytes(void *) {}
+    int write_bytes(void *, const uint8_t *, size_t) { return HE_UNSUPPORTED; }
+    int read_bytes(const void *, uint8_t *, size_t) { return HE_UNSUPPORTED; }
+    int register_custom_op(const char *, HemeCustomOpFn, void *, uint64_t *) {
+        return HE_UNSUPPORTED;
+    }
+    static int comm_unique_id(uint8_t *, size_t *) { return HE_UNSUPPORTED; }
+    int comm_init_rank(int32_t, int32_t, const uint8_t *, size_t, void **) {
+        return HE_UNSUPPORTED;
+    }
+    static int comm_destroy(void *) { return HE_UNSUPPORTED; }
+    static int collective_allreduce(void *, Rocm **, void *const *, const uint64_t *,
+                                    const uint32_t *, size_t, size_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_broadcast(void *, Rocm **, void **, size_t, uint64_t,
+                                    uint32_t, int32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_allgather(void *, Rocm **, void *const *, void **, size_t,
+                                    uint64_t, uint64_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_reduce_scatter(void *, Rocm **, void *const *, void **, size_t,
+                                         uint64_t, uint64_t, uint32_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_alltoall(void *, Rocm **, void *const *, void **, size_t,
+                                   uint64_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    int collective_p2p_send(void *, const void *, uint64_t, uint32_t, int32_t) {
+        return HE_UNSUPPORTED;
+    }
+    int collective_p2p_recv(void *, void *, uint64_t, uint32_t, int32_t) {
+        return HE_UNSUPPORTED;
     }
 
     void set_pool_active(bool) {}
@@ -1155,6 +1197,7 @@ struct Rocm {
     // --- Single-operation compute dispatch ---
 
     int compute(const HemeSpec &s, const float *a, const float *b, const float *c, float *out) {
+        if (s.op >= HE_CAST) return HE_UNSUPPORTED;
         if (s.op == HE_MATMUL) return launch_matmul(s, a, b, out);
         if (s.op == HE_COPY) {
             return rocm_dev::hip_status(

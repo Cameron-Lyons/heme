@@ -603,18 +603,38 @@ inline bool try_fuse_flash_attn_fwd(ScheduleState &st, uint64_t &i) {
     const uint32_t B = fm.B, Hq = fm.Hq, Hkv = fm.Hkv, Tq = fm.Tq, Tk = fm.Tk, Dh = fm.Dh;
     const bool interleaved = fm.interleaved;
     const uint32_t mask_rows = fm.mask_rows;
-    const float *pq = st.slots[fm.q_in].data;
-    const float *pk = st.slots[fm.k_in].data;
-    const float *pv = st.slots[fm.v_in].data;
+    const uint32_t q_dt = st.slots[fm.q_in].dtype;
+    const bool native_half = (q_dt == HE_DTYPE_F16 || q_dt == HE_DTYPE_BF16) &&
+                             st.slots[fm.k_in].dtype == q_dt &&
+                             st.slots[fm.v_in].dtype == q_dt &&
+                             st.slots[fm.out_slot].dtype == q_dt &&
+                             st.slots[fm.scale_slot].dtype == HE_DTYPE_F32 &&
+                             (!fm.has_mask || st.slots[fm.mask_slot].dtype == HE_DTYPE_F32);
     const float *psc = st.slots[fm.scale_slot].data;
     const float *pm = fm.has_mask ? st.slots[fm.mask_slot].data : nullptr;
-    float *po = st.slots[fm.out_slot].data;
     float *plse = fm.save_lse ? st.slots[fm.lse_slot].data : nullptr;
-    task.run = [=](cudaStream_t stream, unsigned) {
-        launch_flash_attn_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, interleaved,
-                              pq, pk, pv, psc, pm, mask_rows, po, plse);
-        return status(cudaGetLastError());
-    };
+    if (native_half) {
+        const bool is_bf16 = (q_dt == HE_DTYPE_BF16);
+        const auto *pq16 = static_cast<const uint16_t *>(st.slots[fm.q_in].raw());
+        const auto *pk16 = static_cast<const uint16_t *>(st.slots[fm.k_in].raw());
+        const auto *pv16 = static_cast<const uint16_t *>(st.slots[fm.v_in].raw());
+        auto *po16 = static_cast<uint16_t *>(st.slots[fm.out_slot].raw());
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_flash_attn_wmma_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, is_bf16, interleaved,
+                                       pq16, pk16, pv16, psc, pm, mask_rows, po16, plse);
+            return status(cudaGetLastError());
+        };
+    } else {
+        const float *pq = st.slots[fm.q_in].data;
+        const float *pk = st.slots[fm.k_in].data;
+        const float *pv = st.slots[fm.v_in].data;
+        float *po = st.slots[fm.out_slot].data;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_flash_attn_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, interleaved,
+                                  pq, pk, pv, psc, pm, mask_rows, po, plse);
+            return status(cudaGetLastError());
+        };
+    }
     st.emit(std::move(task));
     i = fm.end_slot + 1;
     return true;
