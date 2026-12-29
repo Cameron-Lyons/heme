@@ -334,3 +334,453 @@ pub fn TensorView.contiguous(v: TensorView) -> Tensor {
     )
     Tensor { dims: v.dims.clone(), values }
 }
+
+// --- Direct zero-copy strided compute on `TensorView` ---
+
+@inline(always)
+priv fn vw_apply_unary(v: f32, op: Unary) -> f32 {
+    match op {
+        .Neg => -v
+        .Square => v * v
+        .Sqrt => v.sqrt()
+        .Exp => v.exp()
+        .Log => v.ln()
+        .Tanh => v.tanh()
+        .Sigmoid => {
+            let z = (-v.abs()).exp()
+            if v >= 0.0 { 1.0 / (1.0 + z) } else { z / (1.0 + z) }
+        }
+        .Softplus => v.max(0.0) + (-v.abs()).exp().log1p()
+        .Relu => if v < 0.0 { 0.0 } else { v }
+        .Positive => if v > 0.0 { 1.0 } else { 0.0 }
+        .Abs => v.abs()
+        .Sign => {
+            if v > 0.0 {
+                1.0
+            } else if v < 0.0 {
+                -1.0
+            } else if v == 0.0 {
+                0.0
+            } else {
+                v
+            }
+        }
+        .Sin => v.sin()
+        .Cos => v.cos()
+        .Erf => v.erf()
+        .Rsqrt => 1.0 / v.sqrt()
+        .Floor => v.floor()
+        .Ceil => v.ceil()
+        .Round => v.round()
+        .Silu => {
+            let z = (-v.abs()).exp()
+            let s = if v >= 0.0 { 1.0 / (1.0 + z) } else { z / (1.0 + z) }
+            v * s
+        }
+        .Gelu => {
+            let inv_sqrt2: f32 = 0.7071067811865475
+            0.5 * v * (1.0 + (v * inv_sqrt2).erf())
+        }
+    }
+}
+
+@inline(always)
+priv fn vw_apply_binary(a: f32, b: f32, op: Binary) -> f32 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => a / b
+        .Pow => a.pow(b)
+        .Min => f32_min_nan(a, b)
+        .Max => f32_max_nan(a, b)
+        .Eq => if a == b { 1.0 } else { 0.0 }
+        .Ne => if a != b { 1.0 } else { 0.0 }
+        .Lt => if a < b { 1.0 } else { 0.0 }
+        .Le => if a <= b { 1.0 } else { 0.0 }
+        .Gt => if a > b { 1.0 } else { 0.0 }
+        .Ge => if a >= b { 1.0 } else { 0.0 }
+    }
+}
+
+/// Applies elementwise `op` directly over strided view `v` without calling `.contiguous()`.
+pub fn TensorView.unary(v: TensorView, op: Unary) -> Tensor {
+    let n = v.count
+    let values = Vec.filled(n, 0.0f32)
+    let out = values.view_of_mut()
+    if v.dims.is_empty() {
+        out[0] = vw_apply_unary(v.storage[v.offset], op)
+        return Tensor { dims: [], values }
+    }
+    if v.is_contiguous() {
+        unary_into(v.storage[v.offset..v.offset + n], op, mut out)
+        return Tensor { dims: v.dims.clone(), values }
+    }
+    let dims = v.dims.view_of()
+    let strides = v.strides.view_of()
+    let last = dims.len() - 1
+    let width = dims[last]
+    let s_last = strides[last]
+    let rows = n / width
+    for row in 0..rows {
+        let base = v.offset + source_index(row, dims[0..last], strides[0..last])
+        let dst_off = row * width
+        if s_last == 1 {
+            unary_into(v.storage[base..base + width], op, mut out[dst_off..dst_off + width])
+        } else if s_last == 0 {
+            let y = vw_apply_unary(v.storage[base], op)
+            std.slice.fill(mut out[dst_off..dst_off + width], y)
+        } else {
+            for j in 0..width {
+                out[dst_off + j] = vw_apply_unary(v.storage[base + j * s_last], op)
+            }
+        }
+    }
+    Tensor { dims: v.dims.clone(), values }
+}
+
+priv fn vw_broadcast_pair(
+    a_dims: [u64],
+    a_strides: [u64],
+    b_dims: [u64],
+    b_strides: [u64],
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) fails { Error } {
+    let rank = std.num.max(a_dims.len(), b_dims.len())
+    let dims = Vec.filled(rank, 1u64)
+    let ls = Vec.filled(rank, 0u64)
+    let rs = Vec.filled(rank, 0u64)
+    for j in 0..rank {
+        let ax = rank - 1 - j
+        let has_a = j < a_dims.len()
+        let has_b = j < b_dims.len()
+        let da = if has_a { a_dims[a_dims.len() - 1 - j] } else { 1 }
+        let db = if has_b { b_dims[b_dims.len() - 1 - j] } else { 1 }
+        if da != db && da != 1 && db != 1 { fail .IncompatibleShapes }
+        dims[ax] = std.num.max(da, db)
+        ls[ax] = if has_a && da != 1 { a_strides[a_dims.len() - 1 - j] } else { 0 }
+        rs[ax] = if has_b && db != 1 { b_strides[b_dims.len() - 1 - j] } else { 0 }
+    }
+    (move dims, move ls, move rs)
+}
+
+/// Applies elementwise broadcasting `op` directly over strided views `a` and `b`
+/// without materializing contiguous copies.
+pub fn TensorView.binary(
+    a: TensorView,
+    b: TensorView,
+    op: Binary,
+) -> Tensor fails { Error } {
+    let (dims, ls, rs) = vw_broadcast_pair(
+        a.dims.view_of(), a.strides.view_of(),
+        b.dims.view_of(), b.strides.view_of(),
+    )?
+    let n = elements(dims.view_of())?
+    let values = Vec.filled(n, 0.0f32)
+    let out = values.view_of_mut()
+    if dims.is_empty() {
+        out[0] = vw_apply_binary(a.storage[a.offset], b.storage[b.offset], op)
+        return Tensor { dims, values }
+    }
+    if a.is_contiguous() && b.is_contiguous() && a.dims.view_of().eq(b.dims.view_of()) {
+        binary_flat(
+            a.storage[a.offset..a.offset + n],
+            b.storage[b.offset..b.offset + n],
+            op,
+            mut out,
+        )
+        return Tensor { dims, values }
+    }
+    let d_view = dims.view_of()
+    let l_view = ls.view_of()
+    let r_view = rs.view_of()
+    let last = d_view.len() - 1
+    let width = d_view[last]
+    let sa = l_view[last]
+    let sb = r_view[last]
+    let rows = n / width
+    for row in 0..rows {
+        let ba = a.offset + source_index(row, d_view[0..last], l_view[0..last])
+        let bb = b.offset + source_index(row, d_view[0..last], r_view[0..last])
+        let start = row * width
+        if sa == 1 && sb == 1 {
+            binary_flat(
+                a.storage[ba..ba + width],
+                b.storage[bb..bb + width],
+                op,
+                mut out[start..start + width],
+            )
+        } else if sa == 0 && sb == 1 {
+            binary_scalar_left(
+                a.storage[ba],
+                b.storage[bb..bb + width],
+                op,
+                mut out[start..start + width],
+            )
+        } else if sa == 1 && sb == 0 {
+            binary_scalar_right(
+                a.storage[ba..ba + width],
+                b.storage[bb],
+                op,
+                mut out[start..start + width],
+            )
+        } else {
+            for j in 0..width {
+                out[start + j] = vw_apply_binary(
+                    a.storage[ba + j * sa],
+                    b.storage[bb + j * sb],
+                    op,
+                )
+            }
+        }
+    }
+    Tensor { dims, values }
+}
+
+pub fn TensorView.add(a: TensorView, b: TensorView) -> Tensor fails { Error } {
+    a.binary(b, .Add)?
+}
+
+pub fn TensorView.sub(a: TensorView, b: TensorView) -> Tensor fails { Error } {
+    a.binary(b, .Sub)?
+}
+
+pub fn TensorView.mul(a: TensorView, b: TensorView) -> Tensor fails { Error } {
+    a.binary(b, .Mul)?
+}
+
+pub fn TensorView.div(a: TensorView, b: TensorView) -> Tensor fails { Error } {
+    a.binary(b, .Div)?
+}
+
+priv fn vw_reduce_all(v: TensorView, op: Reduction) -> Tensor {
+    let n = v.count
+    if v.dims.is_empty() {
+        let x = v.storage[v.offset]
+        let out = match op {
+            .Argmax | .Argmin => 0.0f32
+            _ => x
+        }
+        return Tensor.scalar(out)
+    }
+    if v.is_contiguous() {
+        return Tensor.scalar(aggregate(v.storage[v.offset..v.offset + n], 0, n, 1, op))
+    }
+    let dims = v.dims.view_of()
+    let strides = v.strides.view_of()
+    let last = dims.len() - 1
+    let width = dims[last]
+    let s_last = strides[last]
+    let rows = n / width
+    match op {
+        .Sum | .Mean => {
+            let sum: f64 = 0.0
+            for row in 0..rows {
+                let base = v.offset + source_index(row, dims[0..last], strides[0..last])
+                if s_last == 1 {
+                    sum += sum_contiguous_f64(v.storage[base..base + width])
+                } else if s_last == 0 {
+                    sum += v.storage[base].to_f64() * width.to_f64()
+                } else {
+                    for j in 0..width { sum += v.storage[base + j * s_last].to_f64() }
+                }
+            }
+            if op is .Sum { Tensor.scalar(sum.to_f32()) } else { Tensor.scalar((sum / n.to_f64()).to_f32()) }
+        }
+        .Max => {
+            let best = v.storage[v.offset]
+            for row in 0..rows {
+                let base = v.offset + source_index(row, dims[0..last], strides[0..last])
+                if s_last == 0 {
+                    best = f32_max_nan(best, v.storage[base])
+                } else {
+                    for j in 0..width { best = f32_max_nan(best, v.storage[base + j * s_last]) }
+                }
+            }
+            Tensor.scalar(best)
+        }
+        .Min => {
+            let best = v.storage[v.offset]
+            for row in 0..rows {
+                let base = v.offset + source_index(row, dims[0..last], strides[0..last])
+                if s_last == 0 {
+                    best = f32_min_nan(best, v.storage[base])
+                } else {
+                    for j in 0..width { best = f32_min_nan(best, v.storage[base + j * s_last]) }
+                }
+            }
+            Tensor.scalar(best)
+        }
+        .Prod => {
+            let acc: f64 = 1.0
+            for row in 0..rows {
+                let base = v.offset + source_index(row, dims[0..last], strides[0..last])
+                for j in 0..width { acc *= v.storage[base + j * s_last].to_f64() }
+            }
+            Tensor.scalar(acc.to_f32())
+        }
+        .Argmax => {
+            let best_idx: u64 = 0
+            let best_val = v.storage[v.offset]
+            for row in 0..rows {
+                let base = v.offset + source_index(row, dims[0..last], strides[0..last])
+                let row_off = row * width
+                for j in 0..width {
+                    let val = v.storage[base + j * s_last]
+                    if val > best_val {
+                        best_val = val
+                        best_idx = row_off + j
+                    }
+                }
+            }
+            Tensor.scalar(best_idx.to_f32())
+        }
+        .Argmin => {
+            let best_idx: u64 = 0
+            let best_val = v.storage[v.offset]
+            for row in 0..rows {
+                let base = v.offset + source_index(row, dims[0..last], strides[0..last])
+                let row_off = row * width
+                for j in 0..width {
+                    let val = v.storage[base + j * s_last]
+                    if val < best_val {
+                        best_val = val
+                        best_idx = row_off + j
+                    }
+                }
+            }
+            Tensor.scalar(best_idx.to_f32())
+        }
+    }
+}
+
+/// Full sum reduction directly over strided view `v` without calling `.contiguous()`.
+pub fn TensorView.sum(v: TensorView) -> Tensor { vw_reduce_all(v, .Sum) }
+
+/// Full mean reduction directly over strided view `v` without calling `.contiguous()`.
+pub fn TensorView.mean(v: TensorView) -> Tensor { vw_reduce_all(v, .Mean) }
+
+/// Full maximum reduction directly over strided view `v` without calling `.contiguous()`.
+pub fn TensorView.max(v: TensorView) -> Tensor { vw_reduce_all(v, .Max) }
+
+/// Full minimum reduction directly over strided view `v` without calling `.contiguous()`.
+pub fn TensorView.min(v: TensorView) -> Tensor { vw_reduce_all(v, .Min) }
+
+/// Per-axis reduction directly over strided view `v` (keeping a singleton dimension)
+/// without calling `.contiguous()`.
+pub fn TensorView.reduce(
+    v: TensorView,
+    axis: u64,
+    op: Reduction,
+) -> Tensor fails { Error } {
+    let width = axis_width(v.dims.view_of(), axis)?
+    let out_dims = reduced_shape(v.dims.view_of(), axis)?
+    let out_n = v.count / width
+    let out_strides = v.strides.clone()
+    out_strides[axis] = 0
+    let axis_stride = v.strides[axis]
+    let values = Vec.filled(out_n, 0.0f32)
+    let d_view = out_dims.view_of()
+    let s_view = out_strides.view_of()
+    for i in 0..out_n {
+        let base = v.offset + source_index(i, d_view, s_view)
+        values[i] = aggregate(v.storage, base, width, axis_stride, op)
+    }
+    Tensor { dims: out_dims, values }
+}
+
+pub fn TensorView.sum_axis(v: TensorView, axis: u64) -> Tensor fails { Error } {
+    v.reduce(axis, .Sum)?
+}
+
+pub fn TensorView.mean_axis(v: TensorView, axis: u64) -> Tensor fails { Error } {
+    v.reduce(axis, .Mean)?
+}
+
+pub fn TensorView.max_axis(v: TensorView, axis: u64) -> Tensor fails { Error } {
+    v.reduce(axis, .Max)?
+}
+
+pub fn TensorView.min_axis(v: TensorView, axis: u64) -> Tensor fails { Error } {
+    v.reduce(axis, .Min)?
+}
+
+/// Direct 2D and batched strided matrix multiplication (`[..., m, k] @ [..., k, n]`)
+/// operating directly on transposed, permuted, sliced, and broadcasted `TensorView`s
+/// without calling `.contiguous()`.
+pub fn TensorView.matmul(a: TensorView, b: TensorView) -> Tensor fails { Error } {
+    let p = product_shape(a.dims.view_of(), b.dims.view_of())?
+    let left_rank = if p.left_vector { 0 } else { a.dims.len() - 2 }
+    let right_rank = if p.right_vector { 0 } else { b.dims.len() - 2 }
+    let (batch_dims, a_bstrides, b_bstrides) = vw_broadcast_pair(
+        a.dims.view_of()[0..left_rank], a.strides.view_of()[0..left_rank],
+        b.dims.view_of()[0..right_rank], b.strides.view_of()[0..right_rank],
+    )?
+    let total = elements(p.output.view_of())?
+    let m = p.rows
+    let n = p.cols
+    let k = p.inner
+    let mn = m * n
+    let batches = total / mn
+
+    let a_rs = if p.left_vector { 0 } else { a.strides[left_rank] }
+    let a_cs = a.strides[a.dims.len() - 1]
+    let b_rs = b.strides[right_rank]
+    let b_cs = if p.right_vector { 0 } else { b.strides[b.dims.len() - 1] }
+
+    let values = Vec.filled(total, 0.0f32)
+    let out = values.view_of_mut()
+    let bd_view = batch_dims.view_of()
+    let ab_view = a_bstrides.view_of()
+    let bb_view = b_bstrides.view_of()
+
+    for bi in 0..batches {
+        let a_base = a.offset + if batches == 1 { 0 } else { source_index(bi, bd_view, ab_view) }
+        let b_base = b.offset + if batches == 1 { 0 } else { source_index(bi, bd_view, bb_view) }
+        let c_base = bi * mn
+
+        if a_cs == 1 && b_rs == 1 {
+            // Fast path for A @ B^T style views where both inner K slices are contiguous.
+            for r in 0..m {
+                let a_row = a_base + r * a_rs
+                let c_row = c_base + r * n
+                for c in 0..n {
+                    let b_col = b_base + c * b_cs
+                    let acc: f64 = 0.0
+                    for t in 0..k {
+                        acc += a.storage[a_row + t].to_f64() * b.storage[b_col + t].to_f64()
+                    }
+                    out[c_row + c] = acc.to_f32()
+                }
+            }
+        } else if a_cs == 1 && b_cs == 1 {
+            // Cache-friendly row-major strided ikj loop.
+            for r in 0..m {
+                let a_row = a_base + r * a_rs
+                let c_row = c_base + r * n
+                for t in 0..k {
+                    let av = a.storage[a_row + t]
+                    let b_row = b_base + t * b_rs
+                    for c in 0..n {
+                        out[c_row + c] += av * b.storage[b_row + c]
+                    }
+                }
+            }
+        } else {
+            // Fully general arbitrary-stride 2D matmul.
+            for r in 0..m {
+                let a_row = a_base + r * a_rs
+                let c_row = c_base + r * n
+                for c in 0..n {
+                    let b_col = b_base + c * b_cs
+                    let acc: f64 = 0.0
+                    for t in 0..k {
+                        acc += a.storage[a_row + t * a_cs].to_f64()
+                            * b.storage[b_col + t * b_rs].to_f64()
+                    }
+                    out[c_row + c] = acc.to_f32()
+                }
+            }
+        }
+    }
+    Tensor { dims: move p.output, values }
+}

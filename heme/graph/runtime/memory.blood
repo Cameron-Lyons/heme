@@ -1,6 +1,6 @@
-/// Lifetime-based CPU buffer pooling (`MemoryPlan`, `MemoryStats`, `forward_pooled`)
-/// and activation checkpointing with subgraph rematerialization (`checkpoint_segment`,
-/// `backward_checkpointed`).
+/// Lifetime-based CPU buffer pooling (`MemoryPlan`, `MemoryStats`, `forward_pooled`,
+/// `plan_train_memory`, `train_step_pooled`) and activation checkpointing with subgraph
+/// rematerialization (`checkpoint_segment`, `backward_checkpointed`).
 namespace heme
 
 // --- Memory planning types ---
@@ -72,10 +72,11 @@ priv fn record_step_uses(steps: [Step], mut last_use: Vec<u64>, user_slot: u64) 
     }
 }
 
-/// Computes exact `[def, last_use]` live intervals over `g.steps()` (pinning leaves,
-/// objective, update sources, buffer updates, and requested `outputs`) and assigns
-/// non-overlapping intermediates to shared pool slots via best-fit interval coloring.
-pub fn Graph.plan_memory(g: Graph, outputs: [Node]) -> MemoryPlan fails { Error } {
+priv fn build_memory_plan(
+    g: Graph,
+    outputs: [Node],
+    pin_buffer_updates: bool,
+) -> MemoryPlan fails { Error } {
     for node in outputs { let _ = g.step(node)? }
     let steps = g.steps.view_of()
     let n = steps.len()
@@ -85,7 +86,7 @@ pub fn Graph.plan_memory(g: Graph, outputs: [Node]) -> MemoryPlan fails { Error 
         record_step_uses(steps, mut live_end, j)
     }
 
-    // Pin objective, update sources, buffer updates, and requested outputs through execution end.
+    // Pin objective, update sources, optional buffer updates, and requested outputs through end.
     if g.objective is .Some(obj) && obj.slot < n && !(steps[obj.slot].op is .Leaf) {
         live_end[obj.slot] = n
     }
@@ -94,9 +95,11 @@ pub fn Graph.plan_memory(g: Graph, outputs: [Node]) -> MemoryPlan fails { Error 
             live_end[u.source.slot] = n
         }
     }
-    for u in g.buffer_updates {
-        if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
-            live_end[u.source.slot] = n
+    if pin_buffer_updates {
+        for u in g.buffer_updates {
+            if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
+                live_end[u.source.slot] = n
+            }
         }
     }
     for node in outputs {
@@ -187,8 +190,32 @@ pub fn Graph.plan_memory(g: Graph, outputs: [Node]) -> MemoryPlan fails { Error 
     }
 }
 
+/// Computes exact `[def, last_use]` live intervals over `g.steps()` (pinning leaves,
+/// objective, update sources, buffer updates, and requested `outputs`) and assigns
+/// non-overlapping intermediates to shared pool slots via best-fit interval coloring.
+pub fn Graph.plan_memory(g: Graph, outputs: [Node]) -> MemoryPlan fails { Error } {
+    build_memory_plan(g, outputs, true)?
+}
+
 pub fn Graph.memory_stats(g: Graph, outputs: [Node]) -> MemoryStats fails { Error } {
     g.plan_memory(outputs)?.stats()
+}
+
+/// Computes a training-mode live-interval pooling plan for a graph configured with `minimize*`.
+/// Packs non-overlapping forward, backward, and optimizer intermediates into shared CPU pool
+/// buffers while pinning the objective and all staged update sources through step completion
+/// and keeping all leaf buffers intact.
+pub fn Graph.plan_train_memory(g: Graph) -> MemoryPlan fails { Error } {
+    let _ = g.objective()?
+    for u in g.updates {
+        let _ = g.step(u.target)?
+        let _ = g.step(u.source)?
+    }
+    build_memory_plan(g, [], false)?
+}
+
+pub fn Graph.train_memory_stats(g: Graph) -> MemoryStats fails { Error } {
+    g.plan_train_memory()?.stats()
 }
 
 // --- Pooled CPU forward execution ---
@@ -240,6 +267,108 @@ pub fn Graph.forward_pooled(mut g: Graph, outputs: [Node]) -> Vec<Tensor> fails 
         results.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
     }
     results
+}
+
+priv fn validate_train_plan(g: Graph, loss: Node, plan: MemoryPlan) fails { Error } {
+    let n = g.steps.len()
+    if plan.total_slots != n || plan.slot_to_pool.len() != n || plan.live_end.len() != n {
+        fail .InvalidHyperparameter
+    }
+    if !(g.steps[loss.slot].op is .Leaf) {
+        if plan.slot_to_pool[loss.slot].is_none() || plan.live_end[loss.slot] < n {
+            fail .InvalidHyperparameter
+        }
+    }
+    for u in g.updates {
+        let _ = g.step(u.target)?
+        let _ = g.step(u.source)?
+        if !(g.steps[u.source.slot].op is .Leaf) {
+            if plan.slot_to_pool[u.source.slot].is_none() || plan.live_end[u.source.slot] < n {
+                fail .InvalidHyperparameter
+            }
+        }
+    }
+}
+
+/// Executes one training step using a pre-computed `MemoryPlan` (from `Graph.plan_train_memory()`),
+/// allocating only `plan.pool_buffers` reusable CPU buffers for all forward/backward/optimizer
+/// intermediates while preserving atomic `NonFinite` rollback and keeping leaves intact.
+pub fn Graph.train_step_pooled_with(mut g: Graph, plan: MemoryPlan) -> f32 fails { Error } {
+    let loss = g.objective()?
+    validate_train_plan(g, loss, plan)?
+    let n = g.steps.len()
+    g.ready = 0
+
+    let pool_free: Vec<Option<Vec<f32>>> = Vec.with_capacity(plan.pool_buffers)
+    for cap in plan.pool_capacities {
+        pool_free.push(.Some(Vec.with_capacity(cap)))
+    }
+    let pool_owner: Vec<Option<u64>> = Vec.filled(plan.pool_buffers, .None)
+    let live_slots: Vec<Option<Tensor>> = Vec.filled(n, .None)
+
+    provide { blas.Ref, DenseGemm } {
+        for i in 0..n {
+            if g.steps[i].op is .Leaf { continue }
+            let .Some(pid) = plan.slot_to_pool[i] else { fail .NotEvaluated }
+            let need = shape_numel(g.steps[i].shape)
+            let buf: Vec<f32> = if pool_owner[pid] is .Some(prev_slot) {
+                let .Some(prev_tensor) = live_slots[prev_slot].take() else { fail .NotEvaluated }
+                move prev_tensor.values
+            } else {
+                let .Some(fresh) = pool_free[pid].take() else { fail .NotEvaluated }
+                move fresh
+            }
+            resize_pool_vec(mut buf, need)
+            let out = Tensor { dims: g.steps[i].shape.clone(), values: move buf }
+            execute_with_lookup(g.steps[i], live_slots, g.values, mut out)?
+            live_slots[i] = .Some(move out)
+            pool_owner[pid] = .Some(i)
+        }
+    }
+
+    // Verify scalar objective and every staged update source are finite BEFORE mutating any leaf.
+    let value = lookup_value(live_slots, g.values, loss)?.item()?
+    if !value.is_finite() { fail .NonFinite }
+    for u in g.updates {
+        if !all_finite_simd(lookup_value(live_slots, g.values, u.source)?.data()) {
+            fail .NonFinite
+        }
+    }
+
+    // Snapshot any leaf-sourced updates first so target mutations never alias a later source.
+    let leaf_srcs: Vec<Option<Tensor>> = Vec.filled(g.updates.len(), .None)
+    for ui in 0..g.updates.len() {
+        let src_node = g.updates[ui].source
+        if live_slots[src_node.slot].is_none() {
+            let t = value_at(g.values, src_node)?
+            leaf_srcs[ui] = .Some(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        }
+    }
+
+    // Atomically commit all parameter, optimizer-state, and auxiliary buffer updates into leaves.
+    for ui in 0..g.updates.len() {
+        let u = g.updates[ui]
+        let src_data = if live_slots[u.source.slot] is .Some(t) {
+            t.data()
+        } else if leaf_srcs[ui] is .Some(t) {
+            t.data()
+        } else {
+            fail .NotEvaluated
+        }
+        let dst = take_buf(mut g, u.target.slot)?
+        let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src_data)
+        g.values[u.target.slot] = .Some(move dst)
+    }
+
+    g.ready = 0
+    value
+}
+
+/// Plans and executes one pooled CPU training step, packing non-overlapping forward/backward/
+/// optimizer intermediates into reusable pool buffers with atomic `NonFinite` rollback.
+pub fn Graph.train_step_pooled(mut g: Graph) -> f32 fails { Error } {
+    let plan = g.plan_train_memory()?
+    g.train_step_pooled_with(plan)?
 }
 
 // --- Activation / gradient checkpointing ---

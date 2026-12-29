@@ -217,3 +217,173 @@ test "checkpoint_segment handles identity body, shared outputs, and nested segme
     let gxr = g_ref.read(grads_r.get(xr)?)?.data()
     for i in 0..gxc.len() { assert (gxc[i] - gxr[i]).abs() < 0.00001 }
 }
+
+test "plan_train_memory and train_step_pooled pack training intermediates with atomic rollback" {
+    let rng = std.rand.seeded(909)
+    let x_init = Tensor.from_vec([12, 8], Vec.from_fn(96) { _ => rng.range_f32(-0.5, 0.5) })?
+    let y_init = Tensor.from_vec([12, 4], Vec.from_fn(48) { _ => rng.range_f32(-0.5, 0.5) })?
+    let w1_i = Tensor.from_vec([8, 16], Vec.from_fn(128) { _ => rng.range_f32(-0.2, 0.2) })?
+    let w2_i = Tensor.from_vec([16, 16], Vec.from_fn(256) { _ => rng.range_f32(-0.2, 0.2) })?
+    let b2_i = Tensor.zeros([16])?
+    let w3_i = Tensor.from_vec([16, 4], Vec.from_fn(64) { _ => rng.range_f32(-0.2, 0.2) })?
+    let b3_i = Tensor.zeros([4])?
+
+    // Unconfigured graph rejects plan_train_memory and train_step_pooled with .NoOptimizer.
+    let g_unconf = Graph.new()
+    let _ = g_unconf.input(Tensor.ones([2, 2])?)
+    assert (try g_unconf.plan_train_memory()) is .Err(.NoOptimizer)
+    assert (try g_unconf.train_step_pooled()) is .Err(.NoOptimizer)
+
+    // Build identical reference and pooled training graphs (with BatchNorm running-stats buffer update).
+    let g_ref = Graph.new()
+    let xr = g_ref.data(x_init.clone())
+    let yr = g_ref.data(y_init.clone())
+    let w1r = g_ref.parameter(w1_i.clone())
+    let bn_r = BatchNorm1d.new(mut g_ref, 16, 0.1, 1e-5)?
+    let w2r = g_ref.parameter(w2_i.clone())
+    let b2r = g_ref.parameter(b2_i.clone())
+    let w3r = g_ref.parameter(w3_i.clone())
+    let b3r = g_ref.parameter(b3_i.clone())
+    let z1r = g_ref.matmul(xr, w1r)?
+    let h1r = g_ref.relu(bn_r.forward(mut g_ref, z1r)?)?
+    let h2r = g_ref.tanh(g_ref.add(g_ref.matmul(h1r, w2r)?, b2r)?)?
+    let loss_r = g_ref.mse(g_ref.add(g_ref.matmul(h2r, w3r)?, b3r)?, yr)?
+    g_ref.minimize(loss_r, .Adam { lr: 0.02, weight_decay: 0.01 })?
+
+    let g_pool = Graph.new()
+    let xp = g_pool.data(x_init.clone())
+    let yp = g_pool.data(y_init.clone())
+    let w1p = g_pool.parameter(w1_i.clone())
+    let bn_p = BatchNorm1d.new(mut g_pool, 16, 0.1, 1e-5)?
+    let w2p = g_pool.parameter(w2_i.clone())
+    let b2p = g_pool.parameter(b2_i.clone())
+    let w3p = g_pool.parameter(w3_i.clone())
+    let b3p = g_pool.parameter(b3_i.clone())
+    let z1p = g_pool.matmul(xp, w1p)?
+    let h1p = g_pool.relu(bn_p.forward(mut g_pool, z1p)?)?
+    let h2p = g_pool.tanh(g_pool.add(g_pool.matmul(h1p, w2p)?, b2p)?)?
+    let loss_p = g_pool.mse(g_pool.add(g_pool.matmul(h2p, w3p)?, b3p)?, yp)?
+    g_pool.minimize(loss_p, .Adam { lr: 0.02, weight_decay: 0.01 })?
+
+    let plan = g_pool.plan_train_memory()?
+    let stats = g_pool.train_memory_stats()?
+    assert stats.pool_buffers == plan.pool_buffers
+    assert stats.pooled_bytes < stats.unpooled_bytes
+    assert stats.saved_bytes == stats.unpooled_bytes - stats.pooled_bytes
+    assert stats.compression_ratio > 1.5
+
+    // Verify no overlapping live intervals share a pool buffer, leaves remain unpooled,
+    // and objective + update sources stay pinned to execution end.
+    let steps = g_pool.steps()
+    for i in 0..steps.len() {
+        if steps[i].op is .Leaf {
+            assert plan.pool_for(steps[i].node).is_none()
+            continue
+        }
+        let .Some(pi) = plan.pool_for(steps[i].node) else { assert false; continue }
+        let .Some(ri) = plan.live_range(steps[i].node) else { assert false; continue }
+        for j in i + 1..steps.len() {
+            let .Some(pj) = plan.pool_for(steps[j].node) else { continue }
+            if pi != pj { continue }
+            let .Some(rj) = plan.live_range(steps[j].node) else { assert false; continue }
+            assert ri.1 < rj.0 || rj.1 < ri.0
+        }
+    }
+
+    // Multi-step pooled training matches standard train_step accurately and keeps computed g.values None.
+    for step in 0..4 {
+        let lr = g_ref.train_step()?
+        let lp = if step == 0 {
+            g_pool.train_step_pooled()?
+        } else {
+            g_pool.train_step_pooled_with(plan)?
+        }
+        assert (lp - lr).abs() < 1e-4
+    }
+    assert g_pool.values[h1p.index()].is_none()
+    assert g_pool.values[h2p.index()].is_none()
+    assert g_pool.values[loss_p.index()].is_none()
+
+    assert_close_rel_f32(g_pool.read(w1p)?.data(), g_ref.read(w1r)?.data(), 1e-4, 1e-4)
+    assert_close_rel_f32(g_pool.read(w2p)?.data(), g_ref.read(w2r)?.data(), 1e-4, 1e-4)
+    assert_close_rel_f32(g_pool.read(w3p)?.data(), g_ref.read(w3r)?.data(), 1e-4, 1e-4)
+    assert_close_rel_f32(
+        g_pool.read(bn_p.running_mean)?.data(),
+        g_ref.read(bn_r.running_mean)?.data(),
+        1e-4,
+        1e-4,
+    )
+    assert_close_rel_f32(
+        g_pool.read(bn_p.running_var)?.data(),
+        g_ref.read(bn_r.running_var)?.data(),
+        1e-4,
+        1e-4,
+    )
+
+    // Atomic NonFinite rollback: NaN/Inf input must leave parameters, optimizer state, and BN buffers unchanged.
+    let saved_w1 = g_pool.read(w1p)?.data().to_vec()
+    let saved_w3 = g_pool.read(w3p)?.data().to_vec()
+    let saved_mean = g_pool.read(bn_p.running_mean)?.data().to_vec()
+    let saved_var = g_pool.read(bn_p.running_var)?.data().to_vec()
+    g_pool.assign(xp, Tensor.full([12, 8], std.f32.INFINITY)?)?
+    assert (try g_pool.train_step_pooled()) is .Err(.NonFinite)
+    assert g_pool.read(w1p)?.data().eq(saved_w1)
+    assert g_pool.read(w3p)?.data().eq(saved_w3)
+    assert g_pool.read(bn_p.running_mean)?.data().eq(saved_mean)
+    assert g_pool.read(bn_p.running_var)?.data().eq(saved_var)
+
+    // Recovery after rollback: restoring finite input succeeds and continues training.
+    g_pool.assign(xp, x_init)?
+    let next_loss = g_pool.train_step_pooled()?
+    assert next_loss.is_finite()
+}
+
+test "train_step_pooled combines with checkpoint_segment for deep checkpointed training" {
+    let rng = std.rand.seeded(919)
+    let x_t = Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.4, 0.4) })?
+    let y_t = Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.4, 0.4) })?
+    let ws: Vec<Tensor> = [
+        Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.2, 0.2) })?
+        for _ in 0..4
+    ]
+
+    let g_ref = Graph.new()
+    let xr = g_ref.data(x_t.clone())
+    let yr = g_ref.data(y_t.clone())
+    let hr = xr
+    let pr: Vec<Node> = []
+    for wi in ws {
+        let w = g_ref.parameter(wi.clone())
+        pr.push(w)
+        hr = g_ref.add(hr, g_ref.tanh(g_ref.matmul(hr, w)?)?)?
+    }
+    let loss_r = g_ref.mse(hr, yr)?
+    g_ref.minimize(loss_r, .Sgd { lr: 0.05, momentum: 0.9, weight_decay: 0.0 })?
+
+    let g_ck = Graph.new()
+    let xc = g_ck.data(x_t.clone())
+    let yc = g_ck.data(y_t.clone())
+    let hc = xc
+    let pc: Vec<Node> = []
+    for wi in ws {
+        let w = g_ck.parameter(wi.clone())
+        pc.push(w)
+        hc = g_ck.checkpoint_segment([hc]) { mut sg, ins =>
+            sg.add(ins[0], sg.tanh(sg.matmul(ins[0], w)?)?)?
+        }?
+    }
+    let loss_c = g_ck.mse(hc, yc)?
+    g_ck.minimize(loss_c, .Sgd { lr: 0.05, momentum: 0.9, weight_decay: 0.0 })?
+
+    let ck_stats = g_ck.train_memory_stats()?
+    assert ck_stats.pooled_bytes < ck_stats.unpooled_bytes
+
+    for _ in 0..3 {
+        let l1 = g_ref.train_step()?
+        let l2 = g_ck.train_step_pooled()?
+        assert (l1 - l2).abs() < 1e-4
+    }
+    for i in 0..pr.len() {
+        assert_close_rel_f32(g_ck.read(pc[i])?.data(), g_ref.read(pr[i])?.data(), 1e-4, 1e-4)
+    }
+}
