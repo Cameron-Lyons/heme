@@ -1,0 +1,866 @@
+/// Forward-mode JVP (`TapeTangents`, `Tape.jvp`, `Tape.jvp_one`) and higher-order
+/// differentiable reverse-mode AD (`TapeDiffGrads`, `Tape.backward_differentiable`,
+/// `Tape.vjp_differentiable`, `Tape.hvp`, `Tape.hvps`) for eager `Tape` autograd.
+namespace heme
+
+// --- Forward-mode JVP (`TapeTangents`, `Tape.jvp`, `Tape.jvp_one`) ---
+
+/// Forward-mode directional tangents produced by `Tape.jvp`.
+pub struct TapeTangents {
+    priv entries: Vec<Option<(Var, Tensor)>>
+}
+
+/// Returns a cloned tangent tensor for `v`, failing `.ForeignNode` if `v` belongs
+/// to another tape or `.NoGradient` if `v` has no forward tangent.
+pub fn TapeTangents.get(tangents: TapeTangents, v: Var) -> Tensor fails { Error } {
+    if v.slot < tangents.entries.len() && tangents.entries[v.slot] is .Some(pair) {
+        if pair.0 != v { fail .ForeignNode }
+        return pair.1.clone()
+    }
+    fail .NoGradient
+}
+
+/// Returns `true` when `tangents` contains a computed tangent for `v`.
+pub fn TapeTangents.has(tangents: TapeTangents, v: Var) -> bool {
+    v.slot < tangents.entries.len()
+        && tangents.entries[v.slot] is .Some(pair)
+        && pair.0 == v
+}
+
+priv fn tp_tangent_of(
+    entries: [Option<(Var, Tensor)>],
+    x: Var,
+) -> Option<Tensor> {
+    if x.slot < entries.len() && entries[x.slot] is .Some(pair) && pair.0 == x {
+        return .Some(pair.1.clone())
+    }
+    .None
+}
+
+priv fn tp_jvp_ensure_shape(move value: Tensor, target_shape: [u64]) -> Tensor fails { Error } {
+    if value.shape().eq(target_shape) {
+        move value
+    } else {
+        value.broadcast_to(target_shape)?
+    }
+}
+
+priv fn tp_jvp_add_opt(move a: Option<Tensor>, move b: Option<Tensor>) -> Option<Tensor> fails { Error } {
+    match (move a, move b) {
+        (.Some(x), .Some(y)) => .Some(x.add(y)?)
+        (.Some(x), .None) => .Some(move x)
+        (.None, .Some(y)) => .Some(move y)
+        (.None, .None) => .None
+    }
+}
+
+priv fn tp_jvp_binary(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    a: Var,
+    b: Var,
+    y: Tensor,
+    op: Binary,
+) -> Option<Tensor> fails { Error } {
+    let da = tp_tangent_of(entries, a)
+    let db = tp_tangent_of(entries, b)
+    if da.is_none() && db.is_none() { return .None }
+    let va = t.entries[a.slot].value
+    let vb = t.entries[b.slot].value
+    let ys = y.shape()
+    match op {
+        .Add => {
+            let ta: Option<Tensor> = if move da is .Some(v) {
+                .Some(tp_jvp_ensure_shape(move v, ys)?)
+            } else {
+                .None
+            }
+            let tb: Option<Tensor> = if move db is .Some(v) {
+                .Some(tp_jvp_ensure_shape(move v, ys)?)
+            } else {
+                .None
+            }
+            tp_jvp_add_opt(move ta, move tb)?
+        }
+        .Sub => {
+            let ta: Option<Tensor> = if move da is .Some(v) {
+                .Some(tp_jvp_ensure_shape(move v, ys)?)
+            } else {
+                .None
+            }
+            let tb: Option<Tensor> = if move db is .Some(v) {
+                .Some(tp_jvp_ensure_shape(v.neg(), ys)?)
+            } else {
+                .None
+            }
+            tp_jvp_add_opt(move ta, move tb)?
+        }
+        .Mul => {
+            let ta: Option<Tensor> = if da is .Some(v) { .Some(v.mul(vb)?) } else { .None }
+            let tb: Option<Tensor> = if db is .Some(v) { .Some(va.mul(v)?) } else { .None }
+            tp_jvp_add_opt(move ta, move tb)?
+        }
+        .Div => {
+            let ta: Option<Tensor> = if da is .Some(v) { .Some(v.div(vb)?) } else { .None }
+            let tb: Option<Tensor> = if db is .Some(v) {
+                .Some(v.mul(y.div(vb)?)?.neg())
+            } else {
+                .None
+            }
+            tp_jvp_add_opt(move ta, move tb)?
+        }
+        .Pow => {
+            let ta: Option<Tensor> = if da is .Some(v) {
+                .Some(tp_pow_grad_a(va, vb, v)?)
+            } else {
+                .None
+            }
+            let tb: Option<Tensor> = if db is .Some(v) {
+                .Some(tp_pow_grad_b(va, y, v)?)
+            } else {
+                .None
+            }
+            tp_jvp_add_opt(move ta, move tb)?
+        }
+        .Min | .Max => {
+            let is_max = op is .Max
+            let ta: Option<Tensor> = if da is .Some(v) {
+                .Some(v.mul(tp_extrema_mask(va, vb, is_max)?)?)
+            } else {
+                .None
+            }
+            let tb: Option<Tensor> = if db is .Some(v) {
+                .Some(v.mul(tp_extrema_mask(va, vb, !is_max)?)?)
+            } else {
+                .None
+            }
+            tp_jvp_add_opt(move ta, move tb)?
+        }
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => .None
+    }
+}
+
+priv fn tp_propagate_forward(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    y_var: Var,
+) -> Option<Tensor> fails { Error } {
+    let entry = t.entries[y_var.slot]
+    let y = entry.value
+    match entry.op {
+        .Leaf | .RandUniform(_, _, _) => .None
+        .Unary(x, kind) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            .Some(tp_unary_vjp(t.entries[x.slot].value, y, dx, kind)?)
+        }
+        .Binary(a, b, kind) => tp_jvp_binary(t, entries, a, b, y, kind)?
+        .Matmul(a, b) => {
+            let ta: Option<Tensor> = if tp_tangent_of(entries, a) is .Some(da) {
+                .Some(da.matmul(t.entries[b.slot].value)?)
+            } else {
+                .None
+            }
+            let tb: Option<Tensor> = if tp_tangent_of(entries, b) is .Some(db) {
+                .Some(t.entries[a.slot].value.matmul(db)?)
+            } else {
+                .None
+            }
+            tp_jvp_add_opt(move ta, move tb)?
+        }
+        .Reshape(x) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            .Some(dx.clone().reshape(y.shape())?)
+        }
+        .Broadcast(x) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            .Some(dx.broadcast_to(y.shape())?)
+        }
+        .Permute(x, axes) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            .Some(dx.permute(axes)?)
+        }
+        .Reduce(x, kind, axis) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            let vx = t.entries[x.slot].value
+            match kind {
+                .Sum | .Mean => {
+                    if axis is .Some(i) {
+                        .Some(dx.reduce(i, kind)?)
+                    } else if kind is .Sum {
+                        .Some(dx.sum())
+                    } else {
+                        .Some(dx.mean())
+                    }
+                }
+                .Max | .Min => {
+                    let mask = vx.eq(y)?
+                    let count = if axis is .Some(i) { mask.sum_axis(i)? } else { mask.sum() }
+                    let weights = mask.div(count)?
+                    let weighted = dx.mul(weights)?
+                    if axis is .Some(i) {
+                        .Some(weighted.sum_axis(i)?)
+                    } else {
+                        .Some(weighted.sum())
+                    }
+                }
+                .Prod => {
+                    let zero = Tensor.scalar(0.0)
+                    let one = Tensor.scalar(1.0)
+                    let is_zero = vx.eq(zero)?
+                    let zero_count = if axis is .Some(i) {
+                        is_zero.sum_axis(i)?
+                    } else {
+                        is_zero.sum()
+                    }
+                    let safe_x = is_zero.select(one, vx)?
+                    let nz_prod = if axis is .Some(i) {
+                        safe_x.prod_axis(i)?
+                    } else {
+                        safe_x.prod()
+                    }
+                    let has_no_zeros = zero_count.eq(zero)?
+                    let has_one_zero = zero_count.eq(one)?
+                    let grad_no_zeros = nz_prod.div(safe_x)?
+                    let grad_one_zero = is_zero.select(nz_prod, zero)?
+                    let fallback = has_one_zero.select(grad_one_zero, zero)?
+                    let local = has_no_zeros.select(grad_no_zeros, fallback)?
+                    let weighted = dx.mul(local)?
+                    if axis is .Some(i) {
+                        .Some(weighted.sum_axis(i)?)
+                    } else {
+                        .Some(weighted.sum())
+                    }
+                }
+                .Argmax | .Argmin => .None
+            }
+        }
+        .LogSoftmax(x, axis) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            let p = y.exp()
+            let total = p.mul(dx)?.sum_axis(axis)?
+            .Some(dx.sub(total)?)
+        }
+        .Unfold(x, window) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            .Some(dx.unfold(window)?)
+        }
+        .Fold(x, window) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            .Some(dx.fold(y.shape(), window)?)
+        }
+        .Select(cond, a, b) => {
+            let vc = t.entries[cond.slot].value
+            let da = tp_tangent_of(entries, a)
+            let db = tp_tangent_of(entries, b)
+            match (da, db) {
+                (.Some(ta), .Some(tb)) => .Some(vc.select(ta, tb)?)
+                (.Some(ta), .None) => .Some(vc.select(ta, Tensor.scalar(0.0))?)
+                (.None, .Some(tb)) => .Some(vc.select(Tensor.scalar(0.0), tb)?)
+                (.None, .None) => .None
+            }
+        }
+        .Gather(src, index, axis) => {
+            let .Some(dsrc) = tp_tangent_of(entries, src) else { return .None }
+            .Some(dsrc.gather(index, axis)?)
+        }
+        .ScatterAdd(dst, index, src, axis) => {
+            let ddst = tp_tangent_of(entries, dst)
+            let dsrc = tp_tangent_of(entries, src)
+            match (ddst, dsrc) {
+                (.Some(td), .Some(ts)) => .Some(td.scatter_add(index, ts, axis)?)
+                (.Some(td), .None) => .Some(td.clone())
+                (.None, .Some(ts)) => {
+                    let zeros = Tensor.zeros(t.entries[dst.slot].value.shape())?
+                    .Some(zeros.scatter_add(index, ts, axis)?)
+                }
+                (.None, .None) => .None
+            }
+        }
+        .IndexSelect(src, indices, axis) => {
+            let .Some(dsrc) = tp_tangent_of(entries, src) else { return .None }
+            .Some(dsrc.index_select(indices, axis)?)
+        }
+        .IndexAdd(dst, indices, src, axis) => {
+            let ddst = tp_tangent_of(entries, dst)
+            let dsrc = tp_tangent_of(entries, src)
+            match (ddst, dsrc) {
+                (.Some(td), .Some(ts)) => .Some(td.index_add(indices, ts, axis)?)
+                (.Some(td), .None) => .Some(td.clone())
+                (.None, .Some(ts)) => {
+                    let zeros = Tensor.zeros(t.entries[dst.slot].value.shape())?
+                    .Some(zeros.index_add(indices, ts, axis)?)
+                }
+                (.None, .None) => .None
+            }
+        }
+        .Slice { x, axis, start, len, stride } => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            .Some(dx.slice(axis, start, len, stride)?)
+        }
+        .Concat(inputs, axis) => {
+            let any = for v in inputs {
+                if tp_tangent_of(entries, v).is_some() { break true }
+            } else {
+                false
+            }
+            if !any { return .None }
+            let parts: Vec<Tensor> = Vec.with_capacity(inputs.len())
+            for v in inputs {
+                if tp_tangent_of(entries, v) is .Some(dv) {
+                    parts.push(dv.clone())
+                } else {
+                    parts.push(Tensor.zeros(t.entries[v.slot].value.shape())?)
+                }
+            }
+            .Some(Tensor.concat(parts, axis)?)
+        }
+        .Pad(x, axis, before, after, mode) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            let tangent_mode: PadMode = if mode is .Constant(_) { .Constant(0.0) } else { mode }
+            .Some(dx.pad_axis(axis, before, after, tangent_mode)?)
+        }
+        .Checkpoint(idx) => {
+            tp_checkpoint_jvp(t, entries, idx)?
+        }
+    }
+}
+
+/// Computes forward-mode directional derivatives `J(output) * tangents` up to `output`,
+/// returning exact eager `TapeTangents` matching `Graph.jvp`.
+pub fn Tape.jvp(
+    t: Tape,
+    output: Var,
+    inputs: [(Var, Tensor)],
+) -> TapeTangents fails { Error } {
+    let _ = tp_entry(t, output)?
+    let n = output.slot + 1
+    let entries: Vec<Option<(Var, Tensor)>> = Vec.filled(n, .None)
+    for pair in inputs {
+        let x = pair.0
+        let dx = pair.1
+        let ex = tp_entry(t, x)?
+        if !ex.value.shape().eq(dx.shape()) { fail .IncompatibleShapes }
+        if x.slot < n {
+            match move entries[x.slot].take() {
+                .Some(prev) => {
+                    entries[x.slot] = .Some((x, prev.1.add(dx)?))
+                }
+                .None => {
+                    entries[x.slot] = .Some((x, dx.clone()))
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        let y_var = t.entries[i].var
+        let prop = tp_propagate_forward(t, entries, y_var)?
+        if prop is .Some(dy) {
+            match move entries[i].take() {
+                .Some(existing) => {
+                    entries[i] = .Some((y_var, existing.1.add(dy)?))
+                }
+                .None => {
+                    entries[i] = .Some((y_var, move dy))
+                }
+            }
+        }
+    }
+    TapeTangents { entries }
+}
+
+/// Convenience forward-mode directional derivative for a single `(input, tangent)` pair.
+pub fn Tape.jvp_one(
+    t: Tape,
+    output: Var,
+    input: Var,
+    tangent: Tensor,
+) -> Tensor fails { Error } {
+    let tangents = t.jvp(output, [(input, tangent.clone())])?
+    tangents.get(output)?
+}
+
+// --- Higher-order differentiable reverse-mode AD (`backward_differentiable`, `vjp_differentiable`, `hvp`) ---
+
+/// Differentiable reverse-mode gradients recorded as `Var`s on a `Tape`.
+/// Any returned gradient `Var` can participate in further tape computations (such as
+/// WGAN-GP gradient penalties) and be differentiated again via `backward`, `vjp`, `jvp`,
+/// or another `backward_differentiable`.
+pub struct TapeDiffGrads {
+    priv entries: Vec<Option<(Var, Var)>>
+}
+
+/// Returns the gradient `Var` for `v`, failing `.ForeignNode` if `v` belongs to another
+/// tape or `.NoGradient` if `v` did not contribute to the differentiated output.
+pub fn TapeDiffGrads.get(grads: TapeDiffGrads, v: Var) -> Var fails { Error } {
+    if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+        if pair.0 != v { fail .ForeignNode }
+        return pair.1
+    }
+    fail .NoGradient
+}
+
+/// Returns `true` when `grads` contains a differentiable gradient `Var` for `v`.
+pub fn TapeDiffGrads.has(grads: TapeDiffGrads, v: Var) -> bool {
+    v.slot < grads.entries.len()
+        && grads.entries[v.slot] is .Some(pair)
+        && pair.0 == v
+}
+
+priv fn tp_diff_sum_to(mut t: Tape, value: Var, target: Var) -> Var fails { Error } {
+    let val_shape = t.entries[value.slot].value.shape().to_vec()
+    let tgt_shape = t.entries[target.slot].value.shape().to_vec()
+    if val_shape.view_of().eq(tgt_shape) { return value }
+    let rank = val_shape.len()
+    let extra = rank - tgt_shape.len()
+    let cur = value
+    for i in 0..rank {
+        let expanded = i < extra || tgt_shape[i - extra] == 1
+        if expanded && t.entries[cur.slot].value.shape()[i] > 1 {
+            cur = t.sum_axis(cur, i)?
+        }
+    }
+    if extra == 0 { cur } else { t.reshape(cur, tgt_shape)? }
+}
+
+priv fn tp_diff_accumulate(
+    mut t: Tape,
+    mut d: TapeDiffGrads,
+    x: Var,
+    delta: Var,
+) fails { Error } {
+    if !t.entries[x.slot].requires_grad { return }
+    let contrib = tp_diff_sum_to(mut t, delta, x)?
+    let total = if d.entries[x.slot] is .Some(pair) {
+        t.add(pair.1, contrib)?
+    } else {
+        contrib
+    }
+    d.entries[x.slot] = .Some((x, total))
+}
+
+priv fn tp_diff_zero_like(mut t: Tape, x: Var) -> Var fails { Error } {
+    let zeros = Tensor.zeros(t.entries[x.slot].value.shape())?
+    tp_push(mut t, move zeros, .Leaf, false)
+}
+
+priv fn tp_diff_unary_vjp(
+    mut t: Tape,
+    x: Var,
+    y: Var,
+    dy: Var,
+    op: Unary,
+) -> Var fails { Error } {
+    match op {
+        .Neg => t.neg(dy)?
+        .Square => t.mul(dy, t.add(x, x)?)?
+        .Sqrt => t.div(dy, t.add(y, y)?)?
+        .Exp => t.mul(dy, y)?
+        .Log => t.div(dy, x)?
+        .Tanh => {
+            let slope = t.sub(t.scalar(1.0), t.square(y)?)?
+            t.mul(dy, slope)?
+        }
+        .Sigmoid => {
+            let slope = t.mul(y, t.sub(t.scalar(1.0), y)?)?
+            t.mul(dy, slope)?
+        }
+        .Softplus => t.mul(dy, t.sigmoid(x)?)?
+        .Relu => t.mul(dy, t.unary(x, .Positive)?)?
+        .Positive | .Sign | .Floor | .Ceil | .Round => tp_diff_zero_like(mut t, x)?
+        .Abs => t.mul(dy, t.sign(x)?)?
+        .Sin => t.mul(dy, t.cos(x)?)?
+        .Cos => t.neg(t.mul(dy, t.sin(x)?)?)?
+        .Erf => {
+            let ex = t.exp(t.neg(t.square(x)?)?)?
+            let slope = t.mul(ex, t.scalar(TP_TWO_OVER_SQRT_PI))?
+            t.mul(dy, slope)?
+        }
+        .Rsqrt => {
+            let y3 = t.mul(t.square(y)?, y)?
+            t.mul(dy, t.mul(y3, t.scalar(-0.5))?)?
+        }
+        .Silu => {
+            let s = t.sigmoid(x)?
+            let one = t.scalar(1.0)
+            let inner = t.add(one, t.mul(x, t.sub(one, s)?)?)?
+            t.mul(dy, t.mul(s, inner)?)?
+        }
+        .Gelu => {
+            let one = t.scalar(1.0)
+            let cdf = t.mul(t.scalar(0.5), t.add(one, t.erf(t.mul(x, t.scalar(TP_INV_SQRT2))?)?)?)?
+            let pdf = t.mul(
+                t.scalar(TP_INV_SQRT_2PI),
+                t.exp(t.mul(t.scalar(-0.5), t.square(x)?)?)?,
+            )?
+            let slope = t.add(cdf, t.mul(x, pdf)?)?
+            t.mul(dy, slope)?
+        }
+    }
+}
+
+priv fn tp_diff_pow_grad_a(mut t: Tape, a: Var, b: Var, dy: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let b_zero = t.eq(b, zero)?
+    let bm1 = t.sub(b, one)?
+    let safe_a = t.select(b_zero, one, a)?
+    let raw = t.mul(dy, t.mul(b, t.pow(safe_a, bm1)?)?)?
+    t.select(b_zero, zero, raw)?
+}
+
+priv fn tp_diff_pow_grad_b(mut t: Tape, a: Var, y: Var, dy: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let a_pos = t.gt(a, zero)?
+    let y_nz = t.ne(y, zero)?
+    let valid = t.mul(a_pos, y_nz)?
+    let safe_a = t.select(a_pos, a, one)?
+    let raw = t.mul(dy, t.mul(y, t.log(safe_a)?)?)?
+    t.select(valid, raw, zero)?
+}
+
+priv fn tp_diff_extrema_mask(mut t: Tape, a: Var, b: Var, is_gt: bool) -> Var fails { Error } {
+    let strict = if is_gt { t.gt(a, b)? } else { t.lt(a, b)? }
+    let tie = t.mul(t.scalar(0.5), t.eq(a, b)?)?
+    t.add(strict, tie)?
+}
+
+priv fn tp_diff_binary_vjp(
+    mut t: Tape,
+    mut d: TapeDiffGrads,
+    a: Var,
+    b: Var,
+    y: Var,
+    dy: Var,
+    op: Binary,
+) fails { Error } {
+    if t.entries[a.slot].requires_grad {
+        let da = match op {
+            .Add | .Sub => dy
+            .Mul => t.mul(dy, b)?
+            .Div => t.div(dy, b)?
+            .Pow => tp_diff_pow_grad_a(mut t, a, b, dy)?
+            .Min => t.mul(dy, tp_diff_extrema_mask(mut t, a, b, false)?)?
+            .Max => t.mul(dy, tp_diff_extrema_mask(mut t, a, b, true)?)?
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => tp_diff_zero_like(mut t, y)?
+        }
+        tp_diff_accumulate(mut t, mut d, a, da)?
+    }
+    if t.entries[b.slot].requires_grad {
+        let db = match op {
+            .Add => dy
+            .Sub => t.neg(dy)?
+            .Mul => t.mul(dy, a)?
+            .Div => t.neg(t.mul(dy, t.div(y, b)?)?)?
+            .Pow => tp_diff_pow_grad_b(mut t, a, y, dy)?
+            .Min => t.mul(dy, tp_diff_extrema_mask(mut t, a, b, true)?)?
+            .Max => t.mul(dy, tp_diff_extrema_mask(mut t, a, b, false)?)?
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => tp_diff_zero_like(mut t, y)?
+        }
+        tp_diff_accumulate(mut t, mut d, b, db)?
+    }
+}
+
+priv fn tp_diff_propagate(
+    mut t: Tape,
+    mut d: TapeDiffGrads,
+    y_var: Var,
+    dy: Var,
+) fails { Error } {
+    let op = t.entries[y_var.slot].op.clone()
+    match op {
+        .Leaf | .RandUniform(_, _, _) => {}
+        .Unary(x, kind) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = tp_diff_unary_vjp(mut t, x, y_var, dy, kind)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Binary(a, b, kind) => tp_diff_binary_vjp(mut t, mut d, a, b, y_var, dy, kind)?
+        .Matmul(a, b) => {
+            if t.entries[a.slot].requires_grad {
+                let bt = t.transpose(b)?
+                let da = t.matmul(dy, bt)?
+                tp_diff_accumulate(mut t, mut d, a, da)?
+            }
+            if t.entries[b.slot].requires_grad {
+                let at = t.transpose(a)?
+                let db = t.matmul(at, dy)?
+                tp_diff_accumulate(mut t, mut d, b, db)?
+            }
+        }
+        .Broadcast(x) => tp_diff_accumulate(mut t, mut d, x, dy)?
+        .Reshape(x) => {
+            if t.entries[x.slot].requires_grad {
+                let dims = t.entries[x.slot].value.shape().to_vec()
+                let dx = t.reshape(dy, dims)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Permute(x, axes) => {
+            if t.entries[x.slot].requires_grad {
+                let inverse = Vec.filled(axes.len(), 0u64)
+                for i in 0..axes.len() { inverse[axes[i]] = i }
+                let dx = t.permute(dy, inverse)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Reduce(x, kind, axis) => {
+            if !t.entries[x.slot].requires_grad { return }
+            let x_shape = t.entries[x.slot].value.shape().to_vec()
+            match kind {
+                .Sum | .Mean => {
+                    let scaled = if kind is .Mean {
+                        let k = if axis is .Some(i) { x_shape[i] } else { elements(x_shape)? }
+                        t.mul(dy, t.scalar(1.0 / k.to_f32()))?
+                    } else {
+                        dy
+                    }
+                    let dx = t.broadcast_to(scaled, x_shape)?
+                    tp_diff_accumulate(mut t, mut d, x, dx)?
+                }
+                .Max | .Min => {
+                    let mask = t.eq(x, y_var)?
+                    let count = tp_reduce(mut t, mask, .Sum, axis)?
+                    let weights = t.div(mask, count)?
+                    let dx = t.mul(dy, weights)?
+                    tp_diff_accumulate(mut t, mut d, x, dx)?
+                }
+                .Prod => {
+                    let zero = t.scalar(0.0)
+                    let one = t.scalar(1.0)
+                    let is_zero = t.eq(x, zero)?
+                    let zero_count = tp_reduce(mut t, is_zero, .Sum, axis)?
+                    let safe_x = t.select(is_zero, one, x)?
+                    let nz_prod = tp_reduce(mut t, safe_x, .Prod, axis)?
+                    let has_no_zeros = t.eq(zero_count, zero)?
+                    let has_one_zero = t.eq(zero_count, one)?
+                    let grad_no_zeros = t.div(nz_prod, safe_x)?
+                    let grad_one_zero = t.select(is_zero, nz_prod, zero)?
+                    let fallback = t.select(has_one_zero, grad_one_zero, zero)?
+                    let local = t.select(has_no_zeros, grad_no_zeros, fallback)?
+                    let dx = t.mul(dy, local)?
+                    tp_diff_accumulate(mut t, mut d, x, dx)?
+                }
+                .Argmax | .Argmin => {}
+            }
+        }
+        .LogSoftmax(x, axis) => {
+            if t.entries[x.slot].requires_grad {
+                let total = t.sum_axis(dy, axis)?
+                let p = t.exp(y_var)?
+                let dx = t.sub(dy, t.mul(p, total)?)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Unfold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dims = t.entries[x.slot].value.shape().to_vec()
+                let dx = t.fold(dy, dims, window)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Fold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = t.unfold(dy, window)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Select(cond, a, b) => {
+            let zero = t.scalar(0.0)
+            if t.entries[a.slot].requires_grad {
+                let da = t.select(cond, dy, zero)?
+                tp_diff_accumulate(mut t, mut d, a, da)?
+            }
+            if t.entries[b.slot].requires_grad {
+                let db = t.select(cond, zero, dy)?
+                tp_diff_accumulate(mut t, mut d, b, db)?
+            }
+        }
+        .Gather(src, index, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = tp_diff_zero_like(mut t, src)?
+                let dsrc = t.scatter_add(zeros, index, dy, axis)?
+                tp_diff_accumulate(mut t, mut d, src, dsrc)?
+            }
+        }
+        .ScatterAdd(dst, index, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                tp_diff_accumulate(mut t, mut d, dst, dy)?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = t.gather(dy, index, axis)?
+                tp_diff_accumulate(mut t, mut d, src, dsrc)?
+            }
+        }
+        .IndexSelect(src, indices, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = tp_diff_zero_like(mut t, src)?
+                let dsrc = t.index_add(zeros, indices, dy, axis)?
+                tp_diff_accumulate(mut t, mut d, src, dsrc)?
+            }
+        }
+        .IndexAdd(dst, indices, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                tp_diff_accumulate(mut t, mut d, dst, dy)?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = t.index_select(dy, indices, axis)?
+                tp_diff_accumulate(mut t, mut d, src, dsrc)?
+            }
+        }
+        .Slice { x, axis, start, len, stride } => {
+            if t.entries[x.slot].requires_grad {
+                let src_len = t.entries[x.slot].value.shape()[axis]
+                let dx = if stride == 1 {
+                    if start == 0 && len == src_len {
+                        dy
+                    } else {
+                        t.pad_axis(dy, axis, start, src_len - start - len, .Constant(0.0))?
+                    }
+                } else {
+                    let idx_vals = Vec.from_fn(len) { j => (start + j * stride).to_i64() }
+                    let indices = IndexTensor.from_vec([len], move idx_vals)?
+                    let zeros = tp_diff_zero_like(mut t, x)?
+                    t.index_add(zeros, indices, dy, axis)?
+                }
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Concat(inputs, axis) => {
+            let offset: u64 = 0
+            for v in inputs {
+                let len = t.entries[v.slot].value.shape()[axis]
+                if t.entries[v.slot].requires_grad {
+                    let dv = t.narrow(dy, axis, offset, len)?
+                    tp_diff_accumulate(mut t, mut d, v, dv)?
+                }
+                offset += len
+            }
+        }
+        .Pad(x, axis, before, after, mode) => {
+            if t.entries[x.slot].requires_grad {
+                let src_len = t.entries[x.slot].value.shape()[axis]
+                let dx = if before == 0 && after == 0 {
+                    dy
+                } else if mode is .Constant(_) {
+                    t.narrow(dy, axis, before, src_len)?
+                } else {
+                    let out_len = src_len + before + after
+                    let idx_vals = Vec.from_fn(out_len) { i =>
+                        pad_source_index(i, src_len, before, mode).to_i64()
+                    }
+                    let indices = IndexTensor.from_vec([out_len], move idx_vals)?
+                    let zeros = tp_diff_zero_like(mut t, x)?
+                    t.index_add(zeros, indices, dy, axis)?
+                }
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Checkpoint(idx) => {
+            tp_checkpoint_diff_vjp(mut t, mut d, idx, dy)?
+        }
+    }
+}
+
+/// Computes differentiable reverse-mode gradients for a scalar `loss` on `t`,
+/// recording the backward pass itself as `Var`s on `t` for higher-order differentiation.
+pub fn Tape.backward_differentiable(mut t: Tape, loss: Var) -> TapeDiffGrads fails { Error } {
+    let entry = tp_entry(t, loss)?
+    if entry.value.rank() != 0 { fail .NotScalar }
+    if !entry.requires_grad { fail .NoGradient }
+    let seed = t.scalar(1.0)
+    t.vjp_differentiable(loss, seed)?
+}
+
+/// Computes differentiable `J(output)^T seed` on `t`, recording the backward pass
+/// as `Var`s on `t`. `seed` must belong to `t` and match `output`'s shape.
+pub fn Tape.vjp_differentiable(
+    mut t: Tape,
+    output: Var,
+    seed: Var,
+) -> TapeDiffGrads fails { Error } {
+    let eo = tp_entry(t, output)?
+    let es = tp_entry(t, seed)?
+    if !eo.value.shape().eq(es.value.shape()) { fail .IncompatibleShapes }
+    if !eo.requires_grad { fail .NoGradient }
+    let n = output.slot + 1
+    let d = TapeDiffGrads { entries: Vec.filled(n, .None) }
+    d.entries[output.slot] = .Some((output, seed))
+    for j in 0..n {
+        let i = n - 1 - j
+        let .Some(pair) = d.entries[i] else { continue }
+        tp_diff_propagate(mut t, mut d, pair.0, pair.1)?
+    }
+    d
+}
+
+/// Computes the exact Hessian-vector product `H(loss) * v` with respect to `x` via
+/// forward-over-reverse AD (`jvp` over `backward_differentiable`).
+/// Returns a zero tensor of `x`'s shape when `loss` is linear in `x`.
+pub fn Tape.hvp(
+    mut t: Tape,
+    loss: Var,
+    x: Var,
+    v: Tensor,
+) -> Tensor fails { Error } {
+    let ex = tp_entry(t, x)?
+    if !ex.value.shape().eq(v.shape()) { fail .IncompatibleShapes }
+    let prev_rec = t.recording
+    t.recording = true
+    defer tp_set_recording(mut t, prev_rec)
+
+    let dgrads = t.backward_differentiable(loss)?
+    let gx = dgrads.get(x)?
+    if !t.requires_grad(gx)? {
+        return Tensor.zeros(v.shape())?
+    }
+    let tangents = t.jvp(gx, [(x, v.clone())])?
+    if tangents.has(gx) {
+        tangents.get(gx)?
+    } else {
+        Tensor.zeros(v.shape())?
+    }
+}
+
+/// Computes the multi-parameter Hessian-vector product `[sum_j (d^2 loss / dx_i dx_j) v_j]`
+/// in one differentiable reverse pass plus one forward JVP sweep.
+pub fn Tape.hvps(
+    mut t: Tape,
+    loss: Var,
+    inputs: [(Var, Tensor)],
+) -> Vec<Tensor> fails { Error } {
+    if inputs.is_empty() { return [] }
+    for pair in inputs {
+        let ex = tp_entry(t, pair.0)?
+        if !ex.value.shape().eq(pair.1.shape()) { fail .IncompatibleShapes }
+    }
+    let prev_rec = t.recording
+    t.recording = true
+    defer tp_set_recording(mut t, prev_rec)
+
+    let dgrads = t.backward_differentiable(loss)?
+    let grad_vars: Vec<Var> = Vec.with_capacity(inputs.len())
+    let max_grad: Option<Var> = .None
+    for pair in inputs {
+        let gv = dgrads.get(pair.0)?
+        grad_vars.push(gv)
+        if max_grad is .Some(mg) {
+            if gv.slot > mg.slot { max_grad = .Some(gv) }
+        } else {
+            max_grad = .Some(gv)
+        }
+    }
+    let .Some(top_var) = max_grad else { return [] }
+    let tangents = t.jvp(top_var, inputs)?
+    let out: Vec<Tensor> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        let gv = grad_vars[i]
+        if tangents.has(gv) {
+            out.push(tangents.get(gv)?)
+        } else {
+            out.push(Tensor.zeros(inputs[i].1.shape())?)
+        }
+    }
+    out
+}
