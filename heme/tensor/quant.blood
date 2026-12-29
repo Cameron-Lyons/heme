@@ -2,6 +2,739 @@
 /// direct GGUF Q4_0/Q8_0 matmul, and QAT fake-quantization STE.
 namespace heme
 
+// --- Low-level SIMD quantization & GEMM building blocks ---
+
+priv const Q_KC: u64 = 128
+priv const Q_KC_I8: u64 = 512
+priv const Q_HALF_M1: f32 = 0.4999999701976776
+
+// Canonical 16-entry NormalFloat (NF4) quantization codebook (Dettmers et al., QLoRA).
+priv const NF4_TABLE: [f32; 16] = [
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+    0.0,
+    0.07958029955625534,
+    0.16093020141124725,
+    0.24611230194568634,
+    0.33791524171829224,
+    0.44070982933044434,
+    0.5626170039176941,
+    0.7229568362236023,
+    1.0,
+]
+
+// Exact f32 decision thresholds where nearest NF4 codebook entry transitions from i to i + 1
+// (matching strict `<` tie-breaking in linear abs-error scan bit-for-bit).
+priv const NF4_MID: [f32; 15] = [
+    -0.8480964303016663,
+    -0.6106329560279846,
+    -0.4599952697753906,
+    -0.33967944979667664,
+    -0.23460741341114044,
+    -0.13791173696517944,
+    -0.045525018125772476,
+    0.03979014977812767,
+    0.120255246758461,
+    0.2035212516784668,
+    0.2920137643814087,
+    0.3893125355243683,
+    0.5016633868217468,
+    0.6427869200706482,
+    0.8614783883094788,
+]
+
+priv const Q_NIB_DUP_LO: [u8; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]
+priv const Q_NIB_DUP_HI: [u8; 16] = [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15]
+priv const Q_EVEN_MASK16: [bool; 16] = [
+    true, false, true, false, true, false, true, false,
+    true, false, true, false, true, false, true, false,
+]
+
+// Single-pass AVX2 finite-check + (min, max) over a slice. Returns `.None` if any lane is NaN/Inf.
+@inline(never)
+@overflow(wrap)
+priv fn q_minmax_finite(vals: [f32]) -> Option<(f32, f32)> {
+    let n = vals.len()
+    if n == 0 { return .Some((0.0, 0.0)) }
+    assert n <= MAX_SIMD_LEN
+    let first = vals[0]
+    if !first.is_finite() { return .None }
+    let z = std.simd.f32x8.splat(0.0)
+    let mn0 = std.simd.f32x8.splat(first)
+    let mx0 = mn0
+    let mn1 = mn0
+    let mx1 = mn0
+    let mn2 = mn0
+    let mx2 = mn0
+    let mn3 = mn0
+    let mx3 = mn0
+    let nan0 = z
+    let nan1 = z
+    let nan2 = z
+    let nan3 = z
+
+    let i: u64 = 0
+    while i + 32 <= n {
+        let x0 = std.simd.f32x8.load_slice(vals, i)
+        let x1 = std.simd.f32x8.load_slice(vals, i + 8)
+        let x2 = std.simd.f32x8.load_slice(vals, i + 16)
+        let x3 = std.simd.f32x8.load_slice(vals, i + 24)
+        nan0 = nan0 + (x0 - x0)
+        nan1 = nan1 + (x1 - x1)
+        nan2 = nan2 + (x2 - x2)
+        nan3 = nan3 + (x3 - x3)
+        mn0 = std.simd.f32x8.min(mn0, x0)
+        mx0 = std.simd.f32x8.max(mx0, x0)
+        mn1 = std.simd.f32x8.min(mn1, x1)
+        mx1 = std.simd.f32x8.max(mx1, x1)
+        mn2 = std.simd.f32x8.min(mn2, x2)
+        mx2 = std.simd.f32x8.max(mx2, x2)
+        mn3 = std.simd.f32x8.min(mn3, x3)
+        mx3 = std.simd.f32x8.max(mx3, x3)
+        i += 32
+    }
+    while i + 8 <= n {
+        let x0 = std.simd.f32x8.load_slice(vals, i)
+        nan0 = nan0 + (x0 - x0)
+        mn0 = std.simd.f32x8.min(mn0, x0)
+        mx0 = std.simd.f32x8.max(mx0, x0)
+        i += 8
+    }
+    let nan_all = (nan0 + nan1) + (nan2 + nan3)
+    if !std.simd.boolx8.all(nan_all == z) { return .None }
+
+    let mn_v = std.simd.f32x8.min(std.simd.f32x8.min(mn0, mn1), std.simd.f32x8.min(mn2, mn3))
+    let mx_v = std.simd.f32x8.max(std.simd.f32x8.max(mx0, mx1), std.simd.f32x8.max(mx2, mx3))
+    let min_val = std.simd.f32x8.reduce_min(mn_v)
+    let max_val = std.simd.f32x8.reduce_max(mx_v)
+    while i < n {
+        let v = vals[i]
+        if !v.is_finite() { return .None }
+        if v < min_val { min_val = v }
+        if v > max_val { max_val = v }
+        i += 1
+    }
+    .Some((min_val, max_val))
+}
+
+// Single-pass AVX2 finite-check + (min, max) for `vals[i] * mul[i]`.
+@inline(never)
+@overflow(wrap)
+priv fn q_minmax_mul_finite(vals: [f32], mul: [f32]) -> Option<(f32, f32)> {
+    let n = vals.len()
+    if n == 0 { return .Some((0.0, 0.0)) }
+    assert n <= MAX_SIMD_LEN && mul.len() >= n
+    let first = vals[0] * mul[0]
+    if !first.is_finite() { return .None }
+    let z = std.simd.f32x8.splat(0.0)
+    let mn0 = std.simd.f32x8.splat(first)
+    let mx0 = mn0
+    let nan0 = z
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x = std.simd.f32x8.load_slice(vals, i) * std.simd.f32x8.load_slice(mul, i)
+        nan0 = nan0 + (x - x)
+        mn0 = std.simd.f32x8.min(mn0, x)
+        mx0 = std.simd.f32x8.max(mx0, x)
+        i += 8
+    }
+    if !std.simd.boolx8.all(nan0 == z) { return .None }
+    let min_val = std.simd.f32x8.reduce_min(mn0)
+    let max_val = std.simd.f32x8.reduce_max(mx0)
+    while i < n {
+        let v = vals[i] * mul[i]
+        if !v.is_finite() { return .None }
+        if v < min_val { min_val = v }
+        if v > max_val { max_val = v }
+        i += 1
+    }
+    .Some((min_val, max_val))
+}
+
+// Exact branchless round-half-away-from-zero for `f32x8` lanes already clamped to `[-256, 256]`.
+@inline(always)
+@overflow(wrap)
+priv fn q_round_clamped_f32x8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let half = std.simd.f32x8.splat(Q_HALF_M1)
+    let neg_half = std.simd.f32x8.splat(-Q_HALF_M1)
+    let z = std.simd.f32x8.splat(0.0)
+    let adj = std.simd.f32x8.select(v < z, neg_half, half)
+    std.simd.f32x8.to_i32(v + adj)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_store_i32x8_as_u8(q: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let a = std.simd.i32x8.to_array(q)
+    dst[at] = a[0].to_u8()
+    dst[at + 1] = a[1].to_u8()
+    dst[at + 2] = a[2].to_u8()
+    dst[at + 3] = a[3].to_u8()
+    dst[at + 4] = a[4].to_u8()
+    dst[at + 5] = a[5].to_u8()
+    dst[at + 6] = a[6].to_u8()
+    dst[at + 7] = a[7].to_u8()
+}
+
+priv const Q_NIB_PACK_W16: [i16; 16] = [
+    1i16, 16i16, 1i16, 16i16, 1i16, 16i16, 1i16, 16i16,
+    1i16, 16i16, 1i16, 16i16, 1i16, 16i16, 1i16, 16i16,
+]
+
+// Packs 16 nibbles (two `i32x8` vectors) into 8 bytes in pure AVX2 (`vpmaddwd` by `[1, 16, ...]`).
+@inline(always)
+@overflow(wrap)
+priv fn q_store_16_nibbles_simd(q0: simd<i32, 8>, q1: simd<i32, 8>, mut dst: [u8], byte_at: u64) {
+    let m = std.simd.i32x8.splat(0x0Fi32)
+    let a = std.simd.i32x8.to_array(q0 & m)
+    let b = std.simd.i32x8.to_array(q1 & m)
+    let p16 = std.simd.i16x16.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+        b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(),
+        b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16(),
+    ])
+    let packed8 = p16.madd(std.simd.i16x16.from_array(Q_NIB_PACK_W16))
+    q_store_i32x8_as_u8(packed8, mut dst, byte_at)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_store_i32x8_as_nibbles(q: simd<i32, 8>, mut dst: [u8], byte_at: u64) {
+    let a = std.simd.i32x8.to_array(q & std.simd.i32x8.splat(0x0Fi32))
+    let b0 = a[0].to_u32() | (a[1].to_u32() << 4)
+    let b1 = a[2].to_u32() | (a[3].to_u32() << 4)
+    let b2 = a[4].to_u32() | (a[5].to_u32() << 4)
+    let b3 = a[6].to_u32() | (a[7].to_u32() << 4)
+    let word = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    std.bytes.store_u32_le_slice(mut dst, byte_at, word)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_i16x16_to_f32x8_pair(w: simd<i16, 16>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.i16x16.to_array(w)
+    let lo = std.simd.i32x8.from_array([
+        a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(),
+        a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(),
+    ])
+    let hi = std.simd.i32x8.from_array([
+        a[8].to_i32(), a[9].to_i32(), a[10].to_i32(), a[11].to_i32(),
+        a[12].to_i32(), a[13].to_i32(), a[14].to_i32(), a[15].to_i32(),
+    ])
+    (std.simd.i32x8.to_f32(lo), std.simd.i32x8.to_f32(hi))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_i8x16_to_f32x8_pair(v: simd<i8, 16>) -> (simd<f32, 8>, simd<f32, 8>) {
+    q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_i8(v))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_u8x16_to_f32x8_pair(v: simd<u8, 16>) -> (simd<f32, 8>, simd<f32, 8>) {
+    q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_u8(v))
+}
+
+// Unpacks 16 packed bytes into two 16-lane `u8` vectors of sequential nibbles (elements 0..16, 16..32).
+@inline(always)
+@overflow(wrap)
+priv fn q_unpack_32_nibbles(raw16: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let dup_lo = std.simd.u8x16.swizzle(raw16, std.simd.u8x16.from_array(Q_NIB_DUP_LO))
+    let dup_hi = std.simd.u8x16.swizzle(raw16, std.simd.u8x16.from_array(Q_NIB_DUP_HI))
+    let mask_lo = std.simd.u8x16.splat(0x0Fu8)
+    let sh4 = std.simd.u8x16.splat(4u8)
+    let even = std.simd.boolx16.from_array(Q_EVEN_MASK16)
+    let n0 = std.simd.u8x16.select(even, dup_lo & mask_lo, dup_lo >> sh4)
+    let n1 = std.simd.u8x16.select(even, dup_hi & mask_lo, dup_hi >> sh4)
+    (n0, n1)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_nibs16_signed_to_f32x8_pair(nibs: simd<u8, 16>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let biased = nibs ^ std.simd.u8x16.splat(8u8)
+    let w = std.simd.i16x16.widen_u8(biased) - std.simd.i16x16.splat(8i16)
+    q_i16x16_to_f32x8_pair(w)
+}
+
+// Bulk hardware-F16C conversion: `F16` bytes -> `f32` slice.
+@inline(never)
+@overflow(wrap)
+priv fn q_f16_to_f32_row(src: [u8], src_elem_off: u64, mut dst: [f32], n: u64) {
+    assert n <= MAX_SIMD_LEN && (src_elem_off + n) * 2 <= src.len() && dst.len() >= n
+    let i: u64 = 0
+    while i + 8 <= n {
+        let h = std.simd.f16x8.load(src, (src_elem_off + i) * 2)
+        std.simd.f32x8.store_slice(h.to_f32(), mut dst, i)
+        i += 8
+    }
+    while i < n {
+        dst[i] = std.f16.from_bits(std.bytes.load_u16_le(src, (src_elem_off + i) * 2)).to_f32()
+        i += 1
+    }
+}
+
+// Bulk hardware-F16C conversion: `F16` bytes -> `f32` slice multiplied by `mul`.
+@inline(never)
+@overflow(wrap)
+priv fn q_f16_mul_to_f32_row(src: [u8], src_elem_off: u64, mul: [f32], mut dst: [f32], n: u64) {
+    assert n <= MAX_SIMD_LEN && (src_elem_off + n) * 2 <= src.len() && mul.len() >= n && dst.len() >= n
+    let i: u64 = 0
+    while i + 8 <= n {
+        let h = std.simd.f16x8.load(src, (src_elem_off + i) * 2).to_f32()
+        let m = std.simd.f32x8.load_slice(mul, i)
+        std.simd.f32x8.store_slice(h * m, mut dst, i)
+        i += 8
+    }
+    while i < n {
+        let xv = std.f16.from_bits(std.bytes.load_u16_le(src, (src_elem_off + i) * 2)).to_f32()
+        dst[i] = xv * mul[i]
+        i += 1
+    }
+}
+
+// Bulk hardware-F16C conversion: `f32` slice -> `F16` bytes.
+@inline(never)
+@overflow(wrap)
+priv fn q_f32_to_f16_row(src: [f32], mut dst: [u8], dst_elem_off: u64, n: u64) {
+    assert n <= MAX_SIMD_LEN && src.len() >= n && (dst_elem_off + n) * 2 <= dst.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        std.simd.f16x8.store(v.to_f16(), mut dst, (dst_elem_off + i) * 2)
+        i += 8
+    }
+    while i < n {
+        std.bytes.store_u16_le_slice(mut dst, (dst_elem_off + i) * 2, src[i].to_f16().to_bits())
+        i += 1
+    }
+}
+
+// --- Shared AVX2 6x16 FMA GEMM microkernel (used by W8/W4/NF4/GPTQ/AWQ/GGUF) ---
+
+priv struct QTile6x16 {
+    priv r0l: simd<f32, 8>
+    priv r0h: simd<f32, 8>
+    priv r1l: simd<f32, 8>
+    priv r1h: simd<f32, 8>
+    priv r2l: simd<f32, 8>
+    priv r2h: simd<f32, 8>
+    priv r3l: simd<f32, 8>
+    priv r3h: simd<f32, 8>
+    priv r4l: simd<f32, 8>
+    priv r4h: simd<f32, 8>
+    priv r5l: simd<f32, 8>
+    priv r5h: simd<f32, 8>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn QTile6x16.init(c: [f32], c0: u64, stride: u64, accumulate: bool) -> QTile6x16 {
+    let z = std.simd.f32x8.splat(0.0)
+    if !accumulate {
+        return QTile6x16 {
+            r0l: z, r0h: z, r1l: z, r1h: z, r2l: z, r2h: z,
+            r3l: z, r3h: z, r4l: z, r4h: z, r5l: z, r5h: z,
+        }
+    }
+    let c1 = c0 + stride
+    let c2 = c1 + stride
+    let c3 = c2 + stride
+    let c4 = c3 + stride
+    let c5 = c4 + stride
+    QTile6x16 {
+        r0l: std.simd.f32x8.load_slice(c, c0),
+        r0h: std.simd.f32x8.load_slice(c, c0 + 8),
+        r1l: std.simd.f32x8.load_slice(c, c1),
+        r1h: std.simd.f32x8.load_slice(c, c1 + 8),
+        r2l: std.simd.f32x8.load_slice(c, c2),
+        r2h: std.simd.f32x8.load_slice(c, c2 + 8),
+        r3l: std.simd.f32x8.load_slice(c, c3),
+        r3h: std.simd.f32x8.load_slice(c, c3 + 8),
+        r4l: std.simd.f32x8.load_slice(c, c4),
+        r4h: std.simd.f32x8.load_slice(c, c4 + 8),
+        r5l: std.simd.f32x8.load_slice(c, c5),
+        r5h: std.simd.f32x8.load_slice(c, c5 + 8),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn QTile6x16.fma(
+    mut t: QTile6x16,
+    v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32,
+    bl: simd<f32, 8>,
+    bh: simd<f32, 8>,
+) {
+    let s = std.simd.f32x8.splat(v0)
+    t.r0l = std.simd.f32x8.fma(s, bl, t.r0l)
+    t.r0h = std.simd.f32x8.fma(s, bh, t.r0h)
+    s = std.simd.f32x8.splat(v1)
+    t.r1l = std.simd.f32x8.fma(s, bl, t.r1l)
+    t.r1h = std.simd.f32x8.fma(s, bh, t.r1h)
+    s = std.simd.f32x8.splat(v2)
+    t.r2l = std.simd.f32x8.fma(s, bl, t.r2l)
+    t.r2h = std.simd.f32x8.fma(s, bh, t.r2h)
+    s = std.simd.f32x8.splat(v3)
+    t.r3l = std.simd.f32x8.fma(s, bl, t.r3l)
+    t.r3h = std.simd.f32x8.fma(s, bh, t.r3h)
+    s = std.simd.f32x8.splat(v4)
+    t.r4l = std.simd.f32x8.fma(s, bl, t.r4l)
+    t.r4h = std.simd.f32x8.fma(s, bh, t.r4h)
+    s = std.simd.f32x8.splat(v5)
+    t.r5l = std.simd.f32x8.fma(s, bl, t.r5l)
+    t.r5h = std.simd.f32x8.fma(s, bh, t.r5h)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn QTile6x16.add_bias(mut t: QTile6x16, bsl: simd<f32, 8>, bsh: simd<f32, 8>) {
+    t.r0l = t.r0l + bsl
+    t.r0h = t.r0h + bsh
+    t.r1l = t.r1l + bsl
+    t.r1h = t.r1h + bsh
+    t.r2l = t.r2l + bsl
+    t.r2h = t.r2h + bsh
+    t.r3l = t.r3l + bsl
+    t.r3h = t.r3h + bsh
+    t.r4l = t.r4l + bsl
+    t.r4h = t.r4h + bsh
+    t.r5l = t.r5l + bsl
+    t.r5h = t.r5h + bsh
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn QTile6x16.store(t: QTile6x16, mut c: [f32], c0: u64, stride: u64) {
+    let c1 = c0 + stride
+    let c2 = c1 + stride
+    let c3 = c2 + stride
+    let c4 = c3 + stride
+    let c5 = c4 + stride
+    std.simd.f32x8.store_slice(t.r0l, mut c, c0)
+    std.simd.f32x8.store_slice(t.r0h, mut c, c0 + 8)
+    std.simd.f32x8.store_slice(t.r1l, mut c, c1)
+    std.simd.f32x8.store_slice(t.r1h, mut c, c1 + 8)
+    std.simd.f32x8.store_slice(t.r2l, mut c, c2)
+    std.simd.f32x8.store_slice(t.r2h, mut c, c2 + 8)
+    std.simd.f32x8.store_slice(t.r3l, mut c, c3)
+    std.simd.f32x8.store_slice(t.r3h, mut c, c3 + 8)
+    std.simd.f32x8.store_slice(t.r4l, mut c, c4)
+    std.simd.f32x8.store_slice(t.r4h, mut c, c4 + 8)
+    std.simd.f32x8.store_slice(t.r5l, mut c, c5)
+    std.simd.f32x8.store_slice(t.r5h, mut c, c5 + 8)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_micro_6x16_s16(
+    a: [f32], a_stride: u64, a_row0: u64, k0: u64, kc: u64,
+    bp: [f32], mut c: [f32], c_stride: u64, c_col: u64, accumulate: bool,
+    bias: Option<[f32]>,
+) {
+    assert kc <= Q_KC && kc * 16 <= bp.len()
+    assert a_stride <= MAX_SIMD_LEN && c_stride <= MAX_SIMD_LEN
+    assert (a_row0 + 5) * a_stride + k0 + kc <= a.len()
+    let c0 = a_row0 * c_stride + c_col
+    assert c0 + 5 * c_stride + 16 <= c.len()
+    let a0 = a[a_row0 * a_stride + k0..a_row0 * a_stride + k0 + kc]
+    let a1 = a[(a_row0 + 1) * a_stride + k0..(a_row0 + 1) * a_stride + k0 + kc]
+    let a2 = a[(a_row0 + 2) * a_stride + k0..(a_row0 + 2) * a_stride + k0 + kc]
+    let a3 = a[(a_row0 + 3) * a_stride + k0..(a_row0 + 3) * a_stride + k0 + kc]
+    let a4 = a[(a_row0 + 4) * a_stride + k0..(a_row0 + 4) * a_stride + k0 + kc]
+    let a5 = a[(a_row0 + 5) * a_stride + k0..(a_row0 + 5) * a_stride + k0 + kc]
+    let bs = bp[0..kc * 16]
+    let t = QTile6x16.init(c, c0, c_stride, accumulate)
+    for p in 0..kc {
+        let bo = p * 16
+        t.fma(
+            a0[p], a1[p], a2[p], a3[p], a4[p], a5[p],
+            std.simd.f32x8.load_slice(bs, bo),
+            std.simd.f32x8.load_slice(bs, bo + 8),
+        )
+    }
+    if bias is .Some(bv) {
+        assert c_col + 16 <= bv.len()
+        t.add_bias(std.simd.f32x8.load_slice(bv, c_col), std.simd.f32x8.load_slice(bv, c_col + 8))
+    }
+    t.store(mut c, c0, c_stride)
+}
+
+// Runs a packed `[kc, 16]` panel against all `rows` of `a` (`[rows, a_stride]`) writing into `c[r, c_col..c_col+16]`.
+@inline(never)
+@overflow(wrap)
+priv fn q_run_panel_16(
+    a: [f32], a_stride: u64, rows: u64, k0: u64, kc: u64,
+    bp: [f32], mut c: [f32], c_stride: u64, c_col: u64, accumulate: bool,
+    bias: Option<[f32]>,
+) {
+    assert kc <= Q_KC && kc * 16 <= bp.len() && rows * a_stride <= a.len() && rows * c_stride <= c.len()
+    let i: u64 = 0
+    while i + 6 <= rows {
+        q_micro_6x16_s16(a, a_stride, i, k0, kc, bp, mut c, c_stride, c_col, accumulate, bias)
+        i += 6
+    }
+    let z = std.simd.f32x8.splat(0.0)
+    for tail in i..rows {
+        let at = a[tail * a_stride + k0..tail * a_stride + k0 + kc]
+        let c0 = tail * c_stride + c_col
+        let rl = if accumulate { std.simd.f32x8.load_slice(c, c0) } else { z }
+        let rh = if accumulate { std.simd.f32x8.load_slice(c, c0 + 8) } else { z }
+        for p in 0..kc {
+            let s = std.simd.f32x8.splat(at[p])
+            let bo = p * 16
+            rl = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(bp, bo), rl)
+            rh = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(bp, bo + 8), rh)
+        }
+        if bias is .Some(bv) {
+            rl = rl + std.simd.f32x8.load_slice(bv, c_col)
+            rh = rh + std.simd.f32x8.load_slice(bv, c_col + 8)
+        }
+        std.simd.f32x8.store_slice(rl, mut c, c0)
+        std.simd.f32x8.store_slice(rh, mut c, c0 + 8)
+    }
+}
+
+// Transposes `16 x kc` row-major `wt` (`wt[lane * kc + p]`) into packed `[kc, 16]` `bp` (`bp[p * 16 + lane]`).
+@inline(never)
+@overflow(wrap)
+priv fn q_transpose_16xkc(wt: [f32], kc: u64, mut bp: [f32]) {
+    assert kc <= Q_KC && kc * 16 <= wt.len() && kc * 16 <= bp.len()
+    for p in 0..kc {
+        let dst = p * 16
+        bp[dst] = wt[p]
+        bp[dst + 1] = wt[kc + p]
+        bp[dst + 2] = wt[kc * 2 + p]
+        bp[dst + 3] = wt[kc * 3 + p]
+        bp[dst + 4] = wt[kc * 4 + p]
+        bp[dst + 5] = wt[kc * 5 + p]
+        bp[dst + 6] = wt[kc * 6 + p]
+        bp[dst + 7] = wt[kc * 7 + p]
+        bp[dst + 8] = wt[kc * 8 + p]
+        bp[dst + 9] = wt[kc * 9 + p]
+        bp[dst + 10] = wt[kc * 10 + p]
+        bp[dst + 11] = wt[kc * 11 + p]
+        bp[dst + 12] = wt[kc * 12 + p]
+        bp[dst + 13] = wt[kc * 13 + p]
+        bp[dst + 14] = wt[kc * 14 + p]
+        bp[dst + 15] = wt[kc * 15 + p]
+    }
+}
+
+// Packs a `[kc, 16]` panel from `F16` bytes `bb` (`[k, n]`) using hardware F16C.
+@inline(never)
+@overflow(wrap)
+priv fn q_pack_b_f16_panel_16(bb: [u8], n: u64, k0: u64, kc: u64, j: u64, mut bp: [f32]) {
+    assert kc <= Q_KC && kc * 16 <= bp.len() && ((k0 + kc - 1) * n + j + 16) * 2 <= bb.len()
+    for p in 0..kc {
+        let byte_off = ((k0 + p) * n + j) * 2
+        let lo = std.simd.f16x8.load(bb, byte_off).to_f32()
+        let hi = std.simd.f16x8.load(bb, byte_off + 16).to_f32()
+        let dst = p * 16
+        std.simd.f32x8.store_slice(lo, mut bp, dst)
+        std.simd.f32x8.store_slice(hi, mut bp, dst + 8)
+    }
+}
+
+// Packs a `[kc, 16]` panel from `f32` matrix `b` (`[k, n]`).
+@inline(never)
+@overflow(wrap)
+priv fn q_pack_b_f32_panel_16(b: [f32], n: u64, k0: u64, kc: u64, j: u64, mut bp: [f32]) {
+    assert kc <= Q_KC && kc * 16 <= bp.len() && (k0 + kc - 1) * n + j + 16 <= b.len()
+    for p in 0..kc {
+        let src = (k0 + p) * n + j
+        let dst = p * 16
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, src), mut bp, dst)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, src + 8), mut bp, dst + 8)
+    }
+}
+
+// Multi-row SIMD dot product accumulating `X[r, k0..k0+kc] . w[0..kc]` into `out[r * out_n + o]`
+// across all `rows` of `X` (4 rows at a time sharing `w` in L1 registers).
+@inline(never)
+@overflow(wrap)
+priv fn q_dot_rows_w_accum(
+    x: [f32], k: u64, rows: u64, k0: u64, kc: u64,
+    w: [f32], mut out: [f32], out_n: u64, o: u64, accumulate: bool,
+) {
+    assert kc <= MAX_SIMD_LEN && w.len() >= kc && rows * k <= x.len() && rows * out_n <= out.len()
+    let z = std.simd.f32x8.splat(0.0)
+    let r: u64 = 0
+    while r + 4 <= rows {
+        let x0 = x[r * k + k0..r * k + k0 + kc]
+        let x1 = x[(r + 1) * k + k0..(r + 1) * k + k0 + kc]
+        let x2 = x[(r + 2) * k + k0..(r + 2) * k + k0 + kc]
+        let x3 = x[(r + 3) * k + k0..(r + 3) * k + k0 + kc]
+        let v0 = z
+        let v1 = z
+        let v2 = z
+        let v3 = z
+        let p: u64 = 0
+        while p + 8 <= kc {
+            let wv = std.simd.f32x8.load_slice(w, p)
+            v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x0, p), wv, v0)
+            v1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x1, p), wv, v1)
+            v2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x2, p), wv, v2)
+            v3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x3, p), wv, v3)
+            p += 8
+        }
+        let s0 = std.simd.f32x8.reduce_add(v0)
+        let s1 = std.simd.f32x8.reduce_add(v1)
+        let s2 = std.simd.f32x8.reduce_add(v2)
+        let s3 = std.simd.f32x8.reduce_add(v3)
+        while p < kc {
+            let wv = w[p]
+            s0 = std.f32.fma(x0[p], wv, s0)
+            s1 = std.f32.fma(x1[p], wv, s1)
+            s2 = std.f32.fma(x2[p], wv, s2)
+            s3 = std.f32.fma(x3[p], wv, s3)
+            p += 1
+        }
+        if accumulate {
+            out[r * out_n + o] += s0
+            out[(r + 1) * out_n + o] += s1
+            out[(r + 2) * out_n + o] += s2
+            out[(r + 3) * out_n + o] += s3
+        } else {
+            out[r * out_n + o] = s0
+            out[(r + 1) * out_n + o] = s1
+            out[(r + 2) * out_n + o] = s2
+            out[(r + 3) * out_n + o] = s3
+        }
+        r += 4
+    }
+    while r < rows {
+        let xr = x[r * k + k0..r * k + k0 + kc]
+        let v0 = z
+        let v1 = z
+        let p: u64 = 0
+        while p + 16 <= kc {
+            v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xr, p), std.simd.f32x8.load_slice(w, p), v0)
+            v1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xr, p + 8), std.simd.f32x8.load_slice(w, p + 8), v1)
+            p += 16
+        }
+        while p + 8 <= kc {
+            v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xr, p), std.simd.f32x8.load_slice(w, p), v0)
+            p += 8
+        }
+        let s0 = std.simd.f32x8.reduce_add(v0 + v1)
+        while p < kc {
+            s0 = std.f32.fma(xr[p], w[p], s0)
+            p += 1
+        }
+        if accumulate {
+            out[r * out_n + o] += s0
+        } else {
+            out[r * out_n + o] = s0
+        }
+        r += 1
+    }
+}
+
+// Narrow `a[m, k] @ b[k, n]` for `1 <= n < 8` (1D GEMV & small-N RHS).
+@inline(never)
+@overflow(wrap)
+priv fn q_small_n_gemm(a: [f32], b: [f32], mut c: [f32], m: u64, n: u64, k: u64) {
+    assert m * k <= a.len() && k * n <= b.len() && m * n <= c.len()
+    if n == 1 {
+        let z = std.simd.f32x8.splat(0.0)
+        let r: u64 = 0
+        while r + 4 <= m {
+            let a0 = a[r * k..(r + 1) * k]
+            let a1 = a[(r + 1) * k..(r + 2) * k]
+            let a2 = a[(r + 2) * k..(r + 3) * k]
+            let a3 = a[(r + 3) * k..(r + 4) * k]
+            let v0 = z
+            let v1 = z
+            let v2 = z
+            let v3 = z
+            let p: u64 = 0
+            while p + 8 <= k {
+                let bv = std.simd.f32x8.load_slice(b, p)
+                v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a0, p), bv, v0)
+                v1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a1, p), bv, v1)
+                v2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a2, p), bv, v2)
+                v3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a3, p), bv, v3)
+                p += 8
+            }
+            let s0 = std.simd.f32x8.reduce_add(v0)
+            let s1 = std.simd.f32x8.reduce_add(v1)
+            let s2 = std.simd.f32x8.reduce_add(v2)
+            let s3 = std.simd.f32x8.reduce_add(v3)
+            while p < k {
+                let bv = b[p]
+                s0 = std.f32.fma(a0[p], bv, s0)
+                s1 = std.f32.fma(a1[p], bv, s1)
+                s2 = std.f32.fma(a2[p], bv, s2)
+                s3 = std.f32.fma(a3[p], bv, s3)
+                p += 1
+            }
+            c[r] = s0
+            c[r + 1] = s1
+            c[r + 2] = s2
+            c[r + 3] = s3
+            r += 4
+        }
+        while r < m {
+            let ar = a[r * k..(r + 1) * k]
+            let v0 = z
+            let p: u64 = 0
+            while p + 8 <= k {
+                v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(ar, p), std.simd.f32x8.load_slice(b, p), v0)
+                p += 8
+            }
+            let s0 = std.simd.f32x8.reduce_add(v0)
+            while p < k {
+                s0 = std.f32.fma(ar[p], b[p], s0)
+                p += 1
+            }
+            c[r] = s0
+            r += 1
+        }
+        return
+    }
+    if n >= 4 {
+        narrow_product(a, b, mut c, m, n, k)
+        return
+    }
+    // 2 <= n <= 3
+    for r in 0..m {
+        let ar = a[r * k..(r + 1) * k]
+        let o0 = r * n
+        let s0: f32 = 0.0
+        let s1: f32 = 0.0
+        let s2: f32 = 0.0
+        if n == 2 {
+            for p in 0..k {
+                let av = ar[p]
+                let bp = p * 2
+                s0 = std.f32.fma(av, b[bp], s0)
+                s1 = std.f32.fma(av, b[bp + 1], s1)
+            }
+            c[o0] = s0
+            c[o0 + 1] = s1
+        } else {
+            for p in 0..k {
+                let av = ar[p]
+                let bp = p * 3
+                s0 = std.f32.fma(av, b[bp], s0)
+                s1 = std.f32.fma(av, b[bp + 1], s1)
+                s2 = std.f32.fma(av, b[bp + 2], s2)
+            }
+            c[o0] = s0
+            c[o0 + 1] = s1
+            c[o0 + 2] = s2
+        }
+    }
+}
+
 // --- Affine and symmetric integer quantization ---
 
 /// Linear quantization parameters (`value ~= (q - zero_point) * scale`).
@@ -50,25 +783,56 @@ priv fn q_sign_extend_i4(nib: u8) -> i32 {
     if (nib & 0x08u8) != 0u8 { nib.to_i32() - 16 } else { nib.to_i32() }
 }
 
+// Fast AVX2 quantize of `vals` -> signed `i8` bytes with given `scale`.
+@inline(never)
+@overflow(wrap)
+priv fn q_quant_i8_slice(vals: [f32], scale: f32, mut dst: [u8]) {
+    let n = vals.len()
+    assert n <= MAX_SIMD_LEN && dst.len() >= n
+    let inv_scale = (1.0 / scale.to_f64()).to_f32()
+    if !inv_scale.is_finite() {
+        for i in 0..n {
+            dst[i] = (vals[i] / scale).round().clamp(-127.0, 127.0).to_i8().to_u8()
+        }
+        return
+    }
+    let inv_v = std.simd.f32x8.splat(inv_scale)
+    let lo_v = std.simd.f32x8.splat(-127.0)
+    let hi_v = std.simd.f32x8.splat(127.0)
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(vals, i) * inv_v, lo_v), hi_v)
+        let v1 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(vals, i + 8) * inv_v, lo_v), hi_v)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(v0), mut dst, i)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(v1), mut dst, i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v0 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(vals, i) * inv_v, lo_v), hi_v)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(v0), mut dst, i)
+        i += 8
+    }
+    while i < n {
+        dst[i] = (vals[i] * inv_scale).round().clamp(-127.0, 127.0).to_i8().to_u8()
+        i += 1
+    }
+}
+
 /// Per-tensor symmetric signed 8-bit quantization (`q in [-127, 127]`, `zero_point = 0`).
 pub fn QuantizedTensor.quantize_i8_symmetric(t: Tensor) -> QuantizedTensor fails { Error } {
-    validate_finite_tensor(t)?
     let vals = t.data()
-    let max_abs: f32 = 0.0
-    for v in vals {
-        let a = v.abs()
-        if a > max_abs { max_abs = a }
-    }
+    let .Some((mn, mx)) = q_minmax_finite(vals) else { fail .NonFinite }
+    let max_abs = std.f32.max(mx, -mn)
     let raw_scale = max_abs / 127.0
     let scale = if raw_scale == 0.0 { 1.0 } else { raw_scale }
-    let data: Vec<u8> = Vec.with_capacity(vals.len())
-    for v in vals {
-        let q = (v / scale).round().clamp(-127.0, 127.0).to_i8()
-        data.push_byte(q.to_u8())
+    let n = vals.len()
+    let data = Vec.filled(n, 0u8)
+    if max_abs > 0.0 {
+        q_quant_i8_slice(vals, scale, mut data.view_of_mut())
     }
     QuantizedTensor {
         dims: t.shape().to_vec(),
-        count: vals.len(),
+        count: n,
         data,
         params: [QuantParams { scale, zero_point: 0, bits: 8 }],
         signed: true,
@@ -76,38 +840,68 @@ pub fn QuantizedTensor.quantize_i8_symmetric(t: Tensor) -> QuantizedTensor fails
     }
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn q_quant_u8_slice(vals: [f32], scale: f32, zp: i32, mut dst: [u8]) {
+    let n = vals.len()
+    assert n <= MAX_SIMD_LEN && dst.len() >= n
+    let inv_f64 = 1.0 / scale.to_f64()
+    let inv_f32 = inv_f64.to_f32()
+    if !inv_f32.is_finite() {
+        let zp_f = zp.to_f64()
+        for i in 0..n {
+            dst[i] = ((vals[i].to_f64() * inv_f64).round() + zp_f).clamp(0.0, 255.0).to_u8()
+        }
+        return
+    }
+    let inv_v = std.simd.f32x8.splat(inv_f32)
+    let lo_v = std.simd.f32x8.splat((-zp).to_f32())
+    let hi_v = std.simd.f32x8.splat((255 - zp).to_f32())
+    let zp_v = std.simd.i32x8.splat(zp)
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(vals, i) * inv_v, lo_v), hi_v)
+        let v1 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(vals, i + 8) * inv_v, lo_v), hi_v)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(v0) + zp_v, mut dst, i)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(v1) + zp_v, mut dst, i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v0 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(vals, i) * inv_v, lo_v), hi_v)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(v0) + zp_v, mut dst, i)
+        i += 8
+    }
+    let zp_f = zp.to_f64()
+    while i < n {
+        dst[i] = ((vals[i].to_f64() * inv_f64).round() + zp_f).clamp(0.0, 255.0).to_u8()
+        i += 1
+    }
+}
+
 /// Per-tensor asymmetric unsigned 8-bit quantization (`q in [0, 255]`, `0.0` preserved exactly).
 pub fn QuantizedTensor.quantize_u8_asymmetric(t: Tensor) -> QuantizedTensor fails { Error } {
-    validate_finite_tensor(t)?
     let vals = t.data()
-    let min_val = vals[0]
-    let max_val = vals[0]
-    for i in 1..vals.len() {
-        let v = vals[i]
-        if v < min_val { min_val = v }
-        if v > max_val { max_val = v }
-    }
+    let .Some((min_val, max_val)) = q_minmax_finite(vals) else { fail .NonFinite }
     let rmin = std.f32.min(min_val, 0.0).to_f64()
     let rmax = std.f32.max(max_val, 0.0).to_f64()
     let span = rmax - rmin
     let scale_f64 = span / 255.0
     let scale_f32 = scale_f64.to_f32()
-    let scale: f32 = if span == 0.0 || scale_f32 == 0.0 { 1.0 } else { scale_f32 }
-    let zero_point: i32 = if span == 0.0 || scale_f32 == 0.0 {
+    let degenerate = span == 0.0 || scale_f32 == 0.0
+    let scale: f32 = if degenerate { 1.0 } else { scale_f32 }
+    let zero_point: i32 = if degenerate {
         0
     } else {
         (-rmin / scale.to_f64()).round().clamp(0.0, 255.0).to_i32()
     }
-    let data: Vec<u8> = Vec.with_capacity(vals.len())
-    let inv_scale = 1.0 / scale.to_f64()
-    let zp = zero_point.to_f64()
-    for v in vals {
-        let q = ((v.to_f64() * inv_scale).round() + zp).clamp(0.0, 255.0).to_u8()
-        data.push_byte(q)
+    let n = vals.len()
+    let data = Vec.filled(n, 0u8)
+    if !degenerate {
+        q_quant_u8_slice(vals, scale, zero_point, mut data.view_of_mut())
     }
     QuantizedTensor {
         dims: t.shape().to_vec(),
-        count: vals.len(),
+        count: n,
         data,
         params: [QuantParams { scale, zero_point, bits: 8 }],
         signed: false,
@@ -115,30 +909,71 @@ pub fn QuantizedTensor.quantize_u8_asymmetric(t: Tensor) -> QuantizedTensor fail
     }
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn q_quant_i4_slice(vals: [f32], scale: f32, mut dst: [u8]) {
+    let n = vals.len()
+    assert n <= MAX_SIMD_LEN && dst.len() >= (n + 1) / 2
+    let inv_scale = (1.0 / scale.to_f64()).to_f32()
+    if !inv_scale.is_finite() {
+        let i: u64 = 0
+        while i < n {
+            let q0 = (vals[i] / scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+            let q1: u8 = if i + 1 < n {
+                (vals[i + 1] / scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+            } else {
+                0u8
+            }
+            dst[i / 2] = q0 | (q1 << 4)
+            i += 2
+        }
+        return
+    }
+    let inv_v = std.simd.f32x8.splat(inv_scale)
+    let lo_v = std.simd.f32x8.splat(-7.0)
+    let hi_v = std.simd.f32x8.splat(7.0)
+    let n16 = (n / 16) * 16
+    let src16 = vals[0..n16]
+    let i: u64 = 0
+    let bi: u64 = 0
+    while i < n16 {
+        let v0 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(src16, i) * inv_v, lo_v), hi_v)
+        let v1 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(src16, i + 8) * inv_v, lo_v), hi_v)
+        q_store_16_nibbles_simd(q_round_clamped_f32x8(v0), q_round_clamped_f32x8(v1), mut dst, bi)
+        i += 16
+        bi += 8
+    }
+    while i + 8 <= n {
+        let v0 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.load_slice(vals, i) * inv_v, lo_v), hi_v)
+        q_store_i32x8_as_nibbles(q_round_clamped_f32x8(v0), mut dst, bi)
+        i += 8
+        bi += 4
+    }
+    while i < n {
+        let q0 = (vals[i] * inv_scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+        let q1: u8 = if i + 1 < n {
+            (vals[i + 1] * inv_scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+        } else {
+            0u8
+        }
+        dst[bi] = q0 | (q1 << 4)
+        i += 2
+        bi += 1
+    }
+}
+
 /// Per-tensor symmetric signed 4-bit quantization (`q in [-7, 7]`, packed 2 values per byte).
 pub fn QuantizedTensor.quantize_i4_symmetric(t: Tensor) -> QuantizedTensor fails { Error } {
-    validate_finite_tensor(t)?
     let vals = t.data()
-    let max_abs: f32 = 0.0
-    for v in vals {
-        let a = v.abs()
-        if a > max_abs { max_abs = a }
-    }
+    let .Some((mn, mx)) = q_minmax_finite(vals) else { fail .NonFinite }
+    let max_abs = std.f32.max(mx, -mn)
     let raw_scale = max_abs / 7.0
     let scale = if raw_scale == 0.0 { 1.0 } else { raw_scale }
     let n = vals.len()
     let packed_len = (n + 1) / 2
-    let data: Vec<u8> = Vec.with_capacity(packed_len)
-    let i: u64 = 0
-    while i < n {
-        let q0 = (vals[i] / scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
-        let q1: u8 = if i + 1 < n {
-            (vals[i + 1] / scale).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
-        } else {
-            0u8
-        }
-        data.push_byte(q0 | (q1 << 4))
-        i += 2
+    let data = Vec.filled(packed_len, 0u8)
+    if max_abs > 0.0 {
+        q_quant_i4_slice(vals, scale, mut data.view_of_mut())
     }
     QuantizedTensor {
         dims: t.shape().to_vec(),
@@ -150,6 +985,98 @@ pub fn QuantizedTensor.quantize_i4_symmetric(t: Tensor) -> QuantizedTensor fails
     }
 }
 
+// Fast SIMD per-channel quantization when `inner == 1` (e.g. axis 1 on 2D `[outer, channels]`).
+@inline(never)
+@overflow(wrap)
+priv fn q_quant_pc_inner1(
+    vals: [f32],
+    outer: u64,
+    channels: u64,
+    mut max_abs: [f32],
+) -> bool {
+    assert outer * channels <= MAX_SIMD_LEN && vals.len() >= outer * channels && max_abs.len() >= channels
+    let z = std.simd.f32x8.splat(0.0)
+    let nan0 = z
+    let nan1 = z
+    let c16 = (channels / 16) * 16
+    for o in 0..outer {
+        let row = vals[o * channels..(o + 1) * channels]
+        let c: u64 = 0
+        while c < c16 {
+            let v0 = std.simd.f32x8.load_slice(row, c)
+            let v1 = std.simd.f32x8.load_slice(row, c + 8)
+            nan0 = nan0 + (v0 - v0)
+            nan1 = nan1 + (v1 - v1)
+            let a0 = std.simd.f32x8.max(v0, -v0)
+            let a1 = std.simd.f32x8.max(v1, -v1)
+            std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(max_abs, c), a0), mut max_abs, c)
+            std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(max_abs, c + 8), a1), mut max_abs, c + 8)
+            c += 16
+        }
+        while c + 8 <= channels {
+            let v = std.simd.f32x8.load_slice(row, c)
+            nan0 = nan0 + (v - v)
+            let a = std.simd.f32x8.max(v, -v)
+            std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(max_abs, c), a), mut max_abs, c)
+            c += 8
+        }
+        while c < channels {
+            let v = row[c]
+            if !v.is_finite() { return false }
+            let a = v.abs()
+            if a > max_abs[c] { max_abs[c] = a }
+            c += 1
+        }
+    }
+    std.simd.boolx8.all((nan0 + nan1) == z)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_quant_pc_row_encode(row: [f32], inv_scales: [f32], channels: u64, mut dst: [u8]) {
+    assert channels <= MAX_SIMD_LEN && row.len() >= channels && inv_scales.len() >= channels && dst.len() >= channels
+    let lo_v = std.simd.f32x8.splat(-127.0)
+    let hi_v = std.simd.f32x8.splat(127.0)
+    let c16 = (channels / 16) * 16
+    let c: u64 = 0
+    while c < c16 {
+        let v0 = std.simd.f32x8.load_slice(row, c) * std.simd.f32x8.load_slice(inv_scales, c)
+        let v1 = std.simd.f32x8.load_slice(row, c + 8) * std.simd.f32x8.load_slice(inv_scales, c + 8)
+        let cl0 = std.simd.f32x8.min(std.simd.f32x8.max(v0, lo_v), hi_v)
+        let cl1 = std.simd.f32x8.min(std.simd.f32x8.max(v1, lo_v), hi_v)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(cl0), mut dst, c)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(cl1), mut dst, c + 8)
+        c += 16
+    }
+    while c + 8 <= channels {
+        let v = std.simd.f32x8.load_slice(row, c) * std.simd.f32x8.load_slice(inv_scales, c)
+        let clamped = std.simd.f32x8.min(std.simd.f32x8.max(v, lo_v), hi_v)
+        q_store_i32x8_as_u8(q_round_clamped_f32x8(clamped), mut dst, c)
+        c += 8
+    }
+    while c < channels {
+        dst[c] = (row[c] * inv_scales[c]).round().clamp(-127.0, 127.0).to_i8().to_u8()
+        c += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_quant_pc_inner1_encode(
+    vals: [f32],
+    inv_scales: [f32],
+    outer: u64,
+    channels: u64,
+    mut data: [u8],
+) {
+    assert outer * channels <= MAX_SIMD_LEN && vals.len() >= outer * channels
+    assert inv_scales.len() >= channels && data.len() >= outer * channels
+    for o in 0..outer {
+        let base = o * channels
+        q_quant_pc_row_encode(vals[base..base + channels], inv_scales, channels, mut data[base..base + channels])
+    }
+}
+
 /// Per-channel symmetric signed 8-bit quantization along `axis`.
 pub fn QuantizedTensor.quantize_per_channel_i8(
     t: Tensor,
@@ -157,7 +1084,6 @@ pub fn QuantizedTensor.quantize_per_channel_i8(
 ) -> QuantizedTensor fails { Error } {
     let shape = t.shape()
     if axis >= shape.len() { fail .InvalidAxis { axis, rank: shape.len() } }
-    validate_finite_tensor(t)?
 
     let channels = shape[axis]
     let outer: u64 = 1
@@ -167,31 +1093,78 @@ pub fn QuantizedTensor.quantize_per_channel_i8(
 
     let vals = t.data()
     let max_abs = Vec.filled(channels, 0.0f32)
-    for o in 0..outer {
-        for c in 0..channels {
-            let base = (o * channels + c) * inner
-            for k in 0..inner {
-                let a = vals[base + k].abs()
+    if inner == 1 {
+        if !q_quant_pc_inner1(vals, outer, channels, mut max_abs.view_of_mut()) {
+            fail .NonFinite
+        }
+    } else if inner >= 8 {
+        for o in 0..outer {
+            for c in 0..channels {
+                let base = (o * channels + c) * inner
+                let .Some((mn, mx)) = q_minmax_finite(vals[base..base + inner]) else {
+                    fail .NonFinite
+                }
+                let a = std.f32.max(mx, -mn)
                 if a > max_abs[c] { max_abs[c] = a }
+            }
+        }
+    } else {
+        validate_finite_tensor(t)?
+        for o in 0..outer {
+            for c in 0..channels {
+                let base = (o * channels + c) * inner
+                let cur = max_abs[c]
+                for k in 0..inner {
+                    let a = vals[base + k].abs()
+                    if a > cur { cur = a }
+                }
+                max_abs[c] = cur
             }
         }
     }
 
     let params: Vec<QuantParams> = Vec.with_capacity(channels)
+    let inv_scales = Vec.filled(channels, 1.0f32)
+    let all_inv_finite = true
     for c in 0..channels {
         let raw = max_abs[c] / 127.0
         let scale = if raw == 0.0 { 1.0 } else { raw }
         params.push(QuantParams { scale, zero_point: 0, bits: 8 })
+        let inv = (1.0 / scale.to_f64()).to_f32()
+        inv_scales[c] = inv
+        if !inv.is_finite() { all_inv_finite = false }
     }
 
     let data = Vec.filled(vals.len(), 0u8)
-    for o in 0..outer {
-        for c in 0..channels {
-            let scale = params[c].scale
-            let base = (o * channels + c) * inner
-            for k in 0..inner {
-                let idx = base + k
-                data[idx] = (vals[idx] / scale).round().clamp(-127.0, 127.0).to_i8().to_u8()
+    let dst = data.view_of_mut()
+    if inner == 1 && all_inv_finite {
+        q_quant_pc_inner1_encode(vals, inv_scales.view_of(), outer, channels, mut dst)
+    } else if inner >= 8 {
+        for o in 0..outer {
+            for c in 0..channels {
+                if max_abs[c] > 0.0 {
+                    let base = (o * channels + c) * inner
+                    q_quant_i8_slice(vals[base..base + inner], params[c].scale, mut dst[base..base + inner])
+                }
+            }
+        }
+    } else {
+        for o in 0..outer {
+            for c in 0..channels {
+                let scale = params[c].scale
+                let inv = inv_scales[c]
+                let base = (o * channels + c) * inner
+                if inv.is_finite() {
+                    for k in 0..inner {
+                        let idx = base + k
+                        dst[idx] = (vals[idx] * inv).round().clamp(-127.0, 127.0).to_i8().to_u8()
+                    }
+                } else {
+                    for k in 0..inner {
+                        let idx = base + k
+                        dst[idx] = (vals[idx] / scale).round().clamp(-127.0, 127.0).to_i8().to_u8()
+                    }
+                }
             }
         }
     }
@@ -224,35 +1197,364 @@ pub fn QuantizedTensor.from_qlora_storage(move storage: QloraStorage) -> Quantiz
     }
 }
 
+// --- SIMD Dequantization decoders ---
+
+@inline(never)
+@overflow(wrap)
+priv fn q_dequant_i8_slice(raw: [u8], off: u64, len: u64, scale: f32, zp: i32, mut dst: [f32]) {
+    assert len <= MAX_SIMD_LEN && off + len <= raw.len() && dst.len() >= len
+    let src = raw[off..off + len]
+    let sv = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    if zp == 0 {
+        while i + 32 <= len {
+            let (f0, f1) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(src, i))
+            let (f2, f3) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(src, i + 16))
+            std.simd.f32x8.store_slice(f0 * sv, mut dst, i)
+            std.simd.f32x8.store_slice(f1 * sv, mut dst, i + 8)
+            std.simd.f32x8.store_slice(f2 * sv, mut dst, i + 16)
+            std.simd.f32x8.store_slice(f3 * sv, mut dst, i + 24)
+            i += 32
+        }
+        while i + 16 <= len {
+            let (f0, f1) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(src, i))
+            std.simd.f32x8.store_slice(f0 * sv, mut dst, i)
+            std.simd.f32x8.store_slice(f1 * sv, mut dst, i + 8)
+            i += 16
+        }
+    } else {
+        let zpv = std.simd.f32x8.splat(zp.to_f32())
+        while i + 16 <= len {
+            let (f0, f1) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(src, i))
+            std.simd.f32x8.store_slice((f0 - zpv) * sv, mut dst, i)
+            std.simd.f32x8.store_slice((f1 - zpv) * sv, mut dst, i + 8)
+            i += 16
+        }
+    }
+    while i < len {
+        dst[i] = (src[i].to_i8().to_i32() - zp).to_f32() * scale
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_dequant_u8_slice(raw: [u8], off: u64, len: u64, scale: f32, zp: i32, mut dst: [f32]) {
+    assert len <= MAX_SIMD_LEN && off + len <= raw.len() && dst.len() >= len
+    let src = raw[off..off + len]
+    let sv = std.simd.f32x8.splat(scale)
+    let zpv = std.simd.f32x8.splat(zp.to_f32())
+    let i: u64 = 0
+    while i + 32 <= len {
+        let (f0, f1) = q_u8x16_to_f32x8_pair(std.simd.u8x16.load(src, i))
+        let (f2, f3) = q_u8x16_to_f32x8_pair(std.simd.u8x16.load(src, i + 16))
+        std.simd.f32x8.store_slice((f0 - zpv) * sv, mut dst, i)
+        std.simd.f32x8.store_slice((f1 - zpv) * sv, mut dst, i + 8)
+        std.simd.f32x8.store_slice((f2 - zpv) * sv, mut dst, i + 16)
+        std.simd.f32x8.store_slice((f3 - zpv) * sv, mut dst, i + 24)
+        i += 32
+    }
+    while i + 16 <= len {
+        let (f0, f1) = q_u8x16_to_f32x8_pair(std.simd.u8x16.load(src, i))
+        std.simd.f32x8.store_slice((f0 - zpv) * sv, mut dst, i)
+        std.simd.f32x8.store_slice((f1 - zpv) * sv, mut dst, i + 8)
+        i += 16
+    }
+    while i < len {
+        dst[i] = (src[i].to_i32() - zp).to_f32() * scale
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_dequant_i4_aligned32(src: [u8], n32: u64, scale: f32, zp: i32, mut out: [f32]) {
+    assert n32 <= MAX_SIMD_LEN && src.len() >= n32 / 2 && out.len() >= n32
+    let sv = std.simd.f32x8.splat(scale)
+    let k: u64 = 0
+    let b: u64 = 0
+    if zp == 0 {
+        while k < n32 {
+            let (n0, n1) = q_unpack_32_nibbles(std.simd.u8x16.load(src, b))
+            let (f0, f1) = q_nibs16_signed_to_f32x8_pair(n0)
+            let (f2, f3) = q_nibs16_signed_to_f32x8_pair(n1)
+            std.simd.f32x8.store_slice(f0 * sv, mut out, k)
+            std.simd.f32x8.store_slice(f1 * sv, mut out, k + 8)
+            std.simd.f32x8.store_slice(f2 * sv, mut out, k + 16)
+            std.simd.f32x8.store_slice(f3 * sv, mut out, k + 24)
+            k += 32
+            b += 16
+        }
+    } else {
+        let zpv = std.simd.f32x8.splat(zp.to_f32())
+        while k < n32 {
+            let (n0, n1) = q_unpack_32_nibbles(std.simd.u8x16.load(src, b))
+            let (f0, f1) = q_nibs16_signed_to_f32x8_pair(n0)
+            let (f2, f3) = q_nibs16_signed_to_f32x8_pair(n1)
+            std.simd.f32x8.store_slice((f0 - zpv) * sv, mut out, k)
+            std.simd.f32x8.store_slice((f1 - zpv) * sv, mut out, k + 8)
+            std.simd.f32x8.store_slice((f2 - zpv) * sv, mut out, k + 16)
+            std.simd.f32x8.store_slice((f3 - zpv) * sv, mut out, k + 24)
+            k += 32
+            b += 16
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_dequant_i4_slice(raw: [u8], start_idx: u64, len: u64, scale: f32, zp: i32, mut dst: [f32]) {
+    assert len <= MAX_SIMD_LEN && dst.len() >= len
+    if len == 0 { return }
+    let pos: u64 = 0
+    let idx = start_idx
+    if (idx & 1) != 0 {
+        let nib = (raw[idx / 2] >> 4) & 0x0Fu8
+        dst[0] = (q_sign_extend_i4(nib) - zp).to_f32() * scale
+        pos = 1
+        idx += 1
+    }
+    let rem = len - pos
+    let n32 = (rem / 32) * 32
+    let bi0 = idx / 2
+    if n32 > 0 {
+        q_dequant_i4_aligned32(raw[bi0..bi0 + n32 / 2], n32, scale, zp, mut dst[pos..pos + n32])
+        pos += n32
+        idx += n32
+    }
+    let bi = idx / 2
+    while pos + 2 <= len {
+        let byte = raw[bi]
+        dst[pos] = (q_sign_extend_i4(byte & 0x0Fu8) - zp).to_f32() * scale
+        dst[pos + 1] = (q_sign_extend_i4((byte >> 4) & 0x0Fu8) - zp).to_f32() * scale
+        pos += 2
+        bi += 1
+    }
+    if pos < len {
+        let nib = raw[bi] & 0x0Fu8
+        dst[pos] = (q_sign_extend_i4(nib) - zp).to_f32() * scale
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_dequant_pc_row(src: [u8], scales: [f32], zps: [i32], has_zp: bool, channels: u64, mut out: [f32]) {
+    assert channels <= MAX_SIMD_LEN && src.len() >= channels && scales.len() >= channels && out.len() >= channels
+    let c16 = (channels / 16) * 16
+    let c: u64 = 0
+    if !has_zp {
+        while c < c16 {
+            let (f0, f1) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(src, c))
+            std.simd.f32x8.store_slice(f0 * std.simd.f32x8.load_slice(scales, c), mut out, c)
+            std.simd.f32x8.store_slice(f1 * std.simd.f32x8.load_slice(scales, c + 8), mut out, c + 8)
+            c += 16
+        }
+    }
+    while c < channels {
+        out[c] = (src[c].to_i8().to_i32() - zps[c]).to_f32() * scales[c]
+        c += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_dequant_pc_i8_inner1(
+    raw: [u8],
+    scales: [f32],
+    zps: [i32],
+    has_zp: bool,
+    outer: u64,
+    channels: u64,
+    mut values: [f32],
+) {
+    assert outer * channels <= MAX_SIMD_LEN && raw.len() >= outer * channels
+    assert scales.len() >= channels && values.len() >= outer * channels
+    for o in 0..outer {
+        let base = o * channels
+        q_dequant_pc_row(raw[base..base + channels], scales, zps, has_zp, channels, mut values[base..base + channels])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_dequant_nf4_aligned8(src: [u8], n8: u64, scale: f32, mut out: [f32]) {
+    assert n8 <= MAX_SIMD_LEN && src.len() >= n8 / 2 && out.len() >= n8
+    let sv = std.simd.f32x8.splat(scale)
+    let k: u64 = 0
+    let b: u64 = 0
+    while k < n8 {
+        let b0 = src[b]
+        let b1 = src[b + 1]
+        let b2 = src[b + 2]
+        let b3 = src[b + 3]
+        let v = std.simd.f32x8.from_array([
+            NF4_TABLE[(b0 & 0x0Fu8).to_u64()],
+            NF4_TABLE[(b0 >> 4).to_u64()],
+            NF4_TABLE[(b1 & 0x0Fu8).to_u64()],
+            NF4_TABLE[(b1 >> 4).to_u64()],
+            NF4_TABLE[(b2 & 0x0Fu8).to_u64()],
+            NF4_TABLE[(b2 >> 4).to_u64()],
+            NF4_TABLE[(b3 & 0x0Fu8).to_u64()],
+            NF4_TABLE[(b3 >> 4).to_u64()],
+        ]) * sv
+        std.simd.f32x8.store_slice(v, mut out, k)
+        k += 8
+        b += 4
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_dequant_nf4_seg(raw: [u8], start_idx: u64, len: u64, scale: f32, mut dst: [f32]) {
+    assert len <= MAX_SIMD_LEN && dst.len() >= len
+    if len == 0 { return }
+    let pos: u64 = 0
+    let idx = start_idx
+    if (idx & 1) != 0 {
+        dst[0] = NF4_TABLE[((raw[idx / 2] >> 4) & 0x0Fu8).to_u64()] * scale
+        pos = 1
+        idx += 1
+    }
+    let rem = len - pos
+    let n8 = (rem / 8) * 8
+    let bi0 = idx / 2
+    if n8 > 0 {
+        q_dequant_nf4_aligned8(raw[bi0..bi0 + n8 / 2], n8, scale, mut dst[pos..pos + n8])
+        pos += n8
+        idx += n8
+    }
+    let bi = idx / 2
+    while pos + 2 <= len {
+        let b0 = raw[bi]
+        dst[pos] = NF4_TABLE[(b0 & 0x0Fu8).to_u64()] * scale
+        dst[pos + 1] = NF4_TABLE[(b0 >> 4).to_u64()] * scale
+        pos += 2
+        bi += 1
+    }
+    if pos < len {
+        dst[pos] = NF4_TABLE[(raw[bi] & 0x0Fu8).to_u64()] * scale
+    }
+}
+
+// Decodes a contiguous slice of row `r` (`[k0..k0+kc]`) from `QloraStorage` without per-element division.
+@inline(never)
+@overflow(wrap)
+priv fn q_decode_qlora_row_slice(st: QloraStorage, r: u64, k0: u64, kc: u64, mut dst: [f32]) {
+    let cols = st.out_features
+    let raw = st.packed_data.view_of()
+    let start_idx = r * cols + k0
+    if st.mode is .Int8PerChannel {
+        let sc = st.block_scales.view_of()
+        let i: u64 = 0
+        while i + 16 <= kc {
+            let (f0, f1) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(raw, start_idx + i))
+            std.simd.f32x8.store_slice(f0 * std.simd.f32x8.load_slice(sc, k0 + i), mut dst, i)
+            std.simd.f32x8.store_slice(f1 * std.simd.f32x8.load_slice(sc, k0 + i + 8), mut dst, i + 8)
+            i += 16
+        }
+        while i < kc {
+            dst[i] = raw[start_idx + i].to_i8().to_f32() * sc[k0 + i]
+            i += 1
+        }
+        return
+    }
+    let bsize = st.block_size
+    let blk = start_idx / bsize
+    let rem_blk = bsize - (start_idx % bsize)
+    let pos: u64 = 0
+    while pos < kc {
+        let seg = std.num.min(rem_blk, kc - pos)
+        let idx = start_idx + pos
+        let scale = qlr_block_scale(st, blk)
+        match st.mode {
+            .Nf4Blockwise | .Nf4DoubleQuant => q_dequant_nf4_seg(raw, idx, seg, scale, mut dst[pos..pos + seg])
+            .Int4Blockwise | .Int4Symmetric => q_dequant_i4_slice(raw, idx, seg, scale, 0, mut dst[pos..pos + seg])
+            .Int8Blockwise | .Int8Symmetric => q_dequant_i8_slice(raw, idx, seg, scale, 0, mut dst[pos..pos + seg])
+            .Int8PerChannel => {}
+        }
+        pos += seg
+        blk += 1
+        rem_blk = bsize
+    }
+}
+
+// Decodes a contiguous slice of row `r` (`[k0..k0+kc]`) from a 2D `QuantizedTensor` (`[rows, cols]`).
+@inline(never)
+@overflow(wrap)
+priv fn q_decode_qt_row_slice(q: QuantizedTensor, r: u64, k0: u64, kc: u64, cols: u64, mut dst: [f32]) {
+    if q.block_storage is .Some(st) {
+        q_decode_qlora_row_slice(st, r, k0, kc, mut dst)
+        return
+    }
+    let raw = q.data.view_of()
+    let start_idx = r * cols + k0
+    if q.channel_axis is .Some(1) {
+        // Per-column (along K) quantization
+        let i: u64 = 0
+        if q.signed && q.params[0].bits == 8u8 {
+            while i < kc {
+                let p = q.params[k0 + i]
+                dst[i] = (raw[start_idx + i].to_i8().to_i32() - p.zero_point).to_f32() * p.scale
+                i += 1
+            }
+            return
+        }
+        while i < kc {
+            dst[i] = tc_q_elem_2d(q, r, k0 + i, cols)
+            i += 1
+        }
+        return
+    }
+    let p = match q.channel_axis {
+        .Some(0) => q.params[r]
+        _ => q.params[0]
+    }
+    if p.bits == 4u8 {
+        q_dequant_i4_slice(raw, start_idx, kc, p.scale, p.zero_point, mut dst)
+    } else if q.signed {
+        q_dequant_i8_slice(raw, start_idx, kc, p.scale, p.zero_point, mut dst)
+    } else {
+        q_dequant_u8_slice(raw, start_idx, kc, p.scale, p.zero_point, mut dst)
+    }
+}
+
 /// Reconstructs an approximate `f32` `Tensor` from a `QuantizedTensor`.
 pub fn QuantizedTensor.dequantize(q: QuantizedTensor) -> Tensor {
     if q.block_storage is .Some(st) {
         let values = Vec.filled(q.count, 0.0f32)
+        let dst = values.view_of_mut()
         for r in 0..st.in_features {
             let base = r * st.out_features
-            for c in 0..st.out_features {
-                values[base + c] = qlr_decode_elem(st, base + c, c)
-            }
+            q_decode_qlora_row_slice(st, r, 0, st.out_features, mut dst[base..base + st.out_features])
         }
         return Tensor { dims: q.dims.clone(), values }
     }
     let n = q.count
     let raw = q.data.view_of()
+    let values = Vec.filled(n, 0.0f32)
+    let dst = values.view_of_mut()
     if q.channel_axis is .Some(axis) {
         let channels = q.dims[axis]
         let outer: u64 = 1
         for i in 0..axis { outer *= q.dims[i] }
         let inner: u64 = 1
         for i in axis + 1..q.dims.len() { inner *= q.dims[i] }
-        let values = Vec.filled(n, 0.0f32)
-        for o in 0..outer {
+        if inner == 1 {
+            let scales = Vec.filled(channels, 0.0f32)
+            let zps = Vec.filled(channels, 0i32)
+            let has_zp = false
             for c in 0..channels {
-                let p = q.params[c]
-                let base = (o * channels + c) * inner
-                for k in 0..inner {
-                    let idx = base + k
-                    let qv = raw[idx].to_i8().to_i32()
-                    values[idx] = (qv - p.zero_point).to_f32() * p.scale
+                scales[c] = q.params[c].scale
+                zps[c] = q.params[c].zero_point
+                if zps[c] != 0 { has_zp = true }
+            }
+            q_dequant_pc_i8_inner1(raw, scales.view_of(), zps.view_of(), has_zp, outer, channels, mut dst)
+        } else {
+            for o in 0..outer {
+                for c in 0..channels {
+                    let p = q.params[c]
+                    let base = (o * channels + c) * inner
+                    q_dequant_i8_slice(raw, base, inner, p.scale, p.zero_point, mut dst[base..base + inner])
                 }
             }
         }
@@ -260,22 +1562,12 @@ pub fn QuantizedTensor.dequantize(q: QuantizedTensor) -> Tensor {
     }
 
     let p = q.params[0]
-    let values: Vec<f32> = Vec.with_capacity(n)
     if p.bits == 4u8 {
-        for i in 0..n {
-            let qv = q_sign_extend_i4(q_read_nibble(raw, i))
-            values.push((qv - p.zero_point).to_f32() * p.scale)
-        }
+        q_dequant_i4_slice(raw, 0, n, p.scale, p.zero_point, mut dst)
     } else if q.signed {
-        for i in 0..n {
-            let qv = raw[i].to_i8().to_i32()
-            values.push((qv - p.zero_point).to_f32() * p.scale)
-        }
+        q_dequant_i8_slice(raw, 0, n, p.scale, p.zero_point, mut dst)
     } else {
-        for i in 0..n {
-            let qv = raw[i].to_i32()
-            values.push((qv - p.zero_point).to_f32() * p.scale)
-        }
+        q_dequant_u8_slice(raw, 0, n, p.scale, p.zero_point, mut dst)
     }
     Tensor { dims: q.dims.clone(), values }
 }
@@ -338,62 +1630,226 @@ priv fn tc_q_matmul_layout(
     (m, k, n, move out_shape)
 }
 
-priv fn q_matmul_f32_with(
-    q_dims: [u64],
-    rhs: Tensor,
-    decode: (u64, u64, u64) -> f32,
-) -> Tensor fails { Error } {
-    let (m, k, n, out_shape) = tc_q_matmul_layout(q_dims, rhs.shape())?
-    let out_elems = elements(out_shape.view_of())?
-    let b = rhs.data()
-    let out = Vec.filled(out_elems, 0.0f32)
-    let row_acc = Vec.filled(n, 0.0f64)
-
-    for r in 0..m {
-        for c in 0..n { row_acc[c] = 0.0 }
-        for t in 0..k {
-            let wv = decode(r, t, k).to_f64()
-            let b_base = t * n
-            for c in 0..n { row_acc[c] += wv * b[b_base + c].to_f64() }
+// Generic tiled `Q[m, k] @ B[k, n]` for `f32` RHS using tile-level decode (zero full materialization).
+priv fn q_tiled_matmul_f32(
+    m: u64,
+    k: u64,
+    n: u64,
+    b: [f32],
+    mut out: [f32],
+    decode_row: (u64, u64, u64, mut [f32]) -> (),
+) {
+    if m == 0 || n == 0 || k == 0 { return }
+    if n < 8 || k <= 512 {
+        let mc = std.num.min(m, std.num.max(6, 16384 / std.num.max(k, 1)))
+        let a_buf = Vec.filled(mc * k, 0.0f32)
+        let r0: u64 = 0
+        while r0 < m {
+            let cur_m = std.num.min(mc, m - r0)
+            let a_mut = a_buf.view_of_mut()
+            for dr in 0..cur_m {
+                decode_row(r0 + dr, 0, k, mut a_mut[dr * k..(dr + 1) * k])
+            }
+            if n >= 8 {
+                dense_product(a_buf[0..cur_m * k], b, mut out[r0 * n..(r0 + cur_m) * n], cur_m, n, k)
+            } else {
+                q_small_n_gemm(a_buf[0..cur_m * k], b, mut out[r0 * n..(r0 + cur_m) * n], cur_m, n, k)
+            }
+            r0 += cur_m
         }
-        let o_base = r * n
-        for c in 0..n { out[o_base + c] = row_acc[c].to_f32() }
+        return
     }
-    Tensor.from_vec(out_shape.view_of(), move out)?
+    if n < 16 {
+        let mc = std.num.min(m, 24)
+        let a_buf = Vec.filled(mc * k, 0.0f32)
+        let r0: u64 = 0
+        while r0 < m {
+            let cur_m = std.num.min(mc, m - r0)
+            let a_mut = a_buf.view_of_mut()
+            for dr in 0..cur_m {
+                decode_row(r0 + dr, 0, k, mut a_mut[dr * k..(dr + 1) * k])
+            }
+            dense_product(a_buf[0..cur_m * k], b, mut out[r0 * n..(r0 + cur_m) * n], cur_m, n, k)
+            r0 += cur_m
+        }
+        return
+    }
+    // Large K > 512, N >= 16: stream KC=128 x MC=24 tiles with 6x16 FMA microkernel.
+    let bp: [f32; 2048] = [0.0; 2048]
+    let mc = std.num.min(m, 24)
+    let a_buf = Vec.filled(mc * Q_KC, 0.0f32)
+    let last = n - 16
+    let panels = (n + 15) / 16
+    for panel in 0..panels {
+        let j = std.num.min(panel * 16, last)
+        let k0: u64 = 0
+        while k0 < k {
+            let kc = std.num.min(Q_KC, k - k0)
+            q_pack_b_f32_panel_16(b, n, k0, kc, j, mut bp[0..kc * 16])
+            let r0: u64 = 0
+            while r0 < m {
+                let cur_m = std.num.min(mc, m - r0)
+                let a_mut = a_buf.view_of_mut()
+                for dr in 0..cur_m {
+                    decode_row(r0 + dr, k0, kc, mut a_mut[dr * kc..(dr + 1) * kc])
+                }
+                q_run_panel_16(
+                    a_buf[0..cur_m * kc], kc, cur_m, 0, kc,
+                    bp[0..kc * 16], mut out[r0 * n..(r0 + cur_m) * n], n, j, k0 > 0, .None,
+                )
+                r0 += cur_m
+            }
+            k0 += kc
+        }
+    }
 }
 
-priv fn q_matmul_f16_with(
-    q_dims: [u64],
-    rhs: TypedTensor,
-    decode: (u64, u64, u64) -> f32,
-) -> TypedTensor fails { Error } {
-    if rhs.dtype != .F16 { fail .UnsupportedDType }
-    let (m, k, n, out_shape) = tc_q_matmul_layout(q_dims, rhs.dims.view_of())?
-    let (_, out_bytes) = typed_layout(out_shape.view_of(), .F16)?
-    let bb = rhs.bytes.view_of()
-    let out: Vec<u8> = Vec.with_capacity(out_bytes)
-    let row_acc = Vec.filled(n, 0.0f32)
-
-    for r in 0..m {
-        for c in 0..n { row_acc[c] = 0.0 }
-        for t in 0..k {
-            let wv = decode(r, t, k)
-            let b_base = t * n
-            for c in 0..n {
-                let bv = f16_bits_to_f32(std.bytes.load_u16_le(bb, (b_base + c) * 2))
-                row_acc[c] += wv * bv
+// Generic tiled `Q[m, k] @ B_f16[k, n] -> F16` using hardware F16C panel conversion + AVX2 FMA.
+priv fn q_tiled_matmul_f16(
+    m: u64,
+    k: u64,
+    n: u64,
+    bb: [u8],
+    mut out_bytes: [u8],
+    decode_row: (u64, u64, u64, mut [f32]) -> (),
+) {
+    if m == 0 || n == 0 { return }
+    if k == 0 { return }
+    // Fast path when B fits comfortably in L2 (<= 65536 floats = 256 KB): decode B once via F16C.
+    if k * n <= 65536 {
+        let b_f32 = Vec.filled(k * n, 0.0f32)
+        q_f16_to_f32_row(bb, 0, mut b_f32.view_of_mut(), k * n)
+        let mc = std.num.min(m, std.num.max(6, 16384 / std.num.max(k, 1)))
+        let a_buf = Vec.filled(mc * k, 0.0f32)
+        let c_buf = Vec.filled(mc * n, 0.0f32)
+        let r0: u64 = 0
+        while r0 < m {
+            let cur_m = std.num.min(mc, m - r0)
+            let a_mut = a_buf.view_of_mut()
+            for dr in 0..cur_m {
+                decode_row(r0 + dr, 0, k, mut a_mut[dr * k..(dr + 1) * k])
+            }
+            let c_slice = c_buf.view_of_mut()
+            if n >= 8 {
+                dense_product(a_buf[0..cur_m * k], b_f32.view_of(), mut c_slice[0..cur_m * n], cur_m, n, k)
+            } else {
+                q_small_n_gemm(a_buf[0..cur_m * k], b_f32.view_of(), mut c_slice[0..cur_m * n], cur_m, n, k)
+            }
+            q_f32_to_f16_row(c_buf[0..cur_m * n], mut out_bytes, r0 * n, cur_m * n)
+            r0 += cur_m
+        }
+        return
+    }
+    // Large B: decode F16 B panels (KC x 16 = 8 KB) via F16C once per panel and accumulate in f32.
+    let c_all = Vec.filled(m * n, 0.0f32)
+    let c_mut = c_all.view_of_mut()
+    if n < 16 {
+        let b_f32 = Vec.filled(k * n, 0.0f32)
+        q_f16_to_f32_row(bb, 0, mut b_f32.view_of_mut(), k * n)
+        q_tiled_matmul_f32(m, k, n, b_f32.view_of(), mut c_mut, decode_row)
+    } else {
+        let bp: [f32; 2048] = [0.0; 2048]
+        let mc = std.num.min(m, 24)
+        let a_buf = Vec.filled(mc * Q_KC, 0.0f32)
+        let last = n - 16
+        let panels = (n + 15) / 16
+        for panel in 0..panels {
+            let j = std.num.min(panel * 16, last)
+            let k0: u64 = 0
+            while k0 < k {
+                let kc = std.num.min(Q_KC, k - k0)
+                q_pack_b_f16_panel_16(bb, n, k0, kc, j, mut bp[0..kc * 16])
+                let r0: u64 = 0
+                while r0 < m {
+                    let cur_m = std.num.min(mc, m - r0)
+                    let a_mut = a_buf.view_of_mut()
+                    for dr in 0..cur_m {
+                        decode_row(r0 + dr, k0, kc, mut a_mut[dr * kc..(dr + 1) * kc])
+                    }
+                    q_run_panel_16(
+                        a_buf[0..cur_m * kc], kc, cur_m, 0, kc,
+                        bp[0..kc * 16], mut c_mut[r0 * n..(r0 + cur_m) * n], n, j, k0 > 0, .None,
+                    )
+                    r0 += cur_m
+                }
+                k0 += kc
             }
         }
-        for c in 0..n { out.push_u16_le(f32_to_f16_bits(row_acc[c])) }
     }
-    TypedTensor { dims: out_shape, dtype: .F16, bytes: out }
+    q_f32_to_f16_row(c_all.view_of(), mut out_bytes, 0, m * n)
+}
+
+// Generic tiled NT projection `Y[rows, out_n] = X[rows, k] @ W[out_n, k]^T + bias`
+// using 16-row transposed panels + 6x16 AVX2 FMA for batched inputs and multi-row SIMD dot for small batches.
+priv fn q_tiled_project_f32(
+    x: [f32],
+    rows: u64,
+    out_n: u64,
+    k: u64,
+    bias: Option<[f32]>,
+    mut out: [f32],
+    decode_w_row: (u64, u64, u64, mut [f32]) -> (),
+) {
+    if rows == 0 || out_n == 0 { return }
+    if k == 0 {
+        if bias is .Some(bv) {
+            for r in 0..rows {
+                let base = r * out_n
+                for o in 0..out_n { out[base + o] = bv[o] }
+            }
+        }
+        return
+    }
+    if rows >= 4 && out_n >= 16 {
+        let wt_tmp: [f32; 2048] = [0.0; 2048]
+        let bp: [f32; 2048] = [0.0; 2048]
+        let last = out_n - 16
+        let panels = (out_n + 15) / 16
+        for panel in 0..panels {
+            let o0 = std.num.min(panel * 16, last)
+            let k0: u64 = 0
+            while k0 < k {
+                let kc = std.num.min(Q_KC, k - k0)
+                for lane in 0..16 {
+                    decode_w_row(o0 + lane, k0, kc, mut wt_tmp[lane * kc..(lane + 1) * kc])
+                }
+                q_transpose_16xkc(wt_tmp[0..kc * 16], kc, mut bp[0..kc * 16])
+                let epilogue_bias: Option<[f32]> = if k0 + kc == k { bias } else { .None }
+                q_run_panel_16(x, k, rows, k0, kc, bp[0..kc * 16], mut out, out_n, o0, k0 > 0, epilogue_bias)
+                k0 += kc
+            }
+        }
+        return
+    }
+    let w_buf: [f32; 256] = [0.0; 256]
+    for o in 0..out_n {
+        let k0: u64 = 0
+        while k0 < k {
+            let kc = std.num.min(256, k - k0)
+            decode_w_row(o, k0, kc, mut w_buf[0..kc])
+            q_dot_rows_w_accum(x, k, rows, k0, kc, w_buf[0..kc], mut out, out_n, o, k0 > 0)
+            k0 += kc
+        }
+    }
+    if bias is .Some(bv) {
+        for r in 0..rows {
+            let base = r * out_n
+            for o in 0..out_n { out[base + o] += bv[o] }
+        }
+    }
 }
 
 /// Direct quantized × `f32` matrix multiplication `C = Q @ rhs` without full dequantization.
 /// Supports W8A32 (symmetric `i8`, asymmetric `u8`, per-channel `i8`) and W4A32 (packed `i4`).
 /// `q` must be 2D `[m, k]`; `rhs` may be 1D `[k]` or 2D `[k, n]`.
 pub fn QuantizedTensor.matmul_f32(q: QuantizedTensor, rhs: Tensor) -> Tensor fails { Error } {
-    q_matmul_f32_with(q.dims.view_of(), rhs) { r, t, k => tc_q_elem_2d(q, r, t, k) }?
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.shape())?
+    let out_elems = elements(out_shape.view_of())?
+    let out = Vec.filled(out_elems, 0.0f32)
+    q_tiled_matmul_f32(m, k, n, rhs.data(), mut out.view_of_mut()) { r, k0, kc, mut dst =>
+        q_decode_qt_row_slice(q, r, k0, kc, k, mut dst)
+    }
+    Tensor.from_vec(out_shape.view_of(), move out)?
 }
 
 /// Direct quantized × `F16` (`W4A16` / `W8A16`) matrix multiplication accumulating in `f32`
@@ -402,7 +1858,435 @@ pub fn QuantizedTensor.matmul_f16(
     q: QuantizedTensor,
     rhs: TypedTensor,
 ) -> TypedTensor fails { Error } {
-    q_matmul_f16_with(q.dims.view_of(), rhs) { r, t, k => tc_q_elem_2d(q, r, t, k) }?
+    if rhs.dtype != .F16 { fail .UnsupportedDType }
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.dims.view_of())?
+    let (_, out_bytes) = typed_layout(out_shape.view_of(), .F16)?
+    let out = Vec.filled(out_bytes, 0u8)
+    q_tiled_matmul_f16(m, k, n, rhs.bytes.view_of(), mut out.view_of_mut()) { r, k0, kc, mut dst =>
+        q_decode_qt_row_slice(q, r, k0, kc, k, mut dst)
+    }
+    TypedTensor { dims: out_shape, dtype: .F16, bytes: out }
+}
+
+// --- W8A8 AVX2 `VPMADDWD` (`i16x16.madd`) integer GEMM ---
+
+@inline(never)
+@overflow(wrap)
+priv fn q_i8_row_sums(a_raw: [u8], m: u64, k: u64, mut sums: [i64]) {
+    assert m * k <= MAX_SIMD_LEN && a_raw.len() >= m * k && sums.len() >= m
+    let ones = std.simd.i16x16.splat(1i16)
+    let z = std.simd.i32x8.splat(0i32)
+    for r in 0..m {
+        let base = r * k
+        let total: i64 = 0
+        let t: u64 = 0
+        while t + 16 <= k {
+            let chunk_end = std.num.min(t + 512, k - (k % 16))
+            let acc = z
+            while t < chunk_end {
+                let w = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a_raw, base + t))
+                acc = acc + w.madd(ones)
+                t += 16
+            }
+            total += std.simd.i32x8.reduce_add(acc).to_i64()
+        }
+        while t < k {
+            total += a_raw[base + t].to_i8().to_i64()
+            t += 1
+        }
+        sums[r] = total
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_i8_col_sums(b_raw: [u8], k: u64, n: u64, mut sums: [i64]) {
+    assert k * n <= MAX_SIMD_LEN && b_raw.len() >= k * n && sums.len() >= n
+    for t in 0..k {
+        let base = t * n
+        for c in 0..n {
+            sums[c] += b_raw[base + c].to_i8().to_i64()
+        }
+    }
+}
+
+// Packs 4 columns `j..j+4` of `b_raw[k0..k0+kc, :]` into `[k_steps, 4, 16]` signed `i16`
+// so each inner K step reads 4 contiguous 32-byte `i16x16` vectors from L1d.
+@inline(never)
+@overflow(wrap)
+priv fn q_pack_b_i8_to_i16_4(
+    b_raw: [u8],
+    n: u64,
+    k0: u64,
+    kc: u64,
+    j: u64,
+    mut bp: [i16],
+) {
+    let k_steps = (kc + 15) / 16
+    assert kc <= Q_KC_I8 && k_steps * 64 <= bp.len() && (k0 + kc - 1) * n + j + 4 <= b_raw.len()
+    let k_full = kc / 16
+    for s in 0..k_full {
+        let dst = s * 64
+        let t0 = k0 + s * 16
+        for lane in 0..16 {
+            let off = (t0 + lane) * n + j
+            bp[dst + lane] = b_raw[off].to_i8().to_i16()
+            bp[dst + 16 + lane] = b_raw[off + 1].to_i8().to_i16()
+            bp[dst + 32 + lane] = b_raw[off + 2].to_i8().to_i16()
+            bp[dst + 48 + lane] = b_raw[off + 3].to_i8().to_i16()
+        }
+    }
+    let rem = kc - k_full * 16
+    if rem > 0 {
+        let dst = k_full * 64
+        let t0 = k0 + k_full * 16
+        for lane in 0..rem {
+            let off = (t0 + lane) * n + j
+            bp[dst + lane] = b_raw[off].to_i8().to_i16()
+            bp[dst + 16 + lane] = b_raw[off + 1].to_i8().to_i16()
+            bp[dst + 32 + lane] = b_raw[off + 2].to_i8().to_i16()
+            bp[dst + 48 + lane] = b_raw[off + 3].to_i8().to_i16()
+        }
+        for lane in rem..16 {
+            bp[dst + lane] = 0i16
+            bp[dst + 16 + lane] = 0i16
+            bp[dst + 32 + lane] = 0i16
+            bp[dst + 48 + lane] = 0i16
+        }
+    }
+}
+
+// Packs 16 columns `j..j+16` of `b_raw[k0..k0+kc, :]` into 4 separate 4-col panels (`bp0..bp3`)
+// reading 16 contiguous bytes per row with one `i8x16.load` -> `widen_i8`.
+@inline(never)
+@overflow(wrap)
+priv fn q_pack_b_i8_to_i16_16(
+    b_raw: [u8],
+    n: u64,
+    k0: u64,
+    kc: u64,
+    j: u64,
+    mut bp0: [i16],
+    mut bp1: [i16],
+    mut bp2: [i16],
+    mut bp3: [i16],
+) {
+    let k_steps = (kc + 15) / 16
+    let ps = k_steps * 64
+    assert kc <= Q_KC_I8 && k_steps <= Q_KC_I8 / 16
+    assert bp0.len() >= ps && bp1.len() >= ps && bp2.len() >= ps && bp3.len() >= ps
+    assert (k0 + kc - 1) * n + j + 16 <= b_raw.len()
+    let k_full = kc / 16
+    for s in 0..k_full {
+        let dst = s * 64
+        let t0 = k0 + s * 16
+        for lane in 0..16 {
+            let row16 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b_raw, (t0 + lane) * n + j)).to_array()
+            let d = dst + lane
+            bp0[d] = row16[0]
+            bp0[d + 16] = row16[1]
+            bp0[d + 32] = row16[2]
+            bp0[d + 48] = row16[3]
+            bp1[d] = row16[4]
+            bp1[d + 16] = row16[5]
+            bp1[d + 32] = row16[6]
+            bp1[d + 48] = row16[7]
+            bp2[d] = row16[8]
+            bp2[d + 16] = row16[9]
+            bp2[d + 32] = row16[10]
+            bp2[d + 48] = row16[11]
+            bp3[d] = row16[12]
+            bp3[d + 16] = row16[13]
+            bp3[d + 32] = row16[14]
+            bp3[d + 48] = row16[15]
+        }
+    }
+    let rem = kc - k_full * 16
+    if rem > 0 {
+        let dst = k_full * 64
+        let t0 = k0 + k_full * 16
+        for lane in 0..rem {
+            let row16 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b_raw, (t0 + lane) * n + j)).to_array()
+            let d = dst + lane
+            bp0[d] = row16[0]
+            bp0[d + 16] = row16[1]
+            bp0[d + 32] = row16[2]
+            bp0[d + 48] = row16[3]
+            bp1[d] = row16[4]
+            bp1[d + 16] = row16[5]
+            bp1[d + 32] = row16[6]
+            bp1[d + 48] = row16[7]
+            bp2[d] = row16[8]
+            bp2[d + 16] = row16[9]
+            bp2[d + 32] = row16[10]
+            bp2[d + 48] = row16[11]
+            bp3[d] = row16[12]
+            bp3[d + 16] = row16[13]
+            bp3[d + 32] = row16[14]
+            bp3[d + 48] = row16[15]
+        }
+        for lane in rem..16 {
+            let d = dst + lane
+            bp0[d] = 0i16
+            bp0[d + 16] = 0i16
+            bp0[d + 32] = 0i16
+            bp0[d + 48] = 0i16
+            bp1[d] = 0i16
+            bp1[d + 16] = 0i16
+            bp1[d + 32] = 0i16
+            bp1[d + 48] = 0i16
+            bp2[d] = 0i16
+            bp2[d + 16] = 0i16
+            bp2[d + 32] = 0i16
+            bp2[d + 48] = 0i16
+            bp3[d] = 0i16
+            bp3[d + 16] = 0i16
+            bp3[d + 32] = 0i16
+            bp3[d + 48] = 0i16
+        }
+    }
+}
+
+// Zero-spill, zero-bounds-check 2x4 AVX2 `VPMADDWD` core loop (8 accumulators + 4 B regs + 2 working = 14 YMM).
+@inline(always)
+@overflow(wrap)
+priv fn q_w8a8_dot_2x4(
+    a0: [u8],
+    a1: [u8],
+    bp: [i16],
+    k_full: u64,
+    rem: u64,
+    a0_tail: [u8],
+    a1_tail: [u8],
+    bp_tail: [i16],
+) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    assert k_full <= Q_KC_I8 / 16 && a0.len() == k_full * 16 && a1.len() == k_full * 16 && bp.len() == k_full * 64
+    let z = std.simd.i32x8.splat(0i32)
+    let c00 = z
+    let c01 = z
+    let c02 = z
+    let c03 = z
+    let c10 = z
+    let c11 = z
+    let c12 = z
+    let c13 = z
+
+    for s in 0..k_full {
+        let ao = s * 16
+        let bo = s * 64
+        let b0 = std.simd.i16x16.load_slice(bp, bo)
+        let b1 = std.simd.i16x16.load_slice(bp, bo + 16)
+        let b2 = std.simd.i16x16.load_slice(bp, bo + 32)
+        let b3 = std.simd.i16x16.load_slice(bp, bo + 48)
+        let v0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a0, ao))
+        c00 = c00 + v0.madd(b0)
+        c01 = c01 + v0.madd(b1)
+        c02 = c02 + v0.madd(b2)
+        c03 = c03 + v0.madd(b3)
+        let v1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a1, ao))
+        c10 = c10 + v1.madd(b0)
+        c11 = c11 + v1.madd(b1)
+        c12 = c12 + v1.madd(b2)
+        c13 = c13 + v1.madd(b3)
+    }
+    if rem > 0 {
+        let t0: [u8; 16] = [0u8; 16]
+        let t1: [u8; 16] = [0u8; 16]
+        for l in 0..rem {
+            t0[l] = a0_tail[l]
+            t1[l] = a1_tail[l]
+        }
+        let b0 = std.simd.i16x16.load_slice(bp_tail, 0)
+        let b1 = std.simd.i16x16.load_slice(bp_tail, 16)
+        let b2 = std.simd.i16x16.load_slice(bp_tail, 32)
+        let b3 = std.simd.i16x16.load_slice(bp_tail, 48)
+        let v0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(t0, 0))
+        c00 = c00 + v0.madd(b0)
+        c01 = c01 + v0.madd(b1)
+        c02 = c02 + v0.madd(b2)
+        c03 = c03 + v0.madd(b3)
+        let v1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(t1, 0))
+        c10 = c10 + v1.madd(b0)
+        c11 = c11 + v1.madd(b1)
+        c12 = c12 + v1.madd(b2)
+        c13 = c13 + v1.madd(b3)
+    }
+    (
+        std.simd.i32x8.reduce_add(c00),
+        std.simd.i32x8.reduce_add(c01),
+        std.simd.i32x8.reduce_add(c02),
+        std.simd.i32x8.reduce_add(c03),
+        std.simd.i32x8.reduce_add(c10),
+        std.simd.i32x8.reduce_add(c11),
+        std.simd.i32x8.reduce_add(c12),
+        std.simd.i32x8.reduce_add(c13),
+    )
+}
+
+// Single-pass W8A8 panel runner writing directly to `f32` output (zero `c_i64` buffer when `k <= 512` and zp==0).
+@inline(never)
+@overflow(wrap)
+priv fn q_w8a8_run_panel_4_direct(
+    a_raw: [u8], m: u64, k: u64,
+    bp: [i16], mut out: [f32], n: u64, j: u64,
+    a_params: [QuantParams], a_pc: bool,
+    sb0: f64, sb1: f64, sb2: f64, sb3: f64,
+) {
+    let k_full = k / 16
+    let n16 = k_full * 16
+    let rem = k - n16
+    let k_steps = (k + 15) / 16
+    assert k <= Q_KC_I8 && k_steps * 64 <= bp.len() && m * k <= a_raw.len() && m * n <= out.len()
+    let bp_main = bp[0..k_full * 64]
+    let bp_tail = if rem > 0 { bp[k_full * 64..k_steps * 64] } else { bp[0..0] }
+    let r: u64 = 0
+    while r + 2 <= m {
+        let a0_base = r * k
+        let a1_base = (r + 1) * k
+        let (d00, d01, d02, d03, d10, d11, d12, d13) = q_w8a8_dot_2x4(
+            a_raw[a0_base..a0_base + n16],
+            a_raw[a1_base..a1_base + n16],
+            bp_main,
+            k_full,
+            rem,
+            a_raw[a0_base + n16..a0_base + k],
+            a_raw[a1_base + n16..a1_base + k],
+            bp_tail,
+        )
+        let sa0 = if a_pc { a_params[r].scale.to_f64() } else { a_params[0].scale.to_f64() }
+        let sa1 = if a_pc { a_params[r + 1].scale.to_f64() } else { a_params[0].scale.to_f64() }
+        let o0 = r * n + j
+        let o1 = (r + 1) * n + j
+        out[o0] = (d00.to_f64() * (sa0 * sb0)).to_f32()
+        out[o0 + 1] = (d01.to_f64() * (sa0 * sb1)).to_f32()
+        out[o0 + 2] = (d02.to_f64() * (sa0 * sb2)).to_f32()
+        out[o0 + 3] = (d03.to_f64() * (sa0 * sb3)).to_f32()
+        out[o1] = (d10.to_f64() * (sa1 * sb0)).to_f32()
+        out[o1 + 1] = (d11.to_f64() * (sa1 * sb1)).to_f32()
+        out[o1 + 2] = (d12.to_f64() * (sa1 * sb2)).to_f32()
+        out[o1 + 3] = (d13.to_f64() * (sa1 * sb3)).to_f32()
+        r += 2
+    }
+    if r < m {
+        let ar = a_raw[r * k..r * k + n16]
+        let z = std.simd.i32x8.splat(0i32)
+        let c0 = z
+        let c1 = z
+        let c2 = z
+        let c3 = z
+        for s in 0..k_full {
+            let v = std.simd.i16x16.widen_i8(std.simd.i8x16.load(ar, s * 16))
+            let bo = s * 64
+            c0 = c0 + v.madd(std.simd.i16x16.load_slice(bp_main, bo))
+            c1 = c1 + v.madd(std.simd.i16x16.load_slice(bp_main, bo + 16))
+            c2 = c2 + v.madd(std.simd.i16x16.load_slice(bp_main, bo + 32))
+            c3 = c3 + v.madd(std.simd.i16x16.load_slice(bp_main, bo + 48))
+        }
+        if rem > 0 {
+            let t0: [u8; 16] = [0u8; 16]
+            for l in 0..rem { t0[l] = a_raw[r * k + n16 + l] }
+            let v = std.simd.i16x16.widen_i8(std.simd.i8x16.load(t0, 0))
+            c0 = c0 + v.madd(std.simd.i16x16.load_slice(bp_tail, 0))
+            c1 = c1 + v.madd(std.simd.i16x16.load_slice(bp_tail, 16))
+            c2 = c2 + v.madd(std.simd.i16x16.load_slice(bp_tail, 32))
+            c3 = c3 + v.madd(std.simd.i16x16.load_slice(bp_tail, 48))
+        }
+        let sa0 = if a_pc { a_params[r].scale.to_f64() } else { a_params[0].scale.to_f64() }
+        let o0 = r * n + j
+        out[o0] = (std.simd.i32x8.reduce_add(c0).to_f64() * (sa0 * sb0)).to_f32()
+        out[o0 + 1] = (std.simd.i32x8.reduce_add(c1).to_f64() * (sa0 * sb1)).to_f32()
+        out[o0 + 2] = (std.simd.i32x8.reduce_add(c2).to_f64() * (sa0 * sb2)).to_f32()
+        out[o0 + 3] = (std.simd.i32x8.reduce_add(c3).to_f64() * (sa0 * sb3)).to_f32()
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_w8a8_run_panel_4(
+    a_raw: [u8], m: u64, k: u64, k0: u64, kc: u64,
+    bp: [i16], mut c_i64: [i64], n: u64, j: u64, accumulate: bool,
+) {
+    let k_full = kc / 16
+    let n16 = k_full * 16
+    let rem = kc - n16
+    let k_steps = (kc + 15) / 16
+    assert kc <= Q_KC_I8 && k_steps * 64 <= bp.len() && m * k <= a_raw.len() && m * n <= c_i64.len()
+    let bp_main = bp[0..k_full * 64]
+    let bp_tail = if rem > 0 { bp[k_full * 64..k_steps * 64] } else { bp[0..0] }
+    let r: u64 = 0
+    while r + 2 <= m {
+        let a0_base = r * k + k0
+        let a1_base = (r + 1) * k + k0
+        let (d00, d01, d02, d03, d10, d11, d12, d13) = q_w8a8_dot_2x4(
+            a_raw[a0_base..a0_base + n16],
+            a_raw[a1_base..a1_base + n16],
+            bp_main,
+            k_full,
+            rem,
+            a_raw[a0_base + n16..a0_base + kc],
+            a_raw[a1_base + n16..a1_base + kc],
+            bp_tail,
+        )
+        let o0 = r * n + j
+        let o1 = (r + 1) * n + j
+        if accumulate {
+            c_i64[o0] += d00.to_i64()
+            c_i64[o0 + 1] += d01.to_i64()
+            c_i64[o0 + 2] += d02.to_i64()
+            c_i64[o0 + 3] += d03.to_i64()
+            c_i64[o1] += d10.to_i64()
+            c_i64[o1 + 1] += d11.to_i64()
+            c_i64[o1 + 2] += d12.to_i64()
+            c_i64[o1 + 3] += d13.to_i64()
+        } else {
+            c_i64[o0] = d00.to_i64()
+            c_i64[o0 + 1] = d01.to_i64()
+            c_i64[o0 + 2] = d02.to_i64()
+            c_i64[o0 + 3] = d03.to_i64()
+            c_i64[o1] = d10.to_i64()
+            c_i64[o1 + 1] = d11.to_i64()
+            c_i64[o1 + 2] = d12.to_i64()
+            c_i64[o1 + 3] = d13.to_i64()
+        }
+        r += 2
+    }
+    if r < m {
+        let ar = a_raw[r * k + k0..r * k + k0 + n16]
+        let z = std.simd.i32x8.splat(0i32)
+        let c0 = z
+        let c1 = z
+        let c2 = z
+        let c3 = z
+        for s in 0..k_full {
+            let v = std.simd.i16x16.widen_i8(std.simd.i8x16.load(ar, s * 16))
+            let bo = s * 64
+            c0 = c0 + v.madd(std.simd.i16x16.load_slice(bp_main, bo))
+            c1 = c1 + v.madd(std.simd.i16x16.load_slice(bp_main, bo + 16))
+            c2 = c2 + v.madd(std.simd.i16x16.load_slice(bp_main, bo + 32))
+            c3 = c3 + v.madd(std.simd.i16x16.load_slice(bp_main, bo + 48))
+        }
+        if rem > 0 {
+            let t0: [u8; 16] = [0u8; 16]
+            for l in 0..rem { t0[l] = a_raw[r * k + k0 + n16 + l] }
+            let v = std.simd.i16x16.widen_i8(std.simd.i8x16.load(t0, 0))
+            c0 = c0 + v.madd(std.simd.i16x16.load_slice(bp_tail, 0))
+            c1 = c1 + v.madd(std.simd.i16x16.load_slice(bp_tail, 16))
+            c2 = c2 + v.madd(std.simd.i16x16.load_slice(bp_tail, 32))
+            c3 = c3 + v.madd(std.simd.i16x16.load_slice(bp_tail, 48))
+        }
+        let o0 = r * n + j
+        if accumulate {
+            c_i64[o0] += std.simd.i32x8.reduce_add(c0).to_i64()
+            c_i64[o0 + 1] += std.simd.i32x8.reduce_add(c1).to_i64()
+            c_i64[o0 + 2] += std.simd.i32x8.reduce_add(c2).to_i64()
+            c_i64[o0 + 3] += std.simd.i32x8.reduce_add(c3).to_i64()
+        } else {
+            c_i64[o0] = std.simd.i32x8.reduce_add(c0).to_i64()
+            c_i64[o0 + 1] = std.simd.i32x8.reduce_add(c1).to_i64()
+            c_i64[o0 + 2] = std.simd.i32x8.reduce_add(c2).to_i64()
+            c_i64[o0 + 3] = std.simd.i32x8.reduce_add(c3).to_i64()
+        }
+    }
 }
 
 /// W8A8 integer matrix multiplication (`i8 × i8 -> i32 -> f32`) for 2D signed 8-bit
@@ -429,39 +2313,172 @@ pub fn quantized_matmul_i8(
     let b_inner_ch = b.channel_axis is .Some(0)
 
     if !a_inner_ch && !b_inner_ch {
-        // Pure integer i8 x i8 -> i32 inner loop; rescale once outside the K loop!
-        for r in 0..m {
-            let pa = match a.channel_axis {
-                .Some(0) => a.params[r]
-                _ => a.params[0]
-            }
-            let a_row = r * k
-            for c in 0..n {
-                let pb = match b.channel_axis {
-                    .Some(1) => b.params[c]
-                    _ => b.params[0]
+        if m == 0 || n == 0 || k == 0 {
+            return Tensor.from_vec([m, n], move out)?
+        }
+        let a_pc = a.channel_axis is .Some(0)
+        let b_pc = b.channel_axis is .Some(1)
+        let has_za = false
+        for p in a.params { if p.zero_point != 0 { has_za = true } }
+        let has_zb = false
+        for p in b.params { if p.zero_point != 0 { has_zb = true } }
+
+        // Direct single-pass path (zero c_i64 allocation) when k <= 512 and zero-points are zero.
+        if k <= Q_KC_I8 && !has_za && !has_zb {
+            let out_mut = out.view_of_mut()
+            let a_p = a.params.view_of()
+            let b_p = b.params.view_of()
+            let ps = ((k + 15) / 16) * 64
+            let j: u64 = 0
+            if n >= 16 {
+                let bp0: [i16; 2048] = [0i16; 2048]
+                let bp1: [i16; 2048] = [0i16; 2048]
+                let bp2: [i16; 2048] = [0i16; 2048]
+                let bp3: [i16; 2048] = [0i16; 2048]
+                while j + 16 <= n {
+                    q_pack_b_i8_to_i16_16(
+                        b_raw, n, 0, k, j,
+                        mut bp0[0..ps], mut bp1[0..ps], mut bp2[0..ps], mut bp3[0..ps],
+                    )
+                    let sb: [f64; 16] = [b_p[0].scale.to_f64(); 16]
+                    if b_pc {
+                        for l in 0..16 { sb[l] = b_p[j + l].scale.to_f64() }
+                    }
+                    q_w8a8_run_panel_4_direct(a_raw, m, k, bp0[0..ps], mut out_mut, n, j, a_p, a_pc, sb[0], sb[1], sb[2], sb[3])
+                    q_w8a8_run_panel_4_direct(a_raw, m, k, bp1[0..ps], mut out_mut, n, j + 4, a_p, a_pc, sb[4], sb[5], sb[6], sb[7])
+                    q_w8a8_run_panel_4_direct(a_raw, m, k, bp2[0..ps], mut out_mut, n, j + 8, a_p, a_pc, sb[8], sb[9], sb[10], sb[11])
+                    q_w8a8_run_panel_4_direct(a_raw, m, k, bp3[0..ps], mut out_mut, n, j + 12, a_p, a_pc, sb[12], sb[13], sb[14], sb[15])
+                    j += 16
                 }
+            }
+            if j + 4 <= n {
+                let bp4: [i16; 2048] = [0i16; 2048]
+                while j + 4 <= n {
+                    q_pack_b_i8_to_i16_4(b_raw, n, 0, k, j, mut bp4[0..ps])
+                    let sb0 = if b_pc { b_p[j].scale.to_f64() } else { b_p[0].scale.to_f64() }
+                    let sb1 = if b_pc { b_p[j + 1].scale.to_f64() } else { b_p[0].scale.to_f64() }
+                    let sb2 = if b_pc { b_p[j + 2].scale.to_f64() } else { b_p[0].scale.to_f64() }
+                    let sb3 = if b_pc { b_p[j + 3].scale.to_f64() } else { b_p[0].scale.to_f64() }
+                    q_w8a8_run_panel_4_direct(a_raw, m, k, bp4[0..ps], mut out_mut, n, j, a_p, a_pc, sb0, sb1, sb2, sb3)
+                    j += 4
+                }
+            }
+            while j < n {
+                let sb = if b_pc { b_p[j].scale.to_f64() } else { b_p[0].scale.to_f64() }
+                for r in 0..m {
+                    let sa = if a_pc { a_p[r].scale.to_f64() } else { a_p[0].scale.to_f64() }
+                    let a_row = r * k
+                    let acc: i64 = 0
+                    for t in 0..k {
+                        acc += a_raw[a_row + t].to_i8().to_i64() * b_raw[t * n + j].to_i8().to_i64()
+                    }
+                    out_mut[r * n + j] = (acc.to_f64() * sa * sb).to_f32()
+                }
+                j += 1
+            }
+            return Tensor.from_vec([m, n], move out)?
+        }
+
+        let c_i64 = Vec.filled(out_elems, 0i64)
+        let c_mut = c_i64.view_of_mut()
+        let j: u64 = 0
+        if n >= 16 {
+            let bp0: [i16; 2048] = [0i16; 2048]
+            let bp1: [i16; 2048] = [0i16; 2048]
+            let bp2: [i16; 2048] = [0i16; 2048]
+            let bp3: [i16; 2048] = [0i16; 2048]
+            while j + 16 <= n {
+                let k0: u64 = 0
+                while k0 < k {
+                    let kc = std.num.min(Q_KC_I8, k - k0)
+                    let ps = ((kc + 15) / 16) * 64
+                    q_pack_b_i8_to_i16_16(
+                        b_raw, n, k0, kc, j,
+                        mut bp0[0..ps], mut bp1[0..ps], mut bp2[0..ps], mut bp3[0..ps],
+                    )
+                    q_w8a8_run_panel_4(a_raw, m, k, k0, kc, bp0[0..ps], mut c_mut, n, j, k0 > 0)
+                    q_w8a8_run_panel_4(a_raw, m, k, k0, kc, bp1[0..ps], mut c_mut, n, j + 4, k0 > 0)
+                    q_w8a8_run_panel_4(a_raw, m, k, k0, kc, bp2[0..ps], mut c_mut, n, j + 8, k0 > 0)
+                    q_w8a8_run_panel_4(a_raw, m, k, k0, kc, bp3[0..ps], mut c_mut, n, j + 12, k0 > 0)
+                    k0 += kc
+                }
+                j += 16
+            }
+        }
+        if j + 4 <= n {
+            let bp4: [i16; 2048] = [0i16; 2048]
+            while j + 4 <= n {
+                let k0: u64 = 0
+                while k0 < k {
+                    let kc = std.num.min(Q_KC_I8, k - k0)
+                    let ps = ((kc + 15) / 16) * 64
+                    q_pack_b_i8_to_i16_4(b_raw, n, k0, kc, j, mut bp4[0..ps])
+                    q_w8a8_run_panel_4(a_raw, m, k, k0, kc, bp4[0..ps], mut c_mut, n, j, k0 > 0)
+                    k0 += kc
+                }
+                j += 4
+            }
+        }
+        while j < n {
+            for r in 0..m {
+                let a_row = r * k
                 let acc: i64 = 0
                 for t in 0..k {
-                    let av = a_raw[a_row + t].to_i8().to_i32() - pa.zero_point
-                    let bv = b_raw[t * n + c].to_i8().to_i32() - pb.zero_point
-                    acc += (av * bv).to_i64()
+                    acc += a_raw[a_row + t].to_i8().to_i64() * b_raw[t * n + j].to_i8().to_i64()
                 }
-                out[r * n + c] = (acc.to_f64() * pa.scale.to_f64() * pb.scale.to_f64()).to_f32()
+                c_mut[r * n + j] = acc
+            }
+            j += 1
+        }
+
+        // Apply algebraic zero-point correction (if any) and rescale to f32 once outside K-loop.
+        let out_mut = out.view_of_mut()
+        if !has_za && !has_zb {
+            if !a_pc && !b_pc {
+                let comb = a.params[0].scale.to_f64() * b.params[0].scale.to_f64()
+                for idx in 0..out_elems {
+                    out_mut[idx] = (c_i64[idx].to_f64() * comb).to_f32()
+                }
+            } else {
+                let b_scales = Vec.filled(n, 0.0f64)
+                for c in 0..n {
+                    b_scales[c] = if b_pc { b.params[c].scale.to_f64() } else { b.params[0].scale.to_f64() }
+                }
+                for r in 0..m {
+                    let sa = if a_pc { a.params[r].scale.to_f64() } else { a.params[0].scale.to_f64() }
+                    let base = r * n
+                    for c in 0..n {
+                        out_mut[base + c] = (c_i64[base + c].to_f64() * sa * b_scales[c]).to_f32()
+                    }
+                }
+            }
+        } else {
+            let a_sums = Vec.filled(m, 0i64)
+            let b_sums = Vec.filled(n, 0i64)
+            if has_zb { q_i8_row_sums(a_raw, m, k, mut a_sums.view_of_mut()) }
+            if has_za { q_i8_col_sums(b_raw, k, n, mut b_sums.view_of_mut()) }
+            let k_i64 = k.to_i64()
+            for r in 0..m {
+                let pa = if a_pc { a.params[r] } else { a.params[0] }
+                let za = pa.zero_point.to_i64()
+                let sa = pa.scale.to_f64()
+                let asum = a_sums[r]
+                let base = r * n
+                for c in 0..n {
+                    let pb = if b_pc { b.params[c] } else { b.params[0] }
+                    let zb = pb.zero_point.to_i64()
+                    let corr = c_i64[base + c] - za * b_sums[c] - zb * asum + k_i64 * za * zb
+                    out_mut[base + c] = (corr.to_f64() * sa * pb.scale.to_f64()).to_f32()
+                }
             }
         }
         return Tensor.from_vec([m, n], move out)?
     }
 
     // Fallback when a per-channel axis lies along the contracted dimension K.
-    for r in 0..m {
-        for c in 0..n {
-            let acc: f64 = 0.0
-            for t in 0..k {
-                acc += tc_q_elem_2d(a, r, t, k).to_f64() * tc_q_elem_2d(b, t, c, n).to_f64()
-            }
-            out[r * n + c] = acc.to_f32()
-        }
+    let b_f32 = b.dequantize()
+    q_tiled_matmul_f32(m, k, n, b_f32.data(), mut out.view_of_mut()) { r, k0, kc, mut dst =>
+        q_decode_qt_row_slice(a, r, k0, kc, k, mut dst)
     }
     Tensor.from_vec([m, n], move out)?
 }
@@ -480,11 +2497,8 @@ pub fn quantized_matmul_i8_requant(
             if !scale.is_finite() || scale <= 0.0 { fail .InvalidHyperparameter }
             validate_finite_tensor(prod)?
             let vals = prod.data()
-            let data: Vec<u8> = Vec.with_capacity(vals.len())
-            for v in vals {
-                let q = (v / scale).round().clamp(-127.0, 127.0).to_i8()
-                data.push_byte(q.to_u8())
-            }
+            let data = Vec.filled(vals.len(), 0u8)
+            q_quant_i8_slice(vals, scale, mut data.view_of_mut())
             QuantizedTensor {
                 dims: prod.shape().to_vec(),
                 count: vals.len(),
@@ -585,6 +2599,244 @@ pub fn QuantizedLinear.in_features(l: QuantizedLinear) -> u64 { l.in_features }
 pub fn QuantizedLinear.out_features(l: QuantizedLinear) -> u64 { l.out_features }
 pub fn QuantizedLinear.weight(l: QuantizedLinear) -> view QuantizedTensor from { l } { l.weight }
 
+// Direct register-resident 1x4 AVX2 GEMV for single-row (`rows == 1`) i8 linear decode.
+@inline(never)
+@overflow(wrap)
+priv fn q_lin_gemv_i8(
+    x: [f32], raw: [u8], params: [QuantParams], per_ch0: bool,
+    out_n: u64, k: u64, bias: Option<[f32]>, mut out: [f32],
+) {
+    assert k <= MAX_SIMD_LEN && x.len() >= k && raw.len() >= out_n * k && out.len() >= out_n
+    let k16 = (k / 16) * 16
+    let xs = x[0..k16]
+    let z = std.simd.f32x8.splat(0.0)
+    let o: u64 = 0
+    while o + 4 <= out_n {
+        let p0 = if per_ch0 { params[o] } else { params[0] }
+        let p1 = if per_ch0 { params[o + 1] } else { params[0] }
+        let p2 = if per_ch0 { params[o + 2] } else { params[0] }
+        let p3 = if per_ch0 { params[o + 3] } else { params[0] }
+        let r0 = raw[o * k..o * k + k16]
+        let r1 = raw[(o + 1) * k..(o + 1) * k + k16]
+        let r2 = raw[(o + 2) * k..(o + 2) * k + k16]
+        let r3 = raw[(o + 3) * k..(o + 3) * k + k16]
+        let a0 = z
+        let a1 = z
+        let a2 = z
+        let a3 = z
+        let t: u64 = 0
+        while t < k16 {
+            let xl = std.simd.f32x8.load_slice(xs, t)
+            let xh = std.simd.f32x8.load_slice(xs, t + 8)
+            let (f0l, f0h) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(r0, t))
+            a0 = std.simd.f32x8.fma(xl, f0l, a0)
+            a0 = std.simd.f32x8.fma(xh, f0h, a0)
+            let (f1l, f1h) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(r1, t))
+            a1 = std.simd.f32x8.fma(xl, f1l, a1)
+            a1 = std.simd.f32x8.fma(xh, f1h, a1)
+            let (f2l, f2h) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(r2, t))
+            a2 = std.simd.f32x8.fma(xl, f2l, a2)
+            a2 = std.simd.f32x8.fma(xh, f2h, a2)
+            let (f3l, f3h) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(r3, t))
+            a3 = std.simd.f32x8.fma(xl, f3l, a3)
+            a3 = std.simd.f32x8.fma(xh, f3h, a3)
+            t += 16
+        }
+        let s0 = std.simd.f32x8.reduce_add(a0)
+        let s1 = std.simd.f32x8.reduce_add(a1)
+        let s2 = std.simd.f32x8.reduce_add(a2)
+        let s3 = std.simd.f32x8.reduce_add(a3)
+        let w0 = o * k
+        let w1 = (o + 1) * k
+        let w2 = (o + 2) * k
+        let w3 = (o + 3) * k
+        while t < k {
+            let xv = x[t]
+            s0 = std.f32.fma(xv, raw[w0 + t].to_i8().to_f32(), s0)
+            s1 = std.f32.fma(xv, raw[w1 + t].to_i8().to_f32(), s1)
+            s2 = std.f32.fma(xv, raw[w2 + t].to_i8().to_f32(), s2)
+            s3 = std.f32.fma(xv, raw[w3 + t].to_i8().to_f32(), s3)
+            t += 1
+        }
+        s0 *= p0.scale
+        s1 *= p1.scale
+        s2 *= p2.scale
+        s3 *= p3.scale
+        if bias is .Some(bv) {
+            s0 += bv[o]
+            s1 += bv[o + 1]
+            s2 += bv[o + 2]
+            s3 += bv[o + 3]
+        }
+        out[o] = s0
+        out[o + 1] = s1
+        out[o + 2] = s2
+        out[o + 3] = s3
+        o += 4
+    }
+    while o < out_n {
+        let p0 = if per_ch0 { params[o] } else { params[0] }
+        let r0 = raw[o * k..o * k + k16]
+        let a0 = z
+        let t: u64 = 0
+        while t < k16 {
+            let (f0l, f0h) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(r0, t))
+            a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xs, t), f0l, a0)
+            a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xs, t + 8), f0h, a0)
+            t += 16
+        }
+        let s0 = std.simd.f32x8.reduce_add(a0)
+        let w0 = o * k
+        while t < k {
+            s0 = std.f32.fma(x[t], raw[w0 + t].to_i8().to_f32(), s0)
+            t += 1
+        }
+        s0 *= p0.scale
+        if bias is .Some(bv) { s0 += bv[o] }
+        out[o] = s0
+        o += 1
+    }
+}
+
+// Direct register-resident 1x4 AVX2 GEMV for single-row (`rows == 1`) packed `i4` linear decode (even k).
+@inline(never)
+@overflow(wrap)
+priv fn q_lin_gemv_i4_even(
+    x: [f32], raw: [u8], scale: f32,
+    out_n: u64, k: u64, bias: Option<[f32]>, mut out: [f32],
+) {
+    let row_bytes = k / 2
+    assert k <= MAX_SIMD_LEN && x.len() >= k && raw.len() >= out_n * row_bytes && out.len() >= out_n
+    let k32 = (k / 32) * 32
+    let b32 = k32 / 2
+    let xs = x[0..k32]
+    let z = std.simd.f32x8.splat(0.0)
+    let o: u64 = 0
+    while o + 4 <= out_n {
+        let b0 = o * row_bytes
+        let b1 = (o + 1) * row_bytes
+        let b2 = (o + 2) * row_bytes
+        let b3 = (o + 3) * row_bytes
+        let r0 = raw[b0..b0 + b32]
+        let r1 = raw[b1..b1 + b32]
+        let r2 = raw[b2..b2 + b32]
+        let r3 = raw[b3..b3 + b32]
+        let a0 = z
+        let a1 = z
+        let a2 = z
+        let a3 = z
+        let t: u64 = 0
+        let bi: u64 = 0
+        while t < k32 {
+            let x0 = std.simd.f32x8.load_slice(xs, t)
+            let x1 = std.simd.f32x8.load_slice(xs, t + 8)
+            let x2 = std.simd.f32x8.load_slice(xs, t + 16)
+            let x3 = std.simd.f32x8.load_slice(xs, t + 24)
+
+            let (n00, n01) = q_unpack_32_nibbles(std.simd.u8x16.load(r0, bi))
+            let (f00, f01) = q_nibs16_signed_to_f32x8_pair(n00)
+            let (f02, f03) = q_nibs16_signed_to_f32x8_pair(n01)
+            a0 = std.simd.f32x8.fma(x0, f00, a0)
+            a0 = std.simd.f32x8.fma(x1, f01, a0)
+            a0 = std.simd.f32x8.fma(x2, f02, a0)
+            a0 = std.simd.f32x8.fma(x3, f03, a0)
+
+            let (n10, n11) = q_unpack_32_nibbles(std.simd.u8x16.load(r1, bi))
+            let (f10, f11) = q_nibs16_signed_to_f32x8_pair(n10)
+            let (f12, f13) = q_nibs16_signed_to_f32x8_pair(n11)
+            a1 = std.simd.f32x8.fma(x0, f10, a1)
+            a1 = std.simd.f32x8.fma(x1, f11, a1)
+            a1 = std.simd.f32x8.fma(x2, f12, a1)
+            a1 = std.simd.f32x8.fma(x3, f13, a1)
+
+            let (n20, n21) = q_unpack_32_nibbles(std.simd.u8x16.load(r2, bi))
+            let (f20, f21) = q_nibs16_signed_to_f32x8_pair(n20)
+            let (f22, f23) = q_nibs16_signed_to_f32x8_pair(n21)
+            a2 = std.simd.f32x8.fma(x0, f20, a2)
+            a2 = std.simd.f32x8.fma(x1, f21, a2)
+            a2 = std.simd.f32x8.fma(x2, f22, a2)
+            a2 = std.simd.f32x8.fma(x3, f23, a2)
+
+            let (n30, n31) = q_unpack_32_nibbles(std.simd.u8x16.load(r3, bi))
+            let (f30, f31) = q_nibs16_signed_to_f32x8_pair(n30)
+            let (f32, f33) = q_nibs16_signed_to_f32x8_pair(n31)
+            a3 = std.simd.f32x8.fma(x0, f30, a3)
+            a3 = std.simd.f32x8.fma(x1, f31, a3)
+            a3 = std.simd.f32x8.fma(x2, f32, a3)
+            a3 = std.simd.f32x8.fma(x3, f33, a3)
+            t += 32
+            bi += 16
+        }
+        let s0 = std.simd.f32x8.reduce_add(a0)
+        let s1 = std.simd.f32x8.reduce_add(a1)
+        let s2 = std.simd.f32x8.reduce_add(a2)
+        let s3 = std.simd.f32x8.reduce_add(a3)
+        while t + 2 <= k {
+            let x0 = x[t]
+            let x1 = x[t + 1]
+            let p0 = raw[b0 + bi]
+            let p1 = raw[b1 + bi]
+            let p2 = raw[b2 + bi]
+            let p3 = raw[b3 + bi]
+            s0 = std.f32.fma(x0, q_sign_extend_i4(p0 & 0x0Fu8).to_f32(), s0)
+            s0 = std.f32.fma(x1, q_sign_extend_i4(p0 >> 4).to_f32(), s0)
+            s1 = std.f32.fma(x0, q_sign_extend_i4(p1 & 0x0Fu8).to_f32(), s1)
+            s1 = std.f32.fma(x1, q_sign_extend_i4(p1 >> 4).to_f32(), s1)
+            s2 = std.f32.fma(x0, q_sign_extend_i4(p2 & 0x0Fu8).to_f32(), s2)
+            s2 = std.f32.fma(x1, q_sign_extend_i4(p2 >> 4).to_f32(), s2)
+            s3 = std.f32.fma(x0, q_sign_extend_i4(p3 & 0x0Fu8).to_f32(), s3)
+            s3 = std.f32.fma(x1, q_sign_extend_i4(p3 >> 4).to_f32(), s3)
+            t += 2
+            bi += 1
+        }
+        s0 *= scale
+        s1 *= scale
+        s2 *= scale
+        s3 *= scale
+        if bias is .Some(bv) {
+            s0 += bv[o]
+            s1 += bv[o + 1]
+            s2 += bv[o + 2]
+            s3 += bv[o + 3]
+        }
+        out[o] = s0
+        out[o + 1] = s1
+        out[o + 2] = s2
+        out[o + 3] = s3
+        o += 4
+    }
+    while o < out_n {
+        let b0 = o * row_bytes
+        let r0 = raw[b0..b0 + b32]
+        let a0 = z
+        let t: u64 = 0
+        let bi: u64 = 0
+        while t < k32 {
+            let (n00, n01) = q_unpack_32_nibbles(std.simd.u8x16.load(r0, bi))
+            let (f00, f01) = q_nibs16_signed_to_f32x8_pair(n00)
+            let (f02, f03) = q_nibs16_signed_to_f32x8_pair(n01)
+            a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xs, t), f00, a0)
+            a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xs, t + 8), f01, a0)
+            a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xs, t + 16), f02, a0)
+            a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xs, t + 24), f03, a0)
+            t += 32
+            bi += 16
+        }
+        let s0 = std.simd.f32x8.reduce_add(a0)
+        while t + 2 <= k {
+            let p0 = raw[b0 + bi]
+            s0 = std.f32.fma(x[t], q_sign_extend_i4(p0 & 0x0Fu8).to_f32(), s0)
+            s0 = std.f32.fma(x[t + 1], q_sign_extend_i4(p0 >> 4).to_f32(), s0)
+            t += 2
+            bi += 1
+        }
+        s0 *= scale
+        if bias is .Some(bv) { s0 += bv[o] }
+        out[o] = s0
+        o += 1
+    }
+}
+
 /// Eager forward pass `y = x @ W + b` for arbitrary leading batch dims `[..., in_features]`,
 /// dequantizing weight elements on the fly with zero dense weight materialization.
 pub fn QuantizedLinear.forward(layer: QuantizedLinear, x: Tensor) -> Tensor fails { Error } {
@@ -593,18 +2845,34 @@ pub fn QuantizedLinear.forward(layer: QuantizedLinear, x: Tensor) -> Tensor fail
     )?
     let out = Vec.filled(rows * layer.out_features, 0.0f32)
     let x_data = x.data()
-
-    for r in 0..rows {
-        let x_base = r * layer.in_features
-        let o_base = r * layer.out_features
-        for o in 0..layer.out_features {
-            let acc: f64 = 0.0
-            for k in 0..layer.in_features {
-                acc += x_data[x_base + k].to_f64() * tc_q_elem_2d(layer.weight, o, k, layer.in_features).to_f64()
-            }
-            let val = if layer.bias is .Some(b) { acc + b.data()[o].to_f64() } else { acc }
-            out[o_base + o] = val.to_f32()
+    let bias_slice: Option<[f32]> = match layer.bias {
+        .Some(b) => .Some(b.data())
+        .None => .None
+    }
+    let w = layer.weight
+    // Single-row LLM decode fast path (zero intermediate decode buffer).
+    if rows == 1 && w.block_storage.is_none() && w.signed {
+        let p0 = w.params[0]
+        let no_zp = true
+        for p in w.params { if p.zero_point != 0 { no_zp = false } }
+        if no_zp && p0.bits == 8u8 && !(w.channel_axis is .Some(1)) {
+            q_lin_gemv_i8(
+                x_data, w.data.view_of(), w.params.view_of(), w.channel_axis is .Some(0),
+                layer.out_features, layer.in_features, bias_slice, mut out.view_of_mut(),
+            )
+            return Tensor.from_vec(out_dims.view_of(), move out)?
         }
+        if no_zp && p0.bits == 4u8 && w.channel_axis.is_none() && (layer.in_features & 1) == 0 {
+            q_lin_gemv_i4_even(
+                x_data, w.data.view_of(), p0.scale,
+                layer.out_features, layer.in_features, bias_slice, mut out.view_of_mut(),
+            )
+            return Tensor.from_vec(out_dims.view_of(), move out)?
+        }
+    }
+    let k = layer.in_features
+    q_tiled_project_f32(x_data, rows, layer.out_features, k, bias_slice, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+        q_decode_qt_row_slice(w, o, k0, kc, k, mut dst)
     }
     Tensor.from_vec(out_dims.view_of(), move out)?
 }
@@ -631,6 +2899,268 @@ priv fn tc_gguf_matmul_check(
     (move out_dims, rows, out_n, k)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn q_gguf_q4_0_block_vecs(raw: [u8], off: u64) -> (f32, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let d = std.f16.from_bits(std.bytes.load_u16_le(raw, off)).to_f32()
+    let packed = std.simd.u8x16.load(raw, off + 2)
+    let lo_u8 = packed & std.simd.u8x16.splat(0x0Fu8)
+    let hi_u8 = packed >> std.simd.u8x16.splat(4u8)
+    let bias8 = std.simd.i16x16.splat(8i16)
+    let (w0, w1) = q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_u8(lo_u8) - bias8)
+    let (w2, w3) = q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_u8(hi_u8) - bias8)
+    (d, w0, w1, w2, w3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_gguf_q8_0_block_vecs(raw: [u8], off: u64) -> (f32, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let d = std.f16.from_bits(std.bytes.load_u16_le(raw, off)).to_f32()
+    let (w0, w1) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(raw, off + 2))
+    let (w2, w3) = q_i8x16_to_f32x8_pair(std.simd.i8x16.load(raw, off + 18))
+    (d, w0, w1, w2, w3)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_gguf_decode_blocks(
+    raw: [u8],
+    row_off: u64,
+    b0: u64,
+    nb: u64,
+    is_q4: bool,
+    mut dst: [f32],
+) {
+    let block_bytes: u64 = if is_q4 { 18 } else { 34 }
+    assert nb * 32 <= dst.len() && row_off + (b0 + nb) * block_bytes <= raw.len()
+    if is_q4 {
+        for b in 0..nb {
+            let (d, w0, w1, w2, w3) = q_gguf_q4_0_block_vecs(raw, row_off + (b0 + b) * 18)
+            let dv = std.simd.f32x8.splat(d)
+            let o = b * 32
+            std.simd.f32x8.store_slice(w0 * dv, mut dst, o)
+            std.simd.f32x8.store_slice(w1 * dv, mut dst, o + 8)
+            std.simd.f32x8.store_slice(w2 * dv, mut dst, o + 16)
+            std.simd.f32x8.store_slice(w3 * dv, mut dst, o + 24)
+        }
+    } else {
+        for b in 0..nb {
+            let (d, w0, w1, w2, w3) = q_gguf_q8_0_block_vecs(raw, row_off + (b0 + b) * 34)
+            let dv = std.simd.f32x8.splat(d)
+            let o = b * 32
+            std.simd.f32x8.store_slice(w0 * dv, mut dst, o)
+            std.simd.f32x8.store_slice(w1 * dv, mut dst, o + 8)
+            std.simd.f32x8.store_slice(w2 * dv, mut dst, o + 16)
+            std.simd.f32x8.store_slice(w3 * dv, mut dst, o + 24)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn q_gguf_dot4(
+    x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>,
+    u0: simd<f32, 8>, u1: simd<f32, 8>, u2: simd<f32, 8>, u3: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let p0 = std.simd.f32x8.fma(x1, u1, x0 * u0)
+    let p1 = std.simd.f32x8.fma(x3, u3, x2 * u2)
+    p0 + p1
+}
+
+// Single-row (`rows == 1`) direct GGUF Q4_0 / Q8_0 GEMV: 4 output rows share loaded X blocks (0 traps).
+@inline(never)
+@overflow(wrap)
+priv fn q_gguf_gemv_1row(
+    x: [f32], raw: [u8], out_n: u64, blocks_per_row: u64, is_q4: bool, mut out: [f32],
+) {
+    let block_bytes: u64 = if is_q4 { 18 } else { 34 }
+    let row_bytes = blocks_per_row * block_bytes
+    assert blocks_per_row <= MAX_SIMD_LEN / 34 && x.len() >= blocks_per_row * 32
+    assert raw.len() >= out_n * row_bytes && out.len() >= out_n
+    let xs = x[0..blocks_per_row * 32]
+    let z = std.simd.f32x8.splat(0.0)
+    let o: u64 = 0
+    if is_q4 {
+        while o + 4 <= out_n {
+            let r0 = raw[o * row_bytes..(o + 1) * row_bytes]
+            let r1 = raw[(o + 1) * row_bytes..(o + 2) * row_bytes]
+            let r2 = raw[(o + 2) * row_bytes..(o + 3) * row_bytes]
+            let r3 = raw[(o + 3) * row_bytes..(o + 4) * row_bytes]
+            let a0 = z
+            let a1 = z
+            let a2 = z
+            let a3 = z
+            for b in 0..blocks_per_row {
+                let xb = b * 32
+                let bo = b * 18
+                let x0 = std.simd.f32x8.load_slice(xs, xb)
+                let x1 = std.simd.f32x8.load_slice(xs, xb + 8)
+                let x2 = std.simd.f32x8.load_slice(xs, xb + 16)
+                let x3 = std.simd.f32x8.load_slice(xs, xb + 24)
+                let (d0, u0, u1, u2, u3) = q_gguf_q4_0_block_vecs(r0, bo)
+                a0 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, u0, u1, u2, u3), std.simd.f32x8.splat(d0), a0)
+                let (d1, v0, v1, v2, v3) = q_gguf_q4_0_block_vecs(r1, bo)
+                a1 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, v0, v1, v2, v3), std.simd.f32x8.splat(d1), a1)
+                let (d2, p0, p1, p2, p3) = q_gguf_q4_0_block_vecs(r2, bo)
+                a2 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, p0, p1, p2, p3), std.simd.f32x8.splat(d2), a2)
+                let (d3, q0, q1, q2, q3) = q_gguf_q4_0_block_vecs(r3, bo)
+                a3 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, q0, q1, q2, q3), std.simd.f32x8.splat(d3), a3)
+            }
+            out[o] = std.simd.f32x8.reduce_add(a0)
+            out[o + 1] = std.simd.f32x8.reduce_add(a1)
+            out[o + 2] = std.simd.f32x8.reduce_add(a2)
+            out[o + 3] = std.simd.f32x8.reduce_add(a3)
+            o += 4
+        }
+    } else {
+        while o + 4 <= out_n {
+            let r0 = raw[o * row_bytes..(o + 1) * row_bytes]
+            let r1 = raw[(o + 1) * row_bytes..(o + 2) * row_bytes]
+            let r2 = raw[(o + 2) * row_bytes..(o + 3) * row_bytes]
+            let r3 = raw[(o + 3) * row_bytes..(o + 4) * row_bytes]
+            let a0 = z
+            let a1 = z
+            let a2 = z
+            let a3 = z
+            for b in 0..blocks_per_row {
+                let xb = b * 32
+                let bo = b * 34
+                let x0 = std.simd.f32x8.load_slice(xs, xb)
+                let x1 = std.simd.f32x8.load_slice(xs, xb + 8)
+                let x2 = std.simd.f32x8.load_slice(xs, xb + 16)
+                let x3 = std.simd.f32x8.load_slice(xs, xb + 24)
+                let (d0, u0, u1, u2, u3) = q_gguf_q8_0_block_vecs(r0, bo)
+                a0 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, u0, u1, u2, u3), std.simd.f32x8.splat(d0), a0)
+                let (d1, v0, v1, v2, v3) = q_gguf_q8_0_block_vecs(r1, bo)
+                a1 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, v0, v1, v2, v3), std.simd.f32x8.splat(d1), a1)
+                let (d2, p0, p1, p2, p3) = q_gguf_q8_0_block_vecs(r2, bo)
+                a2 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, p0, p1, p2, p3), std.simd.f32x8.splat(d2), a2)
+                let (d3, q0, q1, q2, q3) = q_gguf_q8_0_block_vecs(r3, bo)
+                a3 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, q0, q1, q2, q3), std.simd.f32x8.splat(d3), a3)
+            }
+            out[o] = std.simd.f32x8.reduce_add(a0)
+            out[o + 1] = std.simd.f32x8.reduce_add(a1)
+            out[o + 2] = std.simd.f32x8.reduce_add(a2)
+            out[o + 3] = std.simd.f32x8.reduce_add(a3)
+            o += 4
+        }
+    }
+    while o < out_n {
+        let r0 = raw[o * row_bytes..(o + 1) * row_bytes]
+        let a0 = z
+        for b in 0..blocks_per_row {
+            let xb = b * 32
+            let x0 = std.simd.f32x8.load_slice(xs, xb)
+            let x1 = std.simd.f32x8.load_slice(xs, xb + 8)
+            let x2 = std.simd.f32x8.load_slice(xs, xb + 16)
+            let x3 = std.simd.f32x8.load_slice(xs, xb + 24)
+            let (d0, u0, u1, u2, u3) = if is_q4 {
+                q_gguf_q4_0_block_vecs(r0, b * 18)
+            } else {
+                q_gguf_q8_0_block_vecs(r0, b * 34)
+            }
+            a0 = std.simd.f32x8.fma(q_gguf_dot4(x0, x1, x2, x3, u0, u1, u2, u3), std.simd.f32x8.splat(d0), a0)
+        }
+        out[o] = std.simd.f32x8.reduce_add(a0)
+        o += 1
+    }
+}
+
+// Multi-row direct GGUF Q4_0 / Q8_0 matmul for small `rows` or `out_n < 16`: up to 4 rows of X share each block.
+@inline(never)
+@overflow(wrap)
+priv fn q_gguf_gemm_small(
+    x: [f32], raw: [u8], rows: u64, out_n: u64, k: u64, blocks_per_row: u64, is_q4: bool, mut out: [f32],
+) {
+    let block_bytes: u64 = if is_q4 { 18 } else { 34 }
+    let row_bytes = blocks_per_row * block_bytes
+    assert x.len() >= rows * k && raw.len() >= out_n * row_bytes && out.len() >= rows * out_n
+    let z = std.simd.f32x8.splat(0.0)
+    let r: u64 = 0
+    while r + 4 <= rows {
+        let x0_base = r * k
+        let x1_base = (r + 1) * k
+        let x2_base = (r + 2) * k
+        let x3_base = (r + 3) * k
+        for o in 0..out_n {
+            let w_off = o * row_bytes
+            let a0 = z
+            let a1 = z
+            let a2 = z
+            let a3 = z
+            for b in 0..blocks_per_row {
+                let (d, u0, u1, u2, u3) = if is_q4 {
+                    q_gguf_q4_0_block_vecs(raw, w_off + b * 18)
+                } else {
+                    q_gguf_q8_0_block_vecs(raw, w_off + b * 34)
+                }
+                let dv = std.simd.f32x8.splat(d)
+                let kb = b * 32
+                let b0 = x0_base + kb
+                let s0 = std.simd.f32x8.fma(
+                    std.simd.f32x8.load_slice(x, b0 + 24), u3,
+                    std.simd.f32x8.fma(
+                        std.simd.f32x8.load_slice(x, b0 + 16), u2,
+                        std.simd.f32x8.fma(
+                            std.simd.f32x8.load_slice(x, b0 + 8), u1,
+                            std.simd.f32x8.load_slice(x, b0) * u0,
+                        ),
+                    ),
+                )
+                a0 = std.simd.f32x8.fma(s0, dv, a0)
+                let b1 = x1_base + kb
+                let s1 = std.simd.f32x8.fma(
+                    std.simd.f32x8.load_slice(x, b1 + 24), u3,
+                    std.simd.f32x8.fma(
+                        std.simd.f32x8.load_slice(x, b1 + 16), u2,
+                        std.simd.f32x8.fma(
+                            std.simd.f32x8.load_slice(x, b1 + 8), u1,
+                            std.simd.f32x8.load_slice(x, b1) * u0,
+                        ),
+                    ),
+                )
+                a1 = std.simd.f32x8.fma(s1, dv, a1)
+                let b2 = x2_base + kb
+                let s2 = std.simd.f32x8.fma(
+                    std.simd.f32x8.load_slice(x, b2 + 24), u3,
+                    std.simd.f32x8.fma(
+                        std.simd.f32x8.load_slice(x, b2 + 16), u2,
+                        std.simd.f32x8.fma(
+                            std.simd.f32x8.load_slice(x, b2 + 8), u1,
+                            std.simd.f32x8.load_slice(x, b2) * u0,
+                        ),
+                    ),
+                )
+                a2 = std.simd.f32x8.fma(s2, dv, a2)
+                let b3 = x3_base + kb
+                let s3 = std.simd.f32x8.fma(
+                    std.simd.f32x8.load_slice(x, b3 + 24), u3,
+                    std.simd.f32x8.fma(
+                        std.simd.f32x8.load_slice(x, b3 + 16), u2,
+                        std.simd.f32x8.fma(
+                            std.simd.f32x8.load_slice(x, b3 + 8), u1,
+                            std.simd.f32x8.load_slice(x, b3) * u0,
+                        ),
+                    ),
+                )
+                a3 = std.simd.f32x8.fma(s3, dv, a3)
+            }
+            out[r * out_n + o] = std.simd.f32x8.reduce_add(a0)
+            out[(r + 1) * out_n + o] = std.simd.f32x8.reduce_add(a1)
+            out[(r + 2) * out_n + o] = std.simd.f32x8.reduce_add(a2)
+            out[(r + 3) * out_n + o] = std.simd.f32x8.reduce_add(a3)
+        }
+        r += 4
+    }
+    while r < rows {
+        q_gguf_gemv_1row(
+            x[r * k..(r + 1) * k], raw, out_n, blocks_per_row, is_q4,
+            mut out[r * out_n..(r + 1) * out_n],
+        )
+        r += 1
+    }
+}
+
 priv fn tc_gguf_matmul(
     x: Tensor,
     w: GgufTensor,
@@ -645,32 +3175,35 @@ priv fn tc_gguf_matmul(
     let x_data = x.data()
     let out = Vec.filled(rows * out_n, 0.0f32)
 
-    for r in 0..rows {
-        let x_base = r * k
-        let o_base = r * out_n
-        for o in 0..out_n {
-            let w_row_off = o * row_bytes
-            let acc: f64 = 0.0
-            for b in 0..blocks_per_row {
-                let off = w_row_off + b * block_bytes
-                let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off)).to_f64()
-                let xb = x_base + b * 32
-                let bsum: f64 = 0.0
-                if is_q4 {
-                    for j in 0..16 {
-                        let packed = raw[off + 2 + j]
-                        let lo = ((packed & 0x0Fu8).to_i32() - 8).to_f64()
-                        let hi = ((packed >> 4).to_i32() - 8).to_f64()
-                        bsum += x_data[xb + j].to_f64() * lo + x_data[xb + j + 16].to_f64() * hi
-                    }
-                } else {
-                    for j in 0..32 {
-                        bsum += x_data[xb + j].to_f64() * raw[off + 2 + j].to_i8().to_f64()
-                    }
-                }
-                acc += bsum * d
+    if rows == 0 || out_n == 0 || k == 0 {
+        return Tensor.from_vec(out_dims.view_of(), move out)?
+    }
+    if rows == 1 {
+        q_gguf_gemv_1row(x_data, raw, out_n, blocks_per_row, is_q4, mut out.view_of_mut())
+        return Tensor.from_vec(out_dims.view_of(), move out)?
+    }
+    if rows < 6 || out_n < 16 {
+        q_gguf_gemm_small(x_data, raw, rows, out_n, k, blocks_per_row, is_q4, mut out.view_of_mut())
+        return Tensor.from_vec(out_dims.view_of(), move out)?
+    }
+    // Prefill / batched path: decode 16 rows x 4 GGML blocks (128 elems) into L1 panel -> 6x16 AVX2 FMA.
+    let wt_tmp: [f32; 2048] = [0.0; 2048]
+    let bp: [f32; 2048] = [0.0; 2048]
+    let out_mut = out.view_of_mut()
+    let last = out_n - 16
+    let panels = (out_n + 15) / 16
+    for panel in 0..panels {
+        let o0 = std.num.min(panel * 16, last)
+        let b0: u64 = 0
+        while b0 < blocks_per_row {
+            let nb = std.num.min(4, blocks_per_row - b0)
+            let kc = nb * 32
+            for lane in 0..16 {
+                q_gguf_decode_blocks(raw, (o0 + lane) * row_bytes, b0, nb, is_q4, mut wt_tmp[lane * kc..(lane + 1) * kc])
             }
-            out[o_base + o] = acc.to_f32()
+            q_transpose_16xkc(wt_tmp[0..kc * 16], kc, mut bp[0..kc * 16])
+            q_run_panel_16(x_data, k, rows, b0 * 32, kc, bp[0..kc * 16], mut out_mut, out_n, o0, b0 > 0, .None)
+            b0 += nb
         }
     }
     Tensor.from_vec(out_dims.view_of(), move out)?
@@ -745,41 +3278,55 @@ pub fn Graph.fake_quantize_symmetric_ste(
 
 // --- QLoRA NF4 (4-bit NormalFloat) and Double Quantization ---
 
-// Canonical 16-entry NormalFloat (NF4) quantization codebook (Dettmers et al., QLoRA).
-priv const NF4_TABLE: [f32; 16] = [
-    -1.0,
-    -0.6961928009986877,
-    -0.5250730514526367,
-    -0.39491748809814453,
-    -0.28444138169288635,
-    -0.18477343022823334,
-    -0.09105003625154495,
-    0.0,
-    0.07958029955625534,
-    0.16093020141124725,
-    0.24611230194568634,
-    0.33791524171829224,
-    0.44070982933044434,
-    0.5626170039176941,
-    0.7229568362236023,
-    1.0,
-]
-
 /// Returns the canonical 16-entry QLoRA NormalFloat4 (`NF4`) lookup table.
 pub fn nf4_codebook() -> [f32; 16] { NF4_TABLE }
 
+// Exact 4-step midpoint binary search matching nearest-entry linear scan bit-for-bit.
 @inline(always)
 priv fn nf4_encode_unit(v: f32) -> u8 {
-    let best: u64 = 0
-    let best_err = (v - NF4_TABLE[0]).abs()
-    for i in 1..16 {
-        let err = (v - NF4_TABLE[i]).abs()
-        if err < best_err {
-            best_err = err
-            best = i
-        }
-    }
-    best.to_u8()
+    if v > NF4_MID[7] {
+        if v > NF4_MID[11] {
+            if v > NF4_MID[13] {
+                if v > NF4_MID[14] { 15u8 } else { 14u8 }
+            } else if v > NF4_MID[12] { 13u8 } else { 12u8 }
+        } else if v > NF4_MID[9] {
+            if v > NF4_MID[10] { 11u8 } else { 10u8 }
+        } else if v > NF4_MID[8] { 9u8 } else { 8u8 }
+    } else if v > NF4_MID[3] {
+        if v > NF4_MID[5] {
+            if v > NF4_MID[6] { 7u8 } else { 6u8 }
+        } else if v > NF4_MID[4] { 5u8 } else { 4u8 }
+    } else if v > NF4_MID[1] {
+        if v > NF4_MID[2] { 3u8 } else { 2u8 }
+    } else if v > NF4_MID[0] { 1u8 } else { 0u8 }
+}
+
+// Branchless 8-wide AVX2 4-step binary search into the 16-entry NF4 codebook.
+@inline(always)
+@overflow(wrap)
+priv fn nf4_encode_f32x8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let m7 = v > std.simd.f32x8.splat(NF4_MID[7])
+    let t2 = std.simd.f32x8.select(m7, std.simd.f32x8.splat(NF4_MID[11]), std.simd.f32x8.splat(NF4_MID[3]))
+    let m2 = v > t2
+
+    let t3_lo = std.simd.f32x8.select(m2, std.simd.f32x8.splat(NF4_MID[5]), std.simd.f32x8.splat(NF4_MID[1]))
+    let t3_hi = std.simd.f32x8.select(m2, std.simd.f32x8.splat(NF4_MID[13]), std.simd.f32x8.splat(NF4_MID[9]))
+    let m3 = v > std.simd.f32x8.select(m7, t3_hi, t3_lo)
+
+    let t4_0 = std.simd.f32x8.select(m3, std.simd.f32x8.splat(NF4_MID[2]), std.simd.f32x8.splat(NF4_MID[0]))
+    let t4_1 = std.simd.f32x8.select(m3, std.simd.f32x8.splat(NF4_MID[6]), std.simd.f32x8.splat(NF4_MID[4]))
+    let t4_2 = std.simd.f32x8.select(m3, std.simd.f32x8.splat(NF4_MID[10]), std.simd.f32x8.splat(NF4_MID[8]))
+    let t4_3 = std.simd.f32x8.select(m3, std.simd.f32x8.splat(NF4_MID[14]), std.simd.f32x8.splat(NF4_MID[12]))
+    let t4_lo = std.simd.f32x8.select(m2, t4_1, t4_0)
+    let t4_hi = std.simd.f32x8.select(m2, t4_3, t4_2)
+    let m4 = v > std.simd.f32x8.select(m7, t4_hi, t4_lo)
+
+    let z = std.simd.i32x8.splat(0i32)
+    let b3 = std.simd.i32x8.select(m7, std.simd.i32x8.splat(8i32), z)
+    let b2 = std.simd.i32x8.select(m2, std.simd.i32x8.splat(4i32), z)
+    let b1 = std.simd.i32x8.select(m3, std.simd.i32x8.splat(2i32), z)
+    let b0 = std.simd.i32x8.select(m4, std.simd.i32x8.splat(1i32), z)
+    (b3 | b2) | (b1 | b0)
 }
 
 /// Second-level 8-bit quantization of FP32 block absmax scales (QLoRA double quantization).
@@ -807,32 +3354,103 @@ pub struct Nf4QuantizedTensor {
     priv scales: Nf4Scales
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn nf4_quant_aligned8(src: [f32], n8: u64, inv: f32, mut dst: [u8]) {
+    assert n8 <= MAX_SIMD_LEN && src.len() >= n8 && dst.len() >= n8 / 2
+    let inv_v = std.simd.f32x8.splat(inv)
+    let k: u64 = 0
+    let b: u64 = 0
+    while k + 16 <= n8 {
+        let c0 = nf4_encode_f32x8(std.simd.f32x8.load_slice(src, k) * inv_v)
+        let c1 = nf4_encode_f32x8(std.simd.f32x8.load_slice(src, k + 8) * inv_v)
+        q_store_16_nibbles_simd(c0, c1, mut dst, b)
+        k += 16
+        b += 8
+    }
+    while k < n8 {
+        let codes = nf4_encode_f32x8(std.simd.f32x8.load_slice(src, k) * inv_v)
+        q_store_i32x8_as_nibbles(codes, mut dst, b)
+        k += 8
+        b += 4
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn nf4_quantize_block_simd(
+    vals: [f32],
+    start: u64,
+    end: u64,
+    absmax: f32,
+    mut packed: [u8],
+) {
+    assert end <= MAX_SIMD_LEN && end <= vals.len() && (end + 1) / 2 <= packed.len()
+    let i = start
+    if absmax == 0.0 {
+        if i < end && (i & 1) != 0 {
+            q_write_nibble(mut packed, i, 7u8)
+            i += 1
+        }
+        let bi = i / 2
+        while i + 2 <= end {
+            packed[bi] = 0x77u8
+            i += 2
+            bi += 1
+        }
+        if i < end {
+            q_write_nibble(mut packed, i, 7u8)
+        }
+        return
+    }
+    let inv = (1.0 / absmax.to_f64()).to_f32()
+    if !inv.is_finite() {
+        while i < end {
+            q_write_nibble(mut packed, i, nf4_encode_unit(vals[i] / absmax))
+            i += 1
+        }
+        return
+    }
+    if i < end && (i & 1) != 0 {
+        q_write_nibble(mut packed, i, nf4_encode_unit(vals[i] * inv))
+        i += 1
+    }
+    let rem = end - i
+    let n8 = (rem / 8) * 8
+    let bi0 = i / 2
+    if n8 > 0 {
+        nf4_quant_aligned8(vals[i..i + n8], n8, inv, mut packed[bi0..bi0 + n8 / 2])
+        i += n8
+    }
+    let bi = i / 2
+    while i + 2 <= end {
+        let c0 = nf4_encode_unit(vals[i] * inv)
+        let c1 = nf4_encode_unit(vals[i + 1] * inv)
+        packed[bi] = c0 | (c1 << 4)
+        i += 2
+        bi += 1
+    }
+    if i < end {
+        q_write_nibble(mut packed, i, nf4_encode_unit(vals[i] * inv))
+    }
+}
+
 priv fn nf4_quantize_blocks(t: Tensor, block_size: u64) -> (Vec<u8>, Vec<f32>) fails { Error } {
     if block_size == 0 { fail .InvalidHyperparameter }
-    validate_finite_tensor(t)?
     let vals = t.data()
     let n = vals.len()
     let num_blocks = (n + block_size - 1) / block_size
     let scales: Vec<f32> = Vec.with_capacity(num_blocks)
     let packed: Vec<u8> = Vec.filled((n + 1) / 2, 0u8)
+    let packed_mut = packed.view_of_mut()
 
     for b in 0..num_blocks {
         let start = b * block_size
         let end = std.num.min(start + block_size, n)
-        let absmax: f32 = 0.0
-        for i in start..end {
-            let a = vals[i].abs()
-            if a > absmax { absmax = a }
-        }
+        let .Some((mn, mx)) = q_minmax_finite(vals[start..end]) else { fail .NonFinite }
+        let absmax = std.f32.max(mx, -mn)
         scales.push(absmax)
-        for i in start..end {
-            let code: u8 = if absmax == 0.0 {
-                7u8
-            } else {
-                nf4_encode_unit(vals[i] / absmax)
-            }
-            q_write_nibble(mut packed.view_of_mut(), i, code)
-        }
+        nf4_quantize_block_simd(vals, start, end, absmax, mut packed_mut)
     }
     (move packed, move scales)
 }
@@ -860,9 +3478,12 @@ priv fn nf4_double_quantize_scales(
         }
         let s2: f32 = if cmax == 0.0 { 0.0 } else { cmax / 127.0 }
         second_scales.push(s2)
+        let inv_s2 = if s2 == 0.0 { 0.0f32 } else { (1.0 / s2.to_f64()).to_f32() }
         for b in start..end {
             let q: i8 = if s2 == 0.0 {
                 0i8
+            } else if inv_s2.is_finite() {
+                ((scales[b] - offset) * inv_s2).round().clamp(-127.0, 127.0).to_i8()
             } else {
                 ((scales[b] - offset) / s2).round().clamp(-127.0, 127.0).to_i8()
             }
@@ -884,12 +3505,49 @@ priv fn nf4_scale_at(scales: Nf4Scales, block_idx: u64) -> f32 {
     }
 }
 
-@inline(always)
-priv fn nf4_nibble_at(raw: [u8], idx: u64) -> u64 { q_read_nibble(raw, idx).to_u64() }
-
-@inline(always)
-priv fn nf4_decode_elem(q: Nf4QuantizedTensor, idx: u64) -> f32 {
-    NF4_TABLE[nf4_nibble_at(q.data.view_of(), idx)] * nf4_scale_at(q.scales, idx / q.block_size)
+// Division-free NF4 slice decoder: walks block segments directly with pre-scaled 16-entry LUT.
+@inline(never)
+@overflow(wrap)
+priv fn nf4_decode_slice(q: Nf4QuantizedTensor, start_idx: u64, len: u64, mut dst: [f32]) {
+    if len == 0 { return }
+    let raw = q.data.view_of()
+    let bsize = q.block_size
+    let blk = start_idx / bsize
+    let rem_blk = bsize - (start_idx % bsize)
+    let pos: u64 = 0
+    match q.scales {
+        .Plain(s) => {
+            while pos < len {
+                let seg = std.num.min(rem_blk, len - pos)
+                q_dequant_nf4_seg(raw, start_idx + pos, seg, s[blk], mut dst[pos..pos + seg])
+                pos += seg
+                blk += 1
+                rem_blk = bsize
+            }
+        }
+        .DoubleQuant(dq) => {
+            let dqb = dq.dq_block_size
+            let sb = blk / dqb
+            let sb_rem = dqb - (blk % dqb)
+            let s2 = dq.second_scales[sb]
+            let off2 = dq.second_offset
+            while pos < len {
+                let seg = std.num.min(rem_blk, len - pos)
+                let sc_raw = off2 + dq.q_scales[blk].to_i8().to_f32() * s2
+                let sc = if sc_raw < 0.0 { 0.0 } else { sc_raw }
+                q_dequant_nf4_seg(raw, start_idx + pos, seg, sc, mut dst[pos..pos + seg])
+                pos += seg
+                blk += 1
+                rem_blk = bsize
+                sb_rem -= 1
+                if sb_rem == 0 && pos < len {
+                    sb += 1
+                    sb_rem = dqb
+                    s2 = dq.second_scales[sb]
+                }
+            }
+        }
+    }
 }
 
 /// Block-wise NF4 quantization with FP32 block scales and configurable `block_size`.
@@ -972,16 +3630,8 @@ pub fn Nf4QuantizedTensor.block_scale(q: Nf4QuantizedTensor, block_idx: u64) -> 
 /// Dequantizes an `Nf4QuantizedTensor` back into a dense `f32` `Tensor`.
 pub fn Nf4QuantizedTensor.dequantize(q: Nf4QuantizedTensor) -> Tensor {
     let n = q.count
-    let raw = q.data.view_of()
-    let values: Vec<f32> = Vec.with_capacity(n)
-    for b in 0..q.num_blocks {
-        let s = nf4_scale_at(q.scales, b)
-        let start = b * q.block_size
-        let end = std.num.min(start + q.block_size, n)
-        for i in start..end {
-            values.push(NF4_TABLE[nf4_nibble_at(raw, i)] * s)
-        }
-    }
+    let values = Vec.filled(n, 0.0f32)
+    nf4_decode_slice(q, 0, n, mut values.view_of_mut())
     Tensor { dims: q.dims.clone(), values }
 }
 
@@ -991,7 +3641,13 @@ pub fn Nf4QuantizedTensor.matmul_f32(
     q: Nf4QuantizedTensor,
     rhs: Tensor,
 ) -> Tensor fails { Error } {
-    q_matmul_f32_with(q.dims.view_of(), rhs) { r, t, k => nf4_decode_elem(q, r * k + t) }?
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.shape())?
+    let out_elems = elements(out_shape.view_of())?
+    let out = Vec.filled(out_elems, 0.0f32)
+    q_tiled_matmul_f32(m, k, n, rhs.data(), mut out.view_of_mut()) { r, k0, kc, mut dst =>
+        nf4_decode_slice(q, r * k + k0, kc, mut dst)
+    }
+    Tensor.from_vec(out_shape.view_of(), move out)?
 }
 
 /// Direct compressed NF4 × `F16` (`W4A16`) matrix multiplication `C = Q @ rhs`,
@@ -1000,7 +3656,14 @@ pub fn Nf4QuantizedTensor.matmul_f16(
     q: Nf4QuantizedTensor,
     rhs: TypedTensor,
 ) -> TypedTensor fails { Error } {
-    q_matmul_f16_with(q.dims.view_of(), rhs) { r, t, k => nf4_decode_elem(q, r * k + t) }?
+    if rhs.dtype != .F16 { fail .UnsupportedDType }
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.dims.view_of())?
+    let (_, out_bytes) = typed_layout(out_shape.view_of(), .F16)?
+    let out = Vec.filled(out_bytes, 0u8)
+    q_tiled_matmul_f16(m, k, n, rhs.bytes.view_of(), mut out.view_of_mut()) { r, k0, kc, mut dst =>
+        nf4_decode_slice(q, r * k + k0, kc, mut dst)
+    }
+    TypedTensor { dims: out_shape, dtype: .F16, bytes: out }
 }
 
 /// Direct compressed linear projection `Y = X @ Q^T + bias` for `[..., in_features]`
@@ -1015,31 +3678,12 @@ pub fn Nf4QuantizedTensor.linear_forward(
     let in_features = q.dims[1]
     let (out_dims, rows) = q_linear_layout(out_features, in_features, x.shape(), x.numel(), bias)?
     let out = Vec.filled(rows * out_features, 0.0f32)
-    let x_data = x.data()
-    let raw = q.data.view_of()
-    let bsize = q.block_size
-
-    for r in 0..rows {
-        let x_base = r * in_features
-        let o_base = r * out_features
-        for o in 0..out_features {
-            let w_base = o * in_features
-            let acc: f64 = 0.0
-            let cached_blk: u64 = std.u64.MAX
-            let cached_scale: f64 = 0.0
-            for k in 0..in_features {
-                let idx = w_base + k
-                let blk = idx / bsize
-                if blk != cached_blk {
-                    cached_blk = blk
-                    cached_scale = nf4_scale_at(q.scales, blk).to_f64()
-                }
-                let wv = NF4_TABLE[nf4_nibble_at(raw, idx)].to_f64() * cached_scale
-                acc += x_data[x_base + k].to_f64() * wv
-            }
-            let val = if bias is .Some(b) { acc + b.data()[o].to_f64() } else { acc }
-            out[o_base + o] = val.to_f32()
-        }
+    let bias_slice: Option<[f32]> = match bias {
+        .Some(b) => .Some(b.data())
+        .None => .None
+    }
+    q_tiled_project_f32(x.data(), rows, out_features, in_features, bias_slice, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+        nf4_decode_slice(q, o * in_features + k0, kc, mut dst)
     }
     Tensor.from_vec(out_dims.view_of(), move out)?
 }
@@ -1090,11 +3734,155 @@ pub fn awq_compute_channel_scales(
         raw.push(s)
     }
     let norm = (min_v.to_f64() * max_v.to_f64()).sqrt()
+    let inv_norm = 1.0 / norm
     let out: Vec<f32> = Vec.with_capacity(raw.len())
     for s in raw {
-        out.push((s.to_f64() / norm).to_f32())
+        out.push((s.to_f64() * inv_norm).to_f32())
     }
     out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gq_quant_u4_aligned8(
+    src: [f32],
+    cs_opt: Option<[f32]>,
+    n8: u64,
+    inv_f32: f32,
+    zp_i: i32,
+    mut dst: [u8],
+) {
+    assert n8 <= MAX_SIMD_LEN && src.len() >= n8 && dst.len() >= n8 / 2
+    let inv_v = std.simd.f32x8.splat(inv_f32)
+    let lo_v = std.simd.f32x8.splat((-zp_i).to_f32())
+    let hi_v = std.simd.f32x8.splat((15 - zp_i).to_f32())
+    let zp_v = std.simd.i32x8.splat(zp_i)
+    let p: u64 = 0
+    let b: u64 = 0
+    if cs_opt is .Some(cs) {
+        assert cs.len() >= n8
+        while p + 16 <= n8 {
+            let v0 = std.simd.f32x8.load_slice(src, p) * std.simd.f32x8.load_slice(cs, p)
+            let v1 = std.simd.f32x8.load_slice(src, p + 8) * std.simd.f32x8.load_slice(cs, p + 8)
+            let cl0 = std.simd.f32x8.min(std.simd.f32x8.max(v0 * inv_v, lo_v), hi_v)
+            let cl1 = std.simd.f32x8.min(std.simd.f32x8.max(v1 * inv_v, lo_v), hi_v)
+            q_store_16_nibbles_simd(q_round_clamped_f32x8(cl0) + zp_v, q_round_clamped_f32x8(cl1) + zp_v, mut dst, b)
+            p += 16
+            b += 8
+        }
+        while p < n8 {
+            let v = std.simd.f32x8.load_slice(src, p) * std.simd.f32x8.load_slice(cs, p)
+            let clamped = std.simd.f32x8.min(std.simd.f32x8.max(v * inv_v, lo_v), hi_v)
+            q_store_i32x8_as_nibbles(q_round_clamped_f32x8(clamped) + zp_v, mut dst, b)
+            p += 8
+            b += 4
+        }
+    } else {
+        while p + 16 <= n8 {
+            let v0 = std.simd.f32x8.load_slice(src, p)
+            let v1 = std.simd.f32x8.load_slice(src, p + 8)
+            let cl0 = std.simd.f32x8.min(std.simd.f32x8.max(v0 * inv_v, lo_v), hi_v)
+            let cl1 = std.simd.f32x8.min(std.simd.f32x8.max(v1 * inv_v, lo_v), hi_v)
+            q_store_16_nibbles_simd(q_round_clamped_f32x8(cl0) + zp_v, q_round_clamped_f32x8(cl1) + zp_v, mut dst, b)
+            p += 16
+            b += 8
+        }
+        while p < n8 {
+            let v = std.simd.f32x8.load_slice(src, p)
+            let clamped = std.simd.f32x8.min(std.simd.f32x8.max(v * inv_v, lo_v), hi_v)
+            q_store_i32x8_as_nibbles(q_round_clamped_f32x8(clamped) + zp_v, mut dst, b)
+            p += 8
+            b += 4
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gq_quant_u4_seg_simd(
+    vals: [f32],
+    col_mul: Option<[f32]>,
+    rbase: u64,
+    k_start: u64,
+    k_end: u64,
+    scale: f32,
+    zp: u8,
+    mut qweight: [u8],
+) {
+    assert rbase + k_end <= MAX_SIMD_LEN && rbase + k_end <= vals.len() && (rbase + k_end + 1) / 2 <= qweight.len()
+    let inv_f64 = 1.0 / scale.to_f64()
+    let inv_f32 = inv_f64.to_f32()
+    let zp_i = zp.to_i32()
+    let zp_f64 = zp.to_f64()
+    let k = k_start
+    if !inv_f32.is_finite() {
+        while k < k_end {
+            let idx = rbase + k
+            let v = if col_mul is .Some(cm) { vals[idx] * cm[k] } else { vals[idx] }
+            let q = ((v.to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            q_write_nibble(mut qweight, idx, q)
+            k += 1
+        }
+        return
+    }
+    if k < k_end && ((rbase + k) & 1) != 0 {
+        let idx = rbase + k
+        let v = if col_mul is .Some(cm) { vals[idx] * cm[k] } else { vals[idx] }
+        let q = ((v.to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+        q_write_nibble(mut qweight, idx, q)
+        k += 1
+    }
+    let rem = k_end - k
+    let n8 = (rem / 8) * 8
+    let bi0 = (rbase + k) / 2
+    if col_mul is .Some(cm) {
+        if n8 > 0 {
+            gq_quant_u4_aligned8(
+                vals[rbase + k..rbase + k + n8], .Some(cm[k..k + n8]), n8, inv_f32, zp_i,
+                mut qweight[bi0..bi0 + n8 / 2],
+            )
+            k += n8
+        }
+        let bi = (rbase + k) / 2
+        while k + 2 <= k_end {
+            let idx = rbase + k
+            let v0 = vals[idx] * cm[k]
+            let v1 = vals[idx + 1] * cm[k + 1]
+            let q0 = ((v0.to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            let q1 = ((v1.to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            qweight[bi] = q0 | (q1 << 4)
+            k += 2
+            bi += 1
+        }
+        if k < k_end {
+            let idx = rbase + k
+            let v = vals[idx] * cm[k]
+            let q = ((v.to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            q_write_nibble(mut qweight, idx, q)
+        }
+    } else {
+        if n8 > 0 {
+            gq_quant_u4_aligned8(
+                vals[rbase + k..rbase + k + n8], .None, n8, inv_f32, zp_i,
+                mut qweight[bi0..bi0 + n8 / 2],
+            )
+            k += n8
+        }
+        let bi = (rbase + k) / 2
+        while k + 2 <= k_end {
+            let idx = rbase + k
+            let q0 = ((vals[idx].to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            let q1 = ((vals[idx + 1].to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            qweight[bi] = q0 | (q1 << 4)
+            k += 2
+            bi += 1
+        }
+        if k < k_end {
+            let idx = rbase + k
+            let q = ((vals[idx].to_f64() * inv_f64).round() + zp_f64).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            q_write_nibble(mut qweight, idx, q)
+        }
+    }
 }
 
 priv fn gq_quantize_rows_u4(
@@ -1117,9 +3905,50 @@ priv fn gq_quantize_rows_u4(
     let qweight = Vec.filled((total + 1) / 2, 0u8)
     let scales = Vec.filled(out_features * num_groups, 1.0f32)
     let zeros = Vec.filled(out_features * num_groups, 0u8)
+    let qw_mut = qweight.view_of_mut()
+
+    // Fast contiguous-group path (g_idx is .None): zero per-element division, fused SIMD min/max + quantize.
+    if g_idx.is_none() {
+        for o in 0..out_features {
+            let rbase = o * in_features
+            let sbase = o * num_groups
+            for g in 0..num_groups {
+                let k_start = g * group_size
+                let k_end = std.num.min(k_start + group_size, in_features)
+                let mm = if col_mul is .Some(cm) {
+                    q_minmax_mul_finite(vals[rbase + k_start..rbase + k_end], cm[k_start..k_end])
+                } else {
+                    q_minmax_finite(vals[rbase + k_start..rbase + k_end])
+                }
+                let .Some((mn, mx)) = mm else { fail .NonFinite }
+                let rmin = std.f32.min(mn, 0.0).to_f64()
+                let rmax = std.f32.max(mx, 0.0).to_f64()
+                let span = rmax - rmin
+                let scale_f32 = (span / 15.0).to_f32()
+                let degenerate = span == 0.0 || scale_f32 == 0.0
+                let scale: f32 = if degenerate { 1.0 } else { scale_f32 }
+                let zp: u8 = if degenerate {
+                    0u8
+                } else {
+                    (-rmin / scale.to_f64()).round().clamp(0.0, 15.0).to_u8()
+                }
+                scales[sbase + g] = scale
+                zeros[sbase + g] = zp
+                if !degenerate {
+                    gq_quant_u4_seg_simd(vals, col_mul, rbase, k_start, k_end, scale, zp, mut qw_mut)
+                }
+            }
+        }
+        return (move qweight, move scales, move zeros, num_groups)
+    }
+
+    // Permuted g_idx path (GPTQ act_order).
+    let .Some(gi) = g_idx else { fail .InvalidHyperparameter }
     let g_min = Vec.filled(num_groups, 0.0f32)
     let g_max = Vec.filled(num_groups, 0.0f32)
     let g_has = Vec.filled(num_groups, false)
+    let inv_sc = Vec.filled(num_groups, 1.0f64)
+    let zp_f = Vec.filled(num_groups, 0.0f64)
 
     for o in 0..out_features {
         for g in 0..num_groups {
@@ -1131,7 +3960,7 @@ priv fn gq_quantize_rows_u4(
         for k in 0..in_features {
             let v = if col_mul is .Some(cm) { vals[rbase + k] * cm[k] } else { vals[rbase + k] }
             if !v.is_finite() { fail .NonFinite }
-            let g = if g_idx is .Some(gi) { gi[k] } else { k / group_size }
+            let g = gi[k]
             if !g_has[g] {
                 g_min[g] = v
                 g_max[g] = v
@@ -1146,6 +3975,8 @@ priv fn gq_quantize_rows_u4(
             if !g_has[g] {
                 scales[sbase + g] = 1.0
                 zeros[sbase + g] = 0u8
+                inv_sc[g] = 1.0
+                zp_f[g] = 0.0
                 continue
             }
             let rmin = std.f32.min(g_min[g], 0.0).to_f64()
@@ -1160,15 +3991,15 @@ priv fn gq_quantize_rows_u4(
             }
             scales[sbase + g] = scale
             zeros[sbase + g] = zp
+            inv_sc[g] = 1.0 / scale.to_f64()
+            zp_f[g] = zp.to_f64()
         }
         for k in 0..in_features {
             let idx = rbase + k
             let v = if col_mul is .Some(cm) { vals[idx] * cm[k] } else { vals[idx] }
-            let g = if g_idx is .Some(gi) { gi[k] } else { k / group_size }
-            let scale = scales[sbase + g].to_f64()
-            let zp = zeros[sbase + g].to_f64()
-            let q = ((v.to_f64() / scale).round() + zp).clamp(0.0, 15.0).to_u8() & 0x0Fu8
-            q_write_nibble(mut qweight.view_of_mut(), idx, q)
+            let g = gi[k]
+            let q = ((v.to_f64() * inv_sc[g]).round() + zp_f[g]).clamp(0.0, 15.0).to_u8() & 0x0Fu8
+            q_write_nibble(mut qw_mut, idx, q)
         }
     }
     (move qweight, move scales, move zeros, num_groups)
@@ -1247,7 +4078,6 @@ pub fn GroupQuantizedTensor.quantize_gptq(
     if weight_out_in.rank() != 2 {
         fail .RankMismatch { expected: 2, actual: weight_out_in.rank() }
     }
-    validate_finite_tensor(weight_out_in)?
     let out_features = weight_out_in.shape()[0]
     let in_features = weight_out_in.shape()[1]
     let (qweight, scales, zeros, num_groups) = gq_quantize_rows_u4(
@@ -1320,7 +4150,6 @@ pub fn GroupQuantizedTensor.quantize_awq(
     if weight_out_in.rank() != 2 {
         fail .RankMismatch { expected: 2, actual: weight_out_in.rank() }
     }
-    validate_finite_tensor(weight_out_in)?
     let out_features = weight_out_in.shape()[0]
     let in_features = weight_out_in.shape()[1]
     let inv_act: Option<Vec<f32>> = match channel_scales {
@@ -1367,18 +4196,207 @@ pub fn GroupQuantizedTensor.memory_bytes(q: GroupQuantizedTensor) -> u64 {
 }
 
 @inline(always)
-priv fn gq_decode_unscaled(q: GroupQuantizedTensor, row: u64, col: u64, cols: u64) -> f32 {
-    let nib = q_read_nibble(q.qweight.view_of(), row * cols + col)
-    let g = if q.g_idx is .Some(gi) { gi[col] } else { col / q.group_size }
-    let meta_idx = row * q.num_groups + g
-    let zp = q.zeros[meta_idx].to_i32()
-    (nib.to_i32() - zp).to_f32() * q.scales[meta_idx]
+@overflow(wrap)
+priv fn gq_decode_u4_aligned32(
+    src: [u8],
+    n32: u64,
+    scale: f32,
+    zp: i32,
+    cs_opt: Option<[f32]>,
+    mut out: [f32],
+) {
+    assert n32 <= MAX_SIMD_LEN && src.len() >= n32 / 2 && out.len() >= n32
+    let sv = std.simd.f32x8.splat(scale)
+    let zp16 = std.simd.i16x16.splat(zp.to_i16())
+    let k: u64 = 0
+    let b: u64 = 0
+    if cs_opt is .Some(cs) {
+        assert cs.len() >= n32
+        while k < n32 {
+            let (n0, n1) = q_unpack_32_nibbles(std.simd.u8x16.load(src, b))
+            let (f0, f1) = q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_u8(n0) - zp16)
+            let (f2, f3) = q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_u8(n1) - zp16)
+            std.simd.f32x8.store_slice(f0 * sv * std.simd.f32x8.load_slice(cs, k), mut out, k)
+            std.simd.f32x8.store_slice(f1 * sv * std.simd.f32x8.load_slice(cs, k + 8), mut out, k + 8)
+            std.simd.f32x8.store_slice(f2 * sv * std.simd.f32x8.load_slice(cs, k + 16), mut out, k + 16)
+            std.simd.f32x8.store_slice(f3 * sv * std.simd.f32x8.load_slice(cs, k + 24), mut out, k + 24)
+            k += 32
+            b += 16
+        }
+    } else {
+        while k < n32 {
+            let (n0, n1) = q_unpack_32_nibbles(std.simd.u8x16.load(src, b))
+            let (f0, f1) = q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_u8(n0) - zp16)
+            let (f2, f3) = q_i16x16_to_f32x8_pair(std.simd.i16x16.widen_u8(n1) - zp16)
+            std.simd.f32x8.store_slice(f0 * sv, mut out, k)
+            std.simd.f32x8.store_slice(f1 * sv, mut out, k + 8)
+            std.simd.f32x8.store_slice(f2 * sv, mut out, k + 16)
+            std.simd.f32x8.store_slice(f3 * sv, mut out, k + 24)
+            k += 32
+            b += 16
+        }
+    }
 }
 
-@inline(always)
-priv fn gq_decode_effective(q: GroupQuantizedTensor, row: u64, col: u64, cols: u64) -> f32 {
-    let raw = gq_decode_unscaled(q, row, col, cols)
-    if q.act_scales is .Some(asc) { raw * asc[col] } else { raw }
+// Fast SIMD unsigned 4-bit group segment decode: `(nib - zp) * scale` (optionally `* asc[col]`).
+@inline(never)
+@overflow(wrap)
+priv fn gq_decode_u4_seg(
+    raw: [u8],
+    start_idx: u64,
+    len: u64,
+    scale: f32,
+    zp: i32,
+    asc_opt: Option<[f32]>,
+    col_start: u64,
+    mut dst: [f32],
+) {
+    assert len <= MAX_SIMD_LEN && dst.len() >= len
+    if len == 0 { return }
+    let pos: u64 = 0
+    let idx = start_idx
+    if (idx & 1) != 0 {
+        let nib = ((raw[idx / 2] >> 4) & 0x0Fu8).to_i32()
+        let v = (nib - zp).to_f32() * scale
+        dst[0] = if asc_opt is .Some(asc) { v * asc[col_start] } else { v }
+        pos = 1
+        idx += 1
+    }
+    let rem = len - pos
+    let n32 = (rem / 32) * 32
+    let bi0 = idx / 2
+    if asc_opt is .Some(asc) {
+        if n32 > 0 {
+            gq_decode_u4_aligned32(
+                raw[bi0..bi0 + n32 / 2], n32, scale, zp,
+                .Some(asc[col_start + pos..col_start + pos + n32]),
+                mut dst[pos..pos + n32],
+            )
+            pos += n32
+            idx += n32
+        }
+        let bi = idx / 2
+        while pos + 2 <= len {
+            let byte = raw[bi]
+            let c0 = col_start + pos
+            dst[pos] = ((byte & 0x0Fu8).to_i32() - zp).to_f32() * scale * asc[c0]
+            dst[pos + 1] = ((byte >> 4).to_i32() - zp).to_f32() * scale * asc[c0 + 1]
+            pos += 2
+            bi += 1
+        }
+        if pos < len {
+            let nib = (raw[bi] & 0x0Fu8).to_i32()
+            dst[pos] = (nib - zp).to_f32() * scale * asc[col_start + pos]
+        }
+    } else {
+        if n32 > 0 {
+            gq_decode_u4_aligned32(
+                raw[bi0..bi0 + n32 / 2], n32, scale, zp, .None,
+                mut dst[pos..pos + n32],
+            )
+            pos += n32
+            idx += n32
+        }
+        let bi = idx / 2
+        while pos + 2 <= len {
+            let byte = raw[bi]
+            dst[pos] = ((byte & 0x0Fu8).to_i32() - zp).to_f32() * scale
+            dst[pos + 1] = ((byte >> 4).to_i32() - zp).to_f32() * scale
+            pos += 2
+            bi += 1
+        }
+        if pos < len {
+            let nib = (raw[bi] & 0x0Fu8).to_i32()
+            dst[pos] = (nib - zp).to_f32() * scale
+        }
+    }
+}
+
+// Decodes a row slice `q[row, k0..k0+kc]` into `dst[0..kc]` without per-element group division.
+@inline(never)
+@overflow(wrap)
+priv fn gq_decode_row_slice(
+    q: GroupQuantizedTensor,
+    row: u64,
+    k0: u64,
+    kc: u64,
+    apply_act: bool,
+    mut dst: [f32],
+) {
+    if kc == 0 { return }
+    let cols = q.dims[1]
+    let raw = q.qweight.view_of()
+    let sbase = row * q.num_groups
+    let rbase = row * cols
+    let asc_opt: Option<[f32]> = if apply_act {
+        match q.act_scales {
+            .Some(asc) => .Some(asc.view_of())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    if q.g_idx.is_none() {
+        let gsize = q.group_size
+        let g = k0 / gsize
+        let rem_g = gsize - (k0 % gsize)
+        let pos: u64 = 0
+        while pos < kc {
+            let seg = std.num.min(rem_g, kc - pos)
+            let meta = sbase + g
+            let sc = q.scales[meta]
+            let zp = q.zeros[meta].to_i32()
+            gq_decode_u4_seg(
+                raw, rbase + k0 + pos, seg, sc, zp, asc_opt, k0 + pos,
+                mut dst[pos..pos + seg],
+            )
+            pos += seg
+            g += 1
+            rem_g = gsize
+        }
+        return
+    }
+
+    // Permuted g_idx path: hoist row metadata slices and unpack byte pairs directly.
+    let .Some(gi_vec) = q.g_idx else { return }
+    let gi = gi_vec.view_of()
+    let row_sc = q.scales[sbase..sbase + q.num_groups]
+    let row_zp = q.zeros[sbase..sbase + q.num_groups]
+    let pos: u64 = 0
+    let idx = rbase + k0
+    if (idx & 1) != 0 {
+        let g0 = gi[k0]
+        let nib = ((raw[idx / 2] >> 4) & 0x0Fu8).to_i32()
+        let v = (nib - row_zp[g0].to_i32()).to_f32() * row_sc[g0]
+        dst[0] = if asc_opt is .Some(asc) { v * asc[k0] } else { v }
+        pos = 1
+        idx += 1
+    }
+    let bi = idx / 2
+    while pos + 2 <= kc {
+        let byte = raw[bi]
+        let c0 = k0 + pos
+        let g0 = gi[c0]
+        let g1 = gi[c0 + 1]
+        let v0 = ((byte & 0x0Fu8).to_i32() - row_zp[g0].to_i32()).to_f32() * row_sc[g0]
+        let v1 = ((byte >> 4).to_i32() - row_zp[g1].to_i32()).to_f32() * row_sc[g1]
+        if asc_opt is .Some(asc) {
+            dst[pos] = v0 * asc[c0]
+            dst[pos + 1] = v1 * asc[c0 + 1]
+        } else {
+            dst[pos] = v0
+            dst[pos + 1] = v1
+        }
+        pos += 2
+        bi += 1
+    }
+    if pos < kc {
+        let c0 = k0 + pos
+        let g0 = gi[c0]
+        let v0 = ((raw[bi] & 0x0Fu8).to_i32() - row_zp[g0].to_i32()).to_f32() * row_sc[g0]
+        dst[pos] = if asc_opt is .Some(asc) { v0 * asc[c0] } else { v0 }
+    }
 }
 
 /// Dequantizes a `GroupQuantizedTensor` back into its effective `[out_features, in_features]` `f32` `Tensor`
@@ -1386,11 +4404,11 @@ priv fn gq_decode_effective(q: GroupQuantizedTensor, row: u64, col: u64, cols: u
 pub fn GroupQuantizedTensor.dequantize(q: GroupQuantizedTensor) -> Tensor {
     let rows = q.dims[0]
     let cols = q.dims[1]
-    let values: Vec<f32> = Vec.with_capacity(rows * cols)
+    let values = Vec.filled(rows * cols, 0.0f32)
+    let dst = values.view_of_mut()
     for r in 0..rows {
-        for c in 0..cols {
-            values.push(gq_decode_effective(q, r, c, cols))
-        }
+        let base = r * cols
+        gq_decode_row_slice(q, r, 0, cols, true, mut dst[base..base + cols])
     }
     Tensor { dims: q.dims.clone(), values }
 }
@@ -1401,7 +4419,13 @@ pub fn GroupQuantizedTensor.matmul_f32(
     q: GroupQuantizedTensor,
     rhs: Tensor,
 ) -> Tensor fails { Error } {
-    q_matmul_f32_with(q.dims.view_of(), rhs) { r, t, k => gq_decode_effective(q, r, t, k) }?
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.shape())?
+    let out_elems = elements(out_shape.view_of())?
+    let out = Vec.filled(out_elems, 0.0f32)
+    q_tiled_matmul_f32(m, k, n, rhs.data(), mut out.view_of_mut()) { r, k0, kc, mut dst =>
+        gq_decode_row_slice(q, r, k0, kc, true, mut dst)
+    }
+    Tensor.from_vec(out_shape.view_of(), move out)?
 }
 
 /// Direct group-wise W4A16 matrix multiplication `C = Q @ rhs` (`q`: `[m, k]`, `rhs`: `F16` `[k]` or `[k, n]`),
@@ -1410,7 +4434,33 @@ pub fn GroupQuantizedTensor.matmul_f16(
     q: GroupQuantizedTensor,
     rhs: TypedTensor,
 ) -> TypedTensor fails { Error } {
-    q_matmul_f16_with(q.dims.view_of(), rhs) { r, t, k => gq_decode_effective(q, r, t, k) }?
+    if rhs.dtype != .F16 { fail .UnsupportedDType }
+    let (m, k, n, out_shape) = tc_q_matmul_layout(q.dims.view_of(), rhs.dims.view_of())?
+    let (_, out_bytes) = typed_layout(out_shape.view_of(), .F16)?
+    let out = Vec.filled(out_bytes, 0u8)
+    q_tiled_matmul_f16(m, k, n, rhs.bytes.view_of(), mut out.view_of_mut()) { r, k0, kc, mut dst =>
+        gq_decode_row_slice(q, r, k0, kc, true, mut dst)
+    }
+    TypedTensor { dims: out_shape, dtype: .F16, bytes: out }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn q_scale_rows_f32(x: [f32], asc: [f32], rows: u64, k: u64, mut dst: [f32]) {
+    assert rows * k <= MAX_SIMD_LEN && x.len() >= rows * k && asc.len() >= k && dst.len() >= rows * k
+    for r in 0..rows {
+        let base = r * k
+        let i: u64 = 0
+        while i + 8 <= k {
+            let v = std.simd.f32x8.load_slice(x, base + i) * std.simd.f32x8.load_slice(asc, i)
+            std.simd.f32x8.store_slice(v, mut dst, base + i)
+            i += 8
+        }
+        while i < k {
+            dst[base + i] = x[base + i] * asc[i]
+            i += 1
+        }
+    }
 }
 
 /// Direct group-wise W4A32 linear projection `Y = X @ Q^T + bias` for `[..., in_features]`,
@@ -1424,24 +4474,19 @@ pub fn GroupQuantizedTensor.project_f32(
     let in_features = q.dims[1]
     let (out_dims, rows) = q_linear_layout(out_features, in_features, x.shape(), x.numel(), bias)?
     let out = Vec.filled(rows * out_features, 0.0f32)
-    let x_data = x.data()
-    let x_row = Vec.filled(in_features, 0.0f64)
-
-    for r in 0..rows {
-        let x_base = r * in_features
-        let o_base = r * out_features
-        if q.act_scales is .Some(asc) {
-            for k in 0..in_features { x_row[k] = x_data[x_base + k].to_f64() * asc[k].to_f64() }
-        } else {
-            for k in 0..in_features { x_row[k] = x_data[x_base + k].to_f64() }
+    let bias_slice: Option<[f32]> = match bias {
+        .Some(b) => .Some(b.data())
+        .None => .None
+    }
+    if q.act_scales is .Some(asc) {
+        let x_scaled = Vec.filled(rows * in_features, 0.0f32)
+        q_scale_rows_f32(x.data(), asc.view_of(), rows, in_features, mut x_scaled.view_of_mut())
+        q_tiled_project_f32(x_scaled.view_of(), rows, out_features, in_features, bias_slice, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+            gq_decode_row_slice(q, o, k0, kc, false, mut dst)
         }
-        for o in 0..out_features {
-            let acc: f64 = 0.0
-            for k in 0..in_features {
-                acc += x_row[k] * gq_decode_unscaled(q, o, k, in_features).to_f64()
-            }
-            let val = if bias is .Some(b) { acc + b.data()[o].to_f64() } else { acc }
-            out[o_base + o] = val.to_f32()
+    } else {
+        q_tiled_project_f32(x.data(), rows, out_features, in_features, bias_slice, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+            gq_decode_row_slice(q, o, k0, kc, false, mut dst)
         }
     }
     Tensor.from_vec(out_dims.view_of(), move out)?
@@ -1460,32 +4505,30 @@ pub fn GroupQuantizedTensor.project_f16(
     let in_features = q.dims[1]
     let (out_dims, rows) = q_linear_layout(out_features, in_features, x.shape(), x.numel(), bias)?
     let (_, out_bytes) = typed_layout(out_dims.view_of(), .F16)?
-    let out: Vec<u8> = Vec.with_capacity(out_bytes)
+    let out_f16 = Vec.filled(out_bytes, 0u8)
     let xb = x.bytes.view_of()
-    let x_row = Vec.filled(in_features, 0.0f32)
-
-    for r in 0..rows {
-        let x_base = r * in_features
-        if q.act_scales is .Some(asc) {
-            for k in 0..in_features {
-                let xv = f16_bits_to_f32(std.bytes.load_u16_le(xb, (x_base + k) * 2))
-                x_row[k] = xv * asc[k]
-            }
-        } else {
-            for k in 0..in_features {
-                x_row[k] = f16_bits_to_f32(std.bytes.load_u16_le(xb, (x_base + k) * 2))
-            }
-        }
-        for o in 0..out_features {
-            let acc: f32 = 0.0
-            for k in 0..in_features {
-                acc += x_row[k] * gq_decode_unscaled(q, o, k, in_features)
-            }
-            let val = if bias is .Some(b) { acc + b.data()[o] } else { acc }
-            out.push_u16_le(f32_to_f16_bits(val))
-        }
+    let bias_slice: Option<[f32]> = match bias {
+        .Some(b) => .Some(b.data())
+        .None => .None
     }
-    TypedTensor { dims: out_dims, dtype: .F16, bytes: out }
+
+    let x_f32 = Vec.filled(rows * in_features, 0.0f32)
+    let xf_mut = x_f32.view_of_mut()
+    if q.act_scales is .Some(asc) {
+        let asc_v = asc.view_of()
+        for r in 0..rows {
+            let base = r * in_features
+            q_f16_mul_to_f32_row(xb, base, asc_v, mut xf_mut[base..base + in_features], in_features)
+        }
+    } else {
+        q_f16_to_f32_row(xb, 0, mut xf_mut, rows * in_features)
+    }
+    let out_f32 = Vec.filled(rows * out_features, 0.0f32)
+    q_tiled_project_f32(x_f32.view_of(), rows, out_features, in_features, bias_slice, mut out_f32.view_of_mut()) { o, k0, kc, mut dst =>
+        gq_decode_row_slice(q, o, k0, kc, false, mut dst)
+    }
+    q_f32_to_f16_row(out_f32.view_of(), mut out_f16.view_of_mut(), 0, rows * out_features)
+    TypedTensor { dims: out_dims, dtype: .F16, bytes: out_f16 }
 }
 
 /// Eager group-wise 4-bit quantized linear layer (`y = x @ W + b`) supporting GPTQ
