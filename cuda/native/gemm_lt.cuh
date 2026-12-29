@@ -89,6 +89,14 @@ class CublasLtEngine {
         return CUBLAS_STATUS_SUCCESS;
     }
 
+    static void destroy_descs(cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t lB,
+                              cublasLtMatrixLayout_t lA, cublasLtMatrixLayout_t lC) {
+        if (lC) cublasLtMatrixLayoutDestroy(lC);
+        if (lA) cublasLtMatrixLayoutDestroy(lA);
+        if (lB) cublasLtMatrixLayoutDestroy(lB);
+        if (desc) cublasLtMatmulDescDestroy(desc);
+    }
+
     const CachedAlgo &lookup_or_tune(const Key &key, cublasLtMatmulDesc_t desc,
                                      cublasLtMatrixLayout_t lB, cublasLtMatrixLayout_t lA,
                                      cublasLtMatrixLayout_t lC,
@@ -199,10 +207,7 @@ public:
         cublasLtMatrixLayout_t lB = nullptr, lA = nullptr, lC = nullptr;
         const cublasStatus_t st = create_descs(key, bias, desc, lB, lA, lC);
         if (st != CUBLAS_STATUS_SUCCESS) {
-            if (lC) cublasLtMatrixLayoutDestroy(lC);
-            if (lA) cublasLtMatrixLayoutDestroy(lA);
-            if (lB) cublasLtMatrixLayoutDestroy(lB);
-            if (desc) cublasLtMatmulDescDestroy(desc);
+            destroy_descs(desc, lB, lA, lC);
             return HE_BLAS;
         }
         const CachedAlgo &ca = lookup_or_tune(key, desc, lB, lA, lC, a, b, out, stream, stream_idx);
@@ -212,10 +217,7 @@ public:
                              out, lC, out, lC, &ca.algo,
                              workspaces[stream_idx], ws_bytes, stream)
             : CUBLAS_STATUS_NOT_SUPPORTED;
-        cublasLtMatrixLayoutDestroy(lC);
-        cublasLtMatrixLayoutDestroy(lA);
-        cublasLtMatrixLayoutDestroy(lB);
-        cublasLtMatmulDescDestroy(desc);
+        destroy_descs(desc, lB, lA, lC);
         return rc == CUBLAS_STATUS_SUCCESS ? HE_OK : HE_BLAS;
     }
 
@@ -230,10 +232,7 @@ public:
         cublasLtMatmulDesc_t desc = nullptr;
         cublasLtMatrixLayout_t lB = nullptr, lA = nullptr, lC = nullptr;
         if (create_descs(key, bias, desc, lB, lA, lC) != CUBLAS_STATUS_SUCCESS) {
-            if (lC) cublasLtMatrixLayoutDestroy(lC);
-            if (lA) cublasLtMatrixLayoutDestroy(lA);
-            if (lB) cublasLtMatrixLayoutDestroy(lB);
-            if (desc) cublasLtMatmulDescDestroy(desc);
+            destroy_descs(desc, lB, lA, lC);
             return false;
         }
         cublasLtMatmulPreference_t pref = nullptr;
@@ -249,10 +248,7 @@ public:
                   nres > 0 && res.state == CUBLAS_STATUS_SUCCESS);
             cublasLtMatmulPreferenceDestroy(pref);
         }
-        cublasLtMatrixLayoutDestroy(lC);
-        cublasLtMatrixLayoutDestroy(lA);
-        cublasLtMatrixLayoutDestroy(lB);
-        cublasLtMatmulDescDestroy(desc);
+        destroy_descs(desc, lB, lA, lC);
         return ok;
     }
 };

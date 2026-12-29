@@ -426,11 +426,6 @@ struct ScheduleState {
         return pos;
     }
 
-    uint64_t next_raw_op(uint64_t pos) const {
-        while (pos < count && slots[pos].spec.op == HE_LEAF) ++pos;
-        return pos;
-    }
-
     bool dead_after(uint64_t slot_id, uint64_t end_slot) const {
         if (!elide_dead) return false;
         if (training) {
@@ -1495,7 +1490,7 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
     if (n <= 16384) {
         task.run = [=](cudaStream_t stream, unsigned) {
             mse_fwd_bwd_kernel<<<1, block_size, 0, stream>>>(
-                n, py, pt, pseed, pinv, ploss, pdy, nullptr);
+                n, py, pt, pseed, pinv, ploss, pdy);
             return status(cudaGetLastError());
         };
     } else {
@@ -1578,6 +1573,7 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
     }
 
     AdamMatch matches[max_adam_batch];
+    uint32_t match_blocks[max_adam_batch];
     unsigned nmatch = 0;
     uint32_t total_blocks = 0;
     while (cur < st.count && nmatch < max_adam_batch) {
@@ -1603,83 +1599,15 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
                           aligned16(st.slots[m.w_in].data) && aligned16(st.slots[m.m_out].data) &&
                           aligned16(st.slots[m.v_out].data) && aligned16(st.slots[m.w_out].data);
         const uint64_t work = vec4 ? quads : m.n;
-        const uint64_t blocks = (work + block_size - 1) / block_size;
-        if (blocks == 0 || blocks > 65535 || total_blocks + blocks > 65535) break;
-        matches[nmatch++] = m;
-        total_blocks += static_cast<uint32_t>(blocks);
+        const uint32_t blocks = grid_size((work + block_size - 1) / block_size);
+        if (blocks == 0 || (nmatch > 0 && total_blocks + blocks > 65535)) break;
+        matches[nmatch] = m;
+        match_blocks[nmatch++] = blocks;
+        total_blocks += blocks;
         cur = st.next_op(m.end_pos + 1);
     }
 
-    if (has_powers && nmatch == 0) {
-        const bool chk1 = st.consume_update_check(p_idx[0]);
-        const bool chk2 = st.consume_update_check(p_idx[2]);
-        FusedTask task;
-        st.add_read(task, st.slots[p_idx[0]].spec.a);
-        st.add_read(task, st.slots[p_idx[0]].spec.b);
-        st.add_read(task, st.slots[p_idx[1]].spec.a);
-        st.add_read(task, st.slots[p_idx[2]].spec.a);
-        st.add_read(task, st.slots[p_idx[2]].spec.b);
-        task.writes = {p_idx[0], p_idx[1], p_idx[2], p_idx[3]};
-        const float *p1 = st.slots[st.slots[p_idx[0]].spec.a].data;
-        const float *b1 = st.slots[st.slots[p_idx[0]].spec.b].data;
-        const float *one = st.slots[st.slots[p_idx[1]].spec.a].data;
-        float *p1_out = st.slots[p_idx[0]].data;
-        float *c1_out = st.slots[p_idx[1]].data;
-        const float *p2 = st.slots[st.slots[p_idx[2]].spec.a].data;
-        const float *b2 = st.slots[st.slots[p_idx[2]].spec.b].data;
-        float *p2_out = st.slots[p_idx[2]].data;
-        float *c2_out = st.slots[p_idx[3]].data;
-        int *inv = st.invalid;
-        task.run = [=](cudaStream_t stream, unsigned) {
-            adam_powers_kernel<<<1, 1, 0, stream>>>(
-                p1, b1, one, p1_out, c1_out, chk1, p2, b2, p2_out, c2_out, chk2, inv);
-            return status(cudaGetLastError());
-        };
-        st.emit(std::move(task));
-        i = p_idx[3] + 1;
-        return true;
-    }
-
-    if (nmatch == 0) {
-        AdamMatch m{};
-        if (!match_adam_step_at(st, i, m)) return false;
-        const bool chk_m = st.consume_update_check(m.m_out);
-        const bool chk_v = st.consume_update_check(m.v_out);
-        const bool chk_w = st.consume_update_check(m.w_out);
-        FusedTask task;
-        st.add_read(task, m.grad);
-        st.add_read(task, m.m_in);
-        st.add_read(task, m.v_in);
-        st.add_read(task, m.w_in);
-        st.add_read(task, m.c1);
-        st.add_read(task, m.c2);
-        for (unsigned k = 0; k < m.total_ops; ++k) task.writes.push_back(m.all_slots[k]);
-        const float *pg = st.slots[m.grad].data;
-        const float *pm = st.slots[m.m_in].data;
-        const float *pv = st.slots[m.v_in].data;
-        const float *pw = st.slots[m.w_in].data;
-        float *om = st.slots[m.m_out].data;
-        float *ov = st.slots[m.v_out].data;
-        float *ow = st.slots[m.w_out].data;
-        const float *a1 = st.slots[m.a1].data, *a2 = st.slots[m.a2].data;
-        const float *b1 = st.slots[m.b1].data, *b2 = st.slots[m.b2].data;
-        const float *c1 = st.slots[m.c1].data, *c2 = st.slots[m.c2].data;
-        const float *eps = st.slots[m.eps].data, *lr = st.slots[m.lr].data;
-        const float *wd = m.has_wd ? st.slots[m.wd].data : nullptr;
-        int *inv = st.invalid;
-        const uint64_t n = m.n;
-        task.run = [=](cudaStream_t stream, unsigned) {
-            const uint64_t work = n >= 4 ? (n >> 2) : n;
-            const unsigned blocks = grid_size((work + block_size - 1) / block_size);
-            adam_step_kernel<<<blocks, block_size, 0, stream>>>(
-                n, pg, pm, pv, pw, om, ov, ow, a1, a2, b1, b2, c1, c2, eps, lr, wd,
-                chk_m, chk_v, chk_w, inv);
-            return status(cudaGetLastError());
-        };
-        st.emit(std::move(task));
-        i = m.end_pos + 1;
-        return true;
-    }
+    if (!has_powers && nmatch == 0) return false;
 
     AdamMultiBatch batch{};
     batch.count = nmatch;
@@ -1690,68 +1618,73 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
         const bool chk2 = st.consume_update_check(p_idx[2]);
         batch.pow_flags = (chk1 ? 1u : 0u) | (chk2 ? 2u : 0u);
         batch.p1 = st.slots[st.slots[p_idx[0]].spec.a].data;
+        batch.b1 = st.slots[st.slots[p_idx[0]].spec.b].data;
         batch.one = st.slots[st.slots[p_idx[1]].spec.a].data;
         batch.p1_out = st.slots[p_idx[0]].data;
         batch.c1_out = st.slots[p_idx[1]].data;
         batch.p2 = st.slots[st.slots[p_idx[2]].spec.a].data;
+        batch.b2 = st.slots[st.slots[p_idx[2]].spec.b].data;
         batch.p2_out = st.slots[p_idx[2]].data;
         batch.c2_out = st.slots[p_idx[3]].data;
         st.add_read(task, st.slots[p_idx[0]].spec.a);
+        st.add_read(task, st.slots[p_idx[0]].spec.b);
+        st.add_read(task, st.slots[p_idx[1]].spec.a);
         st.add_read(task, st.slots[p_idx[2]].spec.a);
+        st.add_read(task, st.slots[p_idx[2]].spec.b);
         for (unsigned k = 0; k < 4; ++k) task.writes.push_back(p_idx[k]);
-    }
-    const auto &f = matches[0];
-    batch.a1 = st.slots[f.a1].data;
-    batch.a2 = st.slots[f.a2].data;
-    batch.b1 = st.slots[f.b1].data;
-    batch.b2 = st.slots[f.b2].data;
-    batch.c1_in = st.slots[f.c1].data;
-    batch.c2_in = st.slots[f.c2].data;
-    batch.eps = st.slots[f.eps].data;
-    batch.lr = st.slots[f.lr].data;
-    batch.wd = f.has_wd ? st.slots[f.wd].data : nullptr;
-    if (!has_powers) {
-        st.add_read(task, f.c1);
-        st.add_read(task, f.c2);
     }
 
     uint32_t boff = 0;
-    for (unsigned k = 0; k < nmatch; ++k) {
-        const auto &m = matches[k];
-        const bool chk_m = st.consume_update_check(m.m_out);
-        const bool chk_v = st.consume_update_check(m.v_out);
-        const bool chk_w = st.consume_update_check(m.w_out);
-        AdamTensorDesc &td = batch.t[k];
-        td.n = m.n;
-        td.grad = st.slots[m.grad].data;
-        td.m_in = st.slots[m.m_in].data;
-        td.v_in = st.slots[m.v_in].data;
-        td.w_in = st.slots[m.w_in].data;
-        td.m_out = st.slots[m.m_out].data;
-        td.v_out = st.slots[m.v_out].data;
-        td.w_out = st.slots[m.w_out].data;
-        td.block_start = boff;
-        td.flags = (chk_m ? 1u : 0u) | (chk_v ? 2u : 0u) | (chk_w ? 4u : 0u);
-        const uint64_t quads = m.n >> 2;
-        const bool vec4 = quads > 0 && aligned16(td.grad) && aligned16(td.m_in) &&
-                          aligned16(td.v_in) && aligned16(td.w_in) && aligned16(td.m_out) &&
-                          aligned16(td.v_out) && aligned16(td.w_out);
-        const uint64_t work = vec4 ? quads : m.n;
-        boff += static_cast<uint32_t>((work + block_size - 1) / block_size);
-        st.add_read(task, m.grad);
-        st.add_read(task, m.m_in);
-        st.add_read(task, m.v_in);
-        st.add_read(task, m.w_in);
-        for (unsigned u = 0; u < m.total_ops; ++u) task.writes.push_back(m.all_slots[u]);
+    if (nmatch > 0) {
+        const auto &f = matches[0];
+        batch.a1 = st.slots[f.a1].data;
+        batch.a2 = st.slots[f.a2].data;
+        batch.b1 = st.slots[f.b1].data;
+        batch.b2 = st.slots[f.b2].data;
+        batch.c1_in = st.slots[f.c1].data;
+        batch.c2_in = st.slots[f.c2].data;
+        batch.eps = st.slots[f.eps].data;
+        batch.lr = st.slots[f.lr].data;
+        batch.wd = f.has_wd ? st.slots[f.wd].data : nullptr;
+        if (!has_powers) {
+            st.add_read(task, f.c1);
+            st.add_read(task, f.c2);
+        }
+        for (unsigned k = 0; k < nmatch; ++k) {
+            const auto &m = matches[k];
+            const bool chk_m = st.consume_update_check(m.m_out);
+            const bool chk_v = st.consume_update_check(m.v_out);
+            const bool chk_w = st.consume_update_check(m.w_out);
+            AdamTensorDesc &td = batch.t[k];
+            td.n = m.n;
+            td.grad = st.slots[m.grad].data;
+            td.m_in = st.slots[m.m_in].data;
+            td.v_in = st.slots[m.v_in].data;
+            td.w_in = st.slots[m.w_in].data;
+            td.m_out = st.slots[m.m_out].data;
+            td.v_out = st.slots[m.v_out].data;
+            td.w_out = st.slots[m.w_out].data;
+            td.block_start = boff;
+            td.num_blocks = static_cast<uint16_t>(match_blocks[k]);
+            td.flags = static_cast<uint16_t>((chk_m ? 1u : 0u) | (chk_v ? 2u : 0u) | (chk_w ? 4u : 0u));
+            boff += match_blocks[k];
+            st.add_read(task, m.grad);
+            st.add_read(task, m.m_in);
+            st.add_read(task, m.v_in);
+            st.add_read(task, m.w_in);
+            for (unsigned u = 0; u < m.total_ops; ++u) task.writes.push_back(m.all_slots[u]);
+        }
     }
 
     int *inv = st.invalid;
+    const unsigned grid = nmatch > 0 ? boff : 1u;
+    const unsigned threads = nmatch > 0 ? block_size : 1u;
     task.run = [=](cudaStream_t stream, unsigned) {
-        adam_multi_step_kernel<<<boff, block_size, 0, stream>>>(batch, inv);
+        adam_multi_step_kernel<<<grid, threads, 0, stream>>>(batch, inv);
         return status(cudaGetLastError());
     };
     st.emit(std::move(task));
-    i = matches[nmatch - 1].end_pos + 1;
+    i = (nmatch > 0 ? matches[nmatch - 1].end_pos : p_idx[3]) + 1;
     return true;
 }
 
@@ -1954,7 +1887,7 @@ inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
         task.run = [=](cudaStream_t stream, unsigned) {
             const unsigned blocks = grid_size((n + block_size - 1) / block_size);
             sgd_step_kernel<<<blocks, block_size, 0, stream>>>(
-                n, pg, nullptr, pw, nullptr, ow, nullptr, lr, nullptr, false, chk_w, inv);
+                n, pg, nullptr, pw, nullptr, ow, nullptr, lr, false, chk_w, inv);
             return status(cudaGetLastError());
         };
         st.emit(std::move(task));
@@ -1986,7 +1919,7 @@ inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
         task.run = [=](cudaStream_t stream, unsigned) {
             const unsigned blocks = grid_size((n + block_size - 1) / block_size);
             sgd_step_kernel<<<blocks, block_size, 0, stream>>>(
-                n, pg, pm, pw, om, ow, beta, lr, nullptr, chk_m, chk_w, inv);
+                n, pg, pm, pw, om, ow, beta, lr, chk_m, chk_w, inv);
             return status(cudaGetLastError());
         };
         st.emit(std::move(task));

@@ -48,20 +48,12 @@ __device__ inline float fast_expf(float x) {
 #endif
 }
 
-// Read-only cache load and cache-streaming store for float4 vectors.
+// Read-only cache load for float4 vectors.
 __device__ inline float4 ldg4(const float4 *p) {
 #ifdef __CUDACC__
     return __ldg(p);
 #else
     return *p;
-#endif
-}
-
-__device__ inline void stcs4(float4 *p, float4 v) {
-#ifdef __CUDACC__
-    __stcs(p, v);
-#else
-    *p = v;
 #endif
 }
 
@@ -118,14 +110,6 @@ __device__ inline DS ds_add(DS a, DS b) {
     const float hi = fadd_rn(s, t);
     const float lo = fadd_rn(t, fsub_rn(s, hi));
     return {hi, lo};
-}
-
-__device__ inline DS ds_add_float4(DS acc, float4 v) {
-    acc = ds_add_f(acc, v.x);
-    acc = ds_add_f(acc, v.y);
-    acc = ds_add_f(acc, v.z);
-    acc = ds_add_f(acc, v.w);
-    return acc;
 }
 
 __device__ inline double ds_to_double(DS a) {

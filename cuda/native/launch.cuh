@@ -71,26 +71,26 @@ inline void launch_softmax_vec4(cudaStream_t stream, uint64_t rows, uint64_t col
             rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
     } else if (cols <= 512) {
         if (!scale_ptr && !mask) {
-            softmax_plain_vec4_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-                rows, quads, x, log_out, exp_out);
+            softmax_vec4_block_kernel<1, false><<<grid_size(rows), 128, 0, stream>>>(
+                rows, quads, x, nullptr, nullptr, 1, nullptr, nullptr, log_out, exp_out);
         } else {
-            softmax_vec4_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
+            softmax_vec4_block_kernel<1, true><<<grid_size(rows), 128, 0, stream>>>(
                 rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
         }
     } else if (cols <= 1024) {
         if (!scale_ptr && !mask) {
-            softmax_plain_vec4_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-                rows, quads, x, log_out, exp_out);
+            softmax_vec4_block_kernel<2, false><<<grid_size(rows), 128, 0, stream>>>(
+                rows, quads, x, nullptr, nullptr, 1, nullptr, nullptr, log_out, exp_out);
         } else {
-            softmax_vec4_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
+            softmax_vec4_block_kernel<2, true><<<grid_size(rows), 128, 0, stream>>>(
                 rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
         }
     } else {
         if (!scale_ptr && !mask) {
-            softmax_plain_vec4_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-                rows, quads, x, log_out, exp_out);
+            softmax_vec4_block_kernel<2, false><<<grid_size(rows), 256, 0, stream>>>(
+                rows, quads, x, nullptr, nullptr, 1, nullptr, nullptr, log_out, exp_out);
         } else {
-            softmax_vec4_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
+            softmax_vec4_block_kernel<2, true><<<grid_size(rows), 256, 0, stream>>>(
                 rows, quads, x, scale_ptr, mask, mask_rows, scaled_out, masked_out, log_out, exp_out);
         }
     }

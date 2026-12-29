@@ -36,7 +36,7 @@ priv enum CpuInstr {
     LogSoftmaxGeneral { a: u64, axis: u64, out: u64 }
     Unfold { a: u64, window: Window, step_slot: u64, out: u64 }
     Fold { a: u64, window: Window, step_slot: u64, out: u64 }
-    FusedSoftmax { a: u64, rows: u64, width: u64, log_out: u64, write_log: bool, prob_out: u64 }
+    FusedSoftmax { a: u64, rows: u64, width: u64, log_out: u64, prob_out: u64 }
     FusedScaleMaskSoftmax {
         scores: u64
         scale: u64
@@ -48,7 +48,6 @@ priv enum CpuInstr {
         logits_out: u64
         logs_out: u64
         probs_out: u64
-        write_intermeds: bool
     }
     FusedLayerNorm {
         x: u64
@@ -66,16 +65,6 @@ priv enum CpuInstr {
         norm_out: u64
         scaled_out: u64
         out: u64
-        write_intermeds: bool
-    }
-    FusedBiasReduce2D {
-        a: u64
-        b: u64
-        rows: u64
-        width: u64
-        op: Reduction
-        bias_out: u64
-        red_out: u64
     }
     FusedMatmul2DBias {
         a: u64
@@ -129,9 +118,7 @@ priv enum CpuInstr {
         w_out: u64
         beta: u64
         lr: u64
-        wd: u64
         has_mom: bool
-        has_wd: bool
     }
 }
 
@@ -248,6 +235,14 @@ priv fn is_2d_transpose_step(steps: [Step], slot: u64) -> bool {
     s.op is .Permute && s.shape.len() == 2 && s.axes.len() == 2 && s.axes[0] == 1 && s.axes[1] == 0
 }
 
+priv fn bin_lhs(s: Step, alias: [u64]) -> u64 {
+    if s.op is .Binary(a, _, _) { alias[a.slot] } else { 0 }
+}
+
+priv fn bin_rhs(s: Step, alias: [u64]) -> u64 {
+    if s.op is .Binary(_, b, _) { alias[b.slot] } else { 0 }
+}
+
 // Classify a binary op into a pre-coalesced CpuInstr.
 priv fn classify_binary(
     steps: [Step],
@@ -274,22 +269,7 @@ priv fn classify_binary(
         let cd: [u64; 16] = [0u64; 16]
         let cl: [u64; 16] = [0u64; 16]
         let cr: [u64; 16] = [0u64; 16]
-        let rank: u64 = 0
-        for i in 0..dims.len() {
-            let w = dims[i]
-            if w == 1 { continue }
-            let x = s.left_strides[i]
-            let y = s.right_strides[i]
-            let mergeable = rank > 0 && cl[rank - 1] == x * w && cr[rank - 1] == y * w
-            if mergeable {
-                cd[rank - 1] *= w
-            } else {
-                cd[rank] = w
-                rank += 1
-            }
-            cl[rank - 1] = x
-            cr[rank - 1] = y
-        }
+        let rank = coalesce_binary_axes(dims, s.left_strides, s.right_strides, mut cd, mut cl, mut cr)
         if rank == 1 && cl[0] == 1 && cr[0] == 1 {
             return .BinaryFlat { a, b, op, out }
         }
@@ -322,20 +302,7 @@ priv fn classify_gather(steps: [Step], step_slot: u64, a: u64, out: u64) -> CpuI
     if dims.len() <= 16 {
         let cd: [u64; 16] = [0u64; 16]
         let cs: [u64; 16] = [0u64; 16]
-        let rank: u64 = 0
-        for i in 0..dims.len() {
-            let w = dims[i]
-            if w == 1 { continue }
-            let st = s.left_strides[i]
-            let mergeable = rank > 0 && cs[rank - 1] == st * w
-            if mergeable {
-                cd[rank - 1] *= w
-            } else {
-                cd[rank] = w
-                rank += 1
-            }
-            cs[rank - 1] = st
-        }
+        let rank = coalesce_gather_axes(dims, s.left_strides, mut cd, mut cs)
         if rank == 1 {
             if cs[0] == 1 { return .Copy { a, out } }
             if cs[0] == 0 { return .FillScalar { a, out } }
@@ -381,12 +348,6 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
         for i in 0..count {
             match steps[i].op {
                 .Unfold(x, _) | .Fold(x, _) | .LogSoftmax(x, _) => { no_alias[x.slot] = true }
-                .Matmul(x, y) => {
-                    // Only alias when the aliased tensor preserves the final k dimension
-                    // or handle k from the original un-aliased step shape (below).
-                    let _ = x
-                    let _ = y
-                }
                 _ => {}
             }
         }
@@ -540,21 +501,12 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                 let m8 = steps[k8].op is .Binary(a8, bias_n, .Add) && a8.slot == k7
                     && steps[bias_n.slot].shape.len() == 1
                 if m1 && m2 && m3 && m4 && m5 && m6 && m7 && m8 {
-                    let eps_slot: u64 = if steps[k4].op is .Binary(_, en, .Add) { alias[en.slot] } else { 0 }
-                    let scale_slot: u64 = if steps[k7].op is .Binary(_, sn, .Mul) { alias[sn.slot] } else { 0 }
-                    let bias_slot: u64 = if steps[k8].op is .Binary(_, bn, .Add) { alias[bn.slot] } else { 0 }
+                    let eps_slot = bin_rhs(steps[k4], alias)
+                    let scale_slot = bin_rhs(steps[k7], alias)
+                    let bias_slot = bin_rhs(steps[k8], alias)
                     let x_shape = steps[x_n.slot].shape.view_of()
                     let width = x_shape[axis]
                     let rows = shape_numel(x_shape) / width
-                    let all_dead = training
-                        && !pinned[i] && last_user[i] <= k8
-                        && !pinned[k1] && last_user[k1] <= k8
-                        && !pinned[k2] && last_user[k2] <= k8
-                        && !pinned[k3] && last_user[k3] <= k8
-                        && !pinned[k4] && last_user[k4] <= k8
-                        && !pinned[k5] && last_user[k5] <= k8
-                        && !pinned[k6] && last_user[k6] <= k8
-                        && !pinned[k7] && last_user[k7] <= k8
                     instrs.push(.FusedLayerNorm {
                         x: alias[x_n.slot],
                         scale: scale_slot,
@@ -571,7 +523,6 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                         norm_out: k6,
                         scaled_out: k7,
                         out: k8,
-                        write_intermeds: !all_dead,
                     })
                     end_slots.push(k8)
                     i = k8 + 1
@@ -590,7 +541,7 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                 && steps[k2].op is .LogSoftmax(la, axis) && la.slot == k1
                 && axis + 1 == steps[k2].shape.len()
                 && steps[k3].op is .Unary(ea, .Exp) && ea.slot == k2 {
-                let mask_slot: u64 = if steps[k1].op is .Binary(_, mb2, .Add) { alias[mb2.slot] } else { 0 }
+                let mask_slot = bin_rhs(steps[k1], alias)
                 let mask_shape = steps[mask_slot].shape.view_of()
                 let out_shape = steps[k1].shape.view_of()
                 let orank = out_shape.len()
@@ -600,10 +551,6 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                     let seq_rows = mask_shape[0]
                     let width = mask_shape[1]
                     let batches = shape_numel(out_shape) / (seq_rows * width)
-                    let all_dead = training
-                        && !pinned[i] && last_user[i] <= k3
-                        && !pinned[k1] && last_user[k1] <= k3
-                        && !pinned[k2] && last_user[k2] <= k3
                     instrs.push(.FusedScaleMaskSoftmax {
                         scores: alias[sc_in.slot],
                         scale: alias[sc_fac.slot],
@@ -615,7 +562,6 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                         logits_out: k1,
                         logs_out: k2,
                         probs_out: k3,
-                        write_intermeds: !all_dead,
                     })
                     end_slots.push(k3)
                     i = k3 + 1
@@ -632,34 +578,16 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
             if step_after == 1 && k1 < count && steps[k1].op is .Unary(ea, .Exp) && ea.slot == i {
                 let width = x_shape[axis]
                 let rows = shape_numel(x_shape) / width
-                let dead_log = training && !pinned[i] && last_user[i] <= k1
                 instrs.push(.FusedSoftmax {
                     a: alias[la.slot],
                     rows,
                     width,
                     log_out: i,
-                    write_log: !dead_log,
                     prob_out: k1,
                 })
                 end_slots.push(k1)
                 i = k1 + 1
                 continue
-            }
-        }
-
-        // 3b. Fuse 2D Row Bias (Add) + global ReduceAll (Sum/Mean) while populating both outputs.
-        if steps[i].op is .Binary(ba, bb, .Add) {
-            let k1 = next_non_leaf(steps, i + 1, count)
-            if k1 < count && steps[k1].op is .Reduce(ra, rop, .None) && ra.slot == i {
-                let bin = classify_binary(steps, i, alias[ba.slot], alias[bb.slot], .Add, i)
-                if bin is .BinaryRow2D { a, b, rows, width, .. } {
-                    instrs.push(.FusedBiasReduce2D {
-                        a, b, rows, width, op: rop, bias_out: i, red_out: k1,
-                    })
-                    end_slots.push(k1)
-                    i = k1 + 1
-                    continue
-                }
             }
         }
 
@@ -808,11 +736,11 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                         let o12 = steps[idx[12]]
                         let o13 = steps[idx[13]]
                         if is_right_scalar_step(steps, o12, .Mul, n)
-                            && (o12.op is .Binary(a_12, lr_n, .Mul) && a_12.slot == idx[11])
+                            && (o12.op is .Binary(a_12, _, .Mul) && a_12.slot == idx[11])
                             && is_flat_binary_step(o13, .Sub, n)
-                            && (o13.op is .Binary(w_n, b_13, .Sub) && b_13.slot == idx[12]) {
-                            w_slot = if o13.op is .Binary(wn, _, .Sub) { alias[wn.slot] } else { 0 }
-                            lr_slot = if o12.op is .Binary(_, ln, .Mul) { alias[ln.slot] } else { 0 }
+                            && (o13.op is .Binary(_, b_13, .Sub) && b_13.slot == idx[12]) {
+                            w_slot = bin_lhs(o13, alias)
+                            lr_slot = bin_rhs(o12, alias)
                             w_out_slot = idx[13]
                             end_pos = idx[13]
                             matched = true
@@ -827,9 +755,9 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                                 && is_flat_binary_step(o15, .Sub, n)
                                 && (o15.op is .Binary(w_15, b_15, .Sub) && b_15.slot == idx[14]
                                     && (o12.op is .Binary(w_12, _, .Mul) && w_12 == w_15)) {
-                                w_slot = if o15.op is .Binary(wn, _, .Sub) { alias[wn.slot] } else { 0 }
-                                wd_slot = if o12.op is .Binary(_, dn, .Mul) { alias[dn.slot] } else { 0 }
-                                lr_slot = if o14.op is .Binary(_, ln, .Mul) { alias[ln.slot] } else { 0 }
+                                w_slot = bin_lhs(o15, alias)
+                                wd_slot = bin_rhs(o12, alias)
+                                lr_slot = bin_rhs(o14, alias)
                                 w_out_slot = idx[15]
                                 end_pos = idx[15]
                                 has_wd = true
@@ -847,33 +775,24 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                                 true
                             }
                             if dead_ok {
-                                let m_in = if o3.op is .Binary(mn, _, .Mul) { alias[mn.slot] } else { 0 }
-                                let v_in = if o5.op is .Binary(vn, _, .Mul) { alias[vn.slot] } else { 0 }
-                                let a1_s = if o1.op is .Binary(_, s1, .Mul) { alias[s1.slot] } else { 0 }
-                                let a2_s = if o2.op is .Binary(_, s2, .Mul) { alias[s2.slot] } else { 0 }
-                                let b1_s = if o3.op is .Binary(_, s3, .Mul) { alias[s3.slot] } else { 0 }
-                                let b2_s = if o5.op is .Binary(_, s5, .Mul) { alias[s5.slot] } else { 0 }
-                                let c1_s = if o7.op is .Binary(_, s7, .Div) { alias[s7.slot] } else { 0 }
-                                let c2_s = if o8.op is .Binary(_, s8, .Div) { alias[s8.slot] } else { 0 }
-                                let eps_s = if o10.op is .Binary(_, s10, .Add) { alias[s10.slot] } else { 0 }
                                 if is_update_src[idx[4]] { checked_update[idx[4]] = true }
                                 if is_update_src[idx[6]] { checked_update[idx[6]] = true }
                                 if is_update_src[w_out_slot] { checked_update[w_out_slot] = true }
                                 instrs.push(.FusedAdamStep {
                                     grad: alias[grad_n.slot],
-                                    m_in,
-                                    v_in,
+                                    m_in: bin_lhs(o3, alias),
+                                    v_in: bin_lhs(o5, alias),
                                     w_in: w_slot,
                                     m_out: idx[4],
                                     v_out: idx[6],
                                     w_out: w_out_slot,
-                                    a1: a1_s,
-                                    a2: a2_s,
-                                    b1: b1_s,
-                                    b2: b2_s,
-                                    c1: c1_s,
-                                    c2: c2_s,
-                                    eps: eps_s,
+                                    a1: bin_rhs(o1, alias),
+                                    a2: bin_rhs(o2, alias),
+                                    b1: bin_rhs(o3, alias),
+                                    b2: bin_rhs(o5, alias),
+                                    c1: bin_rhs(o7, alias),
+                                    c2: bin_rhs(o8, alias),
+                                    eps: bin_rhs(o10, alias),
                                     lr: lr_slot,
                                     wd: wd_slot,
                                     has_wd,
@@ -894,13 +813,16 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                 if k1 < count && is_flat_binary_step(steps[k1], .Sub, n_cur)
                     && (steps[k1].op is .Binary(_, b_1, .Sub) && b_1.slot == i)
                     && !pinned[i] && last_user[i] <= k1 {
-                    let g_s = if steps[i].op is .Binary(gn, _, .Mul) { alias[gn.slot] } else { 0 }
-                    let lr_s = if steps[i].op is .Binary(_, ln, .Mul) { alias[ln.slot] } else { 0 }
-                    let w_s = if steps[k1].op is .Binary(wn, _, .Sub) { alias[wn.slot] } else { 0 }
                     if is_update_src[k1] { checked_update[k1] = true }
                     instrs.push(.FusedSgdStep {
-                        grad: g_s, m_in: 0, w_in: w_s, m_out: 0, w_out: k1,
-                        beta: 0, lr: lr_s, wd: 0, has_mom: false, has_wd: false,
+                        grad: bin_lhs(steps[i], alias),
+                        m_in: 0,
+                        w_in: bin_lhs(steps[k1], alias),
+                        m_out: 0,
+                        w_out: k1,
+                        beta: 0,
+                        lr: bin_rhs(steps[i], alias),
+                        has_mom: false,
                     })
                     end_slots.push(k1)
                     i = k1 + 1
@@ -917,16 +839,17 @@ priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Er
                     && (steps[k3].op is .Binary(_, b_3, .Sub) && b_3.slot == k2)
                     && !pinned[i] && last_user[i] <= k3
                     && !pinned[k2] && last_user[k2] <= k3 {
-                    let m_in = if steps[i].op is .Binary(mn, _, .Mul) { alias[mn.slot] } else { 0 }
-                    let beta_s = if steps[i].op is .Binary(_, bn, .Mul) { alias[bn.slot] } else { 0 }
-                    let g_s = if steps[k1].op is .Binary(_, gn, .Add) { alias[gn.slot] } else { 0 }
-                    let lr_s = if steps[k2].op is .Binary(_, ln, .Mul) { alias[ln.slot] } else { 0 }
-                    let w_s = if steps[k3].op is .Binary(wn, _, .Sub) { alias[wn.slot] } else { 0 }
                     if is_update_src[k1] { checked_update[k1] = true }
                     if is_update_src[k3] { checked_update[k3] = true }
                     instrs.push(.FusedSgdStep {
-                        grad: g_s, m_in, w_in: w_s, m_out: k1, w_out: k3,
-                        beta: beta_s, lr: lr_s, wd: 0, has_mom: true, has_wd: false,
+                        grad: bin_rhs(steps[k1], alias),
+                        m_in: bin_lhs(steps[i], alias),
+                        w_in: bin_lhs(steps[k3], alias),
+                        m_out: k1,
+                        w_out: k3,
+                        beta: bin_rhs(steps[i], alias),
+                        lr: bin_rhs(steps[k2], alias),
+                        has_mom: true,
                     })
                     end_slots.push(k3)
                     i = k3 + 1
@@ -1293,28 +1216,17 @@ priv fn exec_fused_softmax(
     rows: u64,
     width: u64,
     log_out: u64,
-    write_log: bool,
     prob_out: u64,
 ) fails { Error } {
     let pout = take_buf(mut g, prob_out)?
-    if write_log {
-        let lout = take_buf(mut g, log_out)?
-        softmax_contiguous_fused(
-            value_at_slot(g.values, a)?.data(),
-            rows, width,
-            mut lout.values.view_of_mut(), true,
-            mut pout.values.view_of_mut(),
-        )
-        g.values[log_out] = .Some(move lout)
-    } else {
-        let dummy: [f32; 1] = [0.0]
-        softmax_contiguous_fused(
-            value_at_slot(g.values, a)?.data(),
-            rows, width,
-            mut dummy, false,
-            mut pout.values.view_of_mut(),
-        )
-    }
+    let lout = take_buf(mut g, log_out)?
+    softmax_contiguous_fused(
+        value_at_slot(g.values, a)?.data(),
+        rows, width,
+        mut lout.values.view_of_mut(), true,
+        mut pout.values.view_of_mut(), true,
+    )
+    g.values[log_out] = .Some(move lout)
     g.values[prob_out] = .Some(move pout)
 }
 
@@ -1331,41 +1243,24 @@ priv fn exec_fused_scale_mask_softmax(
     logits_out: u64,
     logs_out: u64,
     probs_out: u64,
-    write_intermeds: bool,
 ) fails { Error } {
     let pout = take_buf(mut g, probs_out)?
-    if write_intermeds {
-        let sout = take_buf(mut g, scaled_out)?
-        let lgt_out = take_buf(mut g, logits_out)?
-        let lout = take_buf(mut g, logs_out)?
-        scale_mask_softmax_fused(
-            value_at_slot(g.values, scores)?.data(),
-            value_at_slot(g.values, scale)?.data()[0],
-            value_at_slot(g.values, mask)?.data(),
-            batches, seq_rows, width,
-            mut sout.values.view_of_mut(),
-            mut lgt_out.values.view_of_mut(),
-            mut lout.values.view_of_mut(),
-            mut pout.values.view_of_mut(),
-            true,
-        )
-        g.values[scaled_out] = .Some(move sout)
-        g.values[logits_out] = .Some(move lgt_out)
-        g.values[logs_out] = .Some(move lout)
-    } else {
-        let d0: [f32; 1] = [0.0]
-        let d1: [f32; 1] = [0.0]
-        let d2: [f32; 1] = [0.0]
-        scale_mask_softmax_fused(
-            value_at_slot(g.values, scores)?.data(),
-            value_at_slot(g.values, scale)?.data()[0],
-            value_at_slot(g.values, mask)?.data(),
-            batches, seq_rows, width,
-            mut d0, mut d1, mut d2,
-            mut pout.values.view_of_mut(),
-            false,
-        )
-    }
+    let sout = take_buf(mut g, scaled_out)?
+    let lgt_out = take_buf(mut g, logits_out)?
+    let lout = take_buf(mut g, logs_out)?
+    scale_mask_softmax_fused(
+        value_at_slot(g.values, scores)?.data(),
+        value_at_slot(g.values, scale)?.data()[0],
+        value_at_slot(g.values, mask)?.data(),
+        batches, seq_rows, width,
+        mut sout.values.view_of_mut(),
+        mut lgt_out.values.view_of_mut(),
+        mut lout.values.view_of_mut(),
+        mut pout.values.view_of_mut(),
+    )
+    g.values[scaled_out] = .Some(move sout)
+    g.values[logits_out] = .Some(move lgt_out)
+    g.values[logs_out] = .Some(move lout)
     g.values[probs_out] = .Some(move pout)
 }
 
@@ -1387,77 +1282,41 @@ priv fn exec_fused_layernorm(
     norm_out: u64,
     scaled_out: u64,
     out: u64,
-    write_intermeds: bool,
 ) fails { Error } {
     let y_out = take_buf(mut g, out)?
-    if write_intermeds {
-        let m_out = take_buf(mut g, mean_out)?
-        let c_out = take_buf(mut g, centered_out)?
-        let q_out = take_buf(mut g, sq_out)?
-        let v_out = take_buf(mut g, var_out)?
-        let st_out = take_buf(mut g, stab_out)?
-        let d_out = take_buf(mut g, dev_out)?
-        let n_out = take_buf(mut g, norm_out)?
-        let sc_out = take_buf(mut g, scaled_out)?
-        layernorm_fused_full(
-            value_at_slot(g.values, x)?.data(),
-            value_at_slot(g.values, scale)?.data(),
-            value_at_slot(g.values, bias)?.data(),
-            value_at_slot(g.values, eps)?.data()[0],
-            rows, width,
-            mut m_out.values.view_of_mut(),
-            mut c_out.values.view_of_mut(),
-            mut q_out.values.view_of_mut(),
-            mut v_out.values.view_of_mut(),
-            mut st_out.values.view_of_mut(),
-            mut d_out.values.view_of_mut(),
-            mut n_out.values.view_of_mut(),
-            mut sc_out.values.view_of_mut(),
-            mut y_out.values.view_of_mut(),
-        )
-        g.values[mean_out] = .Some(move m_out)
-        g.values[centered_out] = .Some(move c_out)
-        g.values[sq_out] = .Some(move q_out)
-        g.values[var_out] = .Some(move v_out)
-        g.values[stab_out] = .Some(move st_out)
-        g.values[dev_out] = .Some(move d_out)
-        g.values[norm_out] = .Some(move n_out)
-        g.values[scaled_out] = .Some(move sc_out)
-    } else {
-        layernorm_fused_final(
-            value_at_slot(g.values, x)?.data(),
-            value_at_slot(g.values, scale)?.data(),
-            value_at_slot(g.values, bias)?.data(),
-            value_at_slot(g.values, eps)?.data()[0],
-            rows, width,
-            mut y_out.values.view_of_mut(),
-        )
-    }
-    g.values[out] = .Some(move y_out)
-}
-
-@inline(never)
-priv fn exec_fused_bias_reduce(
-    mut g: Graph,
-    a: u64,
-    b: u64,
-    rows: u64,
-    width: u64,
-    op: Reduction,
-    bias_out: u64,
-    red_out: u64,
-) fails { Error } {
-    let bout = take_buf(mut g, bias_out)?
-    let rout = take_buf(mut g, red_out)?
-    bias_reduce_2d_fused(
-        value_at_slot(g.values, a)?.data(),
-        value_at_slot(g.values, b)?.data(),
-        rows, width, op,
-        mut bout.values.view_of_mut(),
-        mut rout.values.view_of_mut(),
+    let m_out = take_buf(mut g, mean_out)?
+    let c_out = take_buf(mut g, centered_out)?
+    let q_out = take_buf(mut g, sq_out)?
+    let v_out = take_buf(mut g, var_out)?
+    let st_out = take_buf(mut g, stab_out)?
+    let d_out = take_buf(mut g, dev_out)?
+    let n_out = take_buf(mut g, norm_out)?
+    let sc_out = take_buf(mut g, scaled_out)?
+    layernorm_fused_full(
+        value_at_slot(g.values, x)?.data(),
+        value_at_slot(g.values, scale)?.data(),
+        value_at_slot(g.values, bias)?.data(),
+        value_at_slot(g.values, eps)?.data()[0],
+        rows, width,
+        mut m_out.values.view_of_mut(),
+        mut c_out.values.view_of_mut(),
+        mut q_out.values.view_of_mut(),
+        mut v_out.values.view_of_mut(),
+        mut st_out.values.view_of_mut(),
+        mut d_out.values.view_of_mut(),
+        mut n_out.values.view_of_mut(),
+        mut sc_out.values.view_of_mut(),
+        mut y_out.values.view_of_mut(),
     )
-    g.values[bias_out] = .Some(move bout)
-    g.values[red_out] = .Some(move rout)
+    g.values[mean_out] = .Some(move m_out)
+    g.values[centered_out] = .Some(move c_out)
+    g.values[sq_out] = .Some(move q_out)
+    g.values[var_out] = .Some(move v_out)
+    g.values[stab_out] = .Some(move st_out)
+    g.values[dev_out] = .Some(move d_out)
+    g.values[norm_out] = .Some(move n_out)
+    g.values[scaled_out] = .Some(move sc_out)
+    g.values[out] = .Some(move y_out)
 }
 
 @inline(never)
@@ -1575,12 +1434,9 @@ priv fn exec_fused_sgd_step(
     w_out: u64,
     beta: u64,
     lr: u64,
-    wd: u64,
     has_mom: bool,
-    has_wd: bool,
 ) -> bool fails { Error } {
     let ow = take_buf(mut g, w_out)?
-    let wd_val = if has_wd { value_at_slot(g.values, wd)?.data()[0] } else { 0.0 }
     let ok = if has_mom {
         let om = take_buf(mut g, m_out)?
         let fin = sgd_step_fused(
@@ -1591,9 +1447,7 @@ priv fn exec_fused_sgd_step(
             mut ow.values.view_of_mut(),
             value_at_slot(g.values, beta)?.data()[0],
             value_at_slot(g.values, lr)?.data()[0],
-            wd_val,
             true,
-            has_wd,
         )
         g.values[m_out] = .Some(move om)
         fin
@@ -1608,9 +1462,7 @@ priv fn exec_fused_sgd_step(
             mut ow.values.view_of_mut(),
             0.0,
             value_at_slot(g.values, lr)?.data()[0],
-            wd_val,
             false,
-            has_wd,
         )
     }
     g.values[w_out] = .Some(move ow)
@@ -1780,31 +1632,28 @@ priv fn run_plan(mut g: Graph, training: bool, limit: u64) -> bool needs { blas.
                 )
                 g.values[out] = .Some(move dst)
             }
-            .FusedSoftmax { a, rows, width, log_out, write_log, prob_out } => {
-                exec_fused_softmax(mut g, a, rows, width, log_out, write_log, prob_out)?
+            .FusedSoftmax { a, rows, width, log_out, prob_out } => {
+                exec_fused_softmax(mut g, a, rows, width, log_out, prob_out)?
             }
             .FusedScaleMaskSoftmax {
                 scores, scale, mask, batches, seq_rows, width,
-                scaled_out, logits_out, logs_out, probs_out, write_intermeds,
+                scaled_out, logits_out, logs_out, probs_out,
             } => {
                 exec_fused_scale_mask_softmax(
                     mut g, scores, scale, mask, batches, seq_rows, width,
-                    scaled_out, logits_out, logs_out, probs_out, write_intermeds,
+                    scaled_out, logits_out, logs_out, probs_out,
                 )?
             }
             .FusedLayerNorm {
                 x, scale, bias, eps, rows, width,
                 mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
-                norm_out, scaled_out, out, write_intermeds,
+                norm_out, scaled_out, out,
             } => {
                 exec_fused_layernorm(
                     mut g, x, scale, bias, eps, rows, width,
                     mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
-                    norm_out, scaled_out, out, write_intermeds,
+                    norm_out, scaled_out, out,
                 )?
-            }
-            .FusedBiasReduce2D { a, b, rows, width, op, bias_out, red_out } => {
-                exec_fused_bias_reduce(mut g, a, b, rows, width, op, bias_out, red_out)?
             }
             .FusedMatmul2DBias { a, b, bias, m, n, k, relu, out } => {
                 exec_matmul_2d_bias(mut g, a, b, bias, m, n, k, relu, out)?
@@ -1852,9 +1701,9 @@ priv fn run_plan(mut g: Graph, training: bool, limit: u64) -> bool needs { blas.
                     all_finite = false
                 }
             }
-            .FusedSgdStep { grad, m_in, w_in, m_out, w_out, beta, lr, wd, has_mom, has_wd } => {
+            .FusedSgdStep { grad, m_in, w_in, m_out, w_out, beta, lr, has_mom } => {
                 if !exec_fused_sgd_step(
-                    mut g, grad, m_in, w_in, m_out, w_out, beta, lr, wd, has_mom, has_wd,
+                    mut g, grad, m_in, w_in, m_out, w_out, beta, lr, has_mom,
                 )? {
                     all_finite = false
                 }

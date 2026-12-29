@@ -9,45 +9,6 @@ struct HostValidation {
     float loss;
 };
 
-#ifdef __CUDACC__
-constexpr unsigned wide_scratch_size = 16; // up to 512 threads (16 warps)
-#else
-constexpr unsigned wide_scratch_size = 512;
-#endif
-
-template <typename T>
-__device__ inline T combine_block_wide(T value, T *scratch) {
-#ifdef __CUDACC__
-    for (unsigned n = warp_size / 2; n; n >>= 1)
-        value = combine_pair<T, false>(value, shfl_xor(value, n));
-    if (blockDim.x == warp_size) return value;
-    const unsigned lane = threadIdx.x & (warp_size - 1);
-    const unsigned warp = threadIdx.x / warp_size;
-    const unsigned warps = blockDim.x / warp_size;
-    if (lane == 0) scratch[warp] = value;
-    __syncthreads();
-    if (warp == 0) {
-        T v = lane < warps ? scratch[lane] : zero_value<T>();
-        for (unsigned n = warps / 2; n; n >>= 1)
-            v = combine_pair<T, false>(v, shfl_xor(v, n));
-        if (lane == 0) scratch[0] = v;
-    }
-    __syncthreads();
-    return scratch[0];
-#else
-    const unsigned t = threadIdx.x;
-    scratch[t] = value;
-    __syncthreads();
-    for (unsigned n = blockDim.x / 2; n; n >>= 1) {
-        if (t < n) scratch[t] = combine_pair<T, false>(scratch[t], scratch[t + n]);
-        __syncthreads();
-    }
-    const T result = scratch[0];
-    __syncthreads();
-    return result;
-#endif
-}
-
 // --- Fused layer and attention kernels ---
 
 __global__ void broadcast2d_unary_vec4_kernel(uint64_t bin_op, uint64_t un_op,
@@ -888,11 +849,9 @@ __global__ void mse_fwd_bwd_kernel(uint64_t n, const float * __restrict__ y,
                                    const float * __restrict__ target,
                                    const float * __restrict__ seed_ptr,
                                    const float * __restrict__ inv_n_ptr,
-                                   float * __restrict__ loss_out, float * __restrict__ dy_out,
-                                   int *invalid_to_reset) {
+                                   float * __restrict__ loss_out, float * __restrict__ dy_out) {
     __shared__ DS scratch[scratch_size];
     __shared__ double dscratch[scratch_size];
-    if (invalid_to_reset && threadIdx.x == 0) *invalid_to_reset = 0;
     const float scale = 2.0f * (*seed_ptr) * (*inv_n_ptr);
     const uint64_t quads = n >> 2;
     const bool vec = quads > 0 && aligned16(y) && aligned16(target) && aligned16(dy_out);
@@ -1030,12 +989,12 @@ __device__ inline int mlp2_adam_update_elem(
                : 0;
 }
 
-// Single-block (up to 512 threads) fused 2-layer MLP trainer caching X, H1, W2, DY in padded SMEM.
+// Single-block (up to block_size threads) fused 2-layer MLP trainer caching X, H1, W2, DY in padded SMEM.
 // Requires B*(In+1) + B*(Hid+1) + Hid*(Out+1) + B*(Out+1) <= mlp2_smem_floats.
 __global__ void mlp2_train_small_kernel(Mlp2TrainParams p, int *invalid, HostValidation *val_out) {
     __shared__ float smem[mlp2_smem_floats];
-    __shared__ DS sDS[wide_scratch_size];
-    __shared__ int sBad[wide_scratch_size];
+    __shared__ DS sDS[scratch_size];
+    __shared__ int sBad[scratch_size];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t nt = blockDim.x;
@@ -1110,7 +1069,7 @@ __global__ void mlp2_train_small_kernel(Mlp2TrainParams p, int *invalid, HostVal
         sDY[r * out_s + o] = res * dscale;
         loss_local = ds_add_f(loss_local, res * res);
     }
-    const DS loss_sum = combine_block_wide<DS>(loss_local, sDS);
+    const DS loss_sum = combine_block<DS, false>(loss_local, sDS);
     const float loss_val = static_cast<float>(ds_to_double(loss_sum) / double(bo));
     if (tid == 0) *p.loss_out = loss_val;
     __syncthreads();
@@ -1189,7 +1148,7 @@ __global__ void mlp2_train_small_kernel(Mlp2TrainParams p, int *invalid, HostVal
             a1, a2, b1c, b2c, inv_c1, inv_c2, eps, lr, wd, has_wd, (p.check_flags >> 5) & 7u);
     }
 
-    const int bad_sum = combine_block_wide<int>(local_bad, sBad);
+    const int bad_sum = combine_block<int, false>(local_bad, sBad);
     if (tid == 0) {
         const int failed = bad_sum != 0 ? 1 : 0;
         if (invalid) *invalid = failed;
@@ -1511,70 +1470,6 @@ __global__ void mlp2_train_finish_kernel(Mlp2TrainParams p, uint32_t parts, uint
 
 // --- Fused optimizer kernels ---
 
-__global__ void adam_step_kernel(
-    uint64_t n, const float *grad, const float *m_in, const float *v_in, const float *w_in,
-    float *m_out, float *v_out, float *w_out,
-    const float *a1p, const float *a2p, const float *b1p, const float *b2p,
-    const float *c1p, const float *c2p, const float *epsp, const float *lrp,
-    const float *wdp, bool check_m, bool check_v, bool check_w, int *invalid) {
-    const float a1 = *a1p, a2 = *a2p, b1 = *b1p, b2 = *b2p;
-    const float c1 = *c1p, c2 = *c2p, eps = *epsp, lr = *lrp;
-    const float wd = wdp ? *wdp : 0.0f;
-    const bool has_wd = wdp != nullptr;
-    auto update_one = [&](float g, float m, float v, float w, float &mn, float &vn, float &wn) {
-        const float sq = g * g;
-        mn = m * b1 + g * a1;
-        vn = v * b2 + sq * a2;
-        const float dir = (mn / c1) / (sqrtf(vn / c2) + eps);
-        const float delta = has_wd ? (dir + w * wd) : dir;
-        wn = w - delta * lr;
-        if ((check_m && !isfinite(mn)) || (check_v && !isfinite(vn)) || (check_w && !isfinite(wn)))
-            atomicExch(invalid, 1);
-    };
-    const uint64_t quads = n >> 2;
-    const bool vec4 = quads > 0 && aligned16(grad) && aligned16(m_in) && aligned16(v_in) &&
-                      aligned16(w_in) && aligned16(m_out) && aligned16(v_out) && aligned16(w_out);
-    if (vec4) {
-        const float4 *pg = reinterpret_cast<const float4 *>(grad);
-        const float4 *pm = reinterpret_cast<const float4 *>(m_in);
-        const float4 *pv = reinterpret_cast<const float4 *>(v_in);
-        const float4 *pw = reinterpret_cast<const float4 *>(w_in);
-        float4 *om = reinterpret_cast<float4 *>(m_out);
-        float4 *ov = reinterpret_cast<float4 *>(v_out);
-        float4 *ow = reinterpret_cast<float4 *>(w_out);
-        for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < quads;
-             i += uint64_t(gridDim.x) * blockDim.x) {
-            const float4 g4 = pg[i], m4 = pm[i], v4 = pv[i], w4 = pw[i];
-            float4 mn4{}, vn4{}, wn4{};
-            update_one(g4.x, m4.x, v4.x, w4.x, mn4.x, vn4.x, wn4.x);
-            update_one(g4.y, m4.y, v4.y, w4.y, mn4.y, vn4.y, wn4.y);
-            update_one(g4.z, m4.z, v4.z, w4.z, mn4.z, vn4.z, wn4.z);
-            update_one(g4.w, m4.w, v4.w, w4.w, mn4.w, vn4.w, wn4.w);
-            om[i] = mn4;
-            ov[i] = vn4;
-            ow[i] = wn4;
-        }
-        const uint64_t tail = quads << 2;
-        for (uint64_t i = tail + uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-             i += uint64_t(gridDim.x) * blockDim.x) {
-            float mn, vn, wn;
-            update_one(grad[i], m_in[i], v_in[i], w_in[i], mn, vn, wn);
-            m_out[i] = mn;
-            v_out[i] = vn;
-            w_out[i] = wn;
-        }
-        return;
-    }
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        float mn, vn, wn;
-        update_one(grad[i], m_in[i], v_in[i], w_in[i], mn, vn, wn);
-        m_out[i] = mn;
-        v_out[i] = vn;
-        w_out[i] = wn;
-    }
-}
-
 constexpr unsigned max_adam_batch = 16;
 
 struct AdamTensorDesc {
@@ -1587,7 +1482,8 @@ struct AdamTensorDesc {
     float *v_out;
     float *w_out;
     uint32_t block_start;
-    uint32_t flags;
+    uint16_t num_blocks;
+    uint16_t flags;
 };
 
 struct AdamMultiBatch {
@@ -1616,7 +1512,6 @@ struct AdamMultiBatch {
 
 __global__ void adam_multi_step_kernel(AdamMultiBatch batch, int *invalid) {
     const float b1 = *batch.b1, b2 = *batch.b2;
-    const float a1 = *batch.a1, a2 = *batch.a2;
     float c1, c2;
     if (batch.has_powers) {
         const float o = *batch.one;
@@ -1634,11 +1529,13 @@ __global__ void adam_multi_step_kernel(AdamMultiBatch batch, int *invalid) {
                 atomicExch(invalid, 1);
             }
         }
+        if (batch.count == 0) return;
     } else {
         c1 = *batch.c1_in;
         c2 = *batch.c2_in;
     }
 
+    const float a1 = *batch.a1, a2 = *batch.a2;
     const uint32_t bid = blockIdx.x;
     AdamTensorDesc d = batch.t[0];
 #ifdef __CUDACC__
@@ -1648,6 +1545,7 @@ __global__ void adam_multi_step_kernel(AdamMultiBatch batch, int *invalid) {
         if (k < batch.count && bid >= batch.t[k].block_start) d = batch.t[k];
     }
     const uint32_t local_block = bid - d.block_start;
+    const uint64_t stride = uint64_t(d.num_blocks) * blockDim.x;
     const uint64_t n = d.n;
     const float eps = *batch.eps, lr = *batch.lr;
     const float wd = batch.wd ? *batch.wd : 0.0f;
@@ -1675,23 +1573,22 @@ __global__ void adam_multi_step_kernel(AdamMultiBatch batch, int *invalid) {
                       aligned16(d.w_out);
     const uint64_t tid = uint64_t(local_block) * blockDim.x + threadIdx.x;
     if (vec4) {
-        if (tid < quads) {
-            const float4 g4 = reinterpret_cast<const float4 *>(d.grad)[tid];
-            const float4 m4 = reinterpret_cast<const float4 *>(d.m_in)[tid];
-            const float4 v4 = reinterpret_cast<const float4 *>(d.v_in)[tid];
-            const float4 w4 = reinterpret_cast<const float4 *>(d.w_in)[tid];
+        for (uint64_t i = tid; i < quads; i += stride) {
+            const float4 g4 = reinterpret_cast<const float4 *>(d.grad)[i];
+            const float4 m4 = reinterpret_cast<const float4 *>(d.m_in)[i];
+            const float4 v4 = reinterpret_cast<const float4 *>(d.v_in)[i];
+            const float4 w4 = reinterpret_cast<const float4 *>(d.w_in)[i];
             float4 mn4{}, vn4{}, wn4{};
             update_one(g4.x, m4.x, v4.x, w4.x, mn4.x, vn4.x, wn4.x);
             update_one(g4.y, m4.y, v4.y, w4.y, mn4.y, vn4.y, wn4.y);
             update_one(g4.z, m4.z, v4.z, w4.z, mn4.z, vn4.z, wn4.z);
             update_one(g4.w, m4.w, v4.w, w4.w, mn4.w, vn4.w, wn4.w);
-            reinterpret_cast<float4 *>(d.m_out)[tid] = mn4;
-            reinterpret_cast<float4 *>(d.v_out)[tid] = vn4;
-            reinterpret_cast<float4 *>(d.w_out)[tid] = wn4;
+            reinterpret_cast<float4 *>(d.m_out)[i] = mn4;
+            reinterpret_cast<float4 *>(d.v_out)[i] = vn4;
+            reinterpret_cast<float4 *>(d.w_out)[i] = wn4;
         }
         const uint64_t tail = quads << 2;
-        if (tail + tid < n) {
-            const uint64_t i = tail + tid;
+        for (uint64_t i = tail + tid; i < n; i += stride) {
             float mn, vn, wn;
             update_one(d.grad[i], d.m_in[i], d.v_in[i], d.w_in[i], mn, vn, wn);
             d.m_out[i] = mn;
@@ -1700,25 +1597,23 @@ __global__ void adam_multi_step_kernel(AdamMultiBatch batch, int *invalid) {
         }
         return;
     }
-    if (tid < n) {
+    for (uint64_t i = tid; i < n; i += stride) {
         float mn, vn, wn;
-        update_one(d.grad[tid], d.m_in[tid], d.v_in[tid], d.w_in[tid], mn, vn, wn);
-        d.m_out[tid] = mn;
-        d.v_out[tid] = vn;
-        d.w_out[tid] = wn;
+        update_one(d.grad[i], d.m_in[i], d.v_in[i], d.w_in[i], mn, vn, wn);
+        d.m_out[i] = mn;
+        d.v_out[i] = vn;
+        d.w_out[i] = wn;
     }
 }
 
 __global__ void sgd_step_kernel(
     uint64_t n, const float *grad, const float *m_in, const float *w_in,
     float *m_out, float *w_out,
-    const float *betap, const float *lrp, const float *wdp,
+    const float *betap, const float *lrp,
     bool check_m, bool check_w, int *invalid) {
     const float beta = betap ? *betap : 0.0f;
     const float lr = *lrp;
-    const float wd = wdp ? *wdp : 0.0f;
     const bool has_mom = m_in != nullptr;
-    const bool has_wd = wdp != nullptr;
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += uint64_t(gridDim.x) * blockDim.x) {
         const float g = grad[i];
@@ -1729,27 +1624,9 @@ __global__ void sgd_step_kernel(
             m_out[i] = dir;
             if (check_m && !isfinite(dir)) atomicExch(invalid, 1);
         }
-        const float delta = has_wd ? (dir + w * wd) : dir;
-        const float wn = w - delta * lr;
+        const float wn = w - dir * lr;
         w_out[i] = wn;
         if (check_w && !isfinite(wn)) atomicExch(invalid, 1);
-    }
-}
-
-__global__ void adam_powers_kernel(const float *p1, const float *b1, const float *one,
-                                   float *p1_out, float *c1_out, bool check_p1,
-                                   const float *p2, const float *b2,
-                                   float *p2_out, float *c2_out, bool check_p2, int *invalid) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const float o = *one;
-        const float n1 = (*p1) * (*b1);
-        *p1_out = n1;
-        *c1_out = o - n1;
-        const float n2 = (*p2) * (*b2);
-        *p2_out = n2;
-        *c2_out = o - n2;
-        if ((check_p1 && !isfinite(n1)) || (check_p2 && !isfinite(n2)))
-            atomicExch(invalid, 1);
     }
 }
 

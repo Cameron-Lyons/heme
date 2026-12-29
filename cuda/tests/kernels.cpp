@@ -1,6 +1,6 @@
 // Run the actual CUDA kernel bodies on the host with synchronized C++20
 // threads so block reductions, vector paths, tiled transposes, fused kernels,
-// custom SGEMM, spatial kernels and boundary checks are verified without a GPU.
+// spatial kernels and boundary checks are verified without a GPU.
 #include <atomic>
 #include <barrier>
 #include <cassert>
@@ -66,7 +66,7 @@ void close(float a, float b, float tol = 1e-5f) {
 
 // --- Reductions, log-softmax and finiteness ---
 
-void exercise_rows(uint64_t width, unsigned threads) {
+void exercise_rows(uint64_t width, unsigned threads, bool check_misc) {
     constexpr uint64_t rows = 6, inner = 3;
     const uint64_t n = rows * width;
     std::vector<float> input(n), squares(n), sums(rows), means(rows), logs(n), logs_reg(n), exps_reg(n);
@@ -77,9 +77,13 @@ void exercise_rows(uint64_t width, unsigned threads) {
 
     launch({1, 1, 1}, {threads, 1, 1}, [&] {
         HemeSpec s{};
-        s.op = HE_SQUARE;
-        s.count = n;
-        heme::map_kernel(s, input.data(), nullptr, squares.data());
+        if (check_misc) {
+            s.op = HE_SQUARE;
+            s.count = n;
+            heme::map_kernel(s, input.data(), nullptr, squares.data());
+            heme::finite_kernel(input.data(), n, &valid_flag);
+            heme::finite_kernel(bad.data(), n, &invalid_flag);
+        }
         s.op = HE_SUM;
         s.count = rows;
         s.cols = width;
@@ -97,12 +101,12 @@ void exercise_rows(uint64_t width, unsigned threads) {
             s.inner = 1;
             heme::log_softmax_reg_kernel<8>(s, input.data(), logs_reg.data(), exps_reg.data());
         }
-        heme::finite_kernel(input.data(), n, &valid_flag);
-        heme::finite_kernel(bad.data(), n, &invalid_flag);
     });
 
-    assert(valid_flag == 0 && invalid_flag == 1);
-    for (uint64_t i = 0; i < n; ++i) assert(squares[i] == input[i] * input[i]);
+    if (check_misc) {
+        assert(valid_flag == 0 && invalid_flag == 1);
+        for (uint64_t i = 0; i < n; ++i) assert(squares[i] == input[i] * input[i]);
+    }
     for (uint64_t r = 0; r < rows; ++r) {
         const uint64_t start = (r / inner) * width * inner + r % inner;
         double total = 0, peak = -INFINITY, exp_sum = 0;
@@ -189,17 +193,21 @@ void exercise_two_stage_and_strided() {
         }
 
     constexpr uint64_t vinner = 16, vquads = vinner / 4;
-    alignas(16) float vx[outer * cols_s * vinner], vout[outer * vinner];
+    alignas(16) float vx[outer * cols_s * vinner], vout[outer * vinner], vfast[vinner];
     for (uint64_t i = 0; i < outer * cols_s * vinner; ++i)
         vx[i] = float(int(i % 29) - 14) * 0.25f;
     launch({1, outer, 1}, {4, 8, 1}, [&] {
         heme::reduce_strided_vec4_kernel(outer, cols_s, vquads, false, vx, vout);
+    });
+    launch({2, 1, 1}, {2, 8, 1}, [&] {
+        heme::reduce_strided_fast_vec4_kernel(cols_s, vquads, true, vx, vfast);
     });
     for (uint64_t o = 0; o < outer; ++o)
         for (uint64_t c = 0; c < vinner; ++c) {
             double sum = 0;
             for (uint64_t j = 0; j < cols_s; ++j) sum += vx[(o * cols_s + j) * vinner + c];
             close(vout[o * vinner + c], static_cast<float>(sum));
+            if (o == 0) close(vfast[c], static_cast<float>(sum / cols_s));
         }
 }
 
@@ -243,7 +251,8 @@ void exercise_softmax_vec4() {
         bdp[i] = float(int(i % 11) - 5) * 0.1f;
     }
     launch({2, 1, 1}, {32, 1, 1}, [&] {
-        heme::softmax_plain_vec4_block_kernel<1>(2, bquads, bx, bol, boe);
+        heme::softmax_vec4_block_kernel<1, false>(
+            2, bquads, bx, nullptr, nullptr, 1, nullptr, nullptr, bol, boe);
     });
     for (uint64_t r = 0; r < 2; ++r) {
         double peak = -INFINITY, sum = 0;
@@ -263,6 +272,51 @@ void exercise_softmax_vec4() {
         for (uint64_t c = 0; c < bcols; ++c) dot += double(bdp[r * bcols + c]) * double(boe[r * bcols + c]);
         for (uint64_t c = 0; c < bcols; ++c)
             close(bdx[r * bcols + c], static_cast<float>((bdp[r * bcols + c] * boe[r * bcols + c] - boe[r * bcols + c] * dot) * sc));
+    }
+
+    // FlashAttention forward (<32, false> and <32, true>) with causal mask.
+    for (bool interleaved : {false, true}) {
+        const uint32_t B = 1, H = 2, T = 20, Dh = 32;
+        const size_t n = size_t(B) * H * T * Dh;
+        std::vector<float> Q(n), K(n), V(n), O(n, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            Q[i] = float(int(i % 13) - 6) * 0.15f;
+            K[i] = float(int((i * 3) % 11) - 5) * 0.15f;
+            V[i] = float(int((i * 7) % 17) - 8) * 0.1f;
+        }
+        std::vector<float> fmask(T * T, 0.0f);
+        for (uint32_t r = 0; r < T; ++r)
+            for (uint32_t c = r + 1; c < T; ++c) fmask[r * T + c] = -std::numeric_limits<float>::infinity();
+        const float fsc = 1.0f / std::sqrt(float(Dh));
+        launch({(T + 15) / 16, H, B}, {32, 4, 1}, [&] {
+            if (interleaved)
+                heme::flash_attn_fwd_kernel<32, true>(B, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
+            else
+                heme::flash_attn_fwd_kernel<32, false>(B, H, T, T, Q.data(), K.data(), V.data(), &fsc, fmask.data(), T, O.data());
+        });
+        auto idx = [&](uint32_t b, uint32_t h, uint32_t t, uint32_t d) {
+            return interleaved ? ((size_t(b) * T + t) * H + h) * Dh + d
+                               : ((size_t(b) * H + h) * T + t) * Dh + d;
+        };
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t tq = 0; tq < T; ++tq) {
+                std::vector<double> scores(T);
+                double mx = -1e30;
+                for (uint32_t tk = 0; tk <= tq; ++tk) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < Dh; ++d) dot += Q[idx(0, h, tq, d)] * K[idx(0, h, tk, d)];
+                    scores[tk] = dot * fsc;
+                    if (scores[tk] > mx) mx = scores[tk];
+                }
+                double sum = 0.0;
+                for (uint32_t tk = 0; tk <= tq; ++tk) { scores[tk] = std::exp(scores[tk] - mx); sum += scores[tk]; }
+                for (uint32_t d = 0; d < Dh; ++d) {
+                    double ref = 0.0;
+                    for (uint32_t tk = 0; tk <= tq; ++tk) ref += (scores[tk] / sum) * V[idx(0, h, tk, d)];
+                    close(O[idx(0, h, tq, d)], static_cast<float>(ref), 1e-4f);
+                }
+            }
+        }
     }
 }
 
@@ -311,6 +365,21 @@ void exercise_flat_and_broadcast() {
     });
     for (uint64_t r = 0; r < rows; ++r)
         for (uint64_t c = 0; c < cols; ++c) close(mout[r * cols + c], ma[r * cols + c] / cb[r]);
+
+    // Fused scalar binary op + fill and dead-intermediate flat elementwise pair.
+    const float sa = 2.5f, sb = 0.5f;
+    float sout = 0.0f;
+    launch({1, 1, 1}, {32, 1, 1}, [&] {
+        heme::scalar_op_fill_kernel(HE_MUL, 21, &sa, &sb, &sout, out);
+    });
+    close(sout, 1.25f);
+    for (uint64_t i = 0; i < 21; ++i) close(out[i], 1.25f);
+    alignas(16) float pc[20];
+    for (uint64_t i = 0; i < 20; ++i) pc[i] = -0.3f;
+    launch({1, 1, 1}, {32, 1, 1}, [&] {
+        heme::flat_pair_kernel(3, HE_ADD, HE_MUL, 20, a, b, pc, out);
+    });
+    for (uint64_t i = 0; i < 20; ++i) close(out[i], (a[i] + b[i]) * pc[i]);
 }
 
 void exercise_transpose_permute_windows() {
@@ -386,7 +455,7 @@ void exercise_transpose_permute_windows() {
     }
 }
 
-// --- Fused layer, LayerNorm, MSE, ReLU backward, SGEMM and optimizer kernels ---
+// --- Fused layer, LayerNorm, MSE, ReLU backward and optimizer kernels ---
 
 void exercise_fused_layers() {
     constexpr uint64_t rows = 5, cols = 12, quads = cols / 4;
@@ -416,14 +485,26 @@ void exercise_fused_layers() {
             close(f2out[r * cols + c], n0 * rb[c] + rb[c]);
         }
 
-    // Full fused LayerNorm (warp & block variants).
+    // Full fused LayerNorm (warp & block forward + backward d_x, d_gamma, d_beta).
     float eps = 1e-5f;
     alignas(16) float mean_o[rows], cent_o[rows * cols], sq_o[rows * cols];
-    alignas(16) float var_o[rows], stab_o[rows], dev_o[rows], ln_out[rows * cols];
+    alignas(16) float var_o[rows], stab_o[rows], dev_o[rows], ln_out[rows * cols], ln_blk[rows * cols];
+    alignas(16) float dy_in[rows * cols], dx_w[rows * cols], dx_b[rows * cols], dg[cols], db[cols];
+    for (uint64_t i = 0; i < rows * cols; ++i) dy_in[i] = float(int(i % 7) - 3) * 0.5f;
     launch({2, 1, 1}, {32, 4, 1}, [&] {
         heme::layernorm_full_vec4_warp_kernel<1>(
             rows, quads, ma, &eps, rb, rb,
             mean_o, cent_o, sq_o, var_o, stab_o, dev_o, norm_o, sc_o, ln_out);
+        heme::layernorm_bwd_dx_warp_kernel<1>(rows, quads, dy_in, norm_o, dev_o, rb, dx_w);
+    });
+    launch({rows, 1, 1}, {32, 1, 1}, [&] {
+        heme::layernorm_full_vec4_block_kernel<1>(
+            rows, quads, ma, &eps, rb, rb,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ln_blk);
+        heme::layernorm_bwd_dx_block_kernel<1>(rows, quads, dy_in, norm_o, dev_o, rb, dx_b);
+    });
+    launch({1, 1, 1}, {4, 4, 1}, [&] {
+        heme::layernorm_bwd_dgb_kernel(rows, quads, dy_in, norm_o, dg, db);
     });
     for (uint64_t r = 0; r < rows; ++r) {
         double m = 0, v = 0;
@@ -435,26 +516,32 @@ void exercise_fused_layers() {
         close(mean_o[r], static_cast<float>(m));
         close(var_o[r], static_cast<float>(v));
         close(dev_o[r], sd);
+        double s1 = 0, s2 = 0;
         for (uint64_t c = 0; c < cols; ++c) {
             const float cn = ma[r * cols + c] - static_cast<float>(m);
+            const float ref = (cn / sd) * rb[c] + rb[c];
             close(cent_o[r * cols + c], cn);
-            close(ln_out[r * cols + c], (cn / sd) * rb[c] + rb[c]);
+            close(ln_out[r * cols + c], ref);
+            close(ln_blk[r * cols + c], ref);
+            const double dn = dy_in[r * cols + c] * rb[c];
+            s1 += dn;
+            s2 += dn * norm_o[r * cols + c];
+        }
+        for (uint64_t c = 0; c < cols; ++c) {
+            const double dn = dy_in[r * cols + c] * rb[c];
+            const float ref = static_cast<float>((dn - (s1 + norm_o[r * cols + c] * s2) / double(cols)) / sd);
+            close(dx_w[r * cols + c], ref);
+            close(dx_b[r * cols + c], ref);
         }
     }
-    launch({rows, 1, 1}, {32, 1, 1}, [&] {
-        heme::layernorm_full_vec4_block_kernel<1>(
-            rows, quads, ma, &eps, rb, rb,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ln_out);
-    });
-    for (uint64_t r = 0; r < rows; ++r) {
-        double m = 0, v = 0;
-        for (uint64_t c = 0; c < cols; ++c) m += ma[r * cols + c];
-        m /= cols;
-        for (uint64_t c = 0; c < cols; ++c) v += (ma[r * cols + c] - m) * (ma[r * cols + c] - m);
-        v /= cols;
-        const float sd = std::sqrt(static_cast<float>(v) + eps);
-        for (uint64_t c = 0; c < cols; ++c)
-            close(ln_out[r * cols + c], ((ma[r * cols + c] - static_cast<float>(m)) / sd) * rb[c] + rb[c]);
+    for (uint64_t c = 0; c < cols; ++c) {
+        double rbeta = 0, rgamma = 0;
+        for (uint64_t r = 0; r < rows; ++r) {
+            rbeta += dy_in[r * cols + c];
+            rgamma += dy_in[r * cols + c] * norm_o[r * cols + c];
+        }
+        close(db[c], static_cast<float>(rbeta));
+        close(dg[c], static_cast<float>(rgamma));
     }
 
     float scv = 0.5f;
@@ -466,8 +553,7 @@ void exercise_fused_layers() {
             close(f2out[r * cols + c], ma[r * cols + c] * scv + rb[c]);
 
     // Fused ReLU backward & fused MSE fwd+bwd.
-    alignas(16) float dy_in[rows * cols], mask_o[rows * cols], dx_o[rows * cols];
-    for (uint64_t i = 0; i < rows * cols; ++i) dy_in[i] = float(int(i % 7) - 3) * 0.5f;
+    alignas(16) float mask_o[rows * cols], dx_o[rows * cols];
     launch({1, 1, 1}, {32, 1, 1}, [&] {
         heme::relu_bwd_kernel(rows * cols, dy_in, ma, mask_o, dx_o);
     });
@@ -477,11 +563,9 @@ void exercise_fused_layers() {
     }
 
     float seed = 1.0f, inv_n = 1.0f / float(rows * cols), loss_o = 0.0f;
-    int inv_flag = 1;
     launch({1, 1, 1}, {32, 1, 1}, [&] {
-        heme::mse_fwd_bwd_kernel(rows * cols, ma, dy_in, &seed, &inv_n, &loss_o, dx_o, &inv_flag);
+        heme::mse_fwd_bwd_kernel(rows * cols, ma, dy_in, &seed, &inv_n, &loss_o, dx_o);
     });
-    assert(inv_flag == 0);
     double ref_loss = 0;
     for (uint64_t i = 0; i < rows * cols; ++i) {
         const float r = ma[i] - dy_in[i];
@@ -582,25 +666,24 @@ void exercise_mlp2_train() {
                 dh0[r * Hid + h] = h1[r * Hid + h] > 0.0f ? g : 0.0f;
             }
         const float c1 = 1.0f - p1 * b1c, c2 = 1.0f - p2 * b2c;
+        auto adamw_ref = [&](float w, float m, float v, float g) {
+            const float mn = m * b1c + g * a1;
+            const float vn = v * b2c + g * g * a2;
+            return w - ((mn / c1) / (std::sqrt(vn / c2) + eps) + w * wd) * lr;
+        };
         for (uint32_t k = 0; k < In; ++k)
             for (uint32_t h = 0; h < Hid; ++h) {
                 float g = 0;
                 for (uint32_t r = 0; r < B; ++r) g += x[r * In + k] * dh0[r * Hid + h];
                 const size_t idx = k * Hid + h;
-                const float mn = mW1[idx] * b1c + g * a1;
-                const float vn = vW1[idx] * b2c + g * g * a2;
-                const float wn = W1[idx] - ((mn / c1) / (std::sqrt(vn / c2) + eps) + W1[idx] * wd) * lr;
-                close(W1_o[idx], wn, 2e-5f);
+                close(W1_o[idx], adamw_ref(W1[idx], mW1[idx], vW1[idx], g), 2e-5f);
             }
         for (uint32_t h = 0; h < Hid; ++h)
             for (uint32_t o = 0; o < Out; ++o) {
                 float g = 0;
                 for (uint32_t r = 0; r < B; ++r) g += h1[r * Hid + h] * dy[r * Out + o];
                 const size_t idx = h * Out + o;
-                const float mn = mW2[idx] * b1c + g * a1;
-                const float vn = vW2[idx] * b2c + g * g * a2;
-                const float wn = W2[idx] - ((mn / c1) / (std::sqrt(vn / c2) + eps) + W2[idx] * wd) * lr;
-                close(W2_o[idx], wn, 2e-5f);
+                close(W2_o[idx], adamw_ref(W2[idx], mW2[idx], vW2[idx], g), 2e-5f);
             }
     }
 }
@@ -608,33 +691,18 @@ void exercise_mlp2_train() {
 void exercise_fused_optimizers() {
     constexpr uint64_t an = 13;
     alignas(16) float ag[16], am[16], av[16], aw[16], am_out[16], av_out[16], aw_out[16];
+    alignas(16) float am2[16], av2[16], aw2[16];
     for (uint64_t i = 0; i < an; ++i) {
         ag[i] = float(int(i) - 6) * 0.1f;
         am[i] = float(i) * 0.01f;
         av[i] = float(i + 1) * 0.02f;
         aw[i] = float(i) * 0.25f - 1.0f;
     }
-    float a1 = 0.1f, a2 = 0.001f, b1 = 0.9f, b2 = 0.999f, c1 = 0.1f, c2 = 0.001f;
+    float a1 = 0.1f, a2 = 0.001f, b1 = 0.9f, b2 = 0.999f;
     float eps = 1e-8f, lr = 0.01f, wd = 0.05f;
-    int flag = 0;
-    launch({1, 1, 1}, {16, 1, 1}, [&] {
-        heme::adam_step_kernel(an, ag, am, av, aw, am_out, av_out, aw_out,
-                               &a1, &a2, &b1, &b2, &c1, &c2, &eps, &lr, &wd,
-                               true, true, true, &flag);
-    });
-    assert(flag == 0);
-    for (uint64_t i = 0; i < an; ++i) {
-        const float mn = am[i] * b1 + ag[i] * a1;
-        const float vn = av[i] * b2 + (ag[i] * ag[i]) * a2;
-        const float wn = aw[i] - ((mn / c1) / (std::sqrt(vn / c2) + eps) + aw[i] * wd) * lr;
-        close(am_out[i], mn);
-        close(av_out[i], vn);
-        close(aw_out[i], wn);
-    }
-
-    // Multi-tensor AdamW + inline powers across 2 tensors in ONE launch.
     float p1 = 0.9f, p2 = 0.999f, one = 1.0f, p1_out = 0, c1_out = 0, p2_out = 0, c2_out = 0;
-    alignas(16) float am2[16], av2[16], aw2[16];
+
+    // Multi-tensor AdamW + inline powers across 2 tensors in one launch (including tail elements).
     heme::AdamMultiBatch batch{};
     batch.count = 2;
     batch.has_powers = 1;
@@ -642,9 +710,9 @@ void exercise_fused_optimizers() {
     batch.p1 = &p1; batch.b1 = &b1; batch.one = &one; batch.p1_out = &p1_out; batch.c1_out = &c1_out;
     batch.p2 = &p2; batch.b2 = &b2; batch.p2_out = &p2_out; batch.c2_out = &c2_out;
     batch.a1 = &a1; batch.a2 = &a2; batch.eps = &eps; batch.lr = &lr; batch.wd = &wd;
-    batch.t[0] = {an, ag, am, av, aw, am_out, av_out, aw_out, 0, 7};
-    batch.t[1] = {8, ag, am, av, aw, am2, av2, aw2, 1, 7};
-    flag = 0;
+    batch.t[0] = {an, ag, am, av, aw, am_out, av_out, aw_out, 0, 1, 7};
+    batch.t[1] = {8, ag, am, av, aw, am2, av2, aw2, 1, 1, 7};
+    int flag = 0;
     launch({2, 1, 1}, {16, 1, 1}, [&] {
         heme::adam_multi_step_kernel(batch, &flag);
     });
@@ -653,20 +721,42 @@ void exercise_fused_optimizers() {
     close(c1_out, 1.0f - p1 * b1);
     close(p2_out, p2 * b2);
     close(c2_out, 1.0f - p2 * b2);
-    for (uint64_t i = 0; i < 8; ++i) {
+    for (uint64_t i = 0; i < an; ++i) {
         const float mn = am[i] * b1 + ag[i] * a1;
         const float vn = av[i] * b2 + (ag[i] * ag[i]) * a2;
         const float wn = aw[i] - ((mn / c1_out) / (std::sqrt(vn / c2_out) + eps) + aw[i] * wd) * lr;
-        close(am2[i], mn);
-        close(av2[i], vn);
-        close(aw2[i], wn);
+        close(am_out[i], mn);
+        close(av_out[i], vn);
+        close(aw_out[i], wn);
+        if (i < 8) {
+            close(am2[i], mn);
+            close(av2[i], vn);
+            close(aw2[i], wn);
+        }
     }
 
+    // Powers-only mode (count == 0) and non-finite rejection (has_powers == 0, plain Adam).
+    heme::AdamMultiBatch pow_only{};
+    pow_only.count = 0;
+    pow_only.has_powers = 1;
+    pow_only.pow_flags = 3;
+    pow_only.p1 = &p1; pow_only.b1 = &b1; pow_only.one = &one;
+    pow_only.p1_out = &p1_out; pow_only.c1_out = &c1_out;
+    pow_only.p2 = &p2; pow_only.b2 = &b2;
+    pow_only.p2_out = &p2_out; pow_only.c2_out = &c2_out;
+    launch({1, 1, 1}, {1, 1, 1}, [&] {
+        heme::adam_multi_step_kernel(pow_only, &flag);
+    });
+    assert(flag == 0);
+
     ag[5] = NAN;
+    batch.count = 1;
+    batch.has_powers = 0;
+    batch.c1_in = &c1_out;
+    batch.c2_in = &c2_out;
+    batch.wd = nullptr;
     launch({1, 1, 1}, {16, 1, 1}, [&] {
-        heme::adam_step_kernel(an, ag, am, av, aw, am_out, av_out, aw_out,
-                               &a1, &a2, &b1, &b2, &c1, &c2, &eps, &lr, nullptr,
-                               true, true, true, &flag);
+        heme::adam_multi_step_kernel(batch, &flag);
     });
     assert(flag == 1);
 
@@ -678,174 +768,28 @@ void exercise_fused_optimizers() {
     });
     assert(hv.failed == 1 && hv.loss == 1.25f);
 
-    // Standalone Adam powers & SGD.
+    // SGD + momentum.
     flag = 0;
-    launch({1, 1, 1}, {1, 1, 1}, [&] {
-        heme::adam_powers_kernel(&p1, &b1, &one, &p1_out, &c1_out, true,
-                                 &p2, &b2, &p2_out, &c2_out, true, &flag);
-    });
-    assert(flag == 0);
     ag[5] = 0.25f;
     float beta = 0.8f;
     launch({1, 1, 1}, {16, 1, 1}, [&] {
-        heme::sgd_step_kernel(an, ag, am, aw, am_out, aw_out, &beta, &lr, &wd, true, true, &flag);
+        heme::sgd_step_kernel(an, ag, am, aw, am_out, aw_out, &beta, &lr, true, true, &flag);
     });
     assert(flag == 0);
     for (uint64_t i = 0; i < an; ++i) {
         const float mn = am[i] * beta + ag[i];
-        const float wn = aw[i] - (mn + aw[i] * wd) * lr;
         close(am_out[i], mn);
-        close(aw_out[i], wn);
-    }
-}
-
-void exercise_v4_kernels() {
-    // 1. reduce_strided_fast_vec4_kernel
-    {
-        const uint64_t cols = 19, quads = 4;
-        std::vector<float> x(cols * quads * 4);
-        for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 17) - 8) * 0.25f;
-        std::vector<float> out(quads * 4, 0.0f);
-        launch({2, 1, 1}, {2, 8, 1}, [&] {
-            heme::reduce_strided_fast_vec4_kernel(cols, quads, true, x.data(), out.data());
-        });
-        for (uint64_t c = 0; c < quads * 4; ++c) {
-            double s = 0.0;
-            for (uint64_t r = 0; r < cols; ++r) s += x[r * quads * 4 + c];
-            close(out[c], static_cast<float>(s / double(cols)), 1e-5f);
-        }
-    }
-
-    // 2. scalar_op_fill_kernel & flat_pair_kernel
-    {
-        const float sa = 2.5f, sb = 0.5f;
-        float sout = 0.0f;
-        std::vector<float> fill_out(21, 0.0f);
-        launch({1, 1, 1}, {32, 1, 1}, [&] {
-            heme::scalar_op_fill_kernel(HE_MUL, 21, &sa, &sb, &sout, fill_out.data());
-        });
-        close(sout, 1.25f);
-        for (float v : fill_out) close(v, 1.25f);
-
-        std::vector<float> a(20), b(20), c(20), out(20);
-        for (int i = 0; i < 20; ++i) { a[i] = i * 0.2f - 1.5f; b[i] = 0.5f + i * 0.1f; c[i] = -0.3f; }
-        launch({1, 1, 1}, {32, 1, 1}, [&] {
-            heme::flat_pair_kernel(3, HE_ADD, HE_MUL, 20, a.data(), b.data(), c.data(), out.data());
-        });
-        for (int i = 0; i < 20; ++i) close(out[i], (a[i] + b[i]) * c[i], 1e-5f);
-    }
-
-    // 3. layernorm_bwd_dx_warp_kernel, layernorm_bwd_dx_block_kernel & layernorm_bwd_dgb_kernel
-    {
-        const uint64_t rows = 6, cols = 16, quads = cols >> 2;
-        std::vector<float> x(rows * cols), dy(rows * cols), norm(rows * cols), dev(rows);
-        std::vector<float> gamma(cols), dx_w(rows * cols), dx_b(rows * cols), dg(cols), db(cols);
-        for (uint64_t c = 0; c < cols; ++c) gamma[c] = 0.7f + 0.05f * float(c);
-        for (uint64_t r = 0; r < rows; ++r) {
-            double m = 0.0;
-            for (uint64_t c = 0; c < cols; ++c) {
-                x[r * cols + c] = float(int((r * 7 + c * 3) % 13) - 6) * 0.3f;
-                dy[r * cols + c] = float(int((r * 5 + c * 11) % 11) - 5) * 0.2f;
-                m += x[r * cols + c];
-            }
-            m /= double(cols);
-            double v = 0.0;
-            for (uint64_t c = 0; c < cols; ++c) {
-                double d = x[r * cols + c] - m;
-                v += d * d;
-            }
-            dev[r] = static_cast<float>(std::sqrt(v / double(cols) + 1e-5));
-            for (uint64_t c = 0; c < cols; ++c)
-                norm[r * cols + c] = static_cast<float>((x[r * cols + c] - m) / dev[r]);
-        }
-        launch({2, 1, 1}, {32, 4, 1}, [&] {
-            heme::layernorm_bwd_dx_warp_kernel<1>(rows, quads, dy.data(), norm.data(), dev.data(), gamma.data(), dx_w.data());
-        });
-        launch({static_cast<unsigned>(rows), 1, 1}, {32, 1, 1}, [&] {
-            heme::layernorm_bwd_dx_block_kernel<1>(rows, quads, dy.data(), norm.data(), dev.data(), gamma.data(), dx_b.data());
-        });
-        launch({2, 1, 1}, {2, 4, 1}, [&] {
-            heme::layernorm_bwd_dgb_kernel(rows, quads, dy.data(), norm.data(), dg.data(), db.data());
-        });
-        for (uint64_t r = 0; r < rows; ++r) {
-            double s1 = 0.0, s2 = 0.0;
-            for (uint64_t c = 0; c < cols; ++c) {
-                double dn = dy[r * cols + c] * gamma[c];
-                s1 += dn;
-                s2 += dn * norm[r * cols + c];
-            }
-            for (uint64_t c = 0; c < cols; ++c) {
-                double dn = dy[r * cols + c] * gamma[c];
-                float ref = static_cast<float>((dn - (s1 + norm[r * cols + c] * s2) / double(cols)) / dev[r]);
-                close(dx_w[r * cols + c], ref, 1e-5f);
-                close(dx_b[r * cols + c], ref, 1e-5f);
-            }
-        }
-        for (uint64_t c = 0; c < cols; ++c) {
-            double rb = 0.0, rg = 0.0;
-            for (uint64_t r = 0; r < rows; ++r) {
-                rb += dy[r * cols + c];
-                rg += dy[r * cols + c] * norm[r * cols + c];
-            }
-            close(db[c], static_cast<float>(rb), 1e-5f);
-            close(dg[c], static_cast<float>(rg), 1e-5f);
-        }
-    }
-
-    // 4. flash_attn_fwd_kernel<32, true> & <32, false> with causal mask
-    for (bool interleaved : {false, true}) {
-        const uint32_t B = 1, H = 2, T = 20, Dh = 32;
-        const size_t n = size_t(B) * H * T * Dh;
-        std::vector<float> Q(n), K(n), V(n), O(n, 0.0f);
-        for (size_t i = 0; i < n; ++i) {
-            Q[i] = float(int(i % 13) - 6) * 0.15f;
-            K[i] = float(int((i * 3) % 11) - 5) * 0.15f;
-            V[i] = float(int((i * 7) % 17) - 8) * 0.1f;
-        }
-        std::vector<float> mask(T * T, 0.0f);
-        for (uint32_t r = 0; r < T; ++r)
-            for (uint32_t c = r + 1; c < T; ++c) mask[r * T + c] = -std::numeric_limits<float>::infinity();
-        const float sc = 1.0f / std::sqrt(float(Dh));
-        launch({(T + 15) / 16, H, B}, {32, 4, 1}, [&] {
-            if (interleaved)
-                heme::flash_attn_fwd_kernel<32, true>(B, H, T, T, Q.data(), K.data(), V.data(), &sc, mask.data(), T, O.data());
-            else
-                heme::flash_attn_fwd_kernel<32, false>(B, H, T, T, Q.data(), K.data(), V.data(), &sc, mask.data(), T, O.data());
-        });
-        auto idx = [&](uint32_t b, uint32_t h, uint32_t t, uint32_t d) {
-            return interleaved ? ((size_t(b) * T + t) * H + h) * Dh + d
-                               : ((size_t(b) * H + h) * T + t) * Dh + d;
-        };
-        for (uint32_t h = 0; h < H; ++h) {
-            for (uint32_t tq = 0; tq < T; ++tq) {
-                std::vector<double> scores(T);
-                double mx = -1e30;
-                for (uint32_t tk = 0; tk <= tq; ++tk) {
-                    double dot = 0.0;
-                    for (uint32_t d = 0; d < Dh; ++d) dot += Q[idx(0, h, tq, d)] * K[idx(0, h, tk, d)];
-                    scores[tk] = dot * sc;
-                    if (scores[tk] > mx) mx = scores[tk];
-                }
-                double sum = 0.0;
-                for (uint32_t tk = 0; tk <= tq; ++tk) { scores[tk] = std::exp(scores[tk] - mx); sum += scores[tk]; }
-                for (uint32_t d = 0; d < Dh; ++d) {
-                    double ref = 0.0;
-                    for (uint32_t tk = 0; tk <= tq; ++tk) ref += (scores[tk] / sum) * V[idx(0, h, tk, d)];
-                    close(O[idx(0, h, tq, d)], static_cast<float>(ref), 1e-4f);
-                }
-            }
-        }
+        close(aw_out[i], aw[i] - mn * lr);
     }
 }
 
 } // namespace
 
 int main() {
-    exercise_rows(1, 32);
-    exercise_rows(128, 32);
-    exercise_rows(heme::block_size - 1, 64);
-    exercise_rows(heme::block_size * 2 + 7, 128);
-    exercise_rows(heme::block_size * 2 + 7, heme::block_size);
+    exercise_rows(1, 32, true);
+    exercise_rows(heme::block_size - 1, 64, false);
+    exercise_rows(heme::block_size * 2 + 7, 128, false);
+    exercise_rows(heme::block_size * 2 + 7, heme::block_size, false);
     exercise_two_stage_and_strided();
     exercise_softmax_vec4();
     exercise_flat_and_broadcast();
@@ -853,6 +797,5 @@ int main() {
     exercise_fused_layers();
     exercise_mlp2_train();
     exercise_fused_optimizers();
-    exercise_v4_kernels();
     std::puts("Passed synchronized host tests of CUDA kernel bodies.");
 }

@@ -497,20 +497,44 @@ __global__ void softmax_vec4_warp_kernel(uint64_t rows, uint64_t quads,
     }
 }
 
-// Lean branch-free block softmax for plain log_softmax / softmax (256 < cols <= 2048).
-// Uses __restrict__, single fast_expf, and stcs4 on dual outputs to preserve L2 input residency.
-template <unsigned Quads>
-__global__ void softmax_plain_vec4_block_kernel(uint64_t rows, uint64_t quads,
-                                                const float * __restrict__ x,
-                                                float * __restrict__ log_out,
-                                                float * __restrict__ exp_out) {
+// Block-wide vec4 log-softmax / softmax / scale+mask+softmax for 256 < cols <= 2048.
+// HasScaleMask=false compiles out scale/mask branches for lean register usage on plain softmax.
+template <unsigned Quads, bool HasScaleMask>
+__global__ void softmax_vec4_block_kernel(uint64_t rows, uint64_t quads,
+                                          const float * __restrict__ x,
+                                          const float * __restrict__ scale_ptr,
+                                          const float * __restrict__ mask, uint64_t mask_rows,
+                                          float * __restrict__ scaled_out,
+                                          float * __restrict__ masked_out,
+                                          float * __restrict__ log_out,
+                                          float * __restrict__ exp_out) {
     __shared__ float scratch[scratch_size];
     const float4 * __restrict__ px = reinterpret_cast<const float4 *>(x);
     float4 * __restrict__ ol = log_out ? reinterpret_cast<float4 *>(log_out) : nullptr;
     float4 * __restrict__ oe = exp_out ? reinterpret_cast<float4 *>(exp_out) : nullptr;
+    float sc = 1.0f;
+    bool has_scale = false;
+    const float4 *pm = nullptr;
+    float4 *os = nullptr;
+    float4 *om = nullptr;
+    if constexpr (HasScaleMask) {
+        sc = scale_ptr ? *scale_ptr : 1.0f;
+        has_scale = scale_ptr != nullptr;
+        pm = mask ? reinterpret_cast<const float4 *>(mask) : nullptr;
+        os = scaled_out ? reinterpret_cast<float4 *>(scaled_out) : nullptr;
+        om = masked_out ? reinterpret_cast<float4 *>(masked_out) : nullptr;
+    } else {
+        (void)scale_ptr;
+        (void)mask;
+        (void)mask_rows;
+        (void)scaled_out;
+        (void)masked_out;
+    }
 
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const float4 * __restrict__ rx = px + row * quads;
+        const uint64_t rbase = row * quads;
+        const float4 * __restrict__ rx = px + rbase;
+        const uint64_t mbase = (HasScaleMask && pm) ? (row % mask_rows) * quads : 0;
         float4 vals[Quads]{};
         float4 exps[Quads]{};
         float local_max = -CUDART_INF_F;
@@ -520,7 +544,18 @@ __global__ void softmax_plain_vec4_block_kernel(uint64_t rows, uint64_t quads,
         for (unsigned k = 0; k < Quads; ++k) {
             const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
             if (q < quads) {
-                const float4 v = ldg4(&rx[q]);
+                float4 v = ldg4(&rx[q]);
+                if constexpr (HasScaleMask) {
+                    if (has_scale) {
+                        v = {v.x * sc, v.y * sc, v.z * sc, v.w * sc};
+                        if (os) os[rbase + q] = v;
+                    }
+                    if (pm) {
+                        const float4 m = ldg4(&pm[mbase + q]);
+                        v = {v.x + m.x, v.y + m.y, v.z + m.z, v.w + m.w};
+                        if (om) om[rbase + q] = v;
+                    }
+                }
                 vals[k] = v;
                 local_max = fmaxf(local_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
             }
@@ -545,8 +580,8 @@ __global__ void softmax_plain_vec4_block_kernel(uint64_t rows, uint64_t quads,
         const float total = combine_block<float, false>(local_sum, scratch);
         const float shift = ol ? logf(total) : 0.0f;
         const float inv_total = oe ? (1.0f / total) : 0.0f;
-        float4 * __restrict__ rl = ol ? ol + row * quads : nullptr;
-        float4 * __restrict__ re = oe ? oe + row * quads : nullptr;
+        float4 * __restrict__ rl = ol ? ol + rbase : nullptr;
+        float4 * __restrict__ re = oe ? oe + rbase : nullptr;
 #ifdef __CUDACC__
 #pragma unroll
 #endif
@@ -560,93 +595,6 @@ __global__ void softmax_plain_vec4_block_kernel(uint64_t rows, uint64_t quads,
                 if (re) {
                     re[q] = {exps[k].x * inv_total, exps[k].y * inv_total,
                              exps[k].z * inv_total, exps[k].w * inv_total};
-                }
-            }
-        }
-    }
-}
-
-// Block-wide scale + optional mask + softmax for 256 < cols <= 2048.
-template <unsigned Quads>
-__global__ void softmax_vec4_block_kernel(uint64_t rows, uint64_t quads,
-                                          const float * __restrict__ x,
-                                          const float * __restrict__ scale_ptr,
-                                          const float * __restrict__ mask, uint64_t mask_rows,
-                                          float * __restrict__ scaled_out,
-                                          float * __restrict__ masked_out,
-                                          float * __restrict__ log_out,
-                                          float * __restrict__ exp_out) {
-    __shared__ float scratch[scratch_size];
-    const float sc = scale_ptr ? *scale_ptr : 1.0f;
-    const bool has_scale = scale_ptr != nullptr;
-    const float4 *px = reinterpret_cast<const float4 *>(x);
-    const float4 *pm = mask ? reinterpret_cast<const float4 *>(mask) : nullptr;
-    float4 *os = scaled_out ? reinterpret_cast<float4 *>(scaled_out) : nullptr;
-    float4 *om = masked_out ? reinterpret_cast<float4 *>(masked_out) : nullptr;
-    float4 *ol = log_out ? reinterpret_cast<float4 *>(log_out) : nullptr;
-    float4 *oe = exp_out ? reinterpret_cast<float4 *>(exp_out) : nullptr;
-
-    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const uint64_t rbase = row * quads;
-        const uint64_t mbase = pm ? (row % mask_rows) * quads : 0;
-        float4 vals[Quads]{};
-        float4 exps[Quads]{};
-        float local_max = -CUDART_INF_F;
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-        for (unsigned k = 0; k < Quads; ++k) {
-            const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
-            if (q < quads) {
-                float4 v = ldg4(&px[rbase + q]);
-                if (has_scale) {
-                    v = {v.x * sc, v.y * sc, v.z * sc, v.w * sc};
-                    if (os) os[rbase + q] = v;
-                }
-                if (pm) {
-                    const float4 m = ldg4(&pm[mbase + q]);
-                    v = {v.x + m.x, v.y + m.y, v.z + m.z, v.w + m.w};
-                    if (om) om[rbase + q] = v;
-                }
-                vals[k] = v;
-                local_max = fmaxf(local_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
-            } else {
-                vals[k] = {-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F};
-            }
-        }
-        const float peak = combine_block<float, true>(local_max, scratch);
-        float local_sum = 0.0f;
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-        for (unsigned k = 0; k < Quads; ++k) {
-            const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
-            if (q < quads) {
-                const float4 c = {vals[k].x - peak, vals[k].y - peak,
-                                  vals[k].z - peak, vals[k].w - peak};
-                vals[k] = c;
-                const float4 e = {fast_expf(c.x), fast_expf(c.y),
-                                  fast_expf(c.z), fast_expf(c.w)};
-                exps[k] = e;
-                local_sum += (e.x + e.y) + (e.z + e.w);
-            }
-        }
-        const float total = combine_block<float, false>(local_sum, scratch);
-        const float shift = ol ? logf(total) : 0.0f;
-        const float inv_total = oe ? (1.0f / total) : 0.0f;
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-        for (unsigned k = 0; k < Quads; ++k) {
-            const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
-            if (q < quads) {
-                if (ol) {
-                    ol[rbase + q] = {vals[k].x - shift, vals[k].y - shift,
-                                     vals[k].z - shift, vals[k].w - shift};
-                }
-                if (oe) {
-                    oe[rbase + q] = {exps[k].x * inv_total, exps[k].y * inv_total,
-                                     exps[k].z * inv_total, exps[k].w * inv_total};
                 }
             }
         }
