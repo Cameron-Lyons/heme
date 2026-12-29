@@ -1,0 +1,993 @@
+/// Einstein summation (`einsum`, `Graph.einsum`) and tensor contraction
+/// (`Tensor.tensordot`, `Graph.tensordot`).
+namespace heme
+
+priv const EIN_ELLIPSIS_BASE: u64 = 100
+
+priv struct ein_ParsedOperand {
+    priv labels: Vec<u64>
+    priv ell_pos: Option<u64>
+}
+
+priv struct ein_Plan {
+    priv op_labels: Vec<Vec<u64>>
+    priv op_ell_broadcast: Vec<Option<Vec<u64>>>
+    priv out_labels: Vec<u64>
+    priv dim_sizes: Map<u64, u64>
+}
+
+priv fn ein_char_label(b: u8) -> Option<u64> {
+    if b >= 97u8 && b <= 122u8 {
+        return .Some((b - 97u8).to_u64())
+    }
+    if b >= 65u8 && b <= 90u8 {
+        return .Some((b - 65u8).to_u64() + 26)
+    }
+    .None
+}
+
+// Parses one subscript term such as "bhqd" or "...ij" into letter IDs + optional ellipsis position.
+priv fn ein_parse_term(bytes: [u8]) -> ein_ParsedOperand fails { Error } {
+    let labels: Vec<u64> = []
+    let ell_pos: Option<u64> = .None
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b == 46u8 {
+            // '.'
+            if i + 2 >= n || bytes[i + 1] != 46u8 || bytes[i + 2] != 46u8 {
+                fail .InvalidHyperparameter
+            }
+            if ell_pos.is_some() { fail .InvalidHyperparameter }
+            ell_pos = .Some(labels.len())
+            i += 3
+        } else if ein_char_label(b) is .Some(lbl) {
+            labels.push(lbl)
+            i += 1
+        } else {
+            fail .InvalidHyperparameter
+        }
+    }
+    ein_ParsedOperand { labels, ell_pos }
+}
+
+priv fn ein_parse(expr: str, shapes: [Vec<u64>]) -> ein_Plan fails { Error } {
+    if shapes.is_empty() { fail .InvalidHyperparameter }
+
+    // Strip ASCII whitespace into a compact byte buffer.
+    let clean: Vec<u8> = []
+    for i in 0..expr.len() {
+        let b = expr.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            clean.push(b)
+        }
+    }
+    let cn = clean.len()
+
+    // Find optional "->".
+    let arrow_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i + 1 < cn {
+        if clean[i] == 45u8 && clean[i + 1] == 62u8 {
+            if arrow_pos.is_some() { fail .InvalidHyperparameter }
+            arrow_pos = .Some(i)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let lhs_end = match arrow_pos {
+        .Some(p) => p
+        .None => cn
+    }
+
+    // Split LHS on ','.
+    let raw_ops: Vec<ein_ParsedOperand> = []
+    let seg_start: u64 = 0
+    for pos in 0..lhs_end {
+        if clean[pos] == 44u8 {
+            raw_ops.push(ein_parse_term(clean.view_of()[seg_start..pos])?)
+            seg_start = pos + 1
+        }
+    }
+    raw_ops.push(ein_parse_term(clean.view_of()[seg_start..lhs_end])?)
+
+    if raw_ops.len() != shapes.len() {
+        fail .SizeMismatch { expected: raw_ops.len(), actual: shapes.len() }
+    }
+
+    // Determine ellipsis rank and broadcast dimensions across all operands.
+    let max_ell: u64 = 0
+    let any_ell = false
+    for k in 0..raw_ops.len() {
+        let rank = shapes[k].len()
+        let explicit_cnt = raw_ops[k].labels.len()
+        if raw_ops[k].ell_pos.is_some() {
+            any_ell = true
+            if rank < explicit_cnt {
+                fail .RankMismatch { expected: explicit_cnt, actual: rank }
+            }
+            let ell_n = rank - explicit_cnt
+            if ell_n > max_ell { max_ell = ell_n }
+        } else if rank != explicit_cnt {
+            fail .RankMismatch { expected: explicit_cnt, actual: rank }
+        }
+    }
+
+    let ell_dims = Vec.filled(max_ell, 1u64)
+    for k in 0..raw_ops.len() {
+        if raw_ops[k].ell_pos is .Some(pos) {
+            let ell_n = shapes[k].len() - raw_ops[k].labels.len()
+            let pad = max_ell - ell_n
+            for j in 0..ell_n {
+                let d = shapes[k][pos + j]
+                let slot = pad + j
+                if ell_dims[slot] == 1 {
+                    ell_dims[slot] = d
+                } else if d != 1 && d != ell_dims[slot] {
+                    fail .IncompatibleShapes
+                }
+            }
+        }
+    }
+
+    // Expand every operand's labels (inserting ellipsis labels and recording any needed broadcast).
+    let dim_sizes: Map<u64, u64> = Map.new()
+    let letter_counts = Vec.filled(52, 0u64)
+    let op_labels: Vec<Vec<u64>> = Vec.with_capacity(raw_ops.len())
+    let op_ell_broadcast: Vec<Option<Vec<u64>>> = Vec.with_capacity(raw_ops.len())
+
+    for k in 0..raw_ops.len() {
+        let shape = shapes[k].view_of()
+        let term = raw_ops[k].labels.view_of()
+        let labels: Vec<u64> = []
+        let target_shape: Vec<u64> = []
+        let needs_bcast = false
+
+        match raw_ops[k].ell_pos {
+            .Some(pos) => {
+                let ell_n = shape.len() - term.len()
+                let pad = max_ell - ell_n
+                for j in 0..pos {
+                    let lbl = term[j]
+                    let d = shape[j]
+                    letter_counts[lbl] += 1
+                    if dim_sizes.get_view(lbl) is .Some(prev) {
+                        if prev != d { fail .IncompatibleShapes }
+                    } else {
+                        dim_sizes.insert(lbl, d)
+                    }
+                    labels.push(lbl)
+                    target_shape.push(d)
+                }
+                for s in 0..max_ell {
+                    let lbl = EIN_ELLIPSIS_BASE + s
+                    let d = ell_dims[s]
+                    dim_sizes.insert(lbl, d)
+                    labels.push(lbl)
+                    target_shape.push(d)
+                    if s < pad || shape[pos + (s - pad)] != d { needs_bcast = true }
+                }
+                for j in pos..term.len() {
+                    let lbl = term[j]
+                    let d = shape[ell_n + j]
+                    letter_counts[lbl] += 1
+                    if dim_sizes.get_view(lbl) is .Some(prev) {
+                        if prev != d { fail .IncompatibleShapes }
+                    } else {
+                        dim_sizes.insert(lbl, d)
+                    }
+                    labels.push(lbl)
+                    target_shape.push(d)
+                }
+            }
+            .None => {
+                for j in 0..term.len() {
+                    let lbl = term[j]
+                    let d = shape[j]
+                    letter_counts[lbl] += 1
+                    if dim_sizes.get_view(lbl) is .Some(prev) {
+                        if prev != d { fail .IncompatibleShapes }
+                    } else {
+                        dim_sizes.insert(lbl, d)
+                    }
+                    labels.push(lbl)
+                    target_shape.push(d)
+                }
+            }
+        }
+        op_labels.push(move labels)
+        if needs_bcast {
+            op_ell_broadcast.push(.Some(move target_shape))
+        } else {
+            op_ell_broadcast.push(.None)
+        }
+    }
+
+    // Build output labels (explicit or implicit).
+    let out_labels: Vec<u64> = []
+    match arrow_pos {
+        .Some(p) => {
+            let rhs_term = ein_parse_term(clean.view_of()[p + 2..cn])?
+            let seen: Set<u64> = Set.new()
+            match rhs_term.ell_pos {
+                .Some(epos) => {
+                    for j in 0..epos {
+                        let lbl = rhs_term.labels[j]
+                        if !dim_sizes.contains(lbl) || !seen.insert(lbl) {
+                            fail .InvalidHyperparameter
+                        }
+                        out_labels.push(lbl)
+                    }
+                    for s in 0..max_ell {
+                        let lbl = EIN_ELLIPSIS_BASE + s
+                        let _ = seen.insert(lbl)
+                        out_labels.push(lbl)
+                    }
+                    for j in epos..rhs_term.labels.len() {
+                        let lbl = rhs_term.labels[j]
+                        if !dim_sizes.contains(lbl) || !seen.insert(lbl) {
+                            fail .InvalidHyperparameter
+                        }
+                        out_labels.push(lbl)
+                    }
+                }
+                .None => {
+                    for lbl in rhs_term.labels {
+                        if !dim_sizes.contains(lbl) || !seen.insert(lbl) {
+                            fail .InvalidHyperparameter
+                        }
+                        out_labels.push(lbl)
+                    }
+                }
+            }
+        }
+        .None => {
+            if any_ell {
+                for s in 0..max_ell { out_labels.push(EIN_ELLIPSIS_BASE + s) }
+            }
+            // Implicit ASCII order: uppercase 'A'..'Z' (26..52) come before lowercase 'a'..'z' (0..26).
+            for lbl in 26..52 {
+                if letter_counts[lbl] == 1 { out_labels.push(lbl) }
+            }
+            for lbl in 0..26 {
+                if letter_counts[lbl] == 1 { out_labels.push(lbl) }
+            }
+        }
+    }
+
+    ein_Plan { op_labels, op_ell_broadcast, out_labels, dim_sizes }
+}
+
+priv fn ein_contains(xs: [u64], target: u64) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+priv fn ein_index_of(xs: [u64], target: u64) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == target { return .Some(i) } }
+    .None
+}
+
+priv fn ein_label_needed_elsewhere(
+    lbl: u64,
+    skip_a: u64,
+    skip_b: Option<u64>,
+    active_labels: [Vec<u64>],
+    out_labels: [u64],
+) -> bool {
+    if ein_contains(out_labels, lbl) { return true }
+    for idx in 0..active_labels.len() {
+        if idx == skip_a { continue }
+        if skip_b is .Some(sb) && idx == sb { continue }
+        if ein_contains(active_labels[idx].view_of(), lbl) { return true }
+    }
+    false
+}
+
+priv fn ein_prod_dims(labels: [u64], dim_sizes: Map<u64, u64>) -> u64 {
+    let p: u64 = 1
+    for lbl in labels {
+        let d = dim_sizes.get_view(lbl) ?? 1
+        p *= d
+    }
+    p
+}
+
+// Builds diagonal flat indices for collapsing `mult` repeated axes of length `d` into one axis.
+priv fn ein_diag_indices(d: u64, mult: u64) -> IndexTensor fails { Error } {
+    let step: u64 = 0
+    let pow_d: u64 = 1
+    for _ in 0..mult {
+        step += pow_d
+        pow_d *= d
+    }
+    let idx = Vec.from_fn(d) { i => (i * step).to_i64() }
+    IndexTensor.from_vec([d], move idx)?
+}
+
+// --- Eager Tensor helpers for einsum ---
+
+priv fn ein_tensor_expand_ell(
+    t: Tensor,
+    cur_labels: [u64],
+    target_opt: Option<Vec<u64>>,
+) -> Tensor fails { Error } {
+    let .Some(target) = target_opt else { return t.clone() }
+    let src_shape = t.shape()
+    if src_shape.len() == target.len() {
+        return t.broadcast_to(target.view_of())?
+    }
+    // Insert singleton axes at the start of the ellipsis segment before broadcasting.
+    let ell_start: u64 = 0
+    for i in 0..cur_labels.len() {
+        if cur_labels[i] >= EIN_ELLIPSIS_BASE {
+            ell_start = i
+            break
+        }
+    }
+    let pad = target.len() - src_shape.len()
+    let padded: Vec<u64> = Vec.with_capacity(target.len())
+    for i in 0..ell_start { padded.push(src_shape[i]) }
+    for _ in 0..pad { padded.push(1) }
+    for i in ell_start..src_shape.len() { padded.push(src_shape[i]) }
+    t.clone().reshape(padded.view_of())?.broadcast_to(target.view_of())?
+}
+
+// Collapses any repeated labels within a single eager Tensor via generalized diagonal extraction.
+priv fn ein_tensor_dedup(
+    t: Tensor,
+    labels: [u64],
+) -> (Tensor, Vec<u64>) fails { Error } {
+    let cur = t.clone()
+    let cur_lbl = labels.to_vec()
+    while true {
+        let dup_lbl: Option<u64> = .None
+        for i in 0..cur_lbl.len() {
+            for j in i + 1..cur_lbl.len() {
+                if cur_lbl[i] == cur_lbl[j] {
+                    dup_lbl = .Some(cur_lbl[i])
+                    break
+                }
+            }
+            if dup_lbl.is_some() { break }
+        }
+        let .Some(target) = dup_lbl else { break }
+
+        let other_axes: Vec<u64> = []
+        let dup_axes: Vec<u64> = []
+        let next_lbl: Vec<u64> = []
+        for i in 0..cur_lbl.len() {
+            if cur_lbl[i] == target {
+                dup_axes.push(i)
+            } else {
+                other_axes.push(i)
+                next_lbl.push(cur_lbl[i])
+            }
+        }
+        let perm: Vec<u64> = Vec.with_capacity(cur_lbl.len())
+        for ax in other_axes { perm.push(ax) }
+        for ax in dup_axes { perm.push(ax) }
+        let permuted = cur.permute(perm.view_of())?
+        let ps = permuted.shape()
+        let d = ps[other_axes.len()]
+        let mult = dup_axes.len()
+        let flat_tail: u64 = 1
+        for _ in 0..mult { flat_tail *= d }
+        let flat_shape: Vec<u64> = Vec.with_capacity(other_axes.len() + 1)
+        for i in 0..other_axes.len() { flat_shape.push(ps[i]) }
+        flat_shape.push(flat_tail)
+        let reshaped = permuted.reshape(flat_shape.view_of())?
+        let diag_idx = ein_diag_indices(d, mult)?
+        cur = reshaped.index_select(diag_idx, other_axes.len())?
+        next_lbl.push(target)
+        cur_lbl = next_lbl
+    }
+    (move cur, move cur_lbl)
+}
+
+priv fn ein_tensor_reduce_dead(
+    t: Tensor,
+    labels: [u64],
+    keep: [u64],
+) -> (Tensor, Vec<u64>) fails { Error } {
+    let cur = t.clone()
+    let cur_lbl = labels.to_vec()
+    let i: u64 = 0
+    while i < cur_lbl.len() {
+        if !ein_contains(keep, cur_lbl[i]) {
+            if cur.rank() == 1 {
+                cur = cur.sum()
+            } else {
+                cur = cur.sum_axis(i)?.squeeze(i)?
+            }
+            let next_lbl: Vec<u64> = Vec.with_capacity(cur_lbl.len() - 1)
+            for j in 0..cur_lbl.len() {
+                if j != i { next_lbl.push(cur_lbl[j]) }
+            }
+            cur_lbl = next_lbl
+        } else {
+            i += 1
+        }
+    }
+    (move cur, move cur_lbl)
+}
+
+priv fn ein_tensor_permute_to(
+    t: Tensor,
+    cur_lbl: [u64],
+    target_lbl: [u64],
+) -> Tensor fails { Error } {
+    if cur_lbl.eq(target_lbl) { return t.clone() }
+    let perm: Vec<u64> = Vec.with_capacity(target_lbl.len())
+    for lbl in target_lbl {
+        let .Some(idx) = ein_index_of(cur_lbl, lbl) else { fail .InvalidPermutation }
+        perm.push(idx)
+    }
+    t.permute(perm.view_of())?
+}
+
+priv fn ein_classify_pair(
+    a_lbl: [u64],
+    b_lbl: [u64],
+    idx_a: u64,
+    idx_b: u64,
+    active_labels: [Vec<u64>],
+    out_labels: [u64],
+) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let batch: Vec<u64> = []
+    let contract: Vec<u64> = []
+    let left_free: Vec<u64> = []
+    let right_free: Vec<u64> = []
+    for lbl in a_lbl {
+        if ein_contains(b_lbl, lbl) {
+            if ein_label_needed_elsewhere(lbl, idx_a, .Some(idx_b), active_labels, out_labels) {
+                batch.push(lbl)
+            } else {
+                contract.push(lbl)
+            }
+        } else {
+            left_free.push(lbl)
+        }
+    }
+    for lbl in b_lbl {
+        if !ein_contains(a_lbl, lbl) { right_free.push(lbl) }
+    }
+    (move batch, move contract, move left_free, move right_free)
+}
+
+// Greedy contraction selector minimizing intermediate tensor size, breaking ties by FLOPs.
+priv fn ein_pick_pair(
+    active_labels: [Vec<u64>],
+    out_labels: [u64],
+    dim_sizes: Map<u64, u64>,
+) -> (u64, u64) {
+    let n = active_labels.len()
+    let best_i: u64 = 0
+    let best_j: u64 = 1
+    let best_has_shared = false
+    let best_out_size = std.u64.MAX
+    let best_flops = std.u64.MAX
+    for i in 0..n {
+        for j in i + 1..n {
+            let (batch, contract, lf, rf) = ein_classify_pair(
+                active_labels[i].view_of(),
+                active_labels[j].view_of(),
+                i, j, active_labels, out_labels,
+            )
+            let shared = !batch.is_empty() || !contract.is_empty()
+            let b_sz = ein_prod_dims(batch.view_of(), dim_sizes)
+            let l_sz = ein_prod_dims(lf.view_of(), dim_sizes)
+            let r_sz = ein_prod_dims(rf.view_of(), dim_sizes)
+            let c_sz = ein_prod_dims(contract.view_of(), dim_sizes)
+            let out_sz = b_sz * l_sz * r_sz
+            let flops = out_sz * c_sz
+            let better = (shared && !best_has_shared)
+                || (shared == best_has_shared
+                    && (out_sz < best_out_size || (out_sz == best_out_size && flops < best_flops)))
+            if better {
+                best_i = i
+                best_j = j
+                best_has_shared = shared
+                best_out_size = out_sz
+                best_flops = flops
+            }
+        }
+    }
+    (best_i, best_j)
+}
+
+priv fn ein_tensor_contract_pair(
+    a: Tensor,
+    a_lbl: [u64],
+    b: Tensor,
+    b_lbl: [u64],
+    batch: [u64],
+    contract: [u64],
+    left_free: [u64],
+    right_free: [u64],
+    dim_sizes: Map<u64, u64>,
+) -> (Tensor, Vec<u64>) fails { Error } {
+    let out_lbl: Vec<u64> = Vec.with_capacity(batch.len() + left_free.len() + right_free.len())
+    for l in batch { out_lbl.push(l) }
+    for l in left_free { out_lbl.push(l) }
+    for l in right_free { out_lbl.push(l) }
+
+    // Fast path: pure elementwise multiplication (no contracted or free axes).
+    if contract.is_empty() && left_free.is_empty() && right_free.is_empty() {
+        let a_p = ein_tensor_permute_to(a, a_lbl, batch)?
+        let b_p = ein_tensor_permute_to(b, b_lbl, batch)?
+        return (a_p.mul(b_p)?, move out_lbl)
+    }
+
+    let a_order: Vec<u64> = Vec.with_capacity(a_lbl.len())
+    for l in batch { a_order.push(l) }
+    for l in left_free { a_order.push(l) }
+    for l in contract { a_order.push(l) }
+    let b_order: Vec<u64> = Vec.with_capacity(b_lbl.len())
+    for l in batch { b_order.push(l) }
+    for l in contract { b_order.push(l) }
+    for l in right_free { b_order.push(l) }
+
+    let a_p = ein_tensor_permute_to(a, a_lbl, a_order.view_of())?
+    let b_p = ein_tensor_permute_to(b, b_lbl, b_order.view_of())?
+
+    let m = ein_prod_dims(left_free, dim_sizes)
+    let k = ein_prod_dims(contract, dim_sizes)
+    let n = ein_prod_dims(right_free, dim_sizes)
+
+    let a_mat_shape: Vec<u64> = Vec.with_capacity(batch.len() + 2)
+    let b_mat_shape: Vec<u64> = Vec.with_capacity(batch.len() + 2)
+    let out_shape: Vec<u64> = Vec.with_capacity(out_lbl.len())
+    for l in batch {
+        let d = dim_sizes.get_view(l) ?? 1
+        a_mat_shape.push(d)
+        b_mat_shape.push(d)
+        out_shape.push(d)
+    }
+    for l in left_free { out_shape.push(dim_sizes.get_view(l) ?? 1) }
+    for l in right_free { out_shape.push(dim_sizes.get_view(l) ?? 1) }
+    a_mat_shape.push(m)
+    a_mat_shape.push(k)
+    b_mat_shape.push(k)
+    b_mat_shape.push(n)
+
+    let a_mat = a_p.reshape(a_mat_shape.view_of())?
+    let b_mat = b_p.reshape(b_mat_shape.view_of())?
+    let prod = a_mat.matmul(b_mat)?
+    let out = prod.reshape(out_shape.view_of())?
+    (move out, move out_lbl)
+}
+
+/// Evaluates an Einstein summation expression eagerly over `tensors`.
+/// Supports explicit (`"ij,jk->ik"`, `"bhqd,bhkd->bhqk"`, `"ii->i"`, `"bij->bji"`),
+/// ellipsis (`"...ij,...jk->...ik"`), and implicit output modes.
+pub fn einsum(expr: str, tensors: [Tensor]) -> Tensor fails { Error } {
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(tensors.len())
+    for t in tensors { shapes.push(t.shape().to_vec()) }
+    let plan = ein_parse(expr, shapes.view_of())?
+
+    let active_t: Vec<Tensor> = Vec.with_capacity(tensors.len())
+    let active_l: Vec<Vec<u64>> = Vec.with_capacity(tensors.len())
+    for k in 0..tensors.len() {
+        let expanded = ein_tensor_expand_ell(
+            tensors[k], plan.op_labels[k].view_of(), plan.op_ell_broadcast[k].clone(),
+        )?
+        let (deduped, lbls) = ein_tensor_dedup(expanded, plan.op_labels[k].view_of())?
+        active_t.push(move deduped)
+        active_l.push(move lbls)
+    }
+
+    // Reduce axes unique to a single operand that are not in the output.
+    for k in 0..active_t.len() {
+        let keep: Vec<u64> = []
+        for lbl in active_l[k] {
+            if ein_label_needed_elsewhere(lbl, k, .None, active_l.view_of(), plan.out_labels.view_of()) {
+                keep.push(lbl)
+            }
+        }
+        if keep.len() < active_l[k].len() {
+            let (reduced, new_lbl) = ein_tensor_reduce_dead(active_t[k], active_l[k].view_of(), keep.view_of())?
+            active_t[k] = move reduced
+            active_l[k] = move new_lbl
+        }
+    }
+
+    // Greedy pairwise contractions.
+    while active_t.len() > 1 {
+        let (i, j) = ein_pick_pair(active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes)
+        let (batch, contract, lf, rf) = ein_classify_pair(
+            active_l[i].view_of(), active_l[j].view_of(),
+            i, j, active_l.view_of(), plan.out_labels.view_of(),
+        )
+        let (res, res_lbl) = ein_tensor_contract_pair(
+            active_t[i], active_l[i].view_of(),
+            active_t[j], active_l[j].view_of(),
+            batch.view_of(), contract.view_of(), lf.view_of(), rf.view_of(),
+            plan.dim_sizes,
+        )?
+        let next_t: Vec<Tensor> = Vec.with_capacity(active_t.len() - 1)
+        let next_l: Vec<Vec<u64>> = Vec.with_capacity(active_l.len() - 1)
+        for idx in 0..active_t.len() {
+            if idx != i && idx != j {
+                next_t.push(active_t[idx].clone())
+                next_l.push(active_l[idx].clone())
+            }
+        }
+        next_t.push(move res)
+        next_l.push(move res_lbl)
+        active_t = next_t
+        active_l = next_l
+    }
+
+    ein_tensor_permute_to(active_t[0], active_l[0].view_of(), plan.out_labels.view_of())?
+}
+
+// --- Differentiable Graph helpers for Graph.einsum ---
+
+priv fn ein_graph_expand_ell(
+    mut g: Graph,
+    node: Node,
+    cur_labels: [u64],
+    target_opt: Option<Vec<u64>>,
+) -> Node fails { Error } {
+    let .Some(target) = target_opt else { return node }
+    let src_shape = g.shape(node)?.to_vec()
+    if src_shape.len() == target.len() {
+        return g.broadcast_to(node, target.view_of())?
+    }
+    let ell_start: u64 = 0
+    for i in 0..cur_labels.len() {
+        if cur_labels[i] >= EIN_ELLIPSIS_BASE {
+            ell_start = i
+            break
+        }
+    }
+    let pad = target.len() - src_shape.len()
+    let padded: Vec<u64> = Vec.with_capacity(target.len())
+    for i in 0..ell_start { padded.push(src_shape[i]) }
+    for _ in 0..pad { padded.push(1) }
+    for i in ell_start..src_shape.len() { padded.push(src_shape[i]) }
+    let r = g.reshape(node, padded.view_of())?
+    g.broadcast_to(r, target.view_of())?
+}
+
+priv fn ein_graph_dedup(
+    mut g: Graph,
+    node: Node,
+    labels: [u64],
+) -> (Node, Vec<u64>) fails { Error } {
+    let cur = node
+    let cur_lbl = labels.to_vec()
+    while true {
+        let dup_lbl: Option<u64> = .None
+        for i in 0..cur_lbl.len() {
+            for j in i + 1..cur_lbl.len() {
+                if cur_lbl[i] == cur_lbl[j] {
+                    dup_lbl = .Some(cur_lbl[i])
+                    break
+                }
+            }
+            if dup_lbl.is_some() { break }
+        }
+        let .Some(target) = dup_lbl else { break }
+
+        let other_axes: Vec<u64> = []
+        let dup_axes: Vec<u64> = []
+        let next_lbl: Vec<u64> = []
+        for i in 0..cur_lbl.len() {
+            if cur_lbl[i] == target {
+                dup_axes.push(i)
+            } else {
+                other_axes.push(i)
+                next_lbl.push(cur_lbl[i])
+            }
+        }
+        let perm: Vec<u64> = Vec.with_capacity(cur_lbl.len())
+        for ax in other_axes { perm.push(ax) }
+        for ax in dup_axes { perm.push(ax) }
+        let permuted = g.permute(cur, perm.view_of())?
+        let ps = g.shape(permuted)?.to_vec()
+        let d = ps[other_axes.len()]
+        let mult = dup_axes.len()
+        let flat_tail: u64 = 1
+        for _ in 0..mult { flat_tail *= d }
+        let flat_shape: Vec<u64> = Vec.with_capacity(other_axes.len() + 1)
+        for i in 0..other_axes.len() { flat_shape.push(ps[i]) }
+        flat_shape.push(flat_tail)
+        let reshaped = g.reshape(permuted, flat_shape.view_of())?
+        let idx_node = g.index_constant(ein_diag_indices(d, mult)?)?
+        cur = g.index_select(reshaped, idx_node, other_axes.len())?
+        next_lbl.push(target)
+        cur_lbl = next_lbl
+    }
+    (cur, move cur_lbl)
+}
+
+priv fn ein_graph_reduce_dead(
+    mut g: Graph,
+    node: Node,
+    labels: [u64],
+    keep: [u64],
+) -> (Node, Vec<u64>) fails { Error } {
+    let cur = node
+    let cur_lbl = labels.to_vec()
+    let i: u64 = 0
+    while i < cur_lbl.len() {
+        if !ein_contains(keep, cur_lbl[i]) {
+            if g.shape(cur)?.len() == 1 {
+                cur = g.sum(cur)?
+            } else {
+                let s = g.sum_axis(cur, i)?
+                cur = g.squeeze(s, i)?
+            }
+            let next_lbl: Vec<u64> = Vec.with_capacity(cur_lbl.len() - 1)
+            for j in 0..cur_lbl.len() {
+                if j != i { next_lbl.push(cur_lbl[j]) }
+            }
+            cur_lbl = next_lbl
+        } else {
+            i += 1
+        }
+    }
+    (cur, move cur_lbl)
+}
+
+priv fn ein_graph_permute_to(
+    mut g: Graph,
+    node: Node,
+    cur_lbl: [u64],
+    target_lbl: [u64],
+) -> Node fails { Error } {
+    if cur_lbl.eq(target_lbl) { return node }
+    let perm: Vec<u64> = Vec.with_capacity(target_lbl.len())
+    for lbl in target_lbl {
+        let .Some(idx) = ein_index_of(cur_lbl, lbl) else { fail .InvalidPermutation }
+        perm.push(idx)
+    }
+    g.permute(node, perm.view_of())?
+}
+
+priv fn ein_graph_contract_pair(
+    mut g: Graph,
+    a: Node,
+    a_lbl: [u64],
+    b: Node,
+    b_lbl: [u64],
+    batch: [u64],
+    contract: [u64],
+    left_free: [u64],
+    right_free: [u64],
+    dim_sizes: Map<u64, u64>,
+) -> (Node, Vec<u64>) fails { Error } {
+    let out_lbl: Vec<u64> = Vec.with_capacity(batch.len() + left_free.len() + right_free.len())
+    for l in batch { out_lbl.push(l) }
+    for l in left_free { out_lbl.push(l) }
+    for l in right_free { out_lbl.push(l) }
+
+    if contract.is_empty() && left_free.is_empty() && right_free.is_empty() {
+        let a_p = ein_graph_permute_to(mut g, a, a_lbl, batch)?
+        let b_p = ein_graph_permute_to(mut g, b, b_lbl, batch)?
+        return (g.mul(a_p, b_p)?, move out_lbl)
+    }
+
+    let a_order: Vec<u64> = Vec.with_capacity(a_lbl.len())
+    for l in batch { a_order.push(l) }
+    for l in left_free { a_order.push(l) }
+    for l in contract { a_order.push(l) }
+    let b_order: Vec<u64> = Vec.with_capacity(b_lbl.len())
+    for l in batch { b_order.push(l) }
+    for l in contract { b_order.push(l) }
+    for l in right_free { b_order.push(l) }
+
+    let a_p = ein_graph_permute_to(mut g, a, a_lbl, a_order.view_of())?
+    let b_p = ein_graph_permute_to(mut g, b, b_lbl, b_order.view_of())?
+
+    let m = ein_prod_dims(left_free, dim_sizes)
+    let k = ein_prod_dims(contract, dim_sizes)
+    let n = ein_prod_dims(right_free, dim_sizes)
+
+    let a_mat_shape: Vec<u64> = Vec.with_capacity(batch.len() + 2)
+    let b_mat_shape: Vec<u64> = Vec.with_capacity(batch.len() + 2)
+    let out_shape: Vec<u64> = Vec.with_capacity(out_lbl.len())
+    for l in batch {
+        let d = dim_sizes.get_view(l) ?? 1
+        a_mat_shape.push(d)
+        b_mat_shape.push(d)
+        out_shape.push(d)
+    }
+    for l in left_free { out_shape.push(dim_sizes.get_view(l) ?? 1) }
+    for l in right_free { out_shape.push(dim_sizes.get_view(l) ?? 1) }
+    a_mat_shape.push(m)
+    a_mat_shape.push(k)
+    b_mat_shape.push(k)
+    b_mat_shape.push(n)
+
+    let a_mat = g.reshape(a_p, a_mat_shape.view_of())?
+    let b_mat = g.reshape(b_p, b_mat_shape.view_of())?
+    let prod = g.matmul(a_mat, b_mat)?
+    let out = g.reshape(prod, out_shape.view_of())?
+    (out, move out_lbl)
+}
+
+/// Records a differentiable Einstein summation contraction onto `g`, inheriting full
+/// VJP/JVP differentiation through primitive `Permute`, `Reshape`, `Matmul`, `Mul`,
+/// `Reduce`, `Broadcast`, and `IndexSelect` ops.
+pub fn Graph.einsum(mut g: Graph, expr: str, nodes: [Node]) -> Node fails { Error } {
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(nodes.len())
+    for n in nodes { shapes.push(g.shape(n)?.to_vec()) }
+    let plan = ein_parse(expr, shapes.view_of())?
+
+    let active_n: Vec<Node> = Vec.with_capacity(nodes.len())
+    let active_l: Vec<Vec<u64>> = Vec.with_capacity(nodes.len())
+    for k in 0..nodes.len() {
+        let expanded = ein_graph_expand_ell(
+            mut g, nodes[k], plan.op_labels[k].view_of(), plan.op_ell_broadcast[k].clone(),
+        )?
+        let (deduped, lbls) = ein_graph_dedup(mut g, expanded, plan.op_labels[k].view_of())?
+        active_n.push(deduped)
+        active_l.push(move lbls)
+    }
+
+    for k in 0..active_n.len() {
+        let keep: Vec<u64> = []
+        for lbl in active_l[k] {
+            if ein_label_needed_elsewhere(lbl, k, .None, active_l.view_of(), plan.out_labels.view_of()) {
+                keep.push(lbl)
+            }
+        }
+        if keep.len() < active_l[k].len() {
+            let (reduced, new_lbl) = ein_graph_reduce_dead(
+                mut g, active_n[k], active_l[k].view_of(), keep.view_of(),
+            )?
+            active_n[k] = reduced
+            active_l[k] = move new_lbl
+        }
+    }
+
+    while active_n.len() > 1 {
+        let (i, j) = ein_pick_pair(active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes)
+        let (batch, contract, lf, rf) = ein_classify_pair(
+            active_l[i].view_of(), active_l[j].view_of(),
+            i, j, active_l.view_of(), plan.out_labels.view_of(),
+        )
+        let (res, res_lbl) = ein_graph_contract_pair(
+            mut g,
+            active_n[i], active_l[i].view_of(),
+            active_n[j], active_l[j].view_of(),
+            batch.view_of(), contract.view_of(), lf.view_of(), rf.view_of(),
+            plan.dim_sizes,
+        )?
+        let next_n: Vec<Node> = Vec.with_capacity(active_n.len() - 1)
+        let next_l: Vec<Vec<u64>> = Vec.with_capacity(active_l.len() - 1)
+        for idx in 0..active_n.len() {
+            if idx != i && idx != j {
+                next_n.push(active_n[idx])
+                next_l.push(active_l[idx].clone())
+            }
+        }
+        next_n.push(res)
+        next_l.push(move res_lbl)
+        active_n = next_n
+        active_l = next_l
+    }
+
+    ein_graph_permute_to(mut g, active_n[0], active_l[0].view_of(), plan.out_labels.view_of())?
+}
+
+// --- Tensor.tensordot and Graph.tensordot ---
+
+priv struct ein_TensordotPlan {
+    priv perm_a: Vec<u64>
+    priv perm_b: Vec<u64>
+    priv m: u64
+    priv k: u64
+    priv n: u64
+    priv out_shape: Vec<u64>
+}
+
+priv fn ein_tensordot_plan(
+    sa: [u64],
+    sb: [u64],
+    axes_a: [u64],
+    axes_b: [u64],
+) -> ein_TensordotPlan fails { Error } {
+    if axes_a.len() != axes_b.len() {
+        fail .SizeMismatch { expected: axes_a.len(), actual: axes_b.len() }
+    }
+    let used_a = Vec.filled(sa.len(), false)
+    let used_b = Vec.filled(sb.len(), false)
+    let k: u64 = 1
+    for i in 0..axes_a.len() {
+        let ax_a = axes_a[i]
+        let ax_b = axes_b[i]
+        if ax_a >= sa.len() { fail .InvalidAxis { axis: ax_a, rank: sa.len() } }
+        if ax_b >= sb.len() { fail .InvalidAxis { axis: ax_b, rank: sb.len() } }
+        if used_a[ax_a] || used_b[ax_b] { fail .InvalidPermutation }
+        if sa[ax_a] != sb[ax_b] { fail .IncompatibleShapes }
+        used_a[ax_a] = true
+        used_b[ax_b] = true
+        k *= sa[ax_a]
+    }
+    let perm_a: Vec<u64> = Vec.with_capacity(sa.len())
+    let out_shape: Vec<u64> = []
+    let m: u64 = 1
+    for i in 0..sa.len() {
+        if !used_a[i] {
+            perm_a.push(i)
+            out_shape.push(sa[i])
+            m *= sa[i]
+        }
+    }
+    for ax in axes_a { perm_a.push(ax) }
+
+    let perm_b: Vec<u64> = Vec.with_capacity(sb.len())
+    for ax in axes_b { perm_b.push(ax) }
+    let n: u64 = 1
+    for i in 0..sb.len() {
+        if !used_b[i] {
+            perm_b.push(i)
+            out_shape.push(sb[i])
+            n *= sb[i]
+        }
+    }
+    let _ = elements(out_shape.view_of())?
+    ein_TensordotPlan { perm_a, perm_b, m, k, n, out_shape }
+}
+
+/// Tensor contraction of `a` and `b` summing over paired axes `(axes_a[i], axes_b[i])`.
+pub fn Tensor.tensordot(
+    a: Tensor,
+    b: Tensor,
+    axes_a: [u64],
+    axes_b: [u64],
+) -> Tensor fails { Error } {
+    let p = ein_tensordot_plan(a.shape(), b.shape(), axes_a, axes_b)?
+    let ap = a.permute(p.perm_a.view_of())?.reshape([p.m, p.k])?
+    let bp = b.permute(p.perm_b.view_of())?.reshape([p.k, p.n])?
+    ap.matmul(bp)?.reshape(p.out_shape.view_of())?
+}
+
+/// Contracts the last `dims` axes of `a` with the first `dims` axes of `b`.
+pub fn Tensor.tensordot_dims(a: Tensor, b: Tensor, dims: u64) -> Tensor fails { Error } {
+    if dims > a.rank() { fail .RankMismatch { expected: dims, actual: a.rank() } }
+    if dims > b.rank() { fail .RankMismatch { expected: dims, actual: b.rank() } }
+    let axes_a = Vec.from_fn(dims) { i => a.rank() - dims + i }
+    let axes_b = Vec.from_fn(dims) { i => i }
+    a.tensordot(b, axes_a.view_of(), axes_b.view_of())?
+}
+
+/// Differentiable tensor contraction of `a` and `b` along paired axes `(axes_a[i], axes_b[i])`.
+pub fn Graph.tensordot(
+    mut g: Graph,
+    a: Node,
+    b: Node,
+    axes_a: [u64],
+    axes_b: [u64],
+) -> Node fails { Error } {
+    let p = ein_tensordot_plan(g.shape(a)?, g.shape(b)?, axes_a, axes_b)?
+    let ap = g.permute(a, p.perm_a.view_of())?
+    let ar = g.reshape(ap, [p.m, p.k])?
+    let bp = g.permute(b, p.perm_b.view_of())?
+    let br = g.reshape(bp, [p.k, p.n])?
+    let prod = g.matmul(ar, br)?
+    g.reshape(prod, p.out_shape.view_of())?
+}
+
+/// Differentiable contraction of the last `dims` axes of `a` with the first `dims` axes of `b`.
+pub fn Graph.tensordot_dims(
+    mut g: Graph,
+    a: Node,
+    b: Node,
+    dims: u64,
+) -> Node fails { Error } {
+    let ra = g.shape(a)?.len()
+    let rb = g.shape(b)?.len()
+    if dims > ra { fail .RankMismatch { expected: dims, actual: ra } }
+    if dims > rb { fail .RankMismatch { expected: dims, actual: rb } }
+    let axes_a = Vec.from_fn(dims) { i => ra - dims + i }
+    let axes_b = Vec.from_fn(dims) { i => i }
+    g.tensordot(a, b, axes_a.view_of(), axes_b.view_of())?
+}

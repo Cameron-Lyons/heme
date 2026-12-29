@@ -1,0 +1,950 @@
+/// Native multi-dtype compute on `TypedTensor`, quantized GEMM (`QuantizedTensor`,
+/// `QuantizedLinear`), direct GGUF `Q4_0`/`Q8_0` block-quantized matmul, and QAT
+/// fake-quantization straight-through estimator (`Graph.fake_quantize_ste`).
+namespace heme
+
+// --- Native multi-dtype arithmetic, matmul, reductions, ReLU, and softmax ---
+
+@derive(Copy, Eq)
+priv enum tc_BinOp { Add, Sub, Mul, Div }
+
+priv fn tc_read_f32(raw: [u8], dt: DType, idx: u64) -> f32 {
+    match dt {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(raw, idx * 4))
+        .F16 => f16_bits_to_f32(std.bytes.load_u16_le(raw, idx * 2))
+        .BF16 => bf16_bits_to_f32(std.bytes.load_u16_le(raw, idx * 2))
+        _ => 0.0
+    }
+}
+
+priv fn tc_push_f32(mut out: Vec<u8>, dt: DType, v: f32) {
+    match dt {
+        .F32 => out.push_u32_le(v.to_bits())
+        .F16 => out.push_u16_le(f32_to_f16_bits(v))
+        .BF16 => out.push_u16_le(f32_to_bf16_bits(v))
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+priv fn tc_i64_op(a: i64, b: i64, op: tc_BinOp) -> i64 fails { Error } {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => {
+            if b == 0 { fail .InvalidHyperparameter }
+            if a == std.i64.MIN && b == -1 { std.i64.MIN } else { a / b }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tc_i32_op(a: i32, b: i32, op: tc_BinOp) -> i32 fails { Error } {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => {
+            if b == 0 { fail .InvalidHyperparameter }
+            if a == std.i32.MIN && b == -1 { std.i32.MIN } else { a / b }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tc_i8_op(a: i8, b: i8, op: tc_BinOp) -> i8 fails { Error } {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => {
+            if b == 0i8 { fail .InvalidHyperparameter }
+            if a == std.i8.MIN && b == -1i8 { std.i8.MIN } else { a / b }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tc_u8_op(a: u8, b: u8, op: tc_BinOp) -> u8 fails { Error } {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => {
+            if b == 0u8 { fail .InvalidHyperparameter }
+            a / b
+        }
+    }
+}
+
+priv fn tc_typed_binary(
+    a: TypedTensor,
+    b: TypedTensor,
+    op: tc_BinOp,
+) -> TypedTensor fails { Error } {
+    if a.dtype != b.dtype { fail .UnsupportedDType }
+    let dt = a.dtype
+    let (dims, ls, rs) = broadcast_layout(a.dims.view_of(), b.dims.view_of())?
+    let (n, byte_len) = typed_layout(dims.view_of(), dt)?
+    let same = a.dims.view_of().eq(b.dims.view_of())
+    let ab = a.bytes.view_of()
+    let bb = b.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(byte_len)
+
+    match dt {
+        .F64 => {
+            for i in 0..n {
+                let ia = if same { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if same { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                let x = std.f64.from_bits(std.bytes.load_u64_le(ab, ia * 8))
+                let y = std.f64.from_bits(std.bytes.load_u64_le(bb, ib * 8))
+                let r = match op {
+                    .Add => x + y
+                    .Sub => x - y
+                    .Mul => x * y
+                    .Div => x / y
+                }
+                out.push_u64_le(r.to_bits())
+            }
+        }
+        .F32 | .F16 | .BF16 => {
+            for i in 0..n {
+                let ia = if same { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if same { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                let x = tc_read_f32(ab, dt, ia)
+                let y = tc_read_f32(bb, dt, ib)
+                let r = match op {
+                    .Add => x + y
+                    .Sub => x - y
+                    .Mul => x * y
+                    .Div => x / y
+                }
+                tc_push_f32(mut out, dt, r)
+            }
+        }
+        .I64 => {
+            for i in 0..n {
+                let ia = if same { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if same { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                let x = std.bytes.load_i64_le(ab, ia * 8)
+                let y = std.bytes.load_i64_le(bb, ib * 8)
+                out.push_u64_le(tc_i64_op(x, y, op)?.cast_unsigned())
+            }
+        }
+        .I32 => {
+            for i in 0..n {
+                let ia = if same { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if same { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                let x = std.bytes.load_i32_le(ab, ia * 4)
+                let y = std.bytes.load_i32_le(bb, ib * 4)
+                out.push_u32_le(tc_i32_op(x, y, op)?.cast_unsigned())
+            }
+        }
+        .I8 => {
+            for i in 0..n {
+                let ia = if same { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if same { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                out.push_byte(tc_i8_op(ab[ia].to_i8(), bb[ib].to_i8(), op)?.to_u8())
+            }
+        }
+        .U8 => {
+            for i in 0..n {
+                let ia = if same { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if same { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                out.push_byte(tc_u8_op(ab[ia], bb[ib], op)?)
+            }
+        }
+        .Bool => {
+            if op is .Sub | .Div { fail .UnsupportedDType }
+            for i in 0..n {
+                let ia = if same { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if same { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                let x = ab[ia] != 0u8
+                let y = bb[ib] != 0u8
+                let r = if op is .Add { x || y } else { x && y }
+                out.push_byte(if r { 1u8 } else { 0u8 })
+            }
+        }
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+/// Native multi-dtype elementwise addition with broadcasting (`Bool` uses logical OR).
+pub fn typed_add(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    tc_typed_binary(a, b, .Add)?
+}
+
+/// Native multi-dtype elementwise subtraction with broadcasting.
+pub fn typed_sub(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    tc_typed_binary(a, b, .Sub)?
+}
+
+/// Native multi-dtype elementwise multiplication with broadcasting (`Bool` uses logical AND).
+pub fn typed_mul(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    tc_typed_binary(a, b, .Mul)?
+}
+
+/// Native multi-dtype elementwise division with broadcasting (checked integer division by zero).
+pub fn typed_div(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    tc_typed_binary(a, b, .Div)?
+}
+
+@overflow(wrap)
+priv fn tc_matmul_i64_dot(ab: [u8], bb: [u8], a_row: u64, b_base: u64, k: u64, n: u64, col: u64) -> i64 {
+    let acc: i64 = 0
+    for t in 0..k {
+        let av = std.bytes.load_i64_le(ab, (a_row + t) * 8)
+        let bv = std.bytes.load_i64_le(bb, (b_base + t * n + col) * 8)
+        acc += av * bv
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn tc_matmul_i32_dot(ab: [u8], bb: [u8], a_row: u64, b_base: u64, k: u64, n: u64, col: u64) -> i32 {
+    let acc: i32 = 0
+    for t in 0..k {
+        let av = std.bytes.load_i32_le(ab, (a_row + t) * 4)
+        let bv = std.bytes.load_i32_le(bb, (b_base + t * n + col) * 4)
+        acc += av * bv
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn tc_matmul_i8_dot(ab: [u8], bb: [u8], a_row: u64, b_base: u64, k: u64, n: u64, col: u64) -> i8 {
+    let acc: i32 = 0
+    for t in 0..k {
+        acc += ab[a_row + t].to_i8().to_i32() * bb[b_base + t * n + col].to_i8().to_i32()
+    }
+    acc.to_i8()
+}
+
+@overflow(wrap)
+priv fn tc_matmul_u8_dot(ab: [u8], bb: [u8], a_row: u64, b_base: u64, k: u64, n: u64, col: u64) -> u8 {
+    let acc: u32 = 0
+    for t in 0..k {
+        acc += ab[a_row + t].to_u32() * bb[b_base + t * n + col].to_u32()
+    }
+    acc.to_u8()
+}
+
+/// Native multi-dtype batched matrix multiplication (`F64` preserves full 53-bit precision,
+/// `I64`/`I32`/`I8`/`U8` use native integer arithmetic, `F16`/`BF16` accumulate in `f32`).
+pub fn typed_matmul(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    if a.dtype != b.dtype { fail .UnsupportedDType }
+    let dt = a.dtype
+    if dt is .Bool { fail .UnsupportedDType }
+    let p = product_shape(a.dims.view_of(), b.dims.view_of())?
+    let (total, byte_len) = typed_layout(p.output.view_of(), dt)?
+    let m = p.rows
+    let n = p.cols
+    let k = p.inner
+    let mn = m * n
+    let batches = total / mn
+    let batch = p.output.view_of()[0..p.batch_rank]
+    let ab = a.bytes.view_of()
+    let bb = b.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(byte_len)
+
+    for bi in 0..batches {
+        let a_base = if batches == 1 { 0 } else { source_index(bi, batch, p.left.view_of()) * m * k }
+        let b_base = if batches == 1 { 0 } else { source_index(bi, batch, p.right.view_of()) * k * n }
+        for r in 0..m {
+            let a_row = a_base + r * k
+            for c in 0..n {
+                match dt {
+                    .F64 => {
+                        let acc: f64 = 0.0
+                        for t in 0..k {
+                            let av = std.f64.from_bits(std.bytes.load_u64_le(ab, (a_row + t) * 8))
+                            let bv = std.f64.from_bits(std.bytes.load_u64_le(bb, (b_base + t * n + c) * 8))
+                            acc += av * bv
+                        }
+                        out.push_u64_le(acc.to_bits())
+                    }
+                    .F32 | .F16 | .BF16 => {
+                        let acc: f32 = 0.0
+                        for t in 0..k {
+                            acc += tc_read_f32(ab, dt, a_row + t) * tc_read_f32(bb, dt, b_base + t * n + c)
+                        }
+                        tc_push_f32(mut out, dt, acc)
+                    }
+                    .I64 => {
+                        let acc = tc_matmul_i64_dot(ab, bb, a_row, b_base, k, n, c)
+                        out.push_u64_le(acc.cast_unsigned())
+                    }
+                    .I32 => {
+                        let acc = tc_matmul_i32_dot(ab, bb, a_row, b_base, k, n, c)
+                        out.push_u32_le(acc.cast_unsigned())
+                    }
+                    .I8 => out.push_byte(tc_matmul_i8_dot(ab, bb, a_row, b_base, k, n, c).to_u8())
+                    .U8 => out.push_byte(tc_matmul_u8_dot(ab, bb, a_row, b_base, k, n, c))
+                    .Bool => fail .UnsupportedDType
+                }
+            }
+        }
+    }
+    TypedTensor { dims: move p.output, dtype: dt, bytes: out }
+}
+
+@overflow(wrap)
+priv fn tc_sum_slice_i64(raw: [u8], base: u64, width: u64, step: u64) -> i64 {
+    let acc: i64 = 0
+    for j in 0..width { acc += std.bytes.load_i64_le(raw, (base + j * step) * 8) }
+    acc
+}
+
+@overflow(wrap)
+priv fn tc_sum_slice_i32(raw: [u8], base: u64, width: u64, step: u64) -> i32 {
+    let acc: i32 = 0
+    for j in 0..width { acc += std.bytes.load_i32_le(raw, (base + j * step) * 4) }
+    acc
+}
+
+@overflow(wrap)
+priv fn tc_sum_slice_i8(raw: [u8], base: u64, width: u64, step: u64) -> i8 {
+    let acc: i32 = 0
+    for j in 0..width { acc += raw[base + j * step].to_i8().to_i32() }
+    acc.to_i8()
+}
+
+@overflow(wrap)
+priv fn tc_sum_slice_u8(raw: [u8], base: u64, width: u64, step: u64) -> u8 {
+    let acc: u32 = 0
+    for j in 0..width { acc += raw[base + j * step].to_u32() }
+    acc.to_u8()
+}
+
+/// Native multi-dtype sum globally (`axis = .None`) or along `axis` (keeping singleton dim).
+/// `Bool` reduces into `I64` counts; numeric types retain their native `DType`.
+pub fn typed_sum(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } {
+    let shape = t.dims.view_of()
+    let dt = t.dtype
+    let out_dt: DType = if dt is .Bool { .I64 } else { dt }
+    let (out_dims, outer, width, inner) = match axis {
+        .Some(ax) => {
+            let w = axis_width(shape, ax)?
+            let o = elements(shape[0..ax])?
+            let inn = elements(shape[ax + 1..shape.len()])?
+            (reduced_shape(shape, ax)?, o, w, inn)
+        }
+        .None => (Vec.new<u64>(), 1u64, t.numel(), 1u64)
+    }
+    let (_, byte_len) = typed_layout(out_dims.view_of(), out_dt)?
+    let raw = t.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(byte_len)
+
+    for o in 0..outer {
+        let obase = o * width * inner
+        for k in 0..inner {
+            let start = obase + k
+            match dt {
+                .F64 => {
+                    let acc: f64 = 0.0
+                    for j in 0..width {
+                        acc += std.f64.from_bits(std.bytes.load_u64_le(raw, (start + j * inner) * 8))
+                    }
+                    out.push_u64_le(acc.to_bits())
+                }
+                .F32 | .F16 | .BF16 => {
+                    let acc: f32 = 0.0
+                    for j in 0..width { acc += tc_read_f32(raw, dt, start + j * inner) }
+                    tc_push_f32(mut out, dt, acc)
+                }
+                .I64 => out.push_u64_le(tc_sum_slice_i64(raw, start, width, inner).cast_unsigned())
+                .I32 => out.push_u32_le(tc_sum_slice_i32(raw, start, width, inner).cast_unsigned())
+                .I8 => out.push_byte(tc_sum_slice_i8(raw, start, width, inner).to_u8())
+                .U8 => out.push_byte(tc_sum_slice_u8(raw, start, width, inner))
+                .Bool => {
+                    let cnt: i64 = 0
+                    for j in 0..width { if raw[start + j * inner] != 0u8 { cnt += 1 } }
+                    out.push_u64_le(cnt.cast_unsigned())
+                }
+            }
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: out_dt, bytes: out }
+}
+
+/// Native multi-dtype mean globally (`axis = .None`) or along `axis`.
+/// Floating dtypes retain their `DType`; integer/bool dtypes compute mean as `F32`.
+pub fn typed_mean(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } {
+    let shape = t.dims.view_of()
+    let dt = t.dtype
+    let out_dt: DType = if dt.is_floating() { dt } else { .F32 }
+    let (out_dims, outer, width, inner) = match axis {
+        .Some(ax) => {
+            let w = axis_width(shape, ax)?
+            let o = elements(shape[0..ax])?
+            let inn = elements(shape[ax + 1..shape.len()])?
+            (reduced_shape(shape, ax)?, o, w, inn)
+        }
+        .None => (Vec.new<u64>(), 1u64, t.numel(), 1u64)
+    }
+    let (_, byte_len) = typed_layout(out_dims.view_of(), out_dt)?
+    let raw = t.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(byte_len)
+    let denom = width.to_f64()
+
+    for o in 0..outer {
+        let obase = o * width * inner
+        for k in 0..inner {
+            let start = obase + k
+            match dt {
+                .F64 => {
+                    let acc: f64 = 0.0
+                    for j in 0..width {
+                        acc += std.f64.from_bits(std.bytes.load_u64_le(raw, (start + j * inner) * 8))
+                    }
+                    out.push_u64_le((acc / denom).to_bits())
+                }
+                .F32 | .F16 | .BF16 => {
+                    let acc: f64 = 0.0
+                    for j in 0..width { acc += tc_read_f32(raw, dt, start + j * inner).to_f64() }
+                    tc_push_f32(mut out, dt, (acc / denom).to_f32())
+                }
+                .I64 => {
+                    let acc: f64 = 0.0
+                    for j in 0..width {
+                        acc += std.bytes.load_i64_le(raw, (start + j * inner) * 8).to_f64()
+                    }
+                    out.push_u32_le((acc / denom).to_f32().to_bits())
+                }
+                .I32 => {
+                    let acc: f64 = 0.0
+                    for j in 0..width {
+                        acc += std.bytes.load_i32_le(raw, (start + j * inner) * 4).to_f64()
+                    }
+                    out.push_u32_le((acc / denom).to_f32().to_bits())
+                }
+                .I8 => {
+                    let acc: f64 = 0.0
+                    for j in 0..width { acc += raw[start + j * inner].to_i8().to_f64() }
+                    out.push_u32_le((acc / denom).to_f32().to_bits())
+                }
+                .U8 => {
+                    let acc: f64 = 0.0
+                    for j in 0..width { acc += raw[start + j * inner].to_f64() }
+                    out.push_u32_le((acc / denom).to_f32().to_bits())
+                }
+                .Bool => {
+                    let acc: f64 = 0.0
+                    for j in 0..width { if raw[start + j * inner] != 0u8 { acc += 1.0 } }
+                    out.push_u32_le((acc / denom).to_f32().to_bits())
+                }
+            }
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: out_dt, bytes: out }
+}
+
+/// Native multi-dtype ReLU (`max(x, 0)`), preserving `t.dtype()`.
+pub fn typed_relu(t: TypedTensor) -> TypedTensor {
+    let dt = t.dtype
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    match dt {
+        .F64 => {
+            for i in 0..n {
+                let v = std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8))
+                out.push_u64_le((if v < 0.0 { 0.0 } else { v }).to_bits())
+            }
+        }
+        .F32 | .F16 | .BF16 => {
+            for i in 0..n {
+                let v = tc_read_f32(raw, dt, i)
+                tc_push_f32(mut out, dt, if v < 0.0 { 0.0 } else { v })
+            }
+        }
+        .I64 => {
+            for i in 0..n {
+                let v = std.bytes.load_i64_le(raw, i * 8)
+                out.push_u64_le((if v < 0 { 0i64 } else { v }).cast_unsigned())
+            }
+        }
+        .I32 => {
+            for i in 0..n {
+                let v = std.bytes.load_i32_le(raw, i * 4)
+                out.push_u32_le((if v < 0 { 0i32 } else { v }).cast_unsigned())
+            }
+        }
+        .I8 => {
+            for i in 0..n {
+                let v = raw[i].to_i8()
+                out.push_byte((if v < 0i8 { 0i8 } else { v }).to_u8())
+            }
+        }
+        .U8 | .Bool => {
+            return TypedTensor { dims: t.dims.clone(), dtype: dt, bytes: t.bytes.clone() }
+        }
+    }
+    TypedTensor { dims: t.dims.clone(), dtype: dt, bytes: out }
+}
+
+/// Native multi-dtype numerically stable softmax along `axis` (floating dtypes only).
+pub fn typed_softmax(t: TypedTensor, axis: u64) -> TypedTensor fails { Error } {
+    let dt = t.dtype
+    if !dt.is_floating() { fail .UnsupportedDType }
+    let shape = t.dims.view_of()
+    let width = axis_width(shape, axis)?
+    let outer = elements(shape[0..axis])?
+    let inner = elements(shape[axis + 1..shape.len()])?
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let vals = Vec.filled(n, 0.0f64)
+    let buf = Vec.filled(width, 0.0f64)
+
+    for o in 0..outer {
+        let obase = o * width * inner
+        for k in 0..inner {
+            let start = obase + k
+            let peak = std.f64.NEG_INFINITY
+            for j in 0..width {
+                let idx = start + j * inner
+                let v = if dt is .F64 {
+                    std.f64.from_bits(std.bytes.load_u64_le(raw, idx * 8))
+                } else {
+                    tc_read_f32(raw, dt, idx).to_f64()
+                }
+                buf[j] = v
+                if v > peak { peak = v }
+            }
+            let sum_exp: f64 = 0.0
+            for j in 0..width {
+                let e = (buf[j] - peak).exp()
+                buf[j] = e
+                sum_exp += e
+            }
+            let inv = 1.0 / sum_exp
+            for j in 0..width {
+                vals[start + j * inner] = buf[j] * inv
+            }
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    match dt {
+        .F64 => { for v in vals { out.push_u64_le(v.to_bits()) } }
+        .F32 | .F16 | .BF16 => { for v in vals { tc_push_f32(mut out, dt, v.to_f32()) } }
+        _ => fail .UnsupportedDType
+    }
+    TypedTensor { dims: t.dims.clone(), dtype: dt, bytes: out }
+}
+
+// --- Native quantized GEMM & Linear kernels ---
+
+// Decodes one element from a `QuantizedTensor` at linear index `idx` (row `r`, col `c` for 2D).
+@inline(always)
+priv fn tc_q_elem_2d(q: QuantizedTensor, r: u64, c: u64, cols: u64) -> f32 {
+    let idx = r * cols + c
+    let raw = q.data.view_of()
+    let p = match q.channel_axis {
+        .Some(0) => q.params[r]
+        .Some(1) => q.params[c]
+        _ => q.params[0]
+    }
+    if p.bits == 4u8 {
+        let byte = raw[idx / 2]
+        let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
+        let qv: i32 = if q.signed {
+            if (nib & 0x08u8) != 0u8 { nib.to_i32() - 16 } else { nib.to_i32() }
+        } else {
+            nib.to_i32()
+        }
+        return (qv - p.zero_point).to_f32() * p.scale
+    }
+    let qv = if q.signed { raw[idx].to_i8().to_i32() } else { raw[idx].to_i32() }
+    (qv - p.zero_point).to_f32() * p.scale
+}
+
+/// Direct quantized × `f32` matrix multiplication `C = Q @ rhs` without full dequantization.
+/// Supports W8A32 (symmetric `i8`, asymmetric `u8`, per-channel `i8`) and W4A32 (packed `i4`).
+/// `q` must be 2D `[m, k]`; `rhs` may be 1D `[k]` or 2D `[k, n]`.
+pub fn QuantizedTensor.matmul_f32(q: QuantizedTensor, rhs: Tensor) -> Tensor fails { Error } {
+    if q.dims.len() != 2 { fail .RankMismatch { expected: 2, actual: q.dims.len() } }
+    let m = q.dims[0]
+    let k = q.dims[1]
+    let r_rank = rhs.rank()
+    if r_rank != 1 && r_rank != 2 { fail .RankMismatch { expected: 2, actual: r_rank } }
+    if rhs.shape()[0] != k { fail .IncompatibleShapes }
+    let n = if r_rank == 1 { 1 } else { rhs.shape()[1] }
+    let out_shape: Vec<u64> = if r_rank == 1 { [m] } else { [m, n] }
+    let b = rhs.data()
+    let out = Vec.filled(m * n, 0.0f32)
+    let row_acc = Vec.filled(n, 0.0f64)
+
+    for r in 0..m {
+        for c in 0..n { row_acc[c] = 0.0 }
+        for t in 0..k {
+            let wv = tc_q_elem_2d(q, r, t, k).to_f64()
+            let b_base = t * n
+            for c in 0..n { row_acc[c] += wv * b[b_base + c].to_f64() }
+        }
+        let o_base = r * n
+        for c in 0..n { out[o_base + c] = row_acc[c].to_f32() }
+    }
+    Tensor.from_vec(out_shape.view_of(), move out)?
+}
+
+/// Direct quantized × `F16` (`W4A16` / `W8A16`) matrix multiplication accumulating in `f32`
+/// and returning an `F16` `TypedTensor`.
+pub fn QuantizedTensor.matmul_f16(
+    q: QuantizedTensor,
+    rhs: TypedTensor,
+) -> TypedTensor fails { Error } {
+    if rhs.dtype != .F16 { fail .UnsupportedDType }
+    if q.dims.len() != 2 { fail .RankMismatch { expected: 2, actual: q.dims.len() } }
+    let m = q.dims[0]
+    let k = q.dims[1]
+    let r_rank = rhs.rank()
+    if r_rank != 1 && r_rank != 2 { fail .RankMismatch { expected: 2, actual: r_rank } }
+    if rhs.dims[0] != k { fail .IncompatibleShapes }
+    let n = if r_rank == 1 { 1 } else { rhs.dims[1] }
+    let out_shape: Vec<u64> = if r_rank == 1 { [m] } else { [m, n] }
+    let bb = rhs.bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(m * n * 2)
+    let row_acc = Vec.filled(n, 0.0f32)
+
+    for r in 0..m {
+        for c in 0..n { row_acc[c] = 0.0 }
+        for t in 0..k {
+            let wv = tc_q_elem_2d(q, r, t, k)
+            let b_base = t * n
+            for c in 0..n {
+                let bv = f16_bits_to_f32(std.bytes.load_u16_le(bb, (b_base + c) * 2))
+                row_acc[c] += wv * bv
+            }
+        }
+        for c in 0..n { out.push_u16_le(f32_to_f16_bits(row_acc[c])) }
+    }
+    TypedTensor { dims: out_shape, dtype: .F16, bytes: out }
+}
+
+/// W8A8 integer matrix multiplication (`i8 × i8 -> i32 -> f32`) for 2D signed 8-bit
+/// `QuantizedTensor`s (`a`: `[m, k]`, `b`: `[k, n]`), supporting per-tensor and per-channel scales.
+pub fn quantized_matmul_i8(
+    a: QuantizedTensor,
+    b: QuantizedTensor,
+) -> Tensor fails { Error } {
+    if !a.signed || !b.signed || a.bits() != 8u8 || b.bits() != 8u8 { fail .UnsupportedDType }
+    if a.dims.len() != 2 || b.dims.len() != 2 {
+        fail .RankMismatch { expected: 2, actual: if a.dims.len() != 2 { a.dims.len() } else { b.dims.len() } }
+    }
+    let m = a.dims[0]
+    let k = a.dims[1]
+    if b.dims[0] != k { fail .IncompatibleShapes }
+    let n = b.dims[1]
+    let a_raw = a.data.view_of()
+    let b_raw = b.data.view_of()
+    let out = Vec.filled(m * n, 0.0f32)
+
+    let a_inner_ch = a.channel_axis is .Some(1)
+    let b_inner_ch = b.channel_axis is .Some(0)
+
+    if !a_inner_ch && !b_inner_ch {
+        // Pure integer i8 x i8 -> i32 inner loop; rescale once outside the K loop!
+        for r in 0..m {
+            let pa = match a.channel_axis {
+                .Some(0) => a.params[r]
+                _ => a.params[0]
+            }
+            let a_row = r * k
+            for c in 0..n {
+                let pb = match b.channel_axis {
+                    .Some(1) => b.params[c]
+                    _ => b.params[0]
+                }
+                let acc: i64 = 0
+                for t in 0..k {
+                    let av = a_raw[a_row + t].to_i8().to_i32() - pa.zero_point
+                    let bv = b_raw[t * n + c].to_i8().to_i32() - pb.zero_point
+                    acc += (av * bv).to_i64()
+                }
+                out[r * n + c] = (acc.to_f64() * pa.scale.to_f64() * pb.scale.to_f64()).to_f32()
+            }
+        }
+        return Tensor.from_vec([m, n], move out)?
+    }
+
+    // Fallback when a per-channel axis lies along the contracted dimension K.
+    for r in 0..m {
+        for c in 0..n {
+            let acc: f64 = 0.0
+            for t in 0..k {
+                acc += tc_q_elem_2d(a, r, t, k).to_f64() * tc_q_elem_2d(b, t, c, n).to_f64()
+            }
+            out[r * n + c] = acc.to_f32()
+        }
+    }
+    Tensor.from_vec([m, n], move out)?
+}
+
+/// W8A8 integer matrix multiplication with re-quantization back into a symmetric `i8`
+/// `QuantizedTensor` (using `out_scale` if supplied, or dynamic per-tensor symmetric scale).
+pub fn quantized_matmul_i8_requant(
+    a: QuantizedTensor,
+    b: QuantizedTensor,
+    out_scale: Option<f32>,
+) -> QuantizedTensor fails { Error } {
+    let prod = quantized_matmul_i8(a, b)?
+    match out_scale {
+        .None => QuantizedTensor.quantize_i8_symmetric(prod)?
+        .Some(scale) => {
+            if !scale.is_finite() || scale <= 0.0 { fail .InvalidHyperparameter }
+            let vals = prod.data()
+            let data: Vec<u8> = Vec.with_capacity(vals.len())
+            for v in vals {
+                let q = (v / scale).round().clamp(-127.0, 127.0).to_i8()
+                data.push_byte(q.to_u8())
+            }
+            QuantizedTensor {
+                dims: prod.shape().to_vec(),
+                count: vals.len(),
+                data,
+                params: [QuantParams { scale, zero_point: 0, bits: 8 }],
+                signed: true,
+                channel_axis: .None,
+            }
+        }
+    }
+}
+
+/// Weight quantization scheme for `QuantizedLinear`.
+@derive(Copy, Eq, Show)
+pub enum QuantLinearMode {
+    Int8PerTensor
+    Int8PerChannel
+    Int4PerTensor
+}
+
+/// Eager quantized linear layer (`y = x @ W + b`) storing weights in `[out_features, in_features]`
+/// layout and computing outputs via on-the-fly dequantization without materializing float weights.
+pub struct QuantizedLinear {
+    priv weight: QuantizedTensor
+    priv bias: Option<Tensor>
+    priv in_features: u64
+    priv out_features: u64
+}
+
+/// Quantizes an `f32` weight matrix of shape `[in_features, out_features]` (matching `Linear`)
+/// and optional `[out_features]` bias into a `QuantizedLinear` layer.
+pub fn QuantizedLinear.from_weights(
+    weight_in_out: Tensor,
+    bias: Option<Tensor>,
+    mode: QuantLinearMode,
+) -> QuantizedLinear fails { Error } {
+    if weight_in_out.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_in_out.rank() }
+    }
+    let in_features = weight_in_out.shape()[0]
+    let out_features = weight_in_out.shape()[1]
+    if bias is .Some(b) {
+        if b.rank() != 1 || b.shape()[0] != out_features { fail .IncompatibleShapes }
+    }
+    // Store transposed [out_features, in_features] so each output channel is contiguous.
+    let wt = weight_in_out.transpose()?
+    let q = match mode {
+        .Int8PerTensor => QuantizedTensor.quantize_i8_symmetric(wt)?
+        .Int8PerChannel => QuantizedTensor.quantize_per_channel_i8(wt, 0)?
+        .Int4PerTensor => QuantizedTensor.quantize_i4_symmetric(wt)?
+    }
+    QuantizedLinear { weight: q, bias: bias.clone(), in_features, out_features }
+}
+
+/// Wraps an already-quantized `[out_features, in_features]` weight tensor and optional bias.
+pub fn QuantizedLinear.from_quantized(
+    weight_out_in: QuantizedTensor,
+    bias: Option<Tensor>,
+) -> QuantizedLinear fails { Error } {
+    if weight_out_in.dims.len() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_out_in.dims.len() }
+    }
+    let out_features = weight_out_in.dims[0]
+    let in_features = weight_out_in.dims[1]
+    if bias is .Some(b) {
+        if b.rank() != 1 || b.shape()[0] != out_features { fail .IncompatibleShapes }
+    }
+    QuantizedLinear { weight: weight_out_in.clone(), bias: bias.clone(), in_features, out_features }
+}
+
+pub fn QuantizedLinear.in_features(l: QuantizedLinear) -> u64 { l.in_features }
+pub fn QuantizedLinear.out_features(l: QuantizedLinear) -> u64 { l.out_features }
+pub fn QuantizedLinear.weight(l: QuantizedLinear) -> view QuantizedTensor from { l } { l.weight }
+
+/// Eager forward pass `y = x @ W + b` for arbitrary leading batch dims `[..., in_features]`,
+/// dequantizing weight elements on the fly with zero dense weight materialization.
+pub fn QuantizedLinear.forward(layer: QuantizedLinear, x: Tensor) -> Tensor fails { Error } {
+    let x_shape = x.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != layer.in_features {
+        fail .IncompatibleShapes
+    }
+    let rows = x.numel() / layer.in_features
+    let out_dims = x_shape.to_vec()
+    out_dims[out_dims.len() - 1] = layer.out_features
+    let out = Vec.filled(rows * layer.out_features, 0.0f32)
+    let x_data = x.data()
+
+    for r in 0..rows {
+        let x_base = r * layer.in_features
+        let o_base = r * layer.out_features
+        for o in 0..layer.out_features {
+            let acc: f64 = 0.0
+            for k in 0..layer.in_features {
+                acc += x_data[x_base + k].to_f64() * tc_q_elem_2d(layer.weight, o, k, layer.in_features).to_f64()
+            }
+            let val = if layer.bias is .Some(b) { acc + b.data()[o].to_f64() } else { acc }
+            out[o_base + o] = val.to_f32()
+        }
+    }
+    Tensor.from_vec(out_dims.view_of(), move out)?
+}
+
+// --- Direct GGUF Q4_0 and Q8_0 block-quantized matmul ---
+
+priv fn tc_gguf_matmul_check(
+    x: Tensor,
+    w: GgufTensor,
+    expected_type: GgufTensorType,
+) -> (Vec<u64>, u64, u64, u64) fails { Error } {
+    if w.tensor_type() != expected_type { fail .UnsupportedDType }
+    let w_shape = w.shape()
+    if w_shape.len() != 2 { fail .RankMismatch { expected: 2, actual: w_shape.len() } }
+    let out_n = w_shape[0]
+    let k = w_shape[1]
+    if k % 32 != 0 { fail .IncompatibleShapes }
+    let x_shape = x.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != k { fail .IncompatibleShapes }
+    let rows = x.numel() / k
+    let out_dims = x_shape.to_vec()
+    out_dims[out_dims.len() - 1] = out_n
+    let _ = elements(out_dims.view_of())?
+    (move out_dims, rows, out_n, k)
+}
+
+/// Direct GGML `Q4_0` block-quantized projection `Y = X @ W^T` (`X`: `[..., k]`, `W`: `[n, k]`
+/// with `k % 32 == 0`) computing block dot products directly from packed 18-byte blocks
+/// without full weight dequantization.
+pub fn gguf_q4_0_matmul(x: Tensor, w: GgufTensor) -> Tensor fails { Error } {
+    let (out_dims, rows, out_n, k) = tc_gguf_matmul_check(x, w, .Q4_0)?
+    let blocks_per_row = k / 32
+    let row_bytes = blocks_per_row * 18
+    let raw = w.bytes()
+    let x_data = x.data()
+    let out = Vec.filled(rows * out_n, 0.0f32)
+
+    for r in 0..rows {
+        let x_base = r * k
+        let o_base = r * out_n
+        for o in 0..out_n {
+            let w_row_off = o * row_bytes
+            let acc: f64 = 0.0
+            for b in 0..blocks_per_row {
+                let off = w_row_off + b * 18
+                let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off)).to_f64()
+                let xb = x_base + b * 32
+                let bsum: f64 = 0.0
+                for j in 0..16 {
+                    let packed = raw[off + 2 + j]
+                    let lo = ((packed & 0x0Fu8).to_i32() - 8).to_f64()
+                    let hi = ((packed >> 4).to_i32() - 8).to_f64()
+                    bsum += x_data[xb + j].to_f64() * lo + x_data[xb + j + 16].to_f64() * hi
+                }
+                acc += bsum * d
+            }
+            out[o_base + o] = acc.to_f32()
+        }
+    }
+    Tensor.from_vec(out_dims.view_of(), move out)?
+}
+
+/// Direct GGML `Q8_0` block-quantized projection `Y = X @ W^T` (`X`: `[..., k]`, `W`: `[n, k]`
+/// with `k % 32 == 0`) computing block dot products directly from 34-byte blocks
+/// without full weight dequantization.
+pub fn gguf_q8_0_matmul(x: Tensor, w: GgufTensor) -> Tensor fails { Error } {
+    let (out_dims, rows, out_n, k) = tc_gguf_matmul_check(x, w, .Q8_0)?
+    let blocks_per_row = k / 32
+    let row_bytes = blocks_per_row * 34
+    let raw = w.bytes()
+    let x_data = x.data()
+    let out = Vec.filled(rows * out_n, 0.0f32)
+
+    for r in 0..rows {
+        let x_base = r * k
+        let o_base = r * out_n
+        for o in 0..out_n {
+            let w_row_off = o * row_bytes
+            let acc: f64 = 0.0
+            for b in 0..blocks_per_row {
+                let off = w_row_off + b * 34
+                let d = f16_bits_to_f32(std.bytes.load_u16_le(raw, off)).to_f64()
+                let xb = x_base + b * 32
+                let bsum: f64 = 0.0
+                for j in 0..32 {
+                    bsum += x_data[xb + j].to_f64() * raw[off + 2 + j].to_i8().to_f64()
+                }
+                acc += bsum * d
+            }
+            out[o_base + o] = acc.to_f32()
+        }
+    }
+    Tensor.from_vec(out_dims.view_of(), move out)?
+}
+
+// --- QAT Fake-Quantization Straight-Through Estimator (STE) ---
+
+/// Quantization-Aware Training (QAT) affine fake-quantization with Straight-Through Estimator:
+/// forward computes `clamp(round(x / scale + zero_point), qmin, qmax) - zero_point) * scale`,
+/// while backward flows gradient `1.0` inside the unclipped range and `0.0` outside via `detach`.
+pub fn Graph.fake_quantize_ste(
+    mut g: Graph,
+    x: Node,
+    scale: Node,
+    zero_point: Node,
+    qmin: i32,
+    qmax: i32,
+) -> Node fails { Error } {
+    if qmin >= qmax { fail .InvalidHyperparameter }
+    let qmin_n = g.scalar(qmin.to_f32())
+    let qmax_n = g.scalar(qmax.to_f32())
+    let s_det = g.detach(scale)?
+    let zp_det = g.detach(zero_point)?
+
+    // Forward fake-quantized value: x_dq = (clamp(round(x / s + zp), qmin, qmax) - zp) * s.
+    let scaled = g.div(x, s_det)?
+    let shifted = g.add(scaled, zp_det)?
+    let rounded = g.round(shifted)?
+    let q_clamped = g.minimum(g.maximum(rounded, qmin_n)?, qmax_n)?
+    let x_dq = g.mul(g.sub(q_clamped, zp_det)?, s_det)?
+
+    // Clipped differentiable path: gradient is 1 inside [lo_val, hi_val], 0 outside.
+    let lo_val = g.mul(g.sub(qmin_n, zp_det)?, s_det)?
+    let hi_val = g.mul(g.sub(qmax_n, zp_det)?, s_det)?
+    let x_clamped = g.minimum(g.maximum(x, lo_val)?, hi_val)?
+
+    // Straight-through trick: y = x_clamped + detach(x_dq - x_clamped).
+    let diff = g.sub(x_dq, x_clamped)?
+    let delta = g.detach(diff)?
+    g.add(x_clamped, delta)?
+}
+
+/// Convenience symmetric per-tensor QAT fake-quantization (`bits in 2..=8`) computing
+/// dynamic scale `max(|x|) / (2^(bits - 1) - 1)` automatically.
+pub fn Graph.fake_quantize_symmetric_ste(
+    mut g: Graph,
+    x: Node,
+    bits: u8,
+) -> Node fails { Error } {
+    if bits < 2u8 || bits > 8u8 { fail .InvalidHyperparameter }
+    let qmax = (1i32 << (bits.to_i32() - 1)) - 1
+    let qmin = -qmax
+    let abs_x = g.abs(x)?
+    let max_abs = g.max(abs_x)?
+    let eps = g.scalar(1e-7)
+    let safe_max = g.maximum(max_abs, eps)?
+    let scale = g.div(safe_max, g.scalar(qmax.to_f32()))?
+    let zp = g.scalar(0.0)
+    g.fake_quantize_ste(x, scale, zp, qmin, qmax)?
+}
