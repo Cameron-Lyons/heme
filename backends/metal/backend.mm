@@ -1711,6 +1711,8 @@ struct Metal {
 
     void release_bytes(void *ptr) {
         if (!ptr) return;
+        (void)sync();
+        plan_cache.clear();
         const auto *base = static_cast<const uint8_t *>(ptr);
         auto it = std::lower_bound(
             buffers.begin(), buffers.end(), base,
@@ -4281,7 +4283,8 @@ struct Metal {
             NSUInteger off_obj = 0;
             if (!resolve(slots[objective].raw(), buf_obj, off_obj)) return HE_INVALID;
             BufBinding bs[3] = {{invalid_buf, 0, 0}, {buf_obj, off_obj, 1}, {val_buf, 0, 2}};
-            add_compute_grid(plan, pso_pack_validation, bs, 3, nullptr, 0, 0,
+            FiniteTypedParams vp{1u, slots[objective].dtype, 0u};
+            add_compute_grid(plan, pso_pack_validation, bs, 3, &vp, sizeof(vp), 3,
                              MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
         }
         return HE_OK;
@@ -4353,6 +4356,9 @@ struct Metal {
     int replay(ReplayKey key, Fn &&fn) {
         for (const auto &plan : plan_cache) {
             if (plan.key == key) {
+                if (!plan.training && !plan.elided_slots.empty()) {
+                    record_forward_mask(plan.key.index, plan.key.phase, plan.elided_slots);
+                }
                 return run_plan(plan);
             }
         }
@@ -4371,6 +4377,7 @@ struct Metal {
             if (has_recording_key && !recording_key.training &&
                 recording_key.index == count && recording_key.phase == phase) {
                 plan.key = recording_key;
+                if (plan_cache.size() >= 32u) plan_cache.erase(plan_cache.begin());
                 plan_cache.push_back(std::move(plan));
             }
             return HE_OK;
@@ -4393,6 +4400,7 @@ struct Metal {
             HE_TRY(run_plan(plan));
             if (has_recording_key && recording_key.training && recording_key.index == objective) {
                 plan.key = recording_key;
+                if (plan_cache.size() >= 32u) plan_cache.erase(plan_cache.begin());
                 plan_cache.push_back(std::move(plan));
             }
             return HE_OK;

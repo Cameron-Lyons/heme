@@ -3855,12 +3855,13 @@ kernel void finite_typed_kernel(
 
 kernel void pack_validation_kernel(
     device const int *invalid [[buffer(0)]],
-    device const float *objective [[buffer(1)]],
+    device const uchar *objective [[buffer(1)]],
     device HostValidation *out [[buffer(2)]],
+    constant FiniteTypedParams &p [[buffer(3)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid != 0u) return;
-    float loss = objective[0];
+    float loss = load_scalar_as_f32(objective, p.dtype, 0ul);
     int bad = (invalid[0] != 0 || !isfinite(loss)) ? 1 : 0;
     out->failed = bad;
     out->loss = loss;
