@@ -9,6 +9,7 @@
 #include "metal_kernels.inc"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -18,8 +19,8 @@
 namespace heme {
 namespace {
 
-static_assert(sizeof(HemeSpec) == (10 + 3 * HEME_RANK) * sizeof(uint64_t),
-              "HemeSpec layout must match MetalSpec in kernels.metal");
+static_assert(offsetof(HemeSpec, dtype) == (10 + 3 * HEME_RANK) * sizeof(uint64_t),
+              "HemeSpec prefix layout must match MetalSpec in kernels.metal");
 
 constexpr uint32_t kMetalTgSize = 256u;
 constexpr uint64_t kMaxReduceRows = 32u;
@@ -467,13 +468,55 @@ struct Metal {
     int activate() { return device ? HE_OK : HE_DEVICE; }
 
     int set_options(const HemeSessionOptions *opt) {
-        if (!opt || opt->math_mode > HE_MATH_BF16 || opt->enable_buffer_pool > 1) return HE_INVALID;
+        if (!opt || opt->enable_buffer_pool > 1) return HE_INVALID;
+        if (opt->math_mode > HE_MATH_BF16 || opt->storage_dtype != HE_DTYPE_F32) {
+            return HE_UNSUPPORTED;
+        }
         if (opt->math_mode != math_mode) {
             HE_TRY(sync());
             forward_masks.clear();
             math_mode = opt->math_mode;
         }
         return HE_OK;
+    }
+
+    int allocate_bytes(void **, size_t) { return HE_UNSUPPORTED; }
+    void release_bytes(void *) {}
+    int write_bytes(void *, const uint8_t *, size_t) { return HE_UNSUPPORTED; }
+    int read_bytes(const void *, uint8_t *, size_t) { return HE_UNSUPPORTED; }
+    int register_custom_op(const char *, HemeCustomOpFn, void *, uint64_t *) {
+        return HE_UNSUPPORTED;
+    }
+    static int comm_unique_id(uint8_t *, size_t *) { return HE_UNSUPPORTED; }
+    int comm_init_rank(int32_t, int32_t, const uint8_t *, size_t, void **) {
+        return HE_UNSUPPORTED;
+    }
+    static int comm_destroy(void *) { return HE_UNSUPPORTED; }
+    static int collective_allreduce(void *, Metal **, void *const *, const uint64_t *,
+                                    const uint32_t *, size_t, size_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_broadcast(void *, Metal **, void **, size_t, uint64_t,
+                                    uint32_t, int32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_allgather(void *, Metal **, void *const *, void **, size_t,
+                                    uint64_t, uint64_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_reduce_scatter(void *, Metal **, void *const *, void **, size_t,
+                                         uint64_t, uint64_t, uint32_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    static int collective_alltoall(void *, Metal **, void *const *, void **, size_t,
+                                   uint64_t, uint32_t) {
+        return HE_UNSUPPORTED;
+    }
+    int collective_p2p_send(void *, const void *, uint64_t, uint32_t, int32_t) {
+        return HE_UNSUPPORTED;
+    }
+    int collective_p2p_recv(void *, void *, uint64_t, uint32_t, int32_t) {
+        return HE_UNSUPPORTED;
     }
 
     void set_pool_active(bool active) {
@@ -833,6 +876,7 @@ struct Metal {
 
     int encode_op(const HemeSpec &s, const float *a, uint64_t a_count,
                   const float *b, uint64_t b_count, const float *c, float *out) {
+        if (s.op >= HE_CAST) return HE_UNSUPPORTED;
         if (s.op == HE_MATMUL) {
             return encode_matmul(s, a, a_count, b, b_count, out);
         }

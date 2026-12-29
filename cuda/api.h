@@ -1,4 +1,4 @@
-// Versioned C ABI boundary between `cuda/bridge.c` and the native backend library.
+// Versioned C ABI v4 boundary between `cuda/bridge.c` and the native backend library.
 #ifndef HEME_API_H
 #define HEME_API_H
 
@@ -6,11 +6,12 @@
 #include <stdint.h>
 
 // Versioned boundary between Blood's small C loader and the native runtime.
-// Dimensions, strides and counts are in elements, never bytes.
+// Dimensions, strides and counts are in elements, never bytes (except explicit `*_bytes` / `*_typed` APIs).
 enum {
-    HEME_ABI = 3,
+    HEME_ABI = 4,
     HEME_RANK = 16,
-    HEME_DEVICE_NAME_LEN = 128
+    HEME_DEVICE_NAME_LEN = 128,
+    HEME_COMM_ID_MAX = 128
 };
 
 enum HemeStatus {
@@ -25,11 +26,33 @@ enum HemeStatus {
     HE_UNSUPPORTED = -8
 };
 
+enum HemeDType {
+    HE_DTYPE_F32 = 0,
+    HE_DTYPE_F16 = 1,
+    HE_DTYPE_BF16 = 2,
+    HE_DTYPE_F8_E4M3 = 3,
+    HE_DTYPE_F8_E5M2 = 4,
+    HE_DTYPE_I32 = 5,
+    HE_DTYPE_I64 = 6,
+    HE_DTYPE_I8 = 7,
+    HE_DTYPE_U8 = 8,
+    HE_DTYPE_BOOL = 9,
+    // Block-quantized formats (32 elements per block):
+    // - Q4_NF4: 18 bytes/block = f16 absmax scale (2B LE) + 16 packed bytes (lo=2*j, hi=2*j+1 -> NF4 LUT).
+    // - Q4_0:   18 bytes/block = f16 scale (2B LE) + 16 packed bytes (GGML split-half: lo=j, hi=j+16, bias +8).
+    // - Q8_0:   34 bytes/block = f16 scale (2B LE) + 32 int8 weights.
+    HE_DTYPE_Q4_NF4 = 10,
+    HE_DTYPE_Q4_0 = 11,
+    HE_DTYPE_Q8_0 = 12
+};
+
 enum HemeMathMode {
     HE_MATH_PEDANTIC_F32 = 0,
     HE_MATH_TF32 = 1,
     HE_MATH_FP16 = 2,
-    HE_MATH_BF16 = 3
+    HE_MATH_BF16 = 3,
+    HE_MATH_FP8_E4M3 = 4,
+    HE_MATH_FP8_E5M2 = 5
 };
 
 enum HemeDeviceKind {
@@ -44,6 +67,21 @@ enum HemePadMode {
     HE_PAD_CONSTANT = 0,
     HE_PAD_REFLECT = 1,
     HE_PAD_REPLICATE = 2
+};
+
+enum HemeReduceOp {
+    HE_REDUCE_OP_SUM = 0,
+    HE_REDUCE_OP_MEAN = 1,
+    HE_REDUCE_OP_MAX = 2,
+    HE_REDUCE_OP_MIN = 3
+};
+
+enum HemeQuantKind {
+    HE_QUANT_W4A16_INT4 = 0,
+    HE_QUANT_W4A16_NF4 = 1,
+    HE_QUANT_W8A8 = 2,
+    HE_QUANT_Q4_0 = 3,
+    HE_QUANT_Q8_0 = 4
 };
 
 enum HemeOp {
@@ -119,7 +157,15 @@ enum HemeOp {
     HE_SCATTER_ADD = 81,
     HE_INDEX_SELECT = 82,
     HE_INDEX_ADD = 83,
-    HE_TOPK_INDICES = 84
+    HE_TOPK_INDICES = 84,
+
+    // ABI v4: Native dtype casts, quantized/3D/MoE/PagedAttn compute, and custom kernels
+    HE_CAST = 90,
+    HE_QMATMUL = 91,
+    HE_CONV3D = 92,
+    HE_GROUPED_GEMM = 93,
+    HE_PAGED_ATTN = 94,
+    HE_CUSTOM = 95
 };
 
 typedef struct {
@@ -136,11 +182,13 @@ typedef struct {
     uint64_t dims[HEME_RANK];
     uint64_t left[HEME_RANK];
     uint64_t right[HEME_RANK];
+    uint64_t dtype;
 } HemeSpec;
 
 typedef struct {
     uint32_t math_mode;
     uint32_t enable_buffer_pool;
+    uint32_t storage_dtype;
 } HemeSessionOptions;
 
 typedef struct {
@@ -159,6 +207,25 @@ typedef struct {
     uint64_t peak_bytes;
     uint64_t saved_bytes;
 } HemeMemoryStats;
+
+typedef struct {
+    const HemeSpec *spec;
+    const void *a;
+    const void *b;
+    const void *c;
+    void *out;
+    uint32_t a_dtype;
+    uint32_t b_dtype;
+    uint32_t c_dtype;
+    uint32_t out_dtype;
+    uint64_t a_count;
+    uint64_t b_count;
+    uint64_t c_count;
+    void *stream;
+    int32_t device;
+} HemeCustomOpArgs;
+
+typedef int (*HemeCustomOpFn)(const HemeCustomOpArgs *args, void *user_data);
 
 typedef struct {
     uint32_t abi;
@@ -180,6 +247,28 @@ typedef struct {
                         const uint64_t *targets, const uint64_t *sources, size_t count,
                         float *loss);
     int (*allreduce_mean)(void *const *contexts, size_t world_size, uint64_t slot);
+    // --- ABI v4 additions ---
+    int (*append_typed)(void *context, const HemeSpec *spec, const uint8_t *data, size_t byte_len);
+    int (*write_bytes)(void *context, uint64_t slot, const uint8_t *data, size_t byte_len);
+    int (*read_bytes)(void *context, uint64_t slot, uint8_t *data, size_t byte_len);
+    int (*register_custom_op)(void *context, const char *name, HemeCustomOpFn fn,
+                              void *user_data, uint64_t *op_id_out);
+    int (*comm_unique_id)(uint8_t *id_out, size_t *len_inout);
+    int (*comm_init_rank)(void *context, int32_t world_size, int32_t rank,
+                          const uint8_t *unique_id, size_t id_len, void **comm_out);
+    int (*comm_destroy)(void *comm);
+    int (*collective_allreduce)(void *comm, void *const *contexts, size_t world_size,
+                                const uint64_t *slots, size_t slot_count, uint32_t reduce_op);
+    int (*collective_broadcast)(void *comm, void *const *contexts, size_t world_size,
+                                uint64_t slot, int32_t root);
+    int (*collective_allgather)(void *comm, void *const *contexts, size_t world_size,
+                                uint64_t send_slot, uint64_t recv_slot);
+    int (*collective_reduce_scatter)(void *comm, void *const *contexts, size_t world_size,
+                                     uint64_t send_slot, uint64_t recv_slot, uint32_t reduce_op);
+    int (*collective_alltoall)(void *comm, void *const *contexts, size_t world_size,
+                               uint64_t send_slot, uint64_t recv_slot);
+    int (*collective_p2p_send)(void *comm, void *context, uint64_t slot, int32_t peer_rank);
+    int (*collective_p2p_recv)(void *comm, void *context, uint64_t slot, int32_t peer_rank);
 } HemeApi;
 
 typedef const HemeApi *(*HemeEntry)(void);

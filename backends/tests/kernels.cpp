@@ -1482,6 +1482,550 @@ void exercise_new_optimizers() {
     assert(flag == 1);
 }
 
+// --- ABI v4 CUDA Kernel Tests (FlashAttention Dh=256/WMMA/Varlen/Dropout/Window,
+//     PagedAttention, Quantized GEMM, Conv3d, MoE Grouped GEMM, FP8 & Typed Casts) ---
+
+void exercise_flash_attn_v4() {
+    // 1. Dh = 256 FlashAttention forward + backward (GQA, causal, saved & recomputed LSE).
+    check_flash_attn_fwd_bwd<256, false>(1, 2, 1, 6, 8, true, true);
+    check_flash_attn_fwd_bwd<256, true>(1, 2, 2, 5, 7, false, false);
+
+    // 2. Sliding-window causal mask & Philox in-kernel dropout.
+    {
+        constexpr uint32_t B = 1, Hq = 2, Hkv = 1, Tq = 12, Tk = 12, Dh = 32;
+        std::vector<float> Q(B * Hq * Tq * Dh), K(B * Hkv * Tk * Dh), V(B * Hkv * Tk * Dh);
+        for (size_t i = 0; i < Q.size(); ++i) Q[i] = float(int((i * 5) % 13) - 6) * 0.15f;
+        for (size_t i = 0; i < K.size(); ++i) {
+            K[i] = float(int((i * 3) % 11) - 5) * 0.15f;
+            V[i] = float(int((i * 7) % 17) - 8) * 0.1f;
+        }
+        const float fsc = 1.0f / std::sqrt(float(Dh));
+        constexpr int32_t win = 4;
+        constexpr float drop_p = 0.25f;
+        constexpr uint64_t seed = 987654321ULL;
+        std::vector<float> O(Q.size(), 0.0f), O_same(Q.size(), 0.0f), O_diff(Q.size(), 0.0f);
+
+        launch({(Tq + 15) / 16, Hq, B}, {32, 4, 1}, [&] {
+            heme::flash_attn_fwd_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), &fsc, nullptr, 1,
+                O.data(), nullptr, win, true, drop_p, seed);
+            heme::flash_attn_fwd_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), &fsc, nullptr, 1,
+                O_same.data(), nullptr, win, true, drop_p, seed);
+            heme::flash_attn_fwd_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), &fsc, nullptr, 1,
+                O_diff.data(), nullptr, win, true, drop_p, seed + 1);
+        });
+        for (size_t i = 0; i < O.size(); ++i) assert(O[i] == O_same[i]);
+        bool any_diff = false;
+        for (size_t i = 0; i < O.size(); ++i) if (O[i] != O_diff[i]) any_diff = true;
+        assert(any_diff);
+
+        // Exact reference verification with sliding window + Philox dropout.
+        const float drop_scale = 1.0f / (1.0f - drop_p);
+        for (uint32_t h = 0; h < Hq; ++h) {
+            for (uint32_t qr = 0; qr < Tq; ++qr) {
+                double mx = -1e300;
+                std::vector<double> scores(Tk, -1e300);
+                for (uint32_t kc = 0; kc < Tk; ++kc) {
+                    if (kc > qr || kc + uint32_t(win) <= qr) continue;
+                    double dot = 0;
+                    for (uint32_t d = 0; d < Dh; ++d)
+                        dot += double(Q[(h * Tq + qr) * Dh + d]) * double(K[kc * Dh + d]);
+                    scores[kc] = dot * double(fsc);
+                    if (scores[kc] > mx) mx = scores[kc];
+                }
+                double sum = 0;
+                std::vector<double> probs(Tk, 0.0);
+                for (uint32_t kc = 0; kc < Tk; ++kc) {
+                    if (kc > qr || kc + uint32_t(win) <= qr) continue;
+                    probs[kc] = std::exp(scores[kc] - mx);
+                    sum += probs[kc];
+                }
+                for (uint32_t kc = 0; kc < Tk; ++kc) {
+                    if (probs[kc] != 0.0) {
+                        const float u = heme::philox_uniform(seed, h, uint64_t(qr) * Tk + kc);
+                        probs[kc] = (u < drop_p) ? 0.0 : (probs[kc] * double(drop_scale));
+                    }
+                }
+                for (uint32_t d = 0; d < Dh; ++d) {
+                    double acc = 0;
+                    for (uint32_t kc = 0; kc < Tk; ++kc) acc += (probs[kc] / sum) * double(V[kc * Dh + d]);
+                    close(O[(h * Tq + qr) * Dh + d], static_cast<float>(acc), 2e-4f);
+                }
+            }
+        }
+    }
+
+    // 3. FP16 & BF16 WMMA FlashAttention (Dh = 32, 64, 128, 256; GQA + causal + sliding window).
+    auto check_wmma = [&](auto dh_tag, auto bf16_tag, auto il_tag, uint32_t Tq, uint32_t Tk, int32_t win) {
+        constexpr uint32_t Dh = decltype(dh_tag)::value;
+        constexpr bool IsBf16 = decltype(bf16_tag)::value;
+        constexpr bool IL = decltype(il_tag)::value;
+        constexpr uint32_t B = 1, Hq = 2, Hkv = 1;
+        std::vector<uint16_t> Q16(B * Hq * Tq * Dh), K16(B * Hkv * Tk * Dh), V16(B * Hkv * Tk * Dh);
+        std::vector<uint16_t> O16(Q16.size(), 0);
+        std::vector<float> Qf(Q16.size()), Kf(K16.size()), Vf(V16.size()), Of(Q16.size(), 0.0f);
+        auto enc = [](float v) { return IsBf16 ? heme::f32_to_bf16_rne(v) : heme::f32_to_f16_rne(v); };
+        auto dec = [](uint16_t h) { return IsBf16 ? heme::bf16_to_f32(h) : heme::f16_to_f32(h); };
+        for (size_t i = 0; i < Q16.size(); ++i) {
+            Q16[i] = enc(float(int((i * 5) % 11) - 5) * 0.1f);
+            Qf[i] = dec(Q16[i]);
+        }
+        for (size_t i = 0; i < K16.size(); ++i) {
+            K16[i] = enc(float(int((i * 3) % 9) - 4) * 0.1f);
+            V16[i] = enc(float(int((i * 7) % 13) - 6) * 0.08f);
+            Kf[i] = dec(K16[i]);
+            Vf[i] = dec(V16[i]);
+        }
+        const float fsc = 1.0f / std::sqrt(float(Dh));
+        launch({(Tq + 31) / 32, Hq, B}, {32, 2, 1}, [&] {
+            heme::flash_attn_wmma_fwd_kernel<Dh, IsBf16, IL>(
+                B, Hq, Hkv, Tq, Tk, Q16.data(), K16.data(), V16.data(), &fsc, nullptr, 1,
+                O16.data(), nullptr, win, true, 0.0f, 0);
+        });
+        const uint32_t br_ref = (Dh == 256) ? 4u : ((Dh == 128) ? 8u : 16u);
+        launch({(Tq + br_ref - 1) / br_ref, Hq, B}, {32, 4, 1}, [&] {
+            heme::flash_attn_fwd_kernel<Dh, IL>(
+                B, Hq, Hkv, Tq, Tk, Qf.data(), Kf.data(), Vf.data(), &fsc, nullptr, 1,
+                Of.data(), nullptr, win, true, 0.0f, 0);
+        });
+        const float tol = IsBf16 ? 2e-2f : 5e-3f;
+        for (size_t i = 0; i < O16.size(); ++i) close(dec(O16[i]), Of[i], tol);
+    };
+    check_wmma(std::integral_constant<unsigned, 32>{}, std::false_type{}, std::false_type{}, 19, 19, 0);
+    check_wmma(std::integral_constant<unsigned, 64>{}, std::true_type{}, std::true_type{}, 18, 18, 6);
+    check_wmma(std::integral_constant<unsigned, 128>{}, std::false_type{}, std::true_type{}, 10, 12, 0);
+    check_wmma(std::integral_constant<unsigned, 256>{}, std::true_type{}, std::false_type{}, 6, 6, 4);
+
+    // 3b. Fully-masked row guard (l_i == 0 -> finite 0.0 output, -INF LSE) + native F16 mask on WMMA.
+    {
+        constexpr uint32_t B = 1, Hq = 1, Hkv = 1, Tq = 4, Tk = 4, Dh = 32;
+        std::vector<float> Qf(Tq * Dh, 0.25f), Kf(Tk * Dh, 0.5f), Vf(Tk * Dh, 1.5f);
+        std::vector<float> mask_f32(Tq * Tk, 0.0f);
+        std::vector<uint16_t> Q16(Tq * Dh), K16(Tk * Dh), V16(Tk * Dh), mask_f16(Tq * Tk), O16(Tq * Dh, 1);
+        for (size_t i = 0; i < Qf.size(); ++i) {
+            Q16[i] = heme::f32_to_f16_rne(Qf[i]);
+            K16[i] = heme::f32_to_f16_rne(Kf[i]);
+            V16[i] = heme::f32_to_f16_rne(Vf[i]);
+        }
+        // Row 0 fully masked with -INF; rows 1..3 partially masked.
+        for (uint32_t c = 0; c < Tk; ++c) mask_f32[c] = -INFINITY;
+        for (size_t i = 0; i < mask_f32.size(); ++i) mask_f16[i] = heme::f32_to_f16_rne(mask_f32[i]);
+        std::vector<float> Of(Tq * Dh, 99.0f), LSEf(Tq, 0.0f), LSE16(Tq, 0.0f);
+        const float fsc = 1.0f / std::sqrt(float(Dh));
+        launch({1, 1, 1}, {32, 4, 1}, [&] {
+            heme::flash_attn_fwd_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Qf.data(), Kf.data(), Vf.data(),
+                &fsc, mask_f32.data(), Tq, Of.data(), LSEf.data());
+        });
+        launch({1, 1, 1}, {32, 2, 1}, [&] {
+            heme::flash_attn_wmma_fwd_kernel<Dh, false, false>(
+                B, Hq, Hkv, Tq, Tk, Q16.data(), K16.data(), V16.data(),
+                &fsc, mask_f16.data(), Tq, O16.data(), LSE16.data(),
+                0, false, 0.0f, 0, HE_DTYPE_F16);
+        });
+        for (uint32_t d = 0; d < Dh; ++d) {
+            assert(std::isfinite(Of[d]) && Of[d] == 0.0f);
+            assert(heme::f16_to_f32(O16[d]) == 0.0f);
+        }
+        assert(std::isinf(LSEf[0]) && LSEf[0] < 0.0f);
+        assert(std::isinf(LSE16[0]) && LSE16[0] < 0.0f);
+        for (uint32_t i = Dh; i < Tq * Dh; ++i) close(heme::f16_to_f32(O16[i]), Of[i], 5e-3f);
+    }
+
+    // 4. Packed Variable-Length FlashAttention (`cu_seqlens`, Dh = 64 & 256, GQA, causal, sliding window).
+    {
+        constexpr uint32_t Dh = 64, Hq = 4, Hkv = 2, num_seqs = 3;
+        const int32_t cu_q[4] = {0, 5, 9, 19};
+        const int32_t cu_k[4] = {0, 5, 11, 21};
+        const uint32_t total_q = 19, total_k = 21, max_q = 10;
+        std::vector<float> Q(total_q * Hq * Dh), K(total_k * Hkv * Dh), V(total_k * Hkv * Dh);
+        std::vector<float> O(total_q * Hq * Dh, 0.0f), LSE(total_q * Hq, 0.0f);
+        for (size_t i = 0; i < Q.size(); ++i) Q[i] = float(int((i * 5) % 13) - 6) * 0.1f;
+        for (size_t i = 0; i < K.size(); ++i) {
+            K[i] = float(int((i * 3) % 11) - 5) * 0.1f;
+            V[i] = float(int((i * 7) % 15) - 7) * 0.09f;
+        }
+        const float fsc = 1.0f / std::sqrt(float(Dh));
+        constexpr int32_t win = 4;
+        launch({(max_q + 15) / 16, Hq, num_seqs}, {32, 4, 1}, [&] {
+            heme::flash_attn_varlen_fwd_kernel<Dh>(
+                num_seqs, Hq, Hkv, cu_q, cu_k, Q.data(), K.data(), V.data(),
+                fsc, win, true, 0.0f, 0, O.data(), LSE.data());
+        });
+        for (uint32_t s = 0; s < num_seqs; ++s) {
+            const uint32_t qs = uint32_t(cu_q[s]), tq = uint32_t(cu_q[s + 1] - cu_q[s]);
+            const uint32_t ks = uint32_t(cu_k[s]), tk = uint32_t(cu_k[s + 1] - cu_k[s]);
+            std::vector<float> ref_O(tq * Hq * Dh, 0.0f);
+            launch({(tq + 15) / 16, Hq, 1}, {32, 4, 1}, [&] {
+                heme::flash_attn_fwd_kernel<Dh, true>(
+                    1, Hq, Hkv, tq, tk,
+                    Q.data() + qs * Hq * Dh, K.data() + ks * Hkv * Dh, V.data() + ks * Hkv * Dh,
+                    &fsc, nullptr, 1, ref_O.data(), nullptr, win, true, 0.0f, 0);
+            });
+            for (size_t i = 0; i < ref_O.size(); ++i) {
+                close(O[qs * Hq * Dh + i], ref_O[i], 1e-4f);
+            }
+        }
+    }
+
+    // 5. Dedicated PagedAttention Decode (`paged_attn_kernel`): non-power-of-two Dh=48 and Dh=128,
+    //    GQA, sliding window, multi-warp context (> 8 tokens), F16 & BF16 KV pool, and ctx_len == 0.
+    for (uint32_t Dh : {48u, 128u}) {
+        constexpr uint32_t S = 3, Hq = 4, Hkv = 2, num_blks = 8, blk_sz = 4, max_blks = 4;
+        const size_t q_n = S * Hq * Dh;
+        const size_t kv_n = 2 * num_blks * Hkv * blk_sz * Dh;
+        std::vector<float> Q(q_n);
+        std::vector<uint16_t> KV16(kv_n);
+        std::vector<float> O(q_n, -1.0f);
+        for (size_t i = 0; i < q_n; ++i) Q[i] = float(int((i * 5) % 13) - 6) * 0.12f;
+        for (size_t i = 0; i < kv_n; ++i) KV16[i] = heme::f32_to_f16_rne(float(int((i * 3) % 11) - 5) * 0.1f);
+        const int32_t meta[S * (1 + max_blks)] = {
+            13, 0, 7,          // context_lens (seq 0 > 8 tokens spans 4 blocks; seq 1 == 0; seq 2 == 7)
+            5, 2, 7, 1,        // seq 0 non-contiguous physical blocks
+            0, 0, 0, 0,        // seq 1 unused
+            6, 3, 0, 0         // seq 2 physical blocks
+        };
+        heme::PagedAttnParams pp{};
+        pp.num_seqs = S; pp.Hq = Hq; pp.Hkv = Hkv; pp.Dh = Dh;
+        pp.num_blocks = num_blks; pp.block_size = blk_sz;
+        pp.max_blocks_per_seq = max_blks; pp.sliding_window = 10;
+        pp.scale = 1.0f / std::sqrt(float(Dh));
+        pp.q_dtype = HE_DTYPE_F32; pp.kv_dtype = HE_DTYPE_F16;
+        pp.meta_dtype = HE_DTYPE_I32; pp.out_dtype = HE_DTYPE_F32;
+
+        launch({Hq, S, 1}, {32, 8, 1}, [&] {
+            heme::paged_attn_kernel(pp, Q.data(), KV16.data(), meta, O.data());
+        });
+
+        const uint64_t plane_s = uint64_t(Hkv) * blk_sz * Dh;
+        const uint64_t blk_s = 2ULL * plane_s;
+        for (uint32_t seq = 0; seq < S; ++seq) {
+            const uint32_t ctx_len = uint32_t(meta[seq]);
+            const uint32_t start = (pp.sliding_window > 0 && ctx_len > pp.sliding_window)
+                                       ? (ctx_len - pp.sliding_window) : 0u;
+            for (uint32_t h = 0; h < Hq; ++h) {
+                const uint32_t hkv = h / (Hq / Hkv);
+                if (ctx_len == 0) {
+                    for (uint32_t d = 0; d < Dh; ++d) assert(O[(seq * Hq + h) * Dh + d] == 0.0f);
+                    continue;
+                }
+                std::vector<double> scores(ctx_len - start);
+                double mx = -1e300;
+                for (uint32_t t = start; t < ctx_len; ++t) {
+                    const uint32_t pblk = uint32_t(meta[S + seq * max_blks + t / blk_sz]);
+                    const uint64_t kb = pblk * blk_s + (uint64_t(hkv) * blk_sz + (t % blk_sz)) * Dh;
+                    double dot = 0;
+                    for (uint32_t d = 0; d < Dh; ++d) {
+                        dot += double(Q[(seq * Hq + h) * Dh + d]) * double(heme::f16_to_f32(KV16[kb + d]));
+                    }
+                    scores[t - start] = dot * double(pp.scale);
+                    if (scores[t - start] > mx) mx = scores[t - start];
+                }
+                double sum = 0;
+                for (double &sc_v : scores) { sc_v = std::exp(sc_v - mx); sum += sc_v; }
+                for (uint32_t d = 0; d < Dh; ++d) {
+                    double acc = 0;
+                    for (uint32_t t = start; t < ctx_len; ++t) {
+                        const uint32_t pblk = uint32_t(meta[S + seq * max_blks + t / blk_sz]);
+                        const uint64_t vb = pblk * blk_s + plane_s + (uint64_t(hkv) * blk_sz + (t % blk_sz)) * Dh;
+                        acc += (scores[t - start] / sum) * double(heme::f16_to_f32(KV16[vb + d]));
+                    }
+                    close(O[(seq * Hq + h) * Dh + d], static_cast<float>(acc), 2e-4f);
+                }
+            }
+        }
+    }
+}
+
+void exercise_quantized_gemm() {
+    constexpr uint64_t M = 3, N = 5, K = 64;
+    std::vector<float> A(M * K), W(N * K);
+    std::vector<uint16_t> A16(M * K);
+    for (size_t i = 0; i < A.size(); ++i) {
+        A[i] = float(int(i % 13) - 6) * 0.15f;
+        A16[i] = heme::f32_to_f16_rne(A[i]);
+    }
+    for (size_t i = 0; i < W.size(); ++i) W[i] = float(int((i * 7) % 15) - 7) * 0.12f;
+
+    // 1. Q4_0 kernel with F16 activations -> F32 output.
+    {
+        const size_t blocks = (N * K) / 32;
+        std::vector<uint8_t> w_q4(blocks * 18, 0);
+        std::vector<float> w_deq(N * K, 0.0f);
+        for (size_t b = 0; b < blocks; ++b) {
+            float amax = 0, smax = 0;
+            for (size_t j = 0; j < 32; ++j) {
+                if (std::fabs(W[b * 32 + j]) > amax) { amax = std::fabs(W[b * 32 + j]); smax = W[b * 32 + j]; }
+            }
+            const uint16_t db = heme::f32_to_f16_rne(smax / -8.0f);
+            const float d = heme::f16_to_f32(db), inv_d = d != 0.0f ? (1.0f / d) : 0.0f;
+            w_q4[b * 18] = uint8_t(db & 0xFFu); w_q4[b * 18 + 1] = uint8_t(db >> 8);
+            for (size_t j = 0; j < 16; ++j) {
+                const int q0 = std::max(0, std::min(15, int(std::floor(W[b * 32 + j] * inv_d + 8.5f))));
+                const int q1 = std::max(0, std::min(15, int(std::floor(W[b * 32 + j + 16] * inv_d + 8.5f))));
+                w_q4[b * 18 + 2 + j] = uint8_t(q0 | (q1 << 4));
+                w_deq[b * 32 + j] = float(q0 - 8) * d;
+                w_deq[b * 32 + j + 16] = float(q1 - 8) * d;
+            }
+        }
+        std::vector<float> out(M * N, 0.0f);
+        launch({unsigned((N + 3) / 4), unsigned(M), 1}, {32, 4, 1}, [&] {
+            heme::qmatmul_q4_0_kernel(M, N, K, HE_DTYPE_F16, HE_DTYPE_F32, A16.data(), w_q4.data(), out.data());
+        });
+        for (uint64_t m = 0; m < M; ++m)
+            for (uint64_t n = 0; n < N; ++n) {
+                double s = 0;
+                for (uint64_t k = 0; k < K; ++k) s += double(heme::f16_to_f32(A16[m * K + k])) * double(w_deq[n * K + k]);
+                close(out[m * N + n], static_cast<float>(s), 1e-4f);
+            }
+    }
+
+    // 2. NF4 blockwise kernel with F32 activations -> BF16 output.
+    {
+        const size_t blocks = (N * K) / 32;
+        std::vector<uint8_t> w_nf4(blocks * 18, 0);
+        std::vector<float> w_deq(N * K, 0.0f);
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint16_t db = heme::f32_to_f16_rne(0.8f);
+            const float d = heme::f16_to_f32(db);
+            w_nf4[b * 18] = uint8_t(db & 0xFFu); w_nf4[b * 18 + 1] = uint8_t(db >> 8);
+            for (size_t j = 0; j < 16; ++j) {
+                const uint8_t q0 = uint8_t((b + j * 3) & 0x0Fu);
+                const uint8_t q1 = uint8_t((b + j * 5 + 1) & 0x0Fu);
+                w_nf4[b * 18 + 2 + j] = uint8_t(q0 | (q1 << 4));
+                w_deq[b * 32 + j * 2] = heme::nf4_dequant_nibble(q0) * d;
+                w_deq[b * 32 + j * 2 + 1] = heme::nf4_dequant_nibble(q1) * d;
+            }
+        }
+        std::vector<uint16_t> out_bf16(M * N, 0);
+        launch({unsigned((N + 3) / 4), unsigned(M), 1}, {32, 4, 1}, [&] {
+            heme::qmatmul_nf4_kernel(M, N, K, HE_DTYPE_F32, HE_DTYPE_BF16, A.data(), w_nf4.data(), out_bf16.data());
+        });
+        for (uint64_t m = 0; m < M; ++m)
+            for (uint64_t n = 0; n < N; ++n) {
+                double s = 0;
+                for (uint64_t k = 0; k < K; ++k) s += double(A[m * K + k]) * double(w_deq[n * K + k]);
+                close(heme::bf16_to_f32(out_bf16[m * N + n]), static_cast<float>(s), 3e-2f);
+            }
+    }
+
+    // 3. Q8_0 kernel.
+    {
+        const size_t blocks = (N * K) / 32;
+        std::vector<uint8_t> w_q8(blocks * 34, 0);
+        std::vector<float> w_deq(N * K, 0.0f);
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint16_t db = heme::f32_to_f16_rne(0.05f);
+            const float d = heme::f16_to_f32(db);
+            w_q8[b * 34] = uint8_t(db & 0xFFu); w_q8[b * 34 + 1] = uint8_t(db >> 8);
+            for (size_t j = 0; j < 32; ++j) {
+                const int8_t q = int8_t(int((b * 7 + j * 3) % 200) - 100);
+                w_q8[b * 34 + 2 + j] = uint8_t(q);
+                w_deq[b * 32 + j] = float(q) * d;
+            }
+        }
+        std::vector<float> out(M * N, 0.0f);
+        launch({unsigned((N + 3) / 4), unsigned(M), 1}, {32, 4, 1}, [&] {
+            heme::qmatmul_q8_0_kernel(M, N, K, HE_DTYPE_F32, HE_DTYPE_F32, A.data(), w_q8.data(), out.data());
+        });
+        for (uint64_t m = 0; m < M; ++m)
+            for (uint64_t n = 0; n < N; ++n) {
+                double s = 0;
+                for (uint64_t k = 0; k < K; ++k) s += double(A[m * K + k]) * double(w_deq[n * K + k]);
+                close(out[m * N + n], static_cast<float>(s), 1e-4f);
+            }
+    }
+
+    // 4. W4A16 INT4 groupwise (group_size = 32) & W8A8 integer GEMM (per-channel).
+    {
+        constexpr uint64_t gs = 32, ng = K / gs;
+        std::vector<uint8_t> w_pack(N * (K / 2), 0);
+        std::vector<float> scales(N * ng), w_deq(N * K);
+        for (uint64_t n = 0; n < N; ++n) {
+            for (uint64_t g = 0; g < ng; ++g) {
+                scales[n * ng + g] = 0.04f + 0.01f * float(n + g);
+                for (uint64_t j = 0; j < gs; j += 2) {
+                    const int q0 = int((n * 5 + j) % 15) - 7;
+                    const int q1 = int((n * 3 + j + 1) % 15) - 7;
+                    w_pack[n * (K / 2) + (g * gs + j) / 2] = uint8_t((q0 + 8) | ((q1 + 8) << 4));
+                    w_deq[n * K + g * gs + j] = float(q0) * scales[n * ng + g];
+                    w_deq[n * K + g * gs + j + 1] = float(q1) * scales[n * ng + g];
+                }
+            }
+        }
+        std::vector<float> out(M * N, 0.0f);
+        launch({unsigned((N + 3) / 4), unsigned(M), 1}, {32, 4, 1}, [&] {
+            heme::qmatmul_w4a16_int4_kernel(M, N, K, gs, HE_DTYPE_F32, HE_DTYPE_F32,
+                                            A.data(), w_pack.data(), scales.data(), out.data());
+        });
+        for (uint64_t m = 0; m < M; ++m)
+            for (uint64_t n = 0; n < N; ++n) {
+                double s = 0;
+                for (uint64_t k = 0; k < K; ++k) s += double(A[m * K + k]) * double(w_deq[n * K + k]);
+                close(out[m * N + n], static_cast<float>(s), 1e-4f);
+            }
+
+        std::vector<int8_t> qa(M * K), qw(N * K);
+        std::vector<float> sc_pc(M + N);
+        for (uint64_t m = 0; m < M; ++m) sc_pc[m] = 0.02f * float(m + 1);
+        for (uint64_t n = 0; n < N; ++n) sc_pc[M + n] = 0.015f * float(n + 1);
+        for (size_t i = 0; i < qa.size(); ++i) qa[i] = int8_t(int(i % 23) - 11);
+        for (size_t i = 0; i < qw.size(); ++i) qw[i] = int8_t(int((i * 5) % 19) - 9);
+        launch({unsigned((N + 3) / 4), unsigned(M), 1}, {32, 4, 1}, [&] {
+            heme::qmatmul_w8a8_kernel(M, N, K, HE_DTYPE_F32, true,
+                                      qa.data(), qw.data(), sc_pc.data(), out.data());
+        });
+        for (uint64_t m = 0; m < M; ++m)
+            for (uint64_t n = 0; n < N; ++n) {
+                int acc = 0;
+                for (uint64_t k = 0; k < K; ++k) acc += int(qa[m * K + k]) * int(qw[n * K + k]);
+                close(out[m * N + n], float(acc) * sc_pc[m] * sc_pc[M + n], 1e-4f);
+            }
+    }
+}
+
+void exercise_conv3d_and_moe() {
+    // 1. Native NDHWC Conv3d (groups = 2, strides, padding, dilation, optional bias).
+    {
+        heme::Conv3dParams p{};
+        p.N = 2; p.D = 3; p.H = 4; p.W = 5; p.C_in = 4;
+        p.kD = 2; p.kH = 2; p.kW = 3;
+        p.sd = 1; p.sh = 2; p.sw = 1;
+        p.pd = 1; p.ph = 0; p.pw = 1;
+        p.dd = 1; p.dh = 1; p.dw = 2;
+        p.groups = 2; p.C_out = 6;
+        p.out_D = (p.D + 2 * p.pd - ((p.kD - 1) * p.dd + 1)) / p.sd + 1;
+        p.out_H = (p.H + 2 * p.ph - ((p.kH - 1) * p.dh + 1)) / p.sh + 1;
+        p.out_W = (p.W + 2 * p.pw - ((p.kW - 1) * p.dw + 1)) / p.sw + 1;
+        p.x_dtype = HE_DTYPE_F32; p.w_dtype = HE_DTYPE_F32;
+        p.b_dtype = HE_DTYPE_F32; p.out_dtype = HE_DTYPE_F32;
+
+        const uint64_t M = uint64_t(p.N) * p.out_D * p.out_H * p.out_W;
+        const uint64_t c_in_g = p.C_in / p.groups;
+        const uint64_t c_out_g = p.C_out / p.groups;
+        const uint64_t K = uint64_t(p.kD) * p.kH * p.kW * c_in_g;
+        std::vector<float> x(uint64_t(p.N) * p.D * p.H * p.W * p.C_in), w(K * p.C_out), b(p.C_out);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 13) - 6) * 0.2f;
+        for (size_t i = 0; i < w.size(); ++i) w[i] = float(int((i * 3) % 11) - 5) * 0.15f;
+        for (size_t i = 0; i < b.size(); ++i) b[i] = 0.25f * float(i) - 0.5f;
+        std::vector<float> out(M * p.C_out, -1.0f);
+
+        launch({unsigned((c_out_g + 31) / 32), unsigned((M + 15) / 16), p.groups}, {16, 16, 1}, [&] {
+            heme::conv3d_kernel(p, x.data(), w.data(), b.data(), out.data());
+        });
+
+        for (uint32_t bn = 0; bn < p.N; ++bn)
+            for (uint32_t od = 0; od < p.out_D; ++od)
+                for (uint32_t oh = 0; oh < p.out_H; ++oh)
+                    for (uint32_t ow = 0; ow < p.out_W; ++ow) {
+                        const uint64_t o_base = (((uint64_t(bn) * p.out_D + od) * p.out_H + oh) * p.out_W + ow) * p.C_out;
+                        for (uint32_t oc = 0; oc < p.C_out; ++oc) {
+                            const uint32_t g = oc / uint32_t(c_out_g);
+                            double sum = b[oc];
+                            for (uint32_t kd = 0; kd < p.kD; ++kd) {
+                                const uint32_t idp = od * p.sd + kd * p.dd;
+                                if (idp < p.pd || idp - p.pd >= p.D) continue;
+                                for (uint32_t kh = 0; kh < p.kH; ++kh) {
+                                    const uint32_t ihp = oh * p.sh + kh * p.dh;
+                                    if (ihp < p.ph || ihp - p.ph >= p.H) continue;
+                                    for (uint32_t kw = 0; kw < p.kW; ++kw) {
+                                        const uint32_t iwp = ow * p.sw + kw * p.dw;
+                                        if (iwp < p.pw || iwp - p.pw >= p.W) continue;
+                                        for (uint32_t ic = 0; ic < c_in_g; ++ic) {
+                                            const uint64_t xi = (((uint64_t(bn) * p.D + (idp - p.pd)) * p.H + (ihp - p.ph)) * p.W + (iwp - p.pw)) * p.C_in + g * c_in_g + ic;
+                                            const uint64_t wi = (((uint64_t(kd) * p.kH + kh) * p.kW + kw) * c_in_g + ic) * p.C_out + oc;
+                                            sum += double(x[xi]) * double(w[wi]);
+                                        }
+                                    }
+                                }
+                            }
+                            close(out[o_base + oc], static_cast<float>(sum), 1e-4f);
+                        }
+                    }
+    }
+
+    // 2. Sparse MoE Grouped GEMM (`grouped_gemm_kernel`, trans_b = false & true, empty expert, I64 offsets).
+    for (bool trans_b : {false, true}) {
+        constexpr uint32_t E = 4;
+        constexpr uint64_t T = 21, K = 19, N = 35;
+        std::vector<float> X(T * K), W(E * K * N), Out(T * N, 0.0f);
+        for (size_t i = 0; i < X.size(); ++i) X[i] = float(int(i % 11) - 5) * 0.2f;
+        for (size_t i = 0; i < W.size(); ++i) W[i] = float(int((i * 5) % 13) - 6) * 0.15f;
+        const int64_t offsets[E + 1] = {0, 4, 4, 17, 21}; // expert 1 has 0 tokens; expert 2 spans >16 tile!
+
+        launch({unsigned((N + 31) / 32), unsigned((T + 15) / 16), E}, {16, 16, 1}, [&] {
+            heme::grouped_gemm_kernel(E, T, N, K, trans_b,
+                                      HE_DTYPE_F32, HE_DTYPE_F32, HE_DTYPE_I64, HE_DTYPE_F32,
+                                      X.data(), W.data(), offsets, Out.data());
+        });
+        for (uint32_t e = 0; e < E; ++e) {
+            for (int64_t t = offsets[e]; t < offsets[e + 1]; ++t) {
+                for (uint64_t n = 0; n < N; ++n) {
+                    double acc = 0;
+                    for (uint64_t k = 0; k < K; ++k) {
+                        const uint64_t wi = trans_b ? (uint64_t(e) * N * K + n * K + k)
+                                                    : (uint64_t(e) * K * N + k * N + n);
+                        acc += double(X[uint64_t(t) * K + k]) * double(W[wi]);
+                    }
+                    close(Out[uint64_t(t) * N + n], static_cast<float>(acc), 1e-4f);
+                }
+            }
+        }
+    }
+}
+
+void exercise_fp8_and_typed_casts() {
+    // FP8 E4M3FN and E5M2 conversion kernels + exact edge values.
+    const float vals[10] = {0.0f, -0.0f, 1.0f, -1.5f, 0.015625f, 448.0f, 1000.0f, 57344.0f, INFINITY, NAN};
+    uint8_t e4m3[10]{}, e5m2[10]{};
+    float d_e4m3[10]{}, d_e5m2[10]{};
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::f32_to_f8_e4m3_kernel(10, vals, e4m3);
+        heme::f8_e4m3_to_f32_kernel(10, e4m3, d_e4m3);
+        heme::f32_to_f8_e5m2_kernel(10, vals, e5m2);
+        heme::f8_e5m2_to_f32_kernel(10, e5m2, d_e5m2);
+    });
+    assert(d_e4m3[2] == 1.0f && d_e4m3[3] == -1.5f && d_e4m3[4] == 0.015625f);
+    assert(d_e4m3[5] == 448.0f && d_e4m3[6] == 448.0f); // E4M3FN finite saturation
+    assert(std::isnan(d_e4m3[8]) && std::isnan(d_e4m3[9])); // Inf & NaN -> NaN in E4M3FN
+    assert(d_e5m2[2] == 1.0f && d_e5m2[3] == -1.5f && d_e5m2[7] == 57344.0f);
+    assert(std::isinf(d_e5m2[8]) && std::isnan(d_e5m2[9]));
+
+    // Exact I32 <-> I64 cast, dequant_block_kernel (NF4/Q4_0/Q8_0), and finite_typed_kernel.
+    const int32_t i32_in[4] = {-1000000, 0, 42, 2147483647};
+    int64_t i64_mid[4]{};
+    int32_t i32_rt[4]{};
+    launch({1, 1, 1}, {8, 1, 1}, [&] {
+        heme::cast_int32_int64_kernel(true, 4, i32_in, i64_mid);
+        heme::cast_int32_int64_kernel(false, 4, i64_mid, i32_rt);
+    });
+    for (int i = 0; i < 4; ++i) assert(i64_mid[i] == int64_t(i32_in[i]) && i32_rt[i] == i32_in[i]);
+
+    // Dequant block kernel for Q4_NF4.
+    uint8_t nf4_blk[18]{};
+    const uint16_t one_h = heme::f32_to_f16_rne(2.0f);
+    nf4_blk[0] = uint8_t(one_h & 0xFFu); nf4_blk[1] = uint8_t(one_h >> 8);
+    for (int j = 0; j < 16; ++j) nf4_blk[2 + j] = uint8_t((j & 0x0F) | (((15 - j) & 0x0F) << 4));
+    float nf4_out[32]{};
+    launch({1, 1, 1}, {32, 1, 1}, [&] {
+        heme::dequant_block_kernel(HE_DTYPE_Q4_NF4, HE_DTYPE_F32, 32, nf4_blk, nf4_out);
+    });
+    for (int j = 0; j < 16; ++j) {
+        close(nf4_out[j * 2], heme::nf4_dequant_nibble(uint8_t(j)) * 2.0f);
+        close(nf4_out[j * 2 + 1], heme::nf4_dequant_nibble(uint8_t(15 - j)) * 2.0f);
+    }
+
+    // Typed finiteness check (clean vs NaN).
+    int fin_ok = 0, fin_bad = 0;
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::finite_typed_kernel(HE_DTYPE_F8_E4M3, e4m3, 8, &fin_ok);
+        heme::finite_typed_kernel(HE_DTYPE_F8_E4M3, e4m3, 10, &fin_bad);
+    });
+    assert(fin_ok == 0 && fin_bad == 1);
+}
+
 } // namespace
 
 int main() {
@@ -1504,5 +2048,9 @@ int main() {
     exercise_implicit_gemm_conv2d();
     exercise_rmsnorm_and_bias_act();
     exercise_new_optimizers();
+    exercise_flash_attn_v4();
+    exercise_quantized_gemm();
+    exercise_conv3d_and_moe();
+    exercise_fp8_and_typed_casts();
     std::puts("Passed synchronized host tests of CUDA kernel bodies.");
 }

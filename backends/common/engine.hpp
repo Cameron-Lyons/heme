@@ -1,4 +1,4 @@
-// Native schedule representation, plan validation, eager runner, and `Program<Runtime>` protocol.
+// Native schedule representation, ABI v4 plan validation, eager runner, and `Program<Runtime>` protocol.
 #pragma once
 
 #include "math.hpp"
@@ -6,6 +6,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <utility>
@@ -20,6 +21,10 @@ namespace heme {
 struct Slot {
     HemeSpec spec;
     float *data;
+    uint32_t dtype = HE_DTYPE_F32;
+    uint64_t byte_size = 0;
+
+    void *raw() const { return static_cast<void *>(data); }
 };
 
 struct Update {
@@ -46,6 +51,25 @@ inline bool mul_checked(uint64_t a, uint64_t b, uint64_t &out) {
 inline bool prod3_eq(uint64_t a, uint64_t b, uint64_t c, uint64_t expected) {
     uint64_t ab = 0, abc = 0;
     return a && b && c && mul_checked(a, b, ab) && mul_checked(ab, c, abc) && abc == expected;
+}
+
+inline bool prod5_eq(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t expected) {
+    uint64_t p = 1;
+    for (uint64_t v : {a, b, c, d, e}) {
+        if (!v || !mul_checked(p, v, p)) return false;
+    }
+    return p == expected;
+}
+
+inline uint32_t resolve_slot_dtype(const HemeSpec &s, uint32_t storage_dtype) {
+    if (s.dtype != HE_DTYPE_F32) return static_cast<uint32_t>(s.dtype);
+    if (s.op == HE_CAST) return HE_DTYPE_F32;
+    if (storage_dtype != HE_DTYPE_F32 && s.count > 1 &&
+        s.op != HE_ARGMAX && s.op != HE_ARGMIN && s.op != HE_TOPK_INDICES &&
+        s.op != HE_CUSTOM) {
+        return storage_dtype;
+    }
+    return HE_DTYPE_F32;
 }
 
 // Validate the maximum address reachable by each strided operand. Zero
@@ -93,14 +117,171 @@ inline bool valid_window(const HemeSpec &s, uint64_t x) {
     return image == 1 && patches == 1;
 }
 
-inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial) {
-    if (!s.count || s.count > SIZE_MAX / sizeof(float) || s.rank > HEME_RANK) return false;
-    if (s.op == HE_LEAF) return initial == s.count;
-    if (initial || s.a >= i) return false;
+inline bool valid_conv3d(const HemeSpec &s, const Slot *slots, size_t i, uint32_t out_dt) {
+    if (s.rank != 5 || (s.flags & ~1ULL) != 0) return false;
+    if (s.a >= i || s.b >= i) return false;
+    if (!is_float_dtype(slots[s.a].dtype) || !is_float_dtype(slots[s.b].dtype) ||
+        !is_float_dtype(out_dt)) return false;
+    const uint64_t N = s.dims[0], D = s.dims[1], H = s.dims[2], W = s.dims[3], C_in = s.dims[4];
+    const uint64_t out_D = s.dims[5], out_H = s.dims[6], out_W = s.dims[7], C_out = s.dims[8];
+    const uint64_t kD = s.left[0], kH = s.left[1], kW = s.left[2];
+    const uint64_t sd = s.left[3], sh = s.left[4], sw = s.left[5];
+    const uint64_t pd = s.left[6], ph = s.left[7], pw = s.left[8];
+    const uint64_t dd = s.left[9] ? s.left[9] : 1;
+    const uint64_t dh = s.left[10] ? s.left[10] : 1;
+    const uint64_t dw = s.left[11] ? s.left[11] : 1;
+    const uint64_t groups = s.left[12] ? s.left[12] : 1;
+    if (!N || !D || !H || !W || !C_in || !out_D || !out_H || !out_W || !C_out) return false;
+    if (!kD || !kH || !kW || !sd || !sh || !sw || !dd || !dh || !dw || !groups) return false;
+    if ((C_in % groups) != 0 || (C_out % groups) != 0) return false;
+    const uint64_t ins[3] = {D, H, W};
+    const uint64_t ks[3] = {kD, kH, kW};
+    const uint64_t st[3] = {sd, sh, sw};
+    const uint64_t pa[3] = {pd, ph, pw};
+    const uint64_t di[3] = {dd, dh, dw};
+    const uint64_t ou[3] = {out_D, out_H, out_W};
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        if (ks[axis] - 1 > (UINT64_MAX - 1) / di[axis]) return false;
+        const uint64_t eff_k = (ks[axis] - 1) * di[axis] + 1;
+        if (pa[axis] > (UINT64_MAX - ins[axis]) / 2 || ins[axis] + pa[axis] * 2 < eff_k) return false;
+        if ((ins[axis] + pa[axis] * 2 - eff_k) / st[axis] + 1 != ou[axis]) return false;
+    }
+    const uint64_t c_in_g = C_in / groups;
+    uint64_t out_dh = 0, out_dhw = 0, m_vox = 0, k_elems = 0, out_total = 0;
+    if (!mul_checked(out_D, out_H, out_dh) || !mul_checked(out_dh, out_W, out_dhw)) return false;
+    if (!mul_checked(N, out_dhw, m_vox)) return false;
+    uint64_t kd_kh = 0, kdhw = 0;
+    if (!mul_checked(kD, kH, kd_kh) || !mul_checked(kd_kh, kW, kdhw) ||
+        !mul_checked(kdhw, c_in_g, k_elems)) return false;
+    if (!mul_checked(m_vox, C_out, out_total)) return false;
+    if (s.rows != m_vox || s.cols != C_out || s.inner != k_elems || s.count != out_total) return false;
+    if (!prod5_eq(N, D, H, W, C_in, slots[s.a].spec.count)) return false;
+    uint64_t w_total = 0;
+    if (!mul_checked(k_elems, C_out, w_total) || slots[s.b].spec.count != w_total) return false;
+    if ((s.flags & 1ULL) != 0) {
+        if (s.c >= i || slots[s.c].spec.count != C_out || !is_float_dtype(slots[s.c].dtype)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool valid_qmatmul(const HemeSpec &s, const Slot *slots, size_t i, uint32_t out_dtype) {
+    if (s.rank != 0 || s.a >= i || s.b >= i || s.flags > HE_QUANT_Q8_0) return false;
+    if (!s.rows || !s.cols || !s.inner || !is_float_dtype(out_dtype)) return false;
+    uint64_t mn = 0, mk = 0;
+    if (!mul_checked(s.rows, s.cols, mn) || mn != s.count) return false;
+    if (!mul_checked(s.rows, s.inner, mk) || slots[s.a].spec.count != mk) return false;
+    const uint32_t a_dt = slots[s.a].dtype;
+    const uint32_t b_dt = slots[s.b].dtype;
+    if (s.flags == HE_QUANT_Q4_0 || s.flags == HE_QUANT_Q8_0 || s.flags == HE_QUANT_W4A16_NF4) {
+        const uint32_t expected_b =
+            s.flags == HE_QUANT_Q4_0 ? HE_DTYPE_Q4_0
+                                     : (s.flags == HE_QUANT_Q8_0 ? HE_DTYPE_Q8_0 : HE_DTYPE_Q4_NF4);
+        if (!is_float_dtype(a_dt) || b_dt != expected_b || (s.inner & 31ULL) != 0) return false;
+        uint64_t nk = 0;
+        return mul_checked(s.cols, s.inner, nk) && slots[s.b].spec.count == nk;
+    }
+    if (s.flags == HE_QUANT_W4A16_INT4) {
+        if (s.c >= i || !is_float_dtype(a_dt) || b_dt != HE_DTYPE_U8 ||
+            slots[s.c].dtype != HE_DTYPE_F32 || (s.inner & 1ULL) != 0) {
+            return false;
+        }
+        const uint64_t group_size = s.left[0] ? s.left[0] : s.inner;
+        if (group_size < 2 || (s.inner % group_size) != 0) return false;
+        uint64_t nb = 0, nsc = 0;
+        return mul_checked(s.cols, s.inner >> 1, nb) && slots[s.b].spec.count == nb &&
+               mul_checked(s.cols, s.inner / group_size, nsc) && slots[s.c].spec.count == nsc;
+    }
+    // HE_QUANT_W8A8
+    if (s.c >= i || a_dt != HE_DTYPE_I8 || b_dt != HE_DTYPE_I8 || slots[s.c].dtype != HE_DTYPE_F32) {
+        return false;
+    }
+    uint64_t nk = 0;
+    if (!mul_checked(s.cols, s.inner, nk) || slots[s.b].spec.count != nk) return false;
+    const uint64_t c_cnt = slots[s.c].spec.count;
+    return c_cnt == 2 || (s.rows <= UINT64_MAX - s.cols && c_cnt == s.rows + s.cols);
+}
+
+inline bool valid_grouped_gemm(const HemeSpec &s, const Slot *slots, size_t i, uint32_t out_dt) {
+    if (s.rank != 1 || s.a >= i || s.b >= i || s.c >= i || (s.flags & ~1ULL) != 0) return false;
+    if (!is_float_dtype(slots[s.a].dtype) || !is_float_dtype(slots[s.b].dtype) ||
+        !is_float_dtype(out_dt)) return false;
+    const uint64_t E = s.dims[0];
+    if (!E || !s.rows || !s.cols || !s.inner) return false;
+    uint64_t mn = 0, mk = 0;
+    if (!mul_checked(s.rows, s.cols, mn) || mn != s.count) return false;
+    if (!mul_checked(s.rows, s.inner, mk) || slots[s.a].spec.count != mk) return false;
+    if (!prod3_eq(E, s.inner, s.cols, slots[s.b].spec.count)) return false;
+    const uint32_t c_dt = slots[s.c].dtype;
+    if (c_dt != HE_DTYPE_I32 && c_dt != HE_DTYPE_I64 && c_dt != HE_DTYPE_F32) return false;
+    return slots[s.c].spec.count == E + 1;
+}
+
+inline bool valid_paged_attn(const HemeSpec &s, const Slot *slots, size_t i, uint32_t out_dt) {
+    if (s.rank != 8 || s.a >= i || s.b >= i || s.c >= i) return false;
+    if (!is_float_dtype(slots[s.a].dtype) || !is_float_dtype(slots[s.b].dtype) ||
+        !is_float_dtype(out_dt)) return false;
+    const uint64_t num_seqs = s.dims[0];
+    const uint64_t Hq = s.dims[1];
+    const uint64_t Hkv = s.dims[2];
+    const uint64_t Dh = s.dims[3];
+    const uint64_t num_blocks = s.dims[4];
+    const uint64_t blk_sz = s.dims[5];
+    const uint64_t max_blks = s.dims[6];
+    if (!num_seqs || !Hq || !Hkv || !Dh || !num_blocks || !blk_sz || !max_blks) return false;
+    if ((Hq % Hkv) != 0 || Dh > 256) return false;
+    if (s.rows != num_seqs || s.cols != Hq || s.inner != Dh) return false;
+    if (!prod3_eq(num_seqs, Hq, Dh, s.count) || slots[s.a].spec.count != s.count) return false;
+    if (!prod5_eq(2ULL, num_blocks, Hkv, blk_sz, Dh, slots[s.b].spec.count)) return false;
+    if (max_blks == UINT64_MAX) return false;
+    uint64_t meta_cnt = 0;
+    if (!mul_checked(num_seqs, 1ULL + max_blks, meta_cnt) || slots[s.c].spec.count != meta_cnt) {
+        return false;
+    }
+    const uint32_t c_dt = slots[s.c].dtype;
+    return c_dt == HE_DTYPE_I32 || c_dt == HE_DTYPE_I64 || c_dt == HE_DTYPE_F32;
+}
+
+inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial,
+                  bool raw_bytes = false, uint32_t storage_dtype = HE_DTYPE_F32) {
+    if (!s.count || s.rank > HEME_RANK || !is_valid_dtype(static_cast<uint32_t>(s.dtype))) {
+        return false;
+    }
+    const uint32_t out_dt = resolve_slot_dtype(s, storage_dtype);
+    uint64_t out_bytes = 0;
+    if (!dtype_byte_size(out_dt, s.count, out_bytes) || out_bytes > SIZE_MAX) return false;
+    if (s.op == HE_LEAF) {
+        if (raw_bytes) return initial == out_bytes;
+        return is_float_dtype(out_dt) && initial == s.count;
+    }
+    if (initial) return false;
+    if (s.op == HE_CUSTOM) {
+        if (s.flags == 0) return false;
+        if (has_a_operand(s) && s.a >= i) return false;
+        if (has_b_operand(s) && s.b >= i) return false;
+        if (has_c_operand(s) && s.c >= i) return false;
+        return true;
+    }
+    if (s.a >= i) return false;
     const uint64_t x = slots[s.a].spec.count;
+    if (s.op == HE_CAST) {
+        if (s.rank != 0 || x != s.count || !is_scalar_dtype(out_dt)) return false;
+        const uint32_t src_dt = slots[s.a].dtype;
+        return is_scalar_dtype(src_dt) || (is_quant_dtype(src_dt) && is_float_dtype(out_dt));
+    }
+    if (s.op == HE_QMATMUL) return valid_qmatmul(s, slots, i, out_dt);
+    if (s.op == HE_CONV3D) return valid_conv3d(s, slots, i, out_dt);
+    if (s.op == HE_GROUPED_GEMM) return valid_grouped_gemm(s, slots, i, out_dt);
+    if (s.op == HE_PAGED_ATTN) return valid_paged_attn(s, slots, i, out_dt);
+
+    // General v3 ops (`HE_UNFOLD`..`HE_INDEX_ADD`) operate on scalar elements, never block-quantized buffers.
+    if (is_quant_dtype(out_dt) || is_quant_dtype(slots[s.a].dtype)) return false;
+
     if (s.op == HE_UNFOLD || s.op == HE_FOLD) return valid_window(s, x);
     if (s.op == HE_GATHER) return fits(s, s.left, s.count, x);
-    if (s.op == HE_COPY || is_unary_op(s.op)) return !s.rank && x == s.count;
+    if (s.op == HE_COPY) return !s.rank && x == s.count && slots[s.a].dtype == out_dt;
+    if (is_unary_op(s.op)) return !s.rank && x == s.count;
     if (is_reduce_op(s.op) || s.op == HE_LOG_SOFTMAX) {
         if (s.rank || !s.cols || !s.inner || x % s.cols || (x / s.cols) % s.inner) return false;
         return s.count == (s.op == HE_LOG_SOFTMAX ? x : x / s.cols);
@@ -123,10 +304,12 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
         if (s.rank || s.flags > 1 || !s.left[0] || s.left[0] > s.cols) return false;
         return prod3_eq(s.rows, s.cols, s.inner, x) && prod3_eq(s.rows, s.left[0], s.inner, s.count);
     }
-    if (s.b >= i) return false;
+    if (s.b >= i || is_quant_dtype(slots[s.b].dtype)) return false;
     const uint64_t y = slots[s.b].spec.count;
     if (is_binary_op(s.op)) return fits(s, s.left, s.count, x) && fits(s, s.right, s.count, y);
     if (s.op == HE_MATMUL) {
+        if (!is_float_dtype(slots[s.a].dtype) || !is_float_dtype(slots[s.b].dtype) ||
+            !is_float_dtype(out_dt)) return false;
         if (!s.rows || !s.cols || !s.inner ||
             s.rows > INT_MAX || s.cols > INT_MAX || s.inner > INT_MAX) return false;
         const uint64_t a = s.rows * s.inner, b = s.inner * s.cols, c = s.rows * s.cols;
@@ -149,7 +332,7 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
         if (s.rank || !s.left[0] || y != s.cols) return false;
         return prod3_eq(s.rows, s.left[0], s.inner, x) && prod3_eq(s.rows, s.cols, s.inner, s.count);
     }
-    if (s.c >= i) return false;
+    if (s.c >= i || is_quant_dtype(slots[s.c].dtype)) return false;
     const uint64_t z = slots[s.c].spec.count;
     if (s.op == HE_SELECT) return !s.rank && x == s.count && y == s.count && z == s.count;
     if (s.op == HE_SCATTER_ADD) {
@@ -170,11 +353,29 @@ inline int run_eager(Runtime &runtime, const Slot *slots, uint64_t count) {
     for (uint64_t i = 0; i < count; ++i) {
         const auto &s = slots[i].spec;
         if (s.op == HE_LEAF) continue;
-        const float *rhs = has_b_operand(s.op) ? slots[s.b].data : nullptr;
-        const float *aux = has_c_operand(s.op) ? slots[s.c].data : nullptr;
-        HE_TRY(runtime.compute(s, slots[s.a].data, rhs, aux, slots[i].data));
+        const float *lhs = has_a_operand(s) ? slots[s.a].data : nullptr;
+        const float *rhs = has_b_operand(s) ? slots[s.b].data : nullptr;
+        const float *aux = has_c_operand(s) ? slots[s.c].data : nullptr;
+        HE_TRY(runtime.compute(s, lhs, rhs, aux, slots[i].data));
     }
     return HE_OK;
+}
+
+// --- Host float <-> typed storage conversion helpers ---
+
+inline void host_pack_floats(const float *src, size_t n, uint32_t dtype, std::vector<uint8_t> &out) {
+    uint64_t bytes = 0;
+    dtype_byte_size(dtype, n, bytes);
+    out.resize(static_cast<size_t>(bytes));
+    for (size_t k = 0; k < n; ++k) {
+        store_f32_as_scalar(out.data(), dtype, k, src[k]);
+    }
+}
+
+inline void host_unpack_floats(const uint8_t *src, size_t n, uint32_t dtype, float *dst) {
+    for (size_t k = 0; k < n; ++k) {
+        dst[k] = load_scalar_as_f32(src, dtype, k);
+    }
 }
 
 // --- Backend protocol engine ---
@@ -187,22 +388,55 @@ class Program {
     size_t capacity = 0, size = 0, changes = 0;
     uint64_t lazy_count = 0;
     uint8_t phase = 0;
-    HemeSessionOptions options{HE_MATH_PEDANTIC_F32, 0};
+    HemeSessionOptions options{HE_MATH_PEDANTIC_F32, 0, HE_DTYPE_F32};
     bool pool_materialized = false;
-    uint64_t pool_arena_floats = 0;
-    float *pool_arena = nullptr;
+    bool pool_is_bytes = false;
+    uint64_t pool_arena_bytes = 0;
+    void *pool_arena = nullptr;
     std::vector<uint8_t> slot_dedicated;
+    std::vector<uint8_t> slot_is_bytes;
     std::unique_ptr<Slot[]> slots;
     std::unique_ptr<Update[]> updates;
+
+    bool has_typed_slots() const {
+        if (options.storage_dtype != HE_DTYPE_F32) return true;
+        for (size_t i = 0; i < size; ++i) {
+            if (slots[i].dtype != HE_DTYPE_F32) return true;
+        }
+        return false;
+    }
+
+    int alloc_slot_storage(uint32_t dtype, uint64_t count, uint64_t bytes,
+                           float *&ptr_out, uint8_t &is_bytes_out) {
+        if (dtype == HE_DTYPE_F32) {
+            HE_TRY(runtime.allocate(&ptr_out, static_cast<size_t>(count)));
+            is_bytes_out = 0;
+            return HE_OK;
+        }
+        void *raw = nullptr;
+        HE_TRY(runtime.allocate_bytes(&raw, static_cast<size_t>(bytes)));
+        ptr_out = static_cast<float *>(raw);
+        is_bytes_out = 1;
+        return HE_OK;
+    }
+
+    void free_slot_storage(float *ptr, uint8_t is_bytes) {
+        if (!ptr) return;
+        if (is_bytes) runtime.release_bytes(static_cast<void *>(ptr));
+        else runtime.release(ptr);
+    }
 
     int ensure_dedicated(uint64_t slot_idx) {
         if (!options.enable_buffer_pool || !pool_materialized) return HE_OK;
         if (slot_idx >= size || slot_dedicated[slot_idx]) return HE_OK;
         float *buffer = nullptr;
-        HE_TRY(runtime.allocate(&buffer, slots[slot_idx].spec.count));
+        uint8_t is_b = 0;
+        HE_TRY(alloc_slot_storage(slots[slot_idx].dtype, slots[slot_idx].spec.count,
+                                  slots[slot_idx].byte_size, buffer, is_b));
         runtime.invalidate_caches();
         slots[slot_idx].data = buffer;
         slot_dedicated[slot_idx] = 1;
+        slot_is_bytes[slot_idx] = is_b;
         lazy_count = 0;
         return HE_OK;
     }
@@ -210,30 +444,60 @@ class Program {
     int materialize_pool(uint64_t pinned_slot = UINT64_MAX) {
         if (!options.enable_buffer_pool) return HE_OK;
         if (!pool_materialized) {
-            const PoolPlan plan =
-                plan_buffer_pool(slots.get(), size, updates.get(), changes, pinned_slot);
-            if (plan.arena_floats > 0) {
-                HE_TRY(runtime.allocate(&pool_arena, plan.arena_floats));
-            }
-            pool_arena_floats = plan.arena_floats;
-            for (size_t i = 0; i < size; ++i) {
-                if (slots[i].data != nullptr) continue;
-                if (plan.dedicated[i]) {
-                    float *buffer = nullptr;
-                    HE_TRY(runtime.allocate(&buffer, slots[i].spec.count));
-                    slots[i].data = buffer;
-                    slot_dedicated[i] = 1;
-                } else {
-                    slots[i].data = pool_arena + plan.offsets[i];
-                    slot_dedicated[i] = 0;
+            const bool typed = has_typed_slots();
+            if (!typed) {
+                const PoolPlan plan =
+                    plan_buffer_pool(slots.get(), size, updates.get(), changes, pinned_slot);
+                float *arena_f = nullptr;
+                if (plan.arena_floats > 0) {
+                    HE_TRY(runtime.allocate(&arena_f, static_cast<size_t>(plan.arena_floats)));
+                }
+                pool_arena = static_cast<void *>(arena_f);
+                pool_arena_bytes = plan.arena_floats * sizeof(float);
+                pool_is_bytes = false;
+                for (size_t i = 0; i < size; ++i) {
+                    if (slots[i].data != nullptr) continue;
+                    if (plan.dedicated[i]) {
+                        float *buffer = nullptr;
+                        HE_TRY(runtime.allocate(&buffer, static_cast<size_t>(slots[i].spec.count)));
+                        slots[i].data = buffer;
+                        slot_dedicated[i] = 1;
+                        slot_is_bytes[i] = 0;
+                    } else {
+                        slots[i].data = arena_f + plan.offsets[i];
+                        slot_dedicated[i] = 0;
+                        slot_is_bytes[i] = 0;
+                    }
+                }
+            } else {
+                const BytePoolPlan plan =
+                    plan_buffer_pool_bytes(slots.get(), size, updates.get(), changes, pinned_slot);
+                if (plan.arena_bytes > 0) {
+                    HE_TRY(runtime.allocate_bytes(&pool_arena, static_cast<size_t>(plan.arena_bytes)));
+                }
+                pool_arena_bytes = plan.arena_bytes;
+                pool_is_bytes = true;
+                for (size_t i = 0; i < size; ++i) {
+                    if (slots[i].data != nullptr) continue;
+                    if (plan.dedicated[i]) {
+                        float *buffer = nullptr;
+                        uint8_t is_b = 0;
+                        HE_TRY(alloc_slot_storage(slots[i].dtype, slots[i].spec.count,
+                                                  slots[i].byte_size, buffer, is_b));
+                        slots[i].data = buffer;
+                        slot_dedicated[i] = 1;
+                        slot_is_bytes[i] = is_b;
+                    } else {
+                        uint8_t *base = static_cast<uint8_t *>(pool_arena);
+                        slots[i].data = reinterpret_cast<float *>(base + plan.offsets[i]);
+                        slot_dedicated[i] = 0;
+                        slot_is_bytes[i] = 1;
+                    }
                 }
             }
             pool_materialized = true;
             return HE_OK;
         }
-        // If forward() materialized the pool before train(objective), promote objective out
-        // of the shared arena into a dedicated buffer so reverse-pass intermediates cannot
-        // overwrite it before stage_validation reads *slots[objective].data.
         if (pinned_slot < size && !slot_dedicated[pinned_slot]) {
             HE_TRY(ensure_dedicated(pinned_slot));
         }
@@ -249,6 +513,7 @@ class Program {
         p->updates.reset(new (std::nothrow) Update[capacity]);
         if (!p->slots || !p->updates) return HE_ALLOC;
         p->slot_dedicated.assign(capacity, 0);
+        p->slot_is_bytes.assign(capacity, 0);
         p->capacity = capacity;
         *out = p.release();
         return HE_OK;
@@ -258,8 +523,12 @@ class Program {
 
     static int set_options(void *ctx, const HemeSessionOptions *opt) {
         auto &p = *static_cast<Program *>(ctx);
-        if (!opt || opt->math_mode > HE_MATH_BF16 || opt->enable_buffer_pool > 1) return HE_INVALID;
-        if (p.size > 0 && opt->enable_buffer_pool != p.options.enable_buffer_pool) {
+        if (!opt || opt->math_mode > HE_MATH_FP8_E5M2 || opt->enable_buffer_pool > 1 ||
+            !is_float_dtype(opt->storage_dtype)) {
+            return HE_INVALID;
+        }
+        if (p.size > 0 && (opt->enable_buffer_pool != p.options.enable_buffer_pool ||
+                           opt->storage_dtype != p.options.storage_dtype)) {
             return HE_INVALID;
         }
         HE_TRY(p.runtime.activate());
@@ -272,19 +541,69 @@ class Program {
 
     static int append(void *ctx, const HemeSpec *s, const float *data, size_t n) {
         auto &p = *static_cast<Program *>(ctx);
-        if (p.size >= p.capacity || !valid(*s, p.slots.get(), p.size, n)) return HE_INVALID;
+        if (!s || p.size >= p.capacity ||
+            !valid(*s, p.slots.get(), p.size, n, false, p.options.storage_dtype)) {
+            return HE_INVALID;
+        }
+        const uint32_t slot_dt = resolve_slot_dtype(*s, p.options.storage_dtype);
+        uint64_t bytes = 0;
+        dtype_byte_size(slot_dt, s->count, bytes);
         HE_TRY(p.runtime.activate());
         if (!p.options.enable_buffer_pool || s->op == HE_LEAF) {
             float *buffer = nullptr;
-            HE_TRY(p.runtime.allocate(&buffer, s->count));
-            p.slots[p.size] = Slot{*s, buffer};
+            uint8_t is_b = 0;
+            HE_TRY(p.alloc_slot_storage(slot_dt, s->count, bytes, buffer, is_b));
+            p.slots[p.size] = Slot{*s, buffer, slot_dt, bytes};
             p.slot_dedicated[p.size] = 1;
+            p.slot_is_bytes[p.size] = is_b;
             ++p.size;
-            if (n) return p.runtime.write(buffer, data, n);
+            if (n) {
+                if (slot_dt == HE_DTYPE_F32) return p.runtime.write(buffer, data, n);
+                std::vector<uint8_t> packed;
+                host_pack_floats(data, n, slot_dt, packed);
+                return p.runtime.write_bytes(static_cast<void *>(buffer), packed.data(), packed.size());
+            }
             return HE_OK;
         }
-        p.slots[p.size] = Slot{*s, nullptr};
+        p.slots[p.size] = Slot{*s, nullptr, slot_dt, bytes};
         p.slot_dedicated[p.size] = 0;
+        p.slot_is_bytes[p.size] = slot_dt != HE_DTYPE_F32 ? 1 : 0;
+        ++p.size;
+        return HE_OK;
+    }
+
+    static int append_typed(void *ctx, const HemeSpec *s, const uint8_t *data, size_t byte_len) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!s || p.size >= p.capacity ||
+            !valid(*s, p.slots.get(), p.size, byte_len, true, p.options.storage_dtype)) {
+            return HE_INVALID;
+        }
+        if (byte_len > 0 && !data) return HE_INVALID;
+        const uint32_t slot_dt = resolve_slot_dtype(*s, p.options.storage_dtype);
+        uint64_t bytes = 0;
+        dtype_byte_size(slot_dt, s->count, bytes);
+        HE_TRY(p.runtime.activate());
+        if (!p.options.enable_buffer_pool || s->op == HE_LEAF) {
+            float *buffer = nullptr;
+            uint8_t is_b = 0;
+            HE_TRY(p.alloc_slot_storage(slot_dt, s->count, bytes, buffer, is_b));
+            p.slots[p.size] = Slot{*s, buffer, slot_dt, bytes};
+            p.slot_dedicated[p.size] = 1;
+            p.slot_is_bytes[p.size] = is_b;
+            ++p.size;
+            if (byte_len) {
+                if (slot_dt == HE_DTYPE_F32) {
+                    std::vector<float> tmp(static_cast<size_t>(s->count));
+                    std::memcpy(tmp.data(), data, byte_len);
+                    return p.runtime.write(buffer, tmp.data(), tmp.size());
+                }
+                return p.runtime.write_bytes(static_cast<void *>(buffer), data, byte_len);
+            }
+            return HE_OK;
+        }
+        p.slots[p.size] = Slot{*s, nullptr, slot_dt, bytes};
+        p.slot_dedicated[p.size] = 0;
+        p.slot_is_bytes[p.size] = slot_dt != HE_DTYPE_F32 ? 1 : 0;
         ++p.size;
         return HE_OK;
     }
@@ -293,7 +612,8 @@ class Program {
         auto &p = *static_cast<Program *>(ctx);
         if (p.pool_materialized || target >= p.size || source >= p.size || p.changes >= p.capacity ||
             p.slots[target].spec.op != HE_LEAF || p.slots[source].spec.op == HE_LEAF ||
-            p.slots[target].spec.count != p.slots[source].spec.count) return HE_INVALID;
+            p.slots[target].spec.count != p.slots[source].spec.count ||
+            p.slots[target].dtype != p.slots[source].dtype) return HE_INVALID;
         for (size_t i = 0; i < p.changes; ++i)
             if (p.updates[i].target == target || p.updates[i].source == source) return HE_INVALID;
         p.updates[p.changes++] = Update{target, source};
@@ -317,7 +637,8 @@ class Program {
 
     static int train(void *ctx, uint64_t objective, float *loss) {
         auto &p = *static_cast<Program *>(ctx);
-        if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1 || p.size != p.capacity)
+        if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1 ||
+            p.slots[objective].dtype != HE_DTYPE_F32 || p.size != p.capacity)
             return HE_INVALID;
         HE_TRY(p.runtime.activate());
         HE_TRY(p.materialize_pool(objective));
@@ -331,6 +652,7 @@ class Program {
         for (size_t i = 0; i < p.changes; ++i) {
             const auto &u = p.updates[i];
             std::swap(p.slots[u.target].data, p.slots[u.source].data);
+            std::swap(p.slot_is_bytes[u.target], p.slot_is_bytes[u.source]);
         }
         p.phase ^= 1;
         return HE_OK;
@@ -338,15 +660,22 @@ class Program {
 
     static int write(void *ctx, uint64_t i, const float *data, size_t n) {
         auto &p = *static_cast<Program *>(ctx);
-        if (i >= p.size || p.slots[i].spec.op != HE_LEAF || n != p.slots[i].spec.count) return HE_INVALID;
+        if (i >= p.size || p.slots[i].spec.op != HE_LEAF || n != p.slots[i].spec.count ||
+            !is_float_dtype(p.slots[i].dtype)) return HE_INVALID;
         HE_TRY(p.runtime.activate());
         p.lazy_count = 0;
-        return p.runtime.write(p.slots[i].data, data, n);
+        if (p.slots[i].dtype == HE_DTYPE_F32) {
+            return p.runtime.write(p.slots[i].data, data, n);
+        }
+        std::vector<uint8_t> packed;
+        host_pack_floats(data, n, p.slots[i].dtype, packed);
+        return p.runtime.write_bytes(p.slots[i].raw(), packed.data(), packed.size());
     }
 
     static int read(void *ctx, uint64_t i, float *data, size_t n) {
         auto &p = *static_cast<Program *>(ctx);
-        if (i >= p.size || n != p.slots[i].spec.count || !p.slots[i].data) return HE_INVALID;
+        if (i >= p.size || n != p.slots[i].spec.count || !p.slots[i].data ||
+            !is_float_dtype(p.slots[i].dtype)) return HE_INVALID;
         HE_TRY(p.runtime.activate());
         if (p.lazy_count > 0 && i < p.lazy_count &&
             p.runtime.slot_elided(p.lazy_count, p.phase, i)) {
@@ -354,7 +683,55 @@ class Program {
             HE_TRY(p.runtime.sync());
             p.lazy_count = 0;
         }
-        return p.runtime.read(p.slots[i].data, data, n);
+        if (p.slots[i].dtype == HE_DTYPE_F32) {
+            return p.runtime.read(p.slots[i].data, data, n);
+        }
+        std::vector<uint8_t> raw(static_cast<size_t>(p.slots[i].byte_size));
+        HE_TRY(p.runtime.read_bytes(p.slots[i].raw(), raw.data(), raw.size()));
+        host_unpack_floats(raw.data(), n, p.slots[i].dtype, data);
+        return HE_OK;
+    }
+
+    static int write_bytes(void *ctx, uint64_t i, const uint8_t *data, size_t byte_len) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (i >= p.size || p.slots[i].spec.op != HE_LEAF || byte_len != p.slots[i].byte_size ||
+            !p.slots[i].data || (byte_len > 0 && !data)) return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        p.lazy_count = 0;
+        if (p.slots[i].dtype == HE_DTYPE_F32) {
+            std::vector<float> tmp(static_cast<size_t>(p.slots[i].spec.count));
+            std::memcpy(tmp.data(), data, byte_len);
+            return p.runtime.write(p.slots[i].data, tmp.data(), tmp.size());
+        }
+        return p.runtime.write_bytes(p.slots[i].raw(), data, byte_len);
+    }
+
+    static int read_bytes(void *ctx, uint64_t i, uint8_t *data, size_t byte_len) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (i >= p.size || byte_len != p.slots[i].byte_size || !p.slots[i].data ||
+            (byte_len > 0 && !data)) return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        if (p.lazy_count > 0 && i < p.lazy_count &&
+            p.runtime.slot_elided(p.lazy_count, p.phase, i)) {
+            HE_TRY(p.runtime.execute_forward_full(p.slots.get(), p.lazy_count));
+            HE_TRY(p.runtime.sync());
+            p.lazy_count = 0;
+        }
+        if (p.slots[i].dtype == HE_DTYPE_F32) {
+            std::vector<float> tmp(static_cast<size_t>(p.slots[i].spec.count));
+            HE_TRY(p.runtime.read(p.slots[i].data, tmp.data(), tmp.size()));
+            std::memcpy(data, tmp.data(), byte_len);
+            return HE_OK;
+        }
+        return p.runtime.read_bytes(p.slots[i].raw(), data, byte_len);
+    }
+
+    static int register_custom_op(void *ctx, const char *name, HemeCustomOpFn fn,
+                                  void *user_data, uint64_t *op_id_out) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!name || !name[0] || !fn || !op_id_out) return HE_INVALID;
+        HE_TRY(p.runtime.activate());
+        return p.runtime.register_custom_op(name, fn, user_data, op_id_out);
     }
 
     static int device_count(int32_t *out) { return Runtime::device_count(out); }
@@ -369,27 +746,30 @@ class Program {
         uint64_t dedicated_bytes = 0;
         uint64_t arena_bytes = 0;
         for (size_t i = 0; i < p.size; ++i) {
-            logical_bytes += p.slots[i].spec.count * sizeof(float);
+            logical_bytes += p.slots[i].byte_size;
         }
         if (!p.options.enable_buffer_pool) {
             dedicated_bytes = logical_bytes;
             arena_bytes = 0;
         } else if (p.pool_materialized) {
             for (size_t i = 0; i < p.size; ++i) {
-                if (p.slot_dedicated[i]) {
-                    dedicated_bytes += p.slots[i].spec.count * sizeof(float);
-                }
+                if (p.slot_dedicated[i]) dedicated_bytes += p.slots[i].byte_size;
             }
-            arena_bytes = p.pool_arena_floats * sizeof(float);
-        } else {
+            arena_bytes = p.pool_arena_bytes;
+        } else if (!p.has_typed_slots()) {
             const PoolPlan plan =
                 plan_buffer_pool(p.slots.get(), p.size, p.updates.get(), p.changes);
             for (size_t i = 0; i < p.size; ++i) {
-                if (plan.dedicated[i]) {
-                    dedicated_bytes += p.slots[i].spec.count * sizeof(float);
-                }
+                if (plan.dedicated[i]) dedicated_bytes += p.slots[i].byte_size;
             }
             arena_bytes = plan.arena_floats * sizeof(float);
+        } else {
+            const BytePoolPlan plan =
+                plan_buffer_pool_bytes(p.slots.get(), p.size, p.updates.get(), p.changes);
+            for (size_t i = 0; i < p.size; ++i) {
+                if (plan.dedicated[i]) dedicated_bytes += p.slots[i].byte_size;
+            }
+            arena_bytes = plan.arena_bytes;
         }
         const uint64_t peak_bytes = dedicated_bytes + arena_bytes;
         const uint64_t saved_bytes = logical_bytes > peak_bytes ? (logical_bytes - peak_bytes) : 0;
@@ -417,10 +797,11 @@ class Program {
                 step_ns[i] = 0;
                 continue;
             }
-            const float *rhs = has_b_operand(s.op) ? p.slots[s.b].data : nullptr;
-            const float *aux = has_c_operand(s.op) ? p.slots[s.c].data : nullptr;
+            const float *lhs = has_a_operand(s) ? p.slots[s.a].data : nullptr;
+            const float *rhs = has_b_operand(s) ? p.slots[s.b].data : nullptr;
+            const float *aux = has_c_operand(s) ? p.slots[s.c].data : nullptr;
             uint64_t ns = 0;
-            HE_TRY(p.runtime.profile_step(p.slots.get(), i, s, p.slots[s.a].data, rhs, aux,
+            HE_TRY(p.runtime.profile_step(p.slots.get(), i, s, lhs, rhs, aux,
                                           p.slots[i].data, &ns));
             step_ns[i] = ns;
             sum_ns += ns;
@@ -438,7 +819,8 @@ class Program {
                             float *loss) {
         auto &p = *static_cast<Program *>(ctx);
         if (!count || !targets || !sources || !loss || objective >= p.size ||
-            p.slots[objective].spec.count != 1 || p.size != p.capacity) {
+            p.slots[objective].spec.count != 1 || p.slots[objective].dtype != HE_DTYPE_F32 ||
+            p.size != p.capacity) {
             return HE_INVALID;
         }
         std::vector<Update> sub(count);
@@ -448,7 +830,8 @@ class Program {
             const uint64_t src = sources[k];
             if (t >= p.size || src >= p.size ||
                 p.slots[t].spec.op != HE_LEAF || p.slots[src].spec.op == HE_LEAF ||
-                p.slots[t].spec.count != p.slots[src].spec.count) {
+                p.slots[t].spec.count != p.slots[src].spec.count ||
+                p.slots[t].dtype != p.slots[src].dtype) {
                 return HE_INVALID;
             }
             for (size_t prev = 0; prev < k; ++prev) {
@@ -470,6 +853,7 @@ class Program {
         p.runtime.invalidate_caches();
         for (size_t k = 0; k < count; ++k) {
             std::swap(p.slots[sub[k].target].data, p.slots[sub[k].source].data);
+            std::swap(p.slot_is_bytes[sub[k].target], p.slot_is_bytes[sub[k].source]);
         }
         p.phase ^= 1;
         return HE_OK;
@@ -479,14 +863,15 @@ class Program {
         if (!contexts || world_size == 0) return HE_INVALID;
         if (world_size == 1) return HE_OK;
         auto *p0 = static_cast<Program *>(contexts[0]);
-        if (!p0 || slot >= p0->size || !p0->slots[slot].data) return HE_INVALID;
+        if (!p0 || slot >= p0->size || !p0->slots[slot].data ||
+            p0->slots[slot].dtype != HE_DTYPE_F32) return HE_INVALID;
         const uint64_t count = p0->slots[slot].spec.count;
         std::vector<Runtime *> runtimes(world_size);
         std::vector<float *> buffers(world_size);
         for (size_t r = 0; r < world_size; ++r) {
             auto *pr = static_cast<Program *>(contexts[r]);
             if (!pr || slot >= pr->size || pr->slots[slot].spec.count != count ||
-                !pr->slots[slot].data) {
+                pr->slots[slot].dtype != HE_DTYPE_F32 || !pr->slots[slot].data) {
                 return HE_INVALID;
             }
             runtimes[r] = &pr->runtime;
@@ -496,15 +881,235 @@ class Program {
         return Runtime::allreduce_mean(runtimes.data(), buffers.data(), world_size, count);
     }
 
+    // --- ABI v4 Communicator & Collective entrypoints ---
+
+    static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
+        if (!id_out || !len_inout || *len_inout == 0) return HE_INVALID;
+        return Runtime::comm_unique_id(id_out, len_inout);
+    }
+
+    static int comm_init_rank(void *ctx, int32_t world_size, int32_t rank,
+                              const uint8_t *unique_id, size_t id_len, void **comm_out) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (world_size <= 0 || rank < 0 || rank >= world_size || !unique_id || id_len == 0 ||
+            !comm_out) {
+            return HE_INVALID;
+        }
+        HE_TRY(p.runtime.activate());
+        return p.runtime.comm_init_rank(world_size, rank, unique_id, id_len, comm_out);
+    }
+
+    static int comm_destroy(void *comm) {
+        if (!comm) return HE_OK;
+        return Runtime::comm_destroy(comm);
+    }
+
+    static int collective_allreduce(void *comm, void *const *contexts, size_t world_size,
+                                    const uint64_t *slot_ids, size_t slot_count,
+                                    uint32_t reduce_op) {
+        if (!contexts || world_size == 0 || !slot_ids || slot_count == 0 ||
+            reduce_op > HE_REDUCE_OP_MIN) return HE_INVALID;
+        if (comm != nullptr && world_size != 1) return HE_INVALID;
+        auto *p0 = static_cast<Program *>(contexts[0]);
+        if (!p0) return HE_INVALID;
+        std::vector<uint64_t> counts(slot_count);
+        std::vector<uint32_t> dtypes(slot_count);
+        for (size_t s = 0; s < slot_count; ++s) {
+            const uint64_t sid = slot_ids[s];
+            if (sid >= p0->size || !p0->slots[sid].data) return HE_INVALID;
+            counts[s] = p0->slots[sid].spec.count;
+            dtypes[s] = p0->slots[sid].dtype;
+        }
+        if (comm == nullptr && world_size == 1) return HE_OK;
+        std::vector<Runtime *> runtimes(world_size);
+        std::vector<void *> buffers(world_size * slot_count);
+        for (size_t r = 0; r < world_size; ++r) {
+            auto *pr = static_cast<Program *>(contexts[r]);
+            if (!pr) return HE_INVALID;
+            runtimes[r] = &pr->runtime;
+            pr->lazy_count = 0;
+            for (size_t s = 0; s < slot_count; ++s) {
+                const uint64_t sid = slot_ids[s];
+                if (sid >= pr->size || !pr->slots[sid].data ||
+                    pr->slots[sid].spec.count != counts[s] || pr->slots[sid].dtype != dtypes[s]) {
+                    return HE_INVALID;
+                }
+                buffers[r * slot_count + s] = pr->slots[sid].raw();
+            }
+        }
+        return Runtime::collective_allreduce(comm, runtimes.data(), buffers.data(),
+                                             counts.data(), dtypes.data(),
+                                             world_size, slot_count, reduce_op);
+    }
+
+    static int collective_broadcast(void *comm, void *const *contexts, size_t world_size,
+                                    uint64_t slot_id, int32_t root) {
+        if (!contexts || world_size == 0 || root < 0) return HE_INVALID;
+        if (comm != nullptr && world_size != 1) return HE_INVALID;
+        if (comm == nullptr && static_cast<size_t>(root) >= world_size) return HE_INVALID;
+        auto *p0 = static_cast<Program *>(contexts[0]);
+        if (!p0 || slot_id >= p0->size || !p0->slots[slot_id].data) return HE_INVALID;
+        if (comm == nullptr && world_size == 1) return HE_OK;
+        const uint64_t count = p0->slots[slot_id].spec.count;
+        const uint32_t dtype = p0->slots[slot_id].dtype;
+        std::vector<Runtime *> runtimes(world_size);
+        std::vector<void *> buffers(world_size);
+        for (size_t r = 0; r < world_size; ++r) {
+            auto *pr = static_cast<Program *>(contexts[r]);
+            if (!pr || slot_id >= pr->size || !pr->slots[slot_id].data ||
+                pr->slots[slot_id].spec.count != count || pr->slots[slot_id].dtype != dtype) {
+                return HE_INVALID;
+            }
+            runtimes[r] = &pr->runtime;
+            buffers[r] = pr->slots[slot_id].raw();
+            pr->lazy_count = 0;
+        }
+        return Runtime::collective_broadcast(comm, runtimes.data(), buffers.data(),
+                                             world_size, count, dtype, root);
+    }
+
+    static int collective_allgather(void *comm, void *const *contexts, size_t world_size,
+                                    uint64_t send_slot, uint64_t recv_slot) {
+        if (!contexts || world_size == 0) return HE_INVALID;
+        if (comm != nullptr && world_size != 1) return HE_INVALID;
+        auto *p0 = static_cast<Program *>(contexts[0]);
+        if (!p0 || send_slot >= p0->size || recv_slot >= p0->size ||
+            !p0->slots[send_slot].data || !p0->slots[recv_slot].data) return HE_INVALID;
+        const uint64_t send_count = p0->slots[send_slot].spec.count;
+        const uint64_t recv_count = p0->slots[recv_slot].spec.count;
+        const uint32_t dtype = p0->slots[send_slot].dtype;
+        if (p0->slots[recv_slot].dtype != dtype) return HE_INVALID;
+        if (comm == nullptr && recv_count != send_count * world_size) return HE_INVALID;
+        if (comm != nullptr && (recv_count == 0 || (recv_count % send_count) != 0)) return HE_INVALID;
+        std::vector<Runtime *> runtimes(world_size);
+        std::vector<void *> send_bufs(world_size);
+        std::vector<void *> recv_bufs(world_size);
+        for (size_t r = 0; r < world_size; ++r) {
+            auto *pr = static_cast<Program *>(contexts[r]);
+            if (!pr || send_slot >= pr->size || recv_slot >= pr->size ||
+                !pr->slots[send_slot].data || !pr->slots[recv_slot].data ||
+                pr->slots[send_slot].spec.count != send_count ||
+                pr->slots[recv_slot].spec.count != recv_count ||
+                pr->slots[send_slot].dtype != dtype || pr->slots[recv_slot].dtype != dtype) {
+                return HE_INVALID;
+            }
+            runtimes[r] = &pr->runtime;
+            send_bufs[r] = pr->slots[send_slot].raw();
+            recv_bufs[r] = pr->slots[recv_slot].raw();
+            pr->lazy_count = 0;
+        }
+        return Runtime::collective_allgather(comm, runtimes.data(), send_bufs.data(),
+                                             recv_bufs.data(), world_size, send_count, recv_count,
+                                             dtype);
+    }
+
+    static int collective_reduce_scatter(void *comm, void *const *contexts, size_t world_size,
+                                         uint64_t send_slot, uint64_t recv_slot,
+                                         uint32_t reduce_op) {
+        if (!contexts || world_size == 0 || reduce_op > HE_REDUCE_OP_MIN) return HE_INVALID;
+        if (comm != nullptr && world_size != 1) return HE_INVALID;
+        auto *p0 = static_cast<Program *>(contexts[0]);
+        if (!p0 || send_slot >= p0->size || recv_slot >= p0->size ||
+            !p0->slots[send_slot].data || !p0->slots[recv_slot].data) return HE_INVALID;
+        const uint64_t send_count = p0->slots[send_slot].spec.count;
+        const uint64_t recv_count = p0->slots[recv_slot].spec.count;
+        const uint32_t dtype = p0->slots[send_slot].dtype;
+        if (p0->slots[recv_slot].dtype != dtype) return HE_INVALID;
+        if (comm == nullptr && send_count != recv_count * world_size) return HE_INVALID;
+        if (comm != nullptr && (send_count == 0 || (send_count % recv_count) != 0)) return HE_INVALID;
+        std::vector<Runtime *> runtimes(world_size);
+        std::vector<void *> send_bufs(world_size);
+        std::vector<void *> recv_bufs(world_size);
+        for (size_t r = 0; r < world_size; ++r) {
+            auto *pr = static_cast<Program *>(contexts[r]);
+            if (!pr || send_slot >= pr->size || recv_slot >= pr->size ||
+                !pr->slots[send_slot].data || !pr->slots[recv_slot].data ||
+                pr->slots[send_slot].spec.count != send_count ||
+                pr->slots[recv_slot].spec.count != recv_count ||
+                pr->slots[send_slot].dtype != dtype || pr->slots[recv_slot].dtype != dtype) {
+                return HE_INVALID;
+            }
+            runtimes[r] = &pr->runtime;
+            send_bufs[r] = pr->slots[send_slot].raw();
+            recv_bufs[r] = pr->slots[recv_slot].raw();
+            pr->lazy_count = 0;
+        }
+        return Runtime::collective_reduce_scatter(comm, runtimes.data(), send_bufs.data(),
+                                                  recv_bufs.data(), world_size, send_count,
+                                                  recv_count, dtype, reduce_op);
+    }
+
+    static int collective_alltoall(void *comm, void *const *contexts, size_t world_size,
+                                   uint64_t send_slot, uint64_t recv_slot) {
+        if (!contexts || world_size == 0) return HE_INVALID;
+        if (comm != nullptr && world_size != 1) return HE_INVALID;
+        auto *p0 = static_cast<Program *>(contexts[0]);
+        if (!p0 || send_slot >= p0->size || recv_slot >= p0->size ||
+            !p0->slots[send_slot].data || !p0->slots[recv_slot].data) return HE_INVALID;
+        const uint64_t count = p0->slots[send_slot].spec.count;
+        const uint32_t dtype = p0->slots[send_slot].dtype;
+        if (p0->slots[recv_slot].spec.count != count || p0->slots[recv_slot].dtype != dtype) {
+            return HE_INVALID;
+        }
+        if (comm == nullptr && (count % world_size) != 0) return HE_INVALID;
+        std::vector<Runtime *> runtimes(world_size);
+        std::vector<void *> send_bufs(world_size);
+        std::vector<void *> recv_bufs(world_size);
+        for (size_t r = 0; r < world_size; ++r) {
+            auto *pr = static_cast<Program *>(contexts[r]);
+            if (!pr || send_slot >= pr->size || recv_slot >= pr->size ||
+                !pr->slots[send_slot].data || !pr->slots[recv_slot].data ||
+                pr->slots[send_slot].spec.count != count ||
+                pr->slots[recv_slot].spec.count != count ||
+                pr->slots[send_slot].dtype != dtype || pr->slots[recv_slot].dtype != dtype) {
+                return HE_INVALID;
+            }
+            runtimes[r] = &pr->runtime;
+            send_bufs[r] = pr->slots[send_slot].raw();
+            recv_bufs[r] = pr->slots[recv_slot].raw();
+            pr->lazy_count = 0;
+        }
+        return Runtime::collective_alltoall(comm, runtimes.data(), send_bufs.data(),
+                                            recv_bufs.data(), world_size, count, dtype);
+    }
+
+    static int collective_p2p_send(void *comm, void *ctx, uint64_t slot_id, int32_t peer_rank) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!comm || slot_id >= p.size || !p.slots[slot_id].data || peer_rank < 0) {
+            return HE_INVALID;
+        }
+        HE_TRY(p.runtime.activate());
+        return p.runtime.collective_p2p_send(comm, p.slots[slot_id].raw(),
+                                             p.slots[slot_id].spec.count, p.slots[slot_id].dtype,
+                                             peer_rank);
+    }
+
+    static int collective_p2p_recv(void *comm, void *ctx, uint64_t slot_id, int32_t peer_rank) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!comm || slot_id >= p.size || !p.slots[slot_id].data || peer_rank < 0) {
+            return HE_INVALID;
+        }
+        HE_TRY(p.runtime.activate());
+        p.lazy_count = 0;
+        return p.runtime.collective_p2p_recv(comm, p.slots[slot_id].raw(),
+                                             p.slots[slot_id].spec.count, p.slots[slot_id].dtype,
+                                             peer_rank);
+    }
+
 public:
     ~Program() {
         if (size || pool_arena) {
             runtime.activate();
             runtime.sync();
             for (size_t i = 0; i < size; ++i) {
-                if (slot_dedicated[i] && slots[i].data) runtime.release(slots[i].data);
+                if (slot_dedicated[i] && slots[i].data) {
+                    free_slot_storage(slots[i].data, slot_is_bytes[i]);
+                }
             }
-            if (pool_arena) runtime.release(pool_arena);
+            if (pool_arena) {
+                if (pool_is_bytes) runtime.release_bytes(pool_arena);
+                else runtime.release(static_cast<float *>(pool_arena));
+            }
         }
     }
 
@@ -513,7 +1118,12 @@ public:
             HEME_ABI, sizeof(HemeSpec),
             open, close, append, update, forward, train, write, read,
             set_options, device_count, device_info,
-            memory_stats, profile, train_subset, allreduce_mean
+            memory_stats, profile, train_subset, allreduce_mean,
+            append_typed, write_bytes, read_bytes, register_custom_op,
+            comm_unique_id, comm_init_rank, comm_destroy,
+            collective_allreduce, collective_broadcast, collective_allgather,
+            collective_reduce_scatter, collective_alltoall,
+            collective_p2p_send, collective_p2p_recv
         };
         return &table;
     }

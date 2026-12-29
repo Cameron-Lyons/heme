@@ -55,6 +55,7 @@ CORE_HEADERS := \
 CUDA_KERNEL_HEADERS := \
 	$(CUDA_BACKEND)/kernels.cuh \
 	$(CUDA_BACKEND)/kernels/common.cuh \
+	$(CUDA_BACKEND)/kernels/cast.cuh \
 	$(CUDA_BACKEND)/kernels/elementwise.cuh \
 	$(CUDA_BACKEND)/kernels/indexing.cuh \
 	$(CUDA_BACKEND)/kernels/reduce.cuh \
@@ -62,6 +63,8 @@ CUDA_KERNEL_HEADERS := \
 	$(CUDA_BACKEND)/kernels/layernorm.cuh \
 	$(CUDA_BACKEND)/kernels/attention.cuh \
 	$(CUDA_BACKEND)/kernels/conv.cuh \
+	$(CUDA_BACKEND)/kernels/quant.cuh \
+	$(CUDA_BACKEND)/kernels/moe.cuh \
 	$(CUDA_BACKEND)/kernels/fused.cuh \
 	$(CUDA_BACKEND)/kernels/mlp2.cuh \
 	$(CUDA_BACKEND)/kernels/optimizer.cuh
@@ -179,11 +182,15 @@ build/libheme_reference.so: $(BACKEND_TESTS)/reference.cpp $(CORE_HEADERS) | bui
 build/gemm-test: $(BACKEND_TESTS)/gemm.cpp $(CUDA_BACKEND)/gemm.hpp $(BACKEND_COMMON)/math.hpp cuda/api.h | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror $< -o $@
 
+build/abi-v4-test: $(BACKEND_TESTS)/abi_v4.cpp $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
+
 build/kernel-test: $(BACKEND_TESTS)/kernels.cpp $(CUDA_KERNEL_HEADERS) $(CORE_HEADERS) | build
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread $< -o $@
 
-test-native: build/libheme_reference.so build/gemm-test
+test-native: build/libheme_reference.so build/gemm-test build/abi-v4-test
 	./build/gemm-test
+	./build/abi-v4-test
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_reference.so
 
 test-kernels: build/kernel-test
