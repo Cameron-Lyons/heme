@@ -1,0 +1,544 @@
+/// Unit and multi-device parity tests for Megatron-style Tensor Parallelism and Sequence Parallelism:
+/// `ColumnParallelLinear`, `RowParallelLinear`, `SequenceParallelNorm`, and `TensorParallelSession`.
+namespace heme.cuda
+
+priv fn tp_test_tensor(shape: [u64], scale: f32, offset: f32) -> heme.Tensor fails { heme.Error } {
+    let n = heme.elements(shape)?
+    let vals = Vec.from_fn(n) { i =>
+        let k = (i % 13).to_f32() - 6.0
+        k * scale + offset
+    }
+    heme.Tensor.from_vec(shape, move vals)?
+}
+
+test "Tensor Parallel builders validate divisibility, shapes, and device lists" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let w_bad = tp_test_tensor([4, 6], 0.1, 0.0)?
+        let col_div = try {
+            let l = ColumnParallelLinear.open(
+                [2, 4], w_bad, .None, true, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            ColumnParallelLinear.close(move l)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert col_div
+
+        let row_div = try {
+            let l = RowParallelLinear.open(
+                [2, 6], tp_test_tensor([6, 4], 0.1, 0.0)?, .None, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            RowParallelLinear.close(move l)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert row_div
+
+        let sp_div = try {
+            let sp = SequenceParallelNorm.open(
+                2, 6, 4, .RmsNorm, 1.0e-5, heme.Tensor.ones([4])?, .None,
+                ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            SequenceParallelNorm.close(move sp)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert sp_div
+
+        let dup_dev = try {
+            let l = ColumnParallelLinear.open(
+                [2, 4], tp_test_tensor([4, 8], 0.1, 0.0)?, .None, false,
+                ref_path, [0, 0], SessionOptions {},
+            )?
+            ColumnParallelLinear.close(move l)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert dup_dev
+    }
+}
+
+test "ColumnParallelLinear forward (sharded and AllGather) and backward match CPU across 2 and 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = tp_test_tensor([2, 3, 4], 0.15, 0.05)?
+        let w = tp_test_tensor([4, 8], 0.12, -0.02)?
+        let b = tp_test_tensor([8], 0.08, 0.1)?
+        let dy = tp_test_tensor([2, 3, 8], 0.11, -0.03)?
+
+        // CPU reference forward + VJP backward.
+        let g = heme.Graph.new()
+        let gx = g.input(x.clone())
+        let gw = g.parameter(w.clone())
+        let gb = g.parameter(b.clone())
+        let gy = g.add(g.matmul(gx, gw)?, gb)?
+        let gdy = g.input(dy.clone())
+        let vjp = g.vjp(gy, gdy)?
+        let gdx = vjp.get(gx)?
+        let gdw = vjp.get(gw)?
+        let gdb = vjp.get(gb)?
+        g.forward()?
+        let exp_y = g.read(gy)?.to_owned()
+        let exp_dx = g.read(gdx)?.to_owned()
+        let exp_dw = g.read(gdw)?.to_owned()
+        let exp_db = g.read(gdb)?.to_owned()
+
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+        for devs in dev_sets {
+            let world = devs.len()
+            // 1. gather_output: true -> device-side AllGather across all ranks.
+            let col_g = ColumnParallelLinear.open(
+                [2, 3, 4], w, .Some(b.clone()), true, ref_path, devs, SessionOptions {},
+            )?
+            defer ColumnParallelLinear.close(move col_g)
+            assert col_g.world_size() == world
+            assert col_g.local_out_features() == 8 / world
+            assert col_g.gather_output()
+            cuda_assert_close(col_g.reconstruct_weight()?, w, 0.0001)
+            let .Some(rb) = col_g.reconstruct_bias()? else { assert false }
+            cuda_assert_close(rb, b, 0.0001)
+
+            let y_got = col_g.forward(x)?
+            cuda_assert_close(y_got, exp_y, 0.0001)
+            // Every device rank must hold the gathered output after device-side AllGather.
+            for r in 0..world {
+                cuda_assert_close(col_g.read_gathered_rank(r)?, exp_y, 0.0001)
+            }
+
+            let (dx, dw, db_opt) = col_g.backward_full(x, dy)?
+            cuda_assert_close(dx, exp_dx, 0.0001)
+            cuda_assert_close(dw, exp_dw, 0.0001)
+            let .Some(db) = db_opt else { assert false }
+            cuda_assert_close(db, exp_db, 0.0001)
+
+            // 2. gather_output: false -> sharded forward outputs per rank.
+            let col_s = ColumnParallelLinear.open(
+                [2, 3, 4], w, .Some(b.clone()), false, ref_path, devs, SessionOptions {},
+            )?
+            defer ColumnParallelLinear.close(move col_s)
+            assert !col_s.gather_output()
+            let shards = col_s.forward_sharded(x)?
+            assert shards.len() == world
+            let exp_shards = exp_y.chunk(2, world)?
+            for r in 0..world {
+                cuda_assert_close(shards[r], exp_shards[r], 0.0001)
+            }
+        }
+    }
+}
+
+test "RowParallelLinear forward (AllReduce Sum + single bias) and backward match CPU across 2 and 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = tp_test_tensor([2, 3, 8], 0.14, -0.04)?
+        let w = tp_test_tensor([8, 5], 0.11, 0.03)?
+        // Non-zero bias verifies bias is added ONCE after AllReduce, never W times!
+        let b = heme.Tensor.new([5], [0.5, -0.75, 1.25, -0.25, 0.9])?
+        let dy = tp_test_tensor([2, 3, 5], 0.12, 0.02)?
+
+        let g = heme.Graph.new()
+        let gx = g.input(x.clone())
+        let gw = g.parameter(w.clone())
+        let gb = g.parameter(b.clone())
+        let gy = g.add(g.matmul(gx, gw)?, gb)?
+        let gdy = g.input(dy.clone())
+        let vjp = g.vjp(gy, gdy)?
+        let gdx = vjp.get(gx)?
+        let gdw = vjp.get(gw)?
+        let gdb = vjp.get(gb)?
+        g.forward()?
+        let exp_y = g.read(gy)?.to_owned()
+        let exp_dx = g.read(gdx)?.to_owned()
+        let exp_dw = g.read(gdw)?.to_owned()
+        let exp_db = g.read(gdb)?.to_owned()
+
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+        for devs in dev_sets {
+            let row = RowParallelLinear.open(
+                [2, 3, 8], w, .Some(b.clone()), ref_path, devs, SessionOptions {},
+            )?
+            defer RowParallelLinear.close(move row)
+            assert row.local_in_features() == 8 / devs.len()
+            cuda_assert_close(row.reconstruct_weight()?, w, 0.0001)
+            let .Some(rb) = row.reconstruct_bias()? else { assert false }
+            cuda_assert_close(rb, b, 0.0001)
+
+            let y_got = row.forward(x)?
+            cuda_assert_close(y_got, exp_y, 0.0001)
+
+            let (dx, dw, db_opt) = row.backward_full(x, dy)?
+            cuda_assert_close(dx, exp_dx, 0.0001)
+            cuda_assert_close(dw, exp_dw, 0.0001)
+            let .Some(db) = db_opt else { assert false }
+            cuda_assert_close(db, exp_db, 0.0001)
+        }
+    }
+}
+
+test "SequenceParallelNorm LayerNorm and RMSNorm match CPU forward and backward across 2 and 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = tp_test_tensor([2, 8, 6], 0.18, 0.07)?
+        let dy = tp_test_tensor([2, 8, 6], 0.13, -0.05)?
+        let scale = heme.Tensor.new([6], [1.2, 0.8, 1.5, 0.9, 1.1, 0.7])?
+        let bias = heme.Tensor.new([6], [0.1, -0.2, 0.3, -0.15, 0.05, 0.25])?
+        let eps: f32 = 1.0e-5
+
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+
+        // 1. LayerNorm reference & SP parity.
+        let gln = heme.Graph.new()
+        let x_ln = gln.input(x.clone())
+        let ln = heme.LayerNorm.new(mut gln, 6, eps)?
+        gln.assign(ln.scale, scale.clone())?
+        gln.assign(ln.bias, bias.clone())?
+        let y_ln = ln.forward(mut gln, x_ln)?
+        let dy_ln = gln.input(dy.clone())
+        let vjp_ln = gln.vjp(y_ln, dy_ln)?
+        let dx_ln = vjp_ln.get(x_ln)?
+        let dsc_ln = vjp_ln.get(ln.scale)?
+        let dbi_ln = vjp_ln.get(ln.bias)?
+        gln.forward()?
+        let exp_y_ln = gln.read(y_ln)?.to_owned()
+        let exp_dx_ln = gln.read(dx_ln)?.to_owned()
+        let exp_dsc_ln = gln.read(dsc_ln)?.to_owned()
+        let exp_dbi_ln = gln.read(dbi_ln)?.to_owned()
+
+        for devs in dev_sets {
+            let sp = SequenceParallelNorm.open(
+                2, 8, 6, .LayerNorm, eps, scale, .Some(bias.clone()), ref_path, devs, SessionOptions {},
+            )?
+            defer SequenceParallelNorm.close(move sp)
+            assert sp.local_seq_len() == 8 / devs.len()
+            cuda_assert_close(sp.forward(x)?, exp_y_ln, 0.0001)
+
+            // Also verify forward_partials reduces W partial tensors via ReduceScatter(Sum).
+            let w_f = devs.len().to_f32()
+            let part_vals = Vec.from_fn(x.numel()) { i => x.data()[i] / w_f }
+            let part_t = heme.Tensor.from_vec([2, 8, 6], move part_vals)?
+            let partials: Vec<heme.Tensor> = [part_t.clone() for _ in 0..devs.len()]
+            cuda_assert_close(sp.forward_partials(partials)?, exp_y_ln, 0.0001)
+
+            let (dx, dsc, dbi_opt) = sp.backward(x, dy)?
+            cuda_assert_close(dx, exp_dx_ln, 0.0001)
+            cuda_assert_close(dsc, exp_dsc_ln, 0.0001)
+            let .Some(dbi) = dbi_opt else { assert false }
+            cuda_assert_close(dbi, exp_dbi_ln, 0.0001)
+        }
+
+        // 2. RMSNorm reference & SP parity.
+        let grn = heme.Graph.new()
+        let x_rn = grn.input(x.clone())
+        let rn = heme.RMSNorm.new(mut grn, 6, eps)?
+        grn.assign(rn.scale, scale.clone())?
+        let y_rn = rn.forward(mut grn, x_rn)?
+        let dy_rn = grn.input(dy.clone())
+        let vjp_rn = grn.vjp(y_rn, dy_rn)?
+        let dx_rn = vjp_rn.get(x_rn)?
+        let dsc_rn = vjp_rn.get(rn.scale)?
+        grn.forward()?
+        let exp_y_rn = grn.read(y_rn)?.to_owned()
+        let exp_dx_rn = grn.read(dx_rn)?.to_owned()
+        let exp_dsc_rn = grn.read(dsc_rn)?.to_owned()
+
+        for devs in dev_sets {
+            let sp = SequenceParallelNorm.open(
+                2, 8, 6, .RmsNorm, eps, scale, .None, ref_path, devs, SessionOptions {},
+            )?
+            defer SequenceParallelNorm.close(move sp)
+            cuda_assert_close(sp.forward(x)?, exp_y_rn, 0.0001)
+            let (dx, dsc, dbi_opt) = sp.backward(x, dy)?
+            assert dbi_opt.is_none()
+            cuda_assert_close(dx, exp_dx_rn, 0.0001)
+            cuda_assert_close(dsc, exp_dsc_rn, 0.0001)
+        }
+    }
+}
+
+test "TensorParallelSession MLP forward, backward, and multi-step training match CPU across 2 and 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = tp_test_tensor([4, 6], 0.16, 0.03)?
+        let target = tp_test_tensor([4, 4], 0.12, -0.05)?
+        let dy = tp_test_tensor([4, 4], 0.15, 0.02)?
+        let w1 = tp_test_tensor([6, 12], 0.09, -0.01)?
+        let b1 = tp_test_tensor([12], 0.04, 0.02)?
+        let w2 = tp_test_tensor([12, 4], 0.08, 0.01)?
+        let b2 = tp_test_tensor([4], 0.05, -0.03)?
+
+        let acts: Vec<heme.Activation> = [.Gelu, .Silu, .Relu]
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+        let opt = heme.Optimizer.Adam { lr: 0.03, weight_decay: 0.01 }
+        let tcfg = heme.TrainConfig { clip: .Norm { max_norm: 1.5 } }
+
+        for act in acts {
+            // Single-device CPU reference for forward + backward + training.
+            let g_bwd = heme.Graph.new()
+            let bx = g_bwd.input(x.clone())
+            let bw1 = g_bwd.parameter(w1.clone())
+            let bb1 = g_bwd.parameter(b1.clone())
+            let bw2 = g_bwd.parameter(w2.clone())
+            let bb2 = g_bwd.parameter(b2.clone())
+            let bz1 = g_bwd.add(g_bwd.matmul(bx, bw1)?, bb1)?
+            let bh = act.forward(mut g_bwd, bz1)?
+            let by = g_bwd.add(g_bwd.matmul(bh, bw2)?, bb2)?
+            let bdy = g_bwd.input(dy.clone())
+            let bvjp = g_bwd.vjp(by, bdy)?
+            let bdx = bvjp.get(bx)?
+            let bdw1 = bvjp.get(bw1)?
+            let bdb1 = bvjp.get(bb1)?
+            let bdw2 = bvjp.get(bw2)?
+            let bdb2 = bvjp.get(bb2)?
+            g_bwd.forward()?
+            let ref_y = g_bwd.read(by)?.to_owned()
+            let ref_dx = g_bwd.read(bdx)?.to_owned()
+            let ref_dw1 = g_bwd.read(bdw1)?.to_owned()
+            let ref_db1 = g_bwd.read(bdb1)?.to_owned()
+            let ref_dw2 = g_bwd.read(bdw2)?.to_owned()
+            let ref_db2 = g_bwd.read(bdb2)?.to_owned()
+
+            // CPU multi-step training reference.
+            let g_tr = heme.Graph.new()
+            let tx = g_tr.input(x.clone())
+            let ty = g_tr.data(target.clone())
+            let tw1 = g_tr.parameter(w1.clone())
+            let tb1 = g_tr.parameter(b1.clone())
+            let tw2 = g_tr.parameter(w2.clone())
+            let tb2 = g_tr.parameter(b2.clone())
+            let tz1 = g_tr.add(g_tr.matmul(tx, tw1)?, tb1)?
+            let th = act.forward(mut g_tr, tz1)?
+            let tpred = g_tr.add(g_tr.matmul(th, tw2)?, tb2)?
+            let tloss = g_tr.mse(tpred, ty)?
+            g_tr.minimize_with(tloss, opt, tcfg)?
+            let cpu_losses: Vec<f32> = []
+            for _ in 0..5 { cpu_losses.push(g_tr.train_step()?) }
+            let cpu_w1 = g_tr.read(tw1)?.to_owned()
+            let cpu_b1 = g_tr.read(tb1)?.to_owned()
+            let cpu_w2 = g_tr.read(tw2)?.to_owned()
+            let cpu_b2 = g_tr.read(tb2)?.to_owned()
+
+            for devs in dev_sets {
+                let tp = TensorParallelSession.open(
+                    [4, 6], w1, .Some(b1.clone()), w2, .Some(b2.clone()),
+                    TpMlpConfig { activation: act },
+                    opt, tcfg, ref_path, devs, SessionOptions {},
+                )?
+                defer TensorParallelSession.close(move tp)
+
+                // Exact forward & backward parity before training.
+                cuda_assert_close(tp.forward(x)?, ref_y, 0.0001)
+                let grads = tp.backward(x, dy)?
+                cuda_assert_close(grads.dx, ref_dx, 0.0001)
+                cuda_assert_close(grads.dw1, ref_dw1, 0.0001)
+                let .Some(gdb1) = grads.db1 else { assert false }
+                cuda_assert_close(gdb1, ref_db1, 0.0001)
+                cuda_assert_close(grads.dw2, ref_dw2, 0.0001)
+                let .Some(gdb2) = grads.db2 else { assert false }
+                cuda_assert_close(gdb2, ref_db2, 0.0001)
+
+                // Exact multi-step training loss & reconstructed weight parity.
+                for step in 0..5 {
+                    let tp_loss = tp.train_step(x, target)?
+                    assert (tp_loss - cpu_losses[step]).abs() < 0.0002
+                }
+                let ws = tp.reconstruct_weights()?
+                cuda_assert_close(ws.w1, cpu_w1, 0.0002)
+                let .Some(rb1) = ws.b1 else { assert false }
+                cuda_assert_close(rb1, cpu_b1, 0.0002)
+                cuda_assert_close(ws.w2, cpu_w2, 0.0002)
+                let .Some(rb2) = ws.b2 else { assert false }
+                cuda_assert_close(rb2, cpu_b2, 0.0002)
+            }
+        }
+    }
+}
+
+test "TensorParallelSession with SequenceParallelNorm and residual Transformer FFN matches CPU across 2 and 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = tp_test_tensor([2, 4, 6], 0.17, -0.02)?
+        let target = tp_test_tensor([2, 4, 6], 0.14, 0.04)?
+        let dy = tp_test_tensor([2, 4, 6], 0.11, -0.03)?
+        let w1 = tp_test_tensor([6, 12], 0.09, 0.01)?
+        let b1 = tp_test_tensor([12], 0.03, -0.02)?
+        let w2 = tp_test_tensor([12, 6], 0.08, -0.01)?
+        let b2 = tp_test_tensor([6], 0.04, 0.02)?
+        let nscale = heme.Tensor.new([6], [1.1, 0.9, 1.25, 0.85, 1.05, 0.95])?
+        let nbias = heme.Tensor.new([6], [0.05, -0.1, 0.08, -0.04, 0.02, -0.06])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.02, weight_decay: 0.01 }
+        let tcfg = heme.TrainConfig { clip: .Norm { max_norm: 2.0 }, accum_steps: 2 }
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+
+        // Case 1: Pre-LayerNorm + GELU + Residual FFN block.
+        let g_cpu = heme.Graph.new()
+        let cx = g_cpu.input(x.clone())
+        let cy = g_cpu.data(target.clone())
+        let cln = heme.LayerNorm.new(mut g_cpu, 6, 1.0e-5)?
+        g_cpu.assign(cln.scale, nscale.clone())?
+        g_cpu.assign(cln.bias, nbias.clone())?
+        let cw1 = g_cpu.parameter(w1.clone())
+        let cb1 = g_cpu.parameter(b1.clone())
+        let cw2 = g_cpu.parameter(w2.clone())
+        let cb2 = g_cpu.parameter(b2.clone())
+        let cn = cln.forward(mut g_cpu, cx)?
+        let ch = g_cpu.gelu(g_cpu.add(g_cpu.matmul(cn, cw1)?, cb1)?)?
+        let cout = g_cpu.add(g_cpu.add(g_cpu.matmul(ch, cw2)?, cb2)?, cx)?
+        let closs = g_cpu.mse(cout, cy)?
+        g_cpu.minimize_with(closs, opt, tcfg)?
+
+        // Reference backward check before any optimizer update.
+        let g_ref = heme.Graph.new()
+        let rx = g_ref.input(x.clone())
+        let rln = heme.LayerNorm.new(mut g_ref, 6, 1.0e-5)?
+        g_ref.assign(rln.scale, nscale.clone())?
+        g_ref.assign(rln.bias, nbias.clone())?
+        let rw1 = g_ref.parameter(w1.clone())
+        let rb1 = g_ref.parameter(b1.clone())
+        let rw2 = g_ref.parameter(w2.clone())
+        let rb2 = g_ref.parameter(b2.clone())
+        let rn_out = rln.forward(mut g_ref, rx)?
+        let rh = g_ref.gelu(g_ref.add(g_ref.matmul(rn_out, rw1)?, rb1)?)?
+        let rout = g_ref.add(g_ref.add(g_ref.matmul(rh, rw2)?, rb2)?, rx)?
+        let rdy = g_ref.input(dy.clone())
+        let rvjp = g_ref.vjp(rout, rdy)?
+        let rdx = rvjp.get(rx)?
+        let rdsc = rvjp.get(rln.scale)?
+        let rdbi = rvjp.get(rln.bias)?
+        g_ref.forward()?
+        let exp_out = g_ref.read(rout)?.to_owned()
+        let exp_dx = g_ref.read(rdx)?.to_owned()
+        let exp_dsc = g_ref.read(rdsc)?.to_owned()
+        let exp_dbi = g_ref.read(rdbi)?.to_owned()
+
+        let cpu_losses: Vec<f32> = []
+        for _ in 0..4 { cpu_losses.push(g_cpu.train_step()?) }
+        let cpu_w1 = g_cpu.read(cw1)?.to_owned()
+        let cpu_w2 = g_cpu.read(cw2)?.to_owned()
+        let cpu_sc = g_cpu.read(cln.scale)?.to_owned()
+        let cpu_bi = g_cpu.read(cln.bias)?.to_owned()
+
+        for devs in dev_sets {
+            let tp = TensorParallelSession.open_with_norm_params(
+                [2, 4, 6], w1, .Some(b1.clone()), w2, .Some(b2.clone()),
+                .Some(nscale.clone()), .Some(nbias.clone()),
+                TpMlpConfig {
+                    activation: .Gelu,
+                    norm: .Some(.LayerNorm),
+                    norm_epsilon: 1.0e-5,
+                    residual: true,
+                },
+                opt, tcfg, ref_path, devs, SessionOptions {},
+            )?
+            defer TensorParallelSession.close(move tp)
+
+            cuda_assert_close(tp.forward(x)?, exp_out, 0.0001)
+            let gr = tp.backward(x, dy)?
+            cuda_assert_close(gr.dx, exp_dx, 0.0001)
+            let .Some(gdsc) = gr.d_norm_scale else { assert false }
+            let .Some(gdbi) = gr.d_norm_bias else { assert false }
+            cuda_assert_close(gdsc, exp_dsc, 0.0001)
+            cuda_assert_close(gdbi, exp_dbi, 0.0001)
+
+            for step in 0..4 {
+                let l = tp.train_step(x, target)?
+                assert (l - cpu_losses[step]).abs() < 0.0002
+            }
+            let ws = tp.reconstruct_weights()?
+            cuda_assert_close(ws.w1, cpu_w1, 0.0002)
+            cuda_assert_close(ws.w2, cpu_w2, 0.0002)
+            let .Some(wsc) = ws.norm_scale else { assert false }
+            let .Some(wbi) = ws.norm_bias else { assert false }
+            cuda_assert_close(wsc, cpu_sc, 0.0002)
+            cuda_assert_close(wbi, cpu_bi, 0.0002)
+
+            // set_lr(0.0) freezes weights cleanly.
+            tp.set_lr(0.0)?
+            let _ = tp.train_step(x, target)?
+            let _ = tp.train_step(x, target)?
+            let ws_after = tp.reconstruct_weights()?
+            cuda_assert_close(ws_after.w1, ws.w1, 0.00001)
+        }
+
+        // Case 2: Pre-RMSNorm + SiLU + Residual FFN block on 4 devices with buffer pooling enabled.
+        let g_rms = heme.Graph.new()
+        let rx2 = g_rms.input(x.clone())
+        let ry2 = g_rms.data(target.clone())
+        let rms = heme.RMSNorm.new(mut g_rms, 6, 1.0e-5)?
+        let rw1_2 = g_rms.parameter(w1.clone())
+        let rw2_2 = g_rms.parameter(w2.clone())
+        let rn2 = rms.forward(mut g_rms, rx2)?
+        let rh2 = g_rms.silu(g_rms.matmul(rn2, rw1_2)?)?
+        let rout2 = g_rms.add(g_rms.matmul(rh2, rw2_2)?, rx2)?
+        let rloss2 = g_rms.mse(rout2, ry2)?
+        g_rms.minimize(rloss2, .Sgd { lr: 0.05 })?
+
+        let tp_rms = TensorParallelSession.open(
+            [2, 4, 6], w1, .None, w2, .None,
+            TpMlpConfig {
+                activation: .Silu,
+                norm: .Some(.RmsNorm),
+                norm_epsilon: 1.0e-5,
+                residual: true,
+            },
+            .Sgd { lr: 0.05 }, heme.TrainConfig {},
+            ref_path, [0, 1, 2, 3], SessionOptions { enable_buffer_pool: true },
+        )?
+        defer TensorParallelSession.close(move tp_rms)
+
+        for _ in 0..4 {
+            let l_cpu = g_rms.train_step()?
+            let l_tp = tp_rms.train_step(x, target)?
+            assert (l_cpu - l_tp).abs() < 0.0002
+        }
+        let ws_rms = tp_rms.reconstruct_weights()?
+        cuda_assert_close(ws_rms.w1, g_rms.read(rw1_2)?.to_owned(), 0.0002)
+        cuda_assert_close(ws_rms.w2, g_rms.read(rw2_2)?.to_owned(), 0.0002)
+        let .Some(sc_rms) = ws_rms.norm_scale else { assert false }
+        cuda_assert_close(sc_rms, g_rms.read(rms.scale)?.to_owned(), 0.0002)
+    }
+}
+
+test "Composed ColumnParallelLinear(sharded) -> activation -> RowParallelLinear matches single-device MLP" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = tp_test_tensor([3, 6], 0.15, 0.02)?
+        let w1 = tp_test_tensor([6, 16], 0.09, -0.01)?
+        let b1 = tp_test_tensor([16], 0.04, 0.01)?
+        let w2 = tp_test_tensor([16, 5], 0.08, 0.02)?
+        let b2 = heme.Tensor.new([5], [0.2, -0.4, 0.6, -0.1, 0.3])?
+
+        let g = heme.Graph.new()
+        let gx = g.input(x.clone())
+        let h = g.silu(g.add(g.matmul(gx, g.parameter(w1.clone()))?, g.parameter(b1.clone()))?)?
+        let out = g.add(g.matmul(h, g.parameter(w2.clone()))?, g.parameter(b2.clone()))?
+        g.forward()?
+        let expected = g.read(out)?.to_owned()
+
+        // Compose standalone ColumnParallelLinear(gather_output: false) -> per-shard silu -> RowParallelLinear.
+        let col = ColumnParallelLinear.open(
+            [3, 6], w1, .Some(b1), false, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer ColumnParallelLinear.close(move col)
+        let row = RowParallelLinear.open(
+            [3, 16], w2, .Some(b2), ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer RowParallelLinear.close(move row)
+
+        let h_shards = [sh.silu() for sh in col.forward_sharded(x)?]
+        let actual = row.forward_sharded(h_shards)?
+        cuda_assert_close(actual, expected, 0.0001)
+    }
+}
+

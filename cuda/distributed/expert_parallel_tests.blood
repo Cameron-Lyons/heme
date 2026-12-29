@@ -1,0 +1,252 @@
+/// Unit and multi-device parity tests for Expert Parallelism (`ExpertParallelMoeSession`)
+/// verifying exact output tensor and `aux_loss` parity against CPU `heme.MoeLayer.forward`
+/// for both `SwiGlu` and `Mlp` experts across E = 4/8, W = 2/4, and top_k = 1/2.
+namespace heme.cuda
+
+priv fn ep_test_input(shape: [u64], scale: f32, seed_off: u64) -> heme.Tensor fails { heme.Error } {
+    let n = heme.elements(shape)?
+    let vals = Vec.from_fn(n) { i =>
+        (((i * 11 + seed_off) % 23).to_f32() - 11.0) * scale
+    }
+    heme.Tensor.from_vec(shape, move vals)?
+}
+
+test "ExpertParallelMoeSession validates expert divisibility, config, and devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let rng = std.rand.seeded(42)
+        let g = heme.Graph.new()
+        let moe = heme.MoeLayer.new(
+            mut g,
+            heme.MoeConfig {
+                dim: 6,
+                hidden_dim: 8,
+                num_experts: 6,
+                top_k: 2,
+                expert_kind: .SwiGlu,
+            },
+            mut rng,
+        )?
+
+        // E = 6 is not divisible by W = 4.
+        let bad_div = try {
+            let s = ExpertParallelMoeSession.from_moe_layer(
+                moe, g, 8, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            ExpertParallelMoeSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert bad_div
+
+        let bad_max_tok = try {
+            let s = ExpertParallelMoeSession.from_moe_layer(
+                moe, g, 0, ref_path, [0, 1], SessionOptions {},
+            )?
+            ExpertParallelMoeSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert bad_max_tok
+    }
+}
+
+test "ExpertParallelMoeSession SwiGlu matches CPU MoeLayer.forward for E=4/8, W=2/4, top_k=1/2" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = ep_test_input([2, 6, 8], 0.14, 3)?
+        let expert_counts: [u64; 2] = [4, 8]
+        let top_ks: [u64; 2] = [1, 2]
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+
+        for e_count in expert_counts {
+            for tk in top_ks {
+                let rng = std.rand.seeded(100 + e_count * 10 + tk)
+                let cfg = heme.MoeConfig {
+                    dim: 8,
+                    hidden_dim: 12,
+                    num_experts: e_count,
+                    top_k: tk,
+                    expert_kind: .SwiGlu,
+                    aux_loss_weight: 0.05,
+                    norm_topk_prob: true,
+                }
+                let g = heme.Graph.new()
+                let moe = heme.MoeLayer.new(mut g, cfg, mut rng)?
+                let gx = g.input(x.clone())
+                let (gy, gaux) = moe.forward(mut g, gx)?
+                g.forward()?
+                let exp_y = g.read(gy)?.to_owned()
+                let exp_aux = g.read(gaux)?.data()[0]
+
+                for devs in dev_sets {
+                    let world = devs.len()
+                    let ep = ExpertParallelMoeSession.from_moe_layer(
+                        moe, g, 16, ref_path, devs, SessionOptions {},
+                    )?
+                    defer ExpertParallelMoeSession.close(move ep)
+                    assert ep.world_size() == world
+                    assert ep.experts_per_rank() == e_count / world
+
+                    let (got_y, got_aux, stats) = ep.forward_with_stats(x)?
+                    cuda_assert_close(got_y, exp_y, 0.0001)
+                    assert (got_aux - exp_aux).abs() < 0.0001
+                    assert stats.num_tokens == 12
+                    assert stats.total_dispatched == 12 * tk
+                    assert stats.experts_per_rank == e_count / world
+                    assert stats.active_experts > 0
+                }
+            }
+        }
+    }
+}
+
+test "ExpertParallelMoeSession Mlp with non-zero biases matches CPU MoeLayer.forward for E=4/8, W=2/4, top_k=1/2" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = ep_test_input([3, 5, 6], 0.16, 7)?
+        let expert_counts: [u64; 2] = [4, 8]
+        let top_ks: [u64; 2] = [1, 2]
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+
+        for e_count in expert_counts {
+            for tk in top_ks {
+                let rng = std.rand.seeded(300 + e_count * 10 + tk)
+                let cfg = heme.MoeConfig {
+                    dim: 6,
+                    hidden_dim: 10,
+                    num_experts: e_count,
+                    top_k: tk,
+                    expert_kind: .Mlp,
+                    aux_loss_weight: 0.02,
+                    norm_topk_prob: tk == 2,
+                }
+                let g = heme.Graph.new()
+                let moe = heme.MoeLayer.new(mut g, cfg, mut rng)?
+                // Assign distinct non-zero per-expert fc1 & fc2 biases to exercise native bias INDEX_SELECT.
+                for e in 0..e_count {
+                    if moe.experts[e] is .Mlp(mlp) {
+                        let b1_vals = Vec.from_fn(10) { j =>
+                            ((e * 3 + j).to_f32() - 5.0) * 0.04
+                        }
+                        let b2_vals = Vec.from_fn(6) { j =>
+                            ((e * 5 + j).to_f32() - 4.0) * 0.05
+                        }
+                        g.assign(mlp.fc1.bias, heme.Tensor.from_vec([10], move b1_vals)?)?
+                        g.assign(mlp.fc2.bias, heme.Tensor.from_vec([6], move b2_vals)?)?
+                    }
+                }
+                let gx = g.input(x.clone())
+                let (gy, gaux) = moe.forward(mut g, gx)?
+                g.forward()?
+                let exp_y = g.read(gy)?.to_owned()
+                let exp_aux = g.read(gaux)?.data()[0]
+
+                for devs in dev_sets {
+                    let ep = ExpertParallelMoeSession.from_moe_layer(
+                        moe, g, 16, ref_path, devs, SessionOptions {},
+                    )?
+                    defer ExpertParallelMoeSession.close(move ep)
+
+                    let (got_y, got_aux) = ep.forward(x)?
+                    cuda_assert_close(got_y, exp_y, 0.0001)
+                    assert (got_aux - exp_aux).abs() < 0.0001
+                }
+            }
+        }
+    }
+}
+
+test "ExpertParallelMoeSession handles empty expert ranks, dynamic token counts, and forward_parallel" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // Skew router heavily toward expert 0 so ranks 1..3 receive ZERO tokens!
+        let rng = std.rand.seeded(777)
+        let cfg = heme.MoeConfig {
+            dim: 4,
+            hidden_dim: 8,
+            num_experts: 8,
+            top_k: 1,
+            expert_kind: .SwiGlu,
+            aux_loss_weight: 0.1,
+            norm_topk_prob: true,
+        }
+        let g = heme.Graph.new()
+        let moe = heme.MoeLayer.new(mut g, cfg, mut rng)?
+        let rw_vals = Vec.filled(4 * 8, -2.0f32)
+        for r in 0..4 { rw_vals[r * 8 + 0] = 5.0 }
+        g.assign(moe.router.weight, heme.Tensor.from_vec([4, 8], move rw_vals)?)?
+
+        // Positive x ensures all tokens route strictly to expert 0 on rank 0.
+        let x_skew = heme.Tensor.from_vec([5, 4], Vec.from_fn(20) { i => 0.5 + (i % 5).to_f32() * 0.1 })?
+        let gx = g.input(x_skew.clone())
+        let (gy, gaux) = moe.forward(mut g, gx)?
+        g.forward()?
+        let exp_y = g.read(gy)?.to_owned()
+        let exp_aux = g.read(gaux)?.data()[0]
+
+        let ep = ExpertParallelMoeSession.from_moe_layer(
+            moe, g, 12, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer ExpertParallelMoeSession.close(move ep)
+
+        let (got_y, got_aux, stats) = ep.forward_with_stats(x_skew)?
+        assert stats.active_experts == 1
+        assert stats.num_tokens == 5
+        cuda_assert_close(got_y, exp_y, 0.0001)
+        assert (got_aux - exp_aux).abs() < 0.0001
+
+        // Also test smaller token count reuse (3 tokens <= max_tokens = 12) and forward_parallel!
+        let x_small = heme.Tensor.from_vec([3, 4], Vec.from_fn(12) { i => 0.3 + (i % 4).to_f32() * 0.15 })?
+        let g2 = heme.Graph.new()
+        let rng2 = std.rand.seeded(777)
+        let moe2 = heme.MoeLayer.new(mut g2, cfg, mut rng2)?
+        let rw_vals2 = Vec.filled(4 * 8, -2.0f32)
+        for r in 0..4 { rw_vals2[r * 8 + 0] = 5.0 }
+        g2.assign(moe2.router.weight, heme.Tensor.from_vec([4, 8], move rw_vals2)?)?
+        let gx2 = g2.input(x_small.clone())
+        let (gy2, gaux2) = moe2.forward(mut g2, gx2)?
+        g2.forward()?
+        let exp_y2 = g2.read(gy2)?.to_owned()
+        let exp_aux2 = g2.read(gaux2)?.data()[0]
+
+        provide { std.tasks.PoolTasks } {
+            let (par_y, par_aux) = ep.forward_parallel(x_small)?
+            cuda_assert_close(par_y, exp_y2, 0.0001)
+            assert (par_aux - exp_aux2).abs() < 0.0001
+        }
+
+        // Single-token input across 4 devices with buffer pooling enabled and norm_topk_prob = false.
+        let cfg_one = heme.MoeConfig {
+            dim: 6,
+            hidden_dim: 8,
+            num_experts: 8,
+            top_k: 2,
+            expert_kind: .Mlp,
+            aux_loss_weight: 0.03,
+            norm_topk_prob: false,
+        }
+        let g_one = heme.Graph.new()
+        let rng_one = std.rand.seeded(999)
+        let moe_one = heme.MoeLayer.new(mut g_one, cfg_one, mut rng_one)?
+        let x_one = ep_test_input([1, 6], 0.2, 5)?
+        let gx_one = g_one.input(x_one.clone())
+        let (gy_one, gaux_one) = moe_one.forward(mut g_one, gx_one)?
+        g_one.forward()?
+
+        let ep_one = ExpertParallelMoeSession.from_moe_layer(
+            moe_one, g_one, 4, ref_path, [0, 1, 2, 3], SessionOptions { enable_buffer_pool: true },
+        )?
+        defer ExpertParallelMoeSession.close(move ep_one)
+        let (got_one, got_aux_one) = ep_one.forward(x_one)?
+        cuda_assert_close(got_one, g_one.read(gy_one)?.to_owned(), 0.0001)
+        assert (got_aux_one - g_one.read(gaux_one)?.data()[0]).abs() < 0.0001
+    }
+}
+
