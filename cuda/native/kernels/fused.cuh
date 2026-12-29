@@ -26,11 +26,11 @@ __global__ void broadcast2d_unary_vec4_kernel(uint64_t bin_op, uint64_t un_op,
                  r += r_stride) {
                 const uint64_t idx = r * quads + q;
                 const float4 x = ldg4(&pa[idx]);
-                const float4 m = {apply_binary(bin_op, x.x, y.x), apply_binary(bin_op, x.y, y.y),
-                                  apply_binary(bin_op, x.z, y.z), apply_binary(bin_op, x.w, y.w)};
+                const float4 m = {apply_binary_basic(bin_op, x.x, y.x), apply_binary_basic(bin_op, x.y, y.y),
+                                  apply_binary_basic(bin_op, x.z, y.z), apply_binary_basic(bin_op, x.w, y.w)};
                 if (mid) mid[idx] = m;
-                dst[idx] = {apply_unary(un_op, m.x), apply_unary(un_op, m.y),
-                            apply_unary(un_op, m.z), apply_unary(un_op, m.w)};
+                dst[idx] = {apply_unary_basic(un_op, m.x), apply_unary_basic(un_op, m.y),
+                            apply_unary_basic(un_op, m.z), apply_unary_basic(un_op, m.w)};
             }
         }
         return;
@@ -42,11 +42,11 @@ __global__ void broadcast2d_unary_vec4_kernel(uint64_t bin_op, uint64_t un_op,
         for (uint64_t q = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; q < quads;
              q += uint64_t(gridDim.x) * blockDim.x) {
             const float4 x = ldg4(&pa[base + q]);
-            const float4 m = {apply_binary(bin_op, x.x, bv), apply_binary(bin_op, x.y, bv),
-                              apply_binary(bin_op, x.z, bv), apply_binary(bin_op, x.w, bv)};
+            const float4 m = {apply_binary_basic(bin_op, x.x, bv), apply_binary_basic(bin_op, x.y, bv),
+                              apply_binary_basic(bin_op, x.z, bv), apply_binary_basic(bin_op, x.w, bv)};
             if (mid) mid[base + q] = m;
-            dst[base + q] = {apply_unary(un_op, m.x), apply_unary(un_op, m.y),
-                             apply_unary(un_op, m.z), apply_unary(un_op, m.w)};
+            dst[base + q] = {apply_unary_basic(un_op, m.x), apply_unary_basic(un_op, m.y),
+                             apply_unary_basic(un_op, m.z), apply_unary_basic(un_op, m.w)};
         }
     }
 }
@@ -55,7 +55,7 @@ __global__ void broadcast2d_unary_vec4_kernel(uint64_t bin_op, uint64_t un_op,
 __global__ void scalar_op_fill_kernel(uint64_t op, uint64_t count,
                                       const float * __restrict__ a, const float * __restrict__ b,
                                       float * __restrict__ scalar_out, float * __restrict__ out) {
-    const float v = apply_binary(op, a[0], b[0]);
+    const float v = apply_binary_basic(op, a[0], b[0]);
     if (scalar_out && blockIdx.x == 0 && threadIdx.x == 0) scalar_out[0] = v;
     const uint64_t quads = count >> 2;
     if (quads > 0 && aligned16(out)) {
@@ -90,12 +90,12 @@ __global__ void flat_pair_kernel(uint8_t mode, uint64_t op1, uint64_t op2, uint6
                                  const float * __restrict__ c, float * __restrict__ out) {
     const float sc = (mode == 5) ? c[0] : 0.0f;
     auto eval = [&](float va, float vb, float vc) -> float {
-        if (mode == 0) return apply_unary(op2, apply_binary(op1, va, vb));
-        if (mode == 1) return apply_binary(op2, apply_unary(op1, va), vb);
-        if (mode == 2) return apply_binary(op2, vb, apply_unary(op1, va));
-        if (mode == 3) return apply_binary(op2, apply_binary(op1, va, vb), vc);
-        if (mode == 4) return apply_binary(op2, vc, apply_binary(op1, va, vb));
-        return apply_binary(op2, apply_binary(op1, va, vb), sc);
+        if (mode == 0) return apply_unary_basic(op2, apply_binary_basic(op1, va, vb));
+        if (mode == 1) return apply_binary_basic(op2, apply_unary_basic(op1, va), vb);
+        if (mode == 2) return apply_binary_basic(op2, vb, apply_unary_basic(op1, va));
+        if (mode == 3) return apply_binary_basic(op2, apply_binary_basic(op1, va, vb), vc);
+        if (mode == 4) return apply_binary_basic(op2, vc, apply_binary_basic(op1, va, vb));
+        return apply_binary_basic(op2, apply_binary_basic(op1, va, vb), sc);
     };
     const uint64_t quads = count >> 2;
     const bool need_c = (mode == 3 || mode == 4);

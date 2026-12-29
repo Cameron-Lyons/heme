@@ -44,6 +44,7 @@ struct ScheduleState {
 
     std::vector<uint64_t> eff_a;
     std::vector<uint64_t> eff_b;
+    std::vector<uint64_t> eff_c;
     std::vector<uint64_t> last_user;
     std::vector<uint32_t> use_count;
     std::vector<uint8_t> is_update_src;
@@ -55,9 +56,8 @@ struct ScheduleState {
     std::vector<FlashAttnMatch> flash_matches;
     std::vector<FusedTask> tasks;
 
-    static bool has_b(const HemeSpec &sp) {
-        return sp.op == HE_MATMUL || (sp.op >= HE_ADD && sp.op <= HE_DIV);
-    }
+    static bool has_b(const HemeSpec &sp) { return has_b_operand(sp.op); }
+    static bool has_c(const HemeSpec &sp) { return has_c_operand(sp.op); }
 
     ScheduleState(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                   const Update *updates, size_t changes, uint64_t objective,
@@ -68,6 +68,7 @@ struct ScheduleState {
           reduce_scratch(reduce_scratch), invalid(invalid) {
         eff_a.resize(count, 0);
         eff_b.resize(count, 0);
+        eff_c.resize(count, 0);
         elide_transpose.assign(count, 0);
         elide_op.assign(count, 0);
         elided_slots.assign(count, 0);
@@ -75,14 +76,14 @@ struct ScheduleState {
         for (uint64_t j = 0; j < count; ++j) {
             eff_a[j] = slots[j].spec.a;
             eff_b[j] = slots[j].spec.b;
+            eff_c[j] = slots[j].spec.c;
         }
-        if (!elide_dead) return;
-
         is_update_src.assign(count, 0);
         checked.assign(count, 0);
         if (training) {
             for (size_t u = 0; u < changes; ++u) is_update_src[updates[u].source] = 1;
         }
+        if (!elide_dead) return;
 
         // Initial raw use counts so forward-fast never elides a graph sink.
         std::vector<uint32_t> raw_uses(count, 0);
@@ -91,6 +92,7 @@ struct ScheduleState {
             if (sp.op == HE_LEAF) continue;
             ++raw_uses[sp.a];
             if (has_b(sp)) ++raw_uses[sp.b];
+            if (has_c(sp)) ++raw_uses[sp.c];
         }
         auto can_elide_slot = [&](uint64_t j) -> bool {
             if (training) return j != objective && !is_update_src[j];
@@ -107,6 +109,7 @@ struct ScheduleState {
             if (sp.op == HE_LEAF) continue;
             if (alias_of[eff_a[j]] < j) eff_a[j] = alias_of[eff_a[j]];
             if (has_b(sp) && alias_of[eff_b[j]] < j) eff_b[j] = alias_of[eff_b[j]];
+            if (has_c(sp) && alias_of[eff_c[j]] < j) eff_c[j] = alias_of[eff_c[j]];
             if (sp.op == HE_RELU && sp.rank == 0) {
                 relu_of[eff_a[j]] = j;
             } else if (sp.op == HE_POSITIVE && sp.rank == 0 && relu_of[eff_a[j]] < j) {
@@ -148,6 +151,11 @@ struct ScheduleState {
                     if (j > last_user[b]) last_user[b] = j;
                     ++use_count[b];
                 }
+                if (has_c(sp)) {
+                    const uint64_t c = eff_c[j];
+                    if (j > last_user[c]) last_user[c] = j;
+                    ++use_count[c];
+                }
             }
         };
         recompute_liveness();
@@ -165,7 +173,8 @@ struct ScheduleState {
                 if (sp.op == HE_LEAF || elide_op[j]) continue;
                 const bool uses_a = (eff_a[j] == t);
                 const bool uses_b = has_b(sp) && (eff_b[j] == t);
-                if (!uses_a && !uses_b) continue;
+                const bool uses_c = has_c(sp) && (eff_c[j] == t);
+                if (!uses_a && !uses_b && !uses_c) continue;
                 if (sp.op != HE_MATMUL) {
                     ok = false;
                     break;

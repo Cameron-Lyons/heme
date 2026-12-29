@@ -3,6 +3,7 @@
 
 #include "kernels/common.cuh"
 #include "kernels/elementwise.cuh"
+#include "kernels/indexing.cuh"
 #include "kernels/reduce.cuh"
 #include "kernels/softmax.cuh"
 #include "kernels/layernorm.cuh"

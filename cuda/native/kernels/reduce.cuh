@@ -348,4 +348,211 @@ __global__ void reduce_strided_fast_vec4_kernel(uint64_t cols, uint64_t quads, b
     }
 }
 
+// --- Extended reductions: NaN-propagating Max/Min, double-accumulated Prod, Argmax/Argmin ---
+
+struct OptFloat {
+    float val;
+    int valid;
+};
+
+__device__ inline OptFloat combine_minmax(OptFloat a, OptFloat b, bool is_max) {
+    if (!a.valid) return b;
+    if (!b.valid) return a;
+    if (a.val != a.val) return a;
+    if (b.val != b.val) return b;
+    return (is_max ? (a.val > b.val) : (a.val < b.val)) ? a : b;
+}
+
+__device__ inline OptFloat combine_block_minmax(OptFloat v, bool is_max, OptFloat *scratch) {
+#ifdef __CUDACC__
+    for (unsigned n = warp_size / 2; n; n >>= 1) {
+        OptFloat o{__shfl_xor_sync(0xffffffffu, v.val, n),
+                   __shfl_xor_sync(0xffffffffu, v.valid, n)};
+        v = combine_minmax(v, o, is_max);
+    }
+    if (blockDim.x == warp_size) return v;
+    const unsigned lane = threadIdx.x & (warp_size - 1);
+    const unsigned warp = threadIdx.x / warp_size;
+    const unsigned warps = blockDim.x / warp_size;
+    if (lane == 0) scratch[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        OptFloat w = lane < warps ? scratch[lane] : OptFloat{0.0f, 0};
+        for (unsigned n = warps / 2; n; n >>= 1) {
+            OptFloat o{__shfl_xor_sync(0xffffffffu, w.val, n),
+                       __shfl_xor_sync(0xffffffffu, w.valid, n)};
+            w = combine_minmax(w, o, is_max);
+        }
+        if (lane == 0) scratch[0] = w;
+    }
+    __syncthreads();
+    return scratch[0];
+#else
+    const unsigned t = threadIdx.x;
+    scratch[t] = v;
+    __syncthreads();
+    for (unsigned n = blockDim.x / 2; n; n >>= 1) {
+        if (t < n) scratch[t] = combine_minmax(scratch[t], scratch[t + n], is_max);
+        __syncthreads();
+    }
+    const OptFloat result = scratch[0];
+    __syncthreads();
+    return result;
+#endif
+}
+
+__global__ void reduce_minmax_kernel(HemeSpec spec, const float * __restrict__ x,
+                                     float * __restrict__ out) {
+    __shared__ OptFloat scratch[scratch_size];
+    const bool is_max = spec.op == HE_REDUCE_MAX;
+    const uint64_t cols = spec.cols;
+    const uint64_t inner = spec.inner;
+    for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
+        OptFloat local{0.0f, 0};
+        if (inner == 1) {
+            const float *src = x + row * cols;
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+                local = combine_minmax(local, OptFloat{src[j], 1}, is_max);
+        } else {
+            const uint64_t start = row_start(spec, row);
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+                local = combine_minmax(local, OptFloat{x[start + j * inner], 1}, is_max);
+        }
+        const OptFloat res = combine_block_minmax(local, is_max, scratch);
+        if (!threadIdx.x) out[row] = res.val;
+    }
+}
+
+__device__ inline double combine_block_prod(double v, double *scratch) {
+#ifdef __CUDACC__
+    for (unsigned n = warp_size / 2; n; n >>= 1)
+        v *= __shfl_xor_sync(0xffffffffu, v, n);
+    if (blockDim.x == warp_size) return v;
+    const unsigned lane = threadIdx.x & (warp_size - 1);
+    const unsigned warp = threadIdx.x / warp_size;
+    const unsigned warps = blockDim.x / warp_size;
+    if (lane == 0) scratch[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        double w = lane < warps ? scratch[lane] : 1.0;
+        for (unsigned n = warps / 2; n; n >>= 1)
+            w *= __shfl_xor_sync(0xffffffffu, w, n);
+        if (lane == 0) scratch[0] = w;
+    }
+    __syncthreads();
+    return scratch[0];
+#else
+    const unsigned t = threadIdx.x;
+    scratch[t] = v;
+    __syncthreads();
+    for (unsigned n = blockDim.x / 2; n; n >>= 1) {
+        if (t < n) scratch[t] *= scratch[t + n];
+        __syncthreads();
+    }
+    const double result = scratch[0];
+    __syncthreads();
+    return result;
+#endif
+}
+
+__global__ void reduce_prod_kernel(HemeSpec spec, const float * __restrict__ x,
+                                   float * __restrict__ out) {
+    __shared__ double scratch[scratch_size];
+    const uint64_t cols = spec.cols;
+    const uint64_t inner = spec.inner;
+    for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
+        double local = 1.0;
+        if (inner == 1) {
+            const float *src = x + row * cols;
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+                local *= static_cast<double>(src[j]);
+        } else {
+            const uint64_t start = row_start(spec, row);
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+                local *= static_cast<double>(x[start + j * inner]);
+        }
+        const double res = combine_block_prod(local, scratch);
+        if (!threadIdx.x) out[row] = static_cast<float>(res);
+    }
+}
+
+struct ArgPair {
+    float val;
+    uint64_t idx;
+    int valid;
+};
+
+__device__ inline ArgPair combine_arg(ArgPair a, ArgPair b, bool is_max) {
+    if (!a.valid) return b;
+    if (!b.valid) return a;
+    const bool a_better = is_max
+        ? (a.val > b.val || (!(b.val > a.val) && a.idx < b.idx))
+        : (a.val < b.val || (!(b.val < a.val) && a.idx < b.idx));
+    return a_better ? a : b;
+}
+
+__device__ inline ArgPair combine_block_arg(ArgPair v, bool is_max, ArgPair *scratch) {
+#ifdef __CUDACC__
+    for (unsigned n = warp_size / 2; n; n >>= 1) {
+        ArgPair o{__shfl_xor_sync(0xffffffffu, v.val, n),
+                  static_cast<uint64_t>(__shfl_xor_sync(0xffffffffu,
+                      static_cast<unsigned long long>(v.idx), n)),
+                  __shfl_xor_sync(0xffffffffu, v.valid, n)};
+        v = combine_arg(v, o, is_max);
+    }
+    if (blockDim.x == warp_size) return v;
+    const unsigned lane = threadIdx.x & (warp_size - 1);
+    const unsigned warp = threadIdx.x / warp_size;
+    const unsigned warps = blockDim.x / warp_size;
+    if (lane == 0) scratch[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        ArgPair w = lane < warps ? scratch[lane] : ArgPair{0.0f, 0, 0};
+        for (unsigned n = warps / 2; n; n >>= 1) {
+            ArgPair o{__shfl_xor_sync(0xffffffffu, w.val, n),
+                      static_cast<uint64_t>(__shfl_xor_sync(0xffffffffu,
+                          static_cast<unsigned long long>(w.idx), n)),
+                      __shfl_xor_sync(0xffffffffu, w.valid, n)};
+            w = combine_arg(w, o, is_max);
+        }
+        if (lane == 0) scratch[0] = w;
+    }
+    __syncthreads();
+    return scratch[0];
+#else
+    const unsigned t = threadIdx.x;
+    scratch[t] = v;
+    __syncthreads();
+    for (unsigned n = blockDim.x / 2; n; n >>= 1) {
+        if (t < n) scratch[t] = combine_arg(scratch[t], scratch[t + n], is_max);
+        __syncthreads();
+    }
+    const ArgPair result = scratch[0];
+    __syncthreads();
+    return result;
+#endif
+}
+
+__global__ void reduce_arg_kernel(HemeSpec spec, const float * __restrict__ x,
+                                  float * __restrict__ out) {
+    __shared__ ArgPair scratch[scratch_size];
+    const bool is_max = spec.op == HE_ARGMAX;
+    const uint64_t cols = spec.cols;
+    const uint64_t inner = spec.inner;
+    for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
+        ArgPair local{0.0f, 0, 0};
+        if (inner == 1) {
+            const float *src = x + row * cols;
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+                local = combine_arg(local, ArgPair{src[j], j, 1}, is_max);
+        } else {
+            const uint64_t start = row_start(spec, row);
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+                local = combine_arg(local, ArgPair{x[start + j * inner], j, 1}, is_max);
+        }
+        const ArgPair res = combine_block_arg(local, is_max, scratch);
+        if (!threadIdx.x) out[row] = static_cast<float>(res.idx);
+    }
+}
+
 } // namespace heme

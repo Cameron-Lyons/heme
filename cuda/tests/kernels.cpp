@@ -17,6 +17,12 @@ thread_local Index threadIdx{}, blockIdx{}, blockDim{1, 1, 1}, gridDim{1, 1, 1};
 thread_local std::barrier<> *barrier;
 void atomicExch(int *p, int value) { std::atomic_ref<int>(*p).exchange(value); }
 int atomicAdd(int *p, int value) { return std::atomic_ref<int>(*p).fetch_add(value); }
+float atomicAdd(float *p, float value) {
+    std::atomic_ref<float> ref(*p);
+    float old = ref.load(std::memory_order_relaxed);
+    while (!ref.compare_exchange_weak(old, old + value, std::memory_order_relaxed)) {}
+    return old;
+}
 } // namespace
 
 #define __global__
@@ -25,6 +31,7 @@ int atomicAdd(int *p, int value) { return std::atomic_ref<int>(*p).fetch_add(val
 #define __syncthreads() barrier->arrive_and_wait()
 #define CUDART_INF_F INFINITY
 #include "../native/kernels.cuh"
+#include "../native/pool.hpp"
 #undef CUDART_INF_F
 #undef __syncthreads
 #undef __shared__
@@ -783,6 +790,337 @@ void exercise_fused_optimizers() {
     }
 }
 
+void exercise_extended_elementwise_and_casts() {
+    constexpr uint64_t n = 12;
+    const float xs[n] = {-3.5f, -1.7f, -0.5f, -0.0f, 0.0f, 0.25f, 0.5f, 1.0f, 1.7f, 2.5f, 4.0f, 9.0f};
+    std::vector<float> out(n);
+
+    const uint64_t simple_ops[] = {
+        HE_ABS, HE_SIGN, HE_FLOOR, HE_CEIL, HE_ROUND, HE_SILU
+    };
+    for (uint64_t op : simple_ops) {
+        launch({1, 1, 1}, {16, 1, 1}, [&] {
+            heme::ext_unary_simple_kernel(op, n, xs, out.data());
+        });
+        for (uint64_t i = 0; i < n; ++i) close(out[i], heme::apply_unary(op, xs[i]));
+    }
+    const float pos_xs[4] = {1.0f, 4.0f, 9.0f, 16.0f};
+    std::vector<float> rsqrt_out(4);
+    launch({1, 1, 1}, {8, 1, 1}, [&] {
+        heme::ext_unary_simple_kernel(HE_RSQRT, 4, pos_xs, rsqrt_out.data());
+    });
+    for (uint64_t i = 0; i < 4; ++i) close(rsqrt_out[i], 1.0f / std::sqrt(pos_xs[i]));
+
+    std::vector<float> s_out(n), c_out(n), e_out(n), g_out(n);
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::sin_kernel(n, xs, s_out.data());
+        heme::cos_kernel(n, xs, c_out.data());
+        heme::erf_kernel(n, xs, e_out.data());
+        heme::gelu_kernel(n, xs, g_out.data());
+    });
+    for (uint64_t i = 0; i < n; ++i) {
+        close(s_out[i], std::sin(xs[i]));
+        close(c_out[i], std::cos(xs[i]));
+        close(e_out[i], std::erf(xs[i]));
+        close(g_out[i], 0.5f * xs[i] * (1.0f + std::erf(xs[i] * 0.7071067811865475f)));
+    }
+
+    // Extended binary ops with 2D broadcasting and NaN propagation.
+    const float ba[6] = {2.0f, -1.0f, NAN, 3.0f, 0.0f, 4.0f};
+    const float bb[3] = {3.0f, -1.0f, 1.0f};
+    HemeSpec bs{};
+    bs.count = 6;
+    bs.rank = 2;
+    bs.dims[0] = 2; bs.dims[1] = 3;
+    bs.left[0] = 3; bs.left[1] = 1;
+    bs.right[0] = 0; bs.right[1] = 1;
+    std::vector<float> bout(6);
+    const uint64_t bin_ops[] = {HE_MIN, HE_MAX, HE_EQ, HE_NE, HE_LT, HE_LE, HE_GT, HE_GE};
+    for (uint64_t op : bin_ops) {
+        bs.op = op;
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::ext_binary_simple_kernel(bs, ba, bb, bout.data());
+        });
+        for (uint64_t i = 0; i < 6; ++i) {
+            const float expected = heme::apply_binary(op, ba[i], bb[i % 3]);
+            if (std::isnan(expected)) assert(std::isnan(bout[i]));
+            else assert(bout[i] == expected);
+        }
+    }
+    const float pa[4] = {2.0f, 3.0f, 4.0f, 5.0f};
+    const float pb[2] = {3.0f, 0.0f};
+    HemeSpec ps{};
+    ps.op = HE_POW;
+    ps.count = 4;
+    ps.rank = 2;
+    ps.dims[0] = 2; ps.dims[1] = 2;
+    ps.left[0] = 2; ps.left[1] = 1;
+    ps.right[0] = 0; ps.right[1] = 1;
+    std::vector<float> pout(4);
+    launch({1, 1, 1}, {8, 1, 1}, [&] { heme::pow_map_kernel(ps, pa, pb, pout.data()); });
+    close(pout[0], 8.0f);
+    close(pout[1], 1.0f);
+    close(pout[2], 64.0f);
+    close(pout[3], 1.0f);
+
+    // FP16 / BF16 conversion kernels.
+    const float cast_in[8] = {0.0f, -0.0f, 1.5f, -3.25f, 1e-6f, 65504.0f, INFINITY, NAN};
+    uint16_t f16_out[8]{}, bf16_out[8]{};
+    launch({1, 1, 1}, {8, 1, 1}, [&] {
+        heme::f32_to_f16_kernel(8, cast_in, f16_out);
+        heme::f32_to_bf16_kernel(8, cast_in, bf16_out);
+    });
+    assert(heme::f16_to_f32(f16_out[2]) == 1.5f);
+    assert(heme::f16_to_f32(f16_out[3]) == -3.25f);
+    assert(std::isinf(heme::f16_to_f32(f16_out[6])));
+    assert(std::isnan(heme::f16_to_f32(f16_out[7])));
+    assert(heme::bf16_to_f32(bf16_out[2]) == 1.5f);
+    assert(heme::bf16_to_f32(bf16_out[3]) == -3.25f);
+    assert(std::isinf(heme::bf16_to_f32(bf16_out[6])));
+    assert(std::isnan(heme::bf16_to_f32(bf16_out[7])));
+}
+
+void exercise_asymmetric_dilated_windows() {
+    for (uint64_t C : {uint64_t(3), uint64_t(8)}) {
+        constexpr uint64_t B = 2, H = 6, W = 7, kh = 2, kw = 3;
+        constexpr uint64_t sh = 2, sw = 1, ph = 1, pw = 2, dh = 2, dw = 2;
+        const uint64_t eff_kh = (kh - 1) * dh + 1;
+        const uint64_t eff_kw = (kw - 1) * dw + 1;
+        const uint64_t out_r = (H + 2 * ph - eff_kh) / sh + 1;
+        const uint64_t out_c = (W + 2 * pw - eff_kw) / sw + 1;
+        std::vector<float> img(B * H * W * C);
+        std::vector<float> patches(B * out_r * out_c * kh * kw * C, -1.0f);
+        std::vector<float> folded(B * H * W * C, -1.0f);
+        for (uint64_t i = 0; i < img.size(); ++i) img[i] = float(int(i % 19) - 9) * 0.25f;
+
+        launch({1, unsigned(out_r), unsigned(B)}, {4, 4, 1}, [&] {
+            heme::unfold_general_kernel(B, H, W, C, out_r, out_c, kh, kw, sh, sw, ph, pw, dh, dw,
+                                        img.data(), patches.data());
+        });
+        HemeSpec su{};
+        su.op = HE_UNFOLD;
+        su.count = patches.size();
+        su.rank = 4;
+        su.dims[0] = B; su.dims[1] = H; su.dims[2] = W; su.dims[3] = C;
+        su.rows = out_r; su.cols = out_c;
+        su.left[0] = kh; su.left[1] = kw; su.left[2] = sh; su.left[3] = ph;
+        su.left[4] = sw; su.left[5] = pw; su.left[6] = dh; su.left[7] = dw;
+        for (uint64_t i = 0; i < patches.size(); ++i) {
+            close(patches[i], heme::window_value(su, i, img.data()));
+        }
+
+        std::vector<float> grad_p(patches.size());
+        for (uint64_t i = 0; i < grad_p.size(); ++i) grad_p[i] = float(int(i % 13) - 6) * 0.1f;
+        launch({1, unsigned(H), unsigned(B)}, {4, 4, 1}, [&] {
+            heme::fold_general_kernel(B, H, W, C, out_r, out_c, kh, kw, sh, sw, ph, pw, dh, dw,
+                                      grad_p.data(), folded.data());
+        });
+        // Adjoint dot-product check: <unfold(img), grad_p> == <img, fold(grad_p)>.
+        double lhs = 0.0, rhs = 0.0;
+        for (size_t i = 0; i < patches.size(); ++i) lhs += double(patches[i]) * grad_p[i];
+        for (size_t i = 0; i < img.size(); ++i) rhs += double(img[i]) * folded[i];
+        close(static_cast<float>(lhs), static_cast<float>(rhs), 1e-4f);
+    }
+}
+
+void exercise_extended_reductions() {
+    constexpr uint64_t outer = 2, cols = 9, inner = 3;
+    const uint64_t rows = outer * inner;
+    std::vector<float> x(rows * cols);
+    for (uint64_t i = 0; i < x.size(); ++i) x[i] = float(int((i * 7) % 11) - 5) * 0.5f;
+    // Introduce deliberate ties for argmax/argmin and a NaN in one row for min/max propagation.
+    x[0] = 2.5f;
+    x[0 + 4 * inner] = 2.5f;
+    std::vector<float> x_nan = x;
+    x_nan[1 + 3 * inner] = NAN;
+
+    std::vector<float> rmax(rows), rmin(rows), rprod(rows), ramax(rows), ramin(rows);
+    std::vector<float> rmax_nan(rows), rmin_nan(rows);
+    launch({2, 1, 1}, {32, 1, 1}, [&] {
+        HemeSpec s{};
+        s.count = rows;
+        s.cols = cols;
+        s.inner = inner;
+        s.op = HE_REDUCE_MAX; heme::reduce_minmax_kernel(s, x.data(), rmax.data());
+        s.op = HE_REDUCE_MIN; heme::reduce_minmax_kernel(s, x.data(), rmin.data());
+        s.op = HE_REDUCE_PROD; heme::reduce_prod_kernel(s, x.data(), rprod.data());
+        s.op = HE_ARGMAX; heme::reduce_arg_kernel(s, x.data(), ramax.data());
+        s.op = HE_ARGMIN; heme::reduce_arg_kernel(s, x.data(), ramin.data());
+        s.op = HE_REDUCE_MAX; heme::reduce_minmax_kernel(s, x_nan.data(), rmax_nan.data());
+        s.op = HE_REDUCE_MIN; heme::reduce_minmax_kernel(s, x_nan.data(), rmin_nan.data());
+    });
+    for (uint64_t r = 0; r < rows; ++r) {
+        const uint64_t start = (r / inner) * cols * inner + r % inner;
+        float mx = x[start], mn = x[start];
+        double prod = 1.0;
+        uint64_t amx = 0, amn = 0;
+        for (uint64_t j = 0; j < cols; ++j) {
+            const float v = x[start + j * inner];
+            prod *= v;
+            if (v > mx) { mx = v; amx = j; }
+            if (v < mn) { mn = v; amn = j; }
+        }
+        close(rmax[r], mx);
+        close(rmin[r], mn);
+        close(rprod[r], static_cast<float>(prod));
+        assert(ramax[r] == static_cast<float>(amx));
+        assert(ramin[r] == static_cast<float>(amn));
+    }
+    assert(std::isnan(rmax_nan[1]) && std::isnan(rmin_nan[1]));
+    assert(!std::isnan(rmax_nan[0]) && !std::isnan(rmin_nan[0]));
+}
+
+void exercise_indexing_and_structural() {
+    // Select
+    const float cond[6] = {1.0f, 0.0f, -2.0f, 0.0f, NAN, 1.0f};
+    const float sa[6] = {10, 20, 30, 40, 50, 60};
+    const float sb[6] = {-1, -2, -3, -4, -5, -6};
+    std::vector<float> sout(6);
+    launch({1, 1, 1}, {8, 1, 1}, [&] { heme::select_kernel(6, cond, sa, sb, sout.data()); });
+    assert(sout[0] == 10 && sout[1] == -2 && sout[2] == 30 &&
+           sout[3] == -4 && sout[4] == 50 && sout[5] == 60);
+
+    // Slice (outer=2, src_axis=5, start=1, len=2, stride=2, inner=2)
+    std::vector<float> sl_in(2 * 5 * 2), sl_out(2 * 2 * 2);
+    for (size_t i = 0; i < sl_in.size(); ++i) sl_in[i] = float(i);
+    launch({1, 1, 1}, {8, 1, 1}, [&] {
+        heme::slice_kernel(2, 5, 1, 2, 2, 2, sl_in.data(), sl_out.data());
+    });
+    assert(sl_out[0] == 2 && sl_out[1] == 3 && sl_out[2] == 6 && sl_out[3] == 7);
+    assert(sl_out[4] == 12 && sl_out[5] == 13 && sl_out[6] == 16 && sl_out[7] == 17);
+
+    // Concat (outer=2, a_axis=2, b_axis=3, inner=2)
+    std::vector<float> ca(2 * 2 * 2, 1.0f), cb(2 * 3 * 2, 2.0f), cout(2 * 5 * 2);
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::concat_kernel(2, 2, 3, 2, ca.data(), cb.data(), cout.data());
+    });
+    for (uint64_t o = 0; o < 2; ++o)
+        for (uint64_t j = 0; j < 5; ++j)
+            for (uint64_t k = 0; k < 2; ++k)
+                assert(cout[(o * 5 + j) * 2 + k] == (j < 2 ? 1.0f : 2.0f));
+
+    // Pad: Constant, Reflect, Replicate (outer=1, src_axis=3, before=2, after=1, inner=1)
+    const float pin[3] = {10.0f, 20.0f, 30.0f};
+    std::vector<float> pc(6), pref(6), prep(6);
+    const uint32_t fill_bits = heme::float_to_bits(-7.0f);
+    launch({1, 1, 1}, {8, 1, 1}, [&] {
+        heme::pad_kernel(1, 3, 2, 1, HE_PAD_CONSTANT, fill_bits, 1, pin, pc.data());
+        heme::pad_kernel(1, 3, 2, 1, HE_PAD_REFLECT, 0, 1, pin, pref.data());
+        heme::pad_kernel(1, 3, 2, 1, HE_PAD_REPLICATE, 0, 1, pin, prep.data());
+    });
+    assert(pc[0] == -7 && pc[1] == -7 && pc[2] == 10 && pc[3] == 20 && pc[4] == 30 && pc[5] == -7);
+    assert(pref[0] == 30 && pref[1] == 20 && pref[2] == 10 && pref[3] == 20 && pref[4] == 30 && pref[5] == 20);
+    assert(prep[0] == 10 && prep[1] == 10 && prep[2] == 10 && prep[3] == 20 && prep[4] == 30 && prep[5] == 30);
+
+    // RandUniform (deterministic SplitMix64)
+    const float seed = 42.0f, counter = 3.0f;
+    std::vector<float> rng_out(64);
+    launch({2, 1, 1}, {16, 1, 1}, [&] {
+        heme::rand_uniform_kernel(64, &seed, &counter, rng_out.data());
+    });
+    const uint64_t rbase = heme::rand_uniform_base(seed, counter);
+    for (uint64_t i = 0; i < 64; ++i) {
+        assert(rng_out[i] >= 0.0f && rng_out[i] < 1.0f);
+        assert(rng_out[i] == heme::rand_uniform_value(rbase, i));
+    }
+
+    // GatherAxis & ScatterAdd (with colliding indices AND out-of-bounds indices safety!)
+    const float gsrc[2 * 4 * 2] = {
+        0, 1, 2, 3, 4, 5, 6, 7,
+        10, 11, 12, 13, 14, 15, 16, 17
+    };
+    const float gidx[2 * 3 * 2] = {
+        3, 0, -1, 2, 4, 1,
+        1, 1, 2, 0, 1, NAN
+    };
+    std::vector<float> gout(2 * 3 * 2, -9.0f);
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::gather_axis_kernel(2, 4, 3, 2, gsrc, gidx, gout.data());
+    });
+    assert(gout[0] == 6 && gout[1] == 1 && gout[2] == 0 && gout[3] == 5 && gout[4] == 0 && gout[5] == 3);
+    assert(gout[6] == 12 && gout[7] == 13 && gout[8] == 14 && gout[9] == 11 && gout[10] == 12 && gout[11] == 0);
+
+    std::vector<float> sc_out(2 * 4 * 2, 1.0f);
+    const float sc_src[2 * 3 * 2] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::scatter_add_kernel(2, 4, 3, 2, gidx, sc_src, sc_out.data());
+    });
+    close(sc_out[0 * 2 + 1], 1.0f + 2.0f);
+    close(sc_out[3 * 2 + 0], 1.0f + 1.0f);
+    close(sc_out[2 * 2 + 1], 1.0f + 4.0f);
+    close(sc_out[1 * 2 + 1], 1.0f + 6.0f);
+    // Batch 1, idx 1, k=0 receives both 7 and 11 concurrently!
+    close(sc_out[(1 * 4 + 1) * 2 + 0], 1.0f + 7.0f + 11.0f);
+    close(sc_out[(1 * 4 + 1) * 2 + 1], 1.0f + 8.0f);
+
+    // IndexSelect & IndexAdd (with duplicate & OOB indices)
+    const float iidx[4] = {2.0f, 0.0f, 2.0f, -5.0f};
+    std::vector<float> isel_out(2 * 4 * 2, -1.0f);
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::index_select_kernel(2, 4, 4, 2, gsrc, iidx, isel_out.data());
+    });
+    assert(isel_out[0] == 4 && isel_out[1] == 5 && isel_out[2] == 0 && isel_out[3] == 1);
+    assert(isel_out[4] == 4 && isel_out[5] == 5 && isel_out[6] == 0 && isel_out[7] == 0);
+
+    std::vector<float> iadd_out(2 * 4 * 2, 0.0f);
+    std::vector<float> iadd_src(2 * 4 * 2, 1.5f);
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::index_add_kernel(2, 4, 4, 2, iidx, iadd_src.data(), iadd_out.data());
+    });
+    close(iadd_out[2 * 2 + 0], 3.0f);
+    close(iadd_out[0 * 2 + 0], 1.5f);
+    close(iadd_out[1 * 2 + 0], 0.0f);
+
+    // TopKIndices (largest & smallest, ties break to smaller index, NaN goes last)
+    const float tk_in[2 * 5] = {
+        3.0f, 5.0f, 5.0f, NAN, 1.0f,
+        -2.0f, 4.0f, -2.0f, 0.0f, 4.0f
+    };
+    std::vector<float> tk_hi(2 * 4), tk_lo(2 * 3);
+    launch({1, 1, 1}, {8, 1, 1}, [&] {
+        heme::topk_indices_kernel(2, 5, 4, 1, true, tk_in, tk_hi.data());
+        heme::topk_indices_kernel(2, 5, 3, 1, false, tk_in, tk_lo.data());
+    });
+    // Row 0 largest: 5(idx 1), 5(idx 2), 3(idx 0), 1(idx 4) (NaN at idx 3 comes last)
+    assert(tk_hi[0] == 1 && tk_hi[1] == 2 && tk_hi[2] == 0 && tk_hi[3] == 4);
+    // Row 1 smallest: -2(idx 0), -2(idx 2), 0(idx 3)
+    assert(tk_lo[3] == 0 && tk_lo[4] == 2 && tk_lo[5] == 3);
+}
+
+void exercise_buffer_pool() {
+    struct MockSlot { HemeSpec spec; float *data = nullptr; };
+    struct MockUpdate { uint64_t target; uint64_t source; };
+    // Build a 10-step chain: 0=leaf(w), 1=leaf(x), 2..8=chain of intermediates, 9=update_src(w_new)
+    std::vector<MockSlot> slots(10);
+    slots[0].spec.op = HE_LEAF; slots[0].spec.count = 1024;
+    slots[1].spec.op = HE_LEAF; slots[1].spec.count = 1024;
+    for (uint64_t i = 2; i < 9; ++i) {
+        slots[i].spec.op = HE_RELU;
+        slots[i].spec.a = i - 1;
+        slots[i].spec.count = 1024;
+    }
+    slots[9].spec.op = HE_SUB;
+    slots[9].spec.a = 0;
+    slots[9].spec.b = 8;
+    slots[9].spec.count = 1024;
+    MockUpdate upd{0, 9};
+
+    const heme::PoolPlan plan = heme::plan_buffer_pool(slots.data(), slots.size(), &upd, 1);
+    assert(plan.dedicated[0] == 1 && plan.dedicated[1] == 1 && plan.dedicated[9] == 1);
+    for (uint64_t i = 2; i < 9; ++i) {
+        assert(plan.dedicated[i] == 0);
+        assert(plan.offsets[i] != heme::PoolPlan::no_offset);
+        assert((plan.offsets[i] % heme::PoolPlan::align_floats) == 0);
+    }
+    // 7 intermediates of 1024 floats each (7168 logical floats) reuse into just 2*1024 = 2048 floats!
+    assert(plan.logical_floats == 7 * 1024);
+    assert(plan.arena_floats == 2 * 1024);
+    // Adjacent steps must NEVER alias the same arena slice!
+    for (uint64_t i = 3; i < 9; ++i) {
+        assert(plan.offsets[i] != plan.offsets[i - 1]);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -797,5 +1135,10 @@ int main() {
     exercise_fused_layers();
     exercise_mlp2_train();
     exercise_fused_optimizers();
+    exercise_extended_elementwise_and_casts();
+    exercise_asymmetric_dilated_windows();
+    exercise_extended_reductions();
+    exercise_indexing_and_structural();
+    exercise_buffer_pool();
     std::puts("Passed synchronized host tests of CUDA kernel bodies.");
 }

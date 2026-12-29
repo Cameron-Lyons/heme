@@ -113,5 +113,21 @@ int main() {
     check(2, 1, 1, 3, false, false, 6, 0);
     check(2, 3, 2, 1, false, false, 6, 0);
     check(1, 1, 2, 3, false, false, 6, 0);
+
+    // Mixed-precision RNE rounding checks (FP16, BF16, TF32).
+    assert(heme::f16_to_f32(heme::f32_to_f16_rne(0.0f)) == 0.0f);
+    assert(heme::f16_to_f32(heme::f32_to_f16_rne(1.5f)) == 1.5f);
+    assert(heme::f16_to_f32(heme::f32_to_f16_rne(-65504.0f)) == -65504.0f);
+    assert(heme::f32_to_f16_rne(100000.0f) == 0x7c00u);
+    assert(heme::f32_to_f16_rne(-100000.0f) == 0xfc00u);
+    assert(heme::f16_to_f32(heme::f32_to_f16_rne(5.960464477539063e-8f)) == 5.960464477539063e-8f);
+    assert(heme::bf16_to_f32(heme::f32_to_bf16_rne(1.5f)) == 1.5f);
+    assert(heme::bf16_to_f32(heme::f32_to_bf16_rne(-3.25f)) == -3.25f);
+    // Tie-to-even check for BF16: 1.0 + 2^-8 rounds to even (1.0), 1.0 + 3*2^-8 rounds to 1.0 + 2^-6.
+    assert(heme::f32_to_bf16_rne(1.0f + 1.0f / 256.0f) == 0x3f80u);
+    assert(heme::f32_to_bf16_rne(1.0f + 3.0f / 256.0f) == 0x3f82u);
+    assert(heme::f32_round_tf32(1.5f) == 1.5f);
+    assert(heme::f32_round_tf32(1.0f + 1.0f / 2048.0f) == 1.0f);
+
     std::puts("Passed host checks of cuBLAS argument layout, transpose modes, call counts and failures.");
 }

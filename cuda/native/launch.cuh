@@ -269,7 +269,11 @@ inline void launch_bias_permute_0213_vec4(cudaStream_t stream, uint64_t d0, uint
 
 inline void launch_window_op(cudaStream_t stream, const HemeSpec &s, const float *x, float *out) {
     const uint64_t B = s.dims[0], H = s.dims[1], W = s.dims[2], C = s.dims[3];
-    const uint64_t kh = s.left[0], kw = s.left[1], stride = s.left[2], pad = s.left[3];
+    const uint64_t kh = s.left[0], kw = s.left[1];
+    uint64_t stride_h = 1, pad_h = 0, stride_w = 1, pad_w = 0, dil_h = 1, dil_w = 1;
+    window_params(s, stride_h, pad_h, stride_w, pad_w, dil_h, dil_w);
+    const bool symmetric_undilated =
+        stride_w == stride_h && pad_w == pad_h && dil_h == 1 && dil_w == 1;
     const bool vec4 = (C & 3) == 0 && aligned16(x) && aligned16(out);
     const uint64_t inner = vec4 ? (C >> 2) : C;
     unsigned tx = 1;
@@ -279,10 +283,24 @@ inline void launch_window_op(cudaStream_t stream, const HemeSpec &s, const float
     const dim3 block(tx, ty);
     if (s.op == HE_UNFOLD) {
         const dim3 grid(grid_size((s.cols + ty - 1) / ty), grid_size(s.rows), grid_size(B));
-        unfold_kernel<<<grid, block, 0, stream>>>(B, H, W, C, s.rows, s.cols, kh, kw, stride, pad, x, out);
+        if (symmetric_undilated) {
+            unfold_kernel<<<grid, block, 0, stream>>>(
+                B, H, W, C, s.rows, s.cols, kh, kw, stride_h, pad_h, x, out);
+        } else {
+            unfold_general_kernel<<<grid, block, 0, stream>>>(
+                B, H, W, C, s.rows, s.cols, kh, kw,
+                stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, out);
+        }
     } else {
         const dim3 grid(grid_size((W + ty - 1) / ty), grid_size(H), grid_size(B));
-        fold_kernel<<<grid, block, 0, stream>>>(B, H, W, C, s.rows, s.cols, kh, kw, stride, pad, x, out);
+        if (symmetric_undilated) {
+            fold_kernel<<<grid, block, 0, stream>>>(
+                B, H, W, C, s.rows, s.cols, kh, kw, stride_h, pad_h, x, out);
+        } else {
+            fold_general_kernel<<<grid, block, 0, stream>>>(
+                B, H, W, C, s.rows, s.cols, kh, kw,
+                stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, out);
+        }
     }
 }
 

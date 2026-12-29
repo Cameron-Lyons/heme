@@ -1,10 +1,12 @@
-// CUDA runtime lifecycle, single-operation dispatch, schedule execution, and `heme_backend_v1` export.
+// CUDA runtime lifecycle, single-operation dispatch, schedule execution, HAL queries,
+// Tensor Core math modes, opt-in buffer pooling, and `heme_backend_v1` export.
 #include "dag.cuh"
 #include "engine.hpp"
 #include "fusion.cuh"
 #include "gemm.hpp"
 #include "gemm_lt.cuh"
 #include "graph_cache.hpp"
+#include <cstring>
 
 namespace heme {
 
@@ -19,6 +21,9 @@ struct Cuda {
     };
 
     int device = 0;
+    int cc_major = 7;
+    uint32_t math_mode = HE_MATH_PEDANTIC_F32;
+    bool pool_active = false;
     cudaStream_t stream = nullptr;
     cudaStream_t side_streams[num_streams - 1]{};
     std::vector<cudaEvent_t> event_pool;
@@ -35,9 +40,70 @@ struct Cuda {
     GraphCache graph_cache{};
     std::vector<ForwardMask> forward_masks;
 
-    // --- Device, stream and memory lifecycle ---
+    // --- HAL device discovery ---
+
+    static int device_count(int32_t *out) {
+        if (!out) return HE_INVALID;
+        int n = 0;
+        const cudaError_t err = cudaGetDeviceCount(&n);
+        if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver ||
+            err == cudaErrorSystemDriverMismatch) {
+            *out = 0;
+            return HE_OK;
+        }
+        if (err != cudaSuccess) return status(err);
+        *out = static_cast<int32_t>(n);
+        return HE_OK;
+    }
+
+    static int device_info(int32_t ordinal, HemeDeviceInfo *out) {
+        if (!out) return HE_INVALID;
+        int n = 0;
+        HE_TRY(status(cudaGetDeviceCount(&n)));
+        if (ordinal < 0 || ordinal >= n) return HE_DEVICE;
+        cudaDeviceProp prop{};
+        HE_TRY(status(cudaGetDeviceProperties(&prop, ordinal)));
+        std::memset(out, 0, sizeof(*out));
+        out->ordinal = ordinal;
+        out->kind = HE_KIND_CUDA;
+        out->memory_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+        out->compute_major = static_cast<uint32_t>(prop.major);
+        out->compute_minor = static_cast<uint32_t>(prop.minor);
+        size_t nlen = 0;
+        while (nlen + 1 < HEME_DEVICE_NAME_LEN && prop.name[nlen] != '\0') ++nlen;
+        std::memcpy(out->name, prop.name, nlen);
+        out->name[nlen] = '\0';
+        return HE_OK;
+    }
+
+    // --- Device, stream, options and memory lifecycle ---
 
     int activate() { return status(cudaSetDevice(device)); }
+
+    int apply_blas_math_mode() {
+        cublasMath_t mode = CUBLAS_PEDANTIC_MATH;
+        if (math_mode == HE_MATH_TF32) {
+            mode = cc_major >= 8 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
+        } else if (math_mode == HE_MATH_FP16 || math_mode == HE_MATH_BF16) {
+            mode = CUBLAS_DEFAULT_MATH;
+        }
+        return cublasSetMathMode(blas, mode) == CUBLAS_STATUS_SUCCESS ? HE_OK : HE_BLAS;
+    }
+
+    int set_options(const HemeSessionOptions *opt) {
+        const uint32_t next_mode = opt->math_mode;
+        if (next_mode != math_mode) {
+            HE_TRY(sync());
+            graph_cache.destroy();
+            forward_masks.clear();
+            math_mode = next_mode;
+            HE_TRY(apply_blas_math_mode());
+            lt.configure(math_mode, cc_major);
+        }
+        return HE_OK;
+    }
+
+    void set_pool_active(bool active) { pool_active = active; }
 
     int init(int32_t ordinal) {
         int devices = 0;
@@ -45,15 +111,21 @@ struct Cuda {
         if (ordinal < 0 || ordinal >= devices) return HE_DEVICE;
         device = ordinal;
         HE_TRY(activate());
+        int major = 7;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess) {
+            cc_major = major;
+        }
         HE_TRY(status(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)));
         for (unsigned s = 0; s < num_streams - 1; ++s) {
             HE_TRY(status(cudaStreamCreateWithFlags(&side_streams[s], cudaStreamNonBlocking)));
         }
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetMathMode(blas, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
+            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
             return HE_BLAS;
+        }
+        HE_TRY(apply_blas_math_mode());
         HE_TRY(lt.init());
+        lt.configure(math_mode, cc_major);
         HE_TRY(status(cudaMalloc(&invalid, sizeof(*invalid))));
         HE_TRY(status(cudaMalloc(&mlp2_done, sizeof(*mlp2_done))));
         HE_TRY(status(cudaMemset(mlp2_done, 0, sizeof(*mlp2_done))));
@@ -230,11 +302,66 @@ struct Cuda {
         return status(cudaGetLastError());
     }
 
-    int compute_on(cudaStream_t st, const HemeSpec &s, const float *a, const float *b, float *out) {
-        if (s.op == HE_MATMUL) return matmul(blas, s, a, b, out);
+    int launch_matmul(cudaStream_t st, unsigned st_idx, const HemeSpec &s,
+                      const float *a, const float *b, float *out) {
+        const uint64_t M = s.rows, N = s.cols, K = s.inner;
+        const uint64_t lhs_size = M * K;
+        const uint64_t rhs_size = K * N;
+        const uint64_t dst_size = M * N;
+        const uint64_t batches = s.count / dst_size;
+        const auto layout = batches == 1 ? BatchLayout::Paired : batch_layout(s);
+
+        if (batches == 1) {
+            const int rc = lt.run_gemm(st, st_idx, int(M), int(N), int(K), 1,
+                                       false, false, LT_EPI_NONE, a, b, nullptr, out);
+            if (rc == HE_OK) return HE_OK;
+            return st_idx == 0 ? matmul(blas, s, a, b, out) : HE_BLAS;
+        }
+        if (layout == BatchLayout::SharedRight && batches <= static_cast<uint64_t>(INT_MAX) / M) {
+            const int rc = lt.run_gemm(st, st_idx, int(batches * M), int(N), int(K), 1,
+                                       false, false, LT_EPI_NONE, a, b, nullptr, out);
+            if (rc == HE_OK) return HE_OK;
+            return st_idx == 0 ? matmul(blas, s, a, b, out) : HE_BLAS;
+        }
+        if (layout == BatchLayout::Paired && batches <= static_cast<uint64_t>(INT_MAX)) {
+            const int rc = lt.run_gemm(st, st_idx, int(M), int(N), int(K), int(batches),
+                                       false, false, LT_EPI_NONE, a, b, nullptr, out);
+            if (rc == HE_OK) return HE_OK;
+            return st_idx == 0 ? matmul(blas, s, a, b, out) : HE_BLAS;
+        }
+        // Irregular broadcasts: dispatch slice-by-slice through cuBLASLt when mixed-precision active.
+        if (lt.uses_low_precision_cast()) {
+            for (uint64_t bi = 0; bi < batches; ++bi) {
+                const float *lhs = a + offset(s, bi, s.left) * lhs_size;
+                const float *rhs = b + offset(s, bi, s.right) * rhs_size;
+                const int rc = lt.run_gemm(st, st_idx, int(M), int(N), int(K), 1,
+                                           false, false, LT_EPI_NONE,
+                                           lhs, rhs, nullptr, out + bi * dst_size);
+                if (rc != HE_OK) return st_idx == 0 ? matmul(blas, s, a, b, out) : HE_BLAS;
+            }
+            return HE_OK;
+        }
+        return matmul(blas, s, a, b, out);
+    }
+
+    int compute_on(cudaStream_t st, unsigned st_idx, const HemeSpec &s,
+                   const float *a, const float *b, const float *c, float *out) {
+        if (s.op == HE_MATMUL) return launch_matmul(st, st_idx, s, a, b, out);
         if (s.op == HE_COPY)
             return status(cudaMemcpyAsync(out, a, s.count * sizeof(float), cudaMemcpyDeviceToDevice, st));
         if (s.op == HE_SUM || s.op == HE_MEAN) return launch_reduce(st, s, a, out);
+        if (s.op == HE_REDUCE_MAX || s.op == HE_REDUCE_MIN) {
+            reduce_minmax_kernel<<<grid_size(s.count), row_threads(s.count, s.cols), 0, st>>>(s, a, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_REDUCE_PROD) {
+            reduce_prod_kernel<<<grid_size(s.count), row_threads(s.count, s.cols), 0, st>>>(s, a, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_ARGMAX || s.op == HE_ARGMIN) {
+            reduce_arg_kernel<<<grid_size(s.count), row_threads(s.count, s.cols), 0, st>>>(s, a, out);
+            return status(cudaGetLastError());
+        }
         if (s.op == HE_LOG_SOFTMAX) {
             const uint64_t rows = s.count / s.cols;
             if (s.inner == 1 && can_softmax_vec4(s.cols, a, nullptr, nullptr, nullptr, out, nullptr)) {
@@ -254,11 +381,99 @@ struct Cuda {
             launch_window_op(st, s, a, out);
             return status(cudaGetLastError());
         }
-        if (s.op >= HE_NEG && s.op <= HE_POSITIVE) {
+        if (s.op == HE_SELECT) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            select_kernel<<<blocks, block_size, 0, st>>>(s.count, a, b, c, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_SLICE) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            slice_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.left[1], s.cols, s.left[2], s.inner, a, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_CONCAT) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            concat_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.left[1], s.inner, a, b, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_PAD) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            pad_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.cols, s.left[0], s.left[1], s.left[2],
+                static_cast<uint32_t>(s.flags), s.inner, a, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_RAND_UNIFORM) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            rand_uniform_kernel<<<blocks, block_size, 0, st>>>(s.count, a, b, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_GATHER_AXIS) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            gather_axis_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner, a, b, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_SCATTER_ADD) {
+            HE_TRY(status(cudaMemcpyAsync(out, a, s.count * sizeof(float), cudaMemcpyDeviceToDevice, st)));
+            const uint64_t work = s.rows * s.cols * s.inner;
+            const unsigned blocks = grid_size((work + block_size - 1) / block_size);
+            scatter_add_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner, b, c, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_INDEX_SELECT) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            index_select_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner, a, b, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_INDEX_ADD) {
+            HE_TRY(status(cudaMemcpyAsync(out, a, s.count * sizeof(float), cudaMemcpyDeviceToDevice, st)));
+            const uint64_t work = s.rows * s.cols * s.inner;
+            const unsigned blocks = grid_size((work + block_size - 1) / block_size);
+            index_add_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner, b, c, out);
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_TOPK_INDICES) {
+            const uint64_t slices = s.rows * s.inner;
+            const unsigned blocks = grid_size((slices + block_size - 1) / block_size);
+            topk_indices_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.cols, s.left[0], s.inner, s.flags != 0, a, out);
+            return status(cudaGetLastError());
+        }
+        if (is_basic_unary_op(s.op)) {
             launch_flat(st, s.op, s.count, FLAT_UNARY, a, nullptr, out);
             return status(cudaGetLastError());
         }
-        if (s.op >= HE_ADD && s.op <= HE_DIV) {
+        if (is_ext_unary_op(s.op)) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            if (s.op == HE_SIN) {
+                sin_kernel<<<blocks, block_size, 0, st>>>(s.count, a, out);
+            } else if (s.op == HE_COS) {
+                cos_kernel<<<blocks, block_size, 0, st>>>(s.count, a, out);
+            } else if (s.op == HE_ERF) {
+                erf_kernel<<<blocks, block_size, 0, st>>>(s.count, a, out);
+            } else if (s.op == HE_GELU) {
+                gelu_kernel<<<blocks, block_size, 0, st>>>(s.count, a, out);
+            } else {
+                ext_unary_simple_kernel<<<blocks, block_size, 0, st>>>(s.op, s.count, a, out);
+            }
+            return status(cudaGetLastError());
+        }
+        if (is_ext_binary_op(s.op)) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            if (s.op == HE_POW) {
+                pow_map_kernel<<<blocks, block_size, 0, st>>>(s, a, b, out);
+            } else {
+                ext_binary_simple_kernel<<<blocks, block_size, 0, st>>>(s, a, b, out);
+            }
+            return status(cudaGetLastError());
+        }
+        if (is_basic_binary_op(s.op)) {
             if (s.rank == 0) {
                 launch_flat(st, s.op, s.count, FLAT_BINARY, a, b, out);
                 return status(cudaGetLastError());
@@ -323,14 +538,39 @@ struct Cuda {
         return false;
     }
 
+    int ensure_cast_scratch_for(const Slot *slots, uint64_t count) {
+        if (!lt.uses_low_precision_cast()) return HE_OK;
+        size_t max_a = 0, max_b = 0;
+        for (uint64_t j = 0; j < count; ++j) {
+            const auto &s = slots[j].spec;
+            if (s.op != HE_MATMUL) continue;
+            const uint64_t dst_size = s.rows * s.cols;
+            const uint64_t batches = s.count / dst_size;
+            const size_t a_need = static_cast<size_t>(batches * s.rows * s.inner);
+            const size_t b_need = static_cast<size_t>(batches * s.inner * s.cols);
+            const size_t peak = a_need > b_need ? a_need : b_need;
+            if (peak > max_a) max_a = peak;
+            if (peak > max_b) max_b = peak;
+        }
+        return lt.preallocate_cast_scratch(stream, max_a, max_b);
+    }
+
     int execute_schedule(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                          const Update *updates, size_t changes, uint64_t objective,
                          uint8_t fwd_phase) {
-        ScheduleState state(slots, count, training, elide_dead, updates, changes, objective,
+        HE_TRY(ensure_cast_scratch_for(slots, count));
+
+        // When buffer pooling is active, arena slots reuse physical memory across steps.
+        // Disable cross-op elision/fusion and multi-stream overlap to guarantee zero WAR hazards
+        // while retaining single-op cuBLASLt/Tensor-Core kernels and CUDA Graph capture.
+        const bool allow_fusion = !pool_active;
+        const bool eff_elide = allow_fusion && elide_dead;
+
+        ScheduleState state(slots, count, training, eff_elide, updates, changes, objective,
                             blas, &lt, reduce_scratch, invalid);
 
-        // Whole-graph fused 2-layer ReLU MLP + MSE + Adam/AdamW fast path (1 or 2 launches total!).
-        if (training) {
+        // Whole-graph fused 2-layer ReLU MLP + MSE + Adam/AdamW fast path (PedanticF32, unpooled).
+        if (training && allow_fusion && math_mode == HE_MATH_PEDANTIC_F32) {
             Mlp2TrainParams mp{};
             if (try_match_mlp2_train(state, changes, mp)) {
                 const uint64_t row_smem = uint64_t(mp.In + 1) + (mp.Hid + 1) + (mp.Out + 1);
@@ -344,7 +584,6 @@ struct Cuda {
                         uint32_t max_chunk = static_cast<uint32_t>((mlp2_smem_floats - w2_smem) / row_smem);
                         if (max_chunk > 32) max_chunk = 32;
                         if (max_chunk == 0) max_chunk = 1;
-                        // Target up to 48 blocks (1 full wave on L4/T4/A100!) with chunk >= 2.
                         uint32_t chunk = (mp.B + max_mlp2_parts - 1) / max_mlp2_parts;
                         if (chunk < 2) chunk = 2;
                         if (chunk > max_chunk) chunk = max_chunk;
@@ -370,8 +609,8 @@ struct Cuda {
                                                   cudaMemcpyDeviceToHost, stream));
                 }
             }
-            HE_TRY(begin_validation());
         }
+        if (training) HE_TRY(begin_validation());
 
         uint64_t i = 0;
         while (i < count) {
@@ -380,7 +619,7 @@ struct Cuda {
                 ++i;
                 continue;
             }
-            if (try_fuse_next(state, i)) continue;
+            if (allow_fusion && try_fuse_next(state, i)) continue;
 
             FusedTask task;
             const uint64_t a_slot = state.eff_a[i];
@@ -388,20 +627,24 @@ struct Cuda {
             const bool has_rhs = ScheduleState::has_b(s);
             const uint64_t b_slot = has_rhs ? state.eff_b[i] : 0;
             if (has_rhs) state.add_read(task, b_slot);
+            const bool has_aux = ScheduleState::has_c(s);
+            const uint64_t c_slot = has_aux ? state.eff_c[i] : 0;
+            if (has_aux) state.add_read(task, c_slot);
             task.writes.push_back(i);
-            task.stream0_only = (s.op == HE_MATMUL) || uses_reduce_scratch(s);
+            task.stream0_only = pool_active || (s.op == HE_MATMUL) || uses_reduce_scratch(s);
             const HemeSpec spec_copy = s;
             const float *pa = slots[a_slot].data;
             const float *pb = has_rhs ? slots[b_slot].data : nullptr;
+            const float *pc = has_aux ? slots[c_slot].data : nullptr;
             float *out = slots[i].data;
-            task.run = [this, spec_copy, pa, pb, out](cudaStream_t st, unsigned) {
-                return compute_on(st, spec_copy, pa, pb, out);
+            task.run = [this, spec_copy, pa, pb, pc, out](cudaStream_t st, unsigned st_idx) {
+                return compute_on(st, st_idx, spec_copy, pa, pb, pc, out);
             };
             state.emit(std::move(task));
             ++i;
         }
 
-        if (!training && elide_dead) record_forward_mask(count, fwd_phase, state.elided_slots);
+        if (!training && eff_elide) record_forward_mask(count, fwd_phase, state.elided_slots);
 
         if (training) {
             for (size_t u = 0; u < changes; ++u) {
@@ -409,6 +652,7 @@ struct Cuda {
                 if (!state.checked[src]) {
                     FusedTask task;
                     state.add_read(task, src);
+                    task.stream0_only = pool_active;
                     const float *pdata = slots[src].data;
                     const uint64_t n = slots[src].spec.count;
                     task.run = [this, pdata, n](cudaStream_t st, unsigned) {

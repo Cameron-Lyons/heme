@@ -20,11 +20,13 @@ NATIVE := cuda/native
 CORE_HEADERS := \
 	$(NATIVE)/api.h \
 	$(NATIVE)/engine.hpp \
-	$(NATIVE)/math.hpp
+	$(NATIVE)/math.hpp \
+	$(NATIVE)/pool.hpp
 KERNEL_HEADERS := \
 	$(NATIVE)/kernels.cuh \
 	$(NATIVE)/kernels/common.cuh \
 	$(NATIVE)/kernels/elementwise.cuh \
+	$(NATIVE)/kernels/indexing.cuh \
 	$(NATIVE)/kernels/reduce.cuh \
 	$(NATIVE)/kernels/softmax.cuh \
 	$(NATIVE)/kernels/layernorm.cuh \

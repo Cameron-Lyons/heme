@@ -1,0 +1,321 @@
+/// Multi-device data-parallel training with host-coordinated tree AllReduce synchronization.
+namespace heme.cuda
+
+/// Manages `N` independent device replicas executing the same graph across distinct device
+/// ordinals, synchronizing parameters and optimizer state via host-coordinated tree AllReduce.
+pub linear struct DistributedSession {
+    priv handles: Vec<u64>
+    priv devices: Vec<i32>
+    priv plan: Plan
+    priv loss: Option<heme.Node>
+    priv state_nodes: Vec<heme.Node>
+    priv lr_nodes: Vec<heme.Node>
+    priv mode_node: Option<heme.Node>
+    priv options: SessionOptions
+    priv ready: Vec<u64>
+}
+
+priv fn validate_devices(devices: [i32]) fails { heme.Error } {
+    if devices.is_empty() { fail .InvalidHyperparameter }
+    for i in 0..devices.len() {
+        for j in i + 1..devices.len() {
+            if devices[i] == devices[j] { fail .InvalidHyperparameter }
+        }
+    }
+}
+
+priv fn close_handles(handles: [u64]) needs { Native } {
+    for h in handles { Native.close(h) }
+}
+
+// Host-coordinated binary tree AllReduce (mean) across `N` replica buffers accumulated in `f64`.
+// Reduces pairs at stride 1, 2, 4, ... into rank 0, divides by `N`, and returns the mean vector.
+priv fn allreduce_tree_mean(replicas: [Vec<f32>]) -> Vec<f32> fails { heme.Error } {
+    let n = replicas.len()
+    if n == 0 { fail .InvalidHyperparameter }
+    let elems = replicas[0].len()
+    for r in 1..n {
+        if replicas[r].len() != elems { fail .IncompatibleShapes }
+    }
+    let work: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for r in 0..n {
+        let row: Vec<f64> = Vec.with_capacity(elems)
+        for v in replicas[r] { row.push(v.to_f64()) }
+        work.push(move row)
+    }
+    let stride: u64 = 1
+    while stride < n {
+        let rank: u64 = 0
+        while rank + stride < n {
+            for k in 0..elems {
+                work[rank][k] += work[rank + stride][k]
+            }
+            rank += stride * 2
+        }
+        stride *= 2
+    }
+    let inv = 1.0 / n.to_f64()
+    let mean: Vec<f32> = Vec.with_capacity(elems)
+    for k in 0..elems {
+        mean.push((work[0][k] * inv).to_f32())
+    }
+    mean
+}
+
+/// Opens `devices.len()` replicated sessions across distinct device ordinals.
+/// If any device fails to open or configure, all previously opened replicas are closed cleanly.
+pub fn DistributedSession.open(
+    g: heme.Graph,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    let plan = build_plan(g)?
+    let handles: Vec<u64> = Vec.with_capacity(devices.len())
+    errdefer close_handles(handles)
+    for ordinal in devices {
+        let h = open_native(path, ordinal, plan.count)?
+        handles.push(h)
+        apply_options(h, options)?
+        configure(h, g, plan)?
+    }
+    let loss = (try g.objective()).ok()
+    let state_nodes = g.state_nodes()
+    let lr_nodes = g.lr_nodes().to_vec()
+    let mode_node = g.mode_node()
+    let ready = Vec.filled(devices.len(), 0u64)
+    DistributedSession {
+        handles,
+        devices: devices.to_vec(),
+        plan,
+        loss,
+        state_nodes,
+        lr_nodes,
+        mode_node,
+        options,
+        ready,
+    }
+}
+
+pub fn DistributedSession.close(move s: DistributedSession) needs { Native } {
+    let DistributedSession { handles, .. } = s
+    close_handles(handles)
+}
+
+pub fn DistributedSession.world_size(s: DistributedSession) -> u64 { s.handles.len() }
+
+pub fn DistributedSession.devices(s: DistributedSession) -> [i32] from { s } {
+    s.devices.view_of()
+}
+
+pub fn DistributedSession.options(s: DistributedSession) -> SessionOptions { s.options }
+
+priv fn dist_lookup(
+    s: DistributedSession,
+    node: heme.Node,
+) -> view Binding from { s } fails { heme.Error } {
+    let i = node.index()
+    if i >= s.plan.nodes.len() || s.plan.nodes[i].node != node { fail .ForeignNode }
+    s.plan.nodes[i]
+}
+
+priv fn clear_ready(mut s: DistributedSession) {
+    for i in 0..s.ready.len() { s.ready[i] = 0 }
+}
+
+/// Uploads distinct per-device data shards to an input/data/parameter leaf on every replica.
+pub fn DistributedSession.assign_shards(
+    mut s: DistributedSession,
+    node: heme.Node,
+    shards: [heme.Tensor],
+) needs { Native } fails { Error, heme.Error } {
+    if shards.len() != s.handles.len() { fail heme.Error.IncompatibleShapes }
+    let step = dist_lookup(s, node)?
+    if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) {
+        fail heme.Error.ReadOnly
+    }
+    for shard in shards {
+        if !shard.shape().eq(step.shape) { fail heme.Error.IncompatibleShapes }
+    }
+    let target_slot = step.slot
+    clear_ready(mut s)
+    for r in 0..s.handles.len() {
+        check_status(Native.write(s.handles[r], target_slot, shards[r].data()))?
+    }
+}
+
+/// Uploads distinct per-device integer index shards to an index leaf on every replica.
+pub fn DistributedSession.assign_index_shards(
+    mut s: DistributedSession,
+    node: heme.Node,
+    shards: [heme.IndexTensor],
+) needs { Native } fails { Error, heme.Error } {
+    if shards.len() != s.handles.len() { fail heme.Error.IncompatibleShapes }
+    let converted: Vec<heme.Tensor> = Vec.with_capacity(shards.len())
+    for shard in shards { converted.push(shard.to_tensor()?) }
+    s.assign_shards(node, converted)?
+}
+
+/// Broadcasts the same tensor value to an input/data/parameter leaf across all replicas.
+pub fn DistributedSession.assign_all(
+    mut s: DistributedSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let step = dist_lookup(s, node)?
+    if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) {
+        fail heme.Error.ReadOnly
+    }
+    if !value.shape().eq(step.shape) { fail heme.Error.IncompatibleShapes }
+    let target_slot = step.slot
+    clear_ready(mut s)
+    for h in s.handles {
+        check_status(Native.write(h, target_slot, value.data()))?
+    }
+}
+
+/// Runs forward evaluation up to `output` on every replica and collects each shard's result.
+pub fn DistributedSession.forward_shards(
+    mut s: DistributedSession,
+    output: heme.Node,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    let step = dist_lookup(s, output)?
+    let prefix = step.prefix
+    let out_slot = step.slot
+    let shape = step.shape.clone()
+    let n = heme.elements(shape)?
+    let results: Vec<heme.Tensor> = Vec.with_capacity(s.handles.len())
+    for r in 0..s.handles.len() {
+        s.ready[r] = 0
+        check_status(Native.forward(s.handles[r], prefix))?
+        s.ready[r] = output.index() + 1
+        let values = Vec.filled(n, 0.0f32)
+        check_status(Native.read(s.handles[r], out_slot, mut values.view_of_mut()))?
+        results.push(heme.Tensor.from_vec(shape, move values)?)
+    }
+    results
+}
+
+/// Executes one local training step on every replica, averages parameters and optimizer state
+/// via host-coordinated tree AllReduce, broadcasts the synchronized state back to every device,
+/// and returns the mean pre-update scalar loss across all replicas.
+pub fn DistributedSession.train_step(
+    mut s: DistributedSession,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let .Some(objective) = s.loss else { fail heme.Error.NoOptimizer }
+    let obj_slot = slot(s.plan, objective)
+    let world = s.handles.len()
+    clear_ready(mut s)
+
+    let loss_sum: f64 = 0.0
+    for r in 0..world {
+        let local_loss: f32 = 0.0
+        check_status(Native.train(s.handles[r], obj_slot, mut local_loss))?
+        loss_sum += local_loss.to_f64()
+    }
+
+    if world > 1 {
+        for node in s.state_nodes {
+            let step = dist_lookup(s, node)?
+            let n = heme.elements(step.shape)?
+            let target_slot = step.slot
+            let buffers: Vec<Vec<f32>> = Vec.with_capacity(world)
+            for r in 0..world {
+                let buf = Vec.filled(n, 0.0f32)
+                check_status(Native.read(s.handles[r], target_slot, mut buf.view_of_mut()))?
+                buffers.push(move buf)
+            }
+            let synced = allreduce_tree_mean(buffers)?
+            for r in 0..world {
+                check_status(Native.write(s.handles[r], target_slot, synced))?
+            }
+        }
+    }
+
+    (loss_sum / world.to_f64()).to_f32()
+}
+
+pub fn DistributedSession.set_lr(
+    mut s: DistributedSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_lr(lr)?
+    if s.lr_nodes.is_empty() { fail heme.Error.NoOptimizer }
+    let scalar: [f32; 1] = [lr]
+    for h in s.handles {
+        for node in s.lr_nodes {
+            check_status(Native.write(h, slot(s.plan, node), scalar))?
+        }
+    }
+    clear_ready(mut s)
+}
+
+pub fn DistributedSession.set_group_lr(
+    mut s: DistributedSession,
+    group: u64,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_lr(lr)?
+    if group >= s.lr_nodes.len() { fail heme.Error.OutOfBounds { axis: 0, index: group } }
+    let scalar: [f32; 1] = [lr]
+    let target_slot = slot(s.plan, s.lr_nodes[group])
+    for h in s.handles {
+        check_status(Native.write(h, target_slot, scalar))?
+    }
+    clear_ready(mut s)
+}
+
+pub fn DistributedSession.train(mut s: DistributedSession) needs { Native } fails { Error } {
+    if s.mode_node is .Some(node) {
+        let scalar: [f32; 1] = [1.0]
+        let target_slot = slot(s.plan, node)
+        for h in s.handles { check_status(Native.write(h, target_slot, scalar))? }
+        clear_ready(mut s)
+    }
+}
+
+pub fn DistributedSession.eval(mut s: DistributedSession) needs { Native } fails { Error } {
+    if s.mode_node is .Some(node) {
+        let scalar: [f32; 1] = [0.0]
+        let target_slot = slot(s.plan, node)
+        for h in s.handles { check_status(Native.write(h, target_slot, scalar))? }
+        clear_ready(mut s)
+    }
+}
+
+pub fn DistributedSession.set_math_mode(
+    mut s: DistributedSession,
+    mode: MathMode,
+) needs { Native } fails { Error } {
+    let next = SessionOptions {
+        math_mode: mode,
+        enable_buffer_pool: s.options.enable_buffer_pool,
+    }
+    for h in s.handles { apply_options(h, next)? }
+    s.options = next
+    clear_ready(mut s)
+}
+
+pub fn DistributedSession.read_replica(
+    s: DistributedSession,
+    replica: u64,
+    node: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if replica >= s.handles.len() { fail heme.Error.OutOfBounds { axis: 0, index: replica } }
+    let step = dist_lookup(s, node)?
+    if node.index() >= s.ready[replica] && step.leaf.is_none() { fail heme.Error.NotEvaluated }
+    let values = Vec.filled(heme.elements(step.shape)?, 0.0f32)
+    check_status(Native.read(s.handles[replica], step.slot, mut values.view_of_mut()))?
+    heme.Tensor.from_vec(step.shape, move values)?
+}
+
+/// Copies synchronized parameters and optimizer state from replica 0 into the host graph.
+pub fn DistributedSession.download(
+    s: DistributedSession,
+    mut g: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    if s.plan.nodes.len() != g.steps().len() { fail heme.Error.IncompatibleCheckpoint }
+    let values = [s.read_replica(0, node)? for node in g.state_nodes()]
+    g.set_state(move values)?
+}

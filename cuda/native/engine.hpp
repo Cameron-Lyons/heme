@@ -2,11 +2,13 @@
 #pragma once
 
 #include "math.hpp"
+#include "pool.hpp"
 #include <climits>
 #include <cmath>
 #include <memory>
 #include <new>
 #include <utility>
+#include <vector>
 
 #define HE_TRY(expr) do { const int rc_ = (expr); if (rc_ != HE_OK) return rc_; } while (0)
 
@@ -34,6 +36,17 @@ struct ReplayKey {
 
 // --- Plan validation ---
 
+inline bool mul_checked(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a && b > UINT64_MAX / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline bool prod3_eq(uint64_t a, uint64_t b, uint64_t c, uint64_t expected) {
+    uint64_t ab = 0, abc = 0;
+    return a && b && c && mul_checked(a, b, ab) && mul_checked(ab, c, abc) && abc == expected;
+}
+
 // Validate the maximum address reachable by each strided operand. Zero
 // strides (broadcast axes) do not enlarge the required storage.
 inline bool fits(const HemeSpec &s, const uint64_t *strides, uint64_t extent, uint64_t size) {
@@ -51,18 +64,26 @@ inline bool fits(const HemeSpec &s, const uint64_t *strides, uint64_t extent, ui
 }
 
 inline bool valid_window(const HemeSpec &s, uint64_t x) {
-    if (s.rank != 4 || !s.left[2] || !s.left[0] || !s.left[1]) return false;
-    const uint64_t stride = s.left[2], pad = s.left[3];
+    if (s.rank != 4 || !s.left[0] || !s.left[1] || !s.left[2]) return false;
+    uint64_t stride_h = 0, pad_h = 0, stride_w = 0, pad_w = 0, dil_h = 0, dil_w = 0;
+    window_params(s, stride_h, pad_h, stride_w, pad_w, dil_h, dil_w);
+    if (!stride_h || !stride_w || !dil_h || !dil_w) return false;
     uint64_t image = s.op == HE_UNFOLD ? x : s.count;
     uint64_t patches = s.op == HE_UNFOLD ? s.count : x;
     for (unsigned i = 0; i < 4; ++i) {
         if (!s.dims[i] || image % s.dims[i]) return false;
         image /= s.dims[i];
     }
+    const uint64_t strides[2] = {stride_h, stride_w};
+    const uint64_t pads[2] = {pad_h, pad_w};
+    const uint64_t dils[2] = {dil_h, dil_w};
+    const uint64_t outs[2] = {s.rows, s.cols};
     for (unsigned axis = 0; axis < 2; ++axis) {
         const uint64_t d = s.dims[axis + 1], kernel = s.left[axis];
-        if (pad > (UINT64_MAX - d) / 2 || d + pad * 2 < kernel) return false;
-        if ((d + pad * 2 - kernel) / stride + 1 != (axis ? s.cols : s.rows)) return false;
+        if (kernel - 1 > (UINT64_MAX - 1) / dils[axis]) return false;
+        const uint64_t eff_k = (kernel - 1) * dils[axis] + 1;
+        if (pads[axis] > (UINT64_MAX - d) / 2 || d + pads[axis] * 2 < eff_k) return false;
+        if ((d + pads[axis] * 2 - eff_k) / strides[axis] + 1 != outs[axis]) return false;
     }
     for (uint64_t d : {s.dims[0], s.rows, s.cols, s.left[0], s.left[1], s.dims[3]}) {
         if (!d || patches % d) return false;
@@ -78,21 +99,67 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
     const uint64_t x = slots[s.a].spec.count;
     if (s.op == HE_UNFOLD || s.op == HE_FOLD) return valid_window(s, x);
     if (s.op == HE_GATHER) return fits(s, s.left, s.count, x);
-    if (s.op == HE_COPY || (s.op >= HE_NEG && s.op <= HE_POSITIVE))
-        return !s.rank && x == s.count;
-    if (s.op == HE_SUM || s.op == HE_MEAN || s.op == HE_LOG_SOFTMAX) {
+    if (s.op == HE_COPY || is_unary_op(s.op)) return !s.rank && x == s.count;
+    if (is_reduce_op(s.op) || s.op == HE_LOG_SOFTMAX) {
         if (s.rank || !s.cols || !s.inner || x % s.cols || (x / s.cols) % s.inner) return false;
         return s.count == (s.op == HE_LOG_SOFTMAX ? x : x / s.cols);
     }
+    if (s.op == HE_SLICE) {
+        if (s.rank || !s.left[0] || !s.left[2] || s.left[1] >= s.left[0] || !s.cols) return false;
+        if (s.cols - 1 > (s.left[0] - 1 - s.left[1]) / s.left[2]) return false;
+        return prod3_eq(s.rows, s.left[0], s.inner, x) && prod3_eq(s.rows, s.cols, s.inner, s.count);
+    }
+    if (s.op == HE_PAD) {
+        if (s.rank || !s.cols || s.left[2] > HE_PAD_REPLICATE) return false;
+        if (s.left[2] == HE_PAD_REFLECT && (s.left[0] >= s.cols || s.left[1] >= s.cols)) return false;
+        if (s.left[0] > UINT64_MAX - s.cols) return false;
+        const uint64_t mid = s.cols + s.left[0];
+        if (s.left[1] > UINT64_MAX - mid) return false;
+        return prod3_eq(s.rows, s.cols, s.inner, x) &&
+               prod3_eq(s.rows, mid + s.left[1], s.inner, s.count);
+    }
+    if (s.op == HE_TOPK_INDICES) {
+        if (s.rank || s.flags > 1 || !s.left[0] || s.left[0] > s.cols) return false;
+        return prod3_eq(s.rows, s.cols, s.inner, x) && prod3_eq(s.rows, s.left[0], s.inner, s.count);
+    }
     if (s.b >= i) return false;
     const uint64_t y = slots[s.b].spec.count;
-    if (s.op >= HE_ADD && s.op <= HE_DIV)
-        return fits(s, s.left, s.count, x) && fits(s, s.right, s.count, y);
-    if (s.op != HE_MATMUL || !s.rows || !s.cols || !s.inner ||
-        s.rows > INT_MAX || s.cols > INT_MAX || s.inner > INT_MAX) return false;
-    const uint64_t a = s.rows * s.inner, b = s.inner * s.cols, c = s.rows * s.cols;
-    if (x % a || y % b || s.count % c) return false;
-    return fits(s, s.left, s.count / c, x / a) && fits(s, s.right, s.count / c, y / b);
+    if (is_binary_op(s.op)) return fits(s, s.left, s.count, x) && fits(s, s.right, s.count, y);
+    if (s.op == HE_MATMUL) {
+        if (!s.rows || !s.cols || !s.inner ||
+            s.rows > INT_MAX || s.cols > INT_MAX || s.inner > INT_MAX) return false;
+        const uint64_t a = s.rows * s.inner, b = s.inner * s.cols, c = s.rows * s.cols;
+        if (x % a || y % b || s.count % c) return false;
+        return fits(s, s.left, s.count / c, x / a) && fits(s, s.right, s.count / c, y / b);
+    }
+    if (s.op == HE_CONCAT) {
+        if (s.rank || !s.left[0] || !s.left[1] || s.left[0] > UINT64_MAX - s.left[1]) return false;
+        if (s.cols != s.left[0] + s.left[1]) return false;
+        return prod3_eq(s.rows, s.left[0], s.inner, x) &&
+               prod3_eq(s.rows, s.left[1], s.inner, y) &&
+               prod3_eq(s.rows, s.cols, s.inner, s.count);
+    }
+    if (s.op == HE_RAND_UNIFORM) return !s.rank && x == 1 && y == 1;
+    if (s.op == HE_GATHER_AXIS) {
+        if (s.rank || !s.left[0] || y != s.count) return false;
+        return prod3_eq(s.rows, s.left[0], s.inner, x) && prod3_eq(s.rows, s.cols, s.inner, s.count);
+    }
+    if (s.op == HE_INDEX_SELECT) {
+        if (s.rank || !s.left[0] || y != s.cols) return false;
+        return prod3_eq(s.rows, s.left[0], s.inner, x) && prod3_eq(s.rows, s.cols, s.inner, s.count);
+    }
+    if (s.c >= i) return false;
+    const uint64_t z = slots[s.c].spec.count;
+    if (s.op == HE_SELECT) return !s.rank && x == s.count && y == s.count && z == s.count;
+    if (s.op == HE_SCATTER_ADD) {
+        if (s.rank || !s.left[0] || x != s.count || z != y) return false;
+        return prod3_eq(s.rows, s.left[0], s.inner, s.count) && prod3_eq(s.rows, s.cols, s.inner, y);
+    }
+    if (s.op == HE_INDEX_ADD) {
+        if (s.rank || !s.left[0] || x != s.count || y != s.cols) return false;
+        return prod3_eq(s.rows, s.left[0], s.inner, s.count) && prod3_eq(s.rows, s.cols, s.inner, z);
+    }
+    return false;
 }
 
 // --- Eager reference runner ---
@@ -102,25 +169,51 @@ inline int run_eager(Runtime &runtime, const Slot *slots, uint64_t count) {
     for (uint64_t i = 0; i < count; ++i) {
         const auto &s = slots[i].spec;
         if (s.op == HE_LEAF) continue;
-        const float *rhs = s.op == HE_MATMUL || (s.op >= HE_ADD && s.op <= HE_DIV)
-                             ? slots[s.b].data : nullptr;
-        HE_TRY(runtime.compute(s, slots[s.a].data, rhs, slots[i].data));
+        const float *rhs = has_b_operand(s.op) ? slots[s.b].data : nullptr;
+        const float *aux = has_c_operand(s.op) ? slots[s.c].data : nullptr;
+        HE_TRY(runtime.compute(s, slots[s.a].data, rhs, aux, slots[i].data));
     }
     return HE_OK;
 }
 
 // --- Backend protocol engine ---
 
-// The command order, transfer contract, validation and atomic update protocol
-// are also exercised by the host-only conformance test in ../tests.
+// The command order, transfer contract, validation, buffer pooling and atomic update
+// protocol are also exercised by the host-only conformance test in ../tests.
 template <class Runtime>
 class Program {
     Runtime runtime{};
     size_t capacity = 0, size = 0, changes = 0;
     uint64_t lazy_count = 0;
     uint8_t phase = 0;
+    HemeSessionOptions options{HE_MATH_PEDANTIC_F32, 0};
+    bool pool_materialized = false;
+    float *pool_arena = nullptr;
+    std::vector<uint8_t> slot_dedicated;
     std::unique_ptr<Slot[]> slots;
     std::unique_ptr<Update[]> updates;
+
+    int materialize_pool() {
+        if (!options.enable_buffer_pool || pool_materialized) return HE_OK;
+        const PoolPlan plan = plan_buffer_pool(slots.get(), size, updates.get(), changes);
+        if (plan.arena_floats > 0) {
+            HE_TRY(runtime.allocate(&pool_arena, plan.arena_floats));
+        }
+        for (size_t i = 0; i < size; ++i) {
+            if (slots[i].data != nullptr) continue;
+            if (plan.dedicated[i]) {
+                float *buffer = nullptr;
+                HE_TRY(runtime.allocate(&buffer, slots[i].spec.count));
+                slots[i].data = buffer;
+                slot_dedicated[i] = 1;
+            } else {
+                slots[i].data = pool_arena + plan.offsets[i];
+                slot_dedicated[i] = 0;
+            }
+        }
+        pool_materialized = true;
+        return HE_OK;
+    }
 
     static int open(int32_t device, size_t capacity, void **out) {
         if (capacity > PTRDIFF_MAX / sizeof(Slot)) return HE_ALLOC;
@@ -130,6 +223,7 @@ class Program {
         p->slots.reset(new (std::nothrow) Slot[capacity]);
         p->updates.reset(new (std::nothrow) Update[capacity]);
         if (!p->slots || !p->updates) return HE_ALLOC;
+        p->slot_dedicated.assign(capacity, 0);
         p->capacity = capacity;
         *out = p.release();
         return HE_OK;
@@ -137,20 +231,42 @@ class Program {
 
     static void close(void *p) { delete static_cast<Program *>(p); }
 
+    static int set_options(void *ctx, const HemeSessionOptions *opt) {
+        auto &p = *static_cast<Program *>(ctx);
+        if (!opt || opt->math_mode > HE_MATH_BF16 || opt->enable_buffer_pool > 1) return HE_INVALID;
+        if (p.size > 0 && opt->enable_buffer_pool != p.options.enable_buffer_pool) {
+            return HE_INVALID;
+        }
+        HE_TRY(p.runtime.activate());
+        HE_TRY(p.runtime.set_options(opt));
+        p.options = *opt;
+        p.runtime.set_pool_active(p.options.enable_buffer_pool != 0);
+        p.lazy_count = 0;
+        return HE_OK;
+    }
+
     static int append(void *ctx, const HemeSpec *s, const float *data, size_t n) {
         auto &p = *static_cast<Program *>(ctx);
         if (p.size >= p.capacity || !valid(*s, p.slots.get(), p.size, n)) return HE_INVALID;
         HE_TRY(p.runtime.activate());
-        float *buffer = nullptr;
-        HE_TRY(p.runtime.allocate(&buffer, s->count));
-        p.slots[p.size++] = Slot{*s, buffer};
-        if (n) return p.runtime.write(buffer, data, n);
+        if (!p.options.enable_buffer_pool || s->op == HE_LEAF) {
+            float *buffer = nullptr;
+            HE_TRY(p.runtime.allocate(&buffer, s->count));
+            p.slots[p.size] = Slot{*s, buffer};
+            p.slot_dedicated[p.size] = 1;
+            ++p.size;
+            if (n) return p.runtime.write(buffer, data, n);
+            return HE_OK;
+        }
+        p.slots[p.size] = Slot{*s, nullptr};
+        p.slot_dedicated[p.size] = 0;
+        ++p.size;
         return HE_OK;
     }
 
     static int update(void *ctx, uint64_t target, uint64_t source) {
         auto &p = *static_cast<Program *>(ctx);
-        if (target >= p.size || source >= p.size || p.changes >= p.capacity ||
+        if (p.pool_materialized || target >= p.size || source >= p.size || p.changes >= p.capacity ||
             p.slots[target].spec.op != HE_LEAF || p.slots[source].spec.op == HE_LEAF ||
             p.slots[target].spec.count != p.slots[source].spec.count) return HE_INVALID;
         for (size_t i = 0; i < p.changes; ++i)
@@ -163,6 +279,7 @@ class Program {
         auto &p = *static_cast<Program *>(ctx);
         if (count > p.size || p.size != p.capacity) return HE_INVALID;
         HE_TRY(p.runtime.activate());
+        HE_TRY(p.materialize_pool());
         p.lazy_count = 0;
         const ReplayKey key{count, p.phase, false};
         HE_TRY(p.runtime.replay(key, [&] {
@@ -178,6 +295,7 @@ class Program {
         if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1 || p.size != p.capacity)
             return HE_INVALID;
         HE_TRY(p.runtime.activate());
+        HE_TRY(p.materialize_pool());
         p.lazy_count = 0;
         const ReplayKey key{objective, p.phase, true};
         HE_TRY(p.runtime.replay(key, [&] {
@@ -203,7 +321,7 @@ class Program {
 
     static int read(void *ctx, uint64_t i, float *data, size_t n) {
         auto &p = *static_cast<Program *>(ctx);
-        if (i >= p.size || n != p.slots[i].spec.count) return HE_INVALID;
+        if (i >= p.size || n != p.slots[i].spec.count || !p.slots[i].data) return HE_INVALID;
         HE_TRY(p.runtime.activate());
         if (p.lazy_count > 0 && i < p.lazy_count &&
             p.runtime.slot_elided(p.lazy_count, p.phase, i)) {
@@ -214,18 +332,28 @@ class Program {
         return p.runtime.read(p.slots[i].data, data, n);
     }
 
+    static int device_count(int32_t *out) { return Runtime::device_count(out); }
+    static int device_info(int32_t device, HemeDeviceInfo *out) {
+        return Runtime::device_info(device, out);
+    }
+
 public:
     ~Program() {
-        if (size) {
+        if (size || pool_arena) {
             runtime.activate();
             runtime.sync();
-            for (size_t i = 0; i < size; ++i) runtime.release(slots[i].data);
+            for (size_t i = 0; i < size; ++i) {
+                if (slot_dedicated[i] && slots[i].data) runtime.release(slots[i].data);
+            }
+            if (pool_arena) runtime.release(pool_arena);
         }
     }
 
     static const HemeApi *api() {
         static const HemeApi table = {
-            HEME_ABI, sizeof(HemeSpec), open, close, append, update, forward, train, write, read
+            HEME_ABI, sizeof(HemeSpec),
+            open, close, append, update, forward, train, write, read,
+            set_options, device_count, device_info
         };
         return &table;
     }
