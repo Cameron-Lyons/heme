@@ -1,0 +1,309 @@
+/// Unit and multi-rank tests for `ProcessGroup` (local & bootstrapped), bucketed AllReduce,
+/// Broadcast, AllGather, ReduceScatter, AllToAll, P2P Send/Recv, and bucketed `DistributedSession`.
+namespace heme.cuda
+
+test "partition_slot_buckets respects bucket_bytes boundaries and keeps large single slots intact" {
+    let b1 = partition_slot_buckets([0, 1, 2, 3], [8, 8, 8, 8], 16)
+    assert b1.len() == 2
+    assert b1[0].view_of().eq([0, 1])
+    assert b1[1].view_of().eq([2, 3])
+
+    let b2 = partition_slot_buckets([10, 20, 30], [64, 8, 8], 16)
+    assert b2.len() == 2
+    assert b2[0].view_of().eq([10])
+    assert b2[1].view_of().eq([20, 30])
+
+    let b_empty = partition_slot_buckets([], [], 16)
+    assert b_empty.is_empty()
+}
+
+test "ProcessGroup.local runs bucketed AllReduce (Sum/Mean/Max/Min), Broadcast, AllGather, ReduceScatter, AllToAll, and P2P across 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let pg = ProcessGroup.local_with_bucket_bytes(ref_path, [0, 1, 2, 3], 16)?
+        defer ProcessGroup.close(move pg)
+        assert pg.is_local()
+        assert pg.world_size() == 4
+        assert pg.bucket_bytes() == 16
+        assert pg.has_p2p()
+
+        let g = heme.Graph.new()
+        let n0 = g.input(heme.Tensor.zeros([4])?)
+        let n1 = g.input(heme.Tensor.zeros([2])?)
+        let n_full = g.input(heme.Tensor.zeros([8])?)
+        let n_recv_full = g.input(heme.Tensor.zeros([8])?)
+        let n_recv_sh = g.input(heme.Tensor.zeros([2])?)
+
+        let sessions: Vec<Session> = Vec.with_capacity(4)
+        defer {
+            for s in move sessions { Session.close(move s) }
+        }
+        for r in 0..4 {
+            let s = Session.open(g, ref_path, r.to_i32())?
+            sessions.push(move s)
+            let base = (r + 1).to_f32()
+            sessions[r].assign(n0, heme.Tensor.new([4], [base, base + 1.0, base + 2.0, base + 3.0])?)?
+            sessions[r].assign(n1, heme.Tensor.new([2], [base * 10.0, -base])?)?
+            sessions[r].assign(n_full, heme.Tensor.new([8], [
+                base, base * 2.0, base * 3.0, base * 4.0,
+                base * 5.0, base * 6.0, base * 7.0, base * 8.0,
+            ])?)?
+        }
+
+        // 1. Bucketed AllReduce MEAN over [n0 (16 B), n1 (8 B)] -> 2 buckets of <=16 B!
+        pg.allreduce_sessions(mut sessions, [n0, n1], .Mean)?
+        for r in 0..4 {
+            cuda_assert_close(sessions[r].read(n0)?, heme.Tensor.new([4], [2.5, 3.5, 4.5, 5.5])?, 0.0001)
+            cuda_assert_close(sessions[r].read(n1)?, heme.Tensor.new([2], [25.0, -2.5])?, 0.0001)
+        }
+
+        // 2. AllReduce SUM, MAX, MIN.
+        for r in 0..4 {
+            let v = (r * 3).to_f32() - 2.0
+            sessions[r].assign(n1, heme.Tensor.new([2], [v, 10.0 - v])?)?
+        }
+        pg.allreduce_sessions(mut sessions, [n1], .Max)?
+        cuda_assert_close(sessions[0].read(n1)?, heme.Tensor.new([2], [7.0, 12.0])?, 0.0001)
+
+        for r in 0..4 {
+            let v = (r * 3).to_f32() - 2.0
+            sessions[r].assign(n1, heme.Tensor.new([2], [v, 10.0 - v])?)?
+        }
+        pg.allreduce_sessions(mut sessions, [n1], .Min)?
+        cuda_assert_close(sessions[3].read(n1)?, heme.Tensor.new([2], [-2.0, 3.0])?, 0.0001)
+
+        // 3. Broadcast from rank 2.
+        sessions[2].assign(n0, heme.Tensor.new([4], [9.0, 8.0, 7.0, 6.0])?)?
+        pg.broadcast_sessions(mut sessions, n0, 2)?
+        for r in 0..4 {
+            cuda_assert_close(sessions[r].read(n0)?, heme.Tensor.new([4], [9.0, 8.0, 7.0, 6.0])?, 0.0001)
+        }
+
+        // 4. AllGather n1 (2 floats/rank) -> n_recv_full (8 floats).
+        for r in 0..4 {
+            let b = (r * 2 + 1).to_f32()
+            sessions[r].assign(n1, heme.Tensor.new([2], [b, b + 1.0])?)?
+        }
+        pg.allgather_sessions(mut sessions, n1, n_recv_full)?
+        let expected_ag = heme.Tensor.new([8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+        for r in 0..4 {
+            cuda_assert_close(sessions[r].read(n_recv_full)?, expected_ag, 0.0001)
+        }
+
+        // 5. ReduceScatter SUM n_full (8 floats) -> n_recv_sh (2 floats/rank).
+        // sum_{r=0..3} (r + 1) = 10 -> chunk r has [10*(2r+1), 10*(2r+2)].
+        pg.reduce_scatter_sessions(mut sessions, n_full, n_recv_sh, .Sum)?
+        for r in 0..4 {
+            let c0 = 10.0 * (r * 2 + 1).to_f32()
+            let c1 = 10.0 * (r * 2 + 2).to_f32()
+            cuda_assert_close(sessions[r].read(n_recv_sh)?, heme.Tensor.new([2], [c0, c1])?, 0.0001)
+        }
+
+        // 6. AllToAll n_full (4 chunks of 2) -> n_recv_full.
+        pg.alltoall_sessions(mut sessions, n_full, n_recv_full)?
+        for dst in 0..4 {
+            let got = sessions[dst].read(n_recv_full)?
+            let d = got.data()
+            for src in 0..4 {
+                let s_base = (src + 1).to_f32()
+                let exp0 = s_base * (dst * 2 + 1).to_f32()
+                let exp1 = s_base * (dst * 2 + 2).to_f32()
+                assert (d[src * 2] - exp0).abs() < 0.0001
+                assert (d[src * 2 + 1] - exp1).abs() < 0.0001
+            }
+        }
+
+        // 7. Local P2P send/recv around the 4-device ring.
+        for r in 0..4 {
+            let next_r = ((r + 1) % 4).to_i32()
+            pg.send_local(r.to_i32(), sessions[r], n1, next_r)?
+        }
+        for r in 0..4 {
+            let prev_r = ((r + 3) % 4).to_i32()
+            pg.recv_local(r.to_i32(), mut sessions[r], n_recv_sh, prev_r)?
+            let eb = (prev_r.to_u64() * 2 + 1).to_f32()
+            cuda_assert_close(sessions[r].read(n_recv_sh)?, heme.Tensor.new([2], [eb, eb + 1.0])?, 0.0001)
+        }
+    }
+}
+
+priv fn run_pg_bootstrap_rank(
+    ref_path: str,
+    rank: i32,
+    world: i32,
+    shared_id: [u8],
+) -> f32 needs { Native } fails { Error } {
+    try {
+        // User-supplied exchange callback simulating out-of-band rendezvous (caps: [] in heme.cuda!).
+        let pg = ProcessGroup.bootstrap_with_bucket_bytes(
+            rank,
+            world,
+            rank,
+            ref_path,
+            8,
+        ) { r, _ws, maybe_id =>
+            if r == 0 {
+                if maybe_id is .Some(_) { shared_id.to_vec() } else { fail Error.InvalidPlan }
+            } else {
+                shared_id.to_vec()
+            }
+        }?
+        defer ProcessGroup.close(move pg)
+
+        let g = heme.Graph.new()
+        let a = g.input(heme.Tensor.zeros([2])?)
+        let b = g.input(heme.Tensor.zeros([2])?)
+        let full = g.input(heme.Tensor.zeros([4])?)
+        let out_full = g.input(heme.Tensor.zeros([4])?)
+        let out_sh = g.input(heme.Tensor.zeros([2])?)
+
+        let sess = Session.open(g, ref_path, rank)?
+        defer Session.close(move sess)
+
+        let base = (rank + 1).to_f32()
+        sess.assign(a, heme.Tensor.new([2], [base, base * 2.0])?)?
+        sess.assign(b, heme.Tensor.new([2], [base * 5.0, -base])?)?
+        // Bucketed AllReduce SUM across 2 nodes with bucket_bytes = 8 -> 2 buckets!
+        pg.allreduce(mut sess, [a, b], .Sum)?
+        let ra = sess.read(a)?
+        let rb = sess.read(b)?
+        if (ra.data()[0] - 3.0).abs() >= 0.001 || (rb.data()[0] - 15.0).abs() >= 0.001 {
+            fail Error.Runtime(11)
+        }
+
+        // Broadcast from rank 1.
+        if rank == 1 {
+            sess.assign(a, heme.Tensor.new([2], [11.0, 22.0])?)?
+        }
+        pg.broadcast(mut sess, a, 1)?
+        let bcv = sess.read(a)?
+        if (bcv.data()[0] - 11.0).abs() >= 0.001 || (bcv.data()[1] - 22.0).abs() >= 0.001 {
+            fail Error.Runtime(12)
+        }
+
+        // AllGather + ReduceScatter + AllToAll + P2P ring.
+        sess.assign(a, heme.Tensor.new([2], [base, base + 10.0])?)?
+        pg.allgather(mut sess, a, out_full)?
+        let ag = sess.read(out_full)?
+        if (ag.data()[0] - 1.0).abs() >= 0.001 || (ag.data()[3] - 12.0).abs() >= 0.001 {
+            fail Error.Runtime(13)
+        }
+
+        sess.assign(full, heme.Tensor.new([4], [base, base * 2.0, base * 3.0, base * 4.0])?)?
+        pg.reduce_scatter(mut sess, full, out_sh, .Mean)?
+        let rsv = sess.read(out_sh)?
+        let exp_rs = if rank == 0 { 1.5 } else { 4.5 }
+        if (rsv.data()[0] - exp_rs).abs() >= 0.001 { fail Error.Runtime(14) }
+
+        pg.alltoall(mut sess, full, out_full)?
+        let peer = 1 - rank
+        pg.send(sess, a, peer)?
+        pg.recv(mut sess, out_sh, peer)?
+        let p2p = sess.read(out_sh)?
+        let exp_p2p = (peer + 1).to_f32()
+        if (p2p.data()[0] - exp_p2p).abs() >= 0.001 { fail Error.Runtime(15) }
+        p2p.data()[0] + rsv.data()[0]
+    } catch {
+        _ => fail Error.Runtime(19)
+    }
+}
+
+test "ProcessGroup.bootstrap exchanges CommId via callback and runs multi-rank collectives" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // Single-rank bootstrap verifies rank 0 generates a valid CommId passed to callback.
+        let saw_id = false
+        let pg1 = ProcessGroup.bootstrap(0, 1, 0, ref_path) { r, ws, maybe_id =>
+            assert r == 0 && ws == 1
+            if maybe_id is .Some(raw) {
+                saw_id = !raw.is_empty()
+                raw.to_vec()
+            } else {
+                fail Error.InvalidPlan
+            }
+        }?
+        defer ProcessGroup.close(move pg1)
+        assert saw_id && pg1.rank() == 0 && pg1.world_size() == 1 && !pg1.is_local()
+
+        // Concurrent 2-rank bootstrapped ProcessGroup test via std.tasks.PoolTasks.
+        let cid = CommId.generate(ref_path)?
+        let shared_bytes = cid.as_bytes().to_vec()
+        let results: Vec<Result<f32, Error>> = Vec.filled(2, .Err(.Runtime(0)))
+        let ran = false
+        provide { std.tasks.PoolTasks } {
+            if std.tasks.Tasks.width() >= 2 {
+                ran = true
+                std.tasks.par_for_chunks_mut(mut results.view_of_mut(), 1) { r, mut out =>
+                    out[0] = try run_pg_bootstrap_rank(ref_path, r.to_i32(), 2, shared_bytes)
+                }
+            }
+        }
+        if ran {
+            // rank 0: p2p from rank 1 (2.0) + rs (1.5) = 3.5; rank 1: p2p from rank 0 (1.0) + rs (4.5) = 5.5
+            assert (results[0]? - 3.5).abs() < 0.001
+            assert (results[1]? - 5.5).abs() < 0.001
+        }
+    }
+}
+
+test "DistributedSession GradAllReduce with small bucket_bytes matches CPU AdamW exactly" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x_all = heme.Tensor.new([4, 3], [
+            1.0, -0.5, 0.25,
+            -0.5, 1.0, -0.25,
+            0.25, 0.75, 0.5,
+            -0.75, -0.25, 1.0,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.6, -0.3,
+            -0.4, 0.8,
+            0.2, 0.5,
+            -0.7, -0.2,
+        ])?
+        let w1_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 5.5) * 0.08 })?
+        let b1_init = heme.Tensor.new([4], [0.1, -0.1, 0.05, -0.05])?
+        let w2_init = heme.Tensor.new([4, 2], Vec.from_fn(8) { i => (i.to_f32() - 3.5) * 0.09 })?
+        let b2_init = heme.Tensor.new([2], [0.05, -0.05])?
+
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+        let cfg = heme.TrainConfig { clip: .Norm { max_norm: 1.0 } }
+
+        let g_cpu = heme.Graph.new()
+        let gc = dist_silu_mlp_graph(mut g_cpu, x_all, y_all, w1_init, b1_init, w2_init, b2_init)?
+        g_cpu.minimize_with(gc.loss, opt, cfg)?
+
+        let g_d = heme.Graph.new()
+        let gd = dist_silu_mlp_graph(
+            mut g_d, heme.Tensor.zeros([1, 3])?, heme.Tensor.zeros([1, 2])?,
+            w1_init, b1_init, w2_init, b2_init,
+        )?
+        // Small 32-byte bucket size forces multiple multi-slot collective_allreduce buckets!
+        let dist = DistributedSession.open_grad_allreduce_bucketed(
+            mut g_d, gd.loss, opt, cfg, ref_path, [0, 1, 2, 3], SessionOptions {}, 32,
+        )?
+        defer DistributedSession.close(move dist)
+        assert dist.bucket_bytes() == 32
+        dist.set_bucket_bytes(24)?
+        assert dist.bucket_bytes() == 24
+
+        dist.assign_shards(gd.x, x_all.chunk(0, 4)?)?
+        dist.assign_shards(gd.y, y_all.chunk(0, 4)?)?
+
+        for _ in 0..6 {
+            let lc = g_cpu.train_step()?
+            let ld = dist.train_step()?
+            assert (lc - ld).abs() < 0.0002
+        }
+        for r in 0..4 {
+            cuda_assert_close(dist.read_replica(r, gd.params[0])?, g_cpu.read(gc.params[0])?, 0.0002)
+            cuda_assert_close(dist.read_replica(r, gd.params[3])?, g_cpu.read(gc.params[3])?, 0.0002)
+        }
+    }
+}

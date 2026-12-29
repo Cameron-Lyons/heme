@@ -1,0 +1,511 @@
+/// Multi-node and local in-process `ProcessGroup` collective communication abstraction.
+/// Keeps `heme.cuda` at `caps: []` and zero `std.Unsafe` by accepting a user-supplied
+/// out-of-band `CommId` exchange closure during multi-node `ProcessGroup.bootstrap`.
+namespace heme.cuda
+
+priv const PG_DEFAULT_BUCKET_BYTES: u64 = 26_214_400
+
+/// Linear collective communication group supporting BOTH:
+/// - **Local in-process multi-device groups** (`ProcessGroup.local`), coordinating `W` sessions
+///   on distinct devices in one process via ABI v4 local collectives & per-rank P2P `Comm`s, AND
+/// - **Multi-node / multi-rank groups** (`ProcessGroup.bootstrap`), where rank 0 creates a
+///   native `CommId` and distributes it to all ranks via a caller-supplied exchange callback.
+/// Close with `defer ProcessGroup.close(move pg)` at the owning scope.
+pub linear struct ProcessGroup {
+    priv is_local_group: bool
+    priv rank_id: i32
+    priv world: i32
+    priv device_ordinal: i32
+    priv device_list: Vec<i32>
+    priv comm_handle: u64
+    priv local_comms: Vec<u64>
+    priv comm_uid: Option<CommId>
+    priv bucket_limit: u64
+}
+
+priv fn destroy_comm_handles(comms: [u64]) needs { Native } {
+    for c in comms {
+        if c != 0 { let _ = Native.comm_destroy(c) }
+    }
+}
+
+priv fn init_comm_for_device(
+    path: str,
+    device: i32,
+    world_size: i32,
+    rank: i32,
+    uid: CommId,
+) -> u64 needs { Native } fails { Error } {
+    let anchor = open_native(path, device, 1)?
+    defer Native.close(anchor)
+    let comm_h: u64 = 0
+    check_status(Native.comm_init_rank(anchor, world_size, rank, uid.as_bytes(), mut comm_h))?
+    comm_h
+}
+
+/// Creates a local in-process multi-device `ProcessGroup` across `devices` with the default
+/// 25 MiB AllReduce bucket threshold.
+pub fn ProcessGroup.local(
+    path: str,
+    devices: [i32],
+) -> ProcessGroup needs { Native } fails { Error, heme.Error } {
+    ProcessGroup.local_with_bucket_bytes(path, devices, PG_DEFAULT_BUCKET_BYTES)?
+}
+
+/// Creates a local in-process multi-device `ProcessGroup` across `devices` with an explicit
+/// `bucket_bytes` AllReduce gradient-bucketing limit.
+pub fn ProcessGroup.local_with_bucket_bytes(
+    path: str,
+    devices: [i32],
+    bucket_bytes: u64,
+) -> ProcessGroup needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    if bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
+    // Verify the library & every device ordinal up front, and initialize optional local P2P comms.
+    let world = devices.len().to_i32()
+    let local_comms: Vec<u64> = []
+    errdefer destroy_comm_handles(local_comms)
+
+    let uid_opt: Option<CommId> = try {
+        .Some(CommId.generate(path)?)
+    } catch {
+        Error.Runtime(STATUS_UNSUPPORTED) => .None
+        _ => ?
+    }
+    if uid_opt is .Some(uid) {
+        let ok = for r in 0..devices.len() {
+            let comm_res: Option<u64> = try {
+                .Some(init_comm_for_device(path, devices[r], world, r.to_i32(), uid)?)
+            } catch {
+                Error.Runtime(STATUS_UNSUPPORTED) => .None
+                _ => ?
+            }
+            if comm_res is .Some(ch) {
+                local_comms.push(ch)
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if !ok {
+            destroy_comm_handles(local_comms)
+            local_comms.clear()
+        }
+    } else {
+        // Still validate each device ordinal when native comms are unsupported.
+        for ord in devices {
+            let h = open_native(path, ord, 1)?
+            Native.close(h)
+        }
+    }
+
+    ProcessGroup {
+        is_local_group: true,
+        rank_id: 0,
+        world,
+        device_ordinal: devices[0],
+        device_list: devices.to_vec(),
+        comm_handle: 0,
+        local_comms,
+        comm_uid: move uid_opt,
+        bucket_limit: bucket_bytes,
+    }
+}
+
+/// Bootstraps a multi-node / multi-rank `ProcessGroup` for `(rank, world_size)` on `device`:
+/// rank 0 creates a fresh native `CommId` via `CommId.generate(path)` and passes `.Some(bytes)`
+/// to `exchange_id_fn(rank, world_size, maybe_id_bytes)` while ranks `> 0` pass `.None`;
+/// `exchange_id_fn` returns the shared `CommId` bytes for every rank to join the communicator.
+pub fn ProcessGroup.bootstrap(
+    rank: i32,
+    world_size: i32,
+    device: i32,
+    path: str,
+    exchange_id_fn: (i32, i32, Option<[u8]>) -> Vec<u8> fails E,
+) -> ProcessGroup needs { Native } fails { Error, heme.Error, E } {
+    ProcessGroup.bootstrap_with_bucket_bytes(
+        rank, world_size, device, path, PG_DEFAULT_BUCKET_BYTES, exchange_id_fn,
+    )?
+}
+
+/// Bootstraps a multi-node / multi-rank `ProcessGroup` with an explicit `bucket_bytes` limit.
+pub fn ProcessGroup.bootstrap_with_bucket_bytes(
+    rank: i32,
+    world_size: i32,
+    device: i32,
+    path: str,
+    bucket_bytes: u64,
+    exchange_id_fn: (i32, i32, Option<[u8]>) -> Vec<u8> fails E,
+) -> ProcessGroup needs { Native } fails { Error, heme.Error, E } {
+    if world_size <= 0 || rank < 0 || rank >= world_size || bucket_bytes == 0 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    let shared_raw: Vec<u8> = if rank == 0 {
+        let local_id = CommId.generate(path)?
+        exchange_id_fn(rank, world_size, .Some(local_id.as_bytes()))?
+    } else {
+        exchange_id_fn(rank, world_size, .None)?
+    }
+    let uid = CommId.from_bytes(shared_raw)?
+    let comm_handle = init_comm_for_device(path, device, world_size, rank, uid)?
+    ProcessGroup {
+        is_local_group: false,
+        rank_id: rank,
+        world: world_size,
+        device_ordinal: device,
+        device_list: [device],
+        comm_handle,
+        local_comms: [],
+        comm_uid: .Some(move uid),
+        bucket_limit: bucket_bytes,
+    }
+}
+
+pub fn ProcessGroup.close(move pg: ProcessGroup) needs { Native } {
+    let ProcessGroup { comm_handle, local_comms, .. } = pg
+    if comm_handle != 0 { let _ = Native.comm_destroy(comm_handle) }
+    destroy_comm_handles(local_comms)
+}
+
+pub fn ProcessGroup.rank(pg: ProcessGroup) -> i32 { pg.rank_id }
+pub fn ProcessGroup.world_size(pg: ProcessGroup) -> i32 { pg.world }
+pub fn ProcessGroup.device(pg: ProcessGroup) -> i32 { pg.device_ordinal }
+pub fn ProcessGroup.devices(pg: ProcessGroup) -> [i32] from { pg } { pg.device_list.view_of() }
+pub fn ProcessGroup.is_local(pg: ProcessGroup) -> bool { pg.is_local_group }
+pub fn ProcessGroup.bucket_bytes(pg: ProcessGroup) -> u64 { pg.bucket_limit }
+pub fn ProcessGroup.has_p2p(pg: ProcessGroup) -> bool {
+    if pg.is_local_group { !pg.local_comms.is_empty() } else { pg.comm_handle != 0 }
+}
+
+pub fn ProcessGroup.comm_id(pg: ProcessGroup) -> Option<CommId> {
+    if pg.comm_uid is .Some(id) { .Some(id.clone()) } else { .None }
+}
+
+pub fn ProcessGroup.set_bucket_bytes(
+    mut pg: ProcessGroup,
+    bucket_bytes: u64,
+) fails { heme.Error } {
+    if bucket_bytes == 0 { fail .InvalidHyperparameter }
+    pg.bucket_limit = bucket_bytes
+}
+
+// --- Ranked (Multi-Node / Bootstrapped) Collectives on a Rank-Local `Session` ---
+
+/// Bucketed in-place AllReduce (`Sum`, `Mean`, `Max`, or `Min`) over `nodes` in `session`,
+/// grouping contiguous tensors into buckets bounded by `pg.bucket_bytes()`.
+pub fn ProcessGroup.allreduce(
+    pg: ProcessGroup,
+    mut session: Session,
+    nodes: [heme.Node],
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 || nodes.is_empty() { fail Error.InvalidPlan }
+    let slots: Vec<u64> = Vec.with_capacity(nodes.len())
+    let bytes: Vec<u64> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        let b = plan_lookup(session.plan, n)?
+        slots.push(b.slot)
+        bytes.push(b.native_dtype.byte_size(heme.elements(b.shape)?)?)
+    }
+    let buckets = partition_slot_buckets(slots, bytes, pg.bucket_limit)
+    let handles: [u64; 1] = [session.handle]
+    let op_code = collective_op_code(op)
+    session.ready = 0
+    for bucket in buckets {
+        check_status(Native.collective_allreduce(pg.comm_handle, handles, bucket, op_code))?
+    }
+}
+
+/// Broadcasts `node` from `root` to all ranks in `pg`.
+pub fn ProcessGroup.broadcast(
+    pg: ProcessGroup,
+    mut session: Session,
+    node: heme.Node,
+    root: i32,
+) needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_broadcast(pg.comm_handle, handles, slot_id, root))?
+}
+
+/// Gathers `send_node` shards from all ranks into `recv_node` on every rank in `pg`.
+pub fn ProcessGroup.allgather(
+    pg: ProcessGroup,
+    mut session: Session,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
+    let send_slot = plan_lookup(session.plan, send_node)?.slot
+    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_allgather(pg.comm_handle, handles, send_slot, recv_slot))?
+}
+
+/// Reduces `send_node` across all ranks (`op`) and scatters rank-local shards into `recv_node`.
+pub fn ProcessGroup.reduce_scatter(
+    pg: ProcessGroup,
+    mut session: Session,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
+    let send_slot = plan_lookup(session.plan, send_node)?.slot
+    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_reduce_scatter(
+        pg.comm_handle, handles, send_slot, recv_slot, collective_op_code(op),
+    ))?
+}
+
+/// Exchanges equal-sized chunks of `send_node` across all ranks into `recv_node`.
+pub fn ProcessGroup.alltoall(
+    pg: ProcessGroup,
+    mut session: Session,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
+    let send_slot = plan_lookup(session.plan, send_node)?.slot
+    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(Native.collective_alltoall(pg.comm_handle, handles, send_slot, recv_slot))?
+}
+
+/// Sends `node` point-to-point to `peer_rank` in `pg`.
+pub fn ProcessGroup.send(
+    pg: ProcessGroup,
+    session: Session,
+    node: heme.Node,
+    peer_rank: i32,
+) needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    check_status(Native.collective_p2p_send(pg.comm_handle, session.handle, slot_id, peer_rank))?
+}
+
+/// Receives point-to-point data from `peer_rank` into `node` in `pg`.
+pub fn ProcessGroup.recv(
+    pg: ProcessGroup,
+    mut session: Session,
+    node: heme.Node,
+    peer_rank: i32,
+) needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    session.ready = 0
+    check_status(Native.collective_p2p_recv(pg.comm_handle, session.handle, slot_id, peer_rank))?
+}
+
+// --- Local In-Process Multi-Session Collectives & P2P ---
+
+priv fn validate_local_sessions(pg: ProcessGroup, sessions: [Session]) fails { Error, heme.Error } {
+    if !pg.is_local_group { fail Error.InvalidPlan }
+    if sessions.len() != pg.world.to_u64() { fail heme.Error.IncompatibleShapes }
+}
+
+/// Runs bucketed in-place AllReduce across all local `sessions` in `pg`.
+pub fn ProcessGroup.allreduce_sessions(
+    pg: ProcessGroup,
+    mut sessions: Vec<Session>,
+    nodes: [heme.Node],
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    validate_local_sessions(pg, sessions)?
+    if nodes.is_empty() { fail Error.InvalidPlan }
+    let slots: Vec<u64> = Vec.with_capacity(nodes.len())
+    let elems: Vec<u64> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        let b = plan_lookup(sessions[0].plan, n)?
+        slots.push(b.slot)
+        elems.push(heme.elements(b.shape)?)
+    }
+    let handles = [s.handle for s in sessions]
+    for i in 0..sessions.len() { sessions[i].ready = 0 }
+    bucketed_allreduce_slots_in_place(handles, slots, elems, op, pg.bucket_limit)?
+}
+
+/// Broadcasts `node` from `root` to all local `sessions` in `pg`.
+pub fn ProcessGroup.broadcast_sessions(
+    pg: ProcessGroup,
+    mut sessions: Vec<Session>,
+    node: heme.Node,
+    root: i32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_local_sessions(pg, sessions)?
+    let b = plan_lookup(sessions[0].plan, node)?
+    let slot_id = b.slot
+    let elems = heme.elements(b.shape)?
+    let handles = [s.handle for s in sessions]
+    for i in 0..sessions.len() { sessions[i].ready = 0 }
+    device_broadcast_slot(handles, slot_id, elems, root)?
+}
+
+/// Gathers `send_node` shards from all local `sessions` into `recv_node` on every session.
+pub fn ProcessGroup.allgather_sessions(
+    pg: ProcessGroup,
+    mut sessions: Vec<Session>,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    validate_local_sessions(pg, sessions)?
+    let sb = plan_lookup(sessions[0].plan, send_node)?
+    let rb = plan_lookup(sessions[0].plan, recv_node)?
+    let send_slot = sb.slot
+    let recv_slot = rb.slot
+    let send_elems = heme.elements(sb.shape)?
+    let recv_elems = heme.elements(rb.shape)?
+    if recv_elems != send_elems * sessions.len() { fail heme.Error.IncompatibleShapes }
+    let handles = [s.handle for s in sessions]
+    for i in 0..sessions.len() { sessions[i].ready = 0 }
+    let rc = Native.collective_allgather(0, handles, send_slot, recv_slot)
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let gathered: Vec<f32> = Vec.with_capacity(recv_elems)
+    for h in handles {
+        let part = read_slot_vec(h, send_slot, send_elems)?
+        for v in part { gathered.push(v) }
+    }
+    broadcast_to_handles(handles, recv_slot, gathered)?
+}
+
+/// Reduces `send_node` across all local `sessions` (`op`) and scatters rank shards into `recv_node`.
+pub fn ProcessGroup.reduce_scatter_sessions(
+    pg: ProcessGroup,
+    mut sessions: Vec<Session>,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    validate_local_sessions(pg, sessions)?
+    let sb = plan_lookup(sessions[0].plan, send_node)?
+    let rb = plan_lookup(sessions[0].plan, recv_node)?
+    let send_slot = sb.slot
+    let recv_slot = rb.slot
+    let send_elems = heme.elements(sb.shape)?
+    let recv_elems = heme.elements(rb.shape)?
+    if send_elems != recv_elems * sessions.len() { fail heme.Error.IncompatibleShapes }
+    let handles = [s.handle for s in sessions]
+    for i in 0..sessions.len() { sessions[i].ready = 0 }
+    let rc = Native.collective_reduce_scatter(
+        0, handles, send_slot, recv_slot, collective_op_code(op),
+    )
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let all_sends: Vec<Vec<f32>> = Vec.with_capacity(handles.len())
+    for h in handles { all_sends.push(read_slot_vec(h, send_slot, send_elems)?) }
+    let shards = host_reduce_scatter_vecs(all_sends, recv_elems, op)?
+    for r in 0..handles.len() {
+        check_status(Native.write(handles[r], recv_slot, shards[r]))?
+    }
+}
+
+/// Exchanges equal-sized chunks of `send_node` across all local `sessions` into `recv_node`.
+pub fn ProcessGroup.alltoall_sessions(
+    pg: ProcessGroup,
+    mut sessions: Vec<Session>,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    validate_local_sessions(pg, sessions)?
+    let sb = plan_lookup(sessions[0].plan, send_node)?
+    let rb = plan_lookup(sessions[0].plan, recv_node)?
+    let send_slot = sb.slot
+    let recv_slot = rb.slot
+    let total_elems = heme.elements(sb.shape)?
+    let world = sessions.len()
+    if heme.elements(rb.shape)? != total_elems || total_elems % world != 0 {
+        fail heme.Error.IncompatibleShapes
+    }
+    let handles = [s.handle for s in sessions]
+    for i in 0..world { sessions[i].ready = 0 }
+    let rc = Native.collective_alltoall(0, handles, send_slot, recv_slot)
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let chunk = total_elems / world
+    let sends: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for h in handles { sends.push(read_slot_vec(h, send_slot, total_elems)?) }
+    for dst in 0..world {
+        let row = Vec.filled(total_elems, 0.0f32)
+        for src in 0..world {
+            for k in 0..chunk { row[src * chunk + k] = sends[src][dst * chunk + k] }
+        }
+        check_status(Native.write(handles[dst], recv_slot, row))?
+    }
+}
+
+/// Sends `node` point-to-point from local rank `src_rank` to `dst_rank` on device.
+pub fn ProcessGroup.send_local(
+    pg: ProcessGroup,
+    src_rank: i32,
+    session: Session,
+    node: heme.Node,
+    dst_rank: i32,
+) needs { Native } fails { Error, heme.Error } {
+    if !pg.is_local_group || pg.local_comms.is_empty() { fail Error.InvalidPlan }
+    if src_rank < 0 || src_rank >= pg.world || dst_rank < 0 || dst_rank >= pg.world {
+        fail Error.InvalidPlan
+    }
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    check_status(Native.collective_p2p_send(
+        pg.local_comms[src_rank.to_u64()], session.handle, slot_id, dst_rank,
+    ))?
+}
+
+/// Receives point-to-point data into `node` on local rank `dst_rank` from `src_rank` on device.
+pub fn ProcessGroup.recv_local(
+    pg: ProcessGroup,
+    dst_rank: i32,
+    mut session: Session,
+    node: heme.Node,
+    src_rank: i32,
+) needs { Native } fails { Error, heme.Error } {
+    if !pg.is_local_group || pg.local_comms.is_empty() { fail Error.InvalidPlan }
+    if src_rank < 0 || src_rank >= pg.world || dst_rank < 0 || dst_rank >= pg.world {
+        fail Error.InvalidPlan
+    }
+    let slot_id = plan_lookup(session.plan, node)?.slot
+    session.ready = 0
+    check_status(Native.collective_p2p_recv(
+        pg.local_comms[dst_rank.to_u64()], session.handle, slot_id, src_rank,
+    ))?
+}
+
+// --- Internal low-level P2P transfer helpers for Pipeline / Ring Attention ---
+
+priv fn pg_p2p_transfer_slot(
+    pg: ProcessGroup,
+    src_rank: u64,
+    src_handle: u64,
+    src_slot: u64,
+    dst_rank: u64,
+    dst_handle: u64,
+    dst_slot: u64,
+    elems: u64,
+) needs { Native } fails { Error } {
+    if pg.is_local_group && !pg.local_comms.is_empty()
+        && src_rank < pg.local_comms.len()
+        && dst_rank < pg.local_comms.len() {
+        let rc_s = Native.collective_p2p_send(
+            pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
+        )
+        if rc_s == STATUS_OK {
+            let rc_r = Native.collective_p2p_recv(
+                pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
+            )
+            if rc_r == STATUS_OK { return }
+            if rc_r != STATUS_UNSUPPORTED { check_status(rc_r)? }
+        } else if rc_s != STATUS_UNSUPPORTED {
+            check_status(rc_s)?
+        }
+    }
+    let tmp = read_slot_vec(src_handle, src_slot, elems)?
+    check_status(Native.write(dst_handle, dst_slot, tmp))?
+}

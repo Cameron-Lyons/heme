@@ -1,9 +1,10 @@
-/// ZeRO Stage 1 optimizer-state sharded distributed GPU session (`Zero1DistributedSession`).
+/// ZeRO Stage 1 optimizer-state sharded distributed GPU session (`Zero1DistributedSession`),
+/// using device-side ABI v4 `collective_reduce_scatter` + `collective_allgather` with host fallback.
 namespace heme.cuda
 
 /// Data-parallel session implementing ZeRO Stage 1 optimizer-state sharding:
 /// each rank `r` owns optimizer state and executes parameter updates ONLY for its `1/W`
-/// shard of parameters (`pi % W == r`), then broadcasts updated weights back to all replicas.
+/// shard of parameters (`pi % W == r`), synchronizing via device-side `ReduceScatter` + `AllGather`.
 pub linear struct Zero1DistributedSession {
     priv handles: Vec<u64>
     priv devices: Vec<i32>
@@ -11,6 +12,7 @@ pub linear struct Zero1DistributedSession {
     priv loss: heme.Node
     priv param_nodes: Vec<heme.Node>
     priv grad_nodes: Vec<heme.Node>
+    priv param_elems: Vec<u64>
     priv aux_updates: Vec<heme.Update>
     priv rng_counters: Vec<heme.Node>
     priv mode_node: Option<heme.Node>
@@ -21,7 +23,10 @@ pub linear struct Zero1DistributedSession {
     priv param_owner: Vec<u64>
     priv param_opt_slot: Vec<u64>
     priv grad_opt_slot: Vec<u64>
+    priv param_shard_offset: Vec<u64>
     priv owned_counts: Vec<u64>
+    // Flat collective staging buffer for device-side ReduceScatter + AllGather.
+    priv comm_buf: FlatCollectiveBuf
 }
 
 /// Opens a ZeRO-1 sharded distributed session across `devices` (`1/W` optimizer state per rank).
@@ -42,7 +47,7 @@ pub fn Zero1DistributedSession.open(
     let world = devices.len()
     let loss_sink = ensure_sink(mut g, loss)?
     let param_elems = [heme.elements(t.shape())? for t in init_params]
-    let plan = build_plan(g)?
+    let plan = compile_plan(g, options)?
     let handles = open_replicas(g, plan, path, devices, options)?
     let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
     errdefer {
@@ -55,18 +60,24 @@ pub fn Zero1DistributedSession.open(
     let param_owner = Vec.from_fn(n_params) { pi => pi % world }
     let param_opt_slot = Vec.filled(n_params, 0u64)
     let grad_opt_slot = Vec.filled(n_params, 0u64)
+    let param_shard_offset = Vec.filled(n_params, 0u64)
     let owned_counts = Vec.filled(world, 0u64)
+    let max_shard_elems: u64 = 1
     let local_cfg = sharded_local_config(config)
 
     for r in 0..world {
         let shard_indices: Vec<u64> = []
         let shard_tensors: Vec<heme.Tensor> = []
+        let rank_off: u64 = 0
         for pi in 0..n_params {
             if param_owner[pi] == r {
                 shard_indices.push(pi)
                 shard_tensors.push(init_params[pi].clone())
+                param_shard_offset[pi] = rank_off
+                rank_off += param_elems[pi]
             }
         }
+        if rank_off > max_shard_elems { max_shard_elems = rank_off }
         owned_counts[r] = shard_indices.len()
         if shard_tensors.is_empty() {
             opts.push(empty_surrogate_opt())
@@ -83,6 +94,7 @@ pub fn Zero1DistributedSession.open(
         opts.push(move surr)
     }
 
+    let comm_buf = open_flat_collective_buf(path, devices, max_shard_elems)?
     Zero1DistributedSession {
         handles,
         devices: devices.to_vec(),
@@ -90,6 +102,7 @@ pub fn Zero1DistributedSession.open(
         loss: loss_sink,
         param_nodes,
         grad_nodes,
+        param_elems,
         aux_updates,
         rng_counters,
         mode_node: g.mode_node(),
@@ -99,12 +112,15 @@ pub fn Zero1DistributedSession.open(
         param_owner,
         param_opt_slot,
         grad_opt_slot,
+        param_shard_offset,
         owned_counts,
+        comm_buf,
     }
 }
 
 pub fn Zero1DistributedSession.close(move s: Zero1DistributedSession) needs { Native } {
-    let Zero1DistributedSession { handles, opts, .. } = s
+    let Zero1DistributedSession { handles, opts, comm_buf, .. } = s
+    close_flat_collective_buf(comm_buf)
     close_surrogate_opts(opts)
     close_handles(handles)
 }
@@ -144,12 +160,68 @@ pub fn Zero1DistributedSession.assign_all(
     }
 }
 
+priv fn zero1_reduce_scatter_grads(
+    s: Zero1DistributedSession,
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    let world = s.handles.len()
+    let shard_len = s.comm_buf.shard_elems
+    let full_len = s.comm_buf.full_elems
+    let n_params = s.param_nodes.len()
+
+    // Pack each replica's gradients in owner-grouped order `[owner * shard_len + offset]`.
+    let rank_full: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for r in 0..world {
+        let flat = Vec.filled(full_len, 0.0f32)
+        for pi in 0..n_params {
+            let gslot = slot(s.plan, s.grad_nodes[pi])
+            let gvec = read_slot_vec(s.handles[r], gslot, s.param_elems[pi])?
+            let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
+            for j in 0..gvec.len() { flat[base + j] = gvec[j] }
+        }
+        rank_full.push(move flat)
+    }
+
+    // Device-side ReduceScatter (MEAN) delivers each rank's owned gradient shard cleanly.
+    let shards = flat_reduce_scatter(s.comm_buf, rank_full, .Mean)?
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
+    for pi in 0..n_params {
+        let owner = s.param_owner[pi]
+        let off = s.param_shard_offset[pi]
+        let len = s.param_elems[pi]
+        grads.push(shards[owner].view_of()[off..off + len].to_vec())
+    }
+    check_grads_finite(grads)?
+    grads
+}
+
+priv fn zero1_reduce_aux_and_rng(
+    s: Zero1DistributedSession,
+) -> ReplicaAuxRng needs { Native } fails { Error, heme.Error } {
+    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_updates.len())
+    let aux_target_slots: Vec<u64> = Vec.with_capacity(s.aux_updates.len())
+    for u in s.aux_updates {
+        let sstep = plan_lookup(s.plan, u.source)?
+        let tstep = plan_lookup(s.plan, u.target)?
+        aux_bufs.push(allreduce_slot_to_host(s.handles, sstep.slot, heme.elements(sstep.shape)?)?)
+        aux_target_slots.push(tstep.slot)
+    }
+    check_grads_finite(aux_bufs)?
+
+    let rng_slots = [slot(s.plan, n) for n in s.rng_counters]
+    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
+    if !rng_slots.is_empty() {
+        for h in s.handles {
+            next_rngs.push(read_next_rng_values(h, rng_slots)?)
+        }
+    }
+    ReplicaAuxRng { aux_bufs, aux_target_slots, rng_slots, next_rngs }
+}
+
 priv fn zero1_prepare_and_stage(
     mut s: Zero1DistributedSession,
 ) -> Option<ReplicaAuxRng> needs { Native } fails { Error, heme.Error } {
-    let ReducedReplicaStep { grads, aux_rng } = reduce_replica_grads_and_aux(
-        s.handles, s.plan, s.grad_nodes, s.aux_updates, s.rng_counters,
-    )?
+    let grads = zero1_reduce_scatter_grads(s)?
+    let aux_rng = zero1_reduce_aux_and_rng(s)?
     let HostAccumResult { should_step, next_acc, step_grads } = host_accum_prepare(s.accum, move grads)?
     if !should_step {
         host_accum_commit_pending(mut s.accum, move next_acc)
@@ -168,19 +240,37 @@ priv fn zero1_finish_step(
     aux_rng: ReplicaAuxRng,
 ) needs { Native } fails { Error, heme.Error } {
     host_accum_reset(mut s.accum)
+    let world = s.handles.len()
+    let shard_len = s.comm_buf.shard_elems
+    let rank_shards: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for r in 0..world {
+        let sh = Vec.filled(shard_len, 0.0f32)
+        for pi in 0..s.param_nodes.len() {
+            if s.param_owner[pi] == r {
+                let updated = read_slot_vec(
+                    s.opts[r].handle, s.param_opt_slot[pi], s.param_elems[pi],
+                )?
+                let off = s.param_shard_offset[pi]
+                for j in 0..updated.len() { sh[off + j] = updated[j] }
+            }
+        }
+        rank_shards.push(move sh)
+    }
+
+    // Device-side AllGather reconstructs all updated weights across all ranks.
+    let gathered = flat_allgather(s.comm_buf, rank_shards)?
     for pi in 0..s.param_nodes.len() {
         let pstep = plan_lookup(s.plan, s.param_nodes[pi])?
-        let owner = s.param_owner[pi]
-        let updated = read_slot_vec(
-            s.opts[owner].handle, s.param_opt_slot[pi], heme.elements(pstep.shape)?,
-        )?
-        broadcast_to_handles(s.handles, pstep.slot, updated)?
+        let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
+        let len = s.param_elems[pi]
+        broadcast_to_handles(s.handles, pstep.slot, gathered.view_of()[base..base + len])?
     }
     commit_replica_aux_and_rng(s.handles, aux_rng)?
 }
 
-/// Runs one ZeRO-1 sharded training step: forward+backward on all replicas, reduce-scatter
-/// gradients to owning ranks, sharded optimizer step per rank, and AllGather updated weights.
+/// Runs one ZeRO-1 sharded training step: forward+backward on all replicas, device-side
+/// reduce-scatter of gradients to owning ranks, sharded optimizer step per rank, and
+/// device-side AllGather of updated weights.
 pub fn Zero1DistributedSession.train_step(
     mut s: Zero1DistributedSession,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
