@@ -1,0 +1,381 @@
+// Fused DAG task representation and schedule liveness, forwarding, and elision state.
+#pragma once
+
+#include "predicates.cuh"
+#include "../gemm.hpp"
+#include "../gemm_lt.cuh"
+#include "../launch.cuh"
+#include <functional>
+#include <vector>
+
+namespace heme {
+
+// --- Fused DAG task representation ---
+
+struct FusedTask {
+    std::vector<uint64_t> reads;
+    std::vector<uint64_t> writes;
+    bool stream0_only = false;
+    std::function<int(cudaStream_t, unsigned)> run;
+};
+
+// --- Schedule liveness, forwarding, transpose elision, and validation tracking ---
+
+struct FlashAttnMatch {
+    uint64_t end_slot = 0;
+    uint64_t q_in = 0, k_in = 0, v_in = 0, scale_slot = 0, mask_slot = 0, out_slot = 0;
+    uint32_t B = 0, H = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
+    bool has_mask = false;
+    bool interleaved = false;
+    std::vector<uint64_t> all_writes;
+    std::vector<uint64_t> elided;
+};
+
+struct ScheduleState {
+    const Slot *slots;
+    uint64_t count;
+    bool training;
+    bool elide_dead;
+    uint64_t objective;
+    cublasHandle_t blas;
+    CublasLtEngine *lt;
+    double *reduce_scratch;
+    int *invalid;
+
+    std::vector<uint64_t> eff_a;
+    std::vector<uint64_t> eff_b;
+    std::vector<uint64_t> last_user;
+    std::vector<uint32_t> use_count;
+    std::vector<uint8_t> is_update_src;
+    std::vector<uint8_t> checked;
+    std::vector<uint8_t> elide_transpose;
+    std::vector<uint8_t> elide_op;
+    std::vector<uint8_t> elided_slots;
+    std::vector<int> flash_match_idx;
+    std::vector<FlashAttnMatch> flash_matches;
+    std::vector<FusedTask> tasks;
+
+    static bool has_b(const HemeSpec &sp) {
+        return sp.op == HE_MATMUL || (sp.op >= HE_ADD && sp.op <= HE_DIV);
+    }
+
+    ScheduleState(const Slot *slots, uint64_t count, bool training, bool elide_dead,
+                  const Update *updates, size_t changes, uint64_t objective,
+                  cublasHandle_t blas, CublasLtEngine *lt,
+                  double *reduce_scratch, int *invalid)
+        : slots(slots), count(count), training(training), elide_dead(elide_dead),
+          objective(objective), blas(blas), lt(lt),
+          reduce_scratch(reduce_scratch), invalid(invalid) {
+        eff_a.resize(count, 0);
+        eff_b.resize(count, 0);
+        elide_transpose.assign(count, 0);
+        elide_op.assign(count, 0);
+        elided_slots.assign(count, 0);
+        flash_match_idx.assign(count, -1);
+        for (uint64_t j = 0; j < count; ++j) {
+            eff_a[j] = slots[j].spec.a;
+            eff_b[j] = slots[j].spec.b;
+        }
+        if (!elide_dead) return;
+
+        is_update_src.assign(count, 0);
+        checked.assign(count, 0);
+        if (training) {
+            for (size_t u = 0; u < changes; ++u) is_update_src[updates[u].source] = 1;
+        }
+
+        // Initial raw use counts so forward-fast never elides a graph sink.
+        std::vector<uint32_t> raw_uses(count, 0);
+        for (uint64_t j = 0; j < count; ++j) {
+            const auto &sp = slots[j].spec;
+            if (sp.op == HE_LEAF) continue;
+            ++raw_uses[sp.a];
+            if (has_b(sp)) ++raw_uses[sp.b];
+        }
+        auto can_elide_slot = [&](uint64_t j) -> bool {
+            if (training) return j != objective && !is_update_src[j];
+            return raw_uses[j] > 0 && j + 1 < count;
+        };
+
+        // Pre-pass 1: forward positive(pre_relu) -> positive(relu(pre_relu)),
+        // CSE duplicate exp(log_softmax), and cancel double transposes transpose(transpose(x)) -> x.
+        std::vector<uint64_t> relu_of(count, count);
+        std::vector<uint64_t> exp_of(count, count);
+        std::vector<uint64_t> alias_of(count, count);
+        for (uint64_t j = 0; j < count; ++j) {
+            const auto &sp = slots[j].spec;
+            if (sp.op == HE_LEAF) continue;
+            if (alias_of[eff_a[j]] < j) eff_a[j] = alias_of[eff_a[j]];
+            if (has_b(sp) && alias_of[eff_b[j]] < j) eff_b[j] = alias_of[eff_b[j]];
+            if (sp.op == HE_RELU && sp.rank == 0) {
+                relu_of[eff_a[j]] = j;
+            } else if (sp.op == HE_POSITIVE && sp.rank == 0 && relu_of[eff_a[j]] < j) {
+                eff_a[j] = relu_of[eff_a[j]];
+            } else if (sp.op == HE_EXP && sp.rank == 0) {
+                if (exp_of[eff_a[j]] < j && can_elide_slot(j)) {
+                    alias_of[j] = exp_of[eff_a[j]];
+                    elide_op[j] = 1;
+                    elided_slots[j] = 1;
+                } else {
+                    exp_of[eff_a[j]] = j;
+                }
+            } else if (can_elide_slot(j)) {
+                uint64_t tb2 = 0, tr2 = 0, tc2 = 0;
+                if (match_transpose_spec(sp, tb2, tr2, tc2)) {
+                    const uint64_t src1 = eff_a[j];
+                    uint64_t tb1 = 0, tr1 = 0, tc1 = 0;
+                    if (match_transpose_spec(slots[src1].spec, tb1, tr1, tc1) &&
+                        tb1 == tb2 && tr1 == tc2 && tc1 == tr2) {
+                        alias_of[j] = eff_a[src1];
+                        elide_op[j] = 1;
+                        elided_slots[j] = 1;
+                    }
+                }
+            }
+        }
+
+        auto recompute_liveness = [&]() {
+            last_user.assign(count, 0);
+            use_count.assign(count, 0);
+            for (uint64_t j = 0; j < count; ++j) {
+                const auto &sp = slots[j].spec;
+                if (sp.op == HE_LEAF || elide_op[j]) continue;
+                const uint64_t a = eff_a[j];
+                if (j > last_user[a]) last_user[a] = j;
+                ++use_count[a];
+                if (has_b(sp)) {
+                    const uint64_t b = eff_b[j];
+                    if (j > last_user[b]) last_user[b] = j;
+                    ++use_count[b];
+                }
+            }
+        };
+        recompute_liveness();
+
+        // Pre-pass 2: elide 2D / batched-2D transposes consumed exclusively by compatible matmuls.
+        for (uint64_t t = 0; t < count; ++t) {
+            if (!can_elide_slot(t) || use_count[t] == 0 || elide_op[t]) continue;
+            uint64_t tb = 0, tr = 0, tc = 0;
+            if (!match_transpose_spec(slots[t].spec, tb, tr, tc)) continue;
+            if (slots[t].spec.count != tb * tr * tc) continue;
+
+            bool ok = true;
+            for (uint64_t j = t + 1; j <= last_user[t] && ok; ++j) {
+                const auto &sp = slots[j].spec;
+                if (sp.op == HE_LEAF || elide_op[j]) continue;
+                const bool uses_a = (eff_a[j] == t);
+                const bool uses_b = has_b(sp) && (eff_b[j] == t);
+                if (!uses_a && !uses_b) continue;
+                if (sp.op != HE_MATMUL) {
+                    ok = false;
+                    break;
+                }
+                const uint64_t dst_size = sp.rows * sp.cols;
+                const uint64_t mm_batches = sp.count / dst_size;
+                const auto layout = mm_batches == 1 ? BatchLayout::Paired : batch_layout(sp);
+                if (uses_a) {
+                    const bool shape_ok = (tr == sp.rows && tc == sp.inner);
+                    const bool batch_ok = (tb == 1 && mm_batches == 1) ||
+                                          (tb == mm_batches && layout == BatchLayout::Paired);
+                    if (!shape_ok || !batch_ok) ok = false;
+                }
+                if (uses_b) {
+                    const bool shape_ok = (tr == sp.inner && tc == sp.cols);
+                    const bool batch_ok =
+                        (tb == 1 && (mm_batches == 1 || layout == BatchLayout::SharedRight)) ||
+                        (tb == mm_batches && layout == BatchLayout::Paired);
+                    if (!shape_ok || !batch_ok) ok = false;
+                }
+            }
+            if (ok) {
+                elide_transpose[t] = 1;
+                elided_slots[t] = 1;
+                const uint64_t src = eff_a[t];
+                if (last_user[t] > last_user[src]) last_user[src] = last_user[t];
+                use_count[src] += use_count[t];
+            }
+        }
+
+        // Pre-pass 3 (forward-fast): detect FlashAttention blocks (scores = Q @ K^T -> scale ->
+        // [mask] -> log_softmax -> exp -> probs @ V [-> permute_0213]) and elide Q/K/V permutes!
+        if (!training) {
+            for (uint64_t i = 0; i < count; ++i) {
+                if (elide_op[i] || elide_transpose[i]) continue;
+                const auto &s_sc = slots[i].spec;
+                if (s_sc.op != HE_MATMUL) continue;
+                const uint64_t Dh = s_sc.inner;
+                if (Dh != 32 && Dh != 64) continue;
+                const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
+                // Below Tk=256, scores fit in L2 and cuBLAS+elided softmax outruns FP32 FlashAttention.
+                if (Tk < 256) continue;
+                const uint64_t batches = s_sc.count / (Tq * Tk);
+                if (batches == 0 || (batches > 1 && batch_layout(s_sc) != BatchLayout::Paired))
+                    continue;
+                const uint64_t raw_a = eff_a[i], raw_b = eff_b[i];
+                if (elide_transpose[raw_a] || !elide_transpose[raw_b]) continue;
+                const uint64_t q_slot = raw_a;
+                const uint64_t k_slot = eff_a[raw_b];
+
+                const uint64_t n_sc = next_op(i + 1);
+                if (n_sc >= count) continue;
+                const auto &sp_sc = slots[n_sc].spec;
+                if (sp_sc.op != HE_MUL || sp_sc.rank != 1 || sp_sc.left[0] != 1 ||
+                    sp_sc.right[0] != 0 || eff_a[n_sc] != i || sp_sc.count != s_sc.count) {
+                    continue;
+                }
+                const uint64_t scale_slot = sp_sc.b;
+
+                uint64_t cur = next_op(n_sc + 1);
+                if (cur >= count) continue;
+                bool has_mask = false;
+                uint64_t mask_slot = 0, masked_slot = 0, mask_rows = 1;
+                uint64_t ls_slot = cur;
+                if (slots[cur].spec.op == HE_ADD && eff_a[cur] == n_sc &&
+                    slots[cur].spec.count == s_sc.count) {
+                    const auto &sm = slots[cur].spec;
+                    if (is_row_bcast_vec4(sm, HE_ADD, slots[n_sc].data, slots[sm.b].data,
+                                          slots[cur].data) &&
+                        sm.dims[1] % Tk == 0) {
+                        mask_rows = sm.dims[1] / Tk;
+                    } else if (is_flat_binary_op(sm, HE_ADD, s_sc.count)) {
+                        mask_rows = batches * Tq;
+                    } else {
+                        continue;
+                    }
+                    has_mask = true;
+                    mask_slot = sm.b;
+                    masked_slot = cur;
+                    ls_slot = next_op(cur + 1);
+                }
+                if (ls_slot >= count) continue;
+                const auto &sp_ls = slots[ls_slot].spec;
+                if (sp_ls.op != HE_LOG_SOFTMAX || eff_a[ls_slot] != (has_mask ? masked_slot : n_sc) ||
+                    sp_ls.inner != 1 || sp_ls.cols != Tk || sp_ls.count != s_sc.count) {
+                    continue;
+                }
+                const uint64_t exp_slot = next_op(ls_slot + 1);
+                const uint64_t hd_slot = exp_slot < count ? next_op(exp_slot + 1) : count;
+                if (hd_slot >= count) continue;
+                if (!is_flat_unary_op(slots[exp_slot].spec, HE_EXP, s_sc.count) ||
+                    eff_a[exp_slot] != ls_slot) {
+                    continue;
+                }
+                const auto &sp_hd = slots[hd_slot].spec;
+                if (sp_hd.op != HE_MATMUL || eff_a[hd_slot] != exp_slot ||
+                    elide_transpose[eff_b[hd_slot]] || sp_hd.rows != Tq ||
+                    sp_hd.inner != Tk || sp_hd.cols != Dh ||
+                    sp_hd.count != batches * Tq * Dh ||
+                    (batches > 1 && batch_layout(sp_hd) != BatchLayout::Paired)) {
+                    continue;
+                }
+                const uint64_t v_slot = eff_b[hd_slot];
+
+                // Check if Q, K, V came from single-use permute_0213 and heads goes to permute_0213!
+                bool interleaved = false;
+                uint64_t out_slot = hd_slot, end_slot = hd_slot;
+                uint64_t q_in = q_slot, k_in = k_slot, v_in = v_slot;
+                uint32_t B_dim = static_cast<uint32_t>(batches), H_dim = 1;
+
+                const uint64_t mg_slot = next_op(hd_slot + 1);
+                if (mg_slot < count) {
+                    uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
+                    if (match_permute_0213_spec(slots[q_slot].spec, q0, q1, q2, q3) &&
+                        match_permute_0213_spec(slots[k_slot].spec, k0, k1, k2, k3) &&
+                        match_permute_0213_spec(slots[v_slot].spec, v0, v1, v2, v3) &&
+                        match_permute_0213_spec(slots[mg_slot].spec, m0, m1, m2, m3) &&
+                        eff_a[mg_slot] == hd_slot &&
+                        q0 * q1 == batches && q2 == Tq && q3 == Dh &&
+                        k0 == q0 && k1 == q1 && k2 == Tk && k3 == Dh &&
+                        v0 == q0 && v1 == q1 && v2 == Tk && v3 == Dh &&
+                        m0 == q0 && m1 == Tq && m2 == q1 && m3 == Dh &&
+                        use_count[q_slot] == 1 && use_count[k_slot] == 2 && use_count[v_slot] == 1 &&
+                        can_elide_slot(q_slot) && can_elide_slot(k_slot) &&
+                        can_elide_slot(v_slot) && dead_after(hd_slot, mg_slot)) {
+                        // Note: k_slot had use_count == 1 (from K_t) + 1 (propagated from elide_transpose[K_t]) == 2!
+                        interleaved = true;
+                        B_dim = static_cast<uint32_t>(q0);
+                        H_dim = static_cast<uint32_t>(q1);
+                        q_in = eff_a[q_slot];
+                        k_in = eff_a[k_slot];
+                        v_in = eff_a[v_slot];
+                        out_slot = mg_slot;
+                        end_slot = mg_slot;
+                    }
+                }
+
+                if (!dead_after(i, end_slot) || !dead_after(n_sc, end_slot) ||
+                    (has_mask && !dead_after(masked_slot, end_slot)) ||
+                    !dead_after(ls_slot, end_slot) || !dead_after(exp_slot, end_slot)) {
+                    continue;
+                }
+
+                FlashAttnMatch fm;
+                fm.end_slot = end_slot;
+                fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
+                fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = out_slot;
+                fm.B = B_dim; fm.H = H_dim;
+                fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
+                fm.Dh = static_cast<uint32_t>(Dh);
+                fm.mask_rows = static_cast<uint32_t>(mask_rows);
+                fm.has_mask = has_mask;
+                fm.interleaved = interleaved;
+                fm.all_writes = {i, n_sc};
+                fm.elided = {i, n_sc};
+                if (has_mask) { fm.all_writes.push_back(masked_slot); fm.elided.push_back(masked_slot); }
+                fm.all_writes.push_back(ls_slot); fm.elided.push_back(ls_slot);
+                fm.all_writes.push_back(exp_slot); fm.elided.push_back(exp_slot);
+                fm.all_writes.push_back(hd_slot);
+                if (interleaved) {
+                    fm.elided.push_back(hd_slot);
+                    fm.all_writes.push_back(mg_slot);
+                    elide_op[q_slot] = 1; elided_slots[q_slot] = 1;
+                    elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
+                    elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
+                    if (end_slot > last_user[q_in]) last_user[q_in] = end_slot;
+                    if (end_slot > last_user[k_in]) last_user[k_in] = end_slot;
+                    if (end_slot > last_user[v_in]) last_user[v_in] = end_slot;
+                }
+                flash_match_idx[i] = static_cast<int>(flash_matches.size());
+                flash_matches.push_back(std::move(fm));
+                i = end_slot;
+            }
+        }
+    }
+
+    uint64_t next_op(uint64_t pos) const {
+        while (pos < count && (slots[pos].spec.op == HE_LEAF || elide_transpose[pos] || elide_op[pos]))
+            ++pos;
+        return pos;
+    }
+
+    bool dead_after(uint64_t slot_id, uint64_t end_slot) const {
+        if (!elide_dead) return false;
+        if (training) {
+            return slot_id != objective && !is_update_src[slot_id] && last_user[slot_id] <= end_slot;
+        }
+        return use_count[slot_id] > 0 && slot_id + 1 < count && last_user[slot_id] <= end_slot;
+    }
+
+    bool elide_if_dead(uint64_t slot_id, uint64_t end_slot) {
+        if (!dead_after(slot_id, end_slot)) return false;
+        elided_slots[slot_id] = 1;
+        return true;
+    }
+
+    bool consume_update_check(uint64_t slot_id) {
+        if (!training || !is_update_src[slot_id]) return false;
+        checked[slot_id] = 1;
+        return true;
+    }
+
+    void add_read(FusedTask &task, uint64_t s) const {
+        if (slots[s].spec.op == HE_LEAF) return;
+        for (uint64_t r : task.reads)
+            if (r == s) return;
+        task.reads.push_back(s);
+    }
+
+    void emit(FusedTask &&task) { tasks.push_back(std::move(task)); }
+};
+
+} // namespace heme

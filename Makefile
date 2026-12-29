@@ -26,15 +26,30 @@ KERNEL_HEADERS := \
 	$(NATIVE)/kernels/common.cuh \
 	$(NATIVE)/kernels/elementwise.cuh \
 	$(NATIVE)/kernels/reduce.cuh \
-	$(NATIVE)/kernels/fused.cuh
+	$(NATIVE)/kernels/softmax.cuh \
+	$(NATIVE)/kernels/layernorm.cuh \
+	$(NATIVE)/kernels/attention.cuh \
+	$(NATIVE)/kernels/fused.cuh \
+	$(NATIVE)/kernels/mlp2.cuh \
+	$(NATIVE)/kernels/optimizer.cuh
+FUSION_HEADERS := \
+	$(NATIVE)/fusion.cuh \
+	$(NATIVE)/fusion/predicates.cuh \
+	$(NATIVE)/fusion/state.cuh \
+	$(NATIVE)/fusion/layers.cuh \
+	$(NATIVE)/fusion/matmul.cuh \
+	$(NATIVE)/fusion/ops.cuh \
+	$(NATIVE)/fusion/optimizers.cuh \
+	$(NATIVE)/fusion/mlp2.cuh
 CUDA_HEADERS := \
 	$(CORE_HEADERS) \
 	$(KERNEL_HEADERS) \
+	$(FUSION_HEADERS) \
 	$(NATIVE)/gemm.hpp \
 	$(NATIVE)/gemm_lt.cuh \
 	$(NATIVE)/launch.cuh \
 	$(NATIVE)/graph_cache.hpp \
-	$(NATIVE)/fusion.cuh
+	$(NATIVE)/dag.cuh
 
 # --- Targets ---
 .PHONY: help test bench cuda cuda-toolkit test-native test-kernels test-cuda \

@@ -120,7 +120,7 @@ and [CUDA setup](docs/cuda.md).
 heme/                     Core pure-Blood library (`heme` package)
 ├── error.blood           Unified recoverable error taxonomy
 ├── tensor/               Dense f32 storage, strides, elementwise, reductions, SIMD GEMM, sliding windows
-├── graph/                Static graph IR, primitive op builders, CPU evaluator, reverse-mode autodiff
+├── graph/                Static graph IR, op builders, reverse-mode autodiff, CPU plan/fusion/runtime, SIMD fused kernels
 ├── nn/                   Linear, LayerNorm, Conv2d, AvgPool2d, SelfAttention, Sequential, losses
 ├── train/                SGD/Adam/AdamW optimizers and SafeTensors checkpoints
 └── property_tests.blood  Randomized cross-subsystem property tests
@@ -131,7 +131,7 @@ cuda/                     Optional NVIDIA GPU backend (`heme.cuda` package)
 ├── lower.blood           Graph-to-HemeSpec schedule lowering
 ├── session.blood         Linear GPU session lifecycle and host transfers
 ├── bridge.c              Thin C11 dlopen/dlsym loader
-├── native/               CUDA runtime, cuBLAS dispatch, Graph replay, fusion passes and modular kernels/
+├── native/               CUDA runtime, cuBLAS/cuBLASLt dispatch, DAG scheduler, Graph cache, fusion/ and kernels/
 └── tests/                Host-side reference backend, cuBLAS layout and C++20 kernel tests
 
 examples/                 Runnable demos, CPU benchmarks and CPU–GPU parity harness

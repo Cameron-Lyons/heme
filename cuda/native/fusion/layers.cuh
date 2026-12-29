@@ -1,0 +1,580 @@
+// CUDA peephole fusion passes for LayerNorm, Softmax, and FlashAttention.
+#pragma once
+
+#include "state.cuh"
+
+namespace heme {
+
+// --- LayerNorm fusion passes ---
+
+// Fuse full LayerNorm (all 9 ops) into a single zero-spill register-cached kernel.
+inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
+    const auto &s0 = st.slots[i].spec;
+    if (s0.op != HE_MEAN || s0.inner != 1 || (s0.cols & 3) != 0 ||
+        s0.cols < 4 || s0.cols > 2048) {
+        return false;
+    }
+    const uint64_t rows = s0.count, cols = s0.cols;
+    const uint64_t x_slot = st.eff_a[i];
+    if (!aligned16(st.slots[x_slot].data)) return false;
+
+    uint64_t idx[9];
+    idx[0] = i;
+    for (unsigned k = 1; k < 9; ++k) {
+        idx[k] = st.next_op(idx[k - 1] + 1);
+        if (idx[k] >= st.count) return false;
+    }
+    const auto &s1 = st.slots[idx[1]].spec;
+    const auto &s2 = st.slots[idx[2]].spec;
+    const auto &s3 = st.slots[idx[3]].spec;
+    const auto &s4 = st.slots[idx[4]].spec;
+    const auto &s5 = st.slots[idx[5]].spec;
+    const auto &s6 = st.slots[idx[6]].spec;
+    const auto &s7 = st.slots[idx[7]].spec;
+    const auto &s8 = st.slots[idx[8]].spec;
+
+    const uint64_t total = rows * cols;
+    const bool sub_ok =
+        (rows == 1 ? is_right_scalar_op(s1, HE_SUB, total)
+                   : is_col_bcast_vec4(s1, HE_SUB, st.slots[x_slot].data, st.slots[idx[1]].data) &&
+                         s1.dims[0] == rows && s1.dims[1] == cols) &&
+        s1.a == x_slot && s1.b == idx[0];
+    const bool div_ok =
+        (rows == 1 ? is_right_scalar_op(s6, HE_DIV, total)
+                   : is_col_bcast_vec4(s6, HE_DIV, st.slots[idx[1]].data, st.slots[idx[6]].data) &&
+                         s6.dims[0] == rows && s6.dims[1] == cols) &&
+        s6.a == idx[1] && s6.b == idx[5];
+    const bool mul_ok = is_row_bcast_2d(s7, HE_MUL, rows, cols) && s7.a == idx[6];
+    const bool add_ok = is_row_bcast_2d(s8, HE_ADD, rows, cols) && s8.a == idx[7];
+    if (!sub_ok || !div_ok || !mul_ok || !add_ok) return false;
+    if (!is_flat_unary_op(s2, HE_SQUARE, total) || s2.a != idx[1]) return false;
+    if (s3.op != HE_MEAN || s3.a != idx[2] || s3.count != rows || s3.cols != cols || s3.inner != 1)
+        return false;
+    if (!is_right_scalar_op(s4, HE_ADD, rows) || s4.a != idx[3]) return false;
+    if (!is_flat_unary_op(s5, HE_SQRT, rows) || s5.a != idx[4]) return false;
+
+    const uint64_t eps_slot = s4.b, gamma_slot = s7.b, beta_slot = s8.b;
+    const float *x_ptr = st.slots[x_slot].data;
+    const float *eps_ptr = st.slots[eps_slot].data;
+    const float *gamma_ptr = st.slots[gamma_slot].data;
+    const float *beta_ptr = st.slots[beta_slot].data;
+    float *mean_out = st.elide_if_dead(idx[0], idx[8]) ? nullptr : st.slots[idx[0]].data;
+    float *centered_out = st.elide_if_dead(idx[1], idx[8]) ? nullptr : st.slots[idx[1]].data;
+    float *sq_out = st.elide_if_dead(idx[2], idx[8]) ? nullptr : st.slots[idx[2]].data;
+    float *var_out = st.elide_if_dead(idx[3], idx[8]) ? nullptr : st.slots[idx[3]].data;
+    float *stab_out = st.elide_if_dead(idx[4], idx[8]) ? nullptr : st.slots[idx[4]].data;
+    float *dev_out = st.elide_if_dead(idx[5], idx[8]) ? nullptr : st.slots[idx[5]].data;
+    float *norm_out = st.elide_if_dead(idx[6], idx[8]) ? nullptr : st.slots[idx[6]].data;
+    float *scaled_out = st.elide_if_dead(idx[7], idx[8]) ? nullptr : st.slots[idx[7]].data;
+    float *out = st.slots[idx[8]].data;
+
+    if (!aligned16(gamma_ptr) || !aligned16(beta_ptr) || !aligned16(out) ||
+        (centered_out && !aligned16(centered_out)) || (sq_out && !aligned16(sq_out)) ||
+        (norm_out && !aligned16(norm_out)) || (scaled_out && !aligned16(scaled_out))) {
+        return false;
+    }
+
+    FusedTask task;
+    st.add_read(task, x_slot);
+    st.add_read(task, eps_slot);
+    st.add_read(task, gamma_slot);
+    st.add_read(task, beta_slot);
+    for (unsigned k = 0; k < 9; ++k) task.writes.push_back(idx[k]);
+    task.run = [=](cudaStream_t stream, unsigned) {
+        launch_layernorm_full_vec4(stream, rows, cols, x_ptr, eps_ptr, gamma_ptr, beta_ptr,
+                                   mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
+                                   norm_out, scaled_out, out);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = idx[8] + 1;
+    return true;
+}
+
+// Fuse full LayerNorm backward (d_beta, d_gamma, d_x — 21+ ops) into TWO parallel kernels!
+inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
+    if (!st.elide_dead) return false;
+    const auto &s0 = st.slots[i].spec;
+    if (s0.op != HE_SUM || s0.count != s0.inner) return false;
+
+    const uint64_t dy_slot = st.eff_a[i];
+    const uint64_t total = st.slots[dy_slot].spec.count;
+    // Collect leading-axis sum chain for d_beta
+    std::vector<uint64_t> db_chain = {i};
+    uint64_t rows = s0.cols;
+    uint64_t last_db = i;
+    while (true) {
+        const uint64_t nxt = st.next_op(last_db + 1);
+        if (nxt >= st.count) break;
+        const auto &sn = st.slots[nxt].spec;
+        if (sn.op != HE_SUM || st.eff_a[nxt] != last_db || sn.count != sn.inner) break;
+        rows *= sn.cols;
+        last_db = nxt;
+        db_chain.push_back(nxt);
+    }
+    const uint64_t cols = st.slots[last_db].spec.count;
+    if (rows < 2 || cols < 4 || cols > 2048 || (cols & 3) != 0 || rows * cols != total) return false;
+
+    // d_norm = mul(dy, gamma), dy_norm = mul(dy, norm)
+    const uint64_t s_dn = st.next_op(last_db + 1);
+    const uint64_t s_dyn = s_dn < st.count ? st.next_op(s_dn + 1) : st.count;
+    if (s_dyn >= st.count) return false;
+    const auto &sp_dn = st.slots[s_dn].spec;
+    const auto &sp_dyn = st.slots[s_dyn].spec;
+    if (!is_row_bcast_2d(sp_dn, HE_MUL, rows, cols) || st.eff_a[s_dn] != dy_slot) return false;
+    const uint64_t gamma_slot = st.eff_b[s_dn];
+    if (!is_flat_binary_op(sp_dyn, HE_MUL, total)) return false;
+    uint64_t norm_slot = 0;
+    if (st.eff_a[s_dyn] == dy_slot) norm_slot = st.eff_b[s_dyn];
+    else if (st.eff_b[s_dyn] == dy_slot) norm_slot = st.eff_a[s_dyn];
+    else return false;
+
+    // Collect leading-axis sum chain for d_gamma
+    const uint64_t dg0 = st.next_op(s_dyn + 1);
+    if (dg0 >= st.count || st.slots[dg0].spec.op != HE_SUM || st.eff_a[dg0] != s_dyn ||
+        st.slots[dg0].spec.count != st.slots[dg0].spec.inner) {
+        return false;
+    }
+    std::vector<uint64_t> dg_chain = {dg0};
+    uint64_t dg_rows = st.slots[dg0].spec.cols;
+    uint64_t last_dg = dg0;
+    while (true) {
+        const uint64_t nxt = st.next_op(last_dg + 1);
+        if (nxt >= st.count) break;
+        const auto &sn = st.slots[nxt].spec;
+        if (sn.op != HE_SUM || st.eff_a[nxt] != last_dg || sn.count != sn.inner) break;
+        dg_rows *= sn.cols;
+        last_dg = nxt;
+        dg_chain.push_back(nxt);
+    }
+    if (dg_rows != rows || st.slots[last_dg].spec.count != cols) return false;
+
+    // Next 17 non-leaf ops: k0..k16 computing d_x
+    uint64_t k[17];
+    uint64_t cur = st.next_op(last_dg + 1);
+    for (unsigned j = 0; j < 17; ++j) {
+        if (cur >= st.count) return false;
+        k[j] = cur;
+        cur = st.next_op(cur + 1);
+    }
+    const auto &sp0 = st.slots[k[0]].spec;
+    const auto &sp1 = st.slots[k[1]].spec;
+    const auto &sp2 = st.slots[k[2]].spec;
+    const auto &sp3 = st.slots[k[3]].spec;
+    const auto &sp4 = st.slots[k[4]].spec;
+    const auto &sp5 = st.slots[k[5]].spec;
+    const auto &sp6 = st.slots[k[6]].spec;
+    const auto &sp7 = st.slots[k[7]].spec;
+    const auto &sp8 = st.slots[k[8]].spec;
+    const auto &sp9 = st.slots[k[9]].spec;
+    const auto &sp10 = st.slots[k[10]].spec;
+    const auto &sp11 = st.slots[k[11]].spec;
+    const auto &sp12 = st.slots[k[12]].spec;
+    const auto &sp13 = st.slots[k[13]].spec;
+    const auto &sp14 = st.slots[k[14]].spec;
+    const auto &sp15 = st.slots[k[15]].spec;
+    const auto &sp16 = st.slots[k[16]].spec;
+
+    if (!is_col_bcast_vec4(sp0, HE_DIV, st.slots[s_dn].data, st.slots[k[0]].data) ||
+        sp0.dims[0] != rows || sp0.dims[1] != cols || st.eff_a[k[0]] != s_dn) {
+        return false;
+    }
+    const uint64_t dev_slot = st.eff_b[k[0]];
+    if (!is_col_bcast_vec4(sp1, HE_DIV, st.slots[norm_slot].data, st.slots[k[1]].data) ||
+        sp1.dims[0] != rows || sp1.dims[1] != cols ||
+        st.eff_a[k[1]] != norm_slot || st.eff_b[k[1]] != dev_slot) {
+        return false;
+    }
+    if (!is_flat_binary_op(sp2, HE_MUL, total) ||
+        !((st.eff_a[k[2]] == s_dn && st.eff_b[k[2]] == k[1]) ||
+          (st.eff_a[k[2]] == k[1] && st.eff_b[k[2]] == s_dn))) {
+        return false;
+    }
+    if (!is_flat_unary_op(sp3, HE_NEG, total) || st.eff_a[k[3]] != k[2]) return false;
+    if (sp4.op != HE_SUM || st.eff_a[k[4]] != k[3] ||
+        sp4.count != rows || sp4.cols != cols || sp4.inner != 1) {
+        return false;
+    }
+    if (!is_flat_binary_op(sp5, HE_ADD, rows) ||
+        st.eff_a[k[5]] != dev_slot || st.eff_b[k[5]] != dev_slot) {
+        return false;
+    }
+    if (!is_flat_binary_op(sp6, HE_DIV, rows) ||
+        st.eff_a[k[6]] != k[4] || st.eff_b[k[6]] != k[5]) {
+        return false;
+    }
+    if (!is_right_scalar_op(sp7, HE_MUL, rows) || st.eff_a[k[7]] != k[6] ||
+        st.slots[st.eff_b[k[7]]].spec.op != HE_LEAF) {
+        return false;
+    }
+    if (sp8.op != HE_GATHER || sp8.rank != 2 || sp8.dims[0] != rows || sp8.dims[1] != cols ||
+        sp8.left[0] != 1 || sp8.left[1] != 0 || st.eff_a[k[8]] != k[7]) {
+        return false;
+    }
+    if (!is_flat_binary_op(sp9, HE_ADD, total) || st.eff_a[k[9]] != st.eff_b[k[9]]) return false;
+    const uint64_t centered_slot = st.eff_a[k[9]];
+    // Mathematically guarantee norm == centered / dev!
+    if (st.slots[norm_slot].spec.op != HE_DIV ||
+        st.eff_a[norm_slot] != centered_slot || st.eff_b[norm_slot] != dev_slot) {
+        return false;
+    }
+    if (!is_flat_binary_op(sp10, HE_MUL, total) ||
+        !((st.eff_a[k[10]] == k[8] && st.eff_b[k[10]] == k[9]) ||
+          (st.eff_a[k[10]] == k[9] && st.eff_b[k[10]] == k[8]))) {
+        return false;
+    }
+    if (!is_flat_binary_op(sp11, HE_ADD, total) ||
+        !((st.eff_a[k[11]] == k[0] && st.eff_b[k[11]] == k[10]) ||
+          (st.eff_a[k[11]] == k[10] && st.eff_b[k[11]] == k[0]))) {
+        return false;
+    }
+    if (!is_flat_unary_op(sp12, HE_NEG, total) || st.eff_a[k[12]] != k[11]) return false;
+    if (sp13.op != HE_SUM || st.eff_a[k[13]] != k[12] ||
+        sp13.count != rows || sp13.cols != cols || sp13.inner != 1) {
+        return false;
+    }
+    if (!is_right_scalar_op(sp14, HE_MUL, rows) || st.eff_a[k[14]] != k[13] ||
+        st.slots[st.eff_b[k[14]]].spec.op != HE_LEAF) {
+        return false;
+    }
+    if (sp15.op != HE_GATHER || sp15.rank != 2 || sp15.dims[0] != rows || sp15.dims[1] != cols ||
+        sp15.left[0] != 1 || sp15.left[1] != 0 || st.eff_a[k[15]] != k[14]) {
+        return false;
+    }
+    if (!is_flat_binary_op(sp16, HE_ADD, total) ||
+        !((st.eff_a[k[16]] == k[11] && st.eff_b[k[16]] == k[15]) ||
+          (st.eff_a[k[16]] == k[15] && st.eff_b[k[16]] == k[11]))) {
+        return false;
+    }
+
+    const uint64_t end_slot = k[16];
+    for (size_t j = 0; j + 1 < db_chain.size(); ++j)
+        if (!st.dead_after(db_chain[j], end_slot)) return false;
+    for (size_t j = 0; j + 1 < dg_chain.size(); ++j)
+        if (!st.dead_after(dg_chain[j], end_slot)) return false;
+    if (!st.dead_after(s_dn, end_slot) || !st.dead_after(s_dyn, end_slot)) return false;
+    for (unsigned j = 0; j < 16; ++j)
+        if (!st.dead_after(k[j], end_slot)) return false;
+
+    const float *pdy = st.slots[dy_slot].data;
+    const float *pnorm = st.slots[norm_slot].data;
+    const float *pdev = st.slots[dev_slot].data;
+    const float *pgam = st.slots[gamma_slot].data;
+    float *pdb = st.slots[last_db].data;
+    float *pdg = st.slots[last_dg].data;
+    float *pdx = st.slots[k[16]].data;
+    if (!aligned16(pdy) || !aligned16(pnorm) || !aligned16(pgam) ||
+        !aligned16(pdb) || !aligned16(pdg) || !aligned16(pdx)) {
+        return false;
+    }
+
+    for (size_t j = 0; j + 1 < db_chain.size(); ++j) st.elided_slots[db_chain[j]] = 1;
+    for (size_t j = 0; j + 1 < dg_chain.size(); ++j) st.elided_slots[dg_chain[j]] = 1;
+    st.elided_slots[s_dn] = 1;
+    st.elided_slots[s_dyn] = 1;
+    for (unsigned j = 0; j < 16; ++j) st.elided_slots[k[j]] = 1;
+
+    // Emit TWO independent tasks so dispatch_dag executes d_gamma/d_beta and d_x in parallel!
+    {
+        FusedTask t_dgb;
+        st.add_read(t_dgb, dy_slot);
+        st.add_read(t_dgb, norm_slot);
+        for (uint64_t s : db_chain) t_dgb.writes.push_back(s);
+        t_dgb.writes.push_back(s_dyn);
+        for (uint64_t s : dg_chain) t_dgb.writes.push_back(s);
+        const uint64_t quads = cols >> 2;
+        t_dgb.run = [=](cudaStream_t stream, unsigned) {
+            launch_layernorm_bwd_dgb_vec4(stream, rows, quads, pdy, pnorm, pdg, pdb);
+            return status(cudaGetLastError());
+        };
+        st.emit(std::move(t_dgb));
+    }
+    {
+        FusedTask t_dx;
+        st.add_read(t_dx, dy_slot);
+        st.add_read(t_dx, norm_slot);
+        st.add_read(t_dx, dev_slot);
+        st.add_read(t_dx, gamma_slot);
+        t_dx.writes.push_back(s_dn);
+        for (unsigned j = 0; j < 17; ++j) t_dx.writes.push_back(k[j]);
+        t_dx.run = [=](cudaStream_t stream, unsigned) {
+            launch_layernorm_bwd_dx_vec4(stream, rows, cols, pdy, pnorm, pdev, pgam, pdx);
+            return status(cudaGetLastError());
+        };
+        st.emit(std::move(t_dx));
+    }
+
+    i = end_slot + 1;
+    return true;
+}
+
+// Fuse LayerNorm affine tail (fallback for cols > 2048).
+inline bool try_fuse_norm_affine(ScheduleState &st, uint64_t &i) {
+    const auto &s = st.slots[i].spec;
+    if (!is_col_bcast_vec4(s, HE_DIV, st.slots[s.a].data, st.slots[i].data)) return false;
+    const uint64_t n1 = st.next_op(i + 1);
+    const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
+    if (n2 >= st.count ||
+        st.slots[n1].spec.a != i || st.slots[n2].spec.a != n1 ||
+        st.slots[n1].spec.dims[0] != s.dims[0] || st.slots[n1].spec.dims[1] != s.dims[1] ||
+        st.slots[n2].spec.dims[0] != s.dims[0] || st.slots[n2].spec.dims[1] != s.dims[1] ||
+        !is_row_bcast_vec4(st.slots[n1].spec, HE_MUL, st.slots[i].data,
+                           st.slots[st.slots[n1].spec.b].data, st.slots[n1].data) ||
+        !is_row_bcast_vec4(st.slots[n2].spec, HE_ADD, st.slots[n1].data,
+                           st.slots[st.slots[n2].spec.b].data, st.slots[n2].data)) {
+        return false;
+    }
+    const uint64_t rows = s.dims[0], quads = s.dims[1] >> 2;
+    const float *px = st.slots[s.a].data;
+    const float *pstd = st.slots[s.b].data;
+    const float *pg = st.slots[st.slots[n1].spec.b].data;
+    const float *pb = st.slots[st.slots[n2].spec.b].data;
+    float *on = st.elide_if_dead(i, n2) ? nullptr : st.slots[i].data;
+    float *os = st.elide_if_dead(n1, n2) ? nullptr : st.slots[n1].data;
+    float *out = st.slots[n2].data;
+
+    FusedTask task;
+    st.add_read(task, s.a);
+    st.add_read(task, s.b);
+    st.add_read(task, st.slots[n1].spec.b);
+    st.add_read(task, st.slots[n2].spec.b);
+    task.writes = {i, n1, n2};
+    task.run = [=](cudaStream_t stream, unsigned) {
+        dim3 grid, block;
+        make_grid2d(rows, quads, grid, block);
+        norm_affine_vec4_kernel<<<grid, block, 0, stream>>>(
+            rows, quads, px, pstd, pg, pb, on, os, out);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = n2 + 1;
+    return true;
+}
+
+// --- Softmax and FlashAttention fusion passes ---
+
+// Fuse attention scale + optional mask + log_softmax + exp into one register-resident kernel.
+inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
+    const auto &s0 = st.slots[i].spec;
+    if (s0.op != HE_MUL || s0.rank != 1 || s0.left[0] != 1 || s0.right[0] != 0) return false;
+    const uint64_t x_slot = st.eff_a[i];
+    const uint64_t scale_slot = s0.b;
+    const uint64_t n1 = st.next_op(i + 1);
+    if (n1 >= st.count) return false;
+
+    const auto &s1 = st.slots[n1].spec;
+    bool has_mask = false;
+    uint64_t mask_slot = 0, mask_rows = 1;
+    uint64_t ls_slot = n1, exp_slot = 0;
+
+    if (s1.op == HE_ADD && s1.a == i && s1.count == s0.count) {
+        const uint64_t n2 = st.next_op(n1 + 1);
+        const uint64_t n3 = n2 < st.count ? st.next_op(n2 + 1) : st.count;
+        if (n3 >= st.count) return false;
+        const auto &s2 = st.slots[n2].spec;
+        const auto &s3 = st.slots[n3].spec;
+        if (s2.op != HE_LOG_SOFTMAX || s2.a != n1 || s2.inner != 1 ||
+            s3.op != HE_EXP || s3.a != n2) {
+            return false;
+        }
+        const uint64_t rows = s2.count / s2.cols;
+        if (is_row_bcast_vec4(s1, HE_ADD, st.slots[i].data, st.slots[s1.b].data, st.slots[n1].data) &&
+            s1.dims[1] % s2.cols == 0) {
+            mask_rows = s1.dims[1] / s2.cols;
+        } else if (is_flat_binary_op(s1, HE_ADD, s0.count)) {
+            mask_rows = rows;
+        } else {
+            return false;
+        }
+        has_mask = true;
+        mask_slot = s1.b;
+        ls_slot = n2;
+        exp_slot = n3;
+    } else if (s1.op == HE_LOG_SOFTMAX && s1.a == i && s1.inner == 1) {
+        const uint64_t n2 = st.next_op(n1 + 1);
+        if (n2 >= st.count || st.slots[n2].spec.op != HE_EXP || st.slots[n2].spec.a != n1)
+            return false;
+        ls_slot = n1;
+        exp_slot = n2;
+    } else {
+        return false;
+    }
+
+    const auto &ls = st.slots[ls_slot].spec;
+    const uint64_t cols = ls.cols;
+    const uint64_t rows = ls.count / cols;
+    const float *x_ptr = st.slots[x_slot].data;
+    const float *sc_ptr = st.slots[scale_slot].data;
+    const float *mask_ptr = has_mask ? st.slots[mask_slot].data : nullptr;
+    float *os = st.elide_if_dead(i, exp_slot) ? nullptr : st.slots[i].data;
+    float *om = has_mask ? (st.elide_if_dead(n1, exp_slot) ? nullptr : st.slots[n1].data) : nullptr;
+    float *ol = st.elide_if_dead(ls_slot, exp_slot) ? nullptr : st.slots[ls_slot].data;
+    float *oe = st.slots[exp_slot].data;
+    if (!can_softmax_vec4(cols, x_ptr, mask_ptr, os, om, ol, oe)) return false;
+
+    FusedTask task;
+    st.add_read(task, x_slot);
+    st.add_read(task, scale_slot);
+    if (has_mask) st.add_read(task, mask_slot);
+    task.writes.push_back(i);
+    if (has_mask) task.writes.push_back(n1);
+    task.writes.push_back(ls_slot);
+    task.writes.push_back(exp_slot);
+    task.run = [=](cudaStream_t stream, unsigned) {
+        launch_softmax_vec4(stream, rows, cols, x_ptr, sc_ptr, mask_ptr, mask_rows, os, om, ol, oe);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = exp_slot + 1;
+    return true;
+}
+
+// Fuse log_softmax + exp (softmax) into one zero-spill register pass.
+inline bool try_fuse_softmax(ScheduleState &st, uint64_t &i) {
+    const auto &s = st.slots[i].spec;
+    if (s.op != HE_LOG_SOFTMAX || s.inner != 1) return false;
+    const uint64_t n1 = st.next_op(i + 1);
+    if (n1 >= st.count || st.slots[n1].spec.op != HE_EXP || st.slots[n1].spec.a != i) return false;
+
+    const uint64_t x_slot = st.eff_a[i];
+    const uint64_t rows = s.count / s.cols;
+    const float *x_ptr = st.slots[x_slot].data;
+    float *log_dst = st.elide_if_dead(i, n1) ? nullptr : st.slots[i].data;
+    float *exp_dst = st.slots[n1].data;
+
+    if (can_softmax_vec4(s.cols, x_ptr, nullptr, nullptr, nullptr, log_dst, exp_dst)) {
+        FusedTask task;
+        st.add_read(task, x_slot);
+        task.writes = {i, n1};
+        const uint64_t cols = s.cols;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_softmax_vec4(stream, rows, cols, x_ptr, nullptr, nullptr, 1,
+                                nullptr, nullptr, log_dst, exp_dst);
+            return status(cudaGetLastError());
+        };
+        st.emit(std::move(task));
+        i = n1 + 1;
+        return true;
+    }
+
+    const unsigned threads = row_threads(rows, s.cols);
+    if (s.cols > 8ULL * threads) return false;
+    FusedTask task;
+    st.add_read(task, x_slot);
+    task.writes = {i, n1};
+    const HemeSpec spec_copy = s;
+    task.run = [=](cudaStream_t stream, unsigned) {
+        launch_log_softmax_reg(stream, spec_copy, rows, threads, x_ptr, log_dst, exp_dst);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = n1 + 1;
+    return true;
+}
+
+// Fuse Softmax backward (+ optional trailing attention scale) during training:
+// d_log_p = dp * probs -> total = sum_axis(d_log_p) -> weighted = probs * total -> dx = d_log_p - weighted [-> dx * scale].
+inline bool try_fuse_softmax_bwd(ScheduleState &st, uint64_t &i) {
+    if (!st.training) return false;
+    const auto &s0 = st.slots[i].spec;
+    const uint64_t n = s0.count;
+    if (!is_flat_binary_op(s0, HE_MUL, n)) return false;
+
+    const uint64_t n1 = st.next_op(i + 1);
+    const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
+    const uint64_t n3 = n2 < st.count ? st.next_op(n2 + 1) : st.count;
+    if (n3 >= st.count) return false;
+
+    const auto &s1 = st.slots[n1].spec; // sum_axis(d_log_p, last_axis)
+    const auto &s2 = st.slots[n2].spec; // weighted = probs * total (col_bcast)
+    const auto &s3 = st.slots[n3].spec; // dx = d_log_p - weighted
+    if (s1.op != HE_SUM || st.eff_a[n1] != i || s1.inner != 1 || (s1.cols & 3) != 0 ||
+        s1.cols < 4 || s1.cols > 2048 || s1.count * s1.cols != n) {
+        return false;
+    }
+    const uint64_t rows = s1.count, cols = s1.cols;
+    const uint64_t s2a = st.eff_a[n2], s2b = st.eff_b[n2];
+    const bool s2_ok =
+        (rows == 1 ? is_right_scalar_op(s2, HE_MUL, n)
+                   : is_col_bcast_vec4(s2, HE_MUL, st.slots[s2a].data, st.slots[n2].data) &&
+                         s2.dims[0] == rows && s2.dims[1] == cols) &&
+        s2b == n1;
+    if (!s2_ok) return false;
+
+    // Identify which input of s0 is probs (matches s2a) and which is dp.
+    uint64_t dp_slot = 0, probs_slot = s2a;
+    if (st.eff_a[i] == probs_slot) dp_slot = st.eff_b[i];
+    else if (st.eff_b[i] == probs_slot) dp_slot = st.eff_a[i];
+    else return false;
+
+    if (!is_flat_binary_op(s3, HE_SUB, n) || st.eff_a[n3] != i || st.eff_b[n3] != n2) return false;
+
+    // Optional trailing scalar scale (attention backward: d_scores = d_logits * scale).
+    uint64_t end_slot = n3;
+    bool has_scale = false;
+    uint64_t scale_slot = 0;
+    const uint64_t n4 = st.next_op(n3 + 1);
+    if (n4 < st.count && is_right_scalar_op(st.slots[n4].spec, HE_MUL, n) &&
+        st.eff_a[n4] == n3 && st.dead_after(n3, n4)) {
+        has_scale = true;
+        scale_slot = st.eff_b[n4];
+        end_slot = n4;
+    }
+    if (!st.dead_after(i, end_slot) || !st.dead_after(n1, end_slot) || !st.dead_after(n2, end_slot))
+        return false;
+
+    const float *pdp = st.slots[dp_slot].data;
+    const float *pprobs = st.slots[probs_slot].data;
+    const float *psc = has_scale ? st.slots[scale_slot].data : nullptr;
+    float *out = st.slots[end_slot].data;
+    if (!aligned16(pdp) || !aligned16(pprobs) || !aligned16(out)) return false;
+
+    FusedTask task;
+    st.add_read(task, dp_slot);
+    st.add_read(task, probs_slot);
+    if (has_scale) st.add_read(task, scale_slot);
+    task.writes = {i, n1, n2, n3};
+    if (has_scale) task.writes.push_back(n4);
+    task.run = [=](cudaStream_t stream, unsigned) {
+        launch_softmax_bwd_vec4(stream, rows, cols, pdp, pprobs, psc, out);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = end_slot + 1;
+    return true;
+}
+
+// Emit pre-matched FlashAttention forward kernel (elides Q/K/V/out permutes and scores buffer).
+inline bool try_fuse_flash_attn_fwd(ScheduleState &st, uint64_t &i) {
+    const int idx = st.flash_match_idx[i];
+    if (idx < 0) return false;
+    const FlashAttnMatch &fm = st.flash_matches[static_cast<size_t>(idx)];
+    for (uint64_t e : fm.elided) st.elided_slots[e] = 1;
+
+    FusedTask task;
+    st.add_read(task, fm.q_in);
+    st.add_read(task, fm.k_in);
+    st.add_read(task, fm.v_in);
+    st.add_read(task, fm.scale_slot);
+    if (fm.has_mask) st.add_read(task, fm.mask_slot);
+    task.writes = fm.all_writes;
+
+    const uint32_t B = fm.B, H = fm.H, Tq = fm.Tq, Tk = fm.Tk, Dh = fm.Dh;
+    const bool interleaved = fm.interleaved;
+    const uint32_t mask_rows = fm.mask_rows;
+    const float *pq = st.slots[fm.q_in].data;
+    const float *pk = st.slots[fm.k_in].data;
+    const float *pv = st.slots[fm.v_in].data;
+    const float *psc = st.slots[fm.scale_slot].data;
+    const float *pm = fm.has_mask ? st.slots[fm.mask_slot].data : nullptr;
+    float *po = st.slots[fm.out_slot].data;
+    task.run = [=](cudaStream_t stream, unsigned) {
+        launch_flash_attn_fwd(stream, B, H, Tq, Tk, Dh, interleaved, pq, pk, pv, psc, pm, mask_rows, po);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = fm.end_slot + 1;
+    return true;
+}
+
+} // namespace heme

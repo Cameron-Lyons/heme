@@ -1,3 +1,4 @@
+// Shared CUDA kernel constants, warp/block reduction primitives, and double-single math.
 #pragma once
 
 #ifdef __CUDACC__
@@ -14,6 +15,11 @@ constexpr unsigned warp_size = 32;
 constexpr unsigned max_warps = block_size / warp_size;
 constexpr unsigned max_reduce_rows = 32;
 constexpr unsigned max_reduce_parts = 256;
+
+struct HostValidation {
+    int failed;
+    float loss;
+};
 
 #ifdef __CUDACC__
 constexpr unsigned scratch_size = max_warps;

@@ -1,3 +1,4 @@
+// Per-key CUDA Graph warm-up, thread-local capture, and replay cache.
 #pragma once
 
 #include "engine.hpp"

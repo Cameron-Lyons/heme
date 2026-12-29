@@ -1,3 +1,4 @@
+// Elementwise, broadcast, transpose, head-permute, sliding-window, and finiteness CUDA kernels.
 #pragma once
 
 #include "common.cuh"

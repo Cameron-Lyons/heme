@@ -1,3 +1,4 @@
+// Versioned C ABI boundary between `cuda/bridge.c` and the native backend library.
 #ifndef HEME_API_H
 #define HEME_API_H
 

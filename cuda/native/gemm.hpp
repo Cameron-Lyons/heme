@@ -1,3 +1,4 @@
+// Batch layout classification and row-major to column-major cuBLAS SGEMM dispatch.
 #pragma once
 
 #include "math.hpp"

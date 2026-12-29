@@ -1,3 +1,4 @@
+// Shared host/device strided indexing, sliding-window arithmetic, and scalar math ops.
 #pragma once
 
 #include "api.h"

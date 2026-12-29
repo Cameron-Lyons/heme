@@ -1,3 +1,4 @@
+// Native schedule representation, plan validation, eager runner, and `Program<Runtime>` protocol.
 #pragma once
 
 #include "math.hpp"

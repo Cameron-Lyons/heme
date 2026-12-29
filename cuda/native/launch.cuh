@@ -1,3 +1,4 @@
+// CUDA error translation, 2D grid calculators, and typed kernel launch wrappers.
 #pragma once
 
 #include "kernels.cuh"

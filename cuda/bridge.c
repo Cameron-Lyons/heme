@@ -1,3 +1,4 @@
+// C11 dlopen/dlsym FFI bridge between Blood (`cuda/abi.blood`) and `libheme_cuda.so`.
 #include "native/api.h"
 
 #include <dlfcn.h>

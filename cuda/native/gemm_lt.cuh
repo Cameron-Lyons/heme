@@ -1,3 +1,4 @@
+// Multi-stream cuBLASLt SGEMM dispatcher with heuristic caching and BIAS/RELU_BIAS epilogues.
 #pragma once
 
 #include "gemm.hpp"

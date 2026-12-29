@@ -57,8 +57,9 @@ CPU path.
 | `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version and `HemeSpec` size |
 | `cuda/native/api.h` | Versioned C ABI (`HemeStatus`, `HemeOp`, `HemeSpec`, `HemeApi`) |
 | `cuda/native/math.hpp`, `engine.hpp`, `gemm.hpp`, `gemm_lt.cuh` | Shared host/device math, plan validation, `Program<Runtime>` protocol, cuBLAS and multi-stream cuBLASLt dispatch |
-| `cuda/native/kernels/` | Modular CUDA kernels (`common`, `elementwise`, `reduce`, `fused`) via `kernels.cuh` |
-| `cuda/native/launch.cuh`, `graph_cache.hpp`, `fusion.cuh` | Launch helpers, CUDA Graph replay cache, transpose/double-transpose elision and fusion passes |
+| `cuda/native/kernels/` | Modular CUDA kernels (`common`, `elementwise`, `reduce`, `softmax`, `layernorm`, `attention`, `fused`, `mlp2`, `optimizer`) via `kernels.cuh` |
+| `cuda/native/fusion/` | Schedule liveness/elision state, pattern predicates, and domain fusion passes (`layers`, `matmul`, `ops`, `optimizers`, `mlp2`) via `fusion.cuh` |
+| `cuda/native/launch.cuh`, `dag.cuh`, `graph_cache.hpp` | Typed kernel launch wrappers, 4-stream fork-join DAG scheduler, and CUDA Graph replay cache |
 | `cuda/native/backend.cu` | `Cuda` runtime lifecycle, single-op dispatch, schedule runner and `heme_backend_v1` export |
 | `cuda/tests/` | Host-only `reference.cpp`, `gemm.cpp` and synchronized C++20 `kernels.cpp` |
 
