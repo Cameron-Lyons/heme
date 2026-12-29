@@ -190,16 +190,354 @@ pub fn LoraLinear.unmerge_weight(
 
 // --- Quantized LoRA (QLoRA) ---
 
-/// Quantization format for `QloraLinear.from_tensor`.
+/// Quantization format for `QloraLinear` and `QloraStorage`.
 @derive(Copy, Eq, Show)
 pub enum QloraQuantMode {
     Int4Symmetric
     Int8Symmetric
     Int8PerChannel
+    Nf4Blockwise
+    Nf4DoubleQuant
+    Int4Blockwise
+    Int8Blockwise
 }
 
-/// Quantized LoRA linear layer storing a compressed `QuantizedTensor` (i4 or i8) frozen base
-/// weight alongside a frozen dequantized graph leaf and trainable `f32` LoRA A/B adapters.
+// Exact 16-level Dettmers et al. (2023) NormalFloat4 (NF4) quantization codebook in [-1, 1].
+priv const QLR_NF4_CODEBOOK: [f32; 16] = [
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+    0.0,
+    0.07958029955625534,
+    0.16093020141124725,
+    0.24611230194568634,
+    0.33791524171829224,
+    0.44070982933044434,
+    0.5626170039176941,
+    0.7229568362236023,
+    1.0,
+]
+
+priv const QLR_DEFAULT_BLOCK_SIZE: u64 = 64
+priv const QLR_DOUBLE_QUANT_GROUP_SIZE: u64 = 256
+
+priv fn qlr_nearest_nf4(x: f32) -> u8 {
+    let best_idx: u8 = 0u8
+    let best_dist = (x - QLR_NF4_CODEBOOK[0]).abs()
+    for i in 1..16 {
+        let d = (x - QLR_NF4_CODEBOOK[i]).abs()
+        if d < best_dist {
+            best_dist = d
+            best_idx = i.to_u8()
+        }
+    }
+    best_idx
+}
+
+/// Compressed block-quantized weight storage for `QloraLinear` holding packed 4-bit
+/// (exact 16-level Dettmers NF4 codebook or INT4) or 8-bit INT8 weights with optional
+/// double-quantized 8-bit block scales (`Nf4DoubleQuant`), without allocating a dense
+/// `f32` weight constant in `Graph`.
+pub struct QloraStorage {
+    pub in_features: u64
+    pub out_features: u64
+    pub mode: QloraQuantMode
+    pub block_size: u64
+    pub scale_group_size: u64
+    priv packed_data: Vec<u8>
+    priv block_scales: Vec<f32>
+    priv quant_scales: Vec<u8>
+    priv second_scales: Vec<f32>
+    priv second_offsets: Vec<f32>
+}
+
+priv fn qlr_block_scale(st: QloraStorage, blk: u64) -> f32 {
+    if st.mode is .Nf4DoubleQuant {
+        let grp = blk / st.scale_group_size
+        st.second_offsets[grp] + st.quant_scales[blk].to_f32() * st.second_scales[grp]
+    } else {
+        st.block_scales[blk]
+    }
+}
+
+@inline(always)
+priv fn qlr_decode_elem(st: QloraStorage, idx: u64, col: u64) -> f32 {
+    let raw = st.packed_data.view_of()
+    match st.mode {
+        .Nf4Blockwise | .Nf4DoubleQuant => {
+            let blk = idx / st.block_size
+            let scale = qlr_block_scale(st, blk)
+            let byte = raw[idx / 2]
+            let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
+            QLR_NF4_CODEBOOK[nib.to_u64()] * scale
+        }
+        .Int4Blockwise | .Int4Symmetric => {
+            let blk = idx / st.block_size
+            let scale = st.block_scales[blk]
+            let byte = raw[idx / 2]
+            let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
+            let qv: i32 = if (nib & 0x08u8) != 0u8 { nib.to_i32() - 16 } else { nib.to_i32() }
+            qv.to_f32() * scale
+        }
+        .Int8Blockwise | .Int8Symmetric => {
+            let blk = idx / st.block_size
+            let scale = st.block_scales[blk]
+            raw[idx].to_i8().to_f32() * scale
+        }
+        .Int8PerChannel => {
+            let scale = st.block_scales[col]
+            raw[idx].to_i8().to_f32() * scale
+        }
+    }
+}
+
+/// Quantizes a 2D `[in_features, out_features]` weight tensor into compressed `QloraStorage`.
+pub fn QloraStorage.quantize(
+    weight: Tensor,
+    mode: QloraQuantMode,
+    block_size: u64,
+) -> QloraStorage fails { Error } {
+    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
+    if block_size == 0 { fail .InvalidHyperparameter }
+    let in_features = weight.shape()[0]
+    let out_features = weight.shape()[1]
+    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
+    let vals = weight.data()
+    for v in vals { if !v.is_finite() { fail .NonFinite } }
+    let n = vals.len()
+
+    if mode is .Int8PerChannel {
+        let col_scales = Vec.filled(out_features, 0.0f32)
+        for r in 0..in_features {
+            let base = r * out_features
+            for c in 0..out_features {
+                let a = vals[base + c].abs()
+                if a > col_scales[c] { col_scales[c] = a }
+            }
+        }
+        for c in 0..out_features {
+            let raw = col_scales[c] / 127.0
+            col_scales[c] = if raw == 0.0 { 1.0 } else { raw }
+        }
+        let packed = Vec.filled(n, 0u8)
+        for r in 0..in_features {
+            let base = r * out_features
+            for c in 0..out_features {
+                let q = (vals[base + c] / col_scales[c]).round().clamp(-127.0, 127.0).to_i8()
+                packed[base + c] = q.to_u8()
+            }
+        }
+        return QloraStorage {
+            in_features,
+            out_features,
+            mode,
+            block_size: in_features,
+            scale_group_size: 1,
+            packed_data: packed,
+            block_scales: col_scales,
+            quant_scales: [],
+            second_scales: [],
+            second_offsets: [],
+        }
+    }
+
+    let eff_block_size: u64 = match mode {
+        .Int4Symmetric | .Int8Symmetric => n
+        _ => block_size
+    }
+    let num_blocks = (n + eff_block_size - 1) / eff_block_size
+    let raw_scales = Vec.filled(num_blocks, 0.0f32)
+    for b in 0..num_blocks {
+        let start = b * eff_block_size
+        let end = if start + eff_block_size < n { start + eff_block_size } else { n }
+        let max_abs: f32 = 0.0
+        for i in start..end {
+            let a = vals[i].abs()
+            if a > max_abs { max_abs = a }
+        }
+        raw_scales[b] = match mode {
+            .Nf4Blockwise | .Nf4DoubleQuant => if max_abs == 0.0 { 1.0 } else { max_abs }
+            .Int4Blockwise | .Int4Symmetric => {
+                let s = max_abs / 7.0
+                if s == 0.0 { 1.0 } else { s }
+            }
+            .Int8Blockwise | .Int8Symmetric => {
+                let s = max_abs / 127.0
+                if s == 0.0 { 1.0 } else { s }
+            }
+            .Int8PerChannel => 1.0
+        }
+    }
+
+    let is_4bit = mode is .Nf4Blockwise | .Nf4DoubleQuant | .Int4Blockwise | .Int4Symmetric
+    let packed_data: Vec<u8> = if is_4bit {
+        let packed_len = (n + 1) / 2
+        let buf: Vec<u8> = Vec.with_capacity(packed_len)
+        let i: u64 = 0
+        while i < n {
+            let b0 = i / eff_block_size
+            let s0 = raw_scales[b0]
+            let q0: u8 = if mode is .Nf4Blockwise | .Nf4DoubleQuant {
+                qlr_nearest_nf4(vals[i] / s0) & 0x0Fu8
+            } else {
+                (vals[i] / s0).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+            }
+            let q1: u8 = if i + 1 < n {
+                let b1 = (i + 1) / eff_block_size
+                let s1 = raw_scales[b1]
+                if mode is .Nf4Blockwise | .Nf4DoubleQuant {
+                    qlr_nearest_nf4(vals[i + 1] / s1) & 0x0Fu8
+                } else {
+                    (vals[i + 1] / s1).round().clamp(-7.0, 7.0).to_i8().to_u8() & 0x0Fu8
+                }
+            } else {
+                0u8
+            }
+            buf.push_byte(q0 | (q1 << 4))
+            i += 2
+        }
+        buf
+    } else {
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            let b = i / eff_block_size
+            let q = (vals[i] / raw_scales[b]).round().clamp(-127.0, 127.0).to_i8()
+            buf.push_byte(q.to_u8())
+        }
+        buf
+    }
+
+    if mode is .Nf4DoubleQuant {
+        let grp_size = QLR_DOUBLE_QUANT_GROUP_SIZE
+        let num_groups = (num_blocks + grp_size - 1) / grp_size
+        let quant_scales = Vec.filled(num_blocks, 0u8)
+        let second_scales = Vec.filled(num_groups, 1.0f32)
+        let second_offsets = Vec.filled(num_groups, 0.0f32)
+        for g_idx in 0..num_groups {
+            let start = g_idx * grp_size
+            let end = if start + grp_size < num_blocks { start + grp_size } else { num_blocks }
+            let lo = raw_scales[start]
+            let hi = raw_scales[start]
+            for b in start + 1..end {
+                if raw_scales[b] < lo { lo = raw_scales[b] }
+                if raw_scales[b] > hi { hi = raw_scales[b] }
+            }
+            let span = hi - lo
+            let s2: f32 = if span == 0.0 { 1.0 } else { span / 255.0 }
+            second_offsets[g_idx] = lo
+            second_scales[g_idx] = s2
+            for b in start..end {
+                let qs = if span == 0.0 {
+                    0u8
+                } else {
+                    ((raw_scales[b] - lo) / s2).round().clamp(0.0, 255.0).to_u8()
+                }
+                quant_scales[b] = qs
+            }
+        }
+        return QloraStorage {
+            in_features,
+            out_features,
+            mode,
+            block_size: eff_block_size,
+            scale_group_size: grp_size,
+            packed_data,
+            block_scales: [],
+            quant_scales,
+            second_scales,
+            second_offsets,
+        }
+    }
+
+    QloraStorage {
+        in_features,
+        out_features,
+        mode,
+        block_size: eff_block_size,
+        scale_group_size: 1,
+        packed_data,
+        block_scales: raw_scales,
+        quant_scales: [],
+        second_scales: [],
+        second_offsets: [],
+    }
+}
+
+/// Bit width of the packed quantized weights (`4` or `8`).
+pub fn QloraStorage.bits(st: QloraStorage) -> u8 {
+    match st.mode {
+        .Nf4Blockwise | .Nf4DoubleQuant | .Int4Blockwise | .Int4Symmetric => 4u8
+        .Int8Blockwise | .Int8Symmetric | .Int8PerChannel => 8u8
+    }
+}
+
+/// Returns true if block scales are themselves 8-bit double-quantized.
+pub fn QloraStorage.is_double_quant(st: QloraStorage) -> bool {
+    st.mode is .Nf4DoubleQuant
+}
+
+/// Compressed memory footprint in bytes (packed weights + first/second-level scale metadata).
+pub fn QloraStorage.memory_bytes(st: QloraStorage) -> u64 {
+    st.packed_data.len()
+        + st.block_scales.len() * 4
+        + st.quant_scales.len()
+        + (st.second_scales.len() + st.second_offsets.len()) * 4
+}
+
+/// Equivalent dense `f32` weight footprint in bytes (`in_features * out_features * 4`).
+pub fn QloraStorage.dense_bytes(st: QloraStorage) -> u64 {
+    st.in_features * st.out_features * 4
+}
+
+/// Dequantizes the compressed storage back into an `[in_features, out_features]` `f32` tensor.
+pub fn QloraStorage.dequantize(st: QloraStorage) -> Tensor fails { Error } {
+    let n = elements([st.in_features, st.out_features])?
+    let values = Vec.filled(n, 0.0f32)
+    for r in 0..st.in_features {
+        let base = r * st.out_features
+        for c in 0..st.out_features {
+            values[base + c] = qlr_decode_elem(st, base + c, c)
+        }
+    }
+    Tensor.from_vec([st.in_features, st.out_features], move values)?
+}
+
+/// Computes `x @ W` (`x: [..., in_features] -> [..., out_features]`) with on-the-fly
+/// block dequantization and zero dense `[in_features, out_features]` weight allocation.
+pub fn QloraStorage.matmul_lhs_f32(st: QloraStorage, x: Tensor) -> Tensor fails { Error } {
+    let xs = x.shape()
+    if xs.is_empty() || xs[xs.len() - 1] != st.in_features { fail .IncompatibleShapes }
+    let x_data = x.data()
+    for v in x_data { if !v.is_finite() { fail .NonFinite } }
+    let rows = x.numel() / st.in_features
+    let out_dims = xs.to_vec()
+    out_dims[out_dims.len() - 1] = st.out_features
+    let out_elems = elements(out_dims.view_of())?
+    let out = Vec.filled(out_elems, 0.0f32)
+    let acc = Vec.filled(st.out_features, 0.0f64)
+
+    for r in 0..rows {
+        for o in 0..st.out_features { acc[o] = 0.0 }
+        let x_base = r * st.in_features
+        for k in 0..st.in_features {
+            let xv = x_data[x_base + k].to_f64()
+            let w_base = k * st.out_features
+            for o in 0..st.out_features {
+                acc[o] += xv * qlr_decode_elem(st, w_base + o, o).to_f64()
+            }
+        }
+        let o_base = r * st.out_features
+        for o in 0..st.out_features { out[o_base + o] = acc[o].to_f32() }
+    }
+    Tensor.from_vec(out_dims.view_of(), move out)?
+}
+
+/// Quantized LoRA linear layer storing a compressed frozen base weight (`QuantizedTensor` or
+/// block-quantized/double-quantized `QloraStorage`) alongside trainable `f32` LoRA A/B adapters.
 pub struct QloraLinear {
     pub quantized_weight: QuantizedTensor
     pub base_weight: Node
@@ -211,6 +549,8 @@ pub struct QloraLinear {
     pub rank: u64
     pub alpha: f32
     pub scale: f32
+    pub compressed_storage: Option<QloraStorage> = .None
+    pub is_compressed: bool = false
 }
 
 /// Constructs a `QloraLinear` layer directly from a 2D `[in_features, out_features]`
@@ -253,6 +593,49 @@ pub fn QloraLinear.from_quantized(
     }
 }
 
+/// Quantizes `weight` (`[in_features, out_features]`) into compressed `QloraStorage` without
+/// allocating a dense `f32` weight constant in `Graph` (`base_weight` is a dummy `g.scalar(0.0)`).
+/// Use `forward_compressed_eager` for on-the-fly block-dequantized execution.
+pub fn QloraLinear.from_tensor_compressed(
+    mut g: Graph,
+    weight: Tensor,
+    bias: Option<Tensor>,
+    mode: QloraQuantMode,
+    block_size: u64,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> QloraLinear fails { Error } {
+    adp_validate_lora_config(config)?
+    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
+    let in_features = weight.shape()[0]
+    let out_features = weight.shape()[1]
+    if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+    let storage = QloraStorage.quantize(weight, mode, block_size)?
+    let dummy_q = QuantizedTensor.quantize_i8_symmetric(Tensor.zeros([1, 1])?)?
+    let base_weight = g.scalar(0.0)
+    let (base_bias, has_bias) = match bias {
+        .Some(b) => (g.constant(b.clone()), true)
+        .None => (g.scalar(0.0), false)
+    }
+    let (lora_a, lora_b, dropout) =
+        adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
+    let scale = config.alpha / config.rank.to_f32()
+    QloraLinear {
+        quantized_weight: dummy_q,
+        base_weight,
+        base_bias,
+        has_bias,
+        lora_a,
+        lora_b,
+        dropout,
+        rank: config.rank,
+        alpha: config.alpha,
+        scale,
+        compressed_storage: .Some(move storage),
+        is_compressed: true,
+    }
+}
+
 /// Quantizes `weight` (`[in_features, out_features]`) according to `mode` and creates a
 /// `QloraLinear` layer with trainable fp32 LoRA A/B adapters.
 pub fn QloraLinear.from_tensor(
@@ -264,25 +647,175 @@ pub fn QloraLinear.from_tensor(
     mut rng: std.rand.Rng,
 ) -> QloraLinear fails { Error } {
     if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
-    let q = match mode {
-        .Int4Symmetric => QuantizedTensor.quantize_i4_symmetric(weight)?
-        .Int8Symmetric => QuantizedTensor.quantize_i8_symmetric(weight)?
-        .Int8PerChannel => QuantizedTensor.quantize_per_channel_i8(weight, 1)?
+    match mode {
+        .Int4Symmetric => {
+            let q = QuantizedTensor.quantize_i4_symmetric(weight)?
+            QloraLinear.from_quantized(mut g, move q, bias, config, mut rng)?
+        }
+        .Int8Symmetric => {
+            let q = QuantizedTensor.quantize_i8_symmetric(weight)?
+            QloraLinear.from_quantized(mut g, move q, bias, config, mut rng)?
+        }
+        .Int8PerChannel => {
+            let q = QuantizedTensor.quantize_per_channel_i8(weight, 1)?
+            QloraLinear.from_quantized(mut g, move q, bias, config, mut rng)?
+        }
+        .Nf4Blockwise | .Nf4DoubleQuant | .Int4Blockwise | .Int8Blockwise => {
+            adp_validate_lora_config(config)?
+            let in_features = weight.shape()[0]
+            let out_features = weight.shape()[1]
+            if bias is .Some(b) && !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+            let storage = QloraStorage.quantize(weight, mode, QLR_DEFAULT_BLOCK_SIZE)?
+            let dequant = storage.dequantize()?
+            let dummy_q = QuantizedTensor.quantize_i8_symmetric(Tensor.zeros([1, 1])?)?
+            let base_weight = g.constant(move dequant)
+            let (base_bias, has_bias) = match bias {
+                .Some(b) => (g.constant(b.clone()), true)
+                .None => (g.scalar(0.0), false)
+            }
+            let (lora_a, lora_b, dropout) =
+                adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
+            let scale = config.alpha / config.rank.to_f32()
+            QloraLinear {
+                quantized_weight: dummy_q,
+                base_weight,
+                base_bias,
+                has_bias,
+                lora_a,
+                lora_b,
+                dropout,
+                rank: config.rank,
+                alpha: config.alpha,
+                scale,
+                compressed_storage: .Some(move storage),
+                is_compressed: false,
+            }
+        }
     }
-    QloraLinear.from_quantized(mut g, move q, bias, config, mut rng)?
 }
 
 /// Forward pass through the frozen quantized base weight plus trainable fp32 LoRA A/B branch.
 pub fn QloraLinear.forward(layer: QloraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
+    if layer.is_compressed { fail .UnsupportedOp }
     adp_lora_forward(
         mut g, x, layer.base_weight, layer.base_bias, layer.has_bias,
         layer.lora_a, layer.lora_b, layer.dropout, layer.scale, false,
     )?
 }
 
-/// Computes `dequantize(quantized_weight) + (alpha / r) * (lora_a @ lora_b)` eagerly.
+/// Eager forward pass computing `x @ dequant(W_base) (+ bias) + (alpha / r) * (x @ A @ B)`
+/// via on-the-fly block dequantization without materializing a dense `f32` base weight matrix.
+pub fn QloraLinear.forward_compressed_eager(
+    layer: QloraLinear,
+    g: Graph,
+    x: Tensor,
+) -> Tensor fails { Error } {
+    let xs = x.shape()
+    if xs.is_empty() { fail .IncompatibleShapes }
+    let base_out = match layer.compressed_storage {
+        .Some(st) => st.matmul_lhs_f32(x)?
+        .None => {
+            let q = layer.quantized_weight
+            let in_f = q.shape()[0]
+            let out_f = q.shape()[1]
+            if xs[xs.len() - 1] != in_f { fail .IncompatibleShapes }
+            let rows = x.numel() / in_f
+            let out_dims = xs.to_vec()
+            out_dims[out_dims.len() - 1] = out_f
+            let out = Vec.filled(elements(out_dims.view_of())?, 0.0f32)
+            let acc = Vec.filled(out_f, 0.0f64)
+            let xd = x.data()
+            for v in xd { if !v.is_finite() { fail .NonFinite } }
+            let raw = q.bytes()
+            let params = q.params()
+            let bits = q.bits()
+            let signed = q.is_signed()
+            let ch_ax = q.channel_axis()
+            for r in 0..rows {
+                for o in 0..out_f { acc[o] = 0.0 }
+                let xb = r * in_f
+                for k in 0..in_f {
+                    let xv = xd[xb + k].to_f64()
+                    let wb = k * out_f
+                    for o in 0..out_f {
+                        let idx = wb + o
+                        let p = match ch_ax {
+                            .Some(0) => params[k]
+                            .Some(1) => params[o]
+                            _ => params[0]
+                        }
+                        let wv: f64 = if bits == 4u8 {
+                            let byte = raw[idx / 2]
+                            let nib = if (idx & 1) == 0 {
+                                byte & 0x0Fu8
+                            } else {
+                                (byte >> 4) & 0x0Fu8
+                            }
+                            let qv: i32 = if (nib & 0x08u8) != 0u8 {
+                                nib.to_i32() - 16
+                            } else {
+                                nib.to_i32()
+                            }
+                            (qv - p.zero_point).to_f64() * p.scale.to_f64()
+                        } else if signed {
+                            (raw[idx].to_i8().to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
+                        } else {
+                            (raw[idx].to_i32() - p.zero_point).to_f64() * p.scale.to_f64()
+                        }
+                        acc[o] += xv * wv
+                    }
+                }
+                let ob = r * out_f
+                for o in 0..out_f { out[ob + o] = acc[o].to_f32() }
+            }
+            Tensor.from_vec(out_dims.view_of(), move out)?
+        }
+    }
+
+    let with_bias = if layer.has_bias {
+        let b = g.read(layer.base_bias)?.to_owned()
+        base_out.add(b)?
+    } else {
+        base_out
+    }
+
+    let a = g.read(layer.lora_a)?.to_owned()
+    let b = g.read(layer.lora_b)?.to_owned()
+    let in_f = a.shape()[0]
+    let rows = x.numel() / in_f
+    let out_dims = with_bias.shape().to_vec()
+    let x_2d = Tensor.from_vec([rows, in_f], x.data().to_vec())?
+    let delta_2d = x_2d.matmul(a)?.matmul(b)?.mul(Tensor.scalar(layer.scale))?
+    let delta = if out_dims.len() == 2 {
+        delta_2d
+    } else {
+        delta_2d.reshape(out_dims)?
+    }
+    with_bias.add(delta)?
+}
+
+/// Compressed base weight storage footprint in bytes (packed payload + quantization metadata).
+pub fn QloraLinear.weight_bytes(layer: QloraLinear) -> u64 {
+    match layer.compressed_storage {
+        .Some(st) => st.memory_bytes()
+        .None => layer.quantized_weight.bytes().len() + layer.quantized_weight.params().len() * 8
+    }
+}
+
+/// Equivalent dense `f32` base weight footprint in bytes (`in_features * out_features * 4`).
+pub fn QloraLinear.dense_weight_bytes(layer: QloraLinear) -> u64 {
+    match layer.compressed_storage {
+        .Some(st) => st.dense_bytes()
+        .None => layer.quantized_weight.numel() * 4
+    }
+}
+
+/// Computes `dequantize(base_weight) + (alpha / r) * (lora_a @ lora_b)` eagerly.
 pub fn QloraLinear.merged_weight(layer: QloraLinear, g: Graph) -> Tensor fails { Error } {
-    let base = layer.quantized_weight.dequantize()
+    let base = match layer.compressed_storage {
+        .Some(st) => st.dequantize()?
+        .None => layer.quantized_weight.dequantize()
+    }
     base.add(adp_lora_delta(g, layer.lora_a, layer.lora_b, layer.scale)?)?
 }
 
@@ -402,4 +935,300 @@ pub fn MoeLayer.forward(
     let .Some(out_flat) = acc else { fail .InvalidHyperparameter }
     let output = if rank == 2 { out_flat } else { g.reshape(out_flat, orig_shape)? }
     (output, aux_loss)
+}
+
+// --- True Sparse Token-Routed MoE Dispatch ---
+
+/// Capacity-aware sparse token-to-expert permutation plan created by `route_tokens_sparse`.
+pub struct SparseRoutingPlan {
+    pub num_tokens: u64
+    pub num_experts: u64
+    pub top_k: u64
+    pub capacity: u64
+    pub expert_token_indices: Vec<Vec<u64>>
+    pub expert_token_weights: Vec<Vec<f32>>
+    pub dropped_assignments: u64
+    pub dropped_tokens: u64
+    priv selected_counts: Vec<u64>
+}
+
+/// Execution telemetry returned by `MoeLayer.forward_sparse_eager`.
+@derive(Show)
+pub struct SparseMoeStats {
+    pub num_tokens: u64
+    pub num_experts: u64
+    pub top_k: u64
+    pub capacity: u64
+    pub expert_token_evals: u64
+    pub dense_token_evals: u64
+    pub active_experts: u64
+    pub dropped_assignments: u64
+    pub dropped_tokens: u64
+}
+
+@derive(Copy)
+priv struct SmoeScoredExpert {
+    priv prob: f32
+    priv expert: u64
+}
+
+priv fn smoe_cmp_scored_desc(a: SmoeScoredExpert, b: SmoeScoredExpert) -> std.Ordering {
+    if a.prob > b.prob {
+        .Less
+    } else if a.prob < b.prob {
+        .Greater
+    } else if a.expert < b.expert {
+        .Less
+    } else if a.expert > b.expert {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Builds a sparse token-to-expert permutation plan from `[num_tokens, num_experts]`
+/// router softmax probabilities.
+///
+/// When `capacity_factor > 0.0`, each expert accepts at most
+/// `ceil(capacity_factor * num_tokens * top_k / num_experts)` tokens (minimum 1) and drops
+/// overflow assignments; when `capacity_factor == 0.0`, capacity is unlimited (`num_tokens`).
+pub fn route_tokens_sparse(
+    router_probs: Tensor,
+    top_k: u64,
+    norm_topk_prob: bool,
+    capacity_factor: f32,
+) -> SparseRoutingPlan fails { Error } {
+    if router_probs.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: router_probs.rank() }
+    }
+    let num_tokens = router_probs.shape()[0]
+    let num_experts = router_probs.shape()[1]
+    if top_k == 0 || top_k > num_experts { fail .InvalidHyperparameter }
+    if !capacity_factor.is_finite() || capacity_factor < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let probs = router_probs.data()
+    for v in probs { if !v.is_finite() { fail .NonFinite } }
+
+    let capacity: u64 = if capacity_factor == 0.0 {
+        num_tokens
+    } else {
+        let raw = (capacity_factor.to_f64() * (num_tokens * top_k).to_f64()
+            / num_experts.to_f64()).ceil()
+        if raw < 1.0 { 1 } else { raw.to_u64() }
+    }
+
+    let expert_token_indices: Vec<Vec<u64>> = Vec.with_capacity(num_experts)
+    let expert_token_weights: Vec<Vec<f32>> = Vec.with_capacity(num_experts)
+    for _ in 0..num_experts {
+        expert_token_indices.push([])
+        expert_token_weights.push([])
+    }
+    let selected_counts = Vec.filled(num_experts, 0u64)
+    let dropped_assignments: u64 = 0
+    let dropped_tokens: u64 = 0
+    let row_buf: Vec<SmoeScoredExpert> = Vec.with_capacity(num_experts)
+
+    for t in 0..num_tokens {
+        row_buf.clear()
+        let base = t * num_experts
+        for e in 0..num_experts {
+            row_buf.push(SmoeScoredExpert { prob: probs[base + e], expert: e })
+        }
+        row_buf.sort_by(smoe_cmp_scored_desc)
+
+        let denom: f32 = if norm_topk_prob && top_k > 1 && top_k < num_experts {
+            let s: f32 = 0.0
+            for j in 0..top_k { s += row_buf[j].prob }
+            s + 1.0e-9
+        } else {
+            1.0
+        }
+
+        let any_dropped = false
+        for j in 0..top_k {
+            let e = row_buf[j].expert
+            let w = if norm_topk_prob && top_k > 1 && top_k < num_experts {
+                row_buf[j].prob / denom
+            } else {
+                row_buf[j].prob
+            }
+            selected_counts[e] += 1
+            if expert_token_indices[e].len() < capacity {
+                expert_token_indices[e].push(t)
+                expert_token_weights[e].push(w)
+            } else {
+                dropped_assignments += 1
+                any_dropped = true
+            }
+        }
+        if any_dropped { dropped_tokens += 1 }
+    }
+
+    SparseRoutingPlan {
+        num_tokens,
+        num_experts,
+        top_k,
+        capacity,
+        expert_token_indices,
+        expert_token_weights,
+        dropped_assignments,
+        dropped_tokens,
+        selected_counts,
+    }
+}
+
+/// Scatters and weighted-sums per-expert outputs back into `[num_tokens, dim]` according to `plan`.
+pub fn combine_tokens_sparse(
+    plan: SparseRoutingPlan,
+    expert_outputs: [Option<Tensor>],
+    dim: u64,
+) -> Tensor fails { Error } {
+    if dim == 0 { fail .InvalidHyperparameter }
+    if expert_outputs.len() != plan.num_experts { fail .IncompatibleShapes }
+    let total = elements([plan.num_tokens, dim])?
+    let acc = Vec.filled(total, 0.0f64)
+
+    for e in 0..plan.num_experts {
+        let idxs = plan.expert_token_indices[e].view_of()
+        let weights = plan.expert_token_weights[e].view_of()
+        if idxs.is_empty() {
+            if expert_outputs[e] is .Some(_) { fail .IncompatibleShapes }
+            continue
+        }
+        let .Some(e_out) = expert_outputs[e] else { fail .IncompatibleShapes }
+        if !e_out.shape().eq([idxs.len(), dim]) { fail .IncompatibleShapes }
+        let ed = e_out.data()
+        for slot in 0..idxs.len() {
+            let tok = idxs[slot]
+            if tok >= plan.num_tokens { fail .OutOfBounds { axis: 0, index: tok } }
+            let w = weights[slot].to_f64()
+            let src_off = slot * dim
+            let dst_off = tok * dim
+            for d in 0..dim {
+                acc[dst_off + d] += ed[src_off + d].to_f64() * w
+            }
+        }
+    }
+
+    let out = Vec.filled(total, 0.0f32)
+    for i in 0..total { out[i] = acc[i].to_f32() }
+    Tensor.from_vec([plan.num_tokens, dim], move out)?
+}
+
+priv fn smoe_linear_eager(g: Graph, layer: Linear, x: Tensor) -> Tensor fails { Error } {
+    let w = g.read(layer.weight)?.to_owned()
+    let prod = x.matmul(w)?
+    if layer.has_bias {
+        let b = g.read(layer.bias)?.to_owned()
+        prod.add(b)?
+    } else {
+        prod
+    }
+}
+
+priv fn smoe_expert_eager(g: Graph, expert: TransformerFfn, x: Tensor) -> Tensor fails { Error } {
+    match expert {
+        .SwiGlu(sw) => {
+            let gate = smoe_linear_eager(g, sw.gate_proj, x)?.silu()
+            let up = smoe_linear_eager(g, sw.up_proj, x)?
+            let hidden = gate.mul(up)?
+            smoe_linear_eager(g, sw.down_proj, hidden)?
+        }
+        .Mlp(mlp) => {
+            let h = smoe_linear_eager(g, mlp.fc1, x)?.gelu()
+            smoe_linear_eager(g, mlp.fc2, h)?
+        }
+    }
+}
+
+priv fn smoe_gather_rows(x_flat: Tensor, idxs: [u64], dim: u64) -> Tensor fails { Error } {
+    let n = elements([idxs.len(), dim])?
+    let src = x_flat.data()
+    let values = Vec.filled(n, 0.0f32)
+    for r in 0..idxs.len() {
+        let src_off = idxs[r] * dim
+        let dst_off = r * dim
+        for d in 0..dim { values[dst_off + d] = src[src_off + d] }
+    }
+    Tensor.from_vec([idxs.len(), dim], move values)?
+}
+
+/// True sparse token-routed eager forward pass evaluating each expert ONLY on the tokens
+/// routed to it (`<= num_tokens * top_k` token-expert evaluations instead of dense
+/// `num_tokens * num_experts`).
+///
+/// Matches dense `MoeLayer.forward` numerically when no tokens are dropped (`capacity_factor == 0.0`
+/// or sufficient capacity) and returns `(output_tensor, aux_loss_f32, stats)`.
+pub fn MoeLayer.forward_sparse_eager(
+    layer: MoeLayer,
+    g: Graph,
+    x: Tensor,
+    capacity_factor: f32,
+) -> (Tensor, f32, SparseMoeStats) fails { Error } {
+    let orig_shape = x.shape().to_vec()
+    let rank = orig_shape.len()
+    if rank < 2 || orig_shape[rank - 1] != layer.config.dim {
+        fail .IncompatibleShapes
+    }
+    for v in x.data() { if !v.is_finite() { fail .NonFinite } }
+
+    let dim = layer.config.dim
+    let num_experts = layer.config.num_experts
+    let top_k = layer.config.top_k
+    let tokens = x.numel() / dim
+    let x_flat = Tensor.from_vec([tokens, dim], x.data().to_vec())?
+
+    let router_logits = smoe_linear_eager(g, layer.router, x_flat)?
+    let router_probs = router_logits.softmax(1)?
+    let plan = route_tokens_sparse(
+        router_probs, top_k, layer.config.norm_topk_prob, capacity_factor,
+    )?
+
+    // Switch / GShard load-balancing auxiliary loss: aux_weight * E * sum_e(f_e * P_e).
+    let probs_data = router_probs.data()
+    let sum_fp: f64 = 0.0
+    let inv_tok = 1.0 / tokens.to_f64()
+    let inv_assign = 1.0 / (tokens * top_k).to_f64()
+    for e in 0..num_experts {
+        let p_sum: f64 = 0.0
+        for t in 0..tokens { p_sum += probs_data[t * num_experts + e].to_f64() }
+        let p_e = p_sum * inv_tok
+        let f_e = plan.selected_counts[e].to_f64() * inv_assign
+        sum_fp += f_e * p_e
+    }
+    let aux_loss = (layer.config.aux_loss_weight.to_f64()
+        * num_experts.to_f64()
+        * sum_fp).to_f32()
+
+    let expert_outputs: Vec<Option<Tensor>> = Vec.with_capacity(num_experts)
+    let active_experts: u64 = 0
+    let expert_token_evals: u64 = 0
+    for e in 0..num_experts {
+        let idxs = plan.expert_token_indices[e].view_of()
+        if idxs.is_empty() {
+            expert_outputs.push(.None)
+            continue
+        }
+        active_experts += 1
+        expert_token_evals += idxs.len()
+        let x_e = smoe_gather_rows(x_flat, idxs, dim)?
+        let y_e = smoe_expert_eager(g, layer.experts[e], x_e)?
+        expert_outputs.push(.Some(move y_e))
+    }
+
+    let out_flat = combine_tokens_sparse(plan, expert_outputs, dim)?
+    let out = if rank == 2 { out_flat } else { out_flat.reshape(orig_shape)? }
+    let stats = SparseMoeStats {
+        num_tokens: tokens,
+        num_experts,
+        top_k,
+        capacity: plan.capacity,
+        expert_token_evals,
+        dense_token_evals: tokens * num_experts,
+        active_experts,
+        dropped_assignments: plan.dropped_assignments,
+        dropped_tokens: plan.dropped_tokens,
+    }
+    (move out, aux_loss, stats)
 }
