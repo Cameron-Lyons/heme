@@ -659,3 +659,157 @@ test "PrefetchDataLoader and TransformPipeline.apply_parallel match sequential e
         assert (try bad_loader.next_batch()) is .Err(.SizeMismatch)
     }
 }
+
+test "Data pipelines guard DistributedSampler overflow, delimiter trimming, format checks, cursor atomicity, normalize overflow, and prefetch isolation" {
+    // #20: DistributedSampler guards len() * world_size overflow cleanly.
+    assert (try DistributedSampler.new(std.u64.MAX, 2, 0, drop_last: false))
+        is .Err(.ShapeOverflow)
+    let ds_drop = DistributedSampler.new(std.u64.MAX, 2, 0, drop_last: true)?
+    assert ds_drop.total_size() == std.u64.MAX - 1
+    let ds_even = DistributedSampler.new(std.u64.MAX - 1, 2, 0, drop_last: false)?
+    assert ds_even.total_size() == std.u64.MAX - 1
+    let ds_one = DistributedSampler.new(std.u64.MAX, 1, 0, drop_last: false)?
+    assert ds_one.total_size() == std.u64.MAX
+
+    // #21: ChunkedStreamDataset does not trim delimiter bytes ('\t' or ' ') before splitting.
+    let bad_tsv_lead = ChunkedStreamDataset.from_bytes(
+        std.bytes.of_str("\t1.0\t2.0\n"),
+        .CsvFloats { num_features: 1, num_targets: 1, delimiter: 9 },
+        2,
+    )?
+    assert (try bad_tsv_lead.next_float_chunk()) is .Err(.BadFormat)
+    let bad_tsv_trail = ChunkedStreamDataset.from_bytes(
+        std.bytes.of_str("1.0\t2.0\t\n"),
+        .CsvFloats { num_features: 1, num_targets: 1, delimiter: 9 },
+        2,
+    )?
+    assert (try bad_tsv_trail.next_float_chunk()) is .Err(.BadFormat)
+    let bad_tsv_only = ChunkedStreamDataset.from_bytes(
+        std.bytes.of_str("\t\t\n1.0\t2.0\n"),
+        .CsvFloats { num_features: 1, num_targets: 1, delimiter: 9 },
+        2,
+    )?
+    assert (try bad_tsv_only.next_float_chunk()) is .Err(.BadFormat)
+    let bad_space_tok = ChunkedStreamDataset.from_bytes(
+        std.bytes.of_str(" 1 2\n"),
+        .CsvTokens { delimiter: 32 },
+        2,
+    )?
+    assert (try bad_space_tok.next_sequence_chunk()) is .Err(.BadFormat)
+    // Valid TSV with outer spaces and truly blank line still parses cleanly.
+    let ok_tsv = ChunkedStreamDataset.from_bytes(
+        std.bytes.of_str("   \n  1.0 \t 2.0  \n"),
+        .CsvFloats { num_features: 1, num_targets: 1, delimiter: 9 },
+        2,
+    )?
+    let .Some((tx_ok, ty_ok)) = ok_tsv.next_float_chunk()? else { assert false; return }
+    assert tx_ok.data().eq([1.0])
+    let .Some(tyv) = ty_ok else { assert false; return }
+    assert tyv.data().eq([2.0])
+
+    // #22: Typed stream accessors validate format upfront without consuming chunk 0 or hiding empty mismatch.
+    let fmt_ds = ChunkedStreamDataset.from_bytes(
+        std.bytes.of_str("1.0,2.0\n3.0,4.0\n"),
+        .CsvFloats { num_features: 2 },
+        1,
+    )?
+    assert (try fmt_ds.next_token_chunk()) is .Err(.UnsupportedDType)
+    assert (try fmt_ds.next_sequence_chunk()) is .Err(.UnsupportedDType)
+    assert fmt_ds.records_read() == 0
+    // Chunk 0 must still be completely intact!
+    let .Some((kept0, _)) = fmt_ds.next_float_chunk()? else { assert false; return }
+    assert kept0.data().eq([1.0, 2.0])
+    // Empty stream with wrong accessor must still fail .UnsupportedDType (not return .None!).
+    let empty_csv = ChunkedStreamDataset.from_bytes([], .CsvFloats { num_features: 1 }, 1)?
+    assert (try empty_csv.next_token_chunk()) is .Err(.UnsupportedDType)
+    assert (try empty_csv.next_sequence_chunk()) is .Err(.UnsupportedDType)
+    let empty_tok = ChunkedStreamDataset.from_bytes([], .BinaryI64Tokens { seq_len: 2 }, 1)?
+    assert (try empty_tok.next_float_chunk()) is .Err(.UnsupportedDType)
+
+    // #41: SequenceDataLoader.next_batch leaves cursor unchanged when collate_indices fails.
+    let sds_bad = SequenceDataset.new([[], [1, 2]])?
+    let sdl_bad = SequenceDataLoader.new(move sds_bad, 1, 0, .None, .{})?
+    assert (try sdl_bad.next_batch()) is .Err(.EmptyAxis)
+    assert sdl_bad.save_cursor().cursor == 0
+    assert (try sdl_bad.next_batch()) is .Err(.EmptyAxis)
+    assert sdl_bad.save_cursor().cursor == 0
+
+    // #42: normalize_channels checks output finiteness after f32 conversion.
+    assert (try normalize_channels(Tensor.new([1, 1, 1], [1.0])?, [0.0], [1.0e-39f32]))
+        is .Err(.NonFinite)
+
+    provide { std.tasks.PoolTasks } {
+        // #23: PrefetchDataLoader save_cursor / restore_cursor preserves epoch onto a fresh loader instance!
+        let imgs = Vec.from_fn(8 * 2 * 4 * 1) { i => i.to_f32() }
+        let ds_live = TensorDataset.new(Tensor.from_vec([8, 2, 4, 1], imgs.clone())?, .None)?
+        let ds_fresh = TensorDataset.new(Tensor.from_vec([8, 2, 4, 1], move imgs)?, .None)?
+        let live_pf = PrefetchDataLoader.new(
+            move ds_live,
+            2,
+            [.RandomHorizontalFlip { prob: 0.5 }],
+            shuffle: true,
+            prefetch_batches: 2,
+            seed: 77,
+        )?
+        let r_ep = std.rand.seeded(33)
+        // Advance to epoch 3 so epoch != 0.
+        live_pf.reset(mut r_ep)
+        live_pf.reset(mut r_ep)
+        live_pf.reset(mut r_ep)
+        let _ = live_pf.next_batch()?
+        let cur = live_pf.save_cursor()
+        assert cur.epoch == 3 && cur.cursor == 2
+        let cur_rt = LoaderCursor.from_json(cur.to_json())?
+        assert cur_rt == cur
+
+        let rem_live: Vec<Tensor> = []
+        loop {
+            match live_pf.next_batch()? {
+                .Some((bx, _)) => rem_live.push(move bx)
+                .None => break
+            }
+        }
+        assert rem_live.len() == 3
+
+        let fresh_pf = PrefetchDataLoader.new(
+            move ds_fresh,
+            2,
+            [.RandomHorizontalFlip { prob: 0.5 }],
+            shuffle: true,
+            prefetch_batches: 2,
+            seed: 77,
+        )?
+        fresh_pf.restore_cursor(cur_rt)?
+        let rem_fresh: Vec<Tensor> = []
+        loop {
+            match fresh_pf.next_batch()? {
+                .Some((bx, _)) => rem_fresh.push(move bx)
+                .None => break
+            }
+        }
+        assert rem_fresh.len() == 3
+        for i in 0..3 {
+            assert rem_fresh[i].data().eq(rem_live[i].data())
+        }
+
+        // #43: PrefetchDataLoader defers lookahead batch errors so earlier valid batches are yielded!
+        let mixed_vals = Vec.filled(4 * 2 * 2 * 1, 1.0f32)
+        // Put NaN in sample 2 (batch 1), while samples 0..1 (batch 0) are completely finite!
+        mixed_vals[2 * 4] = std.f32.NAN
+        let ds_mix = TensorDataset.new(Tensor.from_vec([4, 2, 2, 1], move mixed_vals)?, .None)?
+        let pf_mix = PrefetchDataLoader.new(
+            move ds_mix,
+            2,
+            [.NormalizeChannels { mean: [0.0], std: [1.0] }],
+            shuffle: false,
+            prefetch_batches: 2,
+            seed: 1,
+        )?
+        let .Some((b0, _)) = pf_mix.next_batch()? else { assert false; return }
+        assert b0.shape().eq([2, 2, 2, 1]) && b0.data()[0] == 1.0
+        assert pf_mix.save_cursor().cursor == 2
+        // Now consuming batch 1 surfaces its .NonFinite error without advancing cursor past batch 1.
+        assert (try pf_mix.next_batch()) is .Err(.NonFinite)
+        assert pf_mix.save_cursor().cursor == 2
+    }
+}

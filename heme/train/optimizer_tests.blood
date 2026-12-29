@@ -788,3 +788,262 @@ test "MultiOptimizerStep save_state and load_state round-trip alternating optimi
     assert g1.read(gw1)?.data().eq(g2.read(gw2)?.data())
     assert g1.read(dw1)?.data().eq(g2.read(dw2)?.data())
 }
+
+test "GradClip.Norm and Muon handle huge finite gradients without zeroing and reject Inf/NaN" {
+    // 1. GradClip.Norm on single huge finite gradient 1.0e20 (> sqrt(f32::MAX) ~ 1.84e19).
+    let g1 = Graph.new()
+    let w1 = g1.parameter(Tensor.scalar(2.0))
+    let mult1 = g1.hyperparam(1.0e20)
+    let loss1 = g1.mul(w1, mult1)?
+    g1.minimize_with(
+        loss1,
+        .Sgd { lr: 1.0 },
+        TrainConfig { clip: .Norm { max_norm: 1.0, epsilon: 1.0e-6 } },
+    )?
+    let _ = g1.train_step()?
+    // Clipped gradient must equal 1.0 (not 0.0!) -> w1 = 2.0 - 1.0 = 1.0.
+    assert (g1.read(w1)?.item()? - 1.0).abs() < 1.0e-4
+
+    // 2. GradClip.Norm on 100 elements of 2.0e18 (sum of squares overflows f32 without rescaling)
+    //    and on [3.0e38, 3.0e38] (true L2 norm 4.24e38 > f32::MAX!).
+    let g2 = Graph.new()
+    let w2 = g2.parameter(Tensor.zeros([100])?)
+    let c2 = g2.constant(Tensor.full([100], 2.0e18)?)
+    let loss2 = g2.sum(g2.mul(w2, c2)?)?
+    g2.minimize_with(
+        loss2,
+        .Sgd { lr: 1.0 },
+        TrainConfig { clip: .Norm { max_norm: 10.0, epsilon: 1.0e-6 } },
+    )?
+    let _ = g2.train_step()?
+    // Norm of 100 copies of 2e18 is 2e19 -> clipped to max_norm=10 => each elem is 1.0 => w = -1.0.
+    for v in g2.read(w2)?.data() { assert (v - -1.0).abs() < 1.0e-4 }
+
+    let g3 = Graph.new()
+    let w3 = g3.parameter(Tensor.zeros([2])?)
+    let c3 = g3.constant(Tensor.new([2], [3.0e38, 3.0e38])?)
+    let loss3 = g3.sum(g3.mul(w3, c3)?)?
+    g3.minimize_with(
+        loss3,
+        .Sgd { lr: 1.0 },
+        TrainConfig { clip: .Norm { max_norm: 1.0, epsilon: 1.0e-6 } },
+    )?
+    let _ = g3.train_step()?
+    let inv_s2 = (1.0f64 / 2.0f64.sqrt()).to_f32()
+    for v in g3.read(w3)?.data() { assert (v - -inv_s2).abs() < 1.0e-4 }
+
+    // 3. GradClip.Norm preserves tiny subnormal-adjacent entries when unclipped.
+    let g4 = Graph.new()
+    let w4 = g4.parameter(Tensor.zeros([2])?)
+    let c4 = g4.constant(Tensor.new([2], [1.0e15, 1.0e-30])?)
+    let loss4 = g4.sum(g4.mul(w4, c4)?)?
+    g4.minimize_with(
+        loss4,
+        .Sgd { lr: 1.0 },
+        TrainConfig { clip: .Norm { max_norm: 1.0e20, epsilon: 1.0e-6 } },
+    )?
+    let _ = g4.train_step()?
+    assert (g4.read(w4)?.data()[1] - -1.0e-30).abs() < 1.0e-35
+
+    // 4. GradClip.Norm rejects +Inf, -Inf, and NaN gradients with .NonFinite (atomic rollback).
+    for bad_val in [std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN] {
+        let gi = Graph.new()
+        let wi = gi.parameter(Tensor.new([2], [1.0, 2.0])?)
+        let ci = gi.data(Tensor.new([2], [1.0, bad_val])?)
+        let li = gi.sum(gi.mul(wi, ci)?)?
+        gi.minimize_with(
+            li,
+            .Sgd { lr: 0.1 },
+            TrainConfig { clip: .Norm { max_norm: 1.0, epsilon: 1.0e-6 } },
+        )?
+        assert (try gi.train_step()) is .Err(.NonFinite)
+        assert gi.read(wi)?.data().eq([1.0, 2.0])
+    }
+
+    // 5. Muon (newton_schulz_matrix) orthogonalizes huge finite 2D gradients instead of zeroing,
+    //    and still rejects non-finite gradients with .NonFinite.
+    let gm = Graph.new()
+    let wm = gm.parameter(Tensor.zeros([2, 2])?)
+    let cm = gm.data(Tensor.new([2, 2], [1.0e20, 0.0, 0.0, 1.0e20])?)
+    let lm = gm.sum(gm.mul(wm, cm)?)?
+    gm.minimize(lm, .Muon { lr: 1.0, momentum: 0.0, nesterov: false, ns_steps: 5 })?
+    let _ = gm.train_step()?
+    let wm_d = gm.read(wm)?.data()
+    assert wm_d[0] < -0.5 && wm_d[3] < -0.5
+    assert wm_d[1].abs() < 1.0e-4 && wm_d[2].abs() < 1.0e-4
+
+    // Non-finite gradient in Muon must fail .NonFinite and leave wm unchanged.
+    let snap_m = wm_d.to_vec()
+    gm.assign(cm, Tensor.new([2, 2], [std.f32.INFINITY, 0.0, 0.0, 1.0])?)?
+    assert (try gm.train_step()) is .Err(.NonFinite)
+    assert gm.read(wm)?.data().eq(snap_m)
+}
+
+test "MultiOptimizerStep isolates aux buffers/RNG across objectives and detaches leaf/shared buffer sources" {
+    // 1. Two independent models A and B on the same Graph with BatchNorm1d + Dropout.
+    let g = Graph.new()
+    let xa = g.data(Tensor.new([4, 2], [1.0, 10.0, 3.0, 12.0, 5.0, 14.0, 7.0, 16.0])?)
+    let xb = g.data(Tensor.new([4, 2], [-2.0, 20.0, -4.0, 22.0, -6.0, 24.0, -8.0, 26.0])?)
+    let bn_a = BatchNorm1d.new(mut g, 2, 0.5, 1.0e-5)?
+    let bn_b = BatchNorm1d.new(mut g, 2, 0.5, 1.0e-5)?
+    let drop_a = Dropout.new(mut g, 0.25, 11)?
+    let drop_b = Dropout.new(mut g, 0.25, 22)?
+    let h_a = bn_a.forward(mut g, xa)?
+    let out_a = drop_a.forward(mut g, h_a)?
+    let h_b = bn_b.forward(mut g, xb)?
+    let out_b = drop_b.forward(mut g, h_b)?
+    let loss_a = g.mean(g.square(out_a)?)?
+    let loss_b = g.mean(g.square(out_b)?)?
+
+    let step_a = g.add_optimizer(loss_a, bn_a.parameters(), .Sgd { lr: 0.1 }, TrainConfig {})?
+    let step_b = g.add_optimizer(loss_b, bn_b.parameters(), .Sgd { lr: 0.1 }, TrainConfig {})?
+
+    // Stepping A updates ONLY bn_a + drop_a.counter; B's running stats & RNG stay untouched!
+    let _ = step_a.step(mut g)?
+    assert g.read(bn_a.running_mean)?.data()[1] > 5.0
+    assert g.read(drop_a.counter)?.item()? == 1.0
+    assert g.read(bn_b.running_mean)?.data().eq([0.0, 0.0])
+    assert g.read(bn_b.running_var)?.data().eq([1.0, 1.0])
+    assert g.read(drop_b.counter)?.item()? == 0.0
+
+    // Save A state, step B, then load A state -> B's buffers and RNG counter stay untouched!
+    let snap_a = step_a.save_state(g)?
+    let _ = step_b.step(mut g)?
+    let b_rm = g.read(bn_b.running_mean)?.data().to_vec()
+    let b_rv = g.read(bn_b.running_var)?.data().to_vec()
+    assert b_rm[1] > 10.0 && g.read(drop_b.counter)?.item()? == 1.0
+    step_a.load_state(mut g, snap_a)?
+    assert g.read(bn_b.running_mean)?.data().eq(b_rm)
+    assert g.read(bn_b.running_var)?.data().eq(b_rv)
+    assert g.read(drop_b.counter)?.item()? == 1.0
+
+    // 2. GAN-style shared D BatchNorm running in both loss_d (on x_real) and loss_g (on fake=gen(z)):
+    //    disc_step MUST NOT pull in loss_g's forward pass (proving z=NaN does not break disc_step!).
+    let gan = Graph.new()
+    let x_real = gan.data(Tensor.new([4, 2], [2.0, 4.0, 4.0, 6.0, 6.0, 8.0, 8.0, 10.0])?)
+    let z_noise = gan.data(Tensor.new([4, 2], [1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0])?)
+    let gen_w = gan.parameter(Tensor.new([2, 2], [1.0, 0.0, 0.0, 1.0])?)
+    let disc_bn = BatchNorm1d.new(mut gan, 2, 0.5, 1.0e-5)?
+    let d_real = disc_bn.forward(mut gan, x_real)?
+    let loss_d = gan.mean(gan.square(d_real)?)?
+    let fake = gan.matmul(z_noise, gen_w)?
+    let d_fake = disc_bn.forward(mut gan, fake)?
+    let loss_g = gan.mean(gan.square(d_fake)?)?
+
+    let disc_step = gan.add_optimizer(loss_d, disc_bn.parameters(), .Sgd { lr: 0.1 }, TrainConfig {})?
+    let gen_step = gan.add_optimizer(loss_g, [gen_w], .Sgd { lr: 0.1 }, TrainConfig {})?
+
+    // Poison z_noise with NaN: disc_step must still succeed and update disc_bn from x_real only!
+    gan.assign(z_noise, Tensor.full([4, 2], std.f32.NAN)?)?
+    let _ = disc_step.step(mut gan)?
+    // Mean of x_real col 0 is 5.0 -> running_mean[0] = 0.5 * 5.0 = 2.5!
+    assert (gan.read(disc_bn.running_mean)?.data()[0] - 2.5).abs() < 1.0e-5
+    // Restore finite z_noise so gen_step also runs cleanly.
+    gan.assign(z_noise, Tensor.new([4, 2], [1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0])?)?
+    let _ = gen_step.step(mut gan)?
+    assert gan.read(gen_w)?.data()[0].is_finite()
+
+    // 3. Leaf buffer_update source and shared expression source are never corrupted by values.swap
+    //    in BOTH Graph.train_step and MultiOptimizerStep.step!
+    let gs = Graph.new()
+    let p = gs.parameter(Tensor.scalar(2.0))
+    let buf_leaf = gs.buffer(Tensor.scalar(1.0))
+    let src_const = gs.scalar(9.0)
+    let buf_s1 = gs.buffer(Tensor.scalar(10.0))
+    let buf_s2 = gs.buffer(Tensor.scalar(20.0))
+    let shared_expr = gs.add(p, gs.scalar(5.0))?
+    gs.add_buffer_update(buf_leaf, src_const)?
+    gs.add_buffer_update(buf_s1, shared_expr)?
+    gs.add_buffer_update(buf_s2, shared_expr)?
+    let ls = gs.square(gs.add(p, gs.add(buf_leaf, gs.add(buf_s1, buf_s2)?)?)?)?
+    gs.minimize(ls, .Sgd { lr: 0.01 })?
+    let _ = gs.train_step()?
+    assert gs.read(src_const)?.item()? == 9.0
+    assert gs.read(buf_leaf)?.item()? == 9.0
+    assert gs.read(buf_s1)?.item()? == 7.0
+    assert gs.read(buf_s2)?.item()? == 7.0
+    // Second step must still see src_const == 9.0 (not swapped to old buf_leaf == 1.0!).
+    let _ = gs.train_step()?
+    assert gs.read(src_const)?.item()? == 9.0
+    assert gs.read(buf_leaf)?.item()? == 9.0
+
+    let gm = Graph.new()
+    let pm = gm.parameter(Tensor.scalar(2.0))
+    let mb_leaf = gm.buffer(Tensor.scalar(1.0))
+    let m_data = gm.data(Tensor.scalar(42.0))
+    let mb1 = gm.buffer(Tensor.scalar(10.0))
+    let mb2 = gm.buffer(Tensor.scalar(20.0))
+    let m_shared = gm.add(pm, gm.scalar(3.0))?
+    gm.add_buffer_update(mb_leaf, m_data)?
+    gm.add_buffer_update(mb1, m_shared)?
+    gm.add_buffer_update(mb2, m_shared)?
+    let lm = gm.square(gm.add(pm, gm.add(mb_leaf, gm.add(mb1, mb2)?)?)?)?
+    let mstep = gm.add_optimizer(lm, [pm], .Sgd { lr: 0.01 }, TrainConfig {})?
+    let _ = mstep.step(mut gm)?
+    assert gm.read(m_data)?.item()? == 42.0
+    assert gm.read(mb_leaf)?.item()? == 42.0
+    assert gm.read(mb1)?.item()? == 5.0
+    assert gm.read(mb2)?.item()? == 5.0
+}
+
+test "MultiOptimizerStep load_state rejects mismatched optimizer type, hyperparams, and clip configs" {
+    let g_sgd = Graph.new()
+    let w_sgd = g_sgd.parameter(Tensor.new([2], [1.0, -2.0])?)
+    let l_sgd = g_sgd.sum(g_sgd.square(w_sgd)?)?
+    let step_sgd = g_sgd.add_optimizer(
+        l_sgd,
+        [w_sgd],
+        .Sgd { lr: 0.1, momentum: 0.9 },
+        TrainConfig {},
+    )?
+    let _ = step_sgd.step(mut g_sgd)?
+    let sgd_bytes = step_sgd.save_state(g_sgd)?
+
+    // Same parameter shape & same number of state leaves (1 param + 1 state), different optimizer type!
+    let g_ada = Graph.new()
+    let w_ada = g_ada.parameter(Tensor.new([2], [5.0, 6.0])?)
+    let l_ada = g_ada.sum(g_ada.square(w_ada)?)?
+    let step_ada = g_ada.add_optimizer(l_ada, [w_ada], .Adagrad { lr: 0.1 }, TrainConfig {})?
+    assert (try step_ada.load_state(mut g_ada, sgd_bytes)) is .Err(.IncompatibleCheckpoint)
+    assert g_ada.read(w_ada)?.data().eq([5.0, 6.0])
+
+    // Same optimizer type, different momentum hyperparameter.
+    let g_sgd2 = Graph.new()
+    let w_sgd2 = g_sgd2.parameter(Tensor.new([2], [5.0, 6.0])?)
+    let l_sgd2 = g_sgd2.sum(g_sgd2.square(w_sgd2)?)?
+    let step_sgd2 = g_sgd2.add_optimizer(
+        l_sgd2,
+        [w_sgd2],
+        .Sgd { lr: 0.1, momentum: 0.5 },
+        TrainConfig {},
+    )?
+    assert (try step_sgd2.load_state(mut g_sgd2, sgd_bytes)) is .Err(.IncompatibleCheckpoint)
+    assert g_sgd2.read(w_sgd2)?.data().eq([5.0, 6.0])
+
+    // Same optimizer, different GradClip config.
+    let g_clip = Graph.new()
+    let w_clip = g_clip.parameter(Tensor.new([2], [5.0, 6.0])?)
+    let l_clip = g_clip.sum(g_clip.square(w_clip)?)?
+    let step_clip = g_clip.add_optimizer(
+        l_clip,
+        [w_clip],
+        .Sgd { lr: 0.1, momentum: 0.9 },
+        TrainConfig { clip: .Value(1.0) },
+    )?
+    assert (try step_clip.load_state(mut g_clip, sgd_bytes)) is .Err(.IncompatibleCheckpoint)
+    assert g_clip.read(w_clip)?.data().eq([5.0, 6.0])
+
+    // Graph.reset_accumulation clears counter and partial gradients cleanly.
+    let ga = Graph.new()
+    let wa = ga.parameter(Tensor.scalar(2.0))
+    let xa = ga.data(Tensor.scalar(10.0))
+    ga.minimize_with(ga.square(ga.sub(wa, xa)?)?, .Sgd { lr: 0.1 }, TrainConfig { accum_steps: 3 })?
+    let _ = ga.train_step()?
+    assert ga.accum_step_count() == 1
+    ga.reset_accumulation()
+    assert ga.accum_step_count() == 0 && !ga.is_update_step()
+    // Now 3 zero-gradient steps produce zero update (proving old gradient from x=10 was cleared!).
+    ga.assign(xa, Tensor.scalar(2.0))?
+    for _ in 0..3 { let _ = ga.train_step()? }
+    assert ga.read(wa)?.item()? == 2.0
+}

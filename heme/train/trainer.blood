@@ -541,28 +541,40 @@ pub fn Trainer.new(config: TrainLoopConfig) -> Trainer fails { Error } {
     }
 }
 
+/// Attaches a per-optimizer-step `LrSchedule`, replacing any previously configured
+/// step or `ReduceOnPlateau` scheduler (step schedules and plateau decay are mutually exclusive).
 pub fn Trainer.with_lr_schedule(mut t: Trainer, schedule: LrSchedule) fails { Error } {
     let _ = schedule.lr_at(0)?
     t.step_schedule = .Single(.Core(schedule))
+    t.plateau = .None
 }
 
+/// Attaches a per-optimizer-step `ExtendedLrSchedule`, replacing any previously configured
+/// step or `ReduceOnPlateau` scheduler (step schedules and plateau decay are mutually exclusive).
 pub fn Trainer.with_extended_lr_schedule(
     mut t: Trainer,
     move schedule: ExtendedLrSchedule,
 ) fails { Error } {
     let _ = schedule.lr_at(0)?
     t.step_schedule = .Single(.Extended(move schedule))
+    t.plateau = .None
 }
 
+/// Attaches a per-optimizer-step `SequentialLrSchedule`, replacing any previously configured
+/// step or `ReduceOnPlateau` scheduler (step schedules and plateau decay are mutually exclusive).
 pub fn Trainer.with_sequential_lr_schedule(
     mut t: Trainer,
     move schedule: SequentialLrSchedule,
 ) {
     t.step_schedule = .Sequential(move schedule)
+    t.plateau = .None
 }
 
+/// Attaches an epoch-level `ReduceOnPlateau` scheduler, replacing any previously configured
+/// step-based LR schedule (step schedules and plateau decay are mutually exclusive).
 pub fn Trainer.with_plateau_scheduler(mut t: Trainer, sched: ReduceOnPlateau) {
     t.plateau = .Some(sched)
+    t.step_schedule = .None
 }
 
 pub fn Trainer.with_early_stopping(mut t: Trainer, es: EarlyStopping) {
@@ -614,6 +626,51 @@ priv fn trn_validate_nodes(
     loss_node
 }
 
+priv fn trn_count_matching_batches(
+    order_len: u64,
+    batch_size: u64,
+    drop_last: bool,
+    feat_shape: [u64],
+    tgt_shape_opt: Option<[u64]>,
+    in_shape: [u64],
+    tgt_shape: Option<[u64]>,
+    skip_partial: bool,
+) -> u64 fails { Error } {
+    if tgt_shape.is_some() && tgt_shape_opt.is_none() && order_len > 0 {
+        let rem = order_len
+        if !(drop_last && rem < batch_size) { fail Error.IncompatibleShapes }
+    }
+    let feat_tail_ok = feat_shape.len() == in_shape.len()
+        && !in_shape.is_empty()
+        && feat_shape[1..feat_shape.len()].eq(in_shape[1..in_shape.len()])
+    let want_b = if in_shape.is_empty() { 0 } else { in_shape[0] }
+    let tgt_ok = match (tgt_shape, tgt_shape_opt) {
+        (.None, _) => true
+        (.Some(_), .None) => false
+        (.Some(ref_ts), .Some(ds_ts)) => {
+            ds_ts.len() == ref_ts.len()
+                && !ref_ts.is_empty()
+                && ref_ts[0] == want_b
+                && ds_ts[1..ds_ts.len()].eq(ref_ts[1..ref_ts.len()])
+        }
+    }
+    let cur: u64 = 0
+    let valid: u64 = 0
+    while cur < order_len {
+        let rem = order_len - cur
+        if drop_last && rem < batch_size { break }
+        let take = std.num.min(batch_size, rem)
+        cur += take
+        let matches = feat_tail_ok && take == want_b && tgt_ok
+        if matches {
+            valid += 1
+        } else if !skip_partial {
+            fail Error.IncompatibleShapes
+        }
+    }
+    valid
+}
+
 priv fn trn_finalize_epoch(
     mut t: Trainer,
     mut g: Graph,
@@ -624,7 +681,8 @@ priv fn trn_finalize_epoch(
     eval_loss: Option<f32>,
     elapsed_ns: u64,
 ) -> EpochSummary fails { Error } {
-    let monitored = eval_loss ?? train_loss
+    let effective_train_loss = if train_batches > 0 { train_loss } else { std.f32.NAN }
+    let monitored = eval_loss ?? effective_train_loss
     if t.plateau is .Some(p) {
         let plateau = p
         let next_lr = plateau.step(monitored)
@@ -646,7 +704,7 @@ priv fn trn_finalize_epoch(
     let cur_lr = g.lr()?
     t.epochs_done += 1
     let rec = MetricRecord.new(epoch, t.global_step, "epoch")
-    rec.add("train_loss", train_loss)
+    rec.add("train_loss", effective_train_loss)
     if eval_loss is .Some(vl) { rec.add("eval_loss", vl) }
     rec.add("lr", cur_lr)
     t.jsonl.log(rec)
@@ -659,7 +717,7 @@ priv fn trn_finalize_epoch(
         epoch,
         global_step: t.global_step,
         train_batches,
-        train_loss,
+        train_loss: effective_train_loss,
         eval_batches,
         eval_loss,
         lr: cur_lr,
@@ -689,19 +747,52 @@ pub fn Trainer.fit_with_callbacks(
     } else {
         .None
     }
-    let rng = std.rand.seeded(t.config.seed)
-    let eval_rng = std.rand.seeded(t.config.seed ^ 0x517c_c1b7_2722_0a95u64)
+    let accum = g.accum_steps()
     let summaries: Vec<EpochSummary> = Vec.with_capacity(t.config.epochs)
 
     for _ in 0..t.config.epochs {
         let epoch = t.epochs_done
         let t0 = std.perf.now_ns()
+        let rng = std.rand.seeded(dx_mix_seed(t.config.seed, epoch))
+        let eval_rng = std.rand.seeded(
+            dx_mix_seed(t.config.seed ^ 0x517c_c1b7_2722_0a95u64, epoch),
+        )
         g.train()
         train_loader.reset(mut rng)
+        let ds_tgt_shape: Option<[u64]> = if train_loader.dataset.targets is .Some(tt) {
+            .Some(tt.shape())
+        } else {
+            .None
+        }
+        let ref_tgt_slice: Option<[u64]> = if tgt_shape is .Some(ts) {
+            .Some(ts.view_of())
+        } else {
+            .None
+        }
+        let valid_batches = trn_count_matching_batches(
+            train_loader.order.len(),
+            train_loader.batch_size,
+            train_loader.drop_last,
+            train_loader.dataset.features.shape(),
+            ds_tgt_shape,
+            in_shape,
+            ref_tgt_slice,
+            t.config.skip_partial_batches,
+        )?
+        let max_batches = if accum > 1 {
+            (valid_batches / accum) * accum
+        } else {
+            valid_batches
+        }
+        if max_batches == 0 { fail Error.EmptyAxis(0) }
+        if t.plateau is .Some(p) { g.set_lr(p.current_lr())? }
+        if accum > 1 && g.accum_step_count() != 0 { g.reset_accumulation() }
+
         let train_mean = RunningMean.new()
         let train_batches: u64 = 0
 
         loop {
+            if train_batches >= max_batches { break }
             let .Some((bx, by)) = train_loader.next_batch() else { break }
             if !bx.shape().eq(in_shape) {
                 if t.config.skip_partial_batches { continue }
@@ -731,9 +822,13 @@ pub fn Trainer.fit_with_callbacks(
             train_mean.update(step_loss)?
             train_batches += 1
             let step_idx = t.global_step
-            t.global_step += 1
+            if g.is_update_step() {
+                t.global_step += 1
+            }
             on_step(step_idx, step_loss, step_lr)?
         }
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
+        if accum > 1 && g.accum_step_count() != 0 { g.reset_accumulation() }
 
         let eval_batches: u64 = 0
         let eval_loss: Option<f32> = .None
@@ -835,19 +930,42 @@ pub fn Trainer.fit_indexed_with_callbacks(
     let loss_node = trn_validate_nodes(g, input_node, .Some(target_node))?
     let in_shape = g.shape(input_node)?.to_vec()
     let tgt_shape = g.shape(target_node)?.to_vec()
-    let rng = std.rand.seeded(t.config.seed)
-    let eval_rng = std.rand.seeded(t.config.seed ^ 0x517c_c1b7_2722_0a95u64)
+    let accum = g.accum_steps()
     let summaries: Vec<EpochSummary> = Vec.with_capacity(t.config.epochs)
 
     for _ in 0..t.config.epochs {
         let epoch = t.epochs_done
         let t0 = std.perf.now_ns()
+        let rng = std.rand.seeded(dx_mix_seed(t.config.seed, epoch))
+        let eval_rng = std.rand.seeded(
+            dx_mix_seed(t.config.seed ^ 0x517c_c1b7_2722_0a95u64, epoch),
+        )
         g.train()
         train_loader.reset(mut rng)
+        let valid_batches = trn_count_matching_batches(
+            train_loader.order.len(),
+            train_loader.batch_size,
+            train_loader.drop_last,
+            train_loader.dataset.features.shape(),
+            .Some(train_loader.dataset.targets.shape()),
+            in_shape,
+            .Some(tgt_shape.view_of()),
+            t.config.skip_partial_batches,
+        )?
+        let max_batches = if accum > 1 {
+            (valid_batches / accum) * accum
+        } else {
+            valid_batches
+        }
+        if max_batches == 0 { fail Error.EmptyAxis(0) }
+        if t.plateau is .Some(p) { g.set_lr(p.current_lr())? }
+        if accum > 1 && g.accum_step_count() != 0 { g.reset_accumulation() }
+
         let train_mean = RunningMean.new()
         let train_batches: u64 = 0
 
         loop {
+            if train_batches >= max_batches { break }
             let .Some((bx, by)) = train_loader.next_batch() else { break }
             if !bx.shape().eq(in_shape) || !by.shape().eq(tgt_shape) {
                 if t.config.skip_partial_batches { continue }
@@ -863,9 +981,13 @@ pub fn Trainer.fit_indexed_with_callbacks(
             train_mean.update(step_loss)?
             train_batches += 1
             let step_idx = t.global_step
-            t.global_step += 1
+            if g.is_update_step() {
+                t.global_step += 1
+            }
             on_step(step_idx, step_loss, step_lr)?
         }
+        if train_batches == 0 { fail Error.EmptyAxis(0) }
+        if accum > 1 && g.accum_step_count() != 0 { g.reset_accumulation() }
 
         let eval_batches: u64 = 0
         let eval_loss: Option<f32> = .None
