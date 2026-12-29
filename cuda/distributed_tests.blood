@@ -549,3 +549,127 @@ test "Zero1DistributedSession and PipelineSession reject non-finite gradients at
         assert pipe.read_stage_param(1, w1p)?.data().eq(w1_init.data())
     }
 }
+
+test "DistributedSession and Zero1 preserve non-sink losses under buffer pooling, BatchNorm buffers, and checkpointing" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        let count_res = try device_count(ref_path)
+        let .Ok(n) = count_res else {
+            if count_res is .Err(.Load) { return }
+            fail Error.IncompatibleBackend
+        }
+        assert n == 4
+
+        let x_all = heme.Tensor.new([4, 3], [
+            1.0, -0.5, 0.25,
+            -0.5, 1.0, -0.25,
+            0.25, 0.75, 0.5,
+            -0.75, -0.25, 1.0,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.6, -0.3,
+            -0.4, 0.8,
+            0.2, 0.5,
+            -0.7, -0.2,
+        ])?
+        let w1_init = heme.Tensor.new([3, 4], Vec.from_fn(12) { i => (i.to_f32() - 5.5) * 0.08 })?
+        let w2_init = heme.Tensor.new([4, 2], Vec.from_fn(8) { i => (i.to_f32() - 3.5) * 0.09 })?
+
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+        let cfg = heme.TrainConfig {}
+        let pool_opts = SessionOptions { enable_buffer_pool: true }
+
+        // Full-batch CPU reference with activation checkpointing + non-sink sqrt(mse + 0.25) loss.
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x_all.clone())
+        let yc = g_cpu.data(y_all.clone())
+        let w1c = g_cpu.parameter(w1_init.clone())
+        let w2c = g_cpu.parameter(w2_init.clone())
+        let hc = g_cpu.checkpoint_segment([xc, w1c]) { mut g, ins =>
+            let mm = g.matmul(ins[0], ins[1])?
+            g.tanh(mm)?
+        }?
+        let pred_c = g_cpu.matmul(hc, w2c)?
+        // sqrt's VJP consumes its own output node -> loss has downstream consumers!
+        let loss_c = g_cpu.sqrt(g_cpu.add(g_cpu.mse(pred_c, yc)?, g_cpu.scalar(0.25))?)?
+        g_cpu.minimize_with(loss_c, opt, cfg)?
+
+        // GradAllReduce with buffer pool + checkpoint_segment + non-sink sqrt loss.
+        let g_ar = heme.Graph.new()
+        let xa = g_ar.input(heme.Tensor.zeros([2, 3])?)
+        let ya = g_ar.data(heme.Tensor.zeros([2, 2])?)
+        let w1a = g_ar.parameter(w1_init.clone())
+        let w2a = g_ar.parameter(w2_init.clone())
+        let ha = g_ar.checkpoint_segment([xa, w1a]) { mut g, ins =>
+            let mm = g.matmul(ins[0], ins[1])?
+            g.tanh(mm)?
+        }?
+        let pred_a = g_ar.matmul(ha, w2a)?
+        let loss_a = g_ar.sqrt(g_ar.add(g_ar.mse(pred_a, ya)?, g_ar.scalar(0.25))?)?
+        let dist = DistributedSession.open_grad_allreduce(
+            mut g_ar, loss_a, opt, cfg, ref_path, [0, 1], pool_opts,
+        )?
+        defer DistributedSession.close(move dist)
+
+        // ZeRO-1 with buffer pool + checkpoint_segment + non-sink sqrt loss.
+        let g_z1 = heme.Graph.new()
+        let xz = g_z1.input(heme.Tensor.zeros([2, 3])?)
+        let yz = g_z1.data(heme.Tensor.zeros([2, 2])?)
+        let w1z = g_z1.parameter(w1_init.clone())
+        let w2z = g_z1.parameter(w2_init.clone())
+        let hz = g_z1.checkpoint_segment([xz, w1z]) { mut g, ins =>
+            let mm = g.matmul(ins[0], ins[1])?
+            g.tanh(mm)?
+        }?
+        let pred_z = g_z1.matmul(hz, w2z)?
+        let loss_z = g_z1.sqrt(g_z1.add(g_z1.mse(pred_z, yz)?, g_z1.scalar(0.25))?)?
+        let zero1 = Zero1DistributedSession.open(
+            mut g_z1, loss_z, opt, cfg, ref_path, [0, 1], pool_opts,
+        )?
+        defer Zero1DistributedSession.close(move zero1)
+
+        let x_shards = x_all.chunk(0, 2)?
+        let y_shards = y_all.chunk(0, 2)?
+        dist.assign_shards(xa, x_shards)?
+        dist.assign_shards(ya, y_shards)?
+        zero1.assign_shards(xz, x_shards)?
+        zero1.assign_shards(yz, y_shards)?
+
+        for _ in 0..4 {
+            let lc = g_cpu.train_step()?
+            let la = dist.train_step()?
+            let lz = zero1.train_step()?
+            // Exact sqrt(mse + 0.25) is strictly >= 0.5 and matches across pooled sessions.
+            assert la >= 0.49 && lz >= 0.49
+            assert (la - lz).abs() < 0.0002
+            assert lc.is_finite()
+        }
+
+        // Verify GradAllReduce + BatchNorm1d syncs persistent running stats and downloads them.
+        let g_bn = heme.Graph.new()
+        let xb = g_bn.input(heme.Tensor.zeros([2, 3])?)
+        let yb = g_bn.data(heme.Tensor.zeros([2, 3])?)
+        let bn = heme.BatchNorm1d.named_new(mut g_bn, "bn", 3, 0.25, 1.0e-5)?
+        let ob = bn.forward(mut g_bn, xb)?
+        let lb = g_bn.mse(ob, yb)?
+        let dist_bn = DistributedSession.open_grad_allreduce(
+            mut g_bn, lb, .Sgd { lr: 0.1 }, cfg, ref_path, [0, 1], pool_opts,
+        )?
+        defer DistributedSession.close(move dist_bn)
+        dist_bn.assign_shards(xb, [
+            heme.Tensor.new([2, 3], [1.0, 2.0, 3.0, 3.0, 4.0, 5.0])?,
+            heme.Tensor.new([2, 3], [5.0, 6.0, 7.0, 7.0, 8.0, 9.0])?,
+        ])?
+        dist_bn.assign_shards(yb, [
+            heme.Tensor.zeros([2, 3])?,
+            heme.Tensor.zeros([2, 3])?,
+        ])?
+        let _ = dist_bn.train_step()?
+        dist_bn.download(mut g_bn)?
+        // Mean of shard 0 = [2, 3, 4], shard 1 = [6, 7, 8] -> synced running_mean = 0.25 * [4, 5, 6] = [1.0, 1.25, 1.5].
+        let rm = g_bn.read(bn.running_mean)?
+        assert (rm.data()[0] - 1.0).abs() < 0.0002
+        assert (rm.data()[1] - 1.25).abs() < 0.0002
+        assert (rm.data()[2] - 1.5).abs() < 0.0002
+    }
+}

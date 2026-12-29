@@ -91,3 +91,8 @@ and individual samples, add `--save ./results.json`.
 - Record the model and optimizer once. Replace inputs with `assign` and
   reuse the graph. For inference, `forward_to(logits)` skips the training
   suffix and avoids allocating its output buffers on a fresh CPU graph.
+- Use `Graph.forward_pooled(outputs)` (and `Graph.memory_stats`) to minimize
+  peak activation RAM on large graphs, `Graph.forward_parallel()` /
+  `Graph.train_step_parallel()` / `Tensor.matmul_parallel` (with
+  `std.tasks.Tasks`) to scale across CPU cores, and `Graph.profile()` /
+  `Session.profile()` to measure per-step latency.

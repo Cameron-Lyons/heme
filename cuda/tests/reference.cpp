@@ -1,4 +1,4 @@
-// A test-only implementation of the native ABI v2 contract. It shares the validated
+// A test-only implementation of the native ABI v3 contract. It shares the validated
 // schedule, buffer pool, and elementwise functions with CUDA. Exposes 4 virtual devices
 // (0..3) so multi-GPU DistributedSession and HAL discovery are tested end-to-end.
 #include "../native/engine.hpp"

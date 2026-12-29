@@ -54,6 +54,82 @@ priv fn close_handles(handles: [u64]) needs { Native } {
     }
 }
 
+priv fn dist_backward(mut g: heme.Graph, loss: heme.Node) -> heme.Gradients fails { heme.Error } {
+    if !g.segments().is_empty() {
+        g.backward_checkpointed(loss)?
+    } else {
+        g.backward(loss)?
+    }
+}
+
+priv fn underlying_non_reshape(g: heme.Graph, node: heme.Node) -> heme.Node {
+    let cur = node
+    let steps = g.steps()
+    while cur.index() < steps.len() {
+        if steps[cur.index()].op is .Reshape(src) {
+            cur = src
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn slot_has_consumers(g: heme.Graph, node: heme.Node) -> bool {
+    let root = underlying_non_reshape(g, node)
+    let steps = g.steps()
+    for i in root.index() + 1..steps.len() {
+        let step = steps[i]
+        match step.op {
+            .Leaf | .Reshape(_) => {}
+            .Unary(x, _) | .Broadcast(x) | .Permute(x)
+            | .Reduce(x, _, _) | .LogSoftmax(x, _) | .Unfold(x, _) | .Fold(x, _)
+            | .Slice { x, .. } | .Pad(x, _, _, _, _) | .TopKIndices(x, _, _, _) => {
+                if underlying_non_reshape(g, x) == root { return true }
+            }
+            .Binary(x, y, _) | .Matmul(x, y)
+            | .Gather(x, y, _) | .IndexSelect(x, y, _)
+            | .Concat(x, y, _) | .RandUniform(x, y) => {
+                if underlying_non_reshape(g, x) == root || underlying_non_reshape(g, y) == root {
+                    return true
+                }
+            }
+            .Select(x, y, z) | .ScatterAdd(x, y, z, _) | .IndexAdd(x, y, z, _) => {
+                if underlying_non_reshape(g, x) == root
+                    || underlying_non_reshape(g, y) == root
+                    || underlying_non_reshape(g, z) == root {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// Guarantees `node` occupies a non-elided graph sink slot so buffer-pool arena reuse and
+// forward fusion elision cannot overwrite or skip a value read after `Native.forward`.
+priv fn ensure_sink(mut g: heme.Graph, node: heme.Node) -> heme.Node fails { heme.Error } {
+    if g.step(node)?.op is .Leaf { return node }
+    if !slot_has_consumers(g, node) { return node }
+    let zero = g.scalar(0.0)
+    g.add(node, zero)?
+}
+
+priv fn dedup_aux_updates(raw: [heme.Update]) -> Vec<heme.Update> {
+    let out: Vec<heme.Update> = []
+    let n = raw.len()
+    for i in 0..n {
+        let u = raw[i]
+        let shadowed = for j in i + 1..n {
+            if raw[j].target == u.target { break true }
+        } else {
+            false
+        }
+        if !shadowed { out.push(u) }
+    }
+    out
+}
+
 // Host-coordinated binary tree AllReduce (mean) across `N` replica buffers accumulated in `f64`.
 // Reduces pairs at stride 1, 2, 4, ... into rank 0, divides by `N`, and returns the mean vector.
 priv fn allreduce_tree_mean(replicas: [Vec<f32>]) -> Vec<f32> fails { heme.Error } {
@@ -328,7 +404,7 @@ pub fn DistributedSession.open_grad_allreduce(
     options: SessionOptions,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
-    let gradients = g.backward(loss)?
+    let gradients = dist_backward(mut g, loss)?
     let param_nodes: Vec<heme.Node> = []
     let grad_nodes: Vec<heme.Node> = []
     let init_params: Vec<heme.Tensor> = []
@@ -336,13 +412,21 @@ pub fn DistributedSession.open_grad_allreduce(
         if g.is_frozen(p) { continue }
         if (try gradients.get(p)) is .Ok(gn) {
             param_nodes.push(p)
-            grad_nodes.push(gn)
+            grad_nodes.push(ensure_sink(mut g, gn)?)
             init_params.push(clone_tensor_data(g.read(p)?)?)
         }
     }
     if param_nodes.is_empty() { fail heme.Error.NoParameters }
 
-    let aux_updates = g.buffer_updates().to_vec()
+    let loss_sink = ensure_sink(mut g, loss)?
+    let raw_aux = dedup_aux_updates(g.buffer_updates())
+    let aux_updates: Vec<heme.Update> = Vec.with_capacity(raw_aux.len())
+    for u in raw_aux {
+        aux_updates.push(heme.Update {
+            target: u.target,
+            source: ensure_sink(mut g, u.source)?,
+        })
+    }
     let plan = build_plan(g)?
     let handles: Vec<u64> = Vec.with_capacity(devices.len())
     errdefer close_handles(handles)
@@ -362,7 +446,7 @@ pub fn DistributedSession.open_grad_allreduce(
         handles,
         devices: devices.to_vec(),
         plan,
-        loss: .Some(loss),
+        loss: .Some(loss_sink),
         state_nodes,
         lr_nodes: [],
         mode_node,
@@ -799,7 +883,7 @@ pub fn Zero1DistributedSession.open(
     options: SessionOptions,
 ) -> Zero1DistributedSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
-    let gradients = g.backward(loss)?
+    let gradients = dist_backward(mut g, loss)?
     let param_nodes: Vec<heme.Node> = []
     let grad_nodes: Vec<heme.Node> = []
     let init_params: Vec<heme.Tensor> = []
@@ -807,14 +891,22 @@ pub fn Zero1DistributedSession.open(
         if g.is_frozen(p) { continue }
         if (try gradients.get(p)) is .Ok(gn) {
             param_nodes.push(p)
-            grad_nodes.push(gn)
+            grad_nodes.push(ensure_sink(mut g, gn)?)
             init_params.push(clone_tensor_data(g.read(p)?)?)
         }
     }
     if param_nodes.is_empty() { fail heme.Error.NoParameters }
 
     let world = devices.len()
-    let aux_updates = g.buffer_updates().to_vec()
+    let loss_sink = ensure_sink(mut g, loss)?
+    let raw_aux = dedup_aux_updates(g.buffer_updates())
+    let aux_updates: Vec<heme.Update> = Vec.with_capacity(raw_aux.len())
+    for u in raw_aux {
+        aux_updates.push(heme.Update {
+            target: u.target,
+            source: ensure_sink(mut g, u.source)?,
+        })
+    }
     let plan = build_plan(g)?
     let handles: Vec<u64> = Vec.with_capacity(world)
     let opt_handles: Vec<u64> = Vec.filled(world, 0u64)
@@ -878,7 +970,7 @@ pub fn Zero1DistributedSession.open(
         handles,
         devices: devices.to_vec(),
         plan,
-        loss,
+        loss: loss_sink,
         param_nodes,
         grad_nodes,
         aux_updates,
@@ -1257,7 +1349,11 @@ pub fn PipelineSession.open(
         let in_shape = inter_graphs[k].shape(spec.input)?.to_vec()
         let grad_out_leaf = inter_graphs[k].input(heme.Tensor.zeros(out_shape)?)
         let grads = inter_graphs[k].vjp(spec.output, grad_out_leaf)?
-        let grad_in_node: Option<heme.Node> = (try grads.get(spec.input)).ok()
+        let grad_in_node: Option<heme.Node> = if (try grads.get(spec.input)) is .Ok(gi) {
+            .Some(ensure_sink(mut inter_graphs[k], gi)?)
+        } else {
+            .None
+        }
         if k > 0 && grad_in_node.is_none() { fail heme.Error.NoGradient }
 
         let param_nodes: Vec<heme.Node> = []
@@ -1267,7 +1363,7 @@ pub fn PipelineSession.open(
             if inter_graphs[k].is_frozen(p) { continue }
             if (try grads.get(p)) is .Ok(gn) {
                 param_nodes.push(p)
-                grad_nodes.push(gn)
+                grad_nodes.push(ensure_sink(mut inter_graphs[k], gn)?)
                 init_params.push(clone_tensor_data(inter_graphs[k].read(p)?)?)
             }
         }
@@ -1339,8 +1435,8 @@ pub fn PipelineSession.open(
         let in_shape = final_graph.shape(final_spec.input)?.to_vec()
         let tgt_shape = final_graph.shape(final_spec.target)?.to_vec()
         let out_shape = final_graph.shape(final_spec.output)?.to_vec()
-        let grads = final_graph.backward(final_spec.loss)?
-        let grad_in_node = grads.get(final_spec.input)?
+        let grads = dist_backward(mut final_graph, final_spec.loss)?
+        let grad_in_node = ensure_sink(mut final_graph, grads.get(final_spec.input)?)?
 
         let param_nodes: Vec<heme.Node> = []
         let grad_nodes: Vec<heme.Node> = []
@@ -1349,7 +1445,7 @@ pub fn PipelineSession.open(
             if final_graph.is_frozen(p) { continue }
             if (try grads.get(p)) is .Ok(gn) {
                 param_nodes.push(p)
-                grad_nodes.push(gn)
+                grad_nodes.push(ensure_sink(mut final_graph, gn)?)
                 init_params.push(clone_tensor_data(final_graph.read(p)?)?)
             }
         }
