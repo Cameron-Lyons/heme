@@ -423,3 +423,253 @@ test "BestCheckpointTracker WeightsOnly restores parameters and BatchNorm1d/Batc
     assert rm1d[0] != 0.0 || rm1d[1] != 0.0 || rm1d[2] != 0.0
     trainer1d.restore_best(mut g1d)?
 }
+
+test "Trainer guards empty epochs, respects gradient accumulation, prevents scheduler clobbering, and matches resumed vs continuous shuffles" {
+    // #3: Empty training epoch (drop_last with dataset.len() < batch_size, or all batches skipped)
+    //     fails .EmptyAxis(0) without poisoning BestCheckpointTracker, EarlyStopping, or ReduceOnPlateau!
+    let ge = Graph.new()
+    let xe = ge.data(Tensor.zeros([4, 1])?)
+    let ye = ge.data(Tensor.zeros([4, 1])?)
+    let we = ge.parameter(Tensor.ones([1, 1])?)
+    let le = ge.mse(ge.matmul(xe, we)?, ye)?
+    ge.minimize(le, .Sgd { lr: 0.1 })?
+
+    let tiny_ds = TensorDataset.new(Tensor.ones([2, 1])?, .Some(Tensor.ones([2, 1])?))?
+    let tiny_dl = DataLoader.new(move tiny_ds, 4, drop_last: true)?
+    let t_empty = Trainer.new(epochs: 3, seed: 1)?
+    t_empty.with_checkpoint_tracker(BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+    t_empty.with_early_stopping(EarlyStopping.new(1, 0.0, .Min)?)
+    t_empty.with_plateau_scheduler(ReduceOnPlateau.new(0.1, 0.5, 0, 0.01, 0.0)?)
+    assert (try t_empty.fit(mut ge, xe, .Some(ye), mut tiny_dl, mut .None)) is .Err(.EmptyAxis)
+    assert t_empty.epochs_completed() == 0 && t_empty.history().is_empty()
+    if t_empty.checkpoint_tracker() is .Some(tr) {
+        assert tr.save_count() == 0 && tr.best_value().is_none()
+    } else {
+        assert false
+    }
+    if t_empty.early_stopping() is .Some(es) {
+        assert es.best_value().is_none() && es.bad_epochs() == 0
+    } else {
+        assert false
+    }
+    assert trnt_close(ge.lr()?, 0.1, 1.0e-6)
+
+    // skip_partial_batches: true when NO batch matches static input shape also fails .EmptyAxis(0).
+    let mism_ds = IndexedDataset.new(Tensor.ones([3, 1])?, IndexTensor.new([3], [0, 1, 0])?)?
+    let mism_dl = IndexedDataLoader.new(move mism_ds, 3, drop_last: false)?
+    let gi = Graph.new()
+    let xi = gi.data(Tensor.zeros([4, 1])?)
+    let yi = gi.index_input(IndexTensor.zeros([4])?)?
+    let wi = gi.parameter(Tensor.zeros([1, 2])?)
+    let li = gi.cross_entropy(gi.matmul(xi, wi)?, gi.one_hot(yi, 2)?)?
+    gi.minimize(li, .Sgd { lr: 0.1 })?
+    let t_mism = Trainer.new(epochs: 2, skip_partial_batches: true)?
+    assert (try t_mism.fit_indexed(mut gi, xi, yi, mut mism_dl, mut .None)) is .Err(.EmptyAxis)
+
+    // #4: Trainer respects Graph.accum_steps() / is_update_step():
+    //     global_step & step LR schedule advance ONLY on update steps, and remainder micro-batches
+    //     are dropped cleanly so eval/checkpoints/next epoch never see partial accumulated gradients!
+    let ga = Graph.new()
+    let xa = ga.data(Tensor.zeros([2, 1])?)
+    let ya = ga.data(Tensor.zeros([2, 1])?)
+    let wa = ga.parameter(Tensor.new([1, 1], [1.0])?)
+    let la = ga.mse(ga.matmul(xa, wa)?, ya)?
+    ga.minimize_with(la, .Sgd { lr: 0.4 }, TrainConfig { accum_steps: 4 })?
+
+    // 12 samples, batch_size=2 => 6 batches/epoch; with accum_steps=4, 4 aligned micro-batches run
+    // (1 update/epoch) and the 2 trailing unaligned micro-batches are dropped cleanly!
+    let acc_ds = TensorDataset.new(
+        Tensor.from_vec([12, 1], Vec.from_fn(12) { i => (i.to_f32() + 1.0) * 0.1 })?,
+        .Some(Tensor.zeros([12, 1])?),
+    )?
+    let acc_eval_ds = TensorDataset.new(Tensor.ones([4, 1])?, .Some(Tensor.zeros([4, 1])?))?
+    let acc_dl = DataLoader.new(move acc_ds, 2, shuffle: false, drop_last: true)?
+    let acc_eval = DataLoader.new(move acc_eval_ds, 2, shuffle: false, drop_last: true)?
+
+    let t_acc = Trainer.new(epochs: 3, seed: 5)?
+    // StepDecay halves LR every 2 optimizer updates: updates 0, 1 use 0.4; update 2 uses 0.2!
+    t_acc.with_lr_schedule(.StepDecay { base_lr: 0.4, gamma: 0.5, step_size: 2 })?
+    t_acc.with_checkpoint_tracker(BestCheckpointTracker.new(.Min, 0.0, .Full)?)
+
+    let observed_steps: Vec<u64> = []
+    let observed_lrs: Vec<f32> = []
+    let epoch_accum_counts: Vec<u64> = []
+    let sums_acc = t_acc.fit_with_callbacks(
+        mut ga,
+        xa,
+        .Some(ya),
+        mut acc_dl,
+        mut .Some(move acc_eval),
+        { step_idx, _loss, lr =>
+            observed_steps.push(step_idx)
+            observed_lrs.push(lr)
+        },
+        { _sum, graph =>
+            epoch_accum_counts.push(graph.accum_step_count())
+            true
+        },
+    )?
+
+    assert sums_acc.len() == 3
+    // 1 update per epoch (4 aligned micro-batches each -> 12 micro-batches total, 3 global steps!).
+    assert t_acc.global_step() == 3
+    assert observed_steps.view_of().eq([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
+    assert epoch_accum_counts.view_of().eq([0, 0, 0])
+    assert ga.accum_step_count() == 0
+    for i in 0..8 { assert trnt_close(observed_lrs[i], 0.4, 1.0e-6) }
+    for i in 8..12 { assert trnt_close(observed_lrs[i], 0.2, 1.0e-6) }
+    assert sums_acc[0].train_batches == 4 && sums_acc[0].global_step == 1
+    assert sums_acc[2].train_batches == 4 && sums_acc[2].global_step == 3
+    // Restoring .Full best checkpoint has clean accum_step_count == 0.
+    t_acc.restore_best(mut ga)?
+    assert ga.accum_step_count() == 0
+
+    // Fewer valid batches than accum_steps (2 < 4) fails .EmptyAxis(0) cleanly.
+    let short_ds = TensorDataset.new(Tensor.ones([4, 1])?, .Some(Tensor.zeros([4, 1])?))?
+    let short_dl = DataLoader.new(move short_ds, 2, drop_last: true)?
+    let t_short = Trainer.new(epochs: 1)?
+    assert (try t_short.fit(mut ga, xa, .Some(ya), mut short_dl, mut .None)) is .Err(.EmptyAxis)
+
+    // IndexedDataLoader also respects accum_steps, update-step global_step, and drops unaligned tail.
+    let gai = Graph.new()
+    let xai = gai.data(Tensor.zeros([2, 1])?)
+    let yai = gai.index_input(IndexTensor.zeros([2])?)?
+    let wai = gai.parameter(Tensor.zeros([1, 2])?)
+    let lai = gai.cross_entropy(gai.matmul(xai, wai)?, gai.one_hot(yai, 2)?)?
+    gai.minimize_with(lai, .Sgd { lr: 0.2 }, TrainConfig { accum_steps: 2 })?
+    let ai_ds = IndexedDataset.new(
+        Tensor.ones([6, 1])?,
+        IndexTensor.new([6], [0, 1, 0, 1, 0, 1])?,
+    )?
+    let ai_dl = IndexedDataLoader.new(move ai_ds, 2, shuffle: false, drop_last: true)?
+    let t_ai = Trainer.new(epochs: 2, seed: 4)?
+    t_ai.with_lr_schedule(.StepDecay { base_lr: 0.2, gamma: 0.5, step_size: 1 })?
+    let ai_sums = t_ai.fit_indexed(mut gai, xai, yai, mut ai_dl, mut .None)?
+    // 3 batches/epoch with accum_steps=2 -> 2 aligned micro-batches (1 update) per epoch, 0 remainder!
+    assert ai_sums.len() == 2
+    assert ai_sums[0].train_batches == 2 && ai_sums[0].global_step == 1
+    assert trnt_close(ai_sums[0].lr, 0.2, 1.0e-6)
+    assert ai_sums[1].train_batches == 2 && ai_sums[1].global_step == 2
+    assert trnt_close(ai_sums[1].lr, 0.1, 1.0e-6)
+    assert gai.accum_step_count() == 0
+
+    // #24: Step schedule and ReduceOnPlateau are mutually exclusive (no silent clobbering!).
+    let gp = Graph.new()
+    let xp = gp.data(Tensor.ones([2, 1])?)
+    let yp = gp.data(Tensor.ones([2, 1])?)
+    let wp = gp.parameter(Tensor.ones([1, 1])?)
+    let lp = gp.mse(gp.matmul(xp, wp)?, yp)?
+    gp.minimize(lp, .Sgd { lr: 0.1 })?
+    let dsp = TensorDataset.new(Tensor.ones([4, 1])?, .Some(Tensor.ones([4, 1])?))?
+    let dlp = DataLoader.new(move dsp, 2, .{})?
+
+    let tp = Trainer.new(epochs: 4, seed: 2)?
+    tp.with_lr_schedule(.Constant(0.1))?
+    // Attaching plateau clears the previous step schedule so it never clobbers decayed LR!
+    tp.with_plateau_scheduler(ReduceOnPlateau.new(0.1, 0.5, 1, 0.01, 0.0)?)
+    let p_step_lrs: Vec<f32> = []
+    let p_sums = tp.fit_with_callbacks(
+        mut gp,
+        xp,
+        .Some(yp),
+        mut dlp,
+        mut .None,
+        { _, _, lr => p_step_lrs.push(lr) },
+        { _, _ => true },
+    )?
+    // Epoch 2 end decays LR to 0.05; epoch 3's steps (indices 6, 7) MUST see 0.05 (NOT 0.1!).
+    assert trnt_close(p_sums[2].lr, 0.05, 1.0e-6)
+    assert trnt_close(p_step_lrs[6], 0.05, 1.0e-6)
+    assert trnt_close(p_step_lrs[7], 0.05, 1.0e-6)
+
+    // Switching back to a step schedule clears plateau cleanly.
+    tp.with_lr_schedule(.Constant(0.2))?
+    let p_step_lrs2: Vec<f32> = []
+    let _ = tp.fit_with_callbacks(
+        mut gp,
+        xp,
+        .Some(yp),
+        mut dlp,
+        mut .None,
+        { _, _, lr => p_step_lrs2.push(lr) },
+        { _, _ => true },
+    )?
+    for lr in p_step_lrs2 { assert trnt_close(lr, 0.2, 1.0e-6) }
+
+    // #25: Resumed Trainer.fit and fit_indexed (2+2 epochs) match a continuous 4-epoch run bit-for-bit!
+    let sx_vals: Vec<f32> = []
+    let sy_vals: Vec<f32> = []
+    let si_vals: Vec<i64> = []
+    for i in 0..16 {
+        let a = (i.to_f32() - 7.5) * 0.2
+        let b = ((i * 5 + 1) % 11).to_f32() * 0.15 - 0.7
+        sx_vals.push(a)
+        sx_vals.push(b)
+        sy_vals.push(1.5 * a - 2.0 * b)
+        si_vals.push(if a + b >= 0.0 { 1i64 } else { 0i64 })
+    }
+
+    // Continuous 4-epoch DataLoader run.
+    let gc = Graph.new()
+    let xc = gc.data(Tensor.zeros([4, 2])?)
+    let yc = gc.data(Tensor.zeros([4, 1])?)
+    let wc = gc.parameter(Tensor.new([2, 1], [0.25, -0.5])?)
+    gc.minimize(gc.mse(gc.matmul(xc, wc)?, yc)?, .Sgd { lr: 0.05 })?
+    let dsc = TensorDataset.new(
+        Tensor.from_vec([16, 2], sx_vals.clone())?,
+        .Some(Tensor.from_vec([16, 1], sy_vals.clone())?),
+    )?
+    let dlc = DataLoader.new(move dsc, 4, shuffle: true, drop_last: true)?
+    let tc = Trainer.new(epochs: 4, seed: 99)?
+    let sc = tc.fit(mut gc, xc, .Some(yc), mut dlc, mut .None)?
+
+    // Resumed 2+2-epoch DataLoader run.
+    let gr = Graph.new()
+    let xr = gr.data(Tensor.zeros([4, 2])?)
+    let yr = gr.data(Tensor.zeros([4, 1])?)
+    let wr = gr.parameter(Tensor.new([2, 1], [0.25, -0.5])?)
+    gr.minimize(gr.mse(gr.matmul(xr, wr)?, yr)?, .Sgd { lr: 0.05 })?
+    let dsr = TensorDataset.new(
+        Tensor.from_vec([16, 2], sx_vals.clone())?,
+        .Some(Tensor.from_vec([16, 1], sy_vals)?),
+    )?
+    let dlr = DataLoader.new(move dsr, 4, shuffle: true, drop_last: true)?
+    let tr = Trainer.new(epochs: 2, seed: 99)?
+    let sr1 = tr.fit(mut gr, xr, .Some(yr), mut dlr, mut .None)?
+    let sr2 = tr.fit(mut gr, xr, .Some(yr), mut dlr, mut .None)?
+    assert sr1.len() == 2 && sr2.len() == 2
+    assert sr1[0].train_loss == sc[0].train_loss && sr1[1].train_loss == sc[1].train_loss
+    assert sr2[0].train_loss == sc[2].train_loss && sr2[1].train_loss == sc[3].train_loss
+    assert gr.read(wr)?.data().eq(gc.read(wc)?.data())
+
+    // Continuous vs resumed 2+2-epoch IndexedDataLoader run.
+    let gic = Graph.new()
+    let xic = gic.data(Tensor.zeros([4, 2])?)
+    let yic = gic.index_input(IndexTensor.zeros([4])?)?
+    let wic = gic.parameter(Tensor.new([2, 2], [0.1, -0.1, 0.2, -0.2])?)
+    gic.minimize(gic.cross_entropy(gic.matmul(xic, wic)?, gic.one_hot(yic, 2)?)?, .Sgd { lr: 0.1 })?
+    let idsc = IndexedDataset.new(
+        Tensor.from_vec([16, 2], sx_vals.clone())?,
+        IndexTensor.from_vec([16], si_vals.clone())?,
+    )?
+    let idlc = IndexedDataLoader.new(move idsc, 4, shuffle: true, drop_last: true)?
+    let tic = Trainer.new(epochs: 4, seed: 123)?
+    let sic = tic.fit_indexed(mut gic, xic, yic, mut idlc, mut .None)?
+
+    let gir = Graph.new()
+    let xir = gir.data(Tensor.zeros([4, 2])?)
+    let yir = gir.index_input(IndexTensor.zeros([4])?)?
+    let wir = gir.parameter(Tensor.new([2, 2], [0.1, -0.1, 0.2, -0.2])?)
+    gir.minimize(gir.cross_entropy(gir.matmul(xir, wir)?, gir.one_hot(yir, 2)?)?, .Sgd { lr: 0.1 })?
+    let idsr = IndexedDataset.new(
+        Tensor.from_vec([16, 2], move sx_vals)?,
+        IndexTensor.from_vec([16], move si_vals)?,
+    )?
+    let idlr = IndexedDataLoader.new(move idsr, 4, shuffle: true, drop_last: true)?
+    let tir = Trainer.new(epochs: 2, seed: 123)?
+    let sir1 = tir.fit_indexed(mut gir, xir, yir, mut idlr, mut .None)?
+    let sir2 = tir.fit_indexed(mut gir, xir, yir, mut idlr, mut .None)?
+    assert sir1[0].train_loss == sic[0].train_loss && sir1[1].train_loss == sic[1].train_loss
+    assert sir2[0].train_loss == sic[2].train_loss && sir2[1].train_loss == sic[3].train_loss
+    assert gir.read(wir)?.data().eq(gic.read(wic)?.data())
+}

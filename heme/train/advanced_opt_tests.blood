@@ -440,3 +440,142 @@ test "state serialization round-trips GradScaler, ReduceOnPlateau, Ema, Lbfgs, a
     let o2 = amp2.step(mut ga2)?
     assert o1 == o2
 }
+
+test "Lbfgs rolls back params on post-line-search NonFinite gradient and clears converged on reuse" {
+    // 1. f(x) = sqrt(x) from x0 = 0.25: line search accepts x1 = 0.0 (f(0) = 0 finite),
+    //    then post-line-search gradient 1/(2*sqrt(0)) = +Inf fails .NonFinite -> x MUST roll back to 0.25!
+    let gs = Graph.new()
+    let xs = gs.parameter(Tensor.scalar(0.25))
+    let ls = gs.sqrt(xs)?
+    let opt_s = Lbfgs.new(mut gs, ls, LbfgsConfig { lr: 0.25, max_line_search: 5 })?
+    assert (try opt_s.step(mut gs)) is .Err(.NonFinite)
+    assert gs.read(xs)?.item()? == 0.25
+
+    // 2. Multi-batch reuse: converging on target=2.0 sets converged=true; changing target=5.0
+    //    and calling optimize must clear converged and solve to 5.0 cleanly!
+    let gb = Graph.new()
+    let xb = gb.parameter(Tensor.scalar(0.0))
+    let tgt = gb.data(Tensor.scalar(2.0))
+    let lb = gb.square(gb.sub(xb, tgt)?)?
+    let opt_b = Lbfgs.new(mut gb, lb, LbfgsConfig { history_size: 4 })?
+    let _ = opt_b.optimize(mut gb, 15)?
+    assert opt_b.is_converged()
+    assert (gb.read(xb)?.item()? - 2.0).abs() < 1.0e-4
+
+    // reset_history must also clear converged.
+    opt_b.reset_history()
+    assert !opt_b.is_converged()
+
+    // Re-converge on target=2.0 so converged==true, then switch target=5.0 WITHOUT reset_history.
+    let _ = opt_b.optimize(mut gb, 10)?
+    assert opt_b.is_converged()
+    gb.assign(tgt, Tensor.scalar(5.0))?
+    let final_b = opt_b.optimize(mut gb, 20)?
+    assert final_b < 1.0e-6
+    assert (gb.read(xb)?.item()? - 5.0).abs() < 1.0e-3
+}
+
+test "Serialization handles underflowed ReduceOnPlateau lr=0, bounds counters, and guards Lbfgs OOM" {
+    // 1. ReduceOnPlateau decayed until f32 lr underflows to 0.0 round-trips cleanly.
+    let rp = ReduceOnPlateau.new(1.0e-35, 0.1, 0, 0.0, 0.0)?
+    for _ in 0..20 { let _ = rp.step(1.0) }
+    assert rp.current_lr() == 0.0
+    let rp_zero_bytes = rp.to_bytes()
+    let rp_restored = ReduceOnPlateau.from_bytes(rp_zero_bytes)?
+    assert rp_restored.current_lr() == 0.0
+    assert rp_restored.step(1.0) == 0.0
+
+    // lr == 0.0 with min_lr > 0.0 must still fail .BadCheckpoint.
+    let bad_zero: Vec<u8> = []
+    bad_zero.push_u64_le(CW_PLATEAU_MAGIC)
+    bad_zero.push_u32_le(0.0f32.to_bits())
+    bad_zero.push_u32_le(0.5f32.to_bits())
+    bad_zero.push_u64_le(1)
+    bad_zero.push_u32_le(1.0e-4f32.to_bits())
+    bad_zero.push_u32_le(0.0f32.to_bits())
+    bad_zero.push_u32_le(std.f32.INFINITY.to_bits())
+    bad_zero.push_u64_le(0)
+    bad_zero.push(0u8)
+    let crc_z = std.hash.crc32(bad_zero)
+    bad_zero.push_u32_le(crc_z)
+    assert (try ReduceOnPlateau.from_bytes(bad_zero)) is .Err(.BadCheckpoint)
+
+    // 2. Crafted GradScaler payload with growth_tracker == growth_interval or u64.MAX fails .BadCheckpoint.
+    for bad_tracker in [3u64, std.u64.MAX] {
+        let gs_bad: Vec<u8> = []
+        gs_bad.push_u64_le(CW_GRAD_SCALER_MAGIC)
+        gs_bad.push_u32_le(1024.0f32.to_bits())
+        gs_bad.push_u32_le(2.0f32.to_bits())
+        gs_bad.push_u32_le(0.5f32.to_bits())
+        gs_bad.push_u64_le(3)
+        gs_bad.push_u64_le(bad_tracker)
+        let crc = std.hash.crc32(gs_bad)
+        gs_bad.push_u32_le(crc)
+        assert (try GradScaler.from_bytes(gs_bad)) is .Err(.BadCheckpoint)
+    }
+
+    // 3. Crafted ReduceOnPlateau payload with bad_epochs > patience or u64.MAX fails .BadCheckpoint.
+    for (pat, bad_ep) in [(2u64, 3u64), (std.u64.MAX, std.u64.MAX)] {
+        let rp_bad: Vec<u8> = []
+        rp_bad.push_u64_le(CW_PLATEAU_MAGIC)
+        rp_bad.push_u32_le(0.1f32.to_bits())
+        rp_bad.push_u32_le(0.5f32.to_bits())
+        rp_bad.push_u64_le(pat)
+        rp_bad.push_u32_le(0.0f32.to_bits())
+        rp_bad.push_u32_le(0.0f32.to_bits())
+        rp_bad.push_u32_le(1.0f32.to_bits())
+        rp_bad.push_u64_le(bad_ep)
+        rp_bad.push(1u8)
+        let crc = std.hash.crc32(rp_bad)
+        rp_bad.push_u32_le(crc)
+        assert (try ReduceOnPlateau.from_bytes(rp_bad)) is .Err(.BadCheckpoint)
+    }
+
+    // 4. Crafted tiny Lbfgs payload with huge m = 10_000_000 fails .BadCheckpoint before allocating.
+    let g_lb = Graph.new()
+    let x_lb = g_lb.parameter(Tensor.scalar(1.0))
+    let opt_lb = Lbfgs.new(
+        mut g_lb,
+        g_lb.square(x_lb)?,
+        LbfgsConfig { history_size: 10_000_000 },
+    )?
+    let lb_bad: Vec<u8> = []
+    lb_bad.push_u64_le(CW_LBFGS_MAGIC)
+    lb_bad.push_u64_le(1)
+    lb_bad.push_u64_le(10_000_000)
+    lb_bad.push_u64_le(0)
+    lb_bad.push(0u8)
+    lb_bad.push_u64_le(10_000_000)
+    let lb_crc = std.hash.crc32(lb_bad)
+    lb_bad.push_u32_le(lb_crc)
+    assert (try opt_lb.load_state(lb_bad)) is .Err(.BadCheckpoint)
+
+    // 5. AmpTrainer.load_state also rejects growth_tracker >= growth_interval, and
+    //    AmpTrainer with GradClip.Norm backs off cleanly on scaled gradient overflow (+Inf).
+    let g_amp = Graph.new()
+    let x_amp = g_amp.parameter(Tensor.scalar(5.0e4))
+    let amp_norm = AmpTrainer.new(
+        mut g_amp,
+        g_amp.square(x_amp)?,
+        .Sgd { lr: 0.1 },
+        TrainConfig { clip: .Norm { max_norm: 1.0, epsilon: 1.0e-6 } },
+        GradScaler.new(1.0e35, 2.0, 0.25, 2)?,
+    )?
+    let bad_amp: Vec<u8> = []
+    bad_amp.push_u64_le(CW_AMP_MAGIC)
+    bad_amp.push_u64_le(0)
+    bad_amp.push_u64_le(0)
+    bad_amp.push_u32_le(1024.0f32.to_bits())
+    bad_amp.push_u32_le(2.0f32.to_bits())
+    bad_amp.push_u32_le(0.5f32.to_bits())
+    bad_amp.push_u64_le(2)
+    bad_amp.push_u64_le(std.u64.MAX)
+    let amp_crc = std.hash.crc32(bad_amp)
+    bad_amp.push_u32_le(amp_crc)
+    assert (try amp_norm.load_state(mut g_amp, bad_amp)) is .Err(.BadCheckpoint)
+
+    // Overflow with GradClip.Norm must NOT silently zero out gradients; AmpTrainer must skip & back off!
+    let step_ov = amp_norm.step(mut g_amp)?
+    assert !step_ov.stepped && amp_norm.skipped_steps() == 1 && step_ov.scale < 1.0e35
+    assert g_amp.read(x_amp)?.item()? == 5.0e4
+}

@@ -87,6 +87,7 @@ pub struct MultiOptimizerStep {
     priv accum_steps: u64
     priv accum_counter: Option<Node>
     priv last_updated: Option<Node>
+    priv config_meta: Vec<u64>
 }
 
 // --- Internal metadata encoding on the primary LR leaf ---
@@ -305,6 +306,44 @@ pub fn Graph.accumulate_step(mut g: Graph) -> f32 fails { Error } {
     g.train_step()?
 }
 
+/// Resets partially accumulated micro-batch gradients and the accumulation counter to zero.
+/// No-op when `accum_steps() <= 1`.
+pub fn Graph.reset_accumulation(mut g: Graph) {
+    let counter_slot = META_NO_SLOT
+    let updated_slot = META_NO_SLOT
+    let total_params: u64 = 0
+    if train_metadata_slice(g) is .Some(meta) {
+        if meta[1] <= 1 { return }
+        counter_slot = meta[2]
+        updated_slot = meta[3]
+        let num_groups = meta[7]
+        if meta.len() >= META_HEADER_LEN + num_groups * META_GROUP_STRIDE {
+            for i in 0..num_groups {
+                total_params += meta[META_HEADER_LEN + i * META_GROUP_STRIDE + 7]
+            }
+        }
+    } else {
+        return
+    }
+    if counter_slot != META_NO_SLOT && counter_slot < g.values.len() {
+        set_scalar_leaf(mut g, g.steps[counter_slot].node, 0.0)
+    }
+    if updated_slot != META_NO_SLOT && updated_slot < g.values.len() {
+        set_scalar_leaf(mut g, g.steps[updated_slot].node, 0.0)
+    }
+    let acc_end = std.num.min(2 + total_params, g.updates.len())
+    for i in 2..acc_end {
+        let slot = g.updates[i].target.slot
+        if slot < g.values.len() {
+            if move g.values[slot].take() is .Some(buf) {
+                std.slice.fill(mut buf.values.view_of_mut(), 0.0f32)
+                g.values[slot] = .Some(move buf)
+            }
+        }
+    }
+    g.ready = 0
+}
+
 // --- Hyperparameter validation ---
 
 priv fn valid_decay(v: f32) -> bool { v >= 0.0 && v < 1.0 }
@@ -456,11 +495,21 @@ priv fn newton_schulz_matrix(
     let mat = if rank == 2 { u } else { g.reshape(u, [rows, cols])? }
     let transposed = rows > cols
     let x = if transposed { g.transpose(mat)? } else { mat }
-    let sq = g.square(x)?
+    // Rescale by max(|x|) before squaring so finite gradients with ||x||_F > sqrt(f32::MAX)
+    // do not overflow `square(x)` to +Inf (which would silently zero out `x / +Inf`),
+    // while non-finite inputs still propagate NaN through `(+Inf)/(+Inf)` or `NaN`.
+    let zero = g.scalar(0.0)
+    let one = g.scalar(1.0)
+    let max_abs = g.max(g.abs(x)?)?
+    let is_pos = g.gt(max_abs, zero)?
+    let safe_max = g.select(is_pos, max_abs, one)?
+    let x_scaled = g.div(x, safe_max)?
+    let sq = g.square(x_scaled)?
     let sum_sq = g.sum(sq)?
-    let frob = g.sqrt(sum_sq)?
-    let norm = g.add(frob, eps)?
-    x = g.div(x, norm)?
+    let unit_frob = g.sqrt(sum_sq)?
+    let eps_scaled = g.div(eps, safe_max)?
+    let norm = g.add(unit_frob, eps_scaled)?
+    x = g.div(x_scaled, norm)?
     for _ in 0..ns_steps {
         let xt = g.transpose(x)?
         let a_mat = g.matmul(x, xt)?
@@ -674,32 +723,78 @@ priv fn clip_gradient_groups(
             out
         }
         .Norm { max_norm, epsilon } => {
-            let total_sq: Option<Node> = .None
+            // Rescale by global max(|g|) before squaring so finite gradients with
+            // ||g||_2 > sqrt(f32::MAX) clip cleanly instead of overflowing `square(g)` to +Inf
+            // and silently zeroing out updates, while +-Inf/NaN gradients propagate NaN.
+            let max_abs_opt: Option<Node> = .None
             for pairs in group_pairs {
                 for pair in pairs {
-                    let sq = g.square(pair.1)?
+                    let m = g.max(g.abs(pair.1)?)?
+                    max_abs_opt = if max_abs_opt is .Some(acc) {
+                        .Some(g.maximum(acc, m)?)
+                    } else {
+                        .Some(m)
+                    }
+                }
+            }
+            let .Some(max_abs) = max_abs_opt else { fail .NoParameters }
+            let zero = g.scalar(0.0)
+            let one = g.scalar(1.0)
+            let is_pos = g.gt(max_abs, zero)?
+            let safe_max = g.select(is_pos, max_abs, one)?
+
+            let scaled_groups: Vec<Vec<(Node, Node)>> = Vec.with_capacity(group_pairs.len())
+            let total_sq: Option<Node> = .None
+            for pairs in group_pairs {
+                let scaled_pairs: Vec<(Node, Node)> = Vec.with_capacity(pairs.len())
+                for pair in pairs {
+                    let scaled = g.div(pair.1, safe_max)?
+                    let sq = g.square(scaled)?
                     let part = g.sum(sq)?
                     total_sq = if total_sq is .Some(acc) {
                         .Some(g.add(acc, part)?)
                     } else {
                         .Some(part)
                     }
+                    scaled_pairs.push((pair.0, scaled))
                 }
+                scaled_groups.push(move scaled_pairs)
             }
             let .Some(sq_sum) = total_sq else { fail .NoParameters }
-            let total_norm = g.sqrt(sq_sum)?
+            let unit_norm = g.sqrt(sq_sum)?
             let max_n = g.scalar(max_norm)
             let eps_n = g.scalar(epsilon)
-            let one = g.scalar(1.0)
-            let denom = g.add(total_norm, eps_n)?
-            let ratio = g.div(max_n, denom)?
-            let scale = g.minimum(one, ratio)?
+
+            // Large-magnitude branch (safe_max > 1): avoids overflowing `max_abs * unit_norm`
+            // and avoids underflowing `max_norm / denom` before multiplying by `g`.
+            let eps_scaled = g.div(eps_n, safe_max)?
+            let denom_unit = g.add(unit_norm, eps_scaled)?
+            let clipped_mag = g.div(max_n, denom_unit)?
+            let eff_big = g.minimum(safe_max, clipped_mag)?
+
+            // Small-magnitude branch (safe_max <= 1): avoids overflowing `eps / safe_max`
+            // on subnormal gradients while `max_abs * unit_norm` is guaranteed finite.
+            let total_norm = g.mul(max_abs, unit_norm)?
+            let denom_small = g.add(total_norm, eps_n)?
+            let ratio_small = g.div(max_n, denom_small)?
+            let scale_small = g.minimum(one, ratio_small)?
+            let eff_small = g.mul(safe_max, scale_small)?
+
+            let is_big = g.gt(safe_max, one)?
+            let eff = g.select(is_big, eff_big, eff_small)?
+            let no_clip = g.ge(eff, safe_max)?
+            let nan_guard = g.sub(unit_norm, unit_norm)?
+
             let out: Vec<Vec<(Node, Node)>> = Vec.with_capacity(group_pairs.len())
-            for pairs in group_pairs {
-                let next_pairs: Vec<(Node, Node)> = Vec.with_capacity(pairs.len())
-                for pair in pairs {
-                    let clipped = g.mul(pair.1, scale)?
-                    next_pairs.push((pair.0, clipped))
+            for gi in 0..group_pairs.len() {
+                let raw_pairs = group_pairs[gi]
+                let sc_pairs = scaled_groups[gi]
+                let next_pairs: Vec<(Node, Node)> = Vec.with_capacity(raw_pairs.len())
+                for pi in 0..raw_pairs.len() {
+                    let scaled_clipped = g.mul(sc_pairs[pi].1, eff)?
+                    let unclipped = g.add(raw_pairs[pi].1, nan_guard)?
+                    let clipped = g.select(no_clip, unclipped, scaled_clipped)?
+                    next_pairs.push((raw_pairs[pi].0, clipped))
                 }
                 out.push(move next_pairs)
             }
@@ -717,35 +812,192 @@ priv fn has_update_target(updates: [Update], target: Node) -> bool {
     false
 }
 
-priv fn stage_aux_updates(mut g: Graph, mut updates: Vec<Update>) fails { Error } {
-    // Keep the latest recorded buffer update for each distinct target not already staged.
-    let buf_len = g.buffer_updates.len()
-    for i in 0..buf_len {
-        let u = g.buffer_updates[i]
-        let shadowed = for j in i + 1..buf_len {
-            if g.buffer_updates[j].target == u.target { break true }
-        } else {
-            false
-        }
-        if !shadowed && !has_update_target(updates, u.target) {
-            stage_into(mut updates, u.target, u.source)
+priv fn has_update_source(updates: [Update], source: Node) -> bool {
+    for u in updates {
+        if u.source == source { return true }
+    }
+    false
+}
+
+priv fn collect_ancestors(g: Graph, root: Node) -> Vec<bool> {
+    let limit = root.slot + 1
+    let needed = Vec.filled(limit, false)
+    needed[root.slot] = true
+    for rev in 0..limit {
+        let i = limit - 1 - rev
+        if !needed[i] { continue }
+        match g.steps[i].op {
+            .Leaf => {}
+            .Unary(x, _) | .Reshape(x) | .Broadcast(x) | .Permute(x)
+            | .Reduce(x, _, _) | .LogSoftmax(x, _) | .Unfold(x, _) | .Fold(x, _)
+            | .Slice { x, .. } | .Pad(x, _, _, _, _) | .TopKIndices(x, _, _, _) => {
+                needed[x.slot] = true
+            }
+            .Binary(x, y, _) | .Matmul(x, y)
+            | .Gather(x, y, _) | .IndexSelect(x, y, _)
+            | .Concat(x, y, _) | .RandUniform(x, y) => {
+                needed[x.slot] = true
+                needed[y.slot] = true
+            }
+            .Select(x, y, z) | .ScatterAdd(x, y, z, _) | .IndexAdd(x, y, z, _) => {
+                needed[x.slot] = true
+                needed[y.slot] = true
+                needed[z.slot] = true
+            }
         }
     }
-    let rng_len = g.rng_counters.len()
-    if rng_len == 0 { return }
-    let one_node: Option<Node> = .None
-    for i in 0..rng_len {
-        let counter = g.rng_counters[i]
-        if has_update_target(updates, counter) { continue }
-        let one = if one_node is .Some(n) {
-            n
-        } else {
-            let n = g.scalar(1.0)
-            one_node = .Some(n)
-            n
+    needed
+}
+
+priv fn classify_buffer_update_for_loss(
+    g: Graph,
+    source: Node,
+    loss_reach: [bool],
+) -> i32 {
+    if g.steps[source.slot].op is .Leaf(.Constant) { return 2 }
+    if g.steps[source.slot].op is .Leaf(.Data) {
+        return if source.slot < loss_reach.len() && loss_reach[source.slot] { 2 } else { 0 }
+    }
+    if g.steps[source.slot].op is .Leaf(_) {
+        return if source.slot < loss_reach.len() && loss_reach[source.slot] { 2 } else { -1 }
+    }
+    let limit = source.slot + 1
+    let visited = Vec.filled(limit, false)
+    visited[source.slot] = true
+    let has_unreached_heavy = false
+    for rev in 0..limit {
+        let i = limit - 1 - rev
+        if !visited[i] { continue }
+        if i < loss_reach.len() && loss_reach[i] { continue }
+        match g.steps[i].op {
+            .Leaf(.Constant) => {}
+            .Leaf(_) => { return -1 }
+            .Reduce(x, _, _) | .LogSoftmax(x, _) | .Unfold(x, _) | .Fold(x, _) => {
+                has_unreached_heavy = true
+                visited[x.slot] = true
+            }
+            .Matmul(x, y) | .RandUniform(x, y) => {
+                has_unreached_heavy = true
+                visited[x.slot] = true
+                visited[y.slot] = true
+            }
+            .Unary(x, _) | .Reshape(x) | .Broadcast(x) | .Permute(x)
+            | .Slice { x, .. } | .Pad(x, _, _, _, _) | .TopKIndices(x, _, _, _) => {
+                visited[x.slot] = true
+            }
+            .Binary(x, y, _) | .Gather(x, y, _) | .IndexSelect(x, y, _) | .Concat(x, y, _) => {
+                visited[x.slot] = true
+                visited[y.slot] = true
+            }
+            .Select(x, y, z) | .ScatterAdd(x, y, z, _) | .IndexAdd(x, y, z, _) => {
+                visited[x.slot] = true
+                visited[y.slot] = true
+                visited[z.slot] = true
+            }
         }
-        let next = g.add(counter, one)?
-        stage_into(mut updates, counter, next)
+    }
+    if has_unreached_heavy { 1 } else { 2 }
+}
+
+priv fn stage_safe_aux(
+    mut g: Graph,
+    mut updates: Vec<Update>,
+    target: Node,
+    source: Node,
+) fails { Error } {
+    // Detach any `.Leaf` or already-referenced update source so `values.swap` never
+    // overwrites a leaf or swaps an earlier target's old value into a sibling target.
+    let safe_src = if g.steps[source.slot].op is .Leaf
+        || has_update_source(updates, source)
+        || has_update_target(updates, source)
+    {
+        g.detach(source)?
+    } else {
+        source
+    }
+    stage_into(mut updates, target, safe_src)
+}
+
+priv fn stage_aux_updates(
+    mut g: Graph,
+    mut updates: Vec<Update>,
+    objective: Option<Node>,
+) fails { Error } {
+    let buf_len = g.buffer_updates.len()
+    match objective {
+        .None => {
+            // Keep the latest recorded buffer update for each distinct target not already staged.
+            for i in 0..buf_len {
+                let u = g.buffer_updates[i]
+                let shadowed = for j in i + 1..buf_len {
+                    if g.buffer_updates[j].target == u.target { break true }
+                } else {
+                    false
+                }
+                if !shadowed && !has_update_target(updates, u.target) {
+                    stage_safe_aux(mut g, mut updates, u.target, u.source)?
+                }
+            }
+            let rng_len = g.rng_counters.len()
+            if rng_len == 0 { return }
+            let one_node: Option<Node> = .None
+            for i in 0..rng_len {
+                let counter = g.rng_counters[i]
+                if has_update_target(updates, counter) { continue }
+                let one = if one_node is .Some(n) {
+                    n
+                } else {
+                    let n = g.scalar(1.0)
+                    one_node = .Some(n)
+                    n
+                }
+                let next = g.add(counter, one)?
+                stage_into(mut updates, counter, next)
+            }
+        }
+        .Some(loss) => {
+            let loss_reach = collect_ancestors(g, loss)
+            // Keep only the latest update belonging to `loss` for each consumed buffer target.
+            let tiers = Vec.filled(buf_len, -1i32)
+            for i in 0..buf_len {
+                let u = g.buffer_updates[i]
+                if u.target.slot < loss_reach.len() && loss_reach[u.target.slot] {
+                    tiers[i] = classify_buffer_update_for_loss(g, u.source, loss_reach)
+                }
+            }
+            for i in 0..buf_len {
+                let tier = tiers[i]
+                if tier < 0 { continue }
+                let u = g.buffer_updates[i]
+                if has_update_target(updates, u.target) { continue }
+                let superseded = for j in 0..buf_len {
+                    if j == i || g.buffer_updates[j].target != u.target { continue }
+                    if tiers[j] > tier || (tiers[j] == tier && j > i) { break true }
+                } else {
+                    false
+                }
+                if !superseded {
+                    stage_safe_aux(mut g, mut updates, u.target, u.source)?
+                }
+            }
+            let rng_len = g.rng_counters.len()
+            if rng_len == 0 { return }
+            let one_node: Option<Node> = .None
+            for i in 0..rng_len {
+                let counter = g.rng_counters[i]
+                if counter.slot >= loss_reach.len() || !loss_reach[counter.slot] { continue }
+                if has_update_target(updates, counter) { continue }
+                let one = if one_node is .Some(n) {
+                    n
+                } else {
+                    let n = g.scalar(1.0)
+                    one_node = .Some(n)
+                    n
+                }
+                let next = g.add(counter, one)?
+                stage_into(mut updates, counter, next)
+            }
+        }
     }
 }
 
@@ -764,6 +1016,7 @@ priv fn build_training_updates(
     raw_groups: [Vec<(Node, Node)>],
     group_opts: [Optimizer],
     config: TrainConfig,
+    aux_objective: Option<Node>,
 ) -> BuiltTraining fails { Error } {
     let updates: Vec<Update> = []
     let lr_nodes: Vec<Node> = []
@@ -822,7 +1075,7 @@ priv fn build_training_updates(
         }
     }
 
-    stage_aux_updates(mut g, mut updates)?
+    stage_aux_updates(mut g, mut updates, aux_objective)?
     BuiltTraining { updates, lr_nodes, accum_counter, last_updated, group_counts }
 }
 
@@ -892,7 +1145,7 @@ priv fn finalize_graph_training(
     config: TrainConfig,
     multi_group: bool,
 ) fails { Error } {
-    let built = build_training_updates(mut g, group_pairs, group_opts, config)?
+    let built = build_training_updates(mut g, group_pairs, group_opts, config, .None)?
     let primary_lr = built.lr_nodes[0]
     for lr_node in built.lr_nodes {
         g.register_lr_node(lr_node)?
@@ -1084,8 +1337,9 @@ pub fn MultiOptimizerStep.new_groups(
     let gradients = cw_backward_for_training(mut g, loss)?
     let (group_pairs, group_opts, total_active) = collect_group_pairs(g, gradients, groups)
     if total_active == 0 { fail .NoParameters }
-    let built = build_training_updates(mut g, group_pairs, group_opts, config)?
+    let built = build_training_updates(mut g, group_pairs, group_opts, config, .Some(loss))?
     let eval_slots = collect_reachable_slots(g, loss, built.updates)
+    let config_meta = encode_train_metadata(config, .None, .None, group_opts, built.group_counts)
     invalidate_plan(mut g.forward_plan)
     invalidate_plan(mut g.train_plan)
     MultiOptimizerStep {
@@ -1096,6 +1350,7 @@ pub fn MultiOptimizerStep.new_groups(
         accum_steps: config.accum_steps,
         accum_counter: built.accum_counter,
         last_updated: built.last_updated,
+        config_meta,
     }
 }
 
@@ -1213,10 +1468,10 @@ pub fn MultiOptimizerStep.state_nodes(step: MultiOptimizerStep) -> Vec<Node> {
     [u.target for u in step.updates]
 }
 
-priv const CW_MULTI_STEP_MAGIC: u64 = 0x484d_4d4f_3030_3031u64
+priv const CW_MULTI_STEP_MAGIC: u64 = 0x484d_4d4f_3030_3032u64
 
-/// Serializes `step`'s learning rates, target parameters, buffers, and optimizer state
-/// on `g` into a CRC32-verified binary snapshot.
+/// Serializes `step`'s optimizer configuration metadata, learning rates, target parameters,
+/// buffers, and optimizer state on `g` into a CRC32-verified binary snapshot.
 pub fn MultiOptimizerStep.save_state(
     step: MultiOptimizerStep,
     g: Graph,
@@ -1226,6 +1481,8 @@ pub fn MultiOptimizerStep.save_state(
     let out: Vec<u8> = []
     out.push_u64_le(CW_MULTI_STEP_MAGIC)
     out.push_u64_le(step.accum_steps)
+    out.push_u64_le(step.config_meta.len())
+    for word in step.config_meta { out.push_u64_le(word) }
     out.push_u64_le(step.lr_nodes.len())
     for node in step.lr_nodes {
         let lr = g.read(node)?.item()?
@@ -1248,7 +1505,7 @@ pub fn MultiOptimizerStep.save_state(
 }
 
 /// Atomically validates and restores a `MultiOptimizerStep` snapshot onto `g`.
-/// Leaves `g` untouched if any framing, CRC32, shape, or finiteness check fails.
+/// Leaves `g` untouched if any framing, CRC32, optimizer config, shape, or finiteness check fails.
 pub fn MultiOptimizerStep.load_state(
     step: MultiOptimizerStep,
     mut g: Graph,
@@ -1265,6 +1522,15 @@ pub fn MultiOptimizerStep.load_state(
     if magic != CW_MULTI_STEP_MAGIC { fail .BadCheckpoint }
     let .Some(accum_steps) = r.u64_le() else { fail .BadCheckpoint }
     if accum_steps != step.accum_steps { fail .IncompatibleCheckpoint }
+    let .Some(meta_len) = r.u64_le() else { fail .BadCheckpoint }
+    if meta_len > r.remaining() / 8 { fail .BadCheckpoint }
+    if meta_len != step.config_meta.len() { fail .IncompatibleCheckpoint }
+    let meta_match = true
+    for i in 0..meta_len {
+        let .Some(word) = r.u64_le() else { fail .BadCheckpoint }
+        if word != step.config_meta[i] { meta_match = false }
+    }
+    if !meta_match { fail .IncompatibleCheckpoint }
     let .Some(lr_count) = r.u64_le() else { fail .BadCheckpoint }
     if lr_count != step.lr_nodes.len() { fail .IncompatibleCheckpoint }
     let lrs: Vec<f32> = Vec.with_capacity(lr_count)
