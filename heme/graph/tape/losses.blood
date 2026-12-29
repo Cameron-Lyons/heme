@@ -1,0 +1,597 @@
+/// Complete 21-loss parity on eager `Tape` (completing the 16 losses beyond `mse`,
+/// `cross_entropy`, `bce_with_logits`, `l1_loss`, and `huber_loss` in `tape.blood`).
+namespace heme
+
+priv fn tp_prepare_ce_targets(
+    mut t: Tape,
+    targets: IndexTensor,
+    class_axis: u64,
+    classes: u64,
+    ignore_index: Option<i64>,
+) -> (IndexTensor, IndexTensor, Option<Var>) fails { Error } {
+    let td = targets.data()
+    let n = td.len()
+    let safe_vals = Vec.filled(n, 0i64)
+    let valid_opt: Option<Var> = if ignore_index is .Some(ign) {
+        let valid_vals = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            if td[i] == ign {
+                valid_vals[i] = 0.0
+                safe_vals[i] = 0
+            } else {
+                let idx = check_i64_index(td[i], class_axis, classes)?
+                valid_vals[i] = 1.0
+                safe_vals[i] = idx.to_i64()
+            }
+        }
+        .Some(t.const_var(Tensor.from_vec(targets.shape(), move valid_vals)?))
+    } else {
+        for i in 0..n {
+            let idx = check_i64_index(td[i], class_axis, classes)?
+            safe_vals[i] = idx.to_i64()
+        }
+        .None
+    }
+    let safe_flat = IndexTensor.from_vec(targets.shape(), safe_vals.clone())?
+    let exp_dims = targets.shape().to_vec()
+    exp_dims.push(1)
+    let safe_exp = IndexTensor.from_vec(exp_dims, move safe_vals)?
+    (move safe_flat, move safe_exp, valid_opt)
+}
+
+// --- 1. Sparse NLL, Cross-Entropy, Weighted Cross-Entropy, and Focal Loss ---
+
+/// Negative log-likelihood loss against integer class `targets` (`shape == log_probs[..-1]`).
+/// Supports `ignore_index` (zero-safe when all targets are ignored), `label_smoothing`,
+/// and `LossReduction.{Mean, Sum, None}`.
+pub fn Tape.nll_loss(
+    mut t: Tape,
+    log_probs: Var,
+    targets: IndexTensor,
+    options: CrossEntropyOptions,
+) -> Var fails { Error } {
+    validate_ce_options(options)?
+    let lp_shape = tp_entry(t, log_probs)?.value.shape().to_vec()
+    if lp_shape.is_empty() { fail .NotClasses }
+    let class_axis = lp_shape.len() - 1
+    let classes = lp_shape[class_axis]
+    let tgt_shape = targets.shape()
+    if tgt_shape.len() != class_axis { fail .IncompatibleShapes }
+    for i in 0..class_axis {
+        if tgt_shape[i] != lp_shape[i] { fail .IncompatibleShapes }
+    }
+
+    let (_, idx_exp, valid_opt) = tp_prepare_ce_targets(
+        mut t, targets, class_axis, classes, options.ignore_index,
+    )?
+    let gathered = t.gather(log_probs, idx_exp, class_axis)?
+    let picked = t.squeeze(gathered, class_axis)?
+    let nll = t.neg(picked)?
+
+    let raw = if options.label_smoothing > 0.0 {
+        let eps = options.label_smoothing
+        let smooth_mean = t.squeeze(t.mean_axis(log_probs, class_axis)?, class_axis)?
+        let smooth_loss = t.neg(smooth_mean)?
+        t.add(t.mul(nll, t.scalar(1.0 - eps))?, t.mul(smooth_loss, t.scalar(eps))?)?
+    } else {
+        nll
+    }
+
+    if valid_opt is .Some(valid) {
+        let zero = t.scalar(0.0)
+        let masked = t.select(valid, raw, zero)?
+        return match options.reduction {
+            .None => masked
+            .Sum => t.sum(masked)?
+            .Mean => {
+                let total = t.sum(masked)?
+                let count = t.sum(valid)?
+                let one = t.scalar(1.0)
+                let has_valid = t.gt(count, zero)?
+                let safe_count = t.select(has_valid, count, one)?
+                let avg = t.div(total, safe_count)?
+                t.select(has_valid, avg, zero)?
+            }
+        }
+    }
+    tp_reduce_loss(mut t, raw, options.reduction)?
+}
+
+/// Sparse cross-entropy loss from unnormalized `logits` (`[..., C]`) and integer `targets` (`[...]`).
+/// Supports `ignore_index`, `label_smoothing`, and `LossReduction.{Mean, Sum, None}`.
+pub fn Tape.cross_entropy_indices(
+    mut t: Tape,
+    logits: Var,
+    targets: IndexTensor,
+    options: CrossEntropyOptions,
+) -> Var fails { Error } {
+    validate_ce_options(options)?
+    let shape = tp_entry(t, logits)?.value.shape()
+    if shape.is_empty() { fail .NotClasses }
+    let log_probs = t.log_softmax(logits, shape.len() - 1)?
+    t.nll_loss(log_probs, targets, options)?
+}
+
+/// Weighted sparse cross-entropy loss matching `Graph.cross_entropy_weighted`.
+pub fn Tape.cross_entropy_weighted(
+    mut t: Tape,
+    logits: Var,
+    targets: IndexTensor,
+    class_weights: Var,
+    options: CrossEntropyOptions,
+) -> Var fails { Error } {
+    validate_ce_options(options)?
+    let ls = tp_entry(t, logits)?.value.shape().to_vec()
+    let ws = tp_entry(t, class_weights)?.value.shape()
+    if ls.is_empty() { fail .NotClasses }
+    let class_axis = ls.len() - 1
+    let classes = ls[class_axis]
+    let ts = targets.shape()
+    if ts.len() != class_axis || ws.len() != 1 || ws[0] != classes {
+        fail .IncompatibleShapes
+    }
+    for i in 0..class_axis {
+        if ts[i] != ls[i] { fail .IncompatibleShapes }
+    }
+
+    let log_probs = t.log_softmax(logits, class_axis)?
+    let (safe_flat, idx_exp, valid_opt) = tp_prepare_ce_targets(
+        mut t, targets, class_axis, classes, options.ignore_index,
+    )?
+    let picked = t.squeeze(t.gather(log_probs, idx_exp, class_axis)?, class_axis)?
+    let tgt_weight = t.index_select(class_weights, safe_flat, 0)?
+    let nll = t.neg(t.mul(picked, tgt_weight)?)?
+
+    let raw = if options.label_smoothing > 0.0 {
+        let eps = options.label_smoothing
+        let weighted_lp = t.mul(log_probs, class_weights)?
+        let smooth_mean = t.squeeze(t.mean_axis(weighted_lp, class_axis)?, class_axis)?
+        let smooth_loss = t.neg(smooth_mean)?
+        t.add(t.mul(nll, t.scalar(1.0 - eps))?, t.mul(smooth_loss, t.scalar(eps))?)?
+    } else {
+        nll
+    }
+
+    let sample_weight = if options.label_smoothing > 0.0 {
+        let eps = options.label_smoothing
+        let mean_w = t.mean(class_weights)?
+        t.add(t.mul(tgt_weight, t.scalar(1.0 - eps))?, t.mul(mean_w, t.scalar(eps))?)?
+    } else {
+        tgt_weight
+    }
+
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let masked = if valid_opt is .Some(valid) { t.select(valid, raw, zero)? } else { raw }
+    let eff_weight = if valid_opt is .Some(valid) {
+        t.select(valid, sample_weight, zero)?
+    } else {
+        sample_weight
+    }
+
+    match options.reduction {
+        .None => masked
+        .Sum => t.sum(masked)?
+        .Mean => {
+            let total = t.sum(masked)?
+            let w_sum = t.sum(eff_weight)?
+            let has_w = t.gt(w_sum, zero)?
+            let safe_w = t.select(has_w, w_sum, one)?
+            let avg = t.div(total, safe_w)?
+            t.select(has_w, avg, zero)?
+        }
+    }
+}
+
+/// Multi-class focal loss `-alpha * (1 - p_t)^gamma * log(p_t)` matching `Graph.focal_loss`.
+pub fn Tape.focal_loss(
+    mut t: Tape,
+    logits: Var,
+    targets: IndexTensor,
+    alpha: f32,
+    gamma: f32,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !alpha.is_finite() || alpha <= 0.0 || !gamma.is_finite() || gamma < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let ls = tp_entry(t, logits)?.value.shape().to_vec()
+    if ls.is_empty() { fail .NotClasses }
+    let class_axis = ls.len() - 1
+    let classes = ls[class_axis]
+    let ts = targets.shape()
+    if ts.len() != class_axis { fail .IncompatibleShapes }
+    for i in 0..class_axis {
+        if ts[i] != ls[i] { fail .IncompatibleShapes }
+    }
+
+    let log_probs = t.log_softmax(logits, class_axis)?
+    let (_, idx_exp, _) = tp_prepare_ce_targets(mut t, targets, class_axis, classes, .None)?
+    let log_pt = t.squeeze(t.gather(log_probs, idx_exp, class_axis)?, class_axis)?
+    let neg_log_pt = t.neg(log_pt)?
+    let raw = if gamma == 0.0 {
+        t.mul(neg_log_pt, t.scalar(alpha))?
+    } else {
+        let pt = t.exp(log_pt)?
+        let one_minus_pt = t.maximum(t.sub(t.scalar(1.0), pt)?, t.scalar(1.0e-7))?
+        let modulating = t.pow(one_minus_pt, t.scalar(gamma))?
+        t.mul(t.mul(modulating, neg_log_pt)?, t.scalar(alpha))?
+    }
+    tp_reduce_loss(mut t, raw, reduction)?
+}
+
+// --- 2. Segmentation Losses: Dice & IoU ---
+
+priv fn tp_overlap_loss(
+    mut t: Tape,
+    probs: Var,
+    targets: Var,
+    smooth: f32,
+    is_dice: bool,
+) -> Var fails { Error } {
+    if !smooth.is_finite() || smooth < 0.0 { fail .InvalidHyperparameter }
+    if !tp_entry(t, probs)?.value.shape().eq(tp_entry(t, targets)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let inter = t.sum(t.mul(probs, targets)?)?
+    let sum_pt = t.add(t.sum(probs)?, t.sum(targets)?)?
+    let sm = t.scalar(smooth)
+    let (num, den) = if is_dice {
+        (t.add(t.mul(inter, t.scalar(2.0))?, sm)?, t.add(sum_pt, sm)?)
+    } else {
+        (t.add(inter, sm)?, t.add(t.sub(sum_pt, inter)?, sm)?)
+    }
+    let pos = t.gt(den, zero)?
+    let safe_den = t.select(pos, den, one)?
+    let loss = t.sub(one, t.div(num, safe_den)?)?
+    t.select(pos, loss, zero)?
+}
+
+/// Soft Dice segmentation loss matching `Graph.dice_loss`.
+pub fn Tape.dice_loss(mut t: Tape, probs: Var, targets: Var, smooth: f32) -> Var fails { Error } {
+    tp_overlap_loss(mut t, probs, targets, smooth, true)?
+}
+
+/// Soft IoU (Jaccard) segmentation loss matching `Graph.iou_loss`.
+pub fn Tape.iou_loss(mut t: Tape, probs: Var, targets: Var, smooth: f32) -> Var fails { Error } {
+    tp_overlap_loss(mut t, probs, targets, smooth, false)?
+}
+
+// --- 3. Similarity, Contrastive & Metric-Learning Losses ---
+
+priv fn tp_safe_l2_norm(mut t: Tape, x: Var, axis: u64, epsilon: f32) -> Var fails { Error } {
+    let sq_sum = t.sum_axis(t.square(x)?, axis)?
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let pos = t.gt(sq_sum, zero)?
+    let safe_sq = t.select(pos, sq_sum, one)?
+    let raw_norm = t.select(pos, t.sqrt(safe_sq)?, zero)?
+    t.maximum(raw_norm, t.scalar(epsilon))?
+}
+
+/// Cosine similarity between equal-shaped variables along `axis`, removing `axis`.
+pub fn Tape.cosine_similarity(
+    mut t: Tape,
+    a: Var,
+    b: Var,
+    axis: u64,
+    epsilon: f32,
+) -> Var fails { Error } {
+    if !epsilon.is_finite() || epsilon <= 0.0 { fail .InvalidHyperparameter }
+    let sa = tp_entry(t, a)?.value.shape().to_vec()
+    if !sa.view_of().eq(tp_entry(t, b)?.value.shape()) { fail .IncompatibleShapes }
+    let _ = axis_width(sa, axis)?
+    let dot = t.sum_axis(t.mul(a, b)?, axis)?
+    let norm_a = tp_safe_l2_norm(mut t, a, axis, epsilon)?
+    let norm_b = tp_safe_l2_norm(mut t, b, axis, epsilon)?
+    let cos = t.div(dot, t.mul(norm_a, norm_b)?)?
+    t.squeeze(cos, axis)?
+}
+
+/// Contrastive InfoNCE (NT-Xent) loss matching `Graph.info_nce_loss`.
+pub fn Tape.info_nce_loss(
+    mut t: Tape,
+    query: Var,
+    positive_key: Var,
+    temperature: f32,
+) -> Var fails { Error } {
+    if !temperature.is_finite() || temperature <= 0.0 { fail .InvalidHyperparameter }
+    let qs = tp_entry(t, query)?.value.shape().to_vec()
+    if qs.len() != 2 || !qs.view_of().eq(tp_entry(t, positive_key)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let n = qs[0]
+    let q_norm = t.div(query, tp_safe_l2_norm(mut t, query, 1, 1.0e-8)?)?
+    let k_norm = t.div(positive_key, tp_safe_l2_norm(mut t, positive_key, 1, 1.0e-8)?)?
+    let sim = t.matmul(q_norm, t.transpose(k_norm)?)?
+    let logits = t.div(sim, t.scalar(temperature))?
+    let targets = IndexTensor.arange(0, n.to_i64())?
+    t.cross_entropy_indices(logits, targets, CrossEntropyOptions {})?
+}
+
+/// L2 (`p = 2`) triplet margin loss matching `Graph.triplet_margin_loss`.
+pub fn Tape.triplet_margin_loss(
+    mut t: Tape,
+    anchor: Var,
+    positive: Var,
+    negative: Var,
+    margin: f32,
+    eps: f32,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    let eps_sq_f32 = eps * eps
+    if !margin.is_finite()
+        || !eps.is_finite()
+        || eps <= 0.0
+        || !eps_sq_f32.is_finite()
+        || eps_sq_f32 <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let shape = tp_entry(t, anchor)?.value.shape().to_vec()
+    if shape.is_empty()
+        || !shape.view_of().eq(tp_entry(t, positive)?.value.shape())
+        || !shape.view_of().eq(tp_entry(t, negative)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let last = shape.len() - 1
+    let eps_sq = t.scalar(eps_sq_f32)
+    let d_ap_sq = t.sum_axis(t.square(t.sub(anchor, positive)?)?, last)?
+    let d_an_sq = t.sum_axis(t.square(t.sub(anchor, negative)?)?, last)?
+    let d_ap = t.sqrt(t.add(d_ap_sq, eps_sq)?)?
+    let d_an = t.sqrt(t.add(d_an_sq, eps_sq)?)?
+    let raw = t.relu(t.add(t.sub(d_ap, d_an)?, t.scalar(margin))?)?
+    let elem = t.squeeze(raw, last)?
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Margin ranking loss `max(0, -y * (x1 - x2) + margin)` matching `Graph.margin_ranking_loss`.
+pub fn Tape.margin_ranking_loss(
+    mut t: Tape,
+    x1: Var,
+    x2: Var,
+    y: Var,
+    margin: f32,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !margin.is_finite() { fail .InvalidHyperparameter }
+    let shape = tp_entry(t, x1)?.value.shape()
+    if !shape.eq(tp_entry(t, x2)?.value.shape()) || !shape.eq(tp_entry(t, y)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let diff = t.sub(x1, x2)?
+    let raw = t.add(t.neg(t.mul(y, diff)?)?, t.scalar(margin))?
+    let elem = t.relu(raw)?
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Cosine embedding loss matching `Graph.cosine_embedding_loss`.
+pub fn Tape.cosine_embedding_loss(
+    mut t: Tape,
+    x1: Var,
+    x2: Var,
+    y: Var,
+    margin: f32,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !margin.is_finite() { fail .InvalidHyperparameter }
+    let s1 = tp_entry(t, x1)?.value.shape().to_vec()
+    if s1.is_empty() || !s1.view_of().eq(tp_entry(t, x2)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let last = s1.len() - 1
+    let sy = tp_entry(t, y)?.value.shape()
+    if sy.len() != last { fail .IncompatibleShapes }
+    for i in 0..last {
+        if sy[i] != s1[i] { fail .IncompatibleShapes }
+    }
+    let cos = t.cosine_similarity(x1, x2, last, 1.0e-8)?
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let is_pos = t.gt(y, zero)?
+    let pos_loss = t.sub(one, cos)?
+    let neg_loss = t.relu(t.sub(cos, t.scalar(margin))?)?
+    let elem = t.select(is_pos, pos_loss, neg_loss)?
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+// --- 4. Regression & Distribution Losses ---
+
+/// Smooth L1 loss with transition threshold `beta >= 0`, matching `Graph.smooth_l1_loss`.
+pub fn Tape.smooth_l1_loss(
+    mut t: Tape,
+    pred: Var,
+    target: Var,
+    beta: f32,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !beta.is_finite() || beta < 0.0 { fail .InvalidHyperparameter }
+    if !tp_entry(t, pred)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let diff = t.sub(pred, target)?
+    let abs_d = t.abs(diff)?
+    if beta == 0.0 { return tp_reduce_loss(mut t, abs_d, reduction)? }
+    let small = t.lt(abs_d, t.scalar(beta))?
+    let quad = t.mul(t.square(diff)?, t.scalar(0.5 / beta))?
+    let linear = t.sub(abs_d, t.scalar(0.5 * beta))?
+    let elem = t.select(small, quad, linear)?
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Pointwise KL divergence `target_probs * (log(target_probs) - log_probs)` matching `Graph.kl_div`.
+pub fn Tape.kl_div(
+    mut t: Tape,
+    log_probs: Var,
+    target_probs: Var,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !tp_entry(t, log_probs)?.value.shape().eq(tp_entry(t, target_probs)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let pos = t.gt(target_probs, zero)?
+    let safe_p = t.select(pos, target_probs, one)?
+    let log_p = t.log(safe_p)?
+    let diff = t.sub(log_p, log_probs)?
+    let raw = t.mul(target_probs, diff)?
+    let elem = t.select(pos, raw, zero)?
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Gaussian negative log-likelihood loss matching `Graph.gaussian_nll_loss`.
+pub fn Tape.gaussian_nll_loss(
+    mut t: Tape,
+    input: Var,
+    target: Var,
+    var: Var,
+    eps: f32,
+    full: bool,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
+    let shape = tp_entry(t, input)?.value.shape().to_vec()
+    if !shape.view_of().eq(tp_entry(t, target)?.value.shape()) { fail .IncompatibleShapes }
+    let (bshape, _, _) = broadcast_layout(shape, tp_entry(t, var)?.value.shape())?
+    if !bshape.view_of().eq(shape) { fail .IncompatibleShapes }
+
+    let clamped_var = t.maximum(var, t.scalar(eps))?
+    let sq_err = t.square(t.sub(input, target)?)?
+    let inner = t.add(t.log(clamped_var)?, t.div(sq_err, clamped_var)?)?
+    let base = t.mul(inner, t.scalar(0.5))?
+    let elem = if full { t.add(base, t.scalar(DIST_HALF_LOG_2PI))? } else { base }
+    tp_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Poisson negative log-likelihood loss matching `Graph.poisson_nll_loss`.
+pub fn Tape.poisson_nll_loss(
+    mut t: Tape,
+    input: Var,
+    target: Var,
+    options: PoissonNllOptions,
+) -> Var fails { Error } {
+    if !options.eps.is_finite() || options.eps <= 0.0 { fail .InvalidHyperparameter }
+    if !tp_entry(t, input)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
+        fail .IncompatibleShapes
+    }
+    let base = if options.log_input {
+        t.sub(t.exp(input)?, t.mul(target, input)?)?
+    } else {
+        let log_in = t.log(t.add(input, t.scalar(options.eps))?)?
+        t.sub(input, t.mul(target, log_in)?)?
+    }
+    let elem = if options.full {
+        let one = t.scalar(1.0)
+        let zero = t.scalar(0.0)
+        let gt_one = t.gt(target, one)?
+        let safe_t = t.select(gt_one, target, one)?
+        let stirling = t.add(
+            t.sub(t.mul(safe_t, t.log(safe_t)?)?, safe_t)?,
+            t.mul(t.scalar(0.5), t.log(t.mul(safe_t, t.scalar(DIST_TAU))?)?)?,
+        )?
+        let masked_stirling = t.select(gt_one, stirling, zero)?
+        t.add(base, masked_stirling)?
+    } else {
+        base
+    }
+    tp_reduce_loss(mut t, elem, options.reduction)?
+}
+
+// --- 5. CTC Loss ---
+
+priv fn tp_log_add_exp(mut t: Tape, vars: [Var]) -> Var fails { Error } {
+    if vars.is_empty() { fail .InvalidHyperparameter }
+    if vars.len() == 1 { return vars[0] }
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let neg_inf = t.scalar(std.f32.NEG_INFINITY)
+    let raw_peak = vars[0]
+    for i in 1..vars.len() {
+        raw_peak = t.maximum(raw_peak, vars[i])?
+    }
+    let peak = t.detach(raw_peak)?
+    let peak_fin = t.ne(peak, neg_inf)?
+    let safe_peak = t.select(peak_fin, peak, zero)?
+    let sum_e = t.exp(t.sub(vars[0], safe_peak)?)?
+    for i in 1..vars.len() {
+        let ei = t.exp(t.sub(vars[i], safe_peak)?)?
+        sum_e = t.add(sum_e, ei)?
+    }
+    let safe_sum = t.select(peak_fin, sum_e, one)?
+    t.select(peak_fin, t.add(safe_peak, t.log(safe_sum)?)?, neg_inf)?
+}
+
+/// Differentiable CTC loss on `[T, N, C]` `log_probs` via reachability-pruned unrolled
+/// log-space forward-alpha, matching `Graph.ctc_loss` and `ctc_loss_with_grad`.
+pub fn Tape.ctc_loss(
+    mut t: Tape,
+    log_probs: Var,
+    targets: IndexTensor,
+    input_lengths: [u64],
+    target_lengths: [u64],
+    blank: u64,
+    reduction: LossReduction,
+) -> Var fails { Error } {
+    let shape = tp_entry(t, log_probs)?.value.shape().to_vec()
+    if shape.len() != 3 { fail .RankMismatch { expected: 3, actual: shape.len() } }
+    let max_t = shape[0]
+    let batch = shape[1]
+    let classes = shape[2]
+    let seqs = lx_extract_ctc_targets(
+        targets, input_lengths, target_lengths, max_t, batch, classes, blank,
+    )?
+
+    let sample_losses: Vec<Var> = Vec.with_capacity(batch)
+    for b in 0..batch {
+        let tb = input_lengths[b]
+        let seq = seqs[b].view_of()
+        if tb < lx_ctc_min_time(seq) { fail .IncompatibleShapes }
+        let ext = lx_build_extended_labels(seq, blank)
+        let l_len = ext.len()
+
+        let lp_b = t.reshape(t.narrow(log_probs, 1, b, 1)?, [max_t, classes])?
+
+        let prev: Vec<Option<Var>> = Vec.filled(l_len, .None)
+        let lp_t0 = t.reshape(t.narrow(lp_b, 0, 0, 1)?, [classes])?
+        prev[0] = .Some(t.reshape(t.narrow(lp_t0, 0, ext[0], 1)?, [])?)
+        if l_len > 1 {
+            prev[1] = .Some(t.reshape(t.narrow(lp_t0, 0, ext[1], 1)?, [])?)
+        }
+
+        for step in 1..tb {
+            let lp_t = t.reshape(t.narrow(lp_b, 0, step, 1)?, [classes])?
+            let next: Vec<Option<Var>> = Vec.filled(l_len, .None)
+            for s in 0..l_len {
+                let preds: Vec<Var> = Vec.with_capacity(3)
+                if prev[s] is .Some(n0) { preds.push(n0) }
+                if s >= 1 && prev[s - 1] is .Some(n1) { preds.push(n1) }
+                if s >= 2 && ext[s] != blank && ext[s] != ext[s - 2] {
+                    if prev[s - 2] is .Some(n2) { preds.push(n2) }
+                }
+                if preds.is_empty() { continue }
+                let merged = tp_log_add_exp(mut t, preds)?
+                let emit = t.reshape(t.narrow(lp_t, 0, ext[s], 1)?, [])?
+                next[s] = .Some(t.add(merged, emit)?)
+            }
+            prev = move next
+        }
+
+        let log_p = if l_len == 1 {
+            let .Some(a0) = prev[0] else { fail .IncompatibleShapes }
+            a0
+        } else {
+            match (prev[l_len - 1], prev[l_len - 2]) {
+                (.Some(a), .Some(b_var)) => tp_log_add_exp(mut t, [a, b_var])?
+                (.Some(a), .None) => a
+                (.None, .Some(b_var)) => b_var
+                (.None, .None) => fail .IncompatibleShapes
+            }
+        }
+        sample_losses.push(t.neg(log_p)?)
+    }
+
+    let stacked = t.stack(sample_losses, 0)?
+    tp_reduce_loss(mut t, stacked, reduction)?
+}

@@ -1,7 +1,10 @@
-/// Eager optimizers (`EagerSgd`, `EagerAdam`) operating directly on `Tensor` parameters.
+/// Eager optimizers (`EagerSgd`, `EagerAdam`, `EagerRmsprop`, `EagerAdagrad`,
+/// `EagerLion`, `EagerMuon`), gradient clipping (`eager_clip_grad_value`,
+/// `eager_clip_grad_norm`), multi-group training (`EagerParamGroup`, `EagerOptimizer`),
+/// mixed-precision loss scaling (`EagerGradScaler`, `EagerAmpStep`), and EMA (`EagerEma`).
 namespace heme
 
-// --- Eager tape optimizers ---
+// --- Internal gradient extraction helpers ---
 
 priv fn tp_grad_opt(grads: TapeGrads, v: Var) -> Option<Tensor> fails { Error } {
     if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
@@ -10,6 +13,23 @@ priv fn tp_grad_opt(grads: TapeGrads, v: Var) -> Option<Tensor> fails { Error } 
     }
     .None
 }
+
+priv fn tp_extract_grads(
+    grads: TapeGrads,
+    vars: [Var],
+) -> Vec<Option<Tensor>> fails { Error } {
+    let out: Vec<Option<Tensor>> = Vec.with_capacity(vars.len())
+    for v in vars {
+        out.push(tp_grad_opt(grads, v)?)
+    }
+    out
+}
+
+priv fn tp_validate_lr_change(lr: f32) fails { Error } {
+    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+}
+
+// --- 1. EagerSgd ---
 
 /// Configuration for `EagerSgd` (SGD with optional momentum, Nesterov lookahead,
 /// and decoupled weight decay matching `Optimizer.Sgd`).
@@ -27,6 +47,11 @@ pub struct EagerSgd {
     priv config: EagerSgdConfig
     priv velocities: Vec<Option<Tensor>>
     priv steps: u64
+}
+
+priv struct tp_SgdPlan {
+    priv next_params: Vec<Option<Tensor>>
+    priv next_vels: Vec<Option<Tensor>>
 }
 
 /// Constructs an `EagerSgd` optimizer, validating hyperparameters.
@@ -47,7 +72,7 @@ pub fn EagerSgd.lr(opt: EagerSgd) -> f32 { opt.config.lr }
 
 /// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
 pub fn EagerSgd.set_lr(mut opt: EagerSgd, lr: f32) fails { Error } {
-    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    tp_validate_lr_change(lr)?
     opt.config.lr = lr
 }
 
@@ -59,16 +84,13 @@ pub fn EagerSgd.reset(mut opt: EagerSgd) {
     opt.steps = 0
 }
 
-/// Applies one transactional SGD update to `params` using gradients for `vars` in `grads`.
-/// Rejects non-finite gradients or updates with `.NonFinite` without mutating any parameter.
-pub fn EagerSgd.step(
-    mut opt: EagerSgd,
-    mut params: Vec<Tensor>,
-    vars: [Var],
-    grads: TapeGrads,
-) fails { Error } {
+priv fn tp_sgd_plan(
+    opt: EagerSgd,
+    params: [Tensor],
+    grad_list: [Option<Tensor>],
+) -> tp_SgdPlan fails { Error } {
     let n = params.len()
-    if n != vars.len() { fail .IncompatibleShapes }
+    if n != grad_list.len() { fail .IncompatibleShapes }
     if !opt.velocities.is_empty() && opt.velocities.len() != n { fail .IncompatibleShapes }
 
     let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
@@ -79,7 +101,7 @@ pub fn EagerSgd.step(
     let nesterov = opt.config.nesterov
 
     for i in 0..n {
-        let .Some(g) = tp_grad_opt(grads, vars[i])? else { continue }
+        let .Some(g) = grad_list[i] else { continue }
         let p = params[i]
         if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
         if !all_finite_simd(g.data()) { fail .NonFinite }
@@ -120,21 +142,45 @@ pub fn EagerSgd.step(
         }
         next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
     }
+    tp_SgdPlan { next_params, next_vels }
+}
 
-    // Commit atomically after all validations pass.
+priv fn tp_sgd_commit(
+    mut opt: EagerSgd,
+    mut params: Vec<Tensor>,
+    move plan: tp_SgdPlan,
+) {
+    let n = params.len()
+    let mom = opt.config.momentum
     if opt.velocities.is_empty() && mom > 0.0 {
         opt.velocities = Vec.filled(n, .None)
     }
     for i in 0..n {
-        if move next_params[i].take() is .Some(np) {
+        if move plan.next_params[i].take() is .Some(np) {
             params[i] = move np
         }
-        if mom > 0.0 && move next_vels[i].take() is .Some(nv) {
+        if mom > 0.0 && move plan.next_vels[i].take() is .Some(nv) {
             opt.velocities[i] = .Some(move nv)
         }
     }
     opt.steps += 1
 }
+
+/// Applies one transactional SGD update to `params` using gradients for `vars` in `grads`.
+/// Rejects non-finite gradients or updates with `.NonFinite` without mutating any parameter.
+pub fn EagerSgd.step(
+    mut opt: EagerSgd,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    if params.len() != vars.len() { fail .IncompatibleShapes }
+    let grad_list = tp_extract_grads(grads, vars)?
+    let plan = tp_sgd_plan(opt, params, grad_list)?
+    tp_sgd_commit(mut opt, mut params, move plan)
+}
+
+// --- 2. EagerAdam ---
 
 /// Configuration for `EagerAdam` (Adam / decoupled AdamW with optional AMSGrad
 /// matching `Optimizer.Adam`).
@@ -153,6 +199,11 @@ priv struct tp_AdamSlot {
     priv v: Tensor
     priv vmax: Option<Tensor>
     priv steps: u64
+}
+
+priv struct tp_AdamPlan {
+    priv next_params: Vec<Option<Tensor>>
+    priv next_slots: Vec<Option<tp_AdamSlot>>
 }
 
 /// Eager Adam / AdamW optimizer updating `Vec<Tensor>` parameters directly from `TapeGrads`.
@@ -187,7 +238,7 @@ pub fn EagerAdam.lr(opt: EagerAdam) -> f32 { opt.config.lr }
 
 /// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
 pub fn EagerAdam.set_lr(mut opt: EagerAdam, lr: f32) fails { Error } {
-    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    tp_validate_lr_change(lr)?
     opt.config.lr = lr
 }
 
@@ -199,16 +250,13 @@ pub fn EagerAdam.reset(mut opt: EagerAdam) {
     opt.steps = 0
 }
 
-/// Applies one transactional Adam / AdamW update to `params` using gradients for `vars` in `grads`.
-/// Rejects non-finite gradients or updates with `.NonFinite` without mutating any parameter.
-pub fn EagerAdam.step(
-    mut opt: EagerAdam,
-    mut params: Vec<Tensor>,
-    vars: [Var],
-    grads: TapeGrads,
-) fails { Error } {
+priv fn tp_adam_plan(
+    opt: EagerAdam,
+    params: [Tensor],
+    grad_list: [Option<Tensor>],
+) -> tp_AdamPlan fails { Error } {
     let n = params.len()
-    if n != vars.len() { fail .IncompatibleShapes }
+    if n != grad_list.len() { fail .IncompatibleShapes }
     if !opt.state.is_empty() && opt.state.len() != n { fail .IncompatibleShapes }
 
     let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
@@ -223,7 +271,7 @@ pub fn EagerAdam.step(
     let amsgrad = opt.config.amsgrad
 
     for i in 0..n {
-        let .Some(g) = tp_grad_opt(grads, vars[i])? else { continue }
+        let .Some(g) = grad_list[i] else { continue }
         let p = params[i]
         if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
         if !all_finite_simd(g.data()) { fail .NonFinite }
@@ -295,18 +343,1555 @@ pub fn EagerAdam.step(
         })
         next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
     }
+    tp_AdamPlan { next_params, next_slots }
+}
 
-    // Commit atomically after all validations pass.
+priv fn tp_adam_commit(
+    mut opt: EagerAdam,
+    mut params: Vec<Tensor>,
+    move plan: tp_AdamPlan,
+) {
+    let n = params.len()
     if opt.state.is_empty() {
         opt.state = Vec.filled(n, .None)
     }
     for i in 0..n {
-        if move next_params[i].take() is .Some(np) {
+        if move plan.next_params[i].take() is .Some(np) {
             params[i] = move np
         }
-        if move next_slots[i].take() is .Some(ns) {
+        if move plan.next_slots[i].take() is .Some(ns) {
             opt.state[i] = .Some(move ns)
         }
     }
     opt.steps += 1
 }
+
+/// Applies one transactional Adam / AdamW update to `params` using gradients for `vars` in `grads`.
+/// Rejects non-finite gradients or updates with `.NonFinite` without mutating any parameter.
+pub fn EagerAdam.step(
+    mut opt: EagerAdam,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    if params.len() != vars.len() { fail .IncompatibleShapes }
+    let grad_list = tp_extract_grads(grads, vars)?
+    let plan = tp_adam_plan(opt, params, grad_list)?
+    tp_adam_commit(mut opt, mut params, move plan)
+}
+
+// --- 3. EagerRmsprop ---
+
+/// Configuration for `EagerRmsprop` (centered + momentum + decoupled weight decay
+/// matching `Optimizer.Rmsprop`).
+@derive(Copy, Eq, Show)
+pub struct EagerRmspropConfig {
+    pub lr: f32 = 0.01
+    pub alpha: f32 = 0.99
+    pub epsilon: f32 = 1.0e-8
+    pub momentum: f32 = 0.0
+    pub weight_decay: f32 = 0.0
+    pub centered: bool = false
+}
+
+priv struct tp_RmspropSlot {
+    priv sq_avg: Tensor
+    priv g_avg: Option<Tensor>
+    priv buf: Option<Tensor>
+}
+
+priv struct tp_RmspropPlan {
+    priv next_params: Vec<Option<Tensor>>
+    priv next_slots: Vec<Option<tp_RmspropSlot>>
+}
+
+/// Eager RMSprop optimizer matching `Optimizer.Rmsprop` numerically with atomic
+/// `.NonFinite` protection.
+pub struct EagerRmsprop {
+    priv config: EagerRmspropConfig
+    priv state: Vec<Option<tp_RmspropSlot>>
+    priv steps: u64
+}
+
+/// Constructs an `EagerRmsprop` optimizer, validating hyperparameters.
+pub fn EagerRmsprop.new(config: EagerRmspropConfig) -> EagerRmsprop fails { Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.alpha.is_finite()
+        || config.alpha < 0.0
+        || config.alpha >= 1.0
+        || !config.epsilon.is_finite()
+        || config.epsilon <= 0.0
+        || !config.momentum.is_finite()
+        || config.momentum < 0.0
+        || config.momentum >= 1.0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    EagerRmsprop { config, state: [], steps: 0 }
+}
+
+pub fn EagerRmsprop.lr(opt: EagerRmsprop) -> f32 { opt.config.lr }
+
+pub fn EagerRmsprop.set_lr(mut opt: EagerRmsprop, lr: f32) fails { Error } {
+    tp_validate_lr_change(lr)?
+    opt.config.lr = lr
+}
+
+pub fn EagerRmsprop.step_count(opt: EagerRmsprop) -> u64 { opt.steps }
+
+pub fn EagerRmsprop.reset(mut opt: EagerRmsprop) {
+    opt.state.clear()
+    opt.steps = 0
+}
+
+priv fn tp_rmsprop_plan(
+    opt: EagerRmsprop,
+    params: [Tensor],
+    grad_list: [Option<Tensor>],
+) -> tp_RmspropPlan fails { Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail .IncompatibleShapes }
+    if !opt.state.is_empty() && opt.state.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_slots: Vec<Option<tp_RmspropSlot>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let alpha = opt.config.alpha
+    let one_minus_a = 1.0 - alpha
+    let eps = opt.config.epsilon
+    let mom = opt.config.momentum
+    let wd = opt.config.weight_decay
+    let centered = opt.config.centered
+
+    for i in 0..n {
+        let .Some(g) = grad_list[i] else { continue }
+        let p = params[i]
+        if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
+        if !all_finite_simd(g.data()) { fail .NonFinite }
+
+        let len = p.numel()
+        let pd = p.data()
+        let gd = g.data()
+
+        let has_prev = false
+        if i < opt.state.len() && opt.state[i] is .Some(slot) {
+            if !slot.sq_avg.shape().eq(p.shape()) { fail .IncompatibleShapes }
+            has_prev = true
+        }
+
+        let new_p = Vec.filled(len, 0.0f32)
+        let new_sq = Vec.filled(len, 0.0f32)
+        let new_ga: Vec<f32> = if centered { Vec.filled(len, 0.0f32) } else { [] }
+        let new_buf: Vec<f32> = if mom > 0.0 { Vec.filled(len, 0.0f32) } else { [] }
+
+        for k in 0..len {
+            let gk = gd[k]
+            let prev_sq: f32 = 0.0
+            let prev_ga: f32 = 0.0
+            let prev_buf: f32 = 0.0
+            if has_prev && opt.state[i] is .Some(slot) {
+                prev_sq = slot.sq_avg.data()[k]
+                if centered && slot.g_avg is .Some(ga) { prev_ga = ga.data()[k] }
+                if mom > 0.0 && slot.buf is .Some(bf) { prev_buf = bf.data()[k] }
+            }
+            let sq = alpha * prev_sq + one_minus_a * (gk * gk)
+            let var = if centered {
+                let ga = alpha * prev_ga + one_minus_a * gk
+                new_ga[k] = ga
+                let raw = sq - ga * ga
+                if raw > 0.0 { raw } else { 0.0 }
+            } else {
+                sq
+            }
+            let step_dir = gk / (var.sqrt() + eps)
+            let dir = if mom > 0.0 {
+                let b = mom * prev_buf + step_dir
+                new_buf[k] = b
+                b
+            } else {
+                step_dir
+            }
+            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+            let updated = pd[k] - lr * delta
+            if !sq.is_finite() || !dir.is_finite() || !updated.is_finite() {
+                fail .NonFinite
+            }
+            if centered && !new_ga[k].is_finite() { fail .NonFinite }
+            new_sq[k] = sq
+            new_p[k] = updated
+        }
+
+        let ga_opt: Option<Tensor> = if centered {
+            .Some(Tensor { dims: p.dims.clone(), values: move new_ga })
+        } else {
+            .None
+        }
+        let buf_opt: Option<Tensor> = if mom > 0.0 {
+            .Some(Tensor { dims: p.dims.clone(), values: move new_buf })
+        } else {
+            .None
+        }
+        next_slots[i] = .Some(tp_RmspropSlot {
+            sq_avg: Tensor { dims: p.dims.clone(), values: move new_sq },
+            g_avg: move ga_opt,
+            buf: move buf_opt,
+        })
+        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+    }
+    tp_RmspropPlan { next_params, next_slots }
+}
+
+priv fn tp_rmsprop_commit(
+    mut opt: EagerRmsprop,
+    mut params: Vec<Tensor>,
+    move plan: tp_RmspropPlan,
+) {
+    let n = params.len()
+    if opt.state.is_empty() {
+        opt.state = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move plan.next_params[i].take() is .Some(np) {
+            params[i] = move np
+        }
+        if move plan.next_slots[i].take() is .Some(ns) {
+            opt.state[i] = .Some(move ns)
+        }
+    }
+    opt.steps += 1
+}
+
+/// Applies one transactional RMSprop update to `params`.
+pub fn EagerRmsprop.step(
+    mut opt: EagerRmsprop,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    if params.len() != vars.len() { fail .IncompatibleShapes }
+    let grad_list = tp_extract_grads(grads, vars)?
+    let plan = tp_rmsprop_plan(opt, params, grad_list)?
+    tp_rmsprop_commit(mut opt, mut params, move plan)
+}
+
+// --- 4. EagerAdagrad ---
+
+/// Configuration for `EagerAdagrad` matching `Optimizer.Adagrad`.
+@derive(Copy, Eq, Show)
+pub struct EagerAdagradConfig {
+    pub lr: f32 = 0.01
+    pub epsilon: f32 = 1.0e-10
+    pub weight_decay: f32 = 0.0
+}
+
+priv struct tp_AdagradPlan {
+    priv next_params: Vec<Option<Tensor>>
+    priv next_accs: Vec<Option<Tensor>>
+}
+
+/// Eager Adagrad optimizer matching `Optimizer.Adagrad` numerically with atomic
+/// `.NonFinite` protection.
+pub struct EagerAdagrad {
+    priv config: EagerAdagradConfig
+    priv accumulators: Vec<Option<Tensor>>
+    priv steps: u64
+}
+
+pub fn EagerAdagrad.new(config: EagerAdagradConfig) -> EagerAdagrad fails { Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.epsilon.is_finite()
+        || config.epsilon <= 0.0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    EagerAdagrad { config, accumulators: [], steps: 0 }
+}
+
+pub fn EagerAdagrad.lr(opt: EagerAdagrad) -> f32 { opt.config.lr }
+
+pub fn EagerAdagrad.set_lr(mut opt: EagerAdagrad, lr: f32) fails { Error } {
+    tp_validate_lr_change(lr)?
+    opt.config.lr = lr
+}
+
+pub fn EagerAdagrad.step_count(opt: EagerAdagrad) -> u64 { opt.steps }
+
+pub fn EagerAdagrad.reset(mut opt: EagerAdagrad) {
+    opt.accumulators.clear()
+    opt.steps = 0
+}
+
+priv fn tp_adagrad_plan(
+    opt: EagerAdagrad,
+    params: [Tensor],
+    grad_list: [Option<Tensor>],
+) -> tp_AdagradPlan fails { Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail .IncompatibleShapes }
+    if !opt.accumulators.is_empty() && opt.accumulators.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_accs: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let eps = opt.config.epsilon
+    let wd = opt.config.weight_decay
+
+    for i in 0..n {
+        let .Some(g) = grad_list[i] else { continue }
+        let p = params[i]
+        if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
+        if !all_finite_simd(g.data()) { fail .NonFinite }
+
+        let len = p.numel()
+        let pd = p.data()
+        let gd = g.data()
+        let has_prev = false
+        if i < opt.accumulators.len() && opt.accumulators[i] is .Some(prev_a) {
+            if !prev_a.shape().eq(p.shape()) { fail .IncompatibleShapes }
+            has_prev = true
+        }
+        let new_p = Vec.filled(len, 0.0f32)
+        let new_a = Vec.filled(len, 0.0f32)
+        for k in 0..len {
+            let gk = gd[k]
+            let prev: f32 = if has_prev && opt.accumulators[i] is .Some(prev_a) {
+                prev_a.data()[k]
+            } else {
+                0.0
+            }
+            let acc = prev + gk * gk
+            let dir = gk / (acc.sqrt() + eps)
+            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+            let updated = pd[k] - lr * delta
+            if !acc.is_finite() || !updated.is_finite() { fail .NonFinite }
+            new_a[k] = acc
+            new_p[k] = updated
+        }
+        next_accs[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_a })
+        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+    }
+    tp_AdagradPlan { next_params, next_accs }
+}
+
+priv fn tp_adagrad_commit(
+    mut opt: EagerAdagrad,
+    mut params: Vec<Tensor>,
+    move plan: tp_AdagradPlan,
+) {
+    let n = params.len()
+    if opt.accumulators.is_empty() {
+        opt.accumulators = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move plan.next_params[i].take() is .Some(np) {
+            params[i] = move np
+        }
+        if move plan.next_accs[i].take() is .Some(na) {
+            opt.accumulators[i] = .Some(move na)
+        }
+    }
+    opt.steps += 1
+}
+
+/// Applies one transactional Adagrad update to `params`.
+pub fn EagerAdagrad.step(
+    mut opt: EagerAdagrad,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    if params.len() != vars.len() { fail .IncompatibleShapes }
+    let grad_list = tp_extract_grads(grads, vars)?
+    let plan = tp_adagrad_plan(opt, params, grad_list)?
+    tp_adagrad_commit(mut opt, mut params, move plan)
+}
+
+// --- 5. EagerLion ---
+
+/// Configuration for `EagerLion` (sign-momentum optimizer matching `Optimizer.Lion`).
+@derive(Copy, Eq, Show)
+pub struct EagerLionConfig {
+    pub lr: f32 = 1.0e-4
+    pub beta1: f32 = 0.9
+    pub beta2: f32 = 0.99
+    pub weight_decay: f32 = 0.0
+}
+
+priv struct tp_LionPlan {
+    priv next_params: Vec<Option<Tensor>>
+    priv next_moms: Vec<Option<Tensor>>
+}
+
+/// Eager Lion optimizer matching `Optimizer.Lion` numerically with atomic
+/// `.NonFinite` protection.
+pub struct EagerLion {
+    priv config: EagerLionConfig
+    priv moments: Vec<Option<Tensor>>
+    priv steps: u64
+}
+
+pub fn EagerLion.new(config: EagerLionConfig) -> EagerLion fails { Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.beta1.is_finite()
+        || config.beta1 < 0.0
+        || config.beta1 >= 1.0
+        || !config.beta2.is_finite()
+        || config.beta2 < 0.0
+        || config.beta2 >= 1.0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    EagerLion { config, moments: [], steps: 0 }
+}
+
+pub fn EagerLion.lr(opt: EagerLion) -> f32 { opt.config.lr }
+
+pub fn EagerLion.set_lr(mut opt: EagerLion, lr: f32) fails { Error } {
+    tp_validate_lr_change(lr)?
+    opt.config.lr = lr
+}
+
+pub fn EagerLion.step_count(opt: EagerLion) -> u64 { opt.steps }
+
+pub fn EagerLion.reset(mut opt: EagerLion) {
+    opt.moments.clear()
+    opt.steps = 0
+}
+
+priv fn tp_lion_plan(
+    opt: EagerLion,
+    params: [Tensor],
+    grad_list: [Option<Tensor>],
+) -> tp_LionPlan fails { Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail .IncompatibleShapes }
+    if !opt.moments.is_empty() && opt.moments.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_moms: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let b1 = opt.config.beta1
+    let a1 = 1.0 - b1
+    let b2 = opt.config.beta2
+    let a2 = 1.0 - b2
+    let wd = opt.config.weight_decay
+
+    for i in 0..n {
+        let .Some(g) = grad_list[i] else { continue }
+        let p = params[i]
+        if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
+        if !all_finite_simd(g.data()) { fail .NonFinite }
+
+        let len = p.numel()
+        let pd = p.data()
+        let gd = g.data()
+        let has_prev = false
+        if i < opt.moments.len() && opt.moments[i] is .Some(prev_m) {
+            if !prev_m.shape().eq(p.shape()) { fail .IncompatibleShapes }
+            has_prev = true
+        }
+        let new_p = Vec.filled(len, 0.0f32)
+        let new_m = Vec.filled(len, 0.0f32)
+        for k in 0..len {
+            let gk = gd[k]
+            let prev: f32 = if has_prev && opt.moments[i] is .Some(prev_m) {
+                prev_m.data()[k]
+            } else {
+                0.0
+            }
+            let interp = b1 * prev + a1 * gk
+            let dir: f32 = if interp > 0.0 {
+                1.0
+            } else if interp < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+            let mk = b2 * prev + a2 * gk
+            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
+            let updated = pd[k] - lr * delta
+            if !interp.is_finite() || !mk.is_finite() || !updated.is_finite() {
+                fail .NonFinite
+            }
+            new_m[k] = mk
+            new_p[k] = updated
+        }
+        next_moms[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_m })
+        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+    }
+    tp_LionPlan { next_params, next_moms }
+}
+
+priv fn tp_lion_commit(
+    mut opt: EagerLion,
+    mut params: Vec<Tensor>,
+    move plan: tp_LionPlan,
+) {
+    let n = params.len()
+    if opt.moments.is_empty() {
+        opt.moments = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move plan.next_params[i].take() is .Some(np) {
+            params[i] = move np
+        }
+        if move plan.next_moms[i].take() is .Some(nm) {
+            opt.moments[i] = .Some(move nm)
+        }
+    }
+    opt.steps += 1
+}
+
+/// Applies one transactional Lion update to `params`.
+pub fn EagerLion.step(
+    mut opt: EagerLion,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    if params.len() != vars.len() { fail .IncompatibleShapes }
+    let grad_list = tp_extract_grads(grads, vars)?
+    let plan = tp_lion_plan(opt, params, grad_list)?
+    tp_lion_commit(mut opt, mut params, move plan)
+}
+
+// --- 6. EagerMuon ---
+
+/// Configuration for `EagerMuon` (Newton-Schulz orthogonalized momentum matching `Optimizer.Muon`).
+@derive(Copy, Eq, Show)
+pub struct EagerMuonConfig {
+    pub lr: f32 = 0.02
+    pub momentum: f32 = 0.95
+    pub nesterov: bool = true
+    pub ns_steps: u64 = 5
+    pub weight_decay: f32 = 0.0
+}
+
+priv struct tp_MuonPlan {
+    priv next_params: Vec<Option<Tensor>>
+    priv next_vels: Vec<Option<Tensor>>
+}
+
+/// Eager Muon optimizer using quintic Newton-Schulz orthogonalization for rank >= 2
+/// parameters, matching `Optimizer.Muon` numerically with atomic `.NonFinite` protection.
+pub struct EagerMuon {
+    priv config: EagerMuonConfig
+    priv velocities: Vec<Option<Tensor>>
+    priv steps: u64
+}
+
+pub fn EagerMuon.new(config: EagerMuonConfig) -> EagerMuon fails { Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.momentum.is_finite()
+        || config.momentum < 0.0
+        || config.momentum >= 1.0
+        || config.ns_steps == 0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    EagerMuon { config, velocities: [], steps: 0 }
+}
+
+pub fn EagerMuon.lr(opt: EagerMuon) -> f32 { opt.config.lr }
+
+pub fn EagerMuon.set_lr(mut opt: EagerMuon, lr: f32) fails { Error } {
+    tp_validate_lr_change(lr)?
+    opt.config.lr = lr
+}
+
+pub fn EagerMuon.step_count(opt: EagerMuon) -> u64 { opt.steps }
+
+pub fn EagerMuon.reset(mut opt: EagerMuon) {
+    opt.velocities.clear()
+    opt.steps = 0
+}
+
+// Quintic Newton-Schulz orthogonalization matching `newton_schulz_matrix` in `core.blood`.
+priv fn tp_newton_schulz(u: Tensor, ns_steps: u64) -> Tensor fails { Error } {
+    let orig_shape = u.shape().to_vec()
+    let rank = orig_shape.len()
+    let cols = orig_shape[rank - 1]
+    let rows = elements(orig_shape[0..rank - 1])?
+    let mat = if rank == 2 { u.clone() } else { u.clone().reshape([rows, cols])? }
+    let transposed = rows > cols
+    let x = if transposed { mat.transpose()? } else { move mat }
+
+    let coeff_a = Tensor.scalar(3.4445)
+    let coeff_b = Tensor.scalar(-4.7750)
+    let coeff_c = Tensor.scalar(2.0315)
+    let eps = Tensor.scalar(1.0e-7)
+
+    let max_abs = x.abs().max()
+    let safe_max = max_abs.gt(Tensor.scalar(0.0))?.select(max_abs, Tensor.scalar(1.0))?
+    let x_scaled = x.div(safe_max)?
+    let unit_frob = x_scaled.square().sum().sqrt()
+    let norm = unit_frob.add(eps.div(safe_max)?)?
+    x = x_scaled.div(norm)?
+
+    for _ in 0..ns_steps {
+        let xt = x.transpose()?
+        let a_mat = x.matmul(xt)?
+        let a2 = a_mat.matmul(a_mat)?
+        let b_mat = a_mat.mul(coeff_b)?.add(a2.mul(coeff_c)?)?
+        x = x.mul(coeff_a)?.add(b_mat.matmul(x)?)?
+    }
+    if transposed { x = x.transpose()? }
+    if rows > cols {
+        let aspect = (rows.to_f64() / cols.to_f64()).sqrt().to_f32()
+        x = x.mul(Tensor.scalar(aspect))?
+    }
+    if rank == 2 { x } else { x.reshape(orig_shape)? }
+}
+
+priv fn tp_muon_plan(
+    opt: EagerMuon,
+    params: [Tensor],
+    grad_list: [Option<Tensor>],
+) -> tp_MuonPlan fails { Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail .IncompatibleShapes }
+    if !opt.velocities.is_empty() && opt.velocities.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_vels: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let mom = opt.config.momentum
+    let nesterov = opt.config.nesterov
+    let ns_steps = opt.config.ns_steps
+    let wd = opt.config.weight_decay
+
+    for i in 0..n {
+        let .Some(g) = grad_list[i] else { continue }
+        let p = params[i]
+        if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
+        if !all_finite_simd(g.data()) { fail .NonFinite }
+
+        let len = p.numel()
+        let pd = p.data()
+        let gd = g.data()
+
+        let u_tensor = if mom > 0.0 {
+            let new_v = Vec.filled(len, 0.0f32)
+            let u_vals = Vec.filled(len, 0.0f32)
+            let has_prev = false
+            if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
+                if !prev_v.shape().eq(p.shape()) { fail .IncompatibleShapes }
+                has_prev = true
+            }
+            for k in 0..len {
+                let v = if has_prev && opt.velocities[i] is .Some(prev_v) {
+                    mom * prev_v.data()[k] + gd[k]
+                } else {
+                    gd[k]
+                }
+                let uk = if nesterov { gd[k] + mom * v } else { v }
+                if !v.is_finite() || !uk.is_finite() { fail .NonFinite }
+                new_v[k] = v
+                u_vals[k] = uk
+            }
+            next_vels[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_v })
+            Tensor { dims: p.dims.clone(), values: move u_vals }
+        } else {
+            g.clone()
+        }
+
+        let dir_tensor = if p.rank() >= 2 {
+            tp_newton_schulz(u_tensor, ns_steps)?
+        } else {
+            move u_tensor
+        }
+        if !all_finite_simd(dir_tensor.data()) { fail .NonFinite }
+
+        let dd = dir_tensor.data()
+        let new_p = Vec.filled(len, 0.0f32)
+        for k in 0..len {
+            let delta = if wd > 0.0 { dd[k] + wd * pd[k] } else { dd[k] }
+            let updated = pd[k] - lr * delta
+            if !updated.is_finite() { fail .NonFinite }
+            new_p[k] = updated
+        }
+        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+    }
+    tp_MuonPlan { next_params, next_vels }
+}
+
+priv fn tp_muon_commit(
+    mut opt: EagerMuon,
+    mut params: Vec<Tensor>,
+    move plan: tp_MuonPlan,
+) {
+    let n = params.len()
+    let mom = opt.config.momentum
+    if opt.velocities.is_empty() && mom > 0.0 {
+        opt.velocities = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move plan.next_params[i].take() is .Some(np) {
+            params[i] = move np
+        }
+        if mom > 0.0 && move plan.next_vels[i].take() is .Some(nv) {
+            opt.velocities[i] = .Some(move nv)
+        }
+    }
+    opt.steps += 1
+}
+
+/// Applies one transactional Muon update to `params`.
+pub fn EagerMuon.step(
+    mut opt: EagerMuon,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    if params.len() != vars.len() { fail .IncompatibleShapes }
+    let grad_list = tp_extract_grads(grads, vars)?
+    let plan = tp_muon_plan(opt, params, grad_list)?
+    tp_muon_commit(mut opt, mut params, move plan)
+}
+
+// --- 7. Eager Gradient Clipping ---
+
+/// Clips gradients for `vars` in `grads` elementwise to `[-limit, limit]`.
+/// Rejects non-finite gradients with `.NonFinite` atomically before mutating any gradient.
+pub fn eager_clip_grad_value(
+    mut grads: TapeGrads,
+    vars: [Var],
+    limit: f32,
+) fails { Error } {
+    if !limit.is_finite() || limit <= 0.0 { fail .InvalidHyperparameter }
+    let seen = Vec.filled(grads.entries.len(), false)
+    let slots: Vec<u64> = []
+    for v in vars {
+        if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+            if pair.0 != v { fail .ForeignNode }
+            if !seen[v.slot] {
+                if !all_finite_simd(pair.1.data()) { fail .NonFinite }
+                seen[v.slot] = true
+                slots.push(v.slot)
+            }
+        }
+    }
+    let lo = -limit
+    for slot in slots {
+        if move grads.entries[slot].take() is .Some(pair) {
+            let g = move pair.1
+            for k in 0..g.values.len() {
+                let x = g.values[k]
+                if x > limit {
+                    g.values[k] = limit
+                } else if x < lo {
+                    g.values[k] = lo
+                }
+            }
+            grads.entries[slot] = .Some((pair.0, move g))
+        }
+    }
+}
+
+/// Clips gradients for `vars` in `grads` by global L2 norm `max_norm` (with stabilizer `epsilon`),
+/// returning the pre-clipping total L2 norm. Uses overflow-safe max-rescaling and rejects
+/// non-finite gradients atomically with `.NonFinite`.
+pub fn eager_clip_grad_norm(
+    mut grads: TapeGrads,
+    vars: [Var],
+    max_norm: f32,
+    epsilon: f32,
+) -> f32 fails { Error } {
+    if !max_norm.is_finite() || max_norm <= 0.0 || !epsilon.is_finite() || epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let seen = Vec.filled(grads.entries.len(), false)
+    let slots: Vec<u64> = []
+    let max_abs: f64 = 0.0
+    for v in vars {
+        if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+            if pair.0 != v { fail .ForeignNode }
+            if !seen[v.slot] {
+                let data = pair.1.data()
+                if !all_finite_simd(data) { fail .NonFinite }
+                for x in data {
+                    let ax = x.to_f64().abs()
+                    if ax > max_abs { max_abs = ax }
+                }
+                seen[v.slot] = true
+                slots.push(v.slot)
+            }
+        }
+    }
+    if slots.is_empty() || max_abs == 0.0 { return 0.0 }
+
+    let sum_sq: f64 = 0.0
+    for slot in slots {
+        if grads.entries[slot] is .Some(pair) {
+            for x in pair.1.data() {
+                let s = x.to_f64() / max_abs
+                sum_sq += s * s
+            }
+        }
+    }
+    let unit_norm = sum_sq.sqrt()
+    let total_norm = max_abs * unit_norm
+    let denom = total_norm + epsilon.to_f64()
+    let clip_coef = max_norm.to_f64() / denom
+    if clip_coef < 1.0 {
+        for slot in slots {
+            if move grads.entries[slot].take() is .Some(pair) {
+                let g = move pair.1
+                for k in 0..g.values.len() {
+                    g.values[k] = (g.values[k].to_f64() * clip_coef).to_f32()
+                }
+                grads.entries[slot] = .Some((pair.0, move g))
+            }
+        }
+    }
+    total_norm.to_f32()
+}
+
+// --- 8. EagerParamGroup & Unified Multi-Group EagerOptimizer ---
+
+/// Parameter subset (by index into `params` / `vars`) paired with its own `Optimizer`.
+pub struct EagerParamGroup {
+    pub indices: Vec<u64>
+    pub optimizer: Optimizer
+}
+
+/// Splits eager parameters into two `EagerParamGroup`s: 2D+ weight tensors receive `base`
+/// (with weight decay) and 0D/1D tensors (biases, norm scales) receive `no_decay`.
+pub fn eager_split_weight_decay_groups(
+    params: [Tensor],
+    base: Optimizer,
+    no_decay: Optimizer,
+) -> Vec<EagerParamGroup> {
+    let decay_idx: Vec<u64> = []
+    let no_decay_idx: Vec<u64> = []
+    for i in 0..params.len() {
+        if params[i].rank() >= 2 {
+            decay_idx.push(i)
+        } else {
+            no_decay_idx.push(i)
+        }
+    }
+    let groups: Vec<EagerParamGroup> = []
+    if !decay_idx.is_empty() {
+        groups.push(EagerParamGroup { indices: move decay_idx, optimizer: base })
+    }
+    if !no_decay_idx.is_empty() {
+        groups.push(EagerParamGroup { indices: move no_decay_idx, optimizer: no_decay })
+    }
+    groups
+}
+
+priv enum tp_OptState {
+    Sgd(EagerSgd)
+    Adam(EagerAdam)
+    Rmsprop(EagerRmsprop)
+    Adagrad(EagerAdagrad)
+    Lion(EagerLion)
+    Muon(EagerMuon)
+}
+
+priv enum tp_OptPlan {
+    Sgd(tp_SgdPlan)
+    Adam(tp_AdamPlan)
+    Rmsprop(tp_RmspropPlan)
+    Adagrad(tp_AdagradPlan)
+    Lion(tp_LionPlan)
+    Muon(tp_MuonPlan)
+}
+
+priv struct tp_GroupSlot {
+    priv indices: Option<Vec<u64>>
+    priv opt: Option<tp_OptState>
+}
+
+priv fn tp_build_opt_state(opt: Optimizer) -> tp_OptState fails { Error } {
+    match opt {
+        .Sgd { lr, momentum, weight_decay, nesterov } => {
+            .Sgd(EagerSgd.new(EagerSgdConfig { lr, momentum, weight_decay, nesterov })?)
+        }
+        .Adam { lr, beta1, beta2, epsilon, weight_decay, amsgrad } => {
+            .Adam(EagerAdam.new(EagerAdamConfig {
+                lr, beta1, beta2, epsilon, weight_decay, amsgrad,
+            })?)
+        }
+        .Rmsprop { lr, alpha, epsilon, momentum, weight_decay, centered } => {
+            .Rmsprop(EagerRmsprop.new(EagerRmspropConfig {
+                lr, alpha, epsilon, momentum, weight_decay, centered,
+            })?)
+        }
+        .Adagrad { lr, epsilon, weight_decay } => {
+            .Adagrad(EagerAdagrad.new(EagerAdagradConfig { lr, epsilon, weight_decay })?)
+        }
+        .Lion { lr, beta1, beta2, weight_decay } => {
+            .Lion(EagerLion.new(EagerLionConfig { lr, beta1, beta2, weight_decay })?)
+        }
+        .Muon { lr, momentum, nesterov, ns_steps, weight_decay } => {
+            .Muon(EagerMuon.new(EagerMuonConfig {
+                lr, momentum, nesterov, ns_steps, weight_decay,
+            })?)
+        }
+    }
+}
+
+priv fn tp_opt_state_lr(state: tp_OptState) -> f32 {
+    match state {
+        .Sgd(o) => o.lr()
+        .Adam(o) => o.lr()
+        .Rmsprop(o) => o.lr()
+        .Adagrad(o) => o.lr()
+        .Lion(o) => o.lr()
+        .Muon(o) => o.lr()
+    }
+}
+
+priv fn tp_opt_state_set_lr(move state: tp_OptState, lr: f32) -> tp_OptState fails { Error } {
+    match move state {
+        .Sgd(o) => { o.set_lr(lr)?; .Sgd(move o) }
+        .Adam(o) => { o.set_lr(lr)?; .Adam(move o) }
+        .Rmsprop(o) => { o.set_lr(lr)?; .Rmsprop(move o) }
+        .Adagrad(o) => { o.set_lr(lr)?; .Adagrad(move o) }
+        .Lion(o) => { o.set_lr(lr)?; .Lion(move o) }
+        .Muon(o) => { o.set_lr(lr)?; .Muon(move o) }
+    }
+}
+
+priv fn tp_opt_state_reset(move state: tp_OptState) -> tp_OptState {
+    match move state {
+        .Sgd(o) => { o.reset(); .Sgd(move o) }
+        .Adam(o) => { o.reset(); .Adam(move o) }
+        .Rmsprop(o) => { o.reset(); .Rmsprop(move o) }
+        .Adagrad(o) => { o.reset(); .Adagrad(move o) }
+        .Lion(o) => { o.reset(); .Lion(move o) }
+        .Muon(o) => { o.reset(); .Muon(move o) }
+    }
+}
+
+priv fn tp_opt_state_plan(
+    state: tp_OptState,
+    params: [Tensor],
+    grad_list: [Option<Tensor>],
+) -> tp_OptPlan fails { Error } {
+    match state {
+        .Sgd(o) => .Sgd(tp_sgd_plan(o, params, grad_list)?)
+        .Adam(o) => .Adam(tp_adam_plan(o, params, grad_list)?)
+        .Rmsprop(o) => .Rmsprop(tp_rmsprop_plan(o, params, grad_list)?)
+        .Adagrad(o) => .Adagrad(tp_adagrad_plan(o, params, grad_list)?)
+        .Lion(o) => .Lion(tp_lion_plan(o, params, grad_list)?)
+        .Muon(o) => .Muon(tp_muon_plan(o, params, grad_list)?)
+    }
+}
+
+priv fn tp_opt_state_commit_indexed(
+    move state: tp_OptState,
+    mut all_params: Vec<Tensor>,
+    indices: Option<Vec<u64>>,
+    move plan: tp_OptPlan,
+) -> tp_OptState {
+    let sub_params: Vec<Tensor> = match indices {
+        .None => [Tensor.scalar(0.0) for _ in 0..all_params.len()]
+        .Some(idxs) => [Tensor.scalar(0.0) for _ in 0..idxs.len()]
+    }
+    match (move state, move plan) {
+        (.Sgd(o), .Sgd(p)) => {
+            let next_flags = [x.is_some() for x in p.next_params]
+            tp_sgd_commit(mut o, mut sub_params, move p)
+            tp_scatter_params(mut all_params, indices, move sub_params, next_flags)
+            .Sgd(move o)
+        }
+        (.Adam(o), .Adam(p)) => {
+            let next_flags = [x.is_some() for x in p.next_params]
+            tp_adam_commit(mut o, mut sub_params, move p)
+            tp_scatter_params(mut all_params, indices, move sub_params, next_flags)
+            .Adam(move o)
+        }
+        (.Rmsprop(o), .Rmsprop(p)) => {
+            let next_flags = [x.is_some() for x in p.next_params]
+            tp_rmsprop_commit(mut o, mut sub_params, move p)
+            tp_scatter_params(mut all_params, indices, move sub_params, next_flags)
+            .Rmsprop(move o)
+        }
+        (.Adagrad(o), .Adagrad(p)) => {
+            let next_flags = [x.is_some() for x in p.next_params]
+            tp_adagrad_commit(mut o, mut sub_params, move p)
+            tp_scatter_params(mut all_params, indices, move sub_params, next_flags)
+            .Adagrad(move o)
+        }
+        (.Lion(o), .Lion(p)) => {
+            let next_flags = [x.is_some() for x in p.next_params]
+            tp_lion_commit(mut o, mut sub_params, move p)
+            tp_scatter_params(mut all_params, indices, move sub_params, next_flags)
+            .Lion(move o)
+        }
+        (.Muon(o), .Muon(p)) => {
+            let next_flags = [x.is_some() for x in p.next_params]
+            tp_muon_commit(mut o, mut sub_params, move p)
+            tp_scatter_params(mut all_params, indices, move sub_params, next_flags)
+            .Muon(move o)
+        }
+        (s, _) => move s
+    }
+}
+
+priv fn tp_scatter_params(
+    mut all_params: Vec<Tensor>,
+    indices: Option<Vec<u64>>,
+    move sub_params: Vec<Tensor>,
+    updated: [bool],
+) {
+    match indices {
+        .None => {
+            let i: u64 = 0
+            for t in move sub_params {
+                if updated[i] { all_params[i] = move t }
+                i += 1
+            }
+        }
+        .Some(idxs) => {
+            let i: u64 = 0
+            for t in move sub_params {
+                if updated[i] { all_params[idxs[i]] = move t }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Unified eager optimizer supporting single-optimizer or multi-group (`EagerParamGroup`)
+/// training across all six algorithms (`Sgd`, `Adam`, `Rmsprop`, `Adagrad`, `Lion`, `Muon`),
+/// optional global `GradClip`, per-group learning rates, and atomic `.NonFinite` rollback.
+pub struct EagerOptimizer {
+    priv groups: Vec<tp_GroupSlot>
+    priv clip: GradClip
+    priv steps: u64
+}
+
+/// Constructs a single-group `EagerOptimizer` covering all parameters passed to `step`.
+pub fn EagerOptimizer.new(optimizer: Optimizer) -> EagerOptimizer fails { Error } {
+    EagerOptimizer.new_with_clip(optimizer, .None)?
+}
+
+/// Constructs a single-group `EagerOptimizer` with global gradient clipping.
+pub fn EagerOptimizer.new_with_clip(
+    optimizer: Optimizer,
+    clip: GradClip,
+) -> EagerOptimizer fails { Error } {
+    validate_optimizer(optimizer)?
+    validate_clip(clip)?
+    let state = tp_build_opt_state(optimizer)?
+    EagerOptimizer {
+        groups: [tp_GroupSlot { indices: .None, opt: .Some(move state) }],
+        clip,
+        steps: 0,
+    }
+}
+
+/// Constructs a multi-group `EagerOptimizer` from disjoint `EagerParamGroup`s and optional `clip`.
+pub fn EagerOptimizer.from_groups(
+    groups: [EagerParamGroup],
+    clip: GradClip,
+) -> EagerOptimizer fails { Error } {
+    if groups.is_empty() { fail .NoParameters }
+    validate_clip(clip)?
+    let seen: Vec<u64> = []
+    let slots: Vec<tp_GroupSlot> = Vec.with_capacity(groups.len())
+    for g in groups {
+        validate_optimizer(g.optimizer)?
+        for idx in g.indices {
+            let dup = for s in seen {
+                if s == idx { break true }
+            } else {
+                false
+            }
+            if dup { fail .InvalidHyperparameter }
+            seen.push(idx)
+        }
+        let state = tp_build_opt_state(g.optimizer)?
+        slots.push(tp_GroupSlot { indices: .Some(g.indices.clone()), opt: .Some(move state) })
+    }
+    EagerOptimizer { groups: move slots, clip, steps: 0 }
+}
+
+pub fn EagerOptimizer.num_groups(opt: EagerOptimizer) -> u64 { opt.groups.len() }
+pub fn EagerOptimizer.step_count(opt: EagerOptimizer) -> u64 { opt.steps }
+pub fn EagerOptimizer.lr(opt: EagerOptimizer) -> f32 {
+    if opt.groups[0].opt is .Some(st) { tp_opt_state_lr(st) } else { 0.0 }
+}
+
+pub fn EagerOptimizer.group_lr(opt: EagerOptimizer, group: u64) -> f32 fails { Error } {
+    if group >= opt.groups.len() { fail .OutOfBounds { axis: 0, index: group } }
+    let .Some(st) = opt.groups[group].opt else { fail .NoOptimizer }
+    tp_opt_state_lr(st)
+}
+
+pub fn EagerOptimizer.set_group_lr(
+    mut opt: EagerOptimizer,
+    group: u64,
+    lr: f32,
+) fails { Error } {
+    if group >= opt.groups.len() { fail .OutOfBounds { axis: 0, index: group } }
+    tp_validate_lr_change(lr)?
+    let .Some(st) = move opt.groups[group].opt.take() else { fail .NoOptimizer }
+    let updated = tp_opt_state_set_lr(move st, lr)?
+    opt.groups[group].opt = .Some(move updated)
+}
+
+pub fn EagerOptimizer.set_lr(mut opt: EagerOptimizer, lr: f32) fails { Error } {
+    tp_validate_lr_change(lr)?
+    for i in 0..opt.groups.len() {
+        let .Some(st) = move opt.groups[i].opt.take() else { fail .NoOptimizer }
+        let updated = tp_opt_state_set_lr(move st, lr)?
+        opt.groups[i].opt = .Some(move updated)
+    }
+}
+
+pub fn EagerOptimizer.reset(mut opt: EagerOptimizer) {
+    for i in 0..opt.groups.len() {
+        if move opt.groups[i].opt.take() is .Some(st) {
+            opt.groups[i].opt = .Some(tp_opt_state_reset(move st))
+        }
+    }
+    opt.steps = 0
+}
+
+priv fn tp_clip_grad_lists(
+    mut group_grads: Vec<Vec<Option<Tensor>>>,
+    clip: GradClip,
+) fails { Error } {
+    match clip {
+        .None => {}
+        .Value(limit) => {
+            for gs in group_grads {
+                for g_opt in gs {
+                    if g_opt is .Some(g) && !all_finite_simd(g.data()) { fail .NonFinite }
+                }
+            }
+            let lo = -limit
+            for gi in 0..group_grads.len() {
+                for pi in 0..group_grads[gi].len() {
+                    if move group_grads[gi][pi].take() is .Some(g) {
+                        for k in 0..g.values.len() {
+                            let x = g.values[k]
+                            if x > limit {
+                                g.values[k] = limit
+                            } else if x < lo {
+                                g.values[k] = lo
+                            }
+                        }
+                        group_grads[gi][pi] = .Some(move g)
+                    }
+                }
+            }
+        }
+        .Norm { max_norm, epsilon } => {
+            let max_abs: f64 = 0.0
+            for gs in group_grads {
+                for g_opt in gs {
+                    if g_opt is .Some(g) {
+                        if !all_finite_simd(g.data()) { fail .NonFinite }
+                        for x in g.data() {
+                            let ax = x.to_f64().abs()
+                            if ax > max_abs { max_abs = ax }
+                        }
+                    }
+                }
+            }
+            if max_abs == 0.0 { return }
+            let sum_sq: f64 = 0.0
+            for gs in group_grads {
+                for g_opt in gs {
+                    if g_opt is .Some(g) {
+                        for x in g.data() {
+                            let s = x.to_f64() / max_abs
+                            sum_sq += s * s
+                        }
+                    }
+                }
+            }
+            let total_norm = max_abs * sum_sq.sqrt()
+            let clip_coef = max_norm.to_f64() / (total_norm + epsilon.to_f64())
+            if clip_coef < 1.0 {
+                for gi in 0..group_grads.len() {
+                    for pi in 0..group_grads[gi].len() {
+                        if move group_grads[gi][pi].take() is .Some(g) {
+                            for k in 0..g.values.len() {
+                                g.values[k] = (g.values[k].to_f64() * clip_coef).to_f32()
+                            }
+                            group_grads[gi][pi] = .Some(move g)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies one transactional multi-group update with optional global gradient clipping.
+/// If any parameter group encounters a non-finite gradient or update, NO parameters or
+/// optimizer state buffers are mutated.
+pub fn EagerOptimizer.step(
+    mut opt: EagerOptimizer,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    grads: TapeGrads,
+) fails { Error } {
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+
+    // 1. Validate group indices and extract per-group gradients.
+    let group_grads: Vec<Vec<Option<Tensor>>> = Vec.with_capacity(opt.groups.len())
+    for g in opt.groups {
+        match g.indices {
+            .None => group_grads.push(tp_extract_grads(grads, vars)?)
+            .Some(idxs) => {
+                let gs: Vec<Option<Tensor>> = Vec.with_capacity(idxs.len())
+                for idx in idxs {
+                    if idx >= n { fail .OutOfBounds { axis: 0, index: idx } }
+                    gs.push(tp_grad_opt(grads, vars[idx])?)
+                }
+                group_grads.push(move gs)
+            }
+        }
+    }
+
+    // 2. Apply global clipping across all groups (atomic NonFinite check).
+    tp_clip_grad_lists(mut group_grads, opt.clip)?
+
+    // 3. Stage plans across ALL groups before committing any parameter or state.
+    let plans: Vec<tp_OptPlan> = Vec.with_capacity(opt.groups.len())
+    for gi in 0..opt.groups.len() {
+        let g = opt.groups[gi]
+        let .Some(st) = g.opt else { fail .NoOptimizer }
+        let plan = match g.indices {
+            .None => tp_opt_state_plan(st, params, group_grads[gi])?
+            .Some(idxs) => {
+                let sub_p: Vec<Tensor> = Vec.with_capacity(idxs.len())
+                for idx in idxs { sub_p.push(params[idx].clone()) }
+                tp_opt_state_plan(st, sub_p, group_grads[gi])?
+            }
+        }
+        plans.push(move plan)
+    }
+
+    // 4. Commit atomically across all groups.
+    let gi: u64 = 0
+    for plan in move plans {
+        let idx_opt = opt.groups[gi].indices.clone()
+        if move opt.groups[gi].opt.take() is .Some(st) {
+            let next_st = tp_opt_state_commit_indexed(move st, mut params, idx_opt, move plan)
+            opt.groups[gi].opt = .Some(move next_st)
+        }
+        gi += 1
+    }
+    opt.steps += 1
+}
+
+// --- 9. EagerGradScaler & EagerAmpStep ---
+
+/// Result of one mixed-precision eager training step (`EagerGradScaler.step` / `EagerAmpStep.run`).
+@derive(Copy, Eq, Show)
+pub struct EagerAmpStep {
+    /// Unscaled pre-update scalar loss.
+    pub loss: f32
+    /// `true` if gradients and updates were finite and committed; `false` if skipped on overflow.
+    pub stepped: bool
+    /// Dynamic loss scale factor after `EagerGradScaler.update`.
+    pub scale: f32
+}
+
+/// Dynamic loss scaler for eager `Tape` mixed-precision training with atomic `.NonFinite`
+/// overflow detection, backoff, and growth.
+@derive(Copy, Eq, Show)
+pub struct EagerGradScaler {
+    priv inner: GradScaler
+    priv applied: u64
+    priv skipped: u64
+}
+
+/// Constructs a validated `EagerGradScaler` (`init_scale > 0`, `growth_factor > 1`,
+/// `0 < backoff_factor < 1`, `growth_interval >= 1`).
+pub fn EagerGradScaler.new(
+    init_scale: f32,
+    growth_factor: f32,
+    backoff_factor: f32,
+    growth_interval: u64,
+) -> EagerGradScaler fails { Error } {
+    let inner = GradScaler.new(init_scale, growth_factor, backoff_factor, growth_interval)?
+    EagerGradScaler { inner, applied: 0, skipped: 0 }
+}
+
+/// Default `EagerGradScaler` (`init_scale = 65536`, `growth_factor = 2`, `backoff = 0.5`,
+/// `growth_interval = 2000`).
+pub fn EagerGradScaler.default() -> EagerGradScaler {
+    EagerGradScaler {
+        inner: GradScaler {
+            scale: 65536.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 2000,
+            growth_tracker: 0,
+        },
+        applied: 0,
+        skipped: 0,
+    }
+}
+
+pub fn EagerGradScaler.current_scale(scaler: EagerGradScaler) -> f32 {
+    scaler.inner.current_scale()
+}
+
+pub fn EagerGradScaler.inv_scale(scaler: EagerGradScaler) -> f32 {
+    scaler.inner.inv_scale()
+}
+
+pub fn EagerGradScaler.applied_steps(scaler: EagerGradScaler) -> u64 { scaler.applied }
+pub fn EagerGradScaler.skipped_steps(scaler: EagerGradScaler) -> u64 { scaler.skipped }
+
+/// Multiplies scalar `loss` on `t` by the current dynamic loss scale factor.
+pub fn EagerGradScaler.scale(
+    scaler: EagerGradScaler,
+    mut t: Tape,
+    loss: Var,
+) -> Var fails { Error } {
+    if tp_entry(t, loss)?.value.rank() != 0 { fail .NotScalar }
+    t.mul(loss, t.scalar(scaler.inner.current_scale()))?
+}
+
+/// Divides gradients for `vars` in `grads` in place by the current loss scale.
+/// Returns `true` if every unscaled gradient is finite, or `false` if any overflow/NaN occurred.
+pub fn EagerGradScaler.unscale(
+    scaler: EagerGradScaler,
+    mut grads: TapeGrads,
+    vars: [Var],
+) -> bool fails { Error } {
+    let seen = Vec.filled(grads.entries.len(), false)
+    let all_finite = true
+    for v in vars {
+        if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+            if pair.0 != v { fail .ForeignNode }
+            if seen[v.slot] { continue }
+            seen[v.slot] = true
+            if move grads.entries[v.slot].take() is .Some(owned_pair) {
+                let g = move owned_pair.1
+                if !scaler.inner.unscale_slice(mut g.values.view_of_mut()) {
+                    all_finite = false
+                }
+                grads.entries[v.slot] = .Some((owned_pair.0, move g))
+            }
+        }
+    }
+    all_finite
+}
+
+/// Updates the dynamic loss scale (backing off on `found_inf`, growing after `growth_interval`
+/// consecutive finite steps).
+pub fn EagerGradScaler.update(mut scaler: EagerGradScaler, found_inf: bool) {
+    scaler.inner.update(found_inf)
+}
+
+/// Executes one complete atomic AMP step using a custom optimizer callback:
+/// unscales `grads`, skips cleanly without mutating `params` on any non-finite loss, gradient,
+/// or optimizer `.NonFinite` error, and updates the dynamic scale factor.
+pub fn EagerGradScaler.step_with(
+    mut scaler: EagerGradScaler,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    mut grads: TapeGrads,
+    raw_loss: f32,
+    apply_opt: (mut Vec<Tensor>, [Var], TapeGrads) -> Result<(), Error>,
+) -> EagerAmpStep fails { Error } {
+    let grads_finite = scaler.unscale(mut grads, vars)?
+    if !raw_loss.is_finite() || !grads_finite {
+        scaler.inner.update(true)
+        scaler.skipped += 1
+        return EagerAmpStep {
+            loss: raw_loss,
+            stepped: false,
+            scale: scaler.inner.current_scale(),
+        }
+    }
+    match apply_opt(mut params, vars, grads) {
+        .Ok(_) => {
+            scaler.inner.update(false)
+            scaler.applied += 1
+            EagerAmpStep {
+                loss: raw_loss,
+                stepped: true,
+                scale: scaler.inner.current_scale(),
+            }
+        }
+        .Err(.NonFinite) => {
+            scaler.inner.update(true)
+            scaler.skipped += 1
+            EagerAmpStep {
+                loss: raw_loss,
+                stepped: false,
+                scale: scaler.inner.current_scale(),
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Executes one complete atomic AMP step against an `EagerOptimizer`, handling both
+/// unscaled gradient overflow and optimizer `.NonFinite` updates atomically.
+pub fn EagerGradScaler.step(
+    mut scaler: EagerGradScaler,
+    mut opt: EagerOptimizer,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    mut grads: TapeGrads,
+    raw_loss: f32,
+) -> EagerAmpStep fails { Error } {
+    let grads_finite = scaler.unscale(mut grads, vars)?
+    if !raw_loss.is_finite() || !grads_finite {
+        scaler.inner.update(true)
+        scaler.skipped += 1
+        return EagerAmpStep {
+            loss: raw_loss,
+            stepped: false,
+            scale: scaler.inner.current_scale(),
+        }
+    }
+    match try opt.step(mut params, vars, grads) {
+        .Ok(_) => {
+            scaler.inner.update(false)
+            scaler.applied += 1
+            EagerAmpStep {
+                loss: raw_loss,
+                stepped: true,
+                scale: scaler.inner.current_scale(),
+            }
+        }
+        .Err(.NonFinite) => {
+            scaler.inner.update(true)
+            scaler.skipped += 1
+            EagerAmpStep {
+                loss: raw_loss,
+                stepped: false,
+                scale: scaler.inner.current_scale(),
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Convenience entry point running one atomic AMP step on `scaler` and `opt`.
+pub fn EagerAmpStep.run(
+    mut scaler: EagerGradScaler,
+    mut opt: EagerOptimizer,
+    mut params: Vec<Tensor>,
+    vars: [Var],
+    mut grads: TapeGrads,
+    raw_loss: f32,
+) -> EagerAmpStep fails { Error } {
+    scaler.step(mut opt, mut params, vars, mut grads, raw_loss)?
+}
+
+// --- 10. EagerEma ---
+
+/// Exponential Moving Average (`EagerEma`) shadow weight tracking over eager `Vec<Tensor>`
+/// parameters, with swap-in evaluation (`apply_to`), exact `restore`, and atomic `.NonFinite`
+/// protection matching `Ema`.
+pub struct EagerEma {
+    priv shadows: Vec<Tensor>
+    priv backup: Vec<Tensor>
+    priv decay: f32
+    priv num_updates: u64
+    priv applied: bool
+}
+
+/// Initializes EMA shadow weights from `params`, rejecting non-finite parameters with `.NonFinite`.
+pub fn EagerEma.new(params: [Tensor], decay: f32) -> EagerEma fails { Error } {
+    if !decay.is_finite() || decay < 0.0 || decay >= 1.0 { fail .InvalidHyperparameter }
+    if params.is_empty() { fail .NoParameters }
+    let shadows: Vec<Tensor> = Vec.with_capacity(params.len())
+    for p in params {
+        if !all_finite_simd(p.data()) { fail .NonFinite }
+        shadows.push(p.clone())
+    }
+    EagerEma {
+        shadows,
+        backup: [],
+        decay,
+        num_updates: 0,
+        applied: false,
+    }
+}
+
+/// Updates shadow weights using `ema.decay`: `shadow = decay * shadow + (1 - decay) * param`.
+pub fn EagerEma.update(mut ema: EagerEma, params: [Tensor]) fails { Error } {
+    ema.update_with_decay(params, ema.decay)?
+}
+
+/// Updates shadow weights with an explicit per-step `decay` (e.g. for decay warmup).
+/// Atomically validates every parameter for shape and finiteness before mutating any shadow.
+pub fn EagerEma.update_with_decay(
+    mut ema: EagerEma,
+    params: [Tensor],
+    decay: f32,
+) fails { Error } {
+    if !decay.is_finite() || decay < 0.0 || decay >= 1.0 { fail .InvalidHyperparameter }
+    if params.len() != ema.shadows.len() { fail .IncompatibleShapes }
+    for i in 0..params.len() {
+        if !params[i].shape().eq(ema.shadows[i].shape()) { fail .IncompatibleShapes }
+        if !all_finite_simd(params[i].data()) { fail .NonFinite }
+    }
+    let d = decay.to_f64()
+    let one_minus_d = 1.0 - d
+    for i in 0..params.len() {
+        let cur = params[i].data()
+        let sh = ema.shadows[i].values.view_of_mut()
+        for j in 0..sh.len() {
+            sh[j] = (d * sh[j].to_f64() + one_minus_d * cur[j].to_f64()).to_f32()
+        }
+    }
+    ema.num_updates += 1
+}
+
+/// Backs up live training `params` (if not already applied) and swaps EMA shadow weights
+/// into `params` for evaluation.
+pub fn EagerEma.apply_to(mut ema: EagerEma, mut params: Vec<Tensor>) fails { Error } {
+    if params.len() != ema.shadows.len() { fail .IncompatibleShapes }
+    for i in 0..params.len() {
+        if !params[i].shape().eq(ema.shadows[i].shape()) { fail .IncompatibleShapes }
+    }
+    if !ema.applied {
+        ema.backup.clear()
+        ema.backup.reserve(params.len())
+        for i in 0..params.len() {
+            ema.backup.push(params[i].clone())
+        }
+    }
+    for i in 0..params.len() {
+        params[i] = ema.shadows[i].clone()
+    }
+    ema.applied = true
+}
+
+/// Restores live training `params` backed up by `apply_to`.
+pub fn EagerEma.restore(mut ema: EagerEma, mut params: Vec<Tensor>) fails { Error } {
+    if params.len() != ema.shadows.len() { fail .IncompatibleShapes }
+    if !ema.applied { return }
+    if ema.backup.len() != params.len() { fail .IncompatibleShapes }
+    for i in 0..params.len() {
+        if !params[i].shape().eq(ema.backup[i].shape()) { fail .IncompatibleShapes }
+    }
+    for i in 0..params.len() {
+        params[i] = ema.backup[i].clone()
+    }
+    ema.backup.clear()
+    ema.applied = false
+}
+
+pub fn EagerEma.shadow_values(ema: EagerEma) -> [Tensor] { ema.shadows.view_of() }
+pub fn EagerEma.decay(ema: EagerEma) -> f32 { ema.decay }
+pub fn EagerEma.updates(ema: EagerEma) -> u64 { ema.num_updates }
+pub fn EagerEma.is_applied(ema: EagerEma) -> bool { ema.applied }
