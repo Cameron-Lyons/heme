@@ -98,7 +98,11 @@ VULKAN_SHADERS := \
 	$(VULKAN_BACKEND)/shaders/softmax.comp \
 	$(VULKAN_BACKEND)/shaders/indexing.comp \
 	$(VULKAN_BACKEND)/shaders/gemm.comp \
-	$(VULKAN_BACKEND)/shaders/validate.comp
+	$(VULKAN_BACKEND)/shaders/validate.comp \
+	$(VULKAN_BACKEND)/shaders/v4_ops.comp \
+	$(VULKAN_BACKEND)/shaders/fused.comp \
+	$(VULKAN_BACKEND)/shaders/attention.comp \
+	$(VULKAN_BACKEND)/shaders/optimizer.comp
 
 # --- Targets ---
 .PHONY: help test bench cuda cuda-toolkit metal rocm vulkan test-native test-kernels test-cuda \
@@ -185,6 +189,9 @@ build/gemm-test: $(BACKEND_TESTS)/gemm.cpp $(CUDA_BACKEND)/gemm.hpp $(BACKEND_CO
 build/abi-v4-test: $(BACKEND_TESTS)/abi_v4.cpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
+build/vulkan-v4-test: $(BACKEND_TESTS)/vulkan_v4.cpp $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
+
 build/kernel-test: $(BACKEND_TESTS)/kernels.cpp $(CUDA_KERNEL_HEADERS) $(CORE_HEADERS) | build
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread $< -o $@
 
@@ -205,7 +212,8 @@ test-metal: metal
 test-rocm: rocm
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_rocm.so
 
-test-vulkan: vulkan
+test-vulkan: vulkan build/libheme_reference.so build/vulkan-v4-test
+	./build/vulkan-v4-test ./build/libheme_vulkan.so ./build/libheme_reference.so
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_vulkan.so
 
 # --- Quality, budget, sanitizer, and multi-arch CUDA checks ---

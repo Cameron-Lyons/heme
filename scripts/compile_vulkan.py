@@ -17,6 +17,10 @@ SHADER_NAMES = (
     "indexing",
     "gemm",
     "validate",
+    "v4_ops",
+    "fused",
+    "attention",
+    "optimizer",
 )
 
 
