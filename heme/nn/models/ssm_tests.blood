@@ -1,0 +1,270 @@
+/// Unit, numerical parity, stateful step, and finite-difference gradient tests for
+/// `MambaBlock`, `selective_scan_parallel`, `LinearAttention`, and `RwkvBlock`.
+namespace heme
+
+priv fn ssm_explicit_causal_linear_attn(
+    mut g: Graph,
+    q: Node,
+    k: Node,
+    v: Node,
+    eps: f32,
+) -> Node fails { Error } {
+    let qs = g.shape(q)?
+    let seq_len = qs[2]
+    let phi_q = g.add(g.elu(q, 1.0)?, g.scalar(1.0))?
+    let phi_k = g.add(g.elu(k, 1.0)?, g.scalar(1.0))?
+    let raw_scores = g.matmul(phi_q, g.transpose(phi_k)?)?
+    let tril_mask = g.constant(Tensor.ones([seq_len, seq_len])?.tril(0)?)
+    let causal_scores = g.mul(raw_scores, tril_mask)?
+    let num = g.matmul(causal_scores, v)?
+    let den = g.add(g.sum_axis(causal_scores, 3)?, g.scalar(eps))?
+    g.div(num, den)?
+}
+
+test "mamba selective_scan_parallel matches selective_scan_sequential and passes gradcheck" {
+    let rng = std.rand.seeded(701)
+    let lengths: [u64; 4] = [1, 5, 7, 8]
+    for seq_len in lengths {
+        let g = Graph.new()
+        let u = g.input(Tensor.randn([2, seq_len, 4], mut rng)?)
+        let dt = g.input(Tensor.uniform([2, seq_len, 4], 0.02, 0.3, mut rng)?)
+        let a_log = g.input(Tensor.uniform([4, 3], -0.5, 1.0, mut rng)?)
+        let a = g.neg(g.exp(a_log)?)?
+        let b = g.input(Tensor.randn([2, seq_len, 3], mut rng)?)
+        let c = g.input(Tensor.randn([2, seq_len, 3], mut rng)?)
+        let d_skip = g.input(Tensor.randn([4], mut rng)?)
+
+        let y_seq = selective_scan_sequential(mut g, u, dt, a, b, c, d_skip)?
+        let y_par = selective_scan_parallel(mut g, u, dt, a, b, c, d_skip)?
+        g.forward()?
+
+        assert_tensor_close(g.read(y_par)?.to_owned(), g.read(y_seq)?.to_owned(), 1.0e-5, 1.0e-5)
+    }
+
+    // Gradcheck selective_scan_parallel on non-power-of-two length L=5.
+    let gp = Graph.new()
+    let u = gp.input(Tensor.randn([1, 5, 3], mut rng)?)
+    let dt = gp.input(Tensor.uniform([1, 5, 3], 0.05, 0.25, mut rng)?)
+    let a_log = gp.input(Tensor.uniform([3, 2], -0.3, 0.8, mut rng)?)
+    let a = gp.neg(gp.exp(a_log)?)?
+    let b = gp.input(Tensor.randn([1, 5, 2], mut rng)?)
+    let c = gp.input(Tensor.randn([1, 5, 2], mut rng)?)
+    let d_skip = gp.input(Tensor.randn([3], mut rng)?)
+
+    let y = selective_scan_parallel(mut gp, u, dt, a, b, c, d_skip)?
+    let w = gp.constant(Tensor.randn([1, 5, 3], mut rng)?)
+    let loss = gp.mean(gp.mul(y, w)?)?
+    let grads = gp.backward(loss)?
+    gradcheck_tol(mut gp, loss, u, grads.get(u)?, 0.002, 0.005)?
+    gradcheck_tol(mut gp, loss, dt, grads.get(dt)?, 0.002, 0.005)?
+    gradcheck_tol(mut gp, loss, a_log, grads.get(a_log)?, 0.002, 0.005)?
+    gradcheck_tol(mut gp, loss, b, grads.get(b)?, 0.002, 0.005)?
+    gradcheck_tol(mut gp, loss, c, grads.get(c)?, 0.002, 0.005)?
+    gradcheck_tol(mut gp, loss, d_skip, grads.get(d_skip)?, 0.002, 0.005)?
+}
+
+test "mamba_block forward, forward_parallel, step parity, causality, and gradcheck" {
+    let rng = std.rand.seeded(702)
+    let g_bad = Graph.new()
+    assert (try MambaBlock.new(mut g_bad, MambaConfig { d_model: 0 }, mut rng))
+        is .Err(.InvalidHyperparameter)
+    assert (try MambaBlock.new(mut g_bad, MambaConfig { d_model: 4, d_conv: 0 }, mut rng))
+        is .Err(.InvalidHyperparameter)
+    assert (try MambaBlock.new(mut g_bad, MambaConfig { d_model: 4, dt_min: 0.2, dt_max: 0.1 }, mut rng))
+        is .Err(.InvalidHyperparameter)
+    assert g_bad.steps().is_empty()
+
+    let conv_sizes: [u64; 2] = [4, 1]
+    for d_conv in conv_sizes {
+        let g = Graph.new()
+        let cfg = MambaConfig {
+            d_model: 6,
+            d_state: 4,
+            d_conv,
+            expand: 2,
+            dt_rank: .Some(3),
+            bias: true,
+        }
+        let block = MambaBlock.named_new(mut g, "mamba", cfg, mut rng)?
+        assert g.state_dict().contains("mamba.in_proj.weight")
+        assert g.state_dict().contains("mamba.a_log")
+        assert g.state_dict().contains("mamba.d_skip")
+
+        let x_val = Tensor.randn([2, 5, 6], mut rng)?
+        let x = g.input(x_val.clone())
+        let y_seq = block.forward(mut g, x)?
+        let y_par = block.forward_parallel(mut g, x)?
+
+        let state = block.init_state(mut g, 2)?
+        let step_outs: Vec<Node> = Vec.with_capacity(5)
+        for t in 0..5 {
+            let x_t = g.squeeze(g.narrow(x, 1, t, 1)?, 1)?
+            let (out_t, next_state) = block.step(mut g, x_t, state)?
+            state = next_state
+            step_outs.push(out_t)
+        }
+        let y_step = g.stack(step_outs, 1)?
+        g.forward()?
+
+        let t_seq = g.read(y_seq)?.to_owned()
+        let t_par = g.read(y_par)?.to_owned()
+        let t_step = g.read(y_step)?.to_owned()
+        assert t_seq.shape().eq([2, 5, 6])
+        assert_tensor_close(t_par, t_seq, 1.0e-4, 1.0e-4)
+        assert_tensor_close(t_step, t_seq, 1.0e-4, 1.0e-4)
+
+        // Causality: perturbing token 3..4 must leave outputs 0..2 untouched.
+        let x_mod = x_val.clone()
+        for c in 0..6 {
+            x_mod.values[(0 * 5 + 3) * 6 + c] += 3.5
+            x_mod.values[(1 * 5 + 4) * 6 + c] -= 2.5
+        }
+        g.assign(x, move x_mod)?
+        g.forward()?
+        let t_mod = g.read(y_seq)?.to_owned()
+        for b in 0..2 {
+            for t in 0..3 {
+                for c in 0..6 {
+                    assert test_close(t_seq.at([b, t, c])?, t_mod.at([b, t, c])?, 1.0e-6, 1.0e-6)
+                }
+            }
+        }
+    }
+
+    // Gradcheck MambaBlock.forward wrt input and core SSM parameters.
+    let gg = Graph.new()
+    let gcfg = MambaConfig { d_model: 4, d_state: 2, d_conv: 3, expand: 2, dt_rank: .Some(2) }
+    let gblk = MambaBlock.new(mut gg, gcfg, mut rng)?
+    let gx = gg.input(Tensor.randn([1, 4, 4], mut rng)?)
+    let gy = gblk.forward(mut gg, gx)?
+    let gw = gg.constant(Tensor.randn([1, 4, 4], mut rng)?)
+    let loss = gg.mean(gg.mul(gy, gw)?)?
+    let grads = gg.backward(loss)?
+    gradcheck_tol(mut gg, loss, gx, grads.get(gx)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, loss, gblk.a_log, grads.get(gblk.a_log)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, loss, gblk.d_skip, grads.get(gblk.d_skip)?, 0.002, 0.005)?
+}
+
+test "linear_attention matches explicit causal kernel matrix, step parity, and gradcheck" {
+    let rng = std.rand.seeded(703)
+    let g = Graph.new()
+    let q = g.input(Tensor.randn([2, 2, 6, 4], mut rng)?)
+    let k = g.input(Tensor.randn([2, 2, 6, 4], mut rng)?)
+    let v = g.input(Tensor.randn([2, 2, 6, 4], mut rng)?)
+
+    let y_fast = causal_linear_attention(mut g, q, k, v, 1.0e-5)?
+    let y_ref = ssm_explicit_causal_linear_attn(mut g, q, k, v, 1.0e-5)?
+    let w = g.constant(Tensor.randn([2, 2, 6, 4], mut rng)?)
+    let loss = g.mean(g.mul(y_fast, w)?)?
+    let grads = g.backward(loss)?
+    g.forward()?
+
+    assert_tensor_close(g.read(y_fast)?.to_owned(), g.read(y_ref)?.to_owned(), 1.0e-5, 1.0e-5)
+
+    // Gradcheck causal_linear_attention on a compact tensor.
+    let gg = Graph.new()
+    let gq = gg.input(Tensor.randn([1, 2, 4, 3], mut rng)?)
+    let gk = gg.input(Tensor.randn([1, 2, 4, 3], mut rng)?)
+    let gv = gg.input(Tensor.randn([1, 2, 4, 3], mut rng)?)
+    let gy = causal_linear_attention(mut gg, gq, gk, gv, 1.0e-4)?
+    let gw = gg.constant(Tensor.randn([1, 2, 4, 3], mut rng)?)
+    let gloss = gg.mean(gg.mul(gy, gw)?)?
+    let ggrads = gg.backward(gloss)?
+    gradcheck_tol(mut gg, gloss, gq, ggrads.get(gq)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, gloss, gk, ggrads.get(gk)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, gloss, gv, ggrads.get(gv)?, 0.002, 0.005)?
+
+    // Layer forward vs step parity + gradcheck.
+    let gl = Graph.new()
+    let la = LinearAttention.named_new(mut gl, "lin_attn", 6, 2, 1.0e-4, mut rng)?
+    assert gl.state_dict().contains("lin_attn.query.weight")
+    let lx = gl.input(Tensor.randn([2, 5, 6], mut rng)?)
+    let ly = la.forward(mut gl, lx)?
+    let st = la.init_state(mut gl, 2)?
+    let steps: Vec<Node> = Vec.with_capacity(5)
+    for t in 0..5 {
+        let xt = gl.squeeze(gl.narrow(lx, 1, t, 1)?, 1)?
+        let (ot, next_st) = la.step(mut gl, xt, st)?
+        st = next_st
+        steps.push(ot)
+    }
+    let ly_step = gl.stack(steps, 1)?
+    let lloss = gl.mean(gl.square(ly)?)?
+    let lgrads = gl.backward(lloss)?
+    gl.forward()?
+
+    assert_tensor_close(gl.read(ly_step)?.to_owned(), gl.read(ly)?.to_owned(), 1.0e-5, 1.0e-5)
+    gradcheck_tol(mut gl, lloss, lx, lgrads.get(lx)?, 0.002, 0.005)?
+    gradcheck_tol(mut gl, lloss, la.output.weight, lgrads.get(la.output.weight)?, 0.002, 0.005)?
+    for v_grad in g.read(grads.get(q)?)?.data() { assert v_grad.is_finite() }
+}
+
+test "rwkv_block sequence forward, stateful step parity, large-key stability, and gradcheck" {
+    let rng = std.rand.seeded(704)
+    let g_bad = Graph.new()
+    assert (try RwkvBlock.new(mut g_bad, RwkvConfig { dim: 0, ffn_dim: 8 }, mut rng))
+        is .Err(.InvalidHyperparameter)
+    assert (try RwkvBlock.new(mut g_bad, RwkvConfig { dim: 4, ffn_dim: 8, norm_epsilon: 0.0 }, mut rng))
+        is .Err(.InvalidHyperparameter)
+    assert g_bad.steps().is_empty()
+
+    let g = Graph.new()
+    let cfg = RwkvConfig { dim: 6, ffn_dim: 12 }
+    let block = RwkvBlock.named_new(mut g, "rwkv", cfg, mut rng)?
+    assert g.state_dict().contains("rwkv.att.time_decay")
+    assert g.state_dict().contains("rwkv.att.time_first")
+    assert g.state_dict().contains("rwkv.ffn.key.weight")
+
+    let x = g.input(Tensor.randn([2, 5, 6], mut rng)?)
+    let y_full = block.forward(mut g, x)?
+
+    // Step-by-step recurrence with RwkvState.
+    let st = block.init_state(mut g, 2)?
+    let step_outs: Vec<Node> = Vec.with_capacity(5)
+    for t in 0..5 {
+        let xt = g.squeeze(g.narrow(x, 1, t, 1)?, 1)?
+        let (ot, next_st) = block.step(mut g, xt, st)?
+        st = next_st
+        step_outs.push(ot)
+    }
+    let y_step = g.stack(step_outs, 1)?
+
+    // Chunked sequence execution (2 tokens + 3 tokens) carrying RwkvState.
+    let c0_in = g.narrow(x, 1, 0, 2)?
+    let c1_in = g.narrow(x, 1, 2, 3)?
+    let c_init = block.init_state(mut g, 2)?
+    let (c0_out, mid_st) = block.forward_with_state(mut g, c0_in, c_init)?
+    let (c1_out, _) = block.forward_with_state(mut g, c1_in, mid_st)?
+    let y_chunked = g.concat([c0_out, c1_out], 1)?
+
+    g.forward()?
+    let t_full = g.read(y_full)?.to_owned()
+    assert t_full.shape().eq([2, 5, 6])
+    assert_tensor_close(g.read(y_step)?.to_owned(), t_full, 1.0e-5, 1.0e-5)
+    assert_tensor_close(g.read(y_chunked)?.to_owned(), t_full, 1.0e-5, 1.0e-5)
+
+    // Stability with large key activations (verifies max-exponent rescaling avoids exp overflow).
+    let gs = Graph.new()
+    let sblk = RwkvBlock.new(mut gs, RwkvConfig { dim: 4, ffn_dim: 8 }, mut rng)?
+    gs.assign(sblk.tm_key.weight, Tensor.full([4, 4], 15.0)?)?
+    let sx = gs.input(Tensor.randn([1, 4, 4], mut rng)?)
+    let sy = sblk.forward(mut gs, sx)?
+    let sloss = gs.mean(gs.square(sy)?)?
+    let sdx = gs.backward(sloss)?.get(sx)?
+    gs.forward()?
+    for val in gs.read(sy)?.data() { assert val.is_finite() }
+    for val in gs.read(sdx)?.data() { assert val.is_finite() }
+
+    // Gradcheck on smooth RWKV block.
+    let gg = Graph.new()
+    let gblk = RwkvBlock.new(mut gg, RwkvConfig { dim: 4, ffn_dim: 6 }, mut rng)?
+    let gx = gg.input(Tensor.randn([1, 3, 4], mut rng)?)
+    let gy = gblk.forward(mut gg, gx)?
+    let gw = gg.constant(Tensor.randn([1, 3, 4], mut rng)?)
+    let gloss = gg.mean(gg.mul(gy, gw)?)?
+    let ggrads = gg.backward(gloss)?
+    gradcheck_tol(mut gg, gloss, gx, ggrads.get(gx)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, gloss, gblk.time_decay, ggrads.get(gblk.time_decay)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, gloss, gblk.time_first, ggrads.get(gblk.time_first)?, 0.002, 0.005)?
+    gradcheck_tol(mut gg, gloss, gblk.time_mix_k, ggrads.get(gblk.time_mix_k)?, 0.002, 0.005)?
+}
