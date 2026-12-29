@@ -1,0 +1,304 @@
+/// Unit tests for lazy SafeTensorsHeader, sharded SafeTensorsIndex, and streaming GgufIndex.
+namespace heme
+
+test "SafeTensorsHeader parses metadata/offsets lazily and extracts single tensors on demand" {
+    let file = SafeTensorsFile.new()
+    file.insert_metadata("format", "pt")
+    file.insert_metadata("model", "tiny-llm")
+    file.insert("layers.0.weight", TypedTensor.from_tensor(Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?, .F32))
+    file.insert("layers.0.bias", TypedTensor.from_tensor(Tensor.new([2], [0.5, -1.5])?, .F16))
+    file.insert("layers.1.weight", TypedTensor.from_tensor(Tensor.new([2, 2], [-2.0, 0.25, 4.0, -0.5])?, .BF16))
+    file.insert("empty.buf", TypedTensor { dims: [0, 3], dtype: .F32, bytes: [] })
+
+    let encoded = file.encode()?
+    let hdr = SafeTensorsHeader.parse(encoded)?
+    assert hdr.len() == 4
+    assert !hdr.is_empty()
+    assert hdr.contains("layers.0.weight")
+    assert !hdr.contains("missing")
+    assert hdr.metadata_value("format") == .Some("pt")
+    assert hdr.metadata_value("model") == .Some("tiny-llm")
+    assert hdr.metadata_value("nope") is .None
+    assert hdr.names().view_of().eq([
+        "layers.0.weight",
+        "layers.0.bias",
+        "layers.1.weight",
+        "empty.buf",
+    ])
+
+    if hdr.entry("layers.0.bias") is .Some(e) {
+        assert e.dtype == .F16
+        assert e.shape.view_of().eq([2])
+        assert e.byte_len() == 4
+    } else {
+        assert false
+    }
+
+    // Header-only parsing succeeds when passed ONLY the `8 + header_len` prefix bytes.
+    let prefix = encoded.view_of()[0..hdr.payload_offset]
+    let hdr_only = SafeTensorsHeader.parse_header_only(prefix)?
+    assert hdr_only.len() == 4
+    assert hdr_only.payload_bytes == hdr.payload_bytes
+    // Reading a non-empty tensor from the header-only prefix fails cleanly with BadFormat.
+    assert (try hdr_only.read_tensor(prefix, "layers.0.weight")) is .Err(.BadFormat)
+
+    // On-demand single-tensor reads match exact payloads without decoding the rest.
+    let t0 = hdr.read_tensor(encoded, "layers.0.weight")?
+    assert t0.dtype() == .F32
+    assert t0.to_tensor().data().eq([1.0, 2.0, 3.0, 4.0])
+    assert hdr.read_f32_tensor(encoded, "layers.0.bias")?.data().eq([0.5, -1.5])
+    assert hdr.read_f32_tensor(encoded, "layers.1.weight")?.data().eq([-2.0, 0.25, 4.0, -0.5])
+
+    let empty_t = hdr.read_tensor(encoded, "empty.buf")?
+    assert empty_t.shape().eq([0, 3]) && empty_t.bytes().is_empty()
+    assert (try hdr.read_f32_tensor(encoded, "empty.buf")) is .Err(.EmptyAxis(0))
+    assert (try hdr.read_tensor(encoded, "does.not.exist")) is .Err(.UnknownParameter)
+
+    // Subset and layer-prefix streaming reads.
+    let sub = hdr.read_tensors(encoded, ["layers.1.weight"])?
+    assert sub.len() == 1 && sub.tensor("layers.1.weight")?.data().eq([-2.0, 0.25, 4.0, -0.5])
+
+    let layer0 = hdr.read_prefix(encoded, "layers.0.")?
+    assert layer0.names().view_of().eq(["layers.0.weight", "layers.0.bias"])
+    assert layer0.tensor("layers.0.bias")?.data().eq([0.5, -1.5])
+
+    // Truncated full buffer fails SafeTensorsHeader.parse cleanly.
+    assert (try SafeTensorsHeader.parse(prefix)) is .Err(.BadFormat)
+}
+
+test "SafeTensorsIndex parses HuggingFace model.safetensors.index.json and loads sharded StateDict and Graph" {
+    // Build 2 shards matching a realistic HuggingFace checkpoint.
+    let s1 = SafeTensorsFile.new()
+    s1.insert("fc1.weight", TypedTensor.from_tensor(Tensor.new([2, 3], [1.0, -0.5, 0.25, 2.0, 0.5, -1.0])?, .F16))
+    s1.insert("fc1.bias", TypedTensor.from_tensor(Tensor.new([3], [0.1, 0.2, 0.3])?, .F32))
+    let s1_bytes = s1.encode()?
+
+    let s2 = SafeTensorsFile.new()
+    s2.insert("fc2.weight", TypedTensor.from_tensor(Tensor.new([3, 2], [0.5, 1.0, -1.0, 0.25, 2.0, -0.5])?, .BF16))
+    s2.insert("fc2.bias", TypedTensor.from_tensor(Tensor.new([2], [-0.25, 0.75])?, .F32))
+    s2.insert("unused.extra", TypedTensor.from_tensor(Tensor.new([4], [9.0, 8.0, 7.0, 6.0])?, .F32))
+    let s2_bytes = s2.encode()?
+
+    let index_json = r#"{
+        "metadata": {
+            "total_size": 56,
+            "format": "pt"
+        },
+        "weight_map": {
+            "fc1.weight": "model-00001-of-00002.safetensors",
+            "fc1.bias": "model-00001-of-00002.safetensors",
+            "fc2.weight": "model-00002-of-00002.safetensors",
+            "fc2.bias": "model-00002-of-00002.safetensors",
+            "unused.extra": "model-00002-of-00002.safetensors"
+        }
+    }"#
+
+    let idx = SafeTensorsIndex.parse_str(index_json)?
+    assert idx.len() == 5
+    assert idx.total_size == .Some(56u64)
+    assert idx.metadata_value("format") == .Some("pt")
+    assert idx.metadata_value("total_size") == .Some("56")
+    assert idx.shards().eq([
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ])
+    assert idx.shard_for("fc1.weight") == .Some("model-00001-of-00002.safetensors")
+    assert idx.shard_for("fc2.bias") == .Some("model-00002-of-00002.safetensors")
+    assert idx.shard_for("missing") is .None
+    assert idx.tensors_in_shard("model-00001-of-00002.safetensors").view_of().eq([
+        "fc1.weight",
+        "fc1.bias",
+    ])
+
+    let shards: Map<str, Vec<u8>> = []
+    shards.insert("model-00001-of-00002.safetensors", s1_bytes.clone())
+    shards.insert("model-00002-of-00002.safetensors", s2_bytes.clone())
+
+    // Single tensor lookup across shards.
+    let single = idx.read_tensor(shards, "fc2.bias")?
+    assert single.to_tensor().data().eq([-0.25, 0.75])
+
+    // Full sharded StateDict load preserves index order and dtypes.
+    let sd = load_sharded_state_dict(idx, shards)?
+    assert sd.len() == 5
+    assert sd.names().view_of().eq([
+        "fc1.weight",
+        "fc1.bias",
+        "fc2.weight",
+        "fc2.bias",
+        "unused.extra",
+    ])
+    assert sd.tensor("fc1.weight")?.data().eq([1.0, -0.5, 0.25, 2.0, 0.5, -1.0])
+    assert sd.tensor("fc2.weight")?.data().eq([0.5, 1.0, -1.0, 0.25, 2.0, -0.5])
+
+    // Subset load touches ONLY shard 1 even when shard 2 is omitted from the shard map!
+    let only_s1: Map<str, Vec<u8>> = []
+    only_s1.insert("model-00001-of-00002.safetensors", s1_bytes.clone())
+    let sub = load_sharded_state_dict_subset(idx, only_s1, ["fc1.bias"])?
+    assert sub.len() == 1 && sub.tensor("fc1.bias")?.data().eq([0.1, 0.2, 0.3])
+
+    // Graph.import_sharded_safetensors: NonStrict loads all 4 model params and reports unused.extra.
+    let g = Graph.new()
+    let x = g.input(Tensor.new([1, 2], [2.0, -1.0])?)
+    let w1 = g.named_parameter("fc1.weight", Tensor.zeros([2, 3])?)?
+    let b1 = g.named_parameter("fc1.bias", Tensor.zeros([3])?)?
+    let w2 = g.named_parameter("fc2.weight", Tensor.zeros([3, 2])?)?
+    let b2 = g.named_parameter("fc2.bias", Tensor.zeros([2])?)?
+    let h = g.add(g.matmul(x, w1)?, b1)?
+    let y = g.add(g.matmul(h, w2)?, b2)?
+
+    // Strict rejects unexpected key without mutating graph weights.
+    assert (try g.import_sharded_safetensors(idx, shards, .Strict)) is .Err(.UnknownParameter)
+    assert g.read(w1)?.data().eq([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    let rep = g.import_sharded_safetensors(idx, shards, .NonStrict)?
+    assert rep.loaded.view_of().eq(["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"])
+    assert rep.missing.is_empty()
+    assert rep.unexpected.view_of().eq(["unused.extra"])
+    g.forward()?
+
+    // Verify numerical parity with direct eager computation.
+    let ref_h = Tensor.new([1, 2], [2.0, -1.0])?.matmul(sd.tensor("fc1.weight")?)?.add(sd.tensor("fc1.bias")?)?
+    let ref_y = ref_h.matmul(sd.tensor("fc2.weight")?)?.add(sd.tensor("fc2.bias")?)?
+    assert g.read(y)?.data().eq(ref_y.data())
+
+    // Round-trip export_sharded_safetensors -> encode_json -> parse_str -> Strict graph import.
+    let g_sd = g.state_dict_as(.F32)
+    let (exp_idx, exp_shards) = export_sharded_safetensors(g_sd, 24, "weights")?
+    assert exp_idx.shards().len() >= 2
+    let reparsed_idx = SafeTensorsIndex.parse_str(exp_idx.encode_json())?
+    assert reparsed_idx.total_size == exp_idx.total_size
+    assert reparsed_idx.shards().eq(exp_idx.shards())
+
+    let g2 = Graph.new()
+    let _ = g2.named_parameter("fc1.weight", Tensor.zeros([2, 3])?)?
+    let _ = g2.named_parameter("fc1.bias", Tensor.zeros([3])?)?
+    let _ = g2.named_parameter("fc2.weight", Tensor.zeros([3, 2])?)?
+    let _ = g2.named_parameter("fc2.bias", Tensor.zeros([2])?)?
+    let rep2 = g2.import_sharded_safetensors(reparsed_idx, exp_shards, .Strict)?
+    assert rep2.loaded.len() == 4 && rep2.missing.is_empty() && rep2.unexpected.is_empty()
+    assert g2.read(g2.parameter_by_name("fc2.bias")?)?.data().eq([-0.25, 0.75])
+}
+
+test "SafeTensorsIndex rejects malformed JSON, missing weight_map, duplicate keys, and missing shards" {
+    assert (try SafeTensorsIndex.parse([])) is .Err(.BadFormat)
+    assert (try SafeTensorsIndex.parse_str("{}")) is .Err(.BadFormat)
+    assert (try SafeTensorsIndex.parse_str(r#"{"weight_map":[]}"#)) is .Err(.BadFormat)
+    assert (try SafeTensorsIndex.parse_str(r#"{"weight_map":{"a":""}}"#)) is .Err(.BadFormat)
+    assert (try SafeTensorsIndex.parse_str(r#"{"weight_map":{"a":"s1","a":"s2"}}"#)) is .Err(.DuplicateName)
+    assert (try SafeTensorsIndex.parse_str(r#"{"weight_map":{"a":"s1"}} trailing"#)) is .Err(.BadFormat)
+
+    let idx = SafeTensorsIndex.parse_str(r#"{"weight_map":{"a":"missing.safetensors"}}"#)?
+    let empty_shards: Map<str, Vec<u8>> = []
+    assert (try idx.read_tensor(empty_shards, "a")) is .Err(.BadFormat)
+    assert (try load_sharded_state_dict(idx, empty_shards)) is .Err(.BadFormat)
+}
+
+test "GgufIndex parses metadata and descriptors lazily and streams layer-by-layer tensors" {
+    let file = GgufFile.new()
+    file.set_metadata("general.architecture", .String("llama"))
+    file.set_metadata("llama.block_count", .U32(2u32))
+    file.set_metadata("general.alignment", .U32(64u32))
+
+    let q_vals = Vec.from_fn(32) { i => (i.to_f32() - 15.5) * 0.25 }
+    file.add_tensor("blk.0.attn_q.weight", GgufTensor.from_tensor(Tensor.from_vec([32], move q_vals)?, .Q8_0)?)
+    file.add_tensor("blk.0.attn_q.bias", GgufTensor.from_tensor(Tensor.new([4], [1.0, -2.0, 3.0, -4.0])?, .F32)?)
+    file.add_tensor("blk.1.ffn.weight", GgufTensor.from_tensor(Tensor.new([2, 3], [0.5, -0.5, 1.5, -1.5, 2.0, -2.0])?, .F16)?)
+
+    let raw = file.encode()?
+    let idx = GgufIndex.parse(raw)?
+    assert idx.version == 3u32
+    assert idx.alignment == 64
+    assert idx.metadata_len() == 3
+    assert idx.tensor_len() == 3
+    assert idx.contains("blk.0.attn_q.weight")
+    assert !idx.contains("blk.2.missing")
+    assert idx.tensor_names().view_of().eq([
+        "blk.0.attn_q.weight",
+        "blk.0.attn_q.bias",
+        "blk.1.ffn.weight",
+    ])
+    if idx.metadata("general.architecture") is .Some(.String(s)) {
+        assert s == "llama"
+    } else {
+        assert false
+    }
+    if idx.tensor_desc("blk.1.ffn.weight") is .Some(d) {
+        assert d.dims.view_of().eq([2, 3])
+        assert d.tensor_type == .F16
+        assert d.byte_len == 12
+        assert d.offset % 64 == 0
+    } else {
+        assert false
+    }
+
+    // Header-only parse works with only bytes before `data_start`.
+    let hdr_prefix = raw.view_of()[0..idx.data_start]
+    let idx_hdr = GgufIndex.parse_header_only(hdr_prefix)?
+    assert idx_hdr.tensor_len() == 3
+    assert idx_hdr.total_data_bytes == idx.total_data_bytes
+    assert (try idx_hdr.read_tensor(hdr_prefix, "blk.1.ffn.weight")) is .Err(.BadFormat)
+
+    // On-demand single-tensor reads (including quantized Q8_0).
+    let b1 = idx.read_tensor(raw, "blk.1.ffn.weight")?
+    assert b1.tensor_type() == .F16
+    assert b1.to_tensor()?.data().eq([0.5, -0.5, 1.5, -1.5, 2.0, -2.0])
+
+    let q0 = idx.read_f32_tensor(raw, "blk.0.attn_q.weight")?
+    assert q0.shape().eq([32])
+    assert (q0.data()[0] - (-15.5 * 0.25)).abs() < 0.08
+    assert (try idx.read_tensor(raw, "nope")) is .Err(.UnknownParameter)
+
+    // Layer-by-layer prefix streaming loads only blk.0.* tensors.
+    let blk0 = idx.read_prefix(raw, "blk.0.")?
+    assert blk0.names().view_of().eq(["blk.0.attn_q.weight", "blk.0.attn_q.bias"])
+    assert blk0.tensor("blk.0.attn_q.bias")?.data().eq([1.0, -2.0, 3.0, -4.0])
+
+    // Lazy graph load pulls only matching parameters and reports unexpected/missing accurately.
+    let g = Graph.new()
+    let w = g.named_parameter("blk.1.ffn.weight", Tensor.zeros([2, 3])?)?
+    let rep = idx.load_into_graph(raw, mut g, .NonStrict)?
+    assert rep.loaded.view_of().eq(["blk.1.ffn.weight"])
+    assert rep.missing.is_empty()
+    assert rep.unexpected.view_of().eq(["blk.0.attn_q.weight", "blk.0.attn_q.bias"])
+    assert g.read(w)?.data().eq([0.5, -0.5, 1.5, -1.5, 2.0, -2.0])
+
+    assert (try idx.load_into_graph(raw, mut g, .Strict)) is .Err(.UnknownParameter)
+    assert (try GgufIndex.parse(hdr_prefix)) is .Err(.BadFormat)
+}
+
+test "GgufIndex lazily streams K-quant and I-quant tensors on demand" {
+    let vals = Vec.from_fn(256) { i => ((i % 29).to_f32() - 14.0) * 0.12 }
+    let src = Tensor.from_vec([256], move vals)?
+    let file = GgufFile.new()
+    file.set_metadata("general.architecture", .String("heme"))
+    file.add_tensor("blk.0.q4k", GgufTensor.from_tensor(src, .Q4_K)?)
+    file.add_tensor("blk.0.q6k", GgufTensor.from_tensor(src, .Q6_K)?)
+    file.add_tensor("blk.1.iq4xs", GgufTensor.from_tensor(src, .IQ4_XS)?)
+    file.add_tensor("blk.1.iq3xxs", GgufTensor.from_tensor(src, .IQ3_XXS)?)
+
+    let raw = file.encode()?
+    let idx = GgufIndex.parse(raw)?
+    assert idx.tensor_len() == 4
+    if idx.tensor_desc("blk.0.q4k") is .Some(d) {
+        assert d.tensor_type == .Q4_K && d.byte_len == 144
+    } else {
+        assert false
+    }
+    if idx.tensor_desc("blk.1.iq3xxs") is .Some(d) {
+        assert d.tensor_type == .IQ3_XXS && d.byte_len == 98
+    } else {
+        assert false
+    }
+
+    let q6 = idx.read_f32_tensor(raw, "blk.0.q6k")?
+    for i in 0..256 {
+        assert (q6.data()[i] - src.data()[i]).abs() < 0.08
+    }
+    let blk1 = idx.read_prefix(raw, "blk.1.")?
+    assert blk1.names().view_of().eq(["blk.1.iq4xs", "blk.1.iq3xxs"])
+    let iq4 = blk1.tensor("blk.1.iq4xs")?
+    for i in 0..256 {
+        assert (iq4.data()[i] - src.data()[i]).abs() < 0.35
+    }
+}
