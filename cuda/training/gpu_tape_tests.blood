@@ -1,0 +1,866 @@
+/// Comprehensive forward/backward parity, dynamic control-flow, and eager GPU optimizer
+/// tests for `GpuDevice`, `GpuTensor`, `GpuVar`, `GpuTape`, `GpuTapeGrads`, `GpuSgd`, and `GpuAdam`.
+namespace heme.cuda
+
+priv const GTT_REF_LIB: str = "./build/libheme_reference.so"
+
+priv fn gtt_has_backend(path: str) -> bool needs { Native } fails { Error } {
+    match try device_count(path) {
+        .Ok(_) => true
+        .Err(.Load) => false
+        .Err(e) => fail e
+    }
+}
+
+priv fn gtt_assert_tensor_close(actual: heme.Tensor, expected: heme.Tensor, tol: f32) {
+    assert actual.shape().eq(expected.shape())
+    for i in 0..actual.numel() {
+        let a = actual.data()[i]
+        let b = expected.data()[i]
+        assert a.is_finite() && b.is_finite()
+        assert (a - b).abs() < tol
+    }
+}
+
+priv fn gtt_assert_gpu_close(actual: GpuTensor, expected: heme.Tensor, tol: f32) {
+    gtt_assert_tensor_close(actual.to_tensor(), expected, tol)
+}
+
+test "GpuDevice and GpuTensor validate HAL devices, options, typed round-trips, and errors" {
+    provide { Native } {
+        // Missing library and invalid ordinal error paths.
+        assert (try GpuDevice.new("/no/such/hal_backend.so", 0)) is .Err(.Load)
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        assert (try GpuDevice.new(GTT_REF_LIB, -1)) is .Err(.NoDevice)
+        assert (try GpuDevice.new(GTT_REF_LIB, 99)) is .Err(.NoDevice)
+        assert (try GpuDevice.with_options(
+            GTT_REF_LIB, 0, SessionOptions { storage_dtype: .Q4_0 },
+        )) is .Err(.InvalidPlan)
+
+        let dev0 = GpuDevice.new(GTT_REF_LIB, 0)?
+        assert dev0.path() == GTT_REF_LIB
+        assert dev0.ordinal() == 0
+        assert dev0.options() == SessionOptions {}
+        let info0 = dev0.info()?
+        assert info0.ordinal == 0 && info0.kind == .Reference && info0.memory_bytes > 0
+
+        let opts = SessionOptions { math_mode: .Tf32, enable_buffer_pool: true, storage_dtype: .F32 }
+        let dev1 = GpuDevice.with_options(GTT_REF_LIB, 1, opts)?
+        assert dev1.ordinal() == 1 && dev1.options() == opts && dev0 != dev1
+
+        // Core GpuTensor constructors and accessors.
+        let z = GpuTensor.zeros(dev0, [2, 3])?
+        assert z.shape().eq([2, 3]) && z.numel() == 6 && z.dtype() == .F32 && z.device() == dev0
+        assert z.to_tensor().data().eq([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        assert (try z.item()) is .Err(.NotScalar)
+
+        let o = GpuTensor.ones(dev0, [2, 2])?
+        assert o.to_tensor().data().eq([1.0, 1.0, 1.0, 1.0])
+
+        let sc = GpuTensor.scalar(dev0, 3.25)?
+        assert sc.shape().is_empty() && sc.numel() == 1 && sc.item()? == 3.25
+
+        // Typed round-trip through HAL device (F16, BF16, I32, I64, Bool).
+        let host_f32 = heme.Tensor.new([2, 2], [1.5, -2.25, 0.5, 4.0])?
+        let tt_f16 = heme.TypedTensor.from_tensor(host_f32, .F16)
+        let gt_f16 = GpuTensor.from_typed(dev0, tt_f16)?
+        assert gt_f16.dtype() == .F16 && gt_f16.shape().eq([2, 2])
+        assert gt_f16.to_typed().bytes().eq(tt_f16.bytes())
+        gtt_assert_gpu_close(gt_f16, host_f32, 0.01)
+
+        let tt_i64 = heme.TypedTensor.from_i64([3], [7, -4, 42])?
+        let gt_i64 = GpuTensor.from_typed(dev0, tt_i64)?
+        assert gt_i64.dtype() == .I64
+        assert gt_i64.to_typed().to_i64_vec().view_of().eq([7, -4, 42])
+
+        let tt_bool = heme.TypedTensor.from_bool([3], [true, false, true])?
+        let gt_bool = GpuTensor.from_typed(dev0, tt_bool)?
+        assert gt_bool.dtype() == .Bool
+        assert gt_bool.to_typed().to_bool_vec().view_of().eq([true, false, true])
+
+        // F64 is unsupported on device.
+        let tt_f64 = heme.TypedTensor.from_f64([2], [1.0, 2.0])?
+        let f64_rejected = try {
+            let _ = GpuTensor.from_typed(dev0, tt_f64)?
+            false
+        } catch { heme.Error.UnsupportedDType => true, _ => ? }
+        assert f64_rejected
+
+        // Cross-device mismatch on GpuTape must fail cleanly.
+        let tape0 = GpuTape.new(dev0)
+        let t_on_dev1 = GpuTensor.ones(dev1, [2])?
+        assert (try tape0.var(t_on_dev1)) is .Err(.InvalidPlan)
+        assert (try tape0.const_var(t_on_dev1)) is .Err(.InvalidPlan)
+    }
+}
+
+test "GpuTape lifecycle: detach, no_grad, foreign var, clear, and buffer-pooled backward" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev = GpuDevice.with_options(
+            GTT_REF_LIB, 0, SessionOptions { enable_buffer_pool: true },
+        )?
+        let t = GpuTape.new(dev)
+        assert t.is_recording() && t.len() == 0 && t.device() == dev
+
+        let x_gt = GpuTensor.from_tensor(dev, heme.Tensor.new([3], [1.0, 2.0, 3.0])?)?
+        let c_gt = GpuTensor.from_tensor(dev, heme.Tensor.new([3], [4.0, 5.0, 6.0])?)?
+        let x = t.var(x_gt)?
+        let c = t.const_var(c_gt)?
+        assert x.index() == 0 && c.index() == 1
+        assert t.requires_grad(x)? && !t.requires_grad(c)?
+        assert t.shape(x)?.eq([3])
+        assert t.value(x)?.to_tensor().data().eq([1.0, 2.0, 3.0])
+
+        // Detach cuts gradient flow while preserving values: d/dx sum(x * detach(x) + c) = [1, 2, 3].
+        let xd = t.detach(x)?
+        assert !t.requires_grad(xd)?
+        let y = t.add(t.mul(x, xd)?, c)?
+        let loss = t.sum(y)?
+        let grads = t.backward(loss)?
+        gtt_assert_gpu_close(grads.get(x)?, heme.Tensor.new([3], [1.0, 2.0, 3.0])?, 1.0e-5)
+        assert grads.has(x) && grads.has(y) && !grads.has(c) && !grads.has(xd)
+        assert (try grads.get(c)) is .Err(.NoGradient)
+
+        // Error paths: non-scalar loss, untracked loss, foreign var.
+        let not_scalar = try {
+            let _ = t.backward(y)?
+            false
+        } catch { heme.Error.NotScalar => true, _ => ? }
+        assert not_scalar
+
+        let untracked_sum = t.sum(c)?
+        let no_grad_err = try {
+            let _ = t.backward(untracked_sum)?
+            false
+        } catch { heme.Error.NoGradient => true, _ => ? }
+        assert no_grad_err
+
+        let other = GpuTape.new(dev)
+        let foreign = other.var(GpuTensor.scalar(dev, 2.0)?)?
+        assert (try t.value(foreign)) is .Err(.ForeignNode)
+        assert (try grads.get(foreign)) is .Err(.ForeignNode)
+        let foreign_op = try {
+            let _ = t.add(x, foreign)?
+            false
+        } catch { heme.Error.ForeignNode => true, _ => ? }
+        assert foreign_op
+
+        // no_grad disables recording, nests cleanly, and restores recording even on error.
+        let ng_out = t.no_grad<GpuVar> { mut t =>
+            assert !t.is_recording()
+            let inner = t.no_grad<GpuVar> { mut t =>
+                assert !t.is_recording()
+                t.mul(x, x)?
+            }?
+            assert !t.is_recording()
+            t.add(inner, x)?
+        }?
+        assert t.is_recording()
+        assert !t.requires_grad(ng_out)?
+        assert t.value(ng_out)?.to_tensor().data().eq([2.0, 6.0, 12.0])
+
+        let fail_ng = try {
+            let _ = t.no_grad<GpuVar> { mut t =>
+                assert !t.is_recording()
+                t.reshape(x, [2, 2])?
+            }?
+            false
+        } catch { heme.Error.SizeMismatch { .. } => true, _ => ? }
+        assert fail_ng && t.is_recording()
+
+        // Combining a no_grad value with a tracked var flows gradients only through the tracked path.
+        let combined = t.sum(t.add(ng_out, x)?)?
+        let g2 = t.backward(combined)?
+        gtt_assert_gpu_close(g2.get(x)?, heme.Tensor.new([3], [1.0, 1.0, 1.0])?, 1.0e-5)
+        assert !g2.has(ng_out)
+
+        t.clear()
+        assert t.len() == 0 && t.is_recording()
+    }
+}
+
+test "GpuTape arithmetic, unary/binary, activations, and matmul match CPU Tape forward and backward" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev = GpuDevice.new(GTT_REF_LIB, 0)?
+
+        // 1. Broadcasted add, sub, mul, div + neg, square, sqrt, exp, log + activations.
+        let a_t = heme.Tensor.new([2, 3], [0.45, 1.15, 0.75, 1.65, 0.35, 0.95])?
+        let b_t = heme.Tensor.new([1, 3], [0.6, 1.25, 0.85])?
+        let m_t = heme.Tensor.new([2, 3], [-1.2, -0.35, 0.15, 0.85, -0.7, 1.4])?
+
+        let ct = heme.Tape.new()
+        let ca = ct.var(a_t)
+        let cb = ct.var(b_t)
+        let cm = ct.var(m_t)
+        let c1 = ct.div(ct.add(ct.mul(ca, cb)?, ct.sub(ca, cb)?)?, ct.add(cb, ct.scalar(1.0))?)?
+        let c2 = ct.add(ct.neg(ct.square(c1)?)?, ct.sqrt(ct.add(ca, ct.scalar(0.2))?)?)?
+        let c3 = ct.add(ct.exp(ct.mul(c2, ct.scalar(0.25))?)?, ct.log(ct.add(ca, ct.scalar(0.5))?)?)?
+        let c_act = ct.add(
+            ct.add(ct.relu(cm)?, ct.silu(cm)?)?,
+            ct.add(ct.gelu(cm)?, ct.add(ct.tanh(cm)?, ct.sigmoid(cm)?)?)?,
+        )?
+        let c_out = ct.add(c3, c_act)?
+        let c_loss = ct.mean(ct.square(c_out)?)?
+        let c_grads = ct.backward(c_loss)?
+
+        let gt = GpuTape.new(dev)
+        let ga = gt.var(GpuTensor.from_tensor(dev, a_t)?)?
+        let gb = gt.var(GpuTensor.from_tensor(dev, b_t)?)?
+        let gm = gt.var(GpuTensor.from_tensor(dev, m_t)?)?
+        let g1 = gt.div(gt.add(gt.mul(ga, gb)?, gt.sub(ga, gb)?)?, gt.add(gb, gt.scalar(1.0))?)?
+        let g2 = gt.add(gt.neg(gt.square(g1)?)?, gt.sqrt(gt.add(ga, gt.scalar(0.2))?)?)?
+        let g3 = gt.add(gt.exp(gt.mul(g2, gt.scalar(0.25))?)?, gt.log(gt.add(ga, gt.scalar(0.5))?)?)?
+        let g_act = gt.add(
+            gt.add(gt.relu(gm)?, gt.silu(gm)?)?,
+            gt.add(gt.gelu(gm)?, gt.add(gt.tanh(gm)?, gt.sigmoid(gm)?)?)?,
+        )?
+        let g_out = gt.add(g3, g_act)?
+        let g_loss = gt.mean(gt.square(g_out)?)?
+        let g_grads = gt.backward(g_loss)?
+
+        gtt_assert_gpu_close(gt.value(g_out)?, ct.value(c_out)?, 1.0e-4)
+        gtt_assert_gpu_close(gt.value(g_loss)?, ct.value(c_loss)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(ga)?, c_grads.get(ca)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gb)?, c_grads.get(cb)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gm)?, c_grads.get(cm)?, 1.0e-4)
+
+        // 2. Batched/broadcasted matmul and 1D vector matmul parity.
+        let ma = heme.Tensor.from_vec([2, 1, 2, 3], Vec.from_fn(12) { i => i.to_f32() / 7.0 - 0.5 })?
+        let mb = heme.Tensor.from_vec([3, 3, 2], Vec.from_fn(18) { i => i.to_f32() / 9.0 - 0.8 })?
+        let v1 = heme.Tensor.new([3], [0.4, -0.7, 1.2])?
+        let m2 = heme.Tensor.new([3, 2], [0.5, -0.3, 0.8, 0.2, -0.6, 0.9])?
+        let v2 = heme.Tensor.new([2], [0.7, -0.4])?
+
+        let ctm = heme.Tape.new()
+        let cma = ctm.var(ma)
+        let cmb = ctm.var(mb)
+        let cv1 = ctm.var(v1)
+        let cm2 = ctm.var(m2)
+        let cv2 = ctm.var(v2)
+        let cm_loss = ctm.add(
+            ctm.mean(ctm.square(ctm.matmul(cma, cmb)?)?)?,
+            ctm.matmul(ctm.matmul(cv1, cm2)?, cv2)?,
+        )?
+        let cm_grads = ctm.backward(cm_loss)?
+
+        let gtm = GpuTape.new(dev)
+        let gma = gtm.var(GpuTensor.from_tensor(dev, ma)?)?
+        let gmb = gtm.var(GpuTensor.from_tensor(dev, mb)?)?
+        let gv1 = gtm.var(GpuTensor.from_tensor(dev, v1)?)?
+        let gm2 = gtm.var(GpuTensor.from_tensor(dev, m2)?)?
+        let gv2 = gtm.var(GpuTensor.from_tensor(dev, v2)?)?
+        let gm_loss = gtm.add(
+            gtm.mean(gtm.square(gtm.matmul(gma, gmb)?)?)?,
+            gtm.matmul(gtm.matmul(gv1, gm2)?, gv2)?,
+        )?
+        let gm_grads = gtm.backward(gm_loss)?
+
+        gtt_assert_gpu_close(gtm.value(gm_loss)?, ctm.value(cm_loss)?, 1.0e-4)
+        gtt_assert_gpu_close(gm_grads.get(gma)?, cm_grads.get(cma)?, 1.0e-4)
+        gtt_assert_gpu_close(gm_grads.get(gmb)?, cm_grads.get(cmb)?, 1.0e-4)
+        gtt_assert_gpu_close(gm_grads.get(gv1)?, cm_grads.get(cv1)?, 1.0e-4)
+        gtt_assert_gpu_close(gm_grads.get(gm2)?, cm_grads.get(cm2)?, 1.0e-4)
+        gtt_assert_gpu_close(gm_grads.get(gv2)?, cm_grads.get(cv2)?, 1.0e-4)
+    }
+}
+
+test "GpuTape shape ops, reductions, softmax, and log_softmax match CPU Tape forward and backward" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev = GpuDevice.with_options(
+            GTT_REF_LIB, 0, SessionOptions { enable_buffer_pool: true },
+        )?
+
+        let x_t = heme.Tensor.new([2, 5], [
+            0.2, -0.4, 0.7, -0.1, 0.9,
+            -0.6, 0.3, 0.5, -0.8, 0.1,
+        ])?
+        let y_t = heme.Tensor.new([2, 2], [0.4, -0.3, 0.2, 0.6])?
+        let z_t = heme.Tensor.new([1, 4], [0.5, -0.2, 0.8, -0.4])?
+
+        let ct = heme.Tape.new()
+        let cx = ct.var(x_t)
+        let cy = ct.var(y_t)
+        let cz = ct.var(z_t)
+        let cs1 = ct.narrow(cx, 1, 1, 3)?
+        let cs2 = ct.slice(cx, 1, 0, 3, 2)?
+        let ccat = ct.concat([cs1, cs2, cy], 1)?
+        let ccat1 = ct.concat([cy], 1)?
+        let cr = ct.reshape(ccat, [2, 2, 4])?
+        let cp = ct.permute(cr, [0, 2, 1])?
+        let ctr = ct.transpose(cp)?
+        let cbcast = ct.broadcast_to(cz, [2, 2, 4])?
+        let cprod = ct.mul(ctr, cbcast)?
+        let cl1 = ct.add(ct.sum(cprod)?, ct.sum(ct.sum_axis(cprod, 2)?)?)?
+        let cl2 = ct.add(ct.mean(cprod)?, ct.sum(ct.mean_axis(cprod, 1)?)?)?
+        let cl3 = ct.add(
+            ct.sum(ct.square(ct.softmax(cx, 1)?)?)?,
+            ct.sum(ct.square(ct.log_softmax(cx, 1)?)?)?,
+        )?
+        let c_loss = ct.add(ct.add(cl1, cl2)?, ct.add(cl3, ct.sum(ct.add(cy, ccat1)?)?)?)?
+        let c_grads = ct.backward(c_loss)?
+
+        let gt = GpuTape.new(dev)
+        let gx = gt.var(GpuTensor.from_tensor(dev, x_t)?)?
+        let gy = gt.var(GpuTensor.from_tensor(dev, y_t)?)?
+        let gz = gt.var(GpuTensor.from_tensor(dev, z_t)?)?
+        let gs1 = gt.narrow(gx, 1, 1, 3)?
+        let gs2 = gt.slice(gx, 1, 0, 3, 2)?
+        let gcat = gt.concat([gs1, gs2, gy], 1)?
+        let gcat1 = gt.concat([gy], 1)?
+        let gr = gt.reshape(gcat, [2, 2, 4])?
+        let gp = gt.permute(gr, [0, 2, 1])?
+        let gtr = gt.transpose(gp)?
+        let gbcast = gt.broadcast_to(gz, [2, 2, 4])?
+        let gprod = gt.mul(gtr, gbcast)?
+        let gl1 = gt.add(gt.sum(gprod)?, gt.sum(gt.sum_axis(gprod, 2)?)?)?
+        let gl2 = gt.add(gt.mean(gprod)?, gt.sum(gt.mean_axis(gprod, 1)?)?)?
+        let gl3 = gt.add(
+            gt.sum(gt.square(gt.softmax(gx, 1)?)?)?,
+            gt.sum(gt.square(gt.log_softmax(gx, 1)?)?)?,
+        )?
+        let g_loss = gt.add(gt.add(gl1, gl2)?, gt.add(gl3, gt.sum(gt.add(gy, gcat1)?)?)?)?
+        let g_grads = gt.backward(g_loss)?
+
+        gtt_assert_gpu_close(gt.value(gprod)?, ct.value(cprod)?, 1.0e-4)
+        gtt_assert_gpu_close(gt.value(g_loss)?, ct.value(c_loss)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gx)?, c_grads.get(cx)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gy)?, c_grads.get(cy)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gz)?, c_grads.get(cz)?, 1.0e-4)
+        // Verify single-element concat preserves its distinct intermediate gradient.
+        gtt_assert_gpu_close(g_grads.get(gcat1)?, c_grads.get(ccat1)?, 1.0e-4)
+    }
+}
+
+test "GpuTape layer_norm, rms_norm, conv2d, attention, mse, and cross_entropy match CPU Tape" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev = GpuDevice.new(GTT_REF_LIB, 0)?
+
+        // 1. layer_norm, rms_norm, attention (Full & Causal), mse, cross_entropy, cross_entropy_indices.
+        let x_t = heme.Tensor.new([2, 3, 4], [
+            0.2, -0.5, 0.8, 0.1,
+            -0.3, 0.7, -0.2, 0.9,
+            0.6, -0.4, 0.3, -0.8,
+            -0.1, 0.5, -0.6, 0.4,
+            0.9, -0.2, 0.1, -0.7,
+            -0.4, 0.3, 0.8, 0.2,
+        ])?
+        let scale_t = heme.Tensor.new([4], [1.1, 0.9, 1.2, 0.8])?
+        let bias_t = heme.Tensor.new([4], [0.1, -0.2, 0.05, 0.15])?
+        let reg_tgt = heme.Tensor.new([2, 3, 4], Vec.from_fn(24) { i =>
+            (i.to_f32() * 0.23).sin() * 0.4
+        })?
+        let soft_tgt = heme.Tensor.new([2, 3, 4], [
+            0.1, 0.2, 0.3, 0.4,
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.5, 0.5, 0.0,
+            0.25, 0.25, 0.25, 0.25,
+            0.0, 0.0, 1.0, 0.0,
+            0.2, 0.1, 0.3, 0.4,
+        ])?
+        let idx_tgt = heme.IndexTensor.new([2, 3], [3, 0, 1, 2, 2, 0])?
+        let ign_tgt = heme.IndexTensor.new([2, 3], [3, -100, 1, -100, 2, 0])?
+        let ce_opts = heme.CrossEntropyOptions {
+            ignore_index: .Some(-100),
+            label_smoothing: 0.1,
+            reduction: .Mean,
+        }
+
+        let ct = heme.Tape.new()
+        let cx = ct.var(x_t)
+        let cs = ct.var(scale_t)
+        let cb = ct.var(bias_t)
+        let cln = ct.layer_norm(cx, cs, cb, 1.0e-5)?
+        let crn = ct.rms_norm(cx, cs, 1.0e-5)?
+        let caf = ct.attention(cln, crn, cx, .Full)?
+        let cac = ct.attention(crn, cln, cx, .Causal)?
+        let cmse = ct.mse(caf, ct.const_var(reg_tgt))?
+        let cce = ct.cross_entropy(cac, ct.const_var(soft_tgt))?
+        let ccei = ct.cross_entropy_indices(caf, idx_tgt, heme.CrossEntropyOptions {})?
+        let ccew = ct.cross_entropy_indices(cac, ign_tgt, ce_opts)?
+        let c_loss = ct.add(ct.add(cmse, cce)?, ct.add(ccei, ccew)?)?
+        let c_grads = ct.backward(c_loss)?
+
+        let gt = GpuTape.new(dev)
+        let gx = gt.var(GpuTensor.from_tensor(dev, x_t)?)?
+        let gs = gt.var(GpuTensor.from_tensor(dev, scale_t)?)?
+        let gb = gt.var(GpuTensor.from_tensor(dev, bias_t)?)?
+        let gln = gt.layer_norm(gx, gs, gb, 1.0e-5)?
+        let grn = gt.rms_norm(gx, gs, 1.0e-5)?
+        let gaf = gt.attention(gln, grn, gx, .Full)?
+        let gac = gt.attention(grn, gln, gx, .Causal)?
+        let gmse = gt.mse(gaf, gt.const_var(GpuTensor.from_tensor(dev, reg_tgt)?)?)?
+        let gce = gt.cross_entropy(gac, gt.const_var(GpuTensor.from_tensor(dev, soft_tgt)?)?)?
+        let gcei = gt.cross_entropy_indices(gaf, idx_tgt)?
+        let gcew = gt.cross_entropy_indices_with(gac, ign_tgt, ce_opts)?
+        let g_loss = gt.add(gt.add(gmse, gce)?, gt.add(gcei, gcew)?)?
+        let g_grads = gt.backward(g_loss)?
+
+        gtt_assert_gpu_close(gt.value(gln)?, ct.value(cln)?, 1.0e-4)
+        gtt_assert_gpu_close(gt.value(grn)?, ct.value(crn)?, 1.0e-4)
+        gtt_assert_gpu_close(gt.value(gaf)?, ct.value(caf)?, 1.0e-4)
+        gtt_assert_gpu_close(gt.value(gac)?, ct.value(cac)?, 1.0e-4)
+        gtt_assert_gpu_close(gt.value(g_loss)?, ct.value(c_loss)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gx)?, c_grads.get(cx)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gs)?, c_grads.get(cs)?, 1.0e-4)
+        gtt_assert_gpu_close(g_grads.get(gb)?, c_grads.get(cb)?, 1.0e-4)
+
+        // Out-of-bounds sparse class index must fail cleanly.
+        let bad_idx = heme.IndexTensor.new([2, 3], [0, 1, 4, 0, 1, 2])?
+        let oob = try {
+            let _ = gt.cross_entropy_indices(gaf, bad_idx)?
+            false
+        } catch { heme.Error.OutOfBounds { .. } => true, _ => ? }
+        assert oob
+
+        // 2. conv2d and grouped/dilated/asymmetric conv2d_with forward & backward parity.
+        let img = heme.Tensor.from_vec([1, 5, 5, 4], Vec.from_fn(100) { i =>
+            let f = i.to_f32()
+            (f * 0.29).sin() * 0.7 + (f * 0.17).cos() * 0.3
+        })?
+        let k_plain = heme.Tensor.from_vec([2, 2, 4, 3], Vec.from_fn(48) { i =>
+            let f = i.to_f32()
+            (f * 0.53).cos() * 0.5 + 0.1
+        })?
+        let k_grp = heme.Tensor.from_vec([2, 3, 2, 6], Vec.from_fn(72) { i =>
+            let f = i.to_f32()
+            (f * 0.41).cos() * 0.4 - 0.1
+        })?
+        let w_asym = heme.Window.asymmetric(2, 3, 2, 1, 1, 1, 2, 1)?
+
+        let ctc = heme.Tape.new()
+        let ci = ctc.var(img)
+        let ck1 = ctc.var(k_plain)
+        let ck2 = ctc.var(k_grp)
+        let cc1 = ctc.conv2d(ci, ck1, 1, 1)?
+        let cc2 = ctc.conv2d_with(ci, ck2, w_asym, 2)?
+        let cc_loss = ctc.add(ctc.mean(ctc.square(cc1)?)?, ctc.mean(ctc.square(cc2)?)?)?
+        let cc_grads = ctc.backward(cc_loss)?
+
+        let gtc = GpuTape.new(dev)
+        let gi = gtc.var(GpuTensor.from_tensor(dev, img)?)?
+        let gk1 = gtc.var(GpuTensor.from_tensor(dev, k_plain)?)?
+        let gk2 = gtc.var(GpuTensor.from_tensor(dev, k_grp)?)?
+        let gc1 = gtc.conv2d(gi, gk1, 1, 1)?
+        let gc2 = gtc.conv2d_with(gi, gk2, w_asym, 2)?
+        let gc_loss = gtc.add(gtc.mean(gtc.square(gc1)?)?, gtc.mean(gtc.square(gc2)?)?)?
+        let gc_grads = gtc.backward(gc_loss)?
+
+        gtt_assert_gpu_close(gtc.value(gc1)?, ctc.value(cc1)?, 1.0e-4)
+        gtt_assert_gpu_close(gtc.value(gc2)?, ctc.value(cc2)?, 1.0e-4)
+        gtt_assert_gpu_close(gtc.value(gc_loss)?, ctc.value(cc_loss)?, 1.0e-4)
+        gtt_assert_gpu_close(gc_grads.get(gi)?, cc_grads.get(ci)?, 1.0e-4)
+        gtt_assert_gpu_close(gc_grads.get(gk1)?, cc_grads.get(ck1)?, 1.0e-4)
+        gtt_assert_gpu_close(gc_grads.get(gk2)?, cc_grads.get(ck2)?, 1.0e-4)
+    }
+}
+
+test "GpuTape supports data-dependent Blood if/while/for dynamic control flow matching CPU Tape" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev = GpuDevice.new(GTT_REF_LIB, 0)?
+
+        let w_pos = heme.Tensor.new([2, 2], [0.6, -0.3, 0.4, 0.7])?
+        let w_neg = heme.Tensor.new([2, 2], [-0.5, 0.4, 0.2, -0.6])?
+        let inputs: Vec<heme.Tensor> = [
+            heme.Tensor.new([1, 2], [0.8, 0.5])?,
+            heme.Tensor.new([1, 2], [-0.8, -0.5])?,
+        ]
+
+        for idx in 0..inputs.len() {
+            let x_t = inputs[idx]
+            let is_pos = idx == 0
+
+            // CPU Tape reference with dynamic `if`, `while`, and `for`.
+            let ct = heme.Tape.new()
+            let cx = ct.var(x_t)
+            let cwp = ct.var(w_pos)
+            let cwn = ct.var(w_neg)
+            let ch = if ct.value(cx)?.mean().item()? > 0.0 {
+                ct.matmul(cx, cwp)?
+            } else {
+                ct.matmul(cx, cwn)?
+            }
+            let c_steps: u64 = 0
+            while ct.value(ch)?.square().sum().item()? < 1.5 && c_steps < 4 {
+                ch = ct.mul(ch, ct.scalar(1.35))?
+                ch = ct.add(ch, ct.tanh(ch)?)?
+                c_steps += 1
+            }
+            for _ in 0..2 {
+                ch = ct.silu(ct.add(ch, ct.scalar(0.1))?)?
+            }
+            let closs = ct.sum(ct.square(ch)?)?
+            let cgrads = ct.backward(closs)?
+
+            // Eager GPU Tape inspecting live GPU values inside native Blood `if`/`while`/`for`.
+            let gt = GpuTape.new(dev)
+            let gx = gt.var(GpuTensor.from_tensor(dev, x_t)?)?
+            let gwp = gt.var(GpuTensor.from_tensor(dev, w_pos)?)?
+            let gwn = gt.var(GpuTensor.from_tensor(dev, w_neg)?)?
+            let gh = if gt.value(gt.mean(gx)?)?.item()? > 0.0 {
+                gt.matmul(gx, gwp)?
+            } else {
+                gt.matmul(gx, gwn)?
+            }
+            let g_steps: u64 = 0
+            while gt.value(gt.sum(gt.square(gh)?)?)?.item()? < 1.5 && g_steps < 4 {
+                gh = gt.mul(gh, gt.scalar(1.35))?
+                gh = gt.add(gh, gt.tanh(gh)?)?
+                g_steps += 1
+            }
+            for _ in 0..2 {
+                gh = gt.silu(gt.add(gh, gt.scalar(0.1))?)?
+            }
+            let gloss = gt.sum(gt.square(gh)?)?
+            let ggrads = gt.backward(gloss)?
+
+            assert g_steps == c_steps
+            gtt_assert_gpu_close(gt.value(gloss)?, ct.value(closs)?, 1.0e-4)
+            gtt_assert_gpu_close(ggrads.get(gx)?, cgrads.get(cx)?, 1.0e-4)
+            if is_pos {
+                assert ggrads.has(gwp) && !ggrads.has(gwn)
+                gtt_assert_gpu_close(ggrads.get(gwp)?, cgrads.get(cwp)?, 1.0e-4)
+            } else {
+                assert !ggrads.has(gwp) && ggrads.has(gwn)
+                gtt_assert_gpu_close(ggrads.get(gwn)?, cgrads.get(cwn)?, 1.0e-4)
+            }
+        }
+    }
+}
+
+priv fn gtt_cpu_linear_grads(
+    params: [heme.Tensor],
+    x_data: heme.Tensor,
+    y_data: heme.Tensor,
+) -> (Vec<heme.Var>, heme.TapeGrads) fails { heme.Error } {
+    let t = heme.Tape.new()
+    let vs = t.vars(params)
+    let tx = t.const_var(x_data)
+    let ty = t.const_var(y_data)
+    let pred = t.add(t.matmul(tx, vs[0])?, vs[1])?
+    let loss = t.mse(pred, ty)?
+    let grads = t.backward(loss)?
+    (move vs, move grads)
+}
+
+priv fn gtt_gpu_linear_grads(
+    dev: GpuDevice,
+    params: [GpuTensor],
+    x_gpu: GpuTensor,
+    y_gpu: GpuTensor,
+) -> (Vec<GpuVar>, GpuTapeGrads) needs { Native } fails { Error, heme.Error } {
+    let t = GpuTape.new(dev)
+    let vs = t.vars(params)?
+    let tx = t.const_var(x_gpu)?
+    let ty = t.const_var(y_gpu)?
+    let pred = t.add(t.matmul(tx, vs[0])?, vs[1])?
+    let loss = t.mse(pred, ty)?
+    let grads = t.backward(loss)?
+    (move vs, move grads)
+}
+
+test "GpuSgd and GpuAdam match CPU EagerSgd/EagerAdam and reject NonFinite atomically" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev = GpuDevice.with_options(
+            GTT_REF_LIB, 0, SessionOptions { enable_buffer_pool: true },
+        )?
+
+        let w_init = heme.Tensor.new([2, 3], [0.4, -0.3, 0.6, -0.2, 0.5, -0.7])?
+        let b_init = heme.Tensor.new([3], [0.1, -0.2, 0.3])?
+        let x_data = heme.Tensor.new([2, 2], [1.0, -0.5, 0.25, 0.75])?
+        let y_data = heme.Tensor.new([2, 3], [0.5, -0.1, 0.8, -0.4, 0.6, 0.2])?
+        let x_gpu = GpuTensor.from_tensor(dev, x_data)?
+        let y_gpu = GpuTensor.from_tensor(dev, y_data)?
+
+        // 1. GpuSgd (momentum + nesterov + weight_decay) vs CPU EagerSgd.
+        let sgd_cfg = heme.EagerSgdConfig {
+            lr: 0.08,
+            momentum: 0.85,
+            weight_decay: 0.02,
+            nesterov: true,
+        }
+        let cpu_sgd = heme.EagerSgd.new(sgd_cfg)?
+        let gpu_sgd = GpuSgd.new(dev, sgd_cfg)?
+        assert gpu_sgd.lr() == 0.08 && gpu_sgd.step_count() == 0 && gpu_sgd.device() == dev
+
+        let cpu_sgd_p: Vec<heme.Tensor> = [w_init.clone(), b_init.clone()]
+        let gpu_sgd_p: Vec<GpuTensor> = [
+            GpuTensor.from_tensor(dev, w_init)?,
+            GpuTensor.from_tensor(dev, b_init)?,
+        ]
+        for _ in 0..5 {
+            let (cvs, cgrads) = gtt_cpu_linear_grads(cpu_sgd_p, x_data, y_data)?
+            cpu_sgd.step(mut cpu_sgd_p, cvs, cgrads)?
+            let (gvs, ggrads) = gtt_gpu_linear_grads(dev, gpu_sgd_p, x_gpu, y_gpu)?
+            gpu_sgd.step(mut gpu_sgd_p, gvs, ggrads)?
+        }
+        assert gpu_sgd.step_count() == 5
+        gtt_assert_gpu_close(gpu_sgd_p[0], cpu_sgd_p[0], 1.0e-4)
+        gtt_assert_gpu_close(gpu_sgd_p[1], cpu_sgd_p[1], 1.0e-4)
+
+        // Atomic NonFinite rejection on GpuSgd leaves BOTH params and velocities unchanged.
+        let sgd_snap0 = gpu_sgd_p[0].to_tensor()
+        let sgd_snap1 = gpu_sgd_p[1].to_tensor()
+        let t_bad_sgd = GpuTape.new(dev)
+        let bad_sv = t_bad_sgd.vars(gpu_sgd_p)?
+        let bad_sloss = t_bad_sgd.add(
+            t_bad_sgd.sum(t_bad_sgd.mul(bad_sv[0], t_bad_sgd.scalar(std.f32.INFINITY))?)?,
+            t_bad_sgd.sum(bad_sv[1])?,
+        )?
+        let bad_sgrads = t_bad_sgd.backward(bad_sloss)?
+        let sgd_rejected = try {
+            gpu_sgd.step(mut gpu_sgd_p, bad_sv, bad_sgrads)?
+            false
+        } catch { Error.NonFinite => true, _ => ? }
+        assert sgd_rejected
+        assert gpu_sgd.step_count() == 5
+        assert gpu_sgd_p[0].to_tensor().data().eq(sgd_snap0.data())
+        assert gpu_sgd_p[1].to_tensor().data().eq(sgd_snap1.data())
+
+        // Subsequent valid step still matches CPU EagerSgd (proving velocity buffers were intact).
+        let (cvs6, cgrads6) = gtt_cpu_linear_grads(cpu_sgd_p, x_data, y_data)?
+        cpu_sgd.step(mut cpu_sgd_p, cvs6, cgrads6)?
+        let (gvs6, ggrads6) = gtt_gpu_linear_grads(dev, gpu_sgd_p, x_gpu, y_gpu)?
+        gpu_sgd.step(mut gpu_sgd_p, gvs6, ggrads6)?
+        assert gpu_sgd.step_count() == 6
+        gtt_assert_gpu_close(gpu_sgd_p[0], cpu_sgd_p[0], 1.0e-4)
+        gtt_assert_gpu_close(gpu_sgd_p[1], cpu_sgd_p[1], 1.0e-4)
+
+        gpu_sgd.set_lr(0.0)?
+        assert gpu_sgd.lr() == 0.0
+        gpu_sgd.reset()
+        assert gpu_sgd.step_count() == 0
+        assert (try GpuSgd.new(dev, heme.EagerSgdConfig { lr: 0.0 })) is .Err(.InvalidHyperparameter)
+
+        // 2. GpuAdam (AdamW + amsgrad) vs CPU EagerAdam.
+        let adam_cfg = heme.EagerAdamConfig {
+            lr: 0.05,
+            beta1: 0.9,
+            beta2: 0.99,
+            epsilon: 1.0e-8,
+            weight_decay: 0.03,
+            amsgrad: true,
+        }
+        let cpu_adam = heme.EagerAdam.new(adam_cfg)?
+        let gpu_adam = GpuAdam.new(dev, adam_cfg)?
+        assert gpu_adam.lr() == 0.05 && gpu_adam.step_count() == 0 && gpu_adam.device() == dev
+
+        let cpu_adam_p: Vec<heme.Tensor> = [w_init.clone(), b_init.clone()]
+        let gpu_adam_p: Vec<GpuTensor> = [
+            GpuTensor.from_tensor(dev, w_init)?,
+            GpuTensor.from_tensor(dev, b_init)?,
+        ]
+        for _ in 0..6 {
+            let (cvs, cgrads) = gtt_cpu_linear_grads(cpu_adam_p, x_data, y_data)?
+            cpu_adam.step(mut cpu_adam_p, cvs, cgrads)?
+            let (gvs, ggrads) = gtt_gpu_linear_grads(dev, gpu_adam_p, x_gpu, y_gpu)?
+            gpu_adam.step(mut gpu_adam_p, gvs, ggrads)?
+        }
+        assert gpu_adam.step_count() == 6
+        gtt_assert_gpu_close(gpu_adam_p[0], cpu_adam_p[0], 1.0e-4)
+        gtt_assert_gpu_close(gpu_adam_p[1], cpu_adam_p[1], 1.0e-4)
+
+        // Atomic NonFinite rejection on GpuAdam leaves params AND m/v/vmax moments untouched.
+        let adam_snap0 = gpu_adam_p[0].to_tensor()
+        let adam_snap1 = gpu_adam_p[1].to_tensor()
+        let t_bad_adam = GpuTape.new(dev)
+        let bad_av = t_bad_adam.vars(gpu_adam_p)?
+        let bad_aloss = t_bad_adam.add(
+            t_bad_adam.sum(t_bad_adam.mul(bad_av[0], t_bad_adam.scalar(std.f32.INFINITY))?)?,
+            t_bad_adam.sum(bad_av[1])?,
+        )?
+        let bad_agrads = t_bad_adam.backward(bad_aloss)?
+        let adam_rejected = try {
+            gpu_adam.step(mut gpu_adam_p, bad_av, bad_agrads)?
+            false
+        } catch { Error.NonFinite => true, _ => ? }
+        assert adam_rejected
+        assert gpu_adam.step_count() == 6
+        assert gpu_adam_p[0].to_tensor().data().eq(adam_snap0.data())
+        assert gpu_adam_p[1].to_tensor().data().eq(adam_snap1.data())
+
+        // Subsequent valid step still matches CPU EagerAdam (proving m/v/vmax state was intact).
+        let (cvs7, cgrads7) = gtt_cpu_linear_grads(cpu_adam_p, x_data, y_data)?
+        cpu_adam.step(mut cpu_adam_p, cvs7, cgrads7)?
+        let (gvs7, ggrads7) = gtt_gpu_linear_grads(dev, gpu_adam_p, x_gpu, y_gpu)?
+        gpu_adam.step(mut gpu_adam_p, gvs7, ggrads7)?
+        assert gpu_adam.step_count() == 7
+        gtt_assert_gpu_close(gpu_adam_p[0], cpu_adam_p[0], 1.0e-4)
+        gtt_assert_gpu_close(gpu_adam_p[1], cpu_adam_p[1], 1.0e-4)
+
+        gpu_adam.set_lr(0.0)?
+        assert gpu_adam.lr() == 0.0
+        gpu_adam.reset()
+        assert gpu_adam.step_count() == 0
+        assert (try GpuAdam.new(dev, heme.EagerAdamConfig { beta1: 1.0 }))
+            is .Err(.InvalidHyperparameter)
+    }
+}
+
+test "end-to-end dynamic-control-flow GPU training with GpuTape and GpuAdam matches CPU" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev = GpuDevice.new(GTT_REF_LIB, 0)?
+
+        let xs: Vec<heme.Tensor> = [
+            heme.Tensor.new([1, 2], [1.0, 0.5])?,
+            heme.Tensor.new([1, 2], [0.5, -1.0])?,
+            heme.Tensor.new([1, 2], [-1.0, 0.5])?,
+            heme.Tensor.new([1, 2], [-0.5, -1.0])?,
+        ]
+        let ys: Vec<heme.Tensor> = [
+            heme.Tensor.new([1, 1], [2.0])?,
+            heme.Tensor.new([1, 1], [2.5])?,
+            heme.Tensor.new([1, 1], [2.0])?,
+            heme.Tensor.new([1, 1], [-3.0])?,
+        ]
+        let xs_gpu: Vec<GpuTensor> = [GpuTensor.from_tensor(dev, x)? for x in xs]
+        let ys_gpu: Vec<GpuTensor> = [GpuTensor.from_tensor(dev, y)? for y in ys]
+
+        let rng = std.rand.seeded(42)
+        let init_params: Vec<heme.Tensor> = [
+            heme.Initializer.GlorotUniform.sample([2, 3], mut rng)?,
+            heme.Tensor.zeros([3])?,
+            heme.Initializer.GlorotUniform.sample([2, 3], mut rng)?,
+            heme.Tensor.zeros([3])?,
+            heme.Initializer.GlorotUniform.sample([3, 1], mut rng)?,
+            heme.Tensor.zeros([1])?,
+        ]
+
+        let cpu_params: Vec<heme.Tensor> = [p.clone() for p in init_params]
+        let gpu_params: Vec<GpuTensor> = [GpuTensor.from_tensor(dev, p)? for p in init_params]
+
+        let cfg = heme.EagerAdamConfig { lr: 0.08, weight_decay: 0.001 }
+        let cpu_opt = heme.EagerAdam.new(cfg)?
+        let gpu_opt = GpuAdam.new(dev, cfg)?
+
+        let first_gpu_loss: f32 = 0.0
+        let last_gpu_loss: f32 = 0.0
+
+        for epoch in 0..12 {
+            let epoch_loss: f32 = 0.0
+            for sample in 0..xs.len() {
+                // CPU step.
+                let ct = heme.Tape.new()
+                let cvs = ct.vars(cpu_params)
+                let cx = ct.const_var(xs[sample])
+                let cy = ct.const_var(ys[sample])
+                let c_pos = ct.value(cx)?.data()[0] >= 0.0
+                let ch = if c_pos {
+                    ct.tanh(ct.add(ct.matmul(cx, cvs[0])?, cvs[1])?)?
+                } else {
+                    ct.tanh(ct.add(ct.matmul(cx, cvs[2])?, cvs[3])?)?
+                }
+                let cpred = ct.add(ct.matmul(ch, cvs[4])?, cvs[5])?
+                let closs = ct.mse(cpred, cy)?
+                let cgrads = ct.backward(closs)?
+                cpu_opt.step(mut cpu_params, cvs, cgrads)?
+
+                // GPU step with dynamic routing based on live GPU tensor value.
+                let gt = GpuTape.new(dev)
+                let gvs = gt.vars(gpu_params)?
+                let gx = gt.const_var(xs_gpu[sample])?
+                let gy = gt.const_var(ys_gpu[sample])?
+                let g_pos = gt.value(gx)?.to_tensor().data()[0] >= 0.0
+                let gh = if g_pos {
+                    gt.tanh(gt.add(gt.matmul(gx, gvs[0])?, gvs[1])?)?
+                } else {
+                    gt.tanh(gt.add(gt.matmul(gx, gvs[2])?, gvs[3])?)?
+                }
+                let gpred = gt.add(gt.matmul(gh, gvs[4])?, gvs[5])?
+                let gloss = gt.mse(gpred, gy)?
+                epoch_loss += gt.value(gloss)?.item()?
+                let ggrads = gt.backward(gloss)?
+                if g_pos {
+                    assert ggrads.has(gvs[0]) && !ggrads.has(gvs[2])
+                } else {
+                    assert !ggrads.has(gvs[0]) && ggrads.has(gvs[2])
+                }
+                gpu_opt.step(mut gpu_params, gvs, ggrads)?
+            }
+            if epoch == 0 { first_gpu_loss = epoch_loss }
+            if epoch == 11 { last_gpu_loss = epoch_loss }
+        }
+
+        assert last_gpu_loss < first_gpu_loss
+        for i in 0..cpu_params.len() {
+            gtt_assert_gpu_close(gpu_params[i], cpu_params[i], 1.0e-4)
+        }
+    }
+}
+
+test "GpuTape and optimizers handle leaf-scalar backward, FP16 storage, no-grad steps, and lr=0 NonFinite" {
+    provide { Native } {
+        if !gtt_has_backend(GTT_REF_LIB)? { return }
+        let dev0 = GpuDevice.new(GTT_REF_LIB, 0)?
+        let dev1 = GpuDevice.new(GTT_REF_LIB, 1)?
+
+        // 1. Differentiating a leaf scalar directly returns gradient 1.0.
+        let t_leaf = GpuTape.new(dev0)
+        let s_var = t_leaf.var(GpuTensor.scalar(dev0, 4.5)?)?
+        let g_leaf = t_leaf.backward(s_var)?
+        assert (g_leaf.get(s_var)?.item()? - 1.0).abs() < 1.0e-6
+
+        // 2. Native F16 storage + Fp16 math mode on GpuDevice works end-to-end on GpuTape.
+        let dev_f16 = GpuDevice.with_options(
+            GTT_REF_LIB,
+            0,
+            SessionOptions { math_mode: .Fp16, enable_buffer_pool: true, storage_dtype: .F16 },
+        )?
+        let a = heme.Tensor.new([2, 2], [1.0, -0.5, 0.25, 1.5])?
+        let b = heme.Tensor.new([2, 2], [0.5, 1.0, -0.75, 0.25])?
+        let t16 = GpuTape.new(dev_f16)
+        let ga = t16.var(GpuTensor.from_tensor(dev_f16, a)?)?
+        let gb = t16.var(GpuTensor.from_tensor(dev_f16, b)?)?
+        let gl = t16.sum(t16.relu(t16.matmul(ga, gb)?)?)?
+        let g16 = t16.backward(gl)?
+
+        let tc = heme.Tape.new()
+        let ca = tc.var(a)
+        let cb = tc.var(b)
+        let cl = tc.sum(tc.relu(tc.matmul(ca, cb)?)?)?
+        let gc = tc.backward(cl)?
+        gtt_assert_gpu_close(t16.value(gl)?, tc.value(cl)?, 0.02)
+        gtt_assert_gpu_close(g16.get(ga)?, gc.get(ca)?, 0.02)
+        gtt_assert_gpu_close(g16.get(gb)?, gc.get(cb)?, 0.02)
+
+        // 3. Plain GpuSgd (momentum=0), zero-active-grad step, lr=0 NonFinite rejection, cross-device check.
+        let plain_sgd = GpuSgd.new(dev0, heme.EagerSgdConfig { lr: 0.1 })?
+        let p0 = GpuTensor.from_tensor(dev0, heme.Tensor.new([2], [1.0, -2.0])?)?
+        let p_vec: Vec<GpuTensor> = [p0.clone()]
+
+        // Step where the tracked var did not contribute to the differentiated loss -> no-op, step_count += 1.
+        let t_unused = GpuTape.new(dev0)
+        let v_unused = t_unused.var(p_vec[0])?
+        let v_other = t_unused.var(GpuTensor.scalar(dev0, 3.0)?)?
+        let g_unused = t_unused.backward(t_unused.square(v_other)?)?
+        assert !g_unused.has(v_unused)
+        plain_sgd.step(mut p_vec, [v_unused], g_unused)?
+        assert plain_sgd.step_count() == 1
+        assert p_vec[0].to_tensor().data().eq([1.0, -2.0])
+
+        // Even at lr == 0.0, a NonFinite gradient must still fail Error.NonFinite atomically.
+        plain_sgd.set_lr(0.0)?
+        let t_inf = GpuTape.new(dev0)
+        let v_inf = t_inf.var(p_vec[0])?
+        let g_inf = t_inf.backward(t_inf.sum(t_inf.mul(v_inf, t_inf.scalar(std.f32.INFINITY))?)?)?
+        let rejected_zero_lr = try {
+            plain_sgd.step(mut p_vec, [v_inf], g_inf)?
+            false
+        } catch { Error.NonFinite => true, _ => ? }
+        assert rejected_zero_lr && plain_sgd.step_count() == 1
+
+        // Cross-device parameter passed to optimizer on dev1 must fail Error.InvalidPlan.
+        let opt_dev1 = GpuAdam.new(dev1, heme.EagerAdamConfig { lr: 0.01 })?
+        let cross_dev = try {
+            opt_dev1.step(mut p_vec, [v_unused], g_unused)?
+            false
+        } catch { Error.InvalidPlan => true, _ => ? }
+        assert cross_dev
+    }
+}
