@@ -6,6 +6,7 @@
 #include "gemm.hpp"
 #include "gemm_lt.cuh"
 #include "graph_cache.hpp"
+#include "nccl.cuh"
 #include <cstring>
 
 namespace heme {
@@ -13,6 +14,7 @@ namespace heme {
 struct Cuda {
     static constexpr unsigned num_streams = 4;
     static constexpr uint32_t max_mlp2_parts = 48;
+    static constexpr size_t max_stage_floats = 4ULL * 1024 * 1024;
 
     struct ForwardMask {
         uint64_t count = 0;
@@ -37,6 +39,10 @@ struct Cuda {
     HostValidation *host_val = nullptr;
     HostValidation *dev_val = nullptr;
     bool mapped_val = false;
+    float *host_stage = nullptr;
+    size_t host_stage_floats = 0;
+    cudaEvent_t prof_ev0 = nullptr;
+    cudaEvent_t prof_ev1 = nullptr;
     GraphCache graph_cache{};
     std::vector<ForwardMask> forward_masks;
 
@@ -159,7 +165,10 @@ struct Cuda {
     ~Cuda() {
         if (stream) cudaStreamSynchronize(stream);
         graph_cache.destroy();
+        if (prof_ev1) cudaEventDestroy(prof_ev1);
+        if (prof_ev0) cudaEventDestroy(prof_ev0);
         for (cudaEvent_t ev : event_pool) cudaEventDestroy(ev);
+        if (host_stage) cudaFreeHost(host_stage);
         if (mlp2_scratch) cudaFree(mlp2_scratch);
         if (dev_val && !mapped_val) cudaFree(dev_val);
         if (host_val) cudaFreeHost(host_val);
@@ -200,12 +209,53 @@ struct Cuda {
     int allocate(float **ptr, size_t n) { return status(cudaMalloc(ptr, n * sizeof(float))); }
     void release(float *ptr) { cudaFree(ptr); }
 
+    void ensure_host_stage(size_t needed_floats) {
+        const size_t want = needed_floats < max_stage_floats ? needed_floats : max_stage_floats;
+        if (want == 0 || host_stage_floats >= want) return;
+        float *buf = nullptr;
+        if (cudaHostAlloc(&buf, want * sizeof(float), cudaHostAllocDefault) == cudaSuccess && buf) {
+            if (host_stage) cudaFreeHost(host_stage);
+            host_stage = buf;
+            host_stage_floats = want;
+        } else {
+            cudaGetLastError();
+        }
+    }
+
     int write(float *dst, const float *src, size_t n) {
+        if (n == 0) return HE_OK;
+        ensure_host_stage(n);
+        if (host_stage && host_stage_floats > 0) {
+            size_t off = 0;
+            while (off < n) {
+                const size_t chunk = (n - off) < host_stage_floats ? (n - off) : host_stage_floats;
+                std::memcpy(host_stage, src + off, chunk * sizeof(float));
+                HE_TRY(status(cudaMemcpyAsync(
+                    dst + off, host_stage, chunk * sizeof(float), cudaMemcpyHostToDevice, stream)));
+                HE_TRY(sync());
+                off += chunk;
+            }
+            return HE_OK;
+        }
         HE_TRY(status(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyHostToDevice, stream)));
         return sync();
     }
 
     int read(const float *src, float *dst, size_t n) {
+        if (n == 0) return HE_OK;
+        ensure_host_stage(n);
+        if (host_stage && host_stage_floats > 0) {
+            size_t off = 0;
+            while (off < n) {
+                const size_t chunk = (n - off) < host_stage_floats ? (n - off) : host_stage_floats;
+                HE_TRY(status(cudaMemcpyAsync(
+                    host_stage, src + off, chunk * sizeof(float), cudaMemcpyDeviceToHost, stream)));
+                HE_TRY(sync());
+                std::memcpy(dst + off, host_stage, chunk * sizeof(float));
+                off += chunk;
+            }
+            return HE_OK;
+        }
         HE_TRY(status(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToHost, stream)));
         return sync();
     }
@@ -682,6 +732,29 @@ struct Cuda {
 
     int execute_forward_full(const Slot *slots, uint64_t count) {
         return execute_schedule(slots, count, false, false, nullptr, 0, 0, 0);
+    }
+
+    int begin_profile(const Slot *slots, uint64_t count) {
+        return ensure_cast_scratch_for(slots, count);
+    }
+
+    int profile_step(const Slot *, uint64_t, const HemeSpec &s,
+                     const float *a, const float *b, const float *c, float *out,
+                     uint64_t *elapsed_ns) {
+        if (!prof_ev0) HE_TRY(status(cudaEventCreate(&prof_ev0)));
+        if (!prof_ev1) HE_TRY(status(cudaEventCreate(&prof_ev1)));
+        HE_TRY(status(cudaEventRecord(prof_ev0, stream)));
+        HE_TRY(compute_on(stream, 0, s, a, b, c, out));
+        HE_TRY(status(cudaEventRecord(prof_ev1, stream)));
+        HE_TRY(status(cudaEventSynchronize(prof_ev1)));
+        float ms = 0.0f;
+        HE_TRY(status(cudaEventElapsedTime(&ms, prof_ev0, prof_ev1)));
+        *elapsed_ns = ms > 0.0f ? static_cast<uint64_t>(ms * 1.0e6f + 0.5f) : 0ULL;
+        return HE_OK;
+    }
+
+    static int allreduce_mean(Cuda **runtimes, float **buffers, size_t world_size, uint64_t count) {
+        return nccl_allreduce_mean(runtimes, buffers, world_size, count);
     }
 
     int execute_train(const Slot *slots, uint64_t size,

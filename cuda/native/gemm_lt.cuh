@@ -12,7 +12,8 @@ namespace heme {
 enum LtEpilogue : uint8_t {
     LT_EPI_NONE = 0,
     LT_EPI_BIAS = 1,
-    LT_EPI_RELU_BIAS = 2
+    LT_EPI_RELU_BIAS = 2,
+    LT_EPI_GELU_BIAS = 3
 };
 
 // Multi-stream cuBLASLt dispatcher supporting PedanticF32, Tf32, Fp16, and Bf16 math modes.
@@ -85,9 +86,9 @@ class CublasLtEngine {
         cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_a, sizeof(op_a));
 
         if (key.epi != LT_EPI_NONE) {
-            const cublasLtEpilogue_t epi = key.epi == LT_EPI_RELU_BIAS
-                                               ? CUBLASLT_EPILOGUE_RELU_BIAS
-                                               : CUBLASLT_EPILOGUE_BIAS;
+            cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+            if (key.epi == LT_EPI_RELU_BIAS) epi = CUBLASLT_EPILOGUE_RELU_BIAS;
+            else if (key.epi == LT_EPI_GELU_BIAS) epi = CUBLASLT_EPILOGUE_GELU_BIAS;
             cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
             cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
             const cudaDataType_t bias_dtype = CUDA_R_32F;
@@ -254,6 +255,10 @@ public:
     bool uses_low_precision_cast() const {
         const uint32_t em = resolve_mode();
         return em == HE_MATH_FP16 || em == HE_MATH_BF16;
+    }
+
+    bool allows_approx_gelu() const {
+        return resolve_mode() != HE_MATH_PEDANTIC_F32;
     }
 
     // Pre-grow reusable FP16/BF16 cast scratch buffers outside CUDA Graph capture.

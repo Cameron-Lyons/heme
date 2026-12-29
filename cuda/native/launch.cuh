@@ -198,29 +198,175 @@ inline void launch_layernorm_bwd_dgb_vec4(
     layernorm_bwd_dgb_kernel<<<grid, block, 0, stream>>>(rows, quads, dy, norm, dgamma, dbeta);
 }
 
+inline void launch_rmsnorm_full_vec4(
+    cudaStream_t stream, uint64_t rows, uint64_t cols, const float *x, const float *eps,
+    const float *scale,
+    float *sq_out, float *mean_sq_out, float *stab_out,
+    float *inv_rms_out, float *norm_out, float *out) {
+    const uint64_t quads = cols >> 2;
+    if (cols <= 128) {
+        const dim3 block(32, 4);
+        const unsigned grid = grid_size((rows + 3) / 4);
+        rmsnorm_full_vec4_warp_kernel<1><<<grid, block, 0, stream>>>(
+            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
+    } else if (cols <= 256) {
+        const dim3 block(32, 4);
+        const unsigned grid = grid_size((rows + 3) / 4);
+        rmsnorm_full_vec4_warp_kernel<2><<<grid, block, 0, stream>>>(
+            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
+    } else if (cols <= 512) {
+        rmsnorm_full_vec4_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
+            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
+    } else if (cols <= 1024) {
+        rmsnorm_full_vec4_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
+            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
+    } else {
+        rmsnorm_full_vec4_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
+            rows, quads, x, eps, scale, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
+    }
+}
+
+inline void launch_rmsnorm_bwd_dx_vec4(
+    cudaStream_t stream, uint64_t rows, uint64_t cols, const float *dy,
+    const float *norm, const float *inv_rms, const float *scale, float *dx) {
+    const uint64_t quads = cols >> 2;
+    if (cols <= 128) {
+        const dim3 block(32, 4);
+        const unsigned grid = grid_size((rows + 3) / 4);
+        rmsnorm_bwd_dx_warp_kernel<1><<<grid, block, 0, stream>>>(
+            rows, quads, dy, norm, inv_rms, scale, dx);
+    } else if (cols <= 256) {
+        const dim3 block(32, 4);
+        const unsigned grid = grid_size((rows + 3) / 4);
+        rmsnorm_bwd_dx_warp_kernel<2><<<grid, block, 0, stream>>>(
+            rows, quads, dy, norm, inv_rms, scale, dx);
+    } else if (cols <= 512) {
+        rmsnorm_bwd_dx_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
+            rows, quads, dy, norm, inv_rms, scale, dx);
+    } else if (cols <= 1024) {
+        rmsnorm_bwd_dx_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
+            rows, quads, dy, norm, inv_rms, scale, dx);
+    } else {
+        rmsnorm_bwd_dx_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
+            rows, quads, dy, norm, inv_rms, scale, dx);
+    }
+}
+
 inline void launch_flash_attn_fwd(
-    cudaStream_t stream, uint32_t B, uint32_t H, uint32_t Tq, uint32_t Tk, uint32_t Dh,
-    bool interleaved, const float *Q, const float *K, const float *V,
-    const float *scale_ptr, const float *mask, uint32_t mask_rows, float *O) {
+    cudaStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
+    uint32_t Dh, bool interleaved, const float *Q, const float *K, const float *V,
+    const float *scale_ptr, const float *mask, uint32_t mask_rows,
+    float *O, float *LSE = nullptr) {
     const dim3 block(32, 4);
-    const dim3 grid(grid_size((Tq + 15) / 16), grid_size(H), grid_size(B));
+    const uint32_t br = (Dh == 128) ? 8u : 16u;
+    const dim3 grid(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
     if (Dh == 32) {
         if (interleaved) {
             flash_attn_fwd_kernel<32, true><<<grid, block, 0, stream>>>(
-                B, H, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
         } else {
             flash_attn_fwd_kernel<32, false><<<grid, block, 0, stream>>>(
-                B, H, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
         }
     } else if (Dh == 64) {
         if (interleaved) {
             flash_attn_fwd_kernel<64, true><<<grid, block, 0, stream>>>(
-                B, H, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
         } else {
             flash_attn_fwd_kernel<64, false><<<grid, block, 0, stream>>>(
-                B, H, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
+        }
+    } else if (Dh == 128) {
+        if (interleaved) {
+            flash_attn_fwd_kernel<128, true><<<grid, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
+        } else {
+            flash_attn_fwd_kernel<128, false><<<grid, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE);
         }
     }
+}
+
+inline void launch_flash_attn_bwd(
+    cudaStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
+    uint32_t Dh, bool interleaved,
+    const float *Q, const float *K, const float *V, const float *O, const float *dO,
+    const float *scale_ptr, const float *mask, uint32_t mask_rows,
+    const float *lse_in, float *lse_scratch, float *D_scratch,
+    float *dQ, float *dK, float *dV) {
+    const dim3 block(32, 4);
+    const uint32_t br = (Dh == 128) ? 8u : 16u;
+    const uint32_t bc = (Dh == 128) ? 8u : 16u;
+    const dim3 grid_dq(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
+    const dim3 grid_dkv(grid_size((Tk + bc - 1u) / bc), grid_size(Hkv), grid_size(B));
+    const float *lse_for_dkv = lse_in ? lse_in : lse_scratch;
+    if (Dh == 32) {
+        if (interleaved) {
+            flash_attn_bwd_dq_kernel<32, true><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_kernel<32, true><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        } else {
+            flash_attn_bwd_dq_kernel<32, false><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_kernel<32, false><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        }
+    } else if (Dh == 64) {
+        if (interleaved) {
+            flash_attn_bwd_dq_kernel<64, true><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_kernel<64, true><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        } else {
+            flash_attn_bwd_dq_kernel<64, false><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_kernel<64, false><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        }
+    } else if (Dh == 128) {
+        if (interleaved) {
+            flash_attn_bwd_dq_kernel<128, true><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_kernel<128, true><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        } else {
+            flash_attn_bwd_dq_kernel<128, false><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_kernel<128, false><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        }
+    }
+}
+
+inline void launch_implicit_gemm_conv2d(
+    cudaStream_t stream,
+    uint64_t B, uint64_t H, uint64_t W, uint64_t C_in,
+    uint64_t out_h, uint64_t out_w, uint64_t C_out,
+    uint64_t kh, uint64_t kw,
+    uint64_t stride_h, uint64_t stride_w,
+    uint64_t pad_h, uint64_t pad_w,
+    uint64_t dil_h, uint64_t dil_w,
+    const float *x, const float *weight, const float *bias, float *out) {
+    const uint64_t M = B * out_h * out_w;
+    const dim3 block(16, 16);
+    const dim3 grid(grid_size((C_out + 31u) / 32u), grid_size((M + 31u) / 32u));
+    implicit_gemm_conv2d_kernel<<<grid, block, 0, stream>>>(
+        B, H, W, C_in, out_h, out_w, C_out, kh, kw,
+        stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
+        x, weight, bias, out);
 }
 
 inline void launch_reduce_strided_vec4(cudaStream_t stream, uint64_t outer_count, uint64_t cols,

@@ -8,6 +8,7 @@
 #include "kernels/softmax.cuh"
 #include "kernels/layernorm.cuh"
 #include "kernels/attention.cuh"
+#include "kernels/conv.cuh"
 #include "kernels/fused.cuh"
 #include "kernels/mlp2.cuh"
 #include "kernels/optimizer.cuh"

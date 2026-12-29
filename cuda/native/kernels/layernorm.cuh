@@ -408,4 +408,252 @@ __global__ void layernorm_bwd_dgb_kernel(uint64_t rows, uint64_t quads,
     }
 }
 
+// --- Fused RMSNorm forward and backward kernels ---
+
+// Single-pass zero-barrier warp RMSNorm for cols <= 256 (Quads = 1 or 2, blockDim = (32, 4)).
+template <unsigned Quads>
+__global__ void rmsnorm_full_vec4_warp_kernel(
+    uint64_t rows, uint64_t quads,
+    const float * __restrict__ x, const float * __restrict__ eps_ptr,
+    const float * __restrict__ scale,
+    float * __restrict__ sq_out, float * __restrict__ mean_sq_out,
+    float * __restrict__ stab_out, float * __restrict__ inv_rms_out,
+    float * __restrict__ norm_out, float * __restrict__ out) {
+#ifndef __CUDACC__
+    __shared__ float host_fscratch[block_size];
+#else
+    float *host_fscratch = nullptr;
+#endif
+    const uint64_t cols = quads << 2;
+    const float inv_cols = 1.0f / float(cols);
+    const float eps = *eps_ptr;
+    const float4 * __restrict__ px = reinterpret_cast<const float4 *>(x);
+    const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(scale);
+    float4 * __restrict__ osq = sq_out ? reinterpret_cast<float4 *>(sq_out) : nullptr;
+    float4 * __restrict__ on = norm_out ? reinterpret_cast<float4 *>(norm_out) : nullptr;
+    float4 * __restrict__ dst = reinterpret_cast<float4 *>(out);
+
+    for (uint64_t base_row = uint64_t(blockIdx.x) * blockDim.y; base_row < rows;
+         base_row += uint64_t(gridDim.x) * blockDim.y) {
+        const uint64_t row = base_row + threadIdx.y;
+        const bool active = row < rows;
+        const uint64_t rbase = row * quads;
+        float4 vals[Quads]{};
+        float vsum = 0.0f;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * warp_size;
+            if (active && q < quads) {
+                const float4 v = ldg4(&px[rbase + q]);
+                vals[k] = v;
+                const float4 s2v = {v.x * v.x, v.y * v.y, v.z * v.z, v.w * v.w};
+                if (osq) osq[rbase + q] = s2v;
+                vsum += (s2v.x + s2v.y) + (s2v.z + s2v.w);
+            }
+        }
+        const float total_vsum = combine_subwarp<float, false, warp_size>(vsum, host_fscratch);
+        const float mean_sq = total_vsum * inv_cols;
+        const float stab = mean_sq + eps;
+        const float inv_rms = 1.0f / sqrtf(stab);
+
+        if (active && threadIdx.x == 0) {
+            if (mean_sq_out) mean_sq_out[row] = mean_sq;
+            if (stab_out) stab_out[row] = stab;
+            if (inv_rms_out) inv_rms_out[row] = inv_rms;
+        }
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * warp_size;
+            if (active && q < quads) {
+                const float4 n4 = {vals[k].x * inv_rms, vals[k].y * inv_rms,
+                                   vals[k].z * inv_rms, vals[k].w * inv_rms};
+                if (on) on[rbase + q] = n4;
+                const float4 g4 = ldg4(&pg[q]);
+                dst[rbase + q] = {n4.x * g4.x, n4.y * g4.y, n4.z * g4.z, n4.w * g4.w};
+            }
+        }
+    }
+}
+
+// Single-pass block RMSNorm for 256 < cols <= 2048 (Quads = 1 or 2, blockDim = 128 or 256).
+template <unsigned Quads>
+__global__ void rmsnorm_full_vec4_block_kernel(
+    uint64_t rows, uint64_t quads,
+    const float * __restrict__ x, const float * __restrict__ eps_ptr,
+    const float * __restrict__ scale,
+    float * __restrict__ sq_out, float * __restrict__ mean_sq_out,
+    float * __restrict__ stab_out, float * __restrict__ inv_rms_out,
+    float * __restrict__ norm_out, float * __restrict__ out) {
+    __shared__ float fscratch[scratch_size];
+    const uint64_t cols = quads << 2;
+    const float inv_cols = 1.0f / float(cols);
+    const float eps = *eps_ptr;
+    const float4 * __restrict__ px = reinterpret_cast<const float4 *>(x);
+    const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(scale);
+    float4 * __restrict__ osq = sq_out ? reinterpret_cast<float4 *>(sq_out) : nullptr;
+    float4 * __restrict__ on = norm_out ? reinterpret_cast<float4 *>(norm_out) : nullptr;
+    float4 * __restrict__ dst = reinterpret_cast<float4 *>(out);
+
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const uint64_t rbase = row * quads;
+        float4 vals[Quads]{};
+        float vsum = 0.0f;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
+            if (q < quads) {
+                const float4 v = ldg4(&px[rbase + q]);
+                vals[k] = v;
+                const float4 s2v = {v.x * v.x, v.y * v.y, v.z * v.z, v.w * v.w};
+                if (osq) osq[rbase + q] = s2v;
+                vsum += (s2v.x + s2v.y) + (s2v.z + s2v.w);
+            }
+        }
+        const float total_vsum = combine_block<float, false>(vsum, fscratch);
+        const float mean_sq = total_vsum * inv_cols;
+        const float stab = mean_sq + eps;
+        const float inv_rms = 1.0f / sqrtf(stab);
+
+        if (threadIdx.x == 0) {
+            if (mean_sq_out) mean_sq_out[row] = mean_sq;
+            if (stab_out) stab_out[row] = stab;
+            if (inv_rms_out) inv_rms_out[row] = inv_rms;
+        }
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
+            if (q < quads) {
+                const float4 n4 = {vals[k].x * inv_rms, vals[k].y * inv_rms,
+                                   vals[k].z * inv_rms, vals[k].w * inv_rms};
+                if (on) on[rbase + q] = n4;
+                const float4 g4 = ldg4(&pg[q]);
+                dst[rbase + q] = {n4.x * g4.x, n4.y * g4.y, n4.z * g4.z, n4.w * g4.w};
+            }
+        }
+    }
+}
+
+// Fused RMSNorm backward d_x (warp kernel for cols <= 256, blockDim = (32, 4)).
+template <unsigned Quads>
+__global__ void rmsnorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
+                                           const float * __restrict__ dy,
+                                           const float * __restrict__ norm,
+                                           const float * __restrict__ inv_rms,
+                                           const float * __restrict__ scale,
+                                           float * __restrict__ dx) {
+#ifndef __CUDACC__
+    __shared__ float host_scratch[block_size];
+#else
+    float *host_scratch = nullptr;
+#endif
+    const float4 * __restrict__ pdy = reinterpret_cast<const float4 *>(dy);
+    const float4 * __restrict__ pn = reinterpret_cast<const float4 *>(norm);
+    const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(scale);
+    float4 * __restrict__ pdx = reinterpret_cast<float4 *>(dx);
+    const float inv_cols = 1.0f / float(quads << 2);
+
+    for (uint64_t base_r = uint64_t(blockIdx.x) * blockDim.y; base_r < rows;
+         base_r += uint64_t(gridDim.x) * blockDim.y) {
+        const uint64_t row = base_r + threadIdx.y;
+        const bool active = row < rows;
+        const uint64_t rbase = row * quads;
+        float4 dn[Quads]{};
+        float4 nv[Quads]{};
+        float s2 = 0.0f;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * warp_size;
+            if (active && q < quads) {
+                const float4 g = ldg4(&pg[q]);
+                const float4 d = ldg4(&pdy[rbase + q]);
+                const float4 n = ldg4(&pn[rbase + q]);
+                const float4 dg = {d.x * g.x, d.y * g.y, d.z * g.z, d.w * g.w};
+                dn[k] = dg;
+                nv[k] = n;
+                s2 += (dg.x * n.x + dg.y * n.y) + (dg.z * n.z + dg.w * n.w);
+            }
+        }
+        const float m2 = combine_subwarp<float, false, warp_size>(s2, host_scratch) * inv_cols;
+        const float r = active ? inv_rms[row] : 0.0f;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * warp_size;
+            if (active && q < quads) {
+                pdx[rbase + q] = {
+                    (dn[k].x - nv[k].x * m2) * r,
+                    (dn[k].y - nv[k].y * m2) * r,
+                    (dn[k].z - nv[k].z * m2) * r,
+                    (dn[k].w - nv[k].w * m2) * r
+                };
+            }
+        }
+    }
+}
+
+// Fused RMSNorm backward d_x (block kernel for 256 < cols <= 2048).
+template <unsigned Quads>
+__global__ void rmsnorm_bwd_dx_block_kernel(uint64_t rows, uint64_t quads,
+                                            const float * __restrict__ dy,
+                                            const float * __restrict__ norm,
+                                            const float * __restrict__ inv_rms,
+                                            const float * __restrict__ scale,
+                                            float * __restrict__ dx) {
+    __shared__ float scratch[scratch_size];
+    const float4 * __restrict__ pdy = reinterpret_cast<const float4 *>(dy);
+    const float4 * __restrict__ pn = reinterpret_cast<const float4 *>(norm);
+    const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(scale);
+    float4 * __restrict__ pdx = reinterpret_cast<float4 *>(dx);
+    const float inv_cols = 1.0f / float(quads << 2);
+
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const uint64_t rbase = row * quads;
+        float4 dn[Quads]{};
+        float4 nv[Quads]{};
+        float s2 = 0.0f;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
+            if (q < quads) {
+                const float4 g = ldg4(&pg[q]);
+                const float4 d = ldg4(&pdy[rbase + q]);
+                const float4 n = ldg4(&pn[rbase + q]);
+                const float4 dg = {d.x * g.x, d.y * g.y, d.z * g.z, d.w * g.w};
+                dn[k] = dg;
+                nv[k] = n;
+                s2 += (dg.x * n.x + dg.y * n.y) + (dg.z * n.z + dg.w * n.w);
+            }
+        }
+        const float m2 = combine_block<float, false>(s2, scratch) * inv_cols;
+        const float r = inv_rms[row];
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < Quads; ++k) {
+            const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
+            if (q < quads) {
+                pdx[rbase + q] = {
+                    (dn[k].x - nv[k].x * m2) * r,
+                    (dn[k].y - nv[k].y * m2) * r,
+                    (dn[k].z - nv[k].z * m2) * r,
+                    (dn[k].w - nv[k].w * m2) * r
+                };
+            }
+        }
+    }
+}
+
 } // namespace heme

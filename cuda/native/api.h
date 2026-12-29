@@ -8,7 +8,7 @@
 // Versioned boundary between Blood's small C loader and the native runtime.
 // Dimensions, strides and counts are in elements, never bytes.
 enum {
-    HEME_ABI = 2,
+    HEME_ABI = 3,
     HEME_RANK = 16,
     HEME_DEVICE_NAME_LEN = 128
 };
@@ -21,7 +21,8 @@ enum HemeStatus {
     HE_ALLOC = -4,
     HE_INVALID = -5,
     HE_NONFINITE = -6,
-    HE_BLAS = -7
+    HE_BLAS = -7,
+    HE_UNSUPPORTED = -8
 };
 
 enum HemeMathMode {
@@ -152,6 +153,14 @@ typedef struct {
 } HemeDeviceInfo;
 
 typedef struct {
+    uint64_t total_slots;
+    uint64_t dedicated_bytes;
+    uint64_t pooled_arena_bytes;
+    uint64_t peak_bytes;
+    uint64_t saved_bytes;
+} HemeMemoryStats;
+
+typedef struct {
     uint32_t abi;
     uint32_t spec_size;
     int (*open)(int32_t device, size_t capacity, void **out);
@@ -165,6 +174,12 @@ typedef struct {
     int (*set_options)(void *context, const HemeSessionOptions *options);
     int (*device_count)(int32_t *out);
     int (*device_info)(int32_t device, HemeDeviceInfo *out);
+    int (*memory_stats)(void *context, HemeMemoryStats *out);
+    int (*profile)(void *context, uint64_t count, uint64_t *step_ns, uint64_t *total_ns);
+    int (*train_subset)(void *context, uint64_t objective,
+                        const uint64_t *targets, const uint64_t *sources, size_t count,
+                        float *loss);
+    int (*allreduce_mean)(void *const *contexts, size_t world_size, uint64_t slot);
 } HemeApi;
 
 typedef const HemeApi *(*HemeEntry)(void);

@@ -6,8 +6,21 @@ NVCC ?= $(or $(shell command -v nvcc 2>/dev/null),$(CACHED_CUDA)/bin/nvcc)
 CUDA_ARCH ?= sm_75
 CUDA_ARCHS ?= sm_75 sm_80 sm_89 sm_90 sm_120
 CUDA_FLAGS ?=
+USE_NCCL ?= 0
+HIPCC ?= $(shell command -v hipcc 2>/dev/null)
+ROCM_FLAGS ?=
+GLSLC ?= $(shell command -v glslc 2>/dev/null)
+VULKAN_FLAGS ?=
 BLOOD_FLAGS ?=
 CXX ?= c++
+
+ifeq ($(USE_NCCL),1)
+NCCL_FLAGS := -DHEME_USE_NCCL
+NCCL_LIBS := -lnccl
+else
+NCCL_FLAGS :=
+NCCL_LIBS :=
+endif
 
 ifeq ($(NVCC),$(CACHED_CUDA)/bin/nvcc)
 CUBLAS ?= -l:libcublas.so.13 -l:libcublasLt.so.13 -Xlinker -rpath -Xlinker $(CACHED_CUDA)/lib
@@ -18,6 +31,8 @@ endif
 # --- Native backend dependency sets ---
 NATIVE := cuda/native
 METAL_NATIVE := metal/native
+ROCM_NATIVE := rocm/native
+VULKAN_NATIVE := vulkan/native
 CORE_HEADERS := \
 	$(NATIVE)/api.h \
 	$(NATIVE)/engine.hpp \
@@ -32,6 +47,7 @@ KERNEL_HEADERS := \
 	$(NATIVE)/kernels/softmax.cuh \
 	$(NATIVE)/kernels/layernorm.cuh \
 	$(NATIVE)/kernels/attention.cuh \
+	$(NATIVE)/kernels/conv.cuh \
 	$(NATIVE)/kernels/fused.cuh \
 	$(NATIVE)/kernels/mlp2.cuh \
 	$(NATIVE)/kernels/optimizer.cuh
@@ -51,24 +67,38 @@ CUDA_HEADERS := \
 	$(NATIVE)/gemm.hpp \
 	$(NATIVE)/gemm_lt.cuh \
 	$(NATIVE)/launch.cuh \
+	$(NATIVE)/nccl.cuh \
 	$(NATIVE)/graph_cache.hpp \
 	$(NATIVE)/dag.cuh
+VULKAN_SHADERS := \
+	$(VULKAN_NATIVE)/shaders/common.glsl \
+	$(VULKAN_NATIVE)/shaders/elementwise.comp \
+	$(VULKAN_NATIVE)/shaders/structural.comp \
+	$(VULKAN_NATIVE)/shaders/reduce.comp \
+	$(VULKAN_NATIVE)/shaders/softmax.comp \
+	$(VULKAN_NATIVE)/shaders/indexing.comp \
+	$(VULKAN_NATIVE)/shaders/gemm.comp \
+	$(VULKAN_NATIVE)/shaders/validate.comp
 
 # --- Targets ---
-.PHONY: help test bench cuda cuda-toolkit metal test-native test-kernels test-cuda \
-	test-metal test-sanitizers check-lint check-budgets check-cuda verify clean
+.PHONY: help test bench cuda cuda-toolkit metal rocm vulkan test-native test-kernels test-cuda \
+	test-metal test-rocm test-vulkan test-sanitizers check-lint check-budgets check-cuda verify clean
 
 help:
 	@printf 'Targets:\n'
 	@printf '  test             Run workspace Blood tests\n'
 	@printf '  bench            Run CPU micro-benchmarks\n'
-	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s)\n' '$(CUDA_ARCH)'
+	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s, USE_NCCL=%s)\n' '$(CUDA_ARCH)' '$(USE_NCCL)'
 	@printf '  cuda-toolkit     Install CUDA 13 compiler/cuBLAS wheels into %s\n' '$(CUDA_CACHE)'
 	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS)\n'
+	@printf '  rocm             Build build/libheme_rocm.so (AMD ROCm HIP + rocBLAS)\n'
+	@printf '  vulkan           Build build/libheme_vulkan.so (Vulkan 1.1 compute)\n'
 	@printf '  test-native      Run host C++ reference parity and cuBLAS layout tests\n'
 	@printf '  test-kernels     Run synchronized C++20 host tests of CUDA kernel bodies\n'
 	@printf '  test-cuda        Build CUDA library and run GPU parity tests\n'
 	@printf '  test-metal       Build Metal library and run Apple GPU parity tests\n'
+	@printf '  test-rocm        Build ROCm library and run AMD GPU parity tests\n'
+	@printf '  test-vulkan      Build Vulkan library and run Vulkan GPU parity tests\n'
 	@printf '  test-sanitizers  Run Blood and native C/C++ sanitizer, guard and VM lanes\n'
 	@printf '  check-lint       Assert zero Blood lint errors, warnings and advice findings\n'
 	@printf '  check-budgets    Assert zero heap allocations and buffer copies across CPU benchmarks\n'
@@ -86,6 +116,10 @@ cuda: build/libheme_cuda.so
 
 metal: build/libheme_metal.dylib
 
+rocm: build/libheme_rocm.so
+
+vulkan: build/libheme_vulkan.so
+
 cuda-toolkit:
 	uv pip install --target "$(CUDA_CACHE)" 'nvidia-cuda-nvcc>=13,<14' \
 		'nvidia-cuda-cccl>=13,<14' 'nvidia-cublas>=13,<14'
@@ -97,7 +131,7 @@ build/libheme_cuda.so: $(NATIVE)/backend.cu $(CUDA_HEADERS) | build
 	@test -x "$(NVCC)" || command -v "$(NVCC)" >/dev/null || \
 		{ echo 'Install a CUDA toolkit or run make cuda-toolkit first.'; exit 1; }
 	"$(NVCC)" -std=c++17 -O3 -arch=$(CUDA_ARCH) -shared -Xcompiler=-fPIC \
-		$(CUDA_FLAGS) $< $(CUBLAS) -o $@
+		$(NCCL_FLAGS) $(CUDA_FLAGS) $< $(CUBLAS) $(NCCL_LIBS) -o $@
 
 build/metal_kernels.inc: $(METAL_NATIVE)/kernels.metal | build
 	python3 -c 'import pathlib, sys; data = pathlib.Path(sys.argv[1]).read_bytes(); body = ",".join(str(b) for b in data) + ",0"; pathlib.Path(sys.argv[2]).write_text("static const unsigned char kHemeMetalSourceBytes[] = {" + body + "};\n", encoding="utf-8")' $< $@
@@ -105,6 +139,17 @@ build/metal_kernels.inc: $(METAL_NATIVE)/kernels.metal | build
 build/libheme_metal.dylib: $(METAL_NATIVE)/backend.mm build/metal_kernels.inc $(CORE_HEADERS) | build
 	clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -shared -fPIC \
 		-I build $< -framework Metal -framework MetalPerformanceShaders -framework Foundation -o $@
+
+build/libheme_rocm.so: $(ROCM_NATIVE)/backend.hip $(CORE_HEADERS) | build
+	@test -n "$(HIPCC)" || { echo 'Install ROCm (hipcc + rocBLAS) first.'; exit 1; }
+	"$(HIPCC)" -std=c++17 -O3 -shared -fPIC -Wall -Wextra -Werror $(ROCM_FLAGS) $< -lrocblas -o $@
+
+build/vulkan_shaders.inc: $(VULKAN_SHADERS) | build
+	@test -n "$(GLSLC)" || { echo 'Install shaderc (glslc) to compile Vulkan SPIR-V shaders.'; exit 1; }
+	python3 -c 'import pathlib, struct, subprocess, sys, tempfile; sdir, out, glslc = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]; names = ["elementwise", "structural", "reduce", "softmax", "indexing", "gemm", "validate"]; lines = ["#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"]; td = tempfile.TemporaryDirectory(); [(subprocess.run([glslc, "-O", "--target-env=vulkan1.1", str(sdir / f"{n}.comp"), "-o", str(pathlib.Path(td.name) / f"{n}.spv")], check=True), data := (pathlib.Path(td.name) / f"{n}.spv").read_bytes(), words := struct.unpack(f"<{len(data)//4}I", data), lines.append(f"static const uint32_t kVkShader_{n}[] = {{" + ",".join(f"0x{w:08x}u" for w in words) + f"}};\nstatic const size_t kVkShader_{n}_size = sizeof(kVkShader_{n});\n")) for n in names]; td.cleanup(); out.write_text("".join(lines), encoding="utf-8")' $(VULKAN_NATIVE)/shaders $@ "$(GLSLC)"
+
+build/libheme_vulkan.so: $(VULKAN_NATIVE)/backend.cpp $(VULKAN_NATIVE)/vk_abi.h build/vulkan_shaders.inc $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC -I build $(VULKAN_FLAGS) $< -lvulkan -o $@
 
 build/libheme_reference.so: cuda/tests/reference.cpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC $< -o $@
@@ -127,6 +172,12 @@ test-cuda: cuda
 
 test-metal: metal
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_metal.dylib
+
+test-rocm: rocm
+	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_rocm.so
+
+test-vulkan: vulkan
+	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_vulkan.so
 
 check-lint:
 	@rc=0; out="$$(blood lint $(BLOOD_FLAGS) --json)" || rc=$$?; \

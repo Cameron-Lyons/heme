@@ -1,4 +1,4 @@
-// Metal Shading Language (MSL) compute kernels for Heme ABI v2.
+// Metal Shading Language (MSL) compute kernels for Heme ABI v3.
 // Compiled at runtime via MTLDevice::newLibraryWithSource with MTLMathModeSafe
 // and MTLMathFloatingPointFunctionsPrecise so IEEE NaN/Inf semantics and
 // double-single (DS) compensated reductions match CPU and CUDA tightly.
@@ -112,6 +112,45 @@ struct CountParams {
 struct HostValidation {
     int failed;
     float loss;
+};
+
+struct LayerNormParams {
+    ulong rows;
+    ulong cols;
+    uint write_mask;
+    uint pad;
+};
+
+struct RmsNormParams {
+    ulong rows;
+    ulong cols;
+    uint write_mask;
+    uint pad;
+};
+
+struct SoftmaxFusedParams {
+    ulong rows;
+    ulong cols;
+    ulong mask_rows;
+    uint flags;
+    uint pad;
+};
+
+struct AdamPowersParams {
+    uint flags;
+    uint pad;
+};
+
+struct AdamParams {
+    ulong count;
+    uint flags;
+    uint pad;
+};
+
+struct SgdParams {
+    ulong count;
+    uint flags;
+    uint pad;
 };
 
 // --- Double-Single (48-bit mantissa) compensated arithmetic ---
@@ -1110,7 +1149,26 @@ kernel void cast_f32_to_f16_kernel(
     dst[i] = half(src[i]);
 }
 
-// Exact IEEE-754 Round-to-Nearest-Even FP32 -> BF16 (stored as FP32 for MPS GEMM).
+// Exact IEEE-754 Round-to-Nearest-Even FP32 -> BF16 (packed ushort for native macOS 14+ MPSDataTypeBFloat16).
+// Matches heme::f32_to_bf16_rne(x) bit-for-bit.
+kernel void cast_f32_to_bf16_kernel(
+    device const float *src [[buffer(0)]],
+    device ushort *dst [[buffer(1)]],
+    constant CountParams &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong i = ulong(gid);
+    if (i >= p.count) return;
+    uint bits = as_type<uint>(src[i]);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        dst[i] = ushort((bits >> 16) | 0x0040u);
+        return;
+    }
+    uint rounding_bias = 0x00007fffu + ((bits >> 16) & 1u);
+    dst[i] = ushort((bits + rounding_bias) >> 16);
+}
+
+// Exact IEEE-754 Round-to-Nearest-Even FP32 -> BF16 (stored as FP32 fallback for macOS < 14 MPS GEMM).
 // Matches heme::bf16_to_f32(heme::f32_to_bf16_rne(x)) bit-for-bit.
 kernel void round_f32_to_bf16_in_f32_kernel(
     device const float *src [[buffer(0)]],
@@ -1129,6 +1187,335 @@ kernel void round_f32_to_bf16_in_f32_kernel(
     uint rounding_bias = 0x00007fffu + ((bits >> 16) & 1u);
     uint h = (bits + rounding_bias) >> 16;
     dst[i] = as_type<float>(h << 16);
+}
+
+// --- Fused LayerNorm, RMSNorm, Softmax, and Optimizer Kernels ---
+
+// Fused LayerNorm forward: mean -> sub -> sq -> mean -> add(eps) -> sqrt -> div -> mul(gamma) -> add(beta).
+// write_mask bits: 0=mean, 1=centered, 2=sq, 3=var, 4=stab, 5=dev, 6=norm, 7=scaled.
+kernel void layernorm_fwd_kernel(
+    device const float *x [[buffer(0)]],
+    device const float *eps_ptr [[buffer(1)]],
+    device const float *gamma [[buffer(2)]],
+    device const float *beta [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    device float *mean_out [[buffer(5)]],
+    device float *centered_out [[buffer(6)]],
+    device float *sq_out [[buffer(7)]],
+    device float *var_out [[buffer(8)]],
+    device float *stab_out [[buffer(9)]],
+    device float *dev_out [[buffer(10)]],
+    device float *norm_out [[buffer(11)]],
+    device float *scaled_out [[buffer(12)]],
+    constant LayerNormParams &p [[buffer(13)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup DS sdata[TG_SIZE];
+    ulong row = ulong(tgid);
+    if (row >= p.rows) return;
+    ulong cols = p.cols;
+    ulong base = row * cols;
+
+    DS sum_acc = {0.0f, 0.0f};
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        sum_acc = ds_add_f(sum_acc, x[base + j]);
+    }
+    sdata[tid] = sum_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
+        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = ds_div_ulong(sdata[0], cols);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    DS var_acc = {0.0f, 0.0f};
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        ulong idx = base + j;
+        float c = x[idx] - mean;
+        if ((p.write_mask & 2u) != 0u) centered_out[idx] = c;
+        float sq = c * c;
+        if ((p.write_mask & 4u) != 0u) sq_out[idx] = sq;
+        var_acc = ds_add_f(var_acc, sq);
+    }
+    sdata[tid] = var_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
+        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float var = ds_div_ulong(sdata[0], cols);
+    float stab = var + eps_ptr[0];
+    float dev = sqrt(stab);
+
+    if (tid == 0u) {
+        if ((p.write_mask & 1u) != 0u) mean_out[row] = mean;
+        if ((p.write_mask & 8u) != 0u) var_out[row] = var;
+        if ((p.write_mask & 16u) != 0u) stab_out[row] = stab;
+        if ((p.write_mask & 32u) != 0u) dev_out[row] = dev;
+    }
+
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        ulong idx = base + j;
+        float c = x[idx] - mean;
+        float n = c / dev;
+        if ((p.write_mask & 64u) != 0u) norm_out[idx] = n;
+        float sc = n * gamma[j];
+        if ((p.write_mask & 128u) != 0u) scaled_out[idx] = sc;
+        out[idx] = sc + beta[j];
+    }
+}
+
+// Fused RMSNorm forward: sq -> mean -> add(eps) -> rsqrt -> mul(x, inv_rms) -> mul(scale).
+// write_mask bits: 0=sq, 1=mean_sq, 2=stab, 3=inv_rms, 4=norm.
+kernel void rmsnorm_fwd_kernel(
+    device const float *x [[buffer(0)]],
+    device const float *eps_ptr [[buffer(1)]],
+    device const float *scale [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    device float *sq_out [[buffer(4)]],
+    device float *mean_sq_out [[buffer(5)]],
+    device float *stab_out [[buffer(6)]],
+    device float *inv_rms_out [[buffer(7)]],
+    device float *norm_out [[buffer(8)]],
+    constant RmsNormParams &p [[buffer(9)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup DS sdata[TG_SIZE];
+    ulong row = ulong(tgid);
+    if (row >= p.rows) return;
+    ulong cols = p.cols;
+    ulong base = row * cols;
+
+    DS sq_acc = {0.0f, 0.0f};
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        ulong idx = base + j;
+        float v = x[idx];
+        float sq = v * v;
+        if ((p.write_mask & 1u) != 0u) sq_out[idx] = sq;
+        sq_acc = ds_add_f(sq_acc, sq);
+    }
+    sdata[tid] = sq_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
+        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean_sq = ds_div_ulong(sdata[0], cols);
+    float stab = mean_sq + eps_ptr[0];
+    float inv_rms = 1.0f / sqrt(stab);
+
+    if (tid == 0u) {
+        if ((p.write_mask & 2u) != 0u) mean_sq_out[row] = mean_sq;
+        if ((p.write_mask & 4u) != 0u) stab_out[row] = stab;
+        if ((p.write_mask & 8u) != 0u) inv_rms_out[row] = inv_rms;
+    }
+
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        ulong idx = base + j;
+        float n = x[idx] * inv_rms;
+        if ((p.write_mask & 16u) != 0u) norm_out[idx] = n;
+        out[idx] = n * scale[j];
+    }
+}
+
+// Fused Softmax: [scale ->] [mask ->] log_softmax -> exp.
+// flags bits: 0=has_scale, 1=has_mask, 2=write_scaled, 3=write_masked, 4=write_log.
+kernel void softmax_fused_kernel(
+    device const float *x [[buffer(0)]],
+    device const float *scale_ptr [[buffer(1)]],
+    device const float *mask [[buffer(2)]],
+    device float *exp_out [[buffer(3)]],
+    device float *scaled_out [[buffer(4)]],
+    device float *masked_out [[buffer(5)]],
+    device float *log_out [[buffer(6)]],
+    constant SoftmaxFusedParams &p [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float mdata[TG_SIZE];
+    threadgroup uchar vdata[TG_SIZE];
+    threadgroup DS sdata[TG_SIZE];
+
+    ulong row = ulong(tgid);
+    if (row >= p.rows) return;
+    ulong cols = p.cols;
+    ulong base = row * cols;
+    bool has_scale = (p.flags & 1u) != 0u;
+    bool has_mask = (p.flags & 2u) != 0u;
+    float sc = has_scale ? scale_ptr[0] : 1.0f;
+    ulong mbase = has_mask ? ((row % p.mask_rows) * cols) : 0ul;
+
+    float local_max = -INFINITY;
+    bool has_val = false;
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        ulong idx = base + j;
+        float v = x[idx];
+        if (has_scale) {
+            v = v * sc;
+            if ((p.flags & 4u) != 0u) scaled_out[idx] = v;
+        }
+        if (has_mask) {
+            v = v + mask[mbase + j];
+            if ((p.flags & 8u) != 0u) masked_out[idx] = v;
+        }
+        local_max = has_val ? heme_max_nan(local_max, v) : v;
+        has_val = true;
+    }
+    mdata[tid] = local_max;
+    vdata[tid] = has_val ? 1 : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
+        if (tid < s && vdata[tid + s] != 0) {
+            if (vdata[tid] == 0) {
+                mdata[tid] = mdata[tid + s];
+                vdata[tid] = 1;
+            } else {
+                mdata[tid] = heme_max_nan(mdata[tid], mdata[tid + s]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float peak = mdata[0];
+
+    DS local_sum = {0.0f, 0.0f};
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        ulong idx = base + j;
+        float v = x[idx];
+        if (has_scale) v = v * sc;
+        if (has_mask) v = v + mask[mbase + j];
+        local_sum = ds_add_f(local_sum, exp(v - peak));
+    }
+    sdata[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = TG_SIZE >> 1; s > 0u; s >>= 1) {
+        if (tid < s) sdata[tid] = ds_add(sdata[tid], sdata[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float shift = log(ds_to_float(sdata[0]));
+
+    for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
+        ulong idx = base + j;
+        float v = x[idx];
+        if (has_scale) v = v * sc;
+        if (has_mask) v = v + mask[mbase + j];
+        float lp = (v - peak) - shift;
+        if ((p.flags & 16u) != 0u) log_out[idx] = lp;
+        exp_out[idx] = exp(lp);
+    }
+}
+
+// Fused Adam bias-correction power step.
+// flags bits: 0=check p1_out, 1=check p2_out.
+kernel void adam_powers_kernel(
+    device const float *p1 [[buffer(0)]],
+    device const float *b1 [[buffer(1)]],
+    device const float *one [[buffer(2)]],
+    device const float *p2 [[buffer(3)]],
+    device const float *b2 [[buffer(4)]],
+    device float *p1_out [[buffer(5)]],
+    device float *c1_out [[buffer(6)]],
+    device float *p2_out [[buffer(7)]],
+    device float *c2_out [[buffer(8)]],
+    device atomic_int *invalid [[buffer(9)]],
+    constant AdamPowersParams &p [[buffer(10)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid != 0u) return;
+    float o = one[0];
+    float n1 = p1[0] * b1[0];
+    float n2 = p2[0] * b2[0];
+    p1_out[0] = n1;
+    c1_out[0] = o - n1;
+    p2_out[0] = n2;
+    c2_out[0] = o - n2;
+    if ((((p.flags & 1u) != 0u) && !isfinite(n1)) ||
+        (((p.flags & 2u) != 0u) && !isfinite(n2))) {
+        atomic_store_explicit(invalid, 1, memory_order_relaxed);
+    }
+}
+
+// Fused Adam / AdamW parameter update with inline finiteness validation.
+// flags bits: 0=has_wd, 1=check_m, 2=check_v, 3=check_w.
+kernel void adam_step_kernel(
+    device const float *grad [[buffer(0)]],
+    device const float *m_in [[buffer(1)]],
+    device const float *v_in [[buffer(2)]],
+    device const float *w_in [[buffer(3)]],
+    device float *m_out [[buffer(4)]],
+    device float *v_out [[buffer(5)]],
+    device float *w_out [[buffer(6)]],
+    device const float *a1_ptr [[buffer(7)]],
+    device const float *a2_ptr [[buffer(8)]],
+    device const float *b1_ptr [[buffer(9)]],
+    device const float *b2_ptr [[buffer(10)]],
+    device const float *c1_ptr [[buffer(11)]],
+    device const float *c2_ptr [[buffer(12)]],
+    device const float *eps_ptr [[buffer(13)]],
+    device const float *lr_ptr [[buffer(14)]],
+    device const float *wd_ptr [[buffer(15)]],
+    device atomic_int *invalid [[buffer(16)]],
+    constant AdamParams &p [[buffer(17)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong i = ulong(gid);
+    if (i >= p.count) return;
+    float g = grad[i];
+    float sq = g * g;
+    float mn = m_in[i] * b1_ptr[0] + g * a1_ptr[0];
+    float vn = v_in[i] * b2_ptr[0] + sq * a2_ptr[0];
+    float cm = mn / c1_ptr[0];
+    float cv = vn / c2_ptr[0];
+    float dir = cm / (sqrt(cv) + eps_ptr[0]);
+    float w = w_in[i];
+    float delta = ((p.flags & 1u) != 0u) ? (dir + w * wd_ptr[0]) : dir;
+    float wn = w - delta * lr_ptr[0];
+    m_out[i] = mn;
+    v_out[i] = vn;
+    w_out[i] = wn;
+    if ((((p.flags & 2u) != 0u) && !isfinite(mn)) ||
+        (((p.flags & 4u) != 0u) && !isfinite(vn)) ||
+        (((p.flags & 8u) != 0u) && !isfinite(wn))) {
+        atomic_store_explicit(invalid, 1, memory_order_relaxed);
+    }
+}
+
+// Fused SGD / SGD+momentum parameter update (with optional decoupled weight decay)
+// and inline finiteness validation.
+// flags bits: 0=has_mom, 1=check_m, 2=check_w, 3=has_wd.
+kernel void sgd_step_kernel(
+    device const float *grad [[buffer(0)]],
+    device const float *m_in [[buffer(1)]],
+    device const float *w_in [[buffer(2)]],
+    device float *m_out [[buffer(3)]],
+    device float *w_out [[buffer(4)]],
+    device const float *beta_ptr [[buffer(5)]],
+    device const float *lr_ptr [[buffer(6)]],
+    device const float *wd_ptr [[buffer(7)]],
+    device atomic_int *invalid [[buffer(8)]],
+    constant SgdParams &p [[buffer(9)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong i = ulong(gid);
+    if (i >= p.count) return;
+    float g = grad[i];
+    float w = w_in[i];
+    float dir = g;
+    if ((p.flags & 1u) != 0u) {
+        dir = m_in[i] * beta_ptr[0] + g;
+        m_out[i] = dir;
+        if (((p.flags & 2u) != 0u) && !isfinite(dir)) {
+            atomic_store_explicit(invalid, 1, memory_order_relaxed);
+        }
+    }
+    float delta = ((p.flags & 8u) != 0u) ? (dir + w * wd_ptr[0]) : dir;
+    float wn = w - delta * lr_ptr[0];
+    w_out[i] = wn;
+    if (((p.flags & 4u) != 0u) && !isfinite(wn)) {
+        atomic_store_explicit(invalid, 1, memory_order_relaxed);
+    }
 }
 
 // --- Device-side finiteness validation for atomic train() rollback ---

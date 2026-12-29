@@ -176,6 +176,44 @@ inline bool try_fuse_chained_reduce(ScheduleState &st, uint64_t &i) {
     return true;
 }
 
+// Fuse 2D row bias + GELU or SiLU activation (vec4).
+inline bool try_fuse_bias_ext_act(ScheduleState &st, uint64_t &i) {
+    const auto &s = st.slots[i].spec;
+    if (!is_row_bcast_vec4(s, HE_ADD, st.slots[s.a].data, st.slots[s.b].data, st.slots[i].data)) {
+        return false;
+    }
+    const uint64_t n1 = st.next_op(i + 1);
+    if (n1 >= st.count || st.slots[n1].spec.a != i || !aligned16(st.slots[n1].data)) {
+        return false;
+    }
+    const uint64_t act_op = st.slots[n1].spec.op;
+    if (act_op != HE_GELU && act_op != HE_SILU) return false;
+
+    const uint64_t rows = s.dims[0], quads = s.dims[1] >> 2;
+    const float *pa = st.slots[s.a].data;
+    const float *pb = st.slots[s.b].data;
+    float *mid = st.elide_if_dead(i, n1) ? nullptr : st.slots[i].data;
+    float *out = st.slots[n1].data;
+
+    FusedTask task;
+    st.add_read(task, s.a);
+    st.add_read(task, s.b);
+    task.writes = {i, n1};
+    task.run = [=](cudaStream_t stream, unsigned) {
+        dim3 grid, block;
+        make_grid2d(rows, quads, grid, block, 4);
+        if (act_op == HE_GELU) {
+            bias_gelu_vec4_kernel<<<grid, block, 0, stream>>>(rows, quads, pa, pb, mid, out);
+        } else {
+            bias_silu_vec4_kernel<<<grid, block, 0, stream>>>(rows, quads, pa, pb, mid, out);
+        }
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = n1 + 1;
+    return true;
+}
+
 // Fuse 2D row/col broadcast binary + unary.
 inline bool try_fuse_broadcast_unary(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;

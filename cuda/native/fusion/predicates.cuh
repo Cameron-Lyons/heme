@@ -85,4 +85,25 @@ inline bool match_permute_0213_spec(const HemeSpec &s, uint64_t &d0, uint64_t &d
     return false;
 }
 
+// Match `repeat_interleave(x, group, axis=1)` over `[B, Hkv, Tk, Dh]` -> `[B, Hkv*group, Tk, Dh]`.
+inline bool match_gqa_repeat_spec(const HemeSpec &s, uint64_t batches_q, uint64_t tk_dh,
+                                  uint64_t &kv_batches, uint64_t &group) {
+    if (s.op != HE_GATHER || s.count != batches_q * tk_dh) return false;
+    if (s.rank == 3 && s.dims[2] == tk_dh &&
+        s.left[0] == tk_dh && s.left[1] == 0 && s.left[2] == 1 &&
+        s.dims[1] > 1 && s.dims[0] * s.dims[1] == batches_q) {
+        kv_batches = s.dims[0];
+        group = s.dims[1];
+        return true;
+    }
+    if (s.rank == 2 && s.dims[1] == tk_dh &&
+        s.left[0] == 0 && s.left[1] == 1 &&
+        s.dims[0] == batches_q && batches_q > 1) {
+        kv_batches = 1;
+        group = batches_q;
+        return true;
+    }
+    return false;
+}
+
 } // namespace heme
