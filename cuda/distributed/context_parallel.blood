@@ -1,0 +1,344 @@
+/// Context / Ring Attention Parallelism (`RingAttentionSession`) for `heme.cuda`:
+/// splits `[B, H, T, Dh]` (`T % W == 0`, chunk size `C = T / W`) Q, K, V tensors into `W`
+/// sequence chunks across `W` devices and executes exact online-softmax Ring Attention
+/// (`.Full` and `.Causal` masks) in `W` ring steps with device-side P2P K/V ring passing
+/// (`ProcessGroup` / `pg_p2p_transfer_slot`, with clean host fallback when P2P is unsupported).
+namespace heme.cuda
+
+/// Multi-device Ring Attention session executing exact online-softmax Flash/Ring Attention
+/// across `W` devices with ping-pong double-buffered KV ring transfers.
+///
+/// Each device `r` owns local `Q_r: [B, H, T / W, Dh]` and device-resident online-softmax
+/// running accumulators `(m_r, l_r, acc_r)`. At ring step `s in 0..W`, rank `r` processes K/V
+/// chunk `src = (r + W - s) % W`:
+/// - Step `s = 0` (`src == r`): initializes `(m_r, l_r, acc_r)` on diagonal block `(r, r)`
+///   (applying exact lower-triangular causal mask when `mask == .Causal`).
+/// - Steps `s = 1..W-1`: for `.Causal`, skips strictly upper-triangular blocks (`src > r`)
+///   and applies unmasked online-softmax updates on strictly lower blocks (`src < r`); for
+///   `.Full`, updates all blocks.
+/// - Between steps `s` and `s + 1`, rotates `(K, V)` from rank `r` to `(r + 1) % W` via
+///   `pg_p2p_transfer_slot` into the opposite ping-pong buffer.
+pub linear struct RingAttentionSession {
+    priv pg: ProcessGroup
+    priv handles: Vec<u64>
+    priv devices: Vec<i32>
+    priv batch: u64
+    priv heads: u64
+    priv seq_len: u64
+    priv chunk_len: u64
+    priv head_dim: u64
+    priv kv_elems: u64
+    priv stat_elems: u64
+    priv q_slot: u64
+    priv k_slots: [u64; 2]
+    priv v_slots: [u64; 2]
+    priv use_buf1_slot: u64
+    priv is_first_slot: u64
+    priv use_causal_slot: u64
+    priv m_state_slot: u64
+    priv l_state_slot: u64
+    priv acc_state_slot: u64
+    priv out_slot: u64
+    priv obj_slot: u64
+}
+
+/// Opens a `RingAttentionSession` for `[batch, heads, seq_len, head_dim]` across `devices`
+/// (`seq_len % devices.len() == 0`).
+pub fn RingAttentionSession.open(
+    batch: u64,
+    heads: u64,
+    seq_len: u64,
+    head_dim: u64,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> RingAttentionSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    let world = devices.len()
+    if batch == 0 || heads == 0 || seq_len == 0 || head_dim == 0 || seq_len % world != 0 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    let chunk_len = seq_len / world
+    let kv_elems = heme.elements([batch, heads, chunk_len, head_dim])?
+    let stat_elems = heme.elements([batch, heads, chunk_len, 1])?
+
+    let pg = ProcessGroup.local(path, devices)?
+    errdefer ProcessGroup.close(move pg)
+
+    // Per-device online-softmax Ring Attention step graph with ping-pong KV buffers.
+    let g = heme.Graph.new()
+    let q_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
+    let k0_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
+    let v0_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
+    let k1_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
+    let v1_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
+
+    let use_buf1 = g.hyperparam(0.0)
+    let is_first = g.hyperparam(1.0)
+    let use_causal = g.hyperparam(0.0)
+
+    let m_state = g.buffer(heme.Tensor.zeros([batch, heads, chunk_len, 1])?)
+    let l_state = g.buffer(heme.Tensor.ones([batch, heads, chunk_len, 1])?)
+    let acc_state = g.buffer(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
+
+    let k_cur = g.select(use_buf1, k1_node, k0_node)?
+    let v_cur = g.select(use_buf1, v1_node, v0_node)?
+
+    let kt = g.transpose(k_cur)?
+    let inv_sqrt_d = 1.0 / head_dim.to_f32().sqrt()
+    let raw_scores = g.mul(g.matmul(q_node, kt)?, g.scalar(inv_sqrt_d))?
+    let causal_bias = g.constant(heme.causal_attention_mask(chunk_len, chunk_len, 0)?)
+    let masked_scores = g.add(raw_scores, causal_bias)?
+    let scores = g.select(use_causal, masked_scores, raw_scores)?
+
+    // Numerically stable online softmax:
+    // m_merged = max(m_old, m_blk) >= m_old -> alpha_raw = exp(m_old - m_merged) in (0, 1].
+    // p = exp(scores - m_new) in [0, 1] (masked upper-triangular entries give exp(-inf) = 0).
+    let m_blk = g.max_axis(scores, 3)?
+    let m_merged = g.maximum(m_state, m_blk)?
+    let m_new_raw = g.select(is_first, m_blk, m_merged)?
+    let alpha_raw = g.exp(g.sub(m_state, m_merged)?)?
+
+    let p = g.exp(g.sub(scores, m_new_raw)?)?
+    let l_blk = g.sum_axis(p, 3)?
+    let l_upd = g.add(g.mul(l_state, alpha_raw)?, l_blk)?
+    let l_new_raw = g.select(is_first, l_blk, l_upd)?
+
+    let acc_blk = g.matmul(p, v_cur)?
+    let acc_upd = g.add(g.mul(acc_state, alpha_raw)?, acc_blk)?
+    let acc_new_raw = g.select(is_first, acc_blk, acc_upd)?
+
+    let out_raw = g.div(acc_new_raw, l_new_raw)?
+    let out_sink = g.add(out_raw, g.scalar(0.0))?
+
+    // Dedicated sink copies for state swap targets so they stay distinct from out_sink.
+    let m_new_sink = g.add(m_new_raw, g.scalar(0.0))?
+    let l_new_sink = g.add(l_new_raw, g.scalar(0.0))?
+    let acc_new_sink = g.add(acc_new_raw, g.scalar(0.0))?
+    let obj_node = g.scalar(0.0)
+
+    let plan = compile_plan(g, options)?
+    let handles = open_replicas(g, plan, path, devices, options)?
+    errdefer close_handles(handles)
+
+    let m_state_slot = slot(plan, m_state)
+    let l_state_slot = slot(plan, l_state)
+    let acc_state_slot = slot(plan, acc_state)
+    let m_new_slot = slot(plan, m_new_sink)
+    let l_new_slot = slot(plan, l_new_sink)
+    let acc_new_slot = slot(plan, acc_new_sink)
+
+    for h in handles {
+        check_status(Native.update(h, m_state_slot, m_new_slot))?
+        check_status(Native.update(h, l_state_slot, l_new_slot))?
+        check_status(Native.update(h, acc_state_slot, acc_new_slot))?
+    }
+
+    RingAttentionSession {
+        pg,
+        handles,
+        devices: devices.to_vec(),
+        batch,
+        heads,
+        seq_len,
+        chunk_len,
+        head_dim,
+        kv_elems,
+        stat_elems,
+        q_slot: slot(plan, q_node),
+        k_slots: [slot(plan, k0_node), slot(plan, k1_node)],
+        v_slots: [slot(plan, v0_node), slot(plan, v1_node)],
+        use_buf1_slot: slot(plan, use_buf1),
+        is_first_slot: slot(plan, is_first),
+        use_causal_slot: slot(plan, use_causal),
+        m_state_slot,
+        l_state_slot,
+        acc_state_slot,
+        out_slot: slot(plan, out_sink),
+        obj_slot: slot(plan, obj_node),
+    }
+}
+
+pub fn RingAttentionSession.close(move s: RingAttentionSession) needs { Native } {
+    let RingAttentionSession { pg, handles, .. } = s
+    close_handles(handles)
+    ProcessGroup.close(move pg)
+}
+
+pub fn RingAttentionSession.world_size(s: RingAttentionSession) -> u64 { s.handles.len() }
+pub fn RingAttentionSession.devices(s: RingAttentionSession) -> [i32] from { s } {
+    s.devices.view_of()
+}
+pub fn RingAttentionSession.chunk_size(s: RingAttentionSession) -> u64 { s.chunk_len }
+pub fn RingAttentionSession.ring_steps(s: RingAttentionSession) -> u64 { s.handles.len() }
+pub fn RingAttentionSession.has_p2p(s: RingAttentionSession) -> bool { s.pg.has_p2p() }
+
+priv fn cp_init_chunks(
+    s: RingAttentionSession,
+    q_chunks: [heme.Tensor],
+    k_chunks: [heme.Tensor],
+    v_chunks: [heme.Tensor],
+) needs { Native } fails { Error, heme.Error } {
+    let world = s.handles.len()
+    let expected: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    if q_chunks.len() != world || k_chunks.len() != world || v_chunks.len() != world {
+        fail heme.Error.IncompatibleShapes
+    }
+    let m_zeros = Vec.filled(s.stat_elems, 0.0f32)
+    let l_ones = Vec.filled(s.stat_elems, 1.0f32)
+    let acc_zeros = Vec.filled(s.kv_elems, 0.0f32)
+    for r in 0..world {
+        if !q_chunks[r].shape().eq(expected)
+            || !k_chunks[r].shape().eq(expected)
+            || !v_chunks[r].shape().eq(expected) {
+            fail heme.Error.IncompatibleShapes
+        }
+        let h = s.handles[r]
+        check_status(Native.write(h, s.q_slot, q_chunks[r].data()))?
+        check_status(Native.write(h, s.k_slots[0], k_chunks[r].data()))?
+        check_status(Native.write(h, s.v_slots[0], v_chunks[r].data()))?
+        check_status(Native.write(h, s.m_state_slot, m_zeros))?
+        check_status(Native.write(h, s.l_state_slot, l_ones))?
+        check_status(Native.write(h, s.acc_state_slot, acc_zeros))?
+    }
+}
+
+priv fn cp_configure_step_flags(
+    s: RingAttentionSession,
+    step: u64,
+    mask: heme.AttentionMask,
+) needs { Native } fails { Error } {
+    let cur = step % 2
+    let buf1_flag: [f32; 1] = [if cur == 1 { 1.0 } else { 0.0 }]
+    let first_flag: [f32; 1] = [if step == 0 { 1.0 } else { 0.0 }]
+    let causal_flag: [f32; 1] = [if step == 0 && (mask is .Causal) { 1.0 } else { 0.0 }]
+    broadcast_to_handles(s.handles, s.use_buf1_slot, buf1_flag)?
+    broadcast_to_handles(s.handles, s.is_first_slot, first_flag)?
+    broadcast_to_handles(s.handles, s.use_causal_slot, causal_flag)?
+}
+
+priv fn cp_rotate_kv_ring(
+    s: RingAttentionSession,
+    step: u64,
+) needs { Native } fails { Error } {
+    let world = s.handles.len()
+    if world <= 1 { return }
+    let cur = step % 2
+    let nxt = (step + 1) % 2
+    let k_src = s.k_slots[cur]
+    let k_dst = s.k_slots[nxt]
+    let v_src = s.v_slots[cur]
+    let v_dst = s.v_slots[nxt]
+    for r in 0..world {
+        let dst = (r + 1) % world
+        pg_p2p_transfer_slot(
+            s.pg, r, s.handles[r], k_src, dst, s.handles[dst], k_dst, s.kv_elems,
+        )?
+        pg_p2p_transfer_slot(
+            s.pg, r, s.handles[r], v_src, dst, s.handles[dst], v_dst, s.kv_elems,
+        )?
+    }
+}
+
+priv fn cp_rank_active(rank: u64, world: u64, step: u64, mask: heme.AttentionMask) -> bool {
+    let src = (rank + world - step) % world
+    !(mask is .Causal) || src <= rank
+}
+
+priv fn cp_read_output_chunks(
+    s: RingAttentionSession,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    let world = s.handles.len()
+    let chunk_shape: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    let out: Vec<heme.Tensor> = Vec.with_capacity(world)
+    for h in s.handles {
+        out.push(read_slot_tensor(h, s.out_slot, chunk_shape)?)
+    }
+    out
+}
+
+/// Runs exact online-softmax Ring Attention over pre-sharded sequence chunks (`W` chunks of
+/// `[B, H, T / W, Dh]`), returning `W` output chunks of shape `[B, H, T / W, Dh]`.
+pub fn RingAttentionSession.forward_sharded(
+    mut s: RingAttentionSession,
+    q_chunks: [heme.Tensor],
+    k_chunks: [heme.Tensor],
+    v_chunks: [heme.Tensor],
+    mask: heme.AttentionMask,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    cp_init_chunks(s, q_chunks, k_chunks, v_chunks)?
+    let world = s.handles.len()
+    for step in 0..world {
+        cp_configure_step_flags(s, step, mask)?
+        for r in 0..world {
+            if cp_rank_active(r, world, step, mask) {
+                let dummy: f32 = 0.0
+                check_status(Native.train(s.handles[r], s.obj_slot, mut dummy))?
+            }
+        }
+        if step + 1 < world {
+            cp_rotate_kv_ring(s, step)?
+        }
+    }
+    cp_read_output_chunks(s)?
+}
+
+/// Splits `[B, H, T, Dh]` `q`, `k`, `v` across all `W` devices, runs exact online-softmax Ring
+/// Attention with P2P KV ring passing, and concatenates the output chunks into `[B, H, T, Dh]`.
+pub fn RingAttentionSession.forward(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    mask: heme.AttentionMask,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    let full_shape: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
+    if !q.shape().eq(full_shape) || !k.shape().eq(full_shape) || !v.shape().eq(full_shape) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let world = s.handles.len()
+    let q_chunks = q.chunk(2, world)?
+    let k_chunks = k.chunk(2, world)?
+    let v_chunks = v.chunk(2, world)?
+    let out_chunks = s.forward_sharded(q_chunks, k_chunks, v_chunks, mask)?
+    heme.Tensor.concat(out_chunks, 2)?
+}
+
+/// Runs exact online-softmax Ring Attention executing active devices concurrently per ring step
+/// via `std.tasks.Tasks`, followed by ring P2P KV rotation between steps.
+pub fn RingAttentionSession.forward_parallel(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    mask: heme.AttentionMask,
+) -> heme.Tensor needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let full_shape: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
+    if !q.shape().eq(full_shape) || !k.shape().eq(full_shape) || !v.shape().eq(full_shape) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let world = s.handles.len()
+    let q_chunks = q.chunk(2, world)?
+    let k_chunks = k.chunk(2, world)?
+    let v_chunks = v.chunk(2, world)?
+    cp_init_chunks(s, q_chunks, k_chunks, v_chunks)?
+
+    let handles_view = s.handles.view_of()
+    let obj_slot = s.obj_slot
+    for step in 0..world {
+        cp_configure_step_flags(s, step, mask)?
+        let codes = Vec.filled(world, STATUS_OK)
+        std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
+            if cp_rank_active(r, world, step, mask) {
+                let dummy: f32 = 0.0
+                out[0] = Native.train(handles_view[r], obj_slot, mut dummy)
+            }
+        }
+        for rc in codes { check_status(rc)? }
+        if step + 1 < world {
+            cp_rotate_kv_ring(s, step)?
+        }
+    }
+    let out_chunks = cp_read_output_chunks(s)?
+    heme.Tensor.concat(out_chunks, 2)?
+}
