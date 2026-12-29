@@ -382,6 +382,14 @@ priv struct cw_TrainCacheEntry {
     priv state_version: u64
 }
 
+priv struct cw_OptMasterState {
+    priv accum_global: Vec<Tensor>
+    priv opt_global: Vec<Tensor>
+    priv param_accum: std.OrderedMap<str, Tensor>
+    priv param_opt: std.OrderedMap<str, Vec<Tensor>>
+    priv raw_opt: Vec<Tensor>
+}
+
 /// Variable-shape LRU-cached static-graph trainer that compiles and caches specialized
 /// training graphs per input shape signature while automatically synchronizing parameters,
 /// persistent model buffers (such as BatchNorm running stats), learning rates, and
@@ -394,8 +402,10 @@ pub struct DynamicTrainer {
     priv training_mode: bool
     priv builder: Option<fn(mut Graph, [Node]) -> Result<Node, Error>>
     priv entries: Vec<cw_TrainCacheEntry>
-    priv master_state: Option<Vec<Tensor>>
     priv master_state_dict: Option<StateDict>
+    priv master_opt_state: Option<cw_OptMasterState>
+    priv master_rng_counters: Vec<Tensor>
+    priv master_extra_state: Vec<Tensor>
     priv active_idx: Option<u64>
     priv state_version: u64
     priv hits: u64
@@ -422,8 +432,10 @@ pub fn DynamicTrainer.new(
         training_mode: true,
         builder: .None,
         entries: [],
-        master_state: .None,
         master_state_dict: .None,
+        master_opt_state: .None,
+        master_rng_counters: [],
+        master_extra_state: [],
         active_idx: .None,
         state_version: 0,
         hits: 0,
@@ -483,35 +495,357 @@ priv fn cw_clone_state_dict(src: StateDict) -> StateDict {
     out
 }
 
+priv fn cw_clone_opt_master(src: cw_OptMasterState) -> cw_OptMasterState {
+    let param_accum: std.OrderedMap<str, Tensor> = std.OrderedMap.with_capacity(src.param_accum.len())
+    for name in src.param_accum.keys() {
+        if src.param_accum.get_view(name) is .Some(t) {
+            param_accum.insert(name.clone(), Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        }
+    }
+    let param_opt: std.OrderedMap<str, Vec<Tensor>> = std.OrderedMap.with_capacity(src.param_opt.len())
+    for name in src.param_opt.keys() {
+        if src.param_opt.get_view(name) is .Some(ts) {
+            param_opt.insert(name.clone(), cw_clone_tensor_list(ts.view_of()))
+        }
+    }
+    cw_OptMasterState {
+        accum_global: cw_clone_tensor_list(src.accum_global.view_of()),
+        opt_global: cw_clone_tensor_list(src.opt_global.view_of()),
+        param_accum,
+        param_opt,
+        raw_opt: cw_clone_tensor_list(src.raw_opt.view_of()),
+    }
+}
+
+priv fn cw_opt_slot_counts(opt: Optimizer, config: TrainConfig) -> (u64, u64, u64, u64) {
+    let accum_global: u64 = if config.accum_steps > 1 { 2 } else { 0 }
+    let accum_per_param: u64 = if config.accum_steps > 1 { 1 } else { 0 }
+    let opt_global: u64 = if opt is .Adam { 2 } else { 0 }
+    let opt_per_param: u64 = match opt {
+        .Sgd { momentum, .. } => if momentum != 0.0 { 1 } else { 0 }
+        .Adam { amsgrad, .. } => if amsgrad { 3 } else { 2 }
+        .Rmsprop { momentum, centered, .. } => {
+            1 + (if centered { 1 } else { 0 }) + (if momentum != 0.0 { 1 } else { 0 })
+        }
+        .Adagrad { .. } => 1
+        .Lion { .. } => 1
+        .Muon { momentum, .. } => if momentum != 0.0 { 1 } else { 0 }
+    }
+    (accum_global, accum_per_param, opt_global, opt_per_param)
+}
+
+priv fn cw_opt_state_nodes(g: Graph) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for i in 0..g.steps.len() {
+        if g.steps[i].op is .Leaf(.State) && cw_is_opt_state(g.steps[i]) {
+            out.push(g.steps[i].node)
+        }
+    }
+    out
+}
+
+priv fn cw_extra_state_nodes(g: Graph) -> Vec<Node> {
+    let n = g.steps.len()
+    let buf_flags = cw_model_buffer_flags(g)
+    let is_rng = Vec.filled(n, false)
+    for c in g.rng_counters {
+        if c.slot < n { is_rng[c.slot] = true }
+    }
+    let out: Vec<Node> = []
+    for i in 0..n {
+        if g.steps[i].op is .Leaf(.State)
+            && !buf_flags[i]
+            && !cw_is_opt_state(g.steps[i])
+            && !is_rng[i] {
+            out.push(g.steps[i].node)
+        }
+    }
+    out
+}
+
+priv fn cw_active_param_names(g: Graph) -> Vec<str> {
+    let entries = sd_param_entries(g)
+    let name_by_slot: Map<u64, str> = Map.new()
+    for entry in entries {
+        name_by_slot.insert(entry.1.slot, entry.0.clone())
+    }
+    let seen: Set<u64> = Set.new()
+    let out: Vec<str> = []
+    for u in g.updates {
+        let slot = u.target.slot
+        if slot < g.steps.len() && g.steps[slot].op is .Leaf(.Parameter) {
+            if seen.insert(slot) {
+                if name_by_slot.get_view(slot) is .Some(name) {
+                    out.push(name.to_owned())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn cw_snapshot_opt_state(mut trainer: DynamicTrainer, g: Graph) {
+    let opt_nodes = cw_opt_state_nodes(g)
+    let raw_opt: Vec<Tensor> = Vec.with_capacity(opt_nodes.len())
+    for node in opt_nodes {
+        if g.values[node.slot] is .Some(t) {
+            raw_opt.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        }
+    }
+    if raw_opt.len() != opt_nodes.len() { return }
+
+    let (accum_global_n, accum_per_p, opt_global_n, opt_per_p) =
+        cw_opt_slot_counts(trainer.optimizer, trainer.config)
+    let active_names = cw_active_param_names(g)
+    let p_count = active_names.len()
+    let expected = accum_global_n + p_count * accum_per_p + opt_global_n + p_count * opt_per_p
+
+    let prev_accum: std.OrderedMap<str, Tensor> = std.OrderedMap.new()
+    let prev_opt: std.OrderedMap<str, Vec<Tensor>> = std.OrderedMap.new()
+    if trainer.master_opt_state is .Some(prev) {
+        for name in prev.param_accum.keys() {
+            if prev.param_accum.get_view(name) is .Some(t) {
+                prev_accum.insert(name.clone(), Tensor { dims: t.dims.clone(), values: t.values.clone() })
+            }
+        }
+        for name in prev.param_opt.keys() {
+            if prev.param_opt.get_view(name) is .Some(ts) {
+                prev_opt.insert(name.clone(), cw_clone_tensor_list(ts.view_of()))
+            }
+        }
+    }
+
+    let accum_global: Vec<Tensor> = []
+    let opt_global: Vec<Tensor> = []
+    if raw_opt.len() == expected {
+        for i in 0..accum_global_n {
+            accum_global.push(Tensor {
+                dims: raw_opt[i].dims.clone(),
+                values: raw_opt[i].values.clone(),
+            })
+        }
+        let acc_base = accum_global_n
+        if accum_per_p == 1 {
+            for i in 0..p_count {
+                let t = raw_opt[acc_base + i]
+                prev_accum.insert(
+                    active_names[i].clone(),
+                    Tensor { dims: t.dims.clone(), values: t.values.clone() },
+                )
+            }
+        }
+        let og_base = acc_base + p_count * accum_per_p
+        for i in 0..opt_global_n {
+            let t = raw_opt[og_base + i]
+            opt_global.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        }
+        let op_base = og_base + opt_global_n
+        if opt_per_p > 0 {
+            for i in 0..p_count {
+                let slots: Vec<Tensor> = Vec.with_capacity(opt_per_p)
+                for k in 0..opt_per_p {
+                    let t = raw_opt[op_base + i * opt_per_p + k]
+                    slots.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+                }
+                prev_opt.insert(active_names[i].clone(), move slots)
+            }
+        }
+    }
+
+    trainer.master_opt_state = .Some(cw_OptMasterState {
+        accum_global,
+        opt_global,
+        param_accum: prev_accum,
+        param_opt: prev_opt,
+        raw_opt,
+    })
+}
+
 priv fn cw_snapshot_active(mut trainer: DynamicTrainer) {
     let .Some(aidx) = trainer.active_idx else { return }
     if aidx >= trainer.entries.len() { return }
     let g = trainer.entries[aidx].graph
-    let nodes = g.state_nodes()
-    let vals: Vec<Tensor> = Vec.with_capacity(nodes.len())
-    for node in nodes {
+    trainer.master_state_dict = .Some(g.state_dict())
+    cw_snapshot_opt_state(mut trainer, g)
+
+    // Snapshot RNG counters (preserving any extra slots from larger shapes).
+    for i in 0..g.rng_counters.len() {
+        let node = g.rng_counters[i]
         if g.values[node.slot] is .Some(t) {
-            vals.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+            let cloned = Tensor { dims: t.dims.clone(), values: t.values.clone() }
+            if i < trainer.master_rng_counters.len() {
+                trainer.master_rng_counters[i] = move cloned
+            } else {
+                trainer.master_rng_counters.push(move cloned)
+            }
         }
     }
-    if vals.len() == nodes.len() {
-        trainer.master_state = .Some(move vals)
+
+    let extra_nodes = cw_extra_state_nodes(g)
+    let extra_vals: Vec<Tensor> = Vec.with_capacity(extra_nodes.len())
+    for node in extra_nodes {
+        if g.values[node.slot] is .Some(t) {
+            extra_vals.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        }
     }
-    trainer.master_state_dict = .Some(g.state_dict())
+    if extra_vals.len() == extra_nodes.len() {
+        trainer.master_extra_state = move extra_vals
+    }
+}
+
+priv fn cw_check_tensor_for_node(g: Graph, node: Node, t: Tensor) fails { Error } {
+    if !t.shape().eq(g.shape(node)?) { fail .IncompatibleCheckpoint }
+    for v in t.data() {
+        if !v.is_finite() { fail .NonFinite }
+    }
+}
+
+priv fn cw_apply_opt_state(
+    mut g: Graph,
+    opt: Optimizer,
+    config: TrainConfig,
+    master: cw_OptMasterState,
+) fails { Error } {
+    let opt_nodes = cw_opt_state_nodes(g)
+    if opt_nodes.is_empty() { return }
+    let (accum_global_n, accum_per_p, opt_global_n, opt_per_p) = cw_opt_slot_counts(opt, config)
+    let active_names = cw_active_param_names(g)
+    let p_count = active_names.len()
+    let expected = accum_global_n + p_count * accum_per_p + opt_global_n + p_count * opt_per_p
+
+    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(opt_nodes.len())
+    if opt_nodes.len() == expected {
+        if master.accum_global.len() == accum_global_n {
+            for i in 0..accum_global_n {
+                let t = master.accum_global[i]
+                cw_check_tensor_for_node(g, opt_nodes[i], t)?
+                pending.push((opt_nodes[i], Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+            }
+        }
+        let acc_base = accum_global_n
+        if accum_per_p == 1 {
+            for i in 0..p_count {
+                if master.param_accum.get_view(active_names[i]) is .Some(t) {
+                    let node = opt_nodes[acc_base + i]
+                    cw_check_tensor_for_node(g, node, t)?
+                    pending.push((node, Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+                }
+            }
+        }
+        let og_base = acc_base + p_count * accum_per_p
+        if master.opt_global.len() == opt_global_n {
+            for i in 0..opt_global_n {
+                let t = master.opt_global[i]
+                let node = opt_nodes[og_base + i]
+                cw_check_tensor_for_node(g, node, t)?
+                pending.push((node, Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+            }
+        }
+        let op_base = og_base + opt_global_n
+        if opt_per_p > 0 {
+            for i in 0..p_count {
+                if master.param_opt.get_view(active_names[i]) is .Some(ts) && ts.len() == opt_per_p {
+                    for k in 0..opt_per_p {
+                        let node = opt_nodes[op_base + i * opt_per_p + k]
+                        let t = ts[k]
+                        cw_check_tensor_for_node(g, node, t)?
+                        pending.push((node, Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+                    }
+                }
+            }
+        }
+    } else if master.raw_opt.len() == opt_nodes.len() {
+        for i in 0..opt_nodes.len() {
+            let t = master.raw_opt[i]
+            cw_check_tensor_for_node(g, opt_nodes[i], t)?
+            pending.push((opt_nodes[i], Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+        }
+    }
+
+    if !pending.is_empty() {
+        for pair in move pending {
+            g.values[pair.0.slot] = .Some(move pair.1)
+        }
+        g.ready = 0
+    }
+}
+
+priv fn cw_apply_state_parts(
+    mut g: Graph,
+    optimizer: Optimizer,
+    config: TrainConfig,
+    steps_taken: u64,
+    sd_opt: Option<StateDict>,
+    opt_opt: Option<cw_OptMasterState>,
+    rng_counters: [Tensor],
+    extra_state: [Tensor],
+) fails { Error } {
+    if sd_opt is .Some(sd) {
+        let _ = g.load_state_dict(sd, .Strict)?
+    }
+    if opt_opt is .Some(opt_st) {
+        cw_apply_opt_state(mut g, optimizer, config, opt_st)?
+    }
+    if !g.rng_counters.is_empty() && (!rng_counters.is_empty() || steps_taken > 0) {
+        let fallback_step = steps_taken.to_f32()
+        for i in 0..g.rng_counters.len() {
+            let node = g.rng_counters[i]
+            if i < rng_counters.len() {
+                let t = rng_counters[i]
+                if t.shape().eq(g.shape(node)?) {
+                    g.values[node.slot] = .Some(Tensor {
+                        dims: t.dims.clone(),
+                        values: t.values.clone(),
+                    })
+                }
+            } else if fallback_step.is_finite() && g.shape(node)?.is_empty() {
+                g.values[node.slot] = .Some(Tensor.scalar(fallback_step))
+            }
+        }
+        g.ready = 0
+    }
+    let extra_nodes = cw_extra_state_nodes(g)
+    if !extra_nodes.is_empty() && extra_nodes.len() == extra_state.len() {
+        let compatible = for i in 0..extra_nodes.len() {
+            if !extra_state[i].shape().eq(g.shape(extra_nodes[i])?) {
+                break false
+            }
+        } else {
+            true
+        }
+        if compatible {
+            for i in 0..extra_nodes.len() {
+                g.values[extra_nodes[i].slot] = .Some(Tensor {
+                    dims: extra_state[i].dims.clone(),
+                    values: extra_state[i].values.clone(),
+                })
+            }
+            g.ready = 0
+        }
+    }
 }
 
 priv fn cw_apply_master_state(trainer: DynamicTrainer, mut g: Graph) fails { Error } {
-    if trainer.master_state is .Some(vals) {
-        let exact = try g.set_state(cw_clone_tensor_list(vals))
-        if exact.is_ok() { return }
-        if trainer.master_state_dict is .Some(sd) {
-            let _ = g.load_state_dict(sd, .Strict)?
-            return
-        }
-        exact?
-    } else if trainer.master_state_dict is .Some(sd) {
-        let _ = g.load_state_dict(sd, .Strict)?
+    let sd_opt: Option<StateDict> = if trainer.master_state_dict is .Some(sd) {
+        .Some(cw_clone_state_dict(sd))
+    } else {
+        .None
     }
+    let opt_opt: Option<cw_OptMasterState> = if trainer.master_opt_state is .Some(st) {
+        .Some(cw_clone_opt_master(st))
+    } else {
+        .None
+    }
+    cw_apply_state_parts(
+        mut g,
+        trainer.optimizer,
+        trainer.config,
+        trainer.steps_taken,
+        sd_opt,
+        opt_opt,
+        trainer.master_rng_counters.view_of(),
+        trainer.master_extra_state.view_of(),
+    )?
 }
 
 priv fn cw_insert_train_entry(
@@ -536,28 +870,31 @@ priv fn cw_insert_train_entry(
 priv fn cw_sync_entry_if_stale(mut trainer: DynamicTrainer, idx: u64) fails { Error } {
     if trainer.entries[idx].state_version == trainer.state_version { return }
     cw_snapshot_active(mut trainer)
-    let master_state_opt: Option<Vec<Tensor>> = if trainer.master_state is .Some(vs) {
-        .Some(cw_clone_tensor_list(vs))
-    } else {
-        .None
-    }
     let master_sd_opt: Option<StateDict> = if trainer.master_state_dict is .Some(sd) {
         .Some(cw_clone_state_dict(sd))
     } else {
         .None
     }
-    if master_state_opt is .Some(vals) {
-        let exact = try trainer.entries[idx].graph.set_state(move vals)
-        if exact.is_err() {
-            if master_sd_opt is .Some(sd) {
-                let _ = trainer.entries[idx].graph.load_state_dict(sd, .Strict)?
-            } else {
-                exact?
-            }
-        }
-    } else if master_sd_opt is .Some(sd) {
-        let _ = trainer.entries[idx].graph.load_state_dict(sd, .Strict)?
+    let master_opt_opt: Option<cw_OptMasterState> = if trainer.master_opt_state is .Some(st) {
+        .Some(cw_clone_opt_master(st))
+    } else {
+        .None
     }
+    let rng_copy = cw_clone_tensor_list(trainer.master_rng_counters.view_of())
+    let extra_copy = cw_clone_tensor_list(trainer.master_extra_state.view_of())
+    let optimizer = trainer.optimizer
+    let config = trainer.config
+    let steps_taken = trainer.steps_taken
+    cw_apply_state_parts(
+        mut trainer.entries[idx].graph,
+        optimizer,
+        config,
+        steps_taken,
+        master_sd_opt,
+        master_opt_opt,
+        rng_copy.view_of(),
+        extra_copy.view_of(),
+    )?
     trainer.entries[idx].state_version = trainer.state_version
 }
 
@@ -616,6 +953,7 @@ priv fn cw_finish_train_miss(
         last_used: trainer.tick,
         state_version: trainer.state_version,
     }
+    trainer.active_idx = .None
     let idx = cw_insert_train_entry(mut trainer, move entry)
     trainer.active_idx = .Some(idx)
     loss
@@ -781,8 +1119,43 @@ pub fn DynamicTrainer.state_dict(trainer: DynamicTrainer) -> StateDict {
     StateDict.new()
 }
 
+priv fn cw_validate_state_dict_values(state: StateDict) -> StateDict fails { Error } {
+    let out = StateDict.with_capacity(state.len())
+    for name in state.names() {
+        if state.get(name) is .Some(tt) {
+            let tensor = sd_typed_to_tensor(tt)?
+            for v in tensor.data() {
+                if !v.is_finite() { fail .NonFinite }
+            }
+            out.insert_f32(name, tensor)
+        }
+    }
+    out
+}
+
+priv fn cw_validate_state_dict_against(
+    expected: StateDict,
+    state: StateDict,
+) -> StateDict fails { Error } {
+    for name in state.names() {
+        if !expected.contains(name) { fail .UnknownParameter }
+    }
+    let out = StateDict.with_capacity(expected.len())
+    for name in expected.names() {
+        let .Some(exp_tt) = expected.get(name) else { fail .UnknownParameter }
+        let .Some(got_tt) = state.get(name) else { fail .UnknownParameter }
+        if !got_tt.shape().eq(exp_tt.shape()) { fail .IncompatibleShapes }
+        let tensor = sd_typed_to_tensor(got_tt)?
+        for v in tensor.data() {
+            if !v.is_finite() { fail .NonFinite }
+        }
+        out.insert_f32(name, tensor)
+    }
+    out
+}
+
 /// Atomically loads parameters and persistent model buffers from `state` and broadcasts them
-/// to all cached shape graphs on their next execution.
+/// to all cached shape graphs on their next execution, preserving optimizer state uniformly.
 pub fn DynamicTrainer.load_state_dict(
     mut trainer: DynamicTrainer,
     move state: StateDict,
@@ -792,9 +1165,17 @@ pub fn DynamicTrainer.load_state_dict(
         trainer.state_version += 1
         trainer.entries[aidx].state_version = trainer.state_version
         cw_snapshot_active(mut trainer)
+    } else if !trainer.entries.is_empty() {
+        let _ = trainer.entries[0].graph.load_state_dict(state, .Strict)?
+        trainer.master_state_dict = .Some(trainer.entries[0].graph.state_dict())
+        trainer.state_version += 1
+    } else if trainer.master_state_dict is .Some(prev_sd) {
+        let validated = cw_validate_state_dict_against(prev_sd, state)?
+        trainer.master_state_dict = .Some(move validated)
+        trainer.state_version += 1
     } else {
-        trainer.master_state = .None
-        trainer.master_state_dict = .Some(move state)
+        let validated = cw_validate_state_dict_values(state)?
+        trainer.master_state_dict = .Some(move validated)
         trainer.state_version += 1
     }
 }
