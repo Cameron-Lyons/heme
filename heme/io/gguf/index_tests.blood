@@ -89,3 +89,128 @@ test "GgufIndex parses metadata and descriptors lazily and streams layer-by-laye
     assert (try idx.load_into_graph(raw, mut g, .Strict)) is .Err(.UnknownParameter)
     assert (try GgufIndex.parse(hdr_prefix)) is .Err(.BadFormat)
 }
+
+priv fn gguf_test_virtual_file_bytes() -> Vec<u8> fails { Error } {
+    let file = GgufFile.new()
+    file.set_metadata("general.architecture", .String("llama"))
+    file.set_metadata("llama.block_count", .U32(2u32))
+    file.set_metadata("general.alignment", .U32(64u32))
+    file.set_metadata("tokenizer.tags", .Array(.String, [.String("bos"), .String("eos")]))
+
+    // 64 KiB large unused weight + small requested tensors across F32, F16, Q8_0.
+    let big_vals = Vec.from_fn(16384) { i => (i % 53).to_f32() * 0.02 }
+    let big_t = Tensor.from_vec([128, 128], move big_vals)?
+    let q_vals = Vec.from_fn(32) { i => (i.to_f32() - 16.0) * 0.25 }
+    let q_t = Tensor.from_vec([32], move q_vals)?
+    let small_t = Tensor.new([2, 3], [0.5, -1.5, 2.0, -2.5, 3.0, -0.25])?
+    let bias_t = Tensor.new([4], [1.0, -2.0, 3.0, -4.0])?
+
+    file.add_tensor("blk.9.huge_unused.weight", GgufTensor.from_tensor(big_t, .F32)?)
+    file.add_tensor("blk.0.attn_q.weight", GgufTensor.from_tensor(q_t, .Q8_0)?)
+    file.add_tensor("blk.0.attn_q.bias", GgufTensor.from_tensor(bias_t, .F32)?)
+    file.add_tensor("blk.1.ffn.weight", GgufTensor.from_tensor(small_t, .F16)?)
+    file.encode()?
+}
+
+priv fn gguf_test_fn_reader(offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+    let raw = gguf_test_virtual_file_bytes() catch { e => return .Err(e) }
+    if offset >= raw.len() || len == 0 { return .Ok([]) }
+    let take = std.num.min(len, raw.len() - offset)
+    .Ok(raw.view_of()[offset..offset + take].to_vec())
+}
+
+@derive(Copy)
+priv struct CountingFnByteSource {
+    priv inner: FnByteSource
+    priv read_calls: u64
+    priv total_bytes_read: u64
+    priv max_request_len: u64
+}
+
+impl ByteRangeSource for CountingFnByteSource {
+    fn total_len(src: CountingFnByteSource) -> Option<u64> {
+        src.inner.total_len()
+    }
+
+    fn read_range(mut src: CountingFnByteSource, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        src.read_calls += 1
+        if len > src.max_request_len { src.max_request_len = len }
+        let bytes = src.inner.read_range(offset, len)?
+        src.total_bytes_read += bytes.len()
+        bytes
+    }
+}
+
+test "GgufIndex streams headers and individual tensors out-of-core via counting FnByteSource reading far less than file size" {
+    let raw = gguf_test_virtual_file_bytes()?
+    let total_size = raw.len()
+    assert total_size > 65_536
+
+    // 1. Counting FnByteSource verifies header parse + selective reads touch << total_size bytes!
+    let csrc = CountingFnByteSource {
+        inner: FnByteSource.new(.Some(total_size), gguf_test_fn_reader),
+        read_calls: 0,
+        total_bytes_read: 0,
+        max_request_len: 0,
+    }
+    let idx = GgufIndex.parse_from_source(mut csrc)?
+    assert idx.version == 3u32
+    assert idx.alignment == 64
+    assert idx.metadata_len() == 4
+    assert idx.tensor_len() == 4
+    assert csrc.max_request_len <= 4096
+    assert csrc.total_bytes_read <= 4096
+    assert csrc.total_bytes_read * 10 < total_size
+
+    let ffn = idx.read_tensor_from_source(mut csrc, "blk.1.ffn.weight")?
+    assert ffn.tensor_type() == .F16
+    assert ffn.to_tensor()?.data().eq([0.5, -1.5, 2.0, -2.5, 3.0, -0.25])
+
+    let q0 = idx.read_f32_tensor_from_source(mut csrc, "blk.0.attn_q.weight")?
+    assert q0.shape().eq([32])
+    assert (q0.data()[0] - (-4.0)).abs() < 0.08
+
+    let blk0 = idx.read_prefix_from_source(mut csrc, "blk.0.")?
+    assert blk0.names().view_of().eq(["blk.0.attn_q.weight", "blk.0.attn_q.bias"])
+    assert blk0.tensor("blk.0.attn_q.bias")?.data().eq([1.0, -2.0, 3.0, -4.0])
+    assert (try idx.read_tensor_from_source(mut csrc, "missing")) is .Err(.UnknownParameter)
+    // Even after header + single reads + prefix read, total bytes read is < 10% of file size!
+    assert csrc.total_bytes_read * 10 < total_size
+
+    // 2. load_into_graph_from_source validates Strict BEFORE reading any tensor bytes, and
+    //    NonStrict reads ONLY matching parameter spans!
+    let g_src = SliceByteSource.new(raw.clone())
+    let idx2 = GgufIndex.parse_from_source(mut g_src)?
+    let after_hdr = g_src.total_bytes_read()
+    let g = Graph.new()
+    let w = g.named_parameter("blk.1.ffn.weight", Tensor.zeros([2, 3])?)?
+    assert (try idx2.load_into_graph_from_source(mut g_src, mut g, .Strict))
+        is .Err(.UnknownParameter)
+    assert g_src.total_bytes_read() == after_hdr
+
+    let rep = idx2.load_into_graph_from_source(mut g_src, mut g, .NonStrict)?
+    assert rep.loaded.view_of().eq(["blk.1.ffn.weight"])
+    assert rep.missing.is_empty()
+    assert rep.unexpected.len() == 3
+    assert g.read(w)?.data().eq([0.5, -1.5, 2.0, -2.5, 3.0, -0.25])
+    assert g_src.total_bytes_read() == after_hdr + 12
+
+    // 3. Short-read open-ended source (17 bytes max per call, total_len == .None) parses identically!
+    let short_src = ShortReadByteSource {
+        data: raw.clone(),
+        max_chunk: 17,
+        report_total: false,
+        read_calls: 0,
+        total_bytes_read: 0,
+    }
+    let idx_short = GgufIndex.parse_from_source(mut short_src)?
+    assert idx_short.tensor_names().view_of().eq(idx.tensor_names().view_of())
+    assert idx_short.read_f32_tensor_from_source(mut short_src, "blk.0.attn_q.bias")?.data().eq([
+        1.0, -2.0, 3.0, -4.0,
+    ])
+    assert short_src.total_bytes_read * 10 < total_size
+
+    // 4. Truncated header source fails cleanly.
+    let trunc = SliceByteSource.new(raw.view_of()[0..idx.data_start].to_vec())
+    assert (try GgufIndex.parse_from_source(mut trunc)) is .Err(.BadFormat)
+}

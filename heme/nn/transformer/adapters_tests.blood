@@ -522,15 +522,20 @@ test "qlora_linear compressed NF4 and double quantization save memory omit dense
     assert q_dq.weight_bytes() * 7 < dense_b
     assert q_i8.weight_bytes() * 3 < dense_b
 
-    // 2. Zero dense f32 weight constant allocated in Graph!
+    // 2. Zero dense f32 weight constant allocated in Graph (backed by Op.QuantizedLeaf with g.values == None)!
     assert q_nf4.is_compressed && q_dq.is_compressed
-    assert g_dq.shape(q_dq.base_weight)?.is_empty()
+    assert g_dq.shape(q_dq.base_weight)?.eq([in_f, out_f])
+    assert g_dq.values[q_dq.base_weight.index()].is_none()
+    assert g_nf4.values[q_nf4.base_weight.index()].is_none()
+    assert g_i4.values[q_i4.base_weight.index()].is_none()
+    assert g_i8.values[q_i8.base_weight.index()].is_none()
+    let dense_leaf_bytes: u64 = 0
     for step in g_dq.steps() {
-        let elems = if step.shape.is_empty() { 1 } else { elements(step.shape)? }
-        assert elems < in_f * out_f
+        if g_dq.values[step.node.index()] is .Some(t) {
+            dense_leaf_bytes += t.numel() * 4
+        }
     }
-    let x_dummy = g_dq.constant(x_2d.clone())
-    assert (try q_dq.forward(mut g_dq, x_dummy)) is .Err(.UnsupportedOp)
+    assert dense_leaf_bytes < dense_b
 
     // Assign non-zero LoRA B across all compressed layers and verify exact parity with merged_weight.
     let b_lora = Tensor.randn([4, out_f], mut rng)?
@@ -539,12 +544,20 @@ test "qlora_linear compressed NF4 and double quantization save memory omit dense
     g_i4.assign(q_i4.lora_b, b_lora.clone())?
     g_i8.assign(q_i8.lora_b, b_lora.clone())?
 
-    // 3. Exact on-the-fly dequantization parity (both 2D and 3D inputs) vs merged_weight!
+    // 2b. Compressed in-graph forward matches forward_compressed_eager and merged_weight exactly!
+    let x_dq_node = g_dq.constant(x_2d.clone())
+    let y_dq_graph = q_dq.forward(mut g_dq, x_dq_node)?
+    g_dq.forward()?
+    let out_dq_graph = g_dq.read(y_dq_graph)?.to_owned()
+    assert g_dq.values[q_dq.base_weight.index()].is_none()
+
+    // 3. Exact on-the-fly dequantization parity (both 2D and 3D inputs) vs merged_weight and in-graph forward!
     let out_dq_2d = q_dq.forward_compressed_eager(g_dq, x_2d)?
     let ref_dq_2d = x_2d.matmul(q_dq.merged_weight(g_dq)?)?.add(b_orig)?
     assert out_dq_2d.shape().eq([5, out_f])
     for i in 0..ref_dq_2d.numel() {
         assert test_close(out_dq_2d.data()[i], ref_dq_2d.data()[i], 1.0e-4, 1.0e-4)
+        assert test_close(out_dq_graph.data()[i], out_dq_2d.data()[i], 1.0e-5, 1.0e-5)
     }
 
     let out_dq_3d = q_dq.forward_compressed_eager(g_dq, x_3d)?
@@ -611,4 +624,153 @@ test "qlora_linear compressed NF4 and double quantization save memory omit dense
     let grads_tr = g_tr.backward(loss_tr)?
     gradcheck_tol(mut g_tr, loss_tr, q_tr.lora_a, grads_tr.get(q_tr.lora_a)?, 0.002, 0.005)?
     gradcheck_tol(mut g_tr, loss_tr, q_tr.lora_b, grads_tr.get(q_tr.lora_b)?, 0.002, 0.005)?
+}
+
+test "qlora_linear compressed in-graph forward, exact gradient parity, train_step, and lower graph memory across all modes" {
+    let rng = std.rand.seeded(501)
+    let in_f: u64 = 32
+    let out_f: u64 = 16
+    let w_orig = Tensor.randn([in_f, out_f], mut rng)?
+    let b_orig = Tensor.randn([out_f], mut rng)?
+    let x_t = Tensor.randn([4, in_f], mut rng)?
+    let y_t = Tensor.randn([4, out_f], mut rng)?
+    let b_init = Tensor.randn([3, out_f], mut rng)?
+    let cfg = LoraConfig { rank: 3, alpha: 6.0 }
+
+    let modes: [QloraQuantMode; 7] = [
+        .Int4Symmetric,
+        .Int8Symmetric,
+        .Int8PerChannel,
+        .Nf4Blockwise,
+        .Nf4DoubleQuant,
+        .Int4Blockwise,
+        .Int8Blockwise,
+    ]
+
+    for mode in modes {
+        // Build uncompressed baseline (`from_tensor`) and compressed in-graph (`from_tensor_compressed`)
+        // with identical RNG seeds so lora_a/lora_b start identically.
+        let g_ref = Graph.new()
+        let rng_ref = std.rand.seeded(505)
+        let q_ref = QloraLinear.from_tensor(
+            mut g_ref, w_orig, .Some(b_orig.clone()), mode, cfg, mut rng_ref,
+        )?
+        g_ref.assign(q_ref.lora_b, b_init.clone())?
+        let x_ref = g_ref.input(x_t.clone())
+        let out_ref = q_ref.forward(mut g_ref, x_ref)?
+        let loss_ref = g_ref.mse(out_ref, g_ref.constant(y_t.clone()))?
+        let grads_ref = g_ref.backward(loss_ref)?
+        g_ref.forward()?
+
+        let g_cmp = Graph.new()
+        let rng_cmp = std.rand.seeded(505)
+        let q_cmp = QloraLinear.from_tensor_compressed(
+            mut g_cmp, w_orig, .Some(b_orig.clone()), mode, 64, cfg, mut rng_cmp,
+        )?
+        assert q_cmp.is_compressed
+        assert g_cmp.values[q_cmp.base_weight.index()].is_none()
+
+        // Strictly lower graph parameter/constant memory footprint vs uncompressed!
+        let ref_const_bytes: u64 = 0
+        for s in g_ref.steps() {
+            if s.op is .Leaf(.Constant) | .Leaf(.Parameter) {
+                if g_ref.values[s.node.index()] is .Some(t) { ref_const_bytes += t.numel() * 4 }
+            }
+        }
+        let cmp_const_bytes: u64 = q_cmp.weight_bytes()
+        for s in g_cmp.steps() {
+            if s.op is .Leaf(.Constant) | .Leaf(.Parameter) {
+                if g_cmp.values[s.node.index()] is .Some(t) { cmp_const_bytes += t.numel() * 4 }
+            }
+        }
+        assert cmp_const_bytes < ref_const_bytes
+
+        g_cmp.assign(q_cmp.lora_b, b_init.clone())?
+        let x_cmp = g_cmp.input(x_t.clone())
+        let out_cmp = q_cmp.forward(mut g_cmp, x_cmp)?
+        let loss_cmp = g_cmp.mse(out_cmp, g_cmp.constant(y_t.clone()))?
+        let grads_cmp = g_cmp.backward(loss_cmp)?
+        g_cmp.forward()?
+
+        // Forward and exact gradient parity for x, lora_a, and lora_b!
+        assert_tensor_close(g_cmp.read(out_cmp)?.to_owned(), g_ref.read(out_ref)?.to_owned(), 1.0e-4, 1.0e-4)
+        assert_tensor_close(
+            g_cmp.read(grads_cmp.get(x_cmp)?)?.to_owned(),
+            g_ref.read(grads_ref.get(x_ref)?)?.to_owned(),
+            1.0e-4,
+            1.0e-4,
+        )
+        assert_tensor_close(
+            g_cmp.read(grads_cmp.get(q_cmp.lora_a)?)?.to_owned(),
+            g_ref.read(grads_ref.get(q_ref.lora_a)?)?.to_owned(),
+            1.0e-4,
+            1.0e-4,
+        )
+        assert_tensor_close(
+            g_cmp.read(grads_cmp.get(q_cmp.lora_b)?)?.to_owned(),
+            g_ref.read(grads_ref.get(q_ref.lora_b)?)?.to_owned(),
+            1.0e-4,
+            1.0e-4,
+        )
+        assert g_cmp.values[q_cmp.base_weight.index()].is_none()
+
+        // End-to-end training with g.minimize + g.train_step()!
+        let g_tr = Graph.new()
+        let rng_tr = std.rand.seeded(509)
+        let q_tr = QloraLinear.from_tensor_compressed(
+            mut g_tr, w_orig, .Some(b_orig.clone()), mode, 64, cfg, mut rng_tr,
+        )?
+        let x_tr = g_tr.data(x_t.clone())
+        let y_tr = g_tr.data(y_t.clone())
+        let pred = q_tr.forward(mut g_tr, x_tr)?
+        let loss = g_tr.mse(pred, y_tr)?
+        let a_before = g_tr.read(q_tr.lora_a)?.to_owned()
+        let b_before = g_tr.read(q_tr.lora_b)?.to_owned()
+        g_tr.minimize(loss, .Adam { lr: 0.05 })?
+        let l0 = g_tr.train_step()?
+        let l_last = l0
+        for _ in 0..15 { l_last = g_tr.train_step()? }
+        assert l_last < l0
+        assert !g_tr.read(q_tr.lora_a)?.data().eq(a_before.data())
+        assert !g_tr.read(q_tr.lora_b)?.data().eq(b_before.data())
+        assert g_tr.values[q_tr.base_weight.index()].is_none()
+    }
+
+    // Also test from_quantized_compressed directly (u8 asymmetric + i8 per-channel) with gradcheck & train_step.
+    let q_u8 = QuantizedTensor.quantize_u8_asymmetric(w_orig)?
+    let g_u8 = Graph.new()
+    let rng_u8 = std.rand.seeded(515)
+    let ql_u8 = QloraLinear.from_quantized_compressed(
+        mut g_u8, q_u8, .None, LoraConfig { rank: 2, alpha: 4.0 }, mut rng_u8,
+    )?
+    assert ql_u8.is_compressed && !ql_u8.has_bias
+    assert g_u8.values[ql_u8.base_weight.index()].is_none()
+    g_u8.assign(ql_u8.lora_b, Tensor.randn([2, out_f], mut rng_u8)?)?
+    let x_u8 = g_u8.input(x_t.clone())
+    let out_u8 = ql_u8.forward(mut g_u8, x_u8)?
+    let loss_u8 = g_u8.mse(out_u8, g_u8.constant(y_t.clone()))?
+    let grads_u8 = g_u8.backward(loss_u8)?
+    gradcheck_tol(mut g_u8, loss_u8, x_u8, grads_u8.get(x_u8)?, 0.002, 0.005)?
+    gradcheck_tol(mut g_u8, loss_u8, ql_u8.lora_a, grads_u8.get(ql_u8.lora_a)?, 0.002, 0.005)?
+    gradcheck_tol(mut g_u8, loss_u8, ql_u8.lora_b, grads_u8.get(ql_u8.lora_b)?, 0.002, 0.005)?
+
+    let g_u8_tr = Graph.new()
+    let rng_u8_tr = std.rand.seeded(516)
+    let ql_u8_tr = QloraLinear.from_quantized_compressed(
+        mut g_u8_tr,
+        QuantizedTensor.quantize_per_channel_i8(w_orig, 1)?,
+        .Some(b_orig),
+        LoraConfig { rank: 2, alpha: 4.0 },
+        mut rng_u8_tr,
+    )?
+    let x_u8_tr = g_u8_tr.data(x_t)
+    let y_u8_tr = g_u8_tr.data(y_t)
+    let pred_u8 = ql_u8_tr.forward(mut g_u8_tr, x_u8_tr)?
+    let l_u8 = g_u8_tr.mse(pred_u8, y_u8_tr)?
+    g_u8_tr.minimize(l_u8, .Adam { lr: 0.05 })?
+    let first = g_u8_tr.train_step()?
+    let last = first
+    for _ in 0..12 { last = g_u8_tr.train_step()? }
+    assert last < first
+    assert g_u8_tr.values[ql_u8_tr.base_weight.index()].is_none()
 }
