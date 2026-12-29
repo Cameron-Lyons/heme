@@ -353,3 +353,262 @@ test "lora_linear validates config before freezing base weights or mutating grap
         is .Err(.InvalidHyperparameter)
     assert g.steps().len() == steps_before
 }
+
+test "moe_layer forward_sparse_eager matches dense forward with fewer expert evals and capacity dropping" {
+    // 1. SwiGLU 3D input (`[2, 5, 4]`, 10 tokens, 6 experts, top_k=2, norm_topk_prob=true).
+    let g_sw = Graph.new()
+    let rng_sw = std.rand.seeded(411)
+    let moe_sw = MoeLayer.new(
+        mut g_sw,
+        MoeConfig {
+            dim: 4,
+            hidden_dim: 6,
+            num_experts: 6,
+            top_k: 2,
+            expert_kind: .SwiGlu,
+            aux_loss_weight: 0.05,
+            norm_topk_prob: true,
+        },
+        mut rng_sw,
+    )?
+    let x_sw = Tensor.randn([2, 5, 4], mut rng_sw)?
+    let x_sw_n = g_sw.constant(x_sw.clone())
+    let (dense_out_n, dense_aux_n) = moe_sw.forward(mut g_sw, x_sw_n)?
+    g_sw.forward()?
+    let dense_out = g_sw.read(dense_out_n)?.to_owned()
+    let dense_aux = g_sw.read(dense_aux_n)?.item()?
+
+    let (sparse_out, sparse_aux, stats_sw) = moe_sw.forward_sparse_eager(g_sw, x_sw, 0.0)?
+    assert sparse_out.shape().eq([2, 5, 4])
+    assert test_close(sparse_aux, dense_aux, 1.0e-5, 1.0e-5)
+    for i in 0..dense_out.numel() {
+        assert test_close(sparse_out.data()[i], dense_out.data()[i], 1.0e-5, 1.0e-5)
+    }
+    // True sparse dispatch evaluates strictly fewer (token, expert) pairs than dense MoE!
+    assert stats_sw.num_tokens == 10 && stats_sw.num_experts == 6 && stats_sw.top_k == 2
+    assert stats_sw.expert_token_evals == 20
+    assert stats_sw.dense_token_evals == 60
+    assert stats_sw.expert_token_evals < stats_sw.dense_token_evals
+    assert stats_sw.dropped_assignments == 0 && stats_sw.dropped_tokens == 0
+
+    // 2. GELU Mlp experts with skewed routing (some experts receive 0 tokens -> skipped!).
+    let g_mlp = Graph.new()
+    let rng_mlp = std.rand.seeded(412)
+    let moe_mlp = MoeLayer.new(
+        mut g_mlp,
+        MoeConfig {
+            dim: 4,
+            hidden_dim: 6,
+            num_experts: 4,
+            top_k: 1,
+            expert_kind: .Mlp,
+            aux_loss_weight: 0.1,
+            norm_topk_prob: false,
+        },
+        mut rng_mlp,
+    )?
+    // Force all 8 tokens strongly onto expert 0 so experts 1..3 are idle.
+    g_mlp.assign(
+        moe_mlp.router.weight,
+        Tensor.new([4, 4], [
+            10.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ])?,
+    )?
+    let x_rows: Vec<f32> = Vec.with_capacity(32)
+    for t in 0..8 {
+        x_rows.push(1.0 + t.to_f32() * 0.1)
+        x_rows.push(-0.3 + t.to_f32() * 0.05)
+        x_rows.push(0.4 - t.to_f32() * 0.07)
+        x_rows.push(0.2 + t.to_f32() * 0.03)
+    }
+    let x_mlp = Tensor.from_vec([8, 4], move x_rows)?
+    let x_mlp_n = g_mlp.constant(x_mlp.clone())
+    let (dense_mlp_n, dense_mlp_aux_n) = moe_mlp.forward(mut g_mlp, x_mlp_n)?
+    g_mlp.forward()?
+    let dense_mlp = g_mlp.read(dense_mlp_n)?.to_owned()
+    let dense_mlp_aux = g_mlp.read(dense_mlp_aux_n)?.item()?
+
+    // Unlimited capacity (`capacity_factor = 0.0`): exact parity + only 1 active expert!
+    let (sp_unlim, sp_aux, st_unlim) = moe_mlp.forward_sparse_eager(g_mlp, x_mlp, 0.0)?
+    assert st_unlim.active_experts == 1
+    assert st_unlim.expert_token_evals == 8 && st_unlim.dense_token_evals == 32
+    assert st_unlim.dropped_assignments == 0 && st_unlim.dropped_tokens == 0
+    assert test_close(sp_aux, dense_mlp_aux, 1.0e-5, 1.0e-5)
+    for i in 0..dense_mlp.numel() {
+        assert test_close(sp_unlim.data()[i], dense_mlp.data()[i], 1.0e-5, 1.0e-5)
+    }
+
+    // Capacity factor 1.0 -> capacity = ceil(1.0 * 8 * 1 / 4) = 2: keeps tokens [0, 1], drops [2..8]!
+    let (sp_cap, _, st_cap) = moe_mlp.forward_sparse_eager(g_mlp, x_mlp, 1.0)?
+    assert st_cap.capacity == 2
+    assert st_cap.expert_token_evals == 2
+    assert st_cap.dropped_assignments == 6 && st_cap.dropped_tokens == 6
+    for t in 0..2 {
+        for d in 0..4 {
+            assert test_close(sp_cap.at([t, d])?, dense_mlp.at([t, d])?, 1.0e-5, 1.0e-5)
+        }
+    }
+    for t in 2..8 {
+        for d in 0..4 {
+            assert sp_cap.at([t, d])? == 0.0
+        }
+    }
+
+    // Direct route_tokens_sparse / combine_tokens_sparse round-trip and validation checks.
+    let probs = Tensor.new([3, 3], [
+        0.7, 0.2, 0.1,
+        0.1, 0.8, 0.1,
+        0.6, 0.3, 0.1,
+    ])?
+    let plan = route_tokens_sparse(probs, 1, false, 0.0)?
+    assert plan.expert_token_indices[0].eq([0, 2])
+    assert plan.expert_token_indices[1].eq([1])
+    assert plan.expert_token_indices[2].is_empty()
+    let combined = combine_tokens_sparse(
+        plan,
+        [
+            .Some(Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?),
+            .Some(Tensor.new([1, 2], [5.0, 6.0])?),
+            .None,
+        ],
+        2,
+    )?
+    assert test_close(combined.at([0, 0])?, 0.7, 1.0e-6, 0.0)
+    assert test_close(combined.at([1, 1])?, 4.8, 1.0e-6, 0.0)
+    assert test_close(combined.at([2, 0])?, 1.8, 1.0e-6, 0.0)
+    assert (try route_tokens_sparse(probs, 1, false, -0.5)) is .Err(.InvalidHyperparameter)
+}
+
+test "qlora_linear compressed NF4 and double quantization save memory omit dense graph weight and match parity" {
+    let rng = std.rand.seeded(421)
+    let in_f: u64 = 64
+    let out_f: u64 = 64
+    let w_orig = Tensor.randn([in_f, out_f], mut rng)?
+    let b_orig = Tensor.randn([out_f], mut rng)?
+    let x_2d = Tensor.randn([5, in_f], mut rng)?
+    let x_3d = Tensor.randn([2, 3, in_f], mut rng)?
+    let cfg = LoraConfig { rank: 4, alpha: 8.0 }
+
+    let g_nf4 = Graph.new()
+    let rng_nf4 = std.rand.seeded(422)
+    let q_nf4 = QloraLinear.from_tensor_compressed(
+        mut g_nf4, w_orig, .Some(b_orig.clone()), .Nf4Blockwise, 64, cfg, mut rng_nf4,
+    )?
+    let g_dq = Graph.new()
+    let rng_dq = std.rand.seeded(422)
+    let q_dq = QloraLinear.from_tensor_compressed(
+        mut g_dq, w_orig, .Some(b_orig.clone()), .Nf4DoubleQuant, 64, cfg, mut rng_dq,
+    )?
+    let g_i4 = Graph.new()
+    let rng_i4 = std.rand.seeded(422)
+    let q_i4 = QloraLinear.from_tensor_compressed(
+        mut g_i4, w_orig, .Some(b_orig.clone()), .Int4Blockwise, 64, cfg, mut rng_i4,
+    )?
+    let g_i8 = Graph.new()
+    let rng_i8 = std.rand.seeded(422)
+    let q_i8 = QloraLinear.from_tensor_compressed(
+        mut g_i8, w_orig, .Some(b_orig.clone()), .Int8Blockwise, 64, cfg, mut rng_i8,
+    )?
+
+    // 1. Memory reduction: NF4 > 6x smaller than f32, DoubleQuant strictly smaller than NF4 (>7x).
+    let dense_b = in_f * out_f * 4
+    assert q_nf4.dense_weight_bytes() == dense_b
+    assert q_dq.dense_weight_bytes() == dense_b
+    assert q_nf4.weight_bytes() * 6 < dense_b
+    assert q_dq.weight_bytes() < q_nf4.weight_bytes()
+    assert q_dq.weight_bytes() * 7 < dense_b
+    assert q_i8.weight_bytes() * 3 < dense_b
+
+    // 2. Zero dense f32 weight constant allocated in Graph!
+    assert q_nf4.is_compressed && q_dq.is_compressed
+    assert g_dq.shape(q_dq.base_weight)?.is_empty()
+    for step in g_dq.steps() {
+        let elems = if step.shape.is_empty() { 1 } else { elements(step.shape)? }
+        assert elems < in_f * out_f
+    }
+    let x_dummy = g_dq.constant(x_2d.clone())
+    assert (try q_dq.forward(mut g_dq, x_dummy)) is .Err(.UnsupportedOp)
+
+    // Assign non-zero LoRA B across all compressed layers and verify exact parity with merged_weight.
+    let b_lora = Tensor.randn([4, out_f], mut rng)?
+    g_nf4.assign(q_nf4.lora_b, b_lora.clone())?
+    g_dq.assign(q_dq.lora_b, b_lora.clone())?
+    g_i4.assign(q_i4.lora_b, b_lora.clone())?
+    g_i8.assign(q_i8.lora_b, b_lora.clone())?
+
+    // 3. Exact on-the-fly dequantization parity (both 2D and 3D inputs) vs merged_weight!
+    let out_dq_2d = q_dq.forward_compressed_eager(g_dq, x_2d)?
+    let ref_dq_2d = x_2d.matmul(q_dq.merged_weight(g_dq)?)?.add(b_orig)?
+    assert out_dq_2d.shape().eq([5, out_f])
+    for i in 0..ref_dq_2d.numel() {
+        assert test_close(out_dq_2d.data()[i], ref_dq_2d.data()[i], 1.0e-4, 1.0e-4)
+    }
+
+    let out_dq_3d = q_dq.forward_compressed_eager(g_dq, x_3d)?
+    assert out_dq_3d.shape().eq([2, 3, out_f])
+    let x_3d_flat = x_3d.reshape([6, in_f])?
+    let ref_dq_3d = x_3d_flat.matmul(q_dq.merged_weight(g_dq)?)?.add(b_orig)?.reshape([2, 3, out_f])?
+    for i in 0..ref_dq_3d.numel() {
+        assert test_close(out_dq_3d.data()[i], ref_dq_3d.data()[i], 1.0e-4, 1.0e-4)
+    }
+
+    // Also verify Int8Blockwise and Int4Blockwise eager parity against merged_weight.
+    let out_i8 = q_i8.forward_compressed_eager(g_i8, x_2d)?
+    let ref_i8 = x_2d.matmul(q_i8.merged_weight(g_i8)?)?.add(b_orig)?
+    for i in 0..ref_i8.numel() {
+        assert test_close(out_i8.data()[i], ref_i8.data()[i], 1.0e-4, 1.0e-4)
+    }
+
+    // 4. Numerical accuracy against exact unquantized f32 base + LoRA output:
+    //    NF4 & NF4DoubleQuant stay tight AND NF4 achieves lower error than uniform Int4 on Gaussian W.
+    let lora_delta = g_nf4.read(q_nf4.lora_a)?.to_owned().matmul(b_lora)?
+        .mul(Tensor.scalar(q_nf4.scale))?
+    let exact_out = x_2d.matmul(w_orig.add(lora_delta)?)?.add(b_orig)?
+    let out_nf4 = q_nf4.forward_compressed_eager(g_nf4, x_2d)?
+    let out_i4 = q_i4.forward_compressed_eager(g_i4, x_2d)?
+
+    let norm_sq: f64 = 0.0
+    let err_nf4_sq: f64 = 0.0
+    let err_dq_sq: f64 = 0.0
+    let err_i4_sq: f64 = 0.0
+    let err_i8_sq: f64 = 0.0
+    for i in 0..exact_out.numel() {
+        let e = exact_out.data()[i].to_f64()
+        norm_sq += e * e
+        let d_nf4 = out_nf4.data()[i].to_f64() - e
+        let d_dq = out_dq_2d.data()[i].to_f64() - e
+        let d_i4 = out_i4.data()[i].to_f64() - e
+        let d_i8 = out_i8.data()[i].to_f64() - e
+        err_nf4_sq += d_nf4 * d_nf4
+        err_dq_sq += d_dq * d_dq
+        err_i4_sq += d_i4 * d_i4
+        err_i8_sq += d_i8 * d_i8
+    }
+    let rel_nf4 = (err_nf4_sq / norm_sq).sqrt()
+    let rel_dq = (err_dq_sq / norm_sq).sqrt()
+    let rel_i4 = (err_i4_sq / norm_sq).sqrt()
+    let rel_i8 = (err_i8_sq / norm_sq).sqrt()
+    assert rel_i8 < 0.01
+    assert rel_nf4 < 0.08
+    assert rel_dq < 0.08
+    assert rel_nf4 < rel_i4
+
+    // 5. Verify from_tensor with Nf4DoubleQuant also supports in-graph forward + LoRA gradcheck.
+    let g_tr = Graph.new()
+    let rng_tr = std.rand.seeded(423)
+    let w_sm = Tensor.randn([8, 6], mut rng_tr)?
+    let q_tr = QloraLinear.from_tensor(
+        mut g_tr, w_sm, .None, .Nf4DoubleQuant, LoraConfig { rank: 2, alpha: 4.0 }, mut rng_tr,
+    )?
+    assert !q_tr.is_compressed
+    g_tr.assign(q_tr.lora_b, Tensor.randn([2, 6], mut rng_tr)?)?
+    let x_tr = g_tr.input(Tensor.randn([3, 8], mut rng_tr)?)
+    let y_tr = q_tr.forward(mut g_tr, x_tr)?
+    let loss_tr = g_tr.mean(g_tr.square(y_tr)?)?
+    let grads_tr = g_tr.backward(loss_tr)?
+    gradcheck_tol(mut g_tr, loss_tr, q_tr.lora_a, grads_tr.get(q_tr.lora_a)?, 0.002, 0.005)?
+    gradcheck_tol(mut g_tr, loss_tr, q_tr.lora_b, grads_tr.get(q_tr.lora_b)?, 0.002, 0.005)?
+}

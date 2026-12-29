@@ -1,0 +1,604 @@
+/// Tests for `sliding_window_attention_bias`, `SlidingWindowKvCache`, `QuantizedKvCache`
+/// (`Int8Symmetric`, `Int8Asymmetric`, `Fp8E4M3`), `PagedKvCache` (allocation, COW fork,
+/// eager & graph GQA attention), `PrefixCache` (radix hits/misses & LRU eviction), and
+/// `ContinuousBatchScheduler` (chunked prefill, mixed batches, preemption/resumption, prefix reuse).
+namespace heme
+
+priv fn srv_test_fill_kv(
+    num_heads: u64,
+    seq_len: u64,
+    head_dim: u64,
+    seed: u64,
+) -> (Tensor, Tensor) fails { Error } {
+    let rng = std.rand.seeded(seed)
+    let k = Tensor.randn([1, num_heads, seq_len, head_dim], mut rng)?
+    let v = Tensor.randn([1, num_heads, seq_len, head_dim], mut rng)?
+    (move k, move v)
+}
+
+priv fn srv_test_dense_gqa_sdpa(
+    move q: Tensor,
+    move k: Tensor,
+    move v: Tensor,
+    mask: AttentionMaskSpec,
+) -> Tensor fails { Error } {
+    let g = Graph.new()
+    let qn = g.constant(move q)
+    let kn = g.constant(move k)
+    let vn = g.constant(move v)
+    let num_q = g.shape(qn)?[1]
+    let num_kv = g.shape(kn)?[1]
+    let reps = num_q / num_kv
+    let ke = if reps == 1 { kn } else { g.repeat_interleave(kn, reps, 1)? }
+    let ve = if reps == 1 { vn } else { g.repeat_interleave(vn, reps, 1)? }
+    let out = g.scaled_dot_product_attention(qn, ke, ve, mask)?
+    g.forward()?
+    g.read(out)?.to_owned()
+}
+
+test "sliding_window_attention_bias and SlidingWindowKvCache eviction match full sliding-window attention" {
+    // 1. Verify sliding_window_attention_bias matches sliding_window_mask for offset = 0.
+    assert (try sliding_window_attention_bias(4, 4, 0, 0)) is .Err(.InvalidHyperparameter)
+    let ref_mask = sliding_window_mask(6, 3)?
+    let bias_full = sliding_window_attention_bias(6, 6, 0, 3)?
+    assert bias_full.shape().eq([6, 6])
+    for i in 0..ref_mask.numel() {
+        let a = ref_mask.data()[i]
+        let b = bias_full.data()[i]
+        assert (a == 0.0 && b == 0.0) || (a == std.f32.NEG_INFINITY && b == std.f32.NEG_INFINITY)
+    }
+
+    // Verify non-zero offset window boundaries (`offset=3, window_size=3, q_len=2, kv_len=5`):
+    // row 0 (pos 3) allows cols {1, 2, 3}; row 1 (pos 4) allows cols {2, 3, 4}.
+    let b_off = sliding_window_attention_bias(2, 5, 3, 3)?
+    assert b_off.at([0, 0])? == std.f32.NEG_INFINITY
+    assert b_off.at([0, 1])? == 0.0
+    assert b_off.at([0, 2])? == 0.0
+    assert b_off.at([0, 3])? == 0.0
+    assert b_off.at([0, 4])? == std.f32.NEG_INFINITY
+    assert b_off.at([1, 0])? == std.f32.NEG_INFINITY
+    assert b_off.at([1, 1])? == std.f32.NEG_INFINITY
+    assert b_off.at([1, 2])? == 0.0
+    assert b_off.at([1, 3])? == 0.0
+    assert b_off.at([1, 4])? == 0.0
+
+    // 2. Full-sequence sliding-window attention reference (`B=2, H_q=4, H_kv=2, T=8, D=4, W=3`).
+    let rng = std.rand.seeded(401)
+    let q_full = Tensor.randn([2, 4, 8, 4], mut rng)?
+    let k_full = Tensor.randn([2, 2, 8, 4], mut rng)?
+    let v_full = Tensor.randn([2, 2, 8, 4], mut rng)?
+
+    let g_ref = Graph.new()
+    let sw_bias = g_ref.constant(sliding_window_attention_bias(8, 8, 0, 3)?)
+    let q_ref = g_ref.constant(q_full.clone())
+    let k_ref = g_ref.repeat_interleave(g_ref.constant(k_full.clone()), 2, 1)?
+    let v_ref = g_ref.repeat_interleave(g_ref.constant(v_full.clone()), 2, 1)?
+    let out_ref_n = g_ref.scaled_dot_product_attention(q_ref, k_ref, v_ref, .Additive(sw_bias))?
+    g_ref.forward()?
+    let out_ref = g_ref.read(out_ref_n)?.to_owned()
+
+    // 3. Single-token autoregressive decode with SlidingWindowKvCache (window_size = 3).
+    assert (try SlidingWindowKvCache.new(0)) is .Err(.InvalidHyperparameter)
+    let g_inc = Graph.new()
+    let sw = SlidingWindowKvCache.new(3)?
+    assert sw.is_empty() && sw.len() == 0 && sw.total_seen == 0 && sw.evicted == 0
+    assert sw.to_tensors(g_inc)? is .None
+
+    let q_all_n = g_inc.constant(q_full.clone())
+    let k_all_n = g_inc.constant(k_full.clone())
+    let v_all_n = g_inc.constant(v_full.clone())
+    let step_outs: Vec<Node> = Vec.with_capacity(8)
+    for t in 0..8 {
+        let qt = g_inc.narrow(q_all_n, 2, t, 1)?
+        let kt = g_inc.narrow(k_all_n, 2, t, 1)?
+        let vt = g_inc.narrow(v_all_n, 2, t, 1)?
+        let (wk, wv, off) = sw.step(mut g_inc, kt, vt)?
+        let exp_len = if t + 1 < 3 { t + 1 } else { 3 }
+        assert sw.len() == exp_len
+        assert sw.total_seen == t + 1
+        assert sw.evicted == (t + 1) - exp_len
+        assert off == exp_len - 1
+        let bias_t = sw.attention_bias(1)?
+        let ke = g_inc.repeat_interleave(wk, 2, 1)?
+        let ve = g_inc.repeat_interleave(wv, 2, 1)?
+        let yt = g_inc.scaled_dot_product_attention(qt, ke, ve, .Additive(g_inc.constant(bias_t)))?
+        step_outs.push(yt)
+    }
+    let cat_out = g_inc.concat(step_outs, 2)?
+    g_inc.forward()?
+    let out_inc = g_inc.read(cat_out)?
+    for i in 0..out_ref.numel() {
+        assert test_close(out_inc.data()[i], out_ref.data()[i], 1.0e-5, 1.0e-5)
+    }
+
+    // Verify retained rolling window contains exact last 3 tokens [5, 6, 7].
+    let .Some((kept_k, kept_v)) = sw.to_tensors(g_inc)? else { assert false; return }
+    assert kept_k.shape().eq([2, 2, 3, 4])
+    assert kept_v.shape().eq([2, 2, 3, 4])
+    let ref_last_k = k_full.narrow(2, 5, 3)?
+    let ref_last_v = v_full.narrow(2, 5, 3)?
+    for i in 0..ref_last_k.numel() {
+        assert test_close(kept_k.data()[i], ref_last_k.data()[i], 1.0e-6, 0.0)
+        assert test_close(kept_v.data()[i], ref_last_v.data()[i], 1.0e-6, 0.0)
+    }
+
+    // 4. Multi-token chunked prefill [4, 2, 2] (`q_len > window_size` on first chunk!)
+    //    must STILL achieve exact parity with full sliding-window attention.
+    let g_ch = Graph.new()
+    let sw_ch = SlidingWindowKvCache.new(3)?
+    let q_cn = g_ch.constant(q_full)
+    let k_cn = g_ch.constant(k_full)
+    let v_cn = g_ch.constant(v_full)
+    let chunks: [(u64, u64); 3] = [(0, 4), (4, 2), (6, 2)]
+    let ch_outs: Vec<Node> = Vec.with_capacity(3)
+    for c in chunks {
+        let qc = g_ch.narrow(q_cn, 2, c.0, c.1)?
+        let kc = g_ch.narrow(k_cn, 2, c.0, c.1)?
+        let vc = g_ch.narrow(v_cn, 2, c.0, c.1)?
+        let (ak, av, _) = sw_ch.step(mut g_ch, kc, vc)?
+        let bias_c = sw_ch.attention_bias(c.1)?
+        let ke = g_ch.repeat_interleave(ak, 2, 1)?
+        let ve = g_ch.repeat_interleave(av, 2, 1)?
+        let yc = g_ch.scaled_dot_product_attention(qc, ke, ve, .Additive(g_ch.constant(bias_c)))?
+        ch_outs.push(yc)
+    }
+    let ch_cat = g_ch.concat(ch_outs, 2)?
+    g_ch.forward()?
+    let out_ch = g_ch.read(ch_cat)?
+    for i in 0..out_ref.numel() {
+        assert test_close(out_ch.data()[i], out_ref.data()[i], 1.0e-5, 1.0e-5)
+    }
+    assert sw_ch.len() == 3 && sw_ch.total_seen == 8 && sw_ch.evicted == 5
+
+    // Verify `append` enforces rolling window size and `reset` clears all counters.
+    let k_app = g_ch.narrow(k_cn, 2, 0, 2)?
+    let v_app = g_ch.narrow(v_cn, 2, 0, 2)?
+    let (ak2, _) = sw_ch.append(mut g_ch, k_app, v_app)?
+    assert g_ch.shape(ak2)?[2] == 3
+    assert sw_ch.len() == 3 && sw_ch.total_seen == 10 && sw_ch.evicted == 7
+    sw_ch.reset()
+    assert sw_ch.is_empty() && sw_ch.len() == 0 && sw_ch.total_seen == 0 && sw_ch.evicted == 0
+}
+
+test "QuantizedKvCache Int8Symmetric Int8Asymmetric and Fp8E4M3 reduce memory and match attention" {
+    let rng = std.rand.seeded(402)
+    let batch: u64 = 2
+    let kv_heads: u64 = 2
+    let q_heads: u64 = 4
+    let seq_len: u64 = 12
+    let q_len: u64 = 4
+    let head_dim: u64 = 32
+
+    let k_full = Tensor.randn([batch, kv_heads, seq_len, head_dim], mut rng)?
+    let v_full = Tensor.randn([batch, kv_heads, seq_len, head_dim], mut rng)?
+    let q_t = Tensor.randn([batch, q_heads, q_len, head_dim], mut rng)?
+
+    // Full-precision f32 GQA causal attention reference (`offset = 8`, queries at positions 8..12).
+    let ref_causal = srv_test_dense_gqa_sdpa(
+        q_t.clone(), k_full.clone(), v_full.clone(), .CausalOffset(8),
+    )?
+    let ref_full = srv_test_dense_gqa_sdpa(
+        q_t.clone(), k_full.clone(), v_full.clone(), .Full,
+    )?
+
+    let schemes: [(QuantKvScheme, f32); 3] = [
+        (.Int8Symmetric, 0.02),
+        (.Int8Asymmetric, 0.02),
+        (.Fp8E4M3, 0.08),
+    ]
+
+    for entry in schemes {
+        let scheme = entry.0
+        let max_f32_err = entry.1
+        let qcache = QuantizedKvCache.new(batch, kv_heads, head_dim, scheme)?
+        assert qcache.is_empty() && qcache.len() == 0
+        assert qcache.dequantize_kv()? is .None
+
+        // Append in three incremental chunks: 5 + 4 + 3 = 12.
+        qcache.append(k_full.narrow(2, 0, 5)?, v_full.narrow(2, 0, 5)?)?
+        qcache.append(k_full.narrow(2, 5, 4)?, v_full.narrow(2, 5, 4)?)?
+        qcache.append(k_full.narrow(2, 9, 3)?, v_full.narrow(2, 9, 3)?)?
+        assert qcache.len() == seq_len
+        assert !qcache.is_empty()
+
+        // Memory footprint is strictly < 1/3 of dense f32 KV cache (>3x savings at head_dim=32).
+        let mem = qcache.memory_bytes()
+        let dense = qcache.dense_f32_bytes()
+        assert dense == 2 * batch * kv_heads * seq_len * head_dim * 4
+        assert mem * 3 < dense
+
+        // On-the-fly attention_eager must match dequantize_kv + Graph SDPA to machine precision.
+        let .Some((dq_k, dq_v)) = qcache.dequantize_kv()? else { assert false; return }
+        assert dq_k.shape().eq([batch, kv_heads, seq_len, head_dim])
+        assert dq_v.shape().eq([batch, kv_heads, seq_len, head_dim])
+
+        let dq_causal_ref = srv_test_dense_gqa_sdpa(
+            q_t.clone(), dq_k.clone(), dq_v.clone(), .CausalOffset(8),
+        )?
+        let eager_causal = qcache.attention_eager(q_t, 8, true)?
+        assert eager_causal.shape().eq([batch, q_heads, q_len, head_dim])
+        for i in 0..eager_causal.numel() {
+            assert test_close(eager_causal.data()[i], dq_causal_ref.data()[i], 1.0e-5, 1.0e-5)
+        }
+
+        // Also verify full (non-causal) on-the-fly attention matches dequantized SDPA.
+        let dq_full_ref = srv_test_dense_gqa_sdpa(q_t.clone(), dq_k, dq_v, .Full)?
+        let eager_full = qcache.attention_eager(q_t, 0, false)?
+        for i in 0..eager_full.numel() {
+            assert test_close(eager_full.data()[i], dq_full_ref.data()[i], 1.0e-5, 1.0e-5)
+        }
+
+        // Verify numerical fidelity against full-precision f32 reference attention.
+        let max_diff_c: f32 = 0.0
+        let max_diff_f: f32 = 0.0
+        for i in 0..ref_causal.numel() {
+            let dc = (eager_causal.data()[i] - ref_causal.data()[i]).abs()
+            let df = (eager_full.data()[i] - ref_full.data()[i]).abs()
+            if dc > max_diff_c { max_diff_c = dc }
+            if df > max_diff_f { max_diff_f = df }
+        }
+        assert max_diff_c < max_f32_err
+        assert max_diff_f < max_f32_err
+
+        // Reset clears all state cleanly.
+        qcache.reset()
+        assert qcache.is_empty() && qcache.memory_bytes() == 0 && qcache.dense_f32_bytes() == 0
+    }
+
+    // Verify Int8Asymmetric handles positive-shifted (asymmetric) distributions accurately.
+    let k_shifted = k_full.add(Tensor.scalar(12.0))?
+    let v_shifted = v_full.add(Tensor.scalar(-8.0))?
+    let q_asym = QuantizedKvCache.new(batch, kv_heads, head_dim, .Int8Asymmetric)?
+    q_asym.append(k_shifted, v_shifted)?
+    let ref_shifted = srv_test_dense_gqa_sdpa(q_t.clone(), k_shifted, v_shifted, .CausalOffset(8))?
+    let out_shifted = q_asym.attention_eager(q_t, 8, true)?
+    let max_shift_err: f32 = 0.0
+    for i in 0..ref_shifted.numel() {
+        let d = (out_shifted.data()[i] - ref_shifted.data()[i]).abs()
+        if d > max_shift_err { max_shift_err = d }
+    }
+    assert max_shift_err < 0.08
+}
+
+test "PagedKvCache handles allocation COW fork isolation and eager/graph GQA attention parity" {
+    let kv = PagedKvCache.new(12, 4, 2, 8)?
+    assert kv.num_free_blocks() == 12 && kv.num_used_blocks() == 0
+    assert kv.cow_copy_count() == 0
+
+    // Create two interleaved sequences so seq 0's physical blocks are non-contiguous.
+    kv.allocate_sequence(0)?
+    kv.allocate_sequence(1)?
+    let (k0_full, v0_full) = srv_test_fill_kv(2, 9, 8, 501)?
+    let (k1_full, v1_full) = srv_test_fill_kv(2, 6, 8, 502)?
+
+    kv.append_tokens(0, k0_full.narrow(2, 0, 3)?, v0_full.narrow(2, 0, 3)?)?
+    kv.append_tokens(1, k1_full.narrow(2, 0, 4)?, v1_full.narrow(2, 0, 4)?)?
+    kv.append_tokens(0, k0_full.narrow(2, 3, 2)?, v0_full.narrow(2, 3, 2)?)?
+    kv.append_tokens(1, k1_full.narrow(2, 4, 2)?, v1_full.narrow(2, 4, 2)?)?
+
+    // Seq 0 now has 5 tokens (2 blocks: block 0 full [4], block 1 partial [1]).
+    assert kv.sequence_len(0)? == 5
+    assert kv.sequence_len(1)? == 6
+    let bt0_before = kv.block_table(0)?
+    assert bt0_before.num_blocks() == 2
+    assert bt0_before.blocks[0] != bt0_before.blocks[1]
+    assert kv.refcount(bt0_before.blocks[0])? == 1
+    assert kv.refcount(bt0_before.blocks[1])? == 1
+    let used_before_fork = kv.num_used_blocks()
+    assert used_before_fork == 4
+
+    // Zero-copy COW fork: seq 2 shares seq 0's physical blocks without allocating new blocks!
+    kv.fork_sequence(0, 2)?
+    assert kv.num_used_blocks() == used_before_fork
+    assert kv.cow_copy_count() == 0
+    assert kv.sequence_len(2)? == 5
+    assert kv.refcount(bt0_before.blocks[0])? == 2
+    assert kv.refcount(bt0_before.blocks[1])? == 2
+
+    // Writing 2 tokens to forked seq 2 touches partial shared block 1 -> triggers 1 COW copy!
+    let (k2_tail, v2_tail) = srv_test_fill_kv(2, 2, 8, 503)?
+    assert kv.blocks_needed_for_append(2, 2)? == 1
+    kv.append_tokens(2, k2_tail, v2_tail)?
+    assert kv.cow_copy_count() == 1
+    assert kv.sequence_len(2)? == 7
+    let bt2 = kv.block_table(2)?
+    // Logical block 0 (full prefix) remains shared; logical block 1 diverged via COW!
+    assert bt2.blocks[0] == bt0_before.blocks[0]
+    assert bt2.blocks[1] != bt0_before.blocks[1]
+    assert kv.refcount(bt0_before.blocks[0])? == 2
+    assert kv.refcount(bt0_before.blocks[1])? == 1
+    assert kv.refcount(bt2.blocks[1])? == 1
+
+    // Now finish appending remaining 4 tokens to seq 0 -> seq 0 has all 9 tokens across 3 blocks.
+    kv.append_tokens(0, k0_full.narrow(2, 5, 4)?, v0_full.narrow(2, 5, 4)?)?
+    assert kv.sequence_len(0)? == 9
+    let slots0 = kv.slot_mapping(0)?
+    assert slots0.len() == 9
+    let bt0 = kv.block_table(0)?
+    assert bt0.num_blocks() == 3
+    for pos in 0..9 {
+        assert slots0[pos] == bt0.blocks[pos / 4] * 4 + (pos % 4)
+    }
+
+    // Verify eager AND graph GQA paged attention match dense reference on seq 0 (9 tokens)
+    // and isolated forked seq 2 (5 shared prefix + 2 divergent tokens = 7 tokens)!
+    let rng_q = std.rand.seeded(504)
+    let q_t = Tensor.randn([1, 4, 3, 8], mut rng_q)?
+
+    let ref_seq0 = srv_test_dense_gqa_sdpa(
+        q_t.clone(), k0_full.clone(), v0_full.clone(), .CausalOffset(6),
+    )?
+    let eager_seq0 = kv.paged_attention_eager(0, q_t, 6, true)?
+    let g_p0 = Graph.new()
+    let q_n0 = g_p0.constant(q_t.clone())
+    let graph_n0 = kv.paged_attention_graph(mut g_p0, 0, q_n0, .CausalOffset(6))?
+    g_p0.forward()?
+    let graph_seq0 = g_p0.read(graph_n0)?
+    for i in 0..ref_seq0.numel() {
+        assert test_close(eager_seq0.data()[i], ref_seq0.data()[i], 1.0e-5, 1.0e-5)
+        assert test_close(graph_seq0.data()[i], ref_seq0.data()[i], 1.0e-5, 1.0e-5)
+    }
+
+    // Seq 2 reference = concat(k0[0..5], k2_tail[0..2]): proves COW isolation preserved both!
+    let k2_ref = Tensor.concat([k0_full.narrow(2, 0, 5)?, k2_tail], 2)?
+    let v2_ref = Tensor.concat([v0_full.narrow(2, 0, 5)?, v2_tail], 2)?
+    let ref_seq2 = srv_test_dense_gqa_sdpa(q_t.clone(), k2_ref, v2_ref, .CausalOffset(4))?
+    let eager_seq2 = kv.paged_attention_eager(2, q_t, 4, true)?
+    let g_p2 = Graph.new()
+    let q_n2 = g_p2.constant(q_t)
+    let graph_n2 = kv.paged_attention_graph(mut g_p2, 2, q_n2, .CausalOffset(4))?
+    g_p2.forward()?
+    let graph_seq2 = g_p2.read(graph_n2)?
+    for i in 0..ref_seq2.numel() {
+        assert test_close(eager_seq2.data()[i], ref_seq2.data()[i], 1.0e-5, 1.0e-5)
+        assert test_close(graph_seq2.data()[i], ref_seq2.data()[i], 1.0e-5, 1.0e-5)
+    }
+
+    // Atomic OOM check: requesting more blocks than available fails without mutating seq 1.
+    let (k_huge, v_huge) = srv_test_fill_kv(2, 40, 8, 505)?
+    let free_before_oom = kv.num_free_blocks()
+    assert (try kv.append_tokens(1, k_huge, v_huge)) is .Err(.OutOfBounds)
+    assert kv.sequence_len(1)? == 6
+    assert kv.num_free_blocks() == free_before_oom
+
+    // Freeing all sequences returns every physical block to the free pool.
+    kv.free_sequence(0)?
+    kv.free_sequence(1)?
+    kv.free_sequence(2)?
+    assert kv.num_free_blocks() == 12 && kv.num_used_blocks() == 0
+}
+
+test "PrefixCache radix trie tracks hits/misses protects pinned blocks and evicts LRU leaves" {
+    let kv = PagedKvCache.new(8, 4, 2, 4)?
+    let pc = PrefixCache.new(4)?
+
+    // Insert prompt A: [1,2,3,4, 5,6,7,8] (2 blocks).
+    kv.allocate_sequence(0)?
+    let (ka, va) = srv_test_fill_kv(2, 8, 4, 601)?
+    kv.append_tokens(0, ka, va)?
+    let bta = kv.block_table(0)?
+    let ins_a = pc.insert(mut kv, [1, 2, 3, 4, 5, 6, 7, 8], bta.blocks.view_of())?
+    assert ins_a == 2
+    assert pc.cached_blocks() == 2
+    assert kv.refcount(bta.blocks[0])? == 2
+    assert kv.refcount(bta.blocks[1])? == 2
+
+    // Insert prompt B sharing first chunk [1,2,3,4], diverging on [9,10,11,12].
+    kv.share_prefix_blocks(1, [bta.blocks[0]], 4)?
+    let (kb_tail, vb_tail) = srv_test_fill_kv(2, 4, 4, 602)?
+    kv.append_tokens(1, kb_tail, vb_tail)?
+    let btb = kv.block_table(1)?
+    let ins_b = pc.insert(mut kv, [1, 2, 3, 4, 9, 10, 11, 12], btb.blocks.view_of())?
+    assert ins_b == 1
+    assert pc.cached_blocks() == 3
+
+    // Release active sequences; blocks remain alive solely via PrefixCache (refcount == 1).
+    kv.free_sequence(0)?
+    kv.free_sequence(1)?
+    assert kv.num_used_blocks() == 3
+    assert kv.refcount(bta.blocks[0])? == 1
+    assert kv.refcount(bta.blocks[1])? == 1
+    assert kv.refcount(btb.blocks[1])? == 1
+
+    // Match prompt A (refreshes A's LRU timestamp so B's leaf becomes oldest) + test a miss.
+    let hit_a = pc.match_prefix([1, 2, 3, 4, 5, 6, 7, 8, 99])
+    assert hit_a.num_blocks == 2 && hit_a.matched_tokens == 8
+    assert hit_a.block_ids.eq(bta.blocks)
+    let miss_c = pc.match_prefix([77, 78, 79, 80])
+    assert miss_c.num_blocks == 0 && miss_c.matched_tokens == 0
+    let st1 = pc.stats()
+    assert st1.hits == 1 && st1.misses == 1 && st1.matched_blocks == 2 && st1.matched_tokens == 8
+
+    // Evict 1 block: must evict B's LRU leaf [9,10,11,12], leaving A intact!
+    let evicted1 = pc.evict_lru(mut kv, 1)?
+    assert evicted1 == 1
+    assert kv.num_used_blocks() == 2
+    assert pc.cached_blocks() == 2
+    assert pc.peek_prefix([1, 2, 3, 4, 9, 10, 11, 12]).matched_tokens == 4
+    assert pc.peek_prefix([1, 2, 3, 4, 5, 6, 7, 8]).matched_tokens == 8
+
+    // Pin prompt A to an active sequence -> evict_lru must NOT evict pinned blocks (refcount >= 2).
+    kv.share_prefix_blocks(2, hit_a.block_ids.view_of(), 8)?
+    assert pc.evict_lru(mut kv, 4)? == 0
+    assert pc.cached_blocks() == 2
+
+    // Unpin sequence 2 -> bottom-up LRU eviction reclaims A's leaf then shared root!
+    kv.free_sequence(2)?
+    let evicted_rest = pc.evict_lru(mut kv, 4)?
+    assert evicted_rest == 2
+    assert pc.cached_blocks() == 0
+    assert kv.num_free_blocks() == 8
+    assert pc.stats().evicted_blocks == 3
+}
+
+test "ContinuousBatchScheduler supports chunked prefill mixed batches preemption and prefix reuse" {
+    // --- Scenario A: Chunked prefill + mixed in-flight prefill & decode ---
+    let kv_a = PagedKvCache.new(16, 4, 2, 4)?
+    let sched_a = ContinuousBatchScheduler.new(
+        SchedulerConfig {
+            max_batch_tokens: 5,
+            max_num_seqs: 3,
+            max_prefill_chunk: 3,
+            enable_prefix_cache: false,
+        },
+        4,
+    )?
+    let s0 = sched_a.add_request([1, 2, 3, 4], 3)?
+    let s1 = sched_a.add_request([11, 12, 13, 14, 15, 16, 17, 18], 2)?
+    assert sched_a.status(s0)? is .Waiting
+    assert sched_a.num_waiting() == 2
+
+    let saw_mixed_batch = false
+    let s2_opt: Option<u64> = .None
+    let steps_a: u64 = 0
+    while sched_a.has_pending() && steps_a < 30 {
+        // Dynamically enqueue a third request mid-flight to exercise continuous batching.
+        if steps_a == 2 && s2_opt is .None {
+            s2_opt = .Some(sched_a.add_request([31, 32, 33, 34, 35], 2)?)
+        }
+        let batch = sched_a.schedule_step(mut kv_a)?
+        assert batch.total_tokens > 0 && batch.total_tokens <= 5
+        assert sched_a.num_running() <= 3
+        if !batch.prefill_spans.is_empty() && !batch.decode_spans.is_empty() {
+            saw_mixed_batch = true
+        }
+        for sp in batch.prefill_spans {
+            assert sp.num_tokens <= 3
+            let (kp, vp) = srv_test_fill_kv(2, sp.num_tokens, 4, 700 + steps_a * 10 + sp.seq_id)?
+            kv_a.append_tokens(sp.seq_id, kp, vp)?
+            sched_a.commit_prefill(mut kv_a, sp.seq_id, sp.num_tokens)?
+        }
+        for sp in batch.decode_spans {
+            assert sp.num_tokens == 1
+            let (kd, vd) = srv_test_fill_kv(2, 1, 4, 800 + steps_a * 10 + sp.seq_id)?
+            kv_a.append_tokens(sp.seq_id, kd, vd)?
+            sched_a.commit_decode(mut kv_a, sp.seq_id, 1000 + steps_a, false)?
+        }
+        steps_a += 1
+    }
+    assert !sched_a.has_pending()
+    assert saw_mixed_batch
+    assert sched_a.status(s0)? is .Finished && sched_a.status(s1)? is .Finished
+    assert sched_a.request(s0)?.generated_tokens.len() == 3
+    assert sched_a.request(s1)?.generated_tokens.len() == 2
+    if s2_opt is .Some(s2) {
+        assert sched_a.status(s2)? is .Finished
+        assert sched_a.request(s2)?.generated_tokens.len() == 2
+    }
+    assert kv_a.num_free_blocks() == 16
+
+    // --- Scenario B: KV block pressure preemption + later resumption ---
+    // Tight 4-block pool (16 token slots): two 6-token prompts consume all 4 blocks initially,
+    // then growing past 8 tokens triggers preemption of the newer request and resumption later!
+    let kv_b = PagedKvCache.new(4, 4, 2, 4)?
+    let sched_b = ContinuousBatchScheduler.new(
+        SchedulerConfig {
+            max_batch_tokens: 16,
+            max_num_seqs: 4,
+            max_prefill_chunk: 8,
+            enable_prefix_cache: true,
+        },
+        4,
+    )?
+    let p0 = sched_b.add_request([1, 2, 3, 4, 5, 6], 6)?
+    let p1 = sched_b.add_request([21, 22, 23, 24, 25, 26], 4)?
+
+    let saw_preempt = false
+    let saw_resume = false
+    let steps_b: u64 = 0
+    while sched_b.has_pending() && steps_b < 40 {
+        let batch = sched_b.schedule_step(mut kv_b)?
+        if !batch.preempted_seq_ids.is_empty() {
+            saw_preempt = true
+            assert batch.preempted_seq_ids[0] == p1
+            assert sched_b.status(p1)? is .Preempted
+            assert sched_b.num_preempted() == 1
+        }
+        if !batch.resumed_seq_ids.is_empty() {
+            saw_resume = true
+            assert batch.resumed_seq_ids[0] == p1
+        }
+        for sp in batch.prefill_spans {
+            let (kp, vp) = srv_test_fill_kv(2, sp.num_tokens, 4, 900 + steps_b * 10 + sp.seq_id)?
+            kv_b.append_tokens(sp.seq_id, kp, vp)?
+            sched_b.commit_prefill(mut kv_b, sp.seq_id, sp.num_tokens)?
+        }
+        for sp in batch.decode_spans {
+            let (kd, vd) = srv_test_fill_kv(2, 1, 4, 950 + steps_b * 10 + sp.seq_id)?
+            kv_b.append_tokens(sp.seq_id, kd, vd)?
+            sched_b.commit_decode(mut kv_b, sp.seq_id, 2000 + steps_b, false)?
+        }
+        steps_b += 1
+    }
+    assert !sched_b.has_pending()
+    assert saw_preempt && saw_resume
+    assert sched_b.total_preemptions() >= 1
+    assert sched_b.request(p1)?.num_preemptions >= 1
+    assert sched_b.request(p0)?.generated_tokens.len() == 6
+    assert sched_b.request(p1)?.generated_tokens.len() == 4
+    assert sched_b.num_finished() == 2
+
+    // --- Scenario C: Automatic cross-request PrefixCache reuse ---
+    let kv_c = PagedKvCache.new(10, 4, 2, 4)?
+    let sched_c = ContinuousBatchScheduler.new(
+        SchedulerConfig {
+            max_batch_tokens: 32,
+            max_num_seqs: 4,
+            max_prefill_chunk: 16,
+            enable_prefix_cache: true,
+        },
+        4,
+    )?
+    // Request 0 populates 2 full prefix blocks ([10..80]) plus 2 suffix tokens.
+    let c0 = sched_c.add_request([10, 20, 30, 40, 50, 60, 70, 80, 101, 102], 1)?
+    let (k_sys, v_sys) = srv_test_fill_kv(2, 8, 4, 990)?
+    let (k_s0, v_s0) = srv_test_fill_kv(2, 2, 4, 991)?
+    let b0 = sched_c.schedule_step(mut kv_c)?
+    assert b0.prefix_cache_hits == 0
+    assert b0.prefill_spans.len() == 1 && b0.prefill_spans[0].num_tokens == 10
+    kv_c.append_tokens(c0, Tensor.concat([k_sys.clone(), k_s0], 2)?, Tensor.concat([v_sys.clone(), v_s0], 2)?)?
+    sched_c.commit_prefill(mut kv_c, c0, 10)?
+    let b0_dec = sched_c.schedule_step(mut kv_c)?
+    assert b0_dec.decode_spans.len() == 1
+    let (kd0, vd0) = srv_test_fill_kv(2, 1, 4, 992)?
+    kv_c.append_tokens(c0, kd0, vd0)?
+    sched_c.commit_decode(mut kv_c, c0, 555, false)?
+    assert sched_c.status(c0)? is .Finished
+
+    // Request 1 shares the 8-token system prompt prefix -> reuses 2 blocks and prefills only 3 tokens!
+    let c1 = sched_c.add_request([10, 20, 30, 40, 50, 60, 70, 80, 201, 202, 203], 1)?
+    let b1 = sched_c.schedule_step(mut kv_c)?
+    assert b1.prefix_cache_hits == 1
+    assert b1.prefill_spans.len() == 1
+    assert b1.prefill_spans[0].start_pos == 8 && b1.prefill_spans[0].num_tokens == 3
+    assert sched_c.request(c1)?.cached_prefix_tokens == 8
+
+    // Append c1's 3 uncached suffix tokens and verify paged attention sees the EXACT reused prefix KV!
+    let (k_s1, v_s1) = srv_test_fill_kv(2, 3, 4, 993)?
+    kv_c.append_tokens(c1, k_s1, v_s1)?
+    let rng_qc = std.rand.seeded(994)
+    let q_c1 = Tensor.randn([1, 4, 3, 4], mut rng_qc)?
+    let paged_c1 = kv_c.paged_attention_eager(c1, q_c1, 8, true)?
+    let dense_c1 = srv_test_dense_gqa_sdpa(
+        q_c1,
+        Tensor.concat([k_sys, k_s1], 2)?,
+        Tensor.concat([v_sys, v_s1], 2)?,
+        .CausalOffset(8),
+    )?
+    for i in 0..dense_c1.numel() {
+        assert test_close(paged_c1.data()[i], dense_c1.data()[i], 1.0e-5, 1.0e-5)
+    }
+    sched_c.commit_prefill(mut kv_c, c1, 3)?
+    sched_c.abort_request(mut kv_c, c1)?
+    assert sched_c.status(c1)? is .Finished
+
+    // Request 2 matches ALL 8 prompt tokens -> enters Decoding immediately with 0 prefill tokens!
+    let c2 = sched_c.add_request([10, 20, 30, 40, 50, 60, 70, 80], 2)?
+    let b2 = sched_c.schedule_step(mut kv_c)?
+    assert b2.prefix_cache_hits == 1
+    assert b2.prefill_spans.is_empty() && b2.decode_spans.len() == 1
+    assert b2.decode_spans[0].start_pos == 8 && b2.decode_spans[0].num_tokens == 1
+    assert sched_c.status(c2)? is .Decoding
+    let .Some(pc_stats) = sched_c.prefix_cache_stats() else { assert false; return }
+    assert pc_stats.hits == 2 && pc_stats.misses == 1 && pc_stats.matched_tokens == 16
+}
