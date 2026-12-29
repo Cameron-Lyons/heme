@@ -1,29 +1,106 @@
 /// NHWC sliding-window patch extraction (`unfold`) and its adjoint (`fold`).
 namespace heme
 
-/// Sliding windows over `[batch, height, width, channels]` images. Stride and
-/// symmetric zero padding are shared by the two spatial dimensions.
+/// Sliding windows over `[batch, height, width, channels]` images.
+/// Supports symmetric defaults (`stride`, `padding`) as well as asymmetric
+/// width stride/padding (`stride_w`, `padding_w`) and spatial dilation.
+/// Fits within a single 64-byte cache line (56 bytes) while keeping `Copy`.
 @derive(Copy, Eq, Show)
 pub struct Window {
     pub height: u64
     pub width: u64
     pub stride: u64 = 1
     pub padding: u64 = 0
+    pub stride_w: Option<u32> = .None
+    pub padding_w: Option<u32> = .None
+    pub dilation_h: u32 = 1
+    pub dilation_w: u32 = 1
 }
 
-priv fn window_count(size: u64, kernel: u64, w: Window) -> u64 fails { Error } {
-    if w.stride == 0 || kernel == 0 { fail .InvalidHyperparameter }
-    if w.padding > (std.u64.MAX - size) / 2 { fail .ShapeOverflow }
-    let total = size + 2 * w.padding
-    if total < kernel { fail .IncompatibleShapes }
-    (total - kernel) / w.stride + 1
+/// Constructs an asymmetric or dilated `Window` from `u64` spatial parameters.
+pub fn Window.asymmetric(
+    height: u64,
+    width: u64,
+    stride_h: u64,
+    stride_w: u64,
+    padding_h: u64,
+    padding_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
+) -> Window fails { Error } {
+    let max32 = std.u32.MAX.to_u64()
+    if stride_w > max32 || padding_w > max32 || dilation_h > max32 || dilation_w > max32 {
+        fail .InvalidHyperparameter
+    }
+    Window {
+        height,
+        width,
+        stride: stride_h,
+        padding: padding_h,
+        stride_w: .Some(stride_w.to_u32()),
+        padding_w: .Some(padding_w.to_u32()),
+        dilation_h: dilation_h.to_u32(),
+        dilation_w: dilation_w.to_u32(),
+    }
+}
+
+/// Effective vertical stride.
+pub fn Window.stride_h(w: Window) -> u64 { w.stride }
+
+/// Effective horizontal stride, defaulting to `w.stride`.
+pub fn Window.effective_stride_w(w: Window) -> u64 {
+    if w.stride_w is .Some(sw) { sw.to_u64() } else { w.stride }
+}
+
+/// Effective vertical zero padding.
+pub fn Window.padding_h(w: Window) -> u64 { w.padding }
+
+/// Effective horizontal zero padding, defaulting to `w.padding`.
+pub fn Window.effective_padding_w(w: Window) -> u64 {
+    if w.padding_w is .Some(pw) { pw.to_u64() } else { w.padding }
+}
+
+/// Vertical dilation factor as `u64`.
+pub fn Window.effective_dilation_h(w: Window) -> u64 { w.dilation_h.to_u64() }
+
+/// Horizontal dilation factor as `u64`.
+pub fn Window.effective_dilation_w(w: Window) -> u64 { w.dilation_w.to_u64() }
+
+/// True when horizontal stride/padding match vertical and both dilations are 1.
+pub fn Window.is_symmetric_undilated(w: Window) -> bool {
+    w.effective_stride_w() == w.stride
+        && w.effective_padding_w() == w.padding
+        && w.dilation_h == 1
+        && w.dilation_w == 1
+}
+
+priv fn window_axis_count(
+    size: u64,
+    kernel: u64,
+    stride: u64,
+    padding: u64,
+    dilation: u64,
+) -> u64 fails { Error } {
+    if stride == 0 || kernel == 0 || dilation == 0 { fail .InvalidHyperparameter }
+    if kernel - 1 > (std.u64.MAX - 1) / dilation { fail .ShapeOverflow }
+    let eff_kernel = (kernel - 1) * dilation + 1
+    if padding > (std.u64.MAX - size) / 2 { fail .ShapeOverflow }
+    let total = size + 2 * padding
+    if total < eff_kernel { fail .IncompatibleShapes }
+    (total - eff_kernel) / stride + 1
 }
 
 priv fn patch_shape(image: [u64], w: Window) -> Vec<u64> fails { Error } {
     if image.len() != 4 { fail .RankMismatch { expected: 4, actual: image.len() } }
     let _ = elements(image)?
-    let h = window_count(image[1], w.height, w)?
-    let width = window_count(image[2], w.width, w)?
+    let h = window_axis_count(image[1], w.height, w.stride, w.padding, w.effective_dilation_h())?
+    let width = window_axis_count(
+        image[2],
+        w.width,
+        w.effective_stride_w(),
+        w.effective_padding_w(),
+        w.effective_dilation_w(),
+    )?
     let dims: Vec<u64> = [image[0], h, width, w.height, w.width, image[3]]
     let _ = elements(dims)?
     dims
@@ -130,11 +207,67 @@ priv fn unfold_interior_border_col(
     }
 }
 
+// General NHWC unfold supporting asymmetric stride/padding and dilation.
+@inline(never)
+@overflow(wrap)
+priv fn unfold_general_into(t: Tensor, dims: [u64], w: Window, mut out: [f32]) {
+    let img = t.data()
+    let batches = dims[0]
+    let out_h = dims[1]
+    let out_w = dims[2]
+    let kh = w.height
+    let kw = w.width
+    let channels = dims[5]
+    let img_h = t.dims[1]
+    let img_w = t.dims[2]
+    let stride_h = w.stride
+    let stride_w = w.effective_stride_w()
+    let pad_h = w.padding
+    let pad_w = w.effective_padding_w()
+    let dil_h = w.effective_dilation_h()
+    let dil_w = w.effective_dilation_w()
+    let row_elems = kw * channels
+    let patch_size = kh * row_elems
+    let img_row_stride = img_w * channels
+    let img_plane = img_h * img_row_stride
+    let out_row_stride = out_w * patch_size
+    let out_plane = out_h * out_row_stride
+    out.fill(0.0)
+    for batch in 0..batches {
+        let ib = batch * img_plane
+        let ob = batch * out_plane
+        for row in 0..out_h {
+            let top = row * stride_h
+            for col in 0..out_w {
+                let left = col * stride_w
+                let pbase = ob + row * out_row_stride + col * patch_size
+                for ky in 0..kh {
+                    let iy = top + ky * dil_h
+                    if iy < pad_h || iy >= pad_h + img_h { continue }
+                    let img_row = ib + (iy - pad_h) * img_row_stride
+                    let dst_row = pbase + ky * row_elems
+                    for kx in 0..kw {
+                        let ix = left + kx * dil_w
+                        if ix < pad_w || ix >= pad_w + img_w { continue }
+                        let s = img_row + (ix - pad_w) * channels
+                        let d = dst_row + kx * channels
+                        copy_run(img[s..s + channels], mut out[d..d + channels])
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Fast interior-split NHWC unfold: interior patches skip all zero-fill and edge
 // clamping and stream contiguous kernel rows directly with AVX2/NEON vector copies.
 @inline(never)
 @overflow(wrap)
 priv fn unfold_into(t: Tensor, dims: [u64], w: Window, mut out: [f32]) {
+    if !w.is_symmetric_undilated() {
+        unfold_general_into(t, dims, w, mut out)
+        return
+    }
     let img = t.data()
     let batches = dims[0]
     let out_h = dims[1]
@@ -418,9 +551,66 @@ priv fn fold_stride1_into(
     }
 }
 
+// General NHWC fold supporting asymmetric stride/padding and dilation.
+@inline(never)
+@overflow(wrap)
+priv fn fold_general_into(t: Tensor, shape: [u64], w: Window, mut out: [f32]) {
+    let pshape = t.shape()
+    let patches = t.data()
+    let batches = shape[0]
+    let img_h = shape[1]
+    let img_w = shape[2]
+    let channels = shape[3]
+    let out_h = pshape[1]
+    let out_w = pshape[2]
+    let kh = w.height
+    let kw = w.width
+    let stride_h = w.stride
+    let stride_w = w.effective_stride_w()
+    let pad_h = w.padding
+    let pad_w = w.effective_padding_w()
+    let dil_h = w.effective_dilation_h()
+    let dil_w = w.effective_dilation_w()
+    let row_elems = kw * channels
+    let patch_size = kh * row_elems
+    let img_row_stride = img_w * channels
+    let img_plane = img_h * img_row_stride
+    let out_row_stride = out_w * patch_size
+    let out_plane = out_h * out_row_stride
+    out.fill(0.0)
+    for batch in 0..batches {
+        let ib = batch * img_plane
+        let ob = batch * out_plane
+        for row in 0..out_h {
+            let top = row * stride_h
+            for col in 0..out_w {
+                let left = col * stride_w
+                let pbase = ob + row * out_row_stride + col * patch_size
+                for ky in 0..kh {
+                    let iy = top + ky * dil_h
+                    if iy < pad_h || iy >= pad_h + img_h { continue }
+                    let img_row = ib + (iy - pad_h) * img_row_stride
+                    let src_row = pbase + ky * row_elems
+                    for kx in 0..kw {
+                        let ix = left + kx * dil_w
+                        if ix < pad_w || ix >= pad_w + img_w { continue }
+                        let dst = img_row + (ix - pad_w) * channels
+                        let src = src_row + kx * channels
+                        add_run(mut out[dst..dst + channels], patches[src..src + channels])
+                    }
+                }
+            }
+        }
+    }
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn fold_into(t: Tensor, shape: [u64], w: Window, mut out: [f32]) {
+    if !w.is_symmetric_undilated() {
+        fold_general_into(t, shape, w, mut out)
+        return
+    }
     let pshape = t.shape()
     if w.stride == 1 {
         fold_stride1_into(

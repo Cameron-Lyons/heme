@@ -1,0 +1,535 @@
+/// Signed 64-bit integer index tensors (`IndexTensor`), gather, scatter-add,
+/// index-select, index-add, and top-k selection kernels.
+namespace heme
+
+/// Sort order for `topk` and `topk_indices`.
+@derive(Copy, Eq, Show)
+pub enum TopKOrder {
+    Largest
+    Smallest
+}
+
+/// Dense row-major signed 64-bit integer tensor for indices, token IDs, and labels.
+/// Signed `i64` supports sentinel ignore indices (e.g. `-100`) and SafeTensors/ONNX `I64`.
+pub struct IndexTensor {
+    priv dims: Vec<u64>
+    priv values: Vec<i64>
+}
+
+pub fn IndexTensor.new(shape: [u64], values: [i64]) -> IndexTensor fails { Error } {
+    let n = elements(shape)?
+    if n != values.len() { fail .SizeMismatch { expected: n, actual: values.len() } }
+    IndexTensor { dims: shape.to_vec(), values: values.to_vec() }
+}
+
+pub fn IndexTensor.from_vec(shape: [u64], move values: Vec<i64>) -> IndexTensor fails { Error } {
+    let n = elements(shape)?
+    if n != values.len() { fail .SizeMismatch { expected: n, actual: values.len() } }
+    IndexTensor { dims: shape.to_vec(), values }
+}
+
+pub fn IndexTensor.from_u64(shape: [u64], values: [u64]) -> IndexTensor fails { Error } {
+    let n = elements(shape)?
+    if n != values.len() { fail .SizeMismatch { expected: n, actual: values.len() } }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let limit = std.i64.MAX.to_u64()
+    for v in values {
+        if v > limit { fail .InvalidHyperparameter }
+        out.push(v.to_i64())
+    }
+    IndexTensor { dims: shape.to_vec(), values: out }
+}
+
+pub fn IndexTensor.scalar(value: i64) -> IndexTensor {
+    IndexTensor { dims: [], values: [value] }
+}
+
+pub fn IndexTensor.full(shape: [u64], value: i64) -> IndexTensor fails { Error } {
+    IndexTensor { dims: shape.to_vec(), values: Vec.filled(elements(shape)?, value) }
+}
+
+pub fn IndexTensor.zeros(shape: [u64]) -> IndexTensor fails { Error } {
+    IndexTensor.full(shape, 0)?
+}
+
+/// 1D integer range `[start, end)` with step 1.
+pub fn IndexTensor.arange(start: i64, end: i64) -> IndexTensor fails { Error } {
+    if end < start { fail .InvalidHyperparameter }
+    if end == start { fail .EmptyAxis(0) }
+    let len = (end - start).to_u64()
+    let _ = elements([len])?
+    let values = Vec.from_fn(len) { i => start + i.to_i64() }
+    IndexTensor { dims: [len], values }
+}
+
+pub fn IndexTensor.shape(t: IndexTensor) -> [u64] { t.dims.view_of() }
+pub fn IndexTensor.data(t: IndexTensor) -> [i64] { t.values.view_of() }
+pub fn IndexTensor.numel(t: IndexTensor) -> u64 { t.values.len() }
+pub fn IndexTensor.rank(t: IndexTensor) -> u64 { t.dims.len() }
+
+pub fn IndexTensor.item(t: IndexTensor) -> i64 fails { Error } {
+    if t.rank() != 0 { fail .NotScalar }
+    t.values[0]
+}
+
+pub fn IndexTensor.at(t: IndexTensor, indices: [u64]) -> i64 fails { Error } {
+    if indices.len() != t.rank() {
+        fail .RankMismatch { expected: t.rank(), actual: indices.len() }
+    }
+    let offset: u64 = 0
+    for i in 0..indices.len() {
+        if indices[i] >= t.dims[i] { fail .OutOfBounds { axis: i, index: indices[i] } }
+        offset = offset * t.dims[i] + indices[i]
+    }
+    t.values[offset]
+}
+
+pub fn IndexTensor.reshape(move t: IndexTensor, shape: [u64]) -> IndexTensor fails { Error } {
+    IndexTensor.from_vec(shape, move t.values)?
+}
+
+priv const MAX_EXACT_F32_INT: i64 = 16_777_216
+
+/// Converts exact integer values (within `[-2^24, 2^24]`) to a dense `f32` `Tensor`.
+pub fn IndexTensor.to_tensor(t: IndexTensor) -> Tensor fails { Error } {
+    let values: Vec<f32> = Vec.with_capacity(t.values.len())
+    for v in t.values {
+        if v < -MAX_EXACT_F32_INT || v > MAX_EXACT_F32_INT { fail .InvalidHyperparameter }
+        values.push(v.to_f32())
+    }
+    Tensor { dims: t.dims.clone(), values }
+}
+
+/// Converts a dense `f32` tensor holding exact integer values back to an `IndexTensor`.
+pub fn IndexTensor.from_tensor(t: Tensor) -> IndexTensor fails { Error } {
+    let values: Vec<i64> = Vec.with_capacity(t.values.len())
+    for v in t.values {
+        if !v.is_finite() || v.floor() != v { fail .InvalidHyperparameter }
+        if v < -MAX_EXACT_F32_INT.to_f32() || v > MAX_EXACT_F32_INT.to_f32() {
+            fail .InvalidHyperparameter
+        }
+        values.push(v.to_i64())
+    }
+    IndexTensor { dims: t.dims.clone(), values }
+}
+
+// --- Index validation and layout helpers ---
+
+@inline(always)
+priv fn check_i64_index(v: i64, axis: u64, limit: u64) -> u64 fails { Error } {
+    if v < 0 { fail .OutOfBounds { axis, index: std.u64.MAX } }
+    let idx = v.to_u64()
+    if idx >= limit { fail .OutOfBounds { axis, index: idx } }
+    idx
+}
+
+@inline(always)
+priv fn check_f32_index(v: f32, axis: u64, limit: u64) -> u64 fails { Error } {
+    if !v.is_finite() || v < 0.0 || v > MAX_EXACT_F32_INT.to_f32() {
+        fail .OutOfBounds { axis, index: std.u64.MAX }
+    }
+    let idx = v.to_u64()
+    if idx.to_f32() != v || idx >= limit { fail .OutOfBounds { axis, index: idx } }
+    idx
+}
+
+priv fn gather_layout(
+    src_shape: [u64],
+    index_shape: [u64],
+    axis: u64,
+) -> (Vec<u64>, u64, u64, u64, u64) fails { Error } {
+    if src_shape.len() != index_shape.len() {
+        fail .RankMismatch { expected: src_shape.len(), actual: index_shape.len() }
+    }
+    let src_axis = axis_width(src_shape, axis)?
+    for i in 0..src_shape.len() {
+        if i != axis && src_shape[i] != index_shape[i] { fail .IncompatibleShapes }
+    }
+    let outer = elements(src_shape[0..axis])?
+    let inner = elements(src_shape[axis + 1..src_shape.len()])?
+    let idx_axis = index_shape[axis]
+    let _ = elements(index_shape)?
+    (index_shape.to_vec(), outer, src_axis, idx_axis, inner)
+}
+
+priv fn scatter_add_layout(
+    dst_shape: [u64],
+    index_shape: [u64],
+    src_shape: [u64],
+    axis: u64,
+) -> (Vec<u64>, u64, u64, u64, u64) fails { Error } {
+    if !index_shape.eq(src_shape) { fail .IncompatibleShapes }
+    let (_, outer, dst_axis, idx_axis, inner) = gather_layout(dst_shape, index_shape, axis)?
+    (dst_shape.to_vec(), outer, dst_axis, idx_axis, inner)
+}
+
+priv fn index_select_layout(
+    src_shape: [u64],
+    indices_shape: [u64],
+    axis: u64,
+) -> (Vec<u64>, u64, u64, u64, u64) fails { Error } {
+    let src_axis = axis_width(src_shape, axis)?
+    let outer = elements(src_shape[0..axis])?
+    let inner = elements(src_shape[axis + 1..src_shape.len()])?
+    let idx_n = elements(indices_shape)?
+    let dims: Vec<u64> = Vec.with_capacity(src_shape.len() - 1 + indices_shape.len())
+    for i in 0..axis { dims.push(src_shape[i]) }
+    for d in indices_shape { dims.push(d) }
+    for i in axis + 1..src_shape.len() { dims.push(src_shape[i]) }
+    let _ = elements(dims)?
+    (move dims, outer, src_axis, idx_n, inner)
+}
+
+priv fn index_add_layout(
+    dst_shape: [u64],
+    indices_shape: [u64],
+    src_shape: [u64],
+    axis: u64,
+) -> (Vec<u64>, u64, u64, u64, u64) fails { Error } {
+    let (expected_src, outer, dst_axis, idx_n, inner) =
+        index_select_layout(dst_shape, indices_shape, axis)?
+    if !src_shape.eq(expected_src) { fail .IncompatibleShapes }
+    (dst_shape.to_vec(), outer, dst_axis, idx_n, inner)
+}
+
+priv fn topk_layout(
+    shape: [u64],
+    axis: u64,
+    k: u64,
+) -> (Vec<u64>, u64, u64, u64) fails { Error } {
+    let src_axis = axis_width(shape, axis)?
+    if k == 0 || k > src_axis { fail .InvalidHyperparameter }
+    let outer = elements(shape[0..axis])?
+    let inner = elements(shape[axis + 1..shape.len()])?
+    let dims = shape.to_vec()
+    dims[axis] = k
+    let _ = elements(dims)?
+    (move dims, outer, src_axis, inner)
+}
+
+// --- CPU execution kernels (f32-encoded indices for Graph runtime) ---
+
+@inline(never)
+priv fn gather_axis_into(
+    src: [f32],
+    index: [f32],
+    outer: u64,
+    src_axis: u64,
+    idx_axis: u64,
+    inner: u64,
+    axis: u64,
+    mut out: [f32],
+) fails { Error } {
+    let src_stride = src_axis * inner
+    let idx_stride = idx_axis * inner
+    for o in 0..outer {
+        let sbase = o * src_stride
+        let ibase = o * idx_stride
+        for j in 0..idx_axis {
+            let row = ibase + j * inner
+            for k in 0..inner {
+                let idx = check_f32_index(index[row + k], axis, src_axis)?
+                out[row + k] = src[sbase + idx * inner + k]
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn scatter_add_into(
+    dst: [f32],
+    index: [f32],
+    src: [f32],
+    outer: u64,
+    dst_axis: u64,
+    idx_axis: u64,
+    inner: u64,
+    axis: u64,
+    mut out: [f32],
+) fails { Error } {
+    let _ = std.slice.copy_from(mut out, dst)
+    let dst_stride = dst_axis * inner
+    let idx_stride = idx_axis * inner
+    for o in 0..outer {
+        let dbase = o * dst_stride
+        let ibase = o * idx_stride
+        for j in 0..idx_axis {
+            let row = ibase + j * inner
+            for k in 0..inner {
+                let idx = check_f32_index(index[row + k], axis, dst_axis)?
+                out[dbase + idx * inner + k] += src[row + k]
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn index_select_into(
+    src: [f32],
+    indices: [f32],
+    outer: u64,
+    src_axis: u64,
+    idx_n: u64,
+    inner: u64,
+    axis: u64,
+    mut out: [f32],
+) fails { Error } {
+    let src_stride = src_axis * inner
+    let out_stride = idx_n * inner
+    for o in 0..outer {
+        let sbase = o * src_stride
+        let obase = o * out_stride
+        for j in 0..idx_n {
+            let idx = check_f32_index(indices[j], axis, src_axis)?
+            let s = sbase + idx * inner
+            let d = obase + j * inner
+            let _ = std.slice.copy_from(mut out[d..d + inner], src[s..s + inner])
+        }
+    }
+}
+
+@inline(never)
+priv fn index_add_into(
+    dst: [f32],
+    indices: [f32],
+    src: [f32],
+    outer: u64,
+    dst_axis: u64,
+    idx_n: u64,
+    inner: u64,
+    axis: u64,
+    mut out: [f32],
+) fails { Error } {
+    let _ = std.slice.copy_from(mut out, dst)
+    let dst_stride = dst_axis * inner
+    let src_stride = idx_n * inner
+    for o in 0..outer {
+        let dbase = o * dst_stride
+        let sbase = o * src_stride
+        for j in 0..idx_n {
+            let idx = check_f32_index(indices[j], axis, dst_axis)?
+            let d = dbase + idx * inner
+            let s = sbase + j * inner
+            for k in 0..inner { out[d + k] += src[s + k] }
+        }
+    }
+}
+
+// Strict weak ordering for deterministic Top-K selection:
+// non-NaN values precede NaN; ties break stably by smaller index.
+@inline(always)
+priv fn topk_better(va: f32, ia: u64, vb: f32, ib: u64, largest: bool) -> bool {
+    let a_nan = va.is_nan()
+    let b_nan = vb.is_nan()
+    if a_nan && b_nan { return ia < ib }
+    if a_nan { return false }
+    if b_nan { return true }
+    if va == vb { return ia < ib }
+    if largest { va > vb } else { va < vb }
+}
+
+// Iterative zero-allocation Top-K selection: finds rank `r = 0..k` sequentially
+// by scanning for the best element strictly worse than the previous rank's `(val, idx)`.
+// Matches the zero-spill CUDA algorithm bit-for-bit without per-slice heap buffers.
+@inline(never)
+priv fn topk_indices_into(
+    src: [f32],
+    outer: u64,
+    src_axis: u64,
+    k: u64,
+    inner: u64,
+    order: TopKOrder,
+    mut out: [f32],
+) {
+    let largest = order is .Largest
+    let src_stride = src_axis * inner
+    let out_stride = k * inner
+    for o in 0..outer {
+        let sbase = o * src_stride
+        let obase = o * out_stride
+        for m in 0..inner {
+            let has_prev = false
+            let prev_val: f32 = 0.0
+            let prev_idx: u64 = 0
+            for r in 0..k {
+                let found = false
+                let best_val: f32 = 0.0
+                let best_idx: u64 = 0
+                for j in 0..src_axis {
+                    let v = src[sbase + j * inner + m]
+                    if has_prev && !topk_better(prev_val, prev_idx, v, j, largest) {
+                        continue
+                    }
+                    if !found || topk_better(v, j, best_val, best_idx, largest) {
+                        best_val = v
+                        best_idx = j
+                        found = true
+                    }
+                }
+                out[obase + r * inner + m] = best_idx.to_f32()
+                prev_val = best_val
+                prev_idx = best_idx
+                has_prev = true
+            }
+        }
+    }
+}
+
+// --- Eager `Tensor` indexing operations ---
+
+/// Gathers values along `axis` at positions given by same-rank `index`.
+pub fn Tensor.gather(t: Tensor, index: IndexTensor, axis: u64) -> Tensor fails { Error } {
+    let (dims, outer, src_axis, idx_axis, inner) = gather_layout(t.shape(), index.shape(), axis)?
+    let values = Vec.filled(elements(dims)?, 0.0f32)
+    let src = t.data()
+    let idx_data = index.data()
+    let src_stride = src_axis * inner
+    let idx_stride = idx_axis * inner
+    for o in 0..outer {
+        let sbase = o * src_stride
+        let ibase = o * idx_stride
+        for j in 0..idx_axis {
+            let row = ibase + j * inner
+            for k in 0..inner {
+                let idx = check_i64_index(idx_data[row + k], axis, src_axis)?
+                values[row + k] = src[sbase + idx * inner + k]
+            }
+        }
+    }
+    Tensor { dims, values }
+}
+
+/// Copies `t` and adds elements of `src` at coordinates given by `index` along `axis`.
+pub fn Tensor.scatter_add(
+    t: Tensor,
+    index: IndexTensor,
+    src: Tensor,
+    axis: u64,
+) -> Tensor fails { Error } {
+    let (dims, outer, dst_axis, idx_axis, inner) =
+        scatter_add_layout(t.shape(), index.shape(), src.shape(), axis)?
+    let values = t.values.clone()
+    let src_data = src.data()
+    let idx_data = index.data()
+    let dst_stride = dst_axis * inner
+    let idx_stride = idx_axis * inner
+    for o in 0..outer {
+        let dbase = o * dst_stride
+        let ibase = o * idx_stride
+        for j in 0..idx_axis {
+            let row = ibase + j * inner
+            for k in 0..inner {
+                let idx = check_i64_index(idx_data[row + k], axis, dst_axis)?
+                values[dbase + idx * inner + k] += src_data[row + k]
+            }
+        }
+    }
+    Tensor { dims, values }
+}
+
+/// Selects slices along `axis` for every coordinate in arbitrary-rank `indices`.
+pub fn Tensor.index_select(t: Tensor, indices: IndexTensor, axis: u64) -> Tensor fails { Error } {
+    let (dims, outer, src_axis, idx_n, inner) =
+        index_select_layout(t.shape(), indices.shape(), axis)?
+    let values = Vec.filled(elements(dims)?, 0.0f32)
+    let src = t.data()
+    let idx_data = indices.data()
+    let src_stride = src_axis * inner
+    let out_stride = idx_n * inner
+    for o in 0..outer {
+        let sbase = o * src_stride
+        let obase = o * out_stride
+        for j in 0..idx_n {
+            let idx = check_i64_index(idx_data[j], axis, src_axis)?
+            let s = sbase + idx * inner
+            let d = obase + j * inner
+            let dst = values.slice_mut(d, d + inner)
+            let _ = std.slice.copy_from(mut dst, src[s..s + inner])
+        }
+    }
+    Tensor { dims, values }
+}
+
+/// Copies `t` and adds slices of `src` into positions specified by `indices` along `axis`.
+pub fn Tensor.index_add(
+    t: Tensor,
+    indices: IndexTensor,
+    src: Tensor,
+    axis: u64,
+) -> Tensor fails { Error } {
+    let (dims, outer, dst_axis, idx_n, inner) =
+        index_add_layout(t.shape(), indices.shape(), src.shape(), axis)?
+    let values = t.values.clone()
+    let src_data = src.data()
+    let idx_data = indices.data()
+    let dst_stride = dst_axis * inner
+    let src_stride = idx_n * inner
+    for o in 0..outer {
+        let dbase = o * dst_stride
+        let sbase = o * src_stride
+        for j in 0..idx_n {
+            let idx = check_i64_index(idx_data[j], axis, dst_axis)?
+            let d = dbase + idx * inner
+            let s = sbase + j * inner
+            for k in 0..inner { values[d + k] += src_data[s + k] }
+        }
+    }
+    Tensor { dims, values }
+}
+
+/// Indices of the top-`k` elements along `axis` in descending (`Largest`) or ascending (`Smallest`) order.
+pub fn Tensor.topk_indices(
+    t: Tensor,
+    axis: u64,
+    k: u64,
+    order: TopKOrder,
+) -> IndexTensor fails { Error } {
+    let (dims, outer, src_axis, inner) = topk_layout(t.shape(), axis, k)?
+    let largest = order is .Largest
+    let src = t.data()
+    let indices = Vec.filled(elements(dims)?, 0i64)
+    let src_stride = src_axis * inner
+    let out_stride = k * inner
+    for o in 0..outer {
+        let sbase = o * src_stride
+        let obase = o * out_stride
+        for m in 0..inner {
+            let has_prev = false
+            let prev_val: f32 = 0.0
+            let prev_idx: u64 = 0
+            for r in 0..k {
+                let found = false
+                let best_val: f32 = 0.0
+                let best_idx: u64 = 0
+                for j in 0..src_axis {
+                    let v = src[sbase + j * inner + m]
+                    if has_prev && !topk_better(prev_val, prev_idx, v, j, largest) {
+                        continue
+                    }
+                    if !found || topk_better(v, j, best_val, best_idx, largest) {
+                        best_val = v
+                        best_idx = j
+                        found = true
+                    }
+                }
+                indices[obase + r * inner + m] = best_idx.to_i64()
+                prev_val = best_val
+                prev_idx = best_idx
+                has_prev = true
+            }
+        }
+    }
+    IndexTensor { dims, values: indices }
+}
+
+/// Top-`k` values and indices along `axis`.
+pub fn Tensor.topk(
+    t: Tensor,
+    axis: u64,
+    k: u64,
+    order: TopKOrder,
+) -> (Tensor, IndexTensor) fails { Error } {
+    let indices = t.topk_indices(axis, k, order)?
+    let values = t.gather(indices, axis)?
+    (move values, move indices)
+}

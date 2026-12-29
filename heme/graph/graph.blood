@@ -29,6 +29,24 @@ pub enum Op {
     LogSoftmax(Node, u64)
     Unfold(Node, Window)
     Fold(Node, Window)
+    Select(Node, Node, Node)
+    Gather(Node, Node, u64)
+    ScatterAdd(Node, Node, Node, u64)
+    IndexSelect(Node, Node, u64)
+    IndexAdd(Node, Node, Node, u64)
+    Slice { x: Node, axis: u64, start: u64, len: u64, stride: u64 }
+    Concat(Node, Node, u64)
+    Pad(Node, u64, u64, u64, PadMode)
+    TopKIndices(Node, u64, u64, TopKOrder)
+    RandUniform(Node, Node)
+}
+
+/// Recorded activation-checkpointing subgraph span for rematerialization.
+pub struct CheckpointSegment {
+    pub start: u64
+    pub end: u64
+    pub inputs: Vec<Node>
+    pub output: Node
 }
 
 /// Read-only metadata for backend implementations. Only `Permute` uses `axes`.
@@ -54,6 +72,16 @@ pub struct Graph {
     priv updates: Vec<Update>
     priv forward_plan: CpuPlan
     priv train_plan: CpuPlan
+    priv training_mode: bool = true
+    priv mode_node: Option<Node> = .None
+    priv frozen: Vec<bool> = []
+    priv lr_nodes: Vec<Node> = []
+    priv rng_counters: Vec<Node> = []
+    priv buffer_updates: Vec<Update> = []
+    priv param_names: Map<str, Node> = []
+    priv node_names: Vec<Option<str>> = []
+    priv name_scopes: Vec<str> = []
+    priv segments: Vec<CheckpointSegment> = []
 }
 
 pub fn Graph.new() -> Graph {
@@ -88,7 +116,10 @@ priv fn record(
     tracked: bool,
     move value: Option<Tensor>,
 ) -> Node {
-    let node = Node { slot: g.steps.len(), id: std.sync.next_unique_id() }
+    let slot = g.steps.len()
+    if g.frozen.len() > slot { g.frozen.truncate(slot) }
+    if g.node_names.len() > slot { g.node_names.truncate(slot) }
+    let node = Node { slot, id: std.sync.next_unique_id() }
     g.steps.push(Step { node, op, shape, axes: [], tracked })
     g.values.push(move value)
     node
@@ -142,6 +173,24 @@ pub fn Graph.constant(mut g: Graph, move value: Tensor) -> Node {
 
 pub fn Graph.scalar(mut g: Graph, value: f32) -> Node { g.constant(Tensor.scalar(value)) }
 
+/// A mutable state leaf (such as RNG counters or running statistics) excluded from gradients.
+pub fn Graph.state(mut g: Graph, move value: Tensor) -> Node { leaf(mut g, .State, move value) }
+
+/// A replaceable integer index leaf stored in dense `f32` (exact for `[-2^24, 2^24]`).
+pub fn Graph.index_input(mut g: Graph, indices: IndexTensor) -> Node fails { Error } {
+    g.data(indices.to_tensor()?)
+}
+
+/// An immutable integer index leaf stored in dense `f32` (exact for `[-2^24, 2^24]`).
+pub fn Graph.index_constant(mut g: Graph, indices: IndexTensor) -> Node fails { Error } {
+    g.constant(indices.to_tensor()?)
+}
+
+/// Replaces the values of an index leaf created by `index_input` (or `data`).
+pub fn Graph.assign_indices(mut g: Graph, node: Node, indices: IndexTensor) fails { Error } {
+    g.assign(node, indices.to_tensor()?)?
+}
+
 /// Input and parameter values can change between executions. Shapes stay fixed.
 pub fn Graph.assign(mut g: Graph, node: Node, move value: Tensor) fails { Error } {
     let step = g.step(node)?
@@ -158,3 +207,240 @@ pub fn Graph.read(g: Graph, node: Node) -> view Tensor from { g } fails { Error 
     if node.slot >= g.ready && !(step.op is .Leaf) { fail .NotEvaluated }
     value_at(g.values, node)?
 }
+
+// --- Training/evaluation mode ---
+
+priv fn set_scalar_leaf(mut g: Graph, node: Node, value: f32) {
+    match move g.values[node.slot].take() {
+        .Some(buf) => {
+            buf.values[0] = value
+            g.values[node.slot] = .Some(move buf)
+        }
+        .None => {
+            g.values[node.slot] = .Some(Tensor.scalar(value))
+        }
+    }
+    g.ready = 0
+}
+
+/// Switches the graph to training mode (`training_flag == 1.0`).
+pub fn Graph.train(mut g: Graph) {
+    g.training_mode = true
+    if g.mode_node is .Some(node) { set_scalar_leaf(mut g, node, 1.0) }
+}
+
+/// Switches the graph to evaluation mode (`training_flag == 0.0`).
+pub fn Graph.eval(mut g: Graph) {
+    g.training_mode = false
+    if g.mode_node is .Some(node) { set_scalar_leaf(mut g, node, 0.0) }
+}
+
+pub fn Graph.is_training(g: Graph) -> bool { g.training_mode }
+
+/// Lazily creates and returns the scalar `.Data` leaf reflecting `is_training()` (`1.0` or `0.0`).
+pub fn Graph.training_flag(mut g: Graph) -> Node {
+    if g.mode_node is .Some(node) { return node }
+    let node = g.data(Tensor.scalar(if g.training_mode { 1.0 } else { 0.0 }))
+    g.mode_node = .Some(node)
+    node
+}
+
+/// Returns the lazily created training-mode scalar leaf, if `training_flag()` has been called.
+pub fn Graph.mode_node(g: Graph) -> Option<Node> { g.mode_node }
+
+// --- Parameter freezing ---
+
+/// Marks a parameter leaf as frozen so optimizers skip updating it.
+pub fn Graph.freeze(mut g: Graph, node: Node) fails { Error } {
+    let step = g.step(node)?
+    if !(step.op is .Leaf(.Parameter)) { fail .ReadOnly }
+    let need = node.slot + 1
+    if g.frozen.len() < need {
+        g.frozen.reserve(need - g.frozen.len())
+        while g.frozen.len() < need { g.frozen.push(false) }
+    }
+    g.frozen[node.slot] = true
+}
+
+/// Unmarks a previously frozen parameter leaf.
+pub fn Graph.unfreeze(mut g: Graph, node: Node) fails { Error } {
+    let step = g.step(node)?
+    if !(step.op is .Leaf(.Parameter)) { fail .ReadOnly }
+    if node.slot < g.frozen.len() { g.frozen[node.slot] = false }
+}
+
+/// Returns true if `node` belongs to `g` and is currently frozen.
+pub fn Graph.is_frozen(g: Graph, node: Node) -> bool {
+    node.slot < g.steps.len()
+        && g.steps[node.slot].node == node
+        && node.slot < g.frozen.len()
+        && g.frozen[node.slot]
+}
+
+// --- Optimizer learning rate leaves, RNG counters, and buffer updates ---
+
+pub fn Graph.lr_nodes(g: Graph) -> [Node] { g.lr_nodes.view_of() }
+
+pub fn Graph.register_lr_node(mut g: Graph, node: Node) fails { Error } {
+    let step = g.step(node)?
+    if !step.shape.is_empty() { fail .NotScalar }
+    if !(step.op is .Leaf(.Data)) { fail .ReadOnly }
+    g.lr_nodes.push(node)
+}
+
+/// Registers a scalar `.State` or `.Data` counter leaf advanced by `advance_rng()`.
+pub fn Graph.register_rng_counter(mut g: Graph, counter: Node) fails { Error } {
+    let step = g.step(counter)?
+    if !step.shape.is_empty() { fail .NotScalar }
+    if !(step.op is .Leaf(.State) | .Leaf(.Data)) { fail .ReadOnly }
+    g.rng_counters.push(counter)
+}
+
+pub fn Graph.rng_counters(g: Graph) -> [Node] { g.rng_counters.view_of() }
+
+/// Advances all registered RNG counter leaves by `1.0` in place.
+pub fn Graph.advance_rng(mut g: Graph) fails { Error } {
+    if g.rng_counters.is_empty() { return }
+    for i in 0..g.rng_counters.len() {
+        let counter = g.rng_counters[i]
+        let cur = value_at(g.values, counter)?.item()?
+        let next = cur + 1.0
+        if !next.is_finite() { fail .NonFinite }
+        set_scalar_leaf(mut g, counter, next)
+    }
+}
+
+/// Records a state or buffer update (e.g. BatchNorm running stats or RNG counter increment)
+/// to be staged atomically by optimizers alongside parameter updates.
+pub fn Graph.add_buffer_update(mut g: Graph, target: Node, source: Node) fails { Error } {
+    let tstep = g.step(target)?
+    if !(tstep.op is .Leaf(.State) | .Leaf(.Data) | .Leaf(.Parameter)) { fail .ReadOnly }
+    let sshape = g.shape(source)?
+    if !tstep.shape.view_of().eq(sshape) { fail .IncompatibleShapes }
+    g.buffer_updates.push(Update { target, source })
+}
+
+pub fn Graph.buffer_updates(g: Graph) -> [Update] { g.buffer_updates.view_of() }
+
+// --- Parameter/node naming and hierarchical scopes ---
+
+priv fn qualify_name(scopes: [str], name: str) -> str fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    if scopes.is_empty() { return name.clone() }
+    let full = ""
+    for s in scopes {
+        full.push(s)
+        full.push(".")
+    }
+    full.push(name)
+    full
+}
+
+/// Pushes a naming scope prefix onto the graph's scope stack.
+pub fn Graph.push_scope(mut g: Graph, scope: str) fails { Error } {
+    if scope.is_empty() { fail .InvalidHyperparameter }
+    g.name_scopes.push(scope.clone())
+}
+
+/// Pops the most recent naming scope prefix from the stack.
+pub fn Graph.pop_scope(mut g: Graph) {
+    if !g.name_scopes.is_empty() {
+        g.name_scopes.truncate(g.name_scopes.len() - 1)
+    }
+}
+
+/// Runs `body` under a pushed naming scope, always popping the scope even on failure.
+pub fn Graph.with_scope<T, E>(
+    mut g: Graph,
+    scope: str,
+    body: (mut Graph) -> T fails E,
+) -> T fails { Error, E } {
+    g.push_scope(scope)?
+    defer g.pop_scope()
+    body(mut g)?
+}
+
+/// Assigns a scoped unique name to an existing node on the graph.
+pub fn Graph.name_node(mut g: Graph, node: Node, name: str) fails { Error } {
+    let _ = g.step(node)?
+    let full = qualify_name(g.name_scopes, name)?
+    if g.param_names.contains(full) { fail .DuplicateName }
+    let need = node.slot + 1
+    if g.node_names.len() < need {
+        g.node_names.reserve(need - g.node_names.len())
+        while g.node_names.len() < need { g.node_names.push(.None) }
+    }
+    if g.node_names[node.slot] is .Some(old) {
+        let _ = g.param_names.remove(old)
+    }
+    g.param_names.insert(full.clone(), node)
+    g.node_names[node.slot] = .Some(move full)
+}
+
+/// Creates a `.Parameter` leaf and binds it to the current scoped unique name.
+pub fn Graph.named_parameter(
+    mut g: Graph,
+    name: str,
+    move value: Tensor,
+) -> Node fails { Error } {
+    let full = qualify_name(g.name_scopes, name)?
+    if g.param_names.contains(full) { fail .DuplicateName }
+    let node = g.parameter(move value)
+    let need = node.slot + 1
+    if g.node_names.len() < need {
+        g.node_names.reserve(need - g.node_names.len())
+        while g.node_names.len() < need { g.node_names.push(.None) }
+    }
+    g.param_names.insert(full.clone(), node)
+    g.node_names[node.slot] = .Some(move full)
+    node
+}
+
+/// Looks up a previously named parameter or node by its full scoped name.
+pub fn Graph.parameter_by_name(g: Graph, name: str) -> Node fails { Error } {
+    let .Some(node) = g.param_names.get_cloned(name) else { fail .UnknownParameter }
+    node
+}
+
+/// Returns the assigned name for `node`, or `.None` if unnamed or foreign.
+pub fn Graph.node_name(g: Graph, node: Node) -> Option<str> {
+    if node.slot >= g.steps.len() || g.steps[node.slot].node != node { return .None }
+    if node.slot >= g.node_names.len() { return .None }
+    if g.node_names[node.slot] is .Some(name) { .Some(name.clone()) } else { .None }
+}
+
+/// Returns all named `.Parameter` leaves as `(name, node)` pairs in creation order.
+pub fn Graph.named_parameters(g: Graph) -> Vec<(str, Node)> {
+    let out: Vec<(str, Node)> = []
+    let limit = std.num.min(g.steps.len(), g.node_names.len())
+    for i in 0..limit {
+        if g.steps[i].op is .Leaf(.Parameter) && g.node_names[i] is .Some(name) {
+            out.push((name.clone(), g.steps[i].node))
+        }
+    }
+    out
+}
+
+/// Returns all named nodes (parameters, buffers, or expressions) in creation order.
+pub fn Graph.named_nodes(g: Graph) -> Vec<(str, Node)> {
+    let out: Vec<(str, Node)> = []
+    let limit = std.num.min(g.steps.len(), g.node_names.len())
+    for i in 0..limit {
+        if g.node_names[i] is .Some(name) {
+            out.push((name.clone(), g.steps[i].node))
+        }
+    }
+    out
+}
+
+// --- Activation checkpoint segments ---
+
+/// Records an activation checkpointing segment span for rematerialization.
+pub fn Graph.record_segment(mut g: Graph, move seg: CheckpointSegment) fails { Error } {
+    let _ = g.step(seg.output)?
+    if seg.start > seg.end || seg.end >= g.steps.len() { fail .InvalidHyperparameter }
+    for inp in seg.inputs { let _ = g.step(inp)? }
+    g.segments.push(move seg)
+}
+
+pub fn Graph.segments(g: Graph) -> [CheckpointSegment] from { g } { g.segments.view_of() }

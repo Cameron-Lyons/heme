@@ -137,3 +137,209 @@ test "compiled plan fusions preserve every intermediate in forward and match tra
     assert (try g2.train_step()) is .Err(.NonFinite)
     assert g2.read(w1.weight)?.data().eq(saved_w.data())
 }
+
+test "graph training mode, freezing, lr nodes, rng counters, buffer updates, and segments" {
+    let g = Graph.new()
+    assert g.is_training()
+    assert g.mode_node().is_none()
+    g.eval()
+    assert !g.is_training()
+    let flag = g.training_flag()
+    assert g.mode_node() == .Some(flag)
+    assert g.read(flag)?.item()? == 0.0
+    g.train()
+    assert g.is_training() && g.read(flag)?.item()? == 1.0
+    // Calling training_flag again returns the same node.
+    assert g.training_flag() == flag
+
+    // Parameter freezing.
+    let w = g.parameter(Tensor.ones([2, 2])?)
+    let x = g.data(Tensor.ones([2, 2])?)
+    assert !g.is_frozen(w)
+    g.freeze(w)?
+    assert g.is_frozen(w)
+    g.unfreeze(w)?
+    assert !g.is_frozen(w)
+    assert (try g.freeze(x)) is .Err(.ReadOnly)
+
+    // LR node registration.
+    let lr = g.data(Tensor.scalar(0.01))
+    g.register_lr_node(lr)?
+    assert g.lr_nodes().len() == 1 && g.lr_nodes()[0] == lr
+    assert (try g.register_lr_node(w)) is .Err(.NotScalar)
+
+    // RNG counters + RandUniform bit-exact match with eager Tensor.rand_uniform.
+    let seed = g.scalar(123.0)
+    let counter = g.state(Tensor.scalar(0.0))
+    g.register_rng_counter(counter)?
+    assert g.rng_counters().len() == 1
+    let r = g.rand_uniform([8], seed, counter)?
+    g.forward()?
+    let r0 = g.read(r)?.data().to_vec()
+    assert r0.view_of().eq(Tensor.rand_uniform([8], 123.0, 0.0)?.data())
+    g.advance_rng()?
+    assert g.read(counter)?.item()? == 1.0
+    g.forward()?
+    let r1 = g.read(r)?.data().to_vec()
+    assert r1.view_of().eq(Tensor.rand_uniform([8], 123.0, 1.0)?.data())
+    assert !r0.view_of().eq(r1)
+
+    // Buffer updates.
+    let running = g.state(Tensor.zeros([2, 2])?)
+    let next_running = g.add(running, x)?
+    g.add_buffer_update(running, next_running)?
+    assert g.buffer_updates().len() == 1
+    assert (try g.add_buffer_update(seed, next_running)) is .Err(.ReadOnly)
+
+    // Checkpoint segments.
+    let seg_out = g.relu(next_running)?
+    g.record_segment(CheckpointSegment {
+        start: next_running.index(),
+        end: seg_out.index(),
+        inputs: [running, x],
+        output: seg_out,
+    })?
+    assert g.segments().len() == 1
+    assert g.segments()[0].output == seg_out
+}
+
+test "graph naming scopes, duplicate rejection, and error unwinding" {
+    let g = Graph.new()
+    let root_w = g.named_parameter("root", Tensor.ones([2])?)?
+    assert g.parameter_by_name("root")? == root_w
+    assert g.node_name(root_w) == .Some("root")
+
+    let inner_w = g.with_scope<Node, Error>("encoder") { mut g =>
+        let w = g.with_scope<Node, Error>("layer0") { mut g =>
+            g.named_parameter("weight", Tensor.ones([2, 2])?)?
+        }?
+        let b = g.parameter(Tensor.zeros([2])?)
+        g.name_node(b, "bias")?
+        w
+    }?
+    assert g.parameter_by_name("encoder.layer0.weight")? == inner_w
+    assert g.node_name(inner_w) == .Some("encoder.layer0.weight")
+    assert g.named_parameters().len() == 3
+
+    // Duplicate name fails and with_scope unwinds the pushed scope on error.
+    let dup = try g.with_scope<Node, Error>("encoder") { mut g =>
+        g.named_parameter("bias", Tensor.zeros([2])?)?
+    }
+    assert dup is .Err(.DuplicateName)
+    // Scope stack must be empty again after the failed with_scope!
+    let after = g.named_parameter("after", Tensor.scalar(1.0))?
+    assert g.node_name(after) == .Some("after")
+    assert (try g.parameter_by_name("missing")) is .Err(.UnknownParameter)
+}
+
+test "index leaves, one_hot, and compiled vs unfused parity across all new ops" {
+    let g = Graph.new()
+    let x = g.input(Tensor.new([2, 4], [1.5, -0.5, 2.5, 0.5, -1.5, 3.0, 0.25, 1.0])?)
+    let idx = g.index_input(IndexTensor.new([2, 2], [2, 0, 1, 3])?)?
+    let sel_idx = g.index_constant(IndexTensor.new([3], [3, 1, 0])?)?
+
+    let g1 = g.gather(x, idx, 1)?
+    let sc = g.scatter_add(x, idx, g1, 1)?
+    let isel = g.index_select(sc, sel_idx, 1)?
+    let iadd = g.index_add(sc, sel_idx, isel, 1)?
+    let sl = g.slice(iadd, 1, 0, 2, 2)?
+    let cat = g.concat([sl, g1], 1)?
+    let p_ref = g.pad_axis(cat, 1, 1, 1, .Reflect)?
+    let p_rep = g.pad_axis(p_ref, 0, 1, 0, .Replicate)?
+    let (tk_val, tk_idx) = g.topk(p_rep, 1, 2, .Largest)?
+    let mask = g.gt(tk_val, g.scalar(1.0))?
+    let chosen = g.select(mask, g.gelu(tk_val)?, g.silu(tk_val)?)?
+    let oh = g.one_hot(idx, 4)?
+    let amax = g.argmax(x, 1)?
+    let amin = g.argmin_all(x)?
+    let lse = g.log_sum_exp_axis(chosen, 1)?
+    let _ = g.add(lse, g.sum(oh)?)?
+    let _ = g.add(amax, amin)?
+    let _ = tk_idx
+
+    g.forward()?
+    let expected: Vec<Vec<f32>> = [g.read(s.node)?.data().to_vec() for s in g.steps()]
+    provide { blas.Ref, DenseGemm } {
+        evaluate_unfused(mut g, g.steps().len())?
+    }
+    for i in 0..g.steps().len() {
+        let actual = g.read(g.steps()[i].node)?.data()
+        assert actual.eq(expected[i])
+    }
+
+    // Reassign index leaf with -100: gather rejects OOB, while standalone one_hot yields a zero row.
+    g.assign_indices(idx, IndexTensor.new([2, 2], [0, -100, 3, 2])?)?
+    assert (try g.forward_to(g1)) is .Err(.OutOfBounds)
+
+    let g_oh = Graph.new()
+    let labels = g_oh.index_input(IndexTensor.new([2, 2], [0, -100, 3, 2])?)?
+    let oh2 = g_oh.one_hot(labels, 4)?
+    g_oh.forward()?
+    let oh_data = g_oh.read(oh2)?
+    assert oh_data.shape().eq([2, 2, 4])
+    assert oh_data.data()[0..4].eq([1.0, 0.0, 0.0, 0.0])
+    assert oh_data.data()[4..8].eq([0.0, 0.0, 0.0, 0.0])
+    assert oh_data.data()[8..12].eq([0.0, 0.0, 0.0, 1.0])
+    assert oh_data.data()[12..16].eq([0.0, 0.0, 1.0, 0.0])
+}
+
+test "Linear.new_no_bias and Conv2d grouped, depthwise, dilated, and no-bias match reference" {
+    let g = Graph.new()
+    let rng = std.rand.seeded(77)
+    let lin = Linear.new_no_bias(mut g, 3, 2, mut rng)?
+    assert !lin.has_bias && lin.bias_opt().is_none()
+    assert g.parameters().len() == 1
+    let x = g.input(Tensor.new([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?)
+    let y = lin.forward(mut g, x)?
+    g.forward()?
+    let ref_y = g.read(x)?.matmul(g.read(lin.weight)?)?
+    assert g.read(y)?.data().eq(ref_y.data())
+
+    // Grouped Conv2d must match running two independent Conv2d ops and concatenating channels!
+    let gc = Graph.new()
+    let img = gc.input(Tensor.from_vec([1, 4, 4, 4], Vec.from_fn(64) { i => (i % 7).to_f32() * 0.2 - 0.5 })?)
+    let w_full = gc.parameter(Tensor.from_vec([2, 2, 2, 6], Vec.from_fn(48) { i => (i % 5).to_f32() * 0.3 - 0.4 })?)
+    let win = Window { height: 2, width: 2, stride: 1, padding: 0, dilation_h: 2, dilation_w: 1 }
+    let grouped = gc.conv2d_with(img, w_full, win, 2)?
+
+    let x0 = gc.narrow(img, 3, 0, 2)?
+    let x1 = gc.narrow(img, 3, 2, 2)?
+    let w0 = gc.narrow(w_full, 3, 0, 3)?
+    let w1 = gc.narrow(w_full, 3, 3, 3)?
+    let y0 = gc.conv2d_with(x0, w0, win, 1)?
+    let y1 = gc.conv2d_with(x1, w1, win, 1)?
+    let joined = gc.concat([y0, y1], 3)?
+
+    gc.forward()?
+    let g_data = gc.read(grouped)?.data()
+    let j_data = gc.read(joined)?.data()
+    assert g_data.len() == j_data.len()
+    for i in 0..g_data.len() {
+        assert (g_data[i] - j_data[i]).abs() < 0.00001
+    }
+
+    // Conv2d.new_no_bias and Conv2d.new_depthwise construction.
+    let c_nb = Conv2d.new_no_bias(mut gc, 4, 4, win, mut rng)?
+    assert !c_nb.has_bias && c_nb.bias_opt().is_none()
+    let c_dw = Conv2d.new_depthwise(mut gc, 4, 2, win, mut rng)?
+    assert c_dw.groups == 4 && c_dw.has_bias && c_dw.bias_opt().is_some()
+    let dw_out = c_dw.forward(mut gc, img)?
+    gc.forward()?
+    assert gc.read(dw_out)?.shape().eq([1, 2, 3, 8])
+
+    // Verify train_plan (with Reshape aliasing) executes grouped Conv2d + no-bias Linear + new ops cleanly.
+    let gt = Graph.new()
+    let trng = std.rand.seeded(91)
+    let x_t = gt.data(Tensor.from_vec([2, 4, 4, 4], Vec.from_fn(128) { i => (i % 7).to_f32() * 0.2 - 0.5 })?)
+    let c_t = Conv2d.new_grouped(mut gt, 4, 4, win, 2, mut trng)?
+    let l_t = Linear.new_no_bias(mut gt, 24, 3, mut trng)?
+    let h_t = gt.gelu(c_t.forward(mut gt, x_t)?)?
+    let flat_t = gt.flatten(h_t)?
+    let pred_t = l_t.forward(mut gt, flat_t)?
+    let tgt_t = gt.data(Tensor.zeros([2, 3])?)
+    let loss_t = gt.mse(pred_t, tgt_t)?
+    gt.minimize(loss_t, .Adam { lr: 0.01 })?
+    let loss0 = gt.train_step()?
+    let loss1 = gt.train_step()?
+    assert loss0.is_finite() && loss1.is_finite() && loss1 < loss0
+}
