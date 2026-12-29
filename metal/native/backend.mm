@@ -312,6 +312,7 @@ struct Metal {
     // Active batched command buffer and compute encoder.
     id<MTLCommandBuffer> active_cmd = nil;
     id<MTLComputeCommandEncoder> active_enc = nil;
+    bool cmd_committed = false;
 
     // Reusable scratch and validation buffers.
     id<MTLBuffer> invalid_buf = nil;
@@ -550,6 +551,7 @@ struct Metal {
         if (!active_cmd) {
             active_cmd = [queue commandBuffer];
             if (!active_cmd) return HE_DEVICE;
+            cmd_committed = false;
         }
         return HE_OK;
     }
@@ -572,21 +574,24 @@ struct Metal {
 
     void commit_cmd() {
         end_enc();
-        if (active_cmd) {
+        if (active_cmd && !cmd_committed) {
             [active_cmd commit];
+            cmd_committed = true;
         }
     }
 
     int sync() {
-        if (active_enc) {
-            [active_enc endEncoding];
-            active_enc = nil;
-            if (active_cmd) [active_cmd commit];
-        }
+        end_enc();
         if (active_cmd) {
+            if (!cmd_committed || active_cmd.status == MTLCommandBufferStatusNotEnqueued) {
+                active_cmd = nil;
+                cmd_committed = false;
+                return HE_OK;
+            }
             [active_cmd waitUntilCompleted];
             const MTLCommandBufferStatus st = active_cmd.status;
             active_cmd = nil;
+            cmd_committed = false;
             if (st == MTLCommandBufferStatusError) return HE_DEVICE;
         }
         return HE_OK;

@@ -404,7 +404,8 @@ struct ScheduleState {
                     if (flash_bwd_match_idx[b0] >= 0) continue;
                     const auto &sp_b0 = slots[b0].spec;
                     if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
-                        sp_b0.inner != Dh || sp_b0.count != s_sc.count) {
+                        sp_b0.inner != Dh || sp_b0.count != s_sc.count ||
+                        (batches != 1 && batch_layout(sp_b0) != BatchLayout::Paired)) {
                         continue;
                     }
                     const uint64_t raw_b0b = eff_b[b0];
@@ -426,7 +427,8 @@ struct ScheduleState {
                     if (sp_b1.op != HE_MATMUL || !elide_transpose[eff_a[b[1]]] ||
                         eff_a[eff_a[b[1]]] != exp_slot || eff_b[b[1]] != do_slot ||
                         sp_b1.rows != Tk || sp_b1.inner != Tq || sp_b1.cols != Dh ||
-                        sp_b1.count != batches * Tk * Dh) {
+                        sp_b1.count != batches * Tk * Dh ||
+                        (batches != 1 && batch_layout(sp_b1) != BatchLayout::Paired)) {
                         continue;
                     }
                     // b2: d_ls = dP * probs
@@ -470,7 +472,8 @@ struct ScheduleState {
                     if (sp_b7.op != HE_MATMUL || eff_a[b[7]] != b[6] ||
                         elide_transpose[eff_b[b[7]]] || eff_b[b[7]] != k_slot ||
                         sp_b7.rows != Tq || sp_b7.inner != Tk || sp_b7.cols != Dh ||
-                        sp_b7.count != batches * Tq * Dh) {
+                        sp_b7.count != batches * Tq * Dh ||
+                        (batches != 1 && batch_layout(sp_b7) != BatchLayout::Paired)) {
                         continue;
                     }
                     // b8: d_kt = Q^T @ d_scores
@@ -478,7 +481,8 @@ struct ScheduleState {
                     if (sp_b8.op != HE_MATMUL || !elide_transpose[eff_a[b[8]]] ||
                         eff_a[eff_a[b[8]]] != q_slot || eff_b[b[8]] != b[6] ||
                         sp_b8.rows != Dh || sp_b8.inner != Tq || sp_b8.cols != Tk ||
-                        sp_b8.count != batches * Dh * Tk) {
+                        sp_b8.count != batches * Dh * Tk ||
+                        (batches != 1 && batch_layout(sp_b8) != BatchLayout::Paired)) {
                         continue;
                     }
                     // b9: dK = transpose(d_kt)

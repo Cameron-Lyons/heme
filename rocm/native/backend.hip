@@ -1370,14 +1370,23 @@ struct Rocm {
             return HE_DEVICE;
         }
         int rc = HE_OK;
-        if (ncclGroupStart() != ncclSuccess) rc = HE_DEVICE;
+        bool in_group = false;
+        if (ncclGroupStart() == ncclSuccess) {
+            in_group = true;
+        } else {
+            rc = HE_DEVICE;
+        }
         for (size_t r = 0; r < world_size && rc == HE_OK; ++r) {
-            if (ncclAllReduce(buffers[r], buffers[r], static_cast<size_t>(count), ncclFloat,
+            rc = runtimes[r]->activate();
+            if (rc == HE_OK &&
+                ncclAllReduce(buffers[r], buffers[r], static_cast<size_t>(count), ncclFloat,
                               ncclSum, comms[r], runtimes[r]->stream) != ncclSuccess) {
                 rc = HE_DEVICE;
             }
         }
-        if (rc == HE_OK && ncclGroupEnd() != ncclSuccess) rc = HE_DEVICE;
+        if (in_group && ncclGroupEnd() != ncclSuccess && rc == HE_OK) {
+            rc = HE_DEVICE;
+        }
 
         const float inv_world = 1.0f / static_cast<float>(world_size);
         const unsigned blocks =
