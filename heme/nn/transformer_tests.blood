@@ -1,0 +1,455 @@
+/// End-to-end tests for Transformer components: `Embedding`, positional encodings,
+/// `RotaryCache` / RoPE, `RMSNorm`, `SwiGLU`, `AttentionMaskSpec`, `KvCache`,
+/// `MultiHeadAttention` (self/cross/GQA/MQA/padding/sliding-window/KV-cache equivalence),
+/// `TransformerBlock`, and a small autoregressive Transformer forward+backward+gradcheck+training.
+namespace heme
+
+priv fn tr_close(a: f32, b: f32, atol: f32, rtol: f32) -> bool {
+    (a - b).abs() <= atol + rtol * b.abs()
+}
+
+priv fn tr_gradcheck(mut g: Graph, loss: Node, x: Node, dx: Node) fails { Error } {
+    let h: f32 = 0.001
+    g.forward()?
+    let original = g.read(x)?.to_owned()
+    let gradient = g.read(dx)?.to_owned()
+    assert gradient.shape().eq(original.shape())
+    for i in 0..original.numel() {
+        let high = original.clone()
+        let low = original.clone()
+        high.values[i] += h
+        low.values[i] -= h
+        g.assign(x, move high)?
+        g.forward_to(loss)?
+        let plus = g.read(loss)?.item()?
+        g.assign(x, move low)?
+        g.forward_to(loss)?
+        let minus = g.read(loss)?.item()?
+        let numerical = (plus - minus) / (2.0 * h)
+        assert tr_close(gradient.values[i], numerical, 0.001, 0.004)
+    }
+    g.assign(x, move original)?
+}
+
+test "embedding sparse lookup and sparse index_add gradient accumulation" {
+    let g = Graph.new()
+    let rng = std.rand.seeded(11)
+    let emb = Embedding.new_with_init(mut g, 5, 3, .Uniform { low: -0.5, high: 0.5 }, mut rng)?
+    let ids = g.index_input(IndexTensor.new([2, 3], [0, 2, 0, 4, 2, 2])?)?
+    let out = emb.forward(mut g, ids)?
+    let scale = g.constant(Tensor.from_vec([2, 3, 3], Vec.from_fn(18) { i => (i + 1).to_f32() * 0.1 })?)
+    let loss = g.sum(g.mul(out, scale)?)?
+    let dw = g.backward(loss)?.get(emb.weight)?
+    g.forward()?
+
+    assert g.read(out)?.shape().eq([2, 3, 3])
+    // Untouched vocab rows 1 and 3 must receive exact zero gradient.
+    let gdw = g.read(dw)?
+    for c in 0..3 {
+        assert gdw.at([1, c])? == 0.0
+        assert gdw.at([3, c])? == 0.0
+    }
+    // Gradcheck verifies sparse index_add matches finite differences on every weight entry.
+    tr_gradcheck(mut g, loss, emb.weight, dw)?
+}
+
+test "sinusoidal and learned positional encodings have exact structure and gradients" {
+    let pe = sinusoidal_positional_encoding(4, 6)?
+    assert pe.shape().eq([4, 6])
+    // Position 0: sin(0) == 0 on even cols, cos(0) == 1 on odd cols.
+    for c in 0..6 {
+        let expected: f32 = if c % 2 == 0 { 0.0 } else { 1.0 }
+        assert tr_close(pe.at([0, c])?, expected, 0.000001, 0.0)
+    }
+    assert tr_close(pe.at([1, 0])?, (1.0f32).sin(), 0.00001, 0.0)
+    assert tr_close(pe.at([1, 1])?, (1.0f32).cos(), 0.00001, 0.0)
+
+    let g = Graph.new()
+    let rng = std.rand.seeded(12)
+    let lpe = LearnedPositionalEmbedding.new(mut g, 8, 4, mut rng)?
+    let x = g.input(Tensor.ones([2, 3, 4])?)
+    let y = lpe.add_to(mut g, x, 2)?
+    let loss = g.sum(g.square(y)?)?
+    let d = g.backward(loss)?
+    g.forward()?
+    // Positions outside [2..5) receive zero gradient.
+    let gw = g.read(d.get(lpe.weight)?)?
+    for c in 0..4 {
+        assert gw.at([0, c])? == 0.0
+        assert gw.at([1, c])? == 0.0
+        assert gw.at([5, c])? == 0.0
+    }
+    tr_gradcheck(mut g, loss, lpe.weight, d.get(lpe.weight)?)?
+    assert (try lpe.forward(mut g, 5, 4)) is .Err(.OutOfBounds)
+}
+
+test "rope preserves norms, encodes relative position, matches offsets, and passes gradcheck" {
+    assert (try RotaryCache.new(8, 3, 10000.0)) is .Err(.InvalidHyperparameter)
+    let rope = RotaryCache.new(16, 4, 10000.0)?
+
+    let g = Graph.new()
+    let x = g.input(Tensor.from_vec([1, 2, 4, 4], Vec.from_fn(32) { i =>
+        ((i * 5 + 1) % 11).to_f32() * 0.2 - 0.9
+    })?)
+    let rx = apply_rope(mut g, x, rope, 0)?
+    // Offset slice at position 2 must equal full RoPE sliced at position 2.
+    let x_pos2 = g.narrow(x, 2, 2, 2)?
+    let rx_pos2 = apply_rope(mut g, x_pos2, rope, 2)?
+    let rx_ref2 = g.narrow(rx, 2, 2, 2)?
+    g.forward()?
+
+    let full_d = g.read(rx_ref2)?.data()
+    let off_d = g.read(rx_pos2)?.data()
+    for i in 0..full_d.len() {
+        assert tr_close(full_d[i], off_d[i], 0.00001, 0.0)
+    }
+
+    // Norm preservation for every head & position vector.
+    let x_t = g.read(x)?
+    let rx_t = g.read(rx)?
+    for h in 0..2 {
+        for p in 0..4 {
+            let n1: f32 = 0.0
+            let n2: f32 = 0.0
+            for d in 0..4 {
+                let a = x_t.at([0, h, p, d])?
+                let b = rx_t.at([0, h, p, d])?
+                n1 += a * a
+                n2 += b * b
+            }
+            assert tr_close(n1, n2, 0.00002, 0.0001)
+        }
+    }
+
+    // Relative position invariance: <RoPE(q, 1), RoPE(k, 3)> == <RoPE(q, 4), RoPE(k, 6)>.
+    let gr = Graph.new()
+    let qv = gr.constant(Tensor.new([1, 1, 4], [0.4, -0.7, 1.2, 0.3])?)
+    let kv = gr.constant(Tensor.new([1, 1, 4], [-0.5, 0.8, 0.2, -0.9])?)
+    let dot_a = gr.sum(gr.mul(apply_rope(mut gr, qv, rope, 1)?, apply_rope(mut gr, kv, rope, 3)?)?)?
+    let dot_b = gr.sum(gr.mul(apply_rope(mut gr, qv, rope, 4)?, apply_rope(mut gr, kv, rope, 6)?)?)?
+    gr.forward()?
+    assert tr_close(gr.read(dot_a)?.item()?, gr.read(dot_b)?.item()?, 0.00001, 0.00005)
+
+    // Gradcheck through RoPE.
+    let w = g.constant(Tensor.from_vec([1, 2, 4, 4], Vec.from_fn(32) { i => (i % 7).to_f32() * 0.15 - 0.4 })?)
+    let loss = g.sum(g.mul(rx, w)?)?
+    let dx = g.backward(loss)?.get(x)?
+    tr_gradcheck(mut g, loss, x, dx)?
+}
+
+test "rmsnorm and swiglu match eager/reference formulas and pass gradchecks" {
+    let g = Graph.new()
+    let rn = RMSNorm.new(mut g, 4, 1.0e-5)?
+    g.assign(rn.scale, Tensor.new([4], [1.2, 0.8, 1.5, 0.7])?)?
+    let x = g.input(Tensor.new([2, 4], [0.5, -1.0, 1.5, 0.25, -0.75, 0.5, 2.0, -0.25])?)
+    let y = rn.forward(mut g, x)?
+    g.forward()?
+
+    let eager = g.read(x)?.rms_norm(g.read(rn.scale)?.to_owned(), 1.0e-5)?
+    let gd = g.read(y)?.data()
+    for i in 0..eager.numel() {
+        assert tr_close(gd[i], eager.data()[i], 0.00001, 0.00005)
+    }
+
+    let w_rn = g.constant(Tensor.new([2, 4], [0.3, -0.6, 0.9, -0.2, 0.5, 0.4, -0.7, 0.8])?)
+    let loss_rn = g.sum(g.mul(y, w_rn)?)?
+    let d_rn = g.backward(loss_rn)?
+    tr_gradcheck(mut g, loss_rn, x, d_rn.get(x)?)?
+    tr_gradcheck(mut g, loss_rn, rn.scale, d_rn.get(rn.scale)?)?
+
+    // SwiGLU bias-free verification and gradcheck.
+    let gs = Graph.new()
+    let rng = std.rand.seeded(19)
+    let ffn = SwiGLU.new(mut gs, 4, 6, mut rng)?
+    assert !ffn.gate_proj.has_bias && !ffn.up_proj.has_bias && !ffn.down_proj.has_bias
+    assert gs.parameters().len() == 3
+    let xs = gs.input(Tensor.new([2, 4], [0.4, -0.6, 0.9, -0.2, -0.5, 0.7, 0.3, 1.1])?)
+    let ys = ffn.forward(mut gs, xs)?
+    let loss_s = gs.sum(gs.square(ys)?)?
+    let ds = gs.backward(loss_s)?
+    tr_gradcheck(mut gs, loss_s, xs, ds.get(xs)?)?
+    tr_gradcheck(mut gs, loss_s, ffn.gate_proj.weight, ds.get(ffn.gate_proj.weight)?)?
+    tr_gradcheck(mut gs, loss_s, ffn.up_proj.weight, ds.get(ffn.up_proj.weight)?)?
+    tr_gradcheck(mut gs, loss_s, ffn.down_proj.weight, ds.get(ffn.down_proj.weight)?)?
+}
+
+test "multi-head attention supports GQA, MQA, cross-attention, padding, and sliding-window masks" {
+    let rng = std.rand.seeded(23)
+
+    // 1. GQA (num_heads=4, num_kv_heads=2) and MQA (num_heads=4, num_kv_heads=1) gradchecks.
+    let g_gqa = Graph.new()
+    let gqa = MultiHeadAttention.new_gqa(mut g_gqa, 8, 4, 2, mut rng)?
+    assert g_gqa.shape(gqa.key.weight)?.eq([8, 4])
+    assert g_gqa.shape(gqa.query.weight)?.eq([8, 8])
+    let x = g_gqa.input(Tensor.from_vec([1, 3, 8], Vec.from_fn(24) { i => (i % 7).to_f32() * 0.2 - 0.5 })?)
+    let y_gqa = gqa.forward(mut g_gqa, x, x, x, .Causal)?
+    let l_gqa = g_gqa.sum(g_gqa.square(y_gqa)?)?
+    let d_gqa = g_gqa.backward(l_gqa)?
+    tr_gradcheck(mut g_gqa, l_gqa, x, d_gqa.get(x)?)?
+    tr_gradcheck(mut g_gqa, l_gqa, gqa.key.weight, d_gqa.get(gqa.key.weight)?)?
+
+    let g_mqa = Graph.new()
+    let mqa = MultiHeadAttention.new_gqa(mut g_mqa, 8, 4, 1, mut rng)?
+    assert g_mqa.shape(mqa.key.weight)?.eq([8, 2])
+    let xm = g_mqa.input(Tensor.from_vec([1, 3, 8], Vec.from_fn(24) { i => (i % 5).to_f32() * 0.25 - 0.4 })?)
+    let ym = mqa.forward(mut g_mqa, xm, xm, xm, .Full)?
+    let lm = g_mqa.sum(g_mqa.square(ym)?)?
+    let dm = g_mqa.backward(lm)?
+    tr_gradcheck(mut g_mqa, lm, xm, dm.get(xm)?)?
+
+    // 2. Cross-attention with distinct query length (2), kv length (4), and kv_dim (6 != dim=4).
+    let g_x = Graph.new()
+    let xattn = MultiHeadAttention.new_with(
+        mut g_x,
+        4,
+        2,
+        AttentionOptions { kv_dim: .Some(6), bias: false },
+        mut rng,
+    )?
+    let q_in = g_x.input(Tensor.from_vec([2, 2, 4], Vec.from_fn(16) { i => (i % 5).to_f32() * 0.2 - 0.3 })?)
+    let kv_in = g_x.input(Tensor.from_vec([2, 4, 6], Vec.from_fn(48) { i => (i % 7).to_f32() * 0.15 - 0.4 })?)
+    // Padding mask: batch 0 masks out key position 3; batch 1 masks out positions 2 and 3.
+    let valid = Tensor.new([2, 4], [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0])?
+    let pad_bias = g_x.constant(padding_attention_mask(valid)?)
+    let y_x = xattn.forward(mut g_x, q_in, kv_in, kv_in, .Additive(pad_bias))?
+    g_x.forward()?
+    assert g_x.read(y_x)?.shape().eq([2, 2, 4])
+    let y_before = g_x.read(y_x)?.to_owned()
+
+    // Mutating padded key/value slots must leave outputs bit-for-bit identical!
+    let kv_mod = g_x.read(kv_in)?.to_owned()
+    for c in 0..6 {
+        kv_mod.values[0 * 24 + 3 * 6 + c] = 999.0
+        kv_mod.values[1 * 24 + 2 * 6 + c] = -888.0
+        kv_mod.values[1 * 24 + 3 * 6 + c] = 777.0
+    }
+    g_x.assign(kv_in, move kv_mod)?
+    g_x.forward()?
+    let y_after = g_x.read(y_x)?
+    for i in 0..y_before.numel() {
+        assert tr_close(y_before.data()[i], y_after.data()[i], 0.00001, 0.0)
+    }
+
+    // Cross-attention gradcheck w.r.t. query and kv_in.
+    let l_x = g_x.sum(g_x.square(y_x)?)?
+    let d_x = g_x.backward(l_x)?
+    tr_gradcheck(mut g_x, l_x, q_in, d_x.get(q_in)?)?
+    tr_gradcheck(mut g_x, l_x, kv_in, d_x.get(kv_in)?)?
+
+    // 3. Sliding-window mask: position 3 with window_size=2 ignores positions 0 and 1.
+    let g_sw = Graph.new()
+    let sw_mask = g_sw.constant(sliding_window_mask(4, 2)?)
+    let q_sw = g_sw.constant(Tensor.zeros([1, 1, 4, 2])?)
+    let v_sw = g_sw.input(Tensor.new([1, 1, 4, 1], [100.0, 200.0, 4.0, 6.0])?)
+    let out_sw = g_sw.scaled_dot_product_attention(q_sw, q_sw, v_sw, .Additive(sw_mask))?
+    g_sw.forward()?
+    // Position 3 averages only positions 2 and 3: (4 + 6) / 2 = 5.0.
+    assert tr_close(g_sw.read(out_sw)?.at([0, 0, 3, 0])?, 5.0, 0.00001, 0.0)
+}
+
+test "kv cache incremental decoding matches full causal forward with GQA and RoPE" {
+    let g = Graph.new()
+    let rng = std.rand.seeded(37)
+    let cfg = TransformerConfig {
+        dim: 8,
+        num_heads: 4,
+        num_kv_heads: .Some(2),
+        hidden_dim: 12,
+        norm: .RmsNorm,
+        ffn: .SwiGlu,
+        norm_epsilon: 1.0e-5,
+        dropout: 0.0,
+        bias: false,
+    }
+    let block = TransformerBlock.new(mut g, cfg, mut rng)?
+    let rope = RotaryCache.new(16, 2, 10000.0)?
+
+    let x_full = g.input(Tensor.from_vec([2, 5, 8], Vec.from_fn(80) { i =>
+        ((i * 11 + 3) % 17).to_f32() * 0.12 - 0.9
+    })?)
+    // Reference: full sequence causal forward in one shot.
+    let y_full = block.forward_with_rope(mut g, x_full, .Causal, rope)?
+
+    // Incremental: prefill tokens [0..2], then decode tokens [2], [3], [4] one by one via KvCache.
+    let cache = KvCache.new()
+    assert cache.is_empty() && cache.len() == 0
+    let x_prefill = g.narrow(x_full, 1, 0, 2)?
+    let y01 = block.forward_cached_with_rope(mut g, x_prefill, mut cache, rope)?
+    assert cache.len() == 2
+
+    let x2 = g.narrow(x_full, 1, 2, 1)?
+    let y2 = block.forward_cached_with_rope(mut g, x2, mut cache, rope)?
+    assert cache.len() == 3
+
+    let x3 = g.narrow(x_full, 1, 3, 1)?
+    let y3 = block.forward_cached_with_rope(mut g, x3, mut cache, rope)?
+    assert cache.len() == 4
+
+    let x4 = g.narrow(x_full, 1, 4, 1)?
+    let y4 = block.forward_cached_with_rope(mut g, x4, mut cache, rope)?
+    assert cache.len() == 5
+
+    let y_cached = g.concat([y01, y2, y3, y4], 1)?
+    g.forward()?
+
+    let ref_d = g.read(y_full)?.data()
+    let inc_d = g.read(y_cached)?.data()
+    assert ref_d.len() == inc_d.len()
+    for i in 0..ref_d.len() {
+        assert tr_close(inc_d[i], ref_d[i], 0.00003, 0.0001)
+    }
+
+    // Also verify KvCache tensor snapshot/restore across a separate graph and reset().
+    let .Some((k_snap, v_snap)) = cache.to_tensors(g)? else { assert false; return }
+    assert k_snap.shape().eq([2, 2, 5, 2]) && v_snap.shape().eq([2, 2, 5, 2])
+    let g2 = Graph.new()
+    let restored = KvCache.from_tensors(mut g2, move k_snap, move v_snap)?
+    assert restored.len() == 5
+    restored.reset()
+    assert restored.is_empty() && restored.len() == 0
+
+    // Verify TransformerBlock with LayerNorm + Mlp + Dropout switches cleanly between train & eval.
+    let gd = Graph.new()
+    let drng = std.rand.seeded(43)
+    let blk_d = TransformerBlock.new(
+        mut gd,
+        TransformerConfig {
+            dim: 8,
+            num_heads: 2,
+            hidden_dim: 12,
+            norm: .LayerNorm,
+            ffn: .Mlp,
+            dropout: 0.3,
+            bias: true,
+        },
+        mut drng,
+    )?
+    assert gd.rng_counters().len() == 2
+    let xd = gd.input(Tensor.from_vec([1, 3, 8], Vec.from_fn(24) { i => (i % 7).to_f32() * 0.2 - 0.5 })?)
+    let yd = blk_d.forward(mut gd, xd, .Causal)?
+    gd.train()
+    gd.forward()?
+    let train_0 = gd.read(yd)?.to_owned()
+    gd.advance_rng()?
+    gd.forward()?
+    let train_1 = gd.read(yd)?.to_owned()
+    assert !train_0.data().eq(train_1.data())
+    gd.eval()
+    gd.forward()?
+    let eval_0 = gd.read(yd)?.to_owned()
+    gd.advance_rng()?
+    gd.forward()?
+    assert eval_0.data().eq(gd.read(yd)?.data())
+}
+
+test "small autoregressive transformer end-to-end forward, backward, gradcheck, and training" {
+    let g = Graph.new()
+    let rng = std.rand.seeded(51)
+    let vocab: u64 = 6
+    let dim: u64 = 4
+    let seq: u64 = 4
+
+    let tok_emb = Embedding.new_with_init(
+        mut g,
+        vocab,
+        dim,
+        .Normal { mean: 0.0, std: 0.5 },
+        mut rng,
+    )?
+    let rope = RotaryCache.new(16, 2, 10000.0)?
+    let block = TransformerBlock.new(
+        mut g,
+        TransformerConfig {
+            dim,
+            num_heads: 2,
+            num_kv_heads: .Some(1),
+            hidden_dim: 6,
+            norm: .RmsNorm,
+            ffn: .SwiGlu,
+            norm_epsilon: 1.0e-5,
+            dropout: 0.0,
+            bias: false,
+        },
+        mut rng,
+    )?
+    let final_norm = RMSNorm.new(mut g, dim, 1.0e-5)?
+    let lm_head = Linear.new_no_bias(mut g, dim, vocab, mut rng)?
+
+    let input_ids = g.index_input(IndexTensor.new([2, seq], [0, 1, 2, 3, 2, 3, 4, 5])?)?
+    let target_ids = g.index_input(IndexTensor.new([2, seq], [1, 2, 3, 4, 3, 4, 5, -100])?)?
+
+    let h0 = tok_emb.forward(mut g, input_ids)?
+    let h1 = block.forward_with_rope(mut g, h0, .Causal, rope)?
+    let h2 = final_norm.forward(mut g, h1)?
+    let logits = lm_head.forward(mut g, h2)?
+    let loss = g.cross_entropy_indices(
+        logits,
+        target_ids,
+        CrossEntropyOptions { ignore_index: .Some(-100), label_smoothing: 0.05 },
+    )?
+
+    let d = g.backward(loss)?
+    g.forward()?
+    let fwd_loss = g.read(loss)?.item()?
+    let fwd_grads: Vec<Vec<f32>> = [
+        g.read(d.get(tok_emb.weight)?)?.data().to_vec(),
+        g.read(d.get(block.attn.query.weight)?)?.data().to_vec(),
+        g.read(d.get(block.attn.key.weight)?)?.data().to_vec(),
+        g.read(d.get(final_norm.scale)?)?.data().to_vec(),
+        g.read(d.get(lm_head.weight)?)?.data().to_vec(),
+    ]
+    provide { blas.Ref, DenseGemm } {
+        evaluate_unfused(mut g, g.steps().len())?
+    }
+    assert tr_close(g.read(loss)?.item()?, fwd_loss, 0.00001, 0.00001)
+    let unf_nodes: [Node; 5] = [
+        d.get(tok_emb.weight)?,
+        d.get(block.attn.query.weight)?,
+        d.get(block.attn.key.weight)?,
+        d.get(final_norm.scale)?,
+        d.get(lm_head.weight)?,
+    ]
+    for k in 0..5 {
+        let u = g.read(unf_nodes[k])?.data()
+        for j in 0..u.len() {
+            assert tr_close(u[j], fwd_grads[k][j], 0.00002, 0.0001)
+        }
+    }
+    tr_gradcheck(mut g, loss, lm_head.weight, d.get(lm_head.weight)?)?
+    tr_gradcheck(mut g, loss, final_norm.scale, d.get(final_norm.scale)?)?
+    tr_gradcheck(mut g, loss, block.attn.query.weight, d.get(block.attn.query.weight)?)?
+    tr_gradcheck(mut g, loss, block.attn.key.weight, d.get(block.attn.key.weight)?)?
+    tr_gradcheck(mut g, loss, tok_emb.weight, d.get(tok_emb.weight)?)?
+
+    // Train for several Adam steps on a fresh graph and verify loss decreases cleanly.
+    let gt = Graph.new()
+    let trng = std.rand.seeded(51)
+    let emb_t = Embedding.new(mut gt, vocab, dim, mut trng)?
+    let blk_t = TransformerBlock.new(
+        mut gt,
+        TransformerConfig {
+            dim,
+            num_heads: 2,
+            hidden_dim: 8,
+            norm: .LayerNorm,
+            ffn: .Mlp,
+            dropout: 0.0,
+            bias: true,
+        },
+        mut trng,
+    )?
+    let ln_t = LayerNorm.new(mut gt, dim, 1.0e-5)?
+    let head_t = Linear.new(mut gt, dim, vocab, mut trng)?
+    let x_t = gt.index_input(IndexTensor.new([2, seq], [0, 1, 2, 3, 2, 3, 4, 5])?)?
+    let y_t = gt.index_input(IndexTensor.new([2, seq], [1, 2, 3, 4, 3, 4, 5, 0])?)?
+    let h_emb = emb_t.forward(mut gt, x_t)?
+    let h_blk = blk_t.forward(mut gt, h_emb, .Causal)?
+    let h_ln = ln_t.forward(mut gt, h_blk)?
+    let out_t = head_t.forward(mut gt, h_ln)?
+    let loss_t = gt.cross_entropy_indices(out_t, y_t, CrossEntropyOptions {})?
+    gt.minimize(loss_t, .Adam { lr: 0.05 })?
+    let first = gt.train_step()?
+    let last = first
+    for _ in 0..15 { last = gt.train_step()? }
+    assert first.is_finite() && last.is_finite() && last < first * 0.5
+}

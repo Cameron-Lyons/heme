@@ -1,0 +1,271 @@
+/// Unit and finite-difference gradient tests for `Dropout`, `BatchNorm1d`, `BatchNorm2d`,
+/// `GroupNorm`, and `InstanceNorm`.
+namespace heme
+
+priv fn reg_close(a: f32, b: f32, atol: f32, rtol: f32) -> bool {
+    (a - b).abs() <= atol + rtol * b.abs()
+}
+
+priv fn reg_gradcheck(mut g: Graph, loss: Node, x: Node, dx: Node) fails { Error } {
+    let h: f32 = 0.001
+    g.forward()?
+    let original = g.read(x)?.to_owned()
+    let gradient = g.read(dx)?.to_owned()
+    assert gradient.shape().eq(original.shape())
+    for i in 0..original.numel() {
+        let high = original.clone()
+        let low = original.clone()
+        high.values[i] += h
+        low.values[i] -= h
+        g.assign(x, move high)?
+        g.forward_to(loss)?
+        let plus = g.read(loss)?.item()?
+        g.assign(x, move low)?
+        g.forward_to(loss)?
+        let minus = g.read(loss)?.item()?
+        let numerical = (plus - minus) / (2.0 * h)
+        assert reg_close(gradient.values[i], numerical, 0.001, 0.003)
+    }
+    g.assign(x, move original)?
+}
+
+// Applies staged `Graph.buffer_updates()` atomically (matching optimizer `train_step` commit).
+priv fn apply_staged_buffers(mut g: Graph) {
+    let updates = g.buffer_updates().to_vec()
+    for u in updates {
+        g.values.swap(u.target.slot, u.source.slot)
+    }
+    g.ready = 0
+}
+
+test "dropout scales kept entries in train mode, is identity in eval, and refreshes on advance_rng" {
+    let g = Graph.new()
+    assert (try Dropout.new(mut g, -0.1, 1)) is .Err(.InvalidHyperparameter)
+    assert (try Dropout.new(mut g, 1.0, 1)) is .Err(.InvalidHyperparameter)
+    assert (try Dropout.new(mut g, std.f32.NAN, 1)) is .Err(.InvalidHyperparameter)
+
+    let drop = Dropout.new(mut g, 0.4, 42)?
+    assert drop.probability() == 0.4
+    assert g.rng_counters().len() == 1 && g.rng_counters()[0] == drop.counter
+
+    let x = g.input(Tensor.full([64, 16], 2.0)?)
+    let y = drop.forward(mut g, x)?
+    let loss = g.sum(g.square(y)?)?
+    let dx = g.backward(loss)?.get(x)?
+
+    // Train mode: inverted dropout scales kept entries by 1 / (1 - 0.4) = 5/3.
+    g.train()
+    g.forward()?
+    let y0 = g.read(y)?.to_owned()
+    let expected_kept: f32 = 2.0 / 0.6
+    let kept: u64 = 0
+    for v in y0.data() {
+        if v != 0.0 {
+            assert reg_close(v, expected_kept, 0.00001, 0.0)
+            kept += 1
+        }
+    }
+    let keep_rate = kept.to_f32() / y0.numel().to_f32()
+    assert keep_rate > 0.5 && keep_rate < 0.7
+
+    // Advancing RNG counter produces a fresh mask.
+    g.advance_rng()?
+    g.forward()?
+    let y1 = g.read(y)?.to_owned()
+    assert !y0.data().eq(y1.data())
+
+    // Eval mode: exact identity in both forward and backward.
+    g.eval()
+    g.forward()?
+    assert g.read(y)?.data().eq(g.read(x)?.data())
+    let dx_eval = g.read(dx)?.data()
+    for v in dx_eval { assert reg_close(v, 4.0, 0.00001, 0.0) }
+
+    // Gradcheck on a small tensor in both train (fixed counter) and eval mode.
+    let gg = Graph.new()
+    let dg = Dropout.new(mut gg, 0.3, 99)?
+    let xg = gg.input(Tensor.new([2, 3], [0.5, -0.7, 1.1, -0.3, 0.9, -1.2])?)
+    let yg = dg.forward(mut gg, xg)?
+    let lg = gg.sum(g_weighted_sq(mut gg, yg)?)?
+    let dxg = gg.backward(lg)?.get(xg)?
+    gg.train()
+    reg_gradcheck(mut gg, lg, xg, dxg)?
+    gg.eval()
+    reg_gradcheck(mut gg, lg, xg, dxg)?
+
+    // Zero drop probability acts as exact identity without changing values.
+    let gz = Graph.new()
+    let dz = Dropout.new(mut gz, 0.0, 7)?
+    let xz = gz.input(Tensor.new([3], [1.0, -2.0, 3.0])?)
+    let yz = dz.forward(mut gz, xz)?
+    gz.forward()?
+    assert gz.read(yz)?.data().eq([1.0, -2.0, 3.0])
+}
+
+priv fn g_weighted_sq(mut g: Graph, y: Node) -> Node fails { Error } {
+    let shape = g.shape(y)?.to_vec()
+    let n = elements(shape)?
+    let w = g.constant(Tensor.from_vec(shape, Vec.from_fn(n) { i => 0.3 + (i % 5).to_f32() * 0.2 })?)
+    g.mul(g.square(y)?, w)?
+}
+
+test "batchnorm1d supports [N, C] and [N, L, C], converges running stats, and passes gradcheck" {
+    let g = Graph.new()
+    assert (try BatchNorm1d.new(mut g, 0, 0.1, 1.0e-5)) is .Err(.InvalidHyperparameter)
+    assert (try BatchNorm1d.new(mut g, 3, -0.1, 1.0e-5)) is .Err(.InvalidHyperparameter)
+    assert (try BatchNorm1d.new(mut g, 3, 1.1, 1.0e-5)) is .Err(.InvalidHyperparameter)
+    assert (try BatchNorm1d.new(mut g, 3, 0.1, 0.0)) is .Err(.InvalidHyperparameter)
+
+    // 1. Running stats convergence over repeated steps on [N, C] with constant known distribution.
+    let bn = BatchNorm1d.new(mut g, 2, 0.2, 1.0e-5)?
+    // Channel 0: [1, 3, 5, 7] -> mean = 4.0, biased var = 5.0, unbiased var = 20/3 = 6.666667
+    // Channel 1: [10, 12, 14, 16] -> mean = 13.0, biased var = 5.0, unbiased var = 20/3
+    let x = g.input(Tensor.new([4, 2], [1.0, 10.0, 3.0, 12.0, 5.0, 14.0, 7.0, 16.0])?)
+    let y = bn.forward(mut g, x)?
+    assert g.buffer_updates().len() == 2
+
+    g.train()
+    g.forward()?
+    // In train mode, channel 0 normalized mean == 0, std == 1 (up to eps).
+    let y_train = g.read(y)?.to_owned()
+    let ch0_mean = (y_train.at([0, 0])? + y_train.at([1, 0])? + y_train.at([2, 0])? + y_train.at([3, 0])?) / 4.0
+    assert ch0_mean.abs() < 0.00001
+    assert reg_close(y_train.at([0, 0])?, -3.0 / (5.00001f32).sqrt(), 0.00002, 0.0)
+
+    // Apply staged running-stats updates for 40 steps -> running_mean -> [4, 13], running_var -> [20/3, 20/3].
+    for _ in 0..40 {
+        g.forward()?
+        apply_staged_buffers(mut g)
+    }
+    let rm = g.read(bn.running_mean)?.data()
+    let rv = g.read(bn.running_var)?.data()
+    assert reg_close(rm[0], 4.0, 0.002, 0.0)
+    assert reg_close(rm[1], 13.0, 0.002, 0.0)
+    assert reg_close(rv[0], 20.0 / 3.0, 0.005, 0.0)
+    assert reg_close(rv[1], 20.0 / 3.0, 0.005, 0.0)
+
+    // Switch to eval mode: uses running stats and leaves running stats frozen even if applied.
+    g.eval()
+    g.assign(x, Tensor.new([4, 2], [4.0, 13.0, 6.0, 15.0, 2.0, 11.0, 4.0, 13.0])?)?
+    g.forward()?
+    let y_eval = g.read(y)?.to_owned()
+    assert reg_close(y_eval.at([0, 0])?, 0.0, 0.002, 0.0)
+    assert reg_close(y_eval.at([0, 1])?, 0.0, 0.002, 0.0)
+    let rm_before = g.read(bn.running_mean)?.data().to_vec()
+    apply_staged_buffers(mut g)
+    assert g.read(bn.running_mean)?.data().eq(rm_before)
+
+    // 2. [N, L, C] rank-3 input + train/eval finite-difference gradchecks.
+    let g3 = Graph.new()
+    let bn3 = BatchNorm1d.new(mut g3, 3, 0.1, 1.0e-4)?
+    let x3 = g3.input(Tensor.new([2, 2, 3], [
+        0.3, -0.7, 1.2,
+        -0.5, 0.8, 0.1,
+        1.1, 0.2, -0.9,
+        -0.2, -0.4, 0.6,
+    ])?)
+    let y3 = bn3.forward(mut g3, x3)?
+    let loss3 = g3.sum(g_weighted_sq(mut g3, y3)?)?
+    let d3 = g3.backward(loss3)?
+    g3.train()
+    reg_gradcheck(mut g3, loss3, x3, d3.get(x3)?)?
+    reg_gradcheck(mut g3, loss3, bn3.scale, d3.get(bn3.scale)?)?
+    reg_gradcheck(mut g3, loss3, bn3.bias, d3.get(bn3.bias)?)?
+    g3.eval()
+    reg_gradcheck(mut g3, loss3, x3, d3.get(x3)?)?
+}
+
+test "batchnorm2d NHWC normalizes across N,H,W per channel and passes gradcheck" {
+    let g = Graph.new()
+    let bn = BatchNorm2d.new(mut g, 2, 0.5, 1.0e-4)?
+    let bad = g.input(Tensor.ones([2, 2])?)
+    assert (try bn.forward(mut g, bad)) is .Err(.IncompatibleShapes)
+
+    let x = g.input(Tensor.new([2, 2, 2, 2], [
+        0.2, -0.5, 0.8, 0.1,
+        -0.4, 0.9, 1.1, -0.2,
+        0.6, 0.3, -0.7, 0.7,
+        0.0, -0.8, 0.5, 0.4,
+    ])?)
+    let y = bn.forward(mut g, x)?
+    let loss = g.sum(g_weighted_sq(mut g, y)?)?
+    let d = g.backward(loss)?
+
+    g.train()
+    g.forward()?
+    let yt = g.read(y)?.to_owned()
+    // Per-channel mean across N*H*W == 8 entries is 0.0.
+    for ch in 0..2 {
+        let s: f32 = 0.0
+        for n in 0..2 {
+            for h in 0..2 {
+                for w in 0..2 { s += yt.at([n, h, w, ch])? }
+            }
+        }
+        assert s.abs() < 0.0001
+    }
+    reg_gradcheck(mut g, loss, x, d.get(x)?)?
+    reg_gradcheck(mut g, loss, bn.scale, d.get(bn.scale)?)?
+    reg_gradcheck(mut g, loss, bn.bias, d.get(bn.bias)?)?
+
+    // Single buffer update with momentum=0.5 moves running_mean halfway toward batch mean.
+    g.forward()?
+    apply_staged_buffers(mut g)
+    let rm = g.read(bn.running_mean)?.data()
+    // Channel 0 batch mean = (0.2+0.8-0.4+1.1+0.6-0.7+0.0+0.5) / 8 = 2.1 / 8 = 0.2625 -> 0.5 * 0.2625 = 0.13125
+    assert reg_close(rm[0], 0.13125, 0.00002, 0.0)
+}
+
+test "groupnorm and instancenorm match analytical identities and pass gradchecks" {
+    let g = Graph.new()
+    assert (try GroupNorm.new(mut g, 3, 4, 1.0e-5)) is .Err(.InvalidHyperparameter)
+    assert (try GroupNorm.new(mut g, 0, 4, 1.0e-5)) is .Err(.InvalidHyperparameter)
+    assert (try InstanceNorm.new(mut g, 0, 1.0e-5)) is .Err(.InvalidHyperparameter)
+
+    let x_nhwc = g.input(Tensor.from_vec([2, 2, 2, 4], Vec.from_fn(32) { i =>
+        ((i * 7 + 3) % 13).to_f32() * 0.25 - 1.4
+    })?)
+    let gn2 = GroupNorm.new(mut g, 2, 4, 1.0e-4)?
+    let gn4 = GroupNorm.new(mut g, 4, 4, 1.0e-4)?
+    let in4 = InstanceNorm.new(mut g, 4, 1.0e-4)?
+
+    let y_gn2 = gn2.forward(mut g, x_nhwc)?
+    let y_gn4 = gn4.forward(mut g, x_nhwc)?
+    let y_in4 = in4.forward(mut g, x_nhwc)?
+    g.forward()?
+
+    // GroupNorm with num_groups == num_channels is mathematically identical to InstanceNorm.
+    let d_gn4 = g.read(y_gn4)?.data()
+    let d_in4 = g.read(y_in4)?.data()
+    assert d_gn4.len() == d_in4.len()
+    for i in 0..d_gn4.len() {
+        assert reg_close(d_gn4[i], d_in4[i], 0.00002, 0.00005)
+    }
+
+    // GroupNorm with num_groups == 1 on [N, C] equals LayerNorm.
+    let g2 = Graph.new()
+    let x2 = g2.input(Tensor.new([2, 4], [0.5, -1.2, 0.8, 2.1, -0.3, 0.4, -0.9, 1.5])?)
+    let gn1 = GroupNorm.new(mut g2, 1, 4, 1.0e-4)?
+    let ln = LayerNorm.new(mut g2, 4, 1.0e-4)?
+    let y_gn1 = gn1.forward(mut g2, x2)?
+    let y_ln = ln.forward(mut g2, x2)?
+    g2.forward()?
+    let d_gn1 = g2.read(y_gn1)?.data()
+    let d_ln = g2.read(y_ln)?.data()
+    for i in 0..d_gn1.len() {
+        assert reg_close(d_gn1[i], d_ln[i], 0.00002, 0.00005)
+    }
+
+    // Gradchecks for GroupNorm (NHWC) and InstanceNorm (NHWC).
+    let loss_gn = g.sum(g_weighted_sq(mut g, y_gn2)?)?
+    let d_gn = g.backward(loss_gn)?
+    reg_gradcheck(mut g, loss_gn, x_nhwc, d_gn.get(x_nhwc)?)?
+    reg_gradcheck(mut g, loss_gn, gn2.scale, d_gn.get(gn2.scale)?)?
+    reg_gradcheck(mut g, loss_gn, gn2.bias, d_gn.get(gn2.bias)?)?
+
+    let loss_in = g.sum(g_weighted_sq(mut g, y_in4)?)?
+    let d_in = g.backward(loss_in)?
+    reg_gradcheck(mut g, loss_in, x_nhwc, d_in.get(x_nhwc)?)?
+    reg_gradcheck(mut g, loss_in, in4.scale, d_in.get(in4.scale)?)?
+    reg_gradcheck(mut g, loss_in, in4.bias, d_in.get(in4.bias)?)?
+}

@@ -1,0 +1,1005 @@
+/// Transformer building blocks: `Embedding`, sinusoidal and learned positional encodings,
+/// RoPE (`RotaryCache` / `apply_rope`), `RMSNorm`, `SwiGLU`, `AttentionMaskSpec`, `KvCache`,
+/// `Graph.scaled_dot_product_attention`, `MultiHeadAttention` (self/cross/GQA/MQA/cached),
+/// `TransformerConfig`, and `TransformerBlock`.
+namespace heme
+
+// --- Token Embeddings ---
+
+/// Lookup table mapping integer token indices onto dense vectors of width `dim`.
+/// Forward uses `Op.IndexSelect` along axis 0; backward uses sparse `Op.IndexAdd`.
+@derive(Copy)
+pub struct Embedding {
+    pub weight: Node
+    pub vocab_size: u64
+    pub dim: u64
+}
+
+/// Constructs an embedding table using an explicit `Initializer`.
+pub fn Embedding.new_with_init(
+    mut g: Graph,
+    vocab_size: u64,
+    dim: u64,
+    init: Initializer,
+    mut rng: std.rand.Rng,
+) -> Embedding fails { Error } {
+    if vocab_size == 0 || dim == 0 { fail .InvalidHyperparameter }
+    let table = init.sample([vocab_size, dim], mut rng)?
+    let weight = g.parameter(move table)
+    Embedding { weight, vocab_size, dim }
+}
+
+/// Constructs an embedding table initialized from `N(0, 0.02)`.
+pub fn Embedding.new(
+    mut g: Graph,
+    vocab_size: u64,
+    dim: u64,
+    mut rng: std.rand.Rng,
+) -> Embedding fails { Error } {
+    Embedding.new_with_init(
+        mut g,
+        vocab_size,
+        dim,
+        .Normal { mean: 0.0, std: 0.02 },
+        mut rng,
+    )?
+}
+
+/// Gathers rows of `weight` for arbitrary-rank integer `indices`, yielding `[...indices, dim]`.
+pub fn Embedding.forward(layer: Embedding, mut g: Graph, indices: Node) -> Node fails { Error } {
+    g.index_select(layer.weight, indices, 0)?
+}
+
+// --- Positional Encodings ---
+
+/// Fixed sinusoidal positional encoding table of shape `[seq_len, dim]`
+/// (`sin` on even channels, `cos` on odd channels, wavelength base 10000).
+pub fn sinusoidal_positional_encoding(seq_len: u64, dim: u64) -> Tensor fails { Error } {
+    let n = elements([seq_len, dim])?
+    let values = Vec.filled(n, 0.0f32)
+    let log_base: f64 = 10000.0f64.ln()
+    let dim_f = dim.to_f64()
+    for pos in 0..seq_len {
+        let pos_f = pos.to_f64()
+        let base = pos * dim
+        for i in 0..dim {
+            let pair = (i / 2) * 2
+            let inv_freq = (-log_base * pair.to_f64() / dim_f).exp()
+            let angle = pos_f * inv_freq
+            values[base + i] = if i % 2 == 0 { angle.sin().to_f32() } else { angle.cos().to_f32() }
+        }
+    }
+    Tensor.from_vec([seq_len, dim], move values)?
+}
+
+/// Learnable absolute positional embedding table of shape `[max_seq_len, dim]`.
+@derive(Copy)
+pub struct LearnedPositionalEmbedding {
+    pub weight: Node
+    pub max_seq_len: u64
+    pub dim: u64
+}
+
+pub fn LearnedPositionalEmbedding.new_with_init(
+    mut g: Graph,
+    max_seq_len: u64,
+    dim: u64,
+    init: Initializer,
+    mut rng: std.rand.Rng,
+) -> LearnedPositionalEmbedding fails { Error } {
+    if max_seq_len == 0 || dim == 0 { fail .InvalidHyperparameter }
+    let table = init.sample([max_seq_len, dim], mut rng)?
+    let weight = g.parameter(move table)
+    LearnedPositionalEmbedding { weight, max_seq_len, dim }
+}
+
+pub fn LearnedPositionalEmbedding.new(
+    mut g: Graph,
+    max_seq_len: u64,
+    dim: u64,
+    mut rng: std.rand.Rng,
+) -> LearnedPositionalEmbedding fails { Error } {
+    LearnedPositionalEmbedding.new_with_init(
+        mut g,
+        max_seq_len,
+        dim,
+        .Normal { mean: 0.0, std: 0.02 },
+        mut rng,
+    )?
+}
+
+/// Slices positional embeddings `[offset .. offset + seq_len, dim]`.
+pub fn LearnedPositionalEmbedding.forward(
+    layer: LearnedPositionalEmbedding,
+    mut g: Graph,
+    seq_len: u64,
+    offset: u64,
+) -> Node fails { Error } {
+    if seq_len == 0 { fail .EmptyAxis(0) }
+    if offset > layer.max_seq_len || seq_len > layer.max_seq_len - offset {
+        fail .OutOfBounds { axis: 0, index: offset + seq_len }
+    }
+    g.narrow(layer.weight, 0, offset, seq_len)?
+}
+
+/// Looks up positional embeddings for arbitrary integer `positions` via `index_select`.
+pub fn LearnedPositionalEmbedding.forward_indices(
+    layer: LearnedPositionalEmbedding,
+    mut g: Graph,
+    positions: Node,
+) -> Node fails { Error } {
+    g.index_select(layer.weight, positions, 0)?
+}
+
+/// Adds positional embeddings for `[offset .. offset + seq_len]` to `[batch, seq_len, dim]`
+/// or `[seq_len, dim]` activations.
+pub fn LearnedPositionalEmbedding.add_to(
+    layer: LearnedPositionalEmbedding,
+    mut g: Graph,
+    x: Node,
+    offset: u64,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    if (shape.len() != 2 && shape.len() != 3) || shape[shape.len() - 1] != layer.dim {
+        fail .IncompatibleShapes
+    }
+    let seq_len = shape[shape.len() - 2]
+    let pos = layer.forward(mut g, seq_len, offset)?
+    g.add(x, pos)?
+}
+
+// --- Rotary Position Embeddings (RoPE) ---
+
+/// Precomputed `cos` and `sin` tables of shape `[max_seq_len, head_dim / 2]` for RoPE.
+pub struct RotaryCache {
+    pub cos: Tensor
+    pub sin: Tensor
+    pub max_seq_len: u64
+    pub head_dim: u64
+    pub theta: f32
+}
+
+/// Builds a rotary position embedding cache for sequences up to `max_seq_len` and even `head_dim`.
+pub fn RotaryCache.new(max_seq_len: u64, head_dim: u64, theta: f32) -> RotaryCache fails { Error } {
+    if max_seq_len == 0
+        || head_dim == 0
+        || head_dim % 2 != 0
+        || !theta.is_finite()
+        || theta <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let half = head_dim / 2
+    let n = elements([max_seq_len, half])?
+    let cos_vals = Vec.filled(n, 0.0f32)
+    let sin_vals = Vec.filled(n, 0.0f32)
+    let log_theta = theta.to_f64().ln()
+    let dim_f = head_dim.to_f64()
+    let inv_freqs = Vec.from_fn(half) { i => (-log_theta * (2 * i).to_f64() / dim_f).exp() }
+    for pos in 0..max_seq_len {
+        let pos_f = pos.to_f64()
+        let base = pos * half
+        for i in 0..half {
+            let (s, c) = (pos_f * inv_freqs[i]).sin_cos()
+            cos_vals[base + i] = c.to_f32()
+            sin_vals[base + i] = s.to_f32()
+        }
+    }
+    let cos = Tensor.from_vec([max_seq_len, half], move cos_vals)?
+    let sin = Tensor.from_vec([max_seq_len, half], move sin_vals)?
+    RotaryCache { cos, sin, max_seq_len, head_dim, theta }
+}
+
+/// Applies rotate-half RoPE to `x` (`[batch, heads, seq_len, head_dim]` or
+/// `[batch, seq_len, head_dim]`) starting at sequence position `offset`.
+/// Differentiable via `narrow`, elementwise arithmetic, and `concat`.
+pub fn apply_rope(
+    mut g: Graph,
+    x: Node,
+    cache: RotaryCache,
+    offset: u64,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    let rank = shape.len()
+    if (rank != 3 && rank != 4) || shape[rank - 1] != cache.head_dim {
+        fail .IncompatibleShapes
+    }
+    let seq_len = shape[rank - 2]
+    if offset > cache.max_seq_len || seq_len > cache.max_seq_len - offset {
+        fail .OutOfBounds { axis: rank - 2, index: offset + seq_len }
+    }
+    let half = cache.head_dim / 2
+    let last = rank - 1
+    let cos_node = g.constant(cache.cos.narrow(0, offset, seq_len)?)
+    let sin_node = g.constant(cache.sin.narrow(0, offset, seq_len)?)
+
+    let x1 = g.narrow(x, last, 0, half)?
+    let x2 = g.narrow(x, last, half, half)?
+    let y1 = g.sub(g.mul(x1, cos_node)?, g.mul(x2, sin_node)?)?
+    let y2 = g.add(g.mul(x1, sin_node)?, g.mul(x2, cos_node)?)?
+    g.concat([y1, y2], last)?
+}
+
+// --- RMSNorm ---
+
+/// Root Mean Square Layer Normalization over the final axis with a learnable per-feature `scale`.
+@derive(Copy)
+pub struct RMSNorm {
+    pub scale: Node
+    priv epsilon: f32
+}
+
+pub fn RMSNorm.new(mut g: Graph, features: u64, epsilon: f32) -> RMSNorm fails { Error } {
+    if !epsilon.is_finite() || epsilon <= 0.0 { fail .InvalidHyperparameter }
+    let scale = g.parameter(Tensor.ones([features])?)
+    RMSNorm { scale, epsilon }
+}
+
+pub fn RMSNorm.forward(layer: RMSNorm, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    if shape.is_empty() || shape[shape.len() - 1] != g.shape(layer.scale)?[0] {
+        fail .IncompatibleShapes
+    }
+    let axis = shape.len() - 1
+    let sq = g.square(x)?
+    let mean_sq = g.mean_axis(sq, axis)?
+    let inv_rms = g.rsqrt(g.add(mean_sq, g.scalar(layer.epsilon))?)?
+    let normalized = g.mul(x, inv_rms)?
+    g.mul(normalized, layer.scale)?
+}
+
+/// Eager Root Mean Square Layer Normalization over the final axis.
+pub fn Tensor.rms_norm(t: Tensor, scale: Tensor, epsilon: f32) -> Tensor fails { Error } {
+    if !epsilon.is_finite() || epsilon <= 0.0 { fail .InvalidHyperparameter }
+    if t.rank() == 0 || scale.rank() != 1 || t.dims[t.rank() - 1] != scale.dims[0] {
+        fail .IncompatibleShapes
+    }
+    let width = t.dims[t.rank() - 1]
+    let rows = t.numel() / width
+    let src = t.data()
+    let sc = scale.data()
+    let values = Vec.filled(t.numel(), 0.0f32)
+    let inv_w = 1.0 / width.to_f64()
+    for r in 0..rows {
+        let base = r * width
+        let acc: f64 = 0.0
+        for c in 0..width {
+            let v = src[base + c].to_f64()
+            acc += v * v
+        }
+        let mean_sq = (acc * inv_w).to_f32()
+        let inv_rms = 1.0 / (mean_sq + epsilon).sqrt()
+        for c in 0..width {
+            values[base + c] = src[base + c] * inv_rms * sc[c]
+        }
+    }
+    Tensor { dims: t.dims.clone(), values }
+}
+
+// --- SwiGLU Feed-Forward Network ---
+
+/// Bias-free gated feed-forward network: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
+pub struct SwiGLU {
+    pub gate_proj: Linear
+    pub up_proj: Linear
+    pub down_proj: Linear
+}
+
+pub fn SwiGLU.new(
+    mut g: Graph,
+    dim: u64,
+    hidden_dim: u64,
+    mut rng: std.rand.Rng,
+) -> SwiGLU fails { Error } {
+    if dim == 0 || hidden_dim == 0 { fail .InvalidHyperparameter }
+    let gate_proj = Linear.new_no_bias(mut g, dim, hidden_dim, mut rng)?
+    let up_proj = Linear.new_no_bias(mut g, dim, hidden_dim, mut rng)?
+    let down_proj = Linear.new_no_bias(mut g, hidden_dim, dim, mut rng)?
+    SwiGLU { gate_proj, up_proj, down_proj }
+}
+
+pub fn SwiGLU.forward(layer: SwiGLU, mut g: Graph, x: Node) -> Node fails { Error } {
+    let gate = g.silu(layer.gate_proj.forward(mut g, x)?)?
+    let up = layer.up_proj.forward(mut g, x)?
+    let hidden = g.mul(gate, up)?
+    layer.down_proj.forward(mut g, hidden)?
+}
+
+// --- Attention Masks, SDPA, KV Cache, and MultiHeadAttention ---
+
+/// Masking specification for `Graph.scaled_dot_product_attention` and `MultiHeadAttention`.
+@derive(Copy, Eq, Show)
+pub enum AttentionMaskSpec {
+    /// No masking (full bidirectional or cross-attention).
+    Full
+    /// Lower-triangular causal mask requiring `q_len == kv_len`.
+    Causal
+    /// Causal mask where query row `r` sits at absolute position `offset + r`
+    /// and attends to key positions `col <= offset + r`.
+    CausalOffset(u64)
+    /// Arbitrary broadcastable additive score bias (e.g., padding, causal+padding, or ALiBi).
+    Additive(Node)
+}
+
+/// Builds a `[q_len, kv_len]` additive causal mask (`0.0` where `col <= offset + row`, else `-inf`).
+pub fn causal_attention_mask(q_len: u64, kv_len: u64, offset: u64) -> Tensor fails { Error } {
+    let mask = Tensor.zeros([q_len, kv_len])?
+    for row in 0..q_len {
+        let base = row * kv_len
+        for col in 0..kv_len {
+            if col > offset && col - offset > row {
+                mask.values[base + col] = std.f32.NEG_INFINITY
+            }
+        }
+    }
+    mask
+}
+
+/// Converts a `[batch, kv_len]` validity mask (`!= 0.0` for valid tokens, `0.0` for padding)
+/// into a `[batch, 1, 1, kv_len]` additive attention bias (`0.0` for valid, `-inf` for padded).
+pub fn padding_attention_mask(valid_mask: Tensor) -> Tensor fails { Error } {
+    if valid_mask.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: valid_mask.rank() }
+    }
+    let batch = valid_mask.dims[0]
+    let kv_len = valid_mask.dims[1]
+    let src = valid_mask.data()
+    let values = Vec.filled(src.len(), 0.0f32)
+    for i in 0..src.len() {
+        values[i] = if src[i] != 0.0 { 0.0 } else { std.f32.NEG_INFINITY }
+    }
+    Tensor.from_vec([batch, 1, 1, kv_len], move values)?
+}
+
+/// Builds a `[seq_len, seq_len]` causal sliding-window additive mask allowing keys within
+/// `0 <= row - col < window_size`.
+pub fn sliding_window_mask(seq_len: u64, window_size: u64) -> Tensor fails { Error } {
+    if window_size == 0 { fail .InvalidHyperparameter }
+    let mask = Tensor.zeros([seq_len, seq_len])?
+    for row in 0..seq_len {
+        let base = row * seq_len
+        for col in 0..seq_len {
+            if col > row || row - col >= window_size {
+                mask.values[base + col] = std.f32.NEG_INFINITY
+            }
+        }
+    }
+    mask
+}
+
+/// Scaled dot-product attention over `[..., q_len, depth]`, `[..., kv_len, depth]`,
+/// `[..., kv_len, v_depth]` supporting full, causal, offset-causal, and additive masks.
+pub fn Graph.scaled_dot_product_attention(
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let q = g.shape(query)?
+    let k = g.shape(key)?
+    let v = g.shape(value)?
+    if q.len() < 2 || k.len() < 2 || v.len() < 2 { fail .IncompatibleShapes }
+    let depth = q[q.len() - 1]
+    let q_len = q[q.len() - 2]
+    let kv_len = k[k.len() - 2]
+    if k[k.len() - 1] != depth || v[v.len() - 2] != kv_len { fail .IncompatibleShapes }
+    if mask is .Causal && q_len != kv_len { fail .IncompatibleShapes }
+
+    let kt = g.transpose(key)?
+    let scores = g.matmul(query, kt)?
+    let scaled = g.mul(scores, g.scalar(1.0 / depth.to_f32().sqrt()))?
+    let scaled_shape = g.shape(scaled)?.to_vec()
+
+    let logits = match mask {
+        .Full => scaled
+        .Causal => {
+            let bias = g.constant(causal_attention_mask(q_len, kv_len, 0)?)
+            g.add(scaled, bias)?
+        }
+        .CausalOffset(offset) => {
+            let bias = g.constant(causal_attention_mask(q_len, kv_len, offset)?)
+            g.add(scaled, bias)?
+        }
+        .Additive(bias_node) => {
+            let added = g.add(scaled, bias_node)?
+            if !g.shape(added)?.eq(scaled_shape) { fail .IncompatibleShapes }
+            added
+        }
+    }
+    let axis = g.shape(logits)?.len() - 1
+    let probs = g.softmax(logits, axis)?
+    g.matmul(probs, value)?
+}
+
+/// Key/value sequence cache (`[batch, num_kv_heads, seq_len, head_dim]`) for autoregressive
+/// decoding across incremental graph steps or eager tensor handoffs.
+@derive(Copy)
+pub struct KvCache {
+    pub keys: Option<Node>
+    pub values: Option<Node>
+    pub seq_len: u64
+}
+
+/// Creates an empty KV cache.
+pub fn KvCache.new() -> KvCache {
+    KvCache { keys: .None, values: .None, seq_len: 0 }
+}
+
+/// Returns the number of cached sequence positions.
+pub fn KvCache.len(cache: KvCache) -> u64 { cache.seq_len }
+
+/// Returns true when no keys or values have been appended yet.
+pub fn KvCache.is_empty(cache: KvCache) -> bool { cache.seq_len == 0 }
+
+/// Clears the cached key and value handles and resets `seq_len` to zero.
+pub fn KvCache.reset(mut cache: KvCache) {
+    cache.keys = .None
+    cache.values = .None
+    cache.seq_len = 0
+}
+
+/// Seeds a KV cache on `g` from materialized `[batch, num_kv_heads, seq_len, head_dim]` tensors.
+pub fn KvCache.from_tensors(
+    mut g: Graph,
+    move keys: Tensor,
+    move values: Tensor,
+) -> KvCache fails { Error } {
+    if keys.rank() != 4 || !keys.shape().eq(values.shape()) { fail .IncompatibleShapes }
+    let seq_len = keys.shape()[2]
+    let k_node = g.data(move keys)
+    let v_node = g.data(move values)
+    KvCache { keys: .Some(k_node), values: .Some(v_node), seq_len }
+}
+
+/// Reads back materialized `(keys, values)` tensors from `g`, or `.None` when empty.
+pub fn KvCache.to_tensors(
+    cache: KvCache,
+    g: Graph,
+) -> Option<(Tensor, Tensor)> fails { Error } {
+    match (cache.keys, cache.values) {
+        (.Some(k), .Some(v)) => .Some((g.read(k)?.to_owned(), g.read(v)?.to_owned()))
+        _ => .None
+    }
+}
+
+/// Appends `[batch, num_kv_heads, new_len, head_dim]` keys and values along sequence axis 2,
+/// updating the cache and returning the concatenated `(full_keys, full_values)` nodes.
+pub fn KvCache.append(
+    mut cache: KvCache,
+    mut g: Graph,
+    new_k: Node,
+    new_v: Node,
+) -> (Node, Node) fails { Error } {
+    let ks = g.shape(new_k)?
+    let vs = g.shape(new_v)?
+    if ks.len() != 4 || !ks.eq(vs) { fail .IncompatibleShapes }
+    let add_len = ks[2]
+    let (full_k, full_v) = match (cache.keys, cache.values) {
+        (.Some(prev_k), .Some(prev_v)) => {
+            let ck = g.concat([prev_k, new_k], 2)?
+            let cv = g.concat([prev_v, new_v], 2)?
+            (ck, cv)
+        }
+        (.None, .None) => (new_k, new_v)
+        _ => fail .IncompatibleShapes
+    }
+    cache.keys = .Some(full_k)
+    cache.values = .Some(full_v)
+    cache.seq_len += add_len
+    (full_k, full_v)
+}
+
+/// Appends `(new_k, new_v)` and returns `(full_keys, full_values, position_offset)` where
+/// `position_offset` is the cache length prior to appending.
+pub fn KvCache.step(
+    mut cache: KvCache,
+    mut g: Graph,
+    new_k: Node,
+    new_v: Node,
+) -> (Node, Node, u64) fails { Error } {
+    let offset = cache.seq_len
+    let (full_k, full_v) = cache.append(mut g, new_k, new_v)?
+    (full_k, full_v, offset)
+}
+
+/// Configuration options for `MultiHeadAttention.new_with`.
+@derive(Copy, Eq, Show)
+pub struct AttentionOptions {
+    pub num_kv_heads: Option<u64> = .None
+    pub kv_dim: Option<u64> = .None
+    pub bias: bool = true
+}
+
+/// Multi-head attention supporting self-attention, cross-attention, grouped-query (GQA)
+/// and multi-query (MQA) attention via `repeat_interleave`, optional RoPE, and KV caching.
+pub struct MultiHeadAttention {
+    pub query: Linear
+    pub key: Linear
+    pub value: Linear
+    pub output: Linear
+    pub dim: u64
+    pub kv_dim: u64
+    pub num_heads: u64
+    pub num_kv_heads: u64
+    pub head_dim: u64
+}
+
+priv fn make_linear(
+    mut g: Graph,
+    inputs: u64,
+    outputs: u64,
+    with_bias: bool,
+    mut rng: std.rand.Rng,
+) -> Linear fails { Error } {
+    if with_bias {
+        Linear.new(mut g, inputs, outputs, mut rng)?
+    } else {
+        Linear.new_no_bias(mut g, inputs, outputs, mut rng)?
+    }
+}
+
+pub fn MultiHeadAttention.new_with(
+    mut g: Graph,
+    dim: u64,
+    num_heads: u64,
+    options: AttentionOptions,
+    mut rng: std.rand.Rng,
+) -> MultiHeadAttention fails { Error } {
+    let num_kv_heads = match options.num_kv_heads {
+        .Some(h) => h
+        .None => num_heads
+    }
+    let kv_dim = match options.kv_dim {
+        .Some(d) => d
+        .None => dim
+    }
+    if dim == 0
+        || kv_dim == 0
+        || num_heads == 0
+        || num_kv_heads == 0
+        || dim % num_heads != 0
+        || num_heads % num_kv_heads != 0 {
+        fail .InvalidHyperparameter
+    }
+    let head_dim = dim / num_heads
+    let kv_proj_dim = num_kv_heads * head_dim
+    let query = make_linear(mut g, dim, dim, options.bias, mut rng)?
+    let key = make_linear(mut g, kv_dim, kv_proj_dim, options.bias, mut rng)?
+    let value = make_linear(mut g, kv_dim, kv_proj_dim, options.bias, mut rng)?
+    let output = make_linear(mut g, dim, dim, options.bias, mut rng)?
+    MultiHeadAttention { query, key, value, output, dim, kv_dim, num_heads, num_kv_heads, head_dim }
+}
+
+pub fn MultiHeadAttention.new(
+    mut g: Graph,
+    dim: u64,
+    num_heads: u64,
+    mut rng: std.rand.Rng,
+) -> MultiHeadAttention fails { Error } {
+    MultiHeadAttention.new_with(mut g, dim, num_heads, AttentionOptions {}, mut rng)?
+}
+
+/// Constructs a grouped-query (`num_kv_heads < num_heads`) or multi-query (`num_kv_heads == 1`)
+/// attention layer.
+pub fn MultiHeadAttention.new_gqa(
+    mut g: Graph,
+    dim: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    mut rng: std.rand.Rng,
+) -> MultiHeadAttention fails { Error } {
+    MultiHeadAttention.new_with(
+        mut g,
+        dim,
+        num_heads,
+        AttentionOptions { num_kv_heads: .Some(num_kv_heads) },
+        mut rng,
+    )?
+}
+
+priv fn project_heads(
+    mut g: Graph,
+    proj: Linear,
+    x: Node,
+    heads: u64,
+    head_dim: u64,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    let batch = shape[0]
+    let seq = shape[1]
+    let linear = proj.forward(mut g, x)?
+    let split = g.reshape(linear, [batch, seq, heads, head_dim])?
+    g.permute(split, [0, 2, 1, 3])?
+}
+
+priv fn expand_kv_heads(
+    mut g: Graph,
+    x: Node,
+    num_heads: u64,
+    num_kv_heads: u64,
+) -> Node fails { Error } {
+    let repeats = num_heads / num_kv_heads
+    if repeats == 1 { x } else { g.repeat_interleave(x, repeats, 1)? }
+}
+
+priv fn merge_heads(
+    mut g: Graph,
+    output: Linear,
+    attn: Node,
+    batch: u64,
+    q_len: u64,
+    dim: u64,
+) -> Node fails { Error } {
+    let trans = g.permute(attn, [0, 2, 1, 3])?
+    let merged = g.reshape(trans, [batch, q_len, dim])?
+    output.forward(mut g, merged)?
+}
+
+/// Computes multi-head attention for self-attention (`query == key == value`) or cross-attention
+/// (`query: [B, T_q, dim]`, `key/value: [B, T_kv, kv_dim]`).
+pub fn MultiHeadAttention.forward(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let qs = g.shape(query)?
+    let ks = g.shape(key)?
+    let vs = g.shape(value)?
+    if qs.len() != 3 || ks.len() != 3 || vs.len() != 3 { fail .IncompatibleShapes }
+    if qs[0] != ks[0] || qs[0] != vs[0] || ks[1] != vs[1] { fail .IncompatibleShapes }
+    if qs[2] != layer.dim || ks[2] != layer.kv_dim || vs[2] != layer.kv_dim {
+        fail .IncompatibleShapes
+    }
+    let batch = qs[0]
+    let q_len = qs[1]
+
+    let q = project_heads(mut g, layer.query, query, layer.num_heads, layer.head_dim)?
+    let k = project_heads(mut g, layer.key, key, layer.num_kv_heads, layer.head_dim)?
+    let v = project_heads(mut g, layer.value, value, layer.num_kv_heads, layer.head_dim)?
+    let k_exp = expand_kv_heads(mut g, k, layer.num_heads, layer.num_kv_heads)?
+    let v_exp = expand_kv_heads(mut g, v, layer.num_heads, layer.num_kv_heads)?
+    let attn = g.scaled_dot_product_attention(q, k_exp, v_exp, mask)?
+    merge_heads(mut g, layer.output, attn, batch, q_len, layer.dim)?
+}
+
+/// Computes multi-head attention with RoPE applied to projected queries and keys at `offset`.
+pub fn MultiHeadAttention.forward_with_rope(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+    rope: RotaryCache,
+    offset: u64,
+) -> Node fails { Error } {
+    let qs = g.shape(query)?
+    let ks = g.shape(key)?
+    let vs = g.shape(value)?
+    if qs.len() != 3 || ks.len() != 3 || vs.len() != 3 { fail .IncompatibleShapes }
+    if qs[0] != ks[0] || qs[0] != vs[0] || ks[1] != vs[1] { fail .IncompatibleShapes }
+    if qs[2] != layer.dim || ks[2] != layer.kv_dim || vs[2] != layer.kv_dim {
+        fail .IncompatibleShapes
+    }
+    let batch = qs[0]
+    let q_len = qs[1]
+
+    let q0 = project_heads(mut g, layer.query, query, layer.num_heads, layer.head_dim)?
+    let k0 = project_heads(mut g, layer.key, key, layer.num_kv_heads, layer.head_dim)?
+    let v = project_heads(mut g, layer.value, value, layer.num_kv_heads, layer.head_dim)?
+    let q = apply_rope(mut g, q0, rope, offset)?
+    let k = apply_rope(mut g, k0, rope, offset)?
+    let k_exp = expand_kv_heads(mut g, k, layer.num_heads, layer.num_kv_heads)?
+    let v_exp = expand_kv_heads(mut g, v, layer.num_heads, layer.num_kv_heads)?
+    let attn = g.scaled_dot_product_attention(q, k_exp, v_exp, mask)?
+    merge_heads(mut g, layer.output, attn, batch, q_len, layer.dim)?
+}
+
+/// Incremental self-attention step with explicit mask override (e.g., causal + padding).
+pub fn MultiHeadAttention.forward_cached_with_mask(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let xs = g.shape(x)?
+    if xs.len() != 3 || xs[2] != layer.dim || layer.kv_dim != layer.dim {
+        fail .IncompatibleShapes
+    }
+    let batch = xs[0]
+    let q_len = xs[1]
+
+    let q = project_heads(mut g, layer.query, x, layer.num_heads, layer.head_dim)?
+    let k = project_heads(mut g, layer.key, x, layer.num_kv_heads, layer.head_dim)?
+    let v = project_heads(mut g, layer.value, x, layer.num_kv_heads, layer.head_dim)?
+    let (full_k, full_v) = cache.append(mut g, k, v)?
+    let k_exp = expand_kv_heads(mut g, full_k, layer.num_heads, layer.num_kv_heads)?
+    let v_exp = expand_kv_heads(mut g, full_v, layer.num_heads, layer.num_kv_heads)?
+    let attn = g.scaled_dot_product_attention(q, k_exp, v_exp, mask)?
+    merge_heads(mut g, layer.output, attn, batch, q_len, layer.dim)?
+}
+
+/// Incremental self-attention step with RoPE (borrowed by view) and explicit mask override.
+pub fn MultiHeadAttention.forward_cached_with_rope_and_mask(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+    rope: RotaryCache,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let xs = g.shape(x)?
+    if xs.len() != 3 || xs[2] != layer.dim || layer.kv_dim != layer.dim {
+        fail .IncompatibleShapes
+    }
+    let batch = xs[0]
+    let q_len = xs[1]
+    let offset = cache.seq_len
+
+    let q0 = project_heads(mut g, layer.query, x, layer.num_heads, layer.head_dim)?
+    let k0 = project_heads(mut g, layer.key, x, layer.num_kv_heads, layer.head_dim)?
+    let v = project_heads(mut g, layer.value, x, layer.num_kv_heads, layer.head_dim)?
+    let q = apply_rope(mut g, q0, rope, offset)?
+    let k = apply_rope(mut g, k0, rope, offset)?
+    let (full_k, full_v) = cache.append(mut g, k, v)?
+    let k_exp = expand_kv_heads(mut g, full_k, layer.num_heads, layer.num_kv_heads)?
+    let v_exp = expand_kv_heads(mut g, full_v, layer.num_heads, layer.num_kv_heads)?
+    let attn = g.scaled_dot_product_attention(q, k_exp, v_exp, mask)?
+    merge_heads(mut g, layer.output, attn, batch, q_len, layer.dim)?
+}
+
+/// Autoregressive causal self-attention decoding step using `cache` (no RoPE).
+pub fn MultiHeadAttention.forward_cached(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+) -> Node fails { Error } {
+    let offset = cache.seq_len
+    layer.forward_cached_with_mask(mut g, x, mut cache, .CausalOffset(offset))?
+}
+
+/// Autoregressive causal self-attention decoding step using `cache` and borrowed `rope`.
+pub fn MultiHeadAttention.forward_cached_with_rope(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+    rope: RotaryCache,
+) -> Node fails { Error } {
+    let offset = cache.seq_len
+    layer.forward_cached_with_rope_and_mask(mut g, x, mut cache, rope, .CausalOffset(offset))?
+}
+
+// --- Transformer Block ---
+
+/// Pre-normalization layer kind for `TransformerBlock`.
+@derive(Copy, Eq, Show)
+pub enum NormKind {
+    LayerNorm
+    RmsNorm
+}
+
+/// Feed-forward sublayer kind for `TransformerBlock`.
+@derive(Copy, Eq, Show)
+pub enum FfnKind {
+    Mlp
+    SwiGlu
+}
+
+/// Configuration for `TransformerBlock.new`.
+@derive(Copy, Show)
+pub struct TransformerConfig {
+    pub dim: u64
+    pub num_heads: u64
+    pub num_kv_heads: Option<u64> = .None
+    pub hidden_dim: u64
+    pub norm: NormKind = .RmsNorm
+    pub ffn: FfnKind = .SwiGlu
+    pub norm_epsilon: f32 = 1.0e-5
+    pub dropout: f32 = 0.0
+    pub bias: bool = false
+}
+
+/// Polymorphic normalization wrapper used inside `TransformerBlock`.
+@derive(Copy)
+pub enum TransformerNorm {
+    Layer(LayerNorm)
+    Rms(RMSNorm)
+}
+
+pub fn TransformerNorm.forward(norm: TransformerNorm, mut g: Graph, x: Node) -> Node fails { Error } {
+    match norm {
+        .Layer(ln) => ln.forward(mut g, x)?
+        .Rms(rn) => rn.forward(mut g, x)?
+    }
+}
+
+/// Standard two-layer GELU MLP feed-forward block (`fc2(gelu(fc1(x)))`).
+pub struct Mlp {
+    pub fc1: Linear
+    pub fc2: Linear
+}
+
+pub fn Mlp.new(
+    mut g: Graph,
+    dim: u64,
+    hidden_dim: u64,
+    mut rng: std.rand.Rng,
+) -> Mlp fails { Error } {
+    if dim == 0 || hidden_dim == 0 { fail .InvalidHyperparameter }
+    let fc1 = Linear.new(mut g, dim, hidden_dim, mut rng)?
+    let fc2 = Linear.new(mut g, hidden_dim, dim, mut rng)?
+    Mlp { fc1, fc2 }
+}
+
+pub fn Mlp.new_no_bias(
+    mut g: Graph,
+    dim: u64,
+    hidden_dim: u64,
+    mut rng: std.rand.Rng,
+) -> Mlp fails { Error } {
+    if dim == 0 || hidden_dim == 0 { fail .InvalidHyperparameter }
+    let fc1 = Linear.new_no_bias(mut g, dim, hidden_dim, mut rng)?
+    let fc2 = Linear.new_no_bias(mut g, hidden_dim, dim, mut rng)?
+    Mlp { fc1, fc2 }
+}
+
+pub fn Mlp.forward(layer: Mlp, mut g: Graph, x: Node) -> Node fails { Error } {
+    let h = g.gelu(layer.fc1.forward(mut g, x)?)?
+    layer.fc2.forward(mut g, h)?
+}
+
+/// Polymorphic feed-forward sublayer used inside `TransformerBlock`.
+pub enum TransformerFfn {
+    Mlp(Mlp)
+    SwiGlu(SwiGLU)
+}
+
+pub fn TransformerFfn.forward(ffn: TransformerFfn, mut g: Graph, x: Node) -> Node fails { Error } {
+    match ffn {
+        .Mlp(m) => m.forward(mut g, x)?
+        .SwiGlu(s) => s.forward(mut g, x)?
+    }
+}
+
+/// Pre-norm Transformer decoder/encoder block combining RMSNorm/LayerNorm,
+/// `MultiHeadAttention` (with optional GQA/MQA, RoPE, and KV cache), optional residual dropout,
+/// and a `SwiGLU` or GELU `Mlp` feed-forward network.
+pub struct TransformerBlock {
+    pub norm1: TransformerNorm
+    pub attn: MultiHeadAttention
+    pub norm2: TransformerNorm
+    pub ffn: TransformerFfn
+    pub attn_dropout: Option<Dropout>
+    pub ffn_dropout: Option<Dropout>
+}
+
+priv fn make_norm(
+    mut g: Graph,
+    kind: NormKind,
+    dim: u64,
+    epsilon: f32,
+) -> TransformerNorm fails { Error } {
+    match kind {
+        .LayerNorm => .Layer(LayerNorm.new(mut g, dim, epsilon)?)
+        .RmsNorm => .Rms(RMSNorm.new(mut g, dim, epsilon)?)
+    }
+}
+
+pub fn TransformerBlock.new(
+    mut g: Graph,
+    config: TransformerConfig,
+    mut rng: std.rand.Rng,
+) -> TransformerBlock fails { Error } {
+    if config.dim == 0 || config.hidden_dim == 0 { fail .InvalidHyperparameter }
+    if !config.dropout.is_finite() || config.dropout < 0.0 || config.dropout >= 1.0 {
+        fail .InvalidHyperparameter
+    }
+    let norm1 = make_norm(mut g, config.norm, config.dim, config.norm_epsilon)?
+    let attn = MultiHeadAttention.new_with(
+        mut g,
+        config.dim,
+        config.num_heads,
+        AttentionOptions { num_kv_heads: config.num_kv_heads, bias: config.bias },
+        mut rng,
+    )?
+    let norm2 = make_norm(mut g, config.norm, config.dim, config.norm_epsilon)?
+    let ffn: TransformerFfn = match config.ffn {
+        .SwiGlu => .SwiGlu(SwiGLU.new(mut g, config.dim, config.hidden_dim, mut rng)?)
+        .Mlp => {
+            if config.bias {
+                .Mlp(Mlp.new(mut g, config.dim, config.hidden_dim, mut rng)?)
+            } else {
+                .Mlp(Mlp.new_no_bias(mut g, config.dim, config.hidden_dim, mut rng)?)
+            }
+        }
+    }
+    let attn_dropout: Option<Dropout> = if config.dropout > 0.0 {
+        .Some(Dropout.new(mut g, config.dropout, rng.below(0x0100_0000u64))?)
+    } else {
+        .None
+    }
+    let ffn_dropout: Option<Dropout> = if config.dropout > 0.0 {
+        .Some(Dropout.new(mut g, config.dropout, rng.below(0x0100_0000u64))?)
+    } else {
+        .None
+    }
+    TransformerBlock { norm1, attn, norm2, ffn, attn_dropout, ffn_dropout }
+}
+
+priv fn apply_block_residual_ffn(
+    block: TransformerBlock,
+    mut g: Graph,
+    x: Node,
+    attn_out: Node,
+) -> Node fails { Error } {
+    let attn_reg = if block.attn_dropout is .Some(drop) {
+        drop.forward(mut g, attn_out)?
+    } else {
+        attn_out
+    }
+    let x1 = g.add(x, attn_reg)?
+    let h2 = block.norm2.forward(mut g, x1)?
+    let ffn_out = block.ffn.forward(mut g, h2)?
+    let ffn_reg = if block.ffn_dropout is .Some(drop) {
+        drop.forward(mut g, ffn_out)?
+    } else {
+        ffn_out
+    }
+    g.add(x1, ffn_reg)?
+}
+
+/// Forward pass through the pre-norm Transformer block (without RoPE).
+pub fn TransformerBlock.forward(
+    block: TransformerBlock,
+    mut g: Graph,
+    x: Node,
+    mask: AttentionMaskSpec,
+) -> Node fails { Error } {
+    let h1 = block.norm1.forward(mut g, x)?
+    let attn_out = block.attn.forward(mut g, h1, h1, h1, mask)?
+    apply_block_residual_ffn(block, mut g, x, attn_out)?
+}
+
+/// Forward pass through the pre-norm Transformer block applying borrowed RoPE `rope`.
+pub fn TransformerBlock.forward_with_rope(
+    block: TransformerBlock,
+    mut g: Graph,
+    x: Node,
+    mask: AttentionMaskSpec,
+    rope: RotaryCache,
+) -> Node fails { Error } {
+    let h1 = block.norm1.forward(mut g, x)?
+    let attn_out = block.attn.forward_with_rope(mut g, h1, h1, h1, mask, rope, 0)?
+    apply_block_residual_ffn(block, mut g, x, attn_out)?
+}
+
+/// Autoregressive cached decoding step through the pre-norm Transformer block (without RoPE).
+pub fn TransformerBlock.forward_cached(
+    block: TransformerBlock,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+) -> Node fails { Error } {
+    let h1 = block.norm1.forward(mut g, x)?
+    let attn_out = block.attn.forward_cached(mut g, h1, mut cache)?
+    apply_block_residual_ffn(block, mut g, x, attn_out)?
+}
+
+/// Autoregressive cached decoding step through the pre-norm Transformer block with borrowed `rope`.
+pub fn TransformerBlock.forward_cached_with_rope(
+    block: TransformerBlock,
+    mut g: Graph,
+    x: Node,
+    mut cache: KvCache,
+    rope: RotaryCache,
+) -> Node fails { Error } {
+    let h1 = block.norm1.forward(mut g, x)?
+    let attn_out = block.attn.forward_cached_with_rope(mut g, h1, mut cache, rope)?
+    apply_block_residual_ffn(block, mut g, x, attn_out)?
+}

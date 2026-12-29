@@ -1,0 +1,315 @@
+/// Regularization and normalization layers: `Dropout`, `BatchNorm1d`, `BatchNorm2d`,
+/// `GroupNorm`, and `InstanceNorm`.
+namespace heme
+
+// Maps an arbitrary 64-bit integer seed into an exact finite 24-bit `f32` value
+// so distinct seeds remain distinct through `Op.RandUniform`'s bit-level mixing.
+@overflow(wrap)
+priv fn mix_seed_f32(seed: u64) -> f32 {
+    let z = seed + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z = z ^ (z >> 31)
+    (z & 0x00ff_ffffu64).to_u32().to_f32()
+}
+
+// --- Inverted Dropout ---
+
+/// Inverted dropout layer backed by deterministic `Op.RandUniform` and `Graph.training_flag()`.
+/// Scales kept activations by `1 / (1 - p)` in `.train()` mode and acts as exact identity in
+/// `.eval()` mode. Registered counter refreshes on `Graph.advance_rng()` and `train_step()`.
+@derive(Copy)
+pub struct Dropout {
+    pub seed: Node
+    pub counter: Node
+    priv prob: f32
+}
+
+/// Creates a dropout layer with drop probability `p` in `[0, 1)` and deterministic `seed`.
+pub fn Dropout.new(mut g: Graph, p: f32, seed: u64) -> Dropout fails { Error } {
+    if !p.is_finite() || p < 0.0 || p >= 1.0 { fail .InvalidHyperparameter }
+    let seed_node = g.scalar(mix_seed_f32(seed))
+    let counter = g.state(Tensor.scalar(0.0))
+    g.register_rng_counter(counter)?
+    Dropout { seed: seed_node, counter, prob: p }
+}
+
+/// Returns the configured drop probability `p`.
+pub fn Dropout.probability(layer: Dropout) -> f32 { layer.prob }
+
+/// Applies inverted dropout in training mode and exact identity in evaluation mode.
+pub fn Dropout.forward(layer: Dropout, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if layer.prob == 0.0 { return x }
+    let flag = g.training_flag()
+    let u = g.rand_uniform(shape, layer.seed, layer.counter)?
+    let keep = g.ge(u, g.scalar(layer.prob))?
+    let inv_keep = g.scalar(1.0 / (1.0 - layer.prob))
+    let mask = g.mul(keep, inv_keep)?
+    let dropped = g.mul(x, mask)?
+    g.select(flag, dropped, x)?
+}
+
+// --- Shared BatchNorm implementation ---
+
+priv fn batch_norm_forward(
+    mut g: Graph,
+    x: Node,
+    scale: Node,
+    bias: Node,
+    running_mean: Node,
+    running_var: Node,
+    momentum: f32,
+    epsilon: f32,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    let channels = g.shape(scale)?[0]
+    let total = elements(shape)?
+    let samples = total / channels
+
+    let flag = g.training_flag()
+    let flat = g.reshape(x, [samples, channels])?
+    let batch_mean_2d = g.mean_axis(flat, 0)?
+    let centered_batch = g.sub(flat, batch_mean_2d)?
+    let batch_var_2d = g.mean_axis(g.square(centered_batch)?, 0)?
+    let batch_mean = g.reshape(batch_mean_2d, [channels])?
+    let batch_var = g.reshape(batch_var_2d, [channels])?
+
+    let active_mean = g.select(flag, batch_mean, running_mean)?
+    let active_var = g.select(flag, batch_var, running_var)?
+
+    let diff = g.sub(flat, active_mean)?
+    let inv_std = g.rsqrt(g.add(active_var, g.scalar(epsilon))?)?
+    let normalized = g.mul(diff, inv_std)?
+    let affine = g.add(g.mul(normalized, scale)?, bias)?
+    let out = g.reshape(affine, shape)?
+
+    // Stage running-statistics updates (Bessel-corrected variance when samples > 1),
+    // gated by `flag` so evaluation passes leave running buffers untouched.
+    let det_mean = g.detach(batch_mean)?
+    let det_var_biased = g.detach(batch_var)?
+    let det_var = if samples > 1 {
+        let correction = samples.to_f32() / (samples - 1).to_f32()
+        g.mul(det_var_biased, g.scalar(correction))?
+    } else {
+        det_var_biased
+    }
+    let keep = g.scalar(1.0 - momentum)
+    let rate = g.scalar(momentum)
+    let upd_mean = g.add(g.mul(running_mean, keep)?, g.mul(det_mean, rate)?)?
+    let upd_var = g.add(g.mul(running_var, keep)?, g.mul(det_var, rate)?)?
+    let next_mean = g.select(flag, upd_mean, running_mean)?
+    let next_var = g.select(flag, upd_var, running_var)?
+    g.add_buffer_update(running_mean, next_mean)?
+    g.add_buffer_update(running_var, next_var)?
+
+    out
+}
+
+priv fn validate_batch_norm(channels: u64, momentum: f32, epsilon: f32) fails { Error } {
+    if channels == 0
+        || !momentum.is_finite()
+        || momentum < 0.0
+        || momentum > 1.0
+        || !epsilon.is_finite()
+        || epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+}
+
+/// 1D batch normalization over `[N, C]` or `[N, L, C]` tensors (channels last).
+/// Uses batch statistics in `.train()` mode, running `.State` buffers in `.eval()` mode,
+/// and stages exponential moving average buffer updates via `Graph.add_buffer_update`.
+pub struct BatchNorm1d {
+    pub scale: Node
+    pub bias: Node
+    pub running_mean: Node
+    pub running_var: Node
+    priv momentum: f32
+    priv epsilon: f32
+}
+
+pub fn BatchNorm1d.new(
+    mut g: Graph,
+    channels: u64,
+    momentum: f32,
+    epsilon: f32,
+) -> BatchNorm1d fails { Error } {
+    validate_batch_norm(channels, momentum, epsilon)?
+    let scale = g.parameter(Tensor.ones([channels])?)
+    let bias = g.parameter(Tensor.zeros([channels])?)
+    let running_mean = g.state(Tensor.zeros([channels])?)
+    let running_var = g.state(Tensor.ones([channels])?)
+    BatchNorm1d { scale, bias, running_mean, running_var, momentum, epsilon }
+}
+
+pub fn BatchNorm1d.forward(layer: BatchNorm1d, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    let channels = g.shape(layer.scale)?[0]
+    if (shape.len() != 2 && shape.len() != 3) || shape[shape.len() - 1] != channels {
+        fail .IncompatibleShapes
+    }
+    batch_norm_forward(
+        mut g,
+        x,
+        layer.scale,
+        layer.bias,
+        layer.running_mean,
+        layer.running_var,
+        layer.momentum,
+        layer.epsilon,
+    )?
+}
+
+/// 2D batch normalization over NHWC `[N, H, W, C]` tensors.
+/// Uses batch statistics in `.train()` mode, running `.State` buffers in `.eval()` mode,
+/// and stages exponential moving average buffer updates via `Graph.add_buffer_update`.
+pub struct BatchNorm2d {
+    pub scale: Node
+    pub bias: Node
+    pub running_mean: Node
+    pub running_var: Node
+    priv momentum: f32
+    priv epsilon: f32
+}
+
+pub fn BatchNorm2d.new(
+    mut g: Graph,
+    channels: u64,
+    momentum: f32,
+    epsilon: f32,
+) -> BatchNorm2d fails { Error } {
+    validate_batch_norm(channels, momentum, epsilon)?
+    let scale = g.parameter(Tensor.ones([channels])?)
+    let bias = g.parameter(Tensor.zeros([channels])?)
+    let running_mean = g.state(Tensor.zeros([channels])?)
+    let running_var = g.state(Tensor.ones([channels])?)
+    BatchNorm2d { scale, bias, running_mean, running_var, momentum, epsilon }
+}
+
+pub fn BatchNorm2d.forward(layer: BatchNorm2d, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    let channels = g.shape(layer.scale)?[0]
+    if shape.len() != 4 || shape[3] != channels { fail .IncompatibleShapes }
+    batch_norm_forward(
+        mut g,
+        x,
+        layer.scale,
+        layer.bias,
+        layer.running_mean,
+        layer.running_var,
+        layer.momentum,
+        layer.epsilon,
+    )?
+}
+
+// --- GroupNorm ---
+
+/// Group normalization over channels-last `[N, ..., C]` tensors (including NHWC `[N, H, W, C]`).
+/// Divides `num_channels` into `num_groups` groups and normalizes each `(sample, group)` slice.
+@derive(Copy)
+pub struct GroupNorm {
+    pub scale: Node
+    pub bias: Node
+    pub num_groups: u64
+    pub num_channels: u64
+    priv epsilon: f32
+}
+
+pub fn GroupNorm.new(
+    mut g: Graph,
+    num_groups: u64,
+    num_channels: u64,
+    epsilon: f32,
+) -> GroupNorm fails { Error } {
+    if num_groups == 0
+        || num_channels == 0
+        || num_channels % num_groups != 0
+        || !epsilon.is_finite()
+        || epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let scale = g.parameter(Tensor.ones([num_channels])?)
+    let bias = g.parameter(Tensor.zeros([num_channels])?)
+    GroupNorm { scale, bias, num_groups, num_channels, epsilon }
+}
+
+pub fn GroupNorm.forward(layer: GroupNorm, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    let rank = shape.len()
+    if rank < 2 || shape[rank - 1] != layer.num_channels { fail .IncompatibleShapes }
+    let batch = shape[0]
+    let channels = layer.num_channels
+    let groups = layer.num_groups
+    let group_ch = channels / groups
+    let spatial = if rank == 2 { 1 } else { elements(shape[1..rank - 1])? }
+    let group_size = spatial * group_ch
+
+    let normed = if spatial == 1 {
+        let grouped = g.reshape(x, [batch, groups, group_ch])?
+        let mean = g.mean_axis(grouped, 2)?
+        let centered = g.sub(grouped, mean)?
+        let var = g.mean_axis(g.square(centered)?, 2)?
+        let inv_std = g.rsqrt(g.add(var, g.scalar(layer.epsilon))?)?
+        let unit = g.mul(centered, inv_std)?
+        g.reshape(unit, shape)?
+    } else {
+        let split = g.reshape(x, [batch, spatial, groups, group_ch])?
+        let trans = g.permute(split, [0, 2, 1, 3])?
+        let grouped = g.reshape(trans, [batch, groups, group_size])?
+        let mean = g.mean_axis(grouped, 2)?
+        let centered = g.sub(grouped, mean)?
+        let var = g.mean_axis(g.square(centered)?, 2)?
+        let inv_std = g.rsqrt(g.add(var, g.scalar(layer.epsilon))?)?
+        let unit = g.mul(centered, inv_std)?
+        let unflat = g.reshape(unit, [batch, groups, spatial, group_ch])?
+        let restored = g.permute(unflat, [0, 2, 1, 3])?
+        g.reshape(restored, shape)?
+    }
+    let scaled = g.mul(normed, layer.scale)?
+    g.add(scaled, layer.bias)?
+}
+
+// --- InstanceNorm ---
+
+/// Instance normalization over channels-last `[N, ..., C]` spatial tensors (NHWC `[N, H, W, C]`
+/// or NLC `[N, L, C]`), normalizing across spatial axes independently per `(sample, channel)`.
+@derive(Copy)
+pub struct InstanceNorm {
+    pub scale: Node
+    pub bias: Node
+    pub num_channels: u64
+    priv epsilon: f32
+}
+
+pub fn InstanceNorm.new(
+    mut g: Graph,
+    num_channels: u64,
+    epsilon: f32,
+) -> InstanceNorm fails { Error } {
+    if num_channels == 0 || !epsilon.is_finite() || epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let scale = g.parameter(Tensor.ones([num_channels])?)
+    let bias = g.parameter(Tensor.zeros([num_channels])?)
+    InstanceNorm { scale, bias, num_channels, epsilon }
+}
+
+pub fn InstanceNorm.forward(layer: InstanceNorm, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    let rank = shape.len()
+    if rank < 3 || shape[rank - 1] != layer.num_channels { fail .IncompatibleShapes }
+    let batch = shape[0]
+    let spatial = elements(shape[1..rank - 1])?
+    let channels = layer.num_channels
+
+    let flat = g.reshape(x, [batch, spatial, channels])?
+    let mean = g.mean_axis(flat, 1)?
+    let centered = g.sub(flat, mean)?
+    let var = g.mean_axis(g.square(centered)?, 1)?
+    let inv_std = g.rsqrt(g.add(var, g.scalar(layer.epsilon))?)?
+    let unit = g.mul(centered, inv_std)?
+    let restored = g.reshape(unit, shape)?
+    let scaled = g.mul(restored, layer.scale)?
+    g.add(scaled, layer.bias)?
+}
