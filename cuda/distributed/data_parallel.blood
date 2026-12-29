@@ -32,6 +32,7 @@ pub linear struct DistributedSession {
     priv aux_updates: Vec<heme.Update>
     priv rng_counters: Vec<heme.Node>
     priv opt: SurrogateOpt
+    priv bucket_limit: u64
 }
 
 
@@ -44,7 +45,7 @@ pub fn DistributedSession.open(
     options: SessionOptions,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
-    let plan = build_plan(g)?
+    let plan = compile_plan(g, options)?
     let handles = open_replicas(g, plan, path, devices, options)?
     DistributedSession {
         mode: .ModelAverage,
@@ -63,13 +64,12 @@ pub fn DistributedSession.open(
         aux_updates: [],
         rng_counters: [],
         opt: empty_surrogate_opt(),
+        bucket_limit: PG_DEFAULT_BUCKET_BYTES,
     }
 }
 
-/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce`:
-/// appends reverse-mode gradients for `loss` on `g`, computes per-replica gradients before the
-/// optimizer step, AllReduces gradients across replicas (using NCCL when enabled or host tree
-/// reduction), and applies identical synchronized `optimizer` updates (exact for Adam/Lion/Muon).
+/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce` with the
+/// default 25 MiB AllReduce gradient bucket size.
 pub fn DistributedSession.open_grad_allreduce(
     mut g: heme.Graph,
     loss: heme.Node,
@@ -79,13 +79,31 @@ pub fn DistributedSession.open_grad_allreduce(
     devices: [i32],
     options: SessionOptions,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    DistributedSession.open_grad_allreduce_bucketed(
+        mut g, loss, optimizer, config, path, devices, options, PG_DEFAULT_BUCKET_BYTES,
+    )?
+}
+
+/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce` with an explicit
+/// `bucket_bytes` multi-slot `collective_allreduce` gradient bucketing limit.
+pub fn DistributedSession.open_grad_allreduce_bucketed(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+    bucket_bytes: u64,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
     validate_dist_train_config(config)?
+    if bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
     let gradients = dist_backward(mut g, loss)?
     let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
         collect_grad_targets(mut g, gradients, true)?
     let loss_sink = ensure_sink(mut g, loss)?
-    let plan = build_plan(g)?
+    let plan = compile_plan(g, options)?
     let handles = open_replicas(g, plan, path, devices, options)?
     errdefer close_handles(handles)
     let opt = open_surrogate_optimizer(init_params, optimizer, config, path, devices[0], options)?
@@ -106,6 +124,7 @@ pub fn DistributedSession.open_grad_allreduce(
         aux_updates,
         rng_counters,
         opt,
+        bucket_limit: bucket_bytes,
     }
 }
 
@@ -123,6 +142,15 @@ pub fn DistributedSession.devices(s: DistributedSession) -> [i32] from { s } {
 }
 
 pub fn DistributedSession.options(s: DistributedSession) -> SessionOptions { s.options }
+pub fn DistributedSession.bucket_bytes(s: DistributedSession) -> u64 { s.bucket_limit }
+
+pub fn DistributedSession.set_bucket_bytes(
+    mut s: DistributedSession,
+    bucket_bytes: u64,
+) fails { heme.Error } {
+    if bucket_bytes == 0 { fail .InvalidHyperparameter }
+    s.bucket_limit = bucket_bytes
+}
 
 /// Uploads distinct per-device data shards to an input/data/parameter leaf on every replica.
 pub fn DistributedSession.assign_shards(
@@ -213,8 +241,8 @@ priv fn finish_grad_allreduce_step(
     s: DistributedSession,
     mean_loss: f32,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
-    let reduced = reduce_replica_grads_and_aux(
-        s.handles, s.plan, s.grad_nodes, s.aux_updates, s.rng_counters,
+    let reduced = reduce_replica_grads_and_aux_bucketed(
+        s.handles, s.plan, s.grad_nodes, s.aux_updates, s.rng_counters, s.bucket_limit,
     )?
     for pi in 0..s.param_nodes.len() {
         check_status(Native.write(s.opt.handle, s.opt.grad_slots[pi], reduced.grads[pi]))?
@@ -223,8 +251,10 @@ priv fn finish_grad_allreduce_step(
     check_status(Native.train(s.opt.handle, s.opt.obj_slot, mut dummy_loss))?
     for pi in 0..s.param_nodes.len() {
         let pstep = plan_lookup(s.plan, s.param_nodes[pi])?
-        let updated = read_slot_vec(s.opt.handle, s.opt.param_slots[pi], heme.elements(pstep.shape)?)?
-        broadcast_to_handles(s.handles, pstep.slot, updated)?
+        let elems = heme.elements(pstep.shape)?
+        let updated = read_slot_vec(s.opt.handle, s.opt.param_slots[pi], elems)?
+        check_status(Native.write(s.handles[0], pstep.slot, updated))?
+        device_broadcast_slot(s.handles, pstep.slot, elems, 0)?
     }
     commit_replica_aux_and_rng(s.handles, reduced.aux_rng)?
     mean_loss
@@ -431,6 +461,7 @@ pub fn DistributedSession.set_math_mode(
     let next = SessionOptions {
         math_mode: mode,
         enable_buffer_pool: s.options.enable_buffer_pool,
+        storage_dtype: s.options.storage_dtype,
     }
     for h in s.handles { apply_options(h, next)? }
     if s.opt.handle != 0 { apply_options(s.opt.handle, next)? }

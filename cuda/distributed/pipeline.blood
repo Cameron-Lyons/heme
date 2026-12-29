@@ -1,5 +1,21 @@
-/// 2+ stage micro-batch GPipe pipeline-parallel GPU session (`PipelineSession`).
+/// 2+ stage micro-batch pipeline-parallel GPU session (`PipelineSchedule`, `PipelineSession`)
+/// supporting GPipe, 1F1B, and Interleaved 1F1B schedules, concurrent multi-stage overlap via
+/// `std.tasks.Tasks`, ABI v4 device P2P `send`/`recv` stage transfers with host fallback,
+/// and atomic `PipelineSession.download`.
 namespace heme.cuda
+
+/// Micro-batch execution schedule for `PipelineSession`.
+@derive(Copy, Eq, Show)
+pub enum PipelineSchedule {
+    /// Forward all `M` micro-batches through all `S` stages, then backward all `M` micro-batches.
+    GPipe
+    /// Warmup `S - k` micro-batches on stage `k`, then steady-state 1F1B freeing each saved
+    /// activation immediately after its backward (`peak_in_flight[k] <= S - k`).
+    OneFOneB
+    /// Virtual-chunk interleaved 1F1B bounding per-stage in-flight activations to
+    /// `ceil((S - k) / virtual_chunks)` (`virtual_chunks >= 1`).
+    Interleaved1F1B { virtual_chunks: u64 = 2 }
+}
 
 /// Input/output node endpoints for an intermediate pipeline stage (`0..S-1`).
 @derive(Copy, Eq, Show)
@@ -17,15 +33,28 @@ pub struct PipelineFinalStageSpec {
     pub loss: heme.Node
 }
 
+priv const P2P_FWD_SLOT: u64 = 0
+priv const P2P_BWD_SLOT: u64 = 1
+
+@derive(Copy, Eq, Show)
+priv enum StageAction {
+    Idle
+    Forward(u64)
+    Backward(u64)
+}
+
 priv struct CompiledStage {
     priv handle: u64
+    priv p2p_handle: u64
     priv plan: Plan
     priv input_slot: u64
     priv input_shape: Vec<u64>
+    priv input_elems: u64
     priv target_slot: Option<u64>
     priv target_shape: Vec<u64>
     priv output_slot: u64
     priv output_shape: Vec<u64>
+    priv output_elems: u64
     priv loss_slot: Option<u64>
     priv grad_out_slot: Option<u64>
     priv grad_in_slot: Option<u64>
@@ -50,25 +79,78 @@ priv struct StageEndpoints {
     priv grad_in: Option<heme.Node>
 }
 
-/// 2+ stage GPipe micro-batch pipeline parallel trainer across distinct device ordinals.
-/// Executes forward across all stages for `M` micro-batches, backpropagates activation gradients
-/// in reverse stage order accumulating parameter gradients across micro-batches, and applies
-/// synchronized per-stage optimizer updates.
+priv struct StageWaveOutcome {
+    priv rc: i32
+    priv loss: f32
+    priv grads: Vec<Vec<f32>>
+    priv aux: Vec<Vec<f32>>
+}
+
+priv struct PipelineWaveResult {
+    priv mean_loss: f32
+    priv acc_grads: Vec<Vec<Vec<f64>>>
+    priv acc_aux: Vec<Vec<Vec<f64>>>
+    priv total_peak: u64
+    priv stage_peaks: Vec<u64>
+    priv p2p_count: u64
+    priv overlap_waves: u64
+}
+
+/// 2+ stage micro-batch pipeline parallel trainer across distinct device ordinals.
+/// Supports `GPipe`, `OneFOneB`, and `Interleaved1F1B` schedules, concurrent multi-stage
+/// overlap (`train_step_parallel`), device P2P `send`/`recv` activation/gradient transfers
+/// with transparent host fallback, atomic `NonFinite` rollback, and `download`.
 pub linear struct PipelineSession {
     priv stages: Vec<CompiledStage>
     priv opts: Vec<SurrogateOpt>
+    priv pg: ProcessGroup
     priv devices: Vec<i32>
+    priv schedule_kind: PipelineSchedule
     priv accum: HostAccum
+    priv last_peak_in_flight: u64
+    priv last_stage_peaks: Vec<u64>
+    priv p2p_transfer_count: u64
+    priv last_overlap_waves: u64
+}
+
+priv fn validate_pipeline_schedule(schedule: PipelineSchedule) fails { heme.Error } {
+    if schedule is .Interleaved1F1B { virtual_chunks } && virtual_chunks == 0 {
+        fail .InvalidHyperparameter
+    }
 }
 
 priv fn close_compiled_stages(stages: [CompiledStage]) needs { Native } {
     for st in stages {
+        if st.p2p_handle != 0 { Native.close(st.p2p_handle) }
         if st.handle != 0 { Native.close(st.handle) }
     }
 }
 
 priv fn opt_slot(plan: Plan, node: Option<heme.Node>) -> Option<u64> {
     if node is .Some(n) { .Some(slot(plan, n)) } else { .None }
+}
+
+priv fn open_p2p_staging(
+    path: str,
+    device: i32,
+    input_elems: u64,
+    input_dtype: DType,
+    output_elems: u64,
+    output_dtype: DType,
+    options: SessionOptions,
+) -> u64 needs { Native } fails { Error } {
+    let h = open_native(path, device, 2)?
+    errdefer Native.close(h)
+    apply_options(h, options)?
+    let in_bytes = Vec.filled(input_dtype.byte_size(input_elems)?, 0u8)
+    let out_bytes = Vec.filled(output_dtype.byte_size(output_elems)?, 0u8)
+    check_status(Native.append_typed(
+        h, Spec { count: input_elems, dtype: dtype_code(input_dtype).to_u64() }, in_bytes,
+    ))?
+    check_status(Native.append_typed(
+        h, Spec { count: output_elems, dtype: dtype_code(output_dtype).to_u64() }, out_bytes,
+    ))?
+    h
 }
 
 priv fn compile_pipeline_stage(
@@ -84,9 +166,11 @@ priv fn compile_pipeline_stage(
     let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
         collect_grad_targets(mut g, grads, false)?
     let input_shape = g.shape(ep.input)?.to_vec()
+    let input_elems = heme.elements(input_shape)?
     let target_shape = if ep.target is .Some(n) { g.shape(n)?.to_vec() } else { [] }
     let output_shape = g.shape(ep.output)?.to_vec()
-    let plan = build_plan(g)?
+    let output_elems = heme.elements(output_shape)?
+    let plan = compile_plan(g, options)?
 
     let aux_target_slots = [slot(plan, u.target) for u in aux_updates]
     let aux_source_slots = [slot(plan, u.source) for u in aux_updates]
@@ -96,7 +180,10 @@ priv fn compile_pipeline_stage(
     let param_elems = [heme.elements(g.shape(p)?)? for p in param_nodes]
     let grad_slots = [slot(plan, gn) for gn in grad_nodes]
 
-    let out_slot = slot(plan, ep.output)
+    let in_binding = plan_lookup(plan, ep.input)?
+    let out_binding = plan_lookup(plan, ep.output)?
+    let in_slot = in_binding.slot
+    let out_slot = out_binding.slot
     let target_slot = opt_slot(plan, ep.target)
     let loss_slot = opt_slot(plan, ep.loss)
     let grad_out_slot = opt_slot(plan, ep.grad_out)
@@ -112,6 +199,12 @@ priv fn compile_pipeline_stage(
     apply_options(handle, options)?
     configure(handle, g, plan)?
 
+    let p2p_handle = open_p2p_staging(
+        path, device, input_elems, in_binding.native_dtype,
+        output_elems, out_binding.native_dtype, options,
+    )?
+    errdefer Native.close(p2p_handle)
+
     let opt = if !init_params.is_empty() {
         open_surrogate_optimizer(init_params, optimizer, local_cfg, path, device, options)?
     } else {
@@ -120,13 +213,16 @@ priv fn compile_pipeline_stage(
 
     let stage = CompiledStage {
         handle,
+        p2p_handle,
         plan,
-        input_slot: slot(plan, ep.input),
+        input_slot: in_slot,
         input_shape,
+        input_elems,
         target_slot,
         target_shape,
         output_slot: out_slot,
         output_shape,
+        output_elems,
         loss_slot,
         grad_out_slot,
         grad_in_slot,
@@ -158,6 +254,26 @@ pub fn PipelineSession.open(
     devices: [i32],
     options: SessionOptions,
 ) -> PipelineSession needs { Native } fails { Error, heme.Error } {
+    PipelineSession.open_with_schedule(
+        mut inter_graphs, inter_specs, mut final_graph, final_spec,
+        optimizer, config, path, devices, options, .GPipe,
+    )?
+}
+
+/// Opens a `PipelineSession` with an explicit `PipelineSchedule` (`GPipe`, `OneFOneB`, or
+/// `Interleaved1F1B`) and an internal multi-device `ProcessGroup` for device P2P transfers.
+pub fn PipelineSession.open_with_schedule(
+    mut inter_graphs: Vec<heme.Graph>,
+    inter_specs: [PipelineStageSpec],
+    mut final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+    schedule: PipelineSchedule,
+) -> PipelineSession needs { Native } fails { Error, heme.Error } {
     let n_inter = inter_graphs.len()
     let total_stages = n_inter + 1
     if n_inter == 0 || inter_specs.len() != n_inter || devices.len() != total_stages {
@@ -165,6 +281,7 @@ pub fn PipelineSession.open(
     }
     validate_devices(devices)?
     validate_dist_train_config(config)?
+    validate_pipeline_schedule(schedule)?
 
     // Validate adjacent stage activation shapes match before allocating device handles.
     for k in 0..n_inter {
@@ -236,24 +353,120 @@ pub fn PipelineSession.open(
     for st in stages {
         for elems in st.param_elems { param_elems.push(elems) }
     }
+    // Open local ProcessGroup last so no fallible call remains before moving `pg` into `PipelineSession`.
+    let pg = ProcessGroup.local(path, devices)?
     PipelineSession {
         stages,
         opts,
+        pg,
         devices: devices.to_vec(),
+        schedule_kind: schedule,
         accum: host_accum_new(config, param_elems),
+        last_peak_in_flight: 0,
+        last_stage_peaks: Vec.filled(total_stages, 0u64),
+        p2p_transfer_count: 0,
+        last_overlap_waves: 0,
     }
 }
 
 pub fn PipelineSession.close(move p: PipelineSession) needs { Native } {
-    let PipelineSession { stages, opts, .. } = p
+    let PipelineSession { stages, opts, pg, .. } = p
     close_surrogate_opts(opts)
     close_compiled_stages(stages)
+    ProcessGroup.close(move pg)
 }
 
 pub fn PipelineSession.num_stages(p: PipelineSession) -> u64 { p.stages.len() }
 pub fn PipelineSession.devices(p: PipelineSession) -> [i32] from { p } { p.devices.view_of() }
+pub fn PipelineSession.schedule(p: PipelineSession) -> PipelineSchedule { p.schedule_kind }
+pub fn PipelineSession.peak_in_flight_activations(p: PipelineSession) -> u64 {
+    p.last_peak_in_flight
+}
+pub fn PipelineSession.p2p_transfers(p: PipelineSession) -> u64 { p.p2p_transfer_count }
+pub fn PipelineSession.overlap_waves(p: PipelineSession) -> u64 { p.last_overlap_waves }
 
-/// Runs forward inference for `input_micros` across all pipeline stages and returns final outputs.
+pub fn PipelineSession.stage_peak_activations(
+    p: PipelineSession,
+    stage: u64,
+) -> u64 fails { heme.Error } {
+    if stage >= p.last_stage_peaks.len() { fail .OutOfBounds { axis: 0, index: stage } }
+    p.last_stage_peaks[stage]
+}
+
+pub fn PipelineSession.set_schedule(
+    mut p: PipelineSession,
+    schedule: PipelineSchedule,
+) fails { heme.Error } {
+    validate_pipeline_schedule(schedule)?
+    p.schedule_kind = schedule
+}
+
+// --- Stage-to-stage device P2P transfer helpers with host fallback ---
+
+priv fn pipe_p2p_send_recv_seq(
+    pg: ProcessGroup,
+    src_rank: u64,
+    src_handle: u64,
+    src_slot: u64,
+    dst_rank: u64,
+    dst_handle: u64,
+    dst_slot: u64,
+) -> bool needs { Native } fails { Error } {
+    // Skip same-thread send-then-recv on blocking CUDA NCCL / ROCm RCCL comms to prevent hang.
+    if !pg.is_local_group || pg.blocking_p2p || pg.local_comms.is_empty()
+        || src_rank >= pg.local_comms.len()
+        || dst_rank >= pg.local_comms.len() {
+        return false
+    }
+    let rc_s = Native.collective_p2p_send(
+        pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
+    )
+    if rc_s == STATUS_UNSUPPORTED { return false }
+    check_status(rc_s)?
+    let rc_r = Native.collective_p2p_recv(
+        pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
+    )
+    if rc_r == STATUS_UNSUPPORTED { return false }
+    check_status(rc_r)?
+    true
+}
+
+priv fn pipe_p2p_send_recv_par(
+    pg: ProcessGroup,
+    src_rank: u64,
+    src_handle: u64,
+    src_slot: u64,
+    dst_rank: u64,
+    dst_handle: u64,
+    dst_slot: u64,
+) -> bool needs { Native, std.tasks.Tasks } fails { Error } {
+    if !pg.is_local_group || pg.local_comms.is_empty()
+        || src_rank >= pg.local_comms.len()
+        || dst_rank >= pg.local_comms.len()
+        || (pg.blocking_p2p && std.tasks.Tasks.width() < 2) {
+        return false
+    }
+    let rcs = Vec.filled(2, STATUS_OK)
+    std.tasks.par_for_chunks_mut(mut rcs.view_of_mut(), 1) { idx, mut out =>
+        if idx == 0 {
+            out[0] = Native.collective_p2p_send(
+                pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
+            )
+        } else {
+            out[0] = Native.collective_p2p_recv(
+                pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
+            )
+        }
+    }
+    if rcs[0] == STATUS_OK && rcs[1] == STATUS_OK { return true }
+    if rcs[0] == STATUS_UNSUPPORTED || rcs[1] == STATUS_UNSUPPORTED { return false }
+    if rcs[0] != STATUS_OK { check_status(rcs[0])? }
+    check_status(rcs[1])?
+    false
+}
+
+/// Runs forward inference for `input_micros` across all pipeline stages using device P2P
+/// `send`/`recv` between stages (falling back cleanly to host transfers when unsupported).
 pub fn PipelineSession.forward(
     mut p: PipelineSession,
     input_micros: [heme.Tensor],
@@ -263,16 +476,490 @@ pub fn PipelineSession.forward(
     let results: Vec<heme.Tensor> = Vec.with_capacity(input_micros.len())
     for micro in input_micros {
         if !micro.shape().eq(p.stages[0].input_shape) { fail heme.Error.IncompatibleShapes }
-        let cur = micro.data().to_vec()
+        check_status(Native.write(p.stages[0].handle, p.stages[0].input_slot, micro.data()))?
         for k in 0..n_stages {
             let st = p.stages[k]
-            check_status(Native.write(st.handle, st.input_slot, cur))?
             check_status(Native.forward(st.handle, st.output_prefix))?
-            cur = read_slot_vec(st.handle, st.output_slot, heme.elements(st.output_shape)?)?
+            if k + 1 < n_stages {
+                let next_st = p.stages[k + 1]
+                let used_p2p = pipe_p2p_send_recv_seq(
+                    p.pg, k, st.handle, st.output_slot,
+                    k + 1, next_st.handle, next_st.input_slot,
+                )?
+                if used_p2p {
+                    p.p2p_transfer_count += 1
+                } else {
+                    let act = read_slot_vec(st.handle, st.output_slot, st.output_elems)?
+                    check_status(Native.write(next_st.handle, next_st.input_slot, act))?
+                }
+            }
         }
-        results.push(heme.Tensor.from_vec(p.stages[n_stages - 1].output_shape, move cur)?)
+        let last_st = p.stages[n_stages - 1]
+        let out_vec = read_slot_vec(last_st.handle, last_st.output_slot, last_st.output_elems)?
+        results.push(heme.Tensor.from_vec(last_st.output_shape, move out_vec)?)
     }
     results
+}
+
+// --- Unified deadlock-free GPipe / 1F1B / Interleaved1F1B wave scheduler ---
+
+priv fn stage_inflight_caps(schedule: PipelineSchedule, n_stages: u64, n_micro: u64) -> Vec<u64> {
+    match schedule {
+        .GPipe => Vec.filled(n_stages, n_micro)
+        .OneFOneB => Vec.from_fn(n_stages) { k => n_stages - k }
+        .Interleaved1F1B { virtual_chunks } => Vec.from_fn(n_stages) { k =>
+            let c = (n_stages - k + virtual_chunks - 1) / virtual_chunks
+            if c == 0 { 1 } else { c }
+        }
+    }
+}
+
+priv fn select_wave_actions(
+    schedule: PipelineSchedule,
+    n_stages: u64,
+    n_micro: u64,
+    caps: [u64],
+    next_fwd: [u64],
+    next_bwd: [u64],
+    cur_inflight: [u64],
+) -> (Vec<StageAction>, u64) {
+    let actions = Vec.filled(n_stages, StageAction.Idle)
+    let active: u64 = 0
+    let last = n_stages - 1
+    let gpipe_fwd_phase = (schedule is .GPipe) && next_fwd[last] < n_micro
+    for k in 0..n_stages {
+        let fwd_ready = if k == 0 { n_micro } else { next_fwd[k - 1] }
+        let bwd_ready = if k == last { next_fwd[last] } else { next_bwd[k + 1] }
+        if gpipe_fwd_phase {
+            if next_fwd[k] < fwd_ready {
+                actions[k] = .Forward(next_fwd[k])
+                active += 1
+            }
+        } else if schedule is .GPipe {
+            if next_bwd[k] < bwd_ready {
+                actions[k] = .Backward(next_bwd[k])
+                active += 1
+            }
+        } else {
+            // 1F1B / Interleaved1F1B: prefer Backward whenever ready to release saved activations,
+            // otherwise run Forward up to stage `k`'s in-flight cap.
+            if next_bwd[k] < bwd_ready {
+                actions[k] = .Backward(next_bwd[k])
+                active += 1
+            } else if next_fwd[k] < fwd_ready && cur_inflight[k] < caps[k] {
+                actions[k] = .Forward(next_fwd[k])
+                active += 1
+            }
+        }
+    }
+    (move actions, active)
+}
+
+priv fn exec_stage_wave(
+    st: CompiledStage,
+    is_last: bool,
+    action: StageAction,
+    saved_inputs_k: [Option<Vec<f32>>],
+    bwd_queue_k: [Option<Vec<f32>>],
+    target_micros: [heme.Tensor],
+    mut out: StageWaveOutcome,
+) needs { Native } {
+    out.rc = STATUS_OK
+    out.loss = 0.0
+    out.grads = []
+    out.aux = []
+    match action {
+        .Idle => {}
+        .Forward(m) => {
+            let .Some(inp) = saved_inputs_k[m] else {
+                out.rc = STATUS_INVALID
+                return
+            }
+            let rc_in = Native.write(st.handle, st.input_slot, inp)
+            if rc_in != STATUS_OK {
+                out.rc = rc_in
+                return
+            }
+            if is_last {
+                if st.target_slot is .Some(tslot) {
+                    let rc_t = Native.write(st.handle, tslot, target_micros[m].data())
+                    if rc_t != STATUS_OK {
+                        out.rc = rc_t
+                        return
+                    }
+                }
+            }
+            let rc_fwd = Native.forward(st.handle, st.fwd_prefix)
+            if rc_fwd != STATUS_OK {
+                out.rc = rc_fwd
+                return
+            }
+            if is_last {
+                if st.loss_slot is .Some(lslot) {
+                    let scalar: [f32; 1] = [0.0]
+                    let rc_l = Native.read(st.handle, lslot, mut scalar)
+                    if rc_l != STATUS_OK {
+                        out.rc = rc_l
+                        return
+                    }
+                    if !scalar[0].is_finite() {
+                        out.rc = STATUS_NONFINITE
+                        return
+                    }
+                    out.loss = scalar[0]
+                }
+            }
+        }
+        .Backward(m) => {
+            let .Some(inp) = saved_inputs_k[m] else {
+                out.rc = STATUS_INVALID
+                return
+            }
+            let rc_in = Native.write(st.handle, st.input_slot, inp)
+            if rc_in != STATUS_OK {
+                out.rc = rc_in
+                return
+            }
+            if is_last {
+                if st.target_slot is .Some(tslot) {
+                    let rc_t = Native.write(st.handle, tslot, target_micros[m].data())
+                    if rc_t != STATUS_OK {
+                        out.rc = rc_t
+                        return
+                    }
+                }
+            } else if st.grad_out_slot is .Some(go_slot) {
+                let .Some(gout) = bwd_queue_k[m] else {
+                    out.rc = STATUS_INVALID
+                    return
+                }
+                let rc_go = Native.write(st.handle, go_slot, gout)
+                if rc_go != STATUS_OK {
+                    out.rc = rc_go
+                    return
+                }
+            }
+            let rc_bwd = Native.forward(st.handle, st.plan.count)
+            if rc_bwd != STATUS_OK {
+                out.rc = rc_bwd
+                return
+            }
+            let grads: Vec<Vec<f32>> = Vec.with_capacity(st.grad_slots.len())
+            for pi in 0..st.grad_slots.len() {
+                let gbuf = Vec.filled(st.param_elems[pi], 0.0f32)
+                let rc_g = Native.read(st.handle, st.grad_slots[pi], mut gbuf.view_of_mut())
+                if rc_g != STATUS_OK {
+                    out.rc = rc_g
+                    return
+                }
+                grads.push(move gbuf)
+            }
+            let aux: Vec<Vec<f32>> = Vec.with_capacity(st.aux_source_slots.len())
+            for ai in 0..st.aux_source_slots.len() {
+                let abuf = Vec.filled(st.aux_elems[ai], 0.0f32)
+                let rc_a = Native.read(st.handle, st.aux_source_slots[ai], mut abuf.view_of_mut())
+                if rc_a != STATUS_OK {
+                    out.rc = rc_a
+                    return
+                }
+                aux.push(move abuf)
+            }
+            out.grads = move grads
+            out.aux = move aux
+        }
+    }
+}
+
+priv fn make_wave_outcomes(n_stages: u64) -> Vec<StageWaveOutcome> {
+    let outcomes: Vec<StageWaveOutcome> = Vec.with_capacity(n_stages)
+    for _ in 0..n_stages {
+        outcomes.push(StageWaveOutcome { rc: STATUS_OK, loss: 0.0, grads: [], aux: [] })
+    }
+    outcomes
+}
+
+priv fn prepare_wave_inputs(
+    actions: [StageAction],
+    input_micros: [heme.Tensor],
+    mut fwd_queue: Vec<Vec<Option<Vec<f32>>>>,
+    mut saved_inputs: Vec<Vec<Option<Vec<f32>>>>,
+    mut cur_inflight: Vec<u64>,
+    mut stage_peaks: Vec<u64>,
+    mut total_peak: u64,
+) fails { Error } {
+    for k in 0..actions.len() {
+        if actions[k] is .Forward(m) {
+            let act: Vec<f32> = if k == 0 {
+                input_micros[m].data().to_vec()
+            } else {
+                let .Some(queued) = fwd_queue[k][m] else { fail .InvalidPlan }
+                let copy = queued.clone()
+                fwd_queue[k][m] = .None
+                copy
+            }
+            saved_inputs[k][m] = .Some(move act)
+            cur_inflight[k] += 1
+            if cur_inflight[k] > stage_peaks[k] { stage_peaks[k] = cur_inflight[k] }
+        }
+    }
+    let cur_total: u64 = 0
+    for c in cur_inflight { cur_total += c }
+    if cur_total > total_peak { total_peak = cur_total }
+}
+
+priv fn validate_pipeline_micros(
+    p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) fails { heme.Error } {
+    let n_micro = input_micros.len()
+    if n_micro == 0 || target_micros.len() != n_micro { fail .IncompatibleShapes }
+    let last = p.stages.len() - 1
+    for m in 0..n_micro {
+        if !input_micros[m].shape().eq(p.stages[0].input_shape) { fail .IncompatibleShapes }
+        if !target_micros[m].shape().eq(p.stages[last].target_shape) { fail .IncompatibleShapes }
+    }
+}
+
+priv fn alloc_micro_queues(n_stages: u64, n_micro: u64) -> Vec<Vec<Option<Vec<f32>>>> {
+    let q: Vec<Vec<Option<Vec<f32>>>> = Vec.with_capacity(n_stages)
+    for _ in 0..n_stages {
+        let row: Vec<Option<Vec<f32>>> = Vec.with_capacity(n_micro)
+        for _ in 0..n_micro { row.push(.None) }
+        q.push(move row)
+    }
+    q
+}
+
+priv fn alloc_stage_accums(
+    stages: [CompiledStage],
+) -> (Vec<Vec<Vec<f64>>>, Vec<Vec<Vec<f64>>>) {
+    let acc_grads: Vec<Vec<Vec<f64>>> = Vec.with_capacity(stages.len())
+    let acc_aux: Vec<Vec<Vec<f64>>> = Vec.with_capacity(stages.len())
+    for st in stages {
+        acc_grads.push([Vec.filled(elems, 0.0f64) for elems in st.param_elems])
+        acc_aux.push([Vec.filled(elems, 0.0f64) for elems in st.aux_elems])
+    }
+    (move acc_grads, move acc_aux)
+}
+
+priv fn run_pipeline_waves_seq(
+    p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) -> PipelineWaveResult needs { Native } fails { Error, heme.Error } {
+    let n_stages = p.stages.len()
+    let last = n_stages - 1
+    let n_micro = input_micros.len()
+    let caps = stage_inflight_caps(p.schedule_kind, n_stages, n_micro)
+    let next_fwd = Vec.filled(n_stages, 0u64)
+    let next_bwd = Vec.filled(n_stages, 0u64)
+    let cur_inflight = Vec.filled(n_stages, 0u64)
+    let stage_peaks = Vec.filled(n_stages, 0u64)
+    let total_peak: u64 = 0
+    let p2p_count: u64 = 0
+    let overlap_waves: u64 = 0
+    let loss_sum: f64 = 0.0
+
+    let saved_inputs = alloc_micro_queues(n_stages, n_micro)
+    let fwd_queue = alloc_micro_queues(n_stages, n_micro)
+    let bwd_queue = alloc_micro_queues(n_stages, n_micro)
+    let (acc_grads, acc_aux) = alloc_stage_accums(p.stages)
+
+    while next_bwd[0] < n_micro {
+        let (actions, active) = select_wave_actions(
+            p.schedule_kind, n_stages, n_micro, caps, next_fwd, next_bwd, cur_inflight,
+        )
+        if active == 0 { fail Error.InvalidPlan }
+        if active >= 2 { overlap_waves += 1 }
+        prepare_wave_inputs(
+            actions, input_micros, mut fwd_queue, mut saved_inputs,
+            mut cur_inflight, mut stage_peaks, mut total_peak,
+        )?
+
+        let outcomes = make_wave_outcomes(n_stages)
+        for k in 0..n_stages {
+            exec_stage_wave(
+                p.stages[k], k == last, actions[k], saved_inputs[k], bwd_queue[k],
+                target_micros, mut outcomes[k],
+            )
+        }
+        for k in 0..n_stages { check_status(outcomes[k].rc)? }
+
+        for k in 0..n_stages {
+            match actions[k] {
+                .Idle => {}
+                .Forward(m) => {
+                    if k == last {
+                        loss_sum += outcomes[k].loss.to_f64()
+                    } else {
+                        let st = p.stages[k]
+                        let next_st = p.stages[k + 1]
+                        let used = pipe_p2p_send_recv_seq(
+                            p.pg, k, st.handle, st.output_slot,
+                            k + 1, next_st.p2p_handle, P2P_FWD_SLOT,
+                        )?
+                        let act = if used {
+                            p2p_count += 1
+                            read_slot_vec(next_st.p2p_handle, P2P_FWD_SLOT, st.output_elems)?
+                        } else {
+                            read_slot_vec(st.handle, st.output_slot, st.output_elems)?
+                        }
+                        fwd_queue[k + 1][m] = .Some(move act)
+                    }
+                    next_fwd[k] += 1
+                }
+                .Backward(m) => {
+                    for pi in 0..outcomes[k].grads.len() {
+                        let gbuf = outcomes[k].grads[pi]
+                        let dst = acc_grads[k][pi].view_of_mut()
+                        for j in 0..dst.len() { dst[j] += gbuf[j].to_f64() }
+                    }
+                    for ai in 0..outcomes[k].aux.len() {
+                        let abuf = outcomes[k].aux[ai]
+                        let dst = acc_aux[k][ai].view_of_mut()
+                        for j in 0..dst.len() { dst[j] += abuf[j].to_f64() }
+                    }
+                    // Free saved activation and incoming activation gradient immediately!
+                    saved_inputs[k][m] = .None
+                    if k < last { bwd_queue[k][m] = .None }
+                    cur_inflight[k] -= 1
+                    if k > 0 {
+                        let st = p.stages[k]
+                        let prev_st = p.stages[k - 1]
+                        let .Some(gi_slot) = st.grad_in_slot else { fail heme.Error.NoGradient }
+                        let used = pipe_p2p_send_recv_seq(
+                            p.pg, k, st.handle, gi_slot,
+                            k - 1, prev_st.p2p_handle, P2P_BWD_SLOT,
+                        )?
+                        let gact = if used {
+                            p2p_count += 1
+                            read_slot_vec(prev_st.p2p_handle, P2P_BWD_SLOT, st.input_elems)?
+                        } else {
+                            read_slot_vec(st.handle, gi_slot, st.input_elems)?
+                        }
+                        bwd_queue[k - 1][m] = .Some(move gact)
+                    }
+                    next_bwd[k] += 1
+                }
+            }
+        }
+    }
+    let mean_loss = (loss_sum / n_micro.to_f64()).to_f32()
+    if !mean_loss.is_finite() { fail Error.NonFinite }
+    PipelineWaveResult {
+        mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
+    }
+}
+
+priv fn run_pipeline_waves_par(
+    p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) -> PipelineWaveResult needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let n_stages = p.stages.len()
+    let last = n_stages - 1
+    let n_micro = input_micros.len()
+    let caps = stage_inflight_caps(p.schedule_kind, n_stages, n_micro)
+    let next_fwd = Vec.filled(n_stages, 0u64)
+    let next_bwd = Vec.filled(n_stages, 0u64)
+    let cur_inflight = Vec.filled(n_stages, 0u64)
+    let stage_peaks = Vec.filled(n_stages, 0u64)
+    let total_peak: u64 = 0
+    let p2p_count: u64 = 0
+    let overlap_waves: u64 = 0
+    let loss_sum: f64 = 0.0
+
+    let saved_inputs = alloc_micro_queues(n_stages, n_micro)
+    let fwd_queue = alloc_micro_queues(n_stages, n_micro)
+    let bwd_queue = alloc_micro_queues(n_stages, n_micro)
+    let (acc_grads, acc_aux) = alloc_stage_accums(p.stages)
+
+    while next_bwd[0] < n_micro {
+        let (actions, active) = select_wave_actions(
+            p.schedule_kind, n_stages, n_micro, caps, next_fwd, next_bwd, cur_inflight,
+        )
+        if active == 0 { fail Error.InvalidPlan }
+        if active >= 2 { overlap_waves += 1 }
+        prepare_wave_inputs(
+            actions, input_micros, mut fwd_queue, mut saved_inputs,
+            mut cur_inflight, mut stage_peaks, mut total_peak,
+        )?
+
+        // Execute all active stages in this wave concurrently across `std.tasks.Tasks` threads.
+        let outcomes = make_wave_outcomes(n_stages)
+        std.tasks.par_for_chunks_mut(mut outcomes.view_of_mut(), 1) { k, mut chunk =>
+            exec_stage_wave(
+                p.stages[k], k == last, actions[k], saved_inputs[k], bwd_queue[k],
+                target_micros, mut chunk[0],
+            )
+        }
+        for k in 0..n_stages { check_status(outcomes[k].rc)? }
+
+        for k in 0..n_stages {
+            match actions[k] {
+                .Idle => {}
+                .Forward(m) => {
+                    if k == last {
+                        loss_sum += outcomes[k].loss.to_f64()
+                    } else {
+                        let st = p.stages[k]
+                        let next_st = p.stages[k + 1]
+                        let used = pipe_p2p_send_recv_par(
+                            p.pg, k, st.handle, st.output_slot,
+                            k + 1, next_st.p2p_handle, P2P_FWD_SLOT,
+                        )?
+                        let act = if used {
+                            p2p_count += 1
+                            read_slot_vec(next_st.p2p_handle, P2P_FWD_SLOT, st.output_elems)?
+                        } else {
+                            read_slot_vec(st.handle, st.output_slot, st.output_elems)?
+                        }
+                        fwd_queue[k + 1][m] = .Some(move act)
+                    }
+                    next_fwd[k] += 1
+                }
+                .Backward(m) => {
+                    for pi in 0..outcomes[k].grads.len() {
+                        let gbuf = outcomes[k].grads[pi]
+                        let dst = acc_grads[k][pi].view_of_mut()
+                        for j in 0..dst.len() { dst[j] += gbuf[j].to_f64() }
+                    }
+                    for ai in 0..outcomes[k].aux.len() {
+                        let abuf = outcomes[k].aux[ai]
+                        let dst = acc_aux[k][ai].view_of_mut()
+                        for j in 0..dst.len() { dst[j] += abuf[j].to_f64() }
+                    }
+                    // Free saved activation and incoming activation gradient immediately!
+                    saved_inputs[k][m] = .None
+                    if k < last { bwd_queue[k][m] = .None }
+                    cur_inflight[k] -= 1
+                    if k > 0 {
+                        let st = p.stages[k]
+                        let prev_st = p.stages[k - 1]
+                        let .Some(gi_slot) = st.grad_in_slot else { fail heme.Error.NoGradient }
+                        let used = pipe_p2p_send_recv_par(
+                            p.pg, k, st.handle, gi_slot,
+                            k - 1, prev_st.p2p_handle, P2P_BWD_SLOT,
+                        )?
+                        let gact = if used {
+                            p2p_count += 1
+                            read_slot_vec(prev_st.p2p_handle, P2P_BWD_SLOT, st.input_elems)?
+                        } else {
+                            read_slot_vec(st.handle, gi_slot, st.input_elems)?
+                        }
+                        bwd_queue[k - 1][m] = .Some(move gact)
+                    }
+                    next_bwd[k] += 1
+                }
+            }
+        }
+    }
+    let mean_loss = (loss_sum / n_micro.to_f64()).to_f32()
+    if !mean_loss.is_finite() { fail Error.NonFinite }
+    PipelineWaveResult {
+        mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
+    }
 }
 
 priv fn pipeline_commit_aux_and_rng(
@@ -291,102 +978,21 @@ priv fn pipeline_commit_aux_and_rng(
     }
 }
 
-/// Runs one GPipe micro-batch training step over `input_micros` and `target_micros`:
-/// forward fill across stages 0..S-1, backward drain across stages S-1..0 with micro-batch
-/// gradient accumulation, optional global norm clipping, and synchronized per-stage updates.
-pub fn PipelineSession.train_step(
-    mut p: PipelineSession,
-    input_micros: [heme.Tensor],
-    target_micros: [heme.Tensor],
-) -> f32 needs { Native } fails { Error, heme.Error } {
-    let n_micro = input_micros.len()
-    if n_micro == 0 || target_micros.len() != n_micro { fail heme.Error.IncompatibleShapes }
+priv struct PipelinePreparedCommit {
+    priv should_step: bool
+    priv next_acc: Vec<Vec<f64>>
+    priv step_grads: Vec<Vec<f32>>
+    priv stage_aux_vals: Vec<Vec<Vec<f32>>>
+    priv stage_next_rngs: Vec<Vec<f32>>
+}
+
+priv fn prepare_pipeline_commit(
+    p: PipelineSession,
+    n_micro: u64,
+    acc_grads: [Vec<Vec<f64>>],
+    acc_aux: [Vec<Vec<f64>>],
+) -> PipelinePreparedCommit needs { Native } fails { Error } {
     let n_stages = p.stages.len()
-    let last = n_stages - 1
-    for m in 0..n_micro {
-        if !input_micros[m].shape().eq(p.stages[0].input_shape) {
-            fail heme.Error.IncompatibleShapes
-        }
-        if !target_micros[m].shape().eq(p.stages[last].target_shape) {
-            fail heme.Error.IncompatibleShapes
-        }
-    }
-
-    // 1. GPipe forward phase: cache stage inputs `[stage][micro]` and collect micro-batch losses.
-    let saved_inputs: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_stages)
-    for _ in 0..n_stages { saved_inputs.push(Vec.with_capacity(n_micro)) }
-
-    let loss_sum: f64 = 0.0
-    let scalar: [f32; 1] = [0.0]
-    for m in 0..n_micro {
-        let act = input_micros[m].data().to_vec()
-        for k in 0..n_stages {
-            saved_inputs[k].push(act.clone())
-            let st = p.stages[k]
-            check_status(Native.write(st.handle, st.input_slot, act))?
-            if k == last {
-                if st.target_slot is .Some(tslot) {
-                    check_status(Native.write(st.handle, tslot, target_micros[m].data()))?
-                }
-                check_status(Native.forward(st.handle, st.fwd_prefix))?
-                if st.loss_slot is .Some(lslot) {
-                    check_status(Native.read(st.handle, lslot, mut scalar))?
-                    if !scalar[0].is_finite() { fail Error.NonFinite }
-                    loss_sum += scalar[0].to_f64()
-                }
-            } else {
-                check_status(Native.forward(st.handle, st.fwd_prefix))?
-                act = read_slot_vec(st.handle, st.output_slot, heme.elements(st.output_shape)?)?
-            }
-        }
-    }
-    let mean_loss = (loss_sum / n_micro.to_f64()).to_f32()
-    if !mean_loss.is_finite() { fail Error.NonFinite }
-
-    // 2. GPipe backward phase: reverse stage walk accumulating parameter gradients and
-    // per-stage auxiliary buffer updates (e.g. BatchNorm running stats) in `f64`.
-    let acc_grads: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_stages)
-    let acc_aux: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_stages)
-    for k in 0..n_stages {
-        acc_grads.push([Vec.filled(elems, 0.0f64) for elems in p.stages[k].param_elems])
-        acc_aux.push([Vec.filled(elems, 0.0f64) for elems in p.stages[k].aux_elems])
-    }
-
-    for m in 0..n_micro {
-        let grad_act: Vec<f32> = []
-        for rev in 0..n_stages {
-            let k = n_stages - 1 - rev
-            let st = p.stages[k]
-            check_status(Native.write(st.handle, st.input_slot, saved_inputs[k][m]))?
-            if k == last {
-                if st.target_slot is .Some(tslot) {
-                    check_status(Native.write(st.handle, tslot, target_micros[m].data()))?
-                }
-            } else if st.grad_out_slot is .Some(go_slot) {
-                check_status(Native.write(st.handle, go_slot, grad_act))?
-            }
-            check_status(Native.forward(st.handle, st.plan.count))?
-
-            for pi in 0..st.grad_slots.len() {
-                let gbuf = read_slot_vec(st.handle, st.grad_slots[pi], acc_grads[k][pi].len())?
-                let dst = acc_grads[k][pi].view_of_mut()
-                for j in 0..dst.len() { dst[j] += gbuf[j].to_f64() }
-            }
-            for ai in 0..st.aux_source_slots.len() {
-                let abuf = read_slot_vec(st.handle, st.aux_source_slots[ai], acc_aux[k][ai].len())?
-                let dst = acc_aux[k][ai].view_of_mut()
-                for j in 0..dst.len() { dst[j] += abuf[j].to_f64() }
-            }
-
-            if k > 0 {
-                let .Some(gi_slot) = st.grad_in_slot else { fail heme.Error.NoGradient }
-                grad_act = read_slot_vec(st.handle, gi_slot, heme.elements(st.input_shape)?)?
-            }
-        }
-    }
-
-    // 3. Average gradients & aux buffers across micro-batches and validate ALL finiteness
-    // BEFORE mutating any stage optimizer or device handle.
     let inv_m = 1.0 / n_micro.to_f64()
     let flat_grads: Vec<Vec<f32>> = []
     for k in 0..n_stages {
@@ -418,19 +1024,17 @@ pub fn PipelineSession.train_step(
         }
     }
 
-    // 4. Optional coordinator-side accumulation and global L2 norm clipping.
     let HostAccumResult { should_step, next_acc, step_grads } =
         host_accum_prepare(p.accum, move flat_grads)?
-    if !should_step {
-        host_accum_commit_pending(mut p.accum, move next_acc)
-        pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
-        return mean_loss
-    }
+    PipelinePreparedCommit { should_step, next_acc, step_grads, stage_aux_vals, stage_next_rngs }
+}
 
-    // 5. Phase 1: stage gradients and step ALL stage optimizers atomically (rolling back earlier
-    // stages if any later stage fails NonFinite) before touching any stage handle weights.
+priv fn stage_pipeline_opt_grads(
+    p: PipelineSession,
+    step_grads: [Vec<f32>],
+) needs { Native } fails { Error } {
     let cursor: u64 = 0
-    for k in 0..n_stages {
+    for k in 0..p.stages.len() {
         let n_p = p.stages[k].param_slots.len()
         if n_p == 0 { continue }
         for pi in 0..n_p {
@@ -440,11 +1044,19 @@ pub fn PipelineSession.train_step(
             cursor += 1
         }
     }
-    step_multi_opt_seq(p.opts)?
+}
 
-    // 6. Phase 2: all stage optimizers succeeded — commit updated weights, aux buffers, and RNGs.
+priv fn commit_pipeline_weights_and_stats(
+    mut p: PipelineSession,
+    stage_aux_vals: [Vec<Vec<f32>>],
+    stage_next_rngs: [Vec<f32>],
+    total_peak: u64,
+    move stage_peaks: Vec<u64>,
+    p2p_count: u64,
+    overlap_waves: u64,
+) needs { Native } fails { Error } {
     host_accum_reset(mut p.accum)
-    for k in 0..n_stages {
+    for k in 0..p.stages.len() {
         let st = p.stages[k]
         for pi in 0..st.param_slots.len() {
             let updated = read_slot_vec(
@@ -454,6 +1066,79 @@ pub fn PipelineSession.train_step(
         }
     }
     pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
+    p.last_peak_in_flight = total_peak
+    p.last_stage_peaks = move stage_peaks
+    p.p2p_transfer_count += p2p_count
+    p.last_overlap_waves = overlap_waves
+}
+
+/// Runs one micro-batch pipeline training step honoring `p.schedule()` (`GPipe`, `OneFOneB`,
+/// or `Interleaved1F1B`) with device P2P activation/gradient transfers (falling back cleanly
+/// to host transfers when unsupported), optional global norm clipping, and atomic updates.
+pub fn PipelineSession.train_step(
+    mut p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    validate_pipeline_micros(p, input_micros, target_micros)?
+    let PipelineWaveResult {
+        mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
+    } = run_pipeline_waves_seq(p, input_micros, target_micros)?
+
+    let PipelinePreparedCommit {
+        should_step, next_acc, step_grads, stage_aux_vals, stage_next_rngs,
+    } = prepare_pipeline_commit(p, input_micros.len(), acc_grads, acc_aux)?
+    if !should_step {
+        host_accum_commit_pending(mut p.accum, move next_acc)
+        pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
+        p.last_peak_in_flight = total_peak
+        p.last_stage_peaks = move stage_peaks
+        p.p2p_transfer_count += p2p_count
+        p.last_overlap_waves = overlap_waves
+        return mean_loss
+    }
+
+    stage_pipeline_opt_grads(p, step_grads)?
+    step_multi_opt_seq(p.opts)?
+    commit_pipeline_weights_and_stats(
+        mut p, stage_aux_vals, stage_next_rngs, total_peak, move stage_peaks,
+        p2p_count, overlap_waves,
+    )?
+    mean_loss
+}
+
+/// Runs one micro-batch pipeline training step with **concurrent multi-stage overlap** across
+/// `std.tasks.Tasks` threads, overlapping forward and backward micro-batches across stages
+/// according to `p.schedule()`, parallel P2P `send`/`recv` transfers, and parallel optimizer steps.
+pub fn PipelineSession.train_step_parallel(
+    mut p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    validate_pipeline_micros(p, input_micros, target_micros)?
+    let PipelineWaveResult {
+        mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
+    } = run_pipeline_waves_par(p, input_micros, target_micros)?
+
+    let PipelinePreparedCommit {
+        should_step, next_acc, step_grads, stage_aux_vals, stage_next_rngs,
+    } = prepare_pipeline_commit(p, input_micros.len(), acc_grads, acc_aux)?
+    if !should_step {
+        host_accum_commit_pending(mut p.accum, move next_acc)
+        pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
+        p.last_peak_in_flight = total_peak
+        p.last_stage_peaks = move stage_peaks
+        p.p2p_transfer_count += p2p_count
+        p.last_overlap_waves = overlap_waves
+        return mean_loss
+    }
+
+    stage_pipeline_opt_grads(p, step_grads)?
+    step_multi_opt_par(p.opts)?
+    commit_pipeline_weights_and_stats(
+        mut p, stage_aux_vals, stage_next_rngs, total_peak, move stage_peaks,
+        p2p_count, overlap_waves,
+    )?
     mean_loss
 }
 
@@ -492,4 +1177,60 @@ pub fn PipelineSession.read_stage_param(
     let b = plan_lookup(st.plan, param)?
     if b.leaf.is_none() { fail heme.Error.NotEvaluated }
     read_slot_tensor(st.handle, b.slot, b.shape)?
+}
+
+/// Copies all trained stage parameters and persistent `.State` model buffers (such as
+/// BatchNorm running statistics) back into `inter_graphs` and `final_graph`.
+/// Validates every stage graph, shape, and value finiteness atomically before mutating any graph.
+pub fn PipelineSession.download(
+    p: PipelineSession,
+    mut inter_graphs: Vec<heme.Graph>,
+    mut final_graph: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    let n_stages = p.stages.len()
+    let n_inter = n_stages - 1
+    if inter_graphs.len() != n_inter { fail heme.Error.IncompatibleCheckpoint }
+
+    let all_stage_vals: Vec<Vec<heme.Tensor>> = Vec.with_capacity(n_stages)
+    for k in 0..n_stages {
+        let st = p.stages[k]
+        let state_nodes = if k < n_inter {
+            if st.plan.nodes.len() != inter_graphs[k].steps().len() {
+                fail heme.Error.IncompatibleCheckpoint
+            }
+            inter_graphs[k].state_nodes()
+        } else {
+            if st.plan.nodes.len() != final_graph.steps().len() {
+                fail heme.Error.IncompatibleCheckpoint
+            }
+            final_graph.state_nodes()
+        }
+        let vals: Vec<heme.Tensor> = Vec.with_capacity(state_nodes.len())
+        for node in state_nodes {
+            let b = plan_lookup(st.plan, node)?
+            if b.leaf.is_none() { fail heme.Error.IncompatibleCheckpoint }
+            let expected_shape = if k < n_inter {
+                inter_graphs[k].shape(node)?
+            } else {
+                final_graph.shape(node)?
+            }
+            if !b.shape.view_of().eq(expected_shape) { fail heme.Error.IncompatibleCheckpoint }
+            let tensor = read_slot_tensor(st.handle, b.slot, b.shape)?
+            for v in tensor.data() {
+                if !v.is_finite() { fail heme.Error.NonFinite }
+            }
+            vals.push(move tensor)
+        }
+        all_stage_vals.push(move vals)
+    }
+
+    let stage_idx: u64 = 0
+    for vals in move all_stage_vals {
+        if stage_idx < n_inter {
+            inter_graphs[stage_idx].set_state(move vals)?
+        } else {
+            final_graph.set_state(move vals)?
+        }
+        stage_idx += 1
+    }
 }

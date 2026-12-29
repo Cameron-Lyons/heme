@@ -1,0 +1,2703 @@
+/// High-level GPU `Trainer` adapters (`GpuTrainer`) wiring `heme.Trainer` (`fit_custom_closures`)
+/// directly to `Session`, `GpuEma`, `GpuAmpTrainer`, `DistributedSession`,
+/// `Zero1DistributedSession`, `Zero2DistributedSession`, `FsdpSession`, and `PipelineSession`,
+/// enabling LR schedules, `ReduceOnPlateau`, `EarlyStopping`, `BestCheckpointTracker` with
+/// device snapshot/restore, and JSONL/CSV/TensorBoard/ChromeTrace logging seamlessly on GPU.
+namespace heme.cuda
+
+/// Wraps a configured `heme.Trainer` with GPU-native `.fit_*` adapters across single-device,
+/// mixed-precision AMP, EMA, data-parallel, ZeRO-1/2/3 (FSDP), and pipeline-parallel sessions.
+pub struct GpuTrainer {
+    pub trainer: heme.Trainer
+    priv skip_partial: bool
+}
+
+/// Creates a `GpuTrainer` from a `heme.TrainLoopConfig`.
+pub fn GpuTrainer.new(config: heme.TrainLoopConfig) -> GpuTrainer fails { heme.Error } {
+    GpuTrainer {
+        trainer: heme.Trainer.new(config)?,
+        skip_partial: config.skip_partial_batches,
+    }
+}
+
+/// Wraps an already-configured `heme.Trainer` in a `GpuTrainer`.
+pub fn GpuTrainer.from_trainer(move trainer: heme.Trainer) -> GpuTrainer {
+    GpuTrainer { trainer, skip_partial: false }
+}
+
+/// Unwraps the inner `heme.Trainer`.
+pub fn GpuTrainer.into_trainer(move gt: GpuTrainer) -> heme.Trainer {
+    gt.trainer
+}
+
+pub fn GpuTrainer.set_skip_partial_batches(mut gt: GpuTrainer, skip: bool) {
+    gt.skip_partial = skip
+}
+
+// --- Forwarding convenience methods for configuring `heme.Trainer` ---
+
+pub fn GpuTrainer.with_lr_schedule(
+    mut gt: GpuTrainer,
+    schedule: heme.LrSchedule,
+) fails { heme.Error } {
+    gt.trainer.with_lr_schedule(schedule)?
+}
+
+pub fn GpuTrainer.with_extended_lr_schedule(
+    mut gt: GpuTrainer,
+    move schedule: heme.ExtendedLrSchedule,
+) fails { heme.Error } {
+    gt.trainer.with_extended_lr_schedule(move schedule)?
+}
+
+pub fn GpuTrainer.with_sequential_lr_schedule(
+    mut gt: GpuTrainer,
+    move schedule: heme.SequentialLrSchedule,
+) {
+    gt.trainer.with_sequential_lr_schedule(move schedule)
+}
+
+pub fn GpuTrainer.with_plateau_scheduler(mut gt: GpuTrainer, sched: heme.ReduceOnPlateau) {
+    gt.trainer.with_plateau_scheduler(sched)
+}
+
+pub fn GpuTrainer.with_early_stopping(mut gt: GpuTrainer, es: heme.EarlyStopping) {
+    gt.trainer.with_early_stopping(es)
+}
+
+pub fn GpuTrainer.with_checkpoint_tracker(
+    mut gt: GpuTrainer,
+    move tracker: heme.BestCheckpointTracker,
+) {
+    gt.trainer.with_checkpoint_tracker(move tracker)
+}
+
+pub fn GpuTrainer.with_csv_logger(mut gt: GpuTrainer, move csv: heme.CsvLogBuffer) {
+    gt.trainer.with_csv_logger(move csv)
+}
+
+pub fn GpuTrainer.with_tensorboard(mut gt: GpuTrainer, move tb: heme.TensorBoardWriter) {
+    gt.trainer.with_tensorboard(move tb)
+}
+
+pub fn GpuTrainer.with_chrome_trace(mut gt: GpuTrainer, move trace: heme.ChromeTraceBuffer) {
+    gt.trainer.with_chrome_trace(move trace)
+}
+
+pub fn GpuTrainer.history(gt: GpuTrainer) -> view heme.MetricHistory from { gt } {
+    gt.trainer.history()
+}
+
+pub fn GpuTrainer.jsonl_log(gt: GpuTrainer) -> view heme.JsonlLogBuffer from { gt } {
+    gt.trainer.jsonl_log()
+}
+
+pub fn GpuTrainer.csv_log(gt: GpuTrainer) -> Option<view heme.CsvLogBuffer> from { gt } {
+    gt.trainer.csv_log()
+}
+
+pub fn GpuTrainer.tensorboard(gt: GpuTrainer) -> Option<view heme.TensorBoardWriter> from { gt } {
+    gt.trainer.tensorboard()
+}
+
+pub fn GpuTrainer.chrome_trace(gt: GpuTrainer) -> Option<view heme.ChromeTraceBuffer> from { gt } {
+    gt.trainer.chrome_trace()
+}
+
+pub fn GpuTrainer.checkpoint_tracker(
+    gt: GpuTrainer,
+) -> Option<view heme.BestCheckpointTracker> from { gt } {
+    gt.trainer.checkpoint_tracker()
+}
+
+pub fn GpuTrainer.early_stopping(gt: GpuTrainer) -> Option<heme.EarlyStopping> {
+    gt.trainer.early_stopping()
+}
+
+pub fn GpuTrainer.global_step(gt: GpuTrainer) -> u64 { gt.trainer.global_step() }
+pub fn GpuTrainer.epochs_completed(gt: GpuTrainer) -> u64 { gt.trainer.epochs_completed() }
+
+// --- Internal device LR, shape validation, and binary snapshot/restore helpers ---
+
+priv fn gt_read_slot_scalar(handle: u64, slot_id: u64) -> f32 needs { Native } fails { Error } {
+    let scalar: [f32; 1] = [0.0]
+    check_status(Native.read(handle, slot_id, mut scalar))?
+    scalar[0]
+}
+
+priv fn gt_multi_opt_initial_lr(
+    opts: [SurrogateOpt],
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    for opt in opts {
+        if opt.handle != 0 && !opt.lr_slots.is_empty() {
+            return gt_read_slot_scalar(opt.handle, opt.lr_slots[0])?
+        }
+    }
+    fail heme.Error.NoOptimizer
+}
+
+priv fn gt_encode_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+    out.push(((v >> 32) & 0xff).to_u8())
+    out.push(((v >> 40) & 0xff).to_u8())
+    out.push(((v >> 48) & 0xff).to_u8())
+    out.push(((v >> 56) & 0xff).to_u8())
+}
+
+priv fn gt_decode_u64_le(bytes: [u8], off: u64) -> u64 fails { heme.Error } {
+    if off + 8 > bytes.len() { fail .BadCheckpoint }
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (bytes[off + i].to_u64() << (i * 8))
+    }
+    v
+}
+
+priv fn gt_encode_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits = v.to_bits()
+    out.push((bits & 0xff).to_u8())
+    out.push(((bits >> 8) & 0xff).to_u8())
+    out.push(((bits >> 16) & 0xff).to_u8())
+    out.push(((bits >> 24) & 0xff).to_u8())
+}
+
+priv fn gt_decode_f32_le(bytes: [u8], off: u64) -> f32 fails { heme.Error } {
+    if off + 4 > bytes.len() { fail .BadCheckpoint }
+    let bits: u32 = bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+    f32.from_bits(bits)
+}
+
+priv fn gt_encode_vecs(vecs: [Vec<f32>]) -> Vec<u8> {
+    let total_elems: u64 = 0
+    for v in vecs { total_elems += v.len() }
+    let out: Vec<u8> = Vec.with_capacity(12 + vecs.len() * 8 + total_elems * 4)
+    out.push(0x48u8)
+    out.push(0x47u8)
+    out.push(0x50u8)
+    out.push(0x55u8)
+    gt_encode_u64_le(mut out, vecs.len())
+    for v in vecs {
+        gt_encode_u64_le(mut out, v.len())
+        for x in v { gt_encode_f32_le(mut out, x) }
+    }
+    out
+}
+
+priv fn gt_decode_vecs(bytes: [u8], expected_lens: [u64]) -> Vec<Vec<f32>> fails { heme.Error } {
+    if bytes.len() < 12 { fail .BadCheckpoint }
+    if bytes[0] != 0x48u8 || bytes[1] != 0x47u8 || bytes[2] != 0x50u8 || bytes[3] != 0x55u8 {
+        fail .BadCheckpoint
+    }
+    let count = gt_decode_u64_le(bytes, 4)?
+    if count != expected_lens.len() { fail .IncompatibleCheckpoint }
+    let pos: u64 = 12
+    let out: Vec<Vec<f32>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let n = gt_decode_u64_le(bytes, pos)?
+        pos += 8
+        if n != expected_lens[i] { fail .IncompatibleCheckpoint }
+        let row: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let v = gt_decode_f32_le(bytes, pos)?
+            if !v.is_finite() { fail .NonFinite }
+            row.push(v)
+            pos += 4
+        }
+        out.push(move row)
+    }
+    if pos != bytes.len() { fail .BadCheckpoint }
+    out
+}
+
+priv fn gt_collect_plan_param_slots(plan: Plan) -> (Vec<u64>, Vec<u64>) fails { heme.Error } {
+    let slots: Vec<u64> = []
+    let elems: Vec<u64> = []
+    for b in plan.nodes {
+        if b.leaf is .Some(.Parameter) {
+            slots.push(b.slot)
+            elems.push(heme.elements(b.shape)?)
+        }
+    }
+    (move slots, move elems)
+}
+
+priv fn gt_snapshot_handle_slots(
+    handle: u64,
+    slots: [u64],
+    elems: [u64],
+) -> Vec<u8> needs { Native } fails { Error } {
+    let vecs: Vec<Vec<f32>> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        vecs.push(read_slot_vec(handle, slots[i], elems[i])?)
+    }
+    gt_encode_vecs(vecs)
+}
+
+priv fn gt_restore_handle_slots(
+    handles: [u64],
+    slots: [u64],
+    elems: [u64],
+    bytes: [u8],
+) needs { Native } fails { Error, heme.Error } {
+    let vecs = gt_decode_vecs(bytes, elems)?
+    for i in 0..slots.len() {
+        broadcast_to_handles(handles, slots[i], vecs[i])?
+    }
+}
+
+priv fn gt_batch_shape_matches(
+    x: heme.Tensor,
+    y_opt: Option<heme.Tensor>,
+    in_shape: [u64],
+    tgt_shape: Option<Vec<u64>>,
+    skip_partial: bool,
+) -> bool fails { heme.Error } {
+    if !x.shape().eq(in_shape) {
+        if skip_partial { return false }
+        fail .IncompatibleShapes
+    }
+    if tgt_shape is .Some(tsh) {
+        let .Some(yt) = y_opt else { fail .IncompatibleShapes }
+        if !yt.shape().eq(tsh) {
+            if skip_partial { return false }
+            fail .IncompatibleShapes
+        }
+    }
+    true
+}
+
+priv fn gt_shard_batch_matches(
+    x: heme.Tensor,
+    y_opt: Option<heme.Tensor>,
+    shard_in_shape: [u64],
+    shard_tgt_shape: Option<Vec<u64>>,
+    world: u64,
+    skip_partial: bool,
+) -> bool fails { heme.Error } {
+    if x.shape().is_empty() || shard_in_shape.is_empty() { fail .IncompatibleShapes }
+    if x.shape().len() != shard_in_shape.len() { fail .IncompatibleShapes }
+    let expected_b = shard_in_shape[0] * world
+    if x.shape()[0] != expected_b {
+        if skip_partial { return false }
+        fail .IncompatibleShapes
+    }
+    for d in 1..shard_in_shape.len() {
+        if x.shape()[d] != shard_in_shape[d] { fail .IncompatibleShapes }
+    }
+    if shard_tgt_shape is .Some(tsh) {
+        let .Some(yt) = y_opt else { fail .IncompatibleShapes }
+        if yt.shape().len() != tsh.len() || tsh.is_empty() { fail .IncompatibleShapes }
+        if yt.shape()[0] != tsh[0] * world {
+            if skip_partial { return false }
+            fail .IncompatibleShapes
+        }
+        for d in 1..tsh.len() {
+            if yt.shape()[d] != tsh[d] { fail .IncompatibleShapes }
+        }
+    }
+    true
+}
+
+// =========================================================================
+// 1. Single-Device `Session` & `Session + GpuEma` Adapters
+// =========================================================================
+
+priv fn gt_session_initial_lr(s: Session) -> f32 needs { Native } fails { Error, heme.Error } {
+    if s.lr_nodes.is_empty() { fail heme.Error.NoOptimizer }
+    gt_read_slot_scalar(s.handle, slot(s.plan, s.lr_nodes[0]))?
+}
+
+priv fn gt_fit_session_core(
+    mut trainer: heme.Trainer,
+    mut session: Session,
+    mut ema_opt: Option<GpuEma>,
+    eval_with_ema: bool,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+    skip_partial: bool,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (heme.EpochSummary) -> bool fails E,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
+    let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
+    let in_shape = plan_lookup(session.plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(session.plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let (param_slots, param_elems) = gt_collect_plan_param_slots(session.plan)?
+    let cur_lr = gt_session_initial_lr(session)?
+    let ema_swapped = false
+    let eval_ready_seed: Option<u64> = .None
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_batch_shape_matches(
+                                    bx, by, in_shape, tgt_shape, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                session.assign(input_node, bx)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    session.assign(tn, yt)?
+                                }
+                                let step_loss = session.train_step()?
+                                if move ema_opt.take() is .Some(e) {
+                                    defer { ema_opt = .Some(move e) }
+                                    e.update(session)?
+                                }
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss: step_loss,
+                                    did_update: true,
+                                    skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_batch_shape_matches(
+                                            bx, by, in_shape, tgt_shape, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        session.assign(input_node, bx)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            session.assign(tn, yt)?
+                                        }
+                                        session.forward_to(loss_node)?
+                                        let val = session.read(loss_node)?.item()?
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            session.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => {
+                                    if ema_swapped {
+                                        if move ema_opt.take() is .Some(e) {
+                                            defer { ema_opt = .Some(move e) }
+                                            ema_swapped = false
+                                            e.restore(mut session)?
+                                        }
+                                    }
+                                    session.train()?
+                                }
+                                .Eval => {
+                                    session.eval()?
+                                    if eval_with_ema && !ema_swapped {
+                                        if move ema_opt.take() is .Some(e) {
+                                            defer { ema_opt = .Some(move e) }
+                                            e.apply_to(mut session)?
+                                            ema_swapped = true
+                                        }
+                                    }
+                                }
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_snapshot_handle_slots(
+                                session.handle, param_slots, param_elems,
+                            )?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            let handles: [u64; 1] = [session.handle]
+                            session.ready = 0
+                            gt_restore_handle_slots(handles, param_slots, param_elems, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        on_step,
+        on_epoch,
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+/// Trains a single-device GPU `Session` via `heme.Trainer`.
+pub fn GpuTrainer.fit_session(
+    mut gt: GpuTrainer,
+    mut session: Session,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
+    let no_ema: Option<GpuEma> = .None
+    gt_fit_session_core(
+        mut gt.trainer, mut session, mut no_ema, false, input_node, target_node,
+        mut train_loader, mut eval_loader, gt.skip_partial,
+        { _, _, _ => {} }, { _ => true },
+    )?
+}
+
+/// Trains a single-device GPU `Session` via `heme.Trainer` with step and epoch callbacks.
+pub fn GpuTrainer.fit_session_with_callbacks(
+    mut gt: GpuTrainer,
+    mut session: Session,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (heme.EpochSummary) -> bool fails E,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
+    let no_ema: Option<GpuEma> = .None
+    gt_fit_session_core(
+        mut gt.trainer, mut session, mut no_ema, false, input_node, target_node,
+        mut train_loader, mut eval_loader, gt.skip_partial, on_step, on_epoch,
+    )?
+}
+
+/// Trains a single-device GPU `Session` with `GpuEma` shadow weights updated every step
+/// and optionally swapped onto device for evaluation (`eval_with_ema`).
+pub fn GpuTrainer.fit_session_with_ema(
+    mut gt: GpuTrainer,
+    mut session: Session,
+    move ema: GpuEma,
+    eval_with_ema: bool,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> (Vec<heme.EpochSummary>, GpuEma) needs { Native } fails { Error, heme.Error } {
+    let ema_box: Option<GpuEma> = .Some(move ema)
+    let sums = gt_fit_session_core(
+        mut gt.trainer, mut session, mut ema_box, eval_with_ema, input_node, target_node,
+        mut train_loader, mut eval_loader, gt.skip_partial,
+        { _, _, _ => {} }, { _ => true },
+    )?
+    let .Some(out_ema) = move ema_box else { fail Error.InvalidPlan }
+    (move sums, move out_ema)
+}
+
+// =========================================================================
+// 2. Mixed-Precision `GpuAmpTrainer` Adapter
+// =========================================================================
+
+/// Trains a mixed-precision `GpuAmpTrainer` via `heme.Trainer`, handling dynamic `GradScaler`
+/// overflow skips (`did_update`, `skipped`), unscaled `eval_loss_node` evaluation, LR schedules,
+/// `EarlyStopping`, `BestCheckpointTracker`, and logging.
+pub fn GpuTrainer.fit_amp(
+    mut gt: GpuTrainer,
+    mut amp: GpuAmpTrainer,
+    eval_loss_node: heme.Node,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
+    gt.fit_amp_with_callbacks(
+        mut amp, eval_loss_node, input_node, target_node,
+        mut train_loader, mut eval_loader,
+        { _, _, _ => {} }, { _ => true },
+    )?
+}
+
+pub fn GpuTrainer.fit_amp_with_callbacks(
+    mut gt: GpuTrainer,
+    mut amp: GpuAmpTrainer,
+    eval_loss_node: heme.Node,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+    on_step: (u64, f32, f32) -> () fails E,
+    on_epoch: (heme.EpochSummary) -> bool fails E,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
+    let _ = plan_lookup(amp.session.plan, eval_loss_node)?
+    let in_shape = plan_lookup(amp.session.plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(amp.session.plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let (param_slots, param_elems) = gt_collect_plan_param_slots(amp.session.plan)?
+    let cur_lr = gt_session_initial_lr(amp.session)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_batch_shape_matches(
+                                    bx, by, in_shape, tgt_shape, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                amp.assign(input_node, bx)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    amp.assign(tn, yt)?
+                                }
+                                let out = amp.step()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss: out.loss,
+                                    did_update: out.stepped,
+                                    skipped: !out.loss.is_finite(),
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_batch_shape_matches(
+                                            bx, by, in_shape, tgt_shape, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        amp.assign(input_node, bx)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            amp.assign(tn, yt)?
+                                        }
+                                        amp.forward_to(eval_loss_node)?
+                                        let val = amp.read(eval_loss_node)?.item()?
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            amp.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => amp.train()?
+                                .Eval => amp.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_snapshot_handle_slots(
+                                amp.session.handle, param_slots, param_elems,
+                            )?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            let handles: [u64; 1] = [amp.session.handle]
+                            amp.session.ready = 0
+                            gt_restore_handle_slots(handles, param_slots, param_elems, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        on_step,
+        on_epoch,
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+// =========================================================================
+// 3. Multi-Device `DistributedSession` Adapters (Sequential & Parallel)
+// =========================================================================
+
+priv fn gt_dist_initial_lr(s: DistributedSession) -> f32 needs { Native } fails { Error, heme.Error } {
+    match s.mode {
+        .ModelAverage => {
+            if s.lr_nodes.is_empty() { fail heme.Error.NoOptimizer }
+            gt_read_slot_scalar(s.handles[0], slot(s.plan, s.lr_nodes[0]))?
+        }
+        .GradAllReduce => {
+            if s.opt.handle == 0 || s.opt.lr_slots.is_empty() { fail heme.Error.NoOptimizer }
+            gt_read_slot_scalar(s.opt.handle, s.opt.lr_slots[0])?
+        }
+    }
+}
+
+priv fn gt_dist_snapshot(
+    s: DistributedSession,
+    param_slots: [u64],
+    param_elems: [u64],
+) -> Vec<u8> needs { Native } fails { Error } {
+    gt_snapshot_handle_slots(s.handles[0], param_slots, param_elems)?
+}
+
+priv fn gt_dist_restore(
+    mut s: DistributedSession,
+    param_slots: [u64],
+    param_elems: [u64],
+    bytes: [u8],
+) needs { Native } fails { Error, heme.Error } {
+    let vecs = gt_decode_vecs(bytes, param_elems)?
+    reset_ready(mut s.ready.view_of_mut())
+    for i in 0..param_slots.len() {
+        broadcast_to_handles(s.handles, param_slots[i], vecs[i])?
+    }
+    if s.mode is .GradAllReduce && s.opt.handle != 0 {
+        for pi in 0..s.param_nodes.len() {
+            let p_slot = slot(s.plan, s.param_nodes[pi])
+            for k in 0..param_slots.len() {
+                if param_slots[k] == p_slot {
+                    check_status(Native.write(s.opt.handle, s.opt.param_slots[pi], vecs[k]))?
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn gt_dist_eval_mean_loss(
+    mut s: DistributedSession,
+    loss_node: heme.Node,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let shards = s.forward_shards(loss_node)?
+    let sum: f64 = 0.0
+    for sh in shards { sum += sh.item()?.to_f64() }
+    (sum / shards.len().to_f64()).to_f32()
+}
+
+/// Trains a multi-device `DistributedSession` (`GradAllReduce` or `ModelAverage`) via
+/// `heme.Trainer`, automatically sharding each `DataLoader` batch across `world_size` devices.
+pub fn GpuTrainer.fit_distributed(
+    mut gt: GpuTrainer,
+    mut dist: DistributedSession,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
+    let .Some(loss_node) = dist.loss else { fail heme.Error.NoOptimizer }
+    let world = dist.world_size()
+    let in_shape = plan_lookup(dist.plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(dist.plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let (param_slots, param_elems) = gt_collect_plan_param_slots(dist.plan)?
+    let cur_lr = gt_dist_initial_lr(dist)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                dist.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    dist.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = dist.train_step()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        dist.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            dist.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let val = gt_dist_eval_mean_loss(mut dist, loss_node)?
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            dist.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => dist.train()?
+                                .Eval => dist.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_dist_snapshot(dist, param_slots, param_elems)?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_dist_restore(mut dist, param_slots, param_elems, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+/// Trains a multi-device `DistributedSession` using concurrent `train_step_parallel` via
+/// `std.tasks.Tasks` and `heme.Trainer`.
+pub fn GpuTrainer.fit_distributed_parallel(
+    mut gt: GpuTrainer,
+    mut dist: DistributedSession,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let .Some(loss_node) = dist.loss else { fail heme.Error.NoOptimizer }
+    let world = dist.world_size()
+    let in_shape = plan_lookup(dist.plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(dist.plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let (param_slots, param_elems) = gt_collect_plan_param_slots(dist.plan)?
+    let cur_lr = gt_dist_initial_lr(dist)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                dist.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    dist.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = dist.train_step_parallel()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        dist.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            dist.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let shards = dist.forward_shards_parallel(loss_node)?
+                                        let sum: f64 = 0.0
+                                        for sh in shards { sum += sh.item()?.to_f64() }
+                                        let val = (sum / shards.len().to_f64()).to_f32()
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            dist.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => dist.train()?
+                                .Eval => dist.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_dist_snapshot(dist, param_slots, param_elems)?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_dist_restore(mut dist, param_slots, param_elems, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+// =========================================================================
+// 4. ZeRO Stage 1 (`Zero1DistributedSession`) Adapters (Sequential & Parallel)
+// =========================================================================
+
+priv fn gt_zero1_restore(
+    mut z1: Zero1DistributedSession,
+    bytes: [u8],
+) needs { Native } fails { Error, heme.Error } {
+    let vecs = gt_decode_vecs(bytes, z1.param_elems)?
+    reset_ready(mut z1.ready.view_of_mut())
+    for pi in 0..z1.param_nodes.len() {
+        let p_slot = slot(z1.plan, z1.param_nodes[pi])
+        broadcast_to_handles(z1.handles, p_slot, vecs[pi])?
+        let owner = z1.param_owner[pi]
+        if z1.opts[owner].handle != 0 {
+            check_status(Native.write(z1.opts[owner].handle, z1.param_opt_slot[pi], vecs[pi]))?
+        }
+    }
+}
+
+priv fn gt_zero1_eval_mean_loss(
+    z1: Zero1DistributedSession,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let step = plan_lookup(z1.plan, z1.loss)?
+    seq_forward_mean_loss(z1.handles, step.prefix, step.slot)?
+}
+
+/// Trains a `Zero1DistributedSession` via `heme.Trainer`.
+pub fn GpuTrainer.fit_zero1(
+    mut gt: GpuTrainer,
+    mut z1: Zero1DistributedSession,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
+    let world = z1.world_size()
+    let in_shape = plan_lookup(z1.plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(z1.plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let param_slots = [slot(z1.plan, n) for n in z1.param_nodes]
+    let cur_lr = gt_multi_opt_initial_lr(z1.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                z1.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    z1.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = z1.train_step()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        z1.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            z1.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let val = gt_zero1_eval_mean_loss(z1)?
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            z1.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => z1.train()?
+                                .Eval => z1.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_snapshot_handle_slots(
+                                z1.handles[0], param_slots, z1.param_elems,
+                            )?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_zero1_restore(mut z1, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+/// Trains a `Zero1DistributedSession` via `heme.Trainer` using concurrent `train_step_parallel`.
+pub fn GpuTrainer.fit_zero1_parallel(
+    mut gt: GpuTrainer,
+    mut z1: Zero1DistributedSession,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let world = z1.world_size()
+    let in_shape = plan_lookup(z1.plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(z1.plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let param_slots = [slot(z1.plan, n) for n in z1.param_nodes]
+    let cur_lr = gt_multi_opt_initial_lr(z1.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                z1.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    z1.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = z1.train_step_parallel()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        z1.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            z1.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let step = plan_lookup(z1.plan, z1.loss)?
+                                        let val = par_forward_mean_loss(
+                                            z1.handles, step.prefix, step.slot,
+                                        )?
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            z1.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => z1.train()?
+                                .Eval => z1.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_snapshot_handle_slots(
+                                z1.handles[0], param_slots, z1.param_elems,
+                            )?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_zero1_restore(mut z1, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+// =========================================================================
+// 5. ZeRO Stage 2 (`Zero2DistributedSession`) Adapters (Sequential & Parallel)
+// =========================================================================
+
+priv fn gt_zero2_restore(
+    mut z2: Zero2DistributedSession,
+    bytes: [u8],
+) needs { Native } fails { Error, heme.Error } {
+    let vecs = gt_decode_vecs(bytes, z2.param_elems)?
+    reset_ready(mut z2.ready.view_of_mut())
+    for pi in 0..z2.param_fwd_slots.len() {
+        broadcast_to_handles(z2.fwd_handles, z2.param_fwd_slots[pi], vecs[pi])?
+        let owner = z2.param_owner[pi]
+        if z2.opts[owner].handle != 0 {
+            check_status(Native.write(z2.opts[owner].handle, z2.param_opt_slot[pi], vecs[pi]))?
+        }
+    }
+}
+
+/// Trains a `Zero2DistributedSession` via `heme.Trainer`.
+pub fn GpuTrainer.fit_zero2(
+    mut gt: GpuTrainer,
+    mut z2: Zero2DistributedSession,
+    loss_node: heme.Node,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
+    let _ = plan_lookup(z2.fwd_plan, loss_node)?
+    let world = z2.world_size()
+    let in_shape = plan_lookup(z2.fwd_plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(z2.fwd_plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let cur_lr = gt_multi_opt_initial_lr(z2.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                z2.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    z2.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = z2.train_step()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        z2.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            z2.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let shards = z2.forward_shards(loss_node)?
+                                        let sum: f64 = 0.0
+                                        for sh in shards { sum += sh.item()?.to_f64() }
+                                        let val = (sum / shards.len().to_f64()).to_f32()
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            z2.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => z2.train()?
+                                .Eval => z2.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_snapshot_handle_slots(
+                                z2.fwd_handles[0], z2.param_fwd_slots, z2.param_elems,
+                            )?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_zero2_restore(mut z2, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+/// Trains a `Zero2DistributedSession` via `heme.Trainer` using concurrent `train_step_parallel`.
+pub fn GpuTrainer.fit_zero2_parallel(
+    mut gt: GpuTrainer,
+    mut z2: Zero2DistributedSession,
+    loss_node: heme.Node,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let _ = plan_lookup(z2.fwd_plan, loss_node)?
+    let world = z2.world_size()
+    let in_shape = plan_lookup(z2.fwd_plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(z2.fwd_plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let cur_lr = gt_multi_opt_initial_lr(z2.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                z2.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    z2.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = z2.train_step_parallel()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        z2.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            z2.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let shards = z2.forward_shards_parallel(loss_node)?
+                                        let sum: f64 = 0.0
+                                        for sh in shards { sum += sh.item()?.to_f64() }
+                                        let val = (sum / shards.len().to_f64()).to_f32()
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            z2.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => z2.train()?
+                                .Eval => z2.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_snapshot_handle_slots(
+                                z2.fwd_handles[0], z2.param_fwd_slots, z2.param_elems,
+                            )?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_zero2_restore(mut z2, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+// =========================================================================
+// 6. ZeRO Stage 3 / FSDP (`FsdpSession`) Adapters (Sequential & Parallel)
+// =========================================================================
+
+priv fn gt_fsdp_snapshot(s: FsdpSession) -> Vec<u8> needs { Native } fails { Error } {
+    let vecs: Vec<Vec<f32>> = []
+    for u in s.units {
+        for pi in 0..u.param_elems.len() {
+            let owner = u.param_owner[pi]
+            vecs.push(read_slot_vec(
+                s.opts[owner].handle, u.param_opt_slot[pi], u.param_elems[pi],
+            )?)
+        }
+    }
+    gt_encode_vecs(vecs)
+}
+
+priv fn gt_fsdp_restore(
+    s: FsdpSession,
+    bytes: [u8],
+) needs { Native } fails { Error, heme.Error } {
+    let expected: Vec<u64> = []
+    for u in s.units {
+        for elems in u.param_elems { expected.push(elems) }
+    }
+    let vecs = gt_decode_vecs(bytes, expected)?
+    let cursor: u64 = 0
+    for u in s.units {
+        for pi in 0..u.param_elems.len() {
+            let owner = u.param_owner[pi]
+            check_status(Native.write(
+                s.opts[owner].handle, u.param_opt_slot[pi], vecs[cursor],
+            ))?
+            cursor += 1
+        }
+    }
+}
+
+/// Trains a whole-graph `FsdpSession` (ZeRO Stage 3) via `heme.Trainer`.
+pub fn GpuTrainer.fit_fsdp(
+    mut gt: GpuTrainer,
+    mut fsdp: FsdpSession,
+    loss_node: heme.Node,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
+    if fsdp.units.len() != 1 { fail heme.Error.InvalidHyperparameter }
+    let _ = plan_lookup(fsdp.units[0].plan, loss_node)?
+    let world = fsdp.world_size()
+    let in_shape = plan_lookup(fsdp.units[0].plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(fsdp.units[0].plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let cur_lr = gt_multi_opt_initial_lr(fsdp.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                fsdp.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    fsdp.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = fsdp.train_step()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        fsdp.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            fsdp.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let shards = fsdp.forward_shards(loss_node)?
+                                        let sum: f64 = 0.0
+                                        for sh in shards { sum += sh.item()?.to_f64() }
+                                        let val = (sum / shards.len().to_f64()).to_f32()
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            fsdp.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => fsdp.train()
+                                .Eval => fsdp.eval()
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_fsdp_snapshot(fsdp)?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_fsdp_restore(fsdp, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+/// Trains a whole-graph `FsdpSession` via `heme.Trainer` using concurrent `train_step_parallel`.
+pub fn GpuTrainer.fit_fsdp_parallel(
+    mut gt: GpuTrainer,
+    mut fsdp: FsdpSession,
+    loss_node: heme.Node,
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    if fsdp.units.len() != 1 { fail heme.Error.InvalidHyperparameter }
+    let _ = plan_lookup(fsdp.units[0].plan, loss_node)?
+    let world = fsdp.world_size()
+    let in_shape = plan_lookup(fsdp.units[0].plan, input_node)?.shape.clone()
+    let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
+        .Some(plan_lookup(fsdp.units[0].plan, tn)?.shape.clone())
+    } else {
+        .None
+    }
+    let cur_lr = gt_multi_opt_initial_lr(fsdp.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                if !gt_shard_batch_matches(
+                                    bx, by, in_shape, tgt_shape, world, skip_partial,
+                                )? {
+                                    continue
+                                }
+                                fsdp.assign_shards(input_node, bx.chunk(0, world)?)?
+                                if target_node is .Some(tn) {
+                                    let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                    fsdp.assign_shards(tn, yt.chunk(0, world)?)?
+                                }
+                                let loss = fsdp.train_step_parallel()?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        if !gt_shard_batch_matches(
+                                            bx, by, in_shape, tgt_shape, world, skip_partial,
+                                        )? {
+                                            continue
+                                        }
+                                        fsdp.assign_shards(input_node, bx.chunk(0, world)?)?
+                                        if target_node is .Some(tn) {
+                                            let .Some(yt) = by else {
+                                                fail heme.Error.IncompatibleShapes
+                                            }
+                                            fsdp.assign_shards(tn, yt.chunk(0, world)?)?
+                                        }
+                                        let shards = fsdp.forward_shards_parallel(loss_node)?
+                                        let sum: f64 = 0.0
+                                        for sh in shards { sum += sh.item()?.to_f64() }
+                                        let val = (sum / shards.len().to_f64()).to_f32()
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            fsdp.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => fsdp.train()
+                                .Eval => fsdp.eval()
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_fsdp_snapshot(fsdp)?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_fsdp_restore(fsdp, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+// =========================================================================
+// 7. Pipeline Parallel (`PipelineSession`) Adapters (Sequential & Parallel)
+// =========================================================================
+
+priv fn gt_pipeline_snapshot(p: PipelineSession) -> Vec<u8> needs { Native } fails { Error } {
+    let vecs: Vec<Vec<f32>> = []
+    for st in p.stages {
+        for pi in 0..st.param_slots.len() {
+            vecs.push(read_slot_vec(st.handle, st.param_slots[pi], st.param_elems[pi])?)
+        }
+    }
+    gt_encode_vecs(vecs)
+}
+
+priv fn gt_pipeline_restore(
+    p: PipelineSession,
+    bytes: [u8],
+) needs { Native } fails { Error, heme.Error } {
+    let expected: Vec<u64> = []
+    for st in p.stages {
+        for elems in st.param_elems { expected.push(elems) }
+    }
+    let vecs = gt_decode_vecs(bytes, expected)?
+    let cursor: u64 = 0
+    for k in 0..p.stages.len() {
+        let st = p.stages[k]
+        for pi in 0..st.param_slots.len() {
+            check_status(Native.write(st.handle, st.param_slots[pi], vecs[cursor]))?
+            if p.opts[k].handle != 0 {
+                check_status(Native.write(p.opts[k].handle, p.opts[k].param_slots[pi], vecs[cursor]))?
+            }
+            cursor += 1
+        }
+    }
+}
+
+priv fn gt_pipeline_eval_loss(
+    mut p: PipelineSession,
+    input_micros: [heme.Tensor],
+    target_micros: [heme.Tensor],
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    validate_pipeline_micros(p, input_micros, target_micros)?
+    let n_stages = p.stages.len()
+    let last = n_stages - 1
+    let loss_sum: f64 = 0.0
+    let scalar: [f32; 1] = [0.0]
+    for m in 0..input_micros.len() {
+        check_status(Native.write(p.stages[0].handle, p.stages[0].input_slot, input_micros[m].data()))?
+        for k in 0..n_stages {
+            let st = p.stages[k]
+            if k == last {
+                if st.target_slot is .Some(tslot) {
+                    check_status(Native.write(st.handle, tslot, target_micros[m].data()))?
+                }
+                check_status(Native.forward(st.handle, st.fwd_prefix))?
+                if st.loss_slot is .Some(lslot) {
+                    check_status(Native.read(st.handle, lslot, mut scalar))?
+                    if !scalar[0].is_finite() { fail Error.NonFinite }
+                    loss_sum += scalar[0].to_f64()
+                }
+            } else {
+                check_status(Native.forward(st.handle, st.output_prefix))?
+                let next_st = p.stages[k + 1]
+                let used = pipe_p2p_send_recv_seq(
+                    p.pg, k, st.handle, st.output_slot,
+                    k + 1, next_st.handle, next_st.input_slot,
+                )?
+                if used {
+                    p.p2p_transfer_count += 1
+                } else {
+                    let act = read_slot_vec(st.handle, st.output_slot, st.output_elems)?
+                    check_status(Native.write(next_st.handle, next_st.input_slot, act))?
+                }
+            }
+        }
+    }
+    (loss_sum / input_micros.len().to_f64()).to_f32()
+}
+
+priv fn gt_pipeline_micro_count(
+    p: PipelineSession,
+    bx: heme.Tensor,
+    by_opt: Option<heme.Tensor>,
+    skip_partial: bool,
+) -> Option<u64> fails { heme.Error } {
+    let .Some(by) = by_opt else { fail .IncompatibleShapes }
+    let micro_in = p.stages[0].input_shape
+    let micro_tgt = p.stages[p.stages.len() - 1].target_shape
+    if micro_in.is_empty() || micro_tgt.is_empty() { fail .IncompatibleShapes }
+    if bx.shape().len() != micro_in.len() || by.shape().len() != micro_tgt.len() {
+        fail .IncompatibleShapes
+    }
+    for d in 1..micro_in.len() {
+        if bx.shape()[d] != micro_in[d] { fail .IncompatibleShapes }
+    }
+    for d in 1..micro_tgt.len() {
+        if by.shape()[d] != micro_tgt[d] { fail .IncompatibleShapes }
+    }
+    if bx.shape()[0] % micro_in[0] != 0 || by.shape()[0] % micro_tgt[0] != 0 {
+        if skip_partial { return .None }
+        fail .IncompatibleShapes
+    }
+    let m_x = bx.shape()[0] / micro_in[0]
+    let m_y = by.shape()[0] / micro_tgt[0]
+    if m_x == 0 || m_x != m_y {
+        if skip_partial { return .None }
+        fail .IncompatibleShapes
+    }
+    .Some(m_x)
+}
+
+/// Trains a `PipelineSession` via `heme.Trainer` sequentially.
+pub fn GpuTrainer.fit_pipeline(
+    mut gt: GpuTrainer,
+    mut pipe: PipelineSession,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
+    let cur_lr = gt_multi_opt_initial_lr(pipe.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                let .Some(n_micro) = gt_pipeline_micro_count(
+                                    pipe, bx, by, skip_partial,
+                                )? else {
+                                    continue
+                                }
+                                let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                let loss = pipe.train_step(
+                                    bx.chunk(0, n_micro)?, yt.chunk(0, n_micro)?,
+                                )?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        let .Some(n_micro) = gt_pipeline_micro_count(
+                                            pipe, bx, by, skip_partial,
+                                        )? else {
+                                            continue
+                                        }
+                                        let .Some(yt) = by else {
+                                            fail heme.Error.IncompatibleShapes
+                                        }
+                                        let val = gt_pipeline_eval_loss(
+                                            mut pipe, bx.chunk(0, n_micro)?, yt.chunk(0, n_micro)?,
+                                        )?
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            pipe.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => pipe.train()?
+                                .Eval => pipe.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_pipeline_snapshot(pipe)?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_pipeline_restore(pipe, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}
+
+/// Trains a `PipelineSession` via `heme.Trainer` using concurrent multi-stage overlap
+/// (`train_step_parallel` across `std.tasks.Tasks` threads).
+pub fn GpuTrainer.fit_pipeline_parallel(
+    mut gt: GpuTrainer,
+    mut pipe: PipelineSession,
+    mut train_loader: heme.DataLoader,
+    mut eval_loader: Option<heme.DataLoader>,
+) -> Vec<heme.EpochSummary> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let cur_lr = gt_multi_opt_initial_lr(pipe.opts)?
+    let eval_ready_seed: Option<u64> = .None
+    let skip_partial = gt.skip_partial
+    let gpu_err: Option<Error> = .None
+
+    let sums = try {
+        gt.trainer.fit_custom_closures(
+        { op =>
+            try {
+                try {
+                    match op {
+                        .BeginEpoch { seed, .. } => {
+                            let rng = std.rand.seeded(seed)
+                            train_loader.reset(mut rng)
+                            eval_ready_seed = .None
+                            let nb = train_loader.num_batches()
+                            if nb == 0 { fail heme.Error.EmptyAxis(0) }
+                            heme.CustomBackendReply.Count(nb)
+                        }
+                        .TrainBatch(_) => {
+                            let reply: heme.CustomBackendReply = loop {
+                                let .Some((bx, by)) = train_loader.next_batch() else {
+                                    break .Step(.None)
+                                }
+                                let .Some(n_micro) = gt_pipeline_micro_count(
+                                    pipe, bx, by, skip_partial,
+                                )? else {
+                                    continue
+                                }
+                                let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
+                                let loss = pipe.train_step_parallel(
+                                    bx.chunk(0, n_micro)?, yt.chunk(0, n_micro)?,
+                                )?
+                                break .Step(.Some(heme.TrainStepResult {
+                                    loss, did_update: true, skipped: false,
+                                }))
+                            }
+                            reply
+                        }
+                        .EvalBatch { seed, .. } => {
+                            let reply: heme.CustomBackendReply =
+                                if move eval_loader.take() is .Some(ev) {
+                                    defer { eval_loader = .Some(move ev) }
+                                    if eval_ready_seed != .Some(seed) {
+                                        let erng = std.rand.seeded(seed)
+                                        ev.reset(mut erng)
+                                        eval_ready_seed = .Some(seed)
+                                    }
+                                    loop {
+                                        let .Some((bx, by)) = ev.next_batch() else {
+                                            break .EvalLoss(.None)
+                                        }
+                                        let .Some(n_micro) = gt_pipeline_micro_count(
+                                            pipe, bx, by, skip_partial,
+                                        )? else {
+                                            continue
+                                        }
+                                        let .Some(yt) = by else {
+                                            fail heme.Error.IncompatibleShapes
+                                        }
+                                        let val = gt_pipeline_eval_loss(
+                                            mut pipe, bx.chunk(0, n_micro)?, yt.chunk(0, n_micro)?,
+                                        )?
+                                        break .EvalLoss(.Some(val))
+                                    }
+                                } else {
+                                    .EvalLoss(.None)
+                                }
+                            reply
+                        }
+                        .SetLr(lr) => {
+                            pipe.set_lr(lr)?
+                            cur_lr = lr
+                            heme.CustomBackendReply.Ok
+                        }
+                        .GetLr => heme.CustomBackendReply.Lr(cur_lr)
+                        .SetMode(mode) => {
+                            match mode {
+                                .Train => pipe.train()?
+                                .Eval => pipe.eval()?
+                            }
+                            heme.CustomBackendReply.Ok
+                        }
+                        .Checkpoint => {
+                            let bytes = gt_pipeline_snapshot(pipe)?
+                            heme.CustomBackendReply.Bytes(move bytes)
+                        }
+                        .Restore(bytes) => {
+                            gt_pipeline_restore(pipe, bytes)?
+                            heme.CustomBackendReply.Ok
+                        }
+                    }
+                } catch {
+                    Error.NonFinite => {
+                        gpu_err = .Some(.NonFinite)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.InvalidPlan => {
+                        gpu_err = .Some(.InvalidPlan)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Runtime(code) => {
+                        gpu_err = .Some(.Runtime(code))
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Allocation => {
+                        gpu_err = .Some(.Allocation)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Blas => {
+                        gpu_err = .Some(.Blas)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.NoDevice => {
+                        gpu_err = .Some(.NoDevice)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.Load => {
+                        gpu_err = .Some(.Load)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.IncompatibleBackend => {
+                        gpu_err = .Some(.IncompatibleBackend)
+                        fail heme.Error.BadFormat
+                    }
+                    Error.RankLimit(k) => {
+                        gpu_err = .Some(.RankLimit(k))
+                        fail heme.Error.BadFormat
+                    }
+                    _ => ?
+                }
+            }
+        },
+        { _, _, _ => {} },
+        { _ => true },
+    )?
+    } catch {
+        heme.Error.BadFormat => {
+            if gpu_err is .Some(ge) { fail ge }
+            fail heme.Error.BadFormat
+        }
+        _ => ?
+    }
+    sums
+}

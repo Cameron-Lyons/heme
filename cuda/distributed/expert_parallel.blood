@@ -1,0 +1,898 @@
+/// Expert Parallelism (`ExpertParallelMoeSession`) for `heme.cuda`:
+/// distributes `E / W` MoE experts (`SwiGlu` or `Mlp`) per device across `W` devices
+/// (`E % W == 0`), executing:
+/// 1. Device-side router gating (`x @ W_router -> softmax`), top-k selection, and Switch/GShard `aux_loss`.
+/// 2. Device-side `AllToAll` token-to-expert dispatch (`FlatCollectiveBuf` / `Native.collective_alltoall`).
+/// 3. Native ABI v4 `HE_GROUPED_GEMM` (`OP_GROUPED_GEMM`) local expert execution on each device `r`.
+/// 4. Reverse device-side `AllToAll` + top-k weighted output combination.
+namespace heme.cuda
+
+/// Execution telemetry returned by `ExpertParallelMoeSession.forward_with_stats`.
+@derive(Copy, Eq, Show)
+pub struct EpMoeStats {
+    pub num_tokens: u64
+    pub num_experts: u64
+    pub world_size: u64
+    pub experts_per_rank: u64
+    pub top_k: u64
+    pub total_dispatched: u64
+    pub active_experts: u64
+    pub alltoall_capacity_per_pair: u64
+}
+
+@derive(Copy)
+priv struct EpScoredExpert {
+    priv prob: f32
+    priv expert: u64
+}
+
+priv fn ep_cmp_scored_desc(a: EpScoredExpert, b: EpScoredExpert) -> std.Ordering {
+    if a.prob > b.prob {
+        .Less
+    } else if a.prob < b.prob {
+        .Greater
+    } else if a.expert < b.expert {
+        .Less
+    } else if a.expert > b.expert {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn ep_encode_i32_le(vals: [i32]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(vals.len() * 4)
+    for v in vals { bytes.push_u32_le(v.cast_unsigned()) }
+    bytes
+}
+
+priv fn ep_validate_config(
+    config: heme.MoeConfig,
+    world: u64,
+    max_tokens: u64,
+) fails { heme.Error } {
+    if config.dim == 0
+        || config.hidden_dim == 0
+        || config.num_experts == 0
+        || config.num_experts % world != 0
+        || config.top_k == 0
+        || config.top_k > config.num_experts
+        || max_tokens == 0
+        || !config.aux_loss_weight.is_finite()
+        || config.aux_loss_weight < 0.0 {
+        fail .InvalidHyperparameter
+    }
+}
+
+priv fn ep_pack_rank_weights(
+    tensors: [heme.Tensor],
+    start: u64,
+    count: u64,
+    expected_shape: [u64],
+) -> Vec<f32> fails { heme.Error } {
+    let per = heme.elements(expected_shape)?
+    let out: Vec<f32> = Vec.with_capacity(count * per)
+    for i in 0..count {
+        let t = tensors[start + i]
+        if !t.shape().eq(expected_shape) { fail .IncompatibleShapes }
+        for v in t.data() { out.push(v) }
+    }
+    out
+}
+
+priv fn ep_pack_rank_biases(
+    biases: [Option<heme.Tensor>],
+    start: u64,
+    count: u64,
+    width: u64,
+) -> Vec<f32> fails { heme.Error } {
+    let out: Vec<f32> = Vec.with_capacity(count * width)
+    for i in 0..count {
+        match biases[start + i] {
+            .Some(b) => {
+                if !b.shape().eq([width]) { fail .IncompatibleShapes }
+                for v in b.data() { out.push(v) }
+            }
+            .None => {
+                for _ in 0..width { out.push(0.0f32) }
+            }
+        }
+    }
+    out
+}
+
+priv fn ep_open_swiglu_expert_handle(
+    path: str,
+    device: i32,
+    options: SessionOptions,
+    e_local: u64,
+    t_cap: u64,
+    dim: u64,
+    hidden_dim: u64,
+    w_gate: [f32],
+    w_up: [f32],
+    w_down: [f32],
+) -> u64 needs { Native } fails { Error } {
+    // 10-slot native ABI v4 HE_GROUPED_GEMM SwiGLU expert program on `device`:
+    // 0: x_local [T_cap, D], 1: w_gate [E_local, D, H], 2: w_up [E_local, D, H],
+    // 3: w_down [E_local, H, D], 4: offsets [E_local + 1] (I32),
+    // 5: gate_pre = GROUPED_GEMM(0, 1, 4), 6: gate = SILU(5),
+    // 7: up = GROUPED_GEMM(0, 2, 4), 8: hidden = MUL(6, 7),
+    // 9: out = GROUPED_GEMM(8, 3, 4).
+    let h = open_native(path, device, 10)?
+    errdefer Native.close(h)
+    apply_options(h, options)?
+
+    let x_zeros = Vec.filled(t_cap * dim, 0.0f32)
+    let off_zeros = ep_encode_i32_le(Vec.filled(e_local + 1, 0i32))
+    let dims_e: [u64; 16] = [e_local, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    check_status(Native.append(h, Spec { count: t_cap * dim }, x_zeros))?
+    check_status(Native.append(h, Spec { count: e_local * dim * hidden_dim }, w_gate))?
+    check_status(Native.append(h, Spec { count: e_local * dim * hidden_dim }, w_up))?
+    check_status(Native.append(h, Spec { count: e_local * hidden_dim * dim }, w_down))?
+    check_status(Native.append_typed(
+        h,
+        Spec { count: e_local + 1, dtype: DTYPE_I32.to_u64() },
+        off_zeros,
+    ))?
+
+    // Slot 5: gate_pre = X @ W_gate (flags = 0 -> [E_local, D, H])
+    check_status(Native.append(h, Spec {
+        op: OP_GROUPED_GEMM,
+        a: 0,
+        b: 1,
+        c: 4,
+        count: t_cap * hidden_dim,
+        rows: t_cap,
+        cols: hidden_dim,
+        inner: dim,
+        rank: 1,
+        flags: 0,
+        dims: dims_e,
+    }, []))?
+    // Slot 6: gate = SiLU(gate_pre)
+    check_status(Native.append(h, Spec {
+        op: OP_SILU,
+        a: 5,
+        count: t_cap * hidden_dim,
+    }, []))?
+    // Slot 7: up = X @ W_up
+    check_status(Native.append(h, Spec {
+        op: OP_GROUPED_GEMM,
+        a: 0,
+        b: 2,
+        c: 4,
+        count: t_cap * hidden_dim,
+        rows: t_cap,
+        cols: hidden_dim,
+        inner: dim,
+        rank: 1,
+        flags: 0,
+        dims: dims_e,
+    }, []))?
+    // Slot 8: hidden = gate * up
+    check_status(Native.append(h, Spec {
+        op: OP_MUL,
+        a: 6,
+        b: 7,
+        count: t_cap * hidden_dim,
+    }, []))?
+    // Slot 9: out = hidden @ W_down
+    check_status(Native.append(h, Spec {
+        op: OP_GROUPED_GEMM,
+        a: 8,
+        b: 3,
+        c: 4,
+        count: t_cap * dim,
+        rows: t_cap,
+        cols: dim,
+        inner: hidden_dim,
+        rank: 1,
+        flags: 0,
+        dims: dims_e,
+    }, []))?
+    h
+}
+
+priv fn ep_open_mlp_expert_handle(
+    path: str,
+    device: i32,
+    options: SessionOptions,
+    e_local: u64,
+    t_cap: u64,
+    dim: u64,
+    hidden_dim: u64,
+    w_fc1: [f32],
+    w_fc2: [f32],
+    b_fc1: [f32],
+    b_fc2: [f32],
+) -> u64 needs { Native } fails { Error } {
+    // 14-slot native ABI v4 HE_GROUPED_GEMM GELU-MLP expert program on `device`:
+    // 0: x_local [T_cap, D], 1: w_fc1 [E_local, D, H], 2: w_fc2 [E_local, H, D],
+    // 3: offsets [E_local + 1] (I32), 4: b_fc1 [E_local, H], 5: b_fc2 [E_local, D],
+    // 6: tok_expert [T_cap] (F32 local expert indices),
+    // 7: h_mm = GROUPED_GEMM(0, 1, 3), 8: b1_tok = INDEX_SELECT(4, 6), 9: h_bias = ADD(7, 8),
+    // 10: h_act = GELU(9), 11: y_mm = GROUPED_GEMM(10, 2, 3),
+    // 12: b2_tok = INDEX_SELECT(5, 6), 13: out = ADD(11, 12).
+    let h = open_native(path, device, 14)?
+    errdefer Native.close(h)
+    apply_options(h, options)?
+
+    let x_zeros = Vec.filled(t_cap * dim, 0.0f32)
+    let off_zeros = ep_encode_i32_le(Vec.filled(e_local + 1, 0i32))
+    let tok_exp_zeros = Vec.filled(t_cap, 0.0f32)
+    let dims_e: [u64; 16] = [e_local, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let left_e: [u64; 16] = [e_local, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    check_status(Native.append(h, Spec { count: t_cap * dim }, x_zeros))?
+    check_status(Native.append(h, Spec { count: e_local * dim * hidden_dim }, w_fc1))?
+    check_status(Native.append(h, Spec { count: e_local * hidden_dim * dim }, w_fc2))?
+    check_status(Native.append_typed(
+        h,
+        Spec { count: e_local + 1, dtype: DTYPE_I32.to_u64() },
+        off_zeros,
+    ))?
+    check_status(Native.append(h, Spec { count: e_local * hidden_dim }, b_fc1))?
+    check_status(Native.append(h, Spec { count: e_local * dim }, b_fc2))?
+    check_status(Native.append(h, Spec { count: t_cap }, tok_exp_zeros))?
+
+    // Slot 7: h_mm = X @ W_fc1
+    check_status(Native.append(h, Spec {
+        op: OP_GROUPED_GEMM,
+        a: 0,
+        b: 1,
+        c: 3,
+        count: t_cap * hidden_dim,
+        rows: t_cap,
+        cols: hidden_dim,
+        inner: dim,
+        rank: 1,
+        flags: 0,
+        dims: dims_e,
+    }, []))?
+    // Slot 8: b1_tok = b_fc1[tok_expert]
+    check_status(Native.append(h, Spec {
+        op: OP_INDEX_SELECT,
+        a: 4,
+        b: 6,
+        count: t_cap * hidden_dim,
+        rows: 1,
+        cols: t_cap,
+        inner: hidden_dim,
+        left: left_e,
+    }, []))?
+    // Slot 9: h_bias = h_mm + b1_tok
+    check_status(Native.append(h, Spec {
+        op: OP_ADD,
+        a: 7,
+        b: 8,
+        count: t_cap * hidden_dim,
+    }, []))?
+    // Slot 10: h_act = GELU(h_bias)
+    check_status(Native.append(h, Spec {
+        op: OP_GELU,
+        a: 9,
+        count: t_cap * hidden_dim,
+    }, []))?
+    // Slot 11: y_mm = h_act @ W_fc2
+    check_status(Native.append(h, Spec {
+        op: OP_GROUPED_GEMM,
+        a: 10,
+        b: 2,
+        c: 3,
+        count: t_cap * dim,
+        rows: t_cap,
+        cols: dim,
+        inner: hidden_dim,
+        rank: 1,
+        flags: 0,
+        dims: dims_e,
+    }, []))?
+    // Slot 12: b2_tok = b_fc2[tok_expert]
+    check_status(Native.append(h, Spec {
+        op: OP_INDEX_SELECT,
+        a: 5,
+        b: 6,
+        count: t_cap * dim,
+        rows: 1,
+        cols: t_cap,
+        inner: dim,
+        left: left_e,
+    }, []))?
+    // Slot 13: out = y_mm + b2_tok
+    check_status(Native.append(h, Spec {
+        op: OP_ADD,
+        a: 11,
+        b: 12,
+        count: t_cap * dim,
+    }, []))?
+    h
+}
+
+/// Multi-device Expert-Parallel Mixture-of-Experts session placing `E / W` experts per device
+/// across `W` devices, dispatching tokens via device-side `AllToAll`, computing local experts
+/// with native ABI v4 `HE_GROUPED_GEMM`, and combining outputs via reverse device-side `AllToAll`.
+pub linear struct ExpertParallelMoeSession {
+    priv cfg: heme.MoeConfig
+    priv devices: Vec<i32>
+    priv experts_per_rank: u64
+    priv max_tokens: u64
+    priv per_pair_cap: u64
+    priv t_cap: u64
+    // Device-side router session on `devices[0]`.
+    priv router_handle: u64
+    priv router_plan_count: u64
+    priv router_x_slot: u64
+    priv router_probs_slot: u64
+    // Per-device `HE_GROUPED_GEMM` expert handles (`handles[r]` owns ONLY `E / W` experts!).
+    priv expert_handles: Vec<u64>
+    priv expert_slot_count: u64
+    priv expert_x_slot: u64
+    priv expert_offsets_slot: u64
+    priv expert_tok_idx_slot: Option<u64>
+    priv expert_out_slot: u64
+    // Reusable device-side `AllToAll` collective staging buffer across all `W` devices.
+    priv comm_buf: FlatCollectiveBuf
+}
+
+priv fn ep_open_router_handle(
+    router_weight: heme.Tensor,
+    max_tokens: u64,
+    dim: u64,
+    num_experts: u64,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> (u64, u64, u64, u64) needs { Native } fails { Error, heme.Error } {
+    if !router_weight.shape().eq([dim, num_experts]) { fail heme.Error.IncompatibleShapes }
+    let g = heme.Graph.new()
+    let x_in = g.input(heme.Tensor.zeros([max_tokens, dim])?)
+    let w_r = g.parameter(router_weight.clone())
+    let logits = g.matmul(x_in, w_r)?
+    let probs = ensure_sink(mut g, g.softmax(logits, 1)?)?
+    let plan = compile_plan(g, options)?
+    let handle = open_native(path, device, plan.count)?
+    errdefer Native.close(handle)
+    apply_options(handle, options)?
+    configure(handle, g, plan)?
+    (handle, plan.count, slot(plan, x_in), slot(plan, probs))
+}
+
+/// Opens an `ExpertParallelMoeSession` for `.SwiGlu` experts sharded across `devices`.
+pub fn ExpertParallelMoeSession.open_swiglu(
+    config: heme.MoeConfig,
+    router_weight: heme.Tensor,
+    gate_weights: [heme.Tensor],
+    up_weights: [heme.Tensor],
+    down_weights: [heme.Tensor],
+    max_tokens: u64,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> ExpertParallelMoeSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    let world = devices.len()
+    ep_validate_config(config, world, max_tokens)?
+    if !(config.expert_kind is .SwiGlu) { fail heme.Error.InvalidHyperparameter }
+    let e_total = config.num_experts
+    if gate_weights.len() != e_total
+        || up_weights.len() != e_total
+        || down_weights.len() != e_total {
+        fail heme.Error.IncompatibleShapes
+    }
+    let e_local = e_total / world
+    let max_rank_tokens = (max_tokens + world - 1) / world
+    let per_pair_cap = max_rank_tokens * config.top_k
+    let t_cap = max_tokens * config.top_k
+
+    let (router_handle, router_plan_count, router_x_slot, router_probs_slot) =
+        ep_open_router_handle(
+            router_weight, max_tokens, config.dim, e_total, path, devices[0], options,
+        )?
+    errdefer Native.close(router_handle)
+
+    let expert_handles: Vec<u64> = Vec.with_capacity(world)
+    errdefer close_handles(expert_handles)
+    for r in 0..world {
+        let start = r * e_local
+        let wg = ep_pack_rank_weights(gate_weights, start, e_local, [config.dim, config.hidden_dim])?
+        let wu = ep_pack_rank_weights(up_weights, start, e_local, [config.dim, config.hidden_dim])?
+        let wd = ep_pack_rank_weights(down_weights, start, e_local, [config.hidden_dim, config.dim])?
+        let eh = ep_open_swiglu_expert_handle(
+            path, devices[r], options, e_local, t_cap, config.dim, config.hidden_dim, wg, wu, wd,
+        )?
+        expert_handles.push(eh)
+    }
+
+    let comm_buf = open_flat_collective_buf(path, devices, per_pair_cap * config.dim)?
+    ExpertParallelMoeSession {
+        cfg: config,
+        devices: devices.to_vec(),
+        experts_per_rank: e_local,
+        max_tokens,
+        per_pair_cap,
+        t_cap,
+        router_handle,
+        router_plan_count,
+        router_x_slot,
+        router_probs_slot,
+        expert_handles,
+        expert_slot_count: 10,
+        expert_x_slot: 0,
+        expert_offsets_slot: 4,
+        expert_tok_idx_slot: .None,
+        expert_out_slot: 9,
+        comm_buf,
+    }
+}
+
+/// Opens an `ExpertParallelMoeSession` for GELU `.Mlp` experts sharded across `devices`.
+pub fn ExpertParallelMoeSession.open_mlp(
+    config: heme.MoeConfig,
+    router_weight: heme.Tensor,
+    fc1_weights: [heme.Tensor],
+    fc1_biases: [Option<heme.Tensor>],
+    fc2_weights: [heme.Tensor],
+    fc2_biases: [Option<heme.Tensor>],
+    max_tokens: u64,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> ExpertParallelMoeSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    let world = devices.len()
+    ep_validate_config(config, world, max_tokens)?
+    if !(config.expert_kind is .Mlp) { fail heme.Error.InvalidHyperparameter }
+    let e_total = config.num_experts
+    if fc1_weights.len() != e_total
+        || fc1_biases.len() != e_total
+        || fc2_weights.len() != e_total
+        || fc2_biases.len() != e_total {
+        fail heme.Error.IncompatibleShapes
+    }
+    let e_local = e_total / world
+    let max_rank_tokens = (max_tokens + world - 1) / world
+    let per_pair_cap = max_rank_tokens * config.top_k
+    let t_cap = max_tokens * config.top_k
+
+    let (router_handle, router_plan_count, router_x_slot, router_probs_slot) =
+        ep_open_router_handle(
+            router_weight, max_tokens, config.dim, e_total, path, devices[0], options,
+        )?
+    errdefer Native.close(router_handle)
+
+    let expert_handles: Vec<u64> = Vec.with_capacity(world)
+    errdefer close_handles(expert_handles)
+    for r in 0..world {
+        let start = r * e_local
+        let w1 = ep_pack_rank_weights(fc1_weights, start, e_local, [config.dim, config.hidden_dim])?
+        let w2 = ep_pack_rank_weights(fc2_weights, start, e_local, [config.hidden_dim, config.dim])?
+        let b1 = ep_pack_rank_biases(fc1_biases, start, e_local, config.hidden_dim)?
+        let b2 = ep_pack_rank_biases(fc2_biases, start, e_local, config.dim)?
+        let eh = ep_open_mlp_expert_handle(
+            path, devices[r], options, e_local, t_cap, config.dim, config.hidden_dim,
+            w1, w2, b1, b2,
+        )?
+        expert_handles.push(eh)
+    }
+
+    let comm_buf = open_flat_collective_buf(path, devices, per_pair_cap * config.dim)?
+    ExpertParallelMoeSession {
+        cfg: config,
+        devices: devices.to_vec(),
+        experts_per_rank: e_local,
+        max_tokens,
+        per_pair_cap,
+        t_cap,
+        router_handle,
+        router_plan_count,
+        router_x_slot,
+        router_probs_slot,
+        expert_handles,
+        expert_slot_count: 14,
+        expert_x_slot: 0,
+        expert_offsets_slot: 3,
+        expert_tok_idx_slot: .Some(6),
+        expert_out_slot: 13,
+        comm_buf,
+    }
+}
+
+/// Opens an `ExpertParallelMoeSession` directly from a `heme.MoeLayer` and its owning `Graph`,
+/// placing `E / W` experts on each device in `devices`.
+pub fn ExpertParallelMoeSession.from_moe_layer(
+    layer: heme.MoeLayer,
+    g: heme.Graph,
+    max_tokens: u64,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> ExpertParallelMoeSession needs { Native } fails { Error, heme.Error } {
+    let router_w = g.read(layer.router.weight)?.to_owned()
+    match layer.config.expert_kind {
+        .SwiGlu => {
+            let w_gate: Vec<heme.Tensor> = Vec.with_capacity(layer.experts.len())
+            let w_up: Vec<heme.Tensor> = Vec.with_capacity(layer.experts.len())
+            let w_down: Vec<heme.Tensor> = Vec.with_capacity(layer.experts.len())
+            for ex in layer.experts {
+                if ex is .SwiGlu(sw) {
+                    w_gate.push(g.read(sw.gate_proj.weight)?.to_owned())
+                    w_up.push(g.read(sw.up_proj.weight)?.to_owned())
+                    w_down.push(g.read(sw.down_proj.weight)?.to_owned())
+                } else {
+                    fail heme.Error.InvalidHyperparameter
+                }
+            }
+            ExpertParallelMoeSession.open_swiglu(
+                layer.config, router_w, w_gate, w_up, w_down, max_tokens, path, devices, options,
+            )?
+        }
+        .Mlp => {
+            let w1: Vec<heme.Tensor> = Vec.with_capacity(layer.experts.len())
+            let b1: Vec<Option<heme.Tensor>> = Vec.with_capacity(layer.experts.len())
+            let w2: Vec<heme.Tensor> = Vec.with_capacity(layer.experts.len())
+            let b2: Vec<Option<heme.Tensor>> = Vec.with_capacity(layer.experts.len())
+            for ex in layer.experts {
+                if ex is .Mlp(mlp) {
+                    w1.push(g.read(mlp.fc1.weight)?.to_owned())
+                    b1.push(if mlp.fc1.has_bias { .Some(g.read(mlp.fc1.bias)?.to_owned()) } else { .None })
+                    w2.push(g.read(mlp.fc2.weight)?.to_owned())
+                    b2.push(if mlp.fc2.has_bias { .Some(g.read(mlp.fc2.bias)?.to_owned()) } else { .None })
+                } else {
+                    fail heme.Error.InvalidHyperparameter
+                }
+            }
+            ExpertParallelMoeSession.open_mlp(
+                layer.config, router_w, w1, b1, w2, b2, max_tokens, path, devices, options,
+            )?
+        }
+    }
+}
+
+pub fn ExpertParallelMoeSession.close(move s: ExpertParallelMoeSession) needs { Native } {
+    let ExpertParallelMoeSession { router_handle, expert_handles, comm_buf, .. } = s
+    close_flat_collective_buf(comm_buf)
+    close_handles(expert_handles)
+    if router_handle != 0 { Native.close(router_handle) }
+}
+
+pub fn ExpertParallelMoeSession.world_size(s: ExpertParallelMoeSession) -> u64 {
+    s.expert_handles.len()
+}
+pub fn ExpertParallelMoeSession.devices(s: ExpertParallelMoeSession) -> [i32] from { s } {
+    s.devices.view_of()
+}
+pub fn ExpertParallelMoeSession.experts_per_rank(s: ExpertParallelMoeSession) -> u64 {
+    s.experts_per_rank
+}
+pub fn ExpertParallelMoeSession.config(s: ExpertParallelMoeSession) -> heme.MoeConfig { s.cfg }
+
+@derive(Copy)
+priv struct EpAssignment {
+    priv token: u64
+    priv local_expert: u64
+    priv weight: f32
+}
+
+@derive(Copy)
+priv struct EpRecvSource {
+    priv src_rank: u64
+    priv slot_in_chunk: u64
+}
+
+priv struct EpRoutedPrep {
+    priv orig_shape: Vec<u64>
+    priv tokens: u64
+    priv aux_loss: f32
+    priv active_experts: u64
+    priv pair_assigns: Vec<Vec<Vec<EpAssignment>>>
+    priv rank_sends: Vec<Vec<f32>>
+}
+
+priv fn ep_prepare_routing_and_sends(
+    s: ExpertParallelMoeSession,
+    x: heme.Tensor,
+) -> EpRoutedPrep needs { Native } fails { Error, heme.Error } {
+    let orig_shape = x.shape().to_vec()
+    let rank = orig_shape.len()
+    let dim = s.cfg.dim
+    if rank < 2 || orig_shape[rank - 1] != dim { fail heme.Error.IncompatibleShapes }
+    let x_data = x.data()
+    for v in x_data { if !v.is_finite() { fail heme.Error.NonFinite } }
+
+    let tokens = x.numel() / dim
+    if tokens == 0 || tokens > s.max_tokens { fail heme.Error.IncompatibleShapes }
+
+    let world = s.expert_handles.len()
+    let e_total = s.cfg.num_experts
+    let e_local = s.experts_per_rank
+    let top_k = s.cfg.top_k
+
+    // 1. Device-side router gating: x @ W_router -> softmax(axis=1).
+    let x_pad = Vec.filled(s.max_tokens * dim, 0.0f32)
+    for i in 0..x_data.len() { x_pad[i] = x_data[i] }
+    check_status(Native.write(s.router_handle, s.router_x_slot, x_pad))?
+    check_status(Native.forward(s.router_handle, s.router_plan_count))?
+    let probs_pad = read_slot_vec(s.router_handle, s.router_probs_slot, s.max_tokens * e_total)?
+
+    // 2. Top-k selection, gating weights, Switch/GShard aux_loss, and per-rank dispatch packing.
+    let selected_counts = Vec.filled(e_total, 0u64)
+    let pair_assigns: Vec<Vec<Vec<EpAssignment>>> = Vec.with_capacity(world)
+    for _ in 0..world {
+        let row: Vec<Vec<EpAssignment>> = Vec.with_capacity(world)
+        for _ in 0..world { row.push([]) }
+        pair_assigns.push(move row)
+    }
+
+    let row_buf: Vec<EpScoredExpert> = Vec.with_capacity(e_total)
+    for src_r in 0..world {
+        let tok_start = (src_r * tokens) / world
+        let tok_end = ((src_r + 1) * tokens) / world
+        for t in tok_start..tok_end {
+            row_buf.clear()
+            let base = t * e_total
+            for e in 0..e_total {
+                row_buf.push(EpScoredExpert { prob: probs_pad[base + e], expert: e })
+            }
+            row_buf.sort_by(ep_cmp_scored_desc)
+
+            let denom: f32 = if s.cfg.norm_topk_prob && top_k > 1 && top_k < e_total {
+                let acc_p: f32 = 0.0
+                for j in 0..top_k { acc_p += row_buf[j].prob }
+                acc_p + 1.0e-9
+            } else {
+                1.0
+            }
+            for j in 0..top_k {
+                let e = row_buf[j].expert
+                let w = if s.cfg.norm_topk_prob && top_k > 1 && top_k < e_total {
+                    row_buf[j].prob / denom
+                } else {
+                    row_buf[j].prob
+                }
+                selected_counts[e] += 1
+                let dst_r = e / e_local
+                let loc_e = e % e_local
+                pair_assigns[src_r][dst_r].push(EpAssignment {
+                    token: t,
+                    local_expert: loc_e,
+                    weight: w,
+                })
+            }
+        }
+    }
+
+    // Switch / GShard load-balancing auxiliary loss: aux_loss_weight * E * sum_e(f_e * P_e).
+    let sum_fp: f64 = 0.0
+    let inv_tok = 1.0 / tokens.to_f64()
+    let inv_assign = 1.0 / (tokens * top_k).to_f64()
+    let active_experts: u64 = 0
+    for e in 0..e_total {
+        if selected_counts[e] > 0 { active_experts += 1 }
+        let p_sum: f64 = 0.0
+        for t in 0..tokens { p_sum += probs_pad[t * e_total + e].to_f64() }
+        let p_e = p_sum * inv_tok
+        let f_e = selected_counts[e].to_f64() * inv_assign
+        sum_fp += f_e * p_e
+    }
+    let aux_loss = (s.cfg.aux_loss_weight.to_f64() * e_total.to_f64() * sum_fp).to_f32()
+
+    // Pack per-rank send buffers `[dst_r * per_pair_cap * dim + slot * dim + d]` for AllToAll.
+    let chunk_floats = s.per_pair_cap * dim
+    let rank_sends: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for src_r in 0..world {
+        let buf = Vec.filled(world * chunk_floats, 0.0f32)
+        for dst_r in 0..world {
+            let assigns = pair_assigns[src_r][dst_r].view_of()
+            let dst_base = dst_r * chunk_floats
+            for sl in 0..assigns.len() {
+                let tok_off = assigns[sl].token * dim
+                let out_off = dst_base + sl * dim
+                for d in 0..dim { buf[out_off + d] = x_data[tok_off + d] }
+            }
+        }
+        rank_sends.push(move buf)
+    }
+
+    EpRoutedPrep {
+        orig_shape,
+        tokens,
+        aux_loss,
+        active_experts,
+        pair_assigns,
+        rank_sends,
+    }
+}
+
+priv fn ep_stage_local_grouped_inputs(
+    s: ExpertParallelMoeSession,
+    dst_r: u64,
+    recv_buf: [f32],
+    pair_assigns: [Vec<Vec<EpAssignment>>],
+) -> (Vec<EpRecvSource>, u64) needs { Native } fails { Error } {
+    let world = s.expert_handles.len()
+    let e_local = s.experts_per_rank
+    let dim = s.cfg.dim
+    let chunk_floats = s.per_pair_cap * dim
+
+    // Bucket received token slots by local expert `0..E_local-1` for HE_GROUPED_GEMM.
+    let buckets: Vec<Vec<EpRecvSource>> = Vec.with_capacity(e_local)
+    for _ in 0..e_local { buckets.push([]) }
+    for src_r in 0..world {
+        let assigns = pair_assigns[src_r][dst_r].view_of()
+        for sl in 0..assigns.len() {
+            buckets[assigns[sl].local_expert].push(EpRecvSource {
+                src_rank: src_r,
+                slot_in_chunk: sl,
+            })
+        }
+    }
+
+    let x_local = Vec.filled(s.t_cap * dim, 0.0f32)
+    let offsets = Vec.filled(e_local + 1, 0i32)
+    let tok_exp = Vec.filled(s.t_cap, 0.0f32)
+    let row_map: Vec<EpRecvSource> = []
+    let cursor: u64 = 0
+    for le in 0..e_local {
+        offsets[le] = cursor.to_i32()
+        for item in buckets[le] {
+            let src_off = item.src_rank * chunk_floats + item.slot_in_chunk * dim
+            let dst_off = cursor * dim
+            for d in 0..dim { x_local[dst_off + d] = recv_buf[src_off + d] }
+            tok_exp[cursor] = le.to_f32()
+            row_map.push(item)
+            cursor += 1
+        }
+    }
+    offsets[e_local] = cursor.to_i32()
+
+    let h = s.expert_handles[dst_r]
+    check_status(Native.write(h, s.expert_x_slot, x_local))?
+    let off_bytes = ep_encode_i32_le(offsets)
+    check_status(Native.write_bytes(h, s.expert_offsets_slot, off_bytes))?
+    if s.expert_tok_idx_slot is .Some(tidx_slot) {
+        check_status(Native.write(h, tidx_slot, tok_exp))?
+    }
+    (move row_map, cursor)
+}
+
+priv fn ep_build_reverse_send(
+    s: ExpertParallelMoeSession,
+    dst_r: u64,
+    row_map: [EpRecvSource],
+    total_local: u64,
+) -> Vec<f32> needs { Native } fails { Error } {
+    let world = s.expert_handles.len()
+    let dim = s.cfg.dim
+    let chunk_floats = s.per_pair_cap * dim
+    let rev = Vec.filled(world * chunk_floats, 0.0f32)
+    if total_local == 0 { return rev }
+    let y_local = read_slot_vec(s.expert_handles[dst_r], s.expert_out_slot, s.t_cap * dim)?
+    for row in 0..total_local {
+        let item = row_map[row]
+        let src_off = row * dim
+        let dst_off = item.src_rank * chunk_floats + item.slot_in_chunk * dim
+        for d in 0..dim { rev[dst_off + d] = y_local[src_off + d] }
+    }
+    rev
+}
+
+priv fn ep_combine_outputs(
+    s: ExpertParallelMoeSession,
+    prep: EpRoutedPrep,
+    rev_recvs: [Vec<f32>],
+) -> (heme.Tensor, f32, EpMoeStats) fails { heme.Error } {
+    let world = s.expert_handles.len()
+    let dim = s.cfg.dim
+    let chunk_floats = s.per_pair_cap * dim
+    let acc = Vec.filled(prep.tokens * dim, 0.0f64)
+
+    for src_r in 0..world {
+        let recv_buf = rev_recvs[src_r].view_of()
+        for dst_r in 0..world {
+            let assigns = prep.pair_assigns[src_r][dst_r].view_of()
+            let dst_base = dst_r * chunk_floats
+            for sl in 0..assigns.len() {
+                let a = assigns[sl]
+                let w = a.weight.to_f64()
+                let in_off = dst_base + sl * dim
+                let out_off = a.token * dim
+                for d in 0..dim {
+                    acc[out_off + d] += recv_buf[in_off + d].to_f64() * w
+                }
+            }
+        }
+    }
+
+    let out_f32 = Vec.from_fn(prep.tokens * dim) { i => acc[i].to_f32() }
+    let out_tensor = heme.Tensor.from_vec(prep.orig_shape, move out_f32)?
+    let stats = EpMoeStats {
+        num_tokens: prep.tokens,
+        num_experts: s.cfg.num_experts,
+        world_size: world,
+        experts_per_rank: s.experts_per_rank,
+        top_k: s.cfg.top_k,
+        total_dispatched: prep.tokens * s.cfg.top_k,
+        active_experts: prep.active_experts,
+        alltoall_capacity_per_pair: s.per_pair_cap,
+    }
+    (move out_tensor, prep.aux_loss, stats)
+}
+
+/// Runs distributed Expert-Parallel MoE forward (`router -> AllToAll dispatch ->
+/// per-device HE_GROUPED_GEMM experts -> reverse AllToAll -> weighted top-k combine`),
+/// returning `(output_tensor, aux_loss, stats)`.
+pub fn ExpertParallelMoeSession.forward_with_stats(
+    mut s: ExpertParallelMoeSession,
+    x: heme.Tensor,
+) -> (heme.Tensor, f32, EpMoeStats) needs { Native } fails { Error, heme.Error } {
+    let prep = ep_prepare_routing_and_sends(s, x)?
+    let world = s.expert_handles.len()
+
+    // 1. Forward AllToAll token dispatch across all W devices.
+    let recvs = flat_alltoall(s.comm_buf, prep.rank_sends)?
+
+    // 2. Per-device local expert execution using native ABI v4 HE_GROUPED_GEMM.
+    let rev_sends: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for dst_r in 0..world {
+        let (row_map, total_local) = ep_stage_local_grouped_inputs(
+            s, dst_r, recvs[dst_r], prep.pair_assigns,
+        )?
+        if total_local > 0 {
+            check_status(Native.forward(s.expert_handles[dst_r], s.expert_slot_count))?
+        }
+        rev_sends.push(ep_build_reverse_send(s, dst_r, row_map, total_local)?)
+    }
+
+    // 3. Reverse AllToAll returning expert outputs to token-owning ranks + weighted combine.
+    let rev_recvs = flat_alltoall(s.comm_buf, rev_sends)?
+    ep_combine_outputs(s, prep, rev_recvs)?
+}
+
+/// Runs distributed Expert-Parallel MoE forward and returns `(output_tensor, aux_loss)`.
+pub fn ExpertParallelMoeSession.forward(
+    mut s: ExpertParallelMoeSession,
+    x: heme.Tensor,
+) -> (heme.Tensor, f32) needs { Native } fails { Error, heme.Error } {
+    let (out, aux, _stats) = s.forward_with_stats(x)?
+    (move out, aux)
+}
+
+/// Runs distributed Expert-Parallel MoE forward executing all `W` devices' `HE_GROUPED_GEMM`
+/// expert programs concurrently via `std.tasks.Tasks`.
+pub fn ExpertParallelMoeSession.forward_parallel(
+    mut s: ExpertParallelMoeSession,
+    x: heme.Tensor,
+) -> (heme.Tensor, f32) needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let prep = ep_prepare_routing_and_sends(s, x)?
+    let world = s.expert_handles.len()
+    let recvs = flat_alltoall(s.comm_buf, prep.rank_sends)?
+
+    let row_maps: Vec<Vec<EpRecvSource>> = Vec.with_capacity(world)
+    let totals: Vec<u64> = Vec.with_capacity(world)
+    for dst_r in 0..world {
+        let (rm, tot) = ep_stage_local_grouped_inputs(s, dst_r, recvs[dst_r], prep.pair_assigns)?
+        row_maps.push(move rm)
+        totals.push(tot)
+    }
+
+    let handles_view = s.expert_handles.view_of()
+    let totals_view = totals.view_of()
+    let slot_count = s.expert_slot_count
+    let codes = Vec.filled(world, STATUS_OK)
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
+        if totals_view[r] > 0 {
+            out[0] = Native.forward(handles_view[r], slot_count)
+        }
+    }
+    for rc in codes { check_status(rc)? }
+
+    let rev_sends: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for dst_r in 0..world {
+        rev_sends.push(ep_build_reverse_send(s, dst_r, row_maps[dst_r], totals[dst_r])?)
+    }
+    let rev_recvs = flat_alltoall(s.comm_buf, rev_sends)?
+    let (out, aux, _stats) = ep_combine_outputs(s, prep, rev_recvs)?
+    (move out, aux)
+}

@@ -169,3 +169,411 @@ test "buffer pool session options preserve non-sink objectives across forward, t
         assert s_fwd_first.read(x)?.item()? == -1.0
     }
 }
+
+test "ABI v4 multi-dtype lowering, Op.Cast, assign_typed/typed_read, and storage_dtype parity" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. Mixed-dtype cast chain (F32 -> F16 -> BF16 -> F8E4M3 -> F32), I32 -> I64 exact >2^24, Bool.
+        let g = heme.Graph.new()
+        let x = g.input(heme.Tensor.new([4], [-2.5, 0.0, 1.5, 6.0])?)
+        let h16 = g.cast(x, .F16)?
+        let hb16 = g.cast(h16, .BF16)?
+        let hf8 = g.cast(hb16, .F8E4M3)?
+        let back = g.cast(hf8, .F32)?
+
+        let big_in = g.i64_input(heme.IndexTensor.new([2], [33_554_433, 1_000_000_000_001])?)?
+        let big_copy = g.cast(big_in, .I64)?
+        let i32_in = g.i32_input([3], [-5, 0, 42])?
+        let i32_to_i64 = g.cast(i32_in, .I64)?
+        let mask_in = g.bool_input([4], [true, false, true, false])?
+        let mask_f32 = g.cast(mask_in, .F32)?
+
+        let plan = compile_plan(g, SessionOptions {})?
+        let ops = plan_op_codes(plan)
+        let cast_count: u64 = 0
+        for code in ops {
+            if code == OP_CAST { cast_count += 1 }
+        }
+        assert cast_count == 7
+
+        g.forward()?
+        let s = Session.open(g, ref_path, 0)?
+        defer Session.close(move s)
+        s.forward()?
+
+        cuda_assert_close(s.read(back)?, g.read(back)?, 0.001)
+        assert s.read_i64(big_copy)?.data().eq([33_554_433, 1_000_000_000_001])
+        assert s.read_i64(i32_to_i64)?.data().eq([-5, 0, 42])
+        assert s.read_bool(mask_in)?.view_of().eq([true, false, true, false])
+        assert s.read(mask_f32)?.data().eq([1.0, 0.0, 1.0, 0.0])
+
+        // assign_typed + typed_read round-trip on I64 (> 2^24) and Bool without f32 truncation.
+        let big2 = heme.TypedTensor.from_i64([2], [999_999_999_123, -888_888_888_456])?
+        s.assign_typed(big_in, big2)?
+        s.assign_typed(mask_in, heme.TypedTensor.from_bool([4], [false, true, false, true])?)?
+        s.forward()?
+        assert s.read_i64(big_copy)?.data().eq([999_999_999_123, -888_888_888_456])
+        let tt_big = s.typed_read(big_copy)?
+        assert tt_big.dtype() == .I64
+        assert tt_big.to_i64_vec().view_of().eq([999_999_999_123, -888_888_888_456])
+        assert s.read_bool(mask_in)?.view_of().eq([false, true, false, true])
+        assert s.read(mask_f32)?.data().eq([0.0, 1.0, 0.0, 1.0])
+
+        // 2. SessionOptions { storage_dtype: .F16 / .Bf16 / .F8E4m3 } parity against CPU Graph.
+        let gm = heme.Graph.new()
+        let a = gm.input(heme.Tensor.new([2, 4], [1.0, -0.5, 0.25, 2.0, -1.5, 0.75, 1.25, -0.25])?)
+        let w = gm.parameter(heme.Tensor.new([4, 2], [0.5, -1.0, 1.5, 0.25, -0.5, 0.75, 0.25, 1.25])?)
+        let out = gm.silu(gm.matmul(a, w)?)?
+        gm.forward()?
+        let cpu_out = gm.read(out)?
+
+        let s_bf16 = Session.open_with(
+            gm, ref_path, 0, SessionOptions { math_mode: .Bf16, storage_dtype: .Bf16 },
+        )?
+        defer Session.close(move s_bf16)
+        s_bf16.forward()?
+        cuda_assert_close(s_bf16.read(out)?, cpu_out, 0.05)
+        assert s_bf16.typed_read(out)?.dtype() == .F32
+    }
+}
+
+test "ABI v4 QuantizedLeaf + QuantizedMatmul lowers to compressed HE_QMATMUL with forward and backward parity" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. 4-bit symmetric (`HE_QUANT_W4A16_INT4`) forward + backward (`transpose_w = true`) parity!
+        let rng = std.rand.seeded(42)
+        let x_val = heme.Tensor.uniform([3, 32], -1.0, 1.0, mut rng)?
+        let w_dense = heme.Tensor.uniform([32, 16], -1.0, 1.0, mut rng)?
+        let qw4 = heme.QuantizedTensor.quantize_i4_symmetric(w_dense)?
+
+        let g4 = heme.Graph.new()
+        let x4 = g4.input(x_val.clone())
+        let qn4 = g4.quantized_weight(move qw4)
+        let y4 = g4.quantized_matmul(x4, qn4)?
+        let loss4 = g4.sum(g4.square(y4)?)?
+        let dx4 = g4.backward(loss4)?.get(x4)?
+
+        let plan4 = compile_plan(g4, SessionOptions {})?
+        let qmm_count4: u64 = 0
+        for code in plan_op_codes(plan4) {
+            if code == OP_QMATMUL { qmm_count4 += 1 }
+        }
+        // Both forward (transpose_w=false) and backward (transpose_w=true) lower to HE_QMATMUL!
+        assert qmm_count4 == 2
+
+        g4.forward()?
+        let s4 = Session.open(g4, ref_path, 0)?
+        defer Session.close(move s4)
+        s4.forward()?
+        cuda_assert_close(s4.read(y4)?, g4.read(y4)?, 0.0005)
+        cuda_assert_close(s4.read(dx4)?, g4.read(dx4)?, 0.001)
+
+        // Verify compressed 4-bit weight storage on device is strictly smaller than dense F32 weights.
+        let g4_inf = heme.Graph.new()
+        let x4i = g4_inf.input(heme.Tensor.uniform([2, 64], -1.0, 1.0, mut rng)?)
+        let w_big = heme.Tensor.uniform([64, 64], -1.0, 1.0, mut rng)?
+        let qw4_big = heme.QuantizedTensor.quantize_i4_symmetric(w_big)?
+        let _ = g4_inf.quantized_matmul(x4i, g4_inf.quantized_weight(move qw4_big))?
+
+        let g_dense = heme.Graph.new()
+        let xdi = g_dense.input(heme.Tensor.uniform([2, 64], -1.0, 1.0, mut rng)?)
+        let _ = g_dense.matmul(xdi, g_dense.constant(move w_big))?
+
+        let sq_inf = Session.open(g4_inf, ref_path, 0)?
+        defer Session.close(move sq_inf)
+        let sd_inf = Session.open(g_dense, ref_path, 0)?
+        defer Session.close(move sd_inf)
+        // 64*64 dense F32 weight = 16384 B; 4-bit packed = 2048 B + 256 B scales -> < 1/4 bytes!
+        assert sq_inf.memory_stats()?.dedicated_bytes * 3 < sd_inf.memory_stats()?.dedicated_bytes
+
+        // 2. 8-bit per-channel (`HE_QUANT_Q8_0`, K=32) AND non-multiple-of-32 `i8` + asymmetric `u8`.
+        let qw8 = heme.QuantizedTensor.quantize_per_channel_i8(w_dense, 1)?
+        let g8 = heme.Graph.new()
+        let x8 = g8.input(x_val.clone())
+        let y8 = g8.quantized_matmul(x8, g8.quantized_weight(move qw8))?
+        let plan8 = compile_plan(g8, SessionOptions {})?
+        let has_q8_mm = false
+        for code in plan_op_codes(plan8) {
+            if code == OP_QMATMUL { has_q8_mm = true }
+        }
+        assert has_q8_mm
+        g8.forward()?
+        let s8 = Session.open(g8, ref_path, 0)?
+        defer Session.close(move s8)
+        s8.forward()?
+        cuda_assert_close(s8.read(y8)?, g8.read(y8)?, 0.01)
+
+        // Asymmetric U8 with small K=6 (fallback compressed U8 -> CAST -> SUB -> MUL -> MATMUL).
+        let x_sm = heme.Tensor.uniform([2, 6], -1.0, 1.0, mut rng)?
+        let w_sm = heme.Tensor.uniform([6, 4], -0.5, 1.5, mut rng)?
+        let qu8 = heme.QuantizedTensor.quantize_u8_asymmetric(w_sm)?
+        let gu8 = heme.Graph.new()
+        let xu8 = gu8.input(x_sm)
+        let yu8 = gu8.quantized_matmul(xu8, gu8.quantized_weight(move qu8))?
+        gu8.forward()?
+        let su8 = Session.open(gu8, ref_path, 0)?
+        defer Session.close(move su8)
+        su8.forward()?
+        cuda_assert_close(su8.read(yu8)?, gu8.read(yu8)?, 0.0005)
+    }
+}
+
+test "ABI v4 Conv3d fuses to native HE_CONV3D for forward and trains via native Unfold3d/Fold3d" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let rng = std.rand.seeded(101)
+        let x_val = heme.Tensor.uniform([1, 3, 4, 4, 4], -1.0, 1.0, mut rng)?
+
+        // 1. Forward ungrouped Conv3d fuses directly into OP_CONV3D (zero OP_UNFOLD emitted!).
+        let g1 = heme.Graph.new()
+        let x1 = g1.input(x_val.clone())
+        let c1 = heme.Conv3d.new_with(
+            mut g1,
+            4,
+            6,
+            [2, 2, 2],
+            heme.Conv3dOptions {
+                stride_d: 1, stride_h: 2, stride_w: 1,
+                padding_d: 1, padding_h: 0, padding_w: 1,
+                dilation_d: 1, dilation_h: 1, dilation_w: 2,
+                groups: 1,
+                bias: true,
+            },
+            mut rng,
+        )?
+        let y1 = c1.forward(mut g1, x1)?
+        let plan1 = compile_plan(g1, SessionOptions {})?
+        let c3d_ops1: u64 = 0
+        let unf_ops1: u64 = 0
+        for code in plan_op_codes(plan1) {
+            if code == OP_CONV3D { c3d_ops1 += 1 }
+            if code == OP_UNFOLD { unf_ops1 += 1 }
+        }
+        assert c3d_ops1 == 1 && unf_ops1 == 0
+        g1.forward()?
+        let s1 = Session.open(g1, ref_path, 0)?
+        defer Session.close(move s1)
+        s1.forward()?
+        cuda_assert_close(s1.read(y1)?, g1.read(y1)?, 0.0005)
+
+        // 2. Forward grouped Conv3d (groups = 2) ALSO fuses directly into OP_CONV3D!
+        let g2 = heme.Graph.new()
+        let x2 = g2.input(x_val.clone())
+        let c2 = heme.Conv3d.new_with(
+            mut g2,
+            4,
+            6,
+            [2, 2, 2],
+            heme.Conv3dOptions {
+                stride_d: 1, stride_h: 1, stride_w: 2,
+                padding_d: 0, padding_h: 1, padding_w: 0,
+                groups: 2,
+                bias: true,
+            },
+            mut rng,
+        )?
+        let y2 = c2.forward(mut g2, x2)?
+        let plan2 = compile_plan(g2, SessionOptions {})?
+        let c3d_ops2: u64 = 0
+        for code in plan_op_codes(plan2) {
+            if code == OP_CONV3D { c3d_ops2 += 1 }
+        }
+        assert c3d_ops2 == 1
+        g2.forward()?
+        let s2 = Session.open(g2, ref_path, 0)?
+        defer Session.close(move s2)
+        s2.forward()?
+        cuda_assert_close(s2.read(y2)?, g2.read(y2)?, 0.0005)
+
+        // 3. Full Conv3d backward + train_step executes natively via Unfold3d/Fold3d lowering!
+        let g_tr_cpu = heme.Graph.new()
+        let xt_c = g_tr_cpu.input(x_val.clone())
+        let rng_c = std.rand.seeded(202)
+        let ct_c = heme.Conv3d.new(mut g_tr_cpu, 4, 3, [2, 2, 2], 1, 1, mut rng_c)?
+        let yt_c = ct_c.forward(mut g_tr_cpu, xt_c)?
+        let loss_c = g_tr_cpu.mean(g_tr_cpu.square(yt_c)?)?
+        g_tr_cpu.minimize(loss_c, .Sgd { lr: 0.1 })?
+
+        let g_tr_gpu = heme.Graph.new()
+        let xt_g = g_tr_gpu.input(x_val)
+        let rng_g = std.rand.seeded(202)
+        let ct_g = heme.Conv3d.new(mut g_tr_gpu, 4, 3, [2, 2, 2], 1, 1, mut rng_g)?
+        let yt_g = ct_g.forward(mut g_tr_gpu, xt_g)?
+        let loss_g = g_tr_gpu.mean(g_tr_gpu.square(yt_g)?)?
+        g_tr_gpu.minimize(loss_g, .Sgd { lr: 0.1 })?
+
+        let s_tr = Session.open(g_tr_gpu, ref_path, 0)?
+        defer Session.close(move s_tr)
+        for _ in 0..3 {
+            let lc = g_tr_cpu.train_step()?
+            let lg = s_tr.train_step()?
+            assert (lc - lg).abs() < 0.0005
+        }
+        cuda_assert_close(s_tr.read(ct_g.weight)?, g_tr_cpu.read(ct_c.weight)?, 0.0005)
+    }
+}
+
+test "GPU Session executes Wave 1 Op.Cond, Op.WhileLoop, and Op.Scan graphs plus pure-device subgraph runners" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. Op.Cond: lazy branch skipping untaken OOB + NaN, forward + backward + train_step parity!
+        let g_cond = heme.Graph.new()
+        let pred = g_cond.bool_input([], [true])?
+        let x = g_cond.input(heme.Tensor.new([3], [1.0, 2.0, 3.0])?)
+        let w = g_cond.parameter(heme.Tensor.new([3], [0.5, -1.0, 2.0])?)
+        let bad_idx = g_cond.i64_constant(heme.IndexTensor.new([3], [99, 0, 0])?)?
+        let y_cond = g_cond.cond_lazy(
+            pred,
+            { mut g => g.mul(x, w)? },
+            { mut g =>
+                let oob = g.gather(x, bad_idx, 0)?
+                let nan_v = g.div(g.scalar(0.0), g.scalar(0.0))?
+                g.add(oob, nan_v)?
+            },
+        )?
+        let l_cond = g_cond.sum(g_cond.square(y_cond)?)?
+        g_cond.minimize(l_cond, .Sgd { lr: 0.05 })?
+
+        let g_cond_cpu = g_cond.clone()
+        let s_cond = Session.open(g_cond, ref_path, 0)?
+        defer Session.close(move s_cond)
+
+        // Pred = true: untaken false branch MUST NOT run!
+        let lc1 = g_cond_cpu.train_step()?
+        let lg1 = s_cond.train_step()?
+        assert (lc1 - lg1).abs() < 0.0001
+        assert s_cond.cond_eval_counts(y_cond)? == (1, 0)
+        cuda_assert_close(s_cond.read(w)?, g_cond_cpu.read(w)?, 0.0001)
+
+        // Flip pred to false -> triggers untaken branch OOB!
+        s_cond.assign_typed(pred, heme.TypedTensor.from_bool([], [false])?)?
+        let oob_hit = try {
+            s_cond.forward_to(y_cond)?
+            false
+        } catch {
+            heme.Error.OutOfBounds => true
+            _ => ?
+        }
+        assert oob_hit
+
+        // 2. Op.WhileLoop: dynamic early exit (limit = 2 vs max_iters = 20, table len = 3).
+        let g_wh = heme.Graph.new()
+        let table = g_wh.constant(heme.Tensor.new([3], [1.5, -0.5, 2.0])?)
+        let x0 = g_wh.input(heme.Tensor.scalar(1.0))
+        let ww = g_wh.parameter(heme.Tensor.scalar(1.25))
+        let lim = g_wh.data(heme.Tensor.scalar(2.0))
+        let st0 = g_wh.scalar(0.0)
+        let wh_out = g_wh.while_loop_dynamic(
+            [x0, st0],
+            20,
+            { mut g, st => g.lt(st[1], lim)? },
+            { mut g, st =>
+                let idx = g.reshape(st[1], [1])?
+                let elem = g.reshape(g.index_select(table, idx, 0)?, [])?
+                let nx = g.add(g.mul(st[0], ww)?, elem)?
+                let ns = g.add(st[1], g.scalar(1.0))?
+                [nx, ns]
+            },
+        )?
+        let wh_loss = g_wh.square(wh_out[0])?
+        g_wh.minimize(wh_loss, .Sgd { lr: 0.02 })?
+
+        let g_wh_cpu = g_wh.clone()
+        let s_wh = Session.open(g_wh, ref_path, 0)?
+        defer Session.close(move s_wh)
+        for _ in 0..3 {
+            let lwc = g_wh_cpu.train_step()?
+            let lwg = s_wh.train_step()?
+            assert (lwc - lwg).abs() < 0.0002
+            assert s_wh.while_last_iters(wh_out[0])? == 2
+        }
+        cuda_assert_close(s_wh.read(ww)?, g_wh_cpu.read(ww)?, 0.0002)
+
+        // 3. Op.Scan: nonlinear recurrent scan forward + backward + train_step parity!
+        let rng = std.rand.seeded(303)
+        let g_sc = heme.Graph.new()
+        let c0 = g_sc.constant(heme.Tensor.zeros([2, 3])?)
+        let xs = g_sc.input(heme.Tensor.uniform([2, 5, 3], -0.5, 0.5, mut rng)?)
+        let wh_p = g_sc.parameter(heme.Tensor.uniform([3, 3], -0.4, 0.4, mut rng)?)
+        let (fc, ys) = g_sc.scan(c0, xs, 1) { mut g, carry, xt =>
+            let h = g.tanh(g.add(g.matmul(carry, wh_p)?, xt)?)?
+            (h, g.silu(h)?)
+        }?
+        let sc_loss = g_sc.add(g_sc.mean(g_sc.square(ys)?)?, g_sc.mean(g_sc.square(fc)?)?)?
+        g_sc.minimize(sc_loss, .Adam { lr: 0.05 })?
+
+        let g_sc_cpu = g_sc.clone()
+        let s_sc = Session.open(g_sc, ref_path, 0)?
+        defer Session.close(move s_sc)
+        for _ in 0..4 {
+            let lsc = g_sc_cpu.train_step()?
+            let lsg = s_sc.train_step()?
+            assert (lsc - lsg).abs() < 0.0002
+        }
+        cuda_assert_close(s_sc.read(wh_p)?, g_sc_cpu.read(wh_p)?, 0.0005)
+
+        // 4. Pure HAL-device subgraph runners: GpuCondSession, GpuWhileSession, GpuScanSession.
+        let gt = heme.Graph.new()
+        let ti = gt.input(heme.Tensor.zeros([3])?)
+        let to = gt.mul(ti, gt.scalar(3.0))?
+        let gf = heme.Graph.new()
+        let fi = gf.input(heme.Tensor.zeros([3])?)
+        let fo = gf.neg(fi)?
+        let gcond = GpuCondSession.open(
+            gt, [ti], [to], gf, [fi], [fo], ref_path, 0, SessionOptions {},
+        )?
+        defer GpuCondSession.close(move gcond)
+        let r_true = gcond.eval(true, [heme.Tensor.new([3], [1.0, -2.0, 4.0])?])?
+        assert r_true[0].data().eq([3.0, -6.0, 12.0])
+        assert gcond.eval_counts() == (1, 0)
+        let r_false = gcond.eval(false, [heme.Tensor.new([3], [1.0, -2.0, 4.0])?])?
+        assert r_false[0].data().eq([-1.0, 2.0, -4.0])
+        assert gcond.eval_counts() == (1, 1)
+
+        let gw_c = heme.Graph.new()
+        let wc_v = gw_c.input(heme.Tensor.scalar(0.0))
+        let wc_i = gw_c.input(heme.Tensor.scalar(0.0))
+        let wc_o = gw_c.lt(wc_i, gw_c.scalar(4.0))?
+        let gw_b = heme.Graph.new()
+        let wb_v = gw_b.input(heme.Tensor.scalar(0.0))
+        let wb_i = gw_b.input(heme.Tensor.scalar(0.0))
+        let wb_nv = gw_b.add(gw_b.mul(wb_v, gw_b.scalar(2.0))?, gw_b.scalar(1.0))?
+        let wb_ni = gw_b.add(wb_i, gw_b.scalar(1.0))?
+        let gwhile = GpuWhileSession.open(
+            gw_c, [wc_v, wc_i], wc_o,
+            gw_b, [wb_v, wb_i], [wb_nv, wb_ni],
+            20, ref_path, 0, SessionOptions {},
+        )?
+        defer GpuWhileSession.close(move gwhile)
+        let wres = gwhile.eval([heme.Tensor.scalar(0.0), heme.Tensor.scalar(0.0)])?
+        // 0 -> 1 -> 3 -> 7 -> 15 in 4 iterations.
+        assert gwhile.last_iters() == 4
+        assert (wres[0].item()? - 15.0).abs() < 0.0001
+
+        let gs_b = heme.Graph.new()
+        let sc_c = gs_b.input(heme.Tensor.zeros([2])?)
+        let sc_x = gs_b.input(heme.Tensor.zeros([2])?)
+        let sc_nc = gs_b.add(sc_c, sc_x)?
+        let sc_ny = gs_b.mul(sc_nc, gs_b.scalar(2.0))?
+        let gscan = GpuScanSession.open(
+            gs_b, sc_c, sc_x, sc_nc, sc_ny, ref_path, 0, SessionOptions {},
+        )?
+        defer GpuScanSession.close(move gscan)
+        let (fc_gpu, ys_gpu) = gscan.eval(
+            heme.Tensor.zeros([2])?,
+            heme.Tensor.new([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?,
+            0,
+        )?
+        assert fc_gpu.data().eq([9.0, 12.0])
+        assert ys_gpu.shape().eq([3, 2])
+        assert ys_gpu.data().eq([2.0, 4.0, 8.0, 12.0, 18.0, 24.0])
+    }
+}

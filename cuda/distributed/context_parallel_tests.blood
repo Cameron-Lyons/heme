@@ -1,0 +1,183 @@
+/// Unit and multi-device parity tests for Context / Ring Attention Parallelism
+/// (`RingAttentionSession`) across `.Full` and `.Causal` masks on 2 and 4 virtual devices.
+namespace heme.cuda
+
+priv fn cp_test_tensor(shape: [u64], scale: f32, phase: u64) -> heme.Tensor fails { heme.Error } {
+    let n = heme.elements(shape)?
+    let vals = Vec.from_fn(n) { i =>
+        let v = (((i * 7 + phase) % 19).to_f32() - 9.0) * scale
+        v
+    }
+    heme.Tensor.from_vec(shape, move vals)?
+}
+
+priv fn cp_cpu_attention_ref(
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    mask: heme.AttentionMask,
+) -> heme.Tensor fails { heme.Error } {
+    let g = heme.Graph.new()
+    let gq = g.input(q.clone())
+    let gk = g.input(k.clone())
+    let gv = g.input(v.clone())
+    let out = g.attention(gq, gk, gv, mask)?
+    g.forward()?
+    g.read(out)?.to_owned()
+}
+
+test "RingAttentionSession validates sequence divisibility, dimensions, and devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let bad_div = try {
+            let s = RingAttentionSession.open(
+                1, 2, 6, 4, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            RingAttentionSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert bad_div
+
+        let bad_zero = try {
+            let s = RingAttentionSession.open(
+                1, 0, 4, 4, ref_path, [0, 1], SessionOptions {},
+            )?
+            RingAttentionSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert bad_zero
+
+        let dup_dev = try {
+            let s = RingAttentionSession.open(
+                1, 2, 4, 4, ref_path, [0, 0], SessionOptions {},
+            )?
+            RingAttentionSession.close(move s)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert dup_dev
+    }
+}
+
+test "RingAttentionSession Full and Causal attention match CPU Graph.attention across 2 and 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let q = cp_test_tensor([2, 3, 12, 8], 0.14, 1)?
+        let k = cp_test_tensor([2, 3, 12, 8], 0.13, 5)?
+        let v = cp_test_tensor([2, 3, 12, 8], 0.12, 11)?
+
+        let ref_full = cp_cpu_attention_ref(q, k, v, .Full)?
+        let ref_causal = cp_cpu_attention_ref(q, k, v, .Causal)?
+
+        let dev_sets: Vec<Vec<i32>> = [[0, 1], [0, 1, 2, 3]]
+        for devs in dev_sets {
+            let world = devs.len()
+            let ring = RingAttentionSession.open(
+                2, 3, 12, 8, ref_path, devs, SessionOptions {},
+            )?
+            defer RingAttentionSession.close(move ring)
+            assert ring.world_size() == world
+            assert ring.chunk_size() == 12 / world
+            assert ring.ring_steps() == world
+            assert ring.has_p2p()
+
+            // Exact Full attention parity.
+            let got_full = ring.forward(q, k, v, .Full)?
+            cuda_assert_close(got_full, ref_full, 0.0001)
+
+            // Reusing the SAME session for Causal attention resets online accumulators cleanly.
+            let got_causal = ring.forward(q, k, v, .Causal)?
+            cuda_assert_close(got_causal, ref_causal, 0.0001)
+
+            // Also verify forward_sharded produces exact per-rank sequence chunks.
+            let q_sh = q.chunk(2, world)?
+            let k_sh = k.chunk(2, world)?
+            let v_sh = v.chunk(2, world)?
+            let out_sh = ring.forward_sharded(q_sh, k_sh, v_sh, .Causal)?
+            assert out_sh.len() == world
+            let exp_sh = ref_causal.chunk(2, world)?
+            for r in 0..world {
+                cuda_assert_close(out_sh[r], exp_sh[r], 0.0001)
+            }
+        }
+    }
+}
+
+test "RingAttentionSession handles chunk_len = 1, large logits stability, buffer pooling, and forward_parallel" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. Edge case: chunk_len = 1 (T = 4 across W = 4) with large-magnitude Q/K scores
+        //    stressing online-softmax numerical stability (exp overflow avoidance).
+        let q_big = cp_test_tensor([1, 2, 4, 4], 1.8, 3)?
+        let k_big = cp_test_tensor([1, 2, 4, 4], 1.7, 7)?
+        let v_big = cp_test_tensor([1, 2, 4, 4], 0.25, 2)?
+
+        let ref_big_full = cp_cpu_attention_ref(q_big, k_big, v_big, .Full)?
+        let ref_big_causal = cp_cpu_attention_ref(q_big, k_big, v_big, .Causal)?
+
+        let ring1 = RingAttentionSession.open(
+            1, 2, 4, 4, ref_path, [0, 1, 2, 3], SessionOptions { enable_buffer_pool: true },
+        )?
+        defer RingAttentionSession.close(move ring1)
+        assert ring1.chunk_size() == 1
+        cuda_assert_close(ring1.forward(q_big, k_big, v_big, .Full)?, ref_big_full, 0.0001)
+        cuda_assert_close(ring1.forward(q_big, k_big, v_big, .Causal)?, ref_big_causal, 0.0001)
+
+        // 2. Concurrent execution via forward_parallel with PoolTasks across 4 virtual devices.
+        let q4 = cp_test_tensor([2, 2, 8, 6], 0.2, 4)?
+        let k4 = cp_test_tensor([2, 2, 8, 6], 0.2, 9)?
+        let v4 = cp_test_tensor([2, 2, 8, 6], 0.2, 13)?
+        let ref4_full = cp_cpu_attention_ref(q4, k4, v4, .Full)?
+        let ref4_causal = cp_cpu_attention_ref(q4, k4, v4, .Causal)?
+
+        let ring_par = RingAttentionSession.open(
+            2, 2, 8, 6, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer RingAttentionSession.close(move ring_par)
+        provide { std.tasks.PoolTasks } {
+            let par_full = ring_par.forward_parallel(q4, k4, v4, .Full)?
+            let par_causal = ring_par.forward_parallel(q4, k4, v4, .Causal)?
+            cuda_assert_close(par_full, ref4_full, 0.0001)
+            cuda_assert_close(par_causal, ref4_causal, 0.0001)
+            // 2 calls * 3 ring rotations * 4 ranks * 2 (K & V) = 48 concurrent P2P transfers.
+            assert ring_par.p2p_transfers() == 48
+        }
+
+        // Verify simulated blocking NCCL/RCCL mode falls back safely in sequential forward
+        // (zero same-thread send-then-recv hang) and still uses concurrent paired P2P in forward_parallel.
+        ring_par.pg.blocking_p2p = true
+        let before_seq = ring_par.p2p_transfers()
+        cuda_assert_close(ring_par.forward(q4, k4, v4, .Causal)?, ref4_causal, 0.0001)
+        assert ring_par.p2p_transfers() == before_seq
+        provide { std.tasks.PoolTasks } {
+            cuda_assert_close(ring_par.forward_parallel(q4, k4, v4, .Causal)?, ref4_causal, 0.0001)
+            if std.tasks.Tasks.width() >= 2 {
+                assert ring_par.p2p_transfers() == before_seq + 24
+            }
+        }
+
+        // 3. Strictly negative QK^T scores verify step-0 m_state initialization never contaminates
+        //    online-softmax max tracking when all block scores are far below 0.0.
+        let q_pos = heme.Tensor.from_vec([1, 2, 8, 6], Vec.from_fn(96) { i =>
+            2.0 + (i % 5).to_f32() * 0.25
+        })?
+        let k_neg = heme.Tensor.from_vec([1, 2, 8, 6], Vec.from_fn(96) { i =>
+            -2.0 - ((i * 3) % 5).to_f32() * 0.25
+        })?
+        let v_neg = cp_test_tensor([1, 2, 8, 6], 0.3, 17)?
+        let ref_neg_full = cp_cpu_attention_ref(q_pos, k_neg, v_neg, .Full)?
+        let ref_neg_causal = cp_cpu_attention_ref(q_pos, k_neg, v_neg, .Causal)?
+
+        let ring_neg = RingAttentionSession.open(
+            1, 2, 8, 6, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer RingAttentionSession.close(move ring_neg)
+        cuda_assert_close(ring_neg.forward(q_pos, k_neg, v_neg, .Full)?, ref_neg_full, 0.0001)
+        cuda_assert_close(ring_neg.forward(q_pos, k_neg, v_neg, .Causal)?, ref_neg_causal, 0.0001)
+    }
+}

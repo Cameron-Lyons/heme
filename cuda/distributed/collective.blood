@@ -215,9 +215,9 @@ priv fn check_grads_finite(grads: [Vec<f32>]) fails { Error } {
     }
 }
 
-// Host-coordinated binary tree AllReduce (mean) across `N` replica buffers accumulated in `f64`.
-// Reduces pairs at stride 1, 2, 4, ... into rank 0, divides by `N`, and returns the mean vector.
-priv fn allreduce_tree_mean(replicas: [Vec<f32>]) -> Vec<f32> fails { heme.Error } {
+// Host-coordinated binary tree AllReduce (`Sum`, `Mean`, `Max`, `Min`) across `N` replica buffers
+// accumulated in `f64` for `Sum`/`Mean` and exact IEEE NaN propagation for `Max`/`Min`.
+priv fn allreduce_tree_op(replicas: [Vec<f32>], op: CollectiveOp) -> Vec<f32> fails { heme.Error } {
     let n = replicas.len()
     if n == 0 { fail .InvalidHyperparameter }
     let elems = replicas[0].len()
@@ -235,18 +235,52 @@ priv fn allreduce_tree_mean(replicas: [Vec<f32>]) -> Vec<f32> fails { heme.Error
         let rank: u64 = 0
         while rank + stride < n {
             for k in 0..elems {
-                work[rank][k] += work[rank + stride][k]
+                let a = work[rank][k]
+                let b = work[rank + stride][k]
+                match op {
+                    .Sum | .Mean => { work[rank][k] = a + b }
+                    .Max => {
+                        if a.is_nan() || b.is_nan() {
+                            work[rank][k] = std.f64.NAN
+                        } else if b > a {
+                            work[rank][k] = b
+                        }
+                    }
+                    .Min => {
+                        if a.is_nan() || b.is_nan() {
+                            work[rank][k] = std.f64.NAN
+                        } else if b < a {
+                            work[rank][k] = b
+                        }
+                    }
+                }
             }
             rank += stride * 2
         }
         stride *= 2
     }
     let inv = 1.0 / n.to_f64()
-    let mean: Vec<f32> = Vec.with_capacity(elems)
+    let out: Vec<f32> = Vec.with_capacity(elems)
     for k in 0..elems {
-        mean.push((work[0][k] * inv).to_f32())
+        let v = if op is .Mean { work[0][k] * inv } else { work[0][k] }
+        out.push(v.to_f32())
     }
-    mean
+    out
+}
+
+priv fn allreduce_tree_mean(replicas: [Vec<f32>]) -> Vec<f32> fails { heme.Error } {
+    allreduce_tree_op(replicas, .Mean)?
+}
+
+priv fn host_allreduce_slot_op(
+    handles: [u64],
+    target_slot: u64,
+    elems: u64,
+    op: CollectiveOp,
+) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
+    let buffers: Vec<Vec<f32>> = Vec.with_capacity(handles.len())
+    for h in handles { buffers.push(read_slot_vec(h, target_slot, elems)?) }
+    allreduce_tree_op(buffers, op)?
 }
 
 priv fn host_allreduce_slot_mean(
@@ -254,19 +288,95 @@ priv fn host_allreduce_slot_mean(
     target_slot: u64,
     elems: u64,
 ) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
-    let buffers: Vec<Vec<f32>> = Vec.with_capacity(handles.len())
-    for h in handles { buffers.push(read_slot_vec(h, target_slot, elems)?) }
-    allreduce_tree_mean(buffers)?
+    host_allreduce_slot_op(handles, target_slot, elems, .Mean)?
 }
 
-// Attempts native device-to-device AllReduce (e.g. `#ifdef HEME_USE_NCCL`), falling back
-// transparently to host binary-tree AllReduce + broadcast when native AllReduce is unavailable.
+// Partitions `slots` into contiguous buckets bounded by `bucket_bytes` (at least 1 slot per bucket).
+priv fn partition_slot_buckets(
+    slots: [u64],
+    slot_bytes: [u64],
+    bucket_bytes: u64,
+) -> Vec<Vec<u64>> {
+    let buckets: Vec<Vec<u64>> = []
+    if slots.is_empty() { return buckets }
+    let limit = if bucket_bytes == 0 { 1 } else { bucket_bytes }
+    let cur: Vec<u64> = []
+    let cur_bytes: u64 = 0
+    for i in 0..slots.len() {
+        let sb = if i < slot_bytes.len() { slot_bytes[i] } else { 4 }
+        if !cur.is_empty() && cur_bytes + sb > limit {
+            buckets.push(move cur)
+            cur = []
+            cur_bytes = 0
+        }
+        cur.push(slots[i])
+        cur_bytes += sb
+    }
+    if !cur.is_empty() { buckets.push(move cur) }
+    buckets
+}
+
+// Device-side bucketed in-place AllReduce over `slots` across local `handles` using ABI v4
+// `Native.collective_allreduce`, falling back cleanly to `allreduce_mean` / host tree reduction.
+priv fn bucketed_allreduce_slots_in_place(
+    handles: [u64],
+    slots: [u64],
+    slot_elems: [u64],
+    op: CollectiveOp,
+    bucket_bytes: u64,
+) needs { Native } fails { Error, heme.Error } {
+    if handles.len() <= 1 || slots.is_empty() { return }
+    let slot_bytes = [e * 4 for e in slot_elems]
+    let buckets = partition_slot_buckets(slots, slot_bytes, bucket_bytes)
+    let op_code = collective_op_code(op)
+    let use_host = for b in buckets {
+        let rc = Native.collective_allreduce(0, handles, b, op_code)
+        if rc == STATUS_OK { continue }
+        if rc == STATUS_UNSUPPORTED { break true }
+        check_status(rc)?
+    } else {
+        false
+    }
+    if !use_host { return }
+    for i in 0..slots.len() {
+        if op is .Mean {
+            let rc_legacy = Native.allreduce_mean(handles, slots[i])
+            if rc_legacy == STATUS_OK { continue }
+            if rc_legacy != STATUS_UNSUPPORTED { check_status(rc_legacy)? }
+        }
+        let synced = host_allreduce_slot_op(handles, slots[i], slot_elems[i], op)?
+        broadcast_to_handles(handles, slots[i], synced)?
+    }
+}
+
+// Device-side Broadcast from `root` to all `handles`, with clean host fallback on HE_UNSUPPORTED.
+priv fn device_broadcast_slot(
+    handles: [u64],
+    target_slot: u64,
+    elems: u64,
+    root: i32,
+) needs { Native } fails { Error } {
+    if handles.len() <= 1 { return }
+    if root < 0 || root.to_u64() >= handles.len() { fail Error.InvalidPlan }
+    let rc = Native.collective_broadcast(0, handles, target_slot, root)
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let src = read_slot_vec(handles[root.to_u64()], target_slot, elems)?
+    broadcast_to_handles(handles, target_slot, src)?
+}
+
+// Attempts native device-to-device AllReduce (ABI v4 `collective_allreduce` -> legacy
+// `allreduce_mean`), falling back transparently to host binary-tree AllReduce + broadcast.
 priv fn allreduce_slot_in_place(
     handles: [u64],
     target_slot: u64,
     elems: u64,
 ) needs { Native } fails { Error, heme.Error } {
     if handles.len() <= 1 { return }
+    let one: [u64; 1] = [target_slot]
+    let rc4 = Native.collective_allreduce(0, handles, one, REDUCE_OP_MEAN)
+    if rc4 == STATUS_OK { return }
+    if rc4 != STATUS_UNSUPPORTED { check_status(rc4)? }
     let rc = Native.allreduce_mean(handles, target_slot)
     if rc == STATUS_OK { return }
     if rc != STATUS_UNSUPPORTED { check_status(rc)? }
@@ -282,10 +392,155 @@ priv fn allreduce_slot_to_host(
     elems: u64,
 ) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
     if handles.len() == 1 { return read_slot_vec(handles[0], target_slot, elems)? }
+    let one: [u64; 1] = [target_slot]
+    let rc4 = Native.collective_allreduce(0, handles, one, REDUCE_OP_MEAN)
+    if rc4 == STATUS_OK { return read_slot_vec(handles[0], target_slot, elems)? }
+    if rc4 != STATUS_UNSUPPORTED { check_status(rc4)? }
     let rc = Native.allreduce_mean(handles, target_slot)
     if rc == STATUS_OK { return read_slot_vec(handles[0], target_slot, elems)? }
     if rc != STATUS_UNSUPPORTED { check_status(rc)? }
     host_allreduce_slot_mean(handles, target_slot, elems)?
+}
+
+// --- Flat 2-Slot Device Collective Staging Buffer (ReduceScatter / AllGather / AllToAll) ---
+
+priv struct FlatCollectiveBuf {
+    priv handles: Vec<u64>
+    priv full_slot: u64
+    priv shard_slot: u64
+    priv full_recv_slot: u64
+    priv shard_elems: u64
+    priv full_elems: u64
+}
+
+priv fn open_flat_collective_buf(
+    path: str,
+    devices: [i32],
+    shard_elems: u64,
+) -> FlatCollectiveBuf needs { Native } fails { Error } {
+    let world = devices.len()
+    let eff_shard = if shard_elems == 0 { 1 } else { shard_elems }
+    let full_elems = eff_shard * world
+    let handles: Vec<u64> = Vec.with_capacity(world)
+    errdefer close_handles(handles)
+    let full_zeros = Vec.filled(full_elems, 0.0f32)
+    let shard_zeros = Vec.filled(eff_shard, 0.0f32)
+    for ord in devices {
+        let h = open_native(path, ord, 3)?
+        handles.push(h)
+        check_status(Native.append(h, Spec { count: full_elems }, full_zeros))?
+        check_status(Native.append(h, Spec { count: eff_shard }, shard_zeros))?
+        check_status(Native.append(h, Spec { count: full_elems }, full_zeros))?
+    }
+    FlatCollectiveBuf {
+        handles,
+        full_slot: 0,
+        shard_slot: 1,
+        full_recv_slot: 2,
+        shard_elems: eff_shard,
+        full_elems,
+    }
+}
+
+priv fn close_flat_collective_buf(buf: FlatCollectiveBuf) needs { Native } {
+    close_handles(buf.handles)
+}
+
+priv fn host_reduce_scatter_vecs(
+    rank_full: [Vec<f32>],
+    shard_elems: u64,
+    op: CollectiveOp,
+) -> Vec<Vec<f32>> fails { heme.Error } {
+    let reduced = allreduce_tree_op(rank_full, op)?
+    let world = rank_full.len()
+    let out: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for r in 0..world {
+        let start = r * shard_elems
+        out.push(reduced.view_of()[start..start + shard_elems].to_vec())
+    }
+    out
+}
+
+priv fn flat_reduce_scatter(
+    buf: FlatCollectiveBuf,
+    rank_full: [Vec<f32>],
+    op: CollectiveOp,
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    let world = buf.handles.len()
+    if rank_full.len() != world { fail heme.Error.IncompatibleShapes }
+    if world == 1 {
+        return [rank_full[0].view_of()[0..buf.shard_elems].to_vec()]
+    }
+    for r in 0..world {
+        check_status(Native.write(buf.handles[r], buf.full_slot, rank_full[r]))?
+    }
+    let rc = Native.collective_reduce_scatter(
+        0, buf.handles, buf.full_slot, buf.shard_slot, collective_op_code(op),
+    )
+    if rc == STATUS_OK {
+        let shards: Vec<Vec<f32>> = Vec.with_capacity(world)
+        for r in 0..world {
+            shards.push(read_slot_vec(buf.handles[r], buf.shard_slot, buf.shard_elems)?)
+        }
+        return shards
+    }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    host_reduce_scatter_vecs(rank_full, buf.shard_elems, op)?
+}
+
+priv fn flat_allgather(
+    buf: FlatCollectiveBuf,
+    rank_shards: [Vec<f32>],
+) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
+    let world = buf.handles.len()
+    if rank_shards.len() != world { fail heme.Error.IncompatibleShapes }
+    if world == 1 { return rank_shards[0].clone() }
+    for r in 0..world {
+        check_status(Native.write(buf.handles[r], buf.shard_slot, rank_shards[r]))?
+    }
+    let rc = Native.collective_allgather(0, buf.handles, buf.shard_slot, buf.full_slot)
+    if rc == STATUS_OK {
+        return read_slot_vec(buf.handles[0], buf.full_slot, buf.full_elems)?
+    }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let out: Vec<f32> = Vec.with_capacity(buf.full_elems)
+    for r in 0..world {
+        for v in rank_shards[r] { out.push(v) }
+    }
+    out
+}
+
+priv fn flat_alltoall(
+    buf: FlatCollectiveBuf,
+    rank_sends: [Vec<f32>],
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    let world = buf.handles.len()
+    if rank_sends.len() != world { fail heme.Error.IncompatibleShapes }
+    if world == 1 { return [rank_sends[0].clone()] }
+    for r in 0..world {
+        check_status(Native.write(buf.handles[r], buf.full_slot, rank_sends[r]))?
+    }
+    let rc = Native.collective_alltoall(0, buf.handles, buf.full_slot, buf.full_recv_slot)
+    if rc == STATUS_OK {
+        let out: Vec<Vec<f32>> = Vec.with_capacity(world)
+        for r in 0..world {
+            out.push(read_slot_vec(buf.handles[r], buf.full_recv_slot, buf.full_elems)?)
+        }
+        return out
+    }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let chunk = buf.shard_elems
+    let out: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for dst in 0..world {
+        let row = Vec.filled(buf.full_elems, 0.0f32)
+        for src in 0..world {
+            let s_off = dst * chunk
+            let d_off = src * chunk
+            for k in 0..chunk { row[d_off + k] = rank_sends[src][s_off + k] }
+        }
+        out.push(move row)
+    }
+    out
 }
 
 // --- Shared graph, replica, surrogate-optimizer, and coordinator-accumulation helpers ---
@@ -402,7 +657,7 @@ priv fn open_surrogate_optimizer(
     }
     let .Some(loss_node) = surrogate else { fail heme.Error.NoParameters }
     opt_g.minimize_with(loss_node, optimizer, config)?
-    let opt_plan = build_plan(opt_g)?
+    let opt_plan = compile_plan(opt_g, options)?
     let handle = open_native(path, device, opt_plan.count)?
     errdefer Native.close(handle)
     apply_options(handle, options)?
@@ -694,27 +949,42 @@ priv struct ReducedReplicaStep {
     priv aux_rng: ReplicaAuxRng
 }
 
-priv fn reduce_replica_grads_and_aux(
+priv fn reduce_replica_grads_and_aux_bucketed(
     handles: [u64],
     plan: Plan,
     grad_nodes: [heme.Node],
     aux_updates: [heme.Update],
     rng_counters: [heme.Node],
+    bucket_bytes: u64,
 ) -> ReducedReplicaStep needs { Native } fails { Error, heme.Error } {
-    let grads: Vec<Vec<f32>> = Vec.with_capacity(grad_nodes.len())
+    let grad_slots: Vec<u64> = Vec.with_capacity(grad_nodes.len())
+    let grad_elems: Vec<u64> = Vec.with_capacity(grad_nodes.len())
     for gn in grad_nodes {
         let gstep = plan_lookup(plan, gn)?
-        grads.push(allreduce_slot_to_host(handles, gstep.slot, heme.elements(gstep.shape)?)?)
+        grad_slots.push(gstep.slot)
+        grad_elems.push(heme.elements(gstep.shape)?)
+    }
+    bucketed_allreduce_slots_in_place(handles, grad_slots, grad_elems, .Mean, bucket_bytes)?
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(grad_nodes.len())
+    for i in 0..grad_nodes.len() {
+        grads.push(read_slot_vec(handles[0], grad_slots[i], grad_elems[i])?)
     }
     check_grads_finite(grads)?
 
-    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(aux_updates.len())
+    let aux_src_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
+    let aux_elems: Vec<u64> = Vec.with_capacity(aux_updates.len())
     let aux_target_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
     for u in aux_updates {
         let sstep = plan_lookup(plan, u.source)?
         let tstep = plan_lookup(plan, u.target)?
-        aux_bufs.push(allreduce_slot_to_host(handles, sstep.slot, heme.elements(sstep.shape)?)?)
+        aux_src_slots.push(sstep.slot)
+        aux_elems.push(heme.elements(sstep.shape)?)
         aux_target_slots.push(tstep.slot)
+    }
+    bucketed_allreduce_slots_in_place(handles, aux_src_slots, aux_elems, .Mean, bucket_bytes)?
+    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(aux_updates.len())
+    for i in 0..aux_updates.len() {
+        aux_bufs.push(read_slot_vec(handles[0], aux_src_slots[i], aux_elems[i])?)
     }
     check_grads_finite(aux_bufs)?
 
@@ -729,6 +999,18 @@ priv fn reduce_replica_grads_and_aux(
         grads,
         aux_rng: ReplicaAuxRng { aux_bufs, aux_target_slots, rng_slots, next_rngs },
     }
+}
+
+priv fn reduce_replica_grads_and_aux(
+    handles: [u64],
+    plan: Plan,
+    grad_nodes: [heme.Node],
+    aux_updates: [heme.Update],
+    rng_counters: [heme.Node],
+) -> ReducedReplicaStep needs { Native } fails { Error, heme.Error } {
+    reduce_replica_grads_and_aux_bucketed(
+        handles, plan, grad_nodes, aux_updates, rng_counters, 26_214_400,
+    )?
 }
 
 priv fn commit_replica_aux_and_rng(
