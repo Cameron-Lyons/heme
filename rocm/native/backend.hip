@@ -135,10 +135,17 @@ __device__ inline bool d_topk_better(float va, uint64_t ia, float vb, uint64_t i
     return largest ? (va > vb) : (va < vb);
 }
 
+__device__ inline int d_arg_rank(float v, uint64_t idx) {
+    if (v != v) return idx == 0 ? 2 : 0;
+    return 1;
+}
+
 __device__ inline bool d_arg_better(float va, uint64_t ia, float vb, uint64_t ib, bool is_max) {
-    return is_max
-        ? (va > vb || (!(vb > va) && ia < ib))
-        : (va < vb || (!(vb < va) && ia < ib));
+    const int ra = d_arg_rank(va, ia);
+    const int rb = d_arg_rank(vb, ib);
+    if (ra != rb) return ra > rb;
+    if (ra == 1 && va != vb) return is_max ? (va > vb) : (va < vb);
+    return ia < ib;
 }
 
 __device__ inline float d_min_nan(float x, float y) {
@@ -848,7 +855,7 @@ inline RocmBatchLayout classify_batch_layout(const HemeSpec &s) {
 } // namespace
 
 struct Rocm {
-    int device = 0;
+    int device = -1;
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
     bool pool_active = false;
 
@@ -946,6 +953,7 @@ struct Rocm {
     }
 
     ~Rocm() {
+        if (device >= 0) (void)activate();
         if (stream) (void)hipStreamSynchronize(stream);
         if (cast_b) (void)hipFree(cast_b);
         if (cast_a) (void)hipFree(cast_a);

@@ -410,11 +410,18 @@ inline bool topk_better(float va, ulong ia, float vb, ulong ib, bool largest) {
     return largest ? (va > vb) : (va < vb);
 }
 
-// Matches heme::combine_arg in cuda/native/kernels/reduce.cuh bit-for-bit.
+// Associative strict total order matching CPU sequential argmax/argmin (preserving NaN at idx 0).
+inline int arg_rank(float v, ulong idx) {
+    if (isnan(v)) return idx == 0ul ? 2 : 0;
+    return 1;
+}
+
 inline bool arg_better(float va, ulong ia, float vb, ulong ib, bool is_max) {
-    return is_max
-        ? (va > vb || (!(vb > va) && ia < ib))
-        : (va < vb || (!(vb < va) && ia < ib));
+    int ra = arg_rank(va, ia);
+    int rb = arg_rank(vb, ib);
+    if (ra != rb) return ra > rb;
+    if (ra == 1 && va != vb) return is_max ? (va > vb) : (va < vb);
+    return ia < ib;
 }
 
 // CAS atomic float add (works across all Metal versions).
@@ -1147,6 +1154,19 @@ kernel void cast_f32_to_f16_kernel(
     ulong i = ulong(gid);
     if (i >= p.count) return;
     dst[i] = half(src[i]);
+}
+
+// Exact IEEE-754 FP32 -> FP16 -> FP32 rounding for odd k/n shapes where packed FP16 rowBytes
+// or batch offsets would violate MPSMatrixDescriptor 4-byte alignment requirements.
+kernel void round_f32_to_f16_in_f32_kernel(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant CountParams &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong i = ulong(gid);
+    if (i >= p.count) return;
+    dst[i] = float(half(src[i]));
 }
 
 // Exact IEEE-754 Round-to-Nearest-Even FP32 -> BF16 (packed ushort for native macOS 14+ MPSDataTypeBFloat16).

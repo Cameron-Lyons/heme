@@ -38,34 +38,36 @@ inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
         (rows == 1 ? is_right_scalar_op(s1, HE_SUB, total)
                    : is_col_bcast_vec4(s1, HE_SUB, st.slots[x_slot].data, st.slots[idx[1]].data) &&
                          s1.dims[0] == rows && s1.dims[1] == cols) &&
-        s1.a == x_slot && s1.b == idx[0];
+        st.eff_a[idx[1]] == x_slot && st.eff_b[idx[1]] == idx[0];
     const bool div_ok =
         (rows == 1 ? is_right_scalar_op(s6, HE_DIV, total)
                    : is_col_bcast_vec4(s6, HE_DIV, st.slots[idx[1]].data, st.slots[idx[6]].data) &&
                          s6.dims[0] == rows && s6.dims[1] == cols) &&
-        s6.a == idx[1] && s6.b == idx[5];
-    const bool mul_ok = is_row_bcast_2d(s7, HE_MUL, rows, cols) && s7.a == idx[6];
-    const bool add_ok = is_row_bcast_2d(s8, HE_ADD, rows, cols) && s8.a == idx[7];
+        st.eff_a[idx[6]] == idx[1] && st.eff_b[idx[6]] == idx[5];
+    const bool mul_ok = is_row_bcast_2d(s7, HE_MUL, rows, cols) && st.eff_a[idx[7]] == idx[6];
+    const bool add_ok = is_row_bcast_2d(s8, HE_ADD, rows, cols) && st.eff_a[idx[8]] == idx[7];
     if (!sub_ok || !div_ok || !mul_ok || !add_ok) return false;
-    if (!is_flat_unary_op(s2, HE_SQUARE, total) || s2.a != idx[1]) return false;
-    if (s3.op != HE_MEAN || s3.a != idx[2] || s3.count != rows || s3.cols != cols || s3.inner != 1)
+    if (!is_flat_unary_op(s2, HE_SQUARE, total) || st.eff_a[idx[2]] != idx[1]) return false;
+    if (s3.op != HE_MEAN || st.eff_a[idx[3]] != idx[2] || s3.count != rows || s3.cols != cols || s3.inner != 1)
         return false;
-    if (!is_right_scalar_op(s4, HE_ADD, rows) || s4.a != idx[3]) return false;
-    if (!is_flat_unary_op(s5, HE_SQRT, rows) || s5.a != idx[4]) return false;
+    if (!is_right_scalar_op(s4, HE_ADD, rows) || st.eff_a[idx[4]] != idx[3]) return false;
+    if (!is_flat_unary_op(s5, HE_SQRT, rows) || st.eff_a[idx[5]] != idx[4]) return false;
 
-    const uint64_t eps_slot = s4.b, gamma_slot = s7.b, beta_slot = s8.b;
+    const uint64_t eps_slot = st.eff_b[idx[4]];
+    const uint64_t gamma_slot = st.eff_b[idx[7]];
+    const uint64_t beta_slot = st.eff_b[idx[8]];
     const float *x_ptr = st.slots[x_slot].data;
     const float *eps_ptr = st.slots[eps_slot].data;
     const float *gamma_ptr = st.slots[gamma_slot].data;
     const float *beta_ptr = st.slots[beta_slot].data;
-    float *mean_out = st.elide_if_dead(idx[0], idx[8]) ? nullptr : st.slots[idx[0]].data;
-    float *centered_out = st.elide_if_dead(idx[1], idx[8]) ? nullptr : st.slots[idx[1]].data;
-    float *sq_out = st.elide_if_dead(idx[2], idx[8]) ? nullptr : st.slots[idx[2]].data;
-    float *var_out = st.elide_if_dead(idx[3], idx[8]) ? nullptr : st.slots[idx[3]].data;
-    float *stab_out = st.elide_if_dead(idx[4], idx[8]) ? nullptr : st.slots[idx[4]].data;
-    float *dev_out = st.elide_if_dead(idx[5], idx[8]) ? nullptr : st.slots[idx[5]].data;
-    float *norm_out = st.elide_if_dead(idx[6], idx[8]) ? nullptr : st.slots[idx[6]].data;
-    float *scaled_out = st.elide_if_dead(idx[7], idx[8]) ? nullptr : st.slots[idx[7]].data;
+    float *mean_out = st.dead_after(idx[0], idx[8]) ? nullptr : st.slots[idx[0]].data;
+    float *centered_out = st.dead_after(idx[1], idx[8]) ? nullptr : st.slots[idx[1]].data;
+    float *sq_out = st.dead_after(idx[2], idx[8]) ? nullptr : st.slots[idx[2]].data;
+    float *var_out = st.dead_after(idx[3], idx[8]) ? nullptr : st.slots[idx[3]].data;
+    float *stab_out = st.dead_after(idx[4], idx[8]) ? nullptr : st.slots[idx[4]].data;
+    float *dev_out = st.dead_after(idx[5], idx[8]) ? nullptr : st.slots[idx[5]].data;
+    float *norm_out = st.dead_after(idx[6], idx[8]) ? nullptr : st.slots[idx[6]].data;
+    float *scaled_out = st.dead_after(idx[7], idx[8]) ? nullptr : st.slots[idx[7]].data;
     float *out = st.slots[idx[8]].data;
 
     if (!aligned16(gamma_ptr) || !aligned16(beta_ptr) || !aligned16(out) ||
@@ -73,6 +75,7 @@ inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
         (norm_out && !aligned16(norm_out)) || (scaled_out && !aligned16(scaled_out))) {
         return false;
     }
+    for (unsigned k = 0; k < 8; ++k) st.elide_if_dead(idx[k], idx[8]);
 
     FusedTask task;
     st.add_read(task, x_slot);
@@ -203,19 +206,38 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
         st.eff_a[k[6]] != k[4] || st.eff_b[k[6]] != k[5]) {
         return false;
     }
-    if (!is_right_scalar_op(sp7, HE_MUL, rows) || st.eff_a[k[7]] != k[6] ||
-        st.slots[st.eff_b[k[7]]].spec.op != HE_LEAF) {
+    if (!is_right_scalar_op(sp7, HE_MUL, rows) || st.eff_a[k[7]] != k[6]) {
         return false;
     }
+    const uint64_t scale1_slot = st.eff_b[k[7]];
+    if (scale1_slot >= i && st.slots[scale1_slot].spec.op != HE_LEAF) return false;
     if (sp8.op != HE_GATHER || sp8.rank != 2 || sp8.dims[0] != rows || sp8.dims[1] != cols ||
         sp8.left[0] != 1 || sp8.left[1] != 0 || st.eff_a[k[8]] != k[7]) {
         return false;
     }
     if (!is_flat_binary_op(sp9, HE_ADD, total) || st.eff_a[k[9]] != st.eff_b[k[9]]) return false;
     const uint64_t centered_slot = st.eff_a[k[9]];
-    // Mathematically guarantee norm == centered / dev!
-    if (st.slots[norm_slot].spec.op != HE_DIV ||
+    // Mathematically guarantee norm == centered / dev AND centered == x - mean(x) so sum_c(norm) == 0!
+    const auto &sp_norm = st.slots[norm_slot].spec;
+    if (sp_norm.op != HE_DIV || sp_norm.rank != 2 ||
+        sp_norm.dims[0] != rows || sp_norm.dims[1] != cols ||
+        sp_norm.left[0] != cols || sp_norm.left[1] != 1 ||
+        sp_norm.right[0] != 1 || sp_norm.right[1] != 0 ||
         st.eff_a[norm_slot] != centered_slot || st.eff_b[norm_slot] != dev_slot) {
+        return false;
+    }
+    const auto &sp_cent = st.slots[centered_slot].spec;
+    if (sp_cent.op != HE_SUB || sp_cent.rank != 2 ||
+        sp_cent.dims[0] != rows || sp_cent.dims[1] != cols ||
+        sp_cent.left[0] != cols || sp_cent.left[1] != 1 ||
+        sp_cent.right[0] != 1 || sp_cent.right[1] != 0) {
+        return false;
+    }
+    const uint64_t orig_x_slot = st.eff_a[centered_slot];
+    const uint64_t orig_mean_slot = st.eff_b[centered_slot];
+    const auto &sp_mean = st.slots[orig_mean_slot].spec;
+    if (sp_mean.op != HE_MEAN || st.eff_a[orig_mean_slot] != orig_x_slot ||
+        sp_mean.count != rows || sp_mean.cols != cols || sp_mean.inner != 1) {
         return false;
     }
     if (!is_flat_binary_op(sp10, HE_MUL, total) ||
@@ -233,10 +255,11 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
         sp13.count != rows || sp13.cols != cols || sp13.inner != 1) {
         return false;
     }
-    if (!is_right_scalar_op(sp14, HE_MUL, rows) || st.eff_a[k[14]] != k[13] ||
-        st.slots[st.eff_b[k[14]]].spec.op != HE_LEAF) {
+    if (!is_right_scalar_op(sp14, HE_MUL, rows) || st.eff_a[k[14]] != k[13]) {
         return false;
     }
+    const uint64_t scale2_slot = st.eff_b[k[14]];
+    if (scale2_slot >= i && st.slots[scale2_slot].spec.op != HE_LEAF) return false;
     if (sp15.op != HE_GATHER || sp15.rank != 2 || sp15.dims[0] != rows || sp15.dims[1] != cols ||
         sp15.left[0] != 1 || sp15.left[1] != 0 || st.eff_a[k[15]] != k[14]) {
         return false;
@@ -260,6 +283,8 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
     const float *pnorm = st.slots[norm_slot].data;
     const float *pdev = st.slots[dev_slot].data;
     const float *pgam = st.slots[gamma_slot].data;
+    const float *ps1 = st.slots[scale1_slot].data;
+    const float *ps2 = st.slots[scale2_slot].data;
     float *pdb = st.slots[last_db].data;
     float *pdg = st.slots[last_dg].data;
     float *pdx = st.slots[k[16]].data;
@@ -295,10 +320,12 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
         st.add_read(t_dx, norm_slot);
         st.add_read(t_dx, dev_slot);
         st.add_read(t_dx, gamma_slot);
+        st.add_read(t_dx, scale1_slot);
+        st.add_read(t_dx, scale2_slot);
         t_dx.writes.push_back(s_dn);
         for (unsigned j = 0; j < 17; ++j) t_dx.writes.push_back(k[j]);
         t_dx.run = [=](cudaStream_t stream, unsigned) {
-            launch_layernorm_bwd_dx_vec4(stream, rows, cols, pdy, pnorm, pdev, pgam, pdx);
+            launch_layernorm_bwd_dx_vec4(stream, rows, cols, pdy, pnorm, pdev, pgam, pdx, ps1, ps2);
             return status(cudaGetLastError());
         };
         st.emit(std::move(t_dx));
@@ -311,33 +338,39 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
 // Fuse LayerNorm affine tail (fallback for cols > 2048).
 inline bool try_fuse_norm_affine(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;
-    if (!is_col_bcast_vec4(s, HE_DIV, st.slots[s.a].data, st.slots[i].data)) return false;
+    const uint64_t x_slot = st.eff_a[i];
+    const uint64_t std_slot = st.eff_b[i];
+    if (!is_col_bcast_vec4(s, HE_DIV, st.slots[x_slot].data, st.slots[i].data)) return false;
     const uint64_t n1 = st.next_op(i + 1);
     const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
     if (n2 >= st.count ||
-        st.slots[n1].spec.a != i || st.slots[n2].spec.a != n1 ||
+        st.eff_a[n1] != i || st.eff_a[n2] != n1 ||
         st.slots[n1].spec.dims[0] != s.dims[0] || st.slots[n1].spec.dims[1] != s.dims[1] ||
-        st.slots[n2].spec.dims[0] != s.dims[0] || st.slots[n2].spec.dims[1] != s.dims[1] ||
-        !is_row_bcast_vec4(st.slots[n1].spec, HE_MUL, st.slots[i].data,
-                           st.slots[st.slots[n1].spec.b].data, st.slots[n1].data) ||
+        st.slots[n2].spec.dims[0] != s.dims[0] || st.slots[n2].spec.dims[1] != s.dims[1]) {
+        return false;
+    }
+    const uint64_t g_slot = st.eff_b[n1];
+    const uint64_t b_slot = st.eff_b[n2];
+    if (!is_row_bcast_vec4(st.slots[n1].spec, HE_MUL, st.slots[i].data,
+                           st.slots[g_slot].data, st.slots[n1].data) ||
         !is_row_bcast_vec4(st.slots[n2].spec, HE_ADD, st.slots[n1].data,
-                           st.slots[st.slots[n2].spec.b].data, st.slots[n2].data)) {
+                           st.slots[b_slot].data, st.slots[n2].data)) {
         return false;
     }
     const uint64_t rows = s.dims[0], quads = s.dims[1] >> 2;
-    const float *px = st.slots[s.a].data;
-    const float *pstd = st.slots[s.b].data;
-    const float *pg = st.slots[st.slots[n1].spec.b].data;
-    const float *pb = st.slots[st.slots[n2].spec.b].data;
+    const float *px = st.slots[x_slot].data;
+    const float *pstd = st.slots[std_slot].data;
+    const float *pg = st.slots[g_slot].data;
+    const float *pb = st.slots[b_slot].data;
     float *on = st.elide_if_dead(i, n2) ? nullptr : st.slots[i].data;
     float *os = st.elide_if_dead(n1, n2) ? nullptr : st.slots[n1].data;
     float *out = st.slots[n2].data;
 
     FusedTask task;
-    st.add_read(task, s.a);
-    st.add_read(task, s.b);
-    st.add_read(task, st.slots[n1].spec.b);
-    st.add_read(task, st.slots[n2].spec.b);
+    st.add_read(task, x_slot);
+    st.add_read(task, std_slot);
+    st.add_read(task, g_slot);
+    st.add_read(task, b_slot);
     task.writes = {i, n1, n2};
     task.run = [=](cudaStream_t stream, unsigned) {
         dim3 grid, block;
@@ -358,7 +391,7 @@ inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
     const auto &s0 = st.slots[i].spec;
     if (s0.op != HE_MUL || s0.rank != 1 || s0.left[0] != 1 || s0.right[0] != 0) return false;
     const uint64_t x_slot = st.eff_a[i];
-    const uint64_t scale_slot = s0.b;
+    const uint64_t scale_slot = st.eff_b[i];
     const uint64_t n1 = st.next_op(i + 1);
     if (n1 >= st.count) return false;
 
@@ -367,18 +400,19 @@ inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
     uint64_t mask_slot = 0, mask_rows = 1;
     uint64_t ls_slot = n1, exp_slot = 0;
 
-    if (s1.op == HE_ADD && s1.a == i && s1.count == s0.count) {
+    if (s1.op == HE_ADD && st.eff_a[n1] == i && s1.count == s0.count) {
         const uint64_t n2 = st.next_op(n1 + 1);
         const uint64_t n3 = n2 < st.count ? st.next_op(n2 + 1) : st.count;
         if (n3 >= st.count) return false;
         const auto &s2 = st.slots[n2].spec;
         const auto &s3 = st.slots[n3].spec;
-        if (s2.op != HE_LOG_SOFTMAX || s2.a != n1 || s2.inner != 1 ||
-            s3.op != HE_EXP || s3.a != n2) {
+        if (s2.op != HE_LOG_SOFTMAX || st.eff_a[n2] != n1 || s2.inner != 1 ||
+            s3.op != HE_EXP || st.eff_a[n3] != n2) {
             return false;
         }
         const uint64_t rows = s2.count / s2.cols;
-        if (is_row_bcast_vec4(s1, HE_ADD, st.slots[i].data, st.slots[s1.b].data, st.slots[n1].data) &&
+        const uint64_t n1_b = st.eff_b[n1];
+        if (is_row_bcast_vec4(s1, HE_ADD, st.slots[i].data, st.slots[n1_b].data, st.slots[n1].data) &&
             s1.dims[1] % s2.cols == 0) {
             mask_rows = s1.dims[1] / s2.cols;
         } else if (is_flat_binary_op(s1, HE_ADD, s0.count)) {
@@ -387,12 +421,12 @@ inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
             return false;
         }
         has_mask = true;
-        mask_slot = s1.b;
+        mask_slot = n1_b;
         ls_slot = n2;
         exp_slot = n3;
-    } else if (s1.op == HE_LOG_SOFTMAX && s1.a == i && s1.inner == 1) {
+    } else if (s1.op == HE_LOG_SOFTMAX && st.eff_a[n1] == i && s1.inner == 1) {
         const uint64_t n2 = st.next_op(n1 + 1);
-        if (n2 >= st.count || st.slots[n2].spec.op != HE_EXP || st.slots[n2].spec.a != n1)
+        if (n2 >= st.count || st.slots[n2].spec.op != HE_EXP || st.eff_a[n2] != n1)
             return false;
         ls_slot = n1;
         exp_slot = n2;
@@ -406,11 +440,15 @@ inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
     const float *x_ptr = st.slots[x_slot].data;
     const float *sc_ptr = st.slots[scale_slot].data;
     const float *mask_ptr = has_mask ? st.slots[mask_slot].data : nullptr;
-    float *os = st.elide_if_dead(i, exp_slot) ? nullptr : st.slots[i].data;
-    float *om = has_mask ? (st.elide_if_dead(n1, exp_slot) ? nullptr : st.slots[n1].data) : nullptr;
-    float *ol = st.elide_if_dead(ls_slot, exp_slot) ? nullptr : st.slots[ls_slot].data;
+    float *os = st.dead_after(i, exp_slot) ? nullptr : st.slots[i].data;
+    float *om = has_mask ? (st.dead_after(n1, exp_slot) ? nullptr : st.slots[n1].data) : nullptr;
+    float *ol = st.dead_after(ls_slot, exp_slot) ? nullptr : st.slots[ls_slot].data;
     float *oe = st.slots[exp_slot].data;
     if (!can_softmax_vec4(cols, x_ptr, mask_ptr, os, om, ol, oe)) return false;
+
+    st.elide_if_dead(i, exp_slot);
+    if (has_mask) st.elide_if_dead(n1, exp_slot);
+    st.elide_if_dead(ls_slot, exp_slot);
 
     FusedTask task;
     st.add_read(task, x_slot);
@@ -434,15 +472,16 @@ inline bool try_fuse_softmax(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;
     if (s.op != HE_LOG_SOFTMAX || s.inner != 1) return false;
     const uint64_t n1 = st.next_op(i + 1);
-    if (n1 >= st.count || st.slots[n1].spec.op != HE_EXP || st.slots[n1].spec.a != i) return false;
+    if (n1 >= st.count || st.slots[n1].spec.op != HE_EXP || st.eff_a[n1] != i) return false;
 
     const uint64_t x_slot = st.eff_a[i];
     const uint64_t rows = s.count / s.cols;
     const float *x_ptr = st.slots[x_slot].data;
-    float *log_dst = st.elide_if_dead(i, n1) ? nullptr : st.slots[i].data;
+    float *log_dst = st.dead_after(i, n1) ? nullptr : st.slots[i].data;
     float *exp_dst = st.slots[n1].data;
 
     if (can_softmax_vec4(s.cols, x_ptr, nullptr, nullptr, nullptr, log_dst, exp_dst)) {
+        st.elide_if_dead(i, n1);
         FusedTask task;
         st.add_read(task, x_slot);
         task.writes = {i, n1};
@@ -459,6 +498,7 @@ inline bool try_fuse_softmax(ScheduleState &st, uint64_t &i) {
 
     const unsigned threads = row_threads(rows, s.cols);
     if (s.cols > 8ULL * threads) return false;
+    st.elide_if_dead(i, n1);
     FusedTask task;
     st.add_read(task, x_slot);
     task.writes = {i, n1};
@@ -643,37 +683,39 @@ inline bool try_fuse_rmsnorm_full(ScheduleState &st, uint64_t &i) {
     const auto &s4 = st.slots[idx[4]].spec;
     const auto &s5 = st.slots[idx[5]].spec;
 
-    if (s1.op != HE_MEAN || s1.a != idx[0] || s1.inner != 1 ||
+    if (s1.op != HE_MEAN || st.eff_a[idx[1]] != idx[0] || s1.inner != 1 ||
         (s1.cols & 3) != 0 || s1.cols < 4 || s1.cols > 2048) {
         return false;
     }
     const uint64_t rows = s1.count, cols = s1.cols, total = rows * cols;
     if (s0.count != total) return false;
-    if (!is_right_scalar_op(s2, HE_ADD, rows) || s2.a != idx[1]) return false;
-    if (!is_flat_unary_op(s3, HE_RSQRT, rows) || s3.a != idx[2]) return false;
+    if (!is_right_scalar_op(s2, HE_ADD, rows) || st.eff_a[idx[2]] != idx[1]) return false;
+    if (!is_flat_unary_op(s3, HE_RSQRT, rows) || st.eff_a[idx[3]] != idx[2]) return false;
     const bool mul_x_ok =
         (rows == 1 ? is_right_scalar_op(s4, HE_MUL, total)
                    : is_col_bcast_vec4(s4, HE_MUL, st.slots[x_slot].data, st.slots[idx[4]].data) &&
                          s4.dims[0] == rows && s4.dims[1] == cols) &&
-        s4.a == x_slot && s4.b == idx[3];
+        st.eff_a[idx[4]] == x_slot && st.eff_b[idx[4]] == idx[3];
     if (!mul_x_ok) return false;
-    if (!is_row_bcast_2d(s5, HE_MUL, rows, cols) || s5.a != idx[4]) return false;
+    if (!is_row_bcast_2d(s5, HE_MUL, rows, cols) || st.eff_a[idx[5]] != idx[4]) return false;
 
-    const uint64_t eps_slot = s2.b, scale_slot = s5.b;
+    const uint64_t eps_slot = st.eff_b[idx[2]];
+    const uint64_t scale_slot = st.eff_b[idx[5]];
     const float *x_ptr = st.slots[x_slot].data;
     const float *eps_ptr = st.slots[eps_slot].data;
     const float *scale_ptr = st.slots[scale_slot].data;
-    float *sq_out = st.elide_if_dead(idx[0], idx[5]) ? nullptr : st.slots[idx[0]].data;
-    float *mean_sq_out = st.elide_if_dead(idx[1], idx[5]) ? nullptr : st.slots[idx[1]].data;
-    float *stab_out = st.elide_if_dead(idx[2], idx[5]) ? nullptr : st.slots[idx[2]].data;
-    float *inv_rms_out = st.elide_if_dead(idx[3], idx[5]) ? nullptr : st.slots[idx[3]].data;
-    float *norm_out = st.elide_if_dead(idx[4], idx[5]) ? nullptr : st.slots[idx[4]].data;
+    float *sq_out = st.dead_after(idx[0], idx[5]) ? nullptr : st.slots[idx[0]].data;
+    float *mean_sq_out = st.dead_after(idx[1], idx[5]) ? nullptr : st.slots[idx[1]].data;
+    float *stab_out = st.dead_after(idx[2], idx[5]) ? nullptr : st.slots[idx[2]].data;
+    float *inv_rms_out = st.dead_after(idx[3], idx[5]) ? nullptr : st.slots[idx[3]].data;
+    float *norm_out = st.dead_after(idx[4], idx[5]) ? nullptr : st.slots[idx[4]].data;
     float *out = st.slots[idx[5]].data;
 
     if (!aligned16(scale_ptr) || !aligned16(out) ||
         (sq_out && !aligned16(sq_out)) || (norm_out && !aligned16(norm_out))) {
         return false;
     }
+    for (unsigned k = 0; k < 5; ++k) st.elide_if_dead(idx[k], idx[5]);
 
     FusedTask task;
     st.add_read(task, x_slot);
@@ -761,7 +803,11 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
     else return false;
 
     // Mathematically guarantee norm == x * inv_rms!
-    if (st.slots[norm_slot].spec.op != HE_MUL ||
+    const auto &sp_norm = st.slots[norm_slot].spec;
+    if (sp_norm.op != HE_MUL || sp_norm.rank != 2 ||
+        sp_norm.dims[0] != rows || sp_norm.dims[1] != cols ||
+        sp_norm.left[0] != cols || sp_norm.left[1] != 1 ||
+        sp_norm.right[0] != 1 || sp_norm.right[1] != 0 ||
         st.eff_a[norm_slot] != x_slot || st.eff_b[norm_slot] != inv_rms_slot) {
         return false;
     }
@@ -775,19 +821,21 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
           (st.eff_a[k[4]] == inv_rms_slot && st.eff_b[k[4]] == k[3]))) {
         return false;
     }
-    if (!is_right_scalar_op(sp5, HE_MUL, rows) || st.eff_a[k[5]] != k[4] ||
-        st.slots[st.eff_b[k[5]]].spec.op != HE_LEAF) {
+    if (!is_right_scalar_op(sp5, HE_MUL, rows) || st.eff_a[k[5]] != k[4]) {
         return false;
     }
+    const uint64_t coeff1_slot = st.eff_b[k[5]];
+    if (coeff1_slot >= i && st.slots[coeff1_slot].spec.op != HE_LEAF) return false;
     if (!is_flat_binary_op(sp6, HE_MUL, rows) ||
         !((st.eff_a[k[6]] == k[2] && st.eff_b[k[6]] == k[5]) ||
           (st.eff_a[k[6]] == k[5] && st.eff_b[k[6]] == k[2]))) {
         return false;
     }
-    if (!is_right_scalar_op(sp7, HE_MUL, rows) || st.eff_a[k[7]] != k[6] ||
-        st.slots[st.eff_b[k[7]]].spec.op != HE_LEAF) {
+    if (!is_right_scalar_op(sp7, HE_MUL, rows) || st.eff_a[k[7]] != k[6]) {
         return false;
     }
+    const uint64_t coeff2_slot = st.eff_b[k[7]];
+    if (coeff2_slot >= i && st.slots[coeff2_slot].spec.op != HE_LEAF) return false;
     if (sp8.op != HE_GATHER || sp8.rank != 2 || sp8.dims[0] != rows || sp8.dims[1] != cols ||
         sp8.left[0] != 1 || sp8.left[1] != 0 || st.eff_a[k[8]] != k[7]) {
         return false;
@@ -818,6 +866,8 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
     const float *pnorm = st.slots[norm_slot].data;
     const float *pinv = st.slots[inv_rms_slot].data;
     const float *pgam = st.slots[scale_slot].data;
+    const float *pc1 = st.slots[coeff1_slot].data;
+    const float *pc2 = st.slots[coeff2_slot].data;
     float *pdg = st.slots[last_dg].data;
     float *pdx = st.slots[k[11]].data;
     if (!aligned16(pdy) || !aligned16(pnorm) || !aligned16(pgam) ||
@@ -849,10 +899,12 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
         st.add_read(t_dx, norm_slot);
         st.add_read(t_dx, inv_rms_slot);
         st.add_read(t_dx, scale_slot);
+        st.add_read(t_dx, coeff1_slot);
+        st.add_read(t_dx, coeff2_slot);
         t_dx.writes.push_back(i);
         for (unsigned j = 0; j < 12; ++j) t_dx.writes.push_back(k[j]);
         t_dx.run = [=](cudaStream_t stream, unsigned) {
-            launch_rmsnorm_bwd_dx_vec4(stream, rows, cols, pdy, pnorm, pinv, pgam, pdx);
+            launch_rmsnorm_bwd_dx_vec4(stream, rows, cols, pdy, pnorm, pinv, pgam, pdx, pc1, pc2);
             return status(cudaGetLastError());
         };
         st.emit(std::move(t_dx));

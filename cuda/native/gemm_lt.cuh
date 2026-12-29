@@ -133,7 +133,7 @@ class CublasLtEngine {
     }
 
     int ensure_stream_scratch(cudaStream_t stream, unsigned stream_idx,
-                              size_t need_a, size_t need_b) {
+                              size_t need_a, size_t need_b, bool *reallocated = nullptr) {
         if (cast_a_cap[stream_idx] >= need_a && cast_b_cap[stream_idx] >= need_b) return HE_OK;
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
@@ -146,6 +146,7 @@ class CublasLtEngine {
                 cast_a[stream_idx] = nullptr;
                 cast_a_cap[stream_idx] = 0;
             }
+            if (reallocated) *reallocated = true;
             HE_TRY(status(cudaMalloc(&cast_a[stream_idx], need_a * sizeof(uint16_t))));
             cast_a_cap[stream_idx] = need_a;
         }
@@ -155,6 +156,7 @@ class CublasLtEngine {
                 cast_b[stream_idx] = nullptr;
                 cast_b_cap[stream_idx] = 0;
             }
+            if (reallocated) *reallocated = true;
             HE_TRY(status(cudaMalloc(&cast_b[stream_idx], need_b * sizeof(uint16_t))));
             cast_b_cap[stream_idx] = need_b;
         }
@@ -261,8 +263,18 @@ public:
         return resolve_mode() != HE_MATH_PEDANTIC_F32;
     }
 
+    bool needs_cast_scratch(size_t max_a, size_t max_b) const {
+        if (!uses_low_precision_cast() || (max_a == 0 && max_b == 0)) return false;
+        for (unsigned i = 0; i < max_streams; ++i) {
+            if (cast_a_cap[i] < max_a || cast_b_cap[i] < max_b) return true;
+        }
+        return false;
+    }
+
     // Pre-grow reusable FP16/BF16 cast scratch buffers outside CUDA Graph capture.
-    int preallocate_cast_scratch(cudaStream_t stream, size_t max_a, size_t max_b) {
+    int preallocate_cast_scratch(cudaStream_t stream, size_t max_a, size_t max_b,
+                                 bool &reallocated) {
+        reallocated = false;
         if (!uses_low_precision_cast() || (max_a == 0 && max_b == 0)) return HE_OK;
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
@@ -270,7 +282,7 @@ public:
             return HE_OK;
         }
         for (unsigned i = 0; i < max_streams; ++i) {
-            HE_TRY(ensure_stream_scratch(stream, i, max_a, max_b));
+            HE_TRY(ensure_stream_scratch(stream, i, max_a, max_b, &reallocated));
         }
         return HE_OK;
     }
@@ -346,12 +358,12 @@ public:
         return rc == CUBLAS_STATUS_SUCCESS ? HE_OK : HE_BLAS;
     }
 
-    // Check if an epilogue mode has at least one valid heuristic on this GPU/shape.
-    bool supports_epilogue(int m, int n, int k, bool trans_a, bool trans_b,
-                           LtEpilogue epi, const float *bias) {
+    // Check if a GEMM shape/epilogue has at least one valid heuristic on this GPU.
+    bool supports_gemm(int m, int n, int k, int batches, bool trans_a, bool trans_b,
+                       LtEpilogue epi, const float *bias) {
         if (!handle) return false;
         const uint32_t eff_mode = resolve_mode();
-        const Key key{m, n, k, 1, trans_a, trans_b, epi, eff_mode};
+        const Key key{m, n, k, batches, trans_a, trans_b, epi, eff_mode};
         for (const auto &e : cache) {
             if (e.key == key) return e.valid;
         }
@@ -376,6 +388,12 @@ public:
         }
         destroy_descs(desc, lB, lA, lC);
         return ok;
+    }
+
+    // Check if an epilogue mode has at least one valid heuristic on this GPU/shape.
+    bool supports_epilogue(int m, int n, int k, bool trans_a, bool trans_b,
+                           LtEpilogue epi, const float *bias) {
+        return supports_gemm(m, n, k, 1, trans_a, trans_b, epi, bias);
     }
 };
 

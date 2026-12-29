@@ -306,6 +306,7 @@ __global__ void rmsprop_step_kernel(
     float * __restrict__ w_out,
     const float * __restrict__ alphap,
     const float * __restrict__ one_minus_ap,
+    const float * __restrict__ floorp,
     const float * __restrict__ epsp,
     const float * __restrict__ momp,
     const float * __restrict__ lrp,
@@ -313,6 +314,7 @@ __global__ void rmsprop_step_kernel(
     uint32_t check_flags,
     int *invalid) {
     const float alpha = *alphap, oma = *one_minus_ap, eps = *epsp, lr = *lrp;
+    const float vfloor = floorp ? *floorp : 0.0f;
     const float mom = momp ? *momp : 0.0f;
     const float wd = wdp ? *wdp : 0.0f;
     const bool centered = gavg_in != nullptr;
@@ -335,7 +337,9 @@ __global__ void rmsprop_step_kernel(
             gavg_out[i] = gan;
             if (chk_ga && !isfinite(gan)) atomicExch(invalid, 1);
             const float raw_var = sqn - gan * gan;
-            var = (raw_var != raw_var) ? raw_var : (raw_var > 0.0f ? raw_var : 0.0f);
+            var = (raw_var != raw_var)
+                      ? raw_var
+                      : ((vfloor != vfloor) ? vfloor : (raw_var > vfloor ? raw_var : vfloor));
         }
         const float step_dir = g / (sqrtf(var) + eps);
         float dir = step_dir;

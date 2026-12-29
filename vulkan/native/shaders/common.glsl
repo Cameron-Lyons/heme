@@ -255,8 +255,11 @@ float heme_log1p(float x) {
 
 float heme_round_ties_away(float x) {
     // Matches C99 roundf() (ties away from zero, unlike GLSL roundEven).
-    if (!heme_isfinite(x) || x == 0.0) return x;
-    return x > 0.0 ? floor(x + 0.5) : ceil(x - 0.5);
+    if (!heme_isfinite(x) || x == 0.0 || abs(x) >= 8388608.0) return x;
+    float t = trunc(x);
+    float f = x - t;
+    float r = t + (abs(f) >= 0.5 ? (x > 0.0 ? 1.0 : -1.0) : 0.0);
+    return heme_copysign(r, x);
 }
 
 float heme_powf(float x, float y) {
@@ -425,10 +428,17 @@ bool topk_better(float va, uint ia, float vb, uint ib, bool largest) {
     return largest ? (va > vb) : (va < vb);
 }
 
+int arg_rank(float v, uint idx) {
+    if (heme_isnan(v)) return idx == 0u ? 2 : 0;
+    return 1;
+}
+
 bool arg_better(float va, uint ia, float vb, uint ib, bool is_max) {
-    return is_max
-        ? (va > vb || (!(vb > va) && ia < ib))
-        : (va < vb || (!(vb < va) && ia < ib));
+    int ra = arg_rank(va, ia);
+    int rb = arg_rank(vb, ib);
+    if (ra != rb) return ra > rb;
+    if (ra == 1 && va != vb) return is_max ? (va > vb) : (va < vb);
+    return ia < ib;
 }
 
 // 64-bit unsigned arithmetic emulated via uvec2(lo, hi) for bit-exact SplitMix64.

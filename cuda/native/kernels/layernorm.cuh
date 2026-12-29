@@ -234,7 +234,9 @@ __global__ void layernorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
                                              const float * __restrict__ norm,
                                              const float * __restrict__ dev,
                                              const float * __restrict__ gamma,
-                                             float * __restrict__ dx) {
+                                             float * __restrict__ dx,
+                                             const float * __restrict__ scale1_ptr = nullptr,
+                                             const float * __restrict__ scale2_ptr = nullptr) {
 #ifndef __CUDACC__
     __shared__ float host_scratch[block_size];
 #else
@@ -245,6 +247,8 @@ __global__ void layernorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
     const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(gamma);
     float4 * __restrict__ pdx = reinterpret_cast<float4 *>(dx);
     const float inv_cols = 1.0f / float(quads << 2);
+    const float s1_scale = scale2_ptr ? *scale2_ptr : inv_cols;
+    const float s2_scale = scale1_ptr ? *scale1_ptr : inv_cols;
 
     for (uint64_t base_r = uint64_t(blockIdx.x) * blockDim.y; base_r < rows;
          base_r += uint64_t(gridDim.x) * blockDim.y) {
@@ -272,8 +276,8 @@ __global__ void layernorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
         }
         const float sum1 = combine_subwarp<float, false, warp_size>(s1, host_scratch);
         const float sum2 = combine_subwarp<float, false, warp_size>(s2, host_scratch);
-        const float m1 = sum1 * inv_cols;
-        const float m2 = sum2 * inv_cols;
+        const float m1 = sum1 * s1_scale;
+        const float m2 = sum2 * s2_scale;
         const float inv_d = active ? (1.0f / dev[row]) : 0.0f;
 #ifdef __CUDACC__
 #pragma unroll
@@ -299,13 +303,17 @@ __global__ void layernorm_bwd_dx_block_kernel(uint64_t rows, uint64_t quads,
                                               const float * __restrict__ norm,
                                               const float * __restrict__ dev,
                                               const float * __restrict__ gamma,
-                                              float * __restrict__ dx) {
+                                              float * __restrict__ dx,
+                                              const float * __restrict__ scale1_ptr = nullptr,
+                                              const float * __restrict__ scale2_ptr = nullptr) {
     __shared__ float scratch[scratch_size];
     const float4 * __restrict__ pdy = reinterpret_cast<const float4 *>(dy);
     const float4 * __restrict__ pn = reinterpret_cast<const float4 *>(norm);
     const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(gamma);
     float4 * __restrict__ pdx = reinterpret_cast<float4 *>(dx);
     const float inv_cols = 1.0f / float(quads << 2);
+    const float s1_scale = scale2_ptr ? *scale2_ptr : inv_cols;
+    const float s2_scale = scale1_ptr ? *scale1_ptr : inv_cols;
 
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t rbase = row * quads;
@@ -330,8 +338,8 @@ __global__ void layernorm_bwd_dx_block_kernel(uint64_t rows, uint64_t quads,
         }
         const float sum1 = combine_block<float, false>(s1, scratch);
         const float sum2 = combine_block<float, false>(s2, scratch);
-        const float m1 = sum1 * inv_cols;
-        const float m2 = sum2 * inv_cols;
+        const float m1 = sum1 * s1_scale;
+        const float m2 = sum2 * s2_scale;
         const float inv_d = 1.0f / dev[row];
 #ifdef __CUDACC__
 #pragma unroll
@@ -548,7 +556,9 @@ __global__ void rmsnorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
                                            const float * __restrict__ norm,
                                            const float * __restrict__ inv_rms,
                                            const float * __restrict__ scale,
-                                           float * __restrict__ dx) {
+                                           float * __restrict__ dx,
+                                           const float * __restrict__ coeff1_ptr = nullptr,
+                                           const float * __restrict__ coeff2_ptr = nullptr) {
 #ifndef __CUDACC__
     __shared__ float host_scratch[block_size];
 #else
@@ -558,7 +568,9 @@ __global__ void rmsnorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
     const float4 * __restrict__ pn = reinterpret_cast<const float4 *>(norm);
     const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(scale);
     float4 * __restrict__ pdx = reinterpret_cast<float4 *>(dx);
-    const float inv_cols = 1.0f / float(quads << 2);
+    const float scale_m2 = (coeff1_ptr && coeff2_ptr)
+        ? (2.0f * (*coeff1_ptr) * (*coeff2_ptr))
+        : (-1.0f / float(quads << 2));
 
     for (uint64_t base_r = uint64_t(blockIdx.x) * blockDim.y; base_r < rows;
          base_r += uint64_t(gridDim.x) * blockDim.y) {
@@ -583,7 +595,7 @@ __global__ void rmsnorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
                 s2 += (dg.x * n.x + dg.y * n.y) + (dg.z * n.z + dg.w * n.w);
             }
         }
-        const float m2 = combine_subwarp<float, false, warp_size>(s2, host_scratch) * inv_cols;
+        const float m2 = combine_subwarp<float, false, warp_size>(s2, host_scratch) * scale_m2;
         const float r = active ? inv_rms[row] : 0.0f;
 #ifdef __CUDACC__
 #pragma unroll
@@ -592,10 +604,10 @@ __global__ void rmsnorm_bwd_dx_warp_kernel(uint64_t rows, uint64_t quads,
             const uint64_t q = threadIdx.x + uint64_t(k) * warp_size;
             if (active && q < quads) {
                 pdx[rbase + q] = {
-                    (dn[k].x - nv[k].x * m2) * r,
-                    (dn[k].y - nv[k].y * m2) * r,
-                    (dn[k].z - nv[k].z * m2) * r,
-                    (dn[k].w - nv[k].w * m2) * r
+                    (dn[k].x + nv[k].x * m2) * r,
+                    (dn[k].y + nv[k].y * m2) * r,
+                    (dn[k].z + nv[k].z * m2) * r,
+                    (dn[k].w + nv[k].w * m2) * r
                 };
             }
         }
@@ -609,13 +621,17 @@ __global__ void rmsnorm_bwd_dx_block_kernel(uint64_t rows, uint64_t quads,
                                             const float * __restrict__ norm,
                                             const float * __restrict__ inv_rms,
                                             const float * __restrict__ scale,
-                                            float * __restrict__ dx) {
+                                            float * __restrict__ dx,
+                                            const float * __restrict__ coeff1_ptr = nullptr,
+                                            const float * __restrict__ coeff2_ptr = nullptr) {
     __shared__ float scratch[scratch_size];
     const float4 * __restrict__ pdy = reinterpret_cast<const float4 *>(dy);
     const float4 * __restrict__ pn = reinterpret_cast<const float4 *>(norm);
     const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(scale);
     float4 * __restrict__ pdx = reinterpret_cast<float4 *>(dx);
-    const float inv_cols = 1.0f / float(quads << 2);
+    const float scale_m2 = (coeff1_ptr && coeff2_ptr)
+        ? (2.0f * (*coeff1_ptr) * (*coeff2_ptr))
+        : (-1.0f / float(quads << 2));
 
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t rbase = row * quads;
@@ -637,7 +653,7 @@ __global__ void rmsnorm_bwd_dx_block_kernel(uint64_t rows, uint64_t quads,
                 s2 += (dg.x * n.x + dg.y * n.y) + (dg.z * n.z + dg.w * n.w);
             }
         }
-        const float m2 = combine_block<float, false>(s2, scratch) * inv_cols;
+        const float m2 = combine_block<float, false>(s2, scratch) * scale_m2;
         const float r = inv_rms[row];
 #ifdef __CUDACC__
 #pragma unroll
@@ -646,10 +662,10 @@ __global__ void rmsnorm_bwd_dx_block_kernel(uint64_t rows, uint64_t quads,
             const uint64_t q = threadIdx.x + uint64_t(k) * blockDim.x;
             if (q < quads) {
                 pdx[rbase + q] = {
-                    (dn[k].x - nv[k].x * m2) * r,
-                    (dn[k].y - nv[k].y * m2) * r,
-                    (dn[k].z - nv[k].z * m2) * r,
-                    (dn[k].w - nv[k].w * m2) * r
+                    (dn[k].x + nv[k].x * m2) * r,
+                    (dn[k].y + nv[k].y * m2) * r,
+                    (dn[k].z + nv[k].z * m2) * r,
+                    (dn[k].w + nv[k].w * m2) * r
                 };
             }
         }

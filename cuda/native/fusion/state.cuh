@@ -247,7 +247,7 @@ struct ScheduleState {
                 sp_sc.right[0] != 0 || eff_a[n_sc] != i || sp_sc.count != s_sc.count) {
                 continue;
             }
-            const uint64_t scale_slot = sp_sc.b;
+            const uint64_t scale_slot = eff_b[n_sc];
 
             uint64_t cur = next_op(n_sc + 1);
             if (cur >= count) continue;
@@ -257,7 +257,8 @@ struct ScheduleState {
             if (slots[cur].spec.op == HE_ADD && eff_a[cur] == n_sc &&
                 slots[cur].spec.count == s_sc.count) {
                 const auto &sm = slots[cur].spec;
-                if (is_row_bcast_vec4(sm, HE_ADD, slots[n_sc].data, slots[sm.b].data,
+                const uint64_t cur_b = eff_b[cur];
+                if (is_row_bcast_vec4(sm, HE_ADD, slots[n_sc].data, slots[cur_b].data,
                                       slots[cur].data) &&
                     sm.dims[1] % Tk == 0) {
                     mask_rows = sm.dims[1] / Tk;
@@ -267,7 +268,7 @@ struct ScheduleState {
                     continue;
                 }
                 has_mask = true;
-                mask_slot = sm.b;
+                mask_slot = cur_b;
                 masked_slot = cur;
                 ls_slot = next_op(cur + 1);
             }

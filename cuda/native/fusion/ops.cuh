@@ -25,15 +25,16 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
     const auto &s5 = st.slots[idx[5]].spec;
     const auto &s6 = st.slots[idx[6]].spec;
 
-    if (!is_flat_unary_op(s1, HE_SQUARE, n) || s1.a != idx[0]) return false;
-    if (s2.op != HE_MEAN || s2.a != idx[1] || s2.count != 1 || s2.cols != n || s2.inner != 1)
+    if (!is_flat_unary_op(s1, HE_SQUARE, n) || st.eff_a[idx[1]] != idx[0]) return false;
+    if (s2.op != HE_MEAN || st.eff_a[idx[2]] != idx[1] || s2.count != 1 || s2.cols != n || s2.inner != 1)
         return false;
     if (!is_flat_binary_op(s3, HE_MUL, 1)) return false;
-    if (s4.op != HE_GATHER || s4.rank != 1 || s4.left[0] != 0 || s4.a != idx[3] || s4.count != n)
+    if (s4.op != HE_GATHER || s4.rank != 1 || s4.left[0] != 0 || st.eff_a[idx[4]] != idx[3] || s4.count != n)
         return false;
-    if (!is_flat_binary_op(s5, HE_ADD, n) || s5.a != idx[0] || s5.b != idx[0]) return false;
+    if (!is_flat_binary_op(s5, HE_ADD, n) || st.eff_a[idx[5]] != idx[0] || st.eff_b[idx[5]] != idx[0]) return false;
     if (!is_flat_binary_op(s6, HE_MUL, n) ||
-        !((s6.a == idx[4] && s6.b == idx[5]) || (s6.a == idx[5] && s6.b == idx[4]))) {
+        !((st.eff_a[idx[6]] == idx[4] && st.eff_b[idx[6]] == idx[5]) ||
+          (st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[4]))) {
         return false;
     }
     if (!st.dead_after(idx[0], idx[6]) || !st.dead_after(idx[1], idx[6]) ||
@@ -42,8 +43,8 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
         return false;
     }
 
-    const uint64_t y_slot = st.eff_a[i], tgt_slot = s0.b;
-    const uint64_t seed_slot = s3.a, inv_n_slot = s3.b;
+    const uint64_t y_slot = st.eff_a[i], tgt_slot = st.eff_b[i];
+    const uint64_t seed_slot = st.eff_a[idx[3]], inv_n_slot = st.eff_b[idx[3]];
     const float *py = st.slots[y_slot].data;
     const float *pt = st.slots[tgt_slot].data;
     const float *pseed = st.slots[seed_slot].data;
@@ -91,8 +92,8 @@ inline bool try_fuse_relu_bwd(ScheduleState &st, uint64_t &i) {
     const auto &s1 = st.slots[n1].spec;
     if (!is_flat_binary_op(s1, HE_MUL, s0.count)) return false;
     uint64_t dy_slot = 0;
-    if (s1.a == i) dy_slot = s1.b;
-    else if (s1.b == i) dy_slot = st.eff_a[n1];
+    if (st.eff_a[n1] == i) dy_slot = st.eff_b[n1];
+    else if (st.eff_b[n1] == i) dy_slot = st.eff_a[n1];
     else return false;
 
     const uint64_t act_slot = st.eff_a[i];
@@ -130,7 +131,7 @@ inline bool try_fuse_chained_reduce(ScheduleState &st, uint64_t &i) {
         const uint64_t nxt = st.next_op(last + 1);
         if (nxt >= st.count) break;
         const auto &sn = st.slots[nxt].spec;
-        if (sn.op != s0.op || sn.a != last || sn.count != sn.inner) break;
+        if (sn.op != s0.op || st.eff_a[nxt] != last || sn.count != sn.inner) break;
         if (!st.dead_after(last, nxt)) break;
         total_cols *= sn.cols;
         last = nxt;
@@ -179,25 +180,27 @@ inline bool try_fuse_chained_reduce(ScheduleState &st, uint64_t &i) {
 // Fuse 2D row bias + GELU or SiLU activation (vec4).
 inline bool try_fuse_bias_ext_act(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;
-    if (!is_row_bcast_vec4(s, HE_ADD, st.slots[s.a].data, st.slots[s.b].data, st.slots[i].data)) {
+    const uint64_t a_slot = st.eff_a[i];
+    const uint64_t b_slot = st.eff_b[i];
+    if (!is_row_bcast_vec4(s, HE_ADD, st.slots[a_slot].data, st.slots[b_slot].data, st.slots[i].data)) {
         return false;
     }
     const uint64_t n1 = st.next_op(i + 1);
-    if (n1 >= st.count || st.slots[n1].spec.a != i || !aligned16(st.slots[n1].data)) {
+    if (n1 >= st.count || st.eff_a[n1] != i || !aligned16(st.slots[n1].data)) {
         return false;
     }
     const uint64_t act_op = st.slots[n1].spec.op;
     if (act_op != HE_GELU && act_op != HE_SILU) return false;
 
     const uint64_t rows = s.dims[0], quads = s.dims[1] >> 2;
-    const float *pa = st.slots[s.a].data;
-    const float *pb = st.slots[s.b].data;
+    const float *pa = st.slots[a_slot].data;
+    const float *pb = st.slots[b_slot].data;
     float *mid = st.elide_if_dead(i, n1) ? nullptr : st.slots[i].data;
     float *out = st.slots[n1].data;
 
     FusedTask task;
-    st.add_read(task, s.a);
-    st.add_read(task, s.b);
+    st.add_read(task, a_slot);
+    st.add_read(task, b_slot);
     task.writes = {i, n1};
     task.run = [=](cudaStream_t stream, unsigned) {
         dim3 grid, block;
@@ -217,29 +220,31 @@ inline bool try_fuse_bias_ext_act(ScheduleState &st, uint64_t &i) {
 // Fuse 2D row/col broadcast binary + unary.
 inline bool try_fuse_broadcast_unary(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;
+    const uint64_t a_slot = st.eff_a[i];
+    const uint64_t b_slot = st.eff_b[i];
     if (s.op < HE_ADD || s.op > HE_DIV || s.rank != 2 ||
         s.left[0] != s.dims[1] || s.left[1] != 1 || (s.dims[1] & 3) != 0 ||
-        !aligned16(st.slots[s.a].data) || !aligned16(st.slots[i].data)) {
+        !aligned16(st.slots[a_slot].data) || !aligned16(st.slots[i].data)) {
         return false;
     }
-    const bool row_bc = s.right[0] == 0 && s.right[1] == 1 && aligned16(st.slots[s.b].data);
+    const bool row_bc = s.right[0] == 0 && s.right[1] == 1 && aligned16(st.slots[b_slot].data);
     const bool col_bc = s.right[0] == 1 && s.right[1] == 0;
     if (!row_bc && !col_bc) return false;
     const uint64_t n1 = st.next_op(i + 1);
     if (n1 >= st.count || st.slots[n1].spec.op < HE_NEG || st.slots[n1].spec.op > HE_POSITIVE ||
-        st.slots[n1].spec.a != i || !aligned16(st.slots[n1].data)) {
+        st.eff_a[n1] != i || !aligned16(st.slots[n1].data)) {
         return false;
     }
     const uint64_t bin_op = s.op, un_op = st.slots[n1].spec.op;
     const uint64_t rows = s.dims[0], quads = s.dims[1] >> 2;
-    const float *pa = st.slots[s.a].data;
-    const float *pb = st.slots[s.b].data;
+    const float *pa = st.slots[a_slot].data;
+    const float *pb = st.slots[b_slot].data;
     float *mid = st.elide_if_dead(i, n1) ? nullptr : st.slots[i].data;
     float *out = st.slots[n1].data;
 
     FusedTask task;
-    st.add_read(task, s.a);
-    st.add_read(task, s.b);
+    st.add_read(task, a_slot);
+    st.add_read(task, b_slot);
     task.writes = {i, n1};
     task.run = [=](cudaStream_t stream, unsigned) {
         dim3 grid, block;
@@ -256,27 +261,30 @@ inline bool try_fuse_broadcast_unary(ScheduleState &st, uint64_t &i) {
 // Fuse scalar scale + 2D row add.
 inline bool try_fuse_scale_add_row(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;
+    const uint64_t a_slot = st.eff_a[i];
+    const uint64_t sc_slot = st.eff_b[i];
     if (s.op != HE_MUL || s.rank != 1 || s.left[0] != 1 || s.right[0] != 0 ||
-        !aligned16(st.slots[s.a].data) || !aligned16(st.slots[i].data)) {
+        !aligned16(st.slots[a_slot].data) || !aligned16(st.slots[i].data)) {
         return false;
     }
     const uint64_t n1 = st.next_op(i + 1);
-    if (n1 >= st.count || st.slots[n1].spec.a != i ||
-        !is_row_bcast_vec4(st.slots[n1].spec, HE_ADD, st.slots[i].data,
-                           st.slots[st.slots[n1].spec.b].data, st.slots[n1].data)) {
+    if (n1 >= st.count || st.eff_a[n1] != i) return false;
+    const uint64_t row_slot = st.eff_b[n1];
+    if (!is_row_bcast_vec4(st.slots[n1].spec, HE_ADD, st.slots[i].data,
+                           st.slots[row_slot].data, st.slots[n1].data)) {
         return false;
     }
     const uint64_t rows = st.slots[n1].spec.dims[0], quads = st.slots[n1].spec.dims[1] >> 2;
-    const float *pa = st.slots[s.a].data;
-    const float *psc = st.slots[s.b].data;
-    const float *prow = st.slots[st.slots[n1].spec.b].data;
+    const float *pa = st.slots[a_slot].data;
+    const float *psc = st.slots[sc_slot].data;
+    const float *prow = st.slots[row_slot].data;
     float *os = st.elide_if_dead(i, n1) ? nullptr : st.slots[i].data;
     float *out = st.slots[n1].data;
 
     FusedTask task;
-    st.add_read(task, s.a);
-    st.add_read(task, s.b);
-    st.add_read(task, st.slots[n1].spec.b);
+    st.add_read(task, a_slot);
+    st.add_read(task, sc_slot);
+    st.add_read(task, row_slot);
     task.writes = {i, n1};
     task.run = [=](cudaStream_t stream, unsigned) {
         dim3 grid, block;

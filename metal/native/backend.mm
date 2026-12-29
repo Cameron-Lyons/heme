@@ -298,7 +298,7 @@ struct Metal {
     id<MTLComputePipelineState> pso_index_add = nil;
     id<MTLComputePipelineState> pso_topk_indices = nil;
     id<MTLComputePipelineState> pso_cast_f32_to_f16 = nil;
-    id<MTLComputePipelineState> pso_cast_f32_to_bf16 = nil;
+    id<MTLComputePipelineState> pso_round_f16_f32 = nil;
     id<MTLComputePipelineState> pso_round_bf16_f32 = nil;
     id<MTLComputePipelineState> pso_layernorm_fwd = nil;
     id<MTLComputePipelineState> pso_rmsnorm_fwd = nil;
@@ -423,7 +423,7 @@ struct Metal {
             pso_index_add         = make_pipeline(@"index_add_kernel");
             pso_topk_indices      = make_pipeline(@"topk_indices_kernel");
             pso_cast_f32_to_f16   = make_pipeline(@"cast_f32_to_f16_kernel");
-            pso_cast_f32_to_bf16  = make_pipeline(@"cast_f32_to_bf16_kernel");
+            pso_round_f16_f32     = make_pipeline(@"round_f32_to_f16_in_f32_kernel");
             pso_round_bf16_f32    = make_pipeline(@"round_f32_to_bf16_in_f32_kernel");
             pso_layernorm_fwd     = make_pipeline(@"layernorm_fwd_kernel");
             pso_rmsnorm_fwd       = make_pipeline(@"rmsnorm_fwd_kernel");
@@ -440,7 +440,7 @@ struct Metal {
                 !pso_reduce_finish || !pso_reduce_small_rows || !pso_log_softmax ||
                 !pso_reduce_ext || !pso_gather_axis || !pso_scatter_add || !pso_index_select ||
                 !pso_index_add || !pso_topk_indices || !pso_cast_f32_to_f16 ||
-                !pso_cast_f32_to_bf16 || !pso_round_bf16_f32 || !pso_layernorm_fwd ||
+                !pso_round_f16_f32 || !pso_round_bf16_f32 || !pso_layernorm_fwd ||
                 !pso_rmsnorm_fwd || !pso_softmax_fused || !pso_adam_powers || !pso_adam_step ||
                 !pso_sgd_step || !pso_finite || !pso_pack_validation) {
                 return HE_DEVICE;
@@ -655,35 +655,24 @@ struct Metal {
         size_t elem_in = sizeof(float);
 
         if (math_mode == HE_MATH_FP16) {
-            HE_TRY(ensure_gemm_scratch(gemm_scratch_a, static_cast<size_t>(a_count) * 2));
-            HE_TRY(ensure_gemm_scratch(gemm_scratch_b, static_cast<size_t>(b_count) * 2));
-            HE_TRY(ensure_enc());
-            [active_enc setComputePipelineState:pso_cast_f32_to_f16];
-            CountParams pa{a_count, 0};
-            [active_enc setBuffer:buf_a offset:off_a atIndex:0];
-            [active_enc setBuffer:gemm_scratch_a offset:0 atIndex:1];
-            [active_enc setBytes:&pa length:sizeof(pa) atIndex:2];
-            dispatch_1d(a_count);
+            const NSUInteger f16_row_a = [MPSMatrixDescriptor
+                rowBytesForColumns:static_cast<NSUInteger>(k)
+                          dataType:MPSDataTypeFloat16];
+            const NSUInteger f16_row_b = [MPSMatrixDescriptor
+                rowBytesForColumns:static_cast<NSUInteger>(n)
+                          dataType:MPSDataTypeFloat16];
+            const bool packed_f16_ok =
+                (static_cast<NSUInteger>(k * 2) == f16_row_a) &&
+                (static_cast<NSUInteger>(n * 2) == f16_row_b) &&
+                ((k & 1ULL) == 0) && ((n & 1ULL) == 0) &&
+                (batches == 1 ||
+                 (((lhs_elems * 2) & 3ULL) == 0 && ((rhs_elems * 2) & 3ULL) == 0));
 
-            CountParams pb{b_count, 0};
-            [active_enc setBuffer:buf_b offset:off_b atIndex:0];
-            [active_enc setBuffer:gemm_scratch_b offset:0 atIndex:1];
-            [active_enc setBytes:&pb length:sizeof(pb) atIndex:2];
-            dispatch_1d(b_count);
-
-            src_a = gemm_scratch_a;
-            src_b = gemm_scratch_b;
-            src_off_a = 0;
-            src_off_b = 0;
-            dt_in = MPSDataTypeFloat16;
-            elem_in = 2;
-        } else if (math_mode == HE_MATH_BF16) {
-#if defined(__MAC_14_0)
-            if (@available(macOS 14.0, *)) {
+            if (packed_f16_ok) {
                 HE_TRY(ensure_gemm_scratch(gemm_scratch_a, static_cast<size_t>(a_count) * 2));
                 HE_TRY(ensure_gemm_scratch(gemm_scratch_b, static_cast<size_t>(b_count) * 2));
                 HE_TRY(ensure_enc());
-                [active_enc setComputePipelineState:pso_cast_f32_to_bf16];
+                [active_enc setComputePipelineState:pso_cast_f32_to_f16];
                 CountParams pa{a_count, 0};
                 [active_enc setBuffer:buf_a offset:off_a atIndex:0];
                 [active_enc setBuffer:gemm_scratch_a offset:0 atIndex:1];
@@ -700,15 +689,15 @@ struct Metal {
                 src_b = gemm_scratch_b;
                 src_off_a = 0;
                 src_off_b = 0;
-                dt_in = MPSDataTypeBFloat16;
+                dt_in = MPSDataTypeFloat16;
                 elem_in = 2;
-            } else
-#endif
-            {
+            } else {
+                // Odd k/n or unaligned FP16 rowBytes/batch stride: use exact FP16-rounded FP32
+                // storage so MPSMatrixDescriptor rowBytes and offsets remain 4-byte aligned.
                 HE_TRY(ensure_gemm_scratch(gemm_scratch_a, static_cast<size_t>(a_count) * 4));
                 HE_TRY(ensure_gemm_scratch(gemm_scratch_b, static_cast<size_t>(b_count) * 4));
                 HE_TRY(ensure_enc());
-                [active_enc setComputePipelineState:pso_round_bf16_f32];
+                [active_enc setComputePipelineState:pso_round_f16_f32];
                 CountParams pa{a_count, 0};
                 [active_enc setBuffer:buf_a offset:off_a atIndex:0];
                 [active_enc setBuffer:gemm_scratch_a offset:0 atIndex:1];
@@ -728,6 +717,31 @@ struct Metal {
                 dt_in = MPSDataTypeFloat32;
                 elem_in = sizeof(float);
             }
+        } else if (math_mode == HE_MATH_BF16) {
+            // Round operands to exact IEEE-754 RNE BF16 stored in FP32 and accumulate in FP32
+            // through MPSMatrixMultiplication (legacy MPSMatrixMultiplication rejects BFloat16).
+            HE_TRY(ensure_gemm_scratch(gemm_scratch_a, static_cast<size_t>(a_count) * 4));
+            HE_TRY(ensure_gemm_scratch(gemm_scratch_b, static_cast<size_t>(b_count) * 4));
+            HE_TRY(ensure_enc());
+            [active_enc setComputePipelineState:pso_round_bf16_f32];
+            CountParams pa{a_count, 0};
+            [active_enc setBuffer:buf_a offset:off_a atIndex:0];
+            [active_enc setBuffer:gemm_scratch_a offset:0 atIndex:1];
+            [active_enc setBytes:&pa length:sizeof(pa) atIndex:2];
+            dispatch_1d(a_count);
+
+            CountParams pb{b_count, 0};
+            [active_enc setBuffer:buf_b offset:off_b atIndex:0];
+            [active_enc setBuffer:gemm_scratch_b offset:0 atIndex:1];
+            [active_enc setBytes:&pb length:sizeof(pb) atIndex:2];
+            dispatch_1d(b_count);
+
+            src_a = gemm_scratch_a;
+            src_b = gemm_scratch_b;
+            src_off_a = 0;
+            src_off_b = 0;
+            dt_in = MPSDataTypeFloat32;
+            elem_in = sizeof(float);
         }
 
         end_enc();

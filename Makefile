@@ -7,6 +7,7 @@ CUDA_ARCH ?= sm_75
 CUDA_ARCHS ?= sm_75 sm_80 sm_89 sm_90 sm_120
 CUDA_FLAGS ?=
 USE_NCCL ?= 0
+USE_RCCL ?= 0
 HIPCC ?= $(shell command -v hipcc 2>/dev/null)
 ROCM_FLAGS ?=
 GLSLC ?= $(shell command -v glslc 2>/dev/null)
@@ -20,6 +21,14 @@ NCCL_LIBS := -lnccl
 else
 NCCL_FLAGS :=
 NCCL_LIBS :=
+endif
+
+ifeq ($(USE_RCCL),1)
+RCCL_FLAGS := -DHEME_USE_RCCL
+RCCL_LIBS := -lrccl
+else
+RCCL_FLAGS :=
+RCCL_LIBS :=
 endif
 
 ifeq ($(NVCC),$(CACHED_CUDA)/bin/nvcc)
@@ -91,7 +100,7 @@ help:
 	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s, USE_NCCL=%s)\n' '$(CUDA_ARCH)' '$(USE_NCCL)'
 	@printf '  cuda-toolkit     Install CUDA 13 compiler/cuBLAS wheels into %s\n' '$(CUDA_CACHE)'
 	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS)\n'
-	@printf '  rocm             Build build/libheme_rocm.so (AMD ROCm HIP + rocBLAS)\n'
+	@printf '  rocm             Build build/libheme_rocm.so (AMD ROCm HIP + rocBLAS, USE_RCCL=%s)\n' '$(USE_RCCL)'
 	@printf '  vulkan           Build build/libheme_vulkan.so (Vulkan 1.1 compute)\n'
 	@printf '  test-native      Run host C++ reference parity and cuBLAS layout tests\n'
 	@printf '  test-kernels     Run synchronized C++20 host tests of CUDA kernel bodies\n'
@@ -142,7 +151,8 @@ build/libheme_metal.dylib: $(METAL_NATIVE)/backend.mm build/metal_kernels.inc $(
 
 build/libheme_rocm.so: $(ROCM_NATIVE)/backend.hip $(CORE_HEADERS) | build
 	@test -n "$(HIPCC)" || { echo 'Install ROCm (hipcc + rocBLAS) first.'; exit 1; }
-	"$(HIPCC)" -std=c++17 -O3 -shared -fPIC -Wall -Wextra -Werror $(ROCM_FLAGS) $< -lrocblas -o $@
+	"$(HIPCC)" -std=c++17 -O3 -shared -fPIC -Wall -Wextra -Werror \
+		$(RCCL_FLAGS) $(ROCM_FLAGS) $< -lrocblas $(RCCL_LIBS) -o $@
 
 build/vulkan_shaders.inc: $(VULKAN_SHADERS) | build
 	@test -n "$(GLSLC)" || { echo 'Install shaderc (glslc) to compile Vulkan SPIR-V shaders.'; exit 1; }

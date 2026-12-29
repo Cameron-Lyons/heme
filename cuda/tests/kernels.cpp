@@ -968,6 +968,27 @@ void exercise_extended_reductions() {
     }
     assert(std::isnan(rmax_nan[1]) && std::isnan(rmin_nan[1]));
     assert(!std::isnan(rmax_nan[0]) && !std::isnan(rmin_nan[0]));
+
+    // Regression: parallel argmax/argmin strict total order with NaN (matching CPU sequential).
+    const float arg_nan_cases[4 * 4] = {
+        5.0f, 1.0f, NAN, 10.0f,   // NaN after index 0 ignored -> argmax=3, argmin=1
+        NAN, 1.0f, 10.0f, -5.0f,  // NaN at index 0 sticks -> argmax=0, argmin=0
+        1.0f, NAN, 10.0f, 10.0f,  // NaN ignored + tie -> argmax=2, argmin=0
+        NAN, NAN, NAN, NAN        // all NaN -> argmax=0, argmin=0
+    };
+    std::vector<float> amax_nan(4, -1.0f), amin_nan(4, -1.0f);
+    launch({4, 1, 1}, {32, 1, 1}, [&] {
+        HemeSpec s{};
+        s.count = 4;
+        s.cols = 4;
+        s.inner = 1;
+        s.op = HE_ARGMAX; heme::reduce_arg_kernel(s, arg_nan_cases, amax_nan.data());
+        s.op = HE_ARGMIN; heme::reduce_arg_kernel(s, arg_nan_cases, amin_nan.data());
+    });
+    assert(amax_nan[0] == 3.0f && amin_nan[0] == 1.0f);
+    assert(amax_nan[1] == 0.0f && amin_nan[1] == 0.0f);
+    assert(amax_nan[2] == 2.0f && amin_nan[2] == 0.0f);
+    assert(amax_nan[3] == 0.0f && amin_nan[3] == 0.0f);
 }
 
 void exercise_indexing_and_structural() {
@@ -1253,6 +1274,47 @@ void exercise_flash_attn_upgrades() {
     // Dh=128 sub-tiled (Hq=2, Hkv=1 MQA), causal, both layouts, saved & recomputed LSE.
     check_flash_attn_fwd_bwd<128, false>(1, 2, 1, 10, 10, true, true);
     check_flash_attn_fwd_bwd<128, true>(1, 2, 1, 9, 11, false, false);
+
+    // Regression: NaN in attention mask must propagate (never treated as -inf or tile-skipped).
+    {
+        constexpr uint32_t B = 1, Hq = 1, Hkv = 1, Tq = 4, Tk = 4, Dh = 32;
+        std::vector<float> Q(Tq * Dh, 0.25f), K(Tk * Dh, 0.25f), V(Tk * Dh, 0.5f);
+        std::vector<float> dO(Tq * Dh, 1.0f), O(Tq * Dh, 0.0f), LSE(Tq, 0.0f), D_tmp(Tq, 0.0f);
+        std::vector<float> dQ(Tq * Dh, 0.0f), dK(Tk * Dh, 0.0f), dV(Tk * Dh, 0.0f);
+        // Row 0: finite + NaN; Row 1: all finite; Row 2: NaN + -inf only (tests tile skip + m_new == -inf);
+        // Row 3: all finite.
+        const float ninf = -std::numeric_limits<float>::infinity();
+        std::vector<float> mask = {
+            0.0f, NAN,  0.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            ninf, NAN,  ninf, ninf,
+            0.0f, 0.0f, 0.0f, 0.0f
+        };
+        const float fsc = 1.0f / std::sqrt(float(Dh));
+        launch({1, 1, 1}, {32, 4, 1}, [&] {
+            heme::flash_attn_fwd_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), &fsc, mask.data(), Tq,
+                O.data(), LSE.data());
+        });
+        assert(std::isnan(O[0 * Dh]) && std::isnan(LSE[0]));
+        assert(std::isfinite(O[1 * Dh]) && std::isfinite(LSE[1]));
+        assert(std::isnan(O[2 * Dh]) && std::isnan(LSE[2]));
+        assert(std::isfinite(O[3 * Dh]) && std::isfinite(LSE[3]));
+
+        launch({1, 1, 1}, {32, 4, 1}, [&] {
+            heme::flash_attn_bwd_dq_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), O.data(), dO.data(),
+                &fsc, mask.data(), Tq, LSE.data(), dQ.data(), nullptr, D_tmp.data());
+            heme::flash_attn_bwd_dkv_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), dO.data(),
+                LSE.data(), D_tmp.data(), &fsc, mask.data(), Tq, dK.data(), dV.data());
+        });
+        assert(std::isnan(dQ[0 * Dh]));
+        assert(std::isfinite(dQ[1 * Dh]));
+        assert(std::isnan(dQ[2 * Dh]));
+        assert(std::isfinite(dQ[3 * Dh]));
+        assert(std::isnan(dK[1 * Dh]) && std::isnan(dV[1 * Dh]));
+    }
 }
 
 void exercise_implicit_gemm_conv2d() {
@@ -1435,10 +1497,11 @@ void exercise_new_optimizers() {
         close(w_out[i], w[i] - (g[i] / (std::sqrt(an) + eps) + w[i] * wd) * lr);
     }
 
-    // RMSprop centered + momentum + weight decay.
+    // RMSprop centered + momentum + weight decay (both 0.0 and non-zero variance floor).
+    const float vfloor_zero = 0.0f;
     launch({1, 1, 1}, {16, 1, 1}, [&] {
         heme::rmsprop_step_kernel(n, g, v, ga, mom, w, v_out, ga_out, mom_out, w_out,
-                                  &alpha, &oma, &eps, &mom_c, &lr, &wd, 15u, &flag);
+                                  &alpha, &oma, &vfloor_zero, &eps, &mom_c, &lr, &wd, 15u, &flag);
     });
     assert(flag == 0);
     for (uint64_t i = 0; i < n; ++i) {
@@ -1450,6 +1513,21 @@ void exercise_new_optimizers() {
         close(v_out[i], sqn);
         close(ga_out[i], gan);
         close(mom_out[i], mn);
+        close(w_out[i], w[i] - (mn + w[i] * wd) * lr);
+    }
+
+    const float vfloor_nonzero = 0.5f;
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::rmsprop_step_kernel(n, g, v, ga, mom, w, v_out, ga_out, mom_out, w_out,
+                                  &alpha, &oma, &vfloor_nonzero, &eps, &mom_c, &lr, &wd, 15u, &flag);
+    });
+    assert(flag == 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        const float sqn = v[i] * alpha + g[i] * g[i] * oma;
+        const float gan = ga[i] * alpha + g[i] * oma;
+        const float var = std::fmax(sqn - gan * gan, vfloor_nonzero);
+        const float sd = g[i] / (std::sqrt(var) + eps);
+        const float mn = mom[i] * mom_c + sd;
         close(w_out[i], w[i] - (mn + w[i] * wd) * lr);
     }
 
