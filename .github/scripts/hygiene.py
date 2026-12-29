@@ -56,18 +56,20 @@ def check_abi_parity() -> None:
     pkg_b = read("cuda/package.blood")
     bridge_c = read("cuda/bridge.c")
 
-    c_enums = dict(re.findall(r"\b(HEME_ABI|HEME_RANK|HE_[A-Z0-9_]+)\s*=\s*(-?\d+)", api_h))
-    b_consts = dict(re.findall(r"priv const ([A-Z0-9_]+):\s*(?:u64|i32)\s*=\s*(-?\d+)", abi_b))
+    c_enums = dict(re.findall(r"\b(HEME_ABI|HEME_RANK|HEME_DEVICE_NAME_LEN|HE_[A-Z0-9_]+)\s*=\s*(-?\d+)", api_h))
+    b_consts = dict(re.findall(r"priv const ([A-Z0-9_]+):\s*(?:u64|i32|u32)\s*=\s*(-?\d+)", abi_b))
     assert c_enums and b_consts, "failed to parse C or Blood ABI constants"
 
     mirrored: set[str] = set()
     for bname, bval in b_consts.items():
         if bname == "MAX_RANK":
             cname = "HEME_RANK"
+        elif bname == "DEVICE_NAME_LEN":
+            cname = "HEME_DEVICE_NAME_LEN"
         elif bname.startswith("STATUS_"):
             cname = "HE_" + bname[len("STATUS_"):]
-        elif bname.startswith("OP_"):
-            cname = "HE_" + bname[len("OP_"):]
+        elif bname.startswith(("OP_", "MATH_", "KIND_", "PAD_")):
+            cname = "HE_" + (bname[len("OP_"):] if bname.startswith("OP_") else bname)
         else:
             raise AssertionError(f"unexpected Blood ABI constant: {bname}")
         assert cname in c_enums, f"missing {cname} in cuda/native/api.h"
