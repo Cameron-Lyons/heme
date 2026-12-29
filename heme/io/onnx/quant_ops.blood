@@ -528,6 +528,56 @@ priv fn onnx_unwrap_qparam(
     (node, .None, .None)
 }
 
+priv fn onnx_is_qscale_dtype(dt: DType) -> bool {
+    dt is .F32 | .F16 | .BF16 | .F64
+}
+
+// Validates that an unwrapped ONNX opset 18 quantization parameter is scalar (rank 0 / [1]) or
+// 1D per-axis along either its unwrapped Reshape axis or the trailing broadcast axis.
+priv fn onnx_validate_qparam(
+    g: Graph,
+    orig: Node,
+    unwrapped_ax: Option<u64>,
+    x_shape: [u64],
+) -> Option<Option<u64>> {
+    let ps = g.steps[orig.slot].shape.view_of()
+    if ps.is_empty() || ps.eq([1]) { return .Some(unwrapped_ax) }
+    if ps.len() == 1 {
+        let ax = match unwrapped_ax {
+            .Some(a) => a
+            .None => {
+                if x_shape.is_empty() { return .None }
+                x_shape.len() - 1
+            }
+        }
+        if ax < x_shape.len() && ps[0] == x_shape[ax] { return .Some(.Some(ax)) }
+        return .None
+    }
+    .None
+}
+
+priv fn onnx_validate_matmul_zp(
+    g: Graph,
+    orig: Node,
+    unwrapped_ax: Option<u64>,
+    t_shape: [u64],
+    is_lhs: bool,
+) -> bool {
+    let ps = g.steps[orig.slot].shape.view_of()
+    if ps.is_empty() || ps.eq([1]) { return true }
+    if ps.len() != 1 || t_shape.is_empty() { return false }
+    let target_ax: u64 = if t_shape.len() == 1 {
+        0
+    } else if is_lhs {
+        t_shape.len() - 2
+    } else {
+        t_shape.len() - 1
+    }
+    if unwrapped_ax is .Some(ax) && ax != target_ax { return false }
+    if unwrapped_ax.is_none() && target_ax != t_shape.len() - 1 { return false }
+    ps[0] == t_shape[target_ax]
+}
+
 priv fn onnx_match_quantize_linear_core(
     g: Graph,
     slot: u64,
@@ -538,7 +588,8 @@ priv fn onnx_match_quantize_linear_core(
     let .Cast(inner, target_dt) = g.steps[slot].op else { return .None }
     if !(target_dt is .I8 | .U8 | .F8E4M3 | .F8E5M2) { return .None }
     if !onnx_single_internal(inner.slot, is_output, uses, skip) { return .None }
-    let x_rank = g.steps[slot].shape.len()
+    let x_shape = g.steps[slot].shape.view_of()
+    let x_rank = x_shape.len()
     let internal: Vec<u64> = [inner.slot]
 
     if target_dt is .F8E4M3 | .F8E5M2 {
@@ -546,17 +597,31 @@ priv fn onnx_match_quantize_linear_core(
             if g.steps[inner.slot].op is .Binary(a, b, .Add) {
                 if !onnx_single_internal(a.slot, is_output, uses, skip) { return .None }
                 let (zp_u, zax, zr) = onnx_unwrap_qparam(g, b, x_rank, is_output, uses, skip)
+                if g.steps[zp_u.slot].dtype != target_dt { return .None }
+                let .Some(vz_ax) = onnx_validate_qparam(g, zp_u, zax, x_shape) else {
+                    return .None
+                }
                 if zr is .Some(rs) { internal.push(rs) }
                 internal.push(a.slot)
-                (a, .Some(zp_u), zax)
+                (a, .Some(zp_u), vz_ax)
             } else {
                 (inner, .None, .None)
             }
         let .Binary(x, sc_b, .Div) = g.steps[scaled.slot].op else { return .None }
+        if !g.steps[x.slot].shape.view_of().eq(x_shape) { return .None }
         let (sc_u, sax, sr) = onnx_unwrap_qparam(g, sc_b, x_rank, is_output, uses, skip)
+        if !onnx_is_qscale_dtype(g.steps[sc_u.slot].dtype) { return .None }
+        let .Some(vsc_ax) = onnx_validate_qparam(g, sc_u, sax, x_shape) else { return .None }
+        if zp_opt is .Some(zp_u) {
+            if !onnx_qparam_shapes_compatible(
+                g.steps[sc_u.slot].shape.view_of(), g.steps[zp_u.slot].shape.view_of(),
+            ) {
+                return .None
+            }
+        }
         if sr is .Some(rs) { internal.push(rs) }
-        if sax is .Some(a1) && zp_ax is .Some(a2) && a1 != a2 { return .None }
-        let ax = sax ?? (zp_ax ?? 1)
+        if vsc_ax is .Some(a1) && zp_ax is .Some(a2) && a1 != a2 { return .None }
+        let ax = vsc_ax ?? (zp_ax ?? 1)
         return .Some((x, sc_u, zp_opt, target_dt, ax, move internal))
     }
 
@@ -578,9 +643,10 @@ priv fn onnx_match_quantize_linear_core(
             && onnx_match_round_ties_even(g, rnd.slot, is_output, uses, skip).is_some()
         {
             let (zp_u, zax, zr) = onnx_unwrap_qparam(g, zp_b, x_rank, is_output, uses, skip)
+            let .Some(vz_ax) = onnx_validate_qparam(g, zp_u, zax, x_shape) else { return .None }
             if zr is .Some(rs) { internal.push(rs) }
             internal.push(rnd.slot)
-            (rnd, .Some(zp_u), zax)
+            (rnd, .Some(zp_u), vz_ax)
         } else {
             (shifted, .None, .None)
         }
@@ -592,11 +658,21 @@ priv fn onnx_match_quantize_linear_core(
     for sl in rnd_int { internal.push(sl) }
     if !onnx_uses_exact(scaled.slot, 5, is_output, uses, skip) { return .None }
     let .Binary(x, sc_b, .Div) = g.steps[scaled.slot].op else { return .None }
+    if !g.steps[x.slot].shape.view_of().eq(x_shape) { return .None }
     internal.push(scaled.slot)
     let (sc_u, sax, sr) = onnx_unwrap_qparam(g, sc_b, x_rank, is_output, uses, skip)
+    if !onnx_is_qscale_dtype(g.steps[sc_u.slot].dtype) { return .None }
+    let .Some(vsc_ax) = onnx_validate_qparam(g, sc_u, sax, x_shape) else { return .None }
+    if zp_opt is .Some(zp_u) {
+        if !onnx_qparam_shapes_compatible(
+            g.steps[sc_u.slot].shape.view_of(), g.steps[zp_u.slot].shape.view_of(),
+        ) {
+            return .None
+        }
+    }
     if sr is .Some(rs) { internal.push(rs) }
-    if sax is .Some(a1) && zp_ax is .Some(a2) && a1 != a2 { return .None }
-    let ax = sax ?? (zp_ax ?? 1)
+    if vsc_ax is .Some(a1) && zp_ax is .Some(a2) && a1 != a2 { return .None }
+    let ax = vsc_ax ?? (zp_ax ?? 1)
     .Some((x, sc_u, zp_opt, target_dt, ax, move internal))
 }
 
@@ -617,24 +693,34 @@ priv fn onnx_match_dequantize_linear_core(
         mul_slot = inner.slot
     }
     let .Binary(lhs, rhs, .Mul) = g.steps[mul_slot].op else { return .None }
-    let x_rank = g.steps[mul_slot].shape.len()
+    let x_shape = g.steps[mul_slot].shape.view_of()
+    let x_rank = x_shape.len()
 
     let pairs: [(Node, Node); 2] = [(lhs, rhs), (rhs, lhs)]
     for pair in pairs {
         let cand_diff = pair.0
         let cand_sc = pair.1
         let (sc_u, sax, sr) = onnx_unwrap_qparam(g, cand_sc, x_rank, is_output, uses, skip)
-        if !g.steps[sc_u.slot].dtype.is_floating() { continue }
+        if !onnx_is_qscale_dtype(g.steps[sc_u.slot].dtype) { continue }
         if out_dt != .F32 && g.steps[sc_u.slot].dtype != out_dt { continue }
+        let .Some(vsc_ax) = onnx_validate_qparam(g, sc_u, sax, x_shape) else { continue }
 
         // Case 1: diff = Sub(q, zp_b) where q is quantized (I8/U8/I32/F8E4M3/F8E5M2).
         if onnx_single_internal(cand_diff.slot, is_output, uses, skip)
             && g.steps[cand_diff.slot].op is .Binary(q, zp_b, .Sub)
             && (g.steps[q.slot].dtype is .I8 | .U8 | .I32 | .F8E4M3 | .F8E5M2)
+            && g.steps[q.slot].shape.view_of().eq(x_shape)
         {
             let (zp_u, zax, zr) = onnx_unwrap_qparam(g, zp_b, x_rank, is_output, uses, skip)
-            if sax is .Some(a1) && zax is .Some(a2) && a1 != a2 { continue }
-            let ax = sax ?? (zax ?? 1)
+            if g.steps[zp_u.slot].dtype != g.steps[q.slot].dtype { continue }
+            let .Some(vz_ax) = onnx_validate_qparam(g, zp_u, zax, x_shape) else { continue }
+            if !onnx_qparam_shapes_compatible(
+                g.steps[sc_u.slot].shape.view_of(), g.steps[zp_u.slot].shape.view_of(),
+            ) {
+                continue
+            }
+            if vsc_ax is .Some(a1) && vz_ax is .Some(a2) && a1 != a2 { continue }
+            let ax = vsc_ax ?? (vz_ax ?? 1)
             let res_int = internal.clone()
             res_int.push(cand_diff.slot)
             if sr is .Some(rs) { res_int.push(rs) }
@@ -643,8 +729,10 @@ priv fn onnx_match_dequantize_linear_core(
         }
 
         // Case 2: direct Mul(q, sc_b) without zero_point.
-        if g.steps[cand_diff.slot].dtype is .I8 | .U8 | .I32 | .F8E4M3 | .F8E5M2 {
-            let ax = sax ?? 1
+        if (g.steps[cand_diff.slot].dtype is .I8 | .U8 | .I32 | .F8E4M3 | .F8E5M2)
+            && g.steps[cand_diff.slot].shape.view_of().eq(x_shape)
+        {
+            let ax = vsc_ax ?? 1
             let res_int = internal.clone()
             if sr is .Some(rs) { res_int.push(rs) }
             return .Some((cand_diff, sc_u, .None, ax, out_dt, move res_int))
@@ -665,14 +753,18 @@ priv fn onnx_match_matmul_integer(
     let .Matmul(a_adj, b_adj) = g.steps[mm.slot].op else { return .None }
     let internal: Vec<u64> = [mm.slot]
 
-    let a_rank = g.steps[a_adj.slot].shape.len()
-    let b_rank = g.steps[b_adj.slot].shape.len()
+    let a_shape = g.steps[a_adj.slot].shape.view_of()
+    let b_shape = g.steps[b_adj.slot].shape.view_of()
+    let a_rank = a_shape.len()
+    let b_rank = b_shape.len()
     let (a, a_zp): (Node, Option<Node>) =
         if onnx_single_internal(a_adj.slot, is_output, uses, skip)
             && g.steps[a_adj.slot].op is .Binary(aq, azp_b, .Sub)
             && (g.steps[aq.slot].dtype is .I8 | .U8)
+            && g.steps[aq.slot].shape.view_of().eq(a_shape)
         {
-            let (azp_u, _, azr) = onnx_unwrap_qparam(g, azp_b, a_rank, is_output, uses, skip)
+            let (azp_u, az_ax, azr) = onnx_unwrap_qparam(g, azp_b, a_rank, is_output, uses, skip)
+            if !onnx_validate_matmul_zp(g, azp_u, az_ax, a_shape, true) { return .None }
             internal.push(a_adj.slot)
             if azr is .Some(rs) { internal.push(rs) }
             (aq, .Some(azp_u))
@@ -686,8 +778,10 @@ priv fn onnx_match_matmul_integer(
         if onnx_single_internal(b_adj.slot, is_output, uses, skip)
             && g.steps[b_adj.slot].op is .Binary(bq, bzp_b, .Sub)
             && (g.steps[bq.slot].dtype is .I8 | .U8)
+            && g.steps[bq.slot].shape.view_of().eq(b_shape)
         {
-            let (bzp_u, _, bzr) = onnx_unwrap_qparam(g, bzp_b, b_rank, is_output, uses, skip)
+            let (bzp_u, bz_ax, bzr) = onnx_unwrap_qparam(g, bzp_b, b_rank, is_output, uses, skip)
+            if !onnx_validate_matmul_zp(g, bzp_u, bz_ax, b_shape, false) { return .None }
             internal.push(b_adj.slot)
             if bzr is .Some(rs) { internal.push(rs) }
             (bq, .Some(bzp_u))
