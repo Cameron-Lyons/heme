@@ -193,25 +193,40 @@ class Program {
     std::unique_ptr<Slot[]> slots;
     std::unique_ptr<Update[]> updates;
 
-    int materialize_pool() {
-        if (!options.enable_buffer_pool || pool_materialized) return HE_OK;
-        const PoolPlan plan = plan_buffer_pool(slots.get(), size, updates.get(), changes);
-        if (plan.arena_floats > 0) {
-            HE_TRY(runtime.allocate(&pool_arena, plan.arena_floats));
-        }
-        for (size_t i = 0; i < size; ++i) {
-            if (slots[i].data != nullptr) continue;
-            if (plan.dedicated[i]) {
-                float *buffer = nullptr;
-                HE_TRY(runtime.allocate(&buffer, slots[i].spec.count));
-                slots[i].data = buffer;
-                slot_dedicated[i] = 1;
-            } else {
-                slots[i].data = pool_arena + plan.offsets[i];
-                slot_dedicated[i] = 0;
+    int materialize_pool(uint64_t pinned_slot = UINT64_MAX) {
+        if (!options.enable_buffer_pool) return HE_OK;
+        if (!pool_materialized) {
+            const PoolPlan plan =
+                plan_buffer_pool(slots.get(), size, updates.get(), changes, pinned_slot);
+            if (plan.arena_floats > 0) {
+                HE_TRY(runtime.allocate(&pool_arena, plan.arena_floats));
             }
+            for (size_t i = 0; i < size; ++i) {
+                if (slots[i].data != nullptr) continue;
+                if (plan.dedicated[i]) {
+                    float *buffer = nullptr;
+                    HE_TRY(runtime.allocate(&buffer, slots[i].spec.count));
+                    slots[i].data = buffer;
+                    slot_dedicated[i] = 1;
+                } else {
+                    slots[i].data = pool_arena + plan.offsets[i];
+                    slot_dedicated[i] = 0;
+                }
+            }
+            pool_materialized = true;
+            return HE_OK;
         }
-        pool_materialized = true;
+        // If forward() materialized the pool before train(objective), promote objective out
+        // of the shared arena into a dedicated buffer so reverse-pass intermediates cannot
+        // overwrite it before stage_validation reads *slots[objective].data.
+        if (pinned_slot < size && !slot_dedicated[pinned_slot]) {
+            float *buffer = nullptr;
+            HE_TRY(runtime.allocate(&buffer, slots[pinned_slot].spec.count));
+            runtime.invalidate_caches();
+            slots[pinned_slot].data = buffer;
+            slot_dedicated[pinned_slot] = 1;
+            lazy_count = 0;
+        }
         return HE_OK;
     }
 
@@ -295,7 +310,7 @@ class Program {
         if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1 || p.size != p.capacity)
             return HE_INVALID;
         HE_TRY(p.runtime.activate());
-        HE_TRY(p.materialize_pool());
+        HE_TRY(p.materialize_pool(objective));
         p.lazy_count = 0;
         const ReplayKey key{objective, p.phase, true};
         HE_TRY(p.runtime.replay(key, [&] {

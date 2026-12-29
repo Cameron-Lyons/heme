@@ -203,6 +203,7 @@ verify: build
 	blood pkg fetch $(BLOOD_FLAGS)
 	blood check $(BLOOD_FLAGS)
 	$(MAKE) check-lint
+	$(MAKE) build/libheme_reference.so
 	blood test $(BLOOD_FLAGS) --release
 	blood test $(BLOOD_FLAGS) heme/property_tests.blood --release --seeds 1024
 	blood build $(BLOOD_FLAGS) demo.xor.main -o build/xor

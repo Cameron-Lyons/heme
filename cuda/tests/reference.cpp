@@ -45,6 +45,7 @@ struct Reference {
     }
 
     void set_pool_active(bool active) { pool_active = active; }
+    void invalidate_caches() {}
 
     int activate() { return HE_OK; }
     int sync() { return HE_OK; }

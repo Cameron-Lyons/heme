@@ -1119,6 +1119,12 @@ void exercise_buffer_pool() {
     for (uint64_t i = 3; i < 9; ++i) {
         assert(plan.offsets[i] != plan.offsets[i - 1]);
     }
+
+    // Explicit objective pinning keeps non-sink loss slots dedicated even when consumed by backward.
+    const heme::PoolPlan pinned = heme::plan_buffer_pool(slots.data(), slots.size(), &upd, 1, 3);
+    assert(pinned.dedicated[3] == 1);
+    assert(pinned.offsets[3] == heme::PoolPlan::no_offset);
+    assert(pinned.logical_floats == 6 * 1024);
 }
 
 } // namespace

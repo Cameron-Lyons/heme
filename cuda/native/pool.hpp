@@ -26,18 +26,21 @@ inline uint64_t pool_align_up(uint64_t n) {
 }
 
 // Computes a single-arena memory plan over a validated schedule.
-// Pinned (dedicated) buffers: all leaves, all update targets, and all update sources
-// (since train() swaps target/source pointers atomically). Graph sinks (slots with zero
-// consumers) stay live through the end of the schedule so final outputs remain intact.
+// Pinned (dedicated) buffers: all leaves, all update targets, all update sources
+// (since train() swaps target/source pointers atomically), and an optional pinned
+// objective slot (so its value is never overwritten by reverse-pass intermediates
+// before stage_validation reads it). Graph sinks (slots with zero consumers) stay
+// live through the end of the schedule so final outputs remain intact.
 template <class SlotT, class UpdateT>
 inline PoolPlan plan_buffer_pool(const SlotT *slots, size_t count,
-                                 const UpdateT *updates, size_t changes) {
+                                 const UpdateT *updates, size_t changes,
+                                 uint64_t pinned_slot = UINT64_MAX) {
     PoolPlan plan;
     plan.offsets.assign(count, PoolPlan::no_offset);
     plan.dedicated.assign(count, 0);
     if (count == 0) return plan;
 
-    // 1. Pin leaves and update endpoints (swapped atomically during training).
+    // 1. Pin leaves, update endpoints (swapped atomically during training), and objective.
     for (size_t i = 0; i < count; ++i) {
         if (slots[i].spec.op == HE_LEAF) plan.dedicated[i] = 1;
     }
@@ -45,6 +48,7 @@ inline PoolPlan plan_buffer_pool(const SlotT *slots, size_t count,
         if (updates[u].target < count) plan.dedicated[updates[u].target] = 1;
         if (updates[u].source < count) plan.dedicated[updates[u].source] = 1;
     }
+    if (pinned_slot < count) plan.dedicated[pinned_slot] = 1;
 
     // 2. Compute live interval [i, last_use[i]] for every slot.
     std::vector<uint64_t> last_use(count, 0);

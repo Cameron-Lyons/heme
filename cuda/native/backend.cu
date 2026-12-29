@@ -105,6 +105,12 @@ struct Cuda {
 
     void set_pool_active(bool active) { pool_active = active; }
 
+    void invalidate_caches() {
+        if (stream) cudaStreamSynchronize(stream);
+        graph_cache.destroy();
+        forward_masks.clear();
+    }
+
     int init(int32_t ordinal) {
         int devices = 0;
         HE_TRY(status(cudaGetDeviceCount(&devices)));
