@@ -515,9 +515,14 @@ __global__ void mlp2_train_finish_kernel(Mlp2TrainParams p, uint32_t parts, uint
     if (blockIdx.x == 0 || block_bad) device_fence();
     if (threadIdx.x == 0 && done_cnt && val_out) {
         if (atomicAdd(done_cnt, 1) == int(gridDim.x - 1)) {
+            device_fence();
             *done_cnt = 0;
-            val_out->failed = *invalid;
-            val_out->loss = *p.loss_out;
+            val_out->failed = invalid ? atomicAdd(invalid, 0) : 0;
+#ifdef __CUDACC__
+            val_out->loss = __ldcg(p.loss_out);
+#else
+            val_out->loss = *static_cast<const volatile float *>(p.loss_out);
+#endif
         }
     }
 }

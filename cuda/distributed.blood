@@ -24,6 +24,7 @@ pub linear struct DistributedSession {
     priv plan: Plan
     priv loss: Option<heme.Node>
     priv state_nodes: Vec<heme.Node>
+    priv update_target_nodes: Vec<heme.Node>
     priv lr_nodes: Vec<heme.Node>
     priv mode_node: Option<heme.Node>
     priv options: SessionOptions
@@ -32,6 +33,7 @@ pub linear struct DistributedSession {
     priv param_nodes: Vec<heme.Node>
     priv grad_nodes: Vec<heme.Node>
     priv aux_updates: Vec<heme.Update>
+    priv rng_counters: Vec<heme.Node>
     priv opt_handle: u64
     priv opt_obj_slot: u64
     priv opt_param_slots: Vec<u64>
@@ -130,6 +132,92 @@ priv fn dedup_aux_updates(raw: [heme.Update]) -> Vec<heme.Update> {
     out
 }
 
+priv fn dedup_rng_counters(raw: [heme.Node], aux: [heme.Update]) -> Vec<heme.Node> {
+    let out: Vec<heme.Node> = []
+    for node in raw {
+        let in_aux = for u in aux {
+            if u.target == node { break true }
+        } else {
+            false
+        }
+        if in_aux { continue }
+        let seen = for prev in out {
+            if prev == node { break true }
+        } else {
+            false
+        }
+        if !seen { out.push(node) }
+    }
+    out
+}
+
+priv fn validate_dist_train_config(config: heme.TrainConfig) fails { heme.Error } {
+    if config.accum_steps == 0 || config.accum_steps > 16_777_216 {
+        fail .InvalidHyperparameter
+    }
+    match config.clip {
+        .None => {}
+        .Value(limit) => {
+            if !limit.is_finite() || limit <= 0.0 { fail .InvalidHyperparameter }
+        }
+        .Norm { max_norm, epsilon } => {
+            if !max_norm.is_finite() || max_norm <= 0.0 || !epsilon.is_finite() || epsilon < 0.0 {
+                fail .InvalidHyperparameter
+            }
+        }
+    }
+}
+
+priv fn snapshot_slots(
+    handle: u64,
+    slots: [u64],
+    elems: [u64],
+) -> Vec<Vec<f32>> needs { Native } fails { Error } {
+    let out: Vec<Vec<f32>> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        let buf = Vec.filled(elems[i], 0.0f32)
+        check_status(Native.read(handle, slots[i], mut buf.view_of_mut()))?
+        out.push(move buf)
+    }
+    out
+}
+
+priv fn restore_slots(
+    handle: u64,
+    slots: [u64],
+    saved: [Vec<f32>],
+) needs { Native } fails { Error } {
+    for i in 0..slots.len() {
+        check_status(Native.write(handle, slots[i], saved[i]))?
+    }
+}
+
+priv fn read_next_rng_values(
+    handle: u64,
+    rng_slots: [u64],
+) -> Vec<f32> needs { Native } fails { Error } {
+    let nexts: Vec<f32> = Vec.with_capacity(rng_slots.len())
+    let scalar: [f32; 1] = [0.0]
+    for s in rng_slots {
+        check_status(Native.read(handle, s, mut scalar))?
+        let next = scalar[0] + 1.0
+        if !next.is_finite() { fail Error.NonFinite }
+        nexts.push(next)
+    }
+    nexts
+}
+
+priv fn write_rng_values(
+    handle: u64,
+    rng_slots: [u64],
+    values: [f32],
+) needs { Native } fails { Error } {
+    for i in 0..rng_slots.len() {
+        let scalar: [f32; 1] = [values[i]]
+        check_status(Native.write(handle, rng_slots[i], scalar))?
+    }
+}
+
 // Host-coordinated binary tree AllReduce (mean) across `N` replica buffers accumulated in `f64`.
 // Reduces pairs at stride 1, 2, 4, ... into rank 0, divides by `N`, and returns the mean vector.
 priv fn allreduce_tree_mean(replicas: [Vec<f32>]) -> Vec<f32> fails { heme.Error } {
@@ -225,6 +313,8 @@ priv struct SurrogateOpt {
     priv param_slots: Vec<u64>
     priv grad_slots: Vec<u64>
     priv lr_slots: Vec<u64>
+    priv state_slots: Vec<u64>
+    priv state_elems: Vec<u64>
 }
 
 priv fn open_surrogate_optimizer(
@@ -262,7 +352,14 @@ priv fn open_surrogate_optimizer(
     let param_slots = [slot(opt_plan, n) for n in opt_params]
     let grad_slots = [slot(opt_plan, n) for n in opt_grads]
     let lr_slots = [slot(opt_plan, n) for n in opt_g.lr_nodes()]
-    SurrogateOpt { handle, obj_slot, param_slots, grad_slots, lr_slots }
+    let opt_updates = opt_g.updates()
+    let state_slots: Vec<u64> = Vec.with_capacity(opt_updates.len())
+    let state_elems: Vec<u64> = Vec.with_capacity(opt_updates.len())
+    for u in opt_updates {
+        state_slots.push(slot(opt_plan, u.target))
+        state_elems.push(heme.elements(opt_g.shape(u.target)?)?)
+    }
+    SurrogateOpt { handle, obj_slot, param_slots, grad_slots, lr_slots, state_slots, state_elems }
 }
 
 // Applies global L2 gradient norm clipping across an entire vector of gradient buffers in `f64`.
@@ -365,6 +462,7 @@ pub fn DistributedSession.open(
     }
     let loss = (try g.objective()).ok()
     let state_nodes = g.state_nodes()
+    let update_target_nodes = [u.target for u in g.updates()]
     let lr_nodes = g.lr_nodes().to_vec()
     let mode_node = g.mode_node()
     let ready = Vec.filled(devices.len(), 0u64)
@@ -375,6 +473,7 @@ pub fn DistributedSession.open(
         plan,
         loss,
         state_nodes,
+        update_target_nodes,
         lr_nodes,
         mode_node,
         options,
@@ -382,6 +481,7 @@ pub fn DistributedSession.open(
         param_nodes: [],
         grad_nodes: [],
         aux_updates: [],
+        rng_counters: [],
         opt_handle: 0,
         opt_obj_slot: 0,
         opt_param_slots: [],
@@ -404,6 +504,7 @@ pub fn DistributedSession.open_grad_allreduce(
     options: SessionOptions,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
+    validate_dist_train_config(config)?
     let gradients = dist_backward(mut g, loss)?
     let param_nodes: Vec<heme.Node> = []
     let grad_nodes: Vec<heme.Node> = []
@@ -427,6 +528,7 @@ pub fn DistributedSession.open_grad_allreduce(
             source: ensure_sink(mut g, u.source)?,
         })
     }
+    let rng_counters = dedup_rng_counters(g.rng_counters(), aux_updates)
     let plan = build_plan(g)?
     let handles: Vec<u64> = Vec.with_capacity(devices.len())
     errdefer close_handles(handles)
@@ -448,6 +550,7 @@ pub fn DistributedSession.open_grad_allreduce(
         plan,
         loss: .Some(loss_sink),
         state_nodes,
+        update_target_nodes: [],
         lr_nodes: [],
         mode_node,
         options,
@@ -455,6 +558,7 @@ pub fn DistributedSession.open_grad_allreduce(
         param_nodes,
         grad_nodes,
         aux_updates,
+        rng_counters,
         opt_handle: surr.handle,
         opt_obj_slot: surr.obj_slot,
         opt_param_slots: surr.param_slots,
@@ -599,18 +703,46 @@ priv fn finish_grad_allreduce_step(
     mean_loss: f32,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
     if !mean_loss.is_finite() { fail Error.NonFinite }
+    let world = s.handles.len()
     let n_params = s.param_nodes.len()
+
+    // 1. Reduce gradients, auxiliary buffers, and next RNG counters and verify ALL are finite
+    // BEFORE mutating `opt_handle` or any replica state.
+    let reduced_grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
     for pi in 0..n_params {
         let gstep = dist_lookup(s, s.grad_nodes[pi])?
         let elems = heme.elements(gstep.shape)?
-        let avg_grad = allreduce_slot_to_host(s.handles.view_of(), gstep.slot, elems)?
-        check_status(Native.write(s.opt_handle, s.opt_grad_slots[pi], avg_grad))?
+        reduced_grads.push(allreduce_slot_to_host(s.handles.view_of(), gstep.slot, elems)?)
+    }
+    check_grads_finite(reduced_grads.view_of())?
+
+    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_updates.len())
+    let aux_target_slots: Vec<u64> = Vec.with_capacity(s.aux_updates.len())
+    for u in s.aux_updates {
+        let sstep = dist_lookup(s, u.source)?
+        let tstep = dist_lookup(s, u.target)?
+        let elems = heme.elements(sstep.shape)?
+        aux_bufs.push(allreduce_slot_to_host(s.handles.view_of(), sstep.slot, elems)?)
+        aux_target_slots.push(tstep.slot)
+    }
+    check_grads_finite(aux_bufs.view_of())?
+
+    let rng_slots = [slot(s.plan, n) for n in s.rng_counters]
+    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(world)
+    if !rng_slots.is_empty() {
+        for r in 0..world {
+            next_rngs.push(read_next_rng_values(s.handles[r], rng_slots.view_of())?)
+        }
+    }
+
+    // 2. Execute atomic surrogate optimizer step on device.
+    for pi in 0..n_params {
+        check_status(Native.write(s.opt_handle, s.opt_grad_slots[pi], reduced_grads[pi]))?
     }
     let dummy_loss: f32 = 0.0
     check_status(Native.train(s.opt_handle, s.opt_obj_slot, mut dummy_loss))?
 
-    // Broadcast updated parameters from opt_handle to every replica.
-    let world = s.handles.len()
+    // 3. Commit updated parameters, synchronized auxiliary buffers, and advanced RNG counters.
     for pi in 0..n_params {
         let pstep = dist_lookup(s, s.param_nodes[pi])?
         let elems = heme.elements(pstep.shape)?
@@ -621,18 +753,30 @@ priv fn finish_grad_allreduce_step(
             check_status(Native.write(s.handles[r], p_slot, updated))?
         }
     }
-
-    // Synchronize auxiliary model buffer updates (e.g. BatchNorm running stats).
-    for u in s.aux_updates {
-        let sstep = dist_lookup(s, u.source)?
-        let tstep = dist_lookup(s, u.target)?
-        let elems = heme.elements(sstep.shape)?
-        let avg_buf = allreduce_slot_to_host(s.handles.view_of(), sstep.slot, elems)?
+    for ai in 0..aux_bufs.len() {
         for r in 0..world {
-            check_status(Native.write(s.handles[r], tstep.slot, avg_buf))?
+            check_status(Native.write(s.handles[r], aux_target_slots[ai], aux_bufs[ai]))?
+        }
+    }
+    if !rng_slots.is_empty() {
+        for r in 0..world {
+            write_rng_values(s.handles[r], rng_slots.view_of(), next_rngs[r].view_of())?
         }
     }
     mean_loss
+}
+
+priv fn model_avg_target_slots_and_elems(
+    s: DistributedSession,
+) -> (Vec<u64>, Vec<u64>) fails { heme.Error } {
+    let slots: Vec<u64> = Vec.with_capacity(s.update_target_nodes.len())
+    let elems: Vec<u64> = Vec.with_capacity(s.update_target_nodes.len())
+    for node in s.update_target_nodes {
+        let step = dist_lookup(s, node)?
+        slots.push(step.slot)
+        elems.push(heme.elements(step.shape)?)
+    }
+    (move slots, move elems)
 }
 
 /// Executes one training step across all replicas using the configured `DistributedMode`
@@ -647,20 +791,48 @@ pub fn DistributedSession.train_step(
 
     match s.mode {
         .ModelAverage => {
+            if world == 1 {
+                let local_loss: f32 = 0.0
+                check_status(Native.train(s.handles[0], obj_slot, mut local_loss))?
+                return local_loss
+            }
+            let (snap_slots, snap_elems) = model_avg_target_slots_and_elems(s)?
+            let snapshots: Vec<Vec<Vec<f32>>> = Vec.with_capacity(world)
+            for r in 0..world {
+                snapshots.push(snapshot_slots(
+                    s.handles[r], snap_slots.view_of(), snap_elems.view_of(),
+                )?)
+            }
+            let succeeded = Vec.filled(world, false)
             let loss_sum: f64 = 0.0
+            let first_err: i32 = STATUS_OK
             for r in 0..world {
                 let local_loss: f32 = 0.0
-                check_status(Native.train(s.handles[r], obj_slot, mut local_loss))?
-                loss_sum += local_loss.to_f64()
-            }
-            if world > 1 {
-                for node in s.state_nodes {
-                    let step = dist_lookup(s, node)?
-                    let n = heme.elements(step.shape)?
-                    allreduce_slot_in_place(s.handles.view_of(), step.slot, n)?
+                let rc = Native.train(s.handles[r], obj_slot, mut local_loss)
+                if rc == STATUS_OK {
+                    succeeded[r] = true
+                    loss_sum += local_loss.to_f64()
+                } else {
+                    first_err = rc
+                    break
                 }
             }
-            (loss_sum / world.to_f64()).to_f32()
+            let mean_loss = (loss_sum / world.to_f64()).to_f32()
+            if first_err != STATUS_OK || !mean_loss.is_finite() {
+                for r in 0..world {
+                    if succeeded[r] {
+                        restore_slots(s.handles[r], snap_slots.view_of(), snapshots[r].view_of())?
+                    }
+                }
+                if first_err != STATUS_OK { check_status(first_err)? }
+                fail Error.NonFinite
+            }
+            for node in s.state_nodes {
+                let step = dist_lookup(s, node)?
+                let n = heme.elements(step.shape)?
+                allreduce_slot_in_place(s.handles.view_of(), step.slot, n)?
+            }
+            mean_loss
         }
         .GradAllReduce => {
             let loss_sum: f64 = 0.0
@@ -668,6 +840,7 @@ pub fn DistributedSession.train_step(
             for r in 0..world {
                 check_status(Native.forward(s.handles[r], s.plan.count))?
                 check_status(Native.read(s.handles[r], obj_slot, mut scalar))?
+                if !scalar[0].is_finite() { fail Error.NonFinite }
                 loss_sum += scalar[0].to_f64()
             }
             let mean_loss = (loss_sum / world.to_f64()).to_f32()
@@ -688,20 +861,44 @@ pub fn DistributedSession.train_step_parallel(
 
     match s.mode {
         .ModelAverage => {
+            if world == 1 {
+                let outcomes = par_train_replicas(s.handles.view_of(), obj_slot)
+                check_status(outcomes[0].0)?
+                return outcomes[0].1
+            }
+            let (snap_slots, snap_elems) = model_avg_target_slots_and_elems(s)?
+            let snapshots: Vec<Vec<Vec<f32>>> = Vec.with_capacity(world)
+            for r in 0..world {
+                snapshots.push(snapshot_slots(
+                    s.handles[r], snap_slots.view_of(), snap_elems.view_of(),
+                )?)
+            }
             let outcomes = par_train_replicas(s.handles.view_of(), obj_slot)
             let loss_sum: f64 = 0.0
+            let first_err: i32 = STATUS_OK
             for r in 0..world {
-                check_status(outcomes[r].0)?
-                loss_sum += outcomes[r].1.to_f64()
-            }
-            if world > 1 {
-                for node in s.state_nodes {
-                    let step = dist_lookup(s, node)?
-                    let n = heme.elements(step.shape)?
-                    allreduce_slot_in_place(s.handles.view_of(), step.slot, n)?
+                if outcomes[r].0 == STATUS_OK {
+                    loss_sum += outcomes[r].1.to_f64()
+                } else if first_err == STATUS_OK {
+                    first_err = outcomes[r].0
                 }
             }
-            (loss_sum / world.to_f64()).to_f32()
+            let mean_loss = (loss_sum / world.to_f64()).to_f32()
+            if first_err != STATUS_OK || !mean_loss.is_finite() {
+                for r in 0..world {
+                    if outcomes[r].0 == STATUS_OK {
+                        restore_slots(s.handles[r], snap_slots.view_of(), snapshots[r].view_of())?
+                    }
+                }
+                if first_err != STATUS_OK { check_status(first_err)? }
+                fail Error.NonFinite
+            }
+            for node in s.state_nodes {
+                let step = dist_lookup(s, node)?
+                let n = heme.elements(step.shape)?
+                allreduce_slot_in_place(s.handles.view_of(), step.slot, n)?
+            }
+            mean_loss
         }
         .GradAllReduce => {
             let outcomes = par_forward_read_replicas(
@@ -710,6 +907,7 @@ pub fn DistributedSession.train_step_parallel(
             let loss_sum: f64 = 0.0
             for r in 0..world {
                 check_status(outcomes[r].rc)?
+                if !outcomes[r].values[0].is_finite() { fail Error.NonFinite }
                 loss_sum += outcomes[r].values[0].to_f64()
             }
             let mean_loss = (loss_sum / world.to_f64()).to_f32()
@@ -858,14 +1056,21 @@ pub linear struct Zero1DistributedSession {
     priv param_nodes: Vec<heme.Node>
     priv grad_nodes: Vec<heme.Node>
     priv aux_updates: Vec<heme.Update>
+    priv rng_counters: Vec<heme.Node>
     priv mode_node: Option<heme.Node>
     priv options: SessionOptions
     priv clip: heme.GradClip
+    priv accum_steps: u64
+    priv accum_count: u64
+    priv host_accum: bool
+    priv accum_grads: Vec<Vec<f64>>
     priv ready: Vec<u64>
     // Per-rank sharded optimizer sessions (handle == 0 if rank owns 0 parameters).
     priv opt_handles: Vec<u64>
     priv opt_obj_slots: Vec<u64>
     priv opt_lr_slots: Vec<Vec<u64>>
+    priv opt_state_slots: Vec<Vec<u64>>
+    priv opt_state_elems: Vec<Vec<u64>>
     priv param_owner: Vec<u64>
     priv param_opt_slot: Vec<u64>
     priv grad_opt_slot: Vec<u64>
@@ -883,6 +1088,7 @@ pub fn Zero1DistributedSession.open(
     options: SessionOptions,
 ) -> Zero1DistributedSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
+    validate_dist_train_config(config)?
     let gradients = dist_backward(mut g, loss)?
     let param_nodes: Vec<heme.Node> = []
     let grad_nodes: Vec<heme.Node> = []
@@ -907,6 +1113,7 @@ pub fn Zero1DistributedSession.open(
             source: ensure_sink(mut g, u.source)?,
         })
     }
+    let rng_counters = dedup_rng_counters(g.rng_counters(), aux_updates)
     let plan = build_plan(g)?
     let handles: Vec<u64> = Vec.with_capacity(world)
     let opt_handles: Vec<u64> = Vec.filled(world, 0u64)
@@ -928,12 +1135,16 @@ pub fn Zero1DistributedSession.open(
     let grad_opt_slot = Vec.filled(n_params, 0u64)
     let opt_obj_slots = Vec.filled(world, 0u64)
     let opt_lr_slots: Vec<Vec<u64>> = Vec.with_capacity(world)
+    let opt_state_slots: Vec<Vec<u64>> = Vec.with_capacity(world)
+    let opt_state_elems: Vec<Vec<u64>> = Vec.with_capacity(world)
     let owned_counts = Vec.filled(world, 0u64)
 
     // Global GradClip.Norm is applied across all reduced gradients before sharding;
-    // GradClip.Value is elementwise and applied directly inside each sharded optimizer.
+    // when combined with accum_steps > 1, accumulate on the coordinator BEFORE global clipping
+    // (with accum_steps: 1 in each sharded optimizer) to match CPU Graph.minimize_with.
+    let host_accum = (config.clip is .Norm { .. }) && config.accum_steps > 1
     let local_cfg = match config.clip {
-        .Norm { .. } => heme.TrainConfig { clip: .None, accum_steps: config.accum_steps }
+        .Norm { .. } => heme.TrainConfig { clip: .None, accum_steps: 1 }
         _ => config
     }
 
@@ -949,6 +1160,8 @@ pub fn Zero1DistributedSession.open(
         owned_counts[r] = shard_indices.len()
         if shard_tensors.is_empty() {
             opt_lr_slots.push([])
+            opt_state_slots.push([])
+            opt_state_elems.push([])
             continue
         }
         let surr = open_surrogate_optimizer(
@@ -957,11 +1170,23 @@ pub fn Zero1DistributedSession.open(
         opt_handles[r] = surr.handle
         opt_obj_slots[r] = surr.obj_slot
         opt_lr_slots.push(surr.lr_slots)
+        opt_state_slots.push(surr.state_slots)
+        opt_state_elems.push(surr.state_elems)
         for local_i in 0..shard_indices.len() {
             let pi = shard_indices[local_i]
             param_opt_slot[pi] = surr.param_slots[local_i]
             grad_opt_slot[pi] = surr.grad_slots[local_i]
         }
+    }
+
+    let accum_grads: Vec<Vec<f64>> = if host_accum {
+        let bufs: Vec<Vec<f64>> = Vec.with_capacity(n_params)
+        for pi in 0..n_params {
+            bufs.push(Vec.filled(heme.elements(init_params[pi].shape())?, 0.0f64))
+        }
+        bufs
+    } else {
+        []
     }
 
     let mode_node = g.mode_node()
@@ -974,13 +1199,20 @@ pub fn Zero1DistributedSession.open(
         param_nodes,
         grad_nodes,
         aux_updates,
+        rng_counters,
         mode_node,
         options,
         clip: config.clip,
+        accum_steps: config.accum_steps,
+        accum_count: 0,
+        host_accum,
+        accum_grads,
         ready,
         opt_handles,
         opt_obj_slots,
         opt_lr_slots,
+        opt_state_slots,
+        opt_state_elems,
         param_owner,
         param_opt_slot,
         grad_opt_slot,
@@ -1067,10 +1299,21 @@ priv fn check_grads_finite(grads: [Vec<f32>]) fails { Error } {
     }
 }
 
-priv fn zero1_reduce_scatter_grads(
+priv struct Zero1PreparedStep {
+    priv should_step: bool
+    priv next_acc: Vec<Vec<f64>>
+    priv aux_bufs: Vec<Vec<f32>>
+    priv aux_target_slots: Vec<u64>
+    priv rng_slots: Vec<u64>
+    priv next_rngs: Vec<Vec<f32>>
+}
+
+priv fn zero1_prepare_step(
     s: Zero1DistributedSession,
-) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+) -> Zero1PreparedStep needs { Native } fails { Error, heme.Error } {
+    let world = s.handles.len()
     let n_params = s.param_nodes.len()
+
     let reduced: Vec<Vec<f32>> = Vec.with_capacity(n_params)
     for pi in 0..n_params {
         let gstep = zero1_lookup(s, s.grad_nodes[pi])?
@@ -1078,6 +1321,73 @@ priv fn zero1_reduce_scatter_grads(
         reduced.push(allreduce_slot_to_host(s.handles.view_of(), gstep.slot, elems)?)
     }
     check_grads_finite(reduced.view_of())?
+
+    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_updates.len())
+    let aux_target_slots: Vec<u64> = Vec.with_capacity(s.aux_updates.len())
+    for u in s.aux_updates {
+        let sstep = zero1_lookup(s, u.source)?
+        let tstep = zero1_lookup(s, u.target)?
+        let elems = heme.elements(sstep.shape)?
+        aux_bufs.push(allreduce_slot_to_host(s.handles.view_of(), sstep.slot, elems)?)
+        aux_target_slots.push(tstep.slot)
+    }
+    check_grads_finite(aux_bufs.view_of())?
+
+    let rng_slots = [slot(s.plan, n) for n in s.rng_counters]
+    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(world)
+    if !rng_slots.is_empty() {
+        for r in 0..world {
+            next_rngs.push(read_next_rng_values(s.handles[r], rng_slots.view_of())?)
+        }
+    }
+
+    if s.host_accum {
+        let inv_k = 1.0 / s.accum_steps.to_f64()
+        let next_acc: Vec<Vec<f64>> = Vec.with_capacity(n_params)
+        for pi in 0..n_params {
+            let prev = s.accum_grads[pi]
+            let src = reduced[pi]
+            let row: Vec<f64> = Vec.with_capacity(prev.len())
+            for j in 0..prev.len() {
+                let v = prev[j] + src[j].to_f64() * inv_k
+                if !v.is_finite() { fail Error.NonFinite }
+                row.push(v)
+            }
+            next_acc.push(move row)
+        }
+        if s.accum_count + 1 < s.accum_steps {
+            return Zero1PreparedStep {
+                should_step: false,
+                next_acc,
+                aux_bufs,
+                aux_target_slots,
+                rng_slots,
+                next_rngs,
+            }
+        }
+        let step_grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
+        for pi in 0..n_params {
+            let row = next_acc[pi]
+            step_grads.push(Vec.from_fn(row.len()) { j => row[j].to_f32() })
+        }
+        check_grads_finite(step_grads.view_of())?
+        if s.clip is .Norm { max_norm, epsilon } {
+            apply_global_norm_clip(mut step_grads.view_of_mut(), max_norm, epsilon)?
+        }
+        for pi in 0..n_params {
+            let owner = s.param_owner[pi]
+            check_status(Native.write(s.opt_handles[owner], s.grad_opt_slot[pi], step_grads[pi]))?
+        }
+        return Zero1PreparedStep {
+            should_step: true,
+            next_acc: [],
+            aux_bufs,
+            aux_target_slots,
+            rng_slots,
+            next_rngs,
+        }
+    }
+
     if s.clip is .Norm { max_norm, epsilon } {
         apply_global_norm_clip(mut reduced.view_of_mut(), max_norm, epsilon)?
     }
@@ -1085,7 +1395,34 @@ priv fn zero1_reduce_scatter_grads(
         let owner = s.param_owner[pi]
         check_status(Native.write(s.opt_handles[owner], s.grad_opt_slot[pi], reduced[pi]))?
     }
-    reduced
+    Zero1PreparedStep {
+        should_step: true,
+        next_acc: [],
+        aux_bufs,
+        aux_target_slots,
+        rng_slots,
+        next_rngs,
+    }
+}
+
+priv fn zero1_commit_aux_and_rng(
+    s: Zero1DistributedSession,
+    aux_bufs: [Vec<f32>],
+    aux_target_slots: [u64],
+    rng_slots: [u64],
+    next_rngs: [Vec<f32>],
+) needs { Native } fails { Error } {
+    let world = s.handles.len()
+    for ai in 0..aux_bufs.len() {
+        for r in 0..world {
+            check_status(Native.write(s.handles[r], aux_target_slots[ai], aux_bufs[ai]))?
+        }
+    }
+    if !rng_slots.is_empty() {
+        for r in 0..world {
+            write_rng_values(s.handles[r], rng_slots, next_rngs[r].view_of())?
+        }
+    }
 }
 
 priv fn zero1_allgather_weights(
@@ -1102,14 +1439,35 @@ priv fn zero1_allgather_weights(
             check_status(Native.write(s.handles[r], pstep.slot, updated))?
         }
     }
-    for u in s.aux_updates {
-        let sstep = zero1_lookup(s, u.source)?
-        let tstep = zero1_lookup(s, u.target)?
-        let elems = heme.elements(sstep.shape)?
-        let avg_buf = allreduce_slot_to_host(s.handles.view_of(), sstep.slot, elems)?
-        for r in 0..world {
-            check_status(Native.write(s.handles[r], tstep.slot, avg_buf))?
+}
+
+priv fn zero1_snapshot_opt_states(
+    s: Zero1DistributedSession,
+) -> Vec<Vec<Vec<f32>>> needs { Native } fails { Error } {
+    let world = s.handles.len()
+    let active: u64 = 0
+    for h in s.opt_handles {
+        if h != 0 { active += 1 }
+    }
+    let snaps: Vec<Vec<Vec<f32>>> = Vec.with_capacity(world)
+    if active <= 1 { return snaps }
+    for r in 0..world {
+        if s.opt_handles[r] != 0 {
+            snaps.push(snapshot_slots(
+                s.opt_handles[r], s.opt_state_slots[r].view_of(), s.opt_state_elems[r].view_of(),
+            )?)
+        } else {
+            snaps.push([])
         }
+    }
+    snaps
+}
+
+priv fn zero1_reset_accum(mut s: Zero1DistributedSession) {
+    s.accum_count = 0
+    for pi in 0..s.accum_grads.len() {
+        let row = s.accum_grads[pi].view_of_mut()
+        for j in 0..row.len() { row[j] = 0.0f64 }
     }
 }
 
@@ -1127,19 +1485,57 @@ pub fn Zero1DistributedSession.train_step(
     for r in 0..world {
         check_status(Native.forward(s.handles[r], s.plan.count))?
         check_status(Native.read(s.handles[r], obj_slot, mut scalar))?
+        if !scalar[0].is_finite() { fail Error.NonFinite }
         loss_sum += scalar[0].to_f64()
     }
     let mean_loss = (loss_sum / world.to_f64()).to_f32()
     if !mean_loss.is_finite() { fail Error.NonFinite }
 
-    let _ = zero1_reduce_scatter_grads(s)?
+    let prep = zero1_prepare_step(s)?
+    if !prep.should_step {
+        s.accum_grads = prep.next_acc
+        s.accum_count += 1
+        zero1_commit_aux_and_rng(
+            s, prep.aux_bufs.view_of(), prep.aux_target_slots.view_of(),
+            prep.rng_slots.view_of(), prep.next_rngs.view_of(),
+        )?
+        return mean_loss
+    }
+
+    let snaps = zero1_snapshot_opt_states(s)?
+    let succeeded = Vec.filled(world, false)
+    let first_err: i32 = STATUS_OK
     for r in 0..world {
         if s.opt_handles[r] != 0 {
             let dummy: f32 = 0.0
-            check_status(Native.train(s.opt_handles[r], s.opt_obj_slots[r], mut dummy))?
+            let rc = Native.train(s.opt_handles[r], s.opt_obj_slots[r], mut dummy)
+            if rc == STATUS_OK {
+                succeeded[r] = true
+            } else {
+                first_err = rc
+                break
+            }
         }
     }
+    if first_err != STATUS_OK {
+        if !snaps.is_empty() {
+            for r in 0..world {
+                if succeeded[r] {
+                    restore_slots(
+                        s.opt_handles[r], s.opt_state_slots[r].view_of(), snaps[r].view_of(),
+                    )?
+                }
+            }
+        }
+        check_status(first_err)?
+    }
+
+    if s.host_accum { zero1_reset_accum(mut s) }
     zero1_allgather_weights(s)?
+    zero1_commit_aux_and_rng(
+        s, prep.aux_bufs.view_of(), prep.aux_target_slots.view_of(),
+        prep.rng_slots.view_of(), prep.next_rngs.view_of(),
+    )?
     mean_loss
 }
 
@@ -1158,17 +1554,50 @@ pub fn Zero1DistributedSession.train_step_parallel(
     let loss_sum: f64 = 0.0
     for r in 0..world {
         check_status(outcomes[r].rc)?
+        if !outcomes[r].values[0].is_finite() { fail Error.NonFinite }
         loss_sum += outcomes[r].values[0].to_f64()
     }
     let mean_loss = (loss_sum / world.to_f64()).to_f32()
     if !mean_loss.is_finite() { fail Error.NonFinite }
 
-    let _ = zero1_reduce_scatter_grads(s)?
+    let prep = zero1_prepare_step(s)?
+    if !prep.should_step {
+        s.accum_grads = prep.next_acc
+        s.accum_count += 1
+        zero1_commit_aux_and_rng(
+            s, prep.aux_bufs.view_of(), prep.aux_target_slots.view_of(),
+            prep.rng_slots.view_of(), prep.next_rngs.view_of(),
+        )?
+        return mean_loss
+    }
+
+    let snaps = zero1_snapshot_opt_states(s)?
     let opt_rcs = par_opt_train_replicas(
         s.opt_handles.view_of(), s.opt_obj_slots.view_of(),
     )
-    for rc in opt_rcs { check_status(rc)? }
+    let first_err: i32 = STATUS_OK
+    for rc in opt_rcs {
+        if rc != STATUS_OK && first_err == STATUS_OK { first_err = rc }
+    }
+    if first_err != STATUS_OK {
+        if !snaps.is_empty() {
+            for r in 0..world {
+                if s.opt_handles[r] != 0 && opt_rcs[r] == STATUS_OK {
+                    restore_slots(
+                        s.opt_handles[r], s.opt_state_slots[r].view_of(), snaps[r].view_of(),
+                    )?
+                }
+            }
+        }
+        check_status(first_err)?
+    }
+
+    if s.host_accum { zero1_reset_accum(mut s) }
     zero1_allgather_weights(s)?
+    zero1_commit_aux_and_rng(
+        s, prep.aux_bufs.view_of(), prep.aux_target_slots.view_of(),
+        prep.rng_slots.view_of(), prep.next_rngs.view_of(),
+    )?
     mean_loss
 }
 
@@ -1272,8 +1701,13 @@ priv struct CompiledStage {
     priv loss_slot: Option<u64>
     priv grad_out_slot: Option<u64>
     priv grad_in_slot: Option<u64>
+    priv output_prefix: u64
     priv fwd_prefix: u64
     priv mode_node: Option<heme.Node>
+    priv aux_target_slots: Vec<u64>
+    priv aux_source_slots: Vec<u64>
+    priv aux_elems: Vec<u64>
+    priv rng_counter_slots: Vec<u64>
     priv param_nodes: Vec<heme.Node>
     priv param_slots: Vec<u64>
     priv param_shapes: Vec<Vec<u64>>
@@ -1283,6 +1717,8 @@ priv struct CompiledStage {
     priv opt_param_slots: Vec<u64>
     priv opt_grad_slots: Vec<u64>
     priv opt_lr_slots: Vec<u64>
+    priv opt_state_slots: Vec<u64>
+    priv opt_state_elems: Vec<u64>
 }
 
 /// 2+ stage GPipe micro-batch pipeline parallel trainer across distinct device ordinals.
@@ -1293,6 +1729,10 @@ pub linear struct PipelineSession {
     priv stages: Vec<CompiledStage>
     priv devices: Vec<i32>
     priv clip: heme.GradClip
+    priv accum_steps: u64
+    priv accum_count: u64
+    priv host_accum: bool
+    priv accum_grads: Vec<Vec<f64>>
 }
 
 priv fn close_compiled_stages(stages: [CompiledStage]) needs { Native } {
@@ -1322,6 +1762,7 @@ pub fn PipelineSession.open(
         fail heme.Error.InvalidHyperparameter
     }
     validate_devices(devices)?
+    validate_dist_train_config(config)?
 
     // Validate adjacent stage activation shapes match before allocating device handles.
     for k in 0..n_inter {
@@ -1334,8 +1775,9 @@ pub fn PipelineSession.open(
         if !out_sh.eq(next_in_sh) { fail heme.Error.IncompatibleShapes }
     }
 
+    let host_accum = (config.clip is .Norm { .. }) && config.accum_steps > 1
     let local_cfg = match config.clip {
-        .Norm { .. } => heme.TrainConfig { clip: .None, accum_steps: config.accum_steps }
+        .Norm { .. } => heme.TrainConfig { clip: .None, accum_steps: 1 }
         _ => config
     }
 
@@ -1368,6 +1810,16 @@ pub fn PipelineSession.open(
             }
         }
 
+        let raw_aux = dedup_aux_updates(inter_graphs[k].buffer_updates())
+        let aux_updates: Vec<heme.Update> = Vec.with_capacity(raw_aux.len())
+        for u in raw_aux {
+            aux_updates.push(heme.Update {
+                target: u.target,
+                source: ensure_sink(mut inter_graphs[k], u.source)?,
+            })
+        }
+        let rng_nodes = dedup_rng_counters(inter_graphs[k].rng_counters(), aux_updates)
+
         let plan = build_plan(inter_graphs[k])?
         let handle = open_native(path, devices[k], plan.count)?
         errdefer Native.close(handle)
@@ -1375,10 +1827,13 @@ pub fn PipelineSession.open(
         configure(handle, inter_graphs[k], plan)?
 
         let opt_handle: u64 = 0
+        errdefer if opt_handle != 0 { Native.close(opt_handle) }
         let opt_obj_slot: u64 = 0
         let opt_param_slots: Vec<u64> = []
         let opt_grad_slots: Vec<u64> = []
         let opt_lr_slots: Vec<u64> = []
+        let opt_state_slots: Vec<u64> = []
+        let opt_state_elems: Vec<u64> = []
         if !init_params.is_empty() {
             let surr = open_surrogate_optimizer(
                 init_params, optimizer, local_cfg, path, devices[k], options,
@@ -1388,7 +1843,19 @@ pub fn PipelineSession.open(
             opt_param_slots = surr.param_slots
             opt_grad_slots = surr.grad_slots
             opt_lr_slots = surr.lr_slots
+            opt_state_slots = surr.state_slots
+            opt_state_elems = surr.state_elems
         }
+
+        let aux_target_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
+        let aux_source_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
+        let aux_elems: Vec<u64> = Vec.with_capacity(aux_updates.len())
+        for u in aux_updates {
+            aux_target_slots.push(slot(plan, u.target))
+            aux_source_slots.push(slot(plan, u.source))
+            aux_elems.push(heme.elements(inter_graphs[k].shape(u.source)?)?)
+        }
+        let rng_counter_slots = [slot(plan, n) for n in rng_nodes]
 
         let param_slots = [slot(plan, p) for p in param_nodes]
         let param_shapes = [inter_graphs[k].shape(p)?.to_vec() for p in param_nodes]
@@ -1401,7 +1868,7 @@ pub fn PipelineSession.open(
         let in_slot = slot(plan, spec.input)
         let out_slot = slot(plan, spec.output)
         let go_slot = slot(plan, grad_out_leaf)
-        let fwd_prefix = plan.nodes[spec.output.index()].prefix
+        let out_prefix = out_slot + 1
 
         stages.push(CompiledStage {
             handle,
@@ -1416,8 +1883,13 @@ pub fn PipelineSession.open(
             loss_slot: .None,
             grad_out_slot: .Some(go_slot),
             grad_in_slot,
-            fwd_prefix,
+            output_prefix: out_prefix,
+            fwd_prefix: out_prefix,
             mode_node: inter_graphs[k].mode_node(),
+            aux_target_slots,
+            aux_source_slots,
+            aux_elems,
+            rng_counter_slots,
             param_nodes,
             param_slots,
             param_shapes,
@@ -1427,6 +1899,8 @@ pub fn PipelineSession.open(
             opt_param_slots,
             opt_grad_slots,
             opt_lr_slots,
+            opt_state_slots,
+            opt_state_elems,
         })
     }
 
@@ -1450,6 +1924,16 @@ pub fn PipelineSession.open(
             }
         }
 
+        let raw_aux = dedup_aux_updates(final_graph.buffer_updates())
+        let aux_updates: Vec<heme.Update> = Vec.with_capacity(raw_aux.len())
+        for u in raw_aux {
+            aux_updates.push(heme.Update {
+                target: u.target,
+                source: ensure_sink(mut final_graph, u.source)?,
+            })
+        }
+        let rng_nodes = dedup_rng_counters(final_graph.rng_counters(), aux_updates)
+
         let plan = build_plan(final_graph)?
         let dev = devices[n_inter]
         let handle = open_native(path, dev, plan.count)?
@@ -1458,10 +1942,13 @@ pub fn PipelineSession.open(
         configure(handle, final_graph, plan)?
 
         let opt_handle: u64 = 0
+        errdefer if opt_handle != 0 { Native.close(opt_handle) }
         let opt_obj_slot: u64 = 0
         let opt_param_slots: Vec<u64> = []
         let opt_grad_slots: Vec<u64> = []
         let opt_lr_slots: Vec<u64> = []
+        let opt_state_slots: Vec<u64> = []
+        let opt_state_elems: Vec<u64> = []
         if !init_params.is_empty() {
             let surr = open_surrogate_optimizer(
                 init_params, optimizer, local_cfg, path, dev, options,
@@ -1471,7 +1958,19 @@ pub fn PipelineSession.open(
             opt_param_slots = surr.param_slots
             opt_grad_slots = surr.grad_slots
             opt_lr_slots = surr.lr_slots
+            opt_state_slots = surr.state_slots
+            opt_state_elems = surr.state_elems
         }
+
+        let aux_target_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
+        let aux_source_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
+        let aux_elems: Vec<u64> = Vec.with_capacity(aux_updates.len())
+        for u in aux_updates {
+            aux_target_slots.push(slot(plan, u.target))
+            aux_source_slots.push(slot(plan, u.source))
+            aux_elems.push(heme.elements(final_graph.shape(u.source)?)?)
+        }
+        let rng_counter_slots = [slot(plan, n) for n in rng_nodes]
 
         let param_slots = [slot(plan, p) for p in param_nodes]
         let param_shapes = [final_graph.shape(p)?.to_vec() for p in param_nodes]
@@ -1481,10 +1980,11 @@ pub fn PipelineSession.open(
         let out_slot = slot(plan, final_spec.output)
         let loss_slot_u = slot(plan, final_spec.loss)
         let gi_slot = slot(plan, grad_in_node)
-        let fwd_prefix = std.num.max(
-            plan.nodes[final_spec.output.index()].prefix,
-            plan.nodes[final_spec.loss.index()].prefix,
-        )
+        // Stop right at output_slot for inference (never executing loss/reading stale target or
+        // letting pooled loss intermediates overwrite output_slot), and stop right at loss_slot
+        // for training forward so pooled backward ops cannot overwrite loss_slot.
+        let output_prefix = out_slot + 1
+        let fwd_prefix = loss_slot_u + 1
 
         stages.push(CompiledStage {
             handle,
@@ -1499,8 +1999,13 @@ pub fn PipelineSession.open(
             loss_slot: .Some(loss_slot_u),
             grad_out_slot: .None,
             grad_in_slot: .Some(gi_slot),
+            output_prefix,
             fwd_prefix,
             mode_node: final_graph.mode_node(),
+            aux_target_slots,
+            aux_source_slots,
+            aux_elems,
+            rng_counter_slots,
             param_nodes,
             param_slots,
             param_shapes,
@@ -1510,10 +2015,32 @@ pub fn PipelineSession.open(
             opt_param_slots,
             opt_grad_slots,
             opt_lr_slots,
+            opt_state_slots,
+            opt_state_elems,
         })
     }
 
-    PipelineSession { stages, devices: devices.to_vec(), clip: config.clip }
+    let accum_grads: Vec<Vec<f64>> = if host_accum {
+        let bufs: Vec<Vec<f64>> = []
+        for st in stages {
+            for sh in st.param_shapes {
+                bufs.push(Vec.filled(heme.elements(sh)?, 0.0f64))
+            }
+        }
+        bufs
+    } else {
+        []
+    }
+
+    PipelineSession {
+        stages,
+        devices: devices.to_vec(),
+        clip: config.clip,
+        accum_steps: config.accum_steps,
+        accum_count: 0,
+        host_accum,
+        accum_grads,
+    }
 }
 
 pub fn PipelineSession.close(move p: PipelineSession) needs { Native } {
@@ -1538,7 +2065,7 @@ pub fn PipelineSession.forward(
         for k in 0..n_stages {
             let st = p.stages[k]
             check_status(Native.write(st.handle, st.input_slot, cur))?
-            check_status(Native.forward(st.handle, st.fwd_prefix))?
+            check_status(Native.forward(st.handle, st.output_prefix))?
             let out_elems = heme.elements(st.output_shape)?
             let next = Vec.filled(out_elems, 0.0f32)
             check_status(Native.read(st.handle, st.output_slot, mut next.view_of_mut()))?
@@ -1547,6 +2074,22 @@ pub fn PipelineSession.forward(
         results.push(heme.Tensor.from_vec(p.stages[n_stages - 1].output_shape, move cur)?)
     }
     results
+}
+
+priv fn pipeline_commit_aux_and_rng(
+    p: PipelineSession,
+    stage_aux_vals: [Vec<Vec<f32>>],
+    stage_next_rngs: [Vec<f32>],
+) needs { Native } fails { Error } {
+    for k in 0..p.stages.len() {
+        let st = p.stages[k]
+        for ai in 0..st.aux_target_slots.len() {
+            check_status(Native.write(st.handle, st.aux_target_slots[ai], stage_aux_vals[k][ai]))?
+        }
+        if !st.rng_counter_slots.is_empty() {
+            write_rng_values(st.handle, st.rng_counter_slots.view_of(), stage_next_rngs[k].view_of())?
+        }
+    }
 }
 
 /// Runs one GPipe micro-batch training step over `input_micros` and `target_micros`:
@@ -1589,6 +2132,7 @@ pub fn PipelineSession.train_step(
                 check_status(Native.forward(st.handle, st.fwd_prefix))?
                 if st.loss_slot is .Some(lslot) {
                     check_status(Native.read(st.handle, lslot, mut scalar))?
+                    if !scalar[0].is_finite() { fail Error.NonFinite }
                     loss_sum += scalar[0].to_f64()
                 }
             } else {
@@ -1603,14 +2147,22 @@ pub fn PipelineSession.train_step(
     let mean_loss = (loss_sum / n_micro.to_f64()).to_f32()
     if !mean_loss.is_finite() { fail Error.NonFinite }
 
-    // 2. GPipe backward phase: reverse stage walk accumulating parameter gradients in `f64`.
+    // 2. GPipe backward phase: reverse stage walk accumulating parameter gradients and
+    // per-stage auxiliary buffer updates (e.g. BatchNorm running stats) in `f64`.
     let acc_grads: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_stages)
+    let acc_aux: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_stages)
     for k in 0..n_stages {
         let st_grads: Vec<Vec<f64>> = Vec.with_capacity(p.stages[k].param_nodes.len())
         for sh in p.stages[k].param_shapes {
             st_grads.push(Vec.filled(heme.elements(sh)?, 0.0f64))
         }
         acc_grads.push(move st_grads)
+
+        let st_aux: Vec<Vec<f64>> = Vec.with_capacity(p.stages[k].aux_elems.len())
+        for elems in p.stages[k].aux_elems {
+            st_aux.push(Vec.filled(elems, 0.0f64))
+        }
+        acc_aux.push(move st_aux)
     }
 
     for m in 0..n_micro {
@@ -1635,6 +2187,13 @@ pub fn PipelineSession.train_step(
                 let dst = acc_grads[k][pi].view_of_mut()
                 for j in 0..elems { dst[j] += gbuf[j].to_f64() }
             }
+            for ai in 0..st.aux_source_slots.len() {
+                let elems = acc_aux[k][ai].len()
+                let abuf = Vec.filled(elems, 0.0f32)
+                check_status(Native.read(st.handle, st.aux_source_slots[ai], mut abuf.view_of_mut()))?
+                let dst = acc_aux[k][ai].view_of_mut()
+                for j in 0..elems { dst[j] += abuf[j].to_f64() }
+            }
 
             if k > 0 {
                 let .Some(gi_slot) = st.grad_in_slot else { fail heme.Error.NoGradient }
@@ -1646,7 +2205,8 @@ pub fn PipelineSession.train_step(
         }
     }
 
-    // 3. Mean gradients across micro-batches, apply optional global norm clip, and step stages.
+    // 3. Average gradients & aux buffers across micro-batches and validate ALL finiteness
+    // BEFORE mutating any stage optimizer or device handle.
     let inv_m = 1.0 / n_micro.to_f64()
     let flat_grads: Vec<Vec<f32>> = []
     for k in 0..n_stages {
@@ -1656,10 +2216,82 @@ pub fn PipelineSession.train_step(
         }
     }
     check_grads_finite(flat_grads.view_of())?
+
+    let stage_aux_vals: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_stages)
+    for k in 0..n_stages {
+        let k_vals: Vec<Vec<f32>> = Vec.with_capacity(acc_aux[k].len())
+        for ai in 0..acc_aux[k].len() {
+            let src = acc_aux[k][ai]
+            k_vals.push(Vec.from_fn(src.len()) { j => (src[j] * inv_m).to_f32() })
+        }
+        check_grads_finite(k_vals.view_of())?
+        stage_aux_vals.push(move k_vals)
+    }
+
+    let stage_next_rngs: Vec<Vec<f32>> = Vec.with_capacity(n_stages)
+    for k in 0..n_stages {
+        let st = p.stages[k]
+        if !st.rng_counter_slots.is_empty() {
+            stage_next_rngs.push(read_next_rng_values(st.handle, st.rng_counter_slots.view_of())?)
+        } else {
+            stage_next_rngs.push([])
+        }
+    }
+
+    // 4. Optional coordinator-side accumulation for GradClip.Norm + accum_steps > 1.
+    if p.host_accum {
+        let inv_k = 1.0 / p.accum_steps.to_f64()
+        let next_acc: Vec<Vec<f64>> = Vec.with_capacity(flat_grads.len())
+        for gi in 0..flat_grads.len() {
+            let prev = p.accum_grads[gi]
+            let src = flat_grads[gi]
+            let row: Vec<f64> = Vec.with_capacity(prev.len())
+            for j in 0..prev.len() {
+                let v = prev[j] + src[j].to_f64() * inv_k
+                if !v.is_finite() { fail Error.NonFinite }
+                row.push(v)
+            }
+            next_acc.push(move row)
+        }
+        if p.accum_count + 1 < p.accum_steps {
+            p.accum_grads = move next_acc
+            p.accum_count += 1
+            pipeline_commit_aux_and_rng(p, stage_aux_vals.view_of(), stage_next_rngs.view_of())?
+            return mean_loss
+        }
+        for gi in 0..flat_grads.len() {
+            let row = next_acc[gi]
+            flat_grads[gi] = Vec.from_fn(row.len()) { j => row[j].to_f32() }
+        }
+        check_grads_finite(flat_grads.view_of())?
+    }
+
     if p.clip is .Norm { max_norm, epsilon } {
         apply_global_norm_clip(mut flat_grads.view_of_mut(), max_norm, epsilon)?
     }
 
+    // 5. Phase 1: snapshot active stage optimizers and step ALL stages atomically (rolling back
+    // earlier stages if any later stage fails NonFinite) before touching any stage handle weights.
+    let active_opt_stages: u64 = 0
+    for st in p.stages {
+        if st.opt_handle != 0 { active_opt_stages += 1 }
+    }
+    let snaps: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_stages)
+    if active_opt_stages > 1 {
+        for k in 0..n_stages {
+            let st = p.stages[k]
+            if st.opt_handle != 0 {
+                snaps.push(snapshot_slots(
+                    st.opt_handle, st.opt_state_slots.view_of(), st.opt_state_elems.view_of(),
+                )?)
+            } else {
+                snaps.push([])
+            }
+        }
+    }
+
+    let succeeded = Vec.filled(n_stages, false)
+    let first_err: i32 = STATUS_OK
     let cursor: u64 = 0
     for k in 0..n_stages {
         let st = p.stages[k]
@@ -1670,14 +2302,44 @@ pub fn PipelineSession.train_step(
             cursor += 1
         }
         let dummy: f32 = 0.0
-        check_status(Native.train(st.opt_handle, st.opt_obj_slot, mut dummy))?
-        for pi in 0..n_p {
+        let rc = Native.train(st.opt_handle, st.opt_obj_slot, mut dummy)
+        if rc == STATUS_OK {
+            succeeded[k] = true
+        } else {
+            first_err = rc
+            break
+        }
+    }
+    if first_err != STATUS_OK {
+        if !snaps.is_empty() {
+            for k in 0..n_stages {
+                if succeeded[k] {
+                    let st = p.stages[k]
+                    restore_slots(st.opt_handle, st.opt_state_slots.view_of(), snaps[k].view_of())?
+                }
+            }
+        }
+        check_status(first_err)?
+    }
+
+    // 6. Phase 2: all stage optimizers succeeded — commit updated weights, aux buffers, and RNGs.
+    if p.host_accum {
+        p.accum_count = 0
+        for gi in 0..p.accum_grads.len() {
+            let row = p.accum_grads[gi].view_of_mut()
+            for j in 0..row.len() { row[j] = 0.0f64 }
+        }
+    }
+    for k in 0..n_stages {
+        let st = p.stages[k]
+        for pi in 0..st.param_nodes.len() {
             let elems = heme.elements(st.param_shapes[pi])?
             let updated = Vec.filled(elems, 0.0f32)
             check_status(Native.read(st.opt_handle, st.opt_param_slots[pi], mut updated.view_of_mut()))?
             check_status(Native.write(st.handle, st.param_slots[pi], updated))?
         }
     }
+    pipeline_commit_aux_and_rng(p, stage_aux_vals.view_of(), stage_next_rngs.view_of())?
     mean_loss
 }
 

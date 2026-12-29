@@ -103,7 +103,7 @@ __global__ void flash_attn_fwd_kernel(
                                 const uint32_t qr = q_base + ty * R + r;
                                 if (qr < Tq) {
                                     const uint32_t mr = (bh_tq + qr) % mask_rows;
-                                    if (mask[uint64_t(mr) * Tk + k_col] > -CUDART_INF_F) any_w = true;
+                                    if (mask[uint64_t(mr) * Tk + k_col] != -CUDART_INF_F) any_w = true;
                                 }
                             }
                         }
@@ -176,14 +176,14 @@ __global__ void flash_attn_fwd_kernel(
                         if (qr < Tq && k_col < Tk) {
                             const float mv =
                                 mask ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col] : 0.0f;
-                            sv = (mv > -CUDART_INF_F) ? (s[r] + mv) : -CUDART_INF_F;
+                            sv = (mv != -CUDART_INF_F) ? (s[r] + mv) : -CUDART_INF_F;
                         }
                         const float tmax = combine_subwarp<float, true, warp_size>(sv, host_fscratch);
                         const float m_new = fmaxf(m_i[r], tmax);
                         const float al = (m_i[r] == -CUDART_INF_F || m_new == -CUDART_INF_F)
                                              ? 0.0f
                                              : fast_expf(m_i[r] - m_new);
-                        const float pv = (sv == -CUDART_INF_F || m_new == -CUDART_INF_F)
+                        const float pv = (sv == -CUDART_INF_F)
                                              ? 0.0f
                                              : fast_expf(sv - m_new);
                         const float lsum =
@@ -270,7 +270,7 @@ __global__ void flash_attn_fwd_kernel(
 #endif
                         for (uint32_t c = 0; c < Dh / 32; ++c) po[tx + c * 32] = acc[r][c] * inv_l;
                         if (LSE && tx == 0) {
-                            LSE[bh_tq + qr] = (l_i[r] > 0.0f) ? (m_i[r] + logf(l_i[r])) : -CUDART_INF_F;
+                            LSE[bh_tq + qr] = (l_i[r] == 0.0f) ? -CUDART_INF_F : (m_i[r] + logf(l_i[r]));
                         }
                     }
                 }
@@ -432,14 +432,14 @@ __global__ void flash_attn_bwd_dq_kernel(
                             if (qr < Tq && k_col < Tk) {
                                 const float mv =
                                     mask ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col] : 0.0f;
-                                sv = (mv > -CUDART_INF_F) ? (s[r] + mv) : -CUDART_INF_F;
+                                sv = (mv != -CUDART_INF_F) ? (s[r] + mv) : -CUDART_INF_F;
                             }
                             const float tmax = combine_subwarp<float, true, warp_size>(sv, host_fscratch);
                             const float m_new = fmaxf(m_i[r], tmax);
                             const float al = (m_i[r] == -CUDART_INF_F || m_new == -CUDART_INF_F)
                                                  ? 0.0f
                                                  : fast_expf(m_i[r] - m_new);
-                            const float pv = (sv == -CUDART_INF_F || m_new == -CUDART_INF_F)
+                            const float pv = (sv == -CUDART_INF_F)
                                                  ? 0.0f
                                                  : fast_expf(sv - m_new);
                             const float lsum = combine_subwarp<float, false, warp_size>(pv, host_fscratch);
@@ -452,7 +452,7 @@ __global__ void flash_attn_bwd_dq_kernel(
 #endif
                     for (uint32_t r = 0; r < R; ++r) {
                         const uint32_t qr = q_base + ty * R + r;
-                        lse_i[r] = (l_i[r] > 0.0f) ? (m_i[r] + logf(l_i[r])) : -CUDART_INF_F;
+                        lse_i[r] = (l_i[r] == 0.0f) ? -CUDART_INF_F : (m_i[r] + logf(l_i[r]));
                         if (lse_out && qr < Tq && tx == 0) lse_out[bh_tq + qr] = lse_i[r];
                     }
                 }
@@ -481,7 +481,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                                 const uint32_t qr = q_base + ty * R + r;
                                 if (qr < Tq) {
                                     const uint32_t mr = (bh_tq + qr) % mask_rows;
-                                    if (mask[uint64_t(mr) * Tk + k_col] > -CUDART_INF_F) any_w = true;
+                                    if (mask[uint64_t(mr) * Tk + k_col] != -CUDART_INF_F) any_w = true;
                                 }
                             }
                         }
@@ -585,10 +585,10 @@ __global__ void flash_attn_bwd_dq_kernel(
                         const uint32_t lr = ty * R + r;
                         const uint32_t qr = q_base + lr;
                         float dsv = 0.0f;
-                        if (qr < Tq && k_col < Tk && lse_i[r] > -CUDART_INF_F) {
+                        if (qr < Tq && k_col < Tk && lse_i[r] != -CUDART_INF_F) {
                             const float mv =
                                 mask ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col] : 0.0f;
-                            if (mv > -CUDART_INF_F) {
+                            if (mv != -CUDART_INF_F) {
                                 const float pv = fast_expf((s[r] + mv) - lse_i[r]);
                                 dsv = pv * (dp[r] - D_i[r]) * scale;
                             }
@@ -780,7 +780,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
 #endif
                                 for (uint32_t r = 0; r < Kc; ++r) {
                                     const uint32_t kr = k_base + ty * Kc + r;
-                                    if (kr < Tk && mask[uint64_t(mr) * Tk + kr] > -CUDART_INF_F) {
+                                    if (kr < Tk && mask[uint64_t(mr) * Tk + kr] != -CUDART_INF_F) {
                                         any_w = true;
                                     }
                                 }
@@ -902,10 +902,10 @@ __global__ void flash_attn_bwd_dkv_kernel(
                             const uint32_t kr = k_base + lr;
                             float pv = 0.0f;
                             float dsv = 0.0f;
-                            if (kr < Tk && q_col < Tq && lse_q > -CUDART_INF_F) {
+                            if (kr < Tk && q_col < Tq && lse_q != -CUDART_INF_F) {
                                 const float mv =
                                     mask ? mask[uint64_t((bh_tq + q_col) % mask_rows) * Tk + kr] : 0.0f;
-                                if (mv > -CUDART_INF_F) {
+                                if (mv != -CUDART_INF_F) {
                                     pv = fast_expf((s[r] * scale + mv) - lse_q);
                                     dsv = pv * (dp[r] - d_q) * scale;
                                 }

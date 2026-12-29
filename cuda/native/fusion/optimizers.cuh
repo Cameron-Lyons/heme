@@ -46,17 +46,17 @@ inline bool match_adam_step_at(const ScheduleState &st, uint64_t i, AdamMatch &m
     const auto &o10 = st.slots[idx[10]].spec;
     const auto &o11 = st.slots[idx[11]].spec;
     const bool head_ok =
-        is_right_scalar_op(o1, HE_MUL, n) && o1.a == grad &&
-        is_right_scalar_op(o2, HE_MUL, n) && o2.a == idx[0] &&
+        is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad &&
+        is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] &&
         is_right_scalar_op(o3, HE_MUL, n) &&
-        is_flat_binary_op(o4, HE_ADD, n) && o4.a == idx[3] && o4.b == idx[1] &&
+        is_flat_binary_op(o4, HE_ADD, n) && st.eff_a[idx[4]] == idx[3] && st.eff_b[idx[4]] == idx[1] &&
         is_right_scalar_op(o5, HE_MUL, n) &&
-        is_flat_binary_op(o6, HE_ADD, n) && o6.a == idx[5] && o6.b == idx[2] &&
-        is_right_scalar_op(o7, HE_DIV, n) && o7.a == idx[4] &&
-        is_right_scalar_op(o8, HE_DIV, n) && o8.a == idx[6] &&
-        is_flat_unary_op(o9, HE_SQRT, n) && o9.a == idx[8] &&
-        is_right_scalar_op(o10, HE_ADD, n) && o10.a == idx[9] &&
-        is_flat_binary_op(o11, HE_DIV, n) && o11.a == idx[7] && o11.b == idx[10];
+        is_flat_binary_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[2] &&
+        is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] &&
+        is_right_scalar_op(o8, HE_DIV, n) && st.eff_a[idx[8]] == idx[6] &&
+        is_flat_unary_op(o9, HE_SQRT, n) && st.eff_a[idx[9]] == idx[8] &&
+        is_right_scalar_op(o10, HE_ADD, n) && st.eff_a[idx[10]] == idx[9] &&
+        is_flat_binary_op(o11, HE_DIV, n) && st.eff_a[idx[11]] == idx[7] && st.eff_b[idx[11]] == idx[10];
     if (!head_ok) return false;
 
     bool matched = false;
@@ -64,10 +64,10 @@ inline bool match_adam_step_at(const ScheduleState &st, uint64_t i, AdamMatch &m
     uint64_t end_pos = 0, w_slot = 0, lr_slot = 0, wd_slot = 0, w_out_slot = 0;
     const auto &o12 = st.slots[idx[12]].spec;
     const auto &o13 = st.slots[idx[13]].spec;
-    if (is_right_scalar_op(o12, HE_MUL, n) && o12.a == idx[11] &&
-        is_flat_binary_op(o13, HE_SUB, n) && o13.b == idx[12]) {
-        w_slot = o13.a;
-        lr_slot = o12.b;
+    if (is_right_scalar_op(o12, HE_MUL, n) && st.eff_a[idx[12]] == idx[11] &&
+        is_flat_binary_op(o13, HE_SUB, n) && st.eff_b[idx[13]] == idx[12]) {
+        w_slot = st.eff_a[idx[13]];
+        lr_slot = st.eff_b[idx[12]];
         w_out_slot = idx[13];
         end_pos = idx[13];
         matched = true;
@@ -75,12 +75,12 @@ inline bool match_adam_step_at(const ScheduleState &st, uint64_t i, AdamMatch &m
         const auto &o14 = st.slots[idx[14]].spec;
         const auto &o15 = st.slots[idx[15]].spec;
         if (is_right_scalar_op(o12, HE_MUL, n) &&
-            is_flat_binary_op(o13, HE_ADD, n) && o13.a == idx[11] && o13.b == idx[12] &&
-            is_right_scalar_op(o14, HE_MUL, n) && o14.a == idx[13] &&
-            is_flat_binary_op(o15, HE_SUB, n) && o15.a == o12.a && o15.b == idx[14]) {
-            w_slot = o15.a;
-            wd_slot = o12.b;
-            lr_slot = o14.b;
+            is_flat_binary_op(o13, HE_ADD, n) && st.eff_a[idx[13]] == idx[11] && st.eff_b[idx[13]] == idx[12] &&
+            is_right_scalar_op(o14, HE_MUL, n) && st.eff_a[idx[14]] == idx[13] &&
+            is_flat_binary_op(o15, HE_SUB, n) && st.eff_a[idx[15]] == st.eff_a[idx[12]] && st.eff_b[idx[15]] == idx[14]) {
+            w_slot = st.eff_a[idx[15]];
+            wd_slot = st.eff_b[idx[12]];
+            lr_slot = st.eff_b[idx[14]];
             w_out_slot = idx[15];
             end_pos = idx[15];
             has_wd = true;
@@ -97,19 +97,19 @@ inline bool match_adam_step_at(const ScheduleState &st, uint64_t i, AdamMatch &m
 
     m.n = n;
     m.grad = grad;
-    m.m_in = o3.a;
-    m.v_in = o5.a;
+    m.m_in = st.eff_a[idx[3]];
+    m.v_in = st.eff_a[idx[5]];
     m.w_in = w_slot;
     m.m_out = idx[4];
     m.v_out = idx[6];
     m.w_out = w_out_slot;
-    m.a1 = o1.b;
-    m.a2 = o2.b;
-    m.b1 = o3.b;
-    m.b2 = o5.b;
-    m.c1 = o7.b;
-    m.c2 = o8.b;
-    m.eps = o10.b;
+    m.a1 = st.eff_b[idx[1]];
+    m.a2 = st.eff_b[idx[2]];
+    m.b1 = st.eff_b[idx[3]];
+    m.b2 = st.eff_b[idx[5]];
+    m.c1 = st.eff_b[idx[7]];
+    m.c2 = st.eff_b[idx[8]];
+    m.eps = st.eff_b[idx[10]];
     m.lr = lr_slot;
     m.wd = wd_slot;
     m.has_wd = has_wd;
@@ -132,10 +132,10 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
         const uint64_t k2 = k1 < st.count ? st.next_op(k1 + 1) : st.count;
         const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
         if (k3 < st.count &&
-            is_flat_binary_op(st.slots[k1].spec, HE_SUB, 1) && st.slots[k1].spec.b == i &&
+            is_flat_binary_op(st.slots[k1].spec, HE_SUB, 1) && st.eff_b[k1] == i &&
             is_flat_binary_op(st.slots[k2].spec, HE_MUL, 1) &&
-            is_flat_binary_op(st.slots[k3].spec, HE_SUB, 1) && st.slots[k3].spec.b == k2 &&
-            st.slots[k1].spec.a == st.slots[k3].spec.a) {
+            is_flat_binary_op(st.slots[k3].spec, HE_SUB, 1) && st.eff_b[k3] == k2 &&
+            st.eff_a[k1] == st.eff_a[k3]) {
             has_powers = true;
             p_idx[0] = i;
             p_idx[1] = k1;
@@ -153,7 +153,7 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
         AdamMatch m{};
         if (!match_adam_step_at(st, cur, m)) break;
         if (has_powers) {
-            if (m.b1 != st.slots[p_idx[0]].spec.b || m.b2 != st.slots[p_idx[2]].spec.b ||
+            if (m.b1 != st.eff_b[p_idx[0]] || m.b2 != st.eff_b[p_idx[2]] ||
                 m.c1 != p_idx[1] || m.c2 != p_idx[3]) {
                 break;
             }
@@ -189,21 +189,26 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
     if (has_powers) {
         const bool chk1 = st.consume_update_check(p_idx[0]);
         const bool chk2 = st.consume_update_check(p_idx[2]);
+        const uint64_t p1_slot = st.eff_a[p_idx[0]];
+        const uint64_t b1_slot = st.eff_b[p_idx[0]];
+        const uint64_t one_slot = st.eff_a[p_idx[1]];
+        const uint64_t p2_slot = st.eff_a[p_idx[2]];
+        const uint64_t b2_slot = st.eff_b[p_idx[2]];
         batch.pow_flags = (chk1 ? 1u : 0u) | (chk2 ? 2u : 0u);
-        batch.p1 = st.slots[st.slots[p_idx[0]].spec.a].data;
-        batch.b1 = st.slots[st.slots[p_idx[0]].spec.b].data;
-        batch.one = st.slots[st.slots[p_idx[1]].spec.a].data;
+        batch.p1 = st.slots[p1_slot].data;
+        batch.b1 = st.slots[b1_slot].data;
+        batch.one = st.slots[one_slot].data;
         batch.p1_out = st.slots[p_idx[0]].data;
         batch.c1_out = st.slots[p_idx[1]].data;
-        batch.p2 = st.slots[st.slots[p_idx[2]].spec.a].data;
-        batch.b2 = st.slots[st.slots[p_idx[2]].spec.b].data;
+        batch.p2 = st.slots[p2_slot].data;
+        batch.b2 = st.slots[b2_slot].data;
         batch.p2_out = st.slots[p_idx[2]].data;
         batch.c2_out = st.slots[p_idx[3]].data;
-        st.add_read(task, st.slots[p_idx[0]].spec.a);
-        st.add_read(task, st.slots[p_idx[0]].spec.b);
-        st.add_read(task, st.slots[p_idx[1]].spec.a);
-        st.add_read(task, st.slots[p_idx[2]].spec.a);
-        st.add_read(task, st.slots[p_idx[2]].spec.b);
+        st.add_read(task, p1_slot);
+        st.add_read(task, b1_slot);
+        st.add_read(task, one_slot);
+        st.add_read(task, p2_slot);
+        st.add_read(task, b2_slot);
         for (unsigned k = 0; k < 4; ++k) task.writes.push_back(p_idx[k]);
     }
 
@@ -219,6 +224,13 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
         batch.eps = st.slots[f.eps].data;
         batch.lr = st.slots[f.lr].data;
         batch.wd = f.has_wd ? st.slots[f.wd].data : nullptr;
+        st.add_read(task, f.a1);
+        st.add_read(task, f.a2);
+        st.add_read(task, f.b1);
+        st.add_read(task, f.b2);
+        st.add_read(task, f.eps);
+        st.add_read(task, f.lr);
+        if (f.has_wd) st.add_read(task, f.wd);
         if (!has_powers) {
             st.add_read(task, f.c1);
             st.add_read(task, f.c2);
@@ -268,16 +280,20 @@ inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
     const uint64_t n = s.count;
     const uint64_t k1 = st.next_op(i + 1);
     if (k1 < st.count && is_flat_binary_op(st.slots[k1].spec, HE_SUB, n) &&
-        st.slots[k1].spec.b == i && st.dead_after(i, k1)) {
+        st.eff_b[k1] == i && st.dead_after(i, k1)) {
         const bool chk_w = st.consume_update_check(k1);
+        const uint64_t g_slot = st.eff_a[i];
+        const uint64_t lr_slot = st.eff_b[i];
+        const uint64_t w_slot = st.eff_a[k1];
         FusedTask task;
-        st.add_read(task, s.a);
-        st.add_read(task, st.slots[k1].spec.a);
+        st.add_read(task, g_slot);
+        st.add_read(task, w_slot);
+        st.add_read(task, lr_slot);
         task.writes = {i, k1};
-        const float *pg = st.slots[s.a].data;
-        const float *pw = st.slots[st.slots[k1].spec.a].data;
+        const float *pg = st.slots[g_slot].data;
+        const float *pw = st.slots[w_slot].data;
         float *ow = st.slots[k1].data;
-        const float *lr = st.slots[s.b].data;
+        const float *lr = st.slots[lr_slot].data;
         int *inv = st.invalid;
         task.run = [=](cudaStream_t stream, unsigned) {
             const unsigned blocks = grid_size((n + block_size - 1) / block_size);
@@ -292,24 +308,31 @@ inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
     const uint64_t k2 = k1 < st.count ? st.next_op(k1 + 1) : st.count;
     const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
     if (k3 < st.count &&
-        is_flat_binary_op(st.slots[k1].spec, HE_ADD, n) && st.slots[k1].spec.a == i &&
-        is_right_scalar_op(st.slots[k2].spec, HE_MUL, n) && st.slots[k2].spec.a == k1 &&
-        is_flat_binary_op(st.slots[k3].spec, HE_SUB, n) && st.slots[k3].spec.b == k2 &&
+        is_flat_binary_op(st.slots[k1].spec, HE_ADD, n) && st.eff_a[k1] == i &&
+        is_right_scalar_op(st.slots[k2].spec, HE_MUL, n) && st.eff_a[k2] == k1 &&
+        is_flat_binary_op(st.slots[k3].spec, HE_SUB, n) && st.eff_b[k3] == k2 &&
         st.dead_after(i, k3) && st.dead_after(k2, k3)) {
         const bool chk_m = st.consume_update_check(k1);
         const bool chk_w = st.consume_update_check(k3);
+        const uint64_t m_slot = st.eff_a[i];
+        const uint64_t beta_slot = st.eff_b[i];
+        const uint64_t g_slot = st.eff_b[k1];
+        const uint64_t lr_slot = st.eff_b[k2];
+        const uint64_t w_slot = st.eff_a[k3];
         FusedTask task;
-        st.add_read(task, st.slots[k1].spec.b);
-        st.add_read(task, s.a);
-        st.add_read(task, st.slots[k3].spec.a);
+        st.add_read(task, g_slot);
+        st.add_read(task, m_slot);
+        st.add_read(task, w_slot);
+        st.add_read(task, beta_slot);
+        st.add_read(task, lr_slot);
         task.writes = {i, k1, k2, k3};
-        const float *pg = st.slots[st.slots[k1].spec.b].data;
-        const float *pm = st.slots[s.a].data;
-        const float *pw = st.slots[st.slots[k3].spec.a].data;
+        const float *pg = st.slots[g_slot].data;
+        const float *pm = st.slots[m_slot].data;
+        const float *pw = st.slots[w_slot].data;
         float *om = st.slots[k1].data;
         float *ow = st.slots[k3].data;
-        const float *beta = st.slots[s.b].data;
-        const float *lr = st.slots[st.slots[k2].spec.b].data;
+        const float *beta = st.slots[beta_slot].data;
+        const float *lr = st.slots[lr_slot].data;
         int *inv = st.invalid;
         task.run = [=](cudaStream_t stream, unsigned) {
             const unsigned blocks = grid_size((n + block_size - 1) / block_size);
@@ -339,7 +362,7 @@ inline bool match_descend_tail(const ScheduleState &st, uint64_t start_pos, uint
         is_flat_binary_op(o1, HE_SUB, n) && st.eff_b[t1] == t0) {
         w_in = st.eff_a[t1];
         w_out = t1;
-        lr_slot = o0.b;
+        lr_slot = st.eff_b[t0];
         has_wd = false;
         wd_slot = 0;
         tail_slots[0] = t0;
@@ -358,8 +381,8 @@ inline bool match_descend_tail(const ScheduleState &st, uint64_t start_pos, uint
         is_flat_binary_op(o3, HE_SUB, n) && st.eff_a[t3] == st.eff_a[t0] && st.eff_b[t3] == t2) {
         w_in = st.eff_a[t3];
         w_out = t3;
-        wd_slot = o0.b;
-        lr_slot = o2.b;
+        wd_slot = st.eff_b[t0];
+        lr_slot = st.eff_b[t2];
         has_wd = true;
         tail_slots[0] = t0;
         tail_slots[1] = t1;
@@ -397,18 +420,18 @@ inline bool try_fuse_amsgrad_step(ScheduleState &st, uint64_t &i) {
     const auto &o11 = st.slots[idx[11]].spec;
     const auto &o12 = st.slots[idx[12]].spec;
     const bool head_ok =
-        is_right_scalar_op(o1, HE_MUL, n) && o1.a == grad &&
-        is_right_scalar_op(o2, HE_MUL, n) && o2.a == idx[0] &&
+        is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad &&
+        is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] &&
         is_right_scalar_op(o3, HE_MUL, n) &&
-        is_flat_binary_op(o4, HE_ADD, n) && o4.a == idx[3] && o4.b == idx[1] &&
+        is_flat_binary_op(o4, HE_ADD, n) && st.eff_a[idx[4]] == idx[3] && st.eff_b[idx[4]] == idx[1] &&
         is_right_scalar_op(o5, HE_MUL, n) &&
-        is_flat_binary_op(o6, HE_ADD, n) && o6.a == idx[5] && o6.b == idx[2] &&
-        is_right_scalar_op(o7, HE_DIV, n) && o7.a == idx[4] &&
-        is_flat_binary_op(o8, HE_MAX, n) && o8.b == idx[6] &&
-        is_right_scalar_op(o9, HE_DIV, n) && o9.a == idx[8] &&
-        is_flat_unary_op(o10, HE_SQRT, n) && o10.a == idx[9] &&
-        is_right_scalar_op(o11, HE_ADD, n) && o11.a == idx[10] &&
-        is_flat_binary_op(o12, HE_DIV, n) && o12.a == idx[7] && o12.b == idx[11];
+        is_flat_binary_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[2] &&
+        is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] &&
+        is_flat_binary_op(o8, HE_MAX, n) && st.eff_b[idx[8]] == idx[6] &&
+        is_right_scalar_op(o9, HE_DIV, n) && st.eff_a[idx[9]] == idx[8] &&
+        is_flat_unary_op(o10, HE_SQRT, n) && st.eff_a[idx[10]] == idx[9] &&
+        is_right_scalar_op(o11, HE_ADD, n) && st.eff_a[idx[11]] == idx[10] &&
+        is_flat_binary_op(o12, HE_DIV, n) && st.eff_a[idx[12]] == idx[7] && st.eff_b[idx[12]] == idx[11];
     if (!head_ok) return false;
 
     uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
@@ -434,33 +457,51 @@ inline bool try_fuse_amsgrad_step(ScheduleState &st, uint64_t &i) {
         (st.consume_update_check(idx[8]) ? 4u : 0u) |
         (st.consume_update_check(w_out) ? 8u : 0u);
 
+    const uint64_t m_in = st.eff_a[idx[3]];
+    const uint64_t v_in = st.eff_a[idx[5]];
+    const uint64_t vm_in = st.eff_a[idx[8]];
+    const uint64_t a1_slot = st.eff_b[idx[1]];
+    const uint64_t a2_slot = st.eff_b[idx[2]];
+    const uint64_t b1_slot = st.eff_b[idx[3]];
+    const uint64_t b2_slot = st.eff_b[idx[5]];
+    const uint64_t c1_slot = st.eff_b[idx[7]];
+    const uint64_t c2_slot = st.eff_b[idx[9]];
+    const uint64_t eps_slot = st.eff_b[idx[11]];
+
     FusedTask task;
     st.add_read(task, grad);
-    st.add_read(task, o3.a);
-    st.add_read(task, o5.a);
-    st.add_read(task, o8.a);
+    st.add_read(task, m_in);
+    st.add_read(task, v_in);
+    st.add_read(task, vm_in);
     st.add_read(task, w_in);
-    st.add_read(task, o7.b);
-    st.add_read(task, o9.b);
+    st.add_read(task, a1_slot);
+    st.add_read(task, a2_slot);
+    st.add_read(task, b1_slot);
+    st.add_read(task, b2_slot);
+    st.add_read(task, c1_slot);
+    st.add_read(task, c2_slot);
+    st.add_read(task, eps_slot);
+    st.add_read(task, lr_slot);
+    if (has_wd) st.add_read(task, wd_slot);
     for (unsigned k = 0; k < 13; ++k) task.writes.push_back(idx[k]);
     for (unsigned k = 0; k < tail_len; ++k) task.writes.push_back(tail[k]);
 
     const float *pg = st.slots[grad].data;
-    const float *pm = st.slots[o3.a].data;
-    const float *pv = st.slots[o5.a].data;
-    const float *pvm = st.slots[o8.a].data;
+    const float *pm = st.slots[m_in].data;
+    const float *pv = st.slots[v_in].data;
+    const float *pvm = st.slots[vm_in].data;
     const float *pw = st.slots[w_in].data;
     float *om = st.slots[idx[4]].data;
     float *ov = st.slots[idx[6]].data;
     float *ovm = st.slots[idx[8]].data;
     float *ow = st.slots[w_out].data;
-    const float *pa1 = st.slots[o1.b].data;
-    const float *pa2 = st.slots[o2.b].data;
-    const float *pb1 = st.slots[o3.b].data;
-    const float *pb2 = st.slots[o5.b].data;
-    const float *pc1 = st.slots[o7.b].data;
-    const float *pc2 = st.slots[o9.b].data;
-    const float *peps = st.slots[o11.b].data;
+    const float *pa1 = st.slots[a1_slot].data;
+    const float *pa2 = st.slots[a2_slot].data;
+    const float *pb1 = st.slots[b1_slot].data;
+    const float *pb2 = st.slots[b2_slot].data;
+    const float *pc1 = st.slots[c1_slot].data;
+    const float *pc2 = st.slots[c2_slot].data;
+    const float *peps = st.slots[eps_slot].data;
     const float *plr = st.slots[lr_slot].data;
     const float *pwd = has_wd ? st.slots[wd_slot].data : nullptr;
     int *inv = st.invalid;
@@ -499,11 +540,11 @@ inline bool try_fuse_lion_step(ScheduleState &st, uint64_t &i) {
     const uint64_t grad = st.eff_a[idx[1]];
     const bool head_ok =
         is_right_scalar_op(o1, HE_MUL, n) &&
-        is_flat_binary_op(o2, HE_ADD, n) && o2.a == idx[0] && o2.b == idx[1] &&
-        is_flat_unary_op(o3, HE_SIGN, n) && o3.a == idx[2] &&
+        is_flat_binary_op(o2, HE_ADD, n) && st.eff_a[idx[2]] == idx[0] && st.eff_b[idx[2]] == idx[1] &&
+        is_flat_unary_op(o3, HE_SIGN, n) && st.eff_a[idx[3]] == idx[2] &&
         is_right_scalar_op(o4, HE_MUL, n) && st.eff_a[idx[4]] == m_in &&
         is_right_scalar_op(o5, HE_MUL, n) && st.eff_a[idx[5]] == grad &&
-        is_flat_binary_op(o6, HE_ADD, n) && o6.a == idx[4] && o6.b == idx[5];
+        is_flat_binary_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[4] && st.eff_b[idx[6]] == idx[5];
     if (!head_ok) return false;
 
     uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
@@ -525,10 +566,21 @@ inline bool try_fuse_lion_step(ScheduleState &st, uint64_t &i) {
     const bool chk_m = st.consume_update_check(idx[6]);
     const bool chk_w = st.consume_update_check(w_out);
 
+    const uint64_t b1_slot = st.eff_b[idx[0]];
+    const uint64_t a1_slot = st.eff_b[idx[1]];
+    const uint64_t b2_slot = st.eff_b[idx[4]];
+    const uint64_t a2_slot = st.eff_b[idx[5]];
+
     FusedTask task;
     st.add_read(task, grad);
     st.add_read(task, m_in);
     st.add_read(task, w_in);
+    st.add_read(task, b1_slot);
+    st.add_read(task, a1_slot);
+    st.add_read(task, b2_slot);
+    st.add_read(task, a2_slot);
+    st.add_read(task, lr_slot);
+    if (has_wd) st.add_read(task, wd_slot);
     for (unsigned k = 0; k < 7; ++k) task.writes.push_back(idx[k]);
     for (unsigned k = 0; k < tail_len; ++k) task.writes.push_back(tail[k]);
 
@@ -537,10 +589,10 @@ inline bool try_fuse_lion_step(ScheduleState &st, uint64_t &i) {
     const float *pw = st.slots[w_in].data;
     float *om = st.slots[idx[6]].data;
     float *ow = st.slots[w_out].data;
-    const float *pb1 = st.slots[s0.b].data;
-    const float *pa1 = st.slots[o1.b].data;
-    const float *pb2 = st.slots[o4.b].data;
-    const float *pa2 = st.slots[o5.b].data;
+    const float *pb1 = st.slots[b1_slot].data;
+    const float *pa1 = st.slots[a1_slot].data;
+    const float *pb2 = st.slots[b2_slot].data;
+    const float *pa2 = st.slots[a2_slot].data;
     const float *plr = st.slots[lr_slot].data;
     const float *pwd = has_wd ? st.slots[wd_slot].data : nullptr;
     int *inv = st.invalid;
@@ -574,10 +626,10 @@ inline bool try_fuse_adagrad_step(ScheduleState &st, uint64_t &i) {
     const auto &o3 = st.slots[idx[3]].spec;
     const auto &o4 = st.slots[idx[4]].spec;
     const bool head_ok =
-        is_flat_binary_op(o1, HE_ADD, n) && o1.b == idx[0] &&
-        is_flat_unary_op(o2, HE_SQRT, n) && o2.a == idx[1] &&
-        is_right_scalar_op(o3, HE_ADD, n) && o3.a == idx[2] &&
-        is_flat_binary_op(o4, HE_DIV, n) && st.eff_a[idx[4]] == grad && o4.b == idx[3];
+        is_flat_binary_op(o1, HE_ADD, n) && st.eff_b[idx[1]] == idx[0] &&
+        is_flat_unary_op(o2, HE_SQRT, n) && st.eff_a[idx[2]] == idx[1] &&
+        is_right_scalar_op(o3, HE_ADD, n) && st.eff_a[idx[3]] == idx[2] &&
+        is_flat_binary_op(o4, HE_DIV, n) && st.eff_a[idx[4]] == grad && st.eff_b[idx[4]] == idx[3];
     if (!head_ok) return false;
 
     uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
@@ -600,19 +652,25 @@ inline bool try_fuse_adagrad_step(ScheduleState &st, uint64_t &i) {
     const bool chk_acc = st.consume_update_check(idx[1]);
     const bool chk_w = st.consume_update_check(w_out);
 
+    const uint64_t acc_in = st.eff_a[idx[1]];
+    const uint64_t eps_slot = st.eff_b[idx[3]];
+
     FusedTask task;
     st.add_read(task, grad);
-    st.add_read(task, o1.a);
+    st.add_read(task, acc_in);
     st.add_read(task, w_in);
+    st.add_read(task, eps_slot);
+    st.add_read(task, lr_slot);
+    if (has_wd) st.add_read(task, wd_slot);
     for (unsigned k = 0; k < 5; ++k) task.writes.push_back(idx[k]);
     for (unsigned k = 0; k < tail_len; ++k) task.writes.push_back(tail[k]);
 
     const float *pg = st.slots[grad].data;
-    const float *pacc = st.slots[o1.a].data;
+    const float *pacc = st.slots[acc_in].data;
     const float *pw = st.slots[w_in].data;
     float *oacc = st.slots[idx[1]].data;
     float *ow = st.slots[w_out].data;
-    const float *peps = st.slots[o3.b].data;
+    const float *peps = st.slots[eps_slot].data;
     const float *plr = st.slots[lr_slot].data;
     const float *pwd = has_wd ? st.slots[wd_slot].data : nullptr;
     int *inv = st.invalid;
@@ -644,15 +702,15 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
     const auto &o1 = st.slots[head[1]].spec;
     const auto &o2 = st.slots[head[2]].spec;
     const auto &o3 = st.slots[head[3]].spec;
-    if (!is_right_scalar_op(o1, HE_MUL, n) || o1.a != head[0] ||
+    if (!is_right_scalar_op(o1, HE_MUL, n) || st.eff_a[head[1]] != head[0] ||
         !is_right_scalar_op(o2, HE_MUL, n) ||
-        !is_flat_binary_op(o3, HE_ADD, n) || o3.a != head[2] || o3.b != head[1]) {
+        !is_flat_binary_op(o3, HE_ADD, n) || st.eff_a[head[3]] != head[2] || st.eff_b[head[3]] != head[1]) {
         return false;
     }
-    const uint64_t sq_in = o2.a;
+    const uint64_t sq_in = st.eff_a[head[2]];
     const uint64_t sq_out = head[3];
-    const uint64_t alpha_slot = o2.b;
-    const uint64_t oma_slot = o1.b;
+    const uint64_t alpha_slot = st.eff_b[head[2]];
+    const uint64_t oma_slot = st.eff_b[head[1]];
 
     std::vector<uint64_t> all_slots = {head[0], head[1], head[2], head[3]};
     std::vector<uint64_t> dead_slots = {head[0], head[1], head[2]};
@@ -661,10 +719,10 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
     if (cur >= st.count) return false;
 
     bool centered = false;
-    uint64_t gavg_in = 0, gavg_out = 0;
+    uint64_t gavg_in = 0, gavg_out = 0, floor_slot = 0;
     uint64_t var_slot = sq_out;
     if (is_right_scalar_op(st.slots[cur].spec, HE_MUL, n) &&
-        st.eff_a[cur] == grad && st.slots[cur].spec.b == oma_slot) {
+        st.eff_a[cur] == grad && st.eff_b[cur] == oma_slot) {
         uint64_t c[6];
         c[0] = cur;
         for (unsigned k = 1; k < 6; ++k) {
@@ -672,20 +730,21 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
             if (c[k] >= st.count) return false;
         }
         if (!is_right_scalar_op(st.slots[c[1]].spec, HE_MUL, n) ||
-            st.slots[c[1]].spec.b != alpha_slot ||
+            st.eff_b[c[1]] != alpha_slot ||
             !is_flat_binary_op(st.slots[c[2]].spec, HE_ADD, n) ||
-            st.slots[c[2]].spec.a != c[1] || st.slots[c[2]].spec.b != c[0] ||
+            st.eff_a[c[2]] != c[1] || st.eff_b[c[2]] != c[0] ||
             !is_flat_unary_op(st.slots[c[3]].spec, HE_SQUARE, n) ||
-            st.slots[c[3]].spec.a != c[2] ||
+            st.eff_a[c[3]] != c[2] ||
             !is_flat_binary_op(st.slots[c[4]].spec, HE_SUB, n) ||
-            st.slots[c[4]].spec.a != sq_out || st.slots[c[4]].spec.b != c[3] ||
+            st.eff_a[c[4]] != sq_out || st.eff_b[c[4]] != c[3] ||
             !is_right_scalar_op(st.slots[c[5]].spec, HE_MAX, n) ||
-            st.slots[c[5]].spec.a != c[4]) {
+            st.eff_a[c[5]] != c[4]) {
             return false;
         }
         centered = true;
-        gavg_in = st.slots[c[1]].spec.a;
+        gavg_in = st.eff_a[c[1]];
         gavg_out = c[2];
+        floor_slot = st.eff_b[c[5]];
         var_slot = c[5];
         for (unsigned k = 0; k < 6; ++k) all_slots.push_back(c[k]);
         dead_slots.push_back(c[0]);
@@ -701,14 +760,14 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
     uint64_t sd_slot = d_slot < st.count ? st.next_op(d_slot + 1) : st.count;
     if (sd_slot >= st.count) return false;
     if (!is_flat_unary_op(st.slots[r_slot].spec, HE_SQRT, n) ||
-        st.slots[r_slot].spec.a != var_slot ||
+        st.eff_a[r_slot] != var_slot ||
         !is_right_scalar_op(st.slots[d_slot].spec, HE_ADD, n) ||
-        st.slots[d_slot].spec.a != r_slot ||
+        st.eff_a[d_slot] != r_slot ||
         !is_flat_binary_op(st.slots[sd_slot].spec, HE_DIV, n) ||
-        st.eff_a[sd_slot] != grad || st.slots[sd_slot].spec.b != d_slot) {
+        st.eff_a[sd_slot] != grad || st.eff_b[sd_slot] != d_slot) {
         return false;
     }
-    const uint64_t eps_slot = st.slots[d_slot].spec.b;
+    const uint64_t eps_slot = st.eff_b[d_slot];
     all_slots.push_back(r_slot);
     all_slots.push_back(d_slot);
     all_slots.push_back(sd_slot);
@@ -726,10 +785,10 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
     if (m1 < st.count &&
         is_right_scalar_op(st.slots[cur].spec, HE_MUL, n) &&
         is_flat_binary_op(st.slots[m1].spec, HE_ADD, n) &&
-        st.slots[m1].spec.a == cur && st.slots[m1].spec.b == sd_slot) {
+        st.eff_a[m1] == cur && st.eff_b[m1] == sd_slot) {
         has_mom = true;
-        mom_in = st.slots[cur].spec.a;
-        mom_slot = st.slots[cur].spec.b;
+        mom_in = st.eff_a[cur];
+        mom_slot = st.eff_b[cur];
         mom_out = m1;
         dir_slot = m1;
         all_slots.push_back(cur);
@@ -763,9 +822,20 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
     FusedTask task;
     st.add_read(task, grad);
     st.add_read(task, sq_in);
-    if (centered) st.add_read(task, gavg_in);
-    if (has_mom) st.add_read(task, mom_in);
+    if (centered) {
+        st.add_read(task, gavg_in);
+        st.add_read(task, floor_slot);
+    }
+    if (has_mom) {
+        st.add_read(task, mom_in);
+        st.add_read(task, mom_slot);
+    }
     st.add_read(task, w_in);
+    st.add_read(task, alpha_slot);
+    st.add_read(task, oma_slot);
+    st.add_read(task, eps_slot);
+    st.add_read(task, lr_slot);
+    if (has_wd) st.add_read(task, wd_slot);
     for (uint64_t sl : all_slots) task.writes.push_back(sl);
     for (unsigned k = 0; k < tail_len; ++k) task.writes.push_back(tail[k]);
 
@@ -780,6 +850,7 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
     float *ow = st.slots[w_out].data;
     const float *palpha = st.slots[alpha_slot].data;
     const float *poma = st.slots[oma_slot].data;
+    const float *pfloor = centered ? st.slots[floor_slot].data : nullptr;
     const float *peps = st.slots[eps_slot].data;
     const float *pmcoeff = has_mom ? st.slots[mom_slot].data : nullptr;
     const float *plr = st.slots[lr_slot].data;
@@ -789,7 +860,7 @@ inline bool try_fuse_rmsprop_step(ScheduleState &st, uint64_t &i) {
         const unsigned blocks = grid_size((n + block_size - 1) / block_size);
         rmsprop_step_kernel<<<blocks, block_size, 0, stream>>>(
             n, pg, psq, pga, pmom, pw, osq, oga, omom, ow,
-            palpha, poma, peps, pmcoeff, plr, pwd, flags, inv);
+            palpha, poma, pfloor, peps, pmcoeff, plr, pwd, flags, inv);
         return status(cudaGetLastError());
     };
     st.emit(std::move(task));

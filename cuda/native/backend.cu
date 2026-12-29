@@ -22,7 +22,7 @@ struct Cuda {
         std::vector<uint8_t> elided;
     };
 
-    int device = 0;
+    int device = -1;
     int cc_major = 7;
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
     bool pool_active = false;
@@ -163,6 +163,7 @@ struct Cuda {
     }
 
     ~Cuda() {
+        if (device >= 0) (void)activate();
         if (stream) cudaStreamSynchronize(stream);
         graph_cache.destroy();
         if (prof_ev1) cudaEventDestroy(prof_ev1);
@@ -185,7 +186,13 @@ struct Cuda {
 
     int ensure_mlp2_scratch(size_t needed_floats) {
         if (mlp2_scratch_floats >= needed_floats) return HE_OK;
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+            cap_st != cudaStreamCaptureStatusNone) {
+            return HE_ALLOC;
+        }
         if (mlp2_scratch) {
+            invalidate_caches();
             cudaFree(mlp2_scratch);
             mlp2_scratch = nullptr;
             mlp2_scratch_floats = 0;
@@ -608,7 +615,17 @@ struct Cuda {
             if (peak > max_a) max_a = peak;
             if (peak > max_b) max_b = peak;
         }
-        return lt.preallocate_cast_scratch(stream, max_a, max_b);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                                cap_st != cudaStreamCaptureStatusNone);
+        if (!capturing && lt.needs_cast_scratch(max_a, max_b)) {
+            // Destroy captured graphs and sync stream BEFORE freeing old cast buffers.
+            invalidate_caches();
+        }
+        bool reallocated = false;
+        const int rc = lt.preallocate_cast_scratch(stream, max_a, max_b, reallocated);
+        if (reallocated) invalidate_caches();
+        return rc;
     }
 
     int execute_schedule(const Slot *slots, uint64_t count, bool training, bool elide_dead,

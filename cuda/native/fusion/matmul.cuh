@@ -41,9 +41,11 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
             const uint64_t n1 = st.next_op(i + 1);
             if (n1 < st.count) {
                 const auto &s1 = st.slots[n1].spec;
+                const int flat_K = static_cast<int>(batches * K);
                 if (s1.op == HE_SUM && st.eff_a[n1] == i &&
                     s1.count == dst_size && s1.cols == batches && s1.inner == dst_size &&
-                    st.dead_after(i, n1)) {
+                    st.dead_after(i, n1) &&
+                    st.lt->supports_gemm(eff_M, eff_N, flat_K, 1, true, false, LT_EPI_NONE, nullptr)) {
                     st.elided_slots[i] = 1;
                     FusedTask task;
                     st.add_read(task, a_slot);
@@ -53,7 +55,6 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                     const float *pa = st.slots[a_slot].data;
                     const float *pb = st.slots[b_slot].data;
                     float *out = st.slots[n1].data;
-                    const int flat_K = static_cast<int>(batches * K);
                     task.run = [=](cudaStream_t stream, unsigned st_idx) -> int {
                         return lt->run_gemm(stream, st_idx, eff_M, eff_N, flat_K, 1,
                                             true, false, LT_EPI_NONE, pa, pb, nullptr, out);
@@ -70,9 +71,12 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
             const uint64_t n1 = st.next_op(i + 1);
             if (n1 < st.count) {
                 uint64_t tb = 0, tr = 0, tc = 0;
+                const bool new_ta = !trans_b;
+                const bool new_tb = !trans_a;
                 if (match_transpose_spec(st.slots[n1].spec, tb, tr, tc) &&
                     st.eff_a[n1] == i && tb == batches && tr == N && tc == M &&
-                    st.dead_after(i, n1)) {
+                    st.dead_after(i, n1) &&
+                    st.lt->supports_gemm(eff_N, eff_M, eff_K, eff_B, new_ta, new_tb, LT_EPI_NONE, nullptr)) {
                     st.elided_slots[i] = 1;
                     FusedTask task;
                     st.add_read(task, a_slot);
@@ -82,8 +86,6 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                     const float *pa = st.slots[a_slot].data;
                     const float *pb = st.slots[b_slot].data;
                     float *out = st.slots[n1].data;
-                    const bool new_ta = !trans_b;
-                    const bool new_tb = !trans_a;
                     task.run = [=](cudaStream_t stream, unsigned st_idx) -> int {
                         return lt->run_gemm(stream, st_idx, eff_N, eff_M, eff_K, eff_B,
                                             new_ta, new_tb, LT_EPI_NONE, pb, pa, nullptr, out);
@@ -99,13 +101,13 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
         if (st.elide_dead && eff_B == 1) {
             const uint64_t n1 = st.next_op(i + 1);
             if (n1 < st.count && is_row_bcast_2d(st.slots[n1].spec, HE_ADD, uint64_t(eff_M), N) &&
-                st.slots[n1].spec.a == i) {
-                const uint64_t bias_slot = st.slots[n1].spec.b;
+                st.eff_a[n1] == i) {
+                const uint64_t bias_slot = st.eff_b[n1];
                 const float *pbias = st.slots[bias_slot].data;
                 const uint64_t n2 = st.next_op(n1 + 1);
                 const uint64_t total_out = uint64_t(eff_M) * N;
                 if (n2 < st.count && is_flat_unary_op(st.slots[n2].spec, HE_RELU, total_out) &&
-                    st.slots[n2].spec.a == n1 &&
+                    st.eff_a[n2] == n1 &&
                     st.dead_after(i, n2) && st.dead_after(n1, n2) &&
                     st.lt->supports_epilogue(eff_M, eff_N, eff_K, trans_a, trans_b, LT_EPI_RELU_BIAS, pbias)) {
                     st.elided_slots[i] = 1;
@@ -128,7 +130,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                     return true;
                 }
                 if (n2 < st.count && is_flat_unary_op(st.slots[n2].spec, HE_GELU, total_out) &&
-                    st.slots[n2].spec.a == n1 &&
+                    st.eff_a[n2] == n1 &&
                     st.dead_after(i, n2) && st.dead_after(n1, n2)) {
                     if (st.lt->allows_approx_gelu() &&
                         st.lt->supports_epilogue(eff_M, eff_N, eff_K, trans_a, trans_b,
@@ -160,6 +162,9 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                         st.add_read(task, b_slot);
                         st.add_read(task, bias_slot);
                         task.writes = {i, n1, n2};
+                        task.stream0_only =
+                            !st.lt->supports_gemm(eff_M, eff_N, eff_K, 1, trans_a, trans_b,
+                                                  LT_EPI_NONE, nullptr);
                         CublasLtEngine *lt = st.lt;
                         cublasHandle_t blas = st.blas;
                         const HemeSpec spec_copy = s;
@@ -188,7 +193,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                     }
                 }
                 if (n2 < st.count && is_flat_unary_op(st.slots[n2].spec, HE_SILU, total_out) &&
-                    st.slots[n2].spec.a == n1 &&
+                    st.eff_a[n2] == n1 &&
                     st.dead_after(n1, n2) && (N & 3) == 0 &&
                     aligned16(st.slots[i].data) && aligned16(pbias) && aligned16(st.slots[n2].data)) {
                     st.elided_slots[n1] = 1;
@@ -197,6 +202,9 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                     st.add_read(task, b_slot);
                     st.add_read(task, bias_slot);
                     task.writes = {i, n1, n2};
+                    task.stream0_only =
+                        !st.lt->supports_gemm(eff_M, eff_N, eff_K, 1, trans_a, trans_b,
+                                              LT_EPI_NONE, nullptr);
                     CublasLtEngine *lt = st.lt;
                     cublasHandle_t blas = st.blas;
                     const HemeSpec spec_copy = s;
@@ -251,6 +259,9 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
         st.add_read(task, a_slot);
         st.add_read(task, b_slot);
         task.writes = {i};
+        task.stream0_only =
+            !st.lt->supports_gemm(eff_M, eff_N, eff_K, eff_B, trans_a, trans_b,
+                                  LT_EPI_NONE, nullptr);
         CublasLtEngine *lt = st.lt;
         cublasHandle_t blas = st.blas;
         const HemeSpec spec_copy = s;
@@ -295,16 +306,17 @@ inline bool try_fuse_bias_permute_0213(ScheduleState &st, uint64_t &i) {
     if (n1 >= st.count) return false;
     uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
     if (!match_permute_0213_spec(st.slots[n1].spec, d0, d1, d2, d3)) return false;
-    if (st.slots[n1].spec.a != i || (d3 & 3) != 0) return false;
+    if (st.eff_a[n1] != i || (d3 & 3) != 0) return false;
     if (!is_row_bcast_2d(s0, HE_ADD, d0 * d2, d1 * d3)) return false;
 
     const uint64_t x_slot = st.eff_a[i];
-    const uint64_t b_slot = s0.b;
+    const uint64_t b_slot = st.eff_b[i];
     const float *px = st.slots[x_slot].data;
     const float *pb = st.slots[b_slot].data;
-    float *ob = st.elide_if_dead(i, n1) ? nullptr : st.slots[i].data;
+    float *ob = st.dead_after(i, n1) ? nullptr : st.slots[i].data;
     float *op = st.slots[n1].data;
     if (!aligned16(px) || !aligned16(pb) || !aligned16(op) || (ob && !aligned16(ob))) return false;
+    st.elide_if_dead(i, n1);
 
     FusedTask task;
     st.add_read(task, x_slot);

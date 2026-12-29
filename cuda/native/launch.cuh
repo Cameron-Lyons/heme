@@ -164,25 +164,28 @@ inline void launch_layernorm_full_vec4(
 
 inline void launch_layernorm_bwd_dx_vec4(
     cudaStream_t stream, uint64_t rows, uint64_t cols, const float *dy,
-    const float *norm, const float *dev, const float *gamma, float *dx) {
+    const float *norm, const float *dev, const float *gamma, float *dx,
+    const float *scale1_ptr = nullptr, const float *scale2_ptr = nullptr) {
     const uint64_t quads = cols >> 2;
     if (cols <= 128) {
         const dim3 block(32, 4);
         const unsigned grid = grid_size((rows + 3) / 4);
-        layernorm_bwd_dx_warp_kernel<1><<<grid, block, 0, stream>>>(rows, quads, dy, norm, dev, gamma, dx);
+        layernorm_bwd_dx_warp_kernel<1><<<grid, block, 0, stream>>>(
+            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
     } else if (cols <= 256) {
         const dim3 block(32, 4);
         const unsigned grid = grid_size((rows + 3) / 4);
-        layernorm_bwd_dx_warp_kernel<2><<<grid, block, 0, stream>>>(rows, quads, dy, norm, dev, gamma, dx);
+        layernorm_bwd_dx_warp_kernel<2><<<grid, block, 0, stream>>>(
+            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
     } else if (cols <= 512) {
         layernorm_bwd_dx_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx);
+            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
     } else if (cols <= 1024) {
         layernorm_bwd_dx_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx);
+            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
     } else {
         layernorm_bwd_dx_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-            rows, quads, dy, norm, dev, gamma, dx);
+            rows, quads, dy, norm, dev, gamma, dx, scale1_ptr, scale2_ptr);
     }
 }
 
@@ -228,27 +231,28 @@ inline void launch_rmsnorm_full_vec4(
 
 inline void launch_rmsnorm_bwd_dx_vec4(
     cudaStream_t stream, uint64_t rows, uint64_t cols, const float *dy,
-    const float *norm, const float *inv_rms, const float *scale, float *dx) {
+    const float *norm, const float *inv_rms, const float *scale, float *dx,
+    const float *coeff1_ptr = nullptr, const float *coeff2_ptr = nullptr) {
     const uint64_t quads = cols >> 2;
     if (cols <= 128) {
         const dim3 block(32, 4);
         const unsigned grid = grid_size((rows + 3) / 4);
         rmsnorm_bwd_dx_warp_kernel<1><<<grid, block, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx);
+            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
     } else if (cols <= 256) {
         const dim3 block(32, 4);
         const unsigned grid = grid_size((rows + 3) / 4);
         rmsnorm_bwd_dx_warp_kernel<2><<<grid, block, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx);
+            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
     } else if (cols <= 512) {
         rmsnorm_bwd_dx_block_kernel<1><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx);
+            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
     } else if (cols <= 1024) {
         rmsnorm_bwd_dx_block_kernel<2><<<grid_size(rows), 128, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx);
+            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
     } else {
         rmsnorm_bwd_dx_block_kernel<2><<<grid_size(rows), 256, 0, stream>>>(
-            rows, quads, dy, norm, inv_rms, scale, dx);
+            rows, quads, dy, norm, inv_rms, scale, dx, coeff1_ptr, coeff2_ptr);
     }
 }
 

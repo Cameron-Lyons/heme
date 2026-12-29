@@ -482,13 +482,21 @@ struct ArgPair {
     int valid;
 };
 
+__device__ inline int arg_rank(float v, uint64_t idx) {
+    if (v != v) return idx == 0 ? 2 : 0;
+    return 1;
+}
+
 __device__ inline ArgPair combine_arg(ArgPair a, ArgPair b, bool is_max) {
     if (!a.valid) return b;
     if (!b.valid) return a;
-    const bool a_better = is_max
-        ? (a.val > b.val || (!(b.val > a.val) && a.idx < b.idx))
-        : (a.val < b.val || (!(b.val < a.val) && a.idx < b.idx));
-    return a_better ? a : b;
+    const int ra = arg_rank(a.val, a.idx);
+    const int rb = arg_rank(b.val, b.idx);
+    if (ra != rb) return ra > rb ? a : b;
+    if (ra == 1 && a.val != b.val) {
+        return (is_max ? (a.val > b.val) : (a.val < b.val)) ? a : b;
+    }
+    return a.idx < b.idx ? a : b;
 }
 
 __device__ inline ArgPair combine_block_arg(ArgPair v, bool is_max, ArgPair *scratch) {

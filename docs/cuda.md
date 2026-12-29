@@ -8,7 +8,7 @@ through any pluggable native shared library implementing **C ABI v3**
   4-stream CUDA Graph replay, zero-spill kernel fusion, pinned host staging, and
   optional NCCL AllReduce.
 - **Apple Metal + MPS** (`build/libheme_metal.dylib`): Apple Silicon / macOS
-  Metal compute + MetalPerformanceShaders (with macOS 14+ native BF16).
+  Metal compute + MetalPerformanceShaders (FP32, FP16, and BF16-rounded GEMM).
 - **AMD ROCm** (`build/libheme_rocm.so`): HIP compute kernels + rocBLAS GEMM +
   optional RCCL AllReduce.
 - **Vulkan 1.1 compute** (`build/libheme_vulkan.so`): portable SPIR-V compute
@@ -31,7 +31,8 @@ configurable precision via `MathMode`:
 - `MathMode.Fp16`: FP16 mixed-precision Tensor Core operands with FP32
   accumulation.
 - `MathMode.Bf16`: BF16 mixed-precision Tensor Core operands with FP32
-  accumulation (Ampere+ on CUDA; macOS 14+ on Metal MPS).
+  accumulation (Ampere+ on CUDA; BF16-rounded operands with FP32 accumulation on
+  Metal MPS).
 
 cuBLASLt supports zero-copy transpose flags (`TransA`/`TransB`), batched
 `AᵀB + sum` contractions, `matmul + transpose` fusion, and hardware `BIAS` /
@@ -129,11 +130,11 @@ and open transparently through `Session.open_hal` or `HalRegistry`:
   ```
   Batches each schedule into a single `MTLCommandBuffer`, supports dead-slot
   elision, fuses LayerNorm, RMSNorm, Softmax, Adam/AdamW, and SGD in Metal
-  compute shaders, and dispatches native `BF16` MPS GEMM on macOS 14+ alongside
-  FP32/FP16.
+  compute shaders, and dispatches MPS GEMM across FP32, FP16, and BF16-rounded
+  FP32 accumulation.
 - **AMD ROCm (HIP + rocBLAS)**:
   ```sh
-  make rocm         # builds build/libheme_rocm.so (pass ROCM_FLAGS=-DHEME_USE_RCCL for RCCL)
+  make rocm         # builds build/libheme_rocm.so (pass USE_RCCL=1 for RCCL)
   make test-rocm    # runs CPU–GPU parity on AMD GPU
   ```
   Shares `cuda/native/engine.hpp` and `pool.hpp`, dispatches rocBLAS GEMM with
@@ -240,7 +241,7 @@ probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulk
   - `DistributedSession.open_grad_allreduce(mut g, loss, opt, cfg, path, devices, opts)`
     runs in `DistributedMode.GradAllReduce`: computes per-replica gradients
     (automatically honoring `checkpoint_segment`), AllReduces gradients across
-    replicas (via NCCL/RCCL when compiled with `USE_NCCL=1` / `-DHEME_USE_RCCL`,
+    replicas (via NCCL/RCCL when compiled with `USE_NCCL=1` / `USE_RCCL=1`,
     or host `f64` binary-tree AllReduce fallback), applies exact synchronized
     optimizer updates (exact parity for AdamW, Lion, Muon, etc.), and syncs
     auxiliary model buffers (e.g. `BatchNorm` running stats).
