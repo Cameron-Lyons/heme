@@ -1,0 +1,391 @@
+/// Parameter-efficient fine-tuning adapters (`LoraLinear`, `QloraLinear`) and sparse
+/// Mixture-of-Experts routing (`MoeConfig`, `MoeLayer`) with Switch/GShard load balancing.
+namespace heme
+
+// --- Low-Rank Adaptation (LoRA) ---
+
+/// Configuration for `LoraLinear` and `QloraLinear` adapters.
+@derive(Copy, Show)
+pub struct LoraConfig {
+    pub rank: u64 = 8
+    pub alpha: f32 = 16.0
+    pub dropout: f32 = 0.0
+    pub seed: u64 = 0
+}
+
+priv fn adp_validate_lora_config(config: LoraConfig) fails { Error } {
+    if config.rank == 0 || !config.alpha.is_finite() || config.alpha <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    if !config.dropout.is_finite() || config.dropout < 0.0 || config.dropout >= 1.0 {
+        fail .InvalidHyperparameter
+    }
+}
+
+priv fn adp_init_lora_pair(
+    mut g: Graph,
+    in_features: u64,
+    out_features: u64,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> (Node, Node, Option<Dropout>) fails { Error } {
+    adp_validate_lora_config(config)?
+    if in_features == 0 || out_features == 0 { fail .InvalidHyperparameter }
+    // Kaiming uniform for A and exact zeros for B so the adapter starts as an exact identity.
+    let bound = (3.0 / in_features.to_f32()).sqrt()
+    let a_vals = Initializer.Uniform { low: -bound, high: bound }
+        .sample([in_features, config.rank], mut rng)?
+    let lora_a = g.parameter(move a_vals)
+    let lora_b = g.parameter(Tensor.zeros([config.rank, out_features])?)
+    let dropout: Option<Dropout> = if config.dropout > 0.0 {
+        .Some(Dropout.new(mut g, config.dropout, config.seed)?)
+    } else {
+        .None
+    }
+    (lora_a, lora_b, dropout)
+}
+
+/// Low-Rank Adaptation (LoRA) wrapper around a frozen linear projection:
+/// `y = x @ W_base (+ b_base) + (alpha / r) * (dropout(x) @ lora_a @ lora_b)`.
+///
+/// Base weights are frozen on the graph so optimizers train only `lora_a` and `lora_b`.
+/// Supports in-place `merge_weight` and `unmerge_weight` for zero-overhead inference.
+pub struct LoraLinear {
+    pub base_weight: Node
+    pub base_bias: Node
+    pub has_bias: bool
+    pub lora_a: Node
+    pub lora_b: Node
+    pub dropout: Option<Dropout>
+    pub rank: u64
+    pub alpha: f32
+    pub scale: f32
+    pub merged: bool
+}
+
+/// Wraps an existing `Linear` layer with frozen base parameters and trainable LoRA A/B matrices.
+pub fn LoraLinear.from_linear(
+    mut g: Graph,
+    base: Linear,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> LoraLinear fails { Error } {
+    let w_shape = g.shape(base.weight)?
+    if w_shape.len() != 2 { fail .RankMismatch { expected: 2, actual: w_shape.len() } }
+    let in_features = w_shape[0]
+    let out_features = w_shape[1]
+    if g.step(base.weight)?.op is .Leaf(.Parameter) {
+        g.freeze(base.weight)?
+    }
+    if base.has_bias && g.step(base.bias)?.op is .Leaf(.Parameter) {
+        g.freeze(base.bias)?
+    }
+    let (lora_a, lora_b, dropout) =
+        adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
+    let scale = config.alpha / config.rank.to_f32()
+    LoraLinear {
+        base_weight: base.weight,
+        base_bias: base.bias,
+        has_bias: base.has_bias,
+        lora_a,
+        lora_b,
+        dropout,
+        rank: config.rank,
+        alpha: config.alpha,
+        scale,
+        merged: false,
+    }
+}
+
+/// Creates a fresh frozen `Linear` layer wrapped with trainable LoRA A/B adapters.
+pub fn LoraLinear.new(
+    mut g: Graph,
+    in_features: u64,
+    out_features: u64,
+    with_bias: bool,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> LoraLinear fails { Error } {
+    let base = if with_bias {
+        Linear.new(mut g, in_features, out_features, mut rng)?
+    } else {
+        Linear.new_no_bias(mut g, in_features, out_features, mut rng)?
+    }
+    LoraLinear.from_linear(mut g, base, config, mut rng)?
+}
+
+/// Applies the base linear projection plus the scaled low-rank LoRA branch (or just the merged
+/// base weight when `layer.merged == true`).
+pub fn LoraLinear.forward(layer: LoraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
+    let base = g.matmul(x, layer.base_weight)?
+    let base_out = if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
+    if layer.merged { return base_out }
+    let h = if layer.dropout is .Some(drop) { drop.forward(mut g, x)? } else { x }
+    let low = g.matmul(h, layer.lora_a)?
+    let up = g.matmul(low, layer.lora_b)?
+    let delta = g.mul(up, g.scalar(layer.scale))?
+    g.add(base_out, delta)?
+}
+
+/// Computes the effective merged weight `W_base + (alpha / r) * (A @ B)` eagerly without
+/// mutating the graph.
+pub fn LoraLinear.effective_weight(layer: LoraLinear, g: Graph) -> Tensor fails { Error } {
+    let w = g.read(layer.base_weight)?.to_owned()
+    if layer.merged { return w }
+    let a = g.read(layer.lora_a)?.to_owned()
+    let b = g.read(layer.lora_b)?.to_owned()
+    let delta = a.matmul(b)?.mul(Tensor.scalar(layer.scale))?
+    w.add(delta)?
+}
+
+/// Merges `(alpha / r) * (lora_a @ lora_b)` into `base_weight` in place, sets `layer.merged = true`,
+/// and returns the merged weight tensor.
+pub fn LoraLinear.merge_weight(
+    mut layer: LoraLinear,
+    mut g: Graph,
+) -> Tensor fails { Error } {
+    if layer.merged { return g.read(layer.base_weight)?.to_owned() }
+    let merged = layer.effective_weight(g)?
+    g.assign(layer.base_weight, merged.clone())?
+    layer.merged = true
+    merged
+}
+
+/// Subtracts `(alpha / r) * (lora_a @ lora_b)` back out of `base_weight`, restoring the original
+/// frozen base weight and setting `layer.merged = false`.
+pub fn LoraLinear.unmerge_weight(
+    mut layer: LoraLinear,
+    mut g: Graph,
+) -> Tensor fails { Error } {
+    if !layer.merged { return g.read(layer.base_weight)?.to_owned() }
+    let cur = g.read(layer.base_weight)?.to_owned()
+    let a = g.read(layer.lora_a)?.to_owned()
+    let b = g.read(layer.lora_b)?.to_owned()
+    let delta = a.matmul(b)?.mul(Tensor.scalar(layer.scale))?
+    let restored = cur.sub(delta)?
+    g.assign(layer.base_weight, restored.clone())?
+    layer.merged = false
+    restored
+}
+
+// --- Quantized LoRA (QLoRA) ---
+
+/// Quantization format for `QloraLinear.from_tensor`.
+@derive(Copy, Eq, Show)
+pub enum QloraQuantMode {
+    Int4Symmetric
+    Int8Symmetric
+    Int8PerChannel
+}
+
+/// Quantized LoRA linear layer storing a compressed `QuantizedTensor` (i4 or i8) frozen base
+/// weight alongside a frozen dequantized graph leaf and trainable `f32` LoRA A/B adapters.
+pub struct QloraLinear {
+    pub quantized_weight: QuantizedTensor
+    pub base_weight: Node
+    pub base_bias: Node
+    pub has_bias: bool
+    pub lora_a: Node
+    pub lora_b: Node
+    pub dropout: Option<Dropout>
+    pub rank: u64
+    pub alpha: f32
+    pub scale: f32
+}
+
+/// Constructs a `QloraLinear` layer directly from a 2D `[in_features, out_features]`
+/// `QuantizedTensor` and optional frozen bias tensor.
+pub fn QloraLinear.from_quantized(
+    mut g: Graph,
+    move quantized_weight: QuantizedTensor,
+    bias: Option<Tensor>,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> QloraLinear fails { Error } {
+    if quantized_weight.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: quantized_weight.rank() }
+    }
+    let in_features = quantized_weight.shape()[0]
+    let out_features = quantized_weight.shape()[1]
+    let dequant = quantized_weight.dequantize()
+    let base_weight = g.constant(move dequant)
+    let (base_bias, has_bias) = match bias {
+        .Some(b) => {
+            if !b.shape().eq([out_features]) { fail .IncompatibleShapes }
+            (g.constant(b.clone()), true)
+        }
+        .None => (g.scalar(0.0), false)
+    }
+    let (lora_a, lora_b, dropout) =
+        adp_init_lora_pair(mut g, in_features, out_features, config, mut rng)?
+    let scale = config.alpha / config.rank.to_f32()
+    QloraLinear {
+        quantized_weight,
+        base_weight,
+        base_bias,
+        has_bias,
+        lora_a,
+        lora_b,
+        dropout,
+        rank: config.rank,
+        alpha: config.alpha,
+        scale,
+    }
+}
+
+/// Quantizes `weight` (`[in_features, out_features]`) according to `mode` and creates a
+/// `QloraLinear` layer with trainable fp32 LoRA A/B adapters.
+pub fn QloraLinear.from_tensor(
+    mut g: Graph,
+    weight: Tensor,
+    bias: Option<Tensor>,
+    mode: QloraQuantMode,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> QloraLinear fails { Error } {
+    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
+    let q = match mode {
+        .Int4Symmetric => QuantizedTensor.quantize_i4_symmetric(weight)?
+        .Int8Symmetric => QuantizedTensor.quantize_i8_symmetric(weight)?
+        .Int8PerChannel => QuantizedTensor.quantize_per_channel_i8(weight, 1)?
+    }
+    QloraLinear.from_quantized(mut g, move q, bias, config, mut rng)?
+}
+
+/// Forward pass through the frozen quantized base weight plus trainable fp32 LoRA A/B branch.
+pub fn QloraLinear.forward(layer: QloraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
+    let base = g.matmul(x, layer.base_weight)?
+    let base_out = if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
+    let h = if layer.dropout is .Some(drop) { drop.forward(mut g, x)? } else { x }
+    let low = g.matmul(h, layer.lora_a)?
+    let up = g.matmul(low, layer.lora_b)?
+    let delta = g.mul(up, g.scalar(layer.scale))?
+    g.add(base_out, delta)?
+}
+
+/// Computes `dequantize(quantized_weight) + (alpha / r) * (lora_a @ lora_b)` eagerly.
+pub fn QloraLinear.merged_weight(layer: QloraLinear, g: Graph) -> Tensor fails { Error } {
+    let base = layer.quantized_weight.dequantize()
+    let a = g.read(layer.lora_a)?.to_owned()
+    let b = g.read(layer.lora_b)?.to_owned()
+    let delta = a.matmul(b)?.mul(Tensor.scalar(layer.scale))?
+    base.add(delta)?
+}
+
+// --- Sparse Mixture-of-Experts (MoE) ---
+
+/// Feed-forward expert architecture used inside `MoeLayer`.
+@derive(Copy, Eq, Show)
+pub enum MoeExpertKind {
+    SwiGlu
+    Mlp
+}
+
+/// Configuration for `MoeLayer`.
+@derive(Copy, Show)
+pub struct MoeConfig {
+    pub dim: u64
+    pub hidden_dim: u64
+    pub num_experts: u64
+    pub top_k: u64 = 2
+    pub expert_kind: MoeExpertKind = .SwiGlu
+    pub aux_loss_weight: f32 = 0.01
+    pub norm_topk_prob: bool = true
+}
+
+/// Sparse Mixture-of-Experts layer with a learned top-k softmax gating router, `num_experts`
+/// independent `SwiGLU` or GELU `Mlp` experts, and Switch/GShard load-balancing auxiliary loss.
+pub struct MoeLayer {
+    pub router: Linear
+    pub experts: Vec<TransformerFfn>
+    pub config: MoeConfig
+}
+
+/// Constructs a `MoeLayer` with a bias-free gating router and `config.num_experts` experts.
+pub fn MoeLayer.new(
+    mut g: Graph,
+    config: MoeConfig,
+    mut rng: std.rand.Rng,
+) -> MoeLayer fails { Error } {
+    if config.dim == 0
+        || config.hidden_dim == 0
+        || config.num_experts == 0
+        || config.top_k == 0
+        || config.top_k > config.num_experts
+        || !config.aux_loss_weight.is_finite()
+        || config.aux_loss_weight < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let router = Linear.new_no_bias(mut g, config.dim, config.num_experts, mut rng)?
+    let experts: Vec<TransformerFfn> = Vec.with_capacity(config.num_experts)
+    for _ in 0..config.num_experts {
+        let expert: TransformerFfn = match config.expert_kind {
+            .SwiGlu => .SwiGlu(SwiGLU.new(mut g, config.dim, config.hidden_dim, mut rng)?)
+            .Mlp => .Mlp(Mlp.new(mut g, config.dim, config.hidden_dim, mut rng)?)
+        }
+        experts.push(move expert)
+    }
+    MoeLayer { router, experts, config }
+}
+
+/// Routes `[..., dim]` tokens through the top-`k` experts per token and returns `(output, aux_loss)`.
+///
+/// The Switch/GShard load-balancing auxiliary loss is:
+/// `aux_loss = aux_loss_weight * E * sum_e(f_e * P_e)`
+/// where `f_e` is the fraction of top-k assignments routed to expert `e` and `P_e` is the
+/// mean router softmax probability for expert `e`. Under uniform routing `aux_loss == aux_loss_weight`.
+pub fn MoeLayer.forward(
+    layer: MoeLayer,
+    mut g: Graph,
+    x: Node,
+) -> (Node, Node) fails { Error } {
+    let orig_shape = g.shape(x)?.to_vec()
+    let rank = orig_shape.len()
+    if rank < 2 || orig_shape[rank - 1] != layer.config.dim {
+        fail .IncompatibleShapes
+    }
+    let dim = layer.config.dim
+    let num_experts = layer.config.num_experts
+    let top_k = layer.config.top_k
+    let total = elements(orig_shape)?
+    let tokens = total / dim
+
+    let x_flat = if rank == 2 { x } else { g.reshape(x, [tokens, dim])? }
+    let router_logits = layer.router.forward(mut g, x_flat)?
+    let router_probs = g.softmax(router_logits, 1)?
+
+    let (topk_probs, topk_indices) = g.topk(router_probs, 1, top_k, .Largest)?
+    let topk_weights = if layer.config.norm_topk_prob && top_k < num_experts {
+        let denom = g.add(g.sum_axis(topk_probs, 1)?, g.scalar(1.0e-9))?
+        g.div(topk_probs, denom)?
+    } else {
+        topk_probs
+    }
+
+    // Scatter sparse top-k weights into a `[tokens, E]` dispatch gate matrix.
+    let zeros_te = g.constant(Tensor.zeros([tokens, num_experts])?)
+    let gates = g.scatter_add(zeros_te, topk_indices, topk_weights, 1)?
+
+    // Switch / GShard load-balancing auxiliary loss: alpha * E * sum_e(f_e * P_e).
+    let ones_tk = g.constant(Tensor.ones([tokens, top_k])?)
+    let dispatch_mask = g.scatter_add(zeros_te, topk_indices, ones_tk, 1)?
+    let f_e = g.div(g.mean_axis(dispatch_mask, 0)?, g.scalar(top_k.to_f32()))?
+    let p_e = g.mean_axis(router_probs, 0)?
+    let raw_aux = g.mul(g.sum(g.mul(f_e, p_e)?)?, g.scalar(num_experts.to_f32()))?
+    let aux_loss = g.mul(raw_aux, g.scalar(layer.config.aux_loss_weight))?
+
+    // Combine routed expert outputs.
+    let acc: Option<Node> = .None
+    for e in 0..num_experts {
+        let expert_out = layer.experts[e].forward(mut g, x_flat)?
+        let gate_e = g.narrow(gates, 1, e, 1)?
+        let weighted = g.mul(expert_out, gate_e)?
+        acc = match acc {
+            .None => .Some(weighted)
+            .Some(prev) => .Some(g.add(prev, weighted)?)
+        }
+    }
+    let .Some(out_flat) = acc else { fail .InvalidHyperparameter }
+    let output = if rank == 2 { out_flat } else { g.reshape(out_flat, orig_shape)? }
+    (output, aux_loss)
+}

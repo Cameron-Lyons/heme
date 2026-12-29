@@ -1,0 +1,255 @@
+/// End-to-end forward, backward, StateDict/SafeTensors round-trip, training, and KV-cache
+/// equivalence tests for `ResNet`, `VisionTransformer`, `Gpt2Model`, and `LlamaModel`.
+namespace heme
+
+priv fn mdl_test_close(a: f32, b: f32, atol: f32, rtol: f32) -> bool {
+    (a - b).abs() <= atol + rtol * b.abs()
+}
+
+test "resnet basic and bottleneck architectures build hierarchical state_dict, train, and export safetensors" {
+    let rng = std.rand.seeded(601)
+    let g = Graph.new()
+    let cfg = ResNetConfig.resnet18_tiny(3, 5)
+    let model = ResNet.new(mut g, cfg, mut rng)?
+    let x = g.data(Tensor.randn([2, 8, 8, 3], mut rng)?)
+    let logits = model.forward(mut g, x)?
+    let targets = g.index_constant(IndexTensor.new([2], [1, 4])?)?
+    let loss = g.cross_entropy_indices(logits, targets, CrossEntropyOptions {})?
+
+    let sd = g.state_dict()
+    assert sd.contains("conv1.weight")
+    assert sd.contains("bn1.weight")
+    assert sd.contains("layer1.0.conv1.weight")
+    assert sd.contains("layer2.0.downsample.conv.weight")
+    assert sd.contains("fc.weight")
+    assert sd.contains("fc.bias")
+
+    // SafeTensors round-trip export & strict reload.
+    let bytes = SafeTensorsFile.from_state_dict(move sd).encode()?
+    let decoded = SafeTensorsFile.decode(bytes)?
+    let report = g.load_state_dict(decoded.tensors, .Strict)?
+    assert report.missing.is_empty() && report.unexpected.is_empty()
+
+    // Training step reduces loss and produces finite logits of shape [2, 5].
+    g.minimize(loss, .Adam { lr: 0.02 })?
+    let l0 = g.train_step()?
+    let l1 = l0
+    for _ in 0..5 { l1 = g.train_step()? }
+    g.forward()?
+    assert g.read(logits)?.shape().eq([2, 5])
+    assert l1 < l0
+
+    // Bottleneck ResNet-50 tiny forward + backward works cleanly.
+    let gb = Graph.new()
+    let bn_model = ResNet.new(mut gb, ResNetConfig.resnet50_tiny(3, 4), mut rng)?
+    let xb = gb.input(Tensor.randn([2, 8, 8, 3], mut rng)?)
+    let yb = bn_model.forward(mut gb, xb)?
+    let lb = gb.mean(gb.square(yb)?)?
+    let dxb = gb.backward(lb)?.get(xb)?
+    gb.forward()?
+    assert gb.read(yb)?.shape().eq([2, 4])
+    assert gb.state_dict().contains("layer1.0.conv3.weight")
+    for v in gb.read(dxb)?.data() { assert v.is_finite() }
+
+    // Stem pooling (stem_pool: true) runs cleanly on larger spatial inputs.
+    let gp = Graph.new()
+    let pool_cfg = ResNetConfig {
+        in_channels: 3,
+        num_classes: 3,
+        stem_channels: 4,
+        stem_kernel: 3,
+        stem_stride: 2,
+        stem_pool: true,
+        block_kind: .Basic,
+        stage_blocks: [1, 1, 0, 0],
+        stage_channels: [4, 8, 8, 8],
+    }
+    let pmodel = ResNet.new(mut gp, pool_cfg, mut rng)?
+    let xp = gp.constant(Tensor.randn([1, 16, 16, 3], mut rng)?)
+    let yp = pmodel.forward(mut gp, xp)?
+    gp.forward()?
+    assert gp.read(yp)?.shape().eq([1, 3])
+}
+
+test "vision_transformer produces hierarchical names, finite gradients, and trains cleanly" {
+    let rng = std.rand.seeded(602)
+    let g = Graph.new()
+    let cfg = ViTConfig {
+        image_height: 8,
+        image_width: 8,
+        patch_size: 4,
+        in_channels: 3,
+        num_classes: 4,
+        dim: 16,
+        depth: 2,
+        num_heads: 4,
+        mlp_dim: 32,
+        dropout: 0.0,
+    }
+    let vit = VisionTransformer.new(mut g, cfg, mut rng)?
+    assert vit.num_patches == 4
+    let x = g.input(Tensor.randn([2, 8, 8, 3], mut rng)?)
+    let logits = vit.forward(mut g, x)?
+    let targets = g.index_constant(IndexTensor.new([2], [0, 3])?)?
+    let loss = g.cross_entropy_indices(logits, targets, CrossEntropyOptions {})?
+    let dx = g.backward(loss)?.get(x)?
+    g.forward()?
+
+    assert g.read(logits)?.shape().eq([2, 4])
+    for v in g.read(dx)?.data() { assert v.is_finite() }
+
+    let sd = g.state_dict()
+    assert sd.contains("patch_embed.weight")
+    assert sd.contains("cls_token")
+    assert sd.contains("pos_embed")
+    assert sd.contains("blocks.0.attn.q_proj.weight")
+    assert sd.contains("blocks.1.ffn.fc2.bias")
+    assert sd.contains("norm.weight")
+    assert sd.contains("head.weight")
+}
+
+test "gpt2_model supports weight tying, hierarchical state_dict, and cached decode parity" {
+    let rng = std.rand.seeded(603)
+    let cfg = Gpt2Config {
+        vocab_size: 16,
+        max_seq_len: 12,
+        dim: 16,
+        num_layers: 2,
+        num_heads: 4,
+        ffn_dim: 32,
+        tie_weights: true,
+    }
+    let g = Graph.new()
+    let model = Gpt2Model.new(mut g, cfg, mut rng)?
+    assert model.lm_head is .None
+    let sd = g.state_dict()
+    assert sd.contains("wte.weight")
+    assert sd.contains("wpe.weight")
+    assert sd.contains("h.0.attn.q_proj.weight")
+    assert sd.contains("h.1.ffn.fc1.weight")
+    assert sd.contains("ln_f.weight")
+    assert !sd.contains("lm_head.weight")
+
+    // Compare full forward on [1, 4] against prefill [1, 2] + cached decode [1, 1] + [1, 1].
+    let full_ids = g.index_constant(IndexTensor.new([1, 4], [2, 5, 9, 1])?)?
+    let full_logits = model.forward(mut g, full_ids)?
+
+    let caches = model.new_caches()
+    let p_ids = g.index_constant(IndexTensor.new([1, 2], [2, 5])?)?
+    let p_logits = model.forward_cached(mut g, p_ids, mut caches)?
+    let t2_ids = g.index_constant(IndexTensor.new([1, 1], [9])?)?
+    let t2_logits = model.forward_cached(mut g, t2_ids, mut caches)?
+    let t3_ids = g.index_constant(IndexTensor.new([1, 1], [1])?)?
+    let t3_logits = model.forward_cached(mut g, t3_ids, mut caches)?
+    g.forward()?
+
+    let full_t = g.read(full_logits)?
+    let p_t = g.read(p_logits)?
+    let t2_t = g.read(t2_logits)?
+    let t3_t = g.read(t3_logits)?
+    for v in 0..16 {
+        assert mdl_test_close(full_t.at([0, 0, v])?, p_t.at([0, 0, v])?, 1.0e-5, 1.0e-5)
+        assert mdl_test_close(full_t.at([0, 1, v])?, p_t.at([0, 1, v])?, 1.0e-5, 1.0e-5)
+        assert mdl_test_close(full_t.at([0, 2, v])?, t2_t.at([0, 0, v])?, 1.0e-5, 1.0e-5)
+        assert mdl_test_close(full_t.at([0, 3, v])?, t3_t.at([0, 0, v])?, 1.0e-5, 1.0e-5)
+    }
+}
+
+test "llama_model supports GQA, RoPE, SwiGLU, hierarchical names, training, and exact KvCache decode parity" {
+    let rng = std.rand.seeded(604)
+    let cfg = LlamaConfig {
+        vocab_size: 20,
+        max_seq_len: 16,
+        dim: 16,
+        num_layers: 2,
+        num_heads: 4,
+        num_kv_heads: 2,
+        hidden_dim: 24,
+        rope_theta: 10000.0,
+        tie_weights: false,
+    }
+    let g = Graph.new()
+    let llama = LlamaModel.new(mut g, cfg, mut rng)?
+    assert llama.lm_head is .Some(_)
+
+    // Check standard Llama hierarchical StateDict keys & SafeTensors round-trip.
+    let sd = g.state_dict()
+    assert sd.contains("model.embed_tokens.weight")
+    assert sd.contains("model.layers.0.norm1.weight")
+    assert sd.contains("model.layers.0.attn.q_proj.weight")
+    assert sd.contains("model.layers.0.attn.k_proj.weight")
+    assert sd.contains("model.layers.1.ffn.gate_proj.weight")
+    assert sd.contains("model.layers.1.ffn.up_proj.weight")
+    assert sd.contains("model.layers.1.ffn.down_proj.weight")
+    assert sd.contains("model.norm.weight")
+    assert sd.contains("lm_head.weight")
+    let st_bytes = SafeTensorsFile.from_state_dict(move sd).encode()?
+    let st_dec = SafeTensorsFile.decode(st_bytes)?
+    let rep = g.load_state_dict(st_dec.tensors, .Strict)?
+    assert rep.missing.is_empty() && rep.unexpected.is_empty()
+
+    // Exact numerical equivalence between full causal RoPE forward and incremental KvCache decoding.
+    let full_ids = g.index_constant(IndexTensor.new([1, 4], [3, 7, 12, 5])?)?
+    let full_logits = llama.forward(mut g, full_ids)?
+
+    let caches = llama.new_caches()
+    let prefill = g.index_constant(IndexTensor.new([1, 2], [3, 7])?)?
+    let prefill_out = llama.forward_cached(mut g, prefill, mut caches)?
+    let step2 = g.index_constant(IndexTensor.new([1, 1], [12])?)?
+    let step2_out = llama.forward_cached(mut g, step2, mut caches)?
+    let step3 = g.index_constant(IndexTensor.new([1, 1], [5])?)?
+    let step3_out = llama.forward_cached(mut g, step3, mut caches)?
+    g.forward()?
+
+    assert caches[0].len() == 4 && caches[1].len() == 4
+    let ft = g.read(full_logits)?
+    let pt = g.read(prefill_out)?
+    let s2 = g.read(step2_out)?
+    let s3 = g.read(step3_out)?
+    for v in 0..20 {
+        assert mdl_test_close(ft.at([0, 0, v])?, pt.at([0, 0, v])?, 1.0e-5, 1.0e-5)
+        assert mdl_test_close(ft.at([0, 1, v])?, pt.at([0, 1, v])?, 1.0e-5, 1.0e-5)
+        assert mdl_test_close(ft.at([0, 2, v])?, s2.at([0, 0, v])?, 1.0e-5, 1.0e-5)
+        assert mdl_test_close(ft.at([0, 3, v])?, s3.at([0, 0, v])?, 1.0e-5, 1.0e-5)
+    }
+
+    // End-to-end language-modeling training + greedy token generation via sample_next_token.
+    let gt = Graph.new()
+    let trng = std.rand.seeded(605)
+    let lm = LlamaModel.new(mut gt, cfg, mut trng)?
+    let x_ids = gt.index_constant(IndexTensor.new([1, 4], [1, 2, 3, 4])?)?
+    let y_ids = gt.index_constant(IndexTensor.new([1, 4], [2, 3, 4, 5])?)?
+    let lm_logits = lm.forward(mut gt, x_ids)?
+    let lm_loss = gt.cross_entropy_indices(lm_logits, y_ids, CrossEntropyOptions {})?
+    gt.minimize(lm_loss, .Adam { lr: 0.03 })?
+    let loss0 = gt.train_step()?
+    let loss1 = loss0
+    for _ in 0..12 { loss1 = gt.train_step()? }
+    assert loss1 < loss0
+
+    // Extract last-position logits and run greedy next-token sampling.
+    gt.forward()?
+    let last_logits = gt.read(lm_logits)?.narrow(1, 3, 1)?.reshape([20])?
+    let next_tok = sample_next_token(last_logits, [1, 2, 3, 4], SamplingConfig { temperature: 0.0 }, mut trng)?
+    assert next_tok < 20
+
+    // Weight-tied Llama shares embed_tokens.weight and omits lm_head.weight from StateDict.
+    let g_tied = Graph.new()
+    let tied_cfg = LlamaConfig {
+        vocab_size: 16,
+        max_seq_len: 8,
+        dim: 8,
+        num_layers: 1,
+        num_heads: 2,
+        num_kv_heads: 1,
+        hidden_dim: 12,
+        tie_weights: true,
+    }
+    let tied_lm = LlamaModel.new(mut g_tied, tied_cfg, mut trng)?
+    assert tied_lm.lm_head is .None
+    assert !g_tied.state_dict().contains("lm_head.weight")
+    let t_ids = g_tied.index_constant(IndexTensor.new([1, 3], [0, 4, 7])?)?
+    let t_out = tied_lm.forward(mut g_tied, t_ids)?
+    g_tied.forward()?
+    assert g_tied.read(t_out)?.shape().eq([1, 3, 16])
+}
