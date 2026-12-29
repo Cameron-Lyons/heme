@@ -1,0 +1,554 @@
+/// Autoregressive decoding, logits processors, multinomial/nucleus/min-p sampling,
+/// beam search with length penalty & early stopping, and exact Leviathan et al.
+/// lossless speculative decoding verification.
+namespace heme
+
+/// Decoding hyperparameters controlling penalties, temperature scaling, and truncation filters.
+/// Setting `temperature == 0.0` performs deterministic greedy argmax decoding.
+@derive(Copy, Show)
+pub struct SamplingConfig {
+    pub temperature: f32 = 1.0
+    pub top_k: u64 = 0
+    pub top_p: f32 = 1.0
+    pub min_p: f32 = 0.0
+    pub repetition_penalty: f32 = 1.0
+    pub presence_penalty: f32 = 0.0
+    pub frequency_penalty: f32 = 0.0
+}
+
+priv fn gen_validate_sampling(config: SamplingConfig) fails { Error } {
+    if !config.temperature.is_finite() || config.temperature < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    if !config.top_p.is_finite() || config.top_p <= 0.0 || config.top_p > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    if !config.min_p.is_finite() || config.min_p < 0.0 || config.min_p > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    if !config.repetition_penalty.is_finite() || config.repetition_penalty <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    if !config.presence_penalty.is_finite() || !config.frequency_penalty.is_finite() {
+        fail .InvalidHyperparameter
+    }
+}
+
+@derive(Copy)
+priv struct GenScoredId {
+    priv score: f64
+    priv id: u64
+}
+
+priv fn gen_cmp_scored_desc(a: GenScoredId, b: GenScoredId) -> std.Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn gen_softmax_f64(logits: [f32]) -> Vec<f64> fails { Error } {
+    let n = logits.len()
+    let max_v = std.f64.NEG_INFINITY
+    for v in logits {
+        if !v.is_finite() && v != std.f32.NEG_INFINITY { fail .NonFinite }
+        let vf = v.to_f64()
+        if vf > max_v { max_v = vf }
+    }
+    if !max_v.is_finite() { fail .NonFinite }
+    let probs = Vec.filled(n, 0.0f64)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let v = logits[i]
+        if v.is_finite() {
+            let e = (v.to_f64() - max_v).exp()
+            probs[i] = e
+            sum += e
+        }
+    }
+    if !sum.is_finite() || sum <= 0.0 { fail .NonFinite }
+    let inv = 1.0 / sum
+    for i in 0..n { probs[i] *= inv }
+    probs
+}
+
+priv fn gen_sample_categorical(probs: [f64], mut rng: std.rand.Rng) -> u64 fails { Error } {
+    let total: f64 = 0.0
+    let last_pos: Option<u64> = .None
+    for i in 0..probs.len() {
+        let p = probs[i]
+        if !p.is_finite() || p < 0.0 { fail .InvalidHyperparameter }
+        if p > 0.0 {
+            total += p
+            last_pos = .Some(i)
+        }
+    }
+    let .Some(fallback) = last_pos else { fail .InvalidHyperparameter }
+    let target = rng.unit() * total
+    let cdf: f64 = 0.0
+    for i in 0..probs.len() {
+        let p = probs[i]
+        if p > 0.0 {
+            cdf += p
+            if target < cdf { return i }
+        }
+    }
+    fallback
+}
+
+/// Applies repetition/presence/frequency penalties, temperature scaling, top-k, min-p,
+/// and top-p (nucleus) filtering to a 1D `[vocab_size]` logits tensor.
+/// Masked-out vocabulary entries are set to `-infinity` while always preserving at least
+/// the highest-scoring token.
+pub fn apply_logits_processors(
+    logits: Tensor,
+    generated_ids: [u64],
+    config: SamplingConfig,
+) -> Tensor fails { Error } {
+    gen_validate_sampling(config)?
+    if logits.rank() != 1 { fail .RankMismatch { expected: 1, actual: logits.rank() } }
+    let vocab = logits.numel()
+    let src = logits.data()
+    let scores = Vec.filled(vocab, 0.0f32)
+    for i in 0..vocab {
+        if !src[i].is_finite() && src[i] != std.f32.NEG_INFINITY { fail .NonFinite }
+        scores[i] = src[i]
+    }
+
+    // 1. Token count penalties (repetition, presence, frequency).
+    let needs_counts = config.repetition_penalty != 1.0
+        || config.presence_penalty != 0.0
+        || config.frequency_penalty != 0.0
+    if !generated_ids.is_empty() && needs_counts {
+        let counts = Vec.filled(vocab, 0u64)
+        for id in generated_ids {
+            if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+            counts[id] += 1
+        }
+        for id in 0..vocab {
+            let c = counts[id]
+            if c == 0 { continue }
+            let s = scores[id]
+            if !s.is_finite() { continue }
+            if config.repetition_penalty != 1.0 {
+                s = if s < 0.0 {
+                    s * config.repetition_penalty
+                } else {
+                    s / config.repetition_penalty
+                }
+            }
+            if config.presence_penalty != 0.0 { s -= config.presence_penalty }
+            if config.frequency_penalty != 0.0 { s -= config.frequency_penalty * c.to_f32() }
+            scores[id] = s
+        }
+    } else {
+        for id in generated_ids {
+            if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+        }
+    }
+
+    // 2. Temperature scaling (`temperature == 0.0` leaves scores unscaled for greedy argmax).
+    if config.temperature > 0.0 && config.temperature != 1.0 {
+        let inv_t = 1.0 / config.temperature.to_f64()
+        for i in 0..vocab {
+            if scores[i].is_finite() {
+                scores[i] = (scores[i].to_f64() * inv_t).to_f32()
+            }
+        }
+    }
+
+    // Collect finite candidates sorted descending by score (tie-broken by smaller token ID).
+    let active: Vec<GenScoredId> = Vec.with_capacity(vocab)
+    for i in 0..vocab {
+        if scores[i].is_finite() {
+            active.push(GenScoredId { score: scores[i].to_f64(), id: i })
+        }
+    }
+    if active.is_empty() { fail .NonFinite }
+
+    let need_sort = (config.top_k > 0 && config.top_k < active.len())
+        || config.min_p > 0.0
+        || config.top_p < 1.0
+    if need_sort {
+        active.sort_by(gen_cmp_scored_desc)
+
+        // 3. Top-k truncation.
+        let keep_len = active.len()
+        if config.top_k > 0 && config.top_k < keep_len {
+            keep_len = config.top_k
+        }
+
+        // Compute normalized probabilities over the active prefix for min-p and top-p.
+        let max_s = active[0].score
+        let exp_vals = Vec.filled(keep_len, 0.0f64)
+        let exp_sum: f64 = 0.0
+        for i in 0..keep_len {
+            let e = (active[i].score - max_s).exp()
+            exp_vals[i] = e
+            exp_sum += e
+        }
+        let inv_sum = 1.0 / exp_sum
+
+        // 4. Min-p filtering: drop tokens with p < min_p * p_max (always keeping index 0).
+        if config.min_p > 0.0 {
+            let p_max = exp_vals[0] * inv_sum
+            let thresh = config.min_p.to_f64() * p_max
+            let new_len: u64 = 1
+            while new_len < keep_len && (exp_vals[new_len] * inv_sum) >= thresh {
+                new_len += 1
+            }
+            keep_len = new_len
+            // Renormalize before nucleus top-p if both are active.
+            if config.top_p < 1.0 {
+                exp_sum = 0.0
+                for i in 0..keep_len { exp_sum += exp_vals[i] }
+                inv_sum = 1.0 / exp_sum
+            }
+        }
+
+        // 5. Top-p (nucleus) filtering: keep minimal prefix whose cumulative prob >= top_p.
+        if config.top_p < 1.0 {
+            let cum: f64 = 0.0
+            let new_len: u64 = 0
+            let tp = config.top_p.to_f64()
+            for i in 0..keep_len {
+                new_len = i + 1
+                cum += exp_vals[i] * inv_sum
+                if cum >= tp { break }
+            }
+            keep_len = std.num.max(new_len, 1)
+        }
+
+        for i in keep_len..active.len() {
+            scores[active[i].id] = std.f32.NEG_INFINITY
+        }
+    }
+
+    Tensor.from_vec([vocab], move scores)?
+}
+
+/// Samples the next token ID from 1D `[vocab_size]` `logits`.
+/// Uses deterministic greedy argmax when `config.temperature == 0.0`; otherwise applies
+/// `apply_logits_processors` and draws from the resulting multinomial distribution.
+pub fn sample_next_token(
+    logits: Tensor,
+    generated_ids: [u64],
+    config: SamplingConfig,
+    mut rng: std.rand.Rng,
+) -> u64 fails { Error } {
+    let processed = apply_logits_processors(logits, generated_ids, config)?
+    let vals = processed.data()
+    if config.temperature == 0.0 {
+        let best_id: u64 = 0
+        let best_val = std.f32.NEG_INFINITY
+        let found = false
+        for i in 0..vals.len() {
+            if !found || vals[i] > best_val {
+                best_val = vals[i]
+                best_id = i
+                found = true
+            }
+        }
+        return best_id
+    }
+    let probs = gen_softmax_f64(vals)?
+    gen_sample_categorical(probs, mut rng)?
+}
+
+// --- Beam Search ---
+
+/// Configuration for beam search decoding (`beam_search_step` and `beam_search`).
+@derive(Copy, Show)
+pub struct BeamSearchConfig {
+    pub num_beams: u64 = 4
+    pub max_new_tokens: u64 = 32
+    pub length_penalty: f32 = 1.0
+    pub early_stopping: bool = true
+    pub eos_token_id: Option<u64> = .None
+}
+
+/// A partial or completed beam search hypothesis.
+pub struct BeamHypothesis {
+    pub tokens: Vec<u64>
+    pub score: f64
+    pub length_score: f64
+    pub finished: bool
+}
+
+priv fn gen_validate_beam_config(config: BeamSearchConfig) fails { Error } {
+    if config.num_beams == 0 || !config.length_penalty.is_finite() {
+        fail .InvalidHyperparameter
+    }
+}
+
+/// Computes length-normalized hypothesis score `raw_score / max(length, 1)^length_penalty`.
+pub fn beam_length_score(raw_score: f64, length: u64, length_penalty: f32) -> f64 {
+    let denom = std.f64.pow(std.num.max(length, 1).to_f64(), length_penalty.to_f64())
+    raw_score / denom
+}
+
+priv fn gen_cmp_hyp_by_len_score(a: BeamHypothesis, b: BeamHypothesis) -> std.Ordering {
+    if a.length_score > b.length_score {
+        .Less
+    } else if a.length_score < b.length_score {
+        .Greater
+    } else if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else {
+        let min_len = std.num.min(a.tokens.len(), b.tokens.len())
+        for i in 0..min_len {
+            if a.tokens[i] < b.tokens[i] { return .Less }
+            if a.tokens[i] > b.tokens[i] { return .Greater }
+        }
+        if a.tokens.len() < b.tokens.len() {
+            .Less
+        } else if a.tokens.len() > b.tokens.len() {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+@derive(Copy)
+priv struct GenBeamCandidate {
+    priv beam_idx: u64
+    priv token_id: u64
+    priv raw_score: f64
+}
+
+priv fn gen_cmp_candidate_desc(a: GenBeamCandidate, b: GenBeamCandidate) -> std.Ordering {
+    if a.raw_score > b.raw_score {
+        .Less
+    } else if a.raw_score < b.raw_score {
+        .Greater
+    } else if a.beam_idx < b.beam_idx {
+        .Less
+    } else if a.beam_idx > b.beam_idx {
+        .Greater
+    } else if a.token_id < b.token_id {
+        .Less
+    } else if a.token_id > b.token_id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Performs one beam search expansion step from `active_beams` and `[active_beams.len(), vocab]`
+/// `log_probs`. Returns `(next_active_beams, newly_finished_hypotheses)`.
+pub fn beam_search_step(
+    active_beams: [BeamHypothesis],
+    log_probs: Tensor,
+    config: BeamSearchConfig,
+) -> (Vec<BeamHypothesis>, Vec<BeamHypothesis>) fails { Error } {
+    gen_validate_beam_config(config)?
+    if active_beams.is_empty() { fail .InvalidHyperparameter }
+    if log_probs.rank() != 2 || log_probs.shape()[0] != active_beams.len() {
+        fail .IncompatibleShapes
+    }
+    let num_active = active_beams.len()
+    let vocab = log_probs.shape()[1]
+    let lp_data = log_probs.data()
+    let candidates: Vec<GenBeamCandidate> = Vec.with_capacity(num_active * vocab)
+    for b in 0..num_active {
+        let base_score = active_beams[b].score
+        let row = b * vocab
+        for v in 0..vocab {
+            let lp = lp_data[row + v]
+            if lp.is_nan() { fail .NonFinite }
+            if lp.is_finite() {
+                candidates.push(GenBeamCandidate {
+                    beam_idx: b,
+                    token_id: v,
+                    raw_score: base_score + lp.to_f64(),
+                })
+            }
+        }
+    }
+    if candidates.is_empty() { fail .NonFinite }
+    candidates.sort_by(gen_cmp_candidate_desc)
+
+    let next_active: Vec<BeamHypothesis> = Vec.with_capacity(config.num_beams)
+    let newly_finished: Vec<BeamHypothesis> = []
+    let eos_budget = 2 * config.num_beams
+
+    for idx in 0..candidates.len() {
+        let c = candidates[idx]
+        let is_eos = config.eos_token_id is .Some(eos) && c.token_id == eos
+        if is_eos {
+            if idx < eos_budget {
+                let toks = active_beams[c.beam_idx].tokens.clone()
+                toks.push(c.token_id)
+                let ls = beam_length_score(c.raw_score, toks.len(), config.length_penalty)
+                newly_finished.push(BeamHypothesis {
+                    tokens: move toks,
+                    score: c.raw_score,
+                    length_score: ls,
+                    finished: true,
+                })
+            }
+        } else if next_active.len() < config.num_beams {
+            let toks = active_beams[c.beam_idx].tokens.clone()
+            toks.push(c.token_id)
+            let ls = beam_length_score(c.raw_score, toks.len(), config.length_penalty)
+            next_active.push(BeamHypothesis {
+                tokens: move toks,
+                score: c.raw_score,
+                length_score: ls,
+                finished: false,
+            })
+        }
+        if next_active.len() == config.num_beams && idx + 1 >= eos_budget {
+            break
+        }
+    }
+    (move next_active, move newly_finished)
+}
+
+/// Runs autoregressive beam search for up to `config.max_new_tokens` steps, invoking
+/// `step_logits(active_beams)` to obtain `[active_beams.len(), vocab_size]` logits at each step.
+/// Returns up to `config.num_beams` hypotheses ranked descending by length-penalized score.
+pub fn beam_search(
+    prompt: [u64],
+    config: BeamSearchConfig,
+    step_logits: ([BeamHypothesis]) -> Tensor fails E,
+) -> Vec<BeamHypothesis> fails { Error, E } {
+    gen_validate_beam_config(config)?
+    let init_tokens = prompt.to_vec()
+    let init_len = init_tokens.len()
+    let active: Vec<BeamHypothesis> = [BeamHypothesis {
+        tokens: move init_tokens,
+        score: 0.0,
+        length_score: 0.0,
+        finished: false,
+    }]
+    let completed: Vec<BeamHypothesis> = []
+    let max_total_len = init_len + config.max_new_tokens
+
+    for _ in 0..config.max_new_tokens {
+        if active.is_empty() { break }
+        let logits = step_logits(active.view_of())?
+        if logits.rank() != 2 || logits.shape()[0] != active.len() {
+            fail .IncompatibleShapes
+        }
+        let log_probs = logits.log_softmax(1)?
+        let (next_active, newly_finished) = beam_search_step(active.view_of(), log_probs, config)?
+        for hyp in move newly_finished { completed.push(move hyp) }
+        active = move next_active
+
+        if config.early_stopping && completed.len() >= config.num_beams {
+            completed.sort_by(gen_cmp_hyp_by_len_score)
+            let worst_kept = completed[config.num_beams - 1].length_score
+            if active.is_empty() { break }
+            // Log-probabilities are <= 0, so active[0].score is an upper bound on future raw scores.
+            let upper_len = if config.length_penalty >= 0.0 {
+                max_total_len
+            } else {
+                active[0].tokens.len()
+            }
+            let best_possible = beam_length_score(active[0].score, upper_len, config.length_penalty)
+            if worst_kept >= best_possible { break }
+        }
+    }
+
+    if completed.len() < config.num_beams {
+        for hyp in move active { completed.push(move hyp) }
+    }
+    completed.sort_by(gen_cmp_hyp_by_len_score)
+    if completed.len() > config.num_beams {
+        completed.truncate(config.num_beams)
+    }
+    completed
+}
+
+// --- Exact Lossless Speculative Decoding Verification (Leviathan et al.) ---
+
+/// Verifies `K` draft tokens against draft probabilities `draft_probs` (`[K, V]`) and target
+/// model probabilities `target_probs` (`[K + 1, V]`) using exact rejection sampling.
+///
+/// Returns `(emitted_tokens, num_draft_accepted)` where `1 <= emitted_tokens.len() <= K + 1`
+/// and `0 <= num_draft_accepted <= K`. The marginal distribution of emitted tokens is provably
+/// identical to sampling directly from `target_probs`.
+pub fn speculative_verify(
+    draft_tokens: [u64],
+    draft_probs: Tensor,
+    target_probs: Tensor,
+    mut rng: std.rand.Rng,
+) -> (Vec<u64>, u64) fails { Error } {
+    let k = draft_tokens.len()
+    if k == 0 { fail .InvalidHyperparameter }
+    if draft_probs.rank() != 2 || target_probs.rank() != 2 { fail .IncompatibleShapes }
+    let vocab = draft_probs.shape()[1]
+    if draft_probs.shape()[0] != k
+        || target_probs.shape()[0] != k + 1
+        || target_probs.shape()[1] != vocab {
+        fail .IncompatibleShapes
+    }
+
+    let q_data = draft_probs.data()
+    let p_data = target_probs.data()
+    for v in q_data {
+        if !v.is_finite() || v < 0.0 { fail .InvalidHyperparameter }
+    }
+    for v in p_data {
+        if !v.is_finite() || v < 0.0 { fail .InvalidHyperparameter }
+    }
+    for tok in draft_tokens {
+        if tok >= vocab { fail .OutOfBounds { axis: 1, index: tok } }
+    }
+
+    let accepted: Vec<u64> = Vec.with_capacity(k + 1)
+    let num_accepted: u64 = 0
+
+    for i in 0..k {
+        let tok = draft_tokens[i]
+        let row = i * vocab
+        let p = p_data[row + tok].to_f64()
+        let q = q_data[row + tok].to_f64()
+        let accept_prob = if q <= 0.0 {
+            if p > 0.0 { 1.0 } else { 0.0 }
+        } else {
+            std.f64.min(1.0, p / q)
+        }
+        if rng.unit() < accept_prob {
+            accepted.push(tok)
+            num_accepted += 1
+        } else {
+            // Sample exact correction token from norm(max(0, p_i - q_i)).
+            let residual = Vec.filled(vocab, 0.0f64)
+            let res_sum: f64 = 0.0
+            for v in 0..vocab {
+                let diff = p_data[row + v].to_f64() - q_data[row + v].to_f64()
+                if diff > 0.0 {
+                    residual[v] = diff
+                    res_sum += diff
+                }
+            }
+            let corr = if res_sum > 0.0 {
+                gen_sample_categorical(residual, mut rng)?
+            } else {
+                let p_row = Vec.from_fn(vocab) { v => p_data[row + v].to_f64() }
+                gen_sample_categorical(p_row, mut rng)?
+            }
+            accepted.push(corr)
+            return (move accepted, num_accepted)
+        }
+    }
+
+    // All K draft tokens were accepted -> draw one bonus token from target_probs[K].
+    let bonus_row = k * vocab
+    let bonus_probs = Vec.from_fn(vocab) { v => p_data[bonus_row + v].to_f64() }
+    let bonus = gen_sample_categorical(bonus_probs, mut rng)?
+    accepted.push(bonus)
+    (move accepted, num_accepted)
+}
