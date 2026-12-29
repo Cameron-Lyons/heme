@@ -749,3 +749,135 @@ test "TransformerDecoderBlock supports self-attn, cross-attn, Pre/Post norm, cac
     tr_gradcheck(mut g2, l2, x2, d2.get(x2)?)?
     tr_gradcheck(mut g2, l2, m2, d2.get(m2)?)?
 }
+
+test "StaticKvCache commit_all and commit_all_and_advance commit multi-layer caches atomically" {
+    // 2-layer decoder using StaticKvCache on one static graph: single g.forward() -> commit_all_and_advance.
+    let batch: u64 = 1
+    let seq_len: u64 = 4
+    let max_len: u64 = 6
+    let dim: u64 = 8
+    let num_heads: u64 = 2
+    let num_kv_heads: u64 = 1
+    let head_dim = dim / num_heads
+    let rope = RotaryCache.new(max_len, head_dim, 10000.0)?
+    let cfg = TransformerConfig {
+        dim,
+        num_heads,
+        num_kv_heads: .Some(num_kv_heads),
+        hidden_dim: 12,
+        norm: .RmsNorm,
+        ffn: .SwiGlu,
+        bias: false,
+    }
+    let rng_x = std.rand.seeded(9901)
+    let x_full_t = Tensor.uniform([batch, seq_len, dim], -0.5, 0.5, mut rng_x)?
+
+    // Reference 2-layer causal forward.
+    let g_ref = Graph.new()
+    let rng_ref = std.rand.seeded(9902)
+    let b0_ref = TransformerBlock.new(mut g_ref, cfg, mut rng_ref)?
+    let b1_ref = TransformerBlock.new(mut g_ref, cfg, mut rng_ref)?
+    let x_ref = g_ref.input(x_full_t.clone())
+    let h_ref = b0_ref.forward_with_rope(mut g_ref, x_ref, .Causal, rope)?
+    let y_ref_node = b1_ref.forward_with_rope(mut g_ref, h_ref, .Causal, rope)?
+    g_ref.forward()?
+    let y_ref = g_ref.read(y_ref_node)?.to_owned()
+
+    // Static 2-layer graph with two StaticKvCaches.
+    let g_stat = Graph.new()
+    let rng_stat = std.rand.seeded(9902)
+    let b0_stat = TransformerBlock.new(mut g_stat, cfg, mut rng_stat)?
+    let b1_stat = TransformerBlock.new(mut g_stat, cfg, mut rng_stat)?
+    let c0 = StaticKvCache.new(mut g_stat, batch, num_kv_heads, max_len, head_dim)?
+    let c1 = StaticKvCache.new(mut g_stat, batch, num_kv_heads, max_len, head_dim)?
+    let caches: Vec<StaticKvCache> = [move c0, move c1]
+    let x_step = g_stat.input(Tensor.zeros([batch, 1, dim])?)
+    let h_step = b0_stat.forward_static_cached_with_rope(mut g_stat, x_step, caches[0], rope)?
+    let y_step = b1_stat.forward_static_cached_with_rope(mut g_stat, h_step, caches[1], rope)?
+
+    for t in 0..seq_len {
+        g_stat.assign(x_step, x_full_t.narrow(1, t, 1)?)?
+        g_stat.forward()?
+        let out_t = g_stat.read(y_step)?.to_owned()
+        let ref_t = y_ref.narrow(1, t, 1)?
+        for i in 0..out_t.numel() {
+            assert tr_close(out_t.data()[i], ref_t.data()[i], 1.0e-5, 1.0e-4)
+        }
+        StaticKvCache.commit_all_and_advance(caches.view_of(), mut g_stat, 1)?
+    }
+    assert caches[0].position_value(g_stat)? == seq_len
+    assert caches[1].position_value(g_stat)? == seq_len
+
+    // commit_all (without advancing position) also commits both caches cleanly from one forward.
+    g_stat.assign(x_step, x_full_t.narrow(1, 0, 1)?)?
+    g_stat.forward()?
+    StaticKvCache.commit_all(caches.view_of(), mut g_stat)?
+    assert caches[0].position_value(g_stat)? == seq_len
+    assert caches[1].position_value(g_stat)? == seq_len
+
+    // Atomicity: if cache 1 would overflow max_seq_len on advance, cache 0 must stay untouched!
+    let c0_keys_before = g_stat.read(caches[0].keys)?.to_owned()
+    caches[1].set_position(mut g_stat, max_len - 1)?
+    g_stat.assign(x_step, x_full_t.narrow(1, 1, 1)?)?
+    g_stat.forward()?
+    assert (try StaticKvCache.commit_all_and_advance(caches.view_of(), mut g_stat, 2))
+        is .Err(.OutOfBounds)
+    assert caches[0].position_value(g_stat)? == seq_len
+    assert caches[1].position_value(g_stat)? == max_len - 1
+    assert g_stat.read(caches[0].keys)?.data().eq(c0_keys_before.data())
+
+    // Non-finite staged update on cache 1 must leave cache 0's buffers completely untouched!
+    let gn = Graph.new()
+    let na = StaticKvCache.new(mut gn, 1, 1, 2, 2)?
+    let nb = StaticKvCache.new(mut gn, 1, 1, 2, 2)?
+    let ka = gn.input(Tensor.full([1, 1, 1, 2], 1.5)?)
+    let va = gn.input(Tensor.full([1, 1, 1, 2], 2.5)?)
+    let kb = gn.input(Tensor.new([1, 1, 1, 2], [std.f32.NAN, 0.0])?)
+    let vb = gn.input(Tensor.full([1, 1, 1, 2], 1.0)?)
+    let _ = na.update(mut gn, ka, va)?
+    let _ = nb.update(mut gn, kb, vb)?
+    gn.forward()?
+    let n_caches: Vec<StaticKvCache> = [move na, move nb]
+    assert (try StaticKvCache.commit_all(n_caches.view_of(), mut gn)) is .Err(.NonFinite)
+    for v in gn.read(n_caches[0].keys)?.data() { assert v == 0.0 }
+    for v in gn.read(n_caches[0].values)?.data() { assert v == 0.0 }
+
+    // Empty slice is a clean no-op.
+    let empty: [StaticKvCache; 0] = []
+    StaticKvCache.commit_all(empty, mut g_stat)?
+    StaticKvCache.commit_all_and_advance(empty, mut g_stat, 1)?
+}
+
+test "RopeScaling.Yarn handles extreme orig_max_len regimes without ramp inversion and rejects theta <= 1" {
+    // Small orig_max_len (d_high < 0): ALL dimensions must interpolate (matching Linear(4.0) * mscale).
+    let yarn_small = RotaryCache.new_scaled(
+        32, 64, 10000.0, .Yarn { factor: 4.0, orig_max_len: 4 },
+    )?
+    let lin4 = RotaryCache.new_scaled(32, 64, 10000.0, .Linear(4.0))?
+    let mscale = yarn_small.attention_scale
+    for p in 0..16 {
+        for i in 0..32 {
+            assert tr_close(yarn_small.cos.at([p, i])?, lin4.cos.at([p, i])? * mscale, 1.0e-5, 1.0e-5)
+            assert tr_close(yarn_small.sin.at([p, i])?, lin4.sin.at([p, i])? * mscale, 1.0e-5, 1.0e-5)
+        }
+    }
+
+    // Very large orig_max_len (d_low >= half - 1): ALL dimensions must extrapolate (base_inv * mscale).
+    let yarn_large = RotaryCache.new_scaled(
+        16, 8, 10000.0, .Yarn { factor: 4.0, orig_max_len: 1_000_000_000 },
+    )?
+    let base = RotaryCache.new(16, 8, 10000.0)?
+    let mscale_l = yarn_large.attention_scale
+    for p in 0..16 {
+        for i in 0..4 {
+            assert tr_close(yarn_large.cos.at([p, i])?, base.cos.at([p, i])? * mscale_l, 1.0e-5, 1.0e-5)
+            assert tr_close(yarn_large.sin.at([p, i])?, base.sin.at([p, i])? * mscale_l, 1.0e-5, 1.0e-5)
+        }
+    }
+
+    // theta <= 1.0 rejected in Yarn.
+    assert (try RotaryCache.new_scaled(8, 4, 1.0, .Yarn { factor: 2.0, orig_max_len: 8 }))
+        is .Err(.InvalidHyperparameter)
+    assert (try RotaryCache.new_scaled(8, 4, 0.5, .Yarn { factor: 2.0, orig_max_len: 8 }))
+        is .Err(.InvalidHyperparameter)
+}

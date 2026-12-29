@@ -116,13 +116,13 @@ pub fn apply_logits_processors(
     if logits.rank() != 1 { fail .RankMismatch { expected: 1, actual: logits.rank() } }
     let vocab = logits.numel()
     let src = logits.data()
-    let scores = Vec.filled(vocab, 0.0f32)
+    let scores_f64 = Vec.filled(vocab, 0.0f64)
     for i in 0..vocab {
         if !src[i].is_finite() && src[i] != std.f32.NEG_INFINITY { fail .NonFinite }
-        scores[i] = src[i]
+        scores_f64[i] = src[i].to_f64()
     }
 
-    // 1. Token count penalties (repetition, presence, frequency).
+    // 1. Token count penalties (repetition, presence, frequency) in f64 to prevent f32 overflow.
     let needs_counts = config.repetition_penalty != 1.0
         || config.presence_penalty != 0.0
         || config.frequency_penalty != 0.0
@@ -132,21 +132,21 @@ pub fn apply_logits_processors(
             if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
             counts[id] += 1
         }
+        let rep = config.repetition_penalty.to_f64()
+        let pres = config.presence_penalty.to_f64()
+        let freq = config.frequency_penalty.to_f64()
         for id in 0..vocab {
             let c = counts[id]
             if c == 0 { continue }
-            let s = scores[id]
+            let s = scores_f64[id]
             if !s.is_finite() { continue }
             if config.repetition_penalty != 1.0 {
-                s = if s < 0.0 {
-                    s * config.repetition_penalty
-                } else {
-                    s / config.repetition_penalty
-                }
+                s = if s < 0.0 { s * rep } else { s / rep }
             }
-            if config.presence_penalty != 0.0 { s -= config.presence_penalty }
-            if config.frequency_penalty != 0.0 { s -= config.frequency_penalty * c.to_f32() }
-            scores[id] = s
+            if config.presence_penalty != 0.0 { s -= pres }
+            if config.frequency_penalty != 0.0 { s -= freq * c.to_f64() }
+            if !s.is_finite() { fail .NonFinite }
+            scores_f64[id] = s
         }
     } else {
         for id in generated_ids {
@@ -154,12 +154,12 @@ pub fn apply_logits_processors(
         }
     }
 
-    // 2. Temperature scaling (`temperature == 0.0` leaves scores unscaled for greedy argmax).
+    // 2. Temperature scaling in f64 (`temperature == 0.0` leaves scores unscaled for greedy argmax).
     if config.temperature > 0.0 && config.temperature != 1.0 {
         let inv_t = 1.0 / config.temperature.to_f64()
         for i in 0..vocab {
-            if scores[i].is_finite() {
-                scores[i] = (scores[i].to_f64() * inv_t).to_f32()
+            if scores_f64[i].is_finite() {
+                scores_f64[i] = scores_f64[i] * inv_t
             }
         }
     }
@@ -167,8 +167,8 @@ pub fn apply_logits_processors(
     // Collect finite candidates sorted descending by score (tie-broken by smaller token ID).
     let active: Vec<GenScoredId> = Vec.with_capacity(vocab)
     for i in 0..vocab {
-        if scores[i].is_finite() {
-            active.push(GenScoredId { score: scores[i].to_f64(), id: i })
+        if scores_f64[i].is_finite() {
+            active.push(GenScoredId { score: scores_f64[i], id: i })
         }
     }
     if active.is_empty() { fail .NonFinite }
@@ -227,7 +227,27 @@ pub fn apply_logits_processors(
         }
 
         for i in keep_len..active.len() {
-            scores[active[i].id] = std.f32.NEG_INFINITY
+            scores_f64[active[i].id] = std.f64.NEG_INFINITY
+        }
+    }
+
+    // Convert surviving f64 scores back to f32 without overflowing to +-inf:
+    // shift kept scores by `-max_kept` if `max_kept` exceeds f32 range (preserving exact
+    // softmax distribution and argmax), and clamp extreme kept negatives to `-f32.MAX`.
+    let max_kept = std.f64.NEG_INFINITY
+    for i in 0..vocab {
+        if scores_f64[i].is_finite() && scores_f64[i] > max_kept {
+            max_kept = scores_f64[i]
+        }
+    }
+    let f32_max = std.f32.MAX.to_f64()
+    let shift: f64 = if max_kept > f32_max || max_kept < -f32_max { max_kept } else { 0.0 }
+    let scores = Vec.filled(vocab, std.f32.NEG_INFINITY)
+    for i in 0..vocab {
+        if scores_f64[i].is_finite() {
+            let adj = scores_f64[i] - shift
+            let clamped = std.f64.max(-f32_max, std.f64.min(f32_max, adj))
+            scores[i] = clamped.to_f32()
         }
     }
 
@@ -361,16 +381,20 @@ pub fn beam_search_step(
     let lp_data = log_probs.data()
     let candidates: Vec<GenBeamCandidate> = Vec.with_capacity(num_active * vocab)
     for b in 0..num_active {
+        if active_beams[b].finished { fail .InvalidHyperparameter }
         let base_score = active_beams[b].score
+        if !base_score.is_finite() { fail .NonFinite }
         let row = b * vocab
         for v in 0..vocab {
             let lp = lp_data[row + v]
-            if lp.is_nan() { fail .NonFinite }
+            if !lp.is_finite() && lp != std.f32.NEG_INFINITY { fail .NonFinite }
             if lp.is_finite() {
+                let raw = base_score + lp.to_f64()
+                if !raw.is_finite() { fail .NonFinite }
                 candidates.push(GenBeamCandidate {
                     beam_idx: b,
                     token_id: v,
-                    raw_score: base_score + lp.to_f64(),
+                    raw_score: raw,
                 })
             }
         }
@@ -380,13 +404,12 @@ pub fn beam_search_step(
 
     let next_active: Vec<BeamHypothesis> = Vec.with_capacity(config.num_beams)
     let newly_finished: Vec<BeamHypothesis> = []
-    let eos_budget = 2 * config.num_beams
 
     for idx in 0..candidates.len() {
         let c = candidates[idx]
         let is_eos = config.eos_token_id is .Some(eos) && c.token_id == eos
         if is_eos {
-            if idx < eos_budget {
+            if idx < config.num_beams {
                 let toks = active_beams[c.beam_idx].tokens.clone()
                 toks.push(c.token_id)
                 let ls = beam_length_score(c.raw_score, toks.len(), config.length_penalty)
@@ -408,7 +431,7 @@ pub fn beam_search_step(
                 finished: false,
             })
         }
-        if next_active.len() == config.num_beams && idx + 1 >= eos_budget {
+        if next_active.len() == config.num_beams && idx + 1 >= config.num_beams {
             break
         }
     }

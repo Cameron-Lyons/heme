@@ -293,25 +293,30 @@ pub fn RotaryCache.new_scaled(
                 || !beta_slow.is_finite()
                 || beta_slow <= 0.0
                 || beta_fast <= beta_slow
-                || log_theta.abs() < 1.0e-12 {
+                || log_theta <= 1.0e-12 {
                 fail .InvalidHyperparameter
             }
             let f = factor.to_f64()
-            let low = std.f64.max(
-                0.0,
-                cw_yarn_correction_dim(beta_fast.to_f64(), dim_f, base_theta, orig_max_len).floor(),
-            )
-            let high_raw = std.f64.min(
-                (head_dim - 1).to_f64(),
-                cw_yarn_correction_dim(beta_slow.to_f64(), dim_f, base_theta, orig_max_len).ceil(),
-            )
-            let high = if (low - high_raw).abs() < 1.0e-9 { high_raw + 0.001 } else { high_raw }
+            let d_low =
+                cw_yarn_correction_dim(beta_fast.to_f64(), dim_f, base_theta, orig_max_len).floor()
+            let d_high =
+                cw_yarn_correction_dim(beta_slow.to_f64(), dim_f, base_theta, orig_max_len).ceil()
+            let all_interp = d_high < 0.0
+            let all_extrap = !all_interp && d_low >= (half - 1).to_f64()
+            let low = std.f64.max(0.0, d_low)
+            let high = std.f64.max(low + 0.001, std.f64.min((head_dim - 1).to_f64(), d_high))
             mscale = if f <= 1.0 { 1.0 } else { 0.1 * f.ln() + 1.0 }
             for i in 0..half {
                 let base_inv = (-log_theta * (2 * i).to_f64() / dim_f).exp()
                 let interp_inv = base_inv / f
-                let raw_ramp = (i.to_f64() - low) / (high - low)
-                let ramp = std.f64.max(0.0, std.f64.min(1.0, raw_ramp))
+                let ramp = if all_interp {
+                    1.0
+                } else if all_extrap {
+                    0.0
+                } else {
+                    let raw_ramp = (i.to_f64() - low) / (high - low)
+                    std.f64.max(0.0, std.f64.min(1.0, raw_ramp))
+                }
                 let extrap = 1.0 - ramp
                 inv_freqs.push(interp_inv * (1.0 - extrap) + base_inv * extrap)
             }
@@ -911,7 +916,10 @@ pub fn StaticKvCache.advance(
     delta: u64,
 ) fails { Error } {
     let cur = cache.position_value(g)?
-    if delta > cache.max_seq_len || cur > cache.max_seq_len - delta {
+    if delta > cache.max_seq_len {
+        fail .OutOfBounds { axis: 2, index: delta }
+    }
+    if cur > cache.max_seq_len - delta {
         fail .OutOfBounds { axis: 2, index: cur + delta }
     }
     g.set_hyperparam(cache.position, (cur + delta).to_f32())?
@@ -1016,34 +1024,108 @@ priv fn cw_copy_buffer_in_place(mut g: Graph, target: Node, src: Tensor) fails {
     }
 }
 
-/// Commits the latest evaluated `StaticKvCache` buffer updates on `g` into `cache.keys`
-/// and `cache.values` in place (for inference loops calling `Graph.forward()`).
-pub fn StaticKvCache.commit(cache: StaticKvCache, mut g: Graph) fails { Error } {
-    let _ = g.step(cache.keys)?
-    let _ = g.step(cache.values)?
+priv fn cw_static_kv_read_staged(
+    cache: StaticKvCache,
+    g: Graph,
+) -> (Tensor, Tensor) fails { Error } {
+    let k_step = g.step(cache.keys)?
+    let v_step = g.step(cache.values)?
     let .Some(src_k) = cw_latest_buffer_source(g, cache.keys) else { fail .NotEvaluated }
     let .Some(src_v) = cw_latest_buffer_source(g, cache.values) else { fail .NotEvaluated }
     let k_val = g.read(src_k)?.to_owned()
     let v_val = g.read(src_v)?.to_owned()
+    if !k_val.shape().eq(k_step.shape) || !v_val.shape().eq(v_step.shape) {
+        fail .IncompatibleShapes
+    }
     for v in k_val.data() { if !v.is_finite() { fail .NonFinite } }
     for v in v_val.data() { if !v.is_finite() { fail .NonFinite } }
+    (move k_val, move v_val)
+}
+
+priv fn cw_static_kv_validate_advance(
+    cache: StaticKvCache,
+    g: Graph,
+    delta: u64,
+) -> u64 fails { Error } {
+    let pos_step = g.step(cache.position)?
+    if !pos_step.shape.is_empty() { fail .NotScalar }
+    if !(pos_step.op is .Leaf(.Data)) { fail .ReadOnly }
+    let cur = cache.position_value(g)?
+    if delta > cache.max_seq_len {
+        fail .OutOfBounds { axis: 2, index: delta }
+    }
+    if cur > cache.max_seq_len - delta {
+        fail .OutOfBounds { axis: 2, index: cur + delta }
+    }
+    let next_pos = cur + delta
+    if !next_pos.to_f32().is_finite() { fail .InvalidHyperparameter }
+    next_pos
+}
+
+/// Commits the latest evaluated `StaticKvCache` buffer updates on `g` into `cache.keys`
+/// and `cache.values` in place (for inference loops calling `Graph.forward()`).
+pub fn StaticKvCache.commit(cache: StaticKvCache, mut g: Graph) fails { Error } {
+    let (k_val, v_val) = cw_static_kv_read_staged(cache, g)?
     cw_copy_buffer_in_place(mut g, cache.keys, k_val)?
     cw_copy_buffer_in_place(mut g, cache.values, v_val)?
     g.ready = 0
 }
 
-/// Commits the updated KV cache buffers and advances `cache.position` by `delta`.
+/// Commits the updated KV cache buffers and advances `cache.position` by `delta` atomically.
 pub fn StaticKvCache.commit_and_advance(
     cache: StaticKvCache,
     mut g: Graph,
     delta: u64,
 ) fails { Error } {
-    let cur = cache.position_value(g)?
-    if delta > cache.max_seq_len || cur > cache.max_seq_len - delta {
-        fail .OutOfBounds { axis: 2, index: cur + delta }
+    let next_pos = cw_static_kv_validate_advance(cache, g, delta)?
+    let (k_val, v_val) = cw_static_kv_read_staged(cache, g)?
+    cw_copy_buffer_in_place(mut g, cache.keys, k_val)?
+    cw_copy_buffer_in_place(mut g, cache.values, v_val)?
+    g.set_hyperparam(cache.position, next_pos.to_f32())?
+    g.ready = 0
+}
+
+/// Atomically commits all `StaticKvCache` buffer updates produced by a single `Graph.forward()`.
+/// Reads and validates finiteness and shapes for every cache before mutating any buffer,
+/// then copies all buffers and resets `g.ready = 0` once at the end.
+pub fn StaticKvCache.commit_all(caches: [StaticKvCache], mut g: Graph) fails { Error } {
+    if caches.is_empty() { return }
+    let staged: Vec<(Tensor, Tensor)> = Vec.with_capacity(caches.len())
+    for i in 0..caches.len() {
+        staged.push(cw_static_kv_read_staged(caches[i], g)?)
     }
-    cache.commit(mut g)?
-    g.set_hyperparam(cache.position, (cur + delta).to_f32())?
+    for i in 0..caches.len() {
+        cw_copy_buffer_in_place(mut g, caches[i].keys, staged[i].0)?
+        cw_copy_buffer_in_place(mut g, caches[i].values, staged[i].1)?
+    }
+    g.ready = 0
+}
+
+/// Atomically commits all `StaticKvCache` buffer updates produced by a single `Graph.forward()`
+/// and advances every cache's `position` by `delta`. Validates every position bound and staged
+/// tensor before mutating any buffer or position, resetting `g.ready = 0` once at the end.
+pub fn StaticKvCache.commit_all_and_advance(
+    caches: [StaticKvCache],
+    mut g: Graph,
+    delta: u64,
+) fails { Error } {
+    if caches.is_empty() { return }
+    let next_positions: Vec<u64> = Vec.with_capacity(caches.len())
+    let staged: Vec<(Tensor, Tensor)> = Vec.with_capacity(caches.len())
+    for i in 0..caches.len() {
+        next_positions.push(cw_static_kv_validate_advance(caches[i], g, delta)?)
+    }
+    for i in 0..caches.len() {
+        staged.push(cw_static_kv_read_staged(caches[i], g)?)
+    }
+    for i in 0..caches.len() {
+        cw_copy_buffer_in_place(mut g, caches[i].keys, staged[i].0)?
+        cw_copy_buffer_in_place(mut g, caches[i].values, staged[i].1)?
+    }
+    for i in 0..caches.len() {
+        g.set_hyperparam(caches[i].position, next_positions[i].to_f32())?
+    }
+    g.ready = 0
 }
 
 /// Configuration options for `MultiHeadAttention.new_with`.
