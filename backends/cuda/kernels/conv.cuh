@@ -342,6 +342,186 @@ __global__ void implicit_gemm_conv2d_64x64_kernel(
     }
 }
 
+// High-throughput 128x64x16 8x4 register-tiled implicit GEMM NHWC Conv2d (`groups == 1`):
+// Block = (16, 16) = 256 threads, 8x4 micro-tile/thread (2.67 FMA/LDS, 12.4 KB SMEM -> 4 blocks/SM),
+// 1x K-coord decode reused across 8 rows, float4 weight & output loads/stores, 0 N-waste on C_out=64!
+__global__ void implicit_gemm_conv2d_128x64_kernel(
+    uint64_t B, uint64_t H, uint64_t W, uint64_t C_in,
+    uint64_t out_h, uint64_t out_w, uint64_t C_out,
+    uint64_t kh, uint64_t kw,
+    uint64_t stride_h, uint64_t stride_w,
+    uint64_t pad_h, uint64_t pad_w,
+    uint64_t dil_h, uint64_t dil_w,
+    const float * __restrict__ x,
+    const float * __restrict__ weight,
+    const float * __restrict__ bias,
+    float * __restrict__ out) {
+    static constexpr uint32_t Tm = 128;
+    static constexpr uint32_t Tn = 64;
+    static constexpr uint32_t Tk = 16;
+
+    __shared__ float sA[Tk][Tm + 1];
+    __shared__ float sB[Tk][Tn + 1];
+    __shared__ uint32_t sMb[Tm];
+    __shared__ uint32_t sMoh[Tm];
+    __shared__ uint32_t sMow[Tm];
+
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
+    const uint32_t tid = ty * 16u + tx;
+
+    const uint64_t M = B * out_h * out_w;
+    const uint64_t K = kh * kw * C_in;
+    const uint64_t hw_out = out_h * out_w;
+    const uint64_t kw_c = kw * C_in;
+    const bool w_vec4 = ((C_out & 3ULL) == 0ULL) && aligned16(weight);
+    const bool o_vec4 = ((C_out & 3ULL) == 0ULL) && aligned16(out);
+
+    for (uint64_t m_base = uint64_t(blockIdx.y) * Tm; m_base < M;
+         m_base += uint64_t(gridDim.y) * Tm) {
+        if (tid < Tm) {
+            const uint64_t m_idx = m_base + tid;
+            if (m_idx < M) {
+                const uint64_t b = m_idx / hw_out;
+                const uint64_t rem_m = m_idx - b * hw_out;
+                const uint64_t oh = rem_m / out_w;
+                const uint64_t ow = rem_m - oh * out_w;
+                sMb[tid] = static_cast<uint32_t>(b);
+                sMoh[tid] = static_cast<uint32_t>(oh);
+                sMow[tid] = static_cast<uint32_t>(ow);
+            }
+        }
+        __syncthreads();
+
+        for (uint64_t n_base = uint64_t(blockIdx.x) * Tn; n_base < C_out;
+             n_base += uint64_t(gridDim.x) * Tn) {
+            float acc[8][4];
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                acc[r][0] = 0.0f; acc[r][1] = 0.0f; acc[r][2] = 0.0f; acc[r][3] = 0.0f;
+            }
+
+            const uint32_t kc = tid & 15u;
+            const uint32_t mr0_ld = tid >> 4;
+            const uint32_t kr_b = tid >> 4;
+            const uint32_t nc4_b = (tid & 15u) << 2;
+
+            for (uint64_t k_base = 0ULL; k_base < K; k_base += Tk) {
+                const uint64_t k_idx = k_base + kc;
+                uint64_t ky_d = 0, kx_d = 0, ic = 0;
+                const bool k_ok = k_idx < K;
+                if (k_ok) {
+                    const uint64_t ky = k_idx / kw_c;
+                    const uint64_t rem_k = k_idx - ky * kw_c;
+                    const uint64_t kx = rem_k / C_in;
+                    ic = rem_k - kx * C_in;
+                    ky_d = ky * dil_h;
+                    kx_d = kx * dil_w;
+                }
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                for (uint32_t p = 0u; p < 8u; ++p) {
+                    const uint32_t mr = mr0_ld + p * 16u;
+                    const uint64_t m_idx = m_base + mr;
+                    float val = 0.0f;
+                    if (k_ok && m_idx < M) {
+                        const uint64_t iy = uint64_t(sMoh[mr]) * stride_h + ky_d;
+                        const uint64_t ix = uint64_t(sMow[mr]) * stride_w + kx_d;
+                        if (iy >= pad_h && ix >= pad_w) {
+                            const uint64_t sy = iy - pad_h;
+                            const uint64_t sx = ix - pad_w;
+                            if (sy < H && sx < W) {
+                                val = x[((uint64_t(sMb[mr]) * H + sy) * W + sx) * C_in + ic];
+                            }
+                        }
+                    }
+                    sA[kc][mr] = val;
+                }
+
+                const uint64_t k_w = k_base + kr_b;
+                const uint64_t gn_b = n_base + nc4_b;
+                if (w_vec4 && gn_b + 4ULL <= C_out) {
+                    float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+                    if (k_w < K) {
+                        v = ldg4(reinterpret_cast<const float4 *>(weight + k_w * C_out + gn_b));
+                    }
+                    sB[kr_b][nc4_b + 0u] = v.x;
+                    sB[kr_b][nc4_b + 1u] = v.y;
+                    sB[kr_b][nc4_b + 2u] = v.z;
+                    sB[kr_b][nc4_b + 3u] = v.w;
+                } else {
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                    for (uint32_t c = 0u; c < 4u; ++c) {
+                        sB[kr_b][nc4_b + c] = (k_w < K && gn_b + c < C_out)
+                                                  ? weight[k_w * C_out + gn_b + c]
+                                                  : 0.0f;
+                    }
+                }
+                __syncthreads();
+
+                const uint32_t mr0 = ty << 3;
+                const uint32_t nc0 = tx << 2;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                for (uint32_t kk = 0u; kk < Tk; ++kk) {
+                    const float b0 = sB[kk][nc0 + 0u];
+                    const float b1 = sB[kk][nc0 + 1u];
+                    const float b2 = sB[kk][nc0 + 2u];
+                    const float b3 = sB[kk][nc0 + 3u];
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        const float ar = sA[kk][mr0 + r];
+                        acc[r][0] = fmaf(ar, b0, acc[r][0]);
+                        acc[r][1] = fmaf(ar, b1, acc[r][1]);
+                        acc[r][2] = fmaf(ar, b2, acc[r][2]);
+                        acc[r][3] = fmaf(ar, b3, acc[r][3]);
+                    }
+                }
+                __syncthreads();
+            }
+
+            const uint64_t gn0 = n_base + (tx << 2);
+            float bv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (bias) {
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    if (gn0 + c < C_out) bv[c] = bias[gn0 + c];
+                }
+            }
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                const uint64_t gm = m_base + (ty << 3) + r;
+                if (gm >= M) continue;
+                if (o_vec4 && gn0 + 4ULL <= C_out) {
+                    *reinterpret_cast<float4 *>(out + gm * C_out + gn0) = {
+                        acc[r][0] + bv[0], acc[r][1] + bv[1],
+                        acc[r][2] + bv[2], acc[r][3] + bv[3]};
+                } else {
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                    for (uint32_t c = 0u; c < 4u; ++c) {
+                        if (gn0 + c < C_out) out[gm * C_out + gn0 + c] = acc[r][c] + bv[c];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Native NDHWC 3D convolution CUDA kernel (`HE_CONV3D`) via shared-memory tiled implicit GEMM.
 // Supports arbitrary strides, padding, dilation, groups >= 1, optional bias, and F32/F16/BF16 storage.
 // Block = (16, 16) = 256 threads; tile = Tm(16) voxels x Tn(32) out channels x Tk(16) -> 0 spills.

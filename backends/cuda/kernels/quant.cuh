@@ -129,20 +129,71 @@ __device__ HEME_FORCEINLINE void qm_mma_m16n8k32_i8(
 }
 #endif
 
-// --- Fast Decode GEMV (M <= 3, K % 128 == 0, block = (32, 8)) ---
+// --- Fast Decode GEMV (M <= 3, K % 128 == 0, block = (32, 8), 2 rows/warp, templated ADtype) ---
 
-// Bandwidth-saturated 4-blocks-per-iteration decode GEMV for Q4_0, NF4, Q8_0, and W4A16_INT4.
-// Splits each 32-lane warp into 4x 8-lane sub-groups reading 4 contiguous quant blocks (128 K-elems)
-// with 128-bit float4 / 64-bit vectorized A loads and 4x fewer loop iterations & warp shuffles!
-template <uint32_t QuantMode>
+template <uint32_t ADtype>
+__device__ HEME_FORCEINLINE float4 qm_load_a4_t(const void * __restrict__ A, uint64_t idx4,
+                                                bool a_align) {
+    if constexpr (ADtype == HE_DTYPE_F32) {
+        if (a_align) return ldg4(reinterpret_cast<const float4 *>(A) + (idx4 >> 2));
+        const float *p = static_cast<const float *>(A) + idx4;
+        return {p[0], p[1], p[2], p[3]};
+    } else if constexpr (ADtype == HE_DTYPE_F16) {
+        if (a_align) return unpack4_f16_bf16<false>(ldg_u64(reinterpret_cast<const uint64_t *>(A) + (idx4 >> 2)));
+        const uint16_t *p = static_cast<const uint16_t *>(A) + idx4;
+        return {f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3])};
+    } else {
+        if (a_align) return unpack4_f16_bf16<true>(ldg_u64(reinterpret_cast<const uint64_t *>(A) + (idx4 >> 2)));
+        const uint16_t *p = static_cast<const uint16_t *>(A) + idx4;
+        return {bf16_to_f32(p[0]), bf16_to_f32(p[1]), bf16_to_f32(p[2]), bf16_to_f32(p[3])};
+    }
+}
+
+template <uint32_t ADtype>
+__device__ HEME_FORCEINLINE void qm_load_a2_t(const void * __restrict__ A, uint64_t idx2,
+                                              bool a_align, float &a0, float &a1) {
+    if constexpr (ADtype == HE_DTYPE_F32) {
+#ifdef __CUDACC__
+        if (a_align) {
+            const float2 v = __ldg(reinterpret_cast<const float2 *>(A) + (idx2 >> 1));
+            a0 = v.x; a1 = v.y;
+            return;
+        }
+#else
+        (void)a_align;
+#endif
+        const float *p = static_cast<const float *>(A) + idx2;
+        a0 = p[0]; a1 = p[1];
+    } else if constexpr (ADtype == HE_DTYPE_F16) {
+        if (a_align) {
+            unpack2_f16_bf16<false>(ldg_u32(reinterpret_cast<const uint32_t *>(A) + (idx2 >> 1)), a0, a1);
+            return;
+        }
+        const uint16_t *p = static_cast<const uint16_t *>(A) + idx2;
+        a0 = f16_to_f32(p[0]); a1 = f16_to_f32(p[1]);
+    } else {
+        if (a_align) {
+            unpack2_f16_bf16<true>(ldg_u32(reinterpret_cast<const uint32_t *>(A) + (idx2 >> 1)), a0, a1);
+            return;
+        }
+        const uint16_t *p = static_cast<const uint16_t *>(A) + idx2;
+        a0 = bf16_to_f32(p[0]); a1 = bf16_to_f32(p[1]);
+    }
+}
+
+// Bandwidth-saturated 4-blocks-per-iteration, 2-rows-per-warp decode GEMV for Q4_0, NF4, Q8_0,
+// and W4A16_INT4. Templated over ADtype (zero inner runtime dtype branches!), reuses A in registers
+// across 2 weight rows per warp, and unrolls 4x for maximum DRAM memory-level parallelism!
+template <uint32_t QuantMode, uint32_t ADtype>
 __global__ void qmatmul_gemv_fast_kernel(
     uint64_t M, uint64_t N, uint64_t K, uint64_t group_size,
-    uint32_t a_dtype, uint32_t out_dtype,
+    uint32_t out_dtype,
     const void * __restrict__ A,
     const uint8_t * __restrict__ W,
     const float * __restrict__ scales,
     void * __restrict__ Out) {
     static constexpr uint32_t Warps = 8;
+    static constexpr uint32_t RowsPerBlock = Warps * 2u;
     __shared__ float sNf4[QuantMode == HE_QUANT_W4A16_NF4 ? 16 : 1];
 #ifndef __CUDACC__
     __shared__ float host_fscratch[Warps * warp_size];
@@ -165,93 +216,163 @@ __global__ void qmatmul_gemv_fast_kernel(
                                           ? (K >> 1)
                                           : (n_blocks_k * 18ULL));
     const uint64_t num_groups = (QuantMode == HE_QUANT_W4A16_INT4) ? (K / group_size) : 1ULL;
-    const bool a_align16 = aligned16(A);
-    const bool a_align8 = aligned8(A);
-    const bool a_align4 = aligned4(A);
+    const bool a_align4 = (ADtype == HE_DTYPE_F32) ? aligned16(A) : aligned8(A);
+    const bool a_align2 = (ADtype == HE_DTYPE_F32) ? aligned8(A) : aligned4(A);
 
     for (uint64_t m = blockIdx.y; m < M; m += gridDim.y) {
         const uint64_t a_row = m * K;
-        for (uint64_t n_base = uint64_t(blockIdx.x) * Warps; n_base < N;
-             n_base += uint64_t(gridDim.x) * Warps) {
-            const uint64_t n = n_base + ty;
-            float acc = 0.0f;
-            if (n < N) {
-                const uint8_t *w_row = W + n * row_bytes;
+        for (uint64_t n_base = uint64_t(blockIdx.x) * RowsPerBlock; n_base < N;
+             n_base += uint64_t(gridDim.x) * RowsPerBlock) {
+            const uint64_t n0 = n_base + ty * 2u;
+            const uint64_t n1 = n0 + 1ULL;
+            const bool has0 = n0 < N;
+            const bool has1 = n1 < N;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            if (has0) {
+                const uint8_t *w0 = W + n0 * row_bytes;
+                const uint8_t *w1 = has1 ? (W + n1 * row_bytes) : w0;
                 if constexpr (QuantMode == HE_QUANT_Q4_0) {
                     const uint32_t boff = 2u + (lane8 << 1);
+#ifdef __CUDACC__
+#pragma unroll 4
+#endif
                     for (uint64_t blk = 0; blk < n_blocks_k; blk += 4ULL) {
-                        const uint8_t *p = w_row + (blk + sub) * 18ULL;
-                        const float d = qm_bcast_f16_scale_sub8(p, sub, lane8);
-                        const uint8_t b0 = p[boff];
-                        const uint8_t b1 = p[boff + 1u];
+                        const uint64_t blk_off = (blk + sub) * 18ULL;
                         const uint64_t k_lo = a_row + ((blk + sub) << 5) + (lane8 << 1);
                         float alo0, alo1, ahi0, ahi1;
-                        qm_load_a2(A, a_dtype, k_lo, a_align8, a_align4, alo0, alo1);
-                        qm_load_a2(A, a_dtype, k_lo + 16ULL, a_align8, a_align4, ahi0, ahi1);
-                        const float dot =
-                            fmaf(alo0, static_cast<float>(int(b0 & 0x0Fu) - 8),
-                            fmaf(alo1, static_cast<float>(int(b1 & 0x0Fu) - 8),
-                            fmaf(ahi0, static_cast<float>(int(b0 >> 4) - 8),
-                                 ahi1 * static_cast<float>(int(b1 >> 4) - 8))));
-                        acc = fmaf(dot, d, acc);
+                        qm_load_a2_t<ADtype>(A, k_lo, a_align2, alo0, alo1);
+                        qm_load_a2_t<ADtype>(A, k_lo + 16ULL, a_align2, ahi0, ahi1);
+
+                        const uint8_t *p0 = w0 + blk_off;
+                        const float d0 = qm_bcast_f16_scale_sub8(p0, sub, lane8);
+                        const uint16_t raw0 = load_u16_le(p0 + boff);
+                        const uint8_t b00 = static_cast<uint8_t>(raw0 & 0xFFu);
+                        const uint8_t b01 = static_cast<uint8_t>(raw0 >> 8);
+                        const float dot0 =
+                            fmaf(alo0, static_cast<float>(int(b00 & 0x0Fu) - 8),
+                            fmaf(alo1, static_cast<float>(int(b01 & 0x0Fu) - 8),
+                            fmaf(ahi0, static_cast<float>(int(b00 >> 4) - 8),
+                                 ahi1 * static_cast<float>(int(b01 >> 4) - 8))));
+                        acc0 = fmaf(dot0, d0, acc0);
+
+                        if (has1) {
+                            const uint8_t *p1 = w1 + blk_off;
+                            const float d1 = qm_bcast_f16_scale_sub8(p1, sub, lane8);
+                            const uint16_t raw1 = load_u16_le(p1 + boff);
+                            const uint8_t b10 = static_cast<uint8_t>(raw1 & 0xFFu);
+                            const uint8_t b11 = static_cast<uint8_t>(raw1 >> 8);
+                            const float dot1 =
+                                fmaf(alo0, static_cast<float>(int(b10 & 0x0Fu) - 8),
+                                fmaf(alo1, static_cast<float>(int(b11 & 0x0Fu) - 8),
+                                fmaf(ahi0, static_cast<float>(int(b10 >> 4) - 8),
+                                     ahi1 * static_cast<float>(int(b11 >> 4) - 8))));
+                            acc1 = fmaf(dot1, d1, acc1);
+                        }
                     }
                 } else if constexpr (QuantMode == HE_QUANT_W4A16_NF4) {
                     const uint32_t boff = 2u + (lane8 << 1);
+#ifdef __CUDACC__
+#pragma unroll 4
+#endif
                     for (uint64_t blk = 0; blk < n_blocks_k; blk += 4ULL) {
-                        const uint8_t *p = w_row + (blk + sub) * 18ULL;
-                        const float d = qm_bcast_f16_scale_sub8(p, sub, lane8);
-                        const uint8_t b0 = p[boff];
-                        const uint8_t b1 = p[boff + 1u];
+                        const uint64_t blk_off = (blk + sub) * 18ULL;
                         const uint64_t k0 = a_row + ((blk + sub) << 5) + (lane8 << 2);
-                        const float4 av = qm_load_a4(A, a_dtype, k0, a_align16, a_align8);
-                        const float dot =
-                            fmaf(av.x, sNf4[b0 & 0x0Fu],
-                            fmaf(av.y, sNf4[b0 >> 4],
-                            fmaf(av.z, sNf4[b1 & 0x0Fu],
-                                 av.w * sNf4[b1 >> 4])));
-                        acc = fmaf(dot, d, acc);
+                        const float4 av = qm_load_a4_t<ADtype>(A, k0, a_align4);
+
+                        const uint8_t *p0 = w0 + blk_off;
+                        const float d0 = qm_bcast_f16_scale_sub8(p0, sub, lane8);
+                        const uint16_t raw0 = load_u16_le(p0 + boff);
+                        const float dot0 =
+                            fmaf(av.x, sNf4[raw0 & 0x0Fu],
+                            fmaf(av.y, sNf4[(raw0 >> 4) & 0x0Fu],
+                            fmaf(av.z, sNf4[(raw0 >> 8) & 0x0Fu],
+                                 av.w * sNf4[(raw0 >> 12) & 0x0Fu])));
+                        acc0 = fmaf(dot0, d0, acc0);
+
+                        if (has1) {
+                            const uint8_t *p1 = w1 + blk_off;
+                            const float d1 = qm_bcast_f16_scale_sub8(p1, sub, lane8);
+                            const uint16_t raw1 = load_u16_le(p1 + boff);
+                            const float dot1 =
+                                fmaf(av.x, sNf4[raw1 & 0x0Fu],
+                                fmaf(av.y, sNf4[(raw1 >> 4) & 0x0Fu],
+                                fmaf(av.z, sNf4[(raw1 >> 8) & 0x0Fu],
+                                     av.w * sNf4[(raw1 >> 12) & 0x0Fu])));
+                            acc1 = fmaf(dot1, d1, acc1);
+                        }
                     }
                 } else if constexpr (QuantMode == HE_QUANT_Q8_0) {
                     const uint32_t qoff = 2u + (lane8 << 2);
+#ifdef __CUDACC__
+#pragma unroll 4
+#endif
                     for (uint64_t blk = 0; blk < n_blocks_k; blk += 4ULL) {
-                        const uint8_t *p = w_row + (blk + sub) * 34ULL;
-                        const float d = qm_bcast_f16_scale_sub8(p, sub, lane8);
-                        const int8_t q0 = static_cast<int8_t>(p[qoff + 0u]);
-                        const int8_t q1 = static_cast<int8_t>(p[qoff + 1u]);
-                        const int8_t q2 = static_cast<int8_t>(p[qoff + 2u]);
-                        const int8_t q3 = static_cast<int8_t>(p[qoff + 3u]);
+                        const uint64_t blk_off = (blk + sub) * 34ULL;
                         const uint64_t k0 = a_row + ((blk + sub) << 5) + (lane8 << 2);
-                        const float4 av = qm_load_a4(A, a_dtype, k0, a_align16, a_align8);
-                        const float dot =
-                            fmaf(av.x, static_cast<float>(q0),
-                            fmaf(av.y, static_cast<float>(q1),
-                            fmaf(av.z, static_cast<float>(q2),
-                                 av.w * static_cast<float>(q3))));
-                        acc = fmaf(dot, d, acc);
+                        const float4 av = qm_load_a4_t<ADtype>(A, k0, a_align4);
+
+                        const uint8_t *p0 = w0 + blk_off;
+                        const float d0 = qm_bcast_f16_scale_sub8(p0, sub, lane8);
+                        const uint16_t lo0 = load_u16_le(p0 + qoff);
+                        const uint16_t hi0 = load_u16_le(p0 + qoff + 2u);
+                        const float dot0 =
+                            fmaf(av.x, static_cast<float>(static_cast<int8_t>(lo0 & 0xFFu)),
+                            fmaf(av.y, static_cast<float>(static_cast<int8_t>(lo0 >> 8)),
+                            fmaf(av.z, static_cast<float>(static_cast<int8_t>(hi0 & 0xFFu)),
+                                 av.w * static_cast<float>(static_cast<int8_t>(hi0 >> 8)))));
+                        acc0 = fmaf(dot0, d0, acc0);
+
+                        if (has1) {
+                            const uint8_t *p1 = w1 + blk_off;
+                            const float d1 = qm_bcast_f16_scale_sub8(p1, sub, lane8);
+                            const uint16_t lo1 = load_u16_le(p1 + qoff);
+                            const uint16_t hi1 = load_u16_le(p1 + qoff + 2u);
+                            const float dot1 =
+                                fmaf(av.x, static_cast<float>(static_cast<int8_t>(lo1 & 0xFFu)),
+                                fmaf(av.y, static_cast<float>(static_cast<int8_t>(lo1 >> 8)),
+                                fmaf(av.z, static_cast<float>(static_cast<int8_t>(hi1 & 0xFFu)),
+                                     av.w * static_cast<float>(static_cast<int8_t>(hi1 >> 8)))));
+                            acc1 = fmaf(dot1, d1, acc1);
+                        }
                     }
                 } else {
-                    const float *sc_row = scales + n * num_groups;
+                    const float *sc0_row = scales + n0 * num_groups;
+                    const float *sc1_row = has1 ? (scales + n1 * num_groups) : sc0_row;
                     for (uint64_t g = 0; g < num_groups; ++g) {
-                        const float sc = sc_row[g];
+                        const float sc0 = sc0_row[g];
+                        const float sc1 = sc1_row[g];
                         const uint64_t k_start = g * group_size;
                         const uint64_t k_end = k_start + group_size;
-                        float g_acc = 0.0f;
+                        float g0 = 0.0f, g1 = 0.0f;
+#ifdef __CUDACC__
+#pragma unroll 4
+#endif
                         for (uint64_t k = k_start + (tx << 2); k < k_end; k += 128ULL) {
-                            const uint8_t b0 = w_row[(k >> 1) + 0ULL];
-                            const uint8_t b1 = w_row[(k >> 1) + 1ULL];
-                            const float4 av = qm_load_a4(A, a_dtype, a_row + k, a_align16, a_align8);
-                            g_acc = fmaf(av.x, static_cast<float>(int(b0 & 0x0Fu) - 8), g_acc);
-                            g_acc = fmaf(av.y, static_cast<float>(int(b0 >> 4) - 8), g_acc);
-                            g_acc = fmaf(av.z, static_cast<float>(int(b1 & 0x0Fu) - 8), g_acc);
-                            g_acc = fmaf(av.w, static_cast<float>(int(b1 >> 4) - 8), g_acc);
+                            const float4 av = qm_load_a4_t<ADtype>(A, a_row + k, a_align4);
+                            const uint16_t raw0 = load_u16_le(w0 + (k >> 1));
+                            g0 = fmaf(av.x, static_cast<float>(int(raw0 & 0x0Fu) - 8), g0);
+                            g0 = fmaf(av.y, static_cast<float>(int((raw0 >> 4) & 0x0Fu) - 8), g0);
+                            g0 = fmaf(av.z, static_cast<float>(int((raw0 >> 8) & 0x0Fu) - 8), g0);
+                            g0 = fmaf(av.w, static_cast<float>(int((raw0 >> 12) & 0x0Fu) - 8), g0);
+                            if (has1) {
+                                const uint16_t raw1 = load_u16_le(w1 + (k >> 1));
+                                g1 = fmaf(av.x, static_cast<float>(int(raw1 & 0x0Fu) - 8), g1);
+                                g1 = fmaf(av.y, static_cast<float>(int((raw1 >> 4) & 0x0Fu) - 8), g1);
+                                g1 = fmaf(av.z, static_cast<float>(int((raw1 >> 8) & 0x0Fu) - 8), g1);
+                                g1 = fmaf(av.w, static_cast<float>(int((raw1 >> 12) & 0x0Fu) - 8), g1);
+                            }
                         }
-                        acc = fmaf(g_acc, sc, acc);
+                        acc0 = fmaf(g0, sc0, acc0);
+                        acc1 = fmaf(g1, sc1, acc1);
                     }
                 }
             }
-            const float sum = combine_subwarp<float, false, warp_size>(acc, host_fscratch);
-            if (n < N && tx == 0u) {
-                store_f32_as_scalar(Out, out_dtype, m * N + n, sum);
+            const float sum0 = combine_subwarp<float, false, warp_size>(acc0, host_fscratch);
+            const float sum1 = combine_subwarp<float, false, warp_size>(acc1, host_fscratch);
+            if (tx == 0u) {
+                if (has0) store_f32_as_scalar(Out, out_dtype, m * N + n0, sum0);
+                if (has1) store_f32_as_scalar(Out, out_dtype, m * N + n1, sum1);
             }
         }
     }
@@ -833,7 +954,199 @@ __global__ void qmatmul_w8a8_dp4a_gemm_kernel(
 
 // --- High-Throughput 64x64x32 Quantized GEMM Kernels (FP32, FP16/BF16 Tensor Core, INT8 Tensor Core) ---
 
-// Pure FP32 64x64x32 4x4 register-tiled dequant-in-SMEM GEMM for M >= 16 and K % 32 == 0.
+// Pure FP32 32x64x32 4x4 register-tiled dequant-in-SMEM GEMM for 16 <= M < 128 and K % 32 == 0.
+// Doubles block parallelism vs 64x64 (128 blocks for M=64, N=4096 -> eliminates T4 wave quantization),
+// uses 12.5 KB SMEM (5 blocks/SM), direct float4 A loads (zero dtype branches), exact FP32, 0 spills.
+template <uint32_t QuantMode>
+__global__ void qmatmul_f32_32x64_gemm_kernel(
+    uint64_t M, uint64_t N, uint64_t K, uint64_t group_size,
+    uint32_t out_dtype,
+    const float * __restrict__ A,
+    const uint8_t * __restrict__ W,
+    const float * __restrict__ scales,
+    void * __restrict__ Out) {
+    static constexpr uint32_t Tm = 32;
+    static constexpr uint32_t Tn = 64;
+    static constexpr uint32_t Tk = 32;
+
+    __shared__ float sA[Tk][Tm + 1];
+    __shared__ float sB[Tk][Tn + 1];
+    __shared__ float sNf4[QuantMode == HE_QUANT_W4A16_NF4 ? 16 : 1];
+
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
+    const uint32_t tid = ty * 16u + tx; // 0..127
+    const uint32_t warp_id = tid >> 5;  // 0..3
+    const uint32_t lane = tid & 31u;    // 0..31
+
+    if constexpr (QuantMode == HE_QUANT_W4A16_NF4) {
+        if (tid < 16u) sNf4[tid] = nf4_dequant_nibble(static_cast<uint8_t>(tid));
+        __syncthreads();
+    }
+
+    const uint64_t n_blocks_k = K >> 5;
+    const uint64_t row_bytes = (QuantMode == HE_QUANT_Q8_0)
+                                   ? (n_blocks_k * 34ULL)
+                                   : ((QuantMode == HE_QUANT_W4A16_INT4)
+                                          ? (K >> 1)
+                                          : (n_blocks_k * 18ULL));
+    const uint64_t num_groups = (QuantMode == HE_QUANT_W4A16_INT4) ? (K / group_size) : 1ULL;
+    const uint64_t blks_per_grp = (QuantMode == HE_QUANT_W4A16_INT4) ? (group_size >> 5) : 1ULL;
+    const bool a_align16 = aligned16(A);
+    const bool o_f32_vec4 = (out_dtype == HE_DTYPE_F32) && ((N & 3ULL) == 0ULL) && aligned16(Out);
+
+    const uint32_t q4_off = 2u + (lane & 15u);
+    const bool q4_hi = lane >= 16u;
+    const uint32_t nf4_off = 2u + (lane >> 1);
+    const bool nf4_odd = (lane & 1u) != 0u;
+    const uint32_t int4_off = lane >> 1;
+
+    for (uint64_t m_base = uint64_t(blockIdx.y) * Tm; m_base < M;
+         m_base += uint64_t(gridDim.y) * Tm) {
+        for (uint64_t n_base = uint64_t(blockIdx.x) * Tn; n_base < N;
+             n_base += uint64_t(gridDim.x) * Tn) {
+            float acc[4][4];
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+            for (uint32_t r = 0; r < 4u; ++r) {
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                for (uint32_t c = 0; c < 4u; ++c) acc[r][c] = 0.0f;
+            }
+
+            uint64_t g_idx = 0;
+            uint64_t g_rem = blks_per_grp;
+
+            for (uint64_t blk = 0; blk < n_blocks_k; ++blk) {
+                const uint64_t k_base = blk << 5;
+
+                // 128 threads load sA[32][32] = 256 float4s (2 float4/thread).
+                const uint32_t a_r0 = tid >> 3;        // 0..15
+                const uint32_t a_c4 = (tid & 7u) << 2; // 0, 4, ..., 28
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                for (uint32_t h = 0; h < 2u; ++h) {
+                    const uint32_t mr = a_r0 + h * 16u;
+                    const uint64_t gm = m_base + mr;
+                    float4 av = {0.0f, 0.0f, 0.0f, 0.0f};
+                    if (gm < M) {
+                        const float *pa = A + gm * K + k_base + a_c4;
+                        av = a_align16 ? ldg4(reinterpret_cast<const float4 *>(pa))
+                                       : float4{pa[0], pa[1], pa[2], pa[3]};
+                    }
+                    sA[a_c4 + 0u][mr] = av.x;
+                    sA[a_c4 + 1u][mr] = av.y;
+                    sA[a_c4 + 2u][mr] = av.z;
+                    sA[a_c4 + 3u][mr] = av.w;
+                }
+
+                // 4 warps dequantize 16 rows each -> 64 rows x 32 elems into sB[32][64].
+#ifdef __CUDACC__
+#pragma unroll 4
+#endif
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    const uint32_t nr = warp_id * 16u + j;
+                    const uint64_t gn = n_base + nr;
+                    float wv = 0.0f;
+                    if (gn < N) {
+                        if constexpr (QuantMode == HE_QUANT_Q4_0) {
+                            const uint8_t *p = W + gn * row_bytes + blk * 18ULL;
+                            const float d = qm_bcast_f16_scale(p, lane);
+                            const uint8_t packed = p[q4_off];
+                            const int nib = (q4_hi ? (packed >> 4) : (packed & 0x0Fu)) - 8;
+                            wv = static_cast<float>(nib) * d;
+                        } else if constexpr (QuantMode == HE_QUANT_W4A16_NF4) {
+                            const uint8_t *p = W + gn * row_bytes + blk * 18ULL;
+                            const float d = qm_bcast_f16_scale(p, lane);
+                            const uint8_t packed = p[nf4_off];
+                            const uint32_t nib = nf4_odd ? (packed >> 4) : (packed & 0x0Fu);
+                            wv = sNf4[nib] * d;
+                        } else if constexpr (QuantMode == HE_QUANT_Q8_0) {
+                            const uint8_t *p = W + gn * row_bytes + blk * 34ULL;
+                            const float d = qm_bcast_f16_scale(p, lane);
+                            wv = static_cast<float>(static_cast<int8_t>(p[2u + lane])) * d;
+                        } else {
+                            const uint8_t *p = W + gn * row_bytes + (blk << 4);
+                            const uint8_t packed = p[int4_off];
+                            const int nib = (nf4_odd ? (packed >> 4) : (packed & 0x0Fu)) - 8;
+                            const float sc = scales[gn * num_groups + g_idx];
+                            wv = static_cast<float>(nib) * sc;
+                        }
+                    }
+                    sB[lane][nr] = wv;
+                }
+                __syncthreads();
+
+                const uint32_t mr0 = ty << 2;
+                const uint32_t nr0 = tx << 2;
+#ifdef __CUDACC__
+#pragma unroll 8
+#endif
+                for (uint32_t kk = 0; kk < Tk; ++kk) {
+                    const float a0 = sA[kk][mr0 + 0u];
+                    const float a1 = sA[kk][mr0 + 1u];
+                    const float a2 = sA[kk][mr0 + 2u];
+                    const float a3 = sA[kk][mr0 + 3u];
+                    const float b0 = sB[kk][nr0 + 0u];
+                    const float b1 = sB[kk][nr0 + 1u];
+                    const float b2 = sB[kk][nr0 + 2u];
+                    const float b3 = sB[kk][nr0 + 3u];
+                    acc[0][0] = fmaf(a0, b0, acc[0][0]);
+                    acc[0][1] = fmaf(a0, b1, acc[0][1]);
+                    acc[0][2] = fmaf(a0, b2, acc[0][2]);
+                    acc[0][3] = fmaf(a0, b3, acc[0][3]);
+                    acc[1][0] = fmaf(a1, b0, acc[1][0]);
+                    acc[1][1] = fmaf(a1, b1, acc[1][1]);
+                    acc[1][2] = fmaf(a1, b2, acc[1][2]);
+                    acc[1][3] = fmaf(a1, b3, acc[1][3]);
+                    acc[2][0] = fmaf(a2, b0, acc[2][0]);
+                    acc[2][1] = fmaf(a2, b1, acc[2][1]);
+                    acc[2][2] = fmaf(a2, b2, acc[2][2]);
+                    acc[2][3] = fmaf(a2, b3, acc[2][3]);
+                    acc[3][0] = fmaf(a3, b0, acc[3][0]);
+                    acc[3][1] = fmaf(a3, b1, acc[3][1]);
+                    acc[3][2] = fmaf(a3, b2, acc[3][2]);
+                    acc[3][3] = fmaf(a3, b3, acc[3][3]);
+                }
+                __syncthreads();
+
+                if constexpr (QuantMode == HE_QUANT_W4A16_INT4) {
+                    if (--g_rem == 0ULL) {
+                        g_rem = blks_per_grp;
+                        ++g_idx;
+                    }
+                }
+            }
+
+            const uint64_t gn0 = n_base + (tx << 2);
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+            for (uint32_t r = 0; r < 4u; ++r) {
+                const uint64_t gm = m_base + (ty << 2) + r;
+                if (gm >= M) continue;
+                if (o_f32_vec4 && gn0 + 4ULL <= N) {
+                    *reinterpret_cast<float4 *>(static_cast<float *>(Out) + gm * N + gn0) =
+                        {acc[r][0], acc[r][1], acc[r][2], acc[r][3]};
+                } else {
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        if (gn0 + c < N) {
+                            store_f32_as_scalar(Out, out_dtype, gm * N + gn0 + c, acc[r][c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Pure FP32 64x64x32 4x4 register-tiled dequant-in-SMEM GEMM for M >= 128 and K % 32 == 0.
 // Preserves exact FP32 accumulation precision (zero FP16 input rounding) while reusing each
 // dequantized 32-element quant block across 64 rows of A (64x less weight HBM traffic!).
 // Block = (16, 16) = 256 threads, 16.6 KB SMEM, ~42 regs, 0 spills.

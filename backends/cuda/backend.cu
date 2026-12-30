@@ -648,9 +648,7 @@ struct Cuda {
         }
         if (s.op == HE_TOPK_INDICES) {
             if (s.inner == 1 && s.cols >= 32 && s.cols <= 1024) {
-                const dim3 block(warp_size, 4);
-                const unsigned blocks = grid_size((s.rows + 3ULL) / 4ULL);
-                topk_indices_warp_smem_kernel<<<blocks, block, 0, st>>>(
+                topk_indices_reg4_kernel<<<grid_size(s.rows), block_size, 0, st>>>(
                     s.rows, s.cols, s.left[0], s.flags != 0, a, out);
                 return status(cudaGetLastError());
             }
@@ -1131,10 +1129,21 @@ struct Cuda {
                 const size_t saved_tasks = state.tasks.size();
                 if (try_fuse_next(state, i)) {
                     bool safe = true;
-                    for (size_t tk = saved_tasks; tk < state.tasks.size(); ++tk) {
-                        if (!state.pool_task_safe(state.tasks[tk])) {
-                            safe = false;
-                            break;
+                    for (size_t tk = saved_tasks; tk < state.tasks.size() && safe; ++tk) {
+                        if (!state.pool_task_safe(state.tasks[tk])) safe = false;
+                    }
+                    for (size_t t1 = saved_tasks; t1 < state.tasks.size() && safe; ++t1) {
+                        for (size_t t2 = t1 + 1; t2 < state.tasks.size() && safe; ++t2) {
+                            for (uint64_t w : state.tasks[t1].writes) {
+                                if (state.elided_slots[w]) continue;
+                                for (uint64_t r : state.tasks[t2].reads) {
+                                    if (r != w && ScheduleState::ranges_overlap(slots[w], slots[r])) {
+                                        safe = false;
+                                        break;
+                                    }
+                                }
+                                if (!safe) break;
+                            }
                         }
                     }
                     if (safe) continue;

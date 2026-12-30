@@ -314,31 +314,27 @@ class CublasLtEngine {
                 const bool try_custom = custom_small_eligible(key);
                 if (!capturing && safe_out && (nres > 1 || try_custom) &&
                     flops_half <= 200ULL * 1024 * 1024 * 1024) {
-                    const int to_try = nres < max_algos ? nres : max_algos;
-                    const int warmups = flops_half > 256ULL * 1024 * 1024 ? 1 : 2;
-                    const int reps = flops_half > 2ULL * 1024 * 1024 * 1024 ? 2
-                                     : (flops_half > 256ULL * 1024 * 1024 ? 3
-                                        : (flops_half > 8ULL * 1024 * 1024 ? 4 : 8));
+                    const int to_try = nres < 6 ? nres : 6;
+                    const int warmups = flops_half > 256ULL * 1024 * 1024 ? 2 : 3;
+                    const int reps = flops_half > 2ULL * 1024 * 1024 * 1024 ? 3
+                                     : (flops_half > 256ULL * 1024 * 1024 ? 4
+                                        : (flops_half > 8ULL * 1024 * 1024 ? 6 : 8));
                     cudaEvent_t e0 = nullptr, e1 = nullptr;
                     if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
                         const float alpha = 1.0f;
                         const float beta = key.add_c ? 1.0f : 0.0f;
                         const void *c_arg = key.add_c ? c_ptr : out;
-                        float best_ms = 1e30f;
-                        for (int idx = 0; idx < to_try; ++idx) {
-                            if (res[idx].state != CUBLAS_STATUS_SUCCESS) continue;
-                            bool ok = true;
+                        auto time_lt = [&](int idx, float &ms_out) -> bool {
+                            if (res[idx].state != CUBLAS_STATUS_SUCCESS) return false;
                             for (int w = 0; w < warmups; ++w) {
                                 if (cublasLtMatmul(handle, entry.desc, &alpha, b, entry.lB,
                                                    a, entry.lA, &beta, c_arg, entry.lC,
                                                    out, entry.lC, &res[idx].algo,
                                                    workspaces[stream_idx], ws_cap, stream) !=
                                     CUBLAS_STATUS_SUCCESS) {
-                                    ok = false;
-                                    break;
+                                    return false;
                                 }
                             }
-                            if (!ok) continue;
                             cudaEventRecord(e0, stream);
                             for (int r = 0; r < reps; ++r) {
                                 cublasLtMatmul(handle, entry.desc, &alpha, b, entry.lB,
@@ -347,10 +343,25 @@ class CublasLtEngine {
                                                workspaces[stream_idx], ws_cap, stream);
                             }
                             cudaEventRecord(e1, stream);
-                            if (cudaEventSynchronize(e1) == cudaSuccess) {
-                                float ms = 0.0f;
-                                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
-                                    best_ms = ms;
+                            return cudaEventSynchronize(e1) == cudaSuccess &&
+                                   cudaEventElapsedTime(&ms_out, e0, e1) == cudaSuccess;
+                        };
+
+                        // Warm up GPU boost clocks on heuristic #0 before measuring any candidate.
+                        float base_ms = 1e30f;
+                        if (time_lt(0, base_ms)) {
+                            float second_base = 1e30f;
+                            if (time_lt(0, second_base) && second_base < base_ms) base_ms = second_base;
+                        }
+                        float best_ms = base_ms;
+                        for (int idx = 1; idx < to_try; ++idx) {
+                            float ms = 0.0f;
+                            if (time_lt(idx, ms) && ms < best_ms * 0.96f) {
+                                // Confirm challenger beats heuristic #0 in a back-to-back re-check.
+                                float re_base = 0.0f, re_cand = 0.0f;
+                                if (time_lt(0, re_base) && time_lt(idx, re_cand) &&
+                                    re_cand < re_base * 0.96f && re_cand < best_ms) {
+                                    best_ms = re_cand;
                                     best = idx;
                                 }
                             }
@@ -367,7 +378,8 @@ class CublasLtEngine {
                             if (cudaGetLastError() == cudaSuccess &&
                                 cudaEventSynchronize(e1) == cudaSuccess) {
                                 float ms = 0.0f;
-                                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
+                                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess &&
+                                    ms < best_ms * 0.96f) {
                                     entry.use_custom_small = true;
                                 }
                             } else {

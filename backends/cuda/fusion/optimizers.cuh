@@ -186,10 +186,13 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
         }
         if (nmatch > 0) {
             const auto &f = matches[0];
+            auto is_ext = [&](uint64_t slot) {
+                return slot < i || st.slots[slot].spec.op == HE_LEAF;
+            };
             if (m.a1 != f.a1 || m.a2 != f.a2 || m.b1 != f.b1 || m.b2 != f.b2 ||
                 m.c1 != f.c1 || m.c2 != f.c2 || m.eps != f.eps || m.lr != f.lr ||
                 m.has_wd != f.has_wd || (m.has_wd && m.wd != f.wd) ||
-                m.grad >= i || m.m_in >= i || m.v_in >= i || m.w_in >= i) {
+                !is_ext(m.grad) || !is_ext(m.m_in) || !is_ext(m.v_in) || !is_ext(m.w_in)) {
                 break;
             }
         }
@@ -370,8 +373,11 @@ inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
         if (!match_sgd_step_at(st, cur, m)) break;
         if (nmatch > 0) {
             const auto &f = matches[0];
+            auto is_ext = [&](uint64_t slot) {
+                return slot < i || st.slots[slot].spec.op == HE_LEAF;
+            };
             if (m.has_mom != f.has_mom || m.lr != f.lr || (m.has_mom && m.beta != f.beta) ||
-                m.grad >= i || m.w_in >= i || (m.has_mom && m.m_in >= i)) {
+                !is_ext(m.grad) || !is_ext(m.w_in) || (m.has_mom && !is_ext(m.m_in))) {
                 break;
             }
         }

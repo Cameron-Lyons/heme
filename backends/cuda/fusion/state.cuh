@@ -495,9 +495,12 @@ struct ScheduleState {
                     matched_fwd_only = true;
                 }
             }
-            if (!matched_fwd_only && full_fusion) {
-                // Joint FlashAttention forward + backward matcher (works for BOTH g.train_step()
-                // AND g.backward(loss) + g.forward() F32 schedules)!
+            const bool simt_bwd_profitable =
+                training ||
+                (lt && lt->uses_low_precision_cast() ? (Tk >= 1024) : (Tk >= 512));
+            if (!matched_fwd_only && full_fusion && simt_bwd_profitable) {
+                // Joint FlashAttention forward + backward matcher (always active in training mode,
+                // and for long-sequence g.backward(loss)+g.forward() where O(T^2) memory dominates).
                 // Forward intermediates i, n_sc, [masked_slot], ls_slot must be dead after exp_slot,
                 // and exp_slot (probs) must only be consumed by hd_slot and the matching backward block.
                 if (!dead_after(i, exp_slot) || !dead_after(n_sc, exp_slot) ||
@@ -696,9 +699,9 @@ struct ScheduleState {
     }
 
     // In pooled schedules, verify no actually-written output buffer overlaps any read input
-    // or another live written output buffer inside a multi-op fused task.
+    // or another live written output buffer inside a fused task.
     bool pool_task_safe(const FusedTask &task) const {
-        if (!pool_active || task.writes.size() <= 1) return true;
+        if (!pool_active) return true;
         for (size_t wi = 0; wi < task.writes.size(); ++wi) {
             const uint64_t w = task.writes[wi];
             if (elided_slots[w]) continue;
