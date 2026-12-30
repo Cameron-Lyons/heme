@@ -1,4 +1,4 @@
-// Per-key CUDA Graph warm-up, thread-local capture, and replay cache.
+// Per-key CUDA Graph warm-up, thread-local capture, and MRU/LRU replay cache.
 #pragma once
 
 #include "../common/engine.hpp"
@@ -10,7 +10,7 @@ namespace heme {
 // First execution warms the stream; second execution attempts capture and falls
 // back to eager replay permanently if capture is unsupported for that key.
 class GraphCache {
-    static constexpr size_t max_entries = 16;
+    static constexpr size_t max_entries = 64;
 
     enum State : uint8_t {
         Warmed = 1,
@@ -27,6 +27,13 @@ class GraphCache {
     Entry entries[max_entries]{};
     size_t count = 0;
 
+    void promote_mru(size_t idx) {
+        if (idx == 0) return;
+        Entry cur = entries[idx];
+        for (size_t j = idx; j > 0; --j) entries[j] = entries[j - 1];
+        entries[0] = cur;
+    }
+
 public:
     void destroy() {
         for (size_t i = 0; i < count; ++i) {
@@ -40,20 +47,29 @@ public:
 
     template <class Fn>
     int replay(cudaStream_t stream, ReplayKey key, Fn &&fn) {
-        Entry *entry = nullptr;
+        size_t hit = count;
         for (size_t i = 0; i < count; ++i) {
             if (entries[i].key == key) {
-                entry = &entries[i];
+                hit = i;
                 break;
             }
         }
-        if (!entry) {
+        if (hit == count) {
             HE_TRY(fn());
-            if (count < max_entries) {
-                entries[count++] = Entry{key, nullptr, Warmed};
+            if (count == max_entries) {
+                if (entries[max_entries - 1].exec) {
+                    cudaGraphExecDestroy(entries[max_entries - 1].exec);
+                    entries[max_entries - 1].exec = nullptr;
+                }
+                --count;
             }
+            for (size_t j = count; j > 0; --j) entries[j] = entries[j - 1];
+            entries[0] = Entry{key, nullptr, Warmed};
+            ++count;
             return HE_OK;
         }
+        promote_mru(hit);
+        Entry *entry = &entries[0];
         if (entry->state == Captured) {
             return status(cudaGraphLaunch(entry->exec, stream));
         }

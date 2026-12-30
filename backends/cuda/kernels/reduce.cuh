@@ -1,11 +1,12 @@
-// Contiguous, two-stage, and strided sum/mean reduction CUDA kernels.
+// Contiguous, two-stage, strided sum/mean, and vectorized extended reduction CUDA kernels.
+// Uses native 1/2-rate FP64 on A100/H100 (sm_80/sm_90) and 4-way ILP double-single on sm_75/89/120.
 #pragma once
 
 #include "common.cuh"
 
 namespace heme {
 
-// --- Sum and mean reductions (4-way ILP FP32 double-single with exact double overflow fallback) ---
+// --- Sum and mean reductions ---
 
 __global__ void reduce_kernel(HemeSpec spec, const float * __restrict__ x, float * __restrict__ out) {
     __shared__ DS scratch[scratch_size];
@@ -14,6 +15,31 @@ __global__ void reduce_kernel(HemeSpec spec, const float * __restrict__ x, float
     const uint64_t inner = spec.inner;
     const bool vec4 = inner == 1 && (cols & 3) == 0 && aligned16(x);
     for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
+        if constexpr (fast_fp64_arch) {
+            double dlocal = 0.0;
+            if (vec4) {
+                const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
+                const uint64_t quads = cols >> 2;
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                for (uint64_t j = threadIdx.x; j < quads; j += blockDim.x) {
+                    const float4 v = ldg4(&src[j]);
+                    s0 += double(v.x); s1 += double(v.y);
+                    s2 += double(v.z); s3 += double(v.w);
+                }
+                dlocal = (s0 + s1) + (s2 + s3);
+            } else if (inner == 1) {
+                const float *src = x + row * cols;
+                for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) dlocal += double(src[j]);
+            } else {
+                const uint64_t start = row_start(spec, row);
+                for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+                    dlocal += double(x[start + j * inner]);
+            }
+            const double dsum = combine_block<double, false>(dlocal, dscratch);
+            if (!threadIdx.x)
+                out[row] = static_cast<float>(spec.op == HE_SUM ? dsum : dsum / double(cols));
+            continue;
+        }
         DS local = {0.0f, 0.0f};
         if (vec4) {
             const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
@@ -57,7 +83,7 @@ __global__ void reduce_kernel(HemeSpec spec, const float * __restrict__ x, float
     }
 }
 
-// Zero-barrier multi-warp contiguous float4 reduction with 4-way ILP DS accumulation.
+// Zero-barrier multi-warp contiguous float4 reduction.
 // blockDim = (32, Warps), one warp per row.
 __global__ void reduce_warp_vec4_kernel(uint64_t rows, uint64_t quads, bool is_mean,
                                         const float * __restrict__ x, float * __restrict__ out) {
@@ -74,6 +100,22 @@ __global__ void reduce_warp_vec4_kernel(uint64_t rows, uint64_t quads, bool is_m
          base_row += uint64_t(gridDim.x) * blockDim.y) {
         const uint64_t row = base_row + threadIdx.y;
         const bool active = row < rows;
+        if constexpr (fast_fp64_arch) {
+            double dlocal = 0.0;
+            if (active) {
+                const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                for (uint64_t j = threadIdx.x; j < quads; j += warp_size) {
+                    const float4 v = ldg4(&src[j]);
+                    s0 += double(v.x); s1 += double(v.y);
+                    s2 += double(v.z); s3 += double(v.w);
+                }
+                dlocal = (s0 + s1) + (s2 + s3);
+            }
+            const double dsum = combine_subwarp<double, false, warp_size>(dlocal, host_dscratch);
+            if (active && threadIdx.x == 0) out[row] = static_cast<float>(dsum * inv_cols);
+            continue;
+        }
         DS local = {0.0f, 0.0f};
         if (active) {
             const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
@@ -122,6 +164,28 @@ __global__ void reduce_part_kernel(const float * __restrict__ x, double * __rest
     const uint64_t row = blockIdx.y;
     const uint64_t part = blockIdx.x;
     const bool vec4 = (cols & 3) == 0 && aligned16(x);
+    if constexpr (fast_fp64_arch) {
+        double dlocal = 0.0;
+        const uint64_t stride = parts * blockDim.x;
+        if (vec4) {
+            const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
+            const uint64_t quads = cols >> 2;
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            for (uint64_t j = part * blockDim.x + threadIdx.x; j < quads; j += stride) {
+                const float4 v = ldg4(&src[j]);
+                s0 += double(v.x); s1 += double(v.y);
+                s2 += double(v.z); s3 += double(v.w);
+            }
+            dlocal = (s0 + s1) + (s2 + s3);
+        } else {
+            const float *src = x + row * cols;
+            for (uint64_t j = part * blockDim.x + threadIdx.x; j < cols; j += stride)
+                dlocal += double(src[j]);
+        }
+        const double dsum = combine_block<double, false>(dlocal, dscratch);
+        if (!threadIdx.x) partial[row * parts + part] = dsum;
+        return;
+    }
     DS local = {0.0f, 0.0f};
     if (vec4) {
         const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
@@ -176,12 +240,17 @@ __global__ void reduce_strided_1d_kernel(HemeSpec spec, const float * __restrict
         float *dst = out + outer * inner;
         for (uint64_t col = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; col < inner;
              col += uint64_t(gridDim.x) * blockDim.x) {
-            DS sum = {0.0f, 0.0f};
-            for (uint64_t j = 0; j < cols; ++j) sum = ds_add_f(sum, plane[j * inner + col]);
-            double val = ds_to_double(sum);
-            if (!isfinite(sum.hi)) {
-                val = 0.0;
-                for (uint64_t j = 0; j < cols; ++j) val += plane[j * inner + col];
+            double val = 0.0;
+            if constexpr (fast_fp64_arch) {
+                for (uint64_t j = 0; j < cols; ++j) val += double(plane[j * inner + col]);
+            } else {
+                DS sum = {0.0f, 0.0f};
+                for (uint64_t j = 0; j < cols; ++j) sum = ds_add_f(sum, plane[j * inner + col]);
+                val = ds_to_double(sum);
+                if (!isfinite(sum.hi)) {
+                    val = 0.0;
+                    for (uint64_t j = 0; j < cols; ++j) val += plane[j * inner + col];
+                }
             }
             dst[col] = static_cast<float>(spec.op == HE_SUM ? val : val / double(cols));
         }
@@ -377,9 +446,19 @@ __global__ void reduce_minmax_kernel(HemeSpec spec, const float * __restrict__ x
     const bool is_max = spec.op == HE_REDUCE_MAX;
     const uint64_t cols = spec.cols;
     const uint64_t inner = spec.inner;
+    const bool vec4 = inner == 1 && (cols & 3) == 0 && aligned16(x);
     for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
         OptFloat local{0.0f, 0};
-        if (inner == 1) {
+        if (vec4) {
+            const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
+            const uint64_t quads = cols >> 2;
+            for (uint64_t j = threadIdx.x; j < quads; j += blockDim.x) {
+                const float4 v = ldg4(&src[j]);
+                const OptFloat a = combine_minmax(OptFloat{v.x, 1}, OptFloat{v.y, 1}, is_max);
+                const OptFloat b = combine_minmax(OptFloat{v.z, 1}, OptFloat{v.w, 1}, is_max);
+                local = combine_minmax(local, combine_minmax(a, b, is_max), is_max);
+            }
+        } else if (inner == 1) {
             const float *src = x + row * cols;
             for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
                 local = combine_minmax(local, OptFloat{src[j], 1}, is_max);
@@ -400,9 +479,17 @@ __global__ void reduce_prod_kernel(HemeSpec spec, const float * __restrict__ x,
     __shared__ double scratch[scratch_size];
     const uint64_t cols = spec.cols;
     const uint64_t inner = spec.inner;
+    const bool vec4 = inner == 1 && (cols & 3) == 0 && aligned16(x);
     for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
         double local = 1.0;
-        if (inner == 1) {
+        if (vec4) {
+            const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
+            const uint64_t quads = cols >> 2;
+            for (uint64_t j = threadIdx.x; j < quads; j += blockDim.x) {
+                const float4 v = ldg4(&src[j]);
+                local *= (double(v.x) * double(v.y)) * (double(v.z) * double(v.w));
+            }
+        } else if (inner == 1) {
             const float *src = x + row * cols;
             for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
                 local *= static_cast<double>(src[j]);
@@ -456,9 +543,20 @@ __global__ void reduce_arg_kernel(HemeSpec spec, const float * __restrict__ x,
     const bool is_max = spec.op == HE_ARGMAX;
     const uint64_t cols = spec.cols;
     const uint64_t inner = spec.inner;
+    const bool vec4 = inner == 1 && (cols & 3) == 0 && aligned16(x);
     for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
         ArgPair local{0.0f, 0, 0};
-        if (inner == 1) {
+        if (vec4) {
+            const float4 *src = reinterpret_cast<const float4 *>(x + row * cols);
+            const uint64_t quads = cols >> 2;
+            for (uint64_t j = threadIdx.x; j < quads; j += blockDim.x) {
+                const float4 v = ldg4(&src[j]);
+                const uint64_t b = j << 2;
+                const ArgPair p0 = combine_arg(ArgPair{v.x, b + 0ULL, 1}, ArgPair{v.y, b + 1ULL, 1}, is_max);
+                const ArgPair p1 = combine_arg(ArgPair{v.z, b + 2ULL, 1}, ArgPair{v.w, b + 3ULL, 1}, is_max);
+                local = combine_arg(local, combine_arg(p0, p1, is_max), is_max);
+            }
+        } else if (inner == 1) {
             const float *src = x + row * cols;
             for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
                 local = combine_arg(local, ArgPair{src[j], j, 1}, is_max);

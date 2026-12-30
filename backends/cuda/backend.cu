@@ -61,6 +61,8 @@ struct Cuda {
     bool mapped_val = false;
     uint8_t *host_stage = nullptr;
     size_t host_stage_bytes = 0;
+    cudaEvent_t stage_done_ev = nullptr;
+    bool stage_busy = false;
     cudaEvent_t prof_ev0 = nullptr;
     cudaEvent_t prof_ev1 = nullptr;
     GraphCache graph_cache{};
@@ -173,6 +175,7 @@ struct Cuda {
         HE_TRY(status(cudaStreamCreateWithFlags(&comm_stream, cudaStreamNonBlocking)));
         HE_TRY(status(cudaEventCreateWithFlags(&comm_ready_ev, cudaEventDisableTiming)));
         HE_TRY(status(cudaEventCreateWithFlags(&comm_done_ev, cudaEventDisableTiming)));
+        HE_TRY(status(cudaEventCreateWithFlags(&stage_done_ev, cudaEventDisableTiming)));
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
             cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
             return HE_BLAS;
@@ -211,6 +214,7 @@ struct Cuda {
         graph_cache.destroy();
         if (prof_ev1) cudaEventDestroy(prof_ev1);
         if (prof_ev0) cudaEventDestroy(prof_ev0);
+        if (stage_done_ev) cudaEventDestroy(stage_done_ev);
         if (comm_done_ev) cudaEventDestroy(comm_done_ev);
         if (comm_ready_ev) cudaEventDestroy(comm_ready_ev);
         for (cudaEvent_t ev : event_pool) cudaEventDestroy(ev);
@@ -288,7 +292,11 @@ struct Cuda {
         return event_pool[idx];
     }
 
-    int sync() { return status(cudaStreamSynchronize(stream)); }
+    int sync() {
+        const int rc = status(cudaStreamSynchronize(stream));
+        stage_busy = false;
+        return rc;
+    }
     int allocate(float **ptr, size_t n) { return status(cudaMalloc(ptr, n * sizeof(float))); }
     void release(float *ptr) { cudaFree(ptr); }
     int allocate_bytes(void **ptr, size_t bytes) {
@@ -296,9 +304,20 @@ struct Cuda {
     }
     void release_bytes(void *ptr) { cudaFree(ptr); }
 
+    int wait_stage_idle() {
+        if (!stage_busy) return HE_OK;
+        const int rc = status(cudaEventSynchronize(stage_done_ev));
+        stage_busy = false;
+        return rc;
+    }
+
     void ensure_host_stage(size_t needed_bytes) {
         const size_t want = needed_bytes < max_stage_bytes ? needed_bytes : max_stage_bytes;
         if (want == 0 || host_stage_bytes >= want) return;
+        if (stage_busy) {
+            (void)cudaEventSynchronize(stage_done_ev);
+            stage_busy = false;
+        }
         uint8_t *buf = nullptr;
         if (cudaHostAlloc(&buf, want, cudaHostAllocDefault) == cudaSuccess && buf) {
             if (host_stage) cudaFreeHost(host_stage);
@@ -321,10 +340,13 @@ struct Cuda {
             while (off < bytes) {
                 const size_t chunk = (bytes - off) < host_stage_bytes ? (bytes - off) : host_stage_bytes;
                 if constexpr (ToDevice) {
+                    HE_TRY(wait_stage_idle());
                     std::memcpy(host_stage, s_u8 + off, chunk);
                     HE_TRY(status(cudaMemcpyAsync(d_u8 + off, host_stage, chunk, kind, stream)));
-                    HE_TRY(sync());
+                    HE_TRY(status(cudaEventRecord(stage_done_ev, stream)));
+                    stage_busy = true;
                 } else {
+                    HE_TRY(wait_stage_idle());
                     HE_TRY(status(cudaMemcpyAsync(host_stage, s_u8 + off, chunk, kind, stream)));
                     HE_TRY(sync());
                     std::memcpy(d_u8 + off, host_stage, chunk);
@@ -550,6 +572,9 @@ struct Cuda {
             if (s.inner == 1 && can_softmax_vec4(s.cols, a, nullptr, nullptr, nullptr, out, nullptr)) {
                 launch_softmax_vec4(st, rows, s.cols, a, nullptr, nullptr, 1,
                                     nullptr, nullptr, out, nullptr);
+            } else if (s.inner == 1 && s.cols > 2048 && (s.cols & 3ULL) == 0ULL &&
+                       aligned16(a) && aligned16(out)) {
+                launch_softmax_wide_vec4(st, rows, s.cols, a, out, nullptr);
             } else {
                 const unsigned threads = row_threads(rows, s.cols);
                 if (s.inner == 1 && s.cols <= 8ULL * threads) {
@@ -622,6 +647,19 @@ struct Cuda {
             return status(cudaGetLastError());
         }
         if (s.op == HE_TOPK_INDICES) {
+            if (s.inner == 1 && s.cols >= 32 && s.cols <= 1024) {
+                const dim3 block(warp_size, 4);
+                const unsigned blocks = grid_size((s.rows + 3ULL) / 4ULL);
+                topk_indices_warp_smem_kernel<<<blocks, block, 0, st>>>(
+                    s.rows, s.cols, s.left[0], s.flags != 0, a, out);
+                return status(cudaGetLastError());
+            }
+            if (s.inner == 1 && s.cols > 1024) {
+                const unsigned threads = row_threads(s.rows, s.cols);
+                topk_indices_block_kernel<<<grid_size(s.rows), threads, 0, st>>>(
+                    s.rows, s.cols, s.left[0], s.flags != 0, a, out);
+                return status(cudaGetLastError());
+            }
             const uint64_t slices = s.rows * s.inner;
             const unsigned blocks = grid_size((slices + block_size - 1) / block_size);
             topk_indices_kernel<<<blocks, block_size, 0, st>>>(
@@ -830,6 +868,94 @@ struct Cuda {
                               has_c ? slots[c_slot].data : nullptr, dst.data);
         }
 
+        // Native FP16 / BF16 direct compute fast path (zero F32 staging casts!).
+        if (dst.dtype == HE_DTYPE_F16 || dst.dtype == HE_DTYPE_BF16) {
+            const uint32_t dt = dst.dtype;
+            const bool is_bf16 = (dt == HE_DTYPE_BF16);
+            auto *out16 = static_cast<uint16_t *>(dst.raw());
+            if (s.op == HE_LOG_SOFTMAX && s.inner == 1 && has_a && slots[a_slot].dtype == dt) {
+                launch_softmax_half(st, s.count / s.cols, s.cols, is_bf16,
+                                    static_cast<const uint16_t *>(slots[a_slot].raw()),
+                                    out16, nullptr);
+                return status(cudaGetLastError());
+            }
+            if ((is_basic_unary_op(s.op) || s.op == HE_SILU || s.op == HE_GELU ||
+                 s.op == HE_ABS || s.op == HE_RSQRT) &&
+                s.rank == 0 && has_a && slots[a_slot].dtype == dt) {
+                launch_flat_half(st, s.op, s.count, FLAT_UNARY, is_bf16,
+                                 slots[a_slot].raw(), nullptr, dt, out16);
+                return status(cudaGetLastError());
+            }
+            if (is_basic_binary_op(s.op) && has_a && has_b) {
+                if (s.rank == 0 && slots[a_slot].dtype == dt && slots[b_slot].dtype == dt) {
+                    launch_flat_half(st, s.op, s.count, FLAT_BINARY, is_bf16,
+                                     slots[a_slot].raw(), slots[b_slot].raw(), dt, out16);
+                    return status(cudaGetLastError());
+                }
+                if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0 &&
+                    slots[a_slot].dtype == dt && is_float_dtype(slots[b_slot].dtype)) {
+                    launch_flat_half(st, s.op, s.count, FLAT_RIGHT_SCALAR, is_bf16,
+                                     slots[a_slot].raw(), slots[b_slot].raw(),
+                                     slots[b_slot].dtype, out16);
+                    return status(cudaGetLastError());
+                }
+                if (s.rank == 1 && s.left[0] == 0 && s.right[0] == 1 &&
+                    slots[b_slot].dtype == dt && is_float_dtype(slots[a_slot].dtype)) {
+                    launch_flat_half(st, s.op, s.count, FLAT_LEFT_SCALAR, is_bf16,
+                                     slots[a_slot].raw(), slots[b_slot].raw(),
+                                     slots[a_slot].dtype, out16);
+                    return status(cudaGetLastError());
+                }
+                if (s.rank == 2 && s.left[0] == s.dims[1] && s.left[1] == 1 &&
+                    (s.dims[1] & 3) == 0 && slots[a_slot].dtype == dt && slots[b_slot].dtype == dt &&
+                    aligned8(slots[a_slot].raw()) && aligned8(out16)) {
+                    if (s.right[0] == 0 && s.right[1] == 1 && aligned8(slots[b_slot].raw())) {
+                        launch_broadcast2d_half(st, s.op, s.dims[0], s.dims[1] >> 2, false, is_bf16,
+                                                static_cast<const uint16_t *>(slots[a_slot].raw()),
+                                                static_cast<const uint16_t *>(slots[b_slot].raw()),
+                                                out16);
+                        return status(cudaGetLastError());
+                    }
+                    if (s.right[0] == 1 && s.right[1] == 0) {
+                        launch_broadcast2d_half(st, s.op, s.dims[0], s.dims[1] >> 2, true, is_bf16,
+                                                static_cast<const uint16_t *>(slots[a_slot].raw()),
+                                                static_cast<const uint16_t *>(slots[b_slot].raw()),
+                                                out16);
+                        return status(cudaGetLastError());
+                    }
+                }
+            }
+            if (s.op == HE_GATHER && has_a) {
+                if (s.rank == 1 && s.left[0] == 0 && is_float_dtype(slots[a_slot].dtype)) {
+                    launch_flat_half(st, s.op, s.count, FLAT_FILL, is_bf16,
+                                     slots[a_slot].raw(), nullptr, slots[a_slot].dtype, out16);
+                    return status(cudaGetLastError());
+                }
+                if (slots[a_slot].dtype == dt) {
+                    uint64_t tb = 0, tr = 0, tc = 0;
+                    if (match_transpose_spec(s, tb, tr, tc)) {
+                        const uint64_t gx = (tr + 31) / 32;
+                        const uint64_t gy = (tc + 31) / 32;
+                        if (gx <= 65535 && gy <= 65535) {
+                            const dim3 block(32, 8);
+                            const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy),
+                                            grid_size(tb));
+                            transpose_half_kernel<<<grid, block, 0, st>>>(
+                                tb, tr, tc, static_cast<const uint16_t *>(slots[a_slot].raw()), out16);
+                            return status(cudaGetLastError());
+                        }
+                    }
+                    uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    if (match_permute_0213_spec(s, d0, d1, d2, d3)) {
+                        launch_permute_0213_half(st, d0, d1, d2, d3,
+                                                 static_cast<const uint16_t *>(slots[a_slot].raw()),
+                                                 out16);
+                        return status(cudaGetLastError());
+                    }
+                }
+            }
+        }
+
         // Native FP16/BF16/FP8 fallback path for general ops: cast non-F32 operands via reusable
         // per-stream FP32 staging buffers, run exact CUDA kernel, and cast output back to dst.dtype.
         size_t need = static_cast<size_t>(s.count);
@@ -940,11 +1066,12 @@ struct Cuda {
         HE_TRY(ensure_scratch_for(slots, count, has_typed));
 
         const bool allow_full_fusion = !pool_active && !has_typed;
-        const bool allow_flash_fusion = !pool_active;
-        const bool eff_elide = allow_flash_fusion && elide_dead;
+        const bool allow_typed_fusion = !pool_active && has_typed;
+        const bool allow_pool_fusion = pool_active && !has_typed;
+        const bool eff_elide = (allow_full_fusion || allow_typed_fusion || allow_pool_fusion) && elide_dead;
 
         ScheduleState state(slots, count, training, eff_elide, updates, changes, objective,
-                            blas, &lt, reduce_scratch, invalid, allow_full_fusion);
+                            blas, &lt, reduce_scratch, invalid, allow_full_fusion, pool_active);
 
         if (training && allow_full_fusion && math_mode == HE_MATH_PEDANTIC_F32) {
             Mlp2TrainParams mp{};
@@ -997,8 +1124,30 @@ struct Cuda {
             }
             if (allow_full_fusion) {
                 if (try_fuse_next(state, i)) continue;
-            } else if (allow_flash_fusion) {
-                if (try_fuse_flash_attn_fwd(state, i)) continue;
+            } else if (allow_typed_fusion) {
+                if (try_fuse_typed_next(state, i)) continue;
+            } else if (allow_pool_fusion) {
+                const uint64_t saved_i = i;
+                const size_t saved_tasks = state.tasks.size();
+                if (try_fuse_next(state, i)) {
+                    bool safe = true;
+                    for (size_t tk = saved_tasks; tk < state.tasks.size(); ++tk) {
+                        if (!state.pool_task_safe(state.tasks[tk])) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (safe) continue;
+                    // Roll back unsafe pooled fusion (buffer overlap detected) and emit op unfused.
+                    for (size_t tk = saved_tasks; tk < state.tasks.size(); ++tk) {
+                        for (uint64_t w : state.tasks[tk].writes) {
+                            state.elided_slots[w] = 0;
+                            state.checked[w] = 0;
+                        }
+                    }
+                    state.tasks.resize(saved_tasks);
+                    i = saved_i;
+                }
             }
 
             FusedTask task;

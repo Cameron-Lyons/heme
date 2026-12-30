@@ -5,6 +5,67 @@
 
 namespace heme {
 
+// Emit pre-matched SwiGLU (`silu(gate) * up [+ res]`) or GeGLU (`gelu(gate) * up [+ res]`)
+// kernel for F32, F16, and BF16 schedules.
+inline bool try_fuse_glu(ScheduleState &st, uint64_t &i) {
+    const int idx = st.glu_match_idx[i];
+    if (idx < 0) return false;
+    const GluMatch &gm = st.glu_matches[static_cast<size_t>(idx)];
+    const uint64_t count = st.slots[i].spec.count;
+    const uint32_t dt = st.slots[i].dtype;
+    const bool is_gelu = gm.is_gelu;
+
+    uint64_t end_slot = i;
+    bool has_res = false;
+    uint64_t res_slot = 0;
+    const uint64_t n1 = st.next_op(i + 1);
+    if (n1 < st.count && is_flat_op(st.slots[n1].spec, HE_ADD, count) &&
+        st.slots[n1].dtype == dt && st.dead_after(i, n1)) {
+        uint64_t cand_res = 0;
+        bool matched_add = false;
+        if (st.eff_a[n1] == i) { cand_res = st.eff_b[n1]; matched_add = true; }
+        else if (st.eff_b[n1] == i) { cand_res = st.eff_a[n1]; matched_add = true; }
+        if (matched_add && !st.elide_transpose[cand_res] && st.slots[cand_res].dtype == dt) {
+            has_res = true;
+            res_slot = cand_res;
+            end_slot = n1;
+            st.elided_slots[i] = 1;
+        }
+    }
+
+    FusedTask task;
+    st.add_read(task, gm.gate_slot);
+    st.add_read(task, gm.up_slot);
+    if (has_res) st.add_read(task, res_slot);
+    task.writes = {gm.act_slot, i};
+    if (has_res) task.writes.push_back(end_slot);
+    if (dt == HE_DTYPE_F32) {
+        const float *pg = st.slots[gm.gate_slot].data;
+        const float *pu = st.slots[gm.up_slot].data;
+        const float *pr = has_res ? st.slots[res_slot].data : nullptr;
+        float *po = st.slots[end_slot].data;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_gated_glu(stream, count, is_gelu, pg, pu, pr, po);
+            return status(cudaGetLastError());
+        };
+    } else if (dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16) {
+        const bool is_bf16 = (dt == HE_DTYPE_BF16);
+        const auto *pg = static_cast<const uint16_t *>(st.slots[gm.gate_slot].raw());
+        const auto *pu = static_cast<const uint16_t *>(st.slots[gm.up_slot].raw());
+        const auto *pr = has_res ? static_cast<const uint16_t *>(st.slots[res_slot].raw()) : nullptr;
+        auto *po = static_cast<uint16_t *>(st.slots[end_slot].raw());
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_gated_glu_half(stream, count, is_bf16, is_gelu, pg, pu, pr, po);
+            return status(cudaGetLastError());
+        };
+    } else {
+        return false;
+    }
+    st.emit(std::move(task));
+    i = end_slot + 1;
+    return true;
+}
+
 // Fuse MSE forward + backward (7 ops -> 1 kernel) during training.
 inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
     if (!st.training) return false;

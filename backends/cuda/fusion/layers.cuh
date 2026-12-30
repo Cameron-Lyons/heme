@@ -50,19 +50,23 @@ inline void emit_norm_bwd_dgb_task(ScheduleState &st, uint64_t rows, uint64_t co
     st.emit(std::move(t_dgb));
 }
 
-// Fuse full LayerNorm (all 9 ops) into a single zero-spill register-cached kernel.
-inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
-    const auto &s0 = st.slots[i].spec;
-    if (s0.op != HE_MEAN || s0.inner != 1 || (s0.cols & 3) != 0 ||
-        s0.cols < 4 || s0.cols > 2048) {
-        return false;
-    }
+// Shared matcher & emitter for LayerNorm (F32 & native F16/BF16, with optional preceding residual add).
+inline bool try_fuse_layernorm_core(ScheduleState &st, uint64_t &i, bool has_res,
+                                    uint64_t add_slot, uint64_t res_a, uint64_t res_b,
+                                    uint64_t ln_start) {
+    const auto &s0 = st.slots[ln_start].spec;
+    if (s0.op != HE_MEAN || s0.inner != 1 || (s0.cols & 3) != 0 || s0.cols < 4) return false;
     const uint64_t rows = s0.count, cols = s0.cols;
-    const uint64_t x_slot = st.eff_a[i];
-    if (!aligned16(st.slots[x_slot].data)) return false;
+    const uint64_t x_slot = st.eff_a[ln_start];
+    if (has_res && x_slot != add_slot) return false;
+    const uint32_t dt = st.slots[has_res ? res_a : x_slot].dtype;
+    const bool is_f32 = (dt == HE_DTYPE_F32);
+    const bool is_half = (dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16);
+    if (!is_f32 && !is_half) return false;
+    if (is_f32 && cols > 2048) return false;
 
     uint64_t idx[9];
-    idx[0] = i;
+    idx[0] = ln_start;
     for (unsigned k = 1; k < 9; ++k) {
         idx[k] = st.next_op(idx[k - 1] + 1);
         if (idx[k] >= st.count) return false;
@@ -77,16 +81,14 @@ inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
     const auto &s8 = st.slots[idx[8]].spec;
 
     const uint64_t total = rows * cols;
-    const bool sub_ok =
-        (rows == 1 ? is_right_scalar_op(s1, HE_SUB, total)
-                   : is_col_bcast_vec4(s1, HE_SUB, st.slots[x_slot].data, st.slots[idx[1]].data) &&
-                         s1.dims[0] == rows && s1.dims[1] == cols) &&
-        st.eff_a[idx[1]] == x_slot && st.eff_b[idx[1]] == idx[0];
-    const bool div_ok =
-        (rows == 1 ? is_right_scalar_op(s6, HE_DIV, total)
-                   : is_col_bcast_vec4(s6, HE_DIV, st.slots[idx[1]].data, st.slots[idx[6]].data) &&
-                         s6.dims[0] == rows && s6.dims[1] == cols) &&
-        st.eff_a[idx[6]] == idx[1] && st.eff_b[idx[6]] == idx[5];
+    auto is_col_bc = [&](const HemeSpec &sp, uint64_t op) {
+        return sp.op == op && sp.rank == 2 && sp.dims[0] == rows && sp.dims[1] == cols &&
+               sp.left[0] == cols && sp.left[1] == 1 && sp.right[0] == 1 && sp.right[1] == 0;
+    };
+    const bool sub_ok = (rows == 1 ? is_right_scalar_op(s1, HE_SUB, total) : is_col_bc(s1, HE_SUB)) &&
+                        st.eff_a[idx[1]] == x_slot && st.eff_b[idx[1]] == idx[0];
+    const bool div_ok = (rows == 1 ? is_right_scalar_op(s6, HE_DIV, total) : is_col_bc(s6, HE_DIV)) &&
+                        st.eff_a[idx[6]] == idx[1] && st.eff_b[idx[6]] == idx[5];
     const bool mul_ok = is_row_bcast_2d(s7, HE_MUL, rows, cols) && st.eff_a[idx[7]] == idx[6];
     const bool add_ok = is_row_bcast_2d(s8, HE_ADD, rows, cols) && st.eff_a[idx[8]] == idx[7];
     if (!sub_ok || !div_ok || !mul_ok || !add_ok) return false;
@@ -99,10 +101,62 @@ inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
     const uint64_t eps_slot = st.eff_b[idx[4]];
     const uint64_t gamma_slot = st.eff_b[idx[7]];
     const uint64_t beta_slot = st.eff_b[idx[8]];
-    const float *x_ptr = st.slots[x_slot].data;
+    if (st.slots[gamma_slot].dtype != dt || st.slots[beta_slot].dtype != dt ||
+        st.slots[idx[8]].dtype != dt) {
+        return false;
+    }
+
+    if (is_half) {
+        if (!is_float_dtype(st.slots[eps_slot].dtype)) return false;
+        for (unsigned k = 0; k < 8; ++k) {
+            if (!st.dead_after(idx[k], idx[8])) return false;
+        }
+        const uint16_t *px = static_cast<const uint16_t *>(st.slots[has_res ? res_a : x_slot].raw());
+        const uint16_t *pr = has_res ? static_cast<const uint16_t *>(st.slots[res_b].raw()) : nullptr;
+        const uint16_t *pg = static_cast<const uint16_t *>(st.slots[gamma_slot].raw());
+        const uint16_t *pb = static_cast<const uint16_t *>(st.slots[beta_slot].raw());
+        uint16_t *or_out = (has_res && !st.dead_after(add_slot, idx[8]))
+                               ? static_cast<uint16_t *>(st.slots[add_slot].raw()) : nullptr;
+        uint16_t *po = static_cast<uint16_t *>(st.slots[idx[8]].raw());
+        if (!aligned8(px) || (pr && !aligned8(pr)) || !aligned8(pg) || !aligned8(pb) ||
+            (or_out && !aligned8(or_out)) || !aligned8(po)) {
+            return false;
+        }
+        if (has_res && !or_out) st.elide_if_dead(add_slot, idx[8]);
+        for (unsigned k = 0; k < 8; ++k) st.elide_if_dead(idx[k], idx[8]);
+
+        FusedTask task;
+        if (has_res) {
+            st.add_read(task, res_a);
+            st.add_read(task, res_b);
+            task.writes.push_back(add_slot);
+        } else {
+            st.add_read(task, x_slot);
+        }
+        st.add_read(task, eps_slot);
+        st.add_read(task, gamma_slot);
+        st.add_read(task, beta_slot);
+        for (unsigned k = 0; k < 9; ++k) task.writes.push_back(idx[k]);
+        const bool is_bf16 = (dt == HE_DTYPE_BF16);
+        const void *eps_raw = st.slots[eps_slot].raw();
+        const uint32_t eps_dt = st.slots[eps_slot].dtype;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_layernorm_half(stream, rows, cols, is_bf16, px, pr, eps_raw, eps_dt,
+                                  pg, pb, or_out, po);
+            return status(cudaGetLastError());
+        };
+        st.emit(std::move(task));
+        i = idx[8] + 1;
+        return true;
+    }
+
+    if (st.slots[eps_slot].dtype != HE_DTYPE_F32) return false;
+    const float *x_ptr = st.slots[has_res ? res_a : x_slot].data;
+    const float *res_ptr = has_res ? st.slots[res_b].data : nullptr;
     const float *eps_ptr = st.slots[eps_slot].data;
     const float *gamma_ptr = st.slots[gamma_slot].data;
     const float *beta_ptr = st.slots[beta_slot].data;
+    float *res_out = (has_res && !st.dead_after(add_slot, idx[8])) ? st.slots[add_slot].data : nullptr;
     float *mean_out = st.dead_after(idx[0], idx[8]) ? nullptr : st.slots[idx[0]].data;
     float *centered_out = st.dead_after(idx[1], idx[8]) ? nullptr : st.slots[idx[1]].data;
     float *sq_out = st.dead_after(idx[2], idx[8]) ? nullptr : st.slots[idx[2]].data;
@@ -113,28 +167,64 @@ inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
     float *scaled_out = st.dead_after(idx[7], idx[8]) ? nullptr : st.slots[idx[7]].data;
     float *out = st.slots[idx[8]].data;
 
-    if (!aligned16(gamma_ptr) || !aligned16(beta_ptr) || !aligned16(out) ||
+    if (!aligned16(x_ptr) || (res_ptr && !aligned16(res_ptr)) || (res_out && !aligned16(res_out)) ||
+        !aligned16(gamma_ptr) || !aligned16(beta_ptr) || !aligned16(out) ||
         (centered_out && !aligned16(centered_out)) || (sq_out && !aligned16(sq_out)) ||
         (norm_out && !aligned16(norm_out)) || (scaled_out && !aligned16(scaled_out))) {
         return false;
     }
+    if (has_res && !res_out) st.elide_if_dead(add_slot, idx[8]);
     for (unsigned k = 0; k < 8; ++k) st.elide_if_dead(idx[k], idx[8]);
 
     FusedTask task;
-    st.add_read(task, x_slot);
+    if (has_res) {
+        st.add_read(task, res_a);
+        st.add_read(task, res_b);
+        task.writes.push_back(add_slot);
+    } else {
+        st.add_read(task, x_slot);
+    }
     st.add_read(task, eps_slot);
     st.add_read(task, gamma_slot);
     st.add_read(task, beta_slot);
     for (unsigned k = 0; k < 9; ++k) task.writes.push_back(idx[k]);
-    task.run = [=](cudaStream_t stream, unsigned) {
-        launch_layernorm_full_vec4(stream, rows, cols, x_ptr, eps_ptr, gamma_ptr, beta_ptr,
-                                   mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
-                                   norm_out, scaled_out, out);
-        return status(cudaGetLastError());
-    };
+    if (has_res) {
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_res_layernorm_full_vec4(stream, rows, cols, x_ptr, res_ptr, eps_ptr,
+                                           gamma_ptr, beta_ptr, res_out, mean_out, centered_out,
+                                           sq_out, var_out, stab_out, dev_out, norm_out,
+                                           scaled_out, out);
+            return status(cudaGetLastError());
+        };
+    } else {
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_layernorm_full_vec4(stream, rows, cols, x_ptr, eps_ptr, gamma_ptr, beta_ptr,
+                                       mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
+                                       norm_out, scaled_out, out);
+            return status(cudaGetLastError());
+        };
+    }
     st.emit(std::move(task));
     i = idx[8] + 1;
     return true;
+}
+
+// Fuse Residual Add + LayerNorm (10 ops -> 1 kernel, F32 & native F16/BF16).
+inline bool try_fuse_residual_layernorm(ScheduleState &st, uint64_t &i) {
+    const auto &s_add = st.slots[i].spec;
+    if (!is_flat_op(s_add, HE_ADD, s_add.count) || s_add.count < 4) return false;
+    const uint64_t ra = st.eff_a[i], rb = st.eff_b[i];
+    if (st.elide_transpose[ra] || st.elide_transpose[rb]) return false;
+    const uint32_t dt = st.slots[i].dtype;
+    if (st.slots[ra].dtype != dt || st.slots[rb].dtype != dt) return false;
+    const uint64_t n1 = st.next_op(i + 1);
+    if (n1 >= st.count) return false;
+    return try_fuse_layernorm_core(st, i, true, i, ra, rb, n1);
+}
+
+// Fuse full LayerNorm (all 9 ops) into a single zero-spill register-cached kernel (F32 & F16/BF16).
+inline bool try_fuse_layernorm_full(ScheduleState &st, uint64_t &i) {
+    return try_fuse_layernorm_core(st, i, false, 0, 0, 0, i);
 }
 
 // Fuse full LayerNorm backward (d_beta, d_gamma, d_x — 21+ ops) into TWO parallel kernels!
@@ -468,7 +558,51 @@ inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
     return true;
 }
 
-// Fuse log_softmax + exp (softmax) into one zero-spill register pass.
+// Fuse Cross-Entropy rows: log_softmax(logits) -> mul(logs, target) -> sum_axis(weighted)
+// into a single streaming kernel (eliminates [rows, vocab] weighted buffer read+write!).
+inline bool try_fuse_cross_entropy_rows(ScheduleState &st, uint64_t &i) {
+    const auto &s0 = st.slots[i].spec;
+    if (s0.op != HE_LOG_SOFTMAX || s0.inner != 1 || st.slots[i].dtype != HE_DTYPE_F32) return false;
+    const uint64_t n1 = st.next_op(i + 1);
+    const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
+    if (n2 >= st.count) return false;
+    const auto &s1 = st.slots[n1].spec;
+    const auto &s2 = st.slots[n2].spec;
+    if (!is_flat_op(s1, HE_MUL, s0.count) || st.slots[n1].dtype != HE_DTYPE_F32) return false;
+    uint64_t tgt_slot = 0;
+    if (st.eff_a[n1] == i) tgt_slot = st.eff_b[n1];
+    else if (st.eff_b[n1] == i) tgt_slot = st.eff_a[n1];
+    else return false;
+    const uint64_t x_slot = st.eff_a[i];
+    if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32) return false;
+    const uint64_t rows = s0.count / s0.cols;
+    if (s2.op != HE_SUM || st.eff_a[n2] != n1 || s2.inner != 1 || s2.cols != s0.cols ||
+        s2.count != rows || st.slots[n2].dtype != HE_DTYPE_F32) {
+        return false;
+    }
+    if (!st.dead_after(n1, n2)) return false;
+
+    const float *px = st.slots[x_slot].data;
+    const float *pt = st.slots[tgt_slot].data;
+    float *ol = st.elide_if_dead(i, n2) ? nullptr : st.slots[i].data;
+    float *os = st.slots[n2].data;
+    st.elided_slots[n1] = 1;
+
+    FusedTask task;
+    st.add_read(task, x_slot);
+    st.add_read(task, tgt_slot);
+    task.writes = {i, n1, n2};
+    const uint64_t cols = s0.cols;
+    task.run = [=](cudaStream_t stream, unsigned) {
+        launch_cross_entropy_rows(stream, rows, cols, px, pt, ol, os);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = n2 + 1;
+    return true;
+}
+
+// Fuse log_softmax + exp (softmax) into one zero-spill register/online pass (F32 & F16/BF16).
 inline bool try_fuse_softmax(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;
     if (s.op != HE_LOG_SOFTMAX || s.inner != 1) return false;
@@ -477,6 +611,28 @@ inline bool try_fuse_softmax(ScheduleState &st, uint64_t &i) {
 
     const uint64_t x_slot = st.eff_a[i];
     const uint64_t rows = s.count / s.cols;
+    const uint32_t dt = st.slots[x_slot].dtype;
+    if (st.slots[i].dtype != dt || st.slots[n1].dtype != dt) return false;
+
+    if (dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16) {
+        const bool is_bf16 = (dt == HE_DTYPE_BF16);
+        const auto *px = static_cast<const uint16_t *>(st.slots[x_slot].raw());
+        auto *ol = st.elide_if_dead(i, n1) ? nullptr : static_cast<uint16_t *>(st.slots[i].raw());
+        auto *oe = static_cast<uint16_t *>(st.slots[n1].raw());
+        FusedTask task;
+        st.add_read(task, x_slot);
+        task.writes = {i, n1};
+        const uint64_t cols = s.cols;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_softmax_half(stream, rows, cols, is_bf16, px, ol, oe);
+            return status(cudaGetLastError());
+        };
+        st.emit(std::move(task));
+        i = n1 + 1;
+        return true;
+    }
+    if (dt != HE_DTYPE_F32) return false;
+
     const float *x_ptr = st.slots[x_slot].data;
     float *log_dst = st.dead_after(i, n1) ? nullptr : st.slots[i].data;
     float *exp_dst = st.slots[n1].data;
@@ -490,6 +646,22 @@ inline bool try_fuse_softmax(ScheduleState &st, uint64_t &i) {
         task.run = [=](cudaStream_t stream, unsigned) {
             launch_softmax_vec4(stream, rows, cols, x_ptr, nullptr, nullptr, 1,
                                 nullptr, nullptr, log_dst, exp_dst);
+            return status(cudaGetLastError());
+        };
+        st.emit(std::move(task));
+        i = n1 + 1;
+        return true;
+    }
+
+    if ((s.cols & 3ULL) == 0ULL && aligned16(x_ptr) && aligned16(exp_dst) &&
+        (!log_dst || aligned16(log_dst))) {
+        st.elide_if_dead(i, n1);
+        FusedTask task;
+        st.add_read(task, x_slot);
+        task.writes = {i, n1};
+        const uint64_t cols = s.cols;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_softmax_wide_vec4(stream, rows, cols, x_ptr, log_dst, exp_dst);
             return status(cudaGetLastError());
         };
         st.emit(std::move(task));
@@ -637,11 +809,22 @@ inline bool try_fuse_flash_attn_fwd(ScheduleState &st, uint64_t &i) {
         const float *pv = st.slots[fm.v_in].data;
         const float *pm = fm.has_mask ? st.slots[fm.mask_slot].data : nullptr;
         float *po = st.slots[fm.out_slot].data;
-        task.run = [=](cudaStream_t stream, unsigned) {
-            launch_flash_attn_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, interleaved,
-                                  pq, pk, pv, psc, pm, mask_rows, po, plse);
-            return status(cudaGetLastError());
-        };
+        const uint32_t eff_mode = st.lt ? st.lt->effective_mode() : static_cast<uint32_t>(HE_MATH_PEDANTIC_F32);
+        const bool use_tc_f32io = (eff_mode == HE_MATH_FP16 || eff_mode == HE_MATH_BF16);
+        if (use_tc_f32io) {
+            const bool is_bf16 = (eff_mode == HE_MATH_BF16);
+            task.run = [=](cudaStream_t stream, unsigned) {
+                launch_flash_attn_wmma_f32io_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, is_bf16, interleaved,
+                                                 pq, pk, pv, psc, pm, mask_rows, po, plse);
+                return status(cudaGetLastError());
+            };
+        } else {
+            task.run = [=](cudaStream_t stream, unsigned) {
+                launch_flash_attn_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, interleaved,
+                                      pq, pk, pv, psc, pm, mask_rows, po, plse);
+                return status(cudaGetLastError());
+            };
+        }
     }
     st.emit(std::move(task));
     i = fm.end_slot + 1;
@@ -693,15 +876,21 @@ inline bool try_fuse_flash_attn_bwd(ScheduleState &st, uint64_t &i) {
 
 // --- RMSNorm forward & backward fusion passes ---
 
-// Fuse full RMSNorm (6 ops: sq -> mean -> add(eps) -> rsqrt -> mul(x, inv_rms) -> mul(norm, scale)).
-inline bool try_fuse_rmsnorm_full(ScheduleState &st, uint64_t &i) {
-    const auto &s0 = st.slots[i].spec;
+// Shared matcher & emitter for RMSNorm (F32 & native F16/BF16, with optional preceding residual add).
+inline bool try_fuse_rmsnorm_core(ScheduleState &st, uint64_t &i, bool has_res,
+                                  uint64_t add_slot, uint64_t res_a, uint64_t res_b,
+                                  uint64_t rn_start) {
+    const auto &s0 = st.slots[rn_start].spec;
     if (!is_flat_op(s0, HE_SQUARE, s0.count)) return false;
-    const uint64_t x_slot = st.eff_a[i];
-    if (!aligned16(st.slots[x_slot].data)) return false;
+    const uint64_t x_slot = st.eff_a[rn_start];
+    if (has_res && x_slot != add_slot) return false;
+    const uint32_t dt = st.slots[has_res ? res_a : x_slot].dtype;
+    const bool is_f32 = (dt == HE_DTYPE_F32);
+    const bool is_half = (dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16);
+    if (!is_f32 && !is_half) return false;
 
     uint64_t idx[6];
-    idx[0] = i;
+    idx[0] = rn_start;
     for (unsigned k = 1; k < 6; ++k) {
         idx[k] = st.next_op(idx[k - 1] + 1);
         if (idx[k] >= st.count) return false;
@@ -713,26 +902,73 @@ inline bool try_fuse_rmsnorm_full(ScheduleState &st, uint64_t &i) {
     const auto &s5 = st.slots[idx[5]].spec;
 
     if (s1.op != HE_MEAN || st.eff_a[idx[1]] != idx[0] || s1.inner != 1 ||
-        (s1.cols & 3) != 0 || s1.cols < 4 || s1.cols > 2048) {
+        (s1.cols & 3) != 0 || s1.cols < 4) {
         return false;
     }
+    if (is_f32 && s1.cols > 2048) return false;
     const uint64_t rows = s1.count, cols = s1.cols, total = rows * cols;
     if (s0.count != total) return false;
     if (!is_right_scalar_op(s2, HE_ADD, rows) || st.eff_a[idx[2]] != idx[1]) return false;
     if (!is_flat_op(s3, HE_RSQRT, rows) || st.eff_a[idx[3]] != idx[2]) return false;
-    const bool mul_x_ok =
-        (rows == 1 ? is_right_scalar_op(s4, HE_MUL, total)
-                   : is_col_bcast_vec4(s4, HE_MUL, st.slots[x_slot].data, st.slots[idx[4]].data) &&
-                         s4.dims[0] == rows && s4.dims[1] == cols) &&
-        st.eff_a[idx[4]] == x_slot && st.eff_b[idx[4]] == idx[3];
+    const bool col_bc_s4 = (s4.op == HE_MUL && s4.rank == 2 && s4.dims[0] == rows && s4.dims[1] == cols &&
+                            s4.left[0] == cols && s4.left[1] == 1 && s4.right[0] == 1 && s4.right[1] == 0);
+    const bool mul_x_ok = (rows == 1 ? is_right_scalar_op(s4, HE_MUL, total) : col_bc_s4) &&
+                          st.eff_a[idx[4]] == x_slot && st.eff_b[idx[4]] == idx[3];
     if (!mul_x_ok) return false;
     if (!is_row_bcast_2d(s5, HE_MUL, rows, cols) || st.eff_a[idx[5]] != idx[4]) return false;
 
     const uint64_t eps_slot = st.eff_b[idx[2]];
     const uint64_t scale_slot = st.eff_b[idx[5]];
-    const float *x_ptr = st.slots[x_slot].data;
+    if (st.slots[scale_slot].dtype != dt || st.slots[idx[5]].dtype != dt) return false;
+
+    if (is_half) {
+        if (!is_float_dtype(st.slots[eps_slot].dtype)) return false;
+        for (unsigned k = 0; k < 5; ++k) {
+            if (!st.dead_after(idx[k], idx[5])) return false;
+        }
+        const uint16_t *px = static_cast<const uint16_t *>(st.slots[has_res ? res_a : x_slot].raw());
+        const uint16_t *pr = has_res ? static_cast<const uint16_t *>(st.slots[res_b].raw()) : nullptr;
+        const uint16_t *pg = static_cast<const uint16_t *>(st.slots[scale_slot].raw());
+        uint16_t *or_out = (has_res && !st.dead_after(add_slot, idx[5]))
+                               ? static_cast<uint16_t *>(st.slots[add_slot].raw()) : nullptr;
+        uint16_t *po = static_cast<uint16_t *>(st.slots[idx[5]].raw());
+        if (!aligned8(px) || (pr && !aligned8(pr)) || !aligned8(pg) ||
+            (or_out && !aligned8(or_out)) || !aligned8(po)) {
+            return false;
+        }
+        if (has_res && !or_out) st.elide_if_dead(add_slot, idx[5]);
+        for (unsigned k = 0; k < 5; ++k) st.elide_if_dead(idx[k], idx[5]);
+
+        FusedTask task;
+        if (has_res) {
+            st.add_read(task, res_a);
+            st.add_read(task, res_b);
+            task.writes.push_back(add_slot);
+        } else {
+            st.add_read(task, x_slot);
+        }
+        st.add_read(task, eps_slot);
+        st.add_read(task, scale_slot);
+        for (unsigned k = 0; k < 6; ++k) task.writes.push_back(idx[k]);
+        const bool is_bf16 = (dt == HE_DTYPE_BF16);
+        const void *eps_raw = st.slots[eps_slot].raw();
+        const uint32_t eps_dt = st.slots[eps_slot].dtype;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_rmsnorm_half(stream, rows, cols, is_bf16, px, pr, eps_raw, eps_dt,
+                                pg, or_out, po);
+            return status(cudaGetLastError());
+        };
+        st.emit(std::move(task));
+        i = idx[5] + 1;
+        return true;
+    }
+
+    if (st.slots[eps_slot].dtype != HE_DTYPE_F32) return false;
+    const float *x_ptr = st.slots[has_res ? res_a : x_slot].data;
+    const float *res_ptr = has_res ? st.slots[res_b].data : nullptr;
     const float *eps_ptr = st.slots[eps_slot].data;
     const float *scale_ptr = st.slots[scale_slot].data;
+    float *res_out = (has_res && !st.dead_after(add_slot, idx[5])) ? st.slots[add_slot].data : nullptr;
     float *sq_out = st.dead_after(idx[0], idx[5]) ? nullptr : st.slots[idx[0]].data;
     float *mean_sq_out = st.dead_after(idx[1], idx[5]) ? nullptr : st.slots[idx[1]].data;
     float *stab_out = st.dead_after(idx[2], idx[5]) ? nullptr : st.slots[idx[2]].data;
@@ -740,25 +976,60 @@ inline bool try_fuse_rmsnorm_full(ScheduleState &st, uint64_t &i) {
     float *norm_out = st.dead_after(idx[4], idx[5]) ? nullptr : st.slots[idx[4]].data;
     float *out = st.slots[idx[5]].data;
 
-    if (!aligned16(scale_ptr) || !aligned16(out) ||
+    if (!aligned16(x_ptr) || (res_ptr && !aligned16(res_ptr)) || (res_out && !aligned16(res_out)) ||
+        !aligned16(scale_ptr) || !aligned16(out) ||
         (sq_out && !aligned16(sq_out)) || (norm_out && !aligned16(norm_out))) {
         return false;
     }
+    if (has_res && !res_out) st.elide_if_dead(add_slot, idx[5]);
     for (unsigned k = 0; k < 5; ++k) st.elide_if_dead(idx[k], idx[5]);
 
     FusedTask task;
-    st.add_read(task, x_slot);
+    if (has_res) {
+        st.add_read(task, res_a);
+        st.add_read(task, res_b);
+        task.writes.push_back(add_slot);
+    } else {
+        st.add_read(task, x_slot);
+    }
     st.add_read(task, eps_slot);
     st.add_read(task, scale_slot);
     for (unsigned k = 0; k < 6; ++k) task.writes.push_back(idx[k]);
-    task.run = [=](cudaStream_t stream, unsigned) {
-        launch_rmsnorm_full_vec4(stream, rows, cols, x_ptr, eps_ptr, scale_ptr,
-                                 sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
-        return status(cudaGetLastError());
-    };
+    if (has_res) {
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_res_rmsnorm_full_vec4(stream, rows, cols, x_ptr, res_ptr, eps_ptr, scale_ptr,
+                                         res_out, sq_out, mean_sq_out, stab_out, inv_rms_out,
+                                         norm_out, out);
+            return status(cudaGetLastError());
+        };
+    } else {
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_rmsnorm_full_vec4(stream, rows, cols, x_ptr, eps_ptr, scale_ptr,
+                                     sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out);
+            return status(cudaGetLastError());
+        };
+    }
     st.emit(std::move(task));
     i = idx[5] + 1;
     return true;
+}
+
+// Fuse Residual Add + RMSNorm (7 ops -> 1 kernel, F32 & native F16/BF16).
+inline bool try_fuse_residual_rmsnorm(ScheduleState &st, uint64_t &i) {
+    const auto &s_add = st.slots[i].spec;
+    if (!is_flat_op(s_add, HE_ADD, s_add.count) || s_add.count < 4) return false;
+    const uint64_t ra = st.eff_a[i], rb = st.eff_b[i];
+    if (st.elide_transpose[ra] || st.elide_transpose[rb]) return false;
+    const uint32_t dt = st.slots[i].dtype;
+    if (st.slots[ra].dtype != dt || st.slots[rb].dtype != dt) return false;
+    const uint64_t n1 = st.next_op(i + 1);
+    if (n1 >= st.count) return false;
+    return try_fuse_rmsnorm_core(st, i, true, i, ra, rb, n1);
+}
+
+// Fuse full RMSNorm (6 ops: sq -> mean -> add(eps) -> rsqrt -> mul(x, inv_rms) -> mul(norm, scale)).
+inline bool try_fuse_rmsnorm_full(ScheduleState &st, uint64_t &i) {
+    return try_fuse_rmsnorm_core(st, i, false, 0, 0, 0, i);
 }
 
 // Fuse full RMSNorm backward (d_scale + d_x, 15+ ops) into TWO parallel kernels!

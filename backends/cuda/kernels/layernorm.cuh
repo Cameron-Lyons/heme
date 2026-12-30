@@ -1,4 +1,4 @@
-// Fused LayerNorm affine, forward, and backward CUDA kernels.
+// Fused LayerNorm & RMSNorm (with optional residual add and native FP16/BF16) forward & backward kernels.
 #pragma once
 
 #include "common.cuh"
@@ -38,23 +38,31 @@ __global__ void norm_affine_vec4_kernel(uint64_t rows, uint64_t quads,
     }
 }
 
-// Single-pass LayerNorm implementation shared by warp (cols <= 256) and block (<= 2048) kernels.
-template <unsigned Quads, bool IsWarp>
+// Single-pass LayerNorm (+ optional fused residual add) shared by warp (<= 256) and block (<= 2048) kernels.
+template <unsigned Quads, bool IsWarp, bool HasRes = false>
 __device__ HEME_FORCEINLINE void layernorm_full_vec4_impl(
     uint64_t rows, uint64_t quads,
-    const float * __restrict__ x, const float * __restrict__ eps_ptr,
+    const float * __restrict__ x, const float * __restrict__ res,
+    const float * __restrict__ eps_ptr,
     const float * __restrict__ gamma, const float * __restrict__ beta,
+    float * __restrict__ res_out,
     float * __restrict__ mean_out, float * __restrict__ centered_out, float * __restrict__ sq_out,
     float * __restrict__ var_out, float * __restrict__ stab_out, float * __restrict__ dev_out,
     float * __restrict__ norm_out, float * __restrict__ scaled_out, float * __restrict__ out,
     DS *scratch, float *fscratch) {
+    if constexpr (!HasRes) {
+        (void)res;
+        (void)res_out;
+    }
     const uint64_t cols = quads << 2;
     const double inv_cols_d = 1.0 / double(cols);
     const float inv_cols_f = 1.0f / float(cols);
     const float eps = *eps_ptr;
     const float4 * __restrict__ px = reinterpret_cast<const float4 *>(x);
+    const float4 * __restrict__ pr = HasRes ? reinterpret_cast<const float4 *>(res) : nullptr;
     const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(gamma);
     const float4 * __restrict__ pb = reinterpret_cast<const float4 *>(beta);
+    float4 * __restrict__ or_out = (HasRes && res_out) ? reinterpret_cast<float4 *>(res_out) : nullptr;
     float4 * __restrict__ oc = centered_out ? reinterpret_cast<float4 *>(centered_out) : nullptr;
     float4 * __restrict__ osq = sq_out ? reinterpret_cast<float4 *>(sq_out) : nullptr;
     float4 * __restrict__ on = norm_out ? reinterpret_cast<float4 *>(norm_out) : nullptr;
@@ -77,7 +85,12 @@ __device__ HEME_FORCEINLINE void layernorm_full_vec4_impl(
         for (unsigned k = 0; k < Quads; ++k) {
             const uint64_t q = threadIdx.x + uint64_t(k) * lane_stride;
             if (active && q < quads) {
-                const float4 v = ldg4(&px[rbase + q]);
+                float4 v = ldg4(&px[rbase + q]);
+                if constexpr (HasRes) {
+                    const float4 rv = ldg4(&pr[rbase + q]);
+                    v = {v.x + rv.x, v.y + rv.y, v.z + rv.z, v.w + rv.w};
+                    if (or_out) or_out[rbase + q] = v;
+                }
                 vals[k] = v;
                 s0 = ds_add_f(ds_add_f(s0, v.x), v.y);
                 s1 = ds_add_f(ds_add_f(s1, v.z), v.w);
@@ -160,8 +173,8 @@ __global__ void layernorm_full_vec4_warp_kernel(
     DS *host_scratch = nullptr;
     float *host_fscratch = nullptr;
 #endif
-    layernorm_full_vec4_impl<Quads, true>(
-        rows, quads, x, eps_ptr, gamma, beta, mean_out, centered_out, sq_out,
+    layernorm_full_vec4_impl<Quads, true, false>(
+        rows, quads, x, nullptr, eps_ptr, gamma, beta, nullptr, mean_out, centered_out, sq_out,
         var_out, stab_out, dev_out, norm_out, scaled_out, out, host_scratch, host_fscratch);
 }
 
@@ -176,9 +189,105 @@ __global__ void layernorm_full_vec4_block_kernel(
     float * __restrict__ norm_out, float * __restrict__ scaled_out, float * __restrict__ out) {
     __shared__ DS scratch[scratch_size];
     __shared__ float fscratch[scratch_size];
-    layernorm_full_vec4_impl<Quads, false>(
-        rows, quads, x, eps_ptr, gamma, beta, mean_out, centered_out, sq_out,
+    layernorm_full_vec4_impl<Quads, false, false>(
+        rows, quads, x, nullptr, eps_ptr, gamma, beta, nullptr, mean_out, centered_out, sq_out,
         var_out, stab_out, dev_out, norm_out, scaled_out, out, scratch, fscratch);
+}
+
+// Fused Residual Add + LayerNorm (warp & block kernels).
+template <unsigned Quads>
+__global__ void res_layernorm_full_vec4_warp_kernel(
+    uint64_t rows, uint64_t quads,
+    const float * __restrict__ x, const float * __restrict__ res,
+    const float * __restrict__ eps_ptr,
+    const float * __restrict__ gamma, const float * __restrict__ beta,
+    float * __restrict__ res_out,
+    float * __restrict__ mean_out, float * __restrict__ centered_out, float * __restrict__ sq_out,
+    float * __restrict__ var_out, float * __restrict__ stab_out, float * __restrict__ dev_out,
+    float * __restrict__ norm_out, float * __restrict__ scaled_out, float * __restrict__ out) {
+#ifndef __CUDACC__
+    __shared__ DS host_scratch[block_size];
+    __shared__ float host_fscratch[block_size];
+#else
+    DS *host_scratch = nullptr;
+    float *host_fscratch = nullptr;
+#endif
+    layernorm_full_vec4_impl<Quads, true, true>(
+        rows, quads, x, res, eps_ptr, gamma, beta, res_out, mean_out, centered_out, sq_out,
+        var_out, stab_out, dev_out, norm_out, scaled_out, out, host_scratch, host_fscratch);
+}
+
+template <unsigned Quads>
+__global__ void res_layernorm_full_vec4_block_kernel(
+    uint64_t rows, uint64_t quads,
+    const float * __restrict__ x, const float * __restrict__ res,
+    const float * __restrict__ eps_ptr,
+    const float * __restrict__ gamma, const float * __restrict__ beta,
+    float * __restrict__ res_out,
+    float * __restrict__ mean_out, float * __restrict__ centered_out, float * __restrict__ sq_out,
+    float * __restrict__ var_out, float * __restrict__ stab_out, float * __restrict__ dev_out,
+    float * __restrict__ norm_out, float * __restrict__ scaled_out, float * __restrict__ out) {
+    __shared__ DS scratch[scratch_size];
+    __shared__ float fscratch[scratch_size];
+    layernorm_full_vec4_impl<Quads, false, true>(
+        rows, quads, x, res, eps_ptr, gamma, beta, res_out, mean_out, centered_out, sq_out,
+        var_out, stab_out, dev_out, norm_out, scaled_out, out, scratch, fscratch);
+}
+
+// Native FP16 / BF16 LayerNorm (+ optional residual add) with FP32 accumulation (64-bit vectorized).
+template <bool IsBf16>
+__global__ void layernorm_half_kernel(
+    uint64_t rows, uint64_t quads,
+    const uint16_t * __restrict__ x, const uint16_t * __restrict__ res,
+    const void * __restrict__ eps_raw, uint32_t eps_dtype,
+    const uint16_t * __restrict__ gamma, const uint16_t * __restrict__ beta,
+    uint16_t * __restrict__ res_out, uint16_t * __restrict__ out) {
+    __shared__ float scratch[scratch_size];
+    const uint64_t cols = quads << 2;
+    const float inv_cols = 1.0f / float(cols);
+    const float eps = load_scalar_as_f32(eps_raw, eps_dtype, 0);
+    const uint64_t *px = reinterpret_cast<const uint64_t *>(x);
+    const uint64_t *pr = res ? reinterpret_cast<const uint64_t *>(res) : nullptr;
+    const uint64_t *pg = reinterpret_cast<const uint64_t *>(gamma);
+    const uint64_t *pb = reinterpret_cast<const uint64_t *>(beta);
+    uint64_t *or_out = res_out ? reinterpret_cast<uint64_t *>(res_out) : nullptr;
+    uint64_t *dst = reinterpret_cast<uint64_t *>(out);
+
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const uint64_t rbase = row * quads;
+        float sum = 0.0f;
+        float sq_sum = 0.0f;
+        for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {
+            float4 v = unpack4_f16_bf16<IsBf16>(ldg_u64(&px[rbase + q]));
+            if (pr) {
+                const float4 rv = unpack4_f16_bf16<IsBf16>(ldg_u64(&pr[rbase + q]));
+                v = {v.x + rv.x, v.y + rv.y, v.z + rv.z, v.w + rv.w};
+                if (or_out) or_out[rbase + q] = pack4_f16_bf16<IsBf16>(v);
+            }
+            sum += (v.x + v.y) + (v.z + v.w);
+            sq_sum += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+        const float mean = combine_block<float, false>(sum, scratch) * inv_cols;
+        const float mean_sq = combine_block<float, false>(sq_sum, scratch) * inv_cols;
+        const float var = fmaxf(mean_sq - mean * mean, 0.0f);
+        const float inv_dev = 1.0f / sqrtf(var + eps);
+        const uint64_t *src2 = or_out ? or_out : px;
+        const bool need_add2 = (pr != nullptr) && (or_out == nullptr);
+        for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {
+            float4 v = unpack4_f16_bf16<IsBf16>(ldg_u64(&src2[rbase + q]));
+            if (need_add2) {
+                const float4 rv = unpack4_f16_bf16<IsBf16>(ldg_u64(&pr[rbase + q]));
+                v = {v.x + rv.x, v.y + rv.y, v.z + rv.z, v.w + rv.w};
+            }
+            const float4 g4 = unpack4_f16_bf16<IsBf16>(ldg_u64(&pg[q]));
+            const float4 b4 = unpack4_f16_bf16<IsBf16>(ldg_u64(&pb[q]));
+            dst[rbase + q] = pack4_f16_bf16<IsBf16>({
+                (v.x - mean) * inv_dev * g4.x + b4.x,
+                (v.y - mean) * inv_dev * g4.y + b4.y,
+                (v.z - mean) * inv_dev * g4.z + b4.z,
+                (v.w - mean) * inv_dev * g4.w + b4.w});
+        }
+    }
 }
 
 // Fused LayerNorm backward d_x implementation shared by warp and block kernels.
@@ -347,23 +456,31 @@ __global__ void layernorm_bwd_dgb_kernel(uint64_t rows, uint64_t quads,
     }
 }
 
-// --- Fused RMSNorm forward and backward kernels ---
+// --- Fused RMSNorm forward (+ optional residual add) and backward kernels ---
 
 // Single-pass RMSNorm implementation shared by warp (cols <= 256) and block (<= 2048) kernels.
-template <unsigned Quads, bool IsWarp>
+template <unsigned Quads, bool IsWarp, bool HasRes = false>
 __device__ HEME_FORCEINLINE void rmsnorm_full_vec4_impl(
     uint64_t rows, uint64_t quads,
-    const float * __restrict__ x, const float * __restrict__ eps_ptr,
+    const float * __restrict__ x, const float * __restrict__ res,
+    const float * __restrict__ eps_ptr,
     const float * __restrict__ scale,
+    float * __restrict__ res_out,
     float * __restrict__ sq_out, float * __restrict__ mean_sq_out,
     float * __restrict__ stab_out, float * __restrict__ inv_rms_out,
     float * __restrict__ norm_out, float * __restrict__ out,
     float *fscratch) {
+    if constexpr (!HasRes) {
+        (void)res;
+        (void)res_out;
+    }
     const uint64_t cols = quads << 2;
     const float inv_cols = 1.0f / float(cols);
     const float eps = *eps_ptr;
     const float4 * __restrict__ px = reinterpret_cast<const float4 *>(x);
+    const float4 * __restrict__ pr = HasRes ? reinterpret_cast<const float4 *>(res) : nullptr;
     const float4 * __restrict__ pg = reinterpret_cast<const float4 *>(scale);
+    float4 * __restrict__ or_out = (HasRes && res_out) ? reinterpret_cast<float4 *>(res_out) : nullptr;
     float4 * __restrict__ osq = sq_out ? reinterpret_cast<float4 *>(sq_out) : nullptr;
     float4 * __restrict__ on = norm_out ? reinterpret_cast<float4 *>(norm_out) : nullptr;
     float4 * __restrict__ dst = reinterpret_cast<float4 *>(out);
@@ -384,7 +501,12 @@ __device__ HEME_FORCEINLINE void rmsnorm_full_vec4_impl(
         for (unsigned k = 0; k < Quads; ++k) {
             const uint64_t q = threadIdx.x + uint64_t(k) * lane_stride;
             if (active && q < quads) {
-                const float4 v = ldg4(&px[rbase + q]);
+                float4 v = ldg4(&px[rbase + q]);
+                if constexpr (HasRes) {
+                    const float4 rv = ldg4(&pr[rbase + q]);
+                    v = {v.x + rv.x, v.y + rv.y, v.z + rv.z, v.w + rv.w};
+                    if (or_out) or_out[rbase + q] = v;
+                }
                 vals[k] = v;
                 const float4 s2v = {v.x * v.x, v.y * v.y, v.z * v.z, v.w * v.w};
                 if (osq) osq[rbase + q] = s2v;
@@ -436,8 +558,8 @@ __global__ void rmsnorm_full_vec4_warp_kernel(
 #else
     float *host_fscratch = nullptr;
 #endif
-    rmsnorm_full_vec4_impl<Quads, true>(
-        rows, quads, x, eps_ptr, scale, sq_out, mean_sq_out,
+    rmsnorm_full_vec4_impl<Quads, true, false>(
+        rows, quads, x, nullptr, eps_ptr, scale, nullptr, sq_out, mean_sq_out,
         stab_out, inv_rms_out, norm_out, out, host_fscratch);
 }
 
@@ -451,9 +573,94 @@ __global__ void rmsnorm_full_vec4_block_kernel(
     float * __restrict__ stab_out, float * __restrict__ inv_rms_out,
     float * __restrict__ norm_out, float * __restrict__ out) {
     __shared__ float fscratch[scratch_size];
-    rmsnorm_full_vec4_impl<Quads, false>(
-        rows, quads, x, eps_ptr, scale, sq_out, mean_sq_out,
+    rmsnorm_full_vec4_impl<Quads, false, false>(
+        rows, quads, x, nullptr, eps_ptr, scale, nullptr, sq_out, mean_sq_out,
         stab_out, inv_rms_out, norm_out, out, fscratch);
+}
+
+// Fused Residual Add + RMSNorm (warp & block kernels).
+template <unsigned Quads>
+__global__ void res_rmsnorm_full_vec4_warp_kernel(
+    uint64_t rows, uint64_t quads,
+    const float * __restrict__ x, const float * __restrict__ res,
+    const float * __restrict__ eps_ptr,
+    const float * __restrict__ scale,
+    float * __restrict__ res_out,
+    float * __restrict__ sq_out, float * __restrict__ mean_sq_out,
+    float * __restrict__ stab_out, float * __restrict__ inv_rms_out,
+    float * __restrict__ norm_out, float * __restrict__ out) {
+#ifndef __CUDACC__
+    __shared__ float host_fscratch[block_size];
+#else
+    float *host_fscratch = nullptr;
+#endif
+    rmsnorm_full_vec4_impl<Quads, true, true>(
+        rows, quads, x, res, eps_ptr, scale, res_out, sq_out, mean_sq_out,
+        stab_out, inv_rms_out, norm_out, out, host_fscratch);
+}
+
+template <unsigned Quads>
+__global__ void res_rmsnorm_full_vec4_block_kernel(
+    uint64_t rows, uint64_t quads,
+    const float * __restrict__ x, const float * __restrict__ res,
+    const float * __restrict__ eps_ptr,
+    const float * __restrict__ scale,
+    float * __restrict__ res_out,
+    float * __restrict__ sq_out, float * __restrict__ mean_sq_out,
+    float * __restrict__ stab_out, float * __restrict__ inv_rms_out,
+    float * __restrict__ norm_out, float * __restrict__ out) {
+    __shared__ float fscratch[scratch_size];
+    rmsnorm_full_vec4_impl<Quads, false, true>(
+        rows, quads, x, res, eps_ptr, scale, res_out, sq_out, mean_sq_out,
+        stab_out, inv_rms_out, norm_out, out, fscratch);
+}
+
+// Native FP16 / BF16 RMSNorm (+ optional residual add) with FP32 accumulation (64-bit vectorized).
+template <bool IsBf16>
+__global__ void rmsnorm_half_kernel(
+    uint64_t rows, uint64_t quads,
+    const uint16_t * __restrict__ x, const uint16_t * __restrict__ res,
+    const void * __restrict__ eps_raw, uint32_t eps_dtype,
+    const uint16_t * __restrict__ scale,
+    uint16_t * __restrict__ res_out, uint16_t * __restrict__ out) {
+    __shared__ float scratch[scratch_size];
+    const uint64_t cols = quads << 2;
+    const float inv_cols = 1.0f / float(cols);
+    const float eps = load_scalar_as_f32(eps_raw, eps_dtype, 0);
+    const uint64_t *px = reinterpret_cast<const uint64_t *>(x);
+    const uint64_t *pr = res ? reinterpret_cast<const uint64_t *>(res) : nullptr;
+    const uint64_t *pg = reinterpret_cast<const uint64_t *>(scale);
+    uint64_t *or_out = res_out ? reinterpret_cast<uint64_t *>(res_out) : nullptr;
+    uint64_t *dst = reinterpret_cast<uint64_t *>(out);
+
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const uint64_t rbase = row * quads;
+        float vsum = 0.0f;
+        for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {
+            float4 v = unpack4_f16_bf16<IsBf16>(ldg_u64(&px[rbase + q]));
+            if (pr) {
+                const float4 rv = unpack4_f16_bf16<IsBf16>(ldg_u64(&pr[rbase + q]));
+                v = {v.x + rv.x, v.y + rv.y, v.z + rv.z, v.w + rv.w};
+                if (or_out) or_out[rbase + q] = pack4_f16_bf16<IsBf16>(v);
+            }
+            vsum += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+        const float mean_sq = combine_block<float, false>(vsum, scratch) * inv_cols;
+        const float inv_rms = 1.0f / sqrtf(mean_sq + eps);
+        const uint64_t *src2 = or_out ? or_out : px;
+        const bool need_add2 = (pr != nullptr) && (or_out == nullptr);
+        for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {
+            float4 v = unpack4_f16_bf16<IsBf16>(ldg_u64(&src2[rbase + q]));
+            if (need_add2) {
+                const float4 rv = unpack4_f16_bf16<IsBf16>(ldg_u64(&pr[rbase + q]));
+                v = {v.x + rv.x, v.y + rv.y, v.z + rv.z, v.w + rv.w};
+            }
+            const float4 g4 = unpack4_f16_bf16<IsBf16>(ldg_u64(&pg[q]));
+            dst[rbase + q] = pack4_f16_bf16<IsBf16>({
+                v.x * inv_rms * g4.x, v.y * inv_rms * g4.y,
+                v.z * inv_rms * g4.z, v.w * inv_rms * g4.w});
+        }
+    }
 }
 
 // Fused RMSNorm backward d_x implementation shared by warp and block kernels.
