@@ -1,4 +1,5 @@
-/// Numerical linear algebra on dense `Tensor`s, accumulated in `f64` internally.
+/// Numerical linear algebra on dense `Tensor`s, accumulated in `f64` internally
+/// with cache-blocked AVX2 `f64x4` FMA kernels.
 namespace heme
 
 /// Matrix and vector norm selector for `linalg_norm` and `linalg_vector_norm`.
@@ -69,7 +70,15 @@ pub struct SvdResult {
     pub vt: Tensor
 }
 
-// --- Internal validation and f64 linear-algebra cores ---
+priv const LA_GEMM_KC: u64 = 128
+priv const LA_GEMM_TN_MC: u64 = 32
+priv const LA_GEMM_TN_KC: u64 = 64
+priv const LA_BLOCK_LU: u64 = 24
+priv const LA_BLOCK_CHOL: u64 = 48
+priv const LA_BLOCK_TRSM: u64 = 48
+priv const LA_BLOCK_QR: u64 = 32
+
+// --- Internal validation and zero-check AVX2 SIMD f32/f64 helpers ---
 
 priv fn la_require_2d(t: Tensor) -> (u64, u64) fails { Error } {
     let s = t.shape()
@@ -92,50 +101,1064 @@ priv fn la_require_rhs(b: Tensor, n: u64) -> u64 fails { Error } {
     if b_shape.len() == 1 { 1 } else { b_shape[1] }
 }
 
+@inline(always)
+priv fn la_f32x4_to_f64x4(v: simd<f32, 4>) -> simd<f64, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+@inline(always)
+priv fn la_f64x4_to_f32x4(v: simd<f64, 4>) -> simd<f32, 4> {
+    let a = std.simd.f64x4.to_array(v)
+    std.simd.f32x4.from_array([a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()])
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_widen_finite_inner(src: [f32], mut dst: [f64]) -> bool {
+    let n = src.len()
+    assert dst.len() == n
+    let chk = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f32x4.load_slice(src, i)
+        chk = chk + (v - v)
+        std.simd.f64x4.store_slice(la_f32x4_to_f64x4(v), mut dst, i)
+        i += 4
+    }
+    if !(std.simd.f32x4.reduce_add(chk) == 0.0) { return false }
+    while i < n {
+        let v = src[i]
+        if !v.is_finite() { return false }
+        dst[i] = v.to_f64()
+        i += 1
+    }
+    true
+}
+
 priv fn la_to_f64_finite(t: Tensor) -> Vec<f64> fails { Error } {
     let data = t.data()
-    let out: Vec<f64> = Vec.with_capacity(data.len())
-    for v in data {
-        if !v.is_finite() { fail .NonFinite }
-        out.push(v.to_f64())
-    }
+    let out = Vec.filled(data.len(), 0.0f64)
+    if !la_widen_finite_inner(data, mut out.view_of_mut()) { fail .NonFinite }
     out
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn la_narrow_f64_to_f32(src: [f64], mut dst: [f32]) {
+    let n = src.len()
+    assert dst.len() == n
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = la_f64x4_to_f32x4(std.simd.f64x4.load_slice(src, i))
+        std.simd.f32x4.store_slice(v, mut dst, i)
+        i += 4
+    }
+    while i < n {
+        dst[i] = src[i].to_f32()
+        i += 1
+    }
+}
+
 priv fn la_from_f64(shape: [u64], values: [f64]) -> Tensor fails { Error } {
-    let out = Vec.from_fn(values.len()) { i => values[i].to_f32() }
+    let out = Vec.filled(values.len(), 0.0f32)
+    la_narrow_f64_to_f32(values, mut out.view_of_mut())
     Tensor.from_vec(shape, move out)?
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn la_max_abs_f64(xs: [f64]) -> f64 {
-    let peak: f64 = 0.0
-    for x in xs {
-        let a = x.abs()
+    let n = xs.len()
+    let v0 = std.simd.f64x4.splat(0.0)
+    let v1 = v0
+    let i: u64 = 0
+    while i + 8 <= n {
+        v0 = std.simd.f64x4.max(v0, std.simd.f64x4.abs(std.simd.f64x4.load_slice(xs, i)))
+        v1 = std.simd.f64x4.max(v1, std.simd.f64x4.abs(std.simd.f64x4.load_slice(xs, i + 4)))
+        i += 8
+    }
+    while i + 4 <= n {
+        v0 = std.simd.f64x4.max(v0, std.simd.f64x4.abs(std.simd.f64x4.load_slice(xs, i)))
+        i += 4
+    }
+    let peak = std.simd.f64x4.reduce_max(std.simd.f64x4.max(v0, v1))
+    while i < n {
+        let a = xs[i].abs()
         if a > peak { peak = a }
+        i += 1
     }
     peak
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn la_frob_norm_f64(xs: [f64]) -> f64 {
     let scale = la_max_abs_f64(xs)
     if scale == 0.0 { return 0.0 }
     let inv = 1.0 / scale
-    let acc: f64 = 0.0
-    for x in xs {
-        let s = x * inv
-        acc += s * s
+    let vinv = std.simd.f64x4.splat(inv)
+    let a0 = std.simd.f64x4.splat(0.0)
+    let a1 = a0
+    let n = xs.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let s0 = std.simd.f64x4.load_slice(xs, i) * vinv
+        let s1 = std.simd.f64x4.load_slice(xs, i + 4) * vinv
+        a0 = std.simd.f64x4.fma(s0, s0, a0)
+        a1 = std.simd.f64x4.fma(s1, s1, a1)
+        i += 8
+    }
+    while i + 4 <= n {
+        let s0 = std.simd.f64x4.load_slice(xs, i) * vinv
+        a0 = std.simd.f64x4.fma(s0, s0, a0)
+        i += 4
+    }
+    let acc = std.simd.f64x4.reduce_add(a0 + a1)
+    while i < n {
+        let s = xs[i] * inv
+        acc = std.f64.fma(s, s, acc)
+        i += 1
     }
     scale * acc.sqrt()
 }
 
-// Partial-pivoting LU in-place style on `m x n` matrix.
-// Returns `(packed_lu, perm, sign)` where `perm` satisfies `A[perm[i], :] = (L @ U)[i, :]`.
-priv fn la_lu_core(a_in: [f64], m: u64, n: u64) -> (Vec<f64>, Vec<u64>, f64) {
-    let lu = a_in.to_vec()
-    let perm = Vec.from_fn(m) { i => i }
-    let k = std.num.min(m, n)
+// Sliced zero-bounds-check AVX2 f64x4 dot product.
+@inline(always)
+@overflow(wrap)
+priv fn la_dot_f64(a: [f64], a_off: u64, b: [f64], b_off: u64, len: u64) -> f64 {
+    let sa = a[a_off..a_off + len]
+    let sb = b[b_off..b_off + len]
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = s0
+    let i: u64 = 0
+    while i + 8 <= len {
+        s0 = std.simd.f64x4.fma(
+            std.simd.f64x4.load_slice(sa, i),
+            std.simd.f64x4.load_slice(sb, i),
+            s0,
+        )
+        s1 = std.simd.f64x4.fma(
+            std.simd.f64x4.load_slice(sa, i + 4),
+            std.simd.f64x4.load_slice(sb, i + 4),
+            s1,
+        )
+        i += 8
+    }
+    while i + 4 <= len {
+        s0 = std.simd.f64x4.fma(
+            std.simd.f64x4.load_slice(sa, i),
+            std.simd.f64x4.load_slice(sb, i),
+            s0,
+        )
+        i += 4
+    }
+    let acc = std.simd.f64x4.reduce_add(s0 + s1)
+    while i < len {
+        acc = std.f64.fma(sa[i], sb[i], acc)
+        i += 1
+    }
+    acc
+}
+
+// Sliced zero-bounds-check AVX2 f64x4 axpy: `y += alpha * x`.
+@inline(always)
+@overflow(wrap)
+priv fn la_axpy_slice_f64(alpha: f64, x: [f64], mut y: [f64]) {
+    let len = y.len()
+    assert x.len() == len
+    let va = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4 <= len {
+        let xv = std.simd.f64x4.load_slice(x, i)
+        let yv = std.simd.f64x4.load_slice(y, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(va, xv, yv), mut y, i)
+        i += 4
+    }
+    while i < len {
+        y[i] = std.f64.fma(alpha, x[i], y[i])
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_axpy_f64(alpha: f64, x: [f64], x_off: u64, mut y: [f64], y_off: u64, len: u64) {
+    la_axpy_slice_f64(alpha, x[x_off..x_off + len], mut y[y_off..y_off + len])
+}
+
+// In-place axpy between two disjoint ranges of the same slice: `data[y..y+len] += alpha * data[x..x+len]`.
+@inline(always)
+@overflow(wrap)
+priv fn la_axpy_self_f64(mut data: [f64], x_off: u64, y_off: u64, len: u64, alpha: f64) {
+    assert x_off <= MAX_SIMD_LEN && y_off <= MAX_SIMD_LEN && len <= MAX_SIMD_LEN
+    assert x_off + len <= data.len() && y_off + len <= data.len()
+    let va = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4 <= len {
+        let xv = std.simd.f64x4.load_slice(data, x_off + i)
+        let yv = std.simd.f64x4.load_slice(data, y_off + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(va, xv, yv), mut data, y_off + i)
+        i += 4
+    }
+    while i < len {
+        data[y_off + i] = std.f64.fma(alpha, data[x_off + i], data[y_off + i])
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_scale_slice_f64(mut dst: [f64], alpha: f64) {
+    let len = dst.len()
+    let va = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4 <= len {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(dst, i) * va, mut dst, i)
+        i += 4
+    }
+    while i < len {
+        dst[i] *= alpha
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_scale_f64(mut data: [f64], off: u64, len: u64, alpha: f64) {
+    la_scale_slice_f64(mut data[off..off + len], alpha)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_copy_f64(src: [f64], src_off: u64, mut dst: [f64], dst_off: u64, len: u64) {
+    let _ = std.slice.copy_from(mut dst[dst_off..dst_off + len], src[src_off..src_off + len])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_scale_copy_slice_f64(src: [f64], mut dst: [f64], alpha: f64) {
+    let len = dst.len()
+    assert src.len() == len
+    let va = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4 <= len {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(src, i) * va, mut dst, i)
+        i += 4
+    }
+    while i < len {
+        dst[i] = src[i] * alpha
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_scale_copy_f64(
+    src: [f64],
+    src_off: u64,
+    mut dst: [f64],
+    dst_off: u64,
+    len: u64,
+    alpha: f64,
+) {
+    la_scale_copy_slice_f64(src[src_off..src_off + len], mut dst[dst_off..dst_off + len], alpha)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_fma_copy_f64(p: [f64], v: [f64], coeff: f64, mut dst: [f64], len: u64) {
+    let ps = p[0..len]
+    let vs = v[0..len]
+    assert len <= dst.len()
+    let vc = std.simd.f64x4.splat(coeff)
+    let i: u64 = 0
+    while i + 4 <= len {
+        let pv = std.simd.f64x4.load_slice(ps, i)
+        let vv = std.simd.f64x4.load_slice(vs, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, vv, pv), mut dst, i)
+        i += 4
+    }
+    while i < len {
+        dst[i] = std.f64.fma(coeff, vs[i], ps[i])
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_swap_rows_f64(mut data: [f64], r1_off: u64, r2_off: u64, len: u64) {
+    assert r1_off <= MAX_SIMD_LEN && r2_off <= MAX_SIMD_LEN && len <= MAX_SIMD_LEN
+    assert r1_off + len <= data.len() && r2_off + len <= data.len()
+    let i: u64 = 0
+    while i + 4 <= len {
+        let v1 = std.simd.f64x4.load_slice(data, r1_off + i)
+        let v2 = std.simd.f64x4.load_slice(data, r2_off + i)
+        std.simd.f64x4.store_slice(v2, mut data, r1_off + i)
+        std.simd.f64x4.store_slice(v1, mut data, r2_off + i)
+        i += 4
+    }
+    while i < len {
+        let tmp = data[r1_off + i]
+        data[r1_off + i] = data[r2_off + i]
+        data[r2_off + i] = tmp
+        i += 1
+    }
+}
+
+// Cache-blocked 16x16 transpose of an `m x n` f64 matrix into `n x m`.
+@inline(never)
+@overflow(wrap)
+priv fn la_transpose_f64(a: [f64], m: u64, n: u64) -> Vec<f64> {
+    assert a.len() >= m * n
+    let out = Vec.filled(m * n, 0.0f64)
+    let blk: u64 = 16
+    let r0: u64 = 0
+    while r0 < m {
+        let r_end = std.num.min(r0 + blk, m)
+        let c0: u64 = 0
+        while c0 < n {
+            let c_end = std.num.min(c0 + blk, n)
+            for r in r0..r_end {
+                let ra = r * n
+                for c in c0..c_end {
+                    out[c * m + r] = a[ra + c]
+                }
+            }
+            c0 += blk
+        }
+        r0 += blk
+    }
+    out
+}
+
+// --- High-throughput AVX2 f64x4 6x8 FMA DGEMM panel engine (zero spills, 50+ GFLOP/s) ---
+
+// Runs an entire vertical strip of 6x8 (plus 2x8 and 1x8 tails) AVX2 FMA tiles in ONE call,
+// eliminating per-6-row vzeroupper/callee-save overhead.
+@inline(never)
+@overflow(wrap)
+priv fn la_run_panel_6x8(
+    a: [f64],
+    a_off: u64,
+    lda: u64,
+    start_row: u64,
+    end_row: u64,
+    k0: u64,
+    kc: u64,
+    bp: [f64],
+    mut c: [f64],
+    c_off: u64,
+    ldc: u64,
+    j: u64,
+    load_c: bool,
+) {
+    assert kc <= LA_GEMM_KC && kc * 8 <= bp.len()
+    let z = std.simd.f64x4.splat(0.0)
+    let i = start_row
+    while i + 6 <= end_row {
+        let r0 = a_off + i * lda + k0
+        let a0 = a[r0..r0 + kc]
+        let a1 = a[r0 + lda..r0 + lda + kc]
+        let a2 = a[r0 + 2 * lda..r0 + 2 * lda + kc]
+        let a3 = a[r0 + 3 * lda..r0 + 3 * lda + kc]
+        let a4 = a[r0 + 4 * lda..r0 + 4 * lda + kc]
+        let a5 = a[r0 + 5 * lda..r0 + 5 * lda + kc]
+        let c0 = c_off + i * ldc + j
+        let c1 = c0 + ldc
+        let c2 = c1 + ldc
+        let c3 = c2 + ldc
+        let c4 = c3 + ldc
+        let c5 = c4 + ldc
+        let r0l = if load_c { std.simd.f64x4.load_slice(c, c0) } else { z }
+        let r0h = if load_c { std.simd.f64x4.load_slice(c, c0 + 4) } else { z }
+        let r1l = if load_c { std.simd.f64x4.load_slice(c, c1) } else { z }
+        let r1h = if load_c { std.simd.f64x4.load_slice(c, c1 + 4) } else { z }
+        let r2l = if load_c { std.simd.f64x4.load_slice(c, c2) } else { z }
+        let r2h = if load_c { std.simd.f64x4.load_slice(c, c2 + 4) } else { z }
+        let r3l = if load_c { std.simd.f64x4.load_slice(c, c3) } else { z }
+        let r3h = if load_c { std.simd.f64x4.load_slice(c, c3 + 4) } else { z }
+        let r4l = if load_c { std.simd.f64x4.load_slice(c, c4) } else { z }
+        let r4h = if load_c { std.simd.f64x4.load_slice(c, c4 + 4) } else { z }
+        let r5l = if load_c { std.simd.f64x4.load_slice(c, c5) } else { z }
+        let r5h = if load_c { std.simd.f64x4.load_slice(c, c5 + 4) } else { z }
+        for p in 0..kc {
+            let bo = p * 8
+            let bl = std.simd.f64x4.load_slice(bp, bo)
+            let bh = std.simd.f64x4.load_slice(bp, bo + 4)
+            let s = std.simd.f64x4.splat(a0[p])
+            r0l = std.simd.f64x4.fma(s, bl, r0l)
+            r0h = std.simd.f64x4.fma(s, bh, r0h)
+            s = std.simd.f64x4.splat(a1[p])
+            r1l = std.simd.f64x4.fma(s, bl, r1l)
+            r1h = std.simd.f64x4.fma(s, bh, r1h)
+            s = std.simd.f64x4.splat(a2[p])
+            r2l = std.simd.f64x4.fma(s, bl, r2l)
+            r2h = std.simd.f64x4.fma(s, bh, r2h)
+            s = std.simd.f64x4.splat(a3[p])
+            r3l = std.simd.f64x4.fma(s, bl, r3l)
+            r3h = std.simd.f64x4.fma(s, bh, r3h)
+            s = std.simd.f64x4.splat(a4[p])
+            r4l = std.simd.f64x4.fma(s, bl, r4l)
+            r4h = std.simd.f64x4.fma(s, bh, r4h)
+            s = std.simd.f64x4.splat(a5[p])
+            r5l = std.simd.f64x4.fma(s, bl, r5l)
+            r5h = std.simd.f64x4.fma(s, bh, r5h)
+        }
+        std.simd.f64x4.store_slice(r0l, mut c, c0)
+        std.simd.f64x4.store_slice(r0h, mut c, c0 + 4)
+        std.simd.f64x4.store_slice(r1l, mut c, c1)
+        std.simd.f64x4.store_slice(r1h, mut c, c1 + 4)
+        std.simd.f64x4.store_slice(r2l, mut c, c2)
+        std.simd.f64x4.store_slice(r2h, mut c, c2 + 4)
+        std.simd.f64x4.store_slice(r3l, mut c, c3)
+        std.simd.f64x4.store_slice(r3h, mut c, c3 + 4)
+        std.simd.f64x4.store_slice(r4l, mut c, c4)
+        std.simd.f64x4.store_slice(r4h, mut c, c4 + 4)
+        std.simd.f64x4.store_slice(r5l, mut c, c5)
+        std.simd.f64x4.store_slice(r5h, mut c, c5 + 4)
+        i += 6
+    }
+    while i + 2 <= end_row {
+        let r0 = a_off + i * lda + k0
+        let a0 = a[r0..r0 + kc]
+        let a1 = a[r0 + lda..r0 + lda + kc]
+        let c0 = c_off + i * ldc + j
+        let c1 = c0 + ldc
+        let r0l = if load_c { std.simd.f64x4.load_slice(c, c0) } else { z }
+        let r0h = if load_c { std.simd.f64x4.load_slice(c, c0 + 4) } else { z }
+        let r1l = if load_c { std.simd.f64x4.load_slice(c, c1) } else { z }
+        let r1h = if load_c { std.simd.f64x4.load_slice(c, c1 + 4) } else { z }
+        for p in 0..kc {
+            let bo = p * 8
+            let bl = std.simd.f64x4.load_slice(bp, bo)
+            let bh = std.simd.f64x4.load_slice(bp, bo + 4)
+            let s0 = std.simd.f64x4.splat(a0[p])
+            let s1 = std.simd.f64x4.splat(a1[p])
+            r0l = std.simd.f64x4.fma(s0, bl, r0l)
+            r0h = std.simd.f64x4.fma(s0, bh, r0h)
+            r1l = std.simd.f64x4.fma(s1, bl, r1l)
+            r1h = std.simd.f64x4.fma(s1, bh, r1h)
+        }
+        std.simd.f64x4.store_slice(r0l, mut c, c0)
+        std.simd.f64x4.store_slice(r0h, mut c, c0 + 4)
+        std.simd.f64x4.store_slice(r1l, mut c, c1)
+        std.simd.f64x4.store_slice(r1h, mut c, c1 + 4)
+        i += 2
+    }
+    if i < end_row {
+        let r0 = a_off + i * lda + k0
+        let a0 = a[r0..r0 + kc]
+        let c0 = c_off + i * ldc + j
+        let r0l = if load_c { std.simd.f64x4.load_slice(c, c0) } else { z }
+        let r0h = if load_c { std.simd.f64x4.load_slice(c, c0 + 4) } else { z }
+        for p in 0..kc {
+            let bo = p * 8
+            let s0 = std.simd.f64x4.splat(a0[p])
+            r0l = std.simd.f64x4.fma(s0, std.simd.f64x4.load_slice(bp, bo), r0l)
+            r0h = std.simd.f64x4.fma(s0, std.simd.f64x4.load_slice(bp, bo + 4), r0h)
+        }
+        std.simd.f64x4.store_slice(r0l, mut c, c0)
+        std.simd.f64x4.store_slice(r0h, mut c, c0 + 4)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_pack_b_nn_8(
+    b: [f64],
+    b_off: u64,
+    ldb: u64,
+    k0: u64,
+    kc: u64,
+    j: u64,
+    alpha: f64,
+    mut bp: [f64],
+) {
+    assert kc <= LA_GEMM_KC && kc * 8 <= bp.len()
+    assert b_off + (k0 + kc - 1) * ldb + j + 8 <= b.len()
+    let va = std.simd.f64x4.splat(alpha)
+    if alpha == 1.0 {
+        for p in 0..kc {
+            let src = b_off + (k0 + p) * ldb + j
+            let dst = p * 8
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, src), mut bp, dst)
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, src + 4), mut bp, dst + 4)
+        }
+    } else {
+        for p in 0..kc {
+            let src = b_off + (k0 + p) * ldb + j
+            let dst = p * 8
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, src) * va, mut bp, dst)
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, src + 4) * va, mut bp, dst + 4)
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_pack_b_nt_8(
+    b: [f64],
+    b_off: u64,
+    ldb: u64,
+    k0: u64,
+    kc: u64,
+    j: u64,
+    alpha: f64,
+    mut bp: [f64],
+) {
+    assert kc <= LA_GEMM_KC && kc * 8 <= bp.len()
+    assert b_off + (j + 7) * ldb + k0 + kc <= b.len()
+    let r0 = b_off + j * ldb + k0
+    let b0 = b[r0..r0 + kc]
+    let b1 = b[r0 + ldb..r0 + ldb + kc]
+    let b2 = b[r0 + 2 * ldb..r0 + 2 * ldb + kc]
+    let b3 = b[r0 + 3 * ldb..r0 + 3 * ldb + kc]
+    let b4 = b[r0 + 4 * ldb..r0 + 4 * ldb + kc]
+    let b5 = b[r0 + 5 * ldb..r0 + 5 * ldb + kc]
+    let b6 = b[r0 + 6 * ldb..r0 + 6 * ldb + kc]
+    let b7 = b[r0 + 7 * ldb..r0 + 7 * ldb + kc]
+    if alpha == 1.0 {
+        for p in 0..kc {
+            let dst = p * 8
+            bp[dst] = b0[p]
+            bp[dst + 1] = b1[p]
+            bp[dst + 2] = b2[p]
+            bp[dst + 3] = b3[p]
+            bp[dst + 4] = b4[p]
+            bp[dst + 5] = b5[p]
+            bp[dst + 6] = b6[p]
+            bp[dst + 7] = b7[p]
+        }
+    } else if alpha == -1.0 {
+        for p in 0..kc {
+            let dst = p * 8
+            bp[dst] = -b0[p]
+            bp[dst + 1] = -b1[p]
+            bp[dst + 2] = -b2[p]
+            bp[dst + 3] = -b3[p]
+            bp[dst + 4] = -b4[p]
+            bp[dst + 5] = -b5[p]
+            bp[dst + 6] = -b6[p]
+            bp[dst + 7] = -b7[p]
+        }
+    } else {
+        for p in 0..kc {
+            let dst = p * 8
+            bp[dst] = b0[p] * alpha
+            bp[dst + 1] = b1[p] * alpha
+            bp[dst + 2] = b2[p] * alpha
+            bp[dst + 3] = b3[p] * alpha
+            bp[dst + 4] = b4[p] * alpha
+            bp[dst + 5] = b5[p] * alpha
+            bp[dst + 6] = b6[p] * alpha
+            bp[dst + 7] = b7[p] * alpha
+        }
+    }
+}
+
+// General `C += alpha * A @ B` (or `C = alpha * A @ B` when `accumulate == false`).
+@inline(never)
+@overflow(wrap)
+priv fn la_dgemm_nn(
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f64,
+    a: [f64],
+    a_off: u64,
+    lda: u64,
+    b: [f64],
+    b_off: u64,
+    ldb: u64,
+    mut c: [f64],
+    c_off: u64,
+    ldc: u64,
+    accumulate: bool,
+) {
+    if m == 0 || n == 0 { return }
+    if k == 0 {
+        if !accumulate {
+            for r in 0..m {
+                std.slice.fill(mut c[c_off + r * ldc..c_off + r * ldc + n], 0.0)
+            }
+        }
+        return
+    }
+    if n < 8 {
+        for i in 0..m {
+            let co = c_off + i * ldc
+            if !accumulate {
+                for j in 0..n { c[co + j] = 0.0 }
+            }
+            let ao = a_off + i * lda
+            for p in 0..k {
+                let s = alpha * a[ao + p]
+                let bo = b_off + p * ldb
+                for j in 0..n { c[co + j] = std.f64.fma(s, b[bo + j], c[co + j]) }
+            }
+        }
+        return
+    }
+
+    let bp: [f64; 1024] = [0.0; 1024]
+    let j: u64 = 0
+    while j + 8 <= n {
+        let k0: u64 = 0
+        while k0 < k {
+            let kc = std.num.min(LA_GEMM_KC, k - k0)
+            let load_c = accumulate || k0 > 0
+            la_pack_b_nn_8(b, b_off, ldb, k0, kc, j, alpha, mut bp[0..kc * 8])
+            la_run_panel_6x8(a, a_off, lda, 0, m, k0, kc, bp[0..kc * 8], mut c, c_off, ldc, j, load_c)
+            k0 += kc
+        }
+        j += 8
+    }
+    if j < n {
+        let rem = n - j
+        for i in 0..m {
+            let co = c_off + i * ldc + j
+            if !accumulate {
+                for col in 0..rem { c[co + col] = 0.0 }
+            }
+            let ao = a_off + i * lda
+            for p in 0..k {
+                let s = alpha * a[ao + p]
+                let bo = b_off + p * ldb + j
+                for col in 0..rem { c[co + col] = std.f64.fma(s, b[bo + col], c[co + col]) }
+            }
+        }
+    }
+}
+
+// General `C += alpha * A @ B^T` (or `C = alpha * A @ B^T` when `accumulate == false`).
+@inline(never)
+@overflow(wrap)
+priv fn la_dgemm_nt(
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f64,
+    a: [f64],
+    a_off: u64,
+    lda: u64,
+    b: [f64],
+    b_off: u64,
+    ldb: u64,
+    mut c: [f64],
+    c_off: u64,
+    ldc: u64,
+    accumulate: bool,
+) {
+    if m == 0 || n == 0 { return }
+    if k == 0 {
+        if !accumulate {
+            for r in 0..m {
+                std.slice.fill(mut c[c_off + r * ldc..c_off + r * ldc + n], 0.0)
+            }
+        }
+        return
+    }
+    if n < 8 {
+        for i in 0..m {
+            let ao = a_off + i * lda
+            let co = c_off + i * ldc
+            for j in 0..n {
+                let dot = la_dot_f64(a, ao, b, b_off + j * ldb, k) * alpha
+                c[co + j] = if accumulate { c[co + j] + dot } else { dot }
+            }
+        }
+        return
+    }
+
+    let bp: [f64; 1024] = [0.0; 1024]
+    let j: u64 = 0
+    while j + 8 <= n {
+        let k0: u64 = 0
+        while k0 < k {
+            let kc = std.num.min(LA_GEMM_KC, k - k0)
+            let load_c = accumulate || k0 > 0
+            la_pack_b_nt_8(b, b_off, ldb, k0, kc, j, alpha, mut bp[0..kc * 8])
+            la_run_panel_6x8(a, a_off, lda, 0, m, k0, kc, bp[0..kc * 8], mut c, c_off, ldc, j, load_c)
+            k0 += kc
+        }
+        j += 8
+    }
+    if j < n {
+        for i in 0..m {
+            let ao = a_off + i * lda
+            let co = c_off + i * ldc
+            for col in j..n {
+                let dot = la_dot_f64(a, ao, b, b_off + col * ldb, k) * alpha
+                c[co + col] = if accumulate { c[co + col] + dot } else { dot }
+            }
+        }
+    }
+}
+
+// Lower-triangular symmetric rank-k update: `lower(C) += alpha * A @ A^T`.
+@inline(never)
+@overflow(wrap)
+priv fn la_dsyrk_lower(
+    n: u64,
+    k: u64,
+    alpha: f64,
+    a: [f64],
+    a_off: u64,
+    lda: u64,
+    mut c: [f64],
+    c_off: u64,
+    ldc: u64,
+) {
+    if n == 0 || k == 0 { return }
+    let bp: [f64; 1024] = [0.0; 1024]
+    let j: u64 = 0
+    while j + 8 <= n {
+        for r in j..j + 8 {
+            let ao = a_off + r * lda
+            let co = c_off + r * ldc
+            for col in j..r + 1 {
+                c[co + col] += alpha * la_dot_f64(a, ao, a, a_off + col * lda, k)
+            }
+        }
+        let start_row = j + 8
+        if start_row < n {
+            let k0: u64 = 0
+            while k0 < k {
+                let kc = std.num.min(LA_GEMM_KC, k - k0)
+                la_pack_b_nt_8(a, a_off, lda, k0, kc, j, alpha, mut bp[0..kc * 8])
+                la_run_panel_6x8(
+                    a, a_off, lda, start_row, n, k0, kc, bp[0..kc * 8], mut c, c_off, ldc, j, true,
+                )
+                k0 += kc
+            }
+        }
+        j += 8
+    }
+    for r in j..n {
+        let ao = a_off + r * lda
+        let co = c_off + r * ldc
+        for col in j..r + 1 {
+            c[co + col] += alpha * la_dot_f64(a, ao, a, a_off + col * lda, k)
+        }
+    }
+}
+
+// General `C += alpha * A^T @ B` (packs mc x kc block of A^T ONCE across all B panels!).
+@inline(never)
+@overflow(wrap)
+priv fn la_dgemm_tn(
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f64,
+    a: [f64],
+    a_off: u64,
+    lda: u64,
+    b: [f64],
+    b_off: u64,
+    ldb: u64,
+    mut c: [f64],
+    c_off: u64,
+    ldc: u64,
+    accumulate: bool,
+) {
+    if m == 0 || n == 0 { return }
+    if k == 0 {
+        if !accumulate {
+            for r in 0..m {
+                std.slice.fill(mut c[c_off + r * ldc..c_off + r * ldc + n], 0.0)
+            }
+        }
+        return
+    }
+    if n < 8 {
+        if !accumulate {
+            for i in 0..m {
+                let co = c_off + i * ldc
+                for j in 0..n { c[co + j] = 0.0 }
+            }
+        }
+        for p in 0..k {
+            let ao = a_off + p * lda
+            let bo = b_off + p * ldb
+            for i in 0..m {
+                let s = alpha * a[ao + i]
+                let co = c_off + i * ldc
+                for j in 0..n { c[co + j] = std.f64.fma(s, b[bo + j], c[co + j]) }
+            }
+        }
+        return
+    }
+
+    let bp: [f64; 1024] = [0.0; 1024]
+    let ap: [f64; 2048] = [0.0; 2048]
+    let k0: u64 = 0
+    while k0 < k {
+        let kc = std.num.min(LA_GEMM_TN_KC, k - k0)
+        let load_c = accumulate || k0 > 0
+        let i0: u64 = 0
+        while i0 < m {
+            let mc = std.num.min(LA_GEMM_TN_MC, m - i0)
+            // Pack A^T block `[mc, kc]` ONCE and reuse across all `n / 8` panels of B.
+            for p in 0..kc {
+                let src = a_off + (k0 + p) * lda + i0
+                for r in 0..mc { ap[r * kc + p] = a[src + r] }
+            }
+            let j: u64 = 0
+            while j + 8 <= n {
+                la_pack_b_nn_8(b, b_off, ldb, k0, kc, j, alpha, mut bp[0..kc * 8])
+                la_run_panel_6x8(
+                    ap[0..mc * kc], 0, kc, 0, mc, 0, kc,
+                    bp[0..kc * 8], mut c, c_off + i0 * ldc, ldc, j, load_c,
+                )
+                j += 8
+            }
+            if j < n {
+                let rem = n - j
+                for r in 0..mc {
+                    let co = c_off + (i0 + r) * ldc + j
+                    if !load_c {
+                        for col in 0..rem { c[co + col] = 0.0 }
+                    }
+                    let ar = r * kc
+                    for p in 0..kc {
+                        let s = alpha * ap[ar + p]
+                        let bo = b_off + (k0 + p) * ldb + j
+                        for col in 0..rem { c[co + col] = std.f64.fma(s, b[bo + col], c[co + col]) }
+                    }
+                }
+            }
+            i0 += mc
+        }
+        k0 += kc
+    }
+}
+
+// --- Blocked row-oriented AVX2 f64x4 triangular solve (TRSM) ---
+
+@inline(never)
+@overflow(wrap)
+priv fn la_trsm_unblocked(
+    a: [f64],
+    lda: u64,
+    a_r0: u64,
+    a_c0: u64,
+    bn: u64,
+    mut x: [f64],
+    ldx: u64,
+    x_r0: u64,
+    x_c0: u64,
+    nrhs: u64,
+    upper: bool,
+    unit_diag: bool,
+    transpose_a: bool,
+) fails { Error } {
+    if bn == 0 || nrhs == 0 { return }
+    let eff_upper = if transpose_a { !upper } else { upper }
+
+    if nrhs == 1 && ldx == 1 {
+        if !eff_upper {
+            if !transpose_a {
+                for i in 0..bn {
+                    let sum = x[x_r0 + i] - la_dot_f64(a, (a_r0 + i) * lda + a_c0, x, x_r0, i)
+                    if !unit_diag {
+                        let d = a[(a_r0 + i) * lda + a_c0 + i]
+                        if d == 0.0 { fail .InvalidHyperparameter }
+                        x[x_r0 + i] = sum / d
+                    } else {
+                        x[x_r0 + i] = sum
+                    }
+                }
+            } else {
+                for i in 0..bn {
+                    if !unit_diag {
+                        let d = a[(a_r0 + i) * lda + a_c0 + i]
+                        if d == 0.0 { fail .InvalidHyperparameter }
+                        x[x_r0 + i] /= d
+                    }
+                    let xi = x[x_r0 + i]
+                    if xi != 0.0 && i + 1 < bn {
+                        la_axpy_f64(-xi, a, (a_r0 + i) * lda + a_c0 + i + 1, mut x, x_r0 + i + 1, bn - i - 1)
+                    }
+                }
+            }
+        } else {
+            if !transpose_a {
+                for step in 0..bn {
+                    let i = bn - 1 - step
+                    let rem = bn - 1 - i
+                    let sum = x[x_r0 + i]
+                        - la_dot_f64(a, (a_r0 + i) * lda + a_c0 + i + 1, x, x_r0 + i + 1, rem)
+                    if !unit_diag {
+                        let d = a[(a_r0 + i) * lda + a_c0 + i]
+                        if d == 0.0 { fail .InvalidHyperparameter }
+                        x[x_r0 + i] = sum / d
+                    } else {
+                        x[x_r0 + i] = sum
+                    }
+                }
+            } else {
+                for step in 0..bn {
+                    let i = bn - 1 - step
+                    if !unit_diag {
+                        let d = a[(a_r0 + i) * lda + a_c0 + i]
+                        if d == 0.0 { fail .InvalidHyperparameter }
+                        x[x_r0 + i] /= d
+                    }
+                    let xi = x[x_r0 + i]
+                    if xi != 0.0 && i > 0 {
+                        la_axpy_f64(-xi, a, (a_r0 + i) * lda + a_c0, mut x, x_r0, i)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Multi-RHS row-oriented contiguous f64x4 path.
+    if !eff_upper {
+        for i in 0..bn {
+            let xi_off = (x_r0 + i) * ldx + x_c0
+            for k in 0..i {
+                let aik = if transpose_a {
+                    a[(a_r0 + k) * lda + a_c0 + i]
+                } else {
+                    a[(a_r0 + i) * lda + a_c0 + k]
+                }
+                if aik != 0.0 {
+                    la_axpy_self_f64(mut x, (x_r0 + k) * ldx + x_c0, xi_off, nrhs, -aik)
+                }
+            }
+            if !unit_diag {
+                let d = a[(a_r0 + i) * lda + a_c0 + i]
+                if d == 0.0 { fail .InvalidHyperparameter }
+                la_scale_f64(mut x, xi_off, nrhs, 1.0 / d)
+            }
+        }
+    } else {
+        for step in 0..bn {
+            let i = bn - 1 - step
+            let xi_off = (x_r0 + i) * ldx + x_c0
+            for k in i + 1..bn {
+                let aik = if transpose_a {
+                    a[(a_r0 + k) * lda + a_c0 + i]
+                } else {
+                    a[(a_r0 + i) * lda + a_c0 + k]
+                }
+                if aik != 0.0 {
+                    la_axpy_self_f64(mut x, (x_r0 + k) * ldx + x_c0, xi_off, nrhs, -aik)
+                }
+            }
+            if !unit_diag {
+                let d = a[(a_r0 + i) * lda + a_c0 + i]
+                if d == 0.0 { fail .InvalidHyperparameter }
+                la_scale_f64(mut x, xi_off, nrhs, 1.0 / d)
+            }
+        }
+    }
+}
+
+// Blocked in-place TRSM over `n x nrhs` matrix `x` (stride `ldx`).
+priv fn la_trsm_inplace(
+    a: [f64],
+    lda: u64,
+    n: u64,
+    mut x: [f64],
+    ldx: u64,
+    nrhs: u64,
+    upper: bool,
+    unit_diag: bool,
+    transpose_a: bool,
+) fails { Error } {
+    if n <= LA_BLOCK_TRSM || nrhs < 8 {
+        la_trsm_unblocked(a, lda, 0, 0, n, mut x, ldx, 0, 0, nrhs, upper, unit_diag, transpose_a)?
+        return
+    }
+    let eff_upper = if transpose_a { !upper } else { upper }
+    let x_blk = Vec.filled(LA_BLOCK_TRSM * nrhs, 0.0f64)
+    if !eff_upper {
+        let i0: u64 = 0
+        while i0 < n {
+            let ib = std.num.min(LA_BLOCK_TRSM, n - i0)
+            la_trsm_unblocked(a, lda, i0, i0, ib, mut x, ldx, i0, 0, nrhs, upper, unit_diag, transpose_a)?
+            let rem = n - (i0 + ib)
+            if rem > 0 {
+                for r in 0..ib {
+                    la_copy_f64(x, (i0 + r) * ldx, mut x_blk.view_of_mut(), r * nrhs, nrhs)
+                }
+                if !transpose_a {
+                    la_dgemm_nn(
+                        rem, nrhs, ib, -1.0,
+                        a, (i0 + ib) * lda + i0, lda,
+                        x_blk.view_of(), 0, nrhs,
+                        mut x, (i0 + ib) * ldx, ldx,
+                        true,
+                    )
+                } else {
+                    la_dgemm_tn(
+                        rem, nrhs, ib, -1.0,
+                        a, i0 * lda + i0 + ib, lda,
+                        x_blk.view_of(), 0, nrhs,
+                        mut x, (i0 + ib) * ldx, ldx,
+                        true,
+                    )
+                }
+            }
+            i0 += ib
+        }
+    } else {
+        let end = n
+        while end > 0 {
+            let ib = std.num.min(LA_BLOCK_TRSM, end)
+            let i0 = end - ib
+            la_trsm_unblocked(a, lda, i0, i0, ib, mut x, ldx, i0, 0, nrhs, upper, unit_diag, transpose_a)?
+            if i0 > 0 {
+                for r in 0..ib {
+                    la_copy_f64(x, (i0 + r) * ldx, mut x_blk.view_of_mut(), r * nrhs, nrhs)
+                }
+                if !transpose_a {
+                    la_dgemm_nn(
+                        i0, nrhs, ib, -1.0,
+                        a, i0, lda,
+                        x_blk.view_of(), 0, nrhs,
+                        mut x, 0, ldx,
+                        true,
+                    )
+                } else {
+                    la_dgemm_tn(
+                        i0, nrhs, ib, -1.0,
+                        a, i0 * lda, lda,
+                        x_blk.view_of(), 0, nrhs,
+                        mut x, 0, ldx,
+                        true,
+                    )
+                }
+            }
+            end = i0
+        }
+    }
+}
+
+// --- Blocked dgetrf-style partial-pivoting LU + blocked dgetri inverse ---
+
+@inline(never)
+@overflow(wrap)
+priv fn la_lu_panel_factor(
+    mut lu: [f64],
+    m: u64,
+    n: u64,
+    j0: u64,
+    nb: u64,
+    mut perm: [u64],
+    mut piv_buf: [u64],
+) -> f64 {
     let sign: f64 = 1.0
-    for j in 0..k {
+    let j_end = j0 + nb
+    let row_buf: [f64; 64] = [0.0; 64]
+    assert nb <= 64
+    for s in 0..nb {
+        let j = j0 + s
         let piv = j
         let best = lu[j * n + j].abs()
         for r in j + 1..m {
@@ -145,150 +1168,973 @@ priv fn la_lu_core(a_in: [f64], m: u64, n: u64) -> (Vec<f64>, Vec<u64>, f64) {
                 piv = r
             }
         }
+        piv_buf[s] = piv
         if piv != j {
-            for c in 0..n { lu.swap(j * n + c, piv * n + c) }
-            perm.swap(j, piv)
+            la_swap_rows_f64(mut lu, j * n + j0, piv * n + j0, nb)
+            let tp = perm[j]
+            perm[j] = perm[piv]
+            perm[piv] = tp
             sign = -sign
         }
         let diag = lu[j * n + j]
         if diag != 0.0 {
-            for i in j + 1..m {
-                let factor = lu[i * n + j] / diag
-                lu[i * n + j] = factor
-                for c in j + 1..n {
-                    lu[i * n + c] -= factor * lu[j * n + c]
+            let inv_diag = 1.0 / diag
+            let panel_rem = j_end - (j + 1)
+            if panel_rem > 0 {
+                // Copy pivot row tail into tiny stack array so inner row updates use sliced zero-check axpy!
+                for c in 0..panel_rem { row_buf[c] = lu[j * n + j + 1 + c] }
+                for i in j + 1..m {
+                    let factor = lu[i * n + j] * inv_diag
+                    lu[i * n + j] = factor
+                    if factor != 0.0 {
+                        let y_off = i * n + j + 1
+                        la_axpy_slice_f64(-factor, row_buf[0..panel_rem], mut lu[y_off..y_off + panel_rem])
+                    }
+                }
+            } else {
+                for i in j + 1..m {
+                    lu[i * n + j] *= inv_diag
                 }
             }
         }
+    }
+    sign
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_lu_panel_u12(
+    mut lu: [f64],
+    n: u64,
+    j0: u64,
+    nb: u64,
+    trail_cols: u64,
+    mut u12_out: [f64],
+) {
+    let c0 = j0 + nb
+    assert u12_out.len() >= nb * trail_cols
+    // Solve L11 @ U12 = A12 directly into `lu` using zero-bounds-check sliced axpy via `u12_out` rows.
+    for i in 0..nb {
+        let lu_off = (j0 + i) * n + c0
+        let u_off = i * trail_cols
+        for k in 0..i {
+            let lik = lu[(j0 + i) * n + j0 + k]
+            if lik != 0.0 {
+                let uk_off = k * trail_cols
+                la_axpy_slice_f64(-lik, u12_out[uk_off..uk_off + trail_cols], mut lu[lu_off..lu_off + trail_cols])
+            }
+        }
+        la_copy_f64(lu, lu_off, mut u12_out, u_off, trail_cols)
+    }
+}
+
+// Partial-pivoting blocked LU on `m x n` matrix.
+// Returns `(packed_lu, perm, sign)` where `perm` satisfies `A[perm[i], :] = (L @ U)[i, :]`.
+priv fn la_lu_core(a_in: [f64], m: u64, n: u64) -> (Vec<f64>, Vec<u64>, f64) {
+    let lu = a_in.to_vec()
+    let perm = Vec.from_fn(m) { i => i }
+    let k = std.num.min(m, n)
+    let sign: f64 = 1.0
+    let piv_buf = Vec.filled(LA_BLOCK_LU, 0u64)
+    let l21_buf = Vec.filled(m * LA_BLOCK_LU, 0.0f64)
+    let u12_buf = Vec.filled(LA_BLOCK_LU * n, 0.0f64)
+
+    let j0: u64 = 0
+    while j0 < k {
+        let nb = std.num.min(LA_BLOCK_LU, k - j0)
+        // 1. Unblocked panel LU on columns `j0..j0+nb`, rows `j0..m`.
+        sign *= la_lu_panel_factor(
+            mut lu.view_of_mut(), m, n, j0, nb,
+            mut perm.view_of_mut(), mut piv_buf.view_of_mut(),
+        )
+
+        // 2. Apply panel pivots to columns `0..j0` and `j0+nb..n`.
+        let trail_cols = n - (j0 + nb)
+        for s in 0..nb {
+            let piv = piv_buf[s]
+            let j = j0 + s
+            if piv != j {
+                if j0 > 0 {
+                    la_swap_rows_f64(mut lu.view_of_mut(), j * n, piv * n, j0)
+                }
+                if trail_cols > 0 {
+                    la_swap_rows_f64(mut lu.view_of_mut(), j * n + j0 + nb, piv * n + j0 + nb, trail_cols)
+                }
+            }
+        }
+
+        // 3. Solve unit lower triangular L11 @ U12 = A12 (writing compact u12_buf simultaneously),
+        //    then trailing 6x8 AVX2 FMA DGEMM A22 -= L21 @ U12.
+        if trail_cols > 0 {
+            la_lu_panel_u12(mut lu.view_of_mut(), n, j0, nb, trail_cols, mut u12_buf.view_of_mut())
+            let trail_rows = m - (j0 + nb)
+            if trail_rows > 0 {
+                for r in 0..trail_rows {
+                    la_copy_f64(
+                        lu.view_of(), (j0 + nb + r) * n + j0,
+                        mut l21_buf.view_of_mut(), r * nb,
+                        nb,
+                    )
+                }
+                la_dgemm_nn(
+                    trail_rows, trail_cols, nb, -1.0,
+                    l21_buf.view_of(), 0, nb,
+                    u12_buf.view_of(), 0, trail_cols,
+                    mut lu.view_of_mut(), (j0 + nb) * n + j0 + nb, n,
+                    true,
+                )
+            }
+        }
+        j0 += nb
     }
     (move lu, move perm, sign)
 }
 
-priv fn la_solve_triangular_f64(
-    a: [f64],
+// Blocked right-side unit-lower-triangular solve on a panel `work[0..n, 0..jb] @ L11 = work[0..n, 0..jb]`.
+@inline(never)
+@overflow(wrap)
+priv fn la_rtrsm_unit_lower_panel(
+    lu: [f64],
     n: u64,
-    b: [f64],
-    nrhs: u64,
-    upper: bool,
-    unit_diag: bool,
-    transpose_a: bool,
-) -> Vec<f64> fails { Error } {
-    let x = b.to_vec()
-    let eff_upper = if transpose_a { !upper } else { upper }
-    if !eff_upper {
-        // Forward substitution.
-        for i in 0..n {
-            for col in 0..nrhs {
-                let sum = x[i * nrhs + col]
-                for k in 0..i {
-                    let aik = if transpose_a { a[k * n + i] } else { a[i * n + k] }
-                    sum -= aik * x[k * nrhs + col]
+    j0: u64,
+    jb: u64,
+    mut work: [f64],
+) {
+    assert work.len() >= n * jb && jb <= 48
+    let lt: [f64; 2304] = [0.0; 2304]
+    for c in 0..jb {
+        for k in c + 1..jb {
+            lt[c * jb + k] = lu[(j0 + k) * n + j0 + c]
+        }
+    }
+    let row: u64 = 0
+    while row + 4 <= n {
+        let b0 = row * jb
+        let b1 = b0 + jb
+        let b2 = b1 + jb
+        let b3 = b2 + jb
+        for step in 0..jb {
+            let c = jb - 1 - step
+            let rem = jb - 1 - c
+            if rem > 0 {
+                let lc = lt[c * jb + c + 1..c * jb + jb]
+                let w0 = work[b0 + c + 1..b0 + jb]
+                let w1 = work[b1 + c + 1..b1 + jb]
+                let w2 = work[b2 + c + 1..b2 + jb]
+                let w3 = work[b3 + c + 1..b3 + jb]
+                let v0 = std.simd.f64x4.splat(0.0)
+                let v1 = v0
+                let v2 = v0
+                let v3 = v0
+                let k: u64 = 0
+                while k + 4 <= rem {
+                    let lv = std.simd.f64x4.load_slice(lc, k)
+                    v0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(w0, k), lv, v0)
+                    v1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(w1, k), lv, v1)
+                    v2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(w2, k), lv, v2)
+                    v3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(w3, k), lv, v3)
+                    k += 4
                 }
-                if !unit_diag {
-                    let d = a[i * n + i]
-                    if d == 0.0 { fail .InvalidHyperparameter }
-                    sum /= d
+                let s0 = std.simd.f64x4.reduce_add(v0)
+                let s1 = std.simd.f64x4.reduce_add(v1)
+                let s2 = std.simd.f64x4.reduce_add(v2)
+                let s3 = std.simd.f64x4.reduce_add(v3)
+                while k < rem {
+                    let lck = lc[k]
+                    s0 = std.f64.fma(w0[k], lck, s0)
+                    s1 = std.f64.fma(w1[k], lck, s1)
+                    s2 = std.f64.fma(w2[k], lck, s2)
+                    s3 = std.f64.fma(w3[k], lck, s3)
+                    k += 1
                 }
-                x[i * nrhs + col] = sum
+                work[b0 + c] -= s0
+                work[b1 + c] -= s1
+                work[b2 + c] -= s2
+                work[b3 + c] -= s3
             }
         }
-    } else {
-        // Backward substitution.
-        for step in 0..n {
-            let i = n - 1 - step
-            for col in 0..nrhs {
-                let sum = x[i * nrhs + col]
-                for k in i + 1..n {
-                    let aik = if transpose_a { a[k * n + i] } else { a[i * n + k] }
-                    sum -= aik * x[k * nrhs + col]
-                }
-                if !unit_diag {
-                    let d = a[i * n + i]
-                    if d == 0.0 { fail .InvalidHyperparameter }
-                    sum /= d
-                }
-                x[i * nrhs + col] = sum
+        row += 4
+    }
+    while row < n {
+        let base = row * jb
+        for step in 0..jb {
+            let c = jb - 1 - step
+            let rem = jb - 1 - c
+            if rem > 0 {
+                let dot = la_dot_f64(work, base + c + 1, lt[0..jb * jb], c * jb + c + 1, rem)
+                work[base + c] -= dot
+            }
+        }
+        row += 1
+    }
+}
+
+// Blocked LAPACK `dgetri`: computes `A^{-1} = U^{-1} L^{-1} P^T` in `4/3 n^3` flops.
+priv fn la_dgetri_f64(lu: [f64], perm: [u64], n: u64) -> Vec<f64> fails { Error } {
+    let nb: u64 = if n <= 160 { 32 } else { 48 }
+    let x = Vec.filled(n * n, 0.0f64)
+    let work = Vec.filled(n * nb, 0.0f64)
+    let x_col = Vec.filled(n * nb, 0.0f64)
+    let diag_inv = Vec.filled(nb * nb, 0.0f64)
+
+    // Step 1: Blocked upper triangular inversion `x = U^{-1}` (`1/3 n^3` flops).
+    let j0: u64 = 0
+    while j0 < n {
+        let jb = std.num.min(nb, n - j0)
+        std.slice.fill(mut diag_inv.view_of_mut(), 0.0)
+        for i in 0..jb { diag_inv[i * jb + i] = 1.0 }
+        la_trsm_unblocked(
+            lu, n, j0, j0, jb,
+            mut diag_inv.view_of_mut(), jb, 0, 0, jb,
+            true, false, false,
+        )?
+        if j0 > 0 {
+            la_dgemm_nn(
+                j0, jb, jb, 1.0,
+                lu, j0, n,
+                diag_inv.view_of(), 0, jb,
+                mut work.view_of_mut(), 0, jb,
+                false,
+            )
+            la_dgemm_nn(
+                j0, jb, j0, -1.0,
+                x.view_of(), 0, n,
+                work.view_of(), 0, jb,
+                mut x_col.view_of_mut(), 0, jb,
+                false,
+            )
+            for r in 0..j0 {
+                la_copy_f64(x_col.view_of(), r * jb, mut x.view_of_mut(), r * n + j0, jb)
+            }
+        }
+        for r in 0..jb {
+            la_copy_f64(diag_inv.view_of(), r * jb, mut x.view_of_mut(), (j0 + r) * n + j0, jb)
+        }
+        j0 += jb
+    }
+
+    // Step 2: Blocked right-side solve `X @ L = U^{-1}` walking right to left (`n^3` flops).
+    let end = n
+    while end > 0 {
+        let jb = std.num.min(nb, end)
+        let col0 = end - jb
+        let rem = n - end
+        for r in 0..n {
+            la_copy_f64(x.view_of(), r * n + col0, mut work.view_of_mut(), r * jb, jb)
+        }
+        if rem > 0 {
+            la_dgemm_nn(
+                n, jb, rem, -1.0,
+                x.view_of(), end, n,
+                lu, end * n + col0, n,
+                mut work.view_of_mut(), 0, jb,
+                true,
+            )
+        }
+        la_rtrsm_unit_lower_panel(lu, n, col0, jb, mut work.view_of_mut())
+        for r in 0..n {
+            la_copy_f64(work.view_of(), r * jb, mut x.view_of_mut(), r * n + col0, jb)
+        }
+        end = col0
+    }
+
+    // Step 3: Apply column permutation `A^{-1}[:, perm[j]] = X[:, j]`.
+    let out = Vec.filled(n * n, 0.0f64)
+    for r in 0..n {
+        let base = r * n
+        for j in 0..n {
+            out[base + perm[j]] = x[base + j]
+        }
+    }
+    out
+}
+
+// --- L1-resident 24/16/4-column tile Givens replay engines (for tql2 & dbdsqr) ---
+// Replaying all recorded bulge-chase rotations on a 24-column tile `[n, 24]` (36 KB for n=192)
+// keeps the entire working set in L1d cache and carries 6 YMM registers across every sweep!
+
+@inline(never)
+@overflow(wrap)
+priv fn la_replay_down_tile24(
+    mut tile: [f64],
+    n: u64,
+    sweep_m: [u64],
+    sweep_cnt: [u64],
+    sweep_off: [u64],
+    all_cs: [f64],
+    all_ss: [f64],
+) {
+    assert n <= MAX_SIMD_LEN / 24 && tile.len() == n * 24
+    let num_sweeps = sweep_m.len()
+    assert sweep_cnt.len() == num_sweeps && sweep_off.len() == num_sweeps
+    for sw in 0..num_sweeps {
+        let m = sweep_m[sw]
+        let cnt = sweep_cnt[sw]
+        let off = sweep_off[sw]
+        assert m < n && cnt <= m && off <= all_cs.len() && cnt <= all_cs.len() - off
+            && off <= all_ss.len() && cnt <= all_ss.len() - off
+        let cs = all_cs[off..off + cnt]
+        let ss = all_ss[off..off + cnt]
+        let m24 = m * 24
+        let cur0 = std.simd.f64x4.load_slice(tile, m24)
+        let cur1 = std.simd.f64x4.load_slice(tile, m24 + 4)
+        let cur2 = std.simd.f64x4.load_slice(tile, m24 + 8)
+        let cur3 = std.simd.f64x4.load_slice(tile, m24 + 12)
+        let cur4 = std.simd.f64x4.load_slice(tile, m24 + 16)
+        let cur5 = std.simd.f64x4.load_slice(tile, m24 + 20)
+        for step in 0..cnt {
+            let i = m - 1 - step
+            let ri = i * 24
+            let rip1 = ri + 24
+            let vc = std.simd.f64x4.splat(cs[step])
+            let vs = std.simd.f64x4.splat(ss[step])
+            let vns = std.simd.f64x4.splat(-ss[step])
+
+            let q0 = std.simd.f64x4.load_slice(tile, ri)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q0, vc * cur0), mut tile, rip1)
+            cur0 = std.simd.f64x4.fma(vc, q0, vns * cur0)
+
+            let q1 = std.simd.f64x4.load_slice(tile, ri + 4)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q1, vc * cur1), mut tile, rip1 + 4)
+            cur1 = std.simd.f64x4.fma(vc, q1, vns * cur1)
+
+            let q2 = std.simd.f64x4.load_slice(tile, ri + 8)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q2, vc * cur2), mut tile, rip1 + 8)
+            cur2 = std.simd.f64x4.fma(vc, q2, vns * cur2)
+
+            let q3 = std.simd.f64x4.load_slice(tile, ri + 12)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q3, vc * cur3), mut tile, rip1 + 12)
+            cur3 = std.simd.f64x4.fma(vc, q3, vns * cur3)
+
+            let q4 = std.simd.f64x4.load_slice(tile, ri + 16)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q4, vc * cur4), mut tile, rip1 + 16)
+            cur4 = std.simd.f64x4.fma(vc, q4, vns * cur4)
+
+            let q5 = std.simd.f64x4.load_slice(tile, ri + 20)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q5, vc * cur5), mut tile, rip1 + 20)
+            cur5 = std.simd.f64x4.fma(vc, q5, vns * cur5)
+        }
+        let l24 = (m - cnt) * 24
+        std.simd.f64x4.store_slice(cur0, mut tile, l24)
+        std.simd.f64x4.store_slice(cur1, mut tile, l24 + 4)
+        std.simd.f64x4.store_slice(cur2, mut tile, l24 + 8)
+        std.simd.f64x4.store_slice(cur3, mut tile, l24 + 12)
+        std.simd.f64x4.store_slice(cur4, mut tile, l24 + 16)
+        std.simd.f64x4.store_slice(cur5, mut tile, l24 + 20)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_replay_down_tile16(
+    mut tile: [f64],
+    n: u64,
+    sweep_m: [u64],
+    sweep_cnt: [u64],
+    sweep_off: [u64],
+    all_cs: [f64],
+    all_ss: [f64],
+) {
+    assert n <= MAX_SIMD_LEN / 16 && tile.len() == n * 16
+    let num_sweeps = sweep_m.len()
+    assert sweep_cnt.len() == num_sweeps && sweep_off.len() == num_sweeps
+    for sw in 0..num_sweeps {
+        let m = sweep_m[sw]
+        let cnt = sweep_cnt[sw]
+        let off = sweep_off[sw]
+        assert m < n && cnt <= m && off <= all_cs.len() && cnt <= all_cs.len() - off
+            && off <= all_ss.len() && cnt <= all_ss.len() - off
+        let cs = all_cs[off..off + cnt]
+        let ss = all_ss[off..off + cnt]
+        let m16 = m * 16
+        let cur0 = std.simd.f64x4.load_slice(tile, m16)
+        let cur1 = std.simd.f64x4.load_slice(tile, m16 + 4)
+        let cur2 = std.simd.f64x4.load_slice(tile, m16 + 8)
+        let cur3 = std.simd.f64x4.load_slice(tile, m16 + 12)
+        for step in 0..cnt {
+            let i = m - 1 - step
+            let ri = i * 16
+            let rip1 = ri + 16
+            let vc = std.simd.f64x4.splat(cs[step])
+            let vs = std.simd.f64x4.splat(ss[step])
+            let vns = std.simd.f64x4.splat(-ss[step])
+            let q0 = std.simd.f64x4.load_slice(tile, ri)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q0, vc * cur0), mut tile, rip1)
+            cur0 = std.simd.f64x4.fma(vc, q0, vns * cur0)
+            let q1 = std.simd.f64x4.load_slice(tile, ri + 4)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q1, vc * cur1), mut tile, rip1 + 4)
+            cur1 = std.simd.f64x4.fma(vc, q1, vns * cur1)
+            let q2 = std.simd.f64x4.load_slice(tile, ri + 8)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q2, vc * cur2), mut tile, rip1 + 8)
+            cur2 = std.simd.f64x4.fma(vc, q2, vns * cur2)
+            let q3 = std.simd.f64x4.load_slice(tile, ri + 12)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q3, vc * cur3), mut tile, rip1 + 12)
+            cur3 = std.simd.f64x4.fma(vc, q3, vns * cur3)
+        }
+        let l16 = (m - cnt) * 16
+        std.simd.f64x4.store_slice(cur0, mut tile, l16)
+        std.simd.f64x4.store_slice(cur1, mut tile, l16 + 4)
+        std.simd.f64x4.store_slice(cur2, mut tile, l16 + 8)
+        std.simd.f64x4.store_slice(cur3, mut tile, l16 + 12)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_replay_down_tile4(
+    mut tile: [f64],
+    n: u64,
+    sweep_m: [u64],
+    sweep_cnt: [u64],
+    sweep_off: [u64],
+    all_cs: [f64],
+    all_ss: [f64],
+) {
+    assert n <= MAX_SIMD_LEN / 4 && tile.len() == n * 4
+    let num_sweeps = sweep_m.len()
+    assert sweep_cnt.len() == num_sweeps && sweep_off.len() == num_sweeps
+    for sw in 0..num_sweeps {
+        let m = sweep_m[sw]
+        let cnt = sweep_cnt[sw]
+        let off = sweep_off[sw]
+        assert m < n && cnt <= m && off <= all_cs.len() && cnt <= all_cs.len() - off
+            && off <= all_ss.len() && cnt <= all_ss.len() - off
+        let cs = all_cs[off..off + cnt]
+        let ss = all_ss[off..off + cnt]
+        let cur0 = std.simd.f64x4.load_slice(tile, m * 4)
+        for step in 0..cnt {
+            let i = m - 1 - step
+            let ri = i * 4
+            let vc = std.simd.f64x4.splat(cs[step])
+            let vs = std.simd.f64x4.splat(ss[step])
+            let vns = std.simd.f64x4.splat(-ss[step])
+            let q0 = std.simd.f64x4.load_slice(tile, ri)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, q0, vc * cur0), mut tile, ri + 4)
+            cur0 = std.simd.f64x4.fma(vc, q0, vns * cur0)
+        }
+        std.simd.f64x4.store_slice(cur0, mut tile, (m - cnt) * 4)
+    }
+}
+
+// Zero-bounds-check sliced sweep helpers for upward Givens replay.
+@inline(always)
+@overflow(wrap)
+priv fn la_replay_up_sweep24(mut sub: [f64], cnt: u64, cs: [f64], ss: [f64]) {
+    assert cnt < MAX_SIMD_LEN / 24 && sub.len() == (cnt + 1) * 24
+        && cs.len() == cnt && ss.len() == cnt
+    let cur0 = std.simd.f64x4.load_slice(sub, 0)
+    let cur1 = std.simd.f64x4.load_slice(sub, 4)
+    let cur2 = std.simd.f64x4.load_slice(sub, 8)
+    let cur3 = std.simd.f64x4.load_slice(sub, 12)
+    let cur4 = std.simd.f64x4.load_slice(sub, 16)
+    let cur5 = std.simd.f64x4.load_slice(sub, 20)
+    for step in 0..cnt {
+        let ri = step * 24
+        let rip1 = ri + 24
+        let vc = std.simd.f64x4.splat(cs[step])
+        let vs = std.simd.f64x4.splat(ss[step])
+        let vns = std.simd.f64x4.splat(-ss[step])
+
+        let n0 = std.simd.f64x4.load_slice(sub, rip1)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur0, vs * n0), mut sub, ri)
+        cur0 = std.simd.f64x4.fma(vns, cur0, vc * n0)
+
+        let n1 = std.simd.f64x4.load_slice(sub, rip1 + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur1, vs * n1), mut sub, ri + 4)
+        cur1 = std.simd.f64x4.fma(vns, cur1, vc * n1)
+
+        let n2 = std.simd.f64x4.load_slice(sub, rip1 + 8)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur2, vs * n2), mut sub, ri + 8)
+        cur2 = std.simd.f64x4.fma(vns, cur2, vc * n2)
+
+        let n3 = std.simd.f64x4.load_slice(sub, rip1 + 12)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur3, vs * n3), mut sub, ri + 12)
+        cur3 = std.simd.f64x4.fma(vns, cur3, vc * n3)
+
+        let n4 = std.simd.f64x4.load_slice(sub, rip1 + 16)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur4, vs * n4), mut sub, ri + 16)
+        cur4 = std.simd.f64x4.fma(vns, cur4, vc * n4)
+
+        let n5 = std.simd.f64x4.load_slice(sub, rip1 + 20)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur5, vs * n5), mut sub, ri + 20)
+        cur5 = std.simd.f64x4.fma(vns, cur5, vc * n5)
+    }
+    let k24 = cnt * 24
+    std.simd.f64x4.store_slice(cur0, mut sub, k24)
+    std.simd.f64x4.store_slice(cur1, mut sub, k24 + 4)
+    std.simd.f64x4.store_slice(cur2, mut sub, k24 + 8)
+    std.simd.f64x4.store_slice(cur3, mut sub, k24 + 12)
+    std.simd.f64x4.store_slice(cur4, mut sub, k24 + 16)
+    std.simd.f64x4.store_slice(cur5, mut sub, k24 + 20)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_replay_up_sweep16(mut sub: [f64], cnt: u64, cs: [f64], ss: [f64]) {
+    assert cnt < MAX_SIMD_LEN / 16 && sub.len() == (cnt + 1) * 16
+        && cs.len() == cnt && ss.len() == cnt
+    let cur0 = std.simd.f64x4.load_slice(sub, 0)
+    let cur1 = std.simd.f64x4.load_slice(sub, 4)
+    let cur2 = std.simd.f64x4.load_slice(sub, 8)
+    let cur3 = std.simd.f64x4.load_slice(sub, 12)
+    for step in 0..cnt {
+        let ri = step * 16
+        let rip1 = ri + 16
+        let vc = std.simd.f64x4.splat(cs[step])
+        let vs = std.simd.f64x4.splat(ss[step])
+        let vns = std.simd.f64x4.splat(-ss[step])
+        let n0 = std.simd.f64x4.load_slice(sub, rip1)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur0, vs * n0), mut sub, ri)
+        cur0 = std.simd.f64x4.fma(vns, cur0, vc * n0)
+        let n1 = std.simd.f64x4.load_slice(sub, rip1 + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur1, vs * n1), mut sub, ri + 4)
+        cur1 = std.simd.f64x4.fma(vns, cur1, vc * n1)
+        let n2 = std.simd.f64x4.load_slice(sub, rip1 + 8)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur2, vs * n2), mut sub, ri + 8)
+        cur2 = std.simd.f64x4.fma(vns, cur2, vc * n2)
+        let n3 = std.simd.f64x4.load_slice(sub, rip1 + 12)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur3, vs * n3), mut sub, ri + 12)
+        cur3 = std.simd.f64x4.fma(vns, cur3, vc * n3)
+    }
+    let k16 = cnt * 16
+    std.simd.f64x4.store_slice(cur0, mut sub, k16)
+    std.simd.f64x4.store_slice(cur1, mut sub, k16 + 4)
+    std.simd.f64x4.store_slice(cur2, mut sub, k16 + 8)
+    std.simd.f64x4.store_slice(cur3, mut sub, k16 + 12)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_replay_up_sweep4(mut sub: [f64], cnt: u64, cs: [f64], ss: [f64]) {
+    assert cnt < MAX_SIMD_LEN / 4 && sub.len() == (cnt + 1) * 4
+        && cs.len() == cnt && ss.len() == cnt
+    let cur0 = std.simd.f64x4.load_slice(sub, 0)
+    for step in 0..cnt {
+        let ri = step * 4
+        let vc = std.simd.f64x4.splat(cs[step])
+        let vs = std.simd.f64x4.splat(ss[step])
+        let vns = std.simd.f64x4.splat(-ss[step])
+        let n0 = std.simd.f64x4.load_slice(sub, ri + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, cur0, vs * n0), mut sub, ri)
+        cur0 = std.simd.f64x4.fma(vns, cur0, vc * n0)
+    }
+    std.simd.f64x4.store_slice(cur0, mut sub, cnt * 4)
+}
+
+// Replays upward Givens sweeps (plus optional single-pair zero-diag rotations when `kind == 1`)
+// on an L1-resident `[n, 24]` tile.
+@inline(never)
+@overflow(wrap)
+priv fn la_replay_up_tile24(
+    mut tile: [f64],
+    n: u64,
+    op_kind: [u64],
+    op_a: [u64],
+    op_b: [u64],
+    op_off: [u64],
+    all_cs: [f64],
+    all_ss: [f64],
+) {
+    assert n <= MAX_SIMD_LEN / 24 && tile.len() == n * 24
+    let num_ops = op_kind.len()
+    assert op_a.len() == num_ops && op_b.len() == num_ops && op_off.len() == num_ops
+    for op in 0..num_ops {
+        let kind = op_kind[op]
+        if kind == 0 {
+            let l = op_a[op]
+            let cnt = op_b[op]
+            let off = op_off[op]
+            assert l < n && cnt < n - l && off <= all_cs.len() && cnt <= all_cs.len() - off
+                && off <= all_ss.len() && cnt <= all_ss.len() - off
+            la_replay_up_sweep24(
+                mut tile[l * 24..(l + cnt + 1) * 24],
+                cnt,
+                all_cs[off..off + cnt],
+                all_ss[off..off + cnt],
+            )
+        } else if kind == 1 {
+            let p = op_a[op]
+            let start_i = op_b[op]
+            let off = op_off[op]
+            assert p < n && start_i < n
+            let p24 = p * 24
+            let i24 = start_i * 24
+            let c = all_cs[off]
+            let s = all_ss[off]
+            let vc = std.simd.f64x4.splat(c)
+            let vs = std.simd.f64x4.splat(s)
+            let vns = std.simd.f64x4.splat(-s)
+            for lane in 0..6 {
+                let lo = lane * 4
+                let vp = std.simd.f64x4.load_slice(tile, p24 + lo)
+                let vq = std.simd.f64x4.load_slice(tile, i24 + lo)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, vp, vns * vq), mut tile, p24 + lo)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, vp, vc * vq), mut tile, i24 + lo)
+            }
+        } else {
+            let r24 = op_a[op] * 24
+            assert op_a[op] < n
+            for lane in 0..6 {
+                let lo = lane * 4
+                std.simd.f64x4.store_slice(
+                    std.simd.f64x4.neg(std.simd.f64x4.load_slice(tile, r24 + lo)),
+                    mut tile,
+                    r24 + lo,
+                )
             }
         }
     }
-    x
 }
 
-// Projects `cand` orthogonal to columns `0..num_cols` of `u` (shape `m x u_cols`)
-// using two passes of modified Gram-Schmidt, returning the residual Euclidean norm.
-priv fn la_mgs_orthogonalize(
-    u: [f64],
+@inline(never)
+@overflow(wrap)
+priv fn la_replay_up_tile16(
+    mut tile: [f64],
+    n: u64,
+    op_kind: [u64],
+    op_a: [u64],
+    op_b: [u64],
+    op_off: [u64],
+    all_cs: [f64],
+    all_ss: [f64],
+) {
+    assert n <= MAX_SIMD_LEN / 16 && tile.len() == n * 16
+    let num_ops = op_kind.len()
+    assert op_a.len() == num_ops && op_b.len() == num_ops && op_off.len() == num_ops
+    for op in 0..num_ops {
+        let kind = op_kind[op]
+        if kind == 0 {
+            let l = op_a[op]
+            let cnt = op_b[op]
+            let off = op_off[op]
+            assert l < n && cnt < n - l && off <= all_cs.len() && cnt <= all_cs.len() - off
+                && off <= all_ss.len() && cnt <= all_ss.len() - off
+            la_replay_up_sweep16(
+                mut tile[l * 16..(l + cnt + 1) * 16],
+                cnt,
+                all_cs[off..off + cnt],
+                all_ss[off..off + cnt],
+            )
+        } else if kind == 1 {
+            let p = op_a[op]
+            let start_i = op_b[op]
+            let off = op_off[op]
+            assert p < n && start_i < n
+            let p16 = p * 16
+            let i16 = start_i * 16
+            let c = all_cs[off]
+            let s = all_ss[off]
+            let vc = std.simd.f64x4.splat(c)
+            let vs = std.simd.f64x4.splat(s)
+            let vns = std.simd.f64x4.splat(-s)
+            for lane in 0..4 {
+                let lo = lane * 4
+                let vp = std.simd.f64x4.load_slice(tile, p16 + lo)
+                let vq = std.simd.f64x4.load_slice(tile, i16 + lo)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vc, vp, vns * vq), mut tile, p16 + lo)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vs, vp, vc * vq), mut tile, i16 + lo)
+            }
+        } else {
+            let r16 = op_a[op] * 16
+            assert op_a[op] < n
+            for lane in 0..4 {
+                let lo = lane * 4
+                std.simd.f64x4.store_slice(
+                    std.simd.f64x4.neg(std.simd.f64x4.load_slice(tile, r16 + lo)),
+                    mut tile,
+                    r16 + lo,
+                )
+            }
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_replay_up_tile4(
+    mut tile: [f64],
+    n: u64,
+    op_kind: [u64],
+    op_a: [u64],
+    op_b: [u64],
+    op_off: [u64],
+    all_cs: [f64],
+    all_ss: [f64],
+) {
+    assert n <= MAX_SIMD_LEN / 4 && tile.len() == n * 4
+    let num_ops = op_kind.len()
+    assert op_a.len() == num_ops && op_b.len() == num_ops && op_off.len() == num_ops
+    for op in 0..num_ops {
+        let kind = op_kind[op]
+        if kind == 0 {
+            let l = op_a[op]
+            let cnt = op_b[op]
+            let off = op_off[op]
+            assert l < n && cnt < n - l && off <= all_cs.len() && cnt <= all_cs.len() - off
+                && off <= all_ss.len() && cnt <= all_ss.len() - off
+            la_replay_up_sweep4(
+                mut tile[l * 4..(l + cnt + 1) * 4],
+                cnt,
+                all_cs[off..off + cnt],
+                all_ss[off..off + cnt],
+            )
+        } else if kind == 1 {
+            let p4 = op_a[op] * 4
+            let i4 = op_b[op] * 4
+            let off = op_off[op]
+            let c = all_cs[off]
+            let s = all_ss[off]
+            assert op_a[op] < n && op_b[op] < n
+            let vp = std.simd.f64x4.load_slice(tile, p4)
+            let vq = std.simd.f64x4.load_slice(tile, i4)
+            std.simd.f64x4.store_slice(
+                std.simd.f64x4.fma(std.simd.f64x4.splat(c), vp, std.simd.f64x4.splat(-s) * vq),
+                mut tile,
+                p4,
+            )
+            std.simd.f64x4.store_slice(
+                std.simd.f64x4.fma(std.simd.f64x4.splat(s), vp, std.simd.f64x4.splat(c) * vq),
+                mut tile,
+                i4,
+            )
+        } else {
+            let r4 = op_a[op] * 4
+            assert op_a[op] < n
+            std.simd.f64x4.store_slice(
+                std.simd.f64x4.neg(std.simd.f64x4.load_slice(tile, r4)),
+                mut tile,
+                r4,
+            )
+        }
+    }
+}
+
+// Applies recorded `la_replay_up_*` ops to an `rows x n` matrix `mat` (rotating its columns `0..n`)
+// and reorders columns by `order[0..n]` directly into `out [rows, out_cols]` (keeping `n..out_cols` intact).
+@inline(never)
+@overflow(wrap)
+priv fn la_apply_up_ops_and_sort(
+    mat: [f64],
+    mat_cols: u64,
+    rows: u64,
+    n: u64,
+    op_kind: [u64],
+    op_a: [u64],
+    op_b: [u64],
+    op_off: [u64],
+    all_cs: [f64],
+    all_ss: [f64],
+    order: [u64],
+    mut out: [f64],
+    out_cols: u64,
+) {
+    let tile24 = Vec.filled(n * 24, 0.0f64)
+    let tile16 = Vec.filled(n * 16, 0.0f64)
+    let tile4 = Vec.filled(n * 4, 0.0f64)
+    let r0: u64 = 0
+    while r0 + 24 <= rows {
+        for j in 0..n {
+            let dst = j * 24
+            for rr in 0..24 {
+                tile24[dst + rr] = mat[(r0 + rr) * mat_cols + j]
+            }
+        }
+        la_replay_up_tile24(
+            mut tile24.view_of_mut(), n,
+            op_kind, op_a, op_b, op_off, all_cs, all_ss,
+        )
+        for col in 0..n {
+            let src = order[col] * 24
+            for rr in 0..24 {
+                out[(r0 + rr) * out_cols + col] = tile24[src + rr]
+            }
+        }
+        r0 += 24
+    }
+    while r0 + 16 <= rows {
+        for j in 0..n {
+            let dst = j * 16
+            for rr in 0..16 {
+                tile16[dst + rr] = mat[(r0 + rr) * mat_cols + j]
+            }
+        }
+        la_replay_up_tile16(
+            mut tile16.view_of_mut(), n,
+            op_kind, op_a, op_b, op_off, all_cs, all_ss,
+        )
+        for col in 0..n {
+            let src = order[col] * 16
+            for rr in 0..16 {
+                out[(r0 + rr) * out_cols + col] = tile16[src + rr]
+            }
+        }
+        r0 += 16
+    }
+    while r0 < rows {
+        let take = std.num.min(4u64, rows - r0)
+        for j in 0..n {
+            let dst = j * 4
+            for rr in 0..take { tile4[dst + rr] = mat[(r0 + rr) * mat_cols + j] }
+            for rr in take..4 { tile4[dst + rr] = 0.0 }
+        }
+        la_replay_up_tile4(
+            mut tile4.view_of_mut(), n,
+            op_kind, op_a, op_b, op_off, all_cs, all_ss,
+        )
+        for col in 0..n {
+            let src = order[col] * 4
+            for rr in 0..take {
+                out[(r0 + rr) * out_cols + col] = tile4[src + rr]
+            }
+        }
+        r0 += take
+    }
+}
+
+// --- SVD: Row-major Jacobi (n < 16) + Golub-Kahan bidiagonalization & dbdsqr (n >= 16) ---
+
+@inline(never)
+@overflow(wrap)
+priv fn la_mgs_orthogonalize_rowmajor(
+    ut: [f64],
     m: u64,
-    u_cols: u64,
-    num_cols: u64,
+    num_rows: u64,
     mut cand: [f64],
 ) -> f64 {
+    assert cand.len() == m && num_rows * m <= ut.len()
     for _ in 0..2 {
-        for prev in 0..num_cols {
-            let dot: f64 = 0.0
-            for r in 0..m { dot += u[r * u_cols + prev] * cand[r] }
-            for r in 0..m { cand[r] -= dot * u[r * u_cols + prev] }
+        for prev in 0..num_rows {
+            let dot = la_dot_f64(ut, prev * m, cand, 0, m)
+            if dot != 0.0 {
+                la_axpy_slice_f64(-dot, ut[prev * m..(prev + 1) * m], mut cand)
+            }
         }
     }
     la_frob_norm_f64(cand)
 }
 
-// Orthonormalizes columns `start_col..target_cols` of `u` (shape `m x target_cols`)
-// against columns `0..col` using twice-iterated modified Gram-Schmidt over standard basis vectors.
-priv fn la_complete_orthonormal_cols(
-    mut u: Vec<f64>,
+priv fn la_complete_orthonormal_rows(
+    mut ut: [f64],
     m: u64,
-    start_col: u64,
-    target_cols: u64,
+    start_row: u64,
+    target_rows: u64,
 ) {
     let cand_vec = Vec.filled(m, 0.0f64)
     let next_basis: u64 = 0
-    for col in start_col..target_cols {
+    for row in start_row..target_rows {
         let placed = false
         while !placed && next_basis < m {
-            for r in 0..m { cand_vec[r] = 0.0 }
+            std.slice.fill(mut cand_vec.view_of_mut(), 0.0)
             cand_vec[next_basis] = 1.0
             next_basis += 1
-            let norm = la_mgs_orthogonalize(
-                u.view_of(), m, target_cols, col, mut cand_vec.view_of_mut(),
-            )
+            let norm = la_mgs_orthogonalize_rowmajor(ut, m, row, mut cand_vec.view_of_mut())
             if norm > 1e-10 {
-                let inv = 1.0 / norm
-                for r in 0..m { u[r * target_cols + col] = cand_vec[r] * inv }
+                la_scale_copy_f64(cand_vec.view_of(), 0, mut ut, row * m, m, 1.0 / norm)
                 placed = true
             }
         }
     }
 }
 
-// One-sided Hestenes-Jacobi SVD for `m >= n` in `f64`.
-// Returns `(u, s, vt)` with shapes `[m, u_cols]`, `[n]`, `[n, n]`.
-priv fn la_svd_tall_f64(
+@inline(never)
+@overflow(wrap)
+priv fn la_jacobi_abg_f64x4(wt: [f64], p_off: u64, q_off: u64, m: u64) -> (f64, f64, f64) {
+    let sp = wt[p_off..p_off + m]
+    let sq = wt[q_off..q_off + m]
+    let a0 = std.simd.f64x4.splat(0.0)
+    let b0 = a0
+    let g0 = a0
+    let a1 = a0
+    let b1 = a0
+    let g1 = a0
+    let r: u64 = 0
+    while r + 8 <= m {
+        let wp0 = std.simd.f64x4.load_slice(sp, r)
+        let wq0 = std.simd.f64x4.load_slice(sq, r)
+        a0 = std.simd.f64x4.fma(wp0, wp0, a0)
+        b0 = std.simd.f64x4.fma(wq0, wq0, b0)
+        g0 = std.simd.f64x4.fma(wp0, wq0, g0)
+        let wp1 = std.simd.f64x4.load_slice(sp, r + 4)
+        let wq1 = std.simd.f64x4.load_slice(sq, r + 4)
+        a1 = std.simd.f64x4.fma(wp1, wp1, a1)
+        b1 = std.simd.f64x4.fma(wq1, wq1, b1)
+        g1 = std.simd.f64x4.fma(wp1, wq1, g1)
+        r += 8
+    }
+    while r + 4 <= m {
+        let wp0 = std.simd.f64x4.load_slice(sp, r)
+        let wq0 = std.simd.f64x4.load_slice(sq, r)
+        a0 = std.simd.f64x4.fma(wp0, wp0, a0)
+        b0 = std.simd.f64x4.fma(wq0, wq0, b0)
+        g0 = std.simd.f64x4.fma(wp0, wq0, g0)
+        r += 4
+    }
+    let alpha = std.simd.f64x4.reduce_add(a0 + a1)
+    let beta = std.simd.f64x4.reduce_add(b0 + b1)
+    let gamma = std.simd.f64x4.reduce_add(g0 + g1)
+    while r < m {
+        let wp = sp[r]
+        let wq = sq[r]
+        alpha = std.f64.fma(wp, wp, alpha)
+        beta = std.f64.fma(wq, wq, beta)
+        gamma = std.f64.fma(wp, wq, gamma)
+        r += 1
+    }
+    (alpha, beta, gamma)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_rot_rows_f64x4(mut buf: [f64], p_off: u64, q_off: u64, len: u64, c: f64, s: f64) {
+    assert p_off <= MAX_SIMD_LEN && q_off <= MAX_SIMD_LEN && len <= MAX_SIMD_LEN
+    assert p_off + len <= buf.len() && q_off + len <= buf.len()
+    let vc = std.simd.f64x4.splat(c)
+    let vs = std.simd.f64x4.splat(s)
+    let vns = std.simd.f64x4.splat(-s)
+    let r: u64 = 0
+    while r + 4 <= len {
+        let vp = std.simd.f64x4.load_slice(buf, p_off + r)
+        let vq = std.simd.f64x4.load_slice(buf, q_off + r)
+        let np = std.simd.f64x4.fma(vc, vp, vns * vq)
+        let nq = std.simd.f64x4.fma(vs, vp, vc * vq)
+        std.simd.f64x4.store_slice(np, mut buf, p_off + r)
+        std.simd.f64x4.store_slice(nq, mut buf, q_off + r)
+        r += 4
+    }
+    while r < len {
+        let vp = buf[p_off + r]
+        let vq = buf[q_off + r]
+        buf[p_off + r] = std.f64.fma(c, vp, -s * vq)
+        buf[q_off + r] = std.f64.fma(s, vp, c * vq)
+        r += 1
+    }
+}
+
+// One-sided Hestenes-Jacobi SVD for small `m >= n` (`n < 16`) with exact relative accuracy.
+priv fn la_svd_jacobi_f64(
     a: [f64],
     m: u64,
     n: u64,
     full_u: bool,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let w = a.to_vec()
-    let v = Vec.filled(n * n, 0.0f64)
-    for i in 0..n { v[i * n + i] = 1.0 }
+    let wt = la_transpose_f64(a, m, n)
+    let vt_work = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { vt_work[i * n + i] = 1.0 }
+
+    let scale = la_max_abs_f64(wt.view_of())
+    if scale > 0.0 {
+        la_scale_f64(mut wt.view_of_mut(), 0, n * m, 1.0 / scale)
+    }
 
     let max_sweeps: u64 = 100
     let eps: f64 = 1e-14
     for _ in 0..max_sweeps {
         let converged = true
         for p in 0..n {
+            let p_off = p * m
             for q in p + 1..n {
-                let alpha: f64 = 0.0
-                let beta: f64 = 0.0
-                let gamma: f64 = 0.0
-                for r in 0..m {
-                    let wp = w[r * n + p]
-                    let wq = w[r * n + q]
-                    alpha += wp * wp
-                    beta += wq * wq
-                    gamma += wp * wq
-                }
+                let q_off = q * m
+                let (alpha, beta, gamma) = la_jacobi_abg_f64x4(wt.view_of(), p_off, q_off, m)
                 let limit = eps * (alpha * beta).sqrt()
                 if gamma.abs() <= limit { continue }
                 converged = false
@@ -297,18 +2143,8 @@ priv fn la_svd_tall_f64(
                     / (zeta.abs() + 1.0f64.hypot(zeta))
                 let c = 1.0 / 1.0f64.hypot(t)
                 let s = t * c
-                for r in 0..m {
-                    let wp = w[r * n + p]
-                    let wq = w[r * n + q]
-                    w[r * n + p] = c * wp - s * wq
-                    w[r * n + q] = s * wp + c * wq
-                }
-                for r in 0..n {
-                    let vp = v[r * n + p]
-                    let vq = v[r * n + q]
-                    v[r * n + p] = c * vp - s * vq
-                    v[r * n + q] = s * vp + c * vq
-                }
+                la_rot_rows_f64x4(mut wt.view_of_mut(), p_off, q_off, m, c, s)
+                la_rot_rows_f64x4(mut vt_work.view_of_mut(), p * n, q * n, n, c, s)
             }
         }
         if converged { break }
@@ -316,24 +2152,8 @@ priv fn la_svd_tall_f64(
 
     let norms = Vec.filled(n, 0.0f64)
     for j in 0..n {
-        let col_max: f64 = 0.0
-        for r in 0..m {
-            let v_abs = w[r * n + j].abs()
-            if v_abs > col_max { col_max = v_abs }
-        }
-        if col_max == 0.0 {
-            norms[j] = 0.0
-        } else {
-            let acc: f64 = 0.0
-            for r in 0..m {
-                let scaled = w[r * n + j] / col_max
-                acc += scaled * scaled
-            }
-            norms[j] = col_max * acc.sqrt()
-        }
+        norms[j] = la_frob_norm_f64(wt.view_of()[j * m..(j + 1) * m])
     }
-
-    // Sort singular values in descending order.
     let order = Vec.from_fn(n) { i => i }
     order.sort_by { (ia: u64, ib: u64) -> std.Ordering =>
         let na = norms[ia]
@@ -352,7 +2172,7 @@ priv fn la_svd_tall_f64(
     }
 
     let u_cols = if full_u { m } else { n }
-    let u = Vec.filled(m * u_cols, 0.0f64)
+    let ut = Vec.filled(u_cols * m, 0.0f64)
     let s_out = Vec.filled(n, 0.0f64)
     let vt = Vec.filled(n * n, 0.0f64)
     let cand = Vec.filled(m, 0.0f64)
@@ -361,17 +2181,28 @@ priv fn la_svd_tall_f64(
 
     for new_j in 0..n {
         let old_j = order[new_j]
-        let sigma = norms[old_j]
-        if sigma > 0.0 {
-            for r in 0..m { cand[r] = w[r * n + old_j] / sigma }
-            // Re-orthogonalize against previously accepted left singular vectors.
-            let orth_norm = la_mgs_orthogonalize(
-                u.view_of(), m, u_cols, valid_u_cols, mut cand.view_of_mut(),
+        let sigma_scaled = norms[old_j]
+        if sigma_scaled > 0.0 {
+            la_scale_copy_f64(
+                wt.view_of(), old_j * m,
+                mut cand.view_of_mut(), 0,
+                m, 1.0 / sigma_scaled,
+            )
+            let orth_norm = la_mgs_orthogonalize_rowmajor(
+                ut.view_of(), m, valid_u_cols, mut cand.view_of_mut(),
             )
             if orth_norm > 1e-10 {
-                for r in 0..m { u[r * u_cols + valid_u_cols] = cand[r] / orth_norm }
-                s_out[valid_u_cols] = sigma
-                for r in 0..n { vt[valid_u_cols * n + r] = v[r * n + old_j] }
+                la_scale_copy_f64(
+                    cand.view_of(), 0,
+                    mut ut.view_of_mut(), valid_u_cols * m,
+                    m, 1.0 / orth_norm,
+                )
+                s_out[valid_u_cols] = sigma_scaled * scale
+                la_copy_f64(
+                    vt_work.view_of(), old_j * n,
+                    mut vt.view_of_mut(), valid_u_cols * n,
+                    n,
+                )
                 valid_u_cols += 1
                 continue
             }
@@ -383,24 +2214,605 @@ priv fn la_svd_tall_f64(
         let dst = valid_u_cols + k
         let old_j = null_cols[k]
         s_out[dst] = 0.0
-        for r in 0..n { vt[dst * n + r] = v[r * n + old_j] }
+        la_copy_f64(vt_work.view_of(), old_j * n, mut vt.view_of_mut(), dst * n, n)
     }
-
     if valid_u_cols < u_cols {
-        la_complete_orthonormal_cols(mut u, m, valid_u_cols, u_cols)
+        la_complete_orthonormal_rows(mut ut.view_of_mut(), m, valid_u_cols, u_cols)
     }
-
+    let u = la_transpose_f64(ut.view_of(), u_cols, m)
     (move u, move s_out, move vt)
 }
 
-priv fn la_transpose_f64(a: [f64], m: u64, n: u64) -> Vec<f64> {
-    let out = Vec.filled(m * n, 0.0f64)
-    for r in 0..m {
-        for c in 0..n {
-            out[c * m + r] = a[r * n + c]
+// Applies right Householder reflector `G = I - tau * v * v^T` to `mat[r0..m, c0..c0+len]`
+// using contiguous 4-row-at-a-time AVX2 f64x4 dot + axpy.
+@inline(never)
+@overflow(wrap)
+priv fn la_apply_householder_right(
+    v: [f64],
+    tau: f64,
+    mut mat: [f64],
+    ld: u64,
+    r0: u64,
+    m: u64,
+    c0: u64,
+    len: u64,
+) {
+    if r0 >= m || len == 0 || tau == 0.0 { return }
+    let vs = v[0..len]
+    let r = r0
+    while r + 4 <= m {
+        let o0 = r * ld + c0
+        let o1 = o0 + ld
+        let o2 = o1 + ld
+        let o3 = o2 + ld
+        let a0 = mat[o0..o0 + len]
+        let a1 = mat[o1..o1 + len]
+        let a2 = mat[o2..o2 + len]
+        let a3 = mat[o3..o3 + len]
+        let s0 = std.simd.f64x4.splat(0.0)
+        let s1 = s0
+        let s2 = s0
+        let s3 = s0
+        let c: u64 = 0
+        while c + 4 <= len {
+            let vv = std.simd.f64x4.load_slice(vs, c)
+            s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a0, c), vv, s0)
+            s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a1, c), vv, s1)
+            s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a2, c), vv, s2)
+            s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a3, c), vv, s3)
+            c += 4
+        }
+        let d0 = std.simd.f64x4.reduce_add(s0)
+        let d1 = std.simd.f64x4.reduce_add(s1)
+        let d2 = std.simd.f64x4.reduce_add(s2)
+        let d3 = std.simd.f64x4.reduce_add(s3)
+        while c < len {
+            let vc = vs[c]
+            d0 = std.f64.fma(a0[c], vc, d0)
+            d1 = std.f64.fma(a1[c], vc, d1)
+            d2 = std.f64.fma(a2[c], vc, d2)
+            d3 = std.f64.fma(a3[c], vc, d3)
+            c += 1
+        }
+        la_axpy_slice_f64(-tau * d0, vs, mut mat[o0..o0 + len])
+        la_axpy_slice_f64(-tau * d1, vs, mut mat[o1..o1 + len])
+        la_axpy_slice_f64(-tau * d2, vs, mut mat[o2..o2 + len])
+        la_axpy_slice_f64(-tau * d3, vs, mut mat[o3..o3 + len])
+        r += 4
+    }
+    while r < m {
+        let o0 = r * ld + c0
+        let d0 = la_dot_f64(mat, o0, vs, 0, len)
+        la_axpy_slice_f64(-tau * d0, vs, mut mat[o0..o0 + len])
+        r += 1
+    }
+}
+
+// Overflow-safe smallest singular value of 2x2 upper bidiagonal `[[f, g], [0, h]]` (LAPACK dlas2).
+@inline(always)
+priv fn la_dlas2_smin(f: f64, g: f64, h: f64) -> f64 {
+    let fa = f.abs()
+    let ga = g.abs()
+    let ha = h.abs()
+    let fhmn = std.num.min(fa, ha)
+    let fhmx = std.num.max(fa, ha)
+    if fhmn == 0.0 { return 0.0 }
+    if ga < fhmx {
+        let as_v = 1.0 + fhmn / fhmx
+        let at = (fhmx - fhmn) / fhmx
+        let au = (ga / fhmx) * (ga / fhmx)
+        let c = 2.0 / ((as_v * as_v + au).sqrt() + (at * at + au).sqrt())
+        fhmn * c
+    } else {
+        let au = fhmx / ga
+        if au == 0.0 {
+            (fhmn * fhmx) / ga
+        } else {
+            let as_v = 1.0 + fhmn / fhmx
+            let at = (fhmx - fhmn) / fhmx
+            let c = 1.0
+                / ((1.0 + (as_v * au) * (as_v * au)).sqrt()
+                    + (1.0 + (at * au) * (at * au)).sqrt())
+            2.0 * (fhmn * c) * au
         }
     }
-    out
+}
+
+// Inline overflow-safe dlartg-style Givens rotation (avoids slow libm `hypot` calls).
+@inline(always)
+priv fn la_givens_f64(f: f64, g: f64) -> (f64, f64, f64) {
+    let af = f.abs()
+    let ag = g.abs()
+    if ag == 0.0 {
+        (1.0, 0.0, f)
+    } else if af == 0.0 {
+        (0.0, if g >= 0.0 { 1.0 } else { -1.0 }, ag)
+    } else if af > ag {
+        let t = g / f
+        let u = (1.0 + t * t).sqrt()
+        let inv_u = 1.0 / u
+        let c = if f >= 0.0 { inv_u } else { -inv_u }
+        (c, c * t, af * u)
+    } else {
+        let t = f / g
+        let u = (1.0 + t * t).sqrt()
+        let inv_u = 1.0 / u
+        let s = if g >= 0.0 { inv_u } else { -inv_u }
+        (s * t, s, ag * u)
+    }
+}
+
+// Inline overflow-safe `dlapy2(x, y)` using inline `vsqrtsd` (no libm call).
+@inline(always)
+priv fn la_hypot_fast(x: f64, y: f64) -> f64 {
+    let ax = x.abs()
+    let ay = y.abs()
+    if ax > ay {
+        let r = ay / ax
+        ax * (1.0 + r * r).sqrt()
+    } else if ay > 0.0 {
+        let r = ax / ay
+        ay * (1.0 + r * r).sqrt()
+    } else {
+        0.0
+    }
+}
+
+// Inline overflow-safe tql2 Givens rotation returning `(c = g/rv, s = f/rv, rv = hypot(f, g) >= 0)`.
+@inline(always)
+priv fn la_tql_rot(f: f64, g: f64) -> (f64, f64, f64) {
+    let af = f.abs()
+    let ag = g.abs()
+    if af > ag {
+        let t = g / f
+        let u = (1.0 + t * t).sqrt()
+        let inv_u = 1.0 / u
+        let s = if f >= 0.0 { inv_u } else { -inv_u }
+        (s * t, s, af * u)
+    } else if ag > 0.0 {
+        let t = f / g
+        let u = (1.0 + t * t).sqrt()
+        let inv_u = 1.0 / u
+        let c = if g >= 0.0 { inv_u } else { -inv_u }
+        (c, c * t, ag * u)
+    } else {
+        (1.0, 0.0, 0.0)
+    }
+}
+
+// Pure-scalar Demmel-Kahan / Golub-Kahan implicit QR SVD on upper bidiagonal `B(d[0..n], e[0..n-1])`.
+// Records all left (U) and right (V) Givens rotations for L1-resident 16-col tile replay!
+priv struct BdsqrOps {
+    priv u_kind: Vec<u64>
+    priv u_a: Vec<u64>
+    priv u_b: Vec<u64>
+    priv u_off: Vec<u64>
+    priv u_cs: Vec<f64>
+    priv u_ss: Vec<f64>
+    priv v_kind: Vec<u64>
+    priv v_a: Vec<u64>
+    priv v_b: Vec<u64>
+    priv v_off: Vec<u64>
+    priv v_cs: Vec<f64>
+    priv v_ss: Vec<f64>
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_dbdsqr_record(mut d: [f64], mut e: [f64], n: u64) -> BdsqrOps {
+    assert d.len() == n && e.len() == n
+    let cap_ops = n * 4 + 16
+    let cap_rot = n * n * 2 + 16
+    let u_kind: Vec<u64> = Vec.with_capacity(cap_ops)
+    let u_a: Vec<u64> = Vec.with_capacity(cap_ops)
+    let u_b: Vec<u64> = Vec.with_capacity(cap_ops)
+    let u_off: Vec<u64> = Vec.with_capacity(cap_ops)
+    let u_cs: Vec<f64> = Vec.with_capacity(cap_rot)
+    let u_ss: Vec<f64> = Vec.with_capacity(cap_rot)
+    let v_kind: Vec<u64> = Vec.with_capacity(cap_ops)
+    let v_a: Vec<u64> = Vec.with_capacity(cap_ops)
+    let v_b: Vec<u64> = Vec.with_capacity(cap_ops)
+    let v_off: Vec<u64> = Vec.with_capacity(cap_ops)
+    let v_cs: Vec<f64> = Vec.with_capacity(cap_rot)
+    let v_ss: Vec<f64> = Vec.with_capacity(cap_rot)
+
+    if n <= 1 {
+        if n == 1 && d[0] < 0.0 {
+            d[0] = -d[0]
+            v_kind.push(2)
+            v_a.push(0)
+            v_b.push(0)
+            v_off.push(0)
+        }
+        return BdsqrOps { u_kind, u_a, u_b, u_off, u_cs, u_ss, v_kind, v_a, v_b, v_off, v_cs, v_ss }
+    }
+    let eps: f64 = 2.220446049250313e-16
+    let tol_rel: f64 = 10.0 * eps
+
+    for k_step in 0..n {
+        let k = n - 1 - k_step
+        let iter: u64 = 0
+        while true {
+            let l = k
+            let zero_diag = false
+            while l > 0 {
+                let dm = d[l - 1].abs()
+                let dp = d[l].abs()
+                if e[l - 1].abs() <= tol_rel * (dm + dp) {
+                    e[l - 1] = 0.0
+                    break
+                }
+                let e_scale = e[l - 1].abs() + (if l >= 2 { e[l - 2].abs() } else { 0.0 })
+                if dm <= tol_rel * e_scale {
+                    d[l - 1] = 0.0
+                    zero_diag = true
+                    break
+                }
+                l -= 1
+            }
+
+            if zero_diag {
+                let f = e[l - 1]
+                e[l - 1] = 0.0
+                for i in l..k + 1 {
+                    let (c, s, r) = la_givens_f64(d[i], f)
+                    d[i] = r
+                    u_kind.push(1)
+                    u_a.push(l - 1)
+                    u_b.push(i)
+                    u_off.push(u_cs.len())
+                    u_cs.push(c)
+                    u_ss.push(s)
+                    if i < k {
+                        let ei = e[i]
+                        f = -s * ei
+                        e[i] = c * ei
+                    }
+                }
+                continue
+            }
+
+            if l == k {
+                if d[k] < 0.0 {
+                    d[k] = -d[k]
+                    v_kind.push(2)
+                    v_a.push(k)
+                    v_b.push(0)
+                    v_off.push(0)
+                }
+                break
+            }
+
+            iter += 1
+            if iter > 80 { break }
+
+            let dl = d[l]
+            let el = e[l]
+            let mu = la_dlas2_smin(d[k - 1], e[k - 1], d[k])
+            let f: f64 = 0.0
+            let g: f64 = 0.0
+            if mu > 0.0 && mu < dl.abs() && (mu / dl.abs()) > 1e-3 {
+                f = ((dl - mu) * (dl + mu)) / dl
+                g = el
+            } else {
+                f = dl
+                g = el
+            }
+
+            let count = k - l
+            let u_start = u_cs.len()
+            let v_start = v_cs.len()
+            for step in 0..count {
+                let i = l + step
+                let (cr, sr, r_right) = la_givens_f64(f, g)
+                if i > l { e[i - 1] = r_right }
+                let di = d[i]
+                let ei = e[i]
+                let dip1 = d[i + 1]
+                f = cr * di + sr * ei
+                let new_ei = cr * ei - sr * di
+                g = sr * dip1
+                let new_dip1 = cr * dip1
+                v_cs.push(cr)
+                v_ss.push(sr)
+
+                let (cl, sl, r_left) = la_givens_f64(f, g)
+                d[i] = r_left
+                f = cl * new_ei + sl * new_dip1
+                d[i + 1] = cl * new_dip1 - sl * new_ei
+                if i + 1 < k {
+                    let eip1 = e[i + 1]
+                    g = sl * eip1
+                    e[i + 1] = cl * eip1
+                }
+                u_cs.push(cl)
+                u_ss.push(sl)
+            }
+            e[k - 1] = f
+
+            v_kind.push(0)
+            v_a.push(l)
+            v_b.push(count)
+            v_off.push(v_start)
+            u_kind.push(0)
+            u_a.push(l)
+            u_b.push(count)
+            u_off.push(u_start)
+        }
+    }
+    BdsqrOps { u_kind, u_a, u_b, u_off, u_cs, u_ss, v_kind, v_a, v_b, v_off, v_cs, v_ss }
+}
+
+// Fast Golub-Kahan Householder bidiagonalization + Demmel-Kahan implicit QR SVD for `m >= n >= 16`.
+priv fn la_svd_bidiag_f64(
+    a: [f64],
+    m: u64,
+    n: u64,
+    full_u: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let scale = la_max_abs_f64(a)
+    let u_cols = if full_u { m } else { n }
+    if scale == 0.0 {
+        let u = Vec.filled(m * u_cols, 0.0f64)
+        for i in 0..u_cols { u[i * u_cols + i] = 1.0 }
+        let s = Vec.filled(n, 0.0f64)
+        let vt = Vec.filled(n * n, 0.0f64)
+        for i in 0..n { vt[i * n + i] = 1.0 }
+        return (move u, move s, move vt)
+    }
+
+    let mat = Vec.filled(m * n, 0.0f64)
+    la_scale_copy_f64(a, 0, mut mat.view_of_mut(), 0, m * n, 1.0 / scale)
+
+    let d = Vec.filled(n, 0.0f64)
+    let e = Vec.filled(n, 0.0f64)
+    let tau_l = Vec.filled(n, 0.0f64)
+    let tau_r = Vec.filled(n, 0.0f64)
+    let v_col = Vec.filled(m, 0.0f64)
+    let v_row = Vec.filled(n, 0.0f64)
+    let w_left = Vec.filled(n, 0.0f64)
+
+    // Store Householder vectors compactly:
+    // Left vectors in `vl_store` (m x n, unit lower trapezoidal),
+    // Right vectors in `vr_store` (n x n, stored row-wise for `j in 0..n-2` in cols `j+1..n`).
+    let vl_store = Vec.filled(m * n, 0.0f64)
+    let vr_store = Vec.filled(n * n, 0.0f64)
+
+    for j in 0..n {
+        // 1. Left Householder on column `mat[j..m, j]`.
+        let col_len = m - j
+        let x0 = mat[j * n + j]
+        let sigma: f64 = 0.0
+        for i in 1..col_len {
+            let val = mat[(j + i) * n + j]
+            v_col[i] = val
+            sigma = std.f64.fma(val, val, sigma)
+        }
+        if sigma == 0.0 {
+            tau_l[j] = 0.0
+            d[j] = x0
+        } else {
+            let xnorm = x0.hypot(sigma.sqrt())
+            let alpha = if x0 >= 0.0 { -xnorm } else { xnorm }
+            let v0 = x0 - alpha
+            let inv_v0 = 1.0 / v0
+            let tau = -v0 / alpha
+            tau_l[j] = tau
+            d[j] = alpha
+            v_col[0] = 1.0
+            vl_store[j * n + j] = 1.0
+            for i in 1..col_len {
+                let sc = v_col[i] * inv_v0
+                v_col[i] = sc
+                vl_store[(j + i) * n + j] = sc
+            }
+            mat[j * n + j] = alpha
+            if j + 1 < n {
+                la_apply_householder_left(
+                    v_col.view_of()[0..col_len],
+                    tau,
+                    mut mat.view_of_mut(),
+                    n,
+                    j,
+                    j + 1,
+                    col_len,
+                    n - (j + 1),
+                    mut w_left.view_of_mut(),
+                )
+            }
+        }
+
+        // 2. Right Householder on row `mat[j, j+1..n]` (when at least 2 elements remain).
+        if j + 2 < n {
+            let c0 = j + 1
+            let rlen = n - c0
+            let rx0 = mat[j * n + c0]
+            let rsig = la_dot_f64(mat.view_of(), j * n + c0 + 1, mat.view_of(), j * n + c0 + 1, rlen - 1)
+            if rsig == 0.0 {
+                tau_r[j] = 0.0
+                e[j] = rx0
+            } else {
+                let rxnorm = rx0.hypot(rsig.sqrt())
+                let ralpha = if rx0 >= 0.0 { -rxnorm } else { rxnorm }
+                let rv0 = rx0 - ralpha
+                let inv_rv0 = 1.0 / rv0
+                let rtau = -rv0 / ralpha
+                tau_r[j] = rtau
+                e[j] = ralpha
+                v_row[0] = 1.0
+                vr_store[j * n + c0] = 1.0
+                la_scale_copy_f64(
+                    mat.view_of(), j * n + c0 + 1,
+                    mut v_row.view_of_mut(), 1,
+                    rlen - 1, inv_rv0,
+                )
+                la_copy_f64(v_row.view_of(), 1, mut vr_store.view_of_mut(), j * n + c0 + 1, rlen - 1)
+                mat[j * n + c0] = ralpha
+                if j + 1 < m {
+                    la_apply_householder_right(
+                        v_row.view_of()[0..rlen],
+                        rtau,
+                        mut mat.view_of_mut(),
+                        n,
+                        j + 1,
+                        m,
+                        c0,
+                        rlen,
+                    )
+                }
+            }
+        } else if j + 1 < n {
+            e[j] = mat[j * n + j + 1]
+        }
+    }
+
+    // Accumulate U_B (`m x u_cols`) using blocked WY DGEMM!
+    let u_mat = Vec.filled(m * u_cols, 0.0f64)
+    for i in 0..u_cols { u_mat[i * u_cols + i] = 1.0 }
+    let work1 = Vec.filled(LA_BLOCK_QR * std.num.max(u_cols, n), 0.0f64)
+    let work2 = Vec.filled(LA_BLOCK_QR * std.num.max(u_cols, n), 0.0f64)
+    let end_l = n
+    while end_l > 0 {
+        let nb = std.num.min(LA_BLOCK_QR, end_l)
+        let j0 = end_l - nb
+        let len = m - j0
+        let v_blk = Vec.filled(len * nb, 0.0f64)
+        let t_blk = Vec.filled(nb * nb, 0.0f64)
+        let b_taus = Vec.filled(nb, 0.0f64)
+        for c in 0..nb {
+            let gj = j0 + c
+            let tc = tau_l[gj]
+            b_taus[c] = tc
+            if tc != 0.0 {
+                v_blk[c * nb + c] = 1.0
+                for r in 1..m - gj {
+                    v_blk[(c + r) * nb + c] = vl_store[(gj + r) * n + gj]
+                }
+            }
+        }
+        la_build_wy_t(v_blk.view_of(), len, nb, b_taus.view_of(), mut t_blk.view_of_mut())
+        la_apply_wy_left(
+            v_blk.view_of(),
+            t_blk.view_of(),
+            len,
+            nb,
+            false,
+            mut u_mat.view_of_mut(),
+            u_cols,
+            j0,
+            j0,
+            u_cols - j0,
+            mut work1.view_of_mut(),
+            mut work2.view_of_mut(),
+        )
+        end_l = j0
+    }
+
+    // Accumulate V_B (`n x n`) using blocked WY DGEMM, then transpose to V_B^T (`n x n`).
+    let v_mat = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { v_mat[i * n + i] = 1.0 }
+    if n > 2 {
+        let end_r = n - 2
+        while end_r > 0 {
+            let nb = std.num.min(LA_BLOCK_QR, end_r)
+            let i0 = end_r - nb
+            let k0 = i0 + 1
+            let len = n - k0
+            let v_blk = Vec.filled(len * nb, 0.0f64)
+            let t_blk = Vec.filled(nb * nb, 0.0f64)
+            let b_taus = Vec.filled(nb, 0.0f64)
+            for c in 0..nb {
+                let ref_i = i0 + c
+                let tc = tau_r[ref_i]
+                b_taus[c] = tc
+                if tc != 0.0 {
+                    v_blk[c * nb + c] = 1.0
+                    let r_len = n - (ref_i + 1)
+                    for r in 1..r_len {
+                        v_blk[(c + r) * nb + c] = vr_store[ref_i * n + ref_i + 1 + r]
+                    }
+                }
+            }
+            la_build_wy_t(v_blk.view_of(), len, nb, b_taus.view_of(), mut t_blk.view_of_mut())
+            la_apply_wy_left(
+                v_blk.view_of(),
+                t_blk.view_of(),
+                len,
+                nb,
+                false,
+                mut v_mat.view_of_mut(),
+                n,
+                k0,
+                k0,
+                len,
+                mut work1.view_of_mut(),
+                mut work2.view_of_mut(),
+            )
+            end_r = i0
+        }
+    }
+
+    // Diagonalize bidiagonal B(d, e) in pure scalar O(n^2), recording all Givens ops.
+    let ops = la_dbdsqr_record(mut d.view_of_mut(), mut e.view_of_mut(), n)
+
+    // Restore scale and sort singular values descending.
+    la_scale_f64(mut d.view_of_mut(), 0, n, scale)
+    let order = Vec.from_fn(n) { i => i }
+    order.sort_by { (ia: u64, ib: u64) -> std.Ordering =>
+        let na = d[ia]
+        let nb = d[ib]
+        if na > nb {
+            .Less
+        } else if na < nb {
+            .Greater
+        } else if ia < ib {
+            .Less
+        } else if ia > ib {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let s_out = Vec.filled(n, 0.0f64)
+    for col in 0..n { s_out[col] = d[order[col]] }
+
+    // Replay U ops directly on L1-resident 16-row tiles of `u_mat` (zero full transposes!).
+    let u_out = Vec.filled(m * u_cols, 0.0f64)
+    la_apply_up_ops_and_sort(
+        u_mat.view_of(), u_cols, m, n,
+        ops.u_kind.view_of(), ops.u_a.view_of(), ops.u_b.view_of(), ops.u_off.view_of(),
+        ops.u_cs.view_of(), ops.u_ss.view_of(),
+        order.view_of(), mut u_out.view_of_mut(), u_cols,
+    )
+    if full_u && u_cols > n {
+        for r in 0..m {
+            la_copy_f64(u_mat.view_of(), r * u_cols + n, mut u_out.view_of_mut(), r * u_cols + n, u_cols - n)
+        }
+    }
+
+    // Replay V ops directly on L1-resident 16-row tiles of `v_mat`, then transpose V -> Vt.
+    let v_sorted = Vec.filled(n * n, 0.0f64)
+    la_apply_up_ops_and_sort(
+        v_mat.view_of(), n, n, n,
+        ops.v_kind.view_of(), ops.v_a.view_of(), ops.v_b.view_of(), ops.v_off.view_of(),
+        ops.v_cs.view_of(), ops.v_ss.view_of(),
+        order.view_of(), mut v_sorted.view_of_mut(), n,
+    )
+    let vt_out = la_transpose_f64(v_sorted.view_of(), n, n)
+    (move u_out, move s_out, move vt_out)
+}
+
+priv fn la_svd_tall_f64(
+    a: [f64],
+    m: u64,
+    n: u64,
+    full_u: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    if n < 16 {
+        return la_svd_jacobi_f64(a, m, n, full_u)
+    }
+    la_svd_bidiag_f64(a, m, n, full_u)
 }
 
 priv fn la_svd_f64(
@@ -411,14 +2823,33 @@ priv fn la_svd_f64(
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, u64, u64) {
     let full = mode is .Full
     if m >= n {
+        // Chan's R-SVD pre-conditioning for tall matrices (m >= 2*n and n >= 16).
+        if m >= 2 * n && n >= 16 {
+            let (q_mat, r_mat) = la_qr_f64(a, m, n, full)
+            let (u_r, s, vt) = la_svd_tall_f64(r_mat.view_of()[0..n * n], n, n, false)
+            let u_cols = if full { m } else { n }
+            let u = Vec.filled(m * u_cols, 0.0f64)
+            la_dgemm_nn(
+                m, n, n, 1.0,
+                q_mat.view_of(), 0, u_cols,
+                u_r.view_of(), 0, n,
+                mut u.view_of_mut(), 0, u_cols,
+                false,
+            )
+            if full {
+                for row in 0..m {
+                    la_copy_f64(q_mat.view_of(), row * m + n, mut u.view_of_mut(), row * m + n, m - n)
+                }
+            }
+            return (move u, move s, move vt, u_cols, n)
+        }
         let (u, s, vt) = la_svd_tall_f64(a, m, n, full)
         let u_cols = if full { m } else { n }
         return (move u, move s, move vt, u_cols, n)
     }
     let at = la_transpose_f64(a, m, n)
-    let (u_t, s, vt_t) = la_svd_tall_f64(at.view_of(), n, m, full)
+    let (u_t, s, vt_t, _, _) = la_svd_f64(at.view_of(), n, m, mode)
     let vt_rows = if full { n } else { m }
-    // A = (A^T)^T = (U_t S V_t^T)^T = V_t S U_t^T.
     let u = la_transpose_f64(vt_t.view_of(), m, m)
     let vt = la_transpose_f64(u_t.view_of(), n, vt_rows)
     (move u, move s, move vt, m, vt_rows)
@@ -519,14 +2950,71 @@ pub fn Tensor.diagonal(
     Tensor.from_vec(out_dims.view_of(), move out)?
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn la_trace_inner(data: [f32], k: u64, stride: u64) -> f64 {
+    if k == 0 { return 0.0 }
+    assert (k - 1) * stride < data.len()
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let i: u64 = 0
+    while i + 4 <= k {
+        s0 += data[i * stride].to_f64()
+        s1 += data[(i + 1) * stride].to_f64()
+        s2 += data[(i + 2) * stride].to_f64()
+        s3 += data[(i + 3) * stride].to_f64()
+        i += 4
+    }
+    let sum = (s0 + s1) + (s2 + s3)
+    while i < k {
+        sum += data[i * stride].to_f64()
+        i += 1
+    }
+    sum
+}
+
 /// Sum of the main diagonal of a 2D matrix, accumulated in `f64`.
 pub fn Tensor.trace(t: Tensor) -> Tensor fails { Error } {
     let (m, n) = la_require_2d(t)?
     let k = std.num.min(m, n)
-    let data = t.data()
-    let sum: f64 = 0.0
-    for i in 0..k { sum += data[i * n + i].to_f64() }
+    let sum = la_trace_inner(t.data(), k, n + 1)
     Tensor.scalar(sum.to_f32())
+}
+
+// IEEE-754 exact f32x8 row scale: `dst[i] = av * src[i]` (bit-for-bit identical to
+// `(av.to_f64() * src[i].to_f64()).to_f32()` because 24 + 24 = 48 <= 53 significand bits).
+@inline(always)
+@overflow(wrap)
+priv fn la_scale_f32_row_simd(av: f32, src: [f32], mut dst: [f32]) {
+    let len = dst.len()
+    assert src.len() == len
+    let vav = std.simd.f32x8.splat(av)
+    let j: u64 = 0
+    while j + 16 <= len {
+        std.simd.f32x8.store_slice(vav * std.simd.f32x8.load_slice(src, j), mut dst, j)
+        std.simd.f32x8.store_slice(vav * std.simd.f32x8.load_slice(src, j + 8), mut dst, j + 8)
+        j += 16
+    }
+    while j + 8 <= len {
+        std.simd.f32x8.store_slice(vav * std.simd.f32x8.load_slice(src, j), mut dst, j)
+        j += 8
+    }
+    while j < len {
+        dst[j] = av * src[j]
+        j += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_outer_inner(ad: [f32], bd: [f32], m: u64, n: u64, mut out: [f32]) {
+    assert ad.len() == m && bd.len() == n && out.len() == m * n
+    for i in 0..m {
+        let base = i * n
+        la_scale_f32_row_simd(ad[i], bd, mut out[base..base + n])
+    }
 }
 
 /// Outer product `out[i, j] = a[i] * b[j]` of two 1D tensors.
@@ -536,15 +3024,35 @@ pub fn Tensor.outer(a: Tensor, b: Tensor) -> Tensor fails { Error } {
     let m = a.shape()[0]
     let n = b.shape()[0]
     let total = elements([m, n])?
-    let ad = a.data()
-    let bd = b.data()
     let out = Vec.filled(total, 0.0f32)
-    for i in 0..m {
-        let av = ad[i].to_f64()
-        let base = i * n
-        for j in 0..n { out[base + j] = (av * bd[j].to_f64()).to_f32() }
-    }
+    la_outer_inner(a.data(), b.data(), m, n, mut out.view_of_mut())
     Tensor.from_vec([m, n], move out)?
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_kron_2d(
+    ad: [f32],
+    ma: u64,
+    na: u64,
+    bd: [f32],
+    mb: u64,
+    nb: u64,
+    mut out: [f32],
+) {
+    let out_cols = na * nb
+    assert ad.len() == ma * na && bd.len() == mb * nb && out.len() == ma * mb * out_cols
+    for ra in 0..ma {
+        let a_row = ra * na
+        for rb in 0..mb {
+            let b_slice = bd[rb * nb..(rb + 1) * nb]
+            let o_row = (ra * mb + rb) * out_cols
+            for ca in 0..na {
+                let dst = o_row + ca * nb
+                la_scale_f32_row_simd(ad[a_row + ca], b_slice, mut out[dst..dst + nb])
+            }
+        }
+    }
 }
 
 /// Kronecker product of two arbitrary-rank tensors (left-padding shorter rank with 1s).
@@ -565,80 +3073,258 @@ pub fn Tensor.kron(a: Tensor, b: Tensor) -> Tensor fails { Error } {
         out_shape.push(pa[i] * pb[i])
     }
     let total = elements(out_shape.view_of())?
-    let a_strides = strides_for(pa.view_of(), pa.view_of())?
-    let b_strides = strides_for(pb.view_of(), pb.view_of())?
     let ad = a.data()
     let bd = b.data()
     let out = Vec.filled(total, 0.0f32)
-    for flat in 0..total {
-        let q = flat
+
+    if rank == 2 {
+        la_kron_2d(ad, pa[0], pa[1], bd, pb[0], pb[1], mut out.view_of_mut())
+        return Tensor.from_vec(out_shape.view_of(), move out)?
+    }
+    if rank == 1 {
+        let na = pa[0]
+        let nb = pb[0]
+        la_kron_2d(ad, 1, na, bd, 1, nb, mut out.view_of_mut())
+        return Tensor.from_vec(out_shape.view_of(), move out)?
+    }
+
+    let a_strides = strides_for(pa.view_of(), pa.view_of())?
+    let b_strides = strides_for(pb.view_of(), pb.view_of())?
+    let na = pa[rank - 1]
+    let nb = pb[rank - 1]
+    let out_last = na * nb
+    let rows = total / out_last
+    for row in 0..rows {
+        let q = row
         let ia: u64 = 0
         let ib: u64 = 0
-        for step in 0..rank {
-            let ax = rank - 1 - step
+        for step in 0..rank - 1 {
+            let ax = rank - 2 - step
             let coord = q % out_shape[ax]
             q /= out_shape[ax]
             ia += (coord / pb[ax]) * a_strides[ax]
             ib += (coord % pb[ax]) * b_strides[ax]
         }
-        out[flat] = (ad[ia].to_f64() * bd[ib].to_f64()).to_f32()
+        let o_row = row * out_last
+        for ca in 0..na {
+            let av = ad[ia + ca]
+            for cb in 0..nb { out[o_row + ca * nb + cb] = av * bd[ib + cb] }
+        }
     }
     Tensor.from_vec(out_shape.view_of(), move out)?
 }
 
-// --- Norms ---
+// --- Norms (zero-allocation direct f32 -> f64x4 SIMD streaming) ---
+
+@inline(never)
+@overflow(wrap)
+priv fn la_f32_max_abs_checked(data: [f32]) -> (bool, f64) {
+    let n = data.len()
+    let chk = std.simd.f32x4.splat(0.0)
+    let v0 = std.simd.f64x4.splat(0.0)
+    let v1 = v0
+    let i: u64 = 0
+    while i + 8 <= n {
+        let f0 = std.simd.f32x4.load_slice(data, i)
+        let f1 = std.simd.f32x4.load_slice(data, i + 4)
+        chk = chk + (f0 - f0) + (f1 - f1)
+        v0 = std.simd.f64x4.max(v0, std.simd.f64x4.abs(la_f32x4_to_f64x4(f0)))
+        v1 = std.simd.f64x4.max(v1, std.simd.f64x4.abs(la_f32x4_to_f64x4(f1)))
+        i += 8
+    }
+    while i + 4 <= n {
+        let f0 = std.simd.f32x4.load_slice(data, i)
+        chk = chk + (f0 - f0)
+        v0 = std.simd.f64x4.max(v0, std.simd.f64x4.abs(la_f32x4_to_f64x4(f0)))
+        i += 4
+    }
+    if !(std.simd.f32x4.reduce_add(chk) == 0.0) { return (false, 0.0) }
+    let peak = std.simd.f64x4.reduce_max(std.simd.f64x4.max(v0, v1))
+    while i < n {
+        let x = data[i]
+        if !x.is_finite() { return (false, 0.0) }
+        let a = x.to_f64().abs()
+        if a > peak { peak = a }
+        i += 1
+    }
+    (true, peak)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_f32_l1_checked(data: [f32]) -> (bool, f64) {
+    let n = data.len()
+    let chk = std.simd.f32x4.splat(0.0)
+    let a0 = std.simd.f64x4.splat(0.0)
+    let a1 = a0
+    let i: u64 = 0
+    while i + 8 <= n {
+        let f0 = std.simd.f32x4.load_slice(data, i)
+        let f1 = std.simd.f32x4.load_slice(data, i + 4)
+        chk = chk + (f0 - f0) + (f1 - f1)
+        a0 = a0 + std.simd.f64x4.abs(la_f32x4_to_f64x4(f0))
+        a1 = a1 + std.simd.f64x4.abs(la_f32x4_to_f64x4(f1))
+        i += 8
+    }
+    while i + 4 <= n {
+        let f0 = std.simd.f32x4.load_slice(data, i)
+        chk = chk + (f0 - f0)
+        a0 = a0 + std.simd.f64x4.abs(la_f32x4_to_f64x4(f0))
+        i += 4
+    }
+    if !(std.simd.f32x4.reduce_add(chk) == 0.0) { return (false, 0.0) }
+    let sum = std.simd.f64x4.reduce_add(a0 + a1)
+    while i < n {
+        let x = data[i]
+        if !x.is_finite() { return (false, 0.0) }
+        sum += x.to_f64().abs()
+        i += 1
+    }
+    (true, sum)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_f32_fro_checked(data: [f32]) -> (bool, f64) {
+    let (ok, scale) = la_f32_max_abs_checked(data)
+    if !ok { return (false, 0.0) }
+    if scale == 0.0 { return (true, 0.0) }
+    let inv = 1.0 / scale
+    let vinv = std.simd.f64x4.splat(inv)
+    let a0 = std.simd.f64x4.splat(0.0)
+    let a1 = a0
+    let n = data.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let s0 = la_f32x4_to_f64x4(std.simd.f32x4.load_slice(data, i)) * vinv
+        let s1 = la_f32x4_to_f64x4(std.simd.f32x4.load_slice(data, i + 4)) * vinv
+        a0 = std.simd.f64x4.fma(s0, s0, a0)
+        a1 = std.simd.f64x4.fma(s1, s1, a1)
+        i += 8
+    }
+    while i + 4 <= n {
+        let s0 = la_f32x4_to_f64x4(std.simd.f32x4.load_slice(data, i)) * vinv
+        a0 = std.simd.f64x4.fma(s0, s0, a0)
+        i += 4
+    }
+    let acc = std.simd.f64x4.reduce_add(a0 + a1)
+    while i < n {
+        let s = data[i].to_f64() * inv
+        acc = std.f64.fma(s, s, acc)
+        i += 1
+    }
+    (true, scale * acc.sqrt())
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_f32_min_abs_checked(data: [f32]) -> (bool, f64) {
+    let n = data.len()
+    assert n > 0
+    let chk = std.simd.f32x4.splat(0.0)
+    let v0 = std.simd.f64x4.splat(std.f64.INFINITY)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let f0 = std.simd.f32x4.load_slice(data, i)
+        chk = chk + (f0 - f0)
+        v0 = std.simd.f64x4.min(v0, std.simd.f64x4.abs(la_f32x4_to_f64x4(f0)))
+        i += 4
+    }
+    if !(std.simd.f32x4.reduce_add(chk) == 0.0) { return (false, 0.0) }
+    let best = std.simd.f64x4.reduce_min(v0)
+    while i < n {
+        let x = data[i]
+        if !x.is_finite() { return (false, 0.0) }
+        let a = x.to_f64().abs()
+        if a < best { best = a }
+        i += 1
+    }
+    (true, best)
+}
 
 /// Elementwise vector norm of `t` over all entries (`Nuclear` is rejected).
 pub fn linalg_vector_norm(t: Tensor, ord: NormOrder) -> Tensor fails { Error } {
-    let vals = la_to_f64_finite(t)?
+    let data = t.data()
     match ord {
         .L1 => {
-            let s: f64 = 0.0
-            for x in vals { s += x.abs() }
+            let (ok, s) = la_f32_l1_checked(data)
+            if !ok { fail .NonFinite }
             Tensor.scalar(s.to_f32())
         }
-        .L2 | .Fro => Tensor.scalar(la_frob_norm_f64(vals.view_of()).to_f32())
-        .Inf => Tensor.scalar(la_max_abs_f64(vals.view_of()).to_f32())
+        .L2 | .Fro => {
+            let (ok, s) = la_f32_fro_checked(data)
+            if !ok { fail .NonFinite }
+            Tensor.scalar(s.to_f32())
+        }
+        .Inf => {
+            let (ok, s) = la_f32_max_abs_checked(data)
+            if !ok { fail .NonFinite }
+            Tensor.scalar(s.to_f32())
+        }
         .NegInf => {
-            let best = vals[0].abs()
-            for i in 1..vals.len() {
-                let a = vals[i].abs()
-                if a < best { best = a }
-            }
-            Tensor.scalar(best.to_f32())
+            let (ok, s) = la_f32_min_abs_checked(data)
+            if !ok { fail .NonFinite }
+            Tensor.scalar(s.to_f32())
         }
         .P(p) => {
             if p.is_nan() { fail .InvalidHyperparameter }
             if p == 0.0 {
                 let count: f64 = 0.0
-                for x in vals { if x != 0.0 { count += 1.0 } }
+                for x in data {
+                    if !x.is_finite() { fail .NonFinite }
+                    if x != 0.0 { count += 1.0 }
+                }
                 return Tensor.scalar(count.to_f32())
             }
             if p == std.f32.INFINITY { return linalg_vector_norm(t, .Inf)? }
             if p == std.f32.NEG_INFINITY { return linalg_vector_norm(t, .NegInf)? }
             let pf = p.to_f64()
             if pf > 0.0 {
-                let scale = la_max_abs_f64(vals.view_of())
+                let (ok, scale) = la_f32_max_abs_checked(data)
+                if !ok { fail .NonFinite }
                 if scale == 0.0 { return Tensor.scalar(0.0) }
                 let inv = 1.0 / scale
                 let acc: f64 = 0.0
-                for x in vals { acc += (x.abs() * inv).pow(pf) }
+                for x in data { acc += (x.to_f64().abs() * inv).pow(pf) }
                 return Tensor.scalar((scale * acc.pow(1.0 / pf)).to_f32())
             }
-            let min_abs = vals[0].abs()
-            for i in 1..vals.len() {
-                let a = vals[i].abs()
-                if a < min_abs { min_abs = a }
-            }
+            let (ok, min_abs) = la_f32_min_abs_checked(data)
+            if !ok { fail .NonFinite }
             if min_abs == 0.0 { return Tensor.scalar(0.0) }
+            let inv = 1.0 / min_abs
             let acc: f64 = 0.0
-            for x in vals {
-                acc += (x.abs() / min_abs).pow(pf)
-            }
+            for x in data { acc += (x.to_f64().abs() * inv).pow(pf) }
             Tensor.scalar((min_abs * acc.pow(1.0 / pf)).to_f32())
         }
         .Nuclear => fail .RankMismatch { expected: 2, actual: t.rank() }
     }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_mat_l1_checked(data: [f32], m: u64, n: u64, mut col_sums: [f64]) -> (bool, f64) {
+    assert data.len() == m * n && col_sums.len() == n
+    let chk = std.simd.f32x4.splat(0.0)
+    for r in 0..m {
+        let row = data[r * n..(r + 1) * n]
+        let c: u64 = 0
+        while c + 4 <= n {
+            let f0 = std.simd.f32x4.load_slice(row, c)
+            chk = chk + (f0 - f0)
+            let av = std.simd.f64x4.abs(la_f32x4_to_f64x4(f0))
+            let cv = std.simd.f64x4.load_slice(col_sums, c)
+            std.simd.f64x4.store_slice(cv + av, mut col_sums, c)
+            c += 4
+        }
+        while c < n {
+            let x = row[c]
+            if !x.is_finite() { return (false, 0.0) }
+            col_sums[c] += x.to_f64().abs()
+            c += 1
+        }
+    }
+    if !(std.simd.f32x4.reduce_add(chk) == 0.0) { return (false, 0.0) }
+    (true, la_max_abs_f64(col_sums))
 }
 
 /// Matrix or vector norm matching standard numerical linear algebra conventions:
@@ -654,31 +3340,27 @@ pub fn linalg_norm(t: Tensor, ord: NormOrder) -> Tensor fails { Error } {
         .Fro => linalg_vector_norm(t, .Fro)?
         .P(p) => linalg_vector_norm(t, .P(p))?
         .L1 => {
-            let vals = la_to_f64_finite(t)?
-            let best: f64 = 0.0
-            for c in 0..n {
-                let col_sum: f64 = 0.0
-                for r in 0..m { col_sum += vals[r * n + c].abs() }
-                if col_sum > best { best = col_sum }
-            }
+            let col_sums = Vec.filled(n, 0.0f64)
+            let (ok, best) = la_mat_l1_checked(t.data(), m, n, mut col_sums.view_of_mut())
+            if !ok { fail .NonFinite }
             Tensor.scalar(best.to_f32())
         }
         .Inf => {
-            let vals = la_to_f64_finite(t)?
+            let data = t.data()
             let best: f64 = 0.0
             for r in 0..m {
-                let row_sum: f64 = 0.0
-                for c in 0..n { row_sum += vals[r * n + c].abs() }
+                let (ok, row_sum) = la_f32_l1_checked(data[r * n..(r + 1) * n])
+                if !ok { fail .NonFinite }
                 if row_sum > best { best = row_sum }
             }
             Tensor.scalar(best.to_f32())
         }
         .NegInf => {
-            let vals = la_to_f64_finite(t)?
+            let data = t.data()
             let best = std.f64.INFINITY
             for r in 0..m {
-                let row_sum: f64 = 0.0
-                for c in 0..n { row_sum += vals[r * n + c].abs() }
+                let (ok, row_sum) = la_f32_l1_checked(data[r * n..(r + 1) * n])
+                if !ok { fail .NonFinite }
                 if row_sum < best { best = row_sum }
             }
             Tensor.scalar(best.to_f32())
@@ -700,6 +3382,32 @@ pub fn linalg_norm(t: Tensor, ord: NormOrder) -> Tensor fails { Error } {
 
 // --- LU, determinant, slogdet, triangular solve, solve, inverse ---
 
+@inline(never)
+@overflow(wrap)
+priv fn la_unpack_lu_f32(
+    lu: [f64],
+    m: u64,
+    n: u64,
+    k: u64,
+    mut l_data: [f32],
+    mut u_data: [f32],
+) {
+    assert lu.len() == m * n && l_data.len() == m * k && u_data.len() == k * n
+    for r in 0..m {
+        let limit = std.num.min(r, k)
+        let src = r * n
+        let dst = r * k
+        if limit > 0 {
+            la_narrow_f64_to_f32(lu[src..src + limit], mut l_data[dst..dst + limit])
+        }
+        if r < k { l_data[dst + r] = 1.0 }
+    }
+    for r in 0..k {
+        let base = r * n
+        la_narrow_f64_to_f32(lu[base + r..base + n], mut u_data[base + r..base + n])
+    }
+}
+
 /// Partial-pivoting LU factorization of a 2D matrix `A` satisfying `A = P @ L @ U`.
 pub fn linalg_lu(a: Tensor) -> LuResult fails { Error } {
     let (m, n) = la_require_2d(a)?
@@ -710,21 +3418,8 @@ pub fn linalg_lu(a: Tensor) -> LuResult fails { Error } {
     let p_data = Vec.filled(m * m, 0.0f32)
     for i in 0..m { p_data[perm[i] * m + i] = 1.0 }
     let l_data = Vec.filled(m * k, 0.0f32)
-    for r in 0..m {
-        for c in 0..k {
-            if r == c {
-                l_data[r * k + c] = 1.0
-            } else if r > c {
-                l_data[r * k + c] = lu[r * n + c].to_f32()
-            }
-        }
-    }
     let u_data = Vec.filled(k * n, 0.0f32)
-    for r in 0..k {
-        for c in r..n {
-            u_data[r * n + c] = lu[r * n + c].to_f32()
-        }
-    }
+    la_unpack_lu_f32(lu.view_of(), m, n, k, mut l_data.view_of_mut(), mut u_data.view_of_mut())
 
     LuResult {
         p: Tensor.from_vec([m, m], move p_data)?,
@@ -775,10 +3470,12 @@ pub fn linalg_triangular_solve(
     let a_vals = la_to_f64_finite(a)?
     let b_vals = la_to_f64_finite(b)?
     let upper = side is .Upper
-    let x = la_solve_triangular_f64(
-        a_vals.view_of(), n, b_vals.view_of(), nrhs, upper, unit_diag, false,
+    la_trsm_inplace(
+        a_vals.view_of(), n, n,
+        mut b_vals.view_of_mut(), nrhs, nrhs,
+        upper, unit_diag, false,
     )?
-    la_from_f64(b.shape(), x.view_of())?
+    la_from_f64(b.shape(), b_vals.view_of())?
 }
 
 /// Solves linear system `A @ X = B` via partial-pivoting LU in `f64` (`B` is `[n]` or `[n, nrhs]`).
@@ -793,23 +3490,102 @@ pub fn linalg_solve(a: Tensor, b: Tensor) -> Tensor fails { Error } {
     for i in 0..n {
         if lu[i * n + i].abs() <= sing_tol { fail .InvalidHyperparameter }
     }
-    let pb = Vec.filled(n * nrhs, 0.0f64)
+    let x = Vec.filled(n * nrhs, 0.0f64)
     for i in 0..n {
-        let src_row = perm[i]
-        for col in 0..nrhs { pb[i * nrhs + col] = b_vals[src_row * nrhs + col] }
+        la_copy_f64(b_vals.view_of(), perm[i] * nrhs, mut x.view_of_mut(), i * nrhs, nrhs)
     }
-    let y = la_solve_triangular_f64(lu.view_of(), n, pb.view_of(), nrhs, false, true, false)?
-    let x = la_solve_triangular_f64(lu.view_of(), n, y.view_of(), nrhs, true, false, false)?
+    la_trsm_inplace(lu.view_of(), n, n, mut x.view_of_mut(), nrhs, nrhs, false, true, false)?
+    la_trsm_inplace(lu.view_of(), n, n, mut x.view_of_mut(), nrhs, nrhs, true, false, false)?
     la_from_f64(b.shape(), x.view_of())?
 }
 
 /// Matrix inverse `A^{-1}` of a non-singular square 2D matrix `A`.
 pub fn linalg_inv(a: Tensor) -> Tensor fails { Error } {
     let n = la_require_square(a)?
-    linalg_solve(a, Tensor.eye(n)?)?
+    let a_vals = la_to_f64_finite(a)?
+    let (lu, perm, _) = la_lu_core(a_vals.view_of(), n, n)
+    let scale = la_max_abs_f64(a_vals.view_of())
+    let sing_tol = 1e-14 * scale
+    for i in 0..n {
+        if lu[i * n + i].abs() <= sing_tol { fail .InvalidHyperparameter }
+    }
+    let inv = la_dgetri_f64(lu.view_of(), perm.view_of(), n)?
+    la_from_f64([n, n], inv.view_of())?
 }
 
-// --- Cholesky factorization and solve ---
+// --- Blocked right-looking Cholesky factorization (dpotrf) and solve ---
+
+@inline(never)
+@overflow(wrap)
+priv fn la_chol_panel_trsm(
+    mut l: [f64],
+    n: u64,
+    j0: u64,
+    jb: u64,
+) {
+    let r_start = j0 + jb
+    let i = r_start
+    while i + 4 <= n {
+        let r0 = i * n + j0
+        let r1 = (i + 1) * n + j0
+        let r2 = (i + 2) * n + j0
+        let r3 = (i + 3) * n + j0
+        for j in 0..jb {
+            let lj = (j0 + j) * n + j0
+            let inv_d = 1.0 / l[lj + j]
+            let s0: f64 = 0.0
+            let s1: f64 = 0.0
+            let s2: f64 = 0.0
+            let s3: f64 = 0.0
+            if j > 0 {
+                let ljs = l[lj..lj + j]
+                let a0 = l[r0..r0 + j]
+                let a1 = l[r1..r1 + j]
+                let a2 = l[r2..r2 + j]
+                let a3 = l[r3..r3 + j]
+                let v0 = std.simd.f64x4.splat(0.0)
+                let v1 = v0
+                let v2 = v0
+                let v3 = v0
+                let k: u64 = 0
+                while k + 4 <= j {
+                    let lv = std.simd.f64x4.load_slice(ljs, k)
+                    v0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a0, k), lv, v0)
+                    v1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a1, k), lv, v1)
+                    v2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a2, k), lv, v2)
+                    v3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a3, k), lv, v3)
+                    k += 4
+                }
+                s0 = std.simd.f64x4.reduce_add(v0)
+                s1 = std.simd.f64x4.reduce_add(v1)
+                s2 = std.simd.f64x4.reduce_add(v2)
+                s3 = std.simd.f64x4.reduce_add(v3)
+                while k < j {
+                    let ljk = ljs[k]
+                    s0 = std.f64.fma(a0[k], ljk, s0)
+                    s1 = std.f64.fma(a1[k], ljk, s1)
+                    s2 = std.f64.fma(a2[k], ljk, s2)
+                    s3 = std.f64.fma(a3[k], ljk, s3)
+                    k += 1
+                }
+            }
+            l[r0 + j] = (l[r0 + j] - s0) * inv_d
+            l[r1 + j] = (l[r1 + j] - s1) * inv_d
+            l[r2 + j] = (l[r2 + j] - s2) * inv_d
+            l[r3 + j] = (l[r3 + j] - s3) * inv_d
+        }
+        i += 4
+    }
+    while i < n {
+        let ri = i * n + j0
+        for j in 0..jb {
+            let lj = (j0 + j) * n + j0
+            let dot = la_dot_f64(l, ri, l, lj, j)
+            l[ri + j] = (l[ri + j] - dot) / l[lj + j]
+        }
+        i += 1
+    }
+}
 
 /// Lower-triangular Cholesky factor `L` (`L @ L^T = A`) of an SPD matrix `A`.
 /// Fails `.InvalidHyperparameter` if `A` is not positive definite.
@@ -818,16 +3594,38 @@ pub fn linalg_cholesky(a: Tensor) -> Tensor fails { Error } {
     let vals = la_to_f64_finite(a)?
     let l = Vec.filled(n * n, 0.0f64)
     for i in 0..n {
-        for j in 0..i + 1 {
-            let sum = vals[i * n + j]
-            for k in 0..j { sum -= l[i * n + k] * l[j * n + k] }
-            if i == j {
-                if sum <= 0.0 || !sum.is_finite() { fail .InvalidHyperparameter }
-                l[i * n + j] = sum.sqrt()
-            } else {
-                l[i * n + j] = sum / l[j * n + j]
+        la_copy_f64(vals.view_of(), i * n, mut l.view_of_mut(), i * n, i + 1)
+    }
+
+    let l21_buf = Vec.filled(n * LA_BLOCK_CHOL, 0.0f64)
+    let j0: u64 = 0
+    while j0 < n {
+        let jb = std.num.min(LA_BLOCK_CHOL, n - j0)
+        for r in 0..jb {
+            let ri = (j0 + r) * n + j0
+            for c in 0..r {
+                let ci = (j0 + c) * n + j0
+                let dot = la_dot_f64(l.view_of(), ri, l.view_of(), ci, c)
+                l[ri + c] = (l[ri + c] - dot) / l[ci + c]
             }
+            let diag = l[ri + r] - la_dot_f64(l.view_of(), ri, l.view_of(), ri, r)
+            if diag <= 0.0 || !diag.is_finite() { fail .InvalidHyperparameter }
+            l[ri + r] = diag.sqrt()
         }
+
+        let rem = n - (j0 + jb)
+        if rem > 0 {
+            la_chol_panel_trsm(mut l.view_of_mut(), n, j0, jb)
+            for r in 0..rem {
+                la_copy_f64(l.view_of(), (j0 + jb + r) * n + j0, mut l21_buf.view_of_mut(), r * jb, jb)
+            }
+            la_dsyrk_lower(
+                rem, jb, -1.0,
+                l21_buf.view_of(), 0, jb,
+                mut l.view_of_mut(), (j0 + jb) * n + j0 + jb, n,
+            )
+        }
+        j0 += jb
     }
     la_from_f64([n, n], l.view_of())?
 }
@@ -838,9 +3636,9 @@ pub fn cholesky_solve(l: Tensor, b: Tensor) -> Tensor fails { Error } {
     let nrhs = la_require_rhs(b, n)?
     let l_vals = la_to_f64_finite(l)?
     let b_vals = la_to_f64_finite(b)?
-    let y = la_solve_triangular_f64(l_vals.view_of(), n, b_vals.view_of(), nrhs, false, false, false)?
-    let x = la_solve_triangular_f64(l_vals.view_of(), n, y.view_of(), nrhs, false, false, true)?
-    la_from_f64(b.shape(), x.view_of())?
+    la_trsm_inplace(l_vals.view_of(), n, n, mut b_vals.view_of_mut(), nrhs, nrhs, false, false, false)?
+    la_trsm_inplace(l_vals.view_of(), n, n, mut b_vals.view_of_mut(), nrhs, nrhs, false, false, true)?
+    la_from_f64(b.shape(), b_vals.view_of())?
 }
 
 /// Alias for `cholesky_solve`.
@@ -848,147 +3646,729 @@ pub fn linalg_cholesky_solve(l: Tensor, b: Tensor) -> Tensor fails { Error } {
     cholesky_solve(l, b)?
 }
 
-// --- Householder QR decomposition ---
+// --- Blocked WY Householder QR decomposition (dgeqrf + dorgqr) ---
 
-/// Householder QR factorization of an `m x n` matrix (`A = Q @ R`) in `Reduced` or `Complete` mode.
-pub fn linalg_qr(a: Tensor, mode: QrMode) -> QrResult fails { Error } {
-    let (m, n) = la_require_2d(a)?
-    let r = la_to_f64_finite(a)?
+@inline(never)
+@overflow(wrap)
+priv fn la_apply_householder_left(
+    v: [f64],
+    tau: f64,
+    mut mat: [f64],
+    ld: u64,
+    r0: u64,
+    c0: u64,
+    len: u64,
+    cols: u64,
+    mut w: [f64],
+) {
+    if cols == 0 || tau == 0.0 { return }
+    assert v.len() >= len && w.len() >= cols
+    std.slice.fill(mut w[0..cols], 0.0)
+    for i in 0..len {
+        let vi = v[i]
+        if vi != 0.0 {
+            let row_off = (r0 + i) * ld + c0
+            la_axpy_slice_f64(vi, mat[row_off..row_off + cols], mut w[0..cols])
+        }
+    }
+    for i in 0..len {
+        let s = -tau * v[i]
+        if s != 0.0 {
+            let row_off = (r0 + i) * ld + c0
+            la_axpy_slice_f64(s, w[0..cols], mut mat[row_off..row_off + cols])
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_build_wy_t(
+    v_mat: [f64],
+    len: u64,
+    nb: u64,
+    taus: [f64],
+    mut t_mat: [f64],
+) {
+    assert v_mat.len() == len * nb && taus.len() >= nb && t_mat.len() == nb * nb
+    std.slice.fill(mut t_mat, 0.0)
+    let z: [f64; 64] = [0.0; 64]
+    assert nb <= 64
+    for col in 0..nb {
+        let tau = taus[col]
+        if tau == 0.0 { continue }
+        if col > 0 {
+            for r in 0..col { z[r] = 0.0 }
+            for r in col..len {
+                let vrc = v_mat[r * nb + col]
+                if vrc != 0.0 {
+                    la_axpy_slice_f64(vrc, v_mat[r * nb..r * nb + col], mut z[0..col])
+                }
+            }
+            for i in 0..col {
+                let sum = la_dot_f64(t_mat, i * nb + i, z[0..col], i, col - i)
+                t_mat[i * nb + col] = -tau * sum
+            }
+        }
+        t_mat[col * nb + col] = tau
+    }
+}
+
+priv fn la_apply_wy_left(
+    v_mat: [f64],
+    t_mat: [f64],
+    len: u64,
+    nb: u64,
+    trans_t: bool,
+    mut mat: [f64],
+    ld: u64,
+    r0: u64,
+    c0: u64,
+    cols: u64,
+    mut work1: [f64],
+    mut work2: [f64],
+) {
+    if cols == 0 || nb == 0 { return }
+    assert work1.len() >= nb * cols && work2.len() >= nb * cols
+    la_dgemm_tn(
+        nb, cols, len, 1.0,
+        v_mat, 0, nb,
+        mat, r0 * ld + c0, ld,
+        mut work1, 0, cols,
+        false,
+    )
+    if trans_t {
+        la_dgemm_tn(
+            nb, cols, nb, 1.0,
+            t_mat, 0, nb,
+            work1, 0, cols,
+            mut work2, 0, cols,
+            false,
+        )
+    } else {
+        la_dgemm_nn(
+            nb, cols, nb, 1.0,
+            t_mat, 0, nb,
+            work1, 0, cols,
+            mut work2, 0, cols,
+            false,
+        )
+    }
+    la_dgemm_nn(
+        len, cols, nb, -1.0,
+        v_mat, 0, nb,
+        work2, 0, cols,
+        mut mat, r0 * ld + c0, ld,
+        true,
+    )
+}
+
+priv fn la_qr_f64(a: [f64], m: u64, n: u64, complete: bool) -> (Vec<f64>, Vec<f64>) {
+    let r = a.to_vec()
     let k = std.num.min(m, n)
-    let vs: Vec<Vec<f64>> = Vec.with_capacity(k)
-    let taus = Vec.filled(k, 0.0f64)
+    let q_cols = if complete { m } else { k }
+    let r_rows = if complete { m } else { k }
 
-    for j in 0..k {
-        let len = m - j
-        let v = Vec.filled(len, 0.0f64)
-        let norm_sq: f64 = 0.0
-        for i in 0..len {
-            let val = r[(j + i) * n + j]
-            v[i] = val
-            norm_sq += val * val
+    let max_cols = std.num.max(n, q_cols)
+    let work1 = Vec.filled(LA_BLOCK_QR * max_cols, 0.0f64)
+    let work2 = Vec.filled(LA_BLOCK_QR * max_cols, 0.0f64)
+    let panel_w = Vec.filled(LA_BLOCK_QR, 0.0f64)
+    let v_col = Vec.filled(m, 0.0f64)
+
+    let block_j0: Vec<u64> = []
+    let block_nb: Vec<u64> = []
+    let block_vs: Vec<Vec<f64>> = []
+    let block_ts: Vec<Vec<f64>> = []
+
+    let j0: u64 = 0
+    while j0 < k {
+        let nb = std.num.min(LA_BLOCK_QR, k - j0)
+        let len = m - j0
+        let v_mat = Vec.filled(len * nb, 0.0f64)
+        let taus = Vec.filled(nb, 0.0f64)
+
+        for s in 0..nb {
+            let j = j0 + s
+            let col_len = m - j
+            let x0 = r[j * n + j]
+            let sigma: f64 = 0.0
+            for i in 1..col_len {
+                let val = r[(j + i) * n + j]
+                v_col[i] = val
+                sigma = std.f64.fma(val, val, sigma)
+            }
+            if sigma == 0.0 {
+                taus[s] = 0.0
+                v_mat[s * nb + s] = 1.0
+                continue
+            }
+            let xnorm = x0.hypot(sigma.sqrt())
+            let alpha = if x0 >= 0.0 { -xnorm } else { xnorm }
+            let v0 = x0 - alpha
+            let inv_v0 = 1.0 / v0
+            let tau = -v0 / alpha
+            taus[s] = tau
+            v_col[0] = 1.0
+            v_mat[s * nb + s] = 1.0
+            for i in 1..col_len {
+                let scaled = v_col[i] * inv_v0
+                v_col[i] = scaled
+                v_mat[(s + i) * nb + s] = scaled
+            }
+            r[j * n + j] = alpha
+            for i in 1..col_len { r[(j + i) * n + j] = 0.0 }
+            let panel_rem = nb - (s + 1)
+            if panel_rem > 0 {
+                la_apply_householder_left(
+                    v_col.view_of()[0..col_len],
+                    tau,
+                    mut r.view_of_mut(),
+                    n,
+                    j,
+                    j + 1,
+                    col_len,
+                    panel_rem,
+                    mut panel_w.view_of_mut(),
+                )
+            }
         }
-        let norm_x = norm_sq.sqrt()
-        if norm_x == 0.0 {
-            vs.push(move v)
-            taus[j] = 0.0
-            continue
+
+        let t_mat = Vec.filled(nb * nb, 0.0f64)
+        la_build_wy_t(v_mat.view_of(), len, nb, taus.view_of(), mut t_mat.view_of_mut())
+
+        let trail_cols = n - (j0 + nb)
+        if trail_cols > 0 {
+            la_apply_wy_left(
+                v_mat.view_of(),
+                t_mat.view_of(),
+                len,
+                nb,
+                true,
+                mut r.view_of_mut(),
+                n,
+                j0,
+                j0 + nb,
+                trail_cols,
+                mut work1.view_of_mut(),
+                mut work2.view_of_mut(),
+            )
         }
-        let alpha = if v[0] >= 0.0 { -norm_x } else { norm_x }
-        v[0] -= alpha
-        let v_norm_sq: f64 = 0.0
-        for x in v { v_norm_sq += x * x }
-        let tau = 2.0 / v_norm_sq
-        taus[j] = tau
-        // Apply H = I - tau v v^T to R[j..m, j..n].
-        for col in j..n {
-            let dot: f64 = 0.0
-            for i in 0..len { dot += v[i] * r[(j + i) * n + col] }
-            let scale = tau * dot
-            for i in 0..len { r[(j + i) * n + col] -= scale * v[i] }
-        }
-        r[j * n + j] = alpha
-        for i in 1..len { r[(j + i) * n + j] = 0.0 }
-        vs.push(move v)
+
+        block_j0.push(j0)
+        block_nb.push(nb)
+        block_vs.push(move v_mat)
+        block_ts.push(move t_mat)
+        j0 += nb
     }
 
-    let q_cols = if mode is .Reduced { k } else { m }
-    let r_rows = if mode is .Reduced { k } else { m }
     let q = Vec.filled(m * q_cols, 0.0f64)
     for i in 0..std.num.min(m, q_cols) { q[i * q_cols + i] = 1.0 }
-
-    for step in 0..k {
-        let j = k - 1 - step
-        let tau = taus[j]
-        if tau == 0.0 { continue }
-        let len = m - j
-        for col in j..q_cols {
-            let dot: f64 = 0.0
-            for i in 0..len { dot += vs[j][i] * q[(j + i) * q_cols + col] }
-            let scale = tau * dot
-            for i in 0..len { q[(j + i) * q_cols + col] -= scale * vs[j][i] }
+    let num_blocks = block_j0.len()
+    for step in 0..num_blocks {
+        let bi = num_blocks - 1 - step
+        let bj0 = block_j0[bi]
+        let bnb = block_nb[bi]
+        let len = m - bj0
+        let cols = q_cols - bj0
+        if cols > 0 {
+            la_apply_wy_left(
+                block_vs[bi].view_of(),
+                block_ts[bi].view_of(),
+                len,
+                bnb,
+                false,
+                mut q.view_of_mut(),
+                q_cols,
+                bj0,
+                bj0,
+                cols,
+                mut work1.view_of_mut(),
+                mut work2.view_of_mut(),
+            )
         }
     }
 
     let r_out = Vec.filled(r_rows * n, 0.0f64)
-    for row in 0..r_rows {
-        for col in 0..n {
-            if col >= row { r_out[row * n + col] = r[row * n + col] }
-        }
+    for row in 0..std.num.min(r_rows, k) {
+        let base = row * n
+        la_copy_f64(r.view_of(), base + row, mut r_out.view_of_mut(), base + row, n - row)
     }
+    (move q, move r_out)
+}
 
+/// Householder QR factorization of an `m x n` matrix (`A = Q @ R`) in `Reduced` or `Complete` mode.
+pub fn linalg_qr(a: Tensor, mode: QrMode) -> QrResult fails { Error } {
+    let (m, n) = la_require_2d(a)?
+    let vals = la_to_f64_finite(a)?
+    let complete = mode is .Complete
+    let k = std.num.min(m, n)
+    let q_cols = if complete { m } else { k }
+    let r_rows = if complete { m } else { k }
+    let (q, r_out) = la_qr_f64(vals.view_of(), m, n, complete)
     QrResult {
         q: la_from_f64([m, q_cols], q.view_of())?,
         r: la_from_f64([r_rows, n], r_out.view_of())?,
     }
 }
 
-// --- Symmetric eigendecomposition (Jacobi) ---
+// --- Symmetric eigendecomposition: Householder tridiagonalization + rolling-YMM tql2 ---
+
+// Zero-bounds-check 4-row-at-a-time contiguous AVX2 f64x4 symmetric matrix-vector product.
+@inline(never)
+@overflow(wrap)
+priv fn la_symv_sub_f64x4(
+    a: [f64],
+    n: u64,
+    k: u64,
+    len: u64,
+    v: [f64],
+    tau: f64,
+    mut p: [f64],
+) {
+    let vs = v[0..len]
+    assert p.len() >= len && (k + len - 1) * n + k + len <= a.len()
+    let r: u64 = 0
+    while r + 4 <= len {
+        let r0 = (k + r) * n + k
+        let a0 = a[r0..r0 + len]
+        let a1 = a[r0 + n..r0 + n + len]
+        let a2 = a[r0 + 2 * n..r0 + 2 * n + len]
+        let a3 = a[r0 + 3 * n..r0 + 3 * n + len]
+        let s0 = std.simd.f64x4.splat(0.0)
+        let s1 = s0
+        let s2 = s0
+        let s3 = s0
+        let c: u64 = 0
+        while c + 4 <= len {
+            let vv = std.simd.f64x4.load_slice(vs, c)
+            s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a0, c), vv, s0)
+            s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a1, c), vv, s1)
+            s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a2, c), vv, s2)
+            s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a3, c), vv, s3)
+            c += 4
+        }
+        let d0 = std.simd.f64x4.reduce_add(s0)
+        let d1 = std.simd.f64x4.reduce_add(s1)
+        let d2 = std.simd.f64x4.reduce_add(s2)
+        let d3 = std.simd.f64x4.reduce_add(s3)
+        while c < len {
+            let vc = vs[c]
+            d0 = std.f64.fma(a0[c], vc, d0)
+            d1 = std.f64.fma(a1[c], vc, d1)
+            d2 = std.f64.fma(a2[c], vc, d2)
+            d3 = std.f64.fma(a3[c], vc, d3)
+            c += 1
+        }
+        p[r] = d0 * tau
+        p[r + 1] = d1 * tau
+        p[r + 2] = d2 * tau
+        p[r + 3] = d3 * tau
+        r += 4
+    }
+    while r < len {
+        p[r] = la_dot_f64(a, (k + r) * n + k, vs, 0, len) * tau
+        r += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn la_syr2_row_f64x4(mut row: [f64], v: [f64], w: [f64], nv: f64, nw: f64) {
+    let len = row.len()
+    assert v.len() == len && w.len() == len
+    let vnv = std.simd.f64x4.splat(nv)
+    let vnw = std.simd.f64x4.splat(nw)
+    let c: u64 = 0
+    while c + 4 <= len {
+        let vv = std.simd.f64x4.load_slice(v, c)
+        let wv = std.simd.f64x4.load_slice(w, c)
+        let a0 = std.simd.f64x4.load_slice(row, c)
+        a0 = std.simd.f64x4.fma(vnv, wv, std.simd.f64x4.fma(vnw, vv, a0))
+        std.simd.f64x4.store_slice(a0, mut row, c)
+        c += 4
+    }
+    while c < len {
+        row[c] = std.f64.fma(nv, w[c], std.f64.fma(nw, v[c], row[c]))
+        c += 1
+    }
+}
+
+// Zero-bounds-check contiguous AVX2 f64x4 symmetric rank-2 update.
+@inline(never)
+@overflow(wrap)
+priv fn la_syr2_sub_f64x4(
+    mut a: [f64],
+    n: u64,
+    k: u64,
+    len: u64,
+    v: [f64],
+    w: [f64],
+) {
+    let vs = v[0..len]
+    let ws = w[0..len]
+    assert (k + len - 1) * n + k + len <= a.len()
+    for r in 0..len {
+        let r0 = (k + r) * n + k
+        la_syr2_row_f64x4(mut a[r0..r0 + len], vs, ws, -vs[r], -ws[r])
+    }
+}
+
+// Blocked Householder tridiagonalization panel (`dlatrd`): reduces `nb` rows/cols of
+// symmetric `s[i0..n, i0..n]` without updating the trailing submatrix, accumulating
+// `vt [nb, plen]` and `wt [nb, plen]` so the trailing matrix is updated via ONE BLAS-3 DGEMM!
+priv fn la_dlatrd_panel(
+    mut s: [f64],
+    n: u64,
+    i0: u64,
+    nb: u64,
+    mut e: [f64],
+    mut taus: [f64],
+    mut vt: [f64],
+    mut wt: [f64],
+    mut v_buf: [f64],
+    mut p_buf: [f64],
+) {
+    let plen = n - i0
+    assert vt.len() >= nb * plen && wt.len() >= nb * plen
+    for step in 0..nb {
+        let i = i0 + step
+        let k = i + 1
+        let len = n - k
+        // Update row `i` (cols `i..n`) with previous `step` rank-2 updates.
+        if step > 0 {
+            let row_len = plen - step
+            let row_off = i * n + i
+            for prev in 0..step {
+                let v_prev_s = vt[prev * plen + step]
+                let w_prev_s = wt[prev * plen + step]
+                if v_prev_s != 0.0 {
+                    la_axpy_slice_f64(
+                        -v_prev_s,
+                        wt[prev * plen + step..prev * plen + plen],
+                        mut s[row_off..row_off + row_len],
+                    )
+                }
+                if w_prev_s != 0.0 {
+                    la_axpy_slice_f64(
+                        -w_prev_s,
+                        vt[prev * plen + step..prev * plen + plen],
+                        mut s[row_off..row_off + row_len],
+                    )
+                }
+            }
+        }
+        // Compute Householder reflector on `s[i, k..n]`.
+        let x0 = s[i * n + k]
+        let sigma = la_dot_f64(s, i * n + k + 1, s, i * n + k + 1, len - 1)
+        let vt_off = step * plen
+        let wt_off = step * plen
+        std.slice.fill(mut vt[vt_off..vt_off + plen], 0.0)
+        std.slice.fill(mut wt[wt_off..wt_off + plen], 0.0)
+        if sigma == 0.0 {
+            taus[i] = 0.0
+            e[i] = x0
+            continue
+        }
+        let xnorm = x0.hypot(sigma.sqrt())
+        let alpha = if x0 >= 0.0 { -xnorm } else { xnorm }
+        let v0 = x0 - alpha
+        let inv_v0 = 1.0 / v0
+        let tau = -v0 / alpha
+        taus[i] = tau
+        e[i] = alpha
+        v_buf[0] = 1.0
+        s[i * n + k] = 1.0
+        la_scale_copy_f64(s, i * n + k + 1, mut v_buf, 1, len - 1, inv_v0)
+        la_copy_f64(v_buf, 1, mut s, i * n + k + 1, len - 1)
+        la_copy_f64(v_buf, 0, mut vt, vt_off + step + 1, len)
+
+        // p[0..len] = A_orig[k..n, k..n] @ v[0..len], then subtract previous `step` rank-2 terms.
+        la_symv_sub_f64x4(s, n, k, len, v_buf, 1.0, mut p_buf)
+        for prev in 0..step {
+            let p_off = prev * plen + step + 1
+            let dw = la_dot_f64(wt, p_off, v_buf, 0, len)
+            let dv = la_dot_f64(vt, p_off, v_buf, 0, len)
+            if dw != 0.0 { la_axpy_slice_f64(-dw, vt[p_off..p_off + len], mut p_buf[0..len]) }
+            if dv != 0.0 { la_axpy_slice_f64(-dv, wt[p_off..p_off + len], mut p_buf[0..len]) }
+        }
+        la_scale_slice_f64(mut p_buf[0..len], tau)
+        let dot_pv = la_dot_f64(p_buf, 0, v_buf, 0, len)
+        let coeff = -0.5 * tau * dot_pv
+        la_fma_copy_f64(p_buf, v_buf, coeff, mut wt[wt_off + step + 1..wt_off + plen], len)
+    }
+}
+
+// Pure-scalar implicit QL algorithm with Wilkinson shift on symmetric tridiagonal `(d, e)`.
+// Records all Givens sweeps for L1-resident 16-col tile replay!
+priv struct Tql2Sweeps {
+    priv sweep_m: Vec<u64>
+    priv sweep_cnt: Vec<u64>
+    priv sweep_off: Vec<u64>
+    priv all_cs: Vec<f64>
+    priv all_ss: Vec<f64>
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn la_tql2_record(mut d: [f64], mut e: [f64], n: u64) -> Tql2Sweeps {
+    assert d.len() == n && e.len() == n
+    let cap_sw = n * 4 + 16
+    let cap_rot = n * n * 2 + 16
+    let sweep_m: Vec<u64> = Vec.with_capacity(cap_sw)
+    let sweep_cnt: Vec<u64> = Vec.with_capacity(cap_sw)
+    let sweep_off: Vec<u64> = Vec.with_capacity(cap_sw)
+    let all_cs: Vec<f64> = Vec.with_capacity(cap_rot)
+    let all_ss: Vec<f64> = Vec.with_capacity(cap_rot)
+    if n <= 1 {
+        return Tql2Sweeps { sweep_m, sweep_cnt, sweep_off, all_cs, all_ss }
+    }
+    e[n - 1] = 0.0
+    let eps: f64 = 2.220446049250313e-16
+
+    for l in 0..n {
+        let iter: u64 = 0
+        while true {
+            let m = l
+            while m + 1 < n {
+                let dd = d[m].abs() + d[m + 1].abs()
+                if e[m].abs() <= eps * dd { break }
+                m += 1
+            }
+            if m == l { break }
+            iter += 1
+            if iter > 80 { break }
+
+            let g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            let r = la_hypot_fast(g, 1.0)
+            let signed_r = if g >= 0.0 { r } else { -r }
+            g = d[m] - d[l] + e[l] / (g + signed_r)
+
+            let s: f64 = 1.0
+            let c: f64 = 1.0
+            let p: f64 = 0.0
+            let broke = false
+            let count = m - l
+            let start_off = all_cs.len()
+            let done: u64 = 0
+            for step in 0..count {
+                let i = m - 1 - step
+                let f = s * e[i]
+                let b = c * e[i]
+                let (nc, ns, rv) = la_tql_rot(f, g)
+                e[i + 1] = rv
+                if rv == 0.0 {
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    broke = true
+                    break
+                }
+                c = nc
+                s = ns
+                g = d[i + 1] - p
+                let t = (d[i] - g) * s + 2.0 * c * b
+                p = s * t
+                d[i + 1] = g + p
+                g = c * t - b
+                all_cs.push(c)
+                all_ss.push(s)
+                done += 1
+            }
+            if done > 0 {
+                sweep_m.push(m)
+                sweep_cnt.push(done)
+                sweep_off.push(start_off)
+            }
+            if !broke {
+                d[l] -= p
+                e[l] = g
+                e[m] = 0.0
+            }
+        }
+    }
+    Tql2Sweeps { sweep_m, sweep_cnt, sweep_off, all_cs, all_ss }
+}
 
 /// Eigenvalues (ascending) and orthonormal eigenvectors of a real symmetric `[n, n]` matrix.
 pub fn linalg_eigh(a: Tensor) -> EighResult fails { Error } {
     let n = la_require_square(a)?
     let raw = la_to_f64_finite(a)?
-    // Symmetrize `0.5 * (A + A^T)` in f64.
+    if n == 1 {
+        return EighResult {
+            eigenvalues: Tensor.from_vec([1], [raw[0].to_f32()])?,
+            eigenvectors: Tensor.from_vec([1, 1], [1.0f32])?,
+        }
+    }
+
     let s = Vec.filled(n * n, 0.0f64)
     for r in 0..n {
-        for c in 0..n {
-            s[r * n + c] = 0.5 * (raw[r * n + c] + raw[c * n + r])
+        s[r * n + r] = raw[r * n + r]
+        for c in r + 1..n {
+            let avg = 0.5 * (raw[r * n + c] + raw[c * n + r])
+            s[r * n + c] = avg
+            s[c * n + r] = avg
         }
     }
-    let v = Vec.filled(n * n, 0.0f64)
-    for i in 0..n { v[i * n + i] = 1.0 }
 
     let scale = la_max_abs_f64(s.view_of())
-    let tol = 1e-14 * (if scale > 0.0 { scale } else { 1.0 })
-    let max_sweeps: u64 = 100
-    for _ in 0..max_sweeps {
-        let max_off: f64 = 0.0
-        for p in 0..n {
-            for q in p + 1..n {
-                let off = s[p * n + q].abs()
-                if off > max_off { max_off = off }
-            }
+    if scale == 0.0 {
+        let evals = Vec.filled(n, 0.0f32)
+        let evecs = Vec.filled(n * n, 0.0f32)
+        for i in 0..n { evecs[i * n + i] = 1.0 }
+        return EighResult {
+            eigenvalues: Tensor.from_vec([n], move evals)?,
+            eigenvectors: Tensor.from_vec([n, n], move evecs)?,
         }
-        if max_off <= tol { break }
-        for p in 0..n {
-            for q in p + 1..n {
-                let apq = s[p * n + q]
-                if apq.abs() <= tol * 0.1 { continue }
-                let app = s[p * n + p]
-                let aqq = s[q * n + q]
-                let tau = (aqq - app) / (2.0 * apq)
-                let t = (if tau >= 0.0 { 1.0 } else { -1.0 })
-                    / (tau.abs() + 1.0f64.hypot(tau))
-                let c = 1.0 / 1.0f64.hypot(t)
-                let sn = t * c
-                s[p * n + p] = app - t * apq
-                s[q * n + q] = aqq + t * apq
-                s[p * n + q] = 0.0
-                s[q * n + p] = 0.0
-                for k in 0..n {
-                    if k != p && k != q {
-                        let akp = s[k * n + p]
-                        let akq = s[k * n + q]
-                        let np = c * akp - sn * akq
-                        let nq = sn * akp + c * akq
-                        s[k * n + p] = np
-                        s[p * n + k] = np
-                        s[k * n + q] = nq
-                        s[q * n + k] = nq
-                    }
-                    let vkp = v[k * n + p]
-                    let vkq = v[k * n + q]
-                    v[k * n + p] = c * vkp - sn * vkq
-                    v[k * n + q] = sn * vkp + c * vkq
+    }
+    la_scale_f64(mut s.view_of_mut(), 0, n * n, 1.0 / scale)
+
+    // 1. Blocked Householder tridiagonalization (dlatrd + BLAS-3 la_dgemm_nt, NB=32).
+    let d = Vec.filled(n, 0.0f64)
+    let e = Vec.filled(n, 0.0f64)
+    let taus = Vec.filled(n, 0.0f64)
+    let v_buf = Vec.filled(n, 0.0f64)
+    let p_buf = Vec.filled(n, 0.0f64)
+    let w_buf = Vec.filled(n, 0.0f64)
+
+    let i0: u64 = 0
+    if n > LA_BLOCK_QR + 8 {
+        let vt_blk = Vec.filled(LA_BLOCK_QR * n, 0.0f64)
+        let wt_blk = Vec.filled(LA_BLOCK_QR * n, 0.0f64)
+        let v_rem = Vec.filled(n * LA_BLOCK_QR, 0.0f64)
+        let w_rem = Vec.filled(n * LA_BLOCK_QR, 0.0f64)
+        while i0 + LA_BLOCK_QR + 2 <= n {
+            let nb = LA_BLOCK_QR
+            let plen = n - i0
+            la_dlatrd_panel(
+                mut s.view_of_mut(), n, i0, nb,
+                mut e.view_of_mut(), mut taus.view_of_mut(),
+                mut vt_blk.view_of_mut(), mut wt_blk.view_of_mut(),
+                mut v_buf.view_of_mut(), mut p_buf.view_of_mut(),
+            )
+            // Trailing BLAS-3 symmetric rank-2k update: A_sub -= V_rem @ W_rem^T + W_rem @ V_rem^T.
+            let k_end = i0 + nb
+            let rem = n - k_end
+            for r in 0..rem {
+                let dst = r * nb
+                for c in 0..nb {
+                    v_rem[dst + c] = vt_blk[c * plen + nb + r]
+                    w_rem[dst + c] = wt_blk[c * plen + nb + r]
                 }
             }
+            la_dgemm_nt(
+                rem, rem, nb, -1.0,
+                v_rem.view_of(), 0, nb,
+                w_rem.view_of(), 0, nb,
+                mut s.view_of_mut(), k_end * n + k_end, n,
+                true,
+            )
+            la_dgemm_nt(
+                rem, rem, nb, -1.0,
+                w_rem.view_of(), 0, nb,
+                v_rem.view_of(), 0, nb,
+                mut s.view_of_mut(), k_end * n + k_end, n,
+                true,
+            )
+            i0 = k_end
+        }
+    }
+    // Finish remaining `<= LA_BLOCK_QR + 1` rows/cols with unblocked AVX2 dsytrd.
+    if n > 2 {
+        for i in i0..n - 2 {
+            let k = i + 1
+            let len = n - k
+            let x0 = s[i * n + k]
+            let sigma = la_dot_f64(s.view_of(), i * n + k + 1, s.view_of(), i * n + k + 1, len - 1)
+            if sigma == 0.0 {
+                taus[i] = 0.0
+                e[i] = x0
+                continue
+            }
+            let xnorm = x0.hypot(sigma.sqrt())
+            let alpha = if x0 >= 0.0 { -xnorm } else { xnorm }
+            let v0 = x0 - alpha
+            let inv_v0 = 1.0 / v0
+            let tau = -v0 / alpha
+            taus[i] = tau
+            e[i] = alpha
+            v_buf[0] = 1.0
+            s[i * n + k] = 1.0
+            la_scale_copy_f64(
+                s.view_of(), i * n + k + 1,
+                mut v_buf.view_of_mut(), 1,
+                len - 1, inv_v0,
+            )
+            la_copy_f64(v_buf.view_of(), 1, mut s.view_of_mut(), i * n + k + 1, len - 1)
+
+            la_symv_sub_f64x4(
+                s.view_of(), n, k, len, v_buf.view_of(), tau, mut p_buf.view_of_mut(),
+            )
+            let dot_pv = la_dot_f64(p_buf.view_of(), 0, v_buf.view_of(), 0, len)
+            let coeff = -0.5 * tau * dot_pv
+            la_fma_copy_f64(p_buf.view_of(), v_buf.view_of(), coeff, mut w_buf.view_of_mut(), len)
+            la_syr2_sub_f64x4(
+                mut s.view_of_mut(), n, k, len, v_buf.view_of(), w_buf.view_of(),
+            )
+        }
+    }
+    for i in 0..n { d[i] = s[i * n + i] }
+    e[n - 2] = s[(n - 2) * n + n - 1]
+    e[n - 1] = 0.0
+
+    // 2. Accumulate orthogonal matrix Q (blocked WY dorgtr).
+    let q = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { q[i * n + i] = 1.0 }
+    if n > 2 {
+        let num_ref = n - 2
+        let work1 = Vec.filled(LA_BLOCK_QR * n, 0.0f64)
+        let work2 = Vec.filled(LA_BLOCK_QR * n, 0.0f64)
+        let end = num_ref
+        while end > 0 {
+            let nb = std.num.min(LA_BLOCK_QR, end)
+            let i0_q = end - nb
+            let k0 = i0_q + 1
+            let len = n - k0
+            let v_mat = Vec.filled(len * nb, 0.0f64)
+            let t_mat = Vec.filled(nb * nb, 0.0f64)
+            let b_taus = Vec.filled(nb, 0.0f64)
+            for c in 0..nb {
+                let ref_i = i0_q + c
+                let tau_c = taus[ref_i]
+                b_taus[c] = tau_c
+                if tau_c != 0.0 {
+                    v_mat[c * nb + c] = 1.0
+                    let r_len = n - (ref_i + 1)
+                    for r in 1..r_len {
+                        v_mat[(c + r) * nb + c] = s[ref_i * n + ref_i + 1 + r]
+                    }
+                }
+            }
+            la_build_wy_t(v_mat.view_of(), len, nb, b_taus.view_of(), mut t_mat.view_of_mut())
+            la_apply_wy_left(
+                v_mat.view_of(),
+                t_mat.view_of(),
+                len,
+                nb,
+                false,
+                mut q.view_of_mut(),
+                n,
+                k0,
+                k0,
+                len,
+                mut work1.view_of_mut(),
+                mut work2.view_of_mut(),
+            )
+            end = i0_q
         }
     }
 
+    // 3. Pure-scalar implicit shifted QL diagonalization -> record all sweeps.
+    let sweeps = la_tql2_record(mut d.view_of_mut(), mut e.view_of_mut(), n)
+
+    // Restore original scale and sort eigenvalues ascending.
+    la_scale_f64(mut d.view_of_mut(), 0, n, scale)
     let order = Vec.from_fn(n) { i => i }
     order.sort_by { (ia: u64, ib: u64) -> std.Ordering =>
-        let ea = s[ia * n + ia]
-        let eb = s[ib * n + ib]
+        let ea = d[ia]
+        let eb = d[ib]
         if ea < eb {
             .Less
         } else if ea > eb {
@@ -1002,17 +4382,70 @@ pub fn linalg_eigh(a: Tensor) -> EighResult fails { Error } {
         }
     }
 
-    let evals = Vec.filled(n, 0.0f64)
-    let evecs = Vec.filled(n * n, 0.0f64)
-    for col in 0..n {
-        let old = order[col]
-        evals[col] = s[old * n + old]
-        for row in 0..n { evecs[row * n + col] = v[row * n + old] }
+    let evals = Vec.filled(n, 0.0f32)
+    for col in 0..n { evals[col] = d[order[col]].to_f32() }
+
+    // 4. Replay ALL recorded Givens sweeps on L1-resident 24/16/4-row tiles of Q,
+    //    scattering sorted f32 eigenvectors directly (zero full transposes, zero L2 thrash!).
+    let evecs = Vec.filled(n * n, 0.0f32)
+    let tile24 = Vec.filled(n * 24, 0.0f64)
+    let tile16 = Vec.filled(n * 16, 0.0f64)
+    let tile4 = Vec.filled(n * 4, 0.0f64)
+    let r0: u64 = 0
+    while r0 + 24 <= n {
+        for j in 0..n {
+            let dst = j * 24
+            for rr in 0..24 { tile24[dst + rr] = q[(r0 + rr) * n + j] }
+        }
+        la_replay_down_tile24(
+            mut tile24.view_of_mut(), n,
+            sweeps.sweep_m.view_of(), sweeps.sweep_cnt.view_of(), sweeps.sweep_off.view_of(),
+            sweeps.all_cs.view_of(), sweeps.all_ss.view_of(),
+        )
+        for col in 0..n {
+            let src = order[col] * 24
+            for rr in 0..24 { evecs[(r0 + rr) * n + col] = tile24[src + rr].to_f32() }
+        }
+        r0 += 24
+    }
+    while r0 + 16 <= n {
+        for j in 0..n {
+            let dst = j * 16
+            for rr in 0..16 { tile16[dst + rr] = q[(r0 + rr) * n + j] }
+        }
+        la_replay_down_tile16(
+            mut tile16.view_of_mut(), n,
+            sweeps.sweep_m.view_of(), sweeps.sweep_cnt.view_of(), sweeps.sweep_off.view_of(),
+            sweeps.all_cs.view_of(), sweeps.all_ss.view_of(),
+        )
+        for col in 0..n {
+            let src = order[col] * 16
+            for rr in 0..16 { evecs[(r0 + rr) * n + col] = tile16[src + rr].to_f32() }
+        }
+        r0 += 16
+    }
+    while r0 < n {
+        let take = std.num.min(4u64, n - r0)
+        for j in 0..n {
+            let dst = j * 4
+            for rr in 0..take { tile4[dst + rr] = q[(r0 + rr) * n + j] }
+            for rr in take..4 { tile4[dst + rr] = 0.0 }
+        }
+        la_replay_down_tile4(
+            mut tile4.view_of_mut(), n,
+            sweeps.sweep_m.view_of(), sweeps.sweep_cnt.view_of(), sweeps.sweep_off.view_of(),
+            sweeps.all_cs.view_of(), sweeps.all_ss.view_of(),
+        )
+        for col in 0..n {
+            let src = order[col] * 4
+            for rr in 0..take { evecs[(r0 + rr) * n + col] = tile4[src + rr].to_f32() }
+        }
+        r0 += take
     }
 
     EighResult {
-        eigenvalues: la_from_f64([n], evals.view_of())?,
-        eigenvectors: la_from_f64([n, n], evecs.view_of())?,
+        eigenvalues: Tensor.from_vec([n], move evals)?,
+        eigenvectors: Tensor.from_vec([n, n], move evecs)?,
     }
 }
 
@@ -1039,18 +4472,24 @@ pub fn linalg_pinv(a: Tensor, rcond: f32) -> Tensor fails { Error } {
     let k = std.num.min(m, n)
     let (u, s, vt, _, _) = la_svd_f64(vals.view_of(), m, n, .Thin)
     let cutoff = rcond.to_f64() * s[0]
-    // A^+ = V @ diag(s_inv) @ U^T, shape [n, m].
-    let out = Vec.filled(n * m, 0.0f64)
-    for r in 0..n {
-        for c in 0..m {
-            let acc: f64 = 0.0
-            for t in 0..k {
-                if s[t] > cutoff {
-                    acc += (vt[t * n + r] / s[t]) * u[c * k + t]
-                }
-            }
-            out[r * m + c] = acc
+    let w_kn = Vec.filled(k * n, 0.0f64)
+    for t in 0..k {
+        if s[t] > cutoff {
+            la_scale_copy_f64(
+                vt.view_of(), t * n,
+                mut w_kn.view_of_mut(), t * n,
+                n, 1.0 / s[t],
+            )
         }
     }
+    let w_nk = la_transpose_f64(w_kn.view_of(), k, n)
+    let out = Vec.filled(n * m, 0.0f64)
+    la_dgemm_nt(
+        n, m, k, 1.0,
+        w_nk.view_of(), 0, k,
+        u.view_of(), 0, k,
+        mut out.view_of_mut(), 0, m,
+        false,
+    )
     la_from_f64([n, m], out.view_of())?
 }
