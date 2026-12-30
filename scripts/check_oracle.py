@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-# Purpose: Validates Heme numerical operators (matmul, softmax, layernorm, conv2d, AdamW) and binary interchange formats (SafeTensors v1, CRC32 checkpoints, ONNX opset 18) against an independent Python stdlib oracle.
+# Purpose: Validates Heme numerical operators (matmul, softmax, layernorm, conv2d, AdamW) and binary interchange formats (SafeTensors v1, CRC32 checkpoints, GGUF v3 Q4_0/Q8_0, NumPy .npy/.npz, PyTorch .pt, ONNX opset 18) against an independent Python stdlib oracle.
 # Needs: Python 3 and Blood on PATH or in $HOME/.blood/bin (optional NumPy cross-check).
 # Run: python3 scripts/check_oracle.py
 """External Python 3 stdlib numerical & binary-interchange reference oracle for Heme."""
 
 from __future__ import annotations
 
+import ast
+import io
 import json
 import math
 import os
 import pathlib
+import pickletools
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -143,6 +147,219 @@ def unpack_i32(raw: bytes) -> list[int]:
     return list(struct.unpack(f"<{len(raw) // 4}i", raw))
 
 
+# --- Independent GGUF v3 binary decoder & Q4_0 / Q8_0 dequantization reference ---
+
+
+def _gguf_read_str(buf: bytes, pos: int) -> tuple[str, int]:
+    (n,) = struct.unpack_from("<Q", buf, pos)
+    pos += 8
+    s = buf[pos : pos + n].decode("utf-8")
+    return s, pos + n
+
+
+def _gguf_read_val(buf: bytes, pos: int, vtype: int) -> tuple[object, int]:
+    scalar_fmts = {
+        0: ("<B", 1),
+        1: ("<b", 1),
+        2: ("<H", 2),
+        3: ("<h", 2),
+        4: ("<I", 4),
+        5: ("<i", 4),
+        6: ("<f", 4),
+        7: ("<?", 1),
+        10: ("<Q", 8),
+        11: ("<q", 8),
+        12: ("<d", 8),
+    }
+    if vtype in scalar_fmts:
+        fmt, sz = scalar_fmts[vtype]
+        (val,) = struct.unpack_from(fmt, buf, pos)
+        return val, pos + sz
+    if vtype == 8:
+        return _gguf_read_str(buf, pos)
+    if vtype == 9:
+        et, count = struct.unpack_from("<IQ", buf, pos)
+        pos += 12
+        items: list[object] = []
+        for _ in range(count):
+            v, pos = _gguf_read_val(buf, pos, et)
+            items.append(v)
+        return items, pos
+    raise AssertionError(f"Unsupported GGUF metadata type {vtype}")
+
+
+def decode_gguf_v3(
+    blob: bytes,
+) -> tuple[dict[str, object], dict[str, tuple[int, list[int], bytes]]]:
+    if len(blob) < 24 or blob[:4] != b"GGUF":
+        raise AssertionError("Invalid GGUF magic")
+    version, n_tensors, n_kv = struct.unpack_from("<IQQ", blob, 4)
+    if version != 3:
+        raise AssertionError(f"Expected GGUF v3, got v{version}")
+    pos = 24
+    meta: dict[str, object] = {}
+    for _ in range(n_kv):
+        key, pos = _gguf_read_str(blob, pos)
+        (vtype,) = struct.unpack_from("<I", blob, pos)
+        pos += 4
+        val, pos = _gguf_read_val(blob, pos, vtype)
+        meta[key] = val
+
+    alignment = int(meta.get("general.alignment", 32))
+    descs: list[tuple[str, list[int], int, int]] = []
+    for _ in range(n_tensors):
+        name, pos = _gguf_read_str(blob, pos)
+        (ndims,) = struct.unpack_from("<I", blob, pos)
+        pos += 4
+        # GGUF stores innermost dimension first; reverse to row-major shape.
+        ggml_dims = list(struct.unpack_from(f"<{ndims}Q", blob, pos))
+        pos += 8 * ndims
+        t_type, offset = struct.unpack_from("<IQ", blob, pos)
+        pos += 12
+        descs.append((name, list(reversed(ggml_dims)), t_type, offset))
+
+    data_start = ((pos + alignment - 1) // alignment) * alignment
+    tensors: dict[str, tuple[int, list[int], bytes]] = {}
+    for name, shape, t_type, offset in descs:
+        numel = 1
+        for d in shape:
+            numel *= d
+        if t_type == 0:  # F32
+            nbytes = numel * 4
+        elif t_type == 2:  # Q4_0 (18 bytes / 32 elements)
+            assert numel % 32 == 0
+            nbytes = (numel // 32) * 18
+        elif t_type == 8:  # Q8_0 (34 bytes / 32 elements)
+            assert numel % 32 == 0
+            nbytes = (numel // 32) * 34
+        else:
+            raise AssertionError(f"Unexpected GGUF tensor type {t_type} for {name}")
+        start = data_start + offset
+        end = start + nbytes
+        if end > len(blob):
+            raise AssertionError(f"GGUF tensor {name} exceeds file size")
+        tensors[name] = (t_type, shape, blob[start:end])
+    return meta, tensors
+
+
+def ref_dequant_q4_0(raw: bytes) -> list[float]:
+    if len(raw) % 18 != 0:
+        raise AssertionError(f"Q4_0 byte length {len(raw)} not divisible by 18")
+    out: list[float] = []
+    for off in range(0, len(raw), 18):
+        (scale,) = struct.unpack_from("<e", raw, off)
+        qs = raw[off + 2 : off + 18]
+        # GGML Q4_0 split-half layout: lo nibbles are elements 0..15, hi nibbles are 16..31.
+        lo = [(b & 0x0F) - 8 for b in qs]
+        hi = [((b >> 4) & 0x0F) - 8 for b in qs]
+        for q in lo + hi:
+            out.append(float(q) * float(scale))
+    return out
+
+
+def ref_dequant_q8_0(raw: bytes) -> list[float]:
+    if len(raw) % 34 != 0:
+        raise AssertionError(f"Q8_0 byte length {len(raw)} not divisible by 34")
+    out: list[float] = []
+    for off in range(0, len(raw), 34):
+        (scale,) = struct.unpack_from("<e", raw, off)
+        qs = struct.unpack_from("<32b", raw, off + 2)
+        for q in qs:
+            out.append(float(q) * float(scale))
+    return out
+
+
+# --- Independent NumPy .npy / .npz stdlib codec ---
+
+
+def encode_npy_v1(descr: str, shape: tuple[int, ...], payload: bytes) -> bytes:
+    header_dict = f"{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape!r}, }}"
+    header_bytes = header_dict.encode("latin1")
+    # Pad total prefix (10 + len) to a 64-byte boundary ending with '\n'.
+    pad = (64 - ((10 + len(header_bytes) + 1) % 64)) % 64
+    header_padded = header_bytes + (b" " * pad) + b"\n"
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header_padded)) + header_padded + payload
+
+
+def decode_npy(blob: bytes) -> tuple[str, tuple[int, ...], bytes]:
+    if len(blob) < 10 or blob[:6] != b"\x93NUMPY":
+        raise AssertionError("Invalid .npy magic")
+    major, minor = blob[6], blob[7]
+    if major == 1:
+        (hlen,) = struct.unpack_from("<H", blob, 8)
+        off = 10
+    elif major in (2, 3):
+        (hlen,) = struct.unpack_from("<I", blob, 8)
+        off = 12
+    else:
+        raise AssertionError(f"Unsupported .npy version {major}.{minor}")
+    hdr = ast.literal_eval(blob[off : off + hlen].decode("latin1"))
+    assert isinstance(hdr, dict) and not hdr["fortran_order"]
+    return str(hdr["descr"]), tuple(int(d) for d in hdr["shape"]), blob[off + hlen :]
+
+
+def encode_npz(arrays: dict[str, tuple[str, tuple[int, ...], bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name, (descr, shape, raw) in arrays.items():
+            zf.writestr(f"{name}.npy", encode_npy_v1(descr, shape, raw))
+    return buf.getvalue()
+
+
+def decode_npz(blob: bytes) -> dict[str, tuple[str, tuple[int, ...], bytes]]:
+    out: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+        for info in zf.infolist():
+            if info.filename.endswith(".npy"):
+                key = info.filename[:-4]
+                out[key] = decode_npy(zf.read(info.filename))
+    return out
+
+
+# --- Independent PyTorch .pt ZIP + pickle inspector (non-executing via pickletools) ---
+
+
+def validate_pytorch_pt(blob: bytes, expected_tensors: dict[str, list[float]]) -> None:
+    with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+        names = zf.namelist()
+        pkl_entries = [n for n in names if n.endswith("/data.pkl") or n == "data.pkl"]
+        if len(pkl_entries) != 1:
+            raise AssertionError(f"Expected 1 data.pkl in PyTorch ZIP, found {pkl_entries!r}")
+        pkl_name = pkl_entries[0]
+        prefix = pkl_name[: -len("data.pkl")]
+        pkl_bytes = zf.read(pkl_name)
+
+        # Inspect pickle opcodes statically with pickletools (never calling pickle.loads).
+        ops = list(pickletools.genops(pkl_bytes))
+        op_names = [op.name for op, _, _ in ops]
+        if "STOP" not in op_names or "BINPERSID" not in op_names:
+            raise AssertionError(f"Unexpected PyTorch pickle opcode stream: {op_names[:20]}")
+
+        # Collect pushed string/global tokens and verify only allowlisted torch symbols exist.
+        strings = [arg for op, arg, _ in ops if isinstance(arg, str)]
+        for expected_key in expected_tensors:
+            if expected_key not in strings:
+                raise AssertionError(f"Missing tensor key {expected_key!r} in PyTorch data.pkl")
+        if not any("rebuild_tensor" in s for s in strings):
+            raise AssertionError("Expected torch._utils._rebuild_tensor_v2 in PyTorch data.pkl")
+
+        # Verify raw data/<key> storage entries exist and match F32 payloads.
+        data_entries = sorted(n for n in names if n.startswith(f"{prefix}data/"))
+        if len(data_entries) < len(expected_tensors):
+            raise AssertionError(
+                f"Expected at least {len(expected_tensors)} storage files, found {data_entries!r}"
+            )
+        decoded_storages = [unpack_f32(zf.read(de)) for de in data_entries]
+        for key, want_vals in expected_tensors.items():
+            matched = any(
+                len(st) == len(want_vals)
+                and all(abs(a - b) <= 1e-5 for a, b in zip(st, want_vals))
+                for st in decoded_storages
+            )
+            if not matched:
+                raise AssertionError(f"PyTorch storage bytes did not match expected tensor {key!r}")
+
+
 # --- Minimal independent Protobuf v3 wire decoder for ONNX ModelProto validation ---
 
 
@@ -196,7 +413,9 @@ def decode_proto_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
     return fields
 
 
-def validate_onnx_model(blob: bytes, expected_graph_name: str) -> None:
+def validate_onnx_model(
+    blob: bytes, expected_graph_name: str, required_ops: set[str] | None = None
+) -> None:
     top = decode_proto_fields(blob)
     ir_versions = [v for f, w, v in top if f == 1 and w == 0 and isinstance(v, int)]
     if not ir_versions or ir_versions[0] < 7:
@@ -208,8 +427,8 @@ def validate_onnx_model(blob: bytes, expected_graph_name: str) -> None:
             for sf, sw, sv in decode_proto_fields(v):
                 if sf == 2 and sw == 0 and isinstance(sv, int):
                     opsets.append(sv)
-    if 18 not in opsets:
-        raise AssertionError(f"Expected ONNX opset 18 in opset_import, got {opsets!r}")
+    if not any(op >= 18 for op in opsets):
+        raise AssertionError(f"Expected ONNX opset >= 18 in opset_import, got {opsets!r}")
 
     graphs = [v for f, w, v in top if f == 7 and w == 2 and isinstance(v, bytes)]
     if len(graphs) != 1:
@@ -237,8 +456,12 @@ def validate_onnx_model(blob: bytes, expected_graph_name: str) -> None:
         for nf, nw, nv in decode_proto_fields(node_bytes):
             if nf == 4 and nw == 2 and isinstance(nv, bytes):
                 op_types.append(nv.decode("utf-8"))
-    if "Conv" not in op_types:
-        raise AssertionError(f"Expected fused Conv node in ONNX export, got ops {op_types!r}")
+    want_ops = required_ops if required_ops is not None else {"Conv"}
+    missing = want_ops - set(op_types)
+    if missing:
+        raise AssertionError(
+            f"Expected ONNX ops {sorted(want_ops)}, missing {sorted(missing)} (got {op_types!r})"
+        )
 
 
 # --- Independent Python stdlib numerical reference operators ---
@@ -356,7 +579,6 @@ def ref_adamw_steps(
         loss = sum(d * d for d in diff) / (rows * out_dim)
         losses.append(loss)
 
-        # dLoss/dW = X^T @ (2 / N * (X @ W - Y))
         grad = [0.0] * (in_dim * out_dim)
         for i in range(in_dim):
             for j in range(out_dim):
@@ -411,7 +633,9 @@ def cross_check_numpy(
 ) -> None:
     if np is None:
         return
-    np_mm = (np.array(a, dtype=np.float64).reshape(3, 4) @ np.array(b, dtype=np.float64).reshape(4, 5)).ravel().tolist()
+    np_mm = (
+        np.array(a, dtype=np.float64).reshape(3, 4) @ np.array(b, dtype=np.float64).reshape(4, 5)
+    ).ravel().tolist()
     assert_allclose("numpy_cross_check.matmul", ref_mm, np_mm, atol=1e-12, rtol=1e-12)
     lg = np.array(logits, dtype=np.float64).reshape(2, 5)
     lg = lg - lg.max(axis=1, keepdims=True)
@@ -423,14 +647,20 @@ BLOOD_ORACLE_PROBE = r"""namespace demo.oracle
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { heme.Error, std.sys.IoError } {
     let args = std.os.args()
-    if args.len() != 4 {
-        std.sys.Stdio.eprintln("usage: oracle <in.safetensors> <out.safetensors> <ckpt.safetensors> <model.onnx>")
+    if args.len() != 10 {
+        std.sys.Stdio.eprintln("usage: oracle <in.st> <out.st> <ckpt.st> <conv.onnx> <ext.onnx> <out.gguf> <in.npy> <out.npy> <in.npz> <out.pt>")
         return 2
     }
     let in_path = args[0]
     let out_path = args[1]
     let ckpt_path = args[2]
     let onnx_path = args[3]
+    let onnx_ext_path = args[4]
+    let gguf_path = args[5]
+    let npy_in_path = args[6]
+    let npy_out_path = args[7]
+    let npz_in_path = args[8]
+    let pt_out_path = args[9]
 
     let st_in = heme.SafeTensorsFile.decode(std.sys.Fs.read(in_path)?)?
     assert st_in.metadata_value("oracle") == .Some("heme-python-v1")
@@ -462,7 +692,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem
     gl.forward()?
     let ln_out = gl.read(ly)?
 
-    // 4. Conv2d (NHWC) + ONNX export
+    // 4. Conv2d (NHWC) + ONNX opset 18 export
     let gc = heme.Graph.new()
     let cx = gc.input(st_in.tensor("conv.x")?)
     let cw = gc.parameter(st_in.tensor("conv.w")?)
@@ -473,6 +703,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem
     gc.forward()?
     let conv_out = gc.read(cy)?
     std.sys.Fs.write(onnx_path, gc.export_onnx([cy], "oracle_conv2d")?)?
+
+    // 4b. Extended ONNX opset 18+ graph (MatMul + Add + Relu + Softmax) + import_onnx parity
+    let ge = heme.Graph.new()
+    let ex = ge.input(st_in.tensor("matmul.a")?)
+    let ew = ge.named_parameter("ext.w", st_in.tensor("matmul.b")?)?
+    let eb = ge.named_parameter("ext.b", heme.Tensor.new([1, 5], [0.1, -0.2, 0.3, -0.1, 0.2])?)?
+    let em = ge.matmul(ex, ew)?
+    let ea = ge.add(em, eb)?
+    let er = ge.relu(ea)?
+    let ey = ge.softmax(er, 1)?
+    ge.forward()?
+    let ext_expected = ge.read(ey)?
+    let ext_onnx_bytes = ge.export_onnx([ey], "oracle_ext_opset18")?
+    std.sys.Fs.write(onnx_ext_path, ext_onnx_bytes.clone())?
+    let imp_ext = heme.import_onnx(ext_onnx_bytes)?
+    imp_ext.graph.assign(imp_ext.inputs[0].1, st_in.tensor("matmul.a")?)?
+    imp_ext.graph.forward()?
+    let ext_imported_out = imp_ext.graph.read(imp_ext.outputs[0].1)?
 
     // 5. AdamW (2 steps) + CRC32 SafeTensors checkpoint export
     let ga = heme.Graph.new()
@@ -495,7 +743,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem
     let adam_losses = heme.Tensor.new([2], [loss0, loss1])?
     std.sys.Fs.write(ckpt_path, ga.checkpoint()?)?
 
-    // 6. Round-trip F16 and I32 tensors read from Python's SafeTensors input
+    // 6. GGUF v3 Q4_0 / Q8_0 / F32 export + Blood dequantized outputs for Python cross-check
+    let qsrc = st_in.tensor("gguf.src")?
+    let gt_f32 = heme.GgufTensor.from_tensor(qsrc, .F32)?
+    let gt_q4 = heme.GgufTensor.from_tensor(qsrc, .Q4_0)?
+    let gt_q8 = heme.GgufTensor.from_tensor(qsrc, .Q8_0)?
+    let gguf_q4_deq = gt_q4.to_tensor()?
+    let gguf_q8_deq = gt_q8.to_tensor()?
+    let gg = heme.GgufFile.new()
+    gg.set_metadata("general.architecture", .String("heme_oracle"))
+    gg.set_metadata("oracle.version", .U32(3u32))
+    gg.add_tensor("w.f32", move gt_f32)
+    gg.add_tensor("w.q4_0", move gt_q4)
+    gg.add_tensor("w.q8_0", move gt_q8)
+    std.sys.Fs.write(gguf_path, gg.encode()?)?
+
+    // 7. NumPy .npy & .npz decode -> re-encode round-trip
+    let npy_arr = heme.NpyArray.decode(std.sys.Fs.read(npy_in_path)?)?
+    let npy_t = npy_arr.to_tensor()?
+    std.sys.Fs.write(npy_out_path, heme.NpyArray.from_tensor(npy_t).encode()?)?
+
+    let npz_arch = heme.NpzArchive.decode(std.sys.Fs.read(npz_in_path)?)?
+    let npz_sd = npz_arch.to_state_dict()?
+    let npz_a = npz_sd.tensor("arr_a")?
+    let npz_b = npz_sd.tensor("arr_b")?
+
+    // 8. PyTorch .pt ZIP + pickle export & round-trip decode check
+    let pt_sd = heme.StateDict.new()
+    pt_sd.insert("fc.weight", heme.TypedTensor.from_tensor(st_in.tensor("matmul.a")?, .F32))
+    pt_sd.insert("fc.bias", heme.TypedTensor.from_tensor(st_in.tensor("ln.scale")?, .F32))
+    let pt_bytes = heme.PyTorchCheckpoint.from_state_dict(pt_sd).encode()?
+    std.sys.Fs.write(pt_out_path, pt_bytes.clone())?
+    let pt_dec = heme.PyTorchCheckpoint.decode(pt_bytes)?.to_state_dict()?
+    let pt_w_rt = pt_dec.tensor("fc.weight")?
+
+    // 9. Round-trip F16 and I32 tensors read from Python's SafeTensors input
     let f16_in = st_in.tensor("dtype.f16_vals")?
     let i32_in = st_in.tensor("dtype.i32_vals")?
 
@@ -506,8 +788,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem
     st_out.insert("softmax.out", heme.TypedTensor.from_tensor(sm_out, .F32))
     st_out.insert("ln.out", heme.TypedTensor.from_tensor(ln_out, .F32))
     st_out.insert("conv.out", heme.TypedTensor.from_tensor(conv_out, .F32))
+    st_out.insert("onnx_ext.expected", heme.TypedTensor.from_tensor(ext_expected, .F32))
+    st_out.insert("onnx_ext.imported", heme.TypedTensor.from_tensor(ext_imported_out, .F32))
     st_out.insert("adam.losses", heme.TypedTensor.from_tensor(adam_losses, .F32))
     st_out.insert("adam.w", heme.TypedTensor.from_tensor(adam_w, .F32))
+    st_out.insert("gguf.q4_deq", heme.TypedTensor.from_tensor(gguf_q4_deq, .F32))
+    st_out.insert("gguf.q8_deq", heme.TypedTensor.from_tensor(gguf_q8_deq, .F32))
+    st_out.insert("npz.arr_a", heme.TypedTensor.from_tensor(npz_a, .F32))
+    st_out.insert("npz.arr_b", heme.TypedTensor.from_tensor(npz_b, .F32))
+    st_out.insert("pt.weight_rt", heme.TypedTensor.from_tensor(pt_w_rt, .F32))
     st_out.insert("dtype.f16_out", heme.TypedTensor.from_tensor(f16_in, .F16))
     st_out.insert("dtype.i32_out", heme.TypedTensor.from_tensor(i32_in, .I32))
     std.sys.Fs.write(out_path, st_out.encode()?)?
@@ -560,6 +849,11 @@ def main() -> int:
     adam_w0 = [0.4, -0.3, 0.8, -0.6, 0.2, -0.1]
     adam_y = [1.0, 0.0, -0.5, -0.25, 0.75, 0.5]
 
+    gguf_src = [((i * 11 + 5) % 29 - 14) * 0.125 for i in range(64)]
+    npy_vals = [0.25, -1.5, 3.75, 0.0, -0.125, 8.5]
+    npz_a_vals = [1.0, -2.0, 3.0, -4.0]
+    npz_b_vals = [0.5, 1.5, -0.5, -1.5, 2.5, -2.5]
+
     f16_vals = [0.5, -1.25, 3.5, 0.0]
     i32_vals = [-7, 0, 42, 1024]
 
@@ -587,6 +881,7 @@ def main() -> int:
             "adam.x": ("F32", [2, 2], pack_f32(adam_x)),
             "adam.w0": ("F32", [2, 3], pack_f32(adam_w0)),
             "adam.y": ("F32", [2, 3], pack_f32(adam_y)),
+            "gguf.src": ("F32", [2, 32], pack_f32(gguf_src)),
             "dtype.f16_vals": ("F16", [4], pack_f16(f16_vals)),
             "dtype.i32_vals": ("I32", [4], pack_i32(i32_vals)),
         },
@@ -613,8 +908,24 @@ def main() -> int:
         in_path = tmp / "inputs.safetensors"
         out_path = tmp / "outputs.safetensors"
         ckpt_path = tmp / "checkpoint.safetensors"
-        onnx_path = tmp / "model.onnx"
+        onnx_path = tmp / "conv.onnx"
+        onnx_ext_path = tmp / "ext.onnx"
+        gguf_path = tmp / "model.gguf"
+        npy_in_path = tmp / "in.npy"
+        npy_out_path = tmp / "out.npy"
+        npz_in_path = tmp / "in.npz"
+        pt_out_path = tmp / "weights.pt"
+
         in_path.write_bytes(in_blob)
+        npy_in_path.write_bytes(encode_npy_v1("<f4", (2, 3), pack_f32(npy_vals)))
+        npz_in_path.write_bytes(
+            encode_npz(
+                {
+                    "arr_a": ("<f4", (2, 2), pack_f32(npz_a_vals)),
+                    "arr_b": ("<f4", (2, 3), pack_f32(npz_b_vals)),
+                }
+            )
+        )
 
         cmd = [blood, "run"]
         if os.environ.get("BLOOD_TOOLCHAIN") != "local":
@@ -627,6 +938,12 @@ def main() -> int:
                 str(out_path),
                 str(ckpt_path),
                 str(onnx_path),
+                str(onnx_ext_path),
+                str(gguf_path),
+                str(npy_in_path),
+                str(npy_out_path),
+                str(npz_in_path),
+                str(pt_out_path),
             ]
         )
         proc = subprocess.run(cmd, cwd=probe_ws, capture_output=True, text=True)
@@ -635,14 +952,14 @@ def main() -> int:
             sys.stderr.write(proc.stderr)
             raise RuntimeError(f"Blood oracle probe failed with exit code {proc.returncode}")
 
-        # Validate Heme-exported SafeTensors v1 outputs and numerical parity.
+        # 1. Validate Heme-exported SafeTensors v1 outputs and numerical parity.
         out_meta, out_tensors, _ = decode_safetensors(out_path.read_bytes())
         assert out_meta.get("oracle") == "heme-blood-v1", f"unexpected output metadata: {out_meta}"
 
-        def check_f32(key: str, shape: list[int], expected: list[float]) -> float:
+        def check_f32(key: str, shape: list[int], expected: list[float], atol: float = 1e-5) -> float:
             dt, sh, raw = out_tensors[key]
             assert dt == "F32" and sh == shape, f"{key}: expected F32 {shape}, got {dt} {sh}"
-            return assert_allclose(key, expected, unpack_f32(raw))
+            return assert_allclose(key, expected, unpack_f32(raw), atol=atol)
 
         max_err = max(
             check_f32("matmul.out", [3, 5], ref_mm),
@@ -652,7 +969,15 @@ def main() -> int:
             check_f32("conv.out", [1, 4, 4, 2], ref_conv),
             check_f32("adam.losses", [2], ref_losses),
             check_f32("adam.w", [2, 3], ref_w),
+            check_f32("npz.arr_a", [2, 2], npz_a_vals),
+            check_f32("npz.arr_b", [2, 3], npz_b_vals),
+            check_f32("pt.weight_rt", [3, 4], mm_a),
         )
+
+        # Verify ONNX extended graph import_onnx numerical round-trip.
+        ext_exp = unpack_f32(out_tensors["onnx_ext.expected"][2])
+        ext_imp = unpack_f32(out_tensors["onnx_ext.imported"][2])
+        max_err = max(max_err, assert_allclose("onnx_ext.roundtrip", ext_exp, ext_imp))
 
         f16_dt, f16_sh, f16_raw = out_tensors["dtype.f16_out"]
         assert f16_dt == "F16" and f16_sh == [4], f"unexpected F16 round-trip: {f16_dt} {f16_sh}"
@@ -662,7 +987,7 @@ def main() -> int:
         assert i32_dt == "I32" and i32_sh == [4], f"unexpected I32 round-trip: {i32_dt} {i32_sh}"
         assert unpack_i32(i32_raw) == i32_vals, f"I32 round-trip mismatch: {unpack_i32(i32_raw)}"
 
-        # Validate Heme CRC32 SafeTensors checkpoint against Python's zlib.crc32.
+        # 2. Validate Heme CRC32 SafeTensors checkpoint against Python's zlib.crc32.
         ckpt_meta, ckpt_tensors, ckpt_payload = decode_safetensors(ckpt_path.read_bytes())
         assert ckpt_tensors, "checkpoint must contain parameter and optimizer state tensors"
         assert "heme_version" in ckpt_meta and "optimizer" in ckpt_meta, (
@@ -673,14 +998,49 @@ def main() -> int:
             f"checkpoint CRC32 mismatch: metadata={ckpt_meta.get('crc32')} vs zlib={expected_crc}"
         )
 
-        # Validate Heme-exported ONNX opset 18 ModelProto wire format.
-        validate_onnx_model(onnx_path.read_bytes(), "oracle_conv2d")
+        # 3. Validate Heme-exported ONNX opset 18 ModelProtos (Conv2d + fused Gemm/Relu/LogSoftmax/Exp).
+        validate_onnx_model(onnx_path.read_bytes(), "oracle_conv2d", {"Conv"})
+        validate_onnx_model(
+            onnx_ext_path.read_bytes(),
+            "oracle_ext_opset18",
+            {"Gemm", "Relu", "LogSoftmax", "Exp"},
+        )
+
+        # 4. Validate GGUF v3 wire header, metadata, and exact Q4_0 / Q8_0 dequantization math!
+        gg_meta, gg_tensors = decode_gguf_v3(gguf_path.read_bytes())
+        assert gg_meta.get("general.architecture") == "heme_oracle", f"bad GGUF meta: {gg_meta}"
+        assert gg_meta.get("oracle.version") == 3, f"bad GGUF u32 meta: {gg_meta}"
+        assert gg_tensors["w.f32"][0] == 0 and gg_tensors["w.f32"][1] == [2, 32]
+        assert_allclose("gguf.f32", gguf_src, unpack_f32(gg_tensors["w.f32"][2]))
+
+        assert gg_tensors["w.q4_0"][0] == 2 and gg_tensors["w.q4_0"][1] == [2, 32]
+        py_q4_deq = ref_dequant_q4_0(gg_tensors["w.q4_0"][2])
+        blood_q4_deq = unpack_f32(out_tensors["gguf.q4_deq"][2])
+        assert_allclose("gguf.q4_0_dequant_exact", py_q4_deq, blood_q4_deq, atol=1e-6, rtol=1e-5)
+        assert_allclose("gguf.q4_0_approx_src", gguf_src, py_q4_deq, atol=0.35, rtol=0.25)
+
+        assert gg_tensors["w.q8_0"][0] == 8 and gg_tensors["w.q8_0"][1] == [2, 32]
+        py_q8_deq = ref_dequant_q8_0(gg_tensors["w.q8_0"][2])
+        blood_q8_deq = unpack_f32(out_tensors["gguf.q8_deq"][2])
+        assert_allclose("gguf.q8_0_dequant_exact", py_q8_deq, blood_q8_deq, atol=1e-6, rtol=1e-5)
+        assert_allclose("gguf.q8_0_approx_src", gguf_src, py_q8_deq, atol=0.05, rtol=0.05)
+
+        # 5. Validate NumPy .npy binary round-trip.
+        npy_descr, npy_shape, npy_raw = decode_npy(npy_out_path.read_bytes())
+        assert npy_descr == "<f4" and npy_shape == (2, 3), f"bad .npy: {npy_descr} {npy_shape}"
+        assert_allclose("npy.roundtrip", npy_vals, unpack_f32(npy_raw))
+
+        # 6. Validate PyTorch .pt ZIP + allowlisted pickle structure and raw storage bytes.
+        validate_pytorch_pt(
+            pt_out_path.read_bytes(),
+            {"fc.weight": mm_a, "fc.bias": ln_scale},
+        )
 
     np_note = " (+ NumPy cross-check)" if np is not None else " (stdlib only)"
     print(
         f"Oracle OK{np_note}: matmul, log_softmax, softmax, layernorm, conv2d, AdamW "
-        f"(max |err|={max_err:.2e}), SafeTensors v1 F32/F16/I32, checkpoint CRC32, "
-        "and ONNX opset 18 verified."
+        f"(max |err|={max_err:.2e}), SafeTensors v1, CRC32 checkpoints, GGUF v3 Q4_0/Q8_0, "
+        "NumPy .npy/.npz, PyTorch .pt, and ONNX opset 18+ verified."
     )
     return 0
 

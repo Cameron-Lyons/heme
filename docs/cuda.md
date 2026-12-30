@@ -17,11 +17,20 @@ implementing **C ABI v4** (`HEME_ABI == 4`):
 - **AMD ROCm** (`build/libheme_rocm.so`): full ABI v4 parity, wavefront-size-agnostic
   fusion (RDNA32 & CDNA64 safe), zero-cast rocBLAS FP16/BF16 GEMM, LRU HIP Graph
   capture/replay, and cached multi-node RCCL collectives.
-- **Vulkan 1.1+ compute** (`build/libheme_vulkan.so`): 11 embedded SPIR-V
+- **Vulkan 1.1+ compute** (`build/libheme_vulkan.so`): embedded SPIR-V
   compute shaders, full ABI v4 parity, 64-bit lo/hi addressing, register-blocked
-  `64×64` GEMM, kernel fusion, dead-slot elision, reusable `VkCommandBuffer`
+  `64×64` GEMM, cooperative matrix / FP16 / FP64 / FlashAttention backward
+  extensions, kernel fusion, dead-slot elision, reusable `VkCommandBuffer`
   replay caching, and local/multi-rank collectives across NVIDIA, AMD, Intel,
   and software Vulkan devices.
+- **Multi-threaded SIMD CPU HAL** (`build/libheme_cpu.so`): full ABI v4.1
+  host-CPU shared library (`make cpu`, optional `USE_CBLAS=1`), enabling
+  testing and deployment of HAL sessions, eager ops, DLPack, and C/Python
+  bindings without a GPU driver.
+- **OpenCL 1.2+ HAL** (`build/libheme_opencl.so`): dynamic OpenCL ICD loader
+  (`make opencl`) with embedded OpenCL C kernels covering full ABI v4.1 parity.
+- **WebGPU HAL** (`build/libheme_webgpu.so`): WGSL compute backend
+  (`make webgpu`, dynamic loader or `USE_WEBGPU_STATIC=1` with `wgpu_native`/Dawn).
 - **Host reference backend** (`build/libheme_reference.so`): 4-virtual-device
   C++17 ABI v4 reference implementation for CI conformance and distributed tests.
 
@@ -153,47 +162,67 @@ CUDA 13 compiler, runtime, headers and cuBLAS wheels under
 `~/.cache/heme/cuda-tools`. The Makefile finds this installation when `nvcc` is
 absent from `PATH`. An NVIDIA driver is still required for GPU execution.
 
-## Other HAL backends: Metal, ROCm, and Vulkan
+## Other HAL backends: Metal, ROCm, Vulkan, OpenCL, WebGPU, and CPU
 
 All non-CUDA backends implement the same ABI v4 `heme_backend_v1` entry point
 with full fusion, replay caching, and collective parity, and open transparently
-through `Session.open_hal` or `HalRegistry`:
+through `Session.open_hal`, `HalRegistry`, `heme doctor`, or `bindings/{c,python}`:
 
 - **Apple Metal + MPS (macOS)**:
   ```sh
-  make metal        # builds build/libheme_metal.dylib (verified on macos-arm64 CI)
+  make metal        # builds build/libheme_metal.dylib (with Metal, MPS, Foundation, IOSurface)
   make test-metal   # runs CPU–GPU parity on Apple GPU
   ```
-  Compiles **63 embedded MSL kernels** covering all ABI v4 dtypes and ops
+  Compiles embedded MSL kernels covering all ABI v4 dtypes and ops
   (`HE_CAST`, `HE_QMATMUL`, `HE_CONV3D`, `HE_GROUPED_GEMM`, `HE_PAGED_ATTN`,
-  `HE_CUSTOM`), caches compiled dispatch plans per `ReplayKey`
-  (`CompiledMetalPlan`), dispatches zero-cast native FP16 MPS GEMM (plus FP32,
-  BF16, and FP8), fuses FlashAttention, Implicit GEMM Conv2d, LayerNorm,
-  RMSNorm, Softmax, and optimizers with dead-slot elision, and implements local
-  & multi-rank unified-memory collectives.
-- **AMD ROCm (HIP + rocBLAS)**:
+  `HE_CUSTOM`, `HE_OP_FLASH_ATTN_VARLEN`), caches compiled dispatch plans per
+  `ReplayKey` (`CompiledMetalPlan`), dispatches zero-cast native FP16 MPS GEMM
+  (plus FP32, BF16, and FP8), supports `IOSurface` cross-process IPC, and
+  implements local & multi-rank unified-memory collectives.
+- **AMD ROCm (HIP + rocBLAS + optional hipBLASLt)**:
   ```sh
-  make rocm         # builds build/libheme_rocm.so (pass USE_RCCL=1 for RCCL)
+  make rocm         # builds build/libheme_rocm.so (USE_RCCL=1 for RCCL, USE_HIPBLASLT=1 for hipBLASLt)
   make test-rocm    # runs CPU–GPU parity on AMD GPU
   ```
   Implements full ABI v4 typed storage and compute kernels, wavefront-size-agnostic
-  shared-memory reductions and fusion (safe on both RDNA32 and CDNA64) across
-  FlashAttention fwd/bwd, Implicit GEMM Conv2d, LayerNorm/RMSNorm fwd/bwd,
-  Softmax fwd/bwd, and fused optimizers, zero-cast rocBLAS FP16/BF16 GEMM,
-  bounded LRU **HIP Graph capture & replay** (`HipGraphCache`), and cached
-  multi-node **RCCL** collectives (`AllReduce`, `Broadcast`, `AllGather`,
-  `ReduceScatter`, `AllToAll`, P2P `Send`/`Recv`).
+  shared-memory reductions and fusion (safe on both RDNA32 and CDNA64), zero-cast
+  rocBLAS / hipBLASLt FP16/BF16/FP8 GEMM, bounded LRU **HIP Graph capture & replay**
+  (`HipGraphCache`), and cached multi-node **RCCL** collectives.
 - **Vulkan 1.1+ compute (cross-vendor)**:
   ```sh
-  make vulkan       # compiles 11 GLSL shaders -> SPIR-V via glslc and builds build/libheme_vulkan.so
+  make vulkan       # compiles GLSL shaders -> SPIR-V via glslc and builds build/libheme_vulkan.so
   make test-vulkan  # runs vulkan-v4-test (vs reference) and demo.parity.main on any Vulkan 1.1+ GPU
   ```
-  Embeds **11 compiled SPIR-V shaders** (`elementwise`, `structural`, `reduce`,
-  `softmax`, `indexing`, `gemm`, `validate`, `v4_ops`, `fused`, `attention`,
-  `optimizer`) covering all ABI v4 dtypes and ops with 64-bit lo/hi addressing,
-  register-blocked `64×64` GEMM, FlashAttention fwd / Implicit GEMM Conv2d /
-  LayerNorm / RMSNorm / Softmax / optimizer fusions, dead-slot elision, reusable
-  `VkCommandBuffer` replay caching, and local/multi-rank collectives.
+- **Multi-threaded CPU, OpenCL 1.2+, and WebGPU**:
+  ```sh
+  make cpu && make test-cpu   # build & test build/libheme_cpu.so (optional USE_CBLAS=1)
+  make opencl                 # build build/libheme_opencl.so (dynamic OpenCL ICD loader)
+  make webgpu                 # build build/libheme_webgpu.so (or USE_WEBGPU_STATIC=1)
+  ```
+
+## Cross-platform CMake, C11 bindings, and Python (NumPy & DLPack v1.0)
+
+Build native HAL backends and the embeddable C11 client API on Windows
+(MSVC/ClangCL `.dll`), Linux, and macOS using the top-level `CMakeLists.txt`:
+
+```sh
+cmake -B build/cmake -S . -DHEME_BUILD_TESTS=ON
+cmake --build build/cmake -j
+ctest --test-dir build/cmake --output-on-failure
+```
+
+Or build and test the C11 & Python bindings directly with Make:
+
+```sh
+make c-bindings    # compiles bindings/c/heme_c.c -> build/libheme_c.so & runs test-heme-c
+make test-python   # runs bindings/python/tests unittest suite (NumPy, DLPack v1.0, eager ops, IPC)
+```
+
+Discover installed toolchains and probe all built HAL libraries automatically:
+
+```sh
+make cli && ./build/heme doctor
+```
 
 ## Use in another Blood project
 

@@ -495,3 +495,34 @@ validates metadata, shapes, offsets, CRC32, and finiteness atomically.
   `QLinearConvOptions`). `import_onnx(bytes)?` and
   `import_onnx_with_shapes(bytes, shape_overrides)?` reconstruct an executable
   `ImportedGraph { graph, inputs, outputs }`.
+- **PyTorch `.pt`/`.pth` & NumPy `.npy`/`.npz`**: `PyTorchCheckpoint` reads and
+  writes PyTorch ZIP archives using a strictly allowlisted non-executing pickle
+  VM bounded by `IoParserLimits` (rejecting arbitrary globals such as
+  `os.system`), while `NpyArray` and `NpzArchive` read and write standard NumPy
+  v1–v3 `.npy` arrays and `.npz` ZIP archives (including out-of-core
+  `ByteRangeSource` streaming).
+
+## CLI and foreign-language bindings
+
+Build the standalone CLI binary (`make cli` -> `build/heme`) to inspect,
+verify, convert, quantize, serve, train, evaluate, benchmark, diagnose, and
+download models directly from your terminal:
+
+```sh
+./build/heme doctor
+./build/heme inspect model.safetensors.index.json
+./build/heme verify model.onnx
+./build/heme convert --quant q4_0 --shard-size 67108864 model.safetensors out.gguf
+./build/heme quantize --method nf4 model.safetensors model_nf4.safetensors
+./build/heme run --prompt "Hello" --max-tokens 64 --json-schema schema.json model.gguf
+./build/heme chat --template llama3 --message "Hi" model.gguf
+./build/heme serve --host 127.0.0.1 --port 8080 model.gguf
+./build/heme train --data train.parquet --optimizer adamw --steps 100 --save run.ckpt
+./build/heme eval --data val.jsonl run.ckpt
+./build/heme bench --suite all --iters 5
+./build/heme download org/repo --file config.json --revision main
+```
+
+For embedding Heme's ABI v4.1 native HAL backends from C, C++, Rust, Go, or
+Python (with NumPy and DLPack v1.0 zero-copy interop), see `bindings/c/`,
+`bindings/python/`, `CMakeLists.txt`, and the [GPU & HAL guide](cuda.md).

@@ -24,7 +24,7 @@ on documentation-only pull requests.
 | `scripts/check_budgets.py` | Asserts zero heap allocations and zero buffer copies across all 9 CPU benchmarks from `blood bench --json`. | Python 3 (reads `blood bench --json` on stdin). |
 | `scripts/check_cuda_ptxas.py` | Verifies `ptxas -v` compiler logs report 0 stack frame bytes and 0 register spills across all CUDA kernels. | Python 3 and a `ptxas -v` build log (`make check-cuda`). |
 | `scripts/check_lint.py` | Asserts zero errors, warnings, and advice findings from `blood lint --json`. | Python 3 (reads `blood lint --json` on stdin). |
-| `scripts/check_oracle.py` | Validates Heme numerical operators (matmul, softmax, layernorm, conv2d, AdamW) and binary interchange formats (SafeTensors v1, CRC32 checkpoints, ONNX opset 18) against an independent Python stdlib oracle. | Python 3 and Blood on PATH or in $HOME/.blood/bin (optional NumPy cross-check). |
+| `scripts/check_oracle.py` | Validates Heme numerical operators (matmul, softmax, layernorm, conv2d, AdamW) and binary interchange formats (SafeTensors v1, CRC32 checkpoints, GGUF v3 Q4_0/Q8_0, NumPy .npy/.npz, PyTorch .pt, ONNX opset 18) against an independent Python stdlib oracle. | Python 3 and Blood on PATH or in $HOME/.blood/bin (optional NumPy cross-check). |
 | `scripts/compile_vulkan.py` | Compiles Vulkan GLSL compute shaders to SPIR-V and generates an embedded C header. | Python 3 and `glslc` (shaderc). |
 | `scripts/embed_metal.py` | Embeds Apple Metal MSL kernel source as a C byte-array header for `backends/metal/backend.mm`. | Python 3. |
 | `scripts/generate-script-docs.sh` | Generates the script registry Markdown table in docs/reference/scripts.md from script metadata headers. | POSIX shell and awk. |
@@ -121,8 +121,14 @@ verifies:
 - Strict SafeTensors v1 wire framing (header length, JSON schema, contiguous
   non-overlapping data offsets, metadata, and exact `F16`/`I32` round-trip).
 - Heme checkpoint CRC32 integrity independently recomputed with `zlib.crc32`.
-- ONNX opset 18 `ModelProto` Protobuf v3 wire structure (IR version, opset 18
-  import, fused `Conv` node, initializers, inputs, and outputs).
+- GGUF v3 binary header, metadata KV table, alignment, and exact `Q4_0` / `Q8_0`
+  block dequantization math in both Python and Blood.
+- NumPy `.npy` v1.0 and `.npz` ZIP archive binary round-trips.
+- PyTorch `.pt` ZIP + non-executing allowlisted pickle structure (inspected via
+  `pickletools.genops`) and raw `F32` storage parity.
+- ONNX opset 18+ `ModelProto` Protobuf v3 wire structure (`Conv` plus fused
+  `Gemm`/`Relu`/`LogSoftmax`/`Exp` graphs) and `heme.import_onnx` numerical
+  round-trip parity.
 
 ## `compile_vulkan.py` {#compile-vulkan}
 

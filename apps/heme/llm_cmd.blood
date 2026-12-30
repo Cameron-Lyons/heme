@@ -1,0 +1,589 @@
+/// LLM loading, text generation (`heme run` / `heme generate`), constrained JSON Schema / GBNF
+/// decoding, and single-turn / interactive chat (`heme chat`) over CPU or native HAL GPU sessions.
+namespace heme.cli
+
+/// Architecture variant loaded by `load_llm_model`.
+pub enum LoadedLlmKind {
+    Llama(heme.LlamaModel)
+    Gpt2(heme.Gpt2Model)
+}
+
+/// Complete loaded LLM bundle (graph, architecture model, tokenizer, and optional chat template).
+pub struct LoadedLlmModel {
+    pub model_name: str
+    pub graph: heme.Graph
+    pub kind: LoadedLlmKind
+    pub tokenizer: heme.LoadedTokenizer
+    pub chat_template: Option<heme.ChatTemplate>
+}
+
+/// Options controlling `run_llm_generate`.
+pub struct RunGenerateOptions {
+    pub prompt: str
+    pub max_tokens: u64 = 64
+    pub temperature: f32 = 0.0
+    pub top_k: u64 = 0
+    pub top_p: f32 = 1.0
+    pub seed: u64 = 42
+    pub quantized: bool = false
+    pub backend: Option<str> = .None
+    pub device: i32 = 0
+    pub json_schema: Option<str> = .None
+    pub grammar: Option<str> = .None
+    pub tokenizer_path: Option<str> = .None
+    pub config_path: Option<str> = .None
+}
+
+/// Result returned by `run_llm_generate`.
+@derive(Eq, Show)
+pub struct GenerateReport {
+    pub prompt_tokens: u64
+    pub generated_tokens: u64
+    pub token_ids: Vec<u64>
+    pub text: str
+    pub backend_label: str
+}
+
+/// Builds a character/byte fallback tokenizer when a model checkpoint has no embedded/sibling tokenizer.
+pub fn build_fallback_byte_tokenizer(vocab_size: u64) -> heme.LoadedTokenizer fails { Error } {
+    let vocab: Vec<str> = Vec.with_capacity(vocab_size)
+    for i in 0..vocab_size {
+        if i >= 32 && i < 127 {
+            vocab.push(std.text.from_utf8_lossy([i.to_u8()]))
+        } else if i == 10 {
+            vocab.push("\n")
+        } else if i == 9 {
+            vocab.push("\t")
+        } else {
+            vocab.push("<tok_$i>")
+        }
+    }
+    let sp = heme.SpecialTokens {
+        bos: if vocab_size > 1 { .Some(1) } else { .None },
+        eos: if vocab_size > 2 { .Some(2) } else { .None },
+        pad: if vocab_size > 0 { .Some(0) } else { .None },
+        unk: if vocab_size > 0 { .Some(0) } else { .None },
+    }
+    let tok = heme.BpeTokenizer.from_vocab(vocab.view_of(), [], sp) catch { e => fail Error.Heme(e) }
+    .Bpe(move tok)
+}
+
+priv fn load_optional_tokenizer(
+    model_path: str,
+    explicit_path: Option<str>,
+    vocab_size: u64,
+) -> heme.LoadedTokenizer needs { std.sys.Fs } fails { Error } {
+    if explicit_path is .Some(tp) {
+        let txt = read_text_file(tp)?
+        return heme.load_hf_tokenizer_json(txt) catch { e => fail Error.Heme(e) }
+    }
+    let dir = path_dirname(model_path)
+    let sib = path_join(dir, "tokenizer.json")
+    let has_sib = std.sys.Fs.exists(sib) catch { std.sys.IoError { .. } => false }
+    if has_sib {
+        let txt = read_text_file(sib)?
+        return heme.load_hf_tokenizer_json(txt) catch { e => fail Error.Heme(e) }
+    }
+    let sp_path = path_join(dir, "tokenizer.model")
+    let has_sp = std.sys.Fs.exists(sp_path) catch { std.sys.IoError { .. } => false }
+    if has_sp {
+        let bytes = std.sys.Fs.read(sp_path) catch {
+            e => fail Error.Io("could not read '$sp_path': $e")
+        }
+        return heme.load_sentencepiece_bytes(bytes.view_of()) catch { e => fail Error.Heme(e) }
+    }
+    build_fallback_byte_tokenizer(vocab_size)?
+}
+
+priv fn load_optional_hf_chat_template(model_path: str) -> Option<heme.ChatTemplate> needs { std.sys.Fs } {
+    let dir = path_dirname(model_path)
+    let cfg_path = path_join(dir, "tokenizer_config.json")
+    let has_cfg = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    if !has_cfg { return .None }
+    let txt = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if (try heme.ChatTemplate.from_hf_tokenizer_config(txt)) is .Ok(tmpl) {
+        return .Some(move tmpl)
+    }
+    .None
+}
+
+/// Loads a `LlamaModel` or `Gpt2Model` together with its tokenizer and optional chat template
+/// from a GGUF file or SafeTensors (+ `config.json`) checkpoint.
+pub fn load_llm_model(
+    model_path: str,
+    quantized: bool,
+    tokenizer_path: Option<str>,
+    config_path: Option<str>,
+) -> LoadedLlmModel needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let mapped = MappedFile.open(model_path)?
+    defer MappedFile.close(move mapped)
+    let total_len = mapped.file_len()
+    let head = mapped.as_bytes()[0..std.num.min(total_len, 64)].to_vec()
+    let model_name = path_basename(model_path)
+
+    if is_gguf_magic(head.view_of()) {
+        let raw_bytes = mapped.as_bytes().to_vec()
+
+        let idx = heme.GgufIndex.parse_with_limits(raw_bytes.view_of(), lim) catch {
+            e => fail Error.Heme(e)
+        }
+        let arch = match idx.metadata("general.architecture") {
+            .Some(.String(s)) => s.clone()
+            _ => "llama"
+        }
+        let chat_tmpl: Option<heme.ChatTemplate> = match (try heme.ChatTemplate.from_gguf_index(idx)) {
+            .Ok(t) => .Some(move t)
+            .Err(_) => .None
+        }
+
+        let g = heme.Graph.new()
+        let rng = std.rand.seeded(0)
+        if arch == "gpt2" {
+            let cfg = heme.Gpt2Config.from_gguf_index(idx) catch { e => fail Error.Heme(e) }
+            let vocab_sz = cfg.vocab_size
+            let model = heme.Gpt2Model.new(mut g, cfg, mut rng) catch { e => fail Error.Heme(e) }
+            if quantized {
+                let _ = model.load_gguf_quantized(
+                    mut g, idx, raw_bytes.view_of(), .NonStrict,
+                ) catch { e => fail Error.Heme(e) }
+            } else {
+                let gg = heme.GgufFile.decode_with_limits(raw_bytes.view_of(), lim) catch {
+                    e => fail Error.Heme(e)
+                }
+                let sd = gg.to_state_dict() catch { e => fail Error.Heme(e) }
+                let _ = model.load_hf_state_dict(mut g, sd, .NonStrict) catch {
+                    e => fail Error.Heme(e)
+                }
+            }
+            let tok = match tokenizer_path {
+                .Some(_) => load_optional_tokenizer(model_path, tokenizer_path, vocab_sz)?
+                .None => match (try heme.load_tokenizer_from_gguf_index(idx)) {
+                    .Ok(t) => move t
+                    .Err(_) => load_optional_tokenizer(model_path, .None, vocab_sz)?
+                }
+            }
+            return LoadedLlmModel {
+                model_name,
+                graph: move g,
+                kind: .Gpt2(move model),
+                tokenizer: move tok,
+                chat_template: move chat_tmpl,
+            }
+        }
+
+        let cfg = heme.LlamaConfig.from_gguf_index(idx) catch { e => fail Error.Heme(e) }
+        let vocab_sz = cfg.vocab_size
+        let model = heme.LlamaModel.new(mut g, cfg, mut rng) catch { e => fail Error.Heme(e) }
+        if quantized {
+            let _ = model.load_gguf_quantized(
+                mut g, idx, raw_bytes.view_of(), .NonStrict,
+            ) catch { e => fail Error.Heme(e) }
+        } else {
+            let _ = model.load_gguf_index(
+                mut g, idx, raw_bytes.view_of(), .NonStrict,
+            ) catch { e => fail Error.Heme(e) }
+        }
+        let tok = match tokenizer_path {
+            .Some(_) => load_optional_tokenizer(model_path, tokenizer_path, vocab_sz)?
+            .None => match (try heme.load_tokenizer_from_gguf_index(idx)) {
+                .Ok(t) => move t
+                .Err(_) => load_optional_tokenizer(model_path, .None, vocab_sz)?
+            }
+        }
+        return LoadedLlmModel {
+            model_name,
+            graph: move g,
+            kind: .Llama(move model),
+            tokenizer: move tok,
+            chat_template: move chat_tmpl,
+        }
+    }
+
+    // SafeTensors (single or sharded index.json) + sibling config.json.
+    let dir = path_dirname(model_path)
+    let cfg_file = match config_path {
+        .Some(p) => p.clone()
+        .None => path_join(dir, "config.json")
+    }
+    let cfg_json = read_text_file(cfg_file)?
+    let sd = decode_file_to_state_dict(model_path, .None, true)?
+    let chat_tmpl = load_optional_hf_chat_template(model_path)
+    let g = heme.Graph.new()
+    let rng = std.rand.seeded(0)
+
+    if std.text.contains(cfg_json, "\"gpt2\"") || std.text.contains(cfg_json, "\"n_embd\"") {
+        let cfg = heme.Gpt2Config.from_hf_json(cfg_json) catch { e => fail Error.Heme(e) }
+        let vocab_sz = cfg.vocab_size
+        let model = heme.Gpt2Model.new(mut g, cfg, mut rng) catch { e => fail Error.Heme(e) }
+        let _ = model.load_hf_state_dict(mut g, sd, .NonStrict) catch { e => fail Error.Heme(e) }
+        let tok = load_optional_tokenizer(model_path, tokenizer_path, vocab_sz)?
+        return LoadedLlmModel {
+            model_name,
+            graph: move g,
+            kind: .Gpt2(move model),
+            tokenizer: move tok,
+            chat_template: move chat_tmpl,
+        }
+    }
+
+    let cfg = heme.LlamaConfig.from_hf_json(cfg_json) catch { e => fail Error.Heme(e) }
+    let vocab_sz = cfg.vocab_size
+    let model = heme.LlamaModel.new(mut g, cfg, mut rng) catch { e => fail Error.Heme(e) }
+    let _ = model.load_hf_state_dict(mut g, sd, .NonStrict) catch { e => fail Error.Heme(e) }
+    let tok = load_optional_tokenizer(model_path, tokenizer_path, vocab_sz)?
+    LoadedLlmModel {
+        model_name,
+        graph: move g,
+        kind: .Llama(move model),
+        tokenizer: move tok,
+        chat_template: move chat_tmpl,
+    }
+}
+
+priv fn load_inline_or_file(raw: str) -> str needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(raw) catch { std.sys.IoError { .. } => false }
+    if exists {
+        return read_text_file(raw)?
+    }
+    raw.clone()
+}
+
+priv fn generate_with_gbnf_executor(
+    vocab_size: u64,
+    max_seq_len: u64,
+    prompt_ids: [u64],
+    max_new_tokens: u64,
+    sampling: heme.SamplingConfig,
+    stop_ids: [u64],
+    mut gbnf: heme.GbnfConstraint,
+    mut rng: std.rand.Rng,
+    forward_tokens: ([u64], u64) -> heme.Tensor fails E,
+) -> Vec<u64> fails { heme.Error, E } {
+    if prompt_ids.is_empty() { fail heme.Error.InvalidHyperparameter }
+    if max_new_tokens == 0 { return [] }
+    let all_tokens = prompt_ids.to_vec()
+    let generated: Vec<u64> = []
+    let prefill = forward_tokens(prompt_ids, 0)?
+    let last_logits = if prefill.rank() == 1 {
+        prefill
+    } else {
+        prefill.narrow(0, prefill.shape()[0] - 1, 1)?.reshape([vocab_size])?
+    }
+
+    for step in 0..max_new_tokens {
+        let tok = heme.sample_next_token_gbnf(
+            last_logits, all_tokens.view_of(), sampling, mut gbnf, mut rng,
+        )?
+        let hit_stop = for sid in stop_ids {
+            if sid == tok { break true }
+        } else {
+            false
+        }
+        if hit_stop { break }
+        generated.push(tok)
+        let next_pos = all_tokens.len()
+        all_tokens.push(tok)
+        if gbnf.is_finished() || step + 1 >= max_new_tokens || all_tokens.len() >= max_seq_len {
+            break
+        }
+        let one: [u64; 1] = [tok]
+        let step_out = forward_tokens(one, next_pos)?
+        last_logits = if step_out.rank() == 1 {
+            step_out
+        } else {
+            step_out.narrow(0, step_out.shape()[0] - 1, 1)?.reshape([vocab_size])?
+        }
+    }
+    generated
+}
+
+priv fn generate_backend_tokens(
+    loaded: LoadedLlmModel,
+    bp: str,
+    device: i32,
+    prompt_ids: [u64],
+    max_tokens: u64,
+    sampling: heme.SamplingConfig,
+    stop_ids: [u64],
+    gen_cfg: heme.GenerationConfig,
+    move gbnf_opt: Option<heme.GbnfConstraint>,
+    mut rng: std.rand.Rng,
+) -> Vec<u64> needs { heme.cuda.Native } fails { heme.cuda.Error, heme.Error } {
+    let opts = heme.cuda.SessionOptions {}
+    match loaded.kind {
+        .Llama(model) => {
+            let gs = heme.cuda.GpuLlmSession.open_llama(
+                model, loaded.graph, bp, device, opts,
+            )?
+            defer heme.cuda.GpuLlmSession.close(move gs)
+            if move gbnf_opt is .Some(gc) {
+                gs.reset()?
+                generate_with_gbnf_executor(
+                    model.config.vocab_size,
+                    model.config.max_seq_len,
+                    prompt_ids,
+                    max_tokens,
+                    sampling,
+                    stop_ids,
+                    mut gc,
+                    mut rng,
+                    { toks, pos => gs.eval_tokens(toks, pos)? },
+                )?
+            } else {
+                gs.generate(prompt_ids, gen_cfg, mut rng) { _ => true }?
+            }
+        }
+        .Gpt2(model) => {
+            let gs = heme.cuda.GpuLlmSession.open_gpt2(
+                model, loaded.graph, bp, device, opts,
+            )?
+            defer heme.cuda.GpuLlmSession.close(move gs)
+            if move gbnf_opt is .Some(gc) {
+                gs.reset()?
+                generate_with_gbnf_executor(
+                    model.config.vocab_size,
+                    model.config.max_seq_len,
+                    prompt_ids,
+                    max_tokens,
+                    sampling,
+                    stop_ids,
+                    mut gc,
+                    mut rng,
+                    { toks, pos => gs.eval_tokens(toks, pos)? },
+                )?
+            } else {
+                gs.generate(prompt_ids, gen_cfg, mut rng) { _ => true }?
+            }
+        }
+    }
+}
+
+/// Runs autoregressive generation on a loaded `LoadedLlmModel` (CPU or `--backend` GPU),
+/// supporting sampling parameters and `--json-schema` / `--grammar` GBNF constrained decoding.
+pub fn generate_with_loaded_model(
+    loaded: LoadedLlmModel,
+    options: RunGenerateOptions,
+) -> GenerateReport needs { std.sys.Fs, heme.cuda.Native } fails { Error } {
+    if !options.temperature.is_finite() || options.temperature < 0.0 {
+        fail Error.InvalidArgument("--temperature must be finite and >= 0")
+    }
+    if !options.top_p.is_finite() || options.top_p <= 0.0 || options.top_p > 1.0 {
+        fail Error.InvalidArgument("--top-p must be in (0, 1]")
+    }
+
+    let prompt_ids = loaded.tokenizer.encode(options.prompt) catch { e => fail Error.Heme(e) }
+    if prompt_ids.is_empty() {
+        let sp = loaded.tokenizer.special_tokens()
+        let fallback_id = sp.bos ?? 0u64
+        prompt_ids.push(fallback_id)
+    }
+
+    let sp = loaded.tokenizer.special_tokens()
+    let stop_ids: Vec<u64> = []
+    if sp.eos is .Some(eos) { stop_ids.push(eos) }
+
+    let sampling = heme.SamplingConfig {
+        temperature: options.temperature,
+        top_k: options.top_k,
+        top_p: options.top_p,
+    }
+
+    let regex_grammar: Option<heme.GrammarConstraint> = .None
+    let gbnf_opt: Option<heme.GbnfConstraint> = .None
+    if options.grammar is .Some(raw_g) {
+        let gbnf_src = load_inline_or_file(raw_g)?
+        let gc = heme.GbnfConstraint.from_gbnf_for_tokenizer(gbnf_src, loaded.tokenizer) catch {
+            e => fail Error.Heme(e)
+        }
+        gbnf_opt = .Some(move gc)
+    } else if options.json_schema is .Some(raw_s) {
+        let schema_json = load_inline_or_file(raw_s)?
+        let parsed_simple = try heme.JsonSchema.from_json(schema_json)
+        match parsed_simple {
+            .Ok(js) => {
+                let gc = heme.GrammarConstraint.from_json_schema_for_tokenizer(
+                    js, loaded.tokenizer,
+                ) catch { e => fail Error.Heme(e) }
+                regex_grammar = .Some(move gc)
+            }
+            .Err(_) => {
+                let full = heme.FullJsonSchema.from_json(schema_json) catch {
+                    e => fail Error.Heme(e)
+                }
+                let gc = heme.GbnfConstraint.from_gbnf_for_tokenizer(
+                    full.to_gbnf(), loaded.tokenizer,
+                ) catch { e => fail Error.Heme(e) }
+                gbnf_opt = .Some(move gc)
+            }
+        }
+    }
+
+    let rng = std.rand.seeded(options.seed)
+    let gen_cfg = heme.GenerationConfig {
+        max_new_tokens: options.max_tokens,
+        sampling,
+        stop_token_ids: stop_ids.clone(),
+        grammar: regex_grammar,
+    }
+
+    let backend_label = match options.backend {
+        .Some(bp) => "hal:$bp"
+        .None => "cpu"
+    }
+
+    let token_ids: Vec<u64> = if options.backend is .Some(bp) {
+        generate_backend_tokens(
+            loaded, bp, options.device, prompt_ids.view_of(), options.max_tokens,
+            sampling, stop_ids.view_of(), gen_cfg, move gbnf_opt, mut rng,
+        ) catch {
+            heme.cuda.Error.Load => fail Error.Cuda(.Load)
+            heme.cuda.Error.IncompatibleBackend => fail Error.Cuda(.IncompatibleBackend)
+            heme.cuda.Error.NoDevice => fail Error.Cuda(.NoDevice)
+            heme.cuda.Error.Allocation => fail Error.Cuda(.Allocation)
+            heme.cuda.Error.InvalidPlan => fail Error.Cuda(.InvalidPlan)
+            heme.cuda.Error.NonFinite => fail Error.Cuda(.NonFinite)
+            heme.cuda.Error.Blas => fail Error.Cuda(.Blas)
+            heme.cuda.Error.Unsupported => fail Error.Cuda(.Unsupported)
+            heme.cuda.Error.Runtime(code) => fail Error.Cuda(.Runtime(code))
+            heme.cuda.Error.RankLimit(r) => fail Error.Cuda(.RankLimit(r))
+            e => fail Error.Heme(e)
+        }
+    } else if move gbnf_opt is .Some(gc) {
+        let g_copy = loaded.graph.clone()
+        match loaded.kind {
+            .Llama(model) => {
+                let caches = model.new_caches()
+                generate_with_gbnf_executor(
+                    model.config.vocab_size,
+                    model.config.max_seq_len,
+                    prompt_ids.view_of(),
+                    options.max_tokens,
+                    sampling,
+                    stop_ids.view_of(),
+                    mut gc,
+                    mut rng,
+                    { toks, _pos =>
+                        let vals: Vec<i64> = Vec.with_capacity(toks.len())
+                        for tk in toks { vals.push(tk.to_i64()) }
+                        let idx_t = heme.IndexTensor.from_vec([1, toks.len()], move vals)?
+                        let leaf = g_copy.index_input(idx_t)?
+                        let logits_n = model.forward_cached(
+                            mut g_copy, leaf, mut caches.view_of_mut(),
+                        )?
+                        g_copy.forward_to(logits_n)?
+                        let out = g_copy.read(logits_n)?.to_owned()
+                        out.reshape([toks.len(), model.config.vocab_size])?
+                    },
+                ) catch { e => fail Error.Heme(e) }
+            }
+            .Gpt2(model) => {
+                let caches = model.new_caches()
+                generate_with_gbnf_executor(
+                    model.config.vocab_size,
+                    model.config.max_seq_len,
+                    prompt_ids.view_of(),
+                    options.max_tokens,
+                    sampling,
+                    stop_ids.view_of(),
+                    mut gc,
+                    mut rng,
+                    { toks, _pos =>
+                        let vals: Vec<i64> = Vec.with_capacity(toks.len())
+                        for tk in toks { vals.push(tk.to_i64()) }
+                        let idx_t = heme.IndexTensor.from_vec([1, toks.len()], move vals)?
+                        let leaf = g_copy.index_input(idx_t)?
+                        let logits_n = model.forward_cached(
+                            mut g_copy, leaf, mut caches.view_of_mut(),
+                        )?
+                        g_copy.forward_to(logits_n)?
+                        let out = g_copy.read(logits_n)?.to_owned()
+                        out.reshape([toks.len(), model.config.vocab_size])?
+                    },
+                ) catch { e => fail Error.Heme(e) }
+            }
+        }
+    } else {
+        let g_copy = loaded.graph.clone()
+        match loaded.kind {
+            .Llama(model) => {
+                model.generate(
+                    mut g_copy, prompt_ids.view_of(), gen_cfg, mut rng,
+                ) { _ => true } catch { e => fail Error.Heme(e) }
+            }
+            .Gpt2(model) => {
+                model.generate(
+                    mut g_copy, prompt_ids.view_of(), gen_cfg, mut rng,
+                ) { _ => true } catch { e => fail Error.Heme(e) }
+            }
+        }
+    }
+
+    let text = loaded.tokenizer.decode_skip_special(token_ids.view_of()) catch {
+        e => fail Error.Heme(e)
+    }
+    GenerateReport {
+        prompt_tokens: prompt_ids.len(),
+        generated_tokens: token_ids.len(),
+        token_ids,
+        text,
+        backend_label,
+    }
+}
+
+/// Loads `model_path` and runs text generation with `options`.
+pub fn run_llm_generate(
+    model_path: str,
+    options: RunGenerateOptions,
+) -> GenerateReport needs { std.sys.Fs, heme.cuda.Native } fails { Error } {
+    let loaded = load_llm_model(
+        model_path, options.quantized, options.tokenizer_path, options.config_path,
+    )?
+    generate_with_loaded_model(loaded, options)?
+}
+
+/// Resolves a named chat template (`"auto"`, `"llama3"`, `"chatml"`, `"mistral"`, `"gemma"`).
+pub fn resolve_chat_template(
+    name: str,
+    model_template: Option<heme.ChatTemplate>,
+) -> heme.ChatTemplate fails { Error } {
+    match name {
+        "auto" | "" => match model_template {
+            .Some(t) => t.clone()
+            .None => heme.ChatTemplate.chatml()
+        }
+        "llama3" | "llama" => heme.ChatTemplate.llama3()
+        "chatml" | "qwen" => heme.ChatTemplate.chatml()
+        "mistral" => heme.ChatTemplate.mistral()
+        "gemma" => heme.ChatTemplate.gemma()
+        _ => fail Error.InvalidArgument(
+            "unknown --template '$name' (expected auto, llama3, chatml, mistral, or gemma)",
+        )
+    }
+}
+
+/// Runs a single-turn chat completion using `ChatTemplate` + `generate_with_loaded_model`.
+pub fn run_chat_turn(
+    loaded: LoadedLlmModel,
+    system_prompt: Option<str>,
+    history: [heme.ChatMessage],
+    template_name: str,
+    options: RunGenerateOptions,
+) -> (str, GenerateReport) needs { std.sys.Fs, heme.cuda.Native } fails { Error } {
+    let msgs: Vec<heme.ChatMessage> = []
+    if system_prompt is .Some(sys) && !sys.is_empty() {
+        msgs.push(heme.ChatMessage.system(sys))
+    }
+    for m in history { msgs.push(m.clone()) }
+    let tmpl = resolve_chat_template(template_name, loaded.chat_template)?
+    let rendered = heme.apply_chat_template(
+        tmpl, msgs.view_of(), heme.ChatTemplateOptions { add_generation_prompt: true },
+    ) catch { e => fail Error.Heme(e) }
+    let run_options = options
+    run_options.prompt = rendered.clone()
+    let rep = generate_with_loaded_model(loaded, run_options)?
+    (move rendered, move rep)
+}
