@@ -37,15 +37,104 @@ priv fn sgemm_block(a: [f32], b: [f32], mut c: [f32], m: u64, n: u64, k: u64) {
 }
 
 priv fn choose_row_chunk_gemm(rows: u64, n: u64, k: u64, width: u64) -> u64 {
-    // Keep B-panel repacking amortised when n*k exceeds L2, ensure >= 1M MACs per chunk
-    // on medium GEMMs, and generate enough chunks on large GEMMs to work-steal across P+E cores.
-    let max_chunks = if n * k <= 262_144 { width * 6 } else { width * 4 }
+    // Keep B-panel repacking amortised when n*k exceeds L2, ensure >= 512K MACs per chunk
+    // on medium GEMMs, and generate enough chunks for P+E work-stealing.
+    let max_chunks = if n * k <= 262_144 { width * 6 } else { width * 2 }
     let work_chunks = (rows * n * k) / 524_288
     let target_chunks = std.num.min(max_chunks, std.num.max(width * 2, work_chunks))
     let raw = (rows + target_chunks - 1) / target_chunks
     // Align to 6 rows so every Tile6x16 microkernel executes the exact same FMA order.
     let aligned = ((raw + 5) / 6) * 6
     if aligned < 6 { 6 } else { aligned }
+}
+
+// Parallel shared-B-packing GEMM for large NoTrans x NoTrans matrices:
+// packs every (k0, panel) 128x16 tile of B ONCE in parallel across all cores instead of
+// repacking the full B matrix inside every M-chunk, then executes M-row chunks with
+// k0-outer / panel-inner ordering so A tiles (<= 18 KB) remain L1-resident across all panels.
+priv fn matmul_2d_packed_b_parallel_into(
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    w: u64,
+) needs { std.tasks.Tasks } {
+    let panels = (n + 15) / 16
+    let last = n - 16
+    let exact_panels = if n % 16 == 0 { panels } else { panels - 1 }
+    let panel_pack_elems = GEMM_KC * 16
+    let slab_elems = panels * panel_pack_elems
+    let total_slabs = (k + GEMM_KC - 1) / GEMM_KC
+    let max_slabs = std.num.max(1, 4_194_304 / slab_elems)
+    let super_slabs = std.num.min(total_slabs, max_slabs)
+    let b_packed = Vec.filled(super_slabs * slab_elems, 0.0f32)
+
+    let target_chunks = w * 6
+    let raw_rows = (m + target_chunks - 1) / target_chunks
+    let rows_per_chunk = std.num.min(36, std.num.max(6, ((raw_rows + 5) / 6) * 6))
+    let chunk_elems = rows_per_chunk * n
+
+    let s0: u64 = 0
+    while s0 < total_slabs {
+        let s_count = std.num.min(super_slabs, total_slabs - s0)
+        let pack_tasks = s_count * panels
+        let t_per_chunk = std.num.max(1, pack_tasks / (w * 4))
+        std.tasks.par_for_chunks_mut(
+            mut b_packed.slice_mut(0, pack_tasks * panel_pack_elems),
+            t_per_chunk * panel_pack_elems,
+        ) { ci, mut dst =>
+            let base_tid = ci * t_per_chunk
+            let cnt = dst.len() / panel_pack_elems
+            for loc in 0..cnt {
+                let tid = base_tid + loc
+                let local_s = tid / panels
+                let panel = tid % panels
+                let k0 = (s0 + local_s) * GEMM_KC
+                let kc = std.num.min(GEMM_KC, k - k0)
+                let j = std.num.min(panel * 16, last)
+                let off = loc * panel_pack_elems
+                pack_b_panel_16(b, n, k0, kc, j, mut dst[off..off + kc * 16])
+            }
+        }
+        let bp = b_packed.view_of()
+        std.tasks.par_for_chunks_mut(mut out[0..m * n], chunk_elems) { chunk_idx, mut c_chunk =>
+            let r0 = chunk_idx * rows_per_chunk
+            let rm = c_chunk.len() / n
+            let a_sub = a[r0 * k..(r0 + rm) * k]
+            for local_s in 0..s_count {
+                let k0 = (s0 + local_s) * GEMM_KC
+                let kc = std.num.min(GEMM_KC, k - k0)
+                let slab_base = local_s * slab_elems
+                let accum = k0 > 0
+                for panel in 0..exact_panels {
+                    let j = panel * 16
+                    let p_off = slab_base + panel * panel_pack_elems
+                    run_panel_16(
+                        a_sub, k, rm, k0, kc,
+                        bp[p_off..p_off + kc * 16], 16, 0,
+                        mut c_chunk, n, j, accum,
+                    )
+                }
+            }
+            if exact_panels < panels {
+                let panel = panels - 1
+                let j = last
+                for local_s in 0..s_count {
+                    let k0 = (s0 + local_s) * GEMM_KC
+                    let kc = std.num.min(GEMM_KC, k - k0)
+                    let p_off = local_s * slab_elems + panel * panel_pack_elems
+                    run_panel_16(
+                        a_sub, k, rm, k0, kc,
+                        bp[p_off..p_off + kc * 16], 16, 0,
+                        mut c_chunk, n, j, k0 > 0,
+                    )
+                }
+            }
+        }
+        s0 += s_count
+    }
 }
 
 priv fn matmul_2d_trans_parallel_into(
@@ -72,6 +161,17 @@ priv fn matmul_2d_trans_parallel_into(
     {
         sgemm_direct(trans_a, trans_b, m, n, k, a[0..m * k], b[0..k * n], mut out[0..m * n])
         return
+    }
+    if trans_a is .NoTrans && trans_b is .NoTrans && m >= 96 && n >= 128 && k >= 128
+        && n * k > 262_144 && macs >= 134_217_728
+    {
+        let panels = (n + 15) / 16
+        let total_slabs = (k + GEMM_KC - 1) / GEMM_KC
+        let max_slabs = std.num.max(1, 4_194_304 / (panels * GEMM_KC * 16))
+        if n % 16 == 0 || total_slabs <= max_slabs {
+            matmul_2d_packed_b_parallel_into(a, b, mut out, m, n, k, w)
+            return
+        }
     }
     let rows_per_chunk = choose_row_chunk_gemm(m, n, k, w)
     if rows_per_chunk >= m {
