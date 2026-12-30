@@ -68,7 +68,6 @@ const SUBSYSTEMS = [
     description:
       'Subcommands for inspecting and verifying model files, converting checkpoints, probing HAL backends, and running the built-in training demo.',
     match: (file) => file.startsWith('apps/heme/'),
-    optional: true,
   },
 ]
 
@@ -91,7 +90,7 @@ function collectBloodFiles(dir, acc) {
 
 function runBloodMap(files) {
   try {
-    return execFileSync('blood', ['map', ...files, '--docs'], {
+    return execFileSync('blood', ['map', '--frozen', ...files, '--docs'], {
       cwd: root,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,

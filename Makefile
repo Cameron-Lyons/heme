@@ -117,7 +117,7 @@ help:
 	@printf 'Targets:\n'
 	@printf '  test             Run workspace Blood tests\n'
 	@printf '  bench            Run CPU micro-benchmarks\n'
-	@printf '  cli              Build release Heme CLI binary into build/heme (when apps/heme is present)\n'
+	@printf '  cli              Build release Heme CLI binary into build/heme\n'
 	@printf '  docs             Install and build the VitePress documentation site in docs/\n'
 	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s, USE_NCCL=%s)\n' '$(CUDA_ARCH)' '$(USE_NCCL)'
 	@printf '  cuda-toolkit     Install CUDA 13 compiler/cuBLAS wheels into %s\n' '$(CUDA_CACHE)'

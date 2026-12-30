@@ -14,8 +14,11 @@ capability and FFI boundaries:
 | `heme` | [`heme/`](https://github.com/Cameron-Lyons/heme/blob/main/heme/package.blood) | `heme` | `caps: []`, zero FFI, zero `unsafe` | Core pure-Blood tensor, graph, autodiff, neural network, training, and model I/O library |
 | `heme.cuda` | [`cuda/`](https://github.com/Cameron-Lyons/heme/blob/main/cuda/package.blood) | `heme.cuda` | `caps: []`, explicit `ffi` (`bridge.c`) | Optional GPU/HAL runtime (ABI v4), graph lowering, linear `Session`, `GpuTrainer`, eager `GpuTape`, and distributed sessions |
 | `demo` | [`examples/`](https://github.com/Cameron-Lyons/heme/blob/main/package.blood) | `demo.*` | `caps: [.Stdio, .Env, .Fs]` | Runnable demos (incl. out-of-core `streaming_io.blood`), CPU micro-benchmarks, and CPU–GPU parity harness |
+| `heme.cli` | [`apps/heme/`](https://github.com/Cameron-Lyons/heme/blob/main/apps/heme/package.blood) | `heme.cli` | `caps: [.Stdio, .Fs, .Env]` + `heme.cuda` FFI | Subcommand CLI binary (`inspect`, `verify`, `convert`, `demo`, `info`) for checkpoints, interchange formats, and HAL probing |
 
 Outside the Blood workspace packages sit:
+
+- [`examples/starter/`](https://github.com/Cameron-Lyons/heme/tree/main/examples/starter) — Standalone copy-pasteable Blood project outside `workspace.blood` demonstrating how external projects depend on `github:Cameron-Lyons/heme@v0.2.0`.
 
 - [`backends/`](https://github.com/Cameron-Lyons/heme/tree/main/backends) — All native C/C++/CUDA/Metal/ROCm/Vulkan ABI v4
   libraries (`HEME_ABI == 4`) and host C++ verification tests (`reference.cpp`,
@@ -30,7 +33,7 @@ Outside the Blood workspace packages sit:
 ## Layered module flow
 
 ```text
-  examples (`demo`: xor, stripes, checkpoint, streaming_io, cuda, bench, parity)
+  examples (`demo`) & CLI (`apps/heme`: inspect, verify, convert, demo, info)
          │
          ├──────────────────────────────────────────────────────┐
          ▼                                                      ▼

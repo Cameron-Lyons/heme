@@ -115,12 +115,12 @@ Across CUDA (`sm_75`–`sm_120`), all **156 kernels** are verified by `ptxas` at
 | Path | Role |
 | --- | --- |
 | `cuda/api.h` | Versioned C ABI v4 (`HEME_ABI == 4`, `HemeStatus`, `HemeDType`, `HemeMathMode`, `HemeDeviceKind`, `HemePadMode`, `HemeReduceOp`, `HemeQuantKind`, `HemeOp`, `HemeSpec`, `HemeSessionOptions`, `HemeDeviceInfo`, `HemeMemoryStats`, `HemeCustomOpArgs`, `HemeApi`) |
-| `cuda/bridge.c` | C11 `dlopen`/`dlsym` bridge checking ABI version (`HEME_ABI == 4`) and `HemeSpec` size |
-| `cuda/abi.blood` | `Error`, `DType`, `MathMode`, `CollectiveOp`, `QuantKind`, `SessionOptions`, ABI v4 constants mirroring `api.h`, `Spec`, and `extern service Native` |
+| `cuda/bridge.c` | Cross-platform C11 dynamic-library bridge (`dlopen`/`dlsym` on POSIX, `LoadLibraryA`/`GetProcAddress` on Windows) checking ABI version (`HEME_ABI == 4`) and `HemeSpec` size |
+| `cuda/abi.blood` | `Error` (`Error.message`), `DType`, `MathMode`, `CollectiveOp`, `QuantKind`, `SessionOptions`, ABI v4 constants mirroring `api.h`, `Spec`, and `extern service Native` |
 | `cuda/hal.blood` | Pluggable HAL discovery (`DeviceKind`, `DeviceInfo`, `device_count`, `device_info`, `probe_devices`, `HalRegistry`) |
 | `cuda/plan.blood` | Physical slot assignment, reshape aliasing, prefix tracking, and op/name labels |
 | `cuda/lower.blood` | `Step` to `HemeSpec` lowering (multi-dtype, compressed `HE_QMATMUL`, native `HE_CONV3D`, 3D windows, control-flow staging) |
-| `cuda/session.blood` | Linear `Session` API (typed I/O, `register_custom_op`, telemetry, `download`), `GpuCondSession`/`GpuWhileSession`/`GpuScanSession`, and `CommId`/`Comm` |
+| `cuda/session.blood` | Linear `Session` API (`with_open`/`with_options`, typed I/O, `register_custom_op`, telemetry, `download`), `GpuCondSession`/`GpuWhileSession`/`GpuScanSession`, and `CommId`/`Comm` (`with_init`) |
 | `cuda/training/` | `amp.blood` (`GpuAmpTrainer`), `ema.blood` (`GpuEma`), `multistep.blood` (`GpuMultiStep`), `dynamic.blood` (`DynamicSession`), `gpu_trainer.blood` (`GpuTrainer`), and `gpu_tape.blood` (`GpuDevice`, `GpuTensor`, `GpuTape`, `GpuSgd`, `GpuAdam`) |
 | `cuda/distributed/` | `collective.blood`, `process_group.blood` (`ProcessGroup`), `data_parallel.blood` (`DistributedSession`), `zero1.blood` (`Zero1DistributedSession`), `zero2.blood` (`Zero2DistributedSession`), `fsdp.blood` (`FsdpSession`), `tensor_parallel.blood` (`ColumnParallelLinear`, `RowParallelLinear`, `SequenceParallelNorm`, `TensorParallelSession`), `context_parallel.blood` (`RingAttentionSession`), `expert_parallel.blood` (`ExpertParallelMoeSession`), and `pipeline.blood` (`PipelineSession`) |
 | `backends/common/` | Shared C++17 ABI v4 runtime (`engine.hpp`, `math.hpp`, `pool.hpp`) reused across all native backends |
@@ -256,7 +256,9 @@ pub fn main() fails { heme.Error, heme.cuda.Error } {
 3. **Download & cleanup**: `gpu.download(mut g)?` copies all parameters,
    persistent model `.State` buffers (e.g. `BatchNorm`), and optimizer state back
    into `g` atomically before checkpointing or CPU inference. Always close linear
-   sessions with `defer Session.close(move gpu)`.
+   sessions with `defer Session.close(move gpu)`, or use the scoped RAII helpers
+   `Session.with_open` / `Session.with_options` (and `Comm.with_init` for
+   communicators).
 
 ### High-level GPU wrappers (`cuda/training/`)
 

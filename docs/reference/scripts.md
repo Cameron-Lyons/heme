@@ -164,7 +164,8 @@ python3 scripts/hygiene.py
 Enforces repository-wide consistency invariants without needing Blood installed:
 
 - Exact semver synchronization across `workspace.blood`, `package.lock`,
-  `heme/package.blood`, `cuda/package.blood`, `README.md`, `docs/guide.md`, and
+  `heme/package.blood`, `cuda/package.blood`, `apps/heme/package.blood`,
+  `README.md`, `docs/guide.md`, and
   `.github/actions/setup/blood-toolchain.sha256`.
 - Exact C ABI v4 parity across `cuda/api.h`, `cuda/abi.blood`, `cuda/bridge.c`,
   and `cuda/package.blood`.

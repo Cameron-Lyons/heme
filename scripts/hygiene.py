@@ -33,9 +33,13 @@ def check_versions() -> str:
 
     heme_ver = re.search(r'version:\s*"(\d+\.\d+\.\d+)"', read("heme/package.blood"))
     cuda_ver = re.search(r'version:\s*"(\d+\.\d+\.\d+)"', read("cuda/package.blood"))
-    assert heme_ver and cuda_ver, "heme and cuda packages must declare semver versions"
-    assert heme_ver.group(1) == cuda_ver.group(1), (
-        f"package version mismatch: heme={heme_ver.group(1)} vs cuda={cuda_ver.group(1)}"
+    cli_ver = re.search(r'version:\s*"(\d+\.\d+\.\d+)"', read("apps/heme/package.blood"))
+    assert heme_ver and cuda_ver and cli_ver, (
+        "heme, cuda, and apps/heme packages must declare semver versions"
+    )
+    assert heme_ver.group(1) == cuda_ver.group(1) == cli_ver.group(1), (
+        f"package version mismatch: heme={heme_ver.group(1)} vs cuda={cuda_ver.group(1)} "
+        f"vs cli={cli_ver.group(1)}"
     )
 
     readme = read("README.md")

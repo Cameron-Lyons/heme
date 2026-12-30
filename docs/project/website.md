@@ -27,7 +27,7 @@ and splits the live compiler output into browsable subsystem pages under `docs/a
 - `train.md` — `heme/train/**`;
 - `io.md` — `heme/io/**`;
 - `cuda.md` — `cuda/**`;
-- `cli.md` — `apps/heme/**` (generated automatically when `apps/heme/` is present).
+- `cli.md` — `apps/heme/**` (the `heme` CLI).
 
 Because every signature and doc comment comes straight from `blood map --docs`,
 updating a `///` comment in a `.blood` source file is all it takes to update the

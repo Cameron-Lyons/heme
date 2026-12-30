@@ -72,10 +72,11 @@ predicted [0, 1, 1, 0]
 ### CLI & standalone starter
 
 - **Command-line tool (`apps/heme/`)**: Build the `heme` CLI from the workspace
-  to inspect SafeTensors/GGUF/ONNX/Heme checkpoints (`inspect`), verify CRC32 &
-  header integrity (`verify`), convert between Heme checkpoints and SafeTensors
-  (`convert`), run the built-in XOR training demo (`demo`), or print package and
-  HAL device info (`info`).
+  (`make cli` → `build/heme`) to inspect SafeTensors/GGUF/ONNX/Heme checkpoints
+  (`inspect`), verify CRC32 & header integrity (`verify`), convert between Heme
+  checkpoints, SafeTensors, GGUF, and JSON summaries (`convert`), run the
+  built-in XOR training demo (`demo`), or print package and HAL device info
+  (`info`).
 - **Standalone starter (`examples/starter/`)**: Copy-pasteable external Blood
   project outside the workspace manifest showing how to depend on
   `github:Cameron-Lyons/heme@v0.2.0`.

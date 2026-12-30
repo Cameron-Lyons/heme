@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitepress'
 import { withMermaid } from 'vitepress-plugin-mermaid'
@@ -17,19 +17,6 @@ const bloodGrammar = {
   name: 'blood',
 }
 
-const hasCliApi = existsSync(fileURLToPath(new URL('../api/cli.md', import.meta.url)))
-const hasScriptsDoc = existsSync(fileURLToPath(new URL('../reference/scripts.md', import.meta.url)))
-const perfDocPath = fileURLToPath(new URL('../performance.md', import.meta.url))
-const hasLegacyPerfBenchLink =
-  existsSync(perfDocPath) && readFileSync(perfDocPath, 'utf8').includes('](../examples/bench.blood)')
-
-// Only tolerate links whose target files are owned by sibling branches before merge.
-// Once docs/reference/scripts.md exists and docs/performance.md uses a GitHub URL, this list is empty.
-const preMergeDeadLinks: RegExp[] = [
-  ...(hasScriptsDoc ? [] : [/^\/reference\/scripts$/]),
-  ...(hasLegacyPerfBenchLink ? [/^\.\/\.\.\/examples\/bench\.blood$/] : []),
-]
-
 const apiSidebarItems = [
   { text: 'Overview', link: '/api/' },
   { text: 'Core, Errors & Tensors', link: '/api/tensor' },
@@ -38,7 +25,7 @@ const apiSidebarItems = [
   { text: 'Training, Data & Metrics', link: '/api/train' },
   { text: 'Model Interchange (I/O)', link: '/api/io' },
   { text: 'GPU & HAL (heme.cuda)', link: '/api/cuda' },
-  ...(hasCliApi ? [{ text: 'CLI (apps/heme)', link: '/api/cli' }] : []),
+  { text: 'CLI (apps/heme)', link: '/api/cli' },
 ]
 
 const guideSidebar = [
@@ -75,7 +62,6 @@ export default withMermaid(defineConfig({
   description: 'Tensors, autodiff, neural networks, and pluggable ABI v4 GPU compute in Blood.',
   cleanUrls: true,
   lastUpdated: true,
-  ignoreDeadLinks: preMergeDeadLinks,
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', media: '(prefers-color-scheme: light)', href: `${base}favicon.svg` }],
     ['link', { rel: 'icon', type: 'image/svg+xml', media: '(prefers-color-scheme: dark)', href: `${base}favicon-dark.svg` }],
