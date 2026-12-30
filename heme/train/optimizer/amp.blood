@@ -1,9 +1,11 @@
-/// Mixed-precision training utilities: `GradScaler` dynamic loss scaling and `AmpTrainer`.
+/// Mixed-precision training utilities: `GradScaler` dynamic loss scaling,
+/// op-level mixed-precision autocast (`AutocastPolicy`, `AutocastContext`, `Graph.apply_autocast`),
+/// FP8 delayed amax scaling (`Fp8DelayedScalingState`), and `AmpTrainer`.
 namespace heme
 
 // --- Mixed-precision dynamic loss scaler ---
 
-/// Dynamic loss scaler for mixed-precision (`f16`/`bf16`) training.
+/// Dynamic loss scaler for mixed-precision (`f16`/`bf16`/`fp8`) training.
 @derive(Copy, Eq, Show)
 pub struct GradScaler {
     priv scale: f32
@@ -116,6 +118,765 @@ pub fn GradScaler.current_scale(scaler: GradScaler) -> f32 {
     scaler.scale
 }
 
+// --- Op-level mixed-precision autocast policy & graph rewriting pass ---
+
+/// Reduced-precision compute format targeted by `AutocastPolicy`.
+@derive(Copy, Eq, Show)
+pub enum AutocastDType {
+    /// IEEE-754 binary16 (FP16).
+    F16
+    /// Brain floating-point 16 (BF16).
+    BF16
+    /// OCP FP8 E4M3 (forward activations/weights, max 448.0).
+    F8E4M3
+    /// OCP FP8 E5M2 (wider dynamic range, max 57344.0).
+    F8E5M2
+}
+
+/// Converts an `AutocastDType` into its corresponding `DType`.
+pub fn AutocastDType.to_dtype(dt: AutocastDType) -> DType {
+    match dt {
+        .F16 => .F16
+        .BF16 => .BF16
+        .F8E4M3 => .F8E4M3
+        .F8E5M2 => .F8E5M2
+    }
+}
+
+/// True when `dt` is an 8-bit floating-point format (`F8E4M3` or `F8E5M2`).
+pub fn AutocastDType.is_fp8(dt: AutocastDType) -> bool {
+    dt is .F8E4M3 | .F8E5M2
+}
+
+/// Classification assigned to a graph operation by `AutocastPolicy`.
+@derive(Copy, Eq, Show)
+pub enum AutocastOpClass {
+    /// Allowlisted compute-heavy op (matmul, linear, conv) executed in low precision.
+    LowerPrecision
+    /// Denylisted numerically sensitive op (norms, softmax, losses, reductions, transcendentals)
+    /// pinned to `DType.F32`.
+    KeepFp32
+    /// Shape/passthrough/elementwise op promoting mixed inputs to `F32` or preserving common dtype.
+    Promote
+}
+
+/// Op-level mixed-precision autocast policy controlling allowlist (low-precision compute),
+/// denylist (FP32-pinned sensitive ops), and FP32 master-weight low-precision casting.
+@derive(Copy, Eq, Show)
+pub struct AutocastPolicy {
+    /// Reduced-precision compute format for allowlisted operations.
+    pub compute_dtype: AutocastDType = .BF16
+    /// Master switch enabling/disabling autocast rewriting.
+    pub enabled: bool = true
+    /// Cache one low-precision cast per FP32 master `.Parameter` leaf across uses.
+    pub cache_weights: bool = true
+    /// Cast matmul / linear ops into `compute_dtype`.
+    pub cast_matmul: bool = true
+    /// Cast 2D/3D convolution unfold/fold ops into `compute_dtype`.
+    pub cast_conv: bool = true
+    /// Pin reduction ops (mean, sum, var, norm denominators) to `F32`.
+    pub fp32_reductions: bool = true
+    /// Pin softmax / log-softmax ops to `F32`.
+    pub fp32_softmax: bool = true
+    /// Pin transcendental & division/power ops (`Exp`, `Log`, `Softplus`, `Sqrt`, `Rsqrt`, `Div`, `Pow`, etc.) to `F32`.
+    pub fp32_transcendentals: bool = true
+}
+
+/// Default BF16 autocast policy (matmul/conv in BF16; norms, softmax, losses, reductions in FP32).
+pub fn AutocastPolicy.bf16() -> AutocastPolicy { AutocastPolicy { compute_dtype: .BF16 } }
+/// Default FP16 autocast policy (matmul/conv in FP16; norms, softmax, losses, reductions in FP32).
+pub fn AutocastPolicy.fp16() -> AutocastPolicy { AutocastPolicy { compute_dtype: .F16 } }
+/// Default FP8 E4M3 autocast policy.
+pub fn AutocastPolicy.fp8_e4m3() -> AutocastPolicy { AutocastPolicy { compute_dtype: .F8E4M3 } }
+/// Default FP8 E5M2 autocast policy.
+pub fn AutocastPolicy.fp8_e5m2() -> AutocastPolicy { AutocastPolicy { compute_dtype: .F8E5M2 } }
+/// Disabled autocast policy (keeps all ops in FP32).
+pub fn AutocastPolicy.disabled() -> AutocastPolicy { AutocastPolicy { enabled: false } }
+
+/// Classifies `op` under `policy` into `LowerPrecision` (allowlist), `KeepFp32` (denylist),
+/// or `Promote` (dtype-preserving / widest-input promotion).
+pub fn AutocastPolicy.classify_op(policy: AutocastPolicy, op: Op) -> AutocastOpClass {
+    if !policy.enabled { return .KeepFp32 }
+    match op {
+        .Matmul(_, _)
+        | .QuantizedMatmul { .. }
+        | .SparseMatmul { .. }
+        | .Structured24Matmul { .. } => {
+            if policy.cast_matmul { .LowerPrecision } else { .KeepFp32 }
+        }
+        .Unfold(_, _) | .Fold(_, _) | .Unfold3d(_, _) | .Fold3d(_, _) => {
+            if policy.cast_conv { .LowerPrecision } else { .KeepFp32 }
+        }
+        .LogSoftmax(_, _) => if policy.fp32_softmax { .KeepFp32 } else { .Promote }
+        .Reduce(_, _, _) => if policy.fp32_reductions { .KeepFp32 } else { .Promote }
+        .Linalg { .. } | .Fft { .. } => .KeepFp32
+        .Unary(_, kind) => {
+            if policy.fp32_transcendentals {
+                match kind {
+                    .Exp | .Log | .Softplus | .Sqrt | .Rsqrt | .Sin | .Cos | .Erf => .KeepFp32
+                    _ => .Promote
+                }
+            } else {
+                .Promote
+            }
+        }
+        .Binary(_, _, kind) => {
+            if policy.fp32_transcendentals && (kind is .Div | .Pow) {
+                .KeepFp32
+            } else {
+                .Promote
+            }
+        }
+        _ => .Promote
+    }
+}
+
+/// Returns the target compute `DType` for `op` under `policy`.
+pub fn AutocastPolicy.target_dtype(policy: AutocastPolicy, op: Op) -> DType {
+    match policy.classify_op(op) {
+        .LowerPrecision => policy.compute_dtype.to_dtype()
+        .KeepFp32 | .Promote => .F32
+    }
+}
+
+/// Records one FP32 master parameter and its cached low-precision compute cast node.
+@derive(Copy, Eq, Show)
+pub struct MasterWeightCast {
+    /// Original FP32 `.Parameter` leaf receiving full-precision optimizer updates.
+    pub master_param: Node
+    /// Differentiable STE `.Cast` node supplying reduced-precision weights to compute ops.
+    pub compute_weight: Node
+    /// Target compute `DType` of `compute_weight`.
+    pub compute_dtype: DType
+}
+
+/// Builder-time autocast helper caching low-precision casts of FP32 master parameters
+/// and wrapping allowlisted/denylisted operations explicitly.
+pub struct AutocastContext {
+    priv policy: AutocastPolicy
+    priv weight_cache: Vec<MasterWeightCast>
+}
+
+/// Creates a new `AutocastContext` governed by `policy`.
+pub fn AutocastContext.new(policy: AutocastPolicy) -> AutocastContext {
+    AutocastContext { policy, weight_cache: [] }
+}
+
+/// Returns the active `AutocastPolicy`.
+pub fn AutocastContext.policy(ctx: AutocastContext) -> AutocastPolicy { ctx.policy }
+
+/// Borrows all cached FP32-master-to-compute weight cast pairs created by this context.
+pub fn AutocastContext.weight_casts(ctx: AutocastContext) -> [MasterWeightCast] {
+    ctx.weight_cache.view_of()
+}
+
+/// Casts `node` to `compute_dtype` (caching casts of `.Parameter` leaves when `cache_weights` is enabled).
+pub fn AutocastContext.cast_compute(
+    mut ctx: AutocastContext,
+    mut g: Graph,
+    node: Node,
+) -> Node fails { Error } {
+    if !ctx.policy.enabled { return node }
+    let step = g.step(node)?
+    let target = ctx.policy.compute_dtype.to_dtype()
+    if !step.dtype.is_floating() || step.dtype == target { return node }
+    let is_param = step.op is .Leaf(.Parameter)
+    if is_param && ctx.policy.cache_weights {
+        for entry in ctx.weight_cache {
+            if entry.master_param == node && entry.compute_dtype == target {
+                return entry.compute_weight
+            }
+        }
+        let cast_node = g.cast(node, target)?
+        ctx.weight_cache.push(MasterWeightCast {
+            master_param: node,
+            compute_weight: cast_node,
+            compute_dtype: target,
+        })
+        return cast_node
+    }
+    g.cast(node, target)?
+}
+
+/// Casts `node` to `DType.F32` if it is currently in another floating-point dtype.
+pub fn AutocastContext.cast_fp32(ctx: AutocastContext, mut g: Graph, node: Node) -> Node fails { Error } {
+    let _ = ctx.policy.enabled
+    let step = g.step(node)?
+    if !step.dtype.is_floating() || step.dtype == .F32 { return node }
+    g.cast(node, .F32)?
+}
+
+/// Records an autocast matrix multiplication (`Matmul` inputs cast to `compute_dtype` and output cast to `compute_dtype`).
+pub fn AutocastContext.matmul(
+    mut ctx: AutocastContext,
+    mut g: Graph,
+    a: Node,
+    b: Node,
+) -> Node fails { Error } {
+    if !ctx.policy.enabled || !ctx.policy.cast_matmul {
+        return g.matmul(a, b)?
+    }
+    let ca = ctx.cast_compute(mut g, a)?
+    let cb = ctx.cast_compute(mut g, b)?
+    let raw = g.matmul(ca, cb)?
+    g.cast(raw, ctx.policy.compute_dtype.to_dtype())?
+}
+
+/// Records an autocast affine linear projection `x @ weight^T + bias` (or `x @ weight` when `transpose_w == false`),
+/// keeping `weight` and `bias` as FP32 master parameters while computing in `compute_dtype`.
+pub fn AutocastContext.linear(
+    mut ctx: AutocastContext,
+    mut g: Graph,
+    x: Node,
+    weight: Node,
+    bias: Option<Node>,
+    transpose_w: bool,
+) -> Node fails { Error } {
+    let w = if transpose_w {
+        let cw = ctx.cast_compute(mut g, weight)?
+        g.transpose(cw)?
+    } else {
+        ctx.cast_compute(mut g, weight)?
+    }
+    let out = ctx.matmul(mut g, x, w)?
+    if bias is .Some(b) {
+        let cb = if ctx.policy.enabled && ctx.policy.cast_matmul {
+            ctx.cast_compute(mut g, b)?
+        } else {
+            b
+        }
+        g.add(out, cb)?
+    } else {
+        out
+    }
+}
+
+/// Records an autocast 2D convolution `Unfold` in `compute_dtype`.
+pub fn AutocastContext.unfold(
+    mut ctx: AutocastContext,
+    mut g: Graph,
+    x: Node,
+    window: Window,
+) -> Node fails { Error } {
+    if !ctx.policy.enabled || !ctx.policy.cast_conv {
+        return g.unfold(x, window)?
+    }
+    let cx = ctx.cast_compute(mut g, x)?
+    let u = g.unfold(cx, window)?
+    g.cast(u, ctx.policy.compute_dtype.to_dtype())?
+}
+
+/// Records an FP32-pinned `log_softmax` (denylist op) regardless of incoming activation dtype.
+pub fn AutocastContext.log_softmax(
+    ctx: AutocastContext,
+    mut g: Graph,
+    x: Node,
+    axis: u64,
+) -> Node fails { Error } {
+    let fx = if ctx.policy.fp32_softmax { ctx.cast_fp32(mut g, x)? } else { x }
+    g.log_softmax(fx, axis)?
+}
+
+/// Summary produced by `Graph.apply_autocast`, exposing remapped root outputs,
+/// FP32 master-weight cast mappings, and op-classification counts.
+pub struct AutocastPassReport {
+    /// Policy used during the autocast rewrite pass.
+    pub policy: AutocastPolicy
+    /// Remapped FP32 output nodes corresponding 1:1 with the input `roots`.
+    pub roots: Vec<Node>
+    /// Cached `(master_param, compute_weight)` pairs created during the pass.
+    pub weight_casts: Vec<MasterWeightCast>
+    /// Number of allowlisted operations lowered to `policy.compute_dtype`.
+    pub lowered_ops: u64
+    /// Number of denylisted operations pinned to `DType.F32`.
+    pub fp32_pinned_ops: u64
+    /// Number of promote/passthrough operations rewritten.
+    pub promoted_ops: u64
+}
+
+priv fn amp_cast_if_needed(
+    mut g: Graph,
+    node: Node,
+    target: DType,
+    policy: AutocastPolicy,
+    mut weight_cache: Vec<MasterWeightCast>,
+) -> Node fails { Error } {
+    let step = g.step(node)?
+    if !step.dtype.is_floating() || step.dtype == target { return node }
+    if target != .F32 && policy.cache_weights && step.op is .Leaf(.Parameter) {
+        for entry in weight_cache {
+            if entry.master_param == node && entry.compute_dtype == target {
+                return entry.compute_weight
+            }
+        }
+        let cast_node = g.cast(node, target)?
+        weight_cache.push(MasterWeightCast {
+            master_param: node,
+            compute_weight: cast_node,
+            compute_dtype: target,
+        })
+        return cast_node
+    }
+    g.cast(node, target)?
+}
+
+priv fn amp_op_inputs(g: Graph, slot: u64) -> Vec<Node> {
+    let op = g.steps[slot].op
+    match op {
+        .Leaf(_) => []
+        .Unary(x, _) | .Reshape(x) | .Broadcast(x) | .Permute(x)
+        | .Reduce(x, _, _) | .LogSoftmax(x, _) | .Unfold(x, _) | .Fold(x, _)
+        | .Unfold3d(x, _) | .Fold3d(x, _) | .Slice { x, .. }
+        | .Pad(x, _, _, _, _) | .TopKIndices(x, _, _, _)
+        | .Cast(x, _) | .Fft { x, .. } | .AuxOutput(x, _) => [x]
+        .Binary(a, b, _) | .Matmul(a, b) | .Gather(a, b, _)
+        | .IndexSelect(a, b, _) | .Concat(a, b, _) | .RandUniform(a, b) => [a, b]
+        .QuantizedMatmul { x, weight, .. } | .Structured24Matmul { x, weight, .. } => [x, weight]
+        .SparseMatmul { sparse, dense, .. } => [sparse, dense]
+        .Select(c, a, b) | .ScatterAdd(c, a, b, _) | .IndexAdd(c, a, b, _) => [c, a, b]
+        .Linalg { a, b, .. } => {
+            if b is .Some(bn) { [a, bn] } else { [a] }
+        }
+        _ => []
+    }
+}
+
+priv fn amp_clone_step(
+    mut g: Graph,
+    orig_slot: u64,
+    new_op: Op,
+    out_dtype: DType,
+    tracked: bool,
+) -> Node {
+    let orig_shape = g.steps[orig_slot].shape.clone()
+    let orig_axes = g.steps[orig_slot].axes.clone()
+    let orig_left = g.steps[orig_slot].left_strides.clone()
+    let orig_right = g.steps[orig_slot].right_strides.clone()
+    let node = record_with_dtype(mut g, new_op, move orig_shape, out_dtype, tracked, .None)
+    g.steps[node.slot].axes = move orig_axes
+    g.steps[node.slot].left_strides = move orig_left
+    g.steps[node.slot].right_strides = move orig_right
+    node
+}
+
+/// Performs an op-level mixed-precision autocast rewriting pass over the subgraph
+/// reaching `roots` on `g`.
+///
+/// - All `.Parameter` leaves remain untouched in `DType.F32` (master weights).
+/// - Allowlisted compute ops (`Matmul`, `Unfold`/`Fold`/`Unfold3d`/`Fold3d`, etc.)
+///   cast their floating inputs (caching parameter casts) and outputs to `policy.compute_dtype`.
+/// - Denylisted numerically sensitive ops (`LogSoftmax`, `Reduce`, transcendentals, `Div`/`Pow`,
+///   `Linalg`, `Fft`) cast their floating inputs to `DType.F32` and stay in `F32`.
+/// - Every returned root output is guaranteed to be `DType.F32`.
+pub fn Graph.apply_autocast(
+    mut g: Graph,
+    roots: [Node],
+    policy: AutocastPolicy,
+) -> AutocastPassReport fails { Error } {
+    for r in roots { let _ = g.step(r)? }
+    if !policy.enabled || roots.is_empty() {
+        return AutocastPassReport {
+            policy,
+            roots: roots.to_vec(),
+            weight_casts: [],
+            lowered_ops: 0,
+            fp32_pinned_ops: 0,
+            promoted_ops: 0,
+        }
+    }
+
+    let orig_len = g.steps.len()
+    let needed = mark_ancestors(g, roots)
+    let remap: Vec<Node> = Vec.from_fn(orig_len) { i => g.steps[i].node }
+    let weight_casts: Vec<MasterWeightCast> = []
+    let lowered_ops: u64 = 0
+    let fp32_pinned_ops: u64 = 0
+    let promoted_ops: u64 = 0
+    let compute_dt = policy.compute_dtype.to_dtype()
+
+    for i in 0..needed.len() {
+        if !needed[i] { continue }
+        let orig_op = g.steps[i].op
+        if orig_op is .Leaf(_) { continue }
+        // Control-flow composite ops stay as-is; scalar/tensor ops rewrite cleanly.
+        if orig_op is .Cond(_) | .WhileLoop(_) | .WhileLoopBwd(_) | .WhileLoopJvp(_)
+            | .Scan(_) | .ScanBwd(_) | .ScanJvp(_)
+        {
+            continue
+        }
+        let orig_tracked = g.steps[i].tracked
+        let orig_dtype = g.steps[i].dtype
+        let cls = policy.classify_op(orig_op)
+
+        // First map all inputs through `remap`.
+        let remapped_inputs: Vec<Node> = []
+        for inp in amp_op_inputs(g, i) {
+            remapped_inputs.push(if inp.slot < remap.len() { remap[inp.slot] } else { inp })
+        }
+
+        match cls {
+            .LowerPrecision => {
+                // Cast all floating inputs of allowlisted compute op into `compute_dt`.
+                let cast_in: Vec<Node> = Vec.with_capacity(remapped_inputs.len())
+                for inp in remapped_inputs {
+                    cast_in.push(amp_cast_if_needed(
+                        mut g, inp, compute_dt, policy, mut weight_casts,
+                    )?)
+                }
+                let cursor: u64 = 0
+                let new_op = remap_op_with(orig_op) { orig_n =>
+                    let res = if cursor < cast_in.len() { cast_in[cursor] } else { orig_n }
+                    cursor += 1
+                    res
+                }
+                let raw_node = amp_clone_step(mut g, i, new_op, orig_dtype, orig_tracked)
+                let lowered = if orig_dtype.is_floating() && compute_dt != .F32 {
+                    g.cast(raw_node, compute_dt)?
+                } else {
+                    raw_node
+                }
+                remap[i] = lowered
+                lowered_ops += 1
+            }
+            .KeepFp32 => {
+                // Cast all floating inputs of denylisted op back to `F32`.
+                let cast_in: Vec<Node> = Vec.with_capacity(remapped_inputs.len())
+                for inp in remapped_inputs {
+                    cast_in.push(amp_cast_if_needed(
+                        mut g, inp, .F32, policy, mut weight_casts,
+                    )?)
+                }
+                let cursor: u64 = 0
+                let new_op = remap_op_with(orig_op) { orig_n =>
+                    let res = if cursor < cast_in.len() { cast_in[cursor] } else { orig_n }
+                    cursor += 1
+                    res
+                }
+                let out_dt: DType = if orig_dtype.is_floating() { .F32 } else { orig_dtype }
+                let pinned = amp_clone_step(mut g, i, new_op, out_dt, orig_tracked)
+                remap[i] = pinned
+                fp32_pinned_ops += 1
+            }
+            .Promote => {
+                // Promote mixed-precision floating inputs to F32; preserve common low-precision dtype.
+                let has_fp32 = false
+                let has_low = false
+                for inp in remapped_inputs {
+                    let dt = g.steps[inp.slot].dtype
+                    if dt == .F32 {
+                        has_fp32 = true
+                    } else if dt.is_floating() {
+                        has_low = true
+                    }
+                }
+                let target_dt: DType = if has_fp32 { .F32 } else if has_low { compute_dt } else { orig_dtype }
+                let final_in: Vec<Node> = Vec.with_capacity(remapped_inputs.len())
+                for inp in remapped_inputs {
+                    if has_fp32 && has_low && g.steps[inp.slot].dtype.is_floating() {
+                        final_in.push(amp_cast_if_needed(
+                            mut g, inp, .F32, policy, mut weight_casts,
+                        )?)
+                    } else {
+                        final_in.push(inp)
+                    }
+                }
+                let cursor: u64 = 0
+                let new_op = remap_op_with(orig_op) { orig_n =>
+                    let res = if cursor < final_in.len() { final_in[cursor] } else { orig_n }
+                    cursor += 1
+                    res
+                }
+                let out_dt = if orig_op is .Cast(_, dt) {
+                    dt
+                } else if orig_dtype.is_floating() && has_low && !has_fp32 {
+                    target_dt
+                } else {
+                    orig_dtype
+                }
+                let rewritten = amp_clone_step(mut g, i, new_op, out_dt, orig_tracked)
+                remap[i] = rewritten
+                promoted_ops += 1
+            }
+        }
+    }
+
+    let out_roots: Vec<Node> = Vec.with_capacity(roots.len())
+    for r in roots {
+        let mapped = if r.slot < remap.len() { remap[r.slot] } else { r }
+        let fp32_root = amp_cast_if_needed(mut g, mapped, .F32, policy, mut weight_casts)?
+        out_roots.push(fp32_root)
+    }
+
+    AutocastPassReport {
+        policy,
+        roots: out_roots,
+        weight_casts,
+        lowered_ops,
+        fp32_pinned_ops,
+        promoted_ops,
+    }
+}
+
+// --- FP8 Delayed Amax Scaling State (TransformerEngine recipe) ---
+
+/// FP8 format selection for delayed scaling.
+@derive(Copy, Eq, Show)
+pub enum Fp8Format {
+    /// OCP E4M3 (max representable finite value `448.0`) for all tensors.
+    E4M3
+    /// OCP E5M2 (max representable finite value `57344.0`) for all tensors.
+    E5M2
+    /// Hybrid FP8: E4M3 for forward activations/weights, E5M2 for backward gradients.
+    Hybrid
+}
+
+/// Strategy for reducing the circular `amax` history buffer into the next scaling factor.
+@derive(Copy, Eq, Show)
+pub enum Fp8AmaxAlgo {
+    /// Maximum `amax` observed over the entire history window (conservative, avoids overflow).
+    Max
+    /// Most recently recorded `amax` only (fastest adaptation).
+    MostRecent
+}
+
+/// Configuration for FP8 delayed per-tensor amax scaling.
+@derive(Copy, Eq, Show)
+pub struct Fp8ScalingConfig {
+    /// FP8 format policy (`E4M3`, `E5M2`, or `Hybrid`).
+    pub format: Fp8Format = .Hybrid
+    /// Number of recent steps kept in each tensor's circular `amax` history buffer (`>= 1`).
+    pub amax_history_len: u64 = 16
+    /// Safety margin in powers of two (`scale = (fp8_max / amax) / 2^margin`).
+    pub margin: u32 = 0
+    /// Algorithm reducing the `amax` history window to a single value.
+    pub amax_algo: Fp8AmaxAlgo = .Max
+}
+
+priv fn fp8_max_for_dtype(dt: DType) -> f32 fails { Error } {
+    match dt {
+        .F8E4M3 => 448.0
+        .F8E5M2 => 57344.0
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Per-tensor FP8 delayed scaling tracker holding a circular `amax` history buffer,
+/// active scaling factor `scale`, and reciprocal `inv_scale`.
+pub struct Fp8TensorScale {
+    priv name: str
+    priv dtype: DType
+    priv fp8_max: f32
+    priv margin: u32
+    priv algo: Fp8AmaxAlgo
+    priv amax_history: Vec<f32>
+    priv cursor: u64
+    priv pending_amax: f32
+    priv scale: f32
+    priv inv_scale: f32
+    priv updates: u64
+}
+
+/// Creates a per-tensor FP8 delayed scale tracker for `dtype` (`F8E4M3` or `F8E5M2`).
+pub fn Fp8TensorScale.new(
+    name: str,
+    dtype: DType,
+    history_len: u64,
+    margin: u32,
+    algo: Fp8AmaxAlgo,
+) -> Fp8TensorScale fails { Error } {
+    let fp8_max = fp8_max_for_dtype(dtype)?
+    if history_len == 0 || margin > 20 { fail .InvalidHyperparameter }
+    Fp8TensorScale {
+        name: name.clone(),
+        dtype,
+        fp8_max,
+        margin,
+        algo,
+        amax_history: Vec.filled(history_len, 0.0f32),
+        cursor: 0,
+        pending_amax: 0.0,
+        scale: 1.0,
+        inv_scale: 1.0,
+        updates: 0,
+    }
+}
+
+/// Records an observed `amax` (`max(|x|)`) for the current step without mutating the
+/// active scale until `step_update()` is called (delayed scaling).
+pub fn Fp8TensorScale.observe_amax(mut s: Fp8TensorScale, amax: f32) fails { Error } {
+    if !amax.is_finite() || amax < 0.0 { fail .NonFinite }
+    if amax > s.pending_amax {
+        s.pending_amax = amax
+    }
+}
+
+/// Computes `max(|x|)` across `t` and records it into the current step's pending `amax`.
+pub fn Fp8TensorScale.observe_tensor(mut s: Fp8TensorScale, t: Tensor) fails { Error } {
+    let peak: f32 = 0.0
+    for v in t.data() {
+        if !v.is_finite() { fail .NonFinite }
+        let a = v.abs()
+        if a > peak { peak = a }
+    }
+    s.observe_amax(peak)?
+}
+
+/// Commits the current step's pending `amax` into the circular history buffer and computes
+/// the next delayed `scale` and `inv_scale` for the upcoming step.
+pub fn Fp8TensorScale.step_update(mut s: Fp8TensorScale) -> f32 {
+    let n = s.amax_history.len()
+    s.amax_history[s.cursor] = s.pending_amax
+    let reduced_amax: f32 = match s.algo {
+        .MostRecent => s.pending_amax
+        .Max => {
+            let best: f32 = 0.0
+            for v in s.amax_history {
+                if v > best { best = v }
+            }
+            best
+        }
+    }
+    s.cursor = (s.cursor + 1) % n
+    s.pending_amax = 0.0
+
+    let next_scale: f32 = if reduced_amax > 0.0 && reduced_amax.is_finite() {
+        let exp_div = (1u64 << s.margin.to_u64()).to_f64()
+        let sf = (s.fp8_max.to_f64() / reduced_amax.to_f64()) / exp_div
+        let clamped = std.num.clamp(sf, 1.0e-12, 1.0e12)
+        if clamped.is_finite() && clamped > 0.0 { clamped.to_f32() } else { 1.0 }
+    } else {
+        1.0
+    }
+    s.scale = next_scale
+    s.inv_scale = (1.0 / next_scale.to_f64()).to_f32()
+    s.updates += 1
+    s.scale
+}
+
+/// Quantizes `t` using the active delayed `scale` into `s.dtype()` (`F8E4M3`/`F8E5M2`)
+/// and dequantizes back to `F32` by multiplying by `inv_scale`, simultaneously observing `t`'s `amax`.
+pub fn Fp8TensorScale.quantize_dequantize(
+    mut s: Fp8TensorScale,
+    t: Tensor,
+) -> Tensor fails { Error } {
+    s.observe_tensor(t)?
+    let sc = s.scale
+    let inv = s.inv_scale
+    let scaled_vals = [v * sc for v in t.data()]
+    let scaled_t = Tensor.from_vec(t.shape(), move scaled_vals)?
+    let q = TypedTensor.from_tensor(scaled_t, s.dtype)
+    let dq = q.to_tensor()
+    let out_vals = [v * inv for v in dq.data()]
+    Tensor.from_vec(t.shape(), move out_vals)?
+}
+
+/// Returns the tensor identifier name.
+pub fn Fp8TensorScale.name(s: Fp8TensorScale) -> str { s.name.clone() }
+/// Returns the target FP8 `DType` (`F8E4M3` or `F8E5M2`).
+pub fn Fp8TensorScale.dtype(s: Fp8TensorScale) -> DType { s.dtype }
+/// Returns the active scaling factor applied before FP8 quantization.
+pub fn Fp8TensorScale.scale(s: Fp8TensorScale) -> f32 { s.scale }
+/// Returns the active inverse scaling factor applied after FP8 dequantization.
+pub fn Fp8TensorScale.inv_scale(s: Fp8TensorScale) -> f32 { s.inv_scale }
+/// Borrows the circular `amax` history window.
+pub fn Fp8TensorScale.amax_history(s: Fp8TensorScale) -> [f32] { s.amax_history.view_of() }
+/// Returns the number of `step_update()` commits performed so far.
+pub fn Fp8TensorScale.updates(s: Fp8TensorScale) -> u64 { s.updates }
+
+/// Manages delayed FP8 amax scaling states across a collection of forward/backward tensors.
+pub struct Fp8DelayedScalingState {
+    priv config: Fp8ScalingConfig
+    priv entries: Vec<Fp8TensorScale>
+    priv steps: u64
+}
+
+/// Creates a new `Fp8DelayedScalingState` from `config`.
+pub fn Fp8DelayedScalingState.new(config: Fp8ScalingConfig) -> Fp8DelayedScalingState fails { Error } {
+    if config.amax_history_len == 0 || config.margin > 20 { fail .InvalidHyperparameter }
+    Fp8DelayedScalingState { config, entries: [], steps: 0 }
+}
+
+/// Registers a tracked tensor slot (`is_grad == true` selects `F8E5M2` in `Hybrid` mode,
+/// `F8E4M3` otherwise) and returns its slot index.
+pub fn Fp8DelayedScalingState.register(
+    mut state: Fp8DelayedScalingState,
+    name: str,
+    is_grad: bool,
+) -> u64 fails { Error } {
+    let dt = match state.config.format {
+        .E4M3 => DType.F8E4M3
+        .E5M2 => DType.F8E5M2
+        .Hybrid => if is_grad { DType.F8E5M2 } else { DType.F8E4M3 }
+    }
+    let idx = state.entries.len()
+    let entry = Fp8TensorScale.new(
+        name,
+        dt,
+        state.config.amax_history_len,
+        state.config.margin,
+        state.config.amax_algo,
+    )?
+    state.entries.push(move entry)
+    idx
+}
+
+/// Records an observed `amax` for slot `idx`.
+pub fn Fp8DelayedScalingState.observe_amax(
+    mut state: Fp8DelayedScalingState,
+    idx: u64,
+    amax: f32,
+) fails { Error } {
+    if idx >= state.entries.len() { fail .OutOfBounds { axis: 0, index: idx } }
+    state.entries[idx].observe_amax(amax)?
+}
+
+/// Records the `amax` of `t` for slot `idx`.
+pub fn Fp8DelayedScalingState.observe_tensor(
+    mut state: Fp8DelayedScalingState,
+    idx: u64,
+    t: Tensor,
+) fails { Error } {
+    if idx >= state.entries.len() { fail .OutOfBounds { axis: 0, index: idx } }
+    state.entries[idx].observe_tensor(t)?
+}
+
+/// Quantizes and dequantizes `t` through slot `idx`'s FP8 format and active delayed scale.
+pub fn Fp8DelayedScalingState.quantize_dequantize(
+    mut state: Fp8DelayedScalingState,
+    idx: u64,
+    t: Tensor,
+) -> Tensor fails { Error } {
+    if idx >= state.entries.len() { fail .OutOfBounds { axis: 0, index: idx } }
+    state.entries[idx].quantize_dequantize(t)?
+}
+
+/// Advances all tracked FP8 tensor scales at the end of a training step.
+pub fn Fp8DelayedScalingState.step_update(mut state: Fp8DelayedScalingState) {
+    for i in 0..state.entries.len() {
+        let _ = state.entries[i].step_update()
+    }
+    state.steps += 1
+}
+
+/// Returns the current delayed scale factor for slot `idx`.
+pub fn Fp8DelayedScalingState.scale_for(state: Fp8DelayedScalingState, idx: u64) -> f32 fails { Error } {
+    if idx >= state.entries.len() { fail .OutOfBounds { axis: 0, index: idx } }
+    state.entries[idx].scale
+}
+
+/// Returns the current delayed inverse scale factor for slot `idx`.
+pub fn Fp8DelayedScalingState.inv_scale_for(state: Fp8DelayedScalingState, idx: u64) -> f32 fails { Error } {
+    if idx >= state.entries.len() { fail .OutOfBounds { axis: 0, index: idx } }
+    state.entries[idx].inv_scale
+}
+
+/// Returns the number of registered FP8 tensors.
+pub fn Fp8DelayedScalingState.len(state: Fp8DelayedScalingState) -> u64 { state.entries.len() }
+/// Returns the number of completed delayed-scaling update steps.
+pub fn Fp8DelayedScalingState.steps(state: Fp8DelayedScalingState) -> u64 { state.steps }
+/// Returns the `Fp8ScalingConfig` active for this state.
+pub fn Fp8DelayedScalingState.config(state: Fp8DelayedScalingState) -> Fp8ScalingConfig { state.config }
+
 // --- Automatic Mixed-Precision Trainer (`AmpTrainer`) ---
 
 /// Result of one `AmpTrainer.step` call.
@@ -129,15 +890,21 @@ pub struct AmpStepOutcome {
     pub scale: f32
 }
 
-/// Integrates `GradScaler` dynamic loss scaling with `Graph` training steps:
-/// scales the loss before backpropagation, unscales gradients before clipping and
-/// optimizer updates, skips non-finite steps atomically, and adapts the loss scale.
+/// Integrates `GradScaler` dynamic loss scaling, optional op-level `AutocastPolicy`
+/// mixed-precision rewriting (with FP32 master weights), and optional `Fp8DelayedScalingState`
+/// with `Graph` training steps: scales the loss before backpropagation, unscales gradients
+/// before clipping and optimizer updates, skips non-finite steps atomically, and adapts scales.
 pub struct AmpTrainer {
     priv raw_loss: Node
     priv scale_node: Node
     priv scaler: GradScaler
     priv applied: u64
     priv skipped: u64
+    priv policy: AutocastPolicy
+    priv weight_casts: Vec<MasterWeightCast>
+    priv lowered_ops: u64
+    priv fp32_pinned_ops: u64
+    priv fp8_state: Option<Fp8DelayedScalingState>
 }
 
 priv fn unscale_gradient_groups(
@@ -164,13 +931,18 @@ priv fn amp_init(
     scaler: GradScaler,
     single_opt: Option<Optimizer>,
     groups: [ParamGroup],
+    policy: AutocastPolicy,
 ) -> AmpTrainer fails { Error } {
     if g.shape(loss)?.len() != 0 { fail .NotScalar }
     let count = g.steps.len()
     let lr_count = g.lr_nodes.len()
     errdefer discard_optimizer(mut g, count, lr_count)
+
+    let report = g.apply_autocast([loss], policy)?
+    let effective_loss = report.roots[0]
+
     let scale_node = g.hyperparam(scaler.current_scale())
-    let scaled_loss = g.mul(loss, scale_node)?
+    let scaled_loss = g.mul(effective_loss, scale_node)?
     let gradients = cw_backward_for_training(mut g, scaled_loss)?
     let (raw_groups, group_opts, multi_group): (
         Vec<Vec<(Node, Node)>>,
@@ -192,12 +964,38 @@ priv fn amp_init(
     finalize_graph_training(
         mut g, scaled_loss, unscaled, group_opts, config, multi_group,
     )?
+
+    let fp8_state: Option<Fp8DelayedScalingState> = if policy.enabled && policy.compute_dtype.is_fp8() {
+        let fmt = match policy.compute_dtype {
+            .F8E4M3 => Fp8Format.E4M3
+            .F8E5M2 => Fp8Format.E5M2
+            _ => Fp8Format.Hybrid
+        }
+        let st = Fp8DelayedScalingState.new(Fp8ScalingConfig { format: fmt })?
+        for wc in report.weight_casts {
+            let slot_name = if g.node_name(wc.master_param) is .Some(nm) {
+                nm
+            } else {
+                "param.${wc.master_param.slot}"
+            }
+            let _ = st.register(slot_name, false)?
+        }
+        .Some(move st)
+    } else {
+        .None
+    }
+
     AmpTrainer {
-        raw_loss: loss,
+        raw_loss: effective_loss,
         scale_node,
         scaler,
         applied: 0,
         skipped: 0,
+        policy,
+        weight_casts: move report.weight_casts,
+        lowered_ops: report.lowered_ops,
+        fp32_pinned_ops: report.fp32_pinned_ops,
+        fp8_state,
     }
 }
 
@@ -212,7 +1010,23 @@ pub fn AmpTrainer.new(
     if g.objective.is_some() { fail .AlreadyConfigured }
     validate_optimizer(optimizer)?
     validate_train_config(config)?
-    amp_init(mut g, loss, config, scaler, .Some(optimizer), [])?
+    amp_init(mut g, loss, config, scaler, .Some(optimizer), [], AutocastPolicy.disabled())?
+}
+
+/// Configures `g` for op-level mixed-precision autocast + dynamic loss-scaled training
+/// with a single optimizer, keeping all `.Parameter` leaves as FP32 master weights.
+pub fn AmpTrainer.new_autocast(
+    mut g: Graph,
+    loss: Node,
+    optimizer: Optimizer,
+    config: TrainConfig,
+    scaler: GradScaler,
+    policy: AutocastPolicy,
+) -> AmpTrainer fails { Error } {
+    if g.objective.is_some() { fail .AlreadyConfigured }
+    validate_optimizer(optimizer)?
+    validate_train_config(config)?
+    amp_init(mut g, loss, config, scaler, .Some(optimizer), [], policy)?
 }
 
 /// Configures `g` for dynamic loss-scaled training with multiple parameter groups.
@@ -226,12 +1040,29 @@ pub fn AmpTrainer.new_groups(
     if g.objective.is_some() { fail .AlreadyConfigured }
     validate_train_config(config)?
     validate_param_groups(g, groups)?
-    amp_init(mut g, loss, config, scaler, .None, groups)?
+    amp_init(mut g, loss, config, scaler, .None, groups, AutocastPolicy.disabled())?
+}
+
+/// Configures `g` for op-level mixed-precision autocast + dynamic loss-scaled training
+/// with multiple parameter groups, keeping all `.Parameter` leaves as FP32 master weights.
+pub fn AmpTrainer.new_autocast_groups(
+    mut g: Graph,
+    loss: Node,
+    groups: [ParamGroup],
+    config: TrainConfig,
+    scaler: GradScaler,
+    policy: AutocastPolicy,
+) -> AmpTrainer fails { Error } {
+    if g.objective.is_some() { fail .AlreadyConfigured }
+    validate_train_config(config)?
+    validate_param_groups(g, groups)?
+    amp_init(mut g, loss, config, scaler, .None, groups, policy)?
 }
 
 /// Runs one dynamically scaled training step on `g`. On overflow or non-finite gradients,
 /// all parameters and optimizer state remain unchanged, `skipped_steps` increments, and
-/// the `GradScaler` backs off automatically.
+/// the `GradScaler` backs off automatically. When FP8 delayed scaling is active, updates
+/// per-weight amax histories after finite steps.
 pub fn AmpTrainer.step(mut amp: AmpTrainer, mut g: Graph) -> AmpStepOutcome fails { Error } {
     let _ = g.step(amp.raw_loss)?
     let _ = g.step(amp.scale_node)?
@@ -251,6 +1082,17 @@ pub fn AmpTrainer.step(mut amp: AmpTrainer, mut g: Graph) -> AmpStepOutcome fail
             if did_update {
                 amp.scaler.update(false)
                 g.set_hyperparam(amp.scale_node, amp.scaler.current_scale())?
+                if move amp.fp8_state.take() is .Some(fp8) {
+                    for i in 0..amp.weight_casts.len() {
+                        if i < fp8.len() {
+                            if (try g.read(amp.weight_casts[i].master_param)) is .Ok(w_t) {
+                                fp8.observe_tensor(i, w_t)?
+                            }
+                        }
+                    }
+                    fp8.step_update()
+                    amp.fp8_state = .Some(move fp8)
+                }
                 amp.applied += 1
             }
             AmpStepOutcome {
@@ -279,7 +1121,7 @@ pub fn AmpTrainer.unscale_slice(amp: AmpTrainer, mut grads: [f32]) -> bool {
     amp.scaler.unscale_slice(mut grads)
 }
 
-/// Returns the unscaled scalar loss `Node` supplied when constructing this `AmpTrainer`.
+/// Returns the unscaled scalar loss `Node` supplied (or autocast-rewritten) when constructing this `AmpTrainer`.
 pub fn AmpTrainer.loss_node(amp: AmpTrainer) -> Node { amp.raw_loss }
 /// Returns a copy of the trainer's current `GradScaler` state.
 pub fn AmpTrainer.scaler(amp: AmpTrainer) -> GradScaler { amp.scaler }
@@ -289,3 +1131,15 @@ pub fn AmpTrainer.current_scale(amp: AmpTrainer) -> f32 { amp.scaler.current_sca
 pub fn AmpTrainer.applied_steps(amp: AmpTrainer) -> u64 { amp.applied }
 /// Returns the number of overflow/non-finite steps skipped with loss-scale backoff.
 pub fn AmpTrainer.skipped_steps(amp: AmpTrainer) -> u64 { amp.skipped }
+/// Returns the active `AutocastPolicy` configured on this trainer.
+pub fn AmpTrainer.policy(amp: AmpTrainer) -> AutocastPolicy { amp.policy }
+/// Borrows the FP32-master-to-low-precision compute weight casts created by autocast.
+pub fn AmpTrainer.weight_casts(amp: AmpTrainer) -> [MasterWeightCast] { amp.weight_casts.view_of() }
+/// Returns the number of allowlisted ops lowered to `policy.compute_dtype`.
+pub fn AmpTrainer.lowered_ops(amp: AmpTrainer) -> u64 { amp.lowered_ops }
+/// Returns the number of denylisted ops pinned to `DType.F32`.
+pub fn AmpTrainer.fp32_pinned_ops(amp: AmpTrainer) -> u64 { amp.fp32_pinned_ops }
+/// Borrows the optional `Fp8DelayedScalingState` active when using FP8 autocast.
+pub fn AmpTrainer.fp8_state(amp: AmpTrainer) -> Option<view Fp8DelayedScalingState> from { amp } {
+    if amp.fp8_state is .Some(st) { .Some(st) } else { .None }
+}

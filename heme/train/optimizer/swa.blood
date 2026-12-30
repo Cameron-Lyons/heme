@@ -119,6 +119,67 @@ pub fn Swa.update(mut swa: Swa, g: Graph) fails { Error } {
     swa.n_averaged += 1
 }
 
+/// Initializes a backend-agnostic `Swa` tracker directly from parameter `Tensor`s
+/// (for use with `Trainer.fit_custom`, `Tape`, `DynamicTrainer`, or GPU `Session`).
+pub fn Swa.from_tensors(
+    params: [Tensor],
+    start_step: u64,
+    update_interval: u64,
+) -> Swa fails { Error } {
+    if update_interval == 0 { fail .InvalidHyperparameter }
+    if params.is_empty() { fail .NoParameters }
+    let averaged: Vec<Tensor> = Vec.with_capacity(params.len())
+    for p in params {
+        if !all_finite_simd(p.data()) { fail .NonFinite }
+        averaged.push(p.clone())
+    }
+    Swa {
+        params: [],
+        averaged,
+        backup: [],
+        start_step,
+        update_interval,
+        n_averaged: 0,
+        applied: false,
+    }
+}
+
+/// Incorporates `current` tensors into the equal-weight SWA average if `step >= start_step`
+/// and `(step - start_step) % update_interval == 0`. Returns `true` when updated.
+pub fn Swa.maybe_update_tensors(
+    mut swa: Swa,
+    current: [Tensor],
+    step: u64,
+) -> bool fails { Error } {
+    if step < swa.start_step || ((step - swa.start_step) % swa.update_interval) != 0 {
+        return false
+    }
+    if current.len() != swa.averaged.len() {
+        fail .SizeMismatch { expected: swa.averaged.len(), actual: current.len() }
+    }
+    for i in 0..current.len() {
+        if !current[i].shape().eq(swa.averaged[i].shape()) { fail .IncompatibleShapes }
+        if !all_finite_simd(current[i].data()) { fail .NonFinite }
+    }
+    if swa.n_averaged == 0 {
+        for i in 0..current.len() {
+            let _ = std.slice.copy_from(mut swa.averaged[i].values.view_of_mut(), current[i].data())
+        }
+    } else {
+        let inv_n = 1.0 / (swa.n_averaged + 1).to_f64()
+        for i in 0..current.len() {
+            swa_update_simd(current[i].data(), mut swa.averaged[i].values.view_of_mut(), inv_n)
+        }
+    }
+    swa.n_averaged += 1
+    true
+}
+
+/// Borrows the SWA averaged parameter tensors.
+pub fn Swa.averaged_tensors(swa: Swa) -> [Tensor] from { swa } {
+    swa.averaged.view_of()
+}
+
 /// Updates SWA if `step >= swa.start_step` and `(step - swa.start_step) % swa.update_interval == 0`.
 /// Returns `true` when an update was performed.
 pub fn Swa.maybe_update(mut swa: Swa, g: Graph, step: u64) -> bool fails { Error } {
@@ -182,3 +243,141 @@ pub fn Swa.n_averaged(swa: Swa) -> u64 { swa.n_averaged }
 pub fn Swa.is_applied(swa: Swa) -> bool { swa.applied }
 /// Borrows the slice of tracked parameter `Node` handles.
 pub fn Swa.params(swa: Swa) -> [Node] { swa.params.view_of() }
+
+// Inspect `u.source` for `batch_norm_forward`'s pattern:
+// `Select(flag, Add(Mul(target, keep), Mul(det_stat, rate)), target)`
+// Returns `det_stat` when matched so `update_bn` can compute exact sample-weighted cumulative statistics.
+priv fn swa_extract_bn_batch_stat(g: Graph, u: Update) -> Option<Node> {
+    if u.source.slot >= g.steps.len() { return .None }
+    let .Select(_, ema_node, fallback) = g.steps[u.source.slot].op else { return .None }
+    if fallback != u.target || ema_node.slot >= g.steps.len() { return .None }
+    let .Binary(lhs, rhs, .Add) = g.steps[ema_node.slot].op else { return .None }
+    if lhs.slot >= g.steps.len() || rhs.slot >= g.steps.len() { return .None }
+    let .Binary(a0, a1, .Mul) = g.steps[lhs.slot].op else { return .None }
+    let .Binary(b0, b1, .Mul) = g.steps[rhs.slot].op else { return .None }
+    if a0 == u.target || a1 == u.target {
+        if g.steps[b0.slot].op is .Leaf(.Constant) { return .Some(b1) }
+        if g.steps[b1.slot].op is .Leaf(.Constant) { return .Some(b0) }
+    }
+    if b0 == u.target || b1 == u.target {
+        if g.steps[a0.slot].op is .Leaf(.Constant) { return .Some(a1) }
+        if g.steps[a1.slot].op is .Leaf(.Constant) { return .Some(a0) }
+    }
+    .None
+}
+
+/// Recomputes BatchNorm running statistics (`running_mean`, `running_var`) on `g` under the
+/// SWA averaged weights by running forward passes over batches supplied by `feed_batch`.
+///
+/// `feed_batch(mut g, batch_idx)` should assign the next batch into `g`'s input leaf(s) and
+/// return `.Some(batch_sample_count)` (a positive sample weight for exact cumulative averaging)
+/// or `.None` when all batches have been consumed.
+///
+/// Temporarily applies SWA weights (if not already applied) and puts `g` in `.train()` mode,
+/// restoring both on exit or error. Returns the total number of samples processed.
+pub fn Swa.update_bn_with(
+    mut swa: Swa,
+    mut g: Graph,
+    feed_batch: (mut Graph, u64) -> Option<u64> fails E,
+) -> u64 fails { Error, E } {
+    for p in swa.params { let _ = g.step(p)? }
+    let was_training = g.is_training()
+    let did_apply = !swa.applied
+    if did_apply {
+        swa.apply_to(mut g)?
+    }
+    g.train()
+    defer {
+        if !was_training { g.eval() }
+        if did_apply {
+            let _ = try swa.restore(mut g)
+        }
+    }
+
+    // Deduplicate latest buffer update per target node.
+    let raw_updates = g.buffer_updates()
+    let updates: Vec<Update> = []
+    for i in 0..raw_updates.len() {
+        let u = raw_updates[i]
+        let shadowed = for j in i + 1..raw_updates.len() {
+            if raw_updates[j].target == u.target { break true }
+        } else {
+            false
+        }
+        if !shadowed { updates.push(u) }
+    }
+
+    let n_buf = updates.len()
+    let stat_nodes: Vec<Option<Node>> = Vec.with_capacity(n_buf)
+    let accum_sums: Vec<Vec<f64>> = Vec.with_capacity(n_buf)
+    let buf_shapes: Vec<Vec<u64>> = Vec.with_capacity(n_buf)
+    for u in updates {
+        let sh = g.shape(u.target)?.to_vec()
+        let numel = elements(sh)?
+        stat_nodes.push(swa_extract_bn_batch_stat(g, u))
+        accum_sums.push(Vec.filled(numel, 0.0f64))
+        buf_shapes.push(move sh)
+    }
+
+    let batch_idx: u64 = 0
+    let total_samples: u64 = 0
+    loop {
+        let .Some(batch_n) = feed_batch(mut g, batch_idx)? else { break }
+        if batch_n == 0 { fail .InvalidHyperparameter }
+        let weight = batch_n.to_f64()
+        for i in 0..n_buf {
+            let u = updates[i]
+            match stat_nodes[i] {
+                .Some(stat_node) => {
+                    g.forward_to(stat_node)?
+                    let vals = g.read(stat_node)?.data()
+                    for j in 0..vals.len() {
+                        if !vals[j].is_finite() { fail .NonFinite }
+                        accum_sums[i][j] += weight * vals[j].to_f64()
+                    }
+                }
+                .None => {
+                    g.forward_to(u.source)?
+                    let next_t = g.read(u.source)?.to_owned()
+                    g.set_buffer(u.target, move next_t)?
+                }
+            }
+        }
+        total_samples += batch_n
+        batch_idx += 1
+    }
+
+    if total_samples > 0 {
+        let inv_n = 1.0 / total_samples.to_f64()
+        for i in 0..n_buf {
+            if stat_nodes[i].is_some() {
+                let len = accum_sums[i].len()
+                let vals: Vec<f32> = Vec.with_capacity(len)
+                for j in 0..len {
+                    vals.push((accum_sums[i][j] * inv_n).to_f32())
+                }
+                let updated = Tensor.from_vec(buf_shapes[i], move vals)?
+                g.set_buffer(updates[i].target, move updated)?
+            }
+        }
+    }
+    total_samples
+}
+
+/// Convenience wrapper for `Swa.update_bn_with` over a slice of input `batches` assigned into `input_node`.
+/// Uses each batch's leading dimension (`shape[0]`, or `1` for rank-0) as its sample weight.
+pub fn Swa.update_bn(
+    mut swa: Swa,
+    mut g: Graph,
+    input_node: Node,
+    batches: [Tensor],
+) -> u64 fails { Error } {
+    let _ = g.step(input_node)?
+    swa.update_bn_with(mut g) { mut gr, idx =>
+        if idx >= batches.len() { return .None }
+        let b = batches[idx]
+        let n_samples: u64 = if b.rank() > 0 { b.shape()[0] } else { 1 }
+        gr.assign(input_node, b.clone())?
+        .Some(n_samples)
+    }?
+}

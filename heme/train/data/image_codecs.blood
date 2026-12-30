@@ -1,0 +1,1852 @@
+/// Pure-Blood image codecs (`caps: []`, all enforcing `ParserLimits`):
+/// - JPEG: baseline (SOF0/SOF1) & progressive (SOF2) DCT Huffman decoder (grayscale & YCbCr
+///   4:4:4 / 4:2:2 / 4:2:0, DQT, DHT, DRI/RST, multi-scan progressive) + baseline JPEG encoder
+/// - GIF: GIF87a/GIF89a LZW decoder (single frame & multi-frame `[T, H, W, C]`, interlace,
+///   GCE transparency & disposal) + GIF89a LZW encoder
+/// - TIFF: little-endian (`II`) & big-endian (`MM`) IFD decoder supporting Uncompressed (1),
+///   PackBits (32773), and DEFLATE/zlib (8/32946), horizontal predictor, 8/16-bit & f32 + encoder
+namespace heme
+
+// =========================================================================
+// 1. Pure-Blood JPEG Decoder (Baseline SOF0/SOF1 & Progressive SOF2) & Encoder
+// =========================================================================
+
+priv const IMGC_JPG_ZIGZAG: [u64; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+// Exact cosine matrix: C[u * 8 + x] = alpha(u) * cos((2*x + 1) * u * pi / 16)
+// where alpha(0) = 1/sqrt(8) = 0.35355339, alpha(u>0) = 0.5.
+priv const IMGC_DCT_COS: [f64; 64] = [
+    0.3535533905932738, 0.3535533905932738, 0.3535533905932738, 0.3535533905932738,
+    0.3535533905932738, 0.3535533905932738, 0.3535533905932738, 0.3535533905932738,
+    0.4903926402016152, 0.4157348061512726, 0.2777851165098011, 0.0975451610080642,
+    -0.0975451610080641, -0.2777851165098011, -0.4157348061512726, -0.4903926402016152,
+    0.4619397662556434, 0.1913417161825449, -0.1913417161825449, -0.4619397662556434,
+    -0.4619397662556434, -0.1913417161825449, 0.1913417161825449, 0.4619397662556434,
+    0.4157348061512726, -0.0975451610080641, -0.4903926402016152, -0.2777851165098011,
+    0.2777851165098010, 0.4903926402016152, 0.0975451610080642, -0.4157348061512726,
+    0.3535533905932738, -0.3535533905932738, -0.3535533905932738, 0.3535533905932738,
+    0.3535533905932738, -0.3535533905932738, -0.3535533905932738, 0.3535533905932738,
+    0.2777851165098011, -0.4903926402016152, 0.0975451610080642, 0.4157348061512726,
+    -0.4157348061512726, -0.0975451610080644, 0.4903926402016152, -0.2777851165098012,
+    0.1913417161825449, -0.4619397662556434, 0.4619397662556434, -0.1913417161825450,
+    -0.1913417161825447, 0.4619397662556434, -0.4619397662556434, 0.1913417161825448,
+    0.0975451610080642, -0.2777851165098011, 0.4157348061512726, -0.4903926402016152,
+    0.4903926402016152, -0.4157348061512727, 0.2777851165098012, -0.0975451610080643,
+]
+
+priv struct JpgHuffTable {
+    priv valid: bool
+    priv counts: [u32; 17]
+    priv first_code: [u32; 17]
+    priv first_sym: [u64; 17]
+    priv symbols: [u8; 256]
+}
+
+priv fn JpgHuffTable.empty() -> JpgHuffTable {
+    JpgHuffTable {
+        valid: false,
+        counts: [0u32; 17],
+        first_code: [0u32; 17],
+        first_sym: [0u64; 17],
+        symbols: [0u8; 256],
+    }
+}
+
+priv fn imgc_jpg_build_huff(counts_16: [u8], syms: [u8]) -> JpgHuffTable fails { Error } {
+    if counts_16.len() != 16 { fail .BadFormat }
+    let counts: [u32; 17] = [0u32; 17]
+    let first_code: [u32; 17] = [0u32; 17]
+    let first_sym: [u64; 17] = [0u64; 17]
+    let code: u32 = 0u32
+    let total: u64 = 0
+    for bits in 1..=16u64 {
+        let c = counts_16[bits - 1].to_u32()
+        counts[bits] = c
+        first_code[bits] = code
+        first_sym[bits] = total
+        code = (code + c) << 1
+        total += c.to_u64()
+    }
+    if total > 256 || total != syms.len() { fail .BadFormat }
+    let symbols: [u8; 256] = [0u8; 256]
+    for i in 0..total { symbols[i] = syms[i] }
+    JpgHuffTable { valid: true, counts, first_code, first_sym, symbols }
+}
+
+@derive(Copy)
+priv struct JpgBitReader {
+    priv pos: u64
+    priv bits: u64
+    priv nbits: u64
+    priv hit_marker: bool
+}
+
+priv fn JpgBitReader.new(pos: u64) -> JpgBitReader {
+    JpgBitReader { pos, bits: 0, nbits: 0, hit_marker: false }
+}
+
+priv fn imgc_jpg_next_entropy_byte(mut br: JpgBitReader, data: [u8]) -> u8 {
+    if br.hit_marker { return 0u8 }
+    if br.pos >= data.len() {
+        br.hit_marker = true
+        return 0u8
+    }
+    let b = data[br.pos]
+    br.pos += 1
+    if b != 0xFFu8 { return b }
+    // Handle stuffed 0xFF 0x00 or multiple fill 0xFF bytes.
+    while br.pos < data.len() && data[br.pos] == 0xFFu8 {
+        br.pos += 1
+    }
+    if br.pos >= data.len() {
+        br.hit_marker = true
+        return 0u8
+    }
+    let next = data[br.pos]
+    if next == 0x00u8 {
+        br.pos += 1
+        return 0xFFu8
+    }
+    // Hit a real marker (RST or next segment): rewind to 0xFF marker byte.
+    br.pos -= 1
+    br.hit_marker = true
+    0u8
+}
+
+@overflow(wrap)
+priv fn imgc_jpg_read_bits(mut br: JpgBitReader, data: [u8], n: u64) -> u32 {
+    if n == 0 { return 0u32 }
+    while br.nbits < n {
+        let b = imgc_jpg_next_entropy_byte(mut br, data)
+        br.bits = (br.bits << 8) | b.to_u64()
+        br.nbits += 8
+    }
+    let shift = br.nbits - n
+    let mask = (1u64 << n) - 1u64
+    let val = ((br.bits >> shift) & mask).to_u32()
+    br.nbits -= n
+    br.bits = if br.nbits == 0 { 0u64 } else { br.bits & ((1u64 << br.nbits) - 1u64) }
+    val
+}
+
+priv fn imgc_jpg_decode_huff(
+    mut br: JpgBitReader,
+    data: [u8],
+    tbl: JpgHuffTable,
+) -> u8 fails { Error } {
+    if !tbl.valid { fail .BadFormat }
+    let code: u32 = 0u32
+    for bits in 1..=16u64 {
+        let b = imgc_jpg_read_bits(mut br, data, 1)
+        code = (code << 1) | b
+        let c = tbl.counts[bits]
+        if c > 0u32 && code >= tbl.first_code[bits] {
+            let diff = code - tbl.first_code[bits]
+            if diff < c {
+                return tbl.symbols[tbl.first_sym[bits] + diff.to_u64()]
+            }
+        }
+    }
+    fail .BadFormat
+}
+
+priv fn imgc_jpg_extend(v: u32, t: u64) -> i32 {
+    if t == 0 { return 0i32 }
+    let half = 1u32 << (t - 1).to_u32()
+    if v < half {
+        v.to_i32() - ((1u32 << t.to_u32()) - 1u32).to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn imgc_jpg_skip_rst(mut br: JpgBitReader, data: [u8]) {
+    br.bits = 0
+    br.nbits = 0
+    br.hit_marker = false
+    while br.pos < data.len() && data[br.pos] == 0xFFu8 {
+        if br.pos + 1 < data.len() && data[br.pos + 1] == 0xFFu8 {
+            br.pos += 1
+            continue
+        }
+        if br.pos + 1 < data.len() && data[br.pos + 1] >= 0xD0u8 && data[br.pos + 1] <= 0xD7u8 {
+            br.pos += 2
+        }
+        break
+    }
+}
+
+@derive(Copy)
+priv struct JpgCompInfo {
+    priv id: u8
+    priv h_samp: u64
+    priv v_samp: u64
+    priv qtable_id: u64
+    priv blocks_w: u64
+    priv blocks_h: u64
+}
+
+priv fn imgc_jpg_decode_baseline_block(
+    mut br: JpgBitReader,
+    data: [u8],
+    dc_tbl: JpgHuffTable,
+    ac_tbl: JpgHuffTable,
+    mut dc_pred: i32,
+    mut coeffs: [i32],
+    blk_off: u64,
+) fails { Error } {
+    let t = imgc_jpg_decode_huff(mut br, data, dc_tbl)?.to_u64()
+    if t > 15 { fail .BadFormat }
+    let diff = if t > 0 { imgc_jpg_extend(imgc_jpg_read_bits(mut br, data, t), t) } else { 0i32 }
+    dc_pred += diff
+    coeffs[blk_off] = dc_pred
+
+    let k: u64 = 1
+    while k < 64 {
+        let rs = imgc_jpg_decode_huff(mut br, data, ac_tbl)?
+        let r = (rs >> 4).to_u64()
+        let s = (rs & 0x0Fu8).to_u64()
+        if s == 0 {
+            if r == 15 {
+                k += 16
+            } else {
+                break
+            }
+        } else {
+            k += r
+            if k >= 64 { fail .BadFormat }
+            let v = imgc_jpg_extend(imgc_jpg_read_bits(mut br, data, s), s)
+            coeffs[blk_off + k] = v
+            k += 1
+        }
+    }
+}
+
+priv fn imgc_jpg_decode_prog_dc_first(
+    mut br: JpgBitReader,
+    data: [u8],
+    dc_tbl: JpgHuffTable,
+    al: u64,
+    mut dc_pred: i32,
+    mut coeffs: [i32],
+    blk_off: u64,
+) fails { Error } {
+    let t = imgc_jpg_decode_huff(mut br, data, dc_tbl)?.to_u64()
+    if t > 15 { fail .BadFormat }
+    let diff = if t > 0 { imgc_jpg_extend(imgc_jpg_read_bits(mut br, data, t), t) } else { 0i32 }
+    dc_pred += diff
+    coeffs[blk_off] = dc_pred << al.to_i32()
+}
+
+priv fn imgc_jpg_decode_prog_dc_refine(
+    mut br: JpgBitReader,
+    data: [u8],
+    al: u64,
+    mut coeffs: [i32],
+    blk_off: u64,
+) {
+    let bit = imgc_jpg_read_bits(mut br, data, 1).to_i32()
+    coeffs[blk_off] = coeffs[blk_off] | (bit << al.to_i32())
+}
+
+priv fn imgc_jpg_decode_prog_ac_first(
+    mut br: JpgBitReader,
+    data: [u8],
+    ac_tbl: JpgHuffTable,
+    ss: u64,
+    se: u64,
+    al: u64,
+    mut eob_run: u64,
+    mut coeffs: [i32],
+    blk_off: u64,
+) fails { Error } {
+    if eob_run > 0 {
+        eob_run -= 1
+        return
+    }
+    let k = ss
+    while k <= se {
+        let rs = imgc_jpg_decode_huff(mut br, data, ac_tbl)?
+        let r = (rs >> 4).to_u64()
+        let s = (rs & 0x0Fu8).to_u64()
+        if s == 0 {
+            if r == 15 {
+                k += 16
+            } else {
+                let extra = if r > 0 { imgc_jpg_read_bits(mut br, data, r).to_u64() } else { 0 }
+                eob_run = (1u64 << r) + extra - 1
+                break
+            }
+        } else {
+            k += r
+            if k > se { fail .BadFormat }
+            let v = imgc_jpg_extend(imgc_jpg_read_bits(mut br, data, s), s)
+            coeffs[blk_off + k] = v << al.to_i32()
+            k += 1
+        }
+    }
+}
+
+priv fn imgc_jpg_refine_nz(
+    mut br: JpgBitReader,
+    data: [u8],
+    plus1: i32,
+    minus1: i32,
+    mut coeffs: [i32],
+    idx: u64,
+) {
+    let cur = coeffs[idx]
+    if cur != 0i32 {
+        let bit = imgc_jpg_read_bits(mut br, data, 1)
+        if bit != 0u32 && (cur & plus1) == 0i32 {
+            coeffs[idx] = if cur > 0i32 { cur + plus1 } else { cur + minus1 }
+        }
+    }
+}
+
+priv fn imgc_jpg_decode_prog_ac_refine(
+    mut br: JpgBitReader,
+    data: [u8],
+    ac_tbl: JpgHuffTable,
+    ss: u64,
+    se: u64,
+    al: u64,
+    mut eob_run: u64,
+    mut coeffs: [i32],
+    blk_off: u64,
+) fails { Error } {
+    let plus1 = 1i32 << al.to_i32()
+    let minus1 = -plus1
+    let k = ss
+    if eob_run == 0 {
+        while k <= se {
+            let rs = imgc_jpg_decode_huff(mut br, data, ac_tbl)?
+            let r = (rs >> 4).to_u64()
+            let s = (rs & 0x0Fu8).to_u64()
+            let new_val: i32 = 0i32
+            if s != 0 {
+                if s != 1 { fail .BadFormat }
+                let sign_bit = imgc_jpg_read_bits(mut br, data, 1)
+                new_val = if sign_bit != 0u32 { plus1 } else { minus1 }
+            } else if r != 15 {
+                let extra = if r > 0 { imgc_jpg_read_bits(mut br, data, r).to_u64() } else { 0 }
+                eob_run = (1u64 << r) + extra
+                break
+            }
+            // Skip `r` zero coefficients, refining any non-zero coefficients passed along the way.
+            let rem_zeros = r
+            while k <= se {
+                if coeffs[blk_off + k] != 0i32 {
+                    imgc_jpg_refine_nz(mut br, data, plus1, minus1, mut coeffs, blk_off + k)
+                } else {
+                    if rem_zeros == 0 { break }
+                    rem_zeros -= 1
+                }
+                k += 1
+            }
+            if new_val != 0i32 {
+                if k > se { fail .BadFormat }
+                coeffs[blk_off + k] = new_val
+            }
+            k += 1
+        }
+    }
+    if eob_run > 0 {
+        while k <= se {
+            if coeffs[blk_off + k] != 0i32 {
+                imgc_jpg_refine_nz(mut br, data, plus1, minus1, mut coeffs, blk_off + k)
+            }
+            k += 1
+        }
+        eob_run -= 1
+    }
+}
+
+priv fn imgc_jpg_idct_8x8(zz_coeffs: [i32], qtable: [u16], mut out_8x8: [u8]) {
+    let block: [f64; 64] = [0.0; 64]
+    for k in 0..64u64 {
+        let nat = IMGC_JPG_ZIGZAG[k]
+        block[nat] = zz_coeffs[k].to_f64() * qtable[k].to_f64()
+    }
+    // Separable 2D IDCT: temp = C^T * block (columns), res = temp * C (rows) -> pixel[y, x] = sum_{u,v} C[u,y] C[v,x] B[u,v]
+    let tmp: [f64; 64] = [0.0; 64]
+    for u in 0..8u64 {
+        for x in 0..8u64 {
+            let sum: f64 = 0.0
+            for v in 0..8u64 {
+                sum += block[u * 8 + v] * IMGC_DCT_COS[v * 8 + x]
+            }
+            tmp[u * 8 + x] = sum
+        }
+    }
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let sum: f64 = 0.0
+            for u in 0..8u64 {
+                sum += IMGC_DCT_COS[u * 8 + y] * tmp[u * 8 + x]
+            }
+            let shifted = (sum + 128.0).round()
+            out_8x8[y * 8 + x] = std.num.clamp(shifted, 0.0, 255.0).to_u8()
+        }
+    }
+}
+
+/// Decodes a baseline (`SOF0`/`SOF1`) or progressive (`SOF2`) JPEG image (grayscale or YCbCr
+/// 4:4:4 / 4:2:2 / 4:2:0) into an NHWC `[H, W, C]` `Tensor` with values in `[0.0, 1.0]`.
+pub fn decode_jpeg(bytes: [u8]) -> Tensor fails { Error } {
+    decode_jpeg_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes a baseline or progressive JPEG image while enforcing `limits` on input bytes,
+/// image pixel count, decompressed buffer size, and final tensor element count.
+pub fn decode_jpeg_limited(bytes: [u8], limits: ParserLimits) -> Tensor fails { Error } {
+    limits.check_input(bytes.len())?
+    if bytes.len() < 4 || bytes[0] != 0xFFu8 || bytes[1] != 0xD8u8 { fail .BadFormat }
+
+    let qtables: [[u16; 64]; 4] = [[1u16; 64]; 4]
+    let qvalid: [bool; 4] = [false; 4]
+    let dc_huff: [JpgHuffTable; 4] = [
+        JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty(),
+    ]
+    let ac_huff: [JpgHuffTable; 4] = [
+        JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty(),
+    ]
+
+    let saw_sof = false
+    let progressive = false
+    let width: u64 = 0
+    let height: u64 = 0
+    let num_comps: u64 = 0
+    let comps: Vec<JpgCompInfo> = []
+    let max_h: u64 = 1
+    let max_v: u64 = 1
+    let mcu_cols: u64 = 0
+    let mcu_rows: u64 = 0
+    let restart_interval: u64 = 0
+    let comp_coeffs: Vec<Vec<i32>> = []
+    let saw_scan = false
+
+    let pos: u64 = 2
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFFu8 { pos += 1 }
+        while pos < bytes.len() && bytes[pos] == 0xFFu8 { pos += 1 }
+        if pos >= bytes.len() { break }
+        let marker = bytes[pos]
+        pos += 1
+        if marker == 0xD9u8 { break } // EOI
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            continue
+        }
+        if bytes.len() - pos < 2 { fail .BadFormat }
+        let seg_len = std.bytes.load_u16_be(bytes, pos).to_u64()
+        if seg_len < 2 || seg_len - 2 > bytes.len() - (pos + 2) { fail .BadFormat }
+        let body_start = pos + 2
+        let body_end = pos + seg_len
+        pos = body_end
+
+        if marker == 0xDBu8 {
+            // DQT
+            let p = body_start
+            while p < body_end {
+                let pq_tq = bytes[p]
+                p += 1
+                let prec = (pq_tq >> 4).to_u64()
+                let tq = (pq_tq & 0x0Fu8).to_u64()
+                if tq >= 4 || (prec != 0 && prec != 1) { fail .BadFormat }
+                let need: u64 = if prec == 0 { 64 } else { 128 }
+                if need > body_end - p { fail .BadFormat }
+                for k in 0..64u64 {
+                    qtables[tq][k] = if prec == 0 {
+                        bytes[p + k].to_u16()
+                    } else {
+                        std.bytes.load_u16_be(bytes, p + k * 2)
+                    }
+                }
+                qvalid[tq] = true
+                p += need
+            }
+        } else if marker == 0xC4u8 {
+            // DHT
+            let p = body_start
+            while p < body_end {
+                let tc_th = bytes[p]
+                p += 1
+                let tc = (tc_th >> 4).to_u64()
+                let th = (tc_th & 0x0Fu8).to_u64()
+                if tc > 1 || th >= 4 || body_end - p < 16 { fail .BadFormat }
+                let counts = bytes[p..p + 16]
+                p += 16
+                let total_syms: u64 = 0
+                for c in counts { total_syms += c.to_u64() }
+                if total_syms > body_end - p { fail .BadFormat }
+                let tbl = imgc_jpg_build_huff(counts, bytes[p..p + total_syms])?
+                p += total_syms
+                if tc == 0 { dc_huff[th] = move tbl } else { ac_huff[th] = move tbl }
+            }
+        } else if marker == 0xDDu8 {
+            // DRI
+            if body_end - body_start != 2 { fail .BadFormat }
+            restart_interval = std.bytes.load_u16_be(bytes, body_start).to_u64()
+        } else if marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8 {
+            // SOF0 (baseline), SOF1 (extended sequential), SOF2 (progressive)
+            if saw_sof || body_end - body_start < 6 { fail .BadFormat }
+            let precision = bytes[body_start]
+            if precision != 8u8 { fail .UnsupportedDType }
+            height = std.bytes.load_u16_be(bytes, body_start + 1).to_u64()
+            width = std.bytes.load_u16_be(bytes, body_start + 3).to_u64()
+            num_comps = bytes[body_start + 5].to_u64()
+            if width == 0 || height == 0 || (num_comps != 1 && num_comps != 3) { fail .BadFormat }
+            limits.check_pixels(width, height)?
+            let _ = limits.checked_shape_elements([height, width, num_comps])?
+            if body_end - body_start != 6 + num_comps * 3 { fail .BadFormat }
+            progressive = marker == 0xC2u8
+            max_h = 1
+            max_v = 1
+            for c in 0..num_comps {
+                let off = body_start + 6 + c * 3
+                let cid = bytes[off]
+                let hv = bytes[off + 1]
+                let hs = (hv >> 4).to_u64()
+                let vs = (hv & 0x0Fu8).to_u64()
+                let qt = bytes[off + 2].to_u64()
+                if hs == 0 || hs > 4 || vs == 0 || vs > 4 || qt >= 4 { fail .BadFormat }
+                if hs > max_h { max_h = hs }
+                if vs > max_v { max_v = vs }
+                comps.push(JpgCompInfo {
+                    id: cid, h_samp: hs, v_samp: vs, qtable_id: qt, blocks_w: 0, blocks_h: 0,
+                })
+            }
+            let mcu_w = max_h * 8
+            let mcu_h = max_v * 8
+            mcu_cols = (width + mcu_w - 1) / mcu_w
+            mcu_rows = (height + mcu_h - 1) / mcu_h
+            let total_coeff_bytes: u64 = 0
+            for c in 0..num_comps {
+                let bw = mcu_cols * comps[c].h_samp
+                let bh = mcu_rows * comps[c].v_samp
+                comps[c].blocks_w = bw
+                comps[c].blocks_h = bh
+                let ncoeffs = limits.checked_shape_elements([bh, bw, 64])?
+                total_coeff_bytes += ncoeffs * 4
+                limits.check_output(total_coeff_bytes)?
+                comp_coeffs.push(Vec.filled(ncoeffs, 0i32))
+            }
+            saw_sof = true
+        } else if marker == 0xDAu8 {
+            // SOS (Start of Scan)
+            if !saw_sof || body_end - body_start < 4 { fail .BadFormat }
+            let ns = bytes[body_start].to_u64()
+            if ns == 0 || ns > num_comps || body_end - body_start != 1 + ns * 2 + 3 { fail .BadFormat }
+            let scan_ci: Vec<u64> = Vec.with_capacity(ns)
+            let scan_dc: Vec<u64> = Vec.with_capacity(ns)
+            let scan_ac: Vec<u64> = Vec.with_capacity(ns)
+            for s in 0..ns {
+                let off = body_start + 1 + s * 2
+                let cid = bytes[off]
+                let td_ta = bytes[off + 1]
+                let td = (td_ta >> 4).to_u64()
+                let ta = (td_ta & 0x0Fu8).to_u64()
+                if td >= 4 || ta >= 4 { fail .BadFormat }
+                let found_c = for ci in 0..num_comps {
+                    if comps[ci].id == cid { break ci }
+                } else {
+                    num_comps
+                }
+                if found_c >= num_comps { fail .BadFormat }
+                scan_ci.push(found_c)
+                scan_dc.push(td)
+                scan_ac.push(ta)
+            }
+            let ss = bytes[body_end - 3].to_u64()
+            let se = bytes[body_end - 2].to_u64()
+            let ah_al = bytes[body_end - 1]
+            let ah = (ah_al >> 4).to_u64()
+            let al = (ah_al & 0x0Fu8).to_u64()
+            if ss > se || se >= 64 { fail .BadFormat }
+
+            let br = JpgBitReader.new(pos)
+            let dc_preds: [i32; 4] = [0i32; 4]
+            let eob_run: u64 = 0
+            let mcu_count: u64 = 0
+
+            if !progressive {
+                if ns == 1 {
+                    let ci = scan_ci[0]
+                    let bw = (width * comps[ci].h_samp + max_h - 1) / max_h
+                    let bw_blk = (bw + 7) / 8
+                    let bh = (height * comps[ci].v_samp + max_v - 1) / max_v
+                    let bh_blk = (bh + 7) / 8
+                    let row_stride = comps[ci].blocks_w
+                    let dc_t = dc_huff[scan_dc[0]]
+                    let ac_t = ac_huff[scan_ac[0]]
+                    for by in 0..bh_blk {
+                        for bx in 0..bw_blk {
+                            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                                imgc_jpg_skip_rst(mut br, bytes)
+                                dc_preds[0] = 0i32
+                            }
+                            let blk_off = (by * row_stride + bx) * 64
+                            imgc_jpg_decode_baseline_block(
+                                mut br, bytes, dc_t, ac_t, mut dc_preds[0], mut comp_coeffs[ci].view_of_mut(), blk_off,
+                            )?
+                            mcu_count += 1
+                        }
+                    }
+                } else {
+                    for my in 0..mcu_rows {
+                        for mx in 0..mcu_cols {
+                            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                                imgc_jpg_skip_rst(mut br, bytes)
+                                for s in 0..ns { dc_preds[s] = 0i32 }
+                            }
+                            for s in 0..ns {
+                                let ci = scan_ci[s]
+                                let hs = comps[ci].h_samp
+                                let vs = comps[ci].v_samp
+                                let row_stride = comps[ci].blocks_w
+                                let dc_t = dc_huff[scan_dc[s]]
+                                let ac_t = ac_huff[scan_ac[s]]
+                                for v in 0..vs {
+                                    for h in 0..hs {
+                                        let by = my * vs + v
+                                        let bx = mx * hs + h
+                                        let blk_off = (by * row_stride + bx) * 64
+                                        imgc_jpg_decode_baseline_block(
+                                            mut br,
+                                            bytes,
+                                            dc_t,
+                                            ac_t,
+                                            mut dc_preds[s],
+                                            mut comp_coeffs[ci].view_of_mut(),
+                                            blk_off,
+                                        )?
+                                    }
+                                }
+                            }
+                            mcu_count += 1
+                        }
+                    }
+                }
+            } else {
+                // Progressive scan (SOF2): DC or AC, first or successive refinement.
+                let is_dc = ss == 0 && se == 0
+                if !is_dc && (ss == 0 || ns != 1) { fail .BadFormat }
+                if ns == 1 {
+                    let ci = scan_ci[0]
+                    let cw = (width * comps[ci].h_samp + max_h - 1) / max_h
+                    let ch = (height * comps[ci].v_samp + max_v - 1) / max_v
+                    let bw_blk = (cw + 7) / 8
+                    let bh_blk = (ch + 7) / 8
+                    let row_stride = comps[ci].blocks_w
+                    let dc_t = dc_huff[scan_dc[0]]
+                    let ac_t = ac_huff[scan_ac[0]]
+                    for by in 0..bh_blk {
+                        for bx in 0..bw_blk {
+                            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                                imgc_jpg_skip_rst(mut br, bytes)
+                                dc_preds[0] = 0i32
+                                eob_run = 0
+                            }
+                            let blk_off = (by * row_stride + bx) * 64
+                            if is_dc {
+                                if ah == 0 {
+                                    imgc_jpg_decode_prog_dc_first(
+                                        mut br, bytes, dc_t, al, mut dc_preds[0], mut comp_coeffs[ci].view_of_mut(), blk_off,
+                                    )?
+                                } else {
+                                    imgc_jpg_decode_prog_dc_refine(
+                                        mut br, bytes, al, mut comp_coeffs[ci].view_of_mut(), blk_off,
+                                    )
+                                }
+                            } else if ah == 0 {
+                                imgc_jpg_decode_prog_ac_first(
+                                    mut br, bytes, ac_t, ss, se, al, mut eob_run, mut comp_coeffs[ci].view_of_mut(), blk_off,
+                                )?
+                            } else {
+                                imgc_jpg_decode_prog_ac_refine(
+                                    mut br, bytes, ac_t, ss, se, al, mut eob_run, mut comp_coeffs[ci].view_of_mut(), blk_off,
+                                )?
+                            }
+                            mcu_count += 1
+                        }
+                    }
+                } else {
+                    for my in 0..mcu_rows {
+                        for mx in 0..mcu_cols {
+                            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                                imgc_jpg_skip_rst(mut br, bytes)
+                                for s in 0..ns { dc_preds[s] = 0i32 }
+                            }
+                            for s in 0..ns {
+                                let ci = scan_ci[s]
+                                let hs = comps[ci].h_samp
+                                let vs = comps[ci].v_samp
+                                let row_stride = comps[ci].blocks_w
+                                let dc_t = dc_huff[scan_dc[s]]
+                                for v in 0..vs {
+                                    for h in 0..hs {
+                                        let by = my * vs + v
+                                        let bx = mx * hs + h
+                                        let blk_off = (by * row_stride + bx) * 64
+                                        if ah == 0 {
+                                            imgc_jpg_decode_prog_dc_first(
+                                                mut br,
+                                                bytes,
+                                                dc_t,
+                                                al,
+                                                mut dc_preds[s],
+                                                mut comp_coeffs[ci].view_of_mut(),
+                                                blk_off,
+                                            )?
+                                        } else {
+                                            imgc_jpg_decode_prog_dc_refine(
+                                                mut br,
+                                                bytes,
+                                                al,
+                                                mut comp_coeffs[ci].view_of_mut(),
+                                                blk_off,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            mcu_count += 1
+                        }
+                    }
+                }
+            }
+            saw_scan = true
+            pos = br.pos
+        }
+    }
+
+    if !saw_sof || !saw_scan { fail .BadFormat }
+
+    // Reconstruct spatial planes via 8x8 IDCT.
+    let planes: Vec<Vec<u8>> = Vec.with_capacity(num_comps)
+    for c in 0..num_comps {
+        let qt_id = comps[c].qtable_id
+        if !qvalid[qt_id] { fail .BadFormat }
+        let pw = comps[c].blocks_w * 8
+        let ph = comps[c].blocks_h * 8
+        let plane = Vec.filled(pw * ph, 0u8)
+        let blk_px: [u8; 64] = [0u8; 64]
+        for by in 0..comps[c].blocks_h {
+            for bx in 0..comps[c].blocks_w {
+                let off = (by * comps[c].blocks_w + bx) * 64
+                imgc_jpg_idct_8x8(
+                    comp_coeffs[c].view_of()[off..off + 64],
+                    qtables[qt_id],
+                    mut blk_px,
+                )
+                for dy in 0..8u64 {
+                    let row_start = (by * 8 + dy) * pw + bx * 8
+                    for dx in 0..8u64 {
+                        plane[row_start + dx] = blk_px[dy * 8 + dx]
+                    }
+                }
+            }
+        }
+        planes.push(move plane)
+    }
+
+    let total_elems = limits.checked_shape_elements([height, width, num_comps])?
+    let out = Vec.filled(total_elems, 0.0f32)
+    let dst = out.view_of_mut()
+    if num_comps == 1 {
+        let pw = comps[0].blocks_w * 8
+        for y in 0..height {
+            for x in 0..width {
+                dst[y * width + x] = IMG_U8_TO_F32[planes[0][y * pw + x].to_u64()]
+            }
+        }
+    } else {
+        let pw0 = comps[0].blocks_w * 8
+        let pw1 = comps[1].blocks_w * 8
+        let pw2 = comps[2].blocks_w * 8
+        let h0 = comps[0].h_samp
+        let v0 = comps[0].v_samp
+        let h1 = comps[1].h_samp
+        let v1 = comps[1].v_samp
+        let h2 = comps[2].h_samp
+        let v2 = comps[2].v_samp
+        for y in 0..height {
+            let y0 = (y * v0) / max_v
+            let y1 = (y * v1) / max_v
+            let y2 = (y * v2) / max_v
+            for x in 0..width {
+                let x0 = (x * h0) / max_h
+                let x1 = (x * h1) / max_h
+                let x2 = (x * h2) / max_h
+                let yy = planes[0][y0 * pw0 + x0].to_f64()
+                let cb = planes[1][y1 * pw1 + x1].to_f64() - 128.0
+                let cr = planes[2][y2 * pw2 + x2].to_f64() - 128.0
+                let r = std.num.clamp((yy + 1.402 * cr).round(), 0.0, 255.0).to_u64()
+                let g = std.num.clamp((yy - 0.344136 * cb - 0.714136 * cr).round(), 0.0, 255.0).to_u64()
+                let b = std.num.clamp((yy + 1.772 * cb).round(), 0.0, 255.0).to_u64()
+                let dp = (y * width + x) * 3
+                dst[dp] = IMG_U8_TO_F32[r]
+                dst[dp + 1] = IMG_U8_TO_F32[g]
+                dst[dp + 2] = IMG_U8_TO_F32[b]
+            }
+        }
+    }
+    Tensor.from_vec([height, width, num_comps], move out)?
+}
+
+// --- Baseline 4:4:4 JPEG Encoder (Annex K standard tables) ---
+
+priv const IMGC_JPG_STD_Q_LUMA: [u8; 64] = [
+    16u8, 11u8, 10u8, 16u8, 24u8, 40u8, 51u8, 61u8,
+    12u8, 12u8, 14u8, 19u8, 26u8, 58u8, 60u8, 55u8,
+    14u8, 13u8, 16u8, 24u8, 40u8, 57u8, 69u8, 56u8,
+    14u8, 17u8, 22u8, 29u8, 51u8, 87u8, 80u8, 62u8,
+    18u8, 22u8, 37u8, 56u8, 68u8, 109u8, 103u8, 77u8,
+    24u8, 35u8, 55u8, 64u8, 81u8, 104u8, 113u8, 92u8,
+    49u8, 64u8, 78u8, 87u8, 103u8, 121u8, 120u8, 101u8,
+    72u8, 92u8, 95u8, 98u8, 112u8, 100u8, 103u8, 99u8,
+]
+
+priv const IMGC_JPG_STD_Q_CHROMA: [u8; 64] = [
+    17u8, 18u8, 24u8, 47u8, 99u8, 99u8, 99u8, 99u8,
+    18u8, 21u8, 26u8, 66u8, 99u8, 99u8, 99u8, 99u8,
+    24u8, 26u8, 56u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    47u8, 66u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+    99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8,
+]
+
+priv const IMGC_JPG_DC_LUMA_BITS: [u8; 16] = [
+    0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const IMGC_JPG_DC_LUMA_VALS: [u8; 12] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8,
+]
+priv const IMGC_JPG_AC_LUMA_BITS: [u8; 16] = [
+    0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8,
+]
+priv const IMGC_JPG_AC_LUMA_VALS: [u8; 162] = [
+    0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x04u8, 0x11u8, 0x05u8, 0x12u8, 0x21u8, 0x31u8, 0x41u8, 0x06u8, 0x13u8, 0x51u8, 0x61u8, 0x07u8,
+    0x22u8, 0x71u8, 0x14u8, 0x32u8, 0x81u8, 0x91u8, 0xA1u8, 0x08u8, 0x23u8, 0x42u8, 0xB1u8, 0xC1u8, 0x15u8, 0x52u8, 0xD1u8, 0xF0u8,
+    0x24u8, 0x33u8, 0x62u8, 0x72u8, 0x82u8, 0x09u8, 0x0Au8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1Au8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+    0x29u8, 0x2Au8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3Au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8,
+    0x4Au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8, 0x5Au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8,
+    0x6Au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7Au8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8,
+    0x8Au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8, 0x99u8, 0x9Au8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8,
+    0xA8u8, 0xA9u8, 0xAAu8, 0xB2u8, 0xB3u8, 0xB4u8, 0xB5u8, 0xB6u8, 0xB7u8, 0xB8u8, 0xB9u8, 0xBAu8, 0xC2u8, 0xC3u8, 0xC4u8, 0xC5u8,
+    0xC6u8, 0xC7u8, 0xC8u8, 0xC9u8, 0xCAu8, 0xD2u8, 0xD3u8, 0xD4u8, 0xD5u8, 0xD6u8, 0xD7u8, 0xD8u8, 0xD9u8, 0xDAu8, 0xE1u8, 0xE2u8,
+    0xE3u8, 0xE4u8, 0xE5u8, 0xE6u8, 0xE7u8, 0xE8u8, 0xE9u8, 0xEAu8, 0xF1u8, 0xF2u8, 0xF3u8, 0xF4u8, 0xF5u8, 0xF6u8, 0xF7u8, 0xF8u8,
+    0xF9u8, 0xFAu8,
+]
+
+@derive(Copy)
+priv struct JpgBitWriter {
+    priv bits: u64
+    priv nbits: u64
+}
+
+priv fn imgc_jpg_write_bits(mut bw: JpgBitWriter, mut out: Vec<u8>, val: u32, n: u64) {
+    if n == 0 { return }
+    let mask = (1u64 << n) - 1u64
+    bw.bits = (bw.bits << n) | (val.to_u64() & mask)
+    bw.nbits += n
+    while bw.nbits >= 8 {
+        bw.nbits -= 8
+        let byte = ((bw.bits >> bw.nbits) & 0xFFu64).to_u8()
+        out.push_byte(byte)
+        if byte == 0xFFu8 { out.push_byte(0x00u8) }
+    }
+}
+
+priv fn imgc_jpg_flush_bits(mut bw: JpgBitWriter, mut out: Vec<u8>) {
+    if bw.nbits > 0 {
+        let pad = 8 - bw.nbits
+        imgc_jpg_write_bits(mut bw, mut out, ((1u64 << pad) - 1u64).to_u32(), pad)
+    }
+}
+
+priv fn imgc_jpg_build_enc_table(bits16: [u8], vals: [u8]) -> ([u32; 256], [u8; 256]) {
+    let codes: [u32; 256] = [0u32; 256]
+    let lens: [u8; 256] = [0u8; 256]
+    let code: u32 = 0u32
+    let vi: u64 = 0
+    for b in 1..=16u64 {
+        let cnt = bits16[b - 1].to_u64()
+        for _ in 0..cnt {
+            let sym = vals[vi].to_u64()
+            codes[sym] = code
+            lens[sym] = b.to_u8()
+            code += 1u32
+            vi += 1
+        }
+        code = code << 1
+    }
+    (codes, lens)
+}
+
+priv fn imgc_jpg_category(v: i32) -> (u64, u32) {
+    if v == 0i32 { return (0, 0u32) }
+    let mag = if v < 0i32 { (-v).to_u32() } else { v.to_u32() }
+    let cat: u64 = 0
+    let t = mag
+    while t > 0u32 {
+        t = t >> 1
+        cat += 1
+    }
+    let enc = if v < 0i32 { ((1u32 << cat.to_u32()) - 1u32) - mag } else { mag }
+    (cat, enc)
+}
+
+priv fn imgc_jpg_fdct_8x8(pixels_8x8: [f64], qtable_zz: [u8], mut out_zz: [i32]) {
+    let tmp: [f64; 64] = [0.0; 64]
+    for y in 0..8u64 {
+        for v in 0..8u64 {
+            let sum: f64 = 0.0
+            for x in 0..8u64 {
+                sum += pixels_8x8[y * 8 + x] * IMGC_DCT_COS[v * 8 + x]
+            }
+            tmp[y * 8 + v] = sum
+        }
+    }
+    let dct: [f64; 64] = [0.0; 64]
+    for u in 0..8u64 {
+        for v in 0..8u64 {
+            let sum: f64 = 0.0
+            for y in 0..8u64 {
+                sum += IMGC_DCT_COS[u * 8 + y] * tmp[y * 8 + v]
+            }
+            dct[u * 8 + v] = sum
+        }
+    }
+    for k in 0..64u64 {
+        let nat = IMGC_JPG_ZIGZAG[k]
+        let q = qtable_zz[k].to_f64()
+        out_zz[k] = (dct[nat] / q).round().to_i32()
+    }
+}
+
+priv fn imgc_jpg_encode_block(
+    mut bw: JpgBitWriter,
+    mut out: Vec<u8>,
+    zz: [i32],
+    mut dc_pred: i32,
+    dc_codes: [u32; 256],
+    dc_lens: [u8; 256],
+    ac_codes: [u32; 256],
+    ac_lens: [u8; 256],
+) {
+    let diff = zz[0] - dc_pred
+    dc_pred = zz[0]
+    let (dcat, dbits) = imgc_jpg_category(diff)
+    imgc_jpg_write_bits(mut bw, mut out, dc_codes[dcat], dc_lens[dcat].to_u64())
+    imgc_jpg_write_bits(mut bw, mut out, dbits, dcat)
+
+    let last_nz: u64 = 0
+    for k in 1..64u64 {
+        if zz[k] != 0i32 { last_nz = k }
+    }
+    let zero_run: u64 = 0
+    for k in 1..=last_nz {
+        if zz[k] == 0i32 {
+            zero_run += 1
+            if zero_run == 16 {
+                imgc_jpg_write_bits(mut bw, mut out, ac_codes[0xF0], ac_lens[0xF0].to_u64())
+                zero_run = 0
+            }
+        } else {
+            let (cat, bits) = imgc_jpg_category(zz[k])
+            let sym = (zero_run << 4) | cat
+            imgc_jpg_write_bits(mut bw, mut out, ac_codes[sym], ac_lens[sym].to_u64())
+            imgc_jpg_write_bits(mut bw, mut out, bits, cat)
+            zero_run = 0
+        }
+    }
+    if last_nz < 63 {
+        imgc_jpg_write_bits(mut bw, mut out, ac_codes[0], ac_lens[0].to_u64())
+    }
+}
+
+/// Encodes an NHWC `[H, W, 1]` or `[H, W, 3]` `Tensor` (values in `[0, 1]`) as a baseline 4:4:4 JPEG
+/// with `quality` in `1..=100`.
+pub fn encode_jpeg(img: Tensor, quality: u8) -> Vec<u8> fails { Error } {
+    if img.rank() != 3 { fail .RankMismatch { expected: 3, actual: img.rank() } }
+    let h = img.shape()[0]
+    let w = img.shape()[1]
+    let c = img.shape()[2]
+    if (c != 1 && c != 3) || h == 0 || w == 0 || h > 65535 || w > 65535 {
+        fail .IncompatibleShapes
+    }
+    if quality == 0u8 || quality > 100u8 { fail .InvalidHyperparameter }
+    let data = img.data()
+    if !all_finite_simd(data) { fail .NonFinite }
+
+    let q_scale: u64 = if quality < 50u8 {
+        5000 / quality.to_u64()
+    } else {
+        200 - quality.to_u64() * 2
+    }
+    let qluma: [u8; 64] = [1u8; 64]
+    let qchroma: [u8; 64] = [1u8; 64]
+    for k in 0..64u64 {
+        let nat = IMGC_JPG_ZIGZAG[k]
+        let ql = (IMGC_JPG_STD_Q_LUMA[nat].to_u64() * q_scale + 50) / 100
+        let qc = (IMGC_JPG_STD_Q_CHROMA[nat].to_u64() * q_scale + 50) / 100
+        qluma[k] = std.num.clamp(ql, 1u64, 255u64).to_u8()
+        qchroma[k] = std.num.clamp(qc, 1u64, 255u64).to_u8()
+    }
+
+    let (dc_codes, dc_lens) = imgc_jpg_build_enc_table(IMGC_JPG_DC_LUMA_BITS, IMGC_JPG_DC_LUMA_VALS)
+    let (ac_codes, ac_lens) = imgc_jpg_build_enc_table(IMGC_JPG_AC_LUMA_BITS, IMGC_JPG_AC_LUMA_VALS)
+
+    let out: Vec<u8> = Vec.with_capacity(1024 + w * h)
+    // SOI
+    out.push_byte(0xFFu8)
+    out.push_byte(0xD8u8)
+    // DQT 0 (Luma) & DQT 1 (Chroma)
+    out.push_bytes([0xFFu8, 0xDBu8, 0x00u8, 67u8, 0x00u8])
+    out.push_bytes(qluma)
+    if c == 3 {
+        out.push_bytes([0xFFu8, 0xDBu8, 0x00u8, 67u8, 0x01u8])
+        out.push_bytes(qchroma)
+    }
+    // SOF0
+    let sof_len = (8 + c * 3).to_u16()
+    out.push_bytes([0xFFu8, 0xC0u8])
+    out.push_u16_be(sof_len)
+    out.push_byte(8u8)
+    out.push_u16_be(h.to_u16())
+    out.push_u16_be(w.to_u16())
+    out.push_byte(c.to_u8())
+    if c == 1 {
+        out.push_bytes([1u8, 0x11u8, 0u8])
+    } else {
+        out.push_bytes([1u8, 0x11u8, 0u8, 2u8, 0x11u8, 1u8, 3u8, 0x11u8, 1u8])
+    }
+    // DHT DC 0 & AC 0
+    out.push_bytes([0xFFu8, 0xC4u8])
+    out.push_u16_be(31u16)
+    out.push_byte(0x00u8)
+    out.push_bytes(IMGC_JPG_DC_LUMA_BITS)
+    out.push_bytes(IMGC_JPG_DC_LUMA_VALS)
+    out.push_bytes([0xFFu8, 0xC4u8])
+    out.push_u16_be(181u16)
+    out.push_byte(0x10u8)
+    out.push_bytes(IMGC_JPG_AC_LUMA_BITS)
+    out.push_bytes(IMGC_JPG_AC_LUMA_VALS)
+    // SOS
+    out.push_bytes([0xFFu8, 0xDAu8])
+    out.push_u16_be((6 + c * 2).to_u16())
+    out.push_byte(c.to_u8())
+    for ci in 0..c {
+        out.push_byte((ci + 1).to_u8())
+        out.push_byte(0x00u8)
+    }
+    out.push_bytes([0u8, 63u8, 0u8])
+
+    let bw = JpgBitWriter { bits: 0, nbits: 0 }
+    let dc_preds: [i32; 3] = [0i32; 3]
+    let by_cnt = (h + 7) / 8
+    let bx_cnt = (w + 7) / 8
+    let blk_y: [f64; 64] = [0.0; 64]
+    let blk_cb: [f64; 64] = [0.0; 64]
+    let blk_cr: [f64; 64] = [0.0; 64]
+    let zz: [i32; 64] = [0i32; 64]
+
+    for by in 0..by_cnt {
+        for bx in 0..bx_cnt {
+            if c == 1 {
+                for dy in 0..8u64 {
+                    let py = std.num.min(by * 8 + dy, h - 1)
+                    for dx in 0..8u64 {
+                        let px = std.num.min(bx * 8 + dx, w - 1)
+                        let v = std.num.clamp(data[py * w + px].to_f64(), 0.0, 1.0) * 255.0
+                        blk_y[dy * 8 + dx] = v - 128.0
+                    }
+                }
+                imgc_jpg_fdct_8x8(blk_y, qluma, mut zz)
+                imgc_jpg_encode_block(mut bw, mut out, zz, mut dc_preds[0], dc_codes, dc_lens, ac_codes, ac_lens)
+            } else {
+                for dy in 0..8u64 {
+                    let py = std.num.min(by * 8 + dy, h - 1)
+                    for dx in 0..8u64 {
+                        let px = std.num.min(bx * 8 + dx, w - 1)
+                        let base = (py * w + px) * 3
+                        let r = std.num.clamp(data[base].to_f64(), 0.0, 1.0) * 255.0
+                        let g = std.num.clamp(data[base + 1].to_f64(), 0.0, 1.0) * 255.0
+                        let b = std.num.clamp(data[base + 2].to_f64(), 0.0, 1.0) * 255.0
+                        blk_y[dy * 8 + dx] = (0.299 * r + 0.587 * g + 0.114 * b) - 128.0
+                        blk_cb[dy * 8 + dx] = -0.168736 * r - 0.331264 * g + 0.5 * b
+                        blk_cr[dy * 8 + dx] = 0.5 * r - 0.418688 * g - 0.081312 * b
+                    }
+                }
+                imgc_jpg_fdct_8x8(blk_y, qluma, mut zz)
+                imgc_jpg_encode_block(mut bw, mut out, zz, mut dc_preds[0], dc_codes, dc_lens, ac_codes, ac_lens)
+                imgc_jpg_fdct_8x8(blk_cb, qchroma, mut zz)
+                imgc_jpg_encode_block(mut bw, mut out, zz, mut dc_preds[1], dc_codes, dc_lens, ac_codes, ac_lens)
+                imgc_jpg_fdct_8x8(blk_cr, qchroma, mut zz)
+                imgc_jpg_encode_block(mut bw, mut out, zz, mut dc_preds[2], dc_codes, dc_lens, ac_codes, ac_lens)
+            }
+        }
+    }
+    imgc_jpg_flush_bits(mut bw, mut out)
+    out.push_bytes([0xFFu8, 0xD9u8])
+    out
+}
+
+// =========================================================================
+// 2. Pure-Blood GIF (GIF87a/GIF89a) LZW Decoder & Encoder
+// =========================================================================
+
+priv fn imgc_gif_lzw_decode(
+    data: [u8],
+    min_code_size: u64,
+    expected_pixels: u64,
+    limits: ParserLimits,
+) -> Vec<u8> fails { Error } {
+    if min_code_size < 2 || min_code_size > 8 { fail .BadFormat }
+    limits.check_output(expected_pixels)?
+    let clear_code = 1u64 << min_code_size
+    let eoi_code = clear_code + 1
+    let code_size = min_code_size + 1
+    let next_code = eoi_code + 1
+
+    let prefix: [u16; 4096] = [0u16; 4096]
+    let suffix: [u8; 4096] = [0u8; 4096]
+    let stack: [u8; 4096] = [0u8; 4096]
+    for i in 0..clear_code { suffix[i] = i.to_u8() }
+
+    let out: Vec<u8> = Vec.with_capacity(expected_pixels)
+    let bit_buf: u64 = 0
+    let bit_cnt: u64 = 0
+    let byte_pos: u64 = 0
+    let prev_code: Option<u64> = .None
+    let first_byte: u8 = 0u8
+
+    while out.len() < expected_pixels {
+        while bit_cnt < code_size {
+            if byte_pos >= data.len() { break }
+            bit_buf = bit_buf | (data[byte_pos].to_u64() << bit_cnt)
+            byte_pos += 1
+            bit_cnt += 8
+        }
+        if bit_cnt < code_size { break }
+        let code = bit_buf & ((1u64 << code_size) - 1u64)
+        bit_buf = bit_buf >> code_size
+        bit_cnt -= code_size
+
+        if code == clear_code {
+            code_size = min_code_size + 1
+            next_code = eoi_code + 1
+            prev_code = .None
+            continue
+        }
+        if code == eoi_code { break }
+
+        let sp: u64 = 0
+        let cur = code
+        if cur >= next_code {
+            if cur > next_code { fail .BadFormat }
+            let .Some(pc) = prev_code else { fail .BadFormat }
+            stack[sp] = first_byte
+            sp += 1
+            cur = pc
+        }
+        while cur >= clear_code {
+            if sp >= 4096 { fail .BadFormat }
+            stack[sp] = suffix[cur]
+            sp += 1
+            cur = prefix[cur].to_u64()
+        }
+        first_byte = suffix[cur]
+        if sp >= 4096 { fail .BadFormat }
+        stack[sp] = first_byte
+        sp += 1
+
+        while sp > 0 && out.len() < expected_pixels {
+            sp -= 1
+            out.push_byte(stack[sp])
+        }
+
+        if prev_code is .Some(pc) {
+            if next_code < 4096 {
+                prefix[next_code] = pc.to_u16()
+                suffix[next_code] = first_byte
+                next_code += 1
+                if next_code == (1u64 << code_size) && code_size < 12 {
+                    code_size += 1
+                }
+            }
+        }
+        prev_code = .Some(code)
+    }
+    if out.len() != expected_pixels { fail .BadFormat }
+    out
+}
+
+priv fn imgc_gif_read_subblocks(bytes: [u8], mut pos: u64, limits: ParserLimits) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    loop {
+        if pos >= bytes.len() { fail .BadFormat }
+        let blen = bytes[pos].to_u64()
+        pos += 1
+        if blen == 0 { break }
+        if blen > bytes.len() - pos { fail .BadFormat }
+        limits.check_output(out.len() + blen)?
+        out.push_bytes(bytes[pos..pos + blen])
+        pos += blen
+    }
+    out
+}
+
+/// Decodes all frames of a GIF87a/GIF89a image into a 4D `[T, H, W, C]` `Tensor` (`C = 3` or `4`
+/// when transparency is used) with values in `[0.0, 1.0]`.
+pub fn decode_gif_frames(bytes: [u8]) -> Tensor fails { Error } {
+    decode_gif_frames_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes all frames of a GIF87a/GIF89a image while enforcing `limits`.
+pub fn decode_gif_frames_limited(bytes: [u8], limits: ParserLimits) -> Tensor fails { Error } {
+    limits.check_input(bytes.len())?
+    if bytes.len() < 14 { fail .BadFormat }
+    if bytes[0] != 71u8 || bytes[1] != 73u8 || bytes[2] != 70u8 || bytes[3] != 56u8
+        || (bytes[4] != 55u8 && bytes[4] != 57u8) || bytes[5] != 97u8
+    {
+        fail .BadFormat
+    }
+    let width = std.bytes.load_u16_le(bytes, 6).to_u64()
+    let height = std.bytes.load_u16_le(bytes, 8).to_u64()
+    if width == 0 || height == 0 { fail .BadFormat }
+    limits.check_pixels(width, height)?
+    let packed = bytes[10]
+    let has_gct = (packed & 0x80u8) != 0u8
+    let gct_count = 1u64 << ((packed & 0x07u8).to_u64() + 1)
+    let pos: u64 = 13
+
+    let gct: Vec<u8> = []
+    if has_gct {
+        let gbytes = gct_count * 3
+        if gbytes > bytes.len() - pos { fail .BadFormat }
+        gct = bytes[pos..pos + gbytes].to_vec()
+        pos += gbytes
+    }
+
+    let canvas = Vec.filled(width * height * 4, 0u8)
+    let any_alpha = false
+    let frames_rgba: Vec<Vec<u8>> = []
+    let trans_idx: Option<u8> = .None
+    let disposal: u8 = 0u8
+
+    while pos < bytes.len() {
+        let tag = bytes[pos]
+        pos += 1
+        if tag == 0x3Bu8 { break } // Trailer
+        if tag == 0x21u8 {
+            // Extension block
+            if pos >= bytes.len() { fail .BadFormat }
+            let label = bytes[pos]
+            pos += 1
+            if label == 0xF9u8 {
+                // Graphics Control Extension
+                if bytes.len() - pos < 6 || bytes[pos] != 4u8 { fail .BadFormat }
+                let gflags = bytes[pos + 1]
+                disposal = (gflags >> 2) & 0x07u8
+                let has_trans = (gflags & 0x01u8) != 0u8
+                trans_idx = if has_trans { .Some(bytes[pos + 4]) } else { .None }
+                if has_trans { any_alpha = true }
+                pos += 5
+                if pos < bytes.len() && bytes[pos] == 0u8 { pos += 1 }
+            } else {
+                let _ = imgc_gif_read_subblocks(bytes, mut pos, limits)?
+            }
+        } else if tag == 0x2Cu8 {
+            // Image Descriptor
+            if bytes.len() - pos < 10 { fail .BadFormat }
+            let left = std.bytes.load_u16_le(bytes, pos).to_u64()
+            let top = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+            let iw = std.bytes.load_u16_le(bytes, pos + 4).to_u64()
+            let ih = std.bytes.load_u16_le(bytes, pos + 6).to_u64()
+            let iflags = bytes[pos + 8]
+            pos += 9
+            if iw == 0 || ih == 0 || left + iw > width || top + ih > height { fail .BadFormat }
+            let has_lct = (iflags & 0x80u8) != 0u8
+            let interlaced = (iflags & 0x40u8) != 0u8
+            let lct_count = 1u64 << ((iflags & 0x07u8).to_u64() + 1)
+
+            let lct: Vec<u8> = []
+            if has_lct {
+                let lbytes = lct_count * 3
+                if lbytes > bytes.len() - pos { fail .BadFormat }
+                lct = bytes[pos..pos + lbytes].to_vec()
+                pos += lbytes
+            }
+            let pal = if has_lct { lct.view_of() } else { gct.view_of() }
+            let pal_entries = pal.len() / 3
+            if pal_entries == 0 { fail .BadFormat }
+
+            if pos >= bytes.len() { fail .BadFormat }
+            let min_cs = bytes[pos].to_u64()
+            pos += 1
+            let lzw_bytes = imgc_gif_read_subblocks(bytes, mut pos, limits)?
+            let indices = imgc_gif_lzw_decode(lzw_bytes, min_cs, iw * ih, limits)?
+
+            let prev_canvas = if disposal == 3u8 { canvas.clone() } else { [] }
+            let starts: [u64; 4] = [0, 4, 2, 1]
+            let steps: [u64; 4] = [8, 8, 4, 2]
+            let src_row: u64 = 0
+            if interlaced {
+                for pass in 0..4u64 {
+                    let y = starts[pass]
+                    while y < ih {
+                        for x in 0..iw {
+                            let ci = indices[src_row * iw + x]
+                            if trans_idx is .Some(ti) && ci == ti { continue }
+                            let cu = ci.to_u64()
+                            if cu < pal_entries {
+                                let dst = ((top + y) * width + (left + x)) * 4
+                                canvas[dst] = pal[cu * 3]
+                                canvas[dst + 1] = pal[cu * 3 + 1]
+                                canvas[dst + 2] = pal[cu * 3 + 2]
+                                canvas[dst + 3] = 255u8
+                            }
+                        }
+                        src_row += 1
+                        y += steps[pass]
+                    }
+                }
+            } else {
+                for y in 0..ih {
+                    for x in 0..iw {
+                        let ci = indices[y * iw + x]
+                        if trans_idx is .Some(ti) && ci == ti { continue }
+                        let cu = ci.to_u64()
+                        if cu < pal_entries {
+                            let dst = ((top + y) * width + (left + x)) * 4
+                            canvas[dst] = pal[cu * 3]
+                            canvas[dst + 1] = pal[cu * 3 + 1]
+                            canvas[dst + 2] = pal[cu * 3 + 2]
+                            canvas[dst + 3] = 255u8
+                        }
+                    }
+                }
+            }
+
+            let total_frames = frames_rgba.len() + 1
+            let _ = limits.checked_shape_elements([total_frames, height, width, 4])?
+            frames_rgba.push(canvas.clone())
+
+            if disposal == 2u8 {
+                for y in top..top + ih {
+                    for x in left..left + iw {
+                        let dst = (y * width + x) * 4
+                        canvas[dst] = 0u8
+                        canvas[dst + 1] = 0u8
+                        canvas[dst + 2] = 0u8
+                        canvas[dst + 3] = 0u8
+                    }
+                }
+            } else if disposal == 3u8 {
+                canvas = move prev_canvas
+            }
+            trans_idx = .None
+            disposal = 0u8
+        } else {
+            fail .BadFormat
+        }
+    }
+
+    if frames_rgba.is_empty() { fail .BadFormat }
+    let t = frames_rgba.len()
+    let ch: u64 = if any_alpha { 4 } else { 3 }
+    let total_elems = limits.checked_shape_elements([t, height, width, ch])?
+    let out = Vec.filled(total_elems, 0.0f32)
+    let dst = out.view_of_mut()
+    let dp: u64 = 0
+    for f in frames_rgba {
+        let pixels = width * height
+        if ch == 4 {
+            for p in 0..pixels {
+                dst[dp] = IMG_U8_TO_F32[f[p * 4].to_u64()]
+                dst[dp + 1] = IMG_U8_TO_F32[f[p * 4 + 1].to_u64()]
+                dst[dp + 2] = IMG_U8_TO_F32[f[p * 4 + 2].to_u64()]
+                dst[dp + 3] = IMG_U8_TO_F32[f[p * 4 + 3].to_u64()]
+                dp += 4
+            }
+        } else {
+            for p in 0..pixels {
+                dst[dp] = IMG_U8_TO_F32[f[p * 4].to_u64()]
+                dst[dp + 1] = IMG_U8_TO_F32[f[p * 4 + 1].to_u64()]
+                dst[dp + 2] = IMG_U8_TO_F32[f[p * 4 + 2].to_u64()]
+                dp += 3
+            }
+        }
+    }
+    Tensor.from_vec([t, height, width, ch], move out)?
+}
+
+/// Decodes the first frame of a GIF87a/GIF89a image into an NHWC `[H, W, C]` `Tensor` in `[0, 1]`.
+pub fn decode_gif(bytes: [u8]) -> Tensor fails { Error } {
+    decode_gif_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes the first frame of a GIF87a/GIF89a image while enforcing `limits`.
+pub fn decode_gif_limited(bytes: [u8], limits: ParserLimits) -> Tensor fails { Error } {
+    let all = decode_gif_frames_limited(bytes, limits)?
+    let h = all.shape()[1]
+    let w = all.shape()[2]
+    let c = all.shape()[3]
+    let stride = h * w * c
+    Tensor.new([h, w, c], all.data()[0..stride])?
+}
+
+priv fn imgc_gif_lzw_emit(
+    mut out: Vec<u8>,
+    mut bit_buf: u64,
+    mut bit_cnt: u64,
+    code: u64,
+    bits: u64,
+) {
+    bit_buf = bit_buf | (code << bit_cnt)
+    bit_cnt += bits
+    while bit_cnt >= 8 {
+        out.push_byte((bit_buf & 0xFFu64).to_u8())
+        bit_buf = bit_buf >> 8
+        bit_cnt -= 8
+    }
+}
+
+priv fn imgc_gif_lzw_encode_simple(indices: [u8]) -> Vec<u8> {
+    // Emit spec-compliant LZW stream with min_code_size=8 using clear codes every 250 symbols.
+    let out: Vec<u8> = []
+    let bit_buf: u64 = 0
+    let bit_cnt: u64 = 0
+    imgc_gif_lzw_emit(mut out, mut bit_buf, mut bit_cnt, 256, 9) // Clear
+    let since_clear: u64 = 0
+    for idx in indices {
+        imgc_gif_lzw_emit(mut out, mut bit_buf, mut bit_cnt, idx.to_u64(), 9)
+        since_clear += 1
+        if since_clear == 250 {
+            imgc_gif_lzw_emit(mut out, mut bit_buf, mut bit_cnt, 256, 9)
+            since_clear = 0
+        }
+    }
+    imgc_gif_lzw_emit(mut out, mut bit_buf, mut bit_cnt, 257, 9) // EOI
+    if bit_cnt > 0 { out.push_byte((bit_buf & 0xFFu64).to_u8()) }
+    out
+}
+
+/// Encodes an NHWC `[H, W, 3]` `Tensor` (values in `[0, 1]`) as a GIF89a image using a 6x6x6 color cube palette.
+pub fn encode_gif(img: Tensor) -> Vec<u8> fails { Error } {
+    if img.rank() != 3 { fail .RankMismatch { expected: 3, actual: img.rank() } }
+    let h = img.shape()[0]
+    let w = img.shape()[1]
+    let c = img.shape()[2]
+    if c != 3 || h == 0 || w == 0 || h > 65535 || w > 65535 { fail .IncompatibleShapes }
+    let data = img.data()
+    if !all_finite_simd(data) { fail .NonFinite }
+
+    let out: Vec<u8> = Vec.with_capacity(800 + w * h * 2)
+    out.push_str("GIF89a")
+    out.push_u16_le(w.to_u16())
+    out.push_u16_le(h.to_u16())
+    out.push_byte(0xF7u8) // GCT present, 256 entries
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    // 6x6x6 RGB palette (216 entries) + 40 zero entries = 256 * 3 bytes.
+    for ri in 0..6u64 {
+        for gi in 0..6u64 {
+            for bi in 0..6u64 {
+                out.push_byte((ri * 51).to_u8())
+                out.push_byte((gi * 51).to_u8())
+                out.push_byte((bi * 51).to_u8())
+            }
+        }
+    }
+    for _ in 0..40 * 3 { out.push_byte(0u8) }
+
+    // Image Descriptor
+    out.push_byte(0x2Cu8)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(w.to_u16())
+    out.push_u16_le(h.to_u16())
+    out.push_byte(0u8)
+
+    let indices: Vec<u8> = Vec.with_capacity(w * h)
+    for p in 0..w * h {
+        let r = std.num.clamp((std.num.clamp(data[p * 3].to_f64(), 0.0, 1.0) * 5.0).round(), 0.0, 5.0).to_u64()
+        let g = std.num.clamp((std.num.clamp(data[p * 3 + 1].to_f64(), 0.0, 1.0) * 5.0).round(), 0.0, 5.0).to_u64()
+        let b = std.num.clamp((std.num.clamp(data[p * 3 + 2].to_f64(), 0.0, 1.0) * 5.0).round(), 0.0, 5.0).to_u64()
+        indices.push_byte((r * 36 + g * 6 + b).to_u8())
+    }
+    out.push_byte(8u8) // min_code_size = 8
+    let lzw = imgc_gif_lzw_encode_simple(indices)
+    let pos: u64 = 0
+    while pos < lzw.len() {
+        let take = std.num.min(255u64, lzw.len() - pos)
+        out.push_byte(take.to_u8())
+        out.push_bytes(lzw.view_of()[pos..pos + take])
+        pos += take
+    }
+    out.push_byte(0u8)
+    out.push_byte(0x3Bu8)
+    out
+}
+
+// =========================================================================
+// 3. Pure-Blood TIFF Decoder & Encoder (Uncompressed, PackBits, DEFLATE)
+// =========================================================================
+
+/// Compression algorithm for TIFF image encoding and decoding.
+@derive(Copy, Eq, Show)
+pub enum TiffCompression {
+    Uncompressed
+    PackBits
+    Deflate
+}
+
+priv fn imgc_tiff_u16(bytes: [u8], pos: u64, le: bool) -> u16 fails { Error } {
+    if bytes.len() < 2 || pos > bytes.len() - 2 { fail .BadFormat }
+    if le { std.bytes.load_u16_le(bytes, pos) } else { std.bytes.load_u16_be(bytes, pos) }
+}
+
+priv fn imgc_tiff_u32(bytes: [u8], pos: u64, le: bool) -> u32 fails { Error } {
+    if bytes.len() < 4 || pos > bytes.len() - 4 { fail .BadFormat }
+    if le { std.bytes.load_u32_le(bytes, pos) } else { std.bytes.load_u32_be(bytes, pos) }
+}
+
+priv fn imgc_tiff_read_u64_values(
+    bytes: [u8],
+    entry_pos: u64,
+    le: bool,
+) -> Vec<u64> fails { Error } {
+    let ftype = imgc_tiff_u16(bytes, entry_pos + 2, le)?
+    let count = imgc_tiff_u32(bytes, entry_pos + 4, le)?.to_u64()
+    let elem_size: u64 = match ftype {
+        1u16 | 2u16 | 6u16 => 1
+        3u16 | 8u16 => 2
+        4u16 | 9u16 => 4
+        _ => return []
+    }
+    let total = count * elem_size
+    let data_pos = if total <= 4 {
+        entry_pos + 8
+    } else {
+        imgc_tiff_u32(bytes, entry_pos + 8, le)?.to_u64()
+    }
+    if total > bytes.len() || data_pos > bytes.len() - total { fail .BadFormat }
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p = data_pos + i * elem_size
+        let v: u64 = if elem_size == 1 {
+            bytes[p].to_u64()
+        } else if elem_size == 2 {
+            imgc_tiff_u16(bytes, p, le)?.to_u64()
+        } else {
+            imgc_tiff_u32(bytes, p, le)?.to_u64()
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn imgc_packbits_decode(src: [u8], max_out: u64, limits: ParserLimits) -> Vec<u8> fails { Error } {
+    limits.check_output(max_out)?
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(max_out, 65536))
+    let pos: u64 = 0
+    while pos < src.len() && out.len() < max_out {
+        let h = src[pos]
+        pos += 1
+        if h < 128u8 {
+            let cnt = h.to_u64() + 1
+            if cnt > src.len() - pos { fail .BadFormat }
+            let take = std.num.min(cnt, max_out - out.len())
+            out.push_bytes(src[pos..pos + take])
+            pos += cnt
+        } else if h > 128u8 {
+            if pos >= src.len() { fail .BadFormat }
+            let b = src[pos]
+            pos += 1
+            let cnt = (257 - h.to_u64())
+            let take = std.num.min(cnt, max_out - out.len())
+            for _ in 0..take { out.push_byte(b) }
+        }
+    }
+    out
+}
+
+priv fn imgc_packbits_encode(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() + src.len() / 64 + 8)
+    let pos: u64 = 0
+    while pos < src.len() {
+        let run: u64 = 1
+        while pos + run < src.len() && run < 128 && src[pos + run] == src[pos] {
+            run += 1
+        }
+        if run >= 3 {
+            out.push_byte((257 - run).to_u8())
+            out.push_byte(src[pos])
+            pos += run
+        } else {
+            let lstart = pos
+            let lcount: u64 = 0
+            while pos < src.len() && lcount < 128 {
+                if pos + 2 < src.len() && src[pos] == src[pos + 1] && src[pos] == src[pos + 2] {
+                    break
+                }
+                pos += 1
+                lcount += 1
+            }
+            out.push_byte((lcount - 1).to_u8())
+            out.push_bytes(src[lstart..lstart + lcount])
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn imgc_tiff_undo_hdiff(mut buf: [u8], width: u64, rows: u64, samples: u64, bps: u64, le: bool) {
+    if bps == 8 {
+        let row_bytes = width * samples
+        for y in 0..rows {
+            let r = y * row_bytes
+            for i in samples..row_bytes {
+                buf[r + i] = buf[r + i] + buf[r + i - samples]
+            }
+        }
+    } else if bps == 16 {
+        let row_vals = width * samples
+        for y in 0..rows {
+            let r = y * row_vals
+            for i in samples..row_vals {
+                let p = (r + i) * 2
+                let prev_p = (r + i - samples) * 2
+                let cur = if le { std.bytes.load_u16_le(buf, p) } else { std.bytes.load_u16_be(buf, p) }
+                let prv = if le { std.bytes.load_u16_le(buf, prev_p) } else { std.bytes.load_u16_be(buf, prev_p) }
+                let sum = cur + prv
+                if le {
+                    std.bytes.store_u16_le_slice(mut buf, p, sum)
+                } else {
+                    buf[p] = (sum >> 8).to_u8()
+                    buf[p + 1] = (sum & 0xFFu16).to_u8()
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a TIFF image (`II` LE or `MM` BE, Uncompressed / PackBits / DEFLATE, 8/16-bit or f32)
+/// into an NHWC `[H, W, C]` `Tensor` with values in `[0.0, 1.0]`.
+pub fn decode_tiff(bytes: [u8]) -> Tensor fails { Error } {
+    decode_tiff_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes a TIFF image while enforcing `limits` on input bytes, pixel count, strip decompression,
+/// and final element count.
+pub fn decode_tiff_limited(bytes: [u8], limits: ParserLimits) -> Tensor fails { Error } {
+    limits.check_input(bytes.len())?
+    if bytes.len() < 8 { fail .BadFormat }
+    let le = if bytes[0] == 73u8 && bytes[1] == 73u8 {
+        true
+    } else if bytes[0] == 77u8 && bytes[1] == 77u8 {
+        false
+    } else {
+        fail .BadFormat
+    }
+    if imgc_tiff_u16(bytes, 2, le)? != 42u16 { fail .BadFormat }
+    let ifd_off = imgc_tiff_u32(bytes, 4, le)?.to_u64()
+    if ifd_off > bytes.len() - 2 { fail .BadFormat }
+    let num_entries = imgc_tiff_u16(bytes, ifd_off, le)?.to_u64()
+    if num_entries == 0 || ifd_off + 2 + num_entries * 12 > bytes.len() { fail .BadFormat }
+
+    let width: u64 = 0
+    let height: u64 = 0
+    let bps: u64 = 8
+    let compression: u64 = 1
+    let photometric: u64 = 2
+    let samples_per_pixel: u64 = 1
+    let rows_per_strip: u64 = 0
+    let planar: u64 = 1
+    let predictor: u64 = 1
+    let sample_format: u64 = 1
+    let strip_offsets: Vec<u64> = []
+    let strip_counts: Vec<u64> = []
+    let color_map: Vec<u64> = []
+
+    for i in 0..num_entries {
+        let epos = ifd_off + 2 + i * 12
+        let tag = imgc_tiff_u16(bytes, epos, le)?
+        let vals = imgc_tiff_read_u64_values(bytes, epos, le)?
+        if vals.is_empty() { continue }
+        match tag {
+            256u16 => width = vals[0]
+            257u16 => height = vals[0]
+            258u16 => bps = vals[0]
+            259u16 => compression = vals[0]
+            262u16 => photometric = vals[0]
+            273u16 => strip_offsets = move vals
+            277u16 => samples_per_pixel = vals[0]
+            278u16 => rows_per_strip = vals[0]
+            279u16 => strip_counts = move vals
+            284u16 => planar = vals[0]
+            317u16 => predictor = vals[0]
+            320u16 => color_map = move vals
+            339u16 => sample_format = vals[0]
+            _ => {}
+        }
+    }
+
+    if width == 0 || height == 0 || samples_per_pixel == 0 || samples_per_pixel > 4 { fail .BadFormat }
+    if bps != 8 && bps != 16 && bps != 32 { fail .UnsupportedDType }
+    if bps == 32 && sample_format != 3 { fail .UnsupportedDType }
+    if planar != 1 { fail .UnsupportedOp }
+    limits.check_pixels(width, height)?
+    if rows_per_strip == 0 { rows_per_strip = height }
+    if strip_offsets.is_empty() || strip_offsets.len() != strip_counts.len() { fail .BadFormat }
+
+    let bytes_per_sample = bps / 8
+    let row_bytes = limits.checked_shape_elements([width, samples_per_pixel, bytes_per_sample])?
+    let total_raw = limits.checked_elements(height, row_bytes)?
+    limits.check_output(total_raw)?
+
+    let raw: Vec<u8> = Vec.with_capacity(total_raw)
+    let rows_done: u64 = 0
+    for si in 0..strip_offsets.len() {
+        let soff = strip_offsets[si]
+        let slen = strip_counts[si]
+        if soff > bytes.len() || slen > bytes.len() - soff { fail .BadFormat }
+        let srows = std.num.min(rows_per_strip, height - rows_done)
+        let expected = srows * row_bytes
+        let sslice = bytes[soff..soff + slen]
+        let strip_dec: Vec<u8> = match compression {
+            1 => {
+                if sslice.len() < expected { fail .BadFormat }
+                sslice[0..expected].to_vec()
+            }
+            32773 => imgc_packbits_decode(sslice, expected, limits)?
+            8 | 32946 => decompress_zlib_limited(sslice, limits)?
+            _ => fail .UnsupportedOp
+        }
+        if strip_dec.len() < expected { fail .BadFormat }
+        if predictor == 2 {
+            imgc_tiff_undo_hdiff(mut strip_dec.view_of_mut(), width, srows, samples_per_pixel, bps, le)
+        }
+        raw.push_bytes(strip_dec.view_of()[0..expected])
+        rows_done += srows
+        if rows_done >= height { break }
+    }
+    if raw.len() != total_raw { fail .BadFormat }
+
+    if photometric == 3 && samples_per_pixel == 1 && bps == 8 {
+        let ncolors = color_map.len() / 3
+        if ncolors == 0 { fail .BadFormat }
+        let total_elems = limits.checked_shape_elements([height, width, 3])?
+        let out = Vec.filled(total_elems, 0.0f32)
+        let inv65535 = 1.0 / 65535.0
+        for p in 0..width * height {
+            let idx = raw[p].to_u64()
+            if idx >= ncolors { fail .BadFormat }
+            out[p * 3] = (color_map[idx].to_f64() * inv65535).to_f32()
+            out[p * 3 + 1] = (color_map[ncolors + idx].to_f64() * inv65535).to_f32()
+            out[p * 3 + 2] = (color_map[2 * ncolors + idx].to_f64() * inv65535).to_f32()
+        }
+        return Tensor.from_vec([height, width, 3], move out)?
+    }
+
+    let total_elems = limits.checked_shape_elements([height, width, samples_per_pixel])?
+    let out = Vec.filled(total_elems, 0.0f32)
+    let invert = photometric == 0
+    if bps == 8 {
+        img_u8_to_f32_bulk(raw, 0, mut out.view_of_mut())
+    } else if bps == 16 {
+        let inv65535 = 1.0 / 65535.0
+        for i in 0..total_elems {
+            let v = imgc_tiff_u16(raw, i * 2, le)?
+            out[i] = (v.to_f64() * inv65535).to_f32()
+        }
+    } else {
+        for i in 0..total_elems {
+            let bits = imgc_tiff_u32(raw, i * 4, le)?
+            let v = std.f32.from_bits(bits)
+            if !v.is_finite() { fail .NonFinite }
+            out[i] = v
+        }
+    }
+    if invert {
+        for i in 0..total_elems { out[i] = 1.0 - out[i] }
+    }
+    Tensor.from_vec([height, width, samples_per_pixel], move out)?
+}
+
+priv fn imgc_tiff_push_ifd_entry(mut out: Vec<u8>, tag: u16, ftype: u16, count: u32, val_or_off: u32) {
+    out.push_u16_le(tag)
+    out.push_u16_le(ftype)
+    out.push_u32_le(count)
+    out.push_u32_le(val_or_off)
+}
+
+/// Encodes an NHWC `[H, W, C]` (`C` in `{1, 3, 4}`) `Tensor` in `[0, 1]` as an 8-bit little-endian
+/// TIFF using `Uncompressed`, `PackBits`, or `Deflate` compression.
+pub fn encode_tiff(img: Tensor, compression: TiffCompression) -> Vec<u8> fails { Error } {
+    if img.rank() != 3 { fail .RankMismatch { expected: 3, actual: img.rank() } }
+    let h = img.shape()[0]
+    let w = img.shape()[1]
+    let c = img.shape()[2]
+    if (c != 1 && c != 3 && c != 4) || h == 0 || w == 0 { fail .IncompatibleShapes }
+    let data = img.data()
+    if !all_finite_simd(data) { fail .NonFinite }
+
+    let raw = Vec.filled(data.len(), 0u8)
+    img_f32_to_u8_bulk(data, mut raw.view_of_mut(), 0)
+    let (comp_tag, strip_data): (u16, Vec<u8>) = match compression {
+        .Uncompressed => (1u16, move raw)
+        .PackBits => (32773u16, imgc_packbits_encode(raw))
+        .Deflate => (8u16, compress_zlib_stored(raw))
+    }
+
+    let bps_needs_array = c > 1
+    let strip_off: u32 = 8u32
+    let strip_len: u32 = strip_data.len().to_u32()
+    let extra_off: u32 = strip_off + strip_len
+    let bps_bytes: u32 = if bps_needs_array { (c * 2).to_u32() } else { 0u32 }
+    let ifd_off: u32 = extra_off + bps_bytes
+
+    let out: Vec<u8> = Vec.with_capacity(ifd_off.to_u64() + 160)
+    // Header: II (LE), 42, IFD offset
+    out.push_bytes([73u8, 73u8])
+    out.push_u16_le(42u16)
+    out.push_u32_le(ifd_off)
+    // Strip payload
+    out.push_bytes(strip_data)
+    // Optional BitsPerSample array (for C > 1)
+    if bps_needs_array {
+        for _ in 0..c { out.push_u16_le(8u16) }
+    }
+    // IFD (9 tags in strictly ascending tag order per TIFF 6.0 spec)
+    out.push_u16_le(9u16)
+    imgc_tiff_push_ifd_entry(mut out, 256u16, 4u16, 1u32, w.to_u32())
+    imgc_tiff_push_ifd_entry(mut out, 257u16, 4u16, 1u32, h.to_u32())
+    if bps_needs_array {
+        imgc_tiff_push_ifd_entry(mut out, 258u16, 3u16, c.to_u32(), extra_off)
+    } else {
+        imgc_tiff_push_ifd_entry(mut out, 258u16, 3u16, 1u32, 8u32)
+    }
+    imgc_tiff_push_ifd_entry(mut out, 259u16, 3u16, 1u32, comp_tag.to_u32())
+    imgc_tiff_push_ifd_entry(mut out, 262u16, 3u16, 1u32, if c == 1 { 1u32 } else { 2u32 })
+    imgc_tiff_push_ifd_entry(mut out, 273u16, 4u16, 1u32, strip_off)
+    imgc_tiff_push_ifd_entry(mut out, 277u16, 3u16, 1u32, c.to_u32())
+    imgc_tiff_push_ifd_entry(mut out, 278u16, 4u16, 1u32, h.to_u32())
+    imgc_tiff_push_ifd_entry(mut out, 279u16, 4u16, 1u32, strip_len)
+    out.push_u32_le(0u32) // next IFD = 0
+    out
+}

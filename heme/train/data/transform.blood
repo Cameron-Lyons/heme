@@ -243,16 +243,1076 @@ pub fn random_token_mask(
     (move masked, move labels)
 }
 
-/// Composable NHWC image transform step.
+/// Interpolation mode for spatial image resizing.
+@derive(Copy, Eq, Show)
+pub enum ResizeMode {
+    Nearest
+    Bilinear
+    Bicubic
+}
+
+priv fn tx_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn tx_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn tx_cubic_weight(t: f64) -> f64 {
+    let a = -0.5f64
+    let x = t.abs()
+    if x <= 1.0f64 {
+        (a + 2.0f64) * x * x * x - (a + 3.0f64) * x * x + 1.0f64
+    } else if x < 2.0f64 {
+        a * x * x * x - 5.0f64 * a * x * x + 8.0f64 * a * x - 4.0f64 * a
+    } else {
+        0.0f64
+    }
+}
+
+priv fn tx_sample_bilinear(
+    src: [f32],
+    img_off: u64,
+    h: u64,
+    w: u64,
+    c: u64,
+    fy: f64,
+    fx: f64,
+    ch: u64,
+) -> f32 {
+    let y0 = tx_clamp_i64(fy.floor().to_i64(), 0i64, (h - 1).to_i64())
+    let x0 = tx_clamp_i64(fx.floor().to_i64(), 0i64, (w - 1).to_i64())
+    let y1 = tx_clamp_i64(y0 + 1i64, 0i64, (h - 1).to_i64())
+    let x1 = tx_clamp_i64(x0 + 1i64, 0i64, (w - 1).to_i64())
+    let wy = tx_clamp_f64(fy - fy.floor(), 0.0f64, 1.0f64)
+    let wx = tx_clamp_f64(fx - fx.floor(), 0.0f64, 1.0f64)
+    let p00 = src[img_off + (y0.to_u64() * w + x0.to_u64()) * c + ch].to_f64()
+    let p01 = src[img_off + (y0.to_u64() * w + x1.to_u64()) * c + ch].to_f64()
+    let p10 = src[img_off + (y1.to_u64() * w + x0.to_u64()) * c + ch].to_f64()
+    let p11 = src[img_off + (y1.to_u64() * w + x1.to_u64()) * c + ch].to_f64()
+    let top = p00 * (1.0f64 - wx) + p01 * wx
+    let bot = p10 * (1.0f64 - wx) + p11 * wx
+    (top * (1.0f64 - wy) + bot * wy).to_f32()
+}
+
+priv fn tx_sample_bicubic(
+    src: [f32],
+    img_off: u64,
+    h: u64,
+    w: u64,
+    c: u64,
+    fy: f64,
+    fx: f64,
+    ch: u64,
+) -> f32 {
+    let iy = fy.floor().to_i64()
+    let ix = fx.floor().to_i64()
+    let dy = fy - iy.to_f64()
+    let dx = fx - ix.to_f64()
+    let wy: [f64; 4] = [
+        tx_cubic_weight(-1.0f64 - dy),
+        tx_cubic_weight(-dy),
+        tx_cubic_weight(1.0f64 - dy),
+        tx_cubic_weight(2.0f64 - dy),
+    ]
+    let wx: [f64; 4] = [
+        tx_cubic_weight(-1.0f64 - dx),
+        tx_cubic_weight(-dx),
+        tx_cubic_weight(1.0f64 - dx),
+        tx_cubic_weight(2.0f64 - dx),
+    ]
+    let sum = 0.0f64
+    let wsum = 0.0f64
+    let max_y = (h - 1).to_i64()
+    let max_x = (w - 1).to_i64()
+    for ky in 0..4u64 {
+        let sy = tx_clamp_i64(iy + ky.to_i64() - 1i64, 0i64, max_y).to_u64()
+        for kx in 0..4u64 {
+            let sx = tx_clamp_i64(ix + kx.to_i64() - 1i64, 0i64, max_x).to_u64()
+            let wt = wy[ky] * wx[kx]
+            sum += wt * src[img_off + (sy * w + sx) * c + ch].to_f64()
+            wsum += wt
+        }
+    }
+    if wsum.abs() > 1e-12f64 { (sum / wsum).to_f32() } else { sum.to_f32() }
+}
+
+/// Resizes an NHWC image (`[H, W, C]`) or batch (`[N, H, W, C]`) to `[out_h, out_w, C]`
+/// using `ResizeMode` (`Nearest`, `Bilinear`, or Catmull-Rom `Bicubic`).
+pub fn resize_image(
+    x: Tensor,
+    out_h: u64,
+    out_w: u64,
+    mode: ResizeMode,
+) -> Tensor fails { Error } {
+    if out_h == 0 || out_w == 0 { fail .InvalidHyperparameter }
+    let (batched, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    if !all_finite_simd(src) { fail .NonFinite }
+    let out_shape: Vec<u64> = if batched { [n, out_h, out_w, c] } else { [out_h, out_w, c] }
+    let total = elements(out_shape)?
+    let out = Vec.filled(total, 0.0f32)
+    let src_stride = h * w * c
+    let dst_stride = out_h * out_w * c
+    let scale_y = h.to_f64() / out_h.to_f64()
+    let scale_x = w.to_f64() / out_w.to_f64()
+
+    for b in 0..n {
+        let s_off = b * src_stride
+        let d_off = b * dst_stride
+        for dy in 0..out_h {
+            let fy = (dy.to_f64() + 0.5f64) * scale_y - 0.5f64
+            let ny = tx_clamp_i64(((dy.to_f64() + 0.5f64) * scale_y).floor().to_i64(), 0i64, (h - 1).to_i64()).to_u64()
+            for dx in 0..out_w {
+                let fx = (dx.to_f64() + 0.5f64) * scale_x - 0.5f64
+                let nx = tx_clamp_i64(((dx.to_f64() + 0.5f64) * scale_x).floor().to_i64(), 0i64, (w - 1).to_i64()).to_u64()
+                let dp = d_off + (dy * out_w + dx) * c
+                match mode {
+                    .Nearest => {
+                        let sp = s_off + (ny * w + nx) * c
+                        for ch in 0..c { out[dp + ch] = src[sp + ch] }
+                    }
+                    .Bilinear => {
+                        for ch in 0..c {
+                            out[dp + ch] = tx_sample_bilinear(src, s_off, h, w, c, fy, fx, ch)
+                        }
+                    }
+                    .Bicubic => {
+                        for ch in 0..c {
+                            out[dp + ch] = tx_sample_bicubic(src, s_off, h, w, c, fy, fx, ch)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Tensor.from_vec(out_shape, move out)?
+}
+
+/// Extracts a centered `[crop_h, crop_w, C]` crop from each NHWC image (zero-padding if the
+/// target crop exceeds the input spatial dimensions).
+pub fn center_crop(x: Tensor, crop_h: u64, crop_w: u64) -> Tensor fails { Error } {
+    if crop_h == 0 || crop_w == 0 { fail .InvalidHyperparameter }
+    let (batched, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    let out_shape: Vec<u64> = if batched { [n, crop_h, crop_w, c] } else { [crop_h, crop_w, c] }
+    let out = Vec.filled(elements(out_shape)?, 0.0f32)
+    let src_stride = h * w * c
+    let dst_stride = crop_h * crop_w * c
+    let src_y0: i64 = (h.to_i64() - crop_h.to_i64()) / 2i64
+    let src_x0: i64 = (w.to_i64() - crop_w.to_i64()) / 2i64
+    for b in 0..n {
+        let s_off = b * src_stride
+        let d_off = b * dst_stride
+        for dy in 0..crop_h {
+            let sy = src_y0 + dy.to_i64()
+            if sy < 0i64 || sy >= h.to_i64() { continue }
+            for dx in 0..crop_w {
+                let sx = src_x0 + dx.to_i64()
+                if sx < 0i64 || sx >= w.to_i64() { continue }
+                let sp = s_off + (sy.to_u64() * w + sx.to_u64()) * c
+                let dp = d_off + (dy * crop_w + dx) * c
+                for ch in 0..c { out[dp + ch] = src[sp + ch] }
+            }
+        }
+    }
+    Tensor.from_vec(out_shape, move out)?
+}
+
+/// Samples a random area-scaled and aspect-ratio-jittered crop from each NHWC image
+/// (standard ImageNet 10-trial rejection sampler with centered fallback) and resizes it to
+/// `[out_h, out_w]`.
+pub fn random_resized_crop(
+    x: Tensor,
+    out_h: u64,
+    out_w: u64,
+    scale_min: f32,
+    scale_max: f32,
+    ratio_min: f32,
+    ratio_max: f32,
+    mode: ResizeMode,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if out_h == 0 || out_w == 0
+        || !scale_min.is_finite() || !scale_max.is_finite()
+        || !ratio_min.is_finite() || !ratio_max.is_finite()
+        || scale_min <= 0.0f32 || scale_max < scale_min || scale_max > 1.0f32
+        || ratio_min <= 0.0f32 || ratio_max < ratio_min
+    {
+        fail .InvalidHyperparameter
+    }
+    let (batched, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    let out_shape: Vec<u64> = if batched { [n, out_h, out_w, c] } else { [out_h, out_w, c] }
+    let out = Vec.filled(elements(out_shape)?, 0.0f32)
+    let src_stride = h * w * c
+    let dst_stride = out_h * out_w * c
+    let area = (h * w).to_f64()
+    let log_r_min = ratio_min.to_f64().ln()
+    let log_r_max = ratio_max.to_f64().ln()
+
+    for b in 0..n {
+        let top: u64 = 0
+        let left: u64 = 0
+        let ch_crop = h
+        let cw_crop = w
+        let found = for _ in 0..10u64 {
+            let target_area = area * (scale_min.to_f64() + rng.unit_f32().to_f64() * (scale_max.to_f64() - scale_min.to_f64()))
+            let aspect = (log_r_min + rng.unit_f32().to_f64() * (log_r_max - log_r_min)).exp()
+            let tw = (target_area * aspect).sqrt().round().to_u64()
+            let th = (target_area / aspect).sqrt().round().to_u64()
+            if tw > 0 && tw <= w && th > 0 && th <= h {
+                top = rng.below(h - th + 1)
+                left = rng.below(w - tw + 1)
+                ch_crop = th
+                cw_crop = tw
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            let in_ratio = w.to_f64() / h.to_f64()
+            if in_ratio < ratio_min.to_f64() {
+                cw_crop = w
+                ch_crop = std.num.max(1u64, (w.to_f64() / ratio_min.to_f64()).round().to_u64())
+                if ch_crop > h { ch_crop = h }
+            } else if in_ratio > ratio_max.to_f64() {
+                ch_crop = h
+                cw_crop = std.num.max(1u64, (h.to_f64() * ratio_max.to_f64()).round().to_u64())
+                if cw_crop > w { cw_crop = w }
+            }
+            top = (h - ch_crop) / 2
+            left = (w - cw_crop) / 2
+        }
+        // Extract crop and resize into destination slice
+        let crop_vals = Vec.filled(ch_crop * cw_crop * c, 0.0f32)
+        let s_off = b * src_stride
+        for y in 0..ch_crop {
+            let sp = s_off + ((top + y) * w + left) * c
+            let dp = y * cw_crop * c
+            let _ = std.slice.copy_from(mut crop_vals.slice_mut(dp, dp + cw_crop * c), src[sp..sp + cw_crop * c])
+        }
+        let crop_t = Tensor.from_vec([ch_crop, cw_crop, c], move crop_vals)?
+        let resized = resize_image(crop_t, out_h, out_w, mode)?
+        let d_off = b * dst_stride
+        let _ = std.slice.copy_from(mut out.slice_mut(d_off, d_off + dst_stride), resized.data())
+    }
+    Tensor.from_vec(out_shape, move out)?
+}
+
+/// Randomly flips each NHWC image vertically along the height axis with probability `prob`.
+pub fn random_vertical_flip(
+    x: Tensor,
+    prob: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if !prob.is_finite() || prob < 0.0f32 || prob > 1.0f32 { fail .InvalidHyperparameter }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    let out = Vec.filled(src.len(), 0.0f32)
+    let img_stride = h * w * c
+    let row_stride = w * c
+    for b in 0..n {
+        let img_off = b * img_stride
+        if rng.unit_f32() >= prob {
+            let _ = std.slice.copy_from(
+                mut out.slice_mut(img_off, img_off + img_stride),
+                src[img_off..img_off + img_stride],
+            )
+        } else {
+            for y in 0..h {
+                let s_row = img_off + (h - 1 - y) * row_stride
+                let d_row = img_off + y * row_stride
+                let _ = std.slice.copy_from(
+                    mut out.slice_mut(d_row, d_row + row_stride),
+                    src[s_row..s_row + row_stride],
+                )
+            }
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+priv fn tx_warp_affine_single(
+    src: [f32],
+    s_off: u64,
+    mut out: [f32],
+    d_off: u64,
+    h: u64,
+    w: u64,
+    c: u64,
+    a00: f64,
+    a01: f64,
+    a02: f64,
+    a10: f64,
+    a11: f64,
+    a12: f64,
+    fill_value: f32,
+) {
+    let hf = h.to_f64()
+    let wf = w.to_f64()
+    for dy in 0..h {
+        let yd = dy.to_f64()
+        for dx in 0..w {
+            let xd = dx.to_f64()
+            let sx = a00 * xd + a01 * yd + a02
+            let sy = a10 * xd + a11 * yd + a12
+            let dp = d_off + (dy * w + dx) * c
+            if sx < -0.5f64 || sx > wf - 0.5f64 || sy < -0.5f64 || sy > hf - 0.5f64 {
+                for ch in 0..c { out[dp + ch] = fill_value }
+            } else {
+                for ch in 0..c {
+                    out[dp + ch] = tx_sample_bilinear(src, s_off, h, w, c, sy, sx, ch)
+                }
+            }
+        }
+    }
+}
+
+/// Randomly rotates each NHWC image around its center by an angle in `[-max_degrees, +max_degrees]`
+/// using bilinear interpolation and `fill_value` outside image bounds.
+pub fn random_rotation(
+    x: Tensor,
+    max_degrees: f32,
+    fill_value: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if !max_degrees.is_finite() || max_degrees < 0.0f32 || !fill_value.is_finite() {
+        fail .InvalidHyperparameter
+    }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    let out = Vec.filled(src.len(), fill_value)
+    let stride = h * w * c
+    let cx = (w.to_f64() - 1.0f64) * 0.5f64
+    let cy = (h.to_f64() - 1.0f64) * 0.5f64
+    let pi = 3.14159265358979323846f64
+    for b in 0..n {
+        let deg = (rng.unit_f32().to_f64() * 2.0f64 - 1.0f64) * max_degrees.to_f64()
+        let rad = deg * pi / 180.0f64
+        let cs = rad.cos()
+        let sn = rad.sin()
+        // Inverse rotation maps destination (dx, dy) -> source (sx, sy)
+        let a00 = cs
+        let a01 = sn
+        let a10 = -sn
+        let a11 = cs
+        let a02 = cx - a00 * cx - a01 * cy
+        let a12 = cy - a10 * cx - a11 * cy
+        tx_warp_affine_single(src, b * stride, mut out.view_of_mut(), b * stride, h, w, c, a00, a01, a02, a10, a11, a12, fill_value)
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+/// Applies a random affine transformation (rotation, fractional translation, isotropic scale,
+/// and horizontal shear) to each NHWC image using bilinear interpolation.
+pub fn random_affine(
+    x: Tensor,
+    max_degrees: f32,
+    translate_x: f32,
+    translate_y: f32,
+    scale_min: f32,
+    scale_max: f32,
+    shear_deg: f32,
+    fill_value: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if !max_degrees.is_finite() || max_degrees < 0.0f32
+        || !translate_x.is_finite() || translate_x < 0.0f32
+        || !translate_y.is_finite() || translate_y < 0.0f32
+        || !scale_min.is_finite() || !scale_max.is_finite()
+        || scale_min <= 0.0f32 || scale_max < scale_min
+        || !shear_deg.is_finite() || shear_deg < 0.0f32
+        || !fill_value.is_finite()
+    {
+        fail .InvalidHyperparameter
+    }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    let out = Vec.filled(src.len(), fill_value)
+    let stride = h * w * c
+    let cx = (w.to_f64() - 1.0f64) * 0.5f64
+    let cy = (h.to_f64() - 1.0f64) * 0.5f64
+    let pi = 3.14159265358979323846f64
+    for b in 0..n {
+        let angle = (rng.unit_f32().to_f64() * 2.0f64 - 1.0f64) * max_degrees.to_f64() * pi / 180.0f64
+        let tx = (rng.unit_f32().to_f64() * 2.0f64 - 1.0f64) * translate_x.to_f64() * w.to_f64()
+        let ty = (rng.unit_f32().to_f64() * 2.0f64 - 1.0f64) * translate_y.to_f64() * h.to_f64()
+        let sc = scale_min.to_f64() + rng.unit_f32().to_f64() * (scale_max.to_f64() - scale_min.to_f64())
+        let sh = (rng.unit_f32().to_f64() * 2.0f64 - 1.0f64) * shear_deg.to_f64() * pi / 180.0f64
+        let sh_tan = sh.sin() / sh.cos()
+        // Forward linear part M = R(angle) * ShearX(sh) * Scale(sc)
+        let cs = angle.cos()
+        let sn = angle.sin()
+        let m00 = sc * cs
+        let m01 = sc * (cs * sh_tan - sn)
+        let m10 = sc * sn
+        let m11 = sc * (sn * sh_tan + cs)
+        let det = m00 * m11 - m01 * m10
+        if det.abs() < 1e-12f64 { continue }
+        let inv00 = m11 / det
+        let inv01 = -m01 / det
+        let inv10 = -m10 / det
+        let inv11 = m00 / det
+        // dst = M * (src - center) + center + (tx, ty) => src = invM * (dst - center - t) + center
+        let ox = cx + tx
+        let oy = cy + ty
+        let a02 = cx - inv00 * ox - inv01 * oy
+        let a12 = cy - inv10 * ox - inv11 * oy
+        tx_warp_affine_single(src, b * stride, mut out.view_of_mut(), b * stride, h, w, c, inv00, inv01, a02, inv10, inv11, a12, fill_value)
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+priv fn tx_rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let mx = if r > g { if r > b { r } else { b } } else { if g > b { g } else { b } }
+    let mn = if r < g { if r < b { r } else { b } } else { if g < b { g } else { b } }
+    let d = mx - mn
+    let s = if mx > 1e-12f64 { d / mx } else { 0.0f64 }
+    let h = if d <= 1e-12f64 {
+        0.0f64
+    } else if mx == r {
+        let raw = ((g - b) / d) / 6.0f64
+        if raw < 0.0f64 { raw + 1.0f64 } else { raw }
+    } else if mx == g {
+        (((b - r) / d) + 2.0f64) / 6.0f64
+    } else {
+        (((r - g) / d) + 4.0f64) / 6.0f64
+    }
+    (h, s, mx)
+}
+
+priv fn tx_hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
+    let hf = (h - h.floor()) * 6.0f64
+    let sector = hf.floor().to_u64() % 6
+    let f = hf - hf.floor()
+    let p = v * (1.0f64 - s)
+    let q = v * (1.0f64 - f * s)
+    let t = v * (1.0f64 - (1.0f64 - f) * s)
+    match sector {
+        0 => (v, t, p)
+        1 => (q, v, p)
+        2 => (p, v, t)
+        3 => (p, q, v)
+        4 => (t, p, v)
+        _ => (v, p, q)
+    }
+}
+
+/// Randomly jitters brightness, contrast, saturation, and hue of NHWC images in `[0, 1]`.
+/// Factors are sampled uniformly in `[max(0, 1 - d), 1 + d]` (and hue shift in `[-hue, +hue]`).
+pub fn color_jitter(
+    x: Tensor,
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    hue: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if !brightness.is_finite() || brightness < 0.0f32
+        || !contrast.is_finite() || contrast < 0.0f32
+        || !saturation.is_finite() || saturation < 0.0f32
+        || !hue.is_finite() || hue < 0.0f32 || hue > 0.5f32
+    {
+        fail .InvalidHyperparameter
+    }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let out = x.data().to_vec()
+    let pixels = h * w
+    let img_stride = pixels * c
+    let rgb_c = if c >= 3 { 3 } else { c }
+
+    for b in 0..n {
+        let off = b * img_stride
+        let bf = if brightness > 0.0f32 {
+            let lo = tx_clamp_f64(1.0f64 - brightness.to_f64(), 0.0f64, 1.0f64)
+            lo + rng.unit_f32().to_f64() * (1.0f64 + brightness.to_f64() - lo)
+        } else { 1.0f64 }
+        let cf = if contrast > 0.0f32 {
+            let lo = tx_clamp_f64(1.0f64 - contrast.to_f64(), 0.0f64, 1.0f64)
+            lo + rng.unit_f32().to_f64() * (1.0f64 + contrast.to_f64() - lo)
+        } else { 1.0f64 }
+        let sf = if saturation > 0.0f32 {
+            let lo = tx_clamp_f64(1.0f64 - saturation.to_f64(), 0.0f64, 1.0f64)
+            lo + rng.unit_f32().to_f64() * (1.0f64 + saturation.to_f64() - lo)
+        } else { 1.0f64 }
+        let hf = if hue > 0.0f32 {
+            (rng.unit_f32().to_f64() * 2.0f64 - 1.0f64) * hue.to_f64()
+        } else { 0.0f64 }
+
+        // Brightness
+        if brightness > 0.0f32 {
+            for p in 0..pixels {
+                let idx = off + p * c
+                for ch in 0..rgb_c {
+                    out[idx + ch] = tx_clamp_f64(out[idx + ch].to_f64() * bf, 0.0f64, 1.0f64).to_f32()
+                }
+            }
+        }
+        // Contrast (blend toward image mean grayscale)
+        if contrast > 0.0f32 {
+            let mean = 0.0f64
+            for p in 0..pixels {
+                let idx = off + p * c
+                mean += if rgb_c == 3 {
+                    0.299f64 * out[idx].to_f64() + 0.587f64 * out[idx + 1].to_f64() + 0.114f64 * out[idx + 2].to_f64()
+                } else {
+                    out[idx].to_f64()
+                }
+            }
+            mean /= pixels.to_f64()
+            for p in 0..pixels {
+                let idx = off + p * c
+                for ch in 0..rgb_c {
+                    let v = out[idx + ch].to_f64() * cf + mean * (1.0f64 - cf)
+                    out[idx + ch] = tx_clamp_f64(v, 0.0f64, 1.0f64).to_f32()
+                }
+            }
+        }
+        // Saturation (RGB/RGBA only)
+        if saturation > 0.0f32 && rgb_c == 3 {
+            for p in 0..pixels {
+                let idx = off + p * c
+                let r = out[idx].to_f64()
+                let g = out[idx + 1].to_f64()
+                let bl = out[idx + 2].to_f64()
+                let luma = 0.299f64 * r + 0.587f64 * g + 0.114f64 * bl
+                out[idx] = tx_clamp_f64(r * sf + luma * (1.0f64 - sf), 0.0f64, 1.0f64).to_f32()
+                out[idx + 1] = tx_clamp_f64(g * sf + luma * (1.0f64 - sf), 0.0f64, 1.0f64).to_f32()
+                out[idx + 2] = tx_clamp_f64(bl * sf + luma * (1.0f64 - sf), 0.0f64, 1.0f64).to_f32()
+            }
+        }
+        // Hue (RGB/RGBA only)
+        if hue > 0.0f32 && rgb_c == 3 {
+            for p in 0..pixels {
+                let idx = off + p * c
+                let (hh, ss, vv) = tx_rgb_to_hsv(out[idx].to_f64(), out[idx + 1].to_f64(), out[idx + 2].to_f64())
+                let (nr, ng, nb) = tx_hsv_to_rgb(hh + hf, ss, vv)
+                out[idx] = tx_clamp_f64(nr, 0.0f64, 1.0f64).to_f32()
+                out[idx + 1] = tx_clamp_f64(ng, 0.0f64, 1.0f64).to_f32()
+                out[idx + 2] = tx_clamp_f64(nb, 0.0f64, 1.0f64).to_f32()
+            }
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+/// Applies a separable 2D Gaussian blur with odd `kernel_size >= 1` and per-image sigma sampled
+/// uniformly from `[sigma_min, sigma_max]` to each NHWC image.
+pub fn gaussian_blur(
+    x: Tensor,
+    kernel_size: u64,
+    sigma_min: f32,
+    sigma_max: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if kernel_size == 0 || (kernel_size & 1) == 0
+        || !sigma_min.is_finite() || !sigma_max.is_finite()
+        || sigma_min <= 0.0f32 || sigma_max < sigma_min
+    {
+        fail .InvalidHyperparameter
+    }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let src = x.data()
+    let out = Vec.filled(src.len(), 0.0f32)
+    let tmp = Vec.filled(h * w * c, 0.0f32)
+    let radius = (kernel_size / 2).to_i64()
+    let stride = h * w * c
+    let kernel = Vec.filled(kernel_size, 0.0f64)
+
+    for b in 0..n {
+        let sigma = sigma_min.to_f64() + rng.unit_f32().to_f64() * (sigma_max.to_f64() - sigma_min.to_f64())
+        let inv2s2 = 1.0f64 / (2.0f64 * sigma * sigma)
+        let ksum = 0.0f64
+        for i in 0..kernel_size {
+            let d = (i.to_i64() - radius).to_f64()
+            let wv = (-d * d * inv2s2).exp()
+            kernel[i] = wv
+            ksum += wv
+        }
+        for i in 0..kernel_size { kernel[i] /= ksum }
+
+        let s_off = b * stride
+        // Horizontal pass
+        for y in 0..h {
+            for dx in 0..w {
+                for ch in 0..c {
+                    let acc = 0.0f64
+                    for ki in 0..kernel_size {
+                        let sx = tx_clamp_i64(dx.to_i64() + ki.to_i64() - radius, 0i64, (w - 1).to_i64()).to_u64()
+                        acc += kernel[ki] * src[s_off + (y * w + sx) * c + ch].to_f64()
+                    }
+                    tmp[(y * w + dx) * c + ch] = acc.to_f32()
+                }
+            }
+        }
+        // Vertical pass
+        let d_off = b * stride
+        for dy in 0..h {
+            for dx in 0..w {
+                for ch in 0..c {
+                    let acc = 0.0f64
+                    for ki in 0..kernel_size {
+                        let sy = tx_clamp_i64(dy.to_i64() + ki.to_i64() - radius, 0i64, (h - 1).to_i64()).to_u64()
+                        acc += kernel[ki] * tmp[(sy * w + dx) * c + ch].to_f64()
+                    }
+                    out[d_off + (dy * w + dx) * c + ch] = acc.to_f32()
+                }
+            }
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+/// Randomly converts each NHWC RGB/RGBA image to Rec.601 grayscale with probability `prob`,
+/// preserving the original channel count (alpha channel untouched when `C == 4`).
+pub fn random_grayscale(
+    x: Tensor,
+    prob: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if !prob.is_finite() || prob < 0.0f32 || prob > 1.0f32 { fail .InvalidHyperparameter }
+    let (_, n, h, w, c) = dx_nhwc_dims(x)?
+    let out = x.data().to_vec()
+    if c < 3 { return Tensor.from_vec(x.shape(), move out)? }
+    let pixels = h * w
+    let stride = pixels * c
+    for b in 0..n {
+        if rng.unit_f32() >= prob { continue }
+        let off = b * stride
+        for p in 0..pixels {
+            let idx = off + p * c
+            let y = (0.299f64 * out[idx].to_f64()
+                + 0.587f64 * out[idx + 1].to_f64()
+                + 0.114f64 * out[idx + 2].to_f64()).to_f32()
+            out[idx] = y
+            out[idx + 1] = y
+            out[idx + 2] = y
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+/// Applies RandAugment to each NHWC image: selects `num_ops` random augmentations from a
+/// 10-operation pool (Identity, AutoContrast, Brightness, Contrast, Saturation, Solarize,
+/// Posterize, Rotate, Shear, Translate) scaled by `magnitude` in `0..=30`.
+pub fn rand_augment(
+    x: Tensor,
+    num_ops: u64,
+    magnitude: u64,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if magnitude > 30 { fail .InvalidHyperparameter }
+    let (_, _, _, _, _) = dx_nhwc_dims(x)?
+    let cur = Tensor { dims: x.shape().to_vec(), values: x.data().to_vec() }
+    let mag_frac = magnitude.to_f32() / 30.0f32
+    for _ in 0..num_ops {
+        let op = rng.below(10)
+        cur = match op {
+            0 => cur // Identity
+            1 => {
+                // AutoContrast: per-channel min-max stretch to [0, 1]
+                let (_, n, h, w, c) = dx_nhwc_dims(cur)?
+                let vals = cur.data().to_vec()
+                let pixels = h * w
+                let stride = pixels * c
+                for b in 0..n {
+                    let off = b * stride
+                    for ch in 0..c {
+                        let lo = vals[off + ch]
+                        let hi = lo
+                        for p in 1..pixels {
+                            let v = vals[off + p * c + ch]
+                            if v < lo { lo = v }
+                            if v > hi { hi = v }
+                        }
+                        if hi > lo + 1e-6f32 {
+                            let inv = 1.0f32 / (hi - lo)
+                            for p in 0..pixels {
+                                let idx = off + p * c + ch
+                                vals[idx] = (vals[idx] - lo) * inv
+                            }
+                        }
+                    }
+                }
+                Tensor.from_vec(cur.shape(), move vals)?
+            }
+            2 => color_jitter(cur, 0.9f32 * mag_frac, 0.0f32, 0.0f32, 0.0f32, mut rng)?
+            3 => color_jitter(cur, 0.0f32, 0.9f32 * mag_frac, 0.0f32, 0.0f32, mut rng)?
+            4 => color_jitter(cur, 0.0f32, 0.0f32, 0.9f32 * mag_frac, 0.0f32, mut rng)?
+            5 => {
+                // Solarize: invert pixels >= threshold
+                let thresh = 1.0f32 - mag_frac
+                let vals = cur.data().to_vec()
+                for i in 0..vals.len() {
+                    if vals[i] >= thresh { vals[i] = 1.0f32 - vals[i] }
+                }
+                Tensor.from_vec(cur.shape(), move vals)?
+            }
+            6 => {
+                // Posterize: quantize to 8..4 bits
+                let bits = 8 - (magnitude * 4) / 30
+                let levels = ((1u64 << bits) - 1).to_f32()
+                let vals = cur.data().to_vec()
+                for i in 0..vals.len() {
+                    let v = tx_clamp_f64(vals[i].to_f64(), 0.0f64, 1.0f64).to_f32()
+                    vals[i] = (v * levels).floor() / levels
+                }
+                Tensor.from_vec(cur.shape(), move vals)?
+            }
+            7 => random_rotation(cur, 30.0f32 * mag_frac, 0.0f32, mut rng)?
+            8 => random_affine(cur, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 18.0f32 * mag_frac, 0.0f32, mut rng)?
+            _ => random_affine(cur, 0.0f32, 0.3f32 * mag_frac, 0.3f32 * mag_frac, 1.0f32, 1.0f32, 0.0f32, 0.0f32, mut rng)?
+        }
+    }
+    cur
+}
+
+/// Applies SpecAugment (frequency and time masking) to a `[T, F]` spectrogram or `[N, T, F]`
+/// spectrogram batch by zeroing/filling up to `num_freq_masks` frequency bands (width `<= freq_mask_param`)
+/// and `num_time_masks` time spans (width `<= time_mask_param`) with `fill_value`.
+pub fn spec_augment(
+    x: Tensor,
+    freq_mask_param: u64,
+    num_freq_masks: u64,
+    time_mask_param: u64,
+    num_time_masks: u64,
+    fill_value: f32,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    if !fill_value.is_finite() { fail .InvalidHyperparameter }
+    let (n, t_len, f_len) = if x.rank() == 2 {
+        (1u64, x.shape()[0], x.shape()[1])
+    } else if x.rank() == 3 {
+        (x.shape()[0], x.shape()[1], x.shape()[2])
+    } else {
+        fail .RankMismatch { expected: 3, actual: x.rank() }
+    }
+    let out = x.data().to_vec()
+    let stride = t_len * f_len
+    for b in 0..n {
+        let base = b * stride
+        // Frequency masks
+        let max_f = std.num.min(freq_mask_param, f_len)
+        if max_f > 0 {
+            for _ in 0..num_freq_masks {
+                let fw = rng.below(max_f + 1)
+                if fw == 0 { continue }
+                let f0 = rng.below(f_len - fw + 1)
+                for t in 0..t_len {
+                    let row = base + t * f_len + f0
+                    std.slice.fill(mut out.slice_mut(row, row + fw), fill_value)
+                }
+            }
+        }
+        // Time masks
+        let max_t = std.num.min(time_mask_param, t_len)
+        if max_t > 0 {
+            for _ in 0..num_time_masks {
+                let tw = rng.below(max_t + 1)
+                if tw == 0 { continue }
+                let t0 = rng.below(t_len - tw + 1)
+                for dt in 0..tw {
+                    let row = base + (t0 + dt) * f_len
+                    std.slice.fill(mut out.slice_mut(row, row + f_len), fill_value)
+                }
+            }
+        }
+    }
+    Tensor.from_vec(x.shape(), move out)?
+}
+
+priv fn tx_sample_normal(mut rng: std.rand.Rng) -> f64 {
+    let u1 = rng.unit_f32().to_f64()
+    let u2 = rng.unit_f32().to_f64()
+    let safe_u1 = if u1 < 1e-12f64 { 1e-12f64 } else { u1 }
+    (-2.0f64 * safe_u1.ln()).sqrt() * (2.0f64 * 3.14159265358979323846f64 * u2).cos()
+}
+
+priv fn tx_sample_gamma(alpha: f64, mut rng: std.rand.Rng) -> f64 {
+    if alpha < 1.0f64 {
+        let g = tx_sample_gamma(alpha + 1.0f64, mut rng)
+        let u = rng.unit_f32().to_f64()
+        let safe_u = if u < 1e-12f64 { 1e-12f64 } else { u }
+        return g * safe_u.pow(1.0f64 / alpha)
+    }
+    let d = alpha - 1.0f64 / 3.0f64
+    let c = 1.0f64 / (9.0f64 * d).sqrt()
+    loop {
+        let z = tx_sample_normal(mut rng)
+        let v = 1.0f64 + c * z
+        if v <= 0.0f64 { continue }
+        let v3 = v * v * v
+        let u = rng.unit_f32().to_f64()
+        if u < 1.0f64 - 0.0331f64 * z * z * z * z {
+            return d * v3
+        }
+        let safe_u = if u < 1e-12f64 { 1e-12f64 } else { u }
+        if safe_u.ln() < 0.5f64 * z * z + d * (1.0f64 - v3 + v3.ln()) {
+            return d * v3
+        }
+    }
+}
+
+priv fn tx_sample_beta(alpha: f32, mut rng: std.rand.Rng) -> f32 {
+    if alpha <= 0.0f32 { return 1.0f32 }
+    let a = alpha.to_f64()
+    let g1 = tx_sample_gamma(a, mut rng)
+    let g2 = tx_sample_gamma(a, mut rng)
+    if g1 + g2 <= 1e-12f64 { 0.5f32 } else { (g1 / (g1 + g2)).to_f32() }
+}
+
+/// Applies MixUp batch augmentation (`lam ~ Beta(alpha, alpha)`): mixes `x` and soft/one-hot
+/// targets `y` linearly with a random batch permutation and returns `(mixed_x, mixed_y, lam)`.
+pub fn mixup_batch(
+    x: Tensor,
+    y: Tensor,
+    alpha: f32,
+    mut rng: std.rand.Rng,
+) -> (Tensor, Tensor, f32) fails { Error } {
+    if !alpha.is_finite() || alpha < 0.0f32 { fail .InvalidHyperparameter }
+    if x.rank() == 0 || y.rank() == 0 { fail .RankMismatch { expected: 2, actual: 0 } }
+    let n = x.shape()[0]
+    if y.shape()[0] != n { fail .IncompatibleShapes }
+    let lam = tx_sample_beta(alpha, mut rng)
+    let perm = Vec.from_fn(n) { i => i }
+    rng.shuffle(mut perm)
+    let x_stride = x.numel() / n
+    let y_stride = y.numel() / n
+    let xd = x.data()
+    let yd = y.data()
+    let x_out = Vec.filled(xd.len(), 0.0f32)
+    let y_out = Vec.filled(yd.len(), 0.0f32)
+    let one_m = 1.0f32 - lam
+    for b in 0..n {
+        let p = perm[b]
+        for i in 0..x_stride {
+            x_out[b * x_stride + i] = lam * xd[b * x_stride + i] + one_m * xd[p * x_stride + i]
+        }
+        for i in 0..y_stride {
+            y_out[b * y_stride + i] = lam * yd[b * y_stride + i] + one_m * yd[p * y_stride + i]
+        }
+    }
+    let mx = Tensor.from_vec(x.shape(), move x_out)?
+    let my = Tensor.from_vec(y.shape(), move y_out)?
+    (move mx, move my, lam)
+}
+
+/// Applies CutMix batch augmentation to an NHWC `[N, H, W, C]` image batch and soft/one-hot
+/// targets `y` (`[N, ...]`), pasting a random rectangular patch from a permuted sample and
+/// mixing targets by the exact un-occluded area fraction `lam_adj`.
+pub fn cutmix_batch(
+    x: Tensor,
+    y: Tensor,
+    alpha: f32,
+    mut rng: std.rand.Rng,
+) -> (Tensor, Tensor, f32) fails { Error } {
+    if !alpha.is_finite() || alpha < 0.0f32 { fail .InvalidHyperparameter }
+    if x.rank() != 4 { fail .RankMismatch { expected: 4, actual: x.rank() } }
+    if y.rank() == 0 { fail .RankMismatch { expected: 2, actual: 0 } }
+    let n = x.shape()[0]
+    let h = x.shape()[1]
+    let w = x.shape()[2]
+    let c = x.shape()[3]
+    if y.shape()[0] != n { fail .IncompatibleShapes }
+    let lam = tx_sample_beta(alpha, mut rng)
+    let perm = Vec.from_fn(n) { i => i }
+    rng.shuffle(mut perm)
+    let cut_ratio = (1.0f64 - lam.to_f64()).sqrt()
+    let cut_w = (w.to_f64() * cut_ratio).round().to_i64()
+    let cut_h = (h.to_f64() * cut_ratio).round().to_i64()
+    let cx = rng.below(w).to_i64()
+    let cy = rng.below(h).to_i64()
+    let x1 = tx_clamp_i64(cx - cut_w / 2i64, 0i64, w.to_i64()).to_u64()
+    let y1 = tx_clamp_i64(cy - cut_h / 2i64, 0i64, h.to_i64()).to_u64()
+    let x2 = tx_clamp_i64(cx + cut_w / 2i64, 0i64, w.to_i64()).to_u64()
+    let y2 = tx_clamp_i64(cy + cut_h / 2i64, 0i64, h.to_i64()).to_u64()
+    let box_area = (x2 - x1) * (y2 - y1)
+    let lam_adj = (1.0f64 - box_area.to_f64() / (h * w).to_f64()).to_f32()
+    let one_m = 1.0f32 - lam_adj
+
+    let xd = x.data()
+    let yd = y.data()
+    let x_out = xd.to_vec()
+    let y_out = Vec.filled(yd.len(), 0.0f32)
+    let img_stride = h * w * c
+    let y_stride = y.numel() / n
+    for b in 0..n {
+        let p = perm[b]
+        if x2 > x1 && y2 > y1 {
+            let copy_w = (x2 - x1) * c
+            for row in y1..y2 {
+                let d_off = b * img_stride + (row * w + x1) * c
+                let s_off = p * img_stride + (row * w + x1) * c
+                let _ = std.slice.copy_from(mut x_out.slice_mut(d_off, d_off + copy_w), xd[s_off..s_off + copy_w])
+            }
+        }
+        for i in 0..y_stride {
+            y_out[b * y_stride + i] = lam_adj * yd[b * y_stride + i] + one_m * yd[p * y_stride + i]
+        }
+    }
+    let mx = Tensor.from_vec(x.shape(), move x_out)?
+    let my = Tensor.from_vec(y.shape(), move y_out)?
+    (move mx, move my, lam_adj)
+}
+
+/// Batch-level label-mixing augmentation (`MixUp` or `CutMix`).
+@derive(Copy, Show)
+pub enum BatchTransform {
+    /// Linearly interpolates inputs and targets with `Beta(alpha, alpha)`.
+    MixUp { alpha: f32 }
+    /// Pastes a random rectangular patch and interpolates targets by un-occluded area fraction.
+    CutMix { alpha: f32 }
+}
+
+/// Applies this batch-level augmentation to `(x, y)` using `rng`, returning `(x', y', lambda)`.
+pub fn BatchTransform.apply(
+    bt: BatchTransform,
+    x: Tensor,
+    y: Tensor,
+    mut rng: std.rand.Rng,
+) -> (Tensor, Tensor, f32) fails { Error } {
+    match bt {
+        .MixUp { alpha } => mixup_batch(x, y, alpha, mut rng)?
+        .CutMix { alpha } => cutmix_batch(x, y, alpha, mut rng)?
+    }
+}
+
+/// Composable NHWC image and audio spectrogram transform step (thread-safe `Shareable` for
+/// parallel and async prefetching).
 @derive(Show)
 pub enum DataTransform {
     NormalizeChannels { mean: Vec<f32>, std: Vec<f32> }
     RandomHorizontalFlip { prob: f32 }
     RandomCropPad { crop_h: u64, crop_w: u64, pad: u64, pad_value: f32 = 0.0 }
     RandomCutout { mask_h: u64, mask_w: u64, prob: f32, fill_value: f32 = 0.0 }
+    /// Resizes an NHWC image or batch to `[height, width]` with interpolation `mode`.
+    Resize { height: u64, width: u64, mode: ResizeMode = .Bilinear }
+    /// Random area-scaled & aspect-ratio crop resized to `[height, width]`.
+    RandomResizedCrop {
+        height: u64
+        width: u64
+        scale_min: f32 = 0.08
+        scale_max: f32 = 1.0
+        ratio_min: f32 = 0.75
+        ratio_max: f32 = 1.3333334
+        mode: ResizeMode = .Bilinear
+    }
+    /// Centered spatial `[height, width]` crop.
+    CenterCrop { height: u64, width: u64 }
+    /// Randomly flips each NHWC image vertically with probability `prob`.
+    RandomVerticalFlip { prob: f32 }
+    /// Randomly rotates each NHWC image within `[-max_degrees, +max_degrees]`.
+    RandomRotation { max_degrees: f32, fill_value: f32 = 0.0 }
+    /// Random affine transform (rotation, translation, scale, horizontal shear).
+    RandomAffine {
+        max_degrees: f32
+        translate_x: f32 = 0.0
+        translate_y: f32 = 0.0
+        scale_min: f32 = 1.0
+        scale_max: f32 = 1.0
+        shear_deg: f32 = 0.0
+        fill_value: f32 = 0.0
+    }
+    /// Random brightness, contrast, saturation, and hue jitter.
+    ColorJitter {
+        brightness: f32 = 0.0
+        contrast: f32 = 0.0
+        saturation: f32 = 0.0
+        hue: f32 = 0.0
+    }
+    /// Separable 2D Gaussian blur with odd `kernel_size` and random sigma in `[sigma_min, sigma_max]`.
+    GaussianBlur { kernel_size: u64, sigma_min: f32 = 0.1, sigma_max: f32 = 2.0 }
+    /// Randomly converts RGB/RGBA images to grayscale with probability `prob`.
+    RandomGrayscale { prob: f32 }
+    /// RandAugment applying `num_ops` random ops at strength `magnitude` (`0..=30`).
+    RandAugment { num_ops: u64 = 2, magnitude: u64 = 9 }
+    /// SpecAugment frequency & time masking on `[T, F]` or `[N, T, F]` spectrograms.
+    SpecAugment {
+        freq_mask_param: u64
+        num_freq_masks: u64 = 1
+        time_mask_param: u64
+        num_time_masks: u64 = 1
+        fill_value: f32 = 0.0
+    }
 }
 
-/// Applies this single NHWC image transform step to `x` using `rng` for stochastic operations.
+/// Composable step combining built-in `DataTransform` ops and custom pure function-pointer
+/// tensor transforms (`fn(Tensor, mut std.rand.Rng) -> Result<Tensor, Error>`).
+pub enum CustomTransformStep {
+    /// Standard built-in `DataTransform` step.
+    Builtin(DataTransform)
+    /// Custom pure function-pointer tensor transform.
+    Custom(fn(Tensor, mut std.rand.Rng) -> Result<Tensor, Error>)
+}
+
+/// Ordered pipeline supporting interleaved built-in `DataTransform`s and custom function-pointer
+/// transforms (use `apply_with_custom` for arbitrary capturing closures).
+pub struct CustomTransformPipeline {
+    priv steps: Vec<CustomTransformStep>
+}
+
+/// Creates an empty `CustomTransformPipeline`.
+pub fn CustomTransformPipeline.new() -> CustomTransformPipeline {
+    CustomTransformPipeline { steps: [] }
+}
+
+/// Wraps a vector of `CustomTransformStep`s into a `CustomTransformPipeline`.
+pub fn CustomTransformPipeline.from_vec(
+    move steps: Vec<CustomTransformStep>,
+) -> CustomTransformPipeline {
+    CustomTransformPipeline { steps }
+}
+
+/// Appends a `CustomTransformStep` to the pipeline.
+pub fn CustomTransformPipeline.push(mut p: CustomTransformPipeline, move step: CustomTransformStep) {
+    p.steps.push(move step)
+}
+
+/// Returns the number of steps in `p`.
+pub fn CustomTransformPipeline.len(p: CustomTransformPipeline) -> u64 { p.steps.len() }
+
+/// Applies all steps in `p` sequentially to a cloned copy of `x` using `rng`.
+pub fn CustomTransformPipeline.apply(
+    p: CustomTransformPipeline,
+    x: Tensor,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    let cur = Tensor { dims: x.shape().to_vec(), values: x.data().to_vec() }
+    for step in p.steps {
+        cur = match step {
+            .Builtin(dt) => dt.apply(cur, mut rng)?
+            .Custom(f) => tx_call_custom(f, cur, mut rng)?
+        }
+    }
+    cur
+}
+
+/// Applies all steps in `p` followed by a capturing closure transform `custom(tensor, mut rng)`.
+pub fn CustomTransformPipeline.apply_with_custom(
+    p: CustomTransformPipeline,
+    x: Tensor,
+    mut rng: std.rand.Rng,
+    custom: (Tensor, mut std.rand.Rng) -> Tensor fails E,
+) -> Tensor fails { Error, E } {
+    let cur = p.apply(x, mut rng)?
+    custom(cur, mut rng)?
+}
+
+priv fn tx_call_custom(
+    f: fn(Tensor, mut std.rand.Rng) -> Result<Tensor, Error>,
+    x: Tensor,
+    mut rng: std.rand.Rng,
+) -> Tensor fails { Error } {
+    match f(x, mut rng) {
+        .Ok(out) => out
+        .Err(e) => fail e
+    }
+}
+
+/// Applies this single transform step to `x` using `rng` for stochastic operations.
 pub fn DataTransform.apply(
     t: DataTransform,
     x: Tensor,
@@ -266,6 +1326,27 @@ pub fn DataTransform.apply(
         }
         .RandomCutout { mask_h, mask_w, prob, fill_value } => {
             random_cutout(x, mask_h, mask_w, prob, fill_value, mut rng)?
+        }
+        .Resize { height, width, mode } => resize_image(x, height, width, mode)?
+        .RandomResizedCrop { height, width, scale_min, scale_max, ratio_min, ratio_max, mode } => {
+            random_resized_crop(x, height, width, scale_min, scale_max, ratio_min, ratio_max, mode, mut rng)?
+        }
+        .CenterCrop { height, width } => center_crop(x, height, width)?
+        .RandomVerticalFlip { prob } => random_vertical_flip(x, prob, mut rng)?
+        .RandomRotation { max_degrees, fill_value } => random_rotation(x, max_degrees, fill_value, mut rng)?
+        .RandomAffine { max_degrees, translate_x, translate_y, scale_min, scale_max, shear_deg, fill_value } => {
+            random_affine(x, max_degrees, translate_x, translate_y, scale_min, scale_max, shear_deg, fill_value, mut rng)?
+        }
+        .ColorJitter { brightness, contrast, saturation, hue } => {
+            color_jitter(x, brightness, contrast, saturation, hue, mut rng)?
+        }
+        .GaussianBlur { kernel_size, sigma_min, sigma_max } => {
+            gaussian_blur(x, kernel_size, sigma_min, sigma_max, mut rng)?
+        }
+        .RandomGrayscale { prob } => random_grayscale(x, prob, mut rng)?
+        .RandAugment { num_ops, magnitude } => rand_augment(x, num_ops, magnitude, mut rng)?
+        .SpecAugment { freq_mask_param, num_freq_masks, time_mask_param, num_time_masks, fill_value } => {
+            spec_augment(x, freq_mask_param, num_freq_masks, time_mask_param, num_time_masks, fill_value, mut rng)?
         }
     }
 }
@@ -304,6 +1385,18 @@ pub fn TransformPipeline.apply(
         cur = t.apply(cur, mut rng)?
     }
     cur
+}
+
+/// Runs every transform step in `p` followed by a caller-supplied capturing closure transform
+/// `custom(tensor, mut rng) -> Tensor`.
+pub fn TransformPipeline.apply_with_custom(
+    p: TransformPipeline,
+    x: Tensor,
+    mut rng: std.rand.Rng,
+    custom: (Tensor, mut std.rand.Rng) -> Tensor fails E,
+) -> Tensor fails { Error, E } {
+    let cur = p.apply(x, mut rng)?
+    custom(cur, mut rng)?
 }
 
 /// Applies the pipeline to each sample of a 4D NHWC batch `[N, H, W, C]` in parallel using

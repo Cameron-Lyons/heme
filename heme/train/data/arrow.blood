@@ -1,7 +1,10 @@
 /// Pure-Blood Apache Arrow IPC Stream & File reader and writer (`caps: []`):
-/// - Minimal Flatbuffers reader & forward builder (`Message`, `Schema`, `Field`, `RecordBatch`, `Footer`)
-/// - Numeric (`Int8..64`, `UInt8..64`, `Float16/32/64`), `Utf8`/`LargeUtf8`, and `FixedSizeList` arrays
-/// - Decodes Arrow columns directly into `Tensor`, `IndexTensor`, and `Vec<str>`
+/// - Minimal Flatbuffers reader & forward builder (`Message`, `Schema`, `Field`, `RecordBatch`, `DictionaryBatch`, `Footer`)
+/// - Uncompressed, `LZ4_FRAME`, and `ZSTD` compressed `RecordBatch` buffers (`BodyCompression`)
+/// - Numeric (`Int8..64`, `UInt8..64`, `Float16/32/64`), `Bool`, `Utf8`/`LargeUtf8`, `Binary`/`LargeBinary`,
+///   `Decimal128`, Temporal (`Date32`/`Date64`/`Time32`/`Time64`/`Timestamp`), `FixedSizeList`,
+///   `List`/`LargeList`, `Struct`, `Map`, and `Dictionary`-encoded arrays
+/// - Explicit per-column null/validity bitmaps (`validity`, `null_count`, `is_valid`) and `ParserLimits` caps
 namespace heme
 
 // =========================================================================
@@ -11,6 +14,12 @@ namespace heme
 priv fn fb_u8(buf: [u8], pos: u64) -> u8 fails { Error } {
     if pos >= buf.len() { fail .BadFormat }
     buf[pos]
+}
+
+@overflow(wrap)
+priv fn fb_i8(buf: [u8], pos: u64) -> i8 fails { Error } {
+    if pos >= buf.len() { fail .BadFormat }
+    (((buf[pos].to_u32() << 24).cast_signed()) >> 24).to_i8()
 }
 
 priv fn fb_u16(buf: [u8], pos: u64) -> u16 fails { Error } {
@@ -82,6 +91,23 @@ priv fn fb_str(buf: [u8], field_pos: u64) -> str fails { Error } {
 // 2. Arrow Schema & RecordBatch Data Model
 // =========================================================================
 
+/// Arrow IPC body buffer compression codec (`BodyCompression.codec`).
+@derive(Copy, Eq, Show)
+pub enum ArrowCompression {
+    Uncompressed
+    Lz4Frame
+    Zstd
+}
+
+/// Arrow temporal unit (`TimeUnit` enum in Arrow Flatbuffers).
+@derive(Copy, Eq, Show)
+pub enum ArrowTimeUnit {
+    Second
+    Millisecond
+    Microsecond
+    Nanosecond
+}
+
 /// Arrow primitive numeric element type.
 @derive(Copy, Eq, Show)
 pub enum ArrowPrimitive {
@@ -98,38 +124,82 @@ pub enum ArrowPrimitive {
     Float64
 }
 
+/// Arrow dictionary encoding metadata attached to a dictionary-encoded `ArrowField`.
+@derive(Copy, Eq, Show)
+pub struct ArrowDictionarySpec {
+    pub id: i64
+    pub index_type: ArrowPrimitive
+    pub is_ordered: bool
+}
+
 /// Arrow column data type supported by Heme's Arrow IPC reader/writer.
 @derive(Copy, Eq, Show)
 pub enum ArrowFieldType {
     Primitive(ArrowPrimitive)
+    Bool
     Utf8
     LargeUtf8
+    Binary
+    LargeBinary
+    Decimal128 { precision: i32, scale: i32 }
+    Date32
+    Date64
+    Time32(ArrowTimeUnit)
+    Time64(ArrowTimeUnit)
+    Timestamp(ArrowTimeUnit)
     FixedSizeList { elem: ArrowPrimitive, list_size: u64 }
+    List
+    LargeList
+    Struct
+    Map { keys_sorted: bool }
 }
 
-/// One column schema entry from an Arrow IPC `Schema` message.
+/// One column schema entry from an Arrow IPC `Schema` message (recursive for List/Struct/Map).
 @derive(Show)
 pub struct ArrowField {
     pub name: str
     pub field_type: ArrowFieldType
     pub nullable: bool
+    pub children: Vec<ArrowField>
+    pub dictionary: Option<ArrowDictionarySpec>
 }
 
 /// Decoded column array stored inside an `ArrowRecordBatch`.
 pub enum ArrowColumnData {
-    /// Numeric float array (`[num_rows]` or `[num_rows, list_size]`).
+    /// Numeric float array (`[num_rows]` or `[num_rows, list_size]`), including scaled `Decimal128`.
     Float32(Tensor)
-    /// Exact integer array (`[num_rows]` or `[num_rows, list_size]`).
+    /// Exact integer or temporal array (`[num_rows]` or `[num_rows, list_size]`).
     Int64(IndexTensor)
+    /// Bit-packed boolean array of length `num_rows`.
+    Bool(Vec<bool>)
     /// UTF-8 string array of length `num_rows`.
     Utf8(Vec<str>)
+    /// Variable-length binary array of length `num_rows`.
+    Binary(Vec<Vec<u8>>)
+    /// Variable-length `List<T>` / `LargeList<T>` stored as row offsets + child values + child validity.
+    List { offsets: Vec<u64>, values: Vec<ArrowColumnData>, elem_valid: Vec<bool> }
+    /// Nested `Struct` column stored as child field descriptors, values, and per-field validities.
+    Struct {
+        num_rows: u64
+        fields: Vec<ArrowField>
+        cols: Vec<ArrowColumnData>
+        valids: Vec<Vec<bool>>
+    }
+    /// Variable-length `Map<K, V>` stored as row offsets + entries keys/values + validities.
+    Map {
+        offsets: Vec<u64>
+        keys: Vec<ArrowColumnData>
+        values: Vec<ArrowColumnData>
+        val_valid: Vec<bool>
+    }
 }
 
-/// One decoded Arrow IPC `RecordBatch`.
+/// One decoded Arrow IPC `RecordBatch` with explicit per-column null/validity bitmaps.
 pub struct ArrowRecordBatch {
     pub num_rows: u64
     pub fields: Vec<ArrowField>
     priv columns: std.OrderedMap<str, ArrowColumnData>
+    priv validities: std.OrderedMap<str, Vec<bool>>
 }
 
 /// Returns the number of columns in the Arrow record batch.
@@ -140,7 +210,28 @@ pub fn ArrowRecordBatch.column_names(b: ArrowRecordBatch) -> Vec<str> {
     [f.name.clone() for f in b.fields]
 }
 
-/// Extracts a float numeric or fixed-size float-list column as a dense `f32` `Tensor`.
+/// Returns the explicit per-row validity mask for column `name` (`true` = valid, `false` = NULL),
+/// or `None` if `name` is not present.
+pub fn ArrowRecordBatch.validity(b: ArrowRecordBatch, name: str) -> Option<Vec<bool>> {
+    if b.validities.get_view(name) is .Some(v) { .Some([x for x in v]) } else { .None }
+}
+
+/// Returns the number of NULL rows in column `name` (or `0` if unknown).
+pub fn ArrowRecordBatch.null_count(b: ArrowRecordBatch, name: str) -> u64 {
+    let .Some(v) = b.validities.get_view(name) else { return 0 }
+    let n: u64 = 0
+    for ok in v { if !ok { n += 1 } }
+    n
+}
+
+/// Returns `true` when row `row` of column `name` is non-null.
+pub fn ArrowRecordBatch.is_valid(b: ArrowRecordBatch, name: str, row: u64) -> bool {
+    let .Some(v) = b.validities.get_view(name) else { return false }
+    if row >= v.len() { return false }
+    v[row]
+}
+
+/// Extracts a float numeric, decimal, or fixed-size float-list column as a dense `f32` `Tensor`.
 pub fn ArrowRecordBatch.f32_column(b: ArrowRecordBatch, name: str) -> Tensor fails { Error } {
     let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
     match col {
@@ -149,7 +240,7 @@ pub fn ArrowRecordBatch.f32_column(b: ArrowRecordBatch, name: str) -> Tensor fai
     }
 }
 
-/// Extracts an integer numeric or fixed-size int-list column as an exact `i64` `IndexTensor`.
+/// Extracts an integer, temporal, or fixed-size int-list column as an exact `i64` `IndexTensor`.
 pub fn ArrowRecordBatch.i64_column(b: ArrowRecordBatch, name: str) -> IndexTensor fails { Error } {
     let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
     match col {
@@ -158,7 +249,7 @@ pub fn ArrowRecordBatch.i64_column(b: ArrowRecordBatch, name: str) -> IndexTenso
     }
 }
 
-/// Extracts a `Utf8` or `LargeUtf8` column as `Vec<str>`.
+/// Extracts a `Utf8` or `LargeUtf8` (or dictionary-encoded string) column as `Vec<str>`.
 pub fn ArrowRecordBatch.str_column(b: ArrowRecordBatch, name: str) -> Vec<str> fails { Error } {
     let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
     match col {
@@ -167,18 +258,265 @@ pub fn ArrowRecordBatch.str_column(b: ArrowRecordBatch, name: str) -> Vec<str> f
     }
 }
 
+/// Extracts a `Bool` column as `Vec<bool>`.
+pub fn ArrowRecordBatch.bool_column(b: ArrowRecordBatch, name: str) -> Vec<bool> fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .Bool(vs) => vs.clone()
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Extracts a `Binary` or `LargeBinary` column as `Vec<Vec<u8>>`.
+pub fn ArrowRecordBatch.binary_column(b: ArrowRecordBatch, name: str) -> Vec<Vec<u8>> fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .Binary(vs) => vs.clone()
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Extracts a scaled `Decimal128` column as a 1D `f32` `Tensor`.
+pub fn ArrowRecordBatch.decimal_column(b: ArrowRecordBatch, name: str) -> Tensor fails { Error } {
+    b.f32_column(name)?
+}
+
+/// Extracts a temporal (`Date32`/`Date64`/`Time32`/`Time64`/`Timestamp`) column as an exact `i64` `IndexTensor`.
+pub fn ArrowRecordBatch.temporal_column(b: ArrowRecordBatch, name: str) -> IndexTensor fails { Error } {
+    b.i64_column(name)?
+}
+
+/// Extracts a `List<Float32>` or `LargeList<Float32>` column preserving NULL lists and NULL elements.
+pub fn ArrowRecordBatch.list_f32_column(
+    b: ArrowRecordBatch,
+    name: str,
+) -> Vec<Option<Vec<Option<f32>>>> fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    let .Some(row_valid) = b.validities.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .List { offsets, values, elem_valid } => {
+            if values.len() != 1 { fail .BadFormat }
+            let .Float32(t) = values[0] else { fail .UnsupportedDType }
+            let d = t.data()
+            let out: Vec<Option<Vec<Option<f32>>>> = Vec.with_capacity(b.num_rows)
+            for r in 0..b.num_rows {
+                if !row_valid[r] {
+                    out.push(.None)
+                } else {
+                    let s0 = offsets[r]
+                    let s1 = offsets[r + 1]
+                    let row: Vec<Option<f32>> = Vec.with_capacity(s1 - s0)
+                    for i in s0..s1 {
+                        if elem_valid[i] { row.push(.Some(d[i])) } else { row.push(.None) }
+                    }
+                    out.push(.Some(move row))
+                }
+            }
+            out
+        }
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Extracts a `List<Int64>` or `LargeList<Int64>` column preserving NULL lists and NULL elements.
+pub fn ArrowRecordBatch.list_i64_column(
+    b: ArrowRecordBatch,
+    name: str,
+) -> Vec<Option<Vec<Option<i64>>>> fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    let .Some(row_valid) = b.validities.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .List { offsets, values, elem_valid } => {
+            if values.len() != 1 { fail .BadFormat }
+            let .Int64(t) = values[0] else { fail .UnsupportedDType }
+            let d = t.data()
+            let out: Vec<Option<Vec<Option<i64>>>> = Vec.with_capacity(b.num_rows)
+            for r in 0..b.num_rows {
+                if !row_valid[r] {
+                    out.push(.None)
+                } else {
+                    let s0 = offsets[r]
+                    let s1 = offsets[r + 1]
+                    let row: Vec<Option<i64>> = Vec.with_capacity(s1 - s0)
+                    for i in s0..s1 {
+                        if elem_valid[i] { row.push(.Some(d[i])) } else { row.push(.None) }
+                    }
+                    out.push(.Some(move row))
+                }
+            }
+            out
+        }
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Extracts a `List<Utf8>` or `LargeList<Utf8>` column preserving NULL lists and NULL elements.
+pub fn ArrowRecordBatch.list_str_column(
+    b: ArrowRecordBatch,
+    name: str,
+) -> Vec<Option<Vec<Option<str>>>> fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    let .Some(row_valid) = b.validities.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .List { offsets, values, elem_valid } => {
+            if values.len() != 1 { fail .BadFormat }
+            let .Utf8(vs) = values[0] else { fail .UnsupportedDType }
+            let out: Vec<Option<Vec<Option<str>>>> = Vec.with_capacity(b.num_rows)
+            for r in 0..b.num_rows {
+                if !row_valid[r] {
+                    out.push(.None)
+                } else {
+                    let s0 = offsets[r]
+                    let s1 = offsets[r + 1]
+                    let row: Vec<Option<str>> = Vec.with_capacity(s1 - s0)
+                    for i in s0..s1 {
+                        if elem_valid[i] { row.push(.Some(vs[i].clone())) } else { row.push(.None) }
+                    }
+                    out.push(.Some(move row))
+                }
+            }
+            out
+        }
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Extracts a nested `Struct` column as a child `ArrowRecordBatch` of its fields.
+pub fn ArrowRecordBatch.struct_column(
+    b: ArrowRecordBatch,
+    name: str,
+) -> ArrowRecordBatch fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .Struct { num_rows, fields, cols, valids } => {
+            let cmap: std.OrderedMap<str, ArrowColumnData> = std.OrderedMap.with_capacity(fields.len())
+            let vmap: std.OrderedMap<str, Vec<bool>> = std.OrderedMap.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                cmap.insert(fields[i].name.clone(), cols[i].clone())
+                vmap.insert(fields[i].name.clone(), valids[i].clone())
+            }
+            ArrowRecordBatch {
+                num_rows,
+                fields: fields.clone(),
+                columns: cmap,
+                validities: vmap,
+            }
+        }
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Extracts a `Map<Utf8, Float32>` column preserving NULL maps and NULL entry values.
+pub fn ArrowRecordBatch.map_str_f32_column(
+    b: ArrowRecordBatch,
+    name: str,
+) -> Vec<Option<Vec<(str, Option<f32>)>>> fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    let .Some(row_valid) = b.validities.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .Map { offsets, keys, values, val_valid } => {
+            if keys.len() != 1 || values.len() != 1 { fail .BadFormat }
+            let .Utf8(ks) = keys[0] else { fail .UnsupportedDType }
+            let .Float32(vt) = values[0] else { fail .UnsupportedDType }
+            let vd = vt.data()
+            let out: Vec<Option<Vec<(str, Option<f32>)>>> = Vec.with_capacity(b.num_rows)
+            for r in 0..b.num_rows {
+                if !row_valid[r] {
+                    out.push(.None)
+                } else {
+                    let s0 = offsets[r]
+                    let s1 = offsets[r + 1]
+                    let pairs: Vec<(str, Option<f32>)> = Vec.with_capacity(s1 - s0)
+                    for i in s0..s1 {
+                        let v: Option<f32> = if val_valid[i] { .Some(vd[i]) } else { .None }
+                        pairs.push((ks[i].clone(), v))
+                    }
+                    out.push(.Some(move pairs))
+                }
+            }
+            out
+        }
+        _ => fail .UnsupportedDType
+    }
+}
+
+/// Extracts a `Map<Utf8, Int64>` column preserving NULL maps and NULL entry values.
+pub fn ArrowRecordBatch.map_str_i64_column(
+    b: ArrowRecordBatch,
+    name: str,
+) -> Vec<Option<Vec<(str, Option<i64>)>>> fails { Error } {
+    let .Some(col) = b.columns.get_view(name) else { fail .UnknownParameter }
+    let .Some(row_valid) = b.validities.get_view(name) else { fail .UnknownParameter }
+    match col {
+        .Map { offsets, keys, values, val_valid } => {
+            if keys.len() != 1 || values.len() != 1 { fail .BadFormat }
+            let .Utf8(ks) = keys[0] else { fail .UnsupportedDType }
+            let .Int64(vt) = values[0] else { fail .UnsupportedDType }
+            let vd = vt.data()
+            let out: Vec<Option<Vec<(str, Option<i64>)>>> = Vec.with_capacity(b.num_rows)
+            for r in 0..b.num_rows {
+                if !row_valid[r] {
+                    out.push(.None)
+                } else {
+                    let s0 = offsets[r]
+                    let s1 = offsets[r + 1]
+                    let pairs: Vec<(str, Option<i64>)> = Vec.with_capacity(s1 - s0)
+                    for i in s0..s1 {
+                        let v: Option<i64> = if val_valid[i] { .Some(vd[i]) } else { .None }
+                        pairs.push((ks[i].clone(), v))
+                    }
+                    out.push(.Some(move pairs))
+                }
+            }
+            out
+        }
+        _ => fail .UnsupportedDType
+    }
+}
+
 // =========================================================================
-// 3. Arrow Flatbuffers Schema & RecordBatch Decoding
+// 3. Arrow Flatbuffers Schema, DictionaryBatch & RecordBatch Decoding
 // =========================================================================
 
 priv const ARROW_HDR_SCHEMA: u8 = 1u8
+priv const ARROW_HDR_DICTIONARY_BATCH: u8 = 2u8
 priv const ARROW_HDR_RECORD_BATCH: u8 = 3u8
 
 priv const ARROW_TYPE_INT: u8 = 2u8
 priv const ARROW_TYPE_FLOAT: u8 = 3u8
+priv const ARROW_TYPE_BINARY: u8 = 4u8
 priv const ARROW_TYPE_UTF8: u8 = 5u8
+priv const ARROW_TYPE_BOOL: u8 = 6u8
+priv const ARROW_TYPE_DECIMAL: u8 = 7u8
+priv const ARROW_TYPE_DATE: u8 = 8u8
+priv const ARROW_TYPE_TIME: u8 = 9u8
+priv const ARROW_TYPE_TIMESTAMP: u8 = 10u8
+priv const ARROW_TYPE_LIST: u8 = 12u8
+priv const ARROW_TYPE_STRUCT: u8 = 13u8
 priv const ARROW_TYPE_FIXED_SIZE_LIST: u8 = 16u8
+priv const ARROW_TYPE_MAP: u8 = 17u8
+priv const ARROW_TYPE_LARGE_BINARY: u8 = 19u8
 priv const ARROW_TYPE_LARGE_UTF8: u8 = 20u8
+priv const ARROW_TYPE_LARGE_LIST: u8 = 21u8
+
+priv fn arrow_time_unit_from_i16(u: i16) -> ArrowTimeUnit fails { Error } {
+    match u {
+        0i16 => .Second
+        1i16 => .Millisecond
+        2i16 => .Microsecond
+        3i16 => .Nanosecond
+        _ => fail .UnsupportedDType
+    }
+}
+
+priv fn arrow_time_unit_to_i16(u: ArrowTimeUnit) -> i16 {
+    match u {
+        .Second => 0i16
+        .Millisecond => 1i16
+        .Microsecond => 2i16
+        .Nanosecond => 3i16
+    }
+}
 
 priv fn arrow_decode_primitive(buf: [u8], type_tag: u8, type_tbl: u64) -> ArrowPrimitive fails { Error } {
     if type_tag == ARROW_TYPE_INT {
@@ -220,7 +558,13 @@ priv fn arrow_decode_primitive(buf: [u8], type_tag: u8, type_tbl: u64) -> ArrowP
     fail .UnsupportedDType
 }
 
-priv fn arrow_decode_field(buf: [u8], tbl: u64) -> ArrowField fails { Error } {
+priv fn arrow_decode_field(
+    buf: [u8],
+    tbl: u64,
+    depth: u64,
+    limits: ParserLimits,
+) -> ArrowField fails { Error } {
+    limits.check_depth(depth)?
     let name = if fb_field_pos(buf, tbl, 0)? is .Some(p) { fb_str(buf, p)? } else { "" }
     let nullable = if fb_field_pos(buf, tbl, 1)? is .Some(p) { fb_u8(buf, p)? != 0u8 } else { true }
     let type_tag = if fb_field_pos(buf, tbl, 2)? is .Some(p) { fb_u8(buf, p)? } else { 0u8 }
@@ -230,35 +574,114 @@ priv fn arrow_decode_field(buf: [u8], tbl: u64) -> ArrowField fails { Error } {
         .None
     }
 
+    // Optional DictionaryEncoding (slot 4)
+    let dictionary: Option<ArrowDictionarySpec> = if fb_field_pos(buf, tbl, 4)? is .Some(dp) {
+        let dtbl = fb_indirect(buf, dp)?
+        let id = if fb_field_pos(buf, dtbl, 0)? is .Some(p) { fb_i64(buf, p)? } else { 0i64 }
+        let index_type: ArrowPrimitive = if fb_field_pos(buf, dtbl, 1)? is .Some(p) {
+            arrow_decode_primitive(buf, ARROW_TYPE_INT, fb_indirect(buf, p)?)?
+        } else {
+            .Int32
+        }
+        let is_ordered = if fb_field_pos(buf, dtbl, 2)? is .Some(p) {
+            fb_u8(buf, p)? != 0u8
+        } else {
+            false
+        }
+        .Some(ArrowDictionarySpec { id, index_type, is_ordered })
+    } else {
+        .None
+    }
+
+    // Decode children vector (slot 5) if present.
+    let children: Vec<ArrowField> = []
+    if fb_field_pos(buf, tbl, 5)? is .Some(cp) {
+        let (cstart, ccount) = fb_vector(buf, cp)?
+        limits.check_elements(ccount)?
+        for i in 0..ccount {
+            let child_tbl = fb_indirect(buf, cstart + i * 4)?
+            children.push(arrow_decode_field(buf, child_tbl, depth + 1, limits)?)
+        }
+    }
+
     let field_type: ArrowFieldType = if type_tag == ARROW_TYPE_INT || type_tag == ARROW_TYPE_FLOAT {
         let .Some(tt) = type_tbl else { fail .BadFormat }
         .Primitive(arrow_decode_primitive(buf, type_tag, tt)?)
+    } else if type_tag == ARROW_TYPE_BOOL {
+        .Bool
     } else if type_tag == ARROW_TYPE_UTF8 {
         .Utf8
     } else if type_tag == ARROW_TYPE_LARGE_UTF8 {
         .LargeUtf8
+    } else if type_tag == ARROW_TYPE_BINARY {
+        .Binary
+    } else if type_tag == ARROW_TYPE_LARGE_BINARY {
+        .LargeBinary
+    } else if type_tag == ARROW_TYPE_DECIMAL {
+        let .Some(tt) = type_tbl else { fail .BadFormat }
+        let precision = if fb_field_pos(buf, tt, 0)? is .Some(p) { fb_i32(buf, p)? } else { 38i32 }
+        let scale = if fb_field_pos(buf, tt, 1)? is .Some(p) { fb_i32(buf, p)? } else { 0i32 }
+        let bw = if fb_field_pos(buf, tt, 2)? is .Some(p) { fb_i32(buf, p)? } else { 128i32 }
+        if bw != 128i32 { fail .UnsupportedDType }
+        .Decimal128 { precision, scale }
+    } else if type_tag == ARROW_TYPE_DATE {
+        let .Some(tt) = type_tbl else { fail .BadFormat }
+        let unit = if fb_field_pos(buf, tt, 0)? is .Some(p) { fb_i16(buf, p)? } else { 1i16 }
+        if unit == 0i16 { .Date32 } else if unit == 1i16 { .Date64 } else { fail .UnsupportedDType }
+    } else if type_tag == ARROW_TYPE_TIME {
+        let .Some(tt) = type_tbl else { fail .BadFormat }
+        let unit: ArrowTimeUnit = if fb_field_pos(buf, tt, 0)? is .Some(p) {
+            arrow_time_unit_from_i16(fb_i16(buf, p)?)?
+        } else {
+            .Millisecond
+        }
+        let bw = if fb_field_pos(buf, tt, 1)? is .Some(p) { fb_i32(buf, p)? } else { 32i32 }
+        if bw == 32i32 { .Time32(unit) } else if bw == 64i32 { .Time64(unit) } else { fail .UnsupportedDType }
+    } else if type_tag == ARROW_TYPE_TIMESTAMP {
+        let .Some(tt) = type_tbl else { fail .BadFormat }
+        let unit: ArrowTimeUnit = if fb_field_pos(buf, tt, 0)? is .Some(p) {
+            arrow_time_unit_from_i16(fb_i16(buf, p)?)?
+        } else {
+            .Second
+        }
+        .Timestamp(unit)
     } else if type_tag == ARROW_TYPE_FIXED_SIZE_LIST {
         let .Some(tt) = type_tbl else { fail .BadFormat }
         let list_size_i = if fb_field_pos(buf, tt, 0)? is .Some(p) { fb_i32(buf, p)? } else { 0i32 }
-        if list_size_i <= 0i32 { fail .BadFormat }
-        let .Some(children_p) = fb_field_pos(buf, tbl, 5)? else { fail .BadFormat }
-        let (cstart, ccount) = fb_vector(buf, children_p)?
-        if ccount != 1 { fail .BadFormat }
-        let child_tbl = fb_indirect(buf, cstart)?
-        let child = arrow_decode_field(buf, child_tbl)?
-        let elem = match child.field_type {
+        if list_size_i <= 0i32 || children.len() != 1 { fail .BadFormat }
+        let elem = match children[0].field_type {
             .Primitive(p) => p
             _ => fail .UnsupportedDType
         }
         .FixedSizeList { elem, list_size: list_size_i.to_u64() }
+    } else if type_tag == ARROW_TYPE_LIST {
+        if children.len() != 1 { fail .BadFormat }
+        .List
+    } else if type_tag == ARROW_TYPE_LARGE_LIST {
+        if children.len() != 1 { fail .BadFormat }
+        .LargeList
+    } else if type_tag == ARROW_TYPE_STRUCT {
+        .Struct
+    } else if type_tag == ARROW_TYPE_MAP {
+        let keys_sorted = if type_tbl is .Some(tt) {
+            if fb_field_pos(buf, tt, 0)? is .Some(p) { fb_u8(buf, p)? != 0u8 } else { false }
+        } else {
+            false
+        }
+        if children.len() != 1 || children[0].children.len() != 2 { fail .BadFormat }
+        .Map { keys_sorted }
     } else {
         fail .UnsupportedDType
     }
 
-    ArrowField { name, field_type, nullable }
+    ArrowField { name, field_type, nullable, children, dictionary }
 }
 
-priv fn arrow_decode_schema(buf: [u8], tbl: u64) -> Vec<ArrowField> fails { Error } {
+priv fn arrow_decode_schema(
+    buf: [u8],
+    tbl: u64,
+    limits: ParserLimits,
+) -> Vec<ArrowField> fails { Error } {
     if fb_field_pos(buf, tbl, 0)? is .Some(ep) {
         let endian = fb_i16(buf, ep)?
         if endian != 0i16 { fail .UnsupportedOp }
@@ -266,9 +689,10 @@ priv fn arrow_decode_schema(buf: [u8], tbl: u64) -> Vec<ArrowField> fails { Erro
     let fields: Vec<ArrowField> = []
     if fb_field_pos(buf, tbl, 1)? is .Some(fp) {
         let (start, count) = fb_vector(buf, fp)?
+        limits.check_elements(count)?
         for i in 0..count {
             let ftbl = fb_indirect(buf, start + i * 4)?
-            fields.push(arrow_decode_field(buf, ftbl)?)
+            fields.push(arrow_decode_field(buf, ftbl, 0, limits)?)
         }
     }
     fields
@@ -339,12 +763,28 @@ priv fn arrow_decode_u32_bulk(raw: [u8], mut dst: [i64], count: u64) {
     for i in v4 * 4..count { dst[i] = std.bytes.load_u32_le(raw, i * 4).to_i64() }
 }
 
+priv fn arrow_decode_decimal128_le(raw: [u8], scale: i32) -> f32 fails { Error } {
+    if raw.len() != 16 { fail .BadFormat }
+    // Convert 16-byte LE two's-complement to big-endian for shared decimal converter.
+    let be: [u8; 16] = [0u8; 16]
+    for i in 0..16 { be[i] = raw[15 - i] }
+    pqx_decimal_bytes_to_f32(be, scale)?
+}
+
+priv fn arrow_encode_decimal128_i64_le(val: i64) -> [u8; 16] {
+    let out: [u8; 16] = [if val < 0i64 { 0xFFu8 } else { 0x00u8 }; 16]
+    let u = val.cast_unsigned()
+    for k in 0..8 { out[k] = ((u >> (k * 8)) & 0xFFu64).to_u8() }
+    out
+}
+
 priv fn arrow_decode_primitive_values(
     prim: ArrowPrimitive,
     raw: [u8],
     shape: [u64],
+    limits: ParserLimits,
 ) -> ArrowColumnData fails { Error } {
-    let count = elements(shape)?
+    let count = limits.checked_shape_elements(shape)?
     match prim {
         .Float16 => {
             if count > raw.len() / 2 { fail .BadFormat }
@@ -414,12 +854,446 @@ priv fn arrow_slice_body(body: [u8], desc: ArrowBufDesc) -> [u8] from { body } f
     body[desc.offset..desc.offset + desc.length]
 }
 
-priv fn arrow_decode_record_batch(
+priv fn arrow_read_buffer_bytes(
+    body: [u8],
+    desc: ArrowBufDesc,
+    comp: ArrowCompression,
+    limits: ParserLimits,
+) -> Vec<u8> fails { Error } {
+    let raw = arrow_slice_body(body, desc)?
+    if raw.is_empty() { return [] }
+    match comp {
+        .Uncompressed => {
+            limits.check_output(raw.len())?
+            raw.to_vec()
+        }
+        .Lz4Frame | .Zstd => {
+            if raw.len() < 8 { fail .BadFormat }
+            let uncomp_i = std.bytes.load_i64_le(raw, 0)
+            let payload = raw[8..raw.len()]
+            if uncomp_i == -1i64 {
+                limits.check_output(payload.len())?
+                return payload.to_vec()
+            }
+            if uncomp_i < 0i64 { fail .BadFormat }
+            let expected = uncomp_i.to_u64()
+            limits.check_output(expected)?
+            let dec = match comp {
+                .Lz4Frame => lz4_decompress_frame_limited(payload, limits)?
+                .Zstd => zstd_decompress_limited(payload, limits)?
+                .Uncompressed => payload.to_vec()
+            }
+            if dec.len() != expected { fail .BadFormat }
+            dec
+        }
+    }
+}
+
+priv fn arrow_decode_validity_bitmap(raw: [u8], count: u64) -> Vec<bool> fails { Error } {
+    if raw.is_empty() {
+        return Vec.filled(count, true)
+    }
+    let need = (count + 7) / 8
+    if need > raw.len() { fail .BadFormat }
+    let out: Vec<bool> = Vec.with_capacity(count)
+    for i in 0..count {
+        let bit = (raw[i >> 3] >> (i & 7u64).to_u8()) & 1u8
+        out.push(bit != 0u8)
+    }
+    out
+}
+
+priv fn arrow_encode_bitmap(bits: [bool]) -> Vec<u8> {
+    let nbytes = (bits.len() + 7) / 8
+    let out = Vec.filled(nbytes, 0u8)
+    for i in 0..bits.len() {
+        if bits[i] {
+            let bi = i >> 3
+            out[bi] = out[bi] | (1u8 << (i & 7u64).to_u8())
+        }
+    }
+    out
+}
+
+priv fn arrow_resolve_dictionary(
+    dict_col: ArrowColumnData,
+    dict_valid: [bool],
+    indices: [i64],
+    idx_valid: [bool],
+) -> (ArrowColumnData, Vec<bool>) fails { Error } {
+    let n = indices.len()
+    let out_valid: Vec<bool> = Vec.with_capacity(n)
+    match dict_col {
+        .Utf8(dv) => {
+            let out: Vec<str> = Vec.with_capacity(n)
+            for i in 0..n {
+                if !idx_valid[i] {
+                    out.push("")
+                    out_valid.push(false)
+                } else {
+                    let idx_i = indices[i]
+                    if idx_i < 0i64 || idx_i.to_u64() >= dv.len() { fail .BadFormat }
+                    let u = idx_i.to_u64()
+                    out.push(dv[u].clone())
+                    out_valid.push(dict_valid[u])
+                }
+            }
+            (.Utf8(move out), move out_valid)
+        }
+        .Float32(dt) => {
+            let dd = dt.data()
+            let out = Vec.filled(n, 0.0f32)
+            for i in 0..n {
+                if !idx_valid[i] {
+                    out_valid.push(false)
+                } else {
+                    let idx_i = indices[i]
+                    if idx_i < 0i64 || idx_i.to_u64() >= dd.len() { fail .BadFormat }
+                    let u = idx_i.to_u64()
+                    out[i] = dd[u]
+                    out_valid.push(dict_valid[u])
+                }
+            }
+            (.Float32(Tensor.from_vec([n], move out)?), move out_valid)
+        }
+        .Int64(dt) => {
+            let dd = dt.data()
+            let out = Vec.filled(n, 0i64)
+            for i in 0..n {
+                if !idx_valid[i] {
+                    out_valid.push(false)
+                } else {
+                    let idx_i = indices[i]
+                    if idx_i < 0i64 || idx_i.to_u64() >= dd.len() { fail .BadFormat }
+                    let u = idx_i.to_u64()
+                    out[i] = dd[u]
+                    out_valid.push(dict_valid[u])
+                }
+            }
+            (.Int64(IndexTensor.from_vec([n], move out)?), move out_valid)
+        }
+        .Binary(dv) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(n)
+            for i in 0..n {
+                if !idx_valid[i] {
+                    out.push([])
+                    out_valid.push(false)
+                } else {
+                    let idx_i = indices[i]
+                    if idx_i < 0i64 || idx_i.to_u64() >= dv.len() { fail .BadFormat }
+                    let u = idx_i.to_u64()
+                    out.push(dv[u].clone())
+                    out_valid.push(dict_valid[u])
+                }
+            }
+            (.Binary(move out), move out_valid)
+        }
+        .Bool(dv) => {
+            let out: Vec<bool> = Vec.with_capacity(n)
+            for i in 0..n {
+                if !idx_valid[i] {
+                    out.push(false)
+                    out_valid.push(false)
+                } else {
+                    let idx_i = indices[i]
+                    if idx_i < 0i64 || idx_i.to_u64() >= dv.len() { fail .BadFormat }
+                    let u = idx_i.to_u64()
+                    out.push(dv[u])
+                    out_valid.push(dict_valid[u])
+                }
+            }
+            (.Bool(move out), move out_valid)
+        }
+        _ => fail .UnsupportedDType
+    }
+}
+
+priv fn arrow_decode_column(
+    field: ArrowField,
+    num_rows: u64,
+    body: [u8],
+    comp: ArrowCompression,
+    bufs: [ArrowBufDesc],
+    mut bidx: u64,
+    dicts: Map<i64, (ArrowColumnData, Vec<bool>)>,
+    depth: u64,
+    limits: ParserLimits,
+) -> (ArrowColumnData, Vec<bool>) fails { Error } {
+    limits.check_depth(depth)?
+    limits.check_elements(num_rows)?
+
+    if field.dictionary is .Some(dspec) {
+        if bidx + 2 > bufs.len() { fail .BadFormat }
+        let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+        let idx_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+        bidx += 2
+        let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+        let idx_col = arrow_decode_primitive_values(dspec.index_type, idx_buf, [num_rows], limits)?
+        let .Int64(idx_t) = idx_col else { fail .BadFormat }
+        let .Some(dict_entry) = dicts.get_view(dspec.id) else { fail .BadFormat }
+        return arrow_resolve_dictionary(dict_entry.0, dict_entry.1, idx_t.data(), valid)?
+    }
+
+    match field.field_type {
+        .Primitive(prim) => {
+            if bidx + 2 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let val_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            let col = arrow_decode_primitive_values(prim, val_buf, [num_rows], limits)?
+            (move col, move valid)
+        }
+        .Bool => {
+            if bidx + 2 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let bit_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            let vals = pqx_decode_plain_bools(bit_buf, num_rows)?
+            (.Bool(move vals), move valid)
+        }
+        .Decimal128 { scale, .. } => {
+            if bidx + 2 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let dec_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if num_rows > dec_buf.len() / 16 { fail .BadFormat }
+            let out = Vec.filled(num_rows, 0.0f32)
+            for r in 0..num_rows {
+                if valid[r] {
+                    out[r] = arrow_decode_decimal128_le(dec_buf[r * 16..(r + 1) * 16], scale)?
+                }
+            }
+            (.Float32(Tensor.from_vec([num_rows], move out)?), move valid)
+        }
+        .Date32 | .Time32(_) => {
+            if bidx + 2 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let val_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            let col = arrow_decode_primitive_values(.Int32, val_buf, [num_rows], limits)?
+            (move col, move valid)
+        }
+        .Date64 | .Time64(_) | .Timestamp(_) => {
+            if bidx + 2 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let val_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            let col = arrow_decode_primitive_values(.Int64, val_buf, [num_rows], limits)?
+            (move col, move valid)
+        }
+        .Utf8 => {
+            if bidx + 3 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let off_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            let data_buf = arrow_read_buffer_bytes(body, bufs[bidx + 2], comp, limits)?
+            bidx += 3
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if (num_rows + 1) > off_buf.len() / 4 { fail .BadFormat }
+            let out: Vec<str> = Vec.with_capacity(num_rows)
+            for r in 0..num_rows {
+                let s0 = std.bytes.load_i32_le(off_buf, r * 4)
+                let s1 = std.bytes.load_i32_le(off_buf, (r + 1) * 4)
+                if s0 < 0i32 || s1 < s0 || s1.to_u64() > data_buf.len() { fail .BadFormat }
+                if !valid[r] {
+                    out.push("")
+                } else {
+                    let text = std.bytes.to_str(data_buf[s0.to_u64()..s1.to_u64()]) catch {
+                        std.Malformed => fail Error.BadFormat
+                    }
+                    out.push(move text)
+                }
+            }
+            (.Utf8(move out), move valid)
+        }
+        .LargeUtf8 => {
+            if bidx + 3 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let off_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            let data_buf = arrow_read_buffer_bytes(body, bufs[bidx + 2], comp, limits)?
+            bidx += 3
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if (num_rows + 1) > off_buf.len() / 8 { fail .BadFormat }
+            let out: Vec<str> = Vec.with_capacity(num_rows)
+            for r in 0..num_rows {
+                let s0 = std.bytes.load_i64_le(off_buf, r * 8)
+                let s1 = std.bytes.load_i64_le(off_buf, (r + 1) * 8)
+                if s0 < 0i64 || s1 < s0 || s1.to_u64() > data_buf.len() { fail .BadFormat }
+                if !valid[r] {
+                    out.push("")
+                } else {
+                    let text = std.bytes.to_str(data_buf[s0.to_u64()..s1.to_u64()]) catch {
+                        std.Malformed => fail Error.BadFormat
+                    }
+                    out.push(move text)
+                }
+            }
+            (.Utf8(move out), move valid)
+        }
+        .Binary => {
+            if bidx + 3 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let off_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            let data_buf = arrow_read_buffer_bytes(body, bufs[bidx + 2], comp, limits)?
+            bidx += 3
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if (num_rows + 1) > off_buf.len() / 4 { fail .BadFormat }
+            let out: Vec<Vec<u8>> = Vec.with_capacity(num_rows)
+            for r in 0..num_rows {
+                let s0 = std.bytes.load_i32_le(off_buf, r * 4)
+                let s1 = std.bytes.load_i32_le(off_buf, (r + 1) * 4)
+                if s0 < 0i32 || s1 < s0 || s1.to_u64() > data_buf.len() { fail .BadFormat }
+                out.push(data_buf[s0.to_u64()..s1.to_u64()].to_vec())
+            }
+            (.Binary(move out), move valid)
+        }
+        .LargeBinary => {
+            if bidx + 3 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let off_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            let data_buf = arrow_read_buffer_bytes(body, bufs[bidx + 2], comp, limits)?
+            bidx += 3
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if (num_rows + 1) > off_buf.len() / 8 { fail .BadFormat }
+            let out: Vec<Vec<u8>> = Vec.with_capacity(num_rows)
+            for r in 0..num_rows {
+                let s0 = std.bytes.load_i64_le(off_buf, r * 8)
+                let s1 = std.bytes.load_i64_le(off_buf, (r + 1) * 8)
+                if s0 < 0i64 || s1 < s0 || s1.to_u64() > data_buf.len() { fail .BadFormat }
+                out.push(data_buf[s0.to_u64()..s1.to_u64()].to_vec())
+            }
+            (.Binary(move out), move valid)
+        }
+        .FixedSizeList { elem, list_size } => {
+            if bidx + 3 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let val_buf = arrow_read_buffer_bytes(body, bufs[bidx + 2], comp, limits)?
+            bidx += 3
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            let col = arrow_decode_primitive_values(elem, val_buf, [num_rows, list_size], limits)?
+            (move col, move valid)
+        }
+        .List => {
+            if bidx + 2 > bufs.len() || field.children.len() != 1 { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let off_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if (num_rows + 1) > off_buf.len() / 4 { fail .BadFormat }
+            let offsets: Vec<u64> = Vec.with_capacity(num_rows + 1)
+            let prev: u64 = 0
+            for r in 0..=num_rows {
+                let oi = std.bytes.load_i32_le(off_buf, r * 4)
+                if oi < 0i32 || oi.to_u64() < prev { fail .BadFormat }
+                prev = oi.to_u64()
+                offsets.push(prev)
+            }
+            let total_elems = offsets[num_rows]
+            let (child_col, child_valid) = arrow_decode_column(
+                field.children[0], total_elems, body, comp, bufs, mut bidx, dicts, depth + 1, limits,
+            )?
+            (.List { offsets, values: [move child_col], elem_valid: move child_valid }, move valid)
+        }
+        .LargeList => {
+            if bidx + 2 > bufs.len() || field.children.len() != 1 { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let off_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if (num_rows + 1) > off_buf.len() / 8 { fail .BadFormat }
+            let offsets: Vec<u64> = Vec.with_capacity(num_rows + 1)
+            let prev: u64 = 0
+            for r in 0..=num_rows {
+                let oi = std.bytes.load_i64_le(off_buf, r * 8)
+                if oi < 0i64 || oi.to_u64() < prev { fail .BadFormat }
+                prev = oi.to_u64()
+                offsets.push(prev)
+            }
+            let total_elems = offsets[num_rows]
+            let (child_col, child_valid) = arrow_decode_column(
+                field.children[0], total_elems, body, comp, bufs, mut bidx, dicts, depth + 1, limits,
+            )?
+            (.List { offsets, values: [move child_col], elem_valid: move child_valid }, move valid)
+        }
+        .Struct => {
+            if bidx + 1 > bufs.len() { fail .BadFormat }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            bidx += 1
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            let cols: Vec<ArrowColumnData> = Vec.with_capacity(field.children.len())
+            let valids: Vec<Vec<bool>> = Vec.with_capacity(field.children.len())
+            for ch in field.children {
+                let (cc, cv) = arrow_decode_column(
+                    ch, num_rows, body, comp, bufs, mut bidx, dicts, depth + 1, limits,
+                )?
+                cols.push(move cc)
+                valids.push(move cv)
+            }
+            (
+                .Struct { num_rows, fields: field.children.clone(), cols: move cols, valids: move valids },
+                move valid,
+            )
+        }
+        .Map { .. } => {
+            if bidx + 2 > bufs.len() || field.children.len() != 1 || field.children[0].children.len() != 2 {
+                fail .BadFormat
+            }
+            let val_bm = arrow_read_buffer_bytes(body, bufs[bidx], comp, limits)?
+            let off_buf = arrow_read_buffer_bytes(body, bufs[bidx + 1], comp, limits)?
+            bidx += 2
+            let valid = arrow_decode_validity_bitmap(val_bm, num_rows)?
+            if (num_rows + 1) > off_buf.len() / 4 { fail .BadFormat }
+            let offsets: Vec<u64> = Vec.with_capacity(num_rows + 1)
+            let prev: u64 = 0
+            for r in 0..=num_rows {
+                let oi = std.bytes.load_i32_le(off_buf, r * 4)
+                if oi < 0i32 || oi.to_u64() < prev { fail .BadFormat }
+                prev = oi.to_u64()
+                offsets.push(prev)
+            }
+            let total_entries = offsets[num_rows]
+            // Child is `entries: Struct<key, value>`: consumes 1 struct validity buffer + key + value.
+            if bidx + 1 > bufs.len() { fail .BadFormat }
+            bidx += 1
+            let entry_struct = field.children[0]
+            let (kcol, _) = arrow_decode_column(
+                entry_struct.children[0], total_entries, body, comp, bufs, mut bidx, dicts, depth + 2, limits,
+            )?
+            let (vcol, vvalid) = arrow_decode_column(
+                entry_struct.children[1], total_entries, body, comp, bufs, mut bidx, dicts, depth + 2, limits,
+            )?
+            (.Map { offsets, keys: [move kcol], values: [move vcol], val_valid: move vvalid }, move valid)
+        }
+    }
+}
+
+priv fn arrow_decode_body_compression(
     meta_buf: [u8],
     rb_tbl: u64,
-    schema: [ArrowField],
-    body: [u8],
-) -> ArrowRecordBatch fails { Error } {
+) -> ArrowCompression fails { Error } {
+    let .Some(cp) = fb_field_pos(meta_buf, rb_tbl, 3)? else {
+        return .Uncompressed
+    }
+    let ctbl = fb_indirect(meta_buf, cp)?
+    let codec_i = if fb_field_pos(meta_buf, ctbl, 0)? is .Some(p) { fb_i8(meta_buf, p)? } else { 0i8 }
+    let method_i = if fb_field_pos(meta_buf, ctbl, 1)? is .Some(p) { fb_i8(meta_buf, p)? } else { 0i8 }
+    if method_i != 0i8 { fail .UnsupportedOp }
+    match codec_i {
+        0i8 => .Lz4Frame
+        1i8 => .Zstd
+        _ => fail .UnsupportedOp
+    }
+}
+
+priv fn arrow_decode_rb_bufs(
+    meta_buf: [u8],
+    rb_tbl: u64,
+    limits: ParserLimits,
+) -> (u64, ArrowCompression, Vec<ArrowBufDesc>) fails { Error } {
     let num_rows_i = if fb_field_pos(meta_buf, rb_tbl, 0)? is .Some(p) {
         fb_i64(meta_buf, p)?
     } else {
@@ -427,10 +1301,9 @@ priv fn arrow_decode_record_batch(
     }
     if num_rows_i < 0i64 { fail .BadFormat }
     let num_rows = num_rows_i.to_u64()
+    limits.check_elements(num_rows)?
 
-    // Reject compressed body if compression table (field 3) is present.
-    if fb_field_pos(meta_buf, rb_tbl, 3)?.is_some() { fail .UnsupportedOp }
-
+    let comp = arrow_decode_body_compression(meta_buf, rb_tbl)?
     let bufs: Vec<ArrowBufDesc> = []
     if fb_field_pos(meta_buf, rb_tbl, 2)? is .Some(bp) {
         let (start, count) = fb_vector(meta_buf, bp)?
@@ -442,75 +1315,82 @@ priv fn arrow_decode_record_batch(
             bufs.push(ArrowBufDesc { offset: off_i.to_u64(), length: len_i.to_u64() })
         }
     }
+    (num_rows, comp, move bufs)
+}
 
-    let bidx: u64 = 0
-    let columns: std.OrderedMap<str, ArrowColumnData> = std.OrderedMap.with_capacity(schema.len())
-    for field in schema {
-        let col_data: ArrowColumnData = match field.field_type {
-            .Primitive(prim) => {
-                if bidx + 2 > bufs.len() { fail .BadFormat }
-                let val_slice = arrow_slice_body(body, bufs[bidx + 1])?
-                bidx += 2
-                arrow_decode_primitive_values(prim, val_slice, [num_rows])?
-            }
-            .Utf8 => {
-                if bidx + 3 > bufs.len() { fail .BadFormat }
-                let off_slice = arrow_slice_body(body, bufs[bidx + 1])?
-                let data_slice = arrow_slice_body(body, bufs[bidx + 2])?
-                bidx += 3
-                if (num_rows + 1) > off_slice.len() / 4 { fail .BadFormat }
-                let out: Vec<str> = Vec.with_capacity(num_rows)
-                for r in 0..num_rows {
-                    let s0 = std.bytes.load_i32_le(off_slice, r * 4)
-                    let s1 = std.bytes.load_i32_le(off_slice, (r + 1) * 4)
-                    if s0 < 0i32 || s1 < s0 || s1.to_u64() > data_slice.len() { fail .BadFormat }
-                    let text = std.bytes.to_str(data_slice[s0.to_u64()..s1.to_u64()]) catch {
-                        std.Malformed => fail Error.BadFormat
-                    }
-                    out.push(move text)
-                }
-                .Utf8(move out)
-            }
-            .LargeUtf8 => {
-                if bidx + 3 > bufs.len() { fail .BadFormat }
-                let off_slice = arrow_slice_body(body, bufs[bidx + 1])?
-                let data_slice = arrow_slice_body(body, bufs[bidx + 2])?
-                bidx += 3
-                if (num_rows + 1) > off_slice.len() / 8 { fail .BadFormat }
-                let out: Vec<str> = Vec.with_capacity(num_rows)
-                for r in 0..num_rows {
-                    let s0 = std.bytes.load_i64_le(off_slice, r * 8)
-                    let s1 = std.bytes.load_i64_le(off_slice, (r + 1) * 8)
-                    if s0 < 0i64 || s1 < s0 || s1.to_u64() > data_slice.len() { fail .BadFormat }
-                    let text = std.bytes.to_str(data_slice[s0.to_u64()..s1.to_u64()]) catch {
-                        std.Malformed => fail Error.BadFormat
-                    }
-                    out.push(move text)
-                }
-                .Utf8(move out)
-            }
-            .FixedSizeList { elem, list_size } => {
-                // 1 parent validity buffer + 2 child primitive buffers (validity + values).
-                if bidx + 3 > bufs.len() { fail .BadFormat }
-                let val_slice = arrow_slice_body(body, bufs[bidx + 2])?
-                bidx += 3
-                arrow_decode_primitive_values(elem, val_slice, [num_rows, list_size])?
+priv fn arrow_find_dict_field(fields: [ArrowField], dict_id: i64) -> Option<ArrowField> {
+    for f in fields {
+        if f.dictionary is .Some(dspec) {
+            if dspec.id == dict_id {
+                return .Some(ArrowField {
+                    name: f.name.clone(),
+                    field_type: f.field_type,
+                    nullable: true,
+                    children: f.children.clone(),
+                    dictionary: .None,
+                })
             }
         }
+        if arrow_find_dict_field(f.children, dict_id) is .Some(found) {
+            return .Some(move found)
+        }
+    }
+    .None
+}
+
+priv fn arrow_decode_dict_batch(
+    meta_buf: [u8],
+    db_tbl: u64,
+    schema: [ArrowField],
+    body: [u8],
+    mut dicts: Map<i64, (ArrowColumnData, Vec<bool>)>,
+    limits: ParserLimits,
+) fails { Error } {
+    let dict_id = if fb_field_pos(meta_buf, db_tbl, 0)? is .Some(p) { fb_i64(meta_buf, p)? } else { 0i64 }
+    let .Some(dp) = fb_field_pos(meta_buf, db_tbl, 1)? else { fail .BadFormat }
+    let rb_tbl = fb_indirect(meta_buf, dp)?
+    let .Some(val_field) = arrow_find_dict_field(schema, dict_id) else { fail .BadFormat }
+    let (num_rows, comp, bufs) = arrow_decode_rb_bufs(meta_buf, rb_tbl, limits)?
+    let bidx: u64 = 0
+    let (col, valid) = arrow_decode_column(
+        val_field, num_rows, body, comp, bufs, mut bidx, dicts, 0, limits,
+    )?
+    dicts.insert(dict_id, (move col, move valid))
+}
+
+priv fn arrow_decode_record_batch(
+    meta_buf: [u8],
+    rb_tbl: u64,
+    schema: [ArrowField],
+    body: [u8],
+    dicts: Map<i64, (ArrowColumnData, Vec<bool>)>,
+    limits: ParserLimits,
+) -> ArrowRecordBatch fails { Error } {
+    let (num_rows, comp, bufs) = arrow_decode_rb_bufs(meta_buf, rb_tbl, limits)?
+    let bidx: u64 = 0
+    let columns: std.OrderedMap<str, ArrowColumnData> = std.OrderedMap.with_capacity(schema.len())
+    let validities: std.OrderedMap<str, Vec<bool>> = std.OrderedMap.with_capacity(schema.len())
+    for field in schema {
+        let (col_data, valid) = arrow_decode_column(
+            field, num_rows, body, comp, bufs, mut bidx, dicts, 0, limits,
+        )?
         columns.insert(field.name.clone(), move col_data)
+        validities.insert(field.name.clone(), move valid)
     }
 
     let fields = [f.clone() for f in schema]
-    ArrowRecordBatch { num_rows, fields, columns }
+    ArrowRecordBatch { num_rows, fields, columns, validities }
 }
 
 priv fn arrow_read_ipc_messages(
     bytes: [u8],
     start_pos: u64,
     end_pos: u64,
+    limits: ParserLimits,
 ) -> Vec<ArrowRecordBatch> fails { Error } {
     let pos = start_pos
     let schema: Option<Vec<ArrowField>> = .None
+    let dicts: Map<i64, (ArrowColumnData, Vec<bool>)> = Map.new()
     let batches: Vec<ArrowRecordBatch> = []
 
     while pos < end_pos {
@@ -554,12 +1434,17 @@ priv fn arrow_read_ipc_messages(
         if hdr_type == ARROW_HDR_SCHEMA {
             let .Some(hp) = fb_field_pos(meta_slice, msg_tbl, 2)? else { fail .BadFormat }
             let stbl = fb_indirect(meta_slice, hp)?
-            schema = .Some(arrow_decode_schema(meta_slice, stbl)?)
+            schema = .Some(arrow_decode_schema(meta_slice, stbl, limits)?)
+        } else if hdr_type == ARROW_HDR_DICTIONARY_BATCH {
+            let .Some(sc) = schema else { fail .BadFormat }
+            let .Some(hp) = fb_field_pos(meta_slice, msg_tbl, 2)? else { fail .BadFormat }
+            let dbtbl = fb_indirect(meta_slice, hp)?
+            arrow_decode_dict_batch(meta_slice, dbtbl, sc, body_slice, mut dicts, limits)?
         } else if hdr_type == ARROW_HDR_RECORD_BATCH {
             let .Some(sc) = schema else { fail .BadFormat }
             let .Some(hp) = fb_field_pos(meta_slice, msg_tbl, 2)? else { fail .BadFormat }
             let rbtbl = fb_indirect(meta_slice, hp)?
-            batches.push(arrow_decode_record_batch(meta_slice, rbtbl, sc, body_slice)?)
+            batches.push(arrow_decode_record_batch(meta_slice, rbtbl, sc, body_slice, dicts, limits)?)
         }
     }
     batches
@@ -577,12 +1462,52 @@ priv fn arrow_has_file_magic(slice: [u8]) -> bool {
 
 /// Decodes an Apache Arrow IPC streaming format buffer into `ArrowRecordBatch`es.
 pub fn read_arrow_ipc_stream(bytes: [u8]) -> Vec<ArrowRecordBatch> fails { Error } {
+    read_arrow_ipc_stream_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes an Apache Arrow IPC streaming format buffer while enforcing `limits`.
+pub fn read_arrow_ipc_stream_limited(
+    bytes: [u8],
+    limits: ParserLimits,
+) -> Vec<ArrowRecordBatch> fails { Error } {
+    limits.check_input(bytes.len())?
     if bytes.is_empty() { fail .BadFormat }
-    arrow_read_ipc_messages(bytes, 0, bytes.len())?
+    arrow_read_ipc_messages(bytes, 0, bytes.len(), limits)?
+}
+
+priv fn arrow_read_file_block(
+    bytes: [u8],
+    footer_slice: [u8],
+    blk: u64,
+    footer_start: u64,
+) -> (u64, u64, u64, u64) fails { Error } {
+    let off_i = fb_i64(footer_slice, blk)?
+    let mlen_i = fb_i32(footer_slice, blk + 8)?
+    let blen_i = fb_i64(footer_slice, blk + 16)?
+    if off_i < 8i64 || mlen_i <= 0i32 || blen_i < 0i64 { fail .BadFormat }
+    let off = off_i.to_u64()
+    let mlen = mlen_i.to_u64()
+    let blen = blen_i.to_u64()
+    if off > footer_start || mlen > footer_start - off || blen > footer_start - off - mlen {
+        fail .BadFormat
+    }
+    if mlen < 4 { fail .BadFormat }
+    let hdr_len: u64 = if std.bytes.load_u32_le(bytes, off) == 0xFFFF_FFFFu32 { 8 } else { 4 }
+    if mlen <= hdr_len { fail .BadFormat }
+    (off + hdr_len, off + mlen, off + mlen, off + mlen + blen)
 }
 
 /// Decodes an Apache Arrow IPC file format (`.arrow` / `.feather`) buffer (`ARROW1` magic + footer).
 pub fn read_arrow_ipc_file(bytes: [u8]) -> Vec<ArrowRecordBatch> fails { Error } {
+    read_arrow_ipc_file_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes an Apache Arrow IPC file format buffer while enforcing `limits`.
+pub fn read_arrow_ipc_file_limited(
+    bytes: [u8],
+    limits: ParserLimits,
+) -> Vec<ArrowRecordBatch> fails { Error } {
+    limits.check_input(bytes.len())?
     if bytes.len() < 18 { fail .BadFormat }
     if !arrow_has_file_magic(bytes[0..6])
         || !arrow_has_file_magic(bytes[bytes.len() - 6..bytes.len()])
@@ -596,42 +1521,36 @@ pub fn read_arrow_ipc_file(bytes: [u8]) -> Vec<ArrowRecordBatch> fails { Error }
     let footer_start = bytes.len() - 10 - footer_len
     let footer_slice = bytes[footer_start..bytes.len() - 10]
 
-    // Parse Footer table: field 1 = schema, field 3 = recordBatches (vector of Block{offset, metaLen, bodyLen}).
+    // Parse Footer table: field 1 = schema, field 2 = dictionaries, field 3 = recordBatches.
     let ftbl = fb_root_table(footer_slice)?
     let .Some(sp) = fb_field_pos(footer_slice, ftbl, 1)? else { fail .BadFormat }
-    let schema = arrow_decode_schema(footer_slice, fb_indirect(footer_slice, sp)?)?
+    let schema = arrow_decode_schema(footer_slice, fb_indirect(footer_slice, sp)?, limits)?
+
+    let dicts: Map<i64, (ArrowColumnData, Vec<bool>)> = Map.new()
+    if fb_field_pos(footer_slice, ftbl, 2)? is .Some(dp) {
+        let (dstart, dcount) = fb_vector(footer_slice, dp)?
+        if dcount > (footer_slice.len() - dstart) / 24 { fail .BadFormat }
+        for i in 0..dcount {
+            let (ms, me, bs, be) = arrow_read_file_block(bytes, footer_slice, dstart + i * 24, footer_start)?
+            let msg_meta = bytes[ms..me]
+            let msg_tbl = fb_root_table(msg_meta)?
+            let .Some(hp) = fb_field_pos(msg_meta, msg_tbl, 2)? else { fail .BadFormat }
+            let dbtbl = fb_indirect(msg_meta, hp)?
+            arrow_decode_dict_batch(msg_meta, dbtbl, schema, bytes[bs..be], mut dicts, limits)?
+        }
+    }
 
     let batches: Vec<ArrowRecordBatch> = []
     if fb_field_pos(footer_slice, ftbl, 3)? is .Some(rbp) {
         let (bstart, bcount) = fb_vector(footer_slice, rbp)?
-        // Each Block struct is 24 bytes: i64 offset, i32 metaDataLength, i32 pad, i64 bodyLength.
         if bcount > (footer_slice.len() - bstart) / 24 { fail .BadFormat }
         for i in 0..bcount {
-            let blk = bstart + i * 24
-            let off_i = fb_i64(footer_slice, blk)?
-            let mlen_i = fb_i32(footer_slice, blk + 8)?
-            let blen_i = fb_i64(footer_slice, blk + 16)?
-            if off_i < 8i64 || mlen_i <= 0i32 || blen_i < 0i64 { fail .BadFormat }
-            let off = off_i.to_u64()
-            let mlen = mlen_i.to_u64()
-            let blen = blen_i.to_u64()
-            if off > footer_start || mlen > footer_start - off || blen > footer_start - off - mlen {
-                fail .BadFormat
-            }
-            let pos = off
-            if mlen < 4 { fail .BadFormat }
-            let hdr_len: u64 = if std.bytes.load_u32_le(bytes, pos) == 0xFFFF_FFFFu32 {
-                8
-            } else {
-                4
-            }
-            if mlen <= hdr_len { fail .BadFormat }
-            let msg_meta = bytes[pos + hdr_len..off + mlen]
+            let (ms, me, bs, be) = arrow_read_file_block(bytes, footer_slice, bstart + i * 24, footer_start)?
+            let msg_meta = bytes[ms..me]
             let msg_tbl = fb_root_table(msg_meta)?
             let .Some(hp) = fb_field_pos(msg_meta, msg_tbl, 2)? else { fail .BadFormat }
             let rbtbl = fb_indirect(msg_meta, hp)?
-            let body_slice = bytes[off + mlen..off + mlen + blen]
-            batches.push(arrow_decode_record_batch(msg_meta, rbtbl, schema, body_slice)?)
+            batches.push(arrow_decode_record_batch(msg_meta, rbtbl, schema, bytes[bs..be], dicts, limits)?)
         }
     }
     batches
@@ -639,15 +1558,24 @@ pub fn read_arrow_ipc_file(bytes: [u8]) -> Vec<ArrowRecordBatch> fails { Error }
 
 /// Auto-detects Arrow IPC file (`ARROW1`) vs Arrow IPC stream format and decodes all record batches.
 pub fn read_arrow_ipc(bytes: [u8]) -> Vec<ArrowRecordBatch> fails { Error } {
+    read_arrow_ipc_limited(bytes, ParserLimits.default())?
+}
+
+/// Auto-detects Arrow IPC file vs stream format and decodes all record batches while enforcing `limits`.
+pub fn read_arrow_ipc_limited(
+    bytes: [u8],
+    limits: ParserLimits,
+) -> Vec<ArrowRecordBatch> fails { Error } {
+    limits.check_input(bytes.len())?
     if bytes.len() >= 6 && arrow_has_file_magic(bytes[0..6]) {
-        read_arrow_ipc_file(bytes)?
+        read_arrow_ipc_file_limited(bytes, limits)?
     } else {
-        read_arrow_ipc_stream(bytes)?
+        read_arrow_ipc_stream_limited(bytes, limits)?
     }
 }
 
 // =========================================================================
-// 4. Pure-Blood Arrow IPC Stream & File Encoder (for Export & Round-Trip Tests)
+// 4. Pure-Blood Arrow IPC Stream & File Encoder (with LZ4/ZSTD, Nulls, Nested & Dict)
 // =========================================================================
 
 priv fn fb_align(mut out: Vec<u8>, align: u64) {
@@ -696,29 +1624,33 @@ priv fn fb_write_table_hdr(mut out: Vec<u8>, field_offsets: [u16], obj_size: u16
     fb_write_table_hdr_aligned(mut out, field_offsets, obj_size, 4)
 }
 
+priv fn arrow_write_int_type_table(mut out: Vec<u8>, p: ArrowPrimitive) -> u64 {
+    let (bw, signed): (i32, u8) = match p {
+        .Int8 => (8i32, 1u8)
+        .Int16 => (16i32, 1u8)
+        .Int32 => (32i32, 1u8)
+        .Int64 => (64i32, 1u8)
+        .UInt8 => (8i32, 0u8)
+        .UInt16 => (16i32, 0u8)
+        .UInt32 => (32i32, 0u8)
+        .UInt64 => (64i32, 0u8)
+        _ => (32i32, 1u8)
+    }
+    let tbl = fb_write_table_hdr(mut out, [4u16, 8u16], 12u16)
+    out.push_u32_le(bw.cast_unsigned())
+    out.push_byte(signed)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    tbl
+}
+
 priv fn arrow_write_type_table(mut out: Vec<u8>, ftype: ArrowFieldType) -> (u8, u64) {
     match ftype {
         .Primitive(p) => {
             match p {
                 .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => {
-                    let (bw, signed): (i32, u8) = match p {
-                        .Int8 => (8i32, 1u8)
-                        .Int16 => (16i32, 1u8)
-                        .Int32 => (32i32, 1u8)
-                        .Int64 => (64i32, 1u8)
-                        .UInt8 => (8i32, 0u8)
-                        .UInt16 => (16i32, 0u8)
-                        .UInt32 => (32i32, 0u8)
-                        .UInt64 => (64i32, 0u8)
-                        _ => (32i32, 1u8)
-                    }
-                    let tbl = fb_write_table_hdr(mut out, [4u16, 8u16], 12u16)
-                    out.push_u32_le(bw.cast_unsigned())
-                    out.push_byte(signed)
-                    out.push_byte(0u8)
-                    out.push_byte(0u8)
-                    out.push_byte(0u8)
-                    (ARROW_TYPE_INT, tbl)
+                    (ARROW_TYPE_INT, arrow_write_int_type_table(mut out, p))
                 }
                 .Float16 | .Float32 | .Float64 => {
                     let prec: i16 = match p {
@@ -734,35 +1666,112 @@ priv fn arrow_write_type_table(mut out: Vec<u8>, ftype: ArrowFieldType) -> (u8, 
                 }
             }
         }
-        .Utf8 => {
-            let tbl = fb_write_table_hdr(mut out, [], 4u16)
-            (ARROW_TYPE_UTF8, tbl)
+        .Bool => (ARROW_TYPE_BOOL, fb_write_table_hdr(mut out, [], 4u16))
+        .Utf8 => (ARROW_TYPE_UTF8, fb_write_table_hdr(mut out, [], 4u16))
+        .LargeUtf8 => (ARROW_TYPE_LARGE_UTF8, fb_write_table_hdr(mut out, [], 4u16))
+        .Binary => (ARROW_TYPE_BINARY, fb_write_table_hdr(mut out, [], 4u16))
+        .LargeBinary => (ARROW_TYPE_LARGE_BINARY, fb_write_table_hdr(mut out, [], 4u16))
+        .Decimal128 { precision, scale } => {
+            let tbl = fb_write_table_hdr(mut out, [4u16, 8u16, 12u16], 16u16)
+            out.push_u32_le(precision.cast_unsigned())
+            out.push_u32_le(scale.cast_unsigned())
+            out.push_u32_le(128u32)
+            (ARROW_TYPE_DECIMAL, tbl)
         }
-        .LargeUtf8 => {
-            let tbl = fb_write_table_hdr(mut out, [], 4u16)
-            (ARROW_TYPE_LARGE_UTF8, tbl)
+        .Date32 => {
+            let tbl = fb_write_table_hdr(mut out, [4u16], 8u16)
+            out.push_u16_le(0u16)
+            out.push_u16_le(0u16)
+            (ARROW_TYPE_DATE, tbl)
+        }
+        .Date64 => {
+            let tbl = fb_write_table_hdr(mut out, [4u16], 8u16)
+            out.push_u16_le(1u16)
+            out.push_u16_le(0u16)
+            (ARROW_TYPE_DATE, tbl)
+        }
+        .Time32(unit) => {
+            let tbl = fb_write_table_hdr(mut out, [4u16, 8u16], 12u16)
+            out.push_u16_le(arrow_time_unit_to_i16(unit).to_i32().cast_unsigned().to_u16())
+            out.push_u16_le(0u16)
+            out.push_u32_le(32u32)
+            (ARROW_TYPE_TIME, tbl)
+        }
+        .Time64(unit) => {
+            let tbl = fb_write_table_hdr(mut out, [4u16, 8u16], 12u16)
+            out.push_u16_le(arrow_time_unit_to_i16(unit).to_i32().cast_unsigned().to_u16())
+            out.push_u16_le(0u16)
+            out.push_u32_le(64u32)
+            (ARROW_TYPE_TIME, tbl)
+        }
+        .Timestamp(unit) => {
+            let tbl = fb_write_table_hdr(mut out, [4u16], 8u16)
+            out.push_u16_le(arrow_time_unit_to_i16(unit).to_i32().cast_unsigned().to_u16())
+            out.push_u16_le(0u16)
+            (ARROW_TYPE_TIMESTAMP, tbl)
         }
         .FixedSizeList { list_size, .. } => {
             let tbl = fb_write_table_hdr(mut out, [4u16], 8u16)
             out.push_u32_le(list_size.to_u32())
             (ARROW_TYPE_FIXED_SIZE_LIST, tbl)
         }
+        .List => (ARROW_TYPE_LIST, fb_write_table_hdr(mut out, [], 4u16))
+        .LargeList => (ARROW_TYPE_LARGE_LIST, fb_write_table_hdr(mut out, [], 4u16))
+        .Struct => (ARROW_TYPE_STRUCT, fb_write_table_hdr(mut out, [], 4u16))
+        .Map { keys_sorted } => {
+            let tbl = fb_write_table_hdr(mut out, [4u16], 8u16)
+            out.push_byte(if keys_sorted { 1u8 } else { 0u8 })
+            out.push_byte(0u8)
+            out.push_u16_le(0u16)
+            (ARROW_TYPE_MAP, tbl)
+        }
     }
+}
+
+priv fn arrow_write_dict_encoding_table(mut out: Vec<u8>, dspec: ArrowDictionarySpec) -> u64 {
+    // DictionaryEncoding: 0:id(i64 @8), 1:indexType(uoff @16), 2:isOrdered(u8 @20)
+    let tbl = fb_write_table_hdr_aligned(mut out, [8u16, 16u16, 20u16], 24u16, 8)
+    out.push_u32_le(0u32)
+    out.push_u64_le(dspec.id.cast_unsigned())
+    let it_slot = out.len()
+    out.push_u32_le(0u32)
+    out.push_byte(if dspec.is_ordered { 1u8 } else { 0u8 })
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    let it_pos = arrow_write_int_type_table(mut out, dspec.index_type)
+    fb_patch_uoffset(mut out, it_slot, it_pos)
+    tbl
 }
 
 priv fn arrow_write_field_table(mut out: Vec<u8>, field: ArrowField) -> u64 {
     // Field slots: 0:name(uoff @4), 1:nullable(u8 @8), 2:type_type(u8 @9),
-    // 3:type(uoff @12), 4:dict(0), 5:children(uoff @16 if FixedSizeList else 0)
-    let has_child = field.field_type is .FixedSizeList
+    // 3:type(uoff @12), 4:dictionary(uoff @16 if present), 5:children(uoff @20 if present)
+    let has_dict = field.dictionary.is_some()
+    let effective_children: Vec<ArrowField> = if field.children.is_empty() {
+        if field.field_type is .FixedSizeList { elem, .. } {
+            [ArrowField {
+                name: "item",
+                field_type: .Primitive(elem),
+                nullable: false,
+                children: [],
+                dictionary: .None,
+            }]
+        } else {
+            []
+        }
+    } else {
+        field.children.clone()
+    }
+    let has_children = !effective_children.is_empty()
     let foffs: [u16; 6] = [
         4u16,
         8u16,
         9u16,
         12u16,
-        0u16,
-        if has_child { 16u16 } else { 0u16 },
+        if has_dict { 16u16 } else { 0u16 },
+        if has_children { 20u16 } else { 0u16 },
     ]
-    let tbl = fb_write_table_hdr(mut out, foffs, if has_child { 20u16 } else { 16u16 })
+    let tbl = fb_write_table_hdr(mut out, foffs, 24u16)
     let name_slot = out.len()
     out.push_u32_le(0u32)
     out.push_byte(if field.nullable { 1u8 } else { 0u8 })
@@ -771,8 +1780,10 @@ priv fn arrow_write_field_table(mut out: Vec<u8>, field: ArrowField) -> u64 {
     out.push_u16_le(0u16)
     let type_slot = out.len()
     out.push_u32_le(0u32)
+    let dict_slot = out.len()
+    out.push_u32_le(0u32)
     let children_slot = out.len()
-    if has_child { out.push_u32_le(0u32) }
+    out.push_u32_le(0u32)
 
     let name_pos = fb_write_string(mut out, field.name)
     fb_patch_uoffset(mut out, name_slot, name_pos)
@@ -781,18 +1792,25 @@ priv fn arrow_write_field_table(mut out: Vec<u8>, field: ArrowField) -> u64 {
     out[type_tag_pos] = ttag
     fb_patch_uoffset(mut out, type_slot, tpos)
 
-    if field.field_type is .FixedSizeList { elem, .. } {
+    if field.dictionary is .Some(dspec) {
+        let dpos = arrow_write_dict_encoding_table(mut out, dspec)
+        fb_patch_uoffset(mut out, dict_slot, dpos)
+    }
+
+    if has_children {
         fb_align(mut out, 4)
         let vec_pos = out.len()
-        out.push_u32_le(1u32)
-        let child_slot = out.len()
-        out.push_u32_le(0u32)
+        out.push_u32_le(effective_children.len().to_u32())
+        let cslots: Vec<u64> = Vec.with_capacity(effective_children.len())
+        for _ in 0..effective_children.len() {
+            cslots.push(out.len())
+            out.push_u32_le(0u32)
+        }
         fb_patch_uoffset(mut out, children_slot, vec_pos)
-        let child_tbl = arrow_write_field_table(
-            mut out,
-            ArrowField { name: "item", field_type: .Primitive(elem), nullable: false },
-        )
-        fb_patch_uoffset(mut out, child_slot, child_tbl)
+        for i in 0..effective_children.len() {
+            let ctbl = arrow_write_field_table(mut out, effective_children[i])
+            fb_patch_uoffset(mut out, cslots[i], ctbl)
+        }
     }
     tbl
 }
@@ -855,16 +1873,43 @@ priv fn arrow_push_encapsulated_msg(mut stream: Vec<u8>, meta: [u8], body: [u8])
     (start, meta_total, body.len())
 }
 
-/// Column specification used with `ArrowIpcWriter` to build Arrow IPC streams and files.
+priv struct ArrowPendingDict {
+    priv id: i64
+    priv field: ArrowField
+    priv values: ArrowColumnData
+    priv valid: Vec<bool>
+}
+
+/// Column builder used with `ArrowIpcWriter` to construct Arrow IPC streams and `.arrow` files
+/// with optional LZ4/ZSTD compression, explicit validity bitmaps, nested types, and dictionaries.
 pub struct ArrowIpcWriter {
     priv fields: Vec<ArrowField>
     priv columns: Vec<ArrowColumnData>
+    priv validities: Vec<Option<Vec<bool>>>
+    priv decimal_raw: Map<u64, Vec<i64>>
+    priv dicts: Vec<ArrowPendingDict>
+    priv next_dict_id: i64
+    priv compression: ArrowCompression
     priv num_rows: Option<u64>
 }
 
 /// Creates an empty `ArrowIpcWriter` ready to accept equal-length typed columns.
 pub fn ArrowIpcWriter.new() -> ArrowIpcWriter {
-    ArrowIpcWriter { fields: [], columns: [], num_rows: .None }
+    ArrowIpcWriter {
+        fields: [],
+        columns: [],
+        validities: [],
+        decimal_raw: Map.new(),
+        dicts: [],
+        next_dict_id: 0i64,
+        compression: .Uncompressed,
+        num_rows: .None,
+    }
+}
+
+/// Configures Arrow IPC `BodyCompression` (`Uncompressed`, `Lz4Frame`, or `Zstd`) for encoded RecordBatches.
+pub fn ArrowIpcWriter.with_compression(mut w: ArrowIpcWriter, codec: ArrowCompression) {
+    w.compression = codec
 }
 
 priv fn arrow_writer_check_rows(mut w: ArrowIpcWriter, n: u64) fails { Error } {
@@ -874,8 +1919,11 @@ priv fn arrow_writer_check_rows(mut w: ArrowIpcWriter, n: u64) fails { Error } {
     }
 }
 
+priv fn arrow_simple_field(name: str, field_type: ArrowFieldType, nullable: bool) -> ArrowField {
+    ArrowField { name: name.clone(), field_type, nullable, children: [], dictionary: .None }
+}
+
 /// Appends a non-nullable primitive `Float32` column named `name`.
-/// Fails `.InvalidHyperparameter` if `name` or `values` is empty, or `.IncompatibleShapes` if row count differs from prior columns.
 pub fn ArrowIpcWriter.add_f32_column(
     mut w: ArrowIpcWriter,
     name: str,
@@ -883,12 +1931,33 @@ pub fn ArrowIpcWriter.add_f32_column(
 ) fails { Error } {
     if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
     arrow_writer_check_rows(mut w, values.len())?
-    w.fields.push(ArrowField { name: name.clone(), field_type: .Primitive(.Float32), nullable: false })
+    w.fields.push(arrow_simple_field(name, .Primitive(.Float32), false))
     w.columns.push(.Float32(Tensor.new([values.len()], values)?))
+    w.validities.push(.None)
+}
+
+/// Appends a nullable `Float32` column with an explicit Arrow validity bitmap.
+pub fn ArrowIpcWriter.add_nullable_f32_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    values: [Option<f32>],
+) fails { Error } {
+    if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, values.len())?
+    let vals = Vec.filled(values.len(), 0.0f32)
+    let valid = Vec.filled(values.len(), false)
+    for i in 0..values.len() {
+        if values[i] is .Some(v) {
+            vals[i] = v
+            valid[i] = true
+        }
+    }
+    w.fields.push(arrow_simple_field(name, .Primitive(.Float32), true))
+    w.columns.push(.Float32(Tensor.from_vec([values.len()], move vals)?))
+    w.validities.push(.Some(move valid))
 }
 
 /// Appends a non-nullable primitive `Int64` column named `name`.
-/// Fails `.InvalidHyperparameter` if `name` or `values` is empty, or `.IncompatibleShapes` if row count differs from prior columns.
 pub fn ArrowIpcWriter.add_i64_column(
     mut w: ArrowIpcWriter,
     name: str,
@@ -896,12 +1965,33 @@ pub fn ArrowIpcWriter.add_i64_column(
 ) fails { Error } {
     if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
     arrow_writer_check_rows(mut w, values.len())?
-    w.fields.push(ArrowField { name: name.clone(), field_type: .Primitive(.Int64), nullable: false })
+    w.fields.push(arrow_simple_field(name, .Primitive(.Int64), false))
     w.columns.push(.Int64(IndexTensor.new([values.len()], values)?))
+    w.validities.push(.None)
+}
+
+/// Appends a nullable `Int64` column with an explicit Arrow validity bitmap.
+pub fn ArrowIpcWriter.add_nullable_i64_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    values: [Option<i64>],
+) fails { Error } {
+    if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, values.len())?
+    let vals = Vec.filled(values.len(), 0i64)
+    let valid = Vec.filled(values.len(), false)
+    for i in 0..values.len() {
+        if values[i] is .Some(v) {
+            vals[i] = v
+            valid[i] = true
+        }
+    }
+    w.fields.push(arrow_simple_field(name, .Primitive(.Int64), true))
+    w.columns.push(.Int64(IndexTensor.from_vec([values.len()], move vals)?))
+    w.validities.push(.Some(move valid))
 }
 
 /// Appends a non-nullable `Utf8` string column named `name`.
-/// Fails `.InvalidHyperparameter` if `name` or `values` is empty, or `.IncompatibleShapes` if row count differs from prior columns.
 pub fn ArrowIpcWriter.add_str_column(
     mut w: ArrowIpcWriter,
     name: str,
@@ -909,13 +1999,151 @@ pub fn ArrowIpcWriter.add_str_column(
 ) fails { Error } {
     if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
     arrow_writer_check_rows(mut w, values.len())?
-    w.fields.push(ArrowField { name: name.clone(), field_type: .Utf8, nullable: false })
+    w.fields.push(arrow_simple_field(name, .Utf8, false))
     let owned = [s.clone() for s in values]
     w.columns.push(.Utf8(move owned))
+    w.validities.push(.None)
+}
+
+/// Appends a nullable `Utf8` string column with an explicit Arrow validity bitmap.
+pub fn ArrowIpcWriter.add_nullable_str_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    values: [Option<str>],
+) fails { Error } {
+    if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, values.len())?
+    let vals: Vec<str> = Vec.with_capacity(values.len())
+    let valid = Vec.filled(values.len(), false)
+    for i in 0..values.len() {
+        if values[i] is .Some(s) {
+            vals.push(s.clone())
+            valid[i] = true
+        } else {
+            vals.push("")
+        }
+    }
+    w.fields.push(arrow_simple_field(name, .Utf8, true))
+    w.columns.push(.Utf8(move vals))
+    w.validities.push(.Some(move valid))
+}
+
+/// Appends a nullable `Bool` column with an explicit Arrow validity bitmap.
+pub fn ArrowIpcWriter.add_bool_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    values: [Option<bool>],
+) fails { Error } {
+    if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, values.len())?
+    let vals = Vec.filled(values.len(), false)
+    let valid = Vec.filled(values.len(), false)
+    for i in 0..values.len() {
+        if values[i] is .Some(b) {
+            vals[i] = b
+            valid[i] = true
+        }
+    }
+    w.fields.push(arrow_simple_field(name, .Bool, true))
+    w.columns.push(.Bool(move vals))
+    w.validities.push(.Some(move valid))
+}
+
+/// Appends a nullable `Binary` column with an explicit Arrow validity bitmap.
+pub fn ArrowIpcWriter.add_binary_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    values: [Option<Vec<u8>>],
+) fails { Error } {
+    if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, values.len())?
+    let vals: Vec<Vec<u8>> = Vec.with_capacity(values.len())
+    let valid = Vec.filled(values.len(), false)
+    for i in 0..values.len() {
+        if values[i] is .Some(bs) {
+            vals.push(bs.clone())
+            valid[i] = true
+        } else {
+            vals.push([])
+        }
+    }
+    w.fields.push(arrow_simple_field(name, .Binary, true))
+    w.columns.push(.Binary(move vals))
+    w.validities.push(.Some(move valid))
+}
+
+/// Appends a nullable `Decimal128(precision, scale)` column from unscaled signed integer ticks.
+pub fn ArrowIpcWriter.add_decimal128_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    precision: i32,
+    scale: i32,
+    unscaled_values: [Option<i64>],
+) fails { Error } {
+    if name.is_empty() || unscaled_values.is_empty() || precision <= 0i32 { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, unscaled_values.len())?
+    let col_idx = w.fields.len()
+    let raw_i64 = Vec.filled(unscaled_values.len(), 0i64)
+    let fvals = Vec.filled(unscaled_values.len(), 0.0f32)
+    let valid = Vec.filled(unscaled_values.len(), false)
+    let inv = 1.0 / pqx_pow10_f64(scale)
+    for i in 0..unscaled_values.len() {
+        if unscaled_values[i] is .Some(v) {
+            raw_i64[i] = v
+            fvals[i] = (v.to_f64() * inv).to_f32()
+            valid[i] = true
+        }
+    }
+    w.decimal_raw.insert(col_idx, move raw_i64)
+    w.fields.push(arrow_simple_field(name, .Decimal128 { precision, scale }, true))
+    w.columns.push(.Float32(Tensor.from_vec([unscaled_values.len()], move fvals)?))
+    w.validities.push(.Some(move valid))
+}
+
+/// Appends a nullable `Timestamp(unit)` column stored as exact `i64` ticks.
+pub fn ArrowIpcWriter.add_timestamp_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    unit: ArrowTimeUnit,
+    values: [Option<i64>],
+) fails { Error } {
+    if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, values.len())?
+    let vals = Vec.filled(values.len(), 0i64)
+    let valid = Vec.filled(values.len(), false)
+    for i in 0..values.len() {
+        if values[i] is .Some(v) {
+            vals[i] = v
+            valid[i] = true
+        }
+    }
+    w.fields.push(arrow_simple_field(name, .Timestamp(unit), true))
+    w.columns.push(.Int64(IndexTensor.from_vec([values.len()], move vals)?))
+    w.validities.push(.Some(move valid))
+}
+
+/// Appends a nullable `Date32` column (days since Unix epoch).
+pub fn ArrowIpcWriter.add_date32_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    days: [Option<i32>],
+) fails { Error } {
+    if name.is_empty() || days.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, days.len())?
+    let vals = Vec.filled(days.len(), 0i64)
+    let valid = Vec.filled(days.len(), false)
+    for i in 0..days.len() {
+        if days[i] is .Some(v) {
+            vals[i] = v.to_i64()
+            valid[i] = true
+        }
+    }
+    w.fields.push(arrow_simple_field(name, .Date32, true))
+    w.columns.push(.Int64(IndexTensor.from_vec([days.len()], move vals)?))
+    w.validities.push(.Some(move valid))
 }
 
 /// Appends a non-nullable `FixedSizeList<Float32>` column from a 2D `[rows, width]` `Tensor`.
-/// Fails `.InvalidHyperparameter` if `name` is empty, `.RankMismatch` if `matrix` is not 2D, or `.IncompatibleShapes` on row-count mismatch.
 pub fn ArrowIpcWriter.add_fixed_list_f32_column(
     mut w: ArrowIpcWriter,
     name: str,
@@ -926,16 +2154,12 @@ pub fn ArrowIpcWriter.add_fixed_list_f32_column(
     let rows = matrix.shape()[0]
     let width = matrix.shape()[1]
     arrow_writer_check_rows(mut w, rows)?
-    w.fields.push(ArrowField {
-        name: name.clone(),
-        field_type: .FixedSizeList { elem: .Float32, list_size: width },
-        nullable: false,
-    })
+    w.fields.push(arrow_simple_field(name, .FixedSizeList { elem: .Float32, list_size: width }, false))
     w.columns.push(.Float32(matrix.clone()))
+    w.validities.push(.None)
 }
 
 /// Appends a non-nullable `FixedSizeList<Int64>` column from a 2D `[rows, width]` `IndexTensor`.
-/// Fails `.InvalidHyperparameter` if `name` is empty, `.RankMismatch` if `matrix` is not 2D, or `.IncompatibleShapes` on row-count mismatch.
 pub fn ArrowIpcWriter.add_fixed_list_i64_column(
     mut w: ArrowIpcWriter,
     name: str,
@@ -946,132 +2170,594 @@ pub fn ArrowIpcWriter.add_fixed_list_i64_column(
     let rows = matrix.shape()[0]
     let width = matrix.shape()[1]
     arrow_writer_check_rows(mut w, rows)?
-    w.fields.push(ArrowField {
-        name: name.clone(),
-        field_type: .FixedSizeList { elem: .Int64, list_size: width },
-        nullable: false,
-    })
+    w.fields.push(arrow_simple_field(name, .FixedSizeList { elem: .Int64, list_size: width }, false))
     w.columns.push(.Int64(matrix.clone()))
+    w.validities.push(.None)
 }
 
-priv fn arrow_align8(n: u64) -> u64 { ((n + 7) >> 3) << 3 }
-
-priv fn arrow_encode_batch_body(
-    w: ArrowIpcWriter,
-) -> (Vec<u8>, Vec<ArrowBufDesc>, Vec<(i64, i64)>) {
-    let rows = w.num_rows ?? 0
-    // Pass 1: compute exact aligned body size so `body` allocates once with zero reallocs!
-    let total_body: u64 = 0
-    for i in 0..w.fields.len() {
-        match w.fields[i].field_type {
-            .Primitive(_) | .FixedSizeList { .. } => {
-                total_body = arrow_align8(total_body)
-                let bytes_len: u64 = match w.columns[i] {
-                    .Float32(t) => t.data().len() * 4
-                    .Int64(t) => t.data().len() * 8
-                    _ => 0
+/// Appends a nullable variable-length `List<Float32>` column preserving NULL lists and NULL elements.
+pub fn ArrowIpcWriter.add_list_f32_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    rows: [Option<Vec<Option<f32>>>],
+) fails { Error } {
+    if name.is_empty() || rows.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, rows.len())?
+    let offsets: Vec<u64> = Vec.with_capacity(rows.len() + 1)
+    let row_valid: Vec<bool> = Vec.with_capacity(rows.len())
+    let vals: Vec<f32> = []
+    let elem_valid: Vec<bool> = []
+    offsets.push(0)
+    for row in rows {
+        match row {
+            .None => row_valid.push(false)
+            .Some(elems) => {
+                row_valid.push(true)
+                for e in elems {
+                    if e is .Some(v) {
+                        vals.push(v)
+                        elem_valid.push(true)
+                    } else {
+                        vals.push(0.0f32)
+                        elem_valid.push(false)
+                    }
                 }
-                total_body = arrow_align8(total_body + bytes_len)
             }
-            .Utf8 | .LargeUtf8 => {
-                total_body = arrow_align8(total_body)
-                let off_len = if w.columns[i] is .Utf8(vs) { (vs.len() + 1) * 4 } else { 0 }
-                total_body = arrow_align8(total_body + off_len)
-                let data_len: u64 = 0
-                if w.columns[i] is .Utf8(vs) {
-                    for s in vs { data_len += s.len() }
+        }
+        offsets.push(vals.len())
+    }
+    let child = arrow_simple_field("item", .Primitive(.Float32), true)
+    w.fields.push(ArrowField {
+        name: name.clone(),
+        field_type: .List,
+        nullable: true,
+        children: [move child],
+        dictionary: .None,
+    })
+    let val_t = Tensor.from_vec([vals.len()], move vals)?
+    w.columns.push(.List { offsets, values: [.Float32(move val_t)], elem_valid: move elem_valid })
+    w.validities.push(.Some(move row_valid))
+}
+
+/// Appends a nullable variable-length `List<Int64>` column preserving NULL lists and NULL elements.
+pub fn ArrowIpcWriter.add_list_i64_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    rows: [Option<Vec<Option<i64>>>],
+) fails { Error } {
+    if name.is_empty() || rows.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, rows.len())?
+    let offsets: Vec<u64> = Vec.with_capacity(rows.len() + 1)
+    let row_valid: Vec<bool> = Vec.with_capacity(rows.len())
+    let vals: Vec<i64> = []
+    let elem_valid: Vec<bool> = []
+    offsets.push(0)
+    for row in rows {
+        match row {
+            .None => row_valid.push(false)
+            .Some(elems) => {
+                row_valid.push(true)
+                for e in elems {
+                    if e is .Some(v) {
+                        vals.push(v)
+                        elem_valid.push(true)
+                    } else {
+                        vals.push(0i64)
+                        elem_valid.push(false)
+                    }
                 }
-                total_body = arrow_align8(total_body + data_len)
+            }
+        }
+        offsets.push(vals.len())
+    }
+    let child = arrow_simple_field("item", .Primitive(.Int64), true)
+    w.fields.push(ArrowField {
+        name: name.clone(),
+        field_type: .List,
+        nullable: true,
+        children: [move child],
+        dictionary: .None,
+    })
+    let val_t = IndexTensor.from_vec([vals.len()], move vals)?
+    w.columns.push(.List { offsets, values: [.Int64(move val_t)], elem_valid: move elem_valid })
+    w.validities.push(.Some(move row_valid))
+}
+
+/// Appends a nested `Struct` column whose child columns are defined by `children_writer`.
+pub fn ArrowIpcWriter.add_struct_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    move children_writer: ArrowIpcWriter,
+    row_valid: Option<Vec<bool>>,
+) fails { Error } {
+    if name.is_empty() || children_writer.fields.is_empty() { fail .InvalidHyperparameter }
+    let .Some(rows) = children_writer.num_rows else { fail .EmptyAxis(0) }
+    arrow_writer_check_rows(mut w, rows)?
+    if row_valid is .Some(rv) {
+        if rv.len() != rows { fail .IncompatibleShapes }
+    }
+    let child_valids: Vec<Vec<bool>> = Vec.with_capacity(children_writer.fields.len())
+    for i in 0..children_writer.fields.len() {
+        if children_writer.validities[i] is .Some(v) {
+            child_valids.push(v.clone())
+        } else {
+            child_valids.push(Vec.filled(rows, true))
+        }
+    }
+    w.fields.push(ArrowField {
+        name: name.clone(),
+        field_type: .Struct,
+        nullable: row_valid.is_some(),
+        children: children_writer.fields.clone(),
+        dictionary: .None,
+    })
+    w.columns.push(.Struct {
+        num_rows: rows,
+        fields: move children_writer.fields,
+        cols: move children_writer.columns,
+        valids: move child_valids,
+    })
+    w.validities.push(row_valid.clone())
+}
+
+/// Appends a nullable `Map<Utf8, Float32>` column preserving NULL maps and NULL map values.
+pub fn ArrowIpcWriter.add_map_str_f32_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    rows: [Option<Vec<(str, Option<f32>)>>],
+) fails { Error } {
+    if name.is_empty() || rows.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, rows.len())?
+    let offsets: Vec<u64> = Vec.with_capacity(rows.len() + 1)
+    let row_valid: Vec<bool> = Vec.with_capacity(rows.len())
+    let ks: Vec<str> = []
+    let vs: Vec<f32> = []
+    let vvalid: Vec<bool> = []
+    offsets.push(0)
+    for row in rows {
+        match row {
+            .None => row_valid.push(false)
+            .Some(pairs) => {
+                row_valid.push(true)
+                for p in pairs {
+                    ks.push(p.0.clone())
+                    if p.1 is .Some(v) {
+                        vs.push(v)
+                        vvalid.push(true)
+                    } else {
+                        vs.push(0.0f32)
+                        vvalid.push(false)
+                    }
+                }
+            }
+        }
+        offsets.push(ks.len())
+    }
+    let entries_field = ArrowField {
+        name: "entries",
+        field_type: .Struct,
+        nullable: false,
+        children: [
+            arrow_simple_field("key", .Utf8, false),
+            arrow_simple_field("value", .Primitive(.Float32), true),
+        ],
+        dictionary: .None,
+    }
+    w.fields.push(ArrowField {
+        name: name.clone(),
+        field_type: .Map { keys_sorted: false },
+        nullable: true,
+        children: [move entries_field],
+        dictionary: .None,
+    })
+    let vt = Tensor.from_vec([vs.len()], move vs)?
+    w.columns.push(.Map { offsets, keys: [.Utf8(move ks)], values: [.Float32(move vt)], val_valid: move vvalid })
+    w.validities.push(.Some(move row_valid))
+}
+
+/// Appends a dictionary-encoded `Utf8` string column (`Int32` indices + dedicated `DictionaryBatch`).
+pub fn ArrowIpcWriter.add_dict_str_column(
+    mut w: ArrowIpcWriter,
+    name: str,
+    values: [Option<str>],
+) fails { Error } {
+    if name.is_empty() || values.is_empty() { fail .InvalidHyperparameter }
+    arrow_writer_check_rows(mut w, values.len())?
+    let dict_id = w.next_dict_id
+    w.next_dict_id += 1i64
+    let dict_vals: Vec<str> = []
+    let dict_map: Map<str, i64> = Map.new()
+    let indices = Vec.filled(values.len(), 0i64)
+    let valid = Vec.filled(values.len(), false)
+    for i in 0..values.len() {
+        if values[i] is .Some(s) {
+            valid[i] = true
+            let idx = if dict_map.get_view(s) is .Some(existing) {
+                existing
+            } else {
+                let id = dict_vals.len().to_i64()
+                dict_map.insert(s.clone(), id)
+                dict_vals.push(s.clone())
+                id
+            }
+            indices[i] = idx
+        }
+    }
+    let dict_valid = Vec.filled(dict_vals.len(), true)
+    w.dicts.push(ArrowPendingDict {
+        id: dict_id,
+        field: arrow_simple_field("dict", .Utf8, false),
+        values: .Utf8(move dict_vals),
+        valid: move dict_valid,
+    })
+    w.fields.push(ArrowField {
+        name: name.clone(),
+        field_type: .Utf8,
+        nullable: true,
+        children: [],
+        dictionary: .Some(ArrowDictionarySpec { id: dict_id, index_type: .Int32, is_ordered: false }),
+    })
+    w.columns.push(.Int64(IndexTensor.from_vec([values.len()], move indices)?))
+    w.validities.push(.Some(move valid))
+}
+
+priv fn arrow_push_body_buf(
+    mut body: Vec<u8>,
+    mut descs: Vec<ArrowBufDesc>,
+    raw: [u8],
+    comp: ArrowCompression,
+) {
+    while body.len() % 8 != 0 { body.push_byte(0u8) }
+    if raw.is_empty() {
+        descs.push(ArrowBufDesc { offset: body.len(), length: 0 })
+        return
+    }
+    let start = body.len()
+    match comp {
+        .Uncompressed => {
+            body.push_bytes(raw)
+        }
+        .Lz4Frame => {
+            let compressed = lz4_compress_frame(raw)
+            body.push_u64_le(raw.len())
+            body.push_bytes(compressed)
+        }
+        .Zstd => {
+            let compressed = zstd_compress(raw)
+            body.push_u64_le(raw.len())
+            body.push_bytes(compressed)
+        }
+    }
+    descs.push(ArrowBufDesc { offset: start, length: body.len() - start })
+    while body.len() % 8 != 0 { body.push_byte(0u8) }
+}
+
+priv fn arrow_count_nulls(valid: Option<Vec<bool>>) -> i64 {
+    let .Some(vs) = valid else { return 0i64 }
+    let n: i64 = 0i64
+    for v in vs { if !v { n += 1i64 } }
+    n
+}
+
+priv fn arrow_encode_validity_opt(valid: Option<Vec<bool>>) -> Vec<u8> {
+    if valid is .Some(vs) {
+        let any_null = for v in vs { if !v { break true } } else { false }
+        if any_null { return arrow_encode_bitmap(vs) }
+    }
+    []
+}
+
+priv fn arrow_encode_column_buffers(
+    field: ArrowField,
+    col: ArrowColumnData,
+    valid: Option<Vec<bool>>,
+    rows: u64,
+    decimal_unscaled: Option<Vec<i64>>,
+    comp: ArrowCompression,
+    mut body: Vec<u8>,
+    mut descs: Vec<ArrowBufDesc>,
+    mut nodes: Vec<(i64, i64)>,
+) {
+    let ncount = arrow_count_nulls(valid)
+    let vbuf = arrow_encode_validity_opt(valid)
+
+    if field.dictionary is .Some(dspec) {
+        nodes.push((rows.to_i64(), ncount))
+        arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+        let raw: Vec<u8> = Vec.with_capacity(rows * 4)
+        if col is .Int64(t) {
+            let d = t.data()
+            for v in d {
+                match dspec.index_type {
+                    .Int8 => raw.push_byte((v.to_i32().cast_unsigned() & 0xFFu32).to_u8())
+                    .Int16 => raw.push_u16_le((v.to_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+                    .Int32 => raw.push_u32_le(v.to_i32().cast_unsigned())
+                    _ => raw.push_u64_le(v.cast_unsigned())
+                }
+            }
+        }
+        arrow_push_body_buf(mut body, mut descs, raw, comp)
+        return
+    }
+
+    match field.field_type {
+        .Primitive(_) => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let raw: Vec<u8> = match col {
+                .Float32(t) => {
+                    let d = t.data()
+                    let buf = Vec.filled(d.len() * 4, 0u8)
+                    pq_store_f32_le_simd(d, 0, d.len(), mut buf.view_of_mut(), 0)
+                    buf
+                }
+                .Int64(t) => {
+                    let d = t.data()
+                    let buf = Vec.filled(d.len() * 8, 0u8)
+                    pq_store_i64_le(d, 0, d.len(), mut buf.view_of_mut(), 0)
+                    buf
+                }
+                _ => []
+            }
+            arrow_push_body_buf(mut body, mut descs, raw, comp)
+        }
+        .Bool => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let raw = if col is .Bool(vs) { arrow_encode_bitmap(vs) } else { [] }
+            arrow_push_body_buf(mut body, mut descs, raw, comp)
+        }
+        .Decimal128 { .. } => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let raw: Vec<u8> = Vec.with_capacity(rows * 16)
+            if decimal_unscaled is .Some(du) {
+                for v in du { raw.push_bytes(arrow_encode_decimal128_i64_le(v)) }
+            }
+            arrow_push_body_buf(mut body, mut descs, raw, comp)
+        }
+        .Date32 | .Time32(_) => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let raw: Vec<u8> = Vec.with_capacity(rows * 4)
+            if col is .Int64(t) {
+                for v in t.data() { raw.push_u32_le(v.to_i32().cast_unsigned()) }
+            }
+            arrow_push_body_buf(mut body, mut descs, raw, comp)
+        }
+        .Date64 | .Time64(_) | .Timestamp(_) => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let raw: Vec<u8> = Vec.with_capacity(rows * 8)
+            if col is .Int64(t) {
+                for v in t.data() { raw.push_u64_le(v.cast_unsigned()) }
+            }
+            arrow_push_body_buf(mut body, mut descs, raw, comp)
+        }
+        .Utf8 => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let offs: Vec<u8> = Vec.with_capacity((rows + 1) * 4)
+            let data: Vec<u8> = []
+            offs.push_u32_le(0u32)
+            let cur: u32 = 0u32
+            if col is .Utf8(vs) {
+                for s in vs {
+                    let bs = std.bytes.of_str(s)
+                    cur += bs.len().to_u32()
+                    offs.push_u32_le(cur)
+                    data.push_bytes(bs)
+                }
+            }
+            arrow_push_body_buf(mut body, mut descs, offs, comp)
+            arrow_push_body_buf(mut body, mut descs, data, comp)
+        }
+        .LargeUtf8 => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let offs: Vec<u8> = Vec.with_capacity((rows + 1) * 8)
+            let data: Vec<u8> = []
+            offs.push_u64_le(0)
+            let cur: u64 = 0
+            if col is .Utf8(vs) {
+                for s in vs {
+                    let bs = std.bytes.of_str(s)
+                    cur += bs.len()
+                    offs.push_u64_le(cur)
+                    data.push_bytes(bs)
+                }
+            }
+            arrow_push_body_buf(mut body, mut descs, offs, comp)
+            arrow_push_body_buf(mut body, mut descs, data, comp)
+        }
+        .Binary => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let offs: Vec<u8> = Vec.with_capacity((rows + 1) * 4)
+            let data: Vec<u8> = []
+            offs.push_u32_le(0u32)
+            let cur: u32 = 0u32
+            if col is .Binary(vs) {
+                for bs in vs {
+                    cur += bs.len().to_u32()
+                    offs.push_u32_le(cur)
+                    data.push_bytes(bs)
+                }
+            }
+            arrow_push_body_buf(mut body, mut descs, offs, comp)
+            arrow_push_body_buf(mut body, mut descs, data, comp)
+        }
+        .LargeBinary => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            let offs: Vec<u8> = Vec.with_capacity((rows + 1) * 8)
+            let data: Vec<u8> = []
+            offs.push_u64_le(0)
+            let cur: u64 = 0
+            if col is .Binary(vs) {
+                for bs in vs {
+                    cur += bs.len()
+                    offs.push_u64_le(cur)
+                    data.push_bytes(bs)
+                }
+            }
+            arrow_push_body_buf(mut body, mut descs, offs, comp)
+            arrow_push_body_buf(mut body, mut descs, data, comp)
+        }
+        .FixedSizeList { list_size, .. } => {
+            nodes.push((rows.to_i64(), ncount))
+            nodes.push(((rows * list_size).to_i64(), 0i64))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            arrow_push_body_buf(mut body, mut descs, [], comp)
+            let raw: Vec<u8> = match col {
+                .Float32(t) => {
+                    let d = t.data()
+                    let buf = Vec.filled(d.len() * 4, 0u8)
+                    pq_store_f32_le_simd(d, 0, d.len(), mut buf.view_of_mut(), 0)
+                    buf
+                }
+                .Int64(t) => {
+                    let d = t.data()
+                    let buf = Vec.filled(d.len() * 8, 0u8)
+                    pq_store_i64_le(d, 0, d.len(), mut buf.view_of_mut(), 0)
+                    buf
+                }
+                _ => []
+            }
+            arrow_push_body_buf(mut body, mut descs, raw, comp)
+        }
+        .List | .LargeList => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            if col is .List { offsets, values, elem_valid } {
+                let offs: Vec<u8> = []
+                if field.field_type is .LargeList {
+                    for o in offsets { offs.push_u64_le(o) }
+                } else {
+                    for o in offsets { offs.push_u32_le(o.to_u32()) }
+                }
+                arrow_push_body_buf(mut body, mut descs, offs, comp)
+                let total_elems = offsets[offsets.len() - 1]
+                arrow_encode_column_buffers(
+                    field.children[0],
+                    values[0],
+                    .Some(elem_valid.clone()),
+                    total_elems,
+                    .None,
+                    comp,
+                    mut body,
+                    mut descs,
+                    mut nodes,
+                )
+            }
+        }
+        .Struct => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            if col is .Struct { fields, cols, valids, .. } {
+                for i in 0..fields.len() {
+                    arrow_encode_column_buffers(
+                        fields[i],
+                        cols[i],
+                        .Some(valids[i].clone()),
+                        rows,
+                        .None,
+                        comp,
+                        mut body,
+                        mut descs,
+                        mut nodes,
+                    )
+                }
+            }
+        }
+        .Map { .. } => {
+            nodes.push((rows.to_i64(), ncount))
+            arrow_push_body_buf(mut body, mut descs, vbuf, comp)
+            if col is .Map { offsets, keys, values, val_valid } {
+                let offs: Vec<u8> = Vec.with_capacity(offsets.len() * 4)
+                for o in offsets { offs.push_u32_le(o.to_u32()) }
+                arrow_push_body_buf(mut body, mut descs, offs, comp)
+                let total_entries = offsets[offsets.len() - 1]
+                // Struct "entries" node + validity buffer
+                nodes.push((total_entries.to_i64(), 0i64))
+                arrow_push_body_buf(mut body, mut descs, [], comp)
+                let entries = field.children[0]
+                arrow_encode_column_buffers(
+                    entries.children[0],
+                    keys[0],
+                    .None,
+                    total_entries,
+                    .None,
+                    comp,
+                    mut body,
+                    mut descs,
+                    mut nodes,
+                )
+                arrow_encode_column_buffers(
+                    entries.children[1],
+                    values[0],
+                    .Some(val_valid.clone()),
+                    total_entries,
+                    .None,
+                    comp,
+                    mut body,
+                    mut descs,
+                    mut nodes,
+                )
             }
         }
     }
+}
 
-    let body = Vec.filled(total_body, 0u8)
-    let bdst = body.view_of_mut()
-    let pos: u64 = 0
-    let descs: Vec<ArrowBufDesc> = Vec.with_capacity(w.fields.len() * 3)
-    let nodes: Vec<(i64, i64)> = Vec.with_capacity(w.fields.len() * 2)
+priv fn arrow_write_rb_table(
+    mut out: Vec<u8>,
+    rows: u64,
+    descs: [ArrowBufDesc],
+    nodes: [(i64, i64)],
+    comp: ArrowCompression,
+) -> u64 {
+    let has_comp = !(comp is .Uncompressed)
+    // RecordBatch: 0:length(i64 @8), 1:nodes(uoff @16), 2:buffers(uoff @20), 3:compression(uoff @24)
+    let foffs: [u16; 4] = [8u16, 16u16, 20u16, if has_comp { 24u16 } else { 0u16 }]
+    let tbl = fb_write_table_hdr_aligned(mut out, foffs, 32u16, 8)
+    out.push_u32_le(0u32)
+    out.push_u64_le(rows)
+    let nodes_slot = out.len()
+    out.push_u32_le(0u32)
+    let bufs_slot = out.len()
+    out.push_u32_le(0u32)
+    let comp_slot = out.len()
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
 
-    for i in 0..w.fields.len() {
-        let f = w.fields[i]
-        match f.field_type {
-            .Primitive(_) => {
-                nodes.push((rows.to_i64(), 0i64))
-                descs.push(ArrowBufDesc { offset: pos, length: 0 })
-                pos = arrow_align8(pos)
-                let start = pos
-                match w.columns[i] {
-                    .Float32(t) => {
-                        let d = t.data()
-                        pq_store_f32_le_simd(d, 0, d.len(), mut bdst, pos)
-                        pos += d.len() * 4
-                    }
-                    .Int64(t) => {
-                        let d = t.data()
-                        pq_store_i64_le(d, 0, d.len(), mut bdst, pos)
-                        pos += d.len() * 8
-                    }
-                    _ => {}
-                }
-                descs.push(ArrowBufDesc { offset: start, length: pos - start })
-                pos = arrow_align8(pos)
-            }
-            .Utf8 | .LargeUtf8 => {
-                nodes.push((rows.to_i64(), 0i64))
-                descs.push(ArrowBufDesc { offset: pos, length: 0 })
-                pos = arrow_align8(pos)
-                let off_start = pos
-                let data_len: u64 = 0
-                if w.columns[i] is .Utf8(vs) {
-                    std.bytes.store_u32_le_slice(mut bdst, pos, 0u32)
-                    pos += 4
-                    let cur: u32 = 0u32
-                    for s in vs {
-                        cur += s.len().to_u32()
-                        std.bytes.store_u32_le_slice(mut bdst, pos, cur)
-                        pos += 4
-                    }
-                    data_len = cur.to_u64()
-                }
-                descs.push(ArrowBufDesc { offset: off_start, length: pos - off_start })
-                pos = arrow_align8(pos)
-                let data_start = pos
-                if w.columns[i] is .Utf8(vs) {
-                    for s in vs {
-                        let bs = std.bytes.of_str(s)
-                        let _ = std.slice.copy_from(mut bdst[pos..pos + bs.len()], bs)
-                        pos += bs.len()
-                    }
-                }
-                descs.push(ArrowBufDesc { offset: data_start, length: data_len })
-                pos = arrow_align8(pos)
-            }
-            .FixedSizeList { list_size, .. } => {
-                nodes.push((rows.to_i64(), 0i64))
-                nodes.push(((rows * list_size).to_i64(), 0i64))
-                descs.push(ArrowBufDesc { offset: pos, length: 0 })
-                descs.push(ArrowBufDesc { offset: pos, length: 0 })
-                pos = arrow_align8(pos)
-                let start = pos
-                match w.columns[i] {
-                    .Float32(t) => {
-                        let d = t.data()
-                        pq_store_f32_le_simd(d, 0, d.len(), mut bdst, pos)
-                        pos += d.len() * 4
-                    }
-                    .Int64(t) => {
-                        let d = t.data()
-                        pq_store_i64_le(d, 0, d.len(), mut bdst, pos)
-                        pos += d.len() * 8
-                    }
-                    _ => {}
-                }
-                descs.push(ArrowBufDesc { offset: start, length: pos - start })
-                pos = arrow_align8(pos)
-            }
-        }
+    fb_align_vec_elems(mut out, 8)
+    let nvec = out.len()
+    out.push_u32_le(nodes.len().to_u32())
+    for nd in nodes {
+        out.push_u64_le(nd.0.cast_unsigned())
+        out.push_u64_le(nd.1.cast_unsigned())
     }
-    (move body, move descs, move nodes)
+    fb_patch_uoffset(mut out, nodes_slot, nvec)
+
+    fb_align_vec_elems(mut out, 8)
+    let bvec = out.len()
+    out.push_u32_le(descs.len().to_u32())
+    for d in descs {
+        out.push_u64_le(d.offset)
+        out.push_u64_le(d.length)
+    }
+    fb_patch_uoffset(mut out, bufs_slot, bvec)
+
+    if has_comp {
+        // BodyCompression: 0:codec(i8 @4), 1:method(i8 @5)
+        let ctbl = fb_write_table_hdr(mut out, [4u16, 5u16], 8u16)
+        let codec_b: u8 = if comp is .Zstd { 1u8 } else { 0u8 }
+        out.push_byte(codec_b)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        fb_patch_uoffset(mut out, comp_slot, ctbl)
+    }
+    tbl
 }
 
 priv fn arrow_build_rb_msg(
@@ -1079,39 +2765,78 @@ priv fn arrow_build_rb_msg(
     body_len: u64,
     descs: [ArrowBufDesc],
     nodes: [(i64, i64)],
+    comp: ArrowCompression,
 ) -> Vec<u8> {
     arrow_build_message_fb(ARROW_HDR_RECORD_BATCH, body_len) { mut out =>
-        // RecordBatch: 0:length(i64 @8), 1:nodes(uoff @16), 2:buffers(uoff @20)
-        let tbl = fb_write_table_hdr_aligned(mut out, [8u16, 16u16, 20u16], 24u16, 8)
-        out.push_u32_le(0u32)
-        out.push_u64_le(rows)
-        let nodes_slot = out.len()
-        out.push_u32_le(0u32)
-        let bufs_slot = out.len()
-        out.push_u32_le(0u32)
-
-        fb_align_vec_elems(mut out, 8)
-        let nvec = out.len()
-        out.push_u32_le(nodes.len().to_u32())
-        for nd in nodes {
-            out.push_u64_le(nd.0.cast_unsigned())
-            out.push_u64_le(nd.1.cast_unsigned())
-        }
-        fb_patch_uoffset(mut out, nodes_slot, nvec)
-
-        fb_align_vec_elems(mut out, 8)
-        let bvec = out.len()
-        out.push_u32_le(descs.len().to_u32())
-        for d in descs {
-            out.push_u64_le(d.offset)
-            out.push_u64_le(d.length)
-        }
-        fb_patch_uoffset(mut out, bufs_slot, bvec)
-        tbl
+        arrow_write_rb_table(mut out, rows, descs, nodes, comp)
     }
 }
 
-/// Encodes the added columns into an Arrow IPC Stream buffer (Schema + RecordBatch + EOS).
+priv fn arrow_build_dict_msg(
+    dict: ArrowPendingDict,
+    comp: ArrowCompression,
+) -> (Vec<u8>, Vec<u8>) {
+    let body: Vec<u8> = []
+    let descs: Vec<ArrowBufDesc> = []
+    let nodes: Vec<(i64, i64)> = []
+    let nrows = dict.valid.len()
+    arrow_encode_column_buffers(
+        dict.field,
+        dict.values,
+        .Some(dict.valid.clone()),
+        nrows,
+        .None,
+        comp,
+        mut body,
+        mut descs,
+        mut nodes,
+    )
+    let meta = arrow_build_message_fb(ARROW_HDR_DICTIONARY_BATCH, body.len()) { mut out =>
+        // DictionaryBatch: 0:id(i64 @8), 1:data(uoff @16), 2:isDelta(u8 @20)
+        let tbl = fb_write_table_hdr_aligned(mut out, [8u16, 16u16, 20u16], 24u16, 8)
+        out.push_u32_le(0u32)
+        out.push_u64_le(dict.id.cast_unsigned())
+        let data_slot = out.len()
+        out.push_u32_le(0u32)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        let rb_pos = arrow_write_rb_table(mut out, nrows, descs, nodes, comp)
+        fb_patch_uoffset(mut out, data_slot, rb_pos)
+        tbl
+    }
+    (move meta, move body)
+}
+
+priv fn arrow_encode_batch_body(
+    w: ArrowIpcWriter,
+) -> (Vec<u8>, Vec<ArrowBufDesc>, Vec<(i64, i64)>) {
+    let rows = w.num_rows ?? 0
+    let body: Vec<u8> = []
+    let descs: Vec<ArrowBufDesc> = []
+    let nodes: Vec<(i64, i64)> = []
+    for i in 0..w.fields.len() {
+        let dec_raw: Option<Vec<i64>> = if w.decimal_raw.get_view(i) is .Some(dv) {
+            .Some([x for x in dv])
+        } else {
+            .None
+        }
+        arrow_encode_column_buffers(
+            w.fields[i],
+            w.columns[i],
+            w.validities[i],
+            rows,
+            dec_raw,
+            w.compression,
+            mut body,
+            mut descs,
+            mut nodes,
+        )
+    }
+    (move body, move descs, move nodes)
+}
+
+/// Encodes the added columns into an Arrow IPC Stream buffer (Schema + DictionaryBatches + RecordBatch + EOS).
 pub fn ArrowIpcWriter.encode_stream(w: ArrowIpcWriter) -> Vec<u8> fails { Error } {
     if w.fields.is_empty() { fail .EmptyAxis(1) }
     let .Some(rows) = w.num_rows else { fail .EmptyAxis(0) }
@@ -1120,10 +2845,14 @@ pub fn ArrowIpcWriter.encode_stream(w: ArrowIpcWriter) -> Vec<u8> fails { Error 
         arrow_write_schema_table(mut b, w.fields)
     }
     let (body, descs, nodes) = arrow_encode_batch_body(w)
-    let rb_meta = arrow_build_rb_msg(rows, body.len(), descs, nodes)
+    let rb_meta = arrow_build_rb_msg(rows, body.len(), descs, nodes, w.compression)
 
-    let out: Vec<u8> = Vec.with_capacity(24 + schema_meta.len() + rb_meta.len() + body.len())
+    let out: Vec<u8> = Vec.with_capacity(64 + schema_meta.len() + rb_meta.len() + body.len())
     let _ = arrow_push_encapsulated_msg(mut out, schema_meta, [])
+    for dict in w.dicts {
+        let (dm, db) = arrow_build_dict_msg(dict, w.compression)
+        let _ = arrow_push_encapsulated_msg(mut out, dm, db)
+    }
     let _ = arrow_push_encapsulated_msg(mut out, rb_meta, body)
 
     // End-of-stream marker.
@@ -1141,29 +2870,54 @@ pub fn ArrowIpcWriter.encode_file(w: ArrowIpcWriter) -> Vec<u8> fails { Error } 
         arrow_write_schema_table(mut b, w.fields)
     }
     let (body, descs, nodes) = arrow_encode_batch_body(w)
-    let rb_meta = arrow_build_rb_msg(rows, body.len(), descs, nodes)
+    let rb_meta = arrow_build_rb_msg(rows, body.len(), descs, nodes, w.compression)
 
     let out: Vec<u8> = Vec.with_capacity(256 + schema_meta.len() * 2 + rb_meta.len() + body.len())
     out.push_str("ARROW1")
     out.push_u16_le(0u16)
 
     let _ = arrow_push_encapsulated_msg(mut out, schema_meta, [])
+    let dict_blocks: Vec<(u64, u64, u64)> = []
+    for dict in w.dicts {
+        let (dm, db) = arrow_build_dict_msg(dict, w.compression)
+        dict_blocks.push(arrow_push_encapsulated_msg(mut out, dm, db))
+    }
     let (blk_off, blk_mlen, blk_blen) = arrow_push_encapsulated_msg(mut out, rb_meta, body)
 
-    // Footer Flatbuffer: 0:version(i16 @4), 1:schema(uoff @8), 2:dictionaries(0), 3:recordBatches(uoff @12)
+    // Footer Flatbuffer: 0:version(i16 @4), 1:schema(uoff @8), 2:dictionaries(uoff @12), 3:recordBatches(uoff @16)
+    let has_dicts = !dict_blocks.is_empty()
     let footer: Vec<u8> = []
     footer.push_u32_le(0u32)
-    let ftbl = fb_write_table_hdr(mut footer, [4u16, 8u16, 0u16, 12u16], 16u16)
+    let ftbl = fb_write_table_hdr(
+        mut footer,
+        [4u16, 8u16, if has_dicts { 12u16 } else { 0u16 }, 16u16],
+        20u16,
+    )
     footer.put_u32_le(0, ftbl.to_u32())
     footer.push_u16_le(4u16)
     footer.push_u16_le(0u16)
     let schema_slot = footer.len()
+    footer.push_u32_le(0u32)
+    let dict_slot = footer.len()
     footer.push_u32_le(0u32)
     let rb_slot = footer.len()
     footer.push_u32_le(0u32)
 
     let stbl = arrow_write_schema_table(mut footer, w.fields)
     fb_patch_uoffset(mut footer, schema_slot, stbl)
+
+    if has_dicts {
+        fb_align_vec_elems(mut footer, 8)
+        let dvec = footer.len()
+        footer.push_u32_le(dict_blocks.len().to_u32())
+        for db in dict_blocks {
+            footer.push_u64_le(db.0)
+            footer.push_u32_le(db.1.to_u32())
+            footer.push_u32_le(0u32)
+            footer.push_u64_le(db.2)
+        }
+        fb_patch_uoffset(mut footer, dict_slot, dvec)
+    }
 
     fb_align_vec_elems(mut footer, 8)
     let rvec = footer.len()

@@ -1,0 +1,293 @@
+/// Comprehensive tests for Milestone 2: multi-dtype checkpoints, stable named keys,
+/// relaxed optimizer-config resume, streaming ByteSink writer, async background checkpointing,
+/// rolling TopKCheckpointManager, DistributedCheckpoint (DCP) arbitrary M->N resharding,
+/// and StateDict native dtype preservation + prefix/key remapping.
+namespace heme
+
+test "multi-dtype checkpoints and stable named keys round-trip and survive reordering" {
+    // 1. Multi-dtype checkpoint preserves F64, BF16, F16, and F32 exact bits.
+    let g1 = Graph.new()
+    let p_f64 = g1.typed_parameter(TypedTensor.from_f64([2], [1.000000123456, -2.500000987654])?)
+    let p_bf16 = g1.typed_parameter(TypedTensor.from_tensor(Tensor.new([2], [1.5, -3.25])?, .BF16))
+    let p_f32 = g1.named_parameter("head.weight", Tensor.new([2], [4.0, -5.0])?)?
+    let p_bias = g1.named_parameter("head.bias", Tensor.new([2], [0.25, -0.75])?)?
+    let saved = g1.weights()?
+
+    // Destination graph creates named parameters in REVERSED order!
+    let g2 = Graph.new()
+    let q_f64 = g2.typed_parameter(TypedTensor.from_f64([2], [0.0, 0.0])?)
+    let q_bf16 = g2.typed_parameter(TypedTensor.from_tensor(Tensor.zeros([2])?, .BF16))
+    let q_bias = g2.named_parameter("head.bias", Tensor.zeros([2])?)?
+    let q_f32 = g2.named_parameter("head.weight", Tensor.zeros([2])?)?
+    g2.restore(saved)?
+
+    let restored_f64 = g2.typed_read(q_f64)?.to_f64_vec()
+    assert restored_f64[0] == 1.000000123456 && restored_f64[1] == -2.500000987654
+    assert g2.typed_read(q_bf16)?.dtype() == .BF16
+    assert g2.read(q_bf16)?.data().eq([1.5, -3.25])
+    assert g2.read(q_f32)?.data().eq([4.0, -5.0])
+    assert g2.read(q_bias)?.data().eq([0.25, -0.75])
+    let _ = (p_f64, p_bf16, p_f32, p_bias)
+
+    // 2. Legacy positional checkpoint (unnamed graph) restores cleanly into a named graph!
+    let legacy = Graph.new()
+    let _ = legacy.parameter(Tensor.new([2], [7.0, 8.0])?)
+    let legacy_bytes = legacy.weights()?
+
+    let named = Graph.new()
+    let np = named.named_parameter("layer.weight", Tensor.zeros([2])?)?
+    named.restore(legacy_bytes)?
+    assert named.read(np)?.data().eq([7.0, 8.0])
+}
+
+test "relaxed optimizer-config resume allows LR/WD/clip overrides while rejecting family mismatches" {
+    let g1 = Graph.new()
+    let w1 = g1.named_parameter("w", Tensor.new([2, 2], [2.0, -1.0, 0.5, 1.5])?)?
+    g1.minimize_with(
+        g1.sum(g1.square(w1)?)?,
+        .Adam { lr: 0.1, weight_decay: 0.01 },
+        TrainConfig { clip: .Norm { max_norm: 1.0 } },
+    )?
+    for _ in 0..5 { let _ = g1.train_step()? }
+    let ckpt = g1.checkpoint()?
+
+    // Different LR, weight_decay, and clip: Strict fails, RelaxedHyperparams succeeds!
+    let g2 = Graph.new()
+    let w2 = g2.named_parameter("w", Tensor.zeros([2, 2])?)?
+    g2.minimize_with(
+        g2.sum(g2.square(w2)?)?,
+        .Adam { lr: 0.005, weight_decay: 0.05 },
+        TrainConfig { clip: .None },
+    )?
+    assert (try g2.restore(ckpt)) is .Err(.IncompatibleCheckpoint)
+    g2.restore_relaxed(ckpt)?
+    assert g2.read(w2)?.data().eq(g1.read(w1)?.data())
+    assert g2.lr()? == 0.005
+
+    // Structural mismatches (Adam -> SGD or Adam -> Adam+amsgrad) MUST still be rejected!
+    let g_sgd = Graph.new()
+    let ws = g_sgd.named_parameter("w", Tensor.zeros([2, 2])?)?
+    g_sgd.minimize(g_sgd.sum(g_sgd.square(ws)?)?, .Sgd { lr: 0.01 })?
+    assert (try g_sgd.restore_relaxed(ckpt)) is .Err(.IncompatibleCheckpoint)
+
+    let g_ams = Graph.new()
+    let wa = g_ams.named_parameter("w", Tensor.zeros([2, 2])?)?
+    g_ams.minimize(g_ams.sum(g_ams.square(wa)?)?, .Adam { lr: 0.1, amsgrad: true })?
+    assert (try g_ams.restore_relaxed(ckpt)) is .Err(.IncompatibleCheckpoint)
+
+    // WeightsOnly restores parameters from full checkpoint onto SGD graph cleanly!
+    g_sgd.restore_with(ckpt, .WeightsOnly)?
+    assert g_sgd.read(ws)?.data().eq(g1.read(w1)?.data())
+}
+
+test "streaming ByteSink writer produces byte-identical checkpoints in bounded chunks" {
+    let g = Graph.new()
+    let w = g.named_parameter("fc.w", Tensor.from_vec([8, 8], Vec.from_fn(64) { i => i.to_f32() * 0.25 })?)?
+    let b = g.named_buffer("bn.mean", Tensor.new([8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?)?
+    let t16 = g.typed_parameter(TypedTensor.from_tensor(Tensor.new([4], [0.5, -1.5, 2.0, -0.25])?, .F16))
+    let loss = g.add(g.sum(g.square(w)?)?, g.sum(g.square(t16)?)?)?
+    g.minimize(loss, .Adam { lr: 0.01 })?
+    let _ = g.train_step()?
+    let _ = b
+
+    let expected = g.checkpoint()?
+    let sink = CheckpointByteSink.new()
+    let n_written = g.write_checkpoint_streaming(mut sink, 64)?
+    assert sink.is_finished()
+    assert sink.chunk_count() >= 10
+    assert n_written == expected.len()
+    assert sink.into_bytes().view_of().eq(expected)
+}
+
+test "async background checkpoint helpers serialize concurrently and match sync output" {
+    let g = Graph.new()
+    let w = g.named_parameter("w", Tensor.new([4, 4], Vec.from_fn(16) { i => (i + 1).to_f32() })?)?
+    g.minimize(g.sum(g.square(w)?)?, .Adam { lr: 0.02 })?
+    let _ = g.train_step()?
+    let expected = g.checkpoint()?
+    let snap = g.snapshot_checkpoint()?
+
+    provide { std.tasks.PoolTasks } {
+        // 1. One-shot save_checkpoint_async overlapping with next training step
+        let (async_bytes, next_loss) = save_checkpoint_async<f32>(
+            move snap,
+            { => try g.train_step() },
+        )?
+        assert next_loss.is_finite()
+        assert async_bytes.view_of().eq(expected)
+
+        // 2. Queued background worker encoding multiple snapshots
+        let (done_steps, encoded_list) = with_async_checkpoint_worker<u64>(
+            2,
+            { mut q =>
+                try {
+                    for step in 1..=3u64 {
+                        let _ = g.train_step()?
+                        q.submit(step, g.snapshot_checkpoint()?)?
+                    }
+                    q.submitted_count()
+                }
+            },
+        )?
+        assert done_steps == 3
+        assert encoded_list.len() == 3
+        assert encoded_list[0].0 == 1u64 && encoded_list[1].0 == 2u64 && encoded_list[2].0 == 3u64
+        for item in encoded_list { assert item.1.len() == expected.len() }
+    }
+}
+
+test "TopKCheckpointManager retains top-K best and rolling latest checkpoints" {
+    let g = Graph.new()
+    let w = g.named_parameter("w", Tensor.scalar(1.0))?
+    let mgr = TopKCheckpointManager.new(2, 1, .Min, .WeightsOnly)?
+
+    let metrics: [f32; 5] = [0.8, 0.3, 0.9, 0.1, 0.6]
+    let vals: [f32; 5] = [10.0, 20.0, 30.0, 40.0, 50.0]
+    for i in 0..5u64 {
+        g.assign(w, Tensor.scalar(vals[i]))?
+        let _ = mgr.save(g, i + 1, i, metrics[i])?
+    }
+    assert mgr.top_len() == 2 && mgr.recent_len() == 1
+    assert mgr.evicted_count() >= 5
+    // Best is metric 0.1 (val 40.0), second best is 0.3 (val 20.0), latest is step 5 (val 50.0).
+    let tops = mgr.top_entries()
+    assert tops[0].metric == 0.1 && tops[1].metric == 0.3
+    if mgr.latest() is .Some(lat) {
+        assert lat.step == 5 && lat.metric == 0.6
+    } else {
+        assert false
+    }
+
+    mgr.restore_best(mut g, .WeightsOnly)?
+    assert g.read(w)?.item()? == 40.0
+    mgr.restore_latest(mut g, .WeightsOnly)?
+    assert g.read(w)?.item()? == 50.0
+}
+
+test "DistributedCheckpoint (DCP) saves across 4 ranks, reshards to 3 ranks on different axis, and restores unsharded graph" {
+    // Build a trained graph with 2D weight, 1D bias, BatchNorm buffer, and Adam state.
+    let g_src = Graph.new()
+    let x = g_src.data(Tensor.from_vec([2, 6], [
+        1.0, 2.0, -1.0, 0.5, 1.5, -0.5,
+        -0.5, 1.0, 2.0, -1.5, 0.25, 0.75,
+    ])?)
+    let w = g_src.named_parameter(
+        "proj.weight",
+        Tensor.from_vec([6, 4], Vec.from_fn(24) { i => (i.to_f32() - 12.0) * 0.1 })?,
+    )?
+    let b = g_src.named_parameter("proj.bias", Tensor.new([4], [0.1, -0.2, 0.3, -0.4])?)?
+    let buf = g_src.named_buffer("stats.scale", Tensor.new([4], [1.1, 0.9, 1.2, 0.8])?)?
+    let out = g_src.mul(g_src.add(g_src.matmul(x, w)?, b)?, buf)?
+    g_src.minimize(g_src.mean(g_src.square(out)?)?, .Adam { lr: 0.05 })?
+    for _ in 0..4 { let _ = g_src.train_step()? }
+
+    let sched = ReduceOnPlateau.new(0.05, 0.5, 2, 0.001, 0.01)?
+    let _ = sched.step(1.25)
+    let sched_json = sched.export_state().to_json()
+    let extra: Map<str, str> = []
+    extra.insert("run_id", "dcp-test-42")
+
+    // 1. Save sharded across world_size = 4 along axis 0!
+    let archive = DistributedCheckpoint.save_graph_sharded(
+        g_src,
+        4,
+        0,
+        3,
+        40,
+        [101u64, 202u64, 303u64, 404u64],
+        .Some(sched_json.clone()),
+        extra,
+    )?
+    let packed = archive.to_bytes()
+    let reloaded = DcpArchive.from_bytes(packed)?
+    assert reloaded.metadata().world_size == 4
+    assert reloaded.rank_blob(0)?.len() > 0
+
+    // 2. Reshard "proj.weight" ([6, 4]) from 4 ranks (sharded axis 0) -> 3 ranks (sharded axis 1)!
+    let target_plan = DcpShardPlanner.plan_save_tensor(
+        "proj.weight", [6, 4], .F32, .Parameter, 3, 1,
+    )?
+    let orig_w = g_src.read(w)?.data()
+    let reconstructed = Vec.filled(24, 0.0f32)
+    for r in 0..3u64 {
+        if target_plan[r] is .Some(spec) {
+            let loaded_map = DistributedCheckpoint.load_for_rank(reloaded, [spec.clone()])?
+            let .Some(tt) = loaded_map.get_view("proj.weight") else { assert false; return }
+            let shard_vals = tt.to_tensor().data()
+            let c0 = spec.shard_offsets[1]
+            let cw = spec.shard_shape[1]
+            for row in 0..6u64 {
+                for col in 0..cw {
+                    reconstructed[row * 4 + (c0 + col)] = shard_vals[row * cw + col]
+                }
+            }
+        }
+    }
+    for i in 0..24 { assert (reconstructed[i] - orig_w[i]).abs() < 1.0e-7 }
+
+    // 3. Reshard full archive (world_size=4) back into an unsharded Graph (world_size=1)!
+    let g_dst = Graph.new()
+    let x2 = g_dst.data(g_src.read(x)?.to_owned())
+    let w2 = g_dst.named_parameter("proj.weight", Tensor.zeros([6, 4])?)?
+    let b2 = g_dst.named_parameter("proj.bias", Tensor.zeros([4])?)?
+    let buf2 = g_dst.named_buffer("stats.scale", Tensor.zeros([4])?)?
+    let out2 = g_dst.mul(g_dst.add(g_dst.matmul(x2, w2)?, b2)?, buf2)?
+    g_dst.minimize(g_dst.mean(g_dst.square(out2)?)?, .Adam { lr: 0.05 })?
+
+    let resume = DistributedCheckpoint.reshard_graph(reloaded, mut g_dst, .Strict)?
+    assert resume.source_world_size == 4
+    assert resume.epoch == 3 && resume.step == 40
+    assert resume.rng_states.view_of().eq([101u64, 202u64, 303u64, 404u64])
+    assert resume.scheduler_json == .Some(sched_json)
+    assert resume.extra_meta.get_cloned("run_id") == .Some("dcp-test-42")
+    // Next training step is BIT-FOR-BIT identical (parameters + buffers + Adam moments)!
+    assert g_src.train_step()? == g_dst.train_step()?
+    assert g_src.read(w)?.data().eq(g_dst.read(w2)?.data())
+}
+
+test "StateDict preserves native TypedTensor dtypes on load and supports prefix/key remapping" {
+    // 1. Native dtype preservation on typed graph leaves (F64 precision not lost through F32)
+    let g = Graph.new()
+    let p_f64 = g.typed_parameter(TypedTensor.from_f64([2], [0.0, 0.0])?)
+    let p_bf16 = g.typed_parameter(TypedTensor.from_tensor(Tensor.zeros([2])?, .BF16))
+
+    let sd = StateDict.new()
+    sd.insert("parameter.0", TypedTensor.from_f64([2], [3.141592653589793, -2.718281828459045])?)
+    sd.insert("parameter.1", TypedTensor.from_tensor(Tensor.new([2], [1.5, -0.5])?, .BF16))
+    let _ = g.load_state_dict(sd, .Strict)?
+    let out_f64 = g.typed_read(p_f64)?.to_f64_vec()
+    assert out_f64[0] == 3.141592653589793 && out_f64[1] == -2.718281828459045
+    assert g.typed_read(p_bf16)?.dtype() == .BF16
+
+    // Export native preserves exact F64 + BF16 dtypes.
+    let native_sd = g.state_dict_native()
+    if native_sd.get("parameter.0") is .Some(v) { assert v.dtype() == .F64 } else { assert false }
+    if native_sd.get("parameter.1") is .Some(v) { assert v.dtype() == .BF16 } else { assert false }
+
+    // 2. Prefix remapping, renaming, filtering, and merging utilities
+    let prefixed = native_sd.with_prefix("module.backbone.")
+    assert prefixed.names().view_of().eq(["module.backbone.parameter.0", "module.backbone.parameter.1"])
+    let remapped = prefixed.remap_prefix("module.backbone.", "encoder.")?
+    assert remapped.names().view_of().eq(["encoder.parameter.0", "encoder.parameter.1"])
+    let stripped = remapped.strip_prefix("encoder.")?
+    assert stripped.names().view_of().eq(["parameter.0", "parameter.1"])
+
+    let renames: Map<str, str> = []
+    renames.insert("parameter.0", "w0")
+    let renamed = stripped.rename_keys(renames)?
+    assert renamed.names().view_of().eq(["w0", "parameter.1"])
+
+    let filtered = remapped.filter_prefix("encoder.parameter.0")
+    assert filtered.len() == 1 && filtered.contains("encoder.parameter.0")
+
+    let custom = renamed.remap_with { k =>
+        if k == "w0" { .Some("kept_w0") } else { .None }
+    }?
+    assert custom.names().view_of().eq(["kept_w0"])
+
+    let extra = StateDict.new()
+    extra.insert_f32("kept_w0", Tensor.scalar(9.0))
+    assert (try custom.merge(extra, false)) is .Err(.DuplicateName)
+    custom.merge(extra, true)?
+    assert custom.tensor("kept_w0")?.item()? == 9.0
+}

@@ -1,0 +1,401 @@
+/// Unit tests for Milestone 3C data pipeline extensions:
+/// - `PackedSequenceDataset`, `ConcatDataset`, `SubsetDataset`, `InterleaveDataset`
+/// - RFC 4180 quoted CSV (`parse_csv_row_quoted`, `CsvStrings`), JSONL/NDJSON (`JsonlStreamReader`),
+///   and `ShuffleStream` / `StreamingShuffleReader`
+/// - Generalized `GeneralAsyncPrefetchLoader` across Tensor, Indexed, Sequence, Streaming,
+///   Parquet, Arrow IPC, and WebDataset sources with cursor save/restore
+/// - All expanded `DataTransform`s, `SpecAugment`, `MixUp`, `CutMix`, and custom transforms
+namespace heme
+
+test "PackedSequenceDataset packs documents with EOS, doc_ids, and cross-doc label masking" {
+    let docs: Vec<Vec<i64>> = [
+        [10i64, 11i64, 12i64],
+        [20i64, 21i64],
+        [30i64, 31i64, 32i64, 33i64],
+    ]
+    // Flattened with EOS=2:
+    // [10,11,12,2] (doc 0), [20,21,2] (doc 1), [30,31,32,33,2] (doc 2) -> total 12 tokens -> 2 chunks of 6
+    let opts = PackedSequenceDataset.Options {
+        eos_token_id: 2i64,
+        pad_token_id: 0i64,
+        ignore_index: -100i64,
+        drop_remainder: true,
+        mask_cross_doc_labels: true,
+    }
+    let packed = PackedSequenceDataset.new(docs, 6, opts)?
+    assert packed.len() == 2
+    assert packed.seq_len() == 6
+
+    let s0 = packed.get(0)?
+    assert s0.input_ids.data().eq([10i64, 11i64, 12i64, 2i64, 20i64, 21i64])
+    assert s0.doc_ids.data().eq([0i64, 0i64, 0i64, 0i64, 1i64, 1i64])
+    // Position 3 is EOS of doc 0 followed by 20 (doc 1), so label[3] MUST be masked (-100)
+    assert s0.labels.data().eq([11i64, 12i64, 2i64, -100i64, 21i64, 2i64])
+    assert s0.attention_mask.data().eq([1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32])
+
+    let batch = packed.collate_indices([0, 1])?
+    assert batch.input_ids.shape().eq([2, 6])
+    assert batch.doc_ids.shape().eq([2, 6])
+
+    // With drop_remainder = false and seq_len = 5 (12 tokens -> 3 chunks, last padded to 5)
+    let opts2 = PackedSequenceDataset.Options {
+        eos_token_id: 2i64,
+        pad_token_id: 99i64,
+        ignore_index: -100i64,
+        drop_remainder: false,
+        mask_cross_doc_labels: false,
+    }
+    let packed2 = PackedSequenceDataset.new(docs, 5, opts2)?
+    assert packed2.len() == 3
+    let tail = packed2.get(2)?
+    assert tail.input_ids.data().eq([33i64, 2i64, 99i64, 99i64, 99i64])
+    assert tail.attention_mask.data().eq([1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    assert tail.doc_ids.data().eq([2i64, 2i64, -1i64, -1i64, -1i64])
+}
+
+test "Dataset combinators: ConcatDataset, SubsetDataset, and InterleaveDataset" {
+    let x1 = Tensor.from_vec([2, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    let y1 = Tensor.from_vec([2, 1], [10.0f32, 20.0f32])?
+    let ds1 = TensorDataset.new(move x1, .Some(move y1))?
+
+    let x2 = Tensor.from_vec([3, 2], [5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32])?
+    let y2 = Tensor.from_vec([3, 1], [30.0f32, 40.0f32, 50.0f32])?
+    let ds2 = TensorDataset.new(move x2, .Some(move y2))?
+
+    // ConcatDataset
+    let cat = ConcatDataset.new([ds1, ds2])?
+    assert cat.len() == 5
+    assert cat.num_datasets() == 2
+    let (cx3, cy3) = cat.get(3)?
+    assert cx3.data().eq([7.0f32, 8.0f32])
+    if cy3 is .Some(t) { assert t.data().eq([40.0f32]) } else { assert false }
+    let cat_td = cat.to_tensor_dataset()?
+    assert cat_td.len() == 5
+
+    // SubsetDataset
+    let sub = SubsetDataset.new(move cat_td, [4, 1, 0])?
+    assert sub.len() == 3
+    let (sx0, _) = sub.get(0)?
+    assert sx0.data().eq([9.0f32, 10.0f32])
+    let sub_td = sub.to_tensor_dataset()?
+    assert sub_td.len() == 3
+
+    // InterleaveDataset RoundRobin (stop_on_first_exhausted = true & false)
+    let a1 = TensorDataset.new(Tensor.from_vec([2, 1], [1.0f32, 2.0f32])?, .None)?
+    let a2 = TensorDataset.new(Tensor.from_vec([4, 1], [10.0f32, 20.0f32, 30.0f32, 40.0f32])?, .None)?
+    let rr_stop = InterleaveDataset.new([a1, a2], .RoundRobin, true)?
+    assert rr_stop.len() == 4
+    let rr_td = rr_stop.to_tensor_dataset()?
+    assert rr_td.len() == 4
+    let (v0, _) = rr_td.get(0)?
+    let (v1, _) = rr_td.get(1)?
+    let (v2, _) = rr_td.get(2)?
+    let (v3, _) = rr_td.get(3)?
+    assert v0.data()[0] == 1.0f32 && v1.data()[0] == 10.0f32 && v2.data()[0] == 2.0f32 && v3.data()[0] == 20.0f32
+
+    // Weighted deterministic InterleaveDataset
+    let b1 = TensorDataset.new(Tensor.from_vec([3, 1], [1.0f32, 2.0f32, 3.0f32])?, .None)?
+    let b2 = TensorDataset.new(Tensor.from_vec([3, 1], [10.0f32, 20.0f32, 30.0f32])?, .None)?
+    let wt1 = InterleaveDataset.new([b1, b2], .Weighted { weights: [0.8f32, 0.2f32], seed: 77 }, false)?
+    let b1b = TensorDataset.new(Tensor.from_vec([3, 1], [1.0f32, 2.0f32, 3.0f32])?, .None)?
+    let b2b = TensorDataset.new(Tensor.from_vec([3, 1], [10.0f32, 20.0f32, 30.0f32])?, .None)?
+    let wt2 = InterleaveDataset.new([b1b, b2b], .Weighted { weights: [0.8f32, 0.2f32], seed: 77 }, false)?
+    assert wt1.len() == 6
+    assert wt1.schedule_pairs().eq(wt2.schedule_pairs())
+}
+
+test "RFC 4180 quoted CSV, JSONL/NDJSON streaming, and ShuffleStream reservoir buffer" {
+    // Quoted CSV row parsing with embedded commas, escaped quotes, and trailing empty field
+    let row = parse_csv_row_quoted("alpha,\"hello, \"\"world\"\"\",42,", 44u8)?
+    assert row.len() == 4
+    assert row[0] == "alpha"
+    assert row[1] == "hello, \"world\""
+    assert row[2] == "42"
+    assert row[3] == ""
+    assert (try parse_csv_row_quoted("\"unclosed", 44u8)) is .Err(_)
+
+    // StreamingChunkReader with CsvStrings
+    let csv_s = "id,text\n1,\"foo, bar\"\n2,\"a\"\"b\"\n"
+    let src_s = SliceByteSource.new(std.bytes.of_str(csv_s))
+    let rdr_s = StreamingChunkReader.new(.CsvStrings { has_header: true }, 2, 16, 64)?
+    let .Some(srows) = rdr_s.next_string_chunk(mut src_s)? else { assert false; return }
+    assert srows.len() == 2
+    assert srows[0][1] == "foo, bar"
+    assert srows[1][1] == "a\"b"
+
+    // JSONL/NDJSON streaming with typed extractors, cursor resumption, and ParserLimits
+    let jsonl = "{\"x0\":1.5,\"x1\":2.5,\"y\":4.0,\"toks\":[10,20,30],\"txt\":\"hi\\n\\u0041\"}\n{\"x0\":3.0,\"x1\":4.0,\"y\":7.0,\"toks\":[40,50],\"txt\":\"ok\"}\n{\"x0\":5.0,\"x1\":6.0,\"y\":11.0,\"toks\":[60],\"txt\":\"end\"}\n"
+    let jbytes = std.bytes.of_str(jsonl)
+    let jsrc = SliceByteSource.new(jbytes.clone())
+    let jr = JsonlStreamReader.new(2, 32, 256, ParserLimits.default())?
+    let .Some((jf0, jt0_opt)) = jr.next_float_batch(mut jsrc, ["x0", "x1"], ["y"])? else { assert false; return }
+    assert jf0.shape().eq([2, 2])
+    assert jf0.data().eq([1.5f32, 2.5f32, 3.0f32, 4.0f32])
+    if jt0_opt is .Some(jt0) { assert jt0.data().eq([4.0f32, 7.0f32]) } else { assert false }
+    let saved = jr.save_cursor()
+    // Resume from saved cursor to read record 3
+    let jsrc2 = SliceByteSource.new(jbytes.clone())
+    let jr2 = JsonlStreamReader.new(2, 32, 256, ParserLimits.default())?
+    jr2.restore_cursor(saved)
+    let .Some(txts) = jr2.next_text_batch(mut jsrc2, "txt")? else { assert false; return }
+    assert txts.len() == 1 && txts[0] == "end"
+
+    // Token batch + escape check on line 1
+    let jsrc3 = SliceByteSource.new(jbytes.clone())
+    let jr3 = JsonlStreamReader.new(1, 64, 256, ParserLimits.default())?
+    let .Some(toks) = jr3.next_token_batch(mut jsrc3, "toks")? else { assert false; return }
+    assert toks.len() == 1 && toks[0].eq([10i64, 20i64, 30i64])
+
+    // ParserLimits depth cap rejects deeply nested JSON
+    let deep = "[[[[[[1]]]]]]"
+    let tight = ParserLimits.default().with_max_nesting_depth(3)
+    assert (try parse_jsonl_value_limited(std.bytes.of_str(deep), tight)) is .Err(_)
+
+    // ShuffleStream reservoir buffer preserves multiset deterministically
+    let shuf1: ShuffleStream<u64> = ShuffleStream.new(4, 123)?
+    let shuf2: ShuffleStream<u64> = ShuffleStream.new(4, 123)?
+    let out1: Vec<u64> = Vec.new()
+    let out2: Vec<u64> = Vec.new()
+    for i in 0..12u64 {
+        if shuf1.push(i) is .Some(v) { out1.push(v) }
+        if shuf2.push(i) is .Some(v) { out2.push(v) }
+    }
+    for v in shuf1.drain_all() { out1.push(v) }
+    for v in shuf2.drain_all() { out2.push(v) }
+    assert out1.len() == 12
+    assert out1.eq(out2)
+    let seen = Vec.filled(12, false)
+    for v in out1 { seen[v] = true }
+    for b in seen { assert b }
+
+    // StreamingShuffleReader over CSV floats
+    let scsv = "1.0,10.0\n2.0,20.0\n3.0,30.0\n4.0,40.0\n5.0,50.0\n6.0,60.0\n"
+    let ssrc = SliceByteSource.new(std.bytes.of_str(scsv))
+    let ssr = StreamingShuffleReader.new(.CsvFloats { num_features: 1, num_targets: 1 }, 2, 3, 24, 128, 9)?
+    let total_rows: u64 = 0
+    let fsum = 0.0f32
+    loop {
+        match ssr.next_batch(mut ssrc)? {
+            .Some((fx, _)) => {
+                total_rows += fx.shape()[0]
+                for v in fx.data() { fsum += v }
+            }
+            .None => break
+        }
+    }
+    assert total_rows == 6
+    assert (fsum - 21.0f32).abs() < 1e-4f32
+}
+
+test "Generalized GeneralAsyncPrefetchLoader across Indexed, Sequence, Streaming, Parquet, Arrow, and WebDataset" {
+    provide { std.tasks.PoolTasks } {
+    let opts = AsyncPrefetchDataLoader.Options {
+        shuffle: false,
+        drop_last: false,
+        prefetch_batches: 2,
+        buffer_windows: 2,
+        seed: 42,
+    }
+
+    // 1. IndexedDataset source + mid-epoch cursor save/restore
+    let ix_x = Tensor.from_vec([6, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32])?
+    let ix_y = IndexTensor.from_vec([6], [0i64, 1i64, 2i64, 3i64, 4i64, 5i64])?
+    let ix_ds = IndexedDataset.new(move ix_x, move ix_y)?
+    let ix_loader = AsyncPrefetchDataLoader.from_source(.Indexed(move ix_ds), 2, [], opts)?
+    let first_labels: Vec<i64> = Vec.new()
+    let saved_cur = GeneralAsyncCursor { order: [], cursor: 0 }
+    ix_loader.with_session { mut stream =>
+        let .Some(b0) = stream.next_batch()? else { assert false; return }
+        if b0 is .Indexed { targets, .. } {
+            for v in targets.data() { first_labels.push(v) }
+        } else {
+            assert false
+        }
+        saved_cur = stream.save_cursor()
+    }?
+    assert first_labels.eq([0i64, 1i64])
+    let cur_rt = GeneralAsyncCursor.from_json(saved_cur.to_json())?
+    assert cur_rt == saved_cur
+    ix_loader.restore_cursor(cur_rt)?
+    let rest_labels: Vec<i64> = Vec.new()
+    let _ = ix_loader.for_each_batch { b =>
+        if b is .Indexed { targets, .. } {
+            for v in targets.data() { rest_labels.push(v) }
+        }
+        true
+    }?
+    assert rest_labels.eq([2i64, 3i64, 4i64, 5i64])
+
+    // 2. SequenceDataset source
+    let seq_ds = SequenceDataset.with_labels([[1i64, 2i64], [3i64, 4i64, 5i64], [6i64]], [10i64, 20i64, 30i64])?
+    let seq_loader = GeneralAsyncPrefetchLoader.new(
+        .Sequence { dataset: move seq_ds, pad_value: 0i64, max_len: .None },
+        2,
+        [],
+        opts,
+    )?
+    let rng = std.rand.seeded(1)
+    let seq_batches = seq_loader.epoch_batches(mut rng)?
+    assert seq_batches.len() == 2
+    if seq_batches[0] is .Sequence { batch, .. } {
+        assert batch.tokens.shape().eq([2, 3])
+    } else {
+        assert false
+    }
+
+    // 3. Streaming source
+    let csv_bytes = std.bytes.of_str("1.0,2.0\n3.0,4.0\n5.0,6.0\n")
+    let st_loader = GeneralAsyncPrefetchLoader.new(
+        .Streaming {
+            bytes: move csv_bytes,
+            format: .CsvFloats { num_features: 1, num_targets: 1 },
+            read_window_bytes: 16,
+            max_buffer_bytes: 64,
+        },
+        2,
+        [],
+        opts,
+    )?
+    let st_batches = st_loader.epoch_batches(mut rng)?
+    assert st_batches.len() == 2
+
+    // 4. Parquet source
+    let pw = ParquetWriter.new()
+    pw.add_f32_column("f0", [1.0f32, 2.0f32, 3.0f32, 4.0f32], .Plain, .Snappy)?
+    pw.add_f32_column("f1", [10.0f32, 20.0f32, 30.0f32, 40.0f32], .Plain, .Snappy)?
+    pw.add_f32_column("y", [0.0f32, 1.0f32, 0.0f32, 1.0f32], .Plain, .Snappy)?
+    let pq_bytes = pw.encode()?
+    let pq_loader = GeneralAsyncPrefetchLoader.new(
+        .Parquet { bytes: move pq_bytes, feature_cols: ["f0", "f1"], target_col: .Some("y") },
+        2,
+        [],
+        opts,
+    )?
+    let pq_batches = pq_loader.epoch_batches(mut rng)?
+    assert pq_batches.len() == 2
+    if pq_batches[0] is .Tensor { features, targets } {
+        assert features.shape().eq([2, 2])
+        assert targets is .Some(_)
+    } else {
+        assert false
+    }
+
+    // 5. Arrow IPC source
+    let aw = ArrowIpcWriter.new()
+    aw.add_f32_column("a", [1.0f32, 2.0f32, 3.0f32])?
+    aw.add_f32_column("b", [4.0f32, 5.0f32, 6.0f32])?
+    let arrow_bytes = aw.encode_file()?
+    let ar_loader = GeneralAsyncPrefetchLoader.new(
+        .Arrow { bytes: move arrow_bytes, feature_cols: ["a", "b"], target_col: .None },
+        2,
+        [],
+        opts,
+    )?
+    let ar_batches = ar_loader.epoch_batches(mut rng)?
+    assert ar_batches.len() == 2
+
+    // 6. Compressed WebDataset (.tar.gz) source
+    let tw = TarWriter.new()
+    tw.add_file("0001.txt", std.bytes.of_str("one"))?
+    tw.add_file("0002.txt", std.bytes.of_str("two"))?
+    tw.add_file("0003.txt", std.bytes.of_str("three"))?
+    let wds_gz = tw.finish_gzip()
+    let wds_loader = GeneralAsyncPrefetchLoader.new(.WebDataset { bytes: move wds_gz }, 2, [], opts)?
+    let wds_batches = wds_loader.epoch_batches(mut rng)?
+    assert wds_batches.len() == 2
+    if wds_batches[0] is .WebDataset(s) { assert s.len() == 2 } else { assert false }
+    }
+}
+
+priv fn pet_custom_scale(x: Tensor, mut _rng: std.rand.Rng) -> Result<Tensor, Error> {
+    let vals = x.data().to_vec()
+    for i in 0..vals.len() { vals[i] = vals[i] * 2.0f32 }
+    try Tensor.from_vec(x.shape(), move vals)
+}
+
+test "Expanded DataTransform suite, SpecAugment, MixUp, CutMix, and custom closure transforms" {
+    let rng = std.rand.seeded(2026)
+    // Build a [2, 8, 8, 3] synthetic NHWC batch in [0, 1]
+    let vals = Vec.filled(2 * 8 * 8 * 3, 0.0f32)
+    for b in 0..2u64 {
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let p = ((b * 8 + y) * 8 + x) * 3
+                vals[p] = (x.to_f32() + b.to_f32()) / 9.0f32
+                vals[p + 1] = y.to_f32() / 8.0f32
+                vals[p + 2] = 0.5f32
+            }
+        }
+    }
+    let img = Tensor.from_vec([2, 8, 8, 3], move vals)?
+
+    // Resize (Nearest, Bilinear, Bicubic)
+    for mode in [ResizeMode.Nearest, ResizeMode.Bilinear, ResizeMode.Bicubic] {
+        let r = resize_image(img, 12, 10, mode)?
+        assert r.shape().eq([2, 12, 10, 3])
+    }
+    // CenterCrop & RandomResizedCrop
+    let cc = center_crop(img, 4, 6)?
+    assert cc.shape().eq([2, 4, 6, 3])
+    let rrc = random_resized_crop(img, 6, 6, 0.25f32, 1.0f32, 0.75f32, 1.33f32, .Bilinear, mut rng)?
+    assert rrc.shape().eq([2, 6, 6, 3])
+
+    // Vertical flip (prob=1.0 -> double flip is identity)
+    let vf1 = random_vertical_flip(img, 1.0f32, mut rng)?
+    let vf2 = random_vertical_flip(vf1, 1.0f32, mut rng)?
+    assert vf2.data().eq(img.data())
+
+    // Rotation, Affine, ColorJitter, GaussianBlur, RandomGrayscale, RandAugment
+    let rot = random_rotation(img, 25.0f32, 0.0f32, mut rng)?
+    assert rot.shape().eq([2, 8, 8, 3])
+    let aff = random_affine(img, 15.0f32, 0.1f32, 0.1f32, 0.9f32, 1.1f32, 10.0f32, 0.0f32, mut rng)?
+    assert aff.shape().eq([2, 8, 8, 3])
+    let cj = color_jitter(img, 0.2f32, 0.2f32, 0.2f32, 0.1f32, mut rng)?
+    assert cj.shape().eq([2, 8, 8, 3])
+    let gb = gaussian_blur(img, 3, 0.5f32, 1.5f32, mut rng)?
+    assert gb.shape().eq([2, 8, 8, 3])
+    let gs = random_grayscale(img, 1.0f32, mut rng)?
+    assert gs.shape().eq([2, 8, 8, 3])
+    // Verify R == G == B after grayscale with prob=1.0
+    let gsd = gs.data()
+    assert (gsd[0] - gsd[1]).abs() < 1e-6f32 && (gsd[1] - gsd[2]).abs() < 1e-6f32
+    let ra = rand_augment(img, 2, 10, mut rng)?
+    assert ra.shape().eq([2, 8, 8, 3])
+
+    // SpecAugment on [2, 16, 12] spectrogram
+    let spec = Tensor.from_vec([2, 16, 12], Vec.filled(2 * 16 * 12, 1.0f32))?
+    let sa = spec_augment(spec, 4, 2, 4, 2, 0.0f32, mut rng)?
+    assert sa.shape().eq([2, 16, 12])
+    let zeros: u64 = 0
+    for v in sa.data() {
+        if v == 0.0f32 { zeros += 1 }
+    }
+    assert zeros > 0
+
+    // Pipeline with new variants + CustomTransformPipeline + capturing apply_with_custom
+    let pipe = CustomTransformPipeline.from_vec([
+        .Builtin(.CenterCrop { height: 4, width: 4 }),
+        .Builtin(.Resize { height: 6, width: 6, mode: .Bilinear }),
+        .Custom(pet_custom_scale),
+    ])
+    let bias = 0.25f32
+    let out_p = pipe.apply_with_custom(img, mut rng) { t, mut _r =>
+        let d = t.data().to_vec()
+        for i in 0..d.len() { d[i] = d[i] + bias }
+        Tensor.from_vec(t.shape(), move d)?
+    }?
+    assert out_p.shape().eq([2, 6, 6, 3])
+
+    // MixUp & CutMix batch augmentations
+    let y_oh = Tensor.from_vec([2, 2], [1.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    let (mx, my, lam_m) = BatchTransform.MixUp { alpha: 1.0f32 }.apply(img, y_oh, mut rng)?
+    assert mx.shape().eq([2, 8, 8, 3]) && my.shape().eq([2, 2])
+    assert lam_m >= 0.0f32 && lam_m <= 1.0f32
+    // Target rows still sum to 1.0
+    assert ((my.data()[0] + my.data()[1]) - 1.0f32).abs() < 1e-5f32
+
+    let (cx, cy, lam_c) = BatchTransform.CutMix { alpha: 1.0f32 }.apply(img, y_oh, mut rng)?
+    assert cx.shape().eq([2, 8, 8, 3]) && cy.shape().eq([2, 2])
+    assert lam_c >= 0.0f32 && lam_c <= 1.0f32
+    assert ((cy.data()[0] + cy.data()[1]) - 1.0f32).abs() < 1e-5f32
+}

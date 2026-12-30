@@ -552,6 +552,178 @@ pub fn Graph.minimize_groups(
     )?
 }
 
+priv fn build_extended_training_updates(
+    mut g: Graph,
+    raw_groups: [Vec<(Node, Node)>],
+    group_opts: [ExtendedOptimizer],
+    config: TrainConfig,
+    aux_objective: Option<Node>,
+) -> BuiltTraining fails { Error } {
+    let updates: Vec<Update> = []
+    let lr_nodes: Vec<Node> = []
+    let group_counts = [pairs.len() for pairs in raw_groups]
+
+    let accum_counter: Option<Node> = .None
+    let last_updated: Option<Node> = .None
+    let gate_node: Option<Node> = .None
+
+    let effective_groups: Vec<Vec<(Node, Node)>> = if config.accum_steps > 1 {
+        let counter = cw_opt_state_leaf(mut g, Tensor.scalar(0.0))
+        let updated = cw_opt_state_leaf(mut g, Tensor.scalar(0.0))
+        let one = g.scalar(1.0)
+        let zero = g.scalar(0.0)
+        let k_node = g.scalar(config.accum_steps.to_f32())
+        let inv_k = g.scalar(1.0 / config.accum_steps.to_f32())
+        let next_count = g.add(counter, one)?
+        let is_update = g.ge(next_count, k_node)?
+        let counter_after = g.select(is_update, zero, next_count)?
+        stage_into(mut updates, counter, counter_after)
+        stage_into(mut updates, updated, is_update)
+        accum_counter = .Some(counter)
+        last_updated = .Some(updated)
+        gate_node = .Some(is_update)
+
+        let acc_groups: Vec<Vec<(Node, Node)>> = Vec.with_capacity(raw_groups.len())
+        for pairs in raw_groups {
+            let next_pairs: Vec<(Node, Node)> = Vec.with_capacity(pairs.len())
+            for pair in pairs {
+                let scaled = g.mul(pair.1, inv_k)?
+                let acc_init = Tensor.zeros(g.shape(pair.1)?)?
+                let acc_prev = cw_opt_state_leaf(mut g, move acc_init)
+                let acc_total = g.add(acc_prev, scaled)?
+                let acc_after = g.select(is_update, zero, acc_total)?
+                stage_into(mut updates, acc_prev, acc_after)
+                next_pairs.push((pair.0, acc_total))
+            }
+            acc_groups.push(move next_pairs)
+        }
+        acc_groups
+    } else {
+        [pairs.clone() for pairs in raw_groups]
+    }
+
+    let clipped_groups = clip_gradient_groups(mut g, effective_groups, config.clip)?
+    let opt_update_start = updates.len()
+    for i in 0..group_opts.len() {
+        build_extended_optimizer_group(mut g, mut updates, mut lr_nodes, clipped_groups[i], group_opts[i])?
+    }
+
+    if gate_node is .Some(is_update) {
+        for idx in opt_update_start..updates.len() {
+            let u = updates[idx]
+            let gated = g.select(is_update, u.source, u.target)?
+            updates[idx] = Update { target: u.target, source: gated }
+        }
+    }
+
+    stage_aux_updates(mut g, mut updates, aux_objective)?
+    BuiltTraining { updates, lr_nodes, accum_counter, last_updated, group_counts }
+}
+
+priv fn finalize_extended_graph_training(
+    mut g: Graph,
+    loss: Node,
+    group_pairs: [Vec<(Node, Node)>],
+    group_opts: [ExtendedOptimizer],
+    config: TrainConfig,
+) fails { Error } {
+    let built = build_extended_training_updates(mut g, group_pairs, group_opts, config, .None)?
+    let primary_lr = built.lr_nodes[0]
+    for lr_node in built.lr_nodes {
+        g.register_lr_node(lr_node)?
+    }
+    g.steps[primary_lr.slot].right_strides = encode_extended_train_metadata(
+        config,
+        built.accum_counter,
+        built.last_updated,
+        group_opts,
+        built.group_counts,
+    )
+    g.updates = move built.updates
+    g.objective = .Some(loss)
+    let fallback_opt = match group_opts[0] {
+        .Core(inner) => inner
+        other => Optimizer.Sgd { lr: extended_optimizer_lr(other) }
+    }
+    g.optimizer = .Some(fallback_opt)
+    invalidate_plan(mut g.train_plan)
+}
+
+/// Configures static-graph training with an `ExtendedOptimizer` (`AdaBelief`, `RAdam`,
+/// `NAdam`, `Adadelta`, `Lamb`, `Lars`, `Adafactor`, or `Core(Optimizer)`) and default `TrainConfig`.
+pub fn Graph.minimize_extended(
+    mut g: Graph,
+    loss: Node,
+    optimizer: ExtendedOptimizer,
+) fails { Error } {
+    g.minimize_extended_with(loss, optimizer, TrainConfig {})?
+}
+
+/// Configures static-graph training with an `ExtendedOptimizer`, gradient clipping, and/or
+/// micro-batch gradient accumulation.
+pub fn Graph.minimize_extended_with(
+    mut g: Graph,
+    loss: Node,
+    optimizer: ExtendedOptimizer,
+    config: TrainConfig,
+) fails { Error } {
+    if g.objective.is_some() { fail .AlreadyConfigured }
+    validate_extended_optimizer(optimizer)?
+    validate_train_config(config)?
+    let count = g.steps.len()
+    let lr_count = g.lr_nodes.len()
+    errdefer discard_optimizer(mut g, count, lr_count)
+    let gradients = cw_backward_for_training(mut g, loss)?
+    let pairs = collect_all_pairs(g, gradients)
+    if pairs.is_empty() { fail .NoParameters }
+    finalize_extended_graph_training(mut g, loss, [move pairs], [optimizer], config)?
+}
+
+/// Configures static-graph training with multiple `ExtendedParamGroup`s.
+pub fn Graph.minimize_extended_groups(
+    mut g: Graph,
+    loss: Node,
+    groups: [ExtendedParamGroup],
+    config: TrainConfig,
+) fails { Error } {
+    if g.objective.is_some() { fail .AlreadyConfigured }
+    if groups.is_empty() { fail .NoParameters }
+    validate_train_config(config)?
+    let seen = Vec.filled(g.steps.len(), false)
+    for group in groups {
+        validate_extended_optimizer(group.optimizer)?
+        for param in group.params {
+            let step = g.step(param)?
+            if !(step.op is .Leaf(.Parameter)) { fail .ReadOnly }
+            if seen[param.slot] { fail .InvalidHyperparameter }
+            seen[param.slot] = true
+        }
+    }
+    let count = g.steps.len()
+    let lr_count = g.lr_nodes.len()
+    errdefer discard_optimizer(mut g, count, lr_count)
+    let gradients = cw_backward_for_training(mut g, loss)?
+    let group_pairs: Vec<Vec<(Node, Node)>> = Vec.with_capacity(groups.len())
+    let group_opts: Vec<ExtendedOptimizer> = Vec.with_capacity(groups.len())
+    let total_active: u64 = 0
+    for group in groups {
+        let pairs: Vec<(Node, Node)> = []
+        for param in group.params {
+            if g.is_frozen(param) { continue }
+            if param.slot < gradients.entries.len() && gradients.entries[param.slot] is .Some(pair) {
+                if pair.0 == param {
+                    pairs.push(pair)
+                    total_active += 1
+                }
+            }
+        }
+        group_pairs.push(move pairs)
+        group_opts.push(group.optimizer)
+    }
+    if total_active == 0 { fail .NoParameters }
+    finalize_extended_graph_training(mut g, loss, group_pairs, group_opts, config)?
+}
+
 /// Returns the pre-update loss. A non-finite objective or proposed update
 /// leaves all parameters and optimizer history unchanged.
 pub fn Graph.train_step(mut g: Graph) -> f32 fails { Error } {

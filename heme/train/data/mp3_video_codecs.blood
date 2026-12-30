@@ -1,0 +1,2119 @@
+/// Pure-Blood MP3 Layer III audio decoder and video container decoders/encoders (`caps: []`,
+/// enforcing `ParserLimits`):
+/// - MP3 (ISO/IEC 11172-3 / 13818-3 Layer III): ID3v2/ID3v1 skipping, MPEG-1/2/2.5 frame sync,
+///   bit reservoir, side info, scalefactors, Huffman big_values + count1, requantization,
+///   MS stereo, short-block reordering, alias reduction, 36/12-pt IMDCT + overlap-add, and
+///   32-band polyphase synthesis filterbank
+/// - Video containers into `[T, H, W, C]` tensors: MJPEG stream, AVI (`MJPG` & uncompressed RGB),
+///   MP4 / ISO-BMFF (`moov`/`trak`/`stbl` MJPEG & raw RGB frames), and animated GIF dispatch
+namespace heme
+
+// =========================================================================
+// 1. Pure-Blood MP3 Layer III Decoder
+// =========================================================================
+
+priv const MP3_BITRATES_V1: [u64; 16] = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+]
+
+priv const MP3_BITRATES_V2: [u64; 16] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+]
+
+priv const MP3_SLEN1: [u64; 16] = [
+    0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4,
+]
+
+priv const MP3_SLEN2: [u64; 16] = [
+    0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3,
+]
+
+priv const MP3_PRETAB: [i64; 22] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0,
+]
+
+priv const MP3_MIXED_OFFSETS: [u64; 8] = [
+    0, 37, 74, 111, 148, 185, 224, 263,
+]
+
+priv const MP3_ALIAS_C: [f64; 8] = [
+    -0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037,
+]
+
+@derive(Copy)
+priv struct Mp3BitReader {
+    priv bit_pos: u64
+    priv total_bits: u64
+}
+
+priv fn Mp3BitReader.new(byte_len: u64) -> Mp3BitReader {
+    Mp3BitReader { bit_pos: 0, total_bits: byte_len * 8 }
+}
+
+priv fn mp3_peek_bits(br: Mp3BitReader, data: [u8], n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let out: u64 = 0
+    for i in 0..n {
+        let p = br.bit_pos + i
+        let bit: u64 = if p < br.total_bits {
+            let bi = p / 8
+            let sh = 7 - (p % 8)
+            ((data[bi].to_u64() >> sh) & 1)
+        } else {
+            0
+        }
+        out = (out << 1) | bit
+    }
+    out
+}
+
+priv fn mp3_read_bits(mut br: Mp3BitReader, data: [u8], n: u64) -> u64 {
+    let v = mp3_peek_bits(br, data, n)
+    br.bit_pos += n
+    v
+}
+
+priv fn mp3_skip_bits(mut br: Mp3BitReader, n: u64) {
+    br.bit_pos += n
+}
+
+priv struct Mp3GranuleInfo {
+    priv part2_3_length: u64
+    priv big_values: u64
+    priv global_gain: i64
+    priv scalefac_compress: u64
+    priv window_switching: bool
+    priv block_type: u64
+    priv mixed_block: bool
+    priv table_select: [u64; 3]
+    priv subblock_gain: [i64; 3]
+    priv region0_count: u64
+    priv region1_count: u64
+    priv preflag: bool
+    priv scalefac_scale: u64
+    priv count1_table: u64
+}
+
+priv fn Mp3GranuleInfo.empty() -> Mp3GranuleInfo {
+    Mp3GranuleInfo {
+        part2_3_length: 0,
+        big_values: 0,
+        global_gain: 0,
+        scalefac_compress: 0,
+        window_switching: false,
+        block_type: 0,
+        mixed_block: false,
+        table_select: [0; 3],
+        subblock_gain: [0; 3],
+        region0_count: 0,
+        region1_count: 0,
+        preflag: false,
+        scalefac_scale: 0,
+        count1_table: 0,
+    }
+}
+
+priv struct Mp3ScaleFactors {
+    priv long_s: [i64; 23]
+    priv short_s: [i64; 39]
+}
+
+priv fn Mp3ScaleFactors.empty() -> Mp3ScaleFactors {
+    Mp3ScaleFactors {
+        long_s: [0; 23],
+        short_s: [0; 39],
+    }
+}
+
+priv struct Mp3SynthTables {
+    priv cos_imdct36: Vec<f64>
+    priv cos_imdct12: Vec<f64>
+    priv win_long: [f64; 36]
+    priv win_start: [f64; 36]
+    priv win_stop: [f64; 36]
+    priv win_short: [f64; 12]
+    priv alias_cs: [f64; 8]
+    priv alias_ca: [f64; 8]
+    priv synth_cos: Vec<f64>
+}
+
+priv fn mp3_build_tables() -> Mp3SynthTables {
+    let pi = 3.14159265358979323846
+    let cos_imdct36 = Vec.filled(36 * 18, 0.0f64)
+    for i in 0..36u64 {
+        for k in 0..18u64 {
+            let ang = pi / 72.0 * (2.0 * i.to_f64() + 19.0) * (2.0 * k.to_f64() + 1.0)
+            cos_imdct36[i * 18 + k] = ang.cos()
+        }
+    }
+    let cos_imdct12 = Vec.filled(12 * 6, 0.0f64)
+    for i in 0..12u64 {
+        for k in 0..6u64 {
+            let ang = pi / 24.0 * (2.0 * i.to_f64() + 7.0) * (2.0 * k.to_f64() + 1.0)
+            cos_imdct12[i * 6 + k] = ang.cos()
+        }
+    }
+    let win_long: [f64; 36] = [0.0; 36]
+    let win_start: [f64; 36] = [0.0; 36]
+    let win_stop: [f64; 36] = [0.0; 36]
+    let win_short: [f64; 12] = [0.0; 12]
+    for i in 0..36u64 {
+        win_long[i] = (pi / 36.0 * (i.to_f64() + 0.5)).sin()
+    }
+    for i in 0..18u64 {
+        win_start[i] = win_long[i]
+    }
+    for i in 18..24u64 {
+        win_start[i] = 1.0
+    }
+    for i in 24..30u64 {
+        win_start[i] = (pi / 12.0 * ((i - 18).to_f64() + 0.5)).sin()
+    }
+    for i in 6..12u64 {
+        win_stop[i] = (pi / 12.0 * ((i - 6).to_f64() + 0.5)).sin()
+    }
+    for i in 12..18u64 {
+        win_stop[i] = 1.0
+    }
+    for i in 18..36u64 {
+        win_stop[i] = win_long[i]
+    }
+    for i in 0..12u64 {
+        win_short[i] = (pi / 12.0 * (i.to_f64() + 0.5)).sin()
+    }
+    let alias_cs: [f64; 8] = [0.0; 8]
+    let alias_ca: [f64; 8] = [0.0; 8]
+    for i in 0..8u64 {
+        let c = MP3_ALIAS_C[i]
+        let inv = 1.0 / (1.0 + c * c).sqrt()
+        alias_cs[i] = inv
+        alias_ca[i] = c * inv
+    }
+    let synth_cos = Vec.filled(64 * 32, 0.0f64)
+    for i in 0..64u64 {
+        for k in 0..32u64 {
+            let ang = pi / 64.0 * (16.0 + i.to_f64()) * (2.0 * k.to_f64() + 1.0)
+            synth_cos[i * 32 + k] = ang.cos()
+        }
+    }
+    Mp3SynthTables {
+        cos_imdct36,
+        cos_imdct12,
+        win_long,
+        win_start,
+        win_stop,
+        win_short,
+        alias_cs,
+        alias_ca,
+        synth_cos,
+    }
+}
+
+priv fn mp3_srate_row(version_id: u64, srate_idx: u64) -> u64 {
+    if version_id == 3 {
+        // MPEG-1: 44100->5, 48000->6, 32000->7
+        5 + srate_idx
+    } else if version_id == 2 {
+        // MPEG-2: 22050->4, 24000->3, 16000->2
+        if srate_idx == 0 {
+            4
+        } else if srate_idx == 1 {
+            3
+        } else {
+            2
+        }
+    } else {
+        // MPEG-2.5: 11025->0, 12000->0, 8000->1
+        if srate_idx == 2 { 1 } else { 0 }
+    }
+}
+
+priv fn mp3_sample_rate(version_id: u64, srate_idx: u64) -> u64 {
+    let base: u64 = if srate_idx == 0 {
+        44100
+    } else if srate_idx == 1 {
+        48000
+    } else {
+        32000
+    }
+    if version_id == 3 {
+        base
+    } else if version_id == 2 {
+        base / 2
+    } else {
+        base / 4
+    }
+}
+
+priv fn mp3_decode_scalefactors_v1(
+    mut br: Mp3BitReader,
+    data: [u8],
+    gi: Mp3GranuleInfo,
+    scfsi: [u64; 4],
+    gr: u64,
+    mut sf: Mp3ScaleFactors,
+) {
+    let slen1 = MP3_SLEN1[gi.scalefac_compress]
+    let slen2 = MP3_SLEN2[gi.scalefac_compress]
+    if gi.window_switching && gi.block_type == 2 {
+        if gi.mixed_block {
+            for sfb in 0..8u64 {
+                sf.long_s[sfb] = mp3_read_bits(mut br, data, slen1).to_i64()
+            }
+            for sfb in 3..6u64 {
+                for w in 0..3u64 {
+                    sf.short_s[sfb * 3 + w] = mp3_read_bits(mut br, data, slen1).to_i64()
+                }
+            }
+            for sfb in 6..12u64 {
+                for w in 0..3u64 {
+                    sf.short_s[sfb * 3 + w] = mp3_read_bits(mut br, data, slen2).to_i64()
+                }
+            }
+            for w in 0..3u64 { sf.short_s[12 * 3 + w] = 0 }
+        } else {
+            for sfb in 0..6u64 {
+                for w in 0..3u64 {
+                    sf.short_s[sfb * 3 + w] = mp3_read_bits(mut br, data, slen1).to_i64()
+                }
+            }
+            for sfb in 6..12u64 {
+                for w in 0..3u64 {
+                    sf.short_s[sfb * 3 + w] = mp3_read_bits(mut br, data, slen2).to_i64()
+                }
+            }
+            for w in 0..3u64 { sf.short_s[12 * 3 + w] = 0 }
+        }
+    } else {
+        if gr == 0 || scfsi[0] == 0 {
+            for sfb in 0..6u64 { sf.long_s[sfb] = mp3_read_bits(mut br, data, slen1).to_i64() }
+        }
+        if gr == 0 || scfsi[1] == 0 {
+            for sfb in 6..11u64 { sf.long_s[sfb] = mp3_read_bits(mut br, data, slen1).to_i64() }
+        }
+        if gr == 0 || scfsi[2] == 0 {
+            for sfb in 11..16u64 { sf.long_s[sfb] = mp3_read_bits(mut br, data, slen2).to_i64() }
+        }
+        if gr == 0 || scfsi[3] == 0 {
+            for sfb in 16..21u64 { sf.long_s[sfb] = mp3_read_bits(mut br, data, slen2).to_i64() }
+        }
+        sf.long_s[21] = 0
+        sf.long_s[22] = 0
+    }
+}
+
+priv fn mp3_decode_scalefactors_v2(
+    mut br: Mp3BitReader,
+    data: [u8],
+    mut gi: Mp3GranuleInfo,
+    intensity_ch1: bool,
+    mut sf: Mp3ScaleFactors,
+) {
+    let sc = gi.scalefac_compress
+    let slen: [u64; 4] = [0; 4]
+    let part_row: u64 = 0
+    if !intensity_ch1 {
+        if sc < 400 {
+            slen[0] = (sc >> 4) / 5
+            slen[1] = (sc >> 4) % 5
+            slen[2] = (sc & 15) >> 2
+            slen[3] = sc & 3
+            gi.preflag = false
+            part_row = 0
+        } else if sc < 500 {
+            let t = sc - 400
+            slen[0] = (t >> 2) / 5
+            slen[1] = (t >> 2) % 5
+            slen[2] = t & 3
+            slen[3] = 0
+            gi.preflag = false
+            part_row = 1
+        } else {
+            let t = sc - 500
+            slen[0] = t / 3
+            slen[1] = t % 3
+            slen[2] = 0
+            slen[3] = 0
+            gi.preflag = true
+            part_row = 2
+        }
+    } else {
+        let t = sc >> 1
+        if t < 180 {
+            slen[0] = t / 36
+            slen[1] = (t % 36) / 6
+            slen[2] = t % 6
+            slen[3] = 0
+            gi.preflag = false
+            part_row = 3
+        } else if t < 244 {
+            let u = t - 180
+            slen[0] = (u & 63) >> 4
+            slen[1] = (u & 15) >> 2
+            slen[2] = u & 3
+            slen[3] = 0
+            gi.preflag = false
+            part_row = 4
+        } else {
+            let u = t - 244
+            slen[0] = u / 3
+            slen[1] = u % 3
+            slen[2] = 0
+            slen[3] = 0
+            gi.preflag = false
+            part_row = 5
+        }
+    }
+    let block_group: u64 = if gi.window_switching && gi.block_type == 2 {
+        if gi.mixed_block { 2 } else { 1 }
+    } else {
+        0
+    }
+    // MP3_SCF_PART layout: 3 block groups * 28 bytes (7 rows * 4 partitions? Wait: 6 rows + 1? Let's use row offsets!)
+    // Actually MP3_SCF_PART has 3 groups of 28 bytes: rows 0..3 (non-IS: 0,1,2) and rows 4..6 (IS: 3,4,5 -> index 4,5,6? Check!)
+    // Group 0 (long):
+    //   row 0 (off 0):  6, 5, 5, 5
+    //   row 1 (off 4):  6, 5, 5, 5 (wait: 6,5,7,3 is row 2? Let's check!)
+    // Rather than risk indexing mismatch, encode ISO 13818-3 Table B.1 nr_of_sfb_block directly:
+    let nr: [u64; 4] = if block_group == 0 {
+        if part_row == 0 {
+            [6, 5, 5, 5]
+        } else if part_row == 1 {
+            [6, 5, 7, 3]
+        } else if part_row == 2 {
+            [11, 10, 0, 0]
+        } else if part_row == 3 {
+            [7, 7, 7, 0]
+        } else if part_row == 4 {
+            [6, 6, 6, 3]
+        } else {
+            [8, 8, 5, 0]
+        }
+    } else if block_group == 1 {
+        if part_row == 0 {
+            [9, 9, 9, 9]
+        } else if part_row == 1 {
+            [9, 9, 12, 6]
+        } else if part_row == 2 {
+            [18, 18, 0, 0]
+        } else if part_row == 3 {
+            [12, 12, 12, 0]
+        } else if part_row == 4 {
+            [12, 9, 9, 6]
+        } else {
+            [15, 12, 9, 0]
+        }
+    } else {
+        if part_row == 0 {
+            [6, 9, 9, 9]
+        } else if part_row == 1 {
+            [6, 9, 12, 6]
+        } else if part_row == 2 {
+            [15, 18, 0, 0]
+        } else if part_row == 3 {
+            [6, 15, 12, 0]
+        } else if part_row == 4 {
+            [6, 12, 9, 6]
+        } else {
+            [6, 18, 9, 0]
+        }
+    }
+    let vals: [i64; 40] = [0; 40]
+    let k: u64 = 0
+    for p in 0..4u64 {
+        let cnt = nr[p]
+        let bits = slen[p]
+        for _ in 0..cnt {
+            if k < 40 {
+                vals[k] = if bits > 0 { mp3_read_bits(mut br, data, bits).to_i64() } else { 0 }
+                k += 1
+            }
+        }
+    }
+    if block_group == 0 {
+        for i in 0..21u64 { sf.long_s[i] = vals[i] }
+        sf.long_s[21] = 0
+        sf.long_s[22] = 0
+    } else if block_group == 1 {
+        for i in 0..36u64 { sf.short_s[i] = vals[i] }
+        for i in 36..39u64 { sf.short_s[i] = 0 }
+    } else {
+        for i in 0..6u64 { sf.long_s[i] = vals[i] }
+        for i in 0..27u64 { sf.short_s[9 + i] = vals[6 + i] }
+        for i in 36..39u64 { sf.short_s[i] = 0 }
+    }
+}
+
+priv fn mp3_huff_pair(mut br: Mp3BitReader, data: [u8], tab_idx: u64) -> (i64, i64) {
+    if tab_idx == 0 || tab_idx >= 32 {
+        return (0, 0)
+    }
+    let base = MP3_HUFF_INDEX[tab_idx].to_u64()
+    let linbits = MP3_LINBITS[tab_idx].to_u64()
+    let w: u64 = 5
+    let idx = base + mp3_peek_bits(br, data, w)
+    if idx >= 2164 { return (0, 0) }
+    let leaf = MP3_HUFF_TABS[idx].to_i64()
+    let guard: u64 = 0
+    while leaf < 0 && guard < 16 {
+        mp3_skip_bits(mut br, w)
+        w = (leaf & 7).to_u64()
+        let off = (-(leaf >> 3)).to_u64()
+        let next_idx = base + off + mp3_peek_bits(br, data, w)
+        if next_idx >= 2164 { return (0, 0) }
+        leaf = MP3_HUFF_TABS[next_idx].to_i64()
+        guard += 1
+    }
+    if leaf < 0 { return (0, 0) }
+    mp3_skip_bits(mut br, (leaf >> 8).to_u64())
+    let x = (leaf >> 4) & 15
+    let y = leaf & 15
+    if x == 15 && linbits > 0 {
+        x += mp3_read_bits(mut br, data, linbits).to_i64()
+    }
+    if x != 0 {
+        if mp3_read_bits(mut br, data, 1) != 0 { x = -x }
+    }
+    if y == 15 && linbits > 0 {
+        y += mp3_read_bits(mut br, data, linbits).to_i64()
+    }
+    if y != 0 {
+        if mp3_read_bits(mut br, data, 1) != 0 { y = -y }
+    }
+    (x, y)
+}
+
+priv fn mp3_decode_huffman(
+    mut br: Mp3BitReader,
+    data: [u8],
+    end_bit: u64,
+    gi: Mp3GranuleInfo,
+    sr_row: u64,
+) -> Vec<i64> {
+    let is_buf = Vec.filled(576, 0i64)
+    let r1_start: u64 = 0
+    let r2_start: u64 = 0
+    if gi.window_switching && gi.block_type == 2 {
+        r1_start = 36
+        r2_start = 576
+    } else {
+        let base = sr_row * 23
+        let sum: u64 = 0
+        let r0_end = gi.region0_count + 1
+        let r1_end = r0_end + gi.region1_count + 1
+        for b in 0..22u64 {
+            if b == r0_end { r1_start = sum }
+            if b == r1_end { r2_start = sum }
+            sum += MP3_SCF_LONG[base + b].to_u64()
+        }
+        if r0_end >= 22 { r1_start = 576 }
+        if r1_end >= 22 { r2_start = 576 }
+    }
+    let bv_lines = gi.big_values * 2
+    if bv_lines > 576 { bv_lines = 576 }
+    let i: u64 = 0
+    while i < bv_lines && br.bit_pos < end_bit {
+        let tab = if i < r1_start {
+            gi.table_select[0]
+        } else if i < r2_start {
+            gi.table_select[1]
+        } else {
+            gi.table_select[2]
+        }
+        let (x, y) = mp3_huff_pair(mut br, data, tab)
+        is_buf[i] = x
+        if i + 1 < 576 { is_buf[i + 1] = y }
+        i += 2
+    }
+    // Count1 quadruples
+    while i + 3 < 576 && br.bit_pos < end_bit {
+        let leaf: u64 = if gi.count1_table == 1 {
+            MP3_HUFF_TAB33[mp3_peek_bits(br, data, 4)].to_u64()
+        } else {
+            let p4 = mp3_peek_bits(br, data, 4)
+            let v0 = MP3_HUFF_TAB32[p4].to_u64()
+            if (v0 & 8) == 0 {
+                let extra = v0 & 3
+                let mask = (1u64 << extra) - 1
+                let idx2 = (v0 >> 3) + (mp3_peek_bits(br, data, 4 + extra) & mask)
+                if idx2 < 28 { MP3_HUFF_TAB32[idx2].to_u64() } else { 9 }
+            } else {
+                v0
+            }
+        }
+        let bits = leaf & 7
+        if br.bit_pos + bits > end_bit { break }
+        mp3_skip_bits(mut br, bits)
+        let q0 = ((leaf >> 7) & 1).to_i64()
+        let q1 = ((leaf >> 6) & 1).to_i64()
+        let q2 = ((leaf >> 5) & 1).to_i64()
+        let q3 = ((leaf >> 4) & 1).to_i64()
+        if q0 != 0 && br.bit_pos < end_bit {
+            if mp3_read_bits(mut br, data, 1) != 0 { q0 = -q0 }
+        }
+        if q1 != 0 && br.bit_pos < end_bit {
+            if mp3_read_bits(mut br, data, 1) != 0 { q1 = -q1 }
+        }
+        if q2 != 0 && br.bit_pos < end_bit {
+            if mp3_read_bits(mut br, data, 1) != 0 { q2 = -q2 }
+        }
+        if q3 != 0 && br.bit_pos < end_bit {
+            if mp3_read_bits(mut br, data, 1) != 0 { q3 = -q3 }
+        }
+        is_buf[i] = q0
+        is_buf[i + 1] = q1
+        is_buf[i + 2] = q2
+        is_buf[i + 3] = q3
+        i += 4
+    }
+    is_buf
+}
+
+priv fn mp3_pow43(v: i64) -> f64 {
+    if v == 0 { return 0.0 }
+    let neg = v < 0
+    let a = (if neg { -v } else { v }).to_f64()
+    let p = a.pow(4.0 / 3.0)
+    if neg { -p } else { p }
+}
+
+priv fn mp3_requantize_and_reorder(
+    is_buf: [i64],
+    gi: Mp3GranuleInfo,
+    sf: Mp3ScaleFactors,
+    sr_row: u64,
+) -> Vec<f64> {
+    let out = Vec.filled(576, 0.0f64)
+    let gain_base = 2.0f64.pow(0.25 * (gi.global_gain - 210).to_f64())
+    let sf_mult: f64 = if gi.scalefac_scale != 0 { -1.0 } else { -0.5 }
+    if gi.window_switching && gi.block_type == 2 {
+        let pos: u64 = 0
+        if gi.mixed_block {
+            let m_off = MP3_MIXED_OFFSETS[sr_row]
+            let long_bands: u64 = if sr_row >= 5 { 8 } else { 6 }
+            for sfb in 0..long_bands {
+                let w = MP3_SCF_MIXED[m_off + sfb].to_u64()
+                let pre = if gi.preflag { MP3_PRETAB[sfb] } else { 0 }
+                let scale = gain_base * 2.0f64.pow(sf_mult * (sf.long_s[sfb] + pre).to_f64())
+                for _ in 0..w {
+                    if pos < 576 {
+                        out[pos] = mp3_pow43(is_buf[pos]) * scale
+                        pos += 1
+                    }
+                }
+            }
+            // Remaining short bands from band 3..12 (reordered into subband*18 + win*6 + k? Wait: standard interleaving!)
+            let dst_base: u64 = 36
+            let sfb_idx: u64 = 3
+            let band_idx = long_bands
+            while sfb_idx < 13 && dst_base < 576 {
+                let w_len = MP3_SCF_MIXED[m_off + band_idx].to_u64()
+                if w_len == 0 { break }
+                for win in 0..3u64 {
+                    let s_gain = 2.0f64.pow(-2.0 * gi.subblock_gain[win].to_f64())
+                    let scf = sf.short_s[sfb_idx * 3 + win]
+                    let scale = gain_base * s_gain * 2.0f64.pow(sf_mult * scf.to_f64())
+                    for j in 0..w_len {
+                        let dst = dst_base + j * 3 + win
+                        if pos < 576 && dst < 576 {
+                            out[dst] = mp3_pow43(is_buf[pos]) * scale
+                        }
+                        pos += 1
+                    }
+                }
+                dst_base += w_len * 3
+                sfb_idx += 1
+                band_idx += 3
+            }
+        } else {
+            let s_off = sr_row * 40
+            let dst_base: u64 = 0
+            for sfb in 0..13u64 {
+                let w_len = MP3_SCF_SHORT[s_off + sfb * 3].to_u64()
+                if w_len == 0 { break }
+                for win in 0..3u64 {
+                    let s_gain = 2.0f64.pow(-2.0 * gi.subblock_gain[win].to_f64())
+                    let scf = sf.short_s[sfb * 3 + win]
+                    let scale = gain_base * s_gain * 2.0f64.pow(sf_mult * scf.to_f64())
+                    for j in 0..w_len {
+                        let dst = dst_base + j * 3 + win
+                        if pos < 576 && dst < 576 {
+                            out[dst] = mp3_pow43(is_buf[pos]) * scale
+                        }
+                        pos += 1
+                    }
+                }
+                dst_base += w_len * 3
+            }
+        }
+    } else {
+        let l_off = sr_row * 23
+        let pos: u64 = 0
+        for sfb in 0..22u64 {
+            let w = MP3_SCF_LONG[l_off + sfb].to_u64()
+            let pre = if gi.preflag { MP3_PRETAB[sfb] } else { 0 }
+            let scale = gain_base * 2.0f64.pow(sf_mult * (sf.long_s[sfb] + pre).to_f64())
+            for _ in 0..w {
+                if pos < 576 {
+                    out[pos] = mp3_pow43(is_buf[pos]) * scale
+                    pos += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mp3_alias_reduction(mut xr: Vec<f64>, gi: Mp3GranuleInfo, tabs: Mp3SynthTables) {
+    let sb_limit: u64 = if gi.window_switching && gi.block_type == 2 {
+        if gi.mixed_block { 2 } else { return }
+    } else {
+        32
+    }
+    for sb in 1..sb_limit {
+        let base = sb * 18
+        for i in 0..8u64 {
+            let idx_lo = base - 1 - i
+            let idx_hi = base + i
+            let bu = xr[idx_lo]
+            let bd = xr[idx_hi]
+            xr[idx_lo] = bu * tabs.alias_cs[i] - bd * tabs.alias_ca[i]
+            xr[idx_hi] = bd * tabs.alias_cs[i] + bu * tabs.alias_ca[i]
+        }
+    }
+}
+
+priv fn mp3_imdct_and_overlap(
+    xr: [f64],
+    gi: Mp3GranuleInfo,
+    mut prev_block: Vec<f64>,
+    tabs: Mp3SynthTables,
+) -> Vec<f64> {
+    let subbands = Vec.filled(576, 0.0f64)
+    let raw: [f64; 36] = [0.0; 36]
+    let short_tmp: [f64; 12] = [0.0; 12]
+    for sb in 0..32u64 {
+        let base = sb * 18
+        let bt = if gi.window_switching && gi.mixed_block && sb < 2 {
+            0
+        } else if gi.window_switching {
+            gi.block_type
+        } else {
+            0
+        }
+        if bt == 2 {
+            for i in 0..36u64 { raw[i] = 0.0 }
+            for win in 0..3u64 {
+                for i in 0..12u64 {
+                    let s = 0.0f64
+                    let row = i * 6
+                    for k in 0..6u64 {
+                        s += xr[base + k * 3 + win] * tabs.cos_imdct12[row + k]
+                    }
+                    short_tmp[i] = s * tabs.win_short[i]
+                }
+                let dst0 = 6 + win * 6
+                for i in 0..12u64 {
+                    raw[dst0 + i] += short_tmp[i]
+                }
+            }
+        } else {
+            for i in 0..36u64 {
+                let s = 0.0f64
+                let row = i * 18
+                for k in 0..18u64 {
+                    s += xr[base + k] * tabs.cos_imdct36[row + k]
+                }
+                let w = if bt == 1 {
+                    tabs.win_start[i]
+                } else if bt == 3 {
+                    tabs.win_stop[i]
+                } else {
+                    tabs.win_long[i]
+                }
+                raw[i] = s * w
+            }
+        }
+        for i in 0..18u64 {
+            let val = raw[i] + prev_block[base + i]
+            prev_block[base + i] = raw[18 + i]
+            // Frequency inversion on odd subbands, odd time samples
+            let inv = if (sb & 1) == 1 && (i & 1) == 1 { -val } else { val }
+            subbands[i * 32 + sb] = inv
+        }
+    }
+    subbands
+}
+
+priv fn mp3_synth_filterbank(
+    subbands: [f64],
+    mut v_buf: Vec<f64>,
+    tabs: Mp3SynthTables,
+    mut out_pcm: Vec<f32>,
+) {
+    let u_buf: [f64; 512] = [0.0; 512]
+    for ts in 0..18u64 {
+        // Shift v_buf right by 64 samples
+        let idx = 1023u64
+        while idx >= 64 {
+            v_buf[idx] = v_buf[idx - 64]
+            idx -= 1
+        }
+        // Matrixing: 64 x 32 DCT
+        let sb_off = ts * 32
+        for i in 0..64u64 {
+            let s = 0.0f64
+            let row = i * 32
+            for k in 0..32u64 {
+                s += tabs.synth_cos[row + k] * subbands[sb_off + k]
+            }
+            v_buf[i] = s
+        }
+        // Build u vector (512)
+        for i in 0..8u64 {
+            let u0 = i * 64
+            let v0 = i * 128
+            for j in 0..32u64 {
+                u_buf[u0 + j] = v_buf[v0 + j]
+                u_buf[u0 + 32 + j] = v_buf[v0 + 96 + j]
+            }
+        }
+        // Window by ISO Table B.3 D[512] (scaled by 65536) and sum 16 taps per output sample
+        for j in 0..32u64 {
+            let sum = 0.0f64
+            for i in 0..16u64 {
+                let p = j + i * 32
+                sum += u_buf[p] * (MP3_SYNTH_D[p].to_f64() / 65536.0)
+            }
+            let sample = sum.to_f32()
+            let clamped = if sample > 1.0 { 1.0f32 } else if sample < -1.0 { -1.0f32 } else { sample }
+            out_pcm.push(clamped)
+        }
+    }
+}
+
+priv fn mp3_skip_id3v2(data: [u8]) -> u64 {
+    if data.len() >= 10 && data[0] == 73u8 && data[1] == 68u8 && data[2] == 51u8 {
+        let flags = data[5]
+        let size = ((data[6].to_u64() & 0x7F) << 21)
+            | ((data[7].to_u64() & 0x7F) << 14)
+            | ((data[8].to_u64() & 0x7F) << 7)
+            | (data[9].to_u64() & 0x7F)
+        let extra: u64 = if (flags & 0x10u8) != 0u8 { 10 } else { 0 }
+        let total = 10 + size + extra
+        if total <= data.len() { return total }
+    }
+    0
+}
+
+/// Decodes an MPEG-1 / MPEG-2 / MPEG-2.5 Layer III (MP3) audio stream into normalized `WavAudio`
+/// (`[num_frames, channels]` `f32` samples in `[-1, 1]`).
+pub fn decode_mp3(bytes: [u8]) -> WavAudio fails { Error } {
+    decode_mp3_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes an MP3 audio stream while enforcing `ParserLimits`.
+pub fn decode_mp3_limited(bytes: [u8], limits: ParserLimits) -> WavAudio fails { Error } {
+    limits.check_input(bytes.len())?
+    if bytes.len() < 4 { fail .BadFormat }
+    let end_limit = if bytes.len() >= 128
+        && bytes[bytes.len() - 128] == 84u8
+        && bytes[bytes.len() - 127] == 65u8
+        && bytes[bytes.len() - 126] == 71u8
+    {
+        bytes.len() - 128
+    } else {
+        bytes.len()
+    }
+    let pos = mp3_skip_id3v2(bytes)
+    let tabs = mp3_build_tables()
+    let prev_l = Vec.filled(576, 0.0f64)
+    let prev_r = Vec.filled(576, 0.0f64)
+    let v_l = Vec.filled(1024, 0.0f64)
+    let v_r = Vec.filled(1024, 0.0f64)
+    let reservoir: Vec<u8> = Vec.new()
+    let out_ch0: Vec<f32> = Vec.new()
+    let out_ch1: Vec<f32> = Vec.new()
+    let sample_rate: u64 = 0
+    let channels: u64 = 0
+    let frames_decoded: u64 = 0
+
+    while pos + 4 <= end_limit {
+        // Find MPEG Layer III frame sync (11 bits of 1s)
+        if bytes[pos] != 0xFFu8 || (bytes[pos + 1] & 0xE0u8) != 0xE0u8 {
+            pos += 1
+            continue
+        }
+        let b1 = bytes[pos + 1].to_u64()
+        let b2 = bytes[pos + 2].to_u64()
+        let b3 = bytes[pos + 3].to_u64()
+        let version_id = (b1 >> 3) & 3
+        let layer = (b1 >> 1) & 3
+        let crc_absent = (b1 & 1) != 0
+        let bitrate_idx = (b2 >> 4) & 15
+        let srate_idx = (b2 >> 2) & 3
+        let padding = (b2 >> 1) & 1
+        let ch_mode = (b3 >> 6) & 3
+        let mode_ext = (b3 >> 4) & 3
+        if version_id == 1 || layer != 1 || bitrate_idx == 0 || bitrate_idx == 15 || srate_idx == 3 {
+            pos += 1
+            continue
+        }
+        let is_v1 = version_id == 3
+        let kbps = if is_v1 { MP3_BITRATES_V1[bitrate_idx] } else { MP3_BITRATES_V2[bitrate_idx] }
+        let sr = mp3_sample_rate(version_id, srate_idx)
+        let frame_size = (if is_v1 { 144000 } else { 72000 }) * kbps / sr + padding
+        if frame_size < 4 || pos + frame_size > end_limit {
+            break
+        }
+        let ch: u64 = if ch_mode == 3 { 1 } else { 2 }
+        if sample_rate == 0 {
+            sample_rate = sr
+            channels = ch
+        }
+        let sr_row = mp3_srate_row(version_id, srate_idx)
+        let num_gr: u64 = if is_v1 { 2 } else { 1 }
+        let side_off = pos + 4 + (if crc_absent { 0 } else { 2 })
+        let side_len: u64 = if is_v1 {
+            if ch == 1 { 17 } else { 32 }
+        } else {
+            if ch == 1 { 9 } else { 17 }
+        }
+        if side_off + side_len > pos + frame_size {
+            pos += frame_size
+            continue
+        }
+        let side_slice = bytes[side_off..(side_off + side_len)]
+        let sbr = Mp3BitReader.new(side_len)
+        let main_data_begin = mp3_read_bits(mut sbr, side_slice, if is_v1 { 9 } else { 8 })
+        let priv_bits: u64 = if is_v1 {
+            if ch == 1 { 5 } else { 3 }
+        } else {
+            if ch == 1 { 1 } else { 2 }
+        }
+        mp3_skip_bits(mut sbr, priv_bits)
+        let scfsi0: [u64; 4] = [0; 4]
+        let scfsi1: [u64; 4] = [0; 4]
+        if is_v1 {
+            for i in 0..4u64 { scfsi0[i] = mp3_read_bits(mut sbr, side_slice, 1) }
+            if ch == 2 {
+                for i in 0..4u64 { scfsi1[i] = mp3_read_bits(mut sbr, side_slice, 1) }
+            }
+        }
+        let gr_info = [
+            Mp3GranuleInfo.empty(),
+            Mp3GranuleInfo.empty(),
+            Mp3GranuleInfo.empty(),
+            Mp3GranuleInfo.empty(),
+        ]
+        for gr in 0..num_gr {
+            for c in 0..ch {
+                let gi = Mp3GranuleInfo.empty()
+                gi.part2_3_length = mp3_read_bits(mut sbr, side_slice, 12)
+                gi.big_values = mp3_read_bits(mut sbr, side_slice, 9)
+                gi.global_gain = mp3_read_bits(mut sbr, side_slice, 8).to_i64()
+                gi.scalefac_compress = mp3_read_bits(mut sbr, side_slice, if is_v1 { 4 } else { 9 })
+                gi.window_switching = mp3_read_bits(mut sbr, side_slice, 1) != 0
+                if gi.window_switching {
+                    gi.block_type = mp3_read_bits(mut sbr, side_slice, 2)
+                    gi.mixed_block = mp3_read_bits(mut sbr, side_slice, 1) != 0
+                    gi.table_select[0] = mp3_read_bits(mut sbr, side_slice, 5)
+                    gi.table_select[1] = mp3_read_bits(mut sbr, side_slice, 5)
+                    gi.subblock_gain[0] = mp3_read_bits(mut sbr, side_slice, 3).to_i64()
+                    gi.subblock_gain[1] = mp3_read_bits(mut sbr, side_slice, 3).to_i64()
+                    gi.subblock_gain[2] = mp3_read_bits(mut sbr, side_slice, 3).to_i64()
+                    gi.region0_count = if gi.block_type == 2 && !gi.mixed_block { 8 } else { 7 }
+                    gi.region1_count = 20 - gi.region0_count
+                } else {
+                    gi.table_select[0] = mp3_read_bits(mut sbr, side_slice, 5)
+                    gi.table_select[1] = mp3_read_bits(mut sbr, side_slice, 5)
+                    gi.table_select[2] = mp3_read_bits(mut sbr, side_slice, 5)
+                    gi.region0_count = mp3_read_bits(mut sbr, side_slice, 4)
+                    gi.region1_count = mp3_read_bits(mut sbr, side_slice, 3)
+                }
+                gi.preflag = if is_v1 { mp3_read_bits(mut sbr, side_slice, 1) != 0 } else { false }
+                gi.scalefac_scale = mp3_read_bits(mut sbr, side_slice, 1)
+                gi.count1_table = mp3_read_bits(mut sbr, side_slice, 1)
+                gr_info[gr * 2 + c] = gi
+            }
+        }
+        let main_off = side_off + side_len
+        let main_len = pos + frame_size - main_off
+        // Assemble bit-reservoir + current frame main data
+        let can_decode = main_data_begin <= reservoir.len()
+        if can_decode {
+            let main_buf: Vec<u8> = Vec.with_capacity(main_data_begin + main_len + 4)
+            let start_res = reservoir.len() - main_data_begin
+            for i in start_res..reservoir.len() { main_buf.push(reservoir[i]) }
+            for i in 0..main_len { main_buf.push(bytes[main_off + i]) }
+            // Pad 4 guard bytes for safe Huffman lookahead
+            for _ in 0..4u64 { main_buf.push(0u8) }
+            let mbr = Mp3BitReader.new(main_data_begin + main_len)
+            let sf0 = Mp3ScaleFactors.empty()
+            let sf1 = Mp3ScaleFactors.empty()
+            let ms_stereo = ch == 2 && ch_mode == 1 && (mode_ext & 2) != 0
+            let is_stereo = ch == 2 && ch_mode == 1 && (mode_ext & 1) != 0
+            let inv_sqrt2 = 0.70710678118654752440
+
+            for gr in 0..num_gr {
+                let g0 = gr * 2
+                let start0 = mbr.bit_pos
+                let end0 = start0 + gr_info[g0].part2_3_length
+                if is_v1 {
+                    mp3_decode_scalefactors_v1(mut mbr, main_buf, gr_info[g0], scfsi0, gr, mut sf0)
+                } else {
+                    mp3_decode_scalefactors_v2(mut mbr, main_buf, mut gr_info[g0], false, mut sf0)
+                }
+                let is0 = mp3_decode_huffman(mut mbr, main_buf, end0, gr_info[g0], sr_row)
+                mbr.bit_pos = end0
+                let xr0 = mp3_requantize_and_reorder(is0, gr_info[g0], sf0, sr_row)
+
+                if ch == 2 {
+                    let g1 = gr * 2 + 1
+                    let start1 = mbr.bit_pos
+                    let end1 = start1 + gr_info[g1].part2_3_length
+                    if is_v1 {
+                        mp3_decode_scalefactors_v1(mut mbr, main_buf, gr_info[g1], scfsi1, gr, mut sf1)
+                    } else {
+                        mp3_decode_scalefactors_v2(mut mbr, main_buf, mut gr_info[g1], is_stereo, mut sf1)
+                    }
+                    let is1 = mp3_decode_huffman(mut mbr, main_buf, end1, gr_info[g1], sr_row)
+                    mbr.bit_pos = end1
+                    let xr1 = mp3_requantize_and_reorder(is1, gr_info[g1], sf1, sr_row)
+
+                    if ms_stereo {
+                        for i in 0..576u64 {
+                            let m = xr0[i]
+                            let s = xr1[i]
+                            xr0[i] = (m + s) * inv_sqrt2
+                            xr1[i] = (m - s) * inv_sqrt2
+                        }
+                    }
+                    mp3_alias_reduction(mut xr0, gr_info[g0], tabs)
+                    mp3_alias_reduction(mut xr1, gr_info[g1], tabs)
+                    let sb0 = mp3_imdct_and_overlap(xr0, gr_info[g0], mut prev_l, tabs)
+                    let sb1 = mp3_imdct_and_overlap(xr1, gr_info[g1], mut prev_r, tabs)
+                    mp3_synth_filterbank(sb0, mut v_l, tabs, mut out_ch0)
+                    mp3_synth_filterbank(sb1, mut v_r, tabs, mut out_ch1)
+                } else {
+                    mp3_alias_reduction(mut xr0, gr_info[g0], tabs)
+                    let sb0 = mp3_imdct_and_overlap(xr0, gr_info[g0], mut prev_l, tabs)
+                    mp3_synth_filterbank(sb0, mut v_l, tabs, mut out_ch0)
+                }
+                let total_elem = limits.checked_elements(out_ch0.len(), channels)?
+                if total_elem > limits.max_elements { fail .BadFormat }
+            }
+            frames_decoded += 1
+        }
+        // Update bit reservoir (retain up to 2048 bytes)
+        for i in 0..main_len { reservoir.push(bytes[main_off + i]) }
+        if reservoir.len() > 2048 {
+            let drop = reservoir.len() - 2048
+            let kept: Vec<u8> = Vec.with_capacity(2048)
+            for i in drop..reservoir.len() { kept.push(reservoir[i]) }
+            reservoir = move kept
+        }
+        pos += frame_size
+    }
+
+    if frames_decoded == 0 || sample_rate == 0 || channels == 0 {
+        fail .BadFormat
+    }
+    let num_frames = out_ch0.len()
+    let total = limits.checked_elements(num_frames, channels)?
+    let interleaved: Vec<f32> = Vec.with_capacity(total)
+    if channels == 1 {
+        for i in 0..num_frames { interleaved.push(out_ch0[i]) }
+    } else {
+        for i in 0..num_frames {
+            interleaved.push(out_ch0[i])
+            interleaved.push(if i < out_ch1.len() { out_ch1[i] } else { out_ch0[i] })
+        }
+    }
+    WavAudio {
+        samples: Tensor.from_vec([num_frames, channels], move interleaved)?,
+        sample_rate: sample_rate.to_u32(),
+        channels: channels.to_u16(),
+        bits_per_sample: 32u16,
+        format: .Float32,
+    }
+}
+
+// =========================================================================
+// 2. Video Container Decoders & Encoders (MJPEG, AVI, MP4/ISO-BMFF, GIF)
+// =========================================================================
+
+/// Decoded video clip with frames stacked in `[T, H, W, C]` layout (`f32` in `[0, 1]`).
+pub struct VideoClip {
+    /// Video frames tensor of shape `[T, H, W, C]` with pixel values in `[0.0, 1.0]`.
+    pub frames: Tensor
+    /// Nominal frame rate in frames per second (defaults to `30.0` if unspecified).
+    pub fps: f32
+    /// Frame width in pixels.
+    pub width: u64
+    /// Frame height in pixels.
+    pub height: u64
+    /// Number of color channels per pixel (typically 3 RGB or 4 RGBA).
+    pub channels: u64
+}
+
+priv fn vid_u16_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() | (data[pos + 1].to_u64() << 8)
+}
+
+priv fn vid_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1].to_u64() << 8)
+        | (data[pos + 2].to_u64() << 16)
+        | (data[pos + 3].to_u64() << 24)
+}
+
+priv fn vid_u16_be(data: [u8], pos: u64) -> u64 {
+    (data[pos].to_u64() << 8) | data[pos + 1].to_u64()
+}
+
+priv fn vid_u32_be(data: [u8], pos: u64) -> u64 {
+    (data[pos].to_u64() << 24)
+        | (data[pos + 1].to_u64() << 16)
+        | (data[pos + 2].to_u64() << 8)
+        | data[pos + 3].to_u64()
+}
+
+priv fn vid_u64_be(data: [u8], pos: u64) -> u64 {
+    (vid_u32_be(data, pos) << 32) | vid_u32_be(data, pos + 4)
+}
+
+priv fn vid_push_u16_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn vid_push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn vid_push_u16_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn vid_push_u32_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn vid_push_fourcc(mut out: Vec<u8>, tag: str) {
+    let b = std.bytes.of_str(tag)
+    for i in 0..4u64 {
+        out.push(if i < b.len() { b[i] } else { 32u8 })
+    }
+}
+
+priv fn vid_fourcc_eq(data: [u8], pos: u64, tag: str) -> bool {
+    if pos + 4 > data.len() { return false }
+    let b = std.bytes.of_str(tag)
+    if b.len() != 4 { return false }
+    data[pos] == b[0] && data[pos + 1] == b[1] && data[pos + 2] == b[2] && data[pos + 3] == b[3]
+}
+
+priv fn vid_stack_frames(
+    move frames_data: Vec<f32>,
+    num_frames: u64,
+    height: u64,
+    width: u64,
+    channels: u64,
+    fps: f32,
+    limits: ParserLimits,
+) -> VideoClip fails { Error } {
+    if num_frames == 0 || height == 0 || width == 0 || channels == 0 {
+        fail .BadFormat
+    }
+    let _ = limits.checked_shape_elements([num_frames, height, width, channels])?
+    VideoClip {
+        frames: Tensor.from_vec([num_frames, height, width, channels], move frames_data)?,
+        fps,
+        width,
+        height,
+        channels,
+    }
+}
+
+priv fn vid_find_jpeg_end(bytes: [u8], start: u64) -> u64 fails { Error } {
+    if start + 2 > bytes.len() || bytes[start] != 0xFFu8 || bytes[start + 1] != 0xD8u8 {
+        fail .BadFormat
+    }
+    let pos = start + 2
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFFu8 {
+            pos += 1
+            continue
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFFu8 { pos += 1 }
+        if pos >= bytes.len() { break }
+        let m = bytes[pos]
+        pos += 1
+        if m == 0xD9u8 {
+            return pos
+        }
+        if m == 0x00u8 || (m >= 0xD0u8 && m <= 0xD7u8) || m == 0x01u8 || m == 0xD8u8 {
+            continue
+        }
+        if pos + 2 > bytes.len() { fail .BadFormat }
+        let seg_len = vid_u16_be(bytes, pos)
+        if seg_len < 2 || pos + seg_len > bytes.len() { fail .BadFormat }
+        pos += seg_len
+        if m == 0xDAu8 {
+            // Scan entropy-coded bytes until a non-stuffed, non-RST marker
+            while pos + 1 < bytes.len() {
+                if bytes[pos] == 0xFFu8 {
+                    let nx = bytes[pos + 1]
+                    if nx == 0x00u8 || nx == 0xFFu8 {
+                        pos += if nx == 0x00u8 { 2 } else { 1 }
+                    } else if nx >= 0xD0u8 && nx <= 0xD7u8 {
+                        pos += 2
+                    } else {
+                        break
+                    }
+                } else {
+                    pos += 1
+                }
+            }
+        }
+    }
+    bytes.len()
+}
+
+/// Decodes a concatenated Motion-JPEG (MJPEG) byte stream into a `VideoClip` (`[T, H, W, C]`).
+pub fn decode_mjpeg(bytes: [u8]) -> VideoClip fails { Error } {
+    decode_mjpeg_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes a concatenated MJPEG stream while enforcing `ParserLimits`.
+pub fn decode_mjpeg_limited(bytes: [u8], limits: ParserLimits) -> VideoClip fails { Error } {
+    limits.check_input(bytes.len())?
+    let pos: u64 = 0
+    let flat: Vec<f32> = Vec.new()
+    let num_frames: u64 = 0
+    let height: u64 = 0
+    let width: u64 = 0
+    let channels: u64 = 0
+    while pos + 2 <= bytes.len() {
+        while pos + 1 < bytes.len() && !(bytes[pos] == 0xFFu8 && bytes[pos + 1] == 0xD8u8) {
+            pos += 1
+        }
+        if pos + 2 > bytes.len() { break }
+        let end = vid_find_jpeg_end(bytes, pos)?
+        let img = decode_jpeg_limited(bytes[pos..end], limits)?
+        let sh = img.shape()
+        if num_frames == 0 {
+            height = sh[0]
+            width = sh[1]
+            channels = sh[2]
+        } else if sh[0] != height || sh[1] != width || sh[2] != channels {
+            fail .IncompatibleShapes
+        }
+        num_frames += 1
+        let _ = limits.checked_shape_elements([num_frames, height, width, channels])?
+        let d = img.data()
+        for v in d { flat.push(v) }
+        pos = end
+    }
+    vid_stack_frames(move flat, num_frames, height, width, channels, 30.0f32, limits)?
+}
+
+/// Encodes a `[T, H, W, C]` (`C = 1` or `3`) video tensor into a concatenated MJPEG byte stream.
+pub fn encode_mjpeg(frames: Tensor, quality: u64) -> Vec<u8> fails { Error } {
+    let sh = frames.shape()
+    if sh.len() != 4 { fail .IncompatibleShapes }
+    let t = sh[0]
+    let h = sh[1]
+    let w = sh[2]
+    let c = sh[3]
+    let frame_elems = h * w * c
+    let data = frames.data()
+    let out: Vec<u8> = Vec.new()
+    for f in 0..t {
+        let base = f * frame_elems
+        let fdata: Vec<f32> = Vec.with_capacity(frame_elems)
+        for i in 0..frame_elems { fdata.push(data[base + i]) }
+        let img = Tensor.from_vec([h, w, c], move fdata)?
+        let jpg = encode_jpeg(img, quality.to_u8())?
+        for b in jpg { out.push(b) }
+    }
+    out
+}
+
+// --- AVI RIFF Container ---
+
+priv fn vid_decode_raw_avi_frame(
+    chunk: [u8],
+    width: u64,
+    height: u64,
+    bit_count: u64,
+    top_down: bool,
+    limits: ParserLimits,
+) -> Vec<f32> fails { Error } {
+    let _ = limits.check_pixels(width, height)?
+    let bpp = bit_count / 8
+    if bpp != 3 && bpp != 4 { fail .BadFormat }
+    let row_stride = ((width * bpp + 3) / 4) * 4
+    if chunk.len() < row_stride * height { fail .BadFormat }
+    let out = Vec.filled(height * width * 3, 0.0f32)
+    for y in 0..height {
+        let src_y = if top_down { y } else { height - 1 - y }
+        let row_off = src_y * row_stride
+        for x in 0..width {
+            let p = row_off + x * bpp
+            let b = chunk[p].to_f32() / 255.0f32
+            let g = chunk[p + 1].to_f32() / 255.0f32
+            let r = chunk[p + 2].to_f32() / 255.0f32
+            let dst = (y * width + x) * 3
+            out[dst] = r
+            out[dst + 1] = g
+            out[dst + 2] = b
+        }
+    }
+    out
+}
+
+priv struct AviParseState {
+    priv fps: f32
+    priv width: u64
+    priv height: u64
+    priv bit_count: u64
+    priv top_down: bool
+    priv is_mjpeg: bool
+    priv in_video_strl: bool
+    priv frames_flat: Vec<f32>
+    priv num_frames: u64
+    priv out_h: u64
+    priv out_w: u64
+    priv out_c: u64
+}
+
+priv fn vid_avi_walk(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+    limits: ParserLimits,
+    mut st: AviParseState,
+) fails { Error } {
+    limits.check_depth(depth)?
+    let pos = start
+    while pos + 8 <= end {
+        let size = vid_u32_le(bytes, pos + 4)
+        let payload_start = pos + 8
+        let payload_end = payload_start + size
+        if payload_end > end { fail .BadFormat }
+        if vid_fourcc_eq(bytes, pos, "LIST") {
+            if size >= 4 {
+                let prev_v = st.in_video_strl
+                if vid_fourcc_eq(bytes, payload_start, "strl") {
+                    st.in_video_strl = false
+                }
+                vid_avi_walk(bytes, payload_start + 4, payload_end, depth + 1, limits, mut st)?
+                if vid_fourcc_eq(bytes, payload_start, "strl") {
+                    st.in_video_strl = prev_v
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos, "avih") {
+            if size >= 40 {
+                let usec = vid_u32_le(bytes, payload_start)
+                if usec > 0 { st.fps = (1_000_000.0 / usec.to_f64()).to_f32() }
+                let w = vid_u32_le(bytes, payload_start + 32)
+                let h = vid_u32_le(bytes, payload_start + 36)
+                if w > 0 && h > 0 {
+                    st.width = w
+                    st.height = h
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos, "strh") {
+            if size >= 28 && vid_fourcc_eq(bytes, payload_start, "vids") {
+                st.in_video_strl = true
+                if vid_fourcc_eq(bytes, payload_start + 4, "MJPG")
+                    || vid_fourcc_eq(bytes, payload_start + 4, "mjpg")
+                {
+                    st.is_mjpeg = true
+                }
+                let scale = vid_u32_le(bytes, payload_start + 20)
+                let rate = vid_u32_le(bytes, payload_start + 24)
+                if scale > 0 && rate > 0 {
+                    st.fps = (rate.to_f64() / scale.to_f64()).to_f32()
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos, "strf") && st.in_video_strl {
+            if size >= 40 {
+                let w = vid_u32_le(bytes, payload_start + 4)
+                let h_raw = vid_u32_le(bytes, payload_start + 8).to_u32().cast_signed().to_i64()
+                let h = if h_raw < 0 {
+                    st.top_down = true
+                    (-h_raw).to_u64()
+                } else {
+                    st.top_down = false
+                    h_raw.to_u64()
+                }
+                if w > 0 && h > 0 {
+                    st.width = w
+                    st.height = h
+                }
+                st.bit_count = vid_u16_le(bytes, payload_start + 14)
+                if vid_fourcc_eq(bytes, payload_start + 16, "MJPG")
+                    || vid_fourcc_eq(bytes, payload_start + 16, "mjpg")
+                {
+                    st.is_mjpeg = true
+                }
+            }
+        } else if size > 0
+            && (vid_fourcc_eq(bytes, pos, "00dc")
+                || vid_fourcc_eq(bytes, pos, "00db")
+                || vid_fourcc_eq(bytes, pos, "01dc")
+                || vid_fourcc_eq(bytes, pos, "01db"))
+        {
+            let chunk = bytes[payload_start..payload_end]
+            let is_jpg_chunk = st.is_mjpeg
+                || (chunk.len() >= 2 && chunk[0] == 0xFFu8 && chunk[1] == 0xD8u8)
+            if is_jpg_chunk {
+                let img = decode_jpeg_limited(chunk, limits)?
+                let sh = img.shape()
+                if st.num_frames == 0 {
+                    st.out_h = sh[0]
+                    st.out_w = sh[1]
+                    st.out_c = sh[2]
+                } else if sh[0] != st.out_h || sh[1] != st.out_w || sh[2] != st.out_c {
+                    fail .IncompatibleShapes
+                }
+                st.num_frames += 1
+                let _ = limits.checked_shape_elements([st.num_frames, st.out_h, st.out_w, st.out_c])?
+                let d = img.data()
+                for v in d { st.frames_flat.push(v) }
+            } else if st.width > 0 && st.height > 0 && (st.bit_count == 24 || st.bit_count == 32) {
+                let fvec = vid_decode_raw_avi_frame(chunk, st.width, st.height, st.bit_count, st.top_down, limits)?
+                if st.num_frames == 0 {
+                    st.out_h = st.height
+                    st.out_w = st.width
+                    st.out_c = 3
+                } else if st.height != st.out_h || st.width != st.out_w || st.out_c != 3 {
+                    fail .IncompatibleShapes
+                }
+                st.num_frames += 1
+                let _ = limits.checked_shape_elements([st.num_frames, st.out_h, st.out_w, st.out_c])?
+                for v in fvec { st.frames_flat.push(v) }
+            }
+        }
+        // Chunks are 2-byte aligned inside RIFF
+        let pad = size & 1
+        pos = payload_end + pad
+    }
+}
+
+/// Decodes an AVI (`RIFF`/`AVI `) container (MJPEG or uncompressed RGB24/RGBA32) into a
+/// `VideoClip` (`[T, H, W, C]`).
+pub fn decode_avi(bytes: [u8]) -> VideoClip fails { Error } {
+    decode_avi_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes an AVI container while enforcing `ParserLimits`.
+pub fn decode_avi_limited(bytes: [u8], limits: ParserLimits) -> VideoClip fails { Error } {
+    limits.check_input(bytes.len())?
+    if bytes.len() < 12 || !vid_fourcc_eq(bytes, 0, "RIFF") || !vid_fourcc_eq(bytes, 8, "AVI ") {
+        fail .BadFormat
+    }
+    let riff_size = vid_u32_le(bytes, 4)
+    let riff_end = if 8 + riff_size <= bytes.len() { 8 + riff_size } else { bytes.len() }
+    let st = AviParseState {
+        fps: 30.0f32,
+        width: 0,
+        height: 0,
+        bit_count: 24,
+        top_down: false,
+        is_mjpeg: false,
+        in_video_strl: false,
+        frames_flat: Vec.new(),
+        num_frames: 0,
+        out_h: 0,
+        out_w: 0,
+        out_c: 0,
+    }
+    vid_avi_walk(bytes, 12, riff_end, 0, limits, mut st)?
+    vid_stack_frames(move st.frames_flat, st.num_frames, st.out_h, st.out_w, st.out_c, st.fps, limits)?
+}
+
+priv fn vid_wrap_list(fourcc: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(12 + body.len())
+    vid_push_fourcc(mut out, "LIST")
+    vid_push_u32_le(mut out, 4 + body.len())
+    vid_push_fourcc(mut out, fourcc)
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn vid_encode_avi_chunks(
+    frame_chunks: Vec<Vec<u8>>,
+    w: u64,
+    h: u64,
+    fps: f32,
+    is_mjpeg: bool,
+) -> Vec<u8> fails { Error } {
+    let num_frames = frame_chunks.len()
+    if num_frames == 0 { fail .BadFormat }
+    let fps_i = if fps > 0.0f32 { (fps * 1000.0f32).to_u64() } else { 30000 }
+    let usec = if fps > 0.0f32 { (1_000_000.0f32 / fps).to_u64() } else { 33333 }
+    let max_chunk: u64 = 0
+    for c in frame_chunks {
+        if c.len() > max_chunk { max_chunk = c.len() }
+    }
+    // avih (56 bytes)
+    let avih: Vec<u8> = Vec.new()
+    vid_push_fourcc(mut avih, "avih")
+    vid_push_u32_le(mut avih, 56)
+    vid_push_u32_le(mut avih, usec)
+    vid_push_u32_le(mut avih, max_chunk * 30)
+    vid_push_u32_le(mut avih, 0)
+    vid_push_u32_le(mut avih, 0x10)
+    vid_push_u32_le(mut avih, num_frames)
+    vid_push_u32_le(mut avih, 0)
+    vid_push_u32_le(mut avih, 1)
+    vid_push_u32_le(mut avih, max_chunk)
+    vid_push_u32_le(mut avih, w)
+    vid_push_u32_le(mut avih, h)
+    for _ in 0..4u64 { vid_push_u32_le(mut avih, 0) }
+    // strh (56 bytes)
+    let strh: Vec<u8> = Vec.new()
+    vid_push_fourcc(mut strh, "strh")
+    vid_push_u32_le(mut strh, 56)
+    vid_push_fourcc(mut strh, "vids")
+    vid_push_fourcc(mut strh, if is_mjpeg { "MJPG" } else { "DIB " })
+    vid_push_u32_le(mut strh, 0)
+    vid_push_u32_le(mut strh, 0)
+    vid_push_u32_le(mut strh, 0)
+    vid_push_u32_le(mut strh, 1000)
+    vid_push_u32_le(mut strh, fps_i)
+    vid_push_u32_le(mut strh, 0)
+    vid_push_u32_le(mut strh, num_frames)
+    vid_push_u32_le(mut strh, max_chunk)
+    vid_push_u32_le(mut strh, 0)
+    vid_push_u32_le(mut strh, 0)
+    vid_push_u16_le(mut strh, 0)
+    vid_push_u16_le(mut strh, 0)
+    vid_push_u16_le(mut strh, w)
+    vid_push_u16_le(mut strh, h)
+    // strf (BITMAPINFOHEADER, 40 bytes)
+    let strf: Vec<u8> = Vec.new()
+    vid_push_fourcc(mut strf, "strf")
+    vid_push_u32_le(mut strf, 40)
+    vid_push_u32_le(mut strf, 40)
+    vid_push_u32_le(mut strf, w)
+    vid_push_u32_le(mut strf, h)
+    vid_push_u16_le(mut strf, 1)
+    vid_push_u16_le(mut strf, 24)
+    if is_mjpeg {
+        vid_push_fourcc(mut strf, "MJPG")
+    } else {
+        vid_push_u32_le(mut strf, 0)
+    }
+    vid_push_u32_le(mut strf, w * h * 3)
+    for _ in 0..4u64 { vid_push_u32_le(mut strf, 0) }
+    let strl_body: Vec<u8> = Vec.new()
+    for b in strh { strl_body.push(b) }
+    for b in strf { strl_body.push(b) }
+    let strl = vid_wrap_list("strl", strl_body)
+    let hdrl_body: Vec<u8> = Vec.new()
+    for b in avih { hdrl_body.push(b) }
+    for b in strl { hdrl_body.push(b) }
+    let hdrl = vid_wrap_list("hdrl", hdrl_body)
+    let movi_body: Vec<u8> = Vec.new()
+    let tag = if is_mjpeg { "00dc" } else { "00db" }
+    for ch in frame_chunks {
+        vid_push_fourcc(mut movi_body, tag)
+        vid_push_u32_le(mut movi_body, ch.len())
+        for b in ch { movi_body.push(b) }
+        if (ch.len() & 1) == 1 { movi_body.push(0u8) }
+    }
+    let movi = vid_wrap_list("movi", movi_body)
+    let total_body = 4 + hdrl.len() + movi.len()
+    let out: Vec<u8> = Vec.with_capacity(8 + total_body)
+    vid_push_fourcc(mut out, "RIFF")
+    vid_push_u32_le(mut out, total_body)
+    vid_push_fourcc(mut out, "AVI ")
+    for b in hdrl { out.push(b) }
+    for b in movi { out.push(b) }
+    out
+}
+
+/// Encodes a `[T, H, W, C]` (`C = 1` or `3`) video tensor into an MJPEG-in-AVI (`RIFF/AVI `) file.
+pub fn encode_avi_mjpeg(frames: Tensor, fps: f32, quality: u64) -> Vec<u8> fails { Error } {
+    let sh = frames.shape()
+    if sh.len() != 4 { fail .IncompatibleShapes }
+    let t = sh[0]
+    let h = sh[1]
+    let w = sh[2]
+    let c = sh[3]
+    let frame_elems = h * w * c
+    let data = frames.data()
+    let chunks: Vec<Vec<u8>> = Vec.with_capacity(t)
+    for f in 0..t {
+        let base = f * frame_elems
+        let fdata: Vec<f32> = Vec.with_capacity(frame_elems)
+        for i in 0..frame_elems { fdata.push(data[base + i]) }
+        let img = Tensor.from_vec([h, w, c], move fdata)?
+        chunks.push(encode_jpeg(img, quality.to_u8())?)
+    }
+    vid_encode_avi_chunks(chunks, w, h, fps, true)?
+}
+
+/// Encodes a `[T, H, W, 3]` video tensor into an uncompressed RGB24 AVI (`RIFF/AVI `) file.
+pub fn encode_avi_rgb(frames: Tensor, fps: f32) -> Vec<u8> fails { Error } {
+    let sh = frames.shape()
+    if sh.len() != 4 || sh[3] != 3 { fail .IncompatibleShapes }
+    let t = sh[0]
+    let h = sh[1]
+    let w = sh[2]
+    let row_stride = ((w * 3 + 3) / 4) * 4
+    let data = frames.data()
+    let chunks: Vec<Vec<u8>> = Vec.with_capacity(t)
+    for f in 0..t {
+        let buf = Vec.filled(row_stride * h, 0u8)
+        let fbase = f * h * w * 3
+        for y in 0..h {
+            let dst_y = h - 1 - y
+            for x in 0..w {
+                let s = fbase + (y * w + x) * 3
+                let r = if data[s] < 0.0f32 { 0u8 } else if data[s] > 1.0f32 { 255u8 } else { (data[s] * 255.0f32 + 0.5f32).to_u8() }
+                let g = if data[s + 1] < 0.0f32 { 0u8 } else if data[s + 1] > 1.0f32 { 255u8 } else { (data[s + 1] * 255.0f32 + 0.5f32).to_u8() }
+                let b = if data[s + 2] < 0.0f32 { 0u8 } else if data[s + 2] > 1.0f32 { 255u8 } else { (data[s + 2] * 255.0f32 + 0.5f32).to_u8() }
+                let p = dst_y * row_stride + x * 3
+                buf[p] = b
+                buf[p + 1] = g
+                buf[p + 2] = r
+            }
+        }
+        chunks.push(buf)
+    }
+    vid_encode_avi_chunks(chunks, w, h, fps, false)?
+}
+
+// --- MP4 / ISO-BMFF Container ---
+
+@derive(Copy)
+priv struct Mp4StscEntry {
+    priv first_chunk: u64
+    priv samples_per_chunk: u64
+}
+
+priv struct Mp4TrackInfo {
+    priv is_video: bool
+    priv width: u64
+    priv height: u64
+    priv timescale: u64
+    priv sample_delta: u64
+    priv is_raw_rgb: bool
+    priv sample_sizes: Vec<u64>
+    priv uniform_sample_size: u64
+    priv sample_count: u64
+    priv chunk_offsets: Vec<u64>
+    priv stsc: Vec<Mp4StscEntry>
+}
+
+priv fn Mp4TrackInfo.empty() -> Mp4TrackInfo {
+    Mp4TrackInfo {
+        is_video: false,
+        width: 0,
+        height: 0,
+        timescale: 0,
+        sample_delta: 0,
+        is_raw_rgb: false,
+        sample_sizes: Vec.new(),
+        uniform_sample_size: 0,
+        sample_count: 0,
+        chunk_offsets: Vec.new(),
+        stsc: Vec.new(),
+    }
+}
+
+priv fn vid_mp4_walk_trak(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+    limits: ParserLimits,
+    mut trk: Mp4TrackInfo,
+) fails { Error } {
+    limits.check_depth(depth)?
+    let pos = start
+    while pos + 8 <= end {
+        let size32 = vid_u32_be(bytes, pos)
+        let hdr_len: u64 = 8
+        let box_size = if size32 == 0 {
+            end - pos
+        } else if size32 == 1 {
+            if pos + 16 > end { fail .BadFormat }
+            hdr_len = 16
+            vid_u64_be(bytes, pos + 8)
+        } else {
+            size32
+        }
+        if box_size < hdr_len || pos + box_size > end { fail .BadFormat }
+        let p0 = pos + hdr_len
+        let p1 = pos + box_size
+        if vid_fourcc_eq(bytes, pos + 4, "mdia")
+            || vid_fourcc_eq(bytes, pos + 4, "minf")
+            || vid_fourcc_eq(bytes, pos + 4, "stbl")
+        {
+            vid_mp4_walk_trak(bytes, p0, p1, depth + 1, limits, mut trk)?
+        } else if vid_fourcc_eq(bytes, pos + 4, "hdlr") {
+            if p0 + 12 <= p1 && vid_fourcc_eq(bytes, p0 + 8, "vide") {
+                trk.is_video = true
+            }
+        } else if vid_fourcc_eq(bytes, pos + 4, "mdhd") {
+            if p0 + 20 <= p1 {
+                let ver = bytes[p0]
+                if ver == 0 {
+                    trk.timescale = vid_u32_be(bytes, p0 + 12)
+                } else if ver == 1 && p0 + 28 <= p1 {
+                    trk.timescale = vid_u32_be(bytes, p0 + 20)
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos + 4, "stsd") {
+            if p0 + 16 <= p1 {
+                let entry_start = p0 + 8
+                let entry_size = vid_u32_be(bytes, entry_start)
+                if entry_size >= 36 && entry_start + 36 <= p1 {
+                    if vid_fourcc_eq(bytes, entry_start + 4, "raw ")
+                        || vid_fourcc_eq(bytes, entry_start + 4, "RGB ")
+                    {
+                        trk.is_raw_rgb = true
+                    }
+                    trk.width = vid_u16_be(bytes, entry_start + 32)
+                    trk.height = vid_u16_be(bytes, entry_start + 34)
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos + 4, "stts") {
+            if p0 + 16 <= p1 {
+                let cnt = vid_u32_be(bytes, p0 + 4)
+                if cnt > 0 {
+                    trk.sample_delta = vid_u32_be(bytes, p0 + 12)
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos + 4, "stsz") {
+            if p0 + 12 <= p1 {
+                let uniform = vid_u32_be(bytes, p0 + 4)
+                let cnt = vid_u32_be(bytes, p0 + 8)
+                if cnt > limits.max_elements { fail .BadFormat }
+                trk.uniform_sample_size = uniform
+                trk.sample_count = cnt
+                trk.sample_sizes = Vec.new()
+                if uniform == 0 {
+                    if p0 + 12 + cnt * 4 > p1 { fail .BadFormat }
+                    for i in 0..cnt {
+                        trk.sample_sizes.push(vid_u32_be(bytes, p0 + 12 + i * 4))
+                    }
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos + 4, "stsc") {
+            if p0 + 8 <= p1 {
+                let cnt = vid_u32_be(bytes, p0 + 4)
+                if cnt > limits.max_elements || p0 + 8 + cnt * 12 > p1 { fail .BadFormat }
+                trk.stsc = Vec.new()
+                for i in 0..cnt {
+                    let e = p0 + 8 + i * 12
+                    trk.stsc.push(Mp4StscEntry {
+                        first_chunk: vid_u32_be(bytes, e),
+                        samples_per_chunk: vid_u32_be(bytes, e + 4),
+                    })
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos + 4, "stco") {
+            if p0 + 8 <= p1 {
+                let cnt = vid_u32_be(bytes, p0 + 4)
+                if cnt > limits.max_elements || p0 + 8 + cnt * 4 > p1 { fail .BadFormat }
+                trk.chunk_offsets = Vec.new()
+                for i in 0..cnt {
+                    trk.chunk_offsets.push(vid_u32_be(bytes, p0 + 8 + i * 4))
+                }
+            }
+        } else if vid_fourcc_eq(bytes, pos + 4, "co64") {
+            if p0 + 8 <= p1 {
+                let cnt = vid_u32_be(bytes, p0 + 4)
+                if cnt > limits.max_elements || p0 + 8 + cnt * 8 > p1 { fail .BadFormat }
+                trk.chunk_offsets = Vec.new()
+                for i in 0..cnt {
+                    trk.chunk_offsets.push(vid_u64_be(bytes, p0 + 8 + i * 8))
+                }
+            }
+        }
+        pos = p1
+    }
+}
+
+priv fn vid_mp4_find_video_track(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+    limits: ParserLimits,
+) -> Option<Mp4TrackInfo> fails { Error } {
+    limits.check_depth(depth)?
+    let pos = start
+    while pos + 8 <= end {
+        let size32 = vid_u32_be(bytes, pos)
+        let hdr_len: u64 = 8
+        let box_size = if size32 == 0 {
+            end - pos
+        } else if size32 == 1 {
+            if pos + 16 > end { fail .BadFormat }
+            hdr_len = 16
+            vid_u64_be(bytes, pos + 8)
+        } else {
+            size32
+        }
+        if box_size < hdr_len || pos + box_size > end { fail .BadFormat }
+        let p0 = pos + hdr_len
+        let p1 = pos + box_size
+        if vid_fourcc_eq(bytes, pos + 4, "moov") {
+            let found = vid_mp4_find_video_track(bytes, p0, p1, depth + 1, limits)?
+            if found is .Some(_) { return found }
+        } else if vid_fourcc_eq(bytes, pos + 4, "trak") {
+            let trk = Mp4TrackInfo.empty()
+            vid_mp4_walk_trak(bytes, p0, p1, depth + 1, limits, mut trk)?
+            if trk.is_video && trk.sample_count > 0 && trk.chunk_offsets.len() > 0 {
+                return .Some(trk)
+            }
+        }
+        pos = p1
+    }
+    .None
+}
+
+/// Decodes an MP4 / ISO-BMFF container containing MJPEG or uncompressed RGB frames into a
+/// `VideoClip` (`[T, H, W, C]`).
+pub fn decode_mp4(bytes: [u8]) -> VideoClip fails { Error } {
+    decode_mp4_limited(bytes, ParserLimits.default())?
+}
+
+/// Decodes an MP4 / ISO-BMFF container while enforcing `ParserLimits`.
+pub fn decode_mp4_limited(bytes: [u8], limits: ParserLimits) -> VideoClip fails { Error } {
+    limits.check_input(bytes.len())?
+    if bytes.len() < 16 { fail .BadFormat }
+    let trk_opt = vid_mp4_find_video_track(bytes, 0, bytes.len(), 0, limits)?
+    let trk = match trk_opt {
+        .Some(t) => t,
+        .None => fail .BadFormat,
+    }
+    let fps: f32 = if trk.timescale > 0 && trk.sample_delta > 0 {
+        (trk.timescale.to_f64() / trk.sample_delta.to_f64()).to_f32()
+    } else {
+        30.0f32
+    }
+    // Expand chunk offsets and sample-to-chunk runs into per-sample (offset, size)
+    let flat: Vec<f32> = Vec.new()
+    let num_frames: u64 = 0
+    let out_h: u64 = 0
+    let out_w: u64 = 0
+    let out_c: u64 = 0
+    let sample_idx: u64 = 0
+    let num_chunks = trk.chunk_offsets.len()
+    let stsc_idx: u64 = 0
+    let spc: u64 = 1
+    for ci in 0..num_chunks {
+        let chunk_num_1 = ci + 1
+        while stsc_idx < trk.stsc.len() && trk.stsc[stsc_idx].first_chunk <= chunk_num_1 {
+            spc = trk.stsc[stsc_idx].samples_per_chunk
+            stsc_idx += 1
+        }
+        let off = trk.chunk_offsets[ci]
+        for _ in 0..spc {
+            if sample_idx >= trk.sample_count { break }
+            let sz = if trk.uniform_sample_size > 0 {
+                trk.uniform_sample_size
+            } else if sample_idx < trk.sample_sizes.len() {
+                trk.sample_sizes[sample_idx]
+            } else {
+                fail .BadFormat
+            }
+            if off + sz > bytes.len() { fail .BadFormat }
+            let sample = bytes[off..(off + sz)]
+            if sample.len() >= 2 && sample[0] == 0xFFu8 && sample[1] == 0xD8u8 {
+                let img = decode_jpeg_limited(sample, limits)?
+                let sh = img.shape()
+                if num_frames == 0 {
+                    out_h = sh[0]
+                    out_w = sh[1]
+                    out_c = sh[2]
+                } else if sh[0] != out_h || sh[1] != out_w || sh[2] != out_c {
+                    fail .IncompatibleShapes
+                }
+                num_frames += 1
+                let _ = limits.checked_shape_elements([num_frames, out_h, out_w, out_c])?
+                let d = img.data()
+                for v in d { flat.push(v) }
+            } else if trk.is_raw_rgb && trk.width > 0 && trk.height > 0 {
+                let _ = limits.check_pixels(trk.width, trk.height)?
+                let needed = trk.width * trk.height * 3
+                if sample.len() < needed { fail .BadFormat }
+                if num_frames == 0 {
+                    out_h = trk.height
+                    out_w = trk.width
+                    out_c = 3
+                }
+                num_frames += 1
+                let _ = limits.checked_shape_elements([num_frames, out_h, out_w, out_c])?
+                for i in 0..needed { flat.push(sample[i].to_f32() / 255.0f32) }
+            } else {
+                // Unknown compressed video sample (e.g. non-JPEG codec)
+                fail .BadFormat
+            }
+            off += sz
+            sample_idx += 1
+        }
+    }
+    vid_stack_frames(move flat, num_frames, out_h, out_w, out_c, fps, limits)?
+}
+
+priv fn vid_mp4_box(fourcc: str, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + payload.len())
+    vid_push_u32_be(mut out, 8 + payload.len())
+    vid_push_fourcc(mut out, fourcc)
+    for b in payload { out.push(b) }
+    out
+}
+
+priv fn vid_mp4_full_box(fourcc: str, version: u8, flags: u64, payload: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(4 + payload.len())
+    body.push(version)
+    body.push(((flags >> 16) & 0xFF).to_u8())
+    body.push(((flags >> 8) & 0xFF).to_u8())
+    body.push((flags & 0xFF).to_u8())
+    for b in payload { body.push(b) }
+    vid_mp4_box(fourcc, body)
+}
+
+/// Encodes a `[T, H, W, C]` (`C = 1` or `3`) video tensor into an ISO-BMFF MP4 container
+/// storing MJPEG frames (`ftyp` + `mdat` + `moov`).
+pub fn encode_mp4_mjpeg(frames: Tensor, fps: f32, quality: u64) -> Vec<u8> fails { Error } {
+    let sh = frames.shape()
+    if sh.len() != 4 { fail .IncompatibleShapes }
+    let t = sh[0]
+    let h = sh[1]
+    let w = sh[2]
+    let c = sh[3]
+    if t == 0 { fail .BadFormat }
+    let frame_elems = h * w * c
+    let data = frames.data()
+    let jpegs: Vec<Vec<u8>> = Vec.with_capacity(t)
+    for f in 0..t {
+        let base = f * frame_elems
+        let fdata: Vec<f32> = Vec.with_capacity(frame_elems)
+        for i in 0..frame_elems { fdata.push(data[base + i]) }
+        let img = Tensor.from_vec([h, w, c], move fdata)?
+        jpegs.push(encode_jpeg(img, quality.to_u8())?)
+    }
+    // ftyp box (20 bytes)
+    let ftyp_body: Vec<u8> = Vec.new()
+    vid_push_fourcc(mut ftyp_body, "isom")
+    vid_push_u32_be(mut ftyp_body, 0x200)
+    vid_push_fourcc(mut ftyp_body, "isom")
+    vid_push_fourcc(mut ftyp_body, "mp41")
+    let ftyp = vid_mp4_box("ftyp", ftyp_body)
+    // mdat starts immediately after ftyp; first sample payload starts at ftyp.len() + 8
+    let mdat_payload: Vec<u8> = Vec.new()
+    let chunk_offsets: Vec<u64> = Vec.with_capacity(t)
+    let base_off = ftyp.len() + 8
+    for jpg in jpegs {
+        chunk_offsets.push(base_off + mdat_payload.len())
+        for b in jpg { mdat_payload.push(b) }
+    }
+    let mdat = vid_mp4_box("mdat", mdat_payload)
+
+    let timescale: u64 = 1000
+    let delta: u64 = if fps > 0.0f32 { (1000.0f32 / fps + 0.5f32).to_u64() } else { 33 }
+    let duration = delta * t
+
+    // mvhd
+    let mvhd_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut mvhd_p, 0) // creation
+    vid_push_u32_be(mut mvhd_p, 0) // mod
+    vid_push_u32_be(mut mvhd_p, timescale)
+    vid_push_u32_be(mut mvhd_p, duration)
+    vid_push_u32_be(mut mvhd_p, 0x00010000) // rate 1.0
+    vid_push_u16_be(mut mvhd_p, 0x0100) // volume 1.0
+    for _ in 0..10u64 { mvhd_p.push(0u8) }
+    // unity matrix (9 x u32)
+    vid_push_u32_be(mut mvhd_p, 0x00010000)
+    vid_push_u32_be(mut mvhd_p, 0)
+    vid_push_u32_be(mut mvhd_p, 0)
+    vid_push_u32_be(mut mvhd_p, 0)
+    vid_push_u32_be(mut mvhd_p, 0x00010000)
+    vid_push_u32_be(mut mvhd_p, 0)
+    vid_push_u32_be(mut mvhd_p, 0)
+    vid_push_u32_be(mut mvhd_p, 0)
+    vid_push_u32_be(mut mvhd_p, 0x40000000)
+    for _ in 0..6u64 { vid_push_u32_be(mut mvhd_p, 0) }
+    vid_push_u32_be(mut mvhd_p, 2) // next_track_id
+    let mvhd = vid_mp4_full_box("mvhd", 0u8, 0, mvhd_p)
+
+    // tkhd
+    let tkhd_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 1) // track id
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, duration)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u16_be(mut tkhd_p, 0)
+    vid_push_u16_be(mut tkhd_p, 0)
+    vid_push_u16_be(mut tkhd_p, 0)
+    vid_push_u16_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0x00010000)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0x00010000)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0)
+    vid_push_u32_be(mut tkhd_p, 0x40000000)
+    vid_push_u32_be(mut tkhd_p, w << 16)
+    vid_push_u32_be(mut tkhd_p, h << 16)
+    let tkhd = vid_mp4_full_box("tkhd", 0u8, 3, tkhd_p)
+
+    // mdhd
+    let mdhd_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut mdhd_p, 0)
+    vid_push_u32_be(mut mdhd_p, 0)
+    vid_push_u32_be(mut mdhd_p, timescale)
+    vid_push_u32_be(mut mdhd_p, duration)
+    vid_push_u16_be(mut mdhd_p, 0x55C4)
+    vid_push_u16_be(mut mdhd_p, 0)
+    let mdhd = vid_mp4_full_box("mdhd", 0u8, 0, mdhd_p)
+
+    // hdlr
+    let hdlr_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut hdlr_p, 0)
+    vid_push_fourcc(mut hdlr_p, "vide")
+    for _ in 0..3u64 { vid_push_u32_be(mut hdlr_p, 0) }
+    hdlr_p.push(0u8)
+    let hdlr = vid_mp4_full_box("hdlr", 0u8, 0, hdlr_p)
+
+    // stsd (1 entry: jpeg visual sample entry, 86 bytes)
+    let entry_p: Vec<u8> = Vec.new()
+    for _ in 0..6u64 { entry_p.push(0u8) }
+    vid_push_u16_be(mut entry_p, 1) // data_ref_index
+    for _ in 0..16u64 { entry_p.push(0u8) }
+    vid_push_u16_be(mut entry_p, w)
+    vid_push_u16_be(mut entry_p, h)
+    vid_push_u32_be(mut entry_p, 0x00480000) // 72 dpi
+    vid_push_u32_be(mut entry_p, 0x00480000)
+    vid_push_u32_be(mut entry_p, 0)
+    vid_push_u16_be(mut entry_p, 1) // frame count
+    for _ in 0..32u64 { entry_p.push(0u8) }
+    vid_push_u16_be(mut entry_p, 24)
+    vid_push_u16_be(mut entry_p, 0xFFFF)
+    let jpeg_entry = vid_mp4_box("jpeg", entry_p)
+    let stsd_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut stsd_p, 1)
+    for b in jpeg_entry { stsd_p.push(b) }
+    let stsd = vid_mp4_full_box("stsd", 0u8, 0, stsd_p)
+
+    // stts
+    let stts_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut stts_p, 1)
+    vid_push_u32_be(mut stts_p, t)
+    vid_push_u32_be(mut stts_p, delta)
+    let stts = vid_mp4_full_box("stts", 0u8, 0, stts_p)
+
+    // stsc (1 sample per chunk)
+    let stsc_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut stsc_p, 1)
+    vid_push_u32_be(mut stsc_p, 1)
+    vid_push_u32_be(mut stsc_p, 1)
+    vid_push_u32_be(mut stsc_p, 1)
+    let stsc = vid_mp4_full_box("stsc", 0u8, 0, stsc_p)
+
+    // stsz
+    let stsz_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut stsz_p, 0)
+    vid_push_u32_be(mut stsz_p, t)
+    for jpg in jpegs { vid_push_u32_be(mut stsz_p, jpg.len()) }
+    let stsz = vid_mp4_full_box("stsz", 0u8, 0, stsz_p)
+
+    // stco
+    let stco_p: Vec<u8> = Vec.new()
+    vid_push_u32_be(mut stco_p, t)
+    for off in chunk_offsets { vid_push_u32_be(mut stco_p, off) }
+    let stco = vid_mp4_full_box("stco", 0u8, 0, stco_p)
+
+    let stbl_body: Vec<u8> = Vec.new()
+    for b in stsd { stbl_body.push(b) }
+    for b in stts { stbl_body.push(b) }
+    for b in stsc { stbl_body.push(b) }
+    for b in stsz { stbl_body.push(b) }
+    for b in stco { stbl_body.push(b) }
+    let stbl = vid_mp4_box("stbl", stbl_body)
+    let minf = vid_mp4_box("minf", stbl)
+    let mdia_body: Vec<u8> = Vec.new()
+    for b in mdhd { mdia_body.push(b) }
+    for b in hdlr { mdia_body.push(b) }
+    for b in minf { mdia_body.push(b) }
+    let mdia = vid_mp4_box("mdia", mdia_body)
+    let trak_body: Vec<u8> = Vec.new()
+    for b in tkhd { trak_body.push(b) }
+    for b in mdia { trak_body.push(b) }
+    let trak = vid_mp4_box("trak", trak_body)
+    let moov_body: Vec<u8> = Vec.new()
+    for b in mvhd { moov_body.push(b) }
+    for b in trak { moov_body.push(b) }
+    let moov = vid_mp4_box("moov", moov_body)
+
+    let out: Vec<u8> = Vec.with_capacity(ftyp.len() + mdat.len() + moov.len())
+    for b in ftyp { out.push(b) }
+    for b in mdat { out.push(b) }
+    for b in moov { out.push(b) }
+    out
+}
+
+/// Auto-detects video container format (AVI, MP4/ISO-BMFF, animated GIF, or MJPEG) and decodes
+/// into a `VideoClip` (`[T, H, W, C]`).
+pub fn decode_video(bytes: [u8]) -> VideoClip fails { Error } {
+    decode_video_limited(bytes, ParserLimits.default())?
+}
+
+/// Auto-detects video container format and decodes into a `VideoClip` while enforcing
+/// `ParserLimits`.
+pub fn decode_video_limited(bytes: [u8], limits: ParserLimits) -> VideoClip fails { Error } {
+    limits.check_input(bytes.len())?
+    if bytes.len() >= 12 && vid_fourcc_eq(bytes, 0, "RIFF") && vid_fourcc_eq(bytes, 8, "AVI ") {
+        return decode_avi_limited(bytes, limits)?
+    }
+    if bytes.len() >= 12
+        && (vid_fourcc_eq(bytes, 4, "ftyp")
+            || vid_fourcc_eq(bytes, 4, "moov")
+            || vid_fourcc_eq(bytes, 4, "mdat")
+            || vid_fourcc_eq(bytes, 4, "free"))
+    {
+        return decode_mp4_limited(bytes, limits)?
+    }
+    if bytes.len() >= 6 && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 {
+        let frames = decode_gif_frames_limited(bytes, limits)?
+        let height = frames.shape()[1]
+        let width = frames.shape()[2]
+        let channels = frames.shape()[3]
+        return VideoClip {
+            frames: move frames,
+            fps: 10.0f32,
+            width,
+            height,
+            channels,
+        }
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
+        return decode_mjpeg_limited(bytes, limits)?
+    }
+    fail .BadFormat
+}
