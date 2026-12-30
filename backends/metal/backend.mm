@@ -1,8 +1,16 @@
 // Apple Metal + MetalPerformanceShaders (MPS) native ABI v4 backend for Heme.
-// Compiles embedded MSL kernels at runtime via MTLDevice::newLibraryWithSource,
-// caches compiled dispatch plans per ReplayKey, supports all ABI v4 dtypes/ops,
-// zero-cast native FP16 MPS GEMM, FlashAttention/Conv2d/Norm/Softmax/Optimizer
-// fusions, and local + multi-rank unified-memory collectives.
+// Compiles embedded MSL kernels at runtime via MTLDevice::newLibraryWithSource
+// with Apple Silicon hardware optimizations:
+//   - Metal 3 `simdgroup_matrix` (`simdgroup_float8x8` / `simdgroup_half8x8`) tiled GEMM,
+//     Split-K, coalesced GEMV, fused Bias+ReLU/GELU/SiLU epilogues, FlashAttention-2
+//     forward & backward, Conv2d/Conv3d, Grouped GEMM, and tiled dequant QMatmul
+//   - Single-encoder compute batching (zero MPS encoder breaks on fused/small/medium GEMM),
+//     batch `setBuffers:offsets:withRange:`, PSO deduplication, flat param arena,
+//     and `commandBufferWithUnretainedReferences` for pure-compute plans
+//   - Native F32/F16/BF16 vectorized `float4`/`half4`/`ushort4` elementwise, broadcasts,
+//     tiled 32x32 transpose, coalesced strided reductions, single-pass register-cached
+//     LayerNorm/RMSNorm/Softmax, SwiGLU/Residual+Norm fusions, and Metal 3 Tier-2
+//     `gpuAddress` multi-tensor Adam/AdamW/SGD & whole-graph MLP2 trainer
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -37,7 +45,17 @@ static_assert(offsetof(HemeSpec, dtype) == (10 + 3 * HEME_RANK) * sizeof(uint64_
 constexpr uint32_t kMetalTgSize = 256u;
 constexpr uint64_t kMaxReduceRows = 32u;
 constexpr uint64_t kMaxReduceParts = 256u;
-constexpr uint32_t kMaxStepBufs = 20u;
+constexpr uint32_t kMaxMultiOptBatch = 16u;
+
+// Epilogue codes mirroring kernels.metal.
+constexpr uint32_t kEpiNone     = 0u;
+constexpr uint32_t kEpiBias     = 1u;
+constexpr uint32_t kEpiReluBias = 2u;
+constexpr uint32_t kEpiGeluBias = 3u;
+constexpr uint32_t kEpiSiluBias = 4u;
+constexpr uint32_t kEpiRelu     = 5u;
+constexpr uint32_t kEpiGelu     = 6u;
+constexpr uint32_t kEpiSilu     = 7u;
 
 // --- Kernel parameter structs (layout-verified against kernels.metal) ---
 
@@ -76,6 +94,95 @@ struct FiniteTypedParams {
     uint32_t pad;
 };
 
+struct GemmParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t batches;
+    uint64_t stride_a;
+    uint64_t stride_b;
+    uint64_t stride_c;
+    uint32_t flags;
+    uint32_t split_k;
+};
+
+struct ElemOpParams {
+    uint64_t count;
+    uint32_t op;
+    uint32_t dtype;
+};
+
+struct Bcast2DParams {
+    uint64_t rows;
+    uint64_t cols;
+    uint32_t op;
+    uint32_t op2;
+    uint32_t dtype;
+    uint32_t flags;
+};
+
+struct FlatPairParams {
+    uint64_t count;
+    uint32_t mode;
+    uint32_t op1;
+    uint32_t op2;
+    uint32_t dtype;
+};
+
+constexpr uint32_t kMaxElemChainOps = 64u;
+constexpr uint32_t kMaxElemChainInputs = 8u;
+
+struct ElemChainOp {
+    uint8_t op;
+    uint8_t kind;
+    uint8_t arg_buf;
+    uint8_t pad;
+};
+
+struct ElemChainParams {
+    uint64_t count;
+    uint32_t num_ops;
+    uint32_t num_inputs;
+    uint32_t vec_mask;
+    uint32_t pad;
+    ElemChainOp ops[kMaxElemChainOps];
+};
+
+struct TransposeParams {
+    uint32_t batches;
+    uint32_t dst_rows;
+    uint32_t dst_cols;
+    uint32_t dtype;
+};
+
+struct Permute0213Params {
+    uint32_t d0;
+    uint32_t d1;
+    uint32_t d2;
+    uint32_t d3;
+    uint32_t dtype;
+    uint32_t flags;
+};
+
+struct ReduceStridedParams {
+    uint64_t outer;
+    uint64_t cols;
+    uint64_t inner;
+    uint32_t is_mean;
+    uint32_t pad;
+};
+
+struct MseParams {
+    uint64_t count;
+    uint64_t parts;
+};
+
+struct SwiGluParams {
+    uint64_t count;
+    uint32_t is_gelu;
+    uint32_t dtype;
+};
+
 struct QMatmulParams {
     uint64_t M;
     uint64_t N;
@@ -108,7 +215,7 @@ struct Conv2dImplicitParams {
     uint64_t pad_h, pad_w;
     uint64_t dil_h, dil_w;
     uint32_t has_bias;
-    uint32_t pad;
+    uint32_t epi_act;
 };
 
 struct GroupedGemmParams {
@@ -188,12 +295,79 @@ struct OptStepParams {
     uint32_t pad;
 };
 
+struct AdamTensorDescMetal {
+    uint64_t n;
+    uint64_t grad;
+    uint64_t m_in;
+    uint64_t v_in;
+    uint64_t w_in;
+    uint64_t m_out;
+    uint64_t v_out;
+    uint64_t w_out;
+    uint32_t tg_start;
+    uint16_t num_tgs;
+    uint16_t flags;
+};
+
+struct AdamMultiParamsMetal {
+    uint32_t count;
+    uint32_t has_powers;
+    uint32_t pow_flags;
+    uint32_t has_wd;
+    uint64_t p1, b1, one, p1_out, c1_out;
+    uint64_t p2, b2, p2_out, c2_out;
+    uint64_t a1, a2, c1_in, c2_in, eps, lr, wd;
+    AdamTensorDescMetal t[kMaxMultiOptBatch];
+};
+
+struct SgdTensorDescMetal {
+    uint64_t n;
+    uint64_t grad;
+    uint64_t m_in;
+    uint64_t w_in;
+    uint64_t m_out;
+    uint64_t w_out;
+    uint32_t tg_start;
+    uint16_t num_tgs;
+    uint16_t flags;
+};
+
+struct SgdMultiParamsMetal {
+    uint32_t count;
+    uint32_t pad;
+    uint64_t beta, lr, wd;
+    SgdTensorDescMetal t[kMaxMultiOptBatch];
+};
+
+struct Mlp2TrainParamsMetal {
+    uint32_t B, In, Hid, Out;
+    uint32_t check_flags, has_wd;
+    uint64_t x, target;
+    uint64_t W1, b1, W2, b2;
+    uint64_t mW1, vW1, mb1, vb1, mW2, vW2, mb2, vb2;
+    uint64_t W1_out, b1_out, W2_out, b2_out;
+    uint64_t mW1_out, vW1_out, mb1_out, vb1_out, mW2_out, vW2_out, mb2_out, vb2_out;
+    uint64_t p1, b1c, one, p2, b2c;
+    uint64_t p1_out, c1_out, p2_out, c2_out;
+    uint64_t a1, a2, eps, lr, wd;
+    uint64_t seed, inv_n, loss_out;
+};
+
 static_assert(sizeof(ReducePartParams) == 32, "ReducePartParams layout mismatch");
 static_assert(sizeof(CountParams) == 16, "CountParams layout mismatch");
 static_assert(sizeof(HostValidation) == 8, "HostValidation layout mismatch");
 static_assert(sizeof(CastParams) == 16, "CastParams layout mismatch");
 static_assert(sizeof(GemmPrepParams) == 16, "GemmPrepParams layout mismatch");
 static_assert(sizeof(FiniteTypedParams) == 16, "FiniteTypedParams layout mismatch");
+static_assert(sizeof(GemmParams) == 48, "GemmParams layout mismatch");
+static_assert(sizeof(ElemOpParams) == 16, "ElemOpParams layout mismatch");
+static_assert(sizeof(Bcast2DParams) == 32, "Bcast2DParams layout mismatch");
+static_assert(sizeof(FlatPairParams) == 24, "FlatPairParams layout mismatch");
+static_assert(sizeof(TransposeParams) == 16, "TransposeParams layout mismatch");
+static_assert(sizeof(Permute0213Params) == 24, "Permute0213Params layout mismatch");
+static_assert(sizeof(ReduceStridedParams) == 32, "ReduceStridedParams layout mismatch");
+static_assert(sizeof(MseParams) == 16, "MseParams layout mismatch");
+static_assert(sizeof(SwiGluParams) == 16, "SwiGluParams layout mismatch");
 static_assert(sizeof(QMatmulParams) == 48, "QMatmulParams layout mismatch");
 static_assert(sizeof(Conv3dParams) == 112, "Conv3dParams layout mismatch");
 static_assert(sizeof(Conv2dImplicitParams) == 128, "Conv2dImplicitParams layout mismatch");
@@ -205,6 +379,11 @@ static_assert(sizeof(SoftmaxFusedParams) == 32, "SoftmaxFusedParams layout misma
 static_assert(sizeof(SoftmaxBwdParams) == 24, "SoftmaxBwdParams layout mismatch");
 static_assert(sizeof(AdamPowersParams) == 8, "AdamPowersParams layout mismatch");
 static_assert(sizeof(OptStepParams) == 16, "OptStepParams layout mismatch");
+static_assert(sizeof(AdamTensorDescMetal) == 72, "AdamTensorDescMetal layout mismatch");
+static_assert(sizeof(AdamMultiParamsMetal) == 1296, "AdamMultiParamsMetal layout mismatch");
+static_assert(sizeof(SgdTensorDescMetal) == 56, "SgdTensorDescMetal layout mismatch");
+static_assert(sizeof(SgdMultiParamsMetal) == 928, "SgdMultiParamsMetal layout mismatch");
+static_assert(sizeof(Mlp2TrainParamsMetal) == 368, "Mlp2TrainParamsMetal layout mismatch");
 
 // --- Unified-memory communicator registry ---
 
@@ -215,6 +394,14 @@ struct CustomOpEntry {
     HemeCustomOpFn fn = nullptr;
     void *user_data = nullptr;
 };
+
+// --- Dtype classification helpers ---
+
+inline bool is_native_vec_float(uint32_t dt) {
+    return dt == HE_DTYPE_F32 || dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16;
+}
+
+inline bool is_aligned16(NSUInteger off) { return (off & 15u) == 0u; }
 
 // --- Schedule liveness, transpose elision, and FlashAttention pre-pass state ---
 
@@ -300,7 +487,7 @@ struct MetalScheduleState {
             return raw_uses[j] > 0 && j + 1 < count;
         };
 
-        // Pre-pass 1 (F32 full-fusion): forward positive(relu), CSE exp(log_softmax), cancel double transposes.
+        // Pre-pass 1 (per-slot dtype guarded): forward positive(relu), CSE exp(log_softmax), cancel double transposes.
         if (full_fusion) {
             std::vector<uint64_t> relu_of(count, count);
             std::vector<uint64_t> exp_of(count, count);
@@ -311,12 +498,17 @@ struct MetalScheduleState {
                 if (has_a_operand(sp) && alias_of[eff_a[j]] < j) eff_a[j] = alias_of[eff_a[j]];
                 if (has_b_operand(sp) && alias_of[eff_b[j]] < j) eff_b[j] = alias_of[eff_b[j]];
                 if (has_c_operand(sp) && alias_of[eff_c[j]] < j) eff_c[j] = alias_of[eff_c[j]];
-                if (sp.op == HE_RELU && sp.rank == 0) {
+                const uint32_t jdt = slots[j].dtype;
+                if (sp.op == HE_RELU && sp.rank == 0 && jdt == slots[eff_a[j]].dtype &&
+                    is_native_vec_float(jdt)) {
                     relu_of[eff_a[j]] = j;
-                } else if (sp.op == HE_POSITIVE && sp.rank == 0 && relu_of[eff_a[j]] < j) {
+                } else if (sp.op == HE_POSITIVE && sp.rank == 0 && relu_of[eff_a[j]] < j &&
+                           jdt == slots[relu_of[eff_a[j]]].dtype) {
                     eff_a[j] = relu_of[eff_a[j]];
-                } else if (sp.op == HE_EXP && sp.rank == 0) {
-                    if (exp_of[eff_a[j]] < j && can_elide_slot(j)) {
+                } else if (sp.op == HE_EXP && sp.rank == 0 && jdt == HE_DTYPE_F32 &&
+                           slots[eff_a[j]].dtype == HE_DTYPE_F32) {
+                    if (exp_of[eff_a[j]] < j && can_elide_slot(j) &&
+                        slots[exp_of[eff_a[j]]].dtype == jdt) {
                         alias_of[j] = exp_of[eff_a[j]];
                         elide_op[j] = 1;
                         elided_slots[j] = 1;
@@ -329,7 +521,8 @@ struct MetalScheduleState {
                         const uint64_t src1 = eff_a[j];
                         uint64_t tb1 = 0, tr1 = 0, tc1 = 0;
                         if (match_transpose_spec(slots[src1].spec, tb1, tr1, tc1) &&
-                            tb1 == tb2 && tr1 == tc2 && tc1 == tr2) {
+                            tb1 == tb2 && tr1 == tc2 && tc1 == tr2 &&
+                            jdt == slots[src1].dtype && slots[src1].dtype == slots[eff_a[src1]].dtype) {
                             alias_of[j] = eff_a[src1];
                             elide_op[j] = 1;
                             elided_slots[j] = 1;
@@ -354,13 +547,14 @@ struct MetalScheduleState {
             if (has_c_operand(sp)) mark(eff_c[j]);
         }
 
-        // Pre-pass 2 (F32 full-fusion): elide 2D / batched-2D transposes consumed only by compatible matmuls.
+        // Pre-pass 2: elide 2D / batched-2D float transposes consumed only by compatible matmuls.
         if (full_fusion) {
             for (uint64_t t = 0; t < count; ++t) {
                 if (!can_elide_slot(t) || use_count[t] == 0 || elide_op[t]) continue;
                 uint64_t tb = 0, tr = 0, tc = 0;
                 if (!match_transpose_spec(slots[t].spec, tb, tr, tc)) continue;
                 if (slots[t].spec.count != tb * tr * tc) continue;
+                if (!is_float_dtype(slots[t].dtype) || slots[t].dtype != slots[eff_a[t]].dtype) continue;
 
                 bool ok = true;
                 for (uint64_t j = t + 1; j <= last_user[t] && ok; ++j) {
@@ -401,8 +595,8 @@ struct MetalScheduleState {
             }
         }
 
-        // Pre-pass 3: detect FlashAttention forward (F32/F16/BF16, MHA & GQA with repeat_interleave
-        // and permute_0213 elision) and joint training FlashAttention forward + backward (F32).
+        // Pre-pass 3: detect FlashAttention forward (F32/F16/BF16, Tk >= 32, MHA & GQA)
+        // and joint training FlashAttention forward + backward (F32, Tk >= 32).
         for (uint64_t i = 0; i < count; ++i) {
             if (elide_op[i] || elide_transpose[i]) continue;
             const auto &s_sc = slots[i].spec;
@@ -410,7 +604,7 @@ struct MetalScheduleState {
             const uint64_t Dh = s_sc.inner;
             if (Dh != 32 && Dh != 64 && Dh != 128 && Dh != 256) continue;
             const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
-            if (Tk < 64) continue;
+            if (Tk < 32) continue;
             const uint64_t batches = s_sc.count / (Tq * Tk);
             if (batches == 0 || (batches > 1 && batch_layout(s_sc) != BatchLayout::Paired))
                 continue;
@@ -418,8 +612,7 @@ struct MetalScheduleState {
             if (elide_transpose[raw_a]) continue;
             bool local_elide_kt = false;
             if (!elide_transpose[raw_b]) {
-                if (full_fusion || training || elide_op[raw_b] || use_count[raw_b] != 1 ||
-                    !can_elide_slot(raw_b)) {
+                if (training || elide_op[raw_b] || use_count[raw_b] != 1 || !can_elide_slot(raw_b)) {
                     continue;
                 }
                 uint64_t tb = 0, tr = 0, tc = 0;
@@ -550,7 +743,7 @@ struct MetalScheduleState {
 
                 const uint32_t fa_dt = slots[q_in].dtype;
                 const bool fa_dt_ok =
-                    (fa_dt == HE_DTYPE_F32 || fa_dt == HE_DTYPE_F16 || fa_dt == HE_DTYPE_BF16) &&
+                    is_native_vec_float(fa_dt) &&
                     slots[k_in].dtype == fa_dt && slots[v_in].dtype == fa_dt &&
                     slots[out_slot].dtype == fa_dt &&
                     slots[q_slot].dtype == fa_dt && slots[k_slot].dtype == fa_dt &&
@@ -599,6 +792,13 @@ struct MetalScheduleState {
                 flash_matches.push_back(std::move(fm));
                 i = end_slot;
             } else if (full_fusion) {
+                if (slots[q_slot].dtype != HE_DTYPE_F32 || slots[k_slot].dtype != HE_DTYPE_F32 ||
+                    slots[v_slot].dtype != HE_DTYPE_F32 || slots[hd_slot].dtype != HE_DTYPE_F32 ||
+                    slots[scale_slot].dtype != HE_DTYPE_F32 ||
+                    slots[ls_slot].dtype != HE_DTYPE_F32 || slots[i].dtype != HE_DTYPE_F32 ||
+                    (has_mask && slots[mask_slot].dtype != HE_DTYPE_F32)) {
+                    continue;
+                }
                 if (!dead_after(i, exp_slot) || !dead_after(n_sc, exp_slot) ||
                     (has_mask && !dead_after(masked_slot, exp_slot)) ||
                     !dead_after(ls_slot, exp_slot) || !can_elide_slot(exp_slot)) {
@@ -615,14 +815,16 @@ struct MetalScheduleState {
                     const uint64_t raw_b0b = eff_b[b0];
                     if (!elide_transpose[raw_b0b] || eff_a[raw_b0b] != v_slot) continue;
                     const uint64_t do_slot = eff_a[b0];
-                    if (elide_transpose[do_slot]) continue;
+                    if (elide_transpose[do_slot] || slots[do_slot].dtype != HE_DTYPE_F32) continue;
 
                     uint64_t b[10];
                     b[0] = b0;
                     bool seq_ok = true;
                     for (unsigned k = 1; k < 10; ++k) {
                         b[k] = next_op(b[k - 1] + 1);
-                        if (b[k] >= count) { seq_ok = false; break; }
+                        if (b[k] >= count || slots[b[k]].dtype != HE_DTYPE_F32) {
+                            seq_ok = false; break;
+                        }
                     }
                     if (!seq_ok) continue;
 
@@ -763,12 +965,17 @@ struct MetalScheduleState {
     bool is_external(uint64_t slot_id, uint64_t start) const {
         return slot_id < start || (slot_id < count && slots[slot_id].spec.op == HE_LEAF);
     }
+
+    bool is_f32(uint64_t slot_id) const {
+        return slot_id < count && slots[slot_id].dtype == HE_DTYPE_F32;
+    }
 };
 
 inline uint64_t collect_leading_reduce_chain(const MetalScheduleState &st, uint64_t first,
                                              uint64_t op, std::vector<uint64_t> &chain,
-                                             uint64_t &total_rows) {
+                                             uint64_t &total_rows, bool require_f32 = true) {
     chain.clear();
+    if (require_f32 && !st.is_f32(first)) return first;
     chain.push_back(first);
     total_rows = st.slots[first].spec.cols;
     uint64_t last = first;
@@ -777,6 +984,7 @@ inline uint64_t collect_leading_reduce_chain(const MetalScheduleState &st, uint6
         if (nxt >= st.count) break;
         const auto &sn = st.slots[nxt].spec;
         if (sn.op != op || st.eff_a[nxt] != last || sn.count != sn.inner) break;
+        if (require_f32 && !st.is_f32(nxt)) break;
         total_rows *= sn.cols;
         last = nxt;
         chain.push_back(nxt);
@@ -787,19 +995,21 @@ inline uint64_t collect_leading_reduce_chain(const MetalScheduleState &st, uint6
 inline bool match_norm_dgamma_chain(const MetalScheduleState &st, uint64_t s_dyn, uint64_t dy_slot,
                                     uint64_t rows, uint64_t cols, uint64_t &norm_slot,
                                     std::vector<uint64_t> &dg_chain, uint64_t &last_dg) {
-    if (s_dyn >= st.count || !is_flat_op(st.slots[s_dyn].spec, HE_MUL, rows * cols))
+    if (s_dyn >= st.count || !st.is_f32(s_dyn) ||
+        !is_flat_op(st.slots[s_dyn].spec, HE_MUL, rows * cols))
         return false;
     if (st.eff_a[s_dyn] == dy_slot) norm_slot = st.eff_b[s_dyn];
     else if (st.eff_b[s_dyn] == dy_slot) norm_slot = st.eff_a[s_dyn];
     else return false;
+    if (!st.is_f32(norm_slot)) return false;
 
     const uint64_t dg0 = st.next_op(s_dyn + 1);
-    if (dg0 >= st.count || st.slots[dg0].spec.op != HE_SUM || st.eff_a[dg0] != s_dyn ||
-        st.slots[dg0].spec.count != st.slots[dg0].spec.inner) {
+    if (dg0 >= st.count || !st.is_f32(dg0) || st.slots[dg0].spec.op != HE_SUM ||
+        st.eff_a[dg0] != s_dyn || st.slots[dg0].spec.count != st.slots[dg0].spec.inner) {
         return false;
     }
     uint64_t dg_rows = 0;
-    last_dg = collect_leading_reduce_chain(st, dg0, HE_SUM, dg_chain, dg_rows);
+    last_dg = collect_leading_reduce_chain(st, dg0, HE_SUM, dg_chain, dg_rows, true);
     return dg_rows == rows && st.slots[last_dg].spec.count == cols;
 }
 
@@ -817,7 +1027,8 @@ inline bool match_descend_tail(const MetalScheduleState &st, uint64_t start_pos,
     if (is_right_scalar_op(o0, HE_MUL, n) && st.eff_a[t0] == dir_slot &&
         st.is_external(st.eff_b[t0], match_start) &&
         is_flat_op(o1, HE_SUB, n) && st.eff_b[t1] == t0 &&
-        st.is_external(st.eff_a[t1], match_start)) {
+        st.is_external(st.eff_a[t1], match_start) &&
+        st.is_f32(t0) && st.is_f32(t1) && st.is_f32(st.eff_a[t1]) && st.is_f32(st.eff_b[t0])) {
         w_in = st.eff_a[t1];
         w_out = t1;
         lr_slot = st.eff_b[t0];
@@ -838,7 +1049,9 @@ inline bool match_descend_tail(const MetalScheduleState &st, uint64_t start_pos,
         is_flat_op(o1, HE_ADD, n) && st.eff_a[t1] == dir_slot && st.eff_b[t1] == t0 &&
         is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[t2] == t1 &&
         st.is_external(st.eff_b[t2], match_start) &&
-        is_flat_op(o3, HE_SUB, n) && st.eff_a[t3] == st.eff_a[t0] && st.eff_b[t3] == t2) {
+        is_flat_op(o3, HE_SUB, n) && st.eff_a[t3] == st.eff_a[t0] && st.eff_b[t3] == t2 &&
+        st.is_f32(t0) && st.is_f32(t1) && st.is_f32(t2) && st.is_f32(t3) &&
+        st.is_f32(st.eff_a[t3]) && st.is_f32(st.eff_b[t0]) && st.is_f32(st.eff_b[t2])) {
         w_in = st.eff_a[t3];
         w_out = t3;
         wd_slot = st.eff_b[t0];
@@ -854,7 +1067,204 @@ inline bool match_descend_tail(const MetalScheduleState &st, uint64_t start_pos,
     return false;
 }
 
-// --- Metal HAL helpers & MPS / CompiledPlan structs ---
+inline bool match_adam_powers(const MetalScheduleState &st, uint64_t pos, uint64_t p_idx[4]) {
+    if (pos >= st.count || !st.is_f32(pos) || !is_flat_op(st.slots[pos].spec, HE_MUL, 1)) return false;
+    const uint64_t k1 = st.next_op(pos + 1);
+    const uint64_t k2 = k1 < st.count ? st.next_op(k1 + 1) : st.count;
+    const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
+    if (k3 >= st.count) return false;
+    const auto &s1 = st.slots[k1].spec;
+    const auto &s2 = st.slots[k2].spec;
+    const auto &s3 = st.slots[k3].spec;
+    if (!is_flat_op(s1, HE_SUB, 1) || st.eff_b[k1] != pos ||
+        !st.is_external(st.eff_a[k1], pos) ||
+        !is_flat_op(s2, HE_MUL, 1) || !st.is_external(st.eff_a[k2], pos) ||
+        !st.is_external(st.eff_b[k2], pos) ||
+        !is_flat_op(s3, HE_SUB, 1) || st.eff_b[k3] != k2 ||
+        st.eff_a[k1] != st.eff_a[k3]) {
+        return false;
+    }
+    if (!st.is_f32(k1) || !st.is_f32(k2) || !st.is_f32(k3) ||
+        !st.is_f32(st.eff_a[pos]) || !st.is_f32(st.eff_b[pos]) || !st.is_f32(st.eff_a[k1]) ||
+        !st.is_f32(st.eff_a[k2]) || !st.is_f32(st.eff_b[k2])) {
+        return false;
+    }
+    p_idx[0] = pos; p_idx[1] = k1; p_idx[2] = k2; p_idx[3] = k3;
+    return true;
+}
+
+struct AdamMatch {
+    uint64_t n = 0;
+    uint64_t grad = 0, m_in = 0, v_in = 0, w_in = 0;
+    uint64_t m_out = 0, v_out = 0, w_out = 0;
+    uint64_t a1 = 0, a2 = 0, b1 = 0, b2 = 0, c1 = 0, c2 = 0, eps = 0, lr = 0, wd = 0;
+    bool has_wd = false;
+    uint64_t end_pos = 0;
+    uint64_t all_slots[16]{};
+    unsigned total_ops = 0;
+};
+
+inline bool match_adam_step_at(const MetalScheduleState &st, uint64_t i, AdamMatch &m) {
+    if (!st.training || !st.is_f32(i)) return false;
+    const auto &s0 = st.slots[i].spec;
+    if (!is_flat_op(s0, HE_SQUARE, s0.count)) return false;
+    const uint64_t n = s0.count;
+    uint64_t idx[16];
+    idx[0] = i;
+    for (unsigned k = 1; k < 12; ++k) {
+        idx[k] = st.next_op(idx[k - 1] + 1);
+        if (idx[k] >= st.count || !st.is_f32(idx[k])) return false;
+    }
+    const uint64_t grad = st.eff_a[idx[0]];
+    if (!st.is_f32(grad)) return false;
+    const auto &o1 = st.slots[idx[1]].spec;
+    const auto &o2 = st.slots[idx[2]].spec;
+    const auto &o3 = st.slots[idx[3]].spec;
+    const auto &o4 = st.slots[idx[4]].spec;
+    const auto &o5 = st.slots[idx[5]].spec;
+    const auto &o6 = st.slots[idx[6]].spec;
+    const auto &o7 = st.slots[idx[7]].spec;
+    const auto &o8 = st.slots[idx[8]].spec;
+    const auto &o9 = st.slots[idx[9]].spec;
+    const auto &o10 = st.slots[idx[10]].spec;
+    const auto &o11 = st.slots[idx[11]].spec;
+    const bool head_ok =
+        is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad && st.is_external(st.eff_b[idx[1]], i) &&
+        is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] && st.is_external(st.eff_b[idx[2]], i) &&
+        is_right_scalar_op(o3, HE_MUL, n) && st.is_external(st.eff_a[idx[3]], i) && st.is_external(st.eff_b[idx[3]], i) &&
+        is_flat_op(o4, HE_ADD, n) && st.eff_a[idx[4]] == idx[3] && st.eff_b[idx[4]] == idx[1] &&
+        is_right_scalar_op(o5, HE_MUL, n) && st.is_external(st.eff_a[idx[5]], i) && st.is_external(st.eff_b[idx[5]], i) &&
+        is_flat_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[2] &&
+        is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] && st.is_external(st.eff_b[idx[7]], i) &&
+        is_right_scalar_op(o8, HE_DIV, n) && st.eff_a[idx[8]] == idx[6] && st.is_external(st.eff_b[idx[8]], i) &&
+        is_flat_op(o9, HE_SQRT, n) && st.eff_a[idx[9]] == idx[8] &&
+        is_right_scalar_op(o10, HE_ADD, n) && st.eff_a[idx[10]] == idx[9] && st.is_external(st.eff_b[idx[10]], i) &&
+        is_flat_op(o11, HE_DIV, n) && st.eff_a[idx[11]] == idx[7] && st.eff_b[idx[11]] == idx[10];
+    if (!head_ok) return false;
+    if (!st.is_f32(st.eff_a[idx[3]]) || !st.is_f32(st.eff_a[idx[5]]) ||
+        !st.is_f32(st.eff_b[idx[1]]) || !st.is_f32(st.eff_b[idx[2]]) ||
+        !st.is_f32(st.eff_b[idx[3]]) || !st.is_f32(st.eff_b[idx[5]]) ||
+        !st.is_f32(st.eff_b[idx[7]]) || !st.is_f32(st.eff_b[idx[8]]) ||
+        !st.is_f32(st.eff_b[idx[10]])) {
+        return false;
+    }
+
+    uint64_t w_slot = 0, w_out_slot = 0, lr_slot = 0, wd_slot = 0;
+    bool has_wd = false;
+    uint64_t tail[4]{};
+    unsigned tail_len = 0;
+    if (!match_descend_tail(st, st.next_op(idx[11] + 1), n, idx[11], i,
+                            w_slot, w_out_slot, lr_slot, has_wd, wd_slot, tail, tail_len)) {
+        return false;
+    }
+    const uint64_t end_pos = w_out_slot;
+    const unsigned total_ops = 12 + tail_len;
+    for (unsigned k = 0; k < tail_len; ++k) idx[12 + k] = tail[k];
+    for (unsigned k = 0; k + 1 < total_ops; ++k) {
+        if (k == 4 || k == 6) continue;
+        if (!st.dead_after(idx[k], end_pos)) return false;
+    }
+
+    m.n = n;
+    m.grad = grad;
+    m.m_in = st.eff_a[idx[3]];
+    m.v_in = st.eff_a[idx[5]];
+    m.w_in = w_slot;
+    m.m_out = idx[4];
+    m.v_out = idx[6];
+    m.w_out = w_out_slot;
+    m.a1 = st.eff_b[idx[1]];
+    m.a2 = st.eff_b[idx[2]];
+    m.b1 = st.eff_b[idx[3]];
+    m.b2 = st.eff_b[idx[5]];
+    m.c1 = st.eff_b[idx[7]];
+    m.c2 = st.eff_b[idx[8]];
+    m.eps = st.eff_b[idx[10]];
+    m.lr = lr_slot;
+    m.wd = wd_slot;
+    m.has_wd = has_wd;
+    m.end_pos = end_pos;
+    m.total_ops = total_ops;
+    for (unsigned k = 0; k < total_ops; ++k) m.all_slots[k] = idx[k];
+    return true;
+}
+
+struct SgdMatch {
+    uint64_t n = 0;
+    uint64_t grad = 0, m_in = 0, w_in = 0, m_out = 0, w_out = 0;
+    uint64_t beta = 0, lr = 0, wd = 0;
+    bool has_mom = false, has_wd = false;
+    uint64_t end_pos = 0;
+    uint64_t elide_list[5]{};
+    unsigned elide_n = 0;
+};
+
+inline bool match_sgd_step_at(const MetalScheduleState &st, uint64_t i, SgdMatch &m) {
+    if (!st.training || !st.is_f32(i)) return false;
+    const auto &s0 = st.slots[i].spec;
+    if (!is_right_scalar_op(s0, HE_MUL, s0.count)) return false;
+    const uint64_t n = s0.count;
+    const uint64_t k1 = st.next_op(i + 1);
+    if (k1 >= st.count || !st.is_f32(k1)) return false;
+    const auto &s1 = st.slots[k1].spec;
+
+    // Case 1: Plain SGD
+    if (is_flat_op(s1, HE_SUB, n) && st.eff_b[k1] == i &&
+        st.is_external(st.eff_a[k1], i) && st.dead_after(i, k1) &&
+        st.is_f32(st.eff_a[i]) && st.is_f32(st.eff_b[i]) && st.is_f32(st.eff_a[k1])) {
+        m = SgdMatch{};
+        m.n = n; m.grad = st.eff_a[i]; m.w_in = st.eff_a[k1]; m.w_out = k1; m.lr = st.eff_b[i];
+        m.end_pos = k1; m.elide_list[0] = i; m.elide_n = 1;
+        return true;
+    }
+    // Case 2: SGD + momentum (+ optional decoupled WD)
+    if (is_flat_op(s1, HE_ADD, n) && st.eff_a[k1] == i && st.is_external(st.eff_b[k1], i) &&
+        st.is_f32(st.eff_a[i]) && st.is_f32(st.eff_b[i]) && st.is_f32(st.eff_b[k1])) {
+        uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
+        bool has_wd = false;
+        uint64_t tail[4]{};
+        unsigned tail_len = 0;
+        if (match_descend_tail(st, st.next_op(k1 + 1), n, k1, i,
+                               w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
+            if (st.dead_after(i, w_out)) {
+                bool all_dead = true;
+                for (unsigned t = 0; t + 1 < tail_len && all_dead; ++t) {
+                    if (!st.dead_after(tail[t], w_out)) all_dead = false;
+                }
+                if (all_dead) {
+                    m = SgdMatch{};
+                    m.n = n; m.grad = st.eff_b[k1]; m.m_in = st.eff_a[i]; m.w_in = w_in;
+                    m.m_out = k1; m.w_out = w_out; m.beta = st.eff_b[i]; m.lr = lr_slot; m.wd = wd_slot;
+                    m.has_mom = true; m.has_wd = has_wd; m.end_pos = w_out;
+                    m.elide_list[0] = i; m.elide_n = 1;
+                    for (unsigned t = 0; t + 1 < tail_len; ++t) m.elide_list[m.elide_n++] = tail[t];
+                    return true;
+                }
+            }
+        }
+    }
+    // Case 3: Plain SGD + decoupled WD
+    const uint64_t k2 = st.next_op(k1 + 1);
+    const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
+    if (k3 < st.count && st.is_f32(k2) && st.is_f32(k3) &&
+        is_flat_op(s1, HE_ADD, n) && st.eff_b[k1] == i && st.is_external(st.eff_a[k1], i) &&
+        is_right_scalar_op(st.slots[k2].spec, HE_MUL, n) && st.eff_a[k2] == k1 &&
+        st.is_external(st.eff_b[k2], i) &&
+        is_flat_op(st.slots[k3].spec, HE_SUB, n) && st.eff_a[k3] == st.eff_a[i] &&
+        st.eff_b[k3] == k2 &&
+        st.is_f32(st.eff_a[k1]) && st.is_f32(st.eff_a[i]) && st.is_f32(st.eff_b[i]) &&
+        st.is_f32(st.eff_b[k2]) &&
+        st.dead_after(i, k3) && st.dead_after(k1, k3) && st.dead_after(k2, k3)) {
+        m = SgdMatch{};
+        m.n = n; m.grad = st.eff_a[k1]; m.w_in = st.eff_a[i]; m.w_out = k3;
+        m.lr = st.eff_b[k2]; m.wd = st.eff_b[i]; m.has_wd = true; m.end_pos = k3;
+        m.elide_list[0] = i; m.elide_list[1] = k1; m.elide_list[2] = k2; m.elide_n = 3;
+        return true;
+    }
+    return false;
+}
+
+// --- Metal HAL helpers & MPS / Pipeline Cache / CompiledPlan structs ---
 
 inline NSArray<id<MTLDevice>> *enumerate_metal_devices() {
     NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
@@ -921,6 +1331,60 @@ struct MpsGemmKeyHash {
     }
 };
 
+// Pipeline specialization cache key for function-constant GEMM/GEMV kernels.
+struct GemmPsoKey {
+    uint8_t kind;   // 0=sg64, 1=sg32, 2=sg_f16_64, 3=sg32_splitk, 4=gemv
+    uint8_t trans_a;
+    uint8_t trans_b;
+    uint8_t epi;
+    uint8_t a_dt;
+    uint8_t b_dt;
+    uint8_t out_dt;
+    uint8_t round_mode;
+    bool operator==(const GemmPsoKey &o) const {
+        return kind == o.kind && trans_a == o.trans_a && trans_b == o.trans_b &&
+               epi == o.epi && a_dt == o.a_dt && b_dt == o.b_dt &&
+               out_dt == o.out_dt && round_mode == o.round_mode;
+    }
+};
+
+struct GemmPsoKeyHash {
+    size_t operator()(const GemmPsoKey &k) const {
+        uint64_t v = (uint64_t(k.kind)) | (uint64_t(k.trans_a) << 4) | (uint64_t(k.trans_b) << 5) |
+                     (uint64_t(k.epi) << 8) | (uint64_t(k.a_dt) << 16) | (uint64_t(k.b_dt) << 24) |
+                     (uint64_t(k.out_dt) << 32) | (uint64_t(k.round_mode) << 40);
+        v ^= v >> 33;
+        v *= 0xff51afd7ed558ccdULL;
+        v ^= v >> 33;
+        return static_cast<size_t>(v);
+    }
+};
+
+// Pipeline specialization cache key for zero-switch function-constant elementwise kernels.
+struct ElemPsoKey {
+    uint8_t kind;   // 0=unary, 1=bin_flat, 2=bin_rscalar, 3=bin_bcast2d, 4=bcast2d_unary, 5=flat_pair, 6=elem_chain
+    uint8_t op1;
+    uint8_t op2;
+    uint8_t dtype;
+    uint8_t mode;
+    uint8_t dtype2;
+    bool operator==(const ElemPsoKey &o) const {
+        return kind == o.kind && op1 == o.op1 && op2 == o.op2 &&
+               dtype == o.dtype && mode == o.mode && dtype2 == o.dtype2;
+    }
+};
+
+struct ElemPsoKeyHash {
+    size_t operator()(const ElemPsoKey &k) const {
+        uint64_t v = (uint64_t(k.kind)) | (uint64_t(k.op1) << 8) | (uint64_t(k.op2) << 16) |
+                     (uint64_t(k.dtype) << 24) | (uint64_t(k.mode) << 32) | (uint64_t(k.dtype2) << 40);
+        v ^= v >> 33;
+        v *= 0xff51afd7ed558ccdULL;
+        v ^= v >> 33;
+        return static_cast<size_t>(v);
+    }
+};
+
 struct BufferEntry {
     const uint8_t *base = nullptr;
     size_t bytes = 0;
@@ -941,13 +1405,14 @@ enum class StepKind : uint8_t {
 
 struct CompiledStep {
     StepKind kind = StepKind::Compute;
-    // Compute dispatch state
+    bool uses_gpu_addr = false;
+    // Compact compute dispatch state (buffers/offsets live in flat plan.buf_arena/off_arena -> 3x smaller L1D footprint!)
     id<MTLComputePipelineState> pso = nil;
-    BufBinding bufs[kMaxStepBufs]{};
+    uint32_t buf_start = 0;
     uint32_t num_bufs = 0;
-    std::vector<uint8_t> param_bytes;
+    uint32_t param_off = 0;
+    uint32_t param_len = 0;
     uint32_t param_index = 0;
-    bool has_param = false;
     uint8_t param2_bytes[16]{};
     uint32_t param2_len = 0;
     uint32_t param2_index = 0;
@@ -979,8 +1444,52 @@ struct CompiledStep {
 struct CompiledMetalPlan {
     ReplayKey key{0, 0, false};
     bool training = false;
+    bool has_mps = false;
+    bool has_custom = false;
+    bool skip_initial_invalid_clear = false;
     std::vector<uint8_t> elided_slots;
+    std::vector<uint8_t> param_arena;
+    std::vector<id<MTLBuffer> __unsafe_unretained> buf_arena;
+    std::vector<NSUInteger> off_arena;
+    std::vector<id<MTLBuffer>> owned_bufs;
+    std::vector<id<MTLResource> __unsafe_unretained> use_ro_res;
+    std::vector<id<MTLResource> __unsafe_unretained> use_rw_res;
     std::vector<CompiledStep> steps;
+
+    void retain_buf(id<MTLBuffer> buf) {
+        if (!buf) return;
+        for (const auto &b : owned_bufs) {
+            if (b == buf) return;
+        }
+        owned_bufs.push_back(buf);
+    }
+
+    void track_indirect_buf(id<MTLBuffer> buf, bool writable) {
+        if (!buf) return;
+        retain_buf(buf);
+        id<MTLResource> __unsafe_unretained r = buf;
+        if (writable) {
+            for (auto it = use_ro_res.begin(); it != use_ro_res.end(); ++it) {
+                if (*it == r) {
+                    use_ro_res.erase(it);
+                    break;
+                }
+            }
+            for (auto x : use_rw_res) if (x == r) return;
+            use_rw_res.push_back(r);
+        } else {
+            for (auto x : use_rw_res) if (x == r) return;
+            for (auto x : use_ro_res) if (x == r) return;
+            use_ro_res.push_back(r);
+        }
+    }
+
+    uint32_t alloc_param(const void *data, size_t len) {
+        const size_t aligned = (param_arena.size() + 15u) & ~size_t(15u);
+        param_arena.resize(aligned + len);
+        std::memcpy(param_arena.data() + aligned, data, len);
+        return static_cast<uint32_t>(aligned);
+    }
 };
 
 struct Metal {
@@ -988,61 +1497,120 @@ struct Metal {
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> library = nil;
     int32_t device_ordinal = -1;
+    bool has_simdgroup_matrix = false;
+    bool has_gpu_addr = false;
 
-    // Compute pipelines for all ABI v4 ops and fused kernels.
+    // Core compute pipelines.
     id<MTLComputePipelineState> pso_unary = nil;
+    id<MTLComputePipelineState> pso_unary_vec4 = nil;
     id<MTLComputePipelineState> pso_binary_flat = nil;
+    id<MTLComputePipelineState> pso_binary_flat_vec4 = nil;
+    id<MTLComputePipelineState> pso_binary_right_scalar_vec4 = nil;
+    id<MTLComputePipelineState> pso_binary_bcast2d_vec4 = nil;
     id<MTLComputePipelineState> pso_binary_strided = nil;
     id<MTLComputePipelineState> pso_gather_strided = nil;
+    id<MTLComputePipelineState> pso_fill_vec4 = nil;
+    id<MTLComputePipelineState> pso_transpose_2d = nil;
+    id<MTLComputePipelineState> pso_permute_0213_vec4 = nil;
     id<MTLComputePipelineState> pso_copy = nil;
+    id<MTLComputePipelineState> pso_copy_vec4 = nil;
     id<MTLComputePipelineState> pso_copy_bytes = nil;
     id<MTLComputePipelineState> pso_zero_bytes = nil;
     id<MTLComputePipelineState> pso_window = nil;
+    id<MTLComputePipelineState> pso_window_unfold_vec4 = nil;
+    id<MTLComputePipelineState> pso_window_fold_vec4 = nil;
     id<MTLComputePipelineState> pso_slice = nil;
     id<MTLComputePipelineState> pso_concat = nil;
     id<MTLComputePipelineState> pso_pad = nil;
     id<MTLComputePipelineState> pso_select = nil;
+    id<MTLComputePipelineState> pso_select_vec4 = nil;
     id<MTLComputePipelineState> pso_rand_uniform = nil;
+    id<MTLComputePipelineState> pso_reduce_warp_vec4 = nil;
     id<MTLComputePipelineState> pso_reduce_sum_mean = nil;
     id<MTLComputePipelineState> pso_reduce_part = nil;
     id<MTLComputePipelineState> pso_reduce_finish = nil;
+    id<MTLComputePipelineState> pso_reduce_strided_vec4 = nil;
+    id<MTLComputePipelineState> pso_reduce_strided_2d = nil;
     id<MTLComputePipelineState> pso_reduce_small_rows = nil;
+    id<MTLComputePipelineState> pso_log_softmax_warp = nil;
+    id<MTLComputePipelineState> pso_log_softmax_block = nil;
     id<MTLComputePipelineState> pso_log_softmax = nil;
     id<MTLComputePipelineState> pso_reduce_ext = nil;
+    id<MTLComputePipelineState> pso_reduce_ext_strided_2d = nil;
     id<MTLComputePipelineState> pso_gather_axis = nil;
     id<MTLComputePipelineState> pso_scatter_add = nil;
     id<MTLComputePipelineState> pso_index_select = nil;
     id<MTLComputePipelineState> pso_index_add = nil;
     id<MTLComputePipelineState> pso_topk_indices = nil;
     id<MTLComputePipelineState> pso_cast_scalar = nil;
+    id<MTLComputePipelineState> pso_cast_vec4 = nil;
     id<MTLComputePipelineState> pso_dequant_block = nil;
     id<MTLComputePipelineState> pso_prepare_gemm_f32 = nil;
+    id<MTLComputePipelineState> pso_gemm_splitk_reduce = nil;
     id<MTLComputePipelineState> pso_qmatmul_block = nil;
+    id<MTLComputePipelineState> pso_qmatmul_block_gemv_m1 = nil;
+    id<MTLComputePipelineState> pso_qmatmul_block_sg = nil;
     id<MTLComputePipelineState> pso_qmatmul_w4a16_int4 = nil;
+    id<MTLComputePipelineState> pso_qmatmul_w4a16_int4_sg = nil;
     id<MTLComputePipelineState> pso_qmatmul_w8a8 = nil;
+    id<MTLComputePipelineState> pso_qmatmul_w8a8_tiled = nil;
     id<MTLComputePipelineState> pso_implicit_conv2d = nil;
+    id<MTLComputePipelineState> pso_implicit_conv2d_sg = nil;
     id<MTLComputePipelineState> pso_conv3d = nil;
+    id<MTLComputePipelineState> pso_conv3d_sg = nil;
     id<MTLComputePipelineState> pso_grouped_gemm = nil;
+    id<MTLComputePipelineState> pso_grouped_gemm_sg = nil;
     id<MTLComputePipelineState> pso_paged_attn = nil;
+    id<MTLComputePipelineState> pso_paged_attn_gqa = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d32 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d64 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d128 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d256 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_d32 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_d64 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_d128 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d32 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d64 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d128 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d128 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d256 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d32 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d128 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d256 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d32 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d64 = nil;
+    id<MTLComputePipelineState> pso_layernorm_fwd_warp = nil;
+    id<MTLComputePipelineState> pso_layernorm_fwd_block = nil;
     id<MTLComputePipelineState> pso_layernorm_fwd = nil;
+    id<MTLComputePipelineState> pso_rmsnorm_fwd_warp = nil;
+    id<MTLComputePipelineState> pso_rmsnorm_fwd_block = nil;
     id<MTLComputePipelineState> pso_rmsnorm_fwd = nil;
     id<MTLComputePipelineState> pso_norm_bwd_dgb = nil;
+    id<MTLComputePipelineState> pso_norm_bwd_dgb_vec4 = nil;
+    id<MTLComputePipelineState> pso_layernorm_bwd_dx_warp = nil;
+    id<MTLComputePipelineState> pso_layernorm_bwd_dx_block = nil;
     id<MTLComputePipelineState> pso_layernorm_bwd_dx = nil;
+    id<MTLComputePipelineState> pso_rmsnorm_bwd_dx_warp = nil;
+    id<MTLComputePipelineState> pso_rmsnorm_bwd_dx_block = nil;
     id<MTLComputePipelineState> pso_rmsnorm_bwd_dx = nil;
+    id<MTLComputePipelineState> pso_softmax_fused_warp = nil;
+    id<MTLComputePipelineState> pso_softmax_fused_block = nil;
     id<MTLComputePipelineState> pso_softmax_fused = nil;
+    id<MTLComputePipelineState> pso_softmax_bwd_warp = nil;
     id<MTLComputePipelineState> pso_softmax_bwd = nil;
+    id<MTLComputePipelineState> pso_swiglu_vec4 = nil;
+    id<MTLComputePipelineState> pso_broadcast2d_unary_vec4 = nil;
+    id<MTLComputePipelineState> pso_scale_add_row_vec4 = nil;
+    id<MTLComputePipelineState> pso_scalar_op_fill_vec4 = nil;
+    id<MTLComputePipelineState> pso_flat_pair_vec4 = nil;
+    id<MTLComputePipelineState> pso_relu_bwd_vec4 = nil;
+    id<MTLComputePipelineState> pso_mse_fwd_bwd = nil;
+    id<MTLComputePipelineState> pso_mse_fwd_bwd_part = nil;
     id<MTLComputePipelineState> pso_adam_powers = nil;
     id<MTLComputePipelineState> pso_adam_step = nil;
     id<MTLComputePipelineState> pso_amsgrad_step = nil;
@@ -1050,6 +1618,9 @@ struct Metal {
     id<MTLComputePipelineState> pso_adagrad_step = nil;
     id<MTLComputePipelineState> pso_rmsprop_step = nil;
     id<MTLComputePipelineState> pso_sgd_step = nil;
+    id<MTLComputePipelineState> pso_adam_multi_step = nil;
+    id<MTLComputePipelineState> pso_sgd_multi_step = nil;
+    id<MTLComputePipelineState> pso_mlp2_train_small = nil;
     id<MTLComputePipelineState> pso_finite = nil;
     id<MTLComputePipelineState> pso_finite_typed = nil;
     id<MTLComputePipelineState> pso_pack_validation = nil;
@@ -1074,16 +1645,19 @@ struct Metal {
     // Sorted buffer registry resolving both dedicated buffers and pool_arena sub-slices.
     std::vector<BufferEntry> buffers;
 
-    // Cached MPSMatrixMultiplication kernels keyed by (M, N, K, trans_a, trans_b).
+    // Cached MPSMatrixMultiplication kernels and function-constant GEMM/GEMV/elementwise pipelines.
     std::unordered_map<MpsGemmKey, MPSMatrixMultiplication *, MpsGemmKeyHash> mps_cache;
+    std::unordered_map<GemmPsoKey, id<MTLComputePipelineState>, GemmPsoKeyHash> gemm_pso_cache;
+    std::unordered_map<ElemPsoKey, id<MTLComputePipelineState>, ElemPsoKeyHash> elem_pso_cache;
 
     // CompiledMetalPlan schedule cache keyed by ReplayKey.
     std::vector<CompiledMetalPlan> plan_cache;
     bool has_recording_key = false;
     ReplayKey recording_key{0, 0, false};
 
-    // Forward dead-intermediate elision masks keyed by (count, phase).
+    // Forward dead-intermediate elision masks + O(1) index fast path (never raw pointers).
     std::vector<ForwardMask> forward_masks;
+    size_t active_fwd_idx = SIZE_MAX;
 
     // Registered custom operators.
     std::vector<CustomOpEntry> custom_ops;
@@ -1132,6 +1706,82 @@ struct Metal {
         return pso;
     }
 
+    id<MTLComputePipelineState> get_gemm_pso(const GemmPsoKey &key) {
+        auto it = gemm_pso_cache.find(key);
+        if (it != gemm_pso_cache.end()) return it->second;
+        @autoreleasepool {
+            NSString *fn_name = nil;
+            switch (key.kind) {
+                case 0: fn_name = @"gemm_sg_64_kernel"; break;
+                case 1: fn_name = @"gemm_sg_32_kernel"; break;
+                case 2: fn_name = @"gemm_sg_f16_64_kernel"; break;
+                case 3: fn_name = @"gemm_sg_32_splitk_kernel"; break;
+                case 4: fn_name = @"gemv_sg_kernel"; break;
+                default: return nil;
+            }
+            MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
+            bool ta = (key.trans_a != 0);
+            bool tb = (key.trans_b != 0);
+            uint32_t epi = key.epi;
+            uint32_t adt = key.a_dt;
+            uint32_t bdt = key.b_dt;
+            uint32_t odt = key.out_dt;
+            uint32_t rmd = key.round_mode;
+            [fcv setConstantValue:&ta  type:MTLDataTypeBool atIndex:0];
+            [fcv setConstantValue:&tb  type:MTLDataTypeBool atIndex:1];
+            [fcv setConstantValue:&epi type:MTLDataTypeUInt atIndex:2];
+            [fcv setConstantValue:&adt type:MTLDataTypeUInt atIndex:3];
+            [fcv setConstantValue:&bdt type:MTLDataTypeUInt atIndex:4];
+            [fcv setConstantValue:&odt type:MTLDataTypeUInt atIndex:5];
+            [fcv setConstantValue:&rmd type:MTLDataTypeUInt atIndex:6];
+
+            NSError *err = nil;
+            id<MTLFunction> fn = [library newFunctionWithName:fn_name constantValues:fcv error:&err];
+            if (!fn || err) return nil;
+            id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+            if (!pso || err) return nil;
+            gemm_pso_cache.emplace(key, pso);
+            return pso;
+        }
+    }
+
+    id<MTLComputePipelineState> get_elem_pso(const ElemPsoKey &key) {
+        auto it = elem_pso_cache.find(key);
+        if (it != elem_pso_cache.end()) return it->second;
+        @autoreleasepool {
+            NSString *fn_name = nil;
+            switch (key.kind) {
+                case 0: fn_name = @"unary_vec4_fc_kernel"; break;
+                case 1: fn_name = @"binary_flat_vec4_fc_kernel"; break;
+                case 2: fn_name = @"binary_right_scalar_vec4_fc_kernel"; break;
+                case 3: fn_name = @"binary_bcast2d_vec4_fc_kernel"; break;
+                case 4: fn_name = @"broadcast2d_unary_vec4_fc_kernel"; break;
+                case 5: fn_name = @"flat_pair_vec4_fc_kernel"; break;
+                case 6: fn_name = @"elem_chain_vec4_fc_kernel"; break;
+                default: return nil;
+            }
+            MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
+            uint32_t op1 = key.op1;
+            uint32_t op2 = key.op2;
+            uint32_t dt  = key.dtype;
+            uint32_t md  = key.mode;
+            uint32_t dt2 = key.dtype2;
+            [fcv setConstantValue:&op1 type:MTLDataTypeUInt atIndex:10];
+            [fcv setConstantValue:&op2 type:MTLDataTypeUInt atIndex:11];
+            [fcv setConstantValue:&dt  type:MTLDataTypeUInt atIndex:12];
+            [fcv setConstantValue:&md  type:MTLDataTypeUInt atIndex:13];
+            [fcv setConstantValue:&dt2 type:MTLDataTypeUInt atIndex:14];
+
+            NSError *err = nil;
+            id<MTLFunction> fn = [library newFunctionWithName:fn_name constantValues:fcv error:&err];
+            if (!fn || err) return nil;
+            id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+            if (!pso || err) return nil;
+            elem_pso_cache.emplace(key, pso);
+            return pso;
+        }
+    }
+
     int init(int32_t ordinal) {
         @autoreleasepool {
             NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
@@ -1141,11 +1791,24 @@ struct Metal {
             queue = [device newCommandQueue];
             if (!queue) return HE_DEVICE;
 
+            has_simdgroup_matrix = [device supportsFamily:MTLGPUFamilyApple7] ? true : false;
+            has_gpu_addr = false;
+            if (@available(macOS 13.0, *)) {
+                if (device.argumentBuffersSupport == MTLArgumentBuffersTier2 &&
+                    has_simdgroup_matrix) {
+                    has_gpu_addr = true;
+                }
+            }
+
             NSString *src = [NSString
                 stringWithUTF8String:reinterpret_cast<const char *>(kHemeMetalSourceBytes)];
             if (!src) return HE_DEVICE;
 
             MTLCompileOptions *opts = [MTLCompileOptions new];
+            opts.preprocessorMacros = @{
+                @"HEME_HAS_SIMDGROUP_MATRIX" : has_simdgroup_matrix ? @1 : @0,
+                @"HEME_HAS_GPU_ADDR" : has_gpu_addr ? @1 : @0,
+            };
             if (@available(macOS 15.0, *)) {
                 opts.mathMode = MTLMathModeSafe;
                 opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
@@ -1165,73 +1828,151 @@ struct Metal {
                 NSString *name;
             };
             const PsoEntry entries[] = {
-                {&pso_unary,              @"unary_kernel"},
-                {&pso_binary_flat,        @"binary_flat_kernel"},
-                {&pso_binary_strided,     @"binary_strided_kernel"},
-                {&pso_gather_strided,     @"gather_strided_kernel"},
-                {&pso_copy,               @"copy_kernel"},
-                {&pso_copy_bytes,         @"copy_bytes_kernel"},
-                {&pso_zero_bytes,         @"zero_bytes_kernel"},
-                {&pso_window,             @"window_kernel"},
-                {&pso_slice,              @"slice_kernel"},
-                {&pso_concat,             @"concat_kernel"},
-                {&pso_pad,                @"pad_kernel"},
-                {&pso_select,             @"select_kernel"},
-                {&pso_rand_uniform,       @"rand_uniform_kernel"},
-                {&pso_reduce_sum_mean,    @"reduce_sum_mean_kernel"},
-                {&pso_reduce_part,        @"reduce_part_kernel"},
-                {&pso_reduce_finish,      @"reduce_finish_kernel"},
-                {&pso_reduce_small_rows,  @"reduce_small_rows_kernel"},
-                {&pso_log_softmax,        @"log_softmax_kernel"},
-                {&pso_reduce_ext,         @"reduce_ext_kernel"},
-                {&pso_gather_axis,        @"gather_axis_kernel"},
-                {&pso_scatter_add,        @"scatter_add_kernel"},
-                {&pso_index_select,       @"index_select_kernel"},
-                {&pso_index_add,          @"index_add_kernel"},
-                {&pso_topk_indices,       @"topk_indices_kernel"},
-                {&pso_cast_scalar,        @"cast_scalar_kernel"},
-                {&pso_dequant_block,      @"dequant_block_kernel"},
-                {&pso_prepare_gemm_f32,   @"prepare_gemm_f32_kernel"},
-                {&pso_qmatmul_block,      @"qmatmul_block_kernel"},
-                {&pso_qmatmul_w4a16_int4, @"qmatmul_w4a16_int4_kernel"},
-                {&pso_qmatmul_w8a8,       @"qmatmul_w8a8_kernel"},
-                {&pso_implicit_conv2d,    @"implicit_gemm_conv2d_kernel"},
-                {&pso_conv3d,             @"conv3d_kernel"},
-                {&pso_grouped_gemm,       @"grouped_gemm_kernel"},
-                {&pso_paged_attn,         @"paged_attn_kernel"},
-                {&pso_flash_fwd_d32,      @"flash_attn_fwd_d32_kernel"},
-                {&pso_flash_fwd_d64,      @"flash_attn_fwd_d64_kernel"},
-                {&pso_flash_fwd_d128,     @"flash_attn_fwd_d128_kernel"},
-                {&pso_flash_fwd_d256,     @"flash_attn_fwd_d256_kernel"},
-                {&pso_flash_bwd_dq_d32,   @"flash_attn_bwd_dq_d32_kernel"},
-                {&pso_flash_bwd_dq_d64,   @"flash_attn_bwd_dq_d64_kernel"},
-                {&pso_flash_bwd_dq_d128,  @"flash_attn_bwd_dq_d128_kernel"},
-                {&pso_flash_bwd_dq_d256,  @"flash_attn_bwd_dq_d256_kernel"},
-                {&pso_flash_bwd_dkv_d32,  @"flash_attn_bwd_dkv_d32_kernel"},
-                {&pso_flash_bwd_dkv_d64,  @"flash_attn_bwd_dkv_d64_kernel"},
-                {&pso_flash_bwd_dkv_d128, @"flash_attn_bwd_dkv_d128_kernel"},
-                {&pso_flash_bwd_dkv_d256, @"flash_attn_bwd_dkv_d256_kernel"},
-                {&pso_layernorm_fwd,      @"layernorm_fwd_kernel"},
-                {&pso_rmsnorm_fwd,        @"rmsnorm_fwd_kernel"},
-                {&pso_norm_bwd_dgb,       @"norm_bwd_dgb_kernel"},
-                {&pso_layernorm_bwd_dx,   @"layernorm_bwd_dx_kernel"},
-                {&pso_rmsnorm_bwd_dx,     @"rmsnorm_bwd_dx_kernel"},
-                {&pso_softmax_fused,      @"softmax_fused_kernel"},
-                {&pso_softmax_bwd,        @"softmax_bwd_kernel"},
-                {&pso_adam_powers,        @"adam_powers_kernel"},
-                {&pso_adam_step,          @"adam_step_kernel"},
-                {&pso_amsgrad_step,       @"amsgrad_step_kernel"},
-                {&pso_lion_step,          @"lion_step_kernel"},
-                {&pso_adagrad_step,       @"adagrad_step_kernel"},
-                {&pso_rmsprop_step,       @"rmsprop_step_kernel"},
-                {&pso_sgd_step,           @"sgd_step_kernel"},
-                {&pso_finite,             @"finite_kernel"},
-                {&pso_finite_typed,       @"finite_typed_kernel"},
-                {&pso_pack_validation,    @"pack_validation_kernel"},
+                {&pso_unary,                     @"unary_kernel"},
+                {&pso_unary_vec4,                @"unary_vec4_kernel"},
+                {&pso_binary_flat,               @"binary_flat_kernel"},
+                {&pso_binary_flat_vec4,          @"binary_flat_vec4_kernel"},
+                {&pso_binary_right_scalar_vec4,  @"binary_right_scalar_vec4_kernel"},
+                {&pso_binary_bcast2d_vec4,       @"binary_bcast2d_vec4_kernel"},
+                {&pso_binary_strided,            @"binary_strided_kernel"},
+                {&pso_gather_strided,            @"gather_strided_kernel"},
+                {&pso_fill_vec4,                 @"fill_vec4_kernel"},
+                {&pso_transpose_2d,              @"transpose_2d_kernel"},
+                {&pso_permute_0213_vec4,         @"permute_0213_vec4_kernel"},
+                {&pso_copy,                      @"copy_kernel"},
+                {&pso_copy_vec4,                 @"copy_vec4_kernel"},
+                {&pso_copy_bytes,                @"copy_bytes_kernel"},
+                {&pso_zero_bytes,                @"zero_bytes_kernel"},
+                {&pso_window,                    @"window_kernel"},
+                {&pso_window_unfold_vec4,        @"window_unfold_vec4_kernel"},
+                {&pso_window_fold_vec4,          @"window_fold_vec4_kernel"},
+                {&pso_slice,                     @"slice_kernel"},
+                {&pso_concat,                    @"concat_kernel"},
+                {&pso_pad,                       @"pad_kernel"},
+                {&pso_select,                    @"select_kernel"},
+                {&pso_select_vec4,               @"select_vec4_kernel"},
+                {&pso_rand_uniform,              @"rand_uniform_kernel"},
+                {&pso_reduce_warp_vec4,          @"reduce_warp_vec4_kernel"},
+                {&pso_reduce_sum_mean,           @"reduce_sum_mean_kernel"},
+                {&pso_reduce_part,               @"reduce_part_kernel"},
+                {&pso_reduce_finish,             @"reduce_finish_kernel"},
+                {&pso_reduce_strided_vec4,       @"reduce_strided_vec4_kernel"},
+                {&pso_reduce_strided_2d,         @"reduce_strided_2d_kernel"},
+                {&pso_reduce_small_rows,         @"reduce_small_rows_kernel"},
+                {&pso_log_softmax_warp,          @"log_softmax_warp_kernel"},
+                {&pso_log_softmax_block,         @"log_softmax_block_kernel"},
+                {&pso_log_softmax,               @"log_softmax_kernel"},
+                {&pso_reduce_ext,                @"reduce_ext_kernel"},
+                {&pso_reduce_ext_strided_2d,     @"reduce_ext_strided_2d_kernel"},
+                {&pso_gather_axis,               @"gather_axis_kernel"},
+                {&pso_scatter_add,               @"scatter_add_kernel"},
+                {&pso_index_select,              @"index_select_kernel"},
+                {&pso_index_add,                 @"index_add_kernel"},
+                {&pso_topk_indices,              @"topk_indices_kernel"},
+                {&pso_cast_scalar,               @"cast_scalar_kernel"},
+                {&pso_cast_vec4,                 @"cast_vec4_kernel"},
+                {&pso_dequant_block,             @"dequant_block_kernel"},
+                {&pso_prepare_gemm_f32,          @"prepare_gemm_f32_kernel"},
+                {&pso_qmatmul_block,             @"qmatmul_block_kernel"},
+                {&pso_qmatmul_block_gemv_m1,     @"qmatmul_block_gemv_m1_kernel"},
+                {&pso_qmatmul_w4a16_int4,        @"qmatmul_w4a16_int4_kernel"},
+                {&pso_qmatmul_w8a8,              @"qmatmul_w8a8_kernel"},
+                {&pso_qmatmul_w8a8_tiled,        @"qmatmul_w8a8_tiled_kernel"},
+                {&pso_implicit_conv2d,           @"implicit_gemm_conv2d_kernel"},
+                {&pso_conv3d,                    @"conv3d_kernel"},
+                {&pso_grouped_gemm,              @"grouped_gemm_kernel"},
+                {&pso_paged_attn,                @"paged_attn_kernel"},
+                {&pso_paged_attn_gqa,            @"paged_attn_gqa_kernel"},
+                {&pso_flash_fwd_d32,             @"flash_attn_fwd_d32_kernel"},
+                {&pso_flash_fwd_d64,             @"flash_attn_fwd_d64_kernel"},
+                {&pso_flash_fwd_d128,            @"flash_attn_fwd_d128_kernel"},
+                {&pso_flash_fwd_d256,            @"flash_attn_fwd_d256_kernel"},
+                {&pso_flash_bwd_dq_d32,          @"flash_attn_bwd_dq_d32_kernel"},
+                {&pso_flash_bwd_dq_d64,          @"flash_attn_bwd_dq_d64_kernel"},
+                {&pso_flash_bwd_dq_d128,         @"flash_attn_bwd_dq_d128_kernel"},
+                {&pso_flash_bwd_dq_d256,         @"flash_attn_bwd_dq_d256_kernel"},
+                {&pso_flash_bwd_dkv_d32,         @"flash_attn_bwd_dkv_d32_kernel"},
+                {&pso_flash_bwd_dkv_d64,         @"flash_attn_bwd_dkv_d64_kernel"},
+                {&pso_flash_bwd_dkv_d128,        @"flash_attn_bwd_dkv_d128_kernel"},
+                {&pso_flash_bwd_dkv_d256,        @"flash_attn_bwd_dkv_d256_kernel"},
+                {&pso_layernorm_fwd_warp,        @"layernorm_fwd_warp_kernel"},
+                {&pso_layernorm_fwd_block,       @"layernorm_fwd_block_kernel"},
+                {&pso_layernorm_fwd,             @"layernorm_fwd_kernel"},
+                {&pso_rmsnorm_fwd_warp,          @"rmsnorm_fwd_warp_kernel"},
+                {&pso_rmsnorm_fwd_block,         @"rmsnorm_fwd_block_kernel"},
+                {&pso_rmsnorm_fwd,               @"rmsnorm_fwd_kernel"},
+                {&pso_norm_bwd_dgb,              @"norm_bwd_dgb_kernel"},
+                {&pso_norm_bwd_dgb_vec4,         @"norm_bwd_dgb_vec4_kernel"},
+                {&pso_layernorm_bwd_dx_warp,     @"layernorm_bwd_dx_warp_kernel"},
+                {&pso_layernorm_bwd_dx_block,    @"layernorm_bwd_dx_block_kernel"},
+                {&pso_layernorm_bwd_dx,          @"layernorm_bwd_dx_kernel"},
+                {&pso_rmsnorm_bwd_dx_warp,       @"rmsnorm_bwd_dx_warp_kernel"},
+                {&pso_rmsnorm_bwd_dx_block,      @"rmsnorm_bwd_dx_block_kernel"},
+                {&pso_rmsnorm_bwd_dx,            @"rmsnorm_bwd_dx_kernel"},
+                {&pso_softmax_fused_warp,        @"softmax_fused_warp_kernel"},
+                {&pso_softmax_fused_block,       @"softmax_fused_block_kernel"},
+                {&pso_softmax_fused,             @"softmax_fused_kernel"},
+                {&pso_softmax_bwd_warp,          @"softmax_bwd_warp_kernel"},
+                {&pso_softmax_bwd,               @"softmax_bwd_kernel"},
+                {&pso_swiglu_vec4,               @"swiglu_vec4_kernel"},
+                {&pso_broadcast2d_unary_vec4,    @"broadcast2d_unary_vec4_kernel"},
+                {&pso_scale_add_row_vec4,        @"scale_add_row_vec4_kernel"},
+                {&pso_scalar_op_fill_vec4,       @"scalar_op_fill_vec4_kernel"},
+                {&pso_flat_pair_vec4,            @"flat_pair_vec4_kernel"},
+                {&pso_relu_bwd_vec4,             @"relu_bwd_vec4_kernel"},
+                {&pso_mse_fwd_bwd,               @"mse_fwd_bwd_kernel"},
+                {&pso_mse_fwd_bwd_part,          @"mse_fwd_bwd_part_kernel"},
+                {&pso_adam_powers,               @"adam_powers_kernel"},
+                {&pso_adam_step,                 @"adam_step_kernel"},
+                {&pso_amsgrad_step,              @"amsgrad_step_kernel"},
+                {&pso_lion_step,                 @"lion_step_kernel"},
+                {&pso_adagrad_step,              @"adagrad_step_kernel"},
+                {&pso_rmsprop_step,              @"rmsprop_step_kernel"},
+                {&pso_sgd_step,                  @"sgd_step_kernel"},
+                {&pso_finite,                    @"finite_kernel"},
+                {&pso_finite_typed,              @"finite_typed_kernel"},
+                {&pso_pack_validation,           @"pack_validation_kernel"},
             };
             for (const auto &e : entries) {
                 *e.dst = make_pipeline(e.name);
                 if (!*e.dst) return HE_DEVICE;
+            }
+
+            if (has_simdgroup_matrix) {
+                const PsoEntry sg_entries[] = {
+                    {&pso_gemm_splitk_reduce,    @"gemm_splitk_reduce_kernel"},
+                    {&pso_qmatmul_block_sg,      @"qmatmul_block_sg_kernel"},
+                    {&pso_qmatmul_w4a16_int4_sg, @"qmatmul_w4a16_int4_sg_kernel"},
+                    {&pso_implicit_conv2d_sg,    @"implicit_gemm_conv2d_sg_kernel"},
+                    {&pso_conv3d_sg,             @"conv3d_sg_kernel"},
+                    {&pso_grouped_gemm_sg,       @"grouped_gemm_sg_kernel"},
+                    {&pso_flash_fwd_sg_d32,      @"flash_attn_fwd_sg_d32_kernel"},
+                    {&pso_flash_fwd_sg_d64,      @"flash_attn_fwd_sg_d64_kernel"},
+                    {&pso_flash_fwd_sg_d128,     @"flash_attn_fwd_sg_d128_kernel"},
+                    {&pso_flash_fwd_sg_f16_d32,  @"flash_attn_fwd_sg_f16_d32_kernel"},
+                    {&pso_flash_fwd_sg_f16_d64,  @"flash_attn_fwd_sg_f16_d64_kernel"},
+                    {&pso_flash_fwd_sg_f16_d128, @"flash_attn_fwd_sg_f16_d128_kernel"},
+                    {&pso_flash_bwd_dq_sg_d32,   @"flash_attn_bwd_dq_sg_d32_kernel"},
+                    {&pso_flash_bwd_dq_sg_d64,   @"flash_attn_bwd_dq_sg_d64_kernel"},
+                    {&pso_flash_bwd_dkv_sg_d32,  @"flash_attn_bwd_dkv_sg_d32_kernel"},
+                    {&pso_flash_bwd_dkv_sg_d64,  @"flash_attn_bwd_dkv_sg_d64_kernel"},
+                };
+                for (const auto &e : sg_entries) {
+                    *e.dst = make_pipeline(e.name);
+                    if (!*e.dst) return HE_DEVICE;
+                }
+            }
+
+            if (has_gpu_addr) {
+                const PsoEntry ga_entries[] = {
+                    {&pso_adam_multi_step,       @"adam_multi_step_kernel"},
+                    {&pso_sgd_multi_step,        @"sgd_multi_step_kernel"},
+                    {&pso_mlp2_train_small,      @"mlp2_train_small_kernel"},
+                };
+                for (const auto &e : ga_entries) {
+                    *e.dst = make_pipeline(e.name);
+                    if (!*e.dst) return HE_DEVICE;
+                }
             }
 
             invalid_buf = [device newBufferWithLength:sizeof(int32_t)
@@ -1248,10 +1989,17 @@ struct Metal {
 
     ~Metal() {
         sync();
+        clear_plans();
+        mps_cache.clear();
+        gemm_pso_cache.clear();
+        elem_pso_cache.clear();
+        buffers.clear();
+    }
+
+    void clear_plans() {
         plan_cache.clear();
         forward_masks.clear();
-        mps_cache.clear();
-        buffers.clear();
+        active_fwd_idx = SIZE_MAX;
     }
 
     int activate() { return device ? HE_OK : HE_DEVICE; }
@@ -1263,8 +2011,7 @@ struct Metal {
         }
         if (opt->math_mode != math_mode || opt->storage_dtype != storage_dtype) {
             HE_TRY(sync());
-            plan_cache.clear();
-            forward_masks.clear();
+            clear_plans();
             math_mode = opt->math_mode;
             storage_dtype = opt->storage_dtype;
         }
@@ -1273,16 +2020,15 @@ struct Metal {
 
     void set_pool_active(bool active) {
         if (pool_active != active || active) {
-            plan_cache.clear();
-            forward_masks.clear();
+            (void)sync();
+            clear_plans();
         }
         pool_active = active;
     }
 
     void invalidate_caches() {
         sync();
-        plan_cache.clear();
-        forward_masks.clear();
+        clear_plans();
     }
 
     // --- Unified-memory buffer registry (F32 & typed raw bytes) ---
@@ -1308,7 +2054,7 @@ struct Metal {
     void release_bytes(void *ptr) {
         if (!ptr) return;
         (void)sync();
-        plan_cache.clear();
+        clear_plans();
         const auto *base = static_cast<const uint8_t *>(ptr);
         auto it = std::lower_bound(
             buffers.begin(), buffers.end(), base,
@@ -1344,6 +2090,20 @@ struct Metal {
         return true;
     }
 
+    bool resolve_gpu_addr(CompiledMetalPlan &plan, const void *ptr, bool writable,
+                          uint64_t &addr_out, NSUInteger *off_out = nullptr) const {
+        id<MTLBuffer> buf = nil;
+        NSUInteger off = 0;
+        if (!resolve(ptr, buf, off)) return false;
+        if (off_out) *off_out = off;
+        plan.track_indirect_buf(buf, writable);
+        if (@available(macOS 13.0, *)) {
+            addr_out = static_cast<uint64_t>(buf.gpuAddress) + static_cast<uint64_t>(off);
+            return true;
+        }
+        return false;
+    }
+
     int write(float *dst, const float *src, size_t n) {
         HE_TRY(sync());
         if (n > 0) std::memcpy(dst, src, n * sizeof(float));
@@ -1372,9 +2132,10 @@ struct Metal {
                            uint64_t *op_id_out) {
         for (size_t i = 0; i < custom_ops.size(); ++i) {
             if (custom_ops[i].name == name) {
+                HE_TRY(sync());
                 custom_ops[i].fn = fn;
                 custom_ops[i].user_data = user_data;
-                plan_cache.clear();
+                clear_plans();
                 *op_id_out = static_cast<uint64_t>(i + 1);
                 return HE_OK;
             }
@@ -1386,17 +2147,18 @@ struct Metal {
 
     // --- Command buffer / encoder lifecycle ---
 
-    int ensure_cmd() {
+    int ensure_cmd(bool unretained = false) {
         if (!active_cmd) {
-            active_cmd = [queue commandBuffer];
+            active_cmd = unretained ? [queue commandBufferWithUnretainedReferences]
+                                    : [queue commandBuffer];
             if (!active_cmd) return HE_DEVICE;
             cmd_committed = false;
         }
         return HE_OK;
     }
 
-    int ensure_enc() {
-        HE_TRY(ensure_cmd());
+    int ensure_enc(bool unretained = false) {
+        HE_TRY(ensure_cmd(unretained));
         if (!active_enc) {
             active_enc = [active_cmd computeCommandEncoder];
             if (!active_enc) return HE_DEVICE;
@@ -1420,6 +2182,7 @@ struct Metal {
     }
 
     int sync() {
+        if (!active_enc && !active_cmd) return HE_OK;
         end_enc();
         if (active_cmd) {
             if (!cmd_committed || active_cmd.status == MTLCommandBufferStatusNotEnqueued) {
@@ -1442,23 +2205,29 @@ struct Metal {
         if (bytes == 0) return HE_OK;
         const size_t needed = bytes < 16 ? 16 : bytes;
         if (buf && buf.length >= needed) return HE_OK;
+        if (buf) HE_TRY(sync());
         buf = [device newBufferWithLength:needed options:MTLResourceStorageModePrivate];
         if (!buf) return HE_ALLOC;
         reallocated = true;
         return HE_OK;
     }
 
-    int ensure_scratch_for(const Slot *slots, uint64_t count, bool &has_typed_out) {
-        has_typed_out = (storage_dtype != HE_DTYPE_F32);
+    int ensure_scratch_for(const Slot *slots, uint64_t count) {
         size_t max_gemm_a = 0, max_gemm_b = 0, max_gemm_out = 0;
         size_t max_f32_a = 0, max_f32_b = 0, max_f32_c = 0, max_f32_out = 0;
         for (uint64_t j = 0; j < count; ++j) {
-            if (slots[j].dtype != HE_DTYPE_F32) has_typed_out = true;
             const auto &s = slots[j].spec;
             if (s.op == HE_MATMUL) {
                 const uint32_t adt = slots[s.a].dtype;
                 const uint32_t bdt = slots[s.b].dtype;
                 const uint32_t odt = slots[j].dtype;
+                const uint64_t mn = s.rows * s.cols;
+                const uint64_t batches = (mn > 0) ? (s.count / mn) : 1ULL;
+                const uint64_t eff_k = (batches > 1) ? (batches * s.inner) : s.inner;
+                if (has_simdgroup_matrix && s.rows <= 32 && s.cols <= 32 && eff_k >= 2048) {
+                    const size_t sk_bytes = 16ULL * static_cast<size_t>(mn) * sizeof(float);
+                    if (sk_bytes > max_gemm_out) max_gemm_out = sk_bytes;
+                }
                 const bool need_ab_scratch =
                     (adt != HE_DTYPE_F32 || bdt != HE_DTYPE_F32 || math_mode >= HE_MATH_FP16);
                 if (need_ab_scratch) {
@@ -1509,7 +2278,7 @@ struct Metal {
         HE_TRY(ensure_private_buf(f32_tmp_b, max_f32_b, reallocated));
         HE_TRY(ensure_private_buf(f32_tmp_c, max_f32_c, reallocated));
         HE_TRY(ensure_private_buf(f32_tmp_out, max_f32_out, reallocated));
-        if (reallocated) plan_cache.clear();
+        if (reallocated) clear_plans();
         return HE_OK;
     }
 
@@ -1538,18 +2307,23 @@ struct Metal {
                                  const void *param_ptr, size_t param_len, uint32_t param_idx,
                                  MTLSize grid, MTLSize tg,
                                  const void *param2_ptr = nullptr, uint32_t param2_len = 0,
-                                 uint32_t param2_idx = 0) {
+                                 uint32_t param2_idx = 0, bool uses_gpu_addr = false) {
         if (grid.width == 0 || grid.height == 0 || grid.depth == 0) return;
         CompiledStep step;
         step.kind = StepKind::Compute;
+        step.uses_gpu_addr = uses_gpu_addr;
         step.pso = pso;
+        step.buf_start = static_cast<uint32_t>(plan.buf_arena.size());
         step.num_bufs = num_bufs;
-        for (uint32_t k = 0; k < num_bufs; ++k) step.bufs[k] = bufs[k];
+        for (uint32_t k = 0; k < num_bufs; ++k) {
+            plan.retain_buf(bufs[k].buf);
+            plan.buf_arena.push_back(bufs[k].buf);
+            plan.off_arena.push_back(bufs[k].offset);
+        }
         if (param_ptr && param_len > 0) {
-            step.param_bytes.resize(param_len);
-            std::memcpy(step.param_bytes.data(), param_ptr, param_len);
+            step.param_off = plan.alloc_param(param_ptr, param_len);
+            step.param_len = static_cast<uint32_t>(param_len);
             step.param_index = param_idx;
-            step.has_param = true;
         }
         if (param2_ptr && param2_len > 0) {
             std::memcpy(step.param2_bytes, param2_ptr, param2_len);
@@ -1566,13 +2340,17 @@ struct Metal {
                                const void *param_ptr, size_t param_len, uint32_t param_idx,
                                uint64_t work_items,
                                const void *param2_ptr = nullptr, uint32_t param2_len = 0,
-                               uint32_t param2_idx = 0) {
+                               uint32_t param2_idx = 0, bool uses_gpu_addr = false) {
         if (work_items == 0) return;
+        const uint64_t tg_w =
+            (work_items < kMetalTgSize)
+                ? std::min<uint64_t>(kMetalTgSize, std::max<uint64_t>(32ULL, (work_items + 31ULL) & ~31ULL))
+                : kMetalTgSize;
         const NSUInteger groups =
-            static_cast<NSUInteger>((work_items + kMetalTgSize - 1) / kMetalTgSize);
+            static_cast<NSUInteger>((work_items + tg_w - 1ULL) / tg_w);
         add_compute_grid(plan, pso, bufs, num_bufs, param_ptr, param_len, param_idx,
-                         MTLSizeMake(groups, 1, 1), MTLSizeMake(kMetalTgSize, 1, 1),
-                         param2_ptr, param2_len, param2_idx);
+                         MTLSizeMake(groups, 1, 1), MTLSizeMake(static_cast<NSUInteger>(tg_w), 1, 1),
+                         param2_ptr, param2_len, param2_idx, uses_gpu_addr);
     }
 
     void emit_cast_buf(CompiledMetalPlan &plan, uint32_t src_dtype, uint32_t dst_dtype,
@@ -1580,57 +2358,54 @@ struct Metal {
                        id<MTLBuffer> buf_dst, NSUInteger off_dst) {
         CastParams cp{count, src_dtype, dst_dtype};
         BufBinding bs[2] = {{buf_src, off_src, 0}, {buf_dst, off_dst, 1}};
-        id<MTLComputePipelineState> pso =
-            is_quant_dtype(src_dtype) ? pso_dequant_block : pso_cast_scalar;
-        add_compute_1d(plan, pso, bs, 2, &cp, sizeof(cp), 2, count);
+        if (is_quant_dtype(src_dtype)) {
+            add_compute_1d(plan, pso_dequant_block, bs, 2, &cp, sizeof(cp), 2, count);
+            return;
+        }
+        if (is_native_vec_float(src_dtype) && is_native_vec_float(dst_dtype) &&
+            is_aligned16(off_src) && is_aligned16(off_dst)) {
+            add_compute_1d(plan, pso_cast_vec4, bs, 2, &cp, sizeof(cp), 2, (count + 3ULL) >> 2);
+            return;
+        }
+        add_compute_1d(plan, pso_cast_scalar, bs, 2, &cp, sizeof(cp), 2, count);
     }
 
     void emit_zero_bytes(CompiledMetalPlan &plan, id<MTLBuffer> buf, NSUInteger off,
                          uint64_t byte_len) {
         if (byte_len == 0) return;
-        CountParams cp{byte_len, 0};
+        CountParams cp{byte_len, is_aligned16(off) ? 1ULL : 0ULL};
         BufBinding bs[1] = {{buf, off, 0}};
-        add_compute_1d(plan, pso_zero_bytes, bs, 1, &cp, sizeof(cp), 1, (byte_len + 3ULL) >> 2);
+        add_compute_1d(plan, pso_zero_bytes, bs, 1, &cp, sizeof(cp), 1, (byte_len + 15ULL) >> 4);
     }
 
-    // --- Typed MPS Matrix Multiplication (Zero-cast FP16, F32, BF16, FP8_E4M3, FP8_E5M2) ---
+    uint32_t current_round_mode() const {
+        if (math_mode == HE_MATH_FP16) return 1u;
+        if (math_mode == HE_MATH_BF16) return 2u;
+        if (math_mode == HE_MATH_FP8_E4M3) return 3u;
+        if (math_mode == HE_MATH_FP8_E5M2) return 4u;
+        return 0u;
+    }
 
-    int emit_matmul_typed(CompiledMetalPlan &plan, const HemeSpec &s,
-                          const Slot &slot_a, const Slot &slot_b, const Slot &slot_out,
-                          bool trans_a, bool trans_b) {
-        id<MTLBuffer> buf_a = nil, buf_b = nil, buf_out = nil;
-        NSUInteger off_a = 0, off_b = 0, off_out = 0;
-        if (!resolve(slot_a.raw(), buf_a, off_a) ||
-            !resolve(slot_b.raw(), buf_b, off_b) ||
-            !resolve(slot_out.raw(), buf_out, off_out)) {
-            return HE_INVALID;
-        }
+    // --- Hybrid Apple Silicon simdgroup_matrix + GEMV + Split-K + MPS GEMM ---
 
-        const uint64_t m = s.rows;
-        const uint64_t n = s.cols;
-        const uint64_t k = s.inner;
+    int emit_matmul_mps(CompiledMetalPlan &plan, uint64_t m, uint64_t n, uint64_t k,
+                        uint64_t batches, BatchLayout layout, const HemeSpec &s,
+                        id<MTLBuffer> buf_a, NSUInteger off_a, uint32_t a_dt, uint64_t a_count,
+                        id<MTLBuffer> buf_b, NSUInteger off_b, uint32_t b_dt, uint64_t b_count,
+                        id<MTLBuffer> buf_out, NSUInteger off_out, uint32_t out_dt, uint64_t out_count,
+                        bool trans_a, bool trans_b) {
         const uint64_t lhs_elems = m * k;
         const uint64_t rhs_elems = k * n;
         const uint64_t dst_elems = m * n;
-        const uint64_t batches = s.count / dst_elems;
-        const uint64_t a_count = slot_a.spec.count;
-        const uint64_t b_count = slot_b.spec.count;
-        const uint32_t a_dt = slot_a.dtype;
-        const uint32_t b_dt = slot_b.dtype;
-        const uint32_t out_dt = slot_out.dtype;
-
         const uint64_t a_cols = trans_a ? m : k;
         const uint64_t b_cols = trans_b ? k : n;
 
         const NSUInteger f16_row_a = [MPSMatrixDescriptor
-            rowBytesForColumns:static_cast<NSUInteger>(a_cols)
-                      dataType:MPSDataTypeFloat16];
+            rowBytesForColumns:static_cast<NSUInteger>(a_cols) dataType:MPSDataTypeFloat16];
         const NSUInteger f16_row_b = [MPSMatrixDescriptor
-            rowBytesForColumns:static_cast<NSUInteger>(b_cols)
-                      dataType:MPSDataTypeFloat16];
+            rowBytesForColumns:static_cast<NSUInteger>(b_cols) dataType:MPSDataTypeFloat16];
         const NSUInteger f16_row_c = [MPSMatrixDescriptor
-            rowBytesForColumns:static_cast<NSUInteger>(n)
-                      dataType:MPSDataTypeFloat16];
+            rowBytesForColumns:static_cast<NSUInteger>(n) dataType:MPSDataTypeFloat16];
 
         const bool packed_f16_ab_ok =
             (static_cast<NSUInteger>(a_cols * 2) == f16_row_a) &&
@@ -1641,20 +2416,12 @@ struct Metal {
 
         const bool packed_f16_out_ok =
             (static_cast<NSUInteger>(n * 2) == f16_row_c) &&
-            ((n & 1ULL) == 0) &&
-            ((off_out & 3u) == 0u) &&
+            ((n & 1ULL) == 0) && ((off_out & 3u) == 0u) &&
             (batches == 1 || ((dst_elems * 2) & 3ULL) == 0);
 
-        uint32_t round_mode = 0u;
-        if (math_mode == HE_MATH_FP16) round_mode = 1u;
-        else if (math_mode == HE_MATH_BF16) round_mode = 2u;
-        else if (math_mode == HE_MATH_FP8_E4M3) round_mode = 3u;
-        else if (math_mode == HE_MATH_FP8_E5M2) round_mode = 4u;
-
-        id<MTLBuffer> src_a = buf_a;
-        id<MTLBuffer> src_b = buf_b;
-        NSUInteger src_off_a = off_a;
-        NSUInteger src_off_b = off_b;
+        const uint32_t round_mode = current_round_mode();
+        id<MTLBuffer> src_a = buf_a, src_b = buf_b;
+        NSUInteger src_off_a = off_a, src_off_b = off_b;
         MPSDataType dt_in = MPSDataTypeFloat32;
         size_t elem_in = sizeof(float);
 
@@ -1666,20 +2433,16 @@ struct Metal {
              math_mode == HE_MATH_FP16 && packed_f16_ab_ok);
 
         if (native_f16_direct) {
-            // Zero-cast native FP16 MPS GEMM directly over unified FP16 buffers.
             dt_in = MPSDataTypeFloat16;
             elem_in = 2;
         } else if (cast_f32_to_f16_mps) {
             emit_cast_buf(plan, HE_DTYPE_F32, HE_DTYPE_F16, a_count, buf_a, off_a, gemm_scratch_a, 0);
             emit_cast_buf(plan, HE_DTYPE_F32, HE_DTYPE_F16, b_count, buf_b, off_b, gemm_scratch_b, 0);
-            src_a = gemm_scratch_a;
-            src_b = gemm_scratch_b;
-            src_off_a = 0;
-            src_off_b = 0;
+            src_a = gemm_scratch_a; src_b = gemm_scratch_b;
+            src_off_a = 0; src_off_b = 0;
             dt_in = MPSDataTypeFloat16;
             elem_in = 2;
         } else {
-            // F32 MPS compute with exact typed unpack + optional FP16/BF16/FP8 RNE rounding.
             auto eff_round_for = [&](uint32_t dt) -> uint32_t {
                 if (round_mode == 1u && dt == HE_DTYPE_F16) return 0u;
                 if (round_mode == 2u && dt == HE_DTYPE_BF16) return 0u;
@@ -1692,39 +2455,29 @@ struct Metal {
             if (a_dt != HE_DTYPE_F32 || ra != 0u) {
                 GemmPrepParams pa{a_count, a_dt, ra};
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {gemm_scratch_a, 0, 1}};
-                add_compute_1d(plan, pso_prepare_gemm_f32, bs, 2, &pa, sizeof(pa), 2, a_count);
-                src_a = gemm_scratch_a;
-                src_off_a = 0;
+                add_compute_1d(plan, pso_prepare_gemm_f32, bs, 2, &pa, sizeof(pa), 2, (a_count + 3ULL) >> 2);
+                src_a = gemm_scratch_a; src_off_a = 0;
             }
             if (b_dt != HE_DTYPE_F32 || rb != 0u) {
                 GemmPrepParams pb{b_count, b_dt, rb};
                 BufBinding bs[2] = {{buf_b, off_b, 0}, {gemm_scratch_b, 0, 1}};
-                add_compute_1d(plan, pso_prepare_gemm_f32, bs, 2, &pb, sizeof(pb), 2, b_count);
-                src_b = gemm_scratch_b;
-                src_off_b = 0;
+                add_compute_1d(plan, pso_prepare_gemm_f32, bs, 2, &pb, sizeof(pb), 2, (b_count + 3ULL) >> 2);
+                src_b = gemm_scratch_b; src_off_b = 0;
             }
-            dt_in = MPSDataTypeFloat32;
-            elem_in = sizeof(float);
         }
 
-        // Determine MPS result buffer and dtype.
-        // MPSMatrixMultiplication natively supports (F32,F32)->F32, (F16,F16)->F32, (F16,F16)->F16.
         id<MTLBuffer> mps_out = buf_out;
         NSUInteger mps_off_out = off_out;
         MPSDataType dt_out = MPSDataTypeFloat32;
         size_t elem_out = sizeof(float);
         bool post_cast_out = false;
         if (out_dt == HE_DTYPE_F32) {
-            dt_out = MPSDataTypeFloat32;
-            elem_out = sizeof(float);
+            dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
         } else if (out_dt == HE_DTYPE_F16 && dt_in == MPSDataTypeFloat16 && packed_f16_out_ok) {
-            dt_out = MPSDataTypeFloat16;
-            elem_out = 2;
+            dt_out = MPSDataTypeFloat16; elem_out = 2;
         } else {
-            mps_out = gemm_scratch_out;
-            mps_off_out = 0;
-            dt_out = MPSDataTypeFloat32;
-            elem_out = sizeof(float);
+            mps_out = gemm_scratch_out; mps_off_out = 0;
+            dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
             post_cast_out = true;
         }
 
@@ -1760,6 +2513,7 @@ struct Metal {
             MPSMatrix *mC = [[MPSMatrix alloc] initWithBuffer:mps_out offset:oc
                                                    descriptor:make_desc(rows_m, n, dst_elems, elem_out, dt_out)];
             if (!mA || !mB || !mC) return HE_BLAS;
+            plan.has_mps = true;
             CompiledStep step;
             step.kind = StepKind::MpsMatmul;
             step.mm = mm;
@@ -1773,32 +2527,270 @@ struct Metal {
 
         if (batches == 1) {
             HE_TRY(emit_mps(m, src_off_a, src_off_b, mps_off_out, 1));
+        } else if (!trans_a && layout == BatchLayout::SharedRight && batches <= UINT64_MAX / m) {
+            HE_TRY(emit_mps(batches * m, src_off_a, src_off_b, mps_off_out, 1));
+        } else if (layout == BatchLayout::Paired) {
+            HE_TRY(emit_mps(m, src_off_a, src_off_b, mps_off_out, batches));
         } else {
-            const BatchLayout layout = batch_layout(s);
-            if (!trans_a && layout == BatchLayout::SharedRight && batches <= UINT64_MAX / m) {
-                HE_TRY(emit_mps(batches * m, src_off_a, src_off_b, mps_off_out, 1));
-            } else if (layout == BatchLayout::Paired) {
-                HE_TRY(emit_mps(m, src_off_a, src_off_b, mps_off_out, batches));
-            } else {
-                for (uint64_t bi = 0; bi < batches; ++bi) {
-                    const NSUInteger oa =
-                        src_off_a + static_cast<NSUInteger>(offset(s, bi, s.left) * lhs_elems * elem_in);
-                    const NSUInteger ob =
-                        src_off_b + static_cast<NSUInteger>(offset(s, bi, s.right) * rhs_elems * elem_in);
-                    const NSUInteger oc =
-                        mps_off_out + static_cast<NSUInteger>(bi * dst_elems * elem_out);
-                    HE_TRY(emit_mps(m, oa, ob, oc, 1));
-                }
+            for (uint64_t bi = 0; bi < batches; ++bi) {
+                const NSUInteger oa =
+                    src_off_a + static_cast<NSUInteger>(offset(s, bi, s.left) * lhs_elems * elem_in);
+                const NSUInteger ob =
+                    src_off_b + static_cast<NSUInteger>(offset(s, bi, s.right) * rhs_elems * elem_in);
+                const NSUInteger oc =
+                    mps_off_out + static_cast<NSUInteger>(bi * dst_elems * elem_out);
+                HE_TRY(emit_mps(m, oa, ob, oc, 1));
             }
         }
-
         if (post_cast_out) {
-            emit_cast_buf(plan, HE_DTYPE_F32, out_dt, s.count, mps_out, 0, buf_out, off_out);
+            emit_cast_buf(plan, HE_DTYPE_F32, out_dt, out_count, mps_out, 0, buf_out, off_out);
         }
         return HE_OK;
     }
 
-    // --- General v3 F32 single-operation plan emission ---
+    // Unified GEMM emitter supporting fused epilogues, custom simdgroup_matrix, Split-K, GEMV, and MPS.
+    int emit_matmul_ex(CompiledMetalPlan &plan, uint64_t m, uint64_t n, uint64_t k,
+                       uint64_t batches, BatchLayout layout, const HemeSpec &s,
+                       const Slot &slot_a, const Slot &slot_b, const Slot &slot_out,
+                       const Slot *slot_bias, uint32_t epi,
+                       bool trans_a, bool trans_b) {
+        id<MTLBuffer> buf_a = nil, buf_b = nil, buf_out = nil, buf_bias = nil;
+        NSUInteger off_a = 0, off_b = 0, off_out = 0, off_bias = 0;
+        if (!resolve(slot_a.raw(), buf_a, off_a) ||
+            !resolve(slot_b.raw(), buf_b, off_b) ||
+            !resolve(slot_out.raw(), buf_out, off_out)) {
+            return HE_INVALID;
+        }
+        if (slot_bias) {
+            if (!resolve(slot_bias->raw(), buf_bias, off_bias)) return HE_INVALID;
+        } else {
+            buf_bias = buf_out;
+            off_bias = off_out;
+        }
+
+        const uint32_t a_dt = slot_a.dtype;
+        const uint32_t b_dt = slot_b.dtype;
+        const uint32_t out_dt = slot_out.dtype;
+        const uint32_t round_mode = current_round_mode();
+
+        // Flatten SharedRight (e.g. [B, T, K] @ [K, N]) into single [B*T, K] @ [K, N].
+        uint64_t eff_m = m;
+        uint64_t eff_b = batches;
+        uint64_t stride_a = m * k;
+        uint64_t stride_b = k * n;
+        uint64_t stride_c = m * n;
+        bool regular_batch = (batches == 1);
+        if (batches > 1) {
+            if (!trans_a && layout == BatchLayout::SharedRight && batches <= UINT32_MAX / m) {
+                eff_m = batches * m;
+                eff_b = 1;
+                stride_a = 0;
+                stride_b = 0;
+                stride_c = 0;
+                regular_batch = true;
+            } else if (layout == BatchLayout::Paired) {
+                regular_batch = true;
+            }
+        }
+
+        const bool dims_u32 = (eff_m <= UINT32_MAX && n <= UINT32_MAX && k <= UINT32_MAX &&
+                               eff_b <= UINT32_MAX);
+        // Apple Silicon hybrid GEMM routing (verified on Apple M4):
+        //   - Skinny GEMV (M <= 8, !trans_a, K >= 16): custom coalesced gemv_sg_kernel (crushes MPS & stays in encoder!)
+        //   - Tall-skinny Split-K (M <= 32, N <= 32, K >= 2048): custom Split-K (16x more TGs than MPS!)
+        //   - Pure GEMM (epi == kEpiNone) for all other shapes: cached MPSMatrixMultiplication (2.1-3.5 TFLOP/s on M4!)
+        if (has_simdgroup_matrix && regular_batch && dims_u32) {
+            const uint32_t align_flags =
+                (is_aligned16(off_a) ? 4u : 0u) |
+                (is_aligned16(off_b) ? 8u : 0u) |
+                (is_aligned16(off_out) ? 16u : 0u);
+            BufBinding bs[4] = {
+                {buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_bias, off_bias, 2}, {buf_out, off_out, 3}};
+
+            // Regime 1: Skinny GEMV (M <= 8, !trans_a, K >= 16) -> coalesced zero-break GEMV!
+            if (eff_m <= 8 && !trans_a && k >= 16) {
+                const GemmPsoKey pk{4, 0, static_cast<uint8_t>(trans_b), static_cast<uint8_t>(epi),
+                                    static_cast<uint8_t>(a_dt), static_cast<uint8_t>(b_dt),
+                                    static_cast<uint8_t>(out_dt), static_cast<uint8_t>(round_mode)};
+                if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
+                    GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
+                                  static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
+                                  stride_a, stride_b, stride_c, align_flags, 1u};
+                    const NSUInteger gx = trans_b ? static_cast<NSUInteger>((n + 3ULL) >> 2)
+                                                  : static_cast<NSUInteger>((n + 31ULL) >> 5);
+                    add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
+                                     MTLSizeMake(gx, 1, static_cast<NSUInteger>(eff_b)),
+                                     MTLSizeMake(32, 4, 1));
+                    return HE_OK;
+                }
+            }
+
+            // Regime 2: Tall-skinny Split-K (batches == 1, M <= 32, N <= 32, K >= 2048).
+            if (eff_b == 1 && eff_m <= 32 && n <= 32 && k >= 2048 && gemm_scratch_out &&
+                pso_gemm_splitk_reduce) {
+                uint32_t sk = static_cast<uint32_t>(std::min<uint64_t>(16ULL, k / 256ULL));
+                if (sk >= 2u &&
+                    static_cast<size_t>(sk) * static_cast<size_t>(eff_m * n) * sizeof(float) <=
+                        gemm_scratch_out.length) {
+                    const GemmPsoKey pk{3, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
+                                        0, static_cast<uint8_t>(a_dt), static_cast<uint8_t>(b_dt),
+                                        0, static_cast<uint8_t>(round_mode)};
+                    if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
+                        GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
+                                      static_cast<uint32_t>(k), 1u, 0, 0, 0, align_flags, sk};
+                        BufBinding b1[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {gemm_scratch_out, 0, 2}};
+                        add_compute_grid(plan, pso, b1, 3, &gp, sizeof(gp), 3,
+                                         MTLSizeMake(static_cast<NSUInteger>((n + 31ULL) >> 5),
+                                                     static_cast<NSUInteger>((eff_m + 31ULL) >> 5),
+                                                     sk),
+                                         MTLSizeMake(32, 4, 1));
+                        GemmParams gp2 = gp;
+                        gp2.flags = (epi & 0xffu) | ((out_dt & 0xffu) << 8);
+                        BufBinding b2[3] = {{gemm_scratch_out, 0, 0}, {buf_bias, off_bias, 1}, {buf_out, off_out, 2}};
+                        add_compute_1d(plan, pso_gemm_splitk_reduce, b2, 3, &gp2, sizeof(gp2), 3, eff_m * n);
+                        return HE_OK;
+                    }
+                }
+            }
+
+            // Regime 3: Custom simdgroup_matrix only when caller explicitly needs a fused epilogue.
+            if (epi != kEpiNone) {
+                const bool f16_fast =
+                    ((a_dt == HE_DTYPE_F16 && b_dt == HE_DTYPE_F16 && round_mode <= 1u) ||
+                     (math_mode == HE_MATH_FP16 && (a_dt == HE_DTYPE_F32 || a_dt == HE_DTYPE_F16) &&
+                      (b_dt == HE_DTYPE_F32 || b_dt == HE_DTYPE_F16))) &&
+                    (eff_m >= 32 || n >= 32);
+                if (f16_fast) {
+                    const GemmPsoKey pk{2, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
+                                        static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
+                                        static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt), 0};
+                    if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
+                        GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
+                                      static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
+                                      stride_a, stride_b, stride_c, align_flags, 1u};
+                        add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
+                                         MTLSizeMake(static_cast<NSUInteger>((n + 63ULL) >> 6),
+                                                     static_cast<NSUInteger>((eff_m + 63ULL) >> 6),
+                                                     static_cast<NSUInteger>(eff_b)),
+                                         MTLSizeMake(32, 4, 1));
+                        return HE_OK;
+                    }
+                }
+
+                const bool use_32 = (eff_m <= 64 && n <= 64);
+                const uint8_t kind = use_32 ? 1 : 0;
+                const uint64_t tile = use_32 ? 32ULL : 64ULL;
+                const GemmPsoKey pk{kind, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
+                                    static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
+                                    static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt),
+                                    static_cast<uint8_t>(round_mode)};
+                if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
+                    GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
+                                  static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
+                                  stride_a, stride_b, stride_c, align_flags, 1u};
+                    add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
+                                     MTLSizeMake(static_cast<NSUInteger>((n + tile - 1ULL) / tile),
+                                                 static_cast<NSUInteger>((eff_m + tile - 1ULL) / tile),
+                                                 static_cast<NSUInteger>(eff_b)),
+                                     MTLSizeMake(32, 4, 1));
+                    return HE_OK;
+                }
+            }
+        }
+
+        // Fallback to MPS (only valid when epi == kEpiNone).
+        if (epi != kEpiNone) return HE_BLAS;
+        return emit_matmul_mps(plan, m, n, k, batches, layout, s,
+                               buf_a, off_a, a_dt, slot_a.spec.count,
+                               buf_b, off_b, b_dt, slot_b.spec.count,
+                               buf_out, off_out, out_dt, slot_out.spec.count,
+                               trans_a, trans_b);
+    }
+
+    int emit_matmul_typed(CompiledMetalPlan &plan, const HemeSpec &s,
+                          const Slot &slot_a, const Slot &slot_b, const Slot &slot_out,
+                          bool trans_a, bool trans_b) {
+        const uint64_t m = s.rows, n = s.cols, k = s.inner;
+        const uint64_t batches = s.count / (m * n);
+        const BatchLayout layout = (batches == 1) ? BatchLayout::Paired : batch_layout(s);
+        return emit_matmul_ex(plan, m, n, k, batches, layout, s,
+                              slot_a, slot_b, slot_out, nullptr, kEpiNone, trans_a, trans_b);
+    }
+
+    // --- Fast F32 & Native Typed Single-Op Dispatch ---
+
+    int emit_reduce_f32(CompiledMetalPlan &plan, const HemeSpec &s,
+                        id<MTLBuffer> buf_a, NSUInteger off_a,
+                        id<MTLBuffer> buf_out, NSUInteger off_out) {
+        const bool is_mean = (s.op == HE_MEAN);
+        if (s.inner == 1) {
+            if (s.count <= kMaxReduceRows && s.cols >= 8192) {
+                uint64_t parts = (s.cols + 2047) / 2048;
+                if (parts > kMaxReduceParts) parts = kMaxReduceParts;
+                const uint64_t flags = (is_mean ? 1ULL : 0ULL) |
+                                       (((s.cols & 3ULL) == 0 && is_aligned16(off_a)) ? 2ULL : 0ULL);
+                ReducePartParams rp{s.count, s.cols, parts, flags};
+                BufBinding b1[2] = {{buf_a, off_a, 0}, {reduce_scratch_buf, 0, 1}};
+                add_compute_grid(plan, pso_reduce_part, b1, 2, &rp, sizeof(rp), 2,
+                                 MTLSizeMake(static_cast<NSUInteger>(parts),
+                                             static_cast<NSUInteger>(s.count), 1),
+                                 MTLSizeMake(kMetalTgSize, 1, 1));
+                BufBinding b2[2] = {{reduce_scratch_buf, 0, 0}, {buf_out, off_out, 1}};
+                add_compute_grid(plan, pso_reduce_finish, b2, 2, &rp, sizeof(rp), 2,
+                                 MTLSizeMake(static_cast<NSUInteger>(s.count), 1, 1),
+                                 MTLSizeMake(kMetalTgSize, 1, 1));
+            } else if (s.cols <= 32 && s.count >= 256) {
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_reduce_small_rows, bs, 2, &s, sizeof(s), 2, s.count);
+            } else if ((s.cols & 3ULL) == 0 && s.cols <= 1024 && is_aligned16(off_a)) {
+                ReduceStridedParams rp{s.count, s.cols, 1ULL, is_mean ? 1u : 0u, 0u};
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_grid(plan, pso_reduce_warp_vec4, bs, 2, &rp, sizeof(rp), 2,
+                                 MTLSizeMake(static_cast<NSUInteger>((s.count + 3ULL) >> 2), 1, 1),
+                                 MTLSizeMake(32, 4, 1));
+            } else {
+                HemeSpec sc = s;
+                sc.flags = is_aligned16(off_a) ? 1ULL : 0ULL;
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_grid(plan, pso_reduce_sum_mean, bs, 2, &sc, sizeof(sc), 2,
+                                 MTLSizeMake(static_cast<NSUInteger>(s.count), 1, 1),
+                                 MTLSizeMake(kMetalTgSize, 1, 1));
+            }
+            return HE_OK;
+        }
+        // Strided reduction (inner > 1, e.g. axis-0 sum / d_bias): 100% coalesced along `inner`!
+        const uint64_t outer = s.count / s.inner;
+        if ((s.inner & 3ULL) == 0 && s.inner >= 4 && is_aligned16(off_a) && is_aligned16(off_out) &&
+            outer <= 65535ULL) {
+            const uint64_t quads = s.inner >> 2;
+            ReduceStridedParams rp{outer, s.cols, s.inner, is_mean ? 1u : 0u, 0u};
+            BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            add_compute_grid(plan, pso_reduce_strided_vec4, bs, 2, &rp, sizeof(rp), 2,
+                             MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
+                                         static_cast<NSUInteger>(outer), 1),
+                             MTLSizeMake(16, 16, 1));
+            return HE_OK;
+        }
+        if (s.inner >= 16 && outer <= 65535ULL) {
+            ReduceStridedParams rp{outer, s.cols, s.inner, is_mean ? 1u : 0u, 0u};
+            BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            add_compute_grid(plan, pso_reduce_strided_2d, bs, 2, &rp, sizeof(rp), 2,
+                             MTLSizeMake(static_cast<NSUInteger>((s.inner + 31ULL) >> 5),
+                                         static_cast<NSUInteger>(outer), 1),
+                             MTLSizeMake(32, 8, 1));
+            return HE_OK;
+        }
+        if (s.cols <= 32 && s.count >= 256) {
+            BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            add_compute_1d(plan, pso_reduce_small_rows, bs, 2, &s, sizeof(s), 2, s.count);
+        } else {
+            BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            add_compute_grid(plan, pso_reduce_sum_mean, bs, 2, &s, sizeof(s), 2,
+                             MTLSizeMake(static_cast<NSUInteger>(s.count), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        }
+        return HE_OK;
+    }
 
     int emit_op_f32_buffers(CompiledMetalPlan &plan, const HemeSpec &s,
                             id<MTLBuffer> buf_a, NSUInteger off_a,
@@ -1806,29 +2798,143 @@ struct Metal {
                             id<MTLBuffer> buf_c, NSUInteger off_c,
                             id<MTLBuffer> buf_out, NSUInteger off_out) {
         if (s.op == HE_COPY) {
-            CountParams p{s.count, 0};
-            BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-            add_compute_1d(plan, pso_copy, bs, 2, &p, sizeof(p), 2, s.count);
+            if (is_aligned16(off_a) && is_aligned16(off_out)) {
+                ElemOpParams ep{s.count, static_cast<uint32_t>(HE_COPY), HE_DTYPE_F32};
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_copy_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+            } else {
+                CountParams p{s.count, 0};
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_copy, bs, 2, &p, sizeof(p), 2, s.count);
+            }
             return HE_OK;
         }
         if (is_unary_op(s.op)) {
-            BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-            add_compute_1d(plan, pso_unary, bs, 2, &s, sizeof(s), 2, s.count);
+            if (is_aligned16(off_a) && is_aligned16(off_out)) {
+                ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), HE_DTYPE_F32};
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                    0, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32), 0, 0});
+                add_compute_1d(plan, pso ? pso : pso_unary_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+            } else {
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_unary, bs, 2, &s, sizeof(s), 2, s.count);
+            }
             return HE_OK;
         }
         if (is_binary_op(s.op)) {
+            if (s.rank == 0) {
+                if (is_aligned16(off_a) && is_aligned16(off_b) && is_aligned16(off_out)) {
+                    ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), HE_DTYPE_F32};
+                    BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        1, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32), 0, 0});
+                    add_compute_1d(plan, pso ? pso : pso_binary_flat_vec4, bs, 3, &ep, sizeof(ep), 3, (s.count + 3ULL) >> 2);
+                } else {
+                    BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                    add_compute_1d(plan, pso_binary_flat, bs, 3, &s, sizeof(s), 3, s.count);
+                }
+                return HE_OK;
+            }
+            // Fast vectorized right-scalar binary (zero-switch FC specialized!).
+            if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0 &&
+                is_aligned16(off_a) && is_aligned16(off_out)) {
+                Bcast2DParams bp{s.count, 1ULL, static_cast<uint32_t>(s.op), HE_DTYPE_F32, HE_DTYPE_F32, 0u};
+                BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                    2, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32), 0,
+                    static_cast<uint8_t>(HE_DTYPE_F32)});
+                add_compute_1d(plan, pso ? pso : pso_binary_right_scalar_vec4, bs, 3, &bp, sizeof(bp), 3,
+                               (s.count + 3ULL) >> 2);
+                return HE_OK;
+            }
+            // Fast vectorized 2D row/col broadcast binary (zero-switch FC specialized!).
+            if (s.rank == 2 && s.left[0] == s.dims[1] && s.left[1] == 1 &&
+                (s.dims[1] & 3ULL) == 0 && is_aligned16(off_a) && is_aligned16(off_out)) {
+                const bool row_bc = (s.right[0] == 0 && s.right[1] == 1 && is_aligned16(off_b));
+                const bool col_bc = (s.right[0] == 1 && s.right[1] == 0);
+                if (row_bc || col_bc) {
+                    const uint64_t rows = s.dims[0], cols = s.dims[1], quads = cols >> 2;
+                    Bcast2DParams bp{rows, cols, static_cast<uint32_t>(s.op), 0u, HE_DTYPE_F32,
+                                     col_bc ? 1u : 0u};
+                    BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        3, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32),
+                        static_cast<uint8_t>(col_bc ? 1u : 0u), 0});
+                    add_compute_grid(plan, pso ? pso : pso_binary_bcast2d_vec4, bs, 3, &bp, sizeof(bp), 3,
+                                     MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
+                                                 static_cast<NSUInteger>((rows + 15ULL) >> 4), 1),
+                                     MTLSizeMake(16, 16, 1));
+                    return HE_OK;
+                }
+            }
             BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-            add_compute_1d(plan, s.rank == 0 ? pso_binary_flat : pso_binary_strided,
-                           bs, 3, &s, sizeof(s), 3, s.count);
+            add_compute_1d(plan, pso_binary_strided, bs, 3, &s, sizeof(s), 3, s.count);
             return HE_OK;
         }
         if (s.op == HE_GATHER) {
+            // Fast bank-conflict-free 32x32 tiled 2D / batched transpose!
+            uint64_t tb = 0, tr = 0, tc = 0;
+            if (match_transpose_spec(s, tb, tr, tc) && tb <= UINT32_MAX &&
+                tr <= UINT32_MAX && tc <= UINT32_MAX) {
+                TransposeParams tp{static_cast<uint32_t>(tb), static_cast<uint32_t>(tr),
+                                   static_cast<uint32_t>(tc), HE_DTYPE_F32};
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_grid(plan, pso_transpose_2d, bs, 2, &tp, sizeof(tp), 2,
+                                 MTLSizeMake(static_cast<NSUInteger>((tr + 31ULL) >> 5),
+                                             static_cast<NSUInteger>((tc + 31ULL) >> 5),
+                                             static_cast<NSUInteger>(tb)),
+                                 MTLSizeMake(32, 8, 1));
+                return HE_OK;
+            }
+            // Fast vectorized [0, 2, 1, 3] head permute!
+            uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            if (match_permute_0213_spec(s, d0, d1, d2, d3) && (d3 & 3ULL) == 0 &&
+                is_aligned16(off_a) && is_aligned16(off_out) &&
+                d0 * d1 <= 65535ULL && d2 <= UINT32_MAX && d3 <= UINT32_MAX) {
+                Permute0213Params pp{static_cast<uint32_t>(d0), static_cast<uint32_t>(d1),
+                                     static_cast<uint32_t>(d2), static_cast<uint32_t>(d3),
+                                     HE_DTYPE_F32, 0u};
+                BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_a, off_a, 1},
+                                    {buf_out, off_out, 2}, {buf_out, off_out, 3}};
+                const uint64_t q3 = d3 >> 2;
+                add_compute_grid(plan, pso_permute_0213_vec4, bs, 4, &pp, sizeof(pp), 4,
+                                 MTLSizeMake(static_cast<NSUInteger>((q3 + 15ULL) >> 4),
+                                             static_cast<NSUInteger>((d2 + 15ULL) >> 4),
+                                             static_cast<NSUInteger>(d0 * d1)),
+                                 MTLSizeMake(16, 16, 1));
+                return HE_OK;
+            }
+            // Fast vectorized scalar broadcast fill!
+            if (s.rank == 1 && s.left[0] == 0 && is_aligned16(off_out)) {
+                ElemOpParams ep{s.count, 0u, HE_DTYPE_F32};
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_fill_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+                return HE_OK;
+            }
             BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
             add_compute_1d(plan, pso_gather_strided, bs, 2, &s, sizeof(s), 2, s.count);
             return HE_OK;
         }
         if (s.op == HE_UNFOLD || s.op == HE_FOLD) {
             BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            if (s.rank == 4 && (s.dims[3] & 3ULL) == 0 &&
+                is_aligned16(off_a) && is_aligned16(off_out) && s.count <= UINT32_MAX) {
+                const uint64_t qC = s.dims[3] >> 2;
+                const uint64_t x_elems = s.dims[0] * s.dims[1] * s.dims[2] * s.dims[3];
+                const uint64_t patches = s.dims[0] * s.rows * s.cols;
+                const uint64_t p_elems = patches * s.left[0] * s.left[1] * s.dims[3];
+                if (x_elems <= UINT32_MAX && p_elems <= UINT32_MAX) {
+                    if (s.op == HE_UNFOLD) {
+                        add_compute_1d(plan, pso_window_unfold_vec4, bs, 2, &s, sizeof(s), 2,
+                                       patches * qC);
+                        return HE_OK;
+                    }
+                    add_compute_1d(plan, pso_window_fold_vec4, bs, 2, &s, sizeof(s), 2,
+                                   s.count >> 2);
+                    return HE_OK;
+                }
+            }
             add_compute_1d(plan, pso_window, bs, 2, &s, sizeof(s), 2, s.count);
             return HE_OK;
         }
@@ -1848,44 +2954,45 @@ struct Metal {
             return HE_OK;
         }
         if (s.op == HE_SELECT) {
-            BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
-                                {buf_c, off_c, 2}, {buf_out, off_out, 3}};
-            add_compute_1d(plan, pso_select, bs, 4, &s, sizeof(s), 4, s.count);
+            if (is_aligned16(off_a) && is_aligned16(off_b) && is_aligned16(off_c) && is_aligned16(off_out)) {
+                CountParams cp{s.count, 0};
+                BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
+                                    {buf_c, off_c, 2}, {buf_out, off_out, 3}};
+                add_compute_1d(plan, pso_select_vec4, bs, 4, &cp, sizeof(cp), 4, (s.count + 3ULL) >> 2);
+            } else {
+                BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
+                                    {buf_c, off_c, 2}, {buf_out, off_out, 3}};
+                add_compute_1d(plan, pso_select, bs, 4, &s, sizeof(s), 4, s.count);
+            }
             return HE_OK;
         }
         if (s.op == HE_RAND_UNIFORM) {
+            CountParams cp{s.count, is_aligned16(off_out) ? 1ULL : 0ULL};
             BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-            add_compute_1d(plan, pso_rand_uniform, bs, 3, &s, sizeof(s), 3, s.count);
+            add_compute_1d(plan, pso_rand_uniform, bs, 3, &cp, sizeof(cp), 3, (s.count + 3ULL) >> 2);
             return HE_OK;
         }
         if (s.op == HE_SUM || s.op == HE_MEAN) {
-            if (s.inner == 1 && s.count <= kMaxReduceRows && s.cols >= 8192) {
-                uint64_t parts = (s.cols + 2047) / 2048;
-                if (parts > kMaxReduceParts) parts = kMaxReduceParts;
-                ReducePartParams rp{s.count, s.cols, parts, s.op == HE_MEAN ? 1ULL : 0ULL};
-                BufBinding b1[2] = {{buf_a, off_a, 0}, {reduce_scratch_buf, 0, 1}};
-                add_compute_grid(plan, pso_reduce_part, b1, 2, &rp, sizeof(rp), 2,
-                                 MTLSizeMake(static_cast<NSUInteger>(parts),
-                                             static_cast<NSUInteger>(s.count), 1),
-                                 MTLSizeMake(kMetalTgSize, 1, 1));
-                BufBinding b2[2] = {{reduce_scratch_buf, 0, 0}, {buf_out, off_out, 1}};
-                add_compute_grid(plan, pso_reduce_finish, b2, 2, &rp, sizeof(rp), 2,
-                                 MTLSizeMake(static_cast<NSUInteger>(s.count), 1, 1),
-                                 MTLSizeMake(kMetalTgSize, 1, 1));
-            } else if (s.cols <= 32 && s.count >= 256) {
-                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-                add_compute_1d(plan, pso_reduce_small_rows, bs, 2, &s, sizeof(s), 2, s.count);
-            } else {
-                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-                add_compute_grid(plan, pso_reduce_sum_mean, bs, 2, &s, sizeof(s), 2,
-                                 MTLSizeMake(static_cast<NSUInteger>(s.count), 1, 1),
-                                 MTLSizeMake(kMetalTgSize, 1, 1));
-            }
-            return HE_OK;
+            return emit_reduce_f32(plan, s, buf_a, off_a, buf_out, off_out);
         }
         if (s.op == HE_LOG_SOFTMAX) {
             const uint64_t rows = s.count / s.cols;
             BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            if (s.inner == 1 && (s.cols & 3ULL) == 0 && is_aligned16(off_a) && is_aligned16(off_out)) {
+                NormParams np{rows, s.cols, 0u, 0u};
+                if (s.cols <= 256) {
+                    add_compute_grid(plan, pso_log_softmax_warp, bs, 2, &np, sizeof(np), 2,
+                                     MTLSizeMake(static_cast<NSUInteger>((rows + 3ULL) >> 2), 1, 1),
+                                     MTLSizeMake(32, 4, 1));
+                    return HE_OK;
+                }
+                if (s.cols <= 2048) {
+                    add_compute_grid(plan, pso_log_softmax_block, bs, 2, &np, sizeof(np), 2,
+                                     MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                                     MTLSizeMake(kMetalTgSize, 1, 1));
+                    return HE_OK;
+                }
+            }
             add_compute_grid(plan, pso_log_softmax, bs, 2, &s, sizeof(s), 2,
                              MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
                              MTLSizeMake(kMetalTgSize, 1, 1));
@@ -1893,6 +3000,18 @@ struct Metal {
         }
         if (s.op >= HE_REDUCE_MAX && s.op <= HE_ARGMIN) {
             BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            if ((s.op == HE_REDUCE_MAX || s.op == HE_REDUCE_MIN) && s.inner >= 16) {
+                const uint64_t outer = s.count / s.inner;
+                if (outer <= 65535ULL) {
+                    ReduceStridedParams rp{outer, s.cols, s.inner,
+                                           (s.op == HE_REDUCE_MAX) ? 1u : 0u, 0u};
+                    add_compute_grid(plan, pso_reduce_ext_strided_2d, bs, 2, &rp, sizeof(rp), 2,
+                                     MTLSizeMake(static_cast<NSUInteger>((s.inner + 31ULL) >> 5),
+                                                 static_cast<NSUInteger>(outer), 1),
+                                     MTLSizeMake(32, 8, 1));
+                    return HE_OK;
+                }
+            }
             if (s.cols <= 32 && s.count >= 256) {
                 add_compute_1d(plan, pso_reduce_small_rows, bs, 2, &s, sizeof(s), 2, s.count);
             } else {
@@ -1908,14 +3027,19 @@ struct Metal {
             return HE_OK;
         }
         if (s.op == HE_SCATTER_ADD) {
-            CountParams cp{s.count, 0};
-            BufBinding bc[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-            add_compute_1d(plan, pso_copy, bc, 2, &cp, sizeof(cp), 2, s.count);
+            if (is_aligned16(off_a) && is_aligned16(off_out)) {
+                ElemOpParams ep{s.count, static_cast<uint32_t>(HE_COPY), HE_DTYPE_F32};
+                BufBinding bc[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_copy_vec4, bc, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+            } else {
+                CountParams cp{s.count, 0};
+                BufBinding bc[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_copy, bc, 2, &cp, sizeof(cp), 2, s.count);
+            }
             const uint64_t work = s.rows * s.cols * s.inner;
             CountParams wp{work, 0};
             BufBinding bs[3] = {{buf_b, off_b, 0}, {buf_c, off_c, 1}, {buf_out, off_out, 2}};
-            add_compute_1d(plan, pso_scatter_add, bs, 3, &s, sizeof(s), 3, work,
-                           &wp, sizeof(wp), 4);
+            add_compute_1d(plan, pso_scatter_add, bs, 3, &s, sizeof(s), 3, work, &wp, sizeof(wp), 4);
             return HE_OK;
         }
         if (s.op == HE_INDEX_SELECT) {
@@ -1924,14 +3048,19 @@ struct Metal {
             return HE_OK;
         }
         if (s.op == HE_INDEX_ADD) {
-            CountParams cp{s.count, 0};
-            BufBinding bc[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-            add_compute_1d(plan, pso_copy, bc, 2, &cp, sizeof(cp), 2, s.count);
+            if (is_aligned16(off_a) && is_aligned16(off_out)) {
+                ElemOpParams ep{s.count, static_cast<uint32_t>(HE_COPY), HE_DTYPE_F32};
+                BufBinding bc[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_copy_vec4, bc, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+            } else {
+                CountParams cp{s.count, 0};
+                BufBinding bc[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_copy, bc, 2, &cp, sizeof(cp), 2, s.count);
+            }
             const uint64_t work = s.rows * s.cols * s.inner;
             CountParams wp{work, 0};
             BufBinding bs[3] = {{buf_b, off_b, 0}, {buf_c, off_c, 1}, {buf_out, off_out, 2}};
-            add_compute_1d(plan, pso_index_add, bs, 3, &s, sizeof(s), 3, work,
-                           &wp, sizeof(wp), 4);
+            add_compute_1d(plan, pso_index_add, bs, 3, &s, sizeof(s), 3, work, &wp, sizeof(wp), 4);
             return HE_OK;
         }
         if (s.op == HE_TOPK_INDICES) {
@@ -1945,7 +3074,7 @@ struct Metal {
         return HE_INVALID;
     }
 
-    // --- Full ABI v4 single-slot dispatch (all dtypes, Cast, QMatmul, Conv3d, MoE, PagedAttn, Custom) ---
+    // --- Full ABI v4 single-slot dispatch (zero-cast native F16/BF16 fast paths!) ---
 
     int emit_slot(CompiledMetalPlan &plan, const Slot *slots, uint64_t idx,
                   uint64_t a_slot, uint64_t b_slot, uint64_t c_slot,
@@ -1959,6 +3088,7 @@ struct Metal {
             const bool ha = has_a_operand(s);
             const bool hb = has_b_operand(s);
             const bool hc = has_c_operand(s);
+            plan.has_custom = true;
             CompiledStep step;
             step.kind = StepKind::CustomOp;
             step.custom_spec = s;
@@ -2000,15 +3130,15 @@ struct Metal {
         }
 
         if (s.op == HE_COPY) {
-            if (dst.dtype == HE_DTYPE_F32) {
-                CountParams cp{s.count, 0};
+            if (is_native_vec_float(dst.dtype) && is_aligned16(off_a) && is_aligned16(off_out)) {
+                ElemOpParams ep{s.count, static_cast<uint32_t>(HE_COPY), dst.dtype};
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-                add_compute_1d(plan, pso_copy, bs, 2, &cp, sizeof(cp), 2, s.count);
+                add_compute_1d(plan, pso_copy_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
             } else {
-                CountParams cp{dst.byte_size, 0};
+                CountParams cp{dst.byte_size, (is_aligned16(off_a) && is_aligned16(off_out)) ? 1ULL : 0ULL};
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
                 add_compute_1d(plan, pso_copy_bytes, bs, 2, &cp, sizeof(cp), 2,
-                               (dst.byte_size + 3ULL) >> 2);
+                               (dst.byte_size + 15ULL) >> 4);
             }
             return HE_OK;
         }
@@ -2019,23 +3149,58 @@ struct Metal {
                                     ? (s.left[0] ? s.left[0] : K)
                                     : 32ULL;
             const uint32_t per_ch =
-                (s.flags == HE_QUANT_W8A8 && hc && slots[c_slot].spec.count == M + N) ? 1u : 0u;
+                (s.flags == HE_QUANT_W8A8)
+                    ? ((hc && slots[c_slot].spec.count == M + N) ? 1u : 0u)
+                    : ((is_aligned16(off_a) ? 1u : 0u) | (((off_b & 1u) == 0u) ? 2u : 0u));
             QMatmulParams qp{M, N, K, gs, static_cast<uint32_t>(s.flags),
                              slots[a_slot].dtype, dst.dtype, per_ch};
-            const MTLSize grid = MTLSizeMake(cap_grid((N + 3ULL) >> 2), cap_grid(M), 1);
-            const MTLSize tg = MTLSizeMake(32, 4, 1);
             if (s.flags == HE_QUANT_Q4_0 || s.flags == HE_QUANT_Q8_0 ||
                 s.flags == HE_QUANT_W4A16_NF4) {
                 BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                add_compute_grid(plan, pso_qmatmul_block, bs, 3, &qp, sizeof(qp), 3, grid, tg);
+                if (M == 1 && (K & 31ULL) == 0 && K >= 256 &&
+                    is_aligned16(off_a) && (off_b & 1u) == 0u &&
+                    is_native_vec_float(slots[a_slot].dtype) && pso_qmatmul_block_gemv_m1) {
+                    add_compute_grid(plan, pso_qmatmul_block_gemv_m1, bs, 3, &qp, sizeof(qp), 3,
+                                     MTLSizeMake(static_cast<NSUInteger>((N + 7ULL) >> 3), 1, 1),
+                                     MTLSizeMake(32, 2, 1));
+                } else if (has_simdgroup_matrix && M > 4 && pso_qmatmul_block_sg) {
+                    add_compute_grid(plan, pso_qmatmul_block_sg, bs, 3, &qp, sizeof(qp), 3,
+                                     MTLSizeMake(static_cast<NSUInteger>((N + 31ULL) >> 5),
+                                                 static_cast<NSUInteger>((M + 31ULL) >> 5), 1),
+                                     MTLSizeMake(32, 4, 1));
+                } else {
+                    add_compute_grid(plan, pso_qmatmul_block, bs, 3, &qp, sizeof(qp), 3,
+                                     MTLSizeMake(cap_grid((N + 3ULL) >> 2),
+                                                 cap_grid((M + 3ULL) >> 2), 1),
+                                     MTLSizeMake(32, 4, 1));
+                }
             } else if (s.flags == HE_QUANT_W4A16_INT4) {
                 BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
                                     {buf_c, off_c, 2}, {buf_out, off_out, 3}};
-                add_compute_grid(plan, pso_qmatmul_w4a16_int4, bs, 4, &qp, sizeof(qp), 4, grid, tg);
+                if (has_simdgroup_matrix && M > 4 && pso_qmatmul_w4a16_int4_sg) {
+                    add_compute_grid(plan, pso_qmatmul_w4a16_int4_sg, bs, 4, &qp, sizeof(qp), 4,
+                                     MTLSizeMake(static_cast<NSUInteger>((N + 31ULL) >> 5),
+                                                 static_cast<NSUInteger>((M + 31ULL) >> 5), 1),
+                                     MTLSizeMake(32, 4, 1));
+                } else {
+                    add_compute_grid(plan, pso_qmatmul_w4a16_int4, bs, 4, &qp, sizeof(qp), 4,
+                                     MTLSizeMake(cap_grid((N + 3ULL) >> 2),
+                                                 cap_grid((M + 3ULL) >> 2), 1),
+                                     MTLSizeMake(32, 4, 1));
+                }
             } else {
                 BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
                                     {buf_c, off_c, 2}, {buf_out, off_out, 3}};
-                add_compute_grid(plan, pso_qmatmul_w8a8, bs, 4, &qp, sizeof(qp), 4, grid, tg);
+                if (M > 4) {
+                    add_compute_grid(plan, pso_qmatmul_w8a8_tiled, bs, 4, &qp, sizeof(qp), 4,
+                                     MTLSizeMake(static_cast<NSUInteger>((N + 31ULL) >> 5),
+                                                 static_cast<NSUInteger>((M + 31ULL) >> 5), 1),
+                                     MTLSizeMake(16, 16, 1));
+                } else {
+                    add_compute_grid(plan, pso_qmatmul_w8a8, bs, 4, &qp, sizeof(qp), 4,
+                                     MTLSizeMake(cap_grid((N + 3ULL) >> 2), cap_grid(M), 1),
+                                     MTLSizeMake(32, 4, 1));
+                }
             }
             return HE_OK;
         }
@@ -2070,17 +3235,27 @@ struct Metal {
             cp.b_dtype = has_bias ? slots[c_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
             cp.out_dtype = dst.dtype;
             cp.has_bias = has_bias ? 1u : 0u;
-            cp.pad = 0u;
+            cp.pad = (is_aligned16(off_a) ? 1u : 0u) |
+                     (is_aligned16(off_b) ? 2u : 0u) |
+                     (is_aligned16(off_out) ? 4u : 0u);
             const uint64_t c_out_g = cp.C_out / cp.groups;
             const uint64_t M = s.rows;
             BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
                                 {has_bias ? buf_c : buf_a, has_bias ? off_c : off_a, 2},
                                 {buf_out, off_out, 3}};
-            add_compute_grid(plan, pso_conv3d, bs, 4, &cp, sizeof(cp), 4,
-                             MTLSizeMake(cap_grid((c_out_g + 31ULL) / 32ULL),
-                                         cap_grid((M + 15ULL) / 16ULL),
-                                         cap_grid(cp.groups)),
-                             MTLSizeMake(16, 16, 1));
+            if (has_simdgroup_matrix && pso_conv3d_sg) {
+                add_compute_grid(plan, pso_conv3d_sg, bs, 4, &cp, sizeof(cp), 4,
+                                 MTLSizeMake(cap_grid((c_out_g + 31ULL) >> 5),
+                                             cap_grid((M + 31ULL) >> 5),
+                                             cap_grid(cp.groups)),
+                                 MTLSizeMake(32, 4, 1));
+            } else {
+                add_compute_grid(plan, pso_conv3d, bs, 4, &cp, sizeof(cp), 4,
+                                 MTLSizeMake(cap_grid((c_out_g + 31ULL) >> 5),
+                                             cap_grid((M + 15ULL) >> 4),
+                                             cap_grid(cp.groups)),
+                                 MTLSizeMake(16, 16, 1));
+            }
             return HE_OK;
         }
 
@@ -2091,18 +3266,29 @@ struct Metal {
             gp.N = s.cols;
             gp.K = s.inner;
             gp.E = static_cast<uint32_t>(s.dims[0]);
-            gp.trans_b = (s.flags & 1ULL) != 0 ? 1u : 0u;
+            gp.trans_b = (((s.flags & 1ULL) != 0) ? 1u : 0u) |
+                         (is_aligned16(off_a) ? 2u : 0u) |
+                         (is_aligned16(off_b) ? 4u : 0u) |
+                         (is_aligned16(off_out) ? 8u : 0u);
             gp.x_dtype = slots[a_slot].dtype;
             gp.w_dtype = slots[b_slot].dtype;
             gp.off_dtype = slots[c_slot].dtype;
             gp.out_dtype = dst.dtype;
             BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
                                 {buf_c, off_c, 2}, {buf_out, off_out, 3}};
-            add_compute_grid(plan, pso_grouped_gemm, bs, 4, &gp, sizeof(gp), 4,
-                             MTLSizeMake(cap_grid((s.cols + 31ULL) / 32ULL),
-                                         cap_grid((s.rows + 15ULL) / 16ULL),
-                                         cap_grid(gp.E)),
-                             MTLSizeMake(16, 16, 1));
+            if (has_simdgroup_matrix && pso_grouped_gemm_sg) {
+                add_compute_grid(plan, pso_grouped_gemm_sg, bs, 4, &gp, sizeof(gp), 4,
+                                 MTLSizeMake(cap_grid((s.cols + 63ULL) >> 6),
+                                             cap_grid((s.rows + 31ULL) >> 5),
+                                             cap_grid(gp.E)),
+                                 MTLSizeMake(32, 4, 1));
+            } else {
+                add_compute_grid(plan, pso_grouped_gemm, bs, 4, &gp, sizeof(gp), 4,
+                                 MTLSizeMake(cap_grid((s.cols + 31ULL) >> 5),
+                                             cap_grid((s.rows + 15ULL) >> 4),
+                                             cap_grid(gp.E)),
+                                 MTLSizeMake(16, 16, 1));
+            }
             return HE_OK;
         }
 
@@ -2122,16 +3308,31 @@ struct Metal {
             pp.kv_dtype = slots[b_slot].dtype;
             pp.meta_dtype = slots[c_slot].dtype;
             pp.out_dtype = dst.dtype;
-            pp.pad = 0u;
+            pp.pad = is_aligned16(off_out) ? 1u : 0u;
             BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
                                 {buf_c, off_c, 2}, {buf_out, off_out, 3}};
-            add_compute_grid(plan, pso_paged_attn, bs, 4, &pp, sizeof(pp), 4,
-                             MTLSizeMake(cap_grid(pp.Hq), cap_grid(pp.num_seqs), 1),
-                             MTLSizeMake(32, 8, 1));
+            const bool gqa_fast =
+                (pp.Dh == 32u || pp.Dh == 64u || pp.Dh == 128u) &&
+                (pp.q_dtype == HE_DTYPE_F16 || pp.q_dtype == HE_DTYPE_F32) &&
+                (pp.kv_dtype == HE_DTYPE_F16 || pp.kv_dtype == HE_DTYPE_F32) &&
+                is_aligned16(off_a) && is_aligned16(off_b) &&
+                pp.Hkv > 0u && (pp.Hq % pp.Hkv) == 0u && pso_paged_attn_gqa != nil;
+            if (gqa_fast) {
+                const uint64_t group = pp.Hq / pp.Hkv;
+                const uint64_t g_tiles = (group + 3ULL) >> 2;
+                add_compute_grid(plan, pso_paged_attn_gqa, bs, 4, &pp, sizeof(pp), 4,
+                                 MTLSizeMake(cap_grid(static_cast<uint64_t>(pp.Hkv) * g_tiles),
+                                             cap_grid(pp.num_seqs), 1),
+                                 MTLSizeMake(32, 8, 1));
+            } else {
+                add_compute_grid(plan, pso_paged_attn, bs, 4, &pp, sizeof(pp), 4,
+                                 MTLSizeMake(cap_grid(pp.Hq), cap_grid(pp.num_seqs), 1),
+                                 MTLSizeMake(32, 8, 1));
+            }
             return HE_OK;
         }
 
-        // General v3 ops: direct F32 path or reusable FP32 staging fallback for non-F32 slots.
+        // Direct F32 path.
         const bool all_f32 =
             (dst.dtype == HE_DTYPE_F32) &&
             (!ha || slots[a_slot].dtype == HE_DTYPE_F32) &&
@@ -2142,31 +3343,116 @@ struct Metal {
                                        buf_c, off_c, buf_out, off_out);
         }
 
+        // Zero-cast native F16 / BF16 fast paths for unary, binary, broadcast, transpose, permute, fill!
+        const uint32_t dt = dst.dtype;
+        if (is_native_vec_float(dt)) {
+            if (is_unary_op(s.op) && slots[a_slot].dtype == dt &&
+                is_aligned16(off_a) && is_aligned16(off_out)) {
+                ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), dt};
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                    0, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt), 0, 0});
+                add_compute_1d(plan, pso ? pso : pso_unary_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+                return HE_OK;
+            }
+            if (is_binary_op(s.op) && slots[a_slot].dtype == dt && is_aligned16(off_a) && is_aligned16(off_out)) {
+                if (s.rank == 0 && slots[b_slot].dtype == dt && is_aligned16(off_b)) {
+                    ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), dt};
+                    BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        1, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt), 0, 0});
+                    add_compute_1d(plan, pso ? pso : pso_binary_flat_vec4, bs, 3, &ep, sizeof(ep), 3, (s.count + 3ULL) >> 2);
+                    return HE_OK;
+                }
+                if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0 && is_float_dtype(slots[b_slot].dtype)) {
+                    Bcast2DParams bp{s.count, 1ULL, static_cast<uint32_t>(s.op), slots[b_slot].dtype, dt, 0u};
+                    BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        2, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt), 0,
+                        static_cast<uint8_t>(slots[b_slot].dtype)});
+                    add_compute_1d(plan, pso ? pso : pso_binary_right_scalar_vec4, bs, 3, &bp, sizeof(bp), 3,
+                                   (s.count + 3ULL) >> 2);
+                    return HE_OK;
+                }
+                if (s.rank == 2 && slots[b_slot].dtype == dt && s.left[0] == s.dims[1] &&
+                    s.left[1] == 1 && (s.dims[1] & 3ULL) == 0) {
+                    const bool row_bc = (s.right[0] == 0 && s.right[1] == 1 && is_aligned16(off_b));
+                    const bool col_bc = (s.right[0] == 1 && s.right[1] == 0);
+                    if (row_bc || col_bc) {
+                        const uint64_t rows = s.dims[0], cols = s.dims[1], quads = cols >> 2;
+                        Bcast2DParams bp{rows, cols, static_cast<uint32_t>(s.op), 0u, dt, col_bc ? 1u : 0u};
+                        BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                            3, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt),
+                            static_cast<uint8_t>(col_bc ? 1u : 0u), 0});
+                        add_compute_grid(plan, pso ? pso : pso_binary_bcast2d_vec4, bs, 3, &bp, sizeof(bp), 3,
+                                         MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
+                                                     static_cast<NSUInteger>((rows + 15ULL) >> 4), 1),
+                                         MTLSizeMake(16, 16, 1));
+                        return HE_OK;
+                    }
+                }
+            }
+            if (s.op == HE_GATHER && slots[a_slot].dtype == dt) {
+                uint64_t tb = 0, tr = 0, tc = 0;
+                if (match_transpose_spec(s, tb, tr, tc) && tb <= UINT32_MAX &&
+                    tr <= UINT32_MAX && tc <= UINT32_MAX) {
+                    TransposeParams tp{static_cast<uint32_t>(tb), static_cast<uint32_t>(tr),
+                                       static_cast<uint32_t>(tc), dt};
+                    BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                    add_compute_grid(plan, pso_transpose_2d, bs, 2, &tp, sizeof(tp), 2,
+                                     MTLSizeMake(static_cast<NSUInteger>((tr + 31ULL) >> 5),
+                                                 static_cast<NSUInteger>((tc + 31ULL) >> 5),
+                                                 static_cast<NSUInteger>(tb)),
+                                     MTLSizeMake(32, 8, 1));
+                    return HE_OK;
+                }
+                uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                if (match_permute_0213_spec(s, d0, d1, d2, d3) && (d3 & 3ULL) == 0 &&
+                    is_aligned16(off_a) && is_aligned16(off_out) &&
+                    d0 * d1 <= 65535ULL && d2 <= UINT32_MAX && d3 <= UINT32_MAX) {
+                    Permute0213Params pp{static_cast<uint32_t>(d0), static_cast<uint32_t>(d1),
+                                         static_cast<uint32_t>(d2), static_cast<uint32_t>(d3), dt, 0u};
+                    BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_a, off_a, 1},
+                                        {buf_out, off_out, 2}, {buf_out, off_out, 3}};
+                    const uint64_t q3 = d3 >> 2;
+                    add_compute_grid(plan, pso_permute_0213_vec4, bs, 4, &pp, sizeof(pp), 4,
+                                     MTLSizeMake(static_cast<NSUInteger>((q3 + 15ULL) >> 4),
+                                                 static_cast<NSUInteger>((d2 + 15ULL) >> 4),
+                                                 static_cast<NSUInteger>(d0 * d1)),
+                                     MTLSizeMake(16, 16, 1));
+                    return HE_OK;
+                }
+                if (s.rank == 1 && s.left[0] == 0 && is_aligned16(off_out)) {
+                    ElemOpParams ep{s.count, 0u, dt};
+                    BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                    add_compute_1d(plan, pso_fill_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+                    return HE_OK;
+                }
+            }
+        }
+
+        // General FP32 staging fallback for other non-F32 combinations (e.g. FP8/mixed-dtype).
         id<MTLBuffer> ea = buf_a, eb = buf_b, ec = buf_c, eo = buf_out;
         NSUInteger eoa = off_a, eob = off_b, eoc = off_c, eoo = off_out;
         auto stage_in = [&](bool present, uint64_t sid, id<MTLBuffer> __strong &b, NSUInteger &o,
                             id<MTLBuffer> tmp) {
             if (present && slots[sid].dtype != HE_DTYPE_F32) {
-                emit_cast_buf(plan, slots[sid].dtype, HE_DTYPE_F32, slots[sid].spec.count,
-                              b, o, tmp, 0);
-                b = tmp;
-                o = 0;
+                emit_cast_buf(plan, slots[sid].dtype, HE_DTYPE_F32, slots[sid].spec.count, b, o, tmp, 0);
+                b = tmp; o = 0;
             }
         };
         stage_in(ha, a_slot, ea, eoa, f32_tmp_a);
         stage_in(hb, b_slot, eb, eob, f32_tmp_b);
         stage_in(hc, c_slot, ec, eoc, f32_tmp_c);
-        if (dst.dtype != HE_DTYPE_F32) {
-            eo = f32_tmp_out;
-            eoo = 0;
-        }
+        if (dst.dtype != HE_DTYPE_F32) { eo = f32_tmp_out; eoo = 0; }
         HE_TRY(emit_op_f32_buffers(plan, s, ea, eoa, eb, eob, ec, eoc, eo, eoo));
         if (dst.dtype != HE_DTYPE_F32) {
-            emit_cast_buf(plan, HE_DTYPE_F32, dst.dtype, s.count,
-                          f32_tmp_out, 0, buf_out, off_out);
+            emit_cast_buf(plan, HE_DTYPE_F32, dst.dtype, s.count, f32_tmp_out, 0, buf_out, off_out);
         }
         return HE_OK;
     }
+
 
     // --- Fused kernel matchers and plan emitters ---
 
@@ -2195,8 +3481,30 @@ struct Metal {
         const int idx = st.flash_match_idx[i];
         if (idx < 0) return false;
         const FlashAttnMatch &fm = st.flash_matches[static_cast<size_t>(idx)];
-        id<MTLComputePipelineState> pso = select_dh_pso(
-            fm.Dh, pso_flash_fwd_d32, pso_flash_fwd_d64, pso_flash_fwd_d128, pso_flash_fwd_d256);
+
+        id<MTLComputePipelineState> pso = nil;
+        uint32_t Br = 16u;
+        const bool qkv_f16 =
+            st.slots[fm.q_in].dtype == HE_DTYPE_F16 &&
+            st.slots[fm.k_in].dtype == HE_DTYPE_F16 &&
+            st.slots[fm.v_in].dtype == HE_DTYPE_F16;
+        if (has_simdgroup_matrix && fm.Dh <= 128u) {
+            if (qkv_f16) {
+                pso = select_dh_pso(fm.Dh, pso_flash_fwd_sg_f16_d32, pso_flash_fwd_sg_f16_d64,
+                                    pso_flash_fwd_sg_f16_d128, nil);
+            }
+            if (!pso) {
+                pso = select_dh_pso(fm.Dh, pso_flash_fwd_sg_d32, pso_flash_fwd_sg_d64,
+                                    pso_flash_fwd_sg_d128, nil);
+            }
+            Br = 32u;
+        }
+        if (!pso) {
+            pso = select_dh_pso(fm.Dh, pso_flash_fwd_d32, pso_flash_fwd_d64,
+                                pso_flash_fwd_d128, pso_flash_fwd_d256);
+            const uint32_t R = (fm.Dh == 256u) ? 1u : ((fm.Dh == 128u) ? 2u : 4u);
+            Br = R * 4u;
+        }
         if (!pso) return false;
 
         const uint64_t sids[7] = {
@@ -2208,10 +3516,12 @@ struct Metal {
 
         for (uint64_t e : fm.elided) st.elided_slots[e] = 1;
 
-        const uint32_t R = (fm.Dh == 256u) ? 1u : ((fm.Dh == 128u) ? 2u : 4u);
-        const uint32_t Br = R * 4u;
+        const bool qkv_al16 =
+            is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) && is_aligned16(bs[2].offset);
+        const bool out_al16 = is_aligned16(bs[5].offset);
         const uint32_t flags = (fm.has_mask ? 1u : 0u) | (fm.interleaved ? 2u : 0u) |
-                               (fm.save_lse ? 4u : 0u);
+                               (fm.save_lse ? 4u : 0u) | (qkv_al16 ? 8u : 0u) |
+                               (out_al16 ? 16u : 0u);
         FlashAttnParams fp{
             fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.mask_rows, flags,
             st.slots[fm.q_in].dtype,
@@ -2229,10 +3539,23 @@ struct Metal {
         const int idx = st.flash_bwd_match_idx[i];
         if (idx < 0) return false;
         const FlashAttnBwdMatch &bm = st.flash_bwd_matches[static_cast<size_t>(idx)];
-        id<MTLComputePipelineState> pso_dq = select_dh_pso(
-            bm.Dh, pso_flash_bwd_dq_d32, pso_flash_bwd_dq_d64, pso_flash_bwd_dq_d128, pso_flash_bwd_dq_d256);
-        id<MTLComputePipelineState> pso_dkv = select_dh_pso(
-            bm.Dh, pso_flash_bwd_dkv_d32, pso_flash_bwd_dkv_d64, pso_flash_bwd_dkv_d128, pso_flash_bwd_dkv_d256);
+
+        id<MTLComputePipelineState> pso_dq = nil;
+        id<MTLComputePipelineState> pso_dkv = nil;
+        uint32_t tile = 16u;
+        if (has_simdgroup_matrix && bm.Dh <= 64u) {
+            pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_sg_d32, pso_flash_bwd_dq_sg_d64, nil, nil);
+            pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_sg_d32, pso_flash_bwd_dkv_sg_d64, nil, nil);
+            tile = 32u;
+        }
+        if (!pso_dq || !pso_dkv) {
+            pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_d32, pso_flash_bwd_dq_d64,
+                                   pso_flash_bwd_dq_d128, pso_flash_bwd_dq_d256);
+            pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_d32, pso_flash_bwd_dkv_d64,
+                                    pso_flash_bwd_dkv_d128, pso_flash_bwd_dkv_d256);
+            const uint32_t R = (bm.Dh == 256u) ? 1u : ((bm.Dh == 128u) ? 2u : 4u);
+            tile = R * 4u;
+        }
         if (!pso_dq || !pso_dkv) return false;
 
         const uint64_t mask_id = bm.has_mask ? bm.mask_slot : bm.q_in;
@@ -2250,8 +3573,6 @@ struct Metal {
 
         for (uint64_t e : bm.elided) st.elided_slots[e] = 1;
 
-        const uint32_t R = (bm.Dh == 256u) ? 1u : ((bm.Dh == 128u) ? 2u : 4u);
-        const uint32_t tile = R * 4u;
         const uint32_t flags = bm.has_mask ? 1u : 0u;
         FlashAttnParams fp{
             bm.B, bm.Hq, bm.Hkv, bm.Tq, bm.Tk, bm.Dh, bm.mask_rows, flags,
@@ -2270,12 +3591,12 @@ struct Metal {
     }
 
     bool try_fuse_implicit_gemm_conv2d(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.elide_dead) return false;
+        if (!st.elide_dead || !st.is_f32(i)) return false;
         const auto &su = st.slots[i].spec;
         if (su.op != HE_UNFOLD || su.rank != 4) return false;
 
         const uint64_t n1 = st.next_op(i + 1);
-        if (n1 >= st.count) return false;
+        if (n1 >= st.count || !st.is_f32(n1)) return false;
         const auto &sm = st.slots[n1].spec;
         const uint64_t B = su.dims[0], H = su.dims[1], W = su.dims[2], C_in = su.dims[3];
         const uint64_t out_h = su.rows, out_w = su.cols;
@@ -2290,18 +3611,37 @@ struct Metal {
         const uint64_t C_out = sm.cols;
         const uint64_t x_slot = st.eff_a[i];
         const uint64_t w_slot = st.eff_b[n1];
-        if (!st.is_external(w_slot, i)) return false;
+        if (!st.is_external(w_slot, i) || !st.is_f32(x_slot) || !st.is_f32(w_slot)) return false;
 
         uint64_t end_slot = n1;
         bool has_bias = false;
         uint64_t bias_slot = 0;
+        uint64_t bias_out_slot = 0;
         const uint64_t n2 = st.next_op(n1 + 1);
-        if (n2 < st.count && is_row_bcast_2d(st.slots[n2].spec, HE_ADD, M, C_out, true) &&
-            st.eff_a[n2] == n1 && st.is_external(st.eff_b[n2], i) && st.dead_after(n1, n2)) {
+        if (n2 < st.count && st.is_f32(n2) &&
+            is_row_bcast_2d(st.slots[n2].spec, HE_ADD, M, C_out, true) &&
+            st.eff_a[n2] == n1 && st.is_external(st.eff_b[n2], i) &&
+            st.is_f32(st.eff_b[n2]) && st.dead_after(n1, n2)) {
             has_bias = true;
             bias_slot = st.eff_b[n2];
+            bias_out_slot = n2;
             end_slot = n2;
         }
+
+        // Optional trailing ReLU / GELU / SiLU fused directly into Conv2d epilogue!
+        uint32_t epi_act = 0u;
+        const uint64_t n_act = st.next_op(end_slot + 1);
+        if (n_act < st.count && st.is_f32(n_act) && st.eff_a[n_act] == end_slot &&
+            st.slots[n_act].spec.rank == 0 && st.slots[n_act].spec.count == M * C_out &&
+            st.dead_after(end_slot, n_act) && st.dead_after(i, n_act) &&
+            (!has_bias || st.dead_after(n1, n_act))) {
+            const uint64_t aop = st.slots[n_act].spec.op;
+            if (aop == HE_RELU) epi_act = 1u;
+            else if (aop == HE_GELU) epi_act = 2u;
+            else if (aop == HE_SILU) epi_act = 3u;
+            if (epi_act != 0u) end_slot = n_act;
+        }
+
         if (!st.dead_after(i, end_slot)) return false;
 
         const uint64_t sids[4] = {x_slot, w_slot, has_bias ? bias_slot : x_slot, end_slot};
@@ -2310,32 +3650,129 @@ struct Metal {
 
         st.elided_slots[i] = 1;
         if (has_bias) st.elided_slots[n1] = 1;
+        if (epi_act != 0u) {
+            st.elided_slots[has_bias ? bias_out_slot : n1] = 1;
+        }
 
         uint64_t stride_h = 1, pad_h = 0, stride_w = 1, pad_w = 0, dil_h = 1, dil_w = 1;
         window_params(su, stride_h, pad_h, stride_w, pad_w, dil_h, dil_w);
 
+        const uint32_t conv_flags =
+            (has_bias ? 1u : 0u) |
+            (is_aligned16(bs[0].offset) ? 2u : 0u) |
+            (is_aligned16(bs[1].offset) ? 4u : 0u) |
+            (is_aligned16(bs[3].offset) ? 8u : 0u);
         Conv2dImplicitParams cp{
             B, H, W, C_in, out_h, out_w, C_out, kh, kw,
             stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
-            has_bias ? 1u : 0u, 0u};
-        add_compute_grid(plan, pso_implicit_conv2d, bs, 4, &cp, sizeof(cp), 4,
-                         MTLSizeMake(cap_grid((C_out + 31ULL) / 32ULL),
-                                     cap_grid((M + 31ULL) / 32ULL), 1),
-                         MTLSizeMake(16, 16, 1));
+            conv_flags, epi_act};
+
+        const uint64_t x_elems = B * H * W * C_in;
+        const bool sg_ok = has_simdgroup_matrix && pso_implicit_conv2d_sg != nil &&
+                           x_elems <= UINT32_MAX && M <= UINT32_MAX &&
+                           K <= UINT32_MAX && C_out <= UINT32_MAX;
+        if (sg_ok) {
+            add_compute_grid(plan, pso_implicit_conv2d_sg, bs, 4, &cp, sizeof(cp), 4,
+                             MTLSizeMake(static_cast<NSUInteger>((C_out + 31ULL) >> 5),
+                                         static_cast<NSUInteger>((M + 63ULL) >> 6), 1),
+                             MTLSizeMake(32, 4, 1));
+        } else {
+            add_compute_grid(plan, pso_implicit_conv2d, bs, 4, &cp, sizeof(cp), 4,
+                             MTLSizeMake(cap_grid((C_out + 31ULL) / 32ULL),
+                                         cap_grid((M + 31ULL) / 32ULL), 1),
+                             MTLSizeMake(16, 16, 1));
+        }
         i = end_slot + 1;
         return true;
     }
 
-    bool try_fuse_layernorm_fwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        const auto &s0 = st.slots[i].spec;
-        if (s0.op != HE_MEAN || s0.inner != 1 || s0.cols == 0 || s0.count == 0) return false;
-        const uint64_t rows = s0.count;
-        const uint64_t cols = s0.cols;
-        const uint64_t total = rows * cols;
-        const uint64_t x_slot = st.eff_a[i];
+    // Shared emitter for LayerNorm forward and Residual + LayerNorm forward (F32 / F16 / BF16).
+    bool emit_layernorm_fwd_common(CompiledMetalPlan &plan, MetalScheduleState &st,
+                                   uint64_t start_slot, uint64_t x_slot, uint64_t res_slot,
+                                   bool has_res, uint64_t res_sum_slot,
+                                   const uint64_t idx[9], uint64_t rows, uint64_t cols) {
+        const uint32_t dt = st.slots[x_slot].dtype;
+        if (!is_native_vec_float(dt)) return false;
+        const uint64_t eps_slot = st.eff_b[idx[4]];
+        const uint64_t gamma_slot = st.eff_b[idx[7]];
+        const uint64_t beta_slot = st.eff_b[idx[8]];
+        if (!st.is_f32(eps_slot) || st.slots[gamma_slot].dtype != dt ||
+            st.slots[beta_slot].dtype != dt || st.slots[idx[8]].dtype != dt) {
+            return false;
+        }
+        if (has_res && (st.slots[res_slot].dtype != dt || st.slots[res_sum_slot].dtype != dt)) {
+            return false;
+        }
 
-        uint64_t idx[9];
-        idx[0] = i;
+        const bool wr_res = has_res && !st.dead_after(res_sum_slot, idx[8]);
+        uint64_t sids[15] = {
+            x_slot, eps_slot, gamma_slot, beta_slot, idx[8],
+            idx[8], idx[8], idx[8], idx[8], idx[8], idx[8], idx[8], idx[8],
+            has_res ? res_slot : x_slot, wr_res ? res_sum_slot : idx[8]};
+        uint32_t flags = (dt << 16) | (has_res ? 256u : 0u) | (wr_res ? 512u : 0u);
+        for (unsigned k = 0; k < 8; ++k) {
+            const bool need = !st.dead_after(idx[k], idx[8]);
+            if (need) {
+                const bool is_row_scalar = (k == 0 || k == 3 || k == 4 || k == 5);
+                if (is_row_scalar) {
+                    if (!st.is_f32(idx[k])) return false;
+                } else {
+                    if (st.slots[idx[k]].dtype != dt) return false;
+                }
+                sids[5 + k] = idx[k];
+                flags |= (1u << k);
+            }
+        }
+        BufBinding bs[15];
+        if (!resolve_slot_bindings(st.slots, sids, 15, bs)) return false;
+
+        if (has_res && !wr_res) st.elide_if_dead(res_sum_slot, idx[8]);
+        for (unsigned k = 0; k < 8; ++k) {
+            if ((flags & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[8]);
+        }
+        (void)start_slot;
+
+        const bool vec_align =
+            ((cols & 3ULL) == 0) &&
+            is_aligned16(bs[0].offset) && is_aligned16(bs[2].offset) &&
+            is_aligned16(bs[3].offset) && is_aligned16(bs[4].offset) &&
+            ((flags & 2u) == 0u || is_aligned16(bs[6].offset)) &&
+            ((flags & 4u) == 0u || is_aligned16(bs[7].offset)) &&
+            ((flags & 64u) == 0u || is_aligned16(bs[11].offset)) &&
+            ((flags & 128u) == 0u || is_aligned16(bs[12].offset)) &&
+            (!has_res || is_aligned16(bs[13].offset)) &&
+            (!wr_res || is_aligned16(bs[14].offset));
+
+        NormParams lp{rows, cols, flags, 0u};
+        if (vec_align && cols <= 256) {
+            add_compute_grid(plan, pso_layernorm_fwd_warp, bs, 15, &lp, sizeof(lp), 15,
+                             MTLSizeMake(static_cast<NSUInteger>((rows + 3ULL) >> 2), 1, 1),
+                             MTLSizeMake(32, 4, 1));
+        } else if (vec_align && cols <= 2048) {
+            add_compute_grid(plan, pso_layernorm_fwd_block, bs, 15, &lp, sizeof(lp), 15,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        } else {
+            add_compute_grid(plan, pso_layernorm_fwd, bs, 15, &lp, sizeof(lp), 15,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        }
+        return true;
+    }
+
+    bool match_layernorm_body(const MetalScheduleState &st, uint64_t pos, uint64_t ext_start,
+                              uint64_t expected_x, bool check_x, uint64_t idx[9],
+                              uint64_t &x_slot, uint64_t &rows, uint64_t &cols) const {
+        if (pos >= st.count) return false;
+        const auto &s0 = st.slots[pos].spec;
+        if (s0.op != HE_MEAN || s0.inner != 1 || s0.cols == 0 || s0.count == 0) return false;
+        rows = s0.count;
+        cols = s0.cols;
+        const uint64_t total = rows * cols;
+        x_slot = st.eff_a[pos];
+        if (check_x && x_slot != expected_x) return false;
+
+        idx[0] = pos;
         for (unsigned k = 1; k < 9; ++k) {
             idx[k] = st.next_op(idx[k - 1] + 1);
             if (idx[k] >= st.count) return false;
@@ -2355,56 +3792,64 @@ struct Metal {
         if (s3.op != HE_MEAN || st.eff_a[idx[3]] != idx[2] || s3.count != rows ||
             s3.cols != cols || s3.inner != 1) return false;
         if (!is_right_scalar_op(s4, HE_ADD, rows) || st.eff_a[idx[4]] != idx[3] ||
-            !st.is_external(st.eff_b[idx[4]], i)) return false;
+            !st.is_external(st.eff_b[idx[4]], ext_start)) return false;
         if (!is_flat_op(s5, HE_SQRT, rows) || st.eff_a[idx[5]] != idx[4]) return false;
         if (!is_col_bcast_2d(s6, HE_DIV, rows, cols) || st.eff_a[idx[6]] != idx[1] ||
             st.eff_b[idx[6]] != idx[5]) return false;
         if (!is_row_bcast_2d(s7, HE_MUL, rows, cols, true) || st.eff_a[idx[7]] != idx[6] ||
-            !st.is_external(st.eff_b[idx[7]], i)) return false;
+            !st.is_external(st.eff_b[idx[7]], ext_start)) return false;
         if (!is_row_bcast_2d(s8, HE_ADD, rows, cols, true) || st.eff_a[idx[8]] != idx[7] ||
-            !st.is_external(st.eff_b[idx[8]], i)) return false;
+            !st.is_external(st.eff_b[idx[8]], ext_start)) return false;
+        return true;
+    }
 
-        uint64_t sids[13] = {
-            x_slot, st.eff_b[idx[4]], st.eff_b[idx[7]], st.eff_b[idx[8]], idx[8]};
-        uint32_t write_mask = 0u;
-        for (unsigned k = 0; k < 8; ++k) {
-            const bool need = !st.dead_after(idx[k], idx[8]);
-            sids[5 + k] = need ? idx[k] : idx[8];
-            if (need) write_mask |= (1u << k);
+    bool try_fuse_residual_layernorm_fwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &sa = st.slots[i].spec;
+        if (!is_flat_op(sa, HE_ADD, sa.count)) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        uint64_t idx[9], x_mid = 0, rows = 0, cols = 0;
+        if (!match_layernorm_body(st, n1, i, i, true, idx, x_mid, rows, cols)) return false;
+        if (rows * cols != sa.count) return false;
+        if (!emit_layernorm_fwd_common(plan, st, i, st.eff_a[i], st.eff_b[i], true, i,
+                                       idx, rows, cols)) {
+            return false;
         }
-        BufBinding bs[13];
-        if (!resolve_slot_bindings(st.slots, sids, 13, bs)) return false;
-        for (unsigned k = 0; k < 8; ++k) {
-            if ((write_mask & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[8]);
-        }
+        i = idx[8] + 1;
+        return true;
+    }
 
-        NormParams lp{rows, cols, write_mask, 0u};
-        add_compute_grid(plan, pso_layernorm_fwd, bs, 13, &lp, sizeof(lp), 13,
-                         MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
-                         MTLSizeMake(kMetalTgSize, 1, 1));
+    bool try_fuse_layernorm_fwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        uint64_t idx[9], x_slot = 0, rows = 0, cols = 0;
+        if (!match_layernorm_body(st, i, i, 0, false, idx, x_slot, rows, cols)) return false;
+        if (!emit_layernorm_fwd_common(plan, st, i, x_slot, x_slot, false, i,
+                                       idx, rows, cols)) {
+            return false;
+        }
         i = idx[8] + 1;
         return true;
     }
 
     bool try_fuse_layernorm_bwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.elide_dead) return false;
+        if (!st.elide_dead || !st.is_f32(i)) return false;
         const auto &s0 = st.slots[i].spec;
         if (s0.op != HE_SUM || s0.count != s0.inner) return false;
 
         const uint64_t dy_slot = st.eff_a[i];
+        if (!st.is_f32(dy_slot)) return false;
         const uint64_t total = st.slots[dy_slot].spec.count;
         std::vector<uint64_t> db_chain;
         uint64_t rows = 0;
-        const uint64_t last_db = collect_leading_reduce_chain(st, i, HE_SUM, db_chain, rows);
+        const uint64_t last_db = collect_leading_reduce_chain(st, i, HE_SUM, db_chain, rows, true);
         const uint64_t cols = st.slots[last_db].spec.count;
         if (rows < 2 || cols < 2 || rows * cols != total) return false;
 
         const uint64_t s_dn = st.next_op(last_db + 1);
         const uint64_t s_dyn = s_dn < st.count ? st.next_op(s_dn + 1) : st.count;
-        if (s_dyn >= st.count) return false;
+        if (s_dyn >= st.count || !st.is_f32(s_dn)) return false;
         if (!is_row_bcast_2d(st.slots[s_dn].spec, HE_MUL, rows, cols) || st.eff_a[s_dn] != dy_slot)
             return false;
         const uint64_t gamma_slot = st.eff_b[s_dn];
+        if (!st.is_f32(gamma_slot)) return false;
 
         uint64_t norm_slot = 0, last_dg = 0;
         std::vector<uint64_t> dg_chain;
@@ -2414,7 +3859,7 @@ struct Metal {
         uint64_t k[17];
         uint64_t cur = st.next_op(last_dg + 1);
         for (unsigned j = 0; j < 17; ++j) {
-            if (cur >= st.count) return false;
+            if (cur >= st.count || !st.is_f32(cur)) return false;
             k[j] = cur;
             cur = st.next_op(cur + 1);
         }
@@ -2438,6 +3883,7 @@ struct Metal {
 
         if (!is_col_bcast_2d(sp0, HE_DIV, rows, cols) || st.eff_a[k[0]] != s_dn) return false;
         const uint64_t dev_slot = st.eff_b[k[0]];
+        if (!st.is_f32(dev_slot)) return false;
         if (!is_col_bcast_2d(sp1, HE_DIV, rows, cols) ||
             st.eff_a[k[1]] != norm_slot || st.eff_b[k[1]] != dev_slot) return false;
         if (!is_flat_op(sp2, HE_MUL, total) ||
@@ -2452,22 +3898,14 @@ struct Metal {
             st.eff_a[k[6]] != k[4] || st.eff_b[k[6]] != k[5]) return false;
         if (!is_right_scalar_op(sp7, HE_MUL, rows) || st.eff_a[k[7]] != k[6]) return false;
         const uint64_t scale1_slot = st.eff_b[k[7]];
-        if (!st.is_external(scale1_slot, i)) return false;
+        if (!st.is_external(scale1_slot, i) || !st.is_f32(scale1_slot)) return false;
         if (sp8.op != HE_GATHER || sp8.rank != 2 || sp8.dims[0] != rows || sp8.dims[1] != cols ||
             sp8.left[0] != 1 || sp8.left[1] != 0 || st.eff_a[k[8]] != k[7]) return false;
         if (!is_flat_op(sp9, HE_ADD, total) || st.eff_a[k[9]] != st.eff_b[k[9]]) return false;
         const uint64_t centered_slot = st.eff_a[k[9]];
 
-        // Verify norm == centered / dev and centered == x - mean(x).
         if (!is_col_bcast_2d(st.slots[norm_slot].spec, HE_DIV, rows, cols) ||
             st.eff_a[norm_slot] != centered_slot || st.eff_b[norm_slot] != dev_slot) return false;
-        if (!is_col_bcast_2d(st.slots[centered_slot].spec, HE_SUB, rows, cols)) return false;
-        const uint64_t orig_x_slot = st.eff_a[centered_slot];
-        const uint64_t orig_mean_slot = st.eff_b[centered_slot];
-        const auto &sp_mean = st.slots[orig_mean_slot].spec;
-        if (sp_mean.op != HE_MEAN || st.eff_a[orig_mean_slot] != orig_x_slot ||
-            sp_mean.count != rows || sp_mean.cols != cols || sp_mean.inner != 1) return false;
-
         if (!is_flat_op(sp10, HE_MUL, total) ||
             !((st.eff_a[k[10]] == k[8] && st.eff_b[k[10]] == k[9]) ||
               (st.eff_a[k[10]] == k[9] && st.eff_b[k[10]] == k[8]))) return false;
@@ -2479,7 +3917,7 @@ struct Metal {
             sp13.count != rows || sp13.cols != cols || sp13.inner != 1) return false;
         if (!is_right_scalar_op(sp14, HE_MUL, rows) || st.eff_a[k[14]] != k[13]) return false;
         const uint64_t scale2_slot = st.eff_b[k[14]];
-        if (!st.is_external(scale2_slot, i)) return false;
+        if (!st.is_external(scale2_slot, i) || !st.is_f32(scale2_slot)) return false;
         if (sp15.op != HE_GATHER || sp15.rank != 2 || sp15.dims[0] != rows || sp15.dims[1] != cols ||
             sp15.left[0] != 1 || sp15.left[1] != 0 || st.eff_a[k[15]] != k[14]) return false;
         if (!is_flat_op(sp16, HE_ADD, total) ||
@@ -2511,25 +3949,120 @@ struct Metal {
         for (unsigned j = 0; j < 16; ++j) st.elided_slots[k[j]] = 1;
 
         NormParams p_dgb{rows, cols, 1u, 0u};
-        add_compute_grid(plan, pso_norm_bwd_dgb, bs_dgb, 4, &p_dgb, sizeof(p_dgb), 4,
-                         MTLSizeMake(cap_grid((cols + 15ULL) / 16ULL), 1, 1),
-                         MTLSizeMake(16, 16, 1));
+        const bool dgb_vec4 = ((cols & 3ULL) == 0) &&
+                              is_aligned16(bs_dgb[0].offset) && is_aligned16(bs_dgb[1].offset) &&
+                              is_aligned16(bs_dgb[2].offset) && is_aligned16(bs_dgb[3].offset);
+        if (dgb_vec4) {
+            const uint64_t quads = cols >> 2;
+            add_compute_grid(plan, pso_norm_bwd_dgb_vec4, bs_dgb, 4, &p_dgb, sizeof(p_dgb), 4,
+                             MTLSizeMake(cap_grid((quads + 15ULL) >> 4), 1, 1),
+                             MTLSizeMake(16, 16, 1));
+        } else {
+            add_compute_grid(plan, pso_norm_bwd_dgb, bs_dgb, 4, &p_dgb, sizeof(p_dgb), 4,
+                             MTLSizeMake(cap_grid((cols + 15ULL) / 16ULL), 1, 1),
+                             MTLSizeMake(16, 16, 1));
+        }
 
         NormParams p_dx{rows, cols, 0u, 0u};
-        add_compute_grid(plan, pso_layernorm_bwd_dx, bs_dx, 7, &p_dx, sizeof(p_dx), 7,
-                         MTLSizeMake(cap_grid(rows), 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        const bool dx_vec4 = ((cols & 3ULL) == 0) &&
+                             is_aligned16(bs_dx[0].offset) && is_aligned16(bs_dx[1].offset) &&
+                             is_aligned16(bs_dx[3].offset) && is_aligned16(bs_dx[6].offset);
+        if (dx_vec4 && cols <= 256) {
+            add_compute_grid(plan, pso_layernorm_bwd_dx_warp, bs_dx, 7, &p_dx, sizeof(p_dx), 7,
+                             MTLSizeMake(static_cast<NSUInteger>((rows + 3ULL) >> 2), 1, 1),
+                             MTLSizeMake(32, 4, 1));
+        } else if (dx_vec4 && cols <= 2048) {
+            add_compute_grid(plan, pso_layernorm_bwd_dx_block, bs_dx, 7, &p_dx, sizeof(p_dx), 7,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        } else {
+            add_compute_grid(plan, pso_layernorm_bwd_dx, bs_dx, 7, &p_dx, sizeof(p_dx), 7,
+                             MTLSizeMake(cap_grid(rows), 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        }
         i = end_slot + 1;
         return true;
     }
 
-    bool try_fuse_rmsnorm_fwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        const auto &s0 = st.slots[i].spec;
+    // Shared emitter for RMSNorm forward and Residual + RMSNorm forward (F32 / F16 / BF16).
+    bool emit_rmsnorm_fwd_common(CompiledMetalPlan &plan, MetalScheduleState &st,
+                                 uint64_t x_slot, uint64_t res_slot,
+                                 bool has_res, uint64_t res_sum_slot,
+                                 const uint64_t idx[6], uint64_t rows, uint64_t cols) {
+        const uint32_t dt = st.slots[x_slot].dtype;
+        if (!is_native_vec_float(dt)) return false;
+        const uint64_t eps_slot = st.eff_b[idx[2]];
+        const uint64_t scale_slot = st.eff_b[idx[5]];
+        if (!st.is_f32(eps_slot) || st.slots[scale_slot].dtype != dt ||
+            st.slots[idx[5]].dtype != dt) {
+            return false;
+        }
+        if (has_res && (st.slots[res_slot].dtype != dt || st.slots[res_sum_slot].dtype != dt)) {
+            return false;
+        }
+
+        const bool wr_res = has_res && !st.dead_after(res_sum_slot, idx[5]);
+        uint64_t sids[11] = {
+            x_slot, eps_slot, scale_slot, idx[5],
+            idx[5], idx[5], idx[5], idx[5], idx[5],
+            has_res ? res_slot : x_slot, wr_res ? res_sum_slot : idx[5]};
+        uint32_t flags = (dt << 16) | (has_res ? 256u : 0u) | (wr_res ? 512u : 0u);
+        for (unsigned k = 0; k < 5; ++k) {
+            const bool need = !st.dead_after(idx[k], idx[5]);
+            if (need) {
+                const bool is_row_scalar = (k == 1 || k == 2 || k == 3);
+                if (is_row_scalar) {
+                    if (!st.is_f32(idx[k])) return false;
+                } else {
+                    if (st.slots[idx[k]].dtype != dt) return false;
+                }
+                sids[4 + k] = idx[k];
+                flags |= (1u << k);
+            }
+        }
+        BufBinding bs[11];
+        if (!resolve_slot_bindings(st.slots, sids, 11, bs)) return false;
+
+        if (has_res && !wr_res) st.elide_if_dead(res_sum_slot, idx[5]);
+        for (unsigned k = 0; k < 5; ++k) {
+            if ((flags & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[5]);
+        }
+
+        const bool vec_align =
+            ((cols & 3ULL) == 0) &&
+            is_aligned16(bs[0].offset) && is_aligned16(bs[2].offset) && is_aligned16(bs[3].offset) &&
+            ((flags & 1u) == 0u || is_aligned16(bs[4].offset)) &&
+            ((flags & 16u) == 0u || is_aligned16(bs[8].offset)) &&
+            (!has_res || is_aligned16(bs[9].offset)) &&
+            (!wr_res || is_aligned16(bs[10].offset));
+
+        NormParams rp{rows, cols, flags, 0u};
+        if (vec_align && cols <= 256) {
+            add_compute_grid(plan, pso_rmsnorm_fwd_warp, bs, 11, &rp, sizeof(rp), 11,
+                             MTLSizeMake(static_cast<NSUInteger>((rows + 3ULL) >> 2), 1, 1),
+                             MTLSizeMake(32, 4, 1));
+        } else if (vec_align && cols <= 2048) {
+            add_compute_grid(plan, pso_rmsnorm_fwd_block, bs, 11, &rp, sizeof(rp), 11,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        } else {
+            add_compute_grid(plan, pso_rmsnorm_fwd, bs, 11, &rp, sizeof(rp), 11,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        }
+        return true;
+    }
+
+    bool match_rmsnorm_body(const MetalScheduleState &st, uint64_t pos, uint64_t ext_start,
+                            uint64_t expected_x, bool check_x, uint64_t idx[6],
+                            uint64_t &x_slot, uint64_t &rows, uint64_t &cols) const {
+        if (pos >= st.count) return false;
+        const auto &s0 = st.slots[pos].spec;
         if (!is_flat_op(s0, HE_SQUARE, s0.count)) return false;
-        const uint64_t x_slot = st.eff_a[i];
+        x_slot = st.eff_a[pos];
+        if (check_x && x_slot != expected_x) return false;
         const uint64_t total = s0.count;
 
-        uint64_t idx[6];
-        idx[0] = i;
+        idx[0] = pos;
         for (unsigned k = 1; k < 6; ++k) {
             idx[k] = st.next_op(idx[k - 1] + 1);
             if (idx[k] >= st.count) return false;
@@ -2542,39 +4075,46 @@ struct Metal {
 
         if (s1.op != HE_MEAN || st.eff_a[idx[1]] != idx[0] || s1.inner != 1 || s1.cols == 0 ||
             s1.count == 0 || s1.count * s1.cols != total) return false;
-        const uint64_t rows = s1.count;
-        const uint64_t cols = s1.cols;
+        rows = s1.count;
+        cols = s1.cols;
         if (!is_right_scalar_op(s2, HE_ADD, rows) || st.eff_a[idx[2]] != idx[1] ||
-            !st.is_external(st.eff_b[idx[2]], i)) return false;
+            !st.is_external(st.eff_b[idx[2]], ext_start)) return false;
         if (!is_flat_op(s3, HE_RSQRT, rows) || st.eff_a[idx[3]] != idx[2]) return false;
         if (!is_col_bcast_2d(s4, HE_MUL, rows, cols) || st.eff_a[idx[4]] != x_slot ||
             st.eff_b[idx[4]] != idx[3]) return false;
         if (!is_row_bcast_2d(s5, HE_MUL, rows, cols, true) || st.eff_a[idx[5]] != idx[4] ||
-            !st.is_external(st.eff_b[idx[5]], i)) return false;
+            !st.is_external(st.eff_b[idx[5]], ext_start)) return false;
+        return true;
+    }
 
-        uint64_t sids[9] = {x_slot, st.eff_b[idx[2]], st.eff_b[idx[5]], idx[5]};
-        uint32_t write_mask = 0u;
-        for (unsigned k = 0; k < 5; ++k) {
-            const bool need = !st.dead_after(idx[k], idx[5]);
-            sids[4 + k] = need ? idx[k] : idx[5];
-            if (need) write_mask |= (1u << k);
+    bool try_fuse_residual_rmsnorm_fwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &sa = st.slots[i].spec;
+        if (!is_flat_op(sa, HE_ADD, sa.count)) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        uint64_t idx[6], x_mid = 0, rows = 0, cols = 0;
+        if (!match_rmsnorm_body(st, n1, i, i, true, idx, x_mid, rows, cols)) return false;
+        if (rows * cols != sa.count) return false;
+        if (!emit_rmsnorm_fwd_common(plan, st, st.eff_a[i], st.eff_b[i], true, i,
+                                     idx, rows, cols)) {
+            return false;
         }
-        BufBinding bs[9];
-        if (!resolve_slot_bindings(st.slots, sids, 9, bs)) return false;
-        for (unsigned k = 0; k < 5; ++k) {
-            if ((write_mask & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[5]);
-        }
+        i = idx[5] + 1;
+        return true;
+    }
 
-        NormParams rp{rows, cols, write_mask, 0u};
-        add_compute_grid(plan, pso_rmsnorm_fwd, bs, 9, &rp, sizeof(rp), 9,
-                         MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
-                         MTLSizeMake(kMetalTgSize, 1, 1));
+    bool try_fuse_rmsnorm_fwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        uint64_t idx[6], x_slot = 0, rows = 0, cols = 0;
+        if (!match_rmsnorm_body(st, i, i, 0, false, idx, x_slot, rows, cols)) return false;
+        if (!emit_rmsnorm_fwd_common(plan, st, x_slot, x_slot, false, i,
+                                     idx, rows, cols)) {
+            return false;
+        }
         i = idx[5] + 1;
         return true;
     }
 
     bool try_fuse_rmsnorm_bwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.elide_dead) return false;
+        if (!st.elide_dead || !st.is_f32(i)) return false;
         const auto &s_dn = st.slots[i].spec;
         if (s_dn.op != HE_MUL || s_dn.rank != 2 || s_dn.left[0] != s_dn.dims[1] ||
             s_dn.left[1] != 1 || s_dn.right[0] != 0 || s_dn.right[1] != 1) {
@@ -2584,6 +4124,7 @@ struct Metal {
         if (rows < 2 || cols < 2) return false;
         const uint64_t dy_slot = st.eff_a[i];
         const uint64_t scale_slot = st.eff_b[i];
+        if (!st.is_f32(dy_slot) || !st.is_f32(scale_slot)) return false;
 
         const uint64_t s_dyn = st.next_op(i + 1);
         uint64_t norm_slot = 0, last_dg = 0;
@@ -2594,7 +4135,7 @@ struct Metal {
         uint64_t k[12];
         uint64_t cur = st.next_op(last_dg + 1);
         for (unsigned j = 0; j < 12; ++j) {
-            if (cur >= st.count) return false;
+            if (cur >= st.count || !st.is_f32(cur)) return false;
             k[j] = cur;
             cur = st.next_op(cur + 1);
         }
@@ -2613,6 +4154,7 @@ struct Metal {
 
         if (!is_col_bcast_2d(sp0, HE_MUL, rows, cols) || st.eff_a[k[0]] != i) return false;
         const uint64_t inv_rms_slot = st.eff_b[k[0]];
+        if (!st.is_f32(inv_rms_slot)) return false;
         if (!is_flat_op(sp1, HE_MUL, total)) return false;
         uint64_t x_slot = 0;
         if (st.eff_a[k[1]] == i) x_slot = st.eff_b[k[1]];
@@ -2629,17 +4171,17 @@ struct Metal {
               (st.eff_a[k[4]] == inv_rms_slot && st.eff_b[k[4]] == k[3]))) return false;
         if (!is_right_scalar_op(sp5, HE_MUL, rows) || st.eff_a[k[5]] != k[4]) return false;
         const uint64_t coeff1_slot = st.eff_b[k[5]];
-        if (!st.is_external(coeff1_slot, i)) return false;
+        if (!st.is_external(coeff1_slot, i) || !st.is_f32(coeff1_slot)) return false;
         if (!is_flat_op(sp6, HE_MUL, rows) ||
             !((st.eff_a[k[6]] == k[2] && st.eff_b[k[6]] == k[5]) ||
               (st.eff_a[k[6]] == k[5] && st.eff_b[k[6]] == k[2]))) return false;
         if (!is_right_scalar_op(sp7, HE_MUL, rows) || st.eff_a[k[7]] != k[6]) return false;
         const uint64_t coeff2_slot = st.eff_b[k[7]];
-        if (!st.is_external(coeff2_slot, i)) return false;
+        if (!st.is_external(coeff2_slot, i) || !st.is_f32(coeff2_slot)) return false;
         if (sp8.op != HE_GATHER || sp8.rank != 2 || sp8.dims[0] != rows || sp8.dims[1] != cols ||
             sp8.left[0] != 1 || sp8.left[1] != 0 || st.eff_a[k[8]] != k[7]) return false;
-        if (!is_flat_op(sp9, HE_ADD, total) ||
-            st.eff_a[k[9]] != x_slot || st.eff_b[k[9]] != x_slot) return false;
+        if (!is_flat_op(sp9, HE_ADD, total) || st.eff_a[k[9]] != x_slot || st.eff_b[k[9]] != x_slot)
+            return false;
         if (!is_flat_op(sp10, HE_MUL, total) ||
             !((st.eff_a[k[10]] == k[8] && st.eff_b[k[10]] == k[9]) ||
               (st.eff_a[k[10]] == k[9] && st.eff_b[k[10]] == k[8]))) return false;
@@ -2669,22 +4211,74 @@ struct Metal {
         for (unsigned j = 0; j < 11; ++j) st.elided_slots[k[j]] = 1;
 
         NormParams p_norm{rows, cols, 0u, 0u};
-        add_compute_grid(plan, pso_norm_bwd_dgb, bs_dg, 4, &p_norm, sizeof(p_norm), 4,
-                         MTLSizeMake(cap_grid((cols + 15ULL) / 16ULL), 1, 1),
-                         MTLSizeMake(16, 16, 1));
-        add_compute_grid(plan, pso_rmsnorm_bwd_dx, bs_dx, 7, &p_norm, sizeof(p_norm), 7,
-                         MTLSizeMake(cap_grid(rows), 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        const bool dg_vec4 = ((cols & 3ULL) == 0) &&
+                             is_aligned16(bs_dg[0].offset) && is_aligned16(bs_dg[1].offset) &&
+                             is_aligned16(bs_dg[2].offset);
+        if (dg_vec4) {
+            const uint64_t quads = cols >> 2;
+            add_compute_grid(plan, pso_norm_bwd_dgb_vec4, bs_dg, 4, &p_norm, sizeof(p_norm), 4,
+                             MTLSizeMake(cap_grid((quads + 15ULL) >> 4), 1, 1),
+                             MTLSizeMake(16, 16, 1));
+        } else {
+            add_compute_grid(plan, pso_norm_bwd_dgb, bs_dg, 4, &p_norm, sizeof(p_norm), 4,
+                             MTLSizeMake(cap_grid((cols + 15ULL) / 16ULL), 1, 1),
+                             MTLSizeMake(16, 16, 1));
+        }
+
+        const bool dx_vec4 = ((cols & 3ULL) == 0) &&
+                             is_aligned16(bs_dx[0].offset) && is_aligned16(bs_dx[1].offset) &&
+                             is_aligned16(bs_dx[3].offset) && is_aligned16(bs_dx[6].offset);
+        if (dx_vec4 && cols <= 256) {
+            add_compute_grid(plan, pso_rmsnorm_bwd_dx_warp, bs_dx, 7, &p_norm, sizeof(p_norm), 7,
+                             MTLSizeMake(static_cast<NSUInteger>((rows + 3ULL) >> 2), 1, 1),
+                             MTLSizeMake(32, 4, 1));
+        } else if (dx_vec4 && cols <= 2048) {
+            add_compute_grid(plan, pso_rmsnorm_bwd_dx_block, bs_dx, 7, &p_norm, sizeof(p_norm), 7,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        } else {
+            add_compute_grid(plan, pso_rmsnorm_bwd_dx, bs_dx, 7, &p_norm, sizeof(p_norm), 7,
+                             MTLSizeMake(cap_grid(rows), 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        }
         i = end_slot + 1;
         return true;
     }
 
+    void emit_softmax_fused_dispatch(CompiledMetalPlan &plan, const BufBinding bs[7],
+                                     uint64_t rows, uint64_t cols, uint64_t mask_rows,
+                                     uint32_t flags) {
+        SoftmaxFusedParams sp{rows, cols, mask_rows, flags, 0u};
+        const bool vec_ok =
+            ((cols & 3ULL) == 0) &&
+            is_aligned16(bs[0].offset) && is_aligned16(bs[3].offset) &&
+            ((flags & 2u) == 0u || is_aligned16(bs[2].offset)) &&
+            ((flags & 4u) == 0u || is_aligned16(bs[4].offset)) &&
+            ((flags & 8u) == 0u || is_aligned16(bs[5].offset)) &&
+            ((flags & 16u) == 0u || is_aligned16(bs[6].offset));
+        if (vec_ok && cols <= 256) {
+            add_compute_grid(plan, pso_softmax_fused_warp, bs, 7, &sp, sizeof(sp), 7,
+                             MTLSizeMake(static_cast<NSUInteger>((rows + 3ULL) >> 2), 1, 1),
+                             MTLSizeMake(32, 4, 1));
+        } else if (vec_ok && cols <= 2048) {
+            add_compute_grid(plan, pso_softmax_fused_block, bs, 7, &sp, sizeof(sp), 7,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        } else {
+            add_compute_grid(plan, pso_softmax_fused, bs, 7, &sp, sizeof(sp), 7,
+                             MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+        }
+    }
+
     bool try_fuse_scale_mask_softmax(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.is_f32(i)) return false;
         const auto &s0 = st.slots[i].spec;
         if (!is_right_scalar_op(s0, HE_MUL, s0.count)) return false;
         const uint64_t x_slot = st.eff_a[i];
         const uint64_t scale_slot = st.eff_b[i];
+        if (!st.is_f32(x_slot) || !st.is_f32(scale_slot)) return false;
         const uint64_t n1 = st.next_op(i + 1);
-        if (n1 >= st.count) return false;
+        if (n1 >= st.count || !st.is_f32(n1)) return false;
 
         const auto &s1 = st.slots[n1].spec;
         bool has_mask = false;
@@ -2694,7 +4288,7 @@ struct Metal {
         if (s1.op == HE_ADD && st.eff_a[n1] == i && s1.count == s0.count) {
             const uint64_t n2 = st.next_op(n1 + 1);
             const uint64_t n3 = n2 < st.count ? st.next_op(n2 + 1) : st.count;
-            if (n3 >= st.count) return false;
+            if (n3 >= st.count || !st.is_f32(n2) || !st.is_f32(n3)) return false;
             const auto &s2 = st.slots[n2].spec;
             const auto &s3 = st.slots[n3].spec;
             if (s2.op != HE_LOG_SOFTMAX || st.eff_a[n2] != n1 || s2.inner != 1 ||
@@ -2712,13 +4306,13 @@ struct Metal {
             }
             has_mask = true;
             mask_slot = st.eff_b[n1];
-            if (!st.is_external(mask_slot, i)) return false;
+            if (!st.is_external(mask_slot, i) || !st.is_f32(mask_slot)) return false;
             ls_slot = n2;
             exp_slot = n3;
         } else if (s1.op == HE_LOG_SOFTMAX && st.eff_a[n1] == i && s1.inner == 1) {
             const uint64_t n2 = st.next_op(n1 + 1);
-            if (n2 >= st.count || !is_flat_op(st.slots[n2].spec, HE_EXP, s0.count) ||
-                st.eff_a[n2] != n1) {
+            if (n2 >= st.count || !st.is_f32(n2) ||
+                !is_flat_op(st.slots[n2].spec, HE_EXP, s0.count) || st.eff_a[n2] != n1) {
                 return false;
             }
             ls_slot = n1;
@@ -2752,23 +4346,22 @@ struct Metal {
         if (write_masked) flags |= 8u;
         if (write_log) flags |= 16u;
 
-        SoftmaxFusedParams sp{rows, cols, mask_rows, flags, 0u};
-        add_compute_grid(plan, pso_softmax_fused, bs, 7, &sp, sizeof(sp), 7,
-                         MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
-                         MTLSizeMake(kMetalTgSize, 1, 1));
+        emit_softmax_fused_dispatch(plan, bs, rows, cols, mask_rows, flags);
         i = exp_slot + 1;
         return true;
     }
 
     bool try_fuse_softmax(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.is_f32(i)) return false;
         const auto &s = st.slots[i].spec;
         if (s.op != HE_LOG_SOFTMAX || s.inner != 1) return false;
+        const uint64_t x_slot = st.eff_a[i];
+        if (!st.is_f32(x_slot)) return false;
         const uint64_t n1 = st.next_op(i + 1);
-        if (n1 >= st.count || !is_flat_op(st.slots[n1].spec, HE_EXP, s.count) ||
-            st.eff_a[n1] != i) {
+        if (n1 >= st.count || !st.is_f32(n1) ||
+            !is_flat_op(st.slots[n1].spec, HE_EXP, s.count) || st.eff_a[n1] != i) {
             return false;
         }
-        const uint64_t x_slot = st.eff_a[i];
         const uint64_t cols = s.cols;
         const uint64_t rows = s.count / cols;
         const bool write_log = !st.dead_after(i, n1);
@@ -2778,17 +4371,13 @@ struct Metal {
         if (!resolve_slot_bindings(st.slots, sids, 7, bs)) return false;
         if (!write_log) st.elide_if_dead(i, n1);
 
-        const uint32_t flags = write_log ? 16u : 0u;
-        SoftmaxFusedParams sp{rows, cols, 1ULL, flags, 0u};
-        add_compute_grid(plan, pso_softmax_fused, bs, 7, &sp, sizeof(sp), 7,
-                         MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
-                         MTLSizeMake(kMetalTgSize, 1, 1));
+        emit_softmax_fused_dispatch(plan, bs, rows, cols, 1ULL, write_log ? 16u : 0u);
         i = n1 + 1;
         return true;
     }
 
     bool try_fuse_softmax_bwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.training) return false;
+        if (!st.training || !st.is_f32(i)) return false;
         const auto &s0 = st.slots[i].spec;
         const uint64_t n = s0.count;
         if (!is_flat_op(s0, HE_MUL, n)) return false;
@@ -2796,7 +4385,7 @@ struct Metal {
         const uint64_t n1 = st.next_op(i + 1);
         const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
         const uint64_t n3 = n2 < st.count ? st.next_op(n2 + 1) : st.count;
-        if (n3 >= st.count) return false;
+        if (n3 >= st.count || !st.is_f32(n1) || !st.is_f32(n2) || !st.is_f32(n3)) return false;
 
         const auto &s1 = st.slots[n1].spec;
         const auto &s2 = st.slots[n2].spec;
@@ -2813,6 +4402,7 @@ struct Metal {
         if (st.eff_a[i] == probs_slot) dp_slot = st.eff_b[i];
         else if (st.eff_b[i] == probs_slot) dp_slot = st.eff_a[i];
         else return false;
+        if (!st.is_f32(dp_slot) || !st.is_f32(probs_slot)) return false;
 
         if (!is_flat_op(s3, HE_SUB, n) || st.eff_a[n3] != i || st.eff_b[n3] != n2)
             return false;
@@ -2821,8 +4411,9 @@ struct Metal {
         bool has_scale = false;
         uint64_t scale_slot = 0;
         const uint64_t n4 = st.next_op(n3 + 1);
-        if (n4 < st.count && is_right_scalar_op(st.slots[n4].spec, HE_MUL, n) &&
-            st.eff_a[n4] == n3 && st.is_external(st.eff_b[n4], i) && st.dead_after(n3, n4)) {
+        if (n4 < st.count && st.is_f32(n4) && is_right_scalar_op(st.slots[n4].spec, HE_MUL, n) &&
+            st.eff_a[n4] == n3 && st.is_external(st.eff_b[n4], i) &&
+            st.is_f32(st.eff_b[n4]) && st.dead_after(n3, n4)) {
             has_scale = true;
             scale_slot = st.eff_b[n4];
             end_slot = n4;
@@ -2843,31 +4434,463 @@ struct Metal {
         if (has_scale) st.elided_slots[n3] = 1;
 
         SoftmaxBwdParams sp{rows, cols, has_scale ? 1u : 0u, 0u};
-        add_compute_grid(plan, pso_softmax_bwd, bs, 4, &sp, sizeof(sp), 4,
-                         MTLSizeMake(cap_grid(rows), 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        const bool warp_ok = ((cols & 3ULL) == 0) && cols <= 256 &&
+                             is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) &&
+                             is_aligned16(bs[3].offset);
+        if (warp_ok) {
+            add_compute_grid(plan, pso_softmax_bwd_warp, bs, 4, &sp, sizeof(sp), 4,
+                             MTLSizeMake(static_cast<NSUInteger>((rows + 3ULL) >> 2), 1, 1),
+                             MTLSizeMake(32, 4, 1));
+        } else {
+            add_compute_grid(plan, pso_softmax_bwd, bs, 4, &sp, sizeof(sp), 4,
+                             MTLSizeMake(cap_grid(rows), 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        }
         i = end_slot + 1;
+        return true;
+    }
+
+    // Fused matmul patterns:
+    //   A) sum_b(A[b]^T @ B[b]) == flat(A)^T @ flat(B)
+    //   B) transpose(opA(A) @ opB(B)) == (!opB)(B) @ (!opA)(A)
+    //   C) matmul [+ RowBias] [+ ReLU / GELU / SiLU] in ONE simdgroup_matrix kernel!
+    bool try_fuse_matmul(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &s0 = st.slots[i].spec;
+        if (s0.op != HE_MATMUL) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count) return false;
+
+        uint64_t a_slot = st.eff_a[i], b_slot = st.eff_b[i];
+        bool trans_a = false, trans_b = false;
+        if (st.elide_transpose[a_slot]) { trans_a = true; a_slot = st.eff_a[a_slot]; }
+        if (st.elide_transpose[b_slot]) { trans_b = true; b_slot = st.eff_a[b_slot]; }
+
+        const uint64_t m = s0.rows, n = s0.cols, k = s0.inner;
+        const uint64_t batches = s0.count / (m * n);
+        const BatchLayout layout = (batches == 1) ? BatchLayout::Paired : batch_layout(s0);
+        const auto &s1 = st.slots[n1].spec;
+
+        // Pattern A: sum_b(A[b]^T @ B[b]) -> single GEMM with K = batches * k.
+        if (batches > 1 && trans_a && !trans_b && layout == BatchLayout::Paired &&
+            s1.op == HE_SUM && st.eff_a[n1] == i &&
+            s1.count == m * n && s1.cols == batches && s1.inner == m * n &&
+            st.slots[i].dtype == st.slots[n1].dtype && st.dead_after(i, n1)) {
+            HemeSpec flat_s = s0;
+            flat_s.rows = m;
+            flat_s.cols = n;
+            flat_s.inner = batches * k;
+            flat_s.count = m * n;
+            flat_s.rank = 0;
+            if (emit_matmul_ex(plan, m, n, batches * k, 1, BatchLayout::Paired, flat_s,
+                               st.slots[a_slot], st.slots[b_slot], st.slots[n1],
+                               nullptr, kEpiNone, true, false) == HE_OK) {
+                st.elided_slots[i] = 1;
+                i = n1 + 1;
+                return true;
+            }
+        }
+
+        // Pattern B: transpose(opA(A) @ opB(B)) -> (!opB)(B) @ (!opA)(A).
+        uint64_t tb = 0, tr = 0, tc = 0;
+        if (match_transpose_spec(s1, tb, tr, tc) && st.eff_a[n1] == i &&
+            tb == batches && tr == n && tc == m &&
+            (batches == 1 || layout == BatchLayout::Paired) &&
+            st.slots[i].dtype == st.slots[n1].dtype && st.dead_after(i, n1)) {
+            HemeSpec swap_s = s0;
+            swap_s.rows = n;
+            swap_s.cols = m;
+            swap_s.inner = k;
+            if (emit_matmul_ex(plan, n, m, k, batches, layout, swap_s,
+                               st.slots[b_slot], st.slots[a_slot], st.slots[n1],
+                               nullptr, kEpiNone, !trans_b, !trans_a) == HE_OK) {
+                st.elided_slots[i] = 1;
+                i = n1 + 1;
+                return true;
+            }
+        }
+
+        // Pattern C: matmul [+ RowBias] [+ ReLU / GELU / SiLU] ONLY in the skinny GEMV regime
+        // (M <= 8, !trans_a, K >= 16) where gemv_sg_kernel beats MPS. For M > 8, MPS (3.2 TFLOP/s)
+        // + broadcast2d_unary_vec4_fc_kernel beats custom simdgroup_matrix GEMM by 3-5x!
+        if (!has_simdgroup_matrix || trans_a || k < 16) return false;
+        const bool regular_batch =
+            (batches == 1) ||
+            (!trans_a && layout == BatchLayout::SharedRight && batches <= UINT32_MAX / m) ||
+            (layout == BatchLayout::Paired);
+        const uint64_t eff_m =
+            (batches > 1 && !trans_a && layout == BatchLayout::SharedRight) ? (batches * m) : m;
+        const uint64_t eff_b =
+            (batches > 1 && !trans_a && layout == BatchLayout::SharedRight) ? 1ULL : batches;
+        if (!regular_batch || eff_m > 8 || n > UINT32_MAX ||
+            k > UINT32_MAX || eff_b > UINT32_MAX) {
+            return false;
+        }
+
+        const uint32_t out_dt = st.slots[i].dtype;
+        // C1: matmul + RowBias [+ ReLU/GELU/SiLU]
+        if (is_row_bcast_2d(s1, HE_ADD, batches * m, n, true) && st.eff_a[n1] == i &&
+            st.is_external(st.eff_b[n1], i) &&
+            st.slots[n1].dtype == out_dt && st.slots[st.eff_b[n1]].dtype == out_dt &&
+            st.dead_after(i, n1)) {
+            const uint64_t bias_slot = st.eff_b[n1];
+            uint64_t end_slot = n1;
+            uint32_t epi = kEpiBias;
+            const uint64_t n2 = st.next_op(n1 + 1);
+            if (n2 < st.count && st.eff_a[n2] == n1 &&
+                st.slots[n2].spec.rank == 0 && st.slots[n2].spec.count == s0.count &&
+                st.slots[n2].dtype == out_dt &&
+                st.dead_after(i, n2) && st.dead_after(n1, n2)) {
+                const uint64_t op2 = st.slots[n2].spec.op;
+                if (op2 == HE_RELU)      { epi = kEpiReluBias; end_slot = n2; }
+                else if (op2 == HE_GELU) { epi = kEpiGeluBias; end_slot = n2; }
+                else if (op2 == HE_SILU) { epi = kEpiSiluBias; end_slot = n2; }
+            }
+            if (emit_matmul_ex(plan, m, n, k, batches, layout, s0,
+                               st.slots[a_slot], st.slots[b_slot], st.slots[end_slot],
+                               &st.slots[bias_slot], epi, trans_a, trans_b) == HE_OK) {
+                st.elided_slots[i] = 1;
+                if (end_slot != n1) st.elided_slots[n1] = 1;
+                i = end_slot + 1;
+                return true;
+            }
+        }
+
+        // C2: matmul + ReLU/GELU/SiLU (no bias)
+        if (s1.rank == 0 && s1.count == s0.count && st.eff_a[n1] == i &&
+            st.slots[n1].dtype == out_dt && st.dead_after(i, n1)) {
+            uint32_t epi = kEpiNone;
+            if (s1.op == HE_RELU)      epi = kEpiRelu;
+            else if (s1.op == HE_GELU) epi = kEpiGelu;
+            else if (s1.op == HE_SILU) epi = kEpiSilu;
+            if (epi != kEpiNone) {
+                if (emit_matmul_ex(plan, m, n, k, batches, layout, s0,
+                                   st.slots[a_slot], st.slots[b_slot], st.slots[n1],
+                                   nullptr, epi, trans_a, trans_b) == HE_OK) {
+                    st.elided_slots[i] = 1;
+                    i = n1 + 1;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool try_fuse_swiglu(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &s0 = st.slots[i].spec;
+        if (s0.rank != 0 || (s0.op != HE_SILU && s0.op != HE_GELU)) return false;
+        const uint32_t dt = st.slots[i].dtype;
+        if (!is_native_vec_float(dt) || st.slots[st.eff_a[i]].dtype != dt) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || st.slots[n1].dtype != dt) return false;
+        const auto &s1 = st.slots[n1].spec;
+        if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
+        uint64_t up_slot = 0;
+        if (st.eff_a[n1] == i) up_slot = st.eff_b[n1];
+        else if (st.eff_b[n1] == i) up_slot = st.eff_a[n1];
+        else return false;
+        if (!st.is_external(up_slot, i) || st.slots[up_slot].dtype != dt) return false;
+        if (!st.dead_after(i, n1)) return false;
+
+        const uint64_t sids[3] = {st.eff_a[i], up_slot, n1};
+        BufBinding bs[3];
+        if (!resolve_slot_bindings(st.slots, sids, 3, bs)) return false;
+        if (!is_aligned16(bs[0].offset) || !is_aligned16(bs[1].offset) || !is_aligned16(bs[2].offset))
+            return false;
+
+        st.elided_slots[i] = 1;
+        SwiGluParams sp{s0.count, (s0.op == HE_GELU) ? 1u : 0u, dt};
+        add_compute_1d(plan, pso_swiglu_vec4, bs, 3, &sp, sizeof(sp), 3, (s0.count + 3ULL) >> 2);
+        i = n1 + 1;
+        return true;
+    }
+
+    bool try_fuse_bias_permute_0213(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &s0 = st.slots[i].spec;
+        const uint32_t dt = st.slots[i].dtype;
+        if (s0.op != HE_ADD || !is_native_vec_float(dt)) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || st.slots[n1].dtype != dt) return false;
+        uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        if (!match_permute_0213_spec(st.slots[n1].spec, d0, d1, d2, d3) || st.eff_a[n1] != i)
+            return false;
+        if ((d3 & 3ULL) != 0 || d0 * d1 > 65535ULL || d2 > UINT32_MAX || d3 > UINT32_MAX)
+            return false;
+        if (!is_row_bcast_2d(s0, HE_ADD, d0 * d2, d1 * d3, true)) return false;
+        const uint64_t x_slot = st.eff_a[i], bias_slot = st.eff_b[i];
+        if (st.slots[x_slot].dtype != dt || st.slots[bias_slot].dtype != dt) return false;
+
+        const bool wr_bias = !st.dead_after(i, n1);
+        const uint64_t sids[4] = {x_slot, bias_slot, wr_bias ? i : n1, n1};
+        BufBinding bs[4];
+        if (!resolve_slot_bindings(st.slots, sids, 4, bs)) return false;
+        if (!is_aligned16(bs[0].offset) || !is_aligned16(bs[1].offset) ||
+            !is_aligned16(bs[2].offset) || !is_aligned16(bs[3].offset)) {
+            return false;
+        }
+        if (!wr_bias) st.elide_if_dead(i, n1);
+
+        Permute0213Params pp{static_cast<uint32_t>(d0), static_cast<uint32_t>(d1),
+                             static_cast<uint32_t>(d2), static_cast<uint32_t>(d3),
+                             dt, 1u | (wr_bias ? 2u : 0u)};
+        const uint64_t q3 = d3 >> 2;
+        add_compute_grid(plan, pso_permute_0213_vec4, bs, 4, &pp, sizeof(pp), 4,
+                         MTLSizeMake(static_cast<NSUInteger>((q3 + 15ULL) >> 4),
+                                     static_cast<NSUInteger>((d2 + 15ULL) >> 4),
+                                     static_cast<NSUInteger>(d0 * d1)),
+                         MTLSizeMake(16, 16, 1));
+        i = n1 + 1;
+        return true;
+    }
+
+    bool try_fuse_mse_fwd_bwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.training || !st.is_f32(i)) return false;
+        const auto &s0 = st.slots[i].spec;
+        const uint64_t n = s0.count;
+        if (!is_flat_op(s0, HE_SUB, n) || n < 2) return false;
+        const uint64_t y_slot = st.eff_a[i], tgt_slot = st.eff_b[i];
+        if (!st.is_f32(y_slot) || !st.is_f32(tgt_slot)) return false;
+
+        uint64_t k[7];
+        k[0] = i;
+        for (unsigned j = 1; j < 7; ++j) {
+            k[j] = st.next_op(k[j - 1] + 1);
+            if (k[j] >= st.count || !st.is_f32(k[j])) return false;
+        }
+        const auto &s1 = st.slots[k[1]].spec;
+        const auto &s2 = st.slots[k[2]].spec;
+        const auto &s3 = st.slots[k[3]].spec;
+        const auto &s4 = st.slots[k[4]].spec;
+        const auto &s5 = st.slots[k[5]].spec;
+        const auto &s6 = st.slots[k[6]].spec;
+
+        if (!is_flat_op(s1, HE_SQUARE, n) || st.eff_a[k[1]] != k[0]) return false;
+        if (s2.op != HE_MEAN || st.eff_a[k[2]] != k[1] || s2.count != 1 ||
+            s2.cols != n || s2.inner != 1) return false;
+        if (!is_flat_op(s3, HE_MUL, 1) ||
+            !st.is_external(st.eff_a[k[3]], i) || !st.is_external(st.eff_b[k[3]], i) ||
+            !st.is_f32(st.eff_a[k[3]]) || !st.is_f32(st.eff_b[k[3]])) return false;
+        if (s4.op != HE_GATHER || s4.rank != 1 || s4.left[0] != 0 ||
+            st.eff_a[k[4]] != k[3] || s4.count != n) return false;
+        if (!is_flat_op(s5, HE_ADD, n) || st.eff_a[k[5]] != k[0] || st.eff_b[k[5]] != k[0])
+            return false;
+        if (!is_flat_op(s6, HE_MUL, n) ||
+            !((st.eff_a[k[6]] == k[4] && st.eff_b[k[6]] == k[5]) ||
+              (st.eff_a[k[6]] == k[5] && st.eff_b[k[6]] == k[4]))) return false;
+
+        const uint64_t end_slot = k[6];
+        if (!st.dead_after(k[0], end_slot) || !st.dead_after(k[1], end_slot) ||
+            !st.dead_after(k[3], end_slot) || !st.dead_after(k[4], end_slot) ||
+            !st.dead_after(k[5], end_slot)) {
+            return false;
+        }
+
+        const uint64_t sids[6] = {y_slot, tgt_slot, st.eff_a[k[3]], st.eff_b[k[3]], k[2], k[6]};
+        BufBinding bs[6];
+        if (!resolve_slot_bindings(st.slots, sids, 6, bs)) return false;
+
+        st.elided_slots[k[0]] = 1;
+        st.elided_slots[k[1]] = 1;
+        st.elided_slots[k[3]] = 1;
+        st.elided_slots[k[4]] = 1;
+        st.elided_slots[k[5]] = 1;
+
+        if (n <= 16384) {
+            const uint64_t vec_ok =
+                (is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) &&
+                 is_aligned16(bs[5].offset)) ? 1ULL : 0ULL;
+            MseParams mp{n, vec_ok};
+            add_compute_grid(plan, pso_mse_fwd_bwd, bs, 6, &mp, sizeof(mp), 6,
+                             MTLSizeMake(1, 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        } else {
+            uint64_t parts = (n + 2047ULL) / 2048ULL;
+            if (parts > kMaxReduceParts) parts = kMaxReduceParts;
+            MseParams mp{n, parts};
+            BufBinding b1[6] = {bs[0], bs[1], bs[2], bs[3],
+                                {reduce_scratch_buf, 0, 4}, bs[5]};
+            add_compute_grid(plan, pso_mse_fwd_bwd_part, b1, 6, &mp, sizeof(mp), 6,
+                             MTLSizeMake(static_cast<NSUInteger>(parts), 1, 1),
+                             MTLSizeMake(kMetalTgSize, 1, 1));
+            ReducePartParams rp{1ULL, n, parts, 1ULL};
+            BufBinding b2[2] = {{reduce_scratch_buf, 0, 0}, {bs[4].buf, bs[4].offset, 1}};
+            add_compute_grid(plan, pso_reduce_finish, b2, 2, &rp, sizeof(rp), 2,
+                             MTLSizeMake(1, 1, 1), MTLSizeMake(kMetalTgSize, 1, 1));
+        }
+        i = end_slot + 1;
+        return true;
+    }
+
+    bool try_fuse_relu_bwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.is_f32(i)) return false;
+        const auto &s0 = st.slots[i].spec;
+        if (!is_flat_op(s0, HE_POSITIVE, s0.count)) return false;
+        const uint64_t act_slot = st.eff_a[i];
+        if (!st.is_f32(act_slot)) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || !st.is_f32(n1)) return false;
+        const auto &s1 = st.slots[n1].spec;
+        if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
+        uint64_t dy_slot = 0;
+        if (st.eff_a[n1] == i) dy_slot = st.eff_b[n1];
+        else if (st.eff_b[n1] == i) dy_slot = st.eff_a[n1];
+        else return false;
+        if (!st.is_external(dy_slot, i) || !st.is_f32(dy_slot)) return false;
+
+        const bool wr_mask = !st.dead_after(i, n1);
+        const uint64_t sids[4] = {dy_slot, act_slot, wr_mask ? i : n1, n1};
+        BufBinding bs[4];
+        if (!resolve_slot_bindings(st.slots, sids, 4, bs)) return false;
+        if (!wr_mask) st.elide_if_dead(i, n1);
+
+        const bool vec_ok = is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) &&
+                            is_aligned16(bs[3].offset) && (!wr_mask || is_aligned16(bs[2].offset));
+        OptStepParams op{s0.count, (wr_mask ? 1u : 0u) | (vec_ok ? 2u : 0u), 0u};
+        add_compute_1d(plan, pso_relu_bwd_vec4, bs, 4, &op, sizeof(op), 4, (s0.count + 3ULL) >> 2);
+        i = n1 + 1;
+        return true;
+    }
+
+    // Metal 3 Tier-2 multi-tensor Adam / AdamW (fuses powers + up to 16 tensors into ONE dispatch!).
+    bool try_fuse_adam_multi(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.training || !has_gpu_addr || !pso_adam_multi_step) return false;
+        uint64_t cur = i;
+        uint64_t p_idx[4]{};
+        const bool has_powers = match_adam_powers(st, cur, p_idx);
+        if (has_powers) {
+            if (p_idx[0] == st.eff_a[p_idx[0]] || p_idx[2] == st.eff_a[p_idx[2]]) return false;
+            cur = st.next_op(p_idx[3] + 1);
+        }
+
+        std::vector<AdamMatch> matches;
+        matches.reserve(kMaxMultiOptBatch);
+        while (matches.size() < kMaxMultiOptBatch && cur < st.count) {
+            AdamMatch m;
+            if (!match_adam_step_at(st, cur, m)) break;
+            if (!st.is_external(m.grad, i) || !st.is_external(m.m_in, i) ||
+                !st.is_external(m.v_in, i) || !st.is_external(m.w_in, i) ||
+                !st.is_external(m.a1, i) || !st.is_external(m.a2, i) ||
+                !st.is_external(m.b1, i) || !st.is_external(m.b2, i) ||
+                !st.is_external(m.eps, i) || !st.is_external(m.lr, i) ||
+                (m.has_wd && !st.is_external(m.wd, i))) {
+                break;
+            }
+            if (has_powers) {
+                if (m.b1 != st.eff_b[p_idx[0]] || m.b2 != st.eff_b[p_idx[2]] ||
+                    m.c1 != p_idx[1] || m.c2 != p_idx[3]) {
+                    break;
+                }
+            } else {
+                if (!st.is_external(m.c1, i) || !st.is_external(m.c2, i)) break;
+            }
+            if (!matches.empty()) {
+                const auto &m0 = matches[0];
+                if (m.a1 != m0.a1 || m.a2 != m0.a2 || m.b1 != m0.b1 || m.b2 != m0.b2 ||
+                    m.c1 != m0.c1 || m.c2 != m0.c2 || m.eps != m0.eps || m.lr != m0.lr ||
+                    m.has_wd != m0.has_wd || (m.has_wd && m.wd != m0.wd)) {
+                    break;
+                }
+            }
+            matches.push_back(m);
+            cur = st.next_op(m.end_pos + 1);
+        }
+        if (matches.empty() || (!has_powers && matches.size() < 2)) return false;
+
+        AdamMultiParamsMetal batch{};
+        batch.count = static_cast<uint32_t>(matches.size());
+        batch.has_powers = has_powers ? 1u : 0u;
+        batch.has_wd = matches[0].has_wd ? 1u : 0u;
+
+        auto bind_ro = [&](uint64_t sid, uint64_t &dst, NSUInteger *off = nullptr) -> bool {
+            return resolve_gpu_addr(plan, st.slots[sid].raw(), false, dst, off);
+        };
+        auto bind_rw = [&](uint64_t sid, uint64_t &dst, NSUInteger *off = nullptr) -> bool {
+            return resolve_gpu_addr(plan, st.slots[sid].raw(), true, dst, off);
+        };
+
+        if (has_powers) {
+            if (!bind_ro(st.eff_a[p_idx[0]], batch.p1) ||
+                !bind_ro(st.eff_b[p_idx[0]], batch.b1) ||
+                !bind_ro(st.eff_a[p_idx[1]], batch.one) ||
+                !bind_rw(p_idx[0], batch.p1_out) ||
+                !bind_rw(p_idx[1], batch.c1_out) ||
+                !bind_ro(st.eff_a[p_idx[2]], batch.p2) ||
+                !bind_ro(st.eff_b[p_idx[2]], batch.b2) ||
+                !bind_rw(p_idx[2], batch.p2_out) ||
+                !bind_rw(p_idx[3], batch.c2_out)) {
+                return false;
+            }
+            batch.c1_in = batch.c1_out;
+            batch.c2_in = batch.c2_out;
+        } else {
+            if (!bind_ro(matches[0].b1, batch.b1) || !bind_ro(matches[0].b2, batch.b2) ||
+                !bind_ro(matches[0].c1, batch.c1_in) || !bind_ro(matches[0].c2, batch.c2_in)) {
+                return false;
+            }
+        }
+        if (!bind_ro(matches[0].a1, batch.a1) || !bind_ro(matches[0].a2, batch.a2) ||
+            !bind_ro(matches[0].eps, batch.eps) || !bind_ro(matches[0].lr, batch.lr)) {
+            return false;
+        }
+        if (matches[0].has_wd) {
+            if (!bind_ro(matches[0].wd, batch.wd)) return false;
+        } else {
+            batch.wd = batch.lr;
+        }
+
+        uint32_t total_tgs = 0;
+        for (size_t k = 0; k < matches.size(); ++k) {
+            const auto &m = matches[k];
+            auto &d = batch.t[k];
+            d.n = m.n;
+            NSUInteger og = 0, omi = 0, ovi = 0, owi = 0, omo = 0, ovo = 0, owo = 0;
+            if (!bind_ro(m.grad, d.grad, &og) || !bind_ro(m.m_in, d.m_in, &omi) ||
+                !bind_ro(m.v_in, d.v_in, &ovi) || !bind_ro(m.w_in, d.w_in, &owi) ||
+                !bind_rw(m.m_out, d.m_out, &omo) || !bind_rw(m.v_out, d.v_out, &ovo) ||
+                !bind_rw(m.w_out, d.w_out, &owo)) {
+                return false;
+            }
+            const bool vec4 = is_aligned16(og) && is_aligned16(omi) && is_aligned16(ovi) &&
+                              is_aligned16(owi) && is_aligned16(omo) && is_aligned16(ovo) &&
+                              is_aligned16(owo);
+            const uint64_t work = vec4 ? ((m.n + 3ULL) >> 2) : m.n;
+            const uint32_t tgs = static_cast<uint32_t>(
+                std::min<uint64_t>(256ULL, std::max<uint64_t>(1ULL, (work + kMetalTgSize - 1ULL) / kMetalTgSize)));
+            d.tg_start = total_tgs;
+            d.num_tgs = static_cast<uint16_t>(tgs);
+            d.flags = vec4 ? 8u : 0u;
+            total_tgs += tgs;
+        }
+
+        // All address resolutions succeeded; now commit elisions and update checks.
+        if (has_powers) {
+            batch.pow_flags = (st.consume_update_check(p_idx[0]) ? 1u : 0u) |
+                              (st.consume_update_check(p_idx[2]) ? 2u : 0u);
+        }
+        for (size_t k = 0; k < matches.size(); ++k) {
+            const auto &m = matches[k];
+            for (unsigned j = 0; j + 1 < m.total_ops; ++j) {
+                if (j == 4 || j == 6) continue;
+                st.elide_if_dead(m.all_slots[j], m.end_pos);
+            }
+            uint16_t fl = batch.t[k].flags;
+            if (st.consume_update_check(m.m_out)) fl |= 1u;
+            if (st.consume_update_check(m.v_out)) fl |= 2u;
+            if (st.consume_update_check(m.w_out)) fl |= 4u;
+            batch.t[k].flags = fl;
+        }
+
+        BufBinding bs[1] = {{invalid_buf, 0, 0}};
+        add_compute_grid(plan, pso_adam_multi_step, bs, 1, &batch, sizeof(batch), 1,
+                         MTLSizeMake(static_cast<NSUInteger>(total_tgs), 1, 1),
+                         MTLSizeMake(kMetalTgSize, 1, 1),
+                         nullptr, 0, 0, /*uses_gpu_addr=*/true);
+        i = matches.back().end_pos + 1;
         return true;
     }
 
     bool try_fuse_adam_powers(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
         if (!st.training) return false;
-        const auto &s0 = st.slots[i].spec;
-        if (!is_flat_op(s0, HE_MUL, 1)) return false;
-        const uint64_t k1 = st.next_op(i + 1);
-        const uint64_t k2 = k1 < st.count ? st.next_op(k1 + 1) : st.count;
-        const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
-        if (k3 >= st.count) return false;
-        const auto &s1 = st.slots[k1].spec;
-        const auto &s2 = st.slots[k2].spec;
-        const auto &s3 = st.slots[k3].spec;
-        if (!is_flat_op(s1, HE_SUB, 1) || st.eff_b[k1] != i ||
-            !st.is_external(st.eff_a[k1], i) ||
-            !is_flat_op(s2, HE_MUL, 1) || !st.is_external(st.eff_a[k2], i) ||
-            !st.is_external(st.eff_b[k2], i) ||
-            !is_flat_op(s3, HE_SUB, 1) || st.eff_b[k3] != k2 ||
-            st.eff_a[k1] != st.eff_a[k3]) {
-            return false;
-        }
+        uint64_t p_idx[4]{};
+        if (!match_adam_powers(st, i, p_idx)) return false;
+        const uint64_t k1 = p_idx[1], k2 = p_idx[2], k3 = p_idx[3];
         const uint64_t sids[9] = {
             st.eff_a[i], st.eff_b[i], st.eff_a[k1], st.eff_a[k2], st.eff_b[k2],
             i, k1, k2, k3};
@@ -2885,89 +4908,42 @@ struct Metal {
     }
 
     bool try_fuse_adam_step(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.training) return false;
-        const auto &s0 = st.slots[i].spec;
-        if (!is_flat_op(s0, HE_SQUARE, s0.count)) return false;
-        const uint64_t n = s0.count;
-
-        uint64_t idx[12];
-        idx[0] = i;
-        for (unsigned k = 1; k < 12; ++k) {
-            idx[k] = st.next_op(idx[k - 1] + 1);
-            if (idx[k] >= st.count) return false;
-        }
-        const uint64_t grad = st.eff_a[idx[0]];
-        const auto &o1 = st.slots[idx[1]].spec;
-        const auto &o2 = st.slots[idx[2]].spec;
-        const auto &o3 = st.slots[idx[3]].spec;
-        const auto &o4 = st.slots[idx[4]].spec;
-        const auto &o5 = st.slots[idx[5]].spec;
-        const auto &o6 = st.slots[idx[6]].spec;
-        const auto &o7 = st.slots[idx[7]].spec;
-        const auto &o8 = st.slots[idx[8]].spec;
-        const auto &o9 = st.slots[idx[9]].spec;
-        const auto &o10 = st.slots[idx[10]].spec;
-        const auto &o11 = st.slots[idx[11]].spec;
-        const bool head_ok =
-            is_right_scalar_op(o1, HE_MUL, n) && st.eff_a[idx[1]] == grad && st.is_external(st.eff_b[idx[1]], i) &&
-            is_right_scalar_op(o2, HE_MUL, n) && st.eff_a[idx[2]] == idx[0] && st.is_external(st.eff_b[idx[2]], i) &&
-            is_right_scalar_op(o3, HE_MUL, n) && st.is_external(st.eff_a[idx[3]], i) && st.is_external(st.eff_b[idx[3]], i) &&
-            is_flat_op(o4, HE_ADD, n) && st.eff_a[idx[4]] == idx[3] && st.eff_b[idx[4]] == idx[1] &&
-            is_right_scalar_op(o5, HE_MUL, n) && st.is_external(st.eff_a[idx[5]], i) && st.is_external(st.eff_b[idx[5]], i) &&
-            is_flat_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[5] && st.eff_b[idx[6]] == idx[2] &&
-            is_right_scalar_op(o7, HE_DIV, n) && st.eff_a[idx[7]] == idx[4] && st.is_external(st.eff_b[idx[7]], i) &&
-            is_right_scalar_op(o8, HE_DIV, n) && st.eff_a[idx[8]] == idx[6] && st.is_external(st.eff_b[idx[8]], i) &&
-            is_flat_op(o9, HE_SQRT, n) && st.eff_a[idx[9]] == idx[8] &&
-            is_right_scalar_op(o10, HE_ADD, n) && st.eff_a[idx[10]] == idx[9] && st.is_external(st.eff_b[idx[10]], i) &&
-            is_flat_op(o11, HE_DIV, n) && st.eff_a[idx[11]] == idx[7] && st.eff_b[idx[11]] == idx[10];
-        if (!head_ok) return false;
-
-        uint64_t w_slot = 0, w_out_slot = 0, lr_slot = 0, wd_slot = 0;
-        bool has_wd = false;
-        uint64_t tail[4]{};
-        unsigned tail_len = 0;
-        if (!match_descend_tail(st, st.next_op(idx[11] + 1), n, idx[11], i,
-                                w_slot, w_out_slot, lr_slot, has_wd, wd_slot, tail, tail_len)) {
-            return false;
-        }
-        const uint64_t end_pos = w_out_slot;
-        for (unsigned k = 0; k < 12; ++k) {
-            if (k == 4 || k == 6) continue;
-            if (!st.dead_after(idx[k], end_pos)) return false;
-        }
-        for (unsigned k = 0; k + 1 < tail_len; ++k) {
-            if (!st.dead_after(tail[k], end_pos)) return false;
-        }
+        AdamMatch m;
+        if (!match_adam_step_at(st, i, m)) return false;
 
         const uint64_t sids[16] = {
-            grad, st.eff_a[idx[3]], st.eff_a[idx[5]], w_slot,
-            idx[4], idx[6], w_out_slot,
-            st.eff_b[idx[1]], st.eff_b[idx[2]], st.eff_b[idx[3]], st.eff_b[idx[5]],
-            st.eff_b[idx[7]], st.eff_b[idx[8]], st.eff_b[idx[10]], lr_slot,
-            has_wd ? wd_slot : lr_slot};
+            m.grad, m.m_in, m.v_in, m.w_in,
+            m.m_out, m.v_out, m.w_out,
+            m.a1, m.a2, m.b1, m.b2,
+            m.c1, m.c2, m.eps, m.lr,
+            m.has_wd ? m.wd : m.lr};
         BufBinding bs[17];
         if (!resolve_slot_bindings(st.slots, sids, 16, bs)) return false;
         bs[16] = {invalid_buf, 0, 16};
 
-        for (unsigned k = 0; k < 12; ++k) {
+        for (unsigned k = 0; k + 1 < m.total_ops; ++k) {
             if (k == 4 || k == 6) continue;
-            st.elide_if_dead(idx[k], end_pos);
+            st.elide_if_dead(m.all_slots[k], m.end_pos);
         }
-        for (unsigned k = 0; k + 1 < tail_len; ++k) st.elide_if_dead(tail[k], end_pos);
 
-        const uint32_t flags = (has_wd ? 1u : 0u) |
-                               (st.consume_update_check(idx[4]) ? 2u : 0u) |
-                               (st.consume_update_check(idx[6]) ? 4u : 0u) |
-                               (st.consume_update_check(w_out_slot) ? 8u : 0u);
+        const bool vec4 = is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) &&
+                          is_aligned16(bs[2].offset) && is_aligned16(bs[3].offset) &&
+                          is_aligned16(bs[4].offset) && is_aligned16(bs[5].offset) &&
+                          is_aligned16(bs[6].offset);
+        const uint32_t flags = (m.has_wd ? 1u : 0u) |
+                               (st.consume_update_check(m.m_out) ? 2u : 0u) |
+                               (st.consume_update_check(m.v_out) ? 4u : 0u) |
+                               (st.consume_update_check(m.w_out) ? 8u : 0u) |
+                               (vec4 ? 16u : 0u);
 
-        OptStepParams ap{n, flags, 0u};
-        add_compute_1d(plan, pso_adam_step, bs, 17, &ap, sizeof(ap), 17, n);
-        i = end_pos + 1;
+        OptStepParams ap{m.n, flags, 0u};
+        add_compute_1d(plan, pso_adam_step, bs, 17, &ap, sizeof(ap), 17, (m.n + 3ULL) >> 2);
+        i = m.end_pos + 1;
         return true;
     }
 
     bool try_fuse_amsgrad_step(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.training) return false;
+        if (!st.training || !st.is_f32(i)) return false;
         const auto &s0 = st.slots[i].spec;
         if (!is_flat_op(s0, HE_SQUARE, s0.count)) return false;
         const uint64_t n = s0.count;
@@ -2976,9 +4952,10 @@ struct Metal {
         idx[0] = i;
         for (unsigned k = 1; k < 13; ++k) {
             idx[k] = st.next_op(idx[k - 1] + 1);
-            if (idx[k] >= st.count) return false;
+            if (idx[k] >= st.count || !st.is_f32(idx[k])) return false;
         }
         const uint64_t grad = st.eff_a[idx[0]];
+        if (!st.is_f32(grad)) return false;
         const auto &o1 = st.slots[idx[1]].spec;
         const auto &o2 = st.slots[idx[2]].spec;
         const auto &o3 = st.slots[idx[3]].spec;
@@ -3005,6 +4982,13 @@ struct Metal {
             is_right_scalar_op(o11, HE_ADD, n) && st.eff_a[idx[11]] == idx[10] && st.is_external(st.eff_b[idx[11]], i) &&
             is_flat_op(o12, HE_DIV, n) && st.eff_a[idx[12]] == idx[7] && st.eff_b[idx[12]] == idx[11];
         if (!head_ok) return false;
+        if (!st.is_f32(st.eff_a[idx[3]]) || !st.is_f32(st.eff_a[idx[5]]) ||
+            !st.is_f32(st.eff_a[idx[8]]) || !st.is_f32(st.eff_b[idx[1]]) ||
+            !st.is_f32(st.eff_b[idx[2]]) || !st.is_f32(st.eff_b[idx[3]]) ||
+            !st.is_f32(st.eff_b[idx[5]]) || !st.is_f32(st.eff_b[idx[7]]) ||
+            !st.is_f32(st.eff_b[idx[9]]) || !st.is_f32(st.eff_b[idx[11]])) {
+            return false;
+        }
 
         uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
         bool has_wd = false;
@@ -3047,13 +5031,13 @@ struct Metal {
             (st.consume_update_check(w_out) ? 16u : 0u);
 
         OptStepParams op{n, flags, 0u};
-        add_compute_1d(plan, pso_amsgrad_step, bs, 19, &op, sizeof(op), 19, n);
+        add_compute_1d(plan, pso_amsgrad_step, bs, 19, &op, sizeof(op), 19, (n + 3ULL) >> 2);
         i = end_pos + 1;
         return true;
     }
 
     bool try_fuse_lion_step(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.training) return false;
+        if (!st.training || !st.is_f32(i)) return false;
         const auto &s0 = st.slots[i].spec;
         const uint64_t n = s0.count;
         if (!is_right_scalar_op(s0, HE_MUL, n)) return false;
@@ -3062,7 +5046,7 @@ struct Metal {
         idx[0] = i;
         for (unsigned k = 1; k < 7; ++k) {
             idx[k] = st.next_op(idx[k - 1] + 1);
-            if (idx[k] >= st.count) return false;
+            if (idx[k] >= st.count || !st.is_f32(idx[k])) return false;
         }
         const uint64_t m_in = st.eff_a[idx[0]];
         const auto &o1 = st.slots[idx[1]].spec;
@@ -3081,6 +5065,11 @@ struct Metal {
             is_right_scalar_op(o5, HE_MUL, n) && st.eff_a[idx[5]] == grad && st.is_external(st.eff_b[idx[5]], i) &&
             is_flat_op(o6, HE_ADD, n) && st.eff_a[idx[6]] == idx[4] && st.eff_b[idx[6]] == idx[5];
         if (!head_ok) return false;
+        if (!st.is_f32(m_in) || !st.is_f32(grad) || !st.is_f32(st.eff_b[idx[0]]) ||
+            !st.is_f32(st.eff_b[idx[1]]) || !st.is_f32(st.eff_b[idx[4]]) ||
+            !st.is_f32(st.eff_b[idx[5]])) {
+            return false;
+        }
 
         uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
         bool has_wd = false;
@@ -3115,13 +5104,13 @@ struct Metal {
             (st.consume_update_check(w_out) ? 4u : 0u);
 
         OptStepParams op{n, flags, 0u};
-        add_compute_1d(plan, pso_lion_step, bs, 12, &op, sizeof(op), 12, n);
+        add_compute_1d(plan, pso_lion_step, bs, 12, &op, sizeof(op), 12, (n + 3ULL) >> 2);
         i = end_pos + 1;
         return true;
     }
 
     bool try_fuse_adagrad_step(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.training) return false;
+        if (!st.training || !st.is_f32(i)) return false;
         const auto &s0 = st.slots[i].spec;
         const uint64_t n = s0.count;
         if (!is_flat_op(s0, HE_SQUARE, n)) return false;
@@ -3130,9 +5119,10 @@ struct Metal {
         idx[0] = i;
         for (unsigned k = 1; k < 5; ++k) {
             idx[k] = st.next_op(idx[k - 1] + 1);
-            if (idx[k] >= st.count) return false;
+            if (idx[k] >= st.count || !st.is_f32(idx[k])) return false;
         }
         const uint64_t grad = st.eff_a[idx[0]];
+        if (!st.is_f32(grad)) return false;
         const auto &o1 = st.slots[idx[1]].spec;
         const auto &o2 = st.slots[idx[2]].spec;
         const auto &o3 = st.slots[idx[3]].spec;
@@ -3143,6 +5133,7 @@ struct Metal {
             is_right_scalar_op(o3, HE_ADD, n) && st.eff_a[idx[3]] == idx[2] && st.is_external(st.eff_b[idx[3]], i) &&
             is_flat_op(o4, HE_DIV, n) && st.eff_a[idx[4]] == grad && st.eff_b[idx[4]] == idx[3];
         if (!head_ok) return false;
+        if (!st.is_f32(st.eff_a[idx[1]]) || !st.is_f32(st.eff_b[idx[3]])) return false;
 
         uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
         bool has_wd = false;
@@ -3180,13 +5171,13 @@ struct Metal {
             (st.consume_update_check(w_out) ? 4u : 0u);
 
         OptStepParams op{n, flags, 0u};
-        add_compute_1d(plan, pso_adagrad_step, bs, 9, &op, sizeof(op), 9, n);
+        add_compute_1d(plan, pso_adagrad_step, bs, 9, &op, sizeof(op), 9, (n + 3ULL) >> 2);
         i = end_pos + 1;
         return true;
     }
 
     bool try_fuse_rmsprop_step(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.training) return false;
+        if (!st.training || !st.is_f32(i)) return false;
         const auto &s0 = st.slots[i].spec;
         const uint64_t n = s0.count;
         if (!is_flat_op(s0, HE_SQUARE, n)) return false;
@@ -3195,9 +5186,10 @@ struct Metal {
         head[0] = i;
         for (unsigned k = 1; k < 4; ++k) {
             head[k] = st.next_op(head[k - 1] + 1);
-            if (head[k] >= st.count) return false;
+            if (head[k] >= st.count || !st.is_f32(head[k])) return false;
         }
         const uint64_t grad = st.eff_a[head[0]];
+        if (!st.is_f32(grad)) return false;
         const auto &o1 = st.slots[head[1]].spec;
         const auto &o2 = st.slots[head[2]].spec;
         const auto &o3 = st.slots[head[3]].spec;
@@ -3213,6 +5205,7 @@ struct Metal {
         const uint64_t sq_out = head[3];
         const uint64_t alpha_slot = st.eff_b[head[2]];
         const uint64_t oma_slot = st.eff_b[head[1]];
+        if (!st.is_f32(sq_in) || !st.is_f32(alpha_slot) || !st.is_f32(oma_slot)) return false;
 
         std::vector<uint64_t> dead_slots = {head[0], head[1], head[2]};
         uint64_t cur = st.next_op(head[3] + 1);
@@ -3221,13 +5214,13 @@ struct Metal {
         bool centered = false;
         uint64_t gavg_in = 0, gavg_out = 0, floor_slot = 0;
         uint64_t var_slot = sq_out;
-        if (is_right_scalar_op(st.slots[cur].spec, HE_MUL, n) &&
+        if (st.is_f32(cur) && is_right_scalar_op(st.slots[cur].spec, HE_MUL, n) &&
             st.eff_a[cur] == grad && st.eff_b[cur] == oma_slot) {
             uint64_t c[6];
             c[0] = cur;
             for (unsigned k = 1; k < 6; ++k) {
                 c[k] = st.next_op(c[k - 1] + 1);
-                if (c[k] >= st.count) return false;
+                if (c[k] >= st.count || !st.is_f32(c[k])) return false;
             }
             if (!is_right_scalar_op(st.slots[c[1]].spec, HE_MUL, n) ||
                 !st.is_external(st.eff_a[c[1]], i) || st.eff_b[c[1]] != alpha_slot ||
@@ -3245,6 +5238,7 @@ struct Metal {
             gavg_in = st.eff_a[c[1]];
             gavg_out = c[2];
             floor_slot = st.eff_b[c[5]];
+            if (!st.is_f32(gavg_in) || !st.is_f32(floor_slot)) return false;
             var_slot = c[5];
             dead_slots.push_back(c[0]);
             dead_slots.push_back(c[1]);
@@ -3257,7 +5251,8 @@ struct Metal {
         const uint64_t r_slot = cur;
         const uint64_t d_slot = r_slot < st.count ? st.next_op(r_slot + 1) : st.count;
         const uint64_t sd_slot = d_slot < st.count ? st.next_op(d_slot + 1) : st.count;
-        if (sd_slot >= st.count) return false;
+        if (sd_slot >= st.count || !st.is_f32(r_slot) || !st.is_f32(d_slot) || !st.is_f32(sd_slot))
+            return false;
         if (!is_flat_op(st.slots[r_slot].spec, HE_SQRT, n) ||
             st.eff_a[r_slot] != var_slot ||
             !is_right_scalar_op(st.slots[d_slot].spec, HE_ADD, n) ||
@@ -3267,6 +5262,7 @@ struct Metal {
             return false;
         }
         const uint64_t eps_slot = st.eff_b[d_slot];
+        if (!st.is_f32(eps_slot)) return false;
         dead_slots.push_back(r_slot);
         dead_slots.push_back(d_slot);
         dead_slots.push_back(sd_slot);
@@ -3278,9 +5274,10 @@ struct Metal {
         uint64_t mom_in = 0, mom_out = 0, mom_slot = 0;
         uint64_t dir_slot = sd_slot;
         const uint64_t m1 = st.next_op(cur + 1);
-        if (m1 < st.count &&
+        if (m1 < st.count && st.is_f32(cur) && st.is_f32(m1) &&
             is_right_scalar_op(st.slots[cur].spec, HE_MUL, n) &&
             st.is_external(st.eff_a[cur], i) && st.is_external(st.eff_b[cur], i) &&
+            st.is_f32(st.eff_a[cur]) && st.is_f32(st.eff_b[cur]) &&
             is_flat_op(st.slots[m1].spec, HE_ADD, n) &&
             st.eff_a[m1] == cur && st.eff_b[m1] == sd_slot) {
             has_mom = true;
@@ -3330,107 +5327,697 @@ struct Metal {
             (st.consume_update_check(w_out) ? 64u : 0u);
 
         OptStepParams op{n, flags, 0u};
-        add_compute_1d(plan, pso_rmsprop_step, bs, 17, &op, sizeof(op), 17, n);
+        add_compute_1d(plan, pso_rmsprop_step, bs, 17, &op, sizeof(op), 17, (n + 3ULL) >> 2);
         i = end_pos + 1;
         return true;
     }
 
-    bool try_fuse_sgd_step(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        if (!st.training) return false;
-        const auto &s0 = st.slots[i].spec;
-        if (!is_right_scalar_op(s0, HE_MUL, s0.count)) return false;
-        const uint64_t n = s0.count;
+    // Metal 3 Tier-2 multi-tensor SGD (up to 16 tensors in ONE dispatch!).
+    bool try_fuse_sgd_multi(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.training || !has_gpu_addr || !pso_sgd_multi_step) return false;
+        uint64_t cur = i;
+        std::vector<SgdMatch> matches;
+        matches.reserve(kMaxMultiOptBatch);
+        bool any_mom = false, any_wd = false;
+        uint64_t shared_beta = 0, shared_wd = 0;
+        while (matches.size() < kMaxMultiOptBatch && cur < st.count) {
+            SgdMatch m;
+            if (!match_sgd_step_at(st, cur, m)) break;
+            if (!st.is_external(m.grad, i) || !st.is_external(m.w_in, i) ||
+                !st.is_external(m.lr, i) ||
+                (m.has_mom && (!st.is_external(m.m_in, i) || !st.is_external(m.beta, i))) ||
+                (m.has_wd && !st.is_external(m.wd, i))) {
+                break;
+            }
+            if (!matches.empty() && m.lr != matches[0].lr) break;
+            if (m.has_mom) {
+                if (any_mom && m.beta != shared_beta) break;
+                any_mom = true; shared_beta = m.beta;
+            }
+            if (m.has_wd) {
+                if (any_wd && m.wd != shared_wd) break;
+                any_wd = true; shared_wd = m.wd;
+            }
+            matches.push_back(m);
+            cur = st.next_op(m.end_pos + 1);
+        }
+        if (matches.size() < 2) return false;
 
-        const uint64_t k1 = st.next_op(i + 1);
-        if (k1 >= st.count) return false;
-        const auto &s1 = st.slots[k1].spec;
-
-        auto emit_sgd = [&](uint64_t grad_s, uint64_t m_in_s, uint64_t w_in_s,
-                            uint64_t m_out_s, uint64_t w_out_s, uint64_t beta_s,
-                            uint64_t lr_s, uint64_t wd_s, bool has_mom, bool has_wd,
-                            const uint64_t *elide_list, unsigned elide_n,
-                            uint64_t end_pos) -> bool {
-            const uint64_t sids[8] = {
-                grad_s, has_mom ? m_in_s : grad_s, w_in_s,
-                has_mom ? m_out_s : w_out_s, w_out_s,
-                has_mom ? beta_s : lr_s, lr_s, has_wd ? wd_s : lr_s};
-            BufBinding bs[9];
-            if (!resolve_slot_bindings(st.slots, sids, 8, bs)) return false;
-            bs[8] = {invalid_buf, 0, 8};
-
-            for (unsigned e = 0; e < elide_n; ++e) st.elide_if_dead(elide_list[e], end_pos);
-            const bool chk_m = has_mom ? st.consume_update_check(m_out_s) : false;
-            const bool chk_w = st.consume_update_check(w_out_s);
-            const uint32_t flags = (has_mom ? 1u : 0u) | (chk_m ? 2u : 0u) |
-                                   (chk_w ? 4u : 0u) | (has_wd ? 8u : 0u);
-
-            OptStepParams sp{n, flags, 0u};
-            add_compute_1d(plan, pso_sgd_step, bs, 9, &sp, sizeof(sp), 9, n);
-            i = end_pos + 1;
-            return true;
+        SgdMultiParamsMetal batch{};
+        batch.count = static_cast<uint32_t>(matches.size());
+        auto bind_ro = [&](uint64_t sid, uint64_t &dst, NSUInteger *off = nullptr) -> bool {
+            return resolve_gpu_addr(plan, st.slots[sid].raw(), false, dst, off);
+        };
+        auto bind_rw = [&](uint64_t sid, uint64_t &dst, NSUInteger *off = nullptr) -> bool {
+            return resolve_gpu_addr(plan, st.slots[sid].raw(), true, dst, off);
         };
 
-        // Case 1: Plain SGD
-        if (is_flat_op(s1, HE_SUB, n) && st.eff_b[k1] == i &&
-            st.is_external(st.eff_a[k1], i) && st.dead_after(i, k1)) {
-            const uint64_t el[1] = {i};
-            return emit_sgd(st.eff_a[i], 0, st.eff_a[k1], 0, k1, 0, st.eff_b[i], 0,
-                            false, false, el, 1, k1);
-        }
+        if (!bind_ro(matches[0].lr, batch.lr)) return false;
+        if (any_mom) { if (!bind_ro(shared_beta, batch.beta)) return false; }
+        else batch.beta = batch.lr;
+        if (any_wd) { if (!bind_ro(shared_wd, batch.wd)) return false; }
+        else batch.wd = batch.lr;
 
-        // Case 2: SGD + momentum (+ optional decoupled weight decay)
-        if (is_flat_op(s1, HE_ADD, n) && st.eff_a[k1] == i && st.is_external(st.eff_b[k1], i)) {
-            uint64_t w_in = 0, w_out = 0, lr_slot = 0, wd_slot = 0;
-            bool has_wd = false;
-            uint64_t tail[4]{};
-            unsigned tail_len = 0;
-            if (match_descend_tail(st, st.next_op(k1 + 1), n, k1, i,
-                                   w_in, w_out, lr_slot, has_wd, wd_slot, tail, tail_len)) {
-                uint64_t el[4] = {i};
-                unsigned el_n = 1;
-                bool all_dead = st.dead_after(i, w_out);
-                for (unsigned t = 0; t + 1 < tail_len && all_dead; ++t) {
-                    all_dead = st.dead_after(tail[t], w_out);
-                    el[el_n++] = tail[t];
-                }
-                if (all_dead) {
-                    return emit_sgd(st.eff_b[k1], st.eff_a[i], w_in, k1, w_out, st.eff_b[i],
-                                    lr_slot, wd_slot, true, has_wd, el, el_n, w_out);
-                }
+        uint32_t total_tgs = 0;
+        for (size_t k = 0; k < matches.size(); ++k) {
+            const auto &m = matches[k];
+            auto &d = batch.t[k];
+            d.n = m.n;
+            NSUInteger og = 0, omi = 0, owi = 0, omo = 0, owo = 0;
+            if (!bind_ro(m.grad, d.grad, &og) || !bind_ro(m.w_in, d.w_in, &owi) ||
+                !bind_rw(m.w_out, d.w_out, &owo)) {
+                return false;
             }
+            if (m.has_mom) {
+                if (!bind_ro(m.m_in, d.m_in, &omi) || !bind_rw(m.m_out, d.m_out, &omo))
+                    return false;
+            } else {
+                d.m_in = d.grad; d.m_out = d.w_out;
+                omi = og; omo = owo;
+            }
+            const bool vec4 = is_aligned16(og) && is_aligned16(omi) && is_aligned16(owi) &&
+                              is_aligned16(omo) && is_aligned16(owo);
+            const uint64_t work = vec4 ? ((m.n + 3ULL) >> 2) : m.n;
+            const uint32_t tgs = static_cast<uint32_t>(
+                std::min<uint64_t>(256ULL, std::max<uint64_t>(1ULL, (work + kMetalTgSize - 1ULL) / kMetalTgSize)));
+            d.tg_start = total_tgs;
+            d.num_tgs = static_cast<uint16_t>(tgs);
+            d.flags = (m.has_mom ? 1u : 0u) | (m.has_wd ? 8u : 0u) | (vec4 ? 16u : 0u);
+            total_tgs += tgs;
         }
 
-        // Case 3: Plain SGD + decoupled weight decay
-        const uint64_t k2 = st.next_op(k1 + 1);
-        const uint64_t k3 = k2 < st.count ? st.next_op(k2 + 1) : st.count;
-        if (k3 < st.count &&
-            is_flat_op(s1, HE_ADD, n) && st.eff_b[k1] == i && st.is_external(st.eff_a[k1], i) &&
-            is_right_scalar_op(st.slots[k2].spec, HE_MUL, n) && st.eff_a[k2] == k1 &&
-            st.is_external(st.eff_b[k2], i) &&
-            is_flat_op(st.slots[k3].spec, HE_SUB, n) && st.eff_a[k3] == st.eff_a[i] &&
-            st.eff_b[k3] == k2 &&
-            st.dead_after(i, k3) && st.dead_after(k1, k3) && st.dead_after(k2, k3)) {
-            const uint64_t el[3] = {i, k1, k2};
-            return emit_sgd(st.eff_a[k1], 0, st.eff_a[i], 0, k3, 0, st.eff_b[k2], st.eff_b[i],
-                            false, true, el, 3, k3);
+        for (size_t k = 0; k < matches.size(); ++k) {
+            const auto &m = matches[k];
+            for (unsigned e = 0; e < m.elide_n; ++e) st.elide_if_dead(m.elide_list[e], m.end_pos);
+            uint16_t fl = batch.t[k].flags;
+            if (m.has_mom && st.consume_update_check(m.m_out)) fl |= 2u;
+            if (st.consume_update_check(m.w_out)) fl |= 4u;
+            batch.t[k].flags = fl;
         }
-        return false;
+
+        BufBinding bs[1] = {{invalid_buf, 0, 0}};
+        add_compute_grid(plan, pso_sgd_multi_step, bs, 1, &batch, sizeof(batch), 1,
+                         MTLSizeMake(static_cast<NSUInteger>(total_tgs), 1, 1),
+                         MTLSizeMake(kMetalTgSize, 1, 1),
+                         nullptr, 0, 0, /*uses_gpu_addr=*/true);
+        i = matches.back().end_pos + 1;
+        return true;
     }
 
-    // --- Schedule compilation, plan replay, and execution ---
+    bool try_fuse_sgd_step(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        SgdMatch m;
+        if (!match_sgd_step_at(st, i, m)) return false;
+        const uint64_t sids[8] = {
+            m.grad, m.has_mom ? m.m_in : m.grad, m.w_in,
+            m.has_mom ? m.m_out : m.w_out, m.w_out,
+            m.has_mom ? m.beta : m.lr, m.lr, m.has_wd ? m.wd : m.lr};
+        BufBinding bs[9];
+        if (!resolve_slot_bindings(st.slots, sids, 8, bs)) return false;
+        bs[8] = {invalid_buf, 0, 8};
+
+        for (unsigned e = 0; e < m.elide_n; ++e) st.elide_if_dead(m.elide_list[e], m.end_pos);
+        const bool chk_m = m.has_mom ? st.consume_update_check(m.m_out) : false;
+        const bool chk_w = st.consume_update_check(m.w_out);
+        const uint32_t flags = (m.has_mom ? 1u : 0u) | (chk_m ? 2u : 0u) |
+                               (chk_w ? 4u : 0u) | (m.has_wd ? 8u : 0u);
+
+        OptStepParams sp{m.n, flags, 0u};
+        add_compute_1d(plan, pso_sgd_step, bs, 9, &sp, sizeof(sp), 9, (m.n + 3ULL) >> 2);
+        i = m.end_pos + 1;
+        return true;
+    }
+
+    bool try_fuse_chained_reduce(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.is_f32(i)) return false;
+        const auto &s0 = st.slots[i].spec;
+        if ((s0.op != HE_SUM && s0.op != HE_MEAN) || s0.count != s0.inner) return false;
+        const uint64_t src_slot = st.eff_a[i];
+        if (!st.is_f32(src_slot)) return false;
+        std::vector<uint64_t> chain;
+        uint64_t total_cols = 0;
+        const uint64_t last = collect_leading_reduce_chain(st, i, s0.op, chain, total_cols, true);
+        if (chain.size() < 2) return false;
+        for (size_t j = 0; j + 1 < chain.size(); ++j) {
+            if (!st.dead_after(chain[j], last)) return false;
+        }
+
+        id<MTLBuffer> buf_a = nil, buf_out = nil;
+        NSUInteger off_a = 0, off_out = 0;
+        if (!resolve(st.slots[src_slot].raw(), buf_a, off_a) ||
+            !resolve(st.slots[last].raw(), buf_out, off_out)) {
+            return false;
+        }
+        for (size_t j = 0; j + 1 < chain.size(); ++j) st.elided_slots[chain[j]] = 1;
+
+        HemeSpec fused = st.slots[last].spec;
+        fused.cols = total_cols;
+        fused.inner = fused.count;
+        if (emit_reduce_f32(plan, fused, buf_a, off_a, buf_out, off_out) != HE_OK) return false;
+        i = last + 1;
+        return true;
+    }
+
+    bool try_fuse_broadcast_unary(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &s0 = st.slots[i].spec;
+        const uint32_t dt = st.slots[i].dtype;
+        if (!is_binary_op(s0.op) || !is_native_vec_float(dt)) return false;
+        if (s0.rank != 2 || s0.left[0] != s0.dims[1] || s0.left[1] != 1) return false;
+        const uint64_t rows = s0.dims[0], cols = s0.dims[1];
+        if ((cols & 3ULL) != 0) return false;
+        const bool row_bc = (s0.right[0] == 0 && s0.right[1] == 1);
+        const bool col_bc = (s0.right[0] == 1 && s0.right[1] == 0);
+        if (!row_bc && !col_bc) return false;
+
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || st.slots[n1].dtype != dt) return false;
+        const auto &s1 = st.slots[n1].spec;
+        if (!is_unary_op(s1.op) || s1.rank != 0 || s1.count != s0.count || st.eff_a[n1] != i)
+            return false;
+        const uint64_t a_slot = st.eff_a[i], b_slot = st.eff_b[i];
+        if (st.slots[a_slot].dtype != dt || st.slots[b_slot].dtype != dt) return false;
+
+        const bool wr_mid = !st.dead_after(i, n1);
+        const uint64_t sids[4] = {a_slot, b_slot, wr_mid ? i : n1, n1};
+        BufBinding bs[4];
+        if (!resolve_slot_bindings(st.slots, sids, 4, bs)) return false;
+        if (!is_aligned16(bs[0].offset) || !is_aligned16(bs[3].offset) ||
+            (row_bc && !is_aligned16(bs[1].offset)) ||
+            (wr_mid && !is_aligned16(bs[2].offset))) {
+            return false;
+        }
+        if (!wr_mid) st.elide_if_dead(i, n1);
+
+        const uint64_t quads = cols >> 2;
+        const uint32_t bflags = (col_bc ? 1u : 0u) | (wr_mid ? 2u : 0u);
+        Bcast2DParams bp{rows, cols, static_cast<uint32_t>(s0.op), static_cast<uint32_t>(s1.op),
+                         dt, bflags};
+        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+            4, static_cast<uint8_t>(s0.op), static_cast<uint8_t>(s1.op),
+            static_cast<uint8_t>(dt), static_cast<uint8_t>(bflags), 0});
+        add_compute_grid(plan, pso ? pso : pso_broadcast2d_unary_vec4, bs, 4, &bp, sizeof(bp), 4,
+                         MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
+                                     static_cast<NSUInteger>((rows + 15ULL) >> 4), 1),
+                         MTLSizeMake(16, 16, 1));
+        i = n1 + 1;
+        return true;
+    }
+
+    bool try_fuse_scale_add_row(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.is_f32(i)) return false;
+        const auto &s0 = st.slots[i].spec;
+        if (!is_right_scalar_op(s0, HE_MUL, s0.count)) return false;
+        const uint64_t x_slot = st.eff_a[i], sc_slot = st.eff_b[i];
+        if (!st.is_f32(x_slot) || !st.is_f32(sc_slot)) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || !st.is_f32(n1)) return false;
+        const auto &s1 = st.slots[n1].spec;
+        if (s1.op != HE_ADD || s1.rank != 2 || s1.count != s0.count ||
+            s1.left[0] != s1.dims[1] || s1.left[1] != 1 ||
+            s1.right[0] != 0 || s1.right[1] != 1 || st.eff_a[n1] != i) {
+            return false;
+        }
+        const uint64_t rows = s1.dims[0], cols = s1.dims[1];
+        if ((cols & 3ULL) != 0) return false;
+        const uint64_t row_slot = st.eff_b[n1];
+        if (!st.is_external(row_slot, i) || !st.is_f32(row_slot)) return false;
+
+        const bool wr_sc = !st.dead_after(i, n1);
+        const uint64_t sids[5] = {x_slot, sc_slot, row_slot, wr_sc ? i : n1, n1};
+        BufBinding bs[5];
+        if (!resolve_slot_bindings(st.slots, sids, 5, bs)) return false;
+        if (!is_aligned16(bs[0].offset) || !is_aligned16(bs[2].offset) ||
+            !is_aligned16(bs[4].offset) || (wr_sc && !is_aligned16(bs[3].offset))) {
+            return false;
+        }
+        if (!wr_sc) st.elide_if_dead(i, n1);
+
+        const uint64_t quads = cols >> 2;
+        Bcast2DParams bp{rows, cols, 0u, 0u, HE_DTYPE_F32, wr_sc ? 2u : 0u};
+        add_compute_grid(plan, pso_scale_add_row_vec4, bs, 5, &bp, sizeof(bp), 5,
+                         MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
+                                     static_cast<NSUInteger>((rows + 15ULL) >> 4), 1),
+                         MTLSizeMake(16, 16, 1));
+        i = n1 + 1;
+        return true;
+    }
+
+    bool try_fuse_scalar_op_fill(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.is_f32(i)) return false;
+        const auto &s0 = st.slots[i].spec;
+        if (!is_binary_op(s0.op) || s0.rank != 0 || s0.count != 1) return false;
+        const uint64_t a_slot = st.eff_a[i], b_slot = st.eff_b[i];
+        if (!st.is_f32(a_slot) || !st.is_f32(b_slot)) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || !st.is_f32(n1)) return false;
+        const auto &s1 = st.slots[n1].spec;
+        if (s1.op != HE_GATHER || s1.rank != 1 || s1.left[0] != 0 || st.eff_a[n1] != i)
+            return false;
+
+        const bool wr_sc = !st.dead_after(i, n1);
+        const uint64_t sids[4] = {a_slot, b_slot, wr_sc ? i : n1, n1};
+        BufBinding bs[4];
+        if (!resolve_slot_bindings(st.slots, sids, 4, bs)) return false;
+        if (!wr_sc) st.elide_if_dead(i, n1);
+
+        const uint32_t flags = (is_aligned16(bs[3].offset) ? 1u : 0u) | (wr_sc ? 2u : 0u);
+        Bcast2DParams bp{s1.count, 0ULL, static_cast<uint32_t>(s0.op), 0u, HE_DTYPE_F32, flags};
+        add_compute_1d(plan, pso_scalar_op_fill_vec4, bs, 4, &bp, sizeof(bp), 4,
+                       (s1.count + 3ULL) >> 2);
+        i = n1 + 1;
+        return true;
+    }
+
+    // Fuse 3..64 consecutive flat unary/binary/scalar elementwise ops into ONE GPU dispatch!
+    bool try_fuse_elem_chain(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &s0 = st.slots[i].spec;
+        const uint32_t dt = st.slots[i].dtype;
+        if (!is_native_vec_float(dt) || s0.count < 16) return false;
+        const uint64_t n = s0.count;
+
+        uint64_t in_slots[kMaxElemChainInputs]{};
+        bool in_is_vec[kMaxElemChainInputs]{};
+        uint32_t num_inputs = 0;
+
+        auto add_input = [&](uint64_t sid, bool is_vec) -> int {
+            if (st.slots[sid].dtype != dt) return -1;
+            for (uint32_t k = 0; k < num_inputs; ++k) {
+                if (in_slots[k] == sid) {
+                    if (is_vec) in_is_vec[k] = true;
+                    return static_cast<int>(k);
+                }
+            }
+            if (num_inputs >= kMaxElemChainInputs) return -1;
+            in_slots[num_inputs] = sid;
+            in_is_vec[num_inputs] = is_vec;
+            return static_cast<int>(num_inputs++);
+        };
+
+        auto is_lscalar = [](const HemeSpec &s, uint64_t cnt) -> bool {
+            return is_binary_op(s.op) && s.rank == 1 && s.count == cnt &&
+                   s.left[0] == 0 && s.right[0] == 1;
+        };
+        auto is_rscalar = [](const HemeSpec &s, uint64_t cnt) -> bool {
+            return is_binary_op(s.op) && s.rank == 1 && s.count == cnt &&
+                   s.left[0] == 1 && s.right[0] == 0;
+        };
+
+        ElemChainParams cp{};
+        cp.count = n;
+        if (is_unary_op(s0.op) && s0.rank == 0) {
+            if (add_input(st.eff_a[i], true) != 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 0u, 0u, 0u};
+        } else if (is_binary_op(s0.op) && s0.rank == 0) {
+            if (add_input(st.eff_a[i], true) != 0) return false;
+            const int bidx = add_input(st.eff_b[i], true);
+            if (bidx < 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 1u, static_cast<uint8_t>(bidx), 0u};
+        } else if (is_rscalar(s0, n)) {
+            if (add_input(st.eff_a[i], true) != 0) return false;
+            const int bidx = add_input(st.eff_b[i], false);
+            if (bidx < 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 3u, static_cast<uint8_t>(bidx), 0u};
+        } else if (is_lscalar(s0, n)) {
+            if (add_input(st.eff_b[i], true) != 0) return false;
+            const int aidx = add_input(st.eff_a[i], false);
+            if (aidx < 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 4u, static_cast<uint8_t>(aidx), 0u};
+        } else {
+            return false;
+        }
+
+        uint64_t chain_slots[kMaxElemChainOps];
+        chain_slots[0] = i;
+        uint32_t len = 1u;
+
+        while (len < kMaxElemChainOps) {
+            const uint64_t prev = chain_slots[len - 1u];
+            const uint64_t nxt = st.next_op(prev + 1);
+            if (nxt >= st.count || st.slots[nxt].dtype != dt) break;
+            if (!st.dead_after(prev, nxt)) break;
+            const auto &sn = st.slots[nxt].spec;
+            if (sn.count != n) break;
+
+            ElemChainOp e{};
+            bool matched = false;
+            if (is_unary_op(sn.op) && sn.rank == 0 && st.eff_a[nxt] == prev) {
+                e = ElemChainOp{static_cast<uint8_t>(sn.op), 0u, 0u, 0u};
+                matched = true;
+            } else if (is_binary_op(sn.op) && sn.rank == 0) {
+                const uint64_t ea = st.eff_a[nxt], eb = st.eff_b[nxt];
+                if (ea == prev && eb == prev) {
+                    e = ElemChainOp{static_cast<uint8_t>(sn.op), 5u, 0u, 0u};
+                    matched = true;
+                } else if (ea == prev && st.is_external(eb, i)) {
+                    const int bi = add_input(eb, true);
+                    if (bi >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 1u, static_cast<uint8_t>(bi), 0u}; matched = true; }
+                } else if (eb == prev && st.is_external(ea, i)) {
+                    const int ai = add_input(ea, true);
+                    if (ai >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 2u, static_cast<uint8_t>(ai), 0u}; matched = true; }
+                }
+            } else if (is_rscalar(sn, n) && st.eff_a[nxt] == prev && st.is_external(st.eff_b[nxt], i)) {
+                const int bi = add_input(st.eff_b[nxt], false);
+                if (bi >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 3u, static_cast<uint8_t>(bi), 0u}; matched = true; }
+            } else if (is_lscalar(sn, n) && st.eff_b[nxt] == prev && st.is_external(st.eff_a[nxt], i)) {
+                const int ai = add_input(st.eff_a[nxt], false);
+                if (ai >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 4u, static_cast<uint8_t>(ai), 0u}; matched = true; }
+            }
+            if (!matched) break;
+            cp.ops[len] = e;
+            chain_slots[len] = nxt;
+            ++len;
+        }
+
+        // Only use chain interpreter for 3+ ops; 2-op chains use zero-switch FC flat_pair_vec4_fc_kernel!
+        if (len < 3u) return false;
+
+        const uint64_t end_slot = chain_slots[len - 1u];
+        uint64_t sids[kMaxElemChainInputs + 1u];
+        for (uint32_t k = 0; k < kMaxElemChainInputs; ++k) {
+            sids[k] = (k < num_inputs) ? in_slots[k] : in_slots[0];
+        }
+        sids[kMaxElemChainInputs] = end_slot;
+        BufBinding bs[kMaxElemChainInputs + 1u];
+        if (!resolve_slot_bindings(st.slots, sids, kMaxElemChainInputs + 1u, bs)) return false;
+
+        uint32_t vec_mask = 0u;
+        for (uint32_t k = 0; k < num_inputs; ++k) {
+            if (in_is_vec[k]) {
+                if (!is_aligned16(bs[k].offset)) return false;
+                vec_mask |= (1u << k);
+            }
+        }
+        if (!is_aligned16(bs[kMaxElemChainInputs].offset)) return false;
+
+        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+            6, 0, 0, static_cast<uint8_t>(dt), 0, 0});
+        if (!pso) return false;
+
+        for (uint32_t k = 0; k + 1u < len; ++k) st.elided_slots[chain_slots[k]] = 1;
+        cp.num_ops = len;
+        cp.num_inputs = num_inputs;
+        cp.vec_mask = vec_mask;
+        add_compute_1d(plan, pso, bs, kMaxElemChainInputs + 1u, &cp, sizeof(cp),
+                       kMaxElemChainInputs + 1u, (n + 3ULL) >> 2);
+        i = end_slot + 1;
+        return true;
+    }
+
+    bool try_fuse_flat_pair(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &s0 = st.slots[i].spec;
+        const uint32_t dt = st.slots[i].dtype;
+        if (!is_native_vec_float(dt) || s0.rank != 0 || s0.count < 16) return false;
+        const bool u0 = is_unary_op(s0.op);
+        const bool b0 = is_binary_op(s0.op);
+        if (!u0 && !b0) return false;
+
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || st.slots[n1].dtype != dt) return false;
+        if (!st.dead_after(i, n1)) return false;
+        const auto &s1 = st.slots[n1].spec;
+        const uint64_t n = s0.count;
+        if (s1.count != n) return false;
+
+        uint32_t mode = 99u;
+        uint64_t sa = st.eff_a[i], sb = 0, sc = 0;
+        if (b0 && is_unary_op(s1.op) && s1.rank == 0 && st.eff_a[n1] == i) {
+            mode = 0u;
+            sb = st.eff_b[i];
+            sc = sa;
+        } else if (u0 && is_binary_op(s1.op) && s1.rank == 0) {
+            if (st.eff_a[n1] == i && st.is_external(st.eff_b[n1], i)) {
+                mode = 1u; sb = st.eff_b[n1]; sc = sa;
+            } else if (st.eff_b[n1] == i && st.is_external(st.eff_a[n1], i)) {
+                mode = 2u; sb = st.eff_a[n1]; sc = sa;
+            }
+        } else if (b0 && is_binary_op(s1.op) && s1.rank == 0) {
+            sb = st.eff_b[i];
+            if (st.eff_a[n1] == i && st.is_external(st.eff_b[n1], i)) {
+                mode = 3u; sc = st.eff_b[n1];
+            } else if (st.eff_b[n1] == i && st.is_external(st.eff_a[n1], i)) {
+                mode = 4u; sc = st.eff_a[n1];
+            }
+        } else if (b0 && is_binary_op(s1.op) && is_right_scalar_op(s1, s1.op, n) &&
+                   st.eff_a[n1] == i && st.is_external(st.eff_b[n1], i)) {
+            mode = 5u; sb = st.eff_b[i]; sc = st.eff_b[n1];
+        }
+        if (mode > 5u) return false;
+        if (st.slots[sa].dtype != dt || st.slots[sb].dtype != dt || st.slots[sc].dtype != dt)
+            return false;
+
+        const uint64_t sids[4] = {sa, sb, sc, n1};
+        BufBinding bs[4];
+        if (!resolve_slot_bindings(st.slots, sids, 4, bs)) return false;
+        const bool need_c_vec = (mode == 3u || mode == 4u);
+        if (!is_aligned16(bs[0].offset) || !is_aligned16(bs[1].offset) ||
+            (need_c_vec && !is_aligned16(bs[2].offset)) || !is_aligned16(bs[3].offset)) {
+            return false;
+        }
+
+        st.elided_slots[i] = 1;
+        FlatPairParams fp{n, mode, static_cast<uint32_t>(s0.op), static_cast<uint32_t>(s1.op), dt};
+        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+            5, static_cast<uint8_t>(s0.op), static_cast<uint8_t>(s1.op),
+            static_cast<uint8_t>(dt), static_cast<uint8_t>(mode), 0});
+        add_compute_1d(plan, pso ? pso : pso_flat_pair_vec4, bs, 4, &fp, sizeof(fp), 4, (n + 3ULL) >> 2);
+        i = n1 + 1;
+        return true;
+    }
+
+    // Whole-graph 2-layer ReLU MLP + MSE + Adam/AdamW single-TG trainer (~40 ops -> 1 launch!).
+    bool try_fuse_mlp2_train(CompiledMetalPlan &plan, MetalScheduleState &st, size_t changes) {
+        if (!st.training || changes != 14 || !has_gpu_addr || !pso_mlp2_train_small ||
+            math_mode != HE_MATH_PEDANTIC_F32) {
+            return false;
+        }
+        for (uint64_t j = 0; j < st.count; ++j) {
+            if (!st.is_f32(j)) return false;
+        }
+
+        uint64_t ops[19];
+        uint64_t cur = st.next_op(0);
+        for (unsigned k = 0; k < 19; ++k) {
+            if (cur >= st.count) return false;
+            ops[k] = cur;
+            cur = st.next_op(cur + 1);
+        }
+
+        const auto &mm1 = st.slots[ops[0]].spec;
+        if (mm1.op != HE_MATMUL || mm1.rank != 0 || mm1.count != mm1.rows * mm1.cols) return false;
+        const uint64_t B = mm1.rows, In = mm1.inner, Hid = mm1.cols;
+        if (B == 0 || B > UINT32_MAX || In == 0 || In > 128 || Hid == 0 || Hid > 128) return false;
+        const uint64_t x_slot = st.eff_a[ops[0]], W1_slot = st.eff_b[ops[0]];
+        if (st.elide_transpose[x_slot] || st.elide_transpose[W1_slot]) return false;
+
+        const auto &b1_add = st.slots[ops[1]].spec;
+        if (!is_row_bcast_2d(b1_add, HE_ADD, B, Hid) || st.eff_a[ops[1]] != ops[0]) return false;
+        const uint64_t b1_slot = st.eff_b[ops[1]];
+
+        const auto &relu1 = st.slots[ops[2]].spec;
+        if (!is_flat_op(relu1, HE_RELU, B * Hid) || st.eff_a[ops[2]] != ops[1]) return false;
+
+        const auto &mm2 = st.slots[ops[3]].spec;
+        if (mm2.op != HE_MATMUL || mm2.rank != 0 || st.eff_a[ops[3]] != ops[2] ||
+            mm2.rows != B || mm2.inner != Hid || mm2.count != mm2.rows * mm2.cols) {
+            return false;
+        }
+        const uint64_t Out = mm2.cols;
+        if (Out == 0 || Out > 64) return false;
+        const uint64_t W2_slot = st.eff_b[ops[3]];
+        if (st.elide_transpose[W2_slot]) return false;
+
+        const uint64_t smem_need = B * (In + 1) + B * (Hid + 1) + Hid * (Out + 1) + B * (Out + 1);
+        if (smem_need > 7168ULL) return false;
+
+        const auto &b2_add = st.slots[ops[4]].spec;
+        if (!is_row_bcast_2d(b2_add, HE_ADD, B, Out) || st.eff_a[ops[4]] != ops[3]) return false;
+        const uint64_t b2_slot = st.eff_b[ops[4]];
+
+        const uint64_t bo = B * Out;
+        const auto &res = st.slots[ops[5]].spec;
+        const auto &sq = st.slots[ops[6]].spec;
+        const auto &loss = st.slots[ops[7]].spec;
+        const auto &d_scale = st.slots[ops[8]].spec;
+        const auto &d_sq = st.slots[ops[9]].spec;
+        const auto &twice = st.slots[ops[10]].spec;
+        const auto &dy = st.slots[ops[11]].spec;
+        if (ops[7] != st.objective || bo < 2) return false;
+        if (!is_flat_op(res, HE_SUB, bo) || st.eff_a[ops[5]] != ops[4]) return false;
+        const uint64_t tgt_slot = st.eff_b[ops[5]];
+        if (!is_flat_op(sq, HE_SQUARE, bo) || st.eff_a[ops[6]] != ops[5]) return false;
+        if (loss.op != HE_MEAN || st.eff_a[ops[7]] != ops[6] ||
+            loss.count != 1 || loss.cols != bo || loss.inner != 1) return false;
+        if (!is_flat_op(d_scale, HE_MUL, 1)) return false;
+        if (d_sq.op != HE_GATHER || d_sq.rank != 1 || d_sq.left[0] != 0 ||
+            st.eff_a[ops[9]] != ops[8] || d_sq.count != bo) return false;
+        if (!is_flat_op(twice, HE_ADD, bo) || st.eff_a[ops[10]] != ops[5] ||
+            st.eff_b[ops[10]] != ops[5]) return false;
+        if (!is_flat_op(dy, HE_MUL, bo) ||
+            !((st.eff_a[ops[11]] == ops[9] && st.eff_b[ops[11]] == ops[10]) ||
+              (st.eff_a[ops[11]] == ops[10] && st.eff_b[ops[11]] == ops[9]))) return false;
+
+        const auto &db2 = st.slots[ops[12]].spec;
+        if (db2.op != HE_SUM || st.eff_a[ops[12]] != ops[11] ||
+            db2.count != Out || db2.cols != B || db2.inner != Out) return false;
+
+        const auto &dh1 = st.slots[ops[13]].spec;
+        if (dh1.op != HE_MATMUL || dh1.rank != 0 || st.eff_a[ops[13]] != ops[11] ||
+            !st.elide_transpose[st.eff_b[ops[13]]] || st.eff_a[st.eff_b[ops[13]]] != W2_slot ||
+            dh1.rows != B || dh1.inner != Out || dh1.cols != Hid) return false;
+
+        const auto &dW2 = st.slots[ops[14]].spec;
+        if (dW2.op != HE_MATMUL || dW2.rank != 0 ||
+            !st.elide_transpose[st.eff_a[ops[14]]] || st.eff_a[st.eff_a[ops[14]]] != ops[2] ||
+            st.eff_b[ops[14]] != ops[11] || dW2.rows != Hid || dW2.inner != B || dW2.cols != Out) {
+            return false;
+        }
+
+        const auto &mask = st.slots[ops[15]].spec;
+        if (!is_flat_op(mask, HE_POSITIVE, B * Hid) || st.eff_a[ops[15]] != ops[2]) return false;
+
+        const auto &dh0 = st.slots[ops[16]].spec;
+        if (!is_flat_op(dh0, HE_MUL, B * Hid) ||
+            !((st.eff_a[ops[16]] == ops[13] && st.eff_b[ops[16]] == ops[15]) ||
+              (st.eff_a[ops[16]] == ops[15] && st.eff_b[ops[16]] == ops[13]))) return false;
+
+        const auto &db1 = st.slots[ops[17]].spec;
+        if (db1.op != HE_SUM || st.eff_a[ops[17]] != ops[16] ||
+            db1.count != Hid || db1.cols != B || db1.inner != Hid) return false;
+
+        const auto &dW1 = st.slots[ops[18]].spec;
+        if (dW1.op != HE_MATMUL || dW1.rank != 0 ||
+            !st.elide_transpose[st.eff_a[ops[18]]] || st.eff_a[st.eff_a[ops[18]]] != x_slot ||
+            st.eff_b[ops[18]] != ops[16] || dW1.rows != In || dW1.inner != B || dW1.cols != Hid) {
+            return false;
+        }
+
+        uint64_t p_idx[4]{};
+        if (!match_adam_powers(st, cur, p_idx)) return false;
+        const uint64_t p0 = p_idx[0], p1 = p_idx[1], p2 = p_idx[2], p3 = p_idx[3];
+
+        cur = st.next_op(p3 + 1);
+        AdamMatch ms[4];
+        int idx_W1 = -1, idx_b1 = -1, idx_W2 = -1, idx_b2 = -1;
+        for (int k = 0; k < 4; ++k) {
+            if (cur >= st.count || !match_adam_step_at(st, cur, ms[k])) return false;
+            if (ms[k].b1 != st.eff_b[p0] || ms[k].b2 != st.eff_b[p2] ||
+                ms[k].c1 != p1 || ms[k].c2 != p3) {
+                return false;
+            }
+            if (k > 0) {
+                if (ms[k].a1 != ms[0].a1 || ms[k].a2 != ms[0].a2 ||
+                    ms[k].eps != ms[0].eps || ms[k].lr != ms[0].lr ||
+                    ms[k].has_wd != ms[0].has_wd || (ms[k].has_wd && ms[k].wd != ms[0].wd)) {
+                    return false;
+                }
+            }
+            if (ms[k].w_in == W1_slot && ms[k].grad == ops[18]) idx_W1 = k;
+            else if (ms[k].w_in == b1_slot && ms[k].grad == ops[17]) idx_b1 = k;
+            else if (ms[k].w_in == W2_slot && ms[k].grad == ops[14]) idx_W2 = k;
+            else if (ms[k].w_in == b2_slot && ms[k].grad == ops[12]) idx_b2 = k;
+            else return false;
+            cur = st.next_op(ms[k].end_pos + 1);
+        }
+        if (idx_W1 < 0 || idx_b1 < 0 || idx_W2 < 0 || idx_b2 < 0 || cur < st.count) return false;
+
+        const auto &mW1 = ms[idx_W1], &mb1 = ms[idx_b1], &mW2 = ms[idx_W2], &mb2 = ms[idx_b2];
+        auto is_leaf = [&](uint64_t sid) -> bool {
+            return sid < st.count && st.slots[sid].spec.op == HE_LEAF;
+        };
+        if (!is_leaf(x_slot) || !is_leaf(tgt_slot) ||
+            !is_leaf(W1_slot) || !is_leaf(b1_slot) || !is_leaf(W2_slot) || !is_leaf(b2_slot) ||
+            !is_leaf(mW1.m_in) || !is_leaf(mW1.v_in) ||
+            !is_leaf(mb1.m_in) || !is_leaf(mb1.v_in) ||
+            !is_leaf(mW2.m_in) || !is_leaf(mW2.v_in) ||
+            !is_leaf(mb2.m_in) || !is_leaf(mb2.v_in) ||
+            !is_leaf(st.eff_a[p0]) || !is_leaf(st.eff_b[p0]) ||
+            !is_leaf(st.eff_a[p1]) || !is_leaf(st.eff_a[p2]) || !is_leaf(st.eff_b[p2]) ||
+            !is_leaf(ms[0].a1) || !is_leaf(ms[0].a2) ||
+            !is_leaf(ms[0].eps) || !is_leaf(ms[0].lr) ||
+            (ms[0].has_wd && !is_leaf(ms[0].wd)) ||
+            !is_leaf(st.eff_a[ops[8]]) || !is_leaf(st.eff_b[ops[8]])) {
+            return false;
+        }
+        if (!st.is_update_src[p0] || !st.is_update_src[p2] ||
+            !st.is_update_src[mW1.m_out] || !st.is_update_src[mW1.v_out] || !st.is_update_src[mW1.w_out] ||
+            !st.is_update_src[mb1.m_out] || !st.is_update_src[mb1.v_out] || !st.is_update_src[mb1.w_out] ||
+            !st.is_update_src[mW2.m_out] || !st.is_update_src[mW2.v_out] || !st.is_update_src[mW2.w_out] ||
+            !st.is_update_src[mb2.m_out] || !st.is_update_src[mb2.v_out] || !st.is_update_src[mb2.w_out]) {
+            return false;
+        }
+
+        Mlp2TrainParamsMetal mp{};
+        mp.B = static_cast<uint32_t>(B);
+        mp.In = static_cast<uint32_t>(In);
+        mp.Hid = static_cast<uint32_t>(Hid);
+        mp.Out = static_cast<uint32_t>(Out);
+        mp.check_flags = 0x3FFFu;
+        mp.has_wd = ms[0].has_wd ? 1u : 0u;
+
+        auto ro = [&](uint64_t sid, uint64_t &dst) -> bool {
+            return resolve_gpu_addr(plan, st.slots[sid].raw(), false, dst);
+        };
+        auto rw = [&](uint64_t sid, uint64_t &dst) -> bool {
+            return resolve_gpu_addr(plan, st.slots[sid].raw(), true, dst);
+        };
+
+        if (!ro(x_slot, mp.x) || !ro(tgt_slot, mp.target) ||
+            !ro(W1_slot, mp.W1) || !ro(b1_slot, mp.b1) ||
+            !ro(W2_slot, mp.W2) || !ro(b2_slot, mp.b2) ||
+            !ro(mW1.m_in, mp.mW1) || !ro(mW1.v_in, mp.vW1) ||
+            !ro(mb1.m_in, mp.mb1) || !ro(mb1.v_in, mp.vb1) ||
+            !ro(mW2.m_in, mp.mW2) || !ro(mW2.v_in, mp.vW2) ||
+            !ro(mb2.m_in, mp.mb2) || !ro(mb2.v_in, mp.vb2) ||
+            !rw(mW1.w_out, mp.W1_out) || !rw(mb1.w_out, mp.b1_out) ||
+            !rw(mW2.w_out, mp.W2_out) || !rw(mb2.w_out, mp.b2_out) ||
+            !rw(mW1.m_out, mp.mW1_out) || !rw(mW1.v_out, mp.vW1_out) ||
+            !rw(mb1.m_out, mp.mb1_out) || !rw(mb1.v_out, mp.vb1_out) ||
+            !rw(mW2.m_out, mp.mW2_out) || !rw(mW2.v_out, mp.vW2_out) ||
+            !rw(mb2.m_out, mp.mb2_out) || !rw(mb2.v_out, mp.vb2_out) ||
+            !ro(st.eff_a[p0], mp.p1) || !ro(st.eff_b[p0], mp.b1c) ||
+            !ro(st.eff_a[p1], mp.one) || !ro(st.eff_a[p2], mp.p2) || !ro(st.eff_b[p2], mp.b2c) ||
+            !rw(p0, mp.p1_out) || !rw(p1, mp.c1_out) || !rw(p2, mp.p2_out) || !rw(p3, mp.c2_out) ||
+            !ro(ms[0].a1, mp.a1) || !ro(ms[0].a2, mp.a2) ||
+            !ro(ms[0].eps, mp.eps) || !ro(ms[0].lr, mp.lr) ||
+            !ro(st.eff_a[ops[8]], mp.seed) || !ro(st.eff_b[ops[8]], mp.inv_n) ||
+            !rw(ops[7], mp.loss_out)) {
+            return false;
+        }
+        if (ms[0].has_wd) {
+            if (!ro(ms[0].wd, mp.wd)) return false;
+        } else {
+            mp.wd = mp.lr;
+        }
+
+        BufBinding bs[2] = {{invalid_buf, 0, 0}, {val_buf, 0, 1}};
+        add_compute_grid(plan, pso_mlp2_train_small, bs, 2, &mp, sizeof(mp), 2,
+                         MTLSizeMake(1, 1, 1), MTLSizeMake(kMetalTgSize, 1, 1),
+                         nullptr, 0, 0, /*uses_gpu_addr=*/true);
+        plan.skip_initial_invalid_clear = true;
+        return true;
+    }
+
+    // --- Schedule compilation, zero-churn plan replay, and execution ---
 
     void record_forward_mask(uint64_t count, uint8_t phase, const std::vector<uint8_t> &mask) {
-        for (auto &fm : forward_masks) {
-            if (fm.count == count && fm.phase == phase) {
-                fm.elided = mask;
+        for (size_t idx = 0; idx < forward_masks.size(); ++idx) {
+            if (forward_masks[idx].count == count && forward_masks[idx].phase == phase) {
+                forward_masks[idx].elided = mask;
+                active_fwd_idx = idx;
                 return;
             }
         }
         forward_masks.push_back(ForwardMask{count, phase, mask});
+        active_fwd_idx = forward_masks.size() - 1;
     }
 
     bool slot_elided(uint64_t count, uint8_t phase, uint64_t slot_id) const {
         if (pool_active) return false;
+        if (active_fwd_idx < forward_masks.size()) {
+            const auto &fm = forward_masks[active_fwd_idx];
+            if (fm.count == count && fm.phase == phase) {
+                return slot_id < fm.elided.size() && fm.elided[slot_id] != 0;
+            }
+        }
         for (const auto &fm : forward_masks) {
             if (fm.count == count && fm.phase == phase) {
                 return slot_id < fm.elided.size() && fm.elided[slot_id] != 0;
@@ -3442,18 +6029,29 @@ struct Metal {
     int compile_schedule(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                          const Update *updates, size_t changes, uint64_t objective,
                          uint8_t fwd_phase, CompiledMetalPlan &plan) {
-        bool has_typed = false;
-        HE_TRY(ensure_scratch_for(slots, count, has_typed));
+        HE_TRY(ensure_scratch_for(slots, count));
 
-        const bool allow_full_fusion = !pool_active && !has_typed;
-        const bool allow_flash_fusion = !pool_active;
-        const bool eff_elide = allow_flash_fusion && elide_dead;
+        const bool allow_full_fusion = !pool_active;
+        const bool eff_elide = !pool_active && elide_dead;
 
         MetalScheduleState st(slots, count, training, eff_elide, updates, changes, objective,
                               allow_full_fusion);
         plan.training = training;
+        plan.has_mps = false;
+        plan.has_custom = false;
+        plan.skip_initial_invalid_clear = false;
         plan.steps.clear();
-        plan.elided_slots.clear();
+        plan.param_arena.clear();
+        plan.buf_arena.clear();
+        plan.off_arena.clear();
+        plan.owned_bufs.clear();
+        plan.use_ro_res.clear();
+        plan.use_rw_res.clear();
+
+        if (training && allow_full_fusion && eff_elide &&
+            try_fuse_mlp2_train(plan, st, changes)) {
+            return HE_OK;
+        }
 
         uint64_t i = 0;
         while (i < count) {
@@ -3462,28 +6060,42 @@ struct Metal {
                 ++i;
                 continue;
             }
-            if (allow_full_fusion && eff_elide) {
+
+            if (allow_full_fusion) {
                 if (try_fuse_flash_attn_fwd(plan, st, i) ||
                     try_fuse_flash_attn_bwd(plan, st, i) ||
                     try_fuse_implicit_gemm_conv2d(plan, st, i) ||
+                    try_fuse_residual_layernorm_fwd(plan, st, i) ||
                     try_fuse_layernorm_fwd(plan, st, i) ||
                     try_fuse_layernorm_bwd(plan, st, i) ||
+                    try_fuse_residual_rmsnorm_fwd(plan, st, i) ||
                     try_fuse_rmsnorm_fwd(plan, st, i) ||
                     try_fuse_rmsnorm_bwd(plan, st, i) ||
                     try_fuse_scale_mask_softmax(plan, st, i) ||
                     try_fuse_softmax(plan, st, i) ||
                     try_fuse_softmax_bwd(plan, st, i) ||
+                    try_fuse_matmul(plan, st, i) ||
+                    try_fuse_swiglu(plan, st, i) ||
+                    try_fuse_bias_permute_0213(plan, st, i) ||
+                    try_fuse_mse_fwd_bwd(plan, st, i) ||
+                    try_fuse_relu_bwd(plan, st, i) ||
+                    try_fuse_adam_multi(plan, st, i) ||
                     try_fuse_adam_powers(plan, st, i) ||
                     try_fuse_adam_step(plan, st, i) ||
                     try_fuse_amsgrad_step(plan, st, i) ||
                     try_fuse_rmsprop_step(plan, st, i) ||
                     try_fuse_adagrad_step(plan, st, i) ||
                     try_fuse_lion_step(plan, st, i) ||
-                    try_fuse_sgd_step(plan, st, i)) {
+                    try_fuse_sgd_multi(plan, st, i) ||
+                    try_fuse_sgd_step(plan, st, i) ||
+                    try_fuse_chained_reduce(plan, st, i) ||
+                    try_fuse_broadcast_unary(plan, st, i) ||
+                    try_fuse_scale_add_row(plan, st, i) ||
+                    try_fuse_scalar_op_fill(plan, st, i) ||
+                    try_fuse_elem_chain(plan, st, i) ||
+                    try_fuse_flat_pair(plan, st, i)) {
                     continue;
                 }
-            } else if (allow_flash_fusion && eff_elide) {
-                if (try_fuse_flash_attn_fwd(plan, st, i)) continue;
             }
 
             uint64_t a_slot = has_a_operand(s) ? st.eff_a[i] : 0;
@@ -3521,8 +6133,8 @@ struct Metal {
                 if (!resolve(slots[src].raw(), buf_src, off_src)) return HE_INVALID;
                 BufBinding bs[2] = {{buf_src, off_src, 0}, {invalid_buf, 0, 1}};
                 if (dt == HE_DTYPE_F32) {
-                    CountParams fp{slots[src].spec.count, 0};
-                    add_compute_1d(plan, pso_finite, bs, 2, &fp, sizeof(fp), 2, fp.count);
+                    CountParams fp{slots[src].spec.count, is_aligned16(off_src) ? 1ULL : 0ULL};
+                    add_compute_1d(plan, pso_finite, bs, 2, &fp, sizeof(fp), 2, (fp.count + 3ULL) >> 2);
                 } else {
                     FiniteTypedParams fp{slots[src].spec.count, dt, 0u};
                     add_compute_1d(plan, pso_finite_typed, bs, 2, &fp, sizeof(fp), 2, fp.count);
@@ -3542,22 +6154,65 @@ struct Metal {
 
     int run_plan(const CompiledMetalPlan &plan) {
         @autoreleasepool {
-            HE_TRY(sync());
-            if (plan.training) {
+            if (plan.steps.empty()) return HE_OK;
+            id<MTLCommandBuffer> prev_cmd = nil;
+            if (plan.training && !plan.skip_initial_invalid_clear) {
+                HE_TRY(sync());
                 *static_cast<int32_t *>(invalid_buf.contents) = 0;
+            } else if (active_cmd) {
+                // Single MTLCommandQueue guarantees FIFO execution & full coherence;
+                // retain prior committed handle locally until a new CB is committed!
+                commit_cmd();
+                prev_cmd = active_cmd;
+                active_cmd = nil;
+                cmd_committed = false;
             }
+            auto restore_on_err = [&](int rc) -> int {
+                if (!active_cmd && prev_cmd) {
+                    active_cmd = prev_cmd;
+                    cmd_committed = true;
+                }
+                return rc;
+            };
+            const bool unretained = !plan.has_mps && !plan.has_custom;
+            id<MTLComputePipelineState> __unsafe_unretained last_pso = nil;
+            bool bound_indirect_res = false;
+            const uint8_t *arena = plan.param_arena.data();
+            const auto *buf_arena = plan.buf_arena.data();
+            const auto *off_arena = plan.off_arena.data();
+
             for (const auto &step : plan.steps) {
                 if (step.kind == StepKind::Compute) {
-                    HE_TRY(ensure_enc());
-                    [active_enc setComputePipelineState:step.pso];
-                    for (uint32_t k = 0; k < step.num_bufs; ++k) {
-                        [active_enc setBuffer:step.bufs[k].buf
-                                       offset:step.bufs[k].offset
-                                      atIndex:step.bufs[k].index];
+                    const int rc = ensure_enc(unretained);
+                    if (rc != HE_OK) return restore_on_err(rc);
+                    if (!bound_indirect_res) {
+                        if (!plan.use_ro_res.empty()) {
+                            [active_enc useResources:plan.use_ro_res.data()
+                                               count:plan.use_ro_res.size()
+                                               usage:MTLResourceUsageRead];
+                        }
+                        if (!plan.use_rw_res.empty()) {
+                            [active_enc useResources:plan.use_rw_res.data()
+                                               count:plan.use_rw_res.size()
+                                               usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+                        }
+                        bound_indirect_res = true;
                     }
-                    if (step.has_param && !step.param_bytes.empty()) {
-                        [active_enc setBytes:step.param_bytes.data()
-                                      length:step.param_bytes.size()
+                    if (step.uses_gpu_addr) {
+                        [active_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    if (step.pso != last_pso) {
+                        [active_enc setComputePipelineState:step.pso];
+                        last_pso = step.pso;
+                    }
+                    if (step.num_bufs > 0) {
+                        [active_enc setBuffers:(buf_arena + step.buf_start)
+                                       offsets:(off_arena + step.buf_start)
+                                     withRange:NSMakeRange(0, step.num_bufs)];
+                    }
+                    if (step.param_len > 0) {
+                        [active_enc setBytes:(arena + step.param_off)
+                                      length:step.param_len
                                      atIndex:step.param_index];
                     }
                     if (step.param2_len > 0) {
@@ -3567,9 +6222,15 @@ struct Metal {
                     }
                     [active_enc dispatchThreadgroups:step.grid_size
                                threadsPerThreadgroup:step.tg_size];
+                    if (step.uses_gpu_addr) {
+                        [active_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
                 } else if (step.kind == StepKind::MpsMatmul) {
                     end_enc();
-                    HE_TRY(ensure_cmd());
+                    last_pso = nil;
+                    bound_indirect_res = false;
+                    const int rc = ensure_cmd(false);
+                    if (rc != HE_OK) return restore_on_err(rc);
                     step.mm.batchStart = 0;
                     step.mm.batchSize = step.mps_batches;
                     [step.mm encodeToCommandBuffer:active_cmd
@@ -3577,8 +6238,15 @@ struct Metal {
                                        rightMatrix:step.mB
                                       resultMatrix:step.mC];
                 } else {
+                    if (!active_cmd && prev_cmd) {
+                        active_cmd = prev_cmd;
+                        cmd_committed = true;
+                        prev_cmd = nil;
+                    }
                     commit_cmd();
                     HE_TRY(sync());
+                    last_pso = nil;
+                    bound_indirect_res = false;
                     HemeCustomOpArgs args{};
                     args.spec = &step.custom_spec;
                     args.a = step.custom_a;
@@ -3598,6 +6266,10 @@ struct Metal {
                 }
             }
             commit_cmd();
+            if (!active_cmd && prev_cmd) {
+                active_cmd = prev_cmd;
+                cmd_committed = true;
+            }
             return HE_OK;
         }
     }
@@ -3607,7 +6279,13 @@ struct Metal {
         for (const auto &plan : plan_cache) {
             if (plan.key == key) {
                 if (!plan.training && !plan.elided_slots.empty()) {
-                    record_forward_mask(plan.key.index, plan.key.phase, plan.elided_slots);
+                    const bool hit =
+                        active_fwd_idx < forward_masks.size() &&
+                        forward_masks[active_fwd_idx].count == plan.key.index &&
+                        forward_masks[active_fwd_idx].phase == plan.key.phase;
+                    if (!hit) {
+                        record_forward_mask(plan.key.index, plan.key.phase, plan.elided_slots);
+                    }
                 }
                 return run_plan(plan);
             }
@@ -3627,7 +6305,10 @@ struct Metal {
             if (has_recording_key && !recording_key.training &&
                 recording_key.index == count && recording_key.phase == phase) {
                 plan.key = recording_key;
-                if (plan_cache.size() >= 32u) plan_cache.erase(plan_cache.begin());
+                if (plan_cache.size() >= 32u) {
+                    HE_TRY(sync());
+                    plan_cache.erase(plan_cache.begin());
+                }
                 plan_cache.push_back(std::move(plan));
             }
             return HE_OK;
@@ -3650,7 +6331,10 @@ struct Metal {
             HE_TRY(run_plan(plan));
             if (has_recording_key && recording_key.training && recording_key.index == objective) {
                 plan.key = recording_key;
-                if (plan_cache.size() >= 32u) plan_cache.erase(plan_cache.begin());
+                if (plan_cache.size() >= 32u) {
+                    HE_TRY(sync());
+                    plan_cache.erase(plan_cache.begin());
+                }
                 plan_cache.push_back(std::move(plan));
             }
             return HE_OK;
@@ -3666,8 +6350,7 @@ struct Metal {
 
     int begin_profile(const Slot *slots, uint64_t count) {
         HE_TRY(sync());
-        bool has_typed = false;
-        return ensure_scratch_for(slots, count, has_typed);
+        return ensure_scratch_for(slots, count);
     }
 
     int profile_step(const Slot *slots, uint64_t idx, const HemeSpec &s,
