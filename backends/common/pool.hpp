@@ -85,43 +85,47 @@ inline void plan_buffer_pool_core(const SlotT *slots, size_t count,
         if (!dedicated[i] && use_count[i] == 0) last_use[i] = static_cast<uint64_t>(count);
     }
 
-    struct LiveBlock {
-        uint64_t offset;
-        uint64_t size;
-        uint64_t last_use;
-    };
     struct FreeBlock {
         uint64_t offset;
         uint64_t size;
     };
-    std::vector<LiveBlock> live;
+    constexpr size_t kNoSlot = SIZE_MAX;
+    std::vector<size_t> expire_head(count, kNoSlot);
+    std::vector<size_t> expire_next(count, kNoSlot);
+    std::vector<uint64_t> slot_sizes(count, 0);
     std::vector<FreeBlock> free_list;
+    free_list.reserve(64);
 
+    // Maintain `free_list` sorted by ascending offset with O(log F) binary search + O(1) neighbor merge.
     auto release_free = [&](uint64_t off, uint64_t sz) {
-        free_list.push_back(FreeBlock{off, sz});
-        std::sort(free_list.begin(), free_list.end(),
-                  [](const FreeBlock &lhs, const FreeBlock &rhs) { return lhs.offset < rhs.offset; });
-        size_t w = 0;
-        for (size_t r = 0; r < free_list.size(); ++r) {
-            if (w > 0 && free_list[w - 1].offset + free_list[w - 1].size == free_list[r].offset) {
-                free_list[w - 1].size += free_list[r].size;
-            } else {
-                free_list[w++] = free_list[r];
-            }
+        auto it = std::lower_bound(
+            free_list.begin(), free_list.end(), off,
+            [](const FreeBlock &blk, uint64_t key) { return blk.offset < key; });
+        const size_t pos = static_cast<size_t>(it - free_list.begin());
+        const bool merge_left =
+            (pos > 0) && (free_list[pos - 1].offset + free_list[pos - 1].size == off);
+        const bool merge_right =
+            (pos < free_list.size()) && (off + sz == free_list[pos].offset);
+        if (merge_left && merge_right) {
+            free_list[pos - 1].size += sz + free_list[pos].size;
+            free_list.erase(free_list.begin() + static_cast<ptrdiff_t>(pos));
+        } else if (merge_left) {
+            free_list[pos - 1].size += sz;
+        } else if (merge_right) {
+            free_list[pos].offset = off;
+            free_list[pos].size += sz;
+        } else {
+            free_list.insert(free_list.begin() + static_cast<ptrdiff_t>(pos), FreeBlock{off, sz});
         }
-        free_list.resize(w);
     };
 
     for (size_t i = 0; i < count; ++i) {
-        size_t kept = 0;
-        for (size_t k = 0; k < live.size(); ++k) {
-            if (live[k].last_use < static_cast<uint64_t>(i)) {
-                release_free(live[k].offset, live[k].size);
-            } else {
-                live[kept++] = live[k];
+        // Expire all pooled slots whose last_use == i - 1 (exact O(1) amortized expiry).
+        if (i > 0) {
+            for (size_t s = expire_head[i - 1]; s != kNoSlot; s = expire_next[s]) {
+                release_free(offsets[s], slot_sizes[s]);
             }
         }
-        live.resize(kept);
 
         if (dedicated[i]) continue;
 
@@ -132,9 +136,11 @@ inline void plan_buffer_pool_core(const SlotT *slots, size_t count,
         size_t best_idx = free_list.size();
         uint64_t best_size = UINT64_MAX;
         for (size_t f = 0; f < free_list.size(); ++f) {
-            if (free_list[f].size >= need && free_list[f].size < best_size) {
-                best_size = free_list[f].size;
+            const uint64_t fsz = free_list[f].size;
+            if (fsz >= need && fsz < best_size) {
+                best_size = fsz;
                 best_idx = f;
+                if (fsz == need) break; // Exact fit: cannot beat this.
             }
         }
 
@@ -147,13 +153,25 @@ inline void plan_buffer_pool_core(const SlotT *slots, size_t count,
                 free_list[best_idx].offset += need;
                 free_list[best_idx].size -= need;
             }
+        } else if (!free_list.empty() &&
+                   free_list.back().offset + free_list.back().size == arena_out) {
+            // Extend trailing free block at the end of the arena instead of stranding it.
+            off = free_list.back().offset;
+            arena_out = off + need;
+            free_list.pop_back();
         } else {
             off = arena_out;
             arena_out += need;
         }
 
         offsets[i] = off;
-        live.push_back(LiveBlock{off, need, last_use[i]});
+        slot_sizes[i] = need;
+        const uint64_t lu = last_use[i];
+        if (lu < static_cast<uint64_t>(count)) {
+            const size_t bucket = static_cast<size_t>(lu);
+            expire_next[i] = expire_head[bucket];
+            expire_head[bucket] = i;
+        }
     }
 }
 

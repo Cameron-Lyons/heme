@@ -1,5 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+// High-throughput subgroup-accelerated reductions for Vulkan 1.1+:
+// - REDUCE_MODE_ROW (0): 4x-unrolled coalesced row reductions with subgroup ops (1 barrier)
+// - REDUCE_MODE_PARTIAL (1) & FINISH (2): 2-stage multi-WG split sum/mean for small rows & large cols
+// - REDUCE_MODE_COL_TILED (3): coalesced 32x8 2D tiled column reductions for inner >= 8 (bias/dGamma/dBeta!)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufA { float buf_a[]; };
@@ -9,115 +16,414 @@ layout(std430, set = 0, binding = 3) writeonly buffer BufOut { float buf_out[]; 
 
 #include "common.glsl"
 
-shared vec2 s_ds[WG_SIZE];
-shared float s_val[WG_SIZE];
-shared uint s_idx[WG_SIZE];
-shared uint s_valid[WG_SIZE];
+// Shared scratch:
+// - Row mode uses s_f[32], s_u[32], s_valid[32] (handles subgroupSize >= 8 -> <= 32 subgroups).
+// - Col-tiled mode uses s_col_f[256], s_col_u[256], s_col_v[256] (8 x 32 tiles).
+shared float s_col_f[WG_SIZE];
+shared uint s_col_u[WG_SIZE];
+shared uint s_col_v[WG_SIZE];
+shared vec2 s_sg_ds[32];
 
-void main() {
-    VkOpSpec sp = specs[pc.spec_idx];
+float wg_reduce_sum_f32(float val) {
+    float sg = subgroupAdd(val);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_col_f[sg_id] = sg;
+    }
+    barrier();
+    float res = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        vec2 tot = vec2(0.0, 0.0);
+        for (uint s = 0u; s < num_sg; ++s) {
+            tot = ds_add_f(tot, s_col_f[s]);
+        }
+        s_sg_ds[0] = tot;
+        res = ds_to_float(tot);
+    }
+    barrier();
+    return res;
+}
+
+float wg_reduce_minmax_nan(float val, bool has_val, bool is_max) {
+    bool sg_valid = subgroupAny(has_val);
+    bool sg_nan = subgroupAny(has_val && heme_isnan(val));
+    float neutral = is_max ? -heme_inf() : heme_inf();
+    float masked = (has_val && !heme_isnan(val)) ? val : neutral;
+    float sg_v = is_max ? subgroupMax(masked) : subgroupMin(masked);
+    if (sg_nan) sg_v = heme_nan();
+
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_col_f[sg_id] = sg_v;
+        s_col_v[sg_id] = sg_valid ? 1u : 0u;
+    }
+    barrier();
+    float res = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        bool have = false;
+        for (uint s = 0u; s < num_sg; ++s) {
+            if (s_col_v[s] != 0u) {
+                if (!have) {
+                    res = s_col_f[s];
+                    have = true;
+                } else {
+                    res = is_max ? heme_max_nan(res, s_col_f[s]) : heme_min_nan(res, s_col_f[s]);
+                }
+            }
+        }
+    }
+    barrier();
+    return res;
+}
+
+uint wg_reduce_arg(float best_v, uint best_i, bool has_val, bool is_max) {
+    bool sg_valid = subgroupAny(has_val);
+    uint sg_idx = 0u;
+    float sg_val = 0.0;
+    if (sg_valid) {
+        bool zero_nan = subgroupAny(has_val && best_i == 0u && heme_isnan(best_v));
+        if (zero_nan) {
+            sg_idx = 0u;
+            sg_val = heme_nan();
+        } else {
+            bool any_finite_or_inf = subgroupAny(has_val && !heme_isnan(best_v));
+            if (any_finite_or_inf) {
+                float neutral = is_max ? -heme_inf() : heme_inf();
+                bool ok = has_val && !heme_isnan(best_v);
+                float target = is_max ? subgroupMax(ok ? best_v : neutral)
+                                      : subgroupMin(ok ? best_v : neutral);
+                uint cand = (ok && best_v == target) ? best_i : 0xffffffffu;
+                sg_idx = subgroupMin(cand);
+                sg_val = target;
+            } else {
+                uint cand = has_val ? best_i : 0xffffffffu;
+                sg_idx = subgroupMin(cand);
+                sg_val = heme_nan();
+            }
+        }
+    }
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_col_f[sg_id] = sg_val;
+        s_col_u[sg_id] = sg_idx;
+        s_col_v[sg_id] = sg_valid ? 1u : 0u;
+    }
+    barrier();
+    uint res_i = 0u;
+    if (gl_LocalInvocationID.x == 0u) {
+        bool have = false;
+        float rv = 0.0;
+        for (uint s = 0u; s < num_sg; ++s) {
+            if (s_col_v[s] != 0u) {
+                if (!have || arg_better(s_col_f[s], s_col_u[s], rv, res_i, is_max)) {
+                    rv = s_col_f[s];
+                    res_i = s_col_u[s];
+                    have = true;
+                }
+            }
+        }
+    }
+    barrier();
+    return res_i;
+}
+
+void run_col_tiled(VkOpSpec sp) {
     uint tid = gl_LocalInvocationID.x;
-    uint rows = sp.count.x;
+    uint lx = tid & 31u;   // 0..31 contiguous inner columns
+    uint ly = tid >> 5u;   // 0..7 vertical reduction lanes
+    uint outer = sp.rows.x;
     uint cols = sp.cols.x;
     uint inner = sp.inner.x;
     uint a_off = sp.a_off.x >> 2u;
     uint out_off = sp.out_off.x >> 2u;
 
+    for (uint o = gl_WorkGroupID.y; o < outer; o += gl_NumWorkGroups.y) {
+        uint o_in_base = a_off + o * cols * inner;
+        uint o_out_base = out_off + o * inner;
+        for (uint m_base = gl_WorkGroupID.x * 32u; m_base < inner;
+             m_base += gl_NumWorkGroups.x * 32u) {
+            uint m = m_base + lx;
+            bool in_col = (m < inner);
+            uint col_ptr = o_in_base + m;
+
+            if (sp.op == OP_SUM || sp.op == OP_MEAN) {
+                float acc0 = 0.0;
+                float acc1 = 0.0;
+                if (in_col) {
+                    uint j = ly;
+                    uint s8 = 8u * inner;
+                    uint s16 = 16u * inner;
+                    uint s24 = 24u * inner;
+                    uint ptr = col_ptr + j * inner;
+                    for (; j + 24u < cols; j += 32u) {
+                        acc0 += buf_a[ptr];
+                        acc1 += buf_a[ptr + s8];
+                        acc0 += buf_a[ptr + s16];
+                        acc1 += buf_a[ptr + s24];
+                        ptr += 32u * inner;
+                    }
+                    for (; j < cols; j += 8u) {
+                        acc0 += buf_a[ptr];
+                        ptr += s8;
+                    }
+                }
+                s_col_f[ly * 32u + lx] = acc0 + acc1;
+                barrier();
+                if (ly == 0u && in_col) {
+                    vec2 tot = vec2(0.0, 0.0);
+                    for (uint r = 0u; r < 8u; ++r) {
+                        tot = ds_add_f(tot, s_col_f[r * 32u + lx]);
+                    }
+                    buf_out[o_out_base + m] =
+                        (sp.op == OP_MEAN) ? ds_div_uint(tot, cols) : ds_to_float(tot);
+                }
+                barrier();
+            } else if (sp.op == OP_REDUCE_PROD) {
+                float acc = 1.0;
+                if (in_col) {
+                    for (uint j = ly; j < cols; j += 8u) {
+                        acc *= buf_a[col_ptr + j * inner];
+                    }
+                }
+                s_col_f[ly * 32u + lx] = acc;
+                barrier();
+                if (ly == 0u && in_col) {
+                    vec2 tot = vec2(1.0, 0.0);
+                    for (uint r = 0u; r < 8u; ++r) {
+                        tot = ds_mul_f(tot, s_col_f[r * 32u + lx]);
+                    }
+                    buf_out[o_out_base + m] = ds_to_float(tot);
+                }
+                barrier();
+            } else if (sp.op == OP_REDUCE_MAX || sp.op == OP_REDUCE_MIN) {
+                bool is_max = (sp.op == OP_REDUCE_MAX);
+                float best = 0.0;
+                bool has_val = false;
+                if (in_col) {
+                    for (uint j = ly; j < cols; j += 8u) {
+                        float v = buf_a[col_ptr + j * inner];
+                        best = has_val ? (is_max ? heme_max_nan(best, v) : heme_min_nan(best, v)) : v;
+                        has_val = true;
+                    }
+                }
+                s_col_f[ly * 32u + lx] = best;
+                s_col_v[ly * 32u + lx] = has_val ? 1u : 0u;
+                barrier();
+                if (ly == 0u && in_col) {
+                    float res = 0.0;
+                    bool have = false;
+                    for (uint r = 0u; r < 8u; ++r) {
+                        uint id = r * 32u + lx;
+                        if (s_col_v[id] != 0u) {
+                            res = have ? (is_max ? heme_max_nan(res, s_col_f[id])
+                                                 : heme_min_nan(res, s_col_f[id]))
+                                       : s_col_f[id];
+                            have = true;
+                        }
+                    }
+                    buf_out[o_out_base + m] = res;
+                }
+                barrier();
+            } else {
+                bool is_max = (sp.op == OP_ARGMAX);
+                float best_v = 0.0;
+                uint best_i = 0u;
+                bool has_val = false;
+                if (in_col) {
+                    for (uint j = ly; j < cols; j += 8u) {
+                        float v = buf_a[col_ptr + j * inner];
+                        if (!has_val || arg_better(v, j, best_v, best_i, is_max)) {
+                            best_v = v;
+                            best_i = j;
+                            has_val = true;
+                        }
+                    }
+                }
+                s_col_f[ly * 32u + lx] = best_v;
+                s_col_u[ly * 32u + lx] = best_i;
+                s_col_v[ly * 32u + lx] = has_val ? 1u : 0u;
+                barrier();
+                if (ly == 0u && in_col) {
+                    float rv = 0.0;
+                    uint ri = 0u;
+                    bool have = false;
+                    for (uint r = 0u; r < 8u; ++r) {
+                        uint id = r * 32u + lx;
+                        if (s_col_v[id] != 0u) {
+                            if (!have || arg_better(s_col_f[id], s_col_u[id], rv, ri, is_max)) {
+                                rv = s_col_f[id];
+                                ri = s_col_u[id];
+                                have = true;
+                            }
+                        }
+                    }
+                    buf_out[o_out_base + m] = float(ri);
+                }
+                barrier();
+            }
+        }
+    }
+}
+
+void main() {
+    VkOpSpec sp = specs[pc.spec_idx];
+    uint tid = gl_LocalInvocationID.x;
+
+    if (sp.aux == REDUCE_MODE_COL_TILED) {
+        run_col_tiled(sp);
+        return;
+    }
+
+    uint a_off = sp.a_off.x >> 2u;
+    uint out_off = sp.out_off.x >> 2u;
+
+    // 2-stage split sum/mean: stage 1 computes per-part partial sums into scratch buf_out.
+    if (sp.aux == REDUCE_MODE_PARTIAL) {
+        uint row = gl_WorkGroupID.y;
+        uint part = gl_WorkGroupID.x;
+        uint parts = sp.rows.x;
+        uint cols = sp.cols.x;
+        uint row_base = a_off + row * cols;
+        uint step = parts * WG_SIZE;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        uint j = part * WG_SIZE + tid;
+        for (; j + step < cols; j += 2u * step) {
+            acc0 += buf_a[row_base + j];
+            acc1 += buf_a[row_base + j + step];
+        }
+        for (; j < cols; j += step) {
+            acc0 += buf_a[row_base + j];
+        }
+        float total = wg_reduce_sum_f32(acc0 + acc1);
+        if (tid == 0u) {
+            buf_out[out_off + row * parts + part] = total;
+        }
+        return;
+    }
+
+    // 2-stage split sum/mean: stage 2 sums partial results per row with DS accuracy.
+    if (sp.aux == REDUCE_MODE_FINISH) {
+        uint row = gl_WorkGroupID.x;
+        uint parts = sp.rows.x;
+        uint orig_cols = sp.cols.x;
+        uint row_base = a_off + row * parts;
+        float acc = 0.0;
+        for (uint j = tid; j < parts; j += WG_SIZE) {
+            acc += buf_a[row_base + j];
+        }
+        float sg = subgroupAdd(acc);
+        uint sg_id = gl_SubgroupID;
+        uint num_sg = gl_NumSubgroups;
+        if (subgroupElect()) s_col_f[sg_id] = sg;
+        barrier();
+        if (tid == 0u) {
+            vec2 tot = vec2(0.0, 0.0);
+            for (uint s = 0u; s < num_sg; ++s) tot = ds_add_f(tot, s_col_f[s]);
+            buf_out[out_off + row] =
+                (sp.op == OP_MEAN) ? ds_div_uint(tot, orig_cols) : ds_to_float(tot);
+        }
+        return;
+    }
+
+    uint rows = sp.count.x;
+    uint cols = sp.cols.x;
+    uint inner = sp.inner.x;
+
     for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
         uint start = (inner == 1u) ? (row * cols) : row_start(row, cols, inner);
+        uint base = a_off + start;
 
         if (sp.op == OP_SUM || sp.op == OP_MEAN) {
-            vec2 acc = vec2(0.0, 0.0);
-            for (uint j = tid; j < cols; j += WG_SIZE) {
-                acc = ds_add_f(acc, buf_a[a_off + start + j * inner]);
+            float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+            if (inner == 1u) {
+                uint j = tid;
+                for (; j + 3u * WG_SIZE < cols; j += 4u * WG_SIZE) {
+                    acc0 += buf_a[base + j];
+                    acc1 += buf_a[base + j + WG_SIZE];
+                    acc2 += buf_a[base + j + 2u * WG_SIZE];
+                    acc3 += buf_a[base + j + 3u * WG_SIZE];
+                }
+                for (; j < cols; j += WG_SIZE) {
+                    acc0 += buf_a[base + j];
+                }
+            } else {
+                for (uint j = tid; j < cols; j += WG_SIZE) {
+                    acc0 += buf_a[base + j * inner];
+                }
             }
-            s_ds[tid] = acc;
-            barrier();
-            for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-                if (tid < s) s_ds[tid] = ds_add(s_ds[tid], s_ds[tid + s]);
-                barrier();
-            }
+            float local_sum = (acc0 + acc1) + (acc2 + acc3);
+            wg_reduce_sum_f32(local_sum);
             if (tid == 0u) {
-                buf_out[out_off + row] = (sp.op == OP_MEAN) ? ds_div_uint(s_ds[0], cols)
-                                                            : ds_to_float(s_ds[0]);
+                buf_out[out_off + row] = (sp.op == OP_MEAN) ? ds_div_uint(s_sg_ds[0], cols)
+                                                            : ds_to_float(s_sg_ds[0]);
             }
         } else if (sp.op == OP_REDUCE_PROD) {
-            vec2 acc = vec2(1.0, 0.0);
-            for (uint j = tid; j < cols; j += WG_SIZE) {
-                acc = ds_mul_f(acc, buf_a[a_off + start + j * inner]);
+            float acc = 1.0;
+            if (inner == 1u) {
+                for (uint j = tid; j < cols; j += WG_SIZE) acc *= buf_a[base + j];
+            } else {
+                for (uint j = tid; j < cols; j += WG_SIZE) acc *= buf_a[base + j * inner];
             }
-            s_ds[tid] = acc;
+            float sg = subgroupMul(acc);
+            uint sg_id = gl_SubgroupID;
+            uint num_sg = gl_NumSubgroups;
+            if (subgroupElect()) s_col_f[sg_id] = sg;
             barrier();
-            for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-                if (tid < s) s_ds[tid] = ds_mul(s_ds[tid], s_ds[tid + s]);
-                barrier();
-            }
             if (tid == 0u) {
-                buf_out[out_off + row] = ds_to_float(s_ds[0]);
+                vec2 tot = vec2(1.0, 0.0);
+                for (uint s = 0u; s < num_sg; ++s) tot = ds_mul_f(tot, s_col_f[s]);
+                buf_out[out_off + row] = ds_to_float(tot);
             }
+            barrier();
         } else if (sp.op == OP_REDUCE_MAX || sp.op == OP_REDUCE_MIN) {
             bool is_max = (sp.op == OP_REDUCE_MAX);
             float best = 0.0;
             bool has_val = false;
-            for (uint j = tid; j < cols; j += WG_SIZE) {
-                float v = buf_a[a_off + start + j * inner];
-                if (!has_val) {
-                    best = v;
+            if (inner == 1u) {
+                for (uint j = tid; j < cols; j += WG_SIZE) {
+                    float v = buf_a[base + j];
+                    best = has_val ? (is_max ? heme_max_nan(best, v) : heme_min_nan(best, v)) : v;
                     has_val = true;
-                } else {
-                    best = is_max ? heme_max_nan(best, v) : heme_min_nan(best, v);
+                }
+            } else {
+                for (uint j = tid; j < cols; j += WG_SIZE) {
+                    float v = buf_a[base + j * inner];
+                    best = has_val ? (is_max ? heme_max_nan(best, v) : heme_min_nan(best, v)) : v;
+                    has_val = true;
                 }
             }
-            s_val[tid] = best;
-            s_valid[tid] = has_val ? 1u : 0u;
-            barrier();
-            for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-                if (tid < s && s_valid[tid + s] != 0u) {
-                    if (s_valid[tid] == 0u) {
-                        s_val[tid] = s_val[tid + s];
-                        s_valid[tid] = 1u;
-                    } else {
-                        s_val[tid] = is_max ? heme_max_nan(s_val[tid], s_val[tid + s])
-                                            : heme_min_nan(s_val[tid], s_val[tid + s]);
-                    }
-                }
-                barrier();
-            }
-            if (tid == 0u) {
-                buf_out[out_off + row] = s_val[0];
-            }
+            float res = wg_reduce_minmax_nan(best, has_val, is_max);
+            if (tid == 0u) buf_out[out_off + row] = res;
         } else if (sp.op == OP_ARGMAX || sp.op == OP_ARGMIN) {
             bool is_max = (sp.op == OP_ARGMAX);
             float best_v = 0.0;
             uint best_i = 0u;
             bool has_val = false;
-            for (uint j = tid; j < cols; j += WG_SIZE) {
-                float v = buf_a[a_off + start + j * inner];
-                if (!has_val || arg_better(v, j, best_v, best_i, is_max)) {
-                    best_v = v;
-                    best_i = j;
-                    has_val = true;
-                }
-            }
-            s_val[tid] = best_v;
-            s_idx[tid] = best_i;
-            s_valid[tid] = has_val ? 1u : 0u;
-            barrier();
-            for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-                if (tid < s && s_valid[tid + s] != 0u) {
-                    if (s_valid[tid] == 0u ||
-                        arg_better(s_val[tid + s], s_idx[tid + s], s_val[tid], s_idx[tid], is_max)) {
-                        s_val[tid] = s_val[tid + s];
-                        s_idx[tid] = s_idx[tid + s];
-                        s_valid[tid] = 1u;
+            if (inner == 1u) {
+                for (uint j = tid; j < cols; j += WG_SIZE) {
+                    float v = buf_a[base + j];
+                    if (!has_val || arg_better(v, j, best_v, best_i, is_max)) {
+                        best_v = v;
+                        best_i = j;
+                        has_val = true;
                     }
                 }
-                barrier();
+            } else {
+                for (uint j = tid; j < cols; j += WG_SIZE) {
+                    float v = buf_a[base + j * inner];
+                    if (!has_val || arg_better(v, j, best_v, best_i, is_max)) {
+                        best_v = v;
+                        best_i = j;
+                        has_val = true;
+                    }
+                }
             }
-            if (tid == 0u) {
-                buf_out[out_off + row] = float(s_idx[0]);
-            }
+            uint res_i = wg_reduce_arg(best_v, best_i, has_val, is_max);
+            if (tid == 0u) buf_out[out_off + row] = float(res_i);
         }
-        barrier();
     }
 }

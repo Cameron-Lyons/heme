@@ -73,21 +73,20 @@ priv fn dist_surrogate_opt_state_bytes(opt: SurrogateOpt) -> u64 {
 priv fn dist_lpt_assign_owners(param_elems: [u64], world: u64) -> Vec<u64> {
     let n = param_elems.len()
     let order = Vec.from_fn(n) { i => i }
-    for i in 1..n {
-        let key = order[i]
-        let key_sz = param_elems[key]
-        let j = i
-        while j > 0 {
-            let prev = order[j - 1]
-            let prev_sz = param_elems[prev]
-            if prev_sz < key_sz {
-                order[j] = prev
-                j -= 1
-            } else {
-                break
-            }
+    order.sort_by { a, b =>
+        let sa = param_elems[a]
+        let sb = param_elems[b]
+        if sa > sb {
+            .Less
+        } else if sa < sb {
+            .Greater
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
         }
-        order[j] = key
     }
     let rank_load = Vec.filled(world, 0u64)
     let owners = Vec.filled(n, 0u64)
@@ -106,27 +105,29 @@ priv fn dist_lpt_assign_owners(param_elems: [u64], world: u64) -> Vec<u64> {
     owners
 }
 
-// Converts a `compile_plan` output into self-contained `EmittedOp`s without retaining a host
-// `heme.Graph`, dropping initial data for slots listed in `skip_slots`.
+// Converts a `compile_plan` op list into self-contained `EmittedOp`s without retaining a host
+// `heme.Graph`, dropping initial data for slots listed in `skip_slots` and moving payloads.
 priv fn dist_bake_plan_ops(
     g: heme.Graph,
-    plan: Plan,
+    move ops: Vec<EmittedOp>,
     skip_slots: [bool],
 ) -> Vec<EmittedOp> fails { heme.Error } {
-    let out: Vec<EmittedOp> = Vec.with_capacity(plan.ops.len())
-    for slot_id in 0..plan.ops.len() {
-        let op = plan.ops[slot_id]
+    let out: Vec<EmittedOp> = Vec.with_capacity(ops.len())
+    let slot_id: u64 = 0
+    for op in move ops {
+        let EmittedOp { spec, init, use_typed } = move op
         if slot_id < skip_slots.len() && skip_slots[slot_id] {
-            out.push(EmittedOp { spec: op.spec, init: .None, use_typed: op.use_typed })
-            continue
+            out.push(EmittedOp { spec, init: .None, use_typed })
+        } else {
+            let baked_init: EmittedInit = match move init {
+                .None => .None
+                .F32(vals) => .F32(move vals)
+                .Bytes(raw) => .Bytes(move raw)
+                .GraphLeaf(node) => .F32(g.read(node)?.data().to_vec())
+            }
+            out.push(EmittedOp { spec, init: move baked_init, use_typed })
         }
-        let baked_init: EmittedInit = match op.init {
-            .None => .None
-            .F32(vals) => .F32(vals.clone())
-            .Bytes(raw) => .Bytes(raw.clone())
-            .GraphLeaf(node) => .F32(g.read(node)?.data().to_vec())
-        }
-        out.push(EmittedOp { spec: op.spec, init: move baked_init, use_typed: op.use_typed })
+        slot_id += 1
     }
     out
 }
@@ -160,6 +161,7 @@ priv fn dist_par_forward_only(
 priv struct Zero2LeafSync {
     priv fwd_slot: u64
     priv elems: u64
+    priv byte_size: u64
     priv native_dtype: DType
 }
 
@@ -194,6 +196,7 @@ pub linear struct Zero2DistributedSession {
     priv aux_src_bwd_slots: Vec<u64>
     priv aux_tgt_fwd_slots: Vec<u64>
     priv aux_elems: Vec<u64>
+    priv aux_buckets: Vec<Vec<u64>>
     priv rng_nodes: Vec<heme.Node>
     priv rng_fwd_slots: Vec<u64>
     priv mode_node: Option<heme.Node>
@@ -236,7 +239,7 @@ pub fn Zero2DistributedSession.open(
     let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
         collect_grad_targets(mut g, gradients, true)?
     let loss_sink = ensure_sink(mut g, loss)?
-    let param_elems = [heme.elements(t.shape())? for t in init_params]
+    let param_elems = [t.numel() for t in init_params]
 
     let bwd_options = SessionOptions {
         math_mode: options.math_mode,
@@ -256,18 +259,31 @@ pub fn Zero2DistributedSession.open(
             && !bb.is_virtual {
             bwd_slot_sync[bb.slot] = .Some(Zero2LeafSync {
                 fwd_slot: fb.slot,
-                elems: heme.elements(fb.shape)?,
+                elems: fb.numel,
+                byte_size: binding_byte_size(fb, fb.native_dtype)?,
                 native_dtype: fb.native_dtype,
             })
             skip_slots[bb.slot] = true
         }
     }
-    let baked_ops = dist_bake_plan_ops(g, raw_bwd_plan, skip_slots)?
+    let Plan {
+        nodes: bwd_nodes,
+        shape_pool: bwd_shapes,
+        op_labels: bwd_labels,
+        node_names: bwd_names,
+        count: bwd_count,
+        ops: raw_bwd_ops,
+        cf_entries: bwd_cf,
+    } = move raw_bwd_plan
+    let baked_ops = dist_bake_plan_ops(g, move raw_bwd_ops, skip_slots)?
     let bwd_plan = Plan {
-        nodes: raw_bwd_plan.nodes,
-        count: raw_bwd_plan.count,
+        nodes: move bwd_nodes,
+        shape_pool: move bwd_shapes,
+        op_labels: move bwd_labels,
+        node_names: move bwd_names,
+        count: bwd_count,
         ops: move baked_ops,
-        cf_entries: raw_bwd_plan.cf_entries,
+        cf_entries: move bwd_cf,
     }
 
     let loss_bwd_slot = slot(bwd_plan, loss_sink)
@@ -275,11 +291,15 @@ pub fn Zero2DistributedSession.open(
     let grad_bwd_slots = [slot(bwd_plan, gn) for gn in grad_nodes]
     let aux_src_bwd_slots = [slot(bwd_plan, u.source) for u in aux_updates]
     let aux_tgt_fwd_slots = [slot(fwd_plan, u.target) for u in aux_updates]
-    let aux_elems = [heme.elements(plan_lookup(bwd_plan, u.source)?.shape)? for u in aux_updates]
+    let aux_elems = [plan_lookup(bwd_plan, u.source)?.numel for u in aux_updates]
+    let aux_buckets = partition_slot_buckets_elems(
+        aux_src_bwd_slots, aux_elems, PG_DEFAULT_BUCKET_BYTES,
+    )
     let rng_fwd_slots = [slot(fwd_plan, n) for n in rng_counters]
 
     // Open forward-only replicas and `1/W` sharded per-rank optimizers with full linear cleanup.
     let fwd_handles = open_replicas(fwd_g, fwd_plan, path, devices, options)?
+    fwd_plan.ops = []
     let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
     errdefer {
         close_surrogate_opts(opts)
@@ -345,6 +365,7 @@ pub fn Zero2DistributedSession.open(
         aux_src_bwd_slots,
         aux_tgt_fwd_slots,
         aux_elems,
+        aux_buckets,
         rng_nodes: rng_counters,
         rng_fwd_slots,
         mode_node: g.mode_node(),
@@ -457,6 +478,44 @@ pub fn Zero2DistributedSession.forward_shards_parallel(
     replicas_forward_shards_parallel(s.fwd_handles, s.fwd_plan, mut s.ready.view_of_mut(), output)?
 }
 
+priv fn zero2_open_one_bwd_handle(
+    s: Zero2DistributedSession,
+    r: u64,
+) -> u64 needs { Native } fails { Error } {
+    let h = open_native(s.path, s.devices[r], s.bwd_plan.count)?
+    errdefer Native.close(h)
+    apply_options(h, s.bwd_options)?
+    let f32_buf: Vec<f32> = []
+    let byte_buf: Vec<u8> = []
+    let fwd_h = s.fwd_handles[r]
+    for slot_id in 0..s.bwd_plan.ops.len() {
+        let op = s.bwd_plan.ops[slot_id]
+        if s.bwd_slot_sync[slot_id] is .Some(sync) {
+            if is_float_cuda_dtype(sync.native_dtype) && !op.use_typed {
+                if f32_buf.len() < sync.elems { f32_buf = Vec.filled(sync.elems, 0.0f32) }
+                check_status(Native.read(
+                    fwd_h, sync.fwd_slot, mut f32_buf.slice_mut(0, sync.elems),
+                ))?
+                check_status(Native.append(h, op.spec, f32_buf.view_of()[0..sync.elems]))?
+            } else {
+                let expected = if sync.byte_size > 0 {
+                    sync.byte_size
+                } else {
+                    sync.native_dtype.byte_size(sync.elems)?
+                }
+                if byte_buf.len() < expected { byte_buf = Vec.filled(expected, 0u8) }
+                check_status(Native.read_bytes(
+                    fwd_h, sync.fwd_slot, mut byte_buf.slice_mut(0, expected),
+                ))?
+                check_status(Native.append_typed(h, op.spec, byte_buf.view_of()[0..expected]))?
+            }
+            continue
+        }
+        append_baked_op(h, op)?
+    }
+    h
+}
+
 // Opens ephemeral buffer-pooled backward handles populated from each rank's current forward leaves.
 priv fn zero2_open_bwd_handles(
     s: Zero2DistributedSession,
@@ -465,48 +524,50 @@ priv fn zero2_open_bwd_handles(
     let handles: Vec<u64> = Vec.with_capacity(world)
     errdefer close_handles(handles)
     for r in 0..world {
-        let h = open_native(s.path, s.devices[r], s.bwd_plan.count)?
-        handles.push(h)
-        apply_options(h, s.bwd_options)?
-        for slot_id in 0..s.bwd_plan.ops.len() {
-            let op = s.bwd_plan.ops[slot_id]
-            if s.bwd_slot_sync[slot_id] is .Some(sync) {
-                if is_float_cuda_dtype(sync.native_dtype) && !op.use_typed {
-                    let cur = read_slot_vec(s.fwd_handles[r], sync.fwd_slot, sync.elems)?
-                    check_status(Native.append(h, op.spec, cur))?
-                } else {
-                    let expected = sync.native_dtype.byte_size(sync.elems)?
-                    let raw = Vec.filled(expected, 0u8)
-                    check_status(Native.read_bytes(
-                        s.fwd_handles[r], sync.fwd_slot, mut raw.view_of_mut(),
-                    ))?
-                    check_status(Native.append_typed(h, op.spec, raw))?
-                }
-                continue
-            }
-            append_baked_op(h, op)?
-        }
+        handles.push(zero2_open_one_bwd_handle(s, r)?)
     }
     handles
 }
 
-priv fn zero2_collect_bwd_and_scatter(
+priv fn zero2_open_bwd_handles_par(
+    s: Zero2DistributedSession,
+) -> Vec<u64> needs { Native, std.tasks.Tasks } fails { Error } {
+    let world = s.fwd_handles.len()
+    if world <= 1 || s.bwd_plan.count < 256 { return zero2_open_bwd_handles(s)? }
+    let results: Vec<Result<u64, Error>> = Vec.filled(world, .Ok(0))
+    std.tasks.par_for_chunks_mut(mut results.view_of_mut(), 1) { r, mut out =>
+        out[0] = try zero2_open_one_bwd_handle(s, r)
+    }
+    let handles: Vec<u64> = Vec.with_capacity(world)
+    errdefer close_handles(handles)
+    let first_err: Option<Error> = .None
+    for res in results {
+        match res {
+            .Ok(h) => { if h != 0 { handles.push(h) } }
+            .Err(e) => { if first_err.is_none() { first_err = .Some(e) } }
+        }
+    }
+    if first_err is .Some(e) { fail e }
+    handles
+}
+
+priv fn zero2_collect_aux_and_rng(
     s: Zero2DistributedSession,
     bwd_handles: [u64],
-    mean_loss: f32,
-) -> Zero2BwdResult needs { Native } fails { Error, heme.Error } {
+) -> ReplicaAuxRng needs { Native } fails { Error, heme.Error } {
     let world = bwd_handles.len()
-    let grads = reduce_scatter_sharded_grads(
-        s.comm_buf, bwd_handles, s.grad_bwd_slots, s.param_elems, s.param_owner, s.param_shard_offset,
-    )?
-
     let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_bwd_slots.len())
-    for ai in 0..s.aux_src_bwd_slots.len() {
-        aux_bufs.push(allreduce_slot_to_host(
-            bwd_handles, s.aux_src_bwd_slots[ai], s.aux_elems[ai],
-        )?)
+    if !s.aux_src_bwd_slots.is_empty() {
+        bucketed_allreduce_prepartitioned(
+            bwd_handles, s.aux_src_bwd_slots, s.aux_elems, s.aux_buckets, .Mean,
+        )?
+        for ai in 0..s.aux_src_bwd_slots.len() {
+            aux_bufs.push(read_slot_vec(
+                bwd_handles[0], s.aux_src_bwd_slots[ai], s.aux_elems[ai],
+            )?)
+        }
+        check_grads_finite(aux_bufs)?
     }
-    check_grads_finite(aux_bufs)?
 
     let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(world)
     if !s.rng_fwd_slots.is_empty() {
@@ -514,15 +575,11 @@ priv fn zero2_collect_bwd_and_scatter(
             next_rngs.push(read_next_rng_values(h, s.rng_fwd_slots)?)
         }
     }
-    Zero2BwdResult {
-        mean_loss,
-        grads,
-        aux_rng: ReplicaAuxRng {
-            aux_bufs,
-            aux_target_slots: s.aux_tgt_fwd_slots.clone(),
-            rng_slots: s.rng_fwd_slots.clone(),
-            next_rngs,
-        },
+    ReplicaAuxRng {
+        aux_bufs,
+        aux_target_slots: s.aux_tgt_fwd_slots.clone(),
+        rng_slots: s.rng_fwd_slots.clone(),
+        next_rngs,
     }
 }
 
@@ -534,16 +591,24 @@ priv fn zero2_bwd_scatter_seq(
     let bwd_handles = zero2_open_bwd_handles(s)?
     defer close_handles(bwd_handles)
     let mean_loss = seq_forward_mean_loss(bwd_handles, s.bwd_plan.count, s.loss_bwd_slot)?
-    zero2_collect_bwd_and_scatter(s, bwd_handles, mean_loss)?
+    let grads = reduce_scatter_sharded_grads(
+        s.comm_buf, bwd_handles, s.grad_bwd_slots, s.param_elems, s.param_owner, s.param_shard_offset,
+    )?
+    let aux_rng = zero2_collect_aux_and_rng(s, bwd_handles)?
+    Zero2BwdResult { mean_loss, grads, aux_rng }
 }
 
 priv fn zero2_bwd_scatter_par(
     s: Zero2DistributedSession,
 ) -> Zero2BwdResult needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    let bwd_handles = zero2_open_bwd_handles(s)?
+    let bwd_handles = zero2_open_bwd_handles_par(s)?
     defer close_handles(bwd_handles)
     let mean_loss = par_forward_mean_loss(bwd_handles, s.bwd_plan.count, s.loss_bwd_slot)?
-    zero2_collect_bwd_and_scatter(s, bwd_handles, mean_loss)?
+    let grads = reduce_scatter_sharded_grads_par(
+        s.comm_buf, bwd_handles, s.grad_bwd_slots, s.param_elems, s.param_owner, s.param_shard_offset,
+    )?
+    let aux_rng = zero2_collect_aux_and_rng(s, bwd_handles)?
+    Zero2BwdResult { mean_loss, grads, aux_rng }
 }
 
 priv fn zero2_stage_sharded_grads(
@@ -565,7 +630,7 @@ priv fn zero2_stage_sharded_grads(
     .Some(move aux_rng)
 }
 
-priv fn zero2_finish_step(
+priv fn zero2_finish_step_seq(
     mut s: Zero2DistributedSession,
     aux_rng: ReplicaAuxRng,
 ) needs { Native } fails { Error, heme.Error } {
@@ -584,6 +649,22 @@ priv fn zero2_finish_step(
     commit_replica_aux_and_rng(s.fwd_handles, aux_rng)?
 }
 
+priv fn zero2_finish_step_par(
+    mut s: Zero2DistributedSession,
+    aux_rng: ReplicaAuxRng,
+) needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    host_accum_reset(mut s.accum)
+    let shard_len = s.comm_buf.shard_elems
+    let gathered = allgather_sharded_params(
+        s.comm_buf, s.opts, s.param_elems, s.param_owner, s.param_opt_slot, s.param_shard_offset,
+    )?
+    par_broadcast_sharded_params(
+        s.fwd_handles, s.param_fwd_slots, s.param_elems, s.param_owner, s.param_shard_offset,
+        shard_len, gathered,
+    )?
+    commit_replica_aux_and_rng(s.fwd_handles, aux_rng)?
+}
+
 /// Runs one ZeRO Stage 2 training step: ephemeral pooled forward+backward -> device-side
 /// `flat_reduce_scatter(..., .Mean)` -> immediate reclamation of all non-owned gradient slots ->
 /// atomic sharded per-rank optimizer step -> device-side `flat_allgather` of updated weights.
@@ -595,8 +676,8 @@ pub fn Zero2DistributedSession.train_step(
     let .Some(staged_aux) = zero2_stage_sharded_grads(mut s, move grads, move aux_rng)? else {
         return mean_loss
     }
-    step_multi_opt_seq(s.opts)?
-    zero2_finish_step(mut s, staged_aux)?
+    step_multi_opt_seq(mut s.opts.view_of_mut())?
+    zero2_finish_step_seq(mut s, staged_aux)?
     mean_loss
 }
 
@@ -610,8 +691,8 @@ pub fn Zero2DistributedSession.train_step_parallel(
     let .Some(staged_aux) = zero2_stage_sharded_grads(mut s, move grads, move aux_rng)? else {
         return mean_loss
     }
-    step_multi_opt_par(s.opts)?
-    zero2_finish_step(mut s, staged_aux)?
+    step_multi_opt_par(mut s.opts.view_of_mut())?
+    zero2_finish_step_par(mut s, staged_aux)?
     mean_loss
 }
 

@@ -44,9 +44,102 @@ inline double host_reduce_step(double acc, double v, uint32_t reduce_op) {
     return reduce_op == HE_REDUCE_OP_MAX ? (v > acc ? v : acc) : (v < acc ? v : acc);
 }
 
+inline bool host_bufs_overlap(void *const *a, size_t a_bytes, void *const *b, size_t b_bytes,
+                              size_t world_size) {
+    if (a_bytes == 0 || b_bytes == 0) return false;
+    for (size_t i = 0; i < world_size; ++i) {
+        const auto a0 = reinterpret_cast<uintptr_t>(a[i]);
+        const auto a1 = a0 + a_bytes;
+        for (size_t j = 0; j < world_size; ++j) {
+            const auto b0 = reinterpret_cast<uintptr_t>(b[j]);
+            const auto b1 = b0 + b_bytes;
+            if (a0 < b1 && b0 < a1) return true;
+        }
+    }
+    return false;
+}
+
+inline void host_reduce_f32_chunk(void *const *send_bufs, size_t world_size, uint64_t src_off,
+                                  uint64_t n, uint32_t reduce_op, float *dst) {
+    if (n == 0) return;
+    if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) {
+        const double inv_world = 1.0 / static_cast<double>(world_size);
+        constexpr uint64_t kTile = 512;
+        double acc[kTile];
+        for (uint64_t base = 0; base < n; base += kTile) {
+            const uint64_t len = (n - base < kTile) ? (n - base) : kTile;
+            const float *s0 = static_cast<const float *>(send_bufs[0]) + src_off + base;
+            for (uint64_t j = 0; j < len; ++j) acc[j] = static_cast<double>(s0[j]);
+            for (size_t r = 1; r < world_size; ++r) {
+                const float *sr = static_cast<const float *>(send_bufs[r]) + src_off + base;
+                for (uint64_t j = 0; j < len; ++j) acc[j] += static_cast<double>(sr[j]);
+            }
+            float *d = dst + base;
+            if (reduce_op == HE_REDUCE_OP_MEAN) {
+                for (uint64_t j = 0; j < len; ++j) d[j] = static_cast<float>(acc[j] * inv_world);
+            } else {
+                for (uint64_t j = 0; j < len; ++j) d[j] = static_cast<float>(acc[j]);
+            }
+        }
+        return;
+    }
+    const bool is_max = (reduce_op == HE_REDUCE_OP_MAX);
+    const float *s0 = static_cast<const float *>(send_bufs[0]) + src_off;
+    for (uint64_t j = 0; j < n; ++j) dst[j] = s0[j];
+    for (size_t r = 1; r < world_size; ++r) {
+        const float *sr = static_cast<const float *>(send_bufs[r]) + src_off;
+        for (uint64_t j = 0; j < n; ++j) {
+            const float a = dst[j];
+            const float b = sr[j];
+            if (a != a || b != b) {
+                dst[j] = std::numeric_limits<float>::quiet_NaN();
+            } else {
+                dst[j] = is_max ? (b > a ? b : a) : (b < a ? b : a);
+            }
+        }
+    }
+}
+
 inline int host_reduce_in_place(void *const *bufs, size_t world_size, uint64_t count,
                                 uint32_t dtype, uint32_t reduce_op) {
     if (!is_scalar_dtype(dtype)) return HE_INVALID;
+    if (count == 0 || world_size <= 1) return HE_OK;
+    if (dtype == HE_DTYPE_F32) {
+        if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) {
+            const double inv_world = 1.0 / static_cast<double>(world_size);
+            constexpr uint64_t kTile = 512;
+            double acc[kTile];
+            float out_tile[kTile];
+            for (uint64_t base = 0; base < count; base += kTile) {
+                const uint64_t len = (count - base < kTile) ? (count - base) : kTile;
+                const float *s0 = static_cast<const float *>(bufs[0]) + base;
+                for (uint64_t j = 0; j < len; ++j) acc[j] = static_cast<double>(s0[j]);
+                for (size_t r = 1; r < world_size; ++r) {
+                    const float *sr = static_cast<const float *>(bufs[r]) + base;
+                    for (uint64_t j = 0; j < len; ++j) acc[j] += static_cast<double>(sr[j]);
+                }
+                if (reduce_op == HE_REDUCE_OP_MEAN) {
+                    for (uint64_t j = 0; j < len; ++j) {
+                        out_tile[j] = static_cast<float>(acc[j] * inv_world);
+                    }
+                } else {
+                    for (uint64_t j = 0; j < len; ++j) out_tile[j] = static_cast<float>(acc[j]);
+                }
+                const size_t tbytes = static_cast<size_t>(len) * sizeof(float);
+                for (size_t r = 0; r < world_size; ++r) {
+                    std::memcpy(static_cast<float *>(bufs[r]) + base, out_tile, tbytes);
+                }
+            }
+            return HE_OK;
+        }
+        auto *dst0 = static_cast<float *>(bufs[0]);
+        host_reduce_f32_chunk(bufs, world_size, 0, count, reduce_op, dst0);
+        const size_t bytes = static_cast<size_t>(count) * sizeof(float);
+        for (size_t r = 1; r < world_size; ++r) {
+            std::memcpy(bufs[r], dst0, bytes);
+        }
+        return HE_OK;
+    }
     const double inv_world = 1.0 / static_cast<double>(world_size);
     for (uint64_t k = 0; k < count; ++k) {
         double acc = host_read_elem_f64(bufs[0], dtype, k);
@@ -54,9 +147,12 @@ inline int host_reduce_in_place(void *const *bufs, size_t world_size, uint64_t c
             acc = host_reduce_step(acc, host_read_elem_f64(bufs[r], dtype, k), reduce_op);
         }
         if (reduce_op == HE_REDUCE_OP_MEAN) acc *= inv_world;
-        for (size_t r = 0; r < world_size; ++r) {
-            host_write_elem_f64(bufs[r], dtype, k, acc);
-        }
+        host_write_elem_f64(bufs[0], dtype, k, acc);
+    }
+    uint64_t bytes = 0;
+    if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+    for (size_t r = 1; r < world_size; ++r) {
+        std::memcpy(bufs[r], bufs[0], static_cast<size_t>(bytes));
     }
     return HE_OK;
 }
@@ -79,17 +175,25 @@ inline int host_allgather_bufs(void *const *send_bufs, void *const *recv_bufs, s
                                uint64_t send_count, uint32_t dtype) {
     uint64_t chunk_bytes = 0;
     if (!dtype_byte_size(dtype, send_count, chunk_bytes)) return HE_INVALID;
-    std::vector<uint8_t> gathered(static_cast<size_t>(chunk_bytes * world_size));
-    for (size_t r = 0; r < world_size; ++r) {
-        if (chunk_bytes > 0) {
-            std::memcpy(gathered.data() + r * static_cast<size_t>(chunk_bytes),
-                        send_bufs[r], static_cast<size_t>(chunk_bytes));
+    const size_t cb = static_cast<size_t>(chunk_bytes);
+    const size_t total = cb * world_size;
+    if (total == 0) return HE_OK;
+    if (!host_bufs_overlap(send_bufs, cb, recv_bufs, total, world_size)) {
+        auto *dst0 = static_cast<uint8_t *>(recv_bufs[0]);
+        for (size_t s = 0; s < world_size; ++s) {
+            std::memcpy(dst0 + s * cb, send_bufs[s], cb);
         }
+        for (size_t r = 1; r < world_size; ++r) {
+            std::memcpy(recv_bufs[r], dst0, total);
+        }
+        return HE_OK;
+    }
+    std::vector<uint8_t> gathered(total);
+    for (size_t r = 0; r < world_size; ++r) {
+        std::memcpy(gathered.data() + r * cb, send_bufs[r], cb);
     }
     for (size_t r = 0; r < world_size; ++r) {
-        if (!gathered.empty()) {
-            std::memcpy(recv_bufs[r], gathered.data(), gathered.size());
-        }
+        std::memcpy(recv_bufs[r], gathered.data(), total);
     }
     return HE_OK;
 }
@@ -98,8 +202,38 @@ inline int host_reduce_scatter_bufs(void *const *send_bufs, void *const *recv_bu
                                     size_t world_size, uint64_t recv_count,
                                     uint32_t dtype, uint32_t reduce_op) {
     if (!is_scalar_dtype(dtype)) return HE_INVALID;
-    const uint64_t total_count = recv_count * static_cast<uint64_t>(world_size);
+    if (recv_count == 0) return HE_OK;
+    uint64_t recv_bytes = 0, send_bytes = 0;
+    if (!dtype_byte_size(dtype, recv_count, recv_bytes) ||
+        !dtype_byte_size(dtype, recv_count * static_cast<uint64_t>(world_size), send_bytes)) {
+        return HE_INVALID;
+    }
+    const bool overlap = host_bufs_overlap(send_bufs, static_cast<size_t>(send_bytes),
+                                           recv_bufs, static_cast<size_t>(recv_bytes), world_size);
+    if (dtype == HE_DTYPE_F32 && !overlap) {
+        for (size_t r = 0; r < world_size; ++r) {
+            host_reduce_f32_chunk(send_bufs, world_size, static_cast<uint64_t>(r) * recv_count,
+                                  recv_count, reduce_op, static_cast<float *>(recv_bufs[r]));
+        }
+        return HE_OK;
+    }
     const double inv_world = 1.0 / static_cast<double>(world_size);
+    if (!overlap) {
+        for (size_t r = 0; r < world_size; ++r) {
+            const uint64_t base = static_cast<uint64_t>(r) * recv_count;
+            for (uint64_t j = 0; j < recv_count; ++j) {
+                const uint64_t k = base + j;
+                double acc = host_read_elem_f64(send_bufs[0], dtype, k);
+                for (size_t src = 1; src < world_size; ++src) {
+                    acc = host_reduce_step(acc, host_read_elem_f64(send_bufs[src], dtype, k), reduce_op);
+                }
+                if (reduce_op == HE_REDUCE_OP_MEAN) acc *= inv_world;
+                host_write_elem_f64(recv_bufs[r], dtype, j, acc);
+            }
+        }
+        return HE_OK;
+    }
+    const uint64_t total_count = recv_count * static_cast<uint64_t>(world_size);
     std::vector<double> reduced(static_cast<size_t>(total_count));
     for (uint64_t k = 0; k < total_count; ++k) {
         double acc = host_read_elem_f64(send_bufs[0], dtype, k);
@@ -125,15 +259,27 @@ inline int host_alltoall_bufs(void *const *send_bufs, void *const *recv_bufs, si
     uint64_t chunk_bytes = 0;
     if (!dtype_byte_size(dtype, chunk_elems, chunk_bytes)) return HE_INVALID;
     const size_t cb = static_cast<size_t>(chunk_bytes);
-    std::vector<std::vector<uint8_t>> staged(world_size, std::vector<uint8_t>(cb * world_size));
+    const size_t total_b = cb * world_size;
+    if (total_b == 0) return HE_OK;
+    if (!host_bufs_overlap(send_bufs, total_b, recv_bufs, total_b, world_size)) {
+        for (size_t dst = 0; dst < world_size; ++dst) {
+            auto *dptr = static_cast<uint8_t *>(recv_bufs[dst]);
+            for (size_t src = 0; src < world_size; ++src) {
+                const auto *sptr = static_cast<const uint8_t *>(send_bufs[src]);
+                std::memcpy(dptr + src * cb, sptr + dst * cb, cb);
+            }
+        }
+        return HE_OK;
+    }
+    std::vector<uint8_t> staged(world_size * total_b);
     for (size_t src = 0; src < world_size; ++src) {
         const auto *sptr = static_cast<const uint8_t *>(send_bufs[src]);
         for (size_t dst = 0; dst < world_size; ++dst) {
-            if (cb > 0) std::memcpy(staged[dst].data() + src * cb, sptr + dst * cb, cb);
+            std::memcpy(staged.data() + dst * total_b + src * cb, sptr + dst * cb, cb);
         }
     }
     for (size_t r = 0; r < world_size; ++r) {
-        if (!staged[r].empty()) std::memcpy(recv_bufs[r], staged[r].data(), staged[r].size());
+        std::memcpy(recv_bufs[r], staged.data() + r * total_b, total_b);
     }
     return HE_OK;
 }

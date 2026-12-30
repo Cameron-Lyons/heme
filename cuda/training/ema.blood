@@ -5,7 +5,9 @@ namespace heme.cuda
 /// shadow weights synchronized with a device `Session`, supporting `update`, `apply_to`, and `restore`.
 pub struct GpuEma {
     priv params: Vec<heme.Node>
+    priv param_elems: Vec<u64>
     priv shadows: Vec<heme.Tensor>
+    priv scratch: Vec<f32>
     priv backup: Vec<heme.Tensor>
     priv decay: f32
     priv num_updates: u64
@@ -33,7 +35,9 @@ pub fn GpuEma.new_for_params(
     if params.is_empty() { fail heme.Error.NoParameters }
     let seen = Vec.filled(s.plan.nodes.len(), false)
     let tracked: Vec<heme.Node> = Vec.with_capacity(params.len())
+    let param_elems: Vec<u64> = Vec.with_capacity(params.len())
     let shadows: Vec<heme.Tensor> = Vec.with_capacity(params.len())
+    let total_elems: u64 = 0
     for param in params {
         let step = plan_lookup(s.plan, param)?
         if !(step.leaf is .Some(.Parameter)) { fail heme.Error.ReadOnly }
@@ -44,11 +48,15 @@ pub fn GpuEma.new_for_params(
             if !v.is_finite() { fail heme.Error.NonFinite }
         }
         tracked.push(param)
+        param_elems.push(step.numel)
+        total_elems += step.numel
         shadows.push(move cur)
     }
     GpuEma {
         params: tracked,
+        param_elems,
         shadows,
+        scratch: Vec.filled(total_elems, 0.0f32),
         backup: [],
         decay,
         num_updates: 0,
@@ -71,24 +79,44 @@ pub fn GpuEma.update_with_decay(
     decay: f32,
 ) needs { Native } fails { Error, heme.Error } {
     if !decay.is_finite() || decay < 0.0 || decay >= 1.0 { fail heme.Error.InvalidHyperparameter }
-    let live: Vec<heme.Tensor> = Vec.with_capacity(ema.params.len())
-    for i in 0..ema.params.len() {
-        let cur = s.read(ema.params[i])?
-        if !cur.shape().eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
-        for v in cur.data() {
+    let n_params = ema.params.len()
+    let off: u64 = 0
+    for i in 0..n_params {
+        let node = ema.params[i]
+        let step = plan_lookup(s.plan, node)?
+        if step.is_virtual { fail heme.Error.UnsupportedOp }
+        if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
+        if !plan_shape(s.plan, step).eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
+        let elems = ema.param_elems[i]
+        if is_float_cuda_dtype(step.native_dtype) {
+            check_status(Native.read(
+                s.handle, step.slot, mut ema.scratch.slice_mut(off, off + elems),
+            ))?
+        } else {
+            let cur = s.read(node)?
+            let _ = std.slice.copy_from(
+                mut ema.scratch.slice_mut(off, off + elems), cur.data(),
+            )
+        }
+        let slice = ema.scratch.view_of()[off..off + elems]
+        for v in slice {
             if !v.is_finite() { fail heme.Error.NonFinite }
         }
-        live.push(move cur)
+        off += elems
     }
     let d = decay.to_f64()
     let one_minus_d = 1.0 - d
-    for i in 0..ema.params.len() {
-        let cur = live[i].data()
+    off = 0
+    for i in 0..n_params {
+        let elems = ema.param_elems[i]
+        let cur = ema.scratch.view_of()[off..off + elems]
         let prev = ema.shadows[i].data()
-        let next = Vec.from_fn(prev.len()) { j =>
-            (d * prev[j].to_f64() + one_minus_d * cur[j].to_f64()).to_f32()
+        let next: Vec<f32> = Vec.with_capacity(elems)
+        for j in 0..elems {
+            next.push((d * prev[j].to_f64() + one_minus_d * cur[j].to_f64()).to_f32())
         }
         ema.shadows[i] = heme.Tensor.from_vec(ema.shadows[i].shape(), move next)?
+        off += elems
     }
     ema.num_updates += 1
 }
@@ -98,16 +126,25 @@ pub fn GpuEma.apply_to(
     mut ema: GpuEma,
     mut s: Session,
 ) needs { Native } fails { Error, heme.Error } {
-    let snapshots: Vec<heme.Tensor> = Vec.with_capacity(ema.params.len())
-    for i in 0..ema.params.len() {
-        let cur = s.read(ema.params[i])?
-        if !cur.shape().eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
-        snapshots.push(move cur)
-    }
+    let n_params = ema.params.len()
     if !ema.applied {
+        let snapshots: Vec<heme.Tensor> = Vec.with_capacity(n_params)
+        for i in 0..n_params {
+            let cur = s.read(ema.params[i])?
+            if !cur.shape().eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
+            snapshots.push(move cur)
+        }
         ema.backup = move snapshots
+    } else {
+        for i in 0..n_params {
+            let node = ema.params[i]
+            let step = plan_lookup(s.plan, node)?
+            if step.is_virtual { fail heme.Error.UnsupportedOp }
+            if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
+            if !plan_shape(s.plan, step).eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
+        }
     }
-    for i in 0..ema.params.len() {
+    for i in 0..n_params {
         s.assign(ema.params[i], ema.shadows[i])?
     }
     ema.applied = true
@@ -123,7 +160,7 @@ pub fn GpuEma.restore(
     if ema.backup.len() != ema.params.len() { fail heme.Error.IncompatibleShapes }
     for i in 0..ema.params.len() {
         let step = plan_lookup(s.plan, ema.params[i])?
-        if !step.shape.view_of().eq(ema.backup[i].shape()) { fail heme.Error.IncompatibleShapes }
+        if !plan_shape(s.plan, step).eq(ema.backup[i].shape()) { fail heme.Error.IncompatibleShapes }
     }
     for i in 0..ema.params.len() {
         s.assign(ema.params[i], ema.backup[i])?

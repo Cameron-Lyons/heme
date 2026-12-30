@@ -165,23 +165,28 @@ priv fn compile_pipeline_stage(
 ) -> (CompiledStage, SurrogateOpt) needs { Native } fails { Error, heme.Error } {
     let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
         collect_grad_targets(mut g, grads, false)?
-    let input_shape = g.shape(ep.input)?.to_vec()
-    let input_elems = heme.elements(input_shape)?
-    let target_shape = if ep.target is .Some(n) { g.shape(n)?.to_vec() } else { [] }
-    let output_shape = g.shape(ep.output)?.to_vec()
-    let output_elems = heme.elements(output_shape)?
-    let plan = compile_plan(g, options)?
+    let (handle, plan) = open_and_configure_direct(g, path, device, options, false)?
+    errdefer Native.close(handle)
+    let in_binding = plan_lookup(plan, ep.input)?
+    let out_binding = plan_lookup(plan, ep.output)?
+    let input_shape = plan_shape(plan, in_binding).to_vec()
+    let input_elems = in_binding.numel
+    let target_shape = if ep.target is .Some(n) {
+        plan_shape(plan, plan_lookup(plan, n)?).to_vec()
+    } else {
+        []
+    }
+    let output_shape = plan_shape(plan, out_binding).to_vec()
+    let output_elems = out_binding.numel
 
     let aux_target_slots = [slot(plan, u.target) for u in aux_updates]
     let aux_source_slots = [slot(plan, u.source) for u in aux_updates]
-    let aux_elems = [heme.elements(g.shape(u.source)?)? for u in aux_updates]
+    let aux_elems = [plan_lookup(plan, u.source)?.numel for u in aux_updates]
     let rng_counter_slots = [slot(plan, n) for n in rng_counters]
     let param_slots = [slot(plan, p) for p in param_nodes]
-    let param_elems = [heme.elements(g.shape(p)?)? for p in param_nodes]
+    let param_elems = [plan_lookup(plan, p)?.numel for p in param_nodes]
     let grad_slots = [slot(plan, gn) for gn in grad_nodes]
 
-    let in_binding = plan_lookup(plan, ep.input)?
-    let out_binding = plan_lookup(plan, ep.output)?
     let in_slot = in_binding.slot
     let out_slot = out_binding.slot
     let target_slot = opt_slot(plan, ep.target)
@@ -193,15 +198,13 @@ priv fn compile_pipeline_stage(
     // for final-stage training forward so pooled backward ops cannot overwrite loss_slot.
     let output_prefix = out_slot + 1
     let fwd_prefix = if loss_slot is .Some(ls) { ls + 1 } else { output_prefix }
-
-    let handle = open_native(path, device, plan.count)?
-    errdefer Native.close(handle)
-    apply_options(handle, options)?
-    configure(handle, g, plan)?
+    let in_native_dt = in_binding.native_dtype
+    let out_native_dt = out_binding.native_dtype
+    plan.ops = []
 
     let p2p_handle = open_p2p_staging(
-        path, device, input_elems, in_binding.native_dtype,
-        output_elems, out_binding.native_dtype, options,
+        path, device, input_elems, in_native_dt,
+        output_elems, out_native_dt, options,
     )?
     errdefer Native.close(p2p_handle)
 
@@ -502,8 +505,6 @@ priv fn exec_stage_wave(
 ) needs { Native } {
     out.rc = STATUS_OK
     out.loss = 0.0
-    out.grads = []
-    out.aux = []
     match action {
         .Idle => {}
         .Forward(m) => {
@@ -580,28 +581,30 @@ priv fn exec_stage_wave(
                 out.rc = rc_bwd
                 return
             }
-            let grads: Vec<Vec<f32>> = Vec.with_capacity(st.grad_slots.len())
+            if out.grads.len() != st.grad_slots.len() {
+                out.grads = [Vec.filled(e, 0.0f32) for e in st.param_elems]
+            }
             for pi in 0..st.grad_slots.len() {
-                let gbuf = Vec.filled(st.param_elems[pi], 0.0f32)
-                let rc_g = Native.read(st.handle, st.grad_slots[pi], mut gbuf.view_of_mut())
+                let rc_g = Native.read(
+                    st.handle, st.grad_slots[pi], mut out.grads[pi].view_of_mut(),
+                )
                 if rc_g != STATUS_OK {
                     out.rc = rc_g
                     return
                 }
-                grads.push(move gbuf)
             }
-            let aux: Vec<Vec<f32>> = Vec.with_capacity(st.aux_source_slots.len())
+            if out.aux.len() != st.aux_source_slots.len() {
+                out.aux = [Vec.filled(e, 0.0f32) for e in st.aux_elems]
+            }
             for ai in 0..st.aux_source_slots.len() {
-                let abuf = Vec.filled(st.aux_elems[ai], 0.0f32)
-                let rc_a = Native.read(st.handle, st.aux_source_slots[ai], mut abuf.view_of_mut())
+                let rc_a = Native.read(
+                    st.handle, st.aux_source_slots[ai], mut out.aux[ai].view_of_mut(),
+                )
                 if rc_a != STATUS_OK {
                     out.rc = rc_a
                     return
                 }
-                aux.push(move abuf)
             }
-            out.grads = move grads
-            out.aux = move aux
         }
     }
 }
@@ -628,10 +631,8 @@ priv fn prepare_wave_inputs(
             let act: Vec<f32> = if k == 0 {
                 input_micros[m].data().to_vec()
             } else {
-                let .Some(queued) = fwd_queue[k][m] else { fail .InvalidPlan }
-                let copy = queued.clone()
-                fwd_queue[k][m] = .None
-                copy
+                let .Some(queued) = move fwd_queue[k][m].take() else { fail .InvalidPlan }
+                move queued
             }
             saved_inputs[k][m] = .Some(move act)
             cur_inflight[k] += 1
@@ -689,6 +690,7 @@ priv fn run_pipeline_waves_core(
         [Vec<Option<Vec<f32>>>],
         [Vec<Option<Vec<f32>>>],
         [heme.Tensor],
+        move Vec<StageWaveOutcome>,
     ) -> Vec<StageWaveOutcome>,
     p2p_fn: (ProcessGroup, u64, u64, u64, u64, u64, u64) -> bool fails E,
 ) -> PipelineWaveResult needs { Native } fails { Error, heme.Error, E } {
@@ -709,6 +711,7 @@ priv fn run_pipeline_waves_core(
     let fwd_queue = alloc_micro_queues(n_stages, n_micro)
     let bwd_queue = alloc_micro_queues(n_stages, n_micro)
     let (acc_grads, acc_aux) = alloc_stage_accums(p.stages)
+    let outcomes = make_wave_outcomes(n_stages)
 
     while next_bwd[0] < n_micro {
         let (actions, active) = select_wave_actions(
@@ -721,8 +724,8 @@ priv fn run_pipeline_waves_core(
             mut cur_inflight, mut stage_peaks, mut total_peak,
         )?
 
-        let outcomes = run_wave(
-            p.stages, actions, saved_inputs, bwd_queue, target_micros,
+        outcomes = run_wave(
+            p.stages, actions, saved_inputs, bwd_queue, target_micros, move outcomes,
         )
         for k in 0..n_stages { check_status(outcomes[k].rc)? }
 
@@ -885,13 +888,16 @@ priv fn commit_pipeline_weights_and_stats(
     overlap_waves: u64,
 ) needs { Native } fails { Error } {
     host_accum_reset(mut p.accum)
+    let scratch: Vec<f32> = []
     for k in 0..p.stages.len() {
         let st = p.stages[k]
         for pi in 0..st.param_slots.len() {
-            let updated = read_slot_vec(
-                p.opts[k].handle, p.opts[k].param_slots[pi], st.param_elems[pi],
-            )?
-            check_status(Native.write(st.handle, st.param_slots[pi], updated))?
+            let elems = st.param_elems[pi]
+            if scratch.len() < elems { scratch = Vec.filled(elems, 0.0f32) }
+            check_status(Native.read(
+                p.opts[k].handle, p.opts[k].param_slots[pi], mut scratch.slice_mut(0, elems),
+            ))?
+            check_status(Native.write(st.handle, st.param_slots[pi], scratch.view_of()[0..elems]))?
         }
     }
     pipeline_commit_aux_and_rng(p, stage_aux_vals, stage_next_rngs)?
@@ -905,7 +911,7 @@ priv fn finish_pipeline_train_step(
     mut p: PipelineSession,
     n_micro: u64,
     move wave: PipelineWaveResult,
-    step_opts: ([SurrogateOpt]) -> () fails E,
+    step_opts: (mut [SurrogateOpt]) -> () fails E,
 ) -> f32 needs { Native } fails { Error, heme.Error, E } {
     let PipelineWaveResult {
         mean_loss, acc_grads, acc_aux, total_peak, stage_peaks, p2p_count, overlap_waves,
@@ -923,7 +929,7 @@ priv fn finish_pipeline_train_step(
         return mean_loss
     }
     stage_pipeline_opt_grads(p, step_grads)?
-    step_opts(p.opts)?
+    step_opts(mut p.opts.view_of_mut())?
     commit_pipeline_weights_and_stats(
         mut p, stage_aux_vals, stage_next_rngs, total_peak, move stage_peaks,
         p2p_count, overlap_waves,
@@ -943,8 +949,7 @@ pub fn PipelineSession.train_step(
     let last = p.stages.len() - 1
     let wave = run_pipeline_waves_core(
         p, input_micros, target_micros,
-        { stages, acts, saved, bwdq, tgts =>
-            let outs = make_wave_outcomes(stages.len())
+        { stages, acts, saved, bwdq, tgts, move outs =>
             for k in 0..stages.len() {
                 exec_stage_wave(stages[k], k == last, acts[k], saved[k], bwdq[k], tgts, mut outs[k])
             }
@@ -952,8 +957,8 @@ pub fn PipelineSession.train_step(
         },
         { pg, sr, sh, ss, dr, dh, ds => pg_try_p2p_send_recv_seq(pg, sr, sh, ss, dr, dh, ds)? },
     )?
-    finish_pipeline_train_step(mut p, input_micros.len(), move wave) { opts =>
-        step_multi_opt_seq(opts)?
+    finish_pipeline_train_step(mut p, input_micros.len(), move wave) { mut opts =>
+        step_multi_opt_seq(mut opts)?
     }?
 }
 
@@ -969,8 +974,7 @@ pub fn PipelineSession.train_step_parallel(
     let last = p.stages.len() - 1
     let wave = run_pipeline_waves_core(
         p, input_micros, target_micros,
-        { stages, acts, saved, bwdq, tgts =>
-            let outs = make_wave_outcomes(stages.len())
+        { stages, acts, saved, bwdq, tgts, move outs =>
             std.tasks.par_for_chunks_mut(mut outs.view_of_mut(), 1) { k, mut chunk =>
                 exec_stage_wave(stages[k], k == last, acts[k], saved[k], bwdq[k], tgts, mut chunk[0])
             }
@@ -978,8 +982,8 @@ pub fn PipelineSession.train_step_parallel(
         },
         { pg, sr, sh, ss, dr, dh, ds => pg_try_p2p_send_recv_par(pg, sr, sh, ss, dr, dh, ds)? },
     )?
-    finish_pipeline_train_step(mut p, input_micros.len(), move wave) { opts =>
-        step_multi_opt_par(opts)?
+    finish_pipeline_train_step(mut p, input_micros.len(), move wave) { mut opts =>
+        step_multi_opt_par(mut opts)?
     }?
 }
 
@@ -1017,7 +1021,7 @@ pub fn PipelineSession.read_stage_param(
     let st = p.stages[stage]
     let b = plan_lookup(st.plan, param)?
     if b.leaf.is_none() { fail heme.Error.NotEvaluated }
-    read_slot_tensor(st.handle, b.slot, b.shape)?
+    read_slot_tensor_with_elems(st.handle, b.slot, plan_shape(st.plan, b), b.numel)?
 }
 
 /// Copies all trained stage parameters and persistent `.State` model buffers (such as
@@ -1055,8 +1059,9 @@ pub fn PipelineSession.download(
             } else {
                 final_graph.shape(node)?
             }
-            if !b.shape.view_of().eq(expected_shape) { fail heme.Error.IncompatibleCheckpoint }
-            let tensor = read_slot_tensor(st.handle, b.slot, b.shape)?
+            let b_shape = plan_shape(st.plan, b)
+            if !b_shape.eq(expected_shape) { fail heme.Error.IncompatibleCheckpoint }
+            let tensor = read_slot_tensor_with_elems(st.handle, b.slot, b_shape, b.numel)?
             for v in tensor.data() {
                 if !v.is_finite() { fail heme.Error.NonFinite }
             }

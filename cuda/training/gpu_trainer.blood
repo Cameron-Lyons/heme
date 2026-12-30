@@ -167,41 +167,27 @@ priv fn gt_extract_io_shapes(
     input_node: heme.Node,
     target_node: Option<heme.Node>,
 ) -> (Vec<u64>, Option<Vec<u64>>) fails { heme.Error } {
-    let in_shape = plan_lookup(plan, input_node)?.shape.clone()
+    let in_shape = plan_shape(plan, plan_lookup(plan, input_node)?).to_vec()
     let tgt_shape: Option<Vec<u64>> = if target_node is .Some(tn) {
-        .Some(plan_lookup(plan, tn)?.shape.clone())
+        .Some(plan_shape(plan, plan_lookup(plan, tn)?).to_vec())
     } else {
         .None
     }
     (move in_shape, move tgt_shape)
 }
 
-priv fn gt_encode_u64_le(mut out: Vec<u8>, v: u64) {
-    for i in 0..8 { out.push(((v >> (i * 8)) & 0xff).to_u8()) }
-}
-
-priv fn gt_decode_u64_le(bytes: [u8], off: u64) -> u64 fails { heme.Error } {
-    if off + 8 > bytes.len() { fail .BadCheckpoint }
-    let v: u64 = 0
-    for i in 0..8 { v = v | (bytes[off + i].to_u64() << (i * 8)) }
-    v
-}
-
 priv fn gt_encode_vecs(vecs: [Vec<f32>]) -> Vec<u8> {
     let total_elems: u64 = 0
     for v in vecs { total_elems += v.len() }
     let out: Vec<u8> = Vec.with_capacity(12 + vecs.len() * 8 + total_elems * 4)
-    out.push(0x48u8)
-    out.push(0x47u8)
-    out.push(0x50u8)
-    out.push(0x55u8)
-    gt_encode_u64_le(mut out, vecs.len())
+    out.push_byte(0x48u8)
+    out.push_byte(0x47u8)
+    out.push_byte(0x50u8)
+    out.push_byte(0x55u8)
+    out.push_u64_le(vecs.len())
     for v in vecs {
-        gt_encode_u64_le(mut out, v.len())
-        for x in v {
-            let bits = x.to_bits()
-            for b in 0..4 { out.push(((bits >> (b * 8).to_u32()) & 0xff).to_u8()) }
-        }
+        out.push_u64_le(v.len())
+        for x in v { out.push_u32_le(x.to_bits()) }
     }
     out
 }
@@ -211,39 +197,34 @@ priv fn gt_decode_vecs(bytes: [u8], expected_lens: [u64]) -> Vec<Vec<f32>> fails
     if bytes[0] != 0x48u8 || bytes[1] != 0x47u8 || bytes[2] != 0x50u8 || bytes[3] != 0x55u8 {
         fail .BadCheckpoint
     }
-    let count = gt_decode_u64_le(bytes, 4)?
+    let r = std.bytes.Reader.new(bytes[4..bytes.len()])
+    let .Some(count) = r.u64_le() else { fail .BadCheckpoint }
     if count != expected_lens.len() { fail .IncompatibleCheckpoint }
-    let pos: u64 = 12
     let out: Vec<Vec<f32>> = Vec.with_capacity(count)
     for i in 0..count {
-        let n = gt_decode_u64_le(bytes, pos)?
-        pos += 8
+        let .Some(n) = r.u64_le() else { fail .BadCheckpoint }
         if n != expected_lens[i] { fail .IncompatibleCheckpoint }
-        if pos + n * 4 > bytes.len() { fail .BadCheckpoint }
+        if n > r.remaining() / 4 { fail .BadCheckpoint }
         let row: Vec<f32> = Vec.with_capacity(n)
         for _ in 0..n {
-            let bits: u32 = bytes[pos].to_u32()
-                | (bytes[pos + 1].to_u32() << 8)
-                | (bytes[pos + 2].to_u32() << 16)
-                | (bytes[pos + 3].to_u32() << 24)
+            let .Some(bits) = r.u32_le() else { fail .BadCheckpoint }
             let v = f32.from_bits(bits)
             if !v.is_finite() { fail .NonFinite }
             row.push(v)
-            pos += 4
         }
         out.push(move row)
     }
-    if pos != bytes.len() { fail .BadCheckpoint }
+    if r.remaining() != 0 { fail .BadCheckpoint }
     out
 }
 
-priv fn gt_collect_plan_param_slots(plan: Plan) -> (Vec<u64>, Vec<u64>) fails { heme.Error } {
+priv fn gt_collect_plan_param_slots(plan: Plan) -> (Vec<u64>, Vec<u64>) {
     let slots: Vec<u64> = []
     let elems: Vec<u64> = []
     for b in plan.nodes {
         if b.leaf is .Some(.Parameter) {
             slots.push(b.slot)
-            elems.push(heme.elements(b.shape)?)
+            elems.push(b.numel)
         }
     }
     (move slots, move elems)
@@ -473,8 +454,14 @@ priv fn gt_fit_session_core(
     on_epoch: (heme.EpochSummary) -> bool fails E,
 ) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
     let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
+    let loss_b = plan_lookup(session.plan, loss_node)?
+    let loss_fast = session.cf_host.is_none()
+        && loss_b.shape_len == 0
+        && !loss_b.is_virtual
+        && is_float_cuda_dtype(loss_b.native_dtype)
+    let loss_slot = loss_b.slot
     let (in_shape, tgt_shape) = gt_extract_io_shapes(session.plan, input_node, target_node)?
-    let (param_slots, param_elems) = gt_collect_plan_param_slots(session.plan)?
+    let (param_slots, param_elems) = gt_collect_plan_param_slots(session.plan)
     let init_lr = gt_session_initial_lr(session)?
     let ema_swapped = false
 
@@ -510,7 +497,12 @@ priv fn gt_fit_session_core(
                                 session.assign(tn, yt)?
                             }
                             session.forward_to(loss_node)?
-                            .EvalLoss(session.read(loss_node)?.item()?)
+                            let ev_loss = if loss_fast {
+                                gt_read_slot_scalar(session.handle, loss_slot)?
+                            } else {
+                                session.read(loss_node)?.item()?
+                            }
+                            .EvalLoss(ev_loss)
                         }
                         .SetLr(lr) => { session.set_lr(lr)?; .Ok }
                         .SetMode(mode) => {
@@ -658,9 +650,14 @@ pub fn GpuTrainer.fit_amp_with_callbacks(
     on_step: (u64, f32, f32) -> () fails E,
     on_epoch: (heme.EpochSummary) -> bool fails E,
 ) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
-    let _ = plan_lookup(amp.session.plan, eval_loss_node)?
+    let eval_b = plan_lookup(amp.session.plan, eval_loss_node)?
+    let eval_fast = amp.session.cf_host.is_none()
+        && eval_b.shape_len == 0
+        && !eval_b.is_virtual
+        && is_float_cuda_dtype(eval_b.native_dtype)
+    let eval_slot = eval_b.slot
     let (in_shape, tgt_shape) = gt_extract_io_shapes(amp.session.plan, input_node, target_node)?
-    let (param_slots, param_elems) = gt_collect_plan_param_slots(amp.session.plan)?
+    let (param_slots, param_elems) = gt_collect_plan_param_slots(amp.session.plan)
     let init_lr = gt_session_initial_lr(amp.session)?
     let skip_partial = gt.skip_partial
 
@@ -696,7 +693,12 @@ pub fn GpuTrainer.fit_amp_with_callbacks(
                                 amp.assign(tn, yt)?
                             }
                             amp.forward_to(eval_loss_node)?
-                            .EvalLoss(amp.read(eval_loss_node)?.item()?)
+                            let ev_loss = if eval_fast {
+                                gt_read_slot_scalar(amp.session.handle, eval_slot)?
+                            } else {
+                                amp.read(eval_loss_node)?.item()?
+                            }
+                            .EvalLoss(ev_loss)
                         }
                         .SetLr(lr) => { amp.set_lr(lr)?; .Ok }
                         .SetMode(mode) => {
@@ -761,12 +763,21 @@ priv fn gt_dist_restore(
         broadcast_to_handles(s.handles, param_slots[i], vecs[i])?
     }
     if s.mode is .GradAllReduce && s.opt.handle != 0 {
-        for pi in 0..s.param_nodes.len() {
-            let p_slot = slot(s.plan, s.param_nodes[pi])
-            for k in 0..param_slots.len() {
-                if param_slots[k] == p_slot {
-                    check_status(Native.write(s.opt.handle, s.opt.param_slots[pi], vecs[k]))?
-                    break
+        let cursor: u64 = 0
+        for pi in 0..s.param_slots.len() {
+            let p_slot = s.param_slots[pi]
+            while cursor < param_slots.len() && param_slots[cursor] < p_slot {
+                cursor += 1
+            }
+            if cursor < param_slots.len() && param_slots[cursor] == p_slot {
+                check_status(Native.write(s.opt.handle, s.opt.param_slots[pi], vecs[cursor]))?
+                cursor += 1
+            } else {
+                for k in 0..param_slots.len() {
+                    if param_slots[k] == p_slot {
+                        check_status(Native.write(s.opt.handle, s.opt.param_slots[pi], vecs[k]))?
+                        break
+                    }
                 }
             }
         }
@@ -785,7 +796,7 @@ priv fn gt_fit_distributed_core(
     let .Some(loss_node) = dist.loss else { fail heme.Error.NoOptimizer }
     let world = dist.world_size()
     let (in_shape, tgt_shape) = gt_extract_io_shapes(dist.plan, input_node, target_node)?
-    let (param_slots, param_elems) = gt_collect_plan_param_slots(dist.plan)?
+    let (param_slots, param_elems) = gt_collect_plan_param_slots(dist.plan)
     let init_lr = gt_dist_initial_lr(dist)?
     let skip_partial = gt.skip_partial
 
@@ -933,7 +944,6 @@ priv fn gt_fit_zero1_core(
 ) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
     let world = z1.world_size()
     let (in_shape, tgt_shape) = gt_extract_io_shapes(z1.plan, input_node, target_node)?
-    let param_slots = [slot(z1.plan, n) for n in z1.param_nodes]
     let init_lr = gt_multi_opt_initial_lr(z1.opts)?
     let skip_partial = gt.skip_partial
 
@@ -972,11 +982,11 @@ priv fn gt_fit_zero1_core(
                             .Ok
                         }
                         .Checkpoint => .Bytes(gt_snapshot_handle_slots(
-                            z1.handles[0], param_slots, z1.param_elems,
+                            z1.handles[0], z1.param_slots, z1.param_elems,
                         )?),
                         .Restore(bytes) => {
                             gt_restore_sharded_opt_slots(
-                                z1.handles, mut z1.ready.view_of_mut(), param_slots,
+                                z1.handles, mut z1.ready.view_of_mut(), z1.param_slots,
                                 z1.param_elems, z1.param_owner, z1.param_opt_slot, z1.opts, bytes,
                             )?
                             .Ok

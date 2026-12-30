@@ -2,8 +2,15 @@
 #include "api.h"
 
 #include <dlfcn.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+enum {
+    HEME_LIB_CACHE_MAX = 32,
+    HEME_STACK_CTXS = 32
+};
 
 typedef struct PluginLib {
     void *library;
@@ -12,19 +19,56 @@ typedef struct PluginLib {
 
 typedef struct {
     void *library;
-    char *path;
+    bool owned_library;
     const HemeApi *api;
     void *context;
     PluginLib *plugins;
+    char path[];
 } Session;
 
 typedef struct {
     void *library;
+    bool owned_library;
     const HemeApi *api;
     void *comm;
 } CommHandle;
 
-static int load_api(const char *path, void **out_lib, const HemeApi **out_api) {
+typedef struct {
+    char *path;
+    void *library;
+    const HemeApi *api;
+} CachedLib;
+
+static atomic_flag g_lib_cache_lock = ATOMIC_FLAG_INIT;
+static CachedLib g_lib_cache[HEME_LIB_CACHE_MAX];
+static size_t g_lib_cache_count = 0;
+
+static void lib_cache_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_lib_cache_lock, memory_order_acquire)) {
+    }
+}
+
+static void lib_cache_unlock(void) {
+    atomic_flag_clear_explicit(&g_lib_cache_lock, memory_order_release);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+static void bridge_lib_cache_cleanup(void) {
+    lib_cache_lock();
+    for (size_t i = 0; i < g_lib_cache_count; ++i) {
+        if (g_lib_cache[i].library) dlclose(g_lib_cache[i].library);
+        free(g_lib_cache[i].path);
+        g_lib_cache[i].library = NULL;
+        g_lib_cache[i].path = NULL;
+        g_lib_cache[i].api = NULL;
+    }
+    g_lib_cache_count = 0;
+    lib_cache_unlock();
+}
+#endif
+
+static int load_api_uncached(const char *path, void **out_lib, const HemeApi **out_api) {
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!lib) return HE_LOAD;
     HemeEntry entry = (HemeEntry)dlsym(lib, "heme_backend_v1");
@@ -48,17 +92,70 @@ static int load_api(const char *path, void **out_lib, const HemeApi **out_api) {
     return HE_OK;
 }
 
+static int load_api(const char *path, void **out_lib, const HemeApi **out_api, bool *owned_out) {
+    lib_cache_lock();
+    for (size_t i = 0; i < g_lib_cache_count; ++i) {
+        if (strcmp(g_lib_cache[i].path, path) == 0) {
+            *out_lib = g_lib_cache[i].library;
+            *out_api = g_lib_cache[i].api;
+            *owned_out = false;
+            lib_cache_unlock();
+            return HE_OK;
+        }
+    }
+    lib_cache_unlock();
+
+    void *lib = NULL;
+    const HemeApi *api = NULL;
+    int status = load_api_uncached(path, &lib, &api);
+    if (status != HE_OK) return status;
+
+    const size_t path_len = strlen(path) + 1;
+    char *copy = (char *)malloc(path_len);
+    bool cached = false;
+    if (copy) {
+        memcpy(copy, path, path_len);
+        lib_cache_lock();
+        for (size_t i = 0; i < g_lib_cache_count; ++i) {
+            if (strcmp(g_lib_cache[i].path, path) == 0) {
+                /* Another thread raced and inserted first; reuse its cached handle. */
+                *out_lib = g_lib_cache[i].library;
+                *out_api = g_lib_cache[i].api;
+                *owned_out = false;
+                lib_cache_unlock();
+                free(copy);
+                dlclose(lib);
+                return HE_OK;
+            }
+        }
+        if (g_lib_cache_count < HEME_LIB_CACHE_MAX) {
+            g_lib_cache[g_lib_cache_count].path = copy;
+            g_lib_cache[g_lib_cache_count].library = lib;
+            g_lib_cache[g_lib_cache_count].api = api;
+            ++g_lib_cache_count;
+            cached = true;
+        }
+        lib_cache_unlock();
+        if (!cached) free(copy);
+    }
+    *out_lib = lib;
+    *out_api = api;
+    *owned_out = !cached;
+    return HE_OK;
+}
+
 static int gather_contexts(const uint64_t *handles, size_t count,
+                           void **stack_buf,
                            const HemeApi **api_out, void ***ctxs_out) {
     if (!handles || count == 0) return HE_INVALID;
     Session *first = (Session *)(uintptr_t)handles[0];
     if (!first || !first->api) return HE_INVALID;
-    void **ctxs = (void **)malloc(count * sizeof(void *));
+    void **ctxs = (count <= HEME_STACK_CTXS) ? stack_buf : (void **)malloc(count * sizeof(void *));
     if (!ctxs) return HE_ALLOC;
     for (size_t i = 0; i < count; ++i) {
         Session *cur = (Session *)(uintptr_t)handles[i];
         if (!cur || cur->api != first->api) {
-            free(ctxs);
+            if (ctxs != stack_buf) free(ctxs);
             return HE_INVALID;
         }
         ctxs[i] = cur->context;
@@ -83,31 +180,27 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
     if (!path || !handle) return HE_INVALID;
     void *lib = NULL;
     const HemeApi *api = NULL;
-    int status = load_api(path, &lib, &api);
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
     if (status != HE_OK) return status;
-    Session *s = calloc(1, sizeof(*s));
-    if (!s) {
-        dlclose(lib);
-        return HE_ALLOC;
-    }
     const size_t path_len = strlen(path) + 1;
-    s->path = (char *)malloc(path_len);
-    if (!s->path) {
-        free(s);
-        dlclose(lib);
+    Session *s = (Session *)malloc(sizeof(*s) + path_len);
+    if (!s) {
+        if (owned_lib) dlclose(lib);
         return HE_ALLOC;
     }
+    s->library = lib;
+    s->owned_library = owned_lib;
+    s->api = api;
+    s->context = NULL;
+    s->plugins = NULL;
     memcpy(s->path, path, path_len);
     status = api->open(device, count, &s->context);
     if (status != HE_OK) {
-        free(s->path);
         free(s);
-        dlclose(lib);
+        if (owned_lib) dlclose(lib);
         return status;
     }
-    s->library = lib;
-    s->api = api;
-    s->plugins = NULL;
     *handle = (uintptr_t)s;
     return HE_OK;
 }
@@ -123,8 +216,7 @@ void heme_close(uint64_t handle) {
         free(pl);
         pl = next;
     }
-    dlclose(s->library);
-    free(s->path);
+    if (s->owned_library && s->library) dlclose(s->library);
     free(s);
 }
 
@@ -221,12 +313,14 @@ int heme_register_custom_op_lib(
 }
 
 int heme_device_count(const char *path, int32_t *out) {
+    if (!path || !out) return HE_INVALID;
     void *lib = NULL;
     const HemeApi *api = NULL;
-    int status = load_api(path, &lib, &api);
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
     if (status != HE_OK) return status;
     status = api->device_count(out);
-    dlclose(lib);
+    if (owned_lib) dlclose(lib);
     return status;
 }
 
@@ -241,14 +335,16 @@ int heme_device_info(
     size_t name_cap,
     uint64_t *name_len
 ) {
+    if (!path) return HE_INVALID;
     void *lib = NULL;
     const HemeApi *api = NULL;
-    int status = load_api(path, &lib, &api);
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
     if (status != HE_OK) return status;
     HemeDeviceInfo info;
     memset(&info, 0, sizeof(info));
     status = api->device_info(device, &info);
-    dlclose(lib);
+    if (owned_lib) dlclose(lib);
     if (status != HE_OK) return status;
     *kind = info.kind;
     *memory_bytes = info.memory_bytes;
@@ -310,12 +406,13 @@ int heme_train_subset(
 }
 
 int heme_allreduce_mean(const uint64_t *handles, size_t count, uint64_t slot) {
+    void *stack_ctxs[HEME_STACK_CTXS];
     const HemeApi *api = NULL;
     void **ctxs = NULL;
-    int status = gather_contexts(handles, count, &api, &ctxs);
+    int status = gather_contexts(handles, count, stack_ctxs, &api, &ctxs);
     if (status != HE_OK) return status;
     status = api->allreduce_mean(ctxs, count, slot);
-    free(ctxs);
+    if (ctxs != stack_ctxs) free(ctxs);
     return status;
 }
 
@@ -325,11 +422,12 @@ int heme_comm_unique_id(const char *path, uint8_t *id_out, size_t id_cap, uint64
     if (!path || !id_out || !len_out || id_cap == 0) return HE_INVALID;
     void *lib = NULL;
     const HemeApi *api = NULL;
-    int status = load_api(path, &lib, &api);
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
     if (status != HE_OK) return status;
     size_t len = id_cap;
     status = api->comm_unique_id(id_out, &len);
-    dlclose(lib);
+    if (owned_lib) dlclose(lib);
     if (status != HE_OK) return status;
     *len_out = (uint64_t)len;
     return HE_OK;
@@ -344,23 +442,25 @@ int heme_comm_init_rank(
     uint64_t *comm_handle_out
 ) {
     Session *s = (Session *)(uintptr_t)handle;
-    if (!s || !s->path || !unique_id || id_len == 0 || !comm_handle_out) return HE_INVALID;
+    if (!s || !unique_id || id_len == 0 || !comm_handle_out) return HE_INVALID;
     CommHandle *ch = (CommHandle *)calloc(1, sizeof(*ch));
     if (!ch) return HE_ALLOC;
     void *lib = NULL;
     const HemeApi *api = NULL;
-    int status = load_api(s->path, &lib, &api);
+    bool owned_lib = false;
+    int status = load_api(s->path, &lib, &api, &owned_lib);
     if (status != HE_OK) {
         free(ch);
         return status;
     }
     status = s->api->comm_init_rank(s->context, world_size, rank, unique_id, id_len, &ch->comm);
     if (status != HE_OK) {
-        dlclose(lib);
+        if (owned_lib) dlclose(lib);
         free(ch);
         return status;
     }
     ch->library = lib;
+    ch->owned_library = owned_lib;
     ch->api = api;
     *comm_handle_out = (uintptr_t)ch;
     return HE_OK;
@@ -370,7 +470,7 @@ int heme_comm_destroy(uint64_t comm_handle) {
     if (comm_handle == 0) return HE_OK;
     CommHandle *ch = (CommHandle *)(uintptr_t)comm_handle;
     int status = ch->api->comm_destroy(ch->comm);
-    if (ch->library) dlclose(ch->library);
+    if (ch->owned_library && ch->library) dlclose(ch->library);
     free(ch);
     return status;
 }
@@ -379,15 +479,16 @@ static int prepare_collective(
     uint64_t comm_handle,
     const uint64_t *handles,
     size_t count,
+    void **stack_buf,
     const HemeApi **api_out,
     void ***ctxs_out,
     void **comm_out
 ) {
-    int status = gather_contexts(handles, count, api_out, ctxs_out);
+    int status = gather_contexts(handles, count, stack_buf, api_out, ctxs_out);
     if (status != HE_OK) return status;
     status = resolve_comm_arg(comm_handle, *api_out, comm_out);
     if (status != HE_OK) {
-        free(*ctxs_out);
+        if (*ctxs_out != stack_buf) free(*ctxs_out);
         *ctxs_out = NULL;
     }
     return status;
@@ -401,13 +502,14 @@ int heme_collective_allreduce(
     size_t slot_count,
     uint32_t reduce_op
 ) {
+    void *stack_ctxs[HEME_STACK_CTXS];
     const HemeApi *api = NULL;
     void **ctxs = NULL;
     void *comm = NULL;
-    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    int status = prepare_collective(comm_handle, handles, count, stack_ctxs, &api, &ctxs, &comm);
     if (status != HE_OK) return status;
     status = api->collective_allreduce(comm, ctxs, count, slots, slot_count, reduce_op);
-    free(ctxs);
+    if (ctxs != stack_ctxs) free(ctxs);
     return status;
 }
 
@@ -418,13 +520,14 @@ int heme_collective_broadcast(
     uint64_t slot,
     int32_t root
 ) {
+    void *stack_ctxs[HEME_STACK_CTXS];
     const HemeApi *api = NULL;
     void **ctxs = NULL;
     void *comm = NULL;
-    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    int status = prepare_collective(comm_handle, handles, count, stack_ctxs, &api, &ctxs, &comm);
     if (status != HE_OK) return status;
     status = api->collective_broadcast(comm, ctxs, count, slot, root);
-    free(ctxs);
+    if (ctxs != stack_ctxs) free(ctxs);
     return status;
 }
 
@@ -435,13 +538,14 @@ int heme_collective_allgather(
     uint64_t send_slot,
     uint64_t recv_slot
 ) {
+    void *stack_ctxs[HEME_STACK_CTXS];
     const HemeApi *api = NULL;
     void **ctxs = NULL;
     void *comm = NULL;
-    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    int status = prepare_collective(comm_handle, handles, count, stack_ctxs, &api, &ctxs, &comm);
     if (status != HE_OK) return status;
     status = api->collective_allgather(comm, ctxs, count, send_slot, recv_slot);
-    free(ctxs);
+    if (ctxs != stack_ctxs) free(ctxs);
     return status;
 }
 
@@ -453,13 +557,14 @@ int heme_collective_reduce_scatter(
     uint64_t recv_slot,
     uint32_t reduce_op
 ) {
+    void *stack_ctxs[HEME_STACK_CTXS];
     const HemeApi *api = NULL;
     void **ctxs = NULL;
     void *comm = NULL;
-    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    int status = prepare_collective(comm_handle, handles, count, stack_ctxs, &api, &ctxs, &comm);
     if (status != HE_OK) return status;
     status = api->collective_reduce_scatter(comm, ctxs, count, send_slot, recv_slot, reduce_op);
-    free(ctxs);
+    if (ctxs != stack_ctxs) free(ctxs);
     return status;
 }
 
@@ -470,13 +575,14 @@ int heme_collective_alltoall(
     uint64_t send_slot,
     uint64_t recv_slot
 ) {
+    void *stack_ctxs[HEME_STACK_CTXS];
     const HemeApi *api = NULL;
     void **ctxs = NULL;
     void *comm = NULL;
-    int status = prepare_collective(comm_handle, handles, count, &api, &ctxs, &comm);
+    int status = prepare_collective(comm_handle, handles, count, stack_ctxs, &api, &ctxs, &comm);
     if (status != HE_OK) return status;
     status = api->collective_alltoall(comm, ctxs, count, send_slot, recv_slot);
-    free(ctxs);
+    if (ctxs != stack_ctxs) free(ctxs);
     return status;
 }
 

@@ -1,5 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+// Register-cached, subgroup-accelerated LogSoftmax for Vulkan 1.1+.
+// For inner == 1 && cols <= 2048: single global read (cached in float rv[8]) + 2 barriers total.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufA { float buf_a[]; };
@@ -9,9 +14,51 @@ layout(std430, set = 0, binding = 3) writeonly buffer BufOut { float buf_out[]; 
 
 #include "common.glsl"
 
-shared float s_max[WG_SIZE];
-shared uint s_valid[WG_SIZE];
-shared vec2 s_sum[WG_SIZE];
+shared float s_sg_f[32];
+shared uint s_sg_v[32];
+shared float s_broadcast;
+
+float wg_max_nan(float val, bool has_val) {
+    bool sg_valid = subgroupAny(has_val);
+    bool sg_nan = subgroupAny(has_val && heme_isnan(val));
+    float masked = (has_val && !heme_isnan(val)) ? val : -heme_inf();
+    float sg_m = sg_nan ? heme_nan() : subgroupMax(masked);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_sg_f[sg_id] = sg_m;
+        s_sg_v[sg_id] = sg_valid ? 1u : 0u;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float peak = -heme_inf();
+        bool have = false;
+        for (uint s = 0u; s < num_sg; ++s) {
+            if (s_sg_v[s] != 0u) {
+                peak = have ? heme_max_nan(peak, s_sg_f[s]) : s_sg_f[s];
+                have = true;
+            }
+        }
+        s_broadcast = peak;
+    }
+    barrier();
+    return s_broadcast;
+}
+
+float wg_sum_f32(float val) {
+    float sg = subgroupAdd(val);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) s_sg_f[sg_id] = sg;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        vec2 tot = vec2(0.0, 0.0);
+        for (uint s = 0u; s < num_sg; ++s) tot = ds_add_f(tot, s_sg_f[s]);
+        s_broadcast = ds_to_float(tot);
+    }
+    barrier();
+    return s_broadcast;
+}
 
 void main() {
     VkOpSpec sp = specs[pc.spec_idx];
@@ -22,49 +69,87 @@ void main() {
     uint a_off = sp.a_off.x >> 2u;
     uint out_off = sp.out_off.x >> 2u;
 
-    for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
-        uint start = (inner == 1u) ? (row * cols) : row_start(row, cols, inner);
-
-        float local_max = -heme_inf();
-        bool has_val = false;
-        for (uint j = tid; j < cols; j += WG_SIZE) {
-            float v = buf_a[a_off + start + j * inner];
-            local_max = has_val ? heme_max_nan(local_max, v) : v;
-            has_val = true;
-        }
-        s_max[tid] = local_max;
-        s_valid[tid] = has_val ? 1u : 0u;
-        barrier();
-        for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s && s_valid[tid + s] != 0u) {
-                if (s_valid[tid] == 0u) {
-                    s_max[tid] = s_max[tid + s];
-                    s_valid[tid] = 1u;
-                } else {
-                    s_max[tid] = heme_max_nan(s_max[tid], s_max[tid + s]);
+    if (inner == 1u && cols <= 2048u) {
+        uint n_iters = (cols + WG_SIZE - 1u) >> 8u;
+        for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+            uint base = row * cols;
+            float rv[8];
+            float local_max = -heme_inf();
+            bool has_val = false;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    float v = buf_a[a_off + base + j];
+                    rv[k] = v;
+                    local_max = has_val ? heme_max_nan(local_max, v) : v;
+                    has_val = true;
                 }
             }
-            barrier();
+            float peak = wg_max_nan(local_max, has_val);
+            float local_sum = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    float d = rv[k] - peak;
+                    rv[k] = d;
+                    local_sum += exp(d);
+                }
+            }
+            float shift = log(wg_sum_f32(local_sum));
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    buf_out[out_off + base + j] = rv[k] - shift;
+                }
+            }
         }
-        float peak = s_max[0];
+        return;
+    }
 
-        vec2 local_sum = vec2(0.0, 0.0);
-        for (uint j = tid; j < cols; j += WG_SIZE) {
-            float v = buf_a[a_off + start + j * inner];
-            local_sum = ds_add_f(local_sum, exp(v - peak));
+    for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+        uint start = (inner == 1u) ? (row * cols) : row_start(row, cols, inner);
+        float local_max = -heme_inf();
+        bool has_val = false;
+        if (inner == 1u) {
+            uint base = a_off + start;
+            for (uint j = tid; j < cols; j += WG_SIZE) {
+                float v = buf_a[base + j];
+                local_max = has_val ? heme_max_nan(local_max, v) : v;
+                has_val = true;
+            }
+        } else {
+            for (uint j = tid; j < cols; j += WG_SIZE) {
+                float v = buf_a[a_off + start + j * inner];
+                local_max = has_val ? heme_max_nan(local_max, v) : v;
+                has_val = true;
+            }
         }
-        s_sum[tid] = local_sum;
-        barrier();
-        for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) s_sum[tid] = ds_add(s_sum[tid], s_sum[tid + s]);
-            barrier();
-        }
-        float shift = log(ds_to_float(s_sum[0]));
+        float peak = wg_max_nan(local_max, has_val);
 
-        for (uint j = tid; j < cols; j += WG_SIZE) {
-            uint idx = start + j * inner;
-            buf_out[out_off + idx] = (buf_a[a_off + idx] - peak) - shift;
+        float local_sum = 0.0;
+        if (inner == 1u) {
+            uint base = a_off + start;
+            for (uint j = tid; j < cols; j += WG_SIZE) {
+                local_sum += exp(buf_a[base + j] - peak);
+            }
+        } else {
+            for (uint j = tid; j < cols; j += WG_SIZE) {
+                local_sum += exp(buf_a[a_off + start + j * inner] - peak);
+            }
         }
-        barrier();
+        float shift = log(wg_sum_f32(local_sum));
+
+        if (inner == 1u) {
+            uint ab = a_off + start;
+            uint ob = out_off + start;
+            for (uint j = tid; j < cols; j += WG_SIZE) {
+                buf_out[ob + j] = (buf_a[ab + j] - peak) - shift;
+            }
+        } else {
+            for (uint j = tid; j < cols; j += WG_SIZE) {
+                uint idx = start + j * inner;
+                buf_out[out_off + idx] = (buf_a[a_off + idx] - peak) - shift;
+            }
+        }
     }
 }

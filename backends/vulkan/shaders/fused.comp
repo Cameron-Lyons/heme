@@ -1,7 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Fused LayerNorm fwd, RMSNorm fwd, Scale+Mask+Softmax / Softmax, and Implicit GEMM Conv2d
-// for Vulkan 1.1 (uses 14-binding fused_pipe_layout with SpecBuf at binding 13).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+// High-throughput fused compute kernels for Vulkan 1.1+ (14-binding layout, SpecBuf at 13):
+// - Register-cached, subgroup-accelerated LayerNorm fwd/bwd_dx, RMSNorm fwd/bwd_dx, Softmax fwd/bwd
+// - Fused Residual + LayerNorm / RMSNorm
+// - Fused SwiGLU & Fused Bias + Activation
+// - 64x64 register-blocked Implicit GEMM Conv2d (hoisted spatial index decode!)
+// - Shared-memory bank-conflict-free 32x32 tiled Transpose (2D/3D)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer Buf0 { float b0[]; };
@@ -21,14 +28,99 @@ layout(std430, set = 0, binding = 12) buffer Buf12 { float b12[]; };
 #define HEME_SPEC_BINDING 13
 #include "common.glsl"
 
-// Shared memory (~6.5 KB total).
-shared vec2 s_ds[WG_SIZE];
-shared float s_f[WG_SIZE];
-shared uint s_u[WG_SIZE];
-shared float sA_conv[32][17];
-shared float sB_conv[16][33];
+// Aliased shared memory (~10.5 KB total, fits every Vulkan 1.1+ GPU):
+// - Conv2d 64x64 (K=16): sA[16][65] + sB[16][65] = 8.3 KB
+// - Transpose 32x32: uses sA_flat[32 * 33 = 1056]
+// - Reductions: s_sg_f[32], s_sg_v[32], s_bcast
+shared float sA_conv[16][65];
+shared float sB_conv[16][65];
+shared float s_sg_f[32];
+shared float s_sg_f2[32];
+shared uint s_sg_v[32];
+shared float s_bcast;
+shared float s_bcast2;
+shared uint s_m_b[64];
+shared uint s_m_oh[64];
+shared uint s_m_ow[64];
 
-void run_layernorm_fwd(VkOpSpec sp) {
+float wg_sum_f32(float val) {
+    float sg = subgroupAdd(val);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) s_sg_f[sg_id] = sg;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        vec2 tot = vec2(0.0, 0.0);
+        for (uint s = 0u; s < num_sg; ++s) tot = ds_add_f(tot, s_sg_f[s]);
+        s_bcast = ds_to_float(tot);
+    }
+    barrier();
+    return s_bcast;
+}
+
+vec2 wg_sum2_f32(float v0, float v1) {
+    float sg0 = subgroupAdd(v0);
+    float sg1 = subgroupAdd(v1);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_sg_f[sg_id] = sg0;
+        s_sg_f2[sg_id] = sg1;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        vec2 t0 = vec2(0.0, 0.0);
+        vec2 t1 = vec2(0.0, 0.0);
+        for (uint s = 0u; s < num_sg; ++s) {
+            t0 = ds_add_f(t0, s_sg_f[s]);
+            t1 = ds_add_f(t1, s_sg_f2[s]);
+        }
+        s_bcast = ds_to_float(t0);
+        s_bcast2 = ds_to_float(t1);
+    }
+    barrier();
+    return vec2(s_bcast, s_bcast2);
+}
+
+float wg_max_nan(float val, bool has_val) {
+    bool sg_valid = subgroupAny(has_val);
+    bool sg_nan = subgroupAny(has_val && heme_isnan(val));
+    float masked = (has_val && !heme_isnan(val)) ? val : -heme_inf();
+    float sg_m = sg_nan ? heme_nan() : subgroupMax(masked);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_sg_f[sg_id] = sg_m;
+        s_sg_v[sg_id] = sg_valid ? 1u : 0u;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float peak = -heme_inf();
+        bool have = false;
+        for (uint s = 0u; s < num_sg; ++s) {
+            if (s_sg_v[s] != 0u) {
+                peak = have ? heme_max_nan(peak, s_sg_f[s]) : s_sg_f[s];
+                have = true;
+            }
+        }
+        s_bcast = peak;
+    }
+    barrier();
+    return s_bcast;
+}
+
+float apply_fused_act(uint act, float x) {
+    if (act == GEMM_ACT_RELU) return x < 0.0 ? 0.0 : x;
+    if (act == GEMM_ACT_GELU) return 0.5 * x * (1.0 + erff_approx(x * 0.70710678118654752440));
+    if (act == GEMM_ACT_SILU) return x * heme_sigmoid(x);
+    if (act == GEMM_ACT_TANH) return heme_tanh(x);
+    if (act == GEMM_ACT_SIGMOID) return heme_sigmoid(x);
+    return x;
+}
+
+// --- 1. Fused LayerNorm Fwd (optional Residual Add: x = b0 + b12 if is_res) ---
+
+void run_layernorm_fwd(VkOpSpec sp, bool is_res) {
     uint tid = gl_LocalInvocationID.x;
     uint rows = sp.rows.x;
     uint cols = sp.cols.x;
@@ -46,46 +138,102 @@ void run_layernorm_fwd(VkOpSpec sp) {
     uint o9 = sp.dims[9].x >> 2u;
     uint o10 = sp.dims[10].x >> 2u;
     uint o11 = sp.dims[11].x >> 2u;
-    uint o12 = sp.dims[12].x >> 2u;
+    uint o12 = sp.dims[12].x >> 2u; // b12 = scaled intermediate (normal) OR residual b (is_res)
 
     float eps = b1[oeps];
+    float inv_cols = 1.0 / float(cols);
+
+    if (cols <= 2048u) {
+        uint n_iters = (cols + WG_SIZE - 1u) >> 8u;
+        for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+            uint base = row * cols;
+            float xv[8];
+            float sum_acc = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float v = b0[ox + idx];
+                    if (is_res) {
+                        v += b12[o12 + idx];
+                        if ((wmask & 256u) != 0u) b5[o5 + idx] = v; // optional residual store
+                    }
+                    xv[k] = v;
+                    sum_acc += v;
+                }
+            }
+            float mean = wg_sum_f32(sum_acc) * inv_cols;
+
+            float var_acc = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float c = xv[k] - mean;
+                    xv[k] = c;
+                    if (!is_res && (wmask & 2u) != 0u) b6[o6 + idx] = c;
+                    float sq = c * c;
+                    if (!is_res && (wmask & 4u) != 0u) b7[o7 + idx] = sq;
+                    var_acc += sq;
+                }
+            }
+            float var = wg_sum_f32(var_acc) * inv_cols;
+            float stab = var + eps;
+            float dev = sqrt(stab);
+            float inv_dev = 1.0 / dev;
+
+            if (!is_res && tid == 0u) {
+                if ((wmask & 1u) != 0u) b5[o5 + row] = mean;
+                if ((wmask & 8u) != 0u) b8[o8 + row] = var;
+                if ((wmask & 16u) != 0u) b9[o9 + row] = stab;
+                if ((wmask & 32u) != 0u) b10[o10 + row] = dev;
+            }
+
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float n = xv[k] * inv_dev;
+                    if (!is_res && (wmask & 64u) != 0u) b11[o11 + idx] = n;
+                    float sc = n * b2[ogam + j];
+                    if (!is_res && (wmask & 128u) != 0u) b12[o12 + idx] = sc;
+                    b4[oout + idx] = sc + b3[obet + j];
+                }
+            }
+        }
+        return;
+    }
 
     for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
         uint base = row * cols;
-
-        vec2 sum_acc = vec2(0.0, 0.0);
-        for (uint j = tid; j < cols; j += WG_SIZE) {
-            sum_acc = ds_add_f(sum_acc, b0[ox + base + j]);
-        }
-        s_ds[tid] = sum_acc;
-        barrier();
-        for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) s_ds[tid] = ds_add(s_ds[tid], s_ds[tid + s]);
-            barrier();
-        }
-        float mean = ds_div_uint(s_ds[0], cols);
-        barrier();
-
-        vec2 var_acc = vec2(0.0, 0.0);
+        float sum_acc = 0.0;
         for (uint j = tid; j < cols; j += WG_SIZE) {
             uint idx = base + j;
-            float c = b0[ox + idx] - mean;
-            if ((wmask & 2u) != 0u) b6[o6 + idx] = c;
+            float v = b0[ox + idx];
+            if (is_res) {
+                v += b12[o12 + idx];
+                if ((wmask & 256u) != 0u) b5[o5 + idx] = v;
+            }
+            sum_acc += v;
+        }
+        float mean = wg_sum_f32(sum_acc) * inv_cols;
+
+        float var_acc = 0.0;
+        for (uint j = tid; j < cols; j += WG_SIZE) {
+            uint idx = base + j;
+            float v = is_res ? (b0[ox + idx] + b12[o12 + idx]) : b0[ox + idx];
+            float c = v - mean;
+            if (!is_res && (wmask & 2u) != 0u) b6[o6 + idx] = c;
             float sq = c * c;
-            if ((wmask & 4u) != 0u) b7[o7 + idx] = sq;
-            var_acc = ds_add_f(var_acc, sq);
+            if (!is_res && (wmask & 4u) != 0u) b7[o7 + idx] = sq;
+            var_acc += sq;
         }
-        s_ds[tid] = var_acc;
-        barrier();
-        for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) s_ds[tid] = ds_add(s_ds[tid], s_ds[tid + s]);
-            barrier();
-        }
-        float var = ds_div_uint(s_ds[0], cols);
+        float var = wg_sum_f32(var_acc) * inv_cols;
         float stab = var + eps;
         float dev = sqrt(stab);
+        float inv_dev = 1.0 / dev;
 
-        if (tid == 0u) {
+        if (!is_res && tid == 0u) {
             if ((wmask & 1u) != 0u) b5[o5 + row] = mean;
             if ((wmask & 8u) != 0u) b8[o8 + row] = var;
             if ((wmask & 16u) != 0u) b9[o9 + row] = stab;
@@ -94,18 +242,19 @@ void run_layernorm_fwd(VkOpSpec sp) {
 
         for (uint j = tid; j < cols; j += WG_SIZE) {
             uint idx = base + j;
-            float c = b0[ox + idx] - mean;
-            float n = c / dev;
-            if ((wmask & 64u) != 0u) b11[o11 + idx] = n;
+            float v = is_res ? (b0[ox + idx] + b12[o12 + idx]) : b0[ox + idx];
+            float n = (v - mean) * inv_dev;
+            if (!is_res && (wmask & 64u) != 0u) b11[o11 + idx] = n;
             float sc = n * b2[ogam + j];
-            if ((wmask & 128u) != 0u) b12[o12 + idx] = sc;
+            if (!is_res && (wmask & 128u) != 0u) b12[o12 + idx] = sc;
             b4[oout + idx] = sc + b3[obet + j];
         }
-        barrier();
     }
 }
 
-void run_rmsnorm_fwd(VkOpSpec sp) {
+// --- 2. Fused RMSNorm Fwd (optional Residual Add: x = b0 + b3 if is_res) ---
+
+void run_rmsnorm_fwd(VkOpSpec sp, bool is_res) {
     uint tid = gl_LocalInvocationID.x;
     uint rows = sp.rows.x;
     uint cols = sp.cols.x;
@@ -114,6 +263,7 @@ void run_rmsnorm_fwd(VkOpSpec sp) {
     uint ox = sp.dims[0].x >> 2u;
     uint oeps = sp.dims[1].x >> 2u;
     uint osc = sp.dims[2].x >> 2u;
+    uint ores = sp.dims[3].x >> 2u;
     uint oout = sp.dims[4].x >> 2u;
     uint o5 = sp.dims[5].x >> 2u;
     uint o6 = sp.dims[6].x >> 2u;
@@ -122,25 +272,67 @@ void run_rmsnorm_fwd(VkOpSpec sp) {
     uint o9 = sp.dims[9].x >> 2u;
 
     float eps = b1[oeps];
+    float inv_cols = 1.0 / float(cols);
+
+    if (cols <= 2048u) {
+        uint n_iters = (cols + WG_SIZE - 1u) >> 8u;
+        for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+            uint base = row * cols;
+            float xv[8];
+            float sq_acc = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float v = b0[ox + idx];
+                    if (is_res) {
+                        v += b3[ores + idx];
+                        if ((wmask & 32u) != 0u) b10[(sp.dims[10].x >> 2u) + idx] = v;
+                    }
+                    xv[k] = v;
+                    float sq = v * v;
+                    if ((wmask & 1u) != 0u) b5[o5 + idx] = sq;
+                    sq_acc += sq;
+                }
+            }
+            float mean_sq = wg_sum_f32(sq_acc) * inv_cols;
+            float stab = mean_sq + eps;
+            float inv_rms = 1.0 / sqrt(stab);
+
+            if (tid == 0u) {
+                if ((wmask & 2u) != 0u) b6[o6 + row] = mean_sq;
+                if ((wmask & 4u) != 0u) b7[o7 + row] = stab;
+                if ((wmask & 8u) != 0u) b8[o8 + row] = inv_rms;
+            }
+
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float n = xv[k] * inv_rms;
+                    if ((wmask & 16u) != 0u) b9[o9 + idx] = n;
+                    b4[oout + idx] = n * b2[osc + j];
+                }
+            }
+        }
+        return;
+    }
 
     for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
         uint base = row * cols;
-
-        vec2 sq_acc = vec2(0.0, 0.0);
+        float sq_acc = 0.0;
         for (uint j = tid; j < cols; j += WG_SIZE) {
             uint idx = base + j;
             float v = b0[ox + idx];
+            if (is_res) {
+                v += b3[ores + idx];
+                if ((wmask & 32u) != 0u) b10[(sp.dims[10].x >> 2u) + idx] = v;
+            }
             float sq = v * v;
             if ((wmask & 1u) != 0u) b5[o5 + idx] = sq;
-            sq_acc = ds_add_f(sq_acc, sq);
+            sq_acc += sq;
         }
-        s_ds[tid] = sq_acc;
-        barrier();
-        for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) s_ds[tid] = ds_add(s_ds[tid], s_ds[tid + s]);
-            barrier();
-        }
-        float mean_sq = ds_div_uint(s_ds[0], cols);
+        float mean_sq = wg_sum_f32(sq_acc) * inv_cols;
         float stab = mean_sq + eps;
         float inv_rms = 1.0 / sqrt(stab);
 
@@ -152,13 +344,15 @@ void run_rmsnorm_fwd(VkOpSpec sp) {
 
         for (uint j = tid; j < cols; j += WG_SIZE) {
             uint idx = base + j;
-            float n = b0[ox + idx] * inv_rms;
+            float v = is_res ? (b0[ox + idx] + b3[ores + idx]) : b0[ox + idx];
+            float n = v * inv_rms;
             if ((wmask & 16u) != 0u) b9[o9 + idx] = n;
             b4[oout + idx] = n * b2[osc + j];
         }
-        barrier();
     }
 }
+
+// --- 3. Fused Scale + Mask + Softmax Fwd (Register-cached + Subgroup) ---
 
 void run_softmax_fused(VkOpSpec sp) {
     uint tid = gl_LocalInvocationID.x;
@@ -178,6 +372,58 @@ void run_softmax_fused(VkOpSpec sp) {
     uint olog = sp.dims[7].x >> 2u;
 
     float sc = has_scale ? b1[osc] : 1.0;
+
+    if (cols <= 2048u) {
+        uint n_iters = (cols + WG_SIZE - 1u) >> 8u;
+        for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+            uint base = row * cols;
+            uint mbase = has_mask ? ((row % mask_rows) * cols) : 0u;
+            float rv[8];
+            float local_max = -heme_inf();
+            bool has_val = false;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float v = b0[ox + idx];
+                    if (has_scale) {
+                        v = v * sc;
+                        if ((fl & 4u) != 0u) b5[oscaled + idx] = v;
+                    }
+                    if (has_mask) {
+                        v = v + b2[omask + mbase + j];
+                        if ((fl & 8u) != 0u) b6[omasked + idx] = v;
+                    }
+                    rv[k] = v;
+                    local_max = has_val ? heme_max_nan(local_max, v) : v;
+                    has_val = true;
+                }
+            }
+            float peak = wg_max_nan(local_max, has_val);
+
+            float local_sum = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    float d = rv[k] - peak;
+                    rv[k] = d;
+                    local_sum += exp(d);
+                }
+            }
+            float shift = log(wg_sum_f32(local_sum));
+
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float lp = rv[k] - shift;
+                    if ((fl & 16u) != 0u) b7[olog + idx] = lp;
+                    b4[oexp + idx] = exp(lp);
+                }
+            }
+        }
+        return;
+    }
 
     for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
         uint base = row * cols;
@@ -199,37 +445,17 @@ void run_softmax_fused(VkOpSpec sp) {
             local_max = has_val ? heme_max_nan(local_max, v) : v;
             has_val = true;
         }
-        s_f[tid] = local_max;
-        s_u[tid] = has_val ? 1u : 0u;
-        barrier();
-        for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s && s_u[tid + s] != 0u) {
-                if (s_u[tid] == 0u) {
-                    s_f[tid] = s_f[tid + s];
-                    s_u[tid] = 1u;
-                } else {
-                    s_f[tid] = heme_max_nan(s_f[tid], s_f[tid + s]);
-                }
-            }
-            barrier();
-        }
-        float peak = s_f[0];
+        float peak = wg_max_nan(local_max, has_val);
 
-        vec2 local_sum = vec2(0.0, 0.0);
+        float local_sum = 0.0;
         for (uint j = tid; j < cols; j += WG_SIZE) {
             uint idx = base + j;
             float v = b0[ox + idx];
             if (has_scale) v = v * sc;
             if (has_mask) v = v + b2[omask + mbase + j];
-            local_sum = ds_add_f(local_sum, exp(v - peak));
+            local_sum += exp(v - peak);
         }
-        s_ds[tid] = local_sum;
-        barrier();
-        for (uint s = WG_SIZE >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) s_ds[tid] = ds_add(s_ds[tid], s_ds[tid + s]);
-            barrier();
-        }
-        float shift = log(ds_to_float(s_ds[0]));
+        float shift = log(wg_sum_f32(local_sum));
 
         for (uint j = tid; j < cols; j += WG_SIZE) {
             uint idx = base + j;
@@ -240,14 +466,15 @@ void run_softmax_fused(VkOpSpec sp) {
             if ((fl & 16u) != 0u) b7[olog + idx] = lp;
             b4[oexp + idx] = exp(lp);
         }
-        barrier();
     }
 }
 
+// --- 4. 64x64 Register-Blocked Implicit GEMM Conv2d (Hoisted spatial decode!) ---
+
 void run_conv2d_implicit(VkOpSpec sp) {
     uint tid = gl_LocalInvocationID.x;
-    uint tx = tid & 15u;
-    uint ty = tid >> 4u;
+    uint lx = tid & 15u;
+    uint ly = tid >> 4u;
 
     uint B = sp.left[0].x;
     uint H = sp.left[1].x;
@@ -276,83 +503,472 @@ void run_conv2d_implicit(VkOpSpec sp) {
     uint hw_out = out_h * out_w;
     uint kw_c = kw * C_in;
 
-    for (uint m_base = gl_WorkGroupID.y * 32u; m_base < M;
-         m_base += gl_NumWorkGroups.y * 32u) {
-        for (uint n_base = gl_WorkGroupID.x * 32u; n_base < C_out;
-             n_base += gl_NumWorkGroups.x * 32u) {
-            float acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
+    uint a_mr = tid >> 2u;       // 0..63
+    uint a_k4 = (tid & 3u) << 2u; // 0, 4, 8, 12
+    uint b_kr = tid >> 4u;       // 0..15
+    uint b_n4 = (tid & 15u) << 2u; // 0..60
+    uint r_off = ly << 2u;
+    uint c_off = lx << 2u;
+
+    for (uint m_base = gl_WorkGroupID.y * 64u; m_base < M;
+         m_base += gl_NumWorkGroups.y * 64u) {
+        // Precompute (b, oh, ow) ONCE per 64-row M tile (outside the K loop!)
+        if (tid < 64u) {
+            uint m_idx = m_base + tid;
+            if (m_idx < M) {
+                uint b = m_idx / hw_out;
+                uint rem = m_idx - b * hw_out;
+                uint oh = rem / out_w;
+                uint ow_i = rem - oh * out_w;
+                s_m_b[tid] = b;
+                s_m_oh[tid] = oh;
+                s_m_ow[tid] = ow_i;
+            }
+        }
+        barrier();
+
+        uint my_m_idx = m_base + a_mr;
+        bool my_m_ok = (my_m_idx < M);
+        uint my_b = my_m_ok ? s_m_b[a_mr] : 0u;
+        uint my_oh_s = my_m_ok ? (s_m_oh[a_mr] * stride_h) : 0u;
+        uint my_ow_s = my_m_ok ? (s_m_ow[a_mr] * stride_w) : 0u;
+        uint my_bH = my_b * H;
+
+        for (uint n_base = gl_WorkGroupID.x * 64u; n_base < C_out;
+             n_base += gl_NumWorkGroups.x * 64u) {
+            float acc00 = 0.0, acc01 = 0.0, acc02 = 0.0, acc03 = 0.0;
+            float acc10 = 0.0, acc11 = 0.0, acc12 = 0.0, acc13 = 0.0;
+            float acc20 = 0.0, acc21 = 0.0, acc22 = 0.0, acc23 = 0.0;
+            float acc30 = 0.0, acc31 = 0.0, acc32 = 0.0, acc33 = 0.0;
+
+            bool full_n = (n_base + 64u <= C_out);
 
             for (uint k_base = 0u; k_base < K; k_base += 16u) {
-                for (uint p = 0u; p < 2u; ++p) {
-                    uint idx = tid + p * 256u;
-                    uint mr = idx >> 4u;
-                    uint kc = idx & 15u;
-                    uint m_idx = m_base + mr;
-                    uint k_idx = k_base + kc;
+                for (uint p = 0u; p < 4u; ++p) {
+                    uint k_idx = k_base + a_k4 + p;
                     float val = 0.0;
-                    if (m_idx < M && k_idx < K) {
-                        uint b = m_idx / hw_out;
-                        uint rem_m = m_idx - b * hw_out;
-                        uint oh = rem_m / out_w;
-                        uint ow_i = rem_m - oh * out_w;
-
+                    if (my_m_ok && k_idx < K) {
                         uint ky = k_idx / kw_c;
                         uint rem_k = k_idx - ky * kw_c;
                         uint kx = rem_k / C_in;
                         uint ic = rem_k - kx * C_in;
-
-                        uint iy = oh * stride_h + ky * dil_h;
-                        uint ix = ow_i * stride_w + kx * dil_w;
+                        uint iy = my_oh_s + ky * dil_h;
+                        uint ix = my_ow_s + kx * dil_w;
                         if (iy >= pad_h && ix >= pad_w) {
                             uint sy = iy - pad_h;
                             uint sx = ix - pad_w;
                             if (sy < H && sx < W) {
-                                val = b0[ox + ((b * H + sy) * W + sx) * C_in + ic];
+                                val = b0[ox + ((my_bH + sy) * W + sx) * C_in + ic];
                             }
                         }
                     }
-                    sA_conv[mr][kc] = val;
+                    sA_conv[a_k4 + p][a_mr] = val;
                 }
-                for (uint p = 0u; p < 2u; ++p) {
-                    uint idx = tid + p * 256u;
-                    uint kr = idx >> 5u;
-                    uint nc = idx & 31u;
-                    uint k_idx = k_base + kr;
-                    uint n_idx = n_base + nc;
-                    sB_conv[kr][nc] = (k_idx < K && n_idx < C_out)
-                        ? b1[ow_b + k_idx * C_out + n_idx]
-                        : 0.0;
+
+                uint k_idx_b = k_base + b_kr;
+                uint n0_b = n_base + b_n4;
+                if (full_n && k_idx_b < K) {
+                    uint wptr = ow_b + k_idx_b * C_out + n0_b;
+                    sB_conv[b_kr][b_n4 + 0u] = b1[wptr];
+                    sB_conv[b_kr][b_n4 + 1u] = b1[wptr + 1u];
+                    sB_conv[b_kr][b_n4 + 2u] = b1[wptr + 2u];
+                    sB_conv[b_kr][b_n4 + 3u] = b1[wptr + 3u];
+                } else {
+                    for (uint p = 0u; p < 4u; ++p) {
+                        uint n_idx = n0_b + p;
+                        sB_conv[b_kr][b_n4 + p] = (k_idx_b < K && n_idx < C_out)
+                            ? b1[ow_b + k_idx_b * C_out + n_idx] : 0.0;
+                    }
                 }
                 barrier();
 
-                uint mr0 = ty * 2u;
-                uint nc0 = tx * 2u;
                 for (uint kk = 0u; kk < 16u; ++kk) {
-                    float a0 = sA_conv[mr0][kk];
-                    float a1 = sA_conv[mr0 + 1u][kk];
-                    float bv0 = sB_conv[kk][nc0];
-                    float bv1 = sB_conv[kk][nc0 + 1u];
-                    acc00 = fma(a0, bv0, acc00);
-                    acc01 = fma(a0, bv1, acc01);
-                    acc10 = fma(a1, bv0, acc10);
-                    acc11 = fma(a1, bv1, acc11);
+                    float a0 = sA_conv[kk][r_off + 0u];
+                    float a1 = sA_conv[kk][r_off + 1u];
+                    float a2 = sA_conv[kk][r_off + 2u];
+                    float a3 = sA_conv[kk][r_off + 3u];
+                    float bv0 = sB_conv[kk][c_off + 0u];
+                    float bv1 = sB_conv[kk][c_off + 1u];
+                    float bv2 = sB_conv[kk][c_off + 2u];
+                    float bv3 = sB_conv[kk][c_off + 3u];
+                    acc00 = fma(a0, bv0, acc00); acc01 = fma(a0, bv1, acc01);
+                    acc02 = fma(a0, bv2, acc02); acc03 = fma(a0, bv3, acc03);
+                    acc10 = fma(a1, bv0, acc10); acc11 = fma(a1, bv1, acc11);
+                    acc12 = fma(a1, bv2, acc12); acc13 = fma(a1, bv3, acc13);
+                    acc20 = fma(a2, bv0, acc20); acc21 = fma(a2, bv1, acc21);
+                    acc22 = fma(a2, bv2, acc22); acc23 = fma(a2, bv3, acc23);
+                    acc30 = fma(a3, bv0, acc30); acc31 = fma(a3, bv1, acc31);
+                    acc32 = fma(a3, bv2, acc32); acc33 = fma(a3, bv3, acc33);
                 }
                 barrier();
             }
 
-            uint m0 = m_base + ty * 2u;
-            uint m1 = m0 + 1u;
-            uint n0 = n_base + tx * 2u;
-            uint n1 = n0 + 1u;
-            float bias0 = (has_bias && n0 < C_out) ? b2[obias + n0] : 0.0;
-            float bias1 = (has_bias && n1 < C_out) ? b2[obias + n1] : 0.0;
+            uint m0 = m_base + r_off;
+            uint n0 = n_base + c_off;
+            float bv0 = (has_bias && n0 < C_out)      ? b2[obias + n0]      : 0.0;
+            float bv1 = (has_bias && n0 + 1u < C_out) ? b2[obias + n0 + 1u] : 0.0;
+            float bv2 = (has_bias && n0 + 2u < C_out) ? b2[obias + n0 + 2u] : 0.0;
+            float bv3 = (has_bias && n0 + 3u < C_out) ? b2[obias + n0 + 3u] : 0.0;
             if (m0 < M) {
-                if (n0 < C_out) b4[oout + m0 * C_out + n0] = acc00 + bias0;
-                if (n1 < C_out) b4[oout + m0 * C_out + n1] = acc01 + bias1;
+                uint ro = oout + m0 * C_out + n0;
+                if (n0 < C_out) b4[ro] = acc00 + bv0;
+                if (n0 + 1u < C_out) b4[ro + 1u] = acc01 + bv1;
+                if (n0 + 2u < C_out) b4[ro + 2u] = acc02 + bv2;
+                if (n0 + 3u < C_out) b4[ro + 3u] = acc03 + bv3;
             }
-            if (m1 < M) {
-                if (n0 < C_out) b4[oout + m1 * C_out + n0] = acc10 + bias0;
-                if (n1 < C_out) b4[oout + m1 * C_out + n1] = acc11 + bias1;
+            if (m0 + 1u < M) {
+                uint ro = oout + (m0 + 1u) * C_out + n0;
+                if (n0 < C_out) b4[ro] = acc10 + bv0;
+                if (n0 + 1u < C_out) b4[ro + 1u] = acc11 + bv1;
+                if (n0 + 2u < C_out) b4[ro + 2u] = acc12 + bv2;
+                if (n0 + 3u < C_out) b4[ro + 3u] = acc13 + bv3;
+            }
+            if (m0 + 2u < M) {
+                uint ro = oout + (m0 + 2u) * C_out + n0;
+                if (n0 < C_out) b4[ro] = acc20 + bv0;
+                if (n0 + 1u < C_out) b4[ro + 1u] = acc21 + bv1;
+                if (n0 + 2u < C_out) b4[ro + 2u] = acc22 + bv2;
+                if (n0 + 3u < C_out) b4[ro + 3u] = acc23 + bv3;
+            }
+            if (m0 + 3u < M) {
+                uint ro = oout + (m0 + 3u) * C_out + n0;
+                if (n0 < C_out) b4[ro] = acc30 + bv0;
+                if (n0 + 1u < C_out) b4[ro + 1u] = acc31 + bv1;
+                if (n0 + 2u < C_out) b4[ro + 2u] = acc32 + bv2;
+                if (n0 + 3u < C_out) b4[ro + 3u] = acc33 + bv3;
+            }
+        }
+        barrier();
+    }
+}
+
+// --- 5. Fused SwiGLU: out = silu(gate) * up ---
+
+void run_swiglu(VkOpSpec sp) {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * WG_SIZE;
+    uint n = sp.count.x;
+    uint og = sp.dims[0].x >> 2u;
+    uint ou = sp.dims[1].x >> 2u;
+    uint oo = sp.dims[4].x >> 2u;
+    for (uint i = gid; i < n; i += stride) {
+        float g = b0[og + i];
+        b4[oo + i] = (g * heme_sigmoid(g)) * b1[ou + i];
+    }
+}
+
+// --- 6. Fused Bias + Activation: out[r, c] = act(x[r, c] + bias[c]) ---
+
+void run_bias_act(VkOpSpec sp) {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * WG_SIZE;
+    uint n = sp.count.x;
+    uint cols = sp.cols.x;
+    uint act = sp.aux;
+    uint ox = sp.dims[0].x >> 2u;
+    uint ob = sp.dims[1].x >> 2u;
+    uint oo = sp.dims[4].x >> 2u;
+    for (uint i = gid; i < n; i += stride) {
+        float v = b0[ox + i] + b1[ob + (i % cols)];
+        b4[oo + i] = apply_fused_act(act, v);
+    }
+}
+
+// --- 7. Fused LayerNorm Backward dX (single pass, 2 barriers instead of 17 dispatches) ---
+// b0 = dY, b1 = gamma, b2 = norm_x, b3 = dev (per row), b4 = dX, b5 = scale1, b6 = scale2
+void run_layernorm_bwd_dx(VkOpSpec sp) {
+    uint tid = gl_LocalInvocationID.x;
+    uint rows = sp.rows.x;
+    uint cols = sp.cols.x;
+    uint ody = sp.dims[0].x >> 2u;
+    uint ogam = sp.dims[1].x >> 2u;
+    uint onorm = sp.dims[2].x >> 2u;
+    uint odev = sp.dims[3].x >> 2u;
+    uint odx = sp.dims[4].x >> 2u;
+    uint os1 = sp.dims[5].x >> 2u;
+    uint os2 = sp.dims[6].x >> 2u;
+    float s1_scale = b6[os2];
+    float s2_scale = b5[os1];
+
+    if (cols <= 2048u) {
+        uint n_iters = (cols + WG_SIZE - 1u) >> 8u;
+        for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+            uint base = row * cols;
+            float inv_dev = 1.0 / b3[odev + row];
+            float dg[8];
+            float xn[8];
+            float s1 = 0.0;
+            float s2 = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float g = b0[ody + idx] * b1[ogam + j];
+                    float n = b2[onorm + idx];
+                    dg[k] = g;
+                    xn[k] = n;
+                    s1 += g;
+                    s2 += g * n;
+                }
+            }
+            vec2 sums = wg_sum2_f32(s1, s2);
+            float m1 = sums.x * s1_scale;
+            float m2 = sums.y * s2_scale;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    b4[odx + base + j] = (dg[k] - m1 - xn[k] * m2) * inv_dev;
+                }
+            }
+        }
+        return;
+    }
+
+    for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+        uint base = row * cols;
+        float inv_dev = 1.0 / b3[odev + row];
+        float s1 = 0.0;
+        float s2 = 0.0;
+        for (uint j = tid; j < cols; j += WG_SIZE) {
+            uint idx = base + j;
+            float g = b0[ody + idx] * b1[ogam + j];
+            s1 += g;
+            s2 += g * b2[onorm + idx];
+        }
+        vec2 sums = wg_sum2_f32(s1, s2);
+        float m1 = sums.x * s1_scale;
+        float m2 = sums.y * s2_scale;
+        for (uint j = tid; j < cols; j += WG_SIZE) {
+            uint idx = base + j;
+            float g = b0[ody + idx] * b1[ogam + j];
+            b4[odx + idx] = (g - m1 - b2[onorm + idx] * m2) * inv_dev;
+        }
+    }
+}
+
+// --- 8. Fused RMSNorm Backward dX ---
+// b0 = dY, b1 = gamma, b2 = norm_x, b3 = inv_rms (per row), b4 = dX, b5 = coeff1, b6 = coeff2
+void run_rmsnorm_bwd_dx(VkOpSpec sp) {
+    uint tid = gl_LocalInvocationID.x;
+    uint rows = sp.rows.x;
+    uint cols = sp.cols.x;
+    uint ody = sp.dims[0].x >> 2u;
+    uint ogam = sp.dims[1].x >> 2u;
+    uint onorm = sp.dims[2].x >> 2u;
+    uint oir = sp.dims[3].x >> 2u;
+    uint odx = sp.dims[4].x >> 2u;
+    uint oc1 = sp.dims[5].x >> 2u;
+    uint oc2 = sp.dims[6].x >> 2u;
+    float scale_m2 = 2.0 * b5[oc1] * b6[oc2];
+
+    if (cols <= 2048u) {
+        uint n_iters = (cols + WG_SIZE - 1u) >> 8u;
+        for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+            uint base = row * cols;
+            float ir = b3[oir + row];
+            float dg[8];
+            float xn[8];
+            float dot = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float g = b0[ody + idx] * b1[ogam + j];
+                    float n = b2[onorm + idx];
+                    dg[k] = g;
+                    xn[k] = n;
+                    dot += g * n;
+                }
+            }
+            float m2 = wg_sum_f32(dot) * scale_m2;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    b4[odx + base + j] = (dg[k] + xn[k] * m2) * ir;
+                }
+            }
+        }
+        return;
+    }
+
+    for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+        uint base = row * cols;
+        float ir = b3[oir + row];
+        float dot = 0.0;
+        for (uint j = tid; j < cols; j += WG_SIZE) {
+            uint idx = base + j;
+            dot += (b0[ody + idx] * b1[ogam + j]) * b2[onorm + idx];
+        }
+        float m2 = wg_sum_f32(dot) * scale_m2;
+        for (uint j = tid; j < cols; j += WG_SIZE) {
+            uint idx = base + j;
+            b4[odx + idx] = (b0[ody + idx] * b1[ogam + j] + b2[onorm + idx] * m2) * ir;
+        }
+    }
+}
+
+// --- 9. Fused Softmax Backward: dX = (dP * P - P * sum(dP * P)) * scale ---
+// b0 = dP, b1 = P (probs), b2 = scale (if aux & 1), b4 = dX
+void run_softmax_bwd(VkOpSpec sp) {
+    uint tid = gl_LocalInvocationID.x;
+    uint rows = sp.rows.x;
+    uint cols = sp.cols.x;
+    bool has_scale = (sp.aux & 1u) != 0u;
+    uint ody = sp.dims[0].x >> 2u;
+    uint oy = sp.dims[1].x >> 2u;
+    uint osc = sp.dims[2].x >> 2u;
+    uint odx = sp.dims[4].x >> 2u;
+    float sc = has_scale ? b2[osc] : 1.0;
+
+    if (cols <= 2048u) {
+        uint n_iters = (cols + WG_SIZE - 1u) >> 8u;
+        for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+            uint base = row * cols;
+            float gp_v[8];
+            float y_v[8];
+            float dot = 0.0;
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    uint idx = base + j;
+                    float y = b1[oy + idx];
+                    float gp = b0[ody + idx] * y;
+                    gp_v[k] = gp;
+                    y_v[k] = y;
+                    dot += gp;
+                }
+            }
+            float s = wg_sum_f32(dot);
+            for (uint k = 0u; k < n_iters; ++k) {
+                uint j = tid + (k << 8u);
+                if (j < cols) {
+                    b4[odx + base + j] = (gp_v[k] - y_v[k] * s) * sc;
+                }
+            }
+        }
+        return;
+    }
+
+    for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+        uint base = row * cols;
+        float dot = 0.0;
+        for (uint j = tid; j < cols; j += WG_SIZE) {
+            uint idx = base + j;
+            dot += b0[ody + idx] * b1[oy + idx];
+        }
+        float s = wg_sum_f32(dot);
+        for (uint j = tid; j < cols; j += WG_SIZE) {
+            uint idx = base + j;
+            float y = b1[oy + idx];
+            b4[odx + idx] = (b0[ody + idx] * y - y * s) * sc;
+        }
+    }
+}
+
+// --- 11. Fused Norm Backward dGamma (+ optional dBeta) coalesced 32x8 column reduction ---
+// b0 = dY, b1 = norm, b4 = dGamma, b5 = dBeta (if aux & 1)
+void run_norm_bwd_dgb(VkOpSpec sp) {
+    uint tid = gl_LocalInvocationID.x;
+    uint lx = tid & 31u; // 0..31 contiguous cols
+    uint ly = tid >> 5u; // 0..7 vertical rows
+    uint rows = sp.rows.x;
+    uint cols = sp.cols.x;
+    bool has_beta = (sp.aux & 1u) != 0u;
+    uint ody = sp.dims[0].x >> 2u;
+    uint onorm = sp.dims[1].x >> 2u;
+    uint odg = sp.dims[4].x >> 2u;
+    uint odb = sp.dims[5].x >> 2u;
+
+    for (uint c_base = gl_WorkGroupID.x * 32u; c_base < cols;
+         c_base += gl_NumWorkGroups.x * 32u) {
+        uint c = c_base + lx;
+        bool in_c = (c < cols);
+        float sg = 0.0;
+        float sb = 0.0;
+        if (in_c) {
+            uint r = ly;
+            uint s8 = 8u * cols;
+            uint s16 = 16u * cols;
+            uint s24 = 24u * cols;
+            uint p = r * cols + c;
+            for (; r + 24u < rows; r += 32u) {
+                float d0 = b0[ody + p];
+                float d1 = b0[ody + p + s8];
+                float d2 = b0[ody + p + s16];
+                float d3 = b0[ody + p + s24];
+                sg = fma(d0, b1[onorm + p], sg);
+                sg = fma(d1, b1[onorm + p + s8], sg);
+                sg = fma(d2, b1[onorm + p + s16], sg);
+                sg = fma(d3, b1[onorm + p + s24], sg);
+                sb += (d0 + d1) + (d2 + d3);
+                p += 32u * cols;
+            }
+            for (; r < rows; r += 8u) {
+                float d0 = b0[ody + p];
+                sg = fma(d0, b1[onorm + p], sg);
+                sb += d0;
+                p += s8;
+            }
+        }
+        sA_conv[ly][lx] = sg;
+        sA_conv[ly + 8u][lx] = sb;
+        barrier();
+        if (ly == 0u && in_c) {
+            vec2 tg = vec2(0.0, 0.0);
+            vec2 tb = vec2(0.0, 0.0);
+            for (uint k = 0u; k < 8u; ++k) {
+                tg = ds_add_f(tg, sA_conv[k][lx]);
+                tb = ds_add_f(tb, sA_conv[k + 8u][lx]);
+            }
+            b4[odg + c] = ds_to_float(tg);
+            if (has_beta) b5[odb + c] = ds_to_float(tb);
+        }
+        barrier();
+    }
+}
+
+// --- 10. Bank-conflict-free 32x32 Shared-Memory Tiled Transpose [B, src_rows, src_cols] -> [B, src_cols, src_rows] ---
+void run_transpose_tiled(VkOpSpec sp) {
+    uint tid = gl_LocalInvocationID.x;
+    uint lx = tid & 31u; // 0..31
+    uint ly = tid >> 5u; // 0..7
+    uint batches = sp.inner.x;
+    uint dst_rows = sp.rows.x; // == src_cols
+    uint dst_cols = sp.cols.x; // == src_rows
+    uint mat_elems = dst_rows * dst_cols;
+    uint ox = sp.dims[0].x >> 2u;
+    uint oo = sp.dims[4].x >> 2u;
+
+    for (uint b = gl_WorkGroupID.z; b < batches; b += gl_NumWorkGroups.z) {
+        uint src_base = ox + b * mat_elems;
+        uint dst_base = oo + b * mat_elems;
+        for (uint dr_base = gl_WorkGroupID.y * 32u; dr_base < dst_rows;
+             dr_base += gl_NumWorkGroups.y * 32u) {
+            for (uint dc_base = gl_WorkGroupID.x * 32u; dc_base < dst_cols;
+                 dc_base += gl_NumWorkGroups.x * 32u) {
+                // Coalesced load from src[dc_base..+32, dr_base..+32] (row stride = dst_rows).
+                uint src_col = dr_base + lx;
+                for (uint p = 0u; p < 4u; ++p) {
+                    uint src_row = dc_base + ly + p * 8u;
+                    float v = (src_row < dst_cols && src_col < dst_rows)
+                        ? b0[src_base + src_row * dst_rows + src_col] : 0.0;
+                    // Store into sA_conv / sB_conv padded 32x33: rows 0..15 in sA_conv, 16..31 in sB_conv.
+                    uint tr = ly + p * 8u;
+                    if (tr < 16u) sA_conv[tr][lx] = v;
+                    else sB_conv[tr - 16u][lx] = v;
+                }
+                barrier();
+                // Coalesced store to dst[dr_base..+32, dc_base..+32] (row stride = dst_cols).
+                uint dst_col = dc_base + lx;
+                for (uint p = 0u; p < 4u; ++p) {
+                    uint dst_row = dr_base + ly + p * 8u;
+                    if (dst_row < dst_rows && dst_col < dst_cols) {
+                        uint tc = ly + p * 8u;
+                        float v = (lx < 16u) ? sA_conv[lx][tc] : sB_conv[lx - 16u][tc];
+                        b4[dst_base + dst_row * dst_cols + dst_col] = v;
+                    }
+                }
+                barrier();
             }
         }
     }
@@ -361,12 +977,30 @@ void run_conv2d_implicit(VkOpSpec sp) {
 void main() {
     VkOpSpec sp = specs[pc.spec_idx];
     if (sp.op == FUSED_LAYERNORM_FWD) {
-        run_layernorm_fwd(sp);
+        run_layernorm_fwd(sp, false);
+    } else if (sp.op == FUSED_RESIDUAL_LAYERNORM) {
+        run_layernorm_fwd(sp, true);
     } else if (sp.op == FUSED_RMSNORM_FWD) {
-        run_rmsnorm_fwd(sp);
+        run_rmsnorm_fwd(sp, false);
+    } else if (sp.op == FUSED_RESIDUAL_RMSNORM) {
+        run_rmsnorm_fwd(sp, true);
     } else if (sp.op == FUSED_SOFTMAX) {
         run_softmax_fused(sp);
     } else if (sp.op == FUSED_CONV2D_IMPLICIT) {
         run_conv2d_implicit(sp);
+    } else if (sp.op == FUSED_SWIGLU) {
+        run_swiglu(sp);
+    } else if (sp.op == FUSED_BIAS_ACT) {
+        run_bias_act(sp);
+    } else if (sp.op == FUSED_LAYERNORM_BWD_DX) {
+        run_layernorm_bwd_dx(sp);
+    } else if (sp.op == FUSED_RMSNORM_BWD_DX) {
+        run_rmsnorm_bwd_dx(sp);
+    } else if (sp.op == FUSED_SOFTMAX_BWD) {
+        run_softmax_bwd(sp);
+    } else if (sp.op == FUSED_TRANSPOSE) {
+        run_transpose_tiled(sp);
+    } else if (sp.op == FUSED_NORM_BWD_DGB) {
+        run_norm_bwd_dgb(sp);
     }
 }

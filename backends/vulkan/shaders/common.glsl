@@ -75,10 +75,33 @@ const uint OP_GROUPED_GEMM  = 93u;
 const uint OP_PAGED_ATTN    = 94u;
 
 // Fused shader sub-opcodes (fused.comp & optimizer.comp).
-const uint FUSED_LAYERNORM_FWD  = 1u;
-const uint FUSED_RMSNORM_FWD    = 2u;
-const uint FUSED_SOFTMAX        = 3u;
-const uint FUSED_CONV2D_IMPLICIT = 4u;
+const uint FUSED_LAYERNORM_FWD      = 1u;
+const uint FUSED_RMSNORM_FWD        = 2u;
+const uint FUSED_SOFTMAX            = 3u;
+const uint FUSED_CONV2D_IMPLICIT    = 4u;
+const uint FUSED_SWIGLU             = 5u;
+const uint FUSED_BIAS_ACT           = 6u;
+const uint FUSED_RESIDUAL_LAYERNORM = 7u;
+const uint FUSED_RESIDUAL_RMSNORM   = 8u;
+const uint FUSED_LAYERNORM_BWD_DX   = 9u;
+const uint FUSED_RMSNORM_BWD_DX     = 10u;
+const uint FUSED_SOFTMAX_BWD        = 11u;
+const uint FUSED_TRANSPOSE          = 12u;
+const uint FUSED_NORM_BWD_DGB       = 13u;
+
+// GEMM activation epilogue codes (packed in sp.aux bits 4..7).
+const uint GEMM_ACT_NONE    = 0u;
+const uint GEMM_ACT_RELU    = 1u;
+const uint GEMM_ACT_GELU    = 2u;
+const uint GEMM_ACT_SILU    = 3u;
+const uint GEMM_ACT_TANH    = 4u;
+const uint GEMM_ACT_SIGMOID = 5u;
+
+// Reduce shader sub-modes (sp.aux).
+const uint REDUCE_MODE_ROW        = 0u;
+const uint REDUCE_MODE_PARTIAL    = 1u;
+const uint REDUCE_MODE_FINISH     = 2u;
+const uint REDUCE_MODE_COL_TILED  = 3u;
 
 const uint OPT_ADAM_POWERS  = 1u;
 const uint OPT_ADAM         = 2u;
@@ -286,25 +309,7 @@ uint f32_to_f16_rne(float x) {
 }
 
 float f16_to_f32(uint h) {
-    uint sign = (h & 0x8000u) << 16u;
-    uint exp_u = (h >> 10u) & 0x1fu;
-    uint mant = h & 0x03ffu;
-    if (exp_u == 0u) {
-        if (mant == 0u) return uintBitsToFloat(sign);
-        uint m = mant;
-        int e = -14;
-        while ((m & 0x0400u) == 0u) {
-            m <<= 1u;
-            --e;
-        }
-        m &= 0x03ffu;
-        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | (m << 13u));
-    }
-    if (exp_u == 31u) {
-        if (mant == 0u) return uintBitsToFloat(sign | 0x7f800000u);
-        return uintBitsToFloat(sign | 0x7fc00000u | (mant << 13u));
-    }
-    return uintBitsToFloat(sign | ((exp_u + 112u) << 23u) | (mant << 13u));
+    return unpackHalf2x16(h & 0xffffu).x;
 }
 
 uint f32_to_f8_e4m3_rne(float x) {

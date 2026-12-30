@@ -10,11 +10,16 @@ pub linear struct Zero1DistributedSession {
     priv devices: Vec<i32>
     priv plan: Plan
     priv loss: heme.Node
+    priv loss_slot: u64
     priv param_nodes: Vec<heme.Node>
-    priv grad_nodes: Vec<heme.Node>
+    priv param_slots: Vec<u64>
+    priv grad_slots: Vec<u64>
     priv param_elems: Vec<u64>
-    priv aux_updates: Vec<heme.Update>
-    priv rng_counters: Vec<heme.Node>
+    priv aux_src_slots: Vec<u64>
+    priv aux_tgt_slots: Vec<u64>
+    priv aux_elems: Vec<u64>
+    priv aux_buckets: Vec<Vec<u64>>
+    priv rng_slots: Vec<u64>
     priv mode_node: Option<heme.Node>
     priv accum: HostAccum
     priv ready: Vec<u64>
@@ -46,14 +51,31 @@ pub fn Zero1DistributedSession.open(
         collect_grad_targets(mut g, gradients, true)?
     let world = devices.len()
     let loss_sink = ensure_sink(mut g, loss)?
-    let param_elems = [heme.elements(t.shape())? for t in init_params]
+    let param_elems = [t.numel() for t in init_params]
     let plan = compile_plan(g, options)?
     let handles = open_replicas(g, plan, path, devices, options)?
+    plan.ops = []
     let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
     errdefer {
         close_surrogate_opts(opts)
         close_handles(handles)
     }
+
+    let loss_slot = slot(plan, loss_sink)
+    let param_slots = [slot(plan, n) for n in param_nodes]
+    let grad_slots = [slot(plan, n) for n in grad_nodes]
+    let aux_src_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
+    let aux_tgt_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
+    let aux_elems: Vec<u64> = Vec.with_capacity(aux_updates.len())
+    for u in aux_updates {
+        let sb = plan_lookup(plan, u.source)?
+        let tb = plan_lookup(plan, u.target)?
+        aux_src_slots.push(sb.slot)
+        aux_tgt_slots.push(tb.slot)
+        aux_elems.push(sb.numel)
+    }
+    let aux_buckets = partition_slot_buckets_elems(aux_src_slots, aux_elems, PG_DEFAULT_BUCKET_BYTES)
+    let rng_slots = [slot(plan, n) for n in rng_counters]
 
     // Partition parameters round-robin across ranks: parameter `pi` is owned by rank `pi % world`.
     let n_params = param_nodes.len()
@@ -100,11 +122,16 @@ pub fn Zero1DistributedSession.open(
         devices: devices.to_vec(),
         plan,
         loss: loss_sink,
+        loss_slot,
         param_nodes,
-        grad_nodes,
+        param_slots,
+        grad_slots,
         param_elems,
-        aux_updates,
-        rng_counters,
+        aux_src_slots,
+        aux_tgt_slots,
+        aux_elems,
+        aux_buckets,
+        rng_slots,
         mode_node: g.mode_node(),
         accum: host_accum_new(config, param_elems),
         ready: Vec.filled(world, 0u64),
@@ -160,42 +187,38 @@ pub fn Zero1DistributedSession.assign_all(
     }
 }
 
-priv fn zero1_reduce_scatter_grads(
-    s: Zero1DistributedSession,
-) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
-    let grad_slots = [slot(s.plan, n) for n in s.grad_nodes]
-    reduce_scatter_sharded_grads(
-        s.comm_buf, s.handles, grad_slots, s.param_elems, s.param_owner, s.param_shard_offset,
-    )?
-}
-
 priv fn zero1_reduce_aux_and_rng(
     s: Zero1DistributedSession,
 ) -> ReplicaAuxRng needs { Native } fails { Error, heme.Error } {
-    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_updates.len())
-    let aux_target_slots: Vec<u64> = Vec.with_capacity(s.aux_updates.len())
-    for u in s.aux_updates {
-        let sstep = plan_lookup(s.plan, u.source)?
-        let tstep = plan_lookup(s.plan, u.target)?
-        aux_bufs.push(allreduce_slot_to_host(s.handles, sstep.slot, heme.elements(sstep.shape)?)?)
-        aux_target_slots.push(tstep.slot)
+    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_slots.len())
+    if !s.aux_src_slots.is_empty() {
+        bucketed_allreduce_prepartitioned(
+            s.handles, s.aux_src_slots, s.aux_elems, s.aux_buckets, .Mean,
+        )?
+        for i in 0..s.aux_src_slots.len() {
+            aux_bufs.push(read_slot_vec(s.handles[0], s.aux_src_slots[i], s.aux_elems[i])?)
+        }
+        check_grads_finite(aux_bufs)?
     }
-    check_grads_finite(aux_bufs)?
 
-    let rng_slots = [slot(s.plan, n) for n in s.rng_counters]
     let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
-    if !rng_slots.is_empty() {
+    if !s.rng_slots.is_empty() {
         for h in s.handles {
-            next_rngs.push(read_next_rng_values(h, rng_slots)?)
+            next_rngs.push(read_next_rng_values(h, s.rng_slots)?)
         }
     }
-    ReplicaAuxRng { aux_bufs, aux_target_slots, rng_slots, next_rngs }
+    ReplicaAuxRng {
+        aux_bufs,
+        aux_target_slots: s.aux_tgt_slots.clone(),
+        rng_slots: s.rng_slots.clone(),
+        next_rngs,
+    }
 }
 
-priv fn zero1_prepare_and_stage(
+priv fn zero1_stage_grads(
     mut s: Zero1DistributedSession,
+    move grads: Vec<Vec<f32>>,
 ) -> Option<ReplicaAuxRng> needs { Native } fails { Error, heme.Error } {
-    let grads = zero1_reduce_scatter_grads(s)?
     let aux_rng = zero1_reduce_aux_and_rng(s)?
     let HostAccumResult { should_step, next_acc, step_grads } = host_accum_prepare(s.accum, move grads)?
     if !should_step {
@@ -203,14 +226,14 @@ priv fn zero1_prepare_and_stage(
         commit_replica_aux_and_rng(s.handles, aux_rng)?
         return .None
     }
-    for pi in 0..s.param_nodes.len() {
+    for pi in 0..s.param_slots.len() {
         let owner = s.param_owner[pi]
         check_status(Native.write(s.opts[owner].handle, s.grad_opt_slot[pi], step_grads[pi]))?
     }
     .Some(move aux_rng)
 }
 
-priv fn zero1_finish_step(
+priv fn zero1_finish_step_seq(
     mut s: Zero1DistributedSession,
     aux_rng: ReplicaAuxRng,
 ) needs { Native } fails { Error, heme.Error } {
@@ -219,12 +242,27 @@ priv fn zero1_finish_step(
     let gathered = allgather_sharded_params(
         s.comm_buf, s.opts, s.param_elems, s.param_owner, s.param_opt_slot, s.param_shard_offset,
     )?
-    for pi in 0..s.param_nodes.len() {
-        let pstep = plan_lookup(s.plan, s.param_nodes[pi])?
+    for pi in 0..s.param_slots.len() {
         let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
         let len = s.param_elems[pi]
-        broadcast_to_handles(s.handles, pstep.slot, gathered.view_of()[base..base + len])?
+        broadcast_to_handles(s.handles, s.param_slots[pi], gathered.view_of()[base..base + len])?
     }
+    commit_replica_aux_and_rng(s.handles, aux_rng)?
+}
+
+priv fn zero1_finish_step_par(
+    mut s: Zero1DistributedSession,
+    aux_rng: ReplicaAuxRng,
+) needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    host_accum_reset(mut s.accum)
+    let shard_len = s.comm_buf.shard_elems
+    let gathered = allgather_sharded_params(
+        s.comm_buf, s.opts, s.param_elems, s.param_owner, s.param_opt_slot, s.param_shard_offset,
+    )?
+    par_broadcast_sharded_params(
+        s.handles, s.param_slots, s.param_elems, s.param_owner, s.param_shard_offset,
+        shard_len, gathered,
+    )?
     commit_replica_aux_and_rng(s.handles, aux_rng)?
 }
 
@@ -235,10 +273,13 @@ pub fn Zero1DistributedSession.train_step(
     mut s: Zero1DistributedSession,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
     reset_ready(mut s.ready.view_of_mut())
-    let mean_loss = seq_forward_mean_loss(s.handles, s.plan.count, slot(s.plan, s.loss))?
-    let .Some(aux_rng) = zero1_prepare_and_stage(mut s)? else { return mean_loss }
-    step_multi_opt_seq(s.opts)?
-    zero1_finish_step(mut s, aux_rng)?
+    let mean_loss = seq_forward_mean_loss(s.handles, s.plan.count, s.loss_slot)?
+    let grads = reduce_scatter_sharded_grads(
+        s.comm_buf, s.handles, s.grad_slots, s.param_elems, s.param_owner, s.param_shard_offset,
+    )?
+    let .Some(aux_rng) = zero1_stage_grads(mut s, move grads)? else { return mean_loss }
+    step_multi_opt_seq(mut s.opts.view_of_mut())?
+    zero1_finish_step_seq(mut s, aux_rng)?
     mean_loss
 }
 
@@ -248,10 +289,13 @@ pub fn Zero1DistributedSession.train_step_parallel(
     mut s: Zero1DistributedSession,
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
     reset_ready(mut s.ready.view_of_mut())
-    let mean_loss = par_forward_mean_loss(s.handles, s.plan.count, slot(s.plan, s.loss))?
-    let .Some(aux_rng) = zero1_prepare_and_stage(mut s)? else { return mean_loss }
-    step_multi_opt_par(s.opts)?
-    zero1_finish_step(mut s, aux_rng)?
+    let mean_loss = par_forward_mean_loss(s.handles, s.plan.count, s.loss_slot)?
+    let grads = reduce_scatter_sharded_grads_par(
+        s.comm_buf, s.handles, s.grad_slots, s.param_elems, s.param_owner, s.param_shard_offset,
+    )?
+    let .Some(aux_rng) = zero1_stage_grads(mut s, move grads)? else { return mean_loss }
+    step_multi_opt_par(mut s.opts.view_of_mut())?
+    zero1_finish_step_par(mut s, aux_rng)?
     mean_loss
 }
 

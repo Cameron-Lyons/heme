@@ -29,10 +29,12 @@ priv struct FsdpUnit {
     priv plan: Plan
     priv input_slot: Option<u64>
     priv input_shape: Vec<u64>
+    priv input_elems: u64
     priv target_slot: Option<u64>
     priv target_shape: Vec<u64>
     priv output_slot: Option<u64>
     priv output_shape: Vec<u64>
+    priv output_elems: u64
     priv output_prefix: u64
     priv fwd_prefix: u64
     priv loss_slot: Option<u64>
@@ -52,6 +54,7 @@ priv struct FsdpUnit {
     // Synchronized auxiliary model buffers (e.g. BatchNorm running stats).
     priv aux_source_slots: Vec<u64>
     priv aux_elems: Vec<u64>
+    priv aux_buckets: Vec<Vec<u64>>
     priv aux_state: Vec<Vec<f32>>
     // Per-rank Dropout RNG counters (`rng_state[rank][ri]`).
     priv rng_nodes: Vec<heme.Node>
@@ -124,13 +127,16 @@ priv fn fsdp_build_unit(
 
     let param_slots = [slot(raw_plan, p) for p in param_nodes]
     let grad_slots = [slot(raw_plan, gn) for gn in grad_nodes]
-    let param_elems = [heme.elements(t.shape())? for t in init_params]
+    let param_elems = [t.numel() for t in init_params]
     let total_param_bytes: u64 = 0
     for e in param_elems { total_param_bytes += e * 4 }
 
     let aux_target_slots = [slot(raw_plan, u.target) for u in aux_updates]
     let aux_source_slots = [slot(raw_plan, u.source) for u in aux_updates]
-    let aux_elems = [heme.elements(plan_lookup(raw_plan, u.source)?.shape)? for u in aux_updates]
+    let aux_elems = [plan_lookup(raw_plan, u.source)?.numel for u in aux_updates]
+    let aux_buckets = partition_slot_buckets_elems(
+        aux_source_slots, aux_elems, PG_DEFAULT_BUCKET_BYTES,
+    )
     let aux_state: Vec<Vec<f32>> = Vec.with_capacity(aux_updates.len())
     for u in aux_updates {
         aux_state.push(g.read(u.target)?.data().to_vec())
@@ -202,20 +208,46 @@ priv fn fsdp_build_unit(
         }
     }
 
-    let baked_ops = dist_bake_plan_ops(g, raw_plan, skip_slots)?
+    let Plan {
+        nodes: raw_nodes,
+        shape_pool: raw_shapes,
+        op_labels: raw_labels,
+        node_names: raw_names,
+        count: raw_count,
+        ops: raw_ops,
+        cf_entries: raw_cf,
+    } = move raw_plan
+    let baked_ops = dist_bake_plan_ops(g, move raw_ops, skip_slots)?
     let plan = Plan {
-        nodes: raw_plan.nodes,
-        count: raw_plan.count,
+        nodes: move raw_nodes,
+        shape_pool: move raw_shapes,
+        op_labels: move raw_labels,
+        node_names: move raw_names,
+        count: raw_count,
         ops: move baked_ops,
-        cf_entries: raw_plan.cf_entries,
+        cf_entries: move raw_cf,
     }
 
     let input_slot = opt_slot(plan, ep.input)
-    let input_shape = if ep.input is .Some(n) { g.shape(n)?.to_vec() } else { [] }
+    let (input_shape, input_elems): (Vec<u64>, u64) = if ep.input is .Some(n) {
+        let b = plan_lookup(plan, n)?
+        (plan_shape(plan, b).to_vec(), b.numel)
+    } else {
+        ([], 0)
+    }
     let target_slot = opt_slot(plan, ep.target)
-    let target_shape = if ep.target is .Some(n) { g.shape(n)?.to_vec() } else { [] }
+    let target_shape = if ep.target is .Some(n) {
+        plan_shape(plan, plan_lookup(plan, n)?).to_vec()
+    } else {
+        []
+    }
     let output_slot = opt_slot(plan, ep.output)
-    let output_shape = if ep.output is .Some(n) { g.shape(n)?.to_vec() } else { [] }
+    let (output_shape, output_elems): (Vec<u64>, u64) = if ep.output is .Some(n) {
+        let b = plan_lookup(plan, n)?
+        (plan_shape(plan, b).to_vec(), b.numel)
+    } else {
+        ([], 0)
+    }
     let loss_slot = opt_slot(plan, ep.loss)
     let grad_out_slot = opt_slot(plan, ep.grad_out)
     let grad_in_slot = opt_slot(plan, ep.grad_in)
@@ -227,10 +259,12 @@ priv fn fsdp_build_unit(
         plan,
         input_slot,
         input_shape,
+        input_elems,
         target_slot,
         target_shape,
         output_slot,
         output_shape,
+        output_elems,
         output_prefix,
         fwd_prefix,
         loss_slot,
@@ -248,6 +282,7 @@ priv fn fsdp_build_unit(
         total_param_bytes,
         aux_source_slots,
         aux_elems,
+        aux_buckets,
         aux_state,
         rng_nodes: rng_counters,
         rng_slots,
@@ -638,7 +673,7 @@ pub fn FsdpSession.set_unit_hyperparam(
 ) fails { heme.Error } {
     if unit_idx >= s.units.len() { fail heme.Error.OutOfBounds { axis: 0, index: unit_idx } }
     let step = plan_lookup(s.units[unit_idx].plan, node)?
-    if !step.shape.is_empty() { fail heme.Error.NotScalar }
+    if step.shape_len != 0 { fail heme.Error.NotScalar }
     if !(step.leaf is .Some(.Data)) { fail heme.Error.ReadOnly }
     if !value.is_finite() { fail heme.Error.InvalidHyperparameter }
     let s_id = step.slot
@@ -690,6 +725,67 @@ priv fn fsdp_reduce_scatter_unit_grads(
     )?
 }
 
+priv fn fsdp_materialize_one_handle(
+    s: FsdpSession,
+    unit: FsdpUnit,
+    r: u64,
+    gathered_params: [f32],
+    override_input: Option<[Vec<f32>]>,
+    override_target: Option<[Vec<f32>]>,
+    override_grad_out: Option<[Vec<f32>]>,
+) -> u64 needs { Native } fails { Error } {
+    let h = open_native(s.path, s.devices[r], unit.plan.count)?
+    errdefer Native.close(h)
+    apply_options(h, s.exec_options)?
+    for slot_id in 0..unit.plan.ops.len() {
+        let op = unit.plan.ops[slot_id]
+        if override_input is .Some(in_vecs)
+            && unit.input_slot is .Some(is_slot)
+            && slot_id == is_slot {
+            check_status(Native.append(h, op.spec, in_vecs[r]))?
+            continue
+        }
+        if override_target is .Some(t_vecs)
+            && unit.target_slot is .Some(ts_slot)
+            && slot_id == ts_slot {
+            check_status(Native.append(h, op.spec, t_vecs[r]))?
+            continue
+        }
+        if override_grad_out is .Some(go_vecs)
+            && unit.grad_out_slot is .Some(go_slot)
+            && slot_id == go_slot {
+            check_status(Native.append(h, op.spec, go_vecs[r]))?
+            continue
+        }
+
+        let kind = unit.slot_kind[slot_id]
+        let idx = unit.slot_index[slot_id]
+        if kind == FSDP_SLOT_PARAM {
+            let base = unit.param_owner[idx] * unit.shard_elems + unit.param_shard_offset[idx]
+            let len = unit.param_elems[idx]
+            check_status(Native.append(h, op.spec, gathered_params[base..base + len]))?
+        } else if kind == FSDP_SLOT_AUX {
+            check_status(Native.append(h, op.spec, unit.aux_state[idx]))?
+        } else if kind == FSDP_SLOT_RNG {
+            let scalar: [f32; 1] = [unit.rng_state[r][idx]]
+            check_status(Native.append(h, op.spec, scalar))?
+        } else if kind == FSDP_SLOT_MODE {
+            let scalar: [f32; 1] = [if s.training_mode { 1.0 } else { 0.0 }]
+            check_status(Native.append(h, op.spec, scalar))?
+        } else if kind == FSDP_SLOT_LEAF {
+            let lf = unit.non_param_leaves[idx]
+            if lf.is_typed {
+                check_status(Native.append_typed(h, op.spec, lf.byte_shards[r]))?
+            } else {
+                check_status(Native.append(h, op.spec, lf.f32_shards[r]))?
+            }
+        } else {
+            append_baked_op(h, op)?
+        }
+    }
+    h
+}
+
 // Materializes ephemeral device handles for ONE FSDP unit using its freshly AllGathered params.
 // Callers MUST pair with `defer close_handles(handles)` so unowned full params are freed right away.
 priv fn fsdp_materialize_unit_handles(
@@ -703,58 +799,44 @@ priv fn fsdp_materialize_unit_handles(
     let world = s.devices.len()
     let handles: Vec<u64> = Vec.with_capacity(world)
     errdefer close_handles(handles)
-
     for r in 0..world {
-        let h = open_native(s.path, s.devices[r], unit.plan.count)?
-        handles.push(h)
-        apply_options(h, s.exec_options)?
-        for slot_id in 0..unit.plan.ops.len() {
-            let op = unit.plan.ops[slot_id]
-            if override_input is .Some(in_vecs)
-                && unit.input_slot is .Some(is_slot)
-                && slot_id == is_slot {
-                check_status(Native.append(h, op.spec, in_vecs[r]))?
-                continue
-            }
-            if override_target is .Some(t_vecs)
-                && unit.target_slot is .Some(ts_slot)
-                && slot_id == ts_slot {
-                check_status(Native.append(h, op.spec, t_vecs[r]))?
-                continue
-            }
-            if override_grad_out is .Some(go_vecs)
-                && unit.grad_out_slot is .Some(go_slot)
-                && slot_id == go_slot {
-                check_status(Native.append(h, op.spec, go_vecs[r]))?
-                continue
-            }
+        handles.push(fsdp_materialize_one_handle(
+            s, unit, r, gathered_params, override_input, override_target, override_grad_out,
+        )?)
+    }
+    handles
+}
 
-            let kind = unit.slot_kind[slot_id]
-            let idx = unit.slot_index[slot_id]
-            if kind == FSDP_SLOT_PARAM {
-                let base = unit.param_owner[idx] * unit.shard_elems + unit.param_shard_offset[idx]
-                let len = unit.param_elems[idx]
-                check_status(Native.append(h, op.spec, gathered_params[base..base + len]))?
-            } else if kind == FSDP_SLOT_AUX {
-                check_status(Native.append(h, op.spec, unit.aux_state[idx]))?
-            } else if kind == FSDP_SLOT_RNG {
-                let scalar: [f32; 1] = [unit.rng_state[r][idx]]
-                check_status(Native.append(h, op.spec, scalar))?
-            } else if kind == FSDP_SLOT_MODE {
-                let scalar: [f32; 1] = [if s.training_mode { 1.0 } else { 0.0 }]
-                check_status(Native.append(h, op.spec, scalar))?
-            } else if kind == FSDP_SLOT_LEAF {
-                let lf = unit.non_param_leaves[idx]
-                if lf.is_typed {
-                    check_status(Native.append_typed(h, op.spec, lf.byte_shards[r]))?
-                } else {
-                    check_status(Native.append(h, op.spec, lf.f32_shards[r]))?
-                }
-            } else {
-                append_baked_op(h, op)?
-            }
+priv fn fsdp_materialize_unit_handles_par(
+    s: FsdpSession,
+    unit: FsdpUnit,
+    gathered_params: [f32],
+    override_input: Option<[Vec<f32>]>,
+    override_target: Option<[Vec<f32>]>,
+    override_grad_out: Option<[Vec<f32>]>,
+) -> Vec<u64> needs { Native, std.tasks.Tasks } fails { Error } {
+    let world = s.devices.len()
+    if world <= 1 || unit.plan.count < 256 {
+        return fsdp_materialize_unit_handles(
+            s, unit, gathered_params, override_input, override_target, override_grad_out,
+        )?
+    }
+    let results: Vec<Result<u64, Error>> = Vec.filled(world, .Ok(0))
+    std.tasks.par_for_chunks_mut(mut results.view_of_mut(), 1) { r, mut out =>
+        out[0] = try fsdp_materialize_one_handle(
+            s, unit, r, gathered_params, override_input, override_target, override_grad_out,
+        )
+    }
+    let handles: Vec<u64> = Vec.with_capacity(world)
+    errdefer close_handles(handles)
+    let first_err: Option<Error> = .None
+    for res in results {
+        match res {
+            .Ok(h) => { if h != 0 { handles.push(h) } }
+            .Err(e) => { if first_err.is_none() { first_err = .Some(e) } }
         }
     }
+    if first_err is .Some(e) { fail e }
     handles
 }
 
@@ -780,9 +862,13 @@ priv fn fsdp_reduce_unit_aux(
     unit_handles: [u64],
 ) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
     let aux_vals: Vec<Vec<f32>> = Vec.with_capacity(unit.aux_source_slots.len())
+    if unit.aux_source_slots.is_empty() { return aux_vals }
+    bucketed_allreduce_prepartitioned(
+        unit_handles, unit.aux_source_slots, unit.aux_elems, unit.aux_buckets, .Mean,
+    )?
     for ai in 0..unit.aux_source_slots.len() {
-        aux_vals.push(allreduce_slot_to_host(
-            unit_handles, unit.aux_source_slots[ai], unit.aux_elems[ai],
+        aux_vals.push(read_slot_vec(
+            unit_handles[0], unit.aux_source_slots[ai], unit.aux_elems[ai],
         )?)
     }
     check_grads_finite(aux_vals)?
@@ -856,9 +942,9 @@ priv fn fsdp_forward_read_par(
 ) -> Vec<Vec<f32>> needs { Native, std.tasks.Tasks } fails { Error } {
     let raw = par_forward_read_replicas(handles, prefix, out_slot, n)
     let out: Vec<Vec<f32>> = Vec.with_capacity(handles.len())
-    for r in 0..handles.len() {
-        check_status(raw[r].rc)?
-        out.push(raw[r].values.clone())
+    for item in move raw {
+        check_status(item.rc)?
+        out.push(move item.values)
     }
     out
 }
@@ -866,14 +952,15 @@ priv fn fsdp_forward_read_par(
 priv fn fsdp_forward_shards_core(
     s: FsdpSession,
     output: heme.Node,
+    materialize: (FsdpSession, FsdpUnit, [f32]) -> Vec<u64> fails E,
     run_read: ([u64], u64, u64, u64) -> Vec<Vec<f32>> fails E,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error, E } {
     if s.units.len() != 1 { fail Error.InvalidPlan }
     let step = plan_lookup(s.units[0].plan, output)?
-    let shape = step.shape.clone()
-    let n = heme.elements(shape)?
+    let shape = plan_shape(s.units[0].plan, step)
+    let n = step.numel
     let gathered = fsdp_allgather_unit_params(s, s.units[0])?
-    let handles = fsdp_materialize_unit_handles(s, s.units[0], gathered, .None, .None, .None)?
+    let handles = materialize(s, s.units[0], gathered)?
     defer close_handles(handles)
     let vecs = run_read(handles, step.prefix, step.slot, n)?
     let results: Vec<heme.Tensor> = Vec.with_capacity(vecs.len())
@@ -887,7 +974,11 @@ pub fn FsdpSession.forward_shards(
     mut s: FsdpSession,
     output: heme.Node,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    fsdp_forward_shards_core(s, output) { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? }?
+    fsdp_forward_shards_core(
+        s, output,
+        { fs, u, g => fsdp_materialize_unit_handles(fs, u, g, .None, .None, .None)? },
+        { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? },
+    )?
 }
 
 /// Runs whole-graph forward inference up to `output` concurrently across all ranks via `Tasks`.
@@ -895,20 +986,39 @@ pub fn FsdpSession.forward_shards_parallel(
     mut s: FsdpSession,
     output: heme.Node,
 ) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    fsdp_forward_shards_core(s, output) { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? }?
+    fsdp_forward_shards_core(
+        s, output,
+        { fs, u, g => fsdp_materialize_unit_handles_par(fs, u, g, .None, .None, .None)? },
+        { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? },
+    )?
 }
 
 priv fn fsdp_whole_bwd_core(
     s: FsdpSession,
+    materialize: (FsdpSession, FsdpUnit, [f32]) -> Vec<u64> fails E,
     run_loss: ([u64], u64, u64) -> f32 fails E,
+    reduce_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
 ) -> FsdpStepCollect needs { Native } fails { Error, heme.Error, E } {
     let unit = s.units[0]
     let .Some(loss_slot) = unit.loss_slot else { fail Error.InvalidPlan }
-    let gathered = fsdp_allgather_unit_params(s, unit)?
-    let handles = fsdp_materialize_unit_handles(s, unit, gathered, .None, .None, .None)?
+    let comm_buf = open_flat_collective_buf(s.path, s.devices, unit.shard_elems)?
+    defer close_flat_collective_buf(comm_buf)
+    let gathered: Vec<f32> = if unit.param_nodes.is_empty() {
+        []
+    } else {
+        allgather_sharded_params(
+            comm_buf, s.opts, unit.param_elems, unit.param_owner,
+            unit.param_opt_slot, unit.param_shard_offset,
+        )?
+    }
+    let handles = materialize(s, unit, gathered)?
     defer close_handles(handles)
     let mean_loss = run_loss(handles, unit.plan.count, loss_slot)?
-    let grads = fsdp_reduce_scatter_unit_grads(s, unit, handles)?
+    let grads: Vec<Vec<f32>> = if unit.param_nodes.is_empty() {
+        []
+    } else {
+        reduce_grads(comm_buf, handles, unit)?
+    }
     let aux_vals = fsdp_reduce_unit_aux(unit, handles)?
     let next_rngs = fsdp_compute_next_rngs(unit)?
     FsdpStepCollect {
@@ -922,13 +1032,13 @@ priv fn fsdp_whole_bwd_core(
 priv fn fsdp_finish_train(
     mut s: FsdpSession,
     move collected: FsdpStepCollect,
-    step_opts: ([SurrogateOpt]) -> () fails E,
+    step_opts: (mut [SurrogateOpt]) -> () fails E,
 ) -> f32 needs { Native } fails { Error, heme.Error, E } {
     let mean_loss = collected.mean_loss
     let .Some((unit_aux, unit_next_rngs)) = fsdp_stage_and_check_accum(mut s, move collected)? else {
         return mean_loss
     }
-    step_opts(s.opts)?
+    step_opts(mut s.opts.view_of_mut())?
     host_accum_reset(mut s.accum)
     fsdp_commit_aux_and_rng(mut s, move unit_aux, move unit_next_rngs)
     mean_loss
@@ -941,8 +1051,15 @@ pub fn FsdpSession.train_step(
     mut s: FsdpSession,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
     if s.units.len() != 1 { fail Error.InvalidPlan }
-    let collected = fsdp_whole_bwd_core(s) { hs, c, ls => seq_forward_mean_loss(hs, c, ls)? }?
-    fsdp_finish_train(mut s, move collected) { opts => step_multi_opt_seq(opts)? }?
+    let collected = fsdp_whole_bwd_core(
+        s,
+        { fs, u, g => fsdp_materialize_unit_handles(fs, u, g, .None, .None, .None)? },
+        { hs, c, ls => seq_forward_mean_loss(hs, c, ls)? },
+        { cb, hs, u => reduce_scatter_sharded_grads(
+            cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
+        )? },
+    )?
+    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_seq(mut opts)? }?
 }
 
 /// Runs one whole-graph FSDP training step executing forward+backward AND per-rank sharded
@@ -951,8 +1068,15 @@ pub fn FsdpSession.train_step_parallel(
     mut s: FsdpSession,
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
     if s.units.len() != 1 { fail Error.InvalidPlan }
-    let collected = fsdp_whole_bwd_core(s) { hs, c, ls => par_forward_mean_loss(hs, c, ls)? }?
-    fsdp_finish_train(mut s, move collected) { opts => step_multi_opt_par(opts)? }?
+    let collected = fsdp_whole_bwd_core(
+        s,
+        { fs, u, g => fsdp_materialize_unit_handles_par(fs, u, g, .None, .None, .None)? },
+        { hs, c, ls => par_forward_mean_loss(hs, c, ls)? },
+        { cb, hs, u => reduce_scatter_sharded_grads_par(
+            cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
+        )? },
+    )?
+    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_par(mut opts)? }?
 }
 
 // --- Multi-unit FSDP per-layer on-demand forward & training ---
@@ -984,16 +1108,14 @@ priv fn fsdp_unit_fwd_out_core(
     unit: FsdpUnit,
     in_vecs: [Vec<f32>],
     prefix: u64,
+    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
     run_read: ([u64], u64, u64, u64) -> Vec<Vec<f32>> fails E,
 ) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error, E } {
     let .Some(out_slot) = unit.output_slot else { fail Error.InvalidPlan }
-    let out_elems = heme.elements(unit.output_shape)?
     let gathered = fsdp_allgather_unit_params(s, unit)?
-    let handles = fsdp_materialize_unit_handles(
-        s, unit, gathered, .Some(in_vecs), .None, .None,
-    )?
+    let handles = materialize(s, unit, gathered, .Some(in_vecs), .None, .None)?
     defer close_handles(handles)
-    run_read(handles, prefix, out_slot, out_elems)?
+    run_read(handles, prefix, out_slot, unit.output_elems)?
 }
 
 priv fn fsdp_final_unit_loss_core(
@@ -1001,13 +1123,12 @@ priv fn fsdp_final_unit_loss_core(
     unit: FsdpUnit,
     in_vecs: [Vec<f32>],
     target_vecs: [Vec<f32>],
+    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
     run_loss: ([u64], u64, u64) -> f32 fails E,
 ) -> f32 needs { Native } fails { Error, heme.Error, E } {
     let .Some(loss_slot) = unit.loss_slot else { fail Error.InvalidPlan }
     let gathered = fsdp_allgather_unit_params(s, unit)?
-    let handles = fsdp_materialize_unit_handles(
-        s, unit, gathered, .Some(in_vecs), .Some(target_vecs), .None,
-    )?
+    let handles = materialize(s, unit, gathered, .Some(in_vecs), .Some(target_vecs), .None)?
     defer close_handles(handles)
     run_loss(handles, unit.fwd_prefix, loss_slot)?
 }
@@ -1019,21 +1140,45 @@ priv fn fsdp_unit_bwd_core(
     override_target: Option<[Vec<f32>]>,
     override_grad_out: Option<[Vec<f32>]>,
     need_grad_in: bool,
+    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
     run_fwd: ([u64], u64) -> () fails E,
+    reduce_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
 ) -> FsdpUnitBwdOut needs { Native } fails { Error, heme.Error, E } {
-    let gathered = fsdp_allgather_unit_params(s, unit)?
-    let handles = fsdp_materialize_unit_handles(
-        s, unit, gathered, .Some(in_vecs), override_target, override_grad_out,
-    )?
+    let has_params = !unit.param_nodes.is_empty()
+    let comm_buf = if has_params {
+        open_flat_collective_buf(s.path, s.devices, unit.shard_elems)?
+    } else {
+        FlatCollectiveBuf {
+            handles: [],
+            full_slot: 0,
+            shard_slot: 0,
+            full_recv_slot: 0,
+            shard_elems: 0,
+            full_elems: 0,
+        }
+    }
+    defer close_flat_collective_buf(comm_buf)
+    let gathered: Vec<f32> = if has_params {
+        allgather_sharded_params(
+            comm_buf, s.opts, unit.param_elems, unit.param_owner,
+            unit.param_opt_slot, unit.param_shard_offset,
+        )?
+    } else {
+        []
+    }
+    let handles = materialize(s, unit, gathered, .Some(in_vecs), override_target, override_grad_out)?
     defer close_handles(handles)
     run_fwd(handles, unit.plan.count)?
-    let grads = fsdp_reduce_scatter_unit_grads(s, unit, handles)?
+    let grads: Vec<Vec<f32>> = if has_params {
+        reduce_grads(comm_buf, handles, unit)?
+    } else {
+        []
+    }
     let aux_vals = fsdp_reduce_unit_aux(unit, handles)?
     let grad_in: Vec<Vec<f32>> = []
     if need_grad_in {
         let .Some(gi_slot) = unit.grad_in_slot else { fail heme.Error.NoGradient }
-        let in_elems = heme.elements(unit.input_shape)?
-        for h in handles { grad_in.push(read_slot_vec(h, gi_slot, in_elems)?) }
+        for h in handles { grad_in.push(read_slot_vec(h, gi_slot, unit.input_elems)?) }
     }
     FsdpUnitBwdOut { grads, aux_vals, grad_in }
 }
@@ -1041,13 +1186,16 @@ priv fn fsdp_unit_bwd_core(
 priv fn fsdp_forward_units_core(
     s: FsdpSession,
     input_shards: [heme.Tensor],
+    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
     run_read: ([u64], u64, u64, u64) -> Vec<Vec<f32>> fails E,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error, E } {
     fsdp_validate_unit_inputs(s, input_shards)?
     let cur = [sh.data().to_vec() for sh in input_shards]
     let n_units = s.units.len()
     for u in 0..n_units {
-        cur = fsdp_unit_fwd_out_core(s, s.units[u], cur, s.units[u].output_prefix, run_read)?
+        cur = fsdp_unit_fwd_out_core(
+            s, s.units[u], cur, s.units[u].output_prefix, materialize, run_read,
+        )?
     }
     let out_shape = s.units[n_units - 1].output_shape.clone()
     let results: Vec<heme.Tensor> = Vec.with_capacity(cur.len())
@@ -1062,7 +1210,11 @@ pub fn FsdpSession.forward_units(
     mut s: FsdpSession,
     input_shards: [heme.Tensor],
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    fsdp_forward_units_core(s, input_shards) { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? }?
+    fsdp_forward_units_core(
+        s, input_shards,
+        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles(fs, u, g, oi, ot, og)? },
+        { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? },
+    )?
 }
 
 /// Runs multi-unit forward inference concurrently across ranks per unit via `std.tasks.Tasks`.
@@ -1070,16 +1222,22 @@ pub fn FsdpSession.forward_units_parallel(
     mut s: FsdpSession,
     input_shards: [heme.Tensor],
 ) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    fsdp_forward_units_core(s, input_shards) { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? }?
+    fsdp_forward_units_core(
+        s, input_shards,
+        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles_par(fs, u, g, oi, ot, og)? },
+        { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? },
+    )?
 }
 
 priv fn fsdp_units_collect_core(
     s: FsdpSession,
     input_shards: [heme.Tensor],
     target_shards: [heme.Tensor],
+    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
     run_read: ([u64], u64, u64, u64) -> Vec<Vec<f32>> fails E,
     run_loss: ([u64], u64, u64) -> f32 fails E,
     run_fwd: ([u64], u64) -> () fails E,
+    reduce_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
 ) -> FsdpStepCollect needs { Native } fails { Error, heme.Error, E } {
     fsdp_validate_unit_inputs(s, input_shards)?
     fsdp_validate_unit_targets(s, target_shards)?
@@ -1090,11 +1248,15 @@ priv fn fsdp_units_collect_core(
     let saved_inputs: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
     let cur = [sh.data().to_vec() for sh in input_shards]
     for u in 0..last {
-        saved_inputs.push(cur.clone())
-        cur = fsdp_unit_fwd_out_core(s, s.units[u], cur, s.units[u].fwd_prefix, run_read)?
+        saved_inputs.push(move cur)
+        cur = fsdp_unit_fwd_out_core(
+            s, s.units[u], saved_inputs[u], s.units[u].fwd_prefix, materialize, run_read,
+        )?
     }
     saved_inputs.push(move cur)
-    let mean_loss = fsdp_final_unit_loss_core(s, s.units[last], saved_inputs[last], target_vecs, run_loss)?
+    let mean_loss = fsdp_final_unit_loss_core(
+        s, s.units[last], saved_inputs[last], target_vecs, materialize, run_loss,
+    )?
 
     let unit_grads: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
     let unit_aux: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
@@ -1106,9 +1268,15 @@ priv fn fsdp_units_collect_core(
     for rev in 0..n_units {
         let u = last - rev
         let out = if u == last {
-            fsdp_unit_bwd_core(s, s.units[u], saved_inputs[u], .Some(target_vecs), .None, u > 0, run_fwd)?
+            fsdp_unit_bwd_core(
+                s, s.units[u], saved_inputs[u], .Some(target_vecs), .None, u > 0,
+                materialize, run_fwd, reduce_grads,
+            )?
         } else {
-            fsdp_unit_bwd_core(s, s.units[u], saved_inputs[u], .None, .Some(grad_act), u > 0, run_fwd)?
+            fsdp_unit_bwd_core(
+                s, s.units[u], saved_inputs[u], .None, .Some(grad_act), u > 0,
+                materialize, run_fwd, reduce_grads,
+            )?
         }
         unit_grads[u] = move out.grads
         unit_aux[u] = move out.aux_vals
@@ -1138,11 +1306,15 @@ pub fn FsdpSession.train_step_units(
 ) -> f32 needs { Native } fails { Error, heme.Error } {
     let collected = fsdp_units_collect_core(
         s, input_shards, target_shards,
+        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles(fs, u, g, oi, ot, og)? },
         { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? },
         { hs, p, ls => seq_forward_mean_loss(hs, p, ls)? },
         { hs, c => for h in hs { check_status(Native.forward(h, c))? } },
+        { cb, hs, u => reduce_scatter_sharded_grads(
+            cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
+        )? },
     )?
-    fsdp_finish_train(mut s, move collected) { opts => step_multi_opt_seq(opts)? }?
+    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_seq(mut opts)? }?
 }
 
 /// Runs one multi-unit FSDP training step executing each unit's per-rank forward/backward AND
@@ -1154,11 +1326,15 @@ pub fn FsdpSession.train_step_units_parallel(
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
     let collected = fsdp_units_collect_core(
         s, input_shards, target_shards,
+        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles_par(fs, u, g, oi, ot, og)? },
         { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? },
         { hs, p, ls => par_forward_mean_loss(hs, p, ls)? },
         { hs, c => for rc in dist_par_forward_only(hs, c) { check_status(rc)? } },
+        { cb, hs, u => reduce_scatter_sharded_grads_par(
+            cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
+        )? },
     )?
-    fsdp_finish_train(mut s, move collected) { opts => step_multi_opt_par(opts)? }?
+    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_par(mut opts)? }?
 }
 
 // --- Parameter reading and full-model host reconstruction (`download` / `download_units`) ---
@@ -1177,25 +1353,28 @@ pub fn FsdpSession.read_unit_param(
     let s_id = step.slot
     let kind = unit.slot_kind[s_id]
     let idx = unit.slot_index[s_id]
+    let shape = plan_shape(unit.plan, step)
     if kind == FSDP_SLOT_PARAM {
         let owner = unit.param_owner[idx]
-        return read_slot_tensor(s.opts[owner].handle, unit.param_opt_slot[idx], step.shape)?
+        return read_slot_tensor_with_elems(
+            s.opts[owner].handle, unit.param_opt_slot[idx], shape, step.numel,
+        )?
     }
     if kind == FSDP_SLOT_AUX {
-        return heme.Tensor.from_vec(step.shape, unit.aux_state[idx].clone())?
+        return heme.Tensor.from_vec(shape, unit.aux_state[idx].clone())?
     }
     if kind == FSDP_SLOT_RNG {
-        return heme.Tensor.from_vec(step.shape, [unit.rng_state[0][idx]])?
+        return heme.Tensor.from_vec(shape, [unit.rng_state[0][idx]])?
     }
     if kind == FSDP_SLOT_LEAF {
         let lf = unit.non_param_leaves[idx]
         if lf.is_typed {
             let tt = heme.TypedTensor.from_bytes(
-                step.shape, step.heme_dtype, lf.byte_shards[0].clone(),
+                shape, step.heme_dtype, lf.byte_shards[0].clone(),
             )?
             return tt.to_tensor()
         }
-        return heme.Tensor.from_vec(step.shape, lf.f32_shards[0].clone())?
+        return heme.Tensor.from_vec(shape, lf.f32_shards[0].clone())?
     }
     if kind == FSDP_SLOT_MODE {
         return heme.Tensor.scalar(if s.training_mode { 1.0 } else { 0.0 })

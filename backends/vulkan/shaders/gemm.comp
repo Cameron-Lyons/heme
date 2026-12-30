@@ -1,9 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// High-throughput register-blocked tiled GEMM for Vulkan 1.1:
-// 64x64 output tile per 16x16 workgroup (4x4 register tile per thread), padded shared memory
-// (zero bank conflicts), coalesced global loads/stores, supporting PedanticF32/TF32/FP16/BF16/FP8
-// math modes AND native typed input/output storage buffers (F32/F16/BF16/F8_E4M3/F8_E5M2).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// High-throughput GEMM & GEMV for Vulkan 1.1+:
+// - Contiguous 4x4 register-blocked 64x64 tile per 16x16 workgroup (padded shared memory)
+// - Fast 4-wide coalesced global loads (zero inner bounds checks on interior K tiles!)
+// - Zero-atomic packed 32-bit F16/BF16 stores when aligned (2 halves per write!)
+// - Fused trans_a, trans_b, row-broadcast bias, and activation epilogue (ReLU/GELU/SiLU/Tanh/Sigmoid)
+// - Subgroup-cooperative GEMV path for small M <= 4 (LLM decode / single-sample inference)
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufAU { uint buf_a_u[]; };
@@ -13,9 +18,10 @@ layout(std430, set = 0, binding = 3) buffer BufOutU { uint buf_out_u[]; };
 
 #include "common.glsl"
 
-// Padded shared tiles: tileA stores A^T[K=16][M=64+1], tileB stores B[K=16][N=64+1] (8.3 KB total).
-shared float tileA[16][65];
-shared float tileB[16][65];
+// Padded shared tiles: up to 128x16 tileA + 16x128 tileB (16.5 KB total, fits every GPU!).
+shared float tileA[16][129];
+shared float tileB[16][129];
+shared float sGemv[8][4];
 
 float load_typed_a(uint base_byte, uint dt, uint idx) {
     if (dt == DTYPE_F32) {
@@ -73,29 +79,495 @@ void store_typed_out(uint base_byte, uint dt, uint idx, float v) {
     store_subword_atomic(base_byte + idx, encode_u8_from_f32(dt, v), 0xffu, 3u);
 }
 
-void store_row_out(bool fast_out_f32, uint o_base_w, uint o_base_b, uint o_dt,
-                   uint r, uint M, uint N, uint c0, uint c1, uint c2, uint c3,
-                   float v0, float v1, float v2, float v3) {
+float apply_gemm_act(uint act, float x) {
+    if (act == GEMM_ACT_RELU) return x < 0.0 ? 0.0 : x;
+    if (act == GEMM_ACT_GELU) return 0.5 * x * (1.0 + erff_approx(x * 0.70710678118654752440));
+    if (act == GEMM_ACT_SILU) return x * heme_sigmoid(x);
+    if (act == GEMM_ACT_TANH) return heme_tanh(x);
+    if (act == GEMM_ACT_SIGMOID) return heme_sigmoid(x);
+    return x;
+}
+
+void store_row_contig4(bool fast_out_f32, bool fast_out_half, uint o_base_w, uint o_base_b,
+                       uint o_dt, uint r, uint M, uint N, uint c0,
+                       float v0, float v1, float v2, float v3) {
     if (r >= M) return;
     if (fast_out_f32) {
-        uint ro = o_base_w + r * N;
-        if (c0 < N) buf_out_u[ro + c0] = floatBitsToUint(v0);
-        if (c1 < N) buf_out_u[ro + c1] = floatBitsToUint(v1);
-        if (c2 < N) buf_out_u[ro + c2] = floatBitsToUint(v2);
-        if (c3 < N) buf_out_u[ro + c3] = floatBitsToUint(v3);
-    } else {
-        uint ro = r * N;
-        if (c0 < N) store_typed_out(o_base_b, o_dt, ro + c0, v0);
-        if (c1 < N) store_typed_out(o_base_b, o_dt, ro + c1, v1);
-        if (c2 < N) store_typed_out(o_base_b, o_dt, ro + c2, v2);
-        if (c3 < N) store_typed_out(o_base_b, o_dt, ro + c3, v3);
+        uint ro = o_base_w + r * N + c0;
+        if (c0 + 3u < N) {
+            buf_out_u[ro]      = floatBitsToUint(v0);
+            buf_out_u[ro + 1u] = floatBitsToUint(v1);
+            buf_out_u[ro + 2u] = floatBitsToUint(v2);
+            buf_out_u[ro + 3u] = floatBitsToUint(v3);
+        } else {
+            if (c0 < N) buf_out_u[ro] = floatBitsToUint(v0);
+            if (c0 + 1u < N) buf_out_u[ro + 1u] = floatBitsToUint(v1);
+            if (c0 + 2u < N) buf_out_u[ro + 2u] = floatBitsToUint(v2);
+        }
+        return;
     }
+    // Zero-atomic packed 32-bit F16/BF16 stores when 4-byte aligned!
+    if (fast_out_half && c0 + 3u < N) {
+        uint byte_row = o_base_b + ((r * N + c0) << 1u);
+        if ((byte_row & 3u) == 0u) {
+            uint w = byte_row >> 2u;
+            uint h0 = encode_u16_from_f32(o_dt, v0);
+            uint h1 = encode_u16_from_f32(o_dt, v1);
+            uint h2 = encode_u16_from_f32(o_dt, v2);
+            uint h3 = encode_u16_from_f32(o_dt, v3);
+            buf_out_u[w]      = h0 | (h1 << 16u);
+            buf_out_u[w + 1u] = h2 | (h3 << 16u);
+            return;
+        }
+    }
+    uint ro = r * N + c0;
+    if (c0 < N) store_typed_out(o_base_b, o_dt, ro, v0);
+    if (c0 + 1u < N) store_typed_out(o_base_b, o_dt, ro + 1u, v1);
+    if (c0 + 2u < N) store_typed_out(o_base_b, o_dt, ro + 2u, v2);
+    if (c0 + 3u < N) store_typed_out(o_base_b, o_dt, ro + 3u, v3);
 }
 
 uint elem_byte_shift(uint dt) {
     if (dt == DTYPE_F32) return 2u;
     if (dt == DTYPE_F16 || dt == DTYPE_BF16) return 1u;
     return 0u;
+}
+
+float gemv_reduce32(float v, uint lane, uint warp) {
+    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+    if (gl_SubgroupSize >= 64u) {
+        float x = v;
+        x += subgroupShuffleXor(x, 16u);
+        x += subgroupShuffleXor(x, 8u);
+        x += subgroupShuffleXor(x, 4u);
+        x += subgroupShuffleXor(x, 2u);
+        x += subgroupShuffleXor(x, 1u);
+        return x;
+    }
+    float s = subgroupAdd(v);
+    uint chunks = 32u / gl_SubgroupSize;
+    uint cid = lane / gl_SubgroupSize;
+    if ((lane & (gl_SubgroupSize - 1u)) == 0u) sGemv[warp][cid] = s;
+    barrier();
+    float res = sGemv[warp][0];
+    for (uint c = 1u; c < chunks; ++c) res += sGemv[warp][c];
+    barrier();
+    return res;
+}
+
+// Fast subgroup-cooperative small-M GEMV (M <= 4): 8 warps compute 8 output columns per WG.
+void run_gemv(VkOpSpec sp, uint M, uint N, uint K, uint batches,
+              uint a_dt, uint b_dt, uint o_dt, uint mm,
+              bool trans_a, bool trans_b, bool has_bias, uint act_kind) {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint lane = tid & 31u; // 0..31 along K
+    uint warp = tid >> 5u; // 0..7 output column within WG
+
+    uint lhs_elems = M * K;
+    uint rhs_elems = K * N;
+    uint dst_elems = M * N;
+    uint a_sh = elem_byte_shift(a_dt);
+    uint b_sh = elem_byte_shift(b_dt);
+    uint o_sh = elem_byte_shift(o_dt);
+    bool fast_f32 = (a_dt == DTYPE_F32 && b_dt == DTYPE_F32 && mm == MATH_PEDANTIC_F32);
+    uint a_word_off = sp.a_off.x >> 2u;
+    uint b_word_off = sp.b_off.x >> 2u;
+    uint c_word_off = sp.c_off.x >> 2u;
+    uint o_word_off = sp.out_off.x >> 2u;
+
+    for (uint batch = gl_WorkGroupID.z; batch < batches; batch += gl_NumWorkGroups.z) {
+        uint a_batch, b_batch;
+        strided_offsets(sp, uvec2(batch, 0u), a_batch, b_batch);
+        uint a_base_b = sp.a_off.x + ((a_batch * lhs_elems) << a_sh);
+        uint b_base_b = sp.b_off.x + ((b_batch * rhs_elems) << b_sh);
+        uint o_base_b = sp.out_off.x + ((batch * dst_elems) << o_sh);
+        uint a_base_w = a_word_off + a_batch * lhs_elems;
+        uint b_base_w = b_word_off + b_batch * rhs_elems;
+        uint o_base_w = o_word_off + batch * dst_elems;
+
+        for (uint col_base = gl_WorkGroupID.x * 8u; col_base < N;
+             col_base += gl_NumWorkGroups.x * 8u) {
+            uint col = col_base + warp;
+            float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+            if (col < N) {
+                if (fast_f32) {
+                    for (uint k = lane; k < K; k += 32u) {
+                        float bv = trans_b ? uintBitsToFloat(buf_b_u[b_base_w + col * K + k])
+                                           : uintBitsToFloat(buf_b_u[b_base_w + k * N + col]);
+                        if (!trans_a) {
+                            acc0 = fma(uintBitsToFloat(buf_a_u[a_base_w + k]), bv, acc0);
+                            if (M > 1u) acc1 = fma(uintBitsToFloat(buf_a_u[a_base_w + K + k]), bv, acc1);
+                            if (M > 2u) acc2 = fma(uintBitsToFloat(buf_a_u[a_base_w + 2u * K + k]), bv, acc2);
+                            if (M > 3u) acc3 = fma(uintBitsToFloat(buf_a_u[a_base_w + 3u * K + k]), bv, acc3);
+                        } else {
+                            uint ak = a_base_w + k * M;
+                            acc0 = fma(uintBitsToFloat(buf_a_u[ak]), bv, acc0);
+                            if (M > 1u) acc1 = fma(uintBitsToFloat(buf_a_u[ak + 1u]), bv, acc1);
+                            if (M > 2u) acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u]), bv, acc2);
+                            if (M > 3u) acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u]), bv, acc3);
+                        }
+                    }
+                } else {
+                    for (uint k = lane; k < K; k += 32u) {
+                        float bv = quantize_gemm_operand(
+                            load_typed_b(b_base_b, b_dt, trans_b ? (col * K + k) : (k * N + col)), mm);
+                        for (uint r = 0u; r < M; ++r) {
+                            float av = quantize_gemm_operand(
+                                load_typed_a(a_base_b, a_dt, trans_a ? (k * M + r) : (r * K + k)), mm);
+                            if (r == 0u) acc0 = fma(av, bv, acc0);
+                            else if (r == 1u) acc1 = fma(av, bv, acc1);
+                            else if (r == 2u) acc2 = fma(av, bv, acc2);
+                            else acc3 = fma(av, bv, acc3);
+                        }
+                    }
+                }
+            }
+            float s0 = gemv_reduce32(acc0, lane, warp);
+            float s1 = (M > 1u) ? gemv_reduce32(acc1, lane, warp) : 0.0;
+            float s2 = (M > 2u) ? gemv_reduce32(acc2, lane, warp) : 0.0;
+            float s3 = (M > 3u) ? gemv_reduce32(acc3, lane, warp) : 0.0;
+            if (col < N && lane == 0u) {
+                float bias = has_bias ? uintBitsToFloat(buf_c_u[c_word_off + col]) : 0.0;
+                s0 = apply_gemm_act(act_kind, s0 + bias);
+                if (o_dt == DTYPE_F32) buf_out_u[o_base_w + col] = floatBitsToUint(s0);
+                else store_typed_out(o_base_b, o_dt, col, s0);
+                if (M > 1u) {
+                    s1 = apply_gemm_act(act_kind, s1 + bias);
+                    if (o_dt == DTYPE_F32) buf_out_u[o_base_w + N + col] = floatBitsToUint(s1);
+                    else store_typed_out(o_base_b, o_dt, N + col, s1);
+                }
+                if (M > 2u) {
+                    s2 = apply_gemm_act(act_kind, s2 + bias);
+                    if (o_dt == DTYPE_F32) buf_out_u[o_base_w + 2u * N + col] = floatBitsToUint(s2);
+                    else store_typed_out(o_base_b, o_dt, 2u * N + col, s2);
+                }
+                if (M > 3u) {
+                    s3 = apply_gemm_act(act_kind, s3 + bias);
+                    if (o_dt == DTYPE_F32) buf_out_u[o_base_w + 3u * N + col] = floatBitsToUint(s3);
+                    else store_typed_out(o_base_b, o_dt, 3u * N + col, s3);
+                }
+            }
+        }
+    }
+}
+
+vec2 unpack_half2(uint w, uint dt) {
+    if (dt == DTYPE_F16) return unpackHalf2x16(w);
+    return vec2(uintBitsToFloat((w & 0xffffu) << 16u), uintBitsToFloat(w & 0xffff0000u));
+}
+
+// High-intensity 128x128 (8x8 register-blocked, K=16) F32 & word-packed F16/BF16 GEMM!
+void run_gemm_128x128(VkOpSpec sp, uint M, uint N, uint K, uint batches,
+                      uint a_dt, uint o_dt,
+                      bool trans_a, bool trans_b, bool has_bias, uint act_kind) {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    uint lhs_elems = M * K;
+    uint rhs_elems = K * N;
+    uint dst_elems = M * N;
+    bool is_f32_in = (a_dt == DTYPE_F32);
+    bool is_f32_out = (o_dt == DTYPE_F32);
+
+    uint a_row_nt = tid >> 2u;       // 0..63 (+64 for 2nd half)
+    uint a_k4_nt  = (tid & 3u) << 2u;
+    uint a_k_t    = tid >> 4u;       // 0..15
+    uint a_r4_t   = (tid & 15u) << 2u;
+
+    uint b_k_nt   = tid >> 4u;       // 0..15
+    uint b_c4_nt  = (tid & 15u) << 2u;
+    uint b_n_t    = tid >> 2u;       // 0..63 (+64 for 2nd half)
+    uint b_k4_t   = (tid & 3u) << 2u;
+
+    uint a_word_off = sp.a_off.x >> 2u;
+    uint b_word_off = sp.b_off.x >> 2u;
+    uint c_word_off = sp.c_off.x >> 2u;
+    uint o_word_off = sp.out_off.x >> 2u;
+
+    uint r_off = ly << 3u; // 8 contiguous rows per thread
+    uint c_off = lx << 3u; // 8 contiguous cols per thread (2 vec4s)
+
+    for (uint batch = gl_WorkGroupID.z; batch < batches; batch += gl_NumWorkGroups.z) {
+        uint a_batch, b_batch;
+        strided_offsets(sp, uvec2(batch, 0u), a_batch, b_batch);
+        uint a_base_w = a_word_off + (is_f32_in ? (a_batch * lhs_elems) : ((a_batch * lhs_elems) >> 1u));
+        uint b_base_w = b_word_off + (is_f32_in ? (b_batch * rhs_elems) : ((b_batch * rhs_elems) >> 1u));
+        uint o_base_w = o_word_off + (is_f32_out ? (batch * dst_elems) : ((batch * dst_elems) >> 1u));
+
+        for (uint row_base = gl_WorkGroupID.y * 128u; row_base < M;
+             row_base += gl_NumWorkGroups.y * 128u) {
+            bool full_m = (row_base + 128u <= M);
+            for (uint col_base = gl_WorkGroupID.x * 128u; col_base < N;
+                 col_base += gl_NumWorkGroups.x * 128u) {
+                bool full_n = (col_base + 128u <= N);
+
+                vec4 c0[8];
+                vec4 c1[8];
+                for (uint r = 0u; r < 8u; ++r) {
+                    c0[r] = vec4(0.0);
+                    c1[r] = vec4(0.0);
+                }
+
+                for (uint k0 = 0u; k0 < K; k0 += 16u) {
+                    bool full_k = (k0 + 16u <= K);
+
+                    if (is_f32_in) {
+                        // Load F32 tileA (128x16)
+                        if (!trans_a) {
+                            uint ak = k0 + a_k4_nt;
+                            uint gr0 = row_base + a_row_nt;
+                            uint gr1 = gr0 + 64u;
+                            if (full_m && full_k) {
+                                uint i0 = a_base_w + gr0 * K + ak;
+                                tileA[a_k4_nt + 0u][a_row_nt] = uintBitsToFloat(buf_a_u[i0]);
+                                tileA[a_k4_nt + 1u][a_row_nt] = uintBitsToFloat(buf_a_u[i0 + 1u]);
+                                tileA[a_k4_nt + 2u][a_row_nt] = uintBitsToFloat(buf_a_u[i0 + 2u]);
+                                tileA[a_k4_nt + 3u][a_row_nt] = uintBitsToFloat(buf_a_u[i0 + 3u]);
+                                uint i1 = a_base_w + gr1 * K + ak;
+                                tileA[a_k4_nt + 0u][a_row_nt + 64u] = uintBitsToFloat(buf_a_u[i1]);
+                                tileA[a_k4_nt + 1u][a_row_nt + 64u] = uintBitsToFloat(buf_a_u[i1 + 1u]);
+                                tileA[a_k4_nt + 2u][a_row_nt + 64u] = uintBitsToFloat(buf_a_u[i1 + 2u]);
+                                tileA[a_k4_nt + 3u][a_row_nt + 64u] = uintBitsToFloat(buf_a_u[i1 + 3u]);
+                            } else {
+                                uint rw0 = a_base_w + gr0 * K;
+                                uint rw1 = a_base_w + gr1 * K;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    uint gk = ak + p;
+                                    tileA[a_k4_nt + p][a_row_nt] = (gr0 < M && gk < K)
+                                        ? uintBitsToFloat(buf_a_u[rw0 + gk]) : 0.0;
+                                    tileA[a_k4_nt + p][a_row_nt + 64u] = (gr1 < M && gk < K)
+                                        ? uintBitsToFloat(buf_a_u[rw1 + gk]) : 0.0;
+                                }
+                            }
+                        } else {
+                            uint gk = k0 + a_k_t;
+                            uint gr0 = row_base + a_r4_t;
+                            uint gr1 = gr0 + 64u;
+                            if (full_m && full_k) {
+                                uint i0 = a_base_w + gk * M + gr0;
+                                tileA[a_k_t][a_r4_t + 0u] = uintBitsToFloat(buf_a_u[i0]);
+                                tileA[a_k_t][a_r4_t + 1u] = uintBitsToFloat(buf_a_u[i0 + 1u]);
+                                tileA[a_k_t][a_r4_t + 2u] = uintBitsToFloat(buf_a_u[i0 + 2u]);
+                                tileA[a_k_t][a_r4_t + 3u] = uintBitsToFloat(buf_a_u[i0 + 3u]);
+                                uint i1 = i0 + 64u;
+                                tileA[a_k_t][a_r4_t + 64u] = uintBitsToFloat(buf_a_u[i1]);
+                                tileA[a_k_t][a_r4_t + 65u] = uintBitsToFloat(buf_a_u[i1 + 1u]);
+                                tileA[a_k_t][a_r4_t + 66u] = uintBitsToFloat(buf_a_u[i1 + 2u]);
+                                tileA[a_k_t][a_r4_t + 67u] = uintBitsToFloat(buf_a_u[i1 + 3u]);
+                            } else {
+                                uint kw = a_base_w + gk * M;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    tileA[a_k_t][a_r4_t + p] = (gk < K && gr0 + p < M)
+                                        ? uintBitsToFloat(buf_a_u[kw + gr0 + p]) : 0.0;
+                                    tileA[a_k_t][a_r4_t + 64u + p] = (gk < K && gr1 + p < M)
+                                        ? uintBitsToFloat(buf_a_u[kw + gr1 + p]) : 0.0;
+                                }
+                            }
+                        }
+
+                        // Load F32 tileB (16x128)
+                        if (!trans_b) {
+                            uint gk = k0 + b_k_nt;
+                            uint gc0 = col_base + b_c4_nt;
+                            uint gc1 = gc0 + 64u;
+                            if (full_n && full_k) {
+                                uint i0 = b_base_w + gk * N + gc0;
+                                tileB[b_k_nt][b_c4_nt + 0u] = uintBitsToFloat(buf_b_u[i0]);
+                                tileB[b_k_nt][b_c4_nt + 1u] = uintBitsToFloat(buf_b_u[i0 + 1u]);
+                                tileB[b_k_nt][b_c4_nt + 2u] = uintBitsToFloat(buf_b_u[i0 + 2u]);
+                                tileB[b_k_nt][b_c4_nt + 3u] = uintBitsToFloat(buf_b_u[i0 + 3u]);
+                                uint i1 = i0 + 64u;
+                                tileB[b_k_nt][b_c4_nt + 64u] = uintBitsToFloat(buf_b_u[i1]);
+                                tileB[b_k_nt][b_c4_nt + 65u] = uintBitsToFloat(buf_b_u[i1 + 1u]);
+                                tileB[b_k_nt][b_c4_nt + 66u] = uintBitsToFloat(buf_b_u[i1 + 2u]);
+                                tileB[b_k_nt][b_c4_nt + 67u] = uintBitsToFloat(buf_b_u[i1 + 3u]);
+                            } else {
+                                uint kw = b_base_w + gk * N;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    tileB[b_k_nt][b_c4_nt + p] = (gk < K && gc0 + p < N)
+                                        ? uintBitsToFloat(buf_b_u[kw + gc0 + p]) : 0.0;
+                                    tileB[b_k_nt][b_c4_nt + 64u + p] = (gk < K && gc1 + p < N)
+                                        ? uintBitsToFloat(buf_b_u[kw + gc1 + p]) : 0.0;
+                                }
+                            }
+                        } else {
+                            uint bk0 = k0 + b_k4_t;
+                            uint gn0 = col_base + b_n_t;
+                            uint gn1 = gn0 + 64u;
+                            if (full_n && full_k) {
+                                uint i0 = b_base_w + gn0 * K + bk0;
+                                tileB[b_k4_t + 0u][b_n_t] = uintBitsToFloat(buf_b_u[i0]);
+                                tileB[b_k4_t + 1u][b_n_t] = uintBitsToFloat(buf_b_u[i0 + 1u]);
+                                tileB[b_k4_t + 2u][b_n_t] = uintBitsToFloat(buf_b_u[i0 + 2u]);
+                                tileB[b_k4_t + 3u][b_n_t] = uintBitsToFloat(buf_b_u[i0 + 3u]);
+                                uint i1 = b_base_w + gn1 * K + bk0;
+                                tileB[b_k4_t + 0u][b_n_t + 64u] = uintBitsToFloat(buf_b_u[i1]);
+                                tileB[b_k4_t + 1u][b_n_t + 64u] = uintBitsToFloat(buf_b_u[i1 + 1u]);
+                                tileB[b_k4_t + 2u][b_n_t + 64u] = uintBitsToFloat(buf_b_u[i1 + 2u]);
+                                tileB[b_k4_t + 3u][b_n_t + 64u] = uintBitsToFloat(buf_b_u[i1 + 3u]);
+                            } else {
+                                uint nw0 = b_base_w + gn0 * K;
+                                uint nw1 = b_base_w + gn1 * K;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    uint gk = bk0 + p;
+                                    tileB[b_k4_t + p][b_n_t] = (gn0 < N && gk < K)
+                                        ? uintBitsToFloat(buf_b_u[nw0 + gk]) : 0.0;
+                                    tileB[b_k4_t + p][b_n_t + 64u] = (gn1 < N && gk < K)
+                                        ? uintBitsToFloat(buf_b_u[nw1 + gk]) : 0.0;
+                                }
+                            }
+                        }
+                    } else {
+                        // Word-packed F16/BF16 loads (2 elements per 32-bit load -> 2x bandwidth!)
+                        uint Kh = K >> 1u;
+                        uint Mh = M >> 1u;
+                        uint Nh = N >> 1u;
+                        if (!trans_a) {
+                            uint ak = k0 + a_k4_nt;
+                            uint akh = ak >> 1u;
+                            uint gr0 = row_base + a_row_nt;
+                            uint gr1 = gr0 + 64u;
+                            vec2 v0 = (gr0 < M && ak < K)      ? unpack_half2(buf_a_u[a_base_w + gr0 * Kh + akh], a_dt)      : vec2(0.0);
+                            vec2 v1 = (gr0 < M && ak + 2u < K) ? unpack_half2(buf_a_u[a_base_w + gr0 * Kh + akh + 1u], a_dt) : vec2(0.0);
+                            tileA[a_k4_nt + 0u][a_row_nt] = v0.x;
+                            tileA[a_k4_nt + 1u][a_row_nt] = v0.y;
+                            tileA[a_k4_nt + 2u][a_row_nt] = v1.x;
+                            tileA[a_k4_nt + 3u][a_row_nt] = v1.y;
+                            vec2 u0 = (gr1 < M && ak < K)      ? unpack_half2(buf_a_u[a_base_w + gr1 * Kh + akh], a_dt)      : vec2(0.0);
+                            vec2 u1 = (gr1 < M && ak + 2u < K) ? unpack_half2(buf_a_u[a_base_w + gr1 * Kh + akh + 1u], a_dt) : vec2(0.0);
+                            tileA[a_k4_nt + 0u][a_row_nt + 64u] = u0.x;
+                            tileA[a_k4_nt + 1u][a_row_nt + 64u] = u0.y;
+                            tileA[a_k4_nt + 2u][a_row_nt + 64u] = u1.x;
+                            tileA[a_k4_nt + 3u][a_row_nt + 64u] = u1.y;
+                        } else {
+                            uint gk = k0 + a_k_t;
+                            uint gr0 = row_base + a_r4_t;
+                            uint gr1 = gr0 + 64u;
+                            uint kw = a_base_w + gk * Mh;
+                            vec2 v0 = (gk < K && gr0 < M)      ? unpack_half2(buf_a_u[kw + (gr0 >> 1u)], a_dt)      : vec2(0.0);
+                            vec2 v1 = (gk < K && gr0 + 2u < M) ? unpack_half2(buf_a_u[kw + (gr0 >> 1u) + 1u], a_dt) : vec2(0.0);
+                            tileA[a_k_t][a_r4_t + 0u] = v0.x;
+                            tileA[a_k_t][a_r4_t + 1u] = v0.y;
+                            tileA[a_k_t][a_r4_t + 2u] = v1.x;
+                            tileA[a_k_t][a_r4_t + 3u] = v1.y;
+                            vec2 u0 = (gk < K && gr1 < M)      ? unpack_half2(buf_a_u[kw + (gr1 >> 1u)], a_dt)      : vec2(0.0);
+                            vec2 u1 = (gk < K && gr1 + 2u < M) ? unpack_half2(buf_a_u[kw + (gr1 >> 1u) + 1u], a_dt) : vec2(0.0);
+                            tileA[a_k_t][a_r4_t + 64u] = u0.x;
+                            tileA[a_k_t][a_r4_t + 65u] = u0.y;
+                            tileA[a_k_t][a_r4_t + 66u] = u1.x;
+                            tileA[a_k_t][a_r4_t + 67u] = u1.y;
+                        }
+                        if (!trans_b) {
+                            uint gk = k0 + b_k_nt;
+                            uint gc0 = col_base + b_c4_nt;
+                            uint gc1 = gc0 + 64u;
+                            uint kw = b_base_w + gk * Nh;
+                            vec2 v0 = (gk < K && gc0 < N)      ? unpack_half2(buf_b_u[kw + (gc0 >> 1u)], a_dt)      : vec2(0.0);
+                            vec2 v1 = (gk < K && gc0 + 2u < N) ? unpack_half2(buf_b_u[kw + (gc0 >> 1u) + 1u], a_dt) : vec2(0.0);
+                            tileB[b_k_nt][b_c4_nt + 0u] = v0.x;
+                            tileB[b_k_nt][b_c4_nt + 1u] = v0.y;
+                            tileB[b_k_nt][b_c4_nt + 2u] = v1.x;
+                            tileB[b_k_nt][b_c4_nt + 3u] = v1.y;
+                            vec2 u0 = (gk < K && gc1 < N)      ? unpack_half2(buf_b_u[kw + (gc1 >> 1u)], a_dt)      : vec2(0.0);
+                            vec2 u1 = (gk < K && gc1 + 2u < N) ? unpack_half2(buf_b_u[kw + (gc1 >> 1u) + 1u], a_dt) : vec2(0.0);
+                            tileB[b_k_nt][b_c4_nt + 64u] = u0.x;
+                            tileB[b_k_nt][b_c4_nt + 65u] = u0.y;
+                            tileB[b_k_nt][b_c4_nt + 66u] = u1.x;
+                            tileB[b_k_nt][b_c4_nt + 67u] = u1.y;
+                        } else {
+                            uint bk0 = k0 + b_k4_t;
+                            uint bkh = bk0 >> 1u;
+                            uint gn0 = col_base + b_n_t;
+                            uint gn1 = gn0 + 64u;
+                            vec2 v0 = (gn0 < N && bk0 < K)      ? unpack_half2(buf_b_u[b_base_w + gn0 * Kh + bkh], a_dt)      : vec2(0.0);
+                            vec2 v1 = (gn0 < N && bk0 + 2u < K) ? unpack_half2(buf_b_u[b_base_w + gn0 * Kh + bkh + 1u], a_dt) : vec2(0.0);
+                            tileB[b_k4_t + 0u][b_n_t] = v0.x;
+                            tileB[b_k4_t + 1u][b_n_t] = v0.y;
+                            tileB[b_k4_t + 2u][b_n_t] = v1.x;
+                            tileB[b_k4_t + 3u][b_n_t] = v1.y;
+                            vec2 u0 = (gn1 < N && bk0 < K)      ? unpack_half2(buf_b_u[b_base_w + gn1 * Kh + bkh], a_dt)      : vec2(0.0);
+                            vec2 u1 = (gn1 < N && bk0 + 2u < K) ? unpack_half2(buf_b_u[b_base_w + gn1 * Kh + bkh + 1u], a_dt) : vec2(0.0);
+                            tileB[b_k4_t + 0u][b_n_t + 64u] = u0.x;
+                            tileB[b_k4_t + 1u][b_n_t + 64u] = u0.y;
+                            tileB[b_k4_t + 2u][b_n_t + 64u] = u1.x;
+                            tileB[b_k4_t + 3u][b_n_t + 64u] = u1.y;
+                        }
+                    }
+                    barrier();
+
+                    for (uint kk = 0u; kk < 16u; ++kk) {
+                        vec4 bv0 = vec4(tileB[kk][c_off + 0u], tileB[kk][c_off + 1u],
+                                        tileB[kk][c_off + 2u], tileB[kk][c_off + 3u]);
+                        vec4 bv1 = vec4(tileB[kk][c_off + 4u], tileB[kk][c_off + 5u],
+                                        tileB[kk][c_off + 6u], tileB[kk][c_off + 7u]);
+                        for (uint r = 0u; r < 8u; ++r) {
+                            float av = tileA[kk][r_off + r];
+                            c0[r] = fma(vec4(av), bv0, c0[r]);
+                            c1[r] = fma(vec4(av), bv1, c1[r]);
+                        }
+                    }
+                    barrier();
+                }
+
+                uint r0 = row_base + r_off;
+                uint col0 = col_base + c_off;
+                vec4 b0 = vec4(0.0);
+                vec4 b1 = vec4(0.0);
+                if (has_bias) {
+                    b0 = vec4((col0      < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0])      : 0.0,
+                              (col0 + 1u < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0 + 1u]) : 0.0,
+                              (col0 + 2u < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0 + 2u]) : 0.0,
+                              (col0 + 3u < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0 + 3u]) : 0.0);
+                    b1 = vec4((col0 + 4u < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0 + 4u]) : 0.0,
+                              (col0 + 5u < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0 + 5u]) : 0.0,
+                              (col0 + 6u < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0 + 6u]) : 0.0,
+                              (col0 + 7u < N) ? uintBitsToFloat(buf_c_u[c_word_off + col0 + 7u]) : 0.0);
+                }
+
+                for (uint r = 0u; r < 8u; ++r) {
+                    uint gr = r0 + r;
+                    if (gr >= M) break;
+                    vec4 v0 = has_bias ? (c0[r] + b0) : c0[r];
+                    vec4 v1 = has_bias ? (c1[r] + b1) : c1[r];
+                    if (act_kind != GEMM_ACT_NONE) {
+                        v0 = vec4(apply_gemm_act(act_kind, v0.x), apply_gemm_act(act_kind, v0.y),
+                                  apply_gemm_act(act_kind, v0.z), apply_gemm_act(act_kind, v0.w));
+                        v1 = vec4(apply_gemm_act(act_kind, v1.x), apply_gemm_act(act_kind, v1.y),
+                                  apply_gemm_act(act_kind, v1.z), apply_gemm_act(act_kind, v1.w));
+                    }
+                    if (is_f32_out) {
+                        uint ro = o_base_w + gr * N + col0;
+                        if (col0 + 7u < N) {
+                            buf_out_u[ro + 0u] = floatBitsToUint(v0.x);
+                            buf_out_u[ro + 1u] = floatBitsToUint(v0.y);
+                            buf_out_u[ro + 2u] = floatBitsToUint(v0.z);
+                            buf_out_u[ro + 3u] = floatBitsToUint(v0.w);
+                            buf_out_u[ro + 4u] = floatBitsToUint(v1.x);
+                            buf_out_u[ro + 5u] = floatBitsToUint(v1.y);
+                            buf_out_u[ro + 6u] = floatBitsToUint(v1.z);
+                            buf_out_u[ro + 7u] = floatBitsToUint(v1.w);
+                        } else {
+                            if (col0      < N) buf_out_u[ro + 0u] = floatBitsToUint(v0.x);
+                            if (col0 + 1u < N) buf_out_u[ro + 1u] = floatBitsToUint(v0.y);
+                            if (col0 + 2u < N) buf_out_u[ro + 2u] = floatBitsToUint(v0.z);
+                            if (col0 + 3u < N) buf_out_u[ro + 3u] = floatBitsToUint(v0.w);
+                            if (col0 + 4u < N) buf_out_u[ro + 4u] = floatBitsToUint(v1.x);
+                            if (col0 + 5u < N) buf_out_u[ro + 5u] = floatBitsToUint(v1.y);
+                            if (col0 + 6u < N) buf_out_u[ro + 6u] = floatBitsToUint(v1.z);
+                        }
+                    } else {
+                        // Zero-atomic packed 32-bit F16/BF16 stores (N & 1 == 0, out_off & 3 == 0)!
+                        uint ro = o_base_w + ((gr * N + col0) >> 1u);
+                        if (col0 + 1u < N) buf_out_u[ro + 0u] = encode_u16_from_f32(o_dt, v0.x) | (encode_u16_from_f32(o_dt, v0.y) << 16u);
+                        if (col0 + 3u < N) buf_out_u[ro + 1u] = encode_u16_from_f32(o_dt, v0.z) | (encode_u16_from_f32(o_dt, v0.w) << 16u);
+                        if (col0 + 5u < N) buf_out_u[ro + 2u] = encode_u16_from_f32(o_dt, v1.x) | (encode_u16_from_f32(o_dt, v1.y) << 16u);
+                        if (col0 + 7u < N) buf_out_u[ro + 3u] = encode_u16_from_f32(o_dt, v1.z) | (encode_u16_from_f32(o_dt, v1.w) << 16u);
+                    }
+                }
+            }
+        }
+    }
 }
 
 void main() {
@@ -112,27 +584,56 @@ void main() {
     uint b_dt = sp.b_dtype;
     uint o_dt = sp.out_dtype;
     uint mm = sp.math_mode;
+
+    bool trans_a  = (sp.aux & 1u) != 0u;
+    bool trans_b  = (sp.aux & 2u) != 0u;
+    bool has_bias = (sp.aux & 4u) != 0u;
+    uint act_kind = (sp.aux >> 4u) & 15u;
+    bool gemv_mode = (sp.aux & 256u) != 0u;
+    bool tile128_mode = (sp.aux & 512u) != 0u;
+
+    if (gemv_mode) {
+        run_gemv(sp, M, N, K, batches, a_dt, b_dt, o_dt, mm, trans_a, trans_b, has_bias, act_kind);
+        return;
+    }
+    if (tile128_mode) {
+        run_gemm_128x128(sp, M, N, K, batches, a_dt, o_dt, trans_a, trans_b, has_bias, act_kind);
+        return;
+    }
+
     uint a_sh = elem_byte_shift(a_dt);
     uint b_sh = elem_byte_shift(b_dt);
     uint o_sh = elem_byte_shift(o_dt);
     bool fast_f32 = (a_dt == DTYPE_F32 && b_dt == DTYPE_F32 && mm == MATH_PEDANTIC_F32);
     bool fast_out_f32 = (o_dt == DTYPE_F32);
+    bool fast_out_half = (o_dt == DTYPE_F16 || o_dt == DTYPE_BF16);
 
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
     uint tid = ly * 16u + lx;
 
-    // Cooperative load indices:
-    // tileA (16x64): 16 consecutive threads load 16 consecutive K elements per row (coalesced!).
-    uint a_mr0 = tid >> 4u;    // 0..15
-    uint a_kc  = tid & 15u;    // 0..15
-    // tileB (16x64): 64 consecutive threads load 64 consecutive N columns per K row (coalesced!).
-    uint b_kr0 = tid >> 6u;    // 0..3
-    uint b_nc  = tid & 63u;    // 0..63
+    // Cooperative load mappings (each of 256 threads loads 4 elements = 1024 floats per tile):
+    // Non-transposed A [64, 16]: a_row = tid>>2 (0..63), a_k0 = (tid&3)*4 (0,4,8,12) -> 4 contig K elems!
+    uint a_row_nt = tid >> 2u;
+    uint a_k4_nt  = (tid & 3u) << 2u;
+    // Transposed A [16, 64]: a_k = tid>>4 (0..15), a_r0 = (tid&15)*4 -> 4 contig M elems!
+    uint a_k_t  = tid >> 4u;
+    uint a_r4_t = (tid & 15u) << 2u;
+
+    // Non-transposed B [16, 64]: b_k = tid>>4 (0..15), b_c0 = (tid&15)*4 -> 4 contig N elems!
+    uint b_k_nt  = tid >> 4u;
+    uint b_c4_nt = (tid & 15u) << 2u;
+    // Transposed B [64, 16]: b_n = tid>>2 (0..63), b_k0 = (tid&3)*4 -> 4 contig K elems!
+    uint b_n_t  = tid >> 2u;
+    uint b_k4_t = (tid & 3u) << 2u;
 
     uint a_word_off = sp.a_off.x >> 2u;
     uint b_word_off = sp.b_off.x >> 2u;
+    uint c_word_off = sp.c_off.x >> 2u;
     uint o_word_off = sp.out_off.x >> 2u;
+
+    uint r_off = ly << 2u; // contiguous 4 rows per thread
+    uint c_off = lx << 2u; // contiguous 4 cols per thread
 
     for (uint batch = gl_WorkGroupID.z; batch < batches; batch += gl_NumWorkGroups.z) {
         uint a_batch, b_batch;
@@ -146,70 +647,146 @@ void main() {
 
         for (uint row_base = gl_WorkGroupID.y * 64u; row_base < M;
              row_base += gl_NumWorkGroups.y * 64u) {
+            bool full_m = (row_base + 64u <= M);
             for (uint col_base = gl_WorkGroupID.x * 64u; col_base < N;
                  col_base += gl_NumWorkGroups.x * 64u) {
+                bool full_n = (col_base + 64u <= N);
 
-                // 4x4 register accumulator tile per thread (rows ly+{0,16,32,48}, cols lx+{0,16,32,48}).
                 float acc00 = 0.0, acc01 = 0.0, acc02 = 0.0, acc03 = 0.0;
                 float acc10 = 0.0, acc11 = 0.0, acc12 = 0.0, acc13 = 0.0;
                 float acc20 = 0.0, acc21 = 0.0, acc22 = 0.0, acc23 = 0.0;
                 float acc30 = 0.0, acc31 = 0.0, acc32 = 0.0, acc33 = 0.0;
 
                 for (uint k0 = 0u; k0 < K; k0 += 16u) {
-                    uint ak = k0 + a_kc;
+                    bool full_k = (k0 + 16u <= K);
+
                     if (fast_f32) {
-                        for (uint p = 0u; p < 4u; ++p) {
-                            uint mr = a_mr0 + p * 16u;
-                            uint gr = row_base + mr;
-                            float va = (gr < M && ak < K)
-                                ? uintBitsToFloat(buf_a_u[a_base_w + gr * K + ak])
-                                : 0.0;
-                            tileA[a_kc][mr] = va;
+                        // Load tileA (64x16)
+                        if (!trans_a) {
+                            uint gr = row_base + a_row_nt;
+                            uint ak = k0 + a_k4_nt;
+                            if (full_m && full_k) {
+                                uint idx = a_base_w + gr * K + ak;
+                                tileA[a_k4_nt + 0u][a_row_nt] = uintBitsToFloat(buf_a_u[idx]);
+                                tileA[a_k4_nt + 1u][a_row_nt] = uintBitsToFloat(buf_a_u[idx + 1u]);
+                                tileA[a_k4_nt + 2u][a_row_nt] = uintBitsToFloat(buf_a_u[idx + 2u]);
+                                tileA[a_k4_nt + 3u][a_row_nt] = uintBitsToFloat(buf_a_u[idx + 3u]);
+                            } else {
+                                uint row_w = a_base_w + gr * K;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    uint gk = ak + p;
+                                    tileA[a_k4_nt + p][a_row_nt] = (gr < M && gk < K)
+                                        ? uintBitsToFloat(buf_a_u[row_w + gk]) : 0.0;
+                                }
+                            }
+                        } else {
+                            uint gk = k0 + a_k_t;
+                            uint gr0 = row_base + a_r4_t;
+                            if (full_m && full_k) {
+                                uint idx = a_base_w + gk * M + gr0;
+                                tileA[a_k_t][a_r4_t + 0u] = uintBitsToFloat(buf_a_u[idx]);
+                                tileA[a_k_t][a_r4_t + 1u] = uintBitsToFloat(buf_a_u[idx + 1u]);
+                                tileA[a_k_t][a_r4_t + 2u] = uintBitsToFloat(buf_a_u[idx + 2u]);
+                                tileA[a_k_t][a_r4_t + 3u] = uintBitsToFloat(buf_a_u[idx + 3u]);
+                            } else {
+                                uint k_w = a_base_w + gk * M;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    uint gr = gr0 + p;
+                                    tileA[a_k_t][a_r4_t + p] = (gk < K && gr < M)
+                                        ? uintBitsToFloat(buf_a_u[k_w + gr]) : 0.0;
+                                }
+                            }
                         }
-                        uint gc = col_base + b_nc;
-                        for (uint p = 0u; p < 4u; ++p) {
-                            uint kr = b_kr0 + p * 4u;
-                            uint gk = k0 + kr;
-                            float vb = (gk < K && gc < N)
-                                ? uintBitsToFloat(buf_b_u[b_base_w + gk * N + gc])
-                                : 0.0;
-                            tileB[kr][b_nc] = vb;
+
+                        // Load tileB (16x64)
+                        if (!trans_b) {
+                            uint gk = k0 + b_k_nt;
+                            uint gc0 = col_base + b_c4_nt;
+                            if (full_n && full_k) {
+                                uint idx = b_base_w + gk * N + gc0;
+                                tileB[b_k_nt][b_c4_nt + 0u] = uintBitsToFloat(buf_b_u[idx]);
+                                tileB[b_k_nt][b_c4_nt + 1u] = uintBitsToFloat(buf_b_u[idx + 1u]);
+                                tileB[b_k_nt][b_c4_nt + 2u] = uintBitsToFloat(buf_b_u[idx + 2u]);
+                                tileB[b_k_nt][b_c4_nt + 3u] = uintBitsToFloat(buf_b_u[idx + 3u]);
+                            } else {
+                                uint k_w = b_base_w + gk * N;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    uint gc = gc0 + p;
+                                    tileB[b_k_nt][b_c4_nt + p] = (gk < K && gc < N)
+                                        ? uintBitsToFloat(buf_b_u[k_w + gc]) : 0.0;
+                                }
+                            }
+                        } else {
+                            uint gn = col_base + b_n_t;
+                            uint bk0 = k0 + b_k4_t;
+                            if (full_n && full_k) {
+                                uint idx = b_base_w + gn * K + bk0;
+                                tileB[b_k4_t + 0u][b_n_t] = uintBitsToFloat(buf_b_u[idx]);
+                                tileB[b_k4_t + 1u][b_n_t] = uintBitsToFloat(buf_b_u[idx + 1u]);
+                                tileB[b_k4_t + 2u][b_n_t] = uintBitsToFloat(buf_b_u[idx + 2u]);
+                                tileB[b_k4_t + 3u][b_n_t] = uintBitsToFloat(buf_b_u[idx + 3u]);
+                            } else {
+                                uint n_w = b_base_w + gn * K;
+                                for (uint p = 0u; p < 4u; ++p) {
+                                    uint gk = bk0 + p;
+                                    tileB[b_k4_t + p][b_n_t] = (gn < N && gk < K)
+                                        ? uintBitsToFloat(buf_b_u[n_w + gk]) : 0.0;
+                                }
+                            }
                         }
                     } else {
-                        for (uint p = 0u; p < 4u; ++p) {
-                            uint mr = a_mr0 + p * 16u;
-                            uint gr = row_base + mr;
-                            float va = 0.0;
-                            if (gr < M && ak < K) {
-                                va = quantize_gemm_operand(
-                                    load_typed_a(a_base_b, a_dt, gr * K + ak), mm);
+                        // General typed / mixed-precision load path
+                        if (!trans_a) {
+                            uint gr = row_base + a_row_nt;
+                            for (uint p = 0u; p < 4u; ++p) {
+                                uint gk = k0 + a_k4_nt + p;
+                                float va = (gr < M && gk < K)
+                                    ? quantize_gemm_operand(load_typed_a(a_base_b, a_dt, gr * K + gk), mm)
+                                    : 0.0;
+                                tileA[a_k4_nt + p][a_row_nt] = va;
                             }
-                            tileA[a_kc][mr] = va;
+                        } else {
+                            uint gk = k0 + a_k_t;
+                            for (uint p = 0u; p < 4u; ++p) {
+                                uint gr = row_base + a_r4_t + p;
+                                float va = (gk < K && gr < M)
+                                    ? quantize_gemm_operand(load_typed_a(a_base_b, a_dt, gk * M + gr), mm)
+                                    : 0.0;
+                                tileA[a_k_t][a_r4_t + p] = va;
+                            }
                         }
-                        uint gc = col_base + b_nc;
-                        for (uint p = 0u; p < 4u; ++p) {
-                            uint kr = b_kr0 + p * 4u;
-                            uint gk = k0 + kr;
-                            float vb = 0.0;
-                            if (gk < K && gc < N) {
-                                vb = quantize_gemm_operand(
-                                    load_typed_b(b_base_b, b_dt, gk * N + gc), mm);
+                        if (!trans_b) {
+                            uint gk = k0 + b_k_nt;
+                            for (uint p = 0u; p < 4u; ++p) {
+                                uint gc = col_base + b_c4_nt + p;
+                                float vb = (gk < K && gc < N)
+                                    ? quantize_gemm_operand(load_typed_b(b_base_b, b_dt, gk * N + gc), mm)
+                                    : 0.0;
+                                tileB[b_k_nt][b_c4_nt + p] = vb;
                             }
-                            tileB[kr][b_nc] = vb;
+                        } else {
+                            uint gn = col_base + b_n_t;
+                            for (uint p = 0u; p < 4u; ++p) {
+                                uint gk = k0 + b_k4_t + p;
+                                float vb = (gn < N && gk < K)
+                                    ? quantize_gemm_operand(load_typed_b(b_base_b, b_dt, gn * K + gk), mm)
+                                    : 0.0;
+                                tileB[b_k4_t + p][b_n_t] = vb;
+                            }
                         }
                     }
                     barrier();
 
                     for (uint kk = 0u; kk < 16u; ++kk) {
-                        float a0 = tileA[kk][ly];
-                        float a1 = tileA[kk][ly + 16u];
-                        float a2 = tileA[kk][ly + 32u];
-                        float a3 = tileA[kk][ly + 48u];
+                        float a0 = tileA[kk][r_off + 0u];
+                        float a1 = tileA[kk][r_off + 1u];
+                        float a2 = tileA[kk][r_off + 2u];
+                        float a3 = tileA[kk][r_off + 3u];
 
-                        float b0 = tileB[kk][lx];
-                        float b1 = tileB[kk][lx + 16u];
-                        float b2 = tileB[kk][lx + 32u];
-                        float b3 = tileB[kk][lx + 48u];
+                        float b0 = tileB[kk][c_off + 0u];
+                        float b1 = tileB[kk][c_off + 1u];
+                        float b2 = tileB[kk][c_off + 2u];
+                        float b3 = tileB[kk][c_off + 3u];
 
                         acc00 = fma(a0, b0, acc00);
                         acc01 = fma(a0, b1, acc01);
@@ -234,23 +811,46 @@ void main() {
                     barrier();
                 }
 
-                uint r0 = row_base + ly;
-                uint r1 = r0 + 16u;
-                uint r2 = r0 + 32u;
-                uint r3 = r0 + 48u;
-                uint c0 = col_base + lx;
-                uint c1 = c0 + 16u;
-                uint c2 = c0 + 32u;
-                uint c3 = c0 + 48u;
+                uint r0 = row_base + r_off;
+                uint c0 = col_base + c_off;
 
-                store_row_out(fast_out_f32, o_base_w, o_base_b, o_dt,
-                              r0, M, N, c0, c1, c2, c3, acc00, acc01, acc02, acc03);
-                store_row_out(fast_out_f32, o_base_w, o_base_b, o_dt,
-                              r1, M, N, c0, c1, c2, c3, acc10, acc11, acc12, acc13);
-                store_row_out(fast_out_f32, o_base_w, o_base_b, o_dt,
-                              r2, M, N, c0, c1, c2, c3, acc20, acc21, acc22, acc23);
-                store_row_out(fast_out_f32, o_base_w, o_base_b, o_dt,
-                              r3, M, N, c0, c1, c2, c3, acc30, acc31, acc32, acc33);
+                if (has_bias) {
+                    float bv0 = (c0 < N)      ? uintBitsToFloat(buf_c_u[c_word_off + c0])      : 0.0;
+                    float bv1 = (c0 + 1u < N) ? uintBitsToFloat(buf_c_u[c_word_off + c0 + 1u]) : 0.0;
+                    float bv2 = (c0 + 2u < N) ? uintBitsToFloat(buf_c_u[c_word_off + c0 + 2u]) : 0.0;
+                    float bv3 = (c0 + 3u < N) ? uintBitsToFloat(buf_c_u[c_word_off + c0 + 3u]) : 0.0;
+                    acc00 += bv0; acc01 += bv1; acc02 += bv2; acc03 += bv3;
+                    acc10 += bv0; acc11 += bv1; acc12 += bv2; acc13 += bv3;
+                    acc20 += bv0; acc21 += bv1; acc22 += bv2; acc23 += bv3;
+                    acc30 += bv0; acc31 += bv1; acc32 += bv2; acc33 += bv3;
+                }
+                if (act_kind != GEMM_ACT_NONE) {
+                    acc00 = apply_gemm_act(act_kind, acc00);
+                    acc01 = apply_gemm_act(act_kind, acc01);
+                    acc02 = apply_gemm_act(act_kind, acc02);
+                    acc03 = apply_gemm_act(act_kind, acc03);
+                    acc10 = apply_gemm_act(act_kind, acc10);
+                    acc11 = apply_gemm_act(act_kind, acc11);
+                    acc12 = apply_gemm_act(act_kind, acc12);
+                    acc13 = apply_gemm_act(act_kind, acc13);
+                    acc20 = apply_gemm_act(act_kind, acc20);
+                    acc21 = apply_gemm_act(act_kind, acc21);
+                    acc22 = apply_gemm_act(act_kind, acc22);
+                    acc23 = apply_gemm_act(act_kind, acc23);
+                    acc30 = apply_gemm_act(act_kind, acc30);
+                    acc31 = apply_gemm_act(act_kind, acc31);
+                    acc32 = apply_gemm_act(act_kind, acc32);
+                    acc33 = apply_gemm_act(act_kind, acc33);
+                }
+
+                store_row_contig4(fast_out_f32, fast_out_half, o_base_w, o_base_b, o_dt,
+                                  r0, M, N, c0, acc00, acc01, acc02, acc03);
+                store_row_contig4(fast_out_f32, fast_out_half, o_base_w, o_base_b, o_dt,
+                                  r0 + 1u, M, N, c0, acc10, acc11, acc12, acc13);
+                store_row_contig4(fast_out_f32, fast_out_half, o_base_w, o_base_b, o_dt,
+                                  r0 + 2u, M, N, c0, acc20, acc21, acc22, acc23);
+                store_row_contig4(fast_out_f32, fast_out_half, o_base_w, o_base_b, o_dt,
+                                  r0 + 3u, M, N, c0, acc30, acc31, acc32, acc33);
             }
         }
     }
