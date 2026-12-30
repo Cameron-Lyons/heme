@@ -1,0 +1,352 @@
+/// Tests for Milestone 2: CPU graph compiler optimizations (DCE, CSE, constant folding,
+/// algebraic simplification, dual-transpose folding), inference-mode fusion parity,
+/// extended pooled & parallel execution, and fixed `backward_checkpointed`.
+namespace heme
+
+test "graph compiler applies DCE, general CSE, constant folding, algebraic simplification, and dual-transpose folding" {
+    // 1. Constant folding + Algebraic simplification + General CSE in inference mode.
+    let g = Graph.new()
+    let x = g.input(Tensor.new([4, 4], [
+        1.0, -2.0, 3.0, -4.0,
+        0.5, 1.5, -0.5, 2.5,
+        -1.0, 0.25, 4.0, -0.75,
+        2.0, -3.0, 1.25, 0.5,
+    ])?)
+    let c1 = g.constant(Tensor.full([4, 4], 2.0)?)
+    let c2 = g.constant(Tensor.full([4, 4], 3.0)?)
+    let folded_c = g.add(c1, c2)? // const folded -> 5.0
+
+    let zero = g.scalar(0.0)
+    let one = g.scalar(1.0)
+    let x_plus_0 = g.add(x, zero)? // alg simplified -> x
+    let x_mul_1 = g.mul(x_plus_0, one)? // alg simplified -> x
+    let x_neg_neg = g.neg(g.neg(x_mul_1)?)? // alg simplified -> x
+    let r1 = g.reshape(x_neg_neg, [16])?
+    let r2 = g.reshape(r1, [4, 4])? // double reshape back to [4, 4] -> x
+    let t1 = g.transpose(r2)?
+    let t2 = g.transpose(t1)? // double transpose -> x
+    let id_cast = g.cast(t2, .F32)? // identity cast -> x
+    let x_mul_0 = g.mul(x, zero)? // alg simplified -> zeros
+
+    // General CSE: two identical pure subexpressions.
+    let s1 = g.add(g.sin(id_cast)?, folded_c)?
+    let s2 = g.add(g.sin(x)?, folded_c)?
+    let combined = g.add(g.add(s1, s2)?, x_mul_0)?
+
+    // Dead branch not needed by `combined` (eliminated by DCE in `forward_to`).
+    let dead_a = g.exp(g.square(x)?)?
+    let _dead_b = g.matmul(dead_a, dead_a)?
+
+    // Verify `forward()` computes exact values and records opt stats.
+    g.forward()?
+    let fwd_stats = g.forward_opt_stats()?
+    assert fwd_stats.const_folded >= 1
+    assert fwd_stats.alg_simplified >= 5
+    assert fwd_stats.cse_eliminated >= 2
+    let ref_combined = g.read(combined)?.to_owned()
+
+    // Verify `forward_to(combined)` applies DCE and matches `forward()`.
+    g.forward_to(combined)?
+    let to_stats = g.forward_to_opt_stats(combined)?
+    assert to_stats.dce_eliminated >= 2
+    assert_close_f32(g.read(combined)?.data(), ref_combined.data(), 1e-6)
+
+    // Verify `forward_outputs` also matches.
+    let outs = g.forward_outputs([combined, x_mul_0])?
+    assert_close_f32(outs[0].data(), ref_combined.data(), 1e-6)
+    for v in outs[1].data() { assert v == 0.0 }
+
+    // Verify lossy cast roundtrip F32 -> F16 -> F32 is NOT folded away!
+    let g_cast = Graph.new()
+    let xc = g_cast.input(Tensor.new([2], [1.0001234, 0.33333334])?)
+    let f16 = g_cast.cast(xc, .F16)?
+    let back = g_cast.cast(f16, .F32)?
+    g_cast.forward()?
+    let back_v = g_cast.read(back)?.data()
+    let orig_v = g_cast.read(xc)?.data()
+    assert (back_v[0] - orig_v[0]).abs() > 1e-6
+}
+
+test "dual-transpose A^T @ B^T folding works in both inference and training" {
+    let rng = std.rand.seeded(4242)
+    let a_t = Tensor.from_vec([12, 8], Vec.from_fn(96) { _ => rng.range_f32(-0.5, 0.5) })?
+    let b_t = Tensor.from_vec([10, 12], Vec.from_fn(120) { _ => rng.range_f32(-0.5, 0.5) })?
+
+    // Inference mode (`forward` and `forward_to`).
+    let g = Graph.new()
+    let a = g.input(a_t.clone())
+    let b = g.input(b_t.clone())
+    let at = g.transpose(a)?
+    let bt = g.transpose(b)?
+    let c = g.matmul(at, bt)?
+    let _dead = g.sum(c)?
+
+    g.forward_to(c)?
+    let stats = g.forward_to_opt_stats(c)?
+    assert stats.transpose_folded >= 2
+    let got = g.read(c)?.to_owned()
+
+    let expected = a_t.transpose()?.matmul(b_t.transpose()?)?
+    assert_close_f32(got.data(), expected.data(), 1e-5)
+
+    // Training mode (`train_step`).
+    let g_tr = Graph.new()
+    let ap = g_tr.parameter(a_t.clone())
+    let bp = g_tr.parameter(b_t.clone())
+    let cp = g_tr.matmul(g_tr.transpose(ap)?, g_tr.transpose(bp)?)?
+    let loss = g_tr.mean(g_tr.square(cp)?)?
+    g_tr.minimize(loss, .Sgd { lr: 0.01, momentum: 0.0, weight_decay: 0.0 })?
+    let l0 = g_tr.train_step()?
+    let l1 = g_tr.train_step()?
+    assert l0.is_finite() && l1.is_finite() && l1 < l0
+}
+
+test "inference-mode fusion parity: Matmul+GELU/SiLU, Bias+GELU/SiLU, Residual+Norm, FlashAttention, ElemChain" {
+    let rng = std.rand.seeded(707)
+    let x_t = Tensor.from_vec([8, 16], Vec.from_fn(128) { _ => rng.range_f32(-0.5, 0.5) })?
+    let r_t = Tensor.from_vec([8, 16], Vec.from_fn(128) { _ => rng.range_f32(-0.5, 0.5) })?
+    let w_t = Tensor.from_vec([16, 16], Vec.from_fn(256) { _ => rng.range_f32(-0.2, 0.2) })?
+    let b_t = Tensor.from_vec([16], Vec.from_fn(16) { _ => rng.range_f32(-0.1, 0.1) })?
+    let s_t = Tensor.from_vec([16], Vec.from_fn(16) { _ => rng.range_f32(0.8, 1.2) })?
+
+    // 1. Matmul+GELU, Matmul+SiLU, Bias+GELU, Bias+SiLU, Residual+LayerNorm, Residual+RMSNorm, ElemChain.
+    let g = Graph.new()
+    let x = g.input(x_t.clone())
+    let res = g.input(r_t.clone())
+    let w = g.constant(w_t.clone())
+    let bias = g.constant(b_t.clone())
+    let scale = g.constant(s_t.clone())
+
+    let mm_gelu = g.gelu(g.matmul(x, w)?)?
+    let mm_silu = g.silu(g.matmul(x, w)?)?
+    let bias_gelu = g.gelu(g.add(mm_gelu, bias)?)?
+    let bias_silu = g.silu(g.add(mm_silu, bias)?)?
+
+    let ln = LayerNorm.new(mut g, 16, 1e-5)?
+    let ln_in = g.add(bias_gelu, res)?
+    let res_ln = ln.forward(mut g, ln_in)?
+
+    let rms = RMSNorm.new(mut g, 16, 1e-5)?
+    let rms_in = g.add(bias_silu, res)?
+    let res_rms = rms.forward(mut g, rms_in)?
+
+    // Elementwise chain (>= 64 elements, 4 chained ops).
+    let chain = g.add(g.abs(g.tanh(g.add(g.mul(res_ln, g.scalar(1.5))?, g.scalar(0.25))?)?)?, res_rms)?
+    let _extra = g.sum(chain)?
+
+    // Compare fused `forward_to(chain)` and `forward_to_parallel(chain)` against unfused reference.
+    let fused_outs = g.forward_outputs([chain])?
+    g.forward_to(chain)?
+    assert g.forward_to_opt_stats(chain)?.fusions_applied >= 3
+    let to_val = g.read(chain)?.to_owned()
+
+    provide { std.tasks.PoolTasks } {
+        g.forward_to_parallel(chain)?
+    }
+    let par_val = g.read(chain)?.to_owned()
+
+    provide { blas.Ref, DenseGemm } {
+        evaluate_unfused(mut g, g.steps().len())?
+    }
+    let ref_val = g.read(chain)?.to_owned()
+
+    assert_close_f32(fused_outs[0].data(), ref_val.data(), 1e-4)
+    assert_close_f32(to_val.data(), ref_val.data(), 1e-4)
+    assert_close_f32(par_val.data(), ref_val.data(), 1e-4)
+    let _ = scale
+
+    // 2. Tiled CPU FlashAttention fusion (with causal -inf mask and transposed K).
+    let q_t = Tensor.from_vec([2, 12, 16], Vec.from_fn(2 * 12 * 16) { _ => rng.range_f32(-0.4, 0.4) })?
+    let k_t = Tensor.from_vec([2, 12, 16], Vec.from_fn(2 * 12 * 16) { _ => rng.range_f32(-0.4, 0.4) })?
+    let v_t = Tensor.from_vec([2, 12, 16], Vec.from_fn(2 * 12 * 16) { _ => rng.range_f32(-0.4, 0.4) })?
+    let mask_vals: Vec<f32> = Vec.from_fn(12 * 12) { idx =>
+        let r = idx / 12
+        let c = idx % 12
+        if c > r { std.f32.NEG_INFINITY } else { 0.0 }
+    }
+    let mask_t = Tensor.from_vec([12, 12], move mask_vals)?
+
+    let ga = Graph.new()
+    let q = ga.input(q_t)
+    let k = ga.input(k_t)
+    let v = ga.input(v_t)
+    let m = ga.constant(mask_t)
+    let kt = ga.transpose(k)?
+    let sc = ga.mul(ga.matmul(q, kt)?, ga.scalar(0.25))?
+    let logits = ga.add(sc, m)?
+    let probs = ga.softmax(logits, 2)?
+    let attn = ga.matmul(probs, v)?
+    let _tail = ga.sum(attn)?
+
+    ga.forward_to(attn)?
+    assert ga.forward_to_opt_stats(attn)?.fusions_applied >= 1
+    let fa_got = ga.read(attn)?.to_owned()
+
+    provide { std.tasks.PoolTasks } {
+        ga.forward_to_parallel(attn)?
+    }
+    let fa_par = ga.read(attn)?.to_owned()
+
+    provide { blas.Ref, DenseGemm } {
+        evaluate_unfused(mut ga, ga.steps().len())?
+    }
+    let fa_ref = ga.read(attn)?.to_owned()
+
+    assert_close_f32(fa_got.data(), fa_ref.data(), 1e-4)
+    assert_close_f32(fa_par.data(), fa_ref.data(), 1e-4)
+}
+
+test "pooled and parallel execution support extended ops, fused pooled forward, and custom blas" {
+    let rng = std.rand.seeded(808)
+    let x_t = Tensor.from_vec([8, 16], Vec.from_fn(128) { _ => rng.range_f32(-0.5, 0.5) })?
+    let qw_dense = Tensor.from_vec([16, 8], Vec.from_fn(128) { _ => rng.range_f32(-0.4, 0.4) })?
+    let qt = QuantizedTensor.quantize_per_channel_i8(qw_dense, 0)?
+    let s24_dense = Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.4, 0.4) })?
+    let s24 = Structured24Tensor.prune(s24_dense)?
+    let sp_dense = Tensor.from_vec([8, 8], Vec.from_fn(64) { i =>
+        if i % 3 == 0 { rng.range_f32(-0.5, 0.5) } else { 0.0 }
+    })?
+    let csr = CsrTensor.from_dense(sp_dense, 0.0)?
+
+    let g = Graph.new()
+    let x = g.input(x_t.clone())
+    let qw = g.quantized_weight(qt)
+    let sw = g.sparse_weight(csr)
+    let s24w = g.structured24_weight(s24)
+    let h1 = g.quantized_matmul(x, qw)?
+    let h2 = g.structured24_matmul(h1, s24w)?
+    let h3 = g.spmm(sw, h2)?
+    let h_f64 = g.cast(h3, .F64)?
+    let h_back = g.cast(h_f64, .F32)?
+    let spec = g.rfft(h_back, 1)?
+    let rec = g.irfft(spec, 1, .Some(8))?
+    let cond_p = g.scalar(1.0)
+    let br = g.cond(cond_p, { mut sg => sg.relu(rec)? }, { mut sg => sg.neg(rec)? })?
+    let out = g.sum(br)?
+
+    // Cached forward_pooled (called twice to exercise MemoryPlan cache) + forward_pooled_fused.
+    let p1 = g.forward_pooled([out, br])?
+    let p2 = g.forward_pooled([out, br])?
+    let pf = g.forward_pooled_fused([out, br])?
+
+    // Parallel + pooled-parallel + custom blas.Blas provider.
+    let pp: Vec<Tensor> = []
+    provide { std.tasks.PoolTasks } {
+        pp = g.forward_pooled_parallel([out, br])?
+        g.forward_parallel()?
+    }
+    let par_out = g.read(out)?.to_owned()
+
+    provide { std.tasks.PoolTasks, blas.Ref, DenseGemm } {
+        g.forward_parallel_with()?
+    }
+    let blas_par_out = g.read(out)?.to_owned()
+
+    g.forward()?
+    let ref_out = g.read(out)?.to_owned()
+    let ref_br = g.read(br)?.to_owned()
+
+    assert p1[0].data().eq(p2[0].data())
+    assert_close_f32(p1[0].data(), ref_out.data(), 1e-5)
+    assert_close_f32(p1[1].data(), ref_br.data(), 1e-5)
+    assert_close_f32(pf[0].data(), ref_out.data(), 1e-5)
+    assert_close_f32(pp[0].data(), ref_out.data(), 1e-5)
+    assert_close_f32(par_out.data(), ref_out.data(), 1e-5)
+    assert_close_f32(blas_par_out.data(), ref_out.data(), 1e-5)
+}
+
+priv fn build_ext_train_graph(
+    x_t: Tensor,
+    y_t: Tensor,
+    w_t: Tensor,
+    qw_t: QuantizedTensor,
+) -> (Graph, Node, Node) fails { Error } {
+    let g = Graph.new()
+    let x = g.data(x_t.clone())
+    let y = g.data(y_t.clone())
+    let w = g.parameter(w_t.clone())
+    let qw = g.quantized_weight(qw_t.clone())
+    let qh = g.quantized_matmul(x, qw)?
+    let h = g.relu(g.matmul(qh, w)?)?
+    let loss = g.mse(h, y)?
+    g.minimize(loss, .Adam { lr: 0.01, weight_decay: 0.0 })?
+    (move g, x, w)
+}
+
+test "train_step_pooled, train_step_pooled_parallel, and train_step_parallel_with support extended ops and rollback" {
+    let rng = std.rand.seeded(9191)
+    let x_t = Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.5, 0.5) })?
+    let y_t = Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.5, 0.5) })?
+    let w_t = Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.2, 0.2) })?
+    let qw_t = QuantizedTensor.quantize_i8_symmetric(
+        Tensor.from_vec([8, 8], Vec.from_fn(64) { _ => rng.range_f32(-0.3, 0.3) })?,
+    )?
+
+    let (g_ref, _, w_ref) = build_ext_train_graph(x_t, y_t, w_t, qw_t)?
+    let (g_pool, _, w_pool) = build_ext_train_graph(x_t, y_t, w_t, qw_t)?
+    let (g_pp, x_pp, w_pp) = build_ext_train_graph(x_t, y_t, w_t, qw_t)?
+    let (g_pb, _, w_pb) = build_ext_train_graph(x_t, y_t, w_t, qw_t)?
+
+    for _ in 0..3 {
+        let l_ref = g_ref.train_step()?
+        let l_pool = g_pool.train_step_pooled()?
+        let l_pp: f32 = 0.0
+        let l_pb: f32 = 0.0
+        provide { std.tasks.PoolTasks } {
+            l_pp = g_pp.train_step_pooled_parallel()?
+        }
+        provide { std.tasks.PoolTasks, blas.Ref, DenseGemm } {
+            l_pb = g_pb.train_step_parallel_with()?
+        }
+        assert (l_pool - l_ref).abs() < 1e-4
+        assert (l_pp - l_ref).abs() < 1e-4
+        assert (l_pb - l_ref).abs() < 1e-4
+    }
+    assert_close_f32(g_pool.read(w_pool)?.data(), g_ref.read(w_ref)?.data(), 1e-4)
+    assert_close_f32(g_pp.read(w_pp)?.data(), g_ref.read(w_ref)?.data(), 1e-4)
+    assert_close_f32(g_pb.read(w_pb)?.data(), g_ref.read(w_ref)?.data(), 1e-4)
+
+    // Atomic rollback on NonFinite in train_step_pooled_parallel.
+    let saved_w = g_pp.read(w_pp)?.data().to_vec()
+    g_pp.assign(x_pp, Tensor.full([8, 8], std.f32.INFINITY)?)?
+    provide { std.tasks.PoolTasks } {
+        assert (try g_pp.train_step_pooled_parallel()) is .Err(.NonFinite)
+    }
+    assert g_pp.read(w_pp)?.data().eq(saved_w)
+}
+
+test "backward_checkpointed preserves dtype, remaps control-flow sub-ops, and handles AuxOutput" {
+    let x_t = Tensor.new([3, 3], [
+        2.0, 0.3, -0.1,
+        0.3, 1.8, 0.2,
+        -0.1, 0.2, 2.2,
+    ])?
+
+    // Build identical plain and checkpointed graphs with F64 cast + Cond + multi-output QR (AuxOutput).
+    let g_ref = Graph.new()
+    let xr = g_ref.input(x_t.clone())
+    let p_r = g_ref.scalar(1.0)
+    let f64_r = g_ref.cast(xr, .F64)?
+    let f32_r = g_ref.cast(f64_r, .F32)?
+    let br_r = g_ref.cond(p_r, { mut sg => sg.add(f32_r, sg.scalar(0.5))? }, { mut sg => sg.neg(f32_r)? })?
+    let (q_r, r_r) = g_ref.qr(br_r, .Reduced)?
+    let loss_r = g_ref.add(g_ref.sum(g_ref.square(q_r)?)?, g_ref.sum(g_ref.square(r_r)?)?)?
+    let grads_r = g_ref.backward(loss_r)?
+
+    let g_ck = Graph.new()
+    let xc = g_ck.input(x_t)
+    let p_c = g_ck.scalar(1.0)
+    let seg_out = g_ck.checkpoint_segment([xc]) { mut sg, ins =>
+        let f64_c = sg.cast(ins[0], .F64)?
+        let f32_c = sg.cast(f64_c, .F32)?
+        let br_c = sg.cond(p_c, { mut bg => bg.add(f32_c, bg.scalar(0.5))? }, { mut bg => bg.neg(f32_c)? })?
+        let (q_c, r_c) = sg.qr(br_c, .Reduced)?
+        sg.add(sg.sum(sg.square(q_c)?)?, sg.sum(sg.square(r_c)?)?)?
+    }?
+    let grads_c = g_ck.backward_checkpointed(seg_out)?
+
+    g_ref.forward()?
+    g_ck.forward()?
+    assert (g_ck.read(seg_out)?.item()? - g_ref.read(loss_r)?.item()?).abs() < 1e-5
+    assert_close_f32(g_ck.read(grads_c.get(xc)?)?.data(), g_ref.read(grads_r.get(xr)?)?.data(), 1e-4)
+}

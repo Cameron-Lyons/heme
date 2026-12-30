@@ -97,7 +97,7 @@ priv fn try_fuse_cpu_layernorm(steps: [Step], mut b: PlanBuilder, i: u64) -> Opt
     let x_shape = steps[x_n.slot].shape.view_of()
     let width = x_shape[axis]
     let rows = shape_numel(x_shape) / width
-    let full = !b.training
+    let full = !b.dce_mode
         || slot_live_after(b, i, k8)
         || slot_live_after(b, k2, k8)
         || slot_live_after(b, k3, k8)
@@ -161,7 +161,7 @@ priv fn try_fuse_cpu_rmsnorm(steps: [Step], mut b: PlanBuilder, i: u64) -> Optio
     let scale_slot = bin_rhs(steps[k5], b.alias)
     let width = x_shape[axis]
     let rows = shape_numel(x_shape) / width
-    let full = !b.training
+    let full = !b.dce_mode
         || slot_live_after(b, i, k5)
         || slot_live_after(b, k1, k5)
         || slot_live_after(b, k2, k5)
@@ -219,7 +219,7 @@ priv fn try_fuse_cpu_scale_mask_softmax(steps: [Step], mut b: PlanBuilder, i: u6
     let seq_rows = mask_shape[0]
     let width = mask_shape[1]
     let batches = shape_numel(out_shape) / (seq_rows * width)
-    let full = !b.training
+    let full = !b.dce_mode
         || slot_live_after(b, i, k3)
         || slot_live_after(b, k1, k3)
     let write_logs = full || slot_live_after(b, k2, k3)
@@ -1212,18 +1212,395 @@ priv fn try_fuse_cpu_sgd_step(steps: [Step], mut b: PlanBuilder, i: u64) -> Opti
     .Some(k3 + 1)
 }
 
-// Fuse 2D Row Bias + ReLU when intermediate pre-activation is dead.
-priv fn try_fuse_cpu_bias_relu(steps: [Step], mut b: PlanBuilder, i: u64) -> Option<u64> {
+// Fuse 2D Row Bias + ReLU/GELU/SiLU (works in both inference and training).
+priv fn try_fuse_cpu_bias_act(steps: [Step], mut b: PlanBuilder, i: u64) -> Option<u64> {
     let .Binary(ba, bb, .Add) = steps[i].op else { return .None }
     let k1 = next_active_step(steps, b.skip, i + 1, b.count)
-    if !(k1 < b.count && steps[k1].op is .Unary(ra, .Relu) && b.alias[ra.slot] == i
-        && !b.pinned[i] && b.last_user[i] <= k1) {
-        return .None
+    if k1 >= b.count || steps[k1].dtype != .F32 { return .None }
+    let act: u8 = match steps[k1].op {
+        .Unary(ra, .Relu) if b.alias[ra.slot] == i => 0u8
+        .Unary(ra, .Gelu) if b.alias[ra.slot] == i => 1u8
+        .Unary(ra, .Silu) if b.alias[ra.slot] == i => 2u8
+        _ => return .None
     }
     let bin = classify_binary(steps, i, b.alias[ba.slot], b.alias[bb.slot], .Add, i)
     let .BinaryRow2D { a, b: bias_slot, rows, width, .. } = bin else { return .None }
-    emit_instr(mut b, .FusedBiasRelu2D { a, b: bias_slot, rows, width, out: k1 }, k1)
+    let write_bias = !b.dce_mode || slot_live_after(b, i, k1)
+    if act == 0u8 && !write_bias {
+        emit_instr(mut b, .FusedBiasRelu2D { a, b: bias_slot, rows, width, out: k1 }, k1)
+        return .Some(k1 + 1)
+    }
+    emit_instr(
+        mut b,
+        .FusedBiasAct2D { a, b: bias_slot, rows, width, act, bias_out: i, out: k1, write_bias },
+        k1,
+    )
     .Some(k1 + 1)
+}
+
+// Fuse Matmul2D + GELU/SiLU/ReLU in both inference and training.
+priv fn try_fuse_cpu_matmul_act(steps: [Step], mut b: PlanBuilder, i: u64) -> Option<u64> {
+    let .Matmul(mx, my) = steps[i].op else { return .None }
+    if b.matmul_trans_a[i] || b.matmul_trans_b[i] { return .None }
+    let s = steps[i]
+    let rank = s.shape.len()
+    let m0 = s.shape[rank - 2]
+    let n0 = s.shape[rank - 1]
+    let batches0 = shape_numel(s.shape) / (m0 * n0)
+    let batch0 = s.shape.view_of()[0..rank - 2]
+    let can_2d = batches0 == 1 || is_shared_right_batch(batch0, s.left_strides, s.right_strides)
+    if !can_2d { return .None }
+    let k1 = next_active_step(steps, b.skip, i + 1, b.count)
+    if k1 >= b.count || steps[k1].dtype != .F32 { return .None }
+    let act: u8 = match steps[k1].op {
+        .Unary(ra, .Gelu) if b.alias[ra.slot] == i => 1u8
+        .Unary(ra, .Silu) if b.alias[ra.slot] == i => 2u8
+        _ => return .None
+    }
+    let orig_lhs = steps[mx.slot].shape.view_of()
+    let k_dim = orig_lhs[orig_lhs.len() - 1]
+    let write_mm = !b.dce_mode || slot_live_after(b, i, k1)
+    emit_instr(
+        mut b,
+        .FusedMatmul2DAct {
+            a: b.alias[mx.slot],
+            b: b.alias[my.slot],
+            m: batches0 * m0,
+            n: n0,
+            k: k_dim,
+            act,
+            mm_out: i,
+            out: k1,
+            write_mm,
+        },
+        k1,
+    )
+    .Some(k1 + 1)
+}
+
+// Fuse Residual Add + 9-op LayerNorm into one cache-resident pass (inference & training).
+priv fn try_fuse_cpu_residual_layernorm(steps: [Step], mut b: PlanBuilder, i: u64) -> Option<u64> {
+    let .Binary(xa, rb, .Add) = steps[i].op else { return .None }
+    if !steps[i].left_strides.is_empty() { return .None }
+    let count = b.count
+    let k0 = next_active_step(steps, b.skip, i + 1, count)
+    if k0 >= count || steps[k0].dtype != .F32 { return .None }
+    let .Reduce(x_n, .Mean, .Some(axis)) = steps[k0].op else { return .None }
+    if b.alias[x_n.slot] != i || axis + 1 != steps[i].shape.len() { return .None }
+    let k1 = next_active_step(steps, b.skip, k0 + 1, count)
+    let k2 = if k1 < count { next_active_step(steps, b.skip, k1 + 1, count) } else { count }
+    let k3 = if k2 < count { next_active_step(steps, b.skip, k2 + 1, count) } else { count }
+    let k4 = if k3 < count { next_active_step(steps, b.skip, k3 + 1, count) } else { count }
+    let k5 = if k4 < count { next_active_step(steps, b.skip, k4 + 1, count) } else { count }
+    let k6 = if k5 < count { next_active_step(steps, b.skip, k5 + 1, count) } else { count }
+    let k7 = if k6 < count { next_active_step(steps, b.skip, k6 + 1, count) } else { count }
+    let k8 = if k7 < count { next_active_step(steps, b.skip, k7 + 1, count) } else { count }
+    if k8 >= count || steps[k8].dtype != .F32 { return .None }
+    let m1 = steps[k1].op is .Binary(a1, b1, .Sub) && b.alias[a1.slot] == i && b1.slot == k0
+    let m2 = steps[k2].op is .Unary(a2, .Square) && a2.slot == k1
+    let m3 = steps[k3].op is .Reduce(a3, .Mean, .Some(ax3)) && a3.slot == k2 && ax3 == axis
+    let m4 = steps[k4].op is .Binary(a4, eps_n, .Add) && a4.slot == k3
+        && is_scalar_shape(steps[eps_n.slot].shape)
+    let m5 = steps[k5].op is .Unary(a5, .Sqrt) && a5.slot == k4
+    let m6 = steps[k6].op is .Binary(a6, b6, .Div) && a6.slot == k1 && b6.slot == k5
+    let m7 = steps[k7].op is .Binary(a7, scale_n, .Mul) && a7.slot == k6
+        && steps[scale_n.slot].shape.len() == 1
+    let m8 = steps[k8].op is .Binary(a8, bias_n, .Add) && a8.slot == k7
+        && steps[bias_n.slot].shape.len() == 1
+    if !(m1 && m2 && m3 && m4 && m5 && m6 && m7 && m8) { return .None }
+    let width = steps[i].shape[axis]
+    let rows = shape_numel(steps[i].shape) / width
+    let full = !b.dce_mode
+        || slot_live_after(b, k0, k8)
+        || slot_live_after(b, k2, k8)
+        || slot_live_after(b, k3, k8)
+        || slot_live_after(b, k4, k8)
+        || slot_live_after(b, k7, k8)
+    let write_add = full || slot_live_after(b, i, k8)
+    let write_centered = full || slot_live_after(b, k1, k8)
+    let write_dev = full || slot_live_after(b, k5, k8)
+    let write_norm = full || slot_live_after(b, k6, k8)
+    emit_instr(
+        mut b,
+        .FusedResidualLayerNorm {
+            x: b.alias[xa.slot],
+            residual: b.alias[rb.slot],
+            scale: bin_rhs(steps[k7], b.alias),
+            bias: bin_rhs(steps[k8], b.alias),
+            eps: bin_rhs(steps[k4], b.alias),
+            rows,
+            width,
+            add_out: i,
+            mean_out: k0,
+            centered_out: k1,
+            sq_out: k2,
+            var_out: k3,
+            stab_out: k4,
+            dev_out: k5,
+            norm_out: k6,
+            scaled_out: k7,
+            out: k8,
+            full,
+            write_add,
+            write_centered,
+            write_dev,
+            write_norm,
+        },
+        k8,
+    )
+    .Some(k8 + 1)
+}
+
+// Fuse Residual Add + 6-op RMSNorm into one cache-resident pass (inference & training).
+priv fn try_fuse_cpu_residual_rmsnorm(steps: [Step], mut b: PlanBuilder, i: u64) -> Option<u64> {
+    let .Binary(xa, rb, .Add) = steps[i].op else { return .None }
+    if !steps[i].left_strides.is_empty() { return .None }
+    let x_shape = steps[i].shape.view_of()
+    let rank = x_shape.len()
+    if rank == 0 { return .None }
+    let axis = rank - 1
+    let count = b.count
+    let k0 = next_active_step(steps, b.skip, i + 1, count)
+    if k0 >= count || steps[k0].dtype != .F32 { return .None }
+    let .Unary(sq_in, .Square) = steps[k0].op else { return .None }
+    if b.alias[sq_in.slot] != i { return .None }
+    let k1 = next_active_step(steps, b.skip, k0 + 1, count)
+    let k2 = if k1 < count { next_active_step(steps, b.skip, k1 + 1, count) } else { count }
+    let k3 = if k2 < count { next_active_step(steps, b.skip, k2 + 1, count) } else { count }
+    let k4 = if k3 < count { next_active_step(steps, b.skip, k3 + 1, count) } else { count }
+    let k5 = if k4 < count { next_active_step(steps, b.skip, k4 + 1, count) } else { count }
+    if k5 >= count || steps[k5].dtype != .F32 { return .None }
+    let m1 = steps[k1].op is .Reduce(a1, .Mean, .Some(ax1)) && a1.slot == k0 && ax1 == axis
+    let m2 = steps[k2].op is .Binary(a2, eps_n, .Add) && a2.slot == k1
+        && is_scalar_shape(steps[eps_n.slot].shape)
+    let m3 = steps[k3].op is .Unary(a3, .Rsqrt) && a3.slot == k2
+    let m4 = steps[k4].op is .Binary(a4, b4, .Mul) && b.alias[a4.slot] == i && b4.slot == k3
+    let m5 = steps[k5].op is .Binary(a5, scale_n, .Mul) && a5.slot == k4
+        && steps[scale_n.slot].shape.len() == 1
+    if !(m1 && m2 && m3 && m4 && m5) { return .None }
+    let width = x_shape[axis]
+    let rows = shape_numel(x_shape) / width
+    let full = !b.dce_mode
+        || slot_live_after(b, k0, k5)
+        || slot_live_after(b, k1, k5)
+        || slot_live_after(b, k2, k5)
+    let write_add = full || slot_live_after(b, i, k5)
+    let write_inv_rms = full || slot_live_after(b, k3, k5)
+    let write_norm = full || slot_live_after(b, k4, k5)
+    emit_instr(
+        mut b,
+        .FusedResidualRMSNorm {
+            x: b.alias[xa.slot],
+            residual: b.alias[rb.slot],
+            scale: bin_rhs(steps[k5], b.alias),
+            eps: bin_rhs(steps[k2], b.alias),
+            rows,
+            width,
+            add_out: i,
+            sq_out: k0,
+            mean_sq_out: k1,
+            stab_out: k2,
+            inv_rms_out: k3,
+            norm_out: k4,
+            out: k5,
+            full,
+            write_add,
+            write_inv_rms,
+            write_norm,
+        },
+        k5,
+    )
+    .Some(k5 + 1)
+}
+
+// Fuse tiled FlashAttention: `(Q @ K[^T]) * scale [+ mask] -> LogSoftmax -> Exp -> @ V`
+// when intermediates are dead (avoids materializing O(T^2) attention matrix in RAM!).
+priv fn try_fuse_cpu_flash_attention(steps: [Step], mut b: PlanBuilder, i: u64) -> Option<u64> {
+    if !b.dce_mode { return .None }
+    let .Matmul(qn, kn) = steps[i].op else { return .None }
+    if b.matmul_trans_a[i] || b.pinned[i] { return .None }
+    let s = steps[i]
+    let rank = s.shape.len()
+    if rank < 2 { return .None }
+    let q_len = s.shape[rank - 2]
+    let kv_len = s.shape[rank - 1]
+    let batches = shape_numel(s.shape) / (q_len * kv_len)
+    if batches > 1 && !is_contiguous_batch(s.shape.view_of()[0..rank - 2], s.left_strides, s.right_strides) {
+        return .None
+    }
+    let count = b.count
+    let k1 = next_active_step(steps, b.skip, i + 1, count)
+    if k1 >= count { return .None }
+    // scores * scale
+    let .Binary(sc_a, sc_b, .Mul) = steps[k1].op else { return .None }
+    let scale_slot: u64 = if b.alias[sc_a.slot] == i && is_scalar_shape(steps[sc_b.slot].shape) {
+        b.alias[sc_b.slot]
+    } else if b.alias[sc_b.slot] == i && is_scalar_shape(steps[sc_a.slot].shape) {
+        b.alias[sc_a.slot]
+    } else {
+        return .None
+    }
+    if slot_live_after(b, i, k1) { return .None }
+
+    // Optional + 2D mask `[q_len, kv_len]`
+    let k_next = next_active_step(steps, b.skip, k1 + 1, count)
+    if k_next >= count { return .None }
+    let has_mask = false
+    let mask_slot: u64 = 0
+    let logits_slot = k1
+    let k_lsm = k_next
+    if steps[k_next].op is .Binary(ma, mb, .Add) {
+        let ma_s = b.alias[ma.slot]
+        let mb_s = b.alias[mb.slot]
+        let cand_mask: Option<u64> = if ma_s == k1 {
+            .Some(mb_s)
+        } else if mb_s == k1 {
+            .Some(ma_s)
+        } else {
+            .None
+        }
+        if cand_mask is .Some(ms) {
+            let msh = steps[ms].shape.view_of()
+            if msh.len() == 2 && msh[0] == q_len && msh[1] == kv_len && !slot_live_after(b, k1, k_next) {
+                has_mask = true
+                mask_slot = ms
+                logits_slot = k_next
+                k_lsm = next_active_step(steps, b.skip, k_next + 1, count)
+                if k_lsm >= count { return .None }
+            }
+        }
+    }
+    let .LogSoftmax(la, l_ax) = steps[k_lsm].op else { return .None }
+    if b.alias[la.slot] != logits_slot || l_ax + 1 != rank { return .None }
+    let k_exp = next_active_step(steps, b.skip, k_lsm + 1, count)
+    if k_exp >= count { return .None }
+    let .Unary(ea, .Exp) = steps[k_exp].op else { return .None }
+    if b.alias[ea.slot] != k_lsm { return .None }
+    let k_out = next_active_step(steps, b.skip, k_exp + 1, count)
+    if k_out >= count { return .None }
+    let .Matmul(pa, vn) = steps[k_out].op else { return .None }
+    if b.alias[pa.slot] != k_exp || b.matmul_trans_a[k_out] || b.matmul_trans_b[k_out] {
+        return .None
+    }
+    let out_s = steps[k_out]
+    if out_s.shape.len() != rank { return .None }
+    let head_dim = out_s.shape[rank - 1]
+    if steps[qn.slot].shape[rank - 1] != head_dim { return .None }
+    if batches > 1 && !is_contiguous_batch(out_s.shape.view_of()[0..rank - 2], out_s.left_strides, out_s.right_strides) {
+        return .None
+    }
+    // Only fuse when none of the intermediate attention tensors are read later!
+    if slot_live_after(b, i, k_out)
+        || slot_live_after(b, k1, k_out)
+        || slot_live_after(b, logits_slot, k_out)
+        || slot_live_after(b, k_lsm, k_out)
+        || slot_live_after(b, k_exp, k_out) {
+        return .None
+    }
+    let q_slot = b.alias[qn.slot]
+    let k_slot = if b.matmul_trans_b[i] { b.matmul_src_b[i] } else { b.alias[kn.slot] }
+    let v_slot = b.alias[vn.slot]
+    emit_instr(
+        mut b,
+        .FusedFlashAttention {
+            q: q_slot,
+            k: k_slot,
+            v: v_slot,
+            scale: scale_slot,
+            mask: mask_slot,
+            has_mask,
+            trans_k: b.matmul_trans_b[i],
+            batches,
+            q_len,
+            kv_len,
+            head_dim,
+            out: k_out,
+        },
+        k_out,
+    )
+    .Some(k_out + 1)
+}
+
+// General elementwise-chain fusion (2..8 consecutive contiguous unary/flat-binary/scalar-binary steps)
+// executed in stack-allocated 256-float L1 tiles when intermediates are dead.
+priv fn try_fuse_cpu_elem_chain(steps: [Step], mut b: PlanBuilder, i: u64) -> Option<u64> {
+    if !b.dce_mode { return .None }
+    let n = shape_numel(steps[i].shape)
+    if n < 64 { return .None }
+    let ops: Vec<ElemChainStep> = []
+    let input_slot: u64 = 0
+    // Classify seed step `i`.
+    match steps[i].op {
+        .Unary(x, uop) => {
+            if uop is .Positive && b.positive_arg[i] != i { return .None }
+            input_slot = b.alias[x.slot]
+            ops.push(.Unary(uop))
+        }
+        .Binary(x, y, bop) => {
+            let rx = b.alias[x.slot]
+            let ry = b.alias[y.slot]
+            if steps[i].left_strides.is_empty() && shape_numel(steps[rx].shape) == n
+                && shape_numel(steps[ry].shape) == n {
+                input_slot = rx
+                ops.push(.BinaryRight { op: bop, rhs_slot: ry, is_scalar: false })
+            } else if is_right_scalar_step(steps, steps[i], bop, n) && shape_numel(steps[rx].shape) == n {
+                input_slot = rx
+                ops.push(.BinaryRight { op: bop, rhs_slot: ry, is_scalar: true })
+            } else if is_left_scalar_step(steps, steps[i], bop, n) && shape_numel(steps[ry].shape) == n {
+                input_slot = ry
+                ops.push(.BinaryLeft { op: bop, lhs_slot: rx, is_scalar: true })
+            } else {
+                return .None
+            }
+        }
+        _ => return .None
+    }
+    let cur = i
+    while ops.len() < 8 {
+        let nxt = next_active_step(steps, b.skip, cur + 1, b.count)
+        if nxt >= b.count { break }
+        if step_needs_typed_exec(steps, nxt) { break }
+        if slot_live_after(b, cur, nxt) { break }
+        if shape_numel(steps[nxt].shape) != n { break }
+        let matched = false
+        match steps[nxt].op {
+            .Unary(x, uop) => {
+                if !(uop is .Positive && b.positive_arg[nxt] != nxt) && b.alias[x.slot] == cur {
+                    ops.push(.Unary(uop))
+                    matched = true
+                }
+            }
+            .Binary(x, y, bop) => {
+                let rx = b.alias[x.slot]
+                let ry = b.alias[y.slot]
+                if rx == cur && ry != cur {
+                    if steps[nxt].left_strides.is_empty() && shape_numel(steps[ry].shape) == n {
+                        ops.push(.BinaryRight { op: bop, rhs_slot: ry, is_scalar: false })
+                        matched = true
+                    } else if is_right_scalar_step(steps, steps[nxt], bop, n) {
+                        ops.push(.BinaryRight { op: bop, rhs_slot: ry, is_scalar: true })
+                        matched = true
+                    }
+                } else if ry == cur && rx != cur {
+                    if steps[nxt].left_strides.is_empty() && shape_numel(steps[rx].shape) == n {
+                        ops.push(.BinaryLeft { op: bop, lhs_slot: rx, is_scalar: false })
+                        matched = true
+                    } else if is_left_scalar_step(steps, steps[nxt], bop, n) {
+                        ops.push(.BinaryLeft { op: bop, lhs_slot: rx, is_scalar: true })
+                        matched = true
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !matched { break }
+        cur = nxt
+    }
+    if ops.len() < 2 { return .None }
+    let chain_idx = b.elem_chains.len()
+    b.elem_chains.push(ElemChainDesc { input_slot, out_slot: cur, numel: n, ops })
+    emit_instr(mut b, .FusedElemChain { chain_idx, out: cur }, cur)
+    .Some(cur + 1)
 }
 
 // Fuse ReLU backward: Positive(x) + Mul(dy, mask) -> select(x > 0, dy, 0).
@@ -1273,39 +1650,53 @@ priv fn try_fuse_cpu_square_backward(steps: [Step], mut b: PlanBuilder, i: u64) 
     .Some(k1 + 1)
 }
 
-// --- Ordered CPU fusion pass dispatcher ---
+// --- Ordered CPU fusion pass dispatcher (inference & training parity) ---
 
 priv fn try_fuse_cpu_step(
     steps: [Step],
     mut b: PlanBuilder,
     i: u64,
 ) -> Option<u64> fails { Error } {
+    if try_fuse_cpu_flash_attention(steps, mut b, i) is .Some(next) { return .Some(next) }
+    if try_fuse_cpu_residual_layernorm(steps, mut b, i) is .Some(next) { return .Some(next) }
+    if try_fuse_cpu_residual_rmsnorm(steps, mut b, i) is .Some(next) { return .Some(next) }
     if try_fuse_cpu_layernorm(steps, mut b, i) is .Some(next) { return .Some(next) }
     if try_fuse_cpu_rmsnorm(steps, mut b, i) is .Some(next) { return .Some(next) }
     if try_fuse_cpu_scale_mask_softmax(steps, mut b, i) is .Some(next) { return .Some(next) }
     if try_fuse_cpu_softmax(steps, mut b, i)? is .Some(next) { return .Some(next) }
     if try_fuse_cpu_swiglu(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if !b.training {
-        return try_fuse_cpu_matmul_bias_full(steps, mut b, i)
+    if b.training {
+        if try_fuse_cpu_batched_matmul_sum(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_matmul_bias(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_multi_axis_sum(steps, mut b, i)? is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_adam_powers(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_adam_step(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_rmsprop_or_adagrad_step(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_lion_step(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_sgd_step(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_silu_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_gelu_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_tanh_or_rsqrt_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_sigmoid_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_softmax_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_log_softmax_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+    } else {
+        if try_fuse_cpu_matmul_bias_full(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if b.dce_mode {
+            if try_fuse_cpu_matmul_bias(steps, mut b, i) is .Some(next) { return .Some(next) }
+            if try_fuse_cpu_multi_axis_sum(steps, mut b, i)? is .Some(next) { return .Some(next) }
+        }
     }
-    if try_fuse_cpu_batched_matmul_sum(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_matmul_bias(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_multi_axis_sum(steps, mut b, i)? is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_adam_powers(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_adam_step(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_rmsprop_or_adagrad_step(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_lion_step(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_sgd_step(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_silu_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_gelu_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_tanh_or_rsqrt_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_sigmoid_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_softmax_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_log_softmax_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+    if try_fuse_cpu_matmul_act(steps, mut b, i) is .Some(next) { return .Some(next) }
     if try_fuse_cpu_rope(steps, mut b, i) is .Some(next) { return .Some(next) }
     if try_fuse_cpu_grad_clip_value(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_bias_relu(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_relu_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
-    if try_fuse_cpu_mse_forward(steps, mut b, i) is .Some(next) { return .Some(next) }
-    try_fuse_cpu_square_backward(steps, mut b, i)
+    if try_fuse_cpu_bias_act(steps, mut b, i) is .Some(next) { return .Some(next) }
+    if b.training {
+        if try_fuse_cpu_relu_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_mse_forward(steps, mut b, i) is .Some(next) { return .Some(next) }
+        if try_fuse_cpu_square_backward(steps, mut b, i) is .Some(next) { return .Some(next) }
+    } else if b.dce_mode {
+        if try_fuse_cpu_mse_forward(steps, mut b, i) is .Some(next) { return .Some(next) }
+    }
+    try_fuse_cpu_elem_chain(steps, mut b, i)
 }

@@ -1,6 +1,39 @@
 /// Compiled CPU execution schedule IR, static liveness analysis, and instruction lowering.
 namespace heme
 
+/// Optimization statistics collected during static CPU `Graph` compilation.
+@derive(Copy, Eq, Show)
+pub struct PlanOptStats {
+    /// Steps eliminated by Dead Code Elimination (DCE).
+    pub dce_eliminated: u64 = 0
+    /// Steps eliminated by Common Subexpression Elimination (CSE).
+    pub cse_eliminated: u64 = 0
+    /// Steps evaluated at compile time by Constant Folding.
+    pub const_folded: u64 = 0
+    /// Steps simplified by algebraic identities (`x+0`, `x*1`, `x*0`, `--x`, double reshape/transpose/cast).
+    pub alg_simplified: u64 = 0
+    /// Matmul operands whose transposes were folded (including dual-transpose `A^T @ B^T`).
+    pub transpose_folded: u64 = 0
+    /// Multi-op fusion patterns applied to the compiled instruction stream.
+    pub fusions_applied: u64 = 0
+    /// Final compiled instruction count.
+    pub instr_count: u64 = 0
+}
+
+@derive(Copy)
+priv enum ElemChainStep {
+    Unary(Unary)
+    BinaryRight { op: Binary, rhs_slot: u64, is_scalar: bool }
+    BinaryLeft { op: Binary, lhs_slot: u64, is_scalar: bool }
+}
+
+priv struct ElemChainDesc {
+    priv input_slot: u64
+    priv out_slot: u64
+    priv numel: u64
+    priv ops: Vec<ElemChainStep>
+}
+
 // --- Compiled CPU schedule IR ---
 
 @derive(Copy)
@@ -294,6 +327,85 @@ priv enum CpuInstr {
         wd: u64
         has_wd: bool
     }
+    FusedMatmul2DAct {
+        a: u64
+        b: u64
+        m: u64
+        n: u64
+        k: u64
+        act: u8
+        mm_out: u64
+        out: u64
+        write_mm: bool
+    }
+    FusedBiasAct2D {
+        a: u64
+        b: u64
+        rows: u64
+        width: u64
+        act: u8
+        bias_out: u64
+        out: u64
+        write_bias: bool
+    }
+    FusedResidualLayerNorm {
+        x: u64
+        residual: u64
+        scale: u64
+        bias: u64
+        eps: u64
+        rows: u64
+        width: u64
+        add_out: u64
+        mean_out: u64
+        centered_out: u64
+        sq_out: u64
+        var_out: u64
+        stab_out: u64
+        dev_out: u64
+        norm_out: u64
+        scaled_out: u64
+        out: u64
+        full: bool
+        write_add: bool
+        write_centered: bool
+        write_dev: bool
+        write_norm: bool
+    }
+    FusedResidualRMSNorm {
+        x: u64
+        residual: u64
+        scale: u64
+        eps: u64
+        rows: u64
+        width: u64
+        add_out: u64
+        sq_out: u64
+        mean_sq_out: u64
+        stab_out: u64
+        inv_rms_out: u64
+        norm_out: u64
+        out: u64
+        full: bool
+        write_add: bool
+        write_inv_rms: bool
+        write_norm: bool
+    }
+    FusedFlashAttention {
+        q: u64
+        k: u64
+        v: u64
+        scale: u64
+        mask: u64
+        has_mask: bool
+        trans_k: bool
+        batches: u64
+        q_len: u64
+        kv_len: u64
+        head_dim: u64
+        out: u64
+    }
+    FusedElemChain { chain_idx: u64, out: u64 }
     Extended { step_slot: u64 }
 }
 
@@ -365,6 +477,10 @@ priv struct CpuPlan {
     priv has_extended: bool = false
     priv par_sched: ParallelSchedule
     priv pool_sched: FusedPoolSchedule
+    priv elem_chains: Vec<ElemChainDesc> = []
+    priv slot_alias: Vec<u64> = []
+    priv folded_consts: Vec<(u64, Tensor)> = []
+    priv opt_stats: PlanOptStats = PlanOptStats {}
 }
 
 priv fn empty_plan() -> CpuPlan {
@@ -376,6 +492,10 @@ priv fn empty_plan() -> CpuPlan {
         has_extended: false,
         par_sched: empty_par_sched(),
         pool_sched: empty_fused_pool(),
+        elem_chains: [],
+        slot_alias: [],
+        folded_consts: [],
+        opt_stats: PlanOptStats {},
     }
 }
 
@@ -387,6 +507,10 @@ priv fn invalidate_plan(mut p: CpuPlan) {
     p.has_extended = false
     clear_par_sched(mut p.par_sched)
     clear_fused_pool(mut p.pool_sched)
+    p.elem_chains.clear()
+    p.slot_alias.clear()
+    p.folded_consts.clear()
+    p.opt_stats = PlanOptStats {}
 }
 
 // --- Instruction classification ---
@@ -477,6 +601,7 @@ priv fn classify_gather(steps: [Step], step_slot: u64, a: u64, out: u64) -> CpuI
 priv struct PlanBuilder {
     priv count: u64
     priv training: bool
+    priv dce_mode: bool
     priv alias: Vec<u64>
     priv pinned: Vec<bool>
     priv is_update_src: Vec<bool>
@@ -492,12 +617,132 @@ priv struct PlanBuilder {
     priv instrs: Vec<CpuInstr>
     priv end_slots: Vec<u64>
     priv has_extended: bool
+    priv elem_chains: Vec<ElemChainDesc>
+    priv folded_consts: Vec<(u64, Tensor)>
+    priv opt_stats: PlanOptStats
 }
 
 priv fn emit_instr(mut b: PlanBuilder, instr: CpuInstr, end_slot: u64) {
     if instr is .Extended { b.has_extended = true }
     b.instrs.push(instr)
     b.end_slots.push(end_slot)
+}
+
+priv fn opt_const_scalar(
+    steps: [Step],
+    const_vals: [Option<Tensor>],
+    slot: u64,
+) -> Option<f32> {
+    if slot >= const_vals.len() { return .None }
+    if const_vals[slot] is .Some(t) {
+        if t.numel() == 1 { return .Some(t.data()[0]) }
+    }
+    if steps[slot].op is .Broadcast(sc) {
+        let scs = sc.slot
+        if scs < const_vals.len() && const_vals[scs] is .Some(t) && t.numel() == 1 {
+            return .Some(t.data()[0])
+        }
+    }
+    .None
+}
+
+priv fn opt_is_pure_foldable(op: Op) -> bool {
+    op is .Unary(_, _)
+        | .Binary(_, _, _)
+        | .Matmul(_, _)
+        | .Reshape(_)
+        | .Broadcast(_)
+        | .Permute(_)
+        | .Reduce(_, _, _)
+        | .LogSoftmax(_, _)
+        | .Select(_, _, _)
+        | .Slice { .. }
+        | .Concat(_, _, _)
+        | .Pad(_, _, _, _, _)
+}
+
+priv fn opt_is_pure_cse(op: Op) -> bool {
+    opt_is_pure_foldable(op) || (op is .Cast(_, _) | .Gather(_, _, _) | .IndexSelect(_, _, _))
+}
+
+priv fn opt_is_commutative(op: Binary) -> bool {
+    op is .Add | .Mul | .Min | .Max | .Eq | .Ne
+}
+
+priv fn opt_cse_key(steps: [Step], alias: [u64], i: u64) -> Option<str> {
+    let s = steps[i]
+    if !opt_is_pure_cse(s.op) { return .None }
+    let key = ""
+    match s.op {
+        .Unary(x, op) => key.push("U:${op}:${alias[x.slot]}")
+        .Binary(a, b, op) => {
+            let ra = alias[a.slot]
+            let rb = alias[b.slot]
+            if opt_is_commutative(op) && rb < ra {
+                key.push("B:${op}:${rb}:${ra}")
+            } else {
+                key.push("B:${op}:${ra}:${rb}")
+            }
+        }
+        .Matmul(a, b) => key.push("M:${alias[a.slot]}:${alias[b.slot]}")
+        .Reshape(x) => key.push("R:${alias[x.slot]}")
+        .Broadcast(x) => key.push("Br:${alias[x.slot]}")
+        .Permute(x) => {
+            key.push("P:${alias[x.slot]}:")
+            for ax in s.axes { key.push("${ax},") }
+        }
+        .Reduce(x, op, ax) => key.push("Red:${op}:${ax}:${alias[x.slot]}")
+        .LogSoftmax(x, ax) => key.push("LS:${ax}:${alias[x.slot]}")
+        .Select(c, a, b) => key.push("Sel:${alias[c.slot]}:${alias[a.slot]}:${alias[b.slot]}")
+        .Slice { x, axis, start, len, stride } => {
+            key.push("Sl:${alias[x.slot]}:${axis}:${start}:${len}:${stride}")
+        }
+        .Concat(a, b, ax) => key.push("Cat:${ax}:${alias[a.slot]}:${alias[b.slot]}")
+        .Pad(x, ax, bef, aft, mode) => key.push("Pad:${ax}:${bef}:${aft}:${mode}:${alias[x.slot]}")
+        .Cast(x, dt) => key.push("Cast:${dt}:${alias[x.slot]}")
+        .Gather(src, idx, ax) => key.push("G:${ax}:${alias[src.slot]}:${alias[idx.slot]}")
+        .IndexSelect(src, idx, ax) => key.push("IS:${ax}:${alias[src.slot]}:${alias[idx.slot]}")
+        _ => return .None
+    }
+    key.push("|${s.dtype}|")
+    for d in s.shape { key.push("${d}x") }
+    .Some(move key)
+}
+
+priv fn opt_is_identity_perm(p1: [u64], p2: [u64]) -> bool {
+    if p1.len() != p2.len() { return false }
+    for d in 0..p1.len() {
+        let mid = p2[d]
+        if mid >= p1.len() || p1[mid] != d { return false }
+    }
+    true
+}
+
+priv fn opt_compute_reachable_mask(
+    g: Graph,
+    count: u64,
+    roots: [u64],
+) -> Vec<bool> {
+    let steps = g.steps.view_of()
+    let reach = Vec.filled(count, false)
+    for r in roots {
+        if r < count { reach[r] = true }
+    }
+    for j in 0..count {
+        let i = count - 1 - j
+        if !reach[i] { continue }
+        let op = steps[i].op
+        let (slots, arity) = op_input_slots(op)
+        for k in 0..arity {
+            if slots[k] < count { reach[slots[k]] = true }
+        }
+        if step_has_extra_inputs(op) {
+            for s in collect_extra_inputs(g, op) {
+                if s < count { reach[s] = true }
+            }
+        }
+    }
+    reach
 }
 
 priv fn analyze_plan_core(
@@ -516,89 +761,278 @@ priv fn analyze_plan_core(
     let skip = Vec.filled(count, false)
     let no_alias = Vec.filled(count, false)
     let relu_source = Vec.filled(count, std.u64.MAX)
-    let exp_source = Vec.filled(count, std.u64.MAX)
+    let opt_stats = PlanOptStats {}
+    let dce_mode = training || subset_mask.is_some()
 
+    // --- Pass 1: Dead Code Elimination (DCE) ---
     if subset_mask is .Some(in_sub) {
         for i in 0..count {
-            if !is_leaf_like(steps[i].op) && !in_sub[i] { skip[i] = true }
+            if !is_leaf_like(steps[i].op) && !in_sub[i] {
+                skip[i] = true
+                opt_stats.dce_eliminated += 1
+            }
+        }
+    } else if training {
+        let roots: Vec<u64> = []
+        if objective is .Some(obj) && obj.slot < count { roots.push(obj.slot) }
+        for u in updates {
+            if u.source.slot < count { roots.push(u.source.slot) }
+        }
+        for u in g.buffer_updates {
+            if u.source.slot < count { roots.push(u.source.slot) }
+        }
+        if !roots.is_empty() {
+            let reach = opt_compute_reachable_mask(g, count, roots.view_of())
+            for i in 0..count {
+                if !is_leaf_like(steps[i].op) && !reach[i] {
+                    skip[i] = true
+                    opt_stats.dce_eliminated += 1
+                }
+            }
         }
     }
 
-    if training {
-        if objective is .Some(obj) && obj.slot < count { pinned[obj.slot] = true }
-        for u in updates {
-            if u.source.slot < count {
-                pinned[u.source.slot] = true
-                is_update_src[u.source.slot] = true
-            }
+    if objective is .Some(obj) && obj.slot < count { pinned[obj.slot] = true }
+    for u in updates {
+        if u.source.slot < count {
+            pinned[u.source.slot] = true
+            is_update_src[u.source.slot] = true
         }
-        // Inputs to shape-inspecting or extended-executed ops keep their own buffer shape and slot.
-        for i in 0..count {
-            if skip[i] { continue }
-            let op = steps[i].op
-            if step_needs_typed_exec(steps, i) {
-                let (ins, arity) = op_input_slots(op)
-                for k in 0..arity {
-                    if ins[k] < count { no_alias[ins[k]] = true }
-                }
-                if step_has_extra_inputs(op) {
-                    for s in collect_extra_inputs(g, op) {
-                        if s < count { no_alias[s] = true }
-                    }
-                }
+    }
+    for u in g.buffer_updates {
+        if u.source.slot < count { pinned[u.source.slot] = true }
+    }
+
+    // Inputs to shape-inspecting or extended-executed ops keep their own buffer shape and slot.
+    for i in 0..count {
+        if skip[i] { continue }
+        let op = steps[i].op
+        if step_needs_typed_exec(steps, i) {
+            if op is .Cast(csrc, cdt) && steps[csrc.slot].dtype == cdt && !pinned[i] {
                 continue
             }
-            match op {
-                .Unfold(x, _)
-                | .Fold(x, _)
-                | .LogSoftmax(x, _)
-                | .Unfold3d(x, _)
-                | .Fold3d(x, _)
-                | .Cast(x, _)
-                | .Fft { x, .. }
-                | .AuxOutput(x, _) => { no_alias[x.slot] = true }
-                .Linalg { a, b, .. } => {
-                    no_alias[a.slot] = true
-                    if b is .Some(bn) { no_alias[bn.slot] = true }
+            let (ins, arity) = op_input_slots(op)
+            for k in 0..arity {
+                if ins[k] < count { no_alias[ins[k]] = true }
+            }
+            if step_has_extra_inputs(op) {
+                for s in collect_extra_inputs(g, op) {
+                    if s < count { no_alias[s] = true }
                 }
-                .QuantizedMatmul { x, .. } | .Structured24Matmul { x, .. } => {
-                    no_alias[x.slot] = true
+            }
+            continue
+        }
+        match op {
+            .Unfold(x, _)
+            | .Fold(x, _)
+            | .LogSoftmax(x, _)
+            | .Unfold3d(x, _)
+            | .Fold3d(x, _)
+            | .Cast(x, _)
+            | .Fft { x, .. }
+            | .AuxOutput(x, _) => { no_alias[x.slot] = true }
+            .Linalg { a, b, .. } => {
+                no_alias[a.slot] = true
+                if b is .Some(bn) { no_alias[bn.slot] = true }
+            }
+            .QuantizedMatmul { x, .. } | .Structured24Matmul { x, .. } => {
+                no_alias[x.slot] = true
+            }
+            .SparseMatmul { dense, .. } => { no_alias[dense.slot] = true }
+            op if step_has_extra_inputs(op) => {
+                for s in collect_extra_inputs(g, op) {
+                    if s < count { no_alias[s] = true }
                 }
-                .SparseMatmul { dense, .. } => { no_alias[dense.slot] = true }
-                op if step_has_extra_inputs(op) => {
-                    for s in collect_extra_inputs(g, op) {
-                        if s < count { no_alias[s] = true }
+            }
+            _ => {}
+        }
+    }
+
+    // --- Pass 2: Constant Folding, Algebraic Simplification, and General CSE (inference & training) ---
+    let is_const = Vec.filled(count, false)
+    let const_vals: Vec<Option<Tensor>> = Vec.with_capacity(count)
+    for _ in 0..count { const_vals.push(.None) }
+    let folded_consts: Vec<(u64, Tensor)> = []
+    for i in 0..count {
+        if steps[i].op is .Leaf(.Constant) && steps[i].dtype == .F32 {
+            if g.values[i] is .Some(t) {
+                is_const[i] = true
+                if t.numel() <= 65536 { const_vals[i] = .Some(t.clone()) }
+            }
+        }
+    }
+
+    let cse_table: Map<str, u64> = []
+    for i in 0..count {
+        if skip[i] || is_leaf_like(steps[i].op) { continue }
+        let s = steps[i]
+
+        // 2a. Constant folding over immutable `.Leaf(.Constant)` pure F32 subexpressions.
+        if !is_update_src[i] && s.dtype == .F32 && opt_is_pure_foldable(s.op)
+            && shape_numel(s.shape) <= 65536 {
+            let (ins, arity) = op_input_slots(s.op)
+            let all_const = arity > 0
+            for k in 0..arity {
+                let src = alias[ins[k]]
+                if !is_const[src] || const_vals[src].is_none() { all_const = false; break }
+            }
+            if all_const {
+                // Remap op inputs to canonical alias slots before evaluating against `const_vals`.
+                let remapped_op = remap_op_with(s.op) { n => steps[alias[n.slot]].node }
+                let tmp_step = Step {
+                    node: s.node,
+                    op: remapped_op,
+                    shape: s.shape.clone(),
+                    axes: s.axes.clone(),
+                    left_strides: s.left_strides.clone(),
+                    right_strides: s.right_strides.clone(),
+                    dtype: .F32,
+                    tracked: false,
+                }
+                let out_buf = Tensor { dims: s.shape.clone(), values: Vec.filled(shape_numel(s.shape), 0.0f32) }
+                let fold_ok = try {
+                    provide { blas.Ref, DenseGemm } {
+                        execute(tmp_step, const_vals.view_of(), mut out_buf)?
+                    }
+                }
+                if fold_ok is .Ok(_) && all_finite_simd(out_buf.data()) {
+                    is_const[i] = true
+                    const_vals[i] = .Some(out_buf.clone())
+                    folded_consts.push((i, move out_buf))
+                    skip[i] = true
+                    opt_stats.const_folded += 1
+                    continue
+                }
+            }
+        }
+
+        // 2b. Algebraic Simplification (x+0, x*1, x*0, --x, double reshape/transpose/cast).
+        if !pinned[i] && !no_alias[i] {
+            let simplified = false
+            match s.op {
+                .Binary(a, b, op) if s.dtype == .F32 && steps[alias[a.slot]].dtype == .F32
+                    && steps[alias[b.slot]].dtype == .F32 => {
+                    let ra = alias[a.slot]
+                    let rb = alias[b.slot]
+                    let ca = opt_const_scalar(steps, const_vals.view_of(), ra)
+                    let cb = opt_const_scalar(steps, const_vals.view_of(), rb)
+                    match op {
+                        .Add => {
+                            if cb is .Some(v) && v == 0.0 && steps[ra].shape.view_of().eq(s.shape.view_of()) {
+                                alias[i] = ra; skip[i] = true; simplified = true
+                            } else if ca is .Some(v) && v == 0.0 && steps[rb].shape.view_of().eq(s.shape.view_of()) {
+                                alias[i] = rb; skip[i] = true; simplified = true
+                            }
+                        }
+                        .Sub => {
+                            if cb is .Some(v) && v == 0.0 && steps[ra].shape.view_of().eq(s.shape.view_of()) {
+                                alias[i] = ra; skip[i] = true; simplified = true
+                            }
+                        }
+                        .Mul => {
+                            if cb is .Some(v) && v == 1.0 && steps[ra].shape.view_of().eq(s.shape.view_of()) {
+                                alias[i] = ra; skip[i] = true; simplified = true
+                            } else if ca is .Some(v) && v == 1.0 && steps[rb].shape.view_of().eq(s.shape.view_of()) {
+                                alias[i] = rb; skip[i] = true; simplified = true
+                            } else if ((cb is .Some(v) && v == 0.0) || (ca is .Some(v) && v == 0.0))
+                                && shape_numel(s.shape) <= 65536 {
+                                let z = Tensor { dims: s.shape.clone(), values: Vec.filled(shape_numel(s.shape), 0.0f32) }
+                                is_const[i] = true
+                                const_vals[i] = .Some(z.clone())
+                                folded_consts.push((i, move z))
+                                skip[i] = true
+                                simplified = true
+                            }
+                        }
+                        .Div => {
+                            if cb is .Some(v) && v == 1.0 && steps[ra].shape.view_of().eq(s.shape.view_of()) {
+                                alias[i] = ra; skip[i] = true; simplified = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Unary(x, .Neg) => {
+                    let rx = alias[x.slot]
+                    if steps[rx].op is .Unary(inner, .Neg)
+                        && steps[alias[inner.slot]].dtype == s.dtype
+                        && steps[alias[inner.slot]].shape.view_of().eq(s.shape.view_of()) {
+                        alias[i] = alias[inner.slot]
+                        skip[i] = true
+                        simplified = true
+                    }
+                }
+                .Reshape(src) => {
+                    let rs = alias[src.slot]
+                    if steps[rs].dtype == s.dtype {
+                        let same_shape = steps[rs].shape.view_of().eq(s.shape.view_of())
+                        if same_shape {
+                            alias[i] = rs
+                            skip[i] = true
+                            simplified = true
+                        } else if steps[rs].op is .Reshape(orig) {
+                            let ro = alias[orig.slot]
+                            if steps[ro].dtype == s.dtype && steps[ro].shape.view_of().eq(s.shape.view_of()) {
+                                alias[i] = ro
+                                skip[i] = true
+                                simplified = true
+                            } else if training && s.dtype == .F32 && steps[ro].dtype == .F32 {
+                                alias[i] = ro
+                                skip[i] = true
+                                simplified = true
+                            }
+                        } else if training && s.dtype == .F32 && steps[rs].dtype == .F32 {
+                            alias[i] = rs
+                            skip[i] = true
+                            simplified = true
+                        }
+                    }
+                }
+                .Permute(src) => {
+                    let rs = alias[src.slot]
+                    if steps[rs].op is .Permute(orig) && steps[rs].dtype == s.dtype
+                        && opt_is_identity_perm(steps[rs].axes.view_of(), s.axes.view_of()) {
+                        alias[i] = alias[orig.slot]
+                        skip[i] = true
+                        simplified = true
+                    }
+                }
+                .Cast(src, dst_dt) => {
+                    let rs = alias[src.slot]
+                    if steps[rs].dtype == dst_dt {
+                        alias[i] = rs
+                        skip[i] = true
+                        simplified = true
                     }
                 }
                 _ => {}
             }
+            if simplified {
+                opt_stats.alg_simplified += 1
+                continue
+            }
         }
-        // Zero-copy Reshape aliasing, ReLU positive-mask forwarding, and Exp CSE in training mode.
-        for i in 0..count {
-            if skip[i] { continue }
-            match steps[i].op {
-                .Reshape(src) => {
-                    if !pinned[i] && !no_alias[i] && steps[i].dtype == .F32 && steps[src.slot].dtype == .F32 {
-                        alias[i] = alias[src.slot]
+
+        // Record ReLU source for training-mode Positive(x) -> Positive(relu(x)) forwarding.
+        if training && s.op is .Unary(x, .Relu) && relu_source[x.slot] == std.u64.MAX {
+            relu_source[x.slot] = i
+        }
+
+        // 2c. General Common Subexpression Elimination (CSE) across pure ops (inference & training).
+        if !pinned[i] && !no_alias[i] {
+            if opt_cse_key(steps, alias.view_of(), i) is .Some(key) {
+                if cse_table.get_view(key) is .Some(prev_slot) {
+                    let prev = alias[prev_slot]
+                    if steps[prev].shape.view_of().eq(s.shape.view_of())
+                        && steps[prev].dtype == s.dtype {
+                        alias[i] = prev
                         skip[i] = true
+                        opt_stats.cse_eliminated += 1
+                        continue
                     }
+                } else {
+                    cse_table.insert(move key, i)
                 }
-                .Unary(x, .Relu) => {
-                    // For any float x, relu(x) > 0 <=> x > 0. Record so Positive(x) can read relu(x).
-                    if relu_source[x.slot] == std.u64.MAX { relu_source[x.slot] = i }
-                }
-                .Unary(x, .Exp) => {
-                    let rx = alias[x.slot]
-                    if exp_source[rx] != std.u64.MAX && !pinned[i] && !no_alias[i]
-                        && steps[i].dtype == .F32 && steps[rx].dtype == .F32 {
-                        // Reuse already-computed `exp(x)` (e.g. `probs` from Softmax forward reused by LogSoftmax backward).
-                        alias[i] = exp_source[rx]
-                        skip[i] = true
-                    } else if exp_source[rx] == std.u64.MAX && steps[i].dtype == .F32 {
-                        exp_source[rx] = i
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -607,7 +1041,7 @@ priv fn analyze_plan_core(
     let positive_arg = Vec.from_fn(count) { i => i }
     if training {
         for i in 0..count {
-            if steps[i].op is .Unary(x, .Positive) {
+            if !skip[i] && steps[i].op is .Unary(x, .Positive) {
                 let r = relu_source[x.slot]
                 if r != std.u64.MAX && r < i { positive_arg[i] = r }
             }
@@ -642,40 +1076,43 @@ priv fn analyze_plan_core(
         }
     }
 
-    // Pre-mark dead 2D or batched last-2-axes transposes consumed exclusively by a Matmul (training mode).
+    // --- Pass 3: Dual-Transpose (`A^T @ B^T`, `A^T @ B`, `A @ B^T`) folding in BOTH inference and training ---
     let matmul_trans_a = Vec.filled(count, false)
     let matmul_trans_b = Vec.filled(count, false)
     let matmul_src_a = Vec.filled(count, 0u64)
     let matmul_src_b = Vec.filled(count, 0u64)
-    if training {
-        for i in 0..count {
-            if skip[i] { continue }
-            if steps[i].op is .Matmul(ax, bx) {
-                let s = steps[i]
-                let rank = s.shape.len()
-                let m = s.shape[rank - 2]
-                let n = s.shape[rank - 1]
-                let batch = s.shape.view_of()[0..rank - 2]
-                let batches = shape_numel(s.shape) / (m * n)
-                let can_fuse_batch = batches == 1
-                    || is_contiguous_batch(batch, s.left_strides, s.right_strides)
-                if can_fuse_batch && n >= 8 {
-                    let ra = alias[ax.slot]
-                    let rb = alias[bx.slot]
-                    if !pinned[ra] && use_count[ra] == 1 && is_last2_transpose_step(steps, ra)
-                        && steps[ra].shape.view_of().eq(steps[ax.slot].shape.view_of()) {
-                        if steps[ra].op is .Permute(orig_a) {
-                            matmul_trans_a[i] = true
-                            matmul_src_a[i] = alias[orig_a.slot]
-                            skip[ra] = true
-                        }
-                    } else if !pinned[rb] && use_count[rb] == 1 && is_last2_transpose_step(steps, rb)
-                        && steps[rb].shape.view_of().eq(steps[bx.slot].shape.view_of()) {
-                        if steps[rb].op is .Permute(orig_b) {
-                            matmul_trans_b[i] = true
-                            matmul_src_b[i] = alias[orig_b.slot]
-                            skip[rb] = true
-                        }
+    for i in 0..count {
+        if skip[i] { continue }
+        if steps[i].op is .Matmul(ax, bx) && steps[i].dtype == .F32 {
+            let s = steps[i]
+            let rank = s.shape.len()
+            let m = s.shape[rank - 2]
+            let n = s.shape[rank - 1]
+            let batch = s.shape.view_of()[0..rank - 2]
+            let batches = shape_numel(s.shape) / (m * n)
+            let can_fuse_batch = batches == 1
+                || is_contiguous_batch(batch, s.left_strides, s.right_strides)
+            if can_fuse_batch && (n >= 8 || dce_mode) {
+                let ra = alias[ax.slot]
+                let rb = alias[bx.slot]
+                if !pinned[ra] && is_last2_transpose_step(steps, ra)
+                    && steps[ra].dtype == .F32
+                    && steps[ra].shape.view_of().eq(steps[ax.slot].shape.view_of()) {
+                    if steps[ra].op is .Permute(orig_a) && steps[alias[orig_a.slot]].dtype == .F32 {
+                        matmul_trans_a[i] = true
+                        matmul_src_a[i] = alias[orig_a.slot]
+                        opt_stats.transpose_folded += 1
+                        if dce_mode && use_count[ra] == 1 { skip[ra] = true }
+                    }
+                }
+                if !pinned[rb] && is_last2_transpose_step(steps, rb)
+                    && steps[rb].dtype == .F32
+                    && steps[rb].shape.view_of().eq(steps[bx.slot].shape.view_of()) {
+                    if steps[rb].op is .Permute(orig_b) && steps[alias[orig_b.slot]].dtype == .F32 {
+                        matmul_trans_b[i] = true
+                        matmul_src_b[i] = alias[orig_b.slot]
+                        opt_stats.transpose_folded += 1
+                        if dce_mode && use_count[rb] == 1 { skip[rb] = true }
                     }
                 }
             }
@@ -707,6 +1144,7 @@ priv fn analyze_plan_core(
     PlanBuilder {
         count,
         training,
+        dce_mode,
         alias,
         pinned,
         is_update_src,
@@ -722,6 +1160,9 @@ priv fn analyze_plan_core(
         instrs: [],
         end_slots: [],
         has_extended: false,
+        elem_chains: [],
+        folded_consts,
+        opt_stats,
     }
 }
 
@@ -746,44 +1187,16 @@ priv fn lower_general_instr(steps: [Step], b: PlanBuilder, i: u64) -> CpuInstr f
             let k = orig_lhs[orig_lhs.len() - 1]
             let batch = s.shape.view_of()[0..rank - 2]
             let batches = shape_numel(s.shape) / (m * n)
-            if b.matmul_trans_a[i] {
+            if b.matmul_trans_a[i] || b.matmul_trans_b[i] {
+                let a_slot = if b.matmul_trans_a[i] { b.matmul_src_a[i] } else { b.alias[x.slot] }
+                let b_slot = if b.matmul_trans_b[i] { b.matmul_src_b[i] } else { b.alias[y.slot] }
+                let ta: blas.Transpose = if b.matmul_trans_a[i] { .Trans } else { .NoTrans }
+                let tb: blas.Transpose = if b.matmul_trans_b[i] { .Trans } else { .NoTrans }
                 if batches == 1 {
-                    .Matmul2D {
-                        a: b.matmul_src_a[i],
-                        b: b.alias[y.slot],
-                        m, n, k,
-                        trans_a: .Trans,
-                        trans_b: .NoTrans,
-                        out: i,
-                    }
+                    .Matmul2D { a: a_slot, b: b_slot, m, n, k, trans_a: ta, trans_b: tb, out: i }
                 } else {
                     .MatmulContigBatch {
-                        a: b.matmul_src_a[i],
-                        b: b.alias[y.slot],
-                        batches, m, n, k,
-                        trans_a: .Trans,
-                        trans_b: .NoTrans,
-                        out: i,
-                    }
-                }
-            } else if b.matmul_trans_b[i] {
-                if batches == 1 {
-                    .Matmul2D {
-                        a: b.alias[x.slot],
-                        b: b.matmul_src_b[i],
-                        m, n, k,
-                        trans_a: .NoTrans,
-                        trans_b: .Trans,
-                        out: i,
-                    }
-                } else {
-                    .MatmulContigBatch {
-                        a: b.alias[x.slot],
-                        b: b.matmul_src_b[i],
-                        batches, m, n, k,
-                        trans_a: .NoTrans,
-                        trans_b: .Trans,
-                        out: i,
+                        a: a_slot, b: b_slot, batches, m, n, k, trans_a: ta, trans_b: tb, out: i,
                     }
                 }
             } else {
@@ -998,6 +1411,7 @@ priv fn compile_plan_core(
             continue
         }
         if try_fuse_cpu_step(steps, mut b, i)? is .Some(next) {
+            b.opt_stats.fusions_applied += 1
             i = next
             continue
         }
@@ -1013,6 +1427,7 @@ priv fn compile_plan_core(
             if s < count && !b.checked_update[s] { unchecked_updates.push(s) }
         }
     }
+    b.opt_stats.instr_count = b.instrs.len()
     CpuPlan {
         compiled_count: count,
         instrs: move b.instrs,
@@ -1021,11 +1436,43 @@ priv fn compile_plan_core(
         has_extended: b.has_extended,
         par_sched: empty_par_sched(),
         pool_sched: empty_fused_pool(),
+        elem_chains: move b.elem_chains,
+        slot_alias: move b.alias,
+        folded_consts: move b.folded_consts,
+        opt_stats: b.opt_stats,
     }
 }
 
 priv fn compile_plan(g: Graph, count: u64, training: bool) -> CpuPlan fails { Error } {
     compile_plan_core(g, count, training, .None, g.objective, g.updates)?
+}
+
+priv fn compile_plan_for_outputs(g: Graph, outputs: [Node]) -> CpuPlan fails { Error } {
+    let roots: Vec<u64> = Vec.with_capacity(outputs.len())
+    for n in outputs {
+        let _ = g.step(n)?
+        roots.push(n.slot)
+    }
+    let count = g.steps.len()
+    let reach = opt_compute_reachable_mask(g, count, roots.view_of())
+    compile_plan_core(g, count, false, .Some(move reach), .None, [])?
+}
+
+/// Returns compilation optimization statistics (DCE, CSE, constant folding, algebraic simplification,
+/// transpose folding, and fusion counts) for `g`'s forward execution plan.
+pub fn Graph.forward_opt_stats(mut g: Graph) -> PlanOptStats fails { Error } {
+    let count = g.steps.len()
+    if g.forward_plan.compiled_count != count {
+        g.forward_plan = compile_plan(g, count, false)?
+    }
+    g.forward_plan.opt_stats
+}
+
+/// Returns compilation optimization statistics for `g`'s DCE-pruned plan targeting `output`.
+pub fn Graph.forward_to_opt_stats(mut g: Graph, output: Node) -> PlanOptStats fails { Error } {
+    let _ = g.step(output)?
+    let plan = compile_plan_for_outputs(g, [output])?
+    plan.opt_stats
 }
 
 priv fn compile_subset_plan(
