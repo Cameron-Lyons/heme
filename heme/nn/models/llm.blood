@@ -2103,6 +2103,8 @@ pub struct GenerationConfig {
     pub stop_token_ids: Vec<u64> = []
     pub stop_sequences: Vec<Vec<u64>> = []
     pub grammar: Option<GrammarConstraint> = .None
+    /// Maximum prompt tokens processed per chunked prefill pass (`>= 1`).
+    pub prefill_chunk_size: u64 = 16
 }
 
 priv fn llm_contains_u64(items: [u64], target: u64) -> bool {
@@ -2218,6 +2220,7 @@ priv fn llm_generate_loop(
 
 priv fn llm_generate_static(
     mut g: Graph,
+    weights: EngModelWeights,
     prompt_ids: [u64],
     vocab_size: u64,
     max_seq_len: u64,
@@ -2239,15 +2242,10 @@ priv fn llm_generate_static(
                     .None => {
                         let token_leaf = g.index_input(IndexTensor.new([1, 1], [prompt_ids[0].to_i64()])?)?
                         let (caches, logits_node) = setup(mut g, token_leaf)?
-                        let last_logits = Tensor.zeros([vocab_size])?
-                        for i in 0..prompt_ids.len() {
-                            g.assign_indices(token_leaf, IndexTensor.new([1, 1], [prompt_ids[i].to_i64()])?)?
-                            g.forward()?
-                            if i + 1 == prompt_ids.len() {
-                                last_logits = g.read(logits_node)?.to_owned().reshape([vocab_size])?
-                            }
-                            StaticKvCache.commit_all_and_advance(caches.view_of(), mut g, 1)?
-                        }
+                        // Chunked prefill into `StaticKvCache` buffers (avoiding 1-token-at-a-time prefill).
+                        let last_logits = eng_prefill_chunked_into_static(
+                            weights, prompt_ids, config.prefill_chunk_size, caches.view_of(), mut g,
+                        )?
                         state = .Some((move caches, token_leaf, logits_node))
                         last_logits
                     }
@@ -2268,7 +2266,8 @@ priv fn llm_generate_static(
     )?
 }
 
-/// Runs autoregressive decoding on `LlamaModel` using dynamic `KvCache`s, streaming each
+/// Runs autoregressive decoding on `LlamaModel` with chunked prefill and O(1) graph size
+/// (backed by `MultiLayerPagedKvCache` with zero per-step graph growth), streaming each
 /// generated token ID to `on_token` (return `false` to stop early). Stops on `stop_token_ids`
 /// (excluded from output), `stop_sequences`, grammar completion, `max_new_tokens`, or `max_seq_len`.
 pub fn LlamaModel.generate(
@@ -2279,40 +2278,13 @@ pub fn LlamaModel.generate(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
-    let vocab_size = model.config.vocab_size
-    let caches = model.new_caches()
-    llm_generate_loop(
-        prompt_ids,
-        vocab_size,
-        model.config.max_seq_len,
-        config,
-        mut rng,
-        { tok_opt =>
-            try {
-                match tok_opt {
-                    .None => {
-                        let prompt_node = g.index_constant(llm_make_prompt_index_tensor(prompt_ids)?)?
-                        let prefill_logits = model.forward_cached(mut g, prompt_node, mut caches)?
-                        g.forward()?
-                        g.read(prefill_logits)?
-                            .narrow(1, prompt_ids.len() - 1, 1)?
-                            .reshape([vocab_size])?
-                    }
-                    .Some(next_tok) => {
-                        let tok_node = g.index_constant(IndexTensor.new([1, 1], [next_tok.to_i64()])?)?
-                        let step_logits = model.forward_cached(mut g, tok_node, mut caches)?
-                        g.forward()?
-                        g.read(step_logits)?.to_owned().reshape([vocab_size])?
-                    }
-                }
-            }
-        },
-        on_token,
-    )?
+    let weights = eng_snapshot_llama(model, g)?
+    eng_generate_o1(weights, prompt_ids, config, mut rng, on_token)?
 }
 
-/// Runs fixed-shape static-graph autoregressive decoding on `LlamaModel` using a single
-/// compiled `[1, 1]` graph backed by `StaticKvCache`, streaming each generated token to `on_token`.
+/// Runs fixed-shape static-graph autoregressive decoding on `LlamaModel` using chunked prefill
+/// into `StaticKvCache` buffers followed by a single compiled `[1, 1]` static decode graph,
+/// streaming each generated token to `on_token`.
 pub fn LlamaModel.generate_static(
     model: LlamaModel,
     mut g: Graph,
@@ -2321,8 +2293,9 @@ pub fn LlamaModel.generate_static(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
+    let weights = eng_snapshot_llama(model, g)?
     llm_generate_static(
-        mut g, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
+        mut g, weights, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
         { mut g, leaf =>
             try {
                 let caches = model.new_static_caches(mut g, 1)?
@@ -2334,7 +2307,8 @@ pub fn LlamaModel.generate_static(
     )?
 }
 
-/// Runs autoregressive decoding on `Gpt2Model` using dynamic `KvCache`s, streaming each
+/// Runs autoregressive decoding on `Gpt2Model` with chunked prefill and O(1) graph size
+/// (backed by `MultiLayerPagedKvCache` with zero per-step graph growth), streaming each
 /// generated token ID to `on_token` (return `false` to stop early).
 pub fn Gpt2Model.generate(
     model: Gpt2Model,
@@ -2344,40 +2318,13 @@ pub fn Gpt2Model.generate(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
-    let vocab_size = model.config.vocab_size
-    let caches = model.new_caches()
-    llm_generate_loop(
-        prompt_ids,
-        vocab_size,
-        model.config.max_seq_len,
-        config,
-        mut rng,
-        { tok_opt =>
-            try {
-                match tok_opt {
-                    .None => {
-                        let prompt_node = g.index_constant(llm_make_prompt_index_tensor(prompt_ids)?)?
-                        let prefill_logits = model.forward_cached(mut g, prompt_node, mut caches)?
-                        g.forward()?
-                        g.read(prefill_logits)?
-                            .narrow(1, prompt_ids.len() - 1, 1)?
-                            .reshape([vocab_size])?
-                    }
-                    .Some(next_tok) => {
-                        let tok_node = g.index_constant(IndexTensor.new([1, 1], [next_tok.to_i64()])?)?
-                        let step_logits = model.forward_cached(mut g, tok_node, mut caches)?
-                        g.forward()?
-                        g.read(step_logits)?.to_owned().reshape([vocab_size])?
-                    }
-                }
-            }
-        },
-        on_token,
-    )?
+    let weights = eng_snapshot_gpt2(model, g)?
+    eng_generate_o1(weights, prompt_ids, config, mut rng, on_token)?
 }
 
-/// Runs fixed-shape static-graph autoregressive decoding on `Gpt2Model` using a single
-/// compiled `[1, 1]` graph backed by `StaticKvCache`, streaming each generated token to `on_token`.
+/// Runs fixed-shape static-graph autoregressive decoding on `Gpt2Model` using chunked prefill
+/// into `StaticKvCache` buffers followed by a single compiled `[1, 1]` static decode graph,
+/// streaming each generated token to `on_token`.
 pub fn Gpt2Model.generate_static(
     model: Gpt2Model,
     mut g: Graph,
@@ -2386,8 +2333,9 @@ pub fn Gpt2Model.generate_static(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
+    let weights = eng_snapshot_gpt2(model, g)?
     llm_generate_static(
-        mut g, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
+        mut g, weights, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
         { mut g, leaf =>
             try {
                 let caches = model.new_static_caches(mut g, 1)?

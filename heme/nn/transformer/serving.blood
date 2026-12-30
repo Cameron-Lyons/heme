@@ -413,6 +413,82 @@ pub fn PagedKvCache.append_tokens(
     cache.tables.insert(seq_id, move bt)
 }
 
+/// Rolls back `seq_id` to `new_len` tokens (`new_len <= current_len`), releasing any trailing
+/// physical blocks no longer referenced by the truncated sequence back to the free pool.
+pub fn PagedKvCache.truncate_sequence(
+    mut cache: PagedKvCache,
+    seq_id: u64,
+    new_len: u64,
+) fails { Error } {
+    let .Some(bt) = cache.tables.remove(seq_id) else {
+        fail .OutOfBounds { axis: 0, index: seq_id }
+    }
+    if new_len > bt.seq_len {
+        cache.tables.insert(seq_id, move bt)
+        fail .OutOfBounds { axis: 2, index: new_len }
+    }
+    let keep_blocks = cache.blocks_for_tokens(new_len)
+    while bt.blocks.len() > keep_blocks {
+        let .Some(pb) = srv_pop_u64(mut bt.blocks) else { break }
+        cache.release_block(pb)?
+    }
+    bt.seq_len = new_len
+    cache.tables.insert(seq_id, move bt)
+}
+
+/// Appends a batch (`batch = seq_ids.len() >= 1`) of `[batch, num_kv_heads, add_len, head_dim]`
+/// keys and values into each sequence's paged KV block table in one call.
+pub fn PagedKvCache.append_tokens_batch(
+    mut cache: PagedKvCache,
+    seq_ids: [u64],
+    new_k: Tensor,
+    new_v: Tensor,
+) fails { Error } {
+    let ks = new_k.shape()
+    let vs = new_v.shape()
+    if seq_ids.is_empty() || ks.len() != 4 || !ks.eq(vs) { fail .IncompatibleShapes }
+    if ks[0] != seq_ids.len() || ks[1] != cache.num_kv_heads || ks[3] != cache.head_dim {
+        fail .IncompatibleShapes
+    }
+    let add_len = ks[2]
+    let total_needed: u64 = 0
+    for sid in seq_ids {
+        total_needed += cache.blocks_needed_for_append(sid, add_len)?
+    }
+    if total_needed > cache.free_blocks.len() {
+        fail .OutOfBounds { axis: 0, index: total_needed }
+    }
+    for b in 0..seq_ids.len() {
+        let kb = new_k.narrow(0, b, 1)?
+        let vb = new_v.narrow(0, b, 1)?
+        cache.append_tokens(seq_ids[b], kb, vb)?
+    }
+}
+
+/// Runs batched (`batch = seq_ids.len() >= 1`) eager paged GQA scaled dot-product attention over
+/// `queries` (`[batch, num_q_heads, q_len, head_dim]`) with per-sequence position `offsets`.
+pub fn PagedKvCache.paged_attention_batch_eager(
+    cache: PagedKvCache,
+    seq_ids: [u64],
+    queries: Tensor,
+    offsets: [u64],
+    causal: bool,
+) -> Tensor fails { Error } {
+    let qs = queries.shape()
+    if seq_ids.is_empty() || offsets.len() != seq_ids.len() || qs.len() != 4 {
+        fail .IncompatibleShapes
+    }
+    if qs[0] != seq_ids.len() || qs[3] != cache.head_dim {
+        fail .IncompatibleShapes
+    }
+    let parts: Vec<Tensor> = Vec.with_capacity(seq_ids.len())
+    for b in 0..seq_ids.len() {
+        let qb = queries.narrow(0, b, 1)?
+        parts.push(cache.paged_attention_eager(seq_ids[b], qb, offsets[b], causal)?)
+    }
+    Tensor.concat(parts.view_of(), 0)?
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn srv_rescale_acc(mut o: [f32], alpha: f32) {
@@ -1409,6 +1485,18 @@ pub fn PrefixCache.insert(
     inserted
 }
 
+/// Inserts newly completed full `block_size`-token blocks produced during autoregressive decode
+/// (or prefill) for `all_tokens` mapped to `physical_blocks` into the prefix trie.
+/// Returns the number of newly cached blocks.
+pub fn PrefixCache.insert_decode_blocks(
+    mut pc: PrefixCache,
+    mut kv_cache: PagedKvCache,
+    all_tokens: [u64],
+    physical_blocks: [u64],
+) -> u64 fails { Error } {
+    pc.insert(mut kv_cache, all_tokens, physical_blocks)?
+}
+
 /// Read-only prefix probe returning the longest cached block-aligned match without
 /// mutating hit/miss statistics or LRU timestamps.
 pub fn PrefixCache.peek_prefix(pc: PrefixCache, token_ids: [u64]) -> PrefixMatch {
@@ -1571,6 +1659,25 @@ pub enum RequestStatus {
     Finished
 }
 
+/// Preemption strategy used by `ContinuousBatchScheduler` when physical KV blocks are exhausted.
+@derive(Copy, Eq, Show)
+pub enum PreemptionMode {
+    /// Frees the victim's KV blocks and recomputes its prompt+generated tokens upon resumption.
+    Recompute
+    /// Copies the victim's KV block payloads out to host CPU swap buffers and restores them
+    /// verbatim upon resumption without recomputing prefill.
+    Swap
+}
+
+/// Per-request generation parameters (sampling hyperparameters, stop criteria, and optional
+/// multi-LoRA adapter routing) attached to each `SequenceRequest`.
+pub struct RequestParams {
+    pub sampling: SamplingConfig = SamplingConfig {}
+    pub stop_token_ids: Vec<u64> = []
+    pub stop_sequences: Vec<Vec<u64>> = []
+    pub lora_adapter_id: Option<u64> = .None
+}
+
 /// Scheduling budgets and policies for `ContinuousBatchScheduler`.
 @derive(Copy, Show)
 pub struct SchedulerConfig {
@@ -1578,6 +1685,7 @@ pub struct SchedulerConfig {
     pub max_num_seqs: u64 = 16
     pub max_prefill_chunk: u64 = 64
     pub enable_prefix_cache: bool = true
+    pub preemption_mode: PreemptionMode = .Recompute
 }
 
 /// Per-request metadata tracked by `ContinuousBatchScheduler`.
@@ -1590,6 +1698,55 @@ pub struct SequenceRequest {
     pub prefilled_tokens: u64
     pub cached_prefix_tokens: u64
     pub num_preemptions: u64
+    pub params: RequestParams = RequestParams {}
+}
+
+priv struct SrvSwapEntry {
+    priv num_blocks: u64
+    priv seq_len: u64
+    priv k_blocks: Vec<f32>
+    priv v_blocks: Vec<f32>
+}
+
+priv fn srv_swap_out_paged(mut kv_cache: PagedKvCache, seq_id: u64) -> SrvSwapEntry fails { Error } {
+    let bt = kv_cache.block_table(seq_id)?
+    let block_elems = kv_cache.block_size * kv_cache.num_kv_heads * kv_cache.head_dim
+    let nb = bt.blocks.len()
+    let k_blocks: Vec<f32> = Vec.with_capacity(nb * block_elems)
+    let v_blocks: Vec<f32> = Vec.with_capacity(nb * block_elems)
+    for pb in bt.blocks {
+        let base = pb * block_elems
+        for i in 0..block_elems {
+            k_blocks.push(kv_cache.k_pool[base + i])
+            v_blocks.push(kv_cache.v_pool[base + i])
+        }
+    }
+    kv_cache.free_sequence(seq_id)?
+    SrvSwapEntry { num_blocks: nb, seq_len: bt.seq_len, k_blocks, v_blocks }
+}
+
+priv fn srv_swap_in_paged(
+    mut kv_cache: PagedKvCache,
+    seq_id: u64,
+    entry: SrvSwapEntry,
+) fails { Error } {
+    if kv_cache.tables.contains(seq_id) { fail .DuplicateName }
+    if entry.num_blocks > kv_cache.free_blocks.len() {
+        fail .OutOfBounds { axis: 0, index: entry.num_blocks }
+    }
+    let block_elems = kv_cache.block_size * kv_cache.num_kv_heads * kv_cache.head_dim
+    let blocks: Vec<u64> = Vec.with_capacity(entry.num_blocks)
+    for b in 0..entry.num_blocks {
+        let pb = srv_alloc_phys_block(mut kv_cache)?
+        blocks.push(pb)
+        let dst_base = pb * block_elems
+        let src_base = b * block_elems
+        for i in 0..block_elems {
+            kv_cache.k_pool[dst_base + i] = entry.k_blocks[src_base + i]
+            kv_cache.v_pool[dst_base + i] = entry.v_blocks[src_base + i]
+        }
+    }
+    kv_cache.tables.insert(seq_id, BlockTable { blocks, seq_len: entry.seq_len })
 }
 
 /// One scheduled prefill chunk or single-token decode step inside a `ScheduleBatch`.
@@ -1624,6 +1781,10 @@ pub struct ContinuousBatchScheduler {
     priv finished_ids: Vec<u64>
     priv next_seq_id: u64
     priv total_preemptions: u64
+    priv swapped: Map<u64, SrvSwapEntry> = Map.new()
+    priv ml_swapped: Map<u64, SrvMlSwapEntry> = Map.new()
+    priv swap_outs: u64 = 0
+    priv swap_ins: u64 = 0
 }
 
 /// Constructs a `ContinuousBatchScheduler` aligned with a `PagedKvCache` of `block_size`.
@@ -1655,13 +1816,16 @@ pub fn ContinuousBatchScheduler.new(
     }
 }
 
-/// Enqueues a new generation request in `.Waiting` state and returns its assigned `seq_id`.
-pub fn ContinuousBatchScheduler.add_request(
+/// Enqueues a new generation request in `.Waiting` state with explicit per-request
+/// `RequestParams` (sampling, stop tokens/sequences, LoRA adapter ID) and returns `seq_id`.
+pub fn ContinuousBatchScheduler.add_request_with_params(
     mut sched: ContinuousBatchScheduler,
     prompt_tokens: [u64],
     max_new_tokens: u64,
+    params: RequestParams,
 ) -> u64 fails { Error } {
     if prompt_tokens.is_empty() { fail .InvalidHyperparameter }
+    gen_validate_sampling(params.sampling)?
     let seq_id = sched.next_seq_id
     sched.next_seq_id += 1
     let req = SequenceRequest {
@@ -1673,10 +1837,20 @@ pub fn ContinuousBatchScheduler.add_request(
         prefilled_tokens: 0,
         cached_prefix_tokens: 0,
         num_preemptions: 0,
+        params: params.clone(),
     }
     sched.requests.insert(seq_id, move req)
     sched.waiting_queue.push(seq_id)
     seq_id
+}
+
+/// Enqueues a new generation request in `.Waiting` state and returns its assigned `seq_id`.
+pub fn ContinuousBatchScheduler.add_request(
+    mut sched: ContinuousBatchScheduler,
+    prompt_tokens: [u64],
+    max_new_tokens: u64,
+) -> u64 fails { Error } {
+    sched.add_request_with_params(prompt_tokens, max_new_tokens, RequestParams {})?
 }
 
 priv fn srv_all_tokens(req: SequenceRequest) -> Vec<u64> {
@@ -1706,13 +1880,23 @@ priv fn srv_preempt_victim(
     victim_id: u64,
     mut batch: ScheduleBatch,
 ) fails { Error } {
+    let did_swap = false
     if kv_cache.has_sequence(victim_id) {
-        kv_cache.free_sequence(victim_id)?
+        if sched.config.preemption_mode is .Swap {
+            let entry = srv_swap_out_paged(mut kv_cache, victim_id)?
+            sched.swapped.insert(victim_id, move entry)
+            sched.swap_outs += 1
+            did_swap = true
+        } else {
+            kv_cache.free_sequence(victim_id)?
+        }
     }
     if sched.requests.remove(victim_id) is .Some(req) {
         req.status = .Preempted
-        req.prefilled_tokens = 0
-        req.cached_prefix_tokens = 0
+        if !did_swap {
+            req.prefilled_tokens = 0
+            req.cached_prefix_tokens = 0
+        }
         req.num_preemptions += 1
         sched.requests.insert(victim_id, move req)
     }
@@ -1742,6 +1926,63 @@ priv fn srv_admit_from_queue(
         let .Some(req_view) = sched.requests.get_view(sid) else { break }
         let all_tokens = srv_all_tokens(req_view)
         let rem_gen = req_view.max_new_tokens > req_view.generated_tokens.len()
+
+        // Fast CPU swap-in path for sequences preempted under `PreemptionMode.Swap`.
+        if from_preempted {
+            if sched.swapped.get_view(sid) is .Some(sw_view) {
+                let sw_blocks = sw_view.num_blocks
+                let sw_seq_len = sw_view.seq_len
+                let rem_prefill = if all_tokens.len() > sw_seq_len { all_tokens.len() - sw_seq_len } else { 0 }
+                let sw_is_prefill = rem_prefill > 0
+                let avail_tokens = token_budget - used_tokens
+                let sw_want: u64 = if sw_is_prefill {
+                    let cap_chunk = std.num.min(sched.config.max_prefill_chunk, avail_tokens)
+                    std.num.min(rem_prefill, cap_chunk)
+                } else if rem_gen {
+                    1
+                } else {
+                    0
+                }
+                let extra_blocks = kv_cache.blocks_for_tokens(sw_seq_len + sw_want)
+                let delta_blocks = if extra_blocks > sw_blocks { extra_blocks - sw_blocks } else { 0 }
+                let need_total = sw_blocks + delta_blocks
+                if kv_cache.num_free_blocks() < reserved_blocks + need_total {
+                    srv_evict_prefix_if_needed(mut sched, mut kv_cache, reserved_blocks + need_total)?
+                }
+                if kv_cache.num_free_blocks() < reserved_blocks + need_total { break }
+
+                let _ = srv_pop_front_u64(mut sched.preempted_queue)
+                let .Some(sw_entry) = sched.swapped.remove(sid) else { break }
+                srv_swap_in_paged(mut kv_cache, sid, sw_entry)?
+                sched.swap_ins += 1
+                batch.resumed_seq_ids.push(sid)
+
+                let .Some(req) = sched.requests.remove(sid) else {
+                    fail .OutOfBounds { axis: 0, index: sid }
+                }
+                req.prefilled_tokens = sw_seq_len
+                if sw_want == 0 {
+                    req.status = .Finished
+                    kv_cache.free_sequence(sid)?
+                    sched.finished_ids.push(sid)
+                    sched.requests.insert(sid, move req)
+                    continue
+                }
+                req.status = if sw_is_prefill { .Prefilling } else { .Decoding }
+                sched.requests.insert(sid, move req)
+                sched.running_queue.push(sid)
+                let span = ScheduledTokenSpan {
+                    seq_id: sid,
+                    is_prefill: sw_is_prefill,
+                    start_pos: sw_seq_len,
+                    num_tokens: sw_want,
+                }
+                if sw_is_prefill { batch.prefill_spans.push(span) } else { batch.decode_spans.push(span) }
+                used_tokens += sw_want
+                reserved_blocks += delta_blocks
+                continue
+            }
+        }
 
         // Peek prefix match before committing so failed admission never skews cache stats.
         let peek_matched: u64 = match sched.prefix_cache {
@@ -2057,6 +2298,13 @@ pub fn ContinuousBatchScheduler.commit_decode(
     }
     req.generated_tokens.push(next_token)
     req.prefilled_tokens += 1
+    let all_tokens = srv_all_tokens(req)
+    // Cache newly completed full decode blocks in the prefix trie when crossing a block boundary.
+    if all_tokens.len() >= kv_cache.block_size && all_tokens.len() % kv_cache.block_size == 0 {
+        srv_cache_completed_prefix(
+            mut sched, mut kv_cache, seq_id, all_tokens.view_of(), all_tokens.len(),
+        )?
+    }
     let finished = is_eos || req.generated_tokens.len() >= req.max_new_tokens
     if finished {
         req.status = .Finished
@@ -2082,6 +2330,8 @@ pub fn ContinuousBatchScheduler.abort_request(
     let _ = srv_remove_u64(mut sched.preempted_queue, seq_id)
     let _ = srv_remove_u64(mut sched.running_queue, seq_id)
     if kv_cache.has_sequence(seq_id) { kv_cache.free_sequence(seq_id)? }
+    let _ = sched.swapped.remove(seq_id)
+    let _ = sched.ml_swapped.remove(seq_id)
     if !(req.status is .Finished) {
         req.status = .Finished
         sched.finished_ids.push(seq_id)
@@ -2106,6 +2356,7 @@ pub fn ContinuousBatchScheduler.request(
         prefilled_tokens: r.prefilled_tokens,
         cached_prefix_tokens: r.cached_prefix_tokens,
         num_preemptions: r.num_preemptions,
+        params: r.params.clone(),
     }
 }
 
@@ -2150,6 +2401,21 @@ pub fn ContinuousBatchScheduler.num_finished(sched: ContinuousBatchScheduler) ->
 /// Returns the cumulative count of request preemption events recorded by this scheduler.
 pub fn ContinuousBatchScheduler.total_preemptions(sched: ContinuousBatchScheduler) -> u64 {
     sched.total_preemptions
+}
+
+/// Returns the total number of CPU swap-out operations performed under `PreemptionMode.Swap`.
+pub fn ContinuousBatchScheduler.swap_out_count(sched: ContinuousBatchScheduler) -> u64 {
+    sched.swap_outs
+}
+
+/// Returns the total number of CPU swap-in restorations performed under `PreemptionMode.Swap`.
+pub fn ContinuousBatchScheduler.swap_in_count(sched: ContinuousBatchScheduler) -> u64 {
+    sched.swap_ins
+}
+
+/// Returns the number of sequences currently parked in host CPU swap storage.
+pub fn ContinuousBatchScheduler.num_swapped(sched: ContinuousBatchScheduler) -> u64 {
+    sched.swapped.len() + sched.ml_swapped.len()
 }
 
 /// Returns a snapshot of radix prefix-cache hit/miss/block statistics, or `.None` when prefix caching is disabled.
