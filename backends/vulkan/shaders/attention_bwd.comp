@@ -1,0 +1,462 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+// FlashAttention-2 backward kernel (Pass 1: D_i + dQ; Pass 2: dK + dV) for Vulkan 1.1+.
+// Separate pipeline from `attention.comp` so forward and backward each get independent
+// register allocation and uniform control flow without early returns before barriers.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufQ { uint buf_q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufK { uint buf_k[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufV { uint buf_v[]; };
+layout(std430, set = 0, binding = 3) readonly buffer BufMask { uint buf_mask[]; };
+layout(std430, set = 0, binding = 4) readonly buffer BufScale { float buf_scale[]; };
+layout(std430, set = 0, binding = 5) readonly buffer BufO { uint buf_o[]; };
+layout(std430, set = 0, binding = 6) readonly buffer BufLse { float buf_lse[]; };
+layout(std430, set = 0, binding = 7) readonly buffer BufDO { uint buf_do[]; };
+layout(std430, set = 0, binding = 8) buffer BufDScr { float buf_d_scr[]; };
+layout(std430, set = 0, binding = 9) buffer BufDQ { uint buf_dq[]; };
+layout(std430, set = 0, binding = 10) buffer BufDK { uint buf_dk[]; };
+layout(std430, set = 0, binding = 11) buffer BufDV { uint buf_dv[]; };
+layout(std430, set = 0, binding = 12) readonly buffer BufPad12 { uint buf_pad12[]; };
+
+#define HEME_SPEC_BINDING 13
+#include "common.glsl"
+
+shared float sMem[4160];
+shared float sRed0[8][32];
+shared float sRed1[8][32];
+
+float load_q_val(uint base_byte, uint dt, uint idx) {
+    if (dt == DTYPE_F32) return uintBitsToFloat(buf_q[(base_byte >> 2u) + idx]);
+    uint bo = base_byte + (idx << 1u);
+    uint h = (buf_q[bo >> 2u] >> ((bo & 2u) * 8u)) & 0xffffu;
+    return (dt == DTYPE_F16) ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+float load_k_val(uint base_byte, uint dt, uint idx) {
+    if (dt == DTYPE_F32) return uintBitsToFloat(buf_k[(base_byte >> 2u) + idx]);
+    uint bo = base_byte + (idx << 1u);
+    uint h = (buf_k[bo >> 2u] >> ((bo & 2u) * 8u)) & 0xffffu;
+    return (dt == DTYPE_F16) ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+float load_v_val(uint base_byte, uint dt, uint idx) {
+    if (dt == DTYPE_F32) return uintBitsToFloat(buf_v[(base_byte >> 2u) + idx]);
+    uint bo = base_byte + (idx << 1u);
+    uint h = (buf_v[bo >> 2u] >> ((bo & 2u) * 8u)) & 0xffffu;
+    return (dt == DTYPE_F16) ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+float load_mask_val(uint base_byte, uint dt, uint idx) {
+    if (dt == DTYPE_F32) return uintBitsToFloat(buf_mask[(base_byte >> 2u) + idx]);
+    uint bo = base_byte + (idx << 1u);
+    uint h = (buf_mask[bo >> 2u] >> ((bo & 2u) * 8u)) & 0xffffu;
+    return (dt == DTYPE_F16) ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+float load_o_val(uint base_byte, uint dt, uint idx) {
+    if (dt == DTYPE_F32) return uintBitsToFloat(buf_o[(base_byte >> 2u) + idx]);
+    uint bo = base_byte + (idx << 1u);
+    uint h = (buf_o[bo >> 2u] >> ((bo & 2u) * 8u)) & 0xffffu;
+    return (dt == DTYPE_F16) ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+float load_do_val(uint base_byte, uint dt, uint idx) {
+    if (dt == DTYPE_F32) return uintBitsToFloat(buf_do[(base_byte >> 2u) + idx]);
+    uint bo = base_byte + (idx << 1u);
+    uint h = (buf_do[bo >> 2u] >> ((bo & 2u) * 8u)) & 0xffffu;
+    return (dt == DTYPE_F16) ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+void store_dq_val(uint base_byte, uint dt, uint idx, float v) {
+    if (dt == DTYPE_F32) { buf_dq[(base_byte >> 2u) + idx] = floatBitsToUint(v); return; }
+    uint bo = base_byte + (idx << 1u);
+    uint widx = bo >> 2u;
+    uint shift = (bo & 2u) * 8u;
+    uint mask = ~(0xffffu << shift);
+    uint ins = (encode_u16_from_f32(dt, v) & 0xffffu) << shift;
+    uint expected = buf_dq[widx];
+    for (;;) {
+        uint prev = atomicCompSwap(buf_dq[widx], expected, (expected & mask) | ins);
+        if (prev == expected) break;
+        expected = prev;
+    }
+}
+
+void store_dk_val(uint base_byte, uint dt, uint idx, float v) {
+    if (dt == DTYPE_F32) { buf_dk[(base_byte >> 2u) + idx] = floatBitsToUint(v); return; }
+    uint bo = base_byte + (idx << 1u);
+    uint widx = bo >> 2u;
+    uint shift = (bo & 2u) * 8u;
+    uint mask = ~(0xffffu << shift);
+    uint ins = (encode_u16_from_f32(dt, v) & 0xffffu) << shift;
+    uint expected = buf_dk[widx];
+    for (;;) {
+        uint prev = atomicCompSwap(buf_dk[widx], expected, (expected & mask) | ins);
+        if (prev == expected) break;
+        expected = prev;
+    }
+}
+
+void store_dv_val(uint base_byte, uint dt, uint idx, float v) {
+    if (dt == DTYPE_F32) { buf_dv[(base_byte >> 2u) + idx] = floatBitsToUint(v); return; }
+    uint bo = base_byte + (idx << 1u);
+    uint widx = bo >> 2u;
+    uint shift = (bo & 2u) * 8u;
+    uint mask = ~(0xffffu << shift);
+    uint ins = (encode_u16_from_f32(dt, v) & 0xffffu) << shift;
+    uint expected = buf_dv[widx];
+    for (;;) {
+        uint prev = atomicCompSwap(buf_dv[widx], expected, (expected & mask) | ins);
+        if (prev == expected) break;
+        expected = prev;
+    }
+}
+
+void row32_sum2(float v0, float v1, uint tx, uint ty, out float s0, out float s1) {
+    sRed0[ty][tx] = v0;
+    sRed1[ty][tx] = v1;
+    barrier();
+    if (tx < 16u) {
+        sRed0[ty][tx] += sRed0[ty][tx + 16u];
+        sRed1[ty][tx] += sRed1[ty][tx + 16u];
+    }
+    barrier();
+    if (tx < 8u) {
+        sRed0[ty][tx] += sRed0[ty][tx + 8u];
+        sRed1[ty][tx] += sRed1[ty][tx + 8u];
+    }
+    barrier();
+    if (tx < 4u) {
+        sRed0[ty][tx] += sRed0[ty][tx + 4u];
+        sRed1[ty][tx] += sRed1[ty][tx + 4u];
+    }
+    barrier();
+    if (tx < 2u) {
+        sRed0[ty][tx] += sRed0[ty][tx + 2u];
+        sRed1[ty][tx] += sRed1[ty][tx + 2u];
+    }
+    barrier();
+    if (tx == 0u) {
+        sRed0[ty][0] += sRed0[ty][1];
+        sRed1[ty][0] += sRed1[ty][1];
+    }
+    barrier();
+    s0 = sRed0[ty][0];
+    s1 = sRed1[ty][0];
+    barrier();
+}
+
+void run_flash_bwd_dq(VkOpSpec sp) {
+    uint B = sp.left[0].x;
+    uint Hq = sp.left[1].x;
+    uint Hkv = sp.left[2].x;
+    uint Tq = sp.left[3].x;
+    uint Tk = sp.left[4].x;
+    uint Dh = sp.left[5].x;
+    uint mask_rows = sp.left[6].x;
+    uint window_size = sp.left[7].x;
+    bool has_mask = (sp.aux & 1u) != 0u;
+    bool interleaved = (sp.aux & 2u) != 0u;
+    bool causal = (sp.aux & 8u) != 0u;
+    uint q_dt = sp.a_dtype;
+    uint m_dt = sp.b_dtype;
+
+    uint oq = sp.dims[0].x, ok = sp.dims[1].x, ov = sp.dims[2].x, om = sp.dims[3].x;
+    uint osc = sp.dims[4].x >> 2u, oo = sp.dims[5].x, olse = sp.dims[6].x >> 2u;
+    uint odo = sp.dims[7].x, odscr = sp.dims[8].x >> 2u, odq = sp.dims[9].x;
+
+    float scale = buf_scale[osc];
+    uint group = Hq / Hkv;
+    uint q_hd = Hq * Dh, kv_hd = Hkv * Dh;
+    uint q_row_stride = interleaved ? q_hd : Dh;
+    uint kv_row_stride = interleaved ? kv_hd : Dh;
+    uint k_offset = (Tk >= Tq) ? (Tk - Tq) : 0u;
+
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint d_iters = (Dh + 31u) >> 5u;
+    uint kv_stride = (Dh <= 128u) ? 129u : 257u;
+    uint Bc = (Dh <= 128u) ? 16u : 8u;
+    uint s_k_base = 0u;
+    uint s_v_base = Bc * kv_stride;
+
+    for (uint b = gl_WorkGroupID.z; b < B; b += gl_NumWorkGroups.z) {
+        for (uint h = gl_WorkGroupID.y; h < Hq; h += gl_NumWorkGroups.y) {
+            uint h_kv = h / group;
+            uint kv_base = interleaved ? (b * Tk * kv_hd + h_kv * Dh) : ((b * Hkv + h_kv) * Tk * Dh);
+            uint q_head_base = interleaved ? (b * Tq * q_hd + h * Dh) : ((b * Hq + h) * Tq * Dh);
+            uint bh_tq = (b * Hq + h) * Tq;
+
+            for (uint q_base = gl_WorkGroupID.x * 8u; q_base < Tq; q_base += gl_NumWorkGroups.x * 8u) {
+                uint qr = q_base + ty;
+                bool q_valid = (qr < Tq);
+                float q_reg[8];
+                float do_reg[8];
+                float dq_reg[8];
+                float dot_doo = 0.0;
+                for (uint c = 0u; c < 8u; ++c) { q_reg[c] = 0.0; do_reg[c] = 0.0; dq_reg[c] = 0.0; }
+                if (q_valid) {
+                    uint q_row = q_head_base + qr * q_row_stride;
+                    for (uint c = 0u; c < d_iters; ++c) {
+                        uint d = tx + c * 32u;
+                        if (d < Dh) {
+                            q_reg[c] = load_q_val(oq, q_dt, q_row + d);
+                            float dov = load_do_val(odo, q_dt, q_row + d);
+                            float ov_v = load_o_val(oo, q_dt, q_row + d);
+                            do_reg[c] = dov;
+                            dot_doo = fma(dov, ov_v, dot_doo);
+                        }
+                    }
+                }
+                float D_i, dummy;
+                row32_sum2(dot_doo, 0.0, tx, ty, D_i, dummy);
+                if (q_valid && tx == 0u) buf_d_scr[odscr + bh_tq + qr] = D_i;
+                float lse_i = q_valid ? buf_lse[olse + bh_tq + qr] : 0.0;
+
+                for (uint k0 = 0u; k0 < Tk; k0 += Bc) {
+                    uint k_end = min(Tk - k0, Bc);
+                    for (uint kr = ty; kr < Bc; kr += 8u) {
+                        uint k_idx = k0 + kr;
+                        uint sk_row = s_k_base + kr * kv_stride;
+                        uint sv_row = s_v_base + kr * kv_stride;
+                        if (k_idx < Tk) {
+                            uint kv_row = kv_base + k_idx * kv_row_stride;
+                            for (uint d = tx; d < Dh; d += 32u) {
+                                sMem[sk_row + d] = load_k_val(ok, q_dt, kv_row + d);
+                                sMem[sv_row + d] = load_v_val(ov, q_dt, kv_row + d);
+                            }
+                        } else {
+                            for (uint d = tx; d < Dh; d += 32u) {
+                                sMem[sk_row + d] = 0.0;
+                                sMem[sv_row + d] = 0.0;
+                            }
+                        }
+                    }
+                    barrier();
+
+                    for (uint k = 0u; k < k_end; ++k) {
+                        uint k_col = k0 + k;
+                        bool allowed = q_valid;
+                        if (allowed) {
+                            uint q_pos = qr + k_offset;
+                            if (causal && k_col > q_pos) allowed = false;
+                            if (window_size > 0u) {
+                                if (k_col + window_size <= q_pos) allowed = false;
+                                if (!causal && q_pos + window_size <= k_col) allowed = false;
+                            }
+                        }
+                        float dot_qk = 0.0;
+                        float dot_dv = 0.0;
+                        uint sk_row = s_k_base + k * kv_stride;
+                        uint sv_row = s_v_base + k * kv_stride;
+                        if (allowed) {
+                            for (uint c = 0u; c < d_iters; ++c) {
+                                uint d = tx + c * 32u;
+                                if (d < Dh) {
+                                    dot_qk = fma(q_reg[c], sMem[sk_row + d], dot_qk);
+                                    dot_dv = fma(do_reg[c], sMem[sv_row + d], dot_dv);
+                                }
+                            }
+                        }
+                        float s_qk, s_dv;
+                        row32_sum2(dot_qk, dot_dv, tx, ty, s_qk, s_dv);
+                        if (allowed) {
+                            float sc = s_qk * scale;
+                            bool masked_out = false;
+                            if (has_mask) {
+                                uint midx = ((bh_tq + qr) % mask_rows) * Tk + k_col;
+                                float mv = load_mask_val(om, m_dt, midx);
+                                if (mv == -heme_inf()) masked_out = true;
+                                else sc += mv;
+                            }
+                            if (!masked_out && lse_i != -heme_inf()) {
+                                float p = exp(sc - lse_i);
+                                float ds = p * (s_dv - D_i) * scale;
+                                for (uint c = 0u; c < d_iters; ++c) {
+                                    uint d = tx + c * 32u;
+                                    if (d < Dh) dq_reg[c] = fma(ds, sMem[sk_row + d], dq_reg[c]);
+                                }
+                            }
+                        }
+                    }
+                    barrier();
+                }
+
+                if (q_valid) {
+                    uint o_row = q_head_base + qr * q_row_stride;
+                    for (uint c = 0u; c < d_iters; ++c) {
+                        uint d = tx + c * 32u;
+                        if (d < Dh) store_dq_val(odq, q_dt, o_row + d, dq_reg[c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void run_flash_bwd_dkv(VkOpSpec sp) {
+    uint B = sp.left[0].x;
+    uint Hq = sp.left[1].x;
+    uint Hkv = sp.left[2].x;
+    uint Tq = sp.left[3].x;
+    uint Tk = sp.left[4].x;
+    uint Dh = sp.left[5].x;
+    uint mask_rows = sp.left[6].x;
+    uint window_size = sp.left[7].x;
+    bool has_mask = (sp.aux & 1u) != 0u;
+    bool interleaved = (sp.aux & 2u) != 0u;
+    bool causal = (sp.aux & 8u) != 0u;
+    uint q_dt = sp.a_dtype;
+    uint m_dt = sp.b_dtype;
+
+    uint oq = sp.dims[0].x, ok = sp.dims[1].x, ov = sp.dims[2].x, om = sp.dims[3].x;
+    uint osc = sp.dims[4].x >> 2u, olse = sp.dims[6].x >> 2u;
+    uint odo = sp.dims[7].x, odscr = sp.dims[8].x >> 2u;
+    uint odk = sp.dims[10].x, odv = sp.dims[11].x;
+
+    float scale = buf_scale[osc];
+    uint group = Hq / Hkv;
+    uint q_hd = Hq * Dh, kv_hd = Hkv * Dh;
+    uint q_row_stride = interleaved ? q_hd : Dh;
+    uint kv_row_stride = interleaved ? kv_hd : Dh;
+    uint k_offset = (Tk >= Tq) ? (Tk - Tq) : 0u;
+
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint d_iters = (Dh + 31u) >> 5u;
+    uint q_stride = (Dh <= 128u) ? 129u : 257u;
+    uint Br = (Dh <= 128u) ? 16u : 8u;
+    uint s_q_base = 0u;
+    uint s_do_base = Br * q_stride;
+
+    for (uint b = gl_WorkGroupID.z; b < B; b += gl_NumWorkGroups.z) {
+        for (uint h_kv = gl_WorkGroupID.y; h_kv < Hkv; h_kv += gl_NumWorkGroups.y) {
+            uint kv_base = interleaved ? (b * Tk * kv_hd + h_kv * Dh) : ((b * Hkv + h_kv) * Tk * Dh);
+
+            for (uint k_base = gl_WorkGroupID.x * 8u; k_base < Tk; k_base += gl_NumWorkGroups.x * 8u) {
+                uint kr = k_base + ty;
+                bool k_valid = (kr < Tk);
+                float k_reg[8];
+                float v_reg[8];
+                float dk_reg[8];
+                float dv_reg[8];
+                for (uint c = 0u; c < 8u; ++c) { k_reg[c] = 0.0; v_reg[c] = 0.0; dk_reg[c] = 0.0; dv_reg[c] = 0.0; }
+                if (k_valid) {
+                    uint kv_row = kv_base + kr * kv_row_stride;
+                    for (uint c = 0u; c < d_iters; ++c) {
+                        uint d = tx + c * 32u;
+                        if (d < Dh) {
+                            k_reg[c] = load_k_val(ok, q_dt, kv_row + d);
+                            v_reg[c] = load_v_val(ov, q_dt, kv_row + d);
+                        }
+                    }
+                }
+
+                for (uint g = 0u; g < group; ++g) {
+                    uint h = h_kv * group + g;
+                    uint q_head_base = interleaved ? (b * Tq * q_hd + h * Dh) : ((b * Hq + h) * Tq * Dh);
+                    uint bh_tq = (b * Hq + h) * Tq;
+
+                    for (uint q0 = 0u; q0 < Tq; q0 += Br) {
+                        uint q_end = min(Tq - q0, Br);
+                        for (uint r = ty; r < Br; r += 8u) {
+                            uint qr = q0 + r;
+                            uint sq_row = s_q_base + r * q_stride;
+                            uint sdo_row = s_do_base + r * q_stride;
+                            if (qr < Tq) {
+                                uint q_row = q_head_base + qr * q_row_stride;
+                                for (uint d = tx; d < Dh; d += 32u) {
+                                    sMem[sq_row + d] = load_q_val(oq, q_dt, q_row + d);
+                                    sMem[sdo_row + d] = load_do_val(odo, q_dt, q_row + d);
+                                }
+                            } else {
+                                for (uint d = tx; d < Dh; d += 32u) {
+                                    sMem[sq_row + d] = 0.0;
+                                    sMem[sdo_row + d] = 0.0;
+                                }
+                            }
+                        }
+                        barrier();
+
+                        for (uint r = 0u; r < q_end; ++r) {
+                            uint qr = q0 + r;
+                            bool allowed = k_valid;
+                            if (allowed) {
+                                uint q_pos = qr + k_offset;
+                                if (causal && kr > q_pos) allowed = false;
+                                if (window_size > 0u) {
+                                    if (kr + window_size <= q_pos) allowed = false;
+                                    if (!causal && q_pos + window_size <= kr) allowed = false;
+                                }
+                            }
+                            float dot_qk = 0.0;
+                            float dot_dv = 0.0;
+                            uint sq_row = s_q_base + r * q_stride;
+                            uint sdo_row = s_do_base + r * q_stride;
+                            if (allowed) {
+                                for (uint c = 0u; c < d_iters; ++c) {
+                                    uint d = tx + c * 32u;
+                                    if (d < Dh) {
+                                        dot_qk = fma(sMem[sq_row + d], k_reg[c], dot_qk);
+                                        dot_dv = fma(sMem[sdo_row + d], v_reg[c], dot_dv);
+                                    }
+                                }
+                            }
+                            float s_qk, s_dv;
+                            row32_sum2(dot_qk, dot_dv, tx, ty, s_qk, s_dv);
+                            if (allowed) {
+                                float sc = s_qk * scale;
+                                bool masked_out = false;
+                                if (has_mask) {
+                                    uint midx = ((bh_tq + qr) % mask_rows) * Tk + kr;
+                                    float mv = load_mask_val(om, m_dt, midx);
+                                    if (mv == -heme_inf()) masked_out = true;
+                                    else sc += mv;
+                                }
+                                float lse_r = buf_lse[olse + bh_tq + qr];
+                                if (!masked_out && lse_r != -heme_inf()) {
+                                    float p = exp(sc - lse_r);
+                                    float D_r = buf_d_scr[odscr + bh_tq + qr];
+                                    float ds = p * (s_dv - D_r) * scale;
+                                    for (uint c = 0u; c < d_iters; ++c) {
+                                        uint d = tx + c * 32u;
+                                        if (d < Dh) {
+                                            dv_reg[c] = fma(p, sMem[sdo_row + d], dv_reg[c]);
+                                            dk_reg[c] = fma(ds, sMem[sq_row + d], dk_reg[c]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        barrier();
+                    }
+                }
+
+                if (k_valid) {
+                    uint kv_row = kv_base + kr * kv_row_stride;
+                    for (uint c = 0u; c < d_iters; ++c) {
+                        uint d = tx + c * 32u;
+                        if (d < Dh) {
+                            store_dk_val(odk, q_dt, kv_row + d, dk_reg[c]);
+                            store_dv_val(odv, q_dt, kv_row + d, dv_reg[c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void main() {
+    VkOpSpec sp = specs[pc.spec_idx];
+    if (sp.op == 2u) {
+        run_flash_bwd_dq(sp);
+    } else {
+        run_flash_bwd_dkv(sp);
+    }
+}

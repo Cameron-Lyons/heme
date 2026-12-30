@@ -2,7 +2,9 @@
 // register-blocked GEMM, and local/multi-rank collective test suite comparing
 // `build/libheme_vulkan.so` directly against `build/libheme_reference.so`.
 #include "test_v4_helpers.hpp"
+#include "../common/dlpack.h"
 
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -969,6 +971,412 @@ void test_more_fusions_optimizers_typed_train_and_profile(const HemeApi *vk, con
     }
 }
 
+void test_vulkan_v41_features(const HemeApi *vk, const HemeApi *ref) {
+    // 1. HE_OP_FLASH_ATTN_VARLEN (2 packed sequences, GQA, causal & non-causal).
+    for (uint32_t causal = 0; causal <= 1; ++causal) {
+        constexpr uint64_t num_seqs = 2, total_q = 12, total_k = 12, Hq = 4, Hkv = 2, Dh = 32;
+        std::vector<float> Q(total_q * Hq * Dh), KV(2 * total_k * Hkv * Dh);
+        for (size_t i = 0; i < Q.size(); ++i) Q[i] = float(int(i % 11) - 5) * 0.12f;
+        for (size_t i = 0; i < KV.size(); ++i) KV[i] = float(int((i * 3) % 13) - 6) * 0.10f;
+        const int32_t cu[2 * (num_seqs + 1)] = {0, 5, 12, 0, 5, 12};
+        const float scale = 1.0f / std::sqrt(float(Dh));
+
+        DualCtx g(vk, ref, 4);
+        HemeSpec sq{}; sq.op = HE_LEAF; sq.count = Q.size();
+        HemeSpec skv{}; skv.op = HE_LEAF; skv.count = KV.size();
+        HemeSpec scu{}; scu.op = HE_LEAF; scu.count = 2 * (num_seqs + 1); scu.dtype = HE_DTYPE_I32;
+        HemeSpec fa{}; fa.op = HE_OP_FLASH_ATTN_VARLEN;
+        fa.a = 0; fa.b = 1; fa.c = 2;
+        fa.rows = total_q; fa.cols = Hq; fa.inner = Dh;
+        fa.count = total_q * Hq * Dh;
+        fa.rank = 8;
+        fa.dims[0] = num_seqs; fa.dims[1] = 7; // max_seqlen_q
+        fa.dims[2] = Hq; fa.dims[3] = Hkv; fa.dims[4] = Dh;
+        fa.dims[5] = total_q; fa.dims[6] = total_k; fa.dims[7] = 0; // window_size
+        fa.left[0] = 0;
+        fa.left[1] = 0;
+        fa.flags = uint64_t(heme::float_to_bits(scale)) | (uint64_t(causal) << 32);
+
+        g.append(sq, Q.data(), Q.size());
+        g.append(skv, KV.data(), KV.size());
+        g.append_typed(scu, cu, sizeof(cu));
+        g.append(fa);
+        g.forward(4);
+        g.check_slot(3, total_q * Hq * Dh, 1e-4f);
+    }
+
+    // 2. Exact F64, I64 (>2^53), U64 (>2^62), U32, I16, U16 arithmetic, matmul, reduce, and F64 train!
+    {
+        DualCtx g(vk, ref, 12);
+        const int64_t ia[4] = {(int64_t(1) << 55) + 123, -(int64_t(1) << 54) - 7, 9007199254740993LL, -42};
+        const int64_t ib[4] = {1000000000001LL, 999999999999LL, 17, 42};
+        HemeSpec s0{}; s0.op = HE_LEAF; s0.count = 4; s0.dtype = HE_DTYPE_I64;
+        HemeSpec s1{}; s1.op = HE_LEAF; s1.count = 4; s1.dtype = HE_DTYPE_I64;
+        HemeSpec s2{}; s2.op = HE_ADD; s2.a = 0; s2.b = 1; s2.count = 4; s2.dtype = HE_DTYPE_I64;
+        HemeSpec s3{}; s3.op = HE_SUB; s3.a = 0; s3.b = 1; s3.count = 4; s3.dtype = HE_DTYPE_I64;
+        HemeSpec s4{}; s4.op = HE_SUM; s4.a = 2; s4.count = 1; s4.cols = 4; s4.inner = 1; s4.dtype = HE_DTYPE_I64;
+        const uint64_t ua[4] = {(uint64_t(1) << 63) + 11, (uint64_t(1) << 62) + 99, 100, 0};
+        const uint64_t ub[4] = {5, (uint64_t(1) << 62) + 1, 250, 77};
+        HemeSpec s5{}; s5.op = HE_LEAF; s5.count = 4; s5.dtype = HE_DTYPE_U64;
+        HemeSpec s6{}; s6.op = HE_LEAF; s6.count = 4; s6.dtype = HE_DTYPE_U64;
+        HemeSpec s7{}; s7.op = HE_ADD; s7.a = 5; s7.b = 6; s7.count = 4; s7.dtype = HE_DTYPE_U64;
+        HemeSpec s8{}; s8.op = HE_MAX; s8.a = 5; s8.b = 6; s8.count = 4; s8.dtype = HE_DTYPE_U64;
+        const int16_t h16[5] = {-32000, -1, 0, 1234, 32000};
+        HemeSpec s9{}; s9.op = HE_LEAF; s9.count = 5; s9.dtype = HE_DTYPE_I16;
+        HemeSpec s10{}; s10.op = HE_CAST; s10.a = 9; s10.count = 5; s10.dtype = HE_DTYPE_U16;
+        HemeSpec s11{}; s11.op = HE_CAST; s11.a = 10; s11.count = 5; s11.dtype = HE_DTYPE_U32;
+        g.append_typed(s0, ia, sizeof(ia));
+        g.append_typed(s1, ib, sizeof(ib));
+        g.append_typed(s2); g.append_typed(s3); g.append_typed(s4);
+        g.append_typed(s5, ua, sizeof(ua));
+        g.append_typed(s6, ub, sizeof(ub));
+        g.append_typed(s7); g.append_typed(s8);
+        g.append_typed(s9, h16, sizeof(h16));
+        g.append_typed(s10); g.append_typed(s11);
+        g.forward(12);
+
+        int64_t iv[4]{}, ir[4]{};
+        assert(vk->read_bytes(g.cv, 2, reinterpret_cast<uint8_t *>(iv), sizeof(iv)) == HE_OK);
+        assert(ref->read_bytes(g.cr, 2, reinterpret_cast<uint8_t *>(ir), sizeof(ir)) == HE_OK);
+        for (int i = 0; i < 4; ++i) assert(iv[i] == ir[i]);
+        assert(vk->read_bytes(g.cv, 3, reinterpret_cast<uint8_t *>(iv), sizeof(iv)) == HE_OK);
+        assert(ref->read_bytes(g.cr, 3, reinterpret_cast<uint8_t *>(ir), sizeof(ir)) == HE_OK);
+        for (int i = 0; i < 4; ++i) assert(iv[i] == ir[i]);
+        int64_t sv_i64 = 0, sr_i64 = 0;
+        assert(vk->read_bytes(g.cv, 4, reinterpret_cast<uint8_t *>(&sv_i64), sizeof(sv_i64)) == HE_OK);
+        assert(ref->read_bytes(g.cr, 4, reinterpret_cast<uint8_t *>(&sr_i64), sizeof(sr_i64)) == HE_OK);
+        assert(sv_i64 == sr_i64);
+
+        uint64_t uv[4]{}, ur[4]{};
+        assert(vk->read_bytes(g.cv, 7, reinterpret_cast<uint8_t *>(uv), sizeof(uv)) == HE_OK);
+        assert(ref->read_bytes(g.cr, 7, reinterpret_cast<uint8_t *>(ur), sizeof(ur)) == HE_OK);
+        for (int i = 0; i < 4; ++i) assert(uv[i] == ur[i]);
+        assert(vk->read_bytes(g.cv, 8, reinterpret_cast<uint8_t *>(uv), sizeof(uv)) == HE_OK);
+        assert(ref->read_bytes(g.cr, 8, reinterpret_cast<uint8_t *>(ur), sizeof(ur)) == HE_OK);
+        for (int i = 0; i < 4; ++i) assert(uv[i] == ur[i]);
+
+        uint32_t u32v[5]{}, u32r[5]{};
+        assert(vk->read_bytes(g.cv, 11, reinterpret_cast<uint8_t *>(u32v), sizeof(u32v)) == HE_OK);
+        assert(ref->read_bytes(g.cr, 11, reinterpret_cast<uint8_t *>(u32r), sizeof(u32r)) == HE_OK);
+        for (int i = 0; i < 5; ++i) assert(u32v[i] == u32r[i]);
+    }
+
+    // Exact F64 arithmetic + matmul + F64 training objective.
+    {
+        DualCtx g(vk, ref, 7);
+        const double da[6] = {1.0000000001, -2.5, 3.141592653589793, 0.25, -0.125, 4.0};
+        const double db[6] = {0.5, 1.0000000002, -0.75, 2.0, 0.3333333333333333, -1.5};
+        const double dlr[1] = {0.01};
+        HemeSpec s0{}; s0.op = HE_LEAF; s0.count = 6; s0.dtype = HE_DTYPE_F64;
+        HemeSpec s1{}; s1.op = HE_LEAF; s1.count = 6; s1.dtype = HE_DTYPE_F64;
+        HemeSpec s2{}; s2.op = HE_LEAF; s2.count = 1; s2.dtype = HE_DTYPE_F64;
+        HemeSpec s3{}; s3.op = HE_MATMUL; s3.a = 0; s3.b = 1; s3.rows = 2; s3.cols = 2; s3.inner = 3; s3.count = 4; s3.dtype = HE_DTYPE_F64;
+        HemeSpec s4{}; s4.op = HE_SQUARE; s4.a = 3; s4.count = 4; s4.dtype = HE_DTYPE_F64;
+        HemeSpec s5{}; s5.op = HE_MEAN; s5.a = 4; s5.count = 1; s5.cols = 4; s5.inner = 1; s5.dtype = HE_DTYPE_F64;
+        HemeSpec s6{}; s6.op = HE_SUB; s6.a = 0; s6.b = 2; s6.count = 6; s6.dtype = HE_DTYPE_F64;
+        s6.rank = 1; s6.dims[0] = 6; s6.left[0] = 1; s6.right[0] = 0;
+        g.append_typed(s0, da, sizeof(da));
+        g.append_typed(s1, db, sizeof(db));
+        g.append_typed(s2, dlr, sizeof(dlr));
+        g.append_typed(s3); g.append_typed(s4); g.append_typed(s5); g.append_typed(s6);
+        g.update(0, 6);
+        g.train_steps(5, 2, 1e-5f);
+        double mv[4]{}, mr[4]{};
+        assert(vk->read_bytes(g.cv, 3, reinterpret_cast<uint8_t *>(mv), sizeof(mv)) == HE_OK);
+        assert(ref->read_bytes(g.cr, 3, reinterpret_cast<uint8_t *>(mr), sizeof(mr)) == HE_OK);
+        for (int i = 0; i < 4; ++i) assert(std::fabs(mv[i] - mr[i]) < 1e-11);
+    }
+
+    // 3. Cooperative Matrix FP16 GEMM (exact 32x32x48 + odd 19x27x35 + bias + GELU epilogue).
+    {
+        for (int odd = 0; odd <= 1; ++odd) {
+            const uint64_t M = odd ? 19 : 32, K = odd ? 27 : 32, N = odd ? 35 : 48;
+            std::vector<uint16_t> a16(M * K), b16(K * N);
+            std::vector<float> bias(N);
+            for (size_t i = 0; i < a16.size(); ++i) a16[i] = heme::f32_to_f16_rne(float(int(i % 9) - 4) * 0.15f);
+            for (size_t i = 0; i < b16.size(); ++i) b16[i] = heme::f32_to_f16_rne(float(int((i * 5) % 7) - 3) * 0.15f);
+            for (size_t i = 0; i < bias.size(); ++i) bias[i] = float(int(i % 5) - 2) * 0.1f;
+            DualCtx g(vk, ref, 6);
+            HemeSpec sa{}; sa.op = HE_LEAF; sa.count = M * K; sa.dtype = HE_DTYPE_F16;
+            HemeSpec sb{}; sb.op = HE_LEAF; sb.count = K * N; sb.dtype = HE_DTYPE_F16;
+            HemeSpec sc{}; sc.op = HE_LEAF; sc.count = N; sc.dtype = HE_DTYPE_F32;
+            HemeSpec sm{}; sm.op = HE_MATMUL; sm.a = 0; sm.b = 1; sm.rows = M; sm.cols = N; sm.inner = K; sm.count = M * N; sm.dtype = HE_DTYPE_F32;
+            HemeSpec sad{}; sad.op = HE_ADD; sad.a = 3; sad.b = 2; sad.count = M * N; sad.dtype = HE_DTYPE_F32;
+            sad.rank = 2; sad.dims[0] = M; sad.dims[1] = N; sad.left[0] = N; sad.left[1] = 1; sad.right[0] = 0; sad.right[1] = 1;
+            HemeSpec sg{}; sg.op = HE_GELU; sg.a = 4; sg.count = M * N; sg.dtype = HE_DTYPE_F32;
+            g.append_typed(sa, a16.data(), a16.size() * 2);
+            g.append_typed(sb, b16.data(), b16.size() * 2);
+            g.append(sc, bias.data(), bias.size());
+            g.append_typed(sm); g.append_typed(sad); g.append_typed(sg);
+            g.forward(6);
+            g.check_slot(5, M * N, 1e-2f);
+        }
+    }
+
+    // 4. FlashAttention backward (`try_fuse_flash_attn_bwd` + `attention_bwd.comp`) parity vs reference!
+    {
+        constexpr uint64_t H = 2, T = 20, Dh = 32;
+        std::vector<float> Q(H * T * Dh), K(H * T * Dh), V(H * T * Dh), dO(H * T * Dh), mask(T * T, 0.0f);
+        for (size_t i = 0; i < Q.size(); ++i) {
+            Q[i] = float(int(i % 9) - 4) * 0.1f;
+            K[i] = float(int((i * 3) % 7) - 3) * 0.1f;
+            V[i] = float(int((i * 5) % 11) - 5) * 0.1f;
+            dO[i] = float(int((i * 7) % 9) - 4) * 0.1f;
+        }
+        for (uint64_t r = 0; r < T; ++r)
+            for (uint64_t c = r + 1; c < T; ++c)
+                mask[r * T + c] = -std::numeric_limits<float>::infinity();
+        const float sc[1] = {1.0f / std::sqrt(float(Dh))};
+
+        // 0=Q, 1=K, 2=V, 3=scale, 4=mask, 5=dO
+        // 6=K^T, 7=scores, 8=scaled, 9=masked, 10=lsm, 11=probs, 12=O
+        // 13=V^T, 14=b0(dP=dO@V^T), 15=P^T, 16=b1(dV=P^T@dO), 17=b2(dP*P), 18=b3(sum_row),
+        // 19=b4(P*b3), 20=b5(b2-b4), 21=b6(b5*scale), 22=b7(dQ=b6@K), 23=b6^T, 24=b8(dK^T=Q^T@b6? wait b8=b6^T@Q -> dK)
+        // Wait: match VkScheduleState's b[0..9]:
+        // b[0]: dP = dO @ V^T (slot 14)
+        // b[1]: dV = P^T @ dO (slot 16)
+        // b[2]: dP * P (slot 17)
+        // b[3]: sum_row(b[2]) (slot 18)
+        // b[4]: P * b[3] (slot 19)
+        // b[5]: b[2] - b[4] (slot 20)
+        // b[6]: b[5] * scale (slot 21)
+        // b[7]: dQ = b[6] @ K (slot 22)
+        // b[8]: dK_t = Q^T @ b[6] (slot 24)
+        // b[9]: dK = transpose(b[8]) (slot 25)
+        DualCtx g(vk, ref, 26);
+        auto make_trans = [](uint64_t src, uint64_t b, uint64_t r, uint64_t c) {
+            HemeSpec s{}; s.op = HE_GATHER; s.a = src; s.count = b * r * c;
+            s.rank = 3; s.dims[0] = b; s.dims[1] = c; s.dims[2] = r;
+            s.left[0] = r * c; s.left[1] = 1; s.left[2] = c;
+            return s;
+        };
+        auto make_bmm = [](uint64_t a, uint64_t b, uint64_t bs, uint64_t r, uint64_t c, uint64_t k) {
+            HemeSpec s{}; s.op = HE_MATMUL; s.a = a; s.b = b;
+            s.rows = r; s.cols = c; s.inner = k; s.count = bs * r * c;
+            s.rank = 1; s.dims[0] = bs; s.left[0] = 1; s.right[0] = 1;
+            return s;
+        };
+        HemeSpec sl{}; sl.op = HE_LEAF; sl.count = H * T * Dh;
+        HemeSpec ssc{}; ssc.op = HE_LEAF; ssc.count = 1;
+        HemeSpec smask{}; smask.op = HE_LEAF; smask.count = T * T;
+        g.append(sl, Q.data(), Q.size());
+        g.append(sl, K.data(), K.size());
+        g.append(sl, V.data(), V.size());
+        g.append(ssc, sc, 1);
+        g.append(smask, mask.data(), mask.size());
+        g.append(sl, dO.data(), dO.size());
+
+        g.append(make_trans(1, H, T, Dh));                  // 6: K^T
+        g.append(make_bmm(0, 6, H, T, T, Dh));              // 7: scores
+        HemeSpec s8{}; s8.op = HE_MUL; s8.a = 7; s8.b = 3; s8.count = H * T * T;
+        s8.rank = 1; s8.dims[0] = H * T * T; s8.left[0] = 1; s8.right[0] = 0;
+        g.append(s8);                                        // 8: scaled
+        HemeSpec s9{}; s9.op = HE_ADD; s9.a = 8; s9.b = 4; s9.count = H * T * T;
+        s9.rank = 2; s9.dims[0] = H; s9.dims[1] = T * T;
+        s9.left[0] = T * T; s9.left[1] = 1; s9.right[0] = 0; s9.right[1] = 1;
+        g.append(s9);                                        // 9: masked
+        HemeSpec s10{}; s10.op = HE_LOG_SOFTMAX; s10.a = 9; s10.cols = T; s10.inner = 1; s10.count = H * T * T;
+        g.append(s10);                                       // 10: lsm
+        HemeSpec s11{}; s11.op = HE_EXP; s11.a = 10; s11.count = H * T * T;
+        g.append(s11);                                       // 11: probs
+        g.append(make_bmm(11, 2, H, T, Dh, T));              // 12: O
+
+        g.append(make_trans(2, H, T, Dh));                   // 13: V^T
+        g.append(make_bmm(5, 13, H, T, T, Dh));              // 14: b0 = dP
+        g.append(make_trans(11, H, T, T));                   // 15: P^T
+        g.append(make_bmm(15, 5, H, T, Dh, T));              // 16: b1 = dV
+        HemeSpec s17{}; s17.op = HE_MUL; s17.a = 14; s17.b = 11; s17.count = H * T * T;
+        g.append(s17);                                       // 17: b2 = dP * P
+        HemeSpec s18{}; s18.op = HE_SUM; s18.a = 17; s18.cols = T; s18.inner = 1; s18.count = H * T;
+        g.append(s18);                                       // 18: b3 = sum_row
+        HemeSpec s19{}; s19.op = HE_MUL; s19.a = 11; s19.b = 18; s19.count = H * T * T;
+        s19.rank = 2; s19.dims[0] = H * T; s19.dims[1] = T;
+        s19.left[0] = T; s19.left[1] = 1; s19.right[0] = 1; s19.right[1] = 0;
+        g.append(s19);                                       // 19: b4 = P * b3
+        HemeSpec s20{}; s20.op = HE_SUB; s20.a = 17; s20.b = 19; s20.count = H * T * T;
+        g.append(s20);                                       // 20: b5 = b2 - b4
+        HemeSpec s21{}; s21.op = HE_MUL; s21.a = 20; s21.b = 3; s21.count = H * T * T;
+        s21.rank = 1; s21.dims[0] = H * T * T; s21.left[0] = 1; s21.right[0] = 0;
+        g.append(s21);                                       // 21: b6 = dS
+        g.append(make_bmm(21, 1, H, T, Dh, T));              // 22: b7 = dQ
+        g.append(make_trans(0, H, T, Dh));                   // 23: Q^T
+        g.append(make_bmm(23, 21, H, Dh, T, T));             // 24: b8 = dK^T
+        g.append(make_trans(24, H, Dh, T));                  // 25: b9 = dK
+
+        g.forward(26);
+        g.check_slot(12, H * T * Dh, 1e-4f); // O
+        g.check_slot(22, H * T * Dh, 1e-4f); // dQ
+        g.check_slot(25, H * T * Dh, 1e-4f); // dK
+        g.check_slot(16, H * T * Dh, 1e-4f); // dV
+    }
+
+    // 5. Pooled fusion + new fusion passes (cross_entropy_rows, bias_permute_0213, mse_fwd_bwd, relu_bwd, flat_pair).
+    {
+        DualCtx g(vk, ref, 11);
+        g.set_options(HemeSessionOptions{HE_MATH_PEDANTIC_F32, 1, HE_DTYPE_F32}); // enable_buffer_pool=1!
+        constexpr uint64_t R = 6, C = 10;
+        std::vector<float> x(R * C), t(R * C, 0.0f);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 9) - 4) * 0.25f;
+        for (uint64_t r = 0; r < R; ++r) t[r * C + (r % C)] = 1.0f;
+        const float inv[1] = {1.0f / float(R * C)};
+
+        HemeSpec sx{}; sx.op = HE_LEAF; sx.count = R * C;
+        HemeSpec st{}; st.op = HE_LEAF; st.count = R * C;
+        HemeSpec sinv{}; sinv.op = HE_LEAF; sinv.count = 1;
+        // cross_entropy_rows: log_softmax -> mul(targets) -> sum(rows) -> neg -> mean
+        HemeSpec lsm{}; lsm.op = HE_LOG_SOFTMAX; lsm.a = 0; lsm.cols = C; lsm.inner = 1; lsm.count = R * C;
+        HemeSpec mul{}; mul.op = HE_MUL; mul.a = 3; mul.b = 1; mul.count = R * C;
+        HemeSpec sm{}; sm.op = HE_SUM; sm.a = 4; sm.cols = C; sm.inner = 1; sm.count = R;
+        HemeSpec ng{}; ng.op = HE_NEG; ng.a = 5; ng.count = R;
+        // relu_bwd + flat_pair: relu(x) -> gt(0) -> mul(t) -> add(x) -> mul(inv)
+        HemeSpec rl{}; rl.op = HE_RELU; rl.a = 0; rl.count = R * C;
+        HemeSpec sq{}; sq.op = HE_SQUARE; sq.a = 7; sq.count = R * C;
+        HemeSpec ad{}; ad.op = HE_ADD; ad.a = 8; ad.b = 1; ad.count = R * C;
+        HemeSpec mn{}; mn.op = HE_MEAN; mn.a = 6; mn.count = 1; mn.cols = R; mn.inner = 1;
+
+        g.append(sx, x.data(), x.size());
+        g.append(st, t.data(), t.size());
+        g.append(sinv, inv, 1);
+        for (const auto &sp : {lsm, mul, sm, ng, rl, sq, ad, mn}) g.append(sp);
+        g.forward(11);
+        g.check_slot(10, 1, 1e-4f);
+        g.check_slot(9, R * C, 1e-4f);
+    }
+
+    // 6. Segmented VkCmdCache replay around HE_CUSTOM (5 consecutive runs with mutated input!).
+    {
+        auto fn = [](const HemeCustomOpArgs *args, void *) -> int {
+            const auto *a = static_cast<const float *>(args->a);
+            auto *o = static_cast<float *>(args->out);
+            for (uint64_t i = 0; i < args->spec->count; ++i) o[i] = a[i] * 2.0f + 0.5f;
+            return HE_OK;
+        };
+        void *cv = nullptr;
+        assert(vk->open(0, 4, &cv) == HE_OK);
+        uint64_t op_id = 0;
+        assert(vk->register_custom_op(cv, "seg_custom", fn, nullptr, &op_id) == HE_OK);
+        float x[4] = {1.0f, -2.0f, 3.0f, 0.5f};
+        HemeSpec s0{}; s0.op = HE_LEAF; s0.count = 4;
+        HemeSpec s1{}; s1.op = HE_RELU; s1.a = 0; s1.count = 4;
+        HemeSpec s2{}; s2.op = HE_CUSTOM; s2.a = 1; s2.count = 4; s2.flags = op_id; s2.left[0] = 1;
+        HemeSpec s3{}; s3.op = HE_SQUARE; s3.a = 2; s3.count = 4;
+        assert(vk->append(cv, &s0, x, 4) == HE_OK);
+        assert(vk->append(cv, &s1, nullptr, 0) == HE_OK);
+        assert(vk->append(cv, &s2, nullptr, 0) == HE_OK);
+        assert(vk->append(cv, &s3, nullptr, 0) == HE_OK);
+        for (int iter = 0; iter < 5; ++iter) {
+            x[0] = float(iter + 1);
+            assert(vk->write(cv, 0, x, 4) == HE_OK);
+            assert(vk->forward(cv, 4) == HE_OK);
+            float out[4]{};
+            assert(vk->read(cv, 3, out, 4) == HE_OK);
+            const float r0 = std::max(0.0f, x[0]) * 2.0f + 0.5f;
+            close(out[0], r0 * r0, 1e-4f);
+            close(out[1], 0.25f, 1e-4f);
+        }
+        vk->close(cv);
+    }
+
+    // 7. All 27 ABI v4.1 entrypoints: streams/events/async, buf_*, slot_copy_d2d, slot_alias_buf,
+    //    exec_eager_op, pinned host alloc, DLPack kDLVulkan round-trip, and IPC export/import!
+    {
+        assert(vk->stream_create && vk->stream_destroy && vk->stream_sync);
+        assert(vk->event_create && vk->event_destroy && vk->event_record && vk->event_wait);
+        assert(vk->forward_async && vk->train_async && vk->write_async && vk->read_async);
+        assert(vk->collective_wait && vk->collective_poll);
+        assert(vk->buf_alloc && vk->buf_free && vk->buf_write && vk->buf_read && vk->buf_copy_d2d);
+        assert(vk->slot_copy_d2d && vk->slot_alias_buf && vk->exec_eager_op);
+        assert(vk->host_alloc_pinned && vk->host_free_pinned);
+        assert(vk->dlpack_export && vk->dlpack_import);
+        assert(vk->ipc_export_handle && vk->ipc_import_handle);
+
+        void *cv = nullptr;
+        assert(vk->open(0, 3, &cv) == HE_OK);
+        void *s1 = nullptr, *s2 = nullptr, *ev = nullptr;
+        assert(vk->stream_create(cv, &s1) == HE_OK && s1 != nullptr);
+        assert(vk->stream_create(cv, &s2) == HE_OK && s2 != nullptr);
+        assert(vk->event_create(cv, &ev) == HE_OK && ev != nullptr);
+
+        // Pinned host alloc
+        void *pin = nullptr;
+        assert(vk->host_alloc_pinned(0, 256, &pin) == HE_OK && pin != nullptr);
+        auto *pf = static_cast<float *>(pin);
+        for (int i = 0; i < 8; ++i) pf[i] = float(i + 1) * 1.5f;
+
+        // Persistent buffers + D2D copy + exec_eager_op
+        void *b0 = nullptr, *b1 = nullptr, *b2 = nullptr;
+        assert(vk->buf_alloc(0, 8, HE_DTYPE_F32, &b0) == HE_OK);
+        assert(vk->buf_alloc(0, 8, HE_DTYPE_F32, &b1) == HE_OK);
+        assert(vk->buf_alloc(0, 8, HE_DTYPE_F32, &b2) == HE_OK);
+        assert(vk->buf_write(b0, reinterpret_cast<const uint8_t *>(pf), 8 * sizeof(float)) == HE_OK);
+        assert(vk->buf_copy_d2d(b1, 0, b0, 0, 8 * sizeof(float)) == HE_OK);
+        HemeSpec add_sp{}; add_sp.op = HE_ADD; add_sp.count = 8; add_sp.dtype = HE_DTYPE_F32;
+        void *ins[2] = {b0, b1};
+        assert(vk->exec_eager_op(0, &add_sp, ins, 2, b2, HE_MATH_PEDANTIC_F32) == HE_OK);
+        float eager_out[8]{};
+        assert(vk->buf_read(b2, reinterpret_cast<uint8_t *>(eager_out), sizeof(eager_out)) == HE_OK);
+        for (int i = 0; i < 8; ++i) close(eager_out[i], pf[i] * 2.0f, 1e-5f);
+
+        // slot_alias_buf + slot_copy_d2d + async forward/write/read + event wait
+        const float z8[8] = {};
+        HemeSpec sl{}; sl.op = HE_LEAF; sl.count = 8;
+        HemeSpec ssq{}; ssq.op = HE_SQUARE; ssq.a = 0; ssq.count = 8;
+        assert(vk->append(cv, &sl, z8, 8) == HE_OK);
+        assert(vk->append(cv, &sl, z8, 8) == HE_OK);
+        assert(vk->append(cv, &ssq, nullptr, 0) == HE_OK);
+        assert(vk->slot_alias_buf(cv, 0, b2) == HE_OK);
+        assert(vk->slot_copy_d2d(cv, 1, cv, 0) == HE_OK);
+        assert(vk->forward_async(cv, 3, s1) == HE_OK);
+        float async_out[8]{};
+        assert(vk->read_async(cv, 2, reinterpret_cast<uint8_t *>(async_out), sizeof(async_out), s1) == HE_OK);
+        assert(vk->event_record(cv, ev, s1) == HE_OK);
+        assert(vk->event_wait(cv, s2, ev) == HE_OK);
+        assert(vk->stream_sync(cv, s2) == HE_OK);
+        for (int i = 0; i < 8; ++i) close(async_out[i], (pf[i] * 2.0f) * (pf[i] * 2.0f), 1e-4f);
+
+        // DLPack kDLVulkan (device_type == 7) export + import round-trip
+        int64_t shape[1] = {8};
+        void *dlm = nullptr;
+        assert(vk->dlpack_export(b2, shape, 1, &dlm) == HE_OK && dlm != nullptr);
+        auto *mt = static_cast<DLManagedTensor *>(dlm);
+        assert(mt->dl_tensor.device.device_type == kDLVulkan);
+        void *b_dl = nullptr;
+        uint64_t dl_cnt = 0;
+        uint32_t dl_dt = 0;
+        assert(vk->dlpack_import(0, dlm, &b_dl, &dl_cnt, &dl_dt) == HE_OK);
+        assert(dl_cnt == 8 && dl_dt == HE_DTYPE_F32 && b_dl != nullptr);
+        float dl_in[8]{};
+        assert(vk->buf_read(b_dl, reinterpret_cast<uint8_t *>(dl_in), sizeof(dl_in)) == HE_OK);
+        for (int i = 0; i < 8; ++i) close(dl_in[i], eager_out[i], 1e-5f);
+        vk->buf_free(b_dl);
+
+        // IPC export + import round-trip
+        uint8_t ipc_h[64]{};
+        size_t ipc_len = sizeof(ipc_h);
+        assert(vk->ipc_export_handle(b2, ipc_h, &ipc_len) == HE_OK && ipc_len > 0);
+        void *b_ipc = nullptr;
+        assert(vk->ipc_import_handle(0, ipc_h, ipc_len, 8, HE_DTYPE_F32, &b_ipc) == HE_OK && b_ipc != nullptr);
+        float ipc_in[8]{};
+        assert(vk->buf_read(b_ipc, reinterpret_cast<uint8_t *>(ipc_in), sizeof(ipc_in)) == HE_OK);
+        for (int i = 0; i < 8; ++i) close(ipc_in[i], eager_out[i], 1e-5f);
+        vk->buf_free(b_ipc);
+
+        // Collective poll/wait (no pending collective -> done == 1)
+        int32_t done = 0;
+        assert(vk->collective_poll(nullptr, cv, &done) == HE_OK && done == 1);
+        assert(vk->collective_wait(nullptr, cv, s1) == HE_OK);
+
+        vk->buf_free(b0);
+        vk->buf_free(b1);
+        vk->buf_free(b2);
+        assert(vk->host_free_pinned(pin) == HE_OK);
+        assert(vk->event_destroy(cv, ev) == HE_OK);
+        assert(vk->stream_destroy(cv, s1) == HE_OK);
+        assert(vk->stream_destroy(cv, s2) == HE_OK);
+        vk->close(cv);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -983,10 +1391,11 @@ int main(int argc, char **argv) {
     test_v4_compute_ops(vk, ref);
     test_fusions_elision_and_replay(vk, ref);
     test_more_fusions_optimizers_typed_train_and_profile(vk, ref);
+    test_vulkan_v41_features(vk, ref);
     test_collectives_local_and_multirank(vk, true);
 
     dlclose(ref_lib);
     dlclose(vk_lib);
-    std::puts("Passed comprehensive Vulkan ABI v4 parity, GEMM, fusion, replay, and collective tests.");
+    std::puts("Passed comprehensive Vulkan ABI v4.1 parity, GEMM, coopmat, FlashAttn bwd, fusion, replay, and collective tests.");
     return 0;
 }
