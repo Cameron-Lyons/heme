@@ -11,8 +11,13 @@ namespace heme
 // 1. Model Weight Snapshot & Exact Eager Transformer Primitives
 // =========================================================================
 
+priv enum EngWeightMatrix {
+    Dense(Tensor)
+    Quantized { tensor: QuantizedTensor, transposed: bool }
+}
+
 priv struct EngLinearW {
-    priv weight: Tensor
+    priv weight: EngWeightMatrix
     priv bias: Option<Tensor>
 }
 
@@ -89,9 +94,13 @@ priv struct EngModelWeights {
 }
 
 priv fn eng_snap_linear(l: Linear, g: Graph) -> EngLinearW fails { Error } {
-    let w = g.read(l.weight)?.to_owned()
+    let weight: EngWeightMatrix = if g.step(l.weight)?.op is .QuantizedLeaf(_) {
+        .Quantized { tensor: g.read_quantized(l.weight)?.to_owned(), transposed: l.quantized_transposed }
+    } else {
+        .Dense(g.read(l.weight)?.to_owned())
+    }
     let b: Option<Tensor> = if l.has_bias { .Some(g.read(l.bias)?.to_owned()) } else { .None }
-    EngLinearW { weight: move w, bias: move b }
+    EngLinearW { weight: move weight, bias: move b }
 }
 
 priv fn eng_snap_rmsnorm(rn: RMSNorm, g: Graph) -> EngNormW fails { Error } {
@@ -279,8 +288,34 @@ priv fn eng_snapshot_gpt2(model: Gpt2Model, g: Graph) -> EngModelWeights fails {
 // --- Exact Eager Layer Operators ---
 
 priv fn eng_linear_forward(w: EngLinearW, x: Tensor) -> Tensor fails { Error } {
-    // x: [T, in_f], w.weight: [in_f, out_f] -> [T, out_f]
-    let y = x.matmul(w.weight)?
+    // x: [T, in_f] -> [T, out_f] (supports dense f32 and compressed QuantizedTensor weights without dequantizing).
+    let y = match w.weight {
+        .Dense(wt) => x.matmul(wt)?
+        .Quantized { tensor: q, transposed } => {
+            let x_sh = x.shape()
+            if x_sh.len() != 2 { fail .RankMismatch { expected: 2, actual: x_sh.len() } }
+            let w_sh = q.shape()
+            if w_sh.len() != 2 { fail .RankMismatch { expected: 2, actual: w_sh.len() } }
+            let rows = x_sh[0]
+            let w_rows = w_sh[0]
+            let w_cols = w_sh[1]
+            let k = if transposed { w_cols } else { w_rows }
+            let n = if transposed { w_rows } else { w_cols }
+            if x_sh[1] != k { fail .IncompatibleShapes }
+            let out_vals = Vec.filled(rows * n, 0.0f32)
+            let xd = x.data()
+            if transposed {
+                q_tiled_project_f32(xd, rows, n, k, .None, mut out_vals.view_of_mut()) { o, k0, kc, mut dst =>
+                    q_decode_qt_row_slice(q, o, k0, kc, w_cols, mut dst)
+                }
+            } else {
+                q_tiled_nn_gemm_f32(xd, rows, k, n, mut out_vals.view_of_mut()) { row, mut dst =>
+                    q_decode_qt_row_slice(q, row, 0, w_cols, w_cols, mut dst)
+                }
+            }
+            Tensor.from_vec([rows, n], move out_vals)?
+        }
+    }
     if w.bias is .Some(b) {
         let t = y.shape()[0]
         let out_f = y.shape()[1]
@@ -1101,6 +1136,138 @@ pub fn LlmEngine.run_all(
     let iters: u64 = 0
     while engine.scheduler.has_pending() && iters < max_iters {
         let rep = engine.step(mut rng)?
+        for sid in rep.finished_seqs { finished_ids.push(sid) }
+        iters += 1
+    }
+    finished_ids.sort()
+    let out: Vec<EngineCompletion> = Vec.with_capacity(finished_ids.len())
+    for sid in finished_ids {
+        let r = engine.scheduler.request(sid)?
+        out.push(EngineCompletion {
+            seq_id: r.seq_id,
+            prompt_tokens: r.prompt_tokens,
+            generated_tokens: r.generated_tokens,
+            cached_prefix_tokens: r.cached_prefix_tokens,
+            num_preemptions: r.num_preemptions,
+        })
+    }
+    out
+}
+
+/// Executes one continuous-batching step delegating forward token evaluation to an external
+/// accelerator callback `forward_tokens(seq_id, all_tokens_up_to_chunk_end, start_pos)` (such as
+/// `cuda.GpuLlmSession`), while running Heme's continuous-batch scheduler, sampling, and stop logic.
+pub fn LlmEngine.step_with_executor(
+    mut engine: LlmEngine,
+    mut rng: std.rand.Rng,
+    forward_tokens: (u64, [u64], u64) -> Tensor fails E,
+) -> EngineStepReport fails { Error, E } {
+    // External accelerator owns KV storage; pause host prefix-block sharing for this step so
+    // scheduler commits never attempt to read unpopulated host KV blocks.
+    let saved_prefix = move engine.scheduler.prefix_cache.take()
+    defer { engine.scheduler.prefix_cache = move saved_prefix }
+
+    let batch = engine.scheduler.schedule_step_multilayer(mut engine.kv_cache)?
+    let report = EngineStepReport {
+        prefilled_seqs: [],
+        decoded_tokens: [],
+        finished_seqs: [],
+        preempted_seqs: batch.preempted_seq_ids.clone(),
+        resumed_seqs: batch.resumed_seq_ids.clone(),
+        prefix_cache_hits: batch.prefix_cache_hits,
+    }
+    let vocab_size = engine.weights.vocab_size
+
+    // 1. Execute scheduled prefill chunks on the external executor.
+    for sp in batch.prefill_spans {
+        let req = engine.scheduler.request(sp.seq_id)?
+        let all_toks = srv_all_tokens(req)
+        let prefix_toks = all_toks[0..sp.start_pos + sp.num_tokens]
+        let logits_out = forward_tokens(sp.seq_id, prefix_toks, sp.start_pos)?
+        let last_logits = if logits_out.rank() == 1 {
+            logits_out
+        } else if logits_out.rank() == 2 {
+            logits_out.narrow(0, logits_out.shape()[0] - 1, 1)?.reshape([vocab_size])?
+        } else {
+            fail .RankMismatch { expected: 2, actual: logits_out.rank() }
+        }
+        engine.pending_logits.insert(sp.seq_id, move last_logits)
+        engine.scheduler.commit_prefill_multilayer(mut engine.kv_cache, sp.seq_id, sp.num_tokens)?
+        report.prefilled_seqs.push(sp.seq_id)
+        if engine.scheduler.status(sp.seq_id)? is .Finished {
+            let _ = engine.pending_logits.remove(sp.seq_id)
+            report.finished_seqs.push(sp.seq_id)
+        }
+    }
+
+    // 2. Execute scheduled decode steps on the external executor.
+    for sp in batch.decode_spans {
+        let req = engine.scheduler.request(sp.seq_id)?
+        let all_toks = srv_all_tokens(req)
+        let logits = match engine.pending_logits.remove(sp.seq_id) {
+            .Some(l) => l
+            .None => {
+                let last_pos = if all_toks.len() > 0 { all_toks.len() - 1 } else { 0 }
+                let lo = forward_tokens(sp.seq_id, all_toks.view_of(), last_pos)?
+                if lo.rank() == 1 {
+                    lo
+                } else {
+                    lo.narrow(0, lo.shape()[0] - 1, 1)?.reshape([vocab_size])?
+                }
+            }
+        }
+        let next_tok = sample_next_token(logits, all_toks.view_of(), req.params.sampling, mut rng)?
+        let hit_stop_id = llm_contains_u64(req.params.stop_token_ids.view_of(), next_tok)
+        if hit_stop_id {
+            engine.scheduler.abort_request_multilayer(mut engine.kv_cache, sp.seq_id)?
+            report.finished_seqs.push(sp.seq_id)
+            continue
+        }
+        let next_gen = req.generated_tokens.clone()
+        next_gen.push(next_tok)
+        let hit_stop_seq = llm_matches_stop_sequence(
+            next_gen.view_of(), req.params.stop_sequences.view_of(),
+        )
+        let at_max_len = all_toks.len() + 1 >= engine.weights.max_seq_len
+        let will_finish = hit_stop_seq
+            || next_gen.len() >= req.max_new_tokens
+            || at_max_len
+
+        let next_pos = all_toks.len()
+        all_toks.push(next_tok)
+        let step_out = forward_tokens(sp.seq_id, all_toks.view_of(), next_pos)?
+        let step_logits = if step_out.rank() == 1 {
+            step_out
+        } else {
+            step_out.narrow(0, step_out.shape()[0] - 1, 1)?.reshape([vocab_size])?
+        }
+        engine.scheduler.commit_decode_multilayer(
+            mut engine.kv_cache, sp.seq_id, next_tok, will_finish,
+        )?
+        report.decoded_tokens.push((sp.seq_id, next_tok))
+        if engine.scheduler.status(sp.seq_id)? is .Finished {
+            report.finished_seqs.push(sp.seq_id)
+        } else {
+            engine.pending_logits.insert(sp.seq_id, move step_logits)
+        }
+    }
+
+    report
+}
+
+/// Runs continuous batching until all queued requests complete using an external forward executor
+/// callback `forward_tokens(seq_id, all_tokens_up_to_chunk_end, start_pos)` (such as `cuda.GpuLlmSession`),
+/// returning completions sorted by `seq_id`.
+pub fn LlmEngine.run_all_with_executor(
+    mut engine: LlmEngine,
+    mut rng: std.rand.Rng,
+    forward_tokens: (u64, [u64], u64) -> Tensor fails E,
+) -> Vec<EngineCompletion> fails { Error, E } {
+    let finished_ids: Vec<u64> = []
+    let max_iters = (engine.weights.max_seq_len + 16) * (engine.scheduler.next_seq_id + 4) + 64
+    let iters: u64 = 0
+    while engine.scheduler.has_pending() && iters < max_iters {
+        let rep = engine.step_with_executor(mut rng, forward_tokens)?
         for sid in rep.finished_seqs { finished_ids.push(sid) }
         iters += 1
     }

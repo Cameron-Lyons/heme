@@ -2092,6 +2092,755 @@ pub fn LlamaModel.load_gguf_index(
     model.load_gguf_index_with_rope_layout(mut g, idx, bytes, mode, .Auto)?
 }
 
+priv fn quantized_gather_rows(
+    q: QuantizedTensor,
+    src_rows: [u64],
+) -> QuantizedTensor fails { Error } {
+    let sh = q.shape()
+    if sh.len() != 2 { fail .RankMismatch { expected: 2, actual: sh.len() } }
+    let rows = sh[0]
+    let cols = sh[1]
+    let new_rows = src_rows.len()
+    if new_rows == 0 { fail .EmptyAxis(0) }
+    for sr in src_rows {
+        if sr >= rows { fail .OutOfBounds { axis: 0, index: sr } }
+    }
+    let out_count = new_rows * cols
+
+    // Fast path 1: blockwise QloraStorage with row-aligned blocks (all GGUF Q4_0/Q8_0/K-quant weights)
+    // copies compressed bytes & block scales directly with zero f32 dequantization.
+    if q.block_storage is .Some(bs)
+        && bs.block_size > 0
+        && cols % bs.block_size == 0
+        && !(bs.mode is .Nf4DoubleQuant | .Int8PerChannel)
+    {
+        let is_4bit = bs.mode is .Nf4Blockwise | .Int4Blockwise | .Int4Symmetric
+        if !is_4bit || cols % 2 == 0 {
+            let row_bytes = if is_4bit { cols / 2 } else { cols }
+            let blocks_per_row = cols / bs.block_size
+            let src_data = bs.packed_data.view_of()
+            let src_scales = bs.block_scales.view_of()
+            let dst_data = Vec.filled(new_rows * row_bytes, 0u8)
+            let dst_scales = Vec.filled(new_rows * blocks_per_row, 0.0f32)
+            let dm = dst_data.view_of_mut()
+            let sm = dst_scales.view_of_mut()
+            for r in 0..new_rows {
+                let sr = src_rows[r]
+                let _ = std.slice.copy_from(
+                    mut dm[r * row_bytes..(r + 1) * row_bytes],
+                    src_data[sr * row_bytes..(sr + 1) * row_bytes],
+                )
+                let _ = std.slice.copy_from(
+                    mut sm[r * blocks_per_row..(r + 1) * blocks_per_row],
+                    src_scales[sr * blocks_per_row..(sr + 1) * blocks_per_row],
+                )
+            }
+            return QuantizedTensor {
+                dims: [new_rows, cols],
+                count: out_count,
+                data: [],
+                params: q.params.clone(),
+                signed: q.signed,
+                channel_axis: .None,
+                block_storage: .Some(QloraStorage {
+                    in_features: new_rows,
+                    out_features: cols,
+                    mode: bs.mode,
+                    block_size: bs.block_size,
+                    scale_group_size: bs.scale_group_size,
+                    packed_data: move dst_data,
+                    block_scales: move dst_scales,
+                    quant_scales: [],
+                    second_scales: [],
+                    second_offsets: [],
+                }),
+            }
+        }
+    }
+
+    // Fast path 2: per-tensor 8-bit QuantizedTensor copies raw bytes directly with zero dequantization.
+    if q.block_storage.is_none() && q.params.len() == 1 && q.params[0].bits == 8u8 {
+        let src_data = q.data.view_of()
+        let dst_data = Vec.filled(out_count, 0u8)
+        let dm = dst_data.view_of_mut()
+        for r in 0..new_rows {
+            let sr = src_rows[r]
+            let _ = std.slice.copy_from(
+                mut dm[r * cols..(r + 1) * cols],
+                src_data[sr * cols..(sr + 1) * cols],
+            )
+        }
+        return QuantizedTensor {
+            dims: [new_rows, cols],
+            count: out_count,
+            data: move dst_data,
+            params: q.params.clone(),
+            signed: q.signed,
+            channel_axis: .None,
+            block_storage: .None,
+        }
+    }
+
+    // Row-streaming fallback (e.g. tiny non-quantized test tensors with `cols < block_size`):
+    // decodes only one row at a time into Int8Blockwise, never materializing a dense f32 matrix.
+    let row_buf = Vec.filled(cols, 0.0f32)
+    let packed: Vec<u8> = Vec.with_capacity(out_count)
+    let scales: Vec<f32> = Vec.with_capacity(new_rows)
+    for r in 0..new_rows {
+        let rm = row_buf.view_of_mut()
+        q_decode_qt_row_slice(q, src_rows[r], 0, cols, cols, mut rm)
+        gguf_repack_f32_chunk_i8(row_buf.view_of(), cols, mut packed, mut scales)?
+    }
+    gguf_wrap_block_storage([new_rows, cols], out_count, .Int8Blockwise, cols, move packed, move scales)?
+}
+
+/// Compressed equivalent of `gguf_unpermute_qk_weight`: converts a 2D quantized GGUF Q/K weight
+/// `[num_heads * head_dim, in_dim]` from interleaved even/odd RoPE pairs into rotate-half row order
+/// directly on compressed block storage without dense `f32` dequantization.
+pub fn gguf_unpermute_qk_quantized(
+    q: QuantizedTensor,
+    num_heads: u64,
+    head_dim: u64,
+) -> QuantizedTensor fails { Error } {
+    if num_heads == 0 || head_dim == 0 || head_dim % 2 != 0 { fail .InvalidHyperparameter }
+    let out_dim = num_heads * head_dim
+    let sh = q.shape()
+    if sh.len() != 2 || sh[0] != out_dim { fail .IncompatibleShapes }
+    let half = head_dim / 2
+    let src_rows = Vec.filled(out_dim, 0u64)
+    for h in 0..num_heads {
+        let base = h * head_dim
+        for p in 0..half {
+            src_rows[base + p] = base + 2 * p
+            src_rows[base + half + p] = base + 2 * p + 1
+        }
+    }
+    quantized_gather_rows(q, src_rows.view_of())?
+}
+
+priv fn llm_expected_linear_gguf_shape(g: Graph, l: Linear) -> (u64, u64) fails { Error } {
+    let sh = g.shape(l.weight)?
+    if sh.len() != 2 { fail .RankMismatch { expected: 2, actual: sh.len() } }
+    if l.quantized_transposed { (sh[0], sh[1]) } else { (sh[1], sh[0]) }
+}
+
+priv fn llm_rebind_quantized_linear(
+    mut g: Graph,
+    l: Linear,
+    move q: QuantizedTensor,
+) -> Linear {
+    let old_name = g.node_name(l.weight)
+    let qnode = g.quantized_weight(move q)
+    if old_name is .Some(nm) {
+        if l.weight.slot < g.node_names.len() { g.node_names[l.weight.slot] = .None }
+        let _ = g.param_names.remove(nm)
+        let need = qnode.slot + 1
+        if g.node_names.len() < need {
+            g.node_names.reserve(need - g.node_names.len())
+            while g.node_names.len() < need { g.node_names.push(.None) }
+        }
+        g.param_names.insert(nm.clone(), qnode)
+        g.node_names[qnode.slot] = .Some(move nm)
+    }
+    Linear { weight: qnode, bias: l.bias, has_bias: l.has_bias, quantized_transposed: true }
+}
+
+priv fn llm_load_gguf_quantized_linear_opt(
+    idx: GgufIndex,
+    bytes: [u8],
+    g: Graph,
+    l: Linear,
+    ext_name: str,
+    heme_name: str,
+    rope_heads: Option<u64>,
+    should_unpermute: bool,
+    head_dim: u64,
+    mut consumed: Set<str>,
+    mut loaded: Vec<str>,
+    mut missing: Vec<str>,
+) -> Option<QuantizedTensor> fails { Error } {
+    if !idx.contains(ext_name) {
+        missing.push(heme_name.clone())
+        return .None
+    }
+    let _ = consumed.insert(ext_name.clone())
+    let raw_q = idx.load_quantized_tensor(bytes, ext_name)?
+    let q = if should_unpermute && rope_heads is .Some(nh) {
+        gguf_unpermute_qk_quantized(raw_q, nh, head_dim)?
+    } else {
+        move raw_q
+    }
+    let (exp_out, exp_in) = llm_expected_linear_gguf_shape(g, l)?
+    if !q.shape().eq([exp_out, exp_in]) { fail .IncompatibleShapes }
+    loaded.push(heme_name.clone())
+    .Some(move q)
+}
+
+priv fn llm_stage_gguf_f32_opt(
+    idx: GgufIndex,
+    bytes: [u8],
+    g: Graph,
+    node: Node,
+    ext_name: str,
+    heme_name: str,
+    rope_heads: Option<u64>,
+    should_unpermute: bool,
+    head_dim: u64,
+    mut consumed: Set<str>,
+    mut pending: Vec<(Node, Tensor)>,
+    mut loaded: Vec<str>,
+    mut missing: Vec<str>,
+) fails { Error } {
+    if !idx.contains(ext_name) {
+        missing.push(heme_name.clone())
+        return
+    }
+    let _ = consumed.insert(ext_name.clone())
+    let raw = idx.read_f32_tensor(bytes, ext_name)?
+    let t = if should_unpermute && rope_heads is .Some(nh) {
+        gguf_unpermute_qk_weight(raw, nh, head_dim)?
+    } else {
+        move raw
+    }
+    llm_stage_tensor_direct(g, node, move t, heme_name, mut pending, mut loaded)?
+}
+
+/// Lazily and atomically loads GGUF v3 weights directly into compressed `QuantizedLeaf` nodes
+/// on `model` and `g` (via `GgufIndex.load_quantized_tensor`) WITHOUT dequantizing 2D projection
+/// weights to dense `f32`. Embeddings, norms, and biases remain dense `f32`.
+pub fn LlamaModel.load_gguf_quantized_with_rope_layout(
+    mut model: LlamaModel,
+    mut g: Graph,
+    idx: GgufIndex,
+    bytes: [u8],
+    mode: LoadMode,
+    rope_layout: GgufRopeLayout,
+) -> LoadReport fails { Error } {
+    let should_unpermute = match rope_layout {
+        .Interleaved => true
+        .RotateHalf => false
+        .Auto => match llm_gguf_meta_str(idx, "general.architecture") {
+            .Some(arch) => arch == "llama" || arch == "mistral" || arch == "mixtral" || arch == "deepseek2"
+            .None => false
+        }
+    }
+    let head_dim = model.config.effective_head_dim()
+    let consumed: Set<str> = Set.new()
+    let pending_f32: Vec<(Node, Tensor)> = []
+    let loaded: Vec<str> = []
+    let missing: Vec<str> = []
+
+    llm_stage_gguf_f32_opt(
+        idx, bytes, g, model.embed_tokens.weight, "token_embd.weight", "model.embed_tokens.weight",
+        .None, false, head_dim, mut consumed, mut pending_f32, mut loaded, mut missing,
+    )?
+
+    let num_layers = model.layers.len()
+    let staged_q: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_k: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_v: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_o: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_gate: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_up: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_down: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_moe_router: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_layers)
+    let staged_moe_experts: Vec<Vec<(Option<QuantizedTensor>, Option<QuantizedTensor>, Option<QuantizedTensor>)>> =
+        Vec.with_capacity(num_layers)
+
+    for i in 0..num_layers {
+        let blk = model.layers[i]
+        if blk.norm1 is .Rms(rn1) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, rn1.scale, "blk.$i.attn_norm.weight", "model.layers.$i.norm1.weight",
+                .None, false, head_dim, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        staged_q.push(llm_load_gguf_quantized_linear_opt(
+            idx, bytes, g, blk.attn.query, "blk.$i.attn_q.weight",
+            "model.layers.$i.attn.q_proj.weight", .Some(blk.attn.num_heads),
+            should_unpermute, head_dim, mut consumed, mut loaded, mut missing,
+        )?)
+        if blk.attn.query.has_bias {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, blk.attn.query.bias, "blk.$i.attn_q.bias",
+                "model.layers.$i.attn.q_proj.bias", .Some(blk.attn.num_heads),
+                should_unpermute, head_dim, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        staged_k.push(llm_load_gguf_quantized_linear_opt(
+            idx, bytes, g, blk.attn.key, "blk.$i.attn_k.weight",
+            "model.layers.$i.attn.k_proj.weight", .Some(blk.attn.num_kv_heads),
+            should_unpermute, head_dim, mut consumed, mut loaded, mut missing,
+        )?)
+        if blk.attn.key.has_bias {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, blk.attn.key.bias, "blk.$i.attn_k.bias",
+                "model.layers.$i.attn.k_proj.bias", .Some(blk.attn.num_kv_heads),
+                should_unpermute, head_dim, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        staged_v.push(llm_load_gguf_quantized_linear_opt(
+            idx, bytes, g, blk.attn.value, "blk.$i.attn_v.weight",
+            "model.layers.$i.attn.v_proj.weight", .None, false, head_dim,
+            mut consumed, mut loaded, mut missing,
+        )?)
+        if blk.attn.value.has_bias {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, blk.attn.value.bias, "blk.$i.attn_v.bias",
+                "model.layers.$i.attn.v_proj.bias", .None, false, head_dim,
+                mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        staged_o.push(llm_load_gguf_quantized_linear_opt(
+            idx, bytes, g, blk.attn.output, "blk.$i.attn_output.weight",
+            "model.layers.$i.attn.o_proj.weight", .None, false, head_dim,
+            mut consumed, mut loaded, mut missing,
+        )?)
+        if blk.attn.q_norm is .Some(qn) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, qn.scale, "blk.$i.attn_q_norm.weight",
+                "model.layers.$i.attn.q_norm.weight", .None, false, head_dim,
+                mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        if blk.attn.k_norm is .Some(kn) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, kn.scale, "blk.$i.attn_k_norm.weight",
+                "model.layers.$i.attn.k_norm.weight", .None, false, head_dim,
+                mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        if blk.post_attn_norm is .Some(.Rms(pan)) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, pan.scale, "blk.$i.post_attention_norm.weight",
+                "model.layers.$i.post_attn_norm.weight", .None, false, head_dim,
+                mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        if blk.norm2 is .Rms(rn2) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, rn2.scale, "blk.$i.ffn_norm.weight",
+                "model.layers.$i.norm2.weight", .None, false, head_dim,
+                mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+        let g_opt: Option<QuantizedTensor> = .None
+        let u_opt: Option<QuantizedTensor> = .None
+        let d_opt: Option<QuantizedTensor> = .None
+        let r_opt: Option<QuantizedTensor> = .None
+        let exp_list: Vec<(Option<QuantizedTensor>, Option<QuantizedTensor>, Option<QuantizedTensor>)> = []
+        match blk.ffn {
+            .SwiGlu(sw) => {
+                g_opt = llm_load_gguf_quantized_linear_opt(
+                    idx, bytes, g, sw.gate_proj, "blk.$i.ffn_gate.weight",
+                    "model.layers.$i.ffn.gate_proj.weight", .None, false, head_dim,
+                    mut consumed, mut loaded, mut missing,
+                )?
+                u_opt = llm_load_gguf_quantized_linear_opt(
+                    idx, bytes, g, sw.up_proj, "blk.$i.ffn_up.weight",
+                    "model.layers.$i.ffn.up_proj.weight", .None, false, head_dim,
+                    mut consumed, mut loaded, mut missing,
+                )?
+                d_opt = llm_load_gguf_quantized_linear_opt(
+                    idx, bytes, g, sw.down_proj, "blk.$i.ffn_down.weight",
+                    "model.layers.$i.ffn.down_proj.weight", .None, false, head_dim,
+                    mut consumed, mut loaded, mut missing,
+                )?
+            }
+            .GeGlu(gg) => {
+                g_opt = llm_load_gguf_quantized_linear_opt(
+                    idx, bytes, g, gg.gate_proj, "blk.$i.ffn_gate.weight",
+                    "model.layers.$i.ffn.gate_proj.weight", .None, false, head_dim,
+                    mut consumed, mut loaded, mut missing,
+                )?
+                u_opt = llm_load_gguf_quantized_linear_opt(
+                    idx, bytes, g, gg.up_proj, "blk.$i.ffn_up.weight",
+                    "model.layers.$i.ffn.up_proj.weight", .None, false, head_dim,
+                    mut consumed, mut loaded, mut missing,
+                )?
+                d_opt = llm_load_gguf_quantized_linear_opt(
+                    idx, bytes, g, gg.down_proj, "blk.$i.ffn_down.weight",
+                    "model.layers.$i.ffn.down_proj.weight", .None, false, head_dim,
+                    mut consumed, mut loaded, mut missing,
+                )?
+            }
+            .Moe(moe) => {
+                r_opt = llm_load_gguf_quantized_linear_opt(
+                    idx, bytes, g, moe.router, "blk.$i.ffn_gate_inp.weight",
+                    "model.layers.$i.ffn.router.weight", .None, false, head_dim,
+                    mut consumed, mut loaded, mut missing,
+                )?
+                for e in 0..moe.experts.len() {
+                    if moe.experts[e] is .SwiGlu(sw) {
+                        let eg = llm_load_gguf_quantized_linear_opt(
+                            idx, bytes, g, sw.gate_proj, "blk.$i.ffn_gate.$e.weight",
+                            "model.layers.$i.ffn.experts.$e.gate_proj.weight", .None, false, head_dim,
+                            mut consumed, mut loaded, mut missing,
+                        )?
+                        let eu = llm_load_gguf_quantized_linear_opt(
+                            idx, bytes, g, sw.up_proj, "blk.$i.ffn_up.$e.weight",
+                            "model.layers.$i.ffn.experts.$e.up_proj.weight", .None, false, head_dim,
+                            mut consumed, mut loaded, mut missing,
+                        )?
+                        let ed = llm_load_gguf_quantized_linear_opt(
+                            idx, bytes, g, sw.down_proj, "blk.$i.ffn_down.$e.weight",
+                            "model.layers.$i.ffn.experts.$e.down_proj.weight", .None, false, head_dim,
+                            mut consumed, mut loaded, mut missing,
+                        )?
+                        exp_list.push((move eg, move eu, move ed))
+                    } else {
+                        exp_list.push((.None, .None, .None))
+                    }
+                }
+            }
+            .Mlp(_) => {}
+        }
+        staged_gate.push(move g_opt)
+        staged_up.push(move u_opt)
+        staged_down.push(move d_opt)
+        staged_moe_router.push(move r_opt)
+        staged_moe_experts.push(move exp_list)
+        if blk.post_ffn_norm is .Some(.Rms(pfn)) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, pfn.scale, "blk.$i.post_ffw_norm.weight",
+                "model.layers.$i.post_ffn_norm.weight", .None, false, head_dim,
+                mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+    }
+
+    llm_stage_gguf_f32_opt(
+        idx, bytes, g, model.norm.scale, "output_norm.weight", "model.norm.weight",
+        .None, false, head_dim, mut consumed, mut pending_f32, mut loaded, mut missing,
+    )?
+    let staged_head: Option<QuantizedTensor> = if model.lm_head is .Some(head) {
+        llm_load_gguf_quantized_linear_opt(
+            idx, bytes, g, head, "output.weight", "lm_head.weight",
+            .None, false, head_dim, mut consumed, mut loaded, mut missing,
+        )?
+    } else {
+        .None
+    }
+
+    let unexpected: Vec<str> = []
+    for name in idx.tensor_names() {
+        if !consumed.contains(name) { unexpected.push(name.clone()) }
+    }
+    if mode is .Strict && (!missing.is_empty() || !unexpected.is_empty()) {
+        fail .UnknownParameter
+    }
+
+    // Atomic commit: apply dense f32 leaves and rebind quantized projection leaves.
+    for pair in pending_f32 {
+        g.assign(pair.0, pair.1.clone())?
+    }
+    for i in 0..num_layers {
+        if move staged_q[i].take() is .Some(q) {
+            model.layers[i].attn.query = llm_rebind_quantized_linear(
+                mut g, model.layers[i].attn.query, move q,
+            )
+        }
+        if move staged_k[i].take() is .Some(q) {
+            model.layers[i].attn.key = llm_rebind_quantized_linear(
+                mut g, model.layers[i].attn.key, move q,
+            )
+        }
+        if move staged_v[i].take() is .Some(q) {
+            model.layers[i].attn.value = llm_rebind_quantized_linear(
+                mut g, model.layers[i].attn.value, move q,
+            )
+        }
+        if move staged_o[i].take() is .Some(q) {
+            model.layers[i].attn.output = llm_rebind_quantized_linear(
+                mut g, model.layers[i].attn.output, move q,
+            )
+        }
+        let ffn_cur = model.layers[i].ffn.clone()
+        let ffn_next = match move ffn_cur {
+            .SwiGlu(sw) => {
+                if move staged_gate[i].take() is .Some(q) {
+                    sw.gate_proj = llm_rebind_quantized_linear(mut g, sw.gate_proj, move q)
+                }
+                if move staged_up[i].take() is .Some(q) {
+                    sw.up_proj = llm_rebind_quantized_linear(mut g, sw.up_proj, move q)
+                }
+                if move staged_down[i].take() is .Some(q) {
+                    sw.down_proj = llm_rebind_quantized_linear(mut g, sw.down_proj, move q)
+                }
+                TransformerFfn.SwiGlu(sw)
+            }
+            .GeGlu(gg) => {
+                if move staged_gate[i].take() is .Some(q) {
+                    gg.gate_proj = llm_rebind_quantized_linear(mut g, gg.gate_proj, move q)
+                }
+                if move staged_up[i].take() is .Some(q) {
+                    gg.up_proj = llm_rebind_quantized_linear(mut g, gg.up_proj, move q)
+                }
+                if move staged_down[i].take() is .Some(q) {
+                    gg.down_proj = llm_rebind_quantized_linear(mut g, gg.down_proj, move q)
+                }
+                TransformerFfn.GeGlu(gg)
+            }
+            .Moe(moe) => {
+                if move staged_moe_router[i].take() is .Some(q) {
+                    moe.router = llm_rebind_quantized_linear(mut g, moe.router, move q)
+                }
+                for e in 0..moe.experts.len() {
+                    if moe.experts[e] is .SwiGlu(sw) && e < staged_moe_experts[i].len() {
+                        let sw_loc = sw
+                        if move staged_moe_experts[i][e].0.take() is .Some(q) {
+                            sw_loc.gate_proj = llm_rebind_quantized_linear(mut g, sw_loc.gate_proj, move q)
+                        }
+                        if move staged_moe_experts[i][e].1.take() is .Some(q) {
+                            sw_loc.up_proj = llm_rebind_quantized_linear(mut g, sw_loc.up_proj, move q)
+                        }
+                        if move staged_moe_experts[i][e].2.take() is .Some(q) {
+                            sw_loc.down_proj = llm_rebind_quantized_linear(mut g, sw_loc.down_proj, move q)
+                        }
+                        moe.experts[e] = .SwiGlu(sw_loc)
+                    }
+                }
+                TransformerFfn.Moe(move moe)
+            }
+            .Mlp(mlp) => TransformerFfn.Mlp(mlp)
+        }
+        model.layers[i].ffn = move ffn_next
+    }
+    if move staged_head.take() is .Some(q) && model.lm_head is .Some(head) {
+        model.lm_head = .Some(llm_rebind_quantized_linear(mut g, head, move q))
+    }
+    LoadReport { loaded, missing, unexpected }
+}
+
+/// Lazily and atomically loads GGUF v3 Llama-family weights directly into compressed
+/// `QuantizedLeaf` nodes on `model` and `g` using `GgufRopeLayout.Auto` without dense `f32`
+/// dequantization of projection weights.
+pub fn LlamaModel.load_gguf_quantized(
+    mut model: LlamaModel,
+    mut g: Graph,
+    idx: GgufIndex,
+    bytes: [u8],
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    model.load_gguf_quantized_with_rope_layout(mut g, idx, bytes, mode, .Auto)?
+}
+
+/// Lazily and atomically loads GGUF v3 GPT-2 weights directly into compressed `QuantizedLeaf`
+/// nodes on `model` and `g` (supporting both fused `blk.<i>.attn_qkv.weight` and split
+/// `attn_q`/`attn_k`/`attn_v` weights) without dequantizing projection weights to dense `f32`.
+pub fn Gpt2Model.load_gguf_quantized(
+    mut model: Gpt2Model,
+    mut g: Graph,
+    idx: GgufIndex,
+    bytes: [u8],
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    let dim = model.config.dim
+    let consumed: Set<str> = Set.new()
+    let pending_f32: Vec<(Node, Tensor)> = []
+    let loaded: Vec<str> = []
+    let missing: Vec<str> = []
+
+    llm_stage_gguf_f32_opt(
+        idx, bytes, g, model.wte.weight, "token_embd.weight", "wte.weight",
+        .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+    )?
+    llm_stage_gguf_f32_opt(
+        idx, bytes, g, model.wpe.weight, "position_embd.weight", "wpe.weight",
+        .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+    )?
+
+    let num_blocks = model.blocks.len()
+    let staged_q: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_blocks)
+    let staged_k: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_blocks)
+    let staged_v: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_blocks)
+    let staged_o: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_blocks)
+    let staged_fc1: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_blocks)
+    let staged_fc2: Vec<Option<QuantizedTensor>> = Vec.with_capacity(num_blocks)
+
+    for i in 0..num_blocks {
+        let blk = model.blocks[i]
+        if blk.norm1 is .Layer(ln1) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, ln1.scale, "blk.$i.attn_norm.weight", "h.$i.norm1.weight",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, ln1.bias, "blk.$i.attn_norm.bias", "h.$i.norm1.bias",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+
+        let qkv_name = "blk.$i.attn_qkv.weight"
+        if idx.contains(qkv_name) {
+            let _ = consumed.insert(qkv_name.clone())
+            let qkv = idx.load_quantized_tensor(bytes, qkv_name)?
+            if !qkv.shape().eq([3 * dim, dim]) { fail .IncompatibleShapes }
+            let rows_q = Vec.from_fn(dim) { r => r }
+            let rows_k = Vec.from_fn(dim) { r => dim + r }
+            let rows_v = Vec.from_fn(dim) { r => 2 * dim + r }
+            staged_q.push(.Some(quantized_gather_rows(qkv, rows_q.view_of())?))
+            staged_k.push(.Some(quantized_gather_rows(qkv, rows_k.view_of())?))
+            staged_v.push(.Some(quantized_gather_rows(qkv, rows_v.view_of())?))
+            loaded.push("h.$i.attn.q_proj.weight")
+            loaded.push("h.$i.attn.k_proj.weight")
+            loaded.push("h.$i.attn.v_proj.weight")
+        } else {
+            staged_q.push(llm_load_gguf_quantized_linear_opt(
+                idx, bytes, g, blk.attn.query, "blk.$i.attn_q.weight",
+                "h.$i.attn.q_proj.weight", .None, false, 0, mut consumed, mut loaded, mut missing,
+            )?)
+            staged_k.push(llm_load_gguf_quantized_linear_opt(
+                idx, bytes, g, blk.attn.key, "blk.$i.attn_k.weight",
+                "h.$i.attn.k_proj.weight", .None, false, 0, mut consumed, mut loaded, mut missing,
+            )?)
+            staged_v.push(llm_load_gguf_quantized_linear_opt(
+                idx, bytes, g, blk.attn.value, "blk.$i.attn_v.weight",
+                "h.$i.attn.v_proj.weight", .None, false, 0, mut consumed, mut loaded, mut missing,
+            )?)
+        }
+
+        let qkv_bias_name = "blk.$i.attn_qkv.bias"
+        if idx.contains(qkv_bias_name) {
+            let _ = consumed.insert(qkv_bias_name.clone())
+            let b = idx.read_f32_tensor(bytes, qkv_bias_name)?
+            if b.rank() != 1 || b.shape()[0] != 3 * dim { fail .IncompatibleShapes }
+            llm_stage_tensor_direct(
+                g, blk.attn.query.bias, b.narrow(0, 0, dim)?, "h.$i.attn.q_proj.bias",
+                mut pending_f32, mut loaded,
+            )?
+            llm_stage_tensor_direct(
+                g, blk.attn.key.bias, b.narrow(0, dim, dim)?, "h.$i.attn.k_proj.bias",
+                mut pending_f32, mut loaded,
+            )?
+            llm_stage_tensor_direct(
+                g, blk.attn.value.bias, b.narrow(0, 2 * dim, dim)?, "h.$i.attn.v_proj.bias",
+                mut pending_f32, mut loaded,
+            )?
+        } else {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, blk.attn.query.bias, "blk.$i.attn_q.bias", "h.$i.attn.q_proj.bias",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, blk.attn.key.bias, "blk.$i.attn_k.bias", "h.$i.attn.k_proj.bias",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, blk.attn.value.bias, "blk.$i.attn_v.bias", "h.$i.attn.v_proj.bias",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+
+        staged_o.push(llm_load_gguf_quantized_linear_opt(
+            idx, bytes, g, blk.attn.output, "blk.$i.attn_output.weight",
+            "h.$i.attn.o_proj.weight", .None, false, 0, mut consumed, mut loaded, mut missing,
+        )?)
+        llm_stage_gguf_f32_opt(
+            idx, bytes, g, blk.attn.output.bias, "blk.$i.attn_output.bias", "h.$i.attn.o_proj.bias",
+            .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+        )?
+
+        if blk.norm2 is .Layer(ln2) {
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, ln2.scale, "blk.$i.ffn_norm.weight", "h.$i.norm2.weight",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, ln2.bias, "blk.$i.ffn_norm.bias", "h.$i.norm2.bias",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        }
+
+        if blk.ffn is .Mlp(mlp) {
+            staged_fc1.push(llm_load_gguf_quantized_linear_opt(
+                idx, bytes, g, mlp.fc1, "blk.$i.ffn_up.weight", "h.$i.ffn.fc1.weight",
+                .None, false, 0, mut consumed, mut loaded, mut missing,
+            )?)
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, mlp.fc1.bias, "blk.$i.ffn_up.bias", "h.$i.ffn.fc1.bias",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+            staged_fc2.push(llm_load_gguf_quantized_linear_opt(
+                idx, bytes, g, mlp.fc2, "blk.$i.ffn_down.weight", "h.$i.ffn.fc2.weight",
+                .None, false, 0, mut consumed, mut loaded, mut missing,
+            )?)
+            llm_stage_gguf_f32_opt(
+                idx, bytes, g, mlp.fc2.bias, "blk.$i.ffn_down.bias", "h.$i.ffn.fc2.bias",
+                .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+            )?
+        } else {
+            staged_fc1.push(.None)
+            staged_fc2.push(.None)
+        }
+    }
+
+    llm_stage_gguf_f32_opt(
+        idx, bytes, g, model.ln_f.scale, "output_norm.weight", "ln_f.weight",
+        .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+    )?
+    llm_stage_gguf_f32_opt(
+        idx, bytes, g, model.ln_f.bias, "output_norm.bias", "ln_f.bias",
+        .None, false, 0, mut consumed, mut pending_f32, mut loaded, mut missing,
+    )?
+    let staged_head: Option<QuantizedTensor> = if model.lm_head is .Some(head) {
+        llm_load_gguf_quantized_linear_opt(
+            idx, bytes, g, head, "output.weight", "lm_head.weight",
+            .None, false, 0, mut consumed, mut loaded, mut missing,
+        )?
+    } else {
+        .None
+    }
+
+    let unexpected: Vec<str> = []
+    for name in idx.tensor_names() {
+        if !consumed.contains(name) { unexpected.push(name.clone()) }
+    }
+    if mode is .Strict && (!missing.is_empty() || !unexpected.is_empty()) {
+        fail .UnknownParameter
+    }
+
+    for pair in pending_f32 {
+        g.assign(pair.0, pair.1.clone())?
+    }
+    for i in 0..num_blocks {
+        if move staged_q[i].take() is .Some(q) {
+            model.blocks[i].attn.query = llm_rebind_quantized_linear(
+                mut g, model.blocks[i].attn.query, move q,
+            )
+        }
+        if move staged_k[i].take() is .Some(q) {
+            model.blocks[i].attn.key = llm_rebind_quantized_linear(
+                mut g, model.blocks[i].attn.key, move q,
+            )
+        }
+        if move staged_v[i].take() is .Some(q) {
+            model.blocks[i].attn.value = llm_rebind_quantized_linear(
+                mut g, model.blocks[i].attn.value, move q,
+            )
+        }
+        if move staged_o[i].take() is .Some(q) {
+            model.blocks[i].attn.output = llm_rebind_quantized_linear(
+                mut g, model.blocks[i].attn.output, move q,
+            )
+        }
+        if model.blocks[i].ffn is .Mlp(mlp) {
+            let mlp_loc = mlp
+            if move staged_fc1[i].take() is .Some(q) {
+                mlp_loc.fc1 = llm_rebind_quantized_linear(mut g, mlp_loc.fc1, move q)
+            }
+            if move staged_fc2[i].take() is .Some(q) {
+                mlp_loc.fc2 = llm_rebind_quantized_linear(mut g, mlp_loc.fc2, move q)
+            }
+            model.blocks[i].ffn = .Mlp(mlp_loc)
+        }
+    }
+    if move staged_head.take() is .Some(q) && model.lm_head is .Some(head) {
+        model.lm_head = .Some(llm_rebind_quantized_linear(mut g, head, move q))
+    }
+    LoadReport { loaded, missing, unexpected }
+}
+
 // =========================================================================
 // 5. High-Level End-to-End LLM Generation (`GenerationConfig`, `generate`, `generate_static`)
 // =========================================================================
@@ -2263,6 +3012,96 @@ priv fn llm_generate_static(
             }
         },
         on_token,
+    )?
+}
+
+/// Pure-Blood autoregressive generation loop delegating forward token evaluation to an external
+/// accelerator callback `forward_tokens(tokens, start_pos)` (such as `cuda.GpuLlmSession`),
+/// while executing Heme's full sampling, repetition/frequency/presence penalties, stop tokens,
+/// stop sequences, and grammar constraints.
+pub fn llm_generate_with_executor(
+    vocab_size: u64,
+    max_seq_len: u64,
+    prompt_ids: [u64],
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+    forward_tokens: ([u64], u64) -> Tensor fails E,
+    on_token: (u64) -> bool fails E,
+) -> Vec<u64> fails { Error, E } {
+    llm_validate_prompt(prompt_ids, vocab_size, max_seq_len)?
+    gen_validate_sampling(config.sampling)?
+    if config.max_new_tokens == 0 { return [] }
+
+    let grammar = llm_init_grammar(config)
+    let all_tokens: Vec<u64> = prompt_ids.to_vec()
+    let generated: Vec<u64> = []
+    let prefill_out = forward_tokens(prompt_ids, 0)?
+    let last_logits = if prefill_out.rank() == 1 {
+        prefill_out
+    } else if prefill_out.rank() == 2 {
+        prefill_out.narrow(0, prefill_out.shape()[0] - 1, 1)?.reshape([vocab_size])?
+    } else {
+        fail .RankMismatch { expected: 2, actual: prefill_out.rank() }
+    }
+
+    for step in 0..config.max_new_tokens {
+        let (next_tok, grammar_done) = llm_sample_step(
+            last_logits,
+            all_tokens.view_of(),
+            config.sampling,
+            mut grammar,
+            mut rng,
+        )?
+        if llm_contains_u64(config.stop_token_ids.view_of(), next_tok) { break }
+        generated.push(next_tok)
+        let next_pos = all_tokens.len()
+        all_tokens.push(next_tok)
+        if !on_token(next_tok)? { break }
+        if grammar_done { break }
+        if llm_matches_stop_sequence(generated.view_of(), config.stop_sequences.view_of()) { break }
+        if step + 1 >= config.max_new_tokens || all_tokens.len() >= max_seq_len { break }
+        let tok_slice: [u64; 1] = [next_tok]
+        let step_out = forward_tokens(tok_slice, next_pos)?
+        last_logits = if step_out.rank() == 1 {
+            step_out
+        } else if step_out.rank() == 2 {
+            step_out.narrow(0, step_out.shape()[0] - 1, 1)?.reshape([vocab_size])?
+        } else {
+            fail .RankMismatch { expected: 2, actual: step_out.rank() }
+        }
+    }
+    generated
+}
+
+/// Runs autoregressive decoding for `LlamaModel` delegating forward token evaluation to an
+/// external accelerator callback `forward_tokens(tokens, start_pos)` (e.g., `cuda.GpuLlmSession`).
+pub fn LlamaModel.generate_with_executor(
+    model: LlamaModel,
+    prompt_ids: [u64],
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+    forward_tokens: ([u64], u64) -> Tensor fails E,
+    on_token: (u64) -> bool fails E,
+) -> Vec<u64> fails { Error, E } {
+    llm_generate_with_executor(
+        model.config.vocab_size, model.config.max_seq_len, prompt_ids, config, mut rng,
+        forward_tokens, on_token,
+    )?
+}
+
+/// Runs autoregressive decoding for `Gpt2Model` delegating forward token evaluation to an
+/// external accelerator callback `forward_tokens(tokens, start_pos)` (e.g., `cuda.GpuLlmSession`).
+pub fn Gpt2Model.generate_with_executor(
+    model: Gpt2Model,
+    prompt_ids: [u64],
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+    forward_tokens: ([u64], u64) -> Tensor fails E,
+    on_token: (u64) -> bool fails E,
+) -> Vec<u64> fails { Error, E } {
+    llm_generate_with_executor(
+        model.config.vocab_size, model.config.max_seq_len, prompt_ids, config, mut rng,
+        forward_tokens, on_token,
     )?
 }
 

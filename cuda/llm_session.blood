@@ -1,0 +1,294 @@
+/// Device-resident GPU LLM inference session (`GpuLlmSession`) compiling fixed-shape static
+/// `LlamaModel` / `Gpt2Model` decode graphs (including compressed quantized GGUF `QuantizedLeaf`
+/// weights lowered to `HE_QMATMUL`) onto any `HemeApi` v4 native backend with device-to-device
+/// `StaticKvCache` commits and direct `LlmEngine` / `LlamaModel` execution hooks.
+namespace heme.cuda
+
+priv struct GpuSeqKvSnapshot {
+    priv pos: u64
+    priv keys: Vec<heme.Tensor>
+    priv values: Vec<heme.Tensor>
+}
+
+/// Linear device-resident LLM inference runner wrapping a compiled fixed-shape `Session`
+/// with per-layer `StaticKvCache` device buffers committed via `Native.slot_copy_d2d`.
+/// Close with `defer GpuLlmSession.close(move s)`.
+pub linear struct GpuLlmSession {
+    priv session: Session
+    priv token_leaf: heme.Node
+    priv logits_node: heme.Node
+    priv caches: Vec<heme.StaticKvCache>
+    priv kv_update_slots: Vec<(u64, u64)>
+    priv vocab_size: u64
+    priv max_seq_len: u64
+    priv num_kv_heads: u64
+    priv head_dim: u64
+    priv active_seq_id: Option<u64>
+    priv active_pos: u64
+    priv seq_snapshots: Map<u64, GpuSeqKvSnapshot>
+}
+
+priv fn collect_kv_update_slots(
+    g: heme.Graph,
+    caches: [heme.StaticKvCache],
+    session: Session,
+) -> Vec<(u64, u64)> fails { heme.Error } {
+    let bufs = g.buffer_updates()
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(caches.len() * 2)
+    for cache in caches {
+        let k_src: Option<heme.Node> = .None
+        let v_src: Option<heme.Node> = .None
+        for u in bufs {
+            if u.target == cache.keys { k_src = .Some(u.source) }
+            if u.target == cache.values { v_src = .Some(u.source) }
+        }
+        let .Some(ks) = k_src else { fail heme.Error.NotEvaluated }
+        let .Some(vs) = v_src else { fail heme.Error.NotEvaluated }
+        pairs.push((session.slot_of(cache.keys)?, session.slot_of(ks)?))
+        pairs.push((session.slot_of(cache.values)?, session.slot_of(vs)?))
+    }
+    pairs
+}
+
+/// Compiles a fixed-shape `[1, 1]` static-KV-cached `LlamaModel` decode graph (including
+/// compressed `QuantizedLeaf` weights from `LlamaModel.load_gguf_quantized`) into a
+/// device-resident `GpuLlmSession` on the native backend at `path`/`device`.
+pub fn GpuLlmSession.open_llama(
+    model: heme.LlamaModel,
+    g: heme.Graph,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> GpuLlmSession needs { Native } fails { Error, heme.Error } {
+    let decode_g = g.clone()
+    let token_leaf = decode_g.index_input(heme.IndexTensor.new([1, 1], [0i64])?)?
+    let caches = model.new_static_caches(mut decode_g, 1)?
+    let logits_node = model.forward_static_cached(mut decode_g, token_leaf, caches.view_of())?
+    let session = Session.open_with(decode_g, path, device, options)?
+    errdefer Session.close(move session)
+    let kv_update_slots = collect_kv_update_slots(decode_g, caches.view_of(), session)?
+    GpuLlmSession {
+        session,
+        token_leaf,
+        logits_node,
+        caches,
+        kv_update_slots,
+        vocab_size: model.config.vocab_size,
+        max_seq_len: model.config.max_seq_len,
+        num_kv_heads: model.config.num_kv_heads,
+        head_dim: model.config.effective_head_dim(),
+        active_seq_id: .None,
+        active_pos: 0,
+        seq_snapshots: [],
+    }
+}
+
+/// Compiles a fixed-shape `[1, 1]` static-KV-cached `Gpt2Model` decode graph (including
+/// compressed `QuantizedLeaf` weights from `Gpt2Model.load_gguf_quantized`) into a
+/// device-resident `GpuLlmSession` on the native backend at `path`/`device`.
+pub fn GpuLlmSession.open_gpt2(
+    model: heme.Gpt2Model,
+    g: heme.Graph,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> GpuLlmSession needs { Native } fails { Error, heme.Error } {
+    let decode_g = g.clone()
+    let token_leaf = decode_g.index_input(heme.IndexTensor.new([1, 1], [0i64])?)?
+    let caches = model.new_static_caches(mut decode_g, 1)?
+    let logits_node = model.forward_static_cached(mut decode_g, token_leaf, caches.view_of())?
+    let session = Session.open_with(decode_g, path, device, options)?
+    errdefer Session.close(move session)
+    let kv_update_slots = collect_kv_update_slots(decode_g, caches.view_of(), session)?
+    GpuLlmSession {
+        session,
+        token_leaf,
+        logits_node,
+        caches,
+        kv_update_slots,
+        vocab_size: model.config.vocab_size,
+        max_seq_len: model.config.max_seq_len,
+        num_kv_heads: model.config.num_heads,
+        head_dim: model.config.dim / model.config.num_heads,
+        active_seq_id: .None,
+        active_pos: 0,
+        seq_snapshots: [],
+    }
+}
+
+/// Borrows the underlying compiled native `Session`.
+pub fn GpuLlmSession.session(gs: GpuLlmSession) -> view Session from { gs } { gs.session }
+
+/// Releases all native device buffers owned by `gs`.
+pub fn GpuLlmSession.close(move gs: GpuLlmSession) needs { Native } {
+    let GpuLlmSession { session, .. } = gs
+    Session.close(move session)
+}
+
+priv fn gpu_llm_zero_kv(mut gs: GpuLlmSession) needs { Native } fails { Error, heme.Error } {
+    let zeros = heme.Tensor.zeros([1, gs.num_kv_heads, gs.max_seq_len, gs.head_dim])?
+    for cache in gs.caches {
+        gs.session.set_buffer(cache.keys, zeros)?
+        gs.session.set_buffer(cache.values, zeros)?
+        gs.session.set_hyperparam(cache.position, 0.0)?
+    }
+    gs.active_pos = 0
+}
+
+/// Resets all device KV caches and sequence tracking state on `gs`.
+pub fn GpuLlmSession.reset(mut gs: GpuLlmSession) needs { Native } fails { Error, heme.Error } {
+    gpu_llm_zero_kv(mut gs)?
+    gs.active_seq_id = .None
+    gs.seq_snapshots.clear()
+}
+
+/// Evaluates a single `token_id` at logical sequence position `pos` on device, commits the
+/// updated `StaticKvCache` buffers in place via device-to-device copy, and returns `[vocab_size]` logits.
+pub fn GpuLlmSession.eval_token(
+    mut gs: GpuLlmSession,
+    token_id: u64,
+    pos: u64,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if token_id >= gs.vocab_size { fail heme.Error.OutOfBounds { axis: 1, index: token_id } }
+    if pos >= gs.max_seq_len { fail heme.Error.OutOfBounds { axis: 2, index: pos } }
+    for cache in gs.caches {
+        gs.session.set_hyperparam(cache.position, pos.to_f32())?
+    }
+    gs.session.assign_indices(gs.token_leaf, heme.IndexTensor.new([1, 1], [token_id.to_i64()])?)?
+    gs.session.forward()?
+    let logits = gs.session.read(gs.logits_node)?.reshape([gs.vocab_size])?
+    for pair in gs.kv_update_slots {
+        check_status(Native.slot_copy_d2d(gs.session.handle, pair.0, gs.session.handle, pair.1))?
+    }
+    gs.session.ready = 0
+    gs.active_pos = pos + 1
+    logits
+}
+
+/// Evaluates a contiguous slice `tokens` starting at `start_pos` on device, committing each
+/// position's KV update on device, and returns `[tokens.len(), vocab_size]` logits.
+pub fn GpuLlmSession.eval_tokens(
+    mut gs: GpuLlmSession,
+    tokens: [u64],
+    start_pos: u64,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if tokens.is_empty() { fail heme.Error.InvalidHyperparameter }
+    let t_len = tokens.len()
+    let v = gs.vocab_size
+    let out = Vec.filled(t_len * v, 0.0f32)
+    let om = out.view_of_mut()
+    for i in 0..t_len {
+        let step_logits = gs.eval_token(tokens[i], start_pos + i)?
+        let _ = std.slice.copy_from(mut om[i * v..(i + 1) * v], step_logits.data())
+    }
+    heme.Tensor.from_vec([t_len, v], move out)?
+}
+
+/// Runs autoregressive generation on device via `heme.llm_generate_with_executor`, resetting
+/// device KV caches before prefill and streaming each generated token to `on_token`.
+pub fn GpuLlmSession.generate(
+    mut gs: GpuLlmSession,
+    prompt_ids: [u64],
+    config: heme.GenerationConfig,
+    mut rng: std.rand.Rng,
+    on_token: (u64) -> bool fails E,
+) -> Vec<u64> needs { Native } fails { Error, heme.Error, E } {
+    gs.reset()?
+    let vocab_size = gs.vocab_size
+    let max_seq_len = gs.max_seq_len
+    heme.llm_generate_with_executor(
+        vocab_size,
+        max_seq_len,
+        prompt_ids,
+        config,
+        mut rng,
+        { toks, start_pos => gs.eval_tokens(toks, start_pos)? },
+        on_token,
+    )?
+}
+
+priv fn gpu_llm_switch_seq(
+    mut gs: GpuLlmSession,
+    seq_id: u64,
+) needs { Native } fails { Error, heme.Error } {
+    if gs.active_seq_id == .Some(seq_id) { return }
+    if gs.active_seq_id is .Some(prev_id) {
+        let saved_k: Vec<heme.Tensor> = Vec.with_capacity(gs.caches.len())
+        let saved_v: Vec<heme.Tensor> = Vec.with_capacity(gs.caches.len())
+        for cache in gs.caches {
+            saved_k.push(gs.session.read(cache.keys)?)
+            saved_v.push(gs.session.read(cache.values)?)
+        }
+        gs.seq_snapshots.insert(prev_id, GpuSeqKvSnapshot {
+            pos: gs.active_pos,
+            keys: move saved_k,
+            values: move saved_v,
+        })
+    }
+    if gs.seq_snapshots.remove(seq_id) is .Some(snap) {
+        for i in 0..gs.caches.len() {
+            gs.session.set_buffer(gs.caches[i].keys, snap.keys[i])?
+            gs.session.set_buffer(gs.caches[i].values, snap.values[i])?
+        }
+        gs.active_pos = snap.pos
+    } else {
+        gpu_llm_zero_kv(mut gs)?
+    }
+    gs.active_seq_id = .Some(seq_id)
+}
+
+priv fn gpu_llm_forward_engine_seq(
+    mut gs: GpuLlmSession,
+    seq_id: u64,
+    all_tokens: [u64],
+    start_pos: u64,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    gpu_llm_switch_seq(mut gs, seq_id)?
+    if gs.active_pos > start_pos {
+        gpu_llm_zero_kv(mut gs)?
+    }
+    if gs.active_pos < start_pos {
+        let _ = gs.eval_tokens(all_tokens[gs.active_pos..start_pos], gs.active_pos)?
+    }
+    gs.eval_tokens(all_tokens[start_pos..all_tokens.len()], start_pos)?
+}
+
+/// Executes one `heme.LlmEngine` continuous-batching step on the native GPU session `gs`,
+/// managing per-sequence device KV cache state automatically.
+pub fn GpuLlmSession.step_engine(
+    mut gs: GpuLlmSession,
+    mut engine: heme.LlmEngine,
+    mut rng: std.rand.Rng,
+) -> heme.EngineStepReport needs { Native } fails { Error, heme.Error } {
+    let report = engine.step_with_executor(mut rng) { seq_id, all_tokens, start_pos =>
+        gpu_llm_forward_engine_seq(mut gs, seq_id, all_tokens, start_pos)?
+    }?
+    for fin in report.finished_seqs {
+        let _ = gs.seq_snapshots.remove(fin)
+        if gs.active_seq_id == .Some(fin) {
+            gs.active_seq_id = .None
+            gs.active_pos = 0
+        }
+    }
+    report
+}
+
+/// Runs all pending `heme.LlmEngine` requests to completion on the native GPU session `gs`,
+/// returning completions sorted by `seq_id`.
+pub fn GpuLlmSession.run_engine_all(
+    mut gs: GpuLlmSession,
+    mut engine: heme.LlmEngine,
+    mut rng: std.rand.Rng,
+) -> Vec<heme.EngineCompletion> needs { Native } fails { Error, heme.Error } {
+    let out = engine.run_all_with_executor(mut rng) { seq_id, all_tokens, start_pos =>
+        gpu_llm_forward_engine_seq(mut gs, seq_id, all_tokens, start_pos)?
+    }?
+    for c in out {
+        let _ = gs.seq_snapshots.remove(c.seq_id)
+        if gs.active_seq_id == .Some(c.seq_id) {
+            gs.active_seq_id = .None
+            gs.active_pos = 0
+        }
+    }
+    out
+}

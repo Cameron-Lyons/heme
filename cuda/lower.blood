@@ -306,8 +306,59 @@ priv fn lower_with_slots(
 
 // --- ABI v4 Graph Compiler (Multi-DType, QuantizedMatmul, Conv3d, Unfold3d/Fold3d, ControlFlow) ---
 
-priv fn is_cf_primary_op(op: heme.Op) -> bool {
-    op is .Cond(_)
+priv fn can_lower_paged_attn_native(
+    g: heme.Graph,
+    steps: [heme.Step],
+    node: heme.Node,
+    out_dt: DType,
+) -> bool {
+    if !is_float_cuda_dtype(out_dt) { return false }
+    let .Ok(sp) = try g.paged_attn_spec(node) else { return false }
+    let q_step = steps[sp.q.index()]
+    let k_step = steps[sp.k_cache.index()]
+    let v_step = steps[sp.v_cache.index()]
+    let q_sh = q_step.shape.view_of()
+    let k_sh = k_step.shape.view_of()
+    let bt_sh = steps[sp.block_tables.index()].shape.view_of()
+    let cl_sh = steps[sp.context_lens.index()].shape.view_of()
+    if !(q_sh.len() == 3 || (q_sh.len() == 4 && q_sh[1] == 1)) { return false }
+    if k_sh.len() != 4 || bt_sh.len() != 2 || cl_sh.len() != 1 { return false }
+    let dh = q_sh[q_sh.len() - 1]
+    if dh == 0 || dh > 256 { return false }
+    is_float_cuda_dtype(DType.from_heme(q_step.dtype))
+        && is_float_cuda_dtype(DType.from_heme(k_step.dtype))
+        && is_float_cuda_dtype(DType.from_heme(v_step.dtype))
+}
+
+priv fn can_lower_flash_attn_varlen_native(
+    g: heme.Graph,
+    steps: [heme.Step],
+    node: heme.Node,
+    out_dt: DType,
+) -> bool {
+    if !is_float_cuda_dtype(out_dt) { return false }
+    let .Ok(sp) = try g.flash_attn_varlen_spec(node) else { return false }
+    let q_step = steps[sp.q.index()]
+    let k_step = steps[sp.k.index()]
+    let v_step = steps[sp.v.index()]
+    let q_sh = q_step.shape.view_of()
+    let k_sh = k_step.shape.view_of()
+    let cu_q_sh = steps[sp.cu_seqlens_q.index()].shape.view_of()
+    let cu_k_sh = steps[sp.cu_seqlens_k.index()].shape.view_of()
+    if q_sh.len() != 3 || k_sh.len() != 3 || cu_q_sh.len() != 1 || cu_k_sh.len() != 1 {
+        return false
+    }
+    if cu_q_sh[0] < 2 || cu_q_sh[0] != cu_k_sh[0] { return false }
+    let dh = q_sh[2]
+    if dh == 0 || dh > 256 { return false }
+    is_float_cuda_dtype(DType.from_heme(q_step.dtype))
+        && is_float_cuda_dtype(DType.from_heme(k_step.dtype))
+        && is_float_cuda_dtype(DType.from_heme(v_step.dtype))
+}
+
+priv fn is_cf_primary_op_for(g: heme.Graph, steps: [heme.Step], step: heme.Step) -> bool {
+    match step.op {
+        .Cond(_)
         | .WhileLoop(_)
         | .WhileLoopBwd(_)
         | .WhileLoopJvp(_)
@@ -315,11 +366,24 @@ priv fn is_cf_primary_op(op: heme.Op) -> bool {
         | .ScanBwd(_)
         | .ScanJvp(_)
         | .Linalg { .. }
-        | .Fft { .. }
+        | .Fft { .. } => true
+        .PagedAttn(_) => !can_lower_paged_attn_native(g, steps, step.node, DType.from_heme(step.dtype))
+        .FlashAttnVarlen(_) => {
+            !can_lower_flash_attn_varlen_native(g, steps, step.node, DType.from_heme(step.dtype))
+        }
+        .Custom(_) => {
+            if (try g.custom_op_spec(step.node)) is .Ok(sp) {
+                !(sp.builtin is .User)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
 }
 
-priv fn bump_step_uses(op: heme.Op, mut uses: Vec<u64>) {
-    match op {
+priv fn bump_step_uses(g: heme.Graph, step: heme.Step, mut uses: Vec<u64>) {
+    match step.op {
         .Leaf(_)
         | .QuantizedLeaf(_)
         | .SparseLeaf(_)
@@ -330,10 +394,30 @@ priv fn bump_step_uses(op: heme.Op, mut uses: Vec<u64>) {
         | .WhileLoopJvp(_)
         | .Scan(_)
         | .ScanBwd(_)
-        | .ScanJvp(_)
-        | .PagedAttn(_)
-        | .FlashAttnVarlen(_)
-        | .Custom(_) => {}
+        | .ScanJvp(_) => {}
+        .PagedAttn(_) => {
+            if (try g.paged_attn_spec(step.node)) is .Ok(sp) {
+                uses[sp.q.index()] += 1
+                uses[sp.k_cache.index()] += 1
+                uses[sp.v_cache.index()] += 1
+                uses[sp.block_tables.index()] += 1
+                uses[sp.context_lens.index()] += 1
+            }
+        }
+        .FlashAttnVarlen(_) => {
+            if (try g.flash_attn_varlen_spec(step.node)) is .Ok(sp) {
+                uses[sp.q.index()] += 1
+                uses[sp.k.index()] += 1
+                uses[sp.v.index()] += 1
+                uses[sp.cu_seqlens_q.index()] += 1
+                uses[sp.cu_seqlens_k.index()] += 1
+            }
+        }
+        .Custom(_) => {
+            if (try g.custom_op_spec(step.node)) is .Ok(sp) {
+                for inp in sp.inputs { uses[inp.index()] += 1 }
+            }
+        }
         .Unary(x, _)
         | .Reshape(x)
         | .Broadcast(x)
@@ -1499,6 +1583,249 @@ priv fn lower_flash_attn_varlen_spec(
     spec
 }
 
+priv fn ensure_slot_dtype(
+    slot_id: u64,
+    src_dt: DType,
+    target_dt: DType,
+    count: u64,
+    mut ops: Vec<EmittedOp>,
+) -> u64 {
+    if src_dt == target_dt { return slot_id }
+    let cast_spec = Spec {
+        op: OP_CAST,
+        a: slot_id,
+        count,
+        dtype: dtype_code(target_dt).to_u64(),
+    }
+    emit_op(mut ops, move cast_spec, .None, true)
+}
+
+priv fn emit_paged_attn(
+    g: heme.Graph,
+    steps: [heme.Step],
+    slot_table: [u64],
+    nodes: [Binding],
+    node: heme.Node,
+    cuda_dt: DType,
+    options: SessionOptions,
+    mut ops: Vec<EmittedOp>,
+) -> u64 fails { heme.Error } {
+    let sp = g.paged_attn_spec(node)?
+    let q_idx = sp.q.index()
+    let k_idx = sp.k_cache.index()
+    let v_idx = sp.v_cache.index()
+    let bt_idx = sp.block_tables.index()
+    let cl_idx = sp.context_lens.index()
+
+    let q_sh = steps[q_idx].shape.view_of()
+    let k_sh = steps[k_idx].shape.view_of()
+    let bt_sh = steps[bt_idx].shape.view_of()
+    let num_seqs = q_sh[0]
+    let hq = if q_sh.len() == 3 { q_sh[1] } else { q_sh[2] }
+    let dh = q_sh[q_sh.len() - 1]
+    let num_blocks = k_sh[0]
+    let hkv = k_sh[1]
+    let block_size = k_sh[2]
+    let max_blocks_per_seq = bt_sh[1]
+    let kv_plane = hkv * block_size * dh
+
+    let k_dt = nodes[k_idx].native_dtype
+    let v_dt = nodes[v_idx].native_dtype
+    let k_slot = slot_table[k_idx]
+    let v_slot = ensure_slot_dtype(slot_table[v_idx], v_dt, k_dt, num_blocks * kv_plane, mut ops)
+
+    // Pack K and V into `[num_blocks, 2, Hkv, block_size, Dh]` matching `HE_PAGED_ATTN`.
+    let kv_spec = Spec {
+        op: OP_CONCAT,
+        a: k_slot,
+        b: v_slot,
+        count: 2 * num_blocks * kv_plane,
+        rows: num_blocks,
+        cols: 2,
+        inner: kv_plane,
+        dtype: dtype_code(k_dt).to_u64(),
+    }
+    kv_spec.left[0] = 1
+    kv_spec.left[1] = 1
+    let kv_slot = emit_op(mut ops, move kv_spec, .None, k_dt != .F32)
+
+    // Pack `context_lens [num_seqs]` and `block_tables [num_seqs * max_blocks_per_seq]` into meta slot.
+    let cl_dt = nodes[cl_idx].native_dtype
+    let bt_dt = nodes[bt_idx].native_dtype
+    let meta_dt: DType = if cl_dt is .I32 | .I64 {
+        cl_dt
+    } else if cl_dt is .F32 && options.storage_dtype == .F32 && bt_dt is .F32 {
+        .F32
+    } else {
+        .I32
+    }
+    let bt_count = num_seqs * max_blocks_per_seq
+    let cl_slot = ensure_slot_dtype(slot_table[cl_idx], cl_dt, meta_dt, num_seqs, mut ops)
+    let bt_slot = ensure_slot_dtype(slot_table[bt_idx], bt_dt, meta_dt, bt_count, mut ops)
+    let meta_spec = Spec {
+        op: OP_CONCAT,
+        a: cl_slot,
+        b: bt_slot,
+        count: num_seqs + bt_count,
+        rows: 1,
+        cols: num_seqs + bt_count,
+        inner: 1,
+        dtype: dtype_code(meta_dt).to_u64(),
+    }
+    meta_spec.left[0] = num_seqs
+    meta_spec.left[1] = bt_count
+    let meta_slot = emit_op(mut ops, move meta_spec, .None, meta_dt != .F32)
+
+    let pa_spec = lower_paged_attn_spec(
+        slot_table[q_idx],
+        kv_slot,
+        meta_slot,
+        num_seqs,
+        hq,
+        hkv,
+        dh,
+        num_blocks,
+        block_size,
+        max_blocks_per_seq,
+        sp.sliding_window,
+        sp.scale,
+        cuda_dt,
+    )
+    emit_op(mut ops, move pa_spec, .None, cuda_dt != .F32)
+}
+
+priv fn emit_flash_attn_varlen(
+    g: heme.Graph,
+    steps: [heme.Step],
+    slot_table: [u64],
+    nodes: [Binding],
+    node: heme.Node,
+    cuda_dt: DType,
+    options: SessionOptions,
+    mut ops: Vec<EmittedOp>,
+) -> u64 fails { heme.Error } {
+    let sp = g.flash_attn_varlen_spec(node)?
+    let q_idx = sp.q.index()
+    let k_idx = sp.k.index()
+    let v_idx = sp.v.index()
+    let cu_q_idx = sp.cu_seqlens_q.index()
+    let cu_k_idx = sp.cu_seqlens_k.index()
+
+    let q_sh = steps[q_idx].shape.view_of()
+    let k_sh = steps[k_idx].shape.view_of()
+    let cu_q_sh = steps[cu_q_idx].shape.view_of()
+    let total_q = q_sh[0]
+    let hq = q_sh[1]
+    let dh = q_sh[2]
+    let total_k = k_sh[0]
+    let hkv = k_sh[1]
+    let cu_len = cu_q_sh[0]
+    let num_seqs = cu_len - 1
+    let kv_plane = total_k * hkv * dh
+
+    let k_dt = nodes[k_idx].native_dtype
+    let v_dt = nodes[v_idx].native_dtype
+    let k_slot = slot_table[k_idx]
+    let v_slot = ensure_slot_dtype(slot_table[v_idx], v_dt, k_dt, kv_plane, mut ops)
+
+    // Pack K and V into `[2, total_k, Hkv, Dh]` matching `HE_OP_FLASH_ATTN_VARLEN`.
+    let kv_spec = Spec {
+        op: OP_CONCAT,
+        a: k_slot,
+        b: v_slot,
+        count: 2 * kv_plane,
+        rows: 1,
+        cols: 2,
+        inner: kv_plane,
+        dtype: dtype_code(k_dt).to_u64(),
+    }
+    kv_spec.left[0] = 1
+    kv_spec.left[1] = 1
+    let kv_slot = emit_op(mut ops, move kv_spec, .None, k_dt != .F32)
+
+    // Pack `cu_seqlens_q [num_seqs + 1]` and `cu_seqlens_k [num_seqs + 1]` into `[2, num_seqs + 1]`.
+    let cu_q_dt = nodes[cu_q_idx].native_dtype
+    let cu_k_dt = nodes[cu_k_idx].native_dtype
+    let cu_dt: DType = if cu_q_dt is .I32 | .I64 {
+        cu_q_dt
+    } else if cu_q_dt is .F32 && options.storage_dtype == .F32 && cu_k_dt is .F32 {
+        .F32
+    } else {
+        .I32
+    }
+    let cu_q_slot = ensure_slot_dtype(slot_table[cu_q_idx], cu_q_dt, cu_dt, cu_len, mut ops)
+    let cu_k_slot = ensure_slot_dtype(slot_table[cu_k_idx], cu_k_dt, cu_dt, cu_len, mut ops)
+    let cu_spec = Spec {
+        op: OP_CONCAT,
+        a: cu_q_slot,
+        b: cu_k_slot,
+        count: 2 * cu_len,
+        rows: 1,
+        cols: 2,
+        inner: cu_len,
+        dtype: dtype_code(cu_dt).to_u64(),
+    }
+    cu_spec.left[0] = 1
+    cu_spec.left[1] = 1
+    let cu_slot = emit_op(mut ops, move cu_spec, .None, cu_dt != .F32)
+
+    let fa_spec = lower_flash_attn_varlen_spec(
+        slot_table[q_idx],
+        kv_slot,
+        cu_slot,
+        num_seqs,
+        sp.max_seqlen_q,
+        hq,
+        hkv,
+        dh,
+        total_q,
+        total_k,
+        sp.sliding_window,
+        sp.scale,
+        sp.causal,
+        0.0,
+        0,
+        cuda_dt,
+    )
+    emit_op(mut ops, move fa_spec, .None, cuda_dt != .F32)
+}
+
+priv fn find_custom_plugin_index(plugins: [GpuCustomOpPlugin], name: str) -> Option<u64> {
+    for i in 0..plugins.len() {
+        if plugins[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn emit_custom_op(
+    g: heme.Graph,
+    slot_table: [u64],
+    node: heme.Node,
+    count: u64,
+    cuda_dt: DType,
+    plugins: [GpuCustomOpPlugin],
+    mut ops: Vec<EmittedOp>,
+) -> u64 fails { Error, heme.Error } {
+    let sp = g.custom_op_spec(node)?
+    if !(sp.builtin is .User) || sp.multi_output || sp.inputs.len() > 3 {
+        fail heme.Error.UnsupportedOp
+    }
+    let .Some(pidx) = find_custom_plugin_index(plugins, sp.name) else {
+        fail heme.Error.UnsupportedOp
+    }
+    let in_slots: Vec<u64> = Vec.with_capacity(sp.inputs.len())
+    for inp in sp.inputs { in_slots.push(slot_table[inp.index()]) }
+    let spec = lower_custom_op_spec(pidx + 1, in_slots.view_of(), count, cuda_dt)?
+    let slot_id = ops.len()
+    ops.push(EmittedOp {
+        spec,
+        init: .None,
+        use_typed: cuda_dt != .F32,
+        custom_plugin_idx: .Some(pidx),
+    })
+    slot_id
+}
+
 // --- Native 3D Window Lowering (`Unfold3d` / `Fold3d` via 2D `HE_UNFOLD` / `HE_FOLD`) ---
 
 priv fn make_2d_window(w: heme.Window3d) -> heme.Window {
@@ -1789,6 +2116,15 @@ priv fn compile_plan_ex(
     options: SessionOptions,
     collect_meta: bool,
 ) -> Plan fails { Error, heme.Error } {
+    compile_plan_with_plugins(g, options, collect_meta, [])?
+}
+
+priv fn compile_plan_with_plugins(
+    g: heme.Graph,
+    options: SessionOptions,
+    collect_meta: bool,
+    custom_plugins: [GpuCustomOpPlugin],
+) -> Plan fails { Error, heme.Error } {
     let steps = g.steps()
     let n = steps.len()
     let first_cf_idx = n
@@ -1804,7 +2140,7 @@ priv fn compile_plan_ex(
         total_shape_dims += rank
         if step.op is .Unfold3d(_, _) {
             has_unfold3d = true
-        } else if is_cf_primary_op(step.op) {
+        } else if is_cf_primary_op_for(g, steps, step) {
             if !has_cf {
                 has_cf = true
                 is_cf_step = Vec.filled(n, false)
@@ -1820,7 +2156,7 @@ priv fn compile_plan_ex(
     let conv3d_fusions: Vec<Option<Conv3dFusion>> = []
     if has_unfold3d {
         let uses = Vec.filled(n, 0u64)
-        for i in 0..n { bump_step_uses(steps[i].op, mut uses) }
+        for i in 0..n { bump_step_uses(g, steps[i], mut uses) }
         for u in g.updates() {
             uses[u.target.index()] += 1
             uses[u.source.index()] += 1
@@ -1993,6 +2329,27 @@ priv fn compile_plan_ex(
                 (sid, resolve_native_slot_dtype(cuda_dt, OP_FOLD, count, options.storage_dtype),
                     .None, .Fold3d)
             }
+            .PagedAttn(_) => {
+                let sid = emit_paged_attn(
+                    g, steps, slot_table, nodes, step.node, cuda_dt, options, mut ops,
+                )?
+                (sid, resolve_native_slot_dtype(cuda_dt, OP_PAGED_ATTN, count, options.storage_dtype),
+                    .None, .PagedAttn)
+            }
+            .FlashAttnVarlen(_) => {
+                let sid = emit_flash_attn_varlen(
+                    g, steps, slot_table, nodes, step.node, cuda_dt, options, mut ops,
+                )?
+                (sid, resolve_native_slot_dtype(cuda_dt, OP_FLASH_ATTN_VARLEN, count, options.storage_dtype),
+                    .None, .FlashAttnVarlen)
+            }
+            .Custom(_) => {
+                let sid = emit_custom_op(
+                    g, slot_table, step.node, count, cuda_dt, custom_plugins, mut ops,
+                )?
+                (sid, resolve_native_slot_dtype(cuda_dt, OP_CUSTOM, count, options.storage_dtype),
+                    .None, .Custom)
+            }
             _ => {
                 let spec = lower_with_slots(steps, step, slot_table, nodes, count, cuda_dt)?
                 let ndt = resolve_native_slot_dtype(cuda_dt, spec.op, count, options.storage_dtype)
@@ -2031,10 +2388,21 @@ priv fn open_and_configure_direct(
     options: SessionOptions,
     collect_meta: bool,
 ) -> (u64, Plan) needs { Native } fails { Error, heme.Error } {
+    open_and_configure_with_plugins(g, path, device, options, collect_meta, [])?
+}
+
+priv fn open_and_configure_with_plugins(
+    g: heme.Graph,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+    collect_meta: bool,
+    custom_plugins: [GpuCustomOpPlugin],
+) -> (u64, Plan) needs { Native } fails { Error, heme.Error } {
     let steps = g.steps()
     let n = steps.len()
     let has_cf = false
-    let has_complex = false
+    let has_complex = !custom_plugins.is_empty()
     let non_emitted: u64 = 0
     let total_shape_dims: u64 = 0
     let is_cf_step: Vec<bool> = []
@@ -2045,12 +2413,7 @@ priv fn open_and_configure_direct(
         if rank > MAX_RANK { fail Error.RankLimit(rank) }
         total_shape_dims += rank
         let _ = DType.from_heme(step.dtype)
-        if step.op is .Unfold3d(_, _) | .Fold3d(_, _)
-            | .QuantizedMatmul { .. }
-            | .SparseMatmul { .. }
-            | .Structured24Matmul { .. } {
-            has_complex = true
-        } else if is_cf_primary_op(step.op) {
+        if is_cf_primary_op_for(g, steps, step) {
             if !has_cf {
                 has_cf = true
                 is_cf_step = Vec.filled(n, false)
@@ -2058,6 +2421,14 @@ priv fn open_and_configure_direct(
             is_cf_step[i] = true
         } else if has_cf && step.op is .AuxOutput(primary, _) && is_cf_step[primary.index()] {
             is_cf_step[i] = true
+        } else if step.op is .Unfold3d(_, _) | .Fold3d(_, _)
+            | .QuantizedMatmul { .. }
+            | .SparseMatmul { .. }
+            | .Structured24Matmul { .. }
+            | .PagedAttn(_)
+            | .FlashAttnVarlen(_)
+            | .Custom(_) {
+            has_complex = true
         } else {
             validate_direct_op(step.op)?
             if step.op is .Reshape(_) | .QuantizedLeaf(_) | .SparseLeaf(_) | .Structured24Leaf(_) {
@@ -2067,11 +2438,12 @@ priv fn open_and_configure_direct(
     }
 
     if has_complex {
-        let plan = compile_plan_ex(g, options, collect_meta)?
+        let plan = compile_plan_with_plugins(g, options, collect_meta, custom_plugins)?
         let handle = open_native(path, device, plan.count)?
         errdefer Native.close(handle)
         apply_options(handle, options)?
-        configure(handle, g, plan)?
+        let plugin_op_ids = register_plugins_on_handle(handle, custom_plugins)?
+        configure_with_plugins(handle, g, plan, plugin_op_ids.view_of())?
         plan.ops = []
         return (handle, move plan)
     }

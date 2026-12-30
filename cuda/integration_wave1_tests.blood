@@ -1,0 +1,286 @@
+/// Cross-package Wave 1 GPU integration tests (executed on `./build/libheme_reference.so`):
+/// 1. `Graph.paged_attn`, `Graph.flash_attn_varlen`, and `Graph.custom_op` lowered directly to
+///    native `OP_PAGED_ATTN`, `OP_FLASH_ATTN_VARLEN`, and `OP_CUSTOM` and matching CPU `Graph.forward()`.
+/// 2. `DType.{I16, U16, U32, U64}` full pipeline from host `TypedTensor` / `SafeTensors` -> `Graph`
+///    -> `cuda.Session` native typed execution.
+/// 3. Direct quantized GGUF (`Q8_0`/`Q4_0`) -> `LlamaModel.load_gguf_quantized` / `Gpt2Model.load_gguf_quantized`
+///    -> `GpuLlmSession` + `LlmEngine` GPU execution hook parity with CPU.
+namespace heme.cuda
+
+test "gpu integration: Graph.paged_attn, flash_attn_varlen, and custom_op lower & execute on reference backend" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // --- (a) Op.PagedAttn lowered natively to OP_PAGED_ATTN ---
+        let g_pa = heme.Graph.new()
+        let q_t = heme.Tensor.new([2, 4, 4], [
+            0.2, -0.1, 0.4, 0.3,   -0.3, 0.5, 0.1, -0.2,
+            0.6, 0.1, -0.4, 0.2,   0.1, -0.2, 0.3, 0.4,
+            -0.5, 0.2, 0.3, -0.1,  0.4, -0.3, 0.2, 0.5,
+            0.1, 0.4, -0.2, 0.3,   -0.2, 0.1, 0.5, -0.4,
+        ])?
+        // K/V caches: [num_blocks=3, Hkv=2, block_size=2, Dh=4] (48 floats each)
+        let k_vals = Vec.from_fn(48) { i => ((i % 11).to_f32() - 5.0) * 0.15 }
+        let v_vals = Vec.from_fn(48) { i => ((i % 7).to_f32() - 3.0) * 0.2 }
+        let k_t = heme.Tensor.from_vec([3, 2, 2, 4], move k_vals)?
+        let v_t = heme.Tensor.from_vec([3, 2, 2, 4], move v_vals)?
+        let bt_t = heme.TypedTensor.from_i32([2, 2], [2i32, 0i32, 1i32, 2i32])?
+        let cl_t = heme.TypedTensor.from_i32([2], [3i32, 4i32])?
+
+        let q_n = g_pa.input(move q_t)
+        let k_n = g_pa.input(move k_t)
+        let v_n = g_pa.input(move v_t)
+        let bt_n = g_pa.typed_input(move bt_t)
+        let cl_n = g_pa.typed_input(move cl_t)
+        let pa_out = g_pa.paged_attn(q_n, k_n, v_n, bt_n, cl_n, 0.5, false, 3)?
+
+        // Verify compile_plan emits native OP_PAGED_ATTN (zero CF staging fallback!).
+        let pa_plan = compile_plan(g_pa, SessionOptions {})?
+        assert pa_plan.cf_entries.is_empty()
+        let saw_pa = false
+        for op in pa_plan.ops {
+            if op.spec.op == OP_PAGED_ATTN { saw_pa = true }
+        }
+        assert saw_pa
+
+        g_pa.forward()?
+        let pa_cpu = g_pa.read(pa_out)?.to_owned()
+        let s_pa = Session.open(g_pa, ref_path, 0)?
+        defer Session.close(move s_pa)
+        s_pa.forward()?
+        let pa_gpu = s_pa.read(pa_out)?
+        assert pa_gpu.shape().eq(pa_cpu.shape())
+        for i in 0..pa_cpu.numel() {
+            assert (pa_cpu.data()[i] - pa_gpu.data()[i]).abs() < 1.0e-5
+        }
+
+        // --- (b) Op.FlashAttnVarlen lowered natively to OP_FLASH_ATTN_VARLEN (GQA + causal + window) ---
+        let g_fa = heme.Graph.new()
+        // Packed 2 sequences: lengths [2, 3] -> total_q = 5, total_k = 5, Hq = 4, Hkv = 2, Dh = 4
+        let fq_vals = Vec.from_fn(5 * 4 * 4) { i => ((i % 13).to_f32() - 6.0) * 0.1 }
+        let fk_vals = Vec.from_fn(5 * 2 * 4) { i => ((i % 9).to_f32() - 4.0) * 0.15 }
+        let fv_vals = Vec.from_fn(5 * 2 * 4) { i => ((i % 11).to_f32() - 5.0) * 0.12 }
+        let fq_n = g_fa.input(heme.Tensor.from_vec([5, 4, 4], move fq_vals)?)
+        let fk_n = g_fa.input(heme.Tensor.from_vec([5, 2, 4], move fk_vals)?)
+        let fv_n = g_fa.input(heme.Tensor.from_vec([5, 2, 4], move fv_vals)?)
+        let cu_q = g_fa.typed_input(heme.TypedTensor.from_i32([3], [0i32, 2i32, 5i32])?)
+        let cu_k = g_fa.typed_input(heme.TypedTensor.from_i32([3], [0i32, 2i32, 5i32])?)
+        let fa_out = g_fa.flash_attn_varlen(fq_n, fk_n, fv_n, cu_q, cu_k, 3, 3, 0.5, true, 2)?
+
+        let fa_plan = compile_plan(g_fa, SessionOptions {})?
+        assert fa_plan.cf_entries.is_empty()
+        let saw_fa = false
+        for op in fa_plan.ops {
+            if op.spec.op == OP_FLASH_ATTN_VARLEN { saw_fa = true }
+        }
+        assert saw_fa
+
+        g_fa.forward()?
+        let fa_cpu = g_fa.read(fa_out)?.to_owned()
+        let s_fa = Session.open(g_fa, ref_path, 0)?
+        defer Session.close(move s_fa)
+        s_fa.forward()?
+        let fa_gpu = s_fa.read(fa_out)?
+        assert fa_gpu.shape().eq(fa_cpu.shape())
+        for i in 0..fa_cpu.numel() {
+            assert (fa_cpu.data()[i] - fa_gpu.data()[i]).abs() < 1.0e-5
+        }
+
+        // --- (c) Op.Custom lowered natively to OP_CUSTOM via Session.open_with_custom_ops ---
+        let g_cu = heme.Graph.new()
+        let cx = g_cu.input(heme.Tensor.new([2, 3], [1.0, -2.0, 3.5, 0.0, 4.0, -1.5])?)
+        let c_scaled = g_cu.custom_op("scale2", [cx], [2, 3], [], [], .None)?
+        let c_final = g_cu.add(c_scaled, g_cu.scalar(1.0))?
+        let plugin = GpuCustomOpPlugin {
+            name: "scale2",
+            lib_path: ref_path.clone(),
+            symbol: "heme_ref_test_custom_scale2",
+        }
+        let cu_plan = compile_plan_with_plugins(g_cu, SessionOptions {}, true, [plugin.clone()])?
+        assert cu_plan.cf_entries.is_empty()
+        let saw_cu = false
+        for op in cu_plan.ops {
+            if op.spec.op == OP_CUSTOM { saw_cu = true }
+        }
+        assert saw_cu
+
+        let s_cu = Session.open_with_custom_ops(g_cu, ref_path, 0, SessionOptions {}, [plugin])?
+        defer Session.close(move s_cu)
+        s_cu.forward()?
+        let cu_gpu = s_cu.read(c_final)?
+        // `heme_ref_test_custom_scale2` computes `2 * x`; `+ 1.0` gives `[3, -3, 8, 1, 9, -2]`.
+        let expected: [f32; 6] = [3.0, -3.0, 8.0, 1.0, 9.0, -2.0]
+        for i in 0..6 {
+            assert (cu_gpu.data()[i] - expected[i]).abs() < 1.0e-5
+        }
+
+        // Built-in Op.Custom (`cumsum_fast`) also works transparently on Session via CF staging.
+        let g_cs = heme.Graph.new()
+        let cs_x = g_cs.input(heme.Tensor.new([4], [1.0, 2.0, 3.0, 4.0])?)
+        let cs_y = g_cs.prefix_sum(cs_x, 0)?
+        let cs_z = g_cs.mul(cs_y, g_cs.scalar(2.0))?
+        g_cs.forward()?
+        let s_cs = Session.open(g_cs, ref_path, 0)?
+        defer Session.close(move s_cs)
+        s_cs.forward()?
+        let cs_gpu = s_cs.read(cs_z)?
+        let cs_cpu = g_cs.read(cs_z)?
+        for i in 0..4 {
+            assert (cs_gpu.data()[i] - cs_cpu.data()[i]).abs() < 1.0e-5
+        }
+    }
+}
+
+test "gpu integration: DType I16/U16/U32/U64 end-to-end on reference backend" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // Verify bidirectional DType mapping.
+        for dt in [heme.DType.I16, heme.DType.U16, heme.DType.U32, heme.DType.U64] {
+            assert DType.from_heme(dt).to_heme()? == dt
+        }
+
+        let big: u64 = 10_000_000_000_000_000_000u64
+        let g = heme.Graph.new()
+        let x_i16 = g.typed_input(heme.TypedTensor.from_i16([3], [-500i16, 120i16, 1000i16])?)
+        let y_i16 = g.add(x_i16, g.typed_constant(heme.TypedTensor.from_i16([3], [600i16, -20i16, 500i16])?))?
+        let x_u16 = g.typed_input(heme.TypedTensor.from_u16([3], [40000u16, 1000u16, 250u16])?)
+        let y_u16 = g.add(x_u16, g.typed_constant(heme.TypedTensor.from_u16([3], [15000u16, 2000u16, 750u16])?))?
+        let x_u32 = g.typed_input(heme.TypedTensor.from_u32([2], [3_000_000_000u32, 40u32])?)
+        let y_u32 = g.add(x_u32, g.typed_constant(heme.TypedTensor.from_u32([2], [500_000_000u32, 2u32])?))?
+        let x_u64 = g.typed_input(heme.TypedTensor.from_u64([2], [big, 10u64])?)
+        let y_u64 = g.add(x_u64, g.typed_constant(heme.TypedTensor.from_u64([2], [250u64, 5u64])?))?
+        let y_u64_sum = g.sum(y_u64)?
+        let y_i16_f32 = g.cast(y_i16, .F32)?
+
+        g.forward()?
+        let s = Session.open(g, ref_path, 0)?
+        defer Session.close(move s)
+        s.forward()?
+
+        let g_i16 = s.read_typed_tensor(y_i16)?
+        let g_u16 = s.read_typed_tensor(y_u16)?
+        let g_u32 = s.read_typed_tensor(y_u32)?
+        let g_u64 = s.read_typed_tensor(y_u64)?
+        let g_u64_sum = s.read_typed_tensor(y_u64_sum)?
+        assert g_i16.dtype() == .I16 && g_i16.bytes().eq(g.typed_read(y_i16)?.bytes())
+        assert g_u16.dtype() == .U16 && g_u16.bytes().eq(g.typed_read(y_u16)?.bytes())
+        assert g_u32.dtype() == .U32 && g_u32.bytes().eq(g.typed_read(y_u32)?.bytes())
+        assert g_u64.dtype() == .U64 && g_u64.to_u64_vec().view_of().eq([big + 250u64, 15u64])
+        assert g_u64_sum.dtype() == .U64 && g_u64_sum.to_u64_vec().view_of().eq([big + 265u64])
+        assert s.read(y_i16_f32)?.data().eq([100.0, 100.0, 1500.0])
+
+        // Re-write updated U64 bytes directly on device and re-execute.
+        let new_u64_bytes = heme.encode_u64_le([big + 1000u64, 99u64])
+        s.write_typed(x_u64, .U64, new_u64_bytes.view_of())?
+        s.forward()?
+        assert s.read_typed_tensor(y_u64)?.to_u64_vec().view_of().eq([big + 1250u64, 104u64])
+    }
+}
+
+priv fn gpu_int_build_llama_gguf(
+    cfg: heme.LlamaConfig,
+    qtype: heme.GgufTensorType,
+    mut rng: std.rand.Rng,
+) -> Vec<u8> fails { heme.Error } {
+    let g_ref = heme.Graph.new()
+    let m_ref = heme.LlamaModel.new(mut g_ref, cfg, mut rng)?
+    let head_dim = cfg.effective_head_dim()
+    let file = heme.GgufFile.new()
+    file.set_metadata("general.architecture", .String("llama"))
+    file.add_tensor(
+        "token_embd.weight",
+        heme.GgufTensor.from_tensor(g_ref.read(m_ref.embed_tokens.weight)?.to_owned(), .F32)?,
+    )
+    for i in 0..m_ref.layers.len() {
+        let blk = m_ref.layers[i]
+        if blk.norm1 is .Rms(rn1) {
+            file.add_tensor("blk.$i.attn_norm.weight", heme.GgufTensor.from_tensor(g_ref.read(rn1.scale)?.to_owned(), .F32)?)
+        }
+        let qw = heme.gguf_permute_qk_weight(g_ref.read(blk.attn.query.weight)?.transpose()?, cfg.num_heads, head_dim)?
+        let kw = heme.gguf_permute_qk_weight(g_ref.read(blk.attn.key.weight)?.transpose()?, cfg.num_kv_heads, head_dim)?
+        let vw = g_ref.read(blk.attn.value.weight)?.transpose()?
+        let ow = g_ref.read(blk.attn.output.weight)?.transpose()?
+        file.add_tensor("blk.$i.attn_q.weight", heme.GgufTensor.from_tensor(qw, qtype)?)
+        file.add_tensor("blk.$i.attn_k.weight", heme.GgufTensor.from_tensor(kw, qtype)?)
+        file.add_tensor("blk.$i.attn_v.weight", heme.GgufTensor.from_tensor(vw, qtype)?)
+        file.add_tensor("blk.$i.attn_output.weight", heme.GgufTensor.from_tensor(ow, qtype)?)
+        if blk.norm2 is .Rms(rn2) {
+            file.add_tensor("blk.$i.ffn_norm.weight", heme.GgufTensor.from_tensor(g_ref.read(rn2.scale)?.to_owned(), .F32)?)
+        }
+        if blk.ffn is .SwiGlu(sw) {
+            file.add_tensor("blk.$i.ffn_gate.weight", heme.GgufTensor.from_tensor(g_ref.read(sw.gate_proj.weight)?.transpose()?, qtype)?)
+            file.add_tensor("blk.$i.ffn_up.weight", heme.GgufTensor.from_tensor(g_ref.read(sw.up_proj.weight)?.transpose()?, qtype)?)
+            file.add_tensor("blk.$i.ffn_down.weight", heme.GgufTensor.from_tensor(g_ref.read(sw.down_proj.weight)?.transpose()?, qtype)?)
+        }
+    }
+    file.add_tensor("output_norm.weight", heme.GgufTensor.from_tensor(g_ref.read(m_ref.norm.scale)?.to_owned(), .F32)?)
+    if m_ref.lm_head is .Some(head) {
+        file.add_tensor("output.weight", heme.GgufTensor.from_tensor(g_ref.read(head.weight)?.transpose()?, qtype)?)
+    }
+    file.encode()?
+}
+
+test "gpu integration: quantized GGUF -> LlamaModel -> GpuLlmSession & LlmEngine hook parity" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let rng = std.rand.seeded(2026u64)
+        let cfg = heme.LlamaConfig {
+            vocab_size: 32,
+            dim: 32,
+            num_layers: 1,
+            num_heads: 4,
+            num_kv_heads: 2,
+            hidden_dim: 64,
+            max_seq_len: 16,
+            tie_weights: false,
+        }
+        let gguf_bytes = gpu_int_build_llama_gguf(cfg, .Q8_0, mut rng)?
+        let idx = heme.GgufIndex.parse(gguf_bytes.view_of())?
+
+        let g = heme.Graph.new()
+        let model = heme.LlamaModel.new(mut g, cfg, mut rng)?
+        let rep = model.load_gguf_quantized(mut g, idx, gguf_bytes.view_of(), .Strict)?
+        assert rep.missing.is_empty() && rep.unexpected.is_empty()
+
+        // 1. Open GPU session directly on the quantized LlamaModel (lowers QuantizedLeaf -> HE_QMATMUL).
+        let gs = GpuLlmSession.open_llama(model, g, ref_path, 0, SessionOptions {})?
+        defer GpuLlmSession.close(move gs)
+
+        // Compare greedy generation between CPU LlamaModel.generate and GPU GpuLlmSession.generate.
+        let gen_cfg = heme.GenerationConfig {
+            max_new_tokens: 4,
+            sampling: heme.SamplingConfig { temperature: 0.0 },
+        }
+        let r_cpu = std.rand.seeded(123u64)
+        let r_gpu = std.rand.seeded(123u64)
+        let g_cpu = g.clone()
+        let cpu_toks = model.generate(mut g_cpu, [1, 4, 7], gen_cfg.clone(), mut r_cpu) { _ => true }?
+        let gpu_toks = gs.generate([1, 4, 7], gen_cfg, mut r_gpu) { _ => true }?
+        assert cpu_toks.len() == 4
+        assert gpu_toks.view_of().eq(cpu_toks.view_of())
+
+        // 2. Run multi-request LlmEngine continuous batching on GPU via `GpuLlmSession.run_engine_all`
+        //    and verify exact parity with CPU `LlmEngine.run_all`!
+        let scfg = heme.SchedulerConfig { max_batch_tokens: 8, max_prefill_chunk: 4, max_num_seqs: 2 }
+        let eng_cpu = heme.LlmEngine.from_llama(model, g, 32, 4, scfg)?
+        let eng_gpu = heme.LlmEngine.from_llama(model, g, 32, 4, scfg)?
+        let greedy = heme.RequestParams { sampling: heme.SamplingConfig { temperature: 0.0 } }
+        let _ = eng_cpu.add_request_with_params([2, 6, 10], 3, greedy)?
+        let _ = eng_cpu.add_request_with_params([3, 8], 3, greedy)?
+        let _ = eng_gpu.add_request_with_params([2, 6, 10], 3, greedy)?
+        let _ = eng_gpu.add_request_with_params([3, 8], 3, greedy)?
+
+        let re_cpu = std.rand.seeded(55u64)
+        let re_gpu = std.rand.seeded(55u64)
+        let comps_cpu = eng_cpu.run_all(mut re_cpu)?
+        let comps_gpu = gs.run_engine_all(mut eng_gpu, mut re_gpu)?
+        assert comps_cpu.len() == 2 && comps_gpu.len() == 2
+        assert comps_gpu[0].generated_tokens.view_of().eq(comps_cpu[0].generated_tokens.view_of())
+        assert comps_gpu[1].generated_tokens.view_of().eq(comps_cpu[1].generated_tokens.view_of())
+    }
+}
