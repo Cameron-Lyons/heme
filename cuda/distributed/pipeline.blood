@@ -1720,7 +1720,8 @@ priv fn run_pipeline_waves_core(
                         let n_in = st.in_slots.len()
                         let p2p_bwd_base = prev_st.in_slots.len()
                         let src_h = if st.bwd_handle != 0 { st.bwd_handle } else { st.handle }
-                        let host_bundle: Vec<Vec<f32>> = []
+                        let host_slots: Vec<Option<Vec<f32>>> = Vec.filled(n_in, .None)
+                        let has_gi: Vec<bool> = Vec.filled(n_in, false)
                         let used_host = false
                         for j in 0..n_in {
                             let gi_slot_opt = if st.bwd_handle != 0 {
@@ -1729,6 +1730,7 @@ priv fn run_pipeline_waves_core(
                                 st.grad_in_slots[j]
                             }
                             if gi_slot_opt is .Some(gi_slot) {
+                                has_gi[j] = true
                                 let (used_p2p, host_opt) = pipe_transfer_boundary_to_queue(
                                     p.pg, st.phys_rank, src_h, gi_slot,
                                     prev_st.phys_rank, prev_st.p2p_handle, p2p_bwd_base + j,
@@ -1738,13 +1740,25 @@ priv fn run_pipeline_waves_core(
                                 if used_p2p { p2p_count += 1 }
                                 if host_opt is .Some(v) {
                                     used_host = true
-                                    host_bundle.push(move v)
+                                    host_slots[j] = .Some(move v)
                                 }
-                            } else if used_host {
-                                host_bundle.push(Vec.filled(st.in_elems[j], 0.0f32))
                             }
                         }
                         if used_host {
+                            // Materialize a complete `n_in`-entry bundle so every boundary tensor slot
+                            // (including earlier D2D-transferred slots or `.None` zero-grad slots) is present.
+                            let host_bundle: Vec<Vec<f32>> = Vec.with_capacity(n_in)
+                            for j in 0..n_in {
+                                if host_slots[j] is .Some(v) {
+                                    host_bundle.push(v.clone())
+                                } else if has_gi[j] {
+                                    host_bundle.push(read_slot_vec(
+                                        queues[k - 1].bwd_q_handle, m * n_in + j, st.in_elems[j],
+                                    )?)
+                                } else {
+                                    host_bundle.push(Vec.filled(st.in_elems[j], 0.0f32))
+                                }
+                            }
                             queues[k - 1].host_bwd_q[m] = .Some(move host_bundle)
                         }
                     }
@@ -1801,17 +1815,29 @@ priv fn prepare_pipeline_commit(
             flat_grads.push(Vec.from_fn(src.len()) { j => (src[j] * inv_m).to_f32() })
         }
     }
-    check_grads_finite(flat_grads)?
+    let is_ranked = p.ranked_self.is_some()
+    if !is_ranked { check_grads_finite(flat_grads)? }
 
     let stage_aux_vals: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_stages)
+    let aux_nf = false
     for k in 0..n_stages {
         let k_vals: Vec<Vec<f32>> = Vec.with_capacity(acc_aux[k].len())
         for ai in 0..acc_aux[k].len() {
             let src = acc_aux[k][ai]
-            k_vals.push(Vec.from_fn(src.len()) { j => (src[j] * inv_m).to_f32() })
+            let row: Vec<f32> = Vec.with_capacity(src.len())
+            for j in 0..src.len() {
+                let fv = (src[j] * inv_m).to_f32()
+                if !fv.is_finite() { aux_nf = true }
+                row.push(fv)
+            }
+            k_vals.push(move row)
         }
-        check_grads_finite(k_vals)?
+        if !is_ranked && aux_nf { fail Error.NonFinite }
         stage_aux_vals.push(move k_vals)
+    }
+    if is_ranked {
+        let any_aux_nf = pg_allreduce_scalar(p.pg, if aux_nf { 1.0 } else { 0.0 }, .Max)?
+        if any_aux_nf > 0.0 { fail Error.NonFinite }
     }
 
     let stage_next_rngs: Vec<Vec<f32>> = Vec.with_capacity(n_stages)
@@ -1824,8 +1850,11 @@ priv fn prepare_pipeline_commit(
         }
     }
 
-    let HostAccumResult { should_step, next_acc, step_grads } =
+    let HostAccumResult { should_step, next_acc, step_grads } = if is_ranked {
+        host_accum_prepare_ranked(p.accum, p.pg, move flat_grads)?
+    } else {
         host_accum_prepare(p.accum, move flat_grads)?
+    }
     PipelinePreparedCommit { should_step, next_acc, step_grads, stage_aux_vals, stage_next_rngs }
 }
 
@@ -1898,7 +1927,11 @@ priv fn finish_pipeline_train_step(
         return mean_loss
     }
     stage_pipeline_opt_grads(p, step_grads)?
-    step_opts(mut p.opts.view_of_mut())?
+    if p.ranked_self.is_some() {
+        step_ranked_opt_atomic(p.opts[0], p.pg)?
+    } else {
+        step_opts(mut p.opts.view_of_mut())?
+    }
     commit_pipeline_weights_and_stats(
         mut p, stage_aux_vals, stage_next_rngs, total_peak, move stage_peaks,
         p2p_count, overlap_waves, recompute_avoided,
@@ -2150,6 +2183,12 @@ pub fn PipelineSession.train_step_ranked(
                 for pi in 0..st.grad_slots.len() {
                     let gv = read_slot_vec(st.handle, st.grad_slots[pi], st.param_elems[pi])?
                     for j in 0..gv.len() { acc_grads[pi][j] += gv[j].to_f64() }
+                }
+                for ai in 0..st.aux_source_slots.len() {
+                    if !st.aux_in_fwd[ai] {
+                        let av = read_slot_vec(st.handle, st.aux_source_slots[ai], st.aux_elems[ai])?
+                        for j in 0..av.len() { acc_aux[ai][j] += av[j].to_f64() }
+                    }
                 }
                 if !is_first {
                     if st.grad_in_slot is .Some(gi) {

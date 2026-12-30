@@ -1914,6 +1914,114 @@ priv fn host_accum_prepare(
     HostAccumResult { should_step: true, next_acc: [], step_grads }
 }
 
+// Distributed ranked equivalent of `host_accum_prepare`: coordinates global NonFinite checks
+// across all ranks in `pg`, accumulates each rank's owned gradient shards across `accum_steps`,
+// and computes the exact global L2 norm across all ranks via `pg_allreduce_scalar(.Sum)` before
+// clipping every rank's owned shards with the identical global scale factor.
+priv fn host_accum_prepare_ranked(
+    acc: HostAccum,
+    pg: ProcessGroup,
+    move local_grads: Vec<Vec<f32>>,
+) -> HostAccumResult needs { Native } fails { Error } {
+    let step_grads = move local_grads
+    let local_nf = false
+    for row in step_grads {
+        for v in row {
+            if !v.is_finite() { local_nf = true }
+        }
+    }
+    let any_nf0 = pg_allreduce_scalar(pg, if local_nf { 1.0 } else { 0.0 }, .Max)?
+    if any_nf0 > 0.0 { fail .NonFinite }
+
+    if acc.enabled {
+        let inv_k = 1.0 / acc.steps.to_f64()
+        let next_acc: Vec<Vec<f64>> = Vec.with_capacity(step_grads.len())
+        let acc_nf = false
+        for gi in 0..step_grads.len() {
+            let prev = acc.grads[gi]
+            let src = step_grads[gi]
+            let row: Vec<f64> = Vec.with_capacity(prev.len())
+            for j in 0..prev.len() {
+                let v = prev[j] + src[j].to_f64() * inv_k
+                if !v.is_finite() { acc_nf = true }
+                row.push(v)
+            }
+            next_acc.push(move row)
+        }
+        let any_acc_nf = pg_allreduce_scalar(pg, if acc_nf { 1.0 } else { 0.0 }, .Max)?
+        if any_acc_nf > 0.0 { fail .NonFinite }
+        if acc.count + 1 < acc.steps {
+            return HostAccumResult { should_step: false, next_acc, step_grads: [] }
+        }
+        let ready: Vec<Vec<f32>> = Vec.with_capacity(next_acc.len())
+        let ready_nf = false
+        for gi in 0..next_acc.len() {
+            let row = next_acc[gi]
+            let out_row: Vec<f32> = Vec.with_capacity(row.len())
+            for j in 0..row.len() {
+                let fv = row[j].to_f32()
+                if !fv.is_finite() { ready_nf = true }
+                out_row.push(fv)
+            }
+            ready.push(move out_row)
+        }
+        let any_ready_nf = pg_allreduce_scalar(pg, if ready_nf { 1.0 } else { 0.0 }, .Max)?
+        if any_ready_nf > 0.0 { fail .NonFinite }
+        step_grads = move ready
+    }
+
+    if acc.clip is .Norm { max_norm, epsilon } {
+        let local_sq: f64 = 0.0
+        for row in step_grads {
+            for v in row {
+                let d = v.to_f64()
+                local_sq += d * d
+            }
+        }
+        let local_sq_f = local_sq.to_f32()
+        let sq_nf = pg_allreduce_scalar(pg, if local_sq_f.is_finite() { 0.0 } else { 1.0 }, .Max)?
+        if sq_nf > 0.0 { fail .NonFinite }
+        let global_sq = pg_allreduce_scalar(pg, local_sq_f, .Sum)?
+        if !global_sq.is_finite() { fail .NonFinite }
+        let ratio = max_norm.to_f64() / (global_sq.to_f64().sqrt() + epsilon.to_f64())
+        if ratio < 1.0 {
+            for gi in 0..step_grads.len() {
+                let dst = step_grads[gi].view_of_mut()
+                for j in 0..dst.len() { dst[j] = (dst[j].to_f64() * ratio).to_f32() }
+            }
+        }
+    }
+    HostAccumResult { should_step: true, next_acc: [], step_grads }
+}
+
+// Atomically steps a single rank-local `SurrogateOpt` with cross-rank NonFinite rollback:
+// snapshots optimizer state to `backup_handle` via D2D, runs `Native.train`, checks global
+// error status via `pg_allreduce_scalar(.Max)`, and rolls back every rank if any rank failed.
+priv fn step_ranked_opt_atomic(
+    opt: SurrogateOpt,
+    pg: ProcessGroup,
+) needs { Native } fails { Error } {
+    let opt_h = opt.handle
+    let bh = opt.backup_handle
+    if opt_h != 0 && bh != 0 {
+        for si in 0..opt.state_slots.len() {
+            check_status(Native.slot_copy_d2d(bh, si, opt_h, opt.state_slots[si]))?
+        }
+    }
+    let dummy: f32 = 0.0
+    let rc = if opt_h != 0 { Native.train(opt_h, opt.obj_slot, mut dummy) } else { STATUS_OK }
+    let any_err = pg_allreduce_scalar(pg, if rc == STATUS_OK { 0.0 } else { 1.0 }, .Max)?
+    if any_err > 0.0 {
+        if rc == STATUS_OK && opt_h != 0 && bh != 0 {
+            for si in 0..opt.state_slots.len() {
+                check_status(Native.slot_copy_d2d(opt_h, opt.state_slots[si], bh, si))?
+            }
+        }
+        if rc != STATUS_OK { check_status(rc)? }
+        fail Error.NonFinite
+    }
+}
+
 priv fn host_accum_commit_pending(mut acc: HostAccum, move next: Vec<Vec<f64>>) {
     acc.grads = move next
     acc.count += 1

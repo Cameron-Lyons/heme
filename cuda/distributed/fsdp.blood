@@ -788,6 +788,23 @@ priv fn fsdp_finalize_session_ex(
             ([], false, 0)
         }
 
+    let accum_elems: Vec<u64> = if ranked_self is .Some(my_r) {
+        let owned_e: Vec<u64> = []
+        for u in units {
+            if u.param_nodes.is_empty() { continue }
+            if u.is_flat_param {
+                owned_e.push(u.shard_elems)
+            } else {
+                for pi in 0..u.param_elems.len() {
+                    if u.param_owner[pi] == my_r { owned_e.push(u.param_elems[pi]) }
+                }
+            }
+        }
+        owned_e
+    } else {
+        all_param_elems.clone()
+    }
+
     FsdpSession {
         path: path.clone(),
         exec_options,
@@ -796,7 +813,7 @@ priv fn fsdp_finalize_session_ex(
         world,
         units,
         training_mode,
-        accum: host_accum_new(config, all_param_elems),
+        accum: host_accum_new(config, accum_elems),
         opts,
         owned_counts,
         owned_param_byte_counts,
@@ -1920,16 +1937,130 @@ priv fn fsdp_commit_aux_and_rng(
     }
 }
 
+priv fn fsdp_reduce_unit_grads_ranked_host(
+    s: FsdpSession,
+    unit: FsdpUnit,
+    my_r: u64,
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    if unit.param_nodes.is_empty() { return [] }
+    let cb = unit.comm_buf
+    let flat = Vec.filled(cb.full_elems, 0.0f32)
+    if unit.is_flat_param {
+        for pi in 0..unit.param_elems.len() {
+            let base = unit.param_flat_offset[pi]
+            let len = unit.param_elems[pi]
+            check_status(Native.read(
+                unit.unit_handles[0], unit.grad_slots[pi], mut flat.slice_mut(base, base + len),
+            ))?
+        }
+        let shards = flat_reduce_scatter(cb, [move flat], .Mean)?
+        return shards
+    }
+    for pi in 0..unit.param_elems.len() {
+        let base = unit.param_owner[pi] * cb.shard_elems + unit.param_shard_offset[pi]
+        let len = unit.param_elems[pi]
+        check_status(Native.read(
+            unit.unit_handles[0], unit.grad_slots[pi], mut flat.slice_mut(base, base + len),
+        ))?
+    }
+    let shards = flat_reduce_scatter(cb, [move flat], .Mean)?
+    let my_sh = shards[0].view_of()
+    let owned: Vec<Vec<f32>> = []
+    for pi in 0..unit.param_elems.len() {
+        if unit.param_owner[pi] == my_r {
+            let off = unit.param_shard_offset[pi]
+            owned.push(my_sh[off..off + unit.param_elems[pi]].to_vec())
+        }
+    }
+    owned
+}
+
+// Reads already device-reduced gradients back out of `s.opts` for unit `unit` when a later
+// unit triggers a mid-loop fallback to host accumulation.
+priv fn fsdp_read_back_direct_unit_grads(
+    s: FsdpSession,
+    unit: FsdpUnit,
+) -> Vec<Vec<f32>> needs { Native } fails { Error } {
+    if unit.param_nodes.is_empty() { return [] }
+    if fsdp_ranked_self(s) is .Some(my_r) {
+        if unit.is_flat_param {
+            return [read_slot_vec(s.opts[0].handle, unit.flat_grad_opt_slots[0], unit.shard_elems)?]
+        }
+        let owned: Vec<Vec<f32>> = []
+        for pi in 0..unit.param_elems.len() {
+            if unit.param_owner[pi] == my_r {
+                owned.push(read_slot_vec(
+                    s.opts[0].handle, unit.grad_opt_slot[pi], unit.param_elems[pi],
+                )?)
+            }
+        }
+        return owned
+    }
+    if unit.is_flat_param {
+        let full_flat: Vec<f32> = Vec.with_capacity(s.world * unit.shard_elems)
+        for r in 0..s.opts.len() {
+            let sh = read_slot_vec(s.opts[r].handle, unit.flat_grad_opt_slots[r], unit.shard_elems)?
+            for v in sh { full_flat.push(v) }
+        }
+        let out: Vec<Vec<f32>> = Vec.with_capacity(unit.param_elems.len())
+        for pi in 0..unit.param_elems.len() {
+            let base = unit.param_flat_offset[pi]
+            out.push(full_flat.view_of()[base..base + unit.param_elems[pi]].to_vec())
+        }
+        return out
+    }
+    let out: Vec<Vec<f32>> = Vec.with_capacity(unit.param_elems.len())
+    for pi in 0..unit.param_elems.len() {
+        let owner = unit.param_owner[pi]
+        out.push(read_slot_vec(s.opts[owner].handle, unit.grad_opt_slot[pi], unit.param_elems[pi])?)
+    }
+    out
+}
+
 priv fn fsdp_stage_and_check_accum(
     mut s: FsdpSession,
     move collected: FsdpStepCollect,
 ) -> Option<(Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>)> needs { Native } fails { Error } {
     let FsdpStepCollect { all_grads, unit_aux, unit_next_rngs, .. } = move collected
+    if fsdp_ranked_self(s) is .Some(my_r) {
+        let .Some(pg) = s.pg else { fail Error.InvalidPlan }
+        let HostAccumResult { should_step, next_acc, step_grads } =
+            host_accum_prepare_ranked(s.accum, pg, move all_grads)?
+        if !should_step {
+            host_accum_commit_pending(mut s.accum, move next_acc)
+            fsdp_commit_aux_and_rng(mut s, move unit_aux, move unit_next_rngs)
+            fsdp_offload_opts_to_cpu(mut s)?
+            return .None
+        }
+        let cursor: u64 = 0
+        for u in 0..s.units.len() {
+            let unit = s.units[u]
+            if unit.param_nodes.is_empty() { continue }
+            if unit.is_flat_param {
+                check_status(Native.write(
+                    s.opts[0].handle, unit.flat_grad_opt_slots[0], step_grads[cursor],
+                ))?
+                cursor += 1
+            } else {
+                for pi in 0..unit.param_nodes.len() {
+                    if unit.param_owner[pi] == my_r {
+                        check_status(Native.write(
+                            s.opts[0].handle, unit.grad_opt_slot[pi], step_grads[cursor],
+                        ))?
+                        cursor += 1
+                    }
+                }
+            }
+        }
+        return .Some((move unit_aux, move unit_next_rngs))
+    }
+
     let HostAccumResult { should_step, next_acc, step_grads } =
         host_accum_prepare(s.accum, move all_grads)?
     if !should_step {
         host_accum_commit_pending(mut s.accum, move next_acc)
         fsdp_commit_aux_and_rng(mut s, move unit_aux, move unit_next_rngs)
+        fsdp_offload_opts_to_cpu(mut s)?
         return .None
     }
     let cursor: u64 = 0
@@ -2042,25 +2173,7 @@ pub fn FsdpSession.forward_shards_parallel(
 
 priv fn fsdp_step_ranked_opt(mut s: FsdpSession) needs { Native } fails { Error } {
     let .Some(pg) = s.pg else { fail Error.InvalidPlan }
-    let opt_h = s.opts[0].handle
-    let bh = s.opts[0].backup_handle
-    if opt_h != 0 && bh != 0 {
-        for si in 0..s.opts[0].state_slots.len() {
-            check_status(Native.slot_copy_d2d(bh, si, opt_h, s.opts[0].state_slots[si]))?
-        }
-    }
-    let dummy: f32 = 0.0
-    let rc = if opt_h != 0 { Native.train(opt_h, s.opts[0].obj_slot, mut dummy) } else { STATUS_OK }
-    let any_err = pg_allreduce_scalar(pg, if rc == STATUS_OK { 0.0 } else { 1.0 }, .Max)?
-    if any_err > 0.0 {
-        if rc == STATUS_OK && opt_h != 0 && bh != 0 {
-            for si in 0..s.opts[0].state_slots.len() {
-                check_status(Native.slot_copy_d2d(opt_h, s.opts[0].state_slots[si], bh, si))?
-            }
-        }
-        if rc != STATUS_OK { check_status(rc)? }
-        fail Error.NonFinite
-    }
+    step_ranked_opt_atomic(s.opts[0], pg)?
 }
 
 priv fn fsdp_can_use_direct_device_step(s: FsdpSession) -> bool {
@@ -2125,6 +2238,8 @@ priv fn fsdp_whole_host_train(
     if !mean_loss.is_finite() { fail Error.NonFinite }
     let grads: Vec<Vec<f32>> = if s.units[0].param_nodes.is_empty() {
         []
+    } else if fsdp_ranked_self(s) is .Some(my_r) {
+        fsdp_reduce_unit_grads_ranked_host(s, s.units[0], my_r)?
     } else if s.units[0].is_flat_param {
         fsdp_reduce_scatter_flat_grads_host(s, s.units[0])?
     } else {
@@ -2407,10 +2522,19 @@ priv fn fsdp_train_units_persistent(
                         s.units[u].param_shard_offset, fsdp_ranked_self(s),
                     )?
                 }
-                if !ok_u { all_direct_ok = false }
+                if !ok_u {
+                    all_direct_ok = false
+                    // Backfill already-reduced units `(u + 1)..n_units` from `s.opts` so `all_grads`
+                    // stays complete even when a mid-loop unit falls back off the direct path.
+                    for prev in (u + 1)..n_units {
+                        unit_grads[prev] = fsdp_read_back_direct_unit_grads(s, s.units[prev])?
+                    }
+                }
             }
             if !all_direct_ok {
-                unit_grads[u] = if s.units[u].is_flat_param {
+                unit_grads[u] = if fsdp_ranked_self(s) is .Some(my_r) {
+                    fsdp_reduce_unit_grads_ranked_host(s, s.units[u], my_r)?
+                } else if s.units[u].is_flat_param {
                     fsdp_reduce_scatter_flat_grads_host(s, s.units[u])?
                 } else {
                     reduce_whole_grads(s.units[u].comm_buf, s.units[u].unit_handles, s.units[u])?
