@@ -414,3 +414,696 @@ pub fn AsyncPrefetchDataLoader.epoch_batches(
     }?
     out
 }
+
+// =========================================================================
+// Generalized AsyncPrefetchDataLoader across Tensor, Indexed, Sequence,
+// Streaming, Parquet, Arrow IPC, and WebDataset Sources
+// =========================================================================
+
+/// Unified data source accepted by `GeneralAsyncPrefetchLoader` / `AsyncPrefetchDataLoader.from_source`.
+pub enum AsyncDataSource {
+    /// Dense `f32` tensor dataset with optional `f32` targets.
+    Tensor(TensorDataset)
+    /// Supervised dataset with `f32` features and exact `i64` `IndexTensor` targets.
+    Indexed(IndexedDataset)
+    /// Variable-length integer token sequences collated with dynamic or fixed padding.
+    Sequence {
+        dataset: SequenceDataset
+        pad_value: i64
+        max_len: Option<u64> = .None
+    }
+    /// Bounded-buffer incremental streaming reader over CSV/JSONL/binary byte streams.
+    Streaming {
+        bytes: Vec<u8>
+        format: StreamFormat
+        read_window_bytes: u64
+        max_buffer_bytes: u64
+    }
+    /// Columnar Apache Parquet file decoded into `(features, optional_target)` batches.
+    Parquet {
+        bytes: Vec<u8>
+        feature_cols: Vec<str>
+        target_col: Option<str> = .None
+        limits: ParserLimits = ParserLimits {}
+    }
+    /// Columnar Apache Arrow IPC stream/file decoded into `(features, optional_target)` batches.
+    Arrow {
+        bytes: Vec<u8>
+        feature_cols: Vec<str>
+        target_col: Option<str> = .None
+        limits: ParserLimits = ParserLimits {}
+    }
+    /// WebDataset archive (`.tar`, `.tar.gz`, `.tar.zst`, `.tar.lz4`) grouped by stem key.
+    WebDataset {
+        bytes: Vec<u8>
+        limits: ParserLimits = ParserLimits {}
+    }
+}
+
+/// Typed mini-batch yielded by `GeneralAsyncPrefetchLoader` / `GeneralAsyncPrefetchStream`.
+pub enum AsyncBatch {
+    /// Batch from `Tensor`, `Parquet`, or `Arrow` sources.
+    Tensor { features: Tensor, targets: Option<Tensor> }
+    /// Batch from an `Indexed` source preserving exact `i64` targets.
+    Indexed { features: Tensor, targets: IndexTensor }
+    /// Dynamically padded sequence batch from a `Sequence` source.
+    Sequence { batch: PaddedBatch, labels: Option<IndexTensor> }
+    /// Chunk from a bounded-buffer `Streaming` source.
+    Stream(StreamChunk)
+    /// Grouped samples from a `WebDataset` archive.
+    WebDataset(Vec<WebDatasetSample>)
+}
+
+/// Serializable cursor state for deterministic resumption of `GeneralAsyncPrefetchLoader`.
+@derive(Eq, Show, std.Json)
+pub struct GeneralAsyncCursor {
+    /// Epoch sample ordering for indexed sources (`Tensor`, `Indexed`, `Sequence`, `Parquet`, `Arrow`, `WebDataset`).
+    pub order: Vec<u64>
+    /// Number of samples consumed in the current epoch (indexed/webdataset sources).
+    pub cursor: u64
+    /// Epoch counter used to seed deterministic stochastic transforms.
+    pub epoch: u64 = 0
+    /// Exact byte-offset cursor for `AsyncDataSource.Streaming` sources.
+    pub stream_cursor: StreamCursor = StreamCursor {}
+}
+
+/// Serializes `cursor` to JSON.
+pub fn GeneralAsyncCursor.to_json(cursor: GeneralAsyncCursor) -> str {
+    std.json.encode(cursor)
+}
+
+/// Deserializes a `GeneralAsyncCursor` from JSON text, failing `.BadFormat` on invalid JSON.
+pub fn GeneralAsyncCursor.from_json(text: str) -> GeneralAsyncCursor fails { Error } {
+    std.json.decode<GeneralAsyncCursor>(text) catch { std.json.Bad => fail Error.BadFormat }
+}
+
+priv enum GapfBackend {
+    Tensor(TensorDataset)
+    Indexed(IndexedDataset)
+    Sequence { dataset: SequenceDataset, pad_value: i64, max_len: Option<u64> }
+    Streaming { bytes: Vec<u8>, format: StreamFormat, read_window_bytes: u64, max_buffer_bytes: u64 }
+    WebDataset(Vec<WebDatasetSample>)
+}
+
+priv fn gapf_load_parquet_dataset(
+    bytes: [u8],
+    feature_cols: [str],
+    target_col: Option<str>,
+    limits: ParserLimits,
+) -> TensorDataset fails { Error } {
+    if feature_cols.is_empty() { fail .InvalidHyperparameter }
+    let pf = ParquetFile.parse_limited(bytes, limits)?
+    let nf = feature_cols.len()
+    let cols: Vec<Tensor> = Vec.with_capacity(nf)
+    for name in feature_cols {
+        cols.push(pf.read_f32_column_limited(bytes, name, limits)?)
+    }
+    let rows = cols[0].numel()
+    for i in 1..nf {
+        if cols[i].numel() != rows { fail .IncompatibleShapes }
+    }
+    let f_vals = Vec.filled(rows * nf, 0.0f32)
+    for c in 0..nf {
+        let cd = cols[c].data()
+        for r in 0..rows { f_vals[r * nf + c] = cd[r] }
+    }
+    let features = Tensor.from_vec([rows, nf], move f_vals)?
+    let targets: Option<Tensor> = match target_col {
+        .Some(tname) => {
+            let tc = pf.read_f32_column_limited(bytes, tname, limits)?
+            if tc.numel() != rows { fail .IncompatibleShapes }
+            .Some(Tensor.from_vec([rows, 1], tc.data().to_vec())?)
+        }
+        .None => .None
+    }
+    TensorDataset.new(move features, move targets)?
+}
+
+priv fn gapf_load_arrow_dataset(
+    bytes: [u8],
+    feature_cols: [str],
+    target_col: Option<str>,
+    limits: ParserLimits,
+) -> TensorDataset fails { Error } {
+    if feature_cols.is_empty() { fail .InvalidHyperparameter }
+    let batches = read_arrow_ipc_limited(bytes, limits)?
+    if batches.is_empty() { fail .EmptyAxis(0) }
+    let nf = feature_cols.len()
+    let total_rows: u64 = 0
+    for b in batches { total_rows += b.num_rows }
+    if total_rows == 0 { fail .EmptyAxis(0) }
+    let f_vals: Vec<f32> = Vec.with_capacity(total_rows * nf)
+    let t_vals: Vec<f32> = Vec.with_capacity(if target_col is .Some(_) { total_rows } else { 0 })
+    for b in batches {
+        let cols: Vec<Tensor> = Vec.with_capacity(nf)
+        for name in feature_cols {
+            cols.push(b.f32_column(name)?)
+        }
+        for r in 0..b.num_rows {
+            for c in 0..nf { f_vals.push(cols[c].data()[r]) }
+        }
+        if target_col is .Some(tname) {
+            let tc = b.f32_column(tname)?
+            for r in 0..b.num_rows { t_vals.push(tc.data()[r]) }
+        }
+    }
+    let features = Tensor.from_vec([total_rows, nf], move f_vals)?
+    let targets: Option<Tensor> = if target_col is .Some(_) {
+        .Some(Tensor.from_vec([total_rows, 1], move t_vals)?)
+    } else {
+        .None
+    }
+    TensorDataset.new(move features, move targets)?
+}
+
+priv struct GapfBatchWindow {
+    priv batches: Vec<Option<Result<AsyncBatch, Error>>>
+    priv sizes: Vec<u64>
+    priv stream_cursors: Vec<StreamCursor>
+}
+
+/// Active consumer stream handle inside `GeneralAsyncPrefetchLoader.with_session`.
+pub struct GeneralAsyncPrefetchStream {
+    priv rx: view std.sync.Channel<GapfBatchWindow>
+    priv is_streaming: bool
+    priv order: Vec<u64>
+    priv epoch: u64
+    priv consumed_cursor: u64
+    priv stream_cursor: StreamCursor
+    priv ready_buf: Vec<Option<Result<AsyncBatch, Error>>>
+    priv ready_sizes: Vec<u64>
+    priv ready_cursors: Vec<StreamCursor>
+    priv ready_pos: u64
+    priv windows_received: u64
+    priv max_channel_depth: u64
+}
+
+/// Peak queued window depth observed in the background prefetch channel during this session.
+pub fn GeneralAsyncPrefetchStream.peak_queued_windows(s: GeneralAsyncPrefetchStream) -> u64 {
+    s.max_channel_depth
+}
+
+/// Number of prepared windows received from the background producer task so far.
+pub fn GeneralAsyncPrefetchStream.windows_received(s: GeneralAsyncPrefetchStream) -> u64 {
+    s.windows_received
+}
+
+/// Captures the exact consumer cursor at the current point in the session.
+pub fn GeneralAsyncPrefetchStream.save_cursor(s: GeneralAsyncPrefetchStream) -> GeneralAsyncCursor {
+    GeneralAsyncCursor {
+        order: s.order.clone(),
+        cursor: s.consumed_cursor,
+        epoch: s.epoch,
+        stream_cursor: s.stream_cursor,
+    }
+}
+
+/// Pulls the next asynchronously prefetched `AsyncBatch`, or `.None` when the epoch finishes.
+pub fn GeneralAsyncPrefetchStream.next_batch(
+    mut s: GeneralAsyncPrefetchStream,
+) -> Option<AsyncBatch> fails { Error } {
+    let q = s.rx.len()
+    if q > s.max_channel_depth { s.max_channel_depth = q }
+    while s.ready_pos >= s.ready_buf.len() {
+        s.ready_buf.clear()
+        s.ready_sizes.clear()
+        s.ready_cursors.clear()
+        s.ready_pos = 0
+        let win: Option<GapfBatchWindow> = try {
+            .Some(s.rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed => .None
+        }
+        let .Some(w) = move win else { return .None }
+        s.ready_buf = move w.batches
+        s.ready_sizes = move w.sizes
+        s.ready_cursors = move w.stream_cursors
+        s.ready_pos = 0
+        s.windows_received += 1
+        let q2 = s.rx.len()
+        if q2 > s.max_channel_depth { s.max_channel_depth = q2 }
+    }
+    let idx = s.ready_pos
+    match s.ready_buf[idx] {
+        .Some(.Err(e)) => fail e
+        .None => fail .IncompatibleShapes
+        .Some(.Ok(_)) => {}
+    }
+    s.ready_pos += 1
+    if s.is_streaming {
+        s.stream_cursor = s.ready_cursors[idx]
+    } else {
+        s.consumed_cursor += s.ready_sizes[idx]
+    }
+    match move s.ready_buf[idx].take() {
+        .Some(.Ok(b)) => .Some(move b)
+        _ => fail .IncompatibleShapes
+    }
+}
+
+/// Generalized double-buffered asynchronous prefetch loader (`caps: []`, `needs { std.tasks.Tasks }`)
+/// supporting `TensorDataset`, `IndexedDataset`, `SequenceDataset`, `StreamingChunkReader`,
+/// Apache Parquet, Apache Arrow IPC, and WebDataset archives (`.tar`/`.tar.gz`/`.tar.zst`/`.tar.lz4`)
+/// with tunable prefetch queue depth and deterministic cursor save/restore.
+pub struct GeneralAsyncPrefetchLoader {
+    priv backend: GapfBackend
+    priv pipeline: TransformPipeline
+    priv batch_size: u64
+    priv prefetch_batches: u64
+    priv buffer_windows: u64
+    priv shuffle: bool
+    priv drop_last: bool
+    priv base_seed: u64
+    priv epoch: u64
+    priv order: Vec<u64>
+    priv consumed_cursor: u64
+    priv stream_cursor: StreamCursor
+    priv last_windows_prefetched: u64
+    priv last_peak_queued: u64
+    priv closed: bool
+}
+
+/// Convenience constructor creating a `GeneralAsyncPrefetchLoader` from any `AsyncDataSource`.
+pub fn AsyncPrefetchDataLoader.from_source(
+    move source: AsyncDataSource,
+    batch_size: u64,
+    move transforms: Vec<DataTransform>,
+    options: AsyncPrefetchDataLoader.Options,
+) -> GeneralAsyncPrefetchLoader fails { Error } {
+    GeneralAsyncPrefetchLoader.new(move source, batch_size, move transforms, options)?
+}
+
+/// Creates a `GeneralAsyncPrefetchLoader` over any `AsyncDataSource`.
+pub fn GeneralAsyncPrefetchLoader.new(
+    move source: AsyncDataSource,
+    batch_size: u64,
+    move transforms: Vec<DataTransform>,
+    options: AsyncPrefetchDataLoader.Options,
+) -> GeneralAsyncPrefetchLoader fails { Error } {
+    if batch_size == 0 || options.prefetch_batches == 0 || options.buffer_windows == 0 {
+        fail .InvalidHyperparameter
+    }
+    let (backend, n): (GapfBackend, u64) = match move source {
+        .Tensor(ds) => {
+            let l = ds.len()
+            (.Tensor(move ds), l)
+        }
+        .Indexed(ds) => {
+            let l = ds.len()
+            (.Indexed(move ds), l)
+        }
+        .Sequence { dataset, pad_value, max_len } => {
+            if max_len is .Some(cap) && cap == 0 { fail .InvalidHyperparameter }
+            let l = dataset.len()
+            (.Sequence { dataset: move dataset, pad_value, max_len }, l)
+        }
+        .Streaming { bytes, format, read_window_bytes, max_buffer_bytes } => {
+            let _ = StreamingChunkReader.new(format, batch_size, read_window_bytes, max_buffer_bytes)?
+            (.Streaming { bytes: move bytes, format, read_window_bytes, max_buffer_bytes }, 0)
+        }
+        .Parquet { bytes, feature_cols, target_col, limits } => {
+            let ds = gapf_load_parquet_dataset(bytes, feature_cols, target_col, limits)?
+            let l = ds.len()
+            (.Tensor(move ds), l)
+        }
+        .Arrow { bytes, feature_cols, target_col, limits } => {
+            let ds = gapf_load_arrow_dataset(bytes, feature_cols, target_col, limits)?
+            let l = ds.len()
+            (.Tensor(move ds), l)
+        }
+        .WebDataset { bytes, limits } => {
+            let samples = read_webdataset_auto_limited(bytes, limits)?
+            if samples.is_empty() { fail .EmptyAxis(0) }
+            let l = samples.len()
+            (.WebDataset(move samples), l)
+        }
+    }
+    let order = Vec.from_fn(n) { i => i }
+    GeneralAsyncPrefetchLoader {
+        backend,
+        pipeline: TransformPipeline.from_vec(move transforms),
+        batch_size,
+        prefetch_batches: options.prefetch_batches,
+        buffer_windows: options.buffer_windows,
+        shuffle: options.shuffle,
+        drop_last: options.drop_last,
+        base_seed: options.seed,
+        epoch: 0,
+        order,
+        consumed_cursor: 0,
+        stream_cursor: StreamCursor {},
+        last_windows_prefetched: 0,
+        last_peak_queued: 0,
+        closed: false,
+    }
+}
+
+priv fn gapf_backend_len(backend: GapfBackend) -> u64 {
+    match backend {
+        .Tensor(ds) => ds.len()
+        .Indexed(ds) => ds.len()
+        .Sequence { dataset, .. } => dataset.len()
+        .WebDataset(samples) => samples.len()
+        .Streaming { .. } => 0
+    }
+}
+
+/// Returns the number of samples for indexed sources (or `0` for open-ended streaming sources).
+pub fn GeneralAsyncPrefetchLoader.dataset_len(loader: GeneralAsyncPrefetchLoader) -> u64 {
+    gapf_backend_len(loader.backend)
+}
+
+/// Returns the windows prefetched during the most recent session.
+pub fn GeneralAsyncPrefetchLoader.windows_prefetched(loader: GeneralAsyncPrefetchLoader) -> u64 {
+    loader.last_windows_prefetched
+}
+
+/// Marks the loader cleanly shut down (idempotent).
+pub fn GeneralAsyncPrefetchLoader.shutdown(mut loader: GeneralAsyncPrefetchLoader) {
+    loader.closed = true
+}
+
+/// Resets iteration to the start of a new epoch (shuffling indexed sources when enabled).
+pub fn GeneralAsyncPrefetchLoader.reset(
+    mut loader: GeneralAsyncPrefetchLoader,
+    mut rng: std.rand.Rng,
+) {
+    let n = gapf_backend_len(loader.backend)
+    let order = Vec.from_fn(n) { i => i }
+    if loader.shuffle && n > 0 { rng.shuffle(mut order) }
+    loader.epoch += 1
+    loader.order = move order
+    loader.consumed_cursor = 0
+    loader.stream_cursor = StreamCursor {}
+    loader.closed = false
+}
+
+/// Captures the exact cursor state for deterministic resumption.
+pub fn GeneralAsyncPrefetchLoader.save_cursor(
+    loader: GeneralAsyncPrefetchLoader,
+) -> GeneralAsyncCursor {
+    GeneralAsyncCursor {
+        order: loader.order.clone(),
+        cursor: loader.consumed_cursor,
+        epoch: loader.epoch,
+        stream_cursor: loader.stream_cursor,
+    }
+}
+
+/// Restores a previously saved `GeneralAsyncCursor` after validating bounds.
+pub fn GeneralAsyncPrefetchLoader.restore_cursor(
+    mut loader: GeneralAsyncPrefetchLoader,
+    state: GeneralAsyncCursor,
+) fails { Error } {
+    if !(loader.backend is .Streaming) {
+        let n = gapf_backend_len(loader.backend)
+        if state.cursor > state.order.len() {
+            fail .OutOfBounds { axis: 0, index: state.cursor }
+        }
+        dx_validate_order(state.order, n)?
+        loader.order = state.order.clone()
+        loader.consumed_cursor = state.cursor
+    } else {
+        loader.stream_cursor = state.stream_cursor
+    }
+    loader.epoch = state.epoch
+    loader.closed = false
+}
+
+priv fn gapf_clone_wds_sample(s: WebDatasetSample) -> WebDatasetSample {
+    let fields: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    for k in s.fields.keys() {
+        if s.fields.get_view(k) is .Some(v) {
+            let _ = fields.insert(k.clone(), v.view_of().to_vec())
+        }
+    }
+    WebDatasetSample { key: s.key.clone(), fields }
+}
+
+priv fn gapf_prepare_indexed_window(
+    backend: GapfBackend,
+    pipeline: TransformPipeline,
+    order: [u64],
+    spans: [DxBatchSpan],
+    epoch_seed: u64,
+) -> GapfBatchWindow needs { std.tasks.Tasks } {
+    let count = spans.len()
+    let has_transforms = pipeline.len() > 0
+    let prepared: Vec<Option<Result<AsyncBatch, Error>>> = Vec.from_fn(count) { _ => .None }
+    std.tasks.par_for_chunks_mut(mut prepared.view_of_mut(), 1) { i, mut slot =>
+        let sp = spans[i]
+        let indices = order[sp.start..sp.end]
+        let res: Result<AsyncBatch, Error> = match backend {
+            .Tensor(ds) => {
+                let raw_x = loader_gather_batch(ds.features, indices)
+                let y: Option<Tensor> = if ds.targets is .Some(t) {
+                    .Some(loader_gather_batch(t, indices))
+                } else {
+                    .None
+                }
+                if has_transforms {
+                    let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
+                    match try pipeline.apply(raw_x, mut rng) {
+                        .Ok(tx) => .Ok(.Tensor { features: move tx, targets: move y })
+                        .Err(e) => .Err(e)
+                    }
+                } else {
+                    .Ok(.Tensor { features: move raw_x, targets: move y })
+                }
+            }
+            .Indexed(ds) => {
+                let raw_x = loader_gather_batch(ds.features, indices)
+                let y = dx_gather_index_batch(ds.targets, indices)
+                if has_transforms {
+                    let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
+                    match try pipeline.apply(raw_x, mut rng) {
+                        .Ok(tx) => .Ok(.Indexed { features: move tx, targets: move y })
+                        .Err(e) => .Err(e)
+                    }
+                } else {
+                    .Ok(.Indexed { features: move raw_x, targets: move y })
+                }
+            }
+            .Sequence { dataset, pad_value, max_len } => {
+                match try dataset.collate_indices(indices, pad_value, max_len) {
+                    .Ok((pb, lbls)) => .Ok(.Sequence { batch: move pb, labels: move lbls })
+                    .Err(e) => .Err(e)
+                }
+            }
+            .WebDataset(samples) => {
+                let batch_s: Vec<WebDatasetSample> = Vec.with_capacity(indices.len())
+                for idx in indices { batch_s.push(gapf_clone_wds_sample(samples[idx])) }
+                .Ok(.WebDataset(move batch_s))
+            }
+            .Streaming { .. } => .Err(.InvalidHyperparameter)
+        }
+        slot[0] = .Some(move res)
+    }
+    let sizes: Vec<u64> = Vec.with_capacity(count)
+    for sp in spans { sizes.push(sp.end - sp.start) }
+    GapfBatchWindow { batches: prepared, sizes, stream_cursors: [] }
+}
+
+priv fn gapf_producer_loop(
+    backend: GapfBackend,
+    pipeline: TransformPipeline,
+    order: [u64],
+    batch_size: u64,
+    prefetch_batches: u64,
+    drop_last: bool,
+    start_cursor: u64,
+    start_stream_cursor: StreamCursor,
+    start_batch_idx: u64,
+    epoch_seed: u64,
+    cancel: std.tasks.CancelSource,
+    tx: std.sync.Sink<GapfBatchWindow>,
+) needs { std.tasks.Tasks } {
+    if backend is .Streaming { bytes, format, read_window_bytes, max_buffer_bytes } {
+        let reader = match try StreamingChunkReader.new(format, batch_size, read_window_bytes, max_buffer_bytes) {
+            .Ok(r) => r
+            .Err(e) => {
+                let batches: Vec<Option<Result<AsyncBatch, Error>>> = [.Some(.Err(e))]
+                let _ = tx.send(GapfBatchWindow {
+                    batches,
+                    sizes: [0],
+                    stream_cursors: [start_stream_cursor],
+                })
+                return
+            }
+        }
+        reader.restore_cursor(start_stream_cursor)
+        let src = SliceByteSource.new(bytes.clone())
+        while !cancel.is_cancelled() {
+            let batches: Vec<Option<Result<AsyncBatch, Error>>> = Vec.with_capacity(prefetch_batches)
+            let sizes: Vec<u64> = Vec.with_capacity(prefetch_batches)
+            let cursors: Vec<StreamCursor> = Vec.with_capacity(prefetch_batches)
+            let hit_eof = false
+            while batches.len() < prefetch_batches && !cancel.is_cancelled() {
+                match try reader.next_chunk(mut src) {
+                    .Ok(.Some(chunk)) => {
+                        batches.push(.Some(.Ok(.Stream(move chunk))))
+                        sizes.push(batch_size)
+                        cursors.push(reader.save_cursor())
+                    }
+                    .Ok(.None) => {
+                        hit_eof = true
+                        break
+                    }
+                    .Err(e) => {
+                        batches.push(.Some(.Err(e)))
+                        sizes.push(0)
+                        cursors.push(reader.save_cursor())
+                        hit_eof = true
+                        break
+                    }
+                }
+            }
+            if batches.is_empty() || cancel.is_cancelled() { break }
+            if tx.send(GapfBatchWindow { batches, sizes, stream_cursors: cursors }) is .Err(_) { break }
+            if hit_eof { break }
+        }
+        return
+    }
+    let n = order.len()
+    let cur = start_cursor
+    let bidx = start_batch_idx
+    while cur < n && !cancel.is_cancelled() {
+        let spans: Vec<DxBatchSpan> = Vec.with_capacity(prefetch_batches)
+        while spans.len() < prefetch_batches && cur < n {
+            let rem = n - cur
+            if drop_last && rem < batch_size {
+                cur = n
+                break
+            }
+            let take = std.num.min(batch_size, rem)
+            spans.push(DxBatchSpan { start: cur, end: cur + take, batch_idx: bidx })
+            cur += take
+            bidx += 1
+        }
+        if spans.is_empty() || cancel.is_cancelled() { break }
+        let window = gapf_prepare_indexed_window(backend, pipeline, order, spans, epoch_seed)
+        if cancel.is_cancelled() { break }
+        if tx.send(move window) is .Err(_) { break }
+    }
+}
+
+/// Opens a structured asynchronous double-buffered prefetch session over any `AsyncDataSource`.
+/// Guarantees clean background task cancellation/join and saves the exact consumed cursor back
+/// onto `loader` on completion, early exit, or error.
+@inline
+pub fn GeneralAsyncPrefetchLoader.with_session(
+    mut loader: GeneralAsyncPrefetchLoader,
+    body: (mut GeneralAsyncPrefetchStream) -> () fails E,
+) needs { std.tasks.Tasks } fails { Error, E } {
+    if loader.closed { fail Error.InvalidHyperparameter }
+
+    let is_streaming = loader.backend is .Streaming
+    let start_cursor = loader.consumed_cursor
+    let start_stream = loader.stream_cursor
+    let start_bidx = start_cursor / loader.batch_size
+    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
+    let batch_size = loader.batch_size
+    let prefetch_batches = loader.prefetch_batches
+    let buffer_windows = loader.buffer_windows
+    let drop_last = loader.drop_last
+
+    let final_cursor = start_cursor
+    let final_stream = start_stream
+    let final_windows: u64 = 0
+    let final_peak: u64 = 0
+    defer {
+        loader.consumed_cursor = final_cursor
+        loader.stream_cursor = final_stream
+        loader.last_windows_prefetched = final_windows
+        loader.last_peak_queued = final_peak
+    }
+
+    scope {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let rx: std.sync.Channel<GapfBatchWindow> = std.sync.Channel.new(buffer_windows)
+        defer std.sync.Channel.release(move rx)
+
+        let producer = fork {
+            let cancel_worker = cancel.share()
+            defer std.tasks.CancelSource.close(move cancel_worker)
+            let tx = rx.sink()
+            defer std.sync.Sink.release(move tx)
+            gapf_producer_loop(
+                loader.backend,
+                loader.pipeline,
+                loader.order,
+                batch_size,
+                prefetch_batches,
+                drop_last,
+                start_cursor,
+                start_stream,
+                start_bidx,
+                epoch_seed,
+                cancel_worker,
+                tx,
+            )
+        }
+        defer {
+            cancel.cancel()
+            rx.close()
+            std.tasks.Task.join_ok(move producer)
+        }
+
+        let stream = GeneralAsyncPrefetchStream {
+            rx,
+            is_streaming,
+            order: loader.order.clone(),
+            epoch: loader.epoch,
+            consumed_cursor: start_cursor,
+            stream_cursor: start_stream,
+            ready_buf: [],
+            ready_sizes: [],
+            ready_cursors: [],
+            ready_pos: 0,
+            windows_received: 0,
+            max_channel_depth: 0,
+        }
+        defer {
+            final_cursor = stream.consumed_cursor
+            final_stream = stream.stream_cursor
+            final_windows = stream.windows_received
+            final_peak = stream.max_channel_depth
+        }
+        body(mut stream)?
+    }
+}
+
+/// Streams `AsyncBatch` items asynchronously from the current cursor into `on_batch`,
+/// stopping early if `on_batch` returns `false`. Returns the number of batches consumed.
+pub fn GeneralAsyncPrefetchLoader.for_each_batch(
+    mut loader: GeneralAsyncPrefetchLoader,
+    on_batch: (AsyncBatch) -> bool fails E,
+) -> u64 needs { std.tasks.Tasks } fails { Error, E } {
+    let consumed: u64 = 0
+    loader.with_session { mut stream =>
+        loop {
+            let .Some(b) = stream.next_batch()? else { break }
+            consumed += 1
+            if !on_batch(b)? { break }
+        }
+    }?
+    consumed
+}
+
+/// Resets the loader with `rng` and collects all asynchronously prefetched `AsyncBatch`es
+/// for one epoch.
+pub fn GeneralAsyncPrefetchLoader.epoch_batches(
+    mut loader: GeneralAsyncPrefetchLoader,
+    mut rng: std.rand.Rng,
+) -> Vec<AsyncBatch> needs { std.tasks.Tasks } fails { Error } {
+    loader.reset(mut rng)
+    let out: Vec<AsyncBatch> = Vec.new()
+    loader.with_session { mut stream =>
+        loop {
+            let .Some(b) = stream.next_batch()? else { break }
+            out.push(move b)
+        }
+    }?
+    out
+}

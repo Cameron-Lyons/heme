@@ -29,6 +29,13 @@ pub enum StreamFormat {
         has_header: bool = false
         delimiter: u8 = 44
     }
+    /// RFC 4180 delimited text rows supporting quoted strings and escaped `""` quotes.
+    CsvStrings {
+        has_header: bool = false
+        delimiter: u8 = 44
+    }
+    /// Newline-delimited JSON (JSONL / NDJSON) records validated per line.
+    Jsonl
 }
 
 /// Decoded chunk emitted by a lazy streaming reader.
@@ -36,6 +43,8 @@ pub enum StreamChunk {
     Floats { features: Tensor, targets: Option<Tensor> }
     Tokens(IndexTensor)
     Sequences(Vec<Vec<i64>>)
+    Strings(Vec<Vec<str>>)
+    JsonLines(Vec<str>)
 }
 
 priv fn dx_validate_stream_format(fmt: StreamFormat) fails { Error } {
@@ -62,7 +71,73 @@ priv fn dx_validate_stream_format(fmt: StreamFormat) fails { Error } {
                 fail .InvalidHyperparameter
             }
         }
+        .CsvStrings { delimiter, .. } => {
+            if delimiter == 0 || delimiter == 10 || delimiter == 13 || delimiter == 34 {
+                fail .InvalidHyperparameter
+            }
+        }
+        .Jsonl => {}
     }
+}
+
+/// Parses a single RFC 4180 CSV line supporting double-quoted fields, embedded delimiters,
+/// and doubled `""` quote escapes. Fails `.BadFormat` on unclosed quotes or invalid UTF-8.
+pub fn parse_csv_row_quoted(line: str, delimiter: u8) -> Vec<str> fails { Error } {
+    let bytes = std.bytes.of_str(line)
+    dx_parse_csv_string_line(bytes, delimiter)?
+}
+
+priv fn dx_parse_csv_string_line(line: [u8], delimiter: u8) -> Vec<str> fails { Error } {
+    if delimiter == 0 || delimiter == 10 || delimiter == 13 || delimiter == 34 {
+        fail .InvalidHyperparameter
+    }
+    let out: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    let n = line.len()
+    loop {
+        if pos < n && line[pos] == 34u8 {
+            // Quoted field
+            pos += 1
+            let buf: Vec<u8> = Vec.new()
+            let closed = false
+            while pos < n {
+                if line[pos] == 34u8 {
+                    if pos + 1 < n && line[pos + 1] == 34u8 {
+                        buf.push(34u8)
+                        pos += 2
+                    } else {
+                        pos += 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    buf.push(line[pos])
+                    pos += 1
+                }
+            }
+            if !closed { fail .BadFormat }
+            // Skip trailing spaces/tabs before delimiter or EOL
+            while pos < n && (line[pos] == 32u8 || line[pos] == 9u8) { pos += 1 }
+            if pos < n && line[pos] != delimiter { fail .BadFormat }
+            let s = std.bytes.to_str(buf) catch { std.Malformed => fail Error.BadFormat }
+            out.push(move s)
+            if pos >= n { break }
+            pos += 1 // consume delimiter
+        } else {
+            let start = pos
+            while pos < n && line[pos] != delimiter {
+                if line[pos] == 34u8 { fail .BadFormat }
+                pos += 1
+            }
+            let s = std.bytes.to_str(line[start..pos]) catch {
+                std.Malformed => fail Error.BadFormat
+            }
+            out.push(move s)
+            if pos >= n { break }
+            pos += 1 // consume delimiter (handles trailing empty field!)
+        }
+    }
+    out
 }
 
 priv fn dx_is_trim_ws(b: u8, delimiter: u8) -> bool {
@@ -624,6 +699,40 @@ priv fn dx_read_next_chunk(
             st.records_emitted += seqs.len()
             .Some(.Sequences(move seqs))
         }
+        .CsvStrings { has_header, delimiter } => {
+            dx_skip_csv_header(mut st, has_header, refill)?
+            let rows_s: Vec<Vec<str>> = Vec.with_capacity(st.chunk_size)
+            while rows_s.len() < st.chunk_size {
+                let .Some((lstart, lend)) = dx_pull_line_span(mut st, refill)? else { break }
+                let raw = st.pending.view_of()[lstart..lend]
+                let trimmed = dx_trim_bytes_except(raw, delimiter)
+                if !trimmed.is_empty() {
+                    rows_s.push(dx_parse_csv_string_line(raw, delimiter)?)
+                }
+                dx_compact_pending(mut st)
+            }
+            if rows_s.is_empty() { return .None }
+            st.records_emitted += rows_s.len()
+            .Some(.Strings(move rows_s))
+        }
+        .Jsonl => {
+            let lines: Vec<str> = Vec.with_capacity(st.chunk_size)
+            while lines.len() < st.chunk_size {
+                let .Some((lstart, lend)) = dx_pull_line_span(mut st, refill)? else { break }
+                let trimmed = dx_trim_bytes_except(st.pending.view_of()[lstart..lend], 0u8)
+                if !trimmed.is_empty() {
+                    let s = std.bytes.to_str(trimmed) catch {
+                        std.Malformed => fail Error.BadFormat
+                    }
+                    let _ = parse_jsonl_value_limited(trimmed, ParserLimits.default())?
+                    lines.push(move s)
+                }
+                dx_compact_pending(mut st)
+            }
+            if lines.is_empty() { return .None }
+            st.records_emitted += lines.len()
+            .Some(.JsonLines(move lines))
+        }
         .BinaryF32 { num_features, num_targets } => {
             let rec_bytes = (num_features + num_targets) * 4
             let feat_vals = Vec.filled(st.chunk_size * num_features, 0.0f32)
@@ -757,6 +866,49 @@ priv fn dx_read_next_chunk_slice(
             if seqs.is_empty() { return .None }
             st.records_emitted += seqs.len()
             .Some(.Sequences(move seqs))
+        }
+        .CsvStrings { has_header, delimiter } => {
+            if has_header && !st.header_done {
+                if off < total {
+                    let nl = std.bytes.find_byte(buf, off, total, 10u8)
+                    off = if nl < total { nl + 1 } else { total }
+                }
+                st.header_done = true
+            }
+            let rows_s: Vec<Vec<str>> = Vec.with_capacity(st.chunk_size)
+            while rows_s.len() < st.chunk_size && off < total {
+                let nl = std.bytes.find_byte(buf, off, total, 10u8)
+                let end = if nl > off && buf[nl - 1] == 13u8 { nl - 1 } else { nl }
+                let line = buf[off..end]
+                off = if nl < total { nl + 1 } else { total }
+                let trimmed = dx_trim_bytes_except(line, delimiter)
+                if trimmed.is_empty() { continue }
+                rows_s.push(dx_parse_csv_string_line(line, delimiter)?)
+            }
+            if off >= total { st.eof = true }
+            if rows_s.is_empty() { return .None }
+            st.records_emitted += rows_s.len()
+            .Some(.Strings(move rows_s))
+        }
+        .Jsonl => {
+            let lines: Vec<str> = Vec.with_capacity(st.chunk_size)
+            while lines.len() < st.chunk_size && off < total {
+                let nl = std.bytes.find_byte(buf, off, total, 10u8)
+                let end = if nl > off && buf[nl - 1] == 13u8 { nl - 1 } else { nl }
+                let line = buf[off..end]
+                off = if nl < total { nl + 1 } else { total }
+                let trimmed = dx_trim_bytes_except(line, 0u8)
+                if trimmed.is_empty() { continue }
+                let s = std.bytes.to_str(trimmed) catch {
+                    std.Malformed => fail Error.BadFormat
+                }
+                let _ = parse_jsonl_value_limited(trimmed, ParserLimits.default())?
+                lines.push(move s)
+            }
+            if off >= total { st.eof = true }
+            if lines.is_empty() { return .None }
+            st.records_emitted += lines.len()
+            .Some(.JsonLines(move lines))
         }
         .BinaryF32 { num_features, num_targets } => {
             let rec_bytes = (num_features + num_targets) * 4
@@ -931,6 +1083,30 @@ pub fn ChunkedStreamDataset.next_sequence_chunk(
     if !(ds.state.format is .CsvTokens) { fail .UnsupportedDType }
     match ds.next_chunk()? {
         .Some(.Sequences(seqs)) => .Some(move seqs)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Pulls the next quoted string-row chunk for `.CsvStrings` streams.
+pub fn ChunkedStreamDataset.next_string_chunk(
+    mut ds: ChunkedStreamDataset,
+) -> Option<Vec<Vec<str>>> fails { Error } {
+    if !(ds.state.format is .CsvStrings) { fail .UnsupportedDType }
+    match ds.next_chunk()? {
+        .Some(.Strings(rows)) => .Some(move rows)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Pulls the next validated JSONL line chunk for `.Jsonl` streams.
+pub fn ChunkedStreamDataset.next_jsonl_chunk(
+    mut ds: ChunkedStreamDataset,
+) -> Option<Vec<str>> fails { Error } {
+    if !(ds.state.format is .Jsonl) { fail .UnsupportedDType }
+    match ds.next_chunk()? {
+        .Some(.JsonLines(lines)) => .Some(move lines)
         .Some(_) => fail .UnsupportedDType
         .None => .None
     }
@@ -1238,4 +1414,612 @@ pub fn StreamingChunkReader.next_sequence_chunk<S: ByteRangeSource>(
         .Some(_) => fail .UnsupportedDType
         .None => .None
     }
+}
+
+/// Reads the next quoted string-row chunk for `.CsvStrings` streams.
+pub fn StreamingChunkReader.next_string_chunk<S: ByteRangeSource>(
+    mut r: StreamingChunkReader,
+    mut source: S,
+) -> Option<Vec<Vec<str>>> fails { Error } {
+    if !(r.state.format is .CsvStrings) { fail .UnsupportedDType }
+    match r.next_chunk(mut source)? {
+        .Some(.Strings(rows)) => .Some(move rows)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+/// Reads the next validated JSONL line chunk for `.Jsonl` streams.
+pub fn StreamingChunkReader.next_jsonl_chunk<S: ByteRangeSource>(
+    mut r: StreamingChunkReader,
+    mut source: S,
+) -> Option<Vec<str>> fails { Error } {
+    if !(r.state.format is .Jsonl) { fail .UnsupportedDType }
+    match r.next_chunk(mut source)? {
+        .Some(.JsonLines(lines)) => .Some(move lines)
+        .Some(_) => fail .UnsupportedDType
+        .None => .None
+    }
+}
+
+// =========================================================================
+// Pure-Blood JSONL / NDJSON Parser & Typed Stream Reader (with ParserLimits)
+// =========================================================================
+
+/// Dynamically typed JSON value parsed from a JSONL/NDJSON record (`caps: []`).
+pub enum JsonlValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Array(Vec<JsonlValue>)
+    Object(Map<str, JsonlValue>)
+}
+
+/// Converts a numeric `JsonlValue` (`Int` or `Float`) to a finite `f32`.
+pub fn JsonlValue.as_f32(v: JsonlValue) -> f32 fails { Error } {
+    match v {
+        .Int(n) => n.to_f32()
+        .Float(f) => {
+            let r = f.to_f32()
+            if !r.is_finite() { fail .NonFinite }
+            r
+        }
+        _ => fail .BadFormat
+    }
+}
+
+/// Converts an integer `JsonlValue` to `i64`.
+pub fn JsonlValue.as_i64(v: JsonlValue) -> i64 fails { Error } {
+    match v {
+        .Int(n) => n
+        _ => fail .BadFormat
+    }
+}
+
+/// Extracts a string from a `JsonlValue.Str`.
+pub fn JsonlValue.as_str(v: JsonlValue) -> str fails { Error } {
+    match v {
+        .Str(s) => s.clone()
+        _ => fail .BadFormat
+    }
+}
+
+/// Extracts a `Vec<i64>` from a `JsonlValue.Array` of integer values.
+pub fn JsonlValue.as_i64_array(v: JsonlValue) -> Vec<i64> fails { Error } {
+    match v {
+        .Array(items) => {
+            let out: Vec<i64> = Vec.with_capacity(items.len())
+            for it in items { out.push(it.as_i64()?) }
+            out
+        }
+        _ => fail .BadFormat
+    }
+}
+
+/// Extracts a `Vec<f32>` from a `JsonlValue.Array` of numeric values.
+pub fn JsonlValue.as_f32_array(v: JsonlValue) -> Vec<f32> fails { Error } {
+    match v {
+        .Array(items) => {
+            let out: Vec<f32> = Vec.with_capacity(items.len())
+            for it in items { out.push(it.as_f32()?) }
+            out
+        }
+        _ => fail .BadFormat
+    }
+}
+
+priv fn jsl_skip_ws(data: [u8], mut pos: u64) {
+    while pos < data.len() {
+        let b = data[pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jsl_hex_digit(b: u8) -> u32 fails { Error } {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_u32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_u32()
+    } else {
+        fail .BadFormat
+    }
+}
+
+priv fn jsl_push_utf8(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn jsl_parse_string(data: [u8], mut pos: u64, limits: ParserLimits) -> str fails { Error } {
+    if pos >= data.len() || data[pos] != 34u8 { fail .BadFormat }
+    pos += 1
+    let buf: Vec<u8> = Vec.new()
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        if b == 34u8 {
+            return std.bytes.to_str(buf) catch { std.Malformed => fail Error.BadFormat }
+        }
+        if b == 92u8 {
+            if pos >= data.len() { fail .BadFormat }
+            let esc = data[pos]
+            pos += 1
+            match esc {
+                34u8 => buf.push(34u8)
+                92u8 => buf.push(92u8)
+                47u8 => buf.push(47u8)
+                98u8 => buf.push(8u8)
+                102u8 => buf.push(12u8)
+                110u8 => buf.push(10u8)
+                114u8 => buf.push(13u8)
+                116u8 => buf.push(9u8)
+                117u8 => {
+                    if pos + 4 > data.len() { fail .BadFormat }
+                    let cp = (jsl_hex_digit(data[pos])? << 12)
+                        | (jsl_hex_digit(data[pos + 1])? << 8)
+                        | (jsl_hex_digit(data[pos + 2])? << 4)
+                        | jsl_hex_digit(data[pos + 3])?
+                    pos += 4
+                    jsl_push_utf8(mut buf, cp)
+                }
+                _ => fail .BadFormat
+            }
+        } else if b < 0x20u8 {
+            fail .BadFormat
+        } else {
+            buf.push(b)
+        }
+        if buf.len() > limits.max_uncompressed_bytes { fail .SizeMismatch { expected: limits.max_uncompressed_bytes, actual: buf.len() } }
+    }
+    fail .BadFormat
+}
+
+priv fn jsl_parse_value(
+    data: [u8],
+    mut pos: u64,
+    depth: u64,
+    limits: ParserLimits,
+) -> JsonlValue fails { Error } {
+    limits.check_depth(depth)?
+    jsl_skip_ws(data, mut pos)
+    if pos >= data.len() { fail .BadFormat }
+    let b = data[pos]
+    if b == 34u8 {
+        return .Str(jsl_parse_string(data, mut pos, limits)?)
+    }
+    if b == 123u8 {
+        // Object
+        pos += 1
+        let obj: Map<str, JsonlValue> = []
+        jsl_skip_ws(data, mut pos)
+        if pos < data.len() && data[pos] == 125u8 {
+            pos += 1
+            return .Object(move obj)
+        }
+        let count: u64 = 0
+        loop {
+            jsl_skip_ws(data, mut pos)
+            let key = jsl_parse_string(data, mut pos, limits)?
+            jsl_skip_ws(data, mut pos)
+            if pos >= data.len() || data[pos] != 58u8 { fail .BadFormat }
+            pos += 1
+            let val = jsl_parse_value(data, mut pos, depth + 1, limits)?
+            count += 1
+            limits.check_elements(count)?
+            obj.insert(move key, move val)
+            jsl_skip_ws(data, mut pos)
+            if pos >= data.len() { fail .BadFormat }
+            if data[pos] == 44u8 {
+                pos += 1
+            } else if data[pos] == 125u8 {
+                pos += 1
+                return .Object(move obj)
+            } else {
+                fail .BadFormat
+            }
+        }
+    }
+    if b == 91u8 {
+        // Array
+        pos += 1
+        let arr: Vec<JsonlValue> = Vec.new()
+        jsl_skip_ws(data, mut pos)
+        if pos < data.len() && data[pos] == 93u8 {
+            pos += 1
+            return .Array(move arr)
+        }
+        loop {
+            let val = jsl_parse_value(data, mut pos, depth + 1, limits)?
+            arr.push(move val)
+            limits.check_elements(arr.len())?
+            jsl_skip_ws(data, mut pos)
+            if pos >= data.len() { fail .BadFormat }
+            if data[pos] == 44u8 {
+                pos += 1
+            } else if data[pos] == 93u8 {
+                pos += 1
+                return .Array(move arr)
+            } else {
+                fail .BadFormat
+            }
+        }
+    }
+    if b == 116u8 {
+        if pos + 4 <= data.len()
+            && data[pos + 1] == 114u8
+            && data[pos + 2] == 117u8
+            && data[pos + 3] == 101u8
+        {
+            pos += 4
+            return .Bool(true)
+        }
+        fail .BadFormat
+    }
+    if b == 102u8 {
+        if pos + 5 <= data.len()
+            && data[pos + 1] == 97u8
+            && data[pos + 2] == 108u8
+            && data[pos + 3] == 115u8
+            && data[pos + 4] == 101u8
+        {
+            pos += 5
+            return .Bool(false)
+        }
+        fail .BadFormat
+    }
+    if b == 110u8 {
+        if pos + 4 <= data.len()
+            && data[pos + 1] == 117u8
+            && data[pos + 2] == 108u8
+            && data[pos + 3] == 108u8
+        {
+            pos += 4
+            return .Null
+        }
+        fail .BadFormat
+    }
+    // Number
+    let start = pos
+    let is_float = false
+    if data[pos] == 45u8 { pos += 1 }
+    let dstart = pos
+    while pos < data.len() && data[pos] >= 48u8 && data[pos] <= 57u8 { pos += 1 }
+    if pos == dstart { fail .BadFormat }
+    if pos < data.len() && data[pos] == 46u8 {
+        is_float = true
+        pos += 1
+        let fstart = pos
+        while pos < data.len() && data[pos] >= 48u8 && data[pos] <= 57u8 { pos += 1 }
+        if pos == fstart { fail .BadFormat }
+    }
+    if pos < data.len() && (data[pos] == 101u8 || data[pos] == 69u8) {
+        is_float = true
+        pos += 1
+        if pos < data.len() && (data[pos] == 43u8 || data[pos] == 45u8) { pos += 1 }
+        let estart = pos
+        while pos < data.len() && data[pos] >= 48u8 && data[pos] <= 57u8 { pos += 1 }
+        if pos == estart { fail .BadFormat }
+    }
+    let slice_s = std.bytes.to_str(data[start..pos]) catch {
+        std.Malformed => fail Error.BadFormat
+    }
+    if !is_float {
+        let iv: Result<i64, Error> = try {
+            std.num.parse_i64(slice_s) catch {
+                std.Malformed => fail Error.BadFormat
+                std.Overflow => fail Error.BadFormat
+            }
+        }
+        if iv is .Ok(n) { return .Int(n) }
+    }
+    let fv = std.num.parse_f64(slice_s) catch { std.Malformed => fail Error.BadFormat }
+    if !fv.is_finite() { fail .NonFinite }
+    .Float(fv)
+}
+
+/// Parses a single JSON value from UTF-8 bytes while enforcing `ParserLimits`.
+pub fn parse_jsonl_value_limited(bytes: [u8], limits: ParserLimits) -> JsonlValue fails { Error } {
+    limits.check_input(bytes.len())?
+    let pos: u64 = 0
+    let val = jsl_parse_value(bytes, mut pos, 0, limits)?
+    jsl_skip_ws(bytes, mut pos)
+    if pos != bytes.len() { fail .BadFormat }
+    val
+}
+
+/// Streaming JSONL / NDJSON reader over any `ByteRangeSource` with `ParserLimits` enforcement
+/// and typed extraction helpers for numeric features, token sequences, and text fields.
+pub struct JsonlStreamReader {
+    priv inner: StreamingChunkReader
+    priv limits: ParserLimits
+}
+
+/// Creates a bounded-buffer `JsonlStreamReader` with the given `chunk_size`, I/O window,
+/// buffer ceiling, and `ParserLimits`.
+pub fn JsonlStreamReader.new(
+    chunk_size: u64,
+    read_window_bytes: u64,
+    max_buffer_bytes: u64,
+    limits: ParserLimits,
+) -> JsonlStreamReader fails { Error } {
+    let inner = StreamingChunkReader.new(.Jsonl, chunk_size, read_window_bytes, max_buffer_bytes)?
+    JsonlStreamReader { inner, limits }
+}
+
+/// Saves the exact byte-offset cursor of the JSONL reader.
+pub fn JsonlStreamReader.save_cursor(r: JsonlStreamReader) -> StreamCursor {
+    r.inner.save_cursor()
+}
+
+/// Restores a previously saved byte-offset `StreamCursor`.
+pub fn JsonlStreamReader.restore_cursor(mut r: JsonlStreamReader, cursor: StreamCursor) {
+    r.inner.restore_cursor(cursor)
+}
+
+/// Returns cumulative records read so far.
+pub fn JsonlStreamReader.records_read(r: JsonlStreamReader) -> u64 {
+    r.inner.records_read()
+}
+
+/// Reads the next chunk of parsed `JsonlValue` records from `source`.
+pub fn JsonlStreamReader.next_values<S: ByteRangeSource>(
+    mut r: JsonlStreamReader,
+    mut source: S,
+) -> Option<Vec<JsonlValue>> fails { Error } {
+    let .Some(lines) = r.inner.next_jsonl_chunk(mut source)? else { return .None }
+    let out: Vec<JsonlValue> = Vec.with_capacity(lines.len())
+    for line in lines {
+        let b = std.bytes.of_str(line)
+        out.push(parse_jsonl_value_limited(b, r.limits)?)
+    }
+    .Some(move out)
+}
+
+/// Reads the next batch of `(features, optional_targets)` tensors from JSONL objects by extracting
+/// numeric scalar or array fields under `feature_keys` and `target_keys`.
+pub fn JsonlStreamReader.next_float_batch<S: ByteRangeSource>(
+    mut r: JsonlStreamReader,
+    mut source: S,
+    feature_keys: [str],
+    target_keys: [str],
+) -> Option<(Tensor, Option<Tensor>)> fails { Error } {
+    if feature_keys.is_empty() { fail .InvalidHyperparameter }
+    let .Some(vals) = r.next_values(mut source)? else { return .None }
+    let rows = vals.len()
+    let nf = feature_keys.len()
+    let nt = target_keys.len()
+    let f_vals: Vec<f32> = Vec.with_capacity(rows * nf)
+    let t_vals: Vec<f32> = Vec.with_capacity(rows * nt)
+    for v in vals {
+        let .Object(obj) = v else { fail .BadFormat }
+        for k in feature_keys {
+            let .Some(fv) = obj.get_view(k) else { fail .BadFormat }
+            f_vals.push(fv.as_f32()?)
+        }
+        for k in target_keys {
+            let .Some(tv) = obj.get_view(k) else { fail .BadFormat }
+            t_vals.push(tv.as_f32()?)
+        }
+    }
+    let features = Tensor.from_vec([rows, nf], move f_vals)?
+    let targets: Option<Tensor> = if nt > 0 {
+        .Some(Tensor.from_vec([rows, nt], move t_vals)?)
+    } else {
+        .None
+    }
+    .Some((move features, move targets))
+}
+
+/// Reads the next batch of integer token sequences from JSONL objects under `tokens_key`.
+pub fn JsonlStreamReader.next_token_batch<S: ByteRangeSource>(
+    mut r: JsonlStreamReader,
+    mut source: S,
+    tokens_key: str,
+) -> Option<Vec<Vec<i64>>> fails { Error } {
+    let .Some(vals) = r.next_values(mut source)? else { return .None }
+    let out: Vec<Vec<i64>> = Vec.with_capacity(vals.len())
+    for v in vals {
+        let .Object(obj) = v else { fail .BadFormat }
+        let .Some(tv) = obj.get_view(tokens_key) else { fail .BadFormat }
+        out.push(tv.as_i64_array()?)
+    }
+    .Some(move out)
+}
+
+/// Reads the next batch of string fields from JSONL objects under `text_key`.
+pub fn JsonlStreamReader.next_text_batch<S: ByteRangeSource>(
+    mut r: JsonlStreamReader,
+    mut source: S,
+    text_key: str,
+) -> Option<Vec<str>> fails { Error } {
+    let .Some(vals) = r.next_values(mut source)? else { return .None }
+    let out: Vec<str> = Vec.with_capacity(vals.len())
+    for v in vals {
+        let .Object(obj) = v else { fail .BadFormat }
+        let .Some(sv) = obj.get_view(text_key) else { fail .BadFormat }
+        out.push(sv.as_str()?)
+    }
+    .Some(move out)
+}
+
+// =========================================================================
+// ShuffleStream<T> (Deterministic Streaming Reservoir Shuffle Buffer)
+// =========================================================================
+
+/// Streaming reservoir shuffle buffer holding up to `buffer_size` items in memory.
+/// Once full, each `push` replaces a uniformly random buffered element and yields the
+/// displaced item; at end-of-stream, `pop_random` / `drain_all` drains remaining items
+/// in uniformly random order with deterministic seeded reproducibility.
+pub struct ShuffleStream<T> {
+    priv buffer: Vec<T>
+    priv capacity: u64
+    priv rng: std.rand.Rng
+}
+
+/// Creates a new `ShuffleStream<T>` with reservoir size `buffer_size >= 1` and RNG `seed`.
+/// Fails `.InvalidHyperparameter` if `buffer_size == 0`.
+pub fn ShuffleStream.new<T>(buffer_size: u64, seed: u64) -> ShuffleStream<T> fails { Error } {
+    if buffer_size == 0 { fail .InvalidHyperparameter }
+    ShuffleStream {
+        buffer: Vec.with_capacity(buffer_size),
+        capacity: buffer_size,
+        rng: std.rand.seeded(seed),
+    }
+}
+
+/// Returns the number of elements currently buffered in the reservoir.
+pub fn ShuffleStream.len<T>(s: ShuffleStream<T>) -> u64 { s.buffer.len() }
+
+/// Returns `true` when the reservoir contains no items.
+pub fn ShuffleStream.is_empty<T>(s: ShuffleStream<T>) -> bool { s.buffer.is_empty() }
+
+/// Returns the configured reservoir capacity.
+pub fn ShuffleStream.capacity<T>(s: ShuffleStream<T>) -> u64 { s.capacity }
+
+/// Pushes `item` into the reservoir. Returns `.None` while warming up (`len < capacity`),
+/// or `.Some(evicted)` once the reservoir is full by swapping `item` into a random slot.
+pub fn ShuffleStream.push<T>(mut s: ShuffleStream<T>, move item: T) -> Option<T> {
+    if s.buffer.len() < s.capacity {
+        s.buffer.push(move item)
+        return .None
+    }
+    let idx = s.rng.below(s.capacity)
+    s.buffer.push(move item)
+    try {
+        .Some(s.buffer.swap_remove(idx)?)
+    } catch {
+        std.NotFound => .None
+    }
+}
+
+/// Removes and returns one uniformly random element from the reservoir (for end-of-stream drain).
+pub fn ShuffleStream.pop_random<T>(mut s: ShuffleStream<T>) -> Option<T> {
+    if s.buffer.is_empty() { return .None }
+    let idx = s.rng.below(s.buffer.len())
+    try {
+        .Some(s.buffer.swap_remove(idx)?)
+    } catch {
+        std.NotFound => .None
+    }
+}
+
+/// Drains all remaining elements from the reservoir in uniformly random order.
+pub fn ShuffleStream.drain_all<T>(mut s: ShuffleStream<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(s.buffer.len())
+    while s.pop_random() is .Some(v) {
+        out.push(move v)
+    }
+    out
+}
+
+/// Streaming reservoir-shuffled reader wrapping a `StreamingChunkReader` for float records
+/// (`CsvFloats` or `BinaryF32`), emitting shuffled `(features, optional_targets)` mini-batches.
+pub struct StreamingShuffleReader {
+    priv reader: StreamingChunkReader
+    priv batch_size: u64
+    priv num_features: u64
+    priv num_targets: u64
+    priv reservoir: ShuffleStream<Vec<f32>>
+    priv source_done: bool
+}
+
+/// Creates a `StreamingShuffleReader` over a `.CsvFloats` or `.BinaryF32` stream with
+/// reservoir `buffer_size` and deterministic `seed`.
+pub fn StreamingShuffleReader.new(
+    format: StreamFormat,
+    batch_size: u64,
+    buffer_size: u64,
+    read_window_bytes: u64,
+    max_buffer_bytes: u64,
+    seed: u64,
+) -> StreamingShuffleReader fails { Error } {
+    let (nf, nt) = match format {
+        .CsvFloats { num_features, num_targets, .. } => (num_features, num_targets)
+        .BinaryF32 { num_features, num_targets } => (num_features, num_targets)
+        _ => fail .UnsupportedDType
+    }
+    let reader = StreamingChunkReader.new(format, batch_size, read_window_bytes, max_buffer_bytes)?
+    let reservoir: ShuffleStream<Vec<f32>> = ShuffleStream.new(buffer_size, seed)?
+    StreamingShuffleReader {
+        reader,
+        batch_size,
+        num_features: nf,
+        num_targets: nt,
+        reservoir,
+        source_done: false,
+    }
+}
+
+/// Pulls the next reservoir-shuffled `(features, optional_targets)` batch from `source`.
+pub fn StreamingShuffleReader.next_batch<S: ByteRangeSource>(
+    mut r: StreamingShuffleReader,
+    mut source: S,
+) -> Option<(Tensor, Option<Tensor>)> fails { Error } {
+    let cols = r.num_features + r.num_targets
+    let collected: Vec<Vec<f32>> = Vec.with_capacity(r.batch_size)
+    while collected.len() < r.batch_size {
+        if !r.source_done {
+            match r.reader.next_float_chunk(mut source)? {
+                .Some((fx, ty_opt)) => {
+                    let rows = fx.shape()[0]
+                    let fd = fx.data()
+                    for i in 0..rows {
+                        let rec: Vec<f32> = Vec.with_capacity(cols)
+                        let fb = i * r.num_features
+                        for c in 0..r.num_features { rec.push(fd[fb + c]) }
+                        if ty_opt is .Some(ty) {
+                            let td = ty.data()
+                            let tb = i * r.num_targets
+                            for c in 0..r.num_targets { rec.push(td[tb + c]) }
+                        }
+                        if r.reservoir.push(move rec) is .Some(evicted) {
+                            collected.push(move evicted)
+                        }
+                    }
+                }
+                .None => { r.source_done = true }
+            }
+        } else {
+            match r.reservoir.pop_random() {
+                .Some(item) => collected.push(move item)
+                .None => break
+            }
+        }
+    }
+    if collected.is_empty() { return .None }
+    let b = collected.len()
+    let f_vals: Vec<f32> = Vec.with_capacity(b * r.num_features)
+    let t_vals: Vec<f32> = Vec.with_capacity(b * r.num_targets)
+    for rec in collected {
+        for c in 0..r.num_features { f_vals.push(rec[c]) }
+        for c in 0..r.num_targets { t_vals.push(rec[r.num_features + c]) }
+    }
+    let features = Tensor.from_vec([b, r.num_features], move f_vals)?
+    let targets: Option<Tensor> = if r.num_targets > 0 {
+        .Some(Tensor.from_vec([b, r.num_targets], move t_vals)?)
+    } else {
+        .None
+    }
+    .Some((move features, move targets))
 }
