@@ -165,6 +165,79 @@ pub fn Graph.quantized_matmul(mut g: Graph, x: Node, qweight: Node) -> Node fail
 }
 
 @inline(never)
+@overflow(wrap)
+priv fn sp_add_scaled_f32_slice(mut dst: [f32], src: [f32]) {
+    let n = dst.len()
+    assert n <= MAX_SIMD_LEN && src.len() >= n
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = std.simd.f32x8.load_slice(dst, i)
+        let b = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(a + b, mut dst, i)
+        i += 8
+    }
+    while i < n {
+        dst[i] += src[i]
+        i += 1
+    }
+}
+
+@inline(never)
+priv fn q_tiled_nn_gemm_f32(
+    xd: [f32],
+    rows: u64,
+    k: u64,
+    n: u64,
+    mut out: [f32],
+    decode_w_row: (u64, mut [f32]) -> (),
+) {
+    if rows == 0 || n == 0 || k == 0 {
+        out.fill(0.0)
+        return
+    }
+    // Tile along K so the decoded weight tile [kc, n] stays L2-resident (zero full materialization).
+    let kc_max = std.num.max(1u64, std.num.min(64u64, 32768u64 / std.num.max(n, 1u64)))
+    let w_tile = Vec.filled(kc_max * n, 0.0f32)
+    let x_tile = Vec.filled(rows * kc_max, 0.0f32)
+    let tmp = Vec.filled(rows * n, 0.0f32)
+    let k0: u64 = 0
+    while k0 < k {
+        let kc = std.num.min(kc_max, k - k0)
+        let wm = w_tile.view_of_mut()
+        for dt in 0..kc {
+            decode_w_row(k0 + dt, mut wm[dt * n..(dt + 1) * n])
+        }
+        let xm = x_tile.view_of_mut()
+        for r in 0..rows {
+            let _ = std.slice.copy_from(
+                mut xm[r * kc..(r + 1) * kc],
+                xd[r * k + k0..r * k + k0 + kc],
+            )
+        }
+        if k0 == 0 {
+            if n >= 8 {
+                dense_product(x_tile[0..rows * kc], w_tile[0..kc * n], mut out[0..rows * n], rows, n, kc)
+            } else if n >= 4 {
+                narrow_product(x_tile[0..rows * kc], w_tile[0..kc * n], mut out[0..rows * n], rows, n, kc)
+            } else {
+                q_small_n_gemm(x_tile[0..rows * kc], w_tile[0..kc * n], mut out[0..rows * n], rows, n, kc)
+            }
+        } else {
+            let tm = tmp.view_of_mut()
+            if n >= 8 {
+                dense_product(x_tile[0..rows * kc], w_tile[0..kc * n], mut tm[0..rows * n], rows, n, kc)
+            } else if n >= 4 {
+                narrow_product(x_tile[0..rows * kc], w_tile[0..kc * n], mut tm[0..rows * n], rows, n, kc)
+            } else {
+                q_small_n_gemm(x_tile[0..rows * kc], w_tile[0..kc * n], mut tm[0..rows * n], rows, n, kc)
+            }
+            sp_add_scaled_f32_slice(mut out[0..rows * n], tmp[0..rows * n])
+        }
+        k0 += kc
+    }
+}
+
+@inline(never)
 priv fn exec_quantized_matmul(
     g: Graph,
     x: Node,
@@ -173,41 +246,88 @@ priv fn exec_quantized_matmul(
     mut out: [f32],
 ) fails { Error } {
     let .QuantizedLeaf(qid) = g.steps[weight.slot].op else { fail .UnsupportedOp }
-    let q = g.quant_weights[qid]
     let xt = value_at_slot(g.values, x.slot)?
     let xd = xt.data()
-    let w_rows = q.dims[0]
-    let w_cols = q.dims[1]
+    let w_shape = g.steps[weight.slot].shape.view_of()
+    let w_rows = w_shape[0]
+    let w_cols = w_shape[1]
     let k = if transpose_w { w_cols } else { w_rows }
     let n = if transpose_w { w_rows } else { w_cols }
     let rows = xd.len() / k
-    let row_acc = Vec.filled(n, 0.0f64)
 
-    if !transpose_w {
-        // Y[r, c] = sum_t X[r, t] * Q[t, c], Q is [k, n].
-        for r in 0..rows {
-            for c in 0..n { row_acc[c] = 0.0 }
-            let x_base = r * k
-            for t in 0..k {
-                let xv = xd[x_base + t].to_f64()
-                for c in 0..n {
-                    row_acc[c] += xv * tc_q_elem_2d(q, t, c, w_cols).to_f64()
+    if qid < EXT_QUANT_TAG {
+        let q = g.quant_weights[qid]
+        if transpose_w {
+            q_tiled_project_f32(xd, rows, n, k, .None, mut out) { o, k0, kc, mut dst =>
+                q_decode_qt_row_slice(q, o, k0, kc, w_cols, mut dst)
+            }
+        } else {
+            q_tiled_nn_gemm_f32(xd, rows, k, n, mut out) { row, mut dst =>
+                q_decode_qt_row_slice(q, row, 0, w_cols, w_cols, mut dst)
+            }
+        }
+        return
+    }
+
+    let eid = qid - EXT_QUANT_TAG
+    if eid >= g.ext_quant_weights.len() { fail .UnsupportedOp }
+    match g.ext_quant_weights[eid] {
+        .Group(gq) => {
+            if transpose_w {
+                if gq.act_scales is .Some(asc) {
+                    let x_scaled = Vec.filled(rows * k, 0.0f32)
+                    q_scale_rows_f32(xd, asc.view_of(), rows, k, mut x_scaled.view_of_mut())
+                    q_tiled_project_f32(x_scaled.view_of(), rows, n, k, .None, mut out) { o, k0, kc, mut dst =>
+                        gq_decode_row_slice(gq, o, k0, kc, false, mut dst)
+                    }
+                } else {
+                    q_tiled_project_f32(xd, rows, n, k, .None, mut out) { o, k0, kc, mut dst =>
+                        gq_decode_row_slice(gq, o, k0, kc, true, mut dst)
+                    }
+                }
+            } else {
+                q_tiled_nn_gemm_f32(xd, rows, k, n, mut out) { row, mut dst =>
+                    gq_decode_row_slice(gq, row, 0, w_cols, true, mut dst)
                 }
             }
-            let o_base = r * n
-            for c in 0..n { out[o_base + c] = row_acc[c].to_f32() }
         }
-    } else {
-        // Y[r, c] = sum_t X[r, t] * Q[c, t], Q is [n, k].
-        for r in 0..rows {
-            let x_base = r * k
-            let o_base = r * n
-            for c in 0..n {
-                let acc: f64 = 0.0
-                for t in 0..k {
-                    acc += xd[x_base + t].to_f64() * tc_q_elem_2d(q, c, t, w_cols).to_f64()
+        .Nf4(nf) => {
+            if transpose_w {
+                q_tiled_project_f32(xd, rows, n, k, .None, mut out) { o, k0, kc, mut dst =>
+                    nf4_decode_slice(nf, o * w_cols + k0, kc, mut dst)
                 }
-                out[o_base + c] = acc.to_f32()
+            } else {
+                q_tiled_nn_gemm_f32(xd, rows, k, n, mut out) { row, mut dst =>
+                    nf4_decode_slice(nf, row * w_cols, w_cols, mut dst)
+                }
+            }
+        }
+        .Q4_0(gt) => {
+            if transpose_w {
+                let res = gguf_q4_0_matmul(xt.to_owned(), gt)?
+                let _ = std.slice.copy_from(mut out, res.data())
+            } else {
+                if w_cols % 32 != 0 { fail .IncompatibleShapes }
+                let blocks_per_row = w_cols / 32
+                let row_bytes = blocks_per_row * 18
+                let raw = gt.bytes()
+                q_tiled_nn_gemm_f32(xd, rows, k, n, mut out) { row, mut dst =>
+                    q_gguf_decode_blocks(raw, row * row_bytes, 0, blocks_per_row, true, mut dst)
+                }
+            }
+        }
+        .Q8_0(gt) => {
+            if transpose_w {
+                let res = gguf_q8_0_matmul(xt.to_owned(), gt)?
+                let _ = std.slice.copy_from(mut out, res.data())
+            } else {
+                if w_cols % 32 != 0 { fail .IncompatibleShapes }
+                let blocks_per_row = w_cols / 32
+                let row_bytes = blocks_per_row * 34
+                let raw = gt.bytes()
+                q_tiled_nn_gemm_f32(xd, rows, k, n, mut out) { row, mut dst =>
+                    q_gguf_decode_blocks(raw, row * row_bytes, 0, blocks_per_row, false, mut dst)
+                }
             }
         }
     }
@@ -251,6 +371,56 @@ pub fn Graph.spmm(mut g: Graph, sparse_w: Node, dense_x: Node) -> Node fails { E
 }
 
 @inline(never)
+@overflow(wrap)
+priv fn sp_csr_row_fma_simd(
+    mut out_row: [f32],
+    xd: [f32],
+    xb: u64,
+    n: u64,
+    row_start: u64,
+    row_end: u64,
+    col_indices: [u64],
+    values: [f32],
+) {
+    assert n <= MAX_SIMD_LEN && out_row.len() >= n
+    out_row.fill(0.0)
+    if n == 1 {
+        let acc: f64 = 0.0
+        for k in row_start..row_end {
+            acc += values[k].to_f64() * xd[xb + col_indices[k]].to_f64()
+        }
+        out_row[0] = acc.to_f32()
+        return
+    }
+    for k in row_start..row_end {
+        let v = values[k]
+        let vv = std.simd.f32x8.splat(v)
+        let b_base = xb + col_indices[k] * n
+        let c: u64 = 0
+        while c + 32 <= n {
+            let c0 = std.simd.f32x8.fma(vv, std.simd.f32x8.load_slice(xd, b_base + c), std.simd.f32x8.load_slice(out_row, c))
+            let c1 = std.simd.f32x8.fma(vv, std.simd.f32x8.load_slice(xd, b_base + c + 8), std.simd.f32x8.load_slice(out_row, c + 8))
+            let c2 = std.simd.f32x8.fma(vv, std.simd.f32x8.load_slice(xd, b_base + c + 16), std.simd.f32x8.load_slice(out_row, c + 16))
+            let c3 = std.simd.f32x8.fma(vv, std.simd.f32x8.load_slice(xd, b_base + c + 24), std.simd.f32x8.load_slice(out_row, c + 24))
+            std.simd.f32x8.store_slice(c0, mut out_row, c)
+            std.simd.f32x8.store_slice(c1, mut out_row, c + 8)
+            std.simd.f32x8.store_slice(c2, mut out_row, c + 16)
+            std.simd.f32x8.store_slice(c3, mut out_row, c + 24)
+            c += 32
+        }
+        while c + 8 <= n {
+            let c0 = std.simd.f32x8.fma(vv, std.simd.f32x8.load_slice(xd, b_base + c), std.simd.f32x8.load_slice(out_row, c))
+            std.simd.f32x8.store_slice(c0, mut out_row, c)
+            c += 8
+        }
+        while c < n {
+            out_row[c] += v * xd[b_base + c]
+            c += 1
+        }
+    }
+}
+
+@inline(never)
 priv fn exec_sparse_matmul(
     g: Graph,
     sparse_w: Node,
@@ -269,7 +439,6 @@ priv fn exec_sparse_matmul(
     let out_m = csr.rows
     let batches = xt.numel() / (in_k * n)
     let xd = xt.data()
-    let row_acc = Vec.filled(n, 0.0f64)
     let x_stride = in_k * n
     let o_stride = out_m * n
 
@@ -277,16 +446,17 @@ priv fn exec_sparse_matmul(
         let xb = bi * x_stride
         let ob = bi * o_stride
         for r in 0..out_m {
-            for col in 0..n { row_acc[col] = 0.0 }
-            for k in csr.row_ptrs[r]..csr.row_ptrs[r + 1] {
-                let v = csr.values[k].to_f64()
-                let b_base = xb + csr.col_indices[k] * n
-                for col in 0..n {
-                    row_acc[col] += v * xd[b_base + col].to_f64()
-                }
-            }
             let out_base = ob + r * n
-            for col in 0..n { out[out_base + col] = row_acc[col].to_f32() }
+            sp_csr_row_fma_simd(
+                mut out[out_base..out_base + n],
+                xd,
+                xb,
+                n,
+                csr.row_ptrs[r],
+                csr.row_ptrs[r + 1],
+                csr.col_indices.view_of(),
+                csr.values.view_of(),
+            )
         }
     }
 }
@@ -319,6 +489,7 @@ pub fn Graph.structured24_matmul(mut g: Graph, x: Node, s24_w: Node) -> Node fai
 }
 
 @inline(never)
+@overflow(wrap)
 priv fn exec_s24_matmul(
     g: Graph,
     x: Node,
@@ -335,44 +506,109 @@ priv fn exec_s24_matmul(
     let groups_per_row = w_cols / 4
 
     if !transpose_w {
-        // Y[r, c] = sum_t X[r, t] * S24[t, c]; scatter along 2:4 nonzeros per row t of S24.
+        // 4-row register-blocked 2:4 sparse GEMM: amortizes metadata unpacking 4x across rows of X.
         let rows = xd.len() / w_rows
-        let row_acc = Vec.filled(w_cols, 0.0f64)
-        for r in 0..rows {
-            for c in 0..w_cols { row_acc[c] = 0.0 }
-            let x_base = r * w_rows
+        out.fill(0.0)
+        let r: u64 = 0
+        while r + 4 <= rows {
+            let x0 = r * w_rows
+            let x1 = (r + 1) * w_rows
+            let x2 = (r + 2) * w_rows
+            let x3 = (r + 3) * w_rows
+            let o0 = r * w_cols
+            let o1 = (r + 1) * w_cols
+            let o2 = (r + 2) * w_cols
+            let o3 = (r + 3) * w_cols
             let g_idx: u64 = 0
             for t in 0..w_rows {
-                let xv = xd[x_base + t].to_f64()
+                let xv0 = xd[x0 + t]
+                let xv1 = xd[x1 + t]
+                let xv2 = xd[x2 + t]
+                let xv3 = xd[x3 + t]
                 for grp in 0..groups_per_row {
                     let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
-                    let cbase = grp * 4
-                    row_acc[cbase + i0] += xv * v0.to_f64()
-                    row_acc[cbase + i1] += xv * v1.to_f64()
+                    let c0 = grp * 4 + i0
+                    let c1 = grp * 4 + i1
+                    out[o0 + c0] += xv0 * v0
+                    out[o0 + c1] += xv0 * v1
+                    out[o1 + c0] += xv1 * v0
+                    out[o1 + c1] += xv1 * v1
+                    out[o2 + c0] += xv2 * v0
+                    out[o2 + c1] += xv2 * v1
+                    out[o3 + c0] += xv3 * v0
+                    out[o3 + c1] += xv3 * v1
                     g_idx += 1
                 }
             }
+            r += 4
+        }
+        while r < rows {
+            let x_base = r * w_rows
             let o_base = r * w_cols
-            for c in 0..w_cols { out[o_base + c] = row_acc[c].to_f32() }
+            let g_idx: u64 = 0
+            for t in 0..w_rows {
+                let xv = xd[x_base + t]
+                for grp in 0..groups_per_row {
+                    let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
+                    let cbase = o_base + grp * 4
+                    out[cbase + i0] += xv * v0
+                    out[cbase + i1] += xv * v1
+                    g_idx += 1
+                }
+            }
+            r += 1
         }
     } else {
-        // Y[r, c] = sum_t X[r, t] * S24[c, t]; direct 2:4 dot product along row c of S24.
+        // 4-row register-blocked transposed 2:4 sparse GEMM: Y[r, c] = sum_t X[r, t] * S24[c, t].
         let rows = xd.len() / w_cols
-        for r in 0..rows {
+        let r: u64 = 0
+        while r + 4 <= rows {
+            let x0 = r * w_cols
+            let x1 = (r + 1) * w_cols
+            let x2 = (r + 2) * w_cols
+            let x3 = (r + 3) * w_cols
+            let o0 = r * w_rows
+            let o1 = (r + 1) * w_rows
+            let o2 = (r + 2) * w_rows
+            let o3 = (r + 3) * w_rows
+            let g_idx: u64 = 0
+            for c in 0..w_rows {
+                let a0: f32 = 0.0
+                let a1: f32 = 0.0
+                let a2: f32 = 0.0
+                let a3: f32 = 0.0
+                for grp in 0..groups_per_row {
+                    let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
+                    let t0 = grp * 4 + i0
+                    let t1 = grp * 4 + i1
+                    a0 += xd[x0 + t0] * v0 + xd[x0 + t1] * v1
+                    a1 += xd[x1 + t0] * v0 + xd[x1 + t1] * v1
+                    a2 += xd[x2 + t0] * v0 + xd[x2 + t1] * v1
+                    a3 += xd[x3 + t0] * v0 + xd[x3 + t1] * v1
+                    g_idx += 1
+                }
+                out[o0 + c] = a0
+                out[o1 + c] = a1
+                out[o2 + c] = a2
+                out[o3 + c] = a3
+            }
+            r += 4
+        }
+        while r < rows {
             let x_base = r * w_cols
             let o_base = r * w_rows
             let g_idx: u64 = 0
             for c in 0..w_rows {
-                let acc: f64 = 0.0
+                let acc: f32 = 0.0
                 for grp in 0..groups_per_row {
                     let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
                     let tbase = x_base + grp * 4
-                    acc += xd[tbase + i0].to_f64() * v0.to_f64()
-                        + xd[tbase + i1].to_f64() * v1.to_f64()
+                    acc += xd[tbase + i0] * v0 + xd[tbase + i1] * v1
                     g_idx += 1
                 }
-                out[o_base + c] = acc.to_f32()
+                out[o_base + c] = acc
             }
+            r += 1
         }
     }
 }
@@ -540,6 +776,12 @@ priv fn exec_linalg_step(mut g: Graph, slot: u64, a: Node, b: Option<Node>, op: 
             let res = linalg_eigh(at)?
             g.values[slot] = .Some(move res.eigenvalues)
             set_aux_outputs(mut g, slot, [move res.eigenvectors])
+        }
+        .Lu => {
+            let res = linalg_lu(at)?
+            // Primary output is L; aux 0 is U; aux 1 is P (untracked permutation matrix).
+            g.values[slot] = .Some(move res.l)
+            set_aux_outputs(mut g, slot, [move res.u, move res.p])
         }
     }
 }
@@ -949,6 +1191,40 @@ priv fn linalg_vjp(
                 accumulate(mut g, mut d, a, da)?
             }
         }
+        .Lu => {
+            if !g.steps[a.slot].tracked { return }
+            let a_shape = g.shape(a)?
+            let m = a_shape[0]
+            let n = a_shape[1]
+            let u_node = g.aux_nodes[y.slot][0]
+            let p_node = g.aux_nodes[y.slot][1]
+            let dl_opt = dy_opt
+            let du_opt = grad_entry_opt(d, u_node)
+            if dl_opt.is_none() && du_opt.is_none() { return }
+            if m != n { fail .IncompatibleShapes }
+            // Square A = P @ L @ U => P^T A = L U.
+            // K = strict_tril(L^T @ dL) + triu(dU @ U^T)
+            // dA = P @ L^{-T} @ K @ U^{-T}.
+            let lt_dl: Option<Node> = if dl_opt is .Some(dl) {
+                .Some(graph_strict_tril(mut g, g.matmul(g.transpose(y)?, dl)?, m)?)
+            } else {
+                .None
+            }
+            let du_ut: Option<Node> = if du_opt is .Some(du) {
+                .Some(graph_triu(mut g, g.matmul(du, g.transpose(u_node)?)?, m)?)
+            } else {
+                .None
+            }
+            let k_opt = add_opt(mut g, lt_dl, du_ut)?
+            if k_opt is .Some(k_mat) {
+                // Solve L^T @ Z = K (L is unit lower => L^T is unit upper).
+                let z = g.triangular_solve(g.transpose(y)?, k_mat, .Upper, true)?
+                // Solve U @ W^T = Z^T => W = Z @ U^{-T}.
+                let wt = g.triangular_solve(u_node, g.transpose(z)?, .Upper, false)?
+                let da = g.matmul(p_node, g.transpose(wt)?)?
+                accumulate(mut g, mut d, a, da)?
+            }
+        }
     }
 }
 
@@ -1113,6 +1389,24 @@ priv fn linalg_jvp(
             set_or_add_tangent(mut g, mut t, v_node, dv)?
             .Some(dw)
         }
+        .Lu => {
+            let .Some(da) = da_opt else { return .None }
+            let a_shape = g.shape(a)?
+            let m = a_shape[0]
+            let n = a_shape[1]
+            if m != n { fail .IncompatibleShapes }
+            let u_node = g.aux_nodes[y.slot][0]
+            let p_node = g.aux_nodes[y.slot][1]
+            // P^T @ dA = dL @ U + L @ dU => M = L^{-1} @ (P^T @ dA) @ U^{-1}.
+            let pt_da = g.matmul(g.transpose(p_node)?, da)?
+            let linv = g.triangular_solve(y, pt_da, .Lower, true)?
+            let mt = g.triangular_solve(g.transpose(u_node)?, g.transpose(linv)?, .Lower, false)?
+            let m_mat = g.transpose(mt)?
+            let dl = g.matmul(y, graph_strict_tril(mut g, m_mat, m)?)?
+            let du = g.matmul(graph_triu(mut g, m_mat, m)?, u_node)?
+            set_or_add_tangent(mut g, mut t, u_node, du)?
+            .Some(dl)
+        }
     }
 }
 
@@ -1216,6 +1510,8 @@ pub fn Graph.irfft_pair(
     g.irfft(c, axis, n)?
 }
 
+// Hoists `FftPlan` / `RealFftPlan` outside the fiber loop by delegating directly to
+// the multi-fiber plan-reusing `fft` / `ifft` / `rfft` / `irfft` kernels.
 @inline(never)
 priv fn exec_fft_step(
     xt: Tensor,
@@ -1227,96 +1523,44 @@ priv fn exec_fft_step(
     let src = xt.data()
     match op {
         .Fft | .Ifft => {
-            let inverse = op is .Ifft
-            let c_rank = shape.len() - 1
-            let axis_len = shape[axis]
-            let outer = elements(shape[0..axis])?
-            let inner = elements(shape[axis + 1..c_rank])?
-            let line_re = Vec.filled(axis_len, 0.0f64)
-            let line_im = Vec.filled(axis_len, 0.0f64)
-            let block = axis_len * inner
-            for o in 0..outer {
-                let obase = o * block
-                for k in 0..inner {
-                    for j in 0..axis_len {
-                        let idx = (obase + j * inner + k) * 2
-                        line_re[j] = src[idx].to_f64()
-                        line_im[j] = src[idx + 1].to_f64()
-                    }
-                    let (fr, fi) = fft_1d(line_re.view_of(), line_im.view_of(), inverse)
-                    for j in 0..axis_len {
-                        let idx = (obase + j * inner + k) * 2
-                        out[idx] = fr[j].to_f32()
-                        out[idx + 1] = fi[j].to_f32()
-                    }
-                }
+            let c_shape = shape[0..shape.len() - 1]
+            let n_complex = src.len() / 2
+            let re = Vec.filled(n_complex, 0.0f64)
+            let im = Vec.filled(n_complex, 0.0f64)
+            for i in 0..n_complex {
+                re[i] = src[i * 2].to_f64()
+                im[i] = src[i * 2 + 1].to_f64()
+            }
+            let ct = ComplexTensor.from_f64(c_shape, re.view_of(), im.view_of())?
+            let res = if op is .Ifft { ifft(ct, axis)? } else { fft(ct, axis)? }
+            let rr = res.real_f64()
+            let ri = res.imag_f64()
+            for i in 0..n_complex {
+                out[i * 2] = rr[i].to_f32()
+                out[i * 2 + 1] = ri[i].to_f32()
             }
         }
         .Rfft => {
-            let axis_len = shape[axis]
-            let out_len = axis_len / 2 + 1
-            let outer = elements(shape[0..axis])?
-            let inner = elements(shape[axis + 1..shape.len()])?
-            let line_re = Vec.filled(axis_len, 0.0f64)
-            let line_im = Vec.filled(axis_len, 0.0f64)
-            let src_block = axis_len * inner
-            let out_block = out_len * inner
-            for o in 0..outer {
-                let sbase = o * src_block
-                let dbase = o * out_block
-                for k in 0..inner {
-                    for j in 0..axis_len {
-                        line_re[j] = src[sbase + j * inner + k].to_f64()
-                        line_im[j] = 0.0
-                    }
-                    let (fr, fi) = fft_1d(line_re.view_of(), line_im.view_of(), false)
-                    for j in 0..out_len {
-                        let idx = (dbase + j * inner + k) * 2
-                        out[idx] = fr[j].to_f32()
-                        out[idx + 1] = fi[j].to_f32()
-                    }
-                }
+            let res = rfft(xt, axis)?
+            let rr = res.real_f64()
+            let ri = res.imag_f64()
+            for i in 0..rr.len() {
+                out[i * 2] = rr[i].to_f32()
+                out[i * 2 + 1] = ri[i].to_f32()
             }
         }
         .Irfft(out_len) => {
-            let c_rank = shape.len() - 1
-            let bins = shape[axis]
-            let outer = elements(shape[0..axis])?
-            let inner = elements(shape[axis + 1..c_rank])?
-            let full_re = Vec.filled(out_len, 0.0f64)
-            let full_im = Vec.filled(out_len, 0.0f64)
-            let src_block = bins * inner
-            let out_block = out_len * inner
-            for o in 0..outer {
-                let sbase = o * src_block
-                let dbase = o * out_block
-                for k in 0..inner {
-                    // Unpack Hermitian-symmetric spectrum directly from interleaved [re, im].
-                    let base0 = (sbase + k) * 2
-                    full_re[0] = src[base0].to_f64()
-                    full_im[0] = 0.0
-                    for j in 1..bins {
-                        let idx = (sbase + j * inner + k) * 2
-                        let r = src[idx].to_f64()
-                        let im_v = src[idx + 1].to_f64()
-                        full_re[j] = r
-                        if (out_len & 1) == 0 && j == bins - 1 {
-                            full_im[j] = 0.0
-                        } else {
-                            full_im[j] = im_v
-                            let mirror = out_len - j
-                            if mirror < out_len && mirror != j {
-                                full_re[mirror] = r
-                                full_im[mirror] = -im_v
-                            }
-                        }
-                    }
-                    let (tr, _) = fft_1d(full_re.view_of(), full_im.view_of(), true)
-                    for j in 0..out_len {
-                        out[dbase + j * inner + k] = tr[j].to_f32()
-                    }
-                }
+            let c_shape = shape[0..shape.len() - 1]
+            let n_complex = src.len() / 2
+            let re = Vec.filled(n_complex, 0.0f64)
+            let im = Vec.filled(n_complex, 0.0f64)
+            for i in 0..n_complex {
+                re[i] = src[i * 2].to_f64()
+                im[i] = src[i * 2 + 1].to_f64()
             }
+            let ct = ComplexTensor.from_f64(c_shape, re.view_of(), im.view_of())?
+            let res = irfft(ct, axis, .Some(out_len))?
+            let _ = std.slice.copy_from(mut out, res.data())
         }
     }
 }
@@ -1455,19 +1699,28 @@ priv fn step_needs_typed_exec(steps: [Step], slot: u64) -> bool {
         | .WhileLoopJvp(_)
         | .Scan(_)
         | .ScanBwd(_)
-        | .ScanJvp(_) => true
-        .Gather(_, idx, _) | .ScatterAdd(_, idx, _, _)
-        | .IndexSelect(_, idx, _) | .IndexAdd(_, idx, _, _) => {
-            steps[idx.slot].dtype is .I64 | .I32 | .I8 | .U8
+        | .ScanJvp(_)
+        | .PagedAttn(_)
+        | .FlashAttnVarlen(_)
+        | .Custom(_) => true
+        .Unary(x, _)
+        | .Reduce(x, _, _)
+        | .LogSoftmax(x, _)
+        | .Pad(x, _, _, _, _)
+        | .TopKIndices(x, _, _, _) => steps[x.slot].dtype != .F32
+        .Matmul(a, b) => steps[a.slot].dtype != .F32 || steps[b.slot].dtype != .F32
+        .RandUniform(s_n, c_n) => steps[s_n.slot].dtype != .F32 || steps[c_n.slot].dtype != .F32
+        .Gather(src, idx, _) | .IndexSelect(src, idx, _) => {
+            steps[src.slot].dtype != .F32 || (steps[idx.slot].dtype is .I64 | .I32 | .I8 | .U8)
+        }
+        .ScatterAdd(dst, idx, src, _) | .IndexAdd(dst, idx, src, _) => {
+            steps[dst.slot].dtype != .F32 || steps[src.slot].dtype != .F32
+                || (steps[idx.slot].dtype is .I64 | .I32 | .I8 | .U8)
         }
         .Select(cond, a, b) => {
             steps[cond.slot].dtype != .F32 || steps[a.slot].dtype != .F32 || steps[b.slot].dtype != .F32
         }
-        .Binary(a, b, op) => {
-            (op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge)
-                && (steps[a.slot].dtype is .I64 | .I32 | .F64 | .Bool
-                    || steps[b.slot].dtype is .I64 | .I32 | .F64 | .Bool)
-        }
+        .Binary(a, b, _) => steps[a.slot].dtype != .F32 || steps[b.slot].dtype != .F32
         _ => false
     }
 }
@@ -1479,13 +1732,404 @@ priv fn typed_elem_copy(src: [u8], src_idx: u64, mut dst: [u8], dst_idx: u64, es
 }
 
 @inline(never)
+@overflow(wrap)
+priv fn rand_uniform_u64_into(seed: u64, counter: u64, mut out: [f32]) {
+    let n = out.len()
+    assert n <= MAX_SIMD_LEN
+    let base = 0x9e3779b97f4a7c15u64
+        + seed * 0xbf58476d1ce4e5b9u64
+        + counter * 0x94d049bb133111ebu64
+    let scale: f32 = std.f32.from_bits(0x3380_0000u32)
+    for i in 0..n {
+        out[i] = splitmix64_f32(i + base, scale)
+    }
+}
+
+priv fn pack_i64_to_dtype(shape: [u64], vals: [i64], dt: DType) -> TypedTensor fails { Error } {
+    match dt {
+        .I64 => TypedTensor.from_i64(shape, vals)?
+        .I32 => {
+            let v32 = Vec.from_fn(vals.len()) { i => vals[i].to_i32() }
+            TypedTensor.from_i32(shape, v32.view_of())?
+        }
+        .I8 => {
+            let bytes = Vec.from_fn(vals.len()) { i => vals[i].to_i8().to_u8() }
+            TypedTensor { dims: shape.to_vec(), dtype: .I8, bytes }
+        }
+        .U8 => {
+            let bytes = Vec.from_fn(vals.len()) { i => vals[i].to_u8() }
+            TypedTensor { dims: shape.to_vec(), dtype: .U8, bytes }
+        }
+        .Bool => {
+            let bv = Vec.from_fn(vals.len()) { i => vals[i] != 0 }
+            TypedTensor.from_bool(shape, bv.view_of())?
+        }
+        _ => {
+            let fv = Vec.from_fn(vals.len()) { i => vals[i].to_f64() }
+            TypedTensor.from_f64(shape, fv.view_of())?.cast(dt)
+        }
+    }
+}
+
+priv fn pack_f64_to_dtype(shape: [u64], vals: [f64], dt: DType) -> TypedTensor fails { Error } {
+    if dt is .F64 { return TypedTensor.from_f64(shape, vals)? }
+    let t = Tensor.from_vec(shape, Vec.from_fn(vals.len()) { i => vals[i].to_f32() })?
+    TypedTensor.from_tensor(t, dt)
+}
+
+@inline(never)
+priv fn exec_typed_unary_step(mut g: Graph, slot: u64, x: Node, op: Unary) fails { Error } {
+    let out_dt = g.steps[slot].dtype
+    let xtt = read_slot_typed(g, x.slot)?
+    if op is .Relu && xtt.dtype == out_dt {
+        store_typed_step_out(mut g, slot, typed_relu(xtt))
+        return
+    }
+    let shape = g.steps[slot].shape.view_of()
+    if out_dt is .F64 {
+        let xv = xtt.to_f64_vec()
+        let out = Vec.from_fn(xv.len()) { i =>
+            let v = xv[i]
+            match op {
+                .Neg => -v
+                .Square => v * v
+                .Sqrt => v.sqrt()
+                .Exp => v.exp()
+                .Log => v.ln()
+                .Tanh => v.tanh()
+                .Sigmoid => 1.0 / (1.0 + (-v).exp())
+                .Softplus => if v > 20.0 { v } else { (1.0 + v.exp()).ln() }
+                .Relu => if v > 0.0 { v } else { 0.0 }
+                .Positive => if v > 0.0 { 1.0 } else { 0.0 }
+                .Abs => v.abs()
+                .Sign => if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+                .Sin => v.sin()
+                .Cos => v.cos()
+                .Erf => v.erf()
+                .Rsqrt => 1.0 / v.sqrt()
+                .Floor => v.floor()
+                .Ceil => v.ceil()
+                .Round => v.round()
+                .Silu => v / (1.0 + (-v).exp())
+                .Gelu => 0.5 * v * (1.0 + (v * 0.7071067811865475244).erf())
+            }
+        }
+        store_typed_step_out(mut g, slot, TypedTensor.from_f64(shape, out.view_of())?)
+        return
+    }
+    if out_dt is .I64 | .I32 | .I8 | .U8 {
+        let xv = xtt.to_i64_vec()
+        let out = Vec.from_fn(xv.len()) { i =>
+            let v = xv[i]
+            match op {
+                .Neg => v.wrapping_neg()
+                .Abs => if v < 0 { v.wrapping_neg() } else { v }
+                .Square => v.wrapping_mul(v)
+                .Relu => if v > 0 { v } else { 0 }
+                .Sign => if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+                .Floor | .Ceil | .Round => v
+                _ => v
+            }
+        }
+        store_typed_step_out(mut g, slot, pack_i64_to_dtype(shape, out.view_of(), out_dt)?)
+        return
+    }
+    let res_f32 = xtt.to_tensor().unary(op)
+    store_typed_step_out(mut g, slot, TypedTensor.from_tensor(res_f32, out_dt))
+}
+
+@inline(never)
+priv fn exec_typed_binary_step(
+    mut g: Graph,
+    slot: u64,
+    a: Node,
+    b: Node,
+    op: Binary,
+) fails { Error } {
+    if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+        let da = g.steps[a.slot].dtype
+        let db = g.steps[b.slot].dtype
+        if da is .F64 || db is .F64 {
+            exec_typed_cmp_f64(mut g, slot, a, b, op)?
+        } else if !da.is_floating() && !db.is_floating() {
+            exec_typed_cmp_i64(mut g, slot, a, b, op)?
+        } else {
+            exec_typed_cmp_f64(mut g, slot, a, b, op)?
+        }
+        return
+    }
+    let out_dt = g.steps[slot].dtype
+    let att_raw = read_slot_typed(g, a.slot)?
+    let btt_raw = read_slot_typed(g, b.slot)?
+    let att = if att_raw.dtype == out_dt { move att_raw } else { att_raw.cast(out_dt) }
+    let btt = if btt_raw.dtype == out_dt { move btt_raw } else { btt_raw.cast(out_dt) }
+    match op {
+        .Add => { store_typed_step_out(mut g, slot, typed_add(att, btt)?); return }
+        .Sub => { store_typed_step_out(mut g, slot, typed_sub(att, btt)?); return }
+        .Mul => { store_typed_step_out(mut g, slot, typed_mul(att, btt)?); return }
+        .Div => { store_typed_step_out(mut g, slot, typed_div(att, btt)?); return }
+        _ => {}
+    }
+    let s = g.steps[slot]
+    let shape = s.shape.view_of()
+    let n = elements(shape)?
+    let flat = s.left_strides.is_empty()
+    if out_dt is .F64 {
+        let av = att.to_f64_vec()
+        let bv = btt.to_f64_vec()
+        let out = Vec.from_fn(n) { i =>
+            let ia = if flat { i } else { source_index(i, shape, s.left_strides) }
+            let ib = if flat { i } else { source_index(i, shape, s.right_strides) }
+            let x = av[ia]
+            let y = bv[ib]
+            match op {
+                .Pow => x.pow(y)
+                .Min => if x.is_nan() { x } else if y.is_nan() { y } else if x < y { x } else { y }
+                .Max => if x.is_nan() { x } else if y.is_nan() { y } else if x > y { x } else { y }
+                _ => 0.0
+            }
+        }
+        store_typed_step_out(mut g, slot, TypedTensor.from_f64(shape, out.view_of())?)
+        return
+    }
+    if out_dt is .I64 | .I32 | .I8 | .U8 {
+        let av = att.to_i64_vec()
+        let bv = btt.to_i64_vec()
+        let out = Vec.from_fn(n) { i =>
+            let ia = if flat { i } else { source_index(i, shape, s.left_strides) }
+            let ib = if flat { i } else { source_index(i, shape, s.right_strides) }
+            let x = av[ia]
+            let y = bv[ib]
+            match op {
+                .Min => if x < y { x } else { y }
+                .Max => if x > y { x } else { y }
+                .Pow => x.to_f64().pow(y.to_f64()).to_i64()
+                _ => 0
+            }
+        }
+        store_typed_step_out(mut g, slot, pack_i64_to_dtype(shape, out.view_of(), out_dt)?)
+        return
+    }
+    let res_f32 = att.to_tensor().binary(btt.to_tensor(), op)?
+    store_typed_step_out(mut g, slot, TypedTensor.from_tensor(res_f32, out_dt))
+}
+
+@inline(never)
+priv fn exec_typed_reduce_step(
+    mut g: Graph,
+    slot: u64,
+    x: Node,
+    op: Reduction,
+    axis: Option<u64>,
+) fails { Error } {
+    let xtt = read_slot_typed(g, x.slot)?
+    match op {
+        .Sum => { store_typed_step_out(mut g, slot, typed_sum(xtt, axis)?); return }
+        .Mean => { store_typed_step_out(mut g, slot, typed_mean(xtt, axis)?); return }
+        _ => {}
+    }
+    let shape = xtt.shape()
+    let (out_dims, outer, width, inner) = tc_reduce_layout(shape, xtt.numel(), axis)?
+    let out_n = outer * inner
+    let out_dt = g.steps[slot].dtype
+    if xtt.dtype is .I64 | .I32 | .I8 | .U8 | .Bool {
+        let xv = xtt.to_i64_vec()
+        if op is .Argmax | .Argmin {
+            let is_max = op is .Argmax
+            let out_f = Vec.filled(out_n, 0.0f32)
+            for o in 0..outer {
+                let obase = o * width * inner
+                let out_off = o * inner
+                for k in 0..inner {
+                    let best = xv[obase + k]
+                    let best_j: u64 = 0
+                    for j in 1..width {
+                        let v = xv[obase + j * inner + k]
+                        if (is_max && v > best) || (!is_max && v < best) {
+                            best = v
+                            best_j = j
+                        }
+                    }
+                    out_f[out_off + k] = best_j.to_f32()
+                }
+            }
+            g.values[slot] = .Some(Tensor.from_vec(out_dims.view_of(), move out_f)?)
+            clear_typed_value(mut g, slot)
+            return
+        }
+        let out_i = Vec.filled(out_n, 0i64)
+        for o in 0..outer {
+            let obase = o * width * inner
+            let out_off = o * inner
+            for k in 0..inner {
+                let acc = xv[obase + k]
+                for j in 1..width {
+                    let v = xv[obase + j * inner + k]
+                    acc = match op {
+                        .Max => if v > acc { v } else { acc }
+                        .Min => if v < acc { v } else { acc }
+                        .Prod => acc.wrapping_mul(v)
+                        _ => acc
+                    }
+                }
+                out_i[out_off + k] = acc
+            }
+        }
+        store_typed_step_out(mut g, slot, pack_i64_to_dtype(out_dims.view_of(), out_i.view_of(), out_dt)?)
+        return
+    }
+    // Floating non-F32 (F64, F16, BF16, FP8) accumulated in native f64.
+    let xv = xtt.to_f64_vec()
+    if op is .Argmax | .Argmin {
+        let is_max = op is .Argmax
+        let out_f = Vec.filled(out_n, 0.0f32)
+        for o in 0..outer {
+            let obase = o * width * inner
+            let out_off = o * inner
+            for k in 0..inner {
+                let best = xv[obase + k]
+                let best_j: u64 = 0
+                for j in 1..width {
+                    let v = xv[obase + j * inner + k]
+                    if (is_max && v > best) || (!is_max && v < best) {
+                        best = v
+                        best_j = j
+                    }
+                }
+                out_f[out_off + k] = best_j.to_f32()
+            }
+        }
+        g.values[slot] = .Some(Tensor.from_vec(out_dims.view_of(), move out_f)?)
+        clear_typed_value(mut g, slot)
+        return
+    }
+    let out_d = Vec.filled(out_n, 0.0f64)
+    for o in 0..outer {
+        let obase = o * width * inner
+        let out_off = o * inner
+        for k in 0..inner {
+            let acc = xv[obase + k]
+            for j in 1..width {
+                let v = xv[obase + j * inner + k]
+                acc = match op {
+                    .Max => if acc.is_nan() { acc } else if v.is_nan() { v } else if v > acc { v } else { acc }
+                    .Min => if acc.is_nan() { acc } else if v.is_nan() { v } else if v < acc { v } else { acc }
+                    .Prod => acc * v
+                    _ => acc
+                }
+            }
+            out_d[out_off + k] = acc
+        }
+    }
+    store_typed_step_out(mut g, slot, pack_f64_to_dtype(out_dims.view_of(), out_d.view_of(), out_dt)?)
+}
+
+@inline(never)
+priv fn exec_typed_log_softmax_step(mut g: Graph, slot: u64, x: Node, axis: u64) fails { Error } {
+    let xtt = read_slot_typed(g, x.slot)?
+    let out_dt = g.steps[slot].dtype
+    let shape = xtt.shape()
+    let width = axis_width(shape, axis)?
+    let outer = elements(shape[0..axis])?
+    let inner = elements(shape[axis + 1..shape.len()])?
+    let xv = xtt.to_f64_vec()
+    let out = Vec.filled(xv.len(), 0.0f64)
+    for o in 0..outer {
+        let obase = o * width * inner
+        for k in 0..inner {
+            let peak = xv[obase + k]
+            for j in 1..width {
+                let v = xv[obase + j * inner + k]
+                if v > peak { peak = v }
+            }
+            let sum_exp: f64 = 0.0
+            for j in 0..width {
+                sum_exp += (xv[obase + j * inner + k] - peak).exp()
+            }
+            let lse = peak + sum_exp.ln()
+            for j in 0..width {
+                out[obase + j * inner + k] = xv[obase + j * inner + k] - lse
+            }
+        }
+    }
+    store_typed_step_out(mut g, slot, pack_f64_to_dtype(shape, out.view_of(), out_dt)?)
+}
+
+@inline(never)
+priv fn exec_typed_pad_step(
+    mut g: Graph,
+    slot: u64,
+    x: Node,
+    axis: u64,
+    before: u64,
+    after: u64,
+    mode: PadMode,
+) fails { Error } {
+    let xtt = read_slot_typed(g, x.slot)?
+    let dt = g.steps[slot].dtype
+    let esz = dt.byte_size()
+    let (out_dims, outer, src_axis, inner) = pad_axis_layout(xtt.shape(), axis, before, after, mode)?
+    let out_axis = src_axis + before + after
+    let out_n = elements(out_dims.view_of())?
+    let out_bytes = Vec.filled(out_n * esz, 0u8)
+    let fill_bytes = match mode {
+        .Constant(c) => TypedTensor.from_tensor(Tensor.scalar(c), dt).bytes
+        _ => Vec.filled(esz, 0u8)
+    }
+    let src_stride = src_axis * inner
+    let dst_stride = out_axis * inner
+    for o in 0..outer {
+        let sb = o * src_stride
+        let db = o * dst_stride
+        for j in 0..out_axis {
+            let d_row = db + j * inner
+            let in_src = j >= before && j < before + src_axis
+            if !in_src && (mode is .Constant(_)) {
+                for k in 0..inner {
+                    typed_elem_copy(fill_bytes.view_of(), 0, mut out_bytes.view_of_mut(), d_row + k, esz)
+                }
+            } else {
+                let sj = if in_src { j - before } else { pad_source_index(j, src_axis, before, mode) }
+                let s_row = sb + sj * inner
+                for k in 0..inner {
+                    typed_elem_copy(xtt.bytes.view_of(), s_row + k, mut out_bytes.view_of_mut(), d_row + k, esz)
+                }
+            }
+        }
+    }
+    store_typed_step_out(mut g, slot, TypedTensor { dims: out_dims, dtype: dt, bytes: out_bytes })
+}
+
+@inline(never)
 priv fn exec_typed_gather_index(mut g: Graph, slot: u64) fails { Error } {
     let s = g.steps[slot]
+    let out_dt = s.dtype
     match s.op {
         .Gather(src, index, axis) => {
             let idx_vals = read_slot_i64_indices(g, index.slot)?
             let (_, outer, src_axis, idx_axis, inner) =
                 gather_layout(g.steps[src.slot].shape, g.steps[index.slot].shape, axis)?
+            if out_dt != .F32 {
+                let stt = read_slot_typed(g, src.slot)?
+                let esz = out_dt.byte_size()
+                let out_n = outer * idx_axis * inner
+                let out_bytes = Vec.filled(out_n * esz, 0u8)
+                for o in 0..outer {
+                    for j in 0..idx_axis {
+                        for k in 0..inner {
+                            let di = (o * idx_axis + j) * inner + k
+                            let iv = idx_vals[di]
+                            if iv < 0 || iv.to_u64() >= src_axis {
+                                fail .OutOfBounds { axis, index: iv.to_u64() }
+                            }
+                            let si = (o * src_axis + iv.to_u64()) * inner + k
+                            typed_elem_copy(stt.bytes.view_of(), si, mut out_bytes.view_of_mut(), di, esz)
+                        }
+                    }
+                }
+                store_typed_step_out(mut g, slot, TypedTensor { dims: s.shape.clone(), dtype: out_dt, bytes: out_bytes })
+                return
+            }
             let dst = take_buf(mut g, slot)?
             let outcome = try gather_axis_i64_into(
                 value_at_slot(g.values, src.slot)?.data(),
@@ -1499,6 +2143,46 @@ priv fn exec_typed_gather_index(mut g: Graph, slot: u64) fails { Error } {
             let (_, outer, dst_axis, idx_axis, inner) = scatter_add_layout(
                 g.steps[dst_n.slot].shape, g.steps[index.slot].shape, g.steps[src.slot].shape, axis,
             )?
+            if out_dt != .F32 {
+                let dtt = read_slot_typed(g, dst_n.slot)?.cast(out_dt)
+                let stt = read_slot_typed(g, src.slot)?.cast(out_dt)
+                if out_dt.is_integer() {
+                    let acc = dtt.to_i64_vec()
+                    let sv = stt.to_i64_vec()
+                    for o in 0..outer {
+                        for j in 0..idx_axis {
+                            for k in 0..inner {
+                                let si = (o * idx_axis + j) * inner + k
+                                let iv = idx_vals[si]
+                                if iv < 0 || iv.to_u64() >= dst_axis {
+                                    fail .OutOfBounds { axis, index: iv.to_u64() }
+                                }
+                                let di = (o * dst_axis + iv.to_u64()) * inner + k
+                                acc[di] = acc[di].wrapping_add(sv[si])
+                            }
+                        }
+                    }
+                    store_typed_step_out(mut g, slot, pack_i64_to_dtype(s.shape.view_of(), acc.view_of(), out_dt)?)
+                } else {
+                    let acc = dtt.to_f64_vec()
+                    let sv = stt.to_f64_vec()
+                    for o in 0..outer {
+                        for j in 0..idx_axis {
+                            for k in 0..inner {
+                                let si = (o * idx_axis + j) * inner + k
+                                let iv = idx_vals[si]
+                                if iv < 0 || iv.to_u64() >= dst_axis {
+                                    fail .OutOfBounds { axis, index: iv.to_u64() }
+                                }
+                                let di = (o * dst_axis + iv.to_u64()) * inner + k
+                                acc[di] += sv[si]
+                            }
+                        }
+                    }
+                    store_typed_step_out(mut g, slot, pack_f64_to_dtype(s.shape.view_of(), acc.view_of(), out_dt)?)
+                }
+                return
+            }
             let dst = take_buf(mut g, slot)?
             let outcome = try scatter_add_i64_into(
                 value_at_slot(g.values, dst_n.slot)?.data(),
@@ -1513,6 +2197,27 @@ priv fn exec_typed_gather_index(mut g: Graph, slot: u64) fails { Error } {
             let idx_vals = read_slot_i64_indices(g, indices.slot)?
             let (_, outer, src_axis, idx_n, inner) =
                 index_select_layout(g.steps[src.slot].shape, g.steps[indices.slot].shape, axis)?
+            if out_dt != .F32 {
+                let stt = read_slot_typed(g, src.slot)?
+                let esz = out_dt.byte_size()
+                let out_n = outer * idx_n * inner
+                let out_bytes = Vec.filled(out_n * esz, 0u8)
+                for o in 0..outer {
+                    for j in 0..idx_n {
+                        let iv = idx_vals[j]
+                        if iv < 0 || iv.to_u64() >= src_axis {
+                            fail .OutOfBounds { axis, index: iv.to_u64() }
+                        }
+                        let s_row = (o * src_axis + iv.to_u64()) * inner
+                        let d_row = (o * idx_n + j) * inner
+                        for k in 0..inner {
+                            typed_elem_copy(stt.bytes.view_of(), s_row + k, mut out_bytes.view_of_mut(), d_row + k, esz)
+                        }
+                    }
+                }
+                store_typed_step_out(mut g, slot, TypedTensor { dims: s.shape.clone(), dtype: out_dt, bytes: out_bytes })
+                return
+            }
             let dst = take_buf(mut g, slot)?
             let outcome = try index_select_i64_into(
                 value_at_slot(g.values, src.slot)?.data(),
@@ -1526,6 +2231,42 @@ priv fn exec_typed_gather_index(mut g: Graph, slot: u64) fails { Error } {
             let (_, outer, dst_axis, idx_n, inner) = index_add_layout(
                 g.steps[dst_n.slot].shape, g.steps[indices.slot].shape, g.steps[src.slot].shape, axis,
             )?
+            if out_dt != .F32 {
+                let dtt = read_slot_typed(g, dst_n.slot)?.cast(out_dt)
+                let stt = read_slot_typed(g, src.slot)?.cast(out_dt)
+                if out_dt.is_integer() {
+                    let acc = dtt.to_i64_vec()
+                    let sv = stt.to_i64_vec()
+                    for o in 0..outer {
+                        for j in 0..idx_n {
+                            let iv = idx_vals[j]
+                            if iv < 0 || iv.to_u64() >= dst_axis {
+                                fail .OutOfBounds { axis, index: iv.to_u64() }
+                            }
+                            let d_row = (o * dst_axis + iv.to_u64()) * inner
+                            let s_row = (o * idx_n + j) * inner
+                            for k in 0..inner { acc[d_row + k] = acc[d_row + k].wrapping_add(sv[s_row + k]) }
+                        }
+                    }
+                    store_typed_step_out(mut g, slot, pack_i64_to_dtype(s.shape.view_of(), acc.view_of(), out_dt)?)
+                } else {
+                    let acc = dtt.to_f64_vec()
+                    let sv = stt.to_f64_vec()
+                    for o in 0..outer {
+                        for j in 0..idx_n {
+                            let iv = idx_vals[j]
+                            if iv < 0 || iv.to_u64() >= dst_axis {
+                                fail .OutOfBounds { axis, index: iv.to_u64() }
+                            }
+                            let d_row = (o * dst_axis + iv.to_u64()) * inner
+                            let s_row = (o * idx_n + j) * inner
+                            for k in 0..inner { acc[d_row + k] += sv[s_row + k] }
+                        }
+                    }
+                    store_typed_step_out(mut g, slot, pack_f64_to_dtype(s.shape.view_of(), acc.view_of(), out_dt)?)
+                }
+                return
+            }
             let dst = take_buf(mut g, slot)?
             let outcome = try index_add_i64_into(
                 value_at_slot(g.values, dst_n.slot)?.data(),
@@ -1759,6 +2500,27 @@ priv fn exec_extended_step(mut g: Graph, slot: u64) needs { blas.Blas } fails { 
         .Scan(id) => exec_scan_step(mut g, slot, id)?
         .ScanBwd(id) => exec_scan_bwd_step(mut g, slot, id)?
         .ScanJvp(id) => exec_scan_jvp_step(mut g, slot, id)?
+        .PagedAttn(id) => exec_paged_attn_step(mut g, slot, id)?
+        .FlashAttnVarlen(id) => exec_flash_attn_varlen_step(mut g, slot, id)?
+        .Custom(id) => exec_custom_step(mut g, slot, id)?
+        .RandUniform(s_n, c_n) => {
+            let seed_u64: u64 = if g.steps[s_n.slot].dtype is .I64 {
+                read_slot_i64_indices(g, s_n.slot)?[0].to_u64()
+            } else {
+                value_at_slot(g.values, s_n.slot)?.item()?.to_bits().to_u64()
+            }
+            let counter_u64: u64 = if c_n.slot < g.rng_u64_by_slot.len()
+                && g.rng_u64_by_slot[c_n.slot] is .Some(v) {
+                v
+            } else if g.steps[c_n.slot].dtype is .I64 {
+                read_slot_i64_indices(g, c_n.slot)?[0].to_u64()
+            } else {
+                value_at_slot(g.values, c_n.slot)?.item()?.to_bits().to_u64()
+            }
+            let dst = take_buf(mut g, slot)?
+            rand_uniform_u64_into(seed_u64, counter_u64, mut dst.values.view_of_mut())
+            g.values[slot] = .Some(move dst)
+        }
         .Gather(_, _, _) | .ScatterAdd(_, _, _, _)
         | .IndexSelect(_, _, _) | .IndexAdd(_, _, _, _) => {
             exec_typed_gather_index(mut g, slot)?
@@ -1773,8 +2535,8 @@ priv fn exec_extended_step(mut g: Graph, slot: u64) needs { blas.Blas } fails { 
             }
             let out_dt = g.steps[slot].dtype
             if out_dt != .F32 {
-                let att = read_slot_typed(g, a.slot)?
-                let btt = read_slot_typed(g, b.slot)?
+                let att = read_slot_typed(g, a.slot)?.cast(out_dt)
+                let btt = read_slot_typed(g, b.slot)?.cast(out_dt)
                 let esz = out_dt.byte_size()
                 let out_bytes = Vec.filled(mask.len() * esz, 0u8)
                 for i in 0..mask.len() {
@@ -1792,15 +2554,92 @@ priv fn exec_extended_step(mut g: Graph, slot: u64) needs { blas.Blas } fails { 
             }
             g.values[slot] = .Some(move dst)
         }
-        .Binary(a, b, bop) => {
-            if g.steps[a.slot].dtype is .F64 || g.steps[b.slot].dtype is .F64 {
-                exec_typed_cmp_f64(mut g, slot, a, b, bop)?
-            } else if g.steps[a.slot].dtype is .I64 | .I32 | .Bool
-                || g.steps[b.slot].dtype is .I64 | .I32 | .Bool {
-                exec_typed_cmp_i64(mut g, slot, a, b, bop)?
+        .Unary(x, uop) => {
+            if g.steps[slot].dtype != .F32 || g.steps[x.slot].dtype != .F32 {
+                exec_typed_unary_step(mut g, slot, x, uop)?
             } else {
                 exec_default_step(mut g, slot)?
             }
+        }
+        .Binary(a, b, bop) => {
+            exec_typed_binary_step(mut g, slot, a, b, bop)?
+        }
+        .Matmul(a, b) => {
+            let out_dt = g.steps[slot].dtype
+            let att_raw = read_slot_typed(g, a.slot)?
+            let btt_raw = read_slot_typed(g, b.slot)?
+            let att = if att_raw.dtype == out_dt { move att_raw } else { att_raw.cast(out_dt) }
+            let btt = if btt_raw.dtype == out_dt { move btt_raw } else { btt_raw.cast(out_dt) }
+            store_typed_step_out(mut g, slot, typed_matmul(att, btt)?)
+        }
+        .Reduce(x, rop, axis) => {
+            exec_typed_reduce_step(mut g, slot, x, rop, axis)?
+        }
+        .LogSoftmax(x, axis) => {
+            exec_typed_log_softmax_step(mut g, slot, x, axis)?
+        }
+        .Pad(x, axis, before, after, mode) => {
+            exec_typed_pad_step(mut g, slot, x, axis, before, after, mode)?
+        }
+        .TopKIndices(x, axis, k, order) => {
+            let xtt = read_slot_typed(g, x.slot)?
+            let shape = xtt.shape()
+            let (out_dims, outer, axis_len, inner) = topk_layout(shape, axis, k)?
+            let dst = take_buf(mut g, slot)?
+            let dm = dst.values.view_of_mut()
+            let descending = order is .Largest
+            if xtt.dtype.is_integer() {
+                let xv = xtt.to_i64_vec()
+                for o in 0..outer {
+                    let obase = o * axis_len * inner
+                    let dbase = o * k * inner
+                    for i_in in 0..inner {
+                        let idxs = Vec.from_fn(axis_len) { j => j }
+                        for p in 0..k {
+                            let best_p = p
+                            let best_v = xv[obase + idxs[p] * inner + i_in]
+                            for q in p + 1..axis_len {
+                                let cand = xv[obase + idxs[q] * inner + i_in]
+                                let better = if descending {
+                                    cand > best_v || (cand == best_v && idxs[q] < idxs[best_p])
+                                } else {
+                                    cand < best_v || (cand == best_v && idxs[q] < idxs[best_p])
+                                }
+                                if better { best_p = q; best_v = cand }
+                            }
+                            if best_p != p { idxs.swap(p, best_p) }
+                            dm[dbase + p * inner + i_in] = idxs[p].to_f32()
+                        }
+                    }
+                }
+            } else {
+                let xv = xtt.to_f64_vec()
+                for o in 0..outer {
+                    let obase = o * axis_len * inner
+                    let dbase = o * k * inner
+                    for i_in in 0..inner {
+                        let idxs = Vec.from_fn(axis_len) { j => j }
+                        for p in 0..k {
+                            let best_p = p
+                            let best_v = xv[obase + idxs[p] * inner + i_in]
+                            for q in p + 1..axis_len {
+                                let cand = xv[obase + idxs[q] * inner + i_in]
+                                let better = if descending {
+                                    cand > best_v || (cand == best_v && idxs[q] < idxs[best_p])
+                                } else {
+                                    cand < best_v || (cand == best_v && idxs[q] < idxs[best_p])
+                                }
+                                if better { best_p = q; best_v = cand }
+                            }
+                            if best_p != p { idxs.swap(p, best_p) }
+                            dm[dbase + p * inner + i_in] = idxs[p].to_f32()
+                        }
+                    }
+                }
+            }
+            let _ = out_dims
+            g.values[slot] = .Some(move dst)
+            clear_typed_value(mut g, slot)
         }
         .Reshape(_) | .Broadcast(_) | .Permute(_) | .Slice { .. } | .Concat(_, _, _) => {
             if g.steps[slot].dtype != .F32 {

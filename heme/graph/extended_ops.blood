@@ -1,0 +1,2403 @@
+/// Extended first-class Graph operations: `Op.PagedAttn`, `Op.FlashAttnVarlen`, `Op.Custom`
+/// (with pluggable host callbacks + custom VJP/JVP/STE), extended linalg (`lu`, `det`, `pinv`,
+/// `cholesky_solve`, `norm`/`vector_norm`, `diag`, `diagonal`, `trace`, `outer`, `kron`),
+/// differentiable `stft`/`istft`, complex graph ops, `unique`/`nonzero`/`argwhere`, native
+/// integer bitwise ops, quantized linear projections, and fast `cumsum_fast`/`cumprod_fast`/
+/// `searchsorted_fast`/runtime-mask-safe ops.
+namespace heme
+
+// --- Quantized linear / transposed matmul convenience helpers ---
+
+/// Compressed transposed quantized projection `Y = x @ dequant(qweight)^T` supporting
+/// `QuantizedTensor`, `GroupQuantizedTensor` (GPTQ/AWQ), `Nf4QuantizedTensor` (QLoRA),
+/// and GGML `Q4_0`/`Q8_0` weights stored as `[out_features, in_features]` without dense materialization.
+pub fn Graph.quantized_matmul_transposed(
+    mut g: Graph,
+    x: Node,
+    qweight: Node,
+) -> Node fails { Error } {
+    quantized_matmul_node(mut g, x, qweight, true)?
+}
+
+/// Compressed quantized linear layer `Y = x @ dequant(qweight)^T (+ bias)` for `[out_features, in_features]`
+/// quantized weights (`QuantizedTensor`, `GroupQuantizedTensor`, `Nf4QuantizedTensor`, `Q4_0`, `Q8_0`).
+pub fn Graph.quantized_linear(
+    mut g: Graph,
+    x: Node,
+    qweight: Node,
+    bias: Option<Node>,
+) -> Node fails { Error } {
+    let y = quantized_matmul_node(mut g, x, qweight, true)?
+    if bias is .Some(b) { g.add(y, b)? } else { y }
+}
+
+// --- First-class `Op.Custom` (pluggable `CustomOpHost` service + `CustomOpRegistry` + built-ins + STE) ---
+
+/// Pluggable pure-Blood service for executing user-defined `Op.Custom` nodes and custom
+/// VJP/JVP/hook callbacks while keeping `Graph` fully `Storable` and `Portable`.
+pub service CustomOpHost {
+    /// Evaluates a single- or multi-output `Tensor` custom op (`outs[0]` = primary, `outs[1..]` = aux).
+    fn eval(name: str, inputs: [Tensor], f32_attrs: [f32], i64_attrs: [i64]) -> Vec<Tensor> from {} fails { Error }
+    /// Evaluates a multi-dtype `TypedTensor` custom op preserving exact element `DType`.
+    fn eval_typed(name: str, inputs: [TypedTensor], f32_attrs: [f32], i64_attrs: [i64]) -> TypedTensor from {} fails { Error }
+    /// Computes host-level numerical VJP `[d_input_i]` for a `CustomDiffMode.HostVjp` custom op.
+    fn host_vjp(name: str, inputs: [Tensor], output: Tensor, dy: Tensor, f32_attrs: [f32], i64_attrs: [i64]) -> Vec<Option<Tensor>> from {} fails { Error }
+    /// Builds graph-level VJP expressions `[d_input_i]` for a `CustomDiffMode.GraphVjp` custom op.
+    fn graph_vjp(name: str, mut g: Graph, inputs: [Node], output: Node, dy: Node) -> Vec<Option<Node>> from {} fails { Error }
+    /// Builds graph-level JVP tangent expression for a user-defined `Op.Custom` node.
+    fn graph_jvp(name: str, mut g: Graph, inputs: [Node], d_inputs: [Option<Node>], output: Node) -> Option<Node> from {} fails { Error }
+    /// Transforms a gradient `Node` for a `GradHook.Named` backward hook.
+    fn grad_hook(name: str, mut g: Graph, node: Node, dy: Node) -> Node from {} fails { Error }
+}
+
+/// Default `CustomOpHost` layer returning `.UnsupportedOp` for unknown user custom ops.
+pub layer CustomOpHost.Default: CustomOpHost {
+    fn eval(_name: str, _inputs: [Tensor], _f32_attrs: [f32], _i64_attrs: [i64]) -> Vec<Tensor> fails { Error } {
+        fail .UnsupportedOp
+    }
+    fn eval_typed(_name: str, _inputs: [TypedTensor], _f32_attrs: [f32], _i64_attrs: [i64]) -> TypedTensor fails { Error } {
+        fail .UnsupportedOp
+    }
+    fn host_vjp(_name: str, _inputs: [Tensor], _output: Tensor, _dy: Tensor, _f32_attrs: [f32], _i64_attrs: [i64]) -> Vec<Option<Tensor>> fails { Error } {
+        fail .UnsupportedOp
+    }
+    fn graph_vjp(_name: str, mut _g: Graph, _inputs: [Node], _output: Node, _dy: Node) -> Vec<Option<Node>> fails { Error } {
+        fail .UnsupportedOp
+    }
+    fn graph_jvp(_name: str, mut _g: Graph, _inputs: [Node], _d_inputs: [Option<Node>], _output: Node) -> Option<Node> fails { Error } {
+        .None
+    }
+    fn grad_hook(_name: str, mut _g: Graph, _node: Node, dy: Node) -> Node fails { Error } {
+        dy
+    }
+}
+
+priv fn record_builtin_custom(
+    mut g: Graph,
+    name: str,
+    inputs: [Node],
+    out_shape: [u64],
+    out_dtype: DType,
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+    diff_mode: CustomDiffMode,
+    builtin: CustomBuiltin,
+    typed: bool,
+) -> Node fails { Error } {
+    let _ = elements(out_shape)?
+    let any_tracked = false
+    for inp in inputs {
+        let st = g.step(inp)?
+        if st.tracked { any_tracked = true }
+    }
+    let tracked = any_tracked && out_dtype.is_floating() && !(diff_mode is .None)
+    let id = g.custom_ops.len()
+    g.custom_ops.push(CustomOpSpec {
+        name: name.clone(),
+        inputs: inputs.to_vec(),
+        f32_attrs: f32_attrs.to_vec(),
+        i64_attrs: i64_attrs.to_vec(),
+        diff_mode,
+        builtin,
+        typed,
+        multi_output: false,
+    })
+    expression_typed(mut g, .Custom(id), out_shape.to_vec(), out_dtype, tracked)
+}
+
+priv fn record_builtin_custom_multi(
+    mut g: Graph,
+    name: str,
+    inputs: [Node],
+    out_shapes: [Vec<u64>],
+    out_dtypes: [DType],
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+    diff_mode: CustomDiffMode,
+    builtin: CustomBuiltin,
+) -> Vec<Node> fails { Error } {
+    if out_shapes.is_empty() || out_shapes.len() != out_dtypes.len() { fail .InvalidHyperparameter }
+    for sh in out_shapes { let _ = elements(sh.view_of())? }
+    let any_tracked = false
+    for inp in inputs {
+        let st = g.step(inp)?
+        if st.tracked { any_tracked = true }
+    }
+    let tracked = any_tracked && !(diff_mode is .None)
+    let id = g.custom_ops.len()
+    g.custom_ops.push(CustomOpSpec {
+        name: name.clone(),
+        inputs: inputs.to_vec(),
+        f32_attrs: f32_attrs.to_vec(),
+        i64_attrs: i64_attrs.to_vec(),
+        diff_mode,
+        builtin,
+        typed: false,
+        multi_output: true,
+    })
+    let primary = expression_typed(
+        mut g,
+        .Custom(id),
+        out_shapes[0].clone(),
+        out_dtypes[0],
+        tracked && out_dtypes[0].is_floating(),
+    )
+    let outs: Vec<Node> = Vec.with_capacity(out_shapes.len())
+    outs.push(primary)
+    for k in 1..out_shapes.len() {
+        let aux = emit_aux_output(
+            mut g,
+            primary,
+            k - 1,
+            out_shapes[k].clone(),
+            out_dtypes[k],
+            tracked && out_dtypes[k].is_floating(),
+        )
+        outs.push(aux)
+    }
+    outs
+}
+
+/// Records a first-class user `Op.Custom` node dispatched at execution/differentiation time to
+/// `CustomOpHost` (via `forward_with_custom`/`vjp_with_custom`/`jvp_with_custom`) or GPU `HE_CUSTOM`.
+pub fn Graph.custom_op(
+    mut g: Graph,
+    name: str,
+    inputs: [Node],
+    out_shape: [u64],
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+    diff_mode: CustomDiffMode,
+) -> Node fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    record_builtin_custom(
+        mut g, name, inputs, out_shape, .F32, f32_attrs, i64_attrs, diff_mode, .User, false,
+    )?
+}
+
+/// Records a multi-output user `Op.Custom` node returning `[primary, aux_0, ...]`.
+pub fn Graph.custom_op_multi(
+    mut g: Graph,
+    name: str,
+    inputs: [Node],
+    out_shapes: [Vec<u64>],
+    out_dtypes: [DType],
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+    diff_mode: CustomDiffMode,
+) -> Vec<Node> fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    record_builtin_custom_multi(
+        mut g, name, inputs, out_shapes, out_dtypes, f32_attrs, i64_attrs, diff_mode, .User,
+    )?
+}
+
+/// Records a multi-dtype user `Op.Custom` node preserving exact `TypedTensor` execution.
+pub fn Graph.custom_op_typed(
+    mut g: Graph,
+    name: str,
+    inputs: [Node],
+    out_shape: [u64],
+    out_dtype: DType,
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+    diff_mode: CustomDiffMode,
+) -> Node fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    record_builtin_custom(
+        mut g, name, inputs, out_shape, out_dtype, f32_attrs, i64_attrs, diff_mode, .User, true,
+    )?
+}
+
+/// Convenience Straight-Through Estimator (STE) custom op: runs host `name` forward and passes
+/// `dy`/`dx` unchanged in VJP and JVP (works with standard `Graph.backward` and `Graph.jvp`).
+pub fn Graph.custom_op_ste(
+    mut g: Graph,
+    name: str,
+    x: Node,
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    g.custom_op(name, [x], shape.view_of(), f32_attrs, i64_attrs, .Ste)?
+}
+
+priv fn store_custom_multi_outs(mut g: Graph, slot: u64, outs: [Tensor]) fails { Error } {
+    if outs.is_empty() { fail .IncompatibleShapes }
+    if !outs[0].shape().eq(g.steps[slot].shape.view_of()) { fail .IncompatibleShapes }
+    let primary_dt = g.steps[slot].dtype
+    if primary_dt != .F32 {
+        store_typed_step_out(mut g, slot, TypedTensor.from_tensor(outs[0], primary_dt))
+    } else {
+        g.values[slot] = .Some(outs[0].clone())
+    }
+    let aux_len: u64 = if outs.len() > 1 { outs.len() - 1 } else { 0 }
+    let aux_t: Vec<Tensor> = Vec.with_capacity(aux_len)
+    let aux_tt: Vec<Option<TypedTensor>> = Vec.with_capacity(aux_len)
+    for k in 1..outs.len() {
+        let t_k = outs[k].clone()
+        let aux_dt: DType = if slot < g.aux_nodes.len() && (k - 1) < g.aux_nodes[slot].len() {
+            g.steps[g.aux_nodes[slot][k - 1].slot].dtype
+        } else {
+            .F32
+        }
+        if aux_dt != .F32 {
+            aux_tt.push(.Some(TypedTensor.from_tensor(t_k, aux_dt)))
+        } else {
+            aux_tt.push(.None)
+        }
+        aux_t.push(move t_k)
+    }
+    set_aux_outputs(mut g, slot, move aux_t)
+    set_aux_typed_outputs(mut g, slot, move aux_tt)
+}
+
+priv fn exec_custom_builtin(mut g: Graph, slot: u64, cid: u64) fails { Error } {
+    let sp = g.custom_ops[cid]
+    let f32_attrs = sp.f32_attrs.clone()
+    let i64_attrs = sp.i64_attrs.clone()
+    let inputs = sp.inputs.clone()
+    let kind = sp.builtin
+    if sp.typed {
+        let t_ins: Vec<TypedTensor> = Vec.with_capacity(inputs.len())
+        for inp in inputs { t_ins.push(read_slot_typed(g, inp.slot)?) }
+        let out_tt = match kind {
+            .BitwiseBinary => bitwise_binary_exec(t_ins.view_of(), i64_attrs.view_of())?
+            .BitwiseNot => bitwise_not_exec(t_ins.view_of())?
+            .SearchsortedFast => searchsorted_fast_exec(t_ins.view_of(), i64_attrs.view_of())?
+            _ => fail .UnsupportedOp
+        }
+        if !out_tt.shape().eq(g.steps[slot].shape.view_of()) { fail .IncompatibleShapes }
+        store_typed_step_out(mut g, slot, move out_tt)
+        return
+    }
+    let ins: Vec<Tensor> = Vec.with_capacity(inputs.len())
+    for inp in inputs { ins.push(value_at_slot(g.values, inp.slot)?.to_owned()) }
+    match kind {
+        .Unique => store_custom_multi_outs(mut g, slot, unique_exec(ins.view_of())?.view_of())?
+        .Nonzero => store_custom_multi_outs(mut g, slot, nonzero_exec(ins.view_of())?.view_of())?
+        .MaskedSelectPadded => {
+            store_custom_multi_outs(mut g, slot, masked_select_padded_exec(ins.view_of())?.view_of())?
+        }
+        .MaskedSelectPaddedBwd => {
+            let out_t = masked_select_padded_bwd_exec(ins.view_of())?
+            g.values[slot] = .Some(move out_t)
+        }
+        .CumsumFast => {
+            let out_t = cumsum_fast_exec(ins.view_of(), i64_attrs.view_of())?
+            g.values[slot] = .Some(move out_t)
+        }
+        .CumprodFast => {
+            let out_t = cumprod_fast_exec(ins.view_of(), i64_attrs.view_of())?
+            g.values[slot] = .Some(move out_t)
+        }
+        .CumprodFastBwd => {
+            let out_t = cumprod_fast_bwd_exec(ins.view_of(), i64_attrs.view_of())?
+            g.values[slot] = .Some(move out_t)
+        }
+        .CumprodFastJvp => {
+            let out_t = cumprod_fast_jvp_exec(ins.view_of(), i64_attrs.view_of())?
+            g.values[slot] = .Some(move out_t)
+        }
+        .PagedAttnBwd => {
+            let outs = paged_attn_bwd_exec(ins.view_of(), f32_attrs.view_of(), i64_attrs.view_of())?
+            store_custom_multi_outs(mut g, slot, outs.view_of())?
+        }
+        .PagedAttnJvp => {
+            let out_t = paged_attn_jvp_exec(ins.view_of(), f32_attrs.view_of(), i64_attrs.view_of())?
+            g.values[slot] = .Some(move out_t)
+        }
+        .FlashAttnVarlenBwd => {
+            let outs = flash_attn_varlen_bwd_exec(ins.view_of(), f32_attrs.view_of(), i64_attrs.view_of())?
+            store_custom_multi_outs(mut g, slot, outs.view_of())?
+        }
+        .FlashAttnVarlenJvp => {
+            let out_t = flash_attn_varlen_jvp_exec(ins.view_of(), f32_attrs.view_of(), i64_attrs.view_of())?
+            g.values[slot] = .Some(move out_t)
+        }
+        _ => fail .UnsupportedOp
+    }
+}
+
+@inline(never)
+priv fn exec_custom_step(mut g: Graph, slot: u64, cid: u64) fails { Error } {
+    let kind = g.custom_ops[cid].builtin
+    if kind is .User | .HostVjpTrampoline {
+        fail .UnsupportedOp
+    }
+    exec_custom_builtin(mut g, slot, cid)?
+}
+
+@inline(never)
+priv fn exec_custom_step_with_host(
+    mut g: Graph,
+    slot: u64,
+    cid: u64,
+) needs { CustomOpHost } fails { Error } {
+    let sp = g.custom_ops[cid]
+    let kind = sp.builtin
+    if !(kind is .User | .HostVjpTrampoline) {
+        exec_custom_builtin(mut g, slot, cid)?
+        return
+    }
+    let name = sp.name.clone()
+    let f32_attrs = sp.f32_attrs.clone()
+    let i64_attrs = sp.i64_attrs.clone()
+    let inputs = sp.inputs.clone()
+    if kind is .HostVjpTrampoline {
+        let n_orig = i64_attrs[1].to_u64()
+        let n_tracked = if slot < g.aux_nodes.len() { g.aux_nodes[slot].len() + 1 } else { 1 }
+        let orig_inputs: Vec<Tensor> = Vec.with_capacity(n_orig)
+        for k in 0..n_orig {
+            orig_inputs.push(value_at_slot(g.values, inputs[k].slot)?.to_owned())
+        }
+        let y_t = value_at_slot(g.values, inputs[n_orig].slot)?.to_owned()
+        let dy_t = value_at_slot(g.values, inputs[n_orig + 1].slot)?.to_owned()
+        let orig_i64 = i64_attrs[2 + n_tracked..i64_attrs.len()]
+        let grads = CustomOpHost.host_vjp(
+            name, orig_inputs.view_of(), y_t, dy_t, f32_attrs.view_of(), orig_i64,
+        )?
+        let out_list: Vec<Tensor> = Vec.with_capacity(n_tracked)
+        for m in 0..n_tracked {
+            let pos = i64_attrs[2 + m].to_u64()
+            let g_t = if pos < grads.len() && grads[pos] is .Some(gt) {
+                gt.clone()
+            } else {
+                Tensor.zeros(orig_inputs[pos].shape())?
+            }
+            out_list.push(move g_t)
+        }
+        store_custom_multi_outs(mut g, slot, out_list.view_of())?
+        return
+    }
+    if sp.typed {
+        let t_ins: Vec<TypedTensor> = Vec.with_capacity(inputs.len())
+        for inp in inputs { t_ins.push(read_slot_typed(g, inp.slot)?) }
+        let out_tt = CustomOpHost.eval_typed(name, t_ins.view_of(), f32_attrs.view_of(), i64_attrs.view_of())?
+        if !out_tt.shape().eq(g.steps[slot].shape.view_of()) { fail .IncompatibleShapes }
+        store_typed_step_out(mut g, slot, move out_tt)
+        return
+    }
+    let ins: Vec<Tensor> = Vec.with_capacity(inputs.len())
+    for inp in inputs { ins.push(value_at_slot(g.values, inp.slot)?.to_owned()) }
+    let outs = CustomOpHost.eval(name, ins.view_of(), f32_attrs.view_of(), i64_attrs.view_of())?
+    store_custom_multi_outs(mut g, slot, outs.view_of())?
+}
+
+/// Evaluates all steps in `g`, dispatching user `Op.Custom` nodes to the provided `CustomOpHost` layer.
+pub fn Graph.forward_with_custom(mut g: Graph) needs { CustomOpHost } fails { Error } {
+    let count = g.steps.len()
+    g.ready = 0
+    provide { blas.Ref, DenseGemm } {
+        for i in 0..count {
+            let op = g.steps[i].op
+            if is_leaf_like(op) { continue }
+            if op is .Custom(cid) {
+                exec_custom_step_with_host(mut g, i, cid)?
+            } else if step_needs_typed_exec(g.steps.view_of(), i) {
+                exec_extended_step(mut g, i)?
+            } else {
+                exec_default_step(mut g, i)?
+            }
+        }
+    }
+    g.ready = count
+}
+
+/// Computes `J(output)^T seed` while resolving `CustomDiffMode.GraphVjp` ops and `GradHook.Named` hooks
+/// through the provided `CustomOpHost` layer.
+pub fn Graph.vjp_with_custom(
+    mut g: Graph,
+    output: Node,
+    seed: Node,
+) -> Gradients needs { CustomOpHost } fails { Error } {
+    if !g.shape(output)?.eq(g.shape(seed)?) { fail .IncompatibleShapes }
+    if !g.steps[output.slot].tracked { fail .NoGradient }
+    let n = output.slot + 1
+    let d = Gradients { entries: Vec.filled(n, .None) }
+    d.entries[output.slot] = .Some((output, seed))
+    for j in 0..n {
+        let i = n - 1 - j
+        let op = g.steps[i].op
+        if d.entries[i] is .Some(pair) {
+            let dy_eff = apply_grad_hooks_with_host(mut g, pair.0, pair.1)?
+            if dy_eff != pair.1 { d.entries[i] = .Some((pair.0, dy_eff)) }
+            if op is .Custom(cid) && g.custom_ops[cid].builtin is .User && g.custom_ops[cid].diff_mode is .GraphVjp {
+                let name = g.custom_ops[cid].name.clone()
+                let inputs = g.custom_ops[cid].inputs.clone()
+                let d_ins = CustomOpHost.graph_vjp(name, mut g, inputs.view_of(), pair.0, dy_eff)?
+                let lim = std.num.min(inputs.len(), d_ins.len())
+                for k in 0..lim {
+                    if d_ins[k] is .Some(dx) && g.steps[inputs[k].slot].tracked {
+                        accumulate(mut g, mut d, inputs[k], dx)?
+                    }
+                }
+            } else {
+                propagate(mut g, mut d, pair.0, dy_eff, op)?
+            }
+        } else if i < d.aux_touched.len() && d.aux_touched[i] {
+            propagate_multi_no_primary(mut g, mut d, g.steps[i].node, op)?
+        }
+    }
+    d
+}
+
+/// Scalar reverse-mode differentiation resolving `CustomDiffMode.GraphVjp` and `GradHook.Named` via `CustomOpHost`.
+pub fn Graph.backward_with_custom(
+    mut g: Graph,
+    loss: Node,
+) -> Gradients needs { CustomOpHost } fails { Error } {
+    if g.shape(loss)?.len() != 0 { fail .NotScalar }
+    if !g.steps[loss.slot].tracked { fail .NoGradient }
+    let seed = g.scalar(1.0)
+    g.vjp_with_custom(loss, seed)?
+}
+
+/// Forward-mode JVP resolving user `Op.Custom` JVP rules via `CustomOpHost`.
+pub fn Graph.jvp_with_custom(
+    mut g: Graph,
+    output: Node,
+    inputs: [(Node, Node)],
+) -> Tangents needs { CustomOpHost } fails { Error } {
+    let _ = g.step(output)?
+    let n = output.slot + 1
+    let t = Tangents { entries: Vec.filled(n, .None) }
+    for pair in inputs {
+        if !g.shape(pair.0)?.eq(g.shape(pair.1)?) { fail .IncompatibleShapes }
+        if pair.0.slot < n {
+            set_or_add_tangent(mut g, mut t, pair.0, pair.1)?
+        }
+    }
+    for i in 0..n {
+        let y = g.steps[i].node
+        let op = g.steps[i].op
+        let prop: Option<Node> = if op is .Custom(cid) && g.custom_ops[cid].builtin is .User {
+            let mode = g.custom_ops[cid].diff_mode
+            let c_ins = g.custom_ops[cid].inputs.clone()
+            let d_ins: Vec<Option<Node>> = Vec.with_capacity(c_ins.len())
+            let any_t = false
+            for inp in c_ins {
+                let ti = tangent_of(t, inp)
+                if ti.is_some() { any_t = true }
+                d_ins.push(ti)
+            }
+            if !any_t {
+                .None
+            } else if mode is .Ste && !c_ins.is_empty() {
+                d_ins[0]
+            } else {
+                let name = g.custom_ops[cid].name.clone()
+                CustomOpHost.graph_jvp(name, mut g, c_ins.view_of(), d_ins.view_of(), y)?
+            }
+        } else {
+            propagate_forward(mut g, mut t, y, op)?
+        }
+        if prop is .Some(dy) {
+            set_or_add_tangent(mut g, mut t, y, dy)?
+        }
+    }
+    t
+}
+
+priv fn apply_grad_hooks_with_host(
+    mut g: Graph,
+    node: Node,
+    dy: Node,
+) -> Node needs { CustomOpHost } fails { Error } {
+    if node.slot >= g.grad_hooks.len() || g.grad_hooks[node.slot].is_empty() {
+        return dy
+    }
+    let hooks = g.grad_hooks[node.slot].clone()
+    let cur = dy
+    for h in hooks {
+        cur = match h {
+            .Named(id) => {
+                let name = g.hook_names[id].clone()
+                let next = CustomOpHost.grad_hook(name, mut g, node, cur)?
+                if !g.shape(next)?.eq(g.shape(node)?) { fail .IncompatibleShapes }
+                next
+            }
+            .Scale(s) => g.mul(cur, g.scalar(s))?
+            .ClipValue { lo, hi } => g.clamp(cur, lo, hi)?
+            .ClipNorm { max_norm, eps } => {
+                if !max_norm.is_finite() || max_norm <= 0.0 || !eps.is_finite() || eps < 0.0 {
+                    fail .InvalidHyperparameter
+                }
+                let norm = g.sqrt(g.sum(g.square(cur)?)?)?
+                let denom = g.add(norm, g.scalar(eps))?
+                let scale = g.minimum(g.scalar(1.0), g.div(g.scalar(max_norm), denom)?)?
+                g.mul(cur, scale)?
+            }
+            .Negate => g.neg(cur)?
+            .Zero => zero_like(mut g, cur)?
+        }
+    }
+    cur
+}
+
+priv fn custom_op_vjp(
+    mut g: Graph,
+    mut d: Gradients,
+    y: Node,
+    dy_opt: Option<Node>,
+    cid: u64,
+) fails { Error } {
+    let .Some(dy) = dy_opt else { return }
+    let inputs = g.custom_ops[cid].inputs.clone()
+    let f32_attrs = g.custom_ops[cid].f32_attrs.clone()
+    let i64_attrs = g.custom_ops[cid].i64_attrs.clone()
+    let mode = g.custom_ops[cid].diff_mode
+    let kind = g.custom_ops[cid].builtin
+    match kind {
+        .CumsumFast => {
+            if !inputs.is_empty() && g.steps[inputs[0].slot].tracked {
+                let axis = i64_attrs[0].to_u64()
+                let rev = i64_attrs[1] != 0
+                let dx = cumsum_fast_dir(mut g, dy, axis, !rev)?
+                accumulate(mut g, mut d, inputs[0], dx)?
+            }
+            return
+        }
+        .CumprodFast => {
+            if !inputs.is_empty() && g.steps[inputs[0].slot].tracked {
+                let sh = g.shape(inputs[0])?.to_vec()
+                let dx = record_builtin_custom(
+                    mut g, "__cumprod_fast_bwd", [inputs[0], y, dy], sh.view_of(), .F32,
+                    [], i64_attrs.view_of(), .None, .CumprodFastBwd, false,
+                )?
+                accumulate(mut g, mut d, inputs[0], dx)?
+            }
+            return
+        }
+        .MaskedSelectPadded => {
+            if !inputs.is_empty() && g.steps[inputs[0].slot].tracked {
+                let sh = g.shape(inputs[0])?.to_vec()
+                let dx = record_builtin_custom(
+                    mut g, "__masked_select_padded_bwd", [inputs[0], inputs[1], dy], sh.view_of(), .F32,
+                    [], [], .None, .MaskedSelectPaddedBwd, false,
+                )?
+                accumulate(mut g, mut d, inputs[0], dx)?
+            }
+            return
+        }
+        _ => {}
+    }
+    match mode {
+        .None => {}
+        .Ste => {
+            if !inputs.is_empty() && g.steps[inputs[0].slot].tracked {
+                accumulate(mut g, mut d, inputs[0], dy)?
+            }
+        }
+        .GraphVjp => fail .UnsupportedOp
+        .HostVjp => {
+            let tracked_pos: Vec<u64> = []
+            let out_shapes: Vec<Vec<u64>> = []
+            let out_dtypes: Vec<DType> = []
+            for k in 0..inputs.len() {
+                if g.steps[inputs[k].slot].tracked {
+                    tracked_pos.push(k)
+                    out_shapes.push(g.shape(inputs[k])?.to_vec())
+                    out_dtypes.push(g.steps[inputs[k].slot].dtype)
+                }
+            }
+            if tracked_pos.is_empty() { return }
+            let bwd_inputs = inputs.clone()
+            bwd_inputs.push(y)
+            bwd_inputs.push(dy)
+            let bwd_i64: Vec<i64> = [cid.to_i64(), inputs.len().to_i64()]
+            for p in tracked_pos { bwd_i64.push(p.to_i64()) }
+            for a in i64_attrs { bwd_i64.push(a) }
+            let name = g.custom_ops[cid].name.clone()
+            let outs = record_builtin_custom_multi(
+                mut g, name, bwd_inputs.view_of(), out_shapes.view_of(), out_dtypes.view_of(),
+                f32_attrs.view_of(), bwd_i64.view_of(), .None, .HostVjpTrampoline,
+            )?
+            for m in 0..tracked_pos.len() {
+                accumulate(mut g, mut d, inputs[tracked_pos[m]], outs[m])?
+            }
+        }
+    }
+}
+
+priv fn custom_op_jvp(
+    mut g: Graph,
+    t: Tangents,
+    y: Node,
+    cid: u64,
+) -> Option<Node> fails { Error } {
+    let inputs = g.custom_ops[cid].inputs.clone()
+    let i64_attrs = g.custom_ops[cid].i64_attrs.clone()
+    let mode = g.custom_ops[cid].diff_mode
+    let kind = g.custom_ops[cid].builtin
+    match kind {
+        .CumsumFast => {
+            let .Some(dx) = tangent_of(t, inputs[0]) else { return .None }
+            let axis = i64_attrs[0].to_u64()
+            let rev = i64_attrs[1] != 0
+            return .Some(cumsum_fast_dir(mut g, dx, axis, rev)?)
+        }
+        .CumprodFast => {
+            let .Some(dx) = tangent_of(t, inputs[0]) else { return .None }
+            let sh = g.shape(y)?.to_vec()
+            return .Some(record_builtin_custom(
+                mut g, "__cumprod_fast_jvp", [inputs[0], dx], sh.view_of(), .F32,
+                [], i64_attrs.view_of(), .None, .CumprodFastJvp, false,
+            )?)
+        }
+        _ => {}
+    }
+    if mode is .Ste && !inputs.is_empty() {
+        return tangent_of(t, inputs[0])
+    }
+    .None
+}
+
+// --- First-class `Op.PagedAttn` (forward + online-softmax CPU kernel + exact VJP/JVP) ---
+
+/// Records a first-class in-graph PagedAttention node (`Op.PagedAttn`).
+/// - `q`: `[num_seqs, num_heads, head_dim]` (decode) or `[num_seqs, q_len, num_heads, head_dim]` (prefill)
+/// - `k_cache`, `v_cache`: `[num_blocks, num_kv_heads, block_size, head_dim]`
+/// - `block_tables`: `[num_seqs, max_blocks_per_seq]`
+/// - `context_lens`: `[num_seqs]`
+pub fn Graph.paged_attn(
+    mut g: Graph,
+    q: Node,
+    k_cache: Node,
+    v_cache: Node,
+    block_tables: Node,
+    context_lens: Node,
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+) -> Node fails { Error } {
+    if !scale.is_finite() { fail .InvalidHyperparameter }
+    let q_sh = g.shape(q)?.to_vec()
+    let kc_sh = g.shape(k_cache)?.to_vec()
+    let vc_sh = g.shape(v_cache)?.to_vec()
+    let bt_sh = g.shape(block_tables)?.to_vec()
+    let cl_sh = g.shape(context_lens)?.to_vec()
+    if q_sh.len() != 3 && q_sh.len() != 4 { fail .RankMismatch { expected: 3, actual: q_sh.len() } }
+    if kc_sh.len() != 4 || !kc_sh.view_of().eq(vc_sh.view_of()) { fail .IncompatibleShapes }
+    if bt_sh.len() != 2 || cl_sh.len() != 1 { fail .IncompatibleShapes }
+    let num_seqs = q_sh[0]
+    let num_heads = if q_sh.len() == 3 { q_sh[1] } else { q_sh[2] }
+    let head_dim = q_sh[q_sh.len() - 1]
+    let num_kv_heads = kc_sh[1]
+    let block_size = kc_sh[2]
+    if bt_sh[0] != num_seqs || cl_sh[0] != num_seqs || kc_sh[3] != head_dim {
+        fail .IncompatibleShapes
+    }
+    if num_kv_heads == 0 || num_heads % num_kv_heads != 0 || block_size == 0 {
+        fail .IncompatibleShapes
+    }
+    let tracked = g.steps[q.slot].tracked || g.steps[k_cache.slot].tracked || g.steps[v_cache.slot].tracked
+    let id = g.paged_attn_ops.len()
+    g.paged_attn_ops.push(PagedAttnSpec {
+        q, k_cache, v_cache, block_tables, context_lens,
+        scale, block_size, causal, sliding_window,
+    })
+    expression(mut g, .PagedAttn(id), move q_sh, tracked)
+}
+
+@inline(always)
+priv fn paged_kv_slot_offset(
+    phys_block: u64,
+    kv_head: u64,
+    tok_in_block: u64,
+    num_kv_heads: u64,
+    block_size: u64,
+    head_dim: u64,
+) -> u64 {
+    (((phys_block * num_kv_heads + kv_head) * block_size) + tok_in_block) * head_dim
+}
+
+@inline(never)
+priv fn exec_paged_attn_core(
+    q: Tensor,
+    kc: Tensor,
+    vc: Tensor,
+    bt: [i64],
+    cl: [i64],
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+    mut out: [f32],
+) fails { Error } {
+    let q_sh = q.shape()
+    let kc_sh = kc.shape()
+    let is_4d = q_sh.len() == 4
+    let num_seqs = q_sh[0]
+    let q_len: u64 = if is_4d { q_sh[1] } else { 1 }
+    let num_heads = if is_4d { q_sh[2] } else { q_sh[1] }
+    let head_dim = q_sh[q_sh.len() - 1]
+    let num_blocks = kc_sh[0]
+    let num_kv_heads = kc_sh[1]
+    let block_size = kc_sh[2]
+    let max_blocks = bt.len() / num_seqs
+    let heads_per_kv = num_heads / num_kv_heads
+    let qd = q.data()
+    let kcd = kc.data()
+    let vcd = vc.data()
+    let scale_f64 = scale.to_f64()
+    let acc = Vec.filled(head_dim, 0.0f64)
+
+    for s in 0..num_seqs {
+        let ctx_len_i = cl[s]
+        if ctx_len_i < 0 { fail .OutOfBounds { axis: 0, index: ctx_len_i.to_u64() } }
+        let ctx_len = ctx_len_i.to_u64()
+        let need_blocks = (ctx_len + block_size - 1) / block_size
+        if need_blocks > max_blocks { fail .OutOfBounds { axis: 1, index: need_blocks } }
+        for qi in 0..q_len {
+            let q_pos: u64 = if causal && q_len > 1 && ctx_len >= q_len {
+                ctx_len - q_len + qi
+            } else if causal {
+                qi
+            } else {
+                if ctx_len > 0 { ctx_len - 1 } else { 0 }
+            }
+            let kv_end = if causal && ctx_len > 0 {
+                std.num.min(ctx_len, q_pos + 1)
+            } else {
+                ctx_len
+            }
+            let kv_start: u64 = if sliding_window > 0 && kv_end > sliding_window {
+                kv_end - sliding_window
+            } else {
+                0
+            }
+            for h in 0..num_heads {
+                let kvh = h / heads_per_kv
+                let q_off = ((s * q_len + qi) * num_heads + h) * head_dim
+                if kv_start >= kv_end {
+                    for d in 0..head_dim { out[q_off + d] = 0.0 }
+                    continue
+                }
+                for d in 0..head_dim { acc[d] = 0.0 }
+                let m_i: f64 = -1.0e300
+                let l_i: f64 = 0.0
+                for t in kv_start..kv_end {
+                    let blk_idx = t / block_size
+                    let tok_in_blk = t % block_size
+                    let phys_i = bt[s * max_blocks + blk_idx]
+                    if phys_i < 0 || phys_i.to_u64() >= num_blocks {
+                        fail .OutOfBounds { axis: 0, index: phys_i.to_u64() }
+                    }
+                    let kv_off = paged_kv_slot_offset(
+                        phys_i.to_u64(), kvh, tok_in_blk, num_kv_heads, block_size, head_dim,
+                    )
+                    let dot: f64 = 0.0
+                    for d in 0..head_dim {
+                        dot += qd[q_off + d].to_f64() * kcd[kv_off + d].to_f64()
+                    }
+                    let score = dot * scale_f64
+                    if score > m_i {
+                        let rescale = (m_i - score).exp()
+                        for d in 0..head_dim { acc[d] *= rescale }
+                        l_i = l_i * rescale + 1.0
+                        m_i = score
+                        for d in 0..head_dim { acc[d] += vcd[kv_off + d].to_f64() }
+                    } else {
+                        let w = (score - m_i).exp()
+                        l_i += w
+                        for d in 0..head_dim { acc[d] += w * vcd[kv_off + d].to_f64() }
+                    }
+                }
+                let inv_l = if l_i > 0.0 { 1.0 / l_i } else { 0.0 }
+                for d in 0..head_dim { out[q_off + d] = (acc[d] * inv_l).to_f32() }
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn exec_paged_attn_step(mut g: Graph, slot: u64, pid: u64) fails { Error } {
+    let sp = g.paged_attn_ops[pid]
+    let q = value_at_slot(g.values, sp.q.slot)?.to_owned()
+    let kc = value_at_slot(g.values, sp.k_cache.slot)?.to_owned()
+    let vc = value_at_slot(g.values, sp.v_cache.slot)?.to_owned()
+    let bt = read_slot_i64_indices(g, sp.block_tables.slot)?
+    let cl = read_slot_i64_indices(g, sp.context_lens.slot)?
+    let dst = take_buf(mut g, slot)?
+    let outcome = try exec_paged_attn_core(
+        q, kc, vc, bt.view_of(), cl.view_of(),
+        sp.scale, sp.causal, sp.sliding_window,
+        mut dst.values.view_of_mut(),
+    )
+    g.values[slot] = .Some(move dst)
+    outcome?
+}
+
+priv fn paged_attn_bwd_exec(
+    ins: [Tensor],
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+) -> Vec<Tensor> fails { Error } {
+    // ins = [q, k_cache, v_cache, block_tables, context_lens, out, dy]
+    let q = ins[0]
+    let kc = ins[1]
+    let vc = ins[2]
+    let bt_t = ins[3]
+    let cl_t = ins[4]
+    let out_t = ins[5]
+    let dy_t = ins[6]
+    let scale = f32_attrs[0].to_f64()
+    let causal = i64_attrs[0] != 0
+    let sliding_window = i64_attrs[1].to_u64()
+
+    let q_sh = q.shape()
+    let kc_sh = kc.shape()
+    let is_4d = q_sh.len() == 4
+    let num_seqs = q_sh[0]
+    let q_len: u64 = if is_4d { q_sh[1] } else { 1 }
+    let num_heads = if is_4d { q_sh[2] } else { q_sh[1] }
+    let head_dim = q_sh[q_sh.len() - 1]
+    let num_blocks = kc_sh[0]
+    let num_kv_heads = kc_sh[1]
+    let block_size = kc_sh[2]
+    let max_blocks = bt_t.numel() / num_seqs
+    let heads_per_kv = num_heads / num_kv_heads
+
+    let qd = q.data()
+    let kcd = kc.data()
+    let vcd = vc.data()
+    let od = out_t.data()
+    let dod = dy_t.data()
+    let btd = bt_t.data()
+    let cld = cl_t.data()
+
+    let dq = Vec.filled(qd.len(), 0.0f64)
+    let dkc = Vec.filled(kcd.len(), 0.0f64)
+    let dvc = Vec.filled(vcd.len(), 0.0f64)
+
+    for s in 0..num_seqs {
+        let ctx_len = cld[s].to_u64()
+        for qi in 0..q_len {
+            let q_pos: u64 = if causal && q_len > 1 && ctx_len >= q_len {
+                ctx_len - q_len + qi
+            } else if causal {
+                qi
+            } else {
+                if ctx_len > 0 { ctx_len - 1 } else { 0 }
+            }
+            let kv_end = if causal && ctx_len > 0 {
+                std.num.min(ctx_len, q_pos + 1)
+            } else {
+                ctx_len
+            }
+            let kv_start: u64 = if sliding_window > 0 && kv_end > sliding_window {
+                kv_end - sliding_window
+            } else {
+                0
+            }
+            if kv_start >= kv_end { continue }
+            let span = kv_end - kv_start
+            let scores = Vec.filled(span, 0.0f64)
+            let kv_offs = Vec.filled(span, 0u64)
+            for h in 0..num_heads {
+                let kvh = h / heads_per_kv
+                let q_off = ((s * q_len + qi) * num_heads + h) * head_dim
+                let max_s: f64 = -1.0e300
+                for idx in 0..span {
+                    let t = kv_start + idx
+                    let phys = btd[s * max_blocks + t / block_size].to_u64()
+                    if phys >= num_blocks { fail .OutOfBounds { axis: 0, index: phys } }
+                    let kv_off = paged_kv_slot_offset(phys, kvh, t % block_size, num_kv_heads, block_size, head_dim)
+                    kv_offs[idx] = kv_off
+                    let dot: f64 = 0.0
+                    for d in 0..head_dim { dot += qd[q_off + d].to_f64() * kcd[kv_off + d].to_f64() }
+                    let sc = dot * scale
+                    scores[idx] = sc
+                    if sc > max_s { max_s = sc }
+                }
+                let sum_e: f64 = 0.0
+                for idx in 0..span {
+                    let e = (scores[idx] - max_s).exp()
+                    scores[idx] = e
+                    sum_e += e
+                }
+                let inv_sum = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+                let d_i: f64 = 0.0
+                for d in 0..head_dim { d_i += dod[q_off + d].to_f64() * od[q_off + d].to_f64() }
+                for idx in 0..span {
+                    let p_ij = scores[idx] * inv_sum
+                    let kv_off = kv_offs[idx]
+                    let dp_ij: f64 = 0.0
+                    for d in 0..head_dim {
+                        let dv = dod[q_off + d].to_f64()
+                        dp_ij += dv * vcd[kv_off + d].to_f64()
+                        dvc[kv_off + d] += p_ij * dv
+                    }
+                    let ds_ij = p_ij * (dp_ij - d_i) * scale
+                    for d in 0..head_dim {
+                        dq[q_off + d] += ds_ij * kcd[kv_off + d].to_f64()
+                        dkc[kv_off + d] += ds_ij * qd[q_off + d].to_f64()
+                    }
+                }
+            }
+        }
+    }
+    let dq_t = Tensor.from_vec(q_sh, Vec.from_fn(dq.len()) { i => dq[i].to_f32() })?
+    let dkc_t = Tensor.from_vec(kc_sh, Vec.from_fn(dkc.len()) { i => dkc[i].to_f32() })?
+    let dvc_t = Tensor.from_vec(kc_sh, Vec.from_fn(dvc.len()) { i => dvc[i].to_f32() })?
+    [move dq_t, move dkc_t, move dvc_t]
+}
+
+priv fn paged_attn_vjp(
+    mut g: Graph,
+    mut d: Gradients,
+    y: Node,
+    dy: Node,
+    pid: u64,
+) fails { Error } {
+    let sp = g.paged_attn_ops[pid]
+    let need_q = g.steps[sp.q.slot].tracked
+    let need_k = g.steps[sp.k_cache.slot].tracked
+    let need_v = g.steps[sp.v_cache.slot].tracked
+    if !need_q && !need_k && !need_v { return }
+    let q_sh = g.shape(sp.q)?.to_vec()
+    let kc_sh = g.shape(sp.k_cache)?.to_vec()
+    let outs = record_builtin_custom_multi(
+        mut g,
+        "__paged_attn_bwd",
+        [sp.q, sp.k_cache, sp.v_cache, sp.block_tables, sp.context_lens, y, dy],
+        [move q_sh, kc_sh.clone(), move kc_sh],
+        [.F32, .F32, .F32],
+        [sp.scale],
+        [if sp.causal { 1i64 } else { 0i64 }, sp.sliding_window.to_i64()],
+        .None,
+        .PagedAttnBwd,
+    )?
+    if need_q { accumulate(mut g, mut d, sp.q, outs[0])? }
+    if need_k { accumulate(mut g, mut d, sp.k_cache, outs[1])? }
+    if need_v { accumulate(mut g, mut d, sp.v_cache, outs[2])? }
+}
+
+priv fn paged_attn_jvp_exec(
+    ins: [Tensor],
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+) -> Tensor fails { Error } {
+    // ins = [q, k_cache, v_cache, block_tables, context_lens, dq, dkc, dvc]
+    let q = ins[0]
+    let kc = ins[1]
+    let vc = ins[2]
+    let bt_t = ins[3]
+    let cl_t = ins[4]
+    let dq = ins[5]
+    let dkc = ins[6]
+    let dvc = ins[7]
+    let scale = f32_attrs[0].to_f64()
+    let causal = i64_attrs[0] != 0
+    let sliding_window = i64_attrs[1].to_u64()
+
+    let q_sh = q.shape()
+    let kc_sh = kc.shape()
+    let is_4d = q_sh.len() == 4
+    let num_seqs = q_sh[0]
+    let q_len: u64 = if is_4d { q_sh[1] } else { 1 }
+    let num_heads = if is_4d { q_sh[2] } else { q_sh[1] }
+    let head_dim = q_sh[q_sh.len() - 1]
+    let num_kv_heads = kc_sh[1]
+    let block_size = kc_sh[2]
+    let max_blocks = bt_t.numel() / num_seqs
+    let heads_per_kv = num_heads / num_kv_heads
+
+    let qd = q.data()
+    let kcd = kc.data()
+    let vcd = vc.data()
+    let dqd = dq.data()
+    let dkcd = dkc.data()
+    let dvcd = dvc.data()
+    let btd = bt_t.data()
+    let cld = cl_t.data()
+    let out = Vec.filled(qd.len(), 0.0f32)
+
+    for s in 0..num_seqs {
+        let ctx_len = cld[s].to_u64()
+        for qi in 0..q_len {
+            let q_pos: u64 = if causal && q_len > 1 && ctx_len >= q_len {
+                ctx_len - q_len + qi
+            } else if causal {
+                qi
+            } else {
+                if ctx_len > 0 { ctx_len - 1 } else { 0 }
+            }
+            let kv_end = if causal && ctx_len > 0 { std.num.min(ctx_len, q_pos + 1) } else { ctx_len }
+            let kv_start: u64 = if sliding_window > 0 && kv_end > sliding_window {
+                kv_end - sliding_window
+            } else {
+                0
+            }
+            if kv_start >= kv_end { continue }
+            let span = kv_end - kv_start
+            let p_vec = Vec.filled(span, 0.0f64)
+            let ds_vec = Vec.filled(span, 0.0f64)
+            let kv_offs = Vec.filled(span, 0u64)
+            for h in 0..num_heads {
+                let kvh = h / heads_per_kv
+                let q_off = ((s * q_len + qi) * num_heads + h) * head_dim
+                let max_s: f64 = -1.0e300
+                for idx in 0..span {
+                    let t = kv_start + idx
+                    let phys = btd[s * max_blocks + t / block_size].to_u64()
+                    let kv_off = paged_kv_slot_offset(phys, kvh, t % block_size, num_kv_heads, block_size, head_dim)
+                    kv_offs[idx] = kv_off
+                    let dot: f64 = 0.0
+                    let ddot: f64 = 0.0
+                    for d in 0..head_dim {
+                        dot += qd[q_off + d].to_f64() * kcd[kv_off + d].to_f64()
+                        ddot += dqd[q_off + d].to_f64() * kcd[kv_off + d].to_f64()
+                            + qd[q_off + d].to_f64() * dkcd[kv_off + d].to_f64()
+                    }
+                    let sc = dot * scale
+                    p_vec[idx] = sc
+                    ds_vec[idx] = ddot * scale
+                    if sc > max_s { max_s = sc }
+                }
+                let sum_e: f64 = 0.0
+                for idx in 0..span {
+                    let e = (p_vec[idx] - max_s).exp()
+                    p_vec[idx] = e
+                    sum_e += e
+                }
+                let inv_sum = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+                let mean_ds: f64 = 0.0
+                for idx in 0..span {
+                    p_vec[idx] *= inv_sum
+                    mean_ds += p_vec[idx] * ds_vec[idx]
+                }
+                for d in 0..head_dim {
+                    let acc: f64 = 0.0
+                    for idx in 0..span {
+                        let p_ij = p_vec[idx]
+                        let dp_ij = p_ij * (ds_vec[idx] - mean_ds)
+                        let kv_off = kv_offs[idx]
+                        acc += dp_ij * vcd[kv_off + d].to_f64() + p_ij * dvcd[kv_off + d].to_f64()
+                    }
+                    out[q_off + d] = acc.to_f32()
+                }
+            }
+        }
+    }
+    Tensor.from_vec(q_sh, move out)?
+}
+
+priv fn paged_attn_jvp(
+    mut g: Graph,
+    t: Tangents,
+    y: Node,
+    pid: u64,
+) -> Option<Node> fails { Error } {
+    let sp = g.paged_attn_ops[pid]
+    let dq_opt = tangent_of(t, sp.q)
+    let dk_opt = tangent_of(t, sp.k_cache)
+    let dv_opt = tangent_of(t, sp.v_cache)
+    if dq_opt.is_none() && dk_opt.is_none() && dv_opt.is_none() { return .None }
+    let dq = if dq_opt is .Some(n) { n } else { zero_like(mut g, sp.q)? }
+    let dk = if dk_opt is .Some(n) { n } else { zero_like(mut g, sp.k_cache)? }
+    let dv = if dv_opt is .Some(n) { n } else { zero_like(mut g, sp.v_cache)? }
+    let out_sh = g.shape(y)?.to_vec()
+    .Some(record_builtin_custom(
+        mut g,
+        "__paged_attn_jvp",
+        [sp.q, sp.k_cache, sp.v_cache, sp.block_tables, sp.context_lens, dq, dk, dv],
+        out_sh.view_of(),
+        .F32,
+        [sp.scale],
+        [if sp.causal { 1i64 } else { 0i64 }, sp.sliding_window.to_i64()],
+        .None,
+        .PagedAttnJvp,
+        false,
+    )?)
+}
+
+// --- First-class `Op.FlashAttnVarlen` (packed variable-length tiled online-softmax FlashAttention) ---
+
+/// Records a first-class packed variable-length FlashAttention node (`Op.FlashAttnVarlen`).
+/// - `q`: `[total_q, num_heads, head_dim]`
+/// - `k`, `v`: `[total_k, num_kv_heads, head_dim]`
+/// - `cu_seqlens_q`, `cu_seqlens_k`: `[batch + 1]` cumulative sequence offsets
+pub fn Graph.flash_attn_varlen(
+    mut g: Graph,
+    q: Node,
+    k: Node,
+    v: Node,
+    cu_seqlens_q: Node,
+    cu_seqlens_k: Node,
+    max_seqlen_q: u64,
+    max_seqlen_k: u64,
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+) -> Node fails { Error } {
+    if !scale.is_finite() { fail .InvalidHyperparameter }
+    let q_sh = g.shape(q)?.to_vec()
+    let k_sh = g.shape(k)?.to_vec()
+    let v_sh = g.shape(v)?.to_vec()
+    let cq_sh = g.shape(cu_seqlens_q)?.to_vec()
+    let ck_sh = g.shape(cu_seqlens_k)?.to_vec()
+    if q_sh.len() != 3 || k_sh.len() != 3 || !k_sh.view_of().eq(v_sh.view_of()) {
+        fail .IncompatibleShapes
+    }
+    if cq_sh.len() != 1 || ck_sh.len() != 1 || cq_sh[0] != ck_sh[0] || cq_sh[0] < 2 {
+        fail .IncompatibleShapes
+    }
+    if q_sh[2] != k_sh[2] || k_sh[1] == 0 || q_sh[1] % k_sh[1] != 0 {
+        fail .IncompatibleShapes
+    }
+    let tracked = g.steps[q.slot].tracked || g.steps[k.slot].tracked || g.steps[v.slot].tracked
+    let id = g.flash_attn_varlen_ops.len()
+    g.flash_attn_varlen_ops.push(FlashAttnVarlenSpec {
+        q, k, v, cu_seqlens_q, cu_seqlens_k,
+        max_seqlen_q, max_seqlen_k, scale, causal, sliding_window,
+    })
+    expression(mut g, .FlashAttnVarlen(id), move q_sh, tracked)
+}
+
+@inline(never)
+priv fn exec_flash_attn_varlen_core(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    cu_q: [i64],
+    cu_k: [i64],
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+    mut out: [f32],
+) fails { Error } {
+    let q_sh = q.shape()
+    let k_sh = k.shape()
+    let total_q = q_sh[0]
+    let total_k = k_sh[0]
+    let num_heads = q_sh[1]
+    let num_kv_heads = k_sh[1]
+    let head_dim = q_sh[2]
+    let heads_per_kv = num_heads / num_kv_heads
+    let batch = cu_q.len() - 1
+    let qd = q.data()
+    let kd = k.data()
+    let vd = v.data()
+    let scale_f64 = scale.to_f64()
+
+    // Tiled online-softmax FlashAttention across KV blocks of size BC = 32 (O(BC) scratch, zero O(T^2) matrix!).
+    let bc: u64 = 32
+    let scores = Vec.filled(bc, 0.0f64)
+    let acc = Vec.filled(head_dim, 0.0f64)
+
+    for b in 0..batch {
+        let qs_i = cu_q[b]
+        let qe_i = cu_q[b + 1]
+        let ks_i = cu_k[b]
+        let ke_i = cu_k[b + 1]
+        if qs_i < 0 || qe_i < qs_i || qe_i.to_u64() > total_q
+            || ks_i < 0 || ke_i < ks_i || ke_i.to_u64() > total_k {
+            fail .OutOfBounds { axis: 0, index: qe_i.to_u64() }
+        }
+        let qs = qs_i.to_u64()
+        let qe = qe_i.to_u64()
+        let ks = ks_i.to_u64()
+        let ke = ke_i.to_u64()
+        let q_len = qe - qs
+        let k_len = ke - ks
+        let causal_shift: u64 = if k_len >= q_len { k_len - q_len } else { 0 }
+
+        for qi in 0..q_len {
+            let k_lim = if causal { std.num.min(k_len, qi + causal_shift + 1) } else { k_len }
+            let k_lo: u64 = if sliding_window > 0 && k_lim > sliding_window {
+                k_lim - sliding_window
+            } else {
+                0
+            }
+            for h in 0..num_heads {
+                let kvh = h / heads_per_kv
+                let q_off = ((qs + qi) * num_heads + h) * head_dim
+                if k_lo >= k_lim {
+                    for d in 0..head_dim { out[q_off + d] = 0.0 }
+                    continue
+                }
+                for d in 0..head_dim { acc[d] = 0.0 }
+                let m_i: f64 = -1.0e300
+                let l_i: f64 = 0.0
+                let blk_start = k_lo
+                while blk_start < k_lim {
+                    let blk_end = std.num.min(blk_start + bc, k_lim)
+                    let blk_len = blk_end - blk_start
+                    let blk_max: f64 = -1.0e300
+                    for j in 0..blk_len {
+                        let k_off = ((ks + blk_start + j) * num_kv_heads + kvh) * head_dim
+                        let dot: f64 = 0.0
+                        for d in 0..head_dim {
+                            dot += qd[q_off + d].to_f64() * kd[k_off + d].to_f64()
+                        }
+                        let sc = dot * scale_f64
+                        scores[j] = sc
+                        if sc > blk_max { blk_max = sc }
+                    }
+                    let new_m = if blk_max > m_i { blk_max } else { m_i }
+                    let alpha = (m_i - new_m).exp()
+                    for d in 0..head_dim { acc[d] *= alpha }
+                    l_i *= alpha
+                    for j in 0..blk_len {
+                        let w = (scores[j] - new_m).exp()
+                        l_i += w
+                        let v_off = ((ks + blk_start + j) * num_kv_heads + kvh) * head_dim
+                        for d in 0..head_dim {
+                            acc[d] += w * vd[v_off + d].to_f64()
+                        }
+                    }
+                    m_i = new_m
+                    blk_start = blk_end
+                }
+                let inv_l = if l_i > 0.0 { 1.0 / l_i } else { 0.0 }
+                for d in 0..head_dim { out[q_off + d] = (acc[d] * inv_l).to_f32() }
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn exec_flash_attn_varlen_step(mut g: Graph, slot: u64, fid: u64) fails { Error } {
+    let sp = g.flash_attn_varlen_ops[fid]
+    let q = value_at_slot(g.values, sp.q.slot)?.to_owned()
+    let k = value_at_slot(g.values, sp.k.slot)?.to_owned()
+    let v = value_at_slot(g.values, sp.v.slot)?.to_owned()
+    let cu_q = read_slot_i64_indices(g, sp.cu_seqlens_q.slot)?
+    let cu_k = read_slot_i64_indices(g, sp.cu_seqlens_k.slot)?
+    let dst = take_buf(mut g, slot)?
+    let outcome = try exec_flash_attn_varlen_core(
+        q, k, v, cu_q.view_of(), cu_k.view_of(),
+        sp.scale, sp.causal, sp.sliding_window,
+        mut dst.values.view_of_mut(),
+    )
+    g.values[slot] = .Some(move dst)
+    outcome?
+}
+
+priv fn flash_attn_varlen_bwd_exec(
+    ins: [Tensor],
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+) -> Vec<Tensor> fails { Error } {
+    // ins = [q, k, v, cu_q, cu_k, out, dy]
+    let q = ins[0]
+    let k = ins[1]
+    let v = ins[2]
+    let cu_qt = ins[3]
+    let cu_kt = ins[4]
+    let out_t = ins[5]
+    let dy_t = ins[6]
+    let scale = f32_attrs[0].to_f64()
+    let causal = i64_attrs[0] != 0
+    let sliding_window = i64_attrs[1].to_u64()
+
+    let q_sh = q.shape()
+    let k_sh = k.shape()
+    let num_heads = q_sh[1]
+    let num_kv_heads = k_sh[1]
+    let head_dim = q_sh[2]
+    let heads_per_kv = num_heads / num_kv_heads
+    let batch = cu_qt.numel() - 1
+    let qd = q.data()
+    let kd = k.data()
+    let vd = v.data()
+    let od = out_t.data()
+    let dod = dy_t.data()
+    let cuq = cu_qt.data()
+    let cuk = cu_kt.data()
+
+    let dq = Vec.filled(qd.len(), 0.0f64)
+    let dk = Vec.filled(kd.len(), 0.0f64)
+    let dv = Vec.filled(vd.len(), 0.0f64)
+
+    for b in 0..batch {
+        let qs = cuq[b].to_u64()
+        let qe = cuq[b + 1].to_u64()
+        let ks = cuk[b].to_u64()
+        let ke = cuk[b + 1].to_u64()
+        let q_len = qe - qs
+        let k_len = ke - ks
+        let causal_shift: u64 = if k_len >= q_len { k_len - q_len } else { 0 }
+        for qi in 0..q_len {
+            let k_lim = if causal { std.num.min(k_len, qi + causal_shift + 1) } else { k_len }
+            let k_lo: u64 = if sliding_window > 0 && k_lim > sliding_window {
+                k_lim - sliding_window
+            } else {
+                0
+            }
+            if k_lo >= k_lim { continue }
+            let span = k_lim - k_lo
+            let probs = Vec.filled(span, 0.0f64)
+            for h in 0..num_heads {
+                let kvh = h / heads_per_kv
+                let q_off = ((qs + qi) * num_heads + h) * head_dim
+                let max_s: f64 = -1.0e300
+                for j in 0..span {
+                    let k_off = ((ks + k_lo + j) * num_kv_heads + kvh) * head_dim
+                    let dot: f64 = 0.0
+                    for d in 0..head_dim { dot += qd[q_off + d].to_f64() * kd[k_off + d].to_f64() }
+                    let sc = dot * scale
+                    probs[j] = sc
+                    if sc > max_s { max_s = sc }
+                }
+                let sum_e: f64 = 0.0
+                for j in 0..span {
+                    let e = (probs[j] - max_s).exp()
+                    probs[j] = e
+                    sum_e += e
+                }
+                let inv_sum = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+                let d_i: f64 = 0.0
+                for d in 0..head_dim { d_i += dod[q_off + d].to_f64() * od[q_off + d].to_f64() }
+                for j in 0..span {
+                    let p_ij = probs[j] * inv_sum
+                    let kv_off = ((ks + k_lo + j) * num_kv_heads + kvh) * head_dim
+                    let dp_ij: f64 = 0.0
+                    for d in 0..head_dim {
+                        let dov = dod[q_off + d].to_f64()
+                        dp_ij += dov * vd[kv_off + d].to_f64()
+                        dv[kv_off + d] += p_ij * dov
+                    }
+                    let ds_ij = p_ij * (dp_ij - d_i) * scale
+                    for d in 0..head_dim {
+                        dq[q_off + d] += ds_ij * kd[kv_off + d].to_f64()
+                        dk[kv_off + d] += ds_ij * qd[q_off + d].to_f64()
+                    }
+                }
+            }
+        }
+    }
+    let dq_t = Tensor.from_vec(q_sh, Vec.from_fn(dq.len()) { i => dq[i].to_f32() })?
+    let dk_t = Tensor.from_vec(k_sh, Vec.from_fn(dk.len()) { i => dk[i].to_f32() })?
+    let dv_t = Tensor.from_vec(k_sh, Vec.from_fn(dv.len()) { i => dv[i].to_f32() })?
+    [move dq_t, move dk_t, move dv_t]
+}
+
+priv fn flash_attn_varlen_vjp(
+    mut g: Graph,
+    mut d: Gradients,
+    y: Node,
+    dy: Node,
+    fid: u64,
+) fails { Error } {
+    let sp = g.flash_attn_varlen_ops[fid]
+    let need_q = g.steps[sp.q.slot].tracked
+    let need_k = g.steps[sp.k.slot].tracked
+    let need_v = g.steps[sp.v.slot].tracked
+    if !need_q && !need_k && !need_v { return }
+    let q_sh = g.shape(sp.q)?.to_vec()
+    let k_sh = g.shape(sp.k)?.to_vec()
+    let outs = record_builtin_custom_multi(
+        mut g,
+        "__flash_attn_varlen_bwd",
+        [sp.q, sp.k, sp.v, sp.cu_seqlens_q, sp.cu_seqlens_k, y, dy],
+        [move q_sh, k_sh.clone(), move k_sh],
+        [.F32, .F32, .F32],
+        [sp.scale],
+        [if sp.causal { 1i64 } else { 0i64 }, sp.sliding_window.to_i64()],
+        .None,
+        .FlashAttnVarlenBwd,
+    )?
+    if need_q { accumulate(mut g, mut d, sp.q, outs[0])? }
+    if need_k { accumulate(mut g, mut d, sp.k, outs[1])? }
+    if need_v { accumulate(mut g, mut d, sp.v, outs[2])? }
+}
+
+priv fn flash_attn_varlen_jvp_exec(
+    ins: [Tensor],
+    f32_attrs: [f32],
+    i64_attrs: [i64],
+) -> Tensor fails { Error } {
+    let q = ins[0]
+    let k = ins[1]
+    let v = ins[2]
+    let cu_qt = ins[3]
+    let cu_kt = ins[4]
+    let dq = ins[5]
+    let dk = ins[6]
+    let dv = ins[7]
+    let scale = f32_attrs[0].to_f64()
+    let causal = i64_attrs[0] != 0
+    let sliding_window = i64_attrs[1].to_u64()
+
+    let q_sh = q.shape()
+    let k_sh = k.shape()
+    let num_heads = q_sh[1]
+    let num_kv_heads = k_sh[1]
+    let head_dim = q_sh[2]
+    let heads_per_kv = num_heads / num_kv_heads
+    let batch = cu_qt.numel() - 1
+    let qd = q.data()
+    let kd = k.data()
+    let vd = v.data()
+    let dqd = dq.data()
+    let dkd = dk.data()
+    let dvd = dv.data()
+    let cuq = cu_qt.data()
+    let cuk = cu_kt.data()
+    let out = Vec.filled(qd.len(), 0.0f32)
+
+    for b in 0..batch {
+        let qs = cuq[b].to_u64()
+        let qe = cuq[b + 1].to_u64()
+        let ks = cuk[b].to_u64()
+        let ke = cuk[b + 1].to_u64()
+        let q_len = qe - qs
+        let k_len = ke - ks
+        let causal_shift: u64 = if k_len >= q_len { k_len - q_len } else { 0 }
+        for qi in 0..q_len {
+            let k_lim = if causal { std.num.min(k_len, qi + causal_shift + 1) } else { k_len }
+            let k_lo: u64 = if sliding_window > 0 && k_lim > sliding_window {
+                k_lim - sliding_window
+            } else {
+                0
+            }
+            if k_lo >= k_lim { continue }
+            let span = k_lim - k_lo
+            let p_vec = Vec.filled(span, 0.0f64)
+            let ds_vec = Vec.filled(span, 0.0f64)
+            for h in 0..num_heads {
+                let kvh = h / heads_per_kv
+                let q_off = ((qs + qi) * num_heads + h) * head_dim
+                let max_s: f64 = -1.0e300
+                for j in 0..span {
+                    let kv_off = ((ks + k_lo + j) * num_kv_heads + kvh) * head_dim
+                    let dot: f64 = 0.0
+                    let ddot: f64 = 0.0
+                    for d in 0..head_dim {
+                        dot += qd[q_off + d].to_f64() * kd[kv_off + d].to_f64()
+                        ddot += dqd[q_off + d].to_f64() * kd[kv_off + d].to_f64()
+                            + qd[q_off + d].to_f64() * dkd[kv_off + d].to_f64()
+                    }
+                    let sc = dot * scale
+                    p_vec[j] = sc
+                    ds_vec[j] = ddot * scale
+                    if sc > max_s { max_s = sc }
+                }
+                let sum_e: f64 = 0.0
+                for j in 0..span {
+                    let e = (p_vec[j] - max_s).exp()
+                    p_vec[j] = e
+                    sum_e += e
+                }
+                let inv_sum = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+                let mean_ds: f64 = 0.0
+                for j in 0..span {
+                    p_vec[j] *= inv_sum
+                    mean_ds += p_vec[j] * ds_vec[j]
+                }
+                for d in 0..head_dim {
+                    let acc: f64 = 0.0
+                    for j in 0..span {
+                        let p_ij = p_vec[j]
+                        let dp_ij = p_ij * (ds_vec[j] - mean_ds)
+                        let kv_off = ((ks + k_lo + j) * num_kv_heads + kvh) * head_dim
+                        acc += dp_ij * vd[kv_off + d].to_f64() + p_ij * dvd[kv_off + d].to_f64()
+                    }
+                    out[q_off + d] = acc.to_f32()
+                }
+            }
+        }
+    }
+    Tensor.from_vec(q_sh, move out)?
+}
+
+priv fn flash_attn_varlen_jvp(
+    mut g: Graph,
+    t: Tangents,
+    y: Node,
+    fid: u64,
+) -> Option<Node> fails { Error } {
+    let sp = g.flash_attn_varlen_ops[fid]
+    let dq_opt = tangent_of(t, sp.q)
+    let dk_opt = tangent_of(t, sp.k)
+    let dv_opt = tangent_of(t, sp.v)
+    if dq_opt.is_none() && dk_opt.is_none() && dv_opt.is_none() { return .None }
+    let dq = if dq_opt is .Some(n) { n } else { zero_like(mut g, sp.q)? }
+    let dk = if dk_opt is .Some(n) { n } else { zero_like(mut g, sp.k)? }
+    let dv = if dv_opt is .Some(n) { n } else { zero_like(mut g, sp.v)? }
+    let out_sh = g.shape(y)?.to_vec()
+    .Some(record_builtin_custom(
+        mut g,
+        "__flash_attn_varlen_jvp",
+        [sp.q, sp.k, sp.v, sp.cu_seqlens_q, sp.cu_seqlens_k, dq, dk, dv],
+        out_sh.view_of(),
+        .F32,
+        [sp.scale],
+        [if sp.causal { 1i64 } else { 0i64 }, sp.sliding_window.to_i64()],
+        .None,
+        .FlashAttnVarlenJvp,
+        false,
+    )?)
+}
+
+// --- Missing Graph Linear Algebra & Matrix Helpers ---
+
+/// Differentiable partial-pivoting LU decomposition `(P, L, U)` satisfying `A = P @ L @ U`.
+pub fn Graph.lu(mut g: Graph, a: Node) -> (Node, Node, Node) fails { Error } {
+    let (m, n) = linalg_require_2d_shape(g.shape(a)?)?
+    let k = std.num.min(m, n)
+    let tracked = g.steps[a.slot].tracked
+    let l = expression(mut g, .Linalg { a, b: .None, op: .Lu }, [m, k], tracked)
+    let u = emit_aux_output(mut g, l, 0, [k, n], .F32, tracked)
+    let p = emit_aux_output(mut g, l, 1, [m, m], .F32, false)
+    (p, l, u)
+}
+
+/// Differentiable determinant `det(A) = sign * exp(logabsdet)` for a square `[n, n]` matrix.
+pub fn Graph.det(mut g: Graph, a: Node) -> Node fails { Error } {
+    let (sign, logabsdet) = g.slogdet(a)?
+    g.mul(sign, g.exp(logabsdet)?)?
+}
+
+/// Differentiable Moore-Penrose pseudoinverse `A^+` via thin SVD with relative cutoff `rcond`.
+pub fn Graph.pinv(mut g: Graph, a: Node, rcond: f32) -> Node fails { Error } {
+    if !rcond.is_finite() || rcond < 0.0 { fail .InvalidHyperparameter }
+    let (m, n) = linalg_require_2d_shape(g.shape(a)?)?
+    let k = std.num.min(m, n)
+    let (u, s, vt) = g.svd(a, .Thin)?
+    let s_max = g.detach(g.max(s)?)?
+    let cutoff = g.mul(s_max, g.scalar(rcond))?
+    let keep = g.gt(s, cutoff)?
+    let safe_s = g.select(keep, s, g.scalar(1.0))?
+    let inv_s = g.select(keep, g.div(g.scalar(1.0), safe_s)?, g.scalar(0.0))?
+    let v = g.transpose(vt)?
+    let v_scaled = g.mul(v, g.reshape(inv_s, [1, k])?)?
+    g.matmul(v_scaled, g.transpose(u)?)?
+}
+
+/// Differentiable Cholesky linear solve for `(L @ L^T) @ X = B` given lower-triangular factor `L`.
+pub fn Graph.cholesky_solve(mut g: Graph, l: Node, b: Node) -> Node fails { Error } {
+    let y = g.triangular_solve(l, b, .Lower, false)?
+    g.triangular_solve(g.transpose(l)?, y, .Upper, false)?
+}
+
+/// Differentiable vector norm over all elements (`axis = .None`) or along `axis` (`NormOrder`).
+pub fn Graph.vector_norm(
+    mut g: Graph,
+    x: Node,
+    ord: NormOrder,
+    axis: Option<u64>,
+) -> Node fails { Error } {
+    match ord {
+        .L1 => g.reduce(g.abs(x)?, .Sum, axis)?
+        .L2 | .Fro => g.sqrt(g.reduce(g.square(x)?, .Sum, axis)?)?
+        .Inf => g.reduce(g.abs(x)?, .Max, axis)?
+        .NegInf => g.reduce(g.abs(x)?, .Min, axis)?
+        .P(p) => {
+            if !p.is_finite() { fail .InvalidHyperparameter }
+            if p == 0.0 {
+                g.reduce(g.ne(x, g.scalar(0.0))?, .Sum, axis)?
+            } else if p == 1.0 {
+                g.reduce(g.abs(x)?, .Sum, axis)?
+            } else if p == 2.0 {
+                g.sqrt(g.reduce(g.square(x)?, .Sum, axis)?)?
+            } else {
+                let ax = g.abs(x)?
+                let powered = g.pow(ax, g.scalar(p))?
+                let summed = g.reduce(powered, .Sum, axis)?
+                g.pow(summed, g.scalar(1.0 / p))?
+            }
+        }
+        .Nuclear => fail .InvalidHyperparameter
+    }
+}
+
+/// Differentiable matrix or vector norm (`Fro`, `Nuclear`, `L2`/spectral, `L1`, `Inf`, `NegInf`, `P(p)`).
+pub fn Graph.norm(mut g: Graph, x: Node, ord: NormOrder) -> Node fails { Error } {
+    let rank = g.shape(x)?.len()
+    if rank == 2 {
+        match ord {
+            .Nuclear => {
+                let (_, s, _) = g.svd(x, .Thin)?
+                return g.sum(s)?
+            }
+            .L2 => {
+                let (_, s, _) = g.svd(x, .Thin)?
+                return g.max(s)?
+            }
+            .L1 => {
+                let col_sums = g.sum_axis(g.abs(x)?, 0)?
+                return g.max(col_sums)?
+            }
+            .Inf => {
+                let row_sums = g.sum_axis(g.abs(x)?, 1)?
+                return g.max(row_sums)?
+            }
+            .NegInf => {
+                let row_sums = g.sum_axis(g.abs(x)?, 1)?
+                return g.min(row_sums)?
+            }
+            .Fro | .P(_) => {}
+        }
+    }
+    g.vector_norm(x, ord, .None)?
+}
+
+/// Differentiable diagonal extraction (2D -> 1D) or diagonal embedding (1D -> 2D) at offset `diagonal`.
+pub fn Graph.diag(mut g: Graph, x: Node, diagonal: i64) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() == 1 {
+        let n = sh[0]
+        let abs_k: u64 = if diagonal < 0 { (-diagonal).to_u64() } else { diagonal.to_u64() }
+        let sz = n + abs_k
+        let flat_idxs = Vec.from_fn(n) { i =>
+            let r = if diagonal < 0 { i + abs_k } else { i }
+            let c = if diagonal > 0 { i + abs_k } else { i }
+            (r * sz + c).to_i64()
+        }
+        let zeros = g.constant(Tensor.zeros([sz * sz])?)
+        let idx = g.i64_constant(IndexTensor.from_vec([n], move flat_idxs)?)?
+        let flat = g.index_add(zeros, idx, x, 0)?
+        return g.reshape(flat, [sz, sz])?
+    }
+    if sh.len() == 2 {
+        let m = sh[0]
+        let n = sh[1]
+        let r0: u64 = if diagonal < 0 { (-diagonal).to_u64() } else { 0 }
+        let c0: u64 = if diagonal > 0 { diagonal.to_u64() } else { 0 }
+        if r0 >= m || c0 >= n { fail .OutOfBounds { axis: 0, index: std.num.max(r0, c0) } }
+        let dlen = std.num.min(m - r0, n - c0)
+        let flat_idxs = Vec.from_fn(dlen) { i => ((r0 + i) * n + (c0 + i)).to_i64() }
+        let flat = g.reshape(x, [m * n])?
+        let idx = g.i64_constant(IndexTensor.from_vec([dlen], move flat_idxs)?)?
+        return g.index_select(flat, idx, 0)?
+    }
+    fail .RankMismatch { expected: 2, actual: sh.len() }
+}
+
+/// Differentiable N-D diagonal extraction along axes `(dim1, dim2)` with `offset`.
+/// Appends the extracted diagonal as the trailing axis (matching `Tensor.diagonal`).
+pub fn Graph.diagonal(
+    mut g: Graph,
+    x: Node,
+    offset: i64,
+    dim1: u64,
+    dim2: u64,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    let rank = sh.len()
+    if rank < 2 { fail .RankMismatch { expected: 2, actual: rank } }
+    if dim1 >= rank { fail .InvalidAxis { axis: dim1, rank } }
+    if dim2 >= rank { fail .InvalidAxis { axis: dim2, rank } }
+    if dim1 == dim2 { fail .InvalidHyperparameter }
+    let perm: Vec<u64> = Vec.with_capacity(rank)
+    let out_prefix: Vec<u64> = Vec.with_capacity(rank - 2)
+    for ax in 0..rank {
+        if ax != dim1 && ax != dim2 {
+            perm.push(ax)
+            out_prefix.push(sh[ax])
+        }
+    }
+    perm.push(dim1)
+    perm.push(dim2)
+    let px = g.permute(x, perm.view_of())?
+    let m = sh[dim1]
+    let n = sh[dim2]
+    let r0: u64 = if offset < 0 { (-offset).to_u64() } else { 0 }
+    let c0: u64 = if offset > 0 { offset.to_u64() } else { 0 }
+    if r0 >= m || c0 >= n { fail .OutOfBounds { axis: dim1, index: std.num.max(r0, c0) } }
+    let dlen = std.num.min(m - r0, n - c0)
+    let flat_sh = out_prefix.clone()
+    flat_sh.push(m * n)
+    let flat = g.reshape(px, flat_sh.view_of())?
+    let flat_idxs = Vec.from_fn(dlen) { i => ((r0 + i) * n + (c0 + i)).to_i64() }
+    let idx = g.i64_constant(IndexTensor.from_vec([dlen], move flat_idxs)?)?
+    g.index_select(flat, idx, flat_sh.len() - 1)?
+}
+
+/// Differentiable matrix trace (sum of main diagonal entries) of a 2D `[m, n]` node.
+pub fn Graph.trace(mut g: Graph, x: Node) -> Node fails { Error } {
+    let sh = g.shape(x)?
+    if sh.len() != 2 { fail .RankMismatch { expected: 2, actual: sh.len() } }
+    g.sum(g.diag(x, 0)?)?
+}
+
+/// Differentiable outer product `a_i * b_j` of two 1D vectors `[m]` and `[n]`, producing `[m, n]`.
+pub fn Graph.outer(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let sa = g.shape(a)?.to_vec()
+    let sb = g.shape(b)?.to_vec()
+    if sa.len() != 1 { fail .RankMismatch { expected: 1, actual: sa.len() } }
+    if sb.len() != 1 { fail .RankMismatch { expected: 1, actual: sb.len() } }
+    let a2 = g.reshape(a, [sa[0], 1])?
+    let b2 = g.reshape(b, [1, sb[0]])?
+    g.mul(a2, b2)?
+}
+
+/// Differentiable Kronecker product of arbitrary-rank tensors `a` and `b`.
+pub fn Graph.kron(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let sa = g.shape(a)?.to_vec()
+    let sb = g.shape(b)?.to_vec()
+    let rank = std.num.max(sa.len(), sb.len())
+    if rank == 0 { return g.mul(a, b)? }
+    let a_pad = Vec.filled(rank, 1u64)
+    let b_pad = Vec.filled(rank, 1u64)
+    for i in 0..sa.len() { a_pad[rank - sa.len() + i] = sa[i] }
+    for i in 0..sb.len() { b_pad[rank - sb.len() + i] = sb[i] }
+    let a_inter = Vec.filled(rank * 2, 1u64)
+    let b_inter = Vec.filled(rank * 2, 1u64)
+    let out_sh = Vec.filled(rank, 1u64)
+    for i in 0..rank {
+        a_inter[2 * i] = a_pad[i]
+        b_inter[2 * i + 1] = b_pad[i]
+        out_sh[i] = a_pad[i] * b_pad[i]
+    }
+    let prod = g.mul(g.reshape(a, a_inter.view_of())?, g.reshape(b, b_inter.view_of())?)?
+    g.reshape(prod, out_sh.view_of())?
+}
+
+// --- Differentiable STFT & ISTFT on `Graph` ---
+
+/// Differentiable Short-Time Fourier Transform for 1D `[L]` -> `[n_fft/2 + 1, frames, 2]`
+/// or 2D `[B, L]` -> `[B, n_fft/2 + 1, frames, 2]` packed complex spectrogram.
+pub fn Graph.stft(
+    mut g: Graph,
+    signal: Node,
+    n_fft: u64,
+    hop_length: u64,
+    window: Option<Node>,
+    center: bool,
+) -> Node fails { Error } {
+    if n_fft < 2 || hop_length == 0 { fail .InvalidHyperparameter }
+    let sh = g.shape(signal)?.to_vec()
+    let rank = sh.len()
+    if rank != 1 && rank != 2 { fail .RankMismatch { expected: 1, actual: rank } }
+    let batches: u64 = if rank == 2 { sh[0] } else { 1 }
+    let sig_len = sh[rank - 1]
+    let pad = if center { n_fft / 2 } else { 0 }
+    let padded_len = sig_len + 2 * pad
+    if padded_len < n_fft { fail .IncompatibleShapes }
+    let num_frames = 1 + (padded_len - n_fft) / hop_length
+
+    let cur = if rank == 1 { g.reshape(signal, [1, sig_len])? } else { signal }
+    if pad > 0 {
+        cur = g.pad_axis(cur, 1, pad, pad, .Reflect)?
+    }
+    // Extract `[batches, num_frames, n_fft]` via 2D unfold on `[batches, 1, padded_len, 1]`.
+    let vol = g.reshape(cur, [batches, 1, padded_len, 1])?
+    let win_desc = Window { height: 1, width: n_fft, stride: 1, stride_w: .Some(hop_length.to_u32()) }
+    let patches = g.unfold(vol, win_desc)?
+    let frames = g.reshape(patches, [batches, num_frames, n_fft])?
+    let windowed = match window {
+        .Some(w) => {
+            let w_sh = g.shape(w)?
+            if w_sh.len() != 1 || w_sh[0] != n_fft { fail .IncompatibleShapes }
+            g.mul(frames, g.reshape(w, [1, 1, n_fft])?)?
+        }
+        .None => frames
+    }
+    // rfft along axis 2 -> `[batches, num_frames, freq_bins, 2]` -> permute to `[batches, freq_bins, num_frames, 2]`.
+    let spec = g.rfft(windowed, 2)?
+    let transposed = g.permute(spec, [0, 2, 1, 3])?
+    if rank == 1 { g.squeeze(transposed, 0)? } else { transposed }
+}
+
+/// Differentiable Inverse Short-Time Fourier Transform mapping `[freq_bins, frames, 2]` -> `[L]`
+/// or `[B, freq_bins, frames, 2]` -> `[B, L]` via overlap-add `fold` and window-energy normalization.
+pub fn Graph.istft(
+    mut g: Graph,
+    spec: Node,
+    n_fft: u64,
+    hop_length: u64,
+    window: Option<Node>,
+    center: bool,
+    length: Option<u64>,
+) -> Node fails { Error } {
+    if n_fft < 2 || hop_length == 0 { fail .InvalidHyperparameter }
+    let sh = g.shape(spec)?.to_vec()
+    let rank = sh.len()
+    if rank != 3 && rank != 4 { fail .RankMismatch { expected: 3, actual: rank } }
+    if sh[rank - 1] != 2 { fail .IncompatibleShapes }
+    let batches: u64 = if rank == 4 { sh[0] } else { 1 }
+    let freq_bins = sh[rank - 3]
+    let num_frames = sh[rank - 2]
+    if freq_bins != n_fft / 2 + 1 { fail .IncompatibleShapes }
+    let padded_len = (num_frames - 1) * hop_length + n_fft
+
+    let cur = if rank == 3 { g.unsqueeze(spec, 0)? } else { spec }
+    let permuted = g.permute(cur, [0, 2, 1, 3])?
+    let time_frames = g.irfft(permuted, 2, .Some(n_fft))?
+    let win_node: Node = match window {
+        .Some(w) => {
+            let w_sh = g.shape(w)?
+            if w_sh.len() != 1 || w_sh[0] != n_fft { fail .IncompatibleShapes }
+            w
+        }
+        .None => g.constant(Tensor.ones([n_fft])?)
+    }
+    let weighted = g.mul(time_frames, g.reshape(win_node, [1, 1, n_fft])?)?
+    let patches = g.reshape(weighted, [batches, 1, num_frames, 1, n_fft, 1])?
+    let win_desc = Window { height: 1, width: n_fft, stride: 1, stride_w: .Some(hop_length.to_u32()) }
+    let folded = g.fold(patches, [batches, 1, padded_len, 1], win_desc)?
+    let numer = g.reshape(folded, [batches, padded_len])?
+
+    // Window-squared overlap-add denominator (clamped at 1e-8).
+    let w2 = g.square(win_node)?
+    let w2_bcast = g.broadcast_to(g.reshape(w2, [1, 1, 1, 1, n_fft, 1])?, [1, 1, num_frames, 1, n_fft, 1])?
+    let denom_fold = g.fold(w2_bcast, [1, 1, padded_len, 1], win_desc)?
+    let denom = g.maximum(g.reshape(denom_fold, [1, padded_len])?, g.scalar(1.0e-8))?
+    let full_sig = g.div(numer, denom)?
+
+    let pad = if center { n_fft / 2 } else { 0 }
+    let trimmed = if length is .Some(target_len) {
+        if pad + target_len > padded_len { fail .IncompatibleShapes }
+        g.narrow(full_sig, 1, pad, target_len)?
+    } else if center {
+        if padded_len <= 2 * pad { fail .IncompatibleShapes }
+        g.narrow(full_sig, 1, pad, padded_len - 2 * pad)?
+    } else {
+        full_sig
+    }
+    if rank == 3 { g.squeeze(trimmed, 0)? } else { trimmed }
+}
+
+// --- Differentiable Complex Graph Ops (interleaved `[..., 2]` representation) ---
+
+priv fn require_complex_node(g: Graph, z: Node) -> Vec<u64> fails { Error } {
+    let sh = g.shape(z)?.to_vec()
+    if sh.is_empty() || sh[sh.len() - 1] != 2 { fail .IncompatibleShapes }
+    sh
+}
+
+/// Packs matching real and imaginary `Node`s `[...]` into a complex `[..., 2]` node.
+pub fn Graph.complex_pack(mut g: Graph, re: Node, im: Node) -> Node fails { Error } {
+    if !g.shape(re)?.eq(g.shape(im)?) { fail .IncompatibleShapes }
+    pack_complex_pair(mut g, re, im)?
+}
+
+/// Unpacks a complex `[..., 2]` node into its `(real, imag)` component nodes `[...]`.
+pub fn Graph.complex_unpack(mut g: Graph, z: Node) -> (Node, Node) fails { Error } {
+    let _ = require_complex_node(g, z)?
+    unpack_complex_pair(mut g, z)?
+}
+
+/// Complex elementwise addition on `[..., 2]` packed complex nodes with broadcasting.
+pub fn Graph.complex_add(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let _ = require_complex_node(g, a)?
+    let _ = require_complex_node(g, b)?
+    g.add(a, b)?
+}
+
+/// Complex elementwise subtraction on `[..., 2]` packed complex nodes with broadcasting.
+pub fn Graph.complex_sub(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let _ = require_complex_node(g, a)?
+    let _ = require_complex_node(g, b)?
+    g.sub(a, b)?
+}
+
+/// Complex elementwise multiplication `(ar*br - ai*bi, ar*bi + ai*br)` on `[..., 2]` nodes.
+pub fn Graph.complex_mul(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let (ar, ai) = g.complex_unpack(a)?
+    let (br, bi) = g.complex_unpack(b)?
+    let re = g.sub(g.mul(ar, br)?, g.mul(ai, bi)?)?
+    let im = g.add(g.mul(ar, bi)?, g.mul(ai, br)?)?
+    pack_complex_pair(mut g, re, im)?
+}
+
+/// Complex elementwise division `a / b` on `[..., 2]` nodes.
+pub fn Graph.complex_div(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let (ar, ai) = g.complex_unpack(a)?
+    let (br, bi) = g.complex_unpack(b)?
+    let denom = g.add(g.square(br)?, g.square(bi)?)?
+    let re = g.div(g.add(g.mul(ar, br)?, g.mul(ai, bi)?)?, denom)?
+    let im = g.div(g.sub(g.mul(ai, br)?, g.mul(ar, bi)?)?, denom)?
+    pack_complex_pair(mut g, re, im)?
+}
+
+/// Complex conjugate `(re, -im)` on a `[..., 2]` complex node.
+pub fn Graph.complex_conj(mut g: Graph, z: Node) -> Node fails { Error } {
+    let (re, im) = g.complex_unpack(z)?
+    pack_complex_pair(mut g, re, g.neg(im)?)?
+}
+
+/// Complex magnitude `sqrt(re^2 + im^2)` of a `[..., 2]` complex node, returning real `[...]`.
+pub fn Graph.complex_abs(mut g: Graph, z: Node) -> Node fails { Error } {
+    let (re, im) = g.complex_unpack(z)?
+    g.sqrt(g.add(g.square(re)?, g.square(im)?)?)?
+}
+
+/// Complex phase angle `atan2(im, re)` of a `[..., 2]` complex node, returning real `[...]`.
+pub fn Graph.complex_angle(mut g: Graph, z: Node) -> Node fails { Error } {
+    let (re, im) = g.complex_unpack(z)?
+    g.atan2(im, re)?
+}
+
+/// Complex exponential `exp(re) * (cos(im), sin(im))` of a `[..., 2]` complex node.
+pub fn Graph.complex_exp(mut g: Graph, z: Node) -> Node fails { Error } {
+    let (re, im) = g.complex_unpack(z)?
+    let mag = g.exp(re)?
+    pack_complex_pair(mut g, g.mul(mag, g.cos(im)?)?, g.mul(mag, g.sin(im)?)?)?
+}
+
+/// Complex matrix multiplication `(Ar @ Br - Ai @ Bi, Ar @ Bi + Ai @ Br)` on `[..., M, K, 2]` × `[..., K, N, 2]`.
+pub fn Graph.complex_matmul(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    let (ar, ai) = g.complex_unpack(a)?
+    let (br, bi) = g.complex_unpack(b)?
+    let re = g.sub(g.matmul(ar, br)?, g.matmul(ai, bi)?)?
+    let im = g.add(g.matmul(ar, bi)?, g.matmul(ai, br)?)?
+    pack_complex_pair(mut g, re, im)?
+}
+
+// --- In-Graph `unique`, `nonzero`, and `argwhere` (runtime-dynamic safe with static padded outputs) ---
+
+priv fn unique_exec(ins: [Tensor]) -> Vec<Tensor> fails { Error } {
+    let x = ins[0]
+    let n = x.numel()
+    let ures = x.unique_with_counts()?
+    let u_len = ures.values.numel()
+    let vals = Vec.filled(n, 0.0f32)
+    let u_data = ures.values.data()
+    for i in 0..u_len { vals[i] = u_data[i] }
+    let inv = Vec.from_fn(n) { i => ures.inverse_indices.data()[i].to_f32() }
+    let cnts = Vec.filled(n, 0.0f32)
+    let c_data = ures.counts.data()
+    for i in 0..u_len { cnts[i] = c_data[i].to_f32() }
+    let vt = Tensor.from_vec([n], move vals)?
+    let it = Tensor.from_vec([n], move inv)?
+    let ct = Tensor.from_vec([n], move cnts)?
+    [move vt, move it, move ct, Tensor.scalar(u_len.to_f32())]
+}
+
+/// Computes sorted unique values, inverse indices, counts, and scalar `count` on any runtime `Node`.
+/// Outputs use static shape `[numel]` (valid prefix length is `count`) so dynamic graph inputs work cleanly.
+pub fn Graph.unique(mut g: Graph, x: Node) -> GraphUniqueResult fails { Error } {
+    let n = elements(g.shape(x)?)?
+    let outs = record_builtin_custom_multi(
+        mut g,
+        "unique",
+        [x],
+        [[n], [n], [n], []],
+        [.F32, .I64, .I64, .I64],
+        [],
+        [],
+        .None,
+        .Unique,
+    )?
+    GraphUniqueResult { values: outs[0], inverse: outs[1], counts: outs[2], count: outs[3] }
+}
+
+priv fn nonzero_exec(ins: [Tensor]) -> Vec<Tensor> fails { Error } {
+    let x = ins[0]
+    let sh = x.shape()
+    let rank = std.num.max(1u64, sh.len())
+    let n = x.numel()
+    let coords = Vec.filled(n * rank, -1.0f32)
+    let count: u64 = 0
+    if x.nonzero_opt()? is .Some(nz) {
+        let nz_rows = nz.shape()[0]
+        let nz_d = nz.data()
+        count = nz_rows
+        for r in 0..nz_rows {
+            for c in 0..rank {
+                coords[r * rank + c] = nz_d[r * rank + c].to_f32()
+            }
+        }
+    }
+    let idx_t = Tensor.from_vec([n, rank], move coords)?
+    [move idx_t, Tensor.scalar(count.to_f32())]
+}
+
+/// Finds coordinates of all nonzero elements in `x` at runtime, returning static-shape padded
+/// `I64` coordinates `[numel, rank]` (padded with `-1`) and scalar `I64` `count`.
+pub fn Graph.nonzero(mut g: Graph, x: Node) -> GraphNonzeroResult fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    let n = elements(sh.view_of())?
+    let rank = std.num.max(1u64, sh.len())
+    let outs = record_builtin_custom_multi(
+        mut g,
+        "nonzero",
+        [x],
+        [[n, rank], []],
+        [.I64, .I64],
+        [],
+        [],
+        .None,
+        .Nonzero,
+    )?
+    GraphNonzeroResult { indices: outs[0], count: outs[1] }
+}
+
+/// Alias for `Graph.nonzero` returning padded `[numel, rank]` nonzero coordinates and scalar `count`.
+pub fn Graph.argwhere(mut g: Graph, x: Node) -> GraphNonzeroResult fails { Error } {
+    g.nonzero(x)?
+}
+
+// --- Native Integer Bitwise Ops on `Graph` ---
+
+priv fn bitwise_binary_exec(ins: [TypedTensor], i64_attrs: [i64]) -> TypedTensor fails { Error } {
+    let code = i64_attrs[0]
+    let a = ins[0]
+    let b = ins[1]
+    let out_dt = graph_promote_dtype(a.dtype(), b.dtype())
+    let (dims, ls, rs) = binary_layout(a.shape(), b.shape())?
+    let n = elements(dims.view_of())?
+    let av = a.to_i64_vec()
+    let bv = b.to_i64_vec()
+    let flat = ls.is_empty()
+    let out = Vec.from_fn(n) { i =>
+        let ia = if flat { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+        let ib = if flat { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+        let x = av[ia]
+        let y = bv[ib]
+        if code == 0 {
+            x & y
+        } else if code == 1 {
+            x | y
+        } else if code == 2 {
+            x ^ y
+        } else if code == 3 {
+            let sh = if y < 0 { 0u64 } else if y > 63 { 63u64 } else { y.to_u64() }
+            (x.to_u64() << sh).to_i64()
+        } else {
+            let sh = if y < 0 { 0i64 } else if y > 63 { 63i64 } else { y }
+            x >> sh
+        }
+    }
+    pack_i64_to_dtype(dims.view_of(), out.view_of(), out_dt)?
+}
+
+priv fn bitwise_not_exec(ins: [TypedTensor]) -> TypedTensor fails { Error } {
+    let a = ins[0]
+    let dt = a.dtype()
+    let av = a.to_i64_vec()
+    let out = Vec.from_fn(av.len()) { i =>
+        if dt is .Bool { if av[i] == 0 { 1i64 } else { 0i64 } } else { av[i] ^ -1i64 }
+    }
+    pack_i64_to_dtype(a.shape(), out.view_of(), dt)?
+}
+
+priv fn graph_bitwise_binary(
+    mut g: Graph,
+    name: str,
+    code: i64,
+    a: Node,
+    b: Node,
+) -> Node fails { Error } {
+    let da = g.dtype(a)?
+    let db = g.dtype(b)?
+    if da.is_floating() || db.is_floating() { fail .UnsupportedDType }
+    let (dims, _, _) = binary_layout(g.shape(a)?, g.shape(b)?)?
+    let out_dt = graph_promote_dtype(da, db)
+    record_builtin_custom(
+        mut g, name, [a, b], dims.view_of(), out_dt, [], [code], .None, .BitwiseBinary, true,
+    )?
+}
+
+/// Elementwise bitwise AND (`a & b`) on integer/bool `Graph` nodes with NumPy broadcasting.
+pub fn Graph.bitwise_and(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    graph_bitwise_binary(mut g, "bitwise_and", 0, a, b)?
+}
+
+/// Elementwise bitwise OR (`a | b`) on integer/bool `Graph` nodes with NumPy broadcasting.
+pub fn Graph.bitwise_or(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    graph_bitwise_binary(mut g, "bitwise_or", 1, a, b)?
+}
+
+/// Elementwise bitwise XOR (`a ^ b`) on integer/bool `Graph` nodes with NumPy broadcasting.
+pub fn Graph.bitwise_xor(mut g: Graph, a: Node, b: Node) -> Node fails { Error } {
+    graph_bitwise_binary(mut g, "bitwise_xor", 2, a, b)?
+}
+
+/// Elementwise bitwise left shift (`a << shift`) on integer `Graph` nodes with NumPy broadcasting.
+pub fn Graph.bitwise_shl(mut g: Graph, a: Node, shift: Node) -> Node fails { Error } {
+    graph_bitwise_binary(mut g, "bitwise_shl", 3, a, shift)?
+}
+
+/// Elementwise arithmetic bitwise right shift (`a >> shift`) on integer `Graph` nodes with NumPy broadcasting.
+pub fn Graph.bitwise_shr(mut g: Graph, a: Node, shift: Node) -> Node fails { Error } {
+    graph_bitwise_binary(mut g, "bitwise_shr", 4, a, shift)?
+}
+
+/// Elementwise bitwise NOT (`!a`) on integer/bool `Graph` nodes.
+pub fn Graph.bitwise_not(mut g: Graph, a: Node) -> Node fails { Error } {
+    let dt = g.dtype(a)?
+    if dt.is_floating() { fail .UnsupportedDType }
+    let dims = g.shape(a)?.to_vec()
+    record_builtin_custom(mut g, "bitwise_not", [a], dims.view_of(), dt, [], [], .None, .BitwiseNot, true)?
+}
+
+// --- Fast O(N) Prefix Scan (`cumsum_fast`, `cumprod_fast`), O(V log S) `searchsorted_fast`, & Runtime-Mask-Safe Ops ---
+
+priv fn cumsum_fast_exec(ins: [Tensor], i64_attrs: [i64]) -> Tensor fails { Error } {
+    let x = ins[0]
+    let axis = i64_attrs[0].to_u64()
+    let rev = i64_attrs[1] != 0
+    let sh = x.shape()
+    let width = axis_width(sh, axis)?
+    let outer = elements(sh[0..axis])?
+    let inner = elements(sh[axis + 1..sh.len()])?
+    let xd = x.data()
+    let out = Vec.filled(xd.len(), 0.0f32)
+    for o in 0..outer {
+        let base = o * width * inner
+        for k in 0..inner {
+            let acc: f64 = 0.0
+            for step in 0..width {
+                let j = if rev { width - 1 - step } else { step }
+                let idx = base + j * inner + k
+                acc += xd[idx].to_f64()
+                out[idx] = acc.to_f32()
+            }
+        }
+    }
+    Tensor.from_vec(sh, move out)?
+}
+
+priv fn cumsum_fast_dir(mut g: Graph, x: Node, axis: u64, reverse: bool) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    let width = axis_width(sh.view_of(), axis)?
+    if width == 1 { return x }
+    record_builtin_custom(
+        mut g,
+        if reverse { "cumsum_rev_fast" } else { "cumsum_fast" },
+        [x],
+        sh.view_of(),
+        .F32,
+        [],
+        [axis.to_i64(), if reverse { 1i64 } else { 0i64 }],
+        .GraphVjp,
+        .CumsumFast,
+        false,
+    )?
+}
+
+/// Fast `O(N)` time / `O(1)` graph-node differentiable prefix sum along `axis` (with exact
+/// reverse-scan VJP and JVP supporting higher-order AD, avoiding `O(W^2)` matmul expansion).
+pub fn Graph.prefix_sum(mut g: Graph, x: Node, axis: u64) -> Node fails { Error } {
+    cumsum_fast_dir(mut g, x, axis, false)?
+}
+
+priv fn cumprod_fast_exec(ins: [Tensor], i64_attrs: [i64]) -> Tensor fails { Error } {
+    let x = ins[0]
+    let axis = i64_attrs[0].to_u64()
+    let sh = x.shape()
+    let width = axis_width(sh, axis)?
+    let outer = elements(sh[0..axis])?
+    let inner = elements(sh[axis + 1..sh.len()])?
+    let xd = x.data()
+    let out = Vec.filled(xd.len(), 0.0f32)
+    for o in 0..outer {
+        let base = o * width * inner
+        for k in 0..inner {
+            let acc: f64 = 1.0
+            for j in 0..width {
+                let idx = base + j * inner + k
+                acc *= xd[idx].to_f64()
+                out[idx] = acc.to_f32()
+            }
+        }
+    }
+    Tensor.from_vec(sh, move out)?
+}
+
+priv fn cumprod_fast_bwd_exec(ins: [Tensor], i64_attrs: [i64]) -> Tensor fails { Error } {
+    let x = ins[0]
+    let dy_t = ins[2]
+    let axis = i64_attrs[0].to_u64()
+    let sh = x.shape()
+    let width = axis_width(sh, axis)?
+    let outer = elements(sh[0..axis])?
+    let inner = elements(sh[axis + 1..sh.len()])?
+    let xd = x.data()
+    let dyd = dy_t.data()
+    let dx = Vec.filled(xd.len(), 0.0f32)
+    let pref = Vec.filled(width, 1.0f64)
+    for o in 0..outer {
+        let base = o * width * inner
+        for k in 0..inner {
+            let p: f64 = 1.0
+            for j in 0..width {
+                pref[j] = p
+                p *= xd[base + j * inner + k].to_f64()
+            }
+            let acc: f64 = 0.0
+            for step in 0..width {
+                let i = width - 1 - step
+                let idx = base + i * inner + k
+                acc = dyd[idx].to_f64() + (if i + 1 < width {
+                    xd[base + (i + 1) * inner + k].to_f64() * acc
+                } else {
+                    0.0
+                })
+                dx[idx] = (pref[i] * acc).to_f32()
+            }
+        }
+    }
+    Tensor.from_vec(sh, move dx)?
+}
+
+priv fn cumprod_fast_jvp_exec(ins: [Tensor], i64_attrs: [i64]) -> Tensor fails { Error } {
+    let x = ins[0]
+    let dx = ins[1]
+    let axis = i64_attrs[0].to_u64()
+    let sh = x.shape()
+    let width = axis_width(sh, axis)?
+    let outer = elements(sh[0..axis])?
+    let inner = elements(sh[axis + 1..sh.len()])?
+    let xd = x.data()
+    let dxd = dx.data()
+    let out = Vec.filled(xd.len(), 0.0f32)
+    for o in 0..outer {
+        let base = o * width * inner
+        for k in 0..inner {
+            let y_prev: f64 = 1.0
+            let dy_prev: f64 = 0.0
+            for j in 0..width {
+                let idx = base + j * inner + k
+                let xv = xd[idx].to_f64()
+                let dxv = dxd[idx].to_f64()
+                let dy_cur = dy_prev * xv + y_prev * dxv
+                let y_cur = y_prev * xv
+                out[idx] = dy_cur.to_f32()
+                y_prev = y_cur
+                dy_prev = dy_cur
+            }
+        }
+    }
+    Tensor.from_vec(sh, move out)?
+}
+
+/// Fast `O(N)` time / `O(1)` graph-node differentiable cumulative product along `axis`
+/// with zero-safe exact `O(N)` Horner-recurrence VJP and JVP.
+pub fn Graph.prefix_prod(mut g: Graph, x: Node, axis: u64) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    let width = axis_width(sh.view_of(), axis)?
+    if width == 1 { return x }
+    record_builtin_custom(
+        mut g, "cumprod_fast", [x], sh.view_of(), .F32, [], [axis.to_i64()], .HostVjp, .CumprodFast, false,
+    )?
+}
+
+priv fn searchsorted_fast_exec(ins: [TypedTensor], i64_attrs: [i64]) -> TypedTensor fails { Error } {
+    let s_t = ins[0].to_tensor()
+    let v_t = ins[1].to_tensor()
+    let side: SearchSide = if i64_attrs[0] != 0 { .Right } else { .Left }
+    let idx = s_t.searchsorted(v_t, side)?
+    TypedTensor.from_i64(idx.shape(), idx.data())?
+}
+
+/// Fast `O(V log S)` binary-search `searchsorted` returning exact `I64` insertion indices
+/// without `O(V * S)` broadcast materialization.
+pub fn Graph.binary_search(
+    mut g: Graph,
+    sorted_seq: Node,
+    values: Node,
+    side: SearchSide,
+) -> Node fails { Error } {
+    let s_sh = g.shape(sorted_seq)?.to_vec()
+    if s_sh.is_empty() { fail .RankMismatch { expected: 1, actual: 0 } }
+    let v_sh = g.shape(values)?.to_vec()
+    if s_sh.len() > 1 {
+        if v_sh.len() != s_sh.len() { fail .RankMismatch { expected: s_sh.len(), actual: v_sh.len() } }
+        for i in 0..s_sh.len() - 1 {
+            if s_sh[i] != v_sh[i] { fail .IncompatibleShapes }
+        }
+    }
+    record_builtin_custom(
+        mut g,
+        "searchsorted_fast",
+        [sorted_seq, values],
+        v_sh.view_of(),
+        .I64,
+        [],
+        [if side is .Right { 1i64 } else { 0i64 }],
+        .None,
+        .SearchsortedFast,
+        true,
+    )?
+}
+
+priv fn masked_select_padded_exec(ins: [Tensor]) -> Vec<Tensor> fails { Error } {
+    let x = ins[0]
+    let mask = ins[1]
+    let n = x.numel()
+    let xd = x.data()
+    let md = mask.data()
+    let out = Vec.filled(n, 0.0f32)
+    let count: u64 = 0
+    for i in 0..n {
+        if md[i] != 0.0 {
+            out[count] = xd[i]
+            count += 1
+        }
+    }
+    let ot = Tensor.from_vec([n], move out)?
+    [move ot, Tensor.scalar(count.to_f32())]
+}
+
+priv fn masked_select_padded_bwd_exec(ins: [Tensor]) -> Tensor fails { Error } {
+    let x = ins[0]
+    let mask = ins[1]
+    let dy = ins[2]
+    let n = x.numel()
+    let md = mask.data()
+    let dyd = dy.data()
+    let dx = Vec.filled(n, 0.0f32)
+    let pos: u64 = 0
+    for i in 0..n {
+        if md[i] != 0.0 {
+            dx[i] = dyd[pos]
+            pos += 1
+        }
+    }
+    Tensor.from_vec(x.shape(), move dx)?
+}
+
+/// Runtime-mask-safe differentiable masked select: selects elements of `x` where `mask != 0`
+/// into a static-shape padded 1D tensor `[numel]` plus scalar `I64` `count` (works on dynamic
+/// computed masks, not only static leaves, with exact scatter VJP).
+pub fn Graph.masked_select_padded(
+    mut g: Graph,
+    x: Node,
+    mask: Node,
+) -> (Node, Node) fails { Error } {
+    let (dims, _, _) = broadcast_layout(g.shape(x)?, g.shape(mask)?)?
+    let xb = if g.shape(x)?.eq(dims.view_of()) { x } else { g.broadcast_to(x, dims.view_of())? }
+    let mb = if g.shape(mask)?.eq(dims.view_of()) { mask } else { g.broadcast_to(mask, dims.view_of())? }
+    let n = elements(dims.view_of())?
+    let outs = record_builtin_custom_multi(
+        mut g,
+        "masked_select_padded",
+        [xb, mb],
+        [[n], []],
+        [.F32, .I64],
+        [],
+        [],
+        .HostVjp,
+        .MaskedSelectPadded,
+    )?
+    (outs[0], outs[1])
+}
+
+/// Runtime-mask-safe differentiable masked fill: replaces elements where `mask != 0` with `value`
+/// while ensuring zero gradient leak (never producing `0 * inf = NaN` when `value` is `-inf`/`inf`).
+pub fn Graph.safe_masked_fill(
+    mut g: Graph,
+    x: Node,
+    mask: Node,
+    value: f32,
+) -> Node fails { Error } {
+    // `Op.Select` routes `dy` directly to `0.0` on masked slots (never multiplying `dy * value`).
+    let fill_node = g.scalar(value)
+    g.select(mask, fill_node, x)?
+}
+
+/// Runtime-mask-safe differentiable division `a / b` that substitutes `1.0` for `|b| <= eps`
+/// before dividing and masks the output to `0.0`, preventing `0/0` or `NaN` gradients on masked elements.
+pub fn Graph.safe_div(mut g: Graph, a: Node, b: Node, eps: f32) -> Node fails { Error } {
+    if !eps.is_finite() || eps < 0.0 { fail .InvalidHyperparameter }
+    let safe_mask = g.gt(g.abs(b)?, g.scalar(eps))?
+    let safe_b = g.select(safe_mask, b, g.scalar(1.0))?
+    let ratio = g.div(a, safe_b)?
+    g.select(safe_mask, ratio, g.scalar(0.0))?
+}
+
+/// Runtime-mask-safe double-select `where(cond, a, b)` ensuring inactive branch values never
+/// contaminate gradients via `0 * NaN`.
+pub fn Graph.safe_where(mut g: Graph, cond: Node, a: Node, b: Node) -> Node fails { Error } {
+    let zero = g.scalar(0.0)
+    let safe_a = g.select(cond, a, zero)?
+    let safe_b = g.select(cond, zero, b)?
+    g.select(cond, safe_a, safe_b)?
+}
