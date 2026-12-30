@@ -1,0 +1,671 @@
+/// Per-op multi-device graph placement (`DevicePlacement`, `MultiDeviceSession`) and
+/// CPU parameter/optimizer-state offloading hooks (`OffloadConfig`, `CpuOffloadSession`).
+namespace heme.cuda
+
+// --- Per-Op Multi-Device Placement & Execution ---
+
+/// Maps graph nodes to target HAL device ordinals for heterogeneous / pipeline-split execution.
+pub struct DevicePlacement {
+    priv default_device: i32
+    priv overrides: Vec<(u64, i32)>
+}
+
+/// Creates a placement policy assigning unplaced nodes to `default_device`.
+pub fn DevicePlacement.new(default_device: i32) -> DevicePlacement {
+    DevicePlacement { default_device, overrides: [] }
+}
+
+/// Assigns `node` to execute on `device`.
+pub fn DevicePlacement.place(mut p: DevicePlacement, node: heme.Node, device: i32) {
+    let idx = node.index()
+    for i in 0..p.overrides.len() {
+        if p.overrides[i].0 == idx {
+            p.overrides[i] = (idx, device)
+            return
+        }
+    }
+    p.overrides.push((idx, device))
+}
+
+/// Assigns every node in `nodes` to execute on `device`.
+pub fn DevicePlacement.place_many(mut p: DevicePlacement, nodes: [heme.Node], device: i32) {
+    for n in nodes { p.place(n, device) }
+}
+
+/// Returns the device ordinal assigned to `node`.
+pub fn DevicePlacement.device_of(p: DevicePlacement, node: heme.Node) -> i32 {
+    let idx = node.index()
+    for pair in p.overrides {
+        if pair.0 == idx { return pair.1 }
+    }
+    p.default_device
+}
+
+@derive(Copy)
+priv struct CrossDeviceEdge {
+    priv src_stage: u64
+    priv src_slot: u64
+    priv dst_slot: u64
+    priv byte_len: u64
+}
+
+priv struct DeviceStage {
+    priv device: i32
+    priv handle: u64
+    priv slot_count: u64
+    priv incoming: Vec<CrossDeviceEdge>
+}
+
+@derive(Copy)
+priv struct PlacedNodeRef {
+    priv node: heme.Node
+    priv stage_idx: u64
+    priv slot: u64
+    priv device: i32
+    priv numel: u64
+    priv shape_off: u32
+    priv shape_len: u32
+    priv heme_dtype: heme.DType
+    priv native_dtype: DType
+    priv leaf: Option<heme.Leaf>
+    priv is_virtual: bool
+}
+
+/// Executes a single `heme.Graph` across multiple HAL devices according to a `DevicePlacement`,
+/// partitioning ops into topological per-device stages and transferring boundary tensors between
+/// devices via `slot_copy_d2d` (with typed host fallback when peer D2D is unavailable).
+pub linear struct MultiDeviceSession {
+    priv stages: Vec<DeviceStage>
+    priv nodes: Vec<PlacedNodeRef>
+    priv shape_pool: Vec<u64>
+    priv ready: bool
+}
+
+priv fn close_device_stages(stages: [DeviceStage]) needs { Native } {
+    for st in stages { Native.close(st.handle) }
+}
+
+priv fn placed_shape(m: MultiDeviceSession, r: PlacedNodeRef) -> [u64] from { m } {
+    let off = r.shape_off.to_u64()
+    m.shape_pool.view_of()[off..off + r.shape_len.to_u64()]
+}
+
+priv fn placed_lookup(
+    m: MultiDeviceSession,
+    node: heme.Node,
+) -> PlacedNodeRef fails { heme.Error } {
+    let i = node.index()
+    if i >= m.nodes.len() || m.nodes[i].node != node { fail .ForeignNode }
+    m.nodes[i]
+}
+
+priv fn plan_op_operand_slots(op: Spec) -> ([u64; 3], u64) {
+    if op.op == 0 { return ([0, 0, 0], 0) }
+    if op.op == OP_CUSTOM {
+        let mask = op.left[0]
+        let out: [u64; 3] = [0, 0, 0]
+        let k: u64 = 0
+        if mask == 0 || (mask & 1) != 0 { out[k] = op.a; k += 1 }
+        if (mask & 2) != 0 { out[k] = op.b; k += 1 }
+        if (mask & 4) != 0 { out[k] = op.c; k += 1 }
+        return (out, k)
+    }
+    let has_b = op.op == OP_MATMUL
+        || (op.op >= OP_ADD && op.op <= OP_DIV)
+        || (op.op >= OP_POW && op.op <= OP_GE)
+        || op.op == OP_SELECT || op.op == OP_CONCAT || op.op == OP_RAND_UNIFORM
+        || op.op == OP_GATHER_AXIS || op.op == OP_SCATTER_ADD
+        || op.op == OP_INDEX_SELECT || op.op == OP_INDEX_ADD
+        || op.op == OP_QMATMUL || op.op == OP_CONV3D
+        || op.op == OP_GROUPED_GEMM || op.op == OP_PAGED_ATTN
+        || op.op == OP_FLASH_ATTN_VARLEN
+    let has_c = op.op == OP_SELECT || op.op == OP_SCATTER_ADD || op.op == OP_INDEX_ADD
+        || op.op == OP_GROUPED_GEMM || op.op == OP_PAGED_ATTN || op.op == OP_FLASH_ATTN_VARLEN
+        || (op.op == OP_QMATMUL && (op.flags == QUANT_W4A16_INT4 || op.flags == QUANT_W8A8))
+        || (op.op == OP_CONV3D && (op.flags & 1) != 0)
+    if has_c { return ([op.a, op.b, op.c], 3) }
+    if has_b { return ([op.a, op.b, 0], 2) }
+    ([op.a, 0, 0], 1)
+}
+
+priv fn remap_op_slots(mut spec: Spec, slot_map: [u64]) {
+    if spec.op == 0 { return }
+    let (_, arity) = plan_op_operand_slots(spec)
+    if arity >= 1 { spec.a = slot_map[spec.a] }
+    if arity >= 2 { spec.b = slot_map[spec.b] }
+    if arity >= 3 { spec.c = slot_map[spec.c] }
+}
+
+/// Compiles and opens `g` across multiple devices according to `placement` using HAL library `path`.
+pub fn MultiDeviceSession.open(
+    g: heme.Graph,
+    placement: DevicePlacement,
+    path: str,
+    options: SessionOptions,
+) -> MultiDeviceSession needs { Native } fails { Error, heme.Error } {
+    let plan = compile_plan_ex(g, options, false)?
+    if !plan.cf_entries.is_empty() { fail Error.Unsupported }
+    let num_slots = plan.ops.len()
+    if num_slots == 0 { fail Error.InvalidPlan }
+
+    // Map each physical plan slot to its owning device ordinal.
+    let slot_dev = Vec.filled(num_slots, placement.default_device)
+    for b in plan.nodes {
+        if !b.is_virtual && !b.is_reshape {
+            slot_dev[b.slot] = placement.device_of(b.node)
+        }
+    }
+    // Propagate consumer device to helper slots created for multi-op expansions.
+    let s_rev = num_slots
+    while s_rev > 0 {
+        s_rev -= 1
+        let (deps, arity) = plan_op_operand_slots(plan.ops[s_rev].spec)
+        for d in 0..arity {
+            let dep = deps[d]
+            let has_node = for b in plan.nodes {
+                if !b.is_virtual && !b.is_reshape && b.slot == dep { break true }
+            } else {
+                false
+            }
+            if !has_node { slot_dev[dep] = slot_dev[s_rev] }
+        }
+    }
+
+    // Partition physical slots into maximal contiguous same-device stages.
+    let stage_ranges: Vec<(i32, u64, u64)> = []
+    let start: u64 = 0
+    while start < num_slots {
+        let dev = slot_dev[start]
+        let end = start + 1
+        while end < num_slots && slot_dev[end] == dev { end += 1 }
+        stage_ranges.push((dev, start, end))
+        start = end
+    }
+
+    let slot_owner_stage = Vec.filled(num_slots, 0u64)
+    let slot_owner_local = Vec.filled(num_slots, 0u64)
+    let stages: Vec<DeviceStage> = Vec.with_capacity(stage_ranges.len())
+    errdefer close_device_stages(stages)
+
+    for st_idx in 0..stage_ranges.len() {
+        let (dev, lo, hi) = stage_ranges[st_idx]
+        // Find all external slots referenced by ops in [lo, hi).
+        let ext_seen = Vec.filled(num_slots, false)
+        let ext_slots: Vec<u64> = []
+        for s_id in lo..hi {
+            let (deps, arity) = plan_op_operand_slots(plan.ops[s_id].spec)
+            for d in 0..arity {
+                let dep = deps[d]
+                if dep < lo && !ext_seen[dep] {
+                    ext_seen[dep] = true
+                    ext_slots.push(dep)
+                }
+            }
+        }
+        let local_total = ext_slots.len() + (hi - lo)
+        let handle = open_native(path, dev, local_total)?
+        errdefer Native.close(handle)
+        apply_options(handle, options)?
+
+        let local_map = Vec.filled(num_slots, 0u64)
+        let incoming: Vec<CrossDeviceEdge> = Vec.with_capacity(ext_slots.len())
+        let next_local: u64 = 0
+        for ext_s in ext_slots {
+            let src_spec = plan.ops[ext_s].spec
+            let ext_dt = decode_dtype(src_spec.dtype.to_u32())?
+            let ext_ndt = resolve_native_slot_dtype(ext_dt, src_spec.op, src_spec.count, options.storage_dtype)
+            let bytes = ext_ndt.byte_size(src_spec.count)?
+            let leaf_spec = Spec { count: src_spec.count, dtype: dtype_code(ext_ndt).to_u64() }
+            check_status(Native.append_typed(handle, leaf_spec, Vec.filled(bytes, 0u8)))?
+            local_map[ext_s] = next_local
+            incoming.push(CrossDeviceEdge {
+                src_stage: slot_owner_stage[ext_s],
+                src_slot: slot_owner_local[ext_s],
+                dst_slot: next_local,
+                byte_len: bytes,
+            })
+            next_local += 1
+        }
+
+        for s_id in lo..hi {
+            let op = plan.ops[s_id]
+            let remapped = op.spec
+            remap_op_slots(mut remapped, local_map)
+            match op.init {
+                .GraphLeaf(nd) => {
+                    check_status(Native.append(handle, remapped, g.read(nd)?.data()))?
+                }
+                .F32(vals) => check_status(Native.append(handle, remapped, vals))?
+                .Bytes(raw) => check_status(Native.append_typed(handle, remapped, raw))?
+                .None => {
+                    if op.use_typed {
+                        check_status(Native.append_typed(handle, remapped, []))?
+                    } else {
+                        check_status(Native.append(handle, remapped, []))?
+                    }
+                }
+            }
+            local_map[s_id] = next_local
+            slot_owner_stage[s_id] = st_idx
+            slot_owner_local[s_id] = next_local
+            next_local += 1
+        }
+
+        stages.push(DeviceStage { device: dev, handle, slot_count: next_local, incoming })
+    }
+
+    let placed: Vec<PlacedNodeRef> = Vec.with_capacity(plan.nodes.len())
+    for b in plan.nodes {
+        let st_idx = if b.is_virtual { 0 } else { slot_owner_stage[b.slot] }
+        let l_slot = if b.is_virtual { 0 } else { slot_owner_local[b.slot] }
+        let dev = if b.is_virtual { placement.default_device } else { stages[st_idx].device }
+        placed.push(PlacedNodeRef {
+            node: b.node,
+            stage_idx: st_idx,
+            slot: l_slot,
+            device: dev,
+            numel: b.numel,
+            shape_off: b.shape_off,
+            shape_len: b.shape_len,
+            heme_dtype: b.heme_dtype,
+            native_dtype: b.native_dtype,
+            leaf: b.leaf,
+            is_virtual: b.is_virtual,
+        })
+    }
+
+    MultiDeviceSession {
+        stages,
+        nodes: placed,
+        shape_pool: plan.shape_pool,
+        ready: false,
+    }
+}
+
+/// Returns the number of per-device execution stages compiled into `m`.
+pub fn MultiDeviceSession.stage_count(m: MultiDeviceSession) -> u64 { m.stages.len() }
+
+/// Returns the HAL device ordinal executing `node`.
+pub fn MultiDeviceSession.device_of(
+    m: MultiDeviceSession,
+    node: heme.Node,
+) -> i32 fails { heme.Error } {
+    placed_lookup(m, node)?.device
+}
+
+/// Replaces the values of a mutable leaf on its assigned device.
+pub fn MultiDeviceSession.assign(
+    mut m: MultiDeviceSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let r = placed_lookup(m, node)?
+    if !(r.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) {
+        fail heme.Error.ReadOnly
+    }
+    if !value.shape().eq(placed_shape(m, r)) { fail heme.Error.IncompatibleShapes }
+    let h = m.stages[r.stage_idx].handle
+    m.ready = false
+    if is_float_cuda_dtype(r.native_dtype) {
+        check_status(Native.write(h, r.slot, value.data()))?
+    } else {
+        let tt = heme.TypedTensor.from_tensor(value, r.heme_dtype)
+        check_status(Native.write_bytes(h, r.slot, tt.bytes()))?
+    }
+}
+
+/// Replaces the typed values of a mutable leaf on its assigned device.
+pub fn MultiDeviceSession.assign_typed(
+    mut m: MultiDeviceSession,
+    node: heme.Node,
+    value: heme.TypedTensor,
+) needs { Native } fails { Error, heme.Error } {
+    let r = placed_lookup(m, node)?
+    if !(r.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) {
+        fail heme.Error.ReadOnly
+    }
+    if !value.shape().eq(placed_shape(m, r)) { fail heme.Error.IncompatibleShapes }
+    if value.dtype() != r.heme_dtype { fail heme.Error.UnsupportedDType }
+    let h = m.stages[r.stage_idx].handle
+    m.ready = false
+    check_status(Native.write_bytes(h, r.slot, value.bytes()))?
+}
+
+/// Executes all stages across their assigned devices in topological order, transferring boundary
+/// activations between devices via `slot_copy_d2d` (falling back to typed host staging if needed).
+pub fn MultiDeviceSession.forward(mut m: MultiDeviceSession) needs { Native } fails { Error } {
+    m.ready = false
+    for s_idx in 0..m.stages.len() {
+        let dst_h = m.stages[s_idx].handle
+        for edge in m.stages[s_idx].incoming {
+            let src_h = m.stages[edge.src_stage].handle
+            let rc = Native.slot_copy_d2d(dst_h, edge.dst_slot, src_h, edge.src_slot)
+            if rc == STATUS_UNSUPPORTED {
+                let tmp = Vec.filled(edge.byte_len, 0u8)
+                check_status(Native.read_bytes(src_h, edge.src_slot, mut tmp.view_of_mut()))?
+                check_status(Native.write_bytes(dst_h, edge.dst_slot, tmp))?
+            } else {
+                check_status(rc)?
+            }
+        }
+        check_status(Native.forward(dst_h, m.stages[s_idx].slot_count))?
+    }
+    m.ready = true
+}
+
+/// Downloads `node` from its owning device as an `f32` `heme.Tensor`.
+pub fn MultiDeviceSession.read(
+    m: MultiDeviceSession,
+    node: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    let r = placed_lookup(m, node)?
+    if r.is_virtual { fail heme.Error.UnsupportedOp }
+    if !m.ready && r.leaf.is_none() { fail heme.Error.NotEvaluated }
+    let h = m.stages[r.stage_idx].handle
+    if is_float_cuda_dtype(r.native_dtype) {
+        let out = Vec.filled(r.numel, 0.0f32)
+        check_status(Native.read(h, r.slot, mut out.view_of_mut()))?
+        return heme.Tensor.from_vec(placed_shape(m, r), move out)?
+    }
+    let raw = Vec.filled(r.native_dtype.byte_size(r.numel)?, 0u8)
+    check_status(Native.read_bytes(h, r.slot, mut raw.view_of_mut()))?
+    heme.TypedTensor.from_bytes(placed_shape(m, r), r.heme_dtype, move raw)?.to_tensor()
+}
+
+/// Downloads `node` from its owning device as a `heme.TypedTensor`.
+pub fn MultiDeviceSession.typed_read(
+    m: MultiDeviceSession,
+    node: heme.Node,
+) -> heme.TypedTensor needs { Native } fails { Error, heme.Error } {
+    let r = placed_lookup(m, node)?
+    if r.is_virtual { fail heme.Error.UnsupportedOp }
+    if !m.ready && r.leaf.is_none() { fail heme.Error.NotEvaluated }
+    let h = m.stages[r.stage_idx].handle
+    let raw = Vec.filled(r.native_dtype.byte_size(r.numel)?, 0u8)
+    check_status(Native.read_bytes(h, r.slot, mut raw.view_of_mut()))?
+    heme.TypedTensor.from_bytes(placed_shape(m, r), r.heme_dtype, move raw)?
+}
+
+/// Closes all stage sessions and releases all multi-device buffers.
+pub fn MultiDeviceSession.close(move m: MultiDeviceSession) needs { Native } {
+    let MultiDeviceSession { stages, .. } = m
+    close_device_stages(stages)
+}
+
+// --- CPU Parameter & Optimizer-State Offloading Hooks ---
+
+/// Configuration controlling host-RAM offloading of parameters and optimizer state buffers.
+@derive(Copy, Eq, Show)
+pub struct OffloadConfig {
+    /// Offload `.Parameter` leaves to host memory between steps.
+    pub offload_parameters: bool = true
+    /// Offload `.State` (optimizer moments / running stats) leaves to host memory between steps.
+    pub offload_optimizer_state: bool = true
+    /// Use page-locked (pinned) host memory via `PinnedHostBuffer` when supported by the backend.
+    pub use_pinned_memory: bool = true
+}
+
+/// Summary statistics reported by `CpuOffloadSession.stats`.
+@derive(Copy, Eq, Show)
+pub struct CpuOffloadStats {
+    /// Number of parameter/state slots managed on host CPU memory.
+    pub offloaded_slots: u64
+    /// Total bytes backed by CPU host memory.
+    pub offloaded_bytes: u64
+    /// Whether page-locked pinned host memory + async DMA is active.
+    pub using_pinned_memory: bool
+    /// Number of host-to-device prefetch transfers executed.
+    pub prefetch_count: u64
+    /// Number of device-to-host offload transfers executed.
+    pub offload_count: u64
+}
+
+priv struct OffloadedSlotEntry {
+    priv node: heme.Node
+    priv slot: u64
+    priv byte_len: u64
+    priv pinned_handle: u64
+    priv host_fallback: Vec<u8>
+}
+
+/// Wraps a native `Session` with CPU parameter and optimizer-state offloading hooks: master
+/// parameter/state copies reside in pinned host RAM (falling back to regular host buffers when
+/// pinned allocation is unsupported), stream to GPU before each step, and offload back after.
+pub linear struct CpuOffloadSession {
+    priv session: Session
+    priv stream_handle: u64
+    priv config: OffloadConfig
+    priv entries: Vec<OffloadedSlotEntry>
+    priv using_pinned: bool
+    priv total_bytes: u64
+    priv prefetch_count: u64
+    priv offload_count: u64
+}
+
+priv fn free_offload_entries(entries: [OffloadedSlotEntry]) needs { Native } {
+    for e in entries {
+        if e.pinned_handle != 0 {
+            let _ = Native.host_free_pinned(e.pinned_handle)
+        }
+    }
+}
+
+/// Opens a `CpuOffloadSession` for `g`, allocating pinned host shadow buffers for all selected
+/// parameter and/or optimizer-state leaves and snapshotting their initial device values.
+pub fn CpuOffloadSession.open(
+    g: heme.Graph,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+    config: OffloadConfig,
+) -> CpuOffloadSession needs { Native } fails { Error, heme.Error } {
+    let session = Session.open_with(g, path, device, options)?
+    errdefer Session.close(move session)
+
+    let stream_handle: u64 = 0
+    if Native.stream_create(session.handle, mut stream_handle) != STATUS_OK {
+        stream_handle = 0
+    }
+    errdefer {
+        if stream_handle != 0 { let _ = Native.stream_destroy(session.handle, stream_handle) }
+    }
+
+    let entries: Vec<OffloadedSlotEntry> = []
+    errdefer free_offload_entries(entries)
+
+    let pinned_ok = config.use_pinned_memory
+    let total_bytes: u64 = 0
+
+    for b in session.plan.nodes {
+        if b.is_virtual || b.is_reshape { continue }
+        let take = match b.leaf {
+            .Some(.Parameter) => config.offload_parameters
+            .Some(.State) => config.offload_optimizer_state
+            _ => false
+        }
+        if !take { continue }
+        let blen = binding_byte_size(b, b.native_dtype)?
+        let raw = Vec.filled(blen, 0u8)
+        check_status(Native.read_bytes(session.handle, b.slot, mut raw.view_of_mut()))?
+        let pinned_h: u64 = 0
+        if pinned_ok && blen > 0 {
+            let rc: i32 = provide { std.mem.Arena } {
+                let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+                Native.host_alloc_pinned(cpath, device, blen, mut pinned_h)
+            }
+            if rc == STATUS_OK {
+                check_status(Native.host_pinned_write(pinned_h, raw))?
+            } else if rc == STATUS_UNSUPPORTED {
+                pinned_ok = false
+                pinned_h = 0
+            } else {
+                check_status(rc)?
+            }
+        }
+        let host_fallback: Vec<u8> = if pinned_h != 0 { [] } else { move raw }
+        total_bytes += blen
+        entries.push(OffloadedSlotEntry {
+            node: b.node,
+            slot: b.slot,
+            byte_len: blen,
+            pinned_handle: pinned_h,
+            host_fallback,
+        })
+    }
+
+    CpuOffloadSession {
+        session,
+        stream_handle,
+        config,
+        entries,
+        using_pinned: pinned_ok && !entries.is_empty(),
+        total_bytes,
+        prefetch_count: 0,
+        offload_count: 0,
+    }
+}
+
+/// Prefetches all offloaded parameter and optimizer-state buffers from host CPU RAM onto the GPU.
+pub fn CpuOffloadSession.prefetch_to_device(
+    mut co: CpuOffloadSession,
+) needs { Native } fails { Error } {
+    for e in co.entries {
+        if e.pinned_handle != 0 && co.stream_handle != 0 {
+            let rc = Native.write_pinned_async(
+                co.session.handle, e.slot, e.pinned_handle, co.stream_handle,
+            )
+            if rc == STATUS_UNSUPPORTED {
+                let tmp = Vec.filled(e.byte_len, 0u8)
+                check_status(Native.host_pinned_read(e.pinned_handle, mut tmp.view_of_mut()))?
+                check_status(Native.write_bytes(co.session.handle, e.slot, tmp))?
+            } else {
+                check_status(rc)?
+            }
+        } else if e.pinned_handle != 0 {
+            let tmp = Vec.filled(e.byte_len, 0u8)
+            check_status(Native.host_pinned_read(e.pinned_handle, mut tmp.view_of_mut()))?
+            check_status(Native.write_bytes(co.session.handle, e.slot, tmp))?
+        } else {
+            check_status(Native.write_bytes(co.session.handle, e.slot, e.host_fallback))?
+        }
+    }
+    if co.stream_handle != 0 {
+        check_status(Native.stream_sync(co.session.handle, co.stream_handle))?
+    }
+    co.session.ready = 0
+    co.prefetch_count += 1
+}
+
+/// Offloads updated parameter and optimizer-state buffers from the GPU back to host CPU RAM.
+pub fn CpuOffloadSession.offload_to_host(
+    mut co: CpuOffloadSession,
+) needs { Native } fails { Error } {
+    for i in 0..co.entries.len() {
+        let slot = co.entries[i].slot
+        let ph = co.entries[i].pinned_handle
+        let blen = co.entries[i].byte_len
+        if ph != 0 && co.stream_handle != 0 {
+            let rc = Native.read_pinned_async(co.session.handle, slot, ph, co.stream_handle)
+            if rc == STATUS_UNSUPPORTED {
+                let tmp = Vec.filled(blen, 0u8)
+                check_status(Native.read_bytes(co.session.handle, slot, mut tmp.view_of_mut()))?
+                check_status(Native.host_pinned_write(ph, tmp))?
+            } else {
+                check_status(rc)?
+            }
+        } else if ph != 0 {
+            let tmp = Vec.filled(blen, 0u8)
+            check_status(Native.read_bytes(co.session.handle, slot, mut tmp.view_of_mut()))?
+            check_status(Native.host_pinned_write(ph, tmp))?
+        } else {
+            check_status(Native.read_bytes(
+                co.session.handle, slot, mut co.entries[i].host_fallback.view_of_mut(),
+            ))?
+        }
+    }
+    if co.stream_handle != 0 {
+        check_status(Native.stream_sync(co.session.handle, co.stream_handle))?
+    }
+    co.offload_count += 1
+}
+
+/// Assigns an input or data leaf in `co`.
+pub fn CpuOffloadSession.assign(
+    mut co: CpuOffloadSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    co.session.assign(node, value)?
+    // Keep offloaded shadow consistent if user updated a parameter directly.
+    for i in 0..co.entries.len() {
+        if co.entries[i].node == node {
+            let blen = co.entries[i].byte_len
+            let tmp = Vec.filled(blen, 0u8)
+            check_status(Native.read_bytes(co.session.handle, co.entries[i].slot, mut tmp.view_of_mut()))?
+            if co.entries[i].pinned_handle != 0 {
+                check_status(Native.host_pinned_write(co.entries[i].pinned_handle, tmp))?
+            } else {
+                co.entries[i].host_fallback = move tmp
+            }
+            break
+        }
+    }
+}
+
+/// Prefetches offloaded parameters onto GPU and runs forward execution.
+pub fn CpuOffloadSession.forward(mut co: CpuOffloadSession) needs { Native } fails { Error } {
+    co.prefetch_to_device()?
+    co.session.forward()?
+}
+
+/// Prefetches parameters/optimizer state onto GPU, runs one training step, and offloads updated
+/// parameters/optimizer state back to CPU host memory.
+pub fn CpuOffloadSession.train_step(
+    mut co: CpuOffloadSession,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    co.prefetch_to_device()?
+    let loss = co.session.train_step()?
+    co.offload_to_host()?
+    loss
+}
+
+/// Reads an evaluated node from `co`.
+pub fn CpuOffloadSession.read(
+    co: CpuOffloadSession,
+    node: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    co.session.read(node)?
+}
+
+/// Downloads all state into `g` after ensuring device buffers match the offloaded host shadows.
+pub fn CpuOffloadSession.download(
+    mut co: CpuOffloadSession,
+    mut g: heme.Graph,
+) needs { Native } fails { Error, heme.Error } {
+    co.prefetch_to_device()?
+    co.session.download(mut g)?
+}
+
+/// Returns offload memory and transfer statistics for `co`.
+pub fn CpuOffloadSession.stats(co: CpuOffloadSession) -> CpuOffloadStats {
+    CpuOffloadStats {
+        offloaded_slots: co.entries.len(),
+        offloaded_bytes: co.total_bytes,
+        using_pinned_memory: co.using_pinned,
+        prefetch_count: co.prefetch_count,
+        offload_count: co.offload_count,
+    }
+}
+
+/// Returns the active `OffloadConfig` of `co`.
+pub fn CpuOffloadSession.config(co: CpuOffloadSession) -> OffloadConfig { co.config }
+
+/// Releases all pinned host buffers, async streams, and the underlying GPU `Session`.
+pub fn CpuOffloadSession.close(move co: CpuOffloadSession) needs { Native } {
+    let CpuOffloadSession { session, stream_handle, entries, .. } = co
+    free_offload_entries(entries)
+    if stream_handle != 0 {
+        let _ = Native.stream_destroy(session.handle, stream_handle)
+    }
+    Session.close(move session)
+}

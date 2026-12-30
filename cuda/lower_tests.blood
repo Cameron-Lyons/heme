@@ -420,6 +420,14 @@ test "ABI v4 Conv3d fuses to native HE_CONV3D for forward and trains via native 
         let loss_g = g_tr_gpu.mean(g_tr_gpu.square(yt_g)?)?
         g_tr_gpu.minimize(loss_g, .Sgd { lr: 0.1 })?
 
+        // Forward Conv3d ALSO fuses into native OP_CONV3D during training!
+        let plan_tr = compile_plan(g_tr_gpu, SessionOptions {})?
+        let c3d_ops_tr: u64 = 0
+        for code in plan_op_codes(plan_tr) {
+            if code == OP_CONV3D { c3d_ops_tr += 1 }
+        }
+        assert c3d_ops_tr == 1
+
         let s_tr = Session.open(g_tr_gpu, ref_path, 0)?
         defer Session.close(move s_tr)
         for _ in 0..3 {
@@ -587,5 +595,183 @@ test "GPU Session executes Wave 1 Op.Cond, Op.WhileLoop, and Op.Scan graphs plus
         assert fc_gpu.data().eq([9.0, 12.0])
         assert ys_gpu.shape().eq([3, 2])
         assert ys_gpu.data().eq([2.0, 4.0, 8.0, 12.0, 18.0, 24.0])
+    }
+}
+
+test "QLoRA NF4 fix emits native HE_QUANT_W4A16_NF4, Q4_0, and W8A8 with CPU parity" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let rng = std.rand.seeded(707)
+        let x_val = heme.Tensor.uniform([2, 32], -1.0, 1.0, mut rng)?
+        let w_val = heme.Tensor.uniform([32, 32], -1.0, 1.0, mut rng)?
+
+        // 1. QLoRA NF4 emits native QUANT_W4A16_NF4 (NOT INT4!) and matches CPU accurately!
+        let st_nf4 = heme.QloraStorage.quantize(w_val, .Nf4Blockwise, 32)?
+        let qt_nf4 = heme.QuantizedTensor.from_qlora_storage(move st_nf4)
+        let g_nf4 = heme.Graph.new()
+        let xn = g_nf4.input(x_val.clone())
+        let qn = g_nf4.quantized_weight(move qt_nf4)
+        let yn = g_nf4.quantized_matmul(xn, qn)?
+        let ln = g_nf4.sum(g_nf4.square(yn)?)?
+        let dxn = g_nf4.backward(ln)?.get(xn)?
+
+        let plan_nf4 = compile_plan(g_nf4, SessionOptions {})?
+        let nf4_ops: u64 = 0
+        for op in plan_nf4.ops {
+            if op.spec.op == OP_QMATMUL {
+                assert op.spec.flags == QUANT_W4A16_NF4
+                nf4_ops += 1
+            }
+        }
+        assert nf4_ops == 2
+        g_nf4.forward()?
+        let s_nf4 = Session.open(g_nf4, ref_path, 0)?
+        defer Session.close(move s_nf4)
+        s_nf4.forward()?
+        // Row-major QloraStorage re-blocked along K has tiny 4-bit re-quantization delta,
+        // whereas the old silent INT4 misdecode produced >10.0 error.
+        cuda_assert_close(s_nf4.read(yn)?, g_nf4.read(yn)?, 0.5)
+        cuda_assert_close(s_nf4.read(dxn)?, g_nf4.read(dxn)?, 2.0)
+
+        // When every column shares unit absmax (row 0 = 1.0) with global scale (`block_size = 1024`),
+        // every weight is an exact NF4 / Q4_0 codebook entry along K too, so GPU matches CPU tightly!
+        let w_unit_data = w_val.data().to_vec()
+        for c in 0..32 { w_unit_data[c] = 1.0 }
+        let w_unit = heme.Tensor.from_vec([32, 32], move w_unit_data)?
+
+        let st_nf4_exact = heme.QloraStorage.quantize(w_unit, .Nf4Blockwise, 1024)?
+        let g_nf4e = heme.Graph.new()
+        let xne = g_nf4e.input(x_val.clone())
+        let yne = g_nf4e.quantized_matmul(
+            xne,
+            g_nf4e.quantized_weight(heme.QuantizedTensor.from_qlora_storage(move st_nf4_exact)),
+        )?
+        g_nf4e.forward()?
+        let s_nf4e = Session.open(g_nf4e, ref_path, 0)?
+        defer Session.close(move s_nf4e)
+        s_nf4e.forward()?
+        cuda_assert_close(s_nf4e.read(yne)?, g_nf4e.read(yne)?, 0.005)
+
+        // 2. QLoRA NF4 with small non-32 K (K=8) does NOT misdecode as INT4!
+        let x_sm = heme.Tensor.uniform([2, 8], -1.0, 1.0, mut rng)?
+        let w_sm = heme.Tensor.uniform([8, 8], -1.0, 1.0, mut rng)?
+        let st_sm = heme.QloraStorage.quantize(w_sm, .Nf4DoubleQuant, 8)?
+        let g_sm = heme.Graph.new()
+        let xs = g_sm.input(x_sm)
+        let ys = g_sm.quantized_matmul(
+            xs, g_sm.quantized_weight(heme.QuantizedTensor.from_qlora_storage(move st_sm)),
+        )?
+        g_sm.forward()?
+        let s_sm = Session.open(g_sm, ref_path, 0)?
+        defer Session.close(move s_sm)
+        s_sm.forward()?
+        cuda_assert_close(s_sm.read(ys)?, g_sm.read(ys)?, 0.001)
+
+        // 3. Blockwise 4-bit uniform (`QloraStorage` Int4Blockwise) emits native QUANT_Q4_0!
+        let st_i4 = heme.QloraStorage.quantize(w_unit, .Int4Blockwise, 1024)?
+        let g_q4 = heme.Graph.new()
+        let xq4 = g_q4.input(x_val.clone())
+        let yq4 = g_q4.quantized_matmul(
+            xq4, g_q4.quantized_weight(heme.QuantizedTensor.from_qlora_storage(move st_i4)),
+        )?
+        let plan_q4 = compile_plan(g_q4, SessionOptions {})?
+        let q4_ops: u64 = 0
+        for op in plan_q4.ops {
+            if op.spec.op == OP_QMATMUL && op.spec.flags == QUANT_Q4_0 { q4_ops += 1 }
+        }
+        assert q4_ops == 1
+        g_q4.forward()?
+        let s_q4 = Session.open(g_q4, ref_path, 0)?
+        defer Session.close(move s_q4)
+        s_q4.forward()?
+        cuda_assert_close(s_q4.read(yq4)?, g_q4.read(yq4)?, 0.01)
+
+        // 4. Native W8A8 (`I8` activations + symmetric `I8` weights) emits QUANT_W8A8!
+        let qw8 = heme.QuantizedTensor.quantize_i8_symmetric(w_val)?
+        let g_w8 = heme.Graph.new()
+        let xi_f = g_w8.input(heme.Tensor.new([2, 32], Vec.from_fn(64) { i =>
+            ((i % 7).to_i32() - 3).to_f32()
+        })?)
+        let xi8 = g_w8.cast(xi_f, .I8)?
+        let yw8 = g_w8.quantized_matmul(xi8, g_w8.quantized_weight(move qw8))?
+        let plan_w8 = compile_plan(g_w8, SessionOptions {})?
+        let w8_ops: u64 = 0
+        for op in plan_w8.ops {
+            if op.spec.op == OP_QMATMUL && op.spec.flags == QUANT_W8A8 { w8_ops += 1 }
+        }
+        assert w8_ops == 1
+        let s_w8 = Session.open(g_w8, ref_path, 0)?
+        defer Session.close(move s_w8)
+        s_w8.forward()?
+        let out_w8 = s_w8.read(yw8)?
+        assert out_w8.shape().eq([2, 32])
+        for v in out_w8.data() { assert v.is_finite() }
+    }
+}
+
+test "GPU lowering wires Linalg, Fft, SparseMatmul, and Structured24Matmul without UnsupportedOp" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. SparseLeaf + SparseMatmul (forward + backward).
+        let dense_s = heme.Tensor.new([3, 4], [
+            1.0, 0.0, -2.0, 0.0,
+            0.0, 3.0, 0.0, 0.5,
+            -1.0, 0.0, 0.0, 2.0,
+        ])?
+        let csr = heme.CsrTensor.from_dense(dense_s, 0.0)?
+        let g_sp = heme.Graph.new()
+        let sw = g_sp.sparse_weight(move csr)
+        let xd = g_sp.input(heme.Tensor.new([4, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?)
+        let y_sp = g_sp.spmm(sw, xd)?
+        let l_sp = g_sp.sum(g_sp.square(y_sp)?)?
+        let dx_sp = g_sp.backward(l_sp)?.get(xd)?
+        g_sp.forward()?
+        let s_sp = Session.open(g_sp, ref_path, 0)?
+        defer Session.close(move s_sp)
+        s_sp.forward()?
+        cuda_assert_close(s_sp.read(y_sp)?, g_sp.read(y_sp)?, 0.0001)
+        cuda_assert_close(s_sp.read(dx_sp)?, g_sp.read(dx_sp)?, 0.0001)
+
+        // 2. Structured24Leaf + Structured24Matmul (forward + backward).
+        let w24_dense = heme.Tensor.new([4, 4], [
+            1.0, 0.1, -2.0, 0.05,
+            0.02, 3.0, 0.01, -1.5,
+            2.5, -0.05, 0.02, 1.0,
+            -0.01, 2.0, 3.5, 0.03,
+        ])?
+        let s24 = heme.Structured24Tensor.prune(w24_dense)?
+        let g_24 = heme.Graph.new()
+        let x24 = g_24.input(heme.Tensor.new([2, 4], [1.0, -1.0, 2.0, 0.5, 0.25, 1.5, -0.5, 2.0])?)
+        let w24 = g_24.structured24_weight(move s24)
+        let y24 = g_24.structured24_matmul(x24, w24)?
+        let l24 = g_24.sum(g_24.square(y24)?)?
+        let dx24 = g_24.backward(l24)?.get(x24)?
+        g_24.forward()?
+        let sess_24 = Session.open(g_24, ref_path, 0)?
+        defer Session.close(move sess_24)
+        sess_24.forward()?
+        cuda_assert_close(sess_24.read(y24)?, g_24.read(y24)?, 0.0001)
+        cuda_assert_close(sess_24.read(dx24)?, g_24.read(dx24)?, 0.0001)
+
+        // 3. Linalg (cholesky + svd AuxOutputs) + Fft (rfft) in GPU Session (forward + train).
+        let g_la = heme.Graph.new()
+        let spd = g_la.parameter(heme.Tensor.new([2, 2], [4.0, 1.0, 1.0, 3.0])?)
+        let chol = g_la.cholesky(spd)?
+        let (u, sv, vt) = g_la.svd(chol, .Thin)?
+        let sig = g_la.input(heme.Tensor.new([4], [1.0, 2.0, 3.0, 4.0])?)
+        let spec = g_la.rfft(sig, 0)?
+        let out_la = g_la.add(g_la.sum(sv)?, g_la.sum(g_la.square(spec)?)?)?
+        let _ = (u, vt)
+        g_la.forward()?
+        let s_la = Session.open(g_la, ref_path, 0)?
+        defer Session.close(move s_la)
+        s_la.forward()?
+        cuda_assert_close(s_la.read(chol)?, g_la.read(chol)?, 0.0001)
+        cuda_assert_close(s_la.read(sv)?, g_la.read(sv)?, 0.0001)
+        cuda_assert_close(s_la.read(out_la)?, g_la.read(out_la)?, 0.001)
     }
 }

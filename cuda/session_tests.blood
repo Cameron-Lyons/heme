@@ -38,7 +38,7 @@ test "cuda Error.message formats every variant cleanly with payloads" {
     assert rank_err.message().contains("20")
     assert rank_err.message().contains("16")
 
-    let unit_errs: [Error; 7] = [
+    let unit_errs: [Error; 8] = [
         .Load,
         .IncompatibleBackend,
         .NoDevice,
@@ -46,6 +46,7 @@ test "cuda Error.message formats every variant cleanly with payloads" {
         .InvalidPlan,
         .NonFinite,
         .Blas,
+        .Unsupported,
     ]
     let seen: Set<str> = Set.new()
     for err in unit_errs {
@@ -200,7 +201,174 @@ test "Session.with_open, Session.with_options, and Comm.with_init run against re
         Session.with_open<()>(g, ref_path, 0) { sess =>
             let _ = sess.options()
             let c = Comm.init_rank(sess, 1, 0, cid)?
+            let polled = try c.poll(sess)
             Comm.try_close(move c)?
+            assert polled?
         }?
+    }
+}
+
+test "streams, events, pinned host DMA, chrome trace JSON, native kernel sessions, multi-device, and CPU offload" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. Streams, events, pinned host DMA, and Chrome trace JSON export.
+        let g = heme.Graph.new()
+        let x = g.input(heme.Tensor.new([4], [1.0, 2.0, 3.0, 4.0])?)
+        let y = g.mul(x, g.scalar(3.0))?
+        g.name_node(y, "scale3")?
+        let sess = Session.open(g, ref_path, 0)?
+        defer Session.close(move sess)
+
+        let st = sess.create_stream()?
+        defer GpuStream.destroy(move st)
+        let ev = sess.create_event()?
+        defer GpuEvent.destroy(move ev)
+
+        let pin_in = PinnedHostBuffer.alloc(ref_path, 0, 16)?
+        defer PinnedHostBuffer.free(move pin_in)
+        let pin_out = PinnedHostBuffer.alloc(ref_path, 0, 16)?
+        defer PinnedHostBuffer.free(move pin_out)
+        pin_in.write_f32([2.0, -1.0, 4.0, 0.5])?
+        sess.write_pinned_async(x, pin_in, st)?
+        sess.forward_async(st)?
+        ev.record(st)?
+        st.wait_event(ev)?
+        sess.read_pinned_async(y, mut pin_out, st)?
+        st.sync()?
+        assert pin_out.read_f32()?.view_of().eq([6.0, -3.0, 12.0, 1.5])
+
+        let report = sess.profile()?
+        let trace = report.to_chrome_trace_json()
+        assert trace.contains("\"traceEvents\":[")
+        assert trace.contains("\"ph\":\"X\"")
+        assert trace.contains("scale3")
+
+        // 2. Native GpuCustomOpSession (`HE_CUSTOM`), GpuGroupedGemmSession, GpuPagedAttnSession, GpuFlashAttnVarlenSession.
+        let cs = GpuCustomOpSession.open(
+            ref_path, 0, "scale2", ref_path, "heme_ref_test_custom_scale2",
+            [[4u64]], [.F32], [4u64], .F32, SessionOptions {},
+        )?
+        defer GpuCustomOpSession.close(move cs)
+        let c_out = cs.eval([heme.Tensor.new([4], [1.5, -2.0, 3.0, 4.0])?])?
+        assert c_out.data().eq([3.0, -4.0, 6.0, 8.0])
+
+        let gg = GpuGroupedGemmSession.open(
+            ref_path, 0, 2, 3, 2, 2, false, .F32, SessionOptions {},
+        )?
+        defer GpuGroupedGemmSession.close(move gg)
+        let gg_x = heme.Tensor.new([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+        let gg_w = heme.Tensor.new([2, 2, 2], [1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0])?
+        let gg_out = gg.eval(gg_x, gg_w, [0i32, 1i32, 3i32])?
+        assert gg_out.data().eq([1.0, 2.0, 6.0, 8.0, 10.0, 12.0])
+
+        let pa = GpuPagedAttnSession.open(
+            ref_path, 0, 1, 2, 1, 4, 2, 2, 2, 0, 0.5, .F32, SessionOptions {},
+        )?
+        defer GpuPagedAttnSession.close(move pa)
+        let pa_q = heme.Tensor.ones([1, 2, 4])?
+        let pa_kv = heme.Tensor.ones([2, 2, 1, 2, 4])?
+        let pa_out = pa.eval(pa_q, pa_kv, [2i32], [0i32, 1i32])?
+        cuda_assert_close(pa_out, heme.Tensor.ones([1, 2, 4])?, 0.001)
+
+        let fv = GpuFlashAttnVarlenSession.open(
+            ref_path, 0, 2, 2, 2, 1, 4, 3, 3, 0, 0.5, true, 0.0, 0, .F32, SessionOptions {},
+        )?
+        defer GpuFlashAttnVarlenSession.close(move fv)
+        let fv_out = fv.eval(
+            heme.Tensor.ones([3, 2, 4])?,
+            heme.Tensor.ones([2, 3, 1, 4])?,
+            [0i32, 1i32, 3i32],
+            [0i32, 1i32, 3i32],
+        )?
+        cuda_assert_close(fv_out, heme.Tensor.ones([3, 2, 4])?, 0.001)
+
+        // 3. Device-resident GpuWhileSession / GpuScanSession with typed I/O & backward gradients!
+        let gw_c = heme.Graph.new()
+        let wc_v = gw_c.input(heme.Tensor.scalar(0.0))
+        let wc_i = gw_c.input(heme.Tensor.scalar(0.0))
+        let wc_o = gw_c.lt(wc_i, gw_c.scalar(3.0))?
+        let gw_b = heme.Graph.new()
+        let wb_v = gw_b.input(heme.Tensor.scalar(0.0))
+        let wb_i = gw_b.input(heme.Tensor.scalar(0.0))
+        let wb_nv = gw_b.mul(wb_v, gw_b.scalar(2.0))?
+        let wb_ni = gw_b.add(wb_i, gw_b.scalar(1.0))?
+        let gwhile = GpuWhileSession.open(
+            gw_c, [wc_v, wc_i], wc_o,
+            gw_b, [wb_v, wb_i], [wb_nv, wb_ni],
+            10, ref_path, 0, SessionOptions {},
+        )?
+        defer GpuWhileSession.close(move gwhile)
+        let (w_out, w_grad) = gwhile.eval_with_grad(
+            [heme.Tensor.scalar(3.0), heme.Tensor.scalar(0.0)],
+            [heme.Tensor.scalar(1.0), heme.Tensor.scalar(0.0)],
+        )?
+        // 3 iterations of *2: out = 24, d(out)/d(v0) = 8.
+        assert (w_out[0].item()? - 24.0).abs() < 0.0001
+        assert (w_grad[0].item()? - 8.0).abs() < 0.0001
+
+        let gs_b = heme.Graph.new()
+        let sc_c = gs_b.input(heme.Tensor.zeros([2])?)
+        let sc_x = gs_b.input(heme.Tensor.zeros([2])?)
+        let sc_nc = gs_b.add(sc_c, sc_x)?
+        let sc_ny = gs_b.mul(sc_nc, gs_b.scalar(2.0))?
+        let gscan = GpuScanSession.open(
+            gs_b, sc_c, sc_x, sc_nc, sc_ny, ref_path, 0, SessionOptions {},
+        )?
+        defer GpuScanSession.close(move gscan)
+        let (fc, ys, d_c0, d_xs) = gscan.eval_with_grad(
+            heme.Tensor.new([2], [1.0, 2.0])?,
+            heme.Tensor.new([2, 2], [3.0, 4.0, 5.0, 6.0])?,
+            0,
+            heme.Tensor.ones([2])?,
+            heme.Tensor.ones([2, 2])?,
+        )?
+        assert fc.data().eq([9.0, 12.0]) && ys.data().eq([8.0, 12.0, 18.0, 24.0])
+        // loss = sum(c_2) + sum(2*c_1 + 2*c_2) = 5*c_0 + 5*x_0 + 3*x_1
+        assert d_c0.data().eq([5.0, 5.0])
+        assert d_xs.data().eq([5.0, 5.0, 3.0, 3.0])
+
+        // 4. MultiDeviceSession across virtual devices 0 -> 1 -> 2.
+        let gm = heme.Graph.new()
+        let mx = gm.input(heme.Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?)
+        let mw1 = gm.constant(heme.Tensor.new([2, 2], [2.0, 0.0, 0.0, 3.0])?)
+        let mh1 = gm.relu(gm.matmul(mx, mw1)?)?
+        let mw2 = gm.constant(heme.Tensor.new([2, 2], [1.0, 1.0, -1.0, 2.0])?)
+        let mout = gm.matmul(mh1, mw2)?
+        gm.forward()?
+
+        let place = DevicePlacement.new(0)
+        place.place(mh1, 1)
+        place.place(mw2, 2)
+        place.place(mout, 2)
+        let mds = MultiDeviceSession.open(gm, place, ref_path, SessionOptions {})?
+        defer MultiDeviceSession.close(move mds)
+        assert mds.stage_count() >= 3
+        assert mds.device_of(mx)? == 0 && mds.device_of(mh1)? == 1 && mds.device_of(mout)? == 2
+        mds.forward()?
+        cuda_assert_close(mds.read(mout)?, gm.read(mout)?, 0.0001)
+
+        // 5. CpuOffloadSession with pinned host parameter & optimizer-state offloading.
+        let go_cpu = heme.Graph.new()
+        let ox_c = go_cpu.input(heme.Tensor.new([2, 2], [1.0, -1.0, 2.0, 0.5])?)
+        let ow_c = go_cpu.parameter(heme.Tensor.new([2, 2], [0.5, -0.25, 0.75, 1.0])?)
+        let ol_c = go_cpu.mean(go_cpu.square(go_cpu.matmul(ox_c, ow_c)?)?)?
+        go_cpu.minimize(ol_c, .Adam { lr: 0.1 })?
+
+        let go_gpu = go_cpu.clone()
+        let co = CpuOffloadSession.open(
+            go_gpu, ref_path, 0, SessionOptions {}, OffloadConfig {},
+        )?
+        defer CpuOffloadSession.close(move co)
+        for _ in 0..3 {
+            let lc = go_cpu.train_step()?
+            let lg = co.train_step()?
+            assert (lc - lg).abs() < 0.0005
+        }
+        let st_off = co.stats()
+        assert st_off.using_pinned_memory && st_off.offloaded_slots > 0
+        assert st_off.prefetch_count == 3 && st_off.offload_count == 3
+        cuda_assert_close(co.read(ow_c)?, go_cpu.read(ow_c)?, 0.0005)
     }
 }
