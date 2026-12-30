@@ -1,0 +1,746 @@
+/// Pure-Blood (`caps: []`) experiment tracking & observability exporters:
+/// - `HttpExportRequest`: transport-agnostic HTTP request envelope ready for CLI/app HTTP clients
+/// - `WandbExporter`: Weights & Biases filestream JSONL + HTTP POST payload formatter & sink
+/// - `MlflowExporter`: MLflow REST API v2.0 (`/runs/log-batch`, `/runs/update`) JSON formatter & sink
+/// - `OtlpTraceExporter` & `OtlpMetricExporter`: OpenTelemetry OTLP/HTTP JSON (`/v1/traces`, `/v1/metrics`)
+namespace heme
+
+/// Pure-Blood HTTP request envelope emitted by telemetry exporters (`caps: []`) so host
+/// applications or CLIs can dispatch payloads over HTTP or persist them to files.
+pub struct HttpExportRequest {
+    /// HTTP verb (e.g. `"POST"`).
+    pub method: str
+    /// Target endpoint URL.
+    pub url: str
+    /// Request headers as `(key, value)` pairs.
+    pub headers: Vec<(str, str)>
+    /// UTF-8 JSON / JSONL request body bytes.
+    pub body: Vec<u8>
+}
+
+priv fn te_clone_request(r: HttpExportRequest) -> HttpExportRequest {
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(r.headers.len())
+    for h in r.headers { hdrs.push((h.0.clone(), h.1.clone())) }
+    HttpExportRequest {
+        method: r.method.clone(),
+        url: r.url.clone(),
+        headers: hdrs,
+        body: r.body.clone(),
+    }
+}
+
+priv fn te_hparam_to_json(v: HParamValue) -> str {
+    match v {
+        .Int(n) => "$n"
+        .Float(f) => ct_format_f64(f)
+        .Str(s) => std.json.encode(s)
+        .Bool(b) => if b { "true" } else { "false" }
+    }
+}
+
+priv fn te_hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let db = std.bytes.of_str(digits)
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 {
+        let shift = (15 - i) * 4
+        let nib = ((v >> shift) & 0xFu64)
+        out.push(db[nib])
+    }
+    std.bytes.to_str(out) catch { std.Malformed => "0000000000000000" }
+}
+
+// =========================================================================
+// 1. Weights & Biases (`WandbExporter`)
+// =========================================================================
+
+/// Configuration for `WandbExporter`.
+pub struct WandbConfig {
+    /// W&B base API URL (e.g. `"https://api.wandb.ai"`).
+    pub api_url: str = "https://api.wandb.ai"
+    /// W&B organization/user entity name.
+    pub entity: str
+    /// W&B project name.
+    pub project: str
+    /// Unique run identifier.
+    pub run_id: str
+    /// Optional human-readable run display name.
+    pub run_name: str = ""
+    /// Optional API key (included as Bearer/Basic auth header when non-empty).
+    pub api_key: str = ""
+}
+
+/// Pure-Blood Weights & Biases telemetry serializer (`caps: []`) formatting filestream
+/// history JSONL lines, config/summary updates, and HTTP POST `HttpExportRequest` batches.
+pub struct WandbExporter {
+    priv config: WandbConfig
+    priv history_offset: u64
+    priv history_jsonl: str
+    priv pending_requests: Vec<HttpExportRequest>
+}
+
+/// Creates a new `WandbExporter` for the specified W&B run configuration.
+pub fn WandbExporter.new(move config: WandbConfig) -> WandbExporter fails { Error } {
+    if config.entity.is_empty() || config.project.is_empty() || config.run_id.is_empty() {
+        fail .InvalidHyperparameter
+    }
+    WandbExporter {
+        config,
+        history_offset: 0,
+        history_jsonl: "",
+        pending_requests: [],
+    }
+}
+
+priv fn wb_headers(cfg: WandbConfig) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if !cfg.api_key.is_empty() {
+        hdrs.push(("Authorization", "Bearer ${cfg.api_key}"))
+    }
+    hdrs
+}
+
+priv fn wb_filestream_url(cfg: WandbConfig) -> str {
+    "${cfg.api_url}/files/${cfg.entity}/${cfg.project}/${cfg.run_id}/file_stream"
+}
+
+/// Logs run hyperparameters as a W&B config update request.
+pub fn WandbExporter.log_config(
+    mut w: WandbExporter,
+    hparams: [(str, HParamValue)],
+) {
+    let body = "{\"files\":{\"wandb-config.json\":{\"offset\":0,\"content\":["
+    let inner = "{"
+    for i in 0..hparams.len() {
+        if i > 0 { inner.push(",") }
+        inner.push(std.json.encode(hparams[i].0))
+        inner.push(":{\"value\":")
+        inner.push(te_hparam_to_json(hparams[i].1))
+        inner.push("}")
+    }
+    inner.push("}")
+    body.push(std.json.encode(inner))
+    body.push("]}}}")
+    w.pending_requests.push(HttpExportRequest {
+        method: "POST",
+        url: wb_filestream_url(w.config),
+        headers: wb_headers(w.config),
+        body: std.bytes.of_str(body),
+    })
+}
+
+/// Logs scalar metrics at `step` into the W&B filestream JSONL history and queues a POST request.
+pub fn WandbExporter.log_metrics(
+    mut w: WandbExporter,
+    step: u64,
+    metrics: [(str, f32)],
+) {
+    let line = "{\"_step\":${step}"
+    for m in metrics {
+        line.push(",")
+        line.push(std.json.encode(m.0))
+        line.push(":")
+        line.push(trn_format_json_f32(m.1))
+    }
+    line.push("}")
+    w.history_jsonl.push(line)
+    w.history_jsonl.push("\n")
+    let body = "{\"files\":{\"wandb-history.jsonl\":{\"offset\":${w.history_offset},\"content\":["
+    body.push(std.json.encode(line))
+    body.push("]}}}")
+    w.history_offset += 1
+    w.pending_requests.push(HttpExportRequest {
+        method: "POST",
+        url: wb_filestream_url(w.config),
+        headers: wb_headers(w.config),
+        body: std.bytes.of_str(body),
+    })
+}
+
+/// Logs a `MetricRecord` into W&B history at `rec.step`.
+pub fn WandbExporter.log_record(mut w: WandbExporter, rec: MetricRecord) {
+    w.log_metrics(rec.step, rec.metrics)
+}
+
+/// Logs final run summary metrics into `wandb-summary.json`.
+pub fn WandbExporter.log_summary(
+    mut w: WandbExporter,
+    summary: [(str, f32)],
+) {
+    let inner = "{"
+    for i in 0..summary.len() {
+        if i > 0 { inner.push(",") }
+        inner.push(std.json.encode(summary[i].0))
+        inner.push(":")
+        inner.push(trn_format_json_f32(summary[i].1))
+    }
+    inner.push("}")
+    let body = "{\"files\":{\"wandb-summary.json\":{\"offset\":0,\"content\":["
+    body.push(std.json.encode(inner))
+    body.push("]}}}")
+    w.pending_requests.push(HttpExportRequest {
+        method: "POST",
+        url: wb_filestream_url(w.config),
+        headers: wb_headers(w.config),
+        body: std.bytes.of_str(body),
+    })
+}
+
+/// Emits the W&B filestream run-completion payload with `exit_code`.
+pub fn WandbExporter.finish_run(mut w: WandbExporter, exit_code: i64) {
+    let body = "{\"complete\":true,\"exitcode\":${exit_code}}"
+    w.pending_requests.push(HttpExportRequest {
+        method: "POST",
+        url: wb_filestream_url(w.config),
+        headers: wb_headers(w.config),
+        body: std.bytes.of_str(body),
+    })
+}
+
+/// Returns the accumulated `wandb-history.jsonl` text buffer.
+pub fn WandbExporter.history_jsonl(w: WandbExporter) -> str { w.history_jsonl.clone() }
+/// Returns the number of queued HTTP requests awaiting flush.
+pub fn WandbExporter.pending_count(w: WandbExporter) -> u64 { w.pending_requests.len() }
+
+/// Drains and returns all queued `HttpExportRequest` payloads.
+pub fn WandbExporter.take_pending_requests(mut w: WandbExporter) -> Vec<HttpExportRequest> {
+    let out: Vec<HttpExportRequest> = Vec.with_capacity(w.pending_requests.len())
+    for r in w.pending_requests { out.push(te_clone_request(r)) }
+    w.pending_requests.clear()
+    out
+}
+
+/// Flushes all pending W&B HTTP requests through a capturing sink callback `on_flush`.
+pub fn WandbExporter.flush_with(
+    mut w: WandbExporter,
+    on_flush: (HttpExportRequest) -> () fails E,
+) -> u64 fails { E } {
+    let n = w.pending_requests.len()
+    for r in w.pending_requests { on_flush(r)? }
+    w.pending_requests.clear()
+    n
+}
+
+// =========================================================================
+// 2. MLflow Tracking REST API v2.0 (`MlflowExporter`)
+// =========================================================================
+
+/// Configuration for `MlflowExporter`.
+pub struct MlflowConfig {
+    /// MLflow tracking server URI (e.g. `"http://localhost:5000"`).
+    pub tracking_uri: str = "http://localhost:5000"
+    /// MLflow experiment ID.
+    pub experiment_id: str = "0"
+    /// MLflow run UUID.
+    pub run_id: str
+    /// Optional Bearer auth token.
+    pub auth_token: str = ""
+}
+
+/// Pure-Blood MLflow REST API v2.0 exporter (`caps: []`) formatting `runs/log-batch` and
+/// `runs/update` JSON requests with streaming flush callbacks.
+pub struct MlflowExporter {
+    priv config: MlflowConfig
+    priv pending_requests: Vec<HttpExportRequest>
+}
+
+/// Creates a new `MlflowExporter` for `config`.
+pub fn MlflowExporter.new(move config: MlflowConfig) -> MlflowExporter fails { Error } {
+    if config.tracking_uri.is_empty() || config.run_id.is_empty() {
+        fail .InvalidHyperparameter
+    }
+    MlflowExporter {
+        config,
+        pending_requests: [],
+    }
+}
+
+priv fn mlf_headers(cfg: MlflowConfig) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if !cfg.auth_token.is_empty() {
+        hdrs.push(("Authorization", "Bearer ${cfg.auth_token}"))
+    }
+    hdrs
+}
+
+/// Formats and queues an MLflow `/api/2.0/mlflow/runs/log-batch` POST request containing
+/// metrics (`(key, value, step)`), parameters (`(key, value)`), and tags (`(key, value)`).
+pub fn MlflowExporter.log_batch(
+    mut m: MlflowExporter,
+    metrics: [(str, f32, u64)],
+    params: [(str, str)],
+    tags: [(str, str)],
+    timestamp_ms: u64,
+) {
+    let body = "{\"run_id\":"
+    body.push(std.json.encode(m.config.run_id))
+    body.push(",\"metrics\":[")
+    for i in 0..metrics.len() {
+        if i > 0 { body.push(",") }
+        body.push("{\"key\":")
+        body.push(std.json.encode(metrics[i].0))
+        body.push(",\"value\":")
+        body.push(trn_format_json_f32(metrics[i].1))
+        body.push(",\"timestamp\":${timestamp_ms},\"step\":${metrics[i].2}}")
+    }
+    body.push("],\"params\":[")
+    for i in 0..params.len() {
+        if i > 0 { body.push(",") }
+        body.push("{\"key\":")
+        body.push(std.json.encode(params[i].0))
+        body.push(",\"value\":")
+        body.push(std.json.encode(params[i].1))
+        body.push("}")
+    }
+    body.push("],\"tags\":[")
+    for i in 0..tags.len() {
+        if i > 0 { body.push(",") }
+        body.push("{\"key\":")
+        body.push(std.json.encode(tags[i].0))
+        body.push(",\"value\":")
+        body.push(std.json.encode(tags[i].1))
+        body.push("}")
+    }
+    body.push("]}")
+    m.pending_requests.push(HttpExportRequest {
+        method: "POST",
+        url: "${m.config.tracking_uri}/api/2.0/mlflow/runs/log-batch",
+        headers: mlf_headers(m.config),
+        body: std.bytes.of_str(body),
+    })
+}
+
+/// Logs a `MetricRecord` to MLflow via `/runs/log-batch`.
+pub fn MlflowExporter.log_record(
+    mut m: MlflowExporter,
+    rec: MetricRecord,
+    timestamp_ms: u64,
+) {
+    let entries: Vec<(str, f32, u64)> = Vec.with_capacity(rec.metrics.len())
+    for e in rec.metrics { entries.push((e.0.clone(), e.1, rec.step)) }
+    m.log_batch(entries, [], [], timestamp_ms)
+}
+
+/// Emits an MLflow `/api/2.0/mlflow/runs/update` request setting `status` (e.g. `"FINISHED"` or `"FAILED"`).
+pub fn MlflowExporter.finish_run(
+    mut m: MlflowExporter,
+    status: str,
+    end_time_ms: u64,
+) {
+    let body = "{\"run_id\":"
+    body.push(std.json.encode(m.config.run_id))
+    body.push(",\"status\":")
+    body.push(std.json.encode(status))
+    body.push(",\"end_time\":${end_time_ms}}")
+    m.pending_requests.push(HttpExportRequest {
+        method: "POST",
+        url: "${m.config.tracking_uri}/api/2.0/mlflow/runs/update",
+        headers: mlf_headers(m.config),
+        body: std.bytes.of_str(body),
+    })
+}
+
+/// Returns the number of queued MLflow HTTP requests.
+pub fn MlflowExporter.pending_count(m: MlflowExporter) -> u64 { m.pending_requests.len() }
+
+/// Drains and returns all queued MLflow `HttpExportRequest` payloads.
+pub fn MlflowExporter.take_pending_requests(mut m: MlflowExporter) -> Vec<HttpExportRequest> {
+    let out: Vec<HttpExportRequest> = Vec.with_capacity(m.pending_requests.len())
+    for r in m.pending_requests { out.push(te_clone_request(r)) }
+    m.pending_requests.clear()
+    out
+}
+
+/// Flushes all pending MLflow HTTP requests through a capturing sink callback `on_flush`.
+pub fn MlflowExporter.flush_with(
+    mut m: MlflowExporter,
+    on_flush: (HttpExportRequest) -> () fails E,
+) -> u64 fails { E } {
+    let n = m.pending_requests.len()
+    for r in m.pending_requests { on_flush(r)? }
+    m.pending_requests.clear()
+    n
+}
+
+// =========================================================================
+// 3. OpenTelemetry OTLP/HTTP JSON Exporters (`OtlpTraceExporter`, `OtlpMetricExporter`)
+// =========================================================================
+
+/// Configuration for OpenTelemetry OTLP/HTTP exporters.
+pub struct OtlpConfig {
+    /// Base OTLP/HTTP collector endpoint (e.g. `"http://localhost:4318"`).
+    pub endpoint: str = "http://localhost:4318"
+    /// Service name emitted in `resource.attributes["service.name"]`.
+    pub service_name: str = "heme-trainer"
+    /// Additional resource attributes (`(key, value)`).
+    pub resource_attrs: Vec<(str, str)> = []
+}
+
+/// Single OpenTelemetry trace span recorded by `OtlpTraceExporter`.
+pub struct OtlpSpan {
+    /// 32-hex-character trace ID.
+    pub trace_id: str
+    /// 16-hex-character span ID.
+    pub span_id: str
+    /// Optional 16-hex-character parent span ID (empty for root spans).
+    pub parent_span_id: str
+    /// Span operation name (e.g. `"forward"`, `"backward"`, `"optimizer"`, `"dataloader"`, `"comm"`).
+    pub name: str
+    /// Start timestamp in Unix nanoseconds.
+    pub start_time_unix_nano: u64
+    /// End timestamp in Unix nanoseconds.
+    pub end_time_unix_nano: u64
+    /// Structured span attributes.
+    pub attributes: Vec<(str, TraceArgValue)>
+    /// OpenTelemetry status code (`0=UNSET`, `1=OK`, `2=ERROR`).
+    pub status_code: u64 = 1
+}
+
+priv fn otlp_push_attrs_json(mut out: str, attrs: [(str, TraceArgValue)]) {
+    out.push("[")
+    for i in 0..attrs.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"key\":")
+        out.push(std.json.encode(attrs[i].0))
+        out.push(",\"value\":")
+        match attrs[i].1 {
+            .Number(n) => {
+                out.push("{\"doubleValue\":")
+                out.push(ct_format_f64(n))
+                out.push("}")
+            }
+            .Int(v) => out.push("{\"intValue\":\"${v}\"}")
+            .Text(s) => {
+                out.push("{\"stringValue\":")
+                out.push(std.json.encode(s))
+                out.push("}")
+            }
+            .Bool(b) => out.push(if b { "{\"boolValue\":true}" } else { "{\"boolValue\":false}" })
+        }
+        out.push("}")
+    }
+    out.push("]")
+}
+
+priv fn otlp_push_resource_json(mut out: str, cfg: OtlpConfig) {
+    out.push("{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":")
+    out.push(std.json.encode(cfg.service_name))
+    out.push("}}")
+    for a in cfg.resource_attrs {
+        out.push(",{\"key\":")
+        out.push(std.json.encode(a.0))
+        out.push(",\"value\":{\"stringValue\":")
+        out.push(std.json.encode(a.1))
+        out.push("}}")
+    }
+    out.push("]}")
+}
+
+/// Pure-Blood OpenTelemetry OTLP/HTTP trace exporter (`caps: []`) formatting `/v1/traces`
+/// JSON payloads from explicit spans or a `ChromeTraceBuffer`.
+pub struct OtlpTraceExporter {
+    priv config: OtlpConfig
+    priv spans: Vec<OtlpSpan>
+}
+
+/// Creates a new `OtlpTraceExporter` targeting `config.endpoint`.
+pub fn OtlpTraceExporter.new(move config: OtlpConfig) -> OtlpTraceExporter fails { Error } {
+    if config.endpoint.is_empty() { fail .InvalidHyperparameter }
+    OtlpTraceExporter { config, spans: [] }
+}
+
+/// Appends an `OtlpSpan` to the trace batch.
+pub fn OtlpTraceExporter.record_span(mut ex: OtlpTraceExporter, move span: OtlpSpan) {
+    ex.spans.push(move span)
+}
+
+/// Imports all duration spans (`ph == "X"`) from a `ChromeTraceBuffer` as OTLP spans under
+/// a deterministic 128-bit `trace_id_seed` and `base_unix_ns` epoch offset.
+pub fn OtlpTraceExporter.import_chrome_trace(
+    mut ex: OtlpTraceExporter,
+    trace: ChromeTraceBuffer,
+    trace_id_seed: u64,
+    base_unix_ns: u64,
+) {
+    let tid_hi = te_hex_u64(dx_mix_seed(trace_id_seed, 1))
+    let tid_lo = te_hex_u64(dx_mix_seed(trace_id_seed, 2))
+    let trace_id = "${tid_hi}${tid_lo}"
+    let idx: u64 = 1
+    for ev in trace.events() {
+        if ev.ph != "X" { continue }
+        let start_ns = base_unix_ns + (ev.ts_us * 1000.0).to_u64()
+        let dur_ns = match ev.dur_us {
+            .Some(d) => (d * 1000.0).to_u64()
+            .None => 0u64
+        }
+        let attrs: Vec<(str, TraceArgValue)> = [("category", .Text(ev.cat.clone()))]
+        for a in ev.args {
+            let v: TraceArgValue = match a.1 {
+                .Number(n) => .Number(n)
+                .Int(v) => .Int(v)
+                .Text(s) => .Text(s.clone())
+                .Bool(b) => .Bool(b)
+            }
+            attrs.push((a.0.clone(), move v))
+        }
+        ex.spans.push(OtlpSpan {
+            trace_id: trace_id.clone(),
+            span_id: te_hex_u64(dx_mix_seed(trace_id_seed, 100 + idx)),
+            parent_span_id: "",
+            name: ev.name.clone(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: start_ns + dur_ns,
+            attributes: attrs,
+            status_code: 1,
+        })
+        idx += 1
+    }
+}
+
+/// Returns the number of buffered OTLP spans.
+pub fn OtlpTraceExporter.span_count(ex: OtlpTraceExporter) -> u64 { ex.spans.len() }
+
+/// Serializes all buffered spans into an OTLP/HTTP JSON `ExportTraceServiceRequest` document.
+pub fn OtlpTraceExporter.to_json(ex: OtlpTraceExporter) -> str {
+    let out = "{\"resourceSpans\":[{\"resource\":"
+    otlp_push_resource_json(mut out, ex.config)
+    out.push(",\"scopeSpans\":[{\"scope\":{\"name\":\"heme.train\",\"version\":\"0.2.0\"},\"spans\":[")
+    for i in 0..ex.spans.len() {
+        if i > 0 { out.push(",") }
+        let s = ex.spans[i]
+        out.push("{\"traceId\":")
+        out.push(std.json.encode(s.trace_id))
+        out.push(",\"spanId\":")
+        out.push(std.json.encode(s.span_id))
+        if !s.parent_span_id.is_empty() {
+            out.push(",\"parentSpanId\":")
+            out.push(std.json.encode(s.parent_span_id))
+        }
+        out.push(",\"name\":")
+        out.push(std.json.encode(s.name))
+        out.push(",\"kind\":1,\"startTimeUnixNano\":\"${s.start_time_unix_nano}\",\"endTimeUnixNano\":\"${s.end_time_unix_nano}\",\"attributes\":")
+        otlp_push_attrs_json(mut out, s.attributes)
+        out.push(",\"status\":{\"code\":${s.status_code}}}")
+    }
+    out.push("]}]}]}")
+    out
+}
+
+/// Builds an `HttpExportRequest` (`POST <endpoint>/v1/traces`) containing all buffered spans.
+pub fn OtlpTraceExporter.build_request(ex: OtlpTraceExporter) -> HttpExportRequest {
+    HttpExportRequest {
+        method: "POST",
+        url: "${ex.config.endpoint}/v1/traces",
+        headers: [("Content-Type", "application/json")],
+        body: std.bytes.of_str(ex.to_json()),
+    }
+}
+
+/// Flushes buffered spans as an OTLP/HTTP request through `on_flush` and clears the buffer.
+pub fn OtlpTraceExporter.flush_with(
+    mut ex: OtlpTraceExporter,
+    on_flush: (HttpExportRequest) -> () fails E,
+) -> u64 fails { E } {
+    if ex.spans.is_empty() { return 0 }
+    let req = ex.build_request()
+    on_flush(req)?
+    let n = ex.spans.len()
+    ex.spans.clear()
+    n
+}
+
+priv enum OtlpMetricKind {
+    Gauge(f64)
+    Sum(f64)
+    Histogram { count: u64, sum: f64, bounds: Vec<f64>, bucket_counts: Vec<u64> }
+}
+
+priv struct OtlpMetricPoint {
+    priv name: str
+    priv unit: str
+    priv time_unix_nano: u64
+    priv attrs: Vec<(str, TraceArgValue)>
+    priv kind: OtlpMetricKind
+}
+
+/// Pure-Blood OpenTelemetry OTLP/HTTP metric exporter (`caps: []`) formatting `/v1/metrics`
+/// JSON payloads for gauges, monotonic sums, and histograms.
+pub struct OtlpMetricExporter {
+    priv config: OtlpConfig
+    priv points: Vec<OtlpMetricPoint>
+}
+
+/// Creates a new `OtlpMetricExporter` targeting `config.endpoint`.
+pub fn OtlpMetricExporter.new(move config: OtlpConfig) -> OtlpMetricExporter fails { Error } {
+    if config.endpoint.is_empty() { fail .InvalidHyperparameter }
+    OtlpMetricExporter { config, points: [] }
+}
+
+/// Records a scalar OTLP `gauge` data point.
+pub fn OtlpMetricExporter.record_gauge(
+    mut ex: OtlpMetricExporter,
+    name: str,
+    unit: str,
+    value: f64,
+    time_unix_nano: u64,
+    move attrs: Vec<(str, TraceArgValue)>,
+) {
+    ex.points.push(OtlpMetricPoint {
+        name: name.clone(),
+        unit: unit.clone(),
+        time_unix_nano,
+        attrs,
+        kind: .Gauge(value),
+    })
+}
+
+/// Records a cumulative monotonic OTLP `sum` counter data point.
+pub fn OtlpMetricExporter.record_sum(
+    mut ex: OtlpMetricExporter,
+    name: str,
+    unit: str,
+    value: f64,
+    time_unix_nano: u64,
+    move attrs: Vec<(str, TraceArgValue)>,
+) {
+    ex.points.push(OtlpMetricPoint {
+        name: name.clone(),
+        unit: unit.clone(),
+        time_unix_nano,
+        attrs,
+        kind: .Sum(value),
+    })
+}
+
+/// Records an OTLP `histogram` data point computed over `values` using explicit `bounds`.
+pub fn OtlpMetricExporter.record_histogram(
+    mut ex: OtlpMetricExporter,
+    name: str,
+    unit: str,
+    values: [f32],
+    bounds: [f64],
+    time_unix_nano: u64,
+    move attrs: Vec<(str, TraceArgValue)>,
+) {
+    let b_counts = Vec.filled(bounds.len() + 1, 0u64)
+    let sum = 0.0f64
+    let cnt: u64 = 0
+    for v in values {
+        if !v.is_finite() { continue }
+        let vf = v.to_f64()
+        sum += vf
+        cnt += 1
+        let bucket = for bi in 0..bounds.len() {
+            if vf <= bounds[bi] { break bi }
+        } else {
+            bounds.len()
+        }
+        b_counts[bucket] += 1
+    }
+    ex.points.push(OtlpMetricPoint {
+        name: name.clone(),
+        unit: unit.clone(),
+        time_unix_nano,
+        attrs,
+        kind: .Histogram { count: cnt, sum, bounds: bounds.to_vec(), bucket_counts: b_counts },
+    })
+}
+
+/// Records all finite scalar metrics from a `MetricRecord` as OTLP gauges.
+pub fn OtlpMetricExporter.log_record(
+    mut ex: OtlpMetricExporter,
+    rec: MetricRecord,
+    time_unix_nano: u64,
+) {
+    for entry in rec.metrics {
+        if !entry.1.is_finite() { continue }
+        ex.record_gauge(
+            entry.0,
+            "1",
+            entry.1.to_f64(),
+            time_unix_nano,
+            [
+                ("phase", .Text(rec.phase.clone())),
+                ("epoch", .Int(rec.epoch.to_i64())),
+                ("step", .Int(rec.step.to_i64())),
+            ],
+        )
+    }
+}
+
+/// Returns the number of buffered OTLP metric points.
+pub fn OtlpMetricExporter.metric_count(ex: OtlpMetricExporter) -> u64 { ex.points.len() }
+
+/// Serializes all buffered metric points into an OTLP/HTTP JSON `ExportMetricsServiceRequest`.
+pub fn OtlpMetricExporter.to_json(ex: OtlpMetricExporter) -> str {
+    let out = "{\"resourceMetrics\":[{\"resource\":"
+    otlp_push_resource_json(mut out, ex.config)
+    out.push(",\"scopeMetrics\":[{\"scope\":{\"name\":\"heme.train\",\"version\":\"0.2.0\"},\"metrics\":[")
+    for i in 0..ex.points.len() {
+        if i > 0 { out.push(",") }
+        let p = ex.points[i]
+        out.push("{\"name\":")
+        out.push(std.json.encode(p.name))
+        out.push(",\"unit\":")
+        out.push(std.json.encode(p.unit))
+        match p.kind {
+            .Gauge(v) => {
+                out.push(",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${p.time_unix_nano}\",\"asDouble\":")
+                out.push(ct_format_f64(v))
+                out.push(",\"attributes\":")
+                otlp_push_attrs_json(mut out, p.attrs)
+                out.push("}]}")
+            }
+            .Sum(v) => {
+                out.push(",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"timeUnixNano\":\"${p.time_unix_nano}\",\"asDouble\":")
+                out.push(ct_format_f64(v))
+                out.push(",\"attributes\":")
+                otlp_push_attrs_json(mut out, p.attrs)
+                out.push("}]}")
+            }
+            .Histogram { count, sum, bounds, bucket_counts } => {
+                out.push(",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[{\"timeUnixNano\":\"${p.time_unix_nano}\",\"count\":\"${count}\",\"sum\":")
+                out.push(ct_format_f64(sum))
+                out.push(",\"explicitBounds\":[")
+                for bi in 0..bounds.len() {
+                    if bi > 0 { out.push(",") }
+                    out.push(ct_format_f64(bounds[bi]))
+                }
+                out.push("],\"bucketCounts\":[")
+                for bi in 0..bucket_counts.len() {
+                    if bi > 0 { out.push(",") }
+                    out.push("\"${bucket_counts[bi]}\"")
+                }
+                out.push("],\"attributes\":")
+                otlp_push_attrs_json(mut out, p.attrs)
+                out.push("}]}")
+            }
+        }
+        out.push("}")
+    }
+    out.push("]}]}]}")
+    out
+}
+
+/// Builds an `HttpExportRequest` (`POST <endpoint>/v1/metrics`) containing all buffered metrics.
+pub fn OtlpMetricExporter.build_request(ex: OtlpMetricExporter) -> HttpExportRequest {
+    HttpExportRequest {
+        method: "POST",
+        url: "${ex.config.endpoint}/v1/metrics",
+        headers: [("Content-Type", "application/json")],
+        body: std.bytes.of_str(ex.to_json()),
+    }
+}
+
+/// Flushes buffered metrics as an OTLP/HTTP request through `on_flush` and clears the buffer.
+pub fn OtlpMetricExporter.flush_with(
+    mut ex: OtlpMetricExporter,
+    on_flush: (HttpExportRequest) -> () fails E,
+) -> u64 fails { E } {
+    if ex.points.is_empty() { return 0 }
+    let req = ex.build_request()
+    on_flush(req)?
+    let n = ex.points.len()
+    ex.points.clear()
+    n
+}

@@ -1,0 +1,344 @@
+/// Unit tests for Milestone 4 Trainer & Telemetry extensions:
+/// - Extensible `CallbackList`, step-interval eval & checkpointing, multi-metric validation dict,
+///   and `Trainer.save_checkpoint` / `Trainer.resume_from_checkpoint`
+/// - `ema`/`swa` wiring inside `fit_custom`
+/// - `fit_amp` overloads for `IndexedDataLoader`, `SequenceDataLoader`, and `AsyncPrefetchDataLoader`
+/// - Upgraded `TensorBoardWriter` (image/audio/PR curve/HParams/GraphDef/embedding + incremental flush)
+/// - `WandbExporter`, `MlflowExporter`, `OtlpTraceExporter`, `OtlpMetricExporter`
+/// - Upgraded `ChromeTraceBuffer` (Perfetto flow `s`/`t`/`f`, async `b`/`e`, counter `C`, trainer spans)
+namespace heme
+
+priv fn tte_stop_at_step2(mut st: CallbackState) -> Result<(), Error> {
+    if st.global_step >= 2 { st.stop_requested = true }
+    .Ok(())
+}
+
+priv fn tte_eval_metrics_dummy(_g: Graph) -> Result<std.OrderedMap<str, f32>, Error> {
+    let m: std.OrderedMap<str, f32> = std.OrderedMap.new()
+    let _ = m.insert("val_acc", 0.875f32)
+    let _ = m.insert("val_f1", 0.85f32)
+    .Ok(move m)
+}
+
+test "Trainer CallbackList, step-interval eval/checkpointing, multi-metric val dict, full resume, and detailed ChromeTrace spans" {
+    let g = Graph.new()
+    let x = g.data(Tensor.zeros([2, 2])?)
+    let y = g.data(Tensor.zeros([2, 1])?)
+    let w = g.named_parameter("w", Tensor.from_vec([2, 1], [0.5f32, -0.5f32])?)?
+    let pred = g.matmul(x, w)?
+    let diff = g.sub(pred, y)?
+    let loss = g.mean(g.square(diff)?)?
+    g.minimize(loss, Optimizer.Sgd { lr: 0.05f32 })?
+
+    let fx = Tensor.from_vec([6, 2], [1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 2.0f32])?
+    let fy = Tensor.from_vec([6, 1], [1.0f32, 2.0f32, 3.0f32, 2.0f32, 4.0f32, 6.0f32])?
+    let ds_tr = TensorDataset.new(fx.clone(), .Some(fy.clone()))?
+    let ds_ev = TensorDataset.new(fx.clone(), .Some(fy.clone()))?
+    let loader_tr = DataLoader.new(move ds_tr, 2, DataLoader.Options {})?
+    let loader_ev = DataLoader.new(move ds_ev, 2, DataLoader.Options {})?
+
+    let cfg = TrainLoopConfig {
+        epochs: 2,
+        seed: 7,
+        eval_every_steps: .Some(2),
+        checkpoint_every_steps: .Some(2),
+    }
+    let trainer = Trainer.new(cfg)?
+    trainer.with_eval_metrics_fn(tte_eval_metrics_dummy)
+    trainer.with_monitor_metric("val_f1")
+    trainer.with_plateau_scheduler(ReduceOnPlateau.new_with_options(0.05f32, 0.5f32, 1, 1e-4f32, 0.01f32, .Max, .Abs, 1)?)
+    trainer.with_early_stopping(EarlyStopping.new(5, 0.0f32, .Max)?)
+    trainer.with_chrome_trace(ChromeTraceBuffer.new())
+    trainer.with_callback(TrainerCallback { name: "noop_cb" })
+
+    let sums = trainer.fit(mut g, x, .Some(y), mut loader_tr, mut .Some(move loader_ev))?
+    assert sums.len() == 2
+    assert trainer.global_step() == 6
+    assert trainer.step_checkpoints().len() == 3
+    // Verify multi-metric dictionary stored and logged
+    assert trainer.last_val_metrics().get("val_acc")? == 0.875f32
+    assert trainer.last_val_metrics().get("val_f1")? == 0.85f32
+    assert trainer.val_metrics_history().len() == 2
+    // Verify detailed spans (dataloader, forward, backward, optimizer, flow s/t/f) in ChromeTrace
+    if trainer.chrome_trace() is .Some(ct) {
+        let js = ct.to_json()
+        assert js.contains("\"name\":\"dataloader\"")
+        assert js.contains("\"name\":\"forward\"")
+        assert js.contains("\"name\":\"backward\"")
+        assert js.contains("\"name\":\"optimizer\"")
+        assert js.contains("\"ph\":\"s\"")
+        assert js.contains("\"ph\":\"f\"")
+    } else {
+        assert false
+    }
+
+    // Save full trainer checkpoint and resume into a brand-new Trainer + Graph
+    let ckpt_bytes = trainer.save_checkpoint(g)?
+    let g2 = Graph.new()
+    let x2 = g2.data(Tensor.zeros([2, 2])?)
+    let y2 = g2.data(Tensor.zeros([2, 1])?)
+    let w2 = g2.named_parameter("w", Tensor.from_vec([2, 1], [0.0f32, 0.0f32])?)?
+    let pred2 = g2.matmul(x2, w2)?
+    let loss2 = g2.mean(g2.square(g2.sub(pred2, y2)?)?)?
+    g2.minimize(loss2, Optimizer.Sgd { lr: 0.99f32 })?
+
+    let trainer2 = Trainer.new(TrainLoopConfig { epochs: 1, seed: 999 })?
+    trainer2.resume_from_checkpoint(mut g2, ckpt_bytes)?
+    assert trainer2.epochs_completed() == 2
+    assert trainer2.global_step() == 6
+    assert trainer2.rng_state() == trainer.rng_state()
+    assert g2.read(w2)?.data().eq(g.read(w)?.data())
+
+    // Callback early stop at step 2
+    let ds3 = TensorDataset.new(move fx, .Some(move fy))?
+    let loader3 = DataLoader.new(move ds3, 2, DataLoader.Options {})?
+    let trainer3 = Trainer.new(TrainLoopConfig { epochs: 3, seed: 1 })?
+    trainer3.with_callback(TrainerCallback { name: "stop_at_2", on_step_end: .Some(tte_stop_at_step2) })
+    let sums3 = trainer3.fit(mut g2, x2, .Some(y2), mut loader3, mut .None)?
+    assert sums3.len() == 1
+    assert trainer3.global_step() == 2
+}
+
+priv struct TteCustomState {
+    priv weight: Tensor
+    priv lr: f32
+    priv ema_calls: u64
+    priv swa_calls: u64
+}
+
+priv fn tte_c_begin(mut _s: TteCustomState, _ep: u64, _seed: u64) -> Result<u64, Error> { .Ok(2) }
+priv fn tte_c_train(mut s: TteCustomState, _b: u64) -> Result<Option<TrainStepResult>, Error> {
+    let v = s.weight.data()[0] - s.lr
+    let t = match try Tensor.from_vec([1], [v]) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    s.weight = move t
+    .Ok(.Some(TrainStepResult {
+        loss: v.abs(),
+        did_update: true,
+        skipped: false,
+        dataloader_ns: 100,
+        forward_ns: 200,
+        backward_ns: 300,
+        optimizer_ns: 150,
+        comm_ns: 50,
+    }))
+}
+priv fn tte_c_set_lr(mut s: TteCustomState, lr: f32) -> Result<(), Error> {
+    s.lr = lr
+    .Ok(())
+}
+priv fn tte_c_get_lr(s: TteCustomState) -> Result<f32, Error> { .Ok(s.lr) }
+priv fn tte_c_set_mode(mut _s: TteCustomState, _m: TrainMode) -> Result<(), Error> { .Ok(()) }
+priv fn tte_c_ema(mut s: TteCustomState) -> Result<(), Error> {
+    s.ema_calls += 1
+    .Ok(())
+}
+priv fn tte_c_swa(mut s: TteCustomState, _ep: u64) -> Result<(), Error> {
+    s.swa_calls += 1
+    .Ok(())
+}
+priv fn tte_c_extract(s: TteCustomState) -> Result<Vec<Tensor>, Error> { .Ok([s.weight.clone()]) }
+priv fn tte_c_apply(mut s: TteCustomState, move ps: Vec<Tensor>) -> Result<(), Error> {
+    s.weight = ps[0].clone()
+    .Ok(())
+}
+
+test "Trainer.fit_custom wires EMA/SWA hooks, attached Ema/Swa trackers, and comm trace spans" {
+    let st = TteCustomState {
+        weight: Tensor.from_vec([1], [1.0f32])?,
+        lr: 0.1f32,
+        ema_calls: 0,
+        swa_calls: 0,
+    }
+    let trainer = Trainer.new(TrainLoopConfig { epochs: 2, seed: 5 })?
+    trainer.with_ema(Ema.from_tensors([st.weight.clone()], 0.5f32)?)
+    trainer.with_ema_for_eval(true)
+    trainer.with_swa(Swa.from_tensors([st.weight.clone()], 0, 1)?)
+    trainer.with_chrome_trace(ChromeTraceBuffer.new())
+
+    let hooks = TrainStepHooks<TteCustomState> {
+        begin_epoch: tte_c_begin,
+        train_batch: tte_c_train,
+        set_lr: tte_c_set_lr,
+        get_lr: tte_c_get_lr,
+        set_mode: tte_c_set_mode,
+        ema_update: .Some(tte_c_ema),
+        swa_update: .Some(tte_c_swa),
+        extract_params: .Some(tte_c_extract),
+        apply_params: .Some(tte_c_apply),
+    }
+    let sums = trainer.fit_custom(mut st, hooks)?
+    assert sums.len() == 2
+    assert st.ema_calls == 4
+    assert st.swa_calls == 2
+    // Verify attached Ema & Swa trackers updated their shadow/averaged tensors
+    if trainer.ema() is .Some(e) {
+        assert e.shadow_tensors()[0].data()[0] < 1.0f32
+    } else { assert false }
+    if trainer.swa() is .Some(sw) {
+        assert sw.averaged_tensors()[0].data()[0] < 1.0f32
+    } else { assert false }
+    if trainer.chrome_trace() is .Some(ct) {
+        assert ct.to_json().contains("\"name\":\"comm\"")
+    } else { assert false }
+}
+
+test "Trainer.fit_amp overloads for IndexedDataLoader, SequenceDataLoader, and AsyncPrefetchDataLoader" {
+    // 1. fit_amp_indexed
+    let g1 = Graph.new()
+    let x1 = g1.data(Tensor.zeros([2, 3])?)
+    let y1 = g1.index_input(IndexTensor.zeros([2])?)?
+    let w1 = g1.parameter(Tensor.from_vec([3, 2], [0.2f32, -0.1f32, 0.3f32, 0.1f32, -0.2f32, 0.4f32])?)
+    let logits1 = g1.matmul(x1, w1)?
+    let loss1 = g1.cross_entropy(logits1, g1.one_hot(y1, 2)?)?
+    let amp1 = AmpTrainer.new(mut g1, loss1, Optimizer.Sgd { lr: 0.1f32 }, TrainConfig {}, GradScaler.new(128.0f32, 2.0f32, 0.5f32, 4)?)?
+    let ds1 = IndexedDataset.new(
+        Tensor.from_vec([4, 3], [1.0f32, 0.0f32, 0.5f32, 0.0f32, 1.0f32, 0.2f32, 1.0f32, 0.1f32, 0.4f32, 0.1f32, 1.0f32, 0.3f32])?,
+        IndexTensor.from_vec([4], [0i64, 1i64, 0i64, 1i64])?,
+    )?
+    let ldr1 = IndexedDataLoader.new(move ds1, 2, DataLoader.Options {})?
+    let tr1 = Trainer.new(TrainLoopConfig { epochs: 2, seed: 11 })?
+    let s1 = tr1.fit_amp_indexed(mut g1, mut amp1, x1, y1, mut ldr1, mut .None)?
+    assert s1.len() == 2 && tr1.global_step() == 4
+
+    // 2. fit_amp_sequences
+    let g2 = Graph.new()
+    let tok2 = g2.index_input(IndexTensor.zeros([2, 3])?)?
+    let y2 = g2.index_input(IndexTensor.zeros([2])?)?
+    let emb_w = g2.parameter(Tensor.from_vec([5, 4], Vec.from_fn(20) { i => (i.to_f32() - 10.0f32) * 0.05f32 })?)
+    let emb = g2.index_select(emb_w, tok2, 0)?
+    let pooled = g2.reshape(g2.mean_axis(emb, 1)?, [2, 4])?
+    let head = g2.parameter(Tensor.from_vec([4, 2], [0.1f32, -0.1f32, 0.2f32, 0.0f32, -0.1f32, 0.2f32, 0.1f32, 0.1f32])?)
+    let logits2 = g2.matmul(pooled, head)?
+    let loss2 = g2.cross_entropy(logits2, g2.one_hot(y2, 2)?)?
+    let amp2 = AmpTrainer.new(mut g2, loss2, Optimizer.Sgd { lr: 0.1f32 }, TrainConfig {}, GradScaler.new(128.0f32, 2.0f32, 0.5f32, 4)?)?
+    let seq_ds = SequenceDataset.with_labels(
+        [[1i64, 2i64], [3i64, 4i64, 1i64], [2i64, 1i64, 0i64], [4i64, 3i64]],
+        [0i64, 1i64, 0i64, 1i64],
+    )?
+    let ldr2 = SequenceDataLoader.new(move seq_ds, 2, 0i64, .Some(3), DataLoader.Options {})?
+    let tr2 = Trainer.new(TrainLoopConfig { epochs: 2, seed: 12 })?
+    let s2 = tr2.fit_amp_sequences(mut g2, mut amp2, tok2, .None, .Some(y2), mut ldr2, mut .None)?
+    assert s2.len() == 2 && tr2.global_step() == 4
+
+    // 3. fit_amp_async_prefetch
+    provide { std.tasks.PoolTasks } {
+        let g3 = Graph.new()
+        let x3 = g3.data(Tensor.zeros([2, 2])?)
+        let y3 = g3.data(Tensor.zeros([2, 1])?)
+        let w3 = g3.parameter(Tensor.from_vec([2, 1], [0.4f32, -0.2f32])?)
+        let loss3 = g3.mean(g3.square(g3.sub(g3.matmul(x3, w3)?, y3)?)?)?
+        let amp3 = AmpTrainer.new(mut g3, loss3, Optimizer.Sgd { lr: 0.05f32 }, TrainConfig {}, GradScaler.new(128.0f32, 2.0f32, 0.5f32, 4)?)?
+        let ds3 = TensorDataset.new(
+            Tensor.from_vec([4, 2], [1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 1.0f32])?,
+            .Some(Tensor.from_vec([4, 1], [1.0f32, 1.0f32, 2.0f32, 3.0f32])?),
+        )?
+        let ldr3 = AsyncPrefetchDataLoader.new(
+            move ds3, 2, [], AsyncPrefetchDataLoader.Options { prefetch_batches: 2, buffer_windows: 2 },
+        )?
+        let tr3 = Trainer.new(TrainLoopConfig { epochs: 2, seed: 13 })?
+        let s3 = tr3.fit_amp_async_prefetch(mut g3, mut amp3, x3, .Some(y3), mut ldr3, mut .None)?
+        assert s3.len() == 2 && tr3.global_step() == 4
+    }
+}
+
+test "Upgraded TensorBoardWriter, WandbExporter, MlflowExporter, OtlpTraceExporter, OtlpMetricExporter, and ChromeTrace" {
+    // 1. TensorBoardWriter: image, audio, PR curve, HParams, GraphDef, embedding + incremental flush
+    let tb = TensorBoardWriter.with_wall_time(1700000000.0)?
+    let flushed_chunks: Vec<Vec<u8>> = Vec.new()
+    let n0 = tb.flush_with { chunk => flushed_chunks.push(chunk.to_vec()) }
+    assert n0 > 0 && tb.pending_bytes().is_empty()
+
+    let img = Tensor.from_vec([4, 4, 3], Vec.filled(4 * 4 * 3, 0.5f32))?
+    tb.add_image("sample/img", img, 1)?
+    let wav = WavAudio {
+        samples: Tensor.from_vec([16, 1], Vec.filled(16, 0.25f32))?,
+        sample_rate: 8000u32,
+        channels: 1u16,
+        bits_per_sample: 16u16,
+        format: .Pcm16,
+    }
+    tb.add_audio("sample/audio", wav, 1)?
+    tb.add_pr_curve("eval/pr", [0.9f32, 0.6f32, 0.4f32, 0.1f32], [1, 1, 0, 0], 5, 1)?
+    tb.add_hparams([("lr", .Float(0.001)), ("bs", .Int(32)), ("opt", .Str("adamw"))], [("loss", 0.25f32)], 1)?
+
+    let g = Graph.new()
+    let gx = g.data(Tensor.zeros([2, 2])?)
+    let gw = g.named_parameter("w", Tensor.from_vec([2, 2], [1.0f32, 0.0f32, 0.0f32, 1.0f32])?)?
+    let _ = g.matmul(gx, gw)?
+    tb.add_graph(g, 1)
+
+    let embs = Tensor.from_vec([3, 4], Vec.filled(12, 0.1f32))?
+    tb.add_embedding("emb/tokens", embs, ["cat", "dog", "bird"], 1)?
+    let n1 = tb.on_flush { chunk => flushed_chunks.push(chunk.to_vec()) }
+    assert n1 > 0 && tb.event_count() == 7
+
+    // Reassemble flushed incremental chunks and verify every TFRecord CRC32C passes!
+    let reassembled: Vec<u8> = Vec.new()
+    for ch in flushed_chunks {
+        for b in ch { reassembled.push(b) }
+    }
+    assert reassembled.view_of().eq(tb.as_bytes())
+    let decoded = decode_tfrecords(reassembled)?
+    assert decoded.len() == 7
+
+    // 2. ChromeTraceBuffer flow & async spans
+    let ct = ChromeTraceBuffer.new()
+    ct.record_span_us("dl", "dataloader", 0.0, 50.0, 1, 1, [])
+    ct.record_flow_start_us("pipe", "flow", 7, 50.0, 1, 1)
+    ct.record_async_begin_us("prefetch", "async", 9, 10.0, 1, 2, [])
+    ct.record_async_end_us("prefetch", "async", 9, 45.0, 1, 2, [])
+    ct.record_flow_end_us("pipe", "flow", 7, 60.0, 1, 0)
+    let ct_json = ct.to_json()
+    assert ct_json.contains("\"ph\":\"s\"") && ct_json.contains("\"ph\":\"f\"")
+    assert ct_json.contains("\"ph\":\"b\"") && ct_json.contains("\"ph\":\"e\"")
+
+    // 3. WandbExporter
+    let wb = WandbExporter.new(WandbConfig {
+        entity: "acme",
+        project: "heme-llm",
+        run_id: "run42",
+        api_key: "secret",
+    })?
+    wb.log_config([("lr", .Float(3e-4)), ("layers", .Int(12))])
+    wb.log_metrics(1, [("train/loss", 1.25f32), ("lr", 0.0003f32)])
+    wb.log_summary([("best_loss", 0.8f32)])
+    wb.finish_run(0)
+    assert wb.pending_count() == 4
+    let wb_reqs: Vec<HttpExportRequest> = Vec.new()
+    let wb_flushed = wb.flush_with { r => wb_reqs.push(HttpExportRequest {
+        method: r.method.clone(), url: r.url.clone(), headers: [], body: r.body.clone(),
+    }) }
+    assert wb_flushed == 4 && wb.pending_count() == 0
+    assert wb_reqs[0].url.contains("/files/acme/heme-llm/run42/file_stream")
+    assert wb.history_jsonl().contains("\"_step\":1")
+
+    // 4. MlflowExporter
+    let mlf = MlflowExporter.new(MlflowConfig { run_id: "mlf-run-1" })?
+    mlf.log_batch([("loss", 0.5f32, 10)], [("lr", "0.001")], [("stage", "sft")], 1700000000000)
+    mlf.finish_run("FINISHED", 1700000005000)
+    let mlf_reqs = mlf.take_pending_requests()
+    assert mlf_reqs.len() == 2
+    assert mlf_reqs[0].url.contains("/api/2.0/mlflow/runs/log-batch")
+    assert mlf_reqs[1].url.contains("/api/2.0/mlflow/runs/update")
+
+    // 5. OtlpTraceExporter & OtlpMetricExporter
+    let ot_tr = OtlpTraceExporter.new(OtlpConfig { service_name: "heme-test" })?
+    ot_tr.import_chrome_trace(ct, 12345, 1700000000000000000)
+    assert ot_tr.span_count() == 1
+    let tr_req = ot_tr.build_request()
+    assert tr_req.url.contains("/v1/traces")
+    let tr_json = ot_tr.to_json()
+    assert tr_json.contains("\"resourceSpans\"") && tr_json.contains("\"heme-test\"")
+
+    let ot_mx = OtlpMetricExporter.new(OtlpConfig { service_name: "heme-test" })?
+    ot_mx.record_gauge("train.loss", "1", 0.42, 1700000000000000000, [])
+    ot_mx.record_sum("train.tokens", "tokens", 4096.0, 1700000000000000000, [])
+    ot_mx.record_histogram("step.latency_ms", "ms", [1.0f32, 2.5f32, 8.0f32], [2.0, 5.0], 1700000000000000000, [])
+    let mx_req = ot_mx.build_request()
+    assert mx_req.url.contains("/v1/metrics")
+    let mx_json = ot_mx.to_json()
+    assert mx_json.contains("\"resourceMetrics\"") && mx_json.contains("\"histogram\"")
+}
