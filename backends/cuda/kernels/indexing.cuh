@@ -369,62 +369,136 @@ __device__ inline TopkCand combine_topk(TopkCand a, TopkCand b, bool largest) {
     return topk_better(a.val, a.idx, b.val, b.idx, largest) ? a : b;
 }
 
-// Zero-inner-scan 4-register sorted-queue Top-K for contiguous slices (inner == 1, src_axis <= 1024):
-// Block = 256 threads = 1 row/block. Each thread loads its <= 4 elements ONCE into registers,
-// sorts them with a 5-compare sorting network (100% bit-exact tie/NaN ordering via topk_better),
-// then runs ONLY O(k) block reductions with ZERO inner scan loop and ZERO SMEM value arrays!
-__global__ void topk_indices_reg4_kernel(uint64_t outer, uint64_t src_axis, uint64_t k,
-                                         bool largest, const float * __restrict__ src,
-                                         float * __restrict__ out) {
-    __shared__ TopkCand scratch[scratch_size];
-    const uint32_t t = threadIdx.x;
+// Zero-barrier warp-per-row Top-K with per-lane top-4 register queue (inner == 1, src_axis <= 1024):
+// Block = (32, 4) = 4 rows/block. Loads each row ONCE (float4) into sVal[4][1024], builds a sorted
+// 4-element register queue per lane in a single scan, then pops k winners via 0-barrier warp shuffles
+// (refilling a lane's queue from sVal only in the rare case one lane wins >4 times). Bit-exact!
+__global__ void topk_indices_warp_smem_kernel(uint64_t outer, uint64_t src_axis, uint64_t k,
+                                              bool largest, const float * __restrict__ src,
+                                              float * __restrict__ out) {
+    static constexpr uint32_t Warps = 4;
+    __shared__ float sVal[Warps][1024];
+#ifndef __CUDACC__
+    __shared__ TopkCand host_scratch[Warps * warp_size];
+#endif
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
     const uint32_t cols = static_cast<uint32_t>(src_axis);
     const uint32_t k32 = static_cast<uint32_t>(k);
+    const bool vec4 = ((cols & 3u) == 0u) && aligned16(src);
+    const uint32_t quads = cols >> 2;
+    const uint32_t passes = (cols + 31u) >> 5;
 
-    auto sort_pair = [largest](float &va, uint32_t &ia, bool &oa,
-                               float &vb, uint32_t &ib, bool &ob) {
-        const bool swap = ob && (!oa || topk_better(vb, ib, va, ia, largest));
-        if (swap) {
-            const float tv = va; va = vb; vb = tv;
-            const uint32_t ti = ia; ia = ib; ib = ti;
-            const bool to = oa; oa = ob; ob = to;
-        }
-    };
+    for (uint64_t o_base = uint64_t(blockIdx.x) * Warps; o_base < outer;
+         o_base += uint64_t(gridDim.x) * Warps) {
+        const uint64_t o = o_base + ty;
+        if (o < outer) {
+            const float *row = src + o * src_axis;
+            if (vec4) {
+                const float4 *r4 = reinterpret_cast<const float4 *>(row);
+                for (uint32_t q = tx; q < quads; q += warp_size) {
+                    const float4 v = ldg4(&r4[q]);
+                    const uint32_t j = q << 2;
+                    sVal[ty][j + 0u] = v.x;
+                    sVal[ty][j + 1u] = v.y;
+                    sVal[ty][j + 2u] = v.z;
+                    sVal[ty][j + 3u] = v.w;
+                }
+            } else {
+                for (uint32_t j = tx; j < cols; j += warp_size) {
+                    sVal[ty][j] = row[j];
+                }
+            }
+#ifdef __CUDACC__
+            __syncwarp();
+#endif
+            uint32_t active_mask = 0u;
+            for (uint32_t p = 0u; p < passes; ++p) {
+                if ((p << 5) + tx < cols) active_mask |= (1u << p);
+            }
 
-    for (uint64_t o = blockIdx.x; o < outer; o += gridDim.x) {
-        const float *row = src + o * src_axis;
-        float *dst = out + o * k;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            uint32_t i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u;
+            uint32_t q_len = 0u;
 
-        uint32_t i0 = t + 0u * block_size;
-        uint32_t i1 = t + 1u * block_size;
-        uint32_t i2 = t + 2u * block_size;
-        uint32_t i3 = t + 3u * block_size;
-        bool o0 = i0 < cols, o1 = i1 < cols, o2 = i2 < cols, o3 = i3 < cols;
-        float v0 = o0 ? row[i0] : 0.0f;
-        float v1 = o1 ? row[i1] : 0.0f;
-        float v2 = o2 ? row[i2] : 0.0f;
-        float v3 = o3 ? row[i3] : 0.0f;
+            auto refill_top4 = [&]() {
+                q_len = 0u;
+                uint32_t m = active_mask;
+                while (m != 0u) {
+#ifdef __CUDACC__
+                    const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+#else
+                    const uint32_t p = static_cast<uint32_t>(__builtin_ctz(m));
+#endif
+                    m &= (m - 1u);
+                    const uint32_t j = (p << 5) + tx;
+                    const float v = sVal[ty][j];
+                    if (q_len == 0u || topk_better(v, j, v0, i0, largest)) {
+                        v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0;
+                        v0 = v; i0 = j;
+                        if (q_len < 4u) ++q_len;
+                    } else if (q_len < 2u || topk_better(v, j, v1, i1, largest)) {
+                        v3 = v2; i3 = i2; v2 = v1; i2 = i1;
+                        v1 = v; i1 = j;
+                        if (q_len < 4u) ++q_len;
+                    } else if (q_len < 3u || topk_better(v, j, v2, i2, largest)) {
+                        v3 = v2; i3 = i2;
+                        v2 = v; i2 = j;
+                        if (q_len < 4u) ++q_len;
+                    } else if (q_len < 4u || topk_better(v, j, v3, i3, largest)) {
+                        v3 = v; i3 = j;
+                        if (q_len < 4u) ++q_len;
+                    }
+                }
+            };
 
-        // 5-compare sorting network -> (v0,i0) >= (v1,i1) >= (v2,i2) >= (v3,i3) under topk_better.
-        sort_pair(v0, i0, o0, v1, i1, o1);
-        sort_pair(v2, i2, o2, v3, i3, o3);
-        sort_pair(v0, i0, o0, v2, i2, o2);
-        sort_pair(v1, i1, o1, v3, i3, o3);
-        sort_pair(v1, i1, o1, v2, i2, o2);
-
-        for (uint32_t r = 0; r < k32; ++r) {
-            const TopkCand local{v0, uint64_t(i0), o0 ? 1 : 0};
-            const TopkCand best = combine_block_op(
-                local, TopkCand{0.0f, 0ULL, 0}, scratch,
-                [largest](TopkCand a, TopkCand b) { return combine_topk(a, b, largest); });
-            if (t == 0u) dst[r] = static_cast<float>(best.idx);
-            if (o0 && uint64_t(i0) == best.idx) {
-                v0 = v1; i0 = i1; o0 = o1;
-                v1 = v2; i1 = i2; o1 = o2;
-                v2 = v3; i2 = i3; o2 = o3;
-                o3 = false;
+            refill_top4();
+            float *dst = out + o * k;
+            for (uint32_t r = 0u; r < k32; ++r) {
+                TopkCand local{v0, uint64_t(i0), q_len > 0u ? 1 : 0};
+#ifdef __CUDACC__
+                for (unsigned off = warp_size / 2; off; off >>= 1) {
+                    const TopkCand other = shfl_xor<TopkCand>(local, off, warp_size);
+                    local = combine_topk(local, other, largest);
+                }
+                const TopkCand best = local;
+#else
+                host_scratch[ty * warp_size + tx] = local;
+                __syncthreads();
+                for (unsigned off = warp_size / 2; off; off >>= 1) {
+                    if (tx < off) {
+                        host_scratch[ty * warp_size + tx] = combine_topk(
+                            host_scratch[ty * warp_size + tx],
+                            host_scratch[ty * warp_size + tx + off], largest);
+                    }
+                    __syncthreads();
+                }
+                const TopkCand best = host_scratch[ty * warp_size];
+                __syncthreads();
+#endif
+                if (best.valid) {
+                    const uint32_t bidx = static_cast<uint32_t>(best.idx);
+                    if (tx == 0u) dst[r] = static_cast<float>(bidx);
+                    if ((bidx & 31u) == tx) {
+                        active_mask &= ~(1u << (bidx >> 5));
+                        v0 = v1; i0 = i1;
+                        v1 = v2; i1 = i2;
+                        v2 = v3; i2 = i3;
+                        if (q_len > 0u) --q_len;
+                        if (q_len == 0u && active_mask != 0u) refill_top4();
+                    }
+                }
             }
         }
+#ifndef __CUDACC__
+        else {
+            for (uint32_t r = 0u; r < k32; ++r) {
+                __syncthreads();
+                for (unsigned off = warp_size / 2; off; off >>= 1) __syncthreads();
+                __syncthreads();
+            }
+        }
+#endif
     }
 }
 

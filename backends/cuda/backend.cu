@@ -648,7 +648,9 @@ struct Cuda {
         }
         if (s.op == HE_TOPK_INDICES) {
             if (s.inner == 1 && s.cols >= 32 && s.cols <= 1024) {
-                topk_indices_reg4_kernel<<<grid_size(s.rows), block_size, 0, st>>>(
+                const dim3 block(warp_size, 4);
+                const unsigned blocks = grid_size((s.rows + 3ULL) / 4ULL);
+                topk_indices_warp_smem_kernel<<<blocks, block, 0, st>>>(
                     s.rows, s.cols, s.left[0], s.flags != 0, a, out);
                 return status(cudaGetLastError());
             }
