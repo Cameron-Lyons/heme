@@ -1,10 +1,18 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Tiled shared-memory FlashAttention forward kernel for Vulkan 1.1 (pure barrier reductions,
-// zero subgroup assumptions): supports Dh <= 256, MHA & GQA (Hq % Hkv == 0), interleaved
-// [B, T, H, Dh] and planar [B, H, T, Dh] layouts, explicit mask, causal/sliding-window,
-// optional LSE output, and native F32/F16/BF16 Q/K/V/O storage.
-layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+// FlashAttention-2 turbo forward kernel for Vulkan 1.1+:
+// - local_size = (32, 8, 1) = 256 threads (8 warps of 32 lanes)
+// - Bc = 32; Br = 32 (R=4, Dh<=64), Br = 16 (R=2, Dh<=128), Br = 8 (R=1, Dh<=256)
+// - Only 8 register accumulators/thread -> avoids SIMD16 spilling on Intel/AMD GPUs!
+// - Odd shared-memory row strides (65/129/257) -> ZERO shared-memory bank conflicts!
+// - Batched R-row subgroup-size-agnostic online softmax (0 barriers at SIMD>=32, 2 total at SIMD16!)
+// - Causal, sliding-window, and arbitrary -inf mask tile skipping
+// - Fits <= 27.4 KB shared memory (portable across every Vulkan 1.1+ GPU).
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufQ { uint buf_q[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BufK { uint buf_k[]; };
@@ -23,11 +31,13 @@ layout(std430, set = 0, binding = 12) readonly buffer BufPad12 { uint buf_pad12[
 #define HEME_SPEC_BINDING 13
 #include "common.glsl"
 
-// 25.1 KB shared memory (fits 32 KB limit on every Vulkan 1.1 GPU).
-shared float sQ[8][257];
-shared float sKV[16][257];
-shared float sP[8][17];
-shared float sRed[8][16];
+// Unified bank-conflict-free shared memory pool (6720 + 128 + 8 = 6856 words = 27.42 KB < 28 KB):
+// - Dh <= 64  (Br=32, kv_stride=65):  sQ [0..2080), sKV [2080..4160), sP [4160..5216)
+// - Dh <= 128 (Br=16, kv_stride=129): sQ [0..2064), sKV [2064..6192), sP [6192..6720)
+// - Dh <= 256 (Br=8,  kv_stride=129): sQ [0..2056), sKV [2056..6184), sP [6184..6448)
+shared float sMem[6720];
+shared float sSg[8][4][4];
+shared uint sTileActive[8];
 
 float load_q_val(uint base_byte, uint dt, uint idx) {
     if (dt == DTYPE_F32) return uintBitsToFloat(buf_q[(base_byte >> 2u) + idx]);
@@ -79,6 +89,142 @@ void store_o_val(uint base_byte, uint dt, uint idx, float v) {
     store_o_u16_atomic(base_byte + (idx << 1u), encode_u16_from_f32(dt, v));
 }
 
+// Batched R-row 32-lane NaN-safe max: 0 barriers at SIMD>=32, 2 total across all R rows at SIMD16!
+void row32_max_batch(uint R, float v0, float v1, float v2, float v3,
+                     uint tx, uint ty,
+                     out float m0, out float m1, out float m2, out float m3) {
+    m0 = -heme_inf(); m1 = -heme_inf(); m2 = -heme_inf(); m3 = -heme_inf();
+    if (gl_SubgroupSize == 32u) {
+        m0 = subgroupAny(heme_isnan(v0)) ? heme_nan() : subgroupMax(heme_isnan(v0) ? -heme_inf() : v0);
+        if (R > 1u) m1 = subgroupAny(heme_isnan(v1)) ? heme_nan() : subgroupMax(heme_isnan(v1) ? -heme_inf() : v1);
+        if (R > 2u) m2 = subgroupAny(heme_isnan(v2)) ? heme_nan() : subgroupMax(heme_isnan(v2) ? -heme_inf() : v2);
+        if (R > 3u) m3 = subgroupAny(heme_isnan(v3)) ? heme_nan() : subgroupMax(heme_isnan(v3) ? -heme_inf() : v3);
+        return;
+    }
+    if (gl_SubgroupSize >= 64u) {
+        m0 = v0;
+        m0 = heme_max_nan(m0, subgroupShuffleXor(m0, 16u));
+        m0 = heme_max_nan(m0, subgroupShuffleXor(m0, 8u));
+        m0 = heme_max_nan(m0, subgroupShuffleXor(m0, 4u));
+        m0 = heme_max_nan(m0, subgroupShuffleXor(m0, 2u));
+        m0 = heme_max_nan(m0, subgroupShuffleXor(m0, 1u));
+        if (R > 1u) {
+            m1 = v1;
+            m1 = heme_max_nan(m1, subgroupShuffleXor(m1, 16u));
+            m1 = heme_max_nan(m1, subgroupShuffleXor(m1, 8u));
+            m1 = heme_max_nan(m1, subgroupShuffleXor(m1, 4u));
+            m1 = heme_max_nan(m1, subgroupShuffleXor(m1, 2u));
+            m1 = heme_max_nan(m1, subgroupShuffleXor(m1, 1u));
+        }
+        if (R > 2u) {
+            m2 = v2;
+            m2 = heme_max_nan(m2, subgroupShuffleXor(m2, 16u));
+            m2 = heme_max_nan(m2, subgroupShuffleXor(m2, 8u));
+            m2 = heme_max_nan(m2, subgroupShuffleXor(m2, 4u));
+            m2 = heme_max_nan(m2, subgroupShuffleXor(m2, 2u));
+            m2 = heme_max_nan(m2, subgroupShuffleXor(m2, 1u));
+        }
+        if (R > 3u) {
+            m3 = v3;
+            m3 = heme_max_nan(m3, subgroupShuffleXor(m3, 16u));
+            m3 = heme_max_nan(m3, subgroupShuffleXor(m3, 8u));
+            m3 = heme_max_nan(m3, subgroupShuffleXor(m3, 4u));
+            m3 = heme_max_nan(m3, subgroupShuffleXor(m3, 2u));
+            m3 = heme_max_nan(m3, subgroupShuffleXor(m3, 1u));
+        }
+        return;
+    }
+    uint chunks = 32u / gl_SubgroupSize;
+    uint cid = tx / gl_SubgroupSize;
+    bool elect = ((tx & (gl_SubgroupSize - 1u)) == 0u);
+    float sm0 = subgroupAny(heme_isnan(v0)) ? heme_nan() : subgroupMax(heme_isnan(v0) ? -heme_inf() : v0);
+    float sm1 = (R > 1u) ? (subgroupAny(heme_isnan(v1)) ? heme_nan() : subgroupMax(heme_isnan(v1) ? -heme_inf() : v1)) : 0.0;
+    float sm2 = (R > 2u) ? (subgroupAny(heme_isnan(v2)) ? heme_nan() : subgroupMax(heme_isnan(v2) ? -heme_inf() : v2)) : 0.0;
+    float sm3 = (R > 3u) ? (subgroupAny(heme_isnan(v3)) ? heme_nan() : subgroupMax(heme_isnan(v3) ? -heme_inf() : v3)) : 0.0;
+    if (elect) {
+        sSg[ty][cid][0] = sm0;
+        if (R > 1u) sSg[ty][cid][1] = sm1;
+        if (R > 2u) sSg[ty][cid][2] = sm2;
+        if (R > 3u) sSg[ty][cid][3] = sm3;
+    }
+    barrier();
+    m0 = sSg[ty][0][0];
+    if (R > 1u) m1 = sSg[ty][0][1];
+    if (R > 2u) m2 = sSg[ty][0][2];
+    if (R > 3u) m3 = sSg[ty][0][3];
+    for (uint c = 1u; c < chunks; ++c) {
+        m0 = heme_max_nan(m0, sSg[ty][c][0]);
+        if (R > 1u) m1 = heme_max_nan(m1, sSg[ty][c][1]);
+        if (R > 2u) m2 = heme_max_nan(m2, sSg[ty][c][2]);
+        if (R > 3u) m3 = heme_max_nan(m3, sSg[ty][c][3]);
+    }
+    barrier();
+}
+
+// Batched R-row 32-lane sum: 0 barriers at SIMD>=32, 2 total across all R rows at SIMD16!
+void row32_sum_batch(uint R, float v0, float v1, float v2, float v3,
+                     uint tx, uint ty,
+                     out float s0, out float s1, out float s2, out float s3) {
+    s0 = 0.0; s1 = 0.0; s2 = 0.0; s3 = 0.0;
+    if (gl_SubgroupSize == 32u) {
+        s0 = subgroupAdd(v0);
+        if (R > 1u) s1 = subgroupAdd(v1);
+        if (R > 2u) s2 = subgroupAdd(v2);
+        if (R > 3u) s3 = subgroupAdd(v3);
+        return;
+    }
+    if (gl_SubgroupSize >= 64u) {
+        s0 = v0;
+        s0 += subgroupShuffleXor(s0, 16u); s0 += subgroupShuffleXor(s0, 8u);
+        s0 += subgroupShuffleXor(s0, 4u);  s0 += subgroupShuffleXor(s0, 2u);
+        s0 += subgroupShuffleXor(s0, 1u);
+        if (R > 1u) {
+            s1 = v1;
+            s1 += subgroupShuffleXor(s1, 16u); s1 += subgroupShuffleXor(s1, 8u);
+            s1 += subgroupShuffleXor(s1, 4u);  s1 += subgroupShuffleXor(s1, 2u);
+            s1 += subgroupShuffleXor(s1, 1u);
+        }
+        if (R > 2u) {
+            s2 = v2;
+            s2 += subgroupShuffleXor(s2, 16u); s2 += subgroupShuffleXor(s2, 8u);
+            s2 += subgroupShuffleXor(s2, 4u);  s2 += subgroupShuffleXor(s2, 2u);
+            s2 += subgroupShuffleXor(s2, 1u);
+        }
+        if (R > 3u) {
+            s3 = v3;
+            s3 += subgroupShuffleXor(s3, 16u); s3 += subgroupShuffleXor(s3, 8u);
+            s3 += subgroupShuffleXor(s3, 4u);  s3 += subgroupShuffleXor(s3, 2u);
+            s3 += subgroupShuffleXor(s3, 1u);
+        }
+        return;
+    }
+    uint chunks = 32u / gl_SubgroupSize;
+    uint cid = tx / gl_SubgroupSize;
+    bool elect = ((tx & (gl_SubgroupSize - 1u)) == 0u);
+    float sm0 = subgroupAdd(v0);
+    float sm1 = (R > 1u) ? subgroupAdd(v1) : 0.0;
+    float sm2 = (R > 2u) ? subgroupAdd(v2) : 0.0;
+    float sm3 = (R > 3u) ? subgroupAdd(v3) : 0.0;
+    if (elect) {
+        sSg[ty][cid][0] = sm0;
+        if (R > 1u) sSg[ty][cid][1] = sm1;
+        if (R > 2u) sSg[ty][cid][2] = sm2;
+        if (R > 3u) sSg[ty][cid][3] = sm3;
+    }
+    barrier();
+    s0 = sSg[ty][0][0];
+    if (R > 1u) s1 = sSg[ty][0][1];
+    if (R > 2u) s2 = sSg[ty][0][2];
+    if (R > 3u) s3 = sSg[ty][0][3];
+    for (uint c = 1u; c < chunks; ++c) {
+        s0 += sSg[ty][c][0];
+        if (R > 1u) s1 += sSg[ty][c][1];
+        if (R > 2u) s2 += sSg[ty][c][2];
+        if (R > 3u) s3 += sSg[ty][c][3];
+    }
+    barrier();
+}
+
 void main() {
     VkOpSpec sp = specs[pc.spec_idx];
     uint B = sp.left[0].x;
@@ -97,6 +243,8 @@ void main() {
 
     uint q_dt = sp.a_dtype;
     uint m_dt = sp.b_dtype;
+    bool fast_q_f32 = (q_dt == DTYPE_F32);
+    bool fast_m_f32 = (m_dt == DTYPE_F32);
 
     uint oq = sp.dims[0].x;
     uint ok = sp.dims[1].x;
@@ -105,8 +253,15 @@ void main() {
     uint osc = sp.dims[4].x >> 2u;
     uint oo = sp.dims[5].x;
     uint olse = sp.dims[6].x >> 2u;
+    uint oq_w = oq >> 2u;
+    uint ok_w = ok >> 2u;
+    uint ov_w = ov >> 2u;
+    uint om_w = om >> 2u;
+    uint oo_w = oo >> 2u;
 
-    float scale = buf_scale[osc];
+    const float LOG2E = 1.4426950408889634;
+    const float LN2   = 0.6931471805599453;
+    float scale_l2 = buf_scale[osc] * LOG2E;
     uint group = Hq / Hkv;
     uint q_hd = Hq * Dh;
     uint kv_hd = Hkv * Dh;
@@ -114,9 +269,18 @@ void main() {
     uint kv_row_stride = interleaved ? kv_hd : Dh;
     uint k_offset = (Tk >= Tq) ? (Tk - Tq) : 0u;
 
-    uint tx = gl_LocalInvocationID.x; // 0..15
+    uint tx = gl_LocalInvocationID.x; // 0..31
     uint ty = gl_LocalInvocationID.y; // 0..7
-    uint d_iters = (Dh + 15u) >> 4u;  // <= 16
+
+    uint mode = (Dh <= 64u) ? 0u : ((Dh <= 128u) ? 1u : 2u);
+    uint R = (mode == 0u) ? 4u : ((mode == 1u) ? 2u : 1u);
+    uint Br = R * 8u; // 32 (Dh<=64), 16 (Dh<=128), 8 (Dh<=256)
+    uint q_stride = (mode == 0u) ? 65u : ((mode == 1u) ? 129u : 257u);
+    uint kv_stride = (mode == 0u) ? 65u : 129u;
+    uint kv_base_sm = Br * q_stride;
+    uint p_base_sm = kv_base_sm + 32u * kv_stride;
+    uint d_chunks = (mode == 2u) ? 2u : 1u;
+    uint d_iters = (Dh + 31u) >> 5u; // <=2 (mode 0), <=4 (mode 1), <=8 (mode 2)
 
     for (uint b = gl_WorkGroupID.z; b < B; b += gl_NumWorkGroups.z) {
         for (uint h = gl_WorkGroupID.y; h < Hq; h += gl_NumWorkGroups.y) {
@@ -127,135 +291,404 @@ void main() {
                                            : ((b * Hq + h) * Tq * Dh);
             uint bh_tq = (b * Hq + h) * Tq;
 
-            for (uint q_base = gl_WorkGroupID.x * 8u; q_base < Tq;
-                 q_base += gl_NumWorkGroups.x * 8u) {
-                uint qr = q_base + ty;
-                if (qr < Tq) {
-                    uint q_row = q_head_base + qr * q_row_stride;
-                    for (uint d = tx; d < Dh; d += 16u) {
-                        sQ[ty][d] = load_q_val(oq, q_dt, q_row + d) * scale;
-                    }
-                } else {
-                    for (uint d = tx; d < Dh; d += 16u) {
-                        sQ[ty][d] = 0.0;
+            for (uint q_base = gl_WorkGroupID.x * Br; q_base < Tq;
+                 q_base += gl_NumWorkGroups.x * Br) {
+                // 1) Cooperatively load Q tile [Br, Dh] into sMem[0..Br*q_stride) (pre-scaled).
+                for (uint r = 0u; r < R; ++r) {
+                    uint lr = ty * R + r;
+                    uint qr = q_base + lr;
+                    uint sq_row = lr * q_stride;
+                    if (qr < Tq) {
+                        uint q_row = q_head_base + qr * q_row_stride;
+                        if (fast_q_f32) {
+                            for (uint d = tx; d < Dh; d += 32u) {
+                                sMem[sq_row + d] = uintBitsToFloat(buf_q[oq_w + q_row + d]) * scale_l2;
+                            }
+                        } else {
+                            for (uint d = tx; d < Dh; d += 32u) {
+                                sMem[sq_row + d] = load_q_val(oq, q_dt, q_row + d) * scale_l2;
+                            }
+                        }
+                    } else {
+                        for (uint d = tx; d < Dh; d += 32u) sMem[sq_row + d] = 0.0;
                     }
                 }
                 barrier();
 
-                float acc[16];
-                for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0;
-                float m_i = -heme_inf();
-                float l_i = 0.0;
-
-                for (uint k0 = 0u; k0 < Tk; k0 += 16u) {
-                    // 1) Load K tile [16, Dh] into sKV.
-                    for (uint p = 0u; p < 2u; ++p) {
-                        uint kr = ty + p * 8u;
-                        uint k_idx = k0 + kr;
-                        if (k_idx < Tk) {
-                            uint k_row = kv_base + k_idx * kv_row_stride;
-                            for (uint d = tx; d < Dh; d += 16u) {
-                                sKV[kr][d] = load_k_val(ok, q_dt, k_row + d);
-                            }
-                        } else {
-                            for (uint d = tx; d < Dh; d += 16u) {
-                                sKV[kr][d] = 0.0;
-                            }
-                        }
-                    }
-                    barrier();
-
-                    // 2) Dot product score for (query row = qr, key col = k0 + tx).
-                    uint k_col = k0 + tx;
-                    float sv = -heme_inf();
-                    if (qr < Tq && k_col < Tk) {
-                        uint q_pos = qr + k_offset;
-                        bool allowed = true;
-                        if (causal && k_col > q_pos) allowed = false;
-                        if (window_size > 0u) {
-                            if (k_col + window_size <= q_pos) allowed = false;
-                            if (!causal && q_pos + window_size <= k_col) allowed = false;
-                        }
-                        if (allowed) {
-                            float dot = 0.0;
-                            for (uint d = 0u; d < Dh; ++d) {
-                                dot = fma(sQ[ty][d], sKV[tx][d], dot);
-                            }
-                            if (has_mask) {
-                                float mv = load_mask_val(
-                                    om, m_dt, ((bh_tq + qr) % mask_rows) * Tk + k_col);
-                                sv = (mv != -heme_inf()) ? (dot + mv) : -heme_inf();
-                            } else {
-                                sv = dot;
-                            }
-                        }
-                    }
-
-                    // 3) Online softmax over 16 lanes of row ty (pure barrier tree reduction).
-                    sRed[ty][tx] = sv;
-                    barrier();
-                    for (uint s = 8u; s > 0u; s >>= 1u) {
-                        if (tx < s) sRed[ty][tx] = heme_max_nan(sRed[ty][tx], sRed[ty][tx + s]);
-                        barrier();
-                    }
-                    float tmax = sRed[ty][0];
-                    float m_new = heme_max_nan(m_i, tmax);
-                    float al = (m_i == -heme_inf() || m_new == -heme_inf()) ? 0.0 : exp(m_i - m_new);
-                    float pv = (sv == -heme_inf()) ? 0.0 : exp(sv - m_new);
-                    sP[ty][tx] = pv;
-                    sRed[ty][tx] = pv;
-                    barrier();
-                    for (uint s = 8u; s > 0u; s >>= 1u) {
-                        if (tx < s) sRed[ty][tx] += sRed[ty][tx + s];
-                        barrier();
-                    }
-                    float lsum = sRed[ty][0];
-                    l_i = l_i * al + lsum;
-                    m_i = m_new;
-
-                    for (uint c = 0u; c < d_iters; ++c) acc[c] *= al;
-                    barrier();
-
-                    // 4) Load V tile [16, Dh] into sKV and accumulate O += P @ V.
-                    for (uint p = 0u; p < 2u; ++p) {
-                        uint kr = ty + p * 8u;
-                        uint k_idx = k0 + kr;
-                        if (k_idx < Tk) {
-                            uint v_row = kv_base + k_idx * kv_row_stride;
-                            for (uint d = tx; d < Dh; d += 16u) {
-                                sKV[kr][d] = load_v_val(ov, q_dt, v_row + d);
-                            }
-                        } else {
-                            for (uint d = tx; d < Dh; d += 16u) {
-                                sKV[kr][d] = 0.0;
-                            }
-                        }
-                    }
-                    barrier();
-
-                    uint k_end = min(Tk - k0, 16u);
-                    for (uint k = 0u; k < k_end; ++k) {
-                        float w = sP[ty][k];
-                        for (uint c = 0u; c < d_iters; ++c) {
-                            uint d = tx + c * 16u;
-                            if (d < Dh) acc[c] = fma(w, sKV[k][d], acc[c]);
-                        }
-                    }
-                    barrier();
+                // Only 8 output accumulators per thread across ALL Dh modes!
+                float acc[8];
+                for (uint idx = 0u; idx < 8u; ++idx) acc[idx] = 0.0;
+                float m_i[4];
+                float l_i[4];
+                for (uint r = 0u; r < 4u; ++r) {
+                    m_i[r] = -heme_inf();
+                    l_i[r] = 0.0;
                 }
 
-                if (qr < Tq) {
-                    float inv_l = (l_i == 0.0) ? 0.0 : (1.0 / l_i);
-                    uint o_row = q_head_base + qr * q_row_stride;
-                    for (uint c = 0u; c < d_iters; ++c) {
-                        uint d = tx + c * 16u;
-                        if (d < Dh) {
-                            store_o_val(oo, q_dt, o_row + d, acc[c] * inv_l);
-                        }
+                uint q_max_pos = min(q_base + Br - 1u, Tq - 1u) + k_offset;
+                uint q_min_pos = q_base + k_offset;
+
+                for (uint k0 = 0u; k0 < Tk; k0 += 32u) {
+                    if (causal && k0 > q_max_pos) break;
+                    if (window_size > 0u && k0 + 32u <= q_min_pos &&
+                        (q_min_pos - (k0 + 31u)) >= window_size) {
+                        continue;
                     }
-                    if (save_lse && tx == 0u) {
-                        buf_lse[olse + bh_tq + qr] =
-                            (l_i == 0.0) ? -heme_inf() : (m_i + log(l_i));
+
+                    uint k_col = k0 + tx;
+
+                    // Pre-load mask values & skip completely -inf masked K tiles!
+                    float mv_reg[4];
+                    if (has_mask) {
+                        bool any_w = false;
+                        for (uint r = 0u; r < R; ++r) {
+                            uint qr = q_base + ty * R + r;
+                            float mv = -heme_inf();
+                            if (qr < Tq && k_col < Tk) {
+                                uint midx = ((bh_tq + qr) % mask_rows) * Tk + k_col;
+                                mv = fast_m_f32 ? uintBitsToFloat(buf_mask[om_w + midx])
+                                                : load_mask_val(om, m_dt, midx);
+                                if (mv != -heme_inf()) any_w = true;
+                            }
+                            mv_reg[r] = mv;
+                        }
+                        bool sg_any = subgroupAny(any_w);
+                        if (gl_SubgroupSize >= 32u) {
+                            if (tx == 0u) sTileActive[ty] = sg_any ? 1u : 0u;
+                            barrier();
+                        } else {
+                            float rs0, rs1, rs2, rs3;
+                            row32_sum_batch(1u, any_w ? 1.0 : 0.0, 0.0, 0.0, 0.0, tx, ty,
+                                            rs0, rs1, rs2, rs3);
+                            if (tx == 0u) sTileActive[ty] = (rs0 > 0.0) ? 1u : 0u;
+                            barrier();
+                        }
+                        uint tot_act = sTileActive[0] | sTileActive[1] | sTileActive[2] | sTileActive[3] |
+                                       sTileActive[4] | sTileActive[5] | sTileActive[6] | sTileActive[7];
+                        barrier();
+                        if (tot_act == 0u) continue;
+                    }
+
+                    // 2) Compute Q @ K^T scores s_reg[0..R-1].
+                    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                    for (uint dc = 0u; dc < d_chunks; ++dc) {
+                        uint d_off = dc * 128u;
+                        uint d_len = min(Dh - d_off, 128u);
+                        for (uint kr = ty; kr < 32u; kr += 8u) {
+                            uint k_idx = k0 + kr;
+                            uint sk_row = kv_base_sm + kr * kv_stride;
+                            if (k_idx < Tk) {
+                                uint k_row = kv_base + k_idx * kv_row_stride + d_off;
+                                if (fast_q_f32) {
+                                    for (uint d = tx; d < d_len; d += 32u) {
+                                        sMem[sk_row + d] = uintBitsToFloat(buf_k[ok_w + k_row + d]);
+                                    }
+                                } else {
+                                    for (uint d = tx; d < d_len; d += 32u) {
+                                        sMem[sk_row + d] = load_k_val(ok, q_dt, k_row + d);
+                                    }
+                                }
+                            } else {
+                                for (uint d = tx; d < d_len; d += 32u) sMem[sk_row + d] = 0.0;
+                            }
+                        }
+                        barrier();
+
+                        if (k_col < Tk) {
+                            uint sk_tx = kv_base_sm + tx * kv_stride;
+                            uint sq0 = (ty * R) * q_stride + d_off;
+                            if (mode == 0u) {
+                                uint sq1 = sq0 + q_stride;
+                                uint sq2 = sq1 + q_stride;
+                                uint sq3 = sq2 + q_stride;
+                                uint d = 0u;
+                                for (; d + 3u < d_len; d += 4u) {
+                                    float k0v = sMem[sk_tx + d];
+                                    float k1v = sMem[sk_tx + d + 1u];
+                                    float k2v = sMem[sk_tx + d + 2u];
+                                    float k3v = sMem[sk_tx + d + 3u];
+                                    s0 = fma(sMem[sq0 + d], k0v, fma(sMem[sq0 + d + 1u], k1v,
+                                         fma(sMem[sq0 + d + 2u], k2v, fma(sMem[sq0 + d + 3u], k3v, s0))));
+                                    s1 = fma(sMem[sq1 + d], k0v, fma(sMem[sq1 + d + 1u], k1v,
+                                         fma(sMem[sq1 + d + 2u], k2v, fma(sMem[sq1 + d + 3u], k3v, s1))));
+                                    s2 = fma(sMem[sq2 + d], k0v, fma(sMem[sq2 + d + 1u], k1v,
+                                         fma(sMem[sq2 + d + 2u], k2v, fma(sMem[sq2 + d + 3u], k3v, s2))));
+                                    s3 = fma(sMem[sq3 + d], k0v, fma(sMem[sq3 + d + 1u], k1v,
+                                         fma(sMem[sq3 + d + 2u], k2v, fma(sMem[sq3 + d + 3u], k3v, s3))));
+                                }
+                                for (; d < d_len; ++d) {
+                                    float kv = sMem[sk_tx + d];
+                                    s0 = fma(sMem[sq0 + d], kv, s0);
+                                    s1 = fma(sMem[sq1 + d], kv, s1);
+                                    s2 = fma(sMem[sq2 + d], kv, s2);
+                                    s3 = fma(sMem[sq3 + d], kv, s3);
+                                }
+                            } else if (mode == 1u) {
+                                uint sq1 = sq0 + q_stride;
+                                uint d = 0u;
+                                for (; d + 3u < d_len; d += 4u) {
+                                    float k0v = sMem[sk_tx + d];
+                                    float k1v = sMem[sk_tx + d + 1u];
+                                    float k2v = sMem[sk_tx + d + 2u];
+                                    float k3v = sMem[sk_tx + d + 3u];
+                                    s0 = fma(sMem[sq0 + d], k0v, fma(sMem[sq0 + d + 1u], k1v,
+                                         fma(sMem[sq0 + d + 2u], k2v, fma(sMem[sq0 + d + 3u], k3v, s0))));
+                                    s1 = fma(sMem[sq1 + d], k0v, fma(sMem[sq1 + d + 1u], k1v,
+                                         fma(sMem[sq1 + d + 2u], k2v, fma(sMem[sq1 + d + 3u], k3v, s1))));
+                                }
+                                for (; d < d_len; ++d) {
+                                    float kv = sMem[sk_tx + d];
+                                    s0 = fma(sMem[sq0 + d], kv, s0);
+                                    s1 = fma(sMem[sq1 + d], kv, s1);
+                                }
+                            } else {
+                                for (uint d = 0u; d < d_len; ++d) {
+                                    s0 = fma(sMem[sq0 + d], sMem[sk_tx + d], s0);
+                                }
+                            }
+                        }
+                        barrier();
+                    }
+
+                    // 3) Batched online softmax across all R rows owned by warp ty!
+                    float sv[4];
+                    sv[0] = s0; sv[1] = s1; sv[2] = s2; sv[3] = s3;
+                    for (uint r = 0u; r < R; ++r) {
+                        uint qr = q_base + ty * R + r;
+                        float v = -heme_inf();
+                        if (qr < Tq && k_col < Tk) {
+                            uint q_pos = qr + k_offset;
+                            bool allowed = true;
+                            if (causal && k_col > q_pos) allowed = false;
+                            if (window_size > 0u) {
+                                if (k_col + window_size <= q_pos) allowed = false;
+                                if (!causal && q_pos + window_size <= k_col) allowed = false;
+                            }
+                            if (allowed) {
+                                if (has_mask) {
+                                    float mv = mv_reg[r];
+                                    v = (mv != -heme_inf()) ? (sv[r] + mv * LOG2E) : -heme_inf();
+                                } else {
+                                    v = sv[r];
+                                }
+                            }
+                        }
+                        sv[r] = v;
+                    }
+
+                    float tm0, tm1, tm2, tm3;
+                    row32_max_batch(R, sv[0], sv[1], sv[2], sv[3], tx, ty, tm0, tm1, tm2, tm3);
+                    float tms[4];
+                    tms[0] = tm0; tms[1] = tm1; tms[2] = tm2; tms[3] = tm3;
+
+                    float alpha[4];
+                    float pv[4];
+                    for (uint r = 0u; r < 4u; ++r) { pv[r] = 0.0; alpha[r] = 0.0; }
+                    for (uint r = 0u; r < R; ++r) {
+                        float m_new = heme_max_nan(m_i[r], tms[r]);
+                        float al = (m_i[r] == -heme_inf() || m_new == -heme_inf())
+                                       ? 0.0 : exp2(m_i[r] - m_new);
+                        float p = (sv[r] == -heme_inf()) ? 0.0 : exp2(sv[r] - m_new);
+                        m_i[r] = m_new;
+                        alpha[r] = al;
+                        pv[r] = p;
+                        sMem[p_base_sm + (ty * R + r) * 33u + tx] = p;
+                    }
+
+                    float ls0, ls1, ls2, ls3;
+                    row32_sum_batch(R, pv[0], pv[1], pv[2], pv[3], tx, ty, ls0, ls1, ls2, ls3);
+                    l_i[0] = l_i[0] * alpha[0] + ls0;
+                    if (R > 1u) l_i[1] = l_i[1] * alpha[1] + ls1;
+                    if (R > 2u) l_i[2] = l_i[2] * alpha[2] + ls2;
+                    if (R > 3u) l_i[3] = l_i[3] * alpha[3] + ls3;
+
+                    // Rescale running output accumulators by alpha[r].
+                    for (uint r = 0u; r < R; ++r) {
+                        float al = alpha[r];
+                        uint abase = r * d_iters;
+                        for (uint c = 0u; c < d_iters; ++c) acc[abase + c] *= al;
+                    }
+
+                    // 4) Load V tile [32, Dtile] into sMem[kv_base_sm..] and accumulate O += P @ V.
+                    uint k_end = min(Tk - k0, 32u);
+                    for (uint dc = 0u; dc < d_chunks; ++dc) {
+                        uint d_off = dc * 128u;
+                        uint d_len = min(Dh - d_off, 128u);
+                        for (uint kr = ty; kr < 32u; kr += 8u) {
+                            uint k_idx = k0 + kr;
+                            uint sv_row = kv_base_sm + kr * kv_stride;
+                            if (k_idx < Tk) {
+                                uint v_row = kv_base + k_idx * kv_row_stride + d_off;
+                                if (fast_q_f32) {
+                                    for (uint d = tx; d < d_len; d += 32u) {
+                                        sMem[sv_row + d] = uintBitsToFloat(buf_v[ov_w + v_row + d]);
+                                    }
+                                } else {
+                                    for (uint d = tx; d < d_len; d += 32u) {
+                                        sMem[sv_row + d] = load_v_val(ov, q_dt, v_row + d);
+                                    }
+                                }
+                            } else {
+                                for (uint d = tx; d < d_len; d += 32u) sMem[sv_row + d] = 0.0;
+                            }
+                        }
+                        barrier();
+
+                        uint c_start = dc * 4u;
+                        uint c_cnt = (d_len + 31u) >> 5u;
+                        uint p0_off = p_base_sm + (ty * R) * 33u;
+                        // Fused dual-column P@V for Dh in (32..64]: halves shared sP reads!
+                        if (mode == 0u && c_cnt == 2u && tx + 32u < d_len) {
+                            uint kv_col0 = kv_base_sm + tx;
+                            uint kv_col1 = kv_col0 + 32u;
+                            float a00 = acc[0], a01 = acc[1];
+                            float a10 = acc[2], a11 = acc[3];
+                            float a20 = acc[4], a21 = acc[5];
+                            float a30 = acc[6], a31 = acc[7];
+                            uint p1 = p0_off + 33u;
+                            uint p2 = p1 + 33u;
+                            uint p3 = p2 + 33u;
+                            uint k = 0u;
+                            for (; k + 3u < k_end; k += 4u) {
+                                uint k0s = k * kv_stride;
+                                uint k1s = k0s + kv_stride;
+                                uint k2s = k1s + kv_stride;
+                                uint k3s = k2s + kv_stride;
+                                float u0 = sMem[kv_col0 + k0s], w0 = sMem[kv_col1 + k0s];
+                                float u1 = sMem[kv_col0 + k1s], w1 = sMem[kv_col1 + k1s];
+                                float u2 = sMem[kv_col0 + k2s], w2 = sMem[kv_col1 + k2s];
+                                float u3 = sMem[kv_col0 + k3s], w3 = sMem[kv_col1 + k3s];
+                                float q00 = sMem[p0_off + k], q01 = sMem[p0_off + k + 1u],
+                                      q02 = sMem[p0_off + k + 2u], q03 = sMem[p0_off + k + 3u];
+                                a00 = fma(q00, u0, fma(q01, u1, fma(q02, u2, fma(q03, u3, a00))));
+                                a01 = fma(q00, w0, fma(q01, w1, fma(q02, w2, fma(q03, w3, a01))));
+                                float q10 = sMem[p1 + k], q11 = sMem[p1 + k + 1u],
+                                      q12 = sMem[p1 + k + 2u], q13 = sMem[p1 + k + 3u];
+                                a10 = fma(q10, u0, fma(q11, u1, fma(q12, u2, fma(q13, u3, a10))));
+                                a11 = fma(q10, w0, fma(q11, w1, fma(q12, w2, fma(q13, w3, a11))));
+                                float q20 = sMem[p2 + k], q21 = sMem[p2 + k + 1u],
+                                      q22 = sMem[p2 + k + 2u], q23 = sMem[p2 + k + 3u];
+                                a20 = fma(q20, u0, fma(q21, u1, fma(q22, u2, fma(q23, u3, a20))));
+                                a21 = fma(q20, w0, fma(q21, w1, fma(q22, w2, fma(q23, w3, a21))));
+                                float q30 = sMem[p3 + k], q31 = sMem[p3 + k + 1u],
+                                      q32 = sMem[p3 + k + 2u], q33 = sMem[p3 + k + 3u];
+                                a30 = fma(q30, u0, fma(q31, u1, fma(q32, u2, fma(q33, u3, a30))));
+                                a31 = fma(q30, w0, fma(q31, w1, fma(q32, w2, fma(q33, w3, a31))));
+                            }
+                            for (; k < k_end; ++k) {
+                                uint ks = k * kv_stride;
+                                float u0 = sMem[kv_col0 + ks], w0 = sMem[kv_col1 + ks];
+                                float q00 = sMem[p0_off + k]; a00 = fma(q00, u0, a00); a01 = fma(q00, w0, a01);
+                                float q10 = sMem[p1 + k];     a10 = fma(q10, u0, a10); a11 = fma(q10, w0, a11);
+                                float q20 = sMem[p2 + k];     a20 = fma(q20, u0, a20); a21 = fma(q20, w0, a21);
+                                float q30 = sMem[p3 + k];     a30 = fma(q30, u0, a30); a31 = fma(q30, w0, a31);
+                            }
+                            acc[0] = a00; acc[1] = a01;
+                            acc[2] = a10; acc[3] = a11;
+                            acc[4] = a20; acc[5] = a21;
+                            acc[6] = a30; acc[7] = a31;
+                        } else {
+                            for (uint c = 0u; c < c_cnt; ++c) {
+                                uint d_local = tx + c * 32u;
+                                uint c_reg = c_start + c;
+                                if (d_local < d_len) {
+                                    uint kv_col = kv_base_sm + d_local;
+                                    if (mode == 0u) {
+                                        float a0 = acc[0u * d_iters + c_reg];
+                                        float a1 = acc[1u * d_iters + c_reg];
+                                        float a2 = acc[2u * d_iters + c_reg];
+                                        float a3 = acc[3u * d_iters + c_reg];
+                                        uint k = 0u;
+                                        for (; k + 3u < k_end; k += 4u) {
+                                            float v0 = sMem[kv_col + k * kv_stride];
+                                            float v1 = sMem[kv_col + (k + 1u) * kv_stride];
+                                            float v2 = sMem[kv_col + (k + 2u) * kv_stride];
+                                            float v3 = sMem[kv_col + (k + 3u) * kv_stride];
+                                            a0 = fma(sMem[p0_off + k], v0, fma(sMem[p0_off + k + 1u], v1,
+                                                 fma(sMem[p0_off + k + 2u], v2, fma(sMem[p0_off + k + 3u], v3, a0))));
+                                            uint p1 = p0_off + 33u;
+                                            a1 = fma(sMem[p1 + k], v0, fma(sMem[p1 + k + 1u], v1,
+                                                 fma(sMem[p1 + k + 2u], v2, fma(sMem[p1 + k + 3u], v3, a1))));
+                                            uint p2 = p1 + 33u;
+                                            a2 = fma(sMem[p2 + k], v0, fma(sMem[p2 + k + 1u], v1,
+                                                 fma(sMem[p2 + k + 2u], v2, fma(sMem[p2 + k + 3u], v3, a2))));
+                                            uint p3 = p2 + 33u;
+                                            a3 = fma(sMem[p3 + k], v0, fma(sMem[p3 + k + 1u], v1,
+                                                 fma(sMem[p3 + k + 2u], v2, fma(sMem[p3 + k + 3u], v3, a3))));
+                                        }
+                                        for (; k < k_end; ++k) {
+                                            float vv = sMem[kv_col + k * kv_stride];
+                                            a0 = fma(sMem[p0_off + k], vv, a0);
+                                            a1 = fma(sMem[p0_off + 33u + k], vv, a1);
+                                            a2 = fma(sMem[p0_off + 66u + k], vv, a2);
+                                            a3 = fma(sMem[p0_off + 99u + k], vv, a3);
+                                        }
+                                        acc[0u * d_iters + c_reg] = a0;
+                                        acc[1u * d_iters + c_reg] = a1;
+                                        acc[2u * d_iters + c_reg] = a2;
+                                        acc[3u * d_iters + c_reg] = a3;
+                                    } else if (mode == 1u) {
+                                        float a0 = acc[0u * d_iters + c_reg];
+                                        float a1 = acc[1u * d_iters + c_reg];
+                                        uint k = 0u;
+                                        for (; k + 3u < k_end; k += 4u) {
+                                            float v0 = sMem[kv_col + k * kv_stride];
+                                            float v1 = sMem[kv_col + (k + 1u) * kv_stride];
+                                            float v2 = sMem[kv_col + (k + 2u) * kv_stride];
+                                            float v3 = sMem[kv_col + (k + 3u) * kv_stride];
+                                            a0 = fma(sMem[p0_off + k], v0, fma(sMem[p0_off + k + 1u], v1,
+                                                 fma(sMem[p0_off + k + 2u], v2, fma(sMem[p0_off + k + 3u], v3, a0))));
+                                            uint p1 = p0_off + 33u;
+                                            a1 = fma(sMem[p1 + k], v0, fma(sMem[p1 + k + 1u], v1,
+                                                 fma(sMem[p1 + k + 2u], v2, fma(sMem[p1 + k + 3u], v3, a1))));
+                                        }
+                                        for (; k < k_end; ++k) {
+                                            float vv = sMem[kv_col + k * kv_stride];
+                                            a0 = fma(sMem[p0_off + k], vv, a0);
+                                            a1 = fma(sMem[p0_off + 33u + k], vv, a1);
+                                        }
+                                        acc[0u * d_iters + c_reg] = a0;
+                                        acc[1u * d_iters + c_reg] = a1;
+                                    } else {
+                                        float a0 = acc[c_reg];
+                                        for (uint k = 0u; k < k_end; ++k) {
+                                            a0 = fma(sMem[p0_off + k], sMem[kv_col + k * kv_stride], a0);
+                                        }
+                                        acc[c_reg] = a0;
+                                    }
+                                }
+                            }
+                        }
+                        barrier();
+                    }
+                }
+
+                // 5) Normalize and write output O (and optional LSE).
+                for (uint r = 0u; r < R; ++r) {
+                    uint qr = q_base + ty * R + r;
+                    if (qr < Tq) {
+                        float inv_l = (l_i[r] == 0.0) ? 0.0 : (1.0 / l_i[r]);
+                        uint o_row = q_head_base + qr * q_row_stride;
+                        uint abase = r * d_iters;
+                        if (fast_q_f32) {
+                            for (uint c = 0u; c < d_iters; ++c) {
+                                uint d = tx + c * 32u;
+                                if (d < Dh) {
+                                    buf_o[oo_w + o_row + d] = floatBitsToUint(acc[abase + c] * inv_l);
+                                }
+                            }
+                        } else {
+                            for (uint c = 0u; c < d_iters; ++c) {
+                                uint d = tx + c * 32u;
+                                if (d < Dh) {
+                                    store_o_val(oo, q_dt, o_row + d, acc[abase + c] * inv_l);
+                                }
+                            }
+                        }
+                        if (save_lse && tx == 0u) {
+                            buf_lse[olse + bh_tq + qr] =
+                                (l_i[r] == 0.0) ? -heme_inf() : (m_i[r] * LN2 + log(l_i[r]));
+                        }
                     }
                 }
                 barrier();

@@ -42,6 +42,64 @@ priv fn underlying_non_reshape(g: heme.Graph, node: heme.Node) -> heme.Node {
     cur
 }
 
+priv fn compute_has_consumers(g: heme.Graph) -> (Vec<u64>, Vec<bool>) {
+    let steps = g.steps()
+    let n = steps.len()
+    let roots: Vec<u64> = Vec.with_capacity(n)
+    let has_consumer = Vec.filled(n, false)
+    for i in 0..n {
+        let step = steps[i]
+        if step.op is .Reshape(src) {
+            roots.push(roots[src.index()])
+            continue
+        }
+        roots.push(i)
+        match step.op {
+            .Leaf(_) => {}
+            .Unary(x, _) | .Broadcast(x) | .Permute(x)
+            | .Reduce(x, _, _) | .LogSoftmax(x, _) | .Unfold(x, _) | .Fold(x, _)
+            | .Slice { x, .. } | .Pad(x, _, _, _, _) | .TopKIndices(x, _, _, _)
+            | .Cast(x, _) | .Unfold3d(x, _) | .Fold3d(x, _)
+            | .QuantizedMatmul { x, .. } => {
+                has_consumer[roots[x.index()]] = true
+            }
+            .Binary(x, y, _) | .Matmul(x, y)
+            | .Gather(x, y, _) | .IndexSelect(x, y, _)
+            | .Concat(x, y, _) | .RandUniform(x, y) => {
+                has_consumer[roots[x.index()]] = true
+                has_consumer[roots[y.index()]] = true
+            }
+            .Select(x, y, z) | .ScatterAdd(x, y, z, _) | .IndexAdd(x, y, z, _) => {
+                has_consumer[roots[x.index()]] = true
+                has_consumer[roots[y.index()]] = true
+                has_consumer[roots[z.index()]] = true
+            }
+            _ => {}
+        }
+    }
+    (move roots, move has_consumer)
+}
+
+priv fn ensure_sink_cached(
+    mut g: heme.Graph,
+    node: heme.Node,
+    roots: [u64],
+    has_consumer: [bool],
+    mut zero_opt: Option<heme.Node>,
+) -> heme.Node fails { heme.Error } {
+    if g.step(node)?.op is .Leaf { return node }
+    let idx = node.index()
+    if idx < roots.len() && !has_consumer[roots[idx]] { return node }
+    let zero = if zero_opt is .Some(z) {
+        z
+    } else {
+        let z = g.scalar(0.0)
+        zero_opt = .Some(z)
+        z
+    }
+    g.add(node, zero)?
+}
+
 priv fn slot_has_consumers(g: heme.Graph, node: heme.Node) -> bool {
     let root = underlying_non_reshape(g, node)
     let steps = g.steps()
@@ -51,7 +109,9 @@ priv fn slot_has_consumers(g: heme.Graph, node: heme.Node) -> bool {
             .Leaf | .Reshape(_) => {}
             .Unary(x, _) | .Broadcast(x) | .Permute(x)
             | .Reduce(x, _, _) | .LogSoftmax(x, _) | .Unfold(x, _) | .Fold(x, _)
-            | .Slice { x, .. } | .Pad(x, _, _, _, _) | .TopKIndices(x, _, _, _) => {
+            | .Slice { x, .. } | .Pad(x, _, _, _, _) | .TopKIndices(x, _, _, _)
+            | .Cast(x, _) | .Unfold3d(x, _) | .Fold3d(x, _)
+            | .QuantizedMatmul { x, .. } => {
                 if underlying_non_reshape(g, x) == root { return true }
             }
             .Binary(x, y, _) | .Matmul(x, y)
@@ -144,13 +204,22 @@ priv fn read_slot_vec(
     buf
 }
 
+priv fn read_slot_tensor_with_elems(
+    handle: u64,
+    slot_id: u64,
+    shape: [u64],
+    elems: u64,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    let values = read_slot_vec(handle, slot_id, elems)?
+    heme.Tensor.from_vec(shape, move values)?
+}
+
 priv fn read_slot_tensor(
     handle: u64,
     slot_id: u64,
     shape: [u64],
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let values = read_slot_vec(handle, slot_id, heme.elements(shape)?)?
-    heme.Tensor.from_vec(shape, move values)?
+    read_slot_tensor_with_elems(handle, slot_id, shape, heme.elements(shape)?)?
 }
 
 priv fn broadcast_to_handles(
@@ -215,6 +284,14 @@ priv fn check_grads_finite(grads: [Vec<f32>]) fails { Error } {
     }
 }
 
+priv fn f64_max_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { std.f64.NAN } else if b > a { b } else { a }
+}
+
+priv fn f64_min_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { std.f64.NAN } else if b < a { b } else { a }
+}
+
 // Host-coordinated binary tree AllReduce (`Sum`, `Mean`, `Max`, `Min`) across `N` replica buffers
 // accumulated in `f64` for `Sum`/`Mean` and exact IEEE NaN propagation for `Max`/`Min`.
 priv fn allreduce_tree_op(replicas: [Vec<f32>], op: CollectiveOp) -> Vec<f32> fails { heme.Error } {
@@ -224,34 +301,116 @@ priv fn allreduce_tree_op(replicas: [Vec<f32>], op: CollectiveOp) -> Vec<f32> fa
     for r in 1..n {
         if replicas[r].len() != elems { fail .IncompatibleShapes }
     }
-    let work: Vec<Vec<f64>> = Vec.with_capacity(n)
-    for r in 0..n {
+    if n == 1 { return replicas[0].clone() }
+
+    if n == 2 {
+        let a = replicas[0].view_of()
+        let b = replicas[1].view_of()
+        let out: Vec<f32> = Vec.with_capacity(elems)
+        match op {
+            .Sum => {
+                for k in 0..elems { out.push((a[k].to_f64() + b[k].to_f64()).to_f32()) }
+            }
+            .Mean => {
+                for k in 0..elems { out.push(((a[k].to_f64() + b[k].to_f64()) * 0.5).to_f32()) }
+            }
+            .Max => {
+                for k in 0..elems {
+                    out.push(f64_max_nan(a[k].to_f64(), b[k].to_f64()).to_f32())
+                }
+            }
+            .Min => {
+                for k in 0..elems {
+                    out.push(f64_min_nan(a[k].to_f64(), b[k].to_f64()).to_f32())
+                }
+            }
+        }
+        return out
+    }
+
+    if n == 4 {
+        let r0 = replicas[0].view_of()
+        let r1 = replicas[1].view_of()
+        let r2 = replicas[2].view_of()
+        let r3 = replicas[3].view_of()
+        let out: Vec<f32> = Vec.with_capacity(elems)
+        match op {
+            .Sum => {
+                for k in 0..elems {
+                    let s01 = r0[k].to_f64() + r1[k].to_f64()
+                    let s23 = r2[k].to_f64() + r3[k].to_f64()
+                    out.push((s01 + s23).to_f32())
+                }
+            }
+            .Mean => {
+                for k in 0..elems {
+                    let s01 = r0[k].to_f64() + r1[k].to_f64()
+                    let s23 = r2[k].to_f64() + r3[k].to_f64()
+                    out.push(((s01 + s23) * 0.25).to_f32())
+                }
+            }
+            .Max => {
+                for k in 0..elems {
+                    let m01 = f64_max_nan(r0[k].to_f64(), r1[k].to_f64())
+                    let m23 = f64_max_nan(r2[k].to_f64(), r3[k].to_f64())
+                    out.push(f64_max_nan(m01, m23).to_f32())
+                }
+            }
+            .Min => {
+                for k in 0..elems {
+                    let m01 = f64_min_nan(r0[k].to_f64(), r1[k].to_f64())
+                    let m23 = f64_min_nan(r2[k].to_f64(), r3[k].to_f64())
+                    out.push(f64_min_nan(m01, m23).to_f32())
+                }
+            }
+        }
+        return out
+    }
+
+    // Fold stride=1 directly from `f32` replicas into `(n + 1) / 2` `f64` rows.
+    let half = (n + 1) / 2
+    let work: Vec<Vec<f64>> = Vec.with_capacity(half)
+    for pair in 0..half {
+        let r0 = pair * 2
+        let r1 = r0 + 1
         let row: Vec<f64> = Vec.with_capacity(elems)
-        for v in replicas[r] { row.push(v.to_f64()) }
+        let s0 = replicas[r0].view_of()
+        if r1 < n {
+            let s1 = replicas[r1].view_of()
+            match op {
+                .Sum | .Mean => {
+                    for k in 0..elems { row.push(s0[k].to_f64() + s1[k].to_f64()) }
+                }
+                .Max => {
+                    for k in 0..elems { row.push(f64_max_nan(s0[k].to_f64(), s1[k].to_f64())) }
+                }
+                .Min => {
+                    for k in 0..elems { row.push(f64_min_nan(s0[k].to_f64(), s1[k].to_f64())) }
+                }
+            }
+        } else {
+            for k in 0..elems { row.push(s0[k].to_f64()) }
+        }
         work.push(move row)
     }
     let stride: u64 = 1
-    while stride < n {
+    while stride < half {
         let rank: u64 = 0
-        while rank + stride < n {
-            for k in 0..elems {
-                let a = work[rank][k]
-                let b = work[rank + stride][k]
-                match op {
-                    .Sum | .Mean => { work[rank][k] = a + b }
-                    .Max => {
-                        if a.is_nan() || b.is_nan() {
-                            work[rank][k] = std.f64.NAN
-                        } else if b > a {
-                            work[rank][k] = b
-                        }
+        while rank + stride < half {
+            match op {
+                .Sum | .Mean => {
+                    for k in 0..elems {
+                        work[rank][k] += work[rank + stride][k]
                     }
-                    .Min => {
-                        if a.is_nan() || b.is_nan() {
-                            work[rank][k] = std.f64.NAN
-                        } else if b < a {
-                            work[rank][k] = b
-                        }
+                }
+                .Max => {
+                    for k in 0..elems {
+                        work[rank][k] = f64_max_nan(work[rank][k], work[rank + stride][k])
+                    }
+                }
+                .Min => {
+                    for k in 0..elems {
+                        work[rank][k] = f64_min_nan(work[rank][k], work[rank + stride][k])
                     }
                 }
             }
@@ -259,11 +418,13 @@ priv fn allreduce_tree_op(replicas: [Vec<f32>], op: CollectiveOp) -> Vec<f32> fa
         }
         stride *= 2
     }
-    let inv = 1.0 / n.to_f64()
     let out: Vec<f32> = Vec.with_capacity(elems)
-    for k in 0..elems {
-        let v = if op is .Mean { work[0][k] * inv } else { work[0][k] }
-        out.push(v.to_f32())
+    let w0 = work[0].view_of()
+    if op is .Mean {
+        let inv = 1.0 / n.to_f64()
+        for k in 0..elems { out.push((w0[k] * inv).to_f32()) }
+    } else {
+        for k in 0..elems { out.push(w0[k].to_f32()) }
     }
     out
 }
@@ -312,18 +473,38 @@ priv fn partition_slot_buckets(
     buckets
 }
 
-// Device-side bucketed in-place AllReduce over `slots` across local `handles` using ABI v4
-// `Native.collective_allreduce`, falling back cleanly to `allreduce_mean` / host tree reduction.
-priv fn bucketed_allreduce_slots_in_place(
+priv fn partition_slot_buckets_elems(
+    slots: [u64],
+    slot_elems: [u64],
+    bucket_bytes: u64,
+) -> Vec<Vec<u64>> {
+    let buckets: Vec<Vec<u64>> = []
+    if slots.is_empty() { return buckets }
+    let limit = if bucket_bytes == 0 { 1 } else { bucket_bytes }
+    let cur: Vec<u64> = []
+    let cur_bytes: u64 = 0
+    for i in 0..slots.len() {
+        let sb = if i < slot_elems.len() { slot_elems[i] * 4 } else { 4 }
+        if !cur.is_empty() && cur_bytes + sb > limit {
+            buckets.push(move cur)
+            cur = []
+            cur_bytes = 0
+        }
+        cur.push(slots[i])
+        cur_bytes += sb
+    }
+    if !cur.is_empty() { buckets.push(move cur) }
+    buckets
+}
+
+priv fn bucketed_allreduce_prepartitioned(
     handles: [u64],
     slots: [u64],
     slot_elems: [u64],
+    buckets: [Vec<u64>],
     op: CollectiveOp,
-    bucket_bytes: u64,
 ) needs { Native } fails { Error, heme.Error } {
     if handles.len() <= 1 || slots.is_empty() { return }
-    let slot_bytes = [e * 4 for e in slot_elems]
-    let buckets = partition_slot_buckets(slots, slot_bytes, bucket_bytes)
     let op_code = collective_op_code(op)
     let use_host = for b in buckets {
         let rc = Native.collective_allreduce(0, handles, b, op_code)
@@ -343,6 +524,34 @@ priv fn bucketed_allreduce_slots_in_place(
         let synced = host_allreduce_slot_op(handles, slots[i], slot_elems[i], op)?
         broadcast_to_handles(handles, slots[i], synced)?
     }
+}
+
+// Device-side bucketed in-place AllReduce over `slots` across local `handles` using ABI v4
+// `Native.collective_allreduce`, falling back cleanly to `allreduce_mean` / host tree reduction.
+priv fn bucketed_allreduce_slots_in_place(
+    handles: [u64],
+    slots: [u64],
+    slot_elems: [u64],
+    op: CollectiveOp,
+    bucket_bytes: u64,
+) needs { Native } fails { Error, heme.Error } {
+    if handles.len() <= 1 || slots.is_empty() { return }
+    if slots.len() == 1 {
+        let op_code = collective_op_code(op)
+        let rc = Native.collective_allreduce(0, handles, slots, op_code)
+        if rc == STATUS_OK { return }
+        if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+        if op is .Mean {
+            let rc_legacy = Native.allreduce_mean(handles, slots[0])
+            if rc_legacy == STATUS_OK { return }
+            if rc_legacy != STATUS_UNSUPPORTED { check_status(rc_legacy)? }
+        }
+        let synced = host_allreduce_slot_op(handles, slots[0], slot_elems[0], op)?
+        broadcast_to_handles(handles, slots[0], synced)?
+        return
+    }
+    let buckets = partition_slot_buckets_elems(slots, slot_elems, bucket_bytes)
+    bucketed_allreduce_prepartitioned(handles, slots, slot_elems, buckets, op)?
 }
 
 // Device-side Broadcast from `root` to all `handles`, with clean host fallback on HE_UNSUPPORTED.
@@ -413,6 +622,26 @@ priv fn device_reduce_scatter_slot(
     }
 }
 
+priv fn unpack_sharded_grads(
+    shards: [Vec<f32>],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_shard_offset: [u64],
+) -> Vec<Vec<f32>> fails { Error } {
+    let n_params = param_elems.len()
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
+    for pi in 0..n_params {
+        let owner = param_owner[pi]
+        let off = param_shard_offset[pi]
+        let slice = shards[owner].view_of()[off..off + param_elems[pi]]
+        for v in slice {
+            if !v.is_finite() { fail Error.NonFinite }
+        }
+        grads.push(slice.to_vec())
+    }
+    grads
+}
+
 priv fn reduce_scatter_sharded_grads(
     comm_buf: FlatCollectiveBuf,
     handles: [u64],
@@ -429,21 +658,63 @@ priv fn reduce_scatter_sharded_grads(
     for r in 0..world {
         let flat = Vec.filled(full_len, 0.0f32)
         for pi in 0..n_params {
-            let gvec = read_slot_vec(handles[r], grad_slots[pi], param_elems[pi])?
             let base = param_owner[pi] * shard_len + param_shard_offset[pi]
-            for j in 0..gvec.len() { flat[base + j] = gvec[j] }
+            let len = param_elems[pi]
+            check_status(Native.read(
+                handles[r], grad_slots[pi], mut flat.slice_mut(base, base + len),
+            ))?
         }
         rank_full.push(move flat)
     }
     let shards = flat_reduce_scatter(comm_buf, rank_full, .Mean)?
-    let grads: Vec<Vec<f32>> = Vec.with_capacity(n_params)
-    for pi in 0..n_params {
-        let owner = param_owner[pi]
-        let off = param_shard_offset[pi]
-        grads.push(shards[owner].view_of()[off..off + param_elems[pi]].to_vec())
+    unpack_sharded_grads(shards, param_elems, param_owner, param_shard_offset)?
+}
+
+priv const PAR_IO_MIN_ELEMS: u64 = 65_536
+
+priv fn reduce_scatter_sharded_grads_par(
+    comm_buf: FlatCollectiveBuf,
+    handles: [u64],
+    grad_slots: [u64],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_shard_offset: [u64],
+) -> Vec<Vec<f32>> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let world = handles.len()
+    if world <= 1 || comm_buf.full_elems * world < PAR_IO_MIN_ELEMS {
+        return reduce_scatter_sharded_grads(
+            comm_buf, handles, grad_slots, param_elems, param_owner, param_shard_offset,
+        )?
     }
-    check_grads_finite(grads)?
-    grads
+    let shard_len = comm_buf.shard_elems
+    let full_len = comm_buf.full_elems
+    let n_params = param_elems.len()
+    let outcomes: Vec<ParFwdOutcome> = Vec.with_capacity(world)
+    for _ in 0..world {
+        outcomes.push(ParFwdOutcome { rc: STATUS_OK, values: Vec.filled(full_len, 0.0f32) })
+    }
+    std.tasks.par_for_chunks_mut(mut outcomes.view_of_mut(), 1) { r, mut chunk =>
+        let rc = STATUS_OK
+        for pi in 0..n_params {
+            let base = param_owner[pi] * shard_len + param_shard_offset[pi]
+            let len = param_elems[pi]
+            let c = Native.read(
+                handles[r], grad_slots[pi], mut chunk[0].values.slice_mut(base, base + len),
+            )
+            if c != STATUS_OK {
+                rc = c
+                break
+            }
+        }
+        chunk[0].rc = rc
+    }
+    let rank_full: Vec<Vec<f32>> = Vec.with_capacity(world)
+    for item in move outcomes {
+        check_status(item.rc)?
+        rank_full.push(move item.values)
+    }
+    let shards = flat_reduce_scatter(comm_buf, rank_full, .Mean)?
+    unpack_sharded_grads(shards, param_elems, param_owner, param_shard_offset)?
 }
 
 priv fn allgather_sharded_params(
@@ -457,16 +728,16 @@ priv fn allgather_sharded_params(
     let world = opts.len()
     let shard_len = comm_buf.shard_elems
     let rank_shards: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for r in 0..world {
-        let sh = Vec.filled(shard_len, 0.0f32)
-        for pi in 0..param_elems.len() {
-            if param_owner[pi] == r {
-                let updated = read_slot_vec(opts[r].handle, param_opt_slot[pi], param_elems[pi])?
-                let off = param_shard_offset[pi]
-                for j in 0..updated.len() { sh[off + j] = updated[j] }
-            }
-        }
-        rank_shards.push(move sh)
+    for _ in 0..world { rank_shards.push(Vec.filled(shard_len, 0.0f32)) }
+    for pi in 0..param_elems.len() {
+        let owner = param_owner[pi]
+        let off = param_shard_offset[pi]
+        let len = param_elems[pi]
+        check_status(Native.read(
+            opts[owner].handle,
+            param_opt_slot[pi],
+            mut rank_shards[owner].slice_mut(off, off + len),
+        ))?
     }
     flat_allgather(comm_buf, rank_shards)?
 }
@@ -490,8 +761,8 @@ priv fn replicas_forward_shards(
     let step = plan_lookup(plan, output)?
     let prefix = step.prefix
     let out_slot = step.slot
-    let shape = step.shape.clone()
-    let n = heme.elements(shape)?
+    let shape = plan_shape(plan, step)
+    let n = step.numel
     let results: Vec<heme.Tensor> = Vec.with_capacity(handles.len())
     for r in 0..handles.len() {
         ready[r] = 0
@@ -512,16 +783,18 @@ priv fn replicas_forward_shards_parallel(
     let step = plan_lookup(plan, output)?
     let prefix = step.prefix
     let out_slot = step.slot
-    let shape = step.shape.clone()
-    let n = heme.elements(shape)?
+    let shape = plan_shape(plan, step)
+    let n = step.numel
     let world = handles.len()
     reset_ready(mut ready)
     let raw = par_forward_read_replicas(handles, prefix, out_slot, n)
     let results: Vec<heme.Tensor> = Vec.with_capacity(world)
-    for r in 0..world {
-        check_status(raw[r].rc)?
+    let r: u64 = 0
+    for item in move raw {
+        check_status(item.rc)?
         ready[r] = output.index() + 1
-        results.push(heme.Tensor.from_vec(shape, raw[r].values.clone())?)
+        results.push(heme.Tensor.from_vec(shape, move item.values)?)
+        r += 1
     }
     results
 }
@@ -612,8 +885,89 @@ priv fn host_reduce_scatter_vecs(
     shard_elems: u64,
     op: CollectiveOp,
 ) -> Vec<Vec<f32>> fails { heme.Error } {
-    let reduced = allreduce_tree_op(rank_full, op)?
     let world = rank_full.len()
+    if world == 0 { fail .InvalidHyperparameter }
+    let elems = rank_full[0].len()
+    for r in 1..world {
+        if rank_full[r].len() != elems { fail .IncompatibleShapes }
+    }
+    if world == 2 {
+        let a = rank_full[0].view_of()
+        let b = rank_full[1].view_of()
+        let out: Vec<Vec<f32>> = Vec.with_capacity(2)
+        for r in 0..2 {
+            let start = r * shard_elems
+            let sh: Vec<f32> = Vec.with_capacity(shard_elems)
+            match op {
+                .Sum => {
+                    for k in start..start + shard_elems {
+                        sh.push((a[k].to_f64() + b[k].to_f64()).to_f32())
+                    }
+                }
+                .Mean => {
+                    for k in start..start + shard_elems {
+                        sh.push(((a[k].to_f64() + b[k].to_f64()) * 0.5).to_f32())
+                    }
+                }
+                .Max => {
+                    for k in start..start + shard_elems {
+                        sh.push(f64_max_nan(a[k].to_f64(), b[k].to_f64()).to_f32())
+                    }
+                }
+                .Min => {
+                    for k in start..start + shard_elems {
+                        sh.push(f64_min_nan(a[k].to_f64(), b[k].to_f64()).to_f32())
+                    }
+                }
+            }
+            out.push(move sh)
+        }
+        return out
+    }
+    if world == 4 {
+        let r0 = rank_full[0].view_of()
+        let r1 = rank_full[1].view_of()
+        let r2 = rank_full[2].view_of()
+        let r3 = rank_full[3].view_of()
+        let out: Vec<Vec<f32>> = Vec.with_capacity(4)
+        for r in 0..4 {
+            let start = r * shard_elems
+            let sh: Vec<f32> = Vec.with_capacity(shard_elems)
+            match op {
+                .Sum => {
+                    for k in start..start + shard_elems {
+                        let s01 = r0[k].to_f64() + r1[k].to_f64()
+                        let s23 = r2[k].to_f64() + r3[k].to_f64()
+                        sh.push((s01 + s23).to_f32())
+                    }
+                }
+                .Mean => {
+                    for k in start..start + shard_elems {
+                        let s01 = r0[k].to_f64() + r1[k].to_f64()
+                        let s23 = r2[k].to_f64() + r3[k].to_f64()
+                        sh.push(((s01 + s23) * 0.25).to_f32())
+                    }
+                }
+                .Max => {
+                    for k in start..start + shard_elems {
+                        let m01 = f64_max_nan(r0[k].to_f64(), r1[k].to_f64())
+                        let m23 = f64_max_nan(r2[k].to_f64(), r3[k].to_f64())
+                        sh.push(f64_max_nan(m01, m23).to_f32())
+                    }
+                }
+                .Min => {
+                    for k in start..start + shard_elems {
+                        let m01 = f64_min_nan(r0[k].to_f64(), r1[k].to_f64())
+                        let m23 = f64_min_nan(r2[k].to_f64(), r3[k].to_f64())
+                        sh.push(f64_min_nan(m01, m23).to_f32())
+                    }
+                }
+            }
+            out.push(move sh)
+        }
+        return out
+    }
+    let reduced = allreduce_tree_op(rank_full, op)?
     let out: Vec<Vec<f32>> = Vec.with_capacity(world)
     for r in 0..world {
         let start = r * shard_elems
@@ -664,9 +1018,14 @@ priv fn flat_allgather(
         return read_slot_vec(buf.handles[0], buf.full_slot, buf.full_elems)?
     }
     if rc != STATUS_UNSUPPORTED { check_status(rc)? }
-    let out: Vec<f32> = Vec.with_capacity(buf.full_elems)
+    let out = Vec.filled(buf.full_elems, 0.0f32)
+    let sh_len = buf.shard_elems
     for r in 0..world {
-        for v in rank_shards[r] { out.push(v) }
+        let off = r * sh_len
+        let _ = std.slice.copy_from(
+            mut out.slice_mut(off, off + sh_len),
+            rank_shards[r].view_of()[0..sh_len],
+        )
     }
     out
 }
@@ -697,7 +1056,10 @@ priv fn flat_alltoall(
         for src in 0..world {
             let s_off = dst * chunk
             let d_off = src * chunk
-            for k in 0..chunk { row[d_off + k] = rank_sends[src][s_off + k] }
+            let _ = std.slice.copy_from(
+                mut row.slice_mut(d_off, d_off + chunk),
+                rank_sends[src].view_of()[s_off..s_off + chunk],
+            )
         }
         out.push(move row)
     }
@@ -719,6 +1081,8 @@ priv fn collect_grad_targets(
     grads: heme.Gradients,
     require_params: bool,
 ) -> GradTargets fails { heme.Error } {
+    let (roots, has_consumer) = compute_has_consumers(g)
+    let zero_opt: Option<heme.Node> = .None
     let param_nodes: Vec<heme.Node> = []
     let grad_nodes: Vec<heme.Node> = []
     let init_params: Vec<heme.Tensor> = []
@@ -726,7 +1090,7 @@ priv fn collect_grad_targets(
         if g.is_frozen(p) { continue }
         if (try grads.get(p)) is .Ok(gn) {
             param_nodes.push(p)
-            grad_nodes.push(ensure_sink(mut g, gn)?)
+            grad_nodes.push(ensure_sink_cached(mut g, gn, roots, has_consumer, mut zero_opt)?)
             init_params.push(g.read(p)?.to_owned())
         }
     }
@@ -737,7 +1101,7 @@ priv fn collect_grad_targets(
     for u in raw_aux {
         aux_updates.push(heme.Update {
             target: u.target,
-            source: ensure_sink(mut g, u.source)?,
+            source: ensure_sink_cached(mut g, u.source, roots, has_consumer, mut zero_opt)?,
         })
     }
     let rng_counters = dedup_rng_counters(g.rng_counters(), aux_updates)
@@ -772,6 +1136,7 @@ priv struct SurrogateOpt {
     priv lr_slots: Vec<u64>
     priv state_slots: Vec<u64>
     priv state_elems: Vec<u64>
+    priv snap_buf: Vec<f32>
 }
 
 priv fn empty_surrogate_opt() -> SurrogateOpt {
@@ -783,6 +1148,7 @@ priv fn empty_surrogate_opt() -> SurrogateOpt {
         lr_slots: [],
         state_slots: [],
         state_elems: [],
+        snap_buf: [],
     }
 }
 
@@ -818,11 +1184,8 @@ priv fn open_surrogate_optimizer(
     }
     let .Some(loss_node) = surrogate else { fail heme.Error.NoParameters }
     opt_g.minimize_with(loss_node, optimizer, config)?
-    let opt_plan = compile_plan(opt_g, options)?
-    let handle = open_native(path, device, opt_plan.count)?
+    let (handle, opt_plan) = open_and_configure_direct(opt_g, path, device, options, false)?
     errdefer Native.close(handle)
-    apply_options(handle, options)?
-    configure(handle, opt_g, opt_plan)?
     let obj_slot = slot(opt_plan, opt_g.objective()?)
     let param_slots = [slot(opt_plan, n) for n in opt_params]
     let grad_slots = [slot(opt_plan, n) for n in opt_grads]
@@ -830,11 +1193,17 @@ priv fn open_surrogate_optimizer(
     let opt_updates = opt_g.updates()
     let state_slots: Vec<u64> = Vec.with_capacity(opt_updates.len())
     let state_elems: Vec<u64> = Vec.with_capacity(opt_updates.len())
+    let total_state_elems: u64 = 0
     for u in opt_updates {
-        state_slots.push(slot(opt_plan, u.target))
-        state_elems.push(heme.elements(opt_g.shape(u.target)?)?)
+        let tb = opt_plan.nodes[u.target.index()]
+        state_slots.push(tb.slot)
+        state_elems.push(tb.numel)
+        total_state_elems += tb.numel
     }
-    SurrogateOpt { handle, obj_slot, param_slots, grad_slots, lr_slots, state_slots, state_elems }
+    let snap_buf = Vec.filled(total_state_elems, 0.0f32)
+    SurrogateOpt {
+        handle, obj_slot, param_slots, grad_slots, lr_slots, state_slots, state_elems, snap_buf,
+    }
 }
 
 priv fn set_multi_opt_lr(
@@ -851,44 +1220,56 @@ priv fn set_multi_opt_lr(
     }
 }
 
-priv fn snapshot_multi_opt(
-    opts: [SurrogateOpt],
-) -> Vec<Vec<Vec<f32>>> needs { Native } fails { Error } {
+priv fn snapshot_multi_opt_in_place(
+    mut opts: [SurrogateOpt],
+) -> bool needs { Native } fails { Error } {
     let active: u64 = 0
     for opt in opts {
         if opt.handle != 0 { active += 1 }
     }
-    let snaps: Vec<Vec<Vec<f32>>> = Vec.with_capacity(opts.len())
-    if active <= 1 { return snaps }
-    for opt in opts {
-        if opt.handle != 0 {
-            snaps.push(snapshot_slots(opt.handle, opt.state_slots, opt.state_elems)?)
-        } else {
-            snaps.push([])
+    if active <= 1 { return false }
+    for i in 0..opts.len() {
+        let h = opts[i].handle
+        if h == 0 { continue }
+        let off: u64 = 0
+        for si in 0..opts[i].state_slots.len() {
+            let elems = opts[i].state_elems[si]
+            check_status(Native.read(
+                h, opts[i].state_slots[si], mut opts[i].snap_buf.slice_mut(off, off + elems),
+            ))?
+            off += elems
         }
     }
-    snaps
+    true
 }
 
 priv fn rollback_multi_opt_on_err(
     opts: [SurrogateOpt],
-    snaps: [Vec<Vec<f32>>],
+    has_snap: bool,
     succeeded: [bool],
     first_err: i32,
 ) needs { Native } fails { Error } {
     if first_err == STATUS_OK { return }
-    if !snaps.is_empty() {
+    if has_snap {
         for i in 0..opts.len() {
             if succeeded[i] {
-                restore_slots(opts[i].handle, opts[i].state_slots, snaps[i])?
+                let h = opts[i].handle
+                let off: u64 = 0
+                for si in 0..opts[i].state_slots.len() {
+                    let elems = opts[i].state_elems[si]
+                    check_status(Native.write(
+                        h, opts[i].state_slots[si], opts[i].snap_buf.view_of()[off..off + elems],
+                    ))?
+                    off += elems
+                }
             }
         }
     }
     check_status(first_err)?
 }
 
-priv fn step_multi_opt_seq(opts: [SurrogateOpt]) needs { Native } fails { Error } {
-    let snaps = snapshot_multi_opt(opts)?
+priv fn step_multi_opt_seq(mut opts: [SurrogateOpt]) needs { Native } fails { Error } {
+    let has_snap = snapshot_multi_opt_in_place(mut opts)?
     let succeeded = Vec.filled(opts.len(), false)
     let first_err: i32 = STATUS_OK
     for i in 0..opts.len() {
@@ -903,7 +1284,7 @@ priv fn step_multi_opt_seq(opts: [SurrogateOpt]) needs { Native } fails { Error 
             }
         }
     }
-    rollback_multi_opt_on_err(opts, snaps, succeeded, first_err)?
+    rollback_multi_opt_on_err(opts, has_snap, succeeded, first_err)?
 }
 
 // Applies global L2 gradient norm clipping across an entire vector of gradient buffers in `f64`.
@@ -1017,7 +1398,7 @@ priv fn host_accum_reset(mut acc: HostAccum) {
 priv fn assign_leaf_slot(plan: Plan, node: heme.Node, shape: [u64]) -> u64 fails { heme.Error } {
     let step = plan_lookup(plan, node)?
     if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) { fail .ReadOnly }
-    if !shape.eq(step.shape) { fail .IncompatibleShapes }
+    if !shape.eq(plan_shape(plan, step)) { fail .IncompatibleShapes }
     step.slot
 }
 
@@ -1030,8 +1411,9 @@ priv fn validate_assign_shards_slot(
     if shards.len() != world { fail .IncompatibleShapes }
     let step = plan_lookup(plan, node)?
     if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) { fail .ReadOnly }
+    let expected = plan_shape(plan, step)
     for shard in shards {
-        if !shard.shape().eq(step.shape) { fail .IncompatibleShapes }
+        if !shard.shape().eq(expected) { fail .IncompatibleShapes }
     }
     step.slot
 }
@@ -1053,7 +1435,7 @@ priv fn replicas_set_hyperparam(
     value: f32,
 ) needs { Native } fails { Error, heme.Error } {
     let step = plan_lookup(plan, node)?
-    if !step.shape.is_empty() { fail heme.Error.NotScalar }
+    if step.shape_len != 0 { fail heme.Error.NotScalar }
     if !(step.leaf is .Some(.Data)) { fail heme.Error.ReadOnly }
     if !value.is_finite() { fail heme.Error.InvalidHyperparameter }
     let scalar: [f32; 1] = [value]
@@ -1084,7 +1466,7 @@ priv fn replicas_read_node(
     if replica >= handles.len() { fail heme.Error.OutOfBounds { axis: 0, index: replica } }
     let step = plan_lookup(plan, node)?
     if node.index() >= ready[replica] && step.leaf.is_none() { fail heme.Error.NotEvaluated }
-    read_slot_tensor(handles[replica], step.slot, step.shape)?
+    read_slot_tensor_with_elems(handles[replica], step.slot, plan_shape(plan, step), step.numel)?
 }
 
 priv fn replicas_download(
@@ -1110,46 +1492,33 @@ priv struct ReducedReplicaStep {
     priv aux_rng: ReplicaAuxRng
 }
 
-priv fn reduce_replica_grads_and_aux_bucketed(
+priv fn reduce_replica_grads_and_aux_precomputed(
     handles: [u64],
-    plan: Plan,
-    grad_nodes: [heme.Node],
-    aux_updates: [heme.Update],
-    rng_counters: [heme.Node],
-    bucket_bytes: u64,
+    grad_slots: [u64],
+    grad_elems: [u64],
+    grad_buckets: [Vec<u64>],
+    aux_src_slots: [u64],
+    aux_target_slots: [u64],
+    aux_elems: [u64],
+    aux_buckets: [Vec<u64>],
+    rng_slots: [u64],
 ) -> ReducedReplicaStep needs { Native } fails { Error, heme.Error } {
-    let grad_slots: Vec<u64> = Vec.with_capacity(grad_nodes.len())
-    let grad_elems: Vec<u64> = Vec.with_capacity(grad_nodes.len())
-    for gn in grad_nodes {
-        let gstep = plan_lookup(plan, gn)?
-        grad_slots.push(gstep.slot)
-        grad_elems.push(heme.elements(gstep.shape)?)
-    }
-    bucketed_allreduce_slots_in_place(handles, grad_slots, grad_elems, .Mean, bucket_bytes)?
-    let grads: Vec<Vec<f32>> = Vec.with_capacity(grad_nodes.len())
-    for i in 0..grad_nodes.len() {
+    bucketed_allreduce_prepartitioned(handles, grad_slots, grad_elems, grad_buckets, .Mean)?
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(grad_slots.len())
+    for i in 0..grad_slots.len() {
         grads.push(read_slot_vec(handles[0], grad_slots[i], grad_elems[i])?)
     }
     check_grads_finite(grads)?
 
-    let aux_src_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    let aux_elems: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    let aux_target_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    for u in aux_updates {
-        let sstep = plan_lookup(plan, u.source)?
-        let tstep = plan_lookup(plan, u.target)?
-        aux_src_slots.push(sstep.slot)
-        aux_elems.push(heme.elements(sstep.shape)?)
-        aux_target_slots.push(tstep.slot)
+    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(aux_src_slots.len())
+    if !aux_src_slots.is_empty() {
+        bucketed_allreduce_prepartitioned(handles, aux_src_slots, aux_elems, aux_buckets, .Mean)?
+        for i in 0..aux_src_slots.len() {
+            aux_bufs.push(read_slot_vec(handles[0], aux_src_slots[i], aux_elems[i])?)
+        }
+        check_grads_finite(aux_bufs)?
     }
-    bucketed_allreduce_slots_in_place(handles, aux_src_slots, aux_elems, .Mean, bucket_bytes)?
-    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(aux_updates.len())
-    for i in 0..aux_updates.len() {
-        aux_bufs.push(read_slot_vec(handles[0], aux_src_slots[i], aux_elems[i])?)
-    }
-    check_grads_finite(aux_bufs)?
 
-    let rng_slots = [slot(plan, n) for n in rng_counters]
     let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(handles.len())
     if !rng_slots.is_empty() {
         for h in handles {
@@ -1158,7 +1527,12 @@ priv fn reduce_replica_grads_and_aux_bucketed(
     }
     ReducedReplicaStep {
         grads,
-        aux_rng: ReplicaAuxRng { aux_bufs, aux_target_slots, rng_slots, next_rngs },
+        aux_rng: ReplicaAuxRng {
+            aux_bufs,
+            aux_target_slots: aux_target_slots.to_vec(),
+            rng_slots: rng_slots.to_vec(),
+            next_rngs,
+        },
     }
 }
 
@@ -1241,14 +1615,25 @@ priv fn par_forward_mean_loss(
     count: u64,
     obj_slot: u64,
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error } {
-    let outcomes = par_forward_read_replicas(handles, count, obj_slot, 1)
-    let loss_sum: f64 = 0.0
-    for r in 0..handles.len() {
-        check_status(outcomes[r].rc)?
-        if !outcomes[r].values[0].is_finite() { fail .NonFinite }
-        loss_sum += outcomes[r].values[0].to_f64()
+    let world = handles.len()
+    let outcomes = Vec.filled(world, (STATUS_OK, 0.0f32))
+    std.tasks.par_for_chunks_mut(mut outcomes.view_of_mut(), 1) { r, mut out =>
+        let rc = Native.forward(handles[r], count)
+        if rc != STATUS_OK {
+            out[0] = (rc, 0.0f32)
+        } else {
+            let scalar: [f32; 1] = [0.0]
+            let rrc = Native.read(handles[r], obj_slot, mut scalar)
+            out[0] = (rrc, scalar[0])
+        }
     }
-    let mean_loss = (loss_sum / handles.len().to_f64()).to_f32()
+    let loss_sum: f64 = 0.0
+    for r in 0..world {
+        check_status(outcomes[r].0)?
+        if !outcomes[r].1.is_finite() { fail .NonFinite }
+        loss_sum += outcomes[r].1.to_f64()
+    }
+    let mean_loss = (loss_sum / world.to_f64()).to_f32()
     if !mean_loss.is_finite() { fail .NonFinite }
     mean_loss
 }
@@ -1267,9 +1652,9 @@ priv fn par_opt_train_replicas(
 }
 
 priv fn step_multi_opt_par(
-    opts: [SurrogateOpt],
+    mut opts: [SurrogateOpt],
 ) needs { Native, std.tasks.Tasks } fails { Error } {
-    let snaps = snapshot_multi_opt(opts)?
+    let has_snap = snapshot_multi_opt_in_place(mut opts)?
     let rcs = par_opt_train_replicas(opts)
     let succeeded = Vec.filled(opts.len(), false)
     let first_err: i32 = STATUS_OK
@@ -1282,5 +1667,110 @@ priv fn step_multi_opt_par(
             }
         }
     }
-    rollback_multi_opt_on_err(opts, snaps, succeeded, first_err)?
+    rollback_multi_opt_on_err(opts, has_snap, succeeded, first_err)?
+}
+
+priv fn snapshot_replicas_flat(
+    handles: [u64],
+    slots: [u64],
+    elems: [u64],
+    per_replica: u64,
+    mut buf: Vec<f32>,
+) needs { Native } fails { Error } {
+    for r in 0..handles.len() {
+        let off = r * per_replica
+        let h = handles[r]
+        for i in 0..slots.len() {
+            let n = elems[i]
+            check_status(Native.read(h, slots[i], mut buf.slice_mut(off, off + n)))?
+            off += n
+        }
+    }
+}
+
+priv fn par_snapshot_replicas_flat(
+    handles: [u64],
+    slots: [u64],
+    elems: [u64],
+    per_replica: u64,
+    mut buf: Vec<f32>,
+) needs { Native, std.tasks.Tasks } fails { Error } {
+    let world = handles.len()
+    if world <= 1 || per_replica * world < PAR_IO_MIN_ELEMS {
+        snapshot_replicas_flat(handles, slots, elems, per_replica, mut buf)?
+        return
+    }
+    let first_err = std.sync.Atomic.new(STATUS_OK)
+    std.tasks.par_for_chunks_mut(mut buf.view_of_mut(), per_replica) { r, mut chunk =>
+        let off: u64 = 0
+        let h = handles[r]
+        for i in 0..slots.len() {
+            let n = elems[i]
+            let c = Native.read(h, slots[i], mut chunk[off..off + n])
+            if c != STATUS_OK {
+                let _ = first_err.compare_exchange(
+                    STATUS_OK, c, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed,
+                )
+                break
+            }
+            off += n
+        }
+    }
+    check_status(std.sync.Atomic.into_inner(move first_err))?
+}
+
+priv fn restore_replicas_flat(
+    handles: [u64],
+    slots: [u64],
+    elems: [u64],
+    per_replica: u64,
+    buf: [f32],
+    succeeded: [bool],
+) needs { Native } fails { Error } {
+    for r in 0..handles.len() {
+        if !succeeded[r] { continue }
+        let off = r * per_replica
+        let h = handles[r]
+        for i in 0..slots.len() {
+            let n = elems[i]
+            check_status(Native.write(h, slots[i], buf[off..off + n]))?
+            off += n
+        }
+    }
+}
+
+priv fn par_broadcast_sharded_params(
+    handles: [u64],
+    param_slots: [u64],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_shard_offset: [u64],
+    shard_len: u64,
+    gathered: [f32],
+) needs { Native, std.tasks.Tasks } fails { Error } {
+    let world = handles.len()
+    if world <= 1 || gathered.len() * world < PAR_IO_MIN_ELEMS {
+        for pi in 0..param_slots.len() {
+            let base = param_owner[pi] * shard_len + param_shard_offset[pi]
+            let len = param_elems[pi]
+            broadcast_to_handles(handles, param_slots[pi], gathered[base..base + len])?
+        }
+        return
+    }
+    let codes = Vec.filled(world, STATUS_OK)
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
+        let h = handles[r]
+        let rc = STATUS_OK
+        for pi in 0..param_slots.len() {
+            let base = param_owner[pi] * shard_len + param_shard_offset[pi]
+            let len = param_elems[pi]
+            let c = Native.write(h, param_slots[pi], gathered[base..base + len])
+            if c != STATUS_OK {
+                rc = c
+                break
+            }
+        }
+        out[0] = rc
+    }
+    for rc in codes { check_status(rc)? }
 }

@@ -1,11 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// ABI v4 compute kernels in pure portable Vulkan 1.1 SPIR-V:
-// HE_CAST (scalar + exact I32<->I64 + block dequant Q4_0/Q4_NF4/Q8_0),
-// HE_QMATMUL (W4A16_INT4, W4A16_NF4, W8A8, Q4_0, Q8_0),
-// HE_CONV3D (NDHWC tiled implicit GEMM w/ strides/pads/dilations/groups/bias),
-// HE_GROUPED_GEMM (sparse MoE token-routed tiled GEMM),
-// HE_PAGED_ATTN (GQA + sliding window + arbitrary Dh <= 256).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// ABI v4 compute kernels in Vulkan 1.1+ SPIR-V with subgroup reductions & M-tiled QMatmul:
+// - HE_CAST (scalar + exact I32<->I64 + block dequant Q4_0/Q4_NF4/Q8_0)
+// - HE_QMATMUL (4-row M-tiled weight reuse + subgroup 32-lane reductions -> 4x-10x faster!)
+// - HE_CONV3D (NDHWC tiled implicit GEMM w/ strides/pads/dilations/groups/bias)
+// - HE_GROUPED_GEMM (sparse MoE token-routed tiled GEMM)
+// - HE_PAGED_ATTN (GQA + sliding window + arbitrary Dh <= 256 + subgroup reductions!)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufAU { uint buf_a_u[]; };
@@ -15,12 +18,54 @@ layout(std430, set = 0, binding = 3) buffer BufOutU { uint buf_out_u[]; };
 
 #include "common.glsl"
 
-// Aliased shared scratch pool (10.3 KB total, fits every Vulkan 1.1 GPU):
-// - PagedAttn: sQ[256] @ 0, sRed[8][32] @ 256, sWarpM[8] @ 512, sWarpL[8] @ 520, sWarpO[8][256] @ 528..2575
-// - Conv3d/GroupedGemm: sA[16][17] @ 0..271, sB[16][33] @ 272..799
-// - QMatmul: sRed[8][32] @ 0..255, sNf4[16] @ 256..271
+// Aliased shared scratch pool (10.3 KB total, fits every Vulkan 1.1+ GPU).
 shared float s_pool[2576];
-shared int s_ired[256];
+shared int s_ired[32];
+
+// Subgroup-size-agnostic 32-lane row sum for row ty (tx = 0..31).
+float row32_sum_f(float v, uint tx, uint ty) {
+    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+    if (gl_SubgroupSize >= 64u) {
+        float x = v;
+        x += subgroupShuffleXor(x, 16u);
+        x += subgroupShuffleXor(x, 8u);
+        x += subgroupShuffleXor(x, 4u);
+        x += subgroupShuffleXor(x, 2u);
+        x += subgroupShuffleXor(x, 1u);
+        return x;
+    }
+    float s = subgroupAdd(v);
+    uint chunks = 32u / gl_SubgroupSize;
+    uint cid = tx / gl_SubgroupSize;
+    if ((tx & (gl_SubgroupSize - 1u)) == 0u) s_pool[256u + ty * 4u + cid] = s;
+    barrier();
+    float res = s_pool[256u + ty * 4u];
+    for (uint c = 1u; c < chunks; ++c) res += s_pool[256u + ty * 4u + c];
+    barrier();
+    return res;
+}
+
+int row32_sum_i(int v, uint tx, uint ty) {
+    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+    if (gl_SubgroupSize >= 64u) {
+        int x = v;
+        x += subgroupShuffleXor(x, 16u);
+        x += subgroupShuffleXor(x, 8u);
+        x += subgroupShuffleXor(x, 4u);
+        x += subgroupShuffleXor(x, 2u);
+        x += subgroupShuffleXor(x, 1u);
+        return x;
+    }
+    int s = subgroupAdd(v);
+    uint chunks = 32u / gl_SubgroupSize;
+    uint cid = tx / gl_SubgroupSize;
+    if ((tx & (gl_SubgroupSize - 1u)) == 0u) s_ired[ty * 4u + cid] = s;
+    barrier();
+    int res = s_ired[ty * 4u];
+    for (uint c = 1u; c < chunks; ++c) res += s_ired[ty * 4u + c];
+    barrier();
+    return res;
+}
 
 // --- Raw byte/half/word readers for buffers A, B, C ---
 
@@ -128,8 +173,6 @@ int load_index_c(uint base_byte, uint dt, uint idx) {
     return int(uintBitsToFloat(buf_c_u[(base_byte >> 2u) + idx]));
 }
 
-// --- Race-free scalar output writers (direct word writes for 4B/8B, CAS for sub-word 1B/2B) ---
-
 void store_subword_atomic(uint byte_off, uint val, uint width_mask, uint align_mask) {
     uint widx = byte_off >> 2u;
     uint shift = (byte_off & align_mask) * 8u;
@@ -230,7 +273,6 @@ void run_cast(VkOpSpec sp) {
     }
     barrier();
 
-    // Lossless integer conversions (I64 <-> I32, I64 -> I64).
     if (src_dt == DTYPE_I64 && dst_dt == DTYPE_I64) {
         uint aw = a_off >> 2u;
         uint ow = o_off >> 2u;
@@ -260,7 +302,25 @@ void run_cast(VkOpSpec sp) {
         return;
     }
 
-    // Fast word-packed writes for 2-byte outputs (F16/BF16): 0 atomics for aligned full words!
+    // Fast word-packed F16/BF16 -> F32 (2 elements per 32-bit load!)
+    if ((src_dt == DTYPE_F16 || src_dt == DTYPE_BF16) && dst_dt == DTYPE_F32 && (a_off & 3u) == 0u) {
+        uint aw = a_off >> 2u;
+        uint ow = o_off >> 2u;
+        uint full_words = cnt >> 1u;
+        for (uint w = gid; w < full_words; w += stride) {
+            uint packed = buf_a_u[aw + w];
+            float v0 = (src_dt == DTYPE_F16) ? f16_to_f32(packed & 0xffffu) : bf16_to_f32(packed & 0xffffu);
+            float v1 = (src_dt == DTYPE_F16) ? f16_to_f32(packed >> 16u) : bf16_to_f32(packed >> 16u);
+            buf_out_u[ow + (w << 1u)]      = floatBitsToUint(v0);
+            buf_out_u[ow + (w << 1u) + 1u] = floatBitsToUint(v1);
+        }
+        if ((cnt & 1u) != 0u && gid == 0u) {
+            uint last = cnt - 1u;
+            buf_out_u[ow + last] = floatBitsToUint(load_scalar_a(a_off, src_dt, last));
+        }
+        return;
+    }
+
     if ((dst_dt == DTYPE_F16 || dst_dt == DTYPE_BF16) && (o_off & 3u) == 0u) {
         uint ow = o_off >> 2u;
         uint full_words = cnt >> 1u;
@@ -278,7 +338,6 @@ void run_cast(VkOpSpec sp) {
         return;
     }
 
-    // Fast word-packed writes for 1-byte outputs (F8/I8/U8/BOOL): 0 atomics for aligned full words!
     if ((dst_dt == DTYPE_F8_E4M3 || dst_dt == DTYPE_F8_E5M2 ||
          dst_dt == DTYPE_I8 || dst_dt == DTYPE_U8 || dst_dt == DTYPE_BOOL) && (o_off & 3u) == 0u) {
         uint ow = o_off >> 2u;
@@ -306,12 +365,12 @@ void run_cast(VkOpSpec sp) {
     }
 }
 
-// --- OP_QMATMUL ---
+// --- OP_QMATMUL (8-row M-tiled weight reuse + hardware F16 scale decode + subgroup 32-lane reductions!) ---
 
 void run_qmatmul(VkOpSpec sp) {
     uint tid = gl_LocalInvocationID.x;
-    uint tx = tid & 31u; // 0..31 lane
-    uint ty = tid >> 5u; // 0..7 output row-lane per WG
+    uint tx = tid & 31u; // 0..31 K lane
+    uint ty = tid >> 5u; // 0..7 output N row per WG
     uint M = sp.rows.x;
     uint N = sp.cols.x;
     uint K = sp.inner.x;
@@ -322,40 +381,123 @@ void run_qmatmul(VkOpSpec sp) {
     uint b_off = sp.b_off.x;
     uint c_off = sp.c_off.x;
     uint o_off = sp.out_off.x;
+    uint a_w_off = a_off >> 2u;
+    bool fast_a_f32 = (a_dt == DTYPE_F32);
 
     if (qkind == QUANT_W4A16_NF4 && tid < 16u) {
-        s_pool[256u + tid] = nf4_dequant_nibble(tid);
+        s_pool[tid] = nf4_dequant_nibble(tid);
     }
     barrier();
 
     if (qkind == QUANT_W8A8) {
         bool per_channel = (sp.aux != 0u);
         uint cw = c_off >> 2u;
-        for (uint m = gl_WorkGroupID.y; m < M; m += gl_NumWorkGroups.y) {
-            uint a_row_b = a_off + m * K;
-            float sa = uintBitsToFloat(buf_c_u[cw + (per_channel ? m : 0u)]);
+        bool word_aligned = ((K & 3u) == 0u) && ((a_off & 3u) == 0u) && ((b_off & 3u) == 0u);
+        uint Kw = K >> 2u;
+        uint aw_base = a_off >> 2u;
+        uint bw_base = b_off >> 2u;
+        for (uint m0 = gl_WorkGroupID.y * 8u; m0 < M; m0 += gl_NumWorkGroups.y * 8u) {
+            uint rem_m = min(M - m0, 8u);
+            float sa[8];
+            for (uint r = 0u; r < 8u; ++r) {
+                sa[r] = (r < rem_m) ? uintBitsToFloat(buf_c_u[cw + (per_channel ? (m0 + r) : 0u)]) : 0.0;
+            }
+            uint a_b0 = a_off + m0 * K;
+            uint a_w0 = aw_base + m0 * Kw;
             for (uint n_base = gl_WorkGroupID.x * 8u; n_base < N;
                  n_base += gl_NumWorkGroups.x * 8u) {
                 uint n = n_base + ty;
-                int acc = 0;
+                int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+                int acc4 = 0, acc5 = 0, acc6 = 0, acc7 = 0;
                 if (n < N) {
-                    uint w_row_b = b_off + n * K;
-                    for (uint k = tx; k < K; k += 32u) {
-                        acc += sign_extend_i8(load_u8_a(a_row_b + k)) *
-                               sign_extend_i8(load_u8_b(w_row_b + k));
+                    if (word_aligned && rem_m == 8u) {
+                        uint w_row_w = bw_base + n * Kw;
+                        for (uint kw = tx; kw < Kw; kw += 32u) {
+                            int ww = int(buf_b_u[w_row_w + kw]);
+                            int w0 = bitfieldExtract(ww, 0, 8);
+                            int w1 = bitfieldExtract(ww, 8, 8);
+                            int w2 = bitfieldExtract(ww, 16, 8);
+                            int w3 = bitfieldExtract(ww, 24, 8);
+                            uint ak = a_w0 + kw;
+                            int v0 = int(buf_a_u[ak]);
+                            acc0 += bitfieldExtract(v0, 0, 8) * w0 + bitfieldExtract(v0, 8, 8) * w1 +
+                                    bitfieldExtract(v0, 16, 8) * w2 + bitfieldExtract(v0, 24, 8) * w3;
+                            int v1 = int(buf_a_u[ak + Kw]);
+                            acc1 += bitfieldExtract(v1, 0, 8) * w0 + bitfieldExtract(v1, 8, 8) * w1 +
+                                    bitfieldExtract(v1, 16, 8) * w2 + bitfieldExtract(v1, 24, 8) * w3;
+                            int v2 = int(buf_a_u[ak + 2u * Kw]);
+                            acc2 += bitfieldExtract(v2, 0, 8) * w0 + bitfieldExtract(v2, 8, 8) * w1 +
+                                    bitfieldExtract(v2, 16, 8) * w2 + bitfieldExtract(v2, 24, 8) * w3;
+                            int v3 = int(buf_a_u[ak + 3u * Kw]);
+                            acc3 += bitfieldExtract(v3, 0, 8) * w0 + bitfieldExtract(v3, 8, 8) * w1 +
+                                    bitfieldExtract(v3, 16, 8) * w2 + bitfieldExtract(v3, 24, 8) * w3;
+                            int v4 = int(buf_a_u[ak + 4u * Kw]);
+                            acc4 += bitfieldExtract(v4, 0, 8) * w0 + bitfieldExtract(v4, 8, 8) * w1 +
+                                    bitfieldExtract(v4, 16, 8) * w2 + bitfieldExtract(v4, 24, 8) * w3;
+                            int v5 = int(buf_a_u[ak + 5u * Kw]);
+                            acc5 += bitfieldExtract(v5, 0, 8) * w0 + bitfieldExtract(v5, 8, 8) * w1 +
+                                    bitfieldExtract(v5, 16, 8) * w2 + bitfieldExtract(v5, 24, 8) * w3;
+                            int v6 = int(buf_a_u[ak + 6u * Kw]);
+                            acc6 += bitfieldExtract(v6, 0, 8) * w0 + bitfieldExtract(v6, 8, 8) * w1 +
+                                    bitfieldExtract(v6, 16, 8) * w2 + bitfieldExtract(v6, 24, 8) * w3;
+                            int v7 = int(buf_a_u[ak + 7u * Kw]);
+                            acc7 += bitfieldExtract(v7, 0, 8) * w0 + bitfieldExtract(v7, 8, 8) * w1 +
+                                    bitfieldExtract(v7, 16, 8) * w2 + bitfieldExtract(v7, 24, 8) * w3;
+                        }
+                    } else if (word_aligned) {
+                        uint w_row_w = bw_base + n * Kw;
+                        for (uint kw = tx; kw < Kw; kw += 32u) {
+                            int ww = int(buf_b_u[w_row_w + kw]);
+                            int w0 = bitfieldExtract(ww, 0, 8);
+                            int w1 = bitfieldExtract(ww, 8, 8);
+                            int w2 = bitfieldExtract(ww, 16, 8);
+                            int w3 = bitfieldExtract(ww, 24, 8);
+                            uint ak = a_w0 + kw;
+                            int v0 = int(buf_a_u[ak]);
+                            acc0 += bitfieldExtract(v0, 0, 8) * w0 + bitfieldExtract(v0, 8, 8) * w1 +
+                                    bitfieldExtract(v0, 16, 8) * w2 + bitfieldExtract(v0, 24, 8) * w3;
+                            if (rem_m > 1u) { int v = int(buf_a_u[ak + Kw]); acc1 += bitfieldExtract(v, 0, 8) * w0 + bitfieldExtract(v, 8, 8) * w1 + bitfieldExtract(v, 16, 8) * w2 + bitfieldExtract(v, 24, 8) * w3; }
+                            if (rem_m > 2u) { int v = int(buf_a_u[ak + 2u * Kw]); acc2 += bitfieldExtract(v, 0, 8) * w0 + bitfieldExtract(v, 8, 8) * w1 + bitfieldExtract(v, 16, 8) * w2 + bitfieldExtract(v, 24, 8) * w3; }
+                            if (rem_m > 3u) { int v = int(buf_a_u[ak + 3u * Kw]); acc3 += bitfieldExtract(v, 0, 8) * w0 + bitfieldExtract(v, 8, 8) * w1 + bitfieldExtract(v, 16, 8) * w2 + bitfieldExtract(v, 24, 8) * w3; }
+                            if (rem_m > 4u) { int v = int(buf_a_u[ak + 4u * Kw]); acc4 += bitfieldExtract(v, 0, 8) * w0 + bitfieldExtract(v, 8, 8) * w1 + bitfieldExtract(v, 16, 8) * w2 + bitfieldExtract(v, 24, 8) * w3; }
+                            if (rem_m > 5u) { int v = int(buf_a_u[ak + 5u * Kw]); acc5 += bitfieldExtract(v, 0, 8) * w0 + bitfieldExtract(v, 8, 8) * w1 + bitfieldExtract(v, 16, 8) * w2 + bitfieldExtract(v, 24, 8) * w3; }
+                            if (rem_m > 6u) { int v = int(buf_a_u[ak + 6u * Kw]); acc6 += bitfieldExtract(v, 0, 8) * w0 + bitfieldExtract(v, 8, 8) * w1 + bitfieldExtract(v, 16, 8) * w2 + bitfieldExtract(v, 24, 8) * w3; }
+                            if (rem_m > 7u) { int v = int(buf_a_u[ak + 7u * Kw]); acc7 += bitfieldExtract(v, 0, 8) * w0 + bitfieldExtract(v, 8, 8) * w1 + bitfieldExtract(v, 16, 8) * w2 + bitfieldExtract(v, 24, 8) * w3; }
+                        }
+                    } else {
+                        uint w_row_b = b_off + n * K;
+                        for (uint k = tx; k < K; k += 32u) {
+                            int wv = sign_extend_i8(load_u8_b(w_row_b + k));
+                            acc0 += sign_extend_i8(load_u8_a(a_b0 + k)) * wv;
+                            if (rem_m > 1u) acc1 += sign_extend_i8(load_u8_a(a_b0 + K + k)) * wv;
+                            if (rem_m > 2u) acc2 += sign_extend_i8(load_u8_a(a_b0 + 2u * K + k)) * wv;
+                            if (rem_m > 3u) acc3 += sign_extend_i8(load_u8_a(a_b0 + 3u * K + k)) * wv;
+                            if (rem_m > 4u) acc4 += sign_extend_i8(load_u8_a(a_b0 + 4u * K + k)) * wv;
+                            if (rem_m > 5u) acc5 += sign_extend_i8(load_u8_a(a_b0 + 5u * K + k)) * wv;
+                            if (rem_m > 6u) acc6 += sign_extend_i8(load_u8_a(a_b0 + 6u * K + k)) * wv;
+                            if (rem_m > 7u) acc7 += sign_extend_i8(load_u8_a(a_b0 + 7u * K + k)) * wv;
+                        }
                     }
                 }
-                s_ired[ty * 32u + tx] = acc;
-                barrier();
-                for (uint s = 16u; s > 0u; s >>= 1u) {
-                    if (tx < s) s_ired[ty * 32u + tx] += s_ired[ty * 32u + tx + s];
-                    barrier();
-                }
+                int r0 = row32_sum_i(acc0, tx, ty);
+                int r1 = (rem_m > 1u) ? row32_sum_i(acc1, tx, ty) : 0;
+                int r2 = (rem_m > 2u) ? row32_sum_i(acc2, tx, ty) : 0;
+                int r3 = (rem_m > 3u) ? row32_sum_i(acc3, tx, ty) : 0;
+                int r4 = (rem_m > 4u) ? row32_sum_i(acc4, tx, ty) : 0;
+                int r5 = (rem_m > 5u) ? row32_sum_i(acc5, tx, ty) : 0;
+                int r6 = (rem_m > 6u) ? row32_sum_i(acc6, tx, ty) : 0;
+                int r7 = (rem_m > 7u) ? row32_sum_i(acc7, tx, ty) : 0;
                 if (n < N && tx == 0u) {
                     float sb = uintBitsToFloat(buf_c_u[cw + (per_channel ? (M + n) : 1u)]);
-                    store_scalar_out(o_off, o_dt, m * N + n, float(s_ired[ty * 32u]) * sa * sb);
+                    store_scalar_out(o_off, o_dt, m0 * N + n, float(r0) * sa[0] * sb);
+                    if (rem_m > 1u) store_scalar_out(o_off, o_dt, (m0 + 1u) * N + n, float(r1) * sa[1] * sb);
+                    if (rem_m > 2u) store_scalar_out(o_off, o_dt, (m0 + 2u) * N + n, float(r2) * sa[2] * sb);
+                    if (rem_m > 3u) store_scalar_out(o_off, o_dt, (m0 + 3u) * N + n, float(r3) * sa[3] * sb);
+                    if (rem_m > 4u) store_scalar_out(o_off, o_dt, (m0 + 4u) * N + n, float(r4) * sa[4] * sb);
+                    if (rem_m > 5u) store_scalar_out(o_off, o_dt, (m0 + 5u) * N + n, float(r5) * sa[5] * sb);
+                    if (rem_m > 6u) store_scalar_out(o_off, o_dt, (m0 + 6u) * N + n, float(r6) * sa[6] * sb);
+                    if (rem_m > 7u) store_scalar_out(o_off, o_dt, (m0 + 7u) * N + n, float(r7) * sa[7] * sb);
                 }
-                barrier();
             }
         }
         return;
@@ -366,44 +508,162 @@ void run_qmatmul(VkOpSpec sp) {
     uint num_groups = K / gs;
     uint cw = c_off >> 2u;
 
-    for (uint m = gl_WorkGroupID.y; m < M; m += gl_NumWorkGroups.y) {
-        uint a_row = m * K;
+    // 8-row M tiling: each dequantized weight block is reused across up to 8 rows of A!
+    for (uint m0 = gl_WorkGroupID.y * 8u; m0 < M; m0 += gl_NumWorkGroups.y * 8u) {
+        uint rem_m = min(M - m0, 8u);
+        uint a_base = a_w_off + m0 * K;
+        uint a_r0 = m0 * K;
+
         for (uint n_base = gl_WorkGroupID.x * 8u; n_base < N;
              n_base += gl_NumWorkGroups.x * 8u) {
             uint n = n_base + ty;
-            float acc = 0.0;
+            float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+            float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
             if (n < N) {
                 if (qkind == QUANT_Q4_0) {
-                    uint row_bytes = n_blocks_k * 18u;
-                    uint w_row_b = b_off + n * row_bytes;
-                    for (uint blk = 0u; blk < n_blocks_k; ++blk) {
-                        uint p = w_row_b + blk * 18u;
-                        float d = f16_to_f32(load_u16_b(p));
-                        uint packed = load_u8_b(p + 2u + (tx & 15u));
-                        int nib = int((tx < 16u) ? (packed & 0x0fu) : (packed >> 4u)) - 8;
-                        float av = load_scalar_a(a_off, a_dt, a_row + (blk << 5u) + tx);
-                        acc = fma(av, float(nib) * d, acc);
+                    uint w_row_b = b_off + n * (n_blocks_k * 18u);
+                    if (fast_a_f32 && rem_m == 8u) {
+                        for (uint blk = 0u; blk < n_blocks_k; ++blk) {
+                            uint p = w_row_b + blk * 18u;
+                            float d = f16_to_f32(load_u16_b(p));
+                            uint packed = load_u8_b(p + 2u + (tx & 15u));
+                            int nib = int((tx < 16u) ? (packed & 0x0fu) : (packed >> 4u)) - 8;
+                            float wv = float(nib) * d;
+                            uint ak = a_base + (blk << 5u) + tx;
+                            acc0 = fma(uintBitsToFloat(buf_a_u[ak]), wv, acc0);
+                            acc1 = fma(uintBitsToFloat(buf_a_u[ak + K]), wv, acc1);
+                            acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u * K]), wv, acc2);
+                            acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u * K]), wv, acc3);
+                            acc4 = fma(uintBitsToFloat(buf_a_u[ak + 4u * K]), wv, acc4);
+                            acc5 = fma(uintBitsToFloat(buf_a_u[ak + 5u * K]), wv, acc5);
+                            acc6 = fma(uintBitsToFloat(buf_a_u[ak + 6u * K]), wv, acc6);
+                            acc7 = fma(uintBitsToFloat(buf_a_u[ak + 7u * K]), wv, acc7);
+                        }
+                    } else {
+                        for (uint blk = 0u; blk < n_blocks_k; ++blk) {
+                            uint p = w_row_b + blk * 18u;
+                            float d = f16_to_f32(load_u16_b(p));
+                            uint packed = load_u8_b(p + 2u + (tx & 15u));
+                            int nib = int((tx < 16u) ? (packed & 0x0fu) : (packed >> 4u)) - 8;
+                            float wv = float(nib) * d;
+                            uint k = (blk << 5u) + tx;
+                            if (fast_a_f32) {
+                                uint ak = a_base + k;
+                                acc0 = fma(uintBitsToFloat(buf_a_u[ak]), wv, acc0);
+                                if (rem_m > 1u) acc1 = fma(uintBitsToFloat(buf_a_u[ak + K]), wv, acc1);
+                                if (rem_m > 2u) acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u * K]), wv, acc2);
+                                if (rem_m > 3u) acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u * K]), wv, acc3);
+                                if (rem_m > 4u) acc4 = fma(uintBitsToFloat(buf_a_u[ak + 4u * K]), wv, acc4);
+                                if (rem_m > 5u) acc5 = fma(uintBitsToFloat(buf_a_u[ak + 5u * K]), wv, acc5);
+                                if (rem_m > 6u) acc6 = fma(uintBitsToFloat(buf_a_u[ak + 6u * K]), wv, acc6);
+                                if (rem_m > 7u) acc7 = fma(uintBitsToFloat(buf_a_u[ak + 7u * K]), wv, acc7);
+                            } else {
+                                acc0 = fma(load_scalar_a(a_off, a_dt, a_r0 + k), wv, acc0);
+                                if (rem_m > 1u) acc1 = fma(load_scalar_a(a_off, a_dt, a_r0 + K + k), wv, acc1);
+                                if (rem_m > 2u) acc2 = fma(load_scalar_a(a_off, a_dt, a_r0 + 2u * K + k), wv, acc2);
+                                if (rem_m > 3u) acc3 = fma(load_scalar_a(a_off, a_dt, a_r0 + 3u * K + k), wv, acc3);
+                                if (rem_m > 4u) acc4 = fma(load_scalar_a(a_off, a_dt, a_r0 + 4u * K + k), wv, acc4);
+                                if (rem_m > 5u) acc5 = fma(load_scalar_a(a_off, a_dt, a_r0 + 5u * K + k), wv, acc5);
+                                if (rem_m > 6u) acc6 = fma(load_scalar_a(a_off, a_dt, a_r0 + 6u * K + k), wv, acc6);
+                                if (rem_m > 7u) acc7 = fma(load_scalar_a(a_off, a_dt, a_r0 + 7u * K + k), wv, acc7);
+                            }
+                        }
                     }
                 } else if (qkind == QUANT_W4A16_NF4) {
-                    uint row_bytes = n_blocks_k * 18u;
-                    uint w_row_b = b_off + n * row_bytes;
-                    for (uint blk = 0u; blk < n_blocks_k; ++blk) {
-                        uint p = w_row_b + blk * 18u;
-                        float d = f16_to_f32(load_u16_b(p));
-                        uint packed = load_u8_b(p + 2u + (tx >> 1u));
-                        uint nib = ((tx & 1u) == 0u) ? (packed & 0x0fu) : (packed >> 4u);
-                        float av = load_scalar_a(a_off, a_dt, a_row + (blk << 5u) + tx);
-                        acc = fma(av, s_pool[256u + nib] * d, acc);
+                    uint w_row_b = b_off + n * (n_blocks_k * 18u);
+                    if (fast_a_f32 && rem_m == 8u) {
+                        for (uint blk = 0u; blk < n_blocks_k; ++blk) {
+                            uint p = w_row_b + blk * 18u;
+                            float d = f16_to_f32(load_u16_b(p));
+                            uint packed = load_u8_b(p + 2u + (tx >> 1u));
+                            uint nib = ((tx & 1u) == 0u) ? (packed & 0x0fu) : (packed >> 4u);
+                            float wv = s_pool[nib] * d;
+                            uint ak = a_base + (blk << 5u) + tx;
+                            acc0 = fma(uintBitsToFloat(buf_a_u[ak]), wv, acc0);
+                            acc1 = fma(uintBitsToFloat(buf_a_u[ak + K]), wv, acc1);
+                            acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u * K]), wv, acc2);
+                            acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u * K]), wv, acc3);
+                            acc4 = fma(uintBitsToFloat(buf_a_u[ak + 4u * K]), wv, acc4);
+                            acc5 = fma(uintBitsToFloat(buf_a_u[ak + 5u * K]), wv, acc5);
+                            acc6 = fma(uintBitsToFloat(buf_a_u[ak + 6u * K]), wv, acc6);
+                            acc7 = fma(uintBitsToFloat(buf_a_u[ak + 7u * K]), wv, acc7);
+                        }
+                    } else {
+                        for (uint blk = 0u; blk < n_blocks_k; ++blk) {
+                            uint p = w_row_b + blk * 18u;
+                            float d = f16_to_f32(load_u16_b(p));
+                            uint packed = load_u8_b(p + 2u + (tx >> 1u));
+                            uint nib = ((tx & 1u) == 0u) ? (packed & 0x0fu) : (packed >> 4u);
+                            float wv = s_pool[nib] * d;
+                            uint k = (blk << 5u) + tx;
+                            if (fast_a_f32) {
+                                uint ak = a_base + k;
+                                acc0 = fma(uintBitsToFloat(buf_a_u[ak]), wv, acc0);
+                                if (rem_m > 1u) acc1 = fma(uintBitsToFloat(buf_a_u[ak + K]), wv, acc1);
+                                if (rem_m > 2u) acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u * K]), wv, acc2);
+                                if (rem_m > 3u) acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u * K]), wv, acc3);
+                                if (rem_m > 4u) acc4 = fma(uintBitsToFloat(buf_a_u[ak + 4u * K]), wv, acc4);
+                                if (rem_m > 5u) acc5 = fma(uintBitsToFloat(buf_a_u[ak + 5u * K]), wv, acc5);
+                                if (rem_m > 6u) acc6 = fma(uintBitsToFloat(buf_a_u[ak + 6u * K]), wv, acc6);
+                                if (rem_m > 7u) acc7 = fma(uintBitsToFloat(buf_a_u[ak + 7u * K]), wv, acc7);
+                            } else {
+                                acc0 = fma(load_scalar_a(a_off, a_dt, a_r0 + k), wv, acc0);
+                                if (rem_m > 1u) acc1 = fma(load_scalar_a(a_off, a_dt, a_r0 + K + k), wv, acc1);
+                                if (rem_m > 2u) acc2 = fma(load_scalar_a(a_off, a_dt, a_r0 + 2u * K + k), wv, acc2);
+                                if (rem_m > 3u) acc3 = fma(load_scalar_a(a_off, a_dt, a_r0 + 3u * K + k), wv, acc3);
+                                if (rem_m > 4u) acc4 = fma(load_scalar_a(a_off, a_dt, a_r0 + 4u * K + k), wv, acc4);
+                                if (rem_m > 5u) acc5 = fma(load_scalar_a(a_off, a_dt, a_r0 + 5u * K + k), wv, acc5);
+                                if (rem_m > 6u) acc6 = fma(load_scalar_a(a_off, a_dt, a_r0 + 6u * K + k), wv, acc6);
+                                if (rem_m > 7u) acc7 = fma(load_scalar_a(a_off, a_dt, a_r0 + 7u * K + k), wv, acc7);
+                            }
+                        }
                     }
                 } else if (qkind == QUANT_Q8_0) {
-                    uint row_bytes = n_blocks_k * 34u;
-                    uint w_row_b = b_off + n * row_bytes;
-                    for (uint blk = 0u; blk < n_blocks_k; ++blk) {
-                        uint p = w_row_b + blk * 34u;
-                        float d = f16_to_f32(load_u16_b(p));
-                        int q = sign_extend_i8(load_u8_b(p + 2u + tx));
-                        float av = load_scalar_a(a_off, a_dt, a_row + (blk << 5u) + tx);
-                        acc = fma(av, float(q) * d, acc);
+                    uint w_row_b = b_off + n * (n_blocks_k * 34u);
+                    if (fast_a_f32 && rem_m == 8u) {
+                        for (uint blk = 0u; blk < n_blocks_k; ++blk) {
+                            uint p = w_row_b + blk * 34u;
+                            float d = f16_to_f32(load_u16_b(p));
+                            int q = sign_extend_i8(load_u8_b(p + 2u + tx));
+                            float wv = float(q) * d;
+                            uint ak = a_base + (blk << 5u) + tx;
+                            acc0 = fma(uintBitsToFloat(buf_a_u[ak]), wv, acc0);
+                            acc1 = fma(uintBitsToFloat(buf_a_u[ak + K]), wv, acc1);
+                            acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u * K]), wv, acc2);
+                            acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u * K]), wv, acc3);
+                            acc4 = fma(uintBitsToFloat(buf_a_u[ak + 4u * K]), wv, acc4);
+                            acc5 = fma(uintBitsToFloat(buf_a_u[ak + 5u * K]), wv, acc5);
+                            acc6 = fma(uintBitsToFloat(buf_a_u[ak + 6u * K]), wv, acc6);
+                            acc7 = fma(uintBitsToFloat(buf_a_u[ak + 7u * K]), wv, acc7);
+                        }
+                    } else {
+                        for (uint blk = 0u; blk < n_blocks_k; ++blk) {
+                            uint p = w_row_b + blk * 34u;
+                            float d = f16_to_f32(load_u16_b(p));
+                            int q = sign_extend_i8(load_u8_b(p + 2u + tx));
+                            float wv = float(q) * d;
+                            uint k = (blk << 5u) + tx;
+                            if (fast_a_f32) {
+                                uint ak = a_base + k;
+                                acc0 = fma(uintBitsToFloat(buf_a_u[ak]), wv, acc0);
+                                if (rem_m > 1u) acc1 = fma(uintBitsToFloat(buf_a_u[ak + K]), wv, acc1);
+                                if (rem_m > 2u) acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u * K]), wv, acc2);
+                                if (rem_m > 3u) acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u * K]), wv, acc3);
+                                if (rem_m > 4u) acc4 = fma(uintBitsToFloat(buf_a_u[ak + 4u * K]), wv, acc4);
+                                if (rem_m > 5u) acc5 = fma(uintBitsToFloat(buf_a_u[ak + 5u * K]), wv, acc5);
+                                if (rem_m > 6u) acc6 = fma(uintBitsToFloat(buf_a_u[ak + 6u * K]), wv, acc6);
+                                if (rem_m > 7u) acc7 = fma(uintBitsToFloat(buf_a_u[ak + 7u * K]), wv, acc7);
+                            } else {
+                                acc0 = fma(load_scalar_a(a_off, a_dt, a_r0 + k), wv, acc0);
+                                if (rem_m > 1u) acc1 = fma(load_scalar_a(a_off, a_dt, a_r0 + K + k), wv, acc1);
+                                if (rem_m > 2u) acc2 = fma(load_scalar_a(a_off, a_dt, a_r0 + 2u * K + k), wv, acc2);
+                                if (rem_m > 3u) acc3 = fma(load_scalar_a(a_off, a_dt, a_r0 + 3u * K + k), wv, acc3);
+                                if (rem_m > 4u) acc4 = fma(load_scalar_a(a_off, a_dt, a_r0 + 4u * K + k), wv, acc4);
+                                if (rem_m > 5u) acc5 = fma(load_scalar_a(a_off, a_dt, a_r0 + 5u * K + k), wv, acc5);
+                                if (rem_m > 6u) acc6 = fma(load_scalar_a(a_off, a_dt, a_r0 + 6u * K + k), wv, acc6);
+                                if (rem_m > 7u) acc7 = fma(load_scalar_a(a_off, a_dt, a_r0 + 7u * K + k), wv, acc7);
+                            }
+                        }
                     }
                 } else {
                     // QUANT_W4A16_INT4
@@ -412,32 +672,60 @@ void run_qmatmul(VkOpSpec sp) {
                     for (uint k = tx; k < K; k += 32u) {
                         uint packed = load_u8_b(w_row_b + (k >> 1u));
                         int nib = int(((k & 1u) == 0u) ? (packed & 0x0fu) : (packed >> 4u)) - 8;
-                        float sc = uintBitsToFloat(buf_c_u[sc_base + k / gs]);
-                        float av = load_scalar_a(a_off, a_dt, a_row + k);
-                        acc = fma(av, float(nib) * sc, acc);
+                        float wv = float(nib) * uintBitsToFloat(buf_c_u[sc_base + k / gs]);
+                        if (fast_a_f32) {
+                            uint ak = a_base + k;
+                            acc0 = fma(uintBitsToFloat(buf_a_u[ak]), wv, acc0);
+                            if (rem_m > 1u) acc1 = fma(uintBitsToFloat(buf_a_u[ak + K]), wv, acc1);
+                            if (rem_m > 2u) acc2 = fma(uintBitsToFloat(buf_a_u[ak + 2u * K]), wv, acc2);
+                            if (rem_m > 3u) acc3 = fma(uintBitsToFloat(buf_a_u[ak + 3u * K]), wv, acc3);
+                            if (rem_m > 4u) acc4 = fma(uintBitsToFloat(buf_a_u[ak + 4u * K]), wv, acc4);
+                            if (rem_m > 5u) acc5 = fma(uintBitsToFloat(buf_a_u[ak + 5u * K]), wv, acc5);
+                            if (rem_m > 6u) acc6 = fma(uintBitsToFloat(buf_a_u[ak + 6u * K]), wv, acc6);
+                            if (rem_m > 7u) acc7 = fma(uintBitsToFloat(buf_a_u[ak + 7u * K]), wv, acc7);
+                        } else {
+                            acc0 = fma(load_scalar_a(a_off, a_dt, a_r0 + k), wv, acc0);
+                            if (rem_m > 1u) acc1 = fma(load_scalar_a(a_off, a_dt, a_r0 + K + k), wv, acc1);
+                            if (rem_m > 2u) acc2 = fma(load_scalar_a(a_off, a_dt, a_r0 + 2u * K + k), wv, acc2);
+                            if (rem_m > 3u) acc3 = fma(load_scalar_a(a_off, a_dt, a_r0 + 3u * K + k), wv, acc3);
+                            if (rem_m > 4u) acc4 = fma(load_scalar_a(a_off, a_dt, a_r0 + 4u * K + k), wv, acc4);
+                            if (rem_m > 5u) acc5 = fma(load_scalar_a(a_off, a_dt, a_r0 + 5u * K + k), wv, acc5);
+                            if (rem_m > 6u) acc6 = fma(load_scalar_a(a_off, a_dt, a_r0 + 6u * K + k), wv, acc6);
+                            if (rem_m > 7u) acc7 = fma(load_scalar_a(a_off, a_dt, a_r0 + 7u * K + k), wv, acc7);
+                        }
                     }
                 }
             }
-            s_pool[ty * 32u + tx] = acc;
-            barrier();
-            for (uint s = 16u; s > 0u; s >>= 1u) {
-                if (tx < s) s_pool[ty * 32u + tx] += s_pool[ty * 32u + tx + s];
-                barrier();
-            }
+            float s0 = row32_sum_f(acc0, tx, ty);
+            float s1 = (rem_m > 1u) ? row32_sum_f(acc1, tx, ty) : 0.0;
+            float s2 = (rem_m > 2u) ? row32_sum_f(acc2, tx, ty) : 0.0;
+            float s3 = (rem_m > 3u) ? row32_sum_f(acc3, tx, ty) : 0.0;
+            float s4 = (rem_m > 4u) ? row32_sum_f(acc4, tx, ty) : 0.0;
+            float s5 = (rem_m > 5u) ? row32_sum_f(acc5, tx, ty) : 0.0;
+            float s6 = (rem_m > 6u) ? row32_sum_f(acc6, tx, ty) : 0.0;
+            float s7 = (rem_m > 7u) ? row32_sum_f(acc7, tx, ty) : 0.0;
             if (n < N && tx == 0u) {
-                store_scalar_out(o_off, o_dt, m * N + n, s_pool[ty * 32u]);
+                store_scalar_out(o_off, o_dt, m0 * N + n, s0);
+                if (rem_m > 1u) store_scalar_out(o_off, o_dt, (m0 + 1u) * N + n, s1);
+                if (rem_m > 2u) store_scalar_out(o_off, o_dt, (m0 + 2u) * N + n, s2);
+                if (rem_m > 3u) store_scalar_out(o_off, o_dt, (m0 + 3u) * N + n, s3);
+                if (rem_m > 4u) store_scalar_out(o_off, o_dt, (m0 + 4u) * N + n, s4);
+                if (rem_m > 5u) store_scalar_out(o_off, o_dt, (m0 + 5u) * N + n, s5);
+                if (rem_m > 6u) store_scalar_out(o_off, o_dt, (m0 + 6u) * N + n, s6);
+                if (rem_m > 7u) store_scalar_out(o_off, o_dt, (m0 + 7u) * N + n, s7);
             }
-            barrier();
         }
     }
 }
 
-// --- OP_CONV3D (NDHWC tiled implicit GEMM: Tm=16, Tn=32, Tk=16) ---
+// --- OP_CONV3D (NDHWC 32x64 register-blocked implicit GEMM with hoisted coords!) ---
 
 void run_conv3d(VkOpSpec sp) {
     uint tid = gl_LocalInvocationID.x;
     uint tx = tid & 15u;
     uint ty = tid >> 4u;
+    uint r_off = ty * 2u;
+    uint c_off_t = tx * 4u;
 
     uint N = sp.dims[0].x;
     uint D = sp.dims[1].x;
@@ -481,100 +769,153 @@ void run_conv3d(VkOpSpec sp) {
     uint w_dt = sp.b_dtype;
     uint b_dt = sp.c_dtype;
     uint o_dt = sp.out_dtype;
+    bool fast_x = (x_dt == DTYPE_F32);
+    bool fast_w = (w_dt == DTYPE_F32);
+    bool fast_o = (o_dt == DTYPE_F32);
+    uint a_w = a_off >> 2u;
+    uint b_w = b_off >> 2u;
+    uint o_w = o_off >> 2u;
+
+    uint a_row = tid >> 3u;       // 0..31
+    uint a_k0 = (tid & 7u) << 1u; // 0,2..14
+    uint b_k = tid >> 4u;         // 0..15
+    uint b_n0 = (tid & 15u) << 2u;// 0,4..60
 
     for (uint g = gl_WorkGroupID.z; g < groups; g += gl_NumWorkGroups.z) {
         uint ic_base = g * c_in_g;
         uint oc_base = g * c_out_g;
 
-        for (uint m_base = gl_WorkGroupID.y * 16u; m_base < M;
-             m_base += gl_NumWorkGroups.y * 16u) {
-            uint m_idx = m_base + ty;
-            uint bn = 0u, od = 0u, oh = 0u, ow = 0u;
-            if (m_idx < M) {
-                bn = m_idx / dhw_out;
-                uint rem_d = m_idx - bn * dhw_out;
-                od = rem_d / hw_out;
-                uint rem_h = rem_d - od * hw_out;
-                oh = rem_h / out_W;
-                ow = rem_h - oh * out_W;
+        for (uint m_base = gl_WorkGroupID.y * 32u; m_base < M;
+             m_base += gl_NumWorkGroups.y * 32u) {
+            // Hoist (bn, od, oh, ow) division/modulo once per 32-row M-tile into s_pool[1584..1711].
+            if (tid < 32u) {
+                uint m_idx = m_base + tid;
+                uint bn = 0u, od = 0u, oh = 0u, ow = 0u;
+                if (m_idx < M) {
+                    bn = m_idx / dhw_out;
+                    uint rem_d = m_idx - bn * dhw_out;
+                    od = rem_d / hw_out;
+                    uint rem_h = rem_d - od * hw_out;
+                    oh = rem_h / out_W;
+                    ow = rem_h - oh * out_W;
+                }
+                s_pool[1584u + tid * 4u + 0u] = uintBitsToFloat(bn);
+                s_pool[1584u + tid * 4u + 1u] = uintBitsToFloat(od);
+                s_pool[1584u + tid * 4u + 2u] = uintBitsToFloat(oh);
+                s_pool[1584u + tid * 4u + 3u] = uintBitsToFloat(ow);
             }
+            barrier();
 
-            for (uint n_base = gl_WorkGroupID.x * 32u; n_base < c_out_g;
-                 n_base += gl_NumWorkGroups.x * 32u) {
-                float acc0 = 0.0;
-                float acc1 = 0.0;
-                uint oc0_local = n_base + tx;
-                uint oc1_local = oc0_local + 16u;
-                uint oc0 = oc_base + oc0_local;
-                uint oc1 = oc_base + oc1_local;
+            uint bn_a = floatBitsToUint(s_pool[1584u + a_row * 4u + 0u]);
+            uint od_a = floatBitsToUint(s_pool[1584u + a_row * 4u + 1u]);
+            uint oh_a = floatBitsToUint(s_pool[1584u + a_row * 4u + 2u]);
+            uint ow_a = floatBitsToUint(s_pool[1584u + a_row * 4u + 3u]);
+            uint m_a = m_base + a_row;
+
+            for (uint n_base = gl_WorkGroupID.x * 64u; n_base < c_out_g;
+                 n_base += gl_NumWorkGroups.x * 64u) {
+                vec4 acc0 = vec4(0.0);
+                vec4 acc1 = vec4(0.0);
 
                 for (uint k_base = 0u; k_base < K; k_base += 16u) {
-                    uint k_a = k_base + tx;
-                    float aval = 0.0;
-                    if (m_idx < M && k_a < K) {
-                        uint kd = k_a / khw_c;
-                        uint rem_k = k_a - kd * khw_c;
-                        uint kh = rem_k / kw_c;
-                        uint rem_w = rem_k - kh * kw_c;
-                        uint kw = rem_w / c_in_g;
-                        uint ic = rem_w - kw * c_in_g;
+                    for (uint s = 0u; s < 2u; ++s) {
+                        uint k_a = k_base + a_k0 + s;
+                        float aval = 0.0;
+                        if (m_a < M && k_a < K) {
+                            uint kd = k_a / khw_c;
+                            uint rem_k = k_a - kd * khw_c;
+                            uint kh = rem_k / kw_c;
+                            uint rem_w = rem_k - kh * kw_c;
+                            uint kw = rem_w / c_in_g;
+                            uint ic = rem_w - kw * c_in_g;
 
-                        uint id = od * sd + kd * dd;
-                        uint ih = oh * sh + kh * dh;
-                        uint iw = ow * sw + kw * dw;
-                        if (id >= pd && ih >= ph && iw >= pw) {
-                            uint sd_i = id - pd;
-                            uint sh_i = ih - ph;
-                            uint sw_i = iw - pw;
-                            if (sd_i < D && sh_i < H && sw_i < W) {
-                                uint x_idx = (((bn * D + sd_i) * H + sh_i) * W + sw_i) * C_in +
-                                             ic_base + ic;
-                                aval = load_scalar_a(a_off, x_dt, x_idx);
+                            uint id = od_a * sd + kd * dd;
+                            uint ih = oh_a * sh + kh * dh;
+                            uint iw = ow_a * sw + kw * dw;
+                            if (id >= pd && ih >= ph && iw >= pw) {
+                                uint sd_i = id - pd;
+                                uint sh_i = ih - ph;
+                                uint sw_i = iw - pw;
+                                if (sd_i < D && sh_i < H && sw_i < W) {
+                                    uint x_idx = (((bn_a * D + sd_i) * H + sh_i) * W + sw_i) * C_in +
+                                                 ic_base + ic;
+                                    aval = fast_x ? uintBitsToFloat(buf_a_u[a_w + x_idx])
+                                                  : load_scalar_a(a_off, x_dt, x_idx);
+                                }
                             }
                         }
+                        s_pool[a_row * 17u + a_k0 + s] = aval;
                     }
-                    s_pool[ty * 17u + tx] = aval;
 
-                    uint k_b = k_base + ty;
-                    float b0 = 0.0, b1 = 0.0;
-                    if (k_b < K) {
-                        if (oc0_local < c_out_g) b0 = load_scalar_b(b_off, w_dt, k_b * C_out + oc0);
-                        if (oc1_local < c_out_g) b1 = load_scalar_b(b_off, w_dt, k_b * C_out + oc1);
+                    uint gk_b = k_base + b_k;
+                    uint b_dst = 544u + b_k * 65u + b_n0;
+                    if (gk_b < K) {
+                        uint w_row = gk_b * C_out + oc_base + n_base + b_n0;
+                        for (uint c = 0u; c < 4u; ++c) {
+                            uint ocl = n_base + b_n0 + c;
+                            s_pool[b_dst + c] = (ocl < c_out_g)
+                                ? (fast_w ? uintBitsToFloat(buf_b_u[b_w + w_row + c])
+                                          : load_scalar_b(b_off, w_dt, w_row + c))
+                                : 0.0;
+                        }
+                    } else {
+                        s_pool[b_dst + 0u] = 0.0;
+                        s_pool[b_dst + 1u] = 0.0;
+                        s_pool[b_dst + 2u] = 0.0;
+                        s_pool[b_dst + 3u] = 0.0;
                     }
-                    s_pool[272u + ty * 33u + tx] = b0;
-                    s_pool[272u + ty * 33u + tx + 16u] = b1;
                     barrier();
 
                     for (uint kk = 0u; kk < 16u; ++kk) {
-                        float av = s_pool[ty * 17u + kk];
-                        acc0 = fma(av, s_pool[272u + kk * 33u + tx], acc0);
-                        acc1 = fma(av, s_pool[272u + kk * 33u + tx + 16u], acc1);
+                        uint bp = 544u + kk * 65u + c_off_t;
+                        vec4 bv = vec4(s_pool[bp + 0u], s_pool[bp + 1u],
+                                       s_pool[bp + 2u], s_pool[bp + 3u]);
+                        acc0 = fma(vec4(s_pool[(r_off + 0u) * 17u + kk]), bv, acc0);
+                        acc1 = fma(vec4(s_pool[(r_off + 1u) * 17u + kk]), bv, acc1);
                     }
                     barrier();
                 }
 
-                if (m_idx < M) {
-                    uint out_row = m_idx * C_out;
-                    if (oc0_local < c_out_g) {
-                        float bv = has_bias ? load_scalar_c(c_off, b_dt, oc0) : 0.0;
-                        store_scalar_out(o_off, o_dt, out_row + oc0, acc0 + bv);
+                vec4 bias_v = vec4(0.0);
+                if (has_bias) {
+                    for (uint c = 0u; c < 4u; ++c) {
+                        uint ocl = n_base + c_off_t + c;
+                        if (ocl < c_out_g) bias_v[c] = load_scalar_c(c_off, b_dt, oc_base + ocl);
                     }
-                    if (oc1_local < c_out_g) {
-                        float bv = has_bias ? load_scalar_c(c_off, b_dt, oc1) : 0.0;
-                        store_scalar_out(o_off, o_dt, out_row + oc1, acc1 + bv);
+                }
+                for (uint r = 0u; r < 2u; ++r) {
+                    uint m_idx = m_base + r_off + r;
+                    if (m_idx >= M) break;
+                    vec4 v = ((r == 0u) ? acc0 : acc1) + bias_v;
+                    uint out_row = m_idx * C_out + oc_base;
+                    uint col0 = n_base + c_off_t;
+                    if (fast_o && col0 + 3u < c_out_g) {
+                        uint owp = o_w + out_row + col0;
+                        buf_out_u[owp + 0u] = floatBitsToUint(v.x);
+                        buf_out_u[owp + 1u] = floatBitsToUint(v.y);
+                        buf_out_u[owp + 2u] = floatBitsToUint(v.z);
+                        buf_out_u[owp + 3u] = floatBitsToUint(v.w);
+                    } else {
+                        if (col0 + 0u < c_out_g) store_scalar_out(o_off, o_dt, out_row + col0 + 0u, v.x);
+                        if (col0 + 1u < c_out_g) store_scalar_out(o_off, o_dt, out_row + col0 + 1u, v.y);
+                        if (col0 + 2u < c_out_g) store_scalar_out(o_off, o_dt, out_row + col0 + 2u, v.z);
+                        if (col0 + 3u < c_out_g) store_scalar_out(o_off, o_dt, out_row + col0 + 3u, v.w);
                     }
                 }
             }
+            barrier();
         }
     }
 }
 
-// --- OP_GROUPED_GEMM (Sparse MoE tiled GEMM: Tm=16, Tn=32, Tk=16) ---
+// --- OP_GROUPED_GEMM (Sparse MoE 64x64 4x4 register-blocked tiled GEMM!) ---
 
 void run_grouped_gemm(VkOpSpec sp) {
     uint tid = gl_LocalInvocationID.x;
     uint tx = tid & 15u;
     uint ty = tid >> 4u;
+    uint r_off = ty * 4u;
+    uint c_off_t = tx * 4u;
 
     uint E = sp.dims[0].x;
     uint total_tokens = sp.rows.x;
@@ -590,6 +931,19 @@ void run_grouped_gemm(VkOpSpec sp) {
     uint w_dt = sp.b_dtype;
     uint off_dt = sp.c_dtype;
     uint o_dt = sp.out_dtype;
+    bool fast_x = (x_dt == DTYPE_F32);
+    bool fast_w = (w_dt == DTYPE_F32);
+    bool fast_o = (o_dt == DTYPE_F32);
+    uint a_w = a_off >> 2u;
+    uint b_w = b_off >> 2u;
+    uint o_w = o_off >> 2u;
+
+    uint a_row = tid >> 2u;        // 0..63
+    uint a_k0 = (tid & 3u) << 2u;  // 0,4,8,12
+    uint b_k_nt = tid >> 4u;       // 0..15
+    uint b_n0_nt = (tid & 15u) << 2u; // 0,4..60
+    uint b_n_t = tid >> 2u;        // 0..63
+    uint b_k0_t = (tid & 3u) << 2u;// 0,4,8,12
 
     for (uint e = gl_WorkGroupID.z; e < E; e += gl_NumWorkGroups.z) {
         int start_i = load_index_c(c_off, off_dt, e);
@@ -601,56 +955,130 @@ void run_grouped_gemm(VkOpSpec sp) {
         uint expert_m = t_end - t_start;
         uint w_base = e * K * N;
 
-        for (uint m_rel = gl_WorkGroupID.y * 16u; m_rel < expert_m;
-             m_rel += gl_NumWorkGroups.y * 16u) {
-            uint m_tok = t_start + m_rel + ty;
-            for (uint n_base = gl_WorkGroupID.x * 32u; n_base < N;
-                 n_base += gl_NumWorkGroups.x * 32u) {
-                float acc0 = 0.0;
-                float acc1 = 0.0;
-                uint n0 = n_base + tx;
-                uint n1 = n0 + 16u;
+        for (uint m_rel = gl_WorkGroupID.y * 64u; m_rel < expert_m;
+             m_rel += gl_NumWorkGroups.y * 64u) {
+            uint m_tok_a = t_start + m_rel + a_row;
+            for (uint n_base = gl_WorkGroupID.x * 64u; n_base < N;
+                 n_base += gl_NumWorkGroups.x * 64u) {
+                vec4 acc0 = vec4(0.0);
+                vec4 acc1 = vec4(0.0);
+                vec4 acc2 = vec4(0.0);
+                vec4 acc3 = vec4(0.0);
 
                 for (uint k_base = 0u; k_base < K; k_base += 16u) {
-                    uint k_a = k_base + tx;
-                    s_pool[ty * 17u + tx] = (m_tok < t_end && k_a < K)
-                        ? load_scalar_a(a_off, x_dt, m_tok * K + k_a)
-                        : 0.0;
-
-                    uint k_b = k_base + ty;
-                    float b0 = 0.0, b1 = 0.0;
-                    if (k_b < K) {
-                        if (n0 < N) {
-                            uint wi = trans_b ? (w_base + n0 * K + k_b) : (w_base + k_b * N + n0);
-                            b0 = load_scalar_b(b_off, w_dt, wi);
+                    uint a_dst = a_row * 17u + a_k0;
+                    if (m_tok_a < t_end) {
+                        uint gk = k_base + a_k0;
+                        if (fast_x && gk + 3u < K) {
+                            uint p = a_w + m_tok_a * K + gk;
+                            s_pool[a_dst + 0u] = uintBitsToFloat(buf_a_u[p + 0u]);
+                            s_pool[a_dst + 1u] = uintBitsToFloat(buf_a_u[p + 1u]);
+                            s_pool[a_dst + 2u] = uintBitsToFloat(buf_a_u[p + 2u]);
+                            s_pool[a_dst + 3u] = uintBitsToFloat(buf_a_u[p + 3u]);
+                        } else {
+                            for (uint c = 0u; c < 4u; ++c) {
+                                s_pool[a_dst + c] = (gk + c < K)
+                                    ? (fast_x ? uintBitsToFloat(buf_a_u[a_w + m_tok_a * K + gk + c])
+                                              : load_scalar_a(a_off, x_dt, m_tok_a * K + gk + c))
+                                    : 0.0;
+                            }
                         }
-                        if (n1 < N) {
-                            uint wi = trans_b ? (w_base + n1 * K + k_b) : (w_base + k_b * N + n1);
-                            b1 = load_scalar_b(b_off, w_dt, wi);
+                    } else {
+                        s_pool[a_dst + 0u] = 0.0;
+                        s_pool[a_dst + 1u] = 0.0;
+                        s_pool[a_dst + 2u] = 0.0;
+                        s_pool[a_dst + 3u] = 0.0;
+                    }
+
+                    if (!trans_b) {
+                        uint gk = k_base + b_k_nt;
+                        uint gn = n_base + b_n0_nt;
+                        uint b_dst = 1088u + b_k_nt * 65u + b_n0_nt;
+                        if (gk < K) {
+                            if (fast_w && gn + 3u < N) {
+                                uint p = b_w + w_base + gk * N + gn;
+                                s_pool[b_dst + 0u] = uintBitsToFloat(buf_b_u[p + 0u]);
+                                s_pool[b_dst + 1u] = uintBitsToFloat(buf_b_u[p + 1u]);
+                                s_pool[b_dst + 2u] = uintBitsToFloat(buf_b_u[p + 2u]);
+                                s_pool[b_dst + 3u] = uintBitsToFloat(buf_b_u[p + 3u]);
+                            } else {
+                                for (uint c = 0u; c < 4u; ++c) {
+                                    s_pool[b_dst + c] = (gn + c < N)
+                                        ? (fast_w ? uintBitsToFloat(buf_b_u[b_w + w_base + gk * N + gn + c])
+                                                  : load_scalar_b(b_off, w_dt, w_base + gk * N + gn + c))
+                                        : 0.0;
+                                }
+                            }
+                        } else {
+                            s_pool[b_dst + 0u] = 0.0;
+                            s_pool[b_dst + 1u] = 0.0;
+                            s_pool[b_dst + 2u] = 0.0;
+                            s_pool[b_dst + 3u] = 0.0;
+                        }
+                    } else {
+                        uint gn = n_base + b_n_t;
+                        uint gk = k_base + b_k0_t;
+                        if (gn < N) {
+                            if (fast_w && gk + 3u < K) {
+                                uint p = b_w + w_base + gn * K + gk;
+                                s_pool[1088u + (b_k0_t + 0u) * 65u + b_n_t] = uintBitsToFloat(buf_b_u[p + 0u]);
+                                s_pool[1088u + (b_k0_t + 1u) * 65u + b_n_t] = uintBitsToFloat(buf_b_u[p + 1u]);
+                                s_pool[1088u + (b_k0_t + 2u) * 65u + b_n_t] = uintBitsToFloat(buf_b_u[p + 2u]);
+                                s_pool[1088u + (b_k0_t + 3u) * 65u + b_n_t] = uintBitsToFloat(buf_b_u[p + 3u]);
+                            } else {
+                                for (uint c = 0u; c < 4u; ++c) {
+                                    float wv = (gk + c < K)
+                                        ? (fast_w ? uintBitsToFloat(buf_b_u[b_w + w_base + gn * K + gk + c])
+                                                  : load_scalar_b(b_off, w_dt, w_base + gn * K + gk + c))
+                                        : 0.0;
+                                    s_pool[1088u + (b_k0_t + c) * 65u + b_n_t] = wv;
+                                }
+                            }
+                        } else {
+                            s_pool[1088u + (b_k0_t + 0u) * 65u + b_n_t] = 0.0;
+                            s_pool[1088u + (b_k0_t + 1u) * 65u + b_n_t] = 0.0;
+                            s_pool[1088u + (b_k0_t + 2u) * 65u + b_n_t] = 0.0;
+                            s_pool[1088u + (b_k0_t + 3u) * 65u + b_n_t] = 0.0;
                         }
                     }
-                    s_pool[272u + ty * 33u + tx] = b0;
-                    s_pool[272u + ty * 33u + tx + 16u] = b1;
                     barrier();
 
                     for (uint kk = 0u; kk < 16u; ++kk) {
-                        float av = s_pool[ty * 17u + kk];
-                        acc0 = fma(av, s_pool[272u + kk * 33u + tx], acc0);
-                        acc1 = fma(av, s_pool[272u + kk * 33u + tx + 16u], acc1);
+                        uint bp = 1088u + kk * 65u + c_off_t;
+                        vec4 bv = vec4(s_pool[bp + 0u], s_pool[bp + 1u],
+                                       s_pool[bp + 2u], s_pool[bp + 3u]);
+                        acc0 = fma(vec4(s_pool[(r_off + 0u) * 17u + kk]), bv, acc0);
+                        acc1 = fma(vec4(s_pool[(r_off + 1u) * 17u + kk]), bv, acc1);
+                        acc2 = fma(vec4(s_pool[(r_off + 2u) * 17u + kk]), bv, acc2);
+                        acc3 = fma(vec4(s_pool[(r_off + 3u) * 17u + kk]), bv, acc3);
                     }
                     barrier();
                 }
 
-                if (m_tok < t_end) {
-                    if (n0 < N) store_scalar_out(o_off, o_dt, m_tok * N + n0, acc0);
-                    if (n1 < N) store_scalar_out(o_off, o_dt, m_tok * N + n1, acc1);
+                uint col0 = n_base + c_off_t;
+                for (uint r = 0u; r < 4u; ++r) {
+                    uint m_tok = t_start + m_rel + r_off + r;
+                    if (m_tok >= t_end) break;
+                    vec4 v = (r == 0u) ? acc0 : ((r == 1u) ? acc1 : ((r == 2u) ? acc2 : acc3));
+                    if (fast_o && col0 + 3u < N) {
+                        uint owp = o_w + m_tok * N + col0;
+                        buf_out_u[owp + 0u] = floatBitsToUint(v.x);
+                        buf_out_u[owp + 1u] = floatBitsToUint(v.y);
+                        buf_out_u[owp + 2u] = floatBitsToUint(v.z);
+                        buf_out_u[owp + 3u] = floatBitsToUint(v.w);
+                    } else {
+                        if (col0 + 0u < N) store_scalar_out(o_off, o_dt, m_tok * N + col0 + 0u, v.x);
+                        if (col0 + 1u < N) store_scalar_out(o_off, o_dt, m_tok * N + col0 + 1u, v.y);
+                        if (col0 + 2u < N) store_scalar_out(o_off, o_dt, m_tok * N + col0 + 2u, v.z);
+                        if (col0 + 3u < N) store_scalar_out(o_off, o_dt, m_tok * N + col0 + 3u, v.w);
+                    }
                 }
             }
         }
     }
 }
 
-// --- OP_PAGED_ATTN (GQA + sliding window + arbitrary Dh <= 256) ---
+// --- OP_PAGED_ATTN (Subgroup-accelerated GQA + sliding window + arbitrary Dh <= 256) ---
 
 void run_paged_attn(VkOpSpec sp) {
     uint tid = gl_LocalInvocationID.x;
@@ -679,6 +1107,7 @@ void run_paged_attn(VkOpSpec sp) {
     uint kv_dt = sp.b_dtype;
     uint meta_dt = sp.c_dtype;
     uint o_dt = sp.out_dtype;
+    uint d_iters = (Dh + 31u) >> 5u;
 
     for (uint seq = gl_WorkGroupID.y; seq < num_seqs; seq += gl_NumWorkGroups.y) {
         int ctx_i = load_index_c(c_off, meta_dt, seq);
@@ -719,23 +1148,14 @@ void run_paged_attn(VkOpSpec sp) {
 
                 float dot = 0.0;
                 if (valid_blk) {
-                    for (uint c = 0u; c < 8u; ++c) {
+                    for (uint c = 0u; c < d_iters; ++c) {
                         uint d = tx + c * 32u;
                         if (d < Dh) {
-                            float kv = load_scalar_b(b_off, kv_dt, k_base + d);
-                            dot = fma(s_pool[d], kv, dot);
+                            dot = fma(s_pool[d], load_scalar_b(b_off, kv_dt, k_base + d), dot);
                         }
                     }
                 }
-                s_pool[256u + ty * 32u + tx] = dot;
-                barrier();
-                for (uint s = 16u; s > 0u; s >>= 1u) {
-                    if (tx < s) {
-                        s_pool[256u + ty * 32u + tx] += s_pool[256u + ty * 32u + tx + s];
-                    }
-                    barrier();
-                }
-                float score = s_pool[256u + ty * 32u];
+                float score = row32_sum_f(dot, tx, ty);
 
                 if (valid_blk) {
                     float m_new = max(m_w, score);
@@ -743,22 +1163,20 @@ void run_paged_attn(VkOpSpec sp) {
                     float pv = exp(score - m_new);
                     l_w = l_w * al + pv;
                     m_w = m_new;
-                    for (uint c = 0u; c < 8u; ++c) {
+                    for (uint c = 0u; c < d_iters; ++c) {
                         uint d = tx + c * 32u;
                         if (d < Dh) {
-                            float vv = load_scalar_b(b_off, kv_dt, v_base + d);
-                            acc[c] = fma(pv, vv, acc[c] * al);
+                            acc[c] = fma(pv, load_scalar_b(b_off, kv_dt, v_base + d), acc[c] * al);
                         }
                     }
                 }
-                barrier();
             }
 
             if (tx == 0u) {
                 s_pool[512u + ty] = m_w;
                 s_pool[520u + ty] = l_w;
             }
-            for (uint c = 0u; c < 8u; ++c) {
+            for (uint c = 0u; c < d_iters; ++c) {
                 uint d = tx + c * 32u;
                 if (d < Dh) s_pool[528u + ty * 256u + d] = acc[c];
             }

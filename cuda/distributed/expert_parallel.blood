@@ -593,9 +593,13 @@ priv fn ep_prepare_routing_and_sends(
     let top_k = s.cfg.top_k
 
     // 1. Device-side router gating: x @ W_router -> softmax(axis=1).
-    let x_pad = Vec.filled(s.max_tokens * dim, 0.0f32)
-    for i in 0..x_data.len() { x_pad[i] = x_data[i] }
-    check_status(Native.write(s.router_handle, s.router_x_slot, x_pad))?
+    if tokens == s.max_tokens {
+        check_status(Native.write(s.router_handle, s.router_x_slot, x_data))?
+    } else {
+        let x_pad = Vec.filled(s.max_tokens * dim, 0.0f32)
+        let _ = std.slice.copy_from(mut x_pad.slice_mut(0, x_data.len()), x_data)
+        check_status(Native.write(s.router_handle, s.router_x_slot, x_pad))?
+    }
     check_status(Native.forward(s.router_handle, s.router_plan_count))?
     let probs_pad = read_slot_vec(s.router_handle, s.router_probs_slot, s.max_tokens * e_total)?
 
@@ -608,40 +612,93 @@ priv fn ep_prepare_routing_and_sends(
         pair_assigns.push(move row)
     }
 
-    let row_buf: Vec<EpScoredExpert> = Vec.with_capacity(e_total)
+    let do_norm = s.cfg.norm_topk_prob && top_k > 1 && top_k < e_total
+    let row_buf: Vec<EpScoredExpert> = if top_k > 2 { Vec.with_capacity(e_total) } else { [] }
     for src_r in 0..world {
         let tok_start = (src_r * tokens) / world
         let tok_end = ((src_r + 1) * tokens) / world
         for t in tok_start..tok_end {
-            row_buf.clear()
             let base = t * e_total
-            for e in 0..e_total {
-                row_buf.push(EpScoredExpert { prob: probs_pad[base + e], expert: e })
-            }
-            row_buf.sort_by(ep_cmp_scored_desc)
-
-            let denom: f32 = if s.cfg.norm_topk_prob && top_k > 1 && top_k < e_total {
-                let acc_p: f32 = 0.0
-                for j in 0..top_k { acc_p += row_buf[j].prob }
-                acc_p + 1.0e-9
-            } else {
-                1.0
-            }
-            for j in 0..top_k {
-                let e = row_buf[j].expert
-                let w = if s.cfg.norm_topk_prob && top_k > 1 && top_k < e_total {
-                    row_buf[j].prob / denom
-                } else {
-                    row_buf[j].prob
+            if top_k == 1 {
+                let best_e: u64 = 0
+                let best_p = probs_pad[base]
+                for e in 1..e_total {
+                    let p = probs_pad[base + e]
+                    if p > best_p {
+                        best_p = p
+                        best_e = e
+                    }
                 }
-                selected_counts[e] += 1
-                let dst_r = e / e_local
-                let loc_e = e % e_local
-                pair_assigns[src_r][dst_r].push(EpAssignment {
+                selected_counts[best_e] += 1
+                pair_assigns[src_r][best_e / e_local].push(EpAssignment {
                     token: t,
-                    local_expert: loc_e,
-                    weight: w,
+                    local_expert: best_e % e_local,
+                    weight: best_p,
                 })
+            } else if top_k == 2 {
+                let e0: u64 = 0
+                let p0 = probs_pad[base]
+                let e1: u64 = 1
+                let p1 = probs_pad[base + 1]
+                if p1 > p0 {
+                    let tp = p0
+                    let te = e0
+                    p0 = p1
+                    e0 = e1
+                    p1 = tp
+                    e1 = te
+                }
+                for e in 2..e_total {
+                    let p = probs_pad[base + e]
+                    if p > p0 {
+                        p1 = p0
+                        e1 = e0
+                        p0 = p
+                        e0 = e
+                    } else if p > p1 {
+                        p1 = p
+                        e1 = e
+                    }
+                }
+                let inv_d = if do_norm { 1.0 / (p0 + p1 + 1.0e-9) } else { 1.0 }
+                let w0 = if do_norm { p0 * inv_d } else { p0 }
+                let w1 = if do_norm { p1 * inv_d } else { p1 }
+                selected_counts[e0] += 1
+                selected_counts[e1] += 1
+                pair_assigns[src_r][e0 / e_local].push(EpAssignment {
+                    token: t,
+                    local_expert: e0 % e_local,
+                    weight: w0,
+                })
+                pair_assigns[src_r][e1 / e_local].push(EpAssignment {
+                    token: t,
+                    local_expert: e1 % e_local,
+                    weight: w1,
+                })
+            } else {
+                row_buf.clear()
+                for e in 0..e_total {
+                    row_buf.push(EpScoredExpert { prob: probs_pad[base + e], expert: e })
+                }
+                row_buf.sort_by(ep_cmp_scored_desc)
+
+                let denom: f32 = if do_norm {
+                    let acc_p: f32 = 0.0
+                    for j in 0..top_k { acc_p += row_buf[j].prob }
+                    acc_p + 1.0e-9
+                } else {
+                    1.0
+                }
+                for j in 0..top_k {
+                    let e = row_buf[j].expert
+                    let w = if do_norm { row_buf[j].prob / denom } else { row_buf[j].prob }
+                    selected_counts[e] += 1
+                    pair_assigns[src_r][e / e_local].push(EpAssignment {
+                        token: t,
+                        local_expert: e % e_local,
+                        weight: w,
+                    })
+                }
             }
         }
     }
@@ -672,7 +729,10 @@ priv fn ep_prepare_routing_and_sends(
             for sl in 0..assigns.len() {
                 let tok_off = assigns[sl].token * dim
                 let out_off = dst_base + sl * dim
-                for d in 0..dim { buf[out_off + d] = x_data[tok_off + d] }
+                let _ = std.slice.copy_from(
+                    mut buf.slice_mut(out_off, out_off + dim),
+                    x_data[tok_off..tok_off + dim],
+                )
             }
         }
         rank_sends.push(move buf)
@@ -712,9 +772,10 @@ priv fn ep_stage_local_grouped_inputs(
         }
     }
 
+    let need_tok_exp = s.expert_tok_idx_slot.is_some()
     let x_local = Vec.filled(s.t_cap * dim, 0.0f32)
     let offsets = Vec.filled(e_local + 1, 0i32)
-    let tok_exp = Vec.filled(s.t_cap, 0.0f32)
+    let tok_exp: Vec<f32> = if need_tok_exp { Vec.filled(s.t_cap, 0.0f32) } else { [] }
     let row_map: Vec<EpRecvSource> = []
     let cursor: u64 = 0
     for le in 0..e_local {
@@ -722,8 +783,11 @@ priv fn ep_stage_local_grouped_inputs(
         for item in buckets[le] {
             let src_off = item.src_rank * chunk_floats + item.slot_in_chunk * dim
             let dst_off = cursor * dim
-            for d in 0..dim { x_local[dst_off + d] = recv_buf[src_off + d] }
-            tok_exp[cursor] = le.to_f32()
+            let _ = std.slice.copy_from(
+                mut x_local.slice_mut(dst_off, dst_off + dim),
+                recv_buf[src_off..src_off + dim],
+            )
+            if need_tok_exp { tok_exp[cursor] = le.to_f32() }
             row_map.push(item)
             cursor += 1
         }
@@ -756,7 +820,10 @@ priv fn ep_build_reverse_send(
         let item = row_map[row]
         let src_off = row * dim
         let dst_off = item.src_rank * chunk_floats + item.slot_in_chunk * dim
-        for d in 0..dim { rev[dst_off + d] = y_local[src_off + d] }
+        let _ = std.slice.copy_from(
+            mut rev.slice_mut(dst_off, dst_off + dim),
+            y_local.view_of()[src_off..src_off + dim],
+        )
     }
     rev
 }
@@ -788,7 +855,9 @@ priv fn ep_combine_outputs(
         }
     }
 
-    let out_f32 = Vec.from_fn(prep.tokens * dim) { i => acc[i].to_f32() }
+    let total = prep.tokens * dim
+    let out_f32: Vec<f32> = Vec.with_capacity(total)
+    for i in 0..total { out_f32.push(acc[i].to_f32()) }
     let out_tensor = heme.Tensor.from_vec(prep.orig_shape, move out_f32)?
     let stats = EpMoeStats {
         num_tokens: prep.tokens,
