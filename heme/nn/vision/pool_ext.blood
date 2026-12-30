@@ -1,0 +1,867 @@
+/// Extended pooling layers: `count_include_pad`, `ceil_mode`, `return_indices`,
+/// `MaxUnpool1d`/`2d`/`3d`, `AdaptiveAvgPool1d`/`3d`, `AdaptiveMaxPool1d`/`3d`, and `LPPool1d`/`2d`.
+namespace heme
+
+/// Extended pooling options supporting `count_include_pad`, `ceil_mode`, and `divisor_override`.
+@derive(Copy, Eq, Show)
+pub struct PoolExOptions {
+    pub count_include_pad: bool = true
+    pub ceil_mode: bool = false
+    pub divisor_override: Option<u64> = .None
+}
+
+priv fn vpool_ceil_axis(
+    in_len: u64,
+    kernel: u64,
+    stride: u64,
+    padding: u64,
+    dilation: u64,
+    ceil_mode: bool,
+) -> (u64, u64) fails { Error } {
+    if in_len == 0 || kernel == 0 || stride == 0 || dilation == 0 {
+        fail .InvalidHyperparameter
+    }
+    let eff_k = (kernel - 1) * dilation + 1
+    let padded = in_len + 2 * padding
+    if !ceil_mode {
+        if padded < eff_k { fail .IncompatibleShapes }
+        return ((padded - eff_k) / stride + 1, 0)
+    }
+    let out_len = if padded <= eff_k {
+        1u64
+    } else {
+        (padded - eff_k + stride - 1) / stride + 1
+    }
+    // PyTorch ceil_mode rule: drop last window if it starts entirely inside the right padding.
+    while out_len > 1 && (out_len - 1) * stride >= in_len + padding {
+        out_len -= 1
+    }
+    let needed = (out_len - 1) * stride + eff_k
+    let extra_right = if needed > padded { needed - padded } else { 0 }
+    (out_len, extra_right)
+}
+
+// --- Extended AvgPool1d / 2d / 3d (count_include_pad, ceil_mode, divisor_override) ---
+
+/// Differentiable NHWC 2D average pooling supporting `count_include_pad`, `ceil_mode`, and `divisor_override`.
+pub fn Graph.avg_pool2d_ex(
+    mut g: Graph,
+    x: Node,
+    window: Window,
+    options: PoolExOptions,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if shape.len() != 4 { fail .RankMismatch { expected: 4, actual: shape.len() } }
+    if options.divisor_override is .Some(d) {
+        if d == 0 { fail .InvalidHyperparameter }
+    }
+    let n = shape[0]
+    let in_h = shape[1]
+    let in_w = shape[2]
+    let c = shape[3]
+    let kh = window.height
+    let kw = window.width
+    let sh = window.stride
+    let sw = window.effective_stride_w()
+    let ph = window.padding_h()
+    let pw = window.effective_padding_w()
+    let dh = window.effective_dilation_h()
+    let dw = window.effective_dilation_w()
+    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, options.ceil_mode)?
+    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, options.ceil_mode)?
+
+    let xp = if ph > 0 || pw > 0 || extra_h > 0 || extra_w > 0 {
+        g.pad(x, [(0, 0), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)], .Constant(0.0))?
+    } else {
+        x
+    }
+    let unpadded_win = Window.asymmetric(kh, kw, sh, sw, 0, 0, dh, dw)?
+    let patches = g.unfold(xp, unpadded_win)?
+    let k_area = kh * kw
+    let flat_win = g.reshape(patches, [n, out_h, out_w, k_area, c])?
+    let sums = g.reshape(g.sum_axis(flat_win, 3)?, [n, out_h, out_w, c])?
+
+    if options.divisor_override is .Some(div) {
+        return g.mul(sums, g.scalar(1.0 / div.to_f32()))?
+    }
+    if options.count_include_pad && extra_h == 0 && extra_w == 0 {
+        return g.mul(sums, g.scalar(1.0 / k_area.to_f32()))?
+    }
+    // Compute exact per-window valid element count (excluding padded regions, or only extra ceil_mode padding).
+    let counts = Vec.filled(out_h * out_w, 0.0f32)
+    for oh in 0..out_h {
+        let h_start = oh * sh
+        for ow in 0..out_w {
+            let w_start = ow * sw
+            let valid: u64 = 0
+            for th in 0..kh {
+                let rh = h_start + th * dh
+                let in_h_ok = if options.count_include_pad {
+                    rh < in_h + 2 * ph
+                } else {
+                    rh >= ph && rh < in_h + ph
+                }
+                if !in_h_ok { continue }
+                for tw in 0..kw {
+                    let rw = w_start + tw * dw
+                    let in_w_ok = if options.count_include_pad {
+                        rw < in_w + 2 * pw
+                    } else {
+                        rw >= pw && rw < in_w + pw
+                    }
+                    if in_w_ok { valid += 1 }
+                }
+            }
+            counts[oh * out_w + ow] = if valid > 0 { 1.0 / valid.to_f32() } else { 0.0 }
+        }
+    }
+    let inv_cnt = g.constant(Tensor.from_vec([1, out_h, out_w, 1], move counts)?)
+    g.mul(sums, inv_cnt)?
+}
+
+/// Differentiable NLC 1D average pooling supporting `count_include_pad`, `ceil_mode`, and `divisor_override`.
+pub fn Graph.avg_pool1d_ex(
+    mut g: Graph,
+    x: Node,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    options: PoolExOptions,
+    dilation: u64 = 1,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if shape.len() != 3 { fail .RankMismatch { expected: 3, actual: shape.len() } }
+    let win = Window.asymmetric(1, kernel_size, 1, stride, 0, padding, 1, dilation)?
+    let x4 = g.reshape(x, [shape[0], 1, shape[1], shape[2]])?
+    let y4 = g.avg_pool2d_ex(x4, win, options)?
+    let out_l = g.shape(y4)?[2]
+    g.reshape(y4, [shape[0], out_l, shape[2]])?
+}
+
+/// Differentiable NDHWC 3D average pooling supporting `count_include_pad`, `ceil_mode`, and `divisor_override`.
+pub fn Graph.avg_pool3d_ex(
+    mut g: Graph,
+    x: Node,
+    kernel: [u64; 3],
+    pool_opts: Pool3dOptions,
+    options: PoolExOptions,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if shape.len() != 5 { fail .RankMismatch { expected: 5, actual: shape.len() } }
+    if options.divisor_override is .Some(d) {
+        if d == 0 { fail .InvalidHyperparameter }
+    }
+    let n = shape[0]
+    let in_d = shape[1]
+    let in_h = shape[2]
+    let in_w = shape[3]
+    let c = shape[4]
+    let kd = kernel[0]
+    let kh = kernel[1]
+    let kw = kernel[2]
+    let sd = pool_opts.stride_d.to_u64()
+    let sh = pool_opts.stride_h.to_u64()
+    let sw = pool_opts.stride_w.to_u64()
+    let pd = pool_opts.padding_d.to_u64()
+    let ph = pool_opts.padding_h.to_u64()
+    let pw = pool_opts.padding_w.to_u64()
+    let dd = pool_opts.dilation_d.to_u64()
+    let dh = pool_opts.dilation_h.to_u64()
+    let dw = pool_opts.dilation_w.to_u64()
+    let (out_d, extra_d) = vpool_ceil_axis(in_d, kd, sd, pd, dd, options.ceil_mode)?
+    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, options.ceil_mode)?
+    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, options.ceil_mode)?
+
+    let xp = if pd > 0 || ph > 0 || pw > 0 || extra_d > 0 || extra_h > 0 || extra_w > 0 {
+        g.pad(
+            x,
+            [(0, 0), (pd, pd + extra_d), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)],
+            .Constant(0.0),
+        )?
+    } else {
+        x
+    }
+    let win3d = Window3d {
+        depth: kd.to_u32(),
+        height: kh.to_u32(),
+        width: kw.to_u32(),
+        stride_d: sd.to_u32(),
+        stride_h: sh.to_u32(),
+        stride_w: sw.to_u32(),
+        padding_d: 0,
+        padding_h: 0,
+        padding_w: 0,
+        dilation_d: dd.to_u32(),
+        dilation_h: dh.to_u32(),
+        dilation_w: dw.to_u32(),
+    }
+    let patches = g.unfold3d(xp, win3d)?
+    let k_vol = kd * kh * kw
+    let flat = g.reshape(patches, [n, out_d, out_h, out_w, k_vol, c])?
+    let sums = g.reshape(g.sum_axis(flat, 4)?, [n, out_d, out_h, out_w, c])?
+
+    if options.divisor_override is .Some(div) {
+        return g.mul(sums, g.scalar(1.0 / div.to_f32()))?
+    }
+    if options.count_include_pad && extra_d == 0 && extra_h == 0 && extra_w == 0 {
+        return g.mul(sums, g.scalar(1.0 / k_vol.to_f32()))?
+    }
+    let counts = Vec.filled(out_d * out_h * out_w, 0.0f32)
+    for od in 0..out_d {
+        let d_start = od * sd
+        let valid_d: u64 = 0
+        for td in 0..kd {
+            let rd = d_start + td * dd
+            if options.count_include_pad {
+                if rd < in_d + 2 * pd { valid_d += 1 }
+            } else if rd >= pd && rd < in_d + pd {
+                valid_d += 1
+            }
+        }
+        for oh in 0..out_h {
+            let h_start = oh * sh
+            let valid_h: u64 = 0
+            for th in 0..kh {
+                let rh = h_start + th * dh
+                if options.count_include_pad {
+                    if rh < in_h + 2 * ph { valid_h += 1 }
+                } else if rh >= ph && rh < in_h + ph {
+                    valid_h += 1
+                }
+            }
+            for ow in 0..out_w {
+                let w_start = ow * sw
+                let valid_w: u64 = 0
+                for tw in 0..kw {
+                    let rw = w_start + tw * dw
+                    if options.count_include_pad {
+                        if rw < in_w + 2 * pw { valid_w += 1 }
+                    } else if rw >= pw && rw < in_w + pw {
+                        valid_w += 1
+                    }
+                }
+                let valid = valid_d * valid_h * valid_w
+                counts[(od * out_h + oh) * out_w + ow] =
+                    if valid > 0 { 1.0 / valid.to_f32() } else { 0.0 }
+            }
+        }
+    }
+    let inv_cnt = g.constant(Tensor.from_vec([1, out_d, out_h, out_w, 1], move counts)?)
+    g.mul(sums, inv_cnt)?
+}
+
+// --- MaxPool with return_indices & ceil_mode + MaxUnpool1d/2d/3d ---
+
+/// Differentiable NHWC 2D max pooling returning `(values, flat_spatial_indices)` with optional
+/// `ceil_mode`. `indices` has shape `[N, out_h, out_w, C]` storing flattened `h * W_in + w` indices
+/// compatible with `MaxUnpool2d` / `Graph.max_unpool2d`.
+pub fn Graph.max_pool2d_with_indices(
+    mut g: Graph,
+    x: Node,
+    window: Window,
+    ceil_mode: bool = false,
+) -> (Node, Node) fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if shape.len() != 4 { fail .RankMismatch { expected: 4, actual: shape.len() } }
+    let n = shape[0]
+    let in_h = shape[1]
+    let in_w = shape[2]
+    let c = shape[3]
+    let kh = window.height
+    let kw = window.width
+    let sh = window.stride
+    let sw = window.effective_stride_w()
+    let ph = window.padding_h()
+    let pw = window.effective_padding_w()
+    let dh = window.effective_dilation_h()
+    let dw = window.effective_dilation_w()
+    if ph > kh / 2 || pw > kw / 2 { fail .InvalidHyperparameter }
+    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, ceil_mode)?
+    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, ceil_mode)?
+
+    let xp = if ph > 0 || pw > 0 || extra_h > 0 || extra_w > 0 {
+        g.pad(
+            x,
+            [(0, 0), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)],
+            .Constant(std.f32.NEG_INFINITY),
+        )?
+    } else {
+        x
+    }
+    let unpadded = Window.asymmetric(kh, kw, sh, sw, 0, 0, dh, dw)?
+    let patches = g.unfold(xp, unpadded)?
+    let k_area = kh * kw
+    let flat = g.reshape(patches, [n, out_h, out_w, k_area, c])?
+    let vals = g.reshape(g.max_axis(flat, 3)?, [n, out_h, out_w, c])?
+    let local_arg = g.argmax(flat, 3)?
+
+    // Map local kernel index `[0..kh*kw)` to flattened input spatial index `ih * in_w + iw`.
+    let lut = Vec.filled(out_h * out_w * k_area, 0.0f32)
+    for oh in 0..out_h {
+        for ow in 0..out_w {
+            let base = (oh * out_w + ow) * k_area
+            for th in 0..kh {
+                let rh = (oh * sh + th * dh).to_i64() - ph.to_i64()
+                let ch_clamped = std.num.clamp(rh, 0, (in_h - 1).to_i64()).to_u64()
+                for tw in 0..kw {
+                    let rw = (ow * sw + tw * dw).to_i64() - pw.to_i64()
+                    let cw_clamped = std.num.clamp(rw, 0, (in_w - 1).to_i64()).to_u64()
+                    lut[base + th * kw + tw] = (ch_clamped * in_w + cw_clamped).to_f32()
+                }
+            }
+        }
+    }
+    let lut_node = g.constant(Tensor.from_vec([1, out_h, out_w, k_area, 1], move lut)?)
+    let lut_b = g.broadcast_to(lut_node, [n, out_h, out_w, k_area, c])?
+    let global_idx = g.reshape(g.gather(lut_b, local_arg, 3)?, [n, out_h, out_w, c])?
+    (vals, global_idx)
+}
+
+/// Differentiable NLC 1D max pooling returning `(values, indices)` with optional `ceil_mode`.
+pub fn Graph.max_pool1d_with_indices(
+    mut g: Graph,
+    x: Node,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    ceil_mode: bool = false,
+    dilation: u64 = 1,
+) -> (Node, Node) fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if shape.len() != 3 { fail .RankMismatch { expected: 3, actual: shape.len() } }
+    let win = Window.asymmetric(1, kernel_size, 1, stride, 0, padding, 1, dilation)?
+    let x4 = g.reshape(x, [shape[0], 1, shape[1], shape[2]])?
+    let (v4, i4) = g.max_pool2d_with_indices(x4, win, ceil_mode)?
+    let out_l = g.shape(v4)?[2]
+    (g.reshape(v4, [shape[0], out_l, shape[2]])?, g.reshape(i4, [shape[0], out_l, shape[2]])?)
+}
+
+/// Differentiable NDHWC 3D max pooling returning `(values, flat_spatial_indices)` with optional `ceil_mode`.
+pub fn Graph.max_pool3d_with_indices(
+    mut g: Graph,
+    x: Node,
+    kernel: [u64; 3],
+    pool_opts: Pool3dOptions,
+    ceil_mode: bool = false,
+) -> (Node, Node) fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if shape.len() != 5 { fail .RankMismatch { expected: 5, actual: shape.len() } }
+    let n = shape[0]
+    let in_d = shape[1]
+    let in_h = shape[2]
+    let in_w = shape[3]
+    let c = shape[4]
+    let kd = kernel[0]
+    let kh = kernel[1]
+    let kw = kernel[2]
+    let sd = pool_opts.stride_d.to_u64()
+    let sh = pool_opts.stride_h.to_u64()
+    let sw = pool_opts.stride_w.to_u64()
+    let pd = pool_opts.padding_d.to_u64()
+    let ph = pool_opts.padding_h.to_u64()
+    let pw = pool_opts.padding_w.to_u64()
+    let dd = pool_opts.dilation_d.to_u64()
+    let dh = pool_opts.dilation_h.to_u64()
+    let dw = pool_opts.dilation_w.to_u64()
+    if pd > kd / 2 || ph > kh / 2 || pw > kw / 2 { fail .InvalidHyperparameter }
+    let (out_d, extra_d) = vpool_ceil_axis(in_d, kd, sd, pd, dd, ceil_mode)?
+    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, ceil_mode)?
+    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, ceil_mode)?
+
+    let xp = if pd > 0 || ph > 0 || pw > 0 || extra_d > 0 || extra_h > 0 || extra_w > 0 {
+        g.pad(
+            x,
+            [(0, 0), (pd, pd + extra_d), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)],
+            .Constant(std.f32.NEG_INFINITY),
+        )?
+    } else {
+        x
+    }
+    let win3d = Window3d {
+        depth: kd.to_u32(),
+        height: kh.to_u32(),
+        width: kw.to_u32(),
+        stride_d: sd.to_u32(),
+        stride_h: sh.to_u32(),
+        stride_w: sw.to_u32(),
+        padding_d: 0,
+        padding_h: 0,
+        padding_w: 0,
+        dilation_d: dd.to_u32(),
+        dilation_h: dh.to_u32(),
+        dilation_w: dw.to_u32(),
+    }
+    let patches = g.unfold3d(xp, win3d)?
+    let k_vol = kd * kh * kw
+    let flat = g.reshape(patches, [n, out_d, out_h, out_w, k_vol, c])?
+    let vals = g.reshape(g.max_axis(flat, 4)?, [n, out_d, out_h, out_w, c])?
+    let local_arg = g.argmax(flat, 4)?
+
+    let lut = Vec.filled(out_d * out_h * out_w * k_vol, 0.0f32)
+    for od in 0..out_d {
+        for oh in 0..out_h {
+            for ow in 0..out_w {
+                let base = ((od * out_h + oh) * out_w + ow) * k_vol
+                for td in 0..kd {
+                    let rd = (od * sd + td * dd).to_i64() - pd.to_i64()
+                    let cd = std.num.clamp(rd, 0, (in_d - 1).to_i64()).to_u64()
+                    for th in 0..kh {
+                        let rh = (oh * sh + th * dh).to_i64() - ph.to_i64()
+                        let ch = std.num.clamp(rh, 0, (in_h - 1).to_i64()).to_u64()
+                        for tw in 0..kw {
+                            let rw = (ow * sw + tw * dw).to_i64() - pw.to_i64()
+                            let cw = std.num.clamp(rw, 0, (in_w - 1).to_i64()).to_u64()
+                            let flat_in = (cd * in_h + ch) * in_w + cw
+                            lut[base + (td * kh + th) * kw + tw] = flat_in.to_f32()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let lut_node = g.constant(Tensor.from_vec([1, out_d, out_h, out_w, k_vol, 1], move lut)?)
+    let lut_b = g.broadcast_to(lut_node, [n, out_d, out_h, out_w, k_vol, c])?
+    let global_idx = g.reshape(g.gather(lut_b, local_arg, 4)?, [n, out_d, out_h, out_w, c])?
+    (vals, global_idx)
+}
+
+/// Differentiable NLC 1D max unpooling inverting `max_pool1d_with_indices`.
+pub fn Graph.max_unpool1d(
+    mut g: Graph,
+    x: Node,
+    indices: Node,
+    output_len: u64,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 3 || !sh.view_of().eq(g.shape(indices)?) { fail .IncompatibleShapes }
+    if output_len == 0 { fail .InvalidHyperparameter }
+    let n = sh[0]
+    let c = sh[2]
+    let zeros = g.constant(Tensor.zeros([n, output_len, c])?)
+    g.scatter_add(zeros, indices, x, 1)?
+}
+
+/// Differentiable NHWC 2D max unpooling inverting `max_pool2d_with_indices`.
+pub fn Graph.max_unpool2d(
+    mut g: Graph,
+    x: Node,
+    indices: Node,
+    output_h: u64,
+    output_w: u64,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 4 || !sh.view_of().eq(g.shape(indices)?) { fail .IncompatibleShapes }
+    if output_h == 0 || output_w == 0 { fail .InvalidHyperparameter }
+    let n = sh[0]
+    let in_hw = sh[1] * sh[2]
+    let c = sh[3]
+    let out_hw = output_h * output_w
+    let x_flat = g.reshape(x, [n, in_hw, c])?
+    let idx_flat = g.reshape(indices, [n, in_hw, c])?
+    let zeros = g.constant(Tensor.zeros([n, out_hw, c])?)
+    let scattered = g.scatter_add(zeros, idx_flat, x_flat, 1)?
+    g.reshape(scattered, [n, output_h, output_w, c])?
+}
+
+/// Differentiable NDHWC 3D max unpooling inverting `max_pool3d_with_indices`.
+pub fn Graph.max_unpool3d(
+    mut g: Graph,
+    x: Node,
+    indices: Node,
+    output_size: [u64; 3],
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 5 || !sh.view_of().eq(g.shape(indices)?) { fail .IncompatibleShapes }
+    if output_size[0] == 0 || output_size[1] == 0 || output_size[2] == 0 {
+        fail .InvalidHyperparameter
+    }
+    let n = sh[0]
+    let in_vol = sh[1] * sh[2] * sh[3]
+    let c = sh[4]
+    let out_vol = output_size[0] * output_size[1] * output_size[2]
+    let x_flat = g.reshape(x, [n, in_vol, c])?
+    let idx_flat = g.reshape(indices, [n, in_vol, c])?
+    let zeros = g.constant(Tensor.zeros([n, out_vol, c])?)
+    let scattered = g.scatter_add(zeros, idx_flat, x_flat, 1)?
+    g.reshape(scattered, [n, output_size[0], output_size[1], output_size[2], c])?
+}
+
+/// NLC 1D max unpooling layer.
+@derive(Copy, Eq, Show)
+pub struct MaxUnpool1d {
+    pub kernel_size: u64
+    pub stride: u64
+    pub padding: u64
+}
+
+/// Creates a `MaxUnpool1d` layer.
+pub fn MaxUnpool1d.new(kernel_size: u64, stride: u64, padding: u64 = 0) -> MaxUnpool1d fails { Error } {
+    if kernel_size == 0 || stride == 0 { fail .InvalidHyperparameter }
+    MaxUnpool1d { kernel_size, stride, padding }
+}
+
+/// Unpools `x` using `indices` to target length (`output_len` or inferred default `(L - 1)*s - 2*p + k`).
+pub fn MaxUnpool1d.forward(
+    layer: MaxUnpool1d,
+    mut g: Graph,
+    x: Node,
+    indices: Node,
+    output_len: Option<u64> = .None,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?
+    if sh.len() != 3 { fail .RankMismatch { expected: 3, actual: sh.len() } }
+    let out_l = match output_len {
+        .Some(v) => v
+        .None => {
+            let raw = (sh[1] - 1) * layer.stride + layer.kernel_size
+            if raw <= 2 * layer.padding { fail .IncompatibleShapes }
+            raw - 2 * layer.padding
+        }
+    }
+    g.max_unpool1d(x, indices, out_l)?
+}
+
+/// NHWC 2D max unpooling layer.
+@derive(Copy, Eq, Show)
+pub struct MaxUnpool2d {
+    pub kernel: [u64; 2]
+    pub stride: [u64; 2]
+    pub padding: [u64; 2]
+}
+
+/// Creates a `MaxUnpool2d` layer.
+pub fn MaxUnpool2d.new(
+    kernel: [u64; 2],
+    stride: [u64; 2],
+    padding: [u64; 2] = [0, 0],
+) -> MaxUnpool2d fails { Error } {
+    if kernel[0] == 0 || kernel[1] == 0 || stride[0] == 0 || stride[1] == 0 {
+        fail .InvalidHyperparameter
+    }
+    MaxUnpool2d { kernel, stride, padding }
+}
+
+/// Unpools NHWC `x` using `indices` to `output_size` (or default inferred size).
+pub fn MaxUnpool2d.forward(
+    layer: MaxUnpool2d,
+    mut g: Graph,
+    x: Node,
+    indices: Node,
+    output_size: Option<[u64; 2]> = .None,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?
+    if sh.len() != 4 { fail .RankMismatch { expected: 4, actual: sh.len() } }
+    let (oh, ow) = match output_size {
+        .Some(s) => (s[0], s[1])
+        .None => {
+            let rh = (sh[1] - 1) * layer.stride[0] + layer.kernel[0]
+            let rw = (sh[2] - 1) * layer.stride[1] + layer.kernel[1]
+            if rh <= 2 * layer.padding[0] || rw <= 2 * layer.padding[1] {
+                fail .IncompatibleShapes
+            }
+            (rh - 2 * layer.padding[0], rw - 2 * layer.padding[1])
+        }
+    }
+    g.max_unpool2d(x, indices, oh, ow)?
+}
+
+/// NDHWC 3D max unpooling layer.
+@derive(Eq, Show)
+pub struct MaxUnpool3d {
+    pub kernel: [u64; 3]
+    pub stride: [u64; 3]
+    pub padding: [u64; 3]
+}
+
+/// Creates a `MaxUnpool3d` layer.
+pub fn MaxUnpool3d.new(
+    kernel: [u64; 3],
+    stride: [u64; 3],
+    padding: [u64; 3] = [0, 0, 0],
+) -> MaxUnpool3d fails { Error } {
+    if kernel[0] == 0 || kernel[1] == 0 || kernel[2] == 0
+        || stride[0] == 0 || stride[1] == 0 || stride[2] == 0 {
+        fail .InvalidHyperparameter
+    }
+    MaxUnpool3d { kernel, stride, padding }
+}
+
+/// Unpools NDHWC `x` using `indices` to `output_size` (or default inferred size).
+pub fn MaxUnpool3d.forward(
+    layer: MaxUnpool3d,
+    mut g: Graph,
+    x: Node,
+    indices: Node,
+    output_size: Option<[u64; 3]> = .None,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?
+    if sh.len() != 5 { fail .RankMismatch { expected: 5, actual: sh.len() } }
+    let out_sz: [u64; 3] = match output_size {
+        .Some(s) => s
+        .None => {
+            let rd = (sh[1] - 1) * layer.stride[0] + layer.kernel[0]
+            let rh = (sh[2] - 1) * layer.stride[1] + layer.kernel[1]
+            let rw = (sh[3] - 1) * layer.stride[2] + layer.kernel[2]
+            if rd <= 2 * layer.padding[0]
+                || rh <= 2 * layer.padding[1]
+                || rw <= 2 * layer.padding[2] {
+                fail .IncompatibleShapes
+            }
+            [rd - 2 * layer.padding[0], rh - 2 * layer.padding[1], rw - 2 * layer.padding[2]]
+        }
+    }
+    g.max_unpool3d(x, indices, out_sz)?
+}
+
+// --- AdaptiveAvgPool1d / 3d & AdaptiveMaxPool1d / 3d ---
+
+priv fn vpool_adaptive_axis_graph(
+    mut g: Graph,
+    x: Node,
+    axis: u64,
+    out_len: u64,
+    is_max: bool,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    let in_len = sh[axis]
+    if out_len == 0 { fail .InvalidHyperparameter }
+    if in_len == out_len { return x }
+    let bins: Vec<Node> = Vec.with_capacity(out_len)
+    for i in 0..out_len {
+        let start = (i * in_len) / out_len
+        let end = ((i + 1) * in_len + out_len - 1) / out_len
+        let sl = g.narrow(x, axis, start, end - start)?
+        let reduced = if is_max { g.max_axis(sl, axis)? } else { g.mean_axis(sl, axis)? }
+        bins.push(reduced)
+    }
+    g.concat(bins, axis)?
+}
+
+/// NLC adaptive 1D average pooling layer targeting `out_len`.
+@derive(Copy, Eq, Show)
+pub struct AdaptiveAvgPool1d {
+    pub out_len: u64
+}
+
+/// Creates an `AdaptiveAvgPool1d` layer.
+pub fn AdaptiveAvgPool1d.new(out_len: u64) -> AdaptiveAvgPool1d fails { Error } {
+    if out_len == 0 { fail .InvalidHyperparameter }
+    AdaptiveAvgPool1d { out_len }
+}
+
+/// Applies NLC adaptive 1D average pooling to `[N, L, C]` -> `[N, out_len, C]`.
+pub fn AdaptiveAvgPool1d.forward(layer: AdaptiveAvgPool1d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.adaptive_avg_pool1d(x, layer.out_len)?
+}
+
+/// Differentiable NLC adaptive 1D average pooling `[N, L, C] -> [N, out_len, C]`.
+pub fn Graph.adaptive_avg_pool1d(mut g: Graph, x: Node, out_len: u64) -> Node fails { Error } {
+    if g.shape(x)?.len() != 3 { fail .RankMismatch { expected: 3, actual: g.shape(x)?.len() } }
+    vpool_adaptive_axis_graph(mut g, x, 1, out_len, false)?
+}
+
+/// NLC adaptive 1D max pooling layer targeting `out_len`.
+@derive(Copy, Eq, Show)
+pub struct AdaptiveMaxPool1d {
+    pub out_len: u64
+}
+
+/// Creates an `AdaptiveMaxPool1d` layer.
+pub fn AdaptiveMaxPool1d.new(out_len: u64) -> AdaptiveMaxPool1d fails { Error } {
+    if out_len == 0 { fail .InvalidHyperparameter }
+    AdaptiveMaxPool1d { out_len }
+}
+
+/// Applies NLC adaptive 1D max pooling to `[N, L, C]` -> `[N, out_len, C]`.
+pub fn AdaptiveMaxPool1d.forward(layer: AdaptiveMaxPool1d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.adaptive_max_pool1d(x, layer.out_len)?
+}
+
+/// Differentiable NLC adaptive 1D max pooling `[N, L, C] -> [N, out_len, C]`.
+pub fn Graph.adaptive_max_pool1d(mut g: Graph, x: Node, out_len: u64) -> Node fails { Error } {
+    if g.shape(x)?.len() != 3 { fail .RankMismatch { expected: 3, actual: g.shape(x)?.len() } }
+    vpool_adaptive_axis_graph(mut g, x, 1, out_len, true)?
+}
+
+/// NDHWC adaptive 3D average pooling layer targeting `[out_d, out_h, out_w]`.
+@derive(Copy, Eq, Show)
+pub struct AdaptiveAvgPool3d {
+    pub out_d: u64
+    pub out_h: u64
+    pub out_w: u64
+}
+
+/// Creates an `AdaptiveAvgPool3d` layer.
+pub fn AdaptiveAvgPool3d.new(out_d: u64, out_h: u64, out_w: u64) -> AdaptiveAvgPool3d fails { Error } {
+    if out_d == 0 || out_h == 0 || out_w == 0 { fail .InvalidHyperparameter }
+    AdaptiveAvgPool3d { out_d, out_h, out_w }
+}
+
+/// Applies NDHWC adaptive 3D average pooling to `[N, D, H, W, C]`.
+pub fn AdaptiveAvgPool3d.forward(layer: AdaptiveAvgPool3d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.adaptive_avg_pool3d(x, layer.out_d, layer.out_h, layer.out_w)?
+}
+
+/// Differentiable NDHWC adaptive 3D average pooling `[N, D, H, W, C] -> [N, out_d, out_h, out_w, C]`.
+pub fn Graph.adaptive_avg_pool3d(
+    mut g: Graph,
+    x: Node,
+    out_d: u64,
+    out_h: u64,
+    out_w: u64,
+) -> Node fails { Error } {
+    if g.shape(x)?.len() != 5 { fail .RankMismatch { expected: 5, actual: g.shape(x)?.len() } }
+    let a = vpool_adaptive_axis_graph(mut g, x, 1, out_d, false)?
+    let b = vpool_adaptive_axis_graph(mut g, a, 2, out_h, false)?
+    vpool_adaptive_axis_graph(mut g, b, 3, out_w, false)?
+}
+
+/// NDHWC adaptive 3D max pooling layer targeting `[out_d, out_h, out_w]`.
+@derive(Copy, Eq, Show)
+pub struct AdaptiveMaxPool3d {
+    pub out_d: u64
+    pub out_h: u64
+    pub out_w: u64
+}
+
+/// Creates an `AdaptiveMaxPool3d` layer.
+pub fn AdaptiveMaxPool3d.new(out_d: u64, out_h: u64, out_w: u64) -> AdaptiveMaxPool3d fails { Error } {
+    if out_d == 0 || out_h == 0 || out_w == 0 { fail .InvalidHyperparameter }
+    AdaptiveMaxPool3d { out_d, out_h, out_w }
+}
+
+/// Applies NDHWC adaptive 3D max pooling to `[N, D, H, W, C]`.
+pub fn AdaptiveMaxPool3d.forward(layer: AdaptiveMaxPool3d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.adaptive_max_pool3d(x, layer.out_d, layer.out_h, layer.out_w)?
+}
+
+/// Differentiable NDHWC adaptive 3D max pooling `[N, D, H, W, C] -> [N, out_d, out_h, out_w, C]`.
+pub fn Graph.adaptive_max_pool3d(
+    mut g: Graph,
+    x: Node,
+    out_d: u64,
+    out_h: u64,
+    out_w: u64,
+) -> Node fails { Error } {
+    if g.shape(x)?.len() != 5 { fail .RankMismatch { expected: 5, actual: g.shape(x)?.len() } }
+    let a = vpool_adaptive_axis_graph(mut g, x, 1, out_d, true)?
+    let b = vpool_adaptive_axis_graph(mut g, a, 2, out_h, true)?
+    vpool_adaptive_axis_graph(mut g, b, 3, out_w, true)?
+}
+
+// --- LPPool1d & LPPool2d ---
+
+/// NLC 1D power-average (`Lp`) pooling layer: `(sum_{i in window} |x_i|^p)^(1/p)`.
+@derive(Copy, Show)
+pub struct LPPool1d {
+    pub norm_type: f32
+    pub kernel_size: u64
+    pub stride: u64
+    pub ceil_mode: bool = false
+}
+
+/// Creates an `LPPool1d` layer (`norm_type > 0`).
+pub fn LPPool1d.new(
+    norm_type: f32,
+    kernel_size: u64,
+    stride: u64,
+    ceil_mode: bool = false,
+) -> LPPool1d fails { Error } {
+    if !norm_type.is_finite() || norm_type <= 0.0 || kernel_size == 0 || stride == 0 {
+        fail .InvalidHyperparameter
+    }
+    LPPool1d { norm_type, kernel_size, stride, ceil_mode }
+}
+
+/// Applies NLC 1D Lp pooling to `[N, L, C]`.
+pub fn LPPool1d.forward(layer: LPPool1d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.lp_pool1d(x, layer.norm_type, layer.kernel_size, layer.stride, layer.ceil_mode)?
+}
+
+/// Differentiable NLC 1D Lp pooling `(sum |x|^p)^(1/p)`.
+pub fn Graph.lp_pool1d(
+    mut g: Graph,
+    x: Node,
+    norm_type: f32,
+    kernel_size: u64,
+    stride: u64,
+    ceil_mode: bool = false,
+) -> Node fails { Error } {
+    if !norm_type.is_finite() || norm_type <= 0.0 || kernel_size == 0 || stride == 0 {
+        fail .InvalidHyperparameter
+    }
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 3 { fail .RankMismatch { expected: 3, actual: sh.len() } }
+    let (out_l, extra) = vpool_ceil_axis(sh[1], kernel_size, stride, 0, 1, ceil_mode)?
+    let xp = if extra > 0 { g.pad(x, [(0, 0), (0, extra), (0, 0)], .Constant(0.0))? } else { x }
+    let x4 = g.reshape(xp, [sh[0], 1, sh[1] + extra, sh[2]])?
+    let win = Window.asymmetric(1, kernel_size, 1, stride, 0, 0, 1, 1)?
+    let patches = g.unfold(x4, win)?
+    let flat = g.reshape(patches, [sh[0], out_l, kernel_size, sh[2]])?
+    let mag = g.maximum(g.abs(flat)?, g.scalar(1.0e-12))?
+    let powered = g.pow(mag, g.scalar(norm_type))?
+    let summed = g.reshape(g.sum_axis(powered, 2)?, [sh[0], out_l, sh[2]])?
+    g.pow(g.maximum(summed, g.scalar(1.0e-12))?, g.scalar(1.0 / norm_type))?
+}
+
+/// NHWC 2D power-average (`Lp`) pooling layer: `(sum_{i in window} |x_i|^p)^(1/p)`.
+@derive(Copy, Show)
+pub struct LPPool2d {
+    pub norm_type: f32
+    pub kernel: [u64; 2]
+    pub stride: [u64; 2]
+    pub ceil_mode: bool = false
+}
+
+/// Creates an `LPPool2d` layer (`norm_type > 0`).
+pub fn LPPool2d.new(
+    norm_type: f32,
+    kernel: [u64; 2],
+    stride: [u64; 2],
+    ceil_mode: bool = false,
+) -> LPPool2d fails { Error } {
+    if !norm_type.is_finite() || norm_type <= 0.0
+        || kernel[0] == 0 || kernel[1] == 0
+        || stride[0] == 0 || stride[1] == 0 {
+        fail .InvalidHyperparameter
+    }
+    LPPool2d { norm_type, kernel, stride, ceil_mode }
+}
+
+/// Applies NHWC 2D Lp pooling to `[N, H, W, C]`.
+pub fn LPPool2d.forward(layer: LPPool2d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.lp_pool2d(x, layer.norm_type, layer.kernel, layer.stride, layer.ceil_mode)?
+}
+
+/// Differentiable NHWC 2D Lp pooling `(sum |x|^p)^(1/p)`.
+pub fn Graph.lp_pool2d(
+    mut g: Graph,
+    x: Node,
+    norm_type: f32,
+    kernel: [u64; 2],
+    stride: [u64; 2],
+    ceil_mode: bool = false,
+) -> Node fails { Error } {
+    if !norm_type.is_finite() || norm_type <= 0.0
+        || kernel[0] == 0 || kernel[1] == 0
+        || stride[0] == 0 || stride[1] == 0 {
+        fail .InvalidHyperparameter
+    }
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 4 { fail .RankMismatch { expected: 4, actual: sh.len() } }
+    let (out_h, extra_h) = vpool_ceil_axis(sh[1], kernel[0], stride[0], 0, 1, ceil_mode)?
+    let (out_w, extra_w) = vpool_ceil_axis(sh[2], kernel[1], stride[1], 0, 1, ceil_mode)?
+    let xp = if extra_h > 0 || extra_w > 0 {
+        g.pad(x, [(0, 0), (0, extra_h), (0, extra_w), (0, 0)], .Constant(0.0))?
+    } else {
+        x
+    }
+    let win = Window.asymmetric(kernel[0], kernel[1], stride[0], stride[1], 0, 0, 1, 1)?
+    let patches = g.unfold(xp, win)?
+    let k_area = kernel[0] * kernel[1]
+    let flat = g.reshape(patches, [sh[0], out_h, out_w, k_area, sh[3]])?
+    let mag = g.maximum(g.abs(flat)?, g.scalar(1.0e-12))?
+    let powered = g.pow(mag, g.scalar(norm_type))?
+    let summed = g.reshape(g.sum_axis(powered, 3)?, [sh[0], out_h, out_w, sh[3]])?
+    g.pow(g.maximum(summed, g.scalar(1.0e-12))?, g.scalar(1.0 / norm_type))?
+}

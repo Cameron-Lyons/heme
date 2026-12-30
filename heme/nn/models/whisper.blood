@@ -1,0 +1,454 @@
+/// Audio & speech processing: Slaney mel filterbank, Hann-windowed STFT log-mel spectrogram
+/// frontend, and Whisper encoder-decoder speech recognition architecture (`WhisperModel`).
+namespace heme
+
+// =========================================================================
+// 1. Mel-Spectrogram Audio Frontend (Hann STFT + Slaney Mel Filterbank)
+// =========================================================================
+
+/// Configuration for Whisper-compatible log-mel spectrogram extraction.
+@derive(Copy, Show)
+pub struct MelSpectrogramConfig {
+    pub sample_rate: u64 = 16000
+    pub n_fft: u64 = 400
+    pub hop_length: u64 = 160
+    pub n_mels: u64 = 80
+    pub f_min: f32 = 0.0
+    pub f_max: Option<f32> = .None
+    /// Applies Whisper dynamic-range clamp (`max(x, max(x) - 8)`) and `(x + 4) / 4` scaling.
+    pub whisper_norm: bool = true
+}
+
+priv fn wsp_hz_to_mel_slaney(hz: f64) -> f64 {
+    let f_min = 0.0
+    let f_sp = 200.0 / 3.0
+    let min_log_hz = 1000.0
+    let min_log_mel = (min_log_hz - f_min) / f_sp
+    let logstep = (6.4f64).ln() / 27.0
+    if hz >= min_log_hz {
+        min_log_mel + (hz / min_log_hz).ln() / logstep
+    } else {
+        (hz - f_min) / f_sp
+    }
+}
+
+priv fn wsp_mel_to_hz_slaney(mel: f64) -> f64 {
+    let f_min = 0.0
+    let f_sp = 200.0 / 3.0
+    let min_log_hz = 1000.0
+    let min_log_mel = (min_log_hz - f_min) / f_sp
+    let logstep = (6.4f64).ln() / 27.0
+    if mel >= min_log_mel {
+        min_log_hz * (logstep * (mel - min_log_mel)).exp()
+    } else {
+        f_min + f_sp * mel
+    }
+}
+
+/// Builds a Slaney-normalized triangular mel filterbank matrix of shape `[n_fft / 2 + 1, n_mels]`.
+pub fn mel_filterbank(
+    sample_rate: u64,
+    n_fft: u64,
+    n_mels: u64,
+    f_min: f32 = 0.0,
+    f_max: Option<f32> = .None,
+) -> Tensor fails { Error } {
+    if sample_rate == 0 || n_fft < 2 || n_mels == 0 || !f_min.is_finite() || f_min < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let nyquist = sample_rate.to_f64() * 0.5
+    let hi_hz = match f_max {
+        .Some(v) => {
+            if !v.is_finite() || v <= f_min { fail .InvalidHyperparameter }
+            std.f64.min(v.to_f64(), nyquist)
+        }
+        .None => nyquist
+    }
+    let lo_hz = f_min.to_f64()
+    if hi_hz <= lo_hz { fail .InvalidHyperparameter }
+
+    let n_freqs = n_fft / 2 + 1
+    let fft_freqs = Vec.from_fn(n_freqs) { k => k.to_f64() * sample_rate.to_f64() / n_fft.to_f64() }
+
+    let mel_lo = wsp_hz_to_mel_slaney(lo_hz)
+    let mel_hi = wsp_hz_to_mel_slaney(hi_hz)
+    let n_pts = n_mels + 2
+    let mel_hz = Vec.from_fn(n_pts) { i =>
+        let frac = i.to_f64() / (n_pts - 1).to_f64()
+        wsp_mel_to_hz_slaney(mel_lo + frac * (mel_hi - mel_lo))
+    }
+
+    let fb = Vec.filled(n_freqs * n_mels, 0.0f32)
+    for m in 0..n_mels {
+        let f_left = mel_hz[m]
+        let f_center = mel_hz[m + 1]
+        let f_right = mel_hz[m + 2]
+        let denom_l = f_center - f_left
+        let denom_r = f_right - f_center
+        // Slaney area normalization: 2 / (f_right - f_left).
+        let enorm = if f_right > f_left { 2.0 / (f_right - f_left) } else { 0.0 }
+        for k in 0..n_freqs {
+            let fk = fft_freqs[k]
+            let w: f64 = if fk >= f_left && fk <= f_center && denom_l > 0.0 {
+                (fk - f_left) / denom_l
+            } else if fk > f_center && fk <= f_right && denom_r > 0.0 {
+                (f_right - fk) / denom_r
+            } else {
+                0.0
+            }
+            fb[k * n_mels + m] = (w * enorm).to_f32()
+        }
+    }
+    Tensor.from_vec([n_freqs, n_mels], move fb)?
+}
+
+/// Computes a Whisper-compatible log-mel spectrogram from a 1D `[num_samples]` or batched 2D
+/// `[B, num_samples]` PCM waveform using periodic Hann-windowed STFT (`rfft`) and a Slaney mel
+/// filterbank, returning `[num_frames, n_mels]` (for 1D input) or `[B, num_frames, n_mels]` (for 2D).
+pub fn log_mel_spectrogram(
+    waveform: Tensor,
+    config: MelSpectrogramConfig,
+) -> Tensor fails { Error } {
+    if config.n_fft < 2 || config.hop_length == 0 || config.n_mels == 0 {
+        fail .InvalidHyperparameter
+    }
+    let rank = waveform.rank()
+    if rank != 1 && rank != 2 { fail .IncompatibleShapes }
+    let batch = if rank == 1 { 1u64 } else { waveform.shape()[0] }
+    let samples = if rank == 1 { waveform.shape()[0] } else { waveform.shape()[1] }
+    if samples == 0 { fail .EmptyAxis(rank - 1) }
+
+    let n_fft = config.n_fft
+    let hop = config.hop_length
+    let pad = n_fft / 2
+    let padded_len = samples + 2 * pad
+    if padded_len < n_fft { fail .InvalidHyperparameter }
+    let num_frames = (padded_len - n_fft) / hop + 1
+    let n_freqs = n_fft / 2 + 1
+
+    // Periodic Hann window `0.5 * (1 - cos(2*pi*n / n_fft))`.
+    let hann = Vec.from_fn(n_fft) { n =>
+        let angle = 2.0 * std.f64.PI * n.to_f64() / n_fft.to_f64()
+        (0.5 * (1.0 - angle.cos())).to_f32()
+    }
+
+    let fb = mel_filterbank(config.sample_rate, n_fft, config.n_mels, config.f_min, config.f_max)?
+    let wdata = waveform.data()
+
+    // Extract reflect-padded windowed frames `[batch * num_frames, n_fft]`.
+    let frame_buf = Vec.filled(batch * num_frames * n_fft, 0.0f32)
+    for b in 0..batch {
+        let b_src = b * samples
+        for f in 0..num_frames {
+            let f_start = f * hop
+            let dst_base = (b * num_frames + f) * n_fft
+            for n in 0..n_fft {
+                let raw_i = (f_start + n).to_i64() - pad.to_i64()
+                let idx: u64 = if samples == 1 {
+                    0
+                } else {
+                    let s_i = raw_i
+                    let max_i = (samples - 1).to_i64()
+                    while s_i < 0 || s_i > max_i {
+                        if s_i < 0 { s_i = -s_i }
+                        if s_i > max_i { s_i = 2 * max_i - s_i }
+                    }
+                    s_i.to_u64()
+                }
+                frame_buf[dst_base + n] = wdata[b_src + idx] * hann[n]
+            }
+        }
+    }
+    let frames = Tensor.from_vec([batch * num_frames, n_fft], move frame_buf)?
+    let spec_c = rfft(frames, 1)?
+    let re = spec_c.real_f64()
+    let im = spec_c.imag_f64()
+    let mag_sq = Vec.from_fn(re.len()) { i => (re[i] * re[i] + im[i] * im[i]).to_f32() }
+    let power = Tensor.from_vec([batch * num_frames, n_freqs], move mag_sq)?
+    let mel_lin = power.matmul(fb)?
+
+    let md = mel_lin.data()
+    let out = Vec.filled(md.len(), 0.0f32)
+    let log10_scale = 1.0 / (10.0f64).ln()
+    let stride = num_frames * config.n_mels
+    for b in 0..batch {
+        let off = b * stride
+        let max_val: f64 = -1.0e30
+        for i in 0..stride {
+            let v = std.f64.max(md[off + i].to_f64(), 1.0e-10)
+            let lv = v.ln() * log10_scale
+            out[off + i] = lv.to_f32()
+            if lv > max_val { max_val = lv }
+        }
+        if config.whisper_norm {
+            let floor_v = max_val - 8.0
+            for i in 0..stride {
+                let c = std.f64.max(out[off + i].to_f64(), floor_v)
+                out[off + i] = ((c + 4.0) * 0.25).to_f32()
+            }
+        }
+    }
+    if rank == 1 {
+        Tensor.from_vec([num_frames, config.n_mels], move out)?
+    } else {
+        Tensor.from_vec([batch, num_frames, config.n_mels], move out)?
+    }
+}
+
+// =========================================================================
+// 2. Whisper Speech Encoder-Decoder Architecture (`WhisperConfig`, `WhisperModel`)
+// =========================================================================
+
+/// Configuration for `WhisperModel` (Radford et al., 2022).
+@derive(Show)
+pub struct WhisperConfig {
+    pub num_mel_bins: u64 = 80
+    pub max_source_positions: u64 = 1500
+    pub max_target_positions: u64 = 448
+    pub vocab_size: u64 = 51865
+    pub d_model: u64 = 384
+    pub encoder_layers: u64 = 4
+    pub encoder_heads: u64 = 6
+    pub encoder_ffn_dim: u64 = 1536
+    pub decoder_layers: u64 = 4
+    pub decoder_heads: u64 = 6
+    pub decoder_ffn_dim: u64 = 1536
+    pub dropout: f32 = 0.0
+    pub norm_epsilon: f32 = 1.0e-5
+}
+
+priv fn wsp_validate_config(c: WhisperConfig) fails { Error } {
+    if c.num_mel_bins == 0
+        || c.max_source_positions == 0
+        || c.max_target_positions == 0
+        || c.vocab_size == 0
+        || c.d_model == 0
+        || c.encoder_layers == 0
+        || c.encoder_heads == 0
+        || c.d_model % c.encoder_heads != 0
+        || c.encoder_ffn_dim == 0
+        || c.decoder_layers == 0
+        || c.decoder_heads == 0
+        || c.d_model % c.decoder_heads != 0
+        || c.decoder_ffn_dim == 0
+        || !c.dropout.is_finite()
+        || c.dropout < 0.0
+        || c.dropout >= 1.0
+        || !c.norm_epsilon.is_finite()
+        || c.norm_epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+}
+
+/// Whisper audio encoder: 2-layer Conv1d stem (`stride=1`, `stride=2`, GELU) + sinusoidal
+/// positional encoding + pre-LayerNorm Transformer encoder stack.
+pub struct WhisperAudioEncoder {
+    pub conv1: Conv1d
+    pub conv2: Conv1d
+    pub pos_embed: Tensor
+    pub blocks: Vec<TransformerBlock>
+    pub ln_post: LayerNorm
+    pub config: WhisperConfig
+}
+
+/// Constructs a `WhisperAudioEncoder` on `g`.
+pub fn WhisperAudioEncoder.new(
+    mut g: Graph,
+    config: WhisperConfig,
+    mut rng: std.rand.Rng,
+) -> WhisperAudioEncoder fails { Error } {
+    wsp_validate_config(config)?
+    let conv1 = Conv1d.new_with(
+        mut g,
+        config.num_mel_bins,
+        config.d_model,
+        3,
+        Conv1dOptions { stride: 1, padding: 1, dilation: 1, groups: 1, bias: true },
+        mut rng,
+    )?
+    let conv2 = Conv1d.new_with(
+        mut g,
+        config.d_model,
+        config.d_model,
+        3,
+        Conv1dOptions { stride: 2, padding: 1, dilation: 1, groups: 1, bias: true },
+        mut rng,
+    )?
+    let pos_embed = sinusoidal_positional_encoding(config.max_source_positions, config.d_model)?
+    let blk_cfg = TransformerConfig {
+        dim: config.d_model,
+        num_heads: config.encoder_heads,
+        hidden_dim: config.encoder_ffn_dim,
+        norm: .LayerNorm,
+        norm_position: .Pre,
+        ffn: .Mlp,
+        norm_epsilon: config.norm_epsilon,
+        dropout: config.dropout,
+        attn_dropout: config.dropout,
+        bias: true,
+    }
+    let blocks: Vec<TransformerBlock> = Vec.with_capacity(config.encoder_layers)
+    for _ in 0..config.encoder_layers {
+        blocks.push(TransformerBlock.new(mut g, blk_cfg, mut rng)?)
+    }
+    let ln_post = LayerNorm.new(mut g, config.d_model, config.norm_epsilon)?
+    WhisperAudioEncoder { conv1, conv2, pos_embed, blocks, ln_post, config: config.clone() }
+}
+
+/// Encodes NLC log-mel features `[B, T_frames, num_mel_bins]` -> `[B, T_enc, d_model]` audio memory.
+pub fn WhisperAudioEncoder.forward(
+    enc: WhisperAudioEncoder,
+    mut g: Graph,
+    mel_features: Node,
+) -> Node fails { Error } {
+    let shape = g.shape(mel_features)?.to_vec()
+    if shape.len() != 3 || shape[2] != enc.config.num_mel_bins { fail .IncompatibleShapes }
+    let h1 = g.gelu(enc.conv1.forward(mut g, mel_features)?)?
+    let h2 = g.gelu(enc.conv2.forward(mut g, h1)?)?
+    let t_enc = g.shape(h2)?[1]
+    if t_enc > enc.config.max_source_positions {
+        fail .OutOfBounds { axis: 1, index: t_enc }
+    }
+    let pos = g.constant(enc.pos_embed.narrow(0, 0, t_enc)?)
+    let h = g.add(h2, pos)?
+    for blk in enc.blocks {
+        h = blk.forward(mut g, h, .Full)?
+    }
+    enc.ln_post.forward(mut g, h)?
+}
+
+/// Whisper text decoder: token + learned positional embeddings + causal self-attention +
+/// encoder cross-attention decoder stack + final LayerNorm + weight-tied LM head.
+pub struct WhisperTextDecoder {
+    pub embed_tokens: Embedding
+    pub embed_positions: LearnedPositionalEmbedding
+    pub blocks: Vec<TransformerDecoderBlock>
+    pub ln: LayerNorm
+    pub config: WhisperConfig
+}
+
+/// Constructs a `WhisperTextDecoder` on `g`.
+pub fn WhisperTextDecoder.new(
+    mut g: Graph,
+    config: WhisperConfig,
+    mut rng: std.rand.Rng,
+) -> WhisperTextDecoder fails { Error } {
+    wsp_validate_config(config)?
+    let embed_tokens = Embedding.new(mut g, config.vocab_size, config.d_model, mut rng)?
+    let embed_positions =
+        LearnedPositionalEmbedding.new(mut g, config.max_target_positions, config.d_model, mut rng)?
+    let blk_cfg = TransformerConfig {
+        dim: config.d_model,
+        num_heads: config.decoder_heads,
+        hidden_dim: config.decoder_ffn_dim,
+        norm: .LayerNorm,
+        norm_position: .Pre,
+        ffn: .Mlp,
+        norm_epsilon: config.norm_epsilon,
+        dropout: config.dropout,
+        attn_dropout: config.dropout,
+        bias: true,
+    }
+    let blocks: Vec<TransformerDecoderBlock> = Vec.with_capacity(config.decoder_layers)
+    for _ in 0..config.decoder_layers {
+        blocks.push(TransformerDecoderBlock.new(mut g, blk_cfg, mut rng)?)
+    }
+    let ln = LayerNorm.new(mut g, config.d_model, config.norm_epsilon)?
+    WhisperTextDecoder { embed_tokens, embed_positions, blocks, ln, config: config.clone() }
+}
+
+/// Full causal decoder pass over `[B, T]` `decoder_input_ids` and `[B, T_enc, d_model]` `audio_features`
+/// -> `[B, T, vocab_size]` logits.
+pub fn WhisperTextDecoder.forward(
+    dec: WhisperTextDecoder,
+    mut g: Graph,
+    decoder_input_ids: Node,
+    audio_features: Node,
+) -> Node fails { Error } {
+    let ts = g.shape(decoder_input_ids)?.to_vec()
+    if ts.len() != 2 { fail .RankMismatch { expected: 2, actual: ts.len() } }
+    if ts[1] > dec.config.max_target_positions { fail .OutOfBounds { axis: 1, index: ts[1] } }
+    let tok = dec.embed_tokens.forward(mut g, decoder_input_ids)?
+    let h = dec.embed_positions.add_to(mut g, tok, 0)?
+    for blk in dec.blocks {
+        h = blk.forward(mut g, h, audio_features, .Causal, .Full)?
+    }
+    let normed = dec.ln.forward(mut g, h)?
+    g.matmul(normed, g.transpose(dec.embed_tokens.weight)?)?
+}
+
+/// Incremental cached decoder step over `[B, T_new]` `decoder_input_ids` using `self_caches`.
+pub fn WhisperTextDecoder.forward_cached(
+    dec: WhisperTextDecoder,
+    mut g: Graph,
+    decoder_input_ids: Node,
+    audio_features: Node,
+    mut self_caches: [KvCache],
+) -> Node fails { Error } {
+    let offset = mdl_validate_cached_step(
+        g, decoder_input_ids, self_caches, dec.blocks.len(), dec.config.max_target_positions,
+    )?
+    let tok = dec.embed_tokens.forward(mut g, decoder_input_ids)?
+    let h = dec.embed_positions.add_to(mut g, tok, offset)?
+    for i in 0..dec.blocks.len() {
+        h = dec.blocks[i].forward_cached(mut g, h, audio_features, mut self_caches[i], .Full)?
+    }
+    let normed = dec.ln.forward(mut g, h)?
+    g.matmul(normed, g.transpose(dec.embed_tokens.weight)?)?
+}
+
+/// End-to-end Whisper speech recognition model pairing `WhisperAudioEncoder` and `WhisperTextDecoder`.
+pub struct WhisperModel {
+    pub encoder: WhisperAudioEncoder
+    pub decoder: WhisperTextDecoder
+    pub config: WhisperConfig
+}
+
+/// Constructs a `WhisperModel` on `g`.
+pub fn WhisperModel.new(
+    mut g: Graph,
+    config: WhisperConfig,
+    mut rng: std.rand.Rng,
+) -> WhisperModel fails { Error } {
+    let encoder = WhisperAudioEncoder.new(mut g, config, mut rng)?
+    let decoder = WhisperTextDecoder.new(mut g, config, mut rng)?
+    WhisperModel { encoder, decoder, config: config.clone() }
+}
+
+/// Allocates empty decoder self-attention `KvCache`s for incremental speech transcription.
+pub fn WhisperModel.new_decoder_caches(model: WhisperModel) -> Vec<KvCache> {
+    Vec.from_fn(model.decoder.blocks.len()) { _ => KvCache.new() }
+}
+
+/// Returns all learnable parameter nodes across encoder and decoder.
+pub fn WhisperModel.parameters(model: WhisperModel) -> Vec<Node> {
+    let out: Vec<Node> = [model.encoder.conv1.weight]
+    if model.encoder.conv1.has_bias { out.push(model.encoder.conv1.bias) }
+    out.push(model.encoder.conv2.weight)
+    if model.encoder.conv2.has_bias { out.push(model.encoder.conv2.bias) }
+    for b in model.encoder.blocks {
+        for p in b.parameters() { out.push(p) }
+    }
+    out.push(model.encoder.ln_post.scale)
+    out.push(model.encoder.ln_post.bias)
+    out.push(model.decoder.embed_tokens.weight)
+    out.push(model.decoder.embed_positions.weight)
+    for b in model.decoder.blocks {
+        for p in b.parameters() { out.push(p) }
+    }
+    out.push(model.decoder.ln.scale)
+    out.push(model.decoder.ln.bias)
+    out
+}
+
+/// Full Whisper forward pass mapping `(mel_features: [B, T_mel, n_mels], decoder_input_ids: [B, T_tok])`
+/// -> `[B, T_tok, vocab_size]` logits.
+pub fn WhisperModel.forward(
+    model: WhisperModel,
+    mut g: Graph,
+    mel_features: Node,
+    decoder_input_ids: Node,
+) -> Node fails { Error } {
+    let audio_features = model.encoder.forward(mut g, mel_features)?
+    model.decoder.forward(mut g, decoder_input_ids, audio_features)?
+}

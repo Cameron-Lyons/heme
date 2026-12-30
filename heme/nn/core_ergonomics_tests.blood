@@ -1,0 +1,525 @@
+/// Comprehensive tests for Milestone 1 core NN & module ergonomics:
+/// new initializers, extended activations, dropout variants, norm options/variants,
+/// eager parity, forward/backward hook registry, PTQ/QAT/SmoothQuant/AWQ/GPTQ/FP8 wrappers,
+/// standalone layers (`Identity`, `Softmax`, `LogSoftmax`, `Bilinear`, `EmbeddingBag`, `ChannelShuffle`),
+/// `CustomLayer`, `Sequential` weight-tying deduplication, and per-module train/eval overrides.
+namespace heme
+
+priv fn m1_custom_double_plus_one(mut g: Graph, x: Node) -> Result<Node, Error> {
+    try {
+        g.add(g.mul(x, g.scalar(2.0))?, g.scalar(1.0))?
+    }
+}
+
+priv fn m1_pre_hook_add_one(_name: str, mut g: Graph, x: Node) -> Result<Node, Error> {
+    try { g.add(x, g.scalar(1.0))? }
+}
+
+priv fn m1_fwd_hook_scale_two(_name: str, mut g: Graph, _in: Node, out: Node) -> Result<Node, Error> {
+    try { g.mul(out, g.scalar(2.0))? }
+}
+
+priv fn m1_bwd_hook_negate(_name: str, mut g: Graph, grad: Node) -> Result<Node, Error> {
+    try { g.neg(grad)? }
+}
+
+test "new initializers: TruncatedNormal, Kaiming fan_out/gain, Sparse, Dirac, VarianceScaling, Eye/Identity, grouped fans" {
+    let rng = std.rand.seeded(1001)
+
+    // Nonlinearity gain table.
+    assert test_close(calculate_gain(.Linear)?, 1.0, 1.0e-6, 0.0)
+    assert test_close(calculate_gain(.Tanh)?, 5.0 / 3.0, 1.0e-6, 0.0)
+    assert test_close(calculate_gain(.Relu)?, (2.0f32).sqrt(), 1.0e-5, 0.0)
+    assert test_close(calculate_gain(.Selu)?, 0.75, 1.0e-6, 0.0)
+    assert test_close(calculate_gain(.LeakyRelu(0.2))?, (2.0 / 1.04f32).sqrt(), 1.0e-5, 0.0)
+    assert (try calculate_gain(.LeakyRelu(-0.1))) is .Err(.InvalidHyperparameter)
+
+    // Group-aware fan_counts_grouped.
+    // Depthwise 3x3 conv with 8 channels: shape [3, 3, 1, 8], groups = 8 -> fan_in = 9, fan_out = 9.
+    let (fi, fo) = fan_counts_grouped([3, 3, 1, 8], 8)?
+    assert fi == 9 && fo == 9
+    // Grouped 3x3 conv with in=16, out=32, groups=4 -> shape [3, 3, 4, 32] -> fan_in = 36, fan_out = 72.
+    let (fi2, fo2) = fan_counts_grouped([3, 3, 4, 32], 4)?
+    assert fi2 == 36 && fo2 == 72
+
+    // TruncatedNormal strictly stays in [a, b].
+    let tn = Initializer.TruncatedNormal { mean: 0.5, std: 1.0, a: -0.25, b: 1.25 }
+        .sample([64, 64], mut rng)?
+    for v in tn.data() {
+        assert v >= -0.25 && v <= 1.25
+    }
+
+    // KaimingNormal fan_out + Tanh nonlinearity.
+    let kf = Initializer.KaimingNormal { mode: .FanOut, nonlinearity: .Some(.Tanh) }
+        .sample([64, 256], mut rng)?
+    let sum_sq: f64 = 0.0
+    for v in kf.data() { sum_sq += v.to_f64() * v.to_f64() }
+    let emp_var = sum_sq / kf.numel().to_f64()
+    let expected_var = ((5.0 / 3.0) * (5.0 / 3.0)) / 256.0
+    assert (emp_var - expected_var).abs() < 0.002
+
+    // Sparse initializer: exact fraction of zeros per column.
+    let sp = Initializer.Sparse { sparsity: 0.5, std: 0.5 }.sample([20, 10], mut rng)?
+    for c in 0..10 {
+        let zeros: u64 = 0
+        for r in 0..20 {
+            if sp.at([r, c])? == 0.0 { zeros += 1 }
+        }
+        assert zeros == 10
+    }
+
+    // Dirac initializer acts as spatial identity on 2D convolution.
+    let dk = Initializer.Dirac { groups: 1 }.sample([3, 3, 4, 4], mut rng)?
+    assert dk.at([1, 1, 0, 0])? == 1.0
+    assert dk.at([1, 1, 3, 3])? == 1.0
+    assert dk.at([0, 0, 0, 0])? == 0.0
+    assert dk.at([1, 1, 0, 1])? == 0.0
+
+    // VarianceScaling (FanAvg + TruncatedNormal + Uniform).
+    let vs = Initializer.VarianceScaling {
+        scale: 2.0,
+        mode: .FanAvg,
+        distribution: .Uniform,
+    }.sample([32, 32], mut rng)?
+    let lim = (3.0 * 2.0 / 32.0f64).sqrt().to_f32()
+    for v in vs.data() { assert v.abs() <= lim + 1.0e-5 }
+
+    // Eye & Identity.
+    let ey = Initializer.Eye.sample([3, 4], mut rng)?
+    let id = Initializer.Identity.sample([3, 3], mut rng)?
+    assert ey.at([0, 0])? == 1.0 && ey.at([2, 2])? == 1.0 && ey.at([0, 3])? == 0.0
+    assert id.at([1, 1])? == 1.0 && id.at([1, 2])? == 0.0
+
+    // Linear.new_with_init with Eye weight & Constant bias.
+    let g = Graph.new()
+    let lin = Linear.named_new_with_init(
+        mut g, "id_lin", 3, 3, .Eye, .Some(.Constant(2.0)), mut rng,
+    )?
+    let x = g.input(Tensor.new([1, 3], [1.0, 2.0, 3.0])?)
+    let y = lin.forward(mut g, x)?
+    g.forward()?
+    assert test_close(g.read(y)?.at([0, 0])?, 3.0, 1.0e-5, 0.0)
+    assert test_close(g.read(y)?.at([0, 2])?, 5.0, 1.0e-5, 0.0)
+}
+
+test "extended activations: graph/eager parity, learnable PReLU, RReLU train/eval, GLU/GEGLU/ReGLU, and gradchecks" {
+    let pts = Tensor.new([2, 4], [-3.7, -1.35, -0.35, 0.45, 1.65, 3.7, 6.4, -0.75])?
+    let acts: Vec<ExtendedActivation> = [
+        .Relu6,
+        .Selu,
+        .Celu(1.3),
+        .Hardtanh { min_val: -1.5, max_val: 2.5 },
+        .Hardsigmoid,
+        .Hardshrink(0.5),
+        .Softshrink(0.5),
+        .Softsign,
+        .Tanhshrink,
+        .Threshold { threshold: 0.2, value: -1.0 },
+        .SquaredRelu,
+    ]
+    for act in acts {
+        let eager = act.apply_tensor(pts)?
+        let g = Graph.new()
+        let x = g.input(pts.clone())
+        let y = act.forward(mut g, x)?
+        let w = g.constant(Tensor.new([2, 4], [0.5, -0.8, 1.1, -0.4, 0.7, -0.6, 0.3, 0.9])?)
+        let loss = g.sum(g.mul(y, w)?)?
+        let dx = g.backward(loss)?.get(x)?
+        g.forward()?
+        let gout = g.read(y)?
+        for i in 0..eager.numel() {
+            assert test_close(gout.data()[i], eager.data()[i], 1.0e-5, 1.0e-5)
+        }
+        gradcheck_tol(mut g, loss, x, dx, 0.001, 0.004)?
+    }
+
+    // Learnable PReLU (per-channel) + gradcheck on input and weight.
+    let gp = Graph.new()
+    let prelu = PReLU.named_new(mut gp, "prelu", 4, 0.25)?
+    let xp = gp.input(pts.clone())
+    let yp = prelu.forward(mut gp, xp)?
+    let lp = gp.mean(gp.square(yp)?)?
+    let dp = gp.backward(lp)?
+    gp.forward()?
+    let eager_p = pts.prelu(Tensor.full([4], 0.25)?)?
+    for i in 0..eager_p.numel() {
+        assert test_close(gp.read(yp)?.data()[i], eager_p.data()[i], 1.0e-5, 0.0)
+    }
+    gradcheck_tol(mut gp, lp, xp, dp.get(xp)?, 0.001, 0.003)?
+    gradcheck_tol(mut gp, lp, prelu.weight, dp.get(prelu.weight)?, 0.001, 0.003)?
+
+    // RReLU: eval mode matches exact midpoint slope, train mode varies deterministically.
+    let gr = Graph.new()
+    let rrelu = RReLU.new(mut gr, 0.1, 0.3, 77)?
+    let xr = gr.input(Tensor.new([4], [-2.0, -1.0, 1.0, 2.0])?)
+    let yr = rrelu.forward(mut gr, xr)?
+    gr.eval()
+    gr.forward()?
+    assert test_close(gr.read(yr)?.data()[0], -0.4, 1.0e-5, 0.0)
+    assert test_close(gr.read(yr)?.data()[2], 1.0, 1.0e-5, 0.0)
+    gr.train()
+    gr.forward()?
+    let tr_v = gr.read(yr)?.data()[0]
+    assert tr_v <= -0.2 + 1.0e-5 && tr_v >= -0.6 - 1.0e-5
+
+    // GLU, GEGLU, ReGLU graph/eager parity + gradchecks.
+    let gg = Graph.new()
+    let xg = gg.input(pts.clone())
+    let y_glu = GLU {}.forward(mut gg, xg)?
+    let y_geglu = GEGLU {}.forward(mut gg, xg)?
+    let y_reglu = ReGLU {}.forward(mut gg, xg)?
+    let lg = gg.add(gg.add(gg.sum(y_glu)?, gg.sum(y_geglu)?)?, gg.sum(y_reglu)?)?
+    let dxg = gg.backward(lg)?.get(xg)?
+    gg.forward()?
+    let e_glu = pts.glu(1)?
+    let e_geglu = pts.geglu(1)?
+    let e_reglu = pts.reglu(1)?
+    assert gg.read(y_glu)?.shape().eq([2, 2])
+    for i in 0..e_glu.numel() {
+        assert test_close(gg.read(y_glu)?.data()[i], e_glu.data()[i], 1.0e-5, 1.0e-5)
+        assert test_close(gg.read(y_geglu)?.data()[i], e_geglu.data()[i], 1.0e-5, 1.0e-5)
+        assert test_close(gg.read(y_reglu)?.data()[i], e_reglu.data()[i], 1.0e-5, 1.0e-5)
+    }
+    gradcheck_tol(mut gg, lg, xg, dxg, 0.001, 0.004)?
+}
+
+test "dropout variants, per-module mode overrides, and eager dropout parity" {
+    let rng = std.rand.seeded(2025)
+    let g = Graph.new()
+    let x1 = g.input(Tensor.randn([2, 4, 3], mut rng)?)
+    let x3 = g.input(Tensor.randn([2, 2, 2, 2, 3], mut rng)?)
+    let d1 = Dropout1d.new(mut g, 0.5, 11)?
+    let d3 = Dropout3d.new(mut g, 0.5, 12)?
+    let ad = AlphaDropout.new(mut g, 0.2, 13)?
+    let fad = FeatureAlphaDropout.new(mut g, 0.3, 14)?
+
+    let y1 = d1.forward(mut g, x1)?
+    let y3 = d3.forward(mut g, x3)?
+    let ya = ad.forward(mut g, x1)?
+    let yfa = fad.forward(mut g, x1)?
+
+    g.train()
+    g.forward()?
+    // Eager parity bit-for-bit with Graph.
+    let e1 = g.read(x1)?.to_owned().dropout1d(0.5, true, 11, 0)?
+    let e3 = g.read(x3)?.to_owned().dropout3d(0.5, true, 12, 0)?
+    let ea = g.read(x1)?.to_owned().alpha_dropout(0.2, true, 13, 0)?
+    let efa = g.read(x1)?.to_owned().feature_alpha_dropout(0.3, true, 14, 0)?
+    assert g.read(y1)?.data().eq(e1.data())
+    assert g.read(y3)?.data().eq(e3.data())
+    assert g.read(ya)?.data().eq(ea.data())
+    assert g.read(yfa)?.data().eq(efa.data())
+
+    // Eval mode is exact identity for all variants.
+    g.eval()
+    g.forward()?
+    assert g.read(y1)?.data().eq(g.read(x1)?.data())
+    assert g.read(y3)?.data().eq(g.read(x3)?.data())
+    assert g.read(ya)?.data().eq(g.read(x1)?.data())
+    assert g.read(yfa)?.data().eq(g.read(x1)?.data())
+
+    // Per-module train/eval override works independently of global Graph mode.
+    let gm = Graph.new()
+    let xm = gm.input(Tensor.ones([4, 8])?)
+    let dm = Dropout.new(mut gm, 0.5, 99)?.with_mode_control(mut gm, .Train)
+    let ym = dm.forward(mut gm, xm)?
+    gm.eval()
+    gm.forward()?
+    // Global is eval, module override is Train -> some elements dropped, kept scaled by 2.0.
+    let has_zero = false
+    for v in gm.read(ym)?.data() {
+        if v == 0.0 { has_zero = true }
+    }
+    assert has_zero
+    // Toggle module override dynamically to Eval while global is Train.
+    gm.train()
+    dm.set_mode(mut gm, .Eval)?
+    gm.forward()?
+    for v in gm.read(ym)?.data() { assert v == 1.0 }
+}
+
+test "norms: multi-axis LayerNorm, Gemma RMSNorm, BatchNorm options/num_batches_tracked, SyncBatchNorm, LRN, WeightNormConv2d, SpectralNormConv2d" {
+    let rng = std.rand.seeded(303)
+    let g = Graph.new()
+
+    // Multi-axis LayerNorm without bias / without affine.
+    let x = g.input(Tensor.randn([2, 3, 4], mut rng)?)
+    let ln_ma = LayerNorm.new_with(mut g, [3, 4], LayerNormOptions {
+        epsilon: 1.0e-5,
+        elementwise_affine: true,
+        bias: false,
+    })?
+    assert ln_ma.parameters().len() == 1
+    let y_ma = ln_ma.forward(mut g, x)?
+    let ln_noaff = LayerNorm.new_with(mut g, [3, 4], LayerNormOptions {
+        epsilon: 1.0e-5,
+        elementwise_affine: false,
+    })?
+    assert ln_noaff.parameters().is_empty()
+    let y_noaff = ln_noaff.forward(mut g, x)?
+
+    // Gemma (1 + scale) RMSNorm: initialized scale = 0 behaves like scale = 1.
+    let rms_g = RMSNorm.named_new_gemma(mut g, "gemma_rms", 4, 1.0e-5)?
+    let rms_s = RMSNorm.new(mut g, 4, 1.0e-5)?
+    let yg = rms_g.forward(mut g, x)?
+    let ys = rms_s.forward(mut g, x)?
+    g.forward()?
+    assert g.read(y_ma)?.data().eq(g.read(y_noaff)?.data())
+    for i in 0..g.read(yg)?.numel() {
+        assert test_close(g.read(yg)?.data()[i], g.read(ys)?.data()[i], 1.0e-5, 1.0e-5)
+    }
+    let eg = g.read(x)?.to_owned().rms_norm_gemma(Tensor.zeros([4])?, 1.0e-5)?
+    for i in 0..eg.numel() {
+        assert test_close(g.read(yg)?.data()[i], eg.data()[i], 1.0e-5, 1.0e-5)
+    }
+
+    // BatchNorm1d with num_batches_tracked & cumulative moving average (momentum: .None).
+    let gbn = Graph.new()
+    let bn = BatchNorm1d.new_with(mut gbn, 2, BatchNormOptions {
+        momentum: .None,
+        epsilon: 1.0e-5,
+        affine: false,
+        track_running_stats: true,
+        track_num_batches: true,
+    })?
+    assert bn.parameters().is_empty()
+    assert bn.buffers().len() == 3
+    let xbn = gbn.input(Tensor.new([2, 2], [2.0, 4.0, 4.0, 6.0])?)
+    let _ = bn.forward(mut gbn, xbn)?
+    gbn.train()
+    gbn.forward()?
+    apply_staged_buffers(mut gbn)
+    assert test_close(gbn.read(bn.num_batches_tracked)?.item()?, 1.0, 1.0e-6, 0.0)
+    // First batch CMA rate = 1/1 = 1.0 -> running_mean equals batch mean [3.0, 5.0].
+    assert test_close(gbn.read(bn.running_mean)?.data()[0], 3.0, 1.0e-5, 0.0)
+
+    // SyncBatchNorm across 2 replicas matches single concatenated BatchNorm2d exactly!
+    let gs = Graph.new()
+    let r0 = gs.input(Tensor.randn([2, 2, 2, 3], mut rng)?)
+    let r1 = gs.input(Tensor.randn([2, 2, 2, 3], mut rng)?)
+    let cat = gs.concat([r0, r1], 0)?
+    let sbn = SyncBatchNorm.new(mut gs, 3, 0.1, 1.0e-5)?
+    let bn_ref = BatchNorm2d.new(mut gs, 3, 0.1, 1.0e-5)?
+    let sync_outs = sbn.forward_sync(mut gs, [r0, r1])?
+    let sync_cat = gs.concat(sync_outs, 0)?
+    let ref_out = bn_ref.forward(mut gs, cat)?
+    gs.train()
+    gs.forward()?
+    for i in 0..gs.read(ref_out)?.numel() {
+        assert test_close(gs.read(sync_cat)?.data()[i], gs.read(ref_out)?.data()[i], 1.0e-4, 1.0e-4)
+    }
+
+    // LocalResponseNorm graph/eager parity + gradcheck.
+    let gl = Graph.new()
+    let xl = gl.input(Tensor.randn([2, 2, 2, 5], mut rng)?)
+    let lrn = LocalResponseNorm.new(3, 1.0e-3, 0.75, 1.0)?
+    let yl = lrn.forward(mut gl, xl)?
+    let ll = gl.mean(gl.square(yl)?)?
+    let dxl = gl.backward(ll)?.get(xl)?
+    gl.forward()?
+    let elrn = gl.read(xl)?.to_owned().local_response_norm(3, 1.0e-3, 0.75, 1.0)?
+    for i in 0..elrn.numel() {
+        assert test_close(gl.read(yl)?.data()[i], elrn.data()[i], 1.0e-5, 1.0e-5)
+    }
+    gradcheck_tol(mut gl, ll, xl, dxl, 0.001, 0.004)?
+
+    // WeightNormConv2d & SpectralNormConv2d forward + gradchecks.
+    let gc = Graph.new()
+    let xc = gc.input(Tensor.randn([1, 4, 4, 3], mut rng)?)
+    let win = Window { height: 3, width: 3, stride: 1, padding: 1 }
+    let wnc = WeightNormConv2d.new(mut gc, 3, 2, win, mut rng)?
+    let snc = SpectralNormConv2d.new(mut gc, 3, 2, win, mut rng)?
+    let yw = wnc.forward(mut gc, xc)?
+    let ys2 = snc.forward(mut gc, xc)?
+    let lc = gc.add(gc.mean(gc.square(yw)?)?, gc.mean(gc.square(ys2)?)?)?
+    let dc = gc.backward(lc)?
+    gc.train()
+    gc.forward()?
+    assert gc.read(yw)?.shape().eq([1, 4, 4, 2])
+    assert gc.read(ys2)?.shape().eq([1, 4, 4, 2])
+    gradcheck_tol(mut gc, lc, xc, dc.get(xc)?, 0.001, 0.004)?
+}
+
+test "eager parity: conv_transpose1d/3d and max_pool/avg_pool 1d/3d match Graph" {
+    let rng = std.rand.seeded(404)
+    let g = Graph.new()
+
+    // ConvTranspose1d
+    let x1 = Tensor.randn([2, 5, 4], mut rng)?
+    let w1 = Tensor.randn([3, 3, 4], mut rng)?
+    let opts1 = ConvTranspose1dOptions { stride: 2, padding: 1, output_padding: 1, dilation: 1, groups: 1, bias: false }
+    let x1n = g.input(x1.clone())
+    let w1n = g.input(w1.clone())
+    let y1g = g.conv_transpose1d_with(x1n, w1n, opts1)?
+    let y1e = x1.conv_transpose1d_with(w1, opts1)?
+
+    // ConvTranspose3d
+    let x3 = Tensor.randn([1, 2, 2, 2, 2], mut rng)?
+    let w3 = Tensor.randn([2, 2, 2, 3, 2], mut rng)?
+    let opts3 = ConvTranspose3dOptions.symmetric(2, 0, 0, 1, 1)?
+    let x3n = g.input(x3.clone())
+    let w3n = g.input(w3.clone())
+    let y3g = g.conv_transpose3d_with(x3n, w3n, opts3)?
+    let y3e = x3.conv_transpose3d_with(w3, opts3)?
+
+    // Pool1d & Pool3d
+    let mp1g = g.max_pool1d(x1n, 3, 2, 1)?
+    let ap1g = g.avg_pool1d(x1n, 3, 2, 1)?
+    let mp1e = x1.max_pool1d(3, 2, 1)?
+    let ap1e = x1.avg_pool1d(3, 2, 1)?
+
+    let v3 = Tensor.randn([1, 4, 4, 4, 2], mut rng)?
+    let v3n = g.input(v3.clone())
+    let mp3g = g.max_pool3d(v3n, [2, 2, 2], 2, 0)?
+    let ap3g = g.avg_pool3d(v3n, [2, 2, 2], 2, 0)?
+    let mp3e = v3.max_pool3d([2, 2, 2], 2, 0)?
+    let ap3e = v3.avg_pool3d([2, 2, 2], 2, 0)?
+
+    g.forward()?
+    for i in 0..y1e.numel() { assert test_close(g.read(y1g)?.data()[i], y1e.data()[i], 1.0e-4, 1.0e-4) }
+    for i in 0..y3e.numel() { assert test_close(g.read(y3g)?.data()[i], y3e.data()[i], 1.0e-4, 1.0e-4) }
+    for i in 0..mp1e.numel() { assert test_close(g.read(mp1g)?.data()[i], mp1e.data()[i], 1.0e-5, 1.0e-5) }
+    for i in 0..ap1e.numel() { assert test_close(g.read(ap1g)?.data()[i], ap1e.data()[i], 1.0e-5, 1.0e-5) }
+    for i in 0..mp3e.numel() { assert test_close(g.read(mp3g)?.data()[i], mp3e.data()[i], 1.0e-5, 1.0e-5) }
+    for i in 0..ap3e.numel() { assert test_close(g.read(ap3g)?.data()[i], ap3e.data()[i], 1.0e-5, 1.0e-5) }
+}
+
+test "hooks, CustomLayer, Sequential weight-tying dedup, Bilinear, EmbeddingBag, ChannelShuffle" {
+    let rng = std.rand.seeded(505)
+    let g = Graph.new()
+
+    // Weight-tied Sequential deduplicates parameters & registers cleanly without DuplicateName!
+    let shared = Linear.new(mut g, 4, 4, mut rng)?
+    let seq = Sequential {
+        layers: [
+            .Identity,
+            .Linear(shared),
+            .GeluTanh,
+            .Linear(shared),
+            .Custom(CustomLayer.new("scale_shift", m1_custom_double_plus_one)),
+            .Softmax(Softmax {}),
+        ],
+    }
+    assert seq.parameters().len() == 2
+    seq.register_names(mut g, "tied_net")?
+
+    // Forward/backward hook registry intercepts and captures activations.
+    let hooks = HookRegistry.with_capture()
+    let h_pre = hooks.register_forward_pre_hook("m.0", m1_pre_hook_add_one)
+    let h_fwd = hooks.register_forward_hook("m.0", m1_fwd_hook_scale_two)
+    let h_bwd = hooks.register_backward_hook("m.0", m1_bwd_hook_negate)
+    assert hooks.len() == 3
+
+    let small_seq = Sequential { layers: [.Identity] }
+    let xh = g.input(Tensor.new([2], [1.0, 2.0])?)
+    let yh = small_seq.forward_with_hooks(mut g, xh, mut hooks, "m")?
+    let lh = g.sum(yh)?
+    let grads = g.backward(lh)?
+    let hooked_grads = hooks.apply_backward_hooks(mut g, grads)?
+    g.forward()?
+    // (x + 1) * 2 -> [4.0, 6.0]
+    assert test_close(g.read(yh)?.data()[0], 4.0, 1.0e-5, 0.0)
+    assert test_close(g.read(yh)?.data()[1], 6.0, 1.0e-5, 0.0)
+    assert hooked_grads.len() == 1
+    assert test_close(g.read(hooked_grads[0].1)?.data()[0], -1.0, 1.0e-5, 0.0)
+    assert hooks.remove(h_pre) && hooks.remove(h_fwd) && hooks.remove(h_bwd)
+    assert hooks.len() == 0
+
+    // Bilinear + gradcheck.
+    let gb = Graph.new()
+    let bi = Bilinear.new(mut gb, 3, 2, 4, mut rng)?
+    let x1 = gb.input(Tensor.randn([2, 3], mut rng)?)
+    let x2 = gb.input(Tensor.randn([2, 2], mut rng)?)
+    let yb = bi.forward_pair(mut gb, x1, x2)?
+    let lb = gb.sum(gb.square(yb)?)?
+    let db = gb.backward(lb)?
+    gb.forward()?
+    assert gb.read(yb)?.shape().eq([2, 4])
+    gradcheck_tol(mut gb, lb, x1, db.get(x1)?, 0.001, 0.004)?
+    gradcheck_tol(mut gb, lb, x2, db.get(x2)?, 0.001, 0.004)?
+
+    // EmbeddingBag (2D + ragged offsets with weights).
+    let ge = Graph.new()
+    let eb = EmbeddingBag.new(mut ge, 8, 3, mut rng, .Mean)?
+    let idx = ge.index_input(IndexTensor.from_vec([5], [0, 2, 5, 1, 3])?)?
+    let wts = ge.input(Tensor.new([5], [1.0, 3.0, 2.0, 1.0, 1.0])?)
+    let ye = eb.forward_offsets(mut ge, idx, [0, 2, 3], .Some(wts))?
+    ge.forward()?
+    assert ge.read(ye)?.shape().eq([3, 3])
+
+    // ChannelShuffle exact permutation.
+    let gcs = Graph.new()
+    let xcs = gcs.input(Tensor.new([1, 1, 1, 6], [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])?)
+    let ycs = ChannelShuffle.new(2)?.forward(mut gcs, xcs)?
+    gcs.forward()?
+    // Groups=2: [[0,1,2],[3,4,5]] -> transpose -> [0,3,1,4,2,5].
+    let expected_cs: [f32; 6] = [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]
+    for i in 0..6 { assert gcs.read(ycs)?.data()[i] == expected_cs[i] }
+}
+
+test "PTQ observers, QAT prepare/convert, SmoothQuant, AWQ, GPTQ, and FP8 delayed scaling" {
+    let rng = std.rand.seeded(606)
+
+    // PTQ Observers: MinMax, MovingAverageMinMax, PerChannelMinMax, Histogram.
+    let mm = ModuleMinMaxObserver.new()?
+    mm.observe(Tensor.new([4], [-2.0, 0.5, 1.0, 4.0])?)
+    let q_mm = mm.calculate_qparams()?
+    assert test_close(q_mm.scale, 4.0 / 127.0, 1.0e-5, 0.0)
+
+    let ema = ModuleMovingAverageMinMaxObserver.new(0.5)?
+    ema.observe(Tensor.new([2], [-2.0, 2.0])?)
+    ema.observe(Tensor.new([2], [-4.0, 4.0])?)
+    assert test_close(ema.max_val, 3.0, 1.0e-5, 0.0)
+
+    let pc = PerChannelMinMaxObserver.new(1)?
+    pc.observe(Tensor.new([2, 3], [-1.0, -2.0, -4.0, 1.0, 2.0, 4.0])?)?
+    let pc_qp = pc.calculate_qparams()?
+    assert pc_qp.len() == 3 && pc_qp[2].scale > pc_qp[0].scale
+
+    let hist = ModuleHistogramObserver.new(128)?
+    hist.observe(Tensor.randn([512], mut rng)?)
+    let q_pct = hist.calculate_qparams_percentile(0.99)?
+    let q_mse = hist.calculate_qparams()?
+    assert q_pct.scale > 0.0 && q_mse.scale > 0.0
+
+    // QAT prepare -> train step with gradients -> convert to QuantizedLinear.
+    let g = Graph.new()
+    let qat = QatLinear.new(mut g, 8, 4, QatConfig { weight_bits: 8, activation_bits: 8 }, mut rng)?
+    let x = g.data(Tensor.randn([4, 8], mut rng)?)
+    let target = g.data(Tensor.randn([4, 4], mut rng)?)
+    let y = qat.forward(mut g, x)?
+    let loss = g.mse(y, target)?
+    g.minimize(loss, .Sgd { lr: 0.05 })?
+    let l0 = g.train_step()?
+    let l1 = g.train_step()?
+    assert l0.is_finite() && l1.is_finite()
+    let q_inf = qat.convert(g)?
+    let q_out = q_inf.forward(Tensor.randn([2, 8], mut rng)?)?
+    assert q_out.shape().eq([2, 4])
+
+    // SmoothQuant, AWQ, GPTQ, and FP8 Linear all approximate FP32 matmul accurately.
+    let w = Tensor.randn([16, 8], mut rng)?
+    let b = Tensor.randn([8], mut rng)?
+    let calib = Tensor.randn([32, 16], mut rng)?
+    let x_test = Tensor.randn([4, 16], mut rng)?
+    let ref_y = x_test.matmul(w)?.add(b)?
+
+    let sq = SmoothQuantLayer.from_calibration(w, .Some(b.clone()), calib, 0.5)?
+    let sq_y = sq.forward(x_test)?
+    let awq = AwqLinear.from_calibration(w, .Some(b.clone()), calib, 8, 0.5)?
+    let awq_y = awq.forward(x_test)?
+    let gptq = GptqLinear.from_calibration(w, .Some(b.clone()), calib, 8, true)?
+    let gptq_y = gptq.forward(x_test)?
+    let fp8 = Fp8Linear.new(w, .Some(b.clone()), 8, 0)?
+    let fp8_y = fp8.forward(x_test)?
+    let _ = fp8.forward(x_test)?
+    assert fp8.input_scale > 0.0 && fp8.weight_scale > 0.0
+
+    for i in 0..ref_y.numel() {
+        let rv = ref_y.data()[i]
+        assert (sq_y.data()[i] - rv).abs() < 0.35
+        assert (awq_y.data()[i] - rv).abs() < 0.9
+        assert (gptq_y.data()[i] - rv).abs() < 0.9
+        assert (fp8_y.data()[i] - rv).abs() < 0.5
+    }
+}

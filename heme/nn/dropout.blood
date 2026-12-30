@@ -1,5 +1,37 @@
-/// Dropout regularization layers: `Dropout`, `Dropout2d`, and `DropPath`.
+/// Dropout regularization layers: `Dropout`, `Dropout1d`, `Dropout2d`, `Dropout3d`,
+/// `DropPath`, `AlphaDropout`, and `FeatureAlphaDropout`, plus per-module train/eval overrides.
 namespace heme
+
+/// Per-module training/evaluation mode override (`Inherit` defers to `Graph.training_flag()`).
+@derive(Copy, Eq, Show)
+pub enum ModuleMode {
+    /// Follows the enclosing `Graph`'s global `.train()` / `.eval()` flag.
+    Inherit
+    /// Forces training behavior for this module regardless of the graph's global flag.
+    Train
+    /// Forces evaluation behavior for this module regardless of the graph's global flag.
+    Eval
+}
+
+/// Resolves the effective scalar training flag node for a module given its static `ModuleMode`
+/// override and optional dynamic `.State` override node (`< 0`: inherit, `0`: eval, `> 0`: train).
+pub fn resolve_module_training_flag(
+    mut g: Graph,
+    mode: ModuleMode,
+    override_node: Option<Node>,
+) -> Node fails { Error } {
+    if override_node is .Some(ctrl) {
+        let global = g.training_flag()
+        let is_inherit = g.lt(ctrl, g.scalar(0.0))?
+        let is_train = g.gt(ctrl, g.scalar(0.0))?
+        return g.select(is_inherit, global, is_train)?
+    }
+    match mode {
+        .Inherit => g.training_flag()
+        .Train => g.scalar(1.0)
+        .Eval => g.scalar(0.0)
+    }
+}
 
 // Maps an arbitrary 64-bit integer seed into an exact finite 24-bit `f32` value
 // so distinct seeds remain distinct through `Op.RandUniform`'s bit-level mixing.
@@ -20,6 +52,23 @@ priv fn dropout_init(mut g: Graph, p: f32, seed: u64) -> (Node, Node) fails { Er
     (seed_node, counter)
 }
 
+priv fn dropout_apply_with_flag(
+    mut g: Graph,
+    x: Node,
+    mask_shape: [u64],
+    seed: Node,
+    counter: Node,
+    prob: f32,
+    flag: Node,
+) -> Node fails { Error } {
+    if prob == 0.0 { return x }
+    let u = g.rand_uniform(mask_shape, seed, counter)?
+    let keep = g.ge(u, g.scalar(prob))?
+    let mask = g.mul(keep, g.scalar(1.0 / (1.0 - prob)))?
+    let dropped = g.mul(x, mask)?
+    g.select(flag, dropped, x)?
+}
+
 priv fn dropout_apply(
     mut g: Graph,
     x: Node,
@@ -28,12 +77,38 @@ priv fn dropout_apply(
     counter: Node,
     prob: f32,
 ) -> Node fails { Error } {
-    if prob == 0.0 { return x }
     let flag = g.training_flag()
+    dropout_apply_with_flag(mut g, x, mask_shape, seed, counter, prob, flag)?
+}
+
+// SELU fixed-point saturation constant: `-SELU_SCALE * SELU_ALPHA`.
+priv const ALPHA_DROPOUT_PRIME: f32 = -1.7580993
+
+priv fn alpha_dropout_affine(prob: f32) -> (f32, f32) {
+    let p = prob.to_f64()
+    let q = 1.0 - p
+    let ap = ALPHA_DROPOUT_PRIME.to_f64()
+    let a = (q + ap * ap * q * p).sqrt()
+    let a_inv = 1.0 / a
+    let b = -a_inv * p * ap
+    (a_inv.to_f32(), b.to_f32())
+}
+
+priv fn alpha_dropout_apply_with_flag(
+    mut g: Graph,
+    x: Node,
+    mask_shape: [u64],
+    seed: Node,
+    counter: Node,
+    prob: f32,
+    flag: Node,
+) -> Node fails { Error } {
+    if prob == 0.0 { return x }
     let u = g.rand_uniform(mask_shape, seed, counter)?
     let keep = g.ge(u, g.scalar(prob))?
-    let mask = g.mul(keep, g.scalar(1.0 / (1.0 - prob)))?
-    let dropped = g.mul(x, mask)?
+    let (a, b) = alpha_dropout_affine(prob)
+    let dropped_raw = g.select(keep, x, g.scalar(ALPHA_DROPOUT_PRIME))?
+    let dropped = g.add(g.mul(dropped_raw, g.scalar(a))?, g.scalar(b))?
     g.select(flag, dropped, x)?
 }
 
@@ -47,6 +122,8 @@ pub struct Dropout {
     pub seed: Node
     pub counter: Node
     priv prob: f32
+    pub mode: ModuleMode = .Inherit
+    priv mode_override: Option<Node> = .None
 }
 
 /// Creates a dropout layer with drop probability `p` in `[0, 1)` and deterministic `seed`.
@@ -55,17 +132,88 @@ pub fn Dropout.new(mut g: Graph, p: f32, seed: u64) -> Dropout fails { Error } {
     Dropout { seed: seed_node, counter, prob: p }
 }
 
+/// Returns a copy of `layer` with a static per-module `ModuleMode` override.
+pub fn Dropout.with_mode(layer: Dropout, mode: ModuleMode) -> Dropout {
+    Dropout { mode, ..layer }
+}
+
+/// Attaches a dynamic runtime train/eval control hyperparameter node to `layer` so its mode can be
+/// toggled after graph construction via `set_mode`.
+pub fn Dropout.with_mode_control(layer: Dropout, mut g: Graph, mode: ModuleMode) -> Dropout {
+    let init_val: f32 = match mode {
+        .Inherit => -1.0
+        .Eval => 0.0
+        .Train => 1.0
+    }
+    let ctrl = g.hyperparam(init_val)
+    Dropout { mode, mode_override: .Some(ctrl), ..layer }
+}
+
+/// Updates the dynamic train/eval override on `layer` when created via `with_mode_control`.
+pub fn Dropout.set_mode(layer: Dropout, mut g: Graph, mode: ModuleMode) fails { Error } {
+    let .Some(ctrl) = layer.mode_override else { fail .InvalidHyperparameter }
+    let v: f32 = match mode {
+        .Inherit => -1.0
+        .Eval => 0.0
+        .Train => 1.0
+    }
+    g.set_hyperparam(ctrl, v)?
+}
+
 /// Returns the configured drop probability `p`.
 pub fn Dropout.probability(layer: Dropout) -> f32 { layer.prob }
 
 /// Applies inverted dropout in training mode and exact identity in evaluation mode.
 pub fn Dropout.forward(layer: Dropout, mut g: Graph, x: Node) -> Node fails { Error } {
     let shape = g.shape(x)?.to_vec()
-    dropout_apply(mut g, x, shape, layer.seed, layer.counter, layer.prob)?
+    let flag = resolve_module_training_flag(mut g, layer.mode, layer.mode_override)?
+    dropout_apply_with_flag(mut g, x, shape, layer.seed, layer.counter, layer.prob, flag)?
 }
 
+// --- Dropout1d ---
 
-// --- Dropout2d & DropPath ---
+/// Channel-wise 1D dropout over NLC `[N, L, C]` tensors.
+/// Drops entire length-`L` channels with probability `p`, scaling surviving channels by `1 / (1 - p)`
+/// in training mode and acting as exact identity in evaluation mode.
+@derive(Copy)
+pub struct Dropout1d {
+    pub seed: Node
+    pub counter: Node
+    priv prob: f32
+    pub mode: ModuleMode = .Inherit
+    priv mode_override: Option<Node> = .None
+}
+
+/// Creates a 1D channel-wise dropout layer with drop probability `p` in `[0, 1)` and `seed`.
+pub fn Dropout1d.new(mut g: Graph, p: f32, seed: u64) -> Dropout1d fails { Error } {
+    let (seed_node, counter) = dropout_init(mut g, p, seed)?
+    Dropout1d { seed: seed_node, counter, prob: p }
+}
+
+/// Returns a copy of `layer` with a static per-module `ModuleMode` override.
+pub fn Dropout1d.with_mode(layer: Dropout1d, mode: ModuleMode) -> Dropout1d {
+    Dropout1d { mode, ..layer }
+}
+
+/// Returns the configured channel drop probability `p`.
+pub fn Dropout1d.probability(layer: Dropout1d) -> f32 { layer.prob }
+
+/// Applies channel-wise 1D dropout over NLC `[N, L, C]` (or 2D `[L, C]`) tensors.
+pub fn Dropout1d.forward(layer: Dropout1d, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    if shape.len() != 3 && shape.len() != 2 {
+        fail .RankMismatch { expected: 3, actual: shape.len() }
+    }
+    let flag = resolve_module_training_flag(mut g, layer.mode, layer.mode_override)?
+    let mask_shape: Vec<u64> = if shape.len() == 3 {
+        [shape[0], 1, shape[2]]
+    } else {
+        [1, shape[1]]
+    }
+    dropout_apply_with_flag(mut g, x, mask_shape, layer.seed, layer.counter, layer.prob, flag)?
+}
+
+// --- Dropout2d, Dropout3d & DropPath ---
 
 /// Channel-wise spatial 2D dropout over NHWC `[N, H, W, C]` tensors.
 /// Drops entire `H x W` channels with probability `p`, scaling surviving channels by `1 / (1 - p)`
@@ -75,12 +223,19 @@ pub struct Dropout2d {
     pub seed: Node
     pub counter: Node
     priv prob: f32
+    pub mode: ModuleMode = .Inherit
+    priv mode_override: Option<Node> = .None
 }
 
 /// Creates a 2D spatial dropout layer with channel drop probability `p` in `[0, 1)` and deterministic `seed`, failing with `.InvalidHyperparameter` if `p` is out of range.
 pub fn Dropout2d.new(mut g: Graph, p: f32, seed: u64) -> Dropout2d fails { Error } {
     let (seed_node, counter) = dropout_init(mut g, p, seed)?
     Dropout2d { seed: seed_node, counter, prob: p }
+}
+
+/// Returns a copy of `layer` with a static per-module `ModuleMode` override.
+pub fn Dropout2d.with_mode(layer: Dropout2d, mode: ModuleMode) -> Dropout2d {
+    Dropout2d { mode, ..layer }
 }
 
 /// Returns the configured channel drop probability `p`.
@@ -92,7 +247,46 @@ pub fn Dropout2d.forward(layer: Dropout2d, mut g: Graph, x: Node) -> Node fails 
     if shape.len() != 4 { fail .RankMismatch { expected: 4, actual: shape.len() } }
     let n = shape[0]
     let c = shape[3]
-    dropout_apply(mut g, x, [n, 1, 1, c], layer.seed, layer.counter, layer.prob)?
+    let flag = resolve_module_training_flag(mut g, layer.mode, layer.mode_override)?
+    dropout_apply_with_flag(mut g, x, [n, 1, 1, c], layer.seed, layer.counter, layer.prob, flag)?
+}
+
+/// Channel-wise volumetric 3D dropout over NDHWC `[N, D, H, W, C]` tensors.
+/// Drops entire `D x H x W` channels with probability `p`, scaling surviving channels by `1 / (1 - p)`
+/// in training mode and acting as exact identity in evaluation mode.
+@derive(Copy)
+pub struct Dropout3d {
+    pub seed: Node
+    pub counter: Node
+    priv prob: f32
+    pub mode: ModuleMode = .Inherit
+    priv mode_override: Option<Node> = .None
+}
+
+/// Creates a 3D channel-wise dropout layer with drop probability `p` in `[0, 1)` and `seed`.
+pub fn Dropout3d.new(mut g: Graph, p: f32, seed: u64) -> Dropout3d fails { Error } {
+    let (seed_node, counter) = dropout_init(mut g, p, seed)?
+    Dropout3d { seed: seed_node, counter, prob: p }
+}
+
+/// Returns a copy of `layer` with a static per-module `ModuleMode` override.
+pub fn Dropout3d.with_mode(layer: Dropout3d, mode: ModuleMode) -> Dropout3d {
+    Dropout3d { mode, ..layer }
+}
+
+/// Returns the configured channel drop probability `p`.
+pub fn Dropout3d.probability(layer: Dropout3d) -> f32 { layer.prob }
+
+/// Applies channel-wise 3D dropout over NDHWC `[N, D, H, W, C]` activations.
+pub fn Dropout3d.forward(layer: Dropout3d, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    if shape.len() != 5 { fail .RankMismatch { expected: 5, actual: shape.len() } }
+    let n = shape[0]
+    let c = shape[4]
+    let flag = resolve_module_training_flag(mut g, layer.mode, layer.mode_override)?
+    dropout_apply_with_flag(
+        mut g, x, [n, 1, 1, 1, c], layer.seed, layer.counter, layer.prob, flag,
+    )?
 }
 
 /// Per-sample stochastic depth (`DropPath`) over `[N, ...]` tensors.
@@ -103,12 +297,19 @@ pub struct DropPath {
     pub seed: Node
     pub counter: Node
     priv prob: f32
+    pub mode: ModuleMode = .Inherit
+    priv mode_override: Option<Node> = .None
 }
 
 /// Creates a stochastic depth (`DropPath`) layer with per-sample drop probability `p` in `[0, 1)` and deterministic `seed`, failing with `.InvalidHyperparameter` if `p` is out of range.
 pub fn DropPath.new(mut g: Graph, p: f32, seed: u64) -> DropPath fails { Error } {
     let (seed_node, counter) = dropout_init(mut g, p, seed)?
     DropPath { seed: seed_node, counter, prob: p }
+}
+
+/// Returns a copy of `layer` with a static per-module `ModuleMode` override.
+pub fn DropPath.with_mode(layer: DropPath, mode: ModuleMode) -> DropPath {
+    DropPath { mode, ..layer }
 }
 
 /// Returns the configured per-sample drop probability `p`.
@@ -121,5 +322,90 @@ pub fn DropPath.forward(layer: DropPath, mut g: Graph, x: Node) -> Node fails { 
     if layer.prob == 0.0 { return x }
     let mask_shape = Vec.filled(shape.len(), 1u64)
     mask_shape[0] = shape[0]
-    dropout_apply(mut g, x, mask_shape, layer.seed, layer.counter, layer.prob)?
+    let flag = resolve_module_training_flag(mut g, layer.mode, layer.mode_override)?
+    dropout_apply_with_flag(mut g, x, mask_shape, layer.seed, layer.counter, layer.prob, flag)?
+}
+
+// --- AlphaDropout & FeatureAlphaDropout ---
+
+/// Self-normalizing Alpha Dropout (Klambauer et al., 2017) for SELU networks.
+/// Randomly sets elements to `alpha' = -scale * alpha` and applies an affine transformation
+/// preserving zero mean and unit variance in training mode; exact identity in evaluation mode.
+@derive(Copy)
+pub struct AlphaDropout {
+    pub seed: Node
+    pub counter: Node
+    priv prob: f32
+    pub mode: ModuleMode = .Inherit
+    priv mode_override: Option<Node> = .None
+}
+
+/// Creates an `AlphaDropout` layer with drop probability `p` in `[0, 1)` and `seed`.
+pub fn AlphaDropout.new(mut g: Graph, p: f32, seed: u64) -> AlphaDropout fails { Error } {
+    let (seed_node, counter) = dropout_init(mut g, p, seed)?
+    AlphaDropout { seed: seed_node, counter, prob: p }
+}
+
+/// Returns a copy of `layer` with a static per-module `ModuleMode` override.
+pub fn AlphaDropout.with_mode(layer: AlphaDropout, mode: ModuleMode) -> AlphaDropout {
+    AlphaDropout { mode, ..layer }
+}
+
+/// Returns the configured drop probability `p`.
+pub fn AlphaDropout.probability(layer: AlphaDropout) -> f32 { layer.prob }
+
+/// Applies elementwise self-normalizing Alpha Dropout in training mode (exact identity in eval mode).
+pub fn AlphaDropout.forward(layer: AlphaDropout, mut g: Graph, x: Node) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    let flag = resolve_module_training_flag(mut g, layer.mode, layer.mode_override)?
+    alpha_dropout_apply_with_flag(mut g, x, shape, layer.seed, layer.counter, layer.prob, flag)?
+}
+
+/// Channel-wise self-normalizing Feature Alpha Dropout over channels-last `[N, ..., C]` tensors
+/// (rank >= 3). Masks entire spatial feature maps to `alpha'` with affine mean/variance preservation.
+@derive(Copy)
+pub struct FeatureAlphaDropout {
+    pub seed: Node
+    pub counter: Node
+    priv prob: f32
+    pub mode: ModuleMode = .Inherit
+    priv mode_override: Option<Node> = .None
+}
+
+/// Creates a `FeatureAlphaDropout` layer with channel drop probability `p` in `[0, 1)` and `seed`.
+pub fn FeatureAlphaDropout.new(
+    mut g: Graph,
+    p: f32,
+    seed: u64,
+) -> FeatureAlphaDropout fails { Error } {
+    let (seed_node, counter) = dropout_init(mut g, p, seed)?
+    FeatureAlphaDropout { seed: seed_node, counter, prob: p }
+}
+
+/// Returns a copy of `layer` with a static per-module `ModuleMode` override.
+pub fn FeatureAlphaDropout.with_mode(
+    layer: FeatureAlphaDropout,
+    mode: ModuleMode,
+) -> FeatureAlphaDropout {
+    FeatureAlphaDropout { mode, ..layer }
+}
+
+/// Returns the configured channel drop probability `p`.
+pub fn FeatureAlphaDropout.probability(layer: FeatureAlphaDropout) -> f32 { layer.prob }
+
+/// Applies channel-wise self-normalizing Alpha Dropout over `[N, ..., C]` (rank >= 3) tensors.
+pub fn FeatureAlphaDropout.forward(
+    layer: FeatureAlphaDropout,
+    mut g: Graph,
+    x: Node,
+) -> Node fails { Error } {
+    let shape = g.shape(x)?
+    if shape.len() < 3 { fail .RankMismatch { expected: 3, actual: shape.len() } }
+    let mask_shape = Vec.filled(shape.len(), 1u64)
+    mask_shape[0] = shape[0]
+    mask_shape[shape.len() - 1] = shape[shape.len() - 1]
+    let flag = resolve_module_training_flag(mut g, layer.mode, layer.mode_override)?
+    alpha_dropout_apply_with_flag(
+        mut g, x, mask_shape, layer.seed, layer.counter, layer.prob, flag,
+    )?
 }

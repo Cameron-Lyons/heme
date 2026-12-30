@@ -28,6 +28,31 @@ pub fn KvCache.reset(mut cache: KvCache) {
     cache.seq_len = 0
 }
 
+/// Rolls back `cache` to `new_len` tokens (`new_len <= cache.seq_len`), narrowing the cached
+/// key/value graph nodes in place (or resetting the cache when `new_len == 0`).
+pub fn KvCache.truncate(
+    mut cache: KvCache,
+    mut g: Graph,
+    new_len: u64,
+) fails { Error } {
+    if new_len > cache.seq_len {
+        fail .OutOfBounds { axis: 2, index: new_len }
+    }
+    if new_len == cache.seq_len { return }
+    if new_len == 0 {
+        cache.reset()
+        return
+    }
+    match (cache.keys, cache.values) {
+        (.Some(k), .Some(v)) => {
+            cache.keys = .Some(g.narrow(k, 2, 0, new_len)?)
+            cache.values = .Some(g.narrow(v, 2, 0, new_len)?)
+            cache.seq_len = new_len
+        }
+        _ => fail .IncompatibleShapes
+    }
+}
+
 /// Seeds a KV cache on `g` from materialized `[batch, num_kv_heads, seq_len, head_dim]` tensors.
 pub fn KvCache.from_tensors(
     mut g: Graph,
@@ -188,6 +213,39 @@ pub fn StaticKvCache.reset(cache: StaticKvCache, mut g: Graph) fails { Error } {
     g.set_buffer(cache.keys, Tensor.zeros(shape)?)?
     g.set_buffer(cache.values, Tensor.zeros(shape)?)?
     g.set_hyperparam(cache.position, 0.0)?
+}
+
+/// Rolls back `cache.position` to `new_len` (`new_len <= current_position`) without rebuilding `g`,
+/// so subsequent writes overwrite slots starting at `new_len`.
+pub fn StaticKvCache.truncate(
+    cache: StaticKvCache,
+    mut g: Graph,
+    new_len: u64,
+) fails { Error } {
+    let cur = cache.position_value(g)?
+    if new_len > cur {
+        fail .OutOfBounds { axis: 2, index: new_len }
+    }
+    g.set_hyperparam(cache.position, new_len.to_f32())?
+    g.ready = 0
+}
+
+/// Atomically rolls back every `StaticKvCache` in `caches` to `new_len`.
+pub fn StaticKvCache.truncate_all(
+    caches: [StaticKvCache],
+    mut g: Graph,
+    new_len: u64,
+) fails { Error } {
+    for c in caches {
+        let cur = c.position_value(g)?
+        if new_len > cur {
+            fail .OutOfBounds { axis: 2, index: new_len }
+        }
+    }
+    for c in caches {
+        g.set_hyperparam(c.position, new_len.to_f32())?
+    }
+    g.ready = 0
 }
 
 /// Reads back materialized `(keys, values)` cache tensors of shape `[B, kv_heads, max_len, Dh]`.
@@ -588,6 +646,9 @@ pub enum QuantKvScheme {
     /// Software OCP FP8 E4M3 (1 sign, 4 exponent bias 7, 3 mantissa, max finite 448.0)
     /// with per-head-token dynamic scale.
     Fp8E4M3
+    /// Symmetric signed 4-bit integer (`q in [-7, 7]`, packed 2 nibbles per byte, one `f32`
+    /// scale per head-token, ~8x compression vs `f32`).
+    Int4Symmetric
 }
 
 priv const QKV_FP8_E4M3_MAX: f32 = 448.0
@@ -1316,6 +1377,102 @@ pub fn QuantizedKvCache.reset(mut cache: QuantizedKvCache) {
     cache.v_zeros.clear()
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn qkv_bytes_per_vec(scheme: QuantKvScheme, head_dim: u64) -> u64 {
+    match scheme {
+        .Int4Symmetric => (head_dim + 1) / 2
+        _ => head_dim
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn qkv_quantize_vec_i4sym(src: [f32], mut dst: [u8]) -> f32 {
+    let n = src.len()
+    let packed_n = (n + 1) / 2
+    assert n <= MAX_SIMD_LEN && dst.len() == packed_n
+    let max_abs = qkv_max_abs_simd(src)
+    let raw = max_abs / 7.0
+    let scale = if raw == 0.0 { 1.0 } else { raw }
+    let inv_s = 1.0 / scale
+    let p: u64 = 0
+    let d: u64 = 0
+    while d < n {
+        let q0 = (src[d] * inv_s).round().clamp(-7.0, 7.0).to_i32()
+        let lo = (q0 + 8).to_u8() & 0x0Fu8
+        let hi: u8 = if d + 1 < n {
+            let q1 = (src[d + 1] * inv_s).round().clamp(-7.0, 7.0).to_i32()
+            (q1 + 8).to_u8() & 0x0Fu8
+        } else {
+            8u8 // encoded zero
+        }
+        dst[p] = lo | (hi << 4)
+        p += 1
+        d += 2
+    }
+    scale
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn qkv_dequant_vec_i4sym(src: [u8], src_base: u64, scale: f32, mut dst: [f32]) {
+    let n = dst.len()
+    let packed_n = (n + 1) / 2
+    assert n <= MAX_SIMD_LEN && src_base + packed_n <= src.len()
+    let p: u64 = 0
+    let d: u64 = 0
+    while d < n {
+        let byte = src[src_base + p]
+        let lo = (byte & 0x0Fu8).to_i32() - 8
+        dst[d] = lo.to_f32() * scale
+        if d + 1 < n {
+            let hi = ((byte >> 4) & 0x0Fu8).to_i32() - 8
+            dst[d + 1] = hi.to_f32() * scale
+        }
+        p += 1
+        d += 2
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn qkv_dot_i4sym(q: [f32], kd: [u8], k_base: u64, head_dim: u64) -> f32 {
+    let acc: f32 = 0.0
+    let p: u64 = 0
+    let d: u64 = 0
+    while d < head_dim {
+        let byte = kd[k_base + p]
+        let lo = ((byte & 0x0Fu8).to_i32() - 8).to_f32()
+        acc = std.f32.fma(q[d], lo, acc)
+        if d + 1 < head_dim {
+            let hi = (((byte >> 4) & 0x0Fu8).to_i32() - 8).to_f32()
+            acc = std.f32.fma(q[d + 1], hi, acc)
+        }
+        p += 1
+        d += 2
+    }
+    acc
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn qkv_axpy_i4sym(mut o: [f32], vd: [u8], v_base: u64, head_dim: u64, w: f32) {
+    let p: u64 = 0
+    let d: u64 = 0
+    while d < head_dim {
+        let byte = vd[v_base + p]
+        let lo = ((byte & 0x0Fu8).to_i32() - 8).to_f32()
+        o[d] = std.f32.fma(w, lo, o[d])
+        if d + 1 < head_dim {
+            let hi = (((byte >> 4) & 0x0Fu8).to_i32() - 8).to_f32()
+            o[d + 1] = std.f32.fma(w, hi, o[d + 1])
+        }
+        p += 1
+        d += 2
+    }
+}
+
 priv fn qkv_append_with_scratch(
     mut cache: QuantizedKvCache,
     k_src: [f32],
@@ -1325,8 +1482,9 @@ priv fn qkv_append_with_scratch(
     mut tmp_v: [u8],
 ) {
     let head_dim = cache.head_dim
+    let vec_bytes = qkv_bytes_per_vec(cache.scheme, head_dim)
     let new_slots = add_len * cache.batch_size * cache.num_kv_heads
-    let new_bytes = new_slots * head_dim
+    let new_bytes = new_slots * vec_bytes
     cache.k_data.reserve(new_bytes)
     cache.v_data.reserve(new_bytes)
     cache.k_scales.reserve(new_slots)
@@ -1397,6 +1555,26 @@ priv fn qkv_append_with_scratch(
                         ))
                         cache.k_data.push_bytes(tmp_k)
                         cache.v_data.push_bytes(tmp_v)
+                    }
+                }
+            }
+        }
+        .Int4Symmetric => {
+            for t in 0..add_len {
+                for b in 0..cache.batch_size {
+                    let b_off = b * b_stride + t * head_dim
+                    for h in 0..cache.num_kv_heads {
+                        let off = b_off + h * h_stride
+                        cache.k_scales.push(qkv_quantize_vec_i4sym(
+                            k_src[off..off + head_dim],
+                            mut tmp_k[0..vec_bytes],
+                        ))
+                        cache.v_scales.push(qkv_quantize_vec_i4sym(
+                            v_src[off..off + head_dim],
+                            mut tmp_v[0..vec_bytes],
+                        ))
+                        cache.k_data.push_bytes(tmp_k[0..vec_bytes])
+                        cache.v_data.push_bytes(tmp_v[0..vec_bytes])
                     }
                 }
             }
@@ -1584,6 +1762,22 @@ pub fn QuantizedKvCache.dequantize_kv(
                         let dst = dst_b + h * h_stride
                         qkv_dequant_vec_fp8(kd, src_base, ks[slot], mut km[dst..dst + head_dim])
                         qkv_dequant_vec_fp8(vd, src_base, vs[slot], mut vm[dst..dst + head_dim])
+                    }
+                }
+            }
+        }
+        .Int4Symmetric => {
+            let vec_bytes = qkv_bytes_per_vec(cache.scheme, head_dim)
+            for t in 0..cache.seq_len {
+                for b in 0..cache.batch_size {
+                    let dst_b = b * b_stride + t * head_dim
+                    let slot_b = (t * cache.batch_size + b) * cache.num_kv_heads
+                    for h in 0..cache.num_kv_heads {
+                        let slot = slot_b + h
+                        let src_base = slot * vec_bytes
+                        let dst = dst_b + h * h_stride
+                        qkv_dequant_vec_i4sym(kd, src_base, ks[slot], mut km[dst..dst + head_dim])
+                        qkv_dequant_vec_i4sym(vd, src_base, vs[slot], mut vm[dst..dst + head_dim])
                     }
                 }
             }
@@ -2002,6 +2196,72 @@ priv fn qkv_attn_fp8(
     }
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn qkv_attn_i4sym(
+    q_data: [f32],
+    kd: [u8],
+    vd: [u8],
+    ks: [f32],
+    vs: [f32],
+    mut out: [f32],
+    mut o_buf: [f32],
+    batch: u64,
+    num_q_heads: u64,
+    num_kv_heads: u64,
+    q_len: u64,
+    kv_len: u64,
+    head_dim: u64,
+    offset: u64,
+    causal: bool,
+) fails { Error } {
+    assert o_buf.len() >= head_dim
+    let vec_bytes = (head_dim + 1) / 2
+    let group_size = num_q_heads / num_kv_heads
+    let inv_sqrt_d = (1.0 / head_dim.to_f64().sqrt()).to_f32()
+    let q_h_stride = q_len * head_dim
+    let q_b_stride = num_q_heads * q_h_stride
+    let slot_t_stride = batch * num_kv_heads
+    let sc0: [f32; 32] = [0.0; 32]
+
+    for b in 0..batch {
+        for qh in 0..num_q_heads {
+            let kvh = qh / group_size
+            let slot_bh = b * num_kv_heads + kvh
+            let qh_base = b * q_b_stride + qh * q_h_stride
+            for qr in 0..q_len {
+                let active_kv = srv_active_kv(kv_len, offset, qr, causal)
+                if active_kv == 0 { fail .NonFinite }
+                let q_off = qh_base + qr * head_dim
+                let qs = q_data[q_off..q_off + head_dim]
+                let m_cur = std.f32.NEG_INFINITY
+                let l_cur: f64 = 0.0
+                std.slice.fill(mut o_buf[0..head_dim], 0.0)
+                let kt0: u64 = 0
+                while kt0 < active_kv {
+                    let cnt = std.num.min(32, active_kv - kt0)
+                    for c in 0..cnt {
+                        let slot = (kt0 + c) * slot_t_stride + slot_bh
+                        sc0[c] = qkv_dot_i4sym(qs, kd, slot * vec_bytes, head_dim) * (ks[slot] * inv_sqrt_d)
+                    }
+                    let alpha = srv_chunk_online_softmax(mut sc0[0..cnt], cnt, mut m_cur, mut l_cur)
+                    if alpha != 1.0 { srv_rescale_acc(mut o_buf[0..head_dim], alpha) }
+                    for c in 0..cnt {
+                        let p = sc0[c]
+                        if p != 0.0 {
+                            let slot = (kt0 + c) * slot_t_stride + slot_bh
+                            qkv_axpy_i4sym(mut o_buf[0..head_dim], vd, slot * vec_bytes, head_dim, p * vs[slot])
+                        }
+                    }
+                    kt0 += cnt
+                }
+                if !m_cur.is_finite() { fail .NonFinite }
+                sdpa_store_norm_row(o_buf[0..head_dim], mut out[q_off..q_off + head_dim], (1.0 / l_cur).to_f32())
+            }
+        }
+    }
+}
+
 priv fn qkv_attention_dispatch(
     cache: QuantizedKvCache,
     q_data: [f32],
@@ -2057,6 +2317,25 @@ priv fn qkv_attention_dispatch(
         }
         .Fp8E4M3 => {
             qkv_attn_fp8(
+                q_data,
+                cache.k_data.view_of(),
+                cache.v_data.view_of(),
+                cache.k_scales.view_of(),
+                cache.v_scales.view_of(),
+                mut out,
+                mut o_buf,
+                batch,
+                num_q_heads,
+                cache.num_kv_heads,
+                q_len,
+                cache.seq_len,
+                head_dim,
+                offset,
+                causal,
+            )?
+        }
+        .Int4Symmetric => {
+            qkv_attn_i4sym(
                 q_data,
                 cache.k_data.view_of(),
                 cache.v_data.view_of(),
@@ -2165,6 +2444,16 @@ priv fn qkv_attn_gqa_gemm(
                             let db = t * head_dim
                             qkv_dequant_vec_fp8(kd, sb, ks[slot], mut kt_m[db..db + head_dim])
                             qkv_dequant_vec_fp8(vd, sb, vs[slot], mut vt_m[db..db + head_dim])
+                        }
+                    }
+                    .Int4Symmetric => {
+                        let vec_bytes = qkv_bytes_per_vec(cache.scheme, head_dim)
+                        for t in 0..bk {
+                            let slot = (k0 + t) * slot_t_stride + slot_bh
+                            let sb = slot * vec_bytes
+                            let db = t * head_dim
+                            qkv_dequant_vec_i4sym(kd, sb, ks[slot], mut kt_m[db..db + head_dim])
+                            qkv_dequant_vec_i4sym(vd, sb, vs[slot], mut vt_m[db..db + head_dim])
                         }
                     }
                 }
@@ -2301,6 +2590,448 @@ pub fn QuantizedKvCache.attention_eager(
             cache, q_data, mut out.view_of_mut(), mut o_heap.view_of_mut(),
             batch, num_q_heads, q_len, head_dim, offset, causal,
         )?
+    }
+    Tensor.from_vec(qs, move out)?
+}
+
+/// Rolls back `cache` to `new_len` tokens (`new_len <= cache.seq_len`) in O(1) time.
+pub fn QuantizedKvCache.truncate(
+    mut cache: QuantizedKvCache,
+    new_len: u64,
+) fails { Error } {
+    if new_len > cache.seq_len {
+        fail .OutOfBounds { axis: 2, index: new_len }
+    }
+    if new_len == cache.seq_len { return }
+    let slots = new_len * cache.batch_size * cache.num_kv_heads
+    let vec_bytes = qkv_bytes_per_vec(cache.scheme, cache.head_dim)
+    cache.k_data.truncate(slots * vec_bytes)
+    cache.v_data.truncate(slots * vec_bytes)
+    cache.k_scales.truncate(slots)
+    cache.v_scales.truncate(slots)
+    if cache.scheme is .Int8Asymmetric {
+        cache.k_zeros.truncate(slots)
+        cache.v_zeros.truncate(slots)
+    }
+    cache.seq_len = new_len
+}
+
+priv fn qkv_compact_by_indices(mut cache: QuantizedKvCache, keep: [u64]) {
+    let slots_per_tok = cache.batch_size * cache.num_kv_heads
+    let vec_bytes = qkv_bytes_per_vec(cache.scheme, cache.head_dim)
+    let bytes_per_tok = slots_per_tok * vec_bytes
+    let has_zeros = cache.scheme is .Int8Asymmetric
+    let new_len = keep.len()
+
+    let new_kd: Vec<u8> = Vec.with_capacity(new_len * bytes_per_tok)
+    let new_vd: Vec<u8> = Vec.with_capacity(new_len * bytes_per_tok)
+    let new_ks: Vec<f32> = Vec.with_capacity(new_len * slots_per_tok)
+    let new_vs: Vec<f32> = Vec.with_capacity(new_len * slots_per_tok)
+    let new_kz: Vec<u8> = if has_zeros { Vec.with_capacity(new_len * slots_per_tok) } else { [] }
+    let new_vz: Vec<u8> = if has_zeros { Vec.with_capacity(new_len * slots_per_tok) } else { [] }
+
+    for t in keep {
+        let sb = t * slots_per_tok
+        let bb = t * bytes_per_tok
+        new_kd.push_bytes(cache.k_data[bb..bb + bytes_per_tok])
+        new_vd.push_bytes(cache.v_data[bb..bb + bytes_per_tok])
+        for k in 0..slots_per_tok {
+            new_ks.push(cache.k_scales[sb + k])
+            new_vs.push(cache.v_scales[sb + k])
+            if has_zeros {
+                new_kz.push_byte(cache.k_zeros[sb + k])
+                new_vz.push_byte(cache.v_zeros[sb + k])
+            }
+        }
+    }
+    cache.k_data = move new_kd
+    cache.v_data = move new_vd
+    cache.k_scales = move new_ks
+    cache.v_scales = move new_vs
+    cache.k_zeros = move new_kz
+    cache.v_zeros = move new_vz
+    cache.seq_len = new_len
+}
+
+/// Attention Sink / StreamingLLM KV cache eviction: pins the initial `sink_tokens` positions
+/// and retains the `recent_window` most recent positions, evicting intermediate tokens in place.
+/// Returns the number of evicted token positions.
+pub fn QuantizedKvCache.evict_streaming_llm(
+    mut cache: QuantizedKvCache,
+    sink_tokens: u64,
+    recent_window: u64,
+) -> u64 fails { Error } {
+    if sink_tokens + recent_window == 0 { fail .InvalidHyperparameter }
+    let budget = sink_tokens + recent_window
+    if cache.seq_len <= budget { return 0 }
+    let evicted = cache.seq_len - budget
+    let keep: Vec<u64> = Vec.with_capacity(budget)
+    for t in 0..sink_tokens { keep.push(t) }
+    let recent_start = cache.seq_len - recent_window
+    for t in recent_start..cache.seq_len { keep.push(t) }
+    qkv_compact_by_indices(mut cache, keep.view_of())
+    evicted
+}
+
+/// Heavy-Hitter Oracle (H2O) KV cache eviction: pins the first `sink_tokens` positions,
+/// keeps the `recent_budget` most recent positions, and selects the top `heavy_hitter_budget`
+/// intermediate positions ranked by `cumulative_scores` (preserving chronological order).
+/// Returns the number of evicted token positions.
+pub fn QuantizedKvCache.evict_h2o(
+    mut cache: QuantizedKvCache,
+    sink_tokens: u64,
+    heavy_hitter_budget: u64,
+    recent_budget: u64,
+    cumulative_scores: [f32],
+) -> u64 fails { Error } {
+    if cumulative_scores.len() != cache.seq_len { fail .IncompatibleShapes }
+    let budget = sink_tokens + heavy_hitter_budget + recent_budget
+    if budget == 0 { fail .InvalidHyperparameter }
+    if cache.seq_len <= budget { return 0 }
+
+    let recent_start = if cache.seq_len > recent_budget { cache.seq_len - recent_budget } else { 0 }
+    let mid_start = std.num.min(sink_tokens, recent_start)
+    let mid_cands: Vec<(f32, u64)> = []
+    for t in mid_start..recent_start {
+        let sc = cumulative_scores[t]
+        if !sc.is_finite() { fail .NonFinite }
+        mid_cands.push((sc, t))
+    }
+    // Sort middle candidates descending by score (tie-break by position ascending).
+    mid_cands.sort_by { a, b =>
+        if a.0 > b.0 {
+            .Less
+        } else if a.0 < b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let keep_mid: Vec<u64> = []
+    let take_hh = std.num.min(heavy_hitter_budget, mid_cands.len())
+    for i in 0..take_hh { keep_mid.push(mid_cands[i].1) }
+    keep_mid.sort()
+
+    let keep: Vec<u64> = Vec.with_capacity(mid_start + keep_mid.len() + (cache.seq_len - recent_start))
+    for t in 0..mid_start { keep.push(t) }
+    for t in keep_mid { keep.push(t) }
+    for t in recent_start..cache.seq_len { keep.push(t) }
+    let evicted = cache.seq_len - keep.len()
+    qkv_compact_by_indices(mut cache, keep.view_of())
+    evicted
+}
+
+/// Runs quantized GQA attention and additionally returns per-key-position attention weight sums
+/// (`Vec<f32>` of length `cache.seq_len`, summed across batch, query heads, and query rows)
+/// suitable for accumulating Heavy-Hitter Oracle (H2O) eviction scores.
+pub fn QuantizedKvCache.attention_eager_with_scores(
+    cache: QuantizedKvCache,
+    queries: Tensor,
+    offset: u64,
+    causal: bool,
+) -> (Tensor, Vec<f32>) fails { Error } {
+    let qs = queries.shape()
+    if qs.len() != 4 || cache.seq_len == 0 { fail .IncompatibleShapes }
+    let batch = qs[0]
+    let num_q_heads = qs[1]
+    let q_len = qs[2]
+    let head_dim = qs[3]
+    if batch != cache.batch_size
+        || head_dim != cache.head_dim
+        || num_q_heads < cache.num_kv_heads
+        || num_q_heads % cache.num_kv_heads != 0 {
+        fail .IncompatibleShapes
+    }
+    let .Some((k_f32, v_f32)) = cache.dequantize_kv()? else { fail .IncompatibleShapes }
+    let q_d = queries.data()
+    let k_d = k_f32.data()
+    let v_d = v_f32.data()
+    let kv_len = cache.seq_len
+    let group_size = num_q_heads / cache.num_kv_heads
+    let inv_sqrt_d = 1.0 / head_dim.to_f64().sqrt()
+
+    let out = Vec.filled(q_d.len(), 0.0f32)
+    let key_scores = Vec.filled(kv_len, 0.0f32)
+    let probs = Vec.filled(kv_len, 0.0f64)
+
+    for b in 0..batch {
+        for qh in 0..num_q_heads {
+            let kvh = qh / group_size
+            let k_base = (b * cache.num_kv_heads + kvh) * kv_len * head_dim
+            let q_base = (b * num_q_heads + qh) * q_len * head_dim
+            for qr in 0..q_len {
+                let active_kv = srv_active_kv(kv_len, offset, qr, causal)
+                if active_kv == 0 { fail .NonFinite }
+                let q_off = q_base + qr * head_dim
+                let max_s = std.f64.NEG_INFINITY
+                for kt in 0..active_kv {
+                    let k_off = k_base + kt * head_dim
+                    let dot: f64 = 0.0
+                    for d in 0..head_dim {
+                        dot += q_d[q_off + d].to_f64() * k_d[k_off + d].to_f64()
+                    }
+                    let sc = dot * inv_sqrt_d
+                    probs[kt] = sc
+                    if sc > max_s { max_s = sc }
+                }
+                let denom: f64 = 0.0
+                for kt in 0..active_kv {
+                    let e = (probs[kt] - max_s).exp()
+                    probs[kt] = e
+                    denom += e
+                }
+                let inv_den = 1.0 / denom
+                for kt in 0..active_kv {
+                    let w = probs[kt] * inv_den
+                    key_scores[kt] += w.to_f32()
+                    let v_off = k_base + kt * head_dim
+                    for d in 0..head_dim {
+                        out[q_off + d] += (w * v_d[v_off + d].to_f64()).to_f32()
+                    }
+                }
+            }
+        }
+    }
+    (Tensor.from_vec(qs, move out)?, move key_scores)
+}
+
+// =========================================================================
+// Fixed-Shape O(1) Ring-Buffer Sliding-Window KV Cache
+// =========================================================================
+
+/// Fixed-shape O(1) ring-buffer sliding-window KV cache preallocating exactly
+/// `[batch_size, num_kv_heads, window_size, head_dim]` storage for keys and values.
+/// Appending new tokens wraps `write_pos` modulo `window_size` with zero buffer reallocation.
+pub struct RingSlidingWindowKvCache {
+    pub batch_size: u64
+    pub num_kv_heads: u64
+    pub window_size: u64
+    pub head_dim: u64
+    pub seq_len: u64
+    pub total_seen: u64
+    pub evicted: u64
+    priv write_pos: u64
+    priv k_buf: Vec<f32>
+    priv v_buf: Vec<f32>
+}
+
+/// Allocates a fixed-shape ring-buffer sliding-window KV cache of capacity `window_size`.
+pub fn RingSlidingWindowKvCache.new(
+    batch_size: u64,
+    num_kv_heads: u64,
+    window_size: u64,
+    head_dim: u64,
+) -> RingSlidingWindowKvCache fails { Error } {
+    if batch_size == 0 || num_kv_heads == 0 || window_size == 0 || head_dim == 0 {
+        fail .InvalidHyperparameter
+    }
+    let total = elements([batch_size, num_kv_heads, window_size, head_dim])?
+    RingSlidingWindowKvCache {
+        batch_size,
+        num_kv_heads,
+        window_size,
+        head_dim,
+        seq_len: 0,
+        total_seen: 0,
+        evicted: 0,
+        write_pos: 0,
+        k_buf: Vec.filled(total, 0.0f32),
+        v_buf: Vec.filled(total, 0.0f32),
+    }
+}
+
+/// Number of tokens currently retained in the ring buffer (`<= window_size`).
+pub fn RingSlidingWindowKvCache.len(cache: RingSlidingWindowKvCache) -> u64 { cache.seq_len }
+
+/// Returns true when no tokens have been written into the ring buffer.
+pub fn RingSlidingWindowKvCache.is_empty(cache: RingSlidingWindowKvCache) -> bool {
+    cache.seq_len == 0
+}
+
+/// Clears ring cursors and counters without reallocating the fixed backing buffers.
+pub fn RingSlidingWindowKvCache.reset(mut cache: RingSlidingWindowKvCache) {
+    cache.seq_len = 0
+    cache.total_seen = 0
+    cache.evicted = 0
+    cache.write_pos = 0
+    std.slice.fill(mut cache.k_buf.view_of_mut(), 0.0)
+    std.slice.fill(mut cache.v_buf.view_of_mut(), 0.0)
+}
+
+/// Rolls back the newest `drop_tokens` written positions (`drop_tokens <= cache.seq_len`),
+/// rewinding `write_pos`, `seq_len`, and `total_seen` in O(1) time.
+pub fn RingSlidingWindowKvCache.truncate_last(
+    mut cache: RingSlidingWindowKvCache,
+    drop_tokens: u64,
+) fails { Error } {
+    if drop_tokens > cache.seq_len {
+        fail .OutOfBounds { axis: 2, index: drop_tokens }
+    }
+    cache.seq_len -= drop_tokens
+    cache.total_seen -= drop_tokens
+    let rem = drop_tokens % cache.window_size
+    cache.write_pos = (cache.write_pos + cache.window_size - rem) % cache.window_size
+}
+
+/// Appends `[batch_size, num_kv_heads, add_len, head_dim]` keys and values into the fixed-shape
+/// ring buffer in place, overwriting oldest positions modulo `window_size` with zero allocation.
+pub fn RingSlidingWindowKvCache.append_eager(
+    mut cache: RingSlidingWindowKvCache,
+    new_k: Tensor,
+    new_v: Tensor,
+) fails { Error } {
+    let ks = new_k.shape()
+    let vs = new_v.shape()
+    if ks.len() != 4 || !ks.eq(vs) { fail .IncompatibleShapes }
+    if ks[0] != cache.batch_size
+        || ks[1] != cache.num_kv_heads
+        || ks[3] != cache.head_dim {
+        fail .IncompatibleShapes
+    }
+    let add_len = ks[2]
+    let k_src = new_k.data()
+    let v_src = new_v.data()
+    if !all_finite_simd(k_src) || !all_finite_simd(v_src) { fail .NonFinite }
+
+    let hd = cache.head_dim
+    let win = cache.window_size
+    let h_in_stride = add_len * hd
+    let b_in_stride = cache.num_kv_heads * h_in_stride
+    let h_buf_stride = win * hd
+    let b_buf_stride = cache.num_kv_heads * h_buf_stride
+
+    for t in 0..add_len {
+        let slot = cache.write_pos
+        for b in 0..cache.batch_size {
+            for h in 0..cache.num_kv_heads {
+                let src_off = b * b_in_stride + h * h_in_stride + t * hd
+                let dst_off = b * b_buf_stride + h * h_buf_stride + slot * hd
+                for d in 0..hd {
+                    cache.k_buf[dst_off + d] = k_src[src_off + d]
+                    cache.v_buf[dst_off + d] = v_src[src_off + d]
+                }
+            }
+        }
+        cache.write_pos = (cache.write_pos + 1) % win
+        cache.total_seen += 1
+        if cache.seq_len < win {
+            cache.seq_len += 1
+        } else {
+            cache.evicted += 1
+        }
+    }
+}
+
+/// Returns the retained ring-buffer keys and values unwrapped into chronological order
+/// (`[batch_size, num_kv_heads, seq_len, head_dim]`), or `.None` if empty.
+pub fn RingSlidingWindowKvCache.to_ordered_tensors(
+    cache: RingSlidingWindowKvCache,
+) -> Option<(Tensor, Tensor)> fails { Error } {
+    if cache.seq_len == 0 { return .None }
+    let shape: [u64; 4] = [cache.batch_size, cache.num_kv_heads, cache.seq_len, cache.head_dim]
+    let total = elements(shape)?
+    let k_out = Vec.filled(total, 0.0f32)
+    let v_out = Vec.filled(total, 0.0f32)
+    let win = cache.window_size
+    let hd = cache.head_dim
+    let oldest = (cache.write_pos + win - cache.seq_len) % win
+    let h_out_stride = cache.seq_len * hd
+    let b_out_stride = cache.num_kv_heads * h_out_stride
+    let h_buf_stride = win * hd
+    let b_buf_stride = cache.num_kv_heads * h_buf_stride
+
+    for pos in 0..cache.seq_len {
+        let slot = (oldest + pos) % win
+        for b in 0..cache.batch_size {
+            for h in 0..cache.num_kv_heads {
+                let src_off = b * b_buf_stride + h * h_buf_stride + slot * hd
+                let dst_off = b * b_out_stride + h * h_out_stride + pos * hd
+                for d in 0..hd {
+                    k_out[dst_off + d] = cache.k_buf[src_off + d]
+                    v_out[dst_off + d] = cache.v_buf[src_off + d]
+                }
+            }
+        }
+    }
+    .Some((Tensor.from_vec(shape, move k_out)?, Tensor.from_vec(shape, move v_out)?))
+}
+
+/// Performs exact GQA scaled dot-product attention directly against the fixed-shape ring buffer
+/// without materializing unwrapped key/value tensors. For causal attention, `queries` (`q_len`)
+/// correspond to the newest `q_len` positions stored in the ring buffer (`q_len <= cache.seq_len`).
+pub fn RingSlidingWindowKvCache.attention_eager(
+    cache: RingSlidingWindowKvCache,
+    queries: Tensor,
+    causal: bool,
+) -> Tensor fails { Error } {
+    let qs = queries.shape()
+    if qs.len() != 4 || cache.seq_len == 0 { fail .IncompatibleShapes }
+    let batch = qs[0]
+    let num_q_heads = qs[1]
+    let q_len = qs[2]
+    let head_dim = qs[3]
+    if batch != cache.batch_size
+        || head_dim != cache.head_dim
+        || num_q_heads < cache.num_kv_heads
+        || num_q_heads % cache.num_kv_heads != 0
+        || (causal && q_len > cache.seq_len) {
+        fail .IncompatibleShapes
+    }
+    let q_d = queries.data()
+    if !all_finite_simd(q_d) { fail .NonFinite }
+
+    let win = cache.window_size
+    let oldest = (cache.write_pos + win - cache.seq_len) % win
+    let offset = cache.seq_len - q_len
+    let group_size = num_q_heads / cache.num_kv_heads
+    let inv_sqrt_d = 1.0 / head_dim.to_f64().sqrt()
+    let h_buf_stride = win * head_dim
+    let b_buf_stride = cache.num_kv_heads * h_buf_stride
+
+    let out = Vec.filled(q_d.len(), 0.0f32)
+    let scores = Vec.filled(cache.seq_len, 0.0f64)
+
+    for b in 0..batch {
+        for qh in 0..num_q_heads {
+            let kvh = qh / group_size
+            let kv_base = b * b_buf_stride + kvh * h_buf_stride
+            let q_base = (b * num_q_heads + qh) * q_len * head_dim
+            for qr in 0..q_len {
+                let active_kv = if causal { offset + qr + 1 } else { cache.seq_len }
+                let q_off = q_base + qr * head_dim
+                let max_s = std.f64.NEG_INFINITY
+                for kt in 0..active_kv {
+                    let slot = (oldest + kt) % win
+                    let k_off = kv_base + slot * head_dim
+                    let dot: f64 = 0.0
+                    for d in 0..head_dim {
+                        dot += q_d[q_off + d].to_f64() * cache.k_buf[k_off + d].to_f64()
+                    }
+                    let sc = dot * inv_sqrt_d
+                    scores[kt] = sc
+                    if sc > max_s { max_s = sc }
+                }
+                let denom: f64 = 0.0
+                for kt in 0..active_kv {
+                    let e = (scores[kt] - max_s).exp()
+                    scores[kt] = e
+                    denom += e
+                }
+                let inv_den = 1.0 / denom
+                for kt in 0..active_kv {
+                    let w = scores[kt] * inv_den
+                    let slot = (oldest + kt) % win
+                    let v_off = kv_base + slot * head_dim
+                    for d in 0..head_dim {
+                        out[q_off + d] += (w * cache.v_buf[v_off + d].to_f64()).to_f32()
+                    }
+                }
+            }
+        }
     }
     Tensor.from_vec(qs, move out)?
 }

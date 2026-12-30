@@ -1,0 +1,928 @@
+/// DeepSeek-V2 / DeepSeek-V3 architecture: Multi-head Latent Attention (MLA) with decoupled RoPE,
+/// compressed latent KV cache (`MlaKvCache`), and shared+routed MoE with sigmoid routing and
+/// aux-loss-free dynamic bias balancing.
+namespace heme
+
+// =========================================================================
+// 1. DeepSeek-V2/V3 Configuration & Parsers
+// =========================================================================
+
+/// Configuration for `DeepSeekModel` (DeepSeek-V2 / DeepSeek-V3).
+@derive(Show)
+pub struct DeepSeekConfig {
+    pub vocab_size: u64
+    pub max_seq_len: u64
+    pub dim: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    /// Low-rank KV compression dimension `d_c` (latent vector stored in `MlaKvCache`).
+    pub kv_lora_rank: u64
+    /// Optional low-rank query compression dimension `d'_c` (`0` disables Q compression).
+    pub q_lora_rank: u64 = 0
+    /// Per-head non-positional (NoPE) query/key width.
+    pub qk_nope_head_dim: u64
+    /// Per-head decoupled RoPE width (must be even).
+    pub qk_rope_head_dim: u64
+    /// Per-head value width.
+    pub v_head_dim: u64
+    /// Dense FFN intermediate size (used on first `first_k_dense_replace` layers).
+    pub intermediate_size: u64
+    /// Per-expert MoE intermediate size.
+    pub moe_intermediate_size: u64
+    /// Number of routed experts per MoE layer (`0` uses dense SwiGLU on all layers).
+    pub num_routed_experts: u64 = 0
+    /// Number of always-active shared experts per MoE layer.
+    pub num_shared_experts: u64 = 0
+    /// Active routed experts selected per token.
+    pub num_experts_per_tok: u64 = 2
+    /// Leading dense layers before MoE layers begin.
+    pub first_k_dense_replace: u64 = 0
+    /// Uses DeepSeek-V3 sigmoid gating with aux-loss-free dynamic router biases (else softmax).
+    pub use_sigmoid_routing: bool = true
+    /// Router scaling factor applied to top-k scores.
+    pub routed_scaling_factor: f32 = 1.0
+    /// Optional router z-loss weight (`0.0` disables).
+    pub router_z_loss_coef: f32 = 0.0
+    pub rope_theta: f32 = 10000.0
+    pub rope_scaling: RopeScaling = .None
+    pub norm_epsilon: f32 = 1.0e-6
+    pub tie_weights: bool = false
+}
+
+priv fn dsk_validate_config(c: DeepSeekConfig) fails { Error } {
+    if c.vocab_size == 0
+        || c.max_seq_len == 0
+        || c.dim == 0
+        || c.num_layers == 0
+        || c.num_heads == 0
+        || c.kv_lora_rank == 0
+        || c.qk_nope_head_dim == 0
+        || c.qk_rope_head_dim == 0
+        || c.qk_rope_head_dim % 2 != 0
+        || c.v_head_dim == 0
+        || c.intermediate_size == 0
+        || c.moe_intermediate_size == 0
+        || !c.rope_theta.is_finite()
+        || c.rope_theta <= 0.0
+        || !c.norm_epsilon.is_finite()
+        || c.norm_epsilon <= 0.0
+        || !c.routed_scaling_factor.is_finite()
+        || c.routed_scaling_factor <= 0.0
+        || !c.router_z_loss_coef.is_finite()
+        || c.router_z_loss_coef < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    if c.num_routed_experts > 0
+        && (c.num_experts_per_tok == 0 || c.num_experts_per_tok > c.num_routed_experts) {
+        fail .InvalidHyperparameter
+    }
+}
+
+/// Parses a HuggingFace DeepSeek-V2/V3 `config.json` string into a validated `DeepSeekConfig`.
+pub fn DeepSeekConfig.from_hf_json(json: str) -> DeepSeekConfig fails { Error } {
+    dsk_parse_hf_json(json) catch {
+        std.json.Bad => fail Error.BadFormat,
+        _ => ?,
+    }
+}
+
+priv fn dsk_parse_hf_json(json: str) -> DeepSeekConfig fails { Error, std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    if bytes.is_empty() { fail Error.BadFormat }
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { fail Error.BadFormat }
+
+    let vocab_size: Option<u64> = .None
+    let max_seq_len: u64 = 4096
+    let dim: Option<u64> = .None
+    let num_layers: Option<u64> = .None
+    let num_heads: Option<u64> = .None
+    let kv_lora_rank: Option<u64> = .None
+    let q_lora_rank: u64 = 0
+    let qk_nope_head_dim: Option<u64> = .None
+    let qk_rope_head_dim: Option<u64> = .None
+    let v_head_dim: Option<u64> = .None
+    let intermediate_size: Option<u64> = .None
+    let moe_intermediate_size: Option<u64> = .None
+    let num_routed_experts: u64 = 0
+    let num_shared_experts: u64 = 0
+    let num_experts_per_tok: u64 = 2
+    let first_k_dense_replace: u64 = 0
+    let use_sigmoid_routing = true
+    let routed_scaling_factor: f32 = 1.0
+    let rope_theta: f32 = 10000.0
+    let norm_epsilon: f32 = 1.0e-6
+    let tie_weights = false
+
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("vocab_size") {
+            vocab_size = .Some(f.value.as_u64()?)
+        } else if f.key_eq("max_position_embeddings") {
+            max_seq_len = f.value.as_u64()?
+        } else if f.key_eq("hidden_size") {
+            dim = .Some(f.value.as_u64()?)
+        } else if f.key_eq("num_hidden_layers") {
+            num_layers = .Some(f.value.as_u64()?)
+        } else if f.key_eq("num_attention_heads") {
+            num_heads = .Some(f.value.as_u64()?)
+        } else if f.key_eq("kv_lora_rank") {
+            kv_lora_rank = .Some(f.value.as_u64()?)
+        } else if f.key_eq("q_lora_rank") {
+            if !(f.value.kind()? is .Null) { q_lora_rank = f.value.as_u64()? }
+        } else if f.key_eq("qk_nope_head_dim") {
+            qk_nope_head_dim = .Some(f.value.as_u64()?)
+        } else if f.key_eq("qk_rope_head_dim") {
+            qk_rope_head_dim = .Some(f.value.as_u64()?)
+        } else if f.key_eq("v_head_dim") {
+            v_head_dim = .Some(f.value.as_u64()?)
+        } else if f.key_eq("intermediate_size") {
+            intermediate_size = .Some(f.value.as_u64()?)
+        } else if f.key_eq("moe_intermediate_size") {
+            moe_intermediate_size = .Some(f.value.as_u64()?)
+        } else if f.key_eq("n_routed_experts") {
+            if !(f.value.kind()? is .Null) { num_routed_experts = f.value.as_u64()? }
+        } else if f.key_eq("n_shared_experts") {
+            if !(f.value.kind()? is .Null) { num_shared_experts = f.value.as_u64()? }
+        } else if f.key_eq("num_experts_per_tok") {
+            if !(f.value.kind()? is .Null) { num_experts_per_tok = f.value.as_u64()? }
+        } else if f.key_eq("first_k_dense_replace") {
+            first_k_dense_replace = f.value.as_u64()?
+        } else if f.key_eq("scoring_func") {
+            use_sigmoid_routing = f.value.as_str()? == "sigmoid"
+        } else if f.key_eq("routed_scaling_factor") {
+            routed_scaling_factor = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("rope_theta") {
+            rope_theta = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("rms_norm_eps") {
+            norm_epsilon = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("tie_word_embeddings") {
+            tie_weights = f.value.as_bool()?
+        } else {
+            let v = f.value
+            v.skip_value()?
+        }
+    }
+
+    let .Some(vs) = vocab_size else { fail Error.BadFormat }
+    let .Some(d) = dim else { fail Error.BadFormat }
+    let .Some(nl) = num_layers else { fail Error.BadFormat }
+    let .Some(nh) = num_heads else { fail Error.BadFormat }
+    let .Some(kvlr) = kv_lora_rank else { fail Error.BadFormat }
+    let .Some(qnope) = qk_nope_head_dim else { fail Error.BadFormat }
+    let .Some(qrope) = qk_rope_head_dim else { fail Error.BadFormat }
+    let .Some(vhd) = v_head_dim else { fail Error.BadFormat }
+    let .Some(inter) = intermediate_size else { fail Error.BadFormat }
+    let moe_inter = match moe_intermediate_size {
+        .Some(v) => v
+        .None => inter
+    }
+    let cfg = DeepSeekConfig {
+        vocab_size: vs,
+        max_seq_len,
+        dim: d,
+        num_layers: nl,
+        num_heads: nh,
+        kv_lora_rank: kvlr,
+        q_lora_rank,
+        qk_nope_head_dim: qnope,
+        qk_rope_head_dim: qrope,
+        v_head_dim: vhd,
+        intermediate_size: inter,
+        moe_intermediate_size: moe_inter,
+        num_routed_experts,
+        num_shared_experts,
+        num_experts_per_tok,
+        first_k_dense_replace,
+        use_sigmoid_routing,
+        routed_scaling_factor,
+        rope_theta,
+        norm_epsilon,
+        tie_weights,
+    }
+    dsk_validate_config(cfg)?
+    cfg
+}
+
+/// Extracts a `DeepSeekConfig` from GGUF v3 `deepseek2.*` architecture metadata.
+pub fn DeepSeekConfig.from_gguf_index(idx: GgufIndex) -> DeepSeekConfig fails { Error } {
+    let vocab_size: u64 = if tok_ldr_gguf_u64(idx, "deepseek2.vocab_size")? is .Some(v) {
+        v
+    } else if idx.tensor_desc("token_embd.weight") is .Some(desc) && desc.dims.len() == 2 {
+        desc.dims[0]
+    } else {
+        fail .BadFormat
+    }
+    let max_seq_len = match tok_ldr_gguf_u64(idx, "deepseek2.context_length")? {
+        .Some(v) => v
+        .None => 4096
+    }
+    let .Some(dim) = tok_ldr_gguf_u64(idx, "deepseek2.embedding_length")? else { fail .BadFormat }
+    let .Some(num_layers) = tok_ldr_gguf_u64(idx, "deepseek2.block_count")? else { fail .BadFormat }
+    let .Some(num_heads) = tok_ldr_gguf_u64(idx, "deepseek2.attention.head_count")? else {
+        fail .BadFormat
+    }
+    let .Some(kv_lora_rank) = tok_ldr_gguf_u64(idx, "deepseek2.attention.kv_lora_rank")? else {
+        fail .BadFormat
+    }
+    let q_lora_rank = match tok_ldr_gguf_u64(idx, "deepseek2.attention.q_lora_rank")? {
+        .Some(v) => v
+        .None => 0
+    }
+    let qk_rope_head_dim = match tok_ldr_gguf_u64(idx, "deepseek2.rope.dimension_count")? {
+        .Some(v) => v
+        .None => 64
+    }
+    let key_len = match tok_ldr_gguf_u64(idx, "deepseek2.attention.key_length")? {
+        .Some(v) => v
+        .None => qk_rope_head_dim * 2
+    }
+    if key_len <= qk_rope_head_dim { fail .InvalidHyperparameter }
+    let qk_nope_head_dim = key_len - qk_rope_head_dim
+    let v_head_dim = match tok_ldr_gguf_u64(idx, "deepseek2.attention.value_length")? {
+        .Some(v) => v
+        .None => qk_nope_head_dim
+    }
+    let .Some(intermediate_size) = tok_ldr_gguf_u64(idx, "deepseek2.feed_forward_length")? else {
+        fail .BadFormat
+    }
+    let moe_intermediate_size = match tok_ldr_gguf_u64(idx, "deepseek2.expert_feed_forward_length")? {
+        .Some(v) => v
+        .None => intermediate_size
+    }
+    let num_routed_experts = match tok_ldr_gguf_u64(idx, "deepseek2.expert_count")? {
+        .Some(v) => v
+        .None => 0
+    }
+    let num_shared_experts = match tok_ldr_gguf_u64(idx, "deepseek2.expert_shared_count")? {
+        .Some(v) => v
+        .None => 0
+    }
+    let num_experts_per_tok = match tok_ldr_gguf_u64(idx, "deepseek2.expert_used_count")? {
+        .Some(v) => v
+        .None => 2
+    }
+    let first_k_dense_replace = match tok_ldr_gguf_u64(idx, "deepseek2.leading_dense_block_count")? {
+        .Some(v) => v
+        .None => 0
+    }
+    let rope_theta = match llm_gguf_meta_f32(idx, "deepseek2.rope.freq_base")? {
+        .Some(v) => v
+        .None => 10000.0
+    }
+    let norm_epsilon = match llm_gguf_meta_f32(idx, "deepseek2.attention.layer_norm_rms_epsilon")? {
+        .Some(v) => v
+        .None => 1.0e-6
+    }
+    let cfg = DeepSeekConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        kv_lora_rank,
+        q_lora_rank,
+        qk_nope_head_dim,
+        qk_rope_head_dim,
+        v_head_dim,
+        intermediate_size,
+        moe_intermediate_size,
+        num_routed_experts,
+        num_shared_experts,
+        num_experts_per_tok,
+        first_k_dense_replace,
+        rope_theta,
+        norm_epsilon,
+        tie_weights: !idx.contains("output.weight"),
+    }
+    dsk_validate_config(cfg)?
+    cfg
+}
+
+// =========================================================================
+// 2. Multi-head Latent Attention (MLA) + Compressed Latent KV Cache
+// =========================================================================
+
+/// Compressed latent KV cache for `MultiHeadLatentAttention` storing only the normalized
+/// low-rank KV latent `c_kv: [B, L, kv_lora_rank]` and shared rotated key `k_pe: [B, 1, L, qk_rope_head_dim]`.
+@derive(Copy)
+pub struct MlaKvCache {
+    pub latent_kv: Option<Node>
+    pub k_pe: Option<Node>
+    pub seq_len: u64
+}
+
+/// Creates an empty `MlaKvCache`.
+pub fn MlaKvCache.new() -> MlaKvCache {
+    MlaKvCache { latent_kv: .None, k_pe: .None, seq_len: 0 }
+}
+
+/// Current cached sequence length.
+pub fn MlaKvCache.len(cache: MlaKvCache) -> u64 { cache.seq_len }
+
+/// Resets cached latent nodes.
+pub fn MlaKvCache.clear(mut cache: MlaKvCache) {
+    cache.latent_kv = .None
+    cache.k_pe = .None
+    cache.seq_len = 0
+}
+
+/// Appends new `(latent_kv: [B, T_new, kv_lora_rank], k_pe: [B, 1, T_new, qk_rope_head_dim])`
+/// and returns the concatenated full `(latent_kv, k_pe)`.
+pub fn MlaKvCache.append(
+    mut cache: MlaKvCache,
+    mut g: Graph,
+    new_latent: Node,
+    new_k_pe: Node,
+) -> (Node, Node) fails { Error } {
+    let ls = g.shape(new_latent)?.to_vec()
+    let ks = g.shape(new_k_pe)?.to_vec()
+    if ls.len() != 3 || ks.len() != 4 || ls[0] != ks[0] || ks[1] != 1 || ls[1] != ks[2] {
+        fail .IncompatibleShapes
+    }
+    let added = ls[1]
+    let (full_lat, full_kpe) = match (cache.latent_kv, cache.k_pe) {
+        (.Some(prev_l), .Some(prev_k)) => {
+            (g.concat([prev_l, new_latent], 1)?, g.concat([prev_k, new_k_pe], 2)?)
+        }
+        _ => (new_latent, new_k_pe)
+    }
+    cache.latent_kv = .Some(full_lat)
+    cache.k_pe = .Some(full_kpe)
+    cache.seq_len += added
+    (full_lat, full_kpe)
+}
+
+/// DeepSeek-V2 / V3 Multi-head Latent Attention (MLA) with low-rank KV compression,
+/// optional low-rank Q compression, and decoupled RoPE (`qk_nope_head_dim` + `qk_rope_head_dim`).
+pub struct MultiHeadLatentAttention {
+    pub q_proj: Option<Linear>
+    pub q_a_proj: Option<Linear>
+    pub q_a_norm: Option<RMSNorm>
+    pub q_b_proj: Option<Linear>
+    pub kv_a_proj_with_mqa: Linear
+    pub kv_a_norm: RMSNorm
+    pub kv_b_proj: Linear
+    pub o_proj: Linear
+    pub dim: u64
+    pub num_heads: u64
+    pub kv_lora_rank: u64
+    pub q_lora_rank: u64
+    pub qk_nope_head_dim: u64
+    pub qk_rope_head_dim: u64
+    pub v_head_dim: u64
+    pub softmax_scale: f32
+}
+
+/// Constructs a `MultiHeadLatentAttention` module from `config`.
+pub fn MultiHeadLatentAttention.new(
+    mut g: Graph,
+    config: DeepSeekConfig,
+    mut rng: std.rand.Rng,
+) -> MultiHeadLatentAttention fails { Error } {
+    dsk_validate_config(config)?
+    let q_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+    let (q_proj, q_a_proj, q_a_norm, q_b_proj): (
+        Option<Linear>,
+        Option<Linear>,
+        Option<RMSNorm>,
+        Option<Linear>,
+    ) = if config.q_lora_rank > 0 {
+        let qa = Linear.new_no_bias(mut g, config.dim, config.q_lora_rank, mut rng)?
+        let qn = RMSNorm.new(mut g, config.q_lora_rank, config.norm_epsilon)?
+        let qb = Linear.new_no_bias(mut g, config.q_lora_rank, config.num_heads * q_head_dim, mut rng)?
+        (.None, .Some(qa), .Some(qn), .Some(qb))
+    } else {
+        let qp = Linear.new_no_bias(mut g, config.dim, config.num_heads * q_head_dim, mut rng)?
+        (.Some(qp), .None, .None, .None)
+    }
+    let kv_a_proj_with_mqa = Linear.new_no_bias(
+        mut g, config.dim, config.kv_lora_rank + config.qk_rope_head_dim, mut rng,
+    )?
+    let kv_a_norm = RMSNorm.new(mut g, config.kv_lora_rank, config.norm_epsilon)?
+    let kv_b_proj = Linear.new_no_bias(
+        mut g, config.kv_lora_rank, config.num_heads * (config.qk_nope_head_dim + config.v_head_dim), mut rng,
+    )?
+    let o_proj = Linear.new_no_bias(mut g, config.num_heads * config.v_head_dim, config.dim, mut rng)?
+    let softmax_scale = 1.0 / q_head_dim.to_f32().sqrt()
+    MultiHeadLatentAttention {
+        q_proj,
+        q_a_proj,
+        q_a_norm,
+        q_b_proj,
+        kv_a_proj_with_mqa,
+        kv_a_norm,
+        kv_b_proj,
+        o_proj,
+        dim: config.dim,
+        num_heads: config.num_heads,
+        kv_lora_rank: config.kv_lora_rank,
+        q_lora_rank: config.q_lora_rank,
+        qk_nope_head_dim: config.qk_nope_head_dim,
+        qk_rope_head_dim: config.qk_rope_head_dim,
+        v_head_dim: config.v_head_dim,
+        softmax_scale,
+    }
+}
+
+/// Returns all learnable parameter nodes of `MultiHeadLatentAttention`.
+pub fn MultiHeadLatentAttention.parameters(layer: MultiHeadLatentAttention) -> Vec<Node> {
+    let out: Vec<Node> = []
+    if layer.q_proj is .Some(qp) { out.push(qp.weight) }
+    if layer.q_a_proj is .Some(qa) { out.push(qa.weight) }
+    if layer.q_a_norm is .Some(qn) { out.push(qn.scale) }
+    if layer.q_b_proj is .Some(qb) { out.push(qb.weight) }
+    out.push(layer.kv_a_proj_with_mqa.weight)
+    out.push(layer.kv_a_norm.scale)
+    out.push(layer.kv_b_proj.weight)
+    out.push(layer.o_proj.weight)
+    out
+}
+
+priv fn dsk_mla_project_q(
+    layer: MultiHeadLatentAttention,
+    mut g: Graph,
+    x: Node,
+    rope: RotaryCache,
+    offset: u64,
+    batch: u64,
+    q_len: u64,
+) -> Node fails { Error } {
+    let q_head_dim = layer.qk_nope_head_dim + layer.qk_rope_head_dim
+    let q_raw = if layer.q_proj is .Some(qp) {
+        qp.forward(mut g, x)?
+    } else {
+        let .Some(qa) = layer.q_a_proj else { fail .InvalidHyperparameter }
+        let .Some(qn) = layer.q_a_norm else { fail .InvalidHyperparameter }
+        let .Some(qb) = layer.q_b_proj else { fail .InvalidHyperparameter }
+        let qa_out = qa.forward(mut g, x)?
+        let c_q = qn.forward(mut g, qa_out)?
+        qb.forward(mut g, c_q)?
+    }
+    let q_4d = g.permute(
+        g.reshape(q_raw, [batch, q_len, layer.num_heads, q_head_dim])?,
+        [0, 2, 1, 3],
+    )?
+    let q_nope = g.narrow(q_4d, 3, 0, layer.qk_nope_head_dim)?
+    let q_pe = g.narrow(q_4d, 3, layer.qk_nope_head_dim, layer.qk_rope_head_dim)?
+    let q_pe_rot = apply_rope(mut g, q_pe, rope, offset)?
+    g.concat([q_nope, q_pe_rot], 3)?
+}
+
+priv fn dsk_mla_attend_latent(
+    layer: MultiHeadLatentAttention,
+    mut g: Graph,
+    q: Node,
+    latent_kv: Node,
+    k_pe: Node,
+    mask: AttentionMaskSpec,
+    batch: u64,
+    q_len: u64,
+) -> Node fails { Error } {
+    let kv_len = g.shape(latent_kv)?[1]
+    let kv_up = layer.kv_b_proj.forward(mut g, latent_kv)?
+    let kv_4d = g.permute(
+        g.reshape(kv_up, [batch, kv_len, layer.num_heads, layer.qk_nope_head_dim + layer.v_head_dim])?,
+        [0, 2, 1, 3],
+    )?
+    let k_nope = g.narrow(kv_4d, 3, 0, layer.qk_nope_head_dim)?
+    let v = g.narrow(kv_4d, 3, layer.qk_nope_head_dim, layer.v_head_dim)?
+    let k_pe_exp = g.broadcast_to(k_pe, [batch, layer.num_heads, kv_len, layer.qk_rope_head_dim])?
+    let k = g.concat([k_nope, k_pe_exp], 3)?
+    let ctx = g.scaled_dot_product_attention_ex(
+        q, k, v, mask, .None, .Some(layer.softmax_scale), .None, .None,
+    )?
+    let merged = g.reshape(
+        g.permute(ctx, [0, 2, 1, 3])?,
+        [batch, q_len, layer.num_heads * layer.v_head_dim],
+    )?
+    layer.o_proj.forward(mut g, merged)?
+}
+
+/// Full MLA forward pass over `x: [B, T, dim]` with decoupled RoPE `rope` (`head_dim == qk_rope_head_dim`).
+pub fn MultiHeadLatentAttention.forward(
+    layer: MultiHeadLatentAttention,
+    mut g: Graph,
+    x: Node,
+    mask: AttentionMaskSpec,
+    rope: RotaryCache,
+    offset: u64 = 0,
+) -> Node fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() != 3 || xs[2] != layer.dim { fail .IncompatibleShapes }
+    let batch = xs[0]
+    let seq_len = xs[1]
+    let q = dsk_mla_project_q(layer, mut g, x, rope, offset, batch, seq_len)?
+    let kv_a = layer.kv_a_proj_with_mqa.forward(mut g, x)?
+    let c_kv_raw = g.narrow(kv_a, 2, 0, layer.kv_lora_rank)?
+    let k_pe_raw = g.narrow(kv_a, 2, layer.kv_lora_rank, layer.qk_rope_head_dim)?
+    let c_kv = layer.kv_a_norm.forward(mut g, c_kv_raw)?
+    let k_pe = apply_rope(
+        mut g,
+        g.reshape(k_pe_raw, [batch, 1, seq_len, layer.qk_rope_head_dim])?,
+        rope,
+        offset,
+    )?
+    dsk_mla_attend_latent(layer, mut g, q, c_kv, k_pe, mask, batch, seq_len)?
+}
+
+/// Cached autoregressive MLA step storing compressed `[B, T, kv_lora_rank]` latent vectors and
+/// shared `[B, 1, T, qk_rope_head_dim]` positional keys in `cache`.
+pub fn MultiHeadLatentAttention.forward_cached(
+    layer: MultiHeadLatentAttention,
+    mut g: Graph,
+    x: Node,
+    mut cache: MlaKvCache,
+    rope: RotaryCache,
+) -> Node fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() != 3 || xs[2] != layer.dim { fail .IncompatibleShapes }
+    let batch = xs[0]
+    let seq_len = xs[1]
+    let offset = cache.seq_len
+    let q = dsk_mla_project_q(layer, mut g, x, rope, offset, batch, seq_len)?
+    let kv_a = layer.kv_a_proj_with_mqa.forward(mut g, x)?
+    let c_kv_raw = g.narrow(kv_a, 2, 0, layer.kv_lora_rank)?
+    let k_pe_raw = g.narrow(kv_a, 2, layer.kv_lora_rank, layer.qk_rope_head_dim)?
+    let c_kv = layer.kv_a_norm.forward(mut g, c_kv_raw)?
+    let k_pe = apply_rope(
+        mut g,
+        g.reshape(k_pe_raw, [batch, 1, seq_len, layer.qk_rope_head_dim])?,
+        rope,
+        offset,
+    )?
+    let (full_lat, full_kpe) = cache.append(mut g, c_kv, k_pe)?
+    dsk_mla_attend_latent(layer, mut g, q, full_lat, full_kpe, .CausalOffset(offset), batch, seq_len)?
+}
+
+// =========================================================================
+// 3. DeepSeek-V2/V3 Shared + Routed MoE Block (Aux-Loss-Free Bias Balancing)
+// =========================================================================
+
+/// DeepSeek-V2/V3 Mixture-of-Experts FFN combining always-active shared SwiGLU experts with
+/// top-k routed SwiGLU experts, sigmoid or softmax gating, DeepSeek-V3 aux-loss-free dynamic
+/// bias balancing (`router_bias`), and optional router z-loss.
+pub struct DeepSeekMoeBlock {
+    pub router: Linear
+    /// Dynamic non-gradient bias node `[num_routed_experts]` updated by `update_router_biases`.
+    pub router_bias: Node
+    pub routed_experts: Vec<SwiGLU>
+    pub shared_experts: Option<SwiGLU>
+    pub dim: u64
+    pub num_routed_experts: u64
+    pub num_experts_per_tok: u64
+    pub use_sigmoid_routing: bool
+    pub routed_scaling_factor: f32
+    pub router_z_loss_coef: f32
+}
+
+/// Constructs a `DeepSeekMoeBlock`.
+pub fn DeepSeekMoeBlock.new(
+    mut g: Graph,
+    dim: u64,
+    moe_intermediate_size: u64,
+    num_routed_experts: u64,
+    num_shared_experts: u64,
+    num_experts_per_tok: u64,
+    use_sigmoid_routing: bool,
+    routed_scaling_factor: f32,
+    router_z_loss_coef: f32,
+    mut rng: std.rand.Rng,
+) -> DeepSeekMoeBlock fails { Error } {
+    if dim == 0
+        || moe_intermediate_size == 0
+        || num_routed_experts == 0
+        || num_experts_per_tok == 0
+        || num_experts_per_tok > num_routed_experts
+        || !routed_scaling_factor.is_finite()
+        || routed_scaling_factor <= 0.0
+        || !router_z_loss_coef.is_finite()
+        || router_z_loss_coef < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let router = Linear.new_no_bias(mut g, dim, num_routed_experts, mut rng)?
+    let router_bias = g.data(Tensor.zeros([num_routed_experts])?)
+    let routed_experts: Vec<SwiGLU> = Vec.with_capacity(num_routed_experts)
+    for _ in 0..num_routed_experts {
+        routed_experts.push(SwiGLU.new(mut g, dim, moe_intermediate_size, mut rng)?)
+    }
+    let shared_experts: Option<SwiGLU> = if num_shared_experts > 0 {
+        .Some(SwiGLU.new(mut g, dim, moe_intermediate_size * num_shared_experts, mut rng)?)
+    } else {
+        .None
+    }
+    DeepSeekMoeBlock {
+        router,
+        router_bias,
+        routed_experts,
+        shared_experts,
+        dim,
+        num_routed_experts,
+        num_experts_per_tok,
+        use_sigmoid_routing,
+        routed_scaling_factor,
+        router_z_loss_coef,
+    }
+}
+
+/// Returns all learnable parameter nodes of `DeepSeekMoeBlock`.
+pub fn DeepSeekMoeBlock.parameters(block: DeepSeekMoeBlock) -> Vec<Node> {
+    let out: Vec<Node> = [block.router.weight]
+    for ex in block.routed_experts {
+        for p in ex.parameters() { out.push(p) }
+    }
+    if block.shared_experts is .Some(sh) {
+        for p in sh.parameters() { out.push(p) }
+    }
+    out
+}
+
+/// DeepSeek-V3 auxiliary-loss-free load-balancing bias update:
+/// adjusts `router_bias[e] -= gamma * sign(load[e] - mean_load)` so overloaded experts receive
+/// lower selection bias and underloaded experts receive higher selection bias without adding
+/// gradient-distorting auxiliary loss terms.
+pub fn DeepSeekMoeBlock.update_router_biases(
+    block: DeepSeekMoeBlock,
+    mut g: Graph,
+    expert_loads: [f32],
+    gamma: f32,
+) fails { Error } {
+    if expert_loads.len() != block.num_routed_experts || !gamma.is_finite() || gamma < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let sum: f64 = 0.0
+    for l in expert_loads { sum += l.to_f64() }
+    let mean = sum / expert_loads.len().to_f64()
+    let cur = g.read(block.router_bias)?.to_owned()
+    let vals = cur.data().to_vec()
+    for e in 0..vals.len() {
+        let diff = expert_loads[e].to_f64() - mean
+        if diff > 1.0e-7 {
+            vals[e] -= gamma
+        } else if diff < -1.0e-7 {
+            vals[e] += gamma
+        }
+    }
+    g.assign(block.router_bias, Tensor.from_vec([vals.len()], move vals)?)?
+}
+
+/// Forward pass returning `(output, z_loss, expert_load_counts)` where `expert_load_counts`
+/// has shape `[num_routed_experts]` and records top-k assignments for `update_router_biases`.
+pub fn DeepSeekMoeBlock.forward_with_stats(
+    block: DeepSeekMoeBlock,
+    mut g: Graph,
+    x: Node,
+) -> (Node, Node, Node) fails { Error } {
+    let orig_shape = g.shape(x)?.to_vec()
+    let rank = orig_shape.len()
+    if rank < 2 || orig_shape[rank - 1] != block.dim { fail .IncompatibleShapes }
+    let tokens = elements(orig_shape)? / block.dim
+    let x_flat = if rank == 2 { x } else { g.reshape(x, [tokens, block.dim])? }
+    let e_cnt = block.num_routed_experts
+    let top_k = block.num_experts_per_tok
+
+    let logits = block.router.forward(mut g, x_flat)?
+    let scores = if block.use_sigmoid_routing {
+        g.sigmoid(logits)?
+    } else {
+        g.softmax(logits, 1)?
+    }
+    // DeepSeek-V3 selects top-k using `scores + router_bias`, while gating weights come from unbiased `scores`!
+    let sel_scores = g.add(scores, block.router_bias)?
+    let (_, topk_idx) = g.topk(sel_scores, 1, top_k, .Largest)?
+    let topk_raw = g.gather(scores, topk_idx, 1)?
+    let denom = g.add(g.sum_axis(topk_raw, 1)?, g.scalar(1.0e-9))?
+    let topk_w = g.mul(g.div(topk_raw, denom)?, g.scalar(block.routed_scaling_factor))?
+
+    let zeros_te = g.constant(Tensor.zeros([tokens, e_cnt])?)
+    let gates = g.scatter_add(zeros_te, topk_idx, topk_w, 1)?
+    let ones_tk = g.constant(Tensor.ones([tokens, top_k])?)
+    let dispatch_mask = g.scatter_add(zeros_te, topk_idx, ones_tk, 1)?
+    let expert_loads = g.squeeze(g.sum_axis(dispatch_mask, 0)?, 0)?
+
+    let z_loss = if block.router_z_loss_coef > 0.0 {
+        let lse = g.log_sum_exp_axis(logits, 1)?
+        g.mul(g.mean(g.square(lse)?)?, g.scalar(block.router_z_loss_coef))?
+    } else {
+        g.scalar(0.0)
+    }
+
+    let acc: Option<Node> = .None
+    for e in 0..e_cnt {
+        let eo = block.routed_experts[e].forward(mut g, x_flat)?
+        let ge = g.narrow(gates, 1, e, 1)?
+        let w = g.mul(eo, ge)?
+        acc = match acc {
+            .None => .Some(w)
+            .Some(p) => .Some(g.add(p, w)?)
+        }
+    }
+    let .Some(out_flat) = acc else { fail .InvalidHyperparameter }
+    if block.shared_experts is .Some(sh) {
+        out_flat = g.add(out_flat, sh.forward(mut g, x_flat)?)?
+    }
+    let out = if rank == 2 { out_flat } else { g.reshape(out_flat, orig_shape)? }
+    (out, z_loss, expert_loads)
+}
+
+/// Forward pass returning `(output, z_loss)`.
+pub fn DeepSeekMoeBlock.forward(
+    block: DeepSeekMoeBlock,
+    mut g: Graph,
+    x: Node,
+) -> (Node, Node) fails { Error } {
+    let (out, z_loss, _) = block.forward_with_stats(mut g, x)?
+    (out, z_loss)
+}
+
+// =========================================================================
+// 4. DeepSeek Layer & Full Model
+// =========================================================================
+
+/// Feed-forward sublayer inside a `DeepSeekLayer` (dense `SwiGLU` or `DeepSeekMoeBlock`).
+pub enum DeepSeekFfn {
+    Dense(SwiGLU)
+    Moe(DeepSeekMoeBlock)
+}
+
+/// Single DeepSeek-V2/V3 Transformer layer combining pre-RMSNorm MLA and dense or shared+routed MoE FFN.
+pub struct DeepSeekLayer {
+    pub input_layernorm: RMSNorm
+    pub self_attn: MultiHeadLatentAttention
+    pub post_attention_layernorm: RMSNorm
+    pub ffn: DeepSeekFfn
+}
+
+/// Constructs a `DeepSeekLayer` (`is_moe == true` builds `DeepSeekMoeBlock`, else dense `SwiGLU`).
+pub fn DeepSeekLayer.new(
+    mut g: Graph,
+    config: DeepSeekConfig,
+    is_moe: bool,
+    mut rng: std.rand.Rng,
+) -> DeepSeekLayer fails { Error } {
+    let input_layernorm = RMSNorm.new(mut g, config.dim, config.norm_epsilon)?
+    let self_attn = MultiHeadLatentAttention.new(mut g, config, mut rng)?
+    let post_attention_layernorm = RMSNorm.new(mut g, config.dim, config.norm_epsilon)?
+    let ffn: DeepSeekFfn = if is_moe && config.num_routed_experts > 0 {
+        .Moe(DeepSeekMoeBlock.new(
+            mut g,
+            config.dim,
+            config.moe_intermediate_size,
+            config.num_routed_experts,
+            config.num_shared_experts,
+            config.num_experts_per_tok,
+            config.use_sigmoid_routing,
+            config.routed_scaling_factor,
+            config.router_z_loss_coef,
+            mut rng,
+        )?)
+    } else {
+        .Dense(SwiGLU.new(mut g, config.dim, config.intermediate_size, mut rng)?)
+    }
+    DeepSeekLayer { input_layernorm, self_attn, post_attention_layernorm, ffn }
+}
+
+/// Full DeepSeek-V2 / DeepSeek-V3 causal language model with MLA + decoupled RoPE + shared/routed MoE.
+pub struct DeepSeekModel {
+    pub embed_tokens: Embedding
+    pub layers: Vec<DeepSeekLayer>
+    pub norm: RMSNorm
+    pub lm_head: Option<Linear>
+    pub rope: RotaryCache
+    pub config: DeepSeekConfig
+}
+
+/// Constructs a `DeepSeekModel` on `g`.
+pub fn DeepSeekModel.new(
+    mut g: Graph,
+    config: DeepSeekConfig,
+    mut rng: std.rand.Rng,
+) -> DeepSeekModel fails { Error } {
+    dsk_validate_config(config)?
+    let rope = RotaryCache.new_scaled(
+        config.max_seq_len, config.qk_rope_head_dim, config.rope_theta, config.rope_scaling,
+    )?
+    let embed_tokens = Embedding.new(mut g, config.vocab_size, config.dim, mut rng)?
+    let layers: Vec<DeepSeekLayer> = Vec.with_capacity(config.num_layers)
+    for i in 0..config.num_layers {
+        let is_moe = config.num_routed_experts > 0 && i >= config.first_k_dense_replace
+        layers.push(DeepSeekLayer.new(mut g, config, is_moe, mut rng)?)
+    }
+    let norm = RMSNorm.new(mut g, config.dim, config.norm_epsilon)?
+    let lm_head: Option<Linear> = if config.tie_weights {
+        .None
+    } else {
+        .Some(Linear.new_no_bias(mut g, config.dim, config.vocab_size, mut rng)?)
+    }
+    DeepSeekModel { embed_tokens, layers, norm, lm_head, rope, config: config.clone() }
+}
+
+/// Allocates one empty compressed `MlaKvCache` per layer.
+pub fn DeepSeekModel.new_caches(model: DeepSeekModel) -> Vec<MlaKvCache> {
+    Vec.from_fn(model.layers.len()) { _ => MlaKvCache.new() }
+}
+
+/// Returns all learnable parameter nodes across embeddings, MLA layers, MoE/FFNs, norm, and LM head.
+pub fn DeepSeekModel.parameters(model: DeepSeekModel) -> Vec<Node> {
+    let out: Vec<Node> = [model.embed_tokens.weight]
+    for layer in model.layers {
+        out.push(layer.input_layernorm.scale)
+        for p in layer.self_attn.parameters() { out.push(p) }
+        out.push(layer.post_attention_layernorm.scale)
+        match layer.ffn {
+            .Dense(sw) => for p in sw.parameters() { out.push(p) }
+            .Moe(moe) => for p in moe.parameters() { out.push(p) }
+        }
+    }
+    out.push(model.norm.scale)
+    if model.lm_head is .Some(head) { out.push(head.weight) }
+    out
+}
+
+priv fn dsk_layer_ffn(
+    ffn: DeepSeekFfn,
+    mut g: Graph,
+    h: Node,
+) -> (Node, Option<Node>) fails { Error } {
+    match ffn {
+        .Dense(sw) => (sw.forward(mut g, h)?, .None)
+        .Moe(moe) => {
+            let (out, zl) = moe.forward(mut g, h)?
+            (out, .Some(zl))
+        }
+    }
+}
+
+/// Full causal forward pass over `[B, T]` integer `token_ids`, returning `(logits, total_z_loss)`.
+pub fn DeepSeekModel.forward_with_loss(
+    model: DeepSeekModel,
+    mut g: Graph,
+    token_ids: Node,
+) -> (Node, Node) fails { Error } {
+    let shape = g.shape(token_ids)?
+    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    if shape[1] > model.config.max_seq_len { fail .OutOfBounds { axis: 1, index: shape[1] } }
+    let h = model.embed_tokens.forward(mut g, token_ids)?
+    let z_acc: Option<Node> = .None
+    for layer in model.layers {
+        let h1 = layer.input_layernorm.forward(mut g, h)?
+        let a_out = layer.self_attn.forward(mut g, h1, .Causal, model.rope, 0)?
+        let x1 = g.add(h, a_out)?
+        let h2 = layer.post_attention_layernorm.forward(mut g, x1)?
+        let (f_out, z_opt) = dsk_layer_ffn(layer.ffn, mut g, h2)?
+        h = g.add(x1, f_out)?
+        if z_opt is .Some(zl) {
+            z_acc = match z_acc {
+                .None => .Some(zl)
+                .Some(prev) => .Some(g.add(prev, zl)?)
+            }
+        }
+    }
+    let normed = model.norm.forward(mut g, h)?
+    let logits = mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+    let total_z = match z_acc {
+        .Some(z) => z
+        .None => g.scalar(0.0)
+    }
+    (logits, total_z)
+}
+
+/// Full causal forward pass over `[B, T]` integer `token_ids` -> `[B, T, vocab_size]` logits.
+pub fn DeepSeekModel.forward(
+    model: DeepSeekModel,
+    mut g: Graph,
+    token_ids: Node,
+) -> Node fails { Error } {
+    let (logits, _) = model.forward_with_loss(mut g, token_ids)?
+    logits
+}
+
+/// Incremental cached autoregressive decoding step using compressed `MlaKvCache` per layer.
+pub fn DeepSeekModel.forward_cached(
+    model: DeepSeekModel,
+    mut g: Graph,
+    token_ids: Node,
+    mut caches: [MlaKvCache],
+) -> Node fails { Error } {
+    let shape = g.shape(token_ids)?
+    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    if caches.len() != model.layers.len() { fail .IncompatibleShapes }
+    let offset = caches[0].seq_len
+    for i in 1..caches.len() {
+        if caches[i].seq_len != offset { fail .IncompatibleShapes }
+    }
+    if offset + shape[1] > model.config.max_seq_len {
+        fail .OutOfBounds { axis: 1, index: offset + shape[1] }
+    }
+    let h = model.embed_tokens.forward(mut g, token_ids)?
+    for i in 0..model.layers.len() {
+        let layer = model.layers[i]
+        let h1 = layer.input_layernorm.forward(mut g, h)?
+        let a_out = layer.self_attn.forward_cached(mut g, h1, mut caches[i], model.rope)?
+        let x1 = g.add(h, a_out)?
+        let h2 = layer.post_attention_layernorm.forward(mut g, x1)?
+        let (f_out, _) = dsk_layer_ffn(layer.ffn, mut g, h2)?
+        h = g.add(x1, f_out)?
+    }
+    let normed = model.norm.forward(mut g, h)?
+    mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+}

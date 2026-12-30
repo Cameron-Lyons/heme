@@ -1,0 +1,1816 @@
+/// End-to-end LLM inference and serving engine (`LlmEngine`) wiring `LlamaModel` and
+/// `Gpt2Model` directly to `MultiLayerPagedKvCache` (dense `f32` and quantized INT8/FP8/INT4),
+/// `PrefixCache` (prompt + decode block caching), `ContinuousBatchScheduler` (chunked prefill,
+/// mixed prefill+decode, `Recompute`/`Swap` preemption, per-request sampling/stop/LoRA params),
+/// `RingSlidingWindowKvCache`, and `QuantizedKvCache` (StreamingLLM / H2O eviction), plus
+/// batched generation, `logprobs`, beam search wiring, and complete draft+target speculative
+/// decoding with KV cache rollback.
+namespace heme
+
+// =========================================================================
+// 1. Model Weight Snapshot & Exact Eager Transformer Primitives
+// =========================================================================
+
+priv struct EngLinearW {
+    priv weight: Tensor
+    priv bias: Option<Tensor>
+}
+
+priv struct EngNormW {
+    priv is_rms: bool
+    priv scale: Tensor
+    priv bias: Option<Tensor>
+    priv eps: f32
+    priv unit_offset: bool
+}
+
+priv enum EngFfnW {
+    SwiGlu { gate: EngLinearW, up: EngLinearW, down: EngLinearW }
+    GeGlu { gate: EngLinearW, up: EngLinearW, down: EngLinearW, approx_tanh: bool }
+    Mlp { fc1: EngLinearW, fc2: EngLinearW }
+    Moe { router: EngLinearW, experts: Vec<EngFfnW>, top_k: u64 }
+}
+
+priv struct EngLayerW {
+    priv norm1: EngNormW
+    priv q_proj: EngLinearW
+    priv k_proj: EngLinearW
+    priv v_proj: EngLinearW
+    priv o_proj: EngLinearW
+    priv q_norm: Option<EngNormW>
+    priv k_norm: Option<EngNormW>
+    priv num_heads: u64
+    priv num_kv_heads: u64
+    priv head_dim: u64
+    priv use_rope: bool
+    priv attn_scale: Option<f32>
+    priv sliding_window: Option<u64>
+    priv attn_logit_softcap: Option<f32>
+    priv irope_floor_scale: f32
+    priv irope_attn_scale: f32
+    priv post_attn_norm: Option<EngNormW>
+    priv norm2: EngNormW
+    priv ffn: EngFfnW
+    priv post_ffn_norm: Option<EngNormW>
+}
+
+/// Per-layer LoRA low-rank delta matrices (`A: [dim, r]`, `B: [r, proj_dim]`) applied on Q/V
+/// projections for a specific request adapter inside `LlmEngine` multi-LoRA serving.
+pub struct EngineLoraLayerDelta {
+    pub q_a: Option<Tensor> = .None
+    pub q_b: Option<Tensor> = .None
+    pub v_a: Option<Tensor> = .None
+    pub v_b: Option<Tensor> = .None
+    pub scale: f32 = 1.0
+}
+
+/// Multi-layer LoRA adapter bundle registered on `LlmEngine` under a numeric adapter ID.
+pub struct EngineLoraAdapter {
+    pub layers: Vec<EngineLoraLayerDelta>
+}
+
+priv struct EngModelWeights {
+    priv vocab_size: u64
+    priv max_seq_len: u64
+    priv dim: u64
+    priv num_layers: u64
+    priv num_heads: u64
+    priv num_kv_heads: u64
+    priv head_dim: u64
+    priv tok_embed: Tensor
+    priv pos_embed: Option<Tensor>
+    priv embed_scale: Option<f32>
+    priv rope_cos: Option<Tensor>
+    priv rope_sin: Option<Tensor>
+    priv layers: Vec<EngLayerW>
+    priv final_norm: EngNormW
+    priv lm_head: Option<EngLinearW>
+    priv final_logit_softcap: Option<f32>
+}
+
+priv fn eng_snap_linear(l: Linear, g: Graph) -> EngLinearW fails { Error } {
+    let w = g.read(l.weight)?.to_owned()
+    let b: Option<Tensor> = if l.has_bias { .Some(g.read(l.bias)?.to_owned()) } else { .None }
+    EngLinearW { weight: move w, bias: move b }
+}
+
+priv fn eng_snap_rmsnorm(rn: RMSNorm, g: Graph) -> EngNormW fails { Error } {
+    let sc = if rn.elementwise_affine {
+        g.read(rn.scale)?.to_owned()
+    } else {
+        Tensor.ones([rn.features])?
+    }
+    EngNormW {
+        is_rms: true,
+        scale: move sc,
+        bias: .None,
+        eps: rn.epsilon,
+        unit_offset: rn.unit_offset,
+    }
+}
+
+priv fn eng_snap_layernorm(ln: LayerNorm, g: Graph) -> EngNormW fails { Error } {
+    let feats = g.shape(ln.scale)?[0]
+    let sc = if ln.elementwise_affine {
+        g.read(ln.scale)?.to_owned()
+    } else {
+        Tensor.ones([feats])?
+    }
+    let b: Option<Tensor> = if ln.elementwise_affine && ln.has_bias {
+        .Some(g.read(ln.bias)?.to_owned())
+    } else {
+        .None
+    }
+    EngNormW {
+        is_rms: false,
+        scale: move sc,
+        bias: move b,
+        eps: ln.epsilon,
+        unit_offset: false,
+    }
+}
+
+priv fn eng_snap_tnorm(tn: TransformerNorm, g: Graph) -> EngNormW fails { Error } {
+    match tn {
+        .Rms(rn) => eng_snap_rmsnorm(rn, g)?
+        .Layer(ln) => eng_snap_layernorm(ln, g)?
+    }
+}
+
+priv fn eng_snap_leaf_ffn(ffn: TransformerFfn, g: Graph) -> EngFfnW fails { Error } {
+    match ffn {
+        .SwiGlu(s) => .SwiGlu {
+            gate: eng_snap_linear(s.gate_proj, g)?,
+            up: eng_snap_linear(s.up_proj, g)?,
+            down: eng_snap_linear(s.down_proj, g)?,
+        }
+        .GeGlu(gg) => .GeGlu {
+            gate: eng_snap_linear(gg.gate_proj, g)?,
+            up: eng_snap_linear(gg.up_proj, g)?,
+            down: eng_snap_linear(gg.down_proj, g)?,
+            approx_tanh: gg.approx_tanh,
+        }
+        .Mlp(m) => .Mlp {
+            fc1: eng_snap_linear(m.fc1, g)?,
+            fc2: eng_snap_linear(m.fc2, g)?,
+        }
+        .Moe(_) => fail .InvalidHyperparameter
+    }
+}
+
+priv fn eng_snap_ffn(ffn: TransformerFfn, g: Graph) -> EngFfnW fails { Error } {
+    match ffn {
+        .Moe(m) => {
+            let router = eng_snap_linear(m.router, g)?
+            let experts: Vec<EngFfnW> = Vec.with_capacity(m.experts.len())
+            for ex in m.experts {
+                experts.push(eng_snap_leaf_ffn(ex, g)?)
+            }
+            .Moe { router, experts, top_k: m.config.top_k }
+        }
+        _ => eng_snap_leaf_ffn(ffn, g)?
+    }
+}
+
+priv fn eng_snap_block(blk: TransformerBlock, g: Graph) -> EngLayerW fails { Error } {
+    let q_norm: Option<EngNormW> = match blk.attn.q_norm {
+        .Some(qn) => .Some(eng_snap_rmsnorm(qn, g)?)
+        .None => .None
+    }
+    let k_norm: Option<EngNormW> = match blk.attn.k_norm {
+        .Some(kn) => .Some(eng_snap_rmsnorm(kn, g)?)
+        .None => .None
+    }
+    let post_attn_norm: Option<EngNormW> = match blk.post_attn_norm {
+        .Some(pn) => .Some(eng_snap_tnorm(pn, g)?)
+        .None => .None
+    }
+    let post_ffn_norm: Option<EngNormW> = match blk.post_ffn_norm {
+        .Some(pn) => .Some(eng_snap_tnorm(pn, g)?)
+        .None => .None
+    }
+    EngLayerW {
+        norm1: eng_snap_tnorm(blk.norm1, g)?,
+        q_proj: eng_snap_linear(blk.attn.query, g)?,
+        k_proj: eng_snap_linear(blk.attn.key, g)?,
+        v_proj: eng_snap_linear(blk.attn.value, g)?,
+        o_proj: eng_snap_linear(blk.attn.output, g)?,
+        q_norm,
+        k_norm,
+        num_heads: blk.attn.num_heads,
+        num_kv_heads: blk.attn.num_kv_heads,
+        head_dim: blk.attn.head_dim,
+        use_rope: blk.attn.use_rope,
+        attn_scale: blk.attn.attn_scale,
+        sliding_window: blk.attn.sliding_window,
+        attn_logit_softcap: blk.attn.attn_logit_softcap,
+        irope_floor_scale: blk.attn.irope_floor_scale,
+        irope_attn_scale: blk.attn.irope_attn_scale,
+        post_attn_norm,
+        norm2: eng_snap_tnorm(blk.norm2, g)?,
+        ffn: eng_snap_ffn(blk.ffn, g)?,
+        post_ffn_norm,
+    }
+}
+
+priv fn eng_snapshot_llama(model: LlamaModel, g: Graph) -> EngModelWeights fails { Error } {
+    let tok_embed = g.read(model.embed_tokens.weight)?.to_owned()
+    let layers: Vec<EngLayerW> = Vec.with_capacity(model.layers.len())
+    for blk in model.layers {
+        layers.push(eng_snap_block(blk, g)?)
+    }
+    let final_norm = eng_snap_rmsnorm(model.norm, g)?
+    let lm_head: Option<EngLinearW> = match model.lm_head {
+        .Some(h) => .Some(eng_snap_linear(h, g)?)
+        .None => .None
+    }
+    EngModelWeights {
+        vocab_size: model.config.vocab_size,
+        max_seq_len: model.config.max_seq_len,
+        dim: model.config.dim,
+        num_layers: model.config.num_layers,
+        num_heads: model.config.num_heads,
+        num_kv_heads: model.config.num_kv_heads,
+        head_dim: model.config.effective_head_dim(),
+        tok_embed,
+        pos_embed: .None,
+        embed_scale: model.config.embed_scale,
+        rope_cos: .Some(model.rope.cos.clone()),
+        rope_sin: .Some(model.rope.sin.clone()),
+        layers,
+        final_norm,
+        lm_head,
+        final_logit_softcap: model.config.final_logit_softcap,
+    }
+}
+
+priv fn eng_snapshot_gpt2(model: Gpt2Model, g: Graph) -> EngModelWeights fails { Error } {
+    let tok_embed = g.read(model.wte.weight)?.to_owned()
+    let pos_embed = g.read(model.wpe.weight)?.to_owned()
+    let layers: Vec<EngLayerW> = Vec.with_capacity(model.blocks.len())
+    for blk in model.blocks {
+        layers.push(eng_snap_block(blk, g)?)
+    }
+    let final_norm = eng_snap_layernorm(model.ln_f, g)?
+    let lm_head: Option<EngLinearW> = match model.lm_head {
+        .Some(h) => .Some(eng_snap_linear(h, g)?)
+        .None => .None
+    }
+    EngModelWeights {
+        vocab_size: model.config.vocab_size,
+        max_seq_len: model.config.max_seq_len,
+        dim: model.config.dim,
+        num_layers: model.config.num_layers,
+        num_heads: model.config.num_heads,
+        num_kv_heads: model.config.num_heads,
+        head_dim: model.config.dim / model.config.num_heads,
+        tok_embed,
+        pos_embed: .Some(move pos_embed),
+        embed_scale: .None,
+        rope_cos: .None,
+        rope_sin: .None,
+        layers,
+        final_norm,
+        lm_head,
+        final_logit_softcap: .None,
+    }
+}
+
+// --- Exact Eager Layer Operators ---
+
+priv fn eng_linear_forward(w: EngLinearW, x: Tensor) -> Tensor fails { Error } {
+    // x: [T, in_f], w.weight: [in_f, out_f] -> [T, out_f]
+    let y = x.matmul(w.weight)?
+    if w.bias is .Some(b) {
+        let t = y.shape()[0]
+        let out_f = y.shape()[1]
+        let yd = y.data()
+        let bd = b.data()
+        let out = Vec.filled(yd.len(), 0.0f32)
+        for r in 0..t {
+            let base = r * out_f
+            for c in 0..out_f {
+                out[base + c] = yd[base + c] + bd[c]
+            }
+        }
+        return Tensor.from_vec([t, out_f], move out)?
+    }
+    y
+}
+
+priv fn eng_apply_lora_delta(
+    y: Tensor,
+    x: Tensor,
+    a_opt: Option<Tensor>,
+    b_opt: Option<Tensor>,
+    scale: f32,
+) -> Tensor fails { Error } {
+    match (a_opt, b_opt) {
+        (.Some(a), .Some(b)) => {
+            let low = x.matmul(a)?
+            let delta = low.matmul(b)?
+            let yd = y.data()
+            let dd = delta.data()
+            if yd.len() != dd.len() { fail .IncompatibleShapes }
+            let out = Vec.filled(yd.len(), 0.0f32)
+            for i in 0..yd.len() {
+                out[i] = yd[i] + dd[i] * scale
+            }
+            Tensor.from_vec(y.shape(), move out)?
+        }
+        _ => y
+    }
+}
+
+priv fn eng_norm_rows(norm: EngNormW, x: Tensor) -> Tensor fails { Error } {
+    // x: [N, D]
+    let n = x.shape()[0]
+    let d = x.shape()[1]
+    let xd = x.data()
+    let sc = norm.scale.data()
+    let eps = norm.eps.to_f64()
+    let inv_d = 1.0 / d.to_f64()
+    let out = Vec.filled(xd.len(), 0.0f32)
+
+    if norm.is_rms {
+        for r in 0..n {
+            let base = r * d
+            let sq: f64 = 0.0
+            for c in 0..d {
+                let v = xd[base + c].to_f64()
+                sq += v * v
+            }
+            let inv_rms = 1.0 / (sq * inv_d + eps).sqrt()
+            if norm.unit_offset {
+                for c in 0..d {
+                    out[base + c] = (xd[base + c].to_f64() * inv_rms * (1.0 + sc[c].to_f64())).to_f32()
+                }
+            } else {
+                for c in 0..d {
+                    out[base + c] = (xd[base + c].to_f64() * inv_rms * sc[c].to_f64()).to_f32()
+                }
+            }
+        }
+    } else {
+        let has_b = norm.bias is .Some(_)
+        for r in 0..n {
+            let base = r * d
+            let sum: f64 = 0.0
+            for c in 0..d { sum += xd[base + c].to_f64() }
+            let mean = sum * inv_d
+            let var_s: f64 = 0.0
+            for c in 0..d {
+                let diff = xd[base + c].to_f64() - mean
+                var_s += diff * diff
+            }
+            let inv_std = 1.0 / (var_s * inv_d + eps).sqrt()
+            if has_b {
+                if norm.bias is .Some(b) {
+                    let bd = b.data()
+                    for c in 0..d {
+                        out[base + c] = ((xd[base + c].to_f64() - mean) * inv_std * sc[c].to_f64()
+                            + bd[c].to_f64()).to_f32()
+                    }
+                }
+            } else {
+                for c in 0..d {
+                    out[base + c] = ((xd[base + c].to_f64() - mean) * inv_std * sc[c].to_f64()).to_f32()
+                }
+            }
+        }
+    }
+    Tensor.from_vec([n, d], move out)?
+}
+
+priv fn eng_silu_f64(v: f64) -> f64 {
+    v / (1.0 + (-v).exp())
+}
+
+priv fn eng_gelu_exact_f64(v: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 erf approximation matching heme exact GELU (< 1e-7).
+    let x = v * 0.7071067811865475
+    let ax = x.abs()
+    let t = 1.0 / (1.0 + 0.3275911 * ax)
+    let poly = t * (0.254829592
+        + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    let erf_ax = 1.0 - poly * (-ax * ax).exp()
+    let erf_x = if x < 0.0 { -erf_ax } else { erf_ax }
+    0.5 * v * (1.0 + erf_x)
+}
+
+priv fn eng_gelu_tanh_f64(v: f64) -> f64 {
+    let k = 0.7978845608028654 // sqrt(2 / pi)
+    let inner = k * (v + 0.044715 * v * v * v)
+    0.5 * v * (1.0 + inner.tanh())
+}
+
+priv fn eng_ffn_leaf_forward(ffn: EngFfnW, x: Tensor) -> Tensor fails { Error } {
+    match ffn {
+        .SwiGlu { gate, up, down } => {
+            let g_lin = eng_linear_forward(gate, x)?
+            let u_lin = eng_linear_forward(up, x)?
+            let gd = g_lin.data()
+            let ud = u_lin.data()
+            let hid = Vec.filled(gd.len(), 0.0f32)
+            for i in 0..gd.len() {
+                hid[i] = (eng_silu_f64(gd[i].to_f64()) * ud[i].to_f64()).to_f32()
+            }
+            let h_t = Tensor.from_vec(g_lin.shape(), move hid)?
+            eng_linear_forward(down, h_t)?
+        }
+        .GeGlu { gate, up, down, approx_tanh } => {
+            let g_lin = eng_linear_forward(gate, x)?
+            let u_lin = eng_linear_forward(up, x)?
+            let gd = g_lin.data()
+            let ud = u_lin.data()
+            let hid = Vec.filled(gd.len(), 0.0f32)
+            for i in 0..gd.len() {
+                let gv = gd[i].to_f64()
+                let act = if approx_tanh { eng_gelu_tanh_f64(gv) } else { eng_gelu_exact_f64(gv) }
+                hid[i] = (act * ud[i].to_f64()).to_f32()
+            }
+            let h_t = Tensor.from_vec(g_lin.shape(), move hid)?
+            eng_linear_forward(down, h_t)?
+        }
+        .Mlp { fc1, fc2 } => {
+            let h1 = eng_linear_forward(fc1, x)?
+            let hd = h1.data()
+            let act = Vec.filled(hd.len(), 0.0f32)
+            for i in 0..hd.len() {
+                act[i] = eng_gelu_exact_f64(hd[i].to_f64()).to_f32()
+            }
+            let a_t = Tensor.from_vec(h1.shape(), move act)?
+            eng_linear_forward(fc2, a_t)?
+        }
+        .Moe { .. } => fail .InvalidHyperparameter
+    }
+}
+
+priv fn eng_ffn_forward(ffn: EngFfnW, x: Tensor) -> Tensor fails { Error } {
+    match ffn {
+        .Moe { router, experts, top_k } => {
+            let t = x.shape()[0]
+            let d = x.shape()[1]
+            let num_e = experts.len()
+            let logits = eng_linear_forward(router, x)?
+            let ld = logits.data()
+            let out = Vec.filled(t * d, 0.0f32)
+            let ex_outs: Vec<Tensor> = Vec.with_capacity(num_e)
+            for e in 0..num_e {
+                ex_outs.push(eng_ffn_leaf_forward(experts[e], x)?)
+            }
+            for r in 0..t {
+                let row_off = r * num_e
+                let scored: Vec<(f64, u64)> = Vec.with_capacity(num_e)
+                for e in 0..num_e { scored.push((ld[row_off + e].to_f64(), e)) }
+                scored.sort_by { a, b =>
+                    if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal }
+                }
+                let max_l = scored[0].0
+                let wsum: f64 = 0.0
+                let ws: Vec<f64> = Vec.with_capacity(top_k)
+                for k in 0..top_k {
+                    let w = (scored[k].0 - max_l).exp()
+                    ws.push(w)
+                    wsum += w
+                }
+                for k in 0..top_k {
+                    let prob = ws[k] / wsum
+                    let eid = scored[k].1
+                    let ed = ex_outs[eid].data()
+                    for c in 0..d {
+                        out[r * d + c] += (prob * ed[r * d + c].to_f64()).to_f32()
+                    }
+                }
+            }
+            Tensor.from_vec([t, d], move out)?
+        }
+        _ => eng_ffn_leaf_forward(ffn, x)?
+    }
+}
+
+priv fn eng_embed_tokens(
+    weights: EngModelWeights,
+    token_ids: [u64],
+    start_pos: u64,
+) -> Tensor fails { Error } {
+    let t = token_ids.len()
+    let d = weights.dim
+    let te = weights.tok_embed.data()
+    let out = Vec.filled(t * d, 0.0f32)
+    for i in 0..t {
+        let tid = token_ids[i]
+        if tid >= weights.vocab_size { fail .OutOfBounds { axis: 1, index: tid } }
+        let src = tid * d
+        let dst = i * d
+        for c in 0..d { out[dst + c] = te[src + c] }
+    }
+    if weights.pos_embed is .Some(pe) {
+        let pd = pe.data()
+        for i in 0..t {
+            let pos = start_pos + i
+            if pos >= weights.max_seq_len { fail .OutOfBounds { axis: 1, index: pos } }
+            let src = pos * d
+            let dst = i * d
+            for c in 0..d { out[dst + c] += pd[src + c] }
+        }
+    }
+    if weights.embed_scale is .Some(sc) {
+        for i in 0..out.len() { out[i] *= sc }
+    }
+    Tensor.from_vec([t, d], move out)?
+}
+
+// Reshapes `[T, H * Dh]` -> `[1, H, T, Dh]`, applying optional per-head norm and RoPE / iRoPE.
+priv fn eng_prep_heads(
+    proj: Tensor,
+    num_heads: u64,
+    head_dim: u64,
+    head_norm: Option<EngNormW>,
+    cos_opt: Option<Tensor>,
+    sin_opt: Option<Tensor>,
+    start_pos: u64,
+    apply_rope_flag: bool,
+    irope_floor: f32,
+    irope_scale: f32,
+    is_query: bool,
+) -> Tensor fails { Error } {
+    let t = proj.shape()[0]
+    let src = proj.data()
+    let total = num_heads * t * head_dim
+    let arranged = Vec.filled(total, 0.0f32)
+    let h_stride = t * head_dim
+    for pos in 0..t {
+        let in_row = pos * num_heads * head_dim
+        for h in 0..num_heads {
+            let dst = h * h_stride + pos * head_dim
+            let s = in_row + h * head_dim
+            for d in 0..head_dim {
+                arranged[dst + d] = src[s + d]
+            }
+        }
+    }
+    let out_t = Tensor.from_vec([num_heads * t, head_dim], move arranged)?
+    if head_norm is .Some(hn) {
+        out_t = eng_norm_rows(hn, out_t)?
+    }
+    let vals = out_t.data().to_vec()
+    if apply_rope_flag {
+        match (cos_opt, sin_opt) {
+            (.Some(cos_t), .Some(sin_t)) => {
+                let half = head_dim / 2
+                let cd = cos_t.data()
+                let sd = sin_t.data()
+                for h in 0..num_heads {
+                    for pos in 0..t {
+                        let abs_pos = start_pos + pos
+                        let cs_base = abs_pos * half
+                        let row_base = (h * t + pos) * head_dim
+                        for p in 0..half {
+                            let x1 = vals[row_base + p]
+                            let x2 = vals[row_base + half + p]
+                            let c = cd[cs_base + p]
+                            let s = sd[cs_base + p]
+                            vals[row_base + p] = x1 * c - x2 * s
+                            vals[row_base + half + p] = x1 * s + x2 * c
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if is_query && irope_scale > 0.0 && irope_floor > 0.0 {
+        for pos in 0..t {
+            let abs_pos = start_pos + pos
+            let floor_val = ((abs_pos.to_f64() + 1.0) / irope_floor.to_f64()).floor()
+            let scale = (irope_scale.to_f64() * (floor_val + 1.0).ln() + 1.0).to_f32()
+            for h in 0..num_heads {
+                let row_base = (h * t + pos) * head_dim
+                for d in 0..head_dim { vals[row_base + d] *= scale }
+            }
+        }
+    }
+    Tensor.from_vec([1, num_heads, t, head_dim], move vals)?
+}
+
+// Converts `[1, H, T, Dh]` attention output back to `[T, H * Dh]`.
+priv fn eng_merge_heads(attn: Tensor, num_heads: u64, t: u64, head_dim: u64) -> Tensor fails { Error } {
+    let ad = attn.data()
+    let out = Vec.filled(t * num_heads * head_dim, 0.0f32)
+    let h_stride = t * head_dim
+    for pos in 0..t {
+        let dst_row = pos * num_heads * head_dim
+        for h in 0..num_heads {
+            let src = h * h_stride + pos * head_dim
+            let dst = dst_row + h * head_dim
+            for d in 0..head_dim { out[dst + d] = ad[src + d] }
+        }
+    }
+    Tensor.from_vec([t, num_heads * head_dim], move out)?
+}
+
+priv fn eng_add_residual(a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let ad = a.data()
+    let bd = b.data()
+    let out = Vec.filled(ad.len(), 0.0f32)
+    for i in 0..ad.len() { out[i] = ad[i] + bd[i] }
+    Tensor.from_vec(a.shape(), move out)?
+}
+
+priv fn eng_finalize_logits(weights: EngModelWeights, h: Tensor) -> Tensor fails { Error } {
+    let normed = eng_norm_rows(weights.final_norm, h)?
+    let logits = match weights.lm_head {
+        .Some(head) => eng_linear_forward(head, normed)?
+        .None => normed.matmul(weights.tok_embed.transpose()?)?
+    }
+    if weights.final_logit_softcap is .Some(cap) {
+        let cf = cap.to_f64()
+        let ld = logits.data()
+        let out = Vec.filled(ld.len(), 0.0f32)
+        for i in 0..ld.len() {
+            out[i] = ((ld[i].to_f64() / cf).tanh() * cf).to_f32()
+        }
+        return Tensor.from_vec(logits.shape(), move out)?
+    }
+    logits
+}
+
+// Forward `[T]` tokens through all layers using `MultiLayerPagedKvCache` for `seq_id`.
+priv fn eng_forward_paged(
+    weights: EngModelWeights,
+    token_ids: [u64],
+    seq_id: u64,
+    start_pos: u64,
+    mut ml_cache: MultiLayerPagedKvCache,
+    lora_opt: Option<EngineLoraAdapter>,
+) -> Tensor fails { Error } {
+    let t = token_ids.len()
+    if t == 0 { fail .InvalidHyperparameter }
+    if start_pos + t > weights.max_seq_len {
+        fail .OutOfBounds { axis: 1, index: start_pos + t }
+    }
+    let cache_pos = ml_cache.prepare_append(seq_id, t)?
+    if cache_pos != start_pos { fail .IncompatibleShapes }
+
+    let h = eng_embed_tokens(weights, token_ids, start_pos)?
+    let kv_len = start_pos + t
+
+    for l in 0..weights.num_layers {
+        let layer = weights.layers[l]
+        let h_norm = eng_norm_rows(layer.norm1, h)?
+        let q_raw = eng_linear_forward(layer.q_proj, h_norm)?
+        let k_raw = eng_linear_forward(layer.k_proj, h_norm)?
+        let v_raw = eng_linear_forward(layer.v_proj, h_norm)?
+
+        if lora_opt is .Some(adapter) && l < adapter.layers.len() {
+            let ld = adapter.layers[l]
+            q_raw = eng_apply_lora_delta(q_raw, h_norm, ld.q_a, ld.q_b, ld.scale)?
+            v_raw = eng_apply_lora_delta(v_raw, h_norm, ld.v_a, ld.v_b, ld.scale)?
+        }
+
+        let q_4d = eng_prep_heads(
+            q_raw, layer.num_heads, layer.head_dim, layer.q_norm,
+            weights.rope_cos, weights.rope_sin, start_pos,
+            layer.use_rope, layer.irope_floor_scale, layer.irope_attn_scale, true,
+        )?
+        let k_4d = eng_prep_heads(
+            k_raw, layer.num_kv_heads, layer.head_dim, layer.k_norm,
+            weights.rope_cos, weights.rope_sin, start_pos,
+            layer.use_rope, layer.irope_floor_scale, layer.irope_attn_scale, false,
+        )?
+        let v_4d = eng_prep_heads(
+            v_raw, layer.num_kv_heads, layer.head_dim, .None,
+            .None, .None, start_pos, false, 0.0, 0.0, false,
+        )?
+
+        ml_cache.write_layer_tokens(l, seq_id, start_pos, k_4d, v_4d)?
+        let attn_4d = ml_cache.paged_attention_layer_ex(
+            l, seq_id, q_4d, kv_len, start_pos, true,
+            layer.attn_scale, layer.sliding_window, layer.attn_logit_softcap,
+        )?
+        let attn_2d = eng_merge_heads(attn_4d, layer.num_heads, t, layer.head_dim)?
+        let attn_proj = eng_linear_forward(layer.o_proj, attn_2d)?
+        if layer.post_attn_norm is .Some(pn) {
+            attn_proj = eng_norm_rows(pn, attn_proj)?
+        }
+        h = eng_add_residual(h, attn_proj)?
+
+        let h_ffn_in = eng_norm_rows(layer.norm2, h)?
+        let ffn_out = eng_ffn_forward(layer.ffn, h_ffn_in)?
+        if layer.post_ffn_norm is .Some(pn) {
+            ffn_out = eng_norm_rows(pn, ffn_out)?
+        }
+        h = eng_add_residual(h, ffn_out)?
+    }
+
+    ml_cache.commit_append(seq_id, t)?
+    eng_finalize_logits(weights, h)?
+}
+
+// Forward `[T]` tokens through all layers using `RingSlidingWindowKvCache`.
+priv fn eng_forward_ring_window(
+    weights: EngModelWeights,
+    token_ids: [u64],
+    start_pos: u64,
+    mut caches: [RingSlidingWindowKvCache],
+) -> Tensor fails { Error } {
+    let t = token_ids.len()
+    let h = eng_embed_tokens(weights, token_ids, start_pos)?
+    for l in 0..weights.num_layers {
+        let layer = weights.layers[l]
+        let h_norm = eng_norm_rows(layer.norm1, h)?
+        let q_raw = eng_linear_forward(layer.q_proj, h_norm)?
+        let k_raw = eng_linear_forward(layer.k_proj, h_norm)?
+        let v_raw = eng_linear_forward(layer.v_proj, h_norm)?
+
+        let q_4d = eng_prep_heads(
+            q_raw, layer.num_heads, layer.head_dim, layer.q_norm,
+            weights.rope_cos, weights.rope_sin, start_pos,
+            layer.use_rope, layer.irope_floor_scale, layer.irope_attn_scale, true,
+        )?
+        let k_4d = eng_prep_heads(
+            k_raw, layer.num_kv_heads, layer.head_dim, layer.k_norm,
+            weights.rope_cos, weights.rope_sin, start_pos,
+            layer.use_rope, layer.irope_floor_scale, layer.irope_attn_scale, false,
+        )?
+        let v_4d = eng_prep_heads(
+            v_raw, layer.num_kv_heads, layer.head_dim, .None,
+            .None, .None, start_pos, false, 0.0, 0.0, false,
+        )?
+
+        caches[l].append_eager(k_4d, v_4d)?
+        let attn_4d = caches[l].attention_eager(q_4d, true)?
+        let attn_2d = eng_merge_heads(attn_4d, layer.num_heads, t, layer.head_dim)?
+        let attn_proj = eng_linear_forward(layer.o_proj, attn_2d)?
+        if layer.post_attn_norm is .Some(pn) {
+            attn_proj = eng_norm_rows(pn, attn_proj)?
+        }
+        h = eng_add_residual(h, attn_proj)?
+
+        let h_ffn_in = eng_norm_rows(layer.norm2, h)?
+        let ffn_out = eng_ffn_forward(layer.ffn, h_ffn_in)?
+        if layer.post_ffn_norm is .Some(pn) {
+            ffn_out = eng_norm_rows(pn, ffn_out)?
+        }
+        h = eng_add_residual(h, ffn_out)?
+    }
+    eng_finalize_logits(weights, h)?
+}
+
+// Forward `[T]` tokens through all layers using `QuantizedKvCache` with live StreamingLLM or H2O eviction.
+priv fn eng_forward_quantized_kv(
+    weights: EngModelWeights,
+    token_ids: [u64],
+    start_pos: u64,
+    mut caches: [QuantizedKvCache],
+    mut h2o_scores: [Vec<f32>],
+    sink_tokens: u64,
+    h2o_budget: u64,
+    recent_budget: u64,
+) -> Tensor fails { Error } {
+    let t = token_ids.len()
+    let h = eng_embed_tokens(weights, token_ids, start_pos)?
+    for l in 0..weights.num_layers {
+        let layer = weights.layers[l]
+        let h_norm = eng_norm_rows(layer.norm1, h)?
+        let q_raw = eng_linear_forward(layer.q_proj, h_norm)?
+        let k_raw = eng_linear_forward(layer.k_proj, h_norm)?
+        let v_raw = eng_linear_forward(layer.v_proj, h_norm)?
+
+        let q_4d = eng_prep_heads(
+            q_raw, layer.num_heads, layer.head_dim, layer.q_norm,
+            weights.rope_cos, weights.rope_sin, start_pos,
+            layer.use_rope, layer.irope_floor_scale, layer.irope_attn_scale, true,
+        )?
+        let k_4d = eng_prep_heads(
+            k_raw, layer.num_kv_heads, layer.head_dim, layer.k_norm,
+            weights.rope_cos, weights.rope_sin, start_pos,
+            layer.use_rope, layer.irope_floor_scale, layer.irope_attn_scale, false,
+        )?
+        let v_4d = eng_prep_heads(
+            v_raw, layer.num_kv_heads, layer.head_dim, .None,
+            .None, .None, start_pos, false, 0.0, 0.0, false,
+        )?
+
+        caches[l].append(k_4d, v_4d)?
+        let cur_kv_len = caches[l].len()
+        let offset = cur_kv_len - t
+        let attn_4d = if h2o_budget > 0 {
+            while h2o_scores[l].len() < cur_kv_len { h2o_scores[l].push(0.0f32) }
+            let (ao, step_sc) = caches[l].attention_eager_with_scores(q_4d, offset, true)?
+            for i in 0..cur_kv_len { h2o_scores[l][i] += step_sc[i] }
+            let evicted = caches[l].evict_h2o(
+                sink_tokens, h2o_budget, recent_budget, h2o_scores[l].view_of(),
+            )?
+            if evicted > 0 {
+                // Re-align running score vector length with retained cache length.
+                let new_len = caches[l].len()
+                let fresh = Vec.filled(new_len, 0.0f32)
+                for i in 0..std.num.min(sink_tokens, new_len) {
+                    fresh[i] = h2o_scores[l][i]
+                }
+                h2o_scores[l] = move fresh
+            }
+            ao
+        } else {
+            let ao = caches[l].attention_eager(q_4d, offset, true)?
+            if sink_tokens + recent_budget > 0 {
+                let _ = caches[l].evict_streaming_llm(sink_tokens, recent_budget)?
+            }
+            ao
+        }
+        let attn_2d = eng_merge_heads(attn_4d, layer.num_heads, t, layer.head_dim)?
+        let attn_proj = eng_linear_forward(layer.o_proj, attn_2d)?
+        if layer.post_attn_norm is .Some(pn) {
+            attn_proj = eng_norm_rows(pn, attn_proj)?
+        }
+        h = eng_add_residual(h, attn_proj)?
+
+        let h_ffn_in = eng_norm_rows(layer.norm2, h)?
+        let ffn_out = eng_ffn_forward(layer.ffn, h_ffn_in)?
+        if layer.post_ffn_norm is .Some(pn) {
+            ffn_out = eng_norm_rows(pn, ffn_out)?
+        }
+        h = eng_add_residual(h, ffn_out)?
+    }
+    eng_finalize_logits(weights, h)?
+}
+
+// =========================================================================
+// 2. End-to-End Continuous-Batching `LlmEngine`
+// =========================================================================
+
+/// Telemetry returned by one `LlmEngine.step` continuous-batching iteration.
+pub struct EngineStepReport {
+    pub prefilled_seqs: Vec<u64>
+    pub decoded_tokens: Vec<(u64, u64)>
+    pub finished_seqs: Vec<u64>
+    pub preempted_seqs: Vec<u64>
+    pub resumed_seqs: Vec<u64>
+    pub prefix_cache_hits: u64
+}
+
+/// Completed request output returned by `LlmEngine.run_all`.
+pub struct EngineCompletion {
+    pub seq_id: u64
+    pub prompt_tokens: Vec<u64>
+    pub generated_tokens: Vec<u64>
+    pub cached_prefix_tokens: u64
+    pub num_preemptions: u64
+}
+
+/// End-to-end LLM inference and serving engine connecting real `LlamaModel` or `Gpt2Model`
+/// weights directly to `MultiLayerPagedKvCache` (dense `f32` or quantized INT8/FP8/INT4),
+/// `PrefixCache` (prompt + decode block caching), `ContinuousBatchScheduler` (chunked prefill,
+/// mixed prefill/decode, `Recompute` or CPU `Swap` preemption, per-request sampling/stop/LoRA),
+/// `RingSlidingWindowKvCache`, and `QuantizedKvCache` (StreamingLLM / H2O).
+pub struct LlmEngine {
+    priv weights: EngModelWeights
+    pub kv_cache: MultiLayerPagedKvCache
+    pub scheduler: ContinuousBatchScheduler
+    priv pending_logits: Map<u64, Tensor>
+    priv lora_adapters: Map<u64, EngineLoraAdapter>
+}
+
+priv fn eng_build_engine(
+    move weights: EngModelWeights,
+    num_blocks: u64,
+    block_size: u64,
+    quant_scheme: Option<QuantKvScheme>,
+    sched_cfg: SchedulerConfig,
+) -> LlmEngine fails { Error } {
+    let kv_cache = match quant_scheme {
+        .None => MultiLayerPagedKvCache.new(
+            weights.num_layers, num_blocks, block_size, weights.num_kv_heads, weights.head_dim,
+        )?
+        .Some(sc) => MultiLayerPagedKvCache.new_quantized(
+            weights.num_layers, num_blocks, block_size, weights.num_kv_heads, weights.head_dim, sc,
+        )?
+    }
+    let scheduler = ContinuousBatchScheduler.new(sched_cfg, block_size)?
+    LlmEngine {
+        weights,
+        kv_cache,
+        scheduler,
+        pending_logits: Map.new(),
+        lora_adapters: Map.new(),
+    }
+}
+
+/// Creates an end-to-end `LlmEngine` backed by dense `f32` `MultiLayerPagedKvCache` from `LlamaModel`.
+pub fn LlmEngine.from_llama(
+    model: LlamaModel,
+    g: Graph,
+    num_blocks: u64,
+    block_size: u64,
+    sched_cfg: SchedulerConfig,
+) -> LlmEngine fails { Error } {
+    let w = eng_snapshot_llama(model, g)?
+    eng_build_engine(move w, num_blocks, block_size, .None, sched_cfg)?
+}
+
+/// Creates an end-to-end `LlmEngine` backed by quantized (`Int8Symmetric`, `Int8Asymmetric`,
+/// `Fp8E4M3`, or `Int4Symmetric`) `MultiLayerPagedKvCache` from `LlamaModel`.
+pub fn LlmEngine.from_llama_quantized(
+    model: LlamaModel,
+    g: Graph,
+    num_blocks: u64,
+    block_size: u64,
+    scheme: QuantKvScheme,
+    sched_cfg: SchedulerConfig,
+) -> LlmEngine fails { Error } {
+    let w = eng_snapshot_llama(model, g)?
+    eng_build_engine(move w, num_blocks, block_size, .Some(scheme), sched_cfg)?
+}
+
+/// Creates an end-to-end `LlmEngine` backed by dense `f32` `MultiLayerPagedKvCache` from `Gpt2Model`.
+pub fn LlmEngine.from_gpt2(
+    model: Gpt2Model,
+    g: Graph,
+    num_blocks: u64,
+    block_size: u64,
+    sched_cfg: SchedulerConfig,
+) -> LlmEngine fails { Error } {
+    let w = eng_snapshot_gpt2(model, g)?
+    eng_build_engine(move w, num_blocks, block_size, .None, sched_cfg)?
+}
+
+/// Creates an end-to-end `LlmEngine` backed by quantized `MultiLayerPagedKvCache` from `Gpt2Model`.
+pub fn LlmEngine.from_gpt2_quantized(
+    model: Gpt2Model,
+    g: Graph,
+    num_blocks: u64,
+    block_size: u64,
+    scheme: QuantKvScheme,
+    sched_cfg: SchedulerConfig,
+) -> LlmEngine fails { Error } {
+    let w = eng_snapshot_gpt2(model, g)?
+    eng_build_engine(move w, num_blocks, block_size, .Some(scheme), sched_cfg)?
+}
+
+/// Registers a per-request LoRA adapter bundle under `adapter_id` for multi-LoRA serving.
+pub fn LlmEngine.register_lora_adapter(
+    mut engine: LlmEngine,
+    adapter_id: u64,
+    move adapter: EngineLoraAdapter,
+) {
+    engine.lora_adapters.insert(adapter_id, move adapter)
+}
+
+/// Enqueues a generation request with default `RequestParams` and returns its `seq_id`.
+pub fn LlmEngine.add_request(
+    mut engine: LlmEngine,
+    prompt_tokens: [u64],
+    max_new_tokens: u64,
+) -> u64 fails { Error } {
+    llm_validate_prompt(prompt_tokens, engine.weights.vocab_size, engine.weights.max_seq_len)?
+    engine.scheduler.add_request(prompt_tokens, max_new_tokens)?
+}
+
+/// Enqueues a generation request with per-request `RequestParams` (sampling, stop tokens/sequences,
+/// and optional `lora_adapter_id`) and returns its `seq_id`.
+pub fn LlmEngine.add_request_with_params(
+    mut engine: LlmEngine,
+    prompt_tokens: [u64],
+    max_new_tokens: u64,
+    params: RequestParams,
+) -> u64 fails { Error } {
+    llm_validate_prompt(prompt_tokens, engine.weights.vocab_size, engine.weights.max_seq_len)?
+    engine.scheduler.add_request_with_params(prompt_tokens, max_new_tokens, params)?
+}
+
+/// Returns true while any requests remain waiting, preempted, or actively running.
+pub fn LlmEngine.has_pending(engine: LlmEngine) -> bool { engine.scheduler.has_pending() }
+
+/// Returns prefix cache statistics if prefix caching is enabled.
+pub fn LlmEngine.prefix_cache_stats(engine: LlmEngine) -> Option<PrefixCacheStats> {
+    engine.scheduler.prefix_cache_stats()
+}
+
+/// Returns the total KV pool memory footprint in bytes across all layers.
+pub fn LlmEngine.kv_memory_bytes(engine: LlmEngine) -> u64 { engine.kv_cache.memory_bytes() }
+
+priv fn eng_adapter_for_req(engine: LlmEngine, req: SequenceRequest) -> Option<EngineLoraAdapter> {
+    match req.params.lora_adapter_id {
+        .Some(aid) => engine.lora_adapters.get_cloned(aid)
+        .None => .None
+    }
+}
+
+/// Executes one continuous-batching step: schedules mixed prefill chunks and decode tokens,
+/// runs real Transformer forward passes over `MultiLayerPagedKvCache`, samples next tokens
+/// using each request's `RequestParams`, and commits progress + prefix/decode blocks.
+pub fn LlmEngine.step(
+    mut engine: LlmEngine,
+    mut rng: std.rand.Rng,
+) -> EngineStepReport fails { Error } {
+    let batch = engine.scheduler.schedule_step_multilayer(mut engine.kv_cache)?
+    let report = EngineStepReport {
+        prefilled_seqs: [],
+        decoded_tokens: [],
+        finished_seqs: [],
+        preempted_seqs: batch.preempted_seq_ids.clone(),
+        resumed_seqs: batch.resumed_seq_ids.clone(),
+        prefix_cache_hits: batch.prefix_cache_hits,
+    }
+    let vocab_size = engine.weights.vocab_size
+
+    // 1. Execute scheduled prefill chunks.
+    for sp in batch.prefill_spans {
+        let req = engine.scheduler.request(sp.seq_id)?
+        let all_toks = srv_all_tokens(req)
+        let chunk = all_toks[sp.start_pos..sp.start_pos + sp.num_tokens]
+        let lora_opt = eng_adapter_for_req(engine, req)
+        let logits_2d = eng_forward_paged(
+            engine.weights, chunk, sp.seq_id, sp.start_pos, mut engine.kv_cache, lora_opt,
+        )?
+        let last_logits = logits_2d.narrow(0, sp.num_tokens - 1, 1)?.reshape([vocab_size])?
+        engine.pending_logits.insert(sp.seq_id, move last_logits)
+        engine.scheduler.commit_prefill_multilayer(mut engine.kv_cache, sp.seq_id, sp.num_tokens)?
+        report.prefilled_seqs.push(sp.seq_id)
+        if engine.scheduler.status(sp.seq_id)? is .Finished {
+            let _ = engine.pending_logits.remove(sp.seq_id)
+            report.finished_seqs.push(sp.seq_id)
+        }
+    }
+
+    // 2. Execute scheduled decode steps.
+    for sp in batch.decode_spans {
+        let req = engine.scheduler.request(sp.seq_id)?
+        let all_toks = srv_all_tokens(req)
+        let logits = match engine.pending_logits.remove(sp.seq_id) {
+            .Some(l) => l
+            .None => {
+                // Reconstruct last logits if sequence entered decode directly from cached/swapped state.
+                let last_pos = if all_toks.len() > 0 { all_toks.len() - 1 } else { 0 }
+                let last_tok = all_toks[last_pos]
+                if engine.kv_cache.sequence_len(sp.seq_id)? > last_pos {
+                    engine.kv_cache.truncate_sequence(sp.seq_id, last_pos)?
+                }
+                let lora_opt = eng_adapter_for_req(engine, req)
+                eng_forward_paged(
+                    engine.weights, [last_tok], sp.seq_id, last_pos, mut engine.kv_cache, lora_opt,
+                )?.reshape([vocab_size])?
+            }
+        }
+        let next_tok = sample_next_token(logits, all_toks.view_of(), req.params.sampling, mut rng)?
+        let hit_stop_id = llm_contains_u64(req.params.stop_token_ids.view_of(), next_tok)
+        if hit_stop_id {
+            engine.scheduler.abort_request_multilayer(mut engine.kv_cache, sp.seq_id)?
+            report.finished_seqs.push(sp.seq_id)
+            continue
+        }
+        let next_gen = req.generated_tokens.clone()
+        next_gen.push(next_tok)
+        let hit_stop_seq = llm_matches_stop_sequence(
+            next_gen.view_of(), req.params.stop_sequences.view_of(),
+        )
+        let at_max_len = all_toks.len() + 1 >= engine.weights.max_seq_len
+        let will_finish = hit_stop_seq
+            || next_gen.len() >= req.max_new_tokens
+            || at_max_len
+
+        // Compute KV entry and next-step logits for the newly sampled token before committing
+        // so complete decode blocks exist in `kv_cache` for prefix caching.
+        let lora_opt = eng_adapter_for_req(engine, req)
+        let step_logits = eng_forward_paged(
+            engine.weights, [next_tok], sp.seq_id, all_toks.len(), mut engine.kv_cache, lora_opt,
+        )?.reshape([vocab_size])?
+        engine.scheduler.commit_decode_multilayer(
+            mut engine.kv_cache, sp.seq_id, next_tok, will_finish,
+        )?
+        report.decoded_tokens.push((sp.seq_id, next_tok))
+        if engine.scheduler.status(sp.seq_id)? is .Finished {
+            report.finished_seqs.push(sp.seq_id)
+        } else {
+            engine.pending_logits.insert(sp.seq_id, move step_logits)
+        }
+    }
+
+    report
+}
+
+/// Runs continuous batching until all queued requests complete and returns their completions
+/// sorted by `seq_id`.
+pub fn LlmEngine.run_all(
+    mut engine: LlmEngine,
+    mut rng: std.rand.Rng,
+) -> Vec<EngineCompletion> fails { Error } {
+    let finished_ids: Vec<u64> = []
+    let max_iters = (engine.weights.max_seq_len + 16) * (engine.scheduler.next_seq_id + 4) + 64
+    let iters: u64 = 0
+    while engine.scheduler.has_pending() && iters < max_iters {
+        let rep = engine.step(mut rng)?
+        for sid in rep.finished_seqs { finished_ids.push(sid) }
+        iters += 1
+    }
+    finished_ids.sort()
+    let out: Vec<EngineCompletion> = Vec.with_capacity(finished_ids.len())
+    for sid in finished_ids {
+        let r = engine.scheduler.request(sid)?
+        out.push(EngineCompletion {
+            seq_id: r.seq_id,
+            prompt_tokens: r.prompt_tokens,
+            generated_tokens: r.generated_tokens,
+            cached_prefix_tokens: r.cached_prefix_tokens,
+            num_preemptions: r.num_preemptions,
+        })
+    }
+    out
+}
+
+/// Runs autoregressive generation using fixed-shape O(1) `RingSlidingWindowKvCache` layers.
+pub fn LlmEngine.generate_with_ring_window(
+    engine: LlmEngine,
+    prompt_ids: [u64],
+    window_size: u64,
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+) -> Vec<u64> fails { Error } {
+    let w = engine.weights
+    llm_validate_prompt(prompt_ids, w.vocab_size, w.max_seq_len)?
+    gen_validate_sampling(config.sampling)?
+    if config.max_new_tokens == 0 { return [] }
+
+    let caches: Vec<RingSlidingWindowKvCache> = Vec.with_capacity(w.num_layers)
+    for _ in 0..w.num_layers {
+        caches.push(RingSlidingWindowKvCache.new(1, w.num_kv_heads, window_size, w.head_dim)?)
+    }
+    let grammar = llm_init_grammar(config)
+    let all_tokens: Vec<u64> = prompt_ids.to_vec()
+    let generated: Vec<u64> = []
+
+    // Chunked prefill respecting window_size so each causal chunk fits inside the ring buffer.
+    let chunk_cap = std.num.min(std.num.max(config.prefill_chunk_size, 1), window_size)
+    let pos: u64 = 0
+    let last_logits = Tensor.zeros([w.vocab_size])?
+    while pos < prompt_ids.len() {
+        let take = std.num.min(chunk_cap, prompt_ids.len() - pos)
+        let logits_2d = eng_forward_ring_window(w, prompt_ids[pos..pos + take], pos, mut caches)?
+        if pos + take == prompt_ids.len() {
+            last_logits = logits_2d.narrow(0, take - 1, 1)?.reshape([w.vocab_size])?
+        }
+        pos += take
+    }
+
+    for step in 0..config.max_new_tokens {
+        let (next_tok, gdone) = llm_sample_step(
+            last_logits, all_tokens.view_of(), config.sampling, mut grammar, mut rng,
+        )?
+        if llm_contains_u64(config.stop_token_ids.view_of(), next_tok) { break }
+        generated.push(next_tok)
+        all_tokens.push(next_tok)
+        if gdone || llm_matches_stop_sequence(generated.view_of(), config.stop_sequences.view_of()) {
+            break
+        }
+        if step + 1 >= config.max_new_tokens || all_tokens.len() >= w.max_seq_len { break }
+        last_logits = eng_forward_ring_window(
+            w, [next_tok], all_tokens.len() - 1, mut caches,
+        )?.reshape([w.vocab_size])?
+    }
+    generated
+}
+
+/// Runs autoregressive generation using compressed per-layer `QuantizedKvCache` (`Int8Symmetric`,
+/// `Int8Asymmetric`, `Fp8E4M3`, or `Int4Symmetric`) with optional StreamingLLM Attention Sink
+/// (`h2o_budget == 0`) or Heavy-Hitter Oracle (`h2o_budget > 0`) eviction.
+pub fn LlmEngine.generate_with_quantized_kv(
+    engine: LlmEngine,
+    prompt_ids: [u64],
+    scheme: QuantKvScheme,
+    sink_tokens: u64,
+    h2o_budget: u64,
+    recent_budget: u64,
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+) -> Vec<u64> fails { Error } {
+    let w = engine.weights
+    llm_validate_prompt(prompt_ids, w.vocab_size, w.max_seq_len)?
+    gen_validate_sampling(config.sampling)?
+    if config.max_new_tokens == 0 { return [] }
+
+    let caches: Vec<QuantizedKvCache> = Vec.with_capacity(w.num_layers)
+    let h2o_scores: Vec<Vec<f32>> = Vec.with_capacity(w.num_layers)
+    for _ in 0..w.num_layers {
+        caches.push(QuantizedKvCache.new(1, w.num_kv_heads, w.head_dim, scheme)?)
+        h2o_scores.push([])
+    }
+    let grammar = llm_init_grammar(config)
+    let all_tokens: Vec<u64> = prompt_ids.to_vec()
+    let generated: Vec<u64> = []
+
+    let chunk_cap = std.num.max(config.prefill_chunk_size, 1)
+    let pos: u64 = 0
+    let last_logits = Tensor.zeros([w.vocab_size])?
+    while pos < prompt_ids.len() {
+        let take = std.num.min(chunk_cap, prompt_ids.len() - pos)
+        let logits_2d = eng_forward_quantized_kv(
+            w, prompt_ids[pos..pos + take], pos, mut caches, mut h2o_scores,
+            sink_tokens, h2o_budget, recent_budget,
+        )?
+        if pos + take == prompt_ids.len() {
+            last_logits = logits_2d.narrow(0, take - 1, 1)?.reshape([w.vocab_size])?
+        }
+        pos += take
+    }
+
+    for step in 0..config.max_new_tokens {
+        let (next_tok, gdone) = llm_sample_step(
+            last_logits, all_tokens.view_of(), config.sampling, mut grammar, mut rng,
+        )?
+        if llm_contains_u64(config.stop_token_ids.view_of(), next_tok) { break }
+        generated.push(next_tok)
+        all_tokens.push(next_tok)
+        if gdone || llm_matches_stop_sequence(generated.view_of(), config.stop_sequences.view_of()) {
+            break
+        }
+        if step + 1 >= config.max_new_tokens || all_tokens.len() >= w.max_seq_len { break }
+        last_logits = eng_forward_quantized_kv(
+            w, [next_tok], all_tokens.len() - 1, mut caches, mut h2o_scores,
+            sink_tokens, h2o_budget, recent_budget,
+        )?.reshape([w.vocab_size])?
+    }
+    generated
+}
+
+// =========================================================================
+// 3. O(1)-Graph Generation, Chunked Prefill Static Generation, Logprobs,
+//    Batched Generation, Beam Search Wiring & Speculative Decoding
+// =========================================================================
+
+// Runs O(1)-graph-size autoregressive generation with chunked prefill via `MultiLayerPagedKvCache`.
+priv fn eng_generate_o1(
+    w: EngModelWeights,
+    prompt_ids: [u64],
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+    on_token: (u64) -> bool fails E,
+) -> Vec<u64> fails { Error, E } {
+    let block_size: u64 = 16
+    let max_blocks = (w.max_seq_len + block_size - 1) / block_size + 2
+    let ml_cache = MultiLayerPagedKvCache.new(
+        w.num_layers, max_blocks, block_size, w.num_kv_heads, w.head_dim,
+    )?
+    ml_cache.allocate_sequence(0)?
+    let chunk_cap = std.num.max(config.prefill_chunk_size, 1)
+    let cur_pos: u64 = 0
+
+    llm_generate_loop(
+        prompt_ids,
+        w.vocab_size,
+        w.max_seq_len,
+        config,
+        mut rng,
+        { tok_opt =>
+            try {
+                match tok_opt {
+                    .None => {
+                        let last_logits = Tensor.zeros([w.vocab_size])?
+                        let p: u64 = 0
+                        while p < prompt_ids.len() {
+                            let take = std.num.min(chunk_cap, prompt_ids.len() - p)
+                            let l2d = eng_forward_paged(
+                                w, prompt_ids[p..p + take], 0, p, mut ml_cache, .None,
+                            )?
+                            if p + take == prompt_ids.len() {
+                                last_logits = l2d.narrow(0, take - 1, 1)?.reshape([w.vocab_size])?
+                            }
+                            p += take
+                        }
+                        cur_pos = prompt_ids.len()
+                        last_logits
+                    }
+                    .Some(next_tok) => {
+                        let l2d = eng_forward_paged(
+                            w, [next_tok], 0, cur_pos, mut ml_cache, .None,
+                        )?
+                        cur_pos += 1
+                        l2d.reshape([w.vocab_size])?
+                    }
+                }
+            }
+        },
+        on_token,
+    )?
+}
+
+// Runs chunked prefill into `StaticKvCache` buffers (replacing 1-token-at-a-time prefill),
+// leaving `g` with only a single compiled `[1, 1]` static decode graph for all decode steps.
+priv fn eng_prefill_chunked_into_static(
+    w: EngModelWeights,
+    prompt_ids: [u64],
+    chunk_size: u64,
+    caches: [StaticKvCache],
+    mut g: Graph,
+) -> Tensor fails { Error } {
+    let block_size: u64 = 16
+    let num_blocks = (prompt_ids.len() + block_size - 1) / block_size + 2
+    let ml_cache = MultiLayerPagedKvCache.new(
+        w.num_layers, num_blocks, block_size, w.num_kv_heads, w.head_dim,
+    )?
+    ml_cache.allocate_sequence(0)?
+    let chunk_cap = std.num.max(chunk_size, 1)
+    let last_logits = Tensor.zeros([w.vocab_size])?
+    let p: u64 = 0
+    while p < prompt_ids.len() {
+        let take = std.num.min(chunk_cap, prompt_ids.len() - p)
+        let l2d = eng_forward_paged(w, prompt_ids[p..p + take], 0, p, mut ml_cache, .None)?
+        if p + take == prompt_ids.len() {
+            last_logits = l2d.narrow(0, take - 1, 1)?.reshape([w.vocab_size])?
+        }
+        p += take
+    }
+
+    // Copy prefilled `[1, H_kv, prompt_len, Dh]` K/V directly into `StaticKvCache` state buffers.
+    let bt = ml_cache.block_table(0)?
+    let nkv = w.num_kv_heads
+    let hd = w.head_dim
+    let max_len = w.max_seq_len
+    let tok_stride = nkv * hd
+    for l in 0..w.num_layers {
+        let k_buf = Vec.filled(nkv * max_len * hd, 0.0f32)
+        let v_buf = Vec.filled(nkv * max_len * hd, 0.0f32)
+        for pos in 0..prompt_ids.len() {
+            let lb = pos / block_size
+            let off = pos % block_size
+            let slot_base = (bt.blocks[lb] * block_size + off) * tok_stride
+            for h in 0..nkv {
+                let dst = (h * max_len + pos) * hd
+                let src = slot_base + h * hd
+                for d in 0..hd {
+                    k_buf[dst + d] = ml_cache.k_pools_f32[l][src + d]
+                    v_buf[dst + d] = ml_cache.v_pools_f32[l][src + d]
+                }
+            }
+        }
+        let shape: [u64; 4] = [1, nkv, max_len, hd]
+        g.set_buffer(caches[l].keys, Tensor.from_vec(shape, move k_buf)?)?
+        g.set_buffer(caches[l].values, Tensor.from_vec(shape, move v_buf)?)?
+        if prompt_ids.len() < max_len {
+            g.set_hyperparam(caches[l].position, prompt_ids.len().to_f32())?
+        }
+    }
+    g.ready = 0
+    last_logits
+}
+
+/// One token ID paired with its natural log-probability (`log softmax(logits)[token_id]`).
+@derive(Copy, Show)
+pub struct TokenLogprob {
+    pub token_id: u64
+    pub logprob: f32
+}
+
+/// Rich generation output carrying generated tokens, chosen-token log-probabilities, and
+/// optional top-N alternative log-probabilities at every generated step.
+pub struct GenerationOutput {
+    pub tokens: Vec<u64>
+    pub token_logprobs: Vec<f32>
+    pub top_logprobs: Vec<Vec<TokenLogprob>>
+}
+
+priv fn eng_compute_logprobs(
+    logits: Tensor,
+    chosen: u64,
+    top_n: u64,
+) -> (f32, Vec<TokenLogprob>) {
+    let ld = logits.data()
+    let v = ld.len()
+    let max_v = std.f64.NEG_INFINITY
+    for x in ld {
+        let xf = x.to_f64()
+        if xf > max_v { max_v = xf }
+    }
+    let sum_exp: f64 = 0.0
+    for x in ld {
+        if x.is_finite() { sum_exp += (x.to_f64() - max_v).exp() }
+    }
+    let lse = max_v + sum_exp.ln()
+    let chosen_lp = (ld[chosen].to_f64() - lse).to_f32()
+    let tops: Vec<TokenLogprob> = []
+    if top_n > 0 {
+        let scored: Vec<(f32, u64)> = Vec.with_capacity(v)
+        for i in 0..v {
+            let lp = if ld[i].is_finite() { (ld[i].to_f64() - lse).to_f32() } else { std.f32.NEG_INFINITY }
+            scored.push((lp, i))
+        }
+        scored.sort_by { a, b =>
+            if a.0 > b.0 {
+                .Less
+            } else if a.0 < b.0 {
+                .Greater
+            } else if a.1 < b.1 {
+                .Less
+            } else if a.1 > b.1 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let k = std.num.min(top_n, v)
+        for i in 0..k {
+            tops.push(TokenLogprob { token_id: scored[i].1, logprob: scored[i].0 })
+        }
+    }
+    (chosen_lp, move tops)
+}
+
+priv fn eng_generate_with_logprobs(
+    w: EngModelWeights,
+    prompt_ids: [u64],
+    config: GenerationConfig,
+    top_n_logprobs: u64,
+    mut rng: std.rand.Rng,
+) -> GenerationOutput fails { Error } {
+    llm_validate_prompt(prompt_ids, w.vocab_size, w.max_seq_len)?
+    gen_validate_sampling(config.sampling)?
+    if config.max_new_tokens == 0 {
+        return GenerationOutput { tokens: [], token_logprobs: [], top_logprobs: [] }
+    }
+    let block_size: u64 = 16
+    let max_blocks = (w.max_seq_len + block_size - 1) / block_size + 2
+    let ml_cache = MultiLayerPagedKvCache.new(
+        w.num_layers, max_blocks, block_size, w.num_kv_heads, w.head_dim,
+    )?
+    ml_cache.allocate_sequence(0)?
+    let grammar = llm_init_grammar(config)
+    let chunk_cap = std.num.max(config.prefill_chunk_size, 1)
+
+    let last_logits = Tensor.zeros([w.vocab_size])?
+    let p: u64 = 0
+    while p < prompt_ids.len() {
+        let take = std.num.min(chunk_cap, prompt_ids.len() - p)
+        let l2d = eng_forward_paged(w, prompt_ids[p..p + take], 0, p, mut ml_cache, .None)?
+        if p + take == prompt_ids.len() {
+            last_logits = l2d.narrow(0, take - 1, 1)?.reshape([w.vocab_size])?
+        }
+        p += take
+    }
+
+    let all_tokens: Vec<u64> = prompt_ids.to_vec()
+    let tokens: Vec<u64> = []
+    let token_logprobs: Vec<f32> = []
+    let top_logprobs: Vec<Vec<TokenLogprob>> = []
+
+    for step in 0..config.max_new_tokens {
+        let (next_tok, gdone) = llm_sample_step(
+            last_logits, all_tokens.view_of(), config.sampling, mut grammar, mut rng,
+        )?
+        if llm_contains_u64(config.stop_token_ids.view_of(), next_tok) { break }
+        let (chosen_lp, tops) = eng_compute_logprobs(last_logits, next_tok, top_n_logprobs)
+        tokens.push(next_tok)
+        token_logprobs.push(chosen_lp)
+        top_logprobs.push(move tops)
+        all_tokens.push(next_tok)
+        if gdone || llm_matches_stop_sequence(tokens.view_of(), config.stop_sequences.view_of()) {
+            break
+        }
+        if step + 1 >= config.max_new_tokens || all_tokens.len() >= w.max_seq_len { break }
+        last_logits = eng_forward_paged(
+            w, [next_tok], 0, all_tokens.len() - 1, mut ml_cache, .None,
+        )?.reshape([w.vocab_size])?
+    }
+    GenerationOutput { tokens, token_logprobs, top_logprobs }
+}
+
+/// Runs autoregressive generation on `LlamaModel`, returning generated tokens together with
+/// chosen-token log-probabilities and optional `top_n_logprobs` alternatives per step.
+pub fn LlamaModel.generate_with_logprobs(
+    model: LlamaModel,
+    g: Graph,
+    prompt_ids: [u64],
+    config: GenerationConfig,
+    top_n_logprobs: u64,
+    mut rng: std.rand.Rng,
+) -> GenerationOutput fails { Error } {
+    let w = eng_snapshot_llama(model, g)?
+    eng_generate_with_logprobs(w, prompt_ids, config, top_n_logprobs, mut rng)?
+}
+
+/// Runs autoregressive generation on `Gpt2Model`, returning generated tokens together with
+/// chosen-token log-probabilities and optional `top_n_logprobs` alternatives per step.
+pub fn Gpt2Model.generate_with_logprobs(
+    model: Gpt2Model,
+    g: Graph,
+    prompt_ids: [u64],
+    config: GenerationConfig,
+    top_n_logprobs: u64,
+    mut rng: std.rand.Rng,
+) -> GenerationOutput fails { Error } {
+    let w = eng_snapshot_gpt2(model, g)?
+    eng_generate_with_logprobs(w, prompt_ids, config, top_n_logprobs, mut rng)?
+}
+
+priv fn eng_generate_batch(
+    move w: EngModelWeights,
+    prompts: [Vec<u64>],
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+) -> Vec<Vec<u64>> fails { Error } {
+    if prompts.is_empty() { return [] }
+    gen_validate_sampling(config.sampling)?
+    for pr in prompts {
+        llm_validate_prompt(pr.view_of(), w.vocab_size, w.max_seq_len)?
+    }
+    let block_size: u64 = 16
+    let blocks_per_seq = (w.max_seq_len + block_size - 1) / block_size + 2
+    let total_blocks = blocks_per_seq * prompts.len() + 8
+    let sched_cfg = SchedulerConfig {
+        max_batch_tokens: std.num.max(config.prefill_chunk_size, 1) * prompts.len() + 16,
+        max_num_seqs: prompts.len(),
+        max_prefill_chunk: std.num.max(config.prefill_chunk_size, 1),
+        enable_prefix_cache: true,
+        preemption_mode: .Recompute,
+    }
+    let engine = eng_build_engine(move w, total_blocks, block_size, .None, sched_cfg)?
+    let params = RequestParams {
+        sampling: config.sampling,
+        stop_token_ids: config.stop_token_ids.clone(),
+        stop_sequences: config.stop_sequences.clone(),
+    }
+    for pr in prompts {
+        let _ = engine.add_request_with_params(pr.view_of(), config.max_new_tokens, params)?
+    }
+    let completions = engine.run_all(mut rng)?
+    let out: Vec<Vec<u64>> = Vec.with_capacity(completions.len())
+    for c in move completions { out.push(move c.generated_tokens) }
+    out
+}
+
+/// Runs concurrent batched autoregressive generation across `prompts` on `LlamaModel` via
+/// `LlmEngine` (`MultiLayerPagedKvCache` + `PrefixCache` + `ContinuousBatchScheduler`).
+pub fn LlamaModel.generate_batch(
+    model: LlamaModel,
+    g: Graph,
+    prompts: [Vec<u64>],
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+) -> Vec<Vec<u64>> fails { Error } {
+    let w = eng_snapshot_llama(model, g)?
+    eng_generate_batch(move w, prompts, config, mut rng)?
+}
+
+/// Runs concurrent batched autoregressive generation across `prompts` on `Gpt2Model` via
+/// `LlmEngine` (`MultiLayerPagedKvCache` + `PrefixCache` + `ContinuousBatchScheduler`).
+pub fn Gpt2Model.generate_batch(
+    model: Gpt2Model,
+    g: Graph,
+    prompts: [Vec<u64>],
+    config: GenerationConfig,
+    mut rng: std.rand.Rng,
+) -> Vec<Vec<u64>> fails { Error } {
+    let w = eng_snapshot_gpt2(model, g)?
+    eng_generate_batch(move w, prompts, config, mut rng)?
+}
+
+priv fn eng_generate_beam(
+    w: EngModelWeights,
+    prompt_ids: [u64],
+    config: BeamSearchConfig,
+) -> Vec<BeamHypothesis> fails { Error } {
+    llm_validate_prompt(prompt_ids, w.vocab_size, w.max_seq_len)?
+    gen_validate_beam_config(config)?
+    let vocab_size = w.vocab_size
+    let block_size: u64 = 16
+    let blocks_per_beam = (w.max_seq_len + block_size - 1) / block_size + 2
+    let total_blocks = blocks_per_beam * (config.num_beams + 2) + 8
+
+    beam_search(prompt_ids, config) { active_beams =>
+        let ml_cache = MultiLayerPagedKvCache.new(
+            w.num_layers, total_blocks, block_size, w.num_kv_heads, w.head_dim,
+        )?
+        let rows: Vec<Tensor> = Vec.with_capacity(active_beams.len())
+        for bi in 0..active_beams.len() {
+            let toks = active_beams[bi].tokens.view_of()
+            if toks.len() > w.max_seq_len {
+                fail Error.OutOfBounds { axis: 1, index: toks.len() }
+            }
+            ml_cache.allocate_sequence(bi)?
+            let l2d = eng_forward_paged(w, toks, bi, 0, mut ml_cache, .None)?
+            rows.push(l2d.narrow(0, toks.len() - 1, 1)?.reshape([1, vocab_size])?)
+            ml_cache.free_sequence(bi)?
+        }
+        Tensor.concat(rows.view_of(), 0)?
+    }?
+}
+
+/// Runs end-to-end beam search decoding on `LlamaModel`, returning up to `config.num_beams`
+/// hypotheses ranked descending by length-penalized log-probability.
+pub fn LlamaModel.generate_beam(
+    model: LlamaModel,
+    g: Graph,
+    prompt_ids: [u64],
+    config: BeamSearchConfig,
+) -> Vec<BeamHypothesis> fails { Error } {
+    let w = eng_snapshot_llama(model, g)?
+    eng_generate_beam(w, prompt_ids, config)?
+}
+
+/// Runs end-to-end beam search decoding on `Gpt2Model`, returning up to `config.num_beams`
+/// hypotheses ranked descending by length-penalized log-probability.
+pub fn Gpt2Model.generate_beam(
+    model: Gpt2Model,
+    g: Graph,
+    prompt_ids: [u64],
+    config: BeamSearchConfig,
+) -> Vec<BeamHypothesis> fails { Error } {
+    let w = eng_snapshot_gpt2(model, g)?
+    eng_generate_beam(w, prompt_ids, config)?
+}
+
+// --- Complete Draft + Target Speculative Decoding Loop with KV Cache Rollback ---
+
+/// Hyperparameters for end-to-end draft + target speculative decoding (`speculative_generate_llama`).
+pub struct SpeculativeConfig {
+    pub num_draft_tokens: u64 = 4
+    pub max_new_tokens: u64 = 32
+    pub sampling: SamplingConfig = SamplingConfig {}
+    pub stop_token_ids: Vec<u64> = []
+}
+
+/// Output and acceptance/rollback telemetry returned by `speculative_generate_llama`.
+pub struct SpeculativeResult {
+    pub tokens: Vec<u64>
+    pub total_draft_tokens: u64
+    pub total_accepted_tokens: u64
+    pub num_rounds: u64
+    pub num_rollbacks: u64
+}
+
+priv fn eng_logits_to_probs_row(
+    logits: Tensor,
+    all_tokens: [u64],
+    sampling: SamplingConfig,
+) -> Vec<f32> fails { Error } {
+    let v = logits.numel()
+    if sampling.temperature == 0.0 {
+        let processed = apply_logits_processors(logits, all_tokens, sampling)?
+        let best = gen_argmax_simd_nop_fast(processed.data())?
+        let one_hot = Vec.filled(v, 0.0f32)
+        one_hot[best] = 1.0f32
+        return one_hot
+    }
+    let processed = apply_logits_processors(logits, all_tokens, sampling)?
+    let probs_f64 = gen_softmax_f64(processed.data())?
+    let out = Vec.filled(v, 0.0f32)
+    for i in 0..v { out[i] = probs_f64[i].to_f32() }
+    out
+}
+
+/// Runs a complete draft + target lossless speculative decoding loop (Leviathan et al.):
+/// proposes `K = config.num_draft_tokens` tokens autoregressively on `draft_model`, verifies
+/// all `K` tokens in ONE batched `[1, K]` forward pass on `target_model`, applies exact
+/// rejection sampling via `speculative_verify`, and performs exact KV cache rollback
+/// (`truncate_sequence`) on both draft and target `MultiLayerPagedKvCache`s upon rejection.
+pub fn speculative_generate_llama(
+    draft_model: LlamaModel,
+    draft_g: Graph,
+    target_model: LlamaModel,
+    target_g: Graph,
+    prompt_ids: [u64],
+    config: SpeculativeConfig,
+    mut rng: std.rand.Rng,
+) -> SpeculativeResult fails { Error } {
+    if config.num_draft_tokens == 0 { fail .InvalidHyperparameter }
+    if draft_model.config.vocab_size != target_model.config.vocab_size {
+        fail .IncompatibleShapes
+    }
+    let vocab_size = target_model.config.vocab_size
+    let max_seq = std.num.min(draft_model.config.max_seq_len, target_model.config.max_seq_len)
+    llm_validate_prompt(prompt_ids, vocab_size, max_seq)?
+    gen_validate_sampling(config.sampling)?
+    if config.max_new_tokens == 0 {
+        return SpeculativeResult {
+            tokens: [],
+            total_draft_tokens: 0,
+            total_accepted_tokens: 0,
+            num_rounds: 0,
+            num_rollbacks: 0,
+        }
+    }
+
+    let draft_w = eng_snapshot_llama(draft_model, draft_g)?
+    let target_w = eng_snapshot_llama(target_model, target_g)?
+
+    let block_size: u64 = 16
+    let max_blocks = (max_seq + block_size - 1) / block_size + 4
+    let draft_kv = MultiLayerPagedKvCache.new(
+        draft_w.num_layers, max_blocks, block_size, draft_w.num_kv_heads, draft_w.head_dim,
+    )?
+    let target_kv = MultiLayerPagedKvCache.new(
+        target_w.num_layers, max_blocks, block_size, target_w.num_kv_heads, target_w.head_dim,
+    )?
+    draft_kv.allocate_sequence(0)?
+    target_kv.allocate_sequence(0)?
+
+    // Prefill prompt into both draft and target caches.
+    let draft_prefill = eng_forward_paged(draft_w, prompt_ids, 0, 0, mut draft_kv, .None)?
+    let target_prefill = eng_forward_paged(target_w, prompt_ids, 0, 0, mut target_kv, .None)?
+    let last_draft_logits = draft_prefill.narrow(0, prompt_ids.len() - 1, 1)?.reshape([vocab_size])?
+    let last_target_logits = target_prefill.narrow(0, prompt_ids.len() - 1, 1)?.reshape([vocab_size])?
+
+    let all_tokens: Vec<u64> = prompt_ids.to_vec()
+    let generated: Vec<u64> = []
+    let total_draft: u64 = 0
+    let total_accepted: u64 = 0
+    let num_rounds: u64 = 0
+    let num_rollbacks: u64 = 0
+
+    while generated.len() < config.max_new_tokens && all_tokens.len() < max_seq {
+        let rem_gen = config.max_new_tokens - generated.len()
+        let rem_ctx = max_seq - all_tokens.len()
+        let k = std.num.min(config.num_draft_tokens, std.num.min(rem_gen, rem_ctx))
+        if k == 0 { break }
+
+        let base_len = all_tokens.len()
+        // 1. Autoregressively draft K tokens using `draft_model`.
+        let draft_tokens: Vec<u64> = Vec.with_capacity(k)
+        let draft_probs_flat: Vec<f32> = Vec.with_capacity(k * vocab_size)
+        let draft_hist = all_tokens.clone()
+        let cur_d_logits = last_draft_logits.clone()
+
+        for j in 0..k {
+            let q_row = eng_logits_to_probs_row(cur_d_logits, draft_hist.view_of(), config.sampling)?
+            let q_f64 = Vec.from_fn(vocab_size) { idx => q_row[idx].to_f64() }
+            let dtok = gen_sample_categorical(q_f64.view_of(), mut rng)?
+            draft_tokens.push(dtok)
+            for pv in q_row { draft_probs_flat.push(pv) }
+            draft_hist.push(dtok)
+            let d_step = eng_forward_paged(
+                draft_w, [dtok], 0, base_len + j, mut draft_kv, .None,
+            )?
+            cur_d_logits = d_step.reshape([vocab_size])?
+        }
+
+        // 2. Verify all K draft tokens in ONE batched forward pass on `target_model`.
+        let target_batch_logits = eng_forward_paged(
+            target_w, draft_tokens.view_of(), 0, base_len, mut target_kv, .None,
+        )?
+
+        let target_probs_flat: Vec<f32> = Vec.with_capacity((k + 1) * vocab_size)
+        let verify_hist = all_tokens.clone()
+        let p0_row = eng_logits_to_probs_row(last_target_logits, verify_hist.view_of(), config.sampling)?
+        for pv in p0_row { target_probs_flat.push(pv) }
+        for j in 0..k {
+            verify_hist.push(draft_tokens[j])
+            let t_row_logits = target_batch_logits.narrow(0, j, 1)?.reshape([vocab_size])?
+            let pj_row = eng_logits_to_probs_row(t_row_logits, verify_hist.view_of(), config.sampling)?
+            for pv in pj_row { target_probs_flat.push(pv) }
+        }
+
+        let q_tensor = Tensor.from_vec([k, vocab_size], move draft_probs_flat)?
+        let p_tensor = Tensor.from_vec([k + 1, vocab_size], move target_probs_flat)?
+        let (emitted, num_accepted) = speculative_verify(
+            draft_tokens.view_of(), q_tensor, p_tensor, mut rng,
+        )?
+
+        num_rounds += 1
+        total_draft += k
+        total_accepted += num_accepted
+
+        // 3. Exact KV cache rollback on both draft and target caches for any rejected draft tokens.
+        let keep_len = base_len + num_accepted
+        if num_accepted < k { num_rollbacks += 1 }
+        draft_kv.truncate_sequence(0, keep_len)?
+        target_kv.truncate_sequence(0, keep_len)?
+
+        // Emit accepted tokens and final correction/bonus token, stopping on stop_token_ids or max_new_tokens.
+        let stop_hit = false
+        let accepted_emitted: u64 = 0
+        for idx in 0..emitted.len() {
+            let tok = emitted[idx]
+            if llm_contains_u64(config.stop_token_ids.view_of(), tok) {
+                stop_hit = true
+                break
+            }
+            generated.push(tok)
+            all_tokens.push(tok)
+            accepted_emitted += 1
+            if generated.len() >= config.max_new_tokens || all_tokens.len() >= max_seq {
+                stop_hit = true
+                break
+            }
+        }
+        if stop_hit { break }
+
+        // Advance both draft and target KV caches by the final newly-emitted correction/bonus token
+        // so both caches have length `keep_len + 1 == all_tokens.len()` and exact next logits!
+        let final_tok = emitted[emitted.len() - 1]
+        if accepted_emitted == emitted.len() && keep_len < max_seq {
+            last_draft_logits = eng_forward_paged(
+                draft_w, [final_tok], 0, keep_len, mut draft_kv, .None,
+            )?.reshape([vocab_size])?
+            last_target_logits = eng_forward_paged(
+                target_w, [final_tok], 0, keep_len, mut target_kv, .None,
+            )?.reshape([vocab_size])?
+        }
+    }
+
+    SpeculativeResult {
+        tokens: generated,
+        total_draft_tokens: total_draft,
+        total_accepted_tokens: total_accepted,
+        num_rounds,
+        num_rollbacks,
+    }
+}

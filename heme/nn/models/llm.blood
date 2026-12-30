@@ -96,6 +96,51 @@ priv fn llm_parse_gpt2_hf_json(json: str) -> Gpt2Config fails { Error, std.json.
     cfg
 }
 
+/// Extracts a `Gpt2Config` from GGUF v3 architecture metadata (`gpt2.*` keys).
+pub fn Gpt2Config.from_gguf_index(idx: GgufIndex) -> Gpt2Config fails { Error } {
+    let vocab_size: u64 = if tok_ldr_gguf_u64(idx, "gpt2.vocab_size")? is .Some(v) {
+        v
+    } else if idx.tensor_desc("token_embd.weight") is .Some(desc) && desc.dims.len() == 2 {
+        desc.dims[0]
+    } else if tok_ldr_gguf_str_array(idx, "tokenizer.ggml.tokens")? is .Some(toks) {
+        toks.len()
+    } else {
+        fail .BadFormat
+    }
+    let max_seq_len = match tok_ldr_gguf_u64(idx, "gpt2.context_length")? {
+        .Some(v) => v
+        .None => 1024
+    }
+    let .Some(dim) = tok_ldr_gguf_u64(idx, "gpt2.embedding_length")? else { fail .BadFormat }
+    let .Some(num_layers) = tok_ldr_gguf_u64(idx, "gpt2.block_count")? else { fail .BadFormat }
+    let .Some(num_heads) = tok_ldr_gguf_u64(idx, "gpt2.attention.head_count")? else { fail .BadFormat }
+    let ffn_dim = match tok_ldr_gguf_u64(idx, "gpt2.feed_forward_length")? {
+        .Some(v) => v
+        .None => {
+            if dim > std.u64.MAX / 4 { fail .ShapeOverflow }
+            dim * 4
+        }
+    }
+    let norm_epsilon = match llm_gguf_meta_f32(idx, "gpt2.attention.layer_norm_epsilon")? {
+        .Some(v) => v
+        .None => 1.0e-5
+    }
+    let tie_weights = !idx.contains("output.weight")
+    let cfg = Gpt2Config {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        ffn_dim,
+        dropout: 0.0,
+        norm_epsilon,
+        tie_weights,
+    }
+    llm_validate_gpt2_config(cfg)?
+    cfg
+}
+
 priv fn llm_validate_gpt2_config(c: Gpt2Config) fails { Error } {
     if c.vocab_size == 0
         || c.max_seq_len == 0
@@ -536,7 +581,11 @@ pub fn Gpt2Model.load_hf_state_dict(
 // 4. Llama Causal Language Model (`LlamaConfig`, `LlamaModel`)
 // =========================================================================
 
-/// Configuration for `LlamaModel.new`.
+/// Configuration for `LlamaModel.new` supporting the modern decoder-only LLM family:
+/// Llama 2/3/3.1/3.2/3.3/4 (smooth piecewise RoPE scaling & iRoPE NoPE + temperature tuning),
+/// Qwen2/2.5/3 (QKV bias, QK-Norm, explicit `head_dim`), Mistral/Mixtral (sliding-window
+/// attention & sparse MoE), Gemma 1/2/3 (`GeGLU`, `(1+w)` RMSNorm, `sqrt(dim)` embedding scale,
+/// attention/final logit softcapping, 4-norm sandwich), and Phi-3 / DeepSeek config metadata.
 @derive(Show)
 pub struct LlamaConfig {
     pub vocab_size: u64
@@ -550,14 +599,361 @@ pub struct LlamaConfig {
     pub norm_epsilon: f32 = 1.0e-5
     pub dropout: f32 = 0.0
     pub tie_weights: bool = false
+    /// Optional explicit per-head width independent of `dim / num_heads` (Qwen3, Gemma 2/3).
+    pub head_dim: Option<u64> = .None
+    /// Enables bias on Q, K, and V linear projections while keeping O bias-free (Qwen2/2.5).
+    pub qkv_bias: bool = false
+    /// Enables per-head RMSNorm on Q and K before RoPE/SDPA (Qwen3, Gemma 3).
+    pub qk_norm: bool = false
+    /// RoPE context-extension scaling strategy (including `.Llama3` smooth piecewise scaling).
+    pub rope_scaling: RopeScaling = .None
+    /// Feed-forward network architecture (`.SwiGlu`, `.GeGlu`, `.GeGluTanh`, `.Mlp`, `.Moe`).
+    pub ffn: FfnKind = .SwiGlu
+    /// Uses Gemma `(1 + scale)` unit-offset RMSNorm across all layers and final norm.
+    pub rms_unit_offset: bool = false
+    /// Optional embedding multiplier (Gemma uses `sqrt(dim)`).
+    pub embed_scale: Option<f32> = .None
+    /// Enables Gemma 2/3 4-norm sandwich (`post_attn_norm` and `post_ffn_norm` per layer).
+    pub post_norm_sandwich: bool = false
+    /// Optional attention logit softcap `cap` (`tanh(scores / cap) * cap`, Gemma 2).
+    pub attn_logit_softcap: Option<f32> = .None
+    /// Optional final LM head logit softcap `cap` (`tanh(logits / cap) * cap`, Gemma 2).
+    pub final_logit_softcap: Option<f32> = .None
+    /// Optional explicit attention score scale overriding `1 / sqrt(head_dim)` (Gemma 2).
+    pub attn_scale: Option<f32> = .None
+    /// Optional sliding-window causal attention span (Mistral, Mixtral, Gemma 2/3).
+    pub sliding_window: Option<u64> = .None
+    /// Sliding window schedule period (`1` = every layer, `2` = alternating local/global,
+    /// `6` = Gemma-3 5:1 local-to-global where layer `i` is global iff `(i + 1) % pattern == 0`).
+    pub sliding_window_pattern: u64 = 1
+    /// Llama 4 iRoPE NoPE layer interval (`0` = all RoPE; `k > 0` = layer `i` is NoPE when `(i + 1) % k == 0`).
+    pub nope_layer_interval: u64 = 0
+    /// Llama 4 iRoPE temperature floor scale for NoPE layers.
+    pub irope_floor_scale: f32 = 8192.0
+    /// Llama 4 iRoPE temperature slope for NoPE layers (`0.0` disables scaling).
+    pub irope_attn_scale: f32 = 0.0
+    /// Number of routed MoE experts per layer (`> 0` activates Mixtral sparse MoE layers).
+    pub num_local_experts: u64 = 0
+    /// Number of active experts per token for MoE layers.
+    pub num_experts_per_tok: u64 = 2
+    /// Auxiliary load-balancing loss coefficient for MoE layers.
+    pub router_aux_loss_coef: f32 = 0.01
+    /// Architecture identifier parsed from HF `model_type` or GGUF `general.architecture`.
+    pub arch_name: str = "llama"
 }
 
-/// Parses a HuggingFace `config.json` string (Llama, Mistral, Qwen, etc.) into a validated
-/// `LlamaConfig`.
+/// Returns the effective per-head dimension (`head_dim` if explicitly set, else `dim / num_heads`).
+pub fn LlamaConfig.effective_head_dim(c: LlamaConfig) -> u64 {
+    match c.head_dim {
+        .Some(hd) => hd
+        .None => c.dim / c.num_heads
+    }
+}
+
+/// Preset constructor for **Llama 3.1 / 3.2 / 3.3** with smooth piecewise RoPE scaling.
+pub fn LlamaConfig.llama3_1(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    hidden_dim: u64,
+    rope_factor: f32 = 8.0,
+    orig_max_len: u64 = 8192,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 500000.0,
+        norm_epsilon: 1.0e-5,
+        rope_scaling: .Llama3 {
+            factor: rope_factor,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_max_position_embeddings: orig_max_len,
+        },
+        arch_name: "llama",
+    }
+}
+
+/// Preset constructor for **Llama 4** with iRoPE (interleaved RoPE/NoPE layers + query temperature tuning)
+/// and optional QK-Norm.
+pub fn LlamaConfig.llama4(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    hidden_dim: u64,
+    nope_layer_interval: u64 = 4,
+    irope_attn_scale: f32 = 0.1,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 500000.0,
+        norm_epsilon: 1.0e-5,
+        qk_norm: true,
+        nope_layer_interval,
+        irope_floor_scale: 8192.0,
+        irope_attn_scale,
+        arch_name: "llama4",
+    }
+}
+
+/// Preset constructor for **Qwen2 / Qwen2.5** (GQA + QKV bias + high RoPE theta).
+pub fn LlamaConfig.qwen2(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    hidden_dim: u64,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 1000000.0,
+        norm_epsilon: 1.0e-6,
+        qkv_bias: true,
+        arch_name: "qwen2",
+    }
+}
+
+/// Preset constructor for **Qwen3** (QK-Norm + explicit `head_dim` + bias-free QKV).
+pub fn LlamaConfig.qwen3(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    head_dim: u64,
+    hidden_dim: u64,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 1000000.0,
+        norm_epsilon: 1.0e-6,
+        head_dim: .Some(head_dim),
+        qkv_bias: false,
+        qk_norm: true,
+        arch_name: "qwen3",
+    }
+}
+
+/// Preset constructor for **Mistral** (GQA + sliding-window attention on every layer).
+pub fn LlamaConfig.mistral(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    hidden_dim: u64,
+    sliding_window: u64,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 10000.0,
+        norm_epsilon: 1.0e-5,
+        sliding_window: .Some(sliding_window),
+        sliding_window_pattern: 1,
+        arch_name: "mistral",
+    }
+}
+
+/// Preset constructor for **Mixtral** (sliding-window attention + sparse top-k SwiGLU MoE).
+pub fn LlamaConfig.mixtral(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    hidden_dim: u64,
+    num_local_experts: u64,
+    num_experts_per_tok: u64,
+    sliding_window: Option<u64> = .None,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 1000000.0,
+        norm_epsilon: 1.0e-5,
+        ffn: .Moe,
+        sliding_window,
+        sliding_window_pattern: 1,
+        num_local_experts,
+        num_experts_per_tok,
+        router_aux_loss_coef: 0.02,
+        arch_name: "mixtral",
+    }
+}
+
+/// Preset constructor for **Gemma 2** (`GeGluTanh`, `(1+w)` RMSNorm, `sqrt(dim)` embed scale,
+/// attention & final logit softcapping, 4-norm sandwich, alternating local/global sliding window).
+pub fn LlamaConfig.gemma2(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    head_dim: u64,
+    hidden_dim: u64,
+    sliding_window: u64,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 10000.0,
+        norm_epsilon: 1.0e-6,
+        tie_weights: true,
+        head_dim: .Some(head_dim),
+        ffn: .GeGluTanh,
+        rms_unit_offset: true,
+        embed_scale: .Some(dim.to_f32().sqrt()),
+        post_norm_sandwich: true,
+        attn_logit_softcap: .Some(50.0),
+        final_logit_softcap: .Some(30.0),
+        attn_scale: .Some(1.0 / head_dim.to_f32().sqrt()),
+        sliding_window: .Some(sliding_window),
+        sliding_window_pattern: 2,
+        arch_name: "gemma2",
+    }
+}
+
+/// Preset constructor for **Gemma 3** (Gemma 2 architecture + QK-Norm + 5:1 sliding-window schedule).
+pub fn LlamaConfig.gemma3(
+    vocab_size: u64,
+    max_seq_len: u64,
+    dim: u64,
+    num_layers: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    head_dim: u64,
+    hidden_dim: u64,
+    sliding_window: u64,
+) -> LlamaConfig {
+    LlamaConfig {
+        vocab_size,
+        max_seq_len,
+        dim,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        hidden_dim,
+        rope_theta: 1000000.0,
+        norm_epsilon: 1.0e-6,
+        tie_weights: true,
+        head_dim: .Some(head_dim),
+        qk_norm: true,
+        ffn: .GeGluTanh,
+        rms_unit_offset: true,
+        embed_scale: .Some(dim.to_f32().sqrt()),
+        post_norm_sandwich: true,
+        attn_scale: .Some(1.0 / head_dim.to_f32().sqrt()),
+        sliding_window: .Some(sliding_window),
+        sliding_window_pattern: 6,
+        arch_name: "gemma3",
+    }
+}
+
+/// Parses a HuggingFace `config.json` string (Llama 2/3/3.1/4, Qwen2/2.5/3, Mistral/Mixtral,
+/// Gemma 1/2/3, Phi-3) into a validated `LlamaConfig`.
 pub fn LlamaConfig.from_hf_json(json: str) -> LlamaConfig fails { Error } {
     llm_parse_llama_hf_json(json) catch {
         std.json.Bad => fail Error.BadFormat,
         _ => ?,
+    }
+}
+
+priv fn llm_parse_rope_scaling_obj(mut cur: std.json.Cursor) -> RopeScaling fails { Error, std.json.Bad } {
+    if cur.kind()? is .Null { return .None }
+    if !(cur.kind()? is .Object) { fail Error.BadFormat }
+    let rtype: str = ""
+    let factor: f32 = 1.0
+    let low_freq_factor: f32 = 1.0
+    let high_freq_factor: f32 = 4.0
+    let orig_max_len: u64 = 8192
+    let beta_fast: f32 = 32.0
+    let beta_slow: f32 = 1.0
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("rope_type") || f.key_eq("type") {
+            rtype = f.value.as_str()?
+        } else if f.key_eq("factor") {
+            factor = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("low_freq_factor") {
+            low_freq_factor = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("high_freq_factor") {
+            high_freq_factor = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("original_max_position_embeddings") {
+            orig_max_len = f.value.as_u64()?
+        } else if f.key_eq("beta_fast") {
+            beta_fast = f.value.as_f64()?.to_f32()
+        } else if f.key_eq("beta_slow") {
+            beta_slow = f.value.as_f64()?.to_f32()
+        } else {
+            let v = f.value
+            v.skip_value()?
+        }
+    }
+    if rtype == "llama3" {
+        .Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings: orig_max_len,
+        }
+    } else if rtype == "linear" {
+        .Linear(factor)
+    } else if rtype == "dynamic" || rtype == "ntk" {
+        .Ntk(factor)
+    } else if rtype == "yarn" {
+        .Yarn { factor, orig_max_len, beta_fast, beta_slow }
+    } else {
+        .None
     }
 }
 
@@ -574,13 +970,32 @@ priv fn llm_parse_llama_hf_json(json: str) -> LlamaConfig fails { Error, std.jso
     let num_heads: Option<u64> = .None
     let num_kv_heads: Option<u64> = .None
     let hidden_dim: Option<u64> = .None
+    let head_dim: Option<u64> = .None
     let rope_theta: f32 = 10000.0
     let norm_epsilon: f32 = 1.0e-5
     let dropout: f32 = 0.0
     let tie_weights = false
+    let qkv_bias_opt: Option<bool> = .None
+    let qk_norm_opt: Option<bool> = .None
+    let rope_scaling: RopeScaling = .None
+    let hidden_act: str = ""
+    let model_type: str = "llama"
+    let sliding_window: Option<u64> = .None
+    let sliding_window_pattern: Option<u64> = .None
+    let attn_logit_softcap: Option<f32> = .None
+    let final_logit_softcap: Option<f32> = .None
+    let query_pre_attn_scalar: Option<f32> = .None
+    let num_local_experts: u64 = 0
+    let num_experts_per_tok: u64 = 2
+    let router_aux_loss_coef: f32 = 0.01
+    let nope_layer_interval: u64 = 0
+    let irope_floor_scale: f32 = 8192.0
+    let irope_attn_scale: f32 = 0.0
 
     while cur.next_field()? is .Some(field) {
-        if field.key_eq("vocab_size") {
+        if field.key_eq("model_type") {
+            model_type = field.value.as_str()?
+        } else if field.key_eq("vocab_size") {
             vocab_size = .Some(field.value.as_u64()?)
         } else if field.key_eq("max_position_embeddings") {
             max_seq_len = field.value.as_u64()?
@@ -594,6 +1009,10 @@ priv fn llm_parse_llama_hf_json(json: str) -> LlamaConfig fails { Error, std.jso
             if !(field.value.kind()? is .Null) {
                 num_kv_heads = .Some(field.value.as_u64()?)
             }
+        } else if field.key_eq("head_dim") {
+            if !(field.value.kind()? is .Null) {
+                head_dim = .Some(field.value.as_u64()?)
+            }
         } else if field.key_eq("intermediate_size") {
             hidden_dim = .Some(field.value.as_u64()?)
         } else if field.key_eq("rope_theta") {
@@ -604,6 +1023,53 @@ priv fn llm_parse_llama_hf_json(json: str) -> LlamaConfig fails { Error, std.jso
             dropout = field.value.as_f64()?.to_f32()
         } else if field.key_eq("tie_word_embeddings") {
             tie_weights = field.value.as_bool()?
+        } else if field.key_eq("attention_bias") || field.key_eq("qkv_bias") {
+            qkv_bias_opt = .Some(field.value.as_bool()?)
+        } else if field.key_eq("qk_norm") || field.key_eq("use_qk_norm") {
+            qk_norm_opt = .Some(field.value.as_bool()?)
+        } else if field.key_eq("hidden_act") || field.key_eq("hidden_activation") {
+            hidden_act = field.value.as_str()?
+        } else if field.key_eq("sliding_window") {
+            if !(field.value.kind()? is .Null) {
+                sliding_window = .Some(field.value.as_u64()?)
+            }
+        } else if field.key_eq("sliding_window_pattern") {
+            if !(field.value.kind()? is .Null) {
+                sliding_window_pattern = .Some(field.value.as_u64()?)
+            }
+        } else if field.key_eq("attn_logit_softcapping") {
+            if !(field.value.kind()? is .Null) {
+                attn_logit_softcap = .Some(field.value.as_f64()?.to_f32())
+            }
+        } else if field.key_eq("final_logit_softcapping") {
+            if !(field.value.kind()? is .Null) {
+                final_logit_softcap = .Some(field.value.as_f64()?.to_f32())
+            }
+        } else if field.key_eq("query_pre_attn_scalar") {
+            if !(field.value.kind()? is .Null) {
+                query_pre_attn_scalar = .Some(field.value.as_f64()?.to_f32())
+            }
+        } else if field.key_eq("num_local_experts") {
+            if !(field.value.kind()? is .Null) {
+                num_local_experts = field.value.as_u64()?
+            }
+        } else if field.key_eq("num_experts_per_tok") {
+            if !(field.value.kind()? is .Null) {
+                num_experts_per_tok = field.value.as_u64()?
+            }
+        } else if field.key_eq("router_aux_loss_coef") {
+            router_aux_loss_coef = field.value.as_f64()?.to_f32()
+        } else if field.key_eq("no_rope_layer_interval") || field.key_eq("nope_layer_interval") {
+            if !(field.value.kind()? is .Null) {
+                nope_layer_interval = field.value.as_u64()?
+            }
+        } else if field.key_eq("floor_scale") {
+            irope_floor_scale = field.value.as_f64()?.to_f32()
+        } else if field.key_eq("attn_scale") {
+            irope_attn_scale = field.value.as_f64()?.to_f32()
+        } else if field.key_eq("rope_scaling") {
+            let rs_val = field.value
+            rope_scaling = llm_parse_rope_scaling_obj(mut rs_val)?
         } else {
             let v = field.value
             v.skip_value()?
@@ -619,6 +1085,43 @@ priv fn llm_parse_llama_hf_json(json: str) -> LlamaConfig fails { Error, std.jso
         .Some(v) => v
         .None => nh
     }
+    let is_gemma = model_type == "gemma" || model_type == "gemma2" || model_type == "gemma3"
+        || model_type == "gemma3_text"
+    let is_gemma2 = model_type == "gemma2"
+    let is_gemma3 = model_type == "gemma3" || model_type == "gemma3_text"
+    let is_qwen2 = model_type == "qwen2"
+    let is_qwen3 = model_type == "qwen3"
+
+    let qkv_bias = match qkv_bias_opt {
+        .Some(b) => b
+        .None => is_qwen2
+    }
+    let qk_norm = match qk_norm_opt {
+        .Some(b) => b
+        .None => is_qwen3 || is_gemma3
+    }
+    let ffn: FfnKind = if num_local_experts > 0 {
+        .Moe
+    } else if hidden_act == "gelu_pytorch_tanh" || hidden_act == "gelu_tanh" || is_gemma {
+        .GeGluTanh
+    } else if hidden_act == "gelu" {
+        .GeGlu
+    } else {
+        .SwiGlu
+    }
+    let embed_scale: Option<f32> = if is_gemma { .Some(d.to_f32().sqrt()) } else { .None }
+    let post_norm_sandwich = is_gemma2 || is_gemma3
+    let attn_scale: Option<f32> = match query_pre_attn_scalar {
+        .Some(s) => {
+            if !s.is_finite() || s <= 0.0 { fail Error.InvalidHyperparameter }
+            .Some(1.0 / s.sqrt())
+        }
+        .None => .None
+    }
+    let sw_pat = match sliding_window_pattern {
+        .Some(p) => p
+        .None => if is_gemma3 { 6 } else if is_gemma2 { 2 } else { 1 }
+    }
     let cfg = LlamaConfig {
         vocab_size: vs,
         max_seq_len,
@@ -631,6 +1134,26 @@ priv fn llm_parse_llama_hf_json(json: str) -> LlamaConfig fails { Error, std.jso
         norm_epsilon,
         dropout,
         tie_weights,
+        head_dim,
+        qkv_bias,
+        qk_norm,
+        rope_scaling,
+        ffn,
+        rms_unit_offset: is_gemma,
+        embed_scale,
+        post_norm_sandwich,
+        attn_logit_softcap,
+        final_logit_softcap,
+        attn_scale,
+        sliding_window,
+        sliding_window_pattern: sw_pat,
+        nope_layer_interval,
+        irope_floor_scale,
+        irope_attn_scale,
+        num_local_experts,
+        num_experts_per_tok,
+        router_aux_loss_coef,
+        arch_name: model_type,
     }
     llm_validate_llama_config(cfg)?
     cfg
@@ -643,7 +1166,6 @@ priv fn llm_validate_llama_config(c: LlamaConfig) fails { Error } {
         || c.num_layers == 0
         || c.num_heads == 0
         || c.num_kv_heads == 0
-        || c.dim % c.num_heads != 0
         || c.num_heads % c.num_kv_heads != 0
         || c.hidden_dim == 0
         || !c.rope_theta.is_finite()
@@ -652,7 +1174,26 @@ priv fn llm_validate_llama_config(c: LlamaConfig) fails { Error } {
         || c.dropout < 0.0
         || c.dropout >= 1.0
         || !c.norm_epsilon.is_finite()
-        || c.norm_epsilon <= 0.0 {
+        || c.norm_epsilon <= 0.0
+        || c.sliding_window_pattern == 0 {
+        fail .InvalidHyperparameter
+    }
+    match c.head_dim {
+        .Some(hd) => if hd == 0 || hd % 2 != 0 { fail .InvalidHyperparameter }
+        .None => if c.dim % c.num_heads != 0 || (c.dim / c.num_heads) % 2 != 0 {
+            fail .InvalidHyperparameter
+        }
+    }
+    if c.embed_scale is .Some(s) && (!s.is_finite() || s <= 0.0) { fail .InvalidHyperparameter }
+    if c.attn_logit_softcap is .Some(cap) && (!cap.is_finite() || cap <= 0.0) {
+        fail .InvalidHyperparameter
+    }
+    if c.final_logit_softcap is .Some(cap) && (!cap.is_finite() || cap <= 0.0) {
+        fail .InvalidHyperparameter
+    }
+    if c.attn_scale is .Some(sc) && (!sc.is_finite() || sc <= 0.0) { fail .InvalidHyperparameter }
+    if c.sliding_window is .Some(w) && w == 0 { fail .InvalidHyperparameter }
+    if c.ffn is .Moe && (c.num_local_experts == 0 || c.num_experts_per_tok == 0 || c.num_experts_per_tok > c.num_local_experts) {
         fail .InvalidHyperparameter
     }
 }
@@ -666,10 +1207,38 @@ priv fn llm_gguf_meta_f32(idx: GgufIndex, key: str) -> Option<f32> fails { Error
     }
 }
 
-/// Extracts a `LlamaConfig` from GGUF v3 architecture metadata (`llama.*` keys and
-/// `token_embd.weight` / `output.weight` tensor descriptors).
+priv fn llm_gguf_meta_str(idx: GgufIndex, key: str) -> Option<str> {
+    let .Some(v) = idx.metadata(key) else { return .None }
+    if v is .String(s) { .Some(s.clone()) } else { .None }
+}
+
+priv fn llm_gguf_u64_arch(idx: GgufIndex, arch: str, suffix: str) -> Option<u64> fails { Error } {
+    let primary = "$arch.$suffix"
+    if tok_ldr_gguf_u64(idx, primary)? is .Some(v) { return .Some(v) }
+    if arch != "llama" {
+        return tok_ldr_gguf_u64(idx, "llama.$suffix")?
+    }
+    .None
+}
+
+priv fn llm_gguf_f32_arch(idx: GgufIndex, arch: str, suffix: str) -> Option<f32> fails { Error } {
+    let primary = "$arch.$suffix"
+    if llm_gguf_meta_f32(idx, primary)? is .Some(v) { return .Some(v) }
+    if arch != "llama" {
+        return llm_gguf_meta_f32(idx, "llama.$suffix")?
+    }
+    .None
+}
+
+/// Extracts a `LlamaConfig` from GGUF v3 architecture metadata supporting multi-architecture
+/// namespaces (`llama`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3`, `mistral`, `mixtral`,
+/// `phi3`, `deepseek2`, and `gpt2` fallback) as well as `token_embd.weight` / `output.weight`.
 pub fn LlamaConfig.from_gguf_index(idx: GgufIndex) -> LlamaConfig fails { Error } {
-    let vocab_size: u64 = if tok_ldr_gguf_u64(idx, "llama.vocab_size")? is .Some(v) {
+    let arch = match llm_gguf_meta_str(idx, "general.architecture") {
+        .Some(a) => a
+        .None => "llama"
+    }
+    let vocab_size: u64 = if llm_gguf_u64_arch(idx, arch, "vocab_size")? is .Some(v) {
         v
     } else if idx.tensor_desc("token_embd.weight") is .Some(desc) && desc.dims.len() == 2 {
         desc.dims[0]
@@ -678,29 +1247,78 @@ pub fn LlamaConfig.from_gguf_index(idx: GgufIndex) -> LlamaConfig fails { Error 
     } else {
         fail .BadFormat
     }
-    let max_seq_len = match tok_ldr_gguf_u64(idx, "llama.context_length")? {
+    let max_seq_len = match llm_gguf_u64_arch(idx, arch, "context_length")? {
         .Some(v) => v
         .None => 2048
     }
-    let .Some(dim) = tok_ldr_gguf_u64(idx, "llama.embedding_length")? else { fail .BadFormat }
-    let .Some(num_layers) = tok_ldr_gguf_u64(idx, "llama.block_count")? else { fail .BadFormat }
-    let .Some(num_heads) = tok_ldr_gguf_u64(idx, "llama.attention.head_count")? else {
+    let .Some(dim) = llm_gguf_u64_arch(idx, arch, "embedding_length")? else { fail .BadFormat }
+    let .Some(num_layers) = llm_gguf_u64_arch(idx, arch, "block_count")? else { fail .BadFormat }
+    let .Some(num_heads) = llm_gguf_u64_arch(idx, arch, "attention.head_count")? else {
         fail .BadFormat
     }
-    let num_kv_heads = match tok_ldr_gguf_u64(idx, "llama.attention.head_count_kv")? {
+    let num_kv_heads = match llm_gguf_u64_arch(idx, arch, "attention.head_count_kv")? {
         .Some(v) => v
         .None => num_heads
     }
-    let .Some(hidden_dim) = tok_ldr_gguf_u64(idx, "llama.feed_forward_length")? else {
+    let head_dim = llm_gguf_u64_arch(idx, arch, "attention.key_length")?
+    let .Some(hidden_dim) = llm_gguf_u64_arch(idx, arch, "feed_forward_length")? else {
         fail .BadFormat
     }
-    let rope_theta = match llm_gguf_meta_f32(idx, "llama.rope.freq_base")? {
+    let rope_theta = match llm_gguf_f32_arch(idx, arch, "rope.freq_base")? {
         .Some(v) => v
         .None => 10000.0
     }
-    let norm_epsilon = match llm_gguf_meta_f32(idx, "llama.attention.layer_norm_rms_epsilon")? {
+    let norm_epsilon = match llm_gguf_f32_arch(idx, arch, "attention.layer_norm_rms_epsilon")? {
         .Some(v) => v
-        .None => 1.0e-5
+        .None => match llm_gguf_f32_arch(idx, arch, "attention.layer_norm_epsilon")? {
+            .Some(v) => v
+            .None => 1.0e-5
+        }
+    }
+    let sliding_window = llm_gguf_u64_arch(idx, arch, "attention.sliding_window")?
+    let attn_logit_softcap = llm_gguf_f32_arch(idx, arch, "attn_logit_softcapping")?
+    let final_logit_softcap = llm_gguf_f32_arch(idx, arch, "final_logit_softcapping")?
+    let num_local_experts = match llm_gguf_u64_arch(idx, arch, "expert_count")? {
+        .Some(v) => v
+        .None => 0
+    }
+    let num_experts_per_tok = match llm_gguf_u64_arch(idx, arch, "expert_used_count")? {
+        .Some(v) => v
+        .None => 2
+    }
+    let rope_scaling: RopeScaling = match llm_gguf_meta_str(idx, "$arch.rope.scaling.type") {
+        .Some(stype) => {
+            let fac = match llm_gguf_f32_arch(idx, arch, "rope.scaling.factor")? {
+                .Some(v) => v
+                .None => 1.0
+            }
+            let orig = match llm_gguf_u64_arch(idx, arch, "rope.scaling.original_context_length")? {
+                .Some(v) => v
+                .None => 8192
+            }
+            if stype == "linear" {
+                .Linear(fac)
+            } else if stype == "yarn" {
+                .Yarn { factor: fac, orig_max_len: orig }
+            } else if stype == "llama3" {
+                .Llama3 { factor: fac, original_max_position_embeddings: orig }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let is_gemma = arch == "gemma" || arch == "gemma2" || arch == "gemma3"
+    let is_gemma2 = arch == "gemma2"
+    let is_gemma3 = arch == "gemma3"
+    let qkv_bias = arch == "qwen2" || idx.contains("blk.0.attn_q.bias")
+    let qk_norm = arch == "qwen3" || is_gemma3 || idx.contains("blk.0.attn_q_norm.weight")
+    let ffn: FfnKind = if num_local_experts > 0 {
+        .Moe
+    } else if is_gemma {
+        .GeGluTanh
+    } else {
+        .SwiGlu
     }
     let tie_weights = !idx.contains("output.weight")
     let cfg = LlamaConfig {
@@ -715,14 +1333,128 @@ pub fn LlamaConfig.from_gguf_index(idx: GgufIndex) -> LlamaConfig fails { Error 
         norm_epsilon,
         dropout: 0.0,
         tie_weights,
+        head_dim,
+        qkv_bias,
+        qk_norm,
+        rope_scaling,
+        ffn,
+        rms_unit_offset: is_gemma,
+        embed_scale: if is_gemma { .Some(dim.to_f32().sqrt()) } else { .None },
+        post_norm_sandwich: is_gemma2 || is_gemma3,
+        attn_logit_softcap,
+        final_logit_softcap,
+        sliding_window,
+        sliding_window_pattern: if is_gemma3 { 6 } else if is_gemma2 { 2 } else { 1 },
+        num_local_experts,
+        num_experts_per_tok,
+        arch_name: arch,
     }
     llm_validate_llama_config(cfg)?
     cfg
 }
 
-/// Llama-family causal language model with RMSNorm, Grouped-Query Attention (GQA),
-/// Rotary Position Embeddings (RoPE), SwiGLU feed-forward blocks, optional weight tying,
-/// and both full forward & `KvCache` incremental autoregressive decoding.
+/// Converts a 2D Q or K projection weight matrix `[num_heads * head_dim, in_dim]` from GGUF's
+/// interleaved even/odd RoPE layout `[H, head_dim / 2, 2, in_dim]` into HuggingFace / Heme's
+/// rotate-half layout `[H, 2, head_dim / 2, in_dim]`. Also supports 1D bias vectors `[num_heads * head_dim]`.
+pub fn gguf_unpermute_qk_weight(
+    w: Tensor,
+    num_heads: u64,
+    head_dim: u64,
+) -> Tensor fails { Error } {
+    if num_heads == 0 || head_dim == 0 || head_dim % 2 != 0 { fail .InvalidHyperparameter }
+    let out_dim = num_heads * head_dim
+    let half = head_dim / 2
+    let src = w.data()
+    if w.rank() == 1 {
+        if w.shape()[0] != out_dim { fail .IncompatibleShapes }
+        let dst = Vec.filled(out_dim, 0.0f32)
+        for h in 0..num_heads {
+            let base = h * head_dim
+            for p in 0..half {
+                dst[base + p] = src[base + 2 * p]
+                dst[base + half + p] = src[base + 2 * p + 1]
+            }
+        }
+        return Tensor.from_vec([out_dim], move dst)?
+    }
+    if w.rank() != 2 || w.shape()[0] != out_dim { fail .IncompatibleShapes }
+    let in_dim = w.shape()[1]
+    let dst = Vec.filled(src.len(), 0.0f32)
+    for h in 0..num_heads {
+        let base_r = h * head_dim
+        for p in 0..half {
+            let s_even = (base_r + 2 * p) * in_dim
+            let s_odd = (base_r + 2 * p + 1) * in_dim
+            let d_first = (base_r + p) * in_dim
+            let d_second = (base_r + half + p) * in_dim
+            for c in 0..in_dim {
+                dst[d_first + c] = src[s_even + c]
+                dst[d_second + c] = src[s_odd + c]
+            }
+        }
+    }
+    Tensor.from_vec([out_dim, in_dim], move dst)?
+}
+
+/// Inverse of `gguf_unpermute_qk_weight`: converts a HuggingFace / Heme rotate-half Q or K
+/// weight `[num_heads * head_dim, in_dim]` (or 1D bias `[num_heads * head_dim]`) into GGUF's
+/// interleaved even/odd RoPE layout.
+pub fn gguf_permute_qk_weight(
+    w: Tensor,
+    num_heads: u64,
+    head_dim: u64,
+) -> Tensor fails { Error } {
+    if num_heads == 0 || head_dim == 0 || head_dim % 2 != 0 { fail .InvalidHyperparameter }
+    let out_dim = num_heads * head_dim
+    let half = head_dim / 2
+    let src = w.data()
+    if w.rank() == 1 {
+        if w.shape()[0] != out_dim { fail .IncompatibleShapes }
+        let dst = Vec.filled(out_dim, 0.0f32)
+        for h in 0..num_heads {
+            let base = h * head_dim
+            for p in 0..half {
+                dst[base + 2 * p] = src[base + p]
+                dst[base + 2 * p + 1] = src[base + half + p]
+            }
+        }
+        return Tensor.from_vec([out_dim], move dst)?
+    }
+    if w.rank() != 2 || w.shape()[0] != out_dim { fail .IncompatibleShapes }
+    let in_dim = w.shape()[1]
+    let dst = Vec.filled(src.len(), 0.0f32)
+    for h in 0..num_heads {
+        let base_r = h * head_dim
+        for p in 0..half {
+            let s_first = (base_r + p) * in_dim
+            let s_second = (base_r + half + p) * in_dim
+            let d_even = (base_r + 2 * p) * in_dim
+            let d_odd = (base_r + 2 * p + 1) * in_dim
+            for c in 0..in_dim {
+                dst[d_even + c] = src[s_first + c]
+                dst[d_odd + c] = src[s_second + c]
+            }
+        }
+    }
+    Tensor.from_vec([out_dim, in_dim], move dst)?
+}
+
+/// Controls how `LlamaModel.load_gguf_index_with_rope_layout` handles Q/K RoPE row ordering.
+@derive(Copy, Eq, Show)
+pub enum GgufRopeLayout {
+    /// Automatically detects from `general.architecture` (`llama`/`mistral`/`mixtral` -> unpermute
+    /// interleaved; `qwen2`/`qwen3`/`gemma*`/`phi3` or absent metadata -> rotate-half).
+    Auto
+    /// Forces unpermutation from GGUF interleaved pairs into rotate-half layout.
+    Interleaved
+    /// Assumes weights are already in rotate-half layout (no permutation).
+    RotateHalf
+}
+
+/// Llama-family causal language model with RMSNorm (standard or Gemma `(1+w)`), GQA/MQA,
+/// optional QKV bias & QK-Norm, RoPE (with Linear/NTK/YaRN/Llama3 scaling) & iRoPE NoPE,
+/// sliding-window attention, attention/final logit softcapping, 4-norm sandwich,
+/// SwiGLU / GeGLU / sparse MoE feed-forward blocks, optional weight tying, and dynamic/static KV caching.
 /// Scoped names follow `model.embed_tokens`, `model.layers.<i...>`, `model.norm`, and `lm_head`.
 pub struct LlamaModel {
     pub embed_tokens: Embedding
@@ -733,16 +1465,18 @@ pub struct LlamaModel {
     pub config: LlamaConfig
 }
 
-/// Constructs a `LlamaModel` on `g` with precomputed `RotaryCache` and scoped parameter names (`model.embed_tokens`, `model.layers.<i...>`, `model.norm`, and `lm_head` when `config.tie_weights` is false).
-/// Fails with `.InvalidHyperparameter` if dimensions, GQA head divisibility, `rope_theta`, dropout, or `norm_epsilon` are invalid.
+/// Constructs a `LlamaModel` on `g` with precomputed `RotaryCache` and scoped parameter names
+/// (`model.embed_tokens`, `model.layers.<i...>`, `model.norm`, and `lm_head` when `config.tie_weights` is false).
 pub fn LlamaModel.new(
     mut g: Graph,
     config: LlamaConfig,
     mut rng: std.rand.Rng,
 ) -> LlamaModel fails { Error } {
     llm_validate_llama_config(config)?
-    let head_dim = config.dim / config.num_heads
-    let rope = RotaryCache.new(config.max_seq_len, head_dim, config.rope_theta)?
+    let head_dim = config.effective_head_dim()
+    let rope = RotaryCache.new_scaled(
+        config.max_seq_len, head_dim, config.rope_theta, config.rope_scaling,
+    )?
 
     let (embed_tokens, layers, norm) =
         g.with_scope<(Embedding, Vec<TransformerBlock>, RMSNorm), Error>("model") { mut g =>
@@ -752,21 +1486,54 @@ pub fn LlamaModel.new(
                 e
             }?
 
-            let blk_cfg = TransformerConfig {
-                dim: config.dim,
-                num_heads: config.num_heads,
-                num_kv_heads: .Some(config.num_kv_heads),
-                hidden_dim: config.hidden_dim,
-                norm: .RmsNorm,
-                ffn: .SwiGlu,
-                norm_epsilon: config.norm_epsilon,
-                dropout: config.dropout,
-                bias: false,
-            }
-            let blks = mdl_scoped_blocks(mut g, "layers", config.num_layers, blk_cfg, mut rng)?
+            let blks: Vec<TransformerBlock> = Vec.with_capacity(config.num_layers)
+            g.with_scope<(), Error>("layers") { mut g =>
+                for i in 0..config.num_layers {
+                    let is_global_window = config.sliding_window_pattern > 1
+                        && (i + 1) % config.sliding_window_pattern == 0
+                    let layer_sw: Option<u64> = if is_global_window { .None } else { config.sliding_window }
+                    let is_nope = config.nope_layer_interval > 0
+                        && (i + 1) % config.nope_layer_interval == 0
+                    let blk_cfg = TransformerConfig {
+                        dim: config.dim,
+                        num_heads: config.num_heads,
+                        num_kv_heads: .Some(config.num_kv_heads),
+                        hidden_dim: config.hidden_dim,
+                        norm: .RmsNorm,
+                        ffn: config.ffn,
+                        norm_epsilon: config.norm_epsilon,
+                        dropout: config.dropout,
+                        bias: false,
+                        qkv_bias: .Some(config.qkv_bias),
+                        head_dim: config.head_dim,
+                        qk_norm: config.qk_norm,
+                        rms_unit_offset: config.rms_unit_offset,
+                        post_norm_sandwich: config.post_norm_sandwich,
+                        attn_logit_softcap: config.attn_logit_softcap,
+                        sliding_window: layer_sw,
+                        attn_scale: config.attn_scale,
+                        use_rope: !is_nope,
+                        irope_floor_scale: config.irope_floor_scale,
+                        irope_attn_scale: config.irope_attn_scale,
+                        moe_num_experts: config.num_local_experts,
+                        moe_top_k: config.num_experts_per_tok,
+                        moe_aux_loss_weight: config.router_aux_loss_coef,
+                    }
+                    let blk = g.with_scope<TransformerBlock, Error>("$i") { mut g =>
+                        let b = TransformerBlock.new(mut g, blk_cfg, mut rng)?
+                        mdl_name_transformer_block(mut g, b)?
+                        b
+                    }?
+                    blks.push(move blk)
+                }
+            }?
 
             let final_norm = g.with_scope<RMSNorm, Error>("norm") { mut g =>
-                let rn = RMSNorm.new(mut g, config.dim, config.norm_epsilon)?
+                let rn = if config.rms_unit_offset {
+                    RMSNorm.new_gemma(mut g, config.dim, config.norm_epsilon)?
+                } else {
+                    RMSNorm.new(mut g, config.dim, config.norm_epsilon)?
+                }
                 mdl_name_rmsnorm(mut g, rn)?
                 rn
             }?
@@ -803,8 +1570,68 @@ pub fn LlamaModel.new_static_caches(
         batch_size,
         model.config.num_kv_heads,
         model.config.max_seq_len,
-        model.config.dim / model.config.num_heads,
+        model.config.effective_head_dim(),
     )?
+}
+
+priv fn llm_apply_embed_scale(
+    model: LlamaModel,
+    mut g: Graph,
+    h: Node,
+) -> Node fails { Error } {
+    if model.config.embed_scale is .Some(s) {
+        g.mul(h, g.scalar(s))?
+    } else {
+        h
+    }
+}
+
+priv fn llm_finalize_logits(
+    model: LlamaModel,
+    mut g: Graph,
+    h: Node,
+) -> Node fails { Error } {
+    let normed = model.norm.forward(mut g, h)?
+    let logits = mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+    if model.config.final_logit_softcap is .Some(cap) {
+        g.mul(g.tanh(g.div(logits, g.scalar(cap))?)?, g.scalar(cap))?
+    } else {
+        logits
+    }
+}
+
+/// Full causal forward pass over `[B, T]` integer `token_ids`, returning `(logits, total_moe_aux_loss)`.
+/// When no MoE layers are present, `total_moe_aux_loss` is scalar `0.0`.
+pub fn LlamaModel.forward_with_aux_loss(
+    model: LlamaModel,
+    mut g: Graph,
+    token_ids: Node,
+) -> (Node, Node) fails { Error } {
+    let shape = g.shape(token_ids)?
+    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    let seq_len = shape[1]
+    if seq_len > model.config.max_seq_len {
+        fail .OutOfBounds { axis: 1, index: seq_len }
+    }
+    let tok_emb = model.embed_tokens.forward(mut g, token_ids)?
+    let h = llm_apply_embed_scale(model, mut g, tok_emb)?
+    let aux_acc: Option<Node> = .None
+    for layer in model.layers {
+        let (next_h, aux_opt) = layer.forward_with_rope_and_aux(mut g, h, .Causal, model.rope)?
+        h = next_h
+        if aux_opt is .Some(aux) {
+            aux_acc = match aux_acc {
+                .None => .Some(aux)
+                .Some(prev) => .Some(g.add(prev, aux)?)
+            }
+        }
+    }
+    let logits = llm_finalize_logits(model, mut g, h)?
+    let total_aux = match aux_acc {
+        .Some(a) => a
+        .None => g.scalar(0.0)
+    }
+    (logits, total_aux)
 }
 
 /// Full causal forward pass with RoPE over `[B, T]` integer `token_ids` -> `[B, T, vocab_size]`.
@@ -813,18 +1640,8 @@ pub fn LlamaModel.forward(
     mut g: Graph,
     token_ids: Node,
 ) -> Node fails { Error } {
-    let shape = g.shape(token_ids)?
-    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
-    let seq_len = shape[1]
-    if seq_len > model.config.max_seq_len {
-        fail .OutOfBounds { axis: 1, index: seq_len }
-    }
-    let h = model.embed_tokens.forward(mut g, token_ids)?
-    for layer in model.layers {
-        h = layer.forward_with_rope(mut g, h, .Causal, model.rope)?
-    }
-    let normed = model.norm.forward(mut g, h)?
-    mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+    let (logits, _) = model.forward_with_aux_loss(mut g, token_ids)?
+    logits
 }
 
 /// Incremental RoPE + GQA + `KvCache` autoregressive decoding step over `[B, T_new]` `token_ids`.
@@ -837,12 +1654,12 @@ pub fn LlamaModel.forward_cached(
     let _ = mdl_validate_cached_step(
         g, token_ids, caches, model.layers.len(), model.config.max_seq_len,
     )?
-    let h = model.embed_tokens.forward(mut g, token_ids)?
+    let tok_emb = model.embed_tokens.forward(mut g, token_ids)?
+    let h = llm_apply_embed_scale(model, mut g, tok_emb)?
     for i in 0..model.layers.len() {
         h = model.layers[i].forward_cached_with_rope(mut g, h, mut caches[i], model.rope)?
     }
-    let normed = model.norm.forward(mut g, h)?
-    mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+    llm_finalize_logits(model, mut g, h)?
 }
 
 /// Fixed-shape static-graph RoPE + GQA decoding step over `[B, T_new]` `token_ids`
@@ -853,7 +1670,7 @@ pub fn LlamaModel.forward_static_cached(
     token_ids: Node,
     caches: [StaticKvCache],
 ) -> Node fails { Error } {
-    let head_dim = model.config.dim / model.config.num_heads
+    let head_dim = model.config.effective_head_dim()
     let _ = llm_validate_static_step(
         g,
         token_ids,
@@ -863,12 +1680,12 @@ pub fn LlamaModel.forward_static_cached(
         model.config.max_seq_len,
         head_dim,
     )?
-    let h = model.embed_tokens.forward(mut g, token_ids)?
+    let tok_emb = model.embed_tokens.forward(mut g, token_ids)?
+    let h = llm_apply_embed_scale(model, mut g, tok_emb)?
     for i in 0..model.layers.len() {
         h = model.layers[i].forward_static_cached_with_rope(mut g, h, caches[i], model.rope)?
     }
-    let normed = model.norm.forward(mut g, h)?
-    mdl_project_lm_head(mut g, normed, model.embed_tokens.weight, model.lm_head)?
+    llm_finalize_logits(model, mut g, h)?
 }
 
 priv struct LlmWeightMapping {
@@ -876,6 +1693,7 @@ priv struct LlmWeightMapping {
     priv heme_name: str
     priv node: Node
     priv transpose: bool
+    priv rope_heads: Option<u64> = .None
 }
 
 priv fn llm_llama_weight_mappings(model: LlamaModel, is_gguf: bool) -> Vec<LlmWeightMapping> {
@@ -909,7 +1727,21 @@ priv fn llm_llama_weight_mappings(model: LlamaModel, is_gguf: bool) -> Vec<LlmWe
             heme_name: "model.layers.$i.attn.q_proj.weight",
             node: blk.attn.query.weight,
             transpose: true,
+            rope_heads: .Some(blk.attn.num_heads),
         })
+        if blk.attn.query.has_bias {
+            out.push(LlmWeightMapping {
+                ext_name: if is_gguf {
+                    "blk.$i.attn_q.bias"
+                } else {
+                    "model.layers.$i.self_attn.q_proj.bias"
+                },
+                heme_name: "model.layers.$i.attn.q_proj.bias",
+                node: blk.attn.query.bias,
+                transpose: false,
+                rope_heads: .Some(blk.attn.num_heads),
+            })
+        }
         out.push(LlmWeightMapping {
             ext_name: if is_gguf {
                 "blk.$i.attn_k.weight"
@@ -919,7 +1751,21 @@ priv fn llm_llama_weight_mappings(model: LlamaModel, is_gguf: bool) -> Vec<LlmWe
             heme_name: "model.layers.$i.attn.k_proj.weight",
             node: blk.attn.key.weight,
             transpose: true,
+            rope_heads: .Some(blk.attn.num_kv_heads),
         })
+        if blk.attn.key.has_bias {
+            out.push(LlmWeightMapping {
+                ext_name: if is_gguf {
+                    "blk.$i.attn_k.bias"
+                } else {
+                    "model.layers.$i.self_attn.k_proj.bias"
+                },
+                heme_name: "model.layers.$i.attn.k_proj.bias",
+                node: blk.attn.key.bias,
+                transpose: false,
+                rope_heads: .Some(blk.attn.num_kv_heads),
+            })
+        }
         out.push(LlmWeightMapping {
             ext_name: if is_gguf {
                 "blk.$i.attn_v.weight"
@@ -930,6 +1776,18 @@ priv fn llm_llama_weight_mappings(model: LlamaModel, is_gguf: bool) -> Vec<LlmWe
             node: blk.attn.value.weight,
             transpose: true,
         })
+        if blk.attn.value.has_bias {
+            out.push(LlmWeightMapping {
+                ext_name: if is_gguf {
+                    "blk.$i.attn_v.bias"
+                } else {
+                    "model.layers.$i.self_attn.v_proj.bias"
+                },
+                heme_name: "model.layers.$i.attn.v_proj.bias",
+                node: blk.attn.value.bias,
+                transpose: false,
+            })
+        }
         out.push(LlmWeightMapping {
             ext_name: if is_gguf {
                 "blk.$i.attn_output.weight"
@@ -940,48 +1798,178 @@ priv fn llm_llama_weight_mappings(model: LlamaModel, is_gguf: bool) -> Vec<LlmWe
             node: blk.attn.output.weight,
             transpose: true,
         })
-        if blk.norm2 is .Rms(rn2) {
+        if blk.attn.q_norm is .Some(qn) {
             out.push(LlmWeightMapping {
                 ext_name: if is_gguf {
-                    "blk.$i.ffn_norm.weight"
+                    "blk.$i.attn_q_norm.weight"
+                } else {
+                    "model.layers.$i.self_attn.q_norm.weight"
+                },
+                heme_name: "model.layers.$i.attn.q_norm.weight",
+                node: qn.scale,
+                transpose: false,
+            })
+        }
+        if blk.attn.k_norm is .Some(kn) {
+            out.push(LlmWeightMapping {
+                ext_name: if is_gguf {
+                    "blk.$i.attn_k_norm.weight"
+                } else {
+                    "model.layers.$i.self_attn.k_norm.weight"
+                },
+                heme_name: "model.layers.$i.attn.k_norm.weight",
+                node: kn.scale,
+                transpose: false,
+            })
+        }
+        if blk.post_attn_norm is .Some(.Rms(pan)) {
+            out.push(LlmWeightMapping {
+                ext_name: if is_gguf {
+                    "blk.$i.post_attention_norm.weight"
                 } else {
                     "model.layers.$i.post_attention_layernorm.weight"
                 },
+                heme_name: "model.layers.$i.post_attn_norm.weight",
+                node: pan.scale,
+                transpose: false,
+            })
+        }
+        if blk.norm2 is .Rms(rn2) {
+            let hf_norm2 = if blk.post_attn_norm is .Some(_) {
+                "model.layers.$i.pre_feedforward_layernorm.weight"
+            } else {
+                "model.layers.$i.post_attention_layernorm.weight"
+            }
+            out.push(LlmWeightMapping {
+                ext_name: if is_gguf { "blk.$i.ffn_norm.weight" } else { hf_norm2 },
                 heme_name: "model.layers.$i.norm2.weight",
                 node: rn2.scale,
                 transpose: false,
             })
         }
-        if blk.ffn is .SwiGlu(sw) {
+        match blk.ffn {
+            .SwiGlu(sw) => {
+                out.push(LlmWeightMapping {
+                    ext_name: if is_gguf {
+                        "blk.$i.ffn_gate.weight"
+                    } else {
+                        "model.layers.$i.mlp.gate_proj.weight"
+                    },
+                    heme_name: "model.layers.$i.ffn.gate_proj.weight",
+                    node: sw.gate_proj.weight,
+                    transpose: true,
+                })
+                out.push(LlmWeightMapping {
+                    ext_name: if is_gguf {
+                        "blk.$i.ffn_up.weight"
+                    } else {
+                        "model.layers.$i.mlp.up_proj.weight"
+                    },
+                    heme_name: "model.layers.$i.ffn.up_proj.weight",
+                    node: sw.up_proj.weight,
+                    transpose: true,
+                })
+                out.push(LlmWeightMapping {
+                    ext_name: if is_gguf {
+                        "blk.$i.ffn_down.weight"
+                    } else {
+                        "model.layers.$i.mlp.down_proj.weight"
+                    },
+                    heme_name: "model.layers.$i.ffn.down_proj.weight",
+                    node: sw.down_proj.weight,
+                    transpose: true,
+                })
+            }
+            .GeGlu(gg) => {
+                out.push(LlmWeightMapping {
+                    ext_name: if is_gguf {
+                        "blk.$i.ffn_gate.weight"
+                    } else {
+                        "model.layers.$i.mlp.gate_proj.weight"
+                    },
+                    heme_name: "model.layers.$i.ffn.gate_proj.weight",
+                    node: gg.gate_proj.weight,
+                    transpose: true,
+                })
+                out.push(LlmWeightMapping {
+                    ext_name: if is_gguf {
+                        "blk.$i.ffn_up.weight"
+                    } else {
+                        "model.layers.$i.mlp.up_proj.weight"
+                    },
+                    heme_name: "model.layers.$i.ffn.up_proj.weight",
+                    node: gg.up_proj.weight,
+                    transpose: true,
+                })
+                out.push(LlmWeightMapping {
+                    ext_name: if is_gguf {
+                        "blk.$i.ffn_down.weight"
+                    } else {
+                        "model.layers.$i.mlp.down_proj.weight"
+                    },
+                    heme_name: "model.layers.$i.ffn.down_proj.weight",
+                    node: gg.down_proj.weight,
+                    transpose: true,
+                })
+            }
+            .Moe(moe) => {
+                out.push(LlmWeightMapping {
+                    ext_name: if is_gguf {
+                        "blk.$i.ffn_gate_inp.weight"
+                    } else {
+                        "model.layers.$i.block_sparse_moe.gate.weight"
+                    },
+                    heme_name: "model.layers.$i.ffn.router.weight",
+                    node: moe.router.weight,
+                    transpose: true,
+                })
+                for e in 0..moe.experts.len() {
+                    if moe.experts[e] is .SwiGlu(sw) {
+                        out.push(LlmWeightMapping {
+                            ext_name: if is_gguf {
+                                "blk.$i.ffn_gate.$e.weight"
+                            } else {
+                                "model.layers.$i.block_sparse_moe.experts.$e.w1.weight"
+                            },
+                            heme_name: "model.layers.$i.ffn.experts.$e.gate_proj.weight",
+                            node: sw.gate_proj.weight,
+                            transpose: true,
+                        })
+                        out.push(LlmWeightMapping {
+                            ext_name: if is_gguf {
+                                "blk.$i.ffn_up.$e.weight"
+                            } else {
+                                "model.layers.$i.block_sparse_moe.experts.$e.w3.weight"
+                            },
+                            heme_name: "model.layers.$i.ffn.experts.$e.up_proj.weight",
+                            node: sw.up_proj.weight,
+                            transpose: true,
+                        })
+                        out.push(LlmWeightMapping {
+                            ext_name: if is_gguf {
+                                "blk.$i.ffn_down.$e.weight"
+                            } else {
+                                "model.layers.$i.block_sparse_moe.experts.$e.w2.weight"
+                            },
+                            heme_name: "model.layers.$i.ffn.experts.$e.down_proj.weight",
+                            node: sw.down_proj.weight,
+                            transpose: true,
+                        })
+                    }
+                }
+            }
+            .Mlp(_) => {}
+        }
+        if blk.post_ffn_norm is .Some(.Rms(pfn)) {
             out.push(LlmWeightMapping {
                 ext_name: if is_gguf {
-                    "blk.$i.ffn_gate.weight"
+                    "blk.$i.post_ffw_norm.weight"
                 } else {
-                    "model.layers.$i.mlp.gate_proj.weight"
+                    "model.layers.$i.post_feedforward_layernorm.weight"
                 },
-                heme_name: "model.layers.$i.ffn.gate_proj.weight",
-                node: sw.gate_proj.weight,
-                transpose: true,
-            })
-            out.push(LlmWeightMapping {
-                ext_name: if is_gguf {
-                    "blk.$i.ffn_up.weight"
-                } else {
-                    "model.layers.$i.mlp.up_proj.weight"
-                },
-                heme_name: "model.layers.$i.ffn.up_proj.weight",
-                node: sw.up_proj.weight,
-                transpose: true,
-            })
-            out.push(LlmWeightMapping {
-                ext_name: if is_gguf {
-                    "blk.$i.ffn_down.weight"
-                } else {
-                    "model.layers.$i.mlp.down_proj.weight"
-                },
-                heme_name: "model.layers.$i.ffn.down_proj.weight",
-                node: sw.down_proj.weight,
-                transpose: true,
+                heme_name: "model.layers.$i.post_ffn_norm.weight",
+                node: pfn.scale,
+                transpose: false,
             })
         }
     }
@@ -1037,16 +2025,26 @@ pub fn LlamaModel.load_hf_state_dict(
     llm_commit_staged_weights(mut g, move pending, move loaded, move missing, move unexpected, mode)?
 }
 
-/// Lazily and atomically maps, dequantizes, and loads GGUF v3 Llama weights (`token_embd.weight`,
+/// Lazily and atomically maps, dequantizes, and loads GGUF v3 weights (`token_embd.weight`,
 /// `blk.<i>.*`, `output_norm.weight`, `output.weight`) from `idx` and `bytes` into `model` on `g`,
-/// transposing 2D linear projection matrices cleanly.
-pub fn LlamaModel.load_gguf_index(
+/// with explicit `rope_layout` control over GGUF Q/K interleaved-to-rotate-half unpermutation.
+pub fn LlamaModel.load_gguf_index_with_rope_layout(
     model: LlamaModel,
     mut g: Graph,
     idx: GgufIndex,
     bytes: [u8],
     mode: LoadMode,
+    rope_layout: GgufRopeLayout,
 ) -> LoadReport fails { Error } {
+    let should_unpermute = match rope_layout {
+        .Interleaved => true
+        .RotateHalf => false
+        .Auto => match llm_gguf_meta_str(idx, "general.architecture") {
+            .Some(arch) => arch == "llama" || arch == "mistral" || arch == "mixtral" || arch == "deepseek2"
+            .None => false
+        }
+    }
+    let head_dim = model.config.effective_head_dim()
     let mappings = llm_llama_weight_mappings(model, true)
     let expected_ext: Set<str> = Set.new()
     let missing: Vec<str> = []
@@ -1066,7 +2064,12 @@ pub fn LlamaModel.load_gguf_index(
     let loaded: Vec<str> = []
     for m in mappings {
         if idx.contains(m.ext_name) {
-            let t = idx.read_f32_tensor(bytes, m.ext_name)?
+            let raw = idx.read_f32_tensor(bytes, m.ext_name)?
+            let t = if should_unpermute && m.rope_heads is .Some(nh) {
+                gguf_unpermute_qk_weight(raw, nh, head_dim)?
+            } else {
+                move raw
+            }
             if m.transpose {
                 llm_stage_tensor_transpose(g, m.node, t, m.heme_name, mut pending, mut loaded)?
             } else {
@@ -1075,6 +2078,18 @@ pub fn LlamaModel.load_gguf_index(
         }
     }
     llm_commit_staged_weights(mut g, move pending, move loaded, move missing, move unexpected, mode)?
+}
+
+/// Lazily and atomically maps, dequantizes, and loads GGUF v3 Llama-family weights from `idx`
+/// and `bytes` into `model` on `g` using `GgufRopeLayout.Auto`.
+pub fn LlamaModel.load_gguf_index(
+    model: LlamaModel,
+    mut g: Graph,
+    idx: GgufIndex,
+    bytes: [u8],
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    model.load_gguf_index_with_rope_layout(mut g, idx, bytes, mode, .Auto)?
 }
 
 // =========================================================================
@@ -1088,6 +2103,8 @@ pub struct GenerationConfig {
     pub stop_token_ids: Vec<u64> = []
     pub stop_sequences: Vec<Vec<u64>> = []
     pub grammar: Option<GrammarConstraint> = .None
+    /// Maximum prompt tokens processed per chunked prefill pass (`>= 1`).
+    pub prefill_chunk_size: u64 = 16
 }
 
 priv fn llm_contains_u64(items: [u64], target: u64) -> bool {
@@ -1203,6 +2220,7 @@ priv fn llm_generate_loop(
 
 priv fn llm_generate_static(
     mut g: Graph,
+    weights: EngModelWeights,
     prompt_ids: [u64],
     vocab_size: u64,
     max_seq_len: u64,
@@ -1224,15 +2242,10 @@ priv fn llm_generate_static(
                     .None => {
                         let token_leaf = g.index_input(IndexTensor.new([1, 1], [prompt_ids[0].to_i64()])?)?
                         let (caches, logits_node) = setup(mut g, token_leaf)?
-                        let last_logits = Tensor.zeros([vocab_size])?
-                        for i in 0..prompt_ids.len() {
-                            g.assign_indices(token_leaf, IndexTensor.new([1, 1], [prompt_ids[i].to_i64()])?)?
-                            g.forward()?
-                            if i + 1 == prompt_ids.len() {
-                                last_logits = g.read(logits_node)?.to_owned().reshape([vocab_size])?
-                            }
-                            StaticKvCache.commit_all_and_advance(caches.view_of(), mut g, 1)?
-                        }
+                        // Chunked prefill into `StaticKvCache` buffers (avoiding 1-token-at-a-time prefill).
+                        let last_logits = eng_prefill_chunked_into_static(
+                            weights, prompt_ids, config.prefill_chunk_size, caches.view_of(), mut g,
+                        )?
                         state = .Some((move caches, token_leaf, logits_node))
                         last_logits
                     }
@@ -1253,7 +2266,8 @@ priv fn llm_generate_static(
     )?
 }
 
-/// Runs autoregressive decoding on `LlamaModel` using dynamic `KvCache`s, streaming each
+/// Runs autoregressive decoding on `LlamaModel` with chunked prefill and O(1) graph size
+/// (backed by `MultiLayerPagedKvCache` with zero per-step graph growth), streaming each
 /// generated token ID to `on_token` (return `false` to stop early). Stops on `stop_token_ids`
 /// (excluded from output), `stop_sequences`, grammar completion, `max_new_tokens`, or `max_seq_len`.
 pub fn LlamaModel.generate(
@@ -1264,40 +2278,13 @@ pub fn LlamaModel.generate(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
-    let vocab_size = model.config.vocab_size
-    let caches = model.new_caches()
-    llm_generate_loop(
-        prompt_ids,
-        vocab_size,
-        model.config.max_seq_len,
-        config,
-        mut rng,
-        { tok_opt =>
-            try {
-                match tok_opt {
-                    .None => {
-                        let prompt_node = g.index_constant(llm_make_prompt_index_tensor(prompt_ids)?)?
-                        let prefill_logits = model.forward_cached(mut g, prompt_node, mut caches)?
-                        g.forward()?
-                        g.read(prefill_logits)?
-                            .narrow(1, prompt_ids.len() - 1, 1)?
-                            .reshape([vocab_size])?
-                    }
-                    .Some(next_tok) => {
-                        let tok_node = g.index_constant(IndexTensor.new([1, 1], [next_tok.to_i64()])?)?
-                        let step_logits = model.forward_cached(mut g, tok_node, mut caches)?
-                        g.forward()?
-                        g.read(step_logits)?.to_owned().reshape([vocab_size])?
-                    }
-                }
-            }
-        },
-        on_token,
-    )?
+    let weights = eng_snapshot_llama(model, g)?
+    eng_generate_o1(weights, prompt_ids, config, mut rng, on_token)?
 }
 
-/// Runs fixed-shape static-graph autoregressive decoding on `LlamaModel` using a single
-/// compiled `[1, 1]` graph backed by `StaticKvCache`, streaming each generated token to `on_token`.
+/// Runs fixed-shape static-graph autoregressive decoding on `LlamaModel` using chunked prefill
+/// into `StaticKvCache` buffers followed by a single compiled `[1, 1]` static decode graph,
+/// streaming each generated token to `on_token`.
 pub fn LlamaModel.generate_static(
     model: LlamaModel,
     mut g: Graph,
@@ -1306,8 +2293,9 @@ pub fn LlamaModel.generate_static(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
+    let weights = eng_snapshot_llama(model, g)?
     llm_generate_static(
-        mut g, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
+        mut g, weights, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
         { mut g, leaf =>
             try {
                 let caches = model.new_static_caches(mut g, 1)?
@@ -1319,7 +2307,8 @@ pub fn LlamaModel.generate_static(
     )?
 }
 
-/// Runs autoregressive decoding on `Gpt2Model` using dynamic `KvCache`s, streaming each
+/// Runs autoregressive decoding on `Gpt2Model` with chunked prefill and O(1) graph size
+/// (backed by `MultiLayerPagedKvCache` with zero per-step graph growth), streaming each
 /// generated token ID to `on_token` (return `false` to stop early).
 pub fn Gpt2Model.generate(
     model: Gpt2Model,
@@ -1329,40 +2318,13 @@ pub fn Gpt2Model.generate(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
-    let vocab_size = model.config.vocab_size
-    let caches = model.new_caches()
-    llm_generate_loop(
-        prompt_ids,
-        vocab_size,
-        model.config.max_seq_len,
-        config,
-        mut rng,
-        { tok_opt =>
-            try {
-                match tok_opt {
-                    .None => {
-                        let prompt_node = g.index_constant(llm_make_prompt_index_tensor(prompt_ids)?)?
-                        let prefill_logits = model.forward_cached(mut g, prompt_node, mut caches)?
-                        g.forward()?
-                        g.read(prefill_logits)?
-                            .narrow(1, prompt_ids.len() - 1, 1)?
-                            .reshape([vocab_size])?
-                    }
-                    .Some(next_tok) => {
-                        let tok_node = g.index_constant(IndexTensor.new([1, 1], [next_tok.to_i64()])?)?
-                        let step_logits = model.forward_cached(mut g, tok_node, mut caches)?
-                        g.forward()?
-                        g.read(step_logits)?.to_owned().reshape([vocab_size])?
-                    }
-                }
-            }
-        },
-        on_token,
-    )?
+    let weights = eng_snapshot_gpt2(model, g)?
+    eng_generate_o1(weights, prompt_ids, config, mut rng, on_token)?
 }
 
-/// Runs fixed-shape static-graph autoregressive decoding on `Gpt2Model` using a single
-/// compiled `[1, 1]` graph backed by `StaticKvCache`, streaming each generated token to `on_token`.
+/// Runs fixed-shape static-graph autoregressive decoding on `Gpt2Model` using chunked prefill
+/// into `StaticKvCache` buffers followed by a single compiled `[1, 1]` static decode graph,
+/// streaming each generated token to `on_token`.
 pub fn Gpt2Model.generate_static(
     model: Gpt2Model,
     mut g: Graph,
@@ -1371,8 +2333,9 @@ pub fn Gpt2Model.generate_static(
     mut rng: std.rand.Rng,
     on_token: (u64) -> bool fails E,
 ) -> Vec<u64> fails { Error, E } {
+    let weights = eng_snapshot_gpt2(model, g)?
     llm_generate_static(
-        mut g, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
+        mut g, weights, prompt_ids, model.config.vocab_size, model.config.max_seq_len, config, mut rng,
         { mut g, leaf =>
             try {
                 let caches = model.new_static_caches(mut g, 1)?

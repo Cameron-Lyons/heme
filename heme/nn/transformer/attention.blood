@@ -170,20 +170,33 @@ pub fn padding_attention_mask(valid_mask: Tensor) -> Tensor fails { Error } {
     Tensor.from_vec([batch, 1, 1, kv_len], move values)?
 }
 
-/// Builds a `[seq_len, seq_len]` causal sliding-window additive mask allowing keys within
-/// `0 <= row - col < window_size`.
-pub fn sliding_window_mask(seq_len: u64, window_size: u64) -> Tensor fails { Error } {
+/// Builds a `[q_len, kv_len]` causal sliding-window additive mask where query row `r` sits at
+/// absolute position `offset + r` and attends only to keys `col` satisfying
+/// `col <= offset + r` and `(offset + r) - col < window_size`.
+pub fn sliding_window_causal_mask(
+    q_len: u64,
+    kv_len: u64,
+    offset: u64,
+    window_size: u64,
+) -> Tensor fails { Error } {
     if window_size == 0 { fail .InvalidHyperparameter }
-    let mask = Tensor.zeros([seq_len, seq_len])?
-    for row in 0..seq_len {
-        let base = row * seq_len
-        for col in 0..seq_len {
-            if col > row || row - col >= window_size {
+    let mask = Tensor.zeros([q_len, kv_len])?
+    for row in 0..q_len {
+        let abs_pos = offset + row
+        let base = row * kv_len
+        for col in 0..kv_len {
+            if col > abs_pos || abs_pos - col >= window_size {
                 mask.values[base + col] = std.f32.NEG_INFINITY
             }
         }
     }
     mask
+}
+
+/// Builds a `[seq_len, seq_len]` causal sliding-window additive mask allowing keys within
+/// `0 <= row - col < window_size`.
+pub fn sliding_window_mask(seq_len: u64, window_size: u64) -> Tensor fails { Error } {
+    sliding_window_causal_mask(seq_len, seq_len, 0, window_size)?
 }
 
 /// Computes the standard ALiBi geometric head slopes (Press et al., 2022) for `num_heads`.
@@ -243,18 +256,22 @@ pub fn alibi_causal_attention_bias(num_heads: u64, seq_len: u64) -> Tensor fails
     cw_alibi_bias(num_heads, seq_len, true)?
 }
 
-/// Scaled dot-product attention with optional attention-weight dropout applied after softmax.
-pub fn Graph.scaled_dot_product_attention_with_dropout(
+/// Scaled dot-product attention with optional explicit `scale`, Gemma-style attention logit
+/// softcapping (`tanh(scores / cap) * cap`), sliding-window causal masking, and attention dropout.
+pub fn Graph.scaled_dot_product_attention_ex(
     mut g: Graph,
     query: Node,
     key: Node,
     value: Node,
     mask: AttentionMaskSpec,
     attn_dropout: Option<Dropout>,
+    scale_override: Option<f32>,
+    logit_softcap: Option<f32>,
+    sliding_window: Option<u64>,
 ) -> Node fails { Error } {
-    let q = g.shape(query)?
-    let k = g.shape(key)?
-    let v = g.shape(value)?
+    let q = g.shape(query)?.to_vec()
+    let k = g.shape(key)?.to_vec()
+    let v = g.shape(value)?.to_vec()
     if q.len() < 2 || k.len() < 2 || v.len() < 2 { fail .IncompatibleShapes }
     let depth = q[q.len() - 1]
     let q_len = q[q.len() - 2]
@@ -262,23 +279,44 @@ pub fn Graph.scaled_dot_product_attention_with_dropout(
     if k[k.len() - 1] != depth || v[v.len() - 2] != kv_len { fail .IncompatibleShapes }
     if mask is .Causal && q_len != kv_len { fail .IncompatibleShapes }
 
+    let scale_val = match scale_override {
+        .Some(s) => {
+            if !s.is_finite() || s <= 0.0 { fail .InvalidHyperparameter }
+            s
+        }
+        .None => 1.0 / depth.to_f32().sqrt()
+    }
     let kt = g.transpose(key)?
     let scores = g.matmul(query, kt)?
-    let scaled = g.mul(scores, g.scalar(1.0 / depth.to_f32().sqrt()))?
-    let scaled_shape = g.shape(scaled)?.to_vec()
+    let scaled = g.mul(scores, g.scalar(scale_val))?
+    let capped = if logit_softcap is .Some(cap) {
+        if !cap.is_finite() || cap <= 0.0 { fail .InvalidHyperparameter }
+        g.mul(g.tanh(g.div(scaled, g.scalar(cap))?)?, g.scalar(cap))?
+    } else {
+        scaled
+    }
+    let scaled_shape = g.shape(capped)?.to_vec()
 
     let logits = match mask {
-        .Full => scaled
+        .Full => capped
         .Causal => {
-            let bias = g.constant(causal_attention_mask(q_len, kv_len, 0)?)
-            g.add(scaled, bias)?
+            let bias_t = if sliding_window is .Some(win) {
+                sliding_window_causal_mask(q_len, kv_len, 0, win)?
+            } else {
+                causal_attention_mask(q_len, kv_len, 0)?
+            }
+            g.add(capped, g.constant(move bias_t))?
         }
         .CausalOffset(offset) => {
-            let bias = g.constant(causal_attention_mask(q_len, kv_len, offset)?)
-            g.add(scaled, bias)?
+            let bias_t = if sliding_window is .Some(win) {
+                sliding_window_causal_mask(q_len, kv_len, offset, win)?
+            } else {
+                causal_attention_mask(q_len, kv_len, offset)?
+            }
+            g.add(capped, g.constant(move bias_t))?
         }
         .Additive(bias_node) => {
-            let added = g.add(scaled, bias_node)?
+            let added = g.add(capped, bias_node)?
             if !g.shape(added)?.eq(scaled_shape) { fail .IncompatibleShapes }
             added
         }
@@ -291,6 +329,18 @@ pub fn Graph.scaled_dot_product_attention_with_dropout(
         probs
     }
     g.matmul(dropped_probs, value)?
+}
+
+/// Scaled dot-product attention with optional attention-weight dropout applied after softmax.
+pub fn Graph.scaled_dot_product_attention_with_dropout(
+    mut g: Graph,
+    query: Node,
+    key: Node,
+    value: Node,
+    mask: AttentionMaskSpec,
+    attn_dropout: Option<Dropout>,
+) -> Node fails { Error } {
+    g.scaled_dot_product_attention_ex(query, key, value, mask, attn_dropout, .None, .None, .None)?
 }
 
 /// Scaled dot-product attention over `[..., q_len, depth]`, `[..., kv_len, depth]`,
@@ -307,28 +357,59 @@ pub fn Graph.scaled_dot_product_attention(
 
 
 /// Configuration options for `MultiHeadAttention.new_with`.
-@derive(Copy, Eq, Show)
+@derive(Show)
 pub struct AttentionOptions {
     pub num_kv_heads: Option<u64> = .None
     pub kv_dim: Option<u64> = .None
     pub bias: bool = true
     pub attn_dropout: f32 = 0.0
+    /// Optional separate bias toggle for Q/K/V projections (e.g. `Some(true)` with `bias: false` for Qwen2/2.5).
+    pub qkv_bias: Option<bool> = .None
+    /// Optional explicit per-head width independent of `dim / num_heads` (Qwen3, Gemma 2/3).
+    pub head_dim: Option<u64> = .None
+    /// Enables per-head RMSNorm on projected Q and K before RoPE/SDPA (Qwen3, Gemma 3).
+    pub qk_norm: bool = false
+    /// Epsilon used by QK-Norm RMSNorm layers.
+    pub qk_norm_eps: f32 = 1.0e-6
+    /// Uses Gemma `(1 + scale)` unit-offset RMSNorm for QK-Norm when enabled.
+    pub rms_unit_offset: bool = false
+    /// Optional Gemma-2 attention logit softcapping threshold `cap` (`tanh(scores / cap) * cap`).
+    pub attn_logit_softcap: Option<f32> = .None
+    /// Optional causal sliding window size (Mistral, Mixtral, Gemma 2/3 local layers).
+    pub sliding_window: Option<u64> = .None
+    /// Optional explicit attention score scale overriding `1 / sqrt(head_dim)` (Gemma 2 `1 / sqrt(query_pre_attn_scalar)`).
+    pub attn_scale: Option<f32> = .None
+    /// When `true`, skips RoPE in `forward_with_rope*` (Llama 4 iRoPE NoPE layers).
+    pub nope: bool = false
+    /// Llama 4 iRoPE temperature floor scale (default `8192.0`).
+    pub irope_floor_scale: f32 = 8192.0
+    /// Llama 4 iRoPE query temperature tuning slope (`0.0` disables temperature scaling).
+    pub irope_attn_scale: f32 = 0.0
 }
 
 /// Multi-head attention supporting self-attention, cross-attention, grouped-query (GQA)
 /// and multi-query (MQA) attention via `repeat_interleave`, optional attention dropout,
-/// optional RoPE, and dynamic or static KV caching.
+/// optional QK-Norm, explicit `head_dim`, attention logit softcapping, sliding-window masking,
+/// optional RoPE / iRoPE NoPE, and dynamic or static KV caching.
 pub struct MultiHeadAttention {
     pub query: Linear
     pub key: Linear
     pub value: Linear
     pub output: Linear
     pub attn_dropout: Option<Dropout> = .None
+    pub q_norm: Option<RMSNorm> = .None
+    pub k_norm: Option<RMSNorm> = .None
     pub dim: u64
     pub kv_dim: u64
     pub num_heads: u64
     pub num_kv_heads: u64
     pub head_dim: u64
+    pub attn_logit_softcap: Option<f32> = .None
+    pub sliding_window: Option<u64> = .None
+    pub attn_scale: Option<f32> = .None
+    pub use_rope: bool = true
+    pub irope_floor_scale: f32 = 8192.0
+    pub irope_attn_scale: f32 = 0.0
 }
 
 priv fn cw_opt_dropout(
@@ -378,31 +459,81 @@ pub fn MultiHeadAttention.new_with(
         || kv_dim == 0
         || num_heads == 0
         || num_kv_heads == 0
-        || dim % num_heads != 0
         || num_heads % num_kv_heads != 0
         || !options.attn_dropout.is_finite()
         || options.attn_dropout < 0.0
-        || options.attn_dropout >= 1.0 {
+        || options.attn_dropout >= 1.0
+        || !options.qk_norm_eps.is_finite()
+        || options.qk_norm_eps <= 0.0
+        || !options.irope_floor_scale.is_finite()
+        || options.irope_floor_scale <= 0.0
+        || !options.irope_attn_scale.is_finite() {
         fail .InvalidHyperparameter
     }
-    let head_dim = dim / num_heads
+    let head_dim = match options.head_dim {
+        .Some(hd) => {
+            if hd == 0 { fail .InvalidHyperparameter }
+            hd
+        }
+        .None => {
+            if dim % num_heads != 0 { fail .InvalidHyperparameter }
+            dim / num_heads
+        }
+    }
+    if options.attn_logit_softcap is .Some(cap) && (!cap.is_finite() || cap <= 0.0) {
+        fail .InvalidHyperparameter
+    }
+    if options.attn_scale is .Some(sc) && (!sc.is_finite() || sc <= 0.0) {
+        fail .InvalidHyperparameter
+    }
+    if options.sliding_window is .Some(win) && win == 0 {
+        fail .InvalidHyperparameter
+    }
+    let qkv_bias = match options.qkv_bias {
+        .Some(b) => b
+        .None => options.bias
+    }
+    let q_proj_dim = num_heads * head_dim
     let kv_proj_dim = num_kv_heads * head_dim
-    let query = make_linear(mut g, dim, dim, options.bias, mut rng)?
-    let key = make_linear(mut g, kv_dim, kv_proj_dim, options.bias, mut rng)?
-    let value = make_linear(mut g, kv_dim, kv_proj_dim, options.bias, mut rng)?
-    let output = make_linear(mut g, dim, dim, options.bias, mut rng)?
+    let query = make_linear(mut g, dim, q_proj_dim, qkv_bias, mut rng)?
+    let key = make_linear(mut g, kv_dim, kv_proj_dim, qkv_bias, mut rng)?
+    let value = make_linear(mut g, kv_dim, kv_proj_dim, qkv_bias, mut rng)?
+    let output = make_linear(mut g, q_proj_dim, dim, options.bias, mut rng)?
     let attn_dropout = cw_opt_dropout(mut g, options.attn_dropout, mut rng)?
+    let (q_norm, k_norm): (Option<RMSNorm>, Option<RMSNorm>) = if options.qk_norm {
+        let qn = if options.rms_unit_offset {
+            RMSNorm.new_gemma(mut g, head_dim, options.qk_norm_eps)?
+        } else {
+            RMSNorm.new(mut g, head_dim, options.qk_norm_eps)?
+        }
+        let kn = if options.rms_unit_offset {
+            RMSNorm.new_gemma(mut g, head_dim, options.qk_norm_eps)?
+        } else {
+            RMSNorm.new(mut g, head_dim, options.qk_norm_eps)?
+        }
+        (.Some(qn), .Some(kn))
+    } else {
+        (.None, .None)
+    }
     MultiHeadAttention {
         query,
         key,
         value,
         output,
         attn_dropout,
+        q_norm,
+        k_norm,
         dim,
         kv_dim,
         num_heads,
         num_kv_heads,
         head_dim,
+        attn_logit_softcap: options.attn_logit_softcap,
+        sliding_window: options.sliding_window,
+        attn_scale: options.attn_scale,
+        use_rope: !options.nope,
+        irope_floor_scale: options.irope_floor_scale,
+        irope_attn_scale: options.irope_attn_scale,
     }
 }
 
@@ -431,7 +562,10 @@ pub fn MultiHeadAttention.named_new(
 }
 
 priv fn cw_mha_rel_params(layer: MultiHeadAttention) -> Vec<(str, Node)> {
-    cw_qkv_out_rel_params(layer.query, layer.key, layer.value, layer.output)
+    let out = cw_qkv_out_rel_params(layer.query, layer.key, layer.value, layer.output)
+    if layer.q_norm is .Some(qn) { out.push(("q_norm.scale", qn.scale)) }
+    if layer.k_norm is .Some(kn) { out.push(("k_norm.scale", kn.scale)) }
+    out
 }
 
 /// Returns all learnable parameter nodes across `query`, `key`, `value`, and `output` projections.
@@ -515,8 +649,10 @@ priv fn cw_mha_project_qkv(
     }
     let batch = qs[0]
     let q_len = qs[1]
-    let q = project_heads(mut g, layer.query, query, layer.num_heads, layer.head_dim)?
-    let k = project_heads(mut g, layer.key, key, layer.num_kv_heads, layer.head_dim)?
+    let q0 = project_heads(mut g, layer.query, query, layer.num_heads, layer.head_dim)?
+    let k0 = project_heads(mut g, layer.key, key, layer.num_kv_heads, layer.head_dim)?
+    let q = if layer.q_norm is .Some(qn) { qn.forward(mut g, q0)? } else { q0 }
+    let k = if layer.k_norm is .Some(kn) { kn.forward(mut g, k0)? } else { k0 }
     let v = project_heads(mut g, layer.value, value, layer.num_kv_heads, layer.head_dim)?
     (q, k, v, batch, q_len)
 }
@@ -532,10 +668,26 @@ priv fn cw_mha_project_self(
     }
     let batch = xs[0]
     let q_len = xs[1]
-    let q = project_heads(mut g, layer.query, x, layer.num_heads, layer.head_dim)?
-    let k = project_heads(mut g, layer.key, x, layer.num_kv_heads, layer.head_dim)?
+    let q0 = project_heads(mut g, layer.query, x, layer.num_heads, layer.head_dim)?
+    let k0 = project_heads(mut g, layer.key, x, layer.num_kv_heads, layer.head_dim)?
+    let q = if layer.q_norm is .Some(qn) { qn.forward(mut g, q0)? } else { q0 }
+    let k = if layer.k_norm is .Some(kn) { kn.forward(mut g, k0)? } else { k0 }
     let v = project_heads(mut g, layer.value, x, layer.num_kv_heads, layer.head_dim)?
     (q, k, v, batch, q_len)
+}
+
+priv fn cw_mha_apply_irope_temp(
+    layer: MultiHeadAttention,
+    mut g: Graph,
+    q: Node,
+    q_len: u64,
+    offset: u64,
+) -> Node fails { Error } {
+    if layer.use_rope || layer.irope_attn_scale == 0.0 {
+        return q
+    }
+    let temp = irope_query_temperature(q_len, offset, layer.irope_floor_scale, layer.irope_attn_scale)?
+    g.mul(q, g.constant(move temp))?
 }
 
 priv fn cw_mha_attend(
@@ -551,11 +703,18 @@ priv fn cw_mha_attend(
     let repeats = layer.num_heads / layer.num_kv_heads
     let k_exp = if repeats == 1 { k } else { g.repeat_interleave(k, repeats, 1)? }
     let v_exp = if repeats == 1 { v } else { g.repeat_interleave(v, repeats, 1)? }
-    let attn = g.scaled_dot_product_attention_with_dropout(
-        q, k_exp, v_exp, mask, layer.attn_dropout,
+    let attn = g.scaled_dot_product_attention_ex(
+        q,
+        k_exp,
+        v_exp,
+        mask,
+        layer.attn_dropout,
+        layer.attn_scale,
+        layer.attn_logit_softcap,
+        layer.sliding_window,
     )?
     let trans = g.permute(attn, [0, 2, 1, 3])?
-    let merged = g.reshape(trans, [batch, q_len, layer.dim])?
+    let merged = g.reshape(trans, [batch, q_len, layer.num_heads * layer.head_dim])?
     layer.output.forward(mut g, merged)?
 }
 
@@ -569,11 +728,13 @@ pub fn MultiHeadAttention.forward(
     value: Node,
     mask: AttentionMaskSpec,
 ) -> Node fails { Error } {
-    let (q, k, v, batch, q_len) = cw_mha_project_qkv(layer, mut g, query, key, value)?
+    let (q0, k, v, batch, q_len) = cw_mha_project_qkv(layer, mut g, query, key, value)?
+    let q = cw_mha_apply_irope_temp(layer, mut g, q0, q_len, 0)?
     cw_mha_attend(layer, mut g, q, k, v, mask, batch, q_len)?
 }
 
-/// Computes multi-head attention with RoPE applied to projected queries and keys at `offset`.
+/// Computes multi-head attention with RoPE applied to projected queries and keys at `offset`
+/// (or skips RoPE and applies optional iRoPE temperature scaling when `layer.use_rope == false`).
 pub fn MultiHeadAttention.forward_with_rope(
     layer: MultiHeadAttention,
     mut g: Graph,
@@ -585,8 +746,11 @@ pub fn MultiHeadAttention.forward_with_rope(
     offset: u64,
 ) -> Node fails { Error } {
     let (q0, k0, v, batch, q_len) = cw_mha_project_qkv(layer, mut g, query, key, value)?
-    let q = apply_rope(mut g, q0, rope, offset)?
-    let k = apply_rope(mut g, k0, rope, offset)?
+    let (q, k) = if layer.use_rope {
+        (apply_rope(mut g, q0, rope, offset)?, apply_rope(mut g, k0, rope, offset)?)
+    } else {
+        (cw_mha_apply_irope_temp(layer, mut g, q0, q_len, offset)?, k0)
+    }
     cw_mha_attend(layer, mut g, q, k, v, mask, batch, q_len)?
 }
 
@@ -598,7 +762,9 @@ pub fn MultiHeadAttention.forward_cached_with_mask(
     mut cache: KvCache,
     mask: AttentionMaskSpec,
 ) -> Node fails { Error } {
-    let (q, k, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
+    let (q0, k, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
+    let offset = cache.seq_len
+    let q = cw_mha_apply_irope_temp(layer, mut g, q0, q_len, offset)?
     let (full_k, full_v) = cache.append(mut g, k, v)?
     cw_mha_attend(layer, mut g, q, full_k, full_v, mask, batch, q_len)?
 }
@@ -614,8 +780,11 @@ pub fn MultiHeadAttention.forward_cached_with_rope_and_mask(
 ) -> Node fails { Error } {
     let (q0, k0, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
     let offset = cache.seq_len
-    let q = apply_rope(mut g, q0, rope, offset)?
-    let k = apply_rope(mut g, k0, rope, offset)?
+    let (q, k) = if layer.use_rope {
+        (apply_rope(mut g, q0, rope, offset)?, apply_rope(mut g, k0, rope, offset)?)
+    } else {
+        (cw_mha_apply_irope_temp(layer, mut g, q0, q_len, offset)?, k0)
+    }
     let (full_k, full_v) = cache.append(mut g, k, v)?
     cw_mha_attend(layer, mut g, q, full_k, full_v, mask, batch, q_len)?
 }
@@ -665,8 +834,26 @@ pub fn MultiHeadAttention.forward_static_cached_with_rope(
     rope: RotaryCache,
 ) -> Node fails { Error } {
     let (q0, k0, v, batch, q_len) = cw_mha_project_self(layer, mut g, x)?
-    let q = apply_rope_dynamic(mut g, q0, rope, cache.position)?
-    let k = apply_rope_dynamic(mut g, k0, rope, cache.position)?
+    let (q, k) = if layer.use_rope {
+        (
+            apply_rope_dynamic(mut g, q0, rope, cache.position)?,
+            apply_rope_dynamic(mut g, k0, rope, cache.position)?,
+        )
+    } else {
+        (q0, k0)
+    }
     let (full_k, full_v, causal_bias) = cache.update(mut g, k, v)?
-    cw_mha_attend(layer, mut g, q, full_k, full_v, .Additive(causal_bias), batch, q_len)?
+    let final_bias = if layer.sliding_window is .Some(win) {
+        let max_len = cache.max_seq_len
+        let offsets = g.constant(Tensor.from_vec([q_len], Vec.from_fn(q_len) { i => i.to_f32() })?)
+        let q_pos = g.reshape(g.add(offsets, cache.position)?, [1, 1, q_len, 1])?
+        let k_pos = g.constant(Tensor.from_vec([1, 1, 1, max_len], Vec.from_fn(max_len) { i => i.to_f32() })?)
+        let dist = g.sub(q_pos, k_pos)?
+        let too_old = g.ge(dist, g.scalar(win.to_f32()))?
+        let neg_inf = g.scalar(std.f32.NEG_INFINITY)
+        g.select(too_old, neg_inf, causal_bias)?
+    } else {
+        causal_bias
+    }
+    cw_mha_attend(layer, mut g, q, full_k, full_v, .Additive(final_bias), batch, q_len)?
 }
