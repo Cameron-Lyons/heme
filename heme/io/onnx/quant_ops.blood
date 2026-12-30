@@ -300,6 +300,31 @@ priv fn onnx_resolve_qparam_axis(
     }
 }
 
+priv fn onnx_expand_blocked_qparam(
+    mut g: Graph,
+    param: Node,
+    x_shape: [u64],
+    axis: u64,
+    block_size: u64,
+) -> Node fails { Error } {
+    let ps = g.shape(param)?.to_vec()
+    if ps.len() != x_shape.len() { fail .IncompatibleShapes }
+    let expected_blocks = (x_shape[axis] + block_size - 1) / block_size
+    for d in 0..x_shape.len() {
+        if d == axis {
+            if ps[d] != expected_blocks { fail .IncompatibleShapes }
+        } else if ps[d] != x_shape[d] && ps[d] != 1 {
+            fail .IncompatibleShapes
+        }
+    }
+    let rep = g.repeat_interleave(param, block_size, axis)?
+    if expected_blocks * block_size > x_shape[axis] {
+        g.narrow(rep, axis, 0, x_shape[axis])?
+    } else {
+        rep
+    }
+}
+
 priv fn onnx_import_quantize_linear(
     mut g: Graph,
     node: OnnxNodeProto,
@@ -321,8 +346,55 @@ priv fn onnx_import_quantize_linear(
     let .Some(target_dt) = onnx_dtype_to_heme(out_onnx_dt) else { fail .UnsupportedDType }
     if !(target_dt is .I8 | .U8 | .F8E4M3 | .F8E5M2) { fail .UnsupportedDType }
 
-    let ax = onnx_resolve_qparam_axis(g, x, y_scale, node.attrs)?
-    (g.quantize_linear(x, y_scale, zp_opt, target_dt, ax)?, out_onnx_dt)
+    let block_size_i = onnx_attr_i64(node.attrs, "block_size", 0i64)?
+    if block_size_i < 0i64 { fail .InvalidHyperparameter }
+    let saturate = onnx_attr_i64(node.attrs, "saturate", 1i64)? != 0i64
+
+    let xs = g.shape(x)?.to_vec()
+    let (eff_scale, eff_zp, ax): (Node, Option<Node>, u64) = if block_size_i > 0i64 {
+        let bs = block_size_i.to_u64()
+        let b_ax = onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", 1i64)?, xs.len())?
+        let sc_exp = onnx_expand_blocked_qparam(mut g, y_scale, xs.view_of(), b_ax, bs)?
+        let zp_exp: Option<Node> = if zp_opt is .Some(zp_n) {
+            .Some(onnx_expand_blocked_qparam(mut g, zp_n, xs.view_of(), b_ax, bs)?)
+        } else {
+            .None
+        }
+        (sc_exp, zp_exp, b_ax)
+    } else {
+        (y_scale, zp_opt, onnx_resolve_qparam_axis(g, x, y_scale, node.attrs)?)
+    }
+
+    if target_dt is .F8E4M3 | .F8E5M2 {
+        if eff_zp is .Some(zp) {
+            if !onnx_qparam_shapes_compatible(g.shape(eff_scale)?, g.shape(zp)?) {
+                fail .IncompatibleShapes
+            }
+        }
+        let sc = onnx_broadcast_quant_param(mut g, eff_scale, xs.view_of(), ax)?
+        let scaled = g.div(x, sc)?
+        let shifted = if eff_zp is .Some(zp) {
+            g.add(scaled, onnx_broadcast_quant_param(mut g, zp, xs.view_of(), ax)?)?
+        } else {
+            scaled
+        }
+        let pre_cast = if saturate {
+            let max_fp8: f32 = if target_dt is .F8E4M3 { 448.0 } else { 57344.0 }
+            g.clamp(shifted, -max_fp8, max_fp8)?
+        } else if target_dt is .F8E5M2 {
+            // Non-saturating FP8 E5M2 maps overflow (> 57344) to +/- Inf.
+            let ovf = g.gt(g.abs(shifted)?, g.scalar(57344.0))?
+            let inf_signed = g.mul(g.sign(shifted)?, g.scalar(std.f32.INFINITY))?
+            g.select(ovf, inf_signed, shifted)?
+        } else {
+            // Non-saturating FP8 E4M3FN maps overflow (> 448) to NaN.
+            let ovf = g.gt(g.abs(shifted)?, g.scalar(448.0))?
+            g.select(ovf, g.scalar(std.f32.NAN), shifted)?
+        }
+        return (g.cast(pre_cast, target_dt)?, out_onnx_dt)
+    }
+
+    (g.quantize_linear(x, eff_scale, eff_zp, target_dt, ax)?, out_onnx_dt)
 }
 
 priv fn onnx_import_dequantize_linear(
@@ -336,8 +408,24 @@ priv fn onnx_import_dequantize_linear(
     let x_scale = onnx_req_input(env, node.inputs, 1)?
     let zp_opt = onnx_opt_input(env, node.inputs, 2)?
 
-    let ax = onnx_resolve_qparam_axis(g, x, x_scale, node.attrs)?
-    let out = g.dequantize_linear(x, x_scale, zp_opt, ax)?
+    let block_size_i = onnx_attr_i64(node.attrs, "block_size", 0i64)?
+    if block_size_i < 0i64 { fail .InvalidHyperparameter }
+    let xs = g.shape(x)?.to_vec()
+    let (eff_scale, eff_zp, ax): (Node, Option<Node>, u64) = if block_size_i > 0i64 {
+        let bs = block_size_i.to_u64()
+        let b_ax = onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", 1i64)?, xs.len())?
+        let sc_exp = onnx_expand_blocked_qparam(mut g, x_scale, xs.view_of(), b_ax, bs)?
+        let zp_exp: Option<Node> = if zp_opt is .Some(zp_n) {
+            .Some(onnx_expand_blocked_qparam(mut g, zp_n, xs.view_of(), b_ax, bs)?)
+        } else {
+            .None
+        }
+        (sc_exp, zp_exp, b_ax)
+    } else {
+        (x_scale, zp_opt, onnx_resolve_qparam_axis(g, x, x_scale, node.attrs)?)
+    }
+
+    let out = g.dequantize_linear(x, eff_scale, eff_zp, ax)?
     let sc_dt = onnx_resolve_node_dtype(g, val_dtypes, node.inputs[1], x_scale)?
     (out, sc_dt)
 }
@@ -1327,13 +1415,190 @@ priv fn onnx_emit_quantized_leaf(
     q: QuantizedTensor,
     preferred: str,
     weight_dtype: Option<DType>,
+    opset_version: i64,
 ) -> (str, i64) {
     let out = onnx_claim_name(mut st, preferred, "qweight")
-    if q.is_blockwise() {
-        let dt = weight_dtype ?? .F32
-        let tt = TypedTensor.from_tensor(q.dequantize(), dt)
-        st.initializers.push(onnx_typed_tensor_proto(out, tt))
-        return (move out, onnx_heme_to_dtype(dt))
+    if q.block_storage is .Some(bst) {
+        // Export blockwise quantized weights WITHOUT dequantizing to dense floats!
+        let _ = weight_dtype
+        let in_f = bst.in_features
+        let out_f = bst.out_features
+        let n = in_f * out_f
+        let q_shape: Vec<i64> = [d.to_i64() for d in q.shape()]
+
+        if bst.mode is .Int8PerChannel {
+            let q_name = onnx_fresh_name(mut st, "${out}_q")
+            let sc_name = onnx_fresh_name(mut st, "${out}_scale")
+            let zp_name = onnx_fresh_name(mut st, "${out}_zp")
+            st.initializers.push(onnx_raw_tensor_proto(
+                q_name, q_shape, ONNX_DTYPE_INT8, bst.packed_data.clone(),
+            ))
+            st.initializers.push(onnx_f32_tensor_proto(
+                sc_name, [out_f], bst.block_scales.view_of(),
+            ))
+            st.initializers.push(onnx_raw_tensor_proto(
+                zp_name, [out_f.to_i64()], ONNX_DTYPE_INT8, Vec.filled(out_f, 0u8),
+            ))
+            onnx_push_op(
+                mut st, "DequantizeLinear", [q_name, sc_name, zp_name], [onnx_attr_int("axis", 1i64)], out.clone(),
+            )
+            return (move out, ONNX_DTYPE_FLOAT)
+        }
+
+        let bsize = bst.block_size
+        let n_blocks = (n + bsize - 1) / bsize
+        let padded_n = n_blocks * bsize
+
+        // Reconstruct block scales (1D [n_blocks]) in-graph for double-quantized NF4, or direct initializer.
+        let scales_1d: str = if bst.mode is .Nf4DoubleQuant {
+            let qs_name = onnx_fresh_name(mut st, "${out}_qsc")
+            let s2_name = onnx_fresh_name(mut st, "${out}_s2")
+            let o2_name = onnx_fresh_name(mut st, "${out}_o2")
+            let n_grps = bst.second_scales.len()
+            let grp_sz = bst.scale_group_size
+            st.initializers.push(onnx_raw_tensor_proto(
+                qs_name, [n_blocks.to_i64()], ONNX_DTYPE_UINT8, bst.quant_scales.clone(),
+            ))
+            st.initializers.push(onnx_f32_tensor_proto(
+                s2_name, [n_grps, 1], bst.second_scales.view_of(),
+            ))
+            st.initializers.push(onnx_f32_tensor_proto(
+                o2_name, [n_grps, 1], bst.second_offsets.view_of(),
+            ))
+            let qsf = onnx_emit_cast(mut st, qs_name, ONNX_DTYPE_FLOAT)
+            let qsf_pad = if n_grps * grp_sz > n_blocks {
+                let extra = n_grps * grp_sz - n_blocks
+                let zpad = onnx_emit_const_f32(mut st, [extra], Vec.filled(extra, 0.0f32))
+                onnx_push_fresh(mut st, "_dq_p", "Concat", [qsf, zpad], [onnx_attr_int("axis", 0i64)])
+            } else {
+                qsf
+            }
+            let qsf_2d = onnx_emit_reshape_i64(
+                mut st, qsf_pad, [n_grps.to_i64(), grp_sz.to_i64()], onnx_fresh_name(mut st, "_dq_r"),
+            )
+            let sc_2d = onnx_push_fresh(
+                mut st, "_dq_add", "Add",
+                [o2_name, onnx_push_fresh(mut st, "_dq_mul", "Mul", [qsf_2d, s2_name], [])],
+                [],
+            )
+            let sc_flat = onnx_emit_reshape_i64(
+                mut st, sc_2d, [(n_grps * grp_sz).to_i64()], onnx_fresh_name(mut st, "_dq_fl"),
+            )
+            if n_grps * grp_sz > n_blocks {
+                let s0 = onnx_emit_const_i64(mut st, [1i64], [0i64])
+                let e0 = onnx_emit_const_i64(mut st, [1i64], [n_blocks.to_i64()])
+                let a0 = onnx_emit_const_i64(mut st, [1i64], [0i64])
+                onnx_push_fresh(mut st, "_dq_sl", "Slice", [sc_flat, s0, e0, a0], [])
+            } else {
+                sc_flat
+            }
+        } else {
+            let sc_name = onnx_fresh_name(mut st, "${out}_bscales")
+            st.initializers.push(onnx_f32_tensor_proto(
+                sc_name, [n_blocks], bst.block_scales.view_of(),
+            ))
+            sc_name
+        }
+
+        if bst.mode is .Nf4Blockwise | .Nf4DoubleQuant {
+            // Store packed 4-bit NF4 indices as compact U8 (1 B/elem) + 16-entry NF4_TABLE.
+            let idx_bytes: Vec<u8> = Vec.with_capacity(padded_n)
+            let raw = bst.packed_data.view_of()
+            for idx in 0..n { idx_bytes.push_byte(q_read_nibble(raw, idx)) }
+            for _ in n..padded_n { idx_bytes.push_byte(0u8) }
+            let idx_name = onnx_fresh_name(mut st, "${out}_nf4_idx")
+            st.initializers.push(onnx_raw_tensor_proto(
+                idx_name, [padded_n.to_i64()], ONNX_DTYPE_UINT8, move idx_bytes,
+            ))
+            let lut = onnx_emit_const_f32(mut st, [16], NF4_TABLE)
+            let idx_i64 = onnx_emit_cast(mut st, idx_name, ONNX_DTYPE_INT64)
+            let vals_1d = onnx_push_fresh(mut st, "_nf4_g", "Gather", [lut, idx_i64], [onnx_attr_int("axis", 0i64)])
+            let vals_2d = onnx_emit_reshape_i64(
+                mut st, vals_1d, [n_blocks.to_i64(), bsize.to_i64()], onnx_fresh_name(mut st, "_nf4_r"),
+            )
+            let sc_2d = onnx_emit_reshape_i64(
+                mut st, scales_1d, [n_blocks.to_i64(), 1i64], onnx_fresh_name(mut st, "_nf4_sc"),
+            )
+            let scaled = onnx_push_fresh(mut st, "_nf4_m", "Mul", [vals_2d, sc_2d], [])
+            let flat = onnx_emit_reshape_i64(
+                mut st, scaled, [padded_n.to_i64()], onnx_fresh_name(mut st, "_nf4_fl"),
+            )
+            let trimmed = if padded_n > n {
+                let s0 = onnx_emit_const_i64(mut st, [1i64], [0i64])
+                let e0 = onnx_emit_const_i64(mut st, [1i64], [n.to_i64()])
+                let a0 = onnx_emit_const_i64(mut st, [1i64], [0i64])
+                onnx_push_fresh(mut st, "_nf4_sl", "Slice", [flat, s0, e0, a0], [])
+            } else {
+                flat
+            }
+            let _ = onnx_emit_reshape_i64(mut st, trimmed, q_shape.view_of(), out.clone())
+            return (move out, ONNX_DTYPE_FLOAT)
+        }
+
+        // Int8Blockwise / Int8Symmetric / Int4Blockwise / Int4Symmetric:
+        // When opset >= 21 and block_size evenly divides out_features (2D), emit native opset-21
+        // blockwise DequantizeLinear(block_size=bsize)!
+        let is_4bit = bst.mode is .Int4Blockwise | .Int4Symmetric
+        if opset_version >= 21i64 && q_shape.len() == 2 && out_f % bsize == 0 {
+            let q_name = onnx_fresh_name(mut st, "${out}_bq")
+            let sc_name = onnx_fresh_name(mut st, "${out}_bsc")
+            let blocks_per_row = out_f / bsize
+            if is_4bit {
+                st.initializers.push(onnx_raw_tensor_proto(
+                    q_name, q_shape, ONNX_DTYPE_INT4, bst.packed_data.clone(),
+                ))
+            } else {
+                st.initializers.push(onnx_raw_tensor_proto(
+                    q_name, q_shape, ONNX_DTYPE_INT8, bst.packed_data.clone(),
+                ))
+            }
+            st.initializers.push(onnx_f32_tensor_proto(
+                sc_name, [in_f, blocks_per_row], bst.block_scales.view_of(),
+            ))
+            onnx_push_op(
+                mut st,
+                "DequantizeLinear",
+                [q_name, sc_name],
+                [onnx_attr_int("axis", 1i64), onnx_attr_int("block_size", bsize.to_i64())],
+                out.clone(),
+            )
+            return (move out, ONNX_DTYPE_FLOAT)
+        }
+
+        // Opset 18 (or non-divisible block_size): store compact INT8 codes + F32 block scales,
+        // dequantizing in-graph via Cast -> Reshape([n_blocks, bsize]) -> Mul(scales) -> Reshape.
+        let q_bytes: Vec<u8> = Vec.with_capacity(padded_n)
+        if is_4bit {
+            let raw = bst.packed_data.view_of()
+            for idx in 0..n {
+                q_bytes.push_byte(q_sign_extend_i4(q_read_nibble(raw, idx)).to_i8().to_u8())
+            }
+        } else {
+            q_bytes.push_bytes(bst.packed_data.view_of())
+        }
+        for _ in n..padded_n { q_bytes.push_byte(0u8) }
+        let q_name = onnx_fresh_name(mut st, "${out}_bq")
+        st.initializers.push(onnx_raw_tensor_proto(
+            q_name, [n_blocks.to_i64(), bsize.to_i64()], ONNX_DTYPE_INT8, move q_bytes,
+        ))
+        let qf = onnx_emit_cast(mut st, q_name, ONNX_DTYPE_FLOAT)
+        let sc_2d = onnx_emit_reshape_i64(
+            mut st, scales_1d, [n_blocks.to_i64(), 1i64], onnx_fresh_name(mut st, "_bq_sc"),
+        )
+        let scaled = onnx_push_fresh(mut st, "_bq_m", "Mul", [qf, sc_2d], [])
+        let flat = onnx_emit_reshape_i64(
+            mut st, scaled, [padded_n.to_i64()], onnx_fresh_name(mut st, "_bq_fl"),
+        )
+        let trimmed = if padded_n > n {
+            let s0 = onnx_emit_const_i64(mut st, [1i64], [0i64])
+            let e0 = onnx_emit_const_i64(mut st, [1i64], [n.to_i64()])
+            let a0 = onnx_emit_const_i64(mut st, [1i64], [0i64])
+            onnx_push_fresh(mut st, "_bq_sl", "Slice", [flat, s0, e0, a0], [])
+        } else {
+            flat
+        }
+        let _ = onnx_emit_reshape_i64(mut st, trimmed, q_shape.view_of(), out.clone())
+        return (move out, ONNX_DTYPE_FLOAT)
     }
 
     let q_onnx_dt: i64 = if q.bits() == 4u8 || q.is_signed() {

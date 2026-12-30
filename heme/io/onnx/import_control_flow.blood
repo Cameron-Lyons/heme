@@ -1,0 +1,1548 @@
+/// ONNX external data resolution, `ModelProto.functions` inlining, `ModelProto.training_info`
+/// import, control-flow subgraph import (`If`, `Loop`, `Scan`), and dynamic symbolic graph import
+/// (`import_onnx_symbolic`).
+namespace heme
+
+// --- Public Types for Training Info & Symbolic Graph Import ---
+
+/// Decoded ONNX `TrainingInfoProto` entry containing optional initialization graph, executable
+/// training-step algorithm graph, and parameter binding pairs.
+pub struct ImportedTrainingInfo {
+    /// Optional weight-initialization graph (`TrainingInfoProto.initialization`).
+    pub initialization: Option<ImportedGraph>
+    /// Executable training-step algorithm graph (`TrainingInfoProto.algorithm`).
+    pub algorithm: ImportedGraph
+    /// `(initializer_name, init_output_name)` pairs from `initialization_binding`.
+    pub initialization_binding: Vec<(str, str)>
+    /// `(initializer_name, algorithm_output_name)` pairs from `update_binding`.
+    pub update_binding: Vec<(str, str)>
+}
+
+/// Symbolic Heme computation graph imported from an ONNX `ModelProto` preserving symbolic
+/// (`dim_param`) input dimensions without forcing static shapes at import time.
+pub struct ImportedSymbolicGraph {
+    /// Validated `SymbolicGraph` ready to `.bind(env)` or execute via `ShapeBucketCache`.
+    pub graph: SymbolicGraph
+    /// Ordered `(input_name, SymNode)` pairs matching ONNX graph runtime inputs.
+    pub inputs: Vec<(str, SymNode)>
+    /// Ordered `(output_name, SymNode)` pairs matching ONNX graph outputs.
+    pub outputs: Vec<(str, SymNode)>
+    /// Distinct symbolic dimension names referenced across the graph's inputs.
+    pub symbols: Vec<str>
+}
+
+// --- External Data Path Validation & Resolution ---
+
+priv fn onnx_validate_external_location(loc: str) fails { Error } {
+    if loc.is_empty() { fail .BadFormat }
+    if loc.byte(0) == 47u8 { fail .BadFormat } // leading '/'
+    let n = loc.len()
+    let seg_start: u64 = 0
+    for i in 0..n {
+        let b = loc.byte(i)
+        if b == 0u8 || b == 92u8 { fail .BadFormat } // NUL or '\'
+        if b == 47u8 {
+            if i == seg_start + 2 && loc.byte(seg_start) == 46u8 && loc.byte(seg_start + 1) == 46u8 {
+                fail .BadFormat
+            }
+            seg_start = i + 1
+        }
+    }
+    if n == seg_start + 2 && loc.byte(seg_start) == 46u8 && loc.byte(seg_start + 1) == 46u8 {
+        fail .BadFormat
+    }
+}
+
+priv fn onnx_parse_u64_decimal(s: str) -> u64 fails { Error } {
+    if s.is_empty() { fail .BadFormat }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { fail .BadFormat }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10 { fail .ShapeOverflow }
+        acc = acc * 10 + d
+    }
+    acc
+}
+
+priv fn onnx_extract_ext_meta(tp: OnnxTensorProto) -> (str, u64, Option<u64>) fails { Error } {
+    let loc = ""
+    let offset: u64 = 0
+    let length: Option<u64> = .None
+    for kv in tp.external_data {
+        if kv.0 == "location" {
+            loc = kv.1.clone()
+        } else if kv.0 == "offset" {
+            offset = onnx_parse_u64_decimal(kv.1)?
+        } else if kv.0 == "length" {
+            length = .Some(onnx_parse_u64_decimal(kv.1)?)
+        }
+    }
+    onnx_validate_external_location(loc)?
+    (move loc, offset, length)
+}
+
+priv fn onnx_resolve_tp_from_sources<S: ByteRangeSource>(
+    mut tp: OnnxTensorProto,
+    mut sources: [(str, S)],
+    limits: IoParserLimits,
+) fails { Error } {
+    if tp.data_location != ONNX_DATA_LOCATION_EXTERNAL && tp.external_data.is_empty() { return }
+    let (loc, offset, len_opt) = onnx_extract_ext_meta(tp)?
+    let found_idx: Option<u64> = .None
+    for i in 0..sources.len() {
+        if sources[i].0 == loc {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(sidx) = found_idx else { fail .BadFormat }
+    let total_opt = sources[sidx].1.total_len()
+    let read_len: u64 = match len_opt {
+        .Some(l) => {
+            if total_opt is .Some(total_len) {
+                if offset > total_len || l > total_len - offset { fail .BadFormat }
+            }
+            l
+        }
+        .None => {
+            let .Some(total_len) = total_opt else { fail .BadFormat }
+            if offset > total_len { fail .BadFormat }
+            total_len - offset
+        }
+    }
+    limits.check_tensor_bytes(read_len)?
+    let buf: Vec<u8> = Vec.with_capacity(read_len)
+    let cur_off = offset
+    while buf.len() < read_len {
+        let want = read_len - buf.len()
+        let chunk = sources[sidx].1.read_range(cur_off, want)?
+        if chunk.is_empty() { fail .BadFormat }
+        let take = std.num.min(chunk.len(), want)
+        buf.push_bytes(chunk.view_of()[0..take])
+        cur_off += take
+    }
+    tp.raw_data = move buf
+    tp.data_location = ONNX_DATA_LOCATION_DEFAULT
+    tp.external_data.clear()
+}
+
+priv fn onnx_resolve_attr_from_sources<S: ByteRangeSource>(
+    mut attr: OnnxAttr,
+    mut sources: [(str, S)],
+    limits: IoParserLimits,
+    depth: u64,
+) fails { Error } {
+    limits.check_depth(depth)?
+    match attr.value {
+        .Tensor(tp) => {
+            let owned = tp.clone()
+            onnx_resolve_tp_from_sources(mut owned, mut sources, limits)?
+            attr.value = .Tensor(move owned)
+        }
+        .Tensors(ts) => {
+            let out: Vec<OnnxTensorProto> = Vec.with_capacity(ts.len())
+            for tp in ts {
+                let owned = tp.clone()
+                onnx_resolve_tp_from_sources(mut owned, mut sources, limits)?
+                out.push(move owned)
+            }
+            attr.value = .Tensors(move out)
+        }
+        .SparseTensor(sp) => {
+            let owned = sp.clone()
+            onnx_resolve_tp_from_sources(mut owned.values, mut sources, limits)?
+            onnx_resolve_tp_from_sources(mut owned.indices, mut sources, limits)?
+            attr.value = .SparseTensor(move owned)
+        }
+        .SparseTensors(sps) => {
+            let out: Vec<OnnxSparseTensorProto> = Vec.with_capacity(sps.len())
+            for sp in sps {
+                let owned = sp.clone()
+                onnx_resolve_tp_from_sources(mut owned.values, mut sources, limits)?
+                onnx_resolve_tp_from_sources(mut owned.indices, mut sources, limits)?
+                out.push(move owned)
+            }
+            attr.value = .SparseTensors(move out)
+        }
+        .Graph(gp) => {
+            let owned = gp.clone()
+            onnx_resolve_graph_from_sources(mut owned, mut sources, limits, depth + 1)?
+            attr.value = .Graph(move owned)
+        }
+        .Graphs(gs) => {
+            let out: Vec<OnnxGraphProto> = Vec.with_capacity(gs.len())
+            for gp in gs {
+                let owned = gp.clone()
+                onnx_resolve_graph_from_sources(mut owned, mut sources, limits, depth + 1)?
+                out.push(move owned)
+            }
+            attr.value = .Graphs(move out)
+        }
+        _ => {}
+    }
+}
+
+priv fn onnx_resolve_graph_from_sources<S: ByteRangeSource>(
+    mut gp: OnnxGraphProto,
+    mut sources: [(str, S)],
+    limits: IoParserLimits,
+    depth: u64,
+) fails { Error } {
+    limits.check_depth(depth)?
+    for i in 0..gp.initializers.len() {
+        onnx_resolve_tp_from_sources(mut gp.initializers[i], mut sources, limits)?
+    }
+    for i in 0..gp.sparse_initializers.len() {
+        onnx_resolve_tp_from_sources(mut gp.sparse_initializers[i].values, mut sources, limits)?
+        onnx_resolve_tp_from_sources(mut gp.sparse_initializers[i].indices, mut sources, limits)?
+    }
+    for i in 0..gp.nodes.len() {
+        for j in 0..gp.nodes[i].attrs.len() {
+            onnx_resolve_attr_from_sources(mut gp.nodes[i].attrs[j], mut sources, limits, depth)?
+        }
+    }
+}
+
+priv fn onnx_resolve_model_from_sources<S: ByteRangeSource>(
+    mut model: OnnxModelProto,
+    mut sources: [(str, S)],
+    limits: IoParserLimits,
+) fails { Error } {
+    if model.has_graph {
+        onnx_resolve_graph_from_sources(mut model.graph, mut sources, limits, 0)?
+    }
+    for fi in 0..model.functions.len() {
+        for ni in 0..model.functions[fi].nodes.len() {
+            for ai in 0..model.functions[fi].nodes[ni].attrs.len() {
+                onnx_resolve_attr_from_sources(
+                    mut model.functions[fi].nodes[ni].attrs[ai], mut sources, limits, 0,
+                )?
+            }
+        }
+    }
+}
+
+// --- SparseTensorProto Materialization ---
+
+priv fn onnx_materialize_sparse_tensor(
+    sp: OnnxSparseTensorProto,
+    limits: IoParserLimits,
+) -> (str, Tensor) fails { Error } {
+    let shape: Vec<u64> = Vec.with_capacity(sp.dims.len())
+    for d in sp.dims {
+        if d <= 0i64 { fail .BadFormat }
+        shape.push(d.to_u64())
+    }
+    let total = elements(shape.view_of())?
+    limits.check_static_elems(total)?
+    let out = Vec.filled(total, 0.0f32)
+    let vals_t = onnx_tp_to_f32_tensor(sp.values)?
+    let idx_i64 = onnx_tp_to_i64_vec(sp.indices)?
+    let (idx_shape, idx_zero) = onnx_tp_shape(sp.indices)?
+    let nnz = vals_t.numel()
+    if !idx_zero && nnz > 0 {
+        if idx_shape.len() == 1 {
+            if idx_i64.len() != nnz { fail .BadFormat }
+            for k in 0..nnz {
+                let pos = idx_i64[k]
+                if pos < 0i64 || pos.to_u64() >= total { fail .BadFormat }
+                out[pos.to_u64()] = vals_t.data()[k]
+            }
+        } else if idx_shape.len() == 2 {
+            let rank = shape.len()
+            if idx_shape[0] != nnz || idx_shape[1] != rank { fail .BadFormat }
+            for k in 0..nnz {
+                let flat: u64 = 0
+                for d in 0..rank {
+                    let coord = idx_i64[k * rank + d]
+                    if coord < 0i64 || coord.to_u64() >= shape[d] { fail .BadFormat }
+                    flat = flat * shape[d] + coord.to_u64()
+                }
+                out[flat] = vals_t.data()[k]
+            }
+        } else {
+            fail .BadFormat
+        }
+    }
+    (sp.values.name.clone(), Tensor.from_vec(shape, move out)?)
+}
+
+// --- ModelProto.functions Inlining ---
+
+priv fn onnx_find_function(
+    functions: [OnnxFunctionProto],
+    domain: str,
+    op_type: str,
+) -> Option<u64> {
+    for i in 0..functions.len() {
+        let fd = functions[i].domain
+        let same_dom = fd == domain
+            || ((fd.is_empty() || fd == "ai.onnx") && (domain.is_empty() || domain == "ai.onnx"))
+        if same_dom && functions[i].name == op_type { return .Some(i) }
+    }
+    .None
+}
+
+priv fn onnx_inline_node_attrs(
+    fn_node_attrs: [OnnxAttr],
+    call_attrs: [OnnxAttr],
+    fn_defaults: [OnnxAttr],
+) -> Vec<OnnxAttr> {
+    let out: Vec<OnnxAttr> = Vec.with_capacity(fn_node_attrs.len())
+    for a in fn_node_attrs {
+        if a.ref_attr_name.is_empty() {
+            out.push(a.clone())
+        } else {
+            let resolved: Option<OnnxAttrValue> = .None
+            for ca in call_attrs {
+                if ca.name == a.ref_attr_name {
+                    resolved = .Some(ca.value.clone())
+                    break
+                }
+            }
+            if resolved.is_none() {
+                for da in fn_defaults {
+                    if da.name == a.ref_attr_name {
+                        resolved = .Some(da.value.clone())
+                        break
+                    }
+                }
+            }
+            if resolved is .Some(val) {
+                out.push(OnnxAttr { name: a.name.clone(), value: move val })
+            }
+        }
+    }
+    out
+}
+
+priv fn onnx_inline_functions_in_graph(
+    mut gp: OnnxGraphProto,
+    functions: [OnnxFunctionProto],
+    limits: IoParserLimits,
+    mut inline_id: u64,
+    depth: u64,
+) fails { Error } {
+    if functions.is_empty() { return }
+    limits.check_depth(depth)?
+
+    let new_nodes: Vec<OnnxNodeProto> = Vec.with_capacity(gp.nodes.len())
+    for nd in gp.nodes {
+        if onnx_find_function(functions, nd.domain, nd.op_type) is .Some(fidx) {
+            let fp = functions[fidx]
+            if nd.inputs.len() > fp.inputs.len() || nd.outputs.len() > fp.outputs.len() {
+                fail .BadFormat
+            }
+            let prefix = "__fn${inline_id}_"
+            inline_id += 1
+
+            let rename: Map<str, str> = []
+            for k in 0..fp.inputs.len() {
+                let actual = if k < nd.inputs.len() { nd.inputs[k].clone() } else { "" }
+                rename.insert(fp.inputs[k].clone(), move actual)
+            }
+            for k in 0..fp.outputs.len() {
+                let actual = if k < nd.outputs.len() { nd.outputs[k].clone() } else { "" }
+                rename.insert(fp.outputs[k].clone(), move actual)
+            }
+
+            let expanded: Vec<OnnxNodeProto> = Vec.with_capacity(fp.nodes.len())
+            for fnd in fp.nodes {
+                let ins: Vec<str> = Vec.with_capacity(fnd.inputs.len())
+                for inp in fnd.inputs {
+                    if inp.is_empty() {
+                        ins.push("")
+                    } else if rename.get_cloned(inp) is .Some(mapped) {
+                        ins.push(move mapped)
+                    } else {
+                        ins.push("${prefix}${inp}")
+                    }
+                }
+                let outs: Vec<str> = Vec.with_capacity(fnd.outputs.len())
+                for outp in fnd.outputs {
+                    if outp.is_empty() {
+                        outs.push("")
+                    } else if rename.get_cloned(outp) is .Some(mapped) {
+                        outs.push(move mapped)
+                    } else {
+                        outs.push("${prefix}${outp}")
+                    }
+                }
+                let resolved_attrs = onnx_inline_node_attrs(
+                    fnd.attrs.view_of(), nd.attrs.view_of(), fp.attribute_protos.view_of(),
+                )
+                expanded.push(OnnxNodeProto {
+                    inputs: move ins,
+                    outputs: move outs,
+                    name: if fnd.name.is_empty() { "" } else { "${prefix}${fnd.name}" },
+                    op_type: fnd.op_type.clone(),
+                    attrs: move resolved_attrs,
+                    domain: fnd.domain.clone(),
+                })
+            }
+
+            // Recursively expand nested function calls inside the inlined body.
+            let sub_gp = OnnxGraphProto {
+                name: "",
+                nodes: move expanded,
+                initializers: [],
+                inputs: [],
+                outputs: [],
+            }
+            onnx_inline_functions_in_graph(mut sub_gp, functions, limits, mut inline_id, depth + 1)?
+            for sub_nd in sub_gp.nodes { new_nodes.push(sub_nd.clone()) }
+        } else {
+            let owned_nd = nd.clone()
+            for ai in 0..owned_nd.attrs.len() {
+                match owned_nd.attrs[ai].value {
+                    .Graph(sub_g) => {
+                        let sub_owned = sub_g.clone()
+                        onnx_inline_functions_in_graph(
+                            mut sub_owned, functions, limits, mut inline_id, depth + 1,
+                        )?
+                        owned_nd.attrs[ai].value = .Graph(move sub_owned)
+                    }
+                    .Graphs(sub_gs) => {
+                        let out_gs: Vec<OnnxGraphProto> = Vec.with_capacity(sub_gs.len())
+                        for sg in sub_gs {
+                            let sub_owned = sg.clone()
+                            onnx_inline_functions_in_graph(
+                                mut sub_owned, functions, limits, mut inline_id, depth + 1,
+                            )?
+                            out_gs.push(move sub_owned)
+                        }
+                        owned_nd.attrs[ai].value = .Graphs(move out_gs)
+                    }
+                    _ => {}
+                }
+            }
+            new_nodes.push(move owned_nd)
+        }
+    }
+    gp.nodes = move new_nodes
+}
+
+// --- Subgraph Execution Helper for Control-Flow Ops (`If`, `Loop`, `Scan`) ---
+
+priv fn onnx_run_subgraph_nodes(
+    mut g: Graph,
+    sub: OnnxGraphProto,
+    outer_env: Map<str, Node>,
+    outer_const_i64: Map<str, Vec<i64>>,
+    outer_const_f32: Map<str, Tensor>,
+    outer_bool_vals: Set<str>,
+    outer_val_dtypes: Map<str, i64>,
+    bound_inputs: [(str, Node, i64, bool)],
+    opset_version: i64,
+    limits: IoParserLimits,
+    depth: u64,
+) -> (Vec<Node>, Vec<i64>, Vec<bool>) fails { Error } {
+    limits.check_depth(depth)?
+    let env = outer_env.clone()
+    let const_i64 = outer_const_i64.clone()
+    let const_f32 = outer_const_f32.clone()
+    let bool_vals = outer_bool_vals.clone()
+    let val_dtypes = outer_val_dtypes.clone()
+    let defined: Set<str> = Set.new()
+
+    for bi in bound_inputs {
+        if !bi.0.is_empty() {
+            env.insert(bi.0.clone(), bi.1)
+            val_dtypes.insert(bi.0.clone(), bi.2)
+            if bi.3 { let _ = bool_vals.insert(bi.0.clone()) }
+            let _ = defined.insert(bi.0.clone())
+        }
+    }
+
+    for tp in sub.initializers {
+        if tp.name.is_empty() { fail .BadFormat }
+        let _ = defined.insert(tp.name.clone())
+        val_dtypes.insert(tp.name.clone(), tp.data_type)
+        if tp.data_type == ONNX_DTYPE_BOOL { let _ = bool_vals.insert(tp.name.clone()) }
+        if onnx_is_int_dtype(tp.data_type) {
+            const_i64.insert(tp.name.clone(), onnx_tp_to_i64_vec(tp)?)
+        }
+        let (_, has_zero) = onnx_tp_shape(tp)?
+        if !has_zero {
+            let tt = onnx_tp_to_typed_tensor(tp)?
+            const_f32.insert(tp.name.clone(), tt.to_tensor())
+            let cnode = if tp.data_type != ONNX_DTYPE_FLOAT
+                && onnx_dtype_to_heme(tp.data_type).is_some()
+            {
+                g.typed_constant(move tt)
+            } else {
+                g.constant(tt.to_tensor())
+            }
+            env.insert(tp.name.clone(), cnode)
+        }
+    }
+
+    for sp in sub.sparse_initializers {
+        let (sp_name, sp_t) = onnx_materialize_sparse_tensor(sp, limits)?
+        if !sp_name.is_empty() {
+            let _ = defined.insert(sp_name.clone())
+            val_dtypes.insert(sp_name.clone(), ONNX_DTYPE_FLOAT)
+            const_f32.insert(sp_name.clone(), sp_t.clone())
+            env.insert(sp_name, g.constant(move sp_t))
+        }
+    }
+
+    for nd in sub.nodes {
+        onnx_import_node(
+            mut g,
+            nd,
+            mut env,
+            mut const_i64,
+            mut const_f32,
+            mut bool_vals,
+            mut val_dtypes,
+            mut defined,
+            opset_version,
+            limits,
+            depth,
+        )?
+    }
+
+    let out_nodes: Vec<Node> = Vec.with_capacity(sub.outputs.len())
+    let out_dts: Vec<i64> = Vec.with_capacity(sub.outputs.len())
+    let out_bools: Vec<bool> = Vec.with_capacity(sub.outputs.len())
+    for vo in sub.outputs {
+        let n = onnx_lookup_node(env, vo.name)?
+        let dt = onnx_resolve_node_dtype(g, val_dtypes, vo.name, n)?
+        out_nodes.push(n)
+        out_dts.push(dt)
+        out_bools.push(bool_vals.contains(vo.name))
+    }
+    (move out_nodes, move out_dts, move out_bools)
+}
+
+priv fn onnx_scalar_pred(mut g: Graph, pred: Node) -> Node fails { Error } {
+    let sh = g.shape(pred)?.to_vec()
+    let sc = if sh.is_empty() {
+        pred
+    } else if sh.view_of().eq([1]) {
+        g.reshape(pred, [])?
+    } else {
+        fail .IncompatibleShapes
+    }
+    g.ne(sc, g.scalar(0.0))?
+}
+
+priv fn onnx_import_if(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    mut env: Map<str, Node>,
+    const_i64: Map<str, Vec<i64>>,
+    const_f32: Map<str, Tensor>,
+    mut bool_vals: Set<str>,
+    mut val_dtypes: Map<str, i64>,
+    opset_version: i64,
+    limits: IoParserLimits,
+    depth: u64,
+) fails { Error } {
+    if node.inputs.len() != 1 || node.outputs.is_empty() { fail .BadFormat }
+    let pred_raw = onnx_req_input(env, node.inputs, 0)?
+    let pred = onnx_scalar_pred(mut g, pred_raw)?
+    let .Some(.Graph(then_gp)) = onnx_find_attr(node.attrs, "then_branch") else { fail .BadFormat }
+    let .Some(.Graph(else_gp)) = onnx_find_attr(node.attrs, "else_branch") else { fail .BadFormat }
+    let then_owned = then_gp.clone()
+    let else_owned = else_gp.clone()
+    let outer_env = env.clone()
+    let outer_bools = bool_vals.clone()
+    let outer_dts = val_dtypes.clone()
+
+    let then_dts: Vec<i64> = []
+    let then_bools: Vec<bool> = []
+    let outs = g.cond_many(
+        pred,
+        { mut sg =>
+            let (ns, dts, bs) = onnx_run_subgraph_nodes(
+                mut sg,
+                then_owned,
+                outer_env,
+                const_i64,
+                const_f32,
+                outer_bools,
+                outer_dts,
+                [],
+                opset_version,
+                limits,
+                depth + 1,
+            )?
+            then_dts = move dts
+            then_bools = move bs
+            ns
+        },
+        { mut sg =>
+            let (ns, _, _) = onnx_run_subgraph_nodes(
+                mut sg,
+                else_owned,
+                outer_env,
+                const_i64,
+                const_f32,
+                outer_bools,
+                outer_dts,
+                [],
+                opset_version,
+                limits,
+                depth + 1,
+            )?
+            ns
+        },
+    )?
+    if outs.len() != node.outputs.len() { fail .BadFormat }
+    for k in 0..outs.len() {
+        if !node.outputs[k].is_empty() {
+            env.insert(node.outputs[k].clone(), outs[k])
+            let dt = if k < then_dts.len() { then_dts[k] } else { onnx_heme_to_dtype(g.dtype(outs[k])?) }
+            val_dtypes.insert(node.outputs[k].clone(), dt)
+            if k < then_bools.len() && then_bools[k] {
+                let _ = bool_vals.insert(node.outputs[k].clone())
+            }
+        }
+    }
+}
+
+priv fn onnx_match_vi_shape(mut g: Graph, x: Node, vi: OnnxValueInfo) -> Node fails { Error } {
+    if vi.has_shape && vi.dims.len() == 1 && vi.dims[0] == 1i64 && g.shape(x)?.is_empty() {
+        return g.reshape(x, [1])?
+    }
+    x
+}
+
+priv fn onnx_import_loop(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    mut env: Map<str, Node>,
+    const_i64: Map<str, Vec<i64>>,
+    const_f32: Map<str, Tensor>,
+    mut bool_vals: Set<str>,
+    mut val_dtypes: Map<str, i64>,
+    opset_version: i64,
+    limits: IoParserLimits,
+    depth: u64,
+) fails { Error } {
+    if node.inputs.len() < 2 { fail .BadFormat }
+    let .Some(.Graph(body_gp_ref)) = onnx_find_attr(node.attrs, "body") else { fail .BadFormat }
+    let body_gp = body_gp_ref.clone()
+    let n_states = node.inputs.len() - 2
+    if body_gp.inputs.len() != 2 + n_states { fail .BadFormat }
+    if body_gp.outputs.len() < 1 + n_states { fail .BadFormat }
+    let n_scans = body_gp.outputs.len() - 1 - n_states
+
+    // Resolve max trip count M (static or dynamic runtime limit).
+    let static_m: Option<u64> = .None
+    let runtime_m: Option<Node> = .None
+    if !node.inputs[0].is_empty() {
+        if const_i64.get_view(node.inputs[0]) is .Some(mv) {
+            if mv.len() != 1 || mv[0] < 0i64 { fail .BadFormat }
+            let mu = mv[0].to_u64()
+            limits.check_static_elems(mu)?
+            static_m = .Some(mu)
+        } else {
+            let mn = onnx_req_input(env, node.inputs, 0)?
+            let msh = g.shape(mn)?.to_vec()
+            runtime_m = .Some(if msh.is_empty() { mn } else if msh.view_of().eq([1]) { g.reshape(mn, [])? } else { fail .IncompatibleShapes })
+        }
+    }
+    let max_iters: u64 = match static_m {
+        .Some(m) => m
+        .None => 1024
+    }
+    if n_scans > 0 && static_m.is_none() { fail .UnsupportedOp }
+
+    // Initial condition scalar.
+    let cond_init: Node = if !node.inputs[1].is_empty() {
+        onnx_scalar_pred(mut g, onnx_req_input(env, node.inputs, 1)?)?
+    } else {
+        g.scalar(1.0)
+    }
+
+    let state_inits: Vec<Node> = Vec.with_capacity(n_states)
+    let state_dts: Vec<i64> = Vec.with_capacity(n_states)
+    let state_bools: Vec<bool> = Vec.with_capacity(n_states)
+    for k in 0..n_states {
+        let sn = onnx_req_input(env, node.inputs, 2 + k)?
+        state_inits.push(sn)
+        state_dts.push(onnx_resolve_node_dtype(g, val_dtypes, node.inputs[2 + k], sn)?)
+        state_bools.push(bool_vals.contains(node.inputs[2 + k]))
+    }
+
+    if max_iters == 0 {
+        if n_scans > 0 { fail .EmptyAxis(0) }
+        for k in 0..n_states {
+            if k < node.outputs.len() && !node.outputs[k].is_empty() {
+                env.insert(node.outputs[k].clone(), state_inits[k])
+                val_dtypes.insert(node.outputs[k].clone(), state_dts[k])
+                if state_bools[k] { let _ = bool_vals.insert(node.outputs[k].clone()) }
+            }
+        }
+        return
+    }
+
+    // If loop produces scan outputs, dry-trace the body once on a temp mark to discover scan shapes/dtypes.
+    let scan_inits: Vec<Node> = Vec.with_capacity(n_scans)
+    let scan_dts: Vec<i64> = Vec.with_capacity(n_scans)
+    let scan_bools: Vec<bool> = Vec.with_capacity(n_scans)
+    if n_scans > 0 {
+        let probe_mark = mark_graph(g)
+        let probe_binds: Vec<(str, Node, i64, bool)> = Vec.with_capacity(2 + n_states)
+        let iter_p = onnx_match_vi_shape(mut g, g.scalar(0.0), body_gp.inputs[0])?
+        let cond_p = onnx_match_vi_shape(mut g, cond_init, body_gp.inputs[1])?
+        probe_binds.push((body_gp.inputs[0].name.clone(), iter_p, ONNX_DTYPE_INT64, false))
+        probe_binds.push((body_gp.inputs[1].name.clone(), cond_p, ONNX_DTYPE_BOOL, true))
+        for k in 0..n_states {
+            probe_binds.push((body_gp.inputs[2 + k].name.clone(), state_inits[k], state_dts[k], state_bools[k]))
+        }
+        let (p_outs, p_dts, p_bs) = onnx_run_subgraph_nodes(
+            mut g, body_gp, env, const_i64, const_f32, bool_vals, val_dtypes,
+            probe_binds, opset_version, limits, depth + 1,
+        )?
+        let scan_shapes: Vec<Vec<u64>> = Vec.with_capacity(n_scans)
+        let scan_h_dts: Vec<DType> = Vec.with_capacity(n_scans)
+        for s in 0..n_scans {
+            let so = p_outs[1 + n_states + s]
+            let sh = g.shape(so)?.to_vec()
+            let acc_sh: Vec<u64> = Vec.with_capacity(sh.len() + 1)
+            acc_sh.push(max_iters)
+            for d in sh { acc_sh.push(d) }
+            limits.check_static_elems(elements(acc_sh.view_of())?)?
+            scan_shapes.push(move acc_sh)
+            scan_h_dts.push(g.dtype(so)?)
+            scan_dts.push(p_dts[1 + n_states + s])
+            scan_bools.push(p_bs[1 + n_states + s])
+        }
+        rollback_graph(mut g, probe_mark)
+        for s in 0..n_scans {
+            let z = Tensor.zeros(scan_shapes[s].view_of())?
+            let acc = if scan_h_dts[s] != .F32 {
+                g.typed_constant(TypedTensor.from_tensor(z, scan_h_dts[s]))
+            } else {
+                g.constant(move z)
+            }
+            scan_inits.push(acc)
+        }
+    }
+
+    // State vector for `g.while_loop`: [iter_s, cond_s, state_0..state_{N-1}, scan_acc_0..scan_acc_{K-1}]
+    let init_vec: Vec<Node> = Vec.with_capacity(2 + n_states + n_scans)
+    init_vec.push(g.scalar(0.0))
+    init_vec.push(cond_init)
+    for sn in state_inits { init_vec.push(sn) }
+    for sa in scan_inits { init_vec.push(sa) }
+
+    let outer_env = env.clone()
+    let outer_bools = bool_vals.clone()
+    let outer_dts = val_dtypes.clone()
+
+    let final_states = g.while_loop(
+        init_vec,
+        max_iters,
+        { mut sg, st =>
+            let c = sg.ne(st[1], sg.scalar(0.0))?
+            if runtime_m is .Some(rm) {
+                sg.mul(c, sg.lt(st[0], rm)?)?
+            } else {
+                c
+            }
+        },
+        { mut sg, st =>
+            let iter_in = onnx_match_vi_shape(mut sg, st[0], body_gp.inputs[0])?
+            let cond_in = onnx_match_vi_shape(mut sg, st[1], body_gp.inputs[1])?
+            let binds: Vec<(str, Node, i64, bool)> = Vec.with_capacity(2 + n_states)
+            binds.push((body_gp.inputs[0].name.clone(), iter_in, ONNX_DTYPE_INT64, false))
+            binds.push((body_gp.inputs[1].name.clone(), cond_in, ONNX_DTYPE_BOOL, true))
+            for k in 0..n_states {
+                binds.push((body_gp.inputs[2 + k].name.clone(), st[2 + k], state_dts[k], state_bools[k]))
+            }
+            let (b_outs, _, _) = onnx_run_subgraph_nodes(
+                mut sg, body_gp, outer_env, const_i64, const_f32, outer_bools, outer_dts,
+                binds, opset_version, limits, depth + 1,
+            )?
+            let next_vec: Vec<Node> = Vec.with_capacity(2 + n_states + n_scans)
+            next_vec.push(sg.add(st[0], sg.scalar(1.0))?)
+            next_vec.push(onnx_scalar_pred(mut sg, b_outs[0])?)
+            for k in 0..n_states { next_vec.push(b_outs[1 + k]) }
+            if n_scans > 0 {
+                let idx_1d = sg.reshape(st[0], [1])?
+                for s in 0..n_scans {
+                    let acc = st[2 + n_states + s]
+                    let slice_val = sg.unsqueeze(b_outs[1 + n_states + s], 0)?
+                    next_vec.push(sg.index_add(acc, idx_1d, slice_val, 0)?)
+                }
+            }
+            next_vec
+        },
+    )?
+
+    for k in 0..n_states {
+        if k < node.outputs.len() && !node.outputs[k].is_empty() {
+            env.insert(node.outputs[k].clone(), final_states[2 + k])
+            val_dtypes.insert(node.outputs[k].clone(), state_dts[k])
+            if state_bools[k] { let _ = bool_vals.insert(node.outputs[k].clone()) }
+        }
+    }
+    for s in 0..n_scans {
+        let oi = n_states + s
+        if oi < node.outputs.len() && !node.outputs[oi].is_empty() {
+            env.insert(node.outputs[oi].clone(), final_states[2 + n_states + s])
+            val_dtypes.insert(node.outputs[oi].clone(), scan_dts[s])
+            if scan_bools[s] { let _ = bool_vals.insert(node.outputs[oi].clone()) }
+        }
+    }
+}
+
+priv fn onnx_reverse_axis(mut g: Graph, x: Node, axis: u64, limits: IoParserLimits) -> Node fails { Error } {
+    let dim = g.shape(x)?[axis]
+    limits.check_static_elems(dim)?
+    let rev_idx = Vec.from_fn(dim) { i => (dim - 1 - i).to_i64() }
+    let idx_n = g.index_constant(IndexTensor.from_vec([dim], move rev_idx)?)?
+    g.index_select(x, idx_n, axis)?
+}
+
+priv fn onnx_move_axis(mut g: Graph, x: Node, from_ax: u64, to_ax: u64) -> Node fails { Error } {
+    if from_ax == to_ax { return x }
+    let rank = g.shape(x)?.len()
+    let perm: Vec<u64> = Vec.with_capacity(rank)
+    let others: Vec<u64> = Vec.with_capacity(rank - 1)
+    for d in 0..rank {
+        if d != from_ax { others.push(d) }
+    }
+    let oi: u64 = 0
+    for d in 0..rank {
+        if d == to_ax {
+            perm.push(from_ax)
+        } else {
+            perm.push(others[oi])
+            oi += 1
+        }
+    }
+    g.permute(x, perm.view_of())?
+}
+
+priv fn onnx_import_scan(
+    mut g: Graph,
+    node: OnnxNodeProto,
+    mut env: Map<str, Node>,
+    const_i64: Map<str, Vec<i64>>,
+    const_f32: Map<str, Tensor>,
+    mut bool_vals: Set<str>,
+    mut val_dtypes: Map<str, i64>,
+    opset_version: i64,
+    limits: IoParserLimits,
+    depth: u64,
+) fails { Error } {
+    let .Some(.Graph(body_gp_ref)) = onnx_find_attr(node.attrs, "body") else { fail .BadFormat }
+    let body_gp = body_gp_ref.clone()
+    let .Some(m_i64) = onnx_attr_i64_opt(node.attrs, "num_scan_inputs")? else { fail .BadFormat }
+    if m_i64 <= 0i64 { fail .InvalidHyperparameter }
+    let num_scan_in = m_i64.to_u64()
+    if node.inputs.len() < num_scan_in { fail .BadFormat }
+    let num_states = node.inputs.len() - num_scan_in
+    if body_gp.inputs.len() != node.inputs.len() || body_gp.outputs.len() < num_states {
+        fail .BadFormat
+    }
+    let num_scan_out = body_gp.outputs.len() - num_states
+
+    let in_axes_raw = onnx_attr_ints(node.attrs, "scan_input_axes")? ?? Vec.filled(num_scan_in, 0i64)
+    let in_dirs = onnx_attr_ints(node.attrs, "scan_input_directions")? ?? Vec.filled(num_scan_in, 0i64)
+    let out_axes_raw = onnx_attr_ints(node.attrs, "scan_output_axes")? ?? Vec.filled(num_scan_out, 0i64)
+    let out_dirs = onnx_attr_ints(node.attrs, "scan_output_directions")? ?? Vec.filled(num_scan_out, 0i64)
+    if in_axes_raw.len() != num_scan_in || in_dirs.len() != num_scan_in
+        || out_axes_raw.len() != num_scan_out || out_dirs.len() != num_scan_out
+    {
+        fail .BadFormat
+    }
+
+    let state_inits: Vec<Node> = Vec.with_capacity(num_states)
+    let state_dts: Vec<i64> = Vec.with_capacity(num_states)
+    let state_bools: Vec<bool> = Vec.with_capacity(num_states)
+    for k in 0..num_states {
+        let sn = onnx_req_input(env, node.inputs, k)?
+        state_inits.push(sn)
+        state_dts.push(onnx_resolve_node_dtype(g, val_dtypes, node.inputs[k], sn)?)
+        state_bools.push(bool_vals.contains(node.inputs[k]))
+    }
+
+    let scan_ins: Vec<Node> = Vec.with_capacity(num_scan_in)
+    let scan_in_axes: Vec<u64> = Vec.with_capacity(num_scan_in)
+    let scan_in_dts: Vec<i64> = Vec.with_capacity(num_scan_in)
+    let scan_in_bools: Vec<bool> = Vec.with_capacity(num_scan_in)
+    let seq_len: u64 = 0
+    for m in 0..num_scan_in {
+        let xn = onnx_req_input(env, node.inputs, num_states + m)?
+        let xsh = g.shape(xn)?.to_vec()
+        let ax = onnx_norm_axis(in_axes_raw[m], xsh.len())?
+        if m == 0 {
+            seq_len = xsh[ax]
+        } else if xsh[ax] != seq_len {
+            fail .IncompatibleShapes
+        }
+        scan_ins.push(xn)
+        scan_in_axes.push(ax)
+        scan_in_dts.push(onnx_resolve_node_dtype(g, val_dtypes, node.inputs[num_states + m], xn)?)
+        scan_in_bools.push(bool_vals.contains(node.inputs[num_states + m]))
+    }
+
+    // Native O(1)-IR `Graph.scan` path when 1 state, 1 scan input, 1 scan output.
+    if num_states == 1 && num_scan_in == 1 && num_scan_out == 1 {
+        let xs = if in_dirs[0] != 0i64 {
+            onnx_reverse_axis(mut g, scan_ins[0], scan_in_axes[0], limits)?
+        } else {
+            scan_ins[0]
+        }
+        let outer_env = env.clone()
+        let outer_bools = bool_vals.clone()
+        let outer_dts = val_dtypes.clone()
+        let y_dt = ONNX_DTYPE_FLOAT
+        let y_bool = false
+        let (final_carry, ys_raw) = g.scan(
+            state_inits[0],
+            xs,
+            scan_in_axes[0],
+            { mut sg, carry, x_t =>
+                let binds: Vec<(str, Node, i64, bool)> = [
+                    (body_gp.inputs[0].name.clone(), carry, state_dts[0], state_bools[0]),
+                    (body_gp.inputs[1].name.clone(), x_t, scan_in_dts[0], scan_in_bools[0]),
+                ]
+                let (outs, dts, bs) = onnx_run_subgraph_nodes(
+                    mut sg, body_gp, outer_env, const_i64, const_f32, outer_bools, outer_dts,
+                    binds, opset_version, limits, depth + 1,
+                )?
+                y_dt = dts[1]
+                y_bool = bs[1]
+                (outs[0], outs[1])
+            },
+        )?
+        let ys_rank = g.shape(ys_raw)?.len()
+        let stack_ax = if scan_in_axes[0] <= ys_rank - 1 { scan_in_axes[0] } else { 0 }
+        let ys = if out_dirs[0] != 0i64 {
+            onnx_reverse_axis(mut g, ys_raw, stack_ax, limits)?
+        } else {
+            ys_raw
+        }
+        let target_ax = onnx_norm_axis(out_axes_raw[0], ys_rank)?
+        let ys_final = onnx_move_axis(mut g, ys, stack_ax, target_ax)?
+        if !node.outputs.is_empty() && !node.outputs[0].is_empty() {
+            env.insert(node.outputs[0].clone(), final_carry)
+            val_dtypes.insert(node.outputs[0].clone(), state_dts[0])
+            if state_bools[0] { let _ = bool_vals.insert(node.outputs[0].clone()) }
+        }
+        if node.outputs.len() >= 2 && !node.outputs[1].is_empty() {
+            env.insert(node.outputs[1].clone(), ys_final)
+            val_dtypes.insert(node.outputs[1].clone(), y_dt)
+            if y_bool { let _ = bool_vals.insert(node.outputs[1].clone()) }
+        }
+        return
+    }
+
+    // General multi-state / multi-scan-input / multi-scan-output ONNX Scan.
+    limits.check_static_elems(seq_len)?
+    let cur_states = state_inits
+    let scan_acc: Vec<Vec<Node>> = []
+    for _ in 0..num_scan_out { scan_acc.push([]) }
+    let scan_out_dts = Vec.filled(num_scan_out, ONNX_DTYPE_FLOAT)
+    let scan_out_bools = Vec.filled(num_scan_out, false)
+
+    for step in 0..seq_len {
+        let binds: Vec<(str, Node, i64, bool)> = Vec.with_capacity(num_states + num_scan_in)
+        for k in 0..num_states {
+            binds.push((body_gp.inputs[k].name.clone(), cur_states[k], state_dts[k], state_bools[k]))
+        }
+        for m in 0..num_scan_in {
+            let t = if in_dirs[m] != 0i64 { seq_len - 1 - step } else { step }
+            let ax = scan_in_axes[m]
+            let sl = g.narrow(scan_ins[m], ax, t, 1)?
+            let x_t = g.squeeze(sl, ax)?
+            binds.push((body_gp.inputs[num_states + m].name.clone(), x_t, scan_in_dts[m], scan_in_bools[m]))
+        }
+        let (outs, dts, bs) = onnx_run_subgraph_nodes(
+            mut g, body_gp, env, const_i64, const_f32, bool_vals, val_dtypes,
+            binds, opset_version, limits, depth + 1,
+        )?
+        for k in 0..num_states { cur_states[k] = outs[k] }
+        for s in 0..num_scan_out {
+            scan_acc[s].push(outs[num_states + s])
+            scan_out_dts[s] = dts[num_states + s]
+            scan_out_bools[s] = bs[num_states + s]
+        }
+    }
+
+    for k in 0..num_states {
+        if k < node.outputs.len() && !node.outputs[k].is_empty() {
+            env.insert(node.outputs[k].clone(), cur_states[k])
+            val_dtypes.insert(node.outputs[k].clone(), state_dts[k])
+            if state_bools[k] { let _ = bool_vals.insert(node.outputs[k].clone()) }
+        }
+    }
+    for s in 0..num_scan_out {
+        let oi = num_states + s
+        if oi < node.outputs.len() && !node.outputs[oi].is_empty() {
+            let slices: Vec<Node> = if out_dirs[s] != 0i64 {
+                Vec.from_fn(seq_len) { i => scan_acc[s][seq_len - 1 - i] }
+            } else {
+                scan_acc[s].clone()
+            }
+            let out_rank = g.shape(slices[0])?.len() + 1
+            let out_ax = onnx_norm_axis(out_axes_raw[s], out_rank)?
+            let stacked = g.stack(slices, out_ax)?
+            env.insert(node.outputs[oi].clone(), stacked)
+            val_dtypes.insert(node.outputs[oi].clone(), scan_out_dts[s])
+            if scan_out_bools[s] { let _ = bool_vals.insert(node.outputs[oi].clone()) }
+        }
+    }
+}
+
+// --- Public Limits, External Data, and TrainingInfo Importers ---
+
+/// Decodes a binary ONNX `ModelProto` into an executable Heme `Graph`, enforcing explicit
+/// `IoParserLimits` resource caps alongside `shape_overrides`.
+pub fn import_onnx_with_limits(
+    bytes: [u8],
+    shape_overrides: [(str, Vec<u64>)],
+    limits: IoParserLimits,
+) -> ImportedGraph fails { Error } {
+    let model = onnx_decode_model_proto_with_limits(bytes, limits)?
+    onnx_import_model_proto_core(move model, shape_overrides, limits)?
+}
+
+/// Decodes a binary ONNX `ModelProto` with external tensor data resolved from caller-supplied
+/// `ByteRangeSource` entries `(location_name, source)` under `limits`.
+pub fn import_onnx_with_external_sources<S: ByteRangeSource>(
+    model_bytes: [u8],
+    mut sources: [(str, S)],
+    shape_overrides: [(str, Vec<u64>)],
+    limits: IoParserLimits,
+) -> ImportedGraph fails { Error } {
+    let model = onnx_decode_model_proto_with_limits(model_bytes, limits)?
+    onnx_resolve_model_from_sources(mut model, mut sources, limits)?
+    onnx_import_model_proto_core(move model, shape_overrides, limits)?
+}
+
+/// Decodes a binary ONNX `ModelProto` with external tensor sidecar payloads supplied as in-memory
+/// `(location_name, bytes)` pairs under `limits`.
+pub fn import_onnx_with_external_data(
+    model_bytes: [u8],
+    external_files: [(str, Vec<u8>)],
+    shape_overrides: [(str, Vec<u64>)],
+    limits: IoParserLimits,
+) -> ImportedGraph fails { Error } {
+    let sources: Vec<(str, SliceByteSource)> = Vec.with_capacity(external_files.len())
+    for ef in external_files {
+        sources.push((ef.0.clone(), SliceByteSource.new(ef.1.clone())))
+    }
+    import_onnx_with_external_sources(model_bytes, mut sources, shape_overrides, limits)?
+}
+
+/// Imports all `ModelProto.training_info` entries from an ONNX model under explicit `limits`.
+pub fn import_onnx_training_info_with_limits(
+    bytes: [u8],
+    shape_overrides: [(str, Vec<u64>)],
+    limits: IoParserLimits,
+) -> Vec<ImportedTrainingInfo> fails { Error } {
+    let model = onnx_decode_model_proto_with_limits(bytes, limits)?
+    let out: Vec<ImportedTrainingInfo> = Vec.with_capacity(model.training_info.len())
+    for ti in model.training_info {
+        if !ti.has_algorithm { fail .BadFormat }
+        let init_opt: Option<ImportedGraph> = if ti.has_initialization {
+            let init_m = OnnxModelProto {
+                has_graph: true,
+                graph: ti.initialization.clone(),
+                opset_version: model.opset_version,
+                functions: model.functions.clone(),
+            }
+            .Some(onnx_import_model_proto_core(move init_m, shape_overrides, limits)?)
+        } else {
+            .None
+        }
+        let alg_m = OnnxModelProto {
+            has_graph: true,
+            graph: ti.algorithm.clone(),
+            opset_version: model.opset_version,
+            functions: model.functions.clone(),
+        }
+        let alg_g = onnx_import_model_proto_core(move alg_m, shape_overrides, limits)?
+        out.push(ImportedTrainingInfo {
+            initialization: move init_opt,
+            algorithm: move alg_g,
+            initialization_binding: ti.initialization_binding.clone(),
+            update_binding: ti.update_binding.clone(),
+        })
+    }
+    out
+}
+
+/// Imports all `ModelProto.training_info` entries from an ONNX model using default parser limits.
+pub fn import_onnx_training_info(
+    bytes: [u8],
+    shape_overrides: [(str, Vec<u64>)],
+) -> Vec<ImportedTrainingInfo> fails { Error } {
+    import_onnx_training_info_with_limits(bytes, shape_overrides, IoParserLimits.default())?
+}
+
+// --- Dynamic / Symbolic Graph Import (`import_onnx_symbolic`) ---
+
+priv fn onnx_sym_lookup(env: Map<str, SymNode>, name: str) -> SymNode fails { Error } {
+    let .Some(n) = env.get_cloned(name) else { fail .BadFormat }
+    n
+}
+
+priv fn onnx_sym_dim_list_to_shape(
+    src_shape: SymbolicShape,
+    spec: [SymDim],
+    allowzero: bool,
+) -> SymbolicShape fails { Error } {
+    let dims: Vec<SymDim> = Vec.with_capacity(spec.len())
+    let infer_idx: Option<u64> = .None
+    let known_prod: SymDim = .Static(1)
+    for i in 0..spec.len() {
+        match spec[i] {
+            .Static(0) => {
+                if allowzero { fail .EmptyAxis(i) }
+                if i >= src_shape.dims.len() { fail .BadFormat }
+                let d = src_shape.dims[i].clone()
+                known_prod = SymDim.mul(known_prod, d)
+                dims.push(move d)
+            }
+            .Static(v) => {
+                if v == std.u64.MAX {
+                    // Sentinel encoding `-1` in symbolic shape vectors.
+                    if infer_idx.is_some() { fail .BadFormat }
+                    infer_idx = .Some(i)
+                    dims.push(.Static(1))
+                } else {
+                    known_prod = SymDim.mul(known_prod, .Static(v))
+                    dims.push(.Static(v))
+                }
+            }
+            other => {
+                known_prod = SymDim.mul(known_prod, other)
+                dims.push(other.clone())
+            }
+        }
+    }
+    if infer_idx is .Some(idx) {
+        let total = src_shape.numel_dim()
+        dims[idx] = SymDim.div(total, known_prod)?
+    }
+    SymbolicShape.new(move dims)
+}
+
+/// Decodes a binary ONNX `ModelProto` into a Heme `SymbolicGraph`, preserving symbolic input
+/// dimensions (`dim_param`) under explicit `limits`.
+pub fn import_onnx_symbolic_with_limits(
+    bytes: [u8],
+    limits: IoParserLimits,
+) -> ImportedSymbolicGraph fails { Error } {
+    let model = onnx_decode_model_proto_with_limits(bytes, limits)?
+    if !model.has_graph { fail .BadFormat }
+    let inline_id: u64 = 0
+    onnx_inline_functions_in_graph(mut model.graph, model.functions.view_of(), limits, mut inline_id, 0)?
+
+    let sg = SymbolicGraph.new()
+    let env: Map<str, SymNode> = []
+    let sym_vecs: Map<str, Vec<SymDim>> = []
+    let const_i64: Map<str, Vec<i64>> = []
+    let init_names: Set<str> = Set.new()
+    let seen_syms: Set<str> = Set.new()
+    let symbols: Vec<str> = []
+    let anon_counter: u64 = 0
+
+    for tp in model.graph.initializers {
+        if tp.name.is_empty() { fail .BadFormat }
+        let _ = init_names.insert(tp.name.clone())
+        if onnx_is_int_dtype(tp.data_type) {
+            let iv = onnx_tp_to_i64_vec(tp)?
+            let sv: Vec<SymDim> = Vec.with_capacity(iv.len())
+            for v in iv {
+                if v == -1i64 { sv.push(.Static(std.u64.MAX)) }
+                else if v >= 0i64 { sv.push(.Static(v.to_u64())) }
+            }
+            if sv.len() == iv.len() { sym_vecs.insert(tp.name.clone(), move sv) }
+            const_i64.insert(tp.name.clone(), move iv)
+        }
+        let (_, has_zero) = onnx_tp_shape(tp)?
+        if !has_zero {
+            let t = onnx_tp_to_f32_tensor(tp)?
+            let n = if tp.data_type == ONNX_DTYPE_INT64 || tp.data_type == ONNX_DTYPE_INT32 {
+                sg.constant(move t)
+            } else {
+                sg.parameter(move t)
+            }
+            env.insert(tp.name.clone(), n)
+        }
+    }
+
+    let inputs: Vec<(str, SymNode)> = []
+    for vi in model.graph.inputs {
+        if init_names.contains(vi.name) { continue }
+        if vi.name.is_empty() || !vi.has_shape { fail .BadFormat }
+        let dims: Vec<SymDim> = Vec.with_capacity(vi.dims.len())
+        for k in 0..vi.dims.len() {
+            if vi.dims[k] > 0i64 {
+                dims.push(.Static(vi.dims[k].to_u64()))
+            } else if k < vi.dim_params.len() && !vi.dim_params[k].is_empty() {
+                let sname = vi.dim_params[k].clone()
+                if seen_syms.insert(sname.clone()) { symbols.push(sname.clone()) }
+                dims.push(.Sym(move sname))
+            } else {
+                let sname = "dim_${anon_counter}"
+                anon_counter += 1
+                let _ = seen_syms.insert(sname.clone())
+                symbols.push(sname.clone())
+                dims.push(.Sym(move sname))
+            }
+        }
+        let n = sg.input(SymbolicShape.new(move dims))
+        env.insert(vi.name.clone(), n)
+        inputs.push((vi.name.clone(), n))
+    }
+
+    for node in model.graph.nodes {
+        let op = node.op_type
+        if !node.domain.is_empty() && node.domain != "ai.onnx" && node.domain != "com.microsoft" {
+            fail .UnsupportedOp
+        }
+        if node.outputs.is_empty() { fail .BadFormat }
+        let out_name = node.outputs[0]
+
+        if op == "Constant" {
+            if onnx_find_attr(node.attrs, "value") is .Some(.Tensor(tp)) {
+                if onnx_is_int_dtype(tp.data_type) {
+                    let iv = onnx_tp_to_i64_vec(tp)?
+                    let sv: Vec<SymDim> = Vec.with_capacity(iv.len())
+                    for v in iv {
+                        if v == -1i64 { sv.push(.Static(std.u64.MAX)) }
+                        else if v >= 0i64 { sv.push(.Static(v.to_u64())) }
+                    }
+                    if sv.len() == iv.len() { sym_vecs.insert(out_name.clone(), move sv) }
+                    const_i64.insert(out_name.clone(), move iv)
+                }
+                let (_, hz) = onnx_tp_shape(tp)?
+                if !hz { env.insert(out_name.clone(), sg.constant(onnx_tp_to_f32_tensor(tp)?)) }
+                continue
+            }
+            if onnx_find_attr(node.attrs, "value_float") is .Some(.Float(fv)) {
+                env.insert(out_name.clone(), sg.scalar(fv))
+                continue
+            }
+            if onnx_find_attr(node.attrs, "value_int") is .Some(.Int(iv)) {
+                const_i64.insert(out_name.clone(), [iv])
+                if iv >= 0i64 { sym_vecs.insert(out_name.clone(), [.Static(iv.to_u64())]) }
+                else if iv == -1i64 { sym_vecs.insert(out_name.clone(), [.Static(std.u64.MAX)]) }
+                env.insert(out_name.clone(), sg.scalar(iv.to_f32()))
+                continue
+            }
+            if onnx_find_attr(node.attrs, "value_ints") is .Some(.Ints(ivs)) {
+                const_i64.insert(out_name.clone(), ivs.clone())
+                let sv: Vec<SymDim> = Vec.with_capacity(ivs.len())
+                for v in ivs {
+                    if v == -1i64 { sv.push(.Static(std.u64.MAX)) }
+                    else if v >= 0i64 { sv.push(.Static(v.to_u64())) }
+                }
+                if sv.len() == ivs.len() { sym_vecs.insert(out_name.clone(), move sv) }
+                if !ivs.is_empty() {
+                    env.insert(out_name.clone(), sg.constant(Tensor.from_vec([ivs.len()], [v.to_f32() for v in ivs])?))
+                }
+                continue
+            }
+            fail .BadFormat
+        }
+
+        if op == "Shape" {
+            if node.inputs.len() != 1 { fail .BadFormat }
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let sh = sg.shape(x)?.clone()
+            let rank_i = sh.dims.len().to_i64()
+            let s = onnx_clamp_slice_bound(onnx_attr_i64(node.attrs, "start", 0i64)?, rank_i)
+            let e = onnx_clamp_slice_bound(onnx_attr_i64(node.attrs, "end", rank_i)?, rank_i)
+            let sv: Vec<SymDim> = []
+            if s < e {
+                for d in s..e { sv.push(sh.dims[d].clone()) }
+            }
+            sym_vecs.insert(out_name.clone(), move sv)
+            continue
+        }
+
+        if op == "Identity" || op == "Cast" {
+            if node.inputs.len() != 1 { fail .BadFormat }
+            let src = node.inputs[0]
+            if sym_vecs.get_cloned(src) is .Some(sv) { sym_vecs.insert(out_name.clone(), move sv) }
+            if const_i64.get_cloned(src) is .Some(iv) { const_i64.insert(out_name.clone(), move iv) }
+            if env.get_cloned(src) is .Some(n) { env.insert(out_name.clone(), n) }
+            continue
+        }
+
+        if op == "Gather" && sym_vecs.get_view(node.inputs[0]) is .Some(sv)
+            && node.inputs.len() == 2 && const_i64.get_view(node.inputs[1]) is .Some(idx_v)
+        {
+            let slen = sv.len().to_i64()
+            let gathered: Vec<SymDim> = Vec.with_capacity(idx_v.len())
+            for raw_i in idx_v {
+                let norm = if raw_i < 0i64 { raw_i + slen } else { raw_i }
+                if norm < 0i64 || norm >= slen { fail .BadFormat }
+                gathered.push(sv[norm.to_u64()].clone())
+            }
+            sym_vecs.insert(out_name.clone(), move gathered)
+            continue
+        }
+
+        if op == "Unsqueeze" && sym_vecs.get_cloned(node.inputs[0]) is .Some(sv) && !env.contains(node.inputs[0]) {
+            sym_vecs.insert(out_name.clone(), move sv)
+            continue
+        }
+
+        if op == "Concat" {
+            let all_sv = !node.inputs.is_empty()
+            for nm in node.inputs {
+                if !sym_vecs.contains(nm) { all_sv = false; break }
+            }
+            if all_sv && !env.contains(node.inputs[0]) {
+                let cat_sv: Vec<SymDim> = []
+                for nm in node.inputs {
+                    if sym_vecs.get_view(nm) is .Some(v) {
+                        for d in v { cat_sv.push(d.clone()) }
+                    }
+                }
+                sym_vecs.insert(out_name.clone(), move cat_sv)
+                continue
+            }
+        }
+
+        let res: SymNode = if onnx_arith_op(op) is .Some(bop) {
+            if node.inputs.len() != 2 { fail .BadFormat }
+            let a = onnx_sym_lookup(env, node.inputs[0])?
+            let b = onnx_sym_lookup(env, node.inputs[1])?
+            sg.binary(a, b, bop)?
+        } else if op == "Pow" {
+            if node.inputs.len() != 2 { fail .BadFormat }
+            sg.binary(onnx_sym_lookup(env, node.inputs[0])?, onnx_sym_lookup(env, node.inputs[1])?, .Pow)?
+        } else if op == "Min" {
+            let cur = onnx_sym_lookup(env, node.inputs[0])?
+            for k in 1..node.inputs.len() { cur = sg.binary(cur, onnx_sym_lookup(env, node.inputs[k])?, .Min)? }
+            cur
+        } else if op == "Max" {
+            let cur = onnx_sym_lookup(env, node.inputs[0])?
+            for k in 1..node.inputs.len() { cur = sg.binary(cur, onnx_sym_lookup(env, node.inputs[k])?, .Max)? }
+            cur
+        } else if onnx_cmp_op(op) is .Some(cop) {
+            if node.inputs.len() != 2 { fail .BadFormat }
+            sg.binary(onnx_sym_lookup(env, node.inputs[0])?, onnx_sym_lookup(env, node.inputs[1])?, cop)?
+        } else if onnx_unary_op(op) is .Some(uop) {
+            if node.inputs.len() != 1 { fail .BadFormat }
+            sg.unary(onnx_sym_lookup(env, node.inputs[0])?, uop)?
+        } else if op == "Gelu" || op == "FastGelu" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            if op == "FastGelu" && node.inputs.len() >= 2 && !node.inputs[1].is_empty() {
+                x = sg.add(x, onnx_sym_lookup(env, node.inputs[1])?)?
+            }
+            sg.gelu(x)?
+        } else if op == "Silu" {
+            sg.silu(onnx_sym_lookup(env, node.inputs[0])?)?
+        } else if op == "Mish" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            sg.mul(x, sg.tanh(sg.unary(x, .Softplus)?)?)?
+        } else if op == "HardSigmoid" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let a = onnx_attr_f32(node.attrs, "alpha", 0.2)?
+            let b = onnx_attr_f32(node.attrs, "beta", 0.5)?
+            let y = sg.add(sg.mul(x, sg.scalar(a))?, sg.scalar(b))?
+            sg.binary(sg.binary(y, sg.scalar(1.0), .Min)?, sg.scalar(0.0), .Max)?
+        } else if op == "HardSwish" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let h = sg.add(sg.div(x, sg.scalar(6.0))?, sg.scalar(0.5))?
+            let c = sg.binary(sg.binary(h, sg.scalar(1.0), .Min)?, sg.scalar(0.0), .Max)?
+            sg.mul(x, c)?
+        } else if op == "Reciprocal" {
+            sg.div(sg.scalar(1.0), onnx_sym_lookup(env, node.inputs[0])?)?
+        } else if op == "MatMul" {
+            if node.inputs.len() != 2 { fail .BadFormat }
+            sg.matmul(onnx_sym_lookup(env, node.inputs[0])?, onnx_sym_lookup(env, node.inputs[1])?)?
+        } else if op == "Gemm" {
+            let alpha = onnx_attr_f32(node.attrs, "alpha", 1.0)?
+            let beta = onnx_attr_f32(node.attrs, "beta", 1.0)?
+            let a = onnx_sym_lookup(env, node.inputs[0])?
+            let b = onnx_sym_lookup(env, node.inputs[1])?
+            if onnx_attr_i64(node.attrs, "transA", 0i64)? != 0i64 { a = sg.transpose(a)? }
+            if onnx_attr_i64(node.attrs, "transB", 0i64)? != 0i64 { b = sg.transpose(b)? }
+            let prod = sg.matmul(a, b)?
+            if alpha != 1.0 { prod = sg.mul(prod, sg.scalar(alpha))? }
+            if node.inputs.len() >= 3 && !node.inputs[2].is_empty() {
+                let c = onnx_sym_lookup(env, node.inputs[2])?
+                if beta != 1.0 { c = sg.mul(c, sg.scalar(beta))? }
+                prod = sg.add(prod, c)?
+            }
+            prod
+        } else if op == "Reshape" {
+            if node.inputs.len() != 2 { fail .BadFormat }
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let .Some(spec) = sym_vecs.get_view(node.inputs[1]) else { fail .BadFormat }
+            let allowzero = onnx_attr_i64(node.attrs, "allowzero", 0i64)? != 0i64
+            let target = onnx_sym_dim_list_to_shape(sg.shape(x)?.clone(), spec.view_of(), allowzero)?
+            sg.reshape(x, move target)?
+        } else if op == "Transpose" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let rank = sg.shape(x)?.dims.len()
+            let perm: Vec<u64> = if onnx_attr_ints(node.attrs, "perm")? is .Some(p) {
+                let out: Vec<u64> = Vec.with_capacity(p.len())
+                for v in p {
+                    if v < 0i64 { fail .InvalidPermutation }
+                    out.push(v.to_u64())
+                }
+                out
+            } else {
+                Vec.from_fn(rank) { i => rank - 1 - i }
+            }
+            sg.permute(x, perm.view_of())?
+        } else if op == "Flatten" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let sh = sg.shape(x)?.clone()
+            let r = sh.dims.len().to_i64()
+            let raw_ax = onnx_attr_i64(node.attrs, "axis", 1i64)?
+            let norm = if raw_ax < 0i64 { raw_ax + r } else { raw_ax }
+            if norm < 0i64 || norm > r { fail .InvalidAxis { axis: norm.to_u64(), rank: sh.dims.len() } }
+            let ax = norm.to_u64()
+            let left: SymDim = .Static(1)
+            for d in 0..ax { left = SymDim.mul(left, sh.dims[d]) }
+            let right: SymDim = .Static(1)
+            for d in ax..sh.dims.len() { right = SymDim.mul(right, sh.dims[d]) }
+            sg.reshape(x, SymbolicShape.new([left, right]))?
+        } else if op == "Unsqueeze" || op == "Squeeze" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let sh = sg.shape(x)?.clone()
+            let raw_opt: Option<Vec<i64>> = if node.inputs.len() >= 2 && !node.inputs[1].is_empty() {
+                .Some(onnx_lookup_i64(const_i64, node.inputs[1])?)
+            } else {
+                onnx_attr_ints(node.attrs, "axes")?
+            }
+            let new_dims: Vec<SymDim> = []
+            if op == "Unsqueeze" {
+                let .Some(raw) = raw_opt else { fail .BadFormat }
+                let out_rank = sh.dims.len() + raw.len()
+                let axes = [onnx_norm_axis(a, out_rank)? for a in raw]
+                onnx_sort_u64(mut axes)
+                let si: u64 = 0
+                for d in 0..out_rank {
+                    if axes.contains(d) {
+                        new_dims.push(.Static(1))
+                    } else {
+                        new_dims.push(sh.dims[si].clone())
+                        si += 1
+                    }
+                }
+            } else {
+                let drop: Vec<u64> = if raw_opt is .Some(raw) {
+                    [onnx_norm_axis(a, sh.dims.len())? for a in raw]
+                } else {
+                    let out: Vec<u64> = []
+                    for d in 0..sh.dims.len() {
+                        if sh.dims[d] is .Static(1) { out.push(d) }
+                    }
+                    out
+                }
+                for d in 0..sh.dims.len() {
+                    if !drop.contains(d) { new_dims.push(sh.dims[d].clone()) }
+                }
+            }
+            sg.reshape(x, SymbolicShape.new(move new_dims))?
+        } else if onnx_reduce_op(op) is .Some(rop) {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let keepdims = onnx_attr_i64(node.attrs, "keepdims", 1i64)?
+            let noop = onnx_attr_i64(node.attrs, "noop_with_empty_axes", 0i64)?
+            let axes_raw: Option<Vec<i64>> = if node.inputs.len() >= 2 && !node.inputs[1].is_empty() {
+                .Some(onnx_lookup_i64(const_i64, node.inputs[1])?)
+            } else {
+                onnx_attr_ints(node.attrs, "axes")?
+            }
+            let rank = sg.shape(x)?.dims.len()
+            let axes: Vec<u64> = []
+            if axes_raw is .Some(raw) && !raw.is_empty() {
+                for a in raw {
+                    let na = onnx_norm_axis(a, rank)?
+                    if !axes.contains(na) { axes.push(na) }
+                }
+            } else if noop != 0i64 {
+                env.insert(out_name.clone(), x)
+                continue
+            } else {
+                for d in 0..rank { axes.push(d) }
+            }
+            onnx_sort_u64(mut axes)
+            if keepdims == 0i64 && axes.len() == rank {
+                sg.reduce(x, rop, .None)?
+            } else {
+                let cur = x
+                for ax in axes { cur = sg.reduce(cur, rop, .Some(ax))? }
+                if keepdims == 0i64 {
+                    let csh = sg.shape(cur)?.clone()
+                    let kept: Vec<SymDim> = []
+                    for d in 0..csh.dims.len() {
+                        if !axes.contains(d) { kept.push(csh.dims[d].clone()) }
+                    }
+                    cur = sg.reshape(cur, SymbolicShape.new(move kept))?
+                }
+                cur
+            }
+        } else if op == "Softmax" || op == "LogSoftmax" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let rank = sg.shape(x)?.dims.len()
+            let ax = onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", -1i64)?, rank)?
+            if op == "Softmax" { sg.softmax(x, ax)? } else { sg.log_softmax(x, ax)? }
+        } else if op == "Concat" {
+            let first = onnx_sym_lookup(env, node.inputs[0])?
+            let ax = onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", 0i64)?, sg.shape(first)?.dims.len())?
+            let cur = first
+            for k in 1..node.inputs.len() {
+                cur = sg.concat(cur, onnx_sym_lookup(env, node.inputs[k])?, ax)?
+            }
+            cur
+        } else if op == "LayerNormalization" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let scale = onnx_sym_lookup(env, node.inputs[1])?
+            let eps = onnx_attr_f32(node.attrs, "epsilon", 1.0e-5)?
+            let rank = sg.shape(x)?.dims.len()
+            let ax = onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", -1i64)?, rank)?
+            if ax != rank - 1 { fail .UnsupportedOp }
+            let m = sg.mean_axis(x, ax)?
+            let diff = sg.sub(x, m)?
+            let v = sg.mean_axis(sg.mul(diff, diff)?, ax)?
+            let inv = sg.div(sg.scalar(1.0), sg.unary(sg.add(v, sg.scalar(eps))?, .Sqrt)?)?
+            let y = sg.mul(sg.mul(diff, inv)?, scale)?
+            if node.inputs.len() >= 3 && !node.inputs[2].is_empty() {
+                y = sg.add(y, onnx_sym_lookup(env, node.inputs[2])?)?
+            }
+            y
+        } else if op == "RMSNormalization" {
+            let x = onnx_sym_lookup(env, node.inputs[0])?
+            let scale = onnx_sym_lookup(env, node.inputs[1])?
+            let eps = onnx_attr_f32(node.attrs, "epsilon", 1.0e-5)?
+            let rank = sg.shape(x)?.dims.len()
+            let ax = onnx_norm_axis(onnx_attr_i64(node.attrs, "axis", -1i64)?, rank)?
+            if ax != rank - 1 { fail .UnsupportedOp }
+            let ms = sg.mean_axis(sg.mul(x, x)?, ax)?
+            let inv = sg.div(sg.scalar(1.0), sg.unary(sg.add(ms, sg.scalar(eps))?, .Sqrt)?)?
+            sg.mul(sg.mul(x, inv)?, scale)?
+        } else {
+            fail .UnsupportedOp
+        }
+        env.insert(out_name.clone(), res)
+    }
+
+    let outputs: Vec<(str, SymNode)> = Vec.with_capacity(model.graph.outputs.len())
+    let out_nodes: Vec<SymNode> = Vec.with_capacity(model.graph.outputs.len())
+    for vo in model.graph.outputs {
+        let n = onnx_sym_lookup(env, vo.name)?
+        outputs.push((vo.name.clone(), n))
+        out_nodes.push(n)
+    }
+    sg.set_outputs(out_nodes.view_of())?
+
+    ImportedSymbolicGraph { graph: move sg, inputs, outputs, symbols }
+}
+
+/// Decodes a binary ONNX `ModelProto` into a Heme `SymbolicGraph` using default parser limits.
+pub fn import_onnx_symbolic(bytes: [u8]) -> ImportedSymbolicGraph fails { Error } {
+    import_onnx_symbolic_with_limits(bytes, IoParserLimits.default())?
+}

@@ -1,0 +1,1536 @@
+/// Extended ONNX export capabilities: external data (>2 GiB) & streaming `IoByteSink` writers,
+/// control-flow subgraph export (`Op.Cond` -> `If`, `Op.WhileLoop` -> `Loop`, `Op.Scan` -> `Scan`),
+/// `Op.Fold3d`, `Op.Linalg`, `Op.Fft`, `Op.SparseMatmul`, `Op.Structured24Matmul`,
+/// multi-D `Op.IndexAdd`, and `ModelProto.training_info` export.
+namespace heme
+
+priv const ONNX_PRODUCER_NAME: str = "heme"
+priv const ONNX_PRODUCER_VERSION: str = "0.2.0"
+
+/// Result of `Graph.export_onnx_with_external_data`: the compact ONNX `ModelProto` referencing
+/// offloaded tensors alongside the contiguous raw external data payload bytes.
+pub struct OnnxExternalExport {
+    /// Serialized ONNX `ModelProto` bytes with `external_data` metadata entries.
+    pub model_bytes: Vec<u8>
+    /// Raw little-endian external tensor data buffer referenced by `external_location`.
+    pub external_data: Vec<u8>
+    /// External filename recorded in each offloaded `TensorProto.external_data["location"]`.
+    pub external_location: str
+    /// Number of initializers offloaded into `external_data`.
+    pub external_tensor_count: u64
+}
+
+/// Configuration for embedding a `TrainingInfoProto` (ONNX training spec field 20) inside a
+/// `ModelProto` via `export_onnx_training_info`.
+pub struct OnnxTrainingInfoSpec {
+    /// Optional initialization graph bytes (an exported ONNX `ModelProto` whose `graph` is embedded).
+    pub initialization_model: Option<Vec<u8>> = .None
+    /// Algorithm (training step) graph bytes (an exported ONNX `ModelProto` whose `graph` is embedded).
+    pub algorithm_model: Vec<u8>
+    /// Pairs `(initializer_name, init_graph_output_name)` mapping initialization outputs to model weights.
+    pub initialization_binding: Vec<(str, str)> = []
+    /// Pairs `(initializer_name, algorithm_graph_output_name)` mapping updated weights back to model weights.
+    pub update_binding: Vec<(str, str)> = []
+}
+
+priv fn onnx_attr_graph(name: str, move gp: OnnxGraphProto) -> OnnxAttr {
+    OnnxAttr { name: name.clone(), value: .Graph(move gp) }
+}
+
+priv fn onnx_aux_key(primary_slot: u64, aux_idx: u64) -> str {
+    "${primary_slot}:${aux_idx}"
+}
+
+// --- Streaming protobuf write helpers ---
+
+priv fn onnx_sink_push_tag_len<S: IoByteSink>(mut sink: S, field: u64, len: u64) fails { Error } {
+    let hdr: Vec<u8> = Vec.with_capacity(20)
+    pb_push_tag(mut hdr, field, PB_WIRE_LEN)
+    pb_push_varint(mut hdr, len)
+    sink.write_chunk(hdr.view_of())?
+}
+
+priv fn onnx_sink_write_f32_tensor_direct<S: IoByteSink>(
+    mut sink: S,
+    name: str,
+    shape: [u64],
+    values: [f32],
+) fails { Error } {
+    let hdr: Vec<u8> = Vec.with_capacity(64 + name.len() + shape.len() * 10)
+    if !shape.is_empty() {
+        let dim_bytes: u64 = 0
+        for d in shape { dim_bytes += pb_varint_len(d) }
+        pb_push_tag(mut hdr, 1, PB_WIRE_LEN)
+        pb_push_varint(mut hdr, dim_bytes)
+        for d in shape { pb_push_varint(mut hdr, d) }
+    }
+    pb_push_i64(mut hdr, 2, ONNX_DTYPE_FLOAT)
+    if !name.is_empty() { pb_push_str(mut hdr, 8, name) }
+    if !values.is_empty() {
+        pb_push_tag(mut hdr, 9, PB_WIRE_LEN)
+        pb_push_varint(mut hdr, values.len() * 4)
+    }
+    sink.write_chunk(hdr.view_of())?
+    // Stream F32 payload in bounded 64 KiB chunks so multi-GB weights never double-allocate.
+    let chunk_elems: u64 = 16384
+    let off: u64 = 0
+    while off < values.len() {
+        let end = std.num.min(off + chunk_elems, values.len())
+        let encoded = gguf_encode_f32_simd(values[off..end])
+        sink.write_chunk(encoded.view_of())?
+        off = end
+    }
+}
+
+priv fn onnx_externalize_tensor_proto<SD: IoByteSink>(
+    mut tp: OnnxTensorProto,
+    threshold: u64,
+    location: str,
+    mut data_sink: SD,
+    mut ext_offset: u64,
+    mut ext_count: u64,
+) fails { Error } {
+    if threshold == 0 { return }
+    let raw_len = tp.raw_data.len()
+    if raw_len < threshold { return }
+    io_sink_write_chunked(mut data_sink, tp.raw_data.view_of(), IO_SINK_CHUNK_BYTES)?
+    let off = ext_offset
+    ext_offset += raw_len
+    ext_count += 1
+    tp.raw_data = []
+    tp.data_location = ONNX_DATA_LOCATION_EXTERNAL
+    tp.external_data = [
+        ("location", location.clone()),
+        ("offset", "$off"),
+        ("length", "$raw_len"),
+    ]
+}
+
+priv fn onnx_externalize_f32_direct<SD: IoByteSink>(
+    name: str,
+    shape: [u64],
+    values: [f32],
+    location: str,
+    mut data_sink: SD,
+    mut ext_offset: u64,
+    mut ext_count: u64,
+) -> OnnxTensorProto fails { Error } {
+    let raw_len = values.len() * 4
+    let chunk_elems: u64 = 16384
+    let off_e: u64 = 0
+    while off_e < values.len() {
+        let end = std.num.min(off_e + chunk_elems, values.len())
+        let encoded = gguf_encode_f32_simd(values[off_e..end])
+        data_sink.write_chunk(encoded.view_of())?
+        off_e = end
+    }
+    let off = ext_offset
+    ext_offset += raw_len
+    ext_count += 1
+    OnnxTensorProto {
+        name: name.clone(),
+        dims: [d.to_i64() for d in shape],
+        data_type: ONNX_DTYPE_FLOAT,
+        raw_data: [],
+        float_data: [],
+        double_data: [],
+        int32_data: [],
+        int64_data: [],
+        external_data: [
+            ("location", location.clone()),
+            ("offset", "$off"),
+            ("length", "$raw_len"),
+        ],
+        data_location: ONNX_DATA_LOCATION_EXTERNAL,
+    }
+}
+
+// --- Multi-D IndexAdd ---
+
+priv fn onnx_emit_index_add(
+    mut st: OnnxExportState,
+    g: Graph,
+    dst: Node,
+    indices: Node,
+    src: Node,
+    axis: u64,
+    move out: str,
+) {
+    let dn = onnx_as_float(mut st, dst)
+    let iname = onnx_as_i64(mut st, indices)
+    let sn = onnx_as_float(mut st, src)
+    let dst_shape = g.steps[dst.slot].shape.view_of()
+    let idx_shape = g.steps[indices.slot].shape.view_of()
+    let flat_k: u64 = 1
+    for d in idx_shape { flat_k *= d }
+
+    let flat_idx = if idx_shape.len() == 1 {
+        iname
+    } else {
+        onnx_emit_reshape_i64(mut st, iname, [flat_k.to_i64()], onnx_fresh_name(mut st, "_iadd_fi"))
+    }
+    let flat_src_shape: Vec<i64> = Vec.with_capacity(dst_shape.len())
+    for d in 0..dst_shape.len() {
+        if d == axis {
+            flat_src_shape.push(flat_k.to_i64())
+        } else {
+            flat_src_shape.push(dst_shape[d].to_i64())
+        }
+    }
+    let flat_src = if idx_shape.len() == 1 {
+        sn
+    } else {
+        onnx_emit_reshape_i64(mut st, sn, flat_src_shape.view_of(), onnx_fresh_name(mut st, "_iadd_fs"))
+    }
+    let rshape = Vec.filled(dst_shape.len(), 1i64)
+    rshape[axis] = flat_k.to_i64()
+    let reshaped_idx = onnx_emit_reshape_i64(
+        mut st, flat_idx, rshape, onnx_fresh_name(mut st, "_iadd_r"),
+    )
+    let expanded_idx = onnx_emit_expand_i64(
+        mut st, reshaped_idx, flat_src_shape.view_of(), onnx_fresh_name(mut st, "_iadd_e"),
+    )
+    onnx_push_op(
+        mut st,
+        "ScatterElements",
+        [dn, expanded_idx, flat_src],
+        [onnx_attr_int("axis", axis.to_i64()), onnx_attr_string("reduction", "add")],
+        move out,
+    )
+}
+
+// --- Op.Fold3d Export ---
+
+priv fn onnx_emit_fold3d(
+    mut st: OnnxExportState,
+    g: Graph,
+    patches: Node,
+    win: Window3d,
+    out_shape: [u64],
+    move out: str,
+) {
+    let pn = onnx_as_float(mut st, patches)
+    let ps = g.steps[patches.slot].shape.view_of()
+    let n = out_shape[0]
+    let d_out = out_shape[1]
+    let h_out = out_shape[2]
+    let w_out = out_shape[3]
+    let c = out_shape[4]
+    let od = ps[1]
+    let oh = ps[2]
+    let ow = ps[3]
+    let kd = win.depth.to_u64()
+    let kh = win.height.to_u64()
+    let kw = win.width.to_u64()
+    let sd = win.stride_d.to_u64()
+    let sh = win.stride_h.to_u64()
+    let sw = win.stride_w.to_u64()
+    let pd = win.padding_d.to_u64()
+    let ph = win.padding_h.to_u64()
+    let pw = win.padding_w.to_u64()
+    let dd = win.dilation_d.to_u64()
+    let dh = win.dilation_h.to_u64()
+    let dw = win.dilation_w.to_u64()
+
+    let dp = d_out + 2 * pd
+    let hp = h_out + 2 * ph
+    let wp = w_out + 2 * pw
+    let zd = od * kd
+    let yh = oh * kh
+    let xw = ow * kw
+
+    // [N, od, oh, ow, kd, kh, kw, C] -> [N, od, kd, oh, kh, ow, kw, C] -> [N, zd, yh, xw, C]
+    let t1 = onnx_emit_transpose(
+        mut st, pn, [0i64, 1i64, 4i64, 2i64, 5i64, 3i64, 6i64, 7i64], onnx_fresh_name(mut st, "_f3_t"),
+    )
+    let r1 = onnx_emit_reshape_i64(
+        mut st, t1, [n.to_i64(), zd.to_i64(), yh.to_i64(), xw.to_i64(), c.to_i64()],
+        onnx_fresh_name(mut st, "_f3_r"),
+    )
+    let zero_c = onnx_emit_const_f32(mut st, [1], [0.0])
+
+    // Scatter along W (axis 3)
+    let zeros_w = onnx_emit_expand_i64(
+        mut st, zero_c,
+        [n.to_i64(), zd.to_i64(), yh.to_i64(), wp.to_i64(), c.to_i64()],
+        onnx_fresh_name(mut st, "_f3_zw"),
+    )
+    let w_idx = onnx_window_indices(ow, kw, sw, dw)
+    let w_idx_c = onnx_emit_const_i64(mut st, [1i64, 1i64, 1i64, xw.to_i64(), 1i64], w_idx)
+    let w_idx_e = onnx_emit_expand_i64(
+        mut st, w_idx_c,
+        [n.to_i64(), zd.to_i64(), yh.to_i64(), xw.to_i64(), c.to_i64()],
+        onnx_fresh_name(mut st, "_f3_wie"),
+    )
+    let s1 = onnx_push_fresh(
+        mut st, "_f3_sw", "ScatterElements", [zeros_w, w_idx_e, r1],
+        [onnx_attr_int("axis", 3i64), onnx_attr_string("reduction", "add")],
+    )
+
+    // Scatter along H (axis 2)
+    let zeros_h = onnx_emit_expand_i64(
+        mut st, zero_c,
+        [n.to_i64(), zd.to_i64(), hp.to_i64(), wp.to_i64(), c.to_i64()],
+        onnx_fresh_name(mut st, "_f3_zh"),
+    )
+    let h_idx = onnx_window_indices(oh, kh, sh, dh)
+    let h_idx_c = onnx_emit_const_i64(mut st, [1i64, 1i64, yh.to_i64(), 1i64, 1i64], h_idx)
+    let h_idx_e = onnx_emit_expand_i64(
+        mut st, h_idx_c,
+        [n.to_i64(), zd.to_i64(), yh.to_i64(), wp.to_i64(), c.to_i64()],
+        onnx_fresh_name(mut st, "_f3_hie"),
+    )
+    let s2 = onnx_push_fresh(
+        mut st, "_f3_sh", "ScatterElements", [zeros_h, h_idx_e, s1],
+        [onnx_attr_int("axis", 2i64), onnx_attr_string("reduction", "add")],
+    )
+
+    // Scatter along D (axis 1)
+    let zeros_d = onnx_emit_expand_i64(
+        mut st, zero_c,
+        [n.to_i64(), dp.to_i64(), hp.to_i64(), wp.to_i64(), c.to_i64()],
+        onnx_fresh_name(mut st, "_f3_zd"),
+    )
+    let d_idx = onnx_window_indices(od, kd, sd, dd)
+    let d_idx_c = onnx_emit_const_i64(mut st, [1i64, zd.to_i64(), 1i64, 1i64, 1i64], d_idx)
+    let d_idx_e = onnx_emit_expand_i64(
+        mut st, d_idx_c,
+        [n.to_i64(), zd.to_i64(), hp.to_i64(), wp.to_i64(), c.to_i64()],
+        onnx_fresh_name(mut st, "_f3_die"),
+    )
+    let sc_d_attrs: Vec<OnnxAttr> = [onnx_attr_int("axis", 1i64), onnx_attr_string("reduction", "add")]
+    if pd == 0 && ph == 0 && pw == 0 {
+        onnx_push_op(mut st, "ScatterElements", [zeros_d, d_idx_e, s2], move sc_d_attrs, move out)
+    } else {
+        let s3 = onnx_push_fresh(
+            mut st, "_f3_sd", "ScatterElements", [zeros_d, d_idx_e, s2], move sc_d_attrs,
+        )
+        let starts_c = onnx_emit_const_i64(mut st, [3i64], [pd.to_i64(), ph.to_i64(), pw.to_i64()])
+        let ends_c = onnx_emit_const_i64(
+            mut st, [3i64], [(pd + d_out).to_i64(), (ph + h_out).to_i64(), (pw + w_out).to_i64()],
+        )
+        let axes_c = onnx_emit_const_i64(mut st, [3i64], [1i64, 2i64, 3i64])
+        let steps_c = onnx_emit_const_i64(mut st, [3i64], [1i64, 1i64, 1i64])
+        onnx_push_op(mut st, "Slice", [s3, starts_c, ends_c, axes_c, steps_c], [], move out)
+    }
+}
+
+// --- Op.SparseLeaf / Op.SparseMatmul & Op.Structured24Leaf / Op.Structured24Matmul ---
+
+priv fn onnx_emit_sparse_leaf(
+    mut st: OnnxExportState,
+    csr: CsrTensor,
+    preferred: str,
+) -> (str, i64) {
+    let out = onnx_claim_name(mut st, preferred, "sparse_w")
+    let rows = csr.rows
+    let cols = csr.cols
+    let nnz = csr.values.len()
+    let zero_c = onnx_emit_const_f32(mut st, [1], [0.0])
+    let zeros = onnx_emit_expand_i64(
+        mut st, zero_c, [rows.to_i64(), cols.to_i64()], onnx_fresh_name(mut st, "_sp_z"),
+    )
+    if nnz == 0 {
+        onnx_push_op(mut st, "Identity", [zeros], [], out.clone())
+        return (move out, ONNX_DTYPE_FLOAT)
+    }
+    let coords: Vec<i64> = Vec.with_capacity(nnz * 2)
+    for r in 0..rows {
+        for k in csr.row_ptrs[r]..csr.row_ptrs[r + 1] {
+            coords.push(r.to_i64())
+            coords.push(csr.col_indices[k].to_i64())
+        }
+    }
+    let v_name = onnx_fresh_name(mut st, "${out}_vals")
+    let i_name = onnx_fresh_name(mut st, "${out}_idx")
+    st.initializers.push(onnx_f32_tensor_proto(v_name, [nnz], csr.values.view_of()))
+    let idx_tp = onnx_i64_tensor_proto([nnz.to_i64(), 2i64], coords.view_of())
+    idx_tp.name = i_name.clone()
+    st.initializers.push(move idx_tp)
+    onnx_push_op(mut st, "ScatterND", [zeros, i_name, v_name], [], out.clone())
+    (move out, ONNX_DTYPE_FLOAT)
+}
+
+priv fn onnx_emit_s24_leaf(
+    mut st: OnnxExportState,
+    s24: Structured24Tensor,
+    preferred: str,
+) -> (str, i64) {
+    let out = onnx_claim_name(mut st, preferred, "s24_w")
+    let rows = s24.rows
+    let cols = s24.cols
+    let groups_per_row = cols / 4
+    let nnz = rows * groups_per_row * 2
+    let zero_c = onnx_emit_const_f32(mut st, [1], [0.0])
+    let zeros = onnx_emit_expand_i64(
+        mut st, zero_c, [rows.to_i64(), cols.to_i64()], onnx_fresh_name(mut st, "_s24_z"),
+    )
+    if nnz == 0 {
+        onnx_push_op(mut st, "Identity", [zeros], [], out.clone())
+        return (move out, ONNX_DTYPE_FLOAT)
+    }
+    let vals: Vec<f32> = Vec.with_capacity(nnz)
+    let coords: Vec<i64> = Vec.with_capacity(nnz * 2)
+    let g_idx: u64 = 0
+    for r in 0..rows {
+        for grp in 0..groups_per_row {
+            let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
+            let cbase = grp * 4
+            coords.push(r.to_i64())
+            coords.push((cbase + i0).to_i64())
+            vals.push(v0)
+            coords.push(r.to_i64())
+            coords.push((cbase + i1).to_i64())
+            vals.push(v1)
+            g_idx += 1
+        }
+    }
+    let v_name = onnx_fresh_name(mut st, "${out}_vals")
+    let i_name = onnx_fresh_name(mut st, "${out}_idx")
+    st.initializers.push(onnx_f32_tensor_proto(v_name, [nnz], vals.view_of()))
+    let idx_tp = onnx_i64_tensor_proto([nnz.to_i64(), 2i64], coords.view_of())
+    idx_tp.name = i_name.clone()
+    st.initializers.push(move idx_tp)
+    onnx_push_op(mut st, "ScatterND", [zeros, i_name, v_name], [], out.clone())
+    (move out, ONNX_DTYPE_FLOAT)
+}
+
+// --- Op.Fft Export via ONNX DFT ---
+
+priv fn onnx_emit_dft_node(
+    mut st: OnnxExportState,
+    x_name: str,
+    axis: u64,
+    inverse: bool,
+    onesided: bool,
+    opset_version: i64,
+    move out: str,
+) {
+    let attrs: Vec<OnnxAttr> = [
+        onnx_attr_int("inverse", if inverse { 1i64 } else { 0i64 }),
+        onnx_attr_int("onesided", if onesided { 1i64 } else { 0i64 }),
+    ]
+    let inputs: Vec<str> = [x_name.clone()]
+    if opset_version >= 20i64 {
+        inputs.push("")
+        inputs.push(onnx_emit_const_i64(mut st, [], [axis.to_i64()]))
+    } else {
+        attrs.push(onnx_attr_int("axis", axis.to_i64()))
+    }
+    onnx_push_op(mut st, "DFT", move inputs, move attrs, move out)
+}
+
+priv fn onnx_emit_fft(
+    mut st: OnnxExportState,
+    g: Graph,
+    x: Node,
+    fop: FftOp,
+    axis: u64,
+    opset_version: i64,
+    move out: str,
+) {
+    let xn = onnx_as_float(mut st, x)
+    let xshape = g.steps[x.slot].shape.view_of()
+    match fop {
+        .Fft => {
+            onnx_emit_dft_node(mut st, xn, axis, false, false, opset_version, move out)
+        }
+        .Ifft => {
+            onnx_emit_dft_node(mut st, xn, axis, true, false, opset_version, move out)
+        }
+        .Rfft => {
+            // Unsqueeze real signal [..., N, ...] -> [..., N, ..., 1], then DFT(onesided=1) -> [..., N/2+1, ..., 2].
+            let unsq_dims: Vec<i64> = [d.to_i64() for d in xshape]
+            unsq_dims.push(1i64)
+            let x_c1 = onnx_emit_reshape_i64(
+                mut st, xn, unsq_dims.view_of(), onnx_fresh_name(mut st, "_rfft_u"),
+            )
+            onnx_emit_dft_node(mut st, x_c1, axis, false, true, opset_version, move out)
+        }
+        .Irfft(out_len) => {
+            // Mirror conjugate-symmetric bins along `axis` to length `out_len`, run inverse DFT, take real part.
+            let bins = xshape[axis]
+            let full_spec: str = if out_len <= 2 {
+                xn
+            } else {
+                let mirror_end = if out_len % 2 == 0 { bins - 1 } else { bins }
+                if mirror_end <= 1 {
+                    xn
+                } else {
+                    // Build reverse indices [mirror_end-1, mirror_end-2, ..., 1]
+                    let ridxs: Vec<i64> = []
+                    let k = mirror_end - 1
+                    while k >= 1 {
+                        ridxs.push(k.to_i64())
+                        if k == 1 { break }
+                        k -= 1
+                    }
+                    let idx_c = onnx_emit_const_i64(mut st, [ridxs.len().to_i64()], ridxs.view_of())
+                    let tail = onnx_push_fresh(
+                        mut st, "_irfft_g", "Gather", [xn.clone(), idx_c], [onnx_attr_int("axis", axis.to_i64())],
+                    )
+                    // Conjugate tail: multiply last dim by [1.0, -1.0]
+                    let conj_c = onnx_emit_const_f32(mut st, [2], [1.0, -1.0])
+                    let tail_conj = onnx_push_fresh(mut st, "_irfft_cj", "Mul", [tail, conj_c], [])
+                    onnx_push_fresh(
+                        mut st, "_irfft_cat", "Concat", [xn, tail_conj], [onnx_attr_int("axis", axis.to_i64())],
+                    )
+                }
+            }
+            let inv = onnx_fresh_name(mut st, "_irfft_inv")
+            onnx_emit_dft_node(mut st, full_spec, axis, true, false, opset_version, inv.clone())
+            let last_ax = (xshape.len() - 1).to_i64()
+            let zero_idx = onnx_emit_const_i64(mut st, [], [0i64])
+            onnx_push_op(
+                mut st, "Gather", [inv, zero_idx], [onnx_attr_int("axis", last_ax)], move out,
+            )
+        }
+    }
+}
+
+// --- Op.Linalg Export (pure standard ONNX opset 18 decompositions) ---
+
+priv fn onnx_la_slice_2d(
+    mut st: OnnxExportState,
+    mat: str,
+    r0: u64,
+    r1: u64,
+    c0: u64,
+    c1: u64,
+) -> str {
+    let sc = onnx_emit_const_i64(mut st, [2i64], [r0.to_i64(), c0.to_i64()])
+    let ec = onnx_emit_const_i64(mut st, [2i64], [r1.to_i64(), c1.to_i64()])
+    let ac = onnx_emit_const_i64(mut st, [2i64], [0i64, 1i64])
+    onnx_push_fresh(mut st, "_las", "Slice", [mat.clone(), sc, ec, ac], [])
+}
+
+priv fn onnx_la_emit_tri_solve_2d(
+    mut st: OnnxExportState,
+    a_name: str,
+    b_name: str,
+    n: u64,
+    nrhs: u64,
+    is_lower: bool,
+    unit_diag: bool,
+) -> str {
+    let x_rows: Vec<str> = Vec.filled(n, "")
+    for step in 0..n {
+        let i = if is_lower { step } else { n - 1 - step }
+        let rhs = onnx_la_slice_2d(mut st, b_name, i, i + 1, 0, nrhs)
+        if step > 0 {
+            let prev_rows: Vec<str> = Vec.with_capacity(step)
+            if is_lower {
+                for j in 0..i { prev_rows.push(x_rows[j].clone()) }
+                let x_prev = if prev_rows.len() == 1 {
+                    prev_rows[0].clone()
+                } else {
+                    onnx_push_fresh(mut st, "_tsx", "Concat", move prev_rows, [onnx_attr_int("axis", 0i64)])
+                }
+                let a_seg = onnx_la_slice_2d(mut st, a_name, i, i + 1, 0, i)
+                let dot = onnx_push_fresh(mut st, "_tsd", "MatMul", [a_seg, x_prev], [])
+                rhs = onnx_push_fresh(mut st, "_tss", "Sub", [rhs, dot], [])
+            } else {
+                for j in i + 1..n { prev_rows.push(x_rows[j].clone()) }
+                let x_prev = if prev_rows.len() == 1 {
+                    prev_rows[0].clone()
+                } else {
+                    onnx_push_fresh(mut st, "_tsx", "Concat", move prev_rows, [onnx_attr_int("axis", 0i64)])
+                }
+                let a_seg = onnx_la_slice_2d(mut st, a_name, i, i + 1, i + 1, n)
+                let dot = onnx_push_fresh(mut st, "_tsd", "MatMul", [a_seg, x_prev], [])
+                rhs = onnx_push_fresh(mut st, "_tss", "Sub", [rhs, dot], [])
+            }
+        }
+        let xi = if unit_diag {
+            rhs
+        } else {
+            let diag = onnx_la_slice_2d(mut st, a_name, i, i + 1, i, i + 1)
+            onnx_push_fresh(mut st, "_tsdiv", "Div", [rhs, diag], [])
+        }
+        x_rows[i] = move xi
+    }
+    if n == 1 {
+        x_rows[0].clone()
+    } else {
+        onnx_push_fresh(mut st, "_tsout", "Concat", move x_rows, [onnx_attr_int("axis", 0i64)])
+    }
+}
+
+priv fn onnx_la_emit_cholesky(mut st: OnnxExportState, a_name: str, n: u64, move out: str) {
+    let at = onnx_emit_transpose(mut st, a_name, [1i64, 0i64], onnx_fresh_name(mut st, "_cht"))
+    let half = onnx_emit_const_f32(mut st, [], [0.5])
+    let sym = onnx_push_fresh(
+        mut st, "_chsym", "Mul", [onnx_push_fresh(mut st, "_chs", "Add", [a_name.clone(), at], []), half], [],
+    )
+    let rows_list: Vec<str> = Vec.with_capacity(n)
+    let row_vecs: Vec<Vec<str>> = []
+    let z11 = onnx_emit_const_f32(mut st, [1, 1], [0.0])
+    for i in 0..n {
+        let cur_row: Vec<str> = Vec.with_capacity(n)
+        for j in 0..n {
+            if j > i {
+                cur_row.push(z11.clone())
+            } else {
+                let acc = onnx_la_slice_2d(mut st, sym, i, i + 1, j, j + 1)
+                for k in 0..j {
+                    let rhs_k = if i == j { cur_row[k].clone() } else { row_vecs[j][k].clone() }
+                    let prod = onnx_push_fresh(
+                        mut st, "_chp", "Mul", [cur_row[k].clone(), move rhs_k], [],
+                    )
+                    acc = onnx_push_fresh(mut st, "_chsub", "Sub", [acc, prod], [])
+                }
+                let val = if i == j {
+                    onnx_push_fresh(mut st, "_chsq", "Sqrt", [acc], [])
+                } else {
+                    onnx_push_fresh(mut st, "_chdv", "Div", [acc, row_vecs[j][j].clone()], [])
+                }
+                cur_row.push(move val)
+            }
+        }
+        let row_cat = if n == 1 {
+            cur_row[0].clone()
+        } else {
+            onnx_push_fresh(mut st, "_chr", "Concat", cur_row.clone(), [onnx_attr_int("axis", 1i64)])
+        }
+        rows_list.push(move row_cat)
+        row_vecs.push(move cur_row)
+    }
+    if n == 1 {
+        onnx_push_op(mut st, "Identity", [rows_list[0].clone()], [], move out)
+    } else {
+        onnx_push_op(mut st, "Concat", move rows_list, [onnx_attr_int("axis", 0i64)], move out)
+    }
+}
+
+priv fn onnx_la_emit_solve_2d(
+    mut st: OnnxExportState,
+    a_name: str,
+    b_name: str,
+    n: u64,
+    nrhs: u64,
+) -> str {
+    // Augmented Gaussian elimination with partial pivoting over [A | B] -> [n, n + nrhs].
+    let total_c = n + nrhs
+    let aug = onnx_push_fresh(mut st, "_slv_aug", "Concat", [a_name.clone(), b_name.clone()], [onnx_attr_int("axis", 1i64)])
+    let row_idxs = onnx_emit_const_i64(mut st, [n.to_i64(), 1i64], Vec.from_fn(n) { r => r.to_i64() })
+    for k in 0..n {
+        // Find pivot row in [k..n] with max |aug[r, k]|.
+        let col_k = onnx_la_slice_2d(mut st, aug, k, n, k, k + 1)
+        let abs_c = onnx_push_fresh(mut st, "_slv_ab", "Abs", [col_k], [])
+        let piv_rel = onnx_push_fresh(
+            mut st, "_slv_am", "ArgMax", [abs_c], [onnx_attr_int("axis", 0i64), onnx_attr_int("keepdims", 0i64)],
+        )
+        let piv_rel_s = onnx_emit_reshape_i64(mut st, piv_rel, [], onnx_fresh_name(mut st, "_slv_ps"))
+        let k_c = onnx_emit_const_i64(mut st, [], [k.to_i64()])
+        let piv = onnx_push_fresh(mut st, "_slv_pv", "Add", [piv_rel_s, k_c.clone()], [])
+        // Swap row k and row piv.
+        let row_k = onnx_push_fresh(mut st, "_slv_rk", "Gather", [aug.clone(), k_c.clone()], [onnx_attr_int("axis", 0i64)])
+        let row_p = onnx_push_fresh(mut st, "_slv_rp", "Gather", [aug.clone(), piv.clone()], [onnx_attr_int("axis", 0i64)])
+        let rk_2d = onnx_emit_reshape_i64(mut st, row_k, [1i64, total_c.to_i64()], onnx_fresh_name(mut st, "_slv_rk2"))
+        let rp_2d = onnx_emit_reshape_i64(mut st, row_p, [1i64, total_c.to_i64()], onnx_fresh_name(mut st, "_slv_rp2"))
+        let is_k = onnx_push_fresh(mut st, "_slv_isk", "Equal", [row_idxs.clone(), k_c.clone()], [])
+        let is_p = onnx_push_fresh(mut st, "_slv_isp", "Equal", [row_idxs.clone(), piv], [])
+        let sw1 = onnx_push_fresh(mut st, "_slv_w1", "Where", [is_k, rp_2d.clone(), aug], [])
+        let swapped = onnx_push_fresh(mut st, "_slv_w2", "Where", [is_p, rk_2d, sw1], [])
+        // Eliminate rows r > k using pivot row rp_2d.
+        if k + 1 < n {
+            let piv_val = onnx_la_slice_2d(mut st, rp_2d, 0, 1, k, k + 1)
+            let col_all = onnx_la_slice_2d(mut st, swapped, 0, n, k, k + 1)
+            let factors = onnx_push_fresh(mut st, "_slv_fac", "Div", [col_all, piv_val], [])
+            let delta = onnx_push_fresh(mut st, "_slv_del", "MatMul", [factors, rp_2d], [])
+            let elim = onnx_push_fresh(mut st, "_slv_el", "Sub", [swapped.clone(), delta], [])
+            let gt_k = onnx_push_fresh(mut st, "_slv_gtk", "Greater", [row_idxs.clone(), k_c], [])
+            aug = onnx_push_fresh(mut st, "_slv_up", "Where", [gt_k, elim, swapped], [])
+        } else {
+            aug = swapped
+        }
+    }
+    let u_mat = onnx_la_slice_2d(mut st, aug, 0, n, 0, n)
+    let rhs_u = onnx_la_slice_2d(mut st, aug, 0, n, n, total_c)
+    onnx_la_emit_tri_solve_2d(mut st, u_mat, rhs_u, n, nrhs, false, false)
+}
+
+priv fn onnx_la_emit_qr(
+    mut st: OnnxExportState,
+    a_name: str,
+    m: u64,
+    n: u64,
+    complete: bool,
+    move out_q: str,
+    move out_r: str,
+) {
+    // Modified Gram-Schmidt QR producing Q [m, q_cols] and R [r_rows, n].
+    let k = std.num.min(m, n)
+    let q_cols = if complete { m } else { k }
+    let r_rows = if complete { m } else { k }
+    let q_list: Vec<str> = Vec.with_capacity(q_cols)
+    let r_cells: Vec<Vec<str>> = []
+    let z11 = onnx_emit_const_f32(mut st, [1, 1], [0.0])
+    let eps = onnx_emit_const_f32(mut st, [1, 1], [1.0e-12])
+    let one = onnx_emit_const_f32(mut st, [1, 1], [1.0])
+    for _ in 0..r_rows { r_cells.push(Vec.filled(n, z11.clone())) }
+
+    for j in 0..k {
+        let v = onnx_la_slice_2d(mut st, a_name, 0, m, j, j + 1)
+        for i in 0..j {
+            let qi_t = onnx_emit_transpose(mut st, q_list[i].clone(), [1i64, 0i64], onnx_fresh_name(mut st, "_qrt"))
+            let rij = onnx_push_fresh(mut st, "_qrr", "MatMul", [qi_t, v.clone()], [])
+            r_cells[i][j] = rij.clone()
+            let proj = onnx_push_fresh(mut st, "_qrp", "Mul", [q_list[i].clone(), rij], [])
+            v = onnx_push_fresh(mut st, "_qrs", "Sub", [v, proj], [])
+        }
+        let vt = onnx_emit_transpose(mut st, v, [1i64, 0i64], onnx_fresh_name(mut st, "_qrvt"))
+        let nrm2 = onnx_push_fresh(mut st, "_qrn2", "MatMul", [vt, v.clone()], [])
+        let nrm = onnx_push_fresh(mut st, "_qrn", "Sqrt", [nrm2], [])
+        r_cells[j][j] = nrm.clone()
+        let safe_nrm = onnx_push_fresh(mut st, "_qrsn", "Max", [nrm, eps.clone()], [])
+        let qj = onnx_push_fresh(mut st, "_qrq", "Div", [v, safe_nrm], [])
+        q_list.push(move qj)
+    }
+    // Fill remaining columns of R for m < n (j in k..n).
+    for j in k..n {
+        let aj = onnx_la_slice_2d(mut st, a_name, 0, m, j, j + 1)
+        for i in 0..k {
+            let qi_t = onnx_emit_transpose(mut st, q_list[i].clone(), [1i64, 0i64], onnx_fresh_name(mut st, "_qrt"))
+            r_cells[i][j] = onnx_push_fresh(mut st, "_qrr", "MatMul", [qi_t, aj.clone()], [])
+        }
+    }
+    // Complete basis if complete && k < m by orthogonalizing standard basis vectors e_0..e_{m-1}.
+    if complete && k < m {
+        for cand in 0..m {
+            if q_list.len() >= m { break }
+            let e_vals = Vec.filled(m, 0.0f32)
+            e_vals[cand] = 1.0
+            let v = onnx_emit_const_f32(mut st, [m, 1], e_vals.view_of())
+            for i in 0..q_list.len() {
+                let qi_t = onnx_emit_transpose(mut st, q_list[i].clone(), [1i64, 0i64], onnx_fresh_name(mut st, "_qct"))
+                let dot = onnx_push_fresh(mut st, "_qcd", "MatMul", [qi_t, v.clone()], [])
+                v = onnx_push_fresh(mut st, "_qcs", "Sub", [v, onnx_push_fresh(mut st, "_qcp", "Mul", [q_list[i].clone(), dot], [])], [])
+            }
+            let vt = onnx_emit_transpose(mut st, v, [1i64, 0i64], onnx_fresh_name(mut st, "_qcvt"))
+            let nrm = onnx_push_fresh(mut st, "_qcn", "Sqrt", [onnx_push_fresh(mut st, "_qcn2", "MatMul", [vt, v.clone()], [])], [])
+            let safe = onnx_push_fresh(mut st, "_qcsf", "Max", [nrm, one.clone()], [])
+            q_list.push(onnx_push_fresh(mut st, "_qcq", "Div", [v, safe], []))
+        }
+    }
+
+    if q_cols == 1 {
+        onnx_push_op(mut st, "Identity", [q_list[0].clone()], [], move out_q)
+    } else {
+        onnx_push_op(mut st, "Concat", move q_list, [onnx_attr_int("axis", 1i64)], move out_q)
+    }
+    let r_row_nodes: Vec<str> = Vec.with_capacity(r_rows)
+    for i in 0..r_rows {
+        if n == 1 {
+            r_row_nodes.push(r_cells[i][0].clone())
+        } else {
+            r_row_nodes.push(onnx_push_fresh(mut st, "_qrrc", "Concat", r_cells[i].clone(), [onnx_attr_int("axis", 1i64)]))
+        }
+    }
+    if r_rows == 1 {
+        onnx_push_op(mut st, "Identity", [r_row_nodes[0].clone()], [], move out_r)
+    } else {
+        onnx_push_op(mut st, "Concat", move r_row_nodes, [onnx_attr_int("axis", 0i64)], move out_r)
+    }
+}
+
+priv fn onnx_la_emit_eigh(
+    mut st: OnnxExportState,
+    a_name: str,
+    n: u64,
+    move out_evals: str,
+    move out_evecs: str,
+) {
+    // Symmetrize A and run cyclic Jacobi rotations using pure ONNX ops, then sort ascending.
+    let at = onnx_emit_transpose(mut st, a_name, [1i64, 0i64], onnx_fresh_name(mut st, "_eht"))
+    let half = onnx_emit_const_f32(mut st, [], [0.5])
+    let mat = onnx_push_fresh(
+        mut st, "_ehs", "Mul", [onnx_push_fresh(mut st, "_eha", "Add", [a_name.clone(), at], []), half], [],
+    )
+    let id_vals = Vec.filled(n * n, 0.0f32)
+    for i in 0..n { id_vals[i * n + i] = 1.0 }
+    let vecs = onnx_emit_const_f32(mut st, [n, n], id_vals.view_of())
+
+    let zero_c = onnx_emit_const_f32(mut st, [1, 1], [0.0])
+    let one_c = onnx_emit_const_f32(mut st, [1, 1], [1.0])
+    let two_c = onnx_emit_const_f32(mut st, [1, 1], [2.0])
+    let eps_c = onnx_emit_const_f32(mut st, [1, 1], [1.0e-12])
+    let sweeps: u64 = if n <= 1 { 0 } else if n <= 4 { 6 } else { 8 }
+    let row_idxs = onnx_emit_const_i64(mut st, [n.to_i64(), 1i64], Vec.from_fn(n) { r => r.to_i64() })
+    let col_idxs = onnx_emit_const_i64(mut st, [1i64, n.to_i64()], Vec.from_fn(n) { c => c.to_i64() })
+
+    for _ in 0..sweeps {
+        for p in 0..n {
+            for q in p + 1..n {
+                let app = onnx_la_slice_2d(mut st, mat, p, p + 1, p, p + 1)
+                let aqq = onnx_la_slice_2d(mut st, mat, q, q + 1, q, q + 1)
+                let apq = onnx_la_slice_2d(mut st, mat, p, p + 1, q, q + 1)
+                let abs_apq = onnx_push_fresh(mut st, "_eja", "Abs", [apq.clone()], [])
+                let big = onnx_push_fresh(mut st, "_ejb", "Greater", [abs_apq, eps_c.clone()], [])
+                let denom = onnx_push_fresh(mut st, "_ejd", "Mul", [two_c.clone(), apq], [])
+                let safe_den = onnx_push_fresh(mut st, "_ejsd", "Where", [big.clone(), denom, one_c.clone()], [])
+                let tau = onnx_push_fresh(
+                    mut st, "_ejtau", "Div",
+                    [onnx_push_fresh(mut st, "_ejdiff", "Sub", [aqq, app], []), safe_den],
+                    [],
+                )
+                let abs_tau = onnx_push_fresh(mut st, "_ejat", "Abs", [tau.clone()], [])
+                let sq = onnx_push_fresh(
+                    mut st, "_ejsq", "Sqrt",
+                    [onnx_push_fresh(
+                        mut st, "_ej1p", "Add",
+                        [one_c.clone(), onnx_push_fresh(mut st, "_ejt2", "Mul", [tau.clone(), tau.clone()], [])],
+                        [],
+                    )],
+                    [],
+                )
+                let t_mag = onnx_push_fresh(
+                    mut st, "_ejtm", "Div",
+                    [one_c.clone(), onnx_push_fresh(mut st, "_ejadd", "Add", [abs_tau, sq], [])],
+                    [],
+                )
+                let neg_tau = onnx_push_fresh(mut st, "_ejnt", "Less", [tau, zero_c.clone()], [])
+                let t_signed = onnx_push_fresh(
+                    mut st, "_ejts", "Where",
+                    [neg_tau, onnx_push_fresh(mut st, "_ejng", "Neg", [t_mag.clone()], []), t_mag],
+                    [],
+                )
+                let t = onnx_push_fresh(mut st, "_ejt", "Where", [big, t_signed, zero_c.clone()], [])
+                let c = onnx_push_fresh(
+                    mut st, "_ejc", "Div",
+                    [
+                        one_c.clone(),
+                        onnx_push_fresh(
+                            mut st, "_ejcsq", "Sqrt",
+                            [onnx_push_fresh(
+                                mut st, "_ejc1", "Add",
+                                [one_c.clone(), onnx_push_fresh(mut st, "_ejtt", "Mul", [t.clone(), t.clone()], [])],
+                                [],
+                            )],
+                            [],
+                        ),
+                    ],
+                    [],
+                )
+                let s = onnx_push_fresh(mut st, "_ejs", "Mul", [t, c.clone()], [])
+                let neg_s = onnx_push_fresh(mut st, "_ejns", "Neg", [s.clone()], [])
+
+                // Build Givens rotation matrix G (n x n) with G[p,p]=c, G[q,q]=c, G[p,q]=s, G[q,p]=-s.
+                let p_c = onnx_emit_const_i64(mut st, [], [p.to_i64()])
+                let q_c = onnx_emit_const_i64(mut st, [], [q.to_i64()])
+                let rp = onnx_push_fresh(mut st, "_gr_rp", "Equal", [row_idxs.clone(), p_c.clone()], [])
+                let rq = onnx_push_fresh(mut st, "_gr_rq", "Equal", [row_idxs.clone(), q_c.clone()], [])
+                let cp = onnx_push_fresh(mut st, "_gr_cp", "Equal", [col_idxs.clone(), p_c], [])
+                let cq = onnx_push_fresh(mut st, "_gr_cq", "Equal", [col_idxs.clone(), q_c], [])
+                let is_pp = onnx_push_fresh(mut st, "_gr_pp", "And", [rp.clone(), cp.clone()], [])
+                let is_qq = onnx_push_fresh(mut st, "_gr_qq", "And", [rq.clone(), cq.clone()], [])
+                let is_pq = onnx_push_fresh(mut st, "_gr_pq", "And", [rp, cq], [])
+                let is_qp = onnx_push_fresh(mut st, "_gr_qp", "And", [rq, cp], [])
+                let g0 = onnx_emit_const_f32(mut st, [n, n], id_vals.view_of())
+                let g1 = onnx_push_fresh(mut st, "_g1", "Where", [is_pp, c.clone(), g0], [])
+                let g2 = onnx_push_fresh(mut st, "_g2", "Where", [is_qq, c, g1], [])
+                let g3 = onnx_push_fresh(mut st, "_g3", "Where", [is_pq, s, g2], [])
+                let g_mat = onnx_push_fresh(mut st, "_g4", "Where", [is_qp, neg_s, g3], [])
+                let gt_mat = onnx_emit_transpose(mut st, g_mat, [1i64, 0i64], onnx_fresh_name(mut st, "_gt"))
+                mat = onnx_push_fresh(
+                    mut st, "_jm", "MatMul",
+                    [onnx_push_fresh(mut st, "_jm1", "MatMul", [gt_mat, mat], []), g_mat.clone()],
+                    [],
+                )
+                vecs = onnx_push_fresh(mut st, "_jv", "MatMul", [vecs, g_mat], [])
+            }
+        }
+    }
+
+    // Extract diagonal of `mat`, sort ascending via TopK(largest=0), and gather eigenvector columns.
+    let diag_elems: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let di = onnx_la_slice_2d(mut st, mat, i, i + 1, i, i + 1)
+        diag_elems.push(onnx_emit_reshape_i64(mut st, di, [1i64], onnx_fresh_name(mut st, "_ehd")))
+    }
+    let diag = if n == 1 {
+        diag_elems[0].clone()
+    } else {
+        onnx_push_fresh(mut st, "_ehdiag", "Concat", move diag_elems, [onnx_attr_int("axis", 0i64)])
+    }
+    let k_c = onnx_emit_const_i64(mut st, [1i64], [n.to_i64()])
+    let order_idx = onnx_fresh_name(mut st, "_ehord")
+    st.nodes.push(OnnxNodeProto {
+        inputs: [diag, k_c],
+        outputs: [out_evals.clone(), order_idx.clone()],
+        name: out_evals,
+        op_type: "TopK",
+        attrs: [
+            onnx_attr_int("axis", 0i64),
+            onnx_attr_int("largest", 0i64),
+            onnx_attr_int("sorted", 1i64),
+        ],
+        domain: "",
+    })
+    onnx_push_op(mut st, "Gather", [vecs, order_idx], [onnx_attr_int("axis", 1i64)], move out_evecs)
+}
+
+priv fn onnx_emit_linalg(
+    mut st: OnnxExportState,
+    g: Graph,
+    slot: u64,
+    a: Node,
+    b: Option<Node>,
+    lop: LinalgOp,
+    move out: str,
+) -> i64 fails { Error } {
+    let an = onnx_as_float(mut st, a)
+    let a_sh = g.steps[a.slot].shape.view_of()
+    let m = a_sh[0]
+    let n = a_sh[1]
+    match lop {
+        .Slogdet => {
+            let det = onnx_push_fresh(mut st, "_det", "Det", [an], [])
+            let sgn = onnx_fresh_name(mut st, "${out}_sign")
+            onnx_push_op(mut st, "Sign", [det.clone()], [], sgn.clone())
+            let ad = onnx_push_fresh(mut st, "_adet", "Abs", [det], [])
+            onnx_push_op(mut st, "Log", [ad], [], move out)
+            st.aux_names.insert(onnx_aux_key(slot, 0), move sgn)
+            ONNX_DTYPE_FLOAT
+        }
+        .Cholesky => {
+            onnx_la_emit_cholesky(mut st, an, n, move out)
+            ONNX_DTYPE_FLOAT
+        }
+        .TriangularSolve { side, unit_diag } => {
+            let .Some(bn_node) = b else { fail .UnsupportedOp }
+            let bn = onnx_as_float(mut st, bn_node)
+            let b_sh = g.steps[bn_node.slot].shape.view_of()
+            let is_1d = b_sh.len() == 1
+            let nrhs = if is_1d { 1 } else { b_sh[1] }
+            let b2d = if is_1d {
+                onnx_emit_reshape_i64(mut st, bn, [n.to_i64(), 1i64], onnx_fresh_name(mut st, "_tsb2"))
+            } else {
+                bn
+            }
+            let x2d = onnx_la_emit_tri_solve_2d(mut st, an, b2d, n, nrhs, side is .Lower, unit_diag)
+            if is_1d {
+                let _ = onnx_emit_reshape_i64(mut st, x2d, [n.to_i64()], move out)
+            } else {
+                onnx_push_op(mut st, "Identity", [x2d], [], move out)
+            }
+            ONNX_DTYPE_FLOAT
+        }
+        .Solve => {
+            let .Some(bn_node) = b else { fail .UnsupportedOp }
+            let bn = onnx_as_float(mut st, bn_node)
+            let b_sh = g.steps[bn_node.slot].shape.view_of()
+            let is_1d = b_sh.len() == 1
+            let nrhs = if is_1d { 1 } else { b_sh[1] }
+            let b2d = if is_1d {
+                onnx_emit_reshape_i64(mut st, bn, [n.to_i64(), 1i64], onnx_fresh_name(mut st, "_slb2"))
+            } else {
+                bn
+            }
+            let x2d = onnx_la_emit_solve_2d(mut st, an, b2d, n, nrhs)
+            if is_1d {
+                let _ = onnx_emit_reshape_i64(mut st, x2d, [n.to_i64()], move out)
+            } else {
+                onnx_push_op(mut st, "Identity", [x2d], [], move out)
+            }
+            ONNX_DTYPE_FLOAT
+        }
+        .Inv => {
+            let id_vals = Vec.filled(n * n, 0.0f32)
+            for i in 0..n { id_vals[i * n + i] = 1.0 }
+            let id_c = onnx_emit_const_f32(mut st, [n, n], id_vals.view_of())
+            let inv = onnx_la_emit_solve_2d(mut st, an, id_c, n, n)
+            onnx_push_op(mut st, "Identity", [inv], [], move out)
+            ONNX_DTYPE_FLOAT
+        }
+        .Qr(mode) => {
+            let r_name = onnx_fresh_name(mut st, "${out}_R")
+            onnx_la_emit_qr(mut st, an, m, n, mode is .Complete, move out, r_name.clone())
+            st.aux_names.insert(onnx_aux_key(slot, 0), move r_name)
+            ONNX_DTYPE_FLOAT
+        }
+        .Eigh => {
+            let vecs_name = onnx_fresh_name(mut st, "${out}_vecs")
+            onnx_la_emit_eigh(mut st, an, n, move out, vecs_name.clone())
+            st.aux_names.insert(onnx_aux_key(slot, 0), move vecs_name)
+            ONNX_DTYPE_FLOAT
+        }
+        .Svd(mode) => {
+            let s_name = onnx_fresh_name(mut st, "${out}_S")
+            let vt_name = onnx_fresh_name(mut st, "${out}_Vt")
+            let at = onnx_emit_transpose(mut st, an, [1i64, 0i64], onnx_fresh_name(mut st, "_svdat"))
+            let zero_c = onnx_emit_const_f32(mut st, [], [0.0])
+            let eps_c = onnx_emit_const_f32(mut st, [], [1.0e-12])
+            if m >= n {
+                // Gram G = A^T @ A [n, n] -> eigh -> reverse order -> S [n], V [n, n], U = A @ V / S [m, n].
+                let gram = onnx_push_fresh(mut st, "_svdg", "MatMul", [at, an.clone()], [])
+                let ev_asc = onnx_fresh_name(mut st, "_svde")
+                let vv_asc = onnx_fresh_name(mut st, "_svdv")
+                onnx_la_emit_eigh(mut st, gram, n, ev_asc.clone(), vv_asc.clone())
+                let rev_c = onnx_emit_const_i64(mut st, [n.to_i64()], Vec.from_fn(n) { i => (n - 1 - i).to_i64() })
+                let ev_desc = onnx_push_fresh(mut st, "_svded", "Gather", [ev_asc, rev_c.clone()], [onnx_attr_int("axis", 0i64)])
+                let v_desc = onnx_push_fresh(mut st, "_svdvd", "Gather", [vv_asc, rev_c], [onnx_attr_int("axis", 1i64)])
+                let ev_pos = onnx_push_fresh(mut st, "_svdep", "Max", [ev_desc, zero_c], [])
+                onnx_push_op(mut st, "Sqrt", [ev_pos], [], s_name.clone())
+                let _ = onnx_emit_transpose(mut st, v_desc, [1i64, 0i64], vt_name.clone())
+                let av = onnx_push_fresh(mut st, "_svdav", "MatMul", [an, v_desc], [])
+                let safe_s = onnx_push_fresh(mut st, "_svdss", "Max", [s_name.clone(), eps_c], [])
+                let u_thin = onnx_push_fresh(mut st, "_svdu", "Div", [av, safe_s], [])
+                if mode is .Thin || m == n {
+                    onnx_push_op(mut st, "Identity", [u_thin], [], move out)
+                } else {
+                    // Complete U [m, m] via QR on u_thin.
+                    let dummy_r = onnx_fresh_name(mut st, "_svdr")
+                    onnx_la_emit_qr(mut st, u_thin, m, n, true, move out, dummy_r)
+                }
+            } else {
+                // Gram G = A @ A^T [m, m] -> eigh -> reverse -> S [m], U [m, m], Vt = (U^T @ A) / S [m, n].
+                let gram = onnx_push_fresh(mut st, "_svdg", "MatMul", [an.clone(), at], [])
+                let ev_asc = onnx_fresh_name(mut st, "_svde")
+                let uu_asc = onnx_fresh_name(mut st, "_svdu0")
+                onnx_la_emit_eigh(mut st, gram, m, ev_asc.clone(), uu_asc.clone())
+                let rev_c = onnx_emit_const_i64(mut st, [m.to_i64()], Vec.from_fn(m) { i => (m - 1 - i).to_i64() })
+                let ev_desc = onnx_push_fresh(mut st, "_svded", "Gather", [ev_asc, rev_c.clone()], [onnx_attr_int("axis", 0i64)])
+                onnx_push_op(mut st, "Gather", [uu_asc, rev_c], [onnx_attr_int("axis", 1i64)], out.clone())
+                let ev_pos = onnx_push_fresh(mut st, "_svdep", "Max", [ev_desc, zero_c], [])
+                onnx_push_op(mut st, "Sqrt", [ev_pos], [], s_name.clone())
+                let ut = onnx_emit_transpose(mut st, out, [1i64, 0i64], onnx_fresh_name(mut st, "_svdut"))
+                let uta = onnx_push_fresh(mut st, "_svduta", "MatMul", [ut, an], [])
+                let s_col = onnx_emit_reshape_i64(mut st, s_name, [m.to_i64(), 1i64], onnx_fresh_name(mut st, "_svdsc"))
+                let safe_s = onnx_push_fresh(mut st, "_svdss", "Max", [s_col, eps_c], [])
+                let vt_thin = onnx_push_fresh(mut st, "_svdvt0", "Div", [uta, safe_s], [])
+                if mode is .Thin {
+                    onnx_push_op(mut st, "Identity", [vt_thin], [], vt_name.clone())
+                } else {
+                    let v_thin = onnx_emit_transpose(mut st, vt_thin, [1i64, 0i64], onnx_fresh_name(mut st, "_svdvth"))
+                    let v_full = onnx_fresh_name(mut st, "_svdvf")
+                    let dummy_r = onnx_fresh_name(mut st, "_svdr")
+                    onnx_la_emit_qr(mut st, v_thin, n, m, true, v_full.clone(), dummy_r)
+                    let _ = onnx_emit_transpose(mut st, v_full, [1i64, 0i64], vt_name.clone())
+                }
+            }
+            st.aux_names.insert(onnx_aux_key(slot, 0), move s_name)
+            st.aux_names.insert(onnx_aux_key(slot, 1), move vt_name)
+            ONNX_DTYPE_FLOAT
+        }
+    }
+}
+
+// --- Control-Flow Subgraph Export (Cond -> If, WhileLoop -> Loop, Scan -> Scan) ---
+
+priv fn onnx_make_vi(name: str, elem_type: i64, shape: [u64]) -> OnnxValueInfo {
+    OnnxValueInfo {
+        name: name.clone(),
+        elem_type,
+        dims: [d.to_i64() for d in shape],
+        dim_params: Vec.filled(shape.len(), ""),
+        has_dynamic: false,
+        has_shape: true,
+    }
+}
+
+// Exports an isolated subgraph `sub` into an `OnnxGraphProto`, binding `explicit_inputs` as
+// subgraph `inputs` and `capture_bindings` directly to outer-scope SSA names.
+priv fn onnx_export_subgraph_proto(
+    sub: Graph,
+    sub_name: str,
+    explicit_inputs: [(Node, str, i64)],
+    capture_bindings: [(Node, str, i64)],
+    sub_outputs: [(Node, str, i64)],
+    options: OnnxExportOptions,
+) -> OnnxGraphProto fails { Error } {
+    let n_steps = sub.steps.len()
+    let st = OnnxExportState {
+        nodes: [],
+        initializers: [],
+        inputs: [],
+        used_names: Set.new(),
+        counter: 0,
+        slot_name: Vec.filled(n_steps, ""),
+        slot_dtype: Vec.filled(n_steps, ONNX_DTYPE_FLOAT),
+        aux_names: [],
+    }
+    let prebound = Vec.filled(n_steps, false)
+    let gp_inputs: Vec<OnnxValueInfo> = []
+    for ei in explicit_inputs {
+        let _ = st.used_names.insert(ei.1.clone())
+        st.slot_name[ei.0.slot] = ei.1.clone()
+        st.slot_dtype[ei.0.slot] = ei.2
+        prebound[ei.0.slot] = true
+        gp_inputs.push(onnx_make_vi(ei.1, ei.2, sub.steps[ei.0.slot].shape.view_of()))
+    }
+    for cb in capture_bindings {
+        let _ = st.used_names.insert(cb.1.clone())
+        st.slot_name[cb.0.slot] = cb.1.clone()
+        st.slot_dtype[cb.0.slot] = cb.2
+        prebound[cb.0.slot] = true
+    }
+
+    let active = Vec.filled(n_steps, false)
+    let dummy_uses = Vec.filled(n_steps, 0u64)
+    for out_item in sub_outputs { active[out_item.0.slot] = true }
+    for k in 0..n_steps {
+        let i = n_steps - 1 - k
+        if active[i] && !prebound[i] {
+            onnx_mark_step_inputs_graph(sub, sub.steps[i].op, mut active, mut dummy_uses)
+        }
+    }
+
+    for i in 0..n_steps {
+        if !active[i] || prebound[i] { continue }
+        onnx_export_single_step(sub, i, options, mut st)?
+    }
+
+    let gp_outputs: Vec<OnnxValueInfo> = []
+    for out_item in sub_outputs {
+        let onode = out_item.0
+        let target_name = out_item.1
+        let target_dt = out_item.2
+        let src_name = onnx_as_dtype(mut st, onode, target_dt)
+        let final_name: str = if src_name == target_name {
+            src_name
+        } else {
+            onnx_push_op(mut st, "Identity", [src_name], [], target_name.clone())
+            target_name.clone()
+        }
+        gp_outputs.push(onnx_make_vi(final_name, target_dt, sub.steps[onode.slot].shape.view_of()))
+    }
+
+    OnnxGraphProto {
+        name: sub_name.clone(),
+        nodes: move st.nodes,
+        initializers: move st.initializers,
+        inputs: move gp_inputs,
+        outputs: move gp_outputs,
+    }
+}
+
+// Inline-emits a subgraph `sub` directly into an existing `OnnxExportState` (used for WhileLoop's
+// initial condition evaluation and in-body next condition evaluation).
+priv fn onnx_inline_subgraph_into_state(
+    sub: Graph,
+    bindings: [(Node, str, i64)],
+    output_node: Node,
+    target_dt: i64,
+    options: OnnxExportOptions,
+    mut st: OnnxExportState,
+) -> str fails { Error } {
+    let n_steps = sub.steps.len()
+    let local_st = OnnxExportState {
+        nodes: [],
+        initializers: [],
+        inputs: [],
+        used_names: st.used_names.clone(),
+        counter: st.counter,
+        slot_name: Vec.filled(n_steps, ""),
+        slot_dtype: Vec.filled(n_steps, ONNX_DTYPE_FLOAT),
+        aux_names: [],
+    }
+    let prebound = Vec.filled(n_steps, false)
+    for b in bindings {
+        let _ = local_st.used_names.insert(b.1.clone())
+        local_st.slot_name[b.0.slot] = b.1.clone()
+        local_st.slot_dtype[b.0.slot] = b.2
+        prebound[b.0.slot] = true
+    }
+    let active = Vec.filled(n_steps, false)
+    let dummy_uses = Vec.filled(n_steps, 0u64)
+    active[output_node.slot] = true
+    for k in 0..n_steps {
+        let i = n_steps - 1 - k
+        if active[i] && !prebound[i] {
+            onnx_mark_step_inputs_graph(sub, sub.steps[i].op, mut active, mut dummy_uses)
+        }
+    }
+    for i in 0..n_steps {
+        if !active[i] || prebound[i] { continue }
+        onnx_export_single_step(sub, i, options, mut local_st)?
+    }
+    let res_name = onnx_as_dtype(mut local_st, output_node, target_dt)
+    for nd in local_st.nodes { st.nodes.push(nd.clone()) }
+    for init in local_st.initializers { st.initializers.push(init.clone()) }
+    st.used_names = move local_st.used_names
+    st.counter = local_st.counter
+    res_name
+}
+
+priv fn onnx_emit_cond(
+    mut st: OnnxExportState,
+    g: Graph,
+    slot: u64,
+    cid: u64,
+    options: OnnxExportOptions,
+    move out: str,
+) -> i64 fails { Error } {
+    let c = g.cond_ops[cid]
+    let pred_b = onnx_as_bool(mut st, c.pred)
+    let true_caps: Vec<(Node, str, i64)> = []
+    let false_caps: Vec<(Node, str, i64)> = []
+    for k in 0..c.captures.len() {
+        let cap_node = c.captures[k]
+        let cap_name = st.slot_name[cap_node.slot]
+        let cap_dt = st.slot_dtype[cap_node.slot]
+        if c.true_inputs[k] is .Some(tin) {
+            true_caps.push((tin, cap_name.clone(), cap_dt))
+        }
+        if c.false_inputs[k] is .Some(fin) {
+            false_caps.push((fin, cap_name.clone(), cap_dt))
+        }
+    }
+    let n_outs = c.true_outputs.len()
+    let out_names: Vec<str> = Vec.with_capacity(n_outs)
+    let true_outs: Vec<(Node, str, i64)> = Vec.with_capacity(n_outs)
+    let false_outs: Vec<(Node, str, i64)> = Vec.with_capacity(n_outs)
+    let primary_dt = ONNX_DTYPE_FLOAT
+    for k in 0..n_outs {
+        let onm = if k == 0 { out.clone() } else { onnx_fresh_name(mut st, "${out}_o$k") }
+        let dt = if options.preserve_node_dtypes {
+            onnx_heme_to_dtype(c.true_sub.steps[c.true_outputs[k].slot].dtype)
+        } else {
+            ONNX_DTYPE_FLOAT
+        }
+        if k == 0 { primary_dt = dt }
+        if k > 0 { st.aux_names.insert(onnx_aux_key(slot, k - 1), onm.clone()) }
+        out_names.push(onm)
+        true_outs.push((c.true_outputs[k], "_if_t_$k", dt))
+        false_outs.push((c.false_outputs[k], "_if_f_$k", dt))
+    }
+    let then_gp = onnx_export_subgraph_proto(
+        c.true_sub, "${out}_then", [], true_caps, true_outs, options,
+    )?
+    let else_gp = onnx_export_subgraph_proto(
+        c.false_sub, "${out}_else", [], false_caps, false_outs, options,
+    )?
+    st.nodes.push(OnnxNodeProto {
+        inputs: [pred_b],
+        outputs: move out_names,
+        name: out,
+        op_type: "If",
+        attrs: [
+            onnx_attr_graph("then_branch", move then_gp),
+            onnx_attr_graph("else_branch", move else_gp),
+        ],
+        domain: "",
+    })
+    primary_dt
+}
+
+priv fn onnx_emit_while_loop(
+    mut st: OnnxExportState,
+    g: Graph,
+    slot: u64,
+    wid: u64,
+    options: OnnxExportOptions,
+    move out: str,
+) -> i64 fails { Error } {
+    let w = g.while_ops[wid]
+    let n_states = w.init.len()
+    let m_const = onnx_emit_const_i64(mut st, [], [w.max_iters.to_i64()])
+
+    // Evaluate initial condition `cond_sub(w.init, w.captures)` in outer graph.
+    let init_cond_binds: Vec<(Node, str, i64)> = []
+    let state_dts: Vec<i64> = Vec.with_capacity(n_states)
+    let loop_inputs: Vec<str> = Vec.with_capacity(2 + n_states)
+    loop_inputs.push(m_const)
+    for k in 0..n_states {
+        let dt = if options.preserve_node_dtypes {
+            onnx_heme_to_dtype(g.steps[w.init[k].slot].dtype)
+        } else {
+            ONNX_DTYPE_FLOAT
+        }
+        state_dts.push(dt)
+        let snm = onnx_as_dtype(mut st, w.init[k], dt)
+        init_cond_binds.push((w.cond_state_inputs[k], snm, dt))
+    }
+    for k in 0..w.captures.len() {
+        if w.cond_capture_inputs[k] is .Some(cin) {
+            let cap = w.captures[k]
+            init_cond_binds.push((cin, st.slot_name[cap.slot].clone(), st.slot_dtype[cap.slot]))
+        }
+    }
+    let cond_init_b = onnx_inline_subgraph_into_state(
+        w.cond_sub, init_cond_binds, w.cond_output, ONNX_DTYPE_BOOL, options, mut st,
+    )?
+    loop_inputs.push(cond_init_b)
+    for k in 0..n_states {
+        loop_inputs.push(onnx_as_dtype(mut st, w.init[k], state_dts[k]))
+    }
+
+    // Build ONNX Loop `body` subgraph: inputs [iter_num, cond_in, s0, ...], outputs [cond_next, s0_next, ...].
+    let body_st = OnnxExportState {
+        nodes: [],
+        initializers: [],
+        inputs: [],
+        used_names: Set.new(),
+        counter: 0,
+        slot_name: Vec.filled(w.body_sub.steps.len(), ""),
+        slot_dtype: Vec.filled(w.body_sub.steps.len(), ONNX_DTYPE_FLOAT),
+        aux_names: [],
+    }
+    let iter_name = "_loop_iter"
+    let cond_in_name = "_loop_cond_in"
+    let _ = body_st.used_names.insert(iter_name.clone())
+    let _ = body_st.used_names.insert(cond_in_name.clone())
+    let gp_inputs: Vec<OnnxValueInfo> = [
+        onnx_make_vi(iter_name, ONNX_DTYPE_INT64, []),
+        onnx_make_vi(cond_in_name, ONNX_DTYPE_BOOL, []),
+    ]
+    let prebound = Vec.filled(w.body_sub.steps.len(), false)
+    for k in 0..n_states {
+        let b_in = w.body_state_inputs[k]
+        let nm = "_loop_s_$k"
+        let _ = body_st.used_names.insert(nm.clone())
+        body_st.slot_name[b_in.slot] = nm.clone()
+        body_st.slot_dtype[b_in.slot] = state_dts[k]
+        prebound[b_in.slot] = true
+        gp_inputs.push(onnx_make_vi(nm, state_dts[k], w.body_sub.steps[b_in.slot].shape.view_of()))
+    }
+    for k in 0..w.captures.len() {
+        let cap = w.captures[k]
+        let cname = st.slot_name[cap.slot]
+        let _ = body_st.used_names.insert(cname.clone())
+        if w.body_capture_inputs[k] is .Some(bin) {
+            body_st.slot_name[bin.slot] = cname.clone()
+            body_st.slot_dtype[bin.slot] = st.slot_dtype[cap.slot]
+            prebound[bin.slot] = true
+        }
+    }
+    let active = Vec.filled(w.body_sub.steps.len(), false)
+    let dummy_uses = Vec.filled(w.body_sub.steps.len(), 0u64)
+    for bo in w.body_outputs { active[bo.slot] = true }
+    for kk in 0..w.body_sub.steps.len() {
+        let ii = w.body_sub.steps.len() - 1 - kk
+        if active[ii] && !prebound[ii] {
+            onnx_mark_step_inputs_graph(w.body_sub, w.body_sub.steps[ii].op, mut active, mut dummy_uses)
+        }
+    }
+    for ii in 0..w.body_sub.steps.len() {
+        if !active[ii] || prebound[ii] { continue }
+        onnx_export_single_step(w.body_sub, ii, options, mut body_st)?
+    }
+
+    // Evaluate `cond_sub(next_states, captures)` inside `body` to produce `cond_next`.
+    let next_cond_binds: Vec<(Node, str, i64)> = []
+    let next_state_names: Vec<str> = Vec.with_capacity(n_states)
+    for k in 0..n_states {
+        let nm = onnx_as_dtype(mut body_st, w.body_outputs[k], state_dts[k])
+        next_state_names.push(nm.clone())
+        next_cond_binds.push((w.cond_state_inputs[k], nm, state_dts[k]))
+    }
+    for k in 0..w.captures.len() {
+        if w.cond_capture_inputs[k] is .Some(cin) {
+            let cap = w.captures[k]
+            next_cond_binds.push((cin, st.slot_name[cap.slot].clone(), st.slot_dtype[cap.slot]))
+        }
+    }
+    let cond_next = onnx_inline_subgraph_into_state(
+        w.cond_sub, next_cond_binds, w.cond_output, ONNX_DTYPE_BOOL, options, mut body_st,
+    )?
+    let gp_outputs: Vec<OnnxValueInfo> = [onnx_make_vi(cond_next, ONNX_DTYPE_BOOL, [])]
+    for k in 0..n_states {
+        let onm = "_loop_so_$k"
+        onnx_push_op(mut body_st, "Identity", [next_state_names[k].clone()], [], onm.clone())
+        gp_outputs.push(onnx_make_vi(
+            onm, state_dts[k], w.body_sub.steps[w.body_outputs[k].slot].shape.view_of(),
+        ))
+    }
+    let body_gp = OnnxGraphProto {
+        name: "${out}_body",
+        nodes: move body_st.nodes,
+        initializers: move body_st.initializers,
+        inputs: move gp_inputs,
+        outputs: move gp_outputs,
+    }
+
+    let out_names: Vec<str> = Vec.with_capacity(n_states)
+    for k in 0..n_states {
+        let onm = if k == 0 { out.clone() } else { onnx_fresh_name(mut st, "${out}_s$k") }
+        if k > 0 { st.aux_names.insert(onnx_aux_key(slot, k - 1), onm.clone()) }
+        out_names.push(onm)
+    }
+    st.nodes.push(OnnxNodeProto {
+        inputs: move loop_inputs,
+        outputs: move out_names,
+        name: out,
+        op_type: "Loop",
+        attrs: [onnx_attr_graph("body", move body_gp)],
+        domain: "",
+    })
+    state_dts[0]
+}
+
+priv fn onnx_emit_scan(
+    mut st: OnnxExportState,
+    g: Graph,
+    slot: u64,
+    sid: u64,
+    options: OnnxExportOptions,
+    move out: str,
+) -> i64 fails { Error } {
+    let sc = g.scan_ops[sid]
+    let carry_dt = if options.preserve_node_dtypes {
+        onnx_heme_to_dtype(g.steps[sc.init_carry.slot].dtype)
+    } else {
+        ONNX_DTYPE_FLOAT
+    }
+    let xs_dt = if options.preserve_node_dtypes {
+        onnx_heme_to_dtype(g.steps[sc.xs.slot].dtype)
+    } else {
+        ONNX_DTYPE_FLOAT
+    }
+    let y_dt = if options.preserve_node_dtypes {
+        onnx_heme_to_dtype(sc.body_sub.steps[sc.body_y_output.slot].dtype)
+    } else {
+        ONNX_DTYPE_FLOAT
+    }
+    let carry_in_nm = onnx_as_dtype(mut st, sc.init_carry, carry_dt)
+    let xs_in_nm = onnx_as_dtype(mut st, sc.xs, xs_dt)
+    let caps: Vec<(Node, str, i64)> = []
+    for k in 0..sc.captures.len() {
+        if sc.body_capture_inputs[k] is .Some(bin) {
+            let cap = sc.captures[k]
+            caps.push((bin, st.slot_name[cap.slot].clone(), st.slot_dtype[cap.slot]))
+        }
+    }
+    let body_gp = onnx_export_subgraph_proto(
+        sc.body_sub,
+        "${out}_scan_body",
+        [(sc.body_carry_input, "_scan_c_in", carry_dt), (sc.body_x_input, "_scan_x_in", xs_dt)],
+        caps,
+        [(sc.body_carry_output, "_scan_c_out", carry_dt), (sc.body_y_output, "_scan_y_out", y_dt)],
+        options,
+    )?
+    let ys_out = onnx_fresh_name(mut st, "${out}_ys")
+    st.aux_names.insert(onnx_aux_key(slot, 0), ys_out.clone())
+    st.nodes.push(OnnxNodeProto {
+        inputs: [carry_in_nm, xs_in_nm],
+        outputs: [out.clone(), ys_out],
+        name: out,
+        op_type: "Scan",
+        attrs: [
+            onnx_attr_graph("body", move body_gp),
+            onnx_attr_int("num_scan_inputs", 1i64),
+            onnx_attr_int_list("scan_input_axes", [sc.axis.to_i64()]),
+            onnx_attr_int_list("scan_output_axes", [sc.stack_axis.to_i64()]),
+        ],
+        domain: "",
+    })
+    carry_dt
+}
+
+// --- Public Streaming, External-Data, and TrainingInfo Export APIs ---
+
+/// Exports `g` to an ONNX `ModelProto` streamed directly into `sink` without buffering the entire
+/// serialized model in one contiguous `Vec<u8>`.
+pub fn Graph.export_onnx_to_sink<S: IoByteSink>(
+    g: Graph,
+    outputs: [Node],
+    model_name: str,
+    options: OnnxExportOptions,
+    mut sink: S,
+) fails { Error } {
+    let dummy_ext = CountingByteSink.new()
+    let inline_opts = OnnxExportOptions {
+        dynamic_axes: options.dynamic_axes.clone(),
+        weight_dtype: options.weight_dtype,
+        preserve_node_dtypes: options.preserve_node_dtypes,
+        opset_version: options.opset_version,
+        external_data_threshold_bytes: 0,
+        external_data_location: options.external_data_location.clone(),
+    }
+    let _ = onnx_export_to_sinks_impl(g, outputs, model_name, inline_opts, mut sink, mut dummy_ext)?
+}
+
+/// Streams an ONNX `ModelProto` into `model_sink` while offloading every initializer whose encoded
+/// byte size is at least `options.external_data_threshold_bytes` into `data_sink` (setting ONNX
+/// `TensorProto.external_data` and `data_location = EXTERNAL`). Returns the count of offloaded tensors.
+pub fn Graph.export_onnx_with_external_data_to_sinks<SM: IoByteSink, SD: IoByteSink>(
+    g: Graph,
+    outputs: [Node],
+    model_name: str,
+    options: OnnxExportOptions,
+    mut model_sink: SM,
+    mut data_sink: SD,
+) -> u64 fails { Error } {
+    onnx_export_to_sinks_impl(g, outputs, model_name, options, mut model_sink, mut data_sink)?
+}
+
+/// Exports `g` to an ONNX `ModelProto` plus external sidecar tensor bytes (`OnnxExternalExport`),
+/// offloading tensors `>= options.external_data_threshold_bytes` (defaulting to `1` byte if `0`
+/// is passed to this explicit external-data entry point).
+pub fn Graph.export_onnx_with_external_data(
+    g: Graph,
+    outputs: [Node],
+    model_name: str,
+    options: OnnxExportOptions,
+) -> OnnxExternalExport fails { Error } {
+    let eff_opts = OnnxExportOptions {
+        dynamic_axes: options.dynamic_axes.clone(),
+        weight_dtype: options.weight_dtype,
+        preserve_node_dtypes: options.preserve_node_dtypes,
+        opset_version: options.opset_version,
+        external_data_threshold_bytes: if options.external_data_threshold_bytes == 0 {
+            1
+        } else {
+            options.external_data_threshold_bytes
+        },
+        external_data_location: if options.external_data_location.is_empty() {
+            "model.onnx.data"
+        } else {
+            options.external_data_location.clone()
+        },
+    }
+    let loc = eff_opts.external_data_location.clone()
+    let m_sink = VecByteSink.new()
+    let d_sink = VecByteSink.new()
+    let ext_count = onnx_export_to_sinks_impl(g, outputs, model_name, eff_opts, mut m_sink, mut d_sink)?
+    OnnxExternalExport {
+        model_bytes: m_sink.into_bytes(),
+        external_data: d_sink.into_bytes(),
+        external_location: move loc,
+        external_tensor_count: ext_count,
+    }
+}
+
+/// Embeds one or more `OnnxTrainingInfoSpec` entries into `ModelProto.training_info` (field 20)
+/// alongside a base exported ONNX model `base_model_bytes`.
+pub fn export_onnx_training_info(
+    base_model_bytes: [u8],
+    specs: [OnnxTrainingInfoSpec],
+) -> Vec<u8> fails { Error } {
+    if specs.is_empty() { fail .InvalidHyperparameter }
+    let base = onnx_decode_model_proto(base_model_bytes)?
+    if !base.has_graph { fail .BadFormat }
+    let ti_protos: Vec<OnnxTrainingInfoProto> = Vec.with_capacity(specs.len())
+    for spec in specs {
+        let alg_m = onnx_decode_model_proto(spec.algorithm_model.view_of())?
+        if !alg_m.has_graph { fail .BadFormat }
+        let ti = OnnxTrainingInfoProto {
+            has_algorithm: true,
+            algorithm: move alg_m.graph,
+            initialization_binding: spec.initialization_binding.clone(),
+            update_binding: spec.update_binding.clone(),
+        }
+        if spec.initialization_model is .Some(init_bytes) {
+            let init_m = onnx_decode_model_proto(init_bytes.view_of())?
+            if !init_m.has_graph { fail .BadFormat }
+            ti.has_initialization = true
+            ti.initialization = move init_m.graph
+        }
+        ti_protos.push(move ti)
+    }
+
+    let extra_len: u64 = 0
+    for ti in ti_protos {
+        extra_len += pb_bytes_field_len(20, onnx_training_info_byte_len(ti))
+    }
+    let out: Vec<u8> = Vec.with_capacity(base_model_bytes.len() + extra_len)
+    out.push_bytes(base_model_bytes)
+    for ti in ti_protos {
+        let tlen = onnx_training_info_byte_len(ti)
+        pb_push_tag(mut out, 20, PB_WIRE_LEN)
+        pb_push_varint(mut out, tlen)
+        onnx_write_training_info(mut out, ti)
+    }
+    out
+}
