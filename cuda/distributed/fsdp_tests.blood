@@ -902,3 +902,329 @@ test "FsdpSession handles frozen params, n_params < world, native accum_steps > 
         cuda_assert_close(f_pf.read_unit_param(2, wu2)?, g_ref.read(wr1)?, 0.0002)
     }
 }
+
+test "FsdpSession FlatParam intra-tensor sharding splits a single giant tensor across 4 ranks and matches CPU" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // Single parameter W of shape [8, 8] (64 floats = 256 bytes) across W = 4 ranks -> 64B per rank!
+        let x_data: Vec<f32> = [(i.to_f32() * 0.13 - 1.2) for i in 0..32]
+        let y_data: Vec<f32> = [(i.to_f32() * 0.07 - 0.5) for i in 0..32]
+        let w_data: Vec<f32> = [((i % 11).to_f32() * 0.08 - 0.4) for i in 0..64]
+        let x_all = heme.Tensor.new([4, 8], x_data)?
+        let y_all = heme.Tensor.new([4, 8], y_data)?
+        let w_init = heme.Tensor.new([8, 8], w_data)?
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x_all.clone())
+        let yc = g_cpu.data(y_all.clone())
+        let wc = g_cpu.parameter(w_init.clone())
+        let lc = g_cpu.mse(g_cpu.matmul(xc, wc)?, yc)?
+        g_cpu.minimize(lc, opt)?
+
+        let g_f = heme.Graph.new()
+        let xf = g_f.input(heme.Tensor.zeros([1, 8])?)
+        let yf = g_f.data(heme.Tensor.zeros([1, 8])?)
+        let wf = g_f.parameter(w_init.clone())
+        let lf = g_f.mse(g_f.matmul(xf, wf)?, yf)?
+
+        let fcfg = FsdpConfig { sharding: .FlatParam, prefetch: true, cpu_offload: false }
+        let fsdp = FsdpSession.open_with_config(
+            mut g_f, lf, opt, heme.TrainConfig {}, fcfg, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer FsdpSession.close(move fsdp)
+        assert fsdp.sharding_strategy() == .FlatParam
+        assert fsdp.total_param_bytes() == 256
+        // Every rank owns exactly 1/4 of the single 256-byte tensor!
+        for r in 0..4 {
+            assert fsdp.owned_param_bytes(r) == 64
+        }
+
+        fsdp.assign_shards(xf, x_all.chunk(0, 4)?)?
+        fsdp.assign_shards(yf, y_all.chunk(0, 4)?)?
+        for _ in 0..4 {
+            let l_c = g_cpu.train_step()?
+            let l_f = fsdp.train_step()?
+            assert (l_c - l_f).abs() < 0.0002
+        }
+        assert fsdp.persistent_handle_reuses() > 0
+        cuda_assert_close(fsdp.read_param(wf)?, g_cpu.read(wc)?, 0.0002)
+    }
+}
+
+test "FsdpSession supports typed I64 Embedding leaves, unit prefetch overlap, and CPU offloading" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. Typed leaf (I64 IndexTensor Embedding) in whole-graph FlatParam FSDP.
+        let tok_all = heme.IndexTensor.new([4, 2], [0i64, 3i64, 1i64, 2i64, 2i64, 0i64, 3i64, 1i64])?
+        let tgt_all = heme.Tensor.new([4, 2, 4], [
+            0.2, -0.1, 0.3, 0.4,   -0.2, 0.5, 0.1, -0.3,
+            0.4, 0.1, -0.2, 0.2,    0.0, -0.4, 0.3, 0.5,
+            -0.1, 0.2, 0.4, -0.2,   0.3, 0.1, -0.5, 0.2,
+            0.5, -0.3, 0.2, 0.1,   -0.4, 0.2, 0.0, 0.3,
+        ])?
+        let emb_init = heme.Tensor.new([4, 4], [
+            0.1, 0.2, -0.1, 0.3,
+            -0.2, 0.4, 0.2, -0.1,
+            0.3, -0.3, 0.1, 0.2,
+            0.0, 0.1, -0.2, 0.4,
+        ])?
+        let opt = heme.Optimizer.Adam { lr: 0.05 }
+
+        let g_cpu = heme.Graph.new()
+        let idx_c = g_cpu.index_input(tok_all)?
+        let tc = g_cpu.data(tgt_all.clone())
+        let ec = g_cpu.parameter(emb_init.clone())
+        let yc = g_cpu.index_select(ec, idx_c, 0)?
+        let lc = g_cpu.mse(yc, tc)?
+        g_cpu.minimize(lc, opt)?
+
+        let g_f = heme.Graph.new()
+        let idx_f = g_f.index_input(heme.IndexTensor.new([2, 2], [0i64, 0i64, 0i64, 0i64])?)?
+        let tf = g_f.data(heme.Tensor.zeros([2, 2, 4])?)
+        let ef = g_f.parameter(emb_init.clone())
+        let yf = g_f.index_select(ef, idx_f, 0)?
+        let lf = g_f.mse(yf, tf)?
+
+        let fsdp_emb = FsdpSession.open_with_config(
+            mut g_f, lf, opt, heme.TrainConfig {},
+            FsdpConfig { sharding: .FlatParam, prefetch: true, cpu_offload: false },
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer FsdpSession.close(move fsdp_emb)
+
+        let idx_sh0 = heme.IndexTensor.new([2, 2], [0i64, 3i64, 1i64, 2i64])?
+        let idx_sh1 = heme.IndexTensor.new([2, 2], [2i64, 0i64, 3i64, 1i64])?
+        fsdp_emb.assign_index_shards(idx_f, [idx_sh0, idx_sh1])?
+        fsdp_emb.assign_shards(tf, tgt_all.chunk(0, 2)?)?
+        for _ in 0..4 {
+            let l_c = g_cpu.train_step()?
+            let l_f = fsdp_emb.train_step()?
+            assert (l_c - l_f).abs() < 0.0002
+        }
+        cuda_assert_close(fsdp_emb.read_param(ef)?, g_cpu.read(ec)?, 0.0002)
+
+        // 2. Multi-unit FSDP with prefetch overlap + CPU parameter/optimizer offload + FlatParam!
+        let x_all = heme.Tensor.new([4, 2], [
+            1.0, -0.5, -0.5, 1.0,
+            0.5, 0.5, -1.0, -0.25,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.4, -0.2, -0.3, 0.6,
+            0.2, 0.3, -0.5, -0.1,
+        ])?
+        let w0_init = heme.Tensor.new([2, 2], [0.5, -0.25, 0.25, 0.5])?
+        let w1_init = heme.Tensor.new([2, 2], [0.3, 0.1, -0.2, 0.4])?
+
+        let g_ref = heme.Graph.new()
+        let (_, _, w0r, w1r, lr) = dist_two_matmul_graph(mut g_ref, x_all, y_all, w0_init, w1_init)?
+        g_ref.minimize(lr, opt)?
+
+        let u0 = heme.Graph.new()
+        let xu0 = u0.input(heme.Tensor.zeros([2, 2])?)
+        let wu0 = u0.parameter(w0_init.clone())
+        let yu0 = u0.matmul(xu0, wu0)?
+
+        let u1 = heme.Graph.new()
+        let xu1 = u1.input(heme.Tensor.zeros([2, 2])?)
+        let tu1 = u1.data(heme.Tensor.zeros([2, 2])?)
+        let wu1 = u1.parameter(w1_init.clone())
+        let yu1 = u1.matmul(xu1, wu1)?
+        let lu1 = u1.mse(yu1, tu1)?
+
+        let inter_u: Vec<heme.Graph> = Vec.with_capacity(1)
+        inter_u.push(move u0)
+        let f_off = FsdpSession.open_units_with_config(
+            mut inter_u,
+            [PipelineStageSpec { input: xu0, output: yu0 }],
+            mut u1,
+            PipelineFinalStageSpec { input: xu1, target: tu1, output: yu1, loss: lu1 },
+            opt,
+            heme.TrainConfig {},
+            FsdpConfig { sharding: .FlatParam, prefetch: true, cpu_offload: true },
+            ref_path,
+            [0, 1],
+            SessionOptions {},
+        )?
+        defer FsdpSession.close(move f_off)
+        assert f_off.is_cpu_offload_enabled()
+
+        let x_sh = x_all.chunk(0, 2)?
+        let y_sh = y_all.chunk(0, 2)?
+        for _ in 0..4 {
+            let l_r = g_ref.train_step()?
+            let l_f = f_off.train_step_units(x_sh, y_sh)?
+            assert (l_r - l_f).abs() < 0.0002
+        }
+        assert f_off.prefetch_count() > 0
+        assert f_off.persistent_handle_reuses() > 0
+        let ostats = f_off.offload_stats()
+        assert ostats.prefetch_count > 0 && ostats.offload_count > 0
+        cuda_assert_close(f_off.read_unit_param(0, wu0)?, g_ref.read(w0r)?, 0.0002)
+        cuda_assert_close(f_off.read_unit_param(1, wu1)?, g_ref.read(w1r)?, 0.0002)
+    }
+}
+
+priv fn run_ranked_fsdp_worker(
+    ref_path: str,
+    rank: i32,
+    shared_id: [u8],
+    x_shard: heme.Tensor,
+    y_shard: heme.Tensor,
+    w0_init: heme.Tensor,
+    w1_init: heme.Tensor,
+) -> (f32, Vec<f32>) needs { Native } fails { Error } {
+    try {
+        let g = heme.Graph.new()
+        let (x, y, w0, _, loss) = dist_two_matmul_graph(
+            mut g, heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?, w0_init, w1_init,
+        )?
+        let pg = ProcessGroup.bootstrap(rank, 2, rank, ref_path) { _r, _w, _id =>
+            shared_id.to_vec()
+        }?
+        let fsdp = FsdpSession.open_with_pg(
+            mut g, loss, heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 },
+            heme.TrainConfig {},
+            FsdpConfig { sharding: .FlatParam, prefetch: true, cpu_offload: false },
+            move pg, SessionOptions {},
+        )?
+        defer FsdpSession.close(move fsdp)
+        assert fsdp.is_multi_node() && fsdp.rank() == rank && fsdp.world_size() == 2
+
+        fsdp.assign_local(x, x_shard)?
+        fsdp.assign_local(y, y_shard)?
+        let last_loss: f32 = 0.0
+        for _ in 0..4 { last_loss = fsdp.train_step()? }
+        (last_loss, fsdp.read_param(w0)?.data().to_vec())
+    } catch {
+        _ => fail Error.Runtime(95)
+    }
+}
+
+test "FsdpSession.open_with_pg matches CPU across 2 concurrent multi-node ranked threads" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? || std.tasks.Tasks.width() < 2 { return }
+
+        let x_all = heme.Tensor.new([4, 2], [
+            1.0, -0.5, -0.5, 1.0,
+            0.5, 0.5, -1.0, -0.25,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.4, -0.2, -0.3, 0.6,
+            0.2, 0.3, -0.5, -0.1,
+        ])?
+        let w0_init = heme.Tensor.new([2, 2], [0.5, -0.25, 0.25, 0.5])?
+        let w1_init = heme.Tensor.new([2, 2], [0.3, 0.1, -0.2, 0.4])?
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+
+        let g_cpu = heme.Graph.new()
+        let (_, _, w0c, _, lc) = dist_two_matmul_graph(mut g_cpu, x_all, y_all, w0_init, w1_init)?
+        g_cpu.minimize(lc, opt)?
+        let last_cpu: f32 = 0.0
+        for _ in 0..4 { last_cpu = g_cpu.train_step()? }
+        let exp_w0 = g_cpu.read(w0c)?
+
+        let x_sh = x_all.chunk(0, 2)?
+        let y_sh = y_all.chunk(0, 2)?
+        let shared_id = CommId.generate(ref_path)?.as_bytes().to_vec()
+        let out: Vec<Result<(f32, Vec<f32>), Error>> = Vec.filled(2, .Err(.Runtime(0)))
+        std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 1) { r, mut slot =>
+            slot[0] = try run_ranked_fsdp_worker(
+                ref_path, r.to_i32(), shared_id, x_sh[r], y_sh[r], w0_init, w1_init,
+            )
+        }
+        let r0 = out[0].clone()?
+        let r1 = out[1].clone()?
+        assert (r0.0 - last_cpu).abs() < 0.0002 && (r1.0 - last_cpu).abs() < 0.0002
+        cuda_assert_close(heme.Tensor.new([2, 2], r0.1)?, exp_w0, 0.0002)
+        cuda_assert_close(heme.Tensor.new([2, 2], r1.1)?, exp_w0, 0.0002)
+    }
+}
+
+priv fn run_ranked_fsdp_norm_accum_worker(
+    ref_path: str,
+    rank: i32,
+    shared_id: [u8],
+    sharding: FsdpShardingStrategy,
+    x_shard: heme.Tensor,
+    y_shard: heme.Tensor,
+    w0_init: heme.Tensor,
+    w1_init: heme.Tensor,
+) -> (f32, Vec<f32>, Vec<f32>) needs { Native } fails { Error } {
+    try {
+        let g = heme.Graph.new()
+        let (x, y, w0, _, loss) = dist_two_matmul_graph(
+            mut g, heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?, w0_init, w1_init,
+        )?
+        let pg = ProcessGroup.bootstrap(rank, 2, rank, ref_path) { _r, _w, _id =>
+            shared_id.to_vec()
+        }?
+        let cfg = heme.TrainConfig {
+            clip: .Norm { max_norm: 0.25, epsilon: 1.0e-6 },
+            accum_steps: 2,
+        }
+        let fsdp = FsdpSession.open_with_pg(
+            mut g, loss, heme.Optimizer.Adam { lr: 0.05 }, cfg,
+            FsdpConfig { sharding, prefetch: true, cpu_offload: false },
+            move pg, SessionOptions {},
+        )?
+        defer FsdpSession.close(move fsdp)
+        fsdp.assign_local(x, x_shard)?
+        fsdp.assign_local(y, y_shard)?
+        let _ = fsdp.train_step()?
+        let w0_step0 = fsdp.read_param(w0)?.data().to_vec()
+        let last_loss: f32 = 0.0
+        for _ in 1..4 { last_loss = fsdp.train_step()? }
+        (last_loss, w0_step0, fsdp.read_param(w0)?.data().to_vec())
+    } catch {
+        _ => fail Error.Runtime(195)
+    }
+}
+
+test "FsdpSession ranked WholeParam and FlatParam support global GradClip.Norm and accum_steps > 1" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? || std.tasks.Tasks.width() < 2 { return }
+
+        let x_all = heme.Tensor.new([4, 2], [1.0, -0.5, -0.5, 1.0, 0.5, 0.5, -1.0, -0.25])?
+        let y_all = heme.Tensor.new([4, 2], [0.4, -0.2, -0.3, 0.6, 0.2, 0.3, -0.5, -0.1])?
+        let w0_init = heme.Tensor.new([2, 2], [0.5, -0.25, 0.25, 0.5])?
+        let w1_init = heme.Tensor.new([2, 2], [0.3, 0.1, -0.2, 0.4])?
+        let opt = heme.Optimizer.Adam { lr: 0.05 }
+        let cfg = heme.TrainConfig {
+            clip: .Norm { max_norm: 0.25, epsilon: 1.0e-6 },
+            accum_steps: 2,
+        }
+
+        let g_cpu = heme.Graph.new()
+        let (_, _, w0c, _, lc) = dist_two_matmul_graph(mut g_cpu, x_all, y_all, w0_init, w1_init)?
+        g_cpu.minimize_with(lc, opt, cfg)?
+        let last_cpu: f32 = 0.0
+        for _ in 0..4 { last_cpu = g_cpu.train_step()? }
+        let exp_w0 = g_cpu.read(w0c)?
+
+        let x_sh = x_all.chunk(0, 2)?
+        let y_sh = y_all.chunk(0, 2)?
+        let strategies: [FsdpShardingStrategy; 2] = [.WholeParam, .FlatParam]
+        for strat in strategies {
+            let cid = CommId.generate(ref_path)?.as_bytes().to_vec()
+            let out: Vec<Result<(f32, Vec<f32>, Vec<f32>), Error>> = Vec.filled(2, .Err(.Runtime(0)))
+            std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 1) { r, mut slot =>
+                slot[0] = try run_ranked_fsdp_norm_accum_worker(
+                    ref_path, r.to_i32(), cid, strat, x_sh[r], y_sh[r], w0_init, w1_init,
+                )
+            }
+            let r0 = out[0].clone()?
+            let r1 = out[1].clone()?
+            assert r0.1.view_of().eq(w0_init.data()) && r1.1.view_of().eq(w0_init.data())
+            assert (r0.0 - last_cpu).abs() < 0.0003 && (r1.0 - last_cpu).abs() < 0.0003
+            cuda_assert_close(heme.Tensor.new([2, 2], r0.2)?, exp_w0, 0.0003)
+            cuda_assert_close(heme.Tensor.new([2, 2], r1.2)?, exp_w0, 0.0003)
+        }
+    }
+}

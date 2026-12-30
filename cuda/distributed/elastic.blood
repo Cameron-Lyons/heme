@@ -1,0 +1,1738 @@
+/// Elastic fault-tolerant training (`ElasticSupervisor`) and reshardable `DistributedCheckpoint`
+/// save/load for `heme.cuda`:
+/// - `ElasticSupervisor`: rank health & heartbeat tracking, timeout sweeping, failure reporting,
+///   graceful draining, elastic scale-up/scale-down, quorum validation, and clean rank
+///   reconfiguration producing a fresh `ProcessGroup` with incremented generation.
+/// - `DistributedCheckpoint`: CRC-32 checksummed binary checkpoint format (`HEME_DCKP`) with
+///   `caps: []`-clean pluggable `save_with`/`load_with` adapters covering canonical parameters,
+///   optimizer moments/step scalars (Adam/SGD/RMSprop/Adagrad), `.State` model buffers, RNG state,
+///   and training metadata — reshardable across arbitrary world sizes `W_src -> W_dst` for
+///   `DistributedSession`, `Zero1DistributedSession`, `Zero2DistributedSession`, `FsdpSession`
+///   (`WholeParam` and `FlatParam`), `PipelineSession`, and `TensorParallelSession`.
+namespace heme.cuda
+
+// =========================================================================
+// 1. Elastic Supervisor (Health, Heartbeats, Failure Detection, Reconfigure)
+// =========================================================================
+
+/// Configuration for `ElasticSupervisor`.
+@derive(Copy, Show)
+pub struct ElasticConfig {
+    /// Minimum healthy ranks required to maintain quorum and continue training.
+    pub min_world_size: u64 = 1
+    /// Maximum ranks permitted during elastic scale-up.
+    pub max_world_size: u64 = 64
+    /// Heartbeat staleness threshold in milliseconds before a rank is declared timed out.
+    pub heartbeat_timeout_ms: u64 = 30000
+    /// Maximum failure-driven reconfigurations permitted before failing permanently.
+    pub max_restarts: u64 = 3
+    /// Minimum healthy fraction of registered ranks in `(0.0, 1.0]` required for quorum.
+    pub quorum_fraction: f32 = 0.5
+}
+
+/// Lifecycle state of a single managed rank in `ElasticSupervisor`.
+@derive(Copy, Eq, Show)
+pub enum RankStatus {
+    /// Rank is healthy and sending timely heartbeats.
+    Healthy
+    /// Rank missed a soft probe or reported degraded health.
+    Suspect
+    /// Rank failed or exceeded `heartbeat_timeout_ms`.
+    Failed
+    /// Rank is gracefully draining before leaving the group.
+    Draining
+    /// Rank has been removed by a reconfiguration.
+    Removed
+}
+
+/// Per-rank health telemetry tracked by `ElasticSupervisor`.
+@derive(Copy, Eq, Show)
+pub struct RankHealth {
+    pub rank: u64
+    pub device: i32
+    pub status: RankStatus
+    pub last_heartbeat_ms: u64
+    pub last_step: u64
+    pub failure_count: u64
+}
+
+/// Auditable lifecycle event recorded by `ElasticSupervisor`.
+@derive(Copy, Eq, Show)
+pub enum ElasticEvent {
+    Heartbeat { rank: u64, timestamp_ms: u64, step: u64 }
+    HeartbeatTimeout { rank: u64, elapsed_ms: u64 }
+    RankFailed { rank: u64, reason_code: i32 }
+    RankDraining { rank: u64 }
+    RankJoined { device: i32 }
+    Reconfigured { generation: u64, old_world: u64, new_world: u64 }
+}
+
+/// Reconfiguration plan produced by `ElasticSupervisor.plan_reconfigure`, mapping compacted
+/// surviving ranks into dense `0..new_world_size-1` order.
+@derive(Show)
+pub struct ElasticReconfigPlan {
+    pub generation: u64
+    pub active_devices: Vec<i32>
+    pub surviving_old_ranks: Vec<u64>
+    pub removed_old_ranks: Vec<u64>
+    pub new_world_size: u64
+}
+
+/// Fault-tolerant elastic membership & health supervisor tracking heartbeats, timeouts,
+/// failures, graceful drains, scale-up joins, quorum enforcement, and clean `ProcessGroup`
+/// reconfigurations across generations.
+pub struct ElasticSupervisor {
+    priv config: ElasticConfig
+    priv ranks: Vec<RankHealth>
+    priv pending_join_devices: Vec<(i32, u64)>
+    priv generation_num: u64
+    priv restart_num: u64
+    priv event_log: Vec<ElasticEvent>
+}
+
+/// Creates a new `ElasticSupervisor` monitoring `initial_devices` at initial timestamp `now_ms`.
+pub fn ElasticSupervisor.new(
+    config: ElasticConfig,
+    initial_devices: [i32],
+    now_ms: u64,
+) -> ElasticSupervisor fails { heme.Error } {
+    validate_devices(initial_devices)?
+    if config.min_world_size == 0
+        || config.max_world_size < config.min_world_size
+        || initial_devices.len() < config.min_world_size
+        || initial_devices.len() > config.max_world_size
+        || config.heartbeat_timeout_ms == 0
+        || !config.quorum_fraction.is_finite()
+        || config.quorum_fraction <= 0.0
+        || config.quorum_fraction > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    let ranks: Vec<RankHealth> = Vec.with_capacity(initial_devices.len())
+    for r in 0..initial_devices.len() {
+        ranks.push(RankHealth {
+            rank: r,
+            device: initial_devices[r],
+            status: .Healthy,
+            last_heartbeat_ms: now_ms,
+            last_step: 0,
+            failure_count: 0,
+        })
+    }
+    ElasticSupervisor {
+        config,
+        ranks,
+        pending_join_devices: [],
+        generation_num: 0,
+        restart_num: 0,
+        event_log: [],
+    }
+}
+
+/// Records a heartbeat from `rank` at `timestamp_ms` and training `step`, restoring `.Suspect`
+/// ranks back to `.Healthy`.
+pub fn ElasticSupervisor.record_heartbeat(
+    mut sup: ElasticSupervisor,
+    rank: u64,
+    timestamp_ms: u64,
+    step: u64,
+) fails { heme.Error } {
+    if rank >= sup.ranks.len() { fail .OutOfBounds { axis: 0, index: rank } }
+    if sup.ranks[rank].status is .Failed | .Removed { fail .InvalidHyperparameter }
+    if timestamp_ms >= sup.ranks[rank].last_heartbeat_ms {
+        sup.ranks[rank].last_heartbeat_ms = timestamp_ms
+    }
+    if step >= sup.ranks[rank].last_step { sup.ranks[rank].last_step = step }
+    if sup.ranks[rank].status is .Suspect { sup.ranks[rank].status = .Healthy }
+    sup.event_log.push(.Heartbeat { rank, timestamp_ms, step })
+}
+
+/// Marks `rank` as `.Suspect` (e.g. after a transient collective slow-down or soft probe miss).
+pub fn ElasticSupervisor.mark_suspect(
+    mut sup: ElasticSupervisor,
+    rank: u64,
+) fails { heme.Error } {
+    if rank >= sup.ranks.len() { fail .OutOfBounds { axis: 0, index: rank } }
+    if sup.ranks[rank].status is .Healthy { sup.ranks[rank].status = .Suspect }
+}
+
+/// Sweeps all active ranks at timestamp `now_ms`, transitioning any rank whose heartbeat age
+/// exceeds `config.heartbeat_timeout_ms` into `.Failed` and returning the newly failed ranks.
+pub fn ElasticSupervisor.sweep_timeouts(
+    mut sup: ElasticSupervisor,
+    now_ms: u64,
+) -> Vec<u64> {
+    let newly_failed: Vec<u64> = []
+    for r in 0..sup.ranks.len() {
+        if !(sup.ranks[r].status is .Healthy | .Suspect) { continue }
+        if now_ms > sup.ranks[r].last_heartbeat_ms {
+            let elapsed = now_ms - sup.ranks[r].last_heartbeat_ms
+            if elapsed > sup.config.heartbeat_timeout_ms {
+                sup.ranks[r].status = .Failed
+                sup.ranks[r].failure_count += 1
+                sup.event_log.push(.HeartbeatTimeout { rank: r, elapsed_ms: elapsed })
+                newly_failed.push(r)
+            }
+        }
+    }
+    newly_failed
+}
+
+/// Explicitly reports a failure on `rank` with backend/transport error `reason_code`.
+pub fn ElasticSupervisor.report_failure(
+    mut sup: ElasticSupervisor,
+    rank: u64,
+    reason_code: i32,
+) fails { heme.Error } {
+    if rank >= sup.ranks.len() { fail .OutOfBounds { axis: 0, index: rank } }
+    sup.ranks[rank].status = .Failed
+    sup.ranks[rank].failure_count += 1
+    sup.event_log.push(.RankFailed { rank, reason_code })
+}
+
+/// Requests graceful scale-down draining of `rank` on the next reconfiguration boundary.
+pub fn ElasticSupervisor.drain_rank(
+    mut sup: ElasticSupervisor,
+    rank: u64,
+) fails { heme.Error } {
+    if rank >= sup.ranks.len() { fail .OutOfBounds { axis: 0, index: rank } }
+    if sup.ranks[rank].status is .Healthy | .Suspect {
+        sup.ranks[rank].status = .Draining
+        sup.event_log.push(.RankDraining { rank })
+    }
+}
+
+/// Queues a new healthy `device` ordinal to join on the next elastic scale-up reconfiguration.
+pub fn ElasticSupervisor.add_device(
+    mut sup: ElasticSupervisor,
+    device: i32,
+    now_ms: u64,
+) fails { heme.Error } {
+    if device < 0 { fail .InvalidHyperparameter }
+    for rh in sup.ranks {
+        if (rh.status is .Healthy | .Suspect) && rh.device == device {
+            fail .InvalidHyperparameter
+        }
+    }
+    for pj in sup.pending_join_devices {
+        if pj.0 == device { fail .InvalidHyperparameter }
+    }
+    let projected = sup.healthy_ranks().len() + sup.pending_join_devices.len() + 1
+    if projected > sup.config.max_world_size { fail .InvalidHyperparameter }
+    sup.pending_join_devices.push((device, now_ms))
+    sup.event_log.push(.RankJoined { device })
+}
+
+/// Returns all currently healthy or suspect rank indices in ascending order.
+pub fn ElasticSupervisor.healthy_ranks(sup: ElasticSupervisor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for rh in sup.ranks {
+        if rh.status is .Healthy | .Suspect { out.push(rh.rank) }
+    }
+    out
+}
+
+/// Returns all currently failed rank indices.
+pub fn ElasticSupervisor.failed_ranks(sup: ElasticSupervisor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for rh in sup.ranks {
+        if rh.status is .Failed { out.push(rh.rank) }
+    }
+    out
+}
+
+/// Returns the physical device ordinals of all currently healthy ranks.
+pub fn ElasticSupervisor.healthy_devices(sup: ElasticSupervisor) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for rh in sup.ranks {
+        if rh.status is .Healthy | .Suspect { out.push(rh.device) }
+    }
+    out
+}
+
+/// Returns the `RankHealth` record for `rank`.
+pub fn ElasticSupervisor.rank_health(
+    sup: ElasticSupervisor,
+    rank: u64,
+) -> RankHealth fails { heme.Error } {
+    if rank >= sup.ranks.len() { fail .OutOfBounds { axis: 0, index: rank } }
+    sup.ranks[rank]
+}
+
+/// Returns a borrowed slice of all currently tracked `RankHealth` records.
+pub fn ElasticSupervisor.all_health(sup: ElasticSupervisor) -> [RankHealth] from { sup } {
+    sup.ranks.view_of()
+}
+
+/// Returns `true` if surviving + pending-join ranks satisfy both `min_world_size` and `quorum_fraction`.
+pub fn ElasticSupervisor.has_quorum(sup: ElasticSupervisor) -> bool {
+    let alive = sup.healthy_ranks().len() + sup.pending_join_devices.len()
+    if alive < sup.config.min_world_size { return false }
+    let base = sup.ranks.len()
+    if base == 0 { return alive >= sup.config.min_world_size }
+    let min_q = (base.to_f64() * sup.config.quorum_fraction.to_f64()).ceil().to_u64()
+    alive >= min_q
+}
+
+/// Returns `true` if any rank has failed, is draining, or a new device is queued to join.
+pub fn ElasticSupervisor.needs_reconfigure(sup: ElasticSupervisor) -> bool {
+    if !sup.pending_join_devices.is_empty() { return true }
+    for rh in sup.ranks {
+        if rh.status is .Failed | .Draining { return true }
+    }
+    false
+}
+
+/// Returns the current membership generation number (incremented on every reconfiguration).
+pub fn ElasticSupervisor.generation(sup: ElasticSupervisor) -> u64 { sup.generation_num }
+/// Returns the cumulative number of failure-triggered restarts performed so far.
+pub fn ElasticSupervisor.restart_count(sup: ElasticSupervisor) -> u64 { sup.restart_num }
+/// Returns the chronological audit log of `ElasticEvent`s.
+pub fn ElasticSupervisor.events(sup: ElasticSupervisor) -> [ElasticEvent] from { sup } {
+    sup.event_log.view_of()
+}
+
+/// Computes and commits a clean membership reconfiguration: drops `.Failed`/`.Draining` ranks,
+/// admits queued scale-up devices, enforces quorum and `max_restarts`, compacts survivors into
+/// dense rank indices `0..new_world-1`, and increments `generation()`.
+pub fn ElasticSupervisor.plan_reconfigure(
+    mut sup: ElasticSupervisor,
+) -> ElasticReconfigPlan fails { heme.Error } {
+    let had_failure = false
+    let surviving_old: Vec<u64> = []
+    let removed_old: Vec<u64> = []
+    let active_devices: Vec<i32> = []
+    let next_ranks: Vec<RankHealth> = []
+
+    for rh in sup.ranks {
+        if rh.status is .Healthy | .Suspect {
+            let new_r = next_ranks.len()
+            surviving_old.push(rh.rank)
+            active_devices.push(rh.device)
+            next_ranks.push(RankHealth {
+                rank: new_r,
+                device: rh.device,
+                status: .Healthy,
+                last_heartbeat_ms: rh.last_heartbeat_ms,
+                last_step: rh.last_step,
+                failure_count: rh.failure_count,
+            })
+        } else {
+            if rh.status is .Failed { had_failure = true }
+            removed_old.push(rh.rank)
+        }
+    }
+    for pj in sup.pending_join_devices {
+        let new_r = next_ranks.len()
+        active_devices.push(pj.0)
+        next_ranks.push(RankHealth {
+            rank: new_r,
+            device: pj.0,
+            status: .Healthy,
+            last_heartbeat_ms: pj.1,
+            last_step: 0,
+            failure_count: 0,
+        })
+    }
+
+    let new_world = next_ranks.len()
+    if !sup.has_quorum() || new_world < sup.config.min_world_size
+        || new_world > sup.config.max_world_size {
+        fail .InvalidHyperparameter
+    }
+    if had_failure {
+        if sup.restart_num >= sup.config.max_restarts { fail .InvalidHyperparameter }
+        sup.restart_num += 1
+    }
+
+    let old_world = sup.ranks.len()
+    sup.generation_num += 1
+    sup.ranks = move next_ranks
+    sup.pending_join_devices.clear()
+    sup.event_log.push(.Reconfigured {
+        generation: sup.generation_num,
+        old_world,
+        new_world,
+    })
+
+    ElasticReconfigPlan {
+        generation: sup.generation_num,
+        active_devices,
+        surviving_old_ranks: surviving_old,
+        removed_old_ranks: removed_old,
+        new_world_size: new_world,
+    }
+}
+
+/// Plans and commits a reconfiguration and immediately opens a fresh local `ProcessGroup`
+/// over the compacted surviving/joined devices.
+pub fn ElasticSupervisor.reconfigure_process_group(
+    mut sup: ElasticSupervisor,
+    path: str,
+) -> (ElasticReconfigPlan, ProcessGroup) needs { Native } fails { Error, heme.Error } {
+    let plan = sup.plan_reconfigure()?
+    let pg = ProcessGroup.local(path, plan.active_devices)?
+    (move plan, move pg)
+}
+
+/// Plans and commits a reconfiguration and opens a fresh local `ProcessGroup` concurrently
+/// via `ProcessGroup.local_parallel` (deadlock-free on blocking NCCL/RCCL backends).
+pub fn ElasticSupervisor.reconfigure_process_group_parallel(
+    mut sup: ElasticSupervisor,
+    path: str,
+) -> (ElasticReconfigPlan, ProcessGroup) needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    let plan = sup.plan_reconfigure()?
+    let pg = ProcessGroup.local_parallel(path, plan.active_devices)?
+    (move plan, move pg)
+}
+
+// =========================================================================
+// 2. Reshardable Distributed Checkpoint (`HEME_DCKP` + CRC-32)
+// =========================================================================
+
+priv const DCKP_MAGIC: [u8; 9] = [72, 69, 77, 69, 95, 68, 67, 75, 80] // "HEME_DCKP"
+priv const DCKP_VERSION: u32 = 1
+
+/// Parallelism strategy recorded when capturing a `DistributedCheckpoint`.
+@derive(Copy, Eq, Show)
+pub enum CheckpointStrategy {
+    DataParallel
+    Zero1
+    Zero2
+    FsdpWholeParam
+    FsdpFlatParam
+    Pipeline
+    TensorParallel
+}
+
+priv fn ckpt_strategy_to_u32(st: CheckpointStrategy) -> u32 {
+    match st {
+        .DataParallel => 0
+        .Zero1 => 1
+        .Zero2 => 2
+        .FsdpWholeParam => 3
+        .FsdpFlatParam => 4
+        .Pipeline => 5
+        .TensorParallel => 6
+    }
+}
+
+priv fn ckpt_strategy_from_u32(code: u32) -> CheckpointStrategy fails { heme.Error } {
+    match code {
+        0 => .DataParallel
+        1 => .Zero1
+        2 => .Zero2
+        3 => .FsdpWholeParam
+        4 => .FsdpFlatParam
+        5 => .Pipeline
+        6 => .TensorParallel
+        _ => fail .IncompatibleCheckpoint
+    }
+}
+
+/// Training progress and cluster provenance metadata stored in a `DistributedCheckpoint`.
+@derive(Show)
+pub struct CheckpointMetadata {
+    pub step: u64 = 0
+    pub epoch: u64 = 0
+    pub lr: f32 = 0.0
+    pub source_world_size: u64 = 1
+    pub generation: u64 = 0
+    pub strategy: CheckpointStrategy = .DataParallel
+    pub tags: Vec<(str, str)> = []
+}
+
+/// Canonical unsharded tensor entry (used for model parameters and `.State` buffers).
+pub struct CheckpointTensorEntry {
+    pub name: str
+    pub shape: Vec<u64>
+    pub values: Vec<f32>
+}
+
+/// Per-parameter optimizer state tensors (e.g. Adam `[m, v]` or SGD `[velocity]`) in canonical
+/// unsharded parameter layout.
+pub struct CheckpointOptimizerParam {
+    pub param_name: str
+    pub states: Vec<Vec<f32>>
+}
+
+/// Captured RNG seed, step offset, and per-node GPU RNG counter values.
+@derive(Show)
+pub struct CheckpointRngState {
+    pub seed: u64 = 0
+    pub step_offset: u64 = 0
+    pub counters: Vec<f32> = []
+}
+
+/// Canonical, world-size-independent distributed training checkpoint covering model parameters,
+/// optimizer states (group step-power scalars + per-parameter moments), `.State` model buffers
+/// (e.g. BatchNorm running stats), RNG state, and training metadata.
+///
+/// Can be serialized with CRC-32 integrity (`to_bytes` / `from_bytes`), persisted through any
+/// `caps: []`-clean callback (`save_with` / `load_with`), and restored/resharded into any new
+/// world size `W_dst` (e.g. `4 -> 2` after node failure or `2 -> 4` after elastic scale-up).
+pub struct DistributedCheckpoint {
+    pub metadata: CheckpointMetadata
+    pub params: Vec<CheckpointTensorEntry>
+    /// Shared optimizer group scalars (e.g. Adam `[beta1^t, beta2^t]`).
+    pub optimizer_group_scalars: Vec<f32>
+    /// Per-parameter canonical optimizer state tensors (1:1 with `params`).
+    pub optimizer_params: Vec<CheckpointOptimizerParam>
+    /// Persistent `.State` model buffers (e.g. BatchNorm running mean/variance).
+    pub state_buffers: Vec<CheckpointTensorEntry>
+    pub rng: CheckpointRngState
+}
+
+// --- General Tensor Resharding Helper ---
+
+/// Reshards a list of `W_src` shards partitioned along `axis` into `dst_world` shards along `axis`.
+pub fn reshard_tensor_axis(
+    src_shards: [heme.Tensor],
+    axis: u64,
+    dst_world: u64,
+) -> Vec<heme.Tensor> fails { heme.Error } {
+    if src_shards.is_empty() || dst_world == 0 { fail .InvalidHyperparameter }
+    let merged = if src_shards.len() == 1 {
+        src_shards[0].clone()
+    } else {
+        heme.Tensor.concat(src_shards, axis)?
+    }
+    if axis >= merged.rank() || merged.shape()[axis] % dst_world != 0 {
+        fail .InvalidHyperparameter
+    }
+    merged.chunk(axis, dst_world)?
+}
+
+// --- SurrogateOpt Exact State Layout Introspection (Group Scalars + Per-Param Moments) ---
+
+priv struct OptStateLayout {
+    priv group_scalar_slots: Vec<u64>
+    priv per_param_state_slots: Vec<Vec<u64>>
+}
+
+priv fn opt_decompose_state_layout(opt: SurrogateOpt) -> OptStateLayout fails { heme.Error } {
+    let n_p = opt.param_slots.len()
+    if opt.handle == 0 || n_p == 0 {
+        return OptStateLayout { group_scalar_slots: [], per_param_state_slots: [] }
+    }
+    let pos: Vec<u64> = Vec.with_capacity(n_p)
+    let search_from: u64 = 0
+    for pi in 0..n_p {
+        let target_slot = opt.param_slots[pi]
+        let found_idx: Option<u64> = .None
+        for si in search_from..opt.state_slots.len() {
+            if opt.state_slots[si] == target_slot {
+                found_idx = .Some(si)
+                break
+            }
+        }
+        let .Some(idx) = found_idx else { fail .IncompatibleCheckpoint }
+        pos.push(idx)
+        search_from = idx + 1
+    }
+
+    // Every parameter `i >= 1` has `K = pos[i] - pos[i - 1] - 1` state tensors directly before it.
+    let states_per_param: u64 = if n_p >= 2 {
+        pos[1] - pos[0] - 1
+    } else {
+        // Single-parameter optimizer: leading group scalars (0 for SGD/RMSprop/Adagrad,
+        // 2 for Adam `[beta1^t, beta2^t]`) precede the per-param state tensors.
+        let p0_elems = opt.state_elems[pos[0]]
+        if p0_elems != 1 {
+            let k: u64 = 0
+            while k < pos[0] && opt.state_elems[pos[0] - 1 - k] == p0_elems {
+                k += 1
+            }
+            k
+        } else {
+            // Rare 1-element scalar parameter: Adam emits 2 group scalars + 2 moments (4) or
+            // AMSGrad 2 + 3 (5); SGD-momentum emits 1; plain SGD emits 0.
+            if pos[0] >= 4 { pos[0] - 2 } else { pos[0] }
+        }
+    }
+    if pos[0] < states_per_param { fail .IncompatibleCheckpoint }
+    let n_group = pos[0] - states_per_param
+
+    let group_scalar_slots: Vec<u64> = Vec.with_capacity(n_group)
+    for gi in 0..n_group {
+        group_scalar_slots.push(opt.state_slots[gi])
+    }
+    let per_param_state_slots: Vec<Vec<u64>> = Vec.with_capacity(n_p)
+    for pi in 0..n_p {
+        let p_idx = pos[pi]
+        let row: Vec<u64> = Vec.with_capacity(states_per_param)
+        for k in 0..states_per_param {
+            row.push(opt.state_slots[p_idx - states_per_param + k])
+        }
+        per_param_state_slots.push(move row)
+    }
+    OptStateLayout { group_scalar_slots, per_param_state_slots }
+}
+
+priv fn opt_read_group_scalars(opt: SurrogateOpt, layout: OptStateLayout) -> Vec<f32> needs { Native } fails { Error } {
+    let out: Vec<f32> = Vec.with_capacity(layout.group_scalar_slots.len())
+    for sl in layout.group_scalar_slots {
+        let v: [f32; 1] = [0.0]
+        check_status(Native.read(opt.handle, sl, mut v))?
+        out.push(v[0])
+    }
+    out
+}
+
+priv fn opt_write_group_scalars(
+    opt: SurrogateOpt,
+    layout: OptStateLayout,
+    scalars: [f32],
+) needs { Native } fails { Error, heme.Error } {
+    if opt.handle == 0 || layout.group_scalar_slots.is_empty() { return }
+    if scalars.len() != layout.group_scalar_slots.len() { fail heme.Error.IncompatibleCheckpoint }
+    for i in 0..scalars.len() {
+        let v: [f32; 1] = [scalars[i]]
+        check_status(Native.write(opt.handle, layout.group_scalar_slots[i], v))?
+    }
+}
+
+priv fn opt_read_param_states(
+    opt: SurrogateOpt,
+    layout: OptStateLayout,
+    local_idx: u64,
+    elems: u64,
+) -> Vec<Vec<f32>> needs { Native } fails { Error } {
+    let slots = layout.per_param_state_slots[local_idx].view_of()
+    let out: Vec<Vec<f32>> = Vec.with_capacity(slots.len())
+    for sl in slots {
+        out.push(read_slot_vec(opt.handle, sl, elems)?)
+    }
+    out
+}
+
+priv fn opt_write_param_and_states(
+    opt: SurrogateOpt,
+    layout: OptStateLayout,
+    local_idx: u64,
+    values: [f32],
+    states: [Vec<f32>],
+) needs { Native } fails { Error, heme.Error } {
+    let state_slots = layout.per_param_state_slots[local_idx].view_of()
+    if states.len() != state_slots.len() { fail heme.Error.IncompatibleCheckpoint }
+    check_status(Native.write(opt.handle, opt.param_slots[local_idx], values))?
+    for k in 0..state_slots.len() {
+        if states[k].len() != values.len() { fail heme.Error.IncompatibleCheckpoint }
+        check_status(Native.write(opt.handle, state_slots[k], states[k]))?
+    }
+}
+
+priv fn ckpt_find_param_index(
+    opt: SurrogateOpt,
+    param_slot: u64,
+) -> u64 fails { heme.Error } {
+    for i in 0..opt.param_slots.len() {
+        if opt.param_slots[i] == param_slot { return i }
+    }
+    fail .IncompatibleCheckpoint
+}
+
+priv fn ckpt_indexed_name(prefix: str, idx: u64) -> str {
+    let digits: Vec<u8> = []
+    let v = idx
+    if v == 0 {
+        digits.push(48u8)
+    } else {
+        while v > 0 {
+            digits.push((48 + (v % 10)).to_u8())
+            v /= 10
+        }
+    }
+    let prefix_bytes = std.bytes.of_str(prefix)
+    let out: Vec<u8> = Vec.with_capacity(prefix_bytes.len() + 1 + digits.len())
+    for b in prefix_bytes { out.push(b) }
+    out.push(95u8) // '_'
+    for rev in 0..digits.len() { out.push(digits[digits.len() - 1 - rev]) }
+    (try std.text.from_utf8_slice(out.view_of())).unwrap_or(prefix.clone())
+}
+
+priv fn ckpt_plan_slot_shape(plan: Plan, target_slot: u64, fallback_elems: u64) -> Vec<u64> {
+    for b in plan.nodes {
+        if !b.is_reshape && !b.is_virtual && b.slot == target_slot {
+            return plan_shape(plan, b).to_vec()
+        }
+    }
+    [fallback_elems]
+}
+
+// --- Binary Wire Format (`HEME_DCKP` + IEEE CRC-32) ---
+
+priv fn dckp_push_u32(mut out: Vec<u8>, v: u32) { out.push_u32_le(v) }
+priv fn dckp_push_u64(mut out: Vec<u8>, v: u64) { out.push_u64_le(v) }
+priv fn dckp_push_f32(mut out: Vec<u8>, v: f32) { out.push_u32_le(v.to_bits()) }
+
+priv fn dckp_push_str(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    dckp_push_u64(mut out, bs.len())
+    for b in bs { out.push(b) }
+}
+
+priv fn dckp_push_f32_vec(mut out: Vec<u8>, xs: [f32]) {
+    dckp_push_u64(mut out, xs.len())
+    for x in xs { dckp_push_f32(mut out, x) }
+}
+
+priv fn dckp_push_tensor_entry(mut out: Vec<u8>, e: CheckpointTensorEntry) {
+    dckp_push_str(mut out, e.name)
+    dckp_push_u64(mut out, e.shape.len())
+    for d in e.shape { dckp_push_u64(mut out, d) }
+    dckp_push_f32_vec(mut out, e.values)
+}
+
+priv fn dckp_read_u32(bytes: [u8], mut off: u64) -> u32 fails { heme.Error } {
+    if off + 4 > bytes.len() { fail .IncompatibleCheckpoint }
+    let v = bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+    off += 4
+    v
+}
+
+priv fn dckp_read_u64(bytes: [u8], mut off: u64) -> u64 fails { heme.Error } {
+    let lo = dckp_read_u32(bytes, mut off)?.to_u64()
+    let hi = dckp_read_u32(bytes, mut off)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn dckp_read_f32(bytes: [u8], mut off: u64) -> f32 fails { heme.Error } {
+    f32.from_bits(dckp_read_u32(bytes, mut off)?)
+}
+
+priv fn dckp_read_str(bytes: [u8], mut off: u64) -> str fails { heme.Error } {
+    let n = dckp_read_u64(bytes, mut off)?
+    if off + n > bytes.len() { fail .IncompatibleCheckpoint }
+    let slice = bytes[off..off + n]
+    off += n
+    let .Ok(decoded) = (try std.text.from_utf8_slice(slice)) else {
+        fail heme.Error.IncompatibleCheckpoint
+    }
+    decoded
+}
+
+priv fn dckp_read_f32_vec(bytes: [u8], mut off: u64) -> Vec<f32> fails { heme.Error } {
+    let n = dckp_read_u64(bytes, mut off)?
+    if n > (bytes.len() - off) / 4 { fail .IncompatibleCheckpoint }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(dckp_read_f32(bytes, mut off)?) }
+    out
+}
+
+priv fn dckp_read_tensor_entry(
+    bytes: [u8],
+    mut off: u64,
+) -> CheckpointTensorEntry fails { heme.Error } {
+    let name = dckp_read_str(bytes, mut off)?
+    let rank = dckp_read_u64(bytes, mut off)?
+    if rank > 16 { fail .IncompatibleCheckpoint }
+    let shape: Vec<u64> = Vec.with_capacity(rank)
+    for _ in 0..rank { shape.push(dckp_read_u64(bytes, mut off)?) }
+    let values = dckp_read_f32_vec(bytes, mut off)?
+    CheckpointTensorEntry { name, shape, values }
+}
+
+/// Serializes `ckpt` into a self-contained binary payload (`HEME_DCKP` v1) protected by a
+/// trailing IEEE CRC-32 checksum.
+pub fn DistributedCheckpoint.to_bytes(ckpt: DistributedCheckpoint) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in DCKP_MAGIC { out.push(b) }
+    dckp_push_u32(mut out, DCKP_VERSION)
+
+    // Metadata
+    dckp_push_u64(mut out, ckpt.metadata.step)
+    dckp_push_u64(mut out, ckpt.metadata.epoch)
+    dckp_push_f32(mut out, ckpt.metadata.lr)
+    dckp_push_u64(mut out, ckpt.metadata.source_world_size)
+    dckp_push_u64(mut out, ckpt.metadata.generation)
+    dckp_push_u32(mut out, ckpt_strategy_to_u32(ckpt.metadata.strategy))
+    dckp_push_u64(mut out, ckpt.metadata.tags.len())
+    for kv in ckpt.metadata.tags {
+        dckp_push_str(mut out, kv.0)
+        dckp_push_str(mut out, kv.1)
+    }
+
+    // Parameters
+    dckp_push_u64(mut out, ckpt.params.len())
+    for p in ckpt.params { dckp_push_tensor_entry(mut out, p) }
+
+    // Optimizer group scalars + per-param states
+    dckp_push_f32_vec(mut out, ckpt.optimizer_group_scalars)
+    dckp_push_u64(mut out, ckpt.optimizer_params.len())
+    for op in ckpt.optimizer_params {
+        dckp_push_str(mut out, op.param_name)
+        dckp_push_u64(mut out, op.states.len())
+        for st in op.states { dckp_push_f32_vec(mut out, st) }
+    }
+
+    // .State model buffers
+    dckp_push_u64(mut out, ckpt.state_buffers.len())
+    for sb in ckpt.state_buffers { dckp_push_tensor_entry(mut out, sb) }
+
+    // RNG state
+    dckp_push_u64(mut out, ckpt.rng.seed)
+    dckp_push_u64(mut out, ckpt.rng.step_offset)
+    dckp_push_f32_vec(mut out, ckpt.rng.counters)
+
+    // Trailing IEEE CRC-32 checksum covering all preceding bytes.
+    let checksum = pg_crc32(out.view_of())
+    dckp_push_u32(mut out, checksum)
+    out
+}
+
+/// Deserializes a `DistributedCheckpoint` from `bytes`, verifying magic, version, bounds, and
+/// trailing CRC-32 integrity.
+pub fn DistributedCheckpoint.from_bytes(
+    bytes: [u8],
+) -> DistributedCheckpoint fails { heme.Error } {
+    if bytes.len() < 17 { fail .IncompatibleCheckpoint }
+    for i in 0..9 {
+        if bytes[i] != DCKP_MAGIC[i] { fail .IncompatibleCheckpoint }
+    }
+    let payload_len = bytes.len() - 4
+    let crc_off = payload_len
+    let expected_crc = dckp_read_u32(bytes, mut crc_off)?
+    let actual_crc = pg_crc32(bytes[0..payload_len])
+    if expected_crc != actual_crc { fail .IncompatibleCheckpoint }
+
+    let payload = bytes[0..payload_len]
+    let off: u64 = 9
+    let version = dckp_read_u32(payload, mut off)?
+    if version != DCKP_VERSION { fail .IncompatibleCheckpoint }
+
+    let step = dckp_read_u64(payload, mut off)?
+    let epoch = dckp_read_u64(payload, mut off)?
+    let lr = dckp_read_f32(payload, mut off)?
+    let source_world_size = dckp_read_u64(payload, mut off)?
+    let generation = dckp_read_u64(payload, mut off)?
+    let strategy = ckpt_strategy_from_u32(dckp_read_u32(payload, mut off)?)?
+    let n_tags = dckp_read_u64(payload, mut off)?
+    let tags: Vec<(str, str)> = Vec.with_capacity(n_tags)
+    for _ in 0..n_tags {
+        let k = dckp_read_str(payload, mut off)?
+        let v = dckp_read_str(payload, mut off)?
+        tags.push((move k, move v))
+    }
+
+    let n_params = dckp_read_u64(payload, mut off)?
+    let params: Vec<CheckpointTensorEntry> = Vec.with_capacity(n_params)
+    for _ in 0..n_params { params.push(dckp_read_tensor_entry(payload, mut off)?) }
+
+    let optimizer_group_scalars = dckp_read_f32_vec(payload, mut off)?
+    let n_opt = dckp_read_u64(payload, mut off)?
+    let optimizer_params: Vec<CheckpointOptimizerParam> = Vec.with_capacity(n_opt)
+    for _ in 0..n_opt {
+        let param_name = dckp_read_str(payload, mut off)?
+        let n_st = dckp_read_u64(payload, mut off)?
+        let states: Vec<Vec<f32>> = Vec.with_capacity(n_st)
+        for _ in 0..n_st { states.push(dckp_read_f32_vec(payload, mut off)?) }
+        optimizer_params.push(CheckpointOptimizerParam { param_name, states })
+    }
+
+    let n_bufs = dckp_read_u64(payload, mut off)?
+    let state_buffers: Vec<CheckpointTensorEntry> = Vec.with_capacity(n_bufs)
+    for _ in 0..n_bufs { state_buffers.push(dckp_read_tensor_entry(payload, mut off)?) }
+
+    let seed = dckp_read_u64(payload, mut off)?
+    let step_offset = dckp_read_u64(payload, mut off)?
+    let counters = dckp_read_f32_vec(payload, mut off)?
+    if off != payload_len { fail .IncompatibleCheckpoint }
+
+    DistributedCheckpoint {
+        metadata: CheckpointMetadata {
+            step, epoch, lr, source_world_size, generation, strategy, tags,
+        },
+        params,
+        optimizer_group_scalars,
+        optimizer_params,
+        state_buffers,
+        rng: CheckpointRngState { seed, step_offset, counters },
+    }
+}
+
+/// Persists `ckpt` through a caller-supplied write callback (keeps `heme.cuda` `caps: []` clean
+/// while working with filesystem, object storage, or in-memory stores).
+pub fn DistributedCheckpoint.save_with(
+    ckpt: DistributedCheckpoint,
+    write_bytes_fn: ([u8]) -> () fails E,
+) fails E {
+    let raw = ckpt.to_bytes()
+    write_bytes_fn(raw)?
+}
+
+/// Loads and validates a `DistributedCheckpoint` from a caller-supplied read callback.
+pub fn DistributedCheckpoint.load_with(
+    read_bytes_fn: () -> Vec<u8> fails E,
+) -> DistributedCheckpoint fails { heme.Error, E } {
+    let raw = read_bytes_fn()?
+    DistributedCheckpoint.from_bytes(raw)?
+}
+
+// --- Capture & Resharded Restore: DistributedSession (DP) ---
+
+/// Captures a canonical `DistributedCheckpoint` from a live `DistributedSession` (`GradAllReduce`
+/// or `ModelAverage`), including weights, optimizer states, `.State` buffers, and RNG counters.
+pub fn DistributedCheckpoint.capture_distributed(
+    s: DistributedSession,
+    step: u64,
+    epoch: u64,
+    lr: f32,
+    generation: u64,
+    rng_seed: u64,
+) -> DistributedCheckpoint needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    let h0 = s.handles[0]
+    let params: Vec<CheckpointTensorEntry> = []
+    let optimizer_group_scalars: Vec<f32> = []
+    let optimizer_params: Vec<CheckpointOptimizerParam> = []
+    let state_buffers: Vec<CheckpointTensorEntry> = []
+    let rng_counters: Vec<f32> = []
+
+    if s.mode is .GradAllReduce {
+        let layout = opt_decompose_state_layout(s.opt)?
+        optimizer_group_scalars = opt_read_group_scalars(s.opt, layout)?
+        for pi in 0..s.param_slots.len() {
+            let name = ckpt_indexed_name("param", pi)
+            let shape = ckpt_plan_slot_shape(s.plan, s.param_slots[pi], s.param_elems[pi])
+            let vals = read_slot_vec(h0, s.param_slots[pi], s.param_elems[pi])?
+            params.push(CheckpointTensorEntry { name: name.clone(), shape, values: move vals })
+            let st = opt_read_param_states(s.opt, layout, pi, s.param_elems[pi])?
+            optimizer_params.push(CheckpointOptimizerParam { param_name: move name, states: move st })
+        }
+        for ai in 0..s.aux_tgt_slots.len() {
+            let name = ckpt_indexed_name("state", ai)
+            let shape = ckpt_plan_slot_shape(s.plan, s.aux_tgt_slots[ai], s.aux_elems[ai])
+            let vals = read_slot_vec(h0, s.aux_tgt_slots[ai], s.aux_elems[ai])?
+            state_buffers.push(CheckpointTensorEntry { name, shape, values: move vals })
+        }
+        for rs in s.rng_slots {
+            let v: [f32; 1] = [0.0]
+            check_status(Native.read(h0, rs, mut v))?
+            rng_counters.push(v[0])
+        }
+    } else {
+        for si in 0..s.state_slots.len() {
+            let name = ckpt_indexed_name("state_slot", si)
+            let shape = ckpt_plan_slot_shape(s.plan, s.state_slots[si], s.state_elems[si])
+            let vals = read_slot_vec(h0, s.state_slots[si], s.state_elems[si])?
+            params.push(CheckpointTensorEntry { name, shape, values: move vals })
+        }
+    }
+
+    DistributedCheckpoint {
+        metadata: CheckpointMetadata {
+            step,
+            epoch,
+            lr,
+            source_world_size: s.world_size(),
+            generation,
+            strategy: .DataParallel,
+            tags: [],
+        },
+        params,
+        optimizer_group_scalars,
+        optimizer_params,
+        state_buffers,
+        rng: CheckpointRngState { seed: rng_seed, step_offset: step, counters: rng_counters },
+    }
+}
+
+/// Restores `ckpt` into a `DistributedSession` of ANY world size `W_dst` (syncing all replicas,
+/// rank-0 + peer optimizers, `.State` buffers, RNG counters, and LR).
+pub fn DistributedCheckpoint.restore_distributed(
+    ckpt: DistributedCheckpoint,
+    mut s: DistributedSession,
+) needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    if s.mode is .GradAllReduce {
+        if ckpt.params.len() != s.param_slots.len() { fail heme.Error.IncompatibleCheckpoint }
+        let layout = opt_decompose_state_layout(s.opt)?
+        opt_write_group_scalars(s.opt, layout, ckpt.optimizer_group_scalars)?
+        for po in s.peer_opts {
+            let pl = opt_decompose_state_layout(po)?
+            opt_write_group_scalars(po, pl, ckpt.optimizer_group_scalars)?
+        }
+        for pi in 0..s.param_slots.len() {
+            let p = ckpt.params[pi]
+            if p.values.len() != s.param_elems[pi] { fail heme.Error.IncompatibleCheckpoint }
+            broadcast_to_handles(s.handles, s.param_slots[pi], p.values)?
+            if pi < ckpt.optimizer_params.len() {
+                opt_write_param_and_states(
+                    s.opt, layout, pi, p.values, ckpt.optimizer_params[pi].states,
+                )?
+                for po in s.peer_opts {
+                    let pl = opt_decompose_state_layout(po)?
+                    opt_write_param_and_states(
+                        po, pl, pi, p.values, ckpt.optimizer_params[pi].states,
+                    )?
+                }
+            }
+        }
+        if !ckpt.state_buffers.is_empty() {
+            if ckpt.state_buffers.len() != s.aux_tgt_slots.len() {
+                fail heme.Error.IncompatibleCheckpoint
+            }
+            for ai in 0..s.aux_tgt_slots.len() {
+                broadcast_to_handles(s.handles, s.aux_tgt_slots[ai], ckpt.state_buffers[ai].values)?
+            }
+        }
+        if !ckpt.rng.counters.is_empty() && ckpt.rng.counters.len() == s.rng_slots.len() {
+            for h in s.handles { write_rng_values(h, s.rng_slots, ckpt.rng.counters)? }
+        }
+        if ckpt.metadata.lr > 0.0 { s.set_lr(ckpt.metadata.lr)? }
+    } else {
+        if ckpt.params.len() != s.state_slots.len() { fail heme.Error.IncompatibleCheckpoint }
+        for si in 0..s.state_slots.len() {
+            if ckpt.params[si].values.len() != s.state_elems[si] {
+                fail heme.Error.IncompatibleCheckpoint
+            }
+            broadcast_to_handles(s.handles, s.state_slots[si], ckpt.params[si].values)?
+        }
+    }
+}
+
+// --- Capture & Arbitrary-World-Size Resharding: ZeRO-1 & ZeRO-2 ---
+
+priv fn ckpt_capture_sharded_zero_core(
+    handles: [u64],
+    plan: Plan,
+    opts: [SurrogateOpt],
+    param_slots: [u64],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_opt_slot: [u64],
+    aux_tgt_slots: [u64],
+    aux_elems: [u64],
+    rng_slots: [u64],
+    world_size: u64,
+    strategy: CheckpointStrategy,
+    step: u64,
+    epoch: u64,
+    lr: f32,
+    generation: u64,
+    rng_seed: u64,
+) -> DistributedCheckpoint needs { Native } fails { Error, heme.Error } {
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in opts]
+    let group_scalars: Vec<f32> = []
+    for r in 0..opts.len() {
+        if opts[r].handle != 0 && !layouts[r].group_scalar_slots.is_empty() {
+            group_scalars = opt_read_group_scalars(opts[r], layouts[r])?
+            break
+        }
+    }
+
+    let params: Vec<CheckpointTensorEntry> = Vec.with_capacity(param_slots.len())
+    let optimizer_params: Vec<CheckpointOptimizerParam> = Vec.with_capacity(param_slots.len())
+    for pi in 0..param_slots.len() {
+        let name = ckpt_indexed_name("param", pi)
+        let owner = param_owner[pi]
+        let local_idx = ckpt_find_param_index(opts[owner], param_opt_slot[pi])?
+        let shape = ckpt_plan_slot_shape(plan, param_slots[pi], param_elems[pi])
+        let vals = read_slot_vec(opts[owner].handle, param_opt_slot[pi], param_elems[pi])?
+        let states = opt_read_param_states(opts[owner], layouts[owner], local_idx, param_elems[pi])?
+        params.push(CheckpointTensorEntry { name: name.clone(), shape, values: move vals })
+        optimizer_params.push(CheckpointOptimizerParam { param_name: move name, states: move states })
+    }
+
+    let state_buffers: Vec<CheckpointTensorEntry> = Vec.with_capacity(aux_tgt_slots.len())
+    for ai in 0..aux_tgt_slots.len() {
+        let name = ckpt_indexed_name("state", ai)
+        let shape = ckpt_plan_slot_shape(plan, aux_tgt_slots[ai], aux_elems[ai])
+        let vals = read_slot_vec(handles[0], aux_tgt_slots[ai], aux_elems[ai])?
+        state_buffers.push(CheckpointTensorEntry { name, shape, values: move vals })
+    }
+
+    let rng_counters: Vec<f32> = Vec.with_capacity(rng_slots.len())
+    for rs in rng_slots {
+        let v: [f32; 1] = [0.0]
+        check_status(Native.read(handles[0], rs, mut v))?
+        rng_counters.push(v[0])
+    }
+
+    DistributedCheckpoint {
+        metadata: CheckpointMetadata {
+            step, epoch, lr, source_world_size: world_size, generation, strategy, tags: [],
+        },
+        params,
+        optimizer_group_scalars: group_scalars,
+        optimizer_params,
+        state_buffers,
+        rng: CheckpointRngState { seed: rng_seed, step_offset: step, counters: rng_counters },
+    }
+}
+
+priv fn ckpt_restore_sharded_zero_core(
+    ckpt: DistributedCheckpoint,
+    handles: [u64],
+    opts: [SurrogateOpt],
+    param_slots: [u64],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_opt_slot: [u64],
+    aux_tgt_slots: [u64],
+    rng_slots: [u64],
+) needs { Native } fails { Error, heme.Error } {
+    if ckpt.params.len() != param_slots.len() { fail heme.Error.IncompatibleCheckpoint }
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in opts]
+    for r in 0..opts.len() {
+        opt_write_group_scalars(opts[r], layouts[r], ckpt.optimizer_group_scalars)?
+    }
+    for pi in 0..param_slots.len() {
+        let p = ckpt.params[pi]
+        if p.values.len() != param_elems[pi] { fail heme.Error.IncompatibleCheckpoint }
+        broadcast_to_handles(handles, param_slots[pi], p.values)?
+        let owner = param_owner[pi]
+        let local_idx = ckpt_find_param_index(opts[owner], param_opt_slot[pi])?
+        if pi < ckpt.optimizer_params.len() {
+            opt_write_param_and_states(
+                opts[owner], layouts[owner], local_idx, p.values, ckpt.optimizer_params[pi].states,
+            )?
+        } else {
+            check_status(Native.write(opts[owner].handle, param_opt_slot[pi], p.values))?
+        }
+    }
+    if !ckpt.state_buffers.is_empty() {
+        if ckpt.state_buffers.len() != aux_tgt_slots.len() { fail heme.Error.IncompatibleCheckpoint }
+        for ai in 0..aux_tgt_slots.len() {
+            broadcast_to_handles(handles, aux_tgt_slots[ai], ckpt.state_buffers[ai].values)?
+        }
+    }
+    if !ckpt.rng.counters.is_empty() && ckpt.rng.counters.len() == rng_slots.len() {
+        for h in handles { write_rng_values(h, rng_slots, ckpt.rng.counters)? }
+    }
+}
+
+/// Captures a canonical, reshardable `DistributedCheckpoint` from a `Zero1DistributedSession`.
+pub fn DistributedCheckpoint.capture_zero1(
+    s: Zero1DistributedSession,
+    step: u64,
+    epoch: u64,
+    lr: f32,
+    generation: u64,
+    rng_seed: u64,
+) -> DistributedCheckpoint needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    ckpt_capture_sharded_zero_core(
+        s.handles, s.plan, s.opts, s.param_slots, s.param_elems, s.param_owner, s.param_opt_slot,
+        s.aux_tgt_slots, s.aux_elems, s.rng_slots, s.world_size(), .Zero1,
+        step, epoch, lr, generation, rng_seed,
+    )?
+}
+
+/// Restores and reshards `ckpt` into a `Zero1DistributedSession` of ANY world size `W_dst`
+/// (re-mapping each parameter and its Adam/SGD optimizer states onto its new LPT owner rank!).
+pub fn DistributedCheckpoint.restore_zero1(
+    ckpt: DistributedCheckpoint,
+    mut s: Zero1DistributedSession,
+) needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    ckpt_restore_sharded_zero_core(
+        ckpt, s.handles, s.opts, s.param_slots, s.param_elems, s.param_owner, s.param_opt_slot,
+        s.aux_tgt_slots, s.rng_slots,
+    )?
+    if ckpt.metadata.lr > 0.0 { s.set_lr(ckpt.metadata.lr)? }
+}
+
+/// Captures a canonical, reshardable `DistributedCheckpoint` from a `Zero2DistributedSession`.
+pub fn DistributedCheckpoint.capture_zero2(
+    s: Zero2DistributedSession,
+    step: u64,
+    epoch: u64,
+    lr: f32,
+    generation: u64,
+    rng_seed: u64,
+) -> DistributedCheckpoint needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    ckpt_capture_sharded_zero_core(
+        s.fwd_handles, s.fwd_plan, s.opts, s.param_fwd_slots, s.param_elems, s.param_owner,
+        s.param_opt_slot, s.aux_tgt_fwd_slots, s.aux_elems, s.rng_fwd_slots, s.world_size(), .Zero2,
+        step, epoch, lr, generation, rng_seed,
+    )?
+}
+
+/// Restores and reshards `ckpt` into a `Zero2DistributedSession` of ANY world size `W_dst`.
+pub fn DistributedCheckpoint.restore_zero2(
+    ckpt: DistributedCheckpoint,
+    mut s: Zero2DistributedSession,
+) needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    ckpt_restore_sharded_zero_core(
+        ckpt, s.fwd_handles, s.opts, s.param_fwd_slots, s.param_elems, s.param_owner,
+        s.param_opt_slot, s.aux_tgt_fwd_slots, s.rng_fwd_slots,
+    )?
+    if ckpt.metadata.lr > 0.0 { s.set_lr(ckpt.metadata.lr)? }
+}
+
+// --- Capture & Cross-World / Cross-Strategy Resharding: FsdpSession (WholeParam & FlatParam) ---
+
+/// Captures a canonical `DistributedCheckpoint` from an `FsdpSession` (both `.WholeParam` and
+/// intra-tensor `.FlatParam` sharding, un-chunking flat 1D shards into canonical parameter and
+/// optimizer moment tensors).
+pub fn DistributedCheckpoint.capture_fsdp(
+    mut s: FsdpSession,
+    step: u64,
+    epoch: u64,
+    lr: f32,
+    generation: u64,
+    rng_seed: u64,
+) -> DistributedCheckpoint needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    fsdp_prefetch_opts_from_cpu(mut s)?
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in s.opts]
+    let group_scalars: Vec<f32> = []
+    for r in 0..s.opts.len() {
+        if s.opts[r].handle != 0 && !layouts[r].group_scalar_slots.is_empty() {
+            group_scalars = opt_read_group_scalars(s.opts[r], layouts[r])?
+            break
+        }
+    }
+
+    let params: Vec<CheckpointTensorEntry> = []
+    let optimizer_params: Vec<CheckpointOptimizerParam> = []
+    let state_buffers: Vec<CheckpointTensorEntry> = []
+    let rng_counters: Vec<f32> = []
+    let is_flat = s.fsdp_config.sharding is .FlatParam
+    let global_pi: u64 = 0
+    let global_ai: u64 = 0
+
+    for u in s.units {
+        if !u.param_slots.is_empty() && u.is_flat_param {
+            // Reassemble the unit's full flat param vector AND each flat optimizer state tensor.
+            let n_opt_states: u64 = if !u.flat_param_opt_slots.is_empty() && s.opts[0].handle != 0 {
+                let li0 = ckpt_find_param_index(s.opts[0], u.flat_param_opt_slots[0])?
+                layouts[0].per_param_state_slots[li0].len()
+            } else {
+                0
+            }
+            let flat_vals: Vec<f32> = Vec.with_capacity(s.world * u.shard_elems)
+            let flat_states: Vec<Vec<f32>> = [
+                Vec.with_capacity(s.world * u.shard_elems) for _ in 0..n_opt_states
+            ]
+            for r in 0..s.world {
+                let p_slot = u.flat_param_opt_slots[r]
+                let li = ckpt_find_param_index(s.opts[r], p_slot)?
+                let sh_v = read_slot_vec(s.opts[r].handle, p_slot, u.shard_elems)?
+                for v in sh_v { flat_vals.push(v) }
+                let sh_st = opt_read_param_states(s.opts[r], layouts[r], li, u.shard_elems)?
+                for k in 0..n_opt_states {
+                    for v in sh_st[k] { flat_states[k].push(v) }
+                }
+            }
+            for pi in 0..u.param_slots.len() {
+                let name = ckpt_indexed_name("param", global_pi)
+                global_pi += 1
+                let off = u.param_flat_offset[pi]
+                let elems = u.param_elems[pi]
+                let shape = ckpt_plan_slot_shape(u.plan, u.param_slots[pi], elems)
+                let vals = flat_vals.view_of()[off..off + elems].to_vec()
+                let st_list: Vec<Vec<f32>> = [
+                    flat_states[k].view_of()[off..off + elems].to_vec() for k in 0..n_opt_states
+                ]
+                params.push(CheckpointTensorEntry { name: name.clone(), shape, values: move vals })
+                optimizer_params.push(CheckpointOptimizerParam {
+                    param_name: move name, states: move st_list,
+                })
+            }
+        } else {
+            for pi in 0..u.param_slots.len() {
+                let name = ckpt_indexed_name("param", global_pi)
+                global_pi += 1
+                let owner = u.param_owner[pi]
+                let p_slot = u.param_opt_slot[pi]
+                let elems = u.param_elems[pi]
+                let li = ckpt_find_param_index(s.opts[owner], p_slot)?
+                let shape = ckpt_plan_slot_shape(u.plan, u.param_slots[pi], elems)
+                let vals = read_slot_vec(s.opts[owner].handle, p_slot, elems)?
+                let st_list = opt_read_param_states(s.opts[owner], layouts[owner], li, elems)?
+                params.push(CheckpointTensorEntry { name: name.clone(), shape, values: move vals })
+                optimizer_params.push(CheckpointOptimizerParam {
+                    param_name: move name, states: move st_list,
+                })
+            }
+        }
+        for ai in 0..u.aux_state.len() {
+            let name = ckpt_indexed_name("state", global_ai)
+            global_ai += 1
+            let shape = ckpt_plan_slot_shape(u.plan, u.aux_target_slots[ai], u.aux_elems[ai])
+            state_buffers.push(CheckpointTensorEntry {
+                name, shape, values: u.aux_state[ai].clone(),
+            })
+        }
+        if !u.rng_state.is_empty() {
+            for rv in u.rng_state[0] { rng_counters.push(rv) }
+        }
+    }
+    fsdp_offload_opts_to_cpu(mut s)?
+
+    DistributedCheckpoint {
+        metadata: CheckpointMetadata {
+            step,
+            epoch,
+            lr,
+            source_world_size: s.world_size(),
+            generation,
+            strategy: if is_flat { .FsdpFlatParam } else { .FsdpWholeParam },
+            tags: [],
+        },
+        params,
+        optimizer_group_scalars: group_scalars,
+        optimizer_params,
+        state_buffers,
+        rng: CheckpointRngState { seed: rng_seed, step_offset: step, counters: rng_counters },
+    }
+}
+
+/// Restores and reshards `ckpt` into an `FsdpSession` of ANY world size `W_dst` and ANY
+/// sharding strategy (`.WholeParam` or `.FlatParam`, including cross-strategy conversion!).
+pub fn DistributedCheckpoint.restore_fsdp(
+    ckpt: DistributedCheckpoint,
+    mut s: FsdpSession,
+) needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    fsdp_prefetch_opts_from_cpu(mut s)?
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in s.opts]
+    for r in 0..s.opts.len() {
+        opt_write_group_scalars(s.opts[r], layouts[r], ckpt.optimizer_group_scalars)?
+    }
+
+    let p_cursor: u64 = 0
+    let a_cursor: u64 = 0
+    let r_cursor: u64 = 0
+    for ui in 0..s.units.len() {
+        let u = s.units[ui]
+        if !u.param_slots.is_empty() && u.is_flat_param {
+            let total_pad = s.world * u.shard_elems
+            let flat_vals = Vec.filled(total_pad, 0.0f32)
+            let n_opt_states: u64 = if !u.flat_param_opt_slots.is_empty() && s.opts[0].handle != 0 {
+                let li0 = ckpt_find_param_index(s.opts[0], u.flat_param_opt_slots[0])?
+                layouts[0].per_param_state_slots[li0].len()
+            } else {
+                0
+            }
+            let flat_states: Vec<Vec<f32>> = [Vec.filled(total_pad, 0.0f32) for _ in 0..n_opt_states]
+            for pi in 0..u.param_slots.len() {
+                if p_cursor >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+                let p = ckpt.params[p_cursor]
+                let elems = u.param_elems[pi]
+                if p.values.len() != elems { fail heme.Error.IncompatibleCheckpoint }
+                let off = u.param_flat_offset[pi]
+                let _ = std.slice.copy_from(mut flat_vals.slice_mut(off, off + elems), p.values)
+                if p_cursor < ckpt.optimizer_params.len() && n_opt_states > 0 {
+                    let st_src = ckpt.optimizer_params[p_cursor].states.view_of()
+                    if st_src.len() != n_opt_states { fail heme.Error.IncompatibleCheckpoint }
+                    for k in 0..n_opt_states {
+                        let _ = std.slice.copy_from(
+                            mut flat_states[k].slice_mut(off, off + elems), st_src[k],
+                        )
+                    }
+                }
+                p_cursor += 1
+            }
+            for r in 0..s.world {
+                let p_slot = u.flat_param_opt_slots[r]
+                let li = ckpt_find_param_index(s.opts[r], p_slot)?
+                let sh_off = r * u.shard_elems
+                let sh_vals = flat_vals.view_of()[sh_off..sh_off + u.shard_elems]
+                let sh_states: Vec<Vec<f32>> = [
+                    flat_states[k].view_of()[sh_off..sh_off + u.shard_elems].to_vec()
+                    for k in 0..n_opt_states
+                ]
+                opt_write_param_and_states(s.opts[r], layouts[r], li, sh_vals, sh_states)?
+            }
+        } else {
+            for pi in 0..u.param_slots.len() {
+                if p_cursor >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+                let p = ckpt.params[p_cursor]
+                if p.values.len() != u.param_elems[pi] { fail heme.Error.IncompatibleCheckpoint }
+                let owner = u.param_owner[pi]
+                let p_slot = u.param_opt_slot[pi]
+                let li = ckpt_find_param_index(s.opts[owner], p_slot)?
+                if p_cursor < ckpt.optimizer_params.len() {
+                    opt_write_param_and_states(
+                        s.opts[owner], layouts[owner], li, p.values,
+                        ckpt.optimizer_params[p_cursor].states,
+                    )?
+                } else {
+                    check_status(Native.write(s.opts[owner].handle, p_slot, p.values))?
+                }
+                p_cursor += 1
+            }
+        }
+
+        for ai in 0..s.units[ui].aux_state.len() {
+            if a_cursor < ckpt.state_buffers.len() {
+                if ckpt.state_buffers[a_cursor].values.len() != s.units[ui].aux_elems[ai] {
+                    fail heme.Error.IncompatibleCheckpoint
+                }
+                s.units[ui].aux_state[ai] = ckpt.state_buffers[a_cursor].values.clone()
+                a_cursor += 1
+            }
+        }
+        let n_rng = if !s.units[ui].rng_state.is_empty() { s.units[ui].rng_state[0].len() } else { 0 }
+        if n_rng > 0 && r_cursor + n_rng <= ckpt.rng.counters.len() {
+            for r in 0..s.units[ui].rng_state.len() {
+                for ri in 0..n_rng {
+                    s.units[ui].rng_state[r][ri] = ckpt.rng.counters[r_cursor + ri]
+                }
+            }
+            r_cursor += n_rng
+        }
+    }
+    if p_cursor != ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+    fsdp_offload_opts_to_cpu(mut s)?
+    if ckpt.metadata.lr > 0.0 { s.set_lr(ckpt.metadata.lr)? }
+}
+
+// --- Capture & Restore: PipelineSession ---
+
+/// Captures a canonical `DistributedCheckpoint` across all stages of a `PipelineSession`.
+pub fn DistributedCheckpoint.capture_pipeline(
+    s: PipelineSession,
+    step: u64,
+    epoch: u64,
+    lr: f32,
+    generation: u64,
+    rng_seed: u64,
+) -> DistributedCheckpoint needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in s.opts]
+    let group_scalars: Vec<f32> = []
+    for k in 0..s.opts.len() {
+        if s.opts[k].handle != 0 && !layouts[k].group_scalar_slots.is_empty() {
+            group_scalars = opt_read_group_scalars(s.opts[k], layouts[k])?
+            break
+        }
+    }
+    let params: Vec<CheckpointTensorEntry> = []
+    let optimizer_params: Vec<CheckpointOptimizerParam> = []
+    let state_buffers: Vec<CheckpointTensorEntry> = []
+    let rng_counters: Vec<f32> = []
+    let g_pi: u64 = 0
+    let g_ai: u64 = 0
+    for k in 0..s.stages.len() {
+        let st = s.stages[k]
+        for pi in 0..st.param_slots.len() {
+            let name = ckpt_indexed_name("param", g_pi)
+            g_pi += 1
+            let shape = ckpt_plan_slot_shape(st.plan, st.param_slots[pi], st.param_elems[pi])
+            let vals = read_slot_vec(st.handle, st.param_slots[pi], st.param_elems[pi])?
+            let ost = opt_read_param_states(s.opts[k], layouts[k], pi, st.param_elems[pi])?
+            params.push(CheckpointTensorEntry { name: name.clone(), shape, values: move vals })
+            optimizer_params.push(CheckpointOptimizerParam { param_name: move name, states: move ost })
+        }
+        for ai in 0..st.aux_target_slots.len() {
+            let name = ckpt_indexed_name("state", g_ai)
+            g_ai += 1
+            let shape = ckpt_plan_slot_shape(st.plan, st.aux_target_slots[ai], st.aux_elems[ai])
+            let vals = read_slot_vec(st.handle, st.aux_target_slots[ai], st.aux_elems[ai])?
+            state_buffers.push(CheckpointTensorEntry { name, shape, values: move vals })
+        }
+        for rs in st.rng_counter_slots {
+            let v: [f32; 1] = [0.0]
+            check_status(Native.read(st.handle, rs, mut v))?
+            rng_counters.push(v[0])
+        }
+    }
+    DistributedCheckpoint {
+        metadata: CheckpointMetadata {
+            step, epoch, lr, source_world_size: s.num_stages(), generation, strategy: .Pipeline, tags: [],
+        },
+        params,
+        optimizer_group_scalars: group_scalars,
+        optimizer_params,
+        state_buffers,
+        rng: CheckpointRngState { seed: rng_seed, step_offset: step, counters: rng_counters },
+    }
+}
+
+/// Restores `ckpt` into a `PipelineSession` (parameters, per-stage optimizer states, `.State`
+/// buffers, RNG counters, and LR).
+pub fn DistributedCheckpoint.restore_pipeline(
+    ckpt: DistributedCheckpoint,
+    mut s: PipelineSession,
+) needs { Native } fails { Error, heme.Error } {
+    if s.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in s.opts]
+    for k in 0..s.opts.len() {
+        opt_write_group_scalars(s.opts[k], layouts[k], ckpt.optimizer_group_scalars)?
+    }
+    let p_cur: u64 = 0
+    let a_cur: u64 = 0
+    let r_cur: u64 = 0
+    for k in 0..s.stages.len() {
+        let st = s.stages[k]
+        for pi in 0..st.param_slots.len() {
+            if p_cur >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+            let p = ckpt.params[p_cur]
+            if p.values.len() != st.param_elems[pi] { fail heme.Error.IncompatibleCheckpoint }
+            check_status(Native.write(st.handle, st.param_slots[pi], p.values))?
+            if p_cur < ckpt.optimizer_params.len() {
+                opt_write_param_and_states(
+                    s.opts[k], layouts[k], pi, p.values, ckpt.optimizer_params[p_cur].states,
+                )?
+            }
+            p_cur += 1
+        }
+        for ai in 0..st.aux_target_slots.len() {
+            if a_cur < ckpt.state_buffers.len() {
+                check_status(Native.write(
+                    st.handle, st.aux_target_slots[ai], ckpt.state_buffers[a_cur].values,
+                ))?
+                a_cur += 1
+            }
+        }
+        let nr = st.rng_counter_slots.len()
+        if nr > 0 && r_cur + nr <= ckpt.rng.counters.len() {
+            write_rng_values(st.handle, st.rng_counter_slots, ckpt.rng.counters.view_of()[r_cur..r_cur + nr])?
+            r_cur += nr
+        }
+    }
+    if p_cur != ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+    if ckpt.metadata.lr > 0.0 { s.set_lr(ckpt.metadata.lr)? }
+}
+
+// --- Capture & Arbitrary-World-Size TP Resharding: TensorParallelSession ---
+
+priv fn ckpt_merge_tp_opt_states(
+    per_rank_states: [Vec<Vec<f32>>],
+    shard_shape: [u64],
+    concat_axis: u64,
+) -> Vec<Vec<f32>> fails { heme.Error } {
+    if per_rank_states.is_empty() { return [] }
+    let n_st = per_rank_states[0].len()
+    let out: Vec<Vec<f32>> = Vec.with_capacity(n_st)
+    for k in 0..n_st {
+        let tensors: Vec<heme.Tensor> = [
+            heme.Tensor.from_vec(shard_shape, per_rank_states[r][k].clone())?
+            for r in 0..per_rank_states.len()
+        ]
+        out.push(heme.Tensor.concat(tensors, concat_axis)?.data().to_vec())
+    }
+    out
+}
+
+priv fn ckpt_shard_tp_opt_states(
+    full_states: [Vec<f32>],
+    full_shape: [u64],
+    shard_axis: u64,
+    dst_world: u64,
+) -> Vec<Vec<Vec<f32>>> fails { heme.Error } {
+    let n_st = full_states.len()
+    let per_rank: Vec<Vec<Vec<f32>>> = Vec.with_capacity(dst_world)
+    for _ in 0..dst_world { per_rank.push(Vec.with_capacity(n_st)) }
+    for k in 0..n_st {
+        let full_t = heme.Tensor.from_vec(full_shape, full_states[k].clone())?
+        let shards = full_t.chunk(shard_axis, dst_world)?
+        for r in 0..dst_world { per_rank[r].push(shards[r].data().to_vec()) }
+    }
+    per_rank
+}
+
+/// Captures a canonical unsharded `DistributedCheckpoint` from a `TensorParallelSession`,
+/// merging column/row-sharded weights AND sharded optimizer moments (`m`, `v`) into full-shape
+/// canonical tensors so the checkpoint can be restored onto ANY new TP degree `W_dst`.
+pub fn DistributedCheckpoint.capture_tensor_parallel(
+    s: TensorParallelSession,
+    step: u64,
+    epoch: u64,
+    lr: f32,
+    generation: u64,
+    rng_seed: u64,
+) -> DistributedCheckpoint needs { Native } fails { Error, heme.Error } {
+    if s.pg is .Some(g) && !g.is_local() { fail heme.Error.InvalidHyperparameter }
+    let world = s.handles.len()
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in s.opts]
+    let group_scalars = opt_read_group_scalars(s.opts[0], layouts[0])?
+    let ws = s.reconstruct_weights()?
+
+    let w1_st_ranks: Vec<Vec<Vec<f32>>> = Vec.with_capacity(world)
+    let b1_st_ranks: Vec<Vec<Vec<f32>>> = Vec.with_capacity(if s.has_b1 { world } else { 0 })
+    let w2_st_ranks: Vec<Vec<Vec<f32>>> = Vec.with_capacity(world)
+    let b2_st: Vec<Vec<f32>> = []
+    let nsc_st: Vec<Vec<f32>> = []
+    let nbi_st: Vec<Vec<f32>> = []
+
+    for r in 0..world {
+        let idx: u64 = 0
+        w1_st_ranks.push(opt_read_param_states(s.opts[r], layouts[r], idx, s.in_dim * s.local_hidden)?)
+        idx += 1
+        if s.has_b1 {
+            b1_st_ranks.push(opt_read_param_states(s.opts[r], layouts[r], idx, s.local_hidden)?)
+            idx += 1
+        }
+        w2_st_ranks.push(opt_read_param_states(s.opts[r], layouts[r], idx, s.local_hidden * s.out_dim)?)
+        idx += 1
+        if r == 0 {
+            if s.has_b2 {
+                b2_st = opt_read_param_states(s.opts[0], layouts[0], idx, s.out_dim)?
+                idx += 1
+            }
+            if s.sp_norm.is_some() {
+                nsc_st = opt_read_param_states(s.opts[0], layouts[0], idx, s.in_dim)?
+                idx += 1
+                if s.has_norm_bias {
+                    nbi_st = opt_read_param_states(s.opts[0], layouts[0], idx, s.in_dim)?
+                }
+            }
+        }
+    }
+
+    let params: Vec<CheckpointTensorEntry> = []
+    let opt_params: Vec<CheckpointOptimizerParam> = []
+
+    params.push(CheckpointTensorEntry {
+        name: "w1", shape: ws.w1.shape().to_vec(), values: ws.w1.data().to_vec(),
+    })
+    opt_params.push(CheckpointOptimizerParam {
+        param_name: "w1",
+        states: ckpt_merge_tp_opt_states(w1_st_ranks, [s.in_dim, s.local_hidden], 1)?,
+    })
+    if ws.b1 is .Some(b1) {
+        params.push(CheckpointTensorEntry {
+            name: "b1", shape: b1.shape().to_vec(), values: b1.data().to_vec(),
+        })
+        opt_params.push(CheckpointOptimizerParam {
+            param_name: "b1",
+            states: ckpt_merge_tp_opt_states(b1_st_ranks, [s.local_hidden], 0)?,
+        })
+    }
+    params.push(CheckpointTensorEntry {
+        name: "w2", shape: ws.w2.shape().to_vec(), values: ws.w2.data().to_vec(),
+    })
+    opt_params.push(CheckpointOptimizerParam {
+        param_name: "w2",
+        states: ckpt_merge_tp_opt_states(w2_st_ranks, [s.local_hidden, s.out_dim], 0)?,
+    })
+    if ws.b2 is .Some(b2) {
+        params.push(CheckpointTensorEntry {
+            name: "b2", shape: b2.shape().to_vec(), values: b2.data().to_vec(),
+        })
+        opt_params.push(CheckpointOptimizerParam { param_name: "b2", states: move b2_st })
+    }
+    if ws.norm_scale is .Some(nsc) {
+        params.push(CheckpointTensorEntry {
+            name: "norm_scale", shape: nsc.shape().to_vec(), values: nsc.data().to_vec(),
+        })
+        opt_params.push(CheckpointOptimizerParam { param_name: "norm_scale", states: move nsc_st })
+    }
+    if ws.norm_bias is .Some(nbi) {
+        params.push(CheckpointTensorEntry {
+            name: "norm_bias", shape: nbi.shape().to_vec(), values: nbi.data().to_vec(),
+        })
+        opt_params.push(CheckpointOptimizerParam { param_name: "norm_bias", states: move nbi_st })
+    }
+
+    DistributedCheckpoint {
+        metadata: CheckpointMetadata {
+            step, epoch, lr, source_world_size: world, generation, strategy: .TensorParallel, tags: [],
+        },
+        params,
+        optimizer_group_scalars: group_scalars,
+        optimizer_params: opt_params,
+        state_buffers: [],
+        rng: CheckpointRngState { seed: rng_seed, step_offset: step, counters: [] },
+    }
+}
+
+/// Restores and reshards `ckpt` into a `TensorParallelSession` of ANY TP degree `W_dst`
+/// (re-sharding both weights AND optimizer moments along column/row TP axes).
+pub fn DistributedCheckpoint.restore_tensor_parallel(
+    ckpt: DistributedCheckpoint,
+    mut s: TensorParallelSession,
+) needs { Native } fails { Error, heme.Error } {
+    if s.pg is .Some(g) && !g.is_local() { fail heme.Error.InvalidHyperparameter }
+    let world = s.handles.len()
+    let hidden = world * s.local_hidden
+    let layouts: Vec<OptStateLayout> = [opt_decompose_state_layout(o)? for o in s.opts]
+    for r in 0..world {
+        opt_write_group_scalars(s.opts[r], layouts[r], ckpt.optimizer_group_scalars)?
+    }
+
+    let cur: u64 = 0
+    // w1 [in_dim, hidden] sharded along axis 1
+    if cur >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+    let w1_full = heme.Tensor.from_vec([s.in_dim, hidden], ckpt.params[cur].values.clone())?
+    let w1_sh = w1_full.chunk(1, world)?
+    let w1_st_sh = ckpt_shard_tp_opt_states(
+        ckpt.optimizer_params[cur].states, [s.in_dim, hidden], 1, world,
+    )?
+    cur += 1
+
+    // optional b1 [hidden] sharded along axis 0
+    let b1_sh: Vec<heme.Tensor> = []
+    let b1_st_sh: Vec<Vec<Vec<f32>>> = []
+    if s.has_b1 {
+        if cur >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+        let b1_full = heme.Tensor.from_vec([hidden], ckpt.params[cur].values.clone())?
+        b1_sh = b1_full.chunk(0, world)?
+        b1_st_sh = ckpt_shard_tp_opt_states(
+            ckpt.optimizer_params[cur].states, [hidden], 0, world,
+        )?
+        cur += 1
+    }
+
+    // w2 [hidden, out_dim] sharded along axis 0
+    if cur >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+    let w2_full = heme.Tensor.from_vec([hidden, s.out_dim], ckpt.params[cur].values.clone())?
+    let w2_sh = w2_full.chunk(0, world)?
+    let w2_st_sh = ckpt_shard_tp_opt_states(
+        ckpt.optimizer_params[cur].states, [hidden, s.out_dim], 0, world,
+    )?
+    cur += 1
+
+    for r in 0..world {
+        let idx: u64 = 0
+        check_status(Native.write(s.handles[r], s.w1_slot, w1_sh[r].data()))?
+        opt_write_param_and_states(s.opts[r], layouts[r], idx, w1_sh[r].data(), w1_st_sh[r])?
+        idx += 1
+        if s.b1_slot is .Some(bs1) {
+            check_status(Native.write(s.handles[r], bs1, b1_sh[r].data()))?
+            opt_write_param_and_states(s.opts[r], layouts[r], idx, b1_sh[r].data(), b1_st_sh[r])?
+            idx += 1
+        }
+        check_status(Native.write(s.handles[r], s.w2_slot, w2_sh[r].data()))?
+        opt_write_param_and_states(s.opts[r], layouts[r], idx, w2_sh[r].data(), w2_st_sh[r])?
+        idx += 1
+        if r == 0 {
+            if s.head_b2_slot is .Some(hb2) {
+                if cur >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+                check_status(Native.write(s.head_handle, hb2, ckpt.params[cur].values))?
+                opt_write_param_and_states(
+                    s.opts[0], layouts[0], idx, ckpt.params[cur].values,
+                    ckpt.optimizer_params[cur].states,
+                )?
+                idx += 1
+                cur += 1
+            }
+            if s.sp_norm is .Some(sp) {
+                if cur >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+                let nsc_vals = ckpt.params[cur].values.clone()
+                opt_write_param_and_states(
+                    s.opts[0], layouts[0], idx, nsc_vals, ckpt.optimizer_params[cur].states,
+                )?
+                idx += 1
+                cur += 1
+                let nbi_vals: Option<Vec<f32>> = if s.has_norm_bias {
+                    if cur >= ckpt.params.len() { fail heme.Error.IncompatibleCheckpoint }
+                    let bv = ckpt.params[cur].values.clone()
+                    opt_write_param_and_states(
+                        s.opts[0], layouts[0], idx, bv, ckpt.optimizer_params[cur].states,
+                    )?
+                    cur += 1
+                    .Some(move bv)
+                } else {
+                    .None
+                }
+                if nbi_vals is .Some(bv) {
+                    sp_set_params(sp, nsc_vals, .Some(bv.view_of()))?
+                } else {
+                    sp_set_params(sp, nsc_vals, .None)?
+                }
+            }
+        }
+    }
+    if ckpt.metadata.lr > 0.0 { s.set_lr(ckpt.metadata.lr)? }
+}

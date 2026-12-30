@@ -1,0 +1,1321 @@
+/// Multi-dimensional `DeviceMesh` (1D/2D/3D/N-D coordinates + axis sub-communicators via
+/// `ProcessGroup.split` / `new_group`) and `HybridParallelSession` composing 2D/3D
+/// **DP × TP**, **FSDP × TP**, **DP × PP**, and **3D DP × PP × TP** (with optional CP/EP axes).
+namespace heme.cuda
+
+// --- DeviceMesh ---
+
+/// N-dimensional logical device topology over a local or ranked multi-node `ProcessGroup`.
+///
+/// Maps every flat rank `0..world_size-1` to row-major N-D coordinates `[c_0, ..., c_{d-1}]`
+/// and pre-slices orthogonal axis sub-groups (`ProcessGroup.new_group` / `ProcessGroup.split`)
+/// for every named mesh dimension (e.g. `["dp", "tp"]`, `["dp", "pp", "tp"]`,
+/// `["dp", "pp", "cp", "tp"]`, or `["dp", "ep"]`).
+pub linear struct DeviceMesh {
+    priv pg: ProcessGroup
+    priv axis_groups: Vec<Vec<ProcessGroup>>
+    priv mesh_shape: Vec<u64>
+    priv names: Vec<str>
+    priv devices: Vec<i32>
+    priv world: u64
+    priv ranked_self: Option<u64>
+}
+
+priv fn mesh_close_axis_groups(move groups: Vec<Vec<ProcessGroup>>) needs { Native } {
+    for row in move groups {
+        for g in move row {
+            ProcessGroup.close(move g)
+        }
+    }
+}
+
+priv fn mesh_validate_shape_and_names(
+    shape: [u64],
+    axis_names: [str],
+    world: u64,
+) fails { heme.Error } {
+    if shape.is_empty() || shape.len() != axis_names.len() { fail .InvalidHyperparameter }
+    let prod: u64 = 1
+    for i in 0..shape.len() {
+        if shape[i] == 0 { fail .InvalidHyperparameter }
+        if axis_names[i].is_empty() { fail .InvalidHyperparameter }
+        for j in 0..i {
+            if axis_names[j] == axis_names[i] { fail .InvalidHyperparameter }
+        }
+        prod *= shape[i]
+    }
+    if prod != world { fail .InvalidHyperparameter }
+}
+
+priv fn mesh_inner_stride(shape: [u64], axis: u64) -> u64 {
+    let s: u64 = 1
+    for i in axis + 1..shape.len() { s *= shape[i] }
+    s
+}
+
+priv fn mesh_coord_for_rank(shape: [u64], rank: u64) -> Vec<u64> {
+    let nd = shape.len()
+    let out = Vec.filled(nd, 0u64)
+    let rem = rank
+    for rev in 0..nd {
+        let ax = nd - 1 - rev
+        let d = shape[ax]
+        out[ax] = rem % d
+        rem /= d
+    }
+    out
+}
+
+priv fn mesh_fiber_for_rank(shape: [u64], rank: u64, axis: u64) -> u64 {
+    let inner = mesh_inner_stride(shape, axis)
+    let axis_sz = shape[axis]
+    let outer_idx = rank / (axis_sz * inner)
+    let inner_idx = rank % inner
+    outer_idx * inner + inner_idx
+}
+
+priv fn mesh_fiber_ranks(shape: [u64], fiber: u64, axis: u64) -> Vec<u64> {
+    let inner = mesh_inner_stride(shape, axis)
+    let axis_sz = shape[axis]
+    let outer_idx = fiber / inner
+    let inner_idx = fiber % inner
+    let ranks: Vec<u64> = Vec.with_capacity(axis_sz)
+    for k in 0..axis_sz {
+        ranks.push((outer_idx * axis_sz + k) * inner + inner_idx)
+    }
+    ranks
+}
+
+priv fn mesh_build_from_local_pg(
+    shape: [u64],
+    axis_names: [str],
+    move pg: ProcessGroup,
+) -> DeviceMesh needs { Native } fails { Error, heme.Error } {
+    errdefer ProcessGroup.close(move pg)
+    if !pg.is_local() { fail Error.InvalidPlan }
+    let world = pg.world_size().to_u64()
+    mesh_validate_shape_and_names(shape, axis_names, world)?
+
+    let nd = shape.len()
+    let devices = pg.devices().to_vec()
+    let axis_groups: Vec<Vec<ProcessGroup>> = Vec.with_capacity(nd)
+    errdefer mesh_close_axis_groups(move axis_groups)
+
+    for ax in 0..nd {
+        let n_fibers = world / shape[ax]
+        let row: Vec<ProcessGroup> = Vec.with_capacity(n_fibers)
+        errdefer { for g in move row { ProcessGroup.close(move g) } }
+        for f in 0..n_fibers {
+            let ranks_u = mesh_fiber_ranks(shape, f, ax)
+            let ranks_i: Vec<i32> = [r.to_i32() for r in ranks_u]
+            row.push(pg.new_group(ranks_i)?)
+        }
+        axis_groups.push(move row)
+    }
+
+    DeviceMesh {
+        pg,
+        axis_groups,
+        mesh_shape: shape.to_vec(),
+        names: [n.clone() for n in axis_names],
+        devices,
+        world,
+        ranked_self: .None,
+    }
+}
+
+/// Creates a local multi-device `DeviceMesh` of N-D `shape` with unique `axis_names` over `devices`.
+pub fn DeviceMesh.new(
+    shape: [u64],
+    axis_names: [str],
+    path: str,
+    devices: [i32],
+) -> DeviceMesh needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    mesh_validate_shape_and_names(shape, axis_names, devices.len())?
+    let pg = ProcessGroup.local(path, devices)?
+    mesh_build_from_local_pg(shape, axis_names, move pg)?
+}
+
+/// Creates a local multi-device `DeviceMesh` initializing underlying per-rank communicators
+/// concurrently across `std.tasks.Tasks` (deadlock-free on blocking NCCL/RCCL backends).
+pub fn DeviceMesh.new_parallel(
+    shape: [u64],
+    axis_names: [str],
+    path: str,
+    devices: [i32],
+) -> DeviceMesh needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    mesh_validate_shape_and_names(shape, axis_names, devices.len())?
+    let pg = ProcessGroup.local_parallel(path, devices)?
+    errdefer ProcessGroup.close(move pg)
+
+    let world = devices.len()
+    let nd = shape.len()
+    let axis_groups: Vec<Vec<ProcessGroup>> = Vec.with_capacity(nd)
+    errdefer mesh_close_axis_groups(move axis_groups)
+    for ax in 0..nd {
+        let n_fibers = world / shape[ax]
+        let row: Vec<ProcessGroup> = Vec.with_capacity(n_fibers)
+        errdefer { for g in move row { ProcessGroup.close(move g) } }
+        for f in 0..n_fibers {
+            let ranks_u = mesh_fiber_ranks(shape, f, ax)
+            let ranks_i: Vec<i32> = [r.to_i32() for r in ranks_u]
+            row.push(pg.new_group_parallel(ranks_i)?)
+        }
+        axis_groups.push(move row)
+    }
+
+    DeviceMesh {
+        pg,
+        axis_groups,
+        mesh_shape: shape.to_vec(),
+        names: [n.clone() for n in axis_names],
+        devices: devices.to_vec(),
+        world,
+        ranked_self: .None,
+    }
+}
+
+/// Wraps an existing local `ProcessGroup` into a `DeviceMesh`, slicing orthogonal axis
+/// sub-groups for every named dimension via `ProcessGroup.new_group`.
+/// For ranked multi-node `ProcessGroup`s, use `DeviceMesh.from_ranked_process_group`.
+pub fn DeviceMesh.from_process_group(
+    shape: [u64],
+    axis_names: [str],
+    move pg: ProcessGroup,
+) -> DeviceMesh needs { Native } fails { Error, heme.Error } {
+    mesh_build_from_local_pg(shape, axis_names, move pg)?
+}
+
+/// Wraps a ranked multi-node `ProcessGroup` into a `DeviceMesh`, calling `ProcessGroup.split`
+/// once per named mesh axis. `exchange_axis_id_fn` receives
+/// `(axis_name, fiber_color, sub_rank, sub_world_size, maybe_comm_id_bytes)` so sub-rank 0 of
+/// each orthogonal fiber distributes its fresh `CommId` to all ranks sharing `(axis_name, fiber_color)`.
+pub fn DeviceMesh.from_ranked_process_group(
+    shape: [u64],
+    axis_names: [str],
+    move pg: ProcessGroup,
+    exchange_axis_id_fn: (str, i32, i32, i32, Option<[u8]>) -> Vec<u8> fails E,
+) -> DeviceMesh needs { Native } fails { Error, heme.Error, E } {
+    errdefer ProcessGroup.close(move pg)
+    if pg.is_local() { fail Error.InvalidPlan }
+    let world = pg.world_size().to_u64()
+    mesh_validate_shape_and_names(shape, axis_names, world)?
+
+    let nd = shape.len()
+    let my_rank = pg.rank().to_u64()
+    let devices: Vec<i32> = [pg.device()]
+    let axis_groups: Vec<Vec<ProcessGroup>> = Vec.with_capacity(nd)
+    errdefer mesh_close_axis_groups(move axis_groups)
+
+    for ax in 0..nd {
+        let fiber = mesh_fiber_for_rank(shape, my_rank, ax)
+        let color = fiber.to_i32()
+        let ranks_u = mesh_fiber_ranks(shape, fiber, ax)
+        let ranks_i: Vec<i32> = [r.to_i32() for r in ranks_u]
+        let ax_name = axis_names[ax].clone()
+        let sub_opt = pg.split(color, ranks_i) { sub_rank, sub_world, maybe_id =>
+            exchange_axis_id_fn(ax_name, color, sub_rank, sub_world, maybe_id)?
+        }?
+        let .Some(sub) = sub_opt else { fail Error.InvalidPlan }
+        let row: Vec<ProcessGroup> = Vec.with_capacity(1)
+        row.push(move sub)
+        axis_groups.push(move row)
+    }
+
+    DeviceMesh {
+        pg,
+        axis_groups,
+        mesh_shape: shape.to_vec(),
+        names: [n.clone() for n in axis_names],
+        devices,
+        world,
+        ranked_self: .Some(my_rank),
+    }
+}
+
+/// Consumes `mesh` and releases all sliced axis sub-groups and the root world `ProcessGroup`.
+pub fn DeviceMesh.close(move mesh: DeviceMesh) needs { Native } {
+    let DeviceMesh { pg, axis_groups, .. } = mesh
+    mesh_close_axis_groups(move axis_groups)
+    ProcessGroup.close(move pg)
+}
+
+/// Returns the number of mesh dimensions (`1` for 1D, `2` for 2D, `3` for 3D, etc.).
+pub fn DeviceMesh.ndim(mesh: DeviceMesh) -> u64 { mesh.mesh_shape.len() }
+/// Returns the mesh dimension extents `[d_0, ..., d_{ndim-1}]`.
+pub fn DeviceMesh.shape(mesh: DeviceMesh) -> [u64] from { mesh } { mesh.mesh_shape.view_of() }
+/// Returns the axis names in dimension order.
+pub fn DeviceMesh.axis_names(mesh: DeviceMesh) -> [str] from { mesh } { mesh.names.view_of() }
+/// Returns the total world size (`prod(shape)`).
+pub fn DeviceMesh.world_size(mesh: DeviceMesh) -> u64 { mesh.world }
+/// Returns the device ordinals owned by this mesh.
+pub fn DeviceMesh.devices(mesh: DeviceMesh) -> [i32] from { mesh } { mesh.devices.view_of() }
+/// Returns this rank's global index in multi-node ranked mode (or `0` locally).
+pub fn DeviceMesh.rank(mesh: DeviceMesh) -> u64 {
+    if mesh.ranked_self is .Some(r) { r } else { 0 }
+}
+/// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
+pub fn DeviceMesh.is_multi_node(mesh: DeviceMesh) -> bool { mesh.ranked_self.is_some() }
+/// Returns the backend library path of the underlying `ProcessGroup`.
+pub fn DeviceMesh.backend_path(mesh: DeviceMesh) -> str { mesh.pg.backend_path() }
+
+/// Looks up the dimension index of named axis `name`.
+pub fn DeviceMesh.axis_index(mesh: DeviceMesh, name: str) -> u64 fails { heme.Error } {
+    for i in 0..mesh.names.len() {
+        if mesh.names[i] == name { return i }
+    }
+    fail .InvalidHyperparameter
+}
+
+/// Returns the extent of dimension `axis`.
+pub fn DeviceMesh.axis_size(mesh: DeviceMesh, axis: u64) -> u64 fails { heme.Error } {
+    if axis >= mesh.mesh_shape.len() { fail .OutOfBounds { axis: 0, index: axis } }
+    mesh.mesh_shape[axis]
+}
+
+/// Returns the extent of named axis `name`.
+pub fn DeviceMesh.axis_size_by_name(mesh: DeviceMesh, name: str) -> u64 fails { heme.Error } {
+    let ax = mesh.axis_index(name)?
+    mesh.mesh_shape[ax]
+}
+
+/// Converts a flat global `rank` into its N-D mesh coordinate `[c_0, ..., c_{ndim-1}]`.
+pub fn DeviceMesh.coord_of(mesh: DeviceMesh, rank: u64) -> Vec<u64> fails { heme.Error } {
+    if rank >= mesh.world { fail .OutOfBounds { axis: 0, index: rank } }
+    mesh_coord_for_rank(mesh.mesh_shape, rank)
+}
+
+/// Converts an N-D mesh coordinate `[c_0, ..., c_{ndim-1}]` into its flat global rank.
+pub fn DeviceMesh.rank_of(mesh: DeviceMesh, coord: [u64]) -> u64 fails { heme.Error } {
+    if coord.len() != mesh.mesh_shape.len() { fail .IncompatibleShapes }
+    let r: u64 = 0
+    for ax in 0..coord.len() {
+        if coord[ax] >= mesh.mesh_shape[ax] {
+            fail .OutOfBounds { axis: ax, index: coord[ax] }
+        }
+        r = r * mesh.mesh_shape[ax] + coord[ax]
+    }
+    r
+}
+
+/// Returns the orthogonal fiber index containing `rank` along dimension `axis`.
+pub fn DeviceMesh.fiber_index(mesh: DeviceMesh, rank: u64, axis: u64) -> u64 fails { heme.Error } {
+    if rank >= mesh.world { fail .OutOfBounds { axis: 0, index: rank } }
+    if axis >= mesh.mesh_shape.len() { fail .OutOfBounds { axis: 0, index: axis } }
+    mesh_fiber_for_rank(mesh.mesh_shape, rank, axis)
+}
+
+/// Returns all global ranks sharing the same orthogonal coordinates as `rank` along `axis`.
+pub fn DeviceMesh.group_ranks(mesh: DeviceMesh, rank: u64, axis: u64) -> Vec<u64> fails { heme.Error } {
+    let f = mesh.fiber_index(rank, axis)?
+    mesh_fiber_ranks(mesh.mesh_shape, f, axis)
+}
+
+/// Returns the physical device ordinals along `axis` for `rank` (local multi-device meshes only).
+pub fn DeviceMesh.group_devices(mesh: DeviceMesh, rank: u64, axis: u64) -> Vec<i32> fails { heme.Error } {
+    if mesh.ranked_self.is_some() { fail .InvalidHyperparameter }
+    let ranks = mesh.group_ranks(rank, axis)?
+    [mesh.devices[r] for r in ranks]
+}
+
+/// Returns a borrowed view of the pre-sliced sub-`ProcessGroup` containing `rank` along `axis`.
+pub fn DeviceMesh.axis_pg(
+    mesh: DeviceMesh,
+    rank: u64,
+    axis: u64,
+) -> view ProcessGroup from { mesh } fails { heme.Error } {
+    if axis >= mesh.axis_groups.len() { fail .OutOfBounds { axis: 0, index: axis } }
+    if mesh.ranked_self is .Some(my_rank) {
+        if rank != my_rank { fail .OutOfBounds { axis: 0, index: rank } }
+        return mesh.axis_groups[axis][0]
+    }
+    let f = mesh.fiber_index(rank, axis)?
+    mesh.axis_groups[axis][f]
+}
+
+/// Returns a borrowed view of the pre-sliced sub-`ProcessGroup` containing `rank` along named axis `name`.
+pub fn DeviceMesh.axis_pg_by_name(
+    mesh: DeviceMesh,
+    rank: u64,
+    name: str,
+) -> view ProcessGroup from { mesh } fails { heme.Error } {
+    let ax = mesh.axis_index(name)?
+    mesh.axis_pg(rank, ax)?
+}
+
+/// Spawns a fresh owned sub-`ProcessGroup` for the fiber containing `rank` along `axis`
+/// (suitable for passing to `*_with_pg` session constructors in local mode).
+pub fn DeviceMesh.slice_axis_pg(
+    mesh: DeviceMesh,
+    rank: u64,
+    axis: u64,
+) -> ProcessGroup needs { Native } fails { Error, heme.Error } {
+    if mesh.ranked_self.is_some() { fail heme.Error.InvalidHyperparameter }
+    let ranks_u = mesh.group_ranks(rank, axis)?
+    let ranks_i: Vec<i32> = [r.to_i32() for r in ranks_u]
+    mesh.pg.new_group(ranks_i)?
+}
+
+/// Executes a synchronization barrier across the sub-`ProcessGroup` along `axis` containing `rank`.
+pub fn DeviceMesh.barrier_axis(
+    mesh: DeviceMesh,
+    rank: u64,
+    axis: u64,
+) needs { Native } fails { Error, heme.Error } {
+    let sub = mesh.axis_pg(rank, axis)?
+    sub.barrier()?
+}
+
+/// Executes a world-wide synchronization barrier across every rank in the mesh.
+pub fn DeviceMesh.barrier_all(mesh: DeviceMesh) needs { Native } fails { Error } {
+    mesh.pg.barrier()?
+}
+
+/// Reduces a single `f32` scalar across this rank's fiber along `axis` (ranked multi-node mode).
+pub fn DeviceMesh.allreduce_axis_scalar(
+    mesh: DeviceMesh,
+    axis: u64,
+    value: f32,
+    op: CollectiveOp,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let .Some(my_rank) = mesh.ranked_self else { fail heme.Error.InvalidHyperparameter }
+    let sub = mesh.axis_pg(my_rank, axis)?
+    pg_allreduce_scalar(sub, value, op)?
+}
+
+// --- HybridParallelSession (2D DP×TP, FSDP×TP, DP×PP & 3D DP×PP×TP) ---
+
+/// Active multi-dimensional parallelism topology of a `HybridParallelSession`.
+@derive(Copy, Eq, Show)
+pub enum HybridTopology {
+    /// 2D Data Parallel × Tensor Parallel (`dp * tp == world_size`).
+    DpTp { dp: u64, tp: u64 }
+    /// 2D FSDP (sharded optimizer across DP) × Tensor Parallel (`dp * tp == world_size`).
+    FsdpTp { dp: u64, tp: u64 }
+    /// 2D Data Parallel × Pipeline Parallel (`dp * pp == world_size`).
+    DpPp { dp: u64, pp: u64 }
+    /// 3D Data × Pipeline × Tensor Parallel (plus optional Context/Expert axes).
+    ThreeD { dp: u64, pp: u64, tp: u64, cp: u64 = 1, ep: u64 = 1 }
+}
+
+/// Per-stage MLP specification for `HybridParallelSession` (`open_dp_tp`, `open_fsdp_tp`, `open_3d`).
+pub struct HybridStageMlpSpec {
+    pub w1: heme.Tensor
+    pub b1: Option<heme.Tensor>
+    pub w2: heme.Tensor
+    pub b2: Option<heme.Tensor>
+    pub activation: heme.Activation
+}
+
+/// Reconstructed full-shape weights for one MLP stage of a `HybridParallelSession`.
+pub struct HybridStageWeights {
+    pub w1: heme.Tensor
+    pub b1: Option<heme.Tensor>
+    pub w2: heme.Tensor
+    pub b2: Option<heme.Tensor>
+}
+
+// Per-stage TP MLP forward+backward engine across `tp` devices.
+priv linear struct HybridTpMlpUnit {
+    priv handles: Vec<u64>
+    priv devices: Vec<i32>
+    priv in_dim: u64
+    priv local_hidden: u64
+    priv out_dim: u64
+    priv rows: u64
+    priv input_shape: Vec<u64>
+    priv out_shape: Vec<u64>
+    priv has_b1: bool
+    priv fwd_prefix: u64
+    priv plan_count: u64
+    priv x_slot: u64
+    priv w1_slot: u64
+    priv b1_slot: Option<u64>
+    priv w2_slot: u64
+    priv y_partial_slot: u64
+    priv dy_slot: u64
+    priv dx_partial_slot: u64
+    priv dw1_slot: u64
+    priv db1_slot: Option<u64>
+    priv dw2_slot: u64
+}
+
+priv fn hybrid_tp_unit_close(move u: HybridTpMlpUnit) needs { Native } {
+    let HybridTpMlpUnit { handles, .. } = u
+    close_handles(handles)
+}
+
+priv fn hybrid_tp_units_close(move units: Vec<HybridTpMlpUnit>) needs { Native } {
+    for u in move units { hybrid_tp_unit_close(move u) }
+}
+
+priv fn hybrid_tp_unit_grid_close(move grid: Vec<Vec<HybridTpMlpUnit>>) needs { Native } {
+    for row in move grid { hybrid_tp_units_close(move row) }
+}
+
+priv fn hybrid_tp_unit_open(
+    input_shape: [u64],
+    spec: HybridStageMlpSpec,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> HybridTpMlpUnit needs { Native } fails { Error, heme.Error } {
+    let tp = devices.len()
+    if input_shape.len() < 2 || spec.w1.rank() != 2 || spec.w2.rank() != 2 {
+        fail heme.Error.IncompatibleShapes
+    }
+    let in_dim = spec.w1.shape()[0]
+    let hidden = spec.w1.shape()[1]
+    let out_dim = spec.w2.shape()[1]
+    if in_dim == 0 || hidden == 0 || out_dim == 0 || hidden % tp != 0 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    if input_shape[input_shape.len() - 1] != in_dim || spec.w2.shape()[0] != hidden {
+        fail heme.Error.IncompatibleShapes
+    }
+    if spec.b1 is .Some(bv1) && !bv1.shape().eq([hidden]) { fail heme.Error.IncompatibleShapes }
+    if spec.b2 is .Some(bv2) && !bv2.shape().eq([out_dim]) { fail heme.Error.IncompatibleShapes }
+
+    let total_in = heme.elements(input_shape)?
+    let rows = total_in / in_dim
+    let local_hidden = hidden / tp
+    let out_shape = input_shape.to_vec()
+    out_shape[out_shape.len() - 1] = out_dim
+
+    let w1_shards = spec.w1.chunk(1, tp)?
+    let b1_shards: Vec<heme.Tensor> = if spec.b1 is .Some(bv1) { bv1.chunk(0, tp)? } else { [] }
+    let w2_shards = spec.w2.chunk(0, tp)?
+    let has_b1 = spec.b1.is_some()
+
+    let g = heme.Graph.new()
+    let x_node = g.input(heme.Tensor.zeros([rows, in_dim])?)
+    let w1_node = g.parameter(heme.Tensor.zeros([in_dim, local_hidden])?)
+    let b1_node: Option<heme.Node> = if has_b1 {
+        .Some(g.parameter(heme.Tensor.zeros([local_hidden])?))
+    } else {
+        .None
+    }
+    let w2_node = g.parameter(heme.Tensor.zeros([local_hidden, out_dim])?)
+    let mm1 = g.matmul(x_node, w1_node)?
+    let z1 = if b1_node is .Some(bn1) { g.add(mm1, bn1)? } else { mm1 }
+    let h_act = spec.activation.forward(mut g, z1)?
+    let y_raw = g.matmul(h_act, w2_node)?
+    let y_sink = tp_make_sink_copy(mut g, y_raw)?
+
+    let dy_node = g.input(heme.Tensor.zeros([rows, out_dim])?)
+    let vjp = g.vjp(y_raw, dy_node)?
+    let dx_partial = ensure_sink(mut g, vjp.get(x_node)?)?
+    let dw1_node = ensure_sink(mut g, vjp.get(w1_node)?)?
+    let db1_node: Option<heme.Node> = if b1_node is .Some(bn1) {
+        .Some(ensure_sink(mut g, vjp.get(bn1)?)?)
+    } else {
+        .None
+    }
+    let dw2_node = ensure_sink(mut g, vjp.get(w2_node)?)?
+
+    let plan = compile_plan(g, options)?
+    let handles = open_replicas(g, plan, path, devices, options)?
+    errdefer close_handles(handles)
+
+    let w1_slot = slot(plan, w1_node)
+    let b1_slot: Option<u64> = if b1_node is .Some(bn1) { .Some(slot(plan, bn1)) } else { .None }
+    let w2_slot = slot(plan, w2_node)
+    for r in 0..tp {
+        check_status(Native.write(handles[r], w1_slot, w1_shards[r].data()))?
+        if b1_slot is .Some(bs1) {
+            check_status(Native.write(handles[r], bs1, b1_shards[r].data()))?
+        }
+        check_status(Native.write(handles[r], w2_slot, w2_shards[r].data()))?
+    }
+
+    HybridTpMlpUnit {
+        handles,
+        devices: devices.to_vec(),
+        in_dim,
+        local_hidden,
+        out_dim,
+        rows,
+        input_shape: input_shape.to_vec(),
+        out_shape,
+        has_b1,
+        fwd_prefix: plan_lookup(plan, y_sink)?.prefix,
+        plan_count: plan.count,
+        x_slot: slot(plan, x_node),
+        w1_slot,
+        b1_slot,
+        w2_slot,
+        y_partial_slot: slot(plan, y_sink),
+        dy_slot: slot(plan, dy_node),
+        dx_partial_slot: slot(plan, dx_partial),
+        dw1_slot: slot(plan, dw1_node),
+        db1_slot: if db1_node is .Some(db1n) { .Some(slot(plan, db1n)) } else { .None },
+        dw2_slot: slot(plan, dw2_node),
+    }
+}
+
+priv fn hybrid_tp_unit_forward(
+    u: HybridTpMlpUnit,
+    b2_opt: Option<Vec<f32>>,
+    x: heme.Tensor,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if !x.shape().eq(u.input_shape) { fail heme.Error.IncompatibleShapes }
+    broadcast_to_handles(u.handles, u.x_slot, x.data())?
+    for h in u.handles { check_status(Native.forward(h, u.fwd_prefix))? }
+    let out_elems = u.rows * u.out_dim
+    let slots: [u64; 1] = [u.y_partial_slot]
+    let elems: [u64; 1] = [out_elems]
+    bucketed_allreduce_slots_in_place(u.handles, slots, elems, .Sum, PG_DEFAULT_BUCKET_BYTES)?
+    let out = read_slot_vec(u.handles[0], u.y_partial_slot, out_elems)?
+    if b2_opt is .Some(b2) {
+        for r in 0..u.rows {
+            let base = r * u.out_dim
+            for c in 0..u.out_dim { out[base + c] += b2[c] }
+        }
+    }
+    heme.Tensor.from_vec(u.out_shape, move out)?
+}
+
+priv fn hybrid_tp_unit_backward(
+    u: HybridTpMlpUnit,
+    has_b2: bool,
+    x: heme.Tensor,
+    dy: heme.Tensor,
+) -> (heme.Tensor, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>, Option<Vec<f32>>) needs { Native } fails { Error, heme.Error } {
+    broadcast_to_handles(u.handles, u.x_slot, x.data())?
+    broadcast_to_handles(u.handles, u.dy_slot, dy.data())?
+    for h in u.handles { check_status(Native.forward(h, u.plan_count))? }
+    let dx_slots: [u64; 1] = [u.dx_partial_slot]
+    let dx_elems: [u64; 1] = [u.rows * u.in_dim]
+    bucketed_allreduce_slots_in_place(u.handles, dx_slots, dx_elems, .Sum, PG_DEFAULT_BUCKET_BYTES)?
+    let dx = read_slot_tensor_with_elems(
+        u.handles[0], u.dx_partial_slot, u.input_shape, u.rows * u.in_dim,
+    )?
+
+    let tp = u.handles.len()
+    let dw1: Vec<Vec<f32>> = Vec.with_capacity(tp)
+    let db1: Vec<Vec<f32>> = Vec.with_capacity(if u.has_b1 { tp } else { 0 })
+    let dw2: Vec<Vec<f32>> = Vec.with_capacity(tp)
+    for h in u.handles {
+        dw1.push(read_slot_vec(h, u.dw1_slot, u.in_dim * u.local_hidden)?)
+        if u.db1_slot is .Some(db1s) { db1.push(read_slot_vec(h, db1s, u.local_hidden)?) }
+        dw2.push(read_slot_vec(h, u.dw2_slot, u.local_hidden * u.out_dim)?)
+    }
+    let db2: Option<Vec<f32>> = if has_b2 {
+        let acc = Vec.filled(u.out_dim, 0.0f64)
+        let dyd = dy.data()
+        for r in 0..u.rows {
+            let base = r * u.out_dim
+            for c in 0..u.out_dim { acc[c] += dyd[base + c].to_f64() }
+        }
+        .Some(Vec.from_fn(u.out_dim) { c => acc[c].to_f32() })
+    } else {
+        .None
+    }
+    (move dx, move dw1, move db1, move dw2, move db2)
+}
+
+priv fn hybrid_tp_unit_reconstruct(
+    u: HybridTpMlpUnit,
+    b2_opt: Option<Vec<f32>>,
+) -> HybridStageWeights needs { Native } fails { Error, heme.Error } {
+    let tp = u.handles.len()
+    let w1_s: Vec<heme.Tensor> = Vec.with_capacity(tp)
+    let b1_s: Vec<heme.Tensor> = Vec.with_capacity(if u.has_b1 { tp } else { 0 })
+    let w2_s: Vec<heme.Tensor> = Vec.with_capacity(tp)
+    for h in u.handles {
+        w1_s.push(read_slot_tensor(h, u.w1_slot, [u.in_dim, u.local_hidden])?)
+        if u.b1_slot is .Some(bs1) { b1_s.push(read_slot_tensor(h, bs1, [u.local_hidden])?) }
+        w2_s.push(read_slot_tensor(h, u.w2_slot, [u.local_hidden, u.out_dim])?)
+    }
+    let w1 = heme.Tensor.concat(w1_s, 1)?
+    let b1: Option<heme.Tensor> = if u.has_b1 { .Some(heme.Tensor.concat(b1_s, 0)?) } else { .None }
+    let w2 = heme.Tensor.concat(w2_s, 0)?
+    let b2: Option<heme.Tensor> = if b2_opt is .Some(bv2) {
+        .Some(heme.Tensor.from_vec([u.out_dim], bv2.clone())?)
+    } else {
+        .None
+    }
+    HybridStageWeights { w1, b1, w2, b2 }
+}
+
+priv fn hybrid_mse_and_grad(pred: heme.Tensor, target: heme.Tensor) -> (f32, heme.Tensor) fails { heme.Error } {
+    if !pred.shape().eq(target.shape()) { fail .IncompatibleShapes }
+    let n = pred.numel()
+    let pd = pred.data()
+    let td = target.data()
+    let sum_sq: f64 = 0.0
+    let scale = 2.0 / n.to_f64()
+    let dy = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let d = pd[i].to_f64() - td[i].to_f64()
+        sum_sq += d * d
+        dy[i] = (d * scale).to_f32()
+    }
+    ((sum_sq / n.to_f64()).to_f32(), heme.Tensor.from_vec(pred.shape(), move dy)?)
+}
+
+/// Multi-dimensional hybrid parallel training session composing 2D (`DP × TP`, `FSDP × TP`,
+/// `DP × PP`) and 3D (`DP × PP × TP`, with optional `CP`/`EP` axes) over a `DeviceMesh`.
+pub linear struct HybridParallelSession {
+    priv mesh: DeviceMesh
+    priv topo: HybridTopology
+    priv is_dppp: bool
+    priv dp: u64
+    priv pp: u64
+    priv tp: u64
+    priv shard_dp_opt: bool
+    // Populated for `DpTp`, `FsdpTp`, and `ThreeD`.
+    priv replicas: Vec<Vec<HybridTpMlpUnit>>
+    priv stage_b2: Vec<Option<Vec<f32>>>
+    priv opts: Vec<SurrogateOpt>
+    priv param_owner_opt: Vec<u64>
+    priv param_owner_slot: Vec<u64>
+    priv param_stage: Vec<u64>
+    priv param_tp_rank: Vec<u64>
+    priv param_kind: Vec<u64>
+    priv param_elems: Vec<u64>
+    // Populated for `DpPp`.
+    priv pipes: Vec<PipelineSession>
+    priv accum: HostAccum
+}
+
+priv fn hybrid_open_grid_core(
+    move mesh: DeviceMesh,
+    topo: HybridTopology,
+    dp: u64,
+    pp: u64,
+    tp: u64,
+    dp_ax: u64,
+    pp_ax: Option<u64>,
+    tp_ax: u64,
+    shard_dp_opt: bool,
+    input_shape: [u64],
+    stage_specs: [HybridStageMlpSpec],
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    options: SessionOptions,
+) -> HybridParallelSession needs { Native } fails { Error, heme.Error } {
+    errdefer DeviceMesh.close(move mesh)
+    validate_dist_train_config(train_config)?
+    if dp == 0 || pp == 0 || tp == 0 || stage_specs.len() != pp {
+        fail heme.Error.InvalidHyperparameter
+    }
+    if mesh.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+
+    let path = mesh.backend_path()
+    let replicas: Vec<Vec<HybridTpMlpUnit>> = Vec.with_capacity(dp)
+    errdefer hybrid_tp_unit_grid_close(move replicas)
+
+    let stage_b2: Vec<Option<Vec<f32>>> = [
+        if sp.b2 is .Some(b) { .Some(b.data().to_vec()) } else { .None }
+        for sp in stage_specs
+    ]
+
+    let nd = mesh.ndim()
+    let replicas_devices: Vec<Vec<Vec<i32>>> = Vec.with_capacity(dp)
+    for d in 0..dp {
+        let dp_row_devs: Vec<Vec<i32>> = Vec.with_capacity(pp)
+        let dp_row: Vec<HybridTpMlpUnit> = Vec.with_capacity(pp)
+        errdefer hybrid_tp_units_close(move dp_row)
+        let cur_in_shape = input_shape.to_vec()
+        for s in 0..pp {
+            let tp_devs: Vec<i32> = Vec.with_capacity(tp)
+            for t in 0..tp {
+                let coord = Vec.filled(nd, 0u64)
+                coord[dp_ax] = d
+                if pp_ax is .Some(pax) { coord[pax] = s }
+                coord[tp_ax] = t
+                let rank = mesh.rank_of(coord)?
+                tp_devs.push(mesh.devices()[rank])
+            }
+            let unit = hybrid_tp_unit_open(cur_in_shape, stage_specs[s], path, tp_devs, options)?
+            cur_in_shape = unit.out_shape.clone()
+            dp_row.push(move unit)
+            dp_row_devs.push(move tp_devs)
+        }
+        replicas.push(move dp_row)
+        replicas_devices.push(move dp_row_devs)
+    }
+
+    let n_opt_slots = if shard_dp_opt { dp * pp * tp } else { pp * tp }
+    let opt_init_params: Vec<Vec<heme.Tensor>> = Vec.with_capacity(n_opt_slots)
+    let opt_devices: Vec<i32> = Vec.with_capacity(n_opt_slots)
+    for idx in 0..n_opt_slots {
+        opt_init_params.push([])
+        if shard_dp_opt {
+            let d = idx / (pp * tp)
+            let rem = idx % (pp * tp)
+            opt_devices.push(replicas_devices[d][rem / tp][rem % tp])
+        } else {
+            opt_devices.push(replicas_devices[0][idx / tp][idx % tp])
+        }
+    }
+
+    let param_owner_opt: Vec<u64> = []
+    let param_owner_slot: Vec<u64> = []
+    let param_stage: Vec<u64> = []
+    let param_tp_rank: Vec<u64> = []
+    let param_kind: Vec<u64> = []
+    let param_elems: Vec<u64> = []
+    let dp_cursor: u64 = 0
+
+    for s in 0..pp {
+        let sp = stage_specs[s]
+        let w1_sh = sp.w1.chunk(1, tp)?
+        let b1_sh: Vec<heme.Tensor> = if sp.b1 is .Some(b) { b.chunk(0, tp)? } else { [] }
+        let w2_sh = sp.w2.chunk(0, tp)?
+        for t in 0..tp {
+            let o_w1 = if shard_dp_opt {
+                let d_own = dp_cursor % dp
+                dp_cursor += 1
+                (d_own * pp + s) * tp + t
+            } else {
+                s * tp + t
+            }
+            param_owner_opt.push(o_w1)
+            param_owner_slot.push(opt_init_params[o_w1].len())
+            param_stage.push(s)
+            param_tp_rank.push(t)
+            param_kind.push(0)
+            param_elems.push(w1_sh[t].numel())
+            opt_init_params[o_w1].push(w1_sh[t].clone())
+
+            if sp.b1.is_some() {
+                let o_b1 = if shard_dp_opt {
+                    let d_own = dp_cursor % dp
+                    dp_cursor += 1
+                    (d_own * pp + s) * tp + t
+                } else {
+                    s * tp + t
+                }
+                param_owner_opt.push(o_b1)
+                param_owner_slot.push(opt_init_params[o_b1].len())
+                param_stage.push(s)
+                param_tp_rank.push(t)
+                param_kind.push(1)
+                param_elems.push(b1_sh[t].numel())
+                opt_init_params[o_b1].push(b1_sh[t].clone())
+            }
+
+            let o_w2 = if shard_dp_opt {
+                let d_own = dp_cursor % dp
+                dp_cursor += 1
+                (d_own * pp + s) * tp + t
+            } else {
+                s * tp + t
+            }
+            param_owner_opt.push(o_w2)
+            param_owner_slot.push(opt_init_params[o_w2].len())
+            param_stage.push(s)
+            param_tp_rank.push(t)
+            param_kind.push(2)
+            param_elems.push(w2_sh[t].numel())
+            opt_init_params[o_w2].push(w2_sh[t].clone())
+        }
+        if sp.b2 is .Some(b2) {
+            let o_b2 = if shard_dp_opt {
+                let d_own = dp_cursor % dp
+                dp_cursor += 1
+                (d_own * pp + s) * tp
+            } else {
+                s * tp
+            }
+            param_owner_opt.push(o_b2)
+            param_owner_slot.push(opt_init_params[o_b2].len())
+            param_stage.push(s)
+            param_tp_rank.push(0)
+            param_kind.push(3)
+            param_elems.push(b2.numel())
+            opt_init_params[o_b2].push(b2.clone())
+        }
+    }
+
+    let local_cfg = sharded_local_config(train_config)
+    let opts: Vec<SurrogateOpt> = Vec.with_capacity(n_opt_slots)
+    errdefer close_surrogate_opts(opts)
+    for idx in 0..n_opt_slots {
+        if opt_init_params[idx].is_empty() {
+            opts.push(empty_surrogate_opt())
+        } else {
+            opts.push(open_surrogate_optimizer(
+                opt_init_params[idx], optimizer, local_cfg, path, opt_devices[idx], options,
+            )?)
+        }
+    }
+
+    let accum = host_accum_new(train_config, param_elems.clone())
+    HybridParallelSession {
+        mesh,
+        topo,
+        is_dppp: false,
+        dp,
+        pp,
+        tp,
+        shard_dp_opt,
+        replicas,
+        stage_b2,
+        opts,
+        param_owner_opt,
+        param_owner_slot,
+        param_stage,
+        param_tp_rank,
+        param_kind,
+        param_elems,
+        pipes: [],
+        accum,
+    }
+}
+
+/// Opens a 2D **DP × TP** `HybridParallelSession` over a 2D `DeviceMesh` named `["dp", "tp"]`.
+pub fn HybridParallelSession.open_dp_tp(
+    move mesh: DeviceMesh,
+    micro_input_shape: [u64],
+    spec: HybridStageMlpSpec,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    options: SessionOptions,
+) -> HybridParallelSession needs { Native } fails { Error, heme.Error } {
+    if mesh.ndim() != 2 {
+        DeviceMesh.close(move mesh)
+        fail heme.Error.InvalidHyperparameter
+    }
+    let dp_res = try { mesh.axis_size_by_name("dp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let tp_res = try { mesh.axis_size_by_name("tp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let dp_ax = try { mesh.axis_index("dp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let tp_ax = try { mesh.axis_index("tp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    if dp_ax != 0 || tp_ax != 1 {
+        DeviceMesh.close(move mesh)
+        fail heme.Error.InvalidHyperparameter
+    }
+    hybrid_open_grid_core(
+        move mesh, .DpTp { dp: dp_res, tp: tp_res }, dp_res, 1, tp_res, dp_ax, .None, tp_ax, false,
+        micro_input_shape, [spec.clone()], optimizer, train_config, options,
+    )?
+}
+
+/// Opens a 2D **FSDP × TP** `HybridParallelSession` over a 2D `DeviceMesh` named `["dp", "tp"]`,
+/// sharding weights across TP and optimizer states across BOTH DP and TP (`1 / (dp * tp)` per device).
+pub fn HybridParallelSession.open_fsdp_tp(
+    move mesh: DeviceMesh,
+    micro_input_shape: [u64],
+    spec: HybridStageMlpSpec,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    options: SessionOptions,
+) -> HybridParallelSession needs { Native } fails { Error, heme.Error } {
+    if mesh.ndim() != 2 {
+        DeviceMesh.close(move mesh)
+        fail heme.Error.InvalidHyperparameter
+    }
+    let dp_res = try { mesh.axis_size_by_name("dp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let tp_res = try { mesh.axis_size_by_name("tp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let dp_ax = try { mesh.axis_index("dp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let tp_ax = try { mesh.axis_index("tp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    if dp_ax != 0 || tp_ax != 1 {
+        DeviceMesh.close(move mesh)
+        fail heme.Error.InvalidHyperparameter
+    }
+    hybrid_open_grid_core(
+        move mesh, .FsdpTp { dp: dp_res, tp: tp_res }, dp_res, 1, tp_res, dp_ax, .None, tp_ax, true,
+        micro_input_shape, [spec.clone()], optimizer, train_config, options,
+    )?
+}
+
+/// Opens a 2D **DP × PP** `HybridParallelSession` over a 2D `DeviceMesh` named `["dp", "pp"]`,
+/// instantiating `dp` pipeline-parallel replicas across the `"pp"` mesh fibers.
+pub fn HybridParallelSession.open_dp_pp(
+    move mesh: DeviceMesh,
+    inter_graphs: [heme.Graph],
+    inter_specs: [PipelineStageSpec],
+    final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    schedule: PipelineSchedule,
+    options: SessionOptions,
+) -> HybridParallelSession needs { Native } fails { Error, heme.Error } {
+    errdefer DeviceMesh.close(move mesh)
+    if mesh.ndim() != 2 || mesh.is_multi_node() { fail heme.Error.InvalidHyperparameter }
+    let dp = mesh.axis_size_by_name("dp")?
+    let pp = mesh.axis_size_by_name("pp")?
+    if mesh.axis_index("dp")? != 0 || mesh.axis_index("pp")? != 1 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    if inter_graphs.len() + 1 != pp { fail heme.Error.InvalidHyperparameter }
+    validate_dist_train_config(train_config)?
+
+    let pipes: Vec<PipelineSession> = Vec.with_capacity(dp)
+    errdefer { for p in move pipes { PipelineSession.close(move p) } }
+    for d in 0..dp {
+        let base_rank = mesh.rank_of([d, 0])?
+        let pp_pg = mesh.slice_axis_pg(base_rank, 1)?
+        let g_inter_clone: Vec<heme.Graph> = [g.clone() for g in inter_graphs]
+        let g_final_clone = final_graph.clone()
+        let p = PipelineSession.open_with_pg(
+            mut g_inter_clone, inter_specs, mut g_final_clone, final_spec,
+            optimizer, train_config, move pp_pg, options, schedule,
+        )?
+        pipes.push(move p)
+    }
+    let param_elems: Vec<u64> = []
+    for st in pipes[0].stages {
+        for e in st.param_elems { param_elems.push(e) }
+    }
+    HybridParallelSession {
+        mesh,
+        topo: .DpPp { dp, pp },
+        is_dppp: true,
+        dp,
+        pp,
+        tp: 1,
+        shard_dp_opt: false,
+        replicas: [],
+        stage_b2: [],
+        opts: [],
+        param_owner_opt: [],
+        param_owner_slot: [],
+        param_stage: [],
+        param_tp_rank: [],
+        param_kind: [],
+        param_elems: param_elems.clone(),
+        pipes,
+        accum: host_accum_new(train_config, param_elems),
+    }
+}
+
+/// Opens a full 3D **DP × PP × TP** `HybridParallelSession` over a 3D `DeviceMesh` named
+/// `["dp", "pp", "tp"]` (or higher-D mesh with optional `"cp"` / `"ep"` dimensions).
+pub fn HybridParallelSession.open_3d(
+    move mesh: DeviceMesh,
+    micro_input_shape: [u64],
+    stage_specs: [HybridStageMlpSpec],
+    shard_optimizer_across_dp: bool,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    options: SessionOptions,
+) -> HybridParallelSession needs { Native } fails { Error, heme.Error } {
+    if mesh.ndim() < 3 {
+        DeviceMesh.close(move mesh)
+        fail heme.Error.InvalidHyperparameter
+    }
+    let dp = try { mesh.axis_size_by_name("dp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let pp = try { mesh.axis_size_by_name("pp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let tp = try { mesh.axis_size_by_name("tp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let dp_ax = try { mesh.axis_index("dp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let pp_ax = try { mesh.axis_index("pp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    let tp_ax = try { mesh.axis_index("tp")? } catch { e => { DeviceMesh.close(move mesh); fail e } }
+    if dp_ax == pp_ax || dp_ax == tp_ax || pp_ax == tp_ax {
+        DeviceMesh.close(move mesh)
+        fail heme.Error.InvalidHyperparameter
+    }
+    let cp: u64 = if (try mesh.axis_size_by_name("cp")) is .Ok(v) { v } else { 1 }
+    let ep: u64 = if (try mesh.axis_size_by_name("ep")) is .Ok(v) { v } else { 1 }
+    hybrid_open_grid_core(
+        move mesh, .ThreeD { dp, pp, tp, cp, ep }, dp, pp, tp, dp_ax, .Some(pp_ax), tp_ax,
+        shard_optimizer_across_dp,
+        micro_input_shape, stage_specs, optimizer, train_config, options,
+    )?
+}
+
+/// Consumes `s` and releases all stage units, optimizers, pipelines, and its `DeviceMesh`.
+pub fn HybridParallelSession.close(move s: HybridParallelSession) needs { Native } {
+    let HybridParallelSession { mesh, replicas, opts, pipes, .. } = s
+    close_surrogate_opts(opts)
+    hybrid_tp_unit_grid_close(move replicas)
+    for p in move pipes { PipelineSession.close(move p) }
+    DeviceMesh.close(move mesh)
+}
+
+/// Returns a borrowed view of the underlying `DeviceMesh`.
+pub fn HybridParallelSession.mesh(s: HybridParallelSession) -> view DeviceMesh from { s } {
+    s.mesh
+}
+/// Returns the active `HybridTopology`.
+pub fn HybridParallelSession.topology(s: HybridParallelSession) -> HybridTopology { s.topo }
+
+/// Runs forward inference on a single micro-batch `x` through DP replica 0 across all pipeline and TP ranks.
+pub fn HybridParallelSession.forward(
+    mut s: HybridParallelSession,
+    x: heme.Tensor,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if s.is_dppp {
+        let outs = s.pipes[0].forward([x.clone()])?
+        return outs[0].clone()
+    }
+    let h = x.clone()
+    for st_idx in 0..s.pp {
+        h = hybrid_tp_unit_forward(s.replicas[0][st_idx], s.stage_b2[st_idx], h)?
+    }
+    h
+}
+
+/// Runs one hybrid training step on full-batch `(x, target)`, splitting along axis 0 across DP replicas.
+pub fn HybridParallelSession.train_step(
+    mut s: HybridParallelSession,
+    x: heme.Tensor,
+    target: heme.Tensor,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let x_dp = x.chunk(0, s.dp)?
+    let y_dp = target.chunk(0, s.dp)?
+    let dp_x_micros: Vec<Vec<heme.Tensor>> = [[t.clone()] for t in x_dp]
+    let dp_y_micros: Vec<Vec<heme.Tensor>> = [[t.clone()] for t in y_dp]
+    s.train_step_micros(dp_x_micros, dp_y_micros)?
+}
+
+/// Runs one hybrid training step with explicit per-DP-replica micro-batches `dp_x_micros[d][m]`
+/// and `dp_y_micros[d][m]` (for 2D DP×PP, DP×TP, FSDP×TP, and 3D DP×PP×TP).
+pub fn HybridParallelSession.train_step_micros(
+    mut s: HybridParallelSession,
+    dp_x_micros: [Vec<heme.Tensor>],
+    dp_y_micros: [Vec<heme.Tensor>],
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    if dp_x_micros.len() != s.dp || dp_y_micros.len() != s.dp { fail heme.Error.IncompatibleShapes }
+    let n_micro = dp_x_micros[0].len()
+    if n_micro == 0 { fail heme.Error.IncompatibleShapes }
+    for d in 0..s.dp {
+        if dp_x_micros[d].len() != n_micro || dp_y_micros[d].len() != n_micro {
+            fail heme.Error.IncompatibleShapes
+        }
+    }
+
+    if s.is_dppp {
+        let n_stages = s.pipes[0].stages.len()
+        let last = n_stages - 1
+        let loss_sum: f64 = 0.0
+        let acc_grads: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_stages)
+        for st in s.pipes[0].stages {
+            acc_grads.push([Vec.filled(e, 0.0f64) for e in st.param_elems])
+        }
+        for d in 0..s.dp {
+            validate_pipeline_micros(s.pipes[d], dp_x_micros[d], dp_y_micros[d])?
+            let wrapped: Vec<Vec<heme.Tensor>> = [[t.clone()] for t in dp_x_micros[d]]
+            let wave = run_pipeline_waves_core(
+                s.pipes[d], wrapped, dp_y_micros[d],
+                { stages, acts, queues, inps, tgts, move outs =>
+                    for k in 0..stages.len() {
+                        exec_stage_wave(
+                            stages[k], k == 0, k == last, acts[k], queues[k], inps, tgts, mut outs[k],
+                        )
+                    }
+                    outs
+                },
+                { pg, sr, sh, ss, dr, dh, ds => pg_try_p2p_send_recv_seq(pg, sr, sh, ss, dr, dh, ds)? },
+            )?
+            loss_sum += wave.mean_loss.to_f64()
+            for k in 0..n_stages {
+                for pi in 0..wave.acc_grads[k].len() {
+                    let dst = acc_grads[k][pi].view_of_mut()
+                    let src = wave.acc_grads[k][pi].view_of()
+                    for j in 0..dst.len() { dst[j] += src[j] }
+                }
+            }
+        }
+        let mean_loss = (loss_sum / s.dp.to_f64()).to_f32()
+        if !mean_loss.is_finite() { fail Error.NonFinite }
+        let inv_total = 1.0 / (s.dp * n_micro).to_f64()
+        let flat_grads: Vec<Vec<f32>> = []
+        for k in 0..n_stages {
+            for pi in 0..acc_grads[k].len() {
+                let src = acc_grads[k][pi].view_of()
+                flat_grads.push(Vec.from_fn(src.len()) { j => (src[j] * inv_total).to_f32() })
+            }
+        }
+        check_grads_finite(flat_grads)?
+
+        let HostAccumResult { should_step, next_acc, step_grads } =
+            host_accum_prepare(s.accum, move flat_grads)?
+        if !should_step {
+            host_accum_commit_pending(mut s.accum, move next_acc)
+            return mean_loss
+        }
+
+        stage_pipeline_opt_grads(s.pipes[0], step_grads)?
+        step_multi_opt_seq(mut s.pipes[0].opts.view_of_mut())?
+        host_accum_reset(mut s.accum)
+        for k in 0..n_stages {
+            let st0 = s.pipes[0].stages[k]
+            let opt0 = s.pipes[0].opts[k]
+            for pi in 0..st0.param_slots.len() {
+                for d in 0..s.dp {
+                    let std = s.pipes[d].stages[k]
+                    copy_slot_d2d_or_fallback(
+                        std.handle, std.param_slots[pi],
+                        opt0.handle, opt0.param_slots[pi], st0.param_elems[pi],
+                    )?
+                }
+            }
+        }
+        return mean_loss
+    }
+
+    // Grid path (`DpTp`, `FsdpTp`, `ThreeD`):
+    let n_params = s.param_elems.len()
+    let acc_grads: Vec<Vec<f64>> = [Vec.filled(e, 0.0f64) for e in s.param_elems]
+    let loss_sum: f64 = 0.0
+
+    for d in 0..s.dp {
+        for m in 0..n_micro {
+            let stage_inputs: Vec<heme.Tensor> = Vec.with_capacity(s.pp)
+            let h = dp_x_micros[d][m].clone()
+            for st_idx in 0..s.pp {
+                stage_inputs.push(h.clone())
+                h = hybrid_tp_unit_forward(s.replicas[d][st_idx], s.stage_b2[st_idx], h)?
+            }
+            let (mloss, dy) = hybrid_mse_and_grad(h, dp_y_micros[d][m])?
+            if !mloss.is_finite() { fail Error.NonFinite }
+            loss_sum += mloss.to_f64()
+
+            let cur_dy = move dy
+            let stage_dw1: Vec<Vec<Vec<f32>>> = Vec.with_capacity(s.pp)
+            let stage_db1: Vec<Vec<Vec<f32>>> = Vec.with_capacity(s.pp)
+            let stage_dw2: Vec<Vec<Vec<f32>>> = Vec.with_capacity(s.pp)
+            let stage_db2: Vec<Option<Vec<f32>>> = Vec.with_capacity(s.pp)
+            for _ in 0..s.pp {
+                stage_dw1.push([])
+                stage_db1.push([])
+                stage_dw2.push([])
+                stage_db2.push(.None)
+            }
+            for rev in 0..s.pp {
+                let st_idx = s.pp - 1 - rev
+                let (dx, dw1, db1, dw2, db2) = hybrid_tp_unit_backward(
+                    s.replicas[d][st_idx], s.stage_b2[st_idx].is_some(), stage_inputs[st_idx], cur_dy,
+                )?
+                cur_dy = move dx
+                stage_dw1[st_idx] = move dw1
+                stage_db1[st_idx] = move db1
+                stage_dw2[st_idx] = move dw2
+                stage_db2[st_idx] = move db2
+            }
+
+            for pi in 0..n_params {
+                let st_idx = s.param_stage[pi]
+                let t = s.param_tp_rank[pi]
+                let kind = s.param_kind[pi]
+                let dst = acc_grads[pi].view_of_mut()
+                if kind == 0 {
+                    let src = stage_dw1[st_idx][t].view_of()
+                    for j in 0..dst.len() { dst[j] += src[j].to_f64() }
+                } else if kind == 1 {
+                    let src = stage_db1[st_idx][t].view_of()
+                    for j in 0..dst.len() { dst[j] += src[j].to_f64() }
+                } else if kind == 2 {
+                    let src = stage_dw2[st_idx][t].view_of()
+                    for j in 0..dst.len() { dst[j] += src[j].to_f64() }
+                } else if stage_db2[st_idx] is .Some(src) {
+                    for j in 0..dst.len() { dst[j] += src[j].to_f64() }
+                }
+            }
+        }
+    }
+
+    let inv_total = 1.0 / (s.dp * n_micro).to_f64()
+    let mean_loss = (loss_sum * inv_total).to_f32()
+    if !mean_loss.is_finite() { fail Error.NonFinite }
+
+    let flat_grads: Vec<Vec<f32>> = [
+        Vec.from_fn(acc.len()) { j => (acc[j] * inv_total).to_f32() }
+        for acc in acc_grads
+    ]
+    check_grads_finite(flat_grads)?
+
+    let HostAccumResult { should_step, next_acc, step_grads } =
+        host_accum_prepare(s.accum, move flat_grads)?
+    if !should_step {
+        host_accum_commit_pending(mut s.accum, move next_acc)
+        return mean_loss
+    }
+
+    for pi in 0..n_params {
+        let opt_idx = s.param_owner_opt[pi]
+        let opt_slot = s.param_owner_slot[pi]
+        let opt = s.opts[opt_idx]
+        check_status(Native.write(opt.handle, opt.grad_slots[opt_slot], step_grads[pi]))?
+    }
+    step_multi_opt_seq(mut s.opts.view_of_mut())?
+    host_accum_reset(mut s.accum)
+
+    for pi in 0..n_params {
+        let opt_idx = s.param_owner_opt[pi]
+        let opt_slot = s.param_owner_slot[pi]
+        let st_idx = s.param_stage[pi]
+        let t = s.param_tp_rank[pi]
+        let kind = s.param_kind[pi]
+        let elems = s.param_elems[pi]
+        let opt = s.opts[opt_idx]
+        if kind == 3 {
+            s.stage_b2[st_idx] = .Some(read_slot_vec(opt.handle, opt.param_slots[opt_slot], elems)?)
+        } else {
+            for d in 0..s.dp {
+                let u = s.replicas[d][st_idx]
+                let dst_slot = if kind == 0 {
+                    u.w1_slot
+                } else if kind == 1 {
+                    let .Some(bs) = u.b1_slot else { fail Error.InvalidPlan }
+                    bs
+                } else {
+                    u.w2_slot
+                }
+                copy_slot_d2d_or_fallback(
+                    u.handles[t], dst_slot, opt.handle, opt.param_slots[opt_slot], elems,
+                )?
+            }
+        }
+    }
+    mean_loss
+}
+
+/// Updates the learning rate across all sharded optimizers in the hybrid session.
+pub fn HybridParallelSession.set_lr(
+    mut s: HybridParallelSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    if s.is_dppp {
+        set_multi_opt_lr(s.pipes[0].opts, lr)?
+    } else {
+        set_multi_opt_lr(s.opts, lr)?
+    }
+}
+
+/// Reconstructs full-shape weights for pipeline stage `stage` (for `DpTp`, `FsdpTp`, and `ThreeD`).
+pub fn HybridParallelSession.reconstruct_stage_weights(
+    s: HybridParallelSession,
+    stage: u64,
+) -> HybridStageWeights needs { Native } fails { Error, heme.Error } {
+    if s.is_dppp { fail Error.InvalidPlan }
+    if stage >= s.pp { fail heme.Error.OutOfBounds { axis: 0, index: stage } }
+    hybrid_tp_unit_reconstruct(s.replicas[0][stage], s.stage_b2[stage])?
+}
+
+/// Reads a parameter leaf from stage `stage` of DP replica `dp_rank` (for `DpPp`).
+pub fn HybridParallelSession.read_dppp_param(
+    s: HybridParallelSession,
+    dp_rank: u64,
+    stage: u64,
+    param: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if !s.is_dppp { fail Error.InvalidPlan }
+    if dp_rank >= s.dp { fail heme.Error.OutOfBounds { axis: 0, index: dp_rank } }
+    s.pipes[dp_rank].read_stage_param(stage, param)?
+}
+
+/// Returns the physical device ordinals bound to `(dp_rank, stage)` in `s`.
+pub fn HybridParallelSession.stage_devices(
+    s: HybridParallelSession,
+    dp_rank: u64,
+    stage: u64,
+) -> Vec<i32> fails { heme.Error } {
+    if dp_rank >= s.dp { fail .OutOfBounds { axis: 0, index: dp_rank } }
+    if s.is_dppp {
+        return [s.pipes[dp_rank].stage_device(stage)?]
+    }
+    if stage >= s.pp { fail .OutOfBounds { axis: 1, index: stage } }
+    s.replicas[dp_rank][stage].devices.clone()
+}
+
+/// Returns the number of sharded optimizer partitions allocated across the hybrid mesh.
+pub fn HybridParallelSession.optimizer_partition_count(s: HybridParallelSession) -> u64 {
+    if s.is_dppp { s.pipes[0].opts.len() } else { s.opts.len() }
+}
