@@ -106,6 +106,11 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
 
     const uint64_t y_slot = st.eff_a[i], tgt_slot = st.eff_b[i];
     const uint64_t seed_slot = st.eff_a[idx[3]], inv_n_slot = st.eff_b[idx[3]];
+    if (st.slots[y_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[seed_slot].dtype != HE_DTYPE_F32 || st.slots[inv_n_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[idx[2]].dtype != HE_DTYPE_F32 || st.slots[idx[6]].dtype != HE_DTYPE_F32) {
+        return false;
+    }
     const float *py = st.slots[y_slot].data;
     const float *pt = st.slots[tgt_slot].data;
     const float *pseed = st.slots[seed_slot].data;
@@ -158,6 +163,10 @@ inline bool try_fuse_relu_bwd(ScheduleState &st, uint64_t &i) {
     else return false;
 
     const uint64_t act_slot = st.eff_a[i];
+    if (st.slots[act_slot].dtype != HE_DTYPE_F32 || st.slots[dy_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) {
+        return false;
+    }
     const uint64_t n = s0.count;
     const float *pdy = st.slots[dy_slot].data;
     const float *pact = st.slots[act_slot].data;
@@ -242,6 +251,10 @@ inline bool try_fuse_bias_ext_act(ScheduleState &st, uint64_t &i) {
     }
     const uint64_t act_op = st.slots[n1].spec.op;
     if (act_op != HE_GELU && act_op != HE_SILU) return false;
+    if (st.slots[a_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) {
+        return false;
+    }
 
     const uint64_t rows = s.dims[0], quads = s.dims[1] >> 2;
     const float *pa = st.slots[a_slot].data;
@@ -414,6 +427,11 @@ inline bool try_fuse_flat_pair(ScheduleState &st, uint64_t &i) {
         c_slot = st.eff_b[n1];
     }
     if (mode == 255) return false;
+    if (st.slots[a_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
+        (mode >= 3 && st.slots[c_slot].dtype != HE_DTYPE_F32) ||
+        st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) {
+        return false;
+    }
     st.elided_slots[i] = 1;
 
     FusedTask task;

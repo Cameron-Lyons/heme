@@ -1,0 +1,668 @@
+/// Systems interoperability, async streams & events, pinned host memory, DLPack v1.0 capsules,
+/// IPC handles, and reusable native kernel sessions (`HE_CUSTOM`, `HE_PAGED_ATTN`,
+/// `HE_GROUPED_GEMM`, `HE_OP_FLASH_ATTN_VARLEN`).
+namespace heme.cuda
+
+// --- Asynchronous Streams & Events ---
+
+/// Linear handle to an asynchronous native execution stream bound to a `Session`.
+pub linear struct GpuStream {
+    priv session_handle: u64
+    priv handle: u64
+}
+
+/// Linear handle to an asynchronous native synchronization event bound to a `Session`.
+pub linear struct GpuEvent {
+    priv session_handle: u64
+    priv handle: u64
+}
+
+/// Creates an asynchronous native stream associated with `s`.
+pub fn Session.create_stream(s: Session) -> GpuStream needs { Native } fails { Error } {
+    let st: u64 = 0
+    check_status(Native.stream_create(s.handle, mut st))?
+    GpuStream { session_handle: s.handle, handle: st }
+}
+
+/// Synchronizes the host thread until all work enqueued on `stream` completes.
+pub fn GpuStream.sync(stream: GpuStream) needs { Native } fails { Error } {
+    check_status(Native.stream_sync(stream.session_handle, stream.handle))?
+}
+
+/// Enqueues a device-side dependency making `stream` wait for `event` without blocking the host.
+pub fn GpuStream.wait_event(stream: GpuStream, event: GpuEvent) needs { Native } fails { Error } {
+    if stream.session_handle != event.session_handle { fail Error.InvalidPlan }
+    check_status(Native.event_wait(stream.session_handle, stream.handle, event.handle))?
+}
+
+/// Destroys `stream` and releases native resources.
+pub fn GpuStream.destroy(move stream: GpuStream) needs { Native } {
+    let GpuStream { session_handle, handle } = stream
+    let _ = Native.stream_destroy(session_handle, handle)
+}
+
+/// Creates an asynchronous native event associated with `s`.
+pub fn Session.create_event(s: Session) -> GpuEvent needs { Native } fails { Error } {
+    let ev: u64 = 0
+    check_status(Native.event_create(s.handle, mut ev))?
+    GpuEvent { session_handle: s.handle, handle: ev }
+}
+
+/// Records `event` on `stream`.
+pub fn GpuEvent.record(event: GpuEvent, stream: GpuStream) needs { Native } fails { Error } {
+    if event.session_handle != stream.session_handle { fail Error.InvalidPlan }
+    check_status(Native.event_record(event.session_handle, event.handle, stream.handle))?
+}
+
+/// Destroys `event` and releases native resources.
+pub fn GpuEvent.destroy(move event: GpuEvent) needs { Native } {
+    let GpuEvent { session_handle, handle } = event
+    let _ = Native.event_destroy(session_handle, handle)
+}
+
+/// Launches asynchronous forward execution of all ops in `s` on `stream`.
+pub fn Session.forward_async(
+    mut s: Session,
+    stream: GpuStream,
+) needs { Native } fails { Error } {
+    if stream.session_handle != s.handle { fail Error.InvalidPlan }
+    s.ready = 0
+    sync_cf_prefix_as_err(mut s, s.plan.nodes.len())?
+    check_status(Native.forward_async(s.handle, s.plan.count, stream.handle))?
+    s.ready = s.plan.nodes.len()
+}
+
+/// Launches asynchronous forward execution of the prefix ending at `output` on `stream`.
+pub fn Session.forward_to_async(
+    mut s: Session,
+    output: heme.Node,
+    stream: GpuStream,
+) needs { Native } fails { Error, heme.Error } {
+    if stream.session_handle != s.handle { fail Error.InvalidPlan }
+    let prefix = plan_lookup(s.plan, output)?.prefix
+    s.ready = 0
+    sync_cf_prefix(mut s, output.index() + 1)?
+    check_status(Native.forward_async(s.handle, prefix, stream.handle))?
+    s.ready = output.index() + 1
+}
+
+/// Launches one asynchronous training step on `stream` and writes the validated loss.
+pub fn Session.train_step_async(
+    mut s: Session,
+    stream: GpuStream,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    if stream.session_handle != s.handle { fail Error.InvalidPlan }
+    let .Some(objective) = s.loss else { fail heme.Error.NoOptimizer }
+    let loss: f32 = 0.0
+    s.ready = 0
+    sync_cf_prefix(mut s, s.plan.nodes.len())?
+    check_status(Native.train_async(s.handle, slot(s.plan, objective), stream.handle, mut loss))?
+    sync_cf_updates_from_device(mut s)?
+    loss
+}
+
+/// Asynchronously uploads raw native bytes for leaf `node` on `stream`.
+pub fn Session.write_async(
+    mut s: Session,
+    node: heme.Node,
+    raw: [u8],
+    stream: GpuStream,
+) needs { Native } fails { Error, heme.Error } {
+    if stream.session_handle != s.handle { fail Error.InvalidPlan }
+    let b = plan_lookup(s.plan, node)?
+    if !(b.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State)) {
+        fail heme.Error.ReadOnly
+    }
+    let expected = binding_byte_size(b, b.native_dtype)?
+    if raw.len() != expected { fail heme.Error.IncompatibleShapes }
+    s.ready = 0
+    check_status(Native.write_async(s.handle, b.slot, raw, stream.handle))?
+}
+
+/// Asynchronously downloads raw native bytes from `node` into `out` on `stream`.
+pub fn Session.read_async(
+    s: Session,
+    node: heme.Node,
+    mut out: [u8],
+    stream: GpuStream,
+) needs { Native } fails { Error, heme.Error } {
+    if stream.session_handle != s.handle { fail Error.InvalidPlan }
+    let b = plan_lookup(s.plan, node)?
+    if b.is_virtual { fail heme.Error.UnsupportedOp }
+    if node.index() >= s.ready && b.leaf.is_none() { fail heme.Error.NotEvaluated }
+    let expected = binding_byte_size(b, b.native_dtype)?
+    if out.len() != expected { fail heme.Error.IncompatibleShapes }
+    check_status(Native.read_async(s.handle, b.slot, mut out, stream.handle))?
+}
+
+// --- Pinned Host Memory ---
+
+/// Linear handle to page-locked (pinned) host memory allocated by the native backend for
+/// overlapped asynchronous DMA transfers (`write_pinned_async` / `read_pinned_async`).
+pub linear struct PinnedHostBuffer {
+    priv handle: u64
+    priv bytes: u64
+}
+
+/// Allocates `byte_len` bytes of page-locked host memory associated with `path` and `device`.
+pub fn PinnedHostBuffer.alloc(
+    path: str,
+    device: i32,
+    byte_len: u64,
+) -> PinnedHostBuffer needs { Native } fails { Error } {
+    if byte_len == 0 { fail Error.InvalidPlan }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+        let h: u64 = 0
+        check_status(Native.host_alloc_pinned(cpath, device, byte_len, mut h))?
+        PinnedHostBuffer { handle: h, bytes: byte_len }
+    }
+}
+
+/// Returns the allocation size of `buf` in bytes.
+pub fn PinnedHostBuffer.byte_len(buf: PinnedHostBuffer) -> u64 { buf.bytes }
+
+/// Copies `data` (exact length match) into the pinned host buffer.
+pub fn PinnedHostBuffer.write_bytes(
+    mut buf: PinnedHostBuffer,
+    data: [u8],
+) needs { Native } fails { Error } {
+    if data.len() != buf.bytes { fail Error.InvalidPlan }
+    check_status(Native.host_pinned_write(buf.handle, data))?
+}
+
+/// Reads the full pinned host buffer contents into a newly allocated byte vector.
+pub fn PinnedHostBuffer.read_bytes(
+    buf: PinnedHostBuffer,
+) -> Vec<u8> needs { Native } fails { Error } {
+    let out = Vec.filled(buf.bytes, 0u8)
+    check_status(Native.host_pinned_read(buf.handle, mut out.view_of_mut()))?
+    out
+}
+
+/// Copies a slice of `f32` values into the pinned host buffer (little-endian).
+pub fn PinnedHostBuffer.write_f32(
+    mut buf: PinnedHostBuffer,
+    vals: [f32],
+) needs { Native } fails { Error } {
+    if vals.len() * 4 != buf.bytes { fail Error.InvalidPlan }
+    let raw: Vec<u8> = Vec.with_capacity(buf.bytes)
+    for v in vals { raw.push_u32_le(v.to_bits()) }
+    buf.write_bytes(raw)?
+}
+
+/// Reads the pinned host buffer as little-endian `f32` values.
+pub fn PinnedHostBuffer.read_f32(
+    buf: PinnedHostBuffer,
+) -> Vec<f32> needs { Native } fails { Error } {
+    if buf.bytes % 4 != 0 { fail Error.InvalidPlan }
+    let raw = buf.read_bytes()?
+    let n = buf.bytes / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let bits = std.bytes.load_u32_le(raw, i * 4)
+        out.push(f32.from_bits(bits))
+    }
+    out
+}
+
+/// Frees the page-locked host memory owned by `buf`.
+pub fn PinnedHostBuffer.free(move buf: PinnedHostBuffer) needs { Native } {
+    let PinnedHostBuffer { handle, .. } = buf
+    let _ = Native.host_free_pinned(handle)
+}
+
+/// Enqueues an asynchronous DMA host-to-device copy from pinned `buf` into leaf `node` on `stream`.
+pub fn Session.write_pinned_async(
+    mut s: Session,
+    node: heme.Node,
+    buf: PinnedHostBuffer,
+    stream: GpuStream,
+) needs { Native } fails { Error, heme.Error } {
+    if stream.session_handle != s.handle { fail Error.InvalidPlan }
+    let b = plan_lookup(s.plan, node)?
+    if !(b.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State)) {
+        fail heme.Error.ReadOnly
+    }
+    let expected = binding_byte_size(b, b.native_dtype)?
+    if buf.bytes != expected { fail heme.Error.IncompatibleShapes }
+    s.ready = 0
+    check_status(Native.write_pinned_async(s.handle, b.slot, buf.handle, stream.handle))?
+}
+
+/// Enqueues an asynchronous DMA device-to-host copy from `node` into pinned `buf` on `stream`.
+pub fn Session.read_pinned_async(
+    s: Session,
+    node: heme.Node,
+    mut buf: PinnedHostBuffer,
+    stream: GpuStream,
+) needs { Native } fails { Error, heme.Error } {
+    if stream.session_handle != s.handle { fail Error.InvalidPlan }
+    let b = plan_lookup(s.plan, node)?
+    if b.is_virtual { fail heme.Error.UnsupportedOp }
+    if node.index() >= s.ready && b.leaf.is_none() { fail heme.Error.NotEvaluated }
+    let expected = binding_byte_size(b, b.native_dtype)?
+    if buf.bytes != expected { fail heme.Error.IncompatibleShapes }
+    check_status(Native.read_pinned_async(s.handle, b.slot, buf.handle, stream.handle))?
+}
+
+// --- DLPack v1.0 & IPC Interop Handles ---
+
+/// Linear handle to an exported DLPack v1.0 `DLManagedTensor` capsule.
+/// Must be either consumed via `DlPackCapsule.import_into` or explicitly released via `release`.
+pub linear struct DlPackCapsule {
+    priv ptr: u64
+    priv shape: Vec<u64>
+}
+
+/// Returns the raw native `DLManagedTensor*` address as `u64` for cross-framework handoff.
+pub fn DlPackCapsule.raw_ptr(c: DlPackCapsule) -> u64 { c.ptr }
+
+/// Returns the tensor dimensions recorded in `c`.
+pub fn DlPackCapsule.shape(c: DlPackCapsule) -> [u64] from { c } { c.shape.view_of() }
+
+/// Releases an unconsumed DLPack capsule by invoking its `DLManagedTensor.deleter`.
+pub fn DlPackCapsule.release(move c: DlPackCapsule) needs { Native } {
+    let DlPackCapsule { ptr, .. } = c
+    let _ = Native.dlpack_release(ptr)
+}
+
+/// Serializable opaque native IPC memory handle (`cudaIpcMemHandle_t` / shared-buffer token)
+/// for zero-copy cross-process device buffer sharing.
+@derive(Eq, Show)
+pub struct IpcMemHandle {
+    priv bytes: Vec<u8>
+    priv shape: Vec<u64>
+    priv dtype: DType
+}
+
+/// Borrows the raw IPC handle bytes for out-of-band transfer to another process/worker.
+pub fn IpcMemHandle.as_bytes(h: IpcMemHandle) -> [u8] from { h } { h.bytes.view_of() }
+
+/// Returns the element shape described by `h`.
+pub fn IpcMemHandle.shape(h: IpcMemHandle) -> [u64] from { h } { h.shape.view_of() }
+
+/// Returns the native `DType` described by `h`.
+pub fn IpcMemHandle.dtype(h: IpcMemHandle) -> DType { h.dtype }
+
+/// Reconstructs an `IpcMemHandle` from serialized bytes, shape, and dtype received out-of-band.
+pub fn IpcMemHandle.from_bytes(
+    raw: [u8],
+    shape: [u64],
+    dtype: DType,
+) -> IpcMemHandle fails { Error } {
+    if raw.is_empty() || raw.len() > IPC_HANDLE_SIZE { fail Error.InvalidPlan }
+    IpcMemHandle { bytes: raw.to_vec(), shape: shape.to_vec(), dtype }
+}
+
+// --- Reusable Native ABI v4 Kernel Sessions (`HE_CUSTOM`, `HE_PAGED_ATTN`, `HE_GROUPED_GEMM`, `HE_OP_FLASH_ATTN_VARLEN`) ---
+
+/// Reusable native session executing a registered plugin kernel (`HE_CUSTOM`) over 1..3 inputs.
+pub linear struct GpuCustomOpSession {
+    priv handle: u64
+    priv op_id: CustomOpId
+    priv in_counts: Vec<u64>
+    priv in_dtypes: Vec<DType>
+    priv out_shape: Vec<u64>
+    priv out_count: u64
+    priv out_dtype: DType
+    priv out_slot: u64
+}
+
+/// Opens a reusable `HE_CUSTOM` session by loading `symbol` from trusted library `plugin_lib`
+/// into the native backend at `backend_path` on `device`.
+pub fn GpuCustomOpSession.open(
+    backend_path: str,
+    device: i32,
+    name: str,
+    plugin_lib: str,
+    symbol: str,
+    in_shapes: [Vec<u64>],
+    in_dtypes: [DType],
+    out_shape: [u64],
+    out_dtype: DType,
+    options: SessionOptions,
+) -> GpuCustomOpSession needs { Native } fails { Error, heme.Error } {
+    if in_shapes.len() != in_dtypes.len() || in_shapes.len() > 3 {
+        fail Error.InvalidPlan
+    }
+    let out_count = heme.elements(out_shape)?
+    let n_in = in_shapes.len()
+    let handle = open_native(backend_path, device, n_in + 1)?
+    errdefer Native.close(handle)
+    apply_options(handle, options)?
+
+    let op_id: u64 = 0
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) catch { std.Malformed => fail Error.InvalidPlan }
+        let clib = std.ffi.CStr.from_str(plugin_lib) catch { std.Malformed => fail Error.Load }
+        let csym = std.ffi.CStr.from_str(symbol) catch { std.Malformed => fail Error.Load }
+        check_status(Native.register_custom_op_lib(handle, cname, clib, csym, mut op_id))?
+    }
+
+    let in_counts: Vec<u64> = Vec.with_capacity(n_in)
+    let in_slots: Vec<u64> = Vec.with_capacity(n_in)
+    for i in 0..n_in {
+        let cnt = heme.elements(in_shapes[i])?
+        let dt = in_dtypes[i]
+        let spec = Spec { count: cnt, dtype: dtype_code(dt).to_u64() }
+        let zbytes = Vec.filled(dt.byte_size(cnt)?, 0u8)
+        check_status(Native.append_typed(handle, spec, zbytes))?
+        in_counts.push(cnt)
+        in_slots.push(i)
+    }
+    let custom_spec = lower_custom_op_spec(op_id, in_slots, out_count, out_dtype)?
+    check_status(Native.append_typed(handle, custom_spec, []))?
+
+    GpuCustomOpSession {
+        handle,
+        op_id: CustomOpId { id: op_id },
+        in_counts,
+        in_dtypes: in_dtypes.to_vec(),
+        out_shape: out_shape.to_vec(),
+        out_count,
+        out_dtype,
+        out_slot: n_in,
+    }
+}
+
+/// Returns the backend-assigned `CustomOpId` registered in `s`.
+pub fn GpuCustomOpSession.op_id(s: GpuCustomOpSession) -> CustomOpId { s.op_id }
+
+/// Executes the custom op on `f32` `inputs` and returns the output `heme.Tensor`.
+pub fn GpuCustomOpSession.eval(
+    mut s: GpuCustomOpSession,
+    inputs: [heme.Tensor],
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if inputs.len() != s.in_counts.len() { fail heme.Error.IncompatibleShapes }
+    for i in 0..inputs.len() {
+        if inputs[i].numel() != s.in_counts[i] { fail heme.Error.IncompatibleShapes }
+        check_status(Native.write(s.handle, i, inputs[i].data()))?
+    }
+    check_status(Native.forward(s.handle, s.out_slot + 1))?
+    let out = Vec.filled(s.out_count, 0.0f32)
+    check_status(Native.read(s.handle, s.out_slot, mut out.view_of_mut()))?
+    heme.Tensor.from_vec(s.out_shape, move out)?
+}
+
+/// Executes the custom op on typed inputs and returns the output `heme.TypedTensor`.
+pub fn GpuCustomOpSession.eval_typed(
+    mut s: GpuCustomOpSession,
+    inputs: [heme.TypedTensor],
+) -> heme.TypedTensor needs { Native } fails { Error, heme.Error } {
+    if inputs.len() != s.in_counts.len() { fail heme.Error.IncompatibleShapes }
+    for i in 0..inputs.len() {
+        if inputs[i].numel() != s.in_counts[i] { fail heme.Error.IncompatibleShapes }
+        check_status(Native.write_bytes(s.handle, i, inputs[i].bytes()))?
+    }
+    check_status(Native.forward(s.handle, s.out_slot + 1))?
+    let out_bytes = Vec.filled(s.out_dtype.byte_size(s.out_count)?, 0u8)
+    check_status(Native.read_bytes(s.handle, s.out_slot, mut out_bytes.view_of_mut()))?
+    heme.TypedTensor.from_bytes(s.out_shape, s.out_dtype.to_heme()?, move out_bytes)?
+}
+
+/// Closes `s` and releases all device buffers and loaded plugin handles.
+pub fn GpuCustomOpSession.close(move s: GpuCustomOpSession) needs { Native } {
+    let GpuCustomOpSession { handle, .. } = s
+    Native.close(handle)
+}
+
+/// Reusable native session executing `HE_PAGED_ATTN` (vLLM-style paged KV-cache decode).
+pub linear struct GpuPagedAttnSession {
+    priv handle: u64
+    priv num_seqs: u64
+    priv hq: u64
+    priv hkv: u64
+    priv dh: u64
+    priv num_blocks: u64
+    priv block_size: u64
+    priv max_blocks_per_seq: u64
+    priv q_dtype: DType
+    priv kv_dtype: DType
+    priv out_dtype: DType
+}
+
+/// Opens a reusable native `HE_PAGED_ATTN` session on `path`/`device`.
+pub fn GpuPagedAttnSession.open(
+    path: str,
+    device: i32,
+    num_seqs: u64,
+    hq: u64,
+    hkv: u64,
+    dh: u64,
+    num_blocks: u64,
+    block_size: u64,
+    max_blocks_per_seq: u64,
+    window_size: u64,
+    scale: f32,
+    dtype: DType,
+    options: SessionOptions,
+) -> GpuPagedAttnSession needs { Native } fails { Error } {
+    let q_count = num_seqs * hq * dh
+    let kv_count = 2 * num_blocks * hkv * block_size * dh
+    let meta_count = num_seqs * (1 + max_blocks_per_seq)
+    let handle = open_native(path, device, 4)?
+    errdefer Native.close(handle)
+    apply_options(handle, options)?
+
+    let dt_code = dtype_code(dtype).to_u64()
+    let q_bytes = Vec.filled(dtype.byte_size(q_count)?, 0u8)
+    let kv_bytes = Vec.filled(dtype.byte_size(kv_count)?, 0u8)
+    let meta_bytes = Vec.filled(meta_count * 4, 0u8)
+    check_status(Native.append_typed(handle, Spec { count: q_count, dtype: dt_code }, q_bytes))?
+    check_status(Native.append_typed(handle, Spec { count: kv_count, dtype: dt_code }, kv_bytes))?
+    check_status(Native.append_typed(
+        handle, Spec { count: meta_count, dtype: DTYPE_I32.to_u64() }, meta_bytes,
+    ))?
+    let pa_spec = lower_paged_attn_spec(
+        0, 1, 2, num_seqs, hq, hkv, dh, num_blocks, block_size,
+        max_blocks_per_seq, window_size, scale, dtype,
+    )
+    check_status(Native.append_typed(handle, pa_spec, []))?
+    GpuPagedAttnSession {
+        handle,
+        num_seqs,
+        hq,
+        hkv,
+        dh,
+        num_blocks,
+        block_size,
+        max_blocks_per_seq,
+        q_dtype: dtype,
+        kv_dtype: dtype,
+        out_dtype: dtype,
+    }
+}
+
+priv fn pack_i32_bytes(vals: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(vals.len() * 4)
+    for v in vals { out.push_u32_le(v.to_u32()) }
+    out
+}
+
+/// Evaluates paged attention for `q [num_seqs, Hq, Dh]`, `kv_pool [2, num_blocks, Hkv, block_size, Dh]`,
+/// `context_lens [num_seqs]`, and `block_tables [num_seqs * max_blocks_per_seq]`.
+pub fn GpuPagedAttnSession.eval(
+    mut s: GpuPagedAttnSession,
+    q: heme.Tensor,
+    kv_pool: heme.Tensor,
+    context_lens: [i32],
+    block_tables: [i32],
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if context_lens.len() != s.num_seqs
+        || block_tables.len() != s.num_seqs * s.max_blocks_per_seq {
+        fail heme.Error.IncompatibleShapes
+    }
+    let meta: Vec<i32> = Vec.with_capacity(context_lens.len() + block_tables.len())
+    for c in context_lens { meta.push(c) }
+    for b in block_tables { meta.push(b) }
+    check_status(Native.write(s.handle, 0, q.data()))?
+    check_status(Native.write(s.handle, 1, kv_pool.data()))?
+    check_status(Native.write_bytes(s.handle, 2, pack_i32_bytes(meta)))?
+    check_status(Native.forward(s.handle, 4))?
+    let out = Vec.filled(s.num_seqs * s.hq * s.dh, 0.0f32)
+    check_status(Native.read(s.handle, 3, mut out.view_of_mut()))?
+    heme.Tensor.from_vec([s.num_seqs, s.hq, s.dh], move out)?
+}
+
+/// Closes `s` and releases device resources.
+pub fn GpuPagedAttnSession.close(move s: GpuPagedAttnSession) needs { Native } {
+    let GpuPagedAttnSession { handle, .. } = s
+    Native.close(handle)
+}
+
+/// Reusable native session executing `HE_GROUPED_GEMM` (batched MoE expert projections).
+pub linear struct GpuGroupedGemmSession {
+    priv handle: u64
+    priv num_experts: u64
+    priv total_tokens: u64
+    priv cols_n: u64
+    priv inner_k: u64
+    priv dtype: DType
+}
+
+/// Opens a reusable native `HE_GROUPED_GEMM` session on `path`/`device`.
+pub fn GpuGroupedGemmSession.open(
+    path: str,
+    device: i32,
+    num_experts: u64,
+    total_tokens: u64,
+    inner_k: u64,
+    cols_n: u64,
+    trans_b: bool,
+    dtype: DType,
+    options: SessionOptions,
+) -> GpuGroupedGemmSession needs { Native } fails { Error } {
+    let x_count = total_tokens * inner_k
+    let w_count = num_experts * inner_k * cols_n
+    let off_count = num_experts + 1
+    let handle = open_native(path, device, 4)?
+    errdefer Native.close(handle)
+    apply_options(handle, options)?
+
+    let dt_code = dtype_code(dtype).to_u64()
+    check_status(Native.append_typed(
+        handle, Spec { count: x_count, dtype: dt_code }, Vec.filled(dtype.byte_size(x_count)?, 0u8),
+    ))?
+    check_status(Native.append_typed(
+        handle, Spec { count: w_count, dtype: dt_code }, Vec.filled(dtype.byte_size(w_count)?, 0u8),
+    ))?
+    check_status(Native.append_typed(
+        handle, Spec { count: off_count, dtype: DTYPE_I32.to_u64() }, Vec.filled(off_count * 4, 0u8),
+    ))?
+    let gg_spec = lower_grouped_gemm_spec(
+        0, 1, 2, num_experts, total_tokens, cols_n, inner_k, trans_b, dtype,
+    )
+    check_status(Native.append_typed(handle, gg_spec, []))?
+    GpuGroupedGemmSession { handle, num_experts, total_tokens, cols_n, inner_k, dtype }
+}
+
+/// Evaluates grouped GEMM for `x [total_tokens, K]`, `weights [E, K, N]` (or `[E, N, K]` when
+/// `trans_b`), and cumulative `expert_offsets [E + 1]`.
+pub fn GpuGroupedGemmSession.eval(
+    mut s: GpuGroupedGemmSession,
+    x: heme.Tensor,
+    weights: heme.Tensor,
+    expert_offsets: [i32],
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if expert_offsets.len() != s.num_experts + 1 { fail heme.Error.IncompatibleShapes }
+    check_status(Native.write(s.handle, 0, x.data()))?
+    check_status(Native.write(s.handle, 1, weights.data()))?
+    check_status(Native.write_bytes(s.handle, 2, pack_i32_bytes(expert_offsets)))?
+    check_status(Native.forward(s.handle, 4))?
+    let out = Vec.filled(s.total_tokens * s.cols_n, 0.0f32)
+    check_status(Native.read(s.handle, 3, mut out.view_of_mut()))?
+    heme.Tensor.from_vec([s.total_tokens, s.cols_n], move out)?
+}
+
+/// Closes `s` and releases device resources.
+pub fn GpuGroupedGemmSession.close(move s: GpuGroupedGemmSession) needs { Native } {
+    let GpuGroupedGemmSession { handle, .. } = s
+    Native.close(handle)
+}
+
+/// Reusable native session executing `HE_OP_FLASH_ATTN_VARLEN` (packed ragged FlashAttention).
+pub linear struct GpuFlashAttnVarlenSession {
+    priv handle: u64
+    priv num_seqs: u64
+    priv hq: u64
+    priv hkv: u64
+    priv dh: u64
+    priv total_q: u64
+    priv total_k: u64
+    priv dtype: DType
+}
+
+/// Opens a reusable native `HE_OP_FLASH_ATTN_VARLEN` session on `path`/`device`.
+pub fn GpuFlashAttnVarlenSession.open(
+    path: str,
+    device: i32,
+    num_seqs: u64,
+    max_seqlen_q: u64,
+    hq: u64,
+    hkv: u64,
+    dh: u64,
+    total_q: u64,
+    total_k: u64,
+    window_size: u64,
+    scale: f32,
+    causal: bool,
+    dropout_p: f32,
+    dropout_seed: u64,
+    dtype: DType,
+    options: SessionOptions,
+) -> GpuFlashAttnVarlenSession needs { Native } fails { Error } {
+    let q_count = total_q * hq * dh
+    let kv_count = 2 * total_k * hkv * dh
+    let cu_count = 2 * (num_seqs + 1)
+    let handle = open_native(path, device, 4)?
+    errdefer Native.close(handle)
+    apply_options(handle, options)?
+
+    let dt_code = dtype_code(dtype).to_u64()
+    check_status(Native.append_typed(
+        handle, Spec { count: q_count, dtype: dt_code }, Vec.filled(dtype.byte_size(q_count)?, 0u8),
+    ))?
+    check_status(Native.append_typed(
+        handle, Spec { count: kv_count, dtype: dt_code }, Vec.filled(dtype.byte_size(kv_count)?, 0u8),
+    ))?
+    check_status(Native.append_typed(
+        handle, Spec { count: cu_count, dtype: DTYPE_I32.to_u64() }, Vec.filled(cu_count * 4, 0u8),
+    ))?
+    let fa_spec = lower_flash_attn_varlen_spec(
+        0, 1, 2, num_seqs, max_seqlen_q, hq, hkv, dh, total_q, total_k,
+        window_size, scale, causal, dropout_p, dropout_seed, dtype,
+    )
+    check_status(Native.append_typed(handle, fa_spec, []))?
+    GpuFlashAttnVarlenSession { handle, num_seqs, hq, hkv, dh, total_q, total_k, dtype }
+}
+
+/// Evaluates packed variable-length FlashAttention over `q [total_q, Hq, Dh]`,
+/// `kv [2, total_k, Hkv, Dh]`, `cu_seqlens_q [num_seqs + 1]`, and `cu_seqlens_k [num_seqs + 1]`.
+pub fn GpuFlashAttnVarlenSession.eval(
+    mut s: GpuFlashAttnVarlenSession,
+    q: heme.Tensor,
+    kv: heme.Tensor,
+    cu_seqlens_q: [i32],
+    cu_seqlens_k: [i32],
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if cu_seqlens_q.len() != s.num_seqs + 1 || cu_seqlens_k.len() != s.num_seqs + 1 {
+        fail heme.Error.IncompatibleShapes
+    }
+    let cu: Vec<i32> = Vec.with_capacity(cu_seqlens_q.len() + cu_seqlens_k.len())
+    for v in cu_seqlens_q { cu.push(v) }
+    for v in cu_seqlens_k { cu.push(v) }
+    check_status(Native.write(s.handle, 0, q.data()))?
+    check_status(Native.write(s.handle, 1, kv.data()))?
+    check_status(Native.write_bytes(s.handle, 2, pack_i32_bytes(cu)))?
+    check_status(Native.forward(s.handle, 4))?
+    let out = Vec.filled(s.total_q * s.hq * s.dh, 0.0f32)
+    check_status(Native.read(s.handle, 3, mut out.view_of_mut()))?
+    heme.Tensor.from_vec([s.total_q, s.hq, s.dh], move out)?
+}
+
+/// Closes `s` and releases device resources.
+pub fn GpuFlashAttnVarlenSession.close(move s: GpuFlashAttnVarlenSession) needs { Native } {
+    let GpuFlashAttnVarlenSession { handle, .. } = s
+    Native.close(handle)
+}

@@ -498,7 +498,14 @@ struct ScheduleState {
             const bool simt_bwd_profitable =
                 training ||
                 (lt && lt->uses_low_precision_cast() ? (Tk >= 1024) : (Tk >= 512));
-            if (!matched_fwd_only && full_fusion && simt_bwd_profitable) {
+            const uint32_t bwd_dt = slots[q_slot].dtype;
+            const bool bwd_dt_ok =
+                (bwd_dt == HE_DTYPE_F32 || bwd_dt == HE_DTYPE_F16 || bwd_dt == HE_DTYPE_BF16) &&
+                slots[k_slot].dtype == bwd_dt && slots[v_slot].dtype == bwd_dt &&
+                slots[hd_slot].dtype == bwd_dt && slots[scale_slot].dtype == HE_DTYPE_F32 &&
+                (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
+                 (bwd_dt != HE_DTYPE_F32 && slots[mask_slot].dtype == bwd_dt));
+            if (!matched_fwd_only && bwd_dt_ok && (full_fusion || bwd_dt != HE_DTYPE_F32) && simt_bwd_profitable) {
                 // Joint FlashAttention forward + backward matcher (always active in training mode,
                 // and for long-sequence g.backward(loss)+g.forward() where O(T^2) memory dominates).
                 // Forward intermediates i, n_sc, [masked_slot], ls_slot must be dead after exp_slot,
@@ -520,7 +527,7 @@ struct ScheduleState {
                     const uint64_t raw_b0b = eff_b[b0];
                     if (!elide_transpose[raw_b0b] || eff_a[raw_b0b] != v_slot) continue;
                     const uint64_t do_slot = eff_a[b0];
-                    if (elide_transpose[do_slot]) continue;
+                    if (elide_transpose[do_slot] || slots[do_slot].dtype != bwd_dt) continue;
 
                     uint64_t b[10];
                     b[0] = b0;
@@ -535,6 +542,7 @@ struct ScheduleState {
                     const auto &sp_b1 = slots[b[1]].spec;
                     if (sp_b1.op != HE_MATMUL || !elide_transpose[eff_a[b[1]]] ||
                         eff_a[eff_a[b[1]]] != exp_slot || eff_b[b[1]] != do_slot ||
+                        slots[b[1]].dtype != bwd_dt ||
                         sp_b1.rows != Tk || sp_b1.inner != Tq || sp_b1.cols != Dh ||
                         sp_b1.count != batches * Tk * Dh ||
                         (batches != 1 && batch_layout(sp_b1) != BatchLayout::Paired)) {
@@ -580,6 +588,7 @@ struct ScheduleState {
                     const auto &sp_b7 = slots[b[7]].spec;
                     if (sp_b7.op != HE_MATMUL || eff_a[b[7]] != b[6] ||
                         elide_transpose[eff_b[b[7]]] || eff_b[b[7]] != k_slot ||
+                        slots[b[7]].dtype != bwd_dt ||
                         sp_b7.rows != Tq || sp_b7.inner != Tk || sp_b7.cols != Dh ||
                         sp_b7.count != batches * Tq * Dh ||
                         (batches != 1 && batch_layout(sp_b7) != BatchLayout::Paired)) {
@@ -597,6 +606,7 @@ struct ScheduleState {
                     // b9: dK = transpose(d_kt)
                     uint64_t tb9 = 0, tr9 = 0, tc9 = 0;
                     if (!match_transpose_spec(slots[b[9]].spec, tb9, tr9, tc9) ||
+                        slots[b[9]].dtype != bwd_dt ||
                         eff_a[b[9]] != b[8] || tb9 != batches || tr9 != Tk || tc9 != Dh) {
                         continue;
                     }

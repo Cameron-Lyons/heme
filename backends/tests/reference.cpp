@@ -1,19 +1,82 @@
 // A test-only implementation of the native ABI v4 contract. It shares the validated
 // schedule, buffer pool, and elementwise functions with CUDA. Exposes 4 virtual devices
-// (0..3) and implements native typed storage, all ABI v4 compute ops (Cast, QMatmul,
-// Conv3d, GroupedGemm, PagedAttn, Custom), and both local and multi-rank simulated collectives.
+// (0..3) and implements native typed storage (including exact F64/I64/I32/U64/U32 math),
+// all ABI v4 compute ops (Cast, QMatmul, Conv3d, GroupedGemm, PagedAttn, VarlenAttn, Custom),
+// local/multi-rank simulated collectives, async streams/events, persistent device buffers,
+// pinned host memory, DLPack v1.0 interop, and in-process IPC handles.
+#include "../common/dlpack_util.hpp"
 #include "../common/engine.hpp"
 #include "../common/host_comm.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
 
 using RefCommRegistry = heme::HostCommRegistry<0x48454D4552454634ULL>; // "HEMEREF4"
+
+struct RefStream {
+    int32_t device = 0;
+};
+
+struct RefEvent {
+    int32_t device = 0;
+    bool recorded = false;
+};
+
+struct RefBufStorage;
+
+struct RefIpcRegistry {
+    std::mutex mu;
+    std::unordered_map<uint64_t, std::weak_ptr<RefBufStorage>> entries;
+    std::atomic<uint64_t> next_id{1};
+
+    static RefIpcRegistry &instance() {
+        static RefIpcRegistry reg;
+        return reg;
+    }
+};
+
+struct RefBufStorage {
+    int32_t device = 0;
+    uint64_t count = 0;
+    uint32_t dtype = HE_DTYPE_F32;
+    uint64_t byte_size = 0;
+    std::vector<uint8_t> bytes;
+    uint64_t ipc_id = 0;
+
+    ~RefBufStorage() {
+        if (ipc_id != 0) {
+            auto &reg = RefIpcRegistry::instance();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.entries.erase(ipc_id);
+        }
+    }
+};
+
+struct RefDeviceBuf {
+    std::shared_ptr<RefBufStorage> storage;
+};
+
+struct RefDlPackCtx {
+    std::shared_ptr<RefBufStorage> storage;
+    std::vector<int64_t> shape;
+    std::vector<int64_t> strides;
+};
+
+void ref_dlpack_deleter(DLManagedTensor *self) {
+    if (!self) return;
+    auto *ctx = static_cast<RefDlPackCtx *>(self->manager_ctx);
+    delete ctx;
+    delete self;
+}
 
 struct CustomOpEntry {
     std::string name;
@@ -58,11 +121,12 @@ void dequant_block_to_f32(uint32_t dtype, const uint8_t *src, uint64_t count, fl
 
 struct Reference {
     static constexpr int32_t virtual_devices = 4;
+    static constexpr bool supports_typed_objective = true;
 
     int32_t device = 0;
     bool finite = true;
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
-    const float *staged_objective = nullptr;
+    float staged_objective_val = 0.0f;
     std::vector<CustomOpEntry> custom_ops;
 
     static int device_count(int32_t *out) {
@@ -348,13 +412,342 @@ struct Reference {
             const auto &s = slots[updates[i].source];
             HE_TRY(check_slot(s));
         }
-        return stage_validation(slots[objective].data);
+        return stage_validation_slot(slots[objective]);
+    }
+
+    // --- Optional ABI v4 async streams, events, persistent device buffers, DLPack & IPC ---
+
+    int stream_create(void **stream_out) {
+        auto *st = new (std::nothrow) RefStream{device};
+        if (!st) return HE_ALLOC;
+        *stream_out = st;
+        return HE_OK;
+    }
+
+    int stream_destroy(void *stream) {
+        delete static_cast<RefStream *>(stream);
+        return HE_OK;
+    }
+
+    int stream_sync(void *) { return HE_OK; }
+
+    int event_create(void **event_out) {
+        auto *ev = new (std::nothrow) RefEvent{device, false};
+        if (!ev) return HE_ALLOC;
+        *event_out = ev;
+        return HE_OK;
+    }
+
+    int event_destroy(void *event) {
+        delete static_cast<RefEvent *>(event);
+        return HE_OK;
+    }
+
+    int event_record(void *event, void *) {
+        if (!event) return HE_INVALID;
+        static_cast<RefEvent *>(event)->recorded = true;
+        return HE_OK;
+    }
+
+    int event_wait(void *, void *event) {
+        if (!event) return HE_INVALID;
+        return HE_OK;
+    }
+
+    int execute_forward_async(const heme::Slot *slots, uint64_t count, uint8_t phase, void *) {
+        return execute_forward(slots, count, phase);
+    }
+
+    int execute_train_async(const heme::Slot *slots, uint64_t size,
+                            const heme::Update *updates, size_t changes, uint64_t objective,
+                            void *, float *loss_out) {
+        HE_TRY(execute_train(slots, size, updates, changes, objective));
+        return finish_validation(loss_out);
+    }
+
+    int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *) {
+        return write_bytes(dst, src, bytes);
+    }
+
+    int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *) {
+        return read_bytes(src, dst, bytes);
+    }
+
+    int collective_wait(void *, void *) { return HE_OK; }
+
+    int collective_poll(void *, int32_t *done_out) {
+        if (!done_out) return HE_INVALID;
+        *done_out = 1;
+        return HE_OK;
+    }
+
+    static int buf_alloc(int32_t dev, uint64_t count, uint32_t dtype, void **buf_out) {
+        if (dev < 0 || dev >= virtual_devices) return HE_DEVICE;
+        uint64_t bytes = 0;
+        if (!heme::dtype_byte_size(dtype, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+        auto storage = std::make_shared<RefBufStorage>();
+        storage->device = dev;
+        storage->count = count;
+        storage->dtype = dtype;
+        storage->byte_size = bytes;
+        try {
+            storage->bytes.assign(static_cast<size_t>(bytes), 0u);
+        } catch (...) {
+            return HE_ALLOC;
+        }
+        auto *buf = new (std::nothrow) RefDeviceBuf{std::move(storage)};
+        if (!buf) return HE_ALLOC;
+        *buf_out = buf;
+        return HE_OK;
+    }
+
+    static void buf_free(void *buf) {
+        delete static_cast<RefDeviceBuf *>(buf);
+    }
+
+    static int buf_write(void *buf, const uint8_t *data, size_t byte_len) {
+        auto *rb = static_cast<RefDeviceBuf *>(buf);
+        if (!rb || !rb->storage || byte_len != rb->storage->byte_size) return HE_INVALID;
+        if (byte_len > 0) std::memcpy(rb->storage->bytes.data(), data, byte_len);
+        return HE_OK;
+    }
+
+    static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
+        auto *rb = static_cast<RefDeviceBuf *>(buf);
+        if (!rb || !rb->storage || byte_len != rb->storage->byte_size) return HE_INVALID;
+        if (byte_len > 0) std::memcpy(data, rb->storage->bytes.data(), byte_len);
+        return HE_OK;
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_byte_off,
+                            void *src_buf, uint64_t src_byte_off, size_t byte_len) {
+        auto *db = static_cast<RefDeviceBuf *>(dst_buf);
+        auto *sb = static_cast<RefDeviceBuf *>(src_buf);
+        if (!db || !db->storage || !sb || !sb->storage) return HE_INVALID;
+        if (dst_byte_off > db->storage->byte_size ||
+            byte_len > db->storage->byte_size - dst_byte_off ||
+            src_byte_off > sb->storage->byte_size ||
+            byte_len > sb->storage->byte_size - src_byte_off) {
+            return HE_INVALID;
+        }
+        if (byte_len > 0) {
+            std::memmove(db->storage->bytes.data() + dst_byte_off,
+                         sb->storage->bytes.data() + src_byte_off, byte_len);
+        }
+        return HE_OK;
+    }
+
+    static void *buf_raw_ptr(void *buf) {
+        auto *rb = static_cast<RefDeviceBuf *>(buf);
+        if (!rb || !rb->storage) return nullptr;
+        return rb->storage->bytes.empty() ? nullptr : static_cast<void *>(rb->storage->bytes.data());
+    }
+
+    static bool buf_meta(void *buf, int32_t &dev, uint64_t &count, uint32_t &dtype, uint64_t &bytes) {
+        auto *rb = static_cast<RefDeviceBuf *>(buf);
+        if (!rb || !rb->storage) return false;
+        dev = rb->storage->device;
+        count = rb->storage->count;
+        dtype = rb->storage->dtype;
+        bytes = rb->storage->byte_size;
+        return true;
+    }
+
+    static int copy_slot_d2d(Reference *, void *dst, Reference *, const void *src, size_t bytes) {
+        if (bytes > 0) std::memmove(dst, src, bytes);
+        return HE_OK;
+    }
+
+    static int exec_eager_op(int32_t dev, const HemeSpec *spec,
+                             void *const *in_bufs, size_t in_count,
+                             void *out_buf, uint32_t eager_math_mode) {
+        if (dev < 0 || dev >= virtual_devices) return HE_DEVICE;
+        if (!spec || !out_buf || in_count > 3) return HE_INVALID;
+        auto *ob = static_cast<RefDeviceBuf *>(out_buf);
+        if (!ob->storage || ob->storage->device != dev) return HE_INVALID;
+        heme::Slot slots[4]{};
+        for (size_t k = 0; k < in_count; ++k) {
+            auto *ib = static_cast<RefDeviceBuf *>(in_bufs[k]);
+            if (!ib || !ib->storage || ib->storage->device != dev) return HE_INVALID;
+            HemeSpec ls{};
+            ls.op = HE_LEAF;
+            ls.count = ib->storage->count;
+            ls.dtype = ib->storage->dtype;
+            slots[k] = heme::Slot{
+                ls,
+                reinterpret_cast<float *>(ib->storage->bytes.data()),
+                ib->storage->dtype,
+                ib->storage->byte_size
+            };
+        }
+        HemeSpec out_spec = *spec;
+        out_spec.dtype = ob->storage->dtype;
+        if (!heme::valid(out_spec, slots, in_count, 0, true, ob->storage->dtype)) return HE_INVALID;
+        if (out_spec.count != ob->storage->count) return HE_INVALID;
+        slots[in_count] = heme::Slot{
+            out_spec,
+            reinterpret_cast<float *>(ob->storage->bytes.data()),
+            ob->storage->dtype,
+            ob->storage->byte_size
+        };
+        static thread_local Reference eager_rt;
+        eager_rt.device = dev;
+        eager_rt.math_mode = eager_math_mode;
+        return eager_rt.compute_slot(slots, in_count);
+    }
+
+    static int host_alloc_pinned(int32_t dev, size_t byte_len, void **ptr_out) {
+        if (dev < 0 || dev >= virtual_devices) return HE_DEVICE;
+        const size_t words = (byte_len + sizeof(uint64_t) - 1) / sizeof(uint64_t);
+        auto *mem = new (std::nothrow) uint64_t[words > 0 ? words : 1];
+        if (!mem) return HE_ALLOC;
+        std::memset(mem, 0, (words > 0 ? words : 1) * sizeof(uint64_t));
+        *ptr_out = static_cast<void *>(mem);
+        return HE_OK;
+    }
+
+    static int host_free_pinned(void *ptr) {
+        delete[] static_cast<uint64_t *>(ptr);
+        return HE_OK;
+    }
+
+    static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim,
+                             void **dl_managed_out) {
+        auto *rb = static_cast<RefDeviceBuf *>(buf);
+        if (!rb || !rb->storage) return HE_INVALID;
+        DLDataType dl_dt{};
+        if (!heme::heme_dtype_to_dlpack(rb->storage->dtype, dl_dt)) return HE_INVALID;
+        uint64_t prod = 1;
+        for (int32_t d = 0; d < ndim; ++d) {
+            if (shape[d] <= 0) return HE_INVALID;
+            if (!heme::mul_checked(prod, static_cast<uint64_t>(shape[d]), prod)) return HE_INVALID;
+        }
+        if (prod != rb->storage->count) return HE_INVALID;
+        auto *ctx = new (std::nothrow) RefDlPackCtx{};
+        auto *mt = new (std::nothrow) DLManagedTensor{};
+        if (!ctx || !mt) {
+            delete ctx;
+            delete mt;
+            return HE_ALLOC;
+        }
+        ctx->storage = rb->storage;
+        ctx->shape.assign(shape, shape + ndim);
+        ctx->strides.resize(static_cast<size_t>(ndim));
+        int64_t st = 1;
+        for (int32_t d = ndim - 1; d >= 0; --d) {
+            ctx->strides[static_cast<size_t>(d)] = st;
+            st *= ctx->shape[static_cast<size_t>(d)];
+        }
+        mt->dl_tensor.data = rb->storage->bytes.data();
+        mt->dl_tensor.device = DLDevice{kDLCPU, rb->storage->device};
+        mt->dl_tensor.ndim = ndim;
+        mt->dl_tensor.dtype = dl_dt;
+        mt->dl_tensor.shape = ndim > 0 ? ctx->shape.data() : nullptr;
+        mt->dl_tensor.strides = ndim > 0 ? ctx->strides.data() : nullptr;
+        mt->dl_tensor.byte_offset = 0;
+        mt->manager_ctx = ctx;
+        mt->deleter = ref_dlpack_deleter;
+        *dl_managed_out = mt;
+        return HE_OK;
+    }
+
+    static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
+                             uint64_t *count_out, uint32_t *dtype_out) {
+        if (dev < 0 || dev >= virtual_devices) return HE_DEVICE;
+        auto *mt = static_cast<DLManagedTensor *>(dl_managed);
+        if (!mt || !mt->dl_tensor.data) return HE_INVALID;
+        if (mt->dl_tensor.device.device_type != kDLCPU) return HE_UNSUPPORTED;
+        uint32_t dt = 0;
+        if (!heme::dlpack_to_heme_dtype(mt->dl_tensor.dtype, dt)) return HE_INVALID;
+        uint64_t count = 1;
+        for (int32_t d = 0; d < mt->dl_tensor.ndim; ++d) {
+            if (!mt->dl_tensor.shape || mt->dl_tensor.shape[d] <= 0) return HE_INVALID;
+            if (!heme::mul_checked(count, static_cast<uint64_t>(mt->dl_tensor.shape[d]), count)) {
+                return HE_INVALID;
+            }
+        }
+        uint64_t bytes = 0;
+        if (!heme::dtype_byte_size(dt, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+        // Verify contiguous row-major strides if provided.
+        if (mt->dl_tensor.strides && mt->dl_tensor.ndim > 0) {
+            int64_t expected = 1;
+            for (int32_t d = mt->dl_tensor.ndim - 1; d >= 0; --d) {
+                if (mt->dl_tensor.shape[d] > 1 && mt->dl_tensor.strides[d] != expected) {
+                    return HE_INVALID;
+                }
+                expected *= mt->dl_tensor.shape[d];
+            }
+        }
+        void *new_buf = nullptr;
+        HE_TRY(buf_alloc(dev, count, dt, &new_buf));
+        const uint8_t *src =
+            static_cast<const uint8_t *>(mt->dl_tensor.data) + mt->dl_tensor.byte_offset;
+        const int rc = buf_write(new_buf, src, static_cast<size_t>(bytes));
+        if (mt->deleter) mt->deleter(mt);
+        if (rc != HE_OK) {
+            buf_free(new_buf);
+            return rc;
+        }
+        *buf_out = new_buf;
+        *count_out = count;
+        *dtype_out = dt;
+        return HE_OK;
+    }
+
+    static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
+        auto *rb = static_cast<RefDeviceBuf *>(buf);
+        if (!rb || !rb->storage || *len_inout < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
+        auto &reg = RefIpcRegistry::instance();
+        uint64_t id = 0;
+        {
+            std::lock_guard<std::mutex> lk(reg.mu);
+            if (rb->storage->ipc_id == 0) {
+                rb->storage->ipc_id = reg.next_id.fetch_add(1, std::memory_order_relaxed);
+                reg.entries[rb->storage->ipc_id] = rb->storage;
+            }
+            id = rb->storage->ipc_id;
+        }
+        std::memset(handle_out, 0, HEME_IPC_HANDLE_SIZE);
+        static const char kMagic[8] = {'H', 'E', 'M', 'E', 'I', 'P', 'C', '1'};
+        std::memcpy(handle_out, kMagic, 8);
+        std::memcpy(handle_out + 8, &id, sizeof(id));
+        std::memcpy(handle_out + 16, &rb->storage->device, sizeof(int32_t));
+        *len_inout = HEME_IPC_HANDLE_SIZE;
+        return HE_OK;
+    }
+
+    static int ipc_import_handle(int32_t dev, const uint8_t *handle, size_t len,
+                                 uint64_t count, uint32_t dtype, void **buf_out) {
+        if (dev < 0 || dev >= virtual_devices) return HE_DEVICE;
+        if (len < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
+        static const char kMagic[8] = {'H', 'E', 'M', 'E', 'I', 'P', 'C', '1'};
+        if (std::memcmp(handle, kMagic, 8) != 0) return HE_INVALID;
+        uint64_t id = 0;
+        std::memcpy(&id, handle + 8, sizeof(id));
+        uint64_t bytes = 0;
+        if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+        std::shared_ptr<RefBufStorage> storage;
+        {
+            auto &reg = RefIpcRegistry::instance();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            auto it = reg.entries.find(id);
+            if (it == reg.entries.end()) return HE_INVALID;
+            storage = it->second.lock();
+        }
+        if (!storage || storage->byte_size != bytes) return HE_INVALID;
+        auto *imported = new (std::nothrow) RefDeviceBuf{std::move(storage)};
+        if (!imported) return HE_ALLOC;
+        *buf_out = imported;
+        return HE_OK;
     }
 
     int begin_validation() { finite = true; return HE_OK; }
     int check_slot(const heme::Slot &s) {
         if (s.dtype == HE_DTYPE_F32) {
             for (uint64_t i = 0; i < s.spec.count; ++i) finite &= std::isfinite(s.data[i]);
+        } else if (s.dtype == HE_DTYPE_F64) {
+            const auto *p = static_cast<const double *>(s.raw());
+            for (uint64_t i = 0; i < s.spec.count; ++i) finite &= std::isfinite(p[i]);
         } else if (heme::is_float_dtype(s.dtype)) {
             for (uint64_t i = 0; i < s.spec.count; ++i) {
                 finite &= std::isfinite(heme::load_scalar_as_f32(s.raw(), s.dtype, i));
@@ -362,12 +755,16 @@ struct Reference {
         }
         return HE_OK;
     }
+    int stage_validation_slot(const heme::Slot &obj) {
+        staged_objective_val = heme::load_scalar_as_f32(obj.raw(), obj.dtype, 0);
+        return HE_OK;
+    }
     int stage_validation(const float *objective) {
-        staged_objective = objective;
+        staged_objective_val = *objective;
         return HE_OK;
     }
     int finish_validation(float *loss) {
-        *loss = *staged_objective;
+        *loss = staged_objective_val;
         return finite ? HE_OK : HE_NONFINITE;
     }
 
@@ -392,19 +789,31 @@ struct Reference {
             }
             return HE_OK;
         }
-        for (uint64_t i = 0; i < n; ++i) {
-            if (src.dtype == HE_DTYPE_I64 && dst.dtype == HE_DTYPE_I64) {
-                static_cast<int64_t *>(dst.raw())[i] = static_cast<const int64_t *>(src.raw())[i];
-            } else if (src.dtype == HE_DTYPE_I32 && dst.dtype == HE_DTYPE_I64) {
-                static_cast<int64_t *>(dst.raw())[i] =
-                    static_cast<int64_t>(static_cast<const int32_t *>(src.raw())[i]);
-            } else if (src.dtype == HE_DTYPE_I64 && dst.dtype == HE_DTYPE_I32) {
-                static_cast<int32_t *>(dst.raw())[i] =
-                    static_cast<int32_t>(static_cast<const int64_t *>(src.raw())[i]);
-            } else {
-                const float v = heme::load_scalar_as_f32(src.raw(), src.dtype, i);
-                heme::store_f32_as_scalar(dst.raw(), dst.dtype, i, v);
+        if (heme::is_signed_int_dtype(src.dtype)) {
+            for (uint64_t i = 0; i < n; ++i) {
+                const int64_t v = heme::load_scalar_as_i64(src.raw(), src.dtype, i);
+                heme::store_i64_as_scalar(dst.raw(), dst.dtype, i, v);
             }
+            return HE_OK;
+        }
+        if (heme::is_unsigned_int_dtype(src.dtype) || src.dtype == HE_DTYPE_BOOL) {
+            for (uint64_t i = 0; i < n; ++i) {
+                const uint64_t v = heme::load_scalar_as_u64(src.raw(), src.dtype, i);
+                heme::store_u64_as_scalar(dst.raw(), dst.dtype, i, v);
+            }
+            return HE_OK;
+        }
+        if (src.dtype == HE_DTYPE_F64 || dst.dtype == HE_DTYPE_F64 ||
+            heme::is_int_dtype(dst.dtype)) {
+            for (uint64_t i = 0; i < n; ++i) {
+                const double v = heme::load_scalar_as_f64(src.raw(), src.dtype, i);
+                heme::store_f64_as_scalar(dst.raw(), dst.dtype, i, v);
+            }
+            return HE_OK;
+        }
+        for (uint64_t i = 0; i < n; ++i) {
+            const float v = heme::load_scalar_as_f32(src.raw(), src.dtype, i);
+            heme::store_f32_as_scalar(dst.raw(), dst.dtype, i, v);
         }
         return HE_OK;
     }
@@ -657,6 +1066,112 @@ struct Reference {
         return HE_OK;
     }
 
+    int compute_flash_attn_varlen(const heme::Slot *slots, uint64_t dst_idx) {
+        const auto &dst = slots[dst_idx];
+        const auto &s = dst.spec;
+        const auto &sq = slots[s.a];
+        const auto &skv = slots[s.b];
+        const auto &scu = slots[s.c];
+        const uint64_t num_seqs = s.dims[0];
+        const uint64_t Hq = s.dims[2];
+        const uint64_t Hkv = s.dims[3];
+        const uint64_t Dh = s.dims[4];
+        const uint64_t total_q = s.dims[5];
+        const uint64_t total_k = s.dims[6];
+        const uint64_t window = s.dims[7];
+        const uint32_t scale_bits = static_cast<uint32_t>(s.flags & 0xffffffffULL);
+        const double scale = scale_bits
+            ? static_cast<double>(heme::bits_to_float(scale_bits))
+            : (1.0 / std::sqrt(static_cast<double>(Dh)));
+        const bool causal = ((s.flags >> 32) & 1ULL) != 0;
+        const float dropout_p = heme::bits_to_float(static_cast<uint32_t>(s.left[0] & 0xffffffffULL));
+        const uint64_t dropout_seed = s.left[1];
+        const double drop_scale =
+            (dropout_p > 0.0f && dropout_p < 1.0f) ? (1.0 / (1.0 - static_cast<double>(dropout_p))) : 1.0;
+        const uint64_t group = Hq / Hkv;
+        const uint64_t kv_plane = total_k * Hkv * Dh;
+
+        for (uint64_t i = 0; i < s.count; ++i) {
+            heme::store_f64_as_scalar(dst.raw(), dst.dtype, i, 0.0);
+        }
+
+        for (uint64_t seq = 0; seq < num_seqs; ++seq) {
+            const int64_t qs = heme::load_index_i64(scu.raw(), scu.dtype, seq);
+            const int64_t qe = heme::load_index_i64(scu.raw(), scu.dtype, seq + 1);
+            const int64_t ks = heme::load_index_i64(scu.raw(), scu.dtype, num_seqs + 1 + seq);
+            const int64_t ke = heme::load_index_i64(scu.raw(), scu.dtype, num_seqs + 1 + seq + 1);
+            if (qs < 0 || qe < qs || static_cast<uint64_t>(qe) > total_q ||
+                ks < 0 || ke < ks || static_cast<uint64_t>(ke) > total_k) {
+                return HE_INVALID;
+            }
+            const uint64_t Tq = static_cast<uint64_t>(qe - qs);
+            const uint64_t Tk = static_cast<uint64_t>(ke - ks);
+            if (Tq == 0 || Tk == 0) continue;
+            const uint64_t k_offset = (Tk >= Tq) ? (Tk - Tq) : 0ULL;
+
+            for (uint64_t h = 0; h < Hq; ++h) {
+                const uint64_t h_kv = h / group;
+                for (uint64_t qr = 0; qr < Tq; ++qr) {
+                    const uint64_t q_pos = qr + k_offset;
+                    const uint64_t q_base = ((static_cast<uint64_t>(qs) + qr) * Hq + h) * Dh;
+                    std::vector<double> scores(static_cast<size_t>(Tk), -std::numeric_limits<double>::infinity());
+                    double mx = -std::numeric_limits<double>::infinity();
+                    for (uint64_t kr = 0; kr < Tk; ++kr) {
+                        bool allowed = true;
+                        if (causal && kr > q_pos) allowed = false;
+                        if (window > 0) {
+                            if (kr + window <= q_pos) allowed = false;
+                            if (!causal && q_pos + window <= kr) allowed = false;
+                        }
+                        if (!allowed) continue;
+                        const uint64_t k_base = ((static_cast<uint64_t>(ks) + kr) * Hkv + h_kv) * Dh;
+                        double dot = 0.0;
+                        for (uint64_t d = 0; d < Dh; ++d) {
+                            dot += heme::load_scalar_as_f64(sq.raw(), sq.dtype, q_base + d) *
+                                   heme::load_scalar_as_f64(skv.raw(), skv.dtype, k_base + d);
+                        }
+                        const double sv = dot * scale;
+                        scores[static_cast<size_t>(kr)] = sv;
+                        if (sv > mx) mx = sv;
+                    }
+                    if (!std::isfinite(mx)) continue;
+                    double sum_exp = 0.0;
+                    for (uint64_t kr = 0; kr < Tk; ++kr) {
+                        if (scores[static_cast<size_t>(kr)] == -std::numeric_limits<double>::infinity()) {
+                            scores[static_cast<size_t>(kr)] = 0.0;
+                        } else {
+                            scores[static_cast<size_t>(kr)] = std::exp(scores[static_cast<size_t>(kr)] - mx);
+                            sum_exp += scores[static_cast<size_t>(kr)];
+                        }
+                    }
+                    if (sum_exp <= 0.0) continue;
+                    std::vector<double> acc(static_cast<size_t>(Dh), 0.0);
+                    for (uint64_t kr = 0; kr < Tk; ++kr) {
+                        double p = scores[static_cast<size_t>(kr)] / sum_exp;
+                        if (p == 0.0) continue;
+                        if (dropout_p > 0.0f) {
+                            const uint64_t subseq = seq * Hq + h;
+                            const float u = heme::philox_uniform(dropout_seed, subseq, qr * Tk + kr);
+                            p = (u < dropout_p) ? 0.0 : (p * drop_scale);
+                            if (p == 0.0) continue;
+                        }
+                        const uint64_t v_base =
+                            kv_plane + ((static_cast<uint64_t>(ks) + kr) * Hkv + h_kv) * Dh;
+                        for (uint64_t d = 0; d < Dh; ++d) {
+                            acc[static_cast<size_t>(d)] +=
+                                p * heme::load_scalar_as_f64(skv.raw(), skv.dtype, v_base + d);
+                        }
+                    }
+                    for (uint64_t d = 0; d < Dh; ++d) {
+                        heme::store_f64_as_scalar(dst.raw(), dst.dtype, q_base + d,
+                                                  acc[static_cast<size_t>(d)]);
+                    }
+                }
+            }
+        }
+        return HE_OK;
+    }
+
     int compute_custom(const heme::Slot *slots, uint64_t dst_idx) {
         const auto &dst = slots[dst_idx];
         const auto &s = dst.spec;
@@ -683,6 +1198,330 @@ struct Reference {
         return entry.fn(&args, entry.user_data);
     }
 
+    template <typename T, typename LoadFn, typename StoreFn, typename UnaryFn, typename BinaryFn>
+    int compute_exact_typed(const heme::Slot *slots, uint64_t idx,
+                            LoadFn &&load_fn, StoreFn &&store_fn,
+                            UnaryFn &&unary_fn, BinaryFn &&binary_fn, bool is_float_mode) {
+        const auto &dst = slots[idx];
+        const auto &s = dst.spec;
+        const auto &sa = slots[s.a];
+        auto load_a = [&](uint64_t k) -> T { return load_fn(sa.raw(), sa.dtype, k); };
+        auto store_d = [&](uint64_t k, T v) { store_fn(dst.raw(), dst.dtype, k, v); };
+
+        if (s.op == HE_MATMUL) {
+            const auto &sb = slots[s.b];
+            for (uint64_t i = 0; i < s.count; ++i) {
+                const auto batch = i / (s.rows * s.cols);
+                const auto lhs = heme::offset(s, batch, s.left) * s.rows + (i / s.cols) % s.rows;
+                const auto rhs = heme::offset(s, batch, s.right) * s.inner;
+                T sum = static_cast<T>(0);
+                for (uint64_t k = 0; k < s.inner; ++k) {
+                    const T av = load_a(lhs * s.inner + k);
+                    const T bv = load_fn(sb.raw(), sb.dtype, (rhs + k) * s.cols + i % s.cols);
+                    sum = binary_fn(HE_ADD, sum, binary_fn(HE_MUL, av, bv));
+                }
+                store_d(i, sum);
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_SUM || s.op == HE_MEAN) {
+            for (uint64_t i = 0; i < s.count; ++i) {
+                const auto start = heme::row_start(s, i);
+                T sum = static_cast<T>(0);
+                for (uint64_t j = 0; j < s.cols; ++j) {
+                    sum = binary_fn(HE_ADD, sum, load_a(start + j * s.inner));
+                }
+                if (s.op == HE_SUM) {
+                    store_d(i, sum);
+                } else if (is_float_mode) {
+                    heme::store_f64_as_scalar(dst.raw(), dst.dtype, i,
+                                              static_cast<double>(sum) / static_cast<double>(s.cols));
+                } else {
+                    store_d(i, static_cast<T>(sum / static_cast<T>(s.cols)));
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_REDUCE_MAX || s.op == HE_REDUCE_MIN) {
+            const bool is_max = s.op == HE_REDUCE_MAX;
+            for (uint64_t i = 0; i < s.count; ++i) {
+                const auto start = heme::row_start(s, i);
+                T best = load_a(start);
+                for (uint64_t j = 1; j < s.cols; ++j) {
+                    const T v = load_a(start + j * s.inner);
+                    if (is_float_mode) {
+                        if (best != best) continue;
+                        if (v != v) { best = v; continue; }
+                    }
+                    if (is_max ? (v > best) : (v < best)) best = v;
+                }
+                store_d(i, best);
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_REDUCE_PROD) {
+            for (uint64_t i = 0; i < s.count; ++i) {
+                const auto start = heme::row_start(s, i);
+                T acc = static_cast<T>(1);
+                for (uint64_t j = 0; j < s.cols; ++j) {
+                    acc = binary_fn(HE_MUL, acc, load_a(start + j * s.inner));
+                }
+                store_d(i, acc);
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_ARGMAX || s.op == HE_ARGMIN) {
+            const bool is_max = s.op == HE_ARGMAX;
+            for (uint64_t i = 0; i < s.count; ++i) {
+                const auto start = heme::row_start(s, i);
+                uint64_t best_idx = 0;
+                T best_val = load_a(start);
+                for (uint64_t j = 1; j < s.cols; ++j) {
+                    const T v = load_a(start + j * s.inner);
+                    if (is_max ? (v > best_val) : (v < best_val)) {
+                        best_val = v;
+                        best_idx = j;
+                    }
+                }
+                heme::store_i64_as_scalar(dst.raw(), dst.dtype, i, static_cast<int64_t>(best_idx));
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_LOG_SOFTMAX) {
+            for (uint64_t row = 0; row < s.count / s.cols; ++row) {
+                const auto start = heme::row_start(s, row);
+                double peak = heme::load_scalar_as_f64(sa.raw(), sa.dtype, start);
+                for (uint64_t j = 1; j < s.cols; ++j) {
+                    peak = std::max(peak, heme::load_scalar_as_f64(sa.raw(), sa.dtype, start + j * s.inner));
+                }
+                double sum = 0.0;
+                for (uint64_t j = 0; j < s.cols; ++j) {
+                    sum += std::exp(heme::load_scalar_as_f64(sa.raw(), sa.dtype, start + j * s.inner) - peak);
+                }
+                const double log_sum = std::log(sum);
+                for (uint64_t j = 0; j < s.cols; ++j) {
+                    const auto pos = start + j * s.inner;
+                    const double v = heme::load_scalar_as_f64(sa.raw(), sa.dtype, pos) - peak - log_sum;
+                    heme::store_f64_as_scalar(dst.raw(), dst.dtype, pos, v);
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_SELECT) {
+            const auto &sb = slots[s.b];
+            const auto &sc = slots[s.c];
+            for (uint64_t i = 0; i < s.count; ++i) {
+                const bool cond = heme::is_float_dtype(sa.dtype)
+                    ? (heme::load_scalar_as_f64(sa.raw(), sa.dtype, i) != 0.0)
+                    : (heme::load_scalar_as_u64(sa.raw(), sa.dtype, i) != 0ULL);
+                store_d(i, cond ? load_fn(sb.raw(), sb.dtype, i) : load_fn(sc.raw(), sc.dtype, i));
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_SLICE) {
+            const uint64_t src_axis = s.left[0], start = s.left[1], stride = s.left[2];
+            for (uint64_t o = 0; o < s.rows; ++o) {
+                for (uint64_t j = 0; j < s.cols; ++j) {
+                    const uint64_t src_off = (o * src_axis + start + j * stride) * s.inner;
+                    const uint64_t dst_off = (o * s.cols + j) * s.inner;
+                    for (uint64_t k = 0; k < s.inner; ++k) store_d(dst_off + k, load_a(src_off + k));
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_CONCAT) {
+            const auto &sb = slots[s.b];
+            const uint64_t a_len = s.left[0] * s.inner, b_len = s.left[1] * s.inner;
+            const uint64_t out_len = a_len + b_len;
+            for (uint64_t o = 0; o < s.rows; ++o) {
+                for (uint64_t k = 0; k < a_len; ++k) store_d(o * out_len + k, load_a(o * a_len + k));
+                for (uint64_t k = 0; k < b_len; ++k) {
+                    store_d(o * out_len + a_len + k, load_fn(sb.raw(), sb.dtype, o * b_len + k));
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_PAD) {
+            const uint64_t src_axis = s.cols;
+            const uint64_t before = s.left[0], mode = s.left[2];
+            const uint64_t out_axis = src_axis + before + s.left[1];
+            const T fill = static_cast<T>(heme::bits_to_float(static_cast<uint32_t>(s.flags)));
+            for (uint64_t o = 0; o < s.rows; ++o) {
+                const uint64_t sbase = o * src_axis * s.inner;
+                const uint64_t dbase = o * out_axis * s.inner;
+                for (uint64_t j = 0; j < out_axis; ++j) {
+                    const uint64_t doff = dbase + j * s.inner;
+                    if (j >= before && j < before + src_axis) {
+                        const uint64_t soff = sbase + (j - before) * s.inner;
+                        for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, load_a(soff + k));
+                    } else if (mode == HE_PAD_CONSTANT) {
+                        for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, fill);
+                    } else if (mode == HE_PAD_REFLECT) {
+                        const uint64_t sj = j < before ? (before - j)
+                                                       : (src_axis - 2 - (j - before - src_axis));
+                        const uint64_t soff = sbase + sj * s.inner;
+                        for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, load_a(soff + k));
+                    } else {
+                        const uint64_t sj = j < before ? 0 : (src_axis - 1);
+                        const uint64_t soff = sbase + sj * s.inner;
+                        for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, load_a(soff + k));
+                    }
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_GATHER_AXIS) {
+            const auto &sb = slots[s.b];
+            const uint64_t src_axis = s.left[0];
+            for (uint64_t i = 0; i < s.count; ++i) {
+                const uint64_t k = i % s.inner;
+                const uint64_t o = (i / s.inner) / s.cols;
+                uint64_t tidx = 0;
+                if (heme::decode_index_typed(sb.raw(), sb.dtype, i, src_axis, tidx)) {
+                    store_d(i, load_a((o * src_axis + tidx) * s.inner + k));
+                } else {
+                    store_d(i, static_cast<T>(0));
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_SCATTER_ADD) {
+            const auto &sb = slots[s.b];
+            const auto &sc = slots[s.c];
+            const uint64_t dst_axis = s.left[0];
+            for (uint64_t i = 0; i < s.count; ++i) store_d(i, load_a(i));
+            const uint64_t work = s.rows * s.cols * s.inner;
+            for (uint64_t i = 0; i < work; ++i) {
+                const uint64_t k = i % s.inner;
+                const uint64_t o = (i / s.inner) / s.cols;
+                uint64_t tidx = 0;
+                if (heme::decode_index_typed(sb.raw(), sb.dtype, i, dst_axis, tidx)) {
+                    const uint64_t off = (o * dst_axis + tidx) * s.inner + k;
+                    const T cur = load_fn(dst.raw(), dst.dtype, off);
+                    const T addv = load_fn(sc.raw(), sc.dtype, i);
+                    store_d(off, binary_fn(HE_ADD, cur, addv));
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_INDEX_SELECT) {
+            const auto &sb = slots[s.b];
+            const uint64_t src_axis = s.left[0];
+            for (uint64_t o = 0; o < s.rows; ++o) {
+                for (uint64_t j = 0; j < s.cols; ++j) {
+                    const uint64_t doff = (o * s.cols + j) * s.inner;
+                    uint64_t tidx = 0;
+                    if (heme::decode_index_typed(sb.raw(), sb.dtype, j, src_axis, tidx)) {
+                        const uint64_t soff = (o * src_axis + tidx) * s.inner;
+                        for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, load_a(soff + k));
+                    } else {
+                        for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, static_cast<T>(0));
+                    }
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_INDEX_ADD) {
+            const auto &sb = slots[s.b];
+            const auto &sc = slots[s.c];
+            const uint64_t dst_axis = s.left[0];
+            for (uint64_t i = 0; i < s.count; ++i) store_d(i, load_a(i));
+            for (uint64_t o = 0; o < s.rows; ++o) {
+                for (uint64_t j = 0; j < s.cols; ++j) {
+                    uint64_t tidx = 0;
+                    if (heme::decode_index_typed(sb.raw(), sb.dtype, j, dst_axis, tidx)) {
+                        const uint64_t doff = (o * dst_axis + tidx) * s.inner;
+                        const uint64_t soff = (o * s.cols + j) * s.inner;
+                        for (uint64_t k = 0; k < s.inner; ++k) {
+                            const T cur = load_fn(dst.raw(), dst.dtype, doff + k);
+                            const T addv = load_fn(sc.raw(), sc.dtype, soff + k);
+                            store_d(doff + k, binary_fn(HE_ADD, cur, addv));
+                        }
+                    }
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_TOPK_INDICES) {
+            const uint64_t src_axis = s.cols, k_val = s.left[0];
+            const bool largest = s.flags != 0;
+            auto better = [&](T va, uint64_t ia, T vb, uint64_t ib) -> bool {
+                if (is_float_mode) {
+                    const bool a_nan = (va != va);
+                    const bool b_nan = (vb != vb);
+                    if (a_nan && b_nan) return ia < ib;
+                    if (a_nan) return false;
+                    if (b_nan) return true;
+                }
+                if (va == vb) return ia < ib;
+                return largest ? (va > vb) : (va < vb);
+            };
+            for (uint64_t o = 0; o < s.rows; ++o) {
+                const uint64_t sbase = o * src_axis * s.inner;
+                const uint64_t obase = o * k_val * s.inner;
+                for (uint64_t m = 0; m < s.inner; ++m) {
+                    bool has_prev = false;
+                    T prev_val = static_cast<T>(0);
+                    uint64_t prev_idx = 0;
+                    for (uint64_t r = 0; r < k_val; ++r) {
+                        bool found = false;
+                        T best_val = static_cast<T>(0);
+                        uint64_t best_idx = 0;
+                        for (uint64_t j = 0; j < src_axis; ++j) {
+                            const T v = load_a(sbase + j * s.inner + m);
+                            if (has_prev && !better(prev_val, prev_idx, v, j)) continue;
+                            if (!found || better(v, j, best_val, best_idx)) {
+                                best_val = v;
+                                best_idx = j;
+                                found = true;
+                            }
+                        }
+                        heme::store_i64_as_scalar(dst.raw(), dst.dtype, obase + r * s.inner + m,
+                                                  static_cast<int64_t>(best_idx));
+                        prev_val = best_val;
+                        prev_idx = best_idx;
+                        has_prev = true;
+                    }
+                }
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_RAND_UNIFORM) {
+            const float sv = heme::load_scalar_as_f32(sa.raw(), sa.dtype, 0);
+            const float cv = heme::load_scalar_as_f32(slots[s.b].raw(), slots[s.b].dtype, 0);
+            const uint64_t base = heme::rand_uniform_base(sv, cv);
+            for (uint64_t i = 0; i < s.count; ++i) {
+                heme::store_f32_as_scalar(dst.raw(), dst.dtype, i, heme::rand_uniform_value(base, i));
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_UNFOLD || s.op == HE_FOLD) {
+            std::vector<float> tmp_a(static_cast<size_t>(sa.spec.count));
+            for (uint64_t i = 0; i < sa.spec.count; ++i) {
+                tmp_a[static_cast<size_t>(i)] = heme::load_scalar_as_f32(sa.raw(), sa.dtype, i);
+            }
+            for (uint64_t i = 0; i < s.count; ++i) {
+                heme::store_f32_as_scalar(dst.raw(), dst.dtype, i,
+                                          heme::window_value(s, i, tmp_a.data()));
+            }
+            return HE_OK;
+        }
+        if (heme::is_binary_op(s.op)) {
+            const auto &sb = slots[s.b];
+            for (uint64_t i = 0; i < s.count; ++i) {
+                uint64_t la = 0, lb = 0;
+                heme::offsets(s, i, la, lb);
+                store_d(i, binary_fn(s.op, load_a(la), load_fn(sb.raw(), sb.dtype, lb)));
+            }
+            return HE_OK;
+        }
+        for (uint64_t i = 0; i < s.count; ++i) {
+            const uint64_t la = heme::offset(s, i, s.left);
+            store_d(i, unary_fn(s.op, load_a(la)));
+        }
+        return HE_OK;
+    }
+
     int compute_slot(const heme::Slot *slots, uint64_t idx) {
         const auto &dst = slots[idx];
         const auto &s = dst.spec;
@@ -691,6 +1530,7 @@ struct Reference {
         if (s.op == HE_CONV3D) return compute_conv3d(slots, idx);
         if (s.op == HE_GROUPED_GEMM) return compute_grouped_gemm(slots, idx);
         if (s.op == HE_PAGED_ATTN) return compute_paged_attn(slots, idx);
+        if (s.op == HE_OP_FLASH_ATTN_VARLEN) return compute_flash_attn_varlen(slots, idx);
         if (s.op == HE_CUSTOM) return compute_custom(slots, idx);
         if (s.op == HE_COPY) {
             if (dst.byte_size > 0) {
@@ -713,7 +1553,48 @@ struct Reference {
                            has_c ? slots[s.c].data : nullptr, dst.data);
         }
 
-        // Native low-precision storage path: unpack inputs to f32, run exact op, pack back to dst.dtype.
+        // Check whether native 64-bit float or exact integer arithmetic is required (never truncate
+        // F64/I32/I64/I16/U16/U32/U64 through f32!).
+        const bool is_idx_op = (s.op == HE_GATHER_AXIS || s.op == HE_SCATTER_ADD ||
+                                s.op == HE_INDEX_SELECT || s.op == HE_INDEX_ADD);
+        const bool is_cmp_op = (s.op >= HE_EQ && s.op <= HE_GE);
+        const bool is_arg_op = (s.op == HE_ARGMAX || s.op == HE_ARGMIN || s.op == HE_TOPK_INDICES);
+        const uint32_t dt_a = has_a ? slots[s.a].dtype : dst.dtype;
+        const uint32_t dt_b = has_b ? slots[s.b].dtype : dst.dtype;
+        const uint32_t dt_c = has_c ? slots[s.c].dtype : dst.dtype;
+
+        auto val_dtype_is = [&](auto pred) {
+            if (is_arg_op) return pred(dt_a);
+            if (is_cmp_op) return pred(dt_a) || pred(dt_b);
+            if (s.op == HE_SELECT) return pred(dst.dtype) || pred(dt_b) || pred(dt_c);
+            if (is_idx_op) return pred(dst.dtype) || pred(dt_a) || (has_c && pred(dt_c));
+            return pred(dst.dtype) || (has_a && pred(dt_a)) || (has_b && pred(dt_b)) ||
+                   (has_c && pred(dt_c));
+        };
+
+        const bool any_f64 = val_dtype_is([](uint32_t dt) { return dt == HE_DTYPE_F64; });
+        const bool any_float = val_dtype_is([](uint32_t dt) { return heme::is_float_dtype(dt); });
+        const bool any_signed = val_dtype_is([](uint32_t dt) { return heme::is_signed_int_dtype(dt); });
+        const bool any_unsigned =
+            val_dtype_is([](uint32_t dt) { return heme::is_unsigned_int_dtype(dt) || dt == HE_DTYPE_BOOL; });
+
+        if (!any_float && any_unsigned && !any_signed) {
+            return compute_exact_typed<uint64_t>(
+                slots, idx, heme::load_scalar_as_u64, heme::store_u64_as_scalar,
+                heme::apply_unary_u64, heme::apply_binary_u64, false);
+        }
+        if (!any_float && (any_signed || any_unsigned)) {
+            return compute_exact_typed<int64_t>(
+                slots, idx, heme::load_scalar_as_i64, heme::store_i64_as_scalar,
+                heme::apply_unary_i64, heme::apply_binary_i64, false);
+        }
+        if (any_f64 || is_idx_op || is_arg_op) {
+            return compute_exact_typed<double>(
+                slots, idx, heme::load_scalar_as_f64, heme::store_f64_as_scalar,
+                heme::apply_unary_f64, heme::apply_binary_f64, true);
+        }
+
+        // Native low-precision float storage path (F16/BF16/FP8): unpack to f32, run op, pack back.
         std::vector<float> tmp_a, tmp_b, tmp_c, tmp_out;
         auto unpack_in = [&](bool present, uint64_t slot_id, std::vector<float> &buf) -> const float * {
             if (!present) return nullptr;
@@ -978,12 +1859,12 @@ struct Reference {
 
 } // namespace
 
-extern "C" const HemeApi *heme_backend_v1() {
+extern "C" HEME_API_EXPORT const HemeApi *heme_backend_v1() {
     return heme::Program<Reference>::api();
 }
 
 // Test-only custom op symbol exported by libheme_reference.so for Blood FFI hook tests.
-extern "C" int heme_ref_test_custom_scale2(const HemeCustomOpArgs *args, void *) {
+extern "C" HEME_API_EXPORT int heme_ref_test_custom_scale2(const HemeCustomOpArgs *args, void *) {
     if (!args || !args->spec || !args->a || !args->out) return HE_INVALID;
     for (uint64_t i = 0; i < args->spec->count; ++i) {
         const float v = heme::load_scalar_as_f32(args->a, args->a_dtype, i);

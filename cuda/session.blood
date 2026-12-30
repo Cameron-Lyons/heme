@@ -144,10 +144,62 @@ pub fn DeviceProfileReport.to_string(r: DeviceProfileReport) -> str {
     out
 }
 
+priv fn json_escape_str(raw: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(raw) {
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            out.push(" ")
+        } else {
+            let one: [u8; 1] = [b]
+            if (try std.text.from_utf8_slice(one)) is .Ok(ch) {
+                out.push(ch)
+            }
+        }
+    }
+    out
+}
+
+/// Exports `r` as a Chrome/Perfetto Trace Event Format JSON string (`traceEvents` array with
+/// Complete `"X"` events in microseconds and nanosecond metadata in `args`).
+pub fn DeviceProfileReport.to_chrome_trace_json(r: DeviceProfileReport) -> str {
+    let out = "{\"displayTimeUnit\":\"ns\",\"traceEvents\":["
+    let cur_ns: u64 = 0
+    let emitted: u64 = 0
+    for sp in r.steps {
+        if emitted > 0 { out.push(",") }
+        let label = if sp.name is .Some(nm) {
+            "${sp.op_label} (${nm})"
+        } else {
+            sp.op_label.clone()
+        }
+        let esc_name = json_escape_str(label)
+        let ts_us = cur_ns.to_f64() / 1000.0
+        let dur_us = sp.elapsed_ns.to_f64() / 1000.0
+        let shape_json = format_device_shape(sp.shape)
+        out.push("{\"name\":\"${esc_name}\",\"cat\":\"gpu_op\",\"ph\":\"X\",\"pid\":1,\"tid\":1,\"ts\":${ts_us},\"dur\":${dur_us},\"args\":{\"node_index\":${sp.node_index},\"slot\":${sp.slot},\"shape\":${shape_json},\"elapsed_ns\":${sp.elapsed_ns}}}")
+        cur_ns += sp.elapsed_ns
+        emitted += 1
+    }
+    out.push("]}")
+    out
+}
+
 /// Owns the device buffers. The host graph may be dropped after
 /// opening the session. Close the session with `defer` at the owning scope.
 pub linear struct Session {
     priv handle: u64
+    priv path: str
+    priv device: i32
     priv plan: Plan
     priv loss: Option<heme.Node>
     priv lr_nodes: Vec<heme.Node>
@@ -225,6 +277,8 @@ pub fn Session.open_with(
     }
     Session {
         handle,
+        path: path.clone(),
+        device,
         plan,
         loss,
         lr_nodes,
@@ -285,6 +339,12 @@ pub fn Session.close(move session: Session) needs { Native } {
 
 /// Returns the active `SessionOptions` (math mode, buffer pooling, and storage dtype) for `s`.
 pub fn Session.options(s: Session) -> SessionOptions { s.options }
+
+/// Returns a clone of the native backend shared library path bound to `s`.
+pub fn Session.path(s: Session) -> str { s.path.clone() }
+
+/// Returns the device ordinal bound to `s`.
+pub fn Session.device(s: Session) -> i32 { s.device }
 
 /// Returns the native device storage dtype configured for this session.
 pub fn Session.storage_dtype(s: Session) -> DType { s.options.storage_dtype }
@@ -845,6 +905,27 @@ pub fn Session.download(
     g.set_state(move values)?
 }
 
+/// Copies a device slot directly from `src_session`'s `src_node` into `dst_session`'s mutable
+/// leaf `dst_node` via device-to-device DMA without host round-trips.
+pub fn Session.copy_slot_from(
+    mut dst_session: Session,
+    dst_node: heme.Node,
+    src_session: Session,
+    src_node: heme.Node,
+) needs { Native } fails { Error, heme.Error } {
+    let db = plan_lookup(dst_session.plan, dst_node)?
+    let sb = plan_lookup(src_session.plan, src_node)?
+    if !(db.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State)) {
+        fail heme.Error.ReadOnly
+    }
+    if db.is_virtual || sb.is_virtual { fail heme.Error.UnsupportedOp }
+    if db.numel != sb.numel || db.native_dtype != sb.native_dtype {
+        fail heme.Error.IncompatibleShapes
+    }
+    dst_session.ready = 0
+    check_status(Native.slot_copy_d2d(dst_session.handle, db.slot, src_session.handle, sb.slot))?
+}
+
 // --- Pure Device Subgraph Control-Flow Runners (`GpuCondSession`, `GpuWhileSession`, `GpuScanSession`) ---
 
 /// Executes two compiled native branch `Session`s on the same HAL device, evaluating ONLY the
@@ -910,6 +991,19 @@ priv fn eval_cond_branch(
     out
 }
 
+priv fn eval_cond_branch_typed(
+    mut sess: Session,
+    in_nodes: [heme.Node],
+    out_nodes: [heme.Node],
+    inputs: [heme.TypedTensor],
+) -> Vec<heme.TypedTensor> needs { Native } fails { Error, heme.Error } {
+    for i in 0..inputs.len() { sess.assign_typed(in_nodes[i], inputs[i])? }
+    sess.forward()?
+    let out: Vec<heme.TypedTensor> = Vec.with_capacity(out_nodes.len())
+    for n in out_nodes { out.push(sess.typed_read(n)?) }
+    out
+}
+
 /// Evaluates only the branch selected by `pred` with `inputs` and returns its output tensors.
 pub fn GpuCondSession.eval(
     mut c: GpuCondSession,
@@ -925,13 +1019,29 @@ pub fn GpuCondSession.eval(
     eval_cond_branch(mut c.false_session, c.false_inputs, c.false_outputs, inputs)?
 }
 
+/// Evaluates only the branch selected by `pred` with typed inputs, preserving native dtypes.
+pub fn GpuCondSession.eval_typed(
+    mut c: GpuCondSession,
+    pred: bool,
+    inputs: [heme.TypedTensor],
+) -> Vec<heme.TypedTensor> needs { Native } fails { Error, heme.Error } {
+    if inputs.len() != c.true_inputs.len() { fail heme.Error.IncompatibleShapes }
+    if pred {
+        c.true_count += 1
+        return eval_cond_branch_typed(mut c.true_session, c.true_inputs, c.true_outputs, inputs)?
+    }
+    c.false_count += 1
+    eval_cond_branch_typed(mut c.false_session, c.false_inputs, c.false_outputs, inputs)?
+}
+
 /// Returns `(true_eval_count, false_eval_count)` recorded across invocations of `c`.
 pub fn GpuCondSession.eval_counts(c: GpuCondSession) -> (u64, u64) {
     (c.true_count, c.false_count)
 }
 
 /// Executes compiled native condition and body `Session`s on the same HAL device with
-/// dynamic early exit up to `max_iters`.
+/// device-resident state carry (zero per-iteration GPU→host→GPU round-trips via `slot_copy_d2d`),
+/// typed I/O, and differentiable reverse-mode backward (`eval_with_grad`).
 pub linear struct GpuWhileSession {
     priv cond_session: Session
     priv cond_inputs: Vec<heme.Node>
@@ -939,6 +1049,7 @@ pub linear struct GpuWhileSession {
     priv body_session: Session
     priv body_inputs: Vec<heme.Node>
     priv body_outputs: Vec<heme.Node>
+    priv body_template: heme.Graph
     priv max_iters: u64
     priv last_iters: u64
 }
@@ -959,6 +1070,7 @@ pub fn GpuWhileSession.open(
     if cond_inputs.len() != body_inputs.len() || body_inputs.len() != body_outputs.len() {
         fail heme.Error.IncompatibleShapes
     }
+    let body_template = body_graph.clone()
     let cs = Session.open_with(cond_graph, path, device, options)?
     errdefer Session.close(move cs)
     let bs = Session.open_with(body_graph, path, device, options)?
@@ -969,6 +1081,7 @@ pub fn GpuWhileSession.open(
         body_session: bs,
         body_inputs: body_inputs.to_vec(),
         body_outputs: body_outputs.to_vec(),
+        body_template,
         max_iters,
         last_iters: 0,
     }
@@ -997,9 +1110,9 @@ priv fn while_can_fast_path(
         if !(ci.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter))
             || !(bi.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter))
             || bo.is_virtual
+            || ci.native_dtype != bi.native_dtype
+            || bi.native_dtype != bo.native_dtype
             || !is_float_cuda_dtype(ci.native_dtype)
-            || !is_float_cuda_dtype(bi.native_dtype)
-            || !is_float_cuda_dtype(bo.native_dtype)
             || !init[i].shape().eq(plan_shape(w.cond_session.plan, ci))
             || !init[i].shape().eq(plan_shape(w.body_session.plan, bi))
             || !init[i].shape().eq(plan_shape(w.body_session.plan, bo)) {
@@ -1010,6 +1123,8 @@ priv fn while_can_fast_path(
 }
 
 /// Iteratively runs the condition and body sessions starting from `init` until false or `max_iters`.
+/// State stays device-resident across iterations using `slot_copy_d2d` (reading only the 1-scalar
+/// condition predicate per step and downloading final outputs once upon termination).
 pub fn GpuWhileSession.eval(
     mut w: GpuWhileSession,
     init: [heme.Tensor],
@@ -1032,6 +1147,7 @@ pub fn GpuWhileSession.eval(
         let body_out_slots = [w.body_session.plan.nodes[nd.index()].slot for nd in w.body_outputs]
         let elems = [w.body_session.plan.nodes[nd.index()].numel for nd in w.body_outputs]
 
+        let use_d2d = true
         let bufs: Vec<Vec<f32>> = []
         let cond_scalar: [f32; 1] = [0.0]
         let iters: u64 = 0
@@ -1040,6 +1156,20 @@ pub fn GpuWhileSession.eval(
             if iters == 0 {
                 for i in 0..n {
                     check_status(Native.write(cond_h, cond_in_slots[i], init[i].data()))?
+                }
+            } else if use_d2d {
+                for i in 0..n {
+                    let rc = Native.slot_copy_d2d(cond_h, cond_in_slots[i], body_h, body_out_slots[i])
+                    if rc == STATUS_UNSUPPORTED {
+                        use_d2d = false
+                        bufs = [Vec.filled(e, 0.0f32) for e in elems]
+                        for k in 0..n {
+                            check_status(Native.read(body_h, body_out_slots[k], mut bufs[k].view_of_mut()))?
+                            check_status(Native.write(cond_h, cond_in_slots[k], bufs[k]))?
+                        }
+                        break
+                    }
+                    check_status(rc)?
                 }
             } else {
                 for i in 0..n {
@@ -1056,7 +1186,10 @@ pub fn GpuWhileSession.eval(
                 for i in 0..n {
                     check_status(Native.write(body_h, body_in_slots[i], init[i].data()))?
                 }
-                bufs = [Vec.filled(e, 0.0f32) for e in elems]
+            } else if use_d2d {
+                for i in 0..n {
+                    check_status(Native.slot_copy_d2d(body_h, body_in_slots[i], body_h, body_out_slots[i]))?
+                }
             } else {
                 for i in 0..n {
                     check_status(Native.write(body_h, body_in_slots[i], bufs[i]))?
@@ -1064,14 +1197,26 @@ pub fn GpuWhileSession.eval(
             }
             check_status(Native.forward(body_h, body_count))?
             w.body_session.ready = w.body_session.plan.nodes.len()
-            for i in 0..n {
-                check_status(Native.read(body_h, body_out_slots[i], mut bufs[i].view_of_mut()))?
+            if !use_d2d {
+                if bufs.is_empty() { bufs = [Vec.filled(e, 0.0f32) for e in elems] }
+                for i in 0..n {
+                    check_status(Native.read(body_h, body_out_slots[i], mut bufs[i].view_of_mut()))?
+                }
             }
             iters += 1
         }
         w.last_iters = iters
         if iters == 0 {
             return [t.clone() for t in init]
+        }
+        if use_d2d {
+            let out: Vec<heme.Tensor> = Vec.with_capacity(n)
+            for i in 0..n {
+                let b = Vec.filled(elems[i], 0.0f32)
+                check_status(Native.read(body_h, body_out_slots[i], mut b.view_of_mut()))?
+                out.push(heme.Tensor.from_vec(init[i].shape(), move b)?)
+            }
+            return out
         }
         let out: Vec<heme.Tensor> = Vec.with_capacity(n)
         let idx: u64 = 0
@@ -1103,13 +1248,144 @@ pub fn GpuWhileSession.eval(
     state
 }
 
+/// Evaluates `w` with typed `heme.TypedTensor` state, keeping state device-resident across
+/// iterations via `slot_copy_d2d` and preserving each state tensor's native dtype.
+pub fn GpuWhileSession.eval_typed(
+    mut w: GpuWhileSession,
+    init: [heme.TypedTensor],
+) -> Vec<heme.TypedTensor> needs { Native } fails { Error, heme.Error } {
+    if init.len() != w.body_inputs.len() { fail heme.Error.IncompatibleShapes }
+    let n = init.len()
+    if w.max_iters == 0 {
+        w.last_iters = 0
+        return [t.clone() for t in init]
+    }
+    let cond_h = w.cond_session.handle
+    let body_h = w.body_session.handle
+    let cond_in_slots = [plan_lookup(w.cond_session.plan, nd)?.slot for nd in w.cond_inputs]
+    let body_in_slots = [plan_lookup(w.body_session.plan, nd)?.slot for nd in w.body_inputs]
+    let body_out_slots = [plan_lookup(w.body_session.plan, nd)?.slot for nd in w.body_outputs]
+
+    let use_d2d = w.cond_session.cf_host.is_none() && w.body_session.cf_host.is_none()
+    let state: Vec<heme.TypedTensor> = [t.clone() for t in init]
+    let iters: u64 = 0
+    while iters < w.max_iters {
+        if iters == 0 || !use_d2d {
+            for i in 0..n { w.cond_session.assign_typed(w.cond_inputs[i], state[i])? }
+        } else {
+            w.cond_session.ready = 0
+            for i in 0..n {
+                let rc = Native.slot_copy_d2d(cond_h, cond_in_slots[i], body_h, body_out_slots[i])
+                if rc == STATUS_UNSUPPORTED {
+                    use_d2d = false
+                    for k in 0..n {
+                        state[k] = w.body_session.typed_read(w.body_outputs[k])?
+                        w.cond_session.assign_typed(w.cond_inputs[k], state[k])?
+                    }
+                    break
+                }
+                check_status(rc)?
+            }
+        }
+        w.cond_session.forward_to(w.cond_output)?
+        if w.cond_session.read(w.cond_output)?.item()? == 0.0 { break }
+        if iters == 0 || !use_d2d {
+            for i in 0..n { w.body_session.assign_typed(w.body_inputs[i], state[i])? }
+        } else {
+            w.body_session.ready = 0
+            for i in 0..n {
+                check_status(Native.slot_copy_d2d(body_h, body_in_slots[i], body_h, body_out_slots[i]))?
+            }
+        }
+        w.body_session.forward()?
+        if !use_d2d {
+            for i in 0..n { state[i] = w.body_session.typed_read(w.body_outputs[i])? }
+        }
+        iters += 1
+    }
+    w.last_iters = iters
+    if iters > 0 && use_d2d {
+        let out: Vec<heme.TypedTensor> = Vec.with_capacity(n)
+        for i in 0..n { out.push(w.body_session.typed_read(w.body_outputs[i])?) }
+        return out
+    }
+    state
+}
+
+/// Evaluates `w` starting from `init` and backpropagates upstream cotangents `grad_outputs`
+/// through all executed iterations via reverse-mode autodiff, returning `(final_outputs, grad_init)`.
+pub fn GpuWhileSession.eval_with_grad(
+    mut w: GpuWhileSession,
+    init: [heme.Tensor],
+    grad_outputs: [heme.Tensor],
+) -> (Vec<heme.Tensor>, Vec<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    let n = init.len()
+    if n != w.body_inputs.len() || grad_outputs.len() != n { fail heme.Error.IncompatibleShapes }
+    let history: Vec<Vec<heme.Tensor>> = []
+    let state: Vec<heme.Tensor> = [t.clone() for t in init]
+    let iters: u64 = 0
+    while iters < w.max_iters {
+        for i in 0..n { w.cond_session.assign(w.cond_inputs[i], state[i])? }
+        w.cond_session.forward_to(w.cond_output)?
+        if w.cond_session.read(w.cond_output)?.item()? == 0.0 { break }
+        history.push([t.clone() for t in state])
+        for i in 0..n { w.body_session.assign(w.body_inputs[i], state[i])? }
+        w.body_session.forward()?
+        for i in 0..n { state[i] = w.body_session.read(w.body_outputs[i])? }
+        iters += 1
+    }
+    w.last_iters = iters
+    let cotangents: Vec<heme.Tensor> = [g.clone() for g in grad_outputs]
+    if iters == 0 { return (move state, move cotangents) }
+
+    // Build single-step VJP graph for body: scalar = sum_i sum(body_out[i] * cotangent_in[i]).
+    let bwd_g = w.body_template.clone()
+    let cot_in_nodes: Vec<heme.Node> = Vec.with_capacity(n)
+    let scalar_acc: Option<heme.Node> = .None
+    for i in 0..n {
+        let cn = bwd_g.input(cotangents[i].clone())
+        cot_in_nodes.push(cn)
+        let term = bwd_g.sum(bwd_g.mul(w.body_outputs[i], cn)?)?
+        scalar_acc = if scalar_acc is .Some(prev) {
+            .Some(bwd_g.add(prev, term)?)
+        } else {
+            .Some(term)
+        }
+    }
+    let .Some(obj) = scalar_acc else { return (move state, move cotangents) }
+    let grads = bwd_g.backward(obj)?
+    let step_idx = iters
+    while step_idx > 0 {
+        step_idx -= 1
+        let prev_state = history[step_idx]
+        for i in 0..n {
+            bwd_g.assign(w.body_inputs[i], prev_state[i].clone())?
+            bwd_g.assign(cot_in_nodes[i], cotangents[i].clone())?
+        }
+        bwd_g.forward()?
+        let next_cot: Vec<heme.Tensor> = Vec.with_capacity(n)
+        for i in 0..n {
+            if (try grads.get(w.body_inputs[i])) is .Ok(gn) {
+                let gv = bwd_g.read(gn)?
+                next_cot.push(heme.Tensor.new(gv.shape(), gv.data().to_vec())?)
+            } else {
+                next_cot.push(heme.Tensor.zeros(prev_state[i].shape())?)
+            }
+        }
+        cotangents = move next_cot
+    }
+    (move state, move cotangents)
+}
+
 /// Returns the number of loop iterations executed during the most recent `eval` call.
 pub fn GpuWhileSession.last_iters(w: GpuWhileSession) -> u64 { w.last_iters }
 
 /// Executes a compact single-step body `Session` natively on the HAL device over slices of `xs`
-/// along `axis`, returning `(final_carry, stacked_ys)`.
+/// along `axis`, keeping the carry tensor device-resident via `slot_copy_d2d` (zero per-step
+/// carry GPU→host→GPU round-trips), with typed I/O (`eval_typed`) and BPTT (`eval_with_grad`).
 pub linear struct GpuScanSession {
     priv body_session: Session
+    priv body_template: heme.Graph
     priv carry_in: heme.Node
     priv x_in: heme.Node
     priv carry_out: heme.Node
@@ -1127,8 +1403,9 @@ pub fn GpuScanSession.open(
     device: i32,
     options: SessionOptions,
 ) -> GpuScanSession needs { Native } fails { Error, heme.Error } {
+    let body_template = body_graph.clone()
     let bs = Session.open_with(body_graph, path, device, options)?
-    GpuScanSession { body_session: bs, carry_in, x_in, carry_out, y_out }
+    GpuScanSession { body_session: bs, body_template, carry_in, x_in, carry_out, y_out }
 }
 
 /// Closes the underlying scan body session owned by `sc`.
@@ -1163,9 +1440,9 @@ priv fn scan_can_fast_path(
         || !(xi.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter))
         || co.is_virtual
         || yo.is_virtual
+        || ci.native_dtype != co.native_dtype
         || !is_float_cuda_dtype(ci.native_dtype)
         || !is_float_cuda_dtype(xi.native_dtype)
-        || !is_float_cuda_dtype(co.native_dtype)
         || !is_float_cuda_dtype(yo.native_dtype)
         || !init_carry.shape().eq(plan_shape(sc.body_session.plan, ci))
         || !init_carry.shape().eq(plan_shape(sc.body_session.plan, co))
@@ -1176,6 +1453,8 @@ priv fn scan_can_fast_path(
 }
 
 /// Scans `sc` along `axis` of `xs` starting from `init_carry`, returning `(final_carry, stacked_ys)`.
+/// Keeps the scan carry resident on device via `slot_copy_d2d` across steps (zero per-step carry
+/// host round-trips, downloading `final_carry` once at the end).
 pub fn GpuScanSession.eval(
     mut sc: GpuScanSession,
     init_carry: heme.Tensor,
@@ -1207,6 +1486,7 @@ pub fn GpuScanSession.eval(
         stacked_shape.push(steps_len)
         for d in stack_axis..y_rank { stacked_shape.push(yo_shape[d]) }
 
+        let use_d2d = true
         let carry_buf = Vec.filled(carry_elems, 0.0f32)
         let ys_flat = Vec.filled(steps_len * y_elems, 0.0f32)
         let xs_data = xs.data()
@@ -1221,6 +1501,15 @@ pub fn GpuScanSession.eval(
             sc.body_session.ready = 0
             if t == 0 {
                 check_status(Native.write(h, ci_slot, init_carry.data()))?
+            } else if use_d2d {
+                let rc = Native.slot_copy_d2d(h, ci_slot, h, co_slot)
+                if rc == STATUS_UNSUPPORTED {
+                    use_d2d = false
+                    check_status(Native.read(h, co_slot, mut carry_buf.view_of_mut()))?
+                    check_status(Native.write(h, ci_slot, carry_buf))?
+                } else {
+                    check_status(rc)?
+                }
             } else {
                 check_status(Native.write(h, ci_slot, carry_buf))?
             }
@@ -1240,7 +1529,9 @@ pub fn GpuScanSession.eval(
             }
             check_status(Native.forward(h, body_count))?
             sc.body_session.ready = sc.body_session.plan.nodes.len()
-            check_status(Native.read(h, co_slot, mut carry_buf.view_of_mut()))?
+            if !use_d2d {
+                check_status(Native.read(h, co_slot, mut carry_buf.view_of_mut()))?
+            }
             if stack_axis == 0 {
                 let y_off = t * y_elems
                 check_status(Native.read(
@@ -1257,6 +1548,11 @@ pub fn GpuScanSession.eval(
                     )
                 }
             }
+        }
+        if use_d2d && steps_len > 0 {
+            check_status(Native.read(h, co_slot, mut carry_buf.view_of_mut()))?
+        } else if steps_len == 0 {
+            let _ = std.slice.copy_from(mut carry_buf.view_of_mut(), init_carry.data())
         }
         let final_carry = heme.Tensor.from_vec(init_carry.shape(), move carry_buf)?
         let stacked = heme.Tensor.from_vec(stacked_shape, move ys_flat)?
@@ -1276,6 +1572,132 @@ pub fn GpuScanSession.eval(
     let stack_axis = if axis <= ys[0].rank() { axis } else { 0 }
     let stacked = heme.Tensor.stack(ys, stack_axis)?
     (move carry, move stacked)
+}
+
+/// Scans `sc` along axis 0 of typed `xs` starting from typed `init_carry`, keeping carry
+/// device-resident via `slot_copy_d2d` and returning `(final_carry, per_step_outputs)`.
+pub fn GpuScanSession.eval_typed(
+    mut sc: GpuScanSession,
+    init_carry: heme.TypedTensor,
+    xs: heme.TypedTensor,
+) -> (heme.TypedTensor, Vec<heme.TypedTensor>) needs { Native } fails { Error, heme.Error } {
+    let xs_shape = xs.shape()
+    if xs_shape.is_empty() { fail heme.Error.InvalidAxis { axis: 0, rank: 0 } }
+    let steps_len = xs_shape[0]
+    let x_step_shape = xs_shape[1..xs_shape.len()].to_vec()
+    let step_elems = heme.elements(x_step_shape)?
+    let dt = xs.dtype()
+    let step_bytes = DType.from_heme(dt).byte_size(step_elems)?
+    let raw_xs = xs.bytes()
+    let h = sc.body_session.handle
+    let ci_slot = plan_lookup(sc.body_session.plan, sc.carry_in)?.slot
+    let co_slot = plan_lookup(sc.body_session.plan, sc.carry_out)?.slot
+    let use_d2d = sc.body_session.cf_host.is_none()
+
+    let ys: Vec<heme.TypedTensor> = Vec.with_capacity(steps_len)
+    let cur_carry = init_carry.clone()
+    for t in 0..steps_len {
+        if t == 0 || !use_d2d {
+            sc.body_session.assign_typed(sc.carry_in, cur_carry)?
+        } else {
+            sc.body_session.ready = 0
+            let rc = Native.slot_copy_d2d(h, ci_slot, h, co_slot)
+            if rc == STATUS_UNSUPPORTED {
+                use_d2d = false
+                cur_carry = sc.body_session.typed_read(sc.carry_out)?
+                sc.body_session.assign_typed(sc.carry_in, cur_carry)?
+            } else {
+                check_status(rc)?
+            }
+        }
+        let off = t * step_bytes
+        let xt = heme.TypedTensor.from_bytes(x_step_shape, dt, raw_xs[off..off + step_bytes].to_vec())?
+        sc.body_session.assign_typed(sc.x_in, xt)?
+        sc.body_session.forward()?
+        if !use_d2d { cur_carry = sc.body_session.typed_read(sc.carry_out)? }
+        ys.push(sc.body_session.typed_read(sc.y_out)?)
+    }
+    let final_carry = if steps_len > 0 && use_d2d {
+        sc.body_session.typed_read(sc.carry_out)?
+    } else {
+        cur_carry
+    }
+    (move final_carry, move ys)
+}
+
+/// Evaluates `sc` along `axis` and runs reverse-mode BPTT given `(grad_final_carry, grad_ys)`,
+/// returning `(final_carry, stacked_ys, grad_init_carry, grad_xs)`.
+pub fn GpuScanSession.eval_with_grad(
+    mut sc: GpuScanSession,
+    init_carry: heme.Tensor,
+    xs: heme.Tensor,
+    axis: u64,
+    grad_final_carry: heme.Tensor,
+    grad_ys: heme.Tensor,
+) -> (heme.Tensor, heme.Tensor, heme.Tensor, heme.Tensor) needs { Native } fails { Error, heme.Error } {
+    let xs_shape = xs.shape()
+    if axis >= xs_shape.len() { fail heme.Error.InvalidAxis { axis, rank: xs_shape.len() } }
+    let steps_len = xs_shape[axis]
+    let carries: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
+    let x_slices: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
+    let ys: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
+
+    let carry = init_carry.clone()
+    for t in 0..steps_len {
+        let xt = xs.narrow(axis, t, 1)?.squeeze(axis)?
+        carries.push(carry.clone())
+        x_slices.push(xt.clone())
+        sc.body_session.assign(sc.carry_in, carry)?
+        sc.body_session.assign(sc.x_in, xt)?
+        sc.body_session.forward()?
+        carry = sc.body_session.read(sc.carry_out)?
+        ys.push(sc.body_session.read(sc.y_out)?)
+    }
+    let stack_axis = if axis <= ys[0].rank() { axis } else { 0 }
+    let stacked = heme.Tensor.stack(ys, stack_axis)?
+
+    let bwd_g = sc.body_template.clone()
+    let gc_in = bwd_g.input(grad_final_carry.clone())
+    let gy0 = grad_ys.narrow(stack_axis, 0, 1)?.squeeze(stack_axis)?
+    let gy_in = bwd_g.input(gy0)
+    let term_c = bwd_g.sum(bwd_g.mul(sc.carry_out, gc_in)?)?
+    let term_y = bwd_g.sum(bwd_g.mul(sc.y_out, gy_in)?)?
+    let obj = bwd_g.add(term_c, term_y)?
+    let grads = bwd_g.backward(obj)?
+
+    let cur_gc = grad_final_carry.clone()
+    let d_xs_rev: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
+    let t = steps_len
+    while t > 0 {
+        t -= 1
+        let gyt = grad_ys.narrow(stack_axis, t, 1)?.squeeze(stack_axis)?
+        bwd_g.assign(sc.carry_in, carries[t].clone())?
+        bwd_g.assign(sc.x_in, x_slices[t].clone())?
+        bwd_g.assign(gc_in, cur_gc.clone())?
+        bwd_g.assign(gy_in, gyt)?
+        bwd_g.forward()?
+        let d_xt = if (try grads.get(sc.x_in)) is .Ok(gn) {
+            let gv = bwd_g.read(gn)?
+            heme.Tensor.new(gv.shape(), gv.data().to_vec())?
+        } else {
+            heme.Tensor.zeros(x_slices[t].shape())?
+        }
+        d_xs_rev.push(move d_xt)
+        cur_gc = if (try grads.get(sc.carry_in)) is .Ok(gn) {
+            let gv = bwd_g.read(gn)?
+            heme.Tensor.new(gv.shape(), gv.data().to_vec())?
+        } else {
+            heme.Tensor.zeros(carries[t].shape())?
+        }
+    }
+    let d_xs_ordered: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
+    let k = steps_len
+    while k > 0 {
+        k -= 1
+        d_xs_ordered.push(d_xs_rev[k].clone())
+    }
+    let grad_xs = heme.Tensor.stack(d_xs_ordered, axis)?
+    (move carry, move stacked, move cur_gc, move grad_xs)
 }
 
 // --- ABI v4 Multi-Rank / Multi-Node Communicator (`Comm`) wrappers ---
@@ -1438,4 +1860,23 @@ pub fn Comm.recv(
     let slot_id = plan_lookup(session.plan, node)?.slot
     session.ready = 0
     check_status(Native.collective_p2p_recv(c.handle, session.handle, slot_id, peer_rank))?
+}
+
+/// Orders `stream` to wait for any pending asynchronous collective work on `c` / `session`.
+pub fn Comm.wait_stream(
+    c: Comm,
+    session: Session,
+    stream: GpuStream,
+) needs { Native } fails { Error } {
+    check_status(Native.collective_wait(c.handle, session.handle, stream.handle))?
+}
+
+/// Non-blocking poll returning `true` when the latest collective on `c` / `session` has finished.
+pub fn Comm.poll(
+    c: Comm,
+    session: Session,
+) -> bool needs { Native } fails { Error } {
+    let done: i32 = 0
+    check_status(Native.collective_poll(c.handle, session.handle, mut done))?
+    done != 0
 }

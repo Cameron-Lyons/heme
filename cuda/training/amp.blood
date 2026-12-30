@@ -1,9 +1,242 @@
-/// GPU automatic mixed-precision trainer (`GpuAmpTrainer`).
+/// GPU automatic mixed-precision trainer (`GpuAmpTrainer`), op-level autocast policy
+/// (`AutocastPolicy`) with FP32 master weights + low-precision compute weights, and
+/// dynamic FP8 delayed amax scaling (`Fp8DelayedScaling`).
 namespace heme.cuda
 
-/// Integrates `heme.GradScaler` dynamic loss scaling with a device `Session` (e.g. `MathMode.Fp16`
-/// or `MathMode.Bf16`), updating the scale leaf in place via `Session.set_hyperparam` without
-/// invalidating CUDA Graphs and catching `.NonFinite` overflows automatically.
+// --- 1. Autocast Policy & Dynamic FP8 Delayed Amax Scaling ---
+
+/// Op-level automatic mixed-precision policy controlling compute-weight casting,
+/// FP32 master weight preservation, and FP32 promotion of precision-sensitive ops.
+@derive(Copy, Eq, Show)
+pub struct AutocastPolicy {
+    /// Target low-precision compute dtype for matrix multiplications (`F16`, `Bf16`, `F8E4m3`, `F8E5m2`, or `F32`).
+    pub compute_dtype: DType = .F16
+    /// Keeps reductions, softmax, log-softmax, and normalization ops in FP32.
+    pub keep_norm_f32: bool = true
+    /// Keeps loss computation and gradient accumulation in FP32.
+    pub keep_loss_f32: bool = true
+    /// Keeps `.Parameter` leaves as FP32 master weights while casting compute weights to `compute_dtype`.
+    pub use_master_weights: bool = true
+}
+
+/// TransformerEngine-style delayed amax scaling tracker for FP8 (`F8E4m3` / `F8E5m2`) training.
+@derive(Eq, Show)
+pub struct Fp8DelayedScaling {
+    priv fp8_dtype: DType
+    priv amax_history: Vec<f32>
+    priv cursor: u64
+    priv margin: u32
+    priv scale: f32
+}
+
+priv fn fp8_format_max(dt: DType) -> f32 fails { heme.Error } {
+    match dt {
+        .F8E4m3 => 448.0
+        .F8E5m2 => 57344.0
+        _ => fail .InvalidHyperparameter
+    }
+}
+
+/// Creates an `Fp8DelayedScaling` tracker for `fp8_dtype` (`F8E4m3` or `F8E5m2`) with an
+/// amax history window of length `history_len >= 1` and headroom exponent `margin` (`2^margin`).
+pub fn Fp8DelayedScaling.new(
+    fp8_dtype: DType,
+    history_len: u64,
+    margin: u32,
+) -> Fp8DelayedScaling fails { heme.Error } {
+    let _ = fp8_format_max(fp8_dtype)?
+    if history_len == 0 || margin > 20 { fail .InvalidHyperparameter }
+    Fp8DelayedScaling {
+        fp8_dtype,
+        amax_history: Vec.filled(history_len, 0.0f32),
+        cursor: 0,
+        margin,
+        scale: 1.0,
+    }
+}
+
+/// Records an observed tensor absmax `amax >= 0` into the ring buffer.
+pub fn Fp8DelayedScaling.record_amax(
+    mut sc: Fp8DelayedScaling,
+    amax: f32,
+) fails { heme.Error } {
+    if !amax.is_finite() || amax < 0.0 { fail .InvalidHyperparameter }
+    sc.amax_history[sc.cursor] = amax
+    sc.cursor = (sc.cursor + 1) % sc.amax_history.len()
+}
+
+/// Recomputes and returns the delayed scale factor `fp8_max / (max_amax * 2^margin)` from history.
+pub fn Fp8DelayedScaling.update_scale(mut sc: Fp8DelayedScaling) -> f32 {
+    let peak: f32 = 0.0
+    for v in sc.amax_history {
+        if v > peak { peak = v }
+    }
+    if peak <= 0.0 {
+        sc.scale = 1.0
+        return sc.scale
+    }
+    let fmt_max: f32 = if sc.fp8_dtype == .F8E5m2 { 57344.0 } else { 448.0 }
+    let margin_div = (1u64 << sc.margin.to_u64()).to_f64()
+    let raw = (fmt_max.to_f64() / peak.to_f64()) / margin_div
+    let clamped = if raw < 1.0e-6 {
+        1.0e-6
+    } else if raw > 1.0e6 {
+        1.0e6
+    } else {
+        raw
+    }
+    sc.scale = clamped.to_f32()
+    sc.scale
+}
+
+/// Returns the current FP8 tensor scaling factor.
+pub fn Fp8DelayedScaling.current_scale(sc: Fp8DelayedScaling) -> f32 { sc.scale }
+/// Returns the inverse FP8 de-scaling factor `1.0 / current_scale()`.
+pub fn Fp8DelayedScaling.inv_scale(sc: Fp8DelayedScaling) -> f32 { 1.0 / sc.scale }
+/// Returns the target FP8 dtype (`F8E4m3` or `F8E5m2`).
+pub fn Fp8DelayedScaling.fp8_dtype(sc: Fp8DelayedScaling) -> DType { sc.fp8_dtype }
+
+/// Returns the maximum observed absmax currently stored in the history ring buffer.
+pub fn Fp8DelayedScaling.history_max(sc: Fp8DelayedScaling) -> f32 {
+    let peak: f32 = 0.0
+    for v in sc.amax_history {
+        if v > peak { peak = v }
+    }
+    peak
+}
+
+// --- 2. Op-Level Autocast Graph Transformation (FP32 Master Weights + Low-Precision Compute) ---
+
+priv fn amp_validate_policy(policy: AutocastPolicy) -> heme.DType fails { heme.Error } {
+    match policy.compute_dtype {
+        .F32 => .F32
+        .F16 => .F16
+        .Bf16 => .BF16
+        .F8E4m3 => .F8E4M3
+        .F8E5m2 => .F8E5M2
+        _ => fail .InvalidHyperparameter
+    }
+}
+
+priv fn amp_math_mode_for_policy(policy: AutocastPolicy, cur: MathMode) -> MathMode {
+    if cur != .PedanticF32 { return cur }
+    match policy.compute_dtype {
+        .F16 => .Fp16
+        .Bf16 => .Bf16
+        .F8E4m3 => .Fp8E4m3
+        .F8E5m2 => .Fp8E5m2
+        _ => cur
+    }
+}
+
+priv fn amp_autocast_rebuild(
+    g: heme.Graph,
+    policy: AutocastPolicy,
+) -> (heme.Graph, Vec<heme.Node>) fails { heme.Error } {
+    let comp_hdt = amp_validate_policy(policy)?
+    let ag = heme.Graph.new()
+    let steps = g.steps()
+    let node_map: Vec<heme.Node> = Vec.with_capacity(steps.len())
+    let cast_cache: Vec<Option<heme.Node>> = gt_none_vec(steps.len())
+    let mode_opt = g.mode_node()
+
+    for step in steps {
+        let mapped: heme.Node = match step.op {
+            .Leaf(kind) => {
+                if mode_opt is .Some(mn) && mn == step.node {
+                    ag.training_flag()
+                } else if step.dtype != .F32 {
+                    let tt = g.typed_read(step.node)?
+                    match kind {
+                        .Input => ag.typed_input(move tt)
+                        .Parameter => ag.typed_parameter(move tt)
+                        .Constant => ag.typed_constant(move tt)
+                        .Data => ag.typed_constant(move tt)
+                        .State => ag.state(tt.to_tensor())
+                    }
+                } else {
+                    let t = g.read(step.node)?.to_owned()
+                    match kind {
+                        .Input => ag.input(move t)
+                        .Data => ag.data(move t)
+                        .Parameter => ag.parameter(move t)
+                        .Constant => ag.constant(move t)
+                        .State => ag.state(move t)
+                    }
+                }
+            }
+            .Unary(x, k) => ag.unary(node_map[x.index()], k)?
+            .Binary(x, y, k) => ag.binary(node_map[x.index()], node_map[y.index()], k)?
+            .Matmul(x, y) => {
+                let mx = node_map[x.index()]
+                let my = node_map[y.index()]
+                if comp_hdt != .F32
+                    && steps[x.index()].dtype.is_floating()
+                    && steps[y.index()].dtype.is_floating()
+                {
+                    let cx = if cast_cache[x.index()] is .Some(c) {
+                        c
+                    } else {
+                        let c = ag.cast(mx, comp_hdt)?
+                        cast_cache[x.index()] = .Some(c)
+                        c
+                    }
+                    let cy = if cast_cache[y.index()] is .Some(c) {
+                        c
+                    } else {
+                        let c = ag.cast(my, comp_hdt)?
+                        cast_cache[y.index()] = .Some(c)
+                        c
+                    }
+                    ag.matmul(cx, cy)?
+                } else {
+                    ag.matmul(mx, my)?
+                }
+            }
+            .Reshape(x) => ag.reshape(node_map[x.index()], step.shape)?
+            .Broadcast(x) => ag.broadcast_to(node_map[x.index()], step.shape)?
+            .Permute(x) => ag.permute(node_map[x.index()], step.axes)?
+            .Reduce(x, kind, axis) => ag.reduce(node_map[x.index()], kind, axis)?
+            .LogSoftmax(x, axis) => ag.log_softmax(node_map[x.index()], axis)?
+            .Unfold(x, w) => ag.unfold(node_map[x.index()], w)?
+            .Fold(x, w) => ag.fold(node_map[x.index()], step.shape, w)?
+            .Unfold3d(x, w) => ag.unfold3d(node_map[x.index()], w)?
+            .Fold3d(x, w) => ag.fold3d(node_map[x.index()], step.shape, w)?
+            .Select(c, a, b) => ag.select(node_map[c.index()], node_map[a.index()], node_map[b.index()])?
+            .Gather(s, idx, axis) => ag.gather(node_map[s.index()], node_map[idx.index()], axis)?
+            .ScatterAdd(d, idx, s, axis) => {
+                ag.scatter_add(node_map[d.index()], node_map[idx.index()], node_map[s.index()], axis)?
+            }
+            .IndexSelect(s, idx, axis) => ag.index_select(node_map[s.index()], node_map[idx.index()], axis)?
+            .IndexAdd(d, idx, s, axis) => {
+                ag.index_add(node_map[d.index()], node_map[idx.index()], node_map[s.index()], axis)?
+            }
+            .Slice { x, axis, start, len, stride } => {
+                ag.slice(node_map[x.index()], axis, start, len, stride)?
+            }
+            .Concat(a, b, axis) => ag.concat([node_map[a.index()], node_map[b.index()]], axis)?
+            .Pad(x, axis, before, after, mode) => {
+                ag.pad_axis(node_map[x.index()], axis, before, after, mode)?
+            }
+            .TopKIndices(x, axis, k, order) => ag.topk_indices(node_map[x.index()], axis, k, order)?
+            .RandUniform(s, c) => ag.rand_uniform(step.shape, node_map[s.index()], node_map[c.index()])?
+            .Cast(x, dt) => ag.cast(node_map[x.index()], dt)?
+            _ => fail .UnsupportedOp
+        }
+        if g.node_name(step.node) is .Some(nm) {
+            ag.name_node(mapped, nm)?
+        }
+        node_map.push(mapped)
+    }
+    (move ag, move node_map)
+}
+
+// --- 3. GpuAmpTrainer ---
+
+/// Integrates `heme.GradScaler` dynamic loss scaling, optional op-level `AutocastPolicy`
+/// (FP32 master weights + low-precision compute weights), and optional `Fp8DelayedScaling`
+/// with a device `Session`, updating the scale leaf in place via `Session.set_hyperparam`
+/// without invalidating CUDA Graphs and catching `.NonFinite` overflows automatically.
 pub linear struct GpuAmpTrainer {
     priv session: Session
     priv scale_node: heme.Node
@@ -13,6 +246,18 @@ pub linear struct GpuAmpTrainer {
     priv accum_tick: u64
     priv applied: u64
     priv skipped: u64
+    priv policy: Option<AutocastPolicy>
+    priv node_map: Option<Vec<heme.Node>>
+    priv fp8_scaling: Option<Fp8DelayedScaling>
+    priv fp8_monitor_nodes: Vec<heme.Node>
+}
+
+priv fn amp_resolve_node(amp: GpuAmpTrainer, node: heme.Node) -> heme.Node fails { heme.Error } {
+    if amp.node_map is .Some(nmap) {
+        if node.index() >= nmap.len() { fail .ForeignNode }
+        return nmap[node.index()]
+    }
+    node
 }
 
 priv fn finish_amp_open(
@@ -20,6 +265,8 @@ priv fn finish_amp_open(
     before: u64,
     accum_steps: u64,
     scaler: heme.GradScaler,
+    policy: Option<AutocastPolicy>,
+    move node_map: Option<Vec<heme.Node>>,
     path: str,
     device: i32,
     options: SessionOptions,
@@ -35,6 +282,10 @@ priv fn finish_amp_open(
         accum_tick: 0,
         applied: 0,
         skipped: 0,
+        policy,
+        node_map,
+        fp8_scaling: .None,
+        fp8_monitor_nodes: [],
     }
 }
 
@@ -52,7 +303,51 @@ pub fn GpuAmpTrainer.open(
 ) -> GpuAmpTrainer needs { Native } fails { Error, heme.Error } {
     let before = g.steps().len()
     let _ = heme.AmpTrainer.new(mut g, loss, optimizer, config, scaler)?
-    finish_amp_open(g, before, config.accum_steps, scaler, path, device, options)?
+    finish_amp_open(g, before, config.accum_steps, scaler, .None, .None, path, device, options)?
+}
+
+/// Opens a `GpuAmpTrainer` with true op-level autocasting (`AutocastPolicy`):
+/// keeps `.Parameter` leaves as FP32 master weights, inserts low-precision `Cast` compute-weight
+/// projections for `Matmul` operations, preserves FP32 norms/softmax/losses, and maps all caller
+/// `heme.Node` handles from `g` transparently across `assign`, `read`, `forward_to`, and `download`.
+pub fn GpuAmpTrainer.open_autocast(
+    g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    scaler: heme.GradScaler,
+    policy: AutocastPolicy,
+    path: str,
+    device: i32,
+    options: SessionOptions,
+) -> GpuAmpTrainer needs { Native } fails { Error, heme.Error } {
+    let (ag, node_map) = amp_autocast_rebuild(g, policy)?
+    if loss.index() >= node_map.len() { fail heme.Error.ForeignNode }
+    let mapped_loss = node_map[loss.index()]
+    let before = ag.steps().len()
+    let _ = heme.AmpTrainer.new(mut ag, mapped_loss, optimizer, config, scaler)?
+    let eff_opts = SessionOptions {
+        math_mode: amp_math_mode_for_policy(policy, options.math_mode),
+        enable_buffer_pool: options.enable_buffer_pool,
+        storage_dtype: if policy.use_master_weights {
+            .F32
+        } else {
+            options.storage_dtype
+        },
+    }
+    let fp8_init: Option<Fp8DelayedScaling> = if policy.compute_dtype == .F8E4m3
+        || policy.compute_dtype == .F8E5m2
+    {
+        .Some(Fp8DelayedScaling.new(policy.compute_dtype, 16, 0)?)
+    } else {
+        .None
+    }
+    let amp = finish_amp_open(
+        ag, before, config.accum_steps, scaler, .Some(policy), .Some(move node_map),
+        path, device, eff_opts,
+    )?
+    amp.fp8_scaling = move fp8_init
+    amp
 }
 
 /// Configures `g` with `heme.AmpTrainer.new_groups` and opens a `GpuAmpTrainer` on `device`.
@@ -68,7 +363,7 @@ pub fn GpuAmpTrainer.open_groups(
 ) -> GpuAmpTrainer needs { Native } fails { Error, heme.Error } {
     let before = g.steps().len()
     let _ = heme.AmpTrainer.new_groups(mut g, loss, groups, config, scaler)?
-    finish_amp_open(g, before, config.accum_steps, scaler, path, device, options)?
+    finish_amp_open(g, before, config.accum_steps, scaler, .None, .None, path, device, options)?
 }
 
 /// Wraps an already-opened `Session` with an explicit scalar `.Data` `scale_node` leaf and `scaler`.
@@ -91,6 +386,10 @@ pub fn GpuAmpTrainer.from_session(
         accum_tick: 0,
         applied: 0,
         skipped: 0,
+        policy: .None,
+        node_map: .None,
+        fp8_scaling: .None,
+        fp8_monitor_nodes: [],
     }
 }
 
@@ -100,9 +399,51 @@ pub fn GpuAmpTrainer.close(move amp: GpuAmpTrainer) needs { Native } {
     Session.close(move session)
 }
 
+/// Attaches a dynamic `Fp8DelayedScaling` amax tracker to `amp`.
+pub fn GpuAmpTrainer.with_fp8_scaling(
+    mut amp: GpuAmpTrainer,
+    move scaling: Fp8DelayedScaling,
+) {
+    amp.fp8_scaling = .Some(move scaling)
+}
+
+/// Registers a graph node whose post-step absmax is automatically tracked by `Fp8DelayedScaling`.
+pub fn GpuAmpTrainer.monitor_fp8_node(
+    mut amp: GpuAmpTrainer,
+    node: heme.Node,
+) fails { heme.Error } {
+    let resolved = amp_resolve_node(amp, node)?
+    let _ = plan_lookup(amp.session.plan, resolved)?
+    amp.fp8_monitor_nodes.push(resolved)
+}
+
+/// Records an observed absmax sample into the attached `Fp8DelayedScaling` tracker.
+pub fn GpuAmpTrainer.record_fp8_amax(
+    mut amp: GpuAmpTrainer,
+    amax: f32,
+) fails { heme.Error } {
+    let .Some(sc) = move amp.fp8_scaling.take() else { fail .InvalidHyperparameter }
+    defer { amp.fp8_scaling = .Some(move sc) }
+    sc.record_amax(amax)?
+}
+
+/// Returns the current FP8 delayed scaling factor when `Fp8DelayedScaling` is configured.
+pub fn GpuAmpTrainer.fp8_scale(amp: GpuAmpTrainer) -> Option<f32> {
+    if amp.fp8_scaling is .Some(sc) { .Some(sc.current_scale()) } else { .None }
+}
+
+/// Returns a cloned copy of the attached `Fp8DelayedScaling` state, if configured.
+pub fn GpuAmpTrainer.fp8_scaling(amp: GpuAmpTrainer) -> Option<Fp8DelayedScaling> {
+    if amp.fp8_scaling is .Some(sc) { .Some(sc.clone()) } else { .None }
+}
+
+/// Returns the `AutocastPolicy` active on `amp`, or `.None` if opened without op-level autocasting.
+pub fn GpuAmpTrainer.autocast_policy(amp: GpuAmpTrainer) -> Option<AutocastPolicy> { amp.policy }
+
 /// Runs one dynamically loss-scaled training step on device.
 /// Catches `Error.NonFinite` atomically (leaving device parameters and optimizer moments unchanged),
-/// backs off `GradScaler`, updates `scale_node` via `set_hyperparam`, and increments `skipped_steps`.
+/// backs off `GradScaler`, updates `scale_node` via `set_hyperparam`, updates delayed FP8 amax
+/// scaling when attached, and increments `applied_steps` or `skipped_steps`.
 pub fn GpuAmpTrainer.step(
     mut amp: GpuAmpTrainer,
 ) -> heme.AmpStepOutcome needs { Native } fails { Error, heme.Error } {
@@ -134,6 +475,26 @@ pub fn GpuAmpTrainer.step(
                 amp.session.set_hyperparam(amp.scale_node, next_scale)?
                 amp.last_device_scale = next_scale
             }
+            if move amp.fp8_scaling.take() is .Some(sc) {
+                defer { amp.fp8_scaling = .Some(move sc) }
+                if !amp.fp8_monitor_nodes.is_empty() {
+                    let max_mnode = amp.fp8_monitor_nodes[0]
+                    for mn in amp.fp8_monitor_nodes {
+                        if mn.index() > max_mnode.index() { max_mnode = mn }
+                    }
+                    amp.session.forward_to(max_mnode)?
+                    for mnode in amp.fp8_monitor_nodes {
+                        let t = amp.session.read(mnode)?
+                        let peak: f32 = 0.0
+                        for v in t.data() {
+                            let a = v.abs()
+                            if a.is_finite() && a > peak { peak = a }
+                        }
+                        sc.record_amax(peak)?
+                    }
+                }
+                let _ = sc.update_scale()
+            }
             amp.applied += 1
         }
         return heme.AmpStepOutcome {
@@ -156,14 +517,28 @@ pub fn GpuAmpTrainer.step(
     }
 }
 
-/// Uploads `value` to leaf `node` on the underlying device session, invalidating the cached scale if `node` is `scale_node`.
+/// Uploads `value` to leaf `node` on the underlying device session.
 pub fn GpuAmpTrainer.assign(
     mut amp: GpuAmpTrainer,
     node: heme.Node,
     value: heme.Tensor,
 ) needs { Native } fails { Error, heme.Error } {
-    amp.session.assign(node, value)?
-    if node == amp.scale_node {
+    let resolved = amp_resolve_node(amp, node)?
+    amp.session.assign(resolved, value)?
+    if resolved == amp.scale_node {
+        amp.last_device_scale = std.f32.NAN
+    }
+}
+
+/// Uploads a dtype-preserving `heme.TypedTensor` to leaf `node` on the underlying device session.
+pub fn GpuAmpTrainer.assign_typed(
+    mut amp: GpuAmpTrainer,
+    node: heme.Node,
+    value: heme.TypedTensor,
+) needs { Native } fails { Error, heme.Error } {
+    let resolved = amp_resolve_node(amp, node)?
+    amp.session.assign_typed(resolved, value)?
+    if resolved == amp.scale_node {
         amp.last_device_scale = std.f32.NAN
     }
 }
@@ -174,7 +549,27 @@ pub fn GpuAmpTrainer.assign_indices(
     node: heme.Node,
     indices: heme.IndexTensor,
 ) needs { Native } fails { Error, heme.Error } {
-    amp.session.assign_indices(node, indices)?
+    let resolved = amp_resolve_node(amp, node)?
+    amp.session.assign_indices(resolved, indices)?
+}
+
+/// Updates persistent `.State` buffer `node` (e.g. BatchNorm running stats) on device.
+pub fn GpuAmpTrainer.set_buffer(
+    mut amp: GpuAmpTrainer,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let resolved = amp_resolve_node(amp, node)?
+    amp.session.set_buffer(resolved, value)?
+}
+
+/// Switches the active matrix-multiplication math mode (`Fp16`, `Bf16`, `Fp8E4m3`, `Fp8E5m2`,
+/// `Tf32`, `PedanticF32`) on the underlying device session.
+pub fn GpuAmpTrainer.set_math_mode(
+    mut amp: GpuAmpTrainer,
+    mode: MathMode,
+) needs { Native } fails { Error } {
+    amp.session.set_math_mode(mode)?
 }
 
 /// Updates all registered optimizer learning-rate leaves in place on the underlying device session.
@@ -194,14 +589,15 @@ pub fn GpuAmpTrainer.set_group_lr(
     amp.session.set_group_lr(group, lr)?
 }
 
-/// Updates scalar `.Data` hyperparameter leaf `node` in place on device, syncing `last_device_scale` when `node` is `scale_node`.
+/// Updates scalar `.Data` hyperparameter leaf `node` in place on device.
 pub fn GpuAmpTrainer.set_hyperparam(
     mut amp: GpuAmpTrainer,
     node: heme.Node,
     value: f32,
 ) needs { Native } fails { Error, heme.Error } {
-    amp.session.set_hyperparam(node, value)?
-    if node == amp.scale_node {
+    let resolved = amp_resolve_node(amp, node)?
+    amp.session.set_hyperparam(resolved, value)?
+    if resolved == amp.scale_node {
         amp.last_device_scale = value
     }
 }
@@ -226,7 +622,8 @@ pub fn GpuAmpTrainer.forward_to(
     mut amp: GpuAmpTrainer,
     output: heme.Node,
 ) needs { Native } fails { Error, heme.Error } {
-    amp.session.forward_to(output)?
+    let resolved = amp_resolve_node(amp, output)?
+    amp.session.forward_to(resolved)?
 }
 
 /// Reads the current device tensor value of `node` from the underlying session back to the host.
@@ -234,14 +631,44 @@ pub fn GpuAmpTrainer.read(
     amp: GpuAmpTrainer,
     node: heme.Node,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    amp.session.read(node)?
+    let resolved = amp_resolve_node(amp, node)?
+    amp.session.read(resolved)?
+}
+
+/// Reads `node` from the underlying device session preserving its native `DType`.
+pub fn GpuAmpTrainer.read_typed(
+    amp: GpuAmpTrainer,
+    node: heme.Node,
+) -> heme.TypedTensor needs { Native } fails { Error, heme.Error } {
+    let resolved = amp_resolve_node(amp, node)?
+    amp.session.typed_read(resolved)?
 }
 
 /// Copies all parameters and optimizer state from the underlying device session into host graph `g`.
+/// When opened via `open_autocast`, maps FP32 master parameters and buffers back onto `g`'s original nodes.
 pub fn GpuAmpTrainer.download(
     amp: GpuAmpTrainer,
     mut g: heme.Graph,
 ) needs { Native } fails { Error, heme.Error } {
+    if amp.node_map is .Some(nmap) {
+        if g.steps().len() != nmap.len() { fail heme.Error.IncompatibleCheckpoint }
+        for i in 0..nmap.len() {
+            let step_node = g.steps()[i].node
+            let step_op = g.steps()[i].op
+            match step_op {
+                .Leaf(.Parameter) => {
+                    let val = amp.session.read(nmap[i])?
+                    g.assign(step_node, move val)?
+                }
+                .Leaf(.State) => {
+                    let val = amp.session.read(nmap[i])?
+                    g.set_buffer(step_node, move val)?
+                }
+                _ => {}
+            }
+        }
+        return
+    }
     amp.session.download(mut g)?
 }
 

@@ -1,19 +1,64 @@
-/// LRU shape-cached dynamic GPU session (`DynamicSession`).
+/// LRU shape- and dtype-cached dynamic GPU session (`DynamicSession`) supporting:
+/// - Shared device weight buffers across cached shapes via `Native.slot_alias_buf` (eliminating N× VRAM duplication)
+/// - Full forward inference AND training/backward/optimizer (`train_step_with`, `set_lr`)
+/// - Dense `Tensor`, `TypedTensor`, and `IndexTensor` inputs (`DynamicInput`, `run_typed_with`, `run_mixed_with`)
+/// - Control-flow graphs (`Cond`, `WhileLoop`, `Scan`) with automatic host/device staging sync.
 namespace heme.cuda
+
+/// Heterogeneous input payload for `DynamicSession.run_mixed_with`.
+pub enum DynamicInput {
+    /// Dense FP32 `heme.Tensor` input.
+    Float(heme.Tensor)
+    /// Arbitrary dtype-preserving `heme.TypedTensor` input.
+    Typed(heme.TypedTensor)
+    /// Integer `heme.IndexTensor` (`I64`) input.
+    Indices(heme.IndexTensor)
+}
+
+priv struct DynSharedWeight {
+    priv name: str
+    priv shape: Vec<u64>
+    priv dtype: DType
+    priv heme_dtype: heme.DType
+    priv count: u64
+    priv buf_handle: u64
+}
+
+@derive(Copy)
+priv struct DynSharedBinding {
+    priv shared_idx: u64
+    priv slot_id: u64
+    priv node: heme.Node
+    priv aliased: bool
+}
 
 priv struct SessionCacheEntry {
     priv shapes: Vec<Vec<u64>>
+    priv dtypes: Vec<DType>
+    priv is_training: bool
     priv handle: u64
-    priv op_count: u64
+    priv plan: Plan
+    priv input_nodes: Vec<heme.Node>
     priv input_slots: Vec<u64>
+    priv input_dtypes: Vec<DType>
     priv output_slots: Vec<u64>
     priv output_shapes: Vec<Vec<u64>>
     priv output_elems: Vec<u64>
+    priv output_dtypes: Vec<DType>
+    priv output_heme_dtypes: Vec<heme.DType>
+    priv loss_slot: Option<u64>
+    priv lr_slots: Vec<u64>
+    priv lr_nodes: Vec<heme.Node>
+    priv cf_host: Option<heme.Graph>
+    priv cf_update_targets: Vec<heme.Node>
+    priv shared_bindings: Vec<DynSharedBinding>
+    priv weight_version: u64
     priv last_used: u64
 }
 
-/// LRU-bounded cache of compiled native device sessions keyed by input shape signatures,
-/// analogous to `heme.DynamicGraph` for variable batch sizes and sequence lengths on GPU.
+/// LRU-bounded cache of compiled native device sessions keyed by input shape and dtype signatures,
+/// with zero-copy cross-shape shared weight buffers (`Native.slot_alias_buf`), training support,
+/// typed/index inputs, and control-flow synchronization.
 /// Close with `defer DynamicSession.close(move ds)` at the owning scope.
 pub linear struct DynamicSession {
     priv max_entries: u64
@@ -23,6 +68,10 @@ pub linear struct DynamicSession {
     priv builder: Option<fn(mut heme.Graph, [heme.Node]) -> Result<Vec<heme.Node>, heme.Error>>
     priv shape_hashes: Vec<u64>
     priv entries: Vec<SessionCacheEntry>
+    priv shared_weights: Vec<DynSharedWeight>
+    priv share_named_parameters: bool
+    priv weight_version: u64
+    priv lr_override: Option<f32>
     priv hits: u64
     priv misses: u64
     priv tick: u64
@@ -41,7 +90,8 @@ pub fn DynamicSession.new(
     ds
 }
 
-/// Creates a `DynamicSession` without a stored builder, for use with `run_with` and capturing closures.
+/// Creates a `DynamicSession` without a stored builder, for use with `run_with`, `run_typed_with`,
+/// `run_mixed_with`, and `train_step_with`.
 pub fn DynamicSession.empty(
     max_entries: u64,
     path: str,
@@ -57,33 +107,145 @@ pub fn DynamicSession.empty(
         builder: .None,
         shape_hashes: [],
         entries: [],
+        shared_weights: [],
+        share_named_parameters: true,
+        weight_version: 0,
+        lr_override: .None,
         hits: 0,
         misses: 0,
         tick: 0,
     }
 }
 
-priv fn dyn_shapes_hash(inputs: [heme.Tensor]) -> u64 {
-    let h: u64 = 14_695_981_039_346_656_037u64 ^ inputs.len()
-    h = h.wrapping_mul(1_099_511_628_211u64)
-    for t in inputs {
-        let sh = t.shape()
-        h = (h ^ sh.len()).wrapping_mul(1_099_511_628_211u64)
-        for d in sh {
+/// Controls whether named `.Parameter` leaves are automatically deduplicated into a single
+/// shared device buffer across cached shapes (`true` by default).
+pub fn DynamicSession.set_share_named_parameters(mut ds: DynamicSession, enabled: bool) {
+    ds.share_named_parameters = enabled
+}
+
+priv fn dyn_find_shared(weights: [DynSharedWeight], name: str) -> Option<u64> {
+    for i in 0..weights.len() {
+        if weights[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dyn_alloc_shared_buf(
+    path: str,
+    device: i32,
+    count: u64,
+    dtype: DType,
+    raw: [u8],
+) -> u64 needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+        let handle: u64 = 0
+        check_status(Native.buf_alloc(cpath, device, count, dtype_code(dtype), mut handle))?
+        errdefer Native.buf_free(handle)
+        check_status(Native.buf_write(handle, raw))?
+        handle
+    }
+}
+
+/// Registers (or updates) a shared named `F32` weight buffer on device. Every cached shape
+/// containing a named `.Parameter` with matching `name` shares this single device allocation.
+pub fn DynamicSession.register_shared_weight(
+    mut ds: DynamicSession,
+    name: str,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let tt = heme.TypedTensor.from_tensor(value, .F32)
+    ds.register_shared_weight_typed(name, tt)?
+}
+
+/// Registers (or updates) a shared named dtype-preserving weight buffer on device.
+pub fn DynamicSession.register_shared_weight_typed(
+    mut ds: DynamicSession,
+    name: str,
+    value: heme.TypedTensor,
+) needs { Native } fails { Error, heme.Error } {
+    let h_dt = value.dtype()
+    let dt = DType.from_heme(h_dt)
+    let count = value.numel()
+    let native_dt = resolve_native_slot_dtype(dt, 0, count, ds.options.storage_dtype)
+    let raw: Vec<u8> = if native_dt == dt {
+        value.bytes().to_vec()
+    } else {
+        heme.TypedTensor.from_tensor(value.to_tensor(), native_dt.to_heme()?).bytes().to_vec()
+    }
+    if dyn_find_shared(ds.shared_weights, name) is .Some(idx) {
+        if !ds.shared_weights[idx].shape.view_of().eq(value.shape())
+            || ds.shared_weights[idx].dtype != native_dt
+        {
+            fail heme.Error.IncompatibleShapes
+        }
+        check_status(Native.buf_write(ds.shared_weights[idx].buf_handle, raw))?
+        ds.weight_version += 1
+        return
+    }
+    let bh = dyn_alloc_shared_buf(ds.path, ds.device, count, native_dt, raw)?
+    ds.shared_weights.push(DynSharedWeight {
+        name: name.clone(),
+        shape: value.shape().to_vec(),
+        dtype: native_dt,
+        heme_dtype: h_dt,
+        count,
+        buf_handle: bh,
+    })
+    ds.weight_version += 1
+}
+
+/// Reads the current device values of shared weight `name` back to host as an `F32` `heme.Tensor`.
+pub fn DynamicSession.read_shared_weight(
+    ds: DynamicSession,
+    name: str,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    ds.read_shared_weight_typed(name)?.to_tensor()
+}
+
+/// Reads the current device values of shared weight `name` preserving its `heme.DType`.
+pub fn DynamicSession.read_shared_weight_typed(
+    ds: DynamicSession,
+    name: str,
+) -> heme.TypedTensor needs { Native } fails { Error, heme.Error } {
+    let .Some(idx) = dyn_find_shared(ds.shared_weights, name) else { fail heme.Error.ForeignNode }
+    let sw = ds.shared_weights[idx]
+    let bytes = sw.dtype.byte_size(sw.count)?
+    let raw = Vec.filled(bytes, 0u8)
+    check_status(Native.buf_read(sw.buf_handle, mut raw.view_of_mut()))?
+    let native_hdt = sw.dtype.to_heme()?
+    let native_tt = heme.TypedTensor.from_bytes(sw.shape, native_hdt, move raw)?
+    if native_hdt == sw.heme_dtype { return native_tt }
+    heme.TypedTensor.from_tensor(native_tt.to_tensor(), sw.heme_dtype)
+}
+
+/// Returns the number of shared device weight buffers currently managed across cached shapes.
+pub fn DynamicSession.shared_weight_count(ds: DynamicSession) -> u64 { ds.shared_weights.len() }
+
+priv fn dyn_key_hash(shapes: [Vec<u64>], dtypes: [DType], is_training: bool) -> u64 {
+    let tag: u64 = if is_training { 0x9e37_79b9_7f4a_7c15u64 } else { 0u64 }
+    let h: u64 = (14_695_981_039_346_656_037u64 ^ shapes.len() ^ tag).wrapping_mul(1_099_511_628_211u64)
+    for i in 0..shapes.len() {
+        h = (h ^ dtype_code(dtypes[i]).to_u64()).wrapping_mul(1_099_511_628_211u64)
+        h = (h ^ shapes[i].len()).wrapping_mul(1_099_511_628_211u64)
+        for d in shapes[i] {
             h = (h ^ d).wrapping_mul(1_099_511_628_211u64)
         }
     }
     h
 }
 
-priv fn dyn_shapes_signature(inputs: [heme.Tensor]) -> Vec<Vec<u64>> {
-    [t.shape().to_vec() for t in inputs]
-}
-
-priv fn dyn_signature_matches(cached: [Vec<u64>], inputs: [heme.Tensor]) -> bool {
-    if cached.len() != inputs.len() { return false }
-    for i in 0..cached.len() {
-        if !cached[i].view_of().eq(inputs[i].shape()) { return false }
+priv fn dyn_entry_matches(
+    entry: SessionCacheEntry,
+    shapes: [Vec<u64>],
+    dtypes: [DType],
+    is_training: bool,
+) -> bool {
+    if entry.is_training != is_training || entry.shapes.len() != shapes.len() { return false }
+    for i in 0..shapes.len() {
+        if entry.dtypes[i] != dtypes[i] || !entry.shapes[i].view_of().eq(shapes[i].view_of()) {
+            return false
+        }
     }
     true
 }
@@ -91,11 +253,13 @@ priv fn dyn_signature_matches(cached: [Vec<u64>], inputs: [heme.Tensor]) -> bool
 priv fn dyn_find_entry(
     shape_hashes: [u64],
     entries: [SessionCacheEntry],
-    inputs: [heme.Tensor],
-    shape_hash: u64,
+    shapes: [Vec<u64>],
+    dtypes: [DType],
+    is_training: bool,
+    key_hash: u64,
 ) -> Option<u64> {
     for i in 0..shape_hashes.len() {
-        if shape_hashes[i] == shape_hash && dyn_signature_matches(entries[i].shapes, inputs) {
+        if shape_hashes[i] == key_hash && dyn_entry_matches(entries[i], shapes, dtypes, is_training) {
             return .Some(i)
         }
     }
@@ -114,54 +278,239 @@ priv fn dyn_evict_index(entries: [SessionCacheEntry]) -> u64 {
     victim
 }
 
-priv fn forward_and_read_outputs(
+priv fn dyn_bind_shared_weights(
+    mut ds: DynamicSession,
     handle: u64,
-    count: u64,
-    output_slots: [u64],
-    output_shapes: [Vec<u64>],
-    output_elems: [u64],
-) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    check_status(Native.forward(handle, count))?
-    let out: Vec<heme.Tensor> = Vec.with_capacity(output_slots.len())
-    for i in 0..output_slots.len() {
-        let buf = Vec.filled(output_elems[i], 0.0f32)
-        check_status(Native.read(handle, output_slots[i], mut buf.view_of_mut()))?
-        out.push(heme.Tensor.from_vec(output_shapes[i], move buf)?)
+    g: heme.Graph,
+    plan: Plan,
+    is_training: bool,
+) -> Vec<DynSharedBinding> needs { Native } fails { Error, heme.Error } {
+    let bindings: Vec<DynSharedBinding> = []
+    if !ds.share_named_parameters && ds.shared_weights.is_empty() { return bindings }
+    for b in plan.nodes {
+        if !(b.leaf is .Some(.Parameter)) || b.is_virtual { continue }
+        let .Some(name) = g.node_name(b.node) else { continue }
+        let sw_idx_opt = dyn_find_shared(ds.shared_weights, name)
+        let sw_idx = if sw_idx_opt is .Some(existing) {
+            let sw = ds.shared_weights[existing]
+            if sw.count != b.numel || sw.dtype != b.native_dtype {
+                fail heme.Error.IncompatibleShapes
+            }
+            existing
+        } else if ds.share_named_parameters {
+            let bytes = binding_byte_size(b, b.native_dtype)?
+            let raw = Vec.filled(bytes, 0u8)
+            check_status(Native.read_bytes(handle, b.slot, mut raw.view_of_mut()))?
+            let bh = dyn_alloc_shared_buf(ds.path, ds.device, b.numel, b.native_dtype, raw)?
+            let idx = ds.shared_weights.len()
+            ds.shared_weights.push(DynSharedWeight {
+                name: name.clone(),
+                shape: plan_shape(plan, b).to_vec(),
+                dtype: b.native_dtype,
+                heme_dtype: b.heme_dtype,
+                count: b.numel,
+                buf_handle: bh,
+            })
+            idx
+        } else {
+            continue
+        }
+        let sw = ds.shared_weights[sw_idx]
+        if !is_training {
+            // Zero-copy physical device buffer aliasing across cached inference shapes!
+            let rc = Native.slot_alias_buf(handle, b.slot, sw.buf_handle)
+            if rc == STATUS_OK {
+                bindings.push(DynSharedBinding {
+                    shared_idx: sw_idx,
+                    slot_id: b.slot,
+                    node: b.node,
+                    aliased: true,
+                })
+                continue
+            }
+            if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+        }
+        // Training entries (or backends without slot_alias_buf) sync with canonical shared buffer.
+        let bytes = sw.dtype.byte_size(sw.count)?
+        let raw = Vec.filled(bytes, 0u8)
+        check_status(Native.buf_read(sw.buf_handle, mut raw.view_of_mut()))?
+        check_status(Native.write_bytes(handle, b.slot, raw))?
+        bindings.push(DynSharedBinding {
+            shared_idx: sw_idx,
+            slot_id: b.slot,
+            node: b.node,
+            aliased: false,
+        })
+    }
+    bindings
+}
+
+priv fn dyn_sync_weights_in(
+    ds_weights: [DynSharedWeight],
+    mut entry: SessionCacheEntry,
+    ds_version: u64,
+) needs { Native } fails { Error, heme.Error } {
+    if entry.weight_version == ds_version { return }
+    for bind in entry.shared_bindings {
+        if bind.aliased { continue }
+        let sw = ds_weights[bind.shared_idx]
+        let bytes = sw.dtype.byte_size(sw.count)?
+        let raw = Vec.filled(bytes, 0u8)
+        check_status(Native.buf_read(sw.buf_handle, mut raw.view_of_mut()))?
+        check_status(Native.write_bytes(entry.handle, bind.slot_id, raw))?
+        if move entry.cf_host.take() is .Some(host_g) {
+            defer { entry.cf_host = .Some(move host_g) }
+            let tt = heme.TypedTensor.from_bytes(sw.shape, sw.dtype.to_heme()?, move raw)?
+            if sw.heme_dtype == .F32 {
+                host_g.assign(bind.node, tt.to_tensor())?
+            } else {
+                host_g.typed_assign(bind.node, move tt)?
+            }
+        }
+    }
+    entry.weight_version = ds_version
+}
+
+priv fn dyn_sync_weights_out(
+    ds_weights: [DynSharedWeight],
+    entry: SessionCacheEntry,
+) needs { Native } fails { Error } {
+    for bind in entry.shared_bindings {
+        let sw = ds_weights[bind.shared_idx]
+        let bytes = sw.dtype.byte_size(sw.count)?
+        let raw = Vec.filled(bytes, 0u8)
+        check_status(Native.read_bytes(entry.handle, bind.slot_id, mut raw.view_of_mut()))?
+        check_status(Native.buf_write(sw.buf_handle, raw))?
+    }
+}
+
+priv fn dyn_sync_cf_entry(mut entry: SessionCacheEntry) needs { Native } fails { Error, heme.Error } {
+    if entry.plan.cf_entries.is_empty() { return }
+    let .Some(host_g) = move entry.cf_host.take() else { return }
+    defer { entry.cf_host = .Some(move host_g) }
+    let (f32_w, byte_w) = sync_cf_eval_host(entry.plan.cf_entries, mut host_g, entry.plan.nodes.len())?
+    sync_cf_write_device(entry.handle, f32_w, byte_w)?
+}
+
+priv fn dyn_write_inputs(
+    mut entry: SessionCacheEntry,
+    inputs: [DynamicInput],
+) needs { Native } fails { Error, heme.Error } {
+    for i in 0..inputs.len() {
+        let sl = entry.input_slots[i]
+        let node = entry.input_nodes[i]
+        match inputs[i] {
+            .Float(t) => {
+                check_status(Native.write(entry.handle, sl, t.data()))?
+                if move entry.cf_host.take() is .Some(host_g) {
+                    defer { entry.cf_host = .Some(move host_g) }
+                    host_g.assign(node, t.clone())?
+                }
+            }
+            .Typed(tt) => {
+                let dt = DType.from_heme(tt.dtype())
+                if dt == .F32 && is_float_cuda_dtype(entry.input_dtypes[i]) {
+                    check_status(Native.write(entry.handle, sl, tt.to_tensor().data()))?
+                } else {
+                    check_status(Native.write_bytes(entry.handle, sl, tt.bytes()))?
+                }
+                if move entry.cf_host.take() is .Some(host_g) {
+                    defer { entry.cf_host = .Some(move host_g) }
+                    if tt.dtype() == .F32 {
+                        host_g.assign(node, tt.to_tensor())?
+                    } else {
+                        host_g.typed_assign(node, tt.clone())?
+                    }
+                }
+            }
+            .Indices(idx) => {
+                let raw = gt_i64_to_le_bytes(idx.data())
+                check_status(Native.write_bytes(entry.handle, sl, raw))?
+                if move entry.cf_host.take() is .Some(host_g) {
+                    defer { entry.cf_host = .Some(move host_g) }
+                    host_g.assign_indices(node, idx)?
+                }
+            }
+        }
+    }
+}
+
+priv fn dyn_read_outputs_typed(
+    entry: SessionCacheEntry,
+) -> Vec<heme.TypedTensor> needs { Native } fails { Error, heme.Error } {
+    let out: Vec<heme.TypedTensor> = Vec.with_capacity(entry.output_slots.len())
+    for i in 0..entry.output_slots.len() {
+        let dt = entry.output_dtypes[i]
+        let h_dt = entry.output_heme_dtypes[i]
+        if h_dt == .F32 && is_float_cuda_dtype(dt) {
+            let buf = Vec.filled(entry.output_elems[i], 0.0f32)
+            check_status(Native.read(entry.handle, entry.output_slots[i], mut buf.view_of_mut()))?
+            let t = heme.Tensor.from_vec(entry.output_shapes[i], move buf)?
+            out.push(heme.TypedTensor.from_tensor(t, .F32))
+        } else {
+            let bytes = dt.byte_size(entry.output_elems[i])?
+            let raw = Vec.filled(bytes, 0u8)
+            check_status(Native.read_bytes(entry.handle, entry.output_slots[i], mut raw.view_of_mut()))?
+            out.push(heme.TypedTensor.from_bytes(entry.output_shapes[i], h_dt, move raw)?)
+        }
     }
     out
 }
 
-priv fn run_cached_session_entry(
-    entry: SessionCacheEntry,
-    inputs: [heme.Tensor],
-) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    for i in 0..inputs.len() {
-        check_status(Native.write(entry.handle, entry.input_slots[i], inputs[i].data()))?
+priv fn dyn_insert_entry(
+    mut ds: DynamicSession,
+    key_hash: u64,
+    move entry: SessionCacheEntry,
+) needs { Native } {
+    if ds.entries.len() < ds.max_entries {
+        ds.shape_hashes.push(key_hash)
+        ds.entries.push(move entry)
+    } else {
+        let victim = dyn_evict_index(ds.entries)
+        Native.close(ds.entries[victim].handle)
+        ds.shape_hashes[victim] = key_hash
+        ds.entries[victim] = move entry
     }
-    forward_and_read_outputs(
-        entry.handle, entry.op_count, entry.output_slots, entry.output_shapes, entry.output_elems,
-    )?
 }
 
-/// Evaluates `inputs` on the cached native device session matching their shape signature,
-/// or traces, compiles, and caches a new device session via `builder` on a miss.
-pub fn DynamicSession.run_with(
+/// Evaluates mixed (`Float` / `Typed` / `Indices`) `inputs` on the cached native device session
+/// matching their shape+dtype signature, sharing named parameter buffers across shapes and
+/// synchronizing control-flow graphs automatically.
+pub fn DynamicSession.run_mixed_with(
     mut ds: DynamicSession,
-    inputs: [heme.Tensor],
+    inputs: [DynamicInput],
     builder: (mut heme.Graph, [heme.Node]) -> Vec<heme.Node> fails E,
-) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error, E } {
-    let shape_hash = dyn_shapes_hash(inputs)
-    if dyn_find_entry(ds.shape_hashes, ds.entries, inputs, shape_hash) is .Some(idx) {
+) -> Vec<heme.TypedTensor> needs { Native } fails { Error, heme.Error, E } {
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(inputs.len())
+    let dtypes: Vec<DType> = Vec.with_capacity(inputs.len())
+    for inp in inputs {
+        match inp {
+            .Float(t) => { shapes.push(t.shape().to_vec()); dtypes.push(.F32) }
+            .Typed(tt) => { shapes.push(tt.shape().to_vec()); dtypes.push(DType.from_heme(tt.dtype())) }
+            .Indices(idx) => { shapes.push(idx.shape().to_vec()); dtypes.push(.I64) }
+        }
+    }
+    let key_hash = dyn_key_hash(shapes, dtypes, false)
+    if dyn_find_entry(ds.shape_hashes, ds.entries, shapes, dtypes, false, key_hash) is .Some(idx) {
         ds.hits += 1
         ds.tick += 1
         ds.entries[idx].last_used = ds.tick
-        return run_cached_session_entry(ds.entries[idx], inputs)?
+        dyn_sync_weights_in(ds.shared_weights, mut ds.entries[idx], ds.weight_version)?
+        dyn_write_inputs(mut ds.entries[idx], inputs)?
+        dyn_sync_cf_entry(mut ds.entries[idx])?
+        check_status(Native.forward(ds.entries[idx].handle, ds.entries[idx].plan.count))?
+        return dyn_read_outputs_typed(ds.entries[idx])?
     }
 
     let g = heme.Graph.new()
     let input_nodes: Vec<heme.Node> = Vec.with_capacity(inputs.len())
-    for t in inputs {
-        input_nodes.push(g.input(t.clone()))
+    for inp in inputs {
+        let n = match inp {
+            .Float(t) => g.input(t.clone())
+            .Typed(tt) => if tt.dtype() == .F32 { g.input(tt.to_tensor()) } else { g.typed_input(tt.clone()) }
+            .Indices(idx) => g.index_input(idx)?
+        }
+        input_nodes.push(n)
     }
     let output_nodes = builder(mut g, input_nodes)?
     let sink_outputs: Vec<heme.Node> = Vec.with_capacity(output_nodes.len())
@@ -179,39 +528,72 @@ pub fn DynamicSession.run_with(
         }
     }
 
-    let (handle, plan) = open_and_configure_direct(g, ds.path, ds.device, ds.options, false)?
+    let (handle, plan) = open_and_configure_direct(g, ds.path, ds.device, ds.options, true)?
     errdefer Native.close(handle)
 
+    let shared_bindings = dyn_bind_shared_weights(mut ds, handle, g, plan, false)?
     let input_slots = [slot(plan, n) for n in input_nodes]
+    let input_dtypes = [plan.nodes[n.index()].native_dtype for n in input_nodes]
     let output_slots = [slot(plan, n) for n in sink_outputs]
     let output_shapes = [plan_shape(plan, plan.nodes[n.index()]).to_vec() for n in sink_outputs]
     let output_elems = [plan.nodes[n.index()].numel for n in sink_outputs]
-    let out = forward_and_read_outputs(
-        handle, plan.count, output_slots, output_shapes, output_elems,
-    )?
+    let output_dtypes = [plan.nodes[n.index()].native_dtype for n in sink_outputs]
+    let output_heme_dtypes = [plan.nodes[n.index()].heme_dtype for n in sink_outputs]
+    let has_cf = !plan.cf_entries.is_empty()
+    let cf_host: Option<heme.Graph> = if has_cf { .Some(g.clone()) } else { .None }
 
     ds.misses += 1
     ds.tick += 1
     let entry = SessionCacheEntry {
-        shapes: dyn_shapes_signature(inputs),
+        shapes,
+        dtypes,
+        is_training: false,
         handle,
-        op_count: plan.count,
+        plan,
+        input_nodes,
         input_slots,
+        input_dtypes,
         output_slots,
         output_shapes,
         output_elems,
+        output_dtypes,
+        output_heme_dtypes,
+        loss_slot: .None,
+        lr_slots: [],
+        lr_nodes: [],
+        cf_host,
+        cf_update_targets: [],
+        shared_bindings,
+        weight_version: ds.weight_version,
         last_used: ds.tick,
     }
-    if ds.entries.len() < ds.max_entries {
-        ds.shape_hashes.push(shape_hash)
-        ds.entries.push(move entry)
-    } else {
-        let victim = dyn_evict_index(ds.entries)
-        Native.close(ds.entries[victim].handle)
-        ds.shape_hashes[victim] = shape_hash
-        ds.entries[victim] = move entry
-    }
+    dyn_sync_cf_entry(mut entry)?
+    check_status(Native.forward(entry.handle, entry.plan.count))?
+    let out = dyn_read_outputs_typed(entry)?
+    dyn_insert_entry(mut ds, key_hash, move entry)
     out
+}
+
+/// Evaluates `heme.TypedTensor` inputs on the cached native device session matching their shapes and dtypes.
+pub fn DynamicSession.run_typed_with(
+    mut ds: DynamicSession,
+    inputs: [heme.TypedTensor],
+    builder: (mut heme.Graph, [heme.Node]) -> Vec<heme.Node> fails E,
+) -> Vec<heme.TypedTensor> needs { Native } fails { Error, heme.Error, E } {
+    let mixed: Vec<DynamicInput> = [DynamicInput.Typed(t.clone()) for t in inputs]
+    ds.run_mixed_with(mixed, builder)?
+}
+
+/// Evaluates `inputs` on the cached native device session matching their shape signature,
+/// or traces, compiles, and caches a new device session via `builder` on a miss.
+pub fn DynamicSession.run_with(
+    mut ds: DynamicSession,
+    inputs: [heme.Tensor],
+    builder: (mut heme.Graph, [heme.Node]) -> Vec<heme.Node> fails E,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error, E } {
+    let mixed: Vec<DynamicInput> = [DynamicInput.Float(t.clone()) for t in inputs]
+    let typed_outs = ds.run_mixed_with(mixed, builder)?
+    [t.to_tensor() for t in typed_outs]
 }
 
 /// Evaluates `inputs` using the builder supplied to `DynamicSession.new`.
@@ -228,9 +610,146 @@ pub fn DynamicSession.run(
     }?
 }
 
-/// Returns the cumulative number of `run` / `run_with` calls served from an existing cached device session.
+/// Executes one training step (forward + backward + optimizer update) on a shape-cached device
+/// session built by `builder` (which configures `g.minimize(...)` and returns the scalar loss node).
+/// Named `.Parameter` leaves are synchronized through shared device buffers across all cached shapes.
+pub fn DynamicSession.train_step_with(
+    mut ds: DynamicSession,
+    inputs: [DynamicInput],
+    builder: (mut heme.Graph, [heme.Node]) -> heme.Node fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(inputs.len())
+    let dtypes: Vec<DType> = Vec.with_capacity(inputs.len())
+    for inp in inputs {
+        match inp {
+            .Float(t) => { shapes.push(t.shape().to_vec()); dtypes.push(.F32) }
+            .Typed(tt) => { shapes.push(tt.shape().to_vec()); dtypes.push(DType.from_heme(tt.dtype())) }
+            .Indices(idx) => { shapes.push(idx.shape().to_vec()); dtypes.push(.I64) }
+        }
+    }
+    let key_hash = dyn_key_hash(shapes, dtypes, true)
+    if dyn_find_entry(ds.shape_hashes, ds.entries, shapes, dtypes, true, key_hash) is .Some(idx) {
+        ds.hits += 1
+        ds.tick += 1
+        ds.entries[idx].last_used = ds.tick
+        dyn_sync_weights_in(ds.shared_weights, mut ds.entries[idx], ds.weight_version)?
+        dyn_write_inputs(mut ds.entries[idx], inputs)?
+        dyn_sync_cf_entry(mut ds.entries[idx])?
+        let .Some(lslot) = ds.entries[idx].loss_slot else { fail heme.Error.NoOptimizer }
+        let loss: f32 = 0.0
+        check_status(Native.train(ds.entries[idx].handle, lslot, mut loss))?
+        if move ds.entries[idx].cf_host.take() is .Some(host_g) {
+            defer { ds.entries[idx].cf_host = .Some(move host_g) }
+            sync_cf_updates_host(
+                ds.entries[idx].handle, ds.entries[idx].plan,
+                ds.entries[idx].cf_update_targets, mut host_g,
+            )?
+        }
+        if !ds.entries[idx].shared_bindings.is_empty() {
+            dyn_sync_weights_out(ds.shared_weights, ds.entries[idx])?
+            ds.weight_version += 1
+            ds.entries[idx].weight_version = ds.weight_version
+        }
+        return loss
+    }
+
+    let g = heme.Graph.new()
+    let input_nodes: Vec<heme.Node> = Vec.with_capacity(inputs.len())
+    for inp in inputs {
+        let n = match inp {
+            .Float(t) => g.input(t.clone())
+            .Typed(tt) => if tt.dtype() == .F32 { g.input(tt.to_tensor()) } else { g.typed_input(tt.clone()) }
+            .Indices(idx) => g.index_input(idx)?
+        }
+        input_nodes.push(n)
+    }
+    let loss_node = builder(mut g, input_nodes)?
+    let obj = (try g.objective()).ok() ?? loss_node
+    let lr_nodes = g.lr_nodes().to_vec()
+    if ds.lr_override is .Some(lr) && !lr_nodes.is_empty() {
+        g.set_lr(lr)?
+    }
+
+    let (handle, plan) = open_and_configure_direct(g, ds.path, ds.device, ds.options, true)?
+    errdefer Native.close(handle)
+
+    let shared_bindings = dyn_bind_shared_weights(mut ds, handle, g, plan, true)?
+    let input_slots = [slot(plan, n) for n in input_nodes]
+    let input_dtypes = [plan.nodes[n.index()].native_dtype for n in input_nodes]
+    let loss_slot = slot(plan, obj)
+    let lr_slots = [slot(plan, n) for n in lr_nodes]
+    let has_cf = !plan.cf_entries.is_empty()
+    let cf_host: Option<heme.Graph> = if has_cf { .Some(g.clone()) } else { .None }
+    let cf_update_targets: Vec<heme.Node> = if has_cf {
+        [u.target for u in g.updates()]
+    } else {
+        []
+    }
+
+    ds.misses += 1
+    ds.tick += 1
+    let entry = SessionCacheEntry {
+        shapes,
+        dtypes,
+        is_training: true,
+        handle,
+        plan,
+        input_nodes,
+        input_slots,
+        input_dtypes,
+        output_slots: [],
+        output_shapes: [],
+        output_elems: [],
+        output_dtypes: [],
+        output_heme_dtypes: [],
+        loss_slot: .Some(loss_slot),
+        lr_slots,
+        lr_nodes,
+        cf_host,
+        cf_update_targets,
+        shared_bindings,
+        weight_version: ds.weight_version,
+        last_used: ds.tick,
+    }
+    dyn_sync_cf_entry(mut entry)?
+    let loss: f32 = 0.0
+    check_status(Native.train(entry.handle, loss_slot, mut loss))?
+    if move entry.cf_host.take() is .Some(host_g) {
+        defer { entry.cf_host = .Some(move host_g) }
+        sync_cf_updates_host(entry.handle, entry.plan, entry.cf_update_targets, mut host_g)?
+    }
+    if !entry.shared_bindings.is_empty() {
+        dyn_sync_weights_out(ds.shared_weights, entry)?
+        ds.weight_version += 1
+        entry.weight_version = ds.weight_version
+    }
+    dyn_insert_entry(mut ds, key_hash, move entry)
+    loss
+}
+
+/// Updates the learning rate across all cached training entries and future cache misses.
+pub fn DynamicSession.set_lr(
+    mut ds: DynamicSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    validate_lr(lr)?
+    ds.lr_override = .Some(lr)
+    let scalar: [f32; 1] = [lr]
+    for i in 0..ds.entries.len() {
+        if !ds.entries[i].is_training { continue }
+        for sl in ds.entries[i].lr_slots {
+            check_status(Native.write(ds.entries[i].handle, sl, scalar))?
+        }
+        if move ds.entries[i].cf_host.take() is .Some(host_g) {
+            defer { ds.entries[i].cf_host = .Some(move host_g) }
+            if !ds.entries[i].lr_nodes.is_empty() { host_g.set_lr(lr)? }
+        }
+    }
+}
+
+/// Returns the cumulative number of `run` / `run_with` / `train_step_with` cache hits.
 pub fn DynamicSession.cache_hits(ds: DynamicSession) -> u64 { ds.hits }
-/// Returns the cumulative number of shape signatures that required tracing and compiling a new device session.
+/// Returns the cumulative number of shape/dtype signatures that compiled a new device session.
 pub fn DynamicSession.cache_misses(ds: DynamicSession) -> u64 { ds.misses }
 /// Returns the maximum number of compiled shape-specialized device sessions retained in the LRU cache.
 pub fn DynamicSession.max_entries(ds: DynamicSession) -> u64 { ds.max_entries }
@@ -254,15 +773,16 @@ pub fn DynamicSession.cached_shapes(ds: DynamicSession) -> Vec<Vec<Vec<u64>>> {
     out
 }
 
-/// Closes and evicts all cached device sessions while preserving hit/miss counters.
+/// Closes and evicts all cached device sessions while preserving shared weights and hit/miss counters.
 pub fn DynamicSession.clear(mut ds: DynamicSession) needs { Native } {
     for entry in ds.entries { Native.close(entry.handle) }
     ds.shape_hashes.clear()
     ds.entries.clear()
 }
 
-/// Closes all cached device sessions and consumes `ds`.
+/// Closes all cached device sessions, frees shared device weight buffers, and consumes `ds`.
 pub fn DynamicSession.close(move ds: DynamicSession) needs { Native } {
-    let DynamicSession { entries, .. } = ds
+    let DynamicSession { entries, shared_weights, .. } = ds
     for entry in entries { Native.close(entry.handle) }
+    for sw in shared_weights { Native.buf_free(sw.buf_handle) }
 }

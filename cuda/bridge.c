@@ -57,12 +57,57 @@ typedef struct PluginLib {
     struct PluginLib *next;
 } PluginLib;
 
-typedef struct {
+typedef struct BufHandle {
+    BridgeLibHandle library;
+    bool owned_library;
+    const HemeApi *api;
+    void *buf;
+    int32_t device;
+    uint64_t refcount;
+    struct BufHandle *prev;
+    struct BufHandle *next;
+} BufHandle;
+
+typedef struct AliasedBufNode {
+    uint64_t slot;
+    BufHandle *buf;
+    struct AliasedBufNode *next;
+} AliasedBufNode;
+
+typedef struct PinnedHandle {
+    BridgeLibHandle library;
+    bool owned_library;
+    const HemeApi *api;
+    void *ptr;
+    size_t byte_len;
+    struct PinnedHandle *prev;
+    struct PinnedHandle *next;
+} PinnedHandle;
+
+typedef struct BridgeDlManagedTensor {
+    void *data;
+    int32_t device_type;
+    int32_t device_id;
+    int32_t ndim;
+    uint8_t dt_code;
+    uint8_t dt_bits;
+    uint16_t dt_lanes;
+    int64_t *shape;
+    int64_t *strides;
+    uint64_t byte_offset;
+    void *manager_ctx;
+    void (*deleter)(struct BridgeDlManagedTensor *self);
+} BridgeDlManagedTensor;
+
+typedef struct Session {
     BridgeLibHandle library;
     bool owned_library;
     const HemeApi *api;
     void *context;
     PluginLib *plugins;
+    AliasedBufNode *aliased_bufs;
+    struct Session *prev;
+    struct Session *next;
     char path[];
 } Session;
 
@@ -81,6 +126,9 @@ typedef struct {
 
 static CachedLib g_lib_cache[HEME_LIB_CACHE_MAX];
 static size_t g_lib_cache_count = 0;
+static Session *g_live_sessions = NULL;
+static BufHandle *g_live_bufs = NULL;
+static PinnedHandle *g_live_pinned = NULL;
 
 #ifdef _WIN32
 static volatile LONG g_lib_cache_lock = 0;
@@ -107,10 +155,73 @@ static void lib_cache_unlock(void) {
 }
 #endif
 
+static void buf_handle_release(BufHandle *bh) {
+    if (!bh) return;
+    bool should_free = false;
+    lib_cache_lock();
+    if (bh->refcount > 0) {
+        --bh->refcount;
+        if (bh->refcount == 0) {
+            if (bh->prev) bh->prev->next = bh->next;
+            else g_live_bufs = bh->next;
+            if (bh->next) bh->next->prev = bh->prev;
+            bh->prev = NULL;
+            bh->next = NULL;
+            should_free = true;
+        }
+    }
+    lib_cache_unlock();
+    if (should_free) {
+        if (bh->api && bh->api->buf_free && bh->buf) bh->api->buf_free(bh->buf);
+        if (bh->owned_library && bh->library) bridge_lib_close(bh->library);
+        free(bh);
+    }
+}
+
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((destructor))
 static void bridge_lib_cache_cleanup(void) {
     lib_cache_lock();
+    Session *sess = g_live_sessions;
+    g_live_sessions = NULL;
+    while (sess) {
+        Session *next = sess->next;
+        if (sess->api && sess->api->close && sess->context) sess->api->close(sess->context);
+        AliasedBufNode *ab = sess->aliased_bufs;
+        while (ab) {
+            AliasedBufNode *ab_next = ab->next;
+            free(ab);
+            ab = ab_next;
+        }
+        PluginLib *pl = sess->plugins;
+        while (pl) {
+            PluginLib *pl_next = pl->next;
+            if (pl->library) bridge_lib_close(pl->library);
+            free(pl);
+            pl = pl_next;
+        }
+        if (sess->owned_library && sess->library) bridge_lib_close(sess->library);
+        free(sess);
+        sess = next;
+    }
+    BufHandle *bh = g_live_bufs;
+    g_live_bufs = NULL;
+    while (bh) {
+        BufHandle *next = bh->next;
+        if (bh->api && bh->api->buf_free && bh->buf) bh->api->buf_free(bh->buf);
+        if (bh->owned_library && bh->library) bridge_lib_close(bh->library);
+        free(bh);
+        bh = next;
+    }
+    PinnedHandle *ph = g_live_pinned;
+    g_live_pinned = NULL;
+    while (ph) {
+        PinnedHandle *next = ph->next;
+        if (ph->api && ph->api->host_free_pinned && ph->ptr) ph->api->host_free_pinned(ph->ptr);
+        if (ph->owned_library && ph->library) bridge_lib_close(ph->library);
+        free(ph);
+        ph = next;
+    }
     for (size_t i = 0; i < g_lib_cache_count; ++i) {
         if (g_lib_cache[i].library) bridge_lib_close(g_lib_cache[i].library);
         free(g_lib_cache[i].path);
@@ -251,6 +362,9 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
     s->api = api;
     s->context = NULL;
     s->plugins = NULL;
+    s->aliased_bufs = NULL;
+    s->prev = NULL;
+    s->next = NULL;
     memcpy(s->path, path, path_len);
     status = api->open(device, count, &s->context);
     if (status != HE_OK) {
@@ -258,6 +372,11 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
         if (owned_lib) bridge_lib_close(lib);
         return status;
     }
+    lib_cache_lock();
+    s->next = g_live_sessions;
+    if (g_live_sessions) g_live_sessions->prev = s;
+    g_live_sessions = s;
+    lib_cache_unlock();
     *handle = (uintptr_t)s;
     return HE_OK;
 }
@@ -265,7 +384,21 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
 void heme_close(uint64_t handle) {
     Session *s = (Session *)(uintptr_t)handle;
     if (!s) return;
+    lib_cache_lock();
+    if (s->prev) s->prev->next = s->next;
+    else if (g_live_sessions == s) g_live_sessions = s->next;
+    if (s->next) s->next->prev = s->prev;
+    s->prev = NULL;
+    s->next = NULL;
+    lib_cache_unlock();
     s->api->close(s->context);
+    AliasedBufNode *ab = s->aliased_bufs;
+    while (ab) {
+        AliasedBufNode *next = ab->next;
+        buf_handle_release(ab->buf);
+        free(ab);
+        ab = next;
+    }
     PluginLib *pl = s->plugins;
     while (pl) {
         PluginLib *next = pl->next;
@@ -659,4 +792,417 @@ int heme_collective_p2p_recv(uint64_t comm_handle, uint64_t handle, uint64_t slo
     int status = resolve_comm_arg(comm_handle, s->api, &comm);
     if (status != HE_OK) return status;
     return s->api->collective_p2p_recv(comm, s->context, slot, peer_rank);
+}
+
+// --- ABI v4 Optional Trailing Extensions (Streams, Events, Async, Persistent Buffers, DLPack, IPC) ---
+
+int heme_stream_create(uint64_t handle, uint64_t *stream_out) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api || !stream_out) return HE_INVALID;
+    if (!s->api->stream_create) return HE_UNSUPPORTED;
+    void *st = NULL;
+    int rc = s->api->stream_create(s->context, &st);
+    if (rc != HE_OK) return rc;
+    *stream_out = (uint64_t)(uintptr_t)st;
+    return HE_OK;
+}
+
+int heme_stream_destroy(uint64_t handle, uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->stream_destroy) return HE_UNSUPPORTED;
+    return s->api->stream_destroy(s->context, (void *)(uintptr_t)stream_handle);
+}
+
+int heme_stream_sync(uint64_t handle, uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->stream_sync) return HE_UNSUPPORTED;
+    return s->api->stream_sync(s->context, (void *)(uintptr_t)stream_handle);
+}
+
+int heme_event_create(uint64_t handle, uint64_t *event_out) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api || !event_out) return HE_INVALID;
+    if (!s->api->event_create) return HE_UNSUPPORTED;
+    void *ev = NULL;
+    int rc = s->api->event_create(s->context, &ev);
+    if (rc != HE_OK) return rc;
+    *event_out = (uint64_t)(uintptr_t)ev;
+    return HE_OK;
+}
+
+int heme_event_destroy(uint64_t handle, uint64_t event_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->event_destroy) return HE_UNSUPPORTED;
+    return s->api->event_destroy(s->context, (void *)(uintptr_t)event_handle);
+}
+
+int heme_event_record(uint64_t handle, uint64_t event_handle, uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->event_record) return HE_UNSUPPORTED;
+    return s->api->event_record(s->context, (void *)(uintptr_t)event_handle,
+                                (void *)(uintptr_t)stream_handle);
+}
+
+int heme_event_wait(uint64_t handle, uint64_t stream_handle, uint64_t event_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->event_wait) return HE_UNSUPPORTED;
+    return s->api->event_wait(s->context, (void *)(uintptr_t)stream_handle,
+                              (void *)(uintptr_t)event_handle);
+}
+
+int heme_forward_async(uint64_t handle, uint64_t count, uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->forward_async) return HE_UNSUPPORTED;
+    return s->api->forward_async(s->context, count, (void *)(uintptr_t)stream_handle);
+}
+
+int heme_train_async(uint64_t handle, uint64_t objective, uint64_t stream_handle, float *loss_out) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api || !loss_out) return HE_INVALID;
+    if (!s->api->train_async) return HE_UNSUPPORTED;
+    return s->api->train_async(s->context, objective, (void *)(uintptr_t)stream_handle, loss_out);
+}
+
+int heme_write_async(uint64_t handle, uint64_t slot, const uint8_t *data, size_t byte_len,
+                     uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->write_async) return HE_UNSUPPORTED;
+    return s->api->write_async(s->context, slot, data, byte_len, (void *)(uintptr_t)stream_handle);
+}
+
+int heme_read_async(uint64_t handle, uint64_t slot, uint8_t *data, size_t byte_len,
+                    uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->read_async) return HE_UNSUPPORTED;
+    return s->api->read_async(s->context, slot, data, byte_len, (void *)(uintptr_t)stream_handle);
+}
+
+int heme_collective_wait(uint64_t comm_handle, uint64_t handle, uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api) return HE_INVALID;
+    if (!s->api->collective_wait) return HE_UNSUPPORTED;
+    void *comm = NULL;
+    int status = resolve_comm_arg(comm_handle, s->api, &comm);
+    if (status != HE_OK) return status;
+    return s->api->collective_wait(comm, s->context, (void *)(uintptr_t)stream_handle);
+}
+
+int heme_collective_poll(uint64_t comm_handle, uint64_t handle, int32_t *done_out) {
+    Session *s = (Session *)(uintptr_t)handle;
+    if (!s || !s->api || !done_out) return HE_INVALID;
+    if (!s->api->collective_poll) return HE_UNSUPPORTED;
+    void *comm = NULL;
+    int status = resolve_comm_arg(comm_handle, s->api, &comm);
+    if (status != HE_OK) return status;
+    return s->api->collective_poll(comm, s->context, done_out);
+}
+
+static int wrap_native_buf(BridgeLibHandle lib, bool owned_lib, const HemeApi *api,
+                           int32_t device, void *native_buf, uint64_t *handle_out) {
+    BufHandle *bh = (BufHandle *)calloc(1, sizeof(*bh));
+    if (!bh) {
+        if (api->buf_free) api->buf_free(native_buf);
+        if (owned_lib && lib) bridge_lib_close(lib);
+        return HE_ALLOC;
+    }
+    bh->library = lib;
+    bh->owned_library = owned_lib;
+    bh->api = api;
+    bh->buf = native_buf;
+    bh->device = device;
+    bh->refcount = 1;
+    lib_cache_lock();
+    bh->next = g_live_bufs;
+    if (g_live_bufs) g_live_bufs->prev = bh;
+    g_live_bufs = bh;
+    lib_cache_unlock();
+    *handle_out = (uint64_t)(uintptr_t)bh;
+    return HE_OK;
+}
+
+int heme_buf_alloc(const char *path, int32_t device, uint64_t count, uint32_t dtype,
+                   uint64_t *handle_out) {
+    if (!path || !handle_out) return HE_INVALID;
+    BridgeLibHandle lib = NULL;
+    const HemeApi *api = NULL;
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
+    if (status != HE_OK) return status;
+    if (!api->buf_alloc || !api->buf_free) {
+        if (owned_lib) bridge_lib_close(lib);
+        return HE_UNSUPPORTED;
+    }
+    void *native_buf = NULL;
+    status = api->buf_alloc(device, count, dtype, &native_buf);
+    if (status != HE_OK) {
+        if (owned_lib) bridge_lib_close(lib);
+        return status;
+    }
+    return wrap_native_buf(lib, owned_lib, api, device, native_buf, handle_out);
+}
+
+int heme_buf_retain(uint64_t handle) {
+    BufHandle *bh = (BufHandle *)(uintptr_t)handle;
+    if (!bh) return HE_INVALID;
+    lib_cache_lock();
+    ++bh->refcount;
+    lib_cache_unlock();
+    return HE_OK;
+}
+
+void heme_buf_free(uint64_t handle) {
+    BufHandle *bh = (BufHandle *)(uintptr_t)handle;
+    buf_handle_release(bh);
+}
+
+int heme_buf_write(uint64_t handle, const uint8_t *data, size_t byte_len) {
+    BufHandle *bh = (BufHandle *)(uintptr_t)handle;
+    if (!bh || !bh->api) return HE_INVALID;
+    if (!bh->api->buf_write) return HE_UNSUPPORTED;
+    return bh->api->buf_write(bh->buf, data, byte_len);
+}
+
+int heme_buf_read(uint64_t handle, uint8_t *data, size_t byte_len) {
+    BufHandle *bh = (BufHandle *)(uintptr_t)handle;
+    if (!bh || !bh->api) return HE_INVALID;
+    if (!bh->api->buf_read) return HE_UNSUPPORTED;
+    return bh->api->buf_read(bh->buf, data, byte_len);
+}
+
+int heme_buf_copy_d2d(uint64_t dst_handle, uint64_t dst_byte_off,
+                      uint64_t src_handle, uint64_t src_byte_off, size_t byte_len) {
+    BufHandle *dst = (BufHandle *)(uintptr_t)dst_handle;
+    BufHandle *src = (BufHandle *)(uintptr_t)src_handle;
+    if (!dst || !src || !dst->api || dst->api != src->api) return HE_INVALID;
+    if (!dst->api->buf_copy_d2d) return HE_UNSUPPORTED;
+    return dst->api->buf_copy_d2d(dst->buf, dst_byte_off, src->buf, src_byte_off, byte_len);
+}
+
+int heme_exec_eager_op(const HemeSpec *spec, const uint64_t *in_handles, size_t in_count,
+                       uint64_t out_handle, uint32_t math_mode) {
+    BufHandle *out_bh = (BufHandle *)(uintptr_t)out_handle;
+    if (!spec || !out_bh || !out_bh->api || in_count > 3) return HE_INVALID;
+    if (!out_bh->api->exec_eager_op) return HE_UNSUPPORTED;
+    void *in_ptrs[3] = {NULL, NULL, NULL};
+    for (size_t i = 0; i < in_count; ++i) {
+        BufHandle *ib = (BufHandle *)(uintptr_t)in_handles[i];
+        if (!ib || ib->api != out_bh->api || ib->device != out_bh->device) return HE_INVALID;
+        in_ptrs[i] = ib->buf;
+    }
+    return out_bh->api->exec_eager_op(out_bh->device, spec, in_ptrs, in_count, out_bh->buf,
+                                      math_mode);
+}
+
+int heme_slot_copy_d2d(uint64_t dst_handle, uint64_t dst_slot,
+                       uint64_t src_handle, uint64_t src_slot) {
+    Session *dst = (Session *)(uintptr_t)dst_handle;
+    Session *src = (Session *)(uintptr_t)src_handle;
+    if (!dst || !src || !dst->api || dst->api != src->api) return HE_INVALID;
+    if (!dst->api->slot_copy_d2d) return HE_UNSUPPORTED;
+    return dst->api->slot_copy_d2d(dst->context, dst_slot, src->context, src_slot);
+}
+
+int heme_slot_alias_buf(uint64_t session_handle, uint64_t slot, uint64_t buf_handle) {
+    Session *s = (Session *)(uintptr_t)session_handle;
+    BufHandle *bh = (BufHandle *)(uintptr_t)buf_handle;
+    if (!s || !bh || !s->api || s->api != bh->api) return HE_INVALID;
+    if (!s->api->slot_alias_buf) return HE_UNSUPPORTED;
+    int rc = s->api->slot_alias_buf(s->context, slot, bh->buf);
+    if (rc != HE_OK) return rc;
+    lib_cache_lock();
+    ++bh->refcount;
+    lib_cache_unlock();
+    AliasedBufNode *cur = s->aliased_bufs;
+    while (cur) {
+        if (cur->slot == slot) {
+            BufHandle *old = cur->buf;
+            cur->buf = bh;
+            buf_handle_release(old);
+            return HE_OK;
+        }
+        cur = cur->next;
+    }
+    AliasedBufNode *node = (AliasedBufNode *)malloc(sizeof(*node));
+    if (!node) {
+        buf_handle_release(bh);
+        return HE_ALLOC;
+    }
+    node->slot = slot;
+    node->buf = bh;
+    node->next = s->aliased_bufs;
+    s->aliased_bufs = node;
+    return HE_OK;
+}
+
+int heme_host_alloc_pinned(const char *path, int32_t device, size_t byte_len,
+                           uint64_t *handle_out) {
+    if (!path || !handle_out || byte_len == 0) return HE_INVALID;
+    BridgeLibHandle lib = NULL;
+    const HemeApi *api = NULL;
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
+    if (status != HE_OK) return status;
+    if (!api->host_alloc_pinned || !api->host_free_pinned) {
+        if (owned_lib) bridge_lib_close(lib);
+        return HE_UNSUPPORTED;
+    }
+    void *ptr = NULL;
+    status = api->host_alloc_pinned(device, byte_len, &ptr);
+    if (status != HE_OK) {
+        if (owned_lib) bridge_lib_close(lib);
+        return status;
+    }
+    PinnedHandle *ph = (PinnedHandle *)calloc(1, sizeof(*ph));
+    if (!ph) {
+        api->host_free_pinned(ptr);
+        if (owned_lib) bridge_lib_close(lib);
+        return HE_ALLOC;
+    }
+    ph->library = lib;
+    ph->owned_library = owned_lib;
+    ph->api = api;
+    ph->ptr = ptr;
+    ph->byte_len = byte_len;
+    lib_cache_lock();
+    ph->next = g_live_pinned;
+    if (g_live_pinned) g_live_pinned->prev = ph;
+    g_live_pinned = ph;
+    lib_cache_unlock();
+    *handle_out = (uint64_t)(uintptr_t)ph;
+    return HE_OK;
+}
+
+int heme_host_free_pinned(uint64_t handle) {
+    PinnedHandle *ph = (PinnedHandle *)(uintptr_t)handle;
+    if (!ph) return HE_OK;
+    lib_cache_lock();
+    if (ph->prev) ph->prev->next = ph->next;
+    else g_live_pinned = ph->next;
+    if (ph->next) ph->next->prev = ph->prev;
+    ph->prev = NULL;
+    ph->next = NULL;
+    lib_cache_unlock();
+    int rc = HE_OK;
+    if (ph->api && ph->api->host_free_pinned && ph->ptr) {
+        rc = ph->api->host_free_pinned(ph->ptr);
+    }
+    if (ph->owned_library && ph->library) bridge_lib_close(ph->library);
+    free(ph);
+    return rc;
+}
+
+int heme_host_pinned_write(uint64_t handle, const uint8_t *data, size_t byte_len) {
+    PinnedHandle *ph = (PinnedHandle *)(uintptr_t)handle;
+    if (!ph || !ph->ptr || byte_len != ph->byte_len || (byte_len > 0 && !data)) return HE_INVALID;
+    if (byte_len > 0) memcpy(ph->ptr, data, byte_len);
+    return HE_OK;
+}
+
+int heme_host_pinned_read(uint64_t handle, uint8_t *data, size_t byte_len) {
+    PinnedHandle *ph = (PinnedHandle *)(uintptr_t)handle;
+    if (!ph || !ph->ptr || byte_len != ph->byte_len || (byte_len > 0 && !data)) return HE_INVALID;
+    if (byte_len > 0) memcpy(data, ph->ptr, byte_len);
+    return HE_OK;
+}
+
+int heme_write_pinned_async(uint64_t session_handle, uint64_t slot, uint64_t pinned_handle,
+                            uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)session_handle;
+    PinnedHandle *ph = (PinnedHandle *)(uintptr_t)pinned_handle;
+    if (!s || !s->api || !ph || !ph->ptr) return HE_INVALID;
+    if (!s->api->write_async) return HE_UNSUPPORTED;
+    return s->api->write_async(s->context, slot, (const uint8_t *)ph->ptr, ph->byte_len,
+                               (void *)(uintptr_t)stream_handle);
+}
+
+int heme_read_pinned_async(uint64_t session_handle, uint64_t slot, uint64_t pinned_handle,
+                           uint64_t stream_handle) {
+    Session *s = (Session *)(uintptr_t)session_handle;
+    PinnedHandle *ph = (PinnedHandle *)(uintptr_t)pinned_handle;
+    if (!s || !s->api || !ph || !ph->ptr) return HE_INVALID;
+    if (!s->api->read_async) return HE_UNSUPPORTED;
+    return s->api->read_async(s->context, slot, (uint8_t *)ph->ptr, ph->byte_len,
+                              (void *)(uintptr_t)stream_handle);
+}
+
+int heme_dlpack_export(uint64_t buf_handle, const int64_t *shape, size_t ndim,
+                       uint64_t *capsule_out) {
+    BufHandle *bh = (BufHandle *)(uintptr_t)buf_handle;
+    if (!bh || !bh->api || !capsule_out || ndim > HEME_RANK) return HE_INVALID;
+    if (!bh->api->dlpack_export) return HE_UNSUPPORTED;
+    void *mt = NULL;
+    int rc = bh->api->dlpack_export(bh->buf, shape, (int32_t)ndim, &mt);
+    if (rc != HE_OK) return rc;
+    *capsule_out = (uint64_t)(uintptr_t)mt;
+    return HE_OK;
+}
+
+int heme_dlpack_import(const char *path, int32_t device, uint64_t capsule,
+                       uint64_t *buf_out, uint64_t *count_out, uint32_t *dtype_out) {
+    if (!path || !capsule || !buf_out || !count_out || !dtype_out) return HE_INVALID;
+    BridgeLibHandle lib = NULL;
+    const HemeApi *api = NULL;
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
+    if (status != HE_OK) return status;
+    if (!api->dlpack_import || !api->buf_free) {
+        if (owned_lib) bridge_lib_close(lib);
+        return HE_UNSUPPORTED;
+    }
+    void *native_buf = NULL;
+    status = api->dlpack_import(device, (void *)(uintptr_t)capsule, &native_buf,
+                                count_out, dtype_out);
+    if (status != HE_OK) {
+        if (owned_lib) bridge_lib_close(lib);
+        return status;
+    }
+    return wrap_native_buf(lib, owned_lib, api, device, native_buf, buf_out);
+}
+
+int heme_dlpack_release(uint64_t capsule) {
+    if (!capsule) return HE_OK;
+    BridgeDlManagedTensor *mt = (BridgeDlManagedTensor *)(uintptr_t)capsule;
+    if (mt->deleter) mt->deleter(mt);
+    return HE_OK;
+}
+
+int heme_ipc_export_handle(uint64_t buf_handle, uint8_t *handle_out, size_t handle_cap,
+                           uint64_t *len_out) {
+    BufHandle *bh = (BufHandle *)(uintptr_t)buf_handle;
+    if (!bh || !bh->api || !handle_out || !len_out) return HE_INVALID;
+    if (!bh->api->ipc_export_handle) return HE_UNSUPPORTED;
+    size_t len = handle_cap;
+    int rc = bh->api->ipc_export_handle(bh->buf, handle_out, &len);
+    if (rc != HE_OK) return rc;
+    *len_out = (uint64_t)len;
+    return HE_OK;
+}
+
+int heme_ipc_import_handle(const char *path, int32_t device, const uint8_t *handle, size_t len,
+                           uint64_t count, uint32_t dtype, uint64_t *buf_out) {
+    if (!path || !handle || !buf_out) return HE_INVALID;
+    BridgeLibHandle lib = NULL;
+    const HemeApi *api = NULL;
+    bool owned_lib = false;
+    int status = load_api(path, &lib, &api, &owned_lib);
+    if (status != HE_OK) return status;
+    if (!api->ipc_import_handle || !api->buf_free) {
+        if (owned_lib) bridge_lib_close(lib);
+        return HE_UNSUPPORTED;
+    }
+    void *native_buf = NULL;
+    status = api->ipc_import_handle(device, handle, len, count, dtype, &native_buf);
+    if (status != HE_OK) {
+        if (owned_lib) bridge_lib_close(lib);
+        return status;
+    }
+    return wrap_native_buf(lib, owned_lib, api, device, native_buf, buf_out);
 }

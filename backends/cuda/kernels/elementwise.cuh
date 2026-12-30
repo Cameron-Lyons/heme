@@ -797,4 +797,317 @@ __global__ void permute_0213_half_kernel(uint64_t d0, uint64_t d1, uint64_t d2, 
     }
 }
 
+// --- Native F64 (IEEE-754 double), exact I64/I32/U64/U32 integer, and native FP8 kernels ---
+// Zero silent f32 truncation on double or 32/64-bit integer tensors!
+
+__device__ HEME_FORCEINLINE double apply_f64_basic_unary(uint64_t op, double x) {
+    switch (op) {
+    case HE_COPY:
+    case HE_GATHER: return x;
+    case HE_NEG: return -x;
+    case HE_SQUARE: return x * x;
+    case HE_SQRT: return sqrt(x);
+    case HE_EXP: return exp(x);
+    case HE_LOG: return log(x);
+    case HE_TANH: return tanh(x);
+    case HE_SIGMOID: {
+        const double z = exp(-fabs(x));
+        return x >= 0.0 ? 1.0 / (1.0 + z) : z / (1.0 + z);
+    }
+    case HE_SOFTPLUS: return fmax(x, 0.0) + log1p(exp(-fabs(x)));
+    case HE_RELU: return x < 0.0 ? 0.0 : x;
+    case HE_POSITIVE: return x > 0.0 ? 1.0 : 0.0;
+    default: return static_cast<double>(NAN);
+    }
+}
+
+__device__ HEME_FORCEINLINE double apply_f64_basic_binary(uint64_t op, double x, double y) {
+    switch (op) {
+    case HE_ADD: return x + y;
+    case HE_SUB: return x - y;
+    case HE_MUL: return x * y;
+    case HE_DIV: return x / y;
+    case HE_MIN:
+        if (x != x) return x;
+        if (y != y) return y;
+        return x < y ? x : y;
+    case HE_MAX:
+        if (x != x) return x;
+        if (y != y) return y;
+        return x > y ? x : y;
+    case HE_EQ: return x == y ? 1.0 : 0.0;
+    case HE_NE: return x != y ? 1.0 : 0.0;
+    case HE_LT: return x < y ? 1.0 : 0.0;
+    case HE_LE: return x <= y ? 1.0 : 0.0;
+    case HE_GT: return x > y ? 1.0 : 0.0;
+    case HE_GE: return x >= y ? 1.0 : 0.0;
+    default: return static_cast<double>(NAN);
+    }
+}
+
+__global__ void map_f64_basic_kernel(HemeSpec spec,
+                                     const double * __restrict__ a,
+                                     const double * __restrict__ b,
+                                     double * __restrict__ out) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const bool bin = is_binary_op(spec.op);
+    for (uint64_t i = tid; i < spec.count; i += stride) {
+        if (bin) {
+            uint64_t la = 0, lb = 0;
+            offsets(spec, i, la, lb);
+            out[i] = apply_f64_basic_binary(spec.op, a[la], b[lb]);
+        } else {
+            const uint64_t la = spec.rank == 0 ? i : offset(spec, i, spec.left);
+            out[i] = apply_f64_basic_unary(spec.op, a[la]);
+        }
+    }
+}
+
+// Inline double-precision sin/cos/pow avoiding CUDA libdevice out-of-line slowpaths
+// (`__internal_trig_reduction_slowpathd`, `__internal_accurate_pow`) for 0-byte stack frames.
+__device__ HEME_FORCEINLINE void sincos_f64_inline(double x, double &s_out, double &c_out) {
+    if (!isfinite(x)) {
+        s_out = static_cast<double>(NAN);
+        c_out = static_cast<double>(NAN);
+        return;
+    }
+    constexpr double inv_pio2 = 0.63661977236758134307553505349006;
+    constexpr double pio2_hi  = 1.57079632673412561417e+00;
+    constexpr double pio2_mid = 6.07710050650619224932e-11;
+    constexpr double pio2_lo  = 2.02226624879595063154e-21;
+    const double kf = rint(x * inv_pio2);
+    const int64_t q = static_cast<int64_t>(kf) & 3LL;
+    const double r = ((x - kf * pio2_hi) - kf * pio2_mid) - kf * pio2_lo;
+    const double r2 = r * r;
+    const double sp = r + r * r2 * (-1.66666666666666324348e-01 + r2 * (
+        8.33333333332248946124e-03 + r2 * (
+        -1.98412698298579493134e-04 + r2 * (
+        2.75573137070700676789e-06 + r2 * (
+        -2.50507602534068634195e-08 + r2 * 1.58969099521155010221e-10)))));
+    const double cp = 1.0 + r2 * (-0.5 + r2 * (
+        4.16666666666666019037e-02 + r2 * (
+        -1.38888888888741095749e-03 + r2 * (
+        2.48015872894767294178e-05 + r2 * (
+        -2.75573143513906633035e-07 + r2 * (
+        2.08757232129817482790e-09 - r2 * 1.13596475577881948265e-11))))));
+    if (q == 0) { s_out = sp; c_out = cp; }
+    else if (q == 1) { s_out = cp; c_out = -sp; }
+    else if (q == 2) { s_out = -sp; c_out = -cp; }
+    else { s_out = -cp; c_out = sp; }
+}
+
+__device__ HEME_FORCEINLINE double pow_f64_inline(double x, double y) {
+    if (y == 0.0 || x == 1.0) return 1.0;
+    if (x != x || y != y) return static_cast<double>(NAN);
+    if (y == 1.0) return x;
+    if (y == 2.0) return x * x;
+    if (y == 0.5 && x >= 0.0) return sqrt(x);
+    if (x > 0.0) return exp(y * log(x));
+    if (x == 0.0) return y > 0.0 ? 0.0 : static_cast<double>(INFINITY);
+    const double iy = trunc(y);
+    if (iy != y) return static_cast<double>(NAN);
+    const double mag = exp(y * log(-x));
+    const int64_t k = static_cast<int64_t>(iy);
+    return (k & 1LL) ? -mag : mag;
+}
+
+__global__ void map_f64_ext_kernel(HemeSpec spec,
+                                   const double * __restrict__ a,
+                                   const double * __restrict__ b,
+                                   double * __restrict__ out) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < spec.count; i += stride) {
+        if (spec.op == HE_POW) {
+            uint64_t la = 0, lb = 0;
+            offsets(spec, i, la, lb);
+            out[i] = pow_f64_inline(a[la], b[lb]);
+        } else {
+            const double x = a[spec.rank == 0 ? i : offset(spec, i, spec.left)];
+            double r = static_cast<double>(NAN);
+            switch (spec.op) {
+            case HE_ABS: r = fabs(x); break;
+            case HE_SIGN: r = x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : (x == 0.0 ? 0.0 : x)); break;
+            case HE_SIN: { double sv = 0.0, cv = 0.0; sincos_f64_inline(x, sv, cv); r = sv; break; }
+            case HE_COS: { double sv = 0.0, cv = 0.0; sincos_f64_inline(x, sv, cv); r = cv; break; }
+            case HE_ERF: r = erf(x); break;
+            case HE_RSQRT: r = 1.0 / sqrt(x); break;
+            case HE_FLOOR: r = floor(x); break;
+            case HE_CEIL: r = ceil(x); break;
+            case HE_ROUND: r = round(x); break;
+            case HE_SILU: {
+                const double z = exp(-fabs(x));
+                const double s = x >= 0.0 ? 1.0 / (1.0 + z) : z / (1.0 + z);
+                r = x * s;
+                break;
+            }
+            case HE_GELU: {
+                constexpr double inv_sqrt2 = 0.70710678118654752440;
+                r = 0.5 * x * (1.0 + erf(x * inv_sqrt2));
+                break;
+            }
+            default: break;
+            }
+            out[i] = r;
+        }
+    }
+}
+
+__device__ HEME_FORCEINLINE int64_t apply_i64_exact_unary(uint64_t op, int64_t x) {
+    switch (op) {
+    case HE_COPY:
+    case HE_GATHER:
+    case HE_FLOOR:
+    case HE_CEIL:
+    case HE_ROUND: return x;
+    case HE_NEG: return -x;
+    case HE_SQUARE: return x * x;
+    case HE_RELU: return x < 0 ? 0 : x;
+    case HE_POSITIVE: return x > 0 ? 1 : 0;
+    case HE_ABS: return x < 0 ? -x : x;
+    case HE_SIGN: return x > 0 ? 1 : (x < 0 ? -1 : 0);
+    default: return 0;
+    }
+}
+
+__device__ HEME_FORCEINLINE int64_t apply_i64_exact_binary(uint64_t op, int64_t x, int64_t y) {
+    switch (op) {
+    case HE_ADD: return static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(y));
+    case HE_SUB: return static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(y));
+    case HE_MUL: return static_cast<int64_t>(static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
+    case HE_DIV: return y != 0 ? (x / y) : 0;
+    case HE_MIN: return x < y ? x : y;
+    case HE_MAX: return x > y ? x : y;
+    case HE_EQ: return x == y ? 1 : 0;
+    case HE_NE: return x != y ? 1 : 0;
+    case HE_LT: return x < y ? 1 : 0;
+    case HE_LE: return x <= y ? 1 : 0;
+    case HE_GT: return x > y ? 1 : 0;
+    case HE_GE: return x >= y ? 1 : 0;
+    case HE_POW: {
+        if (y < 0) return 0;
+        uint64_t acc = 1ULL, base = static_cast<uint64_t>(x), exp = static_cast<uint64_t>(y);
+        while (exp > 0ULL) {
+            if (exp & 1ULL) acc *= base;
+            base *= base;
+            exp >>= 1;
+        }
+        return static_cast<int64_t>(acc);
+    }
+    default: return 0;
+    }
+}
+
+__device__ HEME_FORCEINLINE uint64_t apply_u64_exact_unary(uint64_t op, uint64_t x) {
+    switch (op) {
+    case HE_COPY:
+    case HE_GATHER:
+    case HE_RELU:
+    case HE_ABS:
+    case HE_FLOOR:
+    case HE_CEIL:
+    case HE_ROUND: return x;
+    case HE_NEG: return 0ULL - x;
+    case HE_SQUARE: return x * x;
+    case HE_POSITIVE:
+    case HE_SIGN: return x > 0ULL ? 1ULL : 0ULL;
+    default: return 0ULL;
+    }
+}
+
+__device__ HEME_FORCEINLINE uint64_t apply_u64_exact_binary(uint64_t op, uint64_t x, uint64_t y) {
+    switch (op) {
+    case HE_ADD: return x + y;
+    case HE_SUB: return x - y;
+    case HE_MUL: return x * y;
+    case HE_DIV: return y != 0ULL ? (x / y) : 0ULL;
+    case HE_MIN: return x < y ? x : y;
+    case HE_MAX: return x > y ? x : y;
+    case HE_EQ: return x == y ? 1ULL : 0ULL;
+    case HE_NE: return x != y ? 1ULL : 0ULL;
+    case HE_LT: return x < y ? 1ULL : 0ULL;
+    case HE_LE: return x <= y ? 1ULL : 0ULL;
+    case HE_GT: return x > y ? 1ULL : 0ULL;
+    case HE_GE: return x >= y ? 1ULL : 0ULL;
+    case HE_POW: {
+        uint64_t acc = 1ULL, base = x, exp = y;
+        while (exp > 0ULL) {
+            if (exp & 1ULL) acc *= base;
+            base *= base;
+            exp >>= 1;
+        }
+        return acc;
+    }
+    default: return 0ULL;
+    }
+}
+
+// Native exact integer elementwise/broadcast/gather kernel for I64/I32/I16/I8/U64/U32/U16/U8/BOOL.
+__global__ void map_int_kernel(HemeSpec spec, uint32_t a_dt, uint32_t b_dt, uint32_t dst_dt,
+                               bool use_unsigned,
+                               const void * __restrict__ a,
+                               const void * __restrict__ b,
+                               void * __restrict__ out) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const bool bin = is_binary_op(spec.op);
+    if (use_unsigned) {
+        for (uint64_t i = tid; i < spec.count; i += stride) {
+            if (bin) {
+                uint64_t la = 0, lb = 0;
+                offsets(spec, i, la, lb);
+                const uint64_t r = apply_u64_exact_binary(
+                    spec.op, load_scalar_as_u64(a, a_dt, la), load_scalar_as_u64(b, b_dt, lb));
+                store_u64_as_scalar(out, dst_dt, i, r);
+            } else {
+                const uint64_t la = spec.rank == 0 ? i : offset(spec, i, spec.left);
+                const uint64_t r = apply_u64_exact_unary(spec.op, load_scalar_as_u64(a, a_dt, la));
+                store_u64_as_scalar(out, dst_dt, i, r);
+            }
+        }
+        return;
+    }
+    for (uint64_t i = tid; i < spec.count; i += stride) {
+        if (bin) {
+            uint64_t la = 0, lb = 0;
+            offsets(spec, i, la, lb);
+            const int64_t r = apply_i64_exact_binary(
+                spec.op, load_scalar_as_i64(a, a_dt, la), load_scalar_as_i64(b, b_dt, lb));
+            store_i64_as_scalar(out, dst_dt, i, r);
+        } else {
+            const uint64_t la = spec.rank == 0 ? i : offset(spec, i, spec.left);
+            const int64_t r = apply_i64_exact_unary(spec.op, load_scalar_as_i64(a, a_dt, la));
+            store_i64_as_scalar(out, dst_dt, i, r);
+        }
+    }
+}
+
+// Native FP8 (E4M3FN / E5M2) flat elementwise kernel (zero F32 staging buffers!).
+template <bool IsE5m2>
+__global__ void flat_map_fp8_kernel(uint64_t op, uint64_t count, FlatMode mode,
+                                    const void * __restrict__ a_raw,
+                                    const void * __restrict__ b_raw,
+                                    uint32_t scalar_dtype,
+                                    uint8_t * __restrict__ out) {
+    auto dec1 = [](uint8_t v) -> float { return IsE5m2 ? f8_e5m2_to_f32(v) : f8_e4m3_to_f32(v); };
+    auto enc1 = [](float v) -> uint8_t { return IsE5m2 ? f32_to_f8_e5m2_rne(v) : f32_to_f8_e4m3_rne(v); };
+    const uint8_t *a = static_cast<const uint8_t *>(a_raw);
+    const uint8_t *b = static_cast<const uint8_t *>(b_raw);
+    const float sa = (mode == FLAT_LEFT_SCALAR || mode == FLAT_FILL)
+                         ? load_scalar_as_f32(a_raw, scalar_dtype, 0) : 0.0f;
+    const float sb = (mode == FLAT_RIGHT_SCALAR)
+                         ? load_scalar_as_f32(b_raw, scalar_dtype, 0) : 0.0f;
+    const uint8_t fill_b = (mode == FLAT_FILL) ? enc1(sa) : uint8_t(0);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += stride) {
+        if (mode == FLAT_FILL) out[i] = fill_b;
+        else if (mode == FLAT_UNARY) out[i] = enc1(apply_unary_half_fast(op, dec1(a[i])));
+        else if (mode == FLAT_BINARY) out[i] = enc1(apply_binary_basic(op, dec1(a[i]), dec1(b[i])));
+        else if (mode == FLAT_RIGHT_SCALAR) out[i] = enc1(apply_binary_basic(op, dec1(a[i]), sb));
+        else out[i] = enc1(apply_binary_basic(op, sa, dec1(b[i])));
+    }
+}
+
 } // namespace heme

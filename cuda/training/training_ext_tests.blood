@@ -1,0 +1,743 @@
+/// Comprehensive tests for Pillar 3 GPU eager & training features:
+/// - Device-resident `GpuTensor` (D2D clone, DLPack/IPC, native F64/I64 precision)
+/// - Full `GpuTape` op/NN/loss parity and zero-recompute device backward
+/// - `GpuRmsprop`, `GpuAdagrad`, `GpuLion`, GPU grad clipping, `GpuOptimizer`, `GpuGradScaler`
+/// - `GpuAmpTrainer.open_autocast` (FP32 master weights + low-precision compute), `Fp8DelayedScaling`, typed I/O
+/// - Device-resident `GpuEma` & `GpuSwa`, `fit_amp_with_ema`, `fit_distributed_with_ema`, `fit_session_with_swa`
+/// - `DynamicSession` shared weights across shapes, training, `TypedTensor`/`IndexTensor`, control flow
+/// - `GpuMultiStep` with control-flow sync
+/// - `GpuTrainer` multi-input/typed, `IndexedDataLoader`, `SequenceDataLoader`, `PrefetchDataLoader`,
+///   `AsyncPrefetchDataLoader`, full checkpoints, multi-unit FSDP, and distributed callbacks.
+namespace heme.cuda
+
+priv const TET_REF_LIB: str = "./build/libheme_reference.so"
+
+test "GpuTensor device-resident D2D clone, DLPack/IPC interop, and exact F64/I64 preservation" {
+    provide { Native } {
+        if !has_ref_backend(TET_REF_LIB)? { return }
+        let dev = GpuDevice.new(TET_REF_LIB, 0)?
+
+        // Exact F64 arithmetic stays F64 without f32 truncation!
+        let a_f64 = GpuTensor.from_typed(
+            dev, heme.TypedTensor.from_f64([2], [1.0e12, 0.125])?,
+        )?
+        let b_f64 = GpuTensor.from_typed(
+            dev, heme.TypedTensor.from_f64([2], [1.0, 0.25])?,
+        )?
+        let t64 = GpuTape.new(dev)
+        let va = t64.var(a_f64)?
+        let vb = t64.var(b_f64)?
+        let vsum = t64.add(va, vb)?
+        assert t64.dtype(vsum)? == .F64
+        let out_f64 = t64.value(vsum)?
+        assert out_f64.dtype() == .F64
+        let s0 = t64.sum(vsum)?
+        let s0_val = t64.value(s0)?.item_f64()?
+        assert (s0_val - 1_000_000_000_001.375).abs() < 1.0e-6
+        let g64 = t64.backward(s0)?
+        assert g64.get(va)?.dtype() == .F64
+        t64.clear()
+        g64.release()
+
+        // Exact I64 arithmetic stays I64 without f32 24-bit mantissa truncation!
+        let big_i64 = GpuTensor.from_typed(
+            dev, heme.TypedTensor.from_i64([2], [1_000_000_000_000i64, -999_999_999i64])?,
+        )?
+        let add_i64 = GpuTensor.from_typed(
+            dev, heme.TypedTensor.from_i64([2], [12345i64, 999_999_999i64])?,
+        )?
+        let ti = GpuTape.new(dev)
+        let vi1 = ti.const_var(big_i64)?
+        let vi2 = ti.const_var(add_i64)?
+        let visum = ti.add(vi1, vi2)?
+        assert ti.dtype(visum)? == .I64
+        let res_i64 = ti.value(visum)?.to_typed()?.to_i64_vec()
+        assert res_i64[0] == 1_000_000_012_345i64 && res_i64[1] == 0i64
+        ti.clear()
+
+        // D2D clone, DLPack export/import, and IPC export/import directly on GpuTensor.
+        let src = GpuTensor.from_tensor(dev, heme.Tensor.new([2, 2], [1.25, -2.5, 3.75, 0.5])?)?
+        let dup = src.clone_device()?
+        assert dup.to_tensor()?.data().eq(src.to_tensor()?.data())
+        dup.free()
+
+        let cap = src.to_dlpack()?
+        assert cap.shape().eq([2, 2])
+        let imported_dl = GpuTensor.from_dlpack(dev, move cap)?
+        assert imported_dl.to_tensor()?.data().eq([1.25, -2.5, 3.75, 0.5])
+        imported_dl.free()
+
+        let ipc_h = src.export_ipc()?
+        let imported_ipc = GpuTensor.import_ipc(dev, ipc_h)?
+        assert imported_ipc.to_tensor()?.data().eq([1.25, -2.5, 3.75, 0.5])
+        imported_ipc.free()
+        src.free()
+    }
+}
+
+test "GpuTape full op, NN, reduction, and loss parity matches CPU Tape forward and backward" {
+    provide { Native } {
+        if !has_ref_backend(TET_REF_LIB)? { return }
+        let dev = GpuDevice.new(TET_REF_LIB, 0)?
+
+        // 1. Cast, select, pad (Constant/Reflect/Replicate), gather, scatter_add,
+        //    index_select, index_add, topk_indices, rand_uniform, reductions (max/min/prod/argmax/argmin).
+        let x_t = heme.Tensor.new([2, 4], [
+            0.3, -1.2, 0.8, 0.5,
+            -0.7, 1.4, -0.2, 0.9,
+        ])?
+        let y_t = heme.Tensor.new([2, 4], [
+            0.5, 0.2, -0.4, 1.1,
+            0.1, -0.6, 0.7, -0.3,
+        ])?
+        let g_idx = heme.IndexTensor.new([2, 2], [3, 0, 1, 2])?
+        let sel_idx = heme.IndexTensor.new([2], [1, 0])?
+        let add_src = heme.Tensor.new([2, 4], [0.2, 0.1, -0.3, 0.4, -0.1, 0.3, 0.2, -0.2])?
+
+        let ct = heme.Tape.new()
+        let cx = ct.var(x_t)
+        let cy = ct.var(y_t)
+        let csel = ct.select(ct.gt(cx, ct.scalar(0.0))?, cx, cy)?
+        let cpad = ct.pad_axis(csel, 1, 1, 1, .Reflect)?
+        let cgat = ct.gather(cx, g_idx, 1)?
+        let cscat = ct.scatter_add(cy, g_idx, cgat, 1)?
+        let cisel = ct.index_select(cx, sel_idx, 0)?
+        let ciadd = ct.index_add(cy, sel_idx, ct.const_var(add_src), 0)?
+        let cmax = ct.max_axis(cx, 1)?
+        let cmin = ct.min_axis(cy, 1)?
+        let cprod = ct.prod_axis(ct.add(ct.abs(cx)?, ct.scalar(0.5))?, 1)?
+        let c_loss = ct.add(
+            ct.add(ct.sum(cpad)?, ct.sum(cscat)?)?,
+            ct.add(ct.add(ct.sum(cisel)?, ct.sum(ciadd)?)?, ct.add(ct.sum(cmax)?, ct.add(ct.sum(cmin)?, ct.sum(cprod)?)?)?)?,
+        )?
+        let cgrads = ct.backward(c_loss)?
+
+        let gt = GpuTape.new(dev)
+        let gx = gt.var(GpuTensor.from_tensor(dev, x_t)?)?
+        let gy = gt.var(GpuTensor.from_tensor(dev, y_t)?)?
+        let gx_cast = gt.cast(gt.cast(gx, .F16)?, .F32)?
+        assert gt.dtype(gx_cast)? == .F32
+        let gsel = gt.select(gt.gt(gx, gt.scalar(0.0)?)?, gx, gy)?
+        let gpad = gt.pad_axis(gsel, 1, 1, 1, .Reflect)?
+        let ggat = gt.gather(gx, g_idx, 1)?
+        let gscat = gt.scatter_add(gy, g_idx, ggat, 1)?
+        let gisel = gt.index_select(gx, sel_idx, 0)?
+        let giadd = gt.index_add(gy, sel_idx, gt.const_var(GpuTensor.from_tensor(dev, add_src)?)?, 0)?
+        let gmax = gt.max_axis(gx, 1)?
+        let gmin = gt.min_axis(gy, 1)?
+        let gprod = gt.prod_axis(gt.add(gt.abs(gx)?, gt.scalar(0.5)?)?, 1)?
+        let g_loss = gt.add(
+            gt.add(gt.sum(gpad)?, gt.sum(gscat)?)?,
+            gt.add(gt.add(gt.sum(gisel)?, gt.sum(giadd)?)?, gt.add(gt.sum(gmax)?, gt.add(gt.sum(gmin)?, gt.sum(gprod)?)?)?)?,
+        )?
+        let ggrads = gt.backward(g_loss)?
+
+        gtt_assert_gpu_close(gt.value(g_loss)?, ct.value(c_loss)?, 1.0e-4)?
+        gtt_assert_gpu_close(ggrads.get(gx)?, cgrads.get(cx)?, 1.0e-4)?
+        gtt_assert_gpu_close(ggrads.get(gy)?, cgrads.get(cy)?, 1.0e-4)?
+
+        // TopK, argmax, argmin, rand_uniform parity.
+        let topk_g = gt.topk_indices(gx, 1, 2, .Largest)?
+        let topk_c = ct.topk_indices(cx, 1, 2, .Largest)?
+        assert topk_g.data().eq(topk_c.data())
+        gtt_assert_gpu_close(gt.value(gt.argmax(gx, 1)?)?, ct.value(ct.argmax(cx, 1)?)?, 1.0e-5)?
+        gtt_assert_gpu_close(gt.value(gt.argmin(gx, 1)?)?, ct.value(ct.argmin(cx, 1)?)?, 1.0e-5)?
+        gtt_assert_gpu_close(
+            gt.value(gt.rand_uniform([2, 3], 7.0, 1.0)?)?,
+            ct.value(ct.rand_uniform([2, 3], 7.0, 1.0)?)?,
+            1.0e-6,
+        )?
+        gt.clear()
+        ggrads.release()
+
+        // 2. NN ops: batch_norm, group_norm, dropout, embedding, max_pool2d, avg_pool2d, conv3d, rope.
+        let img = heme.Tensor.from_vec([1, 4, 4, 4], Vec.from_fn(64) { i =>
+            (i.to_f32() * 0.31).sin() * 0.8 + 0.1
+        })?
+        let scale4 = heme.Tensor.new([4], [1.1, 0.9, 1.2, 0.8])?
+        let bias4 = heme.Tensor.new([4], [0.05, -0.1, 0.15, -0.05])?
+        let emb_w = heme.Tensor.from_vec([6, 4], Vec.from_fn(24) { i => (i.to_f32() - 12.0) * 0.1 })?
+        let tok_idx = heme.IndexTensor.new([1, 3], [2, 5, 1])?
+        let rope_cache = heme.RotaryCache.new(8, 4, 10000.0)?
+        let win2 = heme.Window { height: 2, width: 2, stride: 2, padding: 0 }
+
+        let ctn = heme.Tape.new()
+        let c_img = ctn.var(img)
+        let c_sc = ctn.var(scale4)
+        let c_bi = ctn.var(bias4)
+        let c_rm = heme.Tensor.zeros([4])?
+        let c_rv = heme.Tensor.ones([4])?
+        let c_bn = ctn.batch_norm(c_img, c_sc, c_bi, mut c_rm, mut c_rv, true, 0.1, 1.0e-5)?
+        let c_gn = ctn.group_norm(c_bn, 2, c_sc, c_bi, 1.0e-5)?
+        let c_do = ctn.dropout(c_gn, 0.25, true, 123, 0)?
+        let c_mp = ctn.max_pool2d(c_do, win2)?
+        let c_ap = ctn.avg_pool2d(c_do, win2)?
+        let c_ew = ctn.var(emb_w)
+        let c_em = ctn.embedding(c_ew, tok_idx)?
+        let c_nn_loss = ctn.add(
+            ctn.add(ctn.mean(ctn.square(c_mp)?)?, ctn.mean(ctn.square(c_ap)?)?)?,
+            ctn.mean(ctn.square(c_em)?)?,
+        )?
+        let c_nn_grads = ctn.backward(c_nn_loss)?
+
+        let gtn = GpuTape.new(dev)
+        let g_img = gtn.var(GpuTensor.from_tensor(dev, img)?)?
+        let g_sc = gtn.var(GpuTensor.from_tensor(dev, scale4)?)?
+        let g_bi = gtn.var(GpuTensor.from_tensor(dev, bias4)?)?
+        let g_rm = GpuTensor.zeros(dev, [4])?
+        let g_rv = GpuTensor.ones(dev, [4])?
+        let g_bn = gtn.batch_norm(g_img, g_sc, g_bi, mut g_rm, mut g_rv, true, 0.1, 1.0e-5)?
+        let g_gn = gtn.group_norm(g_bn, 2, g_sc, g_bi, 1.0e-5)?
+        let g_do = gtn.dropout(g_gn, 0.25, true, 123, 0)?
+        let g_mp = gtn.max_pool2d(g_do, win2)?
+        let g_ap = gtn.avg_pool2d(g_do, win2)?
+        let g_ew = gtn.var(GpuTensor.from_tensor(dev, emb_w)?)?
+        let g_em = gtn.embedding(g_ew, tok_idx)?
+        let g_rope = gtn.rope(g_em, rope_cache, 1)?
+        let g_nn_loss = gtn.add(
+            gtn.add(gtn.mean(gtn.square(g_mp)?)?, gtn.mean(gtn.square(g_ap)?)?)?,
+            gtn.mean(gtn.square(g_em)?)?,
+        )?
+        let g_nn_grads = gtn.backward(g_nn_loss)?
+
+        gtt_assert_gpu_close(gtn.value(g_nn_loss)?, ctn.value(c_nn_loss)?, 1.0e-4)?
+        gtt_assert_gpu_close(g_rm, c_rm, 1.0e-4)?
+        gtt_assert_gpu_close(g_rv, c_rv, 1.0e-4)?
+        gtt_assert_gpu_close(g_nn_grads.get(g_img)?, c_nn_grads.get(c_img)?, 1.0e-4)?
+        gtt_assert_gpu_close(g_nn_grads.get(g_ew)?, c_nn_grads.get(c_ew)?, 1.0e-4)?
+        let expected_rope = ctn.value(c_em)?.apply_rope(rope_cache, 1)?
+        gtt_assert_gpu_close(gtn.value(g_rope)?, expected_rope, 1.0e-4)?
+        gtn.clear()
+        g_nn_grads.release()
+        g_rm.free()
+        g_rv.free()
+
+        // 3. Conv3d forward + backward parity against CPU Tape!
+        let v3 = heme.Tensor.from_vec([1, 3, 3, 3, 2], Vec.from_fn(54) { i =>
+            (i.to_f32() * 0.27).sin() * 0.6
+        })?
+        let k3 = heme.Tensor.from_vec([2, 2, 2, 2, 3], Vec.from_fn(48) { i =>
+            (i.to_f32() * 0.43).cos() * 0.4
+        })?
+        let ct3 = heme.Tape.new()
+        let cv3 = ct3.var(v3)
+        let ck3 = ct3.var(k3)
+        let cl3 = ct3.mean(ct3.square(ct3.conv3d(cv3, ck3, 1, 0)?)?)?
+        let cg3 = ct3.backward(cl3)?
+
+        let gt3 = GpuTape.new(dev)
+        let gv3 = gt3.var(GpuTensor.from_tensor(dev, v3)?)?
+        let gk3 = gt3.var(GpuTensor.from_tensor(dev, k3)?)?
+        let gl3 = gt3.mean(gt3.square(gt3.conv3d(gv3, gk3, 1, 0)?)?)?
+        let gg3 = gt3.backward(gl3)?
+        gtt_assert_gpu_close(gt3.value(gl3)?, ct3.value(cl3)?, 1.0e-4)?
+        gtt_assert_gpu_close(gg3.get(gv3)?, cg3.get(cv3)?, 1.0e-4)?
+        gtt_assert_gpu_close(gg3.get(gk3)?, cg3.get(ck3)?, 1.0e-4)?
+        gt3.clear()
+        gg3.release()
+
+        // 4. All core losses: l1_loss, smooth_l1_loss, huber_loss, bce_with_logits, kl_div, nll_loss, cosine_embedding_loss.
+        let p_t = heme.Tensor.new([2, 4], [0.4, -0.3, 1.2, -0.8, 0.7, 0.1, -0.5, 0.9])?
+        let q_t = heme.Tensor.new([2, 4], [0.2, 0.3, 0.4, 0.1, 0.5, 0.2, 0.1, 0.2])?
+        let cos_y = heme.Tensor.new([2], [1.0, -1.0])?
+        let cls_idx = heme.IndexTensor.new([2], [2, 0])?
+
+        let ctl = heme.Tape.new()
+        let cp = ctl.var(p_t)
+        let cq = ctl.const_var(q_t)
+        let cl_all = ctl.add(
+            ctl.add(
+                ctl.add(ctl.l1_loss(cp, cq, .Mean)?, ctl.smooth_l1_loss(cp, cq, 0.5, .Mean)?)?,
+                ctl.add(ctl.huber_loss(cp, cq, 0.5, .Mean)?, ctl.bce_with_logits(cp, cq)?)?,
+            )?,
+            ctl.add(
+                ctl.add(
+                    ctl.kl_div(ctl.log_softmax(cp, 1)?, cq, .Mean)?,
+                    ctl.nll_loss(ctl.log_softmax(cp, 1)?, cls_idx, heme.CrossEntropyOptions {})?,
+                )?,
+                ctl.cosine_embedding_loss(cp, cq, ctl.const_var(cos_y), 0.1, .Mean)?,
+            )?,
+        )?
+        let cgl = ctl.backward(cl_all)?
+
+        let gtl = GpuTape.new(dev)
+        let gp = gtl.var(GpuTensor.from_tensor(dev, p_t)?)?
+        let gq = gtl.const_var(GpuTensor.from_tensor(dev, q_t)?)?
+        let gl_all = gtl.add(
+            gtl.add(
+                gtl.add(gtl.l1_loss(gp, gq, .Mean)?, gtl.smooth_l1_loss(gp, gq, 0.5, .Mean)?)?,
+                gtl.add(gtl.huber_loss(gp, gq, 0.5, .Mean)?, gtl.bce_with_logits(gp, gq)?)?,
+            )?,
+            gtl.add(
+                gtl.add(
+                    gtl.kl_div(gtl.log_softmax(gp, 1)?, gq, .Mean)?,
+                    gtl.nll_loss(gtl.log_softmax(gp, 1)?, cls_idx, heme.CrossEntropyOptions {})?,
+                )?,
+                gtl.cosine_embedding_loss(
+                    gp, gq, gtl.const_var(GpuTensor.from_tensor(dev, cos_y)?)?, 0.1, .Mean,
+                )?,
+            )?,
+        )?
+        let ggl = gtl.backward(gl_all)?
+        gtt_assert_gpu_close(gtl.value(gl_all)?, ctl.value(cl_all)?, 1.0e-4)?
+        gtt_assert_gpu_close(ggl.get(gp)?, cgl.get(cp)?, 1.0e-4)?
+        gtl.clear()
+        ggl.release()
+    }
+}
+
+test "GpuRmsprop, GpuAdagrad, GpuLion, GPU grad clipping, GpuOptimizer, and GpuGradScaler match CPU" {
+    provide { Native } {
+        if !has_ref_backend(TET_REF_LIB)? { return }
+        let dev = GpuDevice.new(TET_REF_LIB, 0)?
+
+        let w0 = heme.Tensor.new([2, 2], [0.5, -0.3, 0.2, 0.7])?
+        let b0 = heme.Tensor.new([2], [0.1, -0.2])?
+        let x0 = heme.Tensor.new([2, 2], [1.0, -0.5, 0.25, 0.75])?
+        let y0 = heme.Tensor.new([2, 2], [0.8, -0.2, -0.4, 0.6])?
+        let x_g = GpuTensor.from_tensor(dev, x0)?
+        let y_g = GpuTensor.from_tensor(dev, y0)?
+
+        // 1. GpuRmsprop (centered + momentum + weight_decay) vs CPU EagerRmsprop.
+        let rms_cfg = heme.EagerRmspropConfig {
+            lr: 0.03, alpha: 0.9, epsilon: 1.0e-6, momentum: 0.5, weight_decay: 0.01, centered: true,
+        }
+        let c_rms = heme.EagerRmsprop.new(rms_cfg)?
+        let g_rms = GpuRmsprop.new(dev, rms_cfg)?
+        let cp1: Vec<heme.Tensor> = [w0.clone(), b0.clone()]
+        let gp1: Vec<GpuTensor> = [GpuTensor.from_tensor(dev, w0)?, GpuTensor.from_tensor(dev, b0)?]
+        for _ in 0..4 {
+            let (cv, cg) = gtt_cpu_linear_grads(cp1, x0, y0)?
+            c_rms.step(mut cp1, cv, cg)?
+            let (gv, gg) = gtt_gpu_linear_grads(dev, gp1, x_g, y_g)?
+            g_rms.step(mut gp1, gv, gg)?
+        }
+        gtt_assert_gpu_close(gp1[0], cp1[0], 1.0e-4)?
+        gtt_assert_gpu_close(gp1[1], cp1[1], 1.0e-4)?
+
+        // 2. GpuAdagrad vs CPU EagerAdagrad.
+        let ada_cfg = heme.EagerAdagradConfig { lr: 0.05, epsilon: 1.0e-8, weight_decay: 0.01 }
+        let c_ada = heme.EagerAdagrad.new(ada_cfg)?
+        let g_ada = GpuAdagrad.new(dev, ada_cfg)?
+        let cp2: Vec<heme.Tensor> = [w0.clone(), b0.clone()]
+        let gp2: Vec<GpuTensor> = [GpuTensor.from_tensor(dev, w0)?, GpuTensor.from_tensor(dev, b0)?]
+        for _ in 0..4 {
+            let (cv, cg) = gtt_cpu_linear_grads(cp2, x0, y0)?
+            c_ada.step(mut cp2, cv, cg)?
+            let (gv, gg) = gtt_gpu_linear_grads(dev, gp2, x_g, y_g)?
+            g_ada.step(mut gp2, gv, gg)?
+        }
+        gtt_assert_gpu_close(gp2[0], cp2[0], 1.0e-4)?
+        gtt_assert_gpu_close(gp2[1], cp2[1], 1.0e-4)?
+
+        // 3. GpuLion vs CPU EagerLion.
+        let lion_cfg = heme.EagerLionConfig { lr: 0.01, beta1: 0.9, beta2: 0.99, weight_decay: 0.02 }
+        let c_lion = heme.EagerLion.new(lion_cfg)?
+        let g_lion = GpuLion.new(dev, lion_cfg)?
+        let cp3: Vec<heme.Tensor> = [w0.clone(), b0.clone()]
+        let gp3: Vec<GpuTensor> = [GpuTensor.from_tensor(dev, w0)?, GpuTensor.from_tensor(dev, b0)?]
+        for _ in 0..4 {
+            let (cv, cg) = gtt_cpu_linear_grads(cp3, x0, y0)?
+            c_lion.step(mut cp3, cv, cg)?
+            let (gv, gg) = gtt_gpu_linear_grads(dev, gp3, x_g, y_g)?
+            g_lion.step(mut gp3, gv, gg)?
+        }
+        gtt_assert_gpu_close(gp3[0], cp3[0], 1.0e-4)?
+        gtt_assert_gpu_close(gp3[1], cp3[1], 1.0e-4)?
+
+        // 4. GPU grad clipping + multi-group GpuOptimizer + GpuGradScaler.
+        let gp4: Vec<GpuTensor> = [GpuTensor.from_tensor(dev, w0)?, GpuTensor.from_tensor(dev, b0)?]
+        let (gv4, gg4) = gtt_gpu_linear_grads(dev, gp4, x_g, y_g)?
+        let norm_before = gpu_clip_grad_norm(mut gg4, gv4, 0.25, 1.0e-6)?
+        assert norm_before > 0.0
+        gpu_clip_grad_value(mut gg4, gv4, 0.2)?
+        for v in gv4 {
+            for val in gg4.get(v)?.to_tensor()?.data() {
+                assert val.abs() <= 0.2001
+            }
+        }
+
+        let groups = gpu_split_weight_decay_groups(
+            gp4,
+            .Adam { lr: 0.05, weight_decay: 0.02 },
+            .Adam { lr: 0.05, weight_decay: 0.0 },
+        )
+        assert groups.len() == 2
+        let multi_opt = GpuOptimizer.from_groups(
+            dev, groups, .Norm { max_norm: 1.0, epsilon: 1.0e-6 },
+        )?
+        assert multi_opt.num_groups() == 2
+        let scaler = GpuGradScaler.new(16.0, 2.0, 0.5, 2)?
+        for _ in 0..2 {
+            let t = GpuTape.new(dev)
+            let vs = t.vars(gp4)?
+            let pred = t.add(t.matmul(t.const_var(x_g)?, vs[0])?, vs[1])?
+            let raw_loss_v = t.mse(pred, t.const_var(y_g)?)?
+            let raw_loss = t.value(raw_loss_v)?.item()?
+            let scaled_v = scaler.scale(mut t, raw_loss_v)?
+            let gs = t.backward(scaled_v)?
+            let out = scaler.step(mut multi_opt, mut gp4, vs, mut gs, raw_loss)?
+            assert out.stepped && out.loss.is_finite()
+        }
+        assert scaler.applied_steps() == 2 && scaler.current_scale() == 32.0
+    }
+}
+
+test "GpuAmpTrainer.open_autocast, Fp8DelayedScaling, typed I/O, GpuSwa, and full checkpointing work" {
+    provide { Native } {
+        if !has_ref_backend(TET_REF_LIB)? { return }
+
+        let g = heme.Graph.new()
+        let x = g.input(heme.Tensor.new([2, 3], [1.0, -0.5, 0.25, -0.75, 0.5, 1.0])?)
+        let y = g.data(heme.Tensor.new([2, 2], [0.8, -0.4, 0.2, 0.6])?)
+        let w = g.named_parameter("w", heme.Tensor.new([3, 2], [0.3, -0.2, 0.5, 0.1, -0.4, 0.2])?)?
+        let h = g.matmul(x, w)?
+        let loss = g.mse(h, y)?
+
+        let scaler = heme.GradScaler.new(32.0, 2.0, 0.5, 2)?
+        let policy = AutocastPolicy { compute_dtype: .F16, use_master_weights: true }
+        let amp = GpuAmpTrainer.open_autocast(
+            g, loss, .Adam { lr: 0.05 }, heme.TrainConfig {}, scaler, policy,
+            TET_REF_LIB, 0, SessionOptions {},
+        )?
+        defer GpuAmpTrainer.close(move amp)
+        assert amp.autocast_policy() == .Some(policy)
+        amp.with_fp8_scaling(Fp8DelayedScaling.new(.F8E4m3, 4, 1)?)
+        amp.monitor_fp8_node(h)?
+
+        let o1 = amp.step()?
+        let o2 = amp.step()?
+        assert o1.stepped && o2.stepped && o2.loss < o1.loss
+        assert amp.current_scale() == 64.0
+        assert (amp.fp8_scale() ?? 0.0) > 0.0
+
+        // Typed I/O and set_math_mode on GpuAmpTrainer.
+        amp.set_math_mode(.Bf16)?
+        let w_typed = amp.read_typed(w)?
+        assert w_typed.dtype() == .F32
+        amp.assign_typed(x, heme.TypedTensor.from_tensor(
+            heme.Tensor.new([2, 3], [0.5, 0.5, -0.5, 1.0, -1.0, 0.25])?, .F32,
+        ))?
+
+        // Full checkpoint round-trip preserves weights + optimizer moments + LR + GradScaler + meta!
+        let ckpt = amp.save_full_checkpoint(GpuCheckpointMeta {
+            global_step: 2, epochs_completed: 1, rng_seed: 99,
+        })?
+        let w_at_ckpt = amp.read(w)?
+        let _ = amp.step()?
+        let _ = amp.step()?
+        let meta = amp.restore_full_checkpoint(ckpt)?
+        assert meta.global_step == 2 && meta.epochs_completed == 1 && meta.rng_seed == 99
+        assert amp.current_scale() == 64.0
+        cuda_assert_close(amp.read(w)?, w_at_ckpt, 1.0e-6)
+
+        // Download FP32 master weights back to original host graph `g`.
+        amp.download(mut g)?
+        cuda_assert_close(g.read(w)?.to_owned(), w_at_ckpt, 1.0e-6)
+
+        // Device-resident GpuSwa matches CPU Swa!
+        let gs = heme.Graph.new()
+        let xs = gs.input(heme.Tensor.new([2, 2], [1.0, 2.0, -1.0, 0.5])?)
+        let ys = gs.data(heme.Tensor.new([2, 1], [1.0, -0.5])?)
+        let ws = gs.parameter(heme.Tensor.new([2, 1], [0.5, -0.5])?)
+        let ls = gs.mse(gs.matmul(xs, ws)?, ys)?
+        gs.minimize(ls, .Sgd { lr: 0.2 })?
+        let sess = Session.open(gs, TET_REF_LIB, 0)?
+        defer Session.close(move sess)
+        let cpu_swa = heme.Swa.new(gs, 1)?
+        let gpu_swa = GpuSwa.new(sess, 1)?
+        defer gpu_swa.free()
+        for step_i in 0..4 {
+            let _ = gs.train_step()?
+            let _ = sess.train_step()?
+            let _ = cpu_swa.maybe_update(gs, step_i)?
+            let _ = gpu_swa.maybe_update(sess, step_i)?
+        }
+        assert gpu_swa.n_averaged() == 3
+        let live_w = sess.read(ws)?
+        gpu_swa.apply_to(mut sess)?
+        assert gpu_swa.is_applied()
+        cuda_assert_close(sess.read(ws)?, cpu_swa.averaged_values()[0], 1.0e-4)
+        gpu_swa.restore(mut sess)?
+        assert !gpu_swa.is_applied()
+        assert sess.read(ws)?.data().eq(live_w.data())
+    }
+}
+
+test "DynamicSession shares weights across shapes, trains, supports typed/index inputs & control flow" {
+    provide { Native } {
+        if !has_ref_backend(TET_REF_LIB)? { return }
+
+        let ds = DynamicSession.empty(4, TET_REF_LIB, 0, SessionOptions {})?
+        defer DynamicSession.close(move ds)
+        ds.register_shared_weight("w", heme.Tensor.new([3, 2], [0.5, -0.5, 0.25, 0.75, -0.25, 0.5])?)?
+        assert ds.shared_weight_count() == 1
+
+        // Inference across two different batch sizes shares the single device weight buffer!
+        let x2 = heme.Tensor.new([2, 3], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+        let x3 = heme.Tensor.new([3, 3], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])?
+        let o2 = ds.run_with([x2.clone()]) { mut g, ins =>
+            let w = g.named_parameter("w", heme.Tensor.zeros([3, 2])?)?
+            [g.matmul(ins[0], w)?]
+        }?
+        let o3 = ds.run_with([x3.clone()]) { mut g, ins =>
+            let w = g.named_parameter("w", heme.Tensor.zeros([3, 2])?)?
+            [g.matmul(ins[0], w)?]
+        }?
+        assert ds.shared_weight_count() == 1
+        cuda_assert_close(o2[0], heme.Tensor.new([2, 2], [0.5, -0.5, 0.25, 0.75])?, 1.0e-5)
+        cuda_assert_close(o3[0], heme.Tensor.new([3, 2], [0.5, -0.5, 0.25, 0.75, -0.25, 0.5])?, 1.0e-5)
+
+        // Training on shape [2, 3] updates shared weight "w", immediately visible to shape [3, 3]!
+        let y2 = heme.Tensor.new([2, 2], [1.0, 0.0, 0.0, 1.0])?
+        let loss1 = ds.train_step_with([.Float(x2.clone()), .Float(y2.clone())]) { mut g, ins =>
+            let w = g.named_parameter("w", heme.Tensor.zeros([3, 2])?)?
+            let l = g.mse(g.matmul(ins[0], w)?, ins[1])?
+            g.minimize(l, .Sgd { lr: 0.2 })?
+            l
+        }?
+        let w_after = ds.read_shared_weight("w")?
+        let o3_after = ds.run_with([x3]) { mut g, ins =>
+            let w = g.named_parameter("w", heme.Tensor.zeros([3, 2])?)?
+            [g.matmul(ins[0], w)?]
+        }?
+        assert loss1 > 0.0
+        cuda_assert_close(o3_after[0], w_after, 1.0e-5)
+
+        // Mixed TypedTensor / IndexTensor + Cond control-flow graph on DynamicSession!
+        let emb_idx = heme.IndexTensor.new([2], [2, 0])?
+        let flag_pos = heme.Tensor.scalar(1.0)
+        let mixed_out = ds.run_mixed_with([.Indices(emb_idx), .Float(flag_pos)]) { mut g, ins =>
+            let tbl = g.constant(heme.Tensor.new([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?)
+            let picked = g.index_select(tbl, ins[0], 0)?
+            let res = g.cond(
+                ins[1],
+                { mut bg => bg.add(picked, bg.scalar(10.0))? },
+                { mut bg => bg.sub(picked, bg.scalar(10.0))? },
+            )?
+            [res]
+        }?
+        cuda_assert_close(
+            mixed_out[0].to_tensor(), heme.Tensor.new([2, 2], [15.0, 16.0, 11.0, 12.0])?, 1.0e-5,
+        )
+    }
+}
+
+test "GpuTrainer covers Indexed/Sequence/Prefetch/AsyncPrefetch loaders, multi-input, SWA, EMA+AMP/Dist, multi-unit FSDP, and callbacks" {
+    provide { Native, std.tasks.PoolTasks } {
+        if !has_ref_backend(TET_REF_LIB)? { return }
+
+        // 1. IndexedDataLoader + sparse cross-entropy on GPU.
+        let ix_x = heme.Tensor.new([4, 2], [1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0])?
+        let ix_y = heme.IndexTensor.new([4], [0, 1, 0, 1])?
+        let ix_loader = heme.IndexedDataLoader.new(
+            heme.IndexedDataset.new(ix_x, ix_y)?, 2, heme.DataLoader.Options { drop_last: true },
+        )?
+        let g_ix = heme.Graph.new()
+        let gx_ix = g_ix.input(heme.Tensor.zeros([2, 2])?)
+        let gy_ix = g_ix.index_input(heme.IndexTensor.new([2], [0, 0])?)?
+        let gw_ix = g_ix.parameter(heme.Tensor.zeros([2, 2])?)
+        let gl_ix = g_ix.cross_entropy_indices(
+            g_ix.matmul(gx_ix, gw_ix)?, gy_ix, heme.CrossEntropyOptions {},
+        )?
+        g_ix.minimize(gl_ix, .Adam { lr: 0.2 })?
+        let s_ix = Session.open(g_ix, TET_REF_LIB, 0)?
+        defer Session.close(move s_ix)
+        let gt_ix = GpuTrainer.new(heme.TrainLoopConfig { epochs: 4, seed: 1 })?
+        let no_ev_ix: Option<heme.IndexedDataLoader> = .None
+        let ix_sums = gt_ix.fit_session_indexed(mut s_ix, gx_ix, gy_ix, mut ix_loader, mut no_ev_ix)?
+        assert ix_sums.len() == 4 && ix_sums[3].train_loss < ix_sums[0].train_loss
+
+        // 2. SequenceDataLoader on GPU (embedding + mean pool + classification).
+        let seq_ds = heme.SequenceDataset.with_labels(
+            [[1i64, 2i64], [3i64, 1i64, 2i64], [2i64, 3i64], [1i64, 3i64]],
+            [0i64, 1i64, 1i64, 0i64],
+        )?
+        let seq_loader = heme.SequenceDataLoader.new(
+            move seq_ds, 2, 0, .Some(3), heme.DataLoader.Options { drop_last: true },
+        )?
+        let g_seq = heme.Graph.new()
+        let g_tok = g_seq.index_input(heme.IndexTensor.new([2, 3], [0, 0, 0, 0, 0, 0])?)?
+        let g_mask = g_seq.input(heme.Tensor.ones([2, 3])?)
+        let g_lbl = g_seq.index_input(heme.IndexTensor.new([2], [0, 0])?)?
+        let g_emb = g_seq.parameter(heme.Tensor.new([4, 2], [0.1, -0.1, 0.2, 0.3, -0.2, 0.1, 0.4, -0.2])?)
+        let emb_out = g_seq.index_select(g_emb, g_tok, 0)?
+        let masked = g_seq.mul(emb_out, g_seq.unsqueeze(g_mask, 2)?)?
+        let pooled = g_seq.squeeze(g_seq.mean_axis(masked, 1)?, 1)?
+        let seq_loss = g_seq.cross_entropy_indices(pooled, g_lbl, heme.CrossEntropyOptions {})?
+        g_seq.minimize(seq_loss, .Adam { lr: 0.2 })?
+        let s_seq = Session.open(g_seq, TET_REF_LIB, 0)?
+        defer Session.close(move s_seq)
+        let gt_seq = GpuTrainer.new(heme.TrainLoopConfig { epochs: 3, seed: 2 })?
+        let no_ev_seq: Option<heme.SequenceDataLoader> = .None
+        let seq_sums = gt_seq.fit_session_sequence(
+            mut s_seq, g_tok, .Some(g_mask), .None, .Some(g_lbl), mut seq_loader, mut no_ev_seq,
+        )?
+        assert seq_sums.len() == 3
+
+        // 3. PrefetchDataLoader & AsyncPrefetchDataLoader on GPU.
+        let (x_all, y_all) = gt_make_linear_dataset()?
+        let pf_loader = heme.PrefetchDataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?, 4, [],
+            heme.PrefetchDataLoader.Options { drop_last: true },
+        )?
+        let apf_loader = heme.AsyncPrefetchDataLoader.new(
+            heme.TensorDataset.new(x_all.clone(), .Some(y_all.clone()))?, 4, [],
+            heme.AsyncPrefetchDataLoader.Options { drop_last: true },
+        )?
+        let (gp, xp, yp, lp) = gt_make_linear_graph(4, false)?
+        gp.minimize(lp, .Adam { lr: 0.2 })?
+        let s_pf = Session.open(gp, TET_REF_LIB, 0)?
+        defer Session.close(move s_pf)
+        let gt_pf = GpuTrainer.new(heme.TrainLoopConfig { epochs: 3, seed: 3 })?
+        let no_ev_pf: Option<heme.PrefetchDataLoader> = .None
+        let pf_sums = gt_pf.fit_session_prefetch(mut s_pf, xp, .Some(yp), mut pf_loader, mut no_ev_pf)?
+        assert pf_sums.len() == 3 && pf_sums[2].train_loss < pf_sums[0].train_loss
+
+        let gt_apf = GpuTrainer.new(heme.TrainLoopConfig { epochs: 3, seed: 4 })?
+        let no_ev_apf: Option<heme.AsyncPrefetchDataLoader> = .None
+        let apf_sums = gt_apf.fit_session_async_prefetch(
+            mut s_pf, xp, .Some(yp), mut apf_loader, mut no_ev_apf,
+        )?
+        assert apf_sums.len() == 3
+        let rng_ep = std.rand.seeded(5)
+        let (ep_loss, ep_cnt) = s_pf.train_epoch_async_prefetch(xp, .Some(yp), mut apf_loader, mut rng_ep)?
+        assert ep_cnt == 2 && ep_loss.is_finite()
+
+        // 4. EMA + AMP, EMA + Distributed, and SWA compositions + Distributed callbacks!
+        let (ga, xa, ya, la) = gt_make_linear_graph(4, false)?
+        let amp = GpuAmpTrainer.open(
+            mut ga, la, .Adam { lr: 0.2 }, heme.TrainConfig {},
+            heme.GradScaler.new(32.0, 2.0, 0.5, 4)?,
+            TET_REF_LIB, 0, SessionOptions { math_mode: .Fp16 },
+        )?
+        defer GpuAmpTrainer.close(move amp)
+        let amp_ema = GpuEma.new(amp.session, 0.85)?
+        let tr_ae = gt_make_loader(x_all, y_all, true, true)?
+        let ev_ae: Option<heme.DataLoader> = .Some(gt_make_loader(x_all, y_all, false, true)?)
+        let gt_ae = GpuTrainer.new(heme.TrainLoopConfig { epochs: 4, seed: 6 })?
+        let (ae_sums, out_amp_ema) = gt_ae.fit_amp_with_ema(
+            mut amp, move amp_ema, true, la, xa, .Some(ya), mut tr_ae, mut ev_ae,
+        )?
+        assert ae_sums.len() == 4 && out_amp_ema.updates() == 8 && !out_amp_ema.is_applied()
+        out_amp_ema.free()
+
+        let (gd, xd, yd, ld) = gt_make_linear_graph(2, false)?
+        let dist = DistributedSession.open_grad_allreduce(
+            mut gd, ld, .Adam { lr: 0.2 }, heme.TrainConfig {},
+            TET_REF_LIB, [0, 1], SessionOptions {},
+        )?
+        defer DistributedSession.close(move dist)
+        let d_ema = GpuEma.new_distributed(dist, TET_REF_LIB, 0, 0.85)?
+        let tr_de = gt_make_loader(x_all, y_all, true, true)?
+        let ev_de: Option<heme.DataLoader> = .Some(gt_make_loader(x_all, y_all, false, true)?)
+        let gt_de = GpuTrainer.new(heme.TrainLoopConfig { epochs: 3, seed: 7 })?
+        let (de_sums, out_de_ema) = gt_de.fit_distributed_parallel_with_ema(
+            mut dist, move d_ema, true, xd, .Some(yd), mut tr_de, mut ev_de,
+        )?
+        assert de_sums.len() == 3 && out_de_ema.updates() == 6 && !out_de_ema.is_applied()
+        out_de_ema.free()
+
+        // Distributed callbacks test.
+        let step_cb_cnt: u64 = 0
+        let epoch_cb_cnt: u64 = 0
+        let tr_cb = gt_make_loader(x_all, y_all, false, true)?
+        let no_ev_cb: Option<heme.DataLoader> = .None
+        let gt_cb = GpuTrainer.new(heme.TrainLoopConfig { epochs: 2, seed: 8 })?
+        let _ = gt_cb.fit_distributed_with_callbacks(
+            mut dist, xd, .Some(yd), mut tr_cb, mut no_ev_cb,
+            { _, _, _ => { step_cb_cnt += 1 } },
+            { _ => { epoch_cb_cnt += 1; true } },
+        )?
+        assert step_cb_cnt == 4 && epoch_cb_cnt == 2
+
+        // SWA via GpuTrainer.fit_session_with_swa.
+        let (g_sw, x_sw, y_sw, l_sw) = gt_make_linear_graph(4, false)?
+        g_sw.minimize(l_sw, .Adam { lr: 0.2 })?
+        let s_sw = Session.open(g_sw, TET_REF_LIB, 0)?
+        defer Session.close(move s_sw)
+        let swa = GpuSwa.new(s_sw, 2)?
+        let tr_sw = gt_make_loader(x_all, y_all, true, true)?
+        let ev_sw: Option<heme.DataLoader> = .Some(gt_make_loader(x_all, y_all, false, true)?)
+        let gt_sw = GpuTrainer.new(heme.TrainLoopConfig { epochs: 4, seed: 9 })?
+        let (sw_sums, out_swa) = gt_sw.fit_session_with_swa(
+            mut s_sw, move swa, true, x_sw, .Some(y_sw), mut tr_sw, mut ev_sw,
+        )?
+        assert sw_sums.len() == 4 && out_swa.n_averaged() == 6 && !out_swa.is_applied()
+        out_swa.free()
+
+        // 5. Multi-unit FSDP (`units.len() == 2`) via fit_fsdp_units_parallel_with_callbacks!
+        let u0 = heme.Graph.new()
+        let ux0 = u0.input(heme.Tensor.zeros([2, 2])?)
+        let uw0 = u0.parameter(heme.Tensor.new([2, 3], [0.2, -0.1, 0.3, -0.2, 0.1, 0.2])?)
+        let uy0 = u0.tanh(u0.matmul(ux0, uw0)?)?
+
+        let u1 = heme.Graph.new()
+        let ux1 = u1.input(heme.Tensor.zeros([2, 3])?)
+        let ut1 = u1.data(heme.Tensor.zeros([2, 2])?)
+        let uw1 = u1.parameter(heme.Tensor.new([3, 2], [0.1, -0.2, 0.3, 0.1, -0.1, 0.2])?)
+        let uy1 = u1.matmul(ux1, uw1)?
+        let ul1 = u1.mse(uy1, ut1)?
+
+        let inter_u: Vec<heme.Graph> = Vec.with_capacity(1)
+        inter_u.push(move u0)
+        let fsdp_u = FsdpSession.open_units(
+            mut inter_u,
+            [PipelineStageSpec { input: ux0, output: uy0 }],
+            mut u1,
+            PipelineFinalStageSpec { input: ux1, target: ut1, output: uy1, loss: ul1 },
+            .Adam { lr: 0.2 },
+            heme.TrainConfig {},
+            TET_REF_LIB,
+            [0, 1],
+            SessionOptions {},
+        )?
+        defer FsdpSession.close(move fsdp_u)
+
+        let tr_fu = gt_make_loader(x_all, y_all, true, true)?
+        let ev_fu: Option<heme.DataLoader> = .Some(gt_make_loader(x_all, y_all, false, true)?)
+        let gt_fu = GpuTrainer.new(heme.TrainLoopConfig { epochs: 4, seed: 10 })?
+        let fu_steps: u64 = 0
+        let fu_sums = gt_fu.fit_fsdp_units_parallel_with_callbacks(
+            mut fsdp_u, mut tr_fu, mut ev_fu,
+            { _, _, _ => { fu_steps += 1 } },
+            { _ => true },
+        )?
+        assert fu_sums.len() == 4 && fu_steps == 8
+        assert fu_sums[3].train_loss < fu_sums[0].train_loss
+        assert (fu_sums[3].eval_loss ?? 999.0) < (fu_sums[0].eval_loss ?? 999.0)
+
+        // 6. Multi-input heterogeneous batches & GpuMultiStep with Cond control flow.
+        let (g_mi, x_mi, y_mi, l_mi) = gt_make_linear_graph(2, false)?
+        g_mi.minimize(l_mi, .Adam { lr: 0.2 })?
+        let s_mi = Session.open(g_mi, TET_REF_LIB, 0)?
+        defer Session.close(move s_mi)
+        let bx1 = heme.Tensor.new([2, 2], [1.0, 0.0, 0.0, 1.0])?
+        let by1 = heme.Tensor.new([2, 2], [2.0, -0.5, -1.0, 1.5])?
+        let tr_mi: Vec<Vec<GpuBatchInput>> = [[.Float(x_mi, bx1.clone()), .Float(y_mi, by1.clone())]]
+        let gt_mi = GpuTrainer.new(heme.TrainLoopConfig { epochs: 3, seed: 11 })?
+        let mi_sums = gt_mi.fit_session_multi_input(
+            mut s_mi, tr_mi, .Some(tr_mi.view_of()), { _, _, _ => {} }, { _ => true },
+        )?
+        assert mi_sums.len() == 3 && mi_sums[2].train_loss < mi_sums[0].train_loss
+
+        let g_cf = heme.Graph.new()
+        let cf_x = g_cf.input(heme.Tensor.new([2, 2], [1.0, -0.5, 0.5, 1.0])?)
+        let cf_flag = g_cf.input(heme.Tensor.scalar(1.0))
+        let cf_w = g_cf.parameter(heme.Tensor.new([2, 2], [0.4, -0.2, 0.1, 0.5])?)
+        let cf_t = g_cf.data(heme.Tensor.new([2, 2], [1.0, 0.0, 0.0, 1.0])?)
+        let cf_br = g_cf.cond(
+            cf_flag,
+            { mut bg => bg.add(cf_x, bg.scalar(0.25))? },
+            { mut bg => bg.sub(cf_x, bg.scalar(0.25))? },
+        )?
+        let cf_loss = g_cf.mse(g_cf.matmul(cf_br, cf_w)?, cf_t)?
+        let cf_step = g_cf.add_optimizer(cf_loss, [cf_w], .Sgd { lr: 0.1 }, heme.TrainConfig {})?
+        let s_cf = Session.open(g_cf, TET_REF_LIB, 0)?
+        defer Session.close(move s_cf)
+        let ms_cf = GpuMultiStep.new(s_cf, cf_step)?
+        let l_cf1 = ms_cf.step(mut s_cf)?
+        let l_cf2 = ms_cf.step(mut s_cf)?
+        assert l_cf1.is_finite() && l_cf2 < l_cf1
+    }
+}

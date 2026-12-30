@@ -58,7 +58,8 @@ HE_INLINE bool has_b_operand(uint64_t op) {
            op == HE_GATHER_AXIS || op == HE_SCATTER_ADD ||
            op == HE_INDEX_SELECT || op == HE_INDEX_ADD ||
            op == HE_QMATMUL || op == HE_CONV3D ||
-           op == HE_GROUPED_GEMM || op == HE_PAGED_ATTN;
+           op == HE_GROUPED_GEMM || op == HE_PAGED_ATTN ||
+           op == HE_OP_FLASH_ATTN_VARLEN;
 }
 
 HE_INLINE bool has_b_operand(const HemeSpec &s) {
@@ -68,7 +69,8 @@ HE_INLINE bool has_b_operand(const HemeSpec &s) {
 
 HE_INLINE bool has_c_operand(uint64_t op) {
     return op == HE_SELECT || op == HE_SCATTER_ADD || op == HE_INDEX_ADD ||
-           op == HE_GROUPED_GEMM || op == HE_PAGED_ATTN;
+           op == HE_GROUPED_GEMM || op == HE_PAGED_ATTN ||
+           op == HE_OP_FLASH_ATTN_VARLEN;
 }
 
 HE_INLINE bool has_c_operand(const HemeSpec &s) {
@@ -83,15 +85,27 @@ HE_INLINE bool has_c_operand(const HemeSpec &s) {
 // --- ABI v4 dtype metadata and byte-size helpers ---
 
 HE_INLINE bool is_valid_dtype(uint32_t dt) {
-    return dt <= HE_DTYPE_Q8_0;
+    return dt <= HE_DTYPE_U64;
 }
 
 HE_INLINE bool is_float_dtype(uint32_t dt) {
-    return dt <= HE_DTYPE_F8_E5M2;
+    return dt <= HE_DTYPE_F8_E5M2 || dt == HE_DTYPE_F64;
+}
+
+HE_INLINE bool is_signed_int_dtype(uint32_t dt) {
+    return dt == HE_DTYPE_I8 || dt == HE_DTYPE_I16 || dt == HE_DTYPE_I32 || dt == HE_DTYPE_I64;
+}
+
+HE_INLINE bool is_unsigned_int_dtype(uint32_t dt) {
+    return dt == HE_DTYPE_U8 || dt == HE_DTYPE_U16 || dt == HE_DTYPE_U32 || dt == HE_DTYPE_U64;
+}
+
+HE_INLINE bool is_int_dtype(uint32_t dt) {
+    return is_signed_int_dtype(dt) || is_unsigned_int_dtype(dt);
 }
 
 HE_INLINE bool is_scalar_dtype(uint32_t dt) {
-    return dt <= HE_DTYPE_BOOL;
+    return dt <= HE_DTYPE_BOOL || (dt >= HE_DTYPE_F64 && dt <= HE_DTYPE_U64);
 }
 
 HE_INLINE bool is_quant_dtype(uint32_t dt) {
@@ -106,11 +120,14 @@ HE_INLINE bool dtype_byte_size(uint32_t dtype, uint64_t count, uint64_t &bytes_o
     switch (dtype) {
     case HE_DTYPE_F32:
     case HE_DTYPE_I32:
+    case HE_DTYPE_U32:
         if (count > UINT64_MAX / 4ULL) return false;
         bytes_out = count * 4ULL;
         return true;
     case HE_DTYPE_F16:
     case HE_DTYPE_BF16:
+    case HE_DTYPE_I16:
+    case HE_DTYPE_U16:
         if (count > UINT64_MAX / 2ULL) return false;
         bytes_out = count * 2ULL;
         return true;
@@ -121,7 +138,9 @@ HE_INLINE bool dtype_byte_size(uint32_t dtype, uint64_t count, uint64_t &bytes_o
     case HE_DTYPE_BOOL:
         bytes_out = count;
         return true;
+    case HE_DTYPE_F64:
     case HE_DTYPE_I64:
+    case HE_DTYPE_U64:
         if (count > UINT64_MAX / 8ULL) return false;
         bytes_out = count * 8ULL;
         return true;
@@ -368,18 +387,23 @@ HE_INLINE uint16_t load_u16_le(const uint8_t *p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
 }
 
-// Generic scalar dtype load/store helpers for host & device.
+// Generic scalar dtype load/store helpers for host & device (with native f64/i64/u64 fidelity).
 HE_INLINE float load_scalar_as_f32(const void *buf, uint32_t dtype, uint64_t idx) {
     switch (dtype) {
     case HE_DTYPE_F32: return static_cast<const float *>(buf)[idx];
+    case HE_DTYPE_F64: return static_cast<float>(static_cast<const double *>(buf)[idx]);
     case HE_DTYPE_F16: return f16_to_f32(static_cast<const uint16_t *>(buf)[idx]);
     case HE_DTYPE_BF16: return bf16_to_f32(static_cast<const uint16_t *>(buf)[idx]);
     case HE_DTYPE_F8_E4M3: return f8_e4m3_to_f32(static_cast<const uint8_t *>(buf)[idx]);
     case HE_DTYPE_F8_E5M2: return f8_e5m2_to_f32(static_cast<const uint8_t *>(buf)[idx]);
     case HE_DTYPE_I32: return static_cast<float>(static_cast<const int32_t *>(buf)[idx]);
     case HE_DTYPE_I64: return static_cast<float>(static_cast<const int64_t *>(buf)[idx]);
+    case HE_DTYPE_I16: return static_cast<float>(static_cast<const int16_t *>(buf)[idx]);
     case HE_DTYPE_I8: return static_cast<float>(static_cast<const int8_t *>(buf)[idx]);
     case HE_DTYPE_U8: return static_cast<float>(static_cast<const uint8_t *>(buf)[idx]);
+    case HE_DTYPE_U16: return static_cast<float>(static_cast<const uint16_t *>(buf)[idx]);
+    case HE_DTYPE_U32: return static_cast<float>(static_cast<const uint32_t *>(buf)[idx]);
+    case HE_DTYPE_U64: return static_cast<float>(static_cast<const uint64_t *>(buf)[idx]);
     case HE_DTYPE_BOOL: return static_cast<const uint8_t *>(buf)[idx] ? 1.0f : 0.0f;
     default: return 0.0f;
     }
@@ -389,6 +413,9 @@ HE_INLINE void store_f32_as_scalar(void *buf, uint32_t dtype, uint64_t idx, floa
     switch (dtype) {
     case HE_DTYPE_F32:
         static_cast<float *>(buf)[idx] = v;
+        break;
+    case HE_DTYPE_F64:
+        static_cast<double *>(buf)[idx] = static_cast<double>(v);
         break;
     case HE_DTYPE_F16:
         static_cast<uint16_t *>(buf)[idx] = f32_to_f16_rne(v);
@@ -408,11 +435,23 @@ HE_INLINE void store_f32_as_scalar(void *buf, uint32_t dtype, uint64_t idx, floa
     case HE_DTYPE_I64:
         static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(v);
         break;
+    case HE_DTYPE_I16:
+        static_cast<int16_t *>(buf)[idx] = static_cast<int16_t>(v);
+        break;
     case HE_DTYPE_I8:
         static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v);
         break;
     case HE_DTYPE_U8:
         static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v);
+        break;
+    case HE_DTYPE_U16:
+        static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(v);
+        break;
+    case HE_DTYPE_U32:
+        static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(v);
+        break;
+    case HE_DTYPE_U64:
+        static_cast<uint64_t *>(buf)[idx] = static_cast<uint64_t>(v);
         break;
     case HE_DTYPE_BOOL:
         static_cast<uint8_t *>(buf)[idx] = (v != 0.0f) ? 1u : 0u;
@@ -422,10 +461,125 @@ HE_INLINE void store_f32_as_scalar(void *buf, uint32_t dtype, uint64_t idx, floa
     }
 }
 
+HE_INLINE double load_scalar_as_f64(const void *buf, uint32_t dtype, uint64_t idx) {
+    switch (dtype) {
+    case HE_DTYPE_F64: return static_cast<const double *>(buf)[idx];
+    case HE_DTYPE_F32: return static_cast<double>(static_cast<const float *>(buf)[idx]);
+    case HE_DTYPE_I32: return static_cast<double>(static_cast<const int32_t *>(buf)[idx]);
+    case HE_DTYPE_I64: return static_cast<double>(static_cast<const int64_t *>(buf)[idx]);
+    case HE_DTYPE_U32: return static_cast<double>(static_cast<const uint32_t *>(buf)[idx]);
+    case HE_DTYPE_U64: return static_cast<double>(static_cast<const uint64_t *>(buf)[idx]);
+    default: return static_cast<double>(load_scalar_as_f32(buf, dtype, idx));
+    }
+}
+
+HE_INLINE void store_f64_as_scalar(void *buf, uint32_t dtype, uint64_t idx, double v) {
+    switch (dtype) {
+    case HE_DTYPE_F64: static_cast<double *>(buf)[idx] = v; break;
+    case HE_DTYPE_F32: static_cast<float *>(buf)[idx] = static_cast<float>(v); break;
+    case HE_DTYPE_I64: static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(v); break;
+    case HE_DTYPE_U64: static_cast<uint64_t *>(buf)[idx] = static_cast<uint64_t>(v); break;
+    case HE_DTYPE_I32: static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(v); break;
+    case HE_DTYPE_U32: static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(v); break;
+    case HE_DTYPE_I16: static_cast<int16_t *>(buf)[idx] = static_cast<int16_t>(v); break;
+    case HE_DTYPE_U16: static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(v); break;
+    case HE_DTYPE_BOOL: static_cast<uint8_t *>(buf)[idx] = (v != 0.0) ? 1u : 0u; break;
+    default: store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v)); break;
+    }
+}
+
+HE_INLINE int64_t load_scalar_as_i64(const void *buf, uint32_t dtype, uint64_t idx) {
+    switch (dtype) {
+    case HE_DTYPE_I64: return static_cast<const int64_t *>(buf)[idx];
+    case HE_DTYPE_I32: return static_cast<int64_t>(static_cast<const int32_t *>(buf)[idx]);
+    case HE_DTYPE_I16: return static_cast<int64_t>(static_cast<const int16_t *>(buf)[idx]);
+    case HE_DTYPE_I8: return static_cast<int64_t>(static_cast<const int8_t *>(buf)[idx]);
+    case HE_DTYPE_U64: return static_cast<int64_t>(static_cast<const uint64_t *>(buf)[idx]);
+    case HE_DTYPE_U32: return static_cast<int64_t>(static_cast<const uint32_t *>(buf)[idx]);
+    case HE_DTYPE_U16: return static_cast<int64_t>(static_cast<const uint16_t *>(buf)[idx]);
+    case HE_DTYPE_U8: return static_cast<int64_t>(static_cast<const uint8_t *>(buf)[idx]);
+    case HE_DTYPE_BOOL: return static_cast<const uint8_t *>(buf)[idx] ? 1LL : 0LL;
+    case HE_DTYPE_F64: return static_cast<int64_t>(static_cast<const double *>(buf)[idx]);
+    default: return static_cast<int64_t>(load_scalar_as_f32(buf, dtype, idx));
+    }
+}
+
+HE_INLINE void store_i64_as_scalar(void *buf, uint32_t dtype, uint64_t idx, int64_t v) {
+    switch (dtype) {
+    case HE_DTYPE_I64: static_cast<int64_t *>(buf)[idx] = v; break;
+    case HE_DTYPE_I32: static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(v); break;
+    case HE_DTYPE_I16: static_cast<int16_t *>(buf)[idx] = static_cast<int16_t>(v); break;
+    case HE_DTYPE_I8: static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v); break;
+    case HE_DTYPE_U64: static_cast<uint64_t *>(buf)[idx] = static_cast<uint64_t>(v); break;
+    case HE_DTYPE_U32: static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(v); break;
+    case HE_DTYPE_U16: static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(v); break;
+    case HE_DTYPE_U8: static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v); break;
+    case HE_DTYPE_BOOL: static_cast<uint8_t *>(buf)[idx] = (v != 0) ? 1u : 0u; break;
+    case HE_DTYPE_F64: static_cast<double *>(buf)[idx] = static_cast<double>(v); break;
+    default: store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v)); break;
+    }
+}
+
+HE_INLINE uint64_t load_scalar_as_u64(const void *buf, uint32_t dtype, uint64_t idx) {
+    switch (dtype) {
+    case HE_DTYPE_U64: return static_cast<const uint64_t *>(buf)[idx];
+    case HE_DTYPE_U32: return static_cast<uint64_t>(static_cast<const uint32_t *>(buf)[idx]);
+    case HE_DTYPE_U16: return static_cast<uint64_t>(static_cast<const uint16_t *>(buf)[idx]);
+    case HE_DTYPE_U8: return static_cast<uint64_t>(static_cast<const uint8_t *>(buf)[idx]);
+    case HE_DTYPE_BOOL: return static_cast<const uint8_t *>(buf)[idx] ? 1ULL : 0ULL;
+    default: return static_cast<uint64_t>(load_scalar_as_i64(buf, dtype, idx));
+    }
+}
+
+HE_INLINE void store_u64_as_scalar(void *buf, uint32_t dtype, uint64_t idx, uint64_t v) {
+    switch (dtype) {
+    case HE_DTYPE_U64: static_cast<uint64_t *>(buf)[idx] = v; break;
+    case HE_DTYPE_U32: static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(v); break;
+    case HE_DTYPE_U16: static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(v); break;
+    case HE_DTYPE_U8: static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v); break;
+    case HE_DTYPE_I64: static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(v); break;
+    case HE_DTYPE_I32: static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(v); break;
+    case HE_DTYPE_I16: static_cast<int16_t *>(buf)[idx] = static_cast<int16_t>(v); break;
+    case HE_DTYPE_I8: static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v); break;
+    case HE_DTYPE_BOOL: static_cast<uint8_t *>(buf)[idx] = (v != 0) ? 1u : 0u; break;
+    case HE_DTYPE_F64: static_cast<double *>(buf)[idx] = static_cast<double>(v); break;
+    default: store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v)); break;
+    }
+}
+
 HE_INLINE int64_t load_index_i64(const void *buf, uint32_t dtype, uint64_t idx) {
     if (dtype == HE_DTYPE_I32) return static_cast<int64_t>(static_cast<const int32_t *>(buf)[idx]);
     if (dtype == HE_DTYPE_I64) return static_cast<const int64_t *>(buf)[idx];
+    if (dtype == HE_DTYPE_U32) return static_cast<int64_t>(static_cast<const uint32_t *>(buf)[idx]);
+    if (dtype == HE_DTYPE_U64) return static_cast<int64_t>(static_cast<const uint64_t *>(buf)[idx]);
+    if (dtype == HE_DTYPE_I16) return static_cast<int64_t>(static_cast<const int16_t *>(buf)[idx]);
+    if (dtype == HE_DTYPE_U16) return static_cast<int64_t>(static_cast<const uint16_t *>(buf)[idx]);
+    if (dtype == HE_DTYPE_F64) return static_cast<int64_t>(static_cast<const double *>(buf)[idx]);
     return static_cast<int64_t>(static_cast<const float *>(buf)[idx]);
+}
+
+HE_INLINE bool decode_index_typed(const void *buf, uint32_t dtype, uint64_t elem_idx,
+                                  uint64_t limit, uint64_t &out_idx) {
+    if (dtype == HE_DTYPE_I64 || dtype == HE_DTYPE_I32 || dtype == HE_DTYPE_I16 ||
+        dtype == HE_DTYPE_I8) {
+        const int64_t v = load_scalar_as_i64(buf, dtype, elem_idx);
+        if (v < 0 || static_cast<uint64_t>(v) >= limit) return false;
+        out_idx = static_cast<uint64_t>(v);
+        return true;
+    }
+    if (dtype == HE_DTYPE_U64 || dtype == HE_DTYPE_U32 || dtype == HE_DTYPE_U16 ||
+        dtype == HE_DTYPE_U8) {
+        const uint64_t v = load_scalar_as_u64(buf, dtype, elem_idx);
+        if (v >= limit) return false;
+        out_idx = v;
+        return true;
+    }
+    const double v = load_scalar_as_f64(buf, dtype, elem_idx);
+    if (!(v >= 0.0) || v > 9007199254740992.0) return false;
+    const uint64_t idx = static_cast<uint64_t>(v);
+    if (static_cast<double>(idx) != v || idx >= limit) return false;
+    out_idx = idx;
+    return true;
 }
 
 // Deterministic Philox-2x32-10 counter-based RNG in [0, 1) for in-kernel FlashAttention dropout.
@@ -747,6 +901,164 @@ HE_INLINE float pointwise(const HemeSpec &s, uint64_t i, const float *a, const f
                             ? offset32(s, static_cast<uint32_t>(i), s.left)
                             : offset(s, i, s.left);
     return apply_unary(s.op, a[la]);
+}
+
+// --- Native double-precision (F64) and exact integer (I64 / U64) arithmetic helpers ---
+
+HE_INLINE double apply_unary_f64(uint64_t op, double x) {
+    switch (op) {
+    case HE_COPY:
+    case HE_GATHER: return x;
+    case HE_NEG: return -x;
+    case HE_SQUARE: return x * x;
+    case HE_SQRT: return sqrt(x);
+    case HE_EXP: return exp(x);
+    case HE_LOG: return log(x);
+    case HE_TANH: return tanh(x);
+    case HE_SIGMOID: {
+        const double z = exp(-fabs(x));
+        return x >= 0.0 ? 1.0 / (1.0 + z) : z / (1.0 + z);
+    }
+    case HE_SOFTPLUS: return fmax(x, 0.0) + log1p(exp(-fabs(x)));
+    case HE_RELU: return x < 0.0 ? 0.0 : x;
+    case HE_POSITIVE: return x > 0.0 ? 1.0 : 0.0;
+    case HE_ABS: return fabs(x);
+    case HE_SIGN:
+        if (x > 0.0) return 1.0;
+        if (x < 0.0) return -1.0;
+        return x == 0.0 ? 0.0 : x;
+    case HE_SIN: return sin(x);
+    case HE_COS: return cos(x);
+    case HE_ERF: return erf(x);
+    case HE_RSQRT: return 1.0 / sqrt(x);
+    case HE_FLOOR: return floor(x);
+    case HE_CEIL: return ceil(x);
+    case HE_ROUND: return round(x);
+    case HE_SILU: {
+        const double z = exp(-fabs(x));
+        const double s = x >= 0.0 ? 1.0 / (1.0 + z) : z / (1.0 + z);
+        return x * s;
+    }
+    case HE_GELU: {
+        constexpr double inv_sqrt2 = 0.70710678118654752440;
+        return 0.5 * x * (1.0 + erf(x * inv_sqrt2));
+    }
+    default: return static_cast<double>(NAN);
+    }
+}
+
+HE_INLINE double apply_binary_f64(uint64_t op, double x, double y) {
+    switch (op) {
+    case HE_ADD: return x + y;
+    case HE_SUB: return x - y;
+    case HE_MUL: return x * y;
+    case HE_DIV: return x / y;
+    case HE_POW: return pow(x, y);
+    case HE_MIN:
+        if (x != x) return x;
+        if (y != y) return y;
+        return x < y ? x : y;
+    case HE_MAX:
+        if (x != x) return x;
+        if (y != y) return y;
+        return x > y ? x : y;
+    case HE_EQ: return x == y ? 1.0 : 0.0;
+    case HE_NE: return x != y ? 1.0 : 0.0;
+    case HE_LT: return x < y ? 1.0 : 0.0;
+    case HE_LE: return x <= y ? 1.0 : 0.0;
+    case HE_GT: return x > y ? 1.0 : 0.0;
+    case HE_GE: return x >= y ? 1.0 : 0.0;
+    default: return static_cast<double>(NAN);
+    }
+}
+
+HE_INLINE int64_t apply_unary_i64(uint64_t op, int64_t x) {
+    switch (op) {
+    case HE_COPY:
+    case HE_GATHER:
+    case HE_FLOOR:
+    case HE_CEIL:
+    case HE_ROUND: return x;
+    case HE_NEG: return -x;
+    case HE_SQUARE: return x * x;
+    case HE_RELU: return x < 0 ? 0 : x;
+    case HE_POSITIVE: return x > 0 ? 1 : 0;
+    case HE_ABS: return x < 0 ? -x : x;
+    case HE_SIGN: return x > 0 ? 1 : (x < 0 ? -1 : 0);
+    default: return static_cast<int64_t>(apply_unary_f64(op, static_cast<double>(x)));
+    }
+}
+
+HE_INLINE int64_t apply_binary_i64(uint64_t op, int64_t x, int64_t y) {
+    switch (op) {
+    case HE_ADD: return static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(y));
+    case HE_SUB: return static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(y));
+    case HE_MUL: return static_cast<int64_t>(static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
+    case HE_DIV: return y != 0 ? (x / y) : 0;
+    case HE_MIN: return x < y ? x : y;
+    case HE_MAX: return x > y ? x : y;
+    case HE_EQ: return x == y ? 1 : 0;
+    case HE_NE: return x != y ? 1 : 0;
+    case HE_LT: return x < y ? 1 : 0;
+    case HE_LE: return x <= y ? 1 : 0;
+    case HE_GT: return x > y ? 1 : 0;
+    case HE_GE: return x >= y ? 1 : 0;
+    case HE_POW: {
+        if (y < 0) return 0;
+        uint64_t acc = 1, base = static_cast<uint64_t>(x), exp = static_cast<uint64_t>(y);
+        while (exp > 0) {
+            if (exp & 1ULL) acc *= base;
+            base *= base;
+            exp >>= 1;
+        }
+        return static_cast<int64_t>(acc);
+    }
+    default: return static_cast<int64_t>(apply_binary_f64(op, static_cast<double>(x), static_cast<double>(y)));
+    }
+}
+
+HE_INLINE uint64_t apply_unary_u64(uint64_t op, uint64_t x) {
+    switch (op) {
+    case HE_COPY:
+    case HE_GATHER:
+    case HE_RELU:
+    case HE_ABS:
+    case HE_FLOOR:
+    case HE_CEIL:
+    case HE_ROUND: return x;
+    case HE_NEG: return static_cast<uint64_t>(0ULL - x);
+    case HE_SQUARE: return x * x;
+    case HE_POSITIVE:
+    case HE_SIGN: return x > 0 ? 1ULL : 0ULL;
+    default: return static_cast<uint64_t>(apply_unary_f64(op, static_cast<double>(x)));
+    }
+}
+
+HE_INLINE uint64_t apply_binary_u64(uint64_t op, uint64_t x, uint64_t y) {
+    switch (op) {
+    case HE_ADD: return x + y;
+    case HE_SUB: return x - y;
+    case HE_MUL: return x * y;
+    case HE_DIV: return y != 0 ? (x / y) : 0ULL;
+    case HE_MIN: return x < y ? x : y;
+    case HE_MAX: return x > y ? x : y;
+    case HE_EQ: return x == y ? 1ULL : 0ULL;
+    case HE_NE: return x != y ? 1ULL : 0ULL;
+    case HE_LT: return x < y ? 1ULL : 0ULL;
+    case HE_LE: return x <= y ? 1ULL : 0ULL;
+    case HE_GT: return x > y ? 1ULL : 0ULL;
+    case HE_GE: return x >= y ? 1ULL : 0ULL;
+    case HE_POW: {
+        uint64_t acc = 1, base = x, exp = y;
+        while (exp > 0) {
+            if (exp & 1ULL) acc *= base;
+            base *= base;
+            exp >>= 1;
+        }
+        return acc;
+    }
+    default: return static_cast<uint64_t>(apply_binary_f64(op, static_cast<double>(x), static_cast<double>(y)));
+    }
 }
 
 // --- Reduction row indexing ---

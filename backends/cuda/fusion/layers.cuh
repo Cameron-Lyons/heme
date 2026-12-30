@@ -381,6 +381,13 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
     if (!st.dead_after(s_dn, end_slot) || !st.dead_after(s_dyn, end_slot)) return false;
     for (unsigned j = 0; j < 16; ++j)
         if (!st.dead_after(k[j], end_slot)) return false;
+    if (st.slots[dy_slot].dtype != HE_DTYPE_F32 || st.slots[norm_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[dev_slot].dtype != HE_DTYPE_F32 || st.slots[gamma_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[scale1_slot].dtype != HE_DTYPE_F32 || st.slots[scale2_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[last_db].dtype != HE_DTYPE_F32 || st.slots[last_dg].dtype != HE_DTYPE_F32 ||
+        st.slots[k[16]].dtype != HE_DTYPE_F32) {
+        return false;
+    }
 
     const float *pdy = st.slots[dy_slot].data;
     const float *pnorm = st.slots[norm_slot].data;
@@ -528,6 +535,13 @@ inline bool try_fuse_scale_mask_softmax(ScheduleState &st, uint64_t &i) {
     const auto &ls = st.slots[ls_slot].spec;
     const uint64_t cols = ls.cols;
     const uint64_t rows = ls.count / cols;
+    if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[scale_slot].dtype != HE_DTYPE_F32 ||
+        (has_mask && st.slots[mask_slot].dtype != HE_DTYPE_F32) ||
+        st.slots[i].dtype != HE_DTYPE_F32 ||
+        (has_mask && st.slots[n1].dtype != HE_DTYPE_F32) ||
+        st.slots[ls_slot].dtype != HE_DTYPE_F32 || st.slots[exp_slot].dtype != HE_DTYPE_F32) {
+        return false;
+    }
     const float *x_ptr = st.slots[x_slot].data;
     const float *sc_ptr = st.slots[scale_slot].data;
     const float *mask_ptr = has_mask ? st.slots[mask_slot].data : nullptr;
@@ -735,6 +749,11 @@ inline bool try_fuse_softmax_bwd(ScheduleState &st, uint64_t &i) {
     }
     if (!st.dead_after(i, end_slot) || !st.dead_after(n1, end_slot) || !st.dead_after(n2, end_slot))
         return false;
+    if (st.slots[dp_slot].dtype != HE_DTYPE_F32 || st.slots[probs_slot].dtype != HE_DTYPE_F32 ||
+        (has_scale && st.slots[scale_slot].dtype != HE_DTYPE_F32) ||
+        st.slots[end_slot].dtype != HE_DTYPE_F32) {
+        return false;
+    }
 
     const float *pdp = st.slots[dp_slot].data;
     const float *pprobs = st.slots[probs_slot].data;
@@ -831,7 +850,7 @@ inline bool try_fuse_flash_attn_fwd(ScheduleState &st, uint64_t &i) {
     return true;
 }
 
-// Emit pre-matched FlashAttention backward (tiled dQ + dK/dV recomputation, zero O(T^2) memory).
+// Emit pre-matched FlashAttention backward (tiled F32 & WMMA FP16/BF16 dQ + dK/dV, zero O(T^2) memory).
 inline bool try_fuse_flash_attn_bwd(ScheduleState &st, uint64_t &i) {
     const int idx = st.flash_bwd_match_idx[i];
     if (idx < 0) return false;
@@ -851,24 +870,45 @@ inline bool try_fuse_flash_attn_bwd(ScheduleState &st, uint64_t &i) {
 
     const uint32_t B = bm.B, Hq = bm.Hq, Hkv = bm.Hkv, Tq = bm.Tq, Tk = bm.Tk, Dh = bm.Dh;
     const uint32_t mask_rows = bm.mask_rows;
-    const float *pq = st.slots[bm.q_in].data;
-    const float *pk = st.slots[bm.k_in].data;
-    const float *pv = st.slots[bm.v_in].data;
-    const float *po = st.slots[bm.o_slot].data;
-    const float *pdo = st.slots[bm.do_slot].data;
+    const uint32_t q_dt = st.slots[bm.q_in].dtype;
+    const uint32_t mask_dt = bm.has_mask ? st.slots[bm.mask_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
     const float *psc = st.slots[bm.scale_slot].data;
-    const float *pm = bm.has_mask ? st.slots[bm.mask_slot].data : nullptr;
     const float *plse = st.slots[bm.lse_slot].data;
     float *pd_scratch = st.slots[bm.d_scratch_slot].data;
-    float *pdq = st.slots[bm.dq_slot].data;
-    float *pdk = st.slots[bm.dk_slot].data;
-    float *pdv = st.slots[bm.dv_slot].data;
-    task.run = [=](cudaStream_t stream, unsigned) {
-        launch_flash_attn_bwd(stream, B, Hq, Hkv, Tq, Tk, Dh, false,
-                              pq, pk, pv, po, pdo, psc, pm, mask_rows,
-                              plse, nullptr, pd_scratch, pdq, pdk, pdv);
-        return status(cudaGetLastError());
-    };
+    if (q_dt == HE_DTYPE_F16 || q_dt == HE_DTYPE_BF16) {
+        const bool is_bf16 = (q_dt == HE_DTYPE_BF16);
+        const auto *pq16 = static_cast<const uint16_t *>(st.slots[bm.q_in].raw());
+        const auto *pk16 = static_cast<const uint16_t *>(st.slots[bm.k_in].raw());
+        const auto *pv16 = static_cast<const uint16_t *>(st.slots[bm.v_in].raw());
+        const auto *po16 = static_cast<const uint16_t *>(st.slots[bm.o_slot].raw());
+        const auto *pdo16 = static_cast<const uint16_t *>(st.slots[bm.do_slot].raw());
+        const void *pm_raw = bm.has_mask ? st.slots[bm.mask_slot].raw() : nullptr;
+        auto *pdq16 = static_cast<uint16_t *>(st.slots[bm.dq_slot].raw());
+        auto *pdk16 = static_cast<uint16_t *>(st.slots[bm.dk_slot].raw());
+        auto *pdv16 = static_cast<uint16_t *>(st.slots[bm.dv_slot].raw());
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_flash_attn_wmma_bwd(stream, B, Hq, Hkv, Tq, Tk, Dh, is_bf16, false,
+                                       pq16, pk16, pv16, po16, pdo16, psc, pm_raw, mask_rows,
+                                       plse, nullptr, pd_scratch, pdq16, pdk16, pdv16, mask_dt);
+            return status(cudaGetLastError());
+        };
+    } else {
+        const float *pq = st.slots[bm.q_in].data;
+        const float *pk = st.slots[bm.k_in].data;
+        const float *pv = st.slots[bm.v_in].data;
+        const float *po = st.slots[bm.o_slot].data;
+        const float *pdo = st.slots[bm.do_slot].data;
+        const float *pm = bm.has_mask ? st.slots[bm.mask_slot].data : nullptr;
+        float *pdq = st.slots[bm.dq_slot].data;
+        float *pdk = st.slots[bm.dk_slot].data;
+        float *pdv = st.slots[bm.dv_slot].data;
+        task.run = [=](cudaStream_t stream, unsigned) {
+            launch_flash_attn_bwd(stream, B, Hq, Hkv, Tq, Tk, Dh, false,
+                                  pq, pk, pv, po, pdo, psc, pm, mask_rows,
+                                  plse, nullptr, pd_scratch, pdq, pdk, pdv);
+            return status(cudaGetLastError());
+        };
+    }
     st.emit(std::move(task));
     i = bm.end_slot + 1;
     return true;
@@ -1141,6 +1181,13 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
     if (!st.dead_after(i, end_slot) || !st.dead_after(s_dyn, end_slot)) return false;
     for (unsigned j = 0; j < 11; ++j)
         if (!st.dead_after(k[j], end_slot)) return false;
+
+    if (st.slots[dy_slot].dtype != HE_DTYPE_F32 || st.slots[norm_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[inv_rms_slot].dtype != HE_DTYPE_F32 || st.slots[scale_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[coeff1_slot].dtype != HE_DTYPE_F32 || st.slots[coeff2_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[last_dg].dtype != HE_DTYPE_F32 || st.slots[k[11]].dtype != HE_DTYPE_F32) {
+        return false;
+    }
 
     const float *pdy = st.slots[dy_slot].data;
     const float *pnorm = st.slots[norm_slot].data;

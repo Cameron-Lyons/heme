@@ -60,9 +60,25 @@ struct NcclCommCache {
         Entry entry;
         entry.devices = devs;
         entry.comms.assign(devs.size(), nullptr);
-        const ncclResult_t rc =
-            ncclCommInitAll(entry.comms.data(), static_cast<int>(devs.size()), entry.devices.data());
-        if (rc != ncclSuccess) return HE_DEVICE;
+        ncclUniqueId uid{};
+        if (ncclGetUniqueId(&uid) != ncclSuccess) return HE_DEVICE;
+        if (ncclGroupStart() != ncclSuccess) return HE_DEVICE;
+        bool ok = true;
+        const int nranks = static_cast<int>(devs.size());
+        for (int r = 0; r < nranks; ++r) {
+            if (cudaSetDevice(devs[static_cast<size_t>(r)]) != cudaSuccess ||
+                ncclCommInitRank(&entry.comms[static_cast<size_t>(r)], nranks, uid, r) != ncclSuccess) {
+                ok = false;
+                break;
+            }
+        }
+        const ncclResult_t end_rc = ncclGroupEnd();
+        if (!ok || end_rc != ncclSuccess) {
+            for (ncclComm_t c : entry.comms) {
+                if (c) ncclCommDestroy(c);
+            }
+            return HE_DEVICE;
+        }
         out = entry.comms;
         entries.push_back(std::move(entry));
         return HE_OK;
@@ -77,12 +93,15 @@ inline NcclCommCache &nccl_cache() {
 inline bool nccl_dtype_for(uint32_t dtype, ncclDataType_t &out) {
     switch (dtype) {
     case HE_DTYPE_F32: out = ncclFloat32; return true;
+    case HE_DTYPE_F64: out = ncclFloat64; return true;
     case HE_DTYPE_F16: out = ncclFloat16; return true;
 #if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= 21000
     case HE_DTYPE_BF16: out = ncclBfloat16; return true;
 #endif
     case HE_DTYPE_I32: out = ncclInt32; return true;
     case HE_DTYPE_I64: out = ncclInt64; return true;
+    case HE_DTYPE_U32: out = ncclUint32; return true;
+    case HE_DTYPE_U64: out = ncclUint64; return true;
     case HE_DTYPE_I8: out = ncclInt8; return true;
     case HE_DTYPE_U8:
     case HE_DTYPE_BOOL: out = ncclUint8; return true;

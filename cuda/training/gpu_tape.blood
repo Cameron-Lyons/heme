@@ -1,6 +1,7 @@
-/// Define-by-run eager GPU execution, reverse-mode autograd (`GpuDevice`, `GpuTensor`,
-/// `GpuVar`, `GpuTape`, `GpuTapeGrads`), and eager GPU optimizers (`GpuSgd`, `GpuAdam`)
-/// backed by any ABI v4 native HAL library (`libheme_reference.so`, CUDA, Metal, ROCm, Vulkan).
+/// Truly device-resident eager GPU tensors, define-by-run autograd (`GpuDevice`, `GpuTensor`,
+/// `GpuVar`, `GpuTape`, `GpuTapeGrads`), and zero-recompute device-resident reverse-mode VJP
+/// executing directly on persistent device buffers via ABI v4 `exec_eager_op` with zero host
+/// round-trips and full native `DType` preservation.
 namespace heme.cuda
 
 // --- 1. GpuDevice ---
@@ -44,29 +45,86 @@ pub fn GpuDevice.info(dev: GpuDevice) -> DeviceInfo needs { Native } fails { Err
     device_info(dev.path, dev.ordinal)?
 }
 
-// --- 2. GpuTensor ---
+// --- 2. Truly Device-Resident GpuTensor ---
 
-/// Device-validated tensor value associated with a `GpuDevice`.
-/// Non-linear so parameter vectors (`Vec<GpuTensor>`) compose cleanly with `GpuTape`, `GpuSgd`,
-/// and `GpuAdam` while executing every tensor upload, forward op, backward pass, and optimizer
-/// step natively on the target HAL backend.
+/// Device-resident tensor backed by a persistent native ABI v4 device buffer (`buf_handle`)
+/// with zero host tensor mirror. Operations execute directly on GPU via `Native.exec_eager_op`
+/// preserving native `DType`, and host downloads happen only when `to_tensor` / `to_typed` /
+/// `item` is explicitly requested.
 pub struct GpuTensor {
     priv dev: GpuDevice
     priv dtype: DType
-    priv f32_value: heme.Tensor
-    priv raw_typed: Option<heme.TypedTensor>
+    priv shape_dims: Vec<u64>
+    priv count: u64
+    priv buf_handle: u64
 }
 
-priv fn gt_from_device_tensor(dev: GpuDevice, move t: heme.Tensor) -> GpuTensor {
-    GpuTensor {
-        dev: dev.clone(),
-        dtype: .F32,
-        f32_value: move t,
-        raw_typed: .None,
+priv fn gt_none_vec<T: std.Storable>(n: u64) -> Vec<Option<T>> {
+    let v: Vec<Option<T>> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(.None) }
+    v
+}
+
+priv fn gt_shape_numel(shape: [u64]) -> u64 fails { heme.Error } {
+    let total: u64 = 1
+    for d in shape {
+        if d == 0 { fail .EmptyAxis(0) }
+        if d > std.u64.MAX / total { fail .ShapeOverflow }
+        total *= d
+    }
+    total
+}
+
+priv fn gt_alloc_raw(
+    dev: GpuDevice,
+    shape: [u64],
+    count: u64,
+    dtype: DType,
+) -> GpuTensor needs { Native } fails { Error } {
+    if shape.len() > MAX_RANK { fail Error.RankLimit(shape.len()) }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(dev.path) catch { std.Malformed => fail Error.Load }
+        let handle: u64 = 0
+        check_status(Native.buf_alloc(cpath, dev.ordinal, count, dtype_code(dtype), mut handle))?
+        GpuTensor {
+            dev: dev.clone(),
+            dtype,
+            shape_dims: shape.to_vec(),
+            count,
+            buf_handle: handle,
+        }
     }
 }
 
-/// Uploads `t` to `dev` through a native HAL backend and returns the device-verified `GpuTensor`.
+priv fn gt_f32_to_le_bytes(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(vals.len() * 4)
+    for v in vals { out.push_u32_le(v.to_bits()) }
+    out
+}
+
+priv fn gt_le_bytes_to_f32(raw: [u8]) -> Vec<f32> fails { Error } {
+    if raw.len() % 4 != 0 { fail Error.InvalidPlan }
+    let n = raw.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(f32.from_bits(std.bytes.load_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+priv fn gt_f64_to_le_bytes(val: f64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    out.push_u64_le(val.to_bits())
+    out
+}
+
+priv fn gt_i64_to_le_bytes(vals: [i64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(vals.len() * 8)
+    for v in vals { out.push_u64_le(v.to_u64()) }
+    out
+}
+
+/// Uploads `t` into a persistent native device buffer on `dev`, honoring `dev.options.storage_dtype`.
 pub fn GpuTensor.from_tensor(
     dev: GpuDevice,
     t: heme.Tensor,
@@ -75,110 +133,1312 @@ pub fn GpuTensor.from_tensor(
     if shape.len() > MAX_RANK { fail Error.RankLimit(shape.len()) }
     let count = t.numel()
     let native_dt = resolve_native_slot_dtype(.F32, 0, count, dev.options.storage_dtype)
-    let handle = open_native(dev.path, dev.ordinal, 1)?
-    defer Native.close(handle)
-    apply_options(handle, dev.options)?
-    check_status(Native.append(handle, Spec { count, dtype: DTYPE_F32.to_u64() }, t.data()))?
-    let verified = if is_float_cuda_dtype(native_dt) {
-        read_slot_tensor_with_elems(handle, 0, shape, count)?
+    let gt = gt_alloc_raw(dev, shape, count, native_dt)?
+    errdefer Native.buf_free(gt.buf_handle)
+    if native_dt == .F32 {
+        let raw = gt_f32_to_le_bytes(t.data())
+        check_status(Native.buf_write(gt.buf_handle, raw))?
     } else {
-        let expected = native_dt.byte_size(count)?
-        let raw = Vec.filled(expected, 0u8)
-        check_status(Native.read_bytes(handle, 0, mut raw.view_of_mut()))?
-        heme.TypedTensor.from_bytes(shape, .F32, move raw)?.to_tensor()
+        let h_dt = native_dt.to_heme()?
+        let tt = heme.TypedTensor.from_tensor(t, h_dt)
+        check_status(Native.buf_write(gt.buf_handle, tt.bytes()))?
     }
-    gt_from_device_tensor(dev, move verified)
+    gt
 }
 
-/// Uploads a typed host tensor `tt` to `dev` through a native HAL backend, preserving `DType`.
+/// Uploads a typed host tensor `tt` into a persistent native device buffer on `dev`, preserving its exact `DType`.
 pub fn GpuTensor.from_typed(
     dev: GpuDevice,
     tt: heme.TypedTensor,
-) -> GpuTensor needs { Native } fails { Error, heme.Error } {
-    let h_dt = tt.dtype()
-    let dt = DType.from_heme(h_dt)?
+) -> GpuTensor needs { Native } fails { Error } {
+    let dt = DType.from_heme(tt.dtype())
     let shape = tt.shape()
     if shape.len() > MAX_RANK { fail Error.RankLimit(shape.len()) }
     let count = tt.numel()
-    let native_dt = resolve_native_slot_dtype(dt, 0, count, dev.options.storage_dtype)
-    let handle = open_native(dev.path, dev.ordinal, 1)?
-    defer Native.close(handle)
-    apply_options(handle, dev.options)?
-    let spec = Spec { count, dtype: dtype_code(dt).to_u64() }
-    if dt != .F32 {
-        check_status(Native.append_typed(handle, spec, tt.bytes()))?
-    } else {
-        check_status(Native.append(handle, spec, tt.to_tensor().data()))?
-    }
-    if dt == .F32 && native_dt != .F32 {
-        let f32_value = read_slot_tensor_with_elems(handle, 0, shape, count)?
-        return gt_from_device_tensor(dev, move f32_value)
-    }
-    let expected = native_dt.byte_size(count)?
-    let raw = Vec.filled(expected, 0u8)
-    check_status(Native.read_bytes(handle, 0, mut raw.view_of_mut()))?
-    let verified = heme.TypedTensor.from_bytes(shape, h_dt, move raw)?
-    let f32_value = verified.to_tensor()
-    let raw_typed: Option<heme.TypedTensor> = if dt == .F32 { .None } else { .Some(move verified) }
-    GpuTensor {
-        dev: dev.clone(),
-        dtype: dt,
-        f32_value,
-        raw_typed,
-    }
+    let gt = gt_alloc_raw(dev, shape, count, dt)?
+    errdefer Native.buf_free(gt.buf_handle)
+    check_status(Native.buf_write(gt.buf_handle, tt.bytes()))?
+    gt
 }
 
-/// Allocates a zero-filled `F32` `GpuTensor` of `shape` validated on `dev`.
+/// Uploads a host `heme.IndexTensor` (`I64`) into a persistent native `I64` device buffer on `dev`.
+pub fn GpuTensor.from_indices(
+    dev: GpuDevice,
+    indices: heme.IndexTensor,
+) -> GpuTensor needs { Native } fails { Error } {
+    let shape = indices.shape()
+    if shape.len() > MAX_RANK { fail Error.RankLimit(shape.len()) }
+    let count = indices.numel()
+    let gt = gt_alloc_raw(dev, shape, count, .I64)?
+    errdefer Native.buf_free(gt.buf_handle)
+    let raw = gt_i64_to_le_bytes(indices.data())
+    check_status(Native.buf_write(gt.buf_handle, raw))?
+    gt
+}
+
+/// Allocates a zero-filled device tensor of `shape` on `dev` with default float storage dtype.
 pub fn GpuTensor.zeros(
     dev: GpuDevice,
     shape: [u64],
 ) -> GpuTensor needs { Native } fails { Error, heme.Error } {
-    let host = heme.Tensor.zeros(shape)?
-    GpuTensor.from_tensor(dev, host)?
+    let count = gt_shape_numel(shape)?
+    let native_dt = resolve_native_slot_dtype(.F32, 0, count, dev.options.storage_dtype)
+    gt_alloc_raw(dev, shape, count, native_dt)?
 }
 
-/// Allocates a one-filled `F32` `GpuTensor` of `shape` validated on `dev`.
+/// Allocates a zero-filled device tensor of `shape` and explicit `dtype` on `dev`.
+pub fn GpuTensor.zeros_dtype(
+    dev: GpuDevice,
+    shape: [u64],
+    dtype: DType,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let count = gt_shape_numel(shape)?
+    gt_alloc_raw(dev, shape, count, dtype)?
+}
+
+/// Allocates a one-filled device tensor of `shape` on `dev`.
 pub fn GpuTensor.ones(
     dev: GpuDevice,
     shape: [u64],
 ) -> GpuTensor needs { Native } fails { Error, heme.Error } {
-    let host = heme.Tensor.ones(shape)?
-    GpuTensor.from_tensor(dev, host)?
+    let count = gt_shape_numel(shape)?
+    let native_dt = resolve_native_slot_dtype(.F32, 0, count, dev.options.storage_dtype)
+    GpuTensor.full_dtype(dev, shape, 1.0, native_dt)?
 }
 
-/// Allocates a scalar `F32` `GpuTensor` validated on `dev`.
+/// Allocates a constant-filled device tensor of `shape` and `dtype` on `dev` without host expansion.
+pub fn GpuTensor.full_dtype(
+    dev: GpuDevice,
+    shape: [u64],
+    value: f32,
+    dtype: DType,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let sc = GpuTensor.scalar_dtype(dev, value, dtype)?
+    if shape.is_empty() { return sc }
+    defer Native.buf_free(sc.buf_handle)
+    gt_exec_broadcast_to(sc, shape)?
+}
+
+/// Allocates a scalar `F32` device tensor on `dev`.
 pub fn GpuTensor.scalar(
     dev: GpuDevice,
     value: f32,
 ) -> GpuTensor needs { Native } fails { Error, heme.Error } {
-    GpuTensor.from_tensor(dev, heme.Tensor.scalar(value))?
+    GpuTensor.scalar_dtype(dev, value, .F32)?
 }
 
-/// Returns the tensor's dense `F32` host `heme.Tensor` representation.
-pub fn GpuTensor.to_tensor(gt: GpuTensor) -> heme.Tensor { gt.f32_value.clone() }
-
-/// Returns the tensor's dtype-preserving host `heme.TypedTensor` representation.
-pub fn GpuTensor.to_typed(gt: GpuTensor) -> heme.TypedTensor {
-    if gt.raw_typed is .Some(tt) { return tt.clone() }
-    heme.TypedTensor.from_tensor(gt.f32_value, .F32)
+/// Allocates a rank-0 scalar device tensor of explicit `dtype` on `dev`.
+pub fn GpuTensor.scalar_dtype(
+    dev: GpuDevice,
+    value: f32,
+    dtype: DType,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if dtype == .F32 {
+        let gt = gt_alloc_raw(dev, [], 1, .F32)?
+        errdefer Native.buf_free(gt.buf_handle)
+        let raw = gt_f32_to_le_bytes([value])
+        check_status(Native.buf_write(gt.buf_handle, raw))?
+        return gt
+    }
+    if dtype == .F64 {
+        return GpuTensor.scalar_f64(dev, value.to_f64())?
+    }
+    let h_dt = dtype.to_heme()?
+    let tt = heme.TypedTensor.from_tensor(heme.Tensor.scalar(value), h_dt)
+    GpuTensor.from_typed(dev, tt)?
 }
 
-/// Returns a borrowed slice of the tensor's dimension sizes.
-pub fn GpuTensor.shape(gt: GpuTensor) -> [u64] from { gt } { gt.f32_value.shape() }
-/// Returns the native `DType` associated with this `GpuTensor`.
+/// Allocates a native rank-0 `F64` scalar device tensor on `dev`.
+pub fn GpuTensor.scalar_f64(
+    dev: GpuDevice,
+    value: f64,
+) -> GpuTensor needs { Native } fails { Error } {
+    let gt = gt_alloc_raw(dev, [], 1, .F64)?
+    errdefer Native.buf_free(gt.buf_handle)
+    let raw = gt_f64_to_le_bytes(value)
+    check_status(Native.buf_write(gt.buf_handle, raw))?
+    gt
+}
+
+/// Allocates a native rank-0 `I64` scalar device tensor on `dev`.
+pub fn GpuTensor.scalar_i64(
+    dev: GpuDevice,
+    value: i64,
+) -> GpuTensor needs { Native } fails { Error } {
+    let gt = gt_alloc_raw(dev, [], 1, .I64)?
+    errdefer Native.buf_free(gt.buf_handle)
+    let raw = gt_i64_to_le_bytes([value])
+    check_status(Native.buf_write(gt.buf_handle, raw))?
+    gt
+}
+
+/// Allocates a deep device-to-device copy of `gt` via `Native.buf_copy_d2d` with zero host round-trip.
+pub fn GpuTensor.clone_device(gt: GpuTensor) -> GpuTensor needs { Native } fails { Error } {
+    let bytes = gt.dtype.byte_size(gt.count)?
+    let out = gt_alloc_raw(gt.dev, gt.shape_dims, gt.count, gt.dtype)?
+    errdefer Native.buf_free(out.buf_handle)
+    check_status(Native.buf_copy_d2d(out.buf_handle, 0, gt.buf_handle, 0, bytes))?
+    out
+}
+
+/// Increments the underlying native buffer reference count and returns a zero-copy alias handle.
+pub fn GpuTensor.share(gt: GpuTensor) -> GpuTensor needs { Native } fails { Error } {
+    check_status(Native.buf_retain(gt.buf_handle))?
+    GpuTensor {
+        dev: gt.dev.clone(),
+        dtype: gt.dtype,
+        shape_dims: gt.shape_dims.clone(),
+        count: gt.count,
+        buf_handle: gt.buf_handle,
+    }
+}
+
+/// Releases one native device-buffer reference owned by `gt`.
+pub fn GpuTensor.free(move gt: GpuTensor) needs { Native } {
+    if gt.buf_handle != 0 {
+        Native.buf_free(gt.buf_handle)
+    }
+}
+
+/// Downloads `gt` from device to host as a dense `F32` `heme.Tensor`.
+pub fn GpuTensor.to_tensor(gt: GpuTensor) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if gt.dtype == .F32 {
+        let raw = Vec.filled(gt.count * 4, 0u8)
+        check_status(Native.buf_read(gt.buf_handle, mut raw.view_of_mut()))?
+        let vals = gt_le_bytes_to_f32(raw)?
+        return heme.Tensor.from_vec(gt.shape_dims, move vals)?
+    }
+    gt.to_typed()?.to_tensor()
+}
+
+/// Downloads `gt` from device to host preserving its exact native `DType`.
+pub fn GpuTensor.to_typed(
+    gt: GpuTensor,
+) -> heme.TypedTensor needs { Native } fails { Error, heme.Error } {
+    let h_dt = gt.dtype.to_heme()?
+    let bytes = gt.dtype.byte_size(gt.count)?
+    let raw = Vec.filled(bytes, 0u8)
+    check_status(Native.buf_read(gt.buf_handle, mut raw.view_of_mut()))?
+    heme.TypedTensor.from_bytes(gt.shape_dims, h_dt, move raw)?
+}
+
+/// Downloads an integer `GpuTensor` (`I64` or `I32`) from device to host as a `heme.IndexTensor`.
+pub fn GpuTensor.to_indices(
+    gt: GpuTensor,
+) -> heme.IndexTensor needs { Native } fails { Error, heme.Error } {
+    let tt = gt.to_typed()?
+    let vals = tt.to_i64_vec()
+    heme.IndexTensor.from_vec(gt.shape_dims, move vals)?
+}
+
+/// Downloads a rank-0 scalar `GpuTensor` as `f32`, failing `heme.Error.NotScalar` if `rank > 0`.
+pub fn GpuTensor.item(gt: GpuTensor) -> f32 needs { Native } fails { Error, heme.Error } {
+    if !gt.shape_dims.is_empty() { fail heme.Error.NotScalar }
+    gt.to_tensor()?.item()?
+}
+
+/// Downloads a rank-0 scalar `GpuTensor` as `f64`, preserving full double precision on `F64` buffers.
+pub fn GpuTensor.item_f64(gt: GpuTensor) -> f64 needs { Native } fails { Error, heme.Error } {
+    if !gt.shape_dims.is_empty() { fail heme.Error.NotScalar }
+    if gt.dtype == .F64 {
+        let raw: [u8; 8] = [0u8; 8]
+        check_status(Native.buf_read(gt.buf_handle, mut raw))?
+        return f64.from_bits(std.bytes.load_u64_le(raw, 0))
+    }
+    gt.item()?.to_f64()
+}
+
+/// Downloads a rank-0 scalar integer `GpuTensor` as `i64` without float rounding.
+pub fn GpuTensor.item_i64(gt: GpuTensor) -> i64 needs { Native } fails { Error, heme.Error } {
+    if !gt.shape_dims.is_empty() { fail heme.Error.NotScalar }
+    let vals = gt.to_typed()?.to_i64_vec()
+    vals[0]
+}
+
+/// Returns a borrowed slice of the tensor's dimension sizes (metadata only; no device transfer).
+pub fn GpuTensor.shape(gt: GpuTensor) -> [u64] from { gt } { gt.shape_dims.view_of() }
+/// Returns the tensor's rank (number of dimensions).
+pub fn GpuTensor.rank(gt: GpuTensor) -> u64 { gt.shape_dims.len() }
+/// Returns the native `DType` stored on device by `gt`.
 pub fn GpuTensor.dtype(gt: GpuTensor) -> DType { gt.dtype }
-/// Returns a clone of the `GpuDevice` on which this tensor was validated.
+/// Returns a clone of the `GpuDevice` owning `gt`'s device buffer.
 pub fn GpuTensor.device(gt: GpuTensor) -> GpuDevice { gt.dev.clone() }
 /// Returns the total number of scalar elements in `gt`.
-pub fn GpuTensor.numel(gt: GpuTensor) -> u64 { gt.f32_value.numel() }
+pub fn GpuTensor.numel(gt: GpuTensor) -> u64 { gt.count }
+/// Returns the native device byte footprint of `gt`.
+pub fn GpuTensor.byte_size(gt: GpuTensor) -> u64 fails { Error } { gt.dtype.byte_size(gt.count)? }
 
-/// Extracts the scalar `f32` value of a rank-0 `GpuTensor`, failing `heme.Error.NotScalar` otherwise.
-pub fn GpuTensor.item(gt: GpuTensor) -> f32 fails { heme.Error } { gt.f32_value.item()? }
+// --- DLPack v1.0 & IPC Zero-Copy Interop Directly on GpuTensor ---
 
-// --- 3. GpuVar, GpuTape, and GpuTapeGrads ---
+/// Exports `gt` as a zero-copy DLPack v1.0 `DlPackCapsule` backed by `gt`'s persistent device buffer.
+pub fn GpuTensor.to_dlpack(gt: GpuTensor) -> DlPackCapsule needs { Native } fails { Error } {
+    let dims_i64: Vec<i64> = Vec.with_capacity(gt.shape_dims.len())
+    for d in gt.shape_dims { dims_i64.push(d.to_i64()) }
+    let capsule: u64 = 0
+    check_status(Native.dlpack_export(gt.buf_handle, dims_i64, mut capsule))?
+    DlPackCapsule { ptr: capsule, shape: gt.shape_dims.clone() }
+}
 
-/// Opaque handle to an eagerly evaluated tensor on a `GpuTape`.
-/// Copying a handle shares the value and accumulates all gradient paths during `backward`.
+/// Imports a DLPack v1.0 `DlPackCapsule` onto `dev` as a live device-resident `GpuTensor`, consuming `capsule`.
+pub fn GpuTensor.from_dlpack(
+    dev: GpuDevice,
+    move capsule: DlPackCapsule,
+) -> GpuTensor needs { Native } fails { Error } {
+    let DlPackCapsule { ptr, shape } = capsule
+    if shape.len() > MAX_RANK {
+        let _ = Native.dlpack_release(ptr)
+        fail Error.RankLimit(shape.len())
+    }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(dev.path) catch {
+            std.Malformed => {
+                let _ = Native.dlpack_release(ptr)
+                fail Error.Load
+            }
+        }
+        let buf_out: u64 = 0
+        let count_out: u64 = 0
+        let dtype_out: u32 = 0
+        let rc = Native.dlpack_import(
+            cpath, dev.ordinal, ptr, mut buf_out, mut count_out, mut dtype_out,
+        )
+        if rc != STATUS_OK {
+            let _ = Native.dlpack_release(ptr)
+            check_status(rc)?
+        }
+        let dt = decode_dtype(dtype_out)?
+        GpuTensor {
+            dev: dev.clone(),
+            dtype: dt,
+            shape_dims: shape,
+            count: count_out,
+            buf_handle: buf_out,
+        }
+    }
+}
+
+/// Exports a serializable native IPC memory handle (`IpcMemHandle`) referencing `gt`'s device buffer.
+pub fn GpuTensor.export_ipc(gt: GpuTensor) -> IpcMemHandle needs { Native } fails { Error } {
+    let raw: [u8; 64] = [0u8; 64]
+    let out_len: u64 = 0
+    check_status(Native.ipc_export_handle(gt.buf_handle, mut raw, mut out_len))?
+    if out_len == 0 || out_len > IPC_HANDLE_SIZE { fail Error.IncompatibleBackend }
+    IpcMemHandle {
+        bytes: raw[0..out_len].to_vec(),
+        shape: gt.shape_dims.clone(),
+        dtype: gt.dtype,
+    }
+}
+
+/// Imports an `IpcMemHandle` onto `dev` as a live device-resident `GpuTensor`.
+pub fn GpuTensor.import_ipc(
+    dev: GpuDevice,
+    handle: IpcMemHandle,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if handle.shape.len() > MAX_RANK { fail Error.RankLimit(handle.shape.len()) }
+    let count = gt_shape_numel(handle.shape)?
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(dev.path) catch { std.Malformed => fail Error.Load }
+        let buf_out: u64 = 0
+        check_status(Native.ipc_import_handle(
+            cpath, dev.ordinal, handle.bytes, count, dtype_code(handle.dtype), mut buf_out,
+        ))?
+        GpuTensor {
+            dev: dev.clone(),
+            dtype: handle.dtype,
+            shape_dims: handle.shape.clone(),
+            count,
+            buf_handle: buf_out,
+        }
+    }
+}
+
+// --- 3. Low-Level Device-Resident Primitive Execution (`Native.exec_eager_op`) ---
+
+priv fn gt_check_device(expected: GpuDevice, actual: GpuDevice) fails { Error } {
+    if expected != actual { fail Error.InvalidPlan }
+}
+
+priv fn gt_contiguous_strides(shape: [u64]) -> Vec<u64> {
+    let r = shape.len()
+    let strides = Vec.filled(r, 0u64)
+    let cur: u64 = 1
+    for k in 0..r {
+        let i = r - 1 - k
+        strides[i] = cur
+        cur *= shape[i]
+    }
+    strides
+}
+
+priv fn gt_broadcast_layout(
+    a: [u64],
+    b: [u64],
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) fails { Error, heme.Error } {
+    let ra = a.len()
+    let rb = b.len()
+    let out_rank = if ra >= rb { ra } else { rb }
+    if out_rank > MAX_RANK { fail Error.RankLimit(out_rank) }
+    let a_strides = gt_contiguous_strides(a)
+    let b_strides = gt_contiguous_strides(b)
+    let dims = Vec.filled(out_rank, 1u64)
+    let ls = Vec.filled(out_rank, 0u64)
+    let rs = Vec.filled(out_rank, 0u64)
+    for k in 0..out_rank {
+        let oi = out_rank - 1 - k
+        let da: u64 = if k < ra { a[ra - 1 - k] } else { 1 }
+        let db: u64 = if k < rb { b[rb - 1 - k] } else { 1 }
+        if da != db && da != 1 && db != 1 { fail heme.Error.IncompatibleShapes }
+        dims[oi] = if da >= db { da } else { db }
+        ls[oi] = if k < ra && da > 1 { a_strides[ra - 1 - k] } else { 0 }
+        rs[oi] = if k < rb && db > 1 { b_strides[rb - 1 - k] } else { 0 }
+    }
+    (move dims, move ls, move rs)
+}
+
+priv fn gt_broadcast_one(
+    src: [u64],
+    target: [u64],
+) -> Vec<u64> fails { Error, heme.Error } {
+    let sr = src.len()
+    let tr = target.len()
+    if tr > MAX_RANK { fail Error.RankLimit(tr) }
+    if sr > tr { fail heme.Error.IncompatibleShapes }
+    let base_strides = gt_contiguous_strides(src)
+    let out_strides = Vec.filled(tr, 0u64)
+    let pad = tr - sr
+    for i in 0..sr {
+        let ds = src[i]
+        let dt = target[pad + i]
+        if ds != dt && ds != 1 { fail heme.Error.IncompatibleShapes }
+        out_strides[pad + i] = if ds == 1 { 0 } else { base_strides[i] }
+    }
+    out_strides
+}
+
+priv fn gt_float_rank(dt: DType) -> u32 {
+    match dt {
+        .F8E4m3 => 1
+        .F8E5m2 => 2
+        .F16 => 3
+        .Bf16 => 4
+        .F32 => 5
+        .F64 => 6
+        _ => 0
+    }
+}
+
+priv fn gt_promote_dtype(a: GpuTensor, b: GpuTensor) -> DType {
+    if a.dtype == b.dtype { return a.dtype }
+    if b.shape_dims.is_empty() && is_float_cuda_dtype(a.dtype) && is_float_cuda_dtype(b.dtype) {
+        return a.dtype
+    }
+    if a.shape_dims.is_empty() && is_float_cuda_dtype(a.dtype) && is_float_cuda_dtype(b.dtype) {
+        return b.dtype
+    }
+    let ra = gt_float_rank(a.dtype)
+    let rb = gt_float_rank(b.dtype)
+    if ra > 0 && rb > 0 {
+        return if ra >= rb { a.dtype } else { b.dtype }
+    }
+    if ra > 0 { return a.dtype }
+    if rb > 0 { return b.dtype }
+    if a.dtype == .I64 || b.dtype == .I64 { return .I64 }
+    if a.dtype == .U64 || b.dtype == .U64 { return .U64 }
+    if a.dtype == .I32 || b.dtype == .I32 { return .I32 }
+    if a.dtype == .U32 || b.dtype == .U32 { return .U32 }
+    a.dtype
+}
+
+priv fn gt_exec_spec(
+    dev: GpuDevice,
+    spec: Spec,
+    in_handles: [u64],
+    out_shape: [u64],
+    out_count: u64,
+    out_dtype: DType,
+) -> GpuTensor needs { Native } fails { Error } {
+    let out = gt_alloc_raw(dev, out_shape, out_count, out_dtype)?
+    errdefer Native.buf_free(out.buf_handle)
+    check_status(Native.exec_eager_op(
+        spec, in_handles, out.buf_handle, math_mode_code(dev.options.math_mode),
+    ))?
+    out
+}
+
+priv fn gt_exec_cast(
+    x: GpuTensor,
+    target_dtype: DType,
+) -> GpuTensor needs { Native } fails { Error } {
+    if x.dtype == target_dtype { return x.share()? }
+    let spec = Spec {
+        op: OP_CAST,
+        a: 0,
+        count: x.count,
+        dtype: dtype_code(target_dtype).to_u64(),
+    }
+    gt_exec_spec(x.dev, spec, [x.buf_handle], x.shape_dims, x.count, target_dtype)?
+}
+
+priv fn gt_exec_unary(
+    x: GpuTensor,
+    op: heme.Unary,
+) -> GpuTensor needs { Native } fails { Error } {
+    let spec = Spec {
+        op: unary_code(op),
+        a: 0,
+        count: x.count,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    gt_exec_spec(x.dev, spec, [x.buf_handle], x.shape_dims, x.count, x.dtype)?
+}
+
+priv fn gt_exec_binary(
+    a: GpuTensor,
+    b: GpuTensor,
+    op: heme.Binary,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(a.dev, b.dev)?
+    let (dims, ls, rs) = gt_broadcast_layout(a.shape_dims, b.shape_dims)?
+    let count = gt_shape_numel(dims)?
+    let work_dt = gt_promote_dtype(a, b)
+    let a_cast = if a.dtype != work_dt { gt_exec_cast(a, work_dt)? } else { a.share()? }
+    defer Native.buf_free(a_cast.buf_handle)
+    let b_cast = if b.dtype != work_dt { gt_exec_cast(b, work_dt)? } else { b.share()? }
+    defer Native.buf_free(b_cast.buf_handle)
+    let out_dt: DType = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+        if is_float_cuda_dtype(work_dt) { work_dt } else { DType.F32 }
+    } else {
+        work_dt
+    }
+    let spec = Spec {
+        op: binary_code(op),
+        a: 0,
+        b: 1,
+        count,
+        dtype: dtype_code(out_dt).to_u64(),
+    }
+    if !a.shape_dims.view_of().eq(b.shape_dims.view_of()) {
+        index_map(mut spec, dims, ls, rs)
+    }
+    gt_exec_spec(a.dev, spec, [a_cast.buf_handle, b_cast.buf_handle], dims, count, out_dt)?
+}
+
+priv fn gt_exec_reshape(
+    x: GpuTensor,
+    shape: [u64],
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if shape.len() > MAX_RANK { fail Error.RankLimit(shape.len()) }
+    let expected = gt_shape_numel(shape)?
+    if expected != x.count {
+        fail heme.Error.SizeMismatch { expected: x.count, actual: expected }
+    }
+    check_status(Native.buf_retain(x.buf_handle))?
+    GpuTensor {
+        dev: x.dev.clone(),
+        dtype: x.dtype,
+        shape_dims: shape.to_vec(),
+        count: x.count,
+        buf_handle: x.buf_handle,
+    }
+}
+
+priv fn gt_exec_broadcast_to(
+    x: GpuTensor,
+    target: [u64],
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if x.shape_dims.view_of().eq(target) { return x.share()? }
+    let strides = gt_broadcast_one(x.shape_dims, target)?
+    let count = gt_shape_numel(target)?
+    let spec = Spec {
+        op: OP_GATHER,
+        a: 0,
+        count,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    index_map(mut spec, target, strides, [])
+    gt_exec_spec(x.dev, spec, [x.buf_handle], target, count, x.dtype)?
+}
+
+priv fn gt_exec_permute(
+    x: GpuTensor,
+    axes: [u64],
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let r = x.shape_dims.len()
+    if axes.len() != r { fail heme.Error.IncompatibleShapes }
+    let seen = Vec.filled(r, false)
+    let base_strides = gt_contiguous_strides(x.shape_dims)
+    let out_shape: Vec<u64> = Vec.with_capacity(r)
+    let mapped_strides: Vec<u64> = Vec.with_capacity(r)
+    for ax in axes {
+        if ax >= r || seen[ax] { fail heme.Error.InvalidHyperparameter }
+        seen[ax] = true
+        out_shape.push(x.shape_dims[ax])
+        mapped_strides.push(base_strides[ax])
+    }
+    let spec = Spec {
+        op: OP_GATHER,
+        a: 0,
+        count: x.count,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    index_map(mut spec, out_shape, mapped_strides, [])
+    gt_exec_spec(x.dev, spec, [x.buf_handle], out_shape, x.count, x.dtype)?
+}
+
+priv fn gt_exec_transpose(x: GpuTensor) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let r = x.shape_dims.len()
+    if r < 2 { fail heme.Error.IncompatibleShapes }
+    let axes = Vec.from_fn(r) { i => i }
+    axes.swap(r - 2, r - 1)
+    gt_exec_permute(x, axes)?
+}
+
+priv fn gt_exec_matmul(
+    a: GpuTensor,
+    b: GpuTensor,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(a.dev, b.dev)?
+    let ra = a.shape_dims.len()
+    let rb = b.shape_dims.len()
+    if ra == 0 || rb == 0 { fail heme.Error.IncompatibleShapes }
+    let work_dt = gt_promote_dtype(a, b)
+    let a_c = if a.dtype != work_dt { gt_exec_cast(a, work_dt)? } else { a.share()? }
+    defer Native.buf_free(a_c.buf_handle)
+    let b_c = if b.dtype != work_dt { gt_exec_cast(b, work_dt)? } else { b.share()? }
+    defer Native.buf_free(b_c.buf_handle)
+
+    let left_vec = ra == 1
+    let right_vec = rb == 1
+    let a_2d = if left_vec {
+        gt_exec_reshape(a_c, [1, a.shape_dims[0]])?
+    } else {
+        a_c.share()?
+    }
+    defer Native.buf_free(a_2d.buf_handle)
+    let b_2d = if right_vec {
+        gt_exec_reshape(b_c, [b.shape_dims[0], 1])?
+    } else {
+        b_c.share()?
+    }
+    defer Native.buf_free(b_2d.buf_handle)
+
+    let r2a = a_2d.shape_dims.len()
+    let r2b = b_2d.shape_dims.len()
+    let m = a_2d.shape_dims[r2a - 2]
+    let k = a_2d.shape_dims[r2a - 1]
+    if b_2d.shape_dims[r2b - 2] != k { fail heme.Error.IncompatibleShapes }
+    let n = b_2d.shape_dims[r2b - 1]
+
+    let a_batch = a_2d.shape_dims.view_of()[0..r2a - 2]
+    let b_batch = b_2d.shape_dims.view_of()[0..r2b - 2]
+    let (batch_dims, ls, rs) = gt_broadcast_layout(a_batch, b_batch)?
+
+    let raw_shape: Vec<u64> = Vec.with_capacity(batch_dims.len() + 2)
+    for d in batch_dims { raw_shape.push(d) }
+    raw_shape.push(m)
+    raw_shape.push(n)
+    let count = gt_shape_numel(raw_shape)?
+
+    let spec = Spec {
+        op: OP_MATMUL,
+        a: 0,
+        b: 1,
+        count,
+        rows: m,
+        cols: n,
+        inner: k,
+        dtype: dtype_code(work_dt).to_u64(),
+    }
+    index_map(mut spec, batch_dims, ls, rs)
+    let raw_out = gt_exec_spec(
+        a.dev, spec, [a_2d.buf_handle, b_2d.buf_handle], raw_shape, count, work_dt,
+    )?
+    if !left_vec && !right_vec { return raw_out }
+    defer Native.buf_free(raw_out.buf_handle)
+    let final_shape: Vec<u64> = Vec.with_capacity(batch_dims.len() + 2)
+    for d in batch_dims { final_shape.push(d) }
+    if !left_vec { final_shape.push(m) }
+    if !right_vec { final_shape.push(n) }
+    gt_exec_reshape(raw_out, final_shape)?
+}
+
+priv fn gt_exec_reduce(
+    x: GpuTensor,
+    op: heme.Reduction,
+    axis: Option<u64>,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let out_shape: Vec<u64> = match axis {
+        .None => []
+        .Some(ax) => {
+            if ax >= x.shape_dims.len() {
+                fail heme.Error.OutOfBounds { axis: 0, index: ax }
+            }
+            let s = x.shape_dims.clone()
+            s[ax] = 1
+            move s
+        }
+    }
+    let count = gt_shape_numel(out_shape)?
+    let out_dt: DType = if op is .Argmax | .Argmin {
+        if is_float_cuda_dtype(x.dtype) { x.dtype } else { DType.F32 }
+    } else if op is .Mean && !is_float_cuda_dtype(x.dtype) {
+        DType.F32
+    } else {
+        x.dtype
+    }
+    let spec = Spec {
+        op: reduce_code(op),
+        a: 0,
+        count,
+        dtype: dtype_code(out_dt).to_u64(),
+    }
+    reduction(mut spec, x.shape_dims, x.count, axis)
+    gt_exec_spec(x.dev, spec, [x.buf_handle], out_shape, count, out_dt)?
+}
+
+priv fn gt_exec_log_softmax(
+    x: GpuTensor,
+    axis: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if axis >= x.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    let spec = Spec {
+        op: OP_LOG_SOFTMAX,
+        a: 0,
+        count: x.count,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    reduction(mut spec, x.shape_dims, x.count, .Some(axis))
+    gt_exec_spec(x.dev, spec, [x.buf_handle], x.shape_dims, x.count, x.dtype)?
+}
+
+priv fn gt_exec_select(
+    cond: GpuTensor,
+    a: GpuTensor,
+    b: GpuTensor,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(cond.dev, a.dev)?
+    gt_check_device(cond.dev, b.dev)?
+    let (d1, _, _) = gt_broadcast_layout(cond.shape_dims, a.shape_dims)?
+    let (dims, _, _) = gt_broadcast_layout(d1, b.shape_dims)?
+    let count = gt_shape_numel(dims)?
+    let work_dt = gt_promote_dtype(a, b)
+    let c_b = gt_exec_broadcast_to(cond, dims)?
+    defer Native.buf_free(c_b.buf_handle)
+    let a_b = gt_exec_broadcast_to(a, dims)?
+    defer Native.buf_free(a_b.buf_handle)
+    let b_b = gt_exec_broadcast_to(b, dims)?
+    defer Native.buf_free(b_b.buf_handle)
+    let a_c = if a_b.dtype != work_dt { gt_exec_cast(a_b, work_dt)? } else { a_b.share()? }
+    defer Native.buf_free(a_c.buf_handle)
+    let b_c = if b_b.dtype != work_dt { gt_exec_cast(b_b, work_dt)? } else { b_b.share()? }
+    defer Native.buf_free(b_c.buf_handle)
+    let spec = Spec {
+        op: OP_SELECT,
+        a: 0,
+        b: 1,
+        c: 2,
+        count,
+        dtype: dtype_code(work_dt).to_u64(),
+    }
+    gt_exec_spec(
+        a.dev, spec, [c_b.buf_handle, a_c.buf_handle, b_c.buf_handle], dims, count, work_dt,
+    )?
+}
+
+priv fn gt_exec_slice(
+    x: GpuTensor,
+    axis: u64,
+    start: u64,
+    len: u64,
+    stride: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if axis >= x.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    let src_len = x.shape_dims[axis]
+    if len == 0 || stride == 0 || start >= src_len { fail heme.Error.InvalidHyperparameter }
+    if len - 1 > (src_len - 1 - start) / stride { fail heme.Error.OutOfBounds { axis, index: src_len } }
+    let out_shape = x.shape_dims.clone()
+    out_shape[axis] = len
+    let count = gt_shape_numel(out_shape)?
+    let spec = Spec {
+        op: OP_SLICE,
+        a: 0,
+        count,
+        cols: len,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    axis_extents(mut spec, x.shape_dims, axis)
+    spec.left[0] = src_len
+    spec.left[1] = start
+    spec.left[2] = stride
+    gt_exec_spec(x.dev, spec, [x.buf_handle], out_shape, count, x.dtype)?
+}
+
+priv fn gt_exec_concat2(
+    a: GpuTensor,
+    b: GpuTensor,
+    axis: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(a.dev, b.dev)?
+    let r = a.shape_dims.len()
+    if r != b.shape_dims.len() || axis >= r { fail heme.Error.IncompatibleShapes }
+    for i in 0..r {
+        if i != axis && a.shape_dims[i] != b.shape_dims[i] { fail heme.Error.IncompatibleShapes }
+    }
+    let work_dt = gt_promote_dtype(a, b)
+    let a_c = if a.dtype != work_dt { gt_exec_cast(a, work_dt)? } else { a.share()? }
+    defer Native.buf_free(a_c.buf_handle)
+    let b_c = if b.dtype != work_dt { gt_exec_cast(b, work_dt)? } else { b.share()? }
+    defer Native.buf_free(b_c.buf_handle)
+    let out_shape = a.shape_dims.clone()
+    out_shape[axis] = a.shape_dims[axis] + b.shape_dims[axis]
+    let count = gt_shape_numel(out_shape)?
+    let spec = Spec {
+        op: OP_CONCAT,
+        a: 0,
+        b: 1,
+        count,
+        cols: out_shape[axis],
+        dtype: dtype_code(work_dt).to_u64(),
+    }
+    axis_extents(mut spec, out_shape, axis)
+    spec.left[0] = a.shape_dims[axis]
+    spec.left[1] = b.shape_dims[axis]
+    gt_exec_spec(a.dev, spec, [a_c.buf_handle, b_c.buf_handle], out_shape, count, work_dt)?
+}
+
+priv fn gt_exec_pad_axis(
+    x: GpuTensor,
+    axis: u64,
+    before: u64,
+    after: u64,
+    mode: heme.PadMode,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if axis >= x.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    let src_len = x.shape_dims[axis]
+    if mode is .Reflect && (before >= src_len || after >= src_len) {
+        fail heme.Error.InvalidHyperparameter
+    }
+    if before == 0 && after == 0 { return x.clone_device()? }
+    let out_shape = x.shape_dims.clone()
+    out_shape[axis] = src_len + before + after
+    let count = gt_shape_numel(out_shape)?
+    let spec = Spec {
+        op: OP_PAD,
+        a: 0,
+        count,
+        cols: src_len,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    axis_extents(mut spec, x.shape_dims, axis)
+    spec.left[0] = before
+    spec.left[1] = after
+    match mode {
+        .Constant(fill) => {
+            if !fill.is_finite() { fail heme.Error.InvalidHyperparameter }
+            spec.left[2] = PAD_CONSTANT
+            spec.flags = fill.to_bits().to_u64()
+        }
+        .Reflect => { spec.left[2] = PAD_REFLECT }
+        .Replicate => { spec.left[2] = PAD_REPLICATE }
+    }
+    gt_exec_spec(x.dev, spec, [x.buf_handle], out_shape, count, x.dtype)?
+}
+
+priv fn gt_window2d_out_dim(
+    in_dim: u64,
+    k: u64,
+    stride: u64,
+    pad: u64,
+    dil: u64,
+) -> u64 fails { heme.Error } {
+    if k == 0 || stride == 0 || dil == 0 { fail .InvalidHyperparameter }
+    let eff_k = (k - 1) * dil + 1
+    let padded = in_dim + 2 * pad
+    if eff_k > padded { fail .IncompatibleShapes }
+    (padded - eff_k) / stride + 1
+}
+
+priv fn gt_exec_unfold(
+    x: GpuTensor,
+    w: heme.Window,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if x.shape_dims.len() != 4 { fail heme.Error.RankMismatch { expected: 4, actual: x.shape_dims.len() } }
+    let n = x.shape_dims[0]
+    let h = x.shape_dims[1]
+    let wid = x.shape_dims[2]
+    let c = x.shape_dims[3]
+    let out_h = gt_window2d_out_dim(h, w.height, w.stride_h(), w.padding_h(), w.effective_dilation_h())?
+    let out_w = gt_window2d_out_dim(
+        wid, w.width, w.effective_stride_w(), w.effective_padding_w(), w.effective_dilation_w(),
+    )?
+    let out_shape: [u64; 6] = [n, out_h, out_w, w.height, w.width, c]
+    let count = gt_shape_numel(out_shape)?
+    let spec = Spec {
+        op: OP_UNFOLD,
+        a: 0,
+        count,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    image_spec(mut spec, x.shape_dims, out_shape, w)
+    gt_exec_spec(x.dev, spec, [x.buf_handle], out_shape, count, x.dtype)?
+}
+
+priv fn gt_exec_fold(
+    x: GpuTensor,
+    image_shape: [u64],
+    w: heme.Window,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if x.shape_dims.len() != 6 || image_shape.len() != 4 { fail heme.Error.IncompatibleShapes }
+    let out_h = gt_window2d_out_dim(
+        image_shape[1], w.height, w.stride_h(), w.padding_h(), w.effective_dilation_h(),
+    )?
+    let out_w = gt_window2d_out_dim(
+        image_shape[2], w.width, w.effective_stride_w(), w.effective_padding_w(), w.effective_dilation_w(),
+    )?
+    if x.shape_dims[0] != image_shape[0]
+        || x.shape_dims[1] != out_h
+        || x.shape_dims[2] != out_w
+        || x.shape_dims[3] != w.height
+        || x.shape_dims[4] != w.width
+        || x.shape_dims[5] != image_shape[3]
+    {
+        fail heme.Error.IncompatibleShapes
+    }
+    let count = gt_shape_numel(image_shape)?
+    let spec = Spec {
+        op: OP_FOLD,
+        a: 0,
+        count,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    image_spec(mut spec, image_shape, x.shape_dims, w)
+    gt_exec_spec(x.dev, spec, [x.buf_handle], image_shape, count, x.dtype)?
+}
+
+priv fn gt_exec_gather_axis(
+    src: GpuTensor,
+    idx: GpuTensor,
+    axis: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(src.dev, idx.dev)?
+    let r = src.shape_dims.len()
+    if idx.shape_dims.len() != r || axis >= r { fail heme.Error.IncompatibleShapes }
+    for i in 0..r {
+        if i != axis && idx.shape_dims[i] != src.shape_dims[i] { fail heme.Error.IncompatibleShapes }
+    }
+    let count = idx.count
+    let spec = Spec {
+        op: OP_GATHER_AXIS,
+        a: 0,
+        b: 1,
+        count,
+        cols: idx.shape_dims[axis],
+        dtype: dtype_code(src.dtype).to_u64(),
+    }
+    axis_extents(mut spec, src.shape_dims, axis)
+    spec.left[0] = src.shape_dims[axis]
+    gt_exec_spec(src.dev, spec, [src.buf_handle, idx.buf_handle], idx.shape_dims, count, src.dtype)?
+}
+
+priv fn gt_exec_scatter_add(
+    dst: GpuTensor,
+    idx: GpuTensor,
+    src: GpuTensor,
+    axis: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(dst.dev, idx.dev)?
+    gt_check_device(dst.dev, src.dev)?
+    let r = dst.shape_dims.len()
+    if idx.shape_dims.len() != r || !idx.shape_dims.view_of().eq(src.shape_dims.view_of()) || axis >= r {
+        fail heme.Error.IncompatibleShapes
+    }
+    for i in 0..r {
+        if i != axis && idx.shape_dims[i] != dst.shape_dims[i] { fail heme.Error.IncompatibleShapes }
+    }
+    let work_dt = gt_promote_dtype(dst, src)
+    let dst_c = if dst.dtype != work_dt { gt_exec_cast(dst, work_dt)? } else { dst.share()? }
+    defer Native.buf_free(dst_c.buf_handle)
+    let src_c = if src.dtype != work_dt { gt_exec_cast(src, work_dt)? } else { src.share()? }
+    defer Native.buf_free(src_c.buf_handle)
+    let spec = Spec {
+        op: OP_SCATTER_ADD,
+        a: 0,
+        b: 1,
+        c: 2,
+        count: dst.count,
+        cols: idx.shape_dims[axis],
+        dtype: dtype_code(work_dt).to_u64(),
+    }
+    axis_extents(mut spec, dst.shape_dims, axis)
+    spec.left[0] = dst.shape_dims[axis]
+    gt_exec_spec(
+        dst.dev, spec, [dst_c.buf_handle, idx.buf_handle, src_c.buf_handle],
+        dst.shape_dims, dst.count, work_dt,
+    )?
+}
+
+priv fn gt_exec_index_select(
+    src: GpuTensor,
+    idx: GpuTensor,
+    axis: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(src.dev, idx.dev)?
+    let r = src.shape_dims.len()
+    if axis >= r { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    let out_shape: Vec<u64> = Vec.with_capacity(r - 1 + idx.shape_dims.len())
+    for i in 0..axis { out_shape.push(src.shape_dims[i]) }
+    for d in idx.shape_dims { out_shape.push(d) }
+    for i in axis + 1..r { out_shape.push(src.shape_dims[i]) }
+    if out_shape.len() > MAX_RANK { fail Error.RankLimit(out_shape.len()) }
+    let count = gt_shape_numel(out_shape)?
+    let spec = Spec {
+        op: OP_INDEX_SELECT,
+        a: 0,
+        b: 1,
+        count,
+        cols: idx.count,
+        dtype: dtype_code(src.dtype).to_u64(),
+    }
+    axis_extents(mut spec, src.shape_dims, axis)
+    spec.left[0] = src.shape_dims[axis]
+    gt_exec_spec(src.dev, spec, [src.buf_handle, idx.buf_handle], out_shape, count, src.dtype)?
+}
+
+priv fn gt_exec_index_add(
+    dst: GpuTensor,
+    idx: GpuTensor,
+    src: GpuTensor,
+    axis: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(dst.dev, idx.dev)?
+    gt_check_device(dst.dev, src.dev)?
+    let r = dst.shape_dims.len()
+    if axis >= r { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    let exp_src: Vec<u64> = Vec.with_capacity(r - 1 + idx.shape_dims.len())
+    for i in 0..axis { exp_src.push(dst.shape_dims[i]) }
+    for d in idx.shape_dims { exp_src.push(d) }
+    for i in axis + 1..r { exp_src.push(dst.shape_dims[i]) }
+    if !src.shape_dims.view_of().eq(exp_src.view_of()) { fail heme.Error.IncompatibleShapes }
+    let work_dt = gt_promote_dtype(dst, src)
+    let dst_c = if dst.dtype != work_dt { gt_exec_cast(dst, work_dt)? } else { dst.share()? }
+    defer Native.buf_free(dst_c.buf_handle)
+    let src_c = if src.dtype != work_dt { gt_exec_cast(src, work_dt)? } else { src.share()? }
+    defer Native.buf_free(src_c.buf_handle)
+    let spec = Spec {
+        op: OP_INDEX_ADD,
+        a: 0,
+        b: 1,
+        c: 2,
+        count: dst.count,
+        cols: idx.count,
+        dtype: dtype_code(work_dt).to_u64(),
+    }
+    axis_extents(mut spec, dst.shape_dims, axis)
+    spec.left[0] = dst.shape_dims[axis]
+    gt_exec_spec(
+        dst.dev, spec, [dst_c.buf_handle, idx.buf_handle, src_c.buf_handle],
+        dst.shape_dims, dst.count, work_dt,
+    )?
+}
+
+priv fn gt_exec_topk_indices(
+    x: GpuTensor,
+    axis: u64,
+    k: u64,
+    order: heme.TopKOrder,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if axis >= x.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    let axis_len = x.shape_dims[axis]
+    if k == 0 || k > axis_len { fail heme.Error.InvalidHyperparameter }
+    let out_shape = x.shape_dims.clone()
+    out_shape[axis] = k
+    let count = gt_shape_numel(out_shape)?
+    let spec = Spec {
+        op: OP_TOPK_INDICES,
+        a: 0,
+        count,
+        cols: axis_len,
+        flags: if order is .Largest { 1 } else { 0 },
+        dtype: DTYPE_I64.to_u64(),
+    }
+    axis_extents(mut spec, x.shape_dims, axis)
+    spec.left[0] = k
+    gt_exec_spec(x.dev, spec, [x.buf_handle], out_shape, count, .I64)?
+}
+
+priv fn gt_exec_rand_uniform(
+    dev: GpuDevice,
+    shape: [u64],
+    seed: f32,
+    counter: f32,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let count = gt_shape_numel(shape)?
+    let native_dt = resolve_native_slot_dtype(.F32, 0, count, dev.options.storage_dtype)
+    let s_gt = GpuTensor.scalar(dev, seed)?
+    defer Native.buf_free(s_gt.buf_handle)
+    let c_gt = GpuTensor.scalar(dev, counter)?
+    defer Native.buf_free(c_gt.buf_handle)
+    let spec = Spec {
+        op: OP_RAND_UNIFORM,
+        a: 0,
+        b: 1,
+        count,
+        dtype: dtype_code(native_dt).to_u64(),
+    }
+    gt_exec_spec(dev, spec, [s_gt.buf_handle, c_gt.buf_handle], shape, count, native_dt)?
+}
+
+priv fn gt_exec_conv3d(
+    x: GpuTensor,
+    w: GpuTensor,
+    opts: heme.Conv3dOptions,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(x.dev, w.dev)?
+    if x.shape_dims.len() != 5 || w.shape_dims.len() != 5 { fail heme.Error.IncompatibleShapes }
+    let groups = opts.groups.to_u64()
+    if groups == 0 { fail heme.Error.InvalidHyperparameter }
+    let n = x.shape_dims[0]
+    let d_in = x.shape_dims[1]
+    let h_in = x.shape_dims[2]
+    let w_in = x.shape_dims[3]
+    let c_in = x.shape_dims[4]
+    let kd = w.shape_dims[0]
+    let kh = w.shape_dims[1]
+    let kw = w.shape_dims[2]
+    let c_in_g = w.shape_dims[3]
+    let c_out = w.shape_dims[4]
+    if c_in % groups != 0 || c_out % groups != 0 || c_in_g != c_in / groups {
+        fail heme.Error.IncompatibleShapes
+    }
+    let sd = opts.stride_d.to_u64()
+    let sh = opts.stride_h.to_u64()
+    let sw = opts.stride_w.to_u64()
+    let pd = opts.padding_d.to_u64()
+    let ph = opts.padding_h.to_u64()
+    let pw = opts.padding_w.to_u64()
+    let dd = opts.dilation_d.to_u64()
+    let dh = opts.dilation_h.to_u64()
+    let dw = opts.dilation_w.to_u64()
+    let out_d = gt_window2d_out_dim(d_in, kd, sd, pd, dd)?
+    let out_h = gt_window2d_out_dim(h_in, kh, sh, ph, dh)?
+    let out_w = gt_window2d_out_dim(w_in, kw, sw, pw, dw)?
+    let out_shape: [u64; 5] = [n, out_d, out_h, out_w, c_out]
+    let count = gt_shape_numel(out_shape)?
+    let work_dt = gt_promote_dtype(x, w)
+    let xc = if x.dtype != work_dt { gt_exec_cast(x, work_dt)? } else { x.share()? }
+    defer Native.buf_free(xc.buf_handle)
+    let wc = if w.dtype != work_dt { gt_exec_cast(w, work_dt)? } else { w.share()? }
+    defer Native.buf_free(wc.buf_handle)
+    let spec = Spec {
+        op: OP_CONV3D,
+        a: 0,
+        b: 1,
+        count,
+        rows: out_d,
+        cols: out_h,
+        inner: out_w,
+        rank: 6,
+        flags: groups,
+        dtype: dtype_code(work_dt).to_u64(),
+    }
+    spec.dims[0] = n
+    spec.dims[1] = d_in
+    spec.dims[2] = h_in
+    spec.dims[3] = w_in
+    spec.dims[4] = c_in
+    spec.dims[5] = c_out
+    spec.left[0] = kd
+    spec.left[1] = kh
+    spec.left[2] = kw
+    spec.left[3] = sd
+    spec.left[4] = sh
+    spec.left[5] = sw
+    spec.left[6] = pd
+    spec.left[7] = ph
+    spec.left[8] = pw
+    spec.left[9] = dd
+    spec.left[10] = dh
+    spec.left[11] = dw
+    gt_exec_spec(x.dev, spec, [xc.buf_handle, wc.buf_handle], out_shape, count, work_dt)?
+}
+
+priv fn gt_exec_unfold3d(
+    x: GpuTensor,
+    w: heme.Window3d,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if x.shape_dims.len() != 5 { fail heme.Error.RankMismatch { expected: 5, actual: x.shape_dims.len() } }
+    let n = x.shape_dims[0]
+    let d_in = x.shape_dims[1]
+    let h_in = x.shape_dims[2]
+    let w_in = x.shape_dims[3]
+    let c = x.shape_dims[4]
+    let kd = w.depth.to_u64()
+    let kh = w.height.to_u64()
+    let kw = w.width.to_u64()
+    let sd = w.stride_d.to_u64()
+    let sh = w.stride_h.to_u64()
+    let sw = w.stride_w.to_u64()
+    let pd = w.padding_d.to_u64()
+    let ph = w.padding_h.to_u64()
+    let pw = w.padding_w.to_u64()
+    let dd = w.dilation_d.to_u64()
+    let dh = w.dilation_h.to_u64()
+    let dw = w.dilation_w.to_u64()
+    let out_d = gt_window2d_out_dim(d_in, kd, sd, pd, dd)?
+    let out_h = gt_window2d_out_dim(h_in, kh, sh, ph, dh)?
+    let out_w = gt_window2d_out_dim(w_in, kw, sw, pw, dw)?
+
+    let w2d = heme.Window.asymmetric(kh, kw, sh, sw, ph, pw, dh, dw)?
+    let flat_in = gt_exec_reshape(x, [n * d_in, h_in, w_in, c])?
+    defer Native.buf_free(flat_in.buf_handle)
+    let u2d = gt_exec_unfold(flat_in, w2d)?
+    defer Native.buf_free(u2d.buf_handle)
+    let spatial_k = out_h * out_w * kh * kw * c
+    let u2d_3d = gt_exec_reshape(u2d, [n, d_in, spatial_k])?
+    defer Native.buf_free(u2d_3d.buf_handle)
+    let padded = if pd > 0 {
+        gt_exec_pad_axis(u2d_3d, 1, pd, pd, .Constant(0.0))?
+    } else {
+        u2d_3d.share()?
+    }
+    defer Native.buf_free(padded.buf_handle)
+
+    let first = gt_exec_slice(padded, 1, 0, out_d, sd)?
+    let acc = gt_exec_reshape(first, [n, out_d, 1, spatial_k])?
+    Native.buf_free(first.buf_handle)
+    for kz in 1..kd {
+        let sl = gt_exec_slice(padded, 1, kz * dd, out_d, sd)?
+        let sl4 = gt_exec_reshape(sl, [n, out_d, 1, spatial_k])?
+        Native.buf_free(sl.buf_handle)
+        let merged = gt_exec_concat2(acc, sl4, 2)?
+        Native.buf_free(acc.buf_handle)
+        Native.buf_free(sl4.buf_handle)
+        acc = move merged
+    }
+    let acc_5d = gt_exec_reshape(acc, [n, out_d, kd, out_h * out_w, kh * kw * c])?
+    Native.buf_free(acc.buf_handle)
+    let perm = gt_exec_permute(acc_5d, [0, 1, 3, 2, 4])?
+    Native.buf_free(acc_5d.buf_handle)
+    let out = gt_exec_reshape(perm, [n, out_d, out_h, out_w, kd, kh, kw, c])?
+    Native.buf_free(perm.buf_handle)
+    out
+}
+
+priv fn gt_exec_fold3d(
+    x: GpuTensor,
+    target_shape: [u64],
+    w: heme.Window3d,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if x.shape_dims.len() != 8 || target_shape.len() != 5 { fail heme.Error.IncompatibleShapes }
+    let n = target_shape[0]
+    let d_in = target_shape[1]
+    let h_in = target_shape[2]
+    let w_in = target_shape[3]
+    let c = target_shape[4]
+    let kd = w.depth.to_u64()
+    let kh = w.height.to_u64()
+    let kw = w.width.to_u64()
+    let sd = w.stride_d.to_u64()
+    let sh = w.stride_h.to_u64()
+    let sw = w.stride_w.to_u64()
+    let pd = w.padding_d.to_u64()
+    let ph = w.padding_h.to_u64()
+    let pw = w.padding_w.to_u64()
+    let dd = w.dilation_d.to_u64()
+    let dh = w.dilation_h.to_u64()
+    let dw = w.dilation_w.to_u64()
+    let out_d = gt_window2d_out_dim(d_in, kd, sd, pd, dd)?
+    let out_h = gt_window2d_out_dim(h_in, kh, sh, ph, dh)?
+    let out_w = gt_window2d_out_dim(w_in, kw, sw, pw, dw)?
+    if x.shape_dims[0] != n || x.shape_dims[1] != out_d || x.shape_dims[2] != out_h
+        || x.shape_dims[3] != out_w || x.shape_dims[4] != kd || x.shape_dims[5] != kh
+        || x.shape_dims[6] != kw || x.shape_dims[7] != c
+    {
+        fail heme.Error.IncompatibleShapes
+    }
+    let spatial_k = out_h * out_w * kh * kw * c
+    let x_5d = gt_exec_reshape(x, [n, out_d, out_h * out_w, kd, kh * kw * c])?
+    defer Native.buf_free(x_5d.buf_handle)
+    let x_perm = gt_exec_permute(x_5d, [0, 1, 3, 2, 4])?
+    defer Native.buf_free(x_perm.buf_handle)
+    let x_4d = gt_exec_reshape(x_perm, [n, out_d, kd, spatial_k])?
+    defer Native.buf_free(x_4d.buf_handle)
+
+    let d_pad = d_in + 2 * pd
+    let acc = GpuTensor.zeros_dtype(x.dev, [n, d_pad, spatial_k], x.dtype)?
+    for kz in 0..kd {
+        let sl = gt_exec_slice(x_4d, 2, kz, 1, 1)?
+        let sl3 = gt_exec_reshape(sl, [n, out_d, spatial_k])?
+        Native.buf_free(sl.buf_handle)
+        let idx_vals = Vec.from_fn(out_d) { oz => (oz * sd + kz * dd).to_i64() }
+        let idx_gt = GpuTensor.from_indices(x.dev, heme.IndexTensor.from_vec([out_d], move idx_vals)?)?
+        let next = gt_exec_index_add(acc, idx_gt, sl3, 1)?
+        Native.buf_free(acc.buf_handle)
+        Native.buf_free(idx_gt.buf_handle)
+        Native.buf_free(sl3.buf_handle)
+        acc = move next
+    }
+    let unpadded = if pd > 0 {
+        let u = gt_exec_slice(acc, 1, pd, d_in, 1)?
+        Native.buf_free(acc.buf_handle)
+        move u
+    } else {
+        move acc
+    }
+    defer Native.buf_free(unpadded.buf_handle)
+    let w2d = heme.Window.asymmetric(kh, kw, sh, sw, ph, pw, dh, dw)?
+    let patches_2d = gt_exec_reshape(unpadded, [n * d_in, out_h, out_w, kh, kw, c])?
+    defer Native.buf_free(patches_2d.buf_handle)
+    let folded_2d = gt_exec_fold(patches_2d, [n * d_in, h_in, w_in, c], w2d)?
+    defer Native.buf_free(folded_2d.buf_handle)
+    gt_exec_reshape(folded_2d, target_shape)?
+}
+
+priv fn gt_sum_to(
+    delta: GpuTensor,
+    target_shape: [u64],
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    if delta.shape_dims.view_of().eq(target_shape) { return delta.share()? }
+    let d_rank = delta.shape_dims.len()
+    let t_rank = target_shape.len()
+    if t_rank > d_rank { fail heme.Error.IncompatibleShapes }
+    let extra = d_rank - t_rank
+    let cur = delta.share()?
+    for i in 0..d_rank {
+        let expanded = i < extra || target_shape[i - extra] == 1
+        if expanded && cur.shape_dims[i] > 1 {
+            let next = gt_exec_reduce(cur, .Sum, .Some(i))?
+            Native.buf_free(cur.buf_handle)
+            cur = move next
+        }
+    }
+    if cur.shape_dims.view_of().eq(target_shape) { return cur }
+    let out = gt_exec_reshape(cur, target_shape)?
+    Native.buf_free(cur.buf_handle)
+    out
+}
+
+/// Checks finiteness of a device tensor `x` on GPU via `sum(x - x)` (reads only 4 scalar bytes!).
+priv fn gt_is_finite_device(x: GpuTensor) -> bool needs { Native } fails { Error, heme.Error } {
+    if !is_float_cuda_dtype(x.dtype) { return true }
+    let xf = if x.dtype != .F32 && x.dtype != .F64 {
+        gt_exec_cast(x, .F32)?
+    } else {
+        x.share()?
+    }
+    defer Native.buf_free(xf.buf_handle)
+    let diff = gt_exec_binary(xf, xf, .Sub)?
+    defer Native.buf_free(diff.buf_handle)
+    let s = gt_exec_reduce(diff, .Sum, .None)?
+    defer Native.buf_free(s.buf_handle)
+    s.item_f64()?.is_finite()
+}
+
+// --- 4. GpuVar, GpuTape, and GpuTapeGrads (Device-Resident Reverse-Mode Autograd) ---
+
+/// Opaque handle to an eagerly evaluated device tensor on a `GpuTape`.
+/// Copying a handle shares the device buffer and accumulates all gradient paths during `backward`.
 @derive(Copy, Eq, Show)
 pub struct GpuVar {
     priv slot: u64
@@ -188,37 +1448,65 @@ pub struct GpuVar {
 /// Returns the zero-based tape slot index of `v`.
 pub fn GpuVar.index(v: GpuVar) -> u64 { v.slot }
 
+priv enum gt_Op {
+    Leaf
+    Unary(GpuVar, heme.Unary)
+    Binary(GpuVar, GpuVar, heme.Binary)
+    Matmul(GpuVar, GpuVar)
+    Reshape(GpuVar)
+    Broadcast(GpuVar)
+    Permute(GpuVar, Vec<u64>)
+    Slice { x: GpuVar, axis: u64, start: u64, len: u64, stride: u64 }
+    Concat(Vec<GpuVar>, u64)
+    Pad(GpuVar, u64, u64, u64, heme.PadMode)
+    Select(GpuVar, GpuVar, GpuVar)
+    Reduce(GpuVar, heme.Reduction, Option<u64>)
+    LogSoftmax(GpuVar, u64)
+    Unfold(GpuVar, heme.Window)
+    Fold(GpuVar, heme.Window)
+    Unfold3d(GpuVar, heme.Window3d)
+    Fold3d(GpuVar, heme.Window3d)
+    Gather(GpuVar, GpuTensor, u64)
+    ScatterAdd(GpuVar, GpuTensor, GpuVar, u64)
+    IndexSelect(GpuVar, GpuTensor, u64)
+    IndexAdd(GpuVar, GpuTensor, GpuVar, u64)
+    Cast(GpuVar, DType)
+    QMatmul(GpuVar, GpuTensor, u64, u64, u64)
+}
+
 priv struct gt_Entry {
     priv var: GpuVar
     priv value: GpuTensor
-    priv graph_node: heme.Node
+    priv op: gt_Op
     priv requires_grad: bool
 }
 
 /// Define-by-run eager GPU reverse-mode autograd tape.
-/// Every operation executes immediately on `device` through a native ABI v4 HAL `Session`
-/// so Blood control flow (`if`, `while`, `for`) can inspect intermediate GPU values mid-graph,
-/// while `backward` executes the entire reverse pass in one fused native HAL `Session`.
+/// Every forward op executes directly on `device` via `Native.exec_eager_op` on persistent
+/// device buffers with zero host round-trips, and `backward` / `vjp` walks the recorded tape
+/// in reverse reusing the already-saved device activations without re-running forward.
 pub struct GpuTape {
     priv device: GpuDevice
-    priv graph: heme.Graph
     priv entries: Vec<gt_Entry>
     priv recording: bool
 }
 
-/// Reverse-mode GPU gradients produced by `GpuTape.backward`.
+/// Device-resident reverse-mode GPU gradients produced by `GpuTape.backward` or `GpuTape.vjp`.
 pub struct GpuTapeGrads {
     priv entries: Vec<Option<(GpuVar, GpuTensor)>>
 }
 
-/// Returns a cloned gradient `GpuTensor` for `v`, failing `heme.Error.ForeignNode` if `v`
-/// belongs to another tape or `heme.Error.NoGradient` if `v` did not contribute to the loss.
-pub fn GpuTapeGrads.get(grads: GpuTapeGrads, v: GpuVar) -> GpuTensor fails { heme.Error } {
+/// Returns a zero-copy retained handle to the device gradient `GpuTensor` for `v`, failing
+/// `heme.Error.ForeignNode` if `v` belongs to another tape or `heme.Error.NoGradient` otherwise.
+pub fn GpuTapeGrads.get(
+    grads: GpuTapeGrads,
+    v: GpuVar,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
     if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
-        if pair.0 != v { fail .ForeignNode }
-        return pair.1.clone()
+        if pair.0 != v { fail heme.Error.ForeignNode }
+        return pair.1.share()?
     }
-    fail .NoGradient
+    fail heme.Error.NoGradient
 }
 
 /// Returns `true` when `grads` contains a computed gradient for `v`.
@@ -228,7 +1516,20 @@ pub fn GpuTapeGrads.has(grads: GpuTapeGrads, v: GpuVar) -> bool {
         && pair.0 == v
 }
 
-priv fn gt_grad_view(grads: GpuTapeGrads, v: GpuVar) -> Option<view GpuTensor> from { grads } fails { heme.Error } {
+/// Releases all native device gradient buffer references owned by `grads`.
+pub fn GpuTapeGrads.release(mut grads: GpuTapeGrads) needs { Native } {
+    for i in 0..grads.entries.len() {
+        if move grads.entries[i].take() is .Some(pair) {
+            Native.buf_free(pair.1.buf_handle)
+        }
+    }
+    grads.entries.clear()
+}
+
+priv fn gt_grad_view(
+    grads: GpuTapeGrads,
+    v: GpuVar,
+) -> Option<view GpuTensor> from { grads } fails { heme.Error } {
     if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
         if pair.0 != v { fail .ForeignNode }
         return .Some(pair.1)
@@ -236,16 +1537,11 @@ priv fn gt_grad_view(grads: GpuTapeGrads, v: GpuVar) -> Option<view GpuTensor> f
     .None
 }
 
-// --- Core tape lifecycle and variable creation ---
+// --- Core Tape Lifecycle and Variable Creation ---
 
-/// Creates an empty eager GPU autograd tape bound to `dev` with recording enabled.
+/// Creates an empty device-resident eager GPU autograd tape bound to `dev` with recording enabled.
 pub fn GpuTape.new(dev: GpuDevice) -> GpuTape {
-    GpuTape {
-        device: dev.clone(),
-        graph: heme.Graph.new(),
-        entries: [],
-        recording: true,
-    }
+    GpuTape { device: dev.clone(), entries: [], recording: true }
 }
 
 /// Returns a clone of the `GpuDevice` executing eager operations and backward passes for `t`.
@@ -259,12 +1555,12 @@ priv fn gt_entry(t: GpuTape, v: GpuVar) -> view gt_Entry from { t } fails { heme
 priv fn gt_push(
     mut t: GpuTape,
     move value: GpuTensor,
-    graph_node: heme.Node,
+    move op: gt_Op,
     requires_grad: bool,
 ) -> GpuVar {
     let slot = t.entries.len()
     let var = GpuVar { slot, id: std.sync.next_unique_id() }
-    t.entries.push(gt_Entry { var, value, graph_node, requires_grad })
+    t.entries.push(gt_Entry { var, value, op, requires_grad })
     var
 }
 
@@ -272,42 +1568,21 @@ priv fn gt_set_recording(mut t: GpuTape, enabled: bool) {
     t.recording = enabled
 }
 
-priv fn gt_check_device(expected: GpuDevice, actual: GpuDevice) fails { Error } {
-    if expected != actual { fail Error.InvalidPlan }
-}
-
-/// Evaluates `output` of eager op graph `g` natively on `dev` via an ABI v4 HAL backend.
-priv fn gt_eval_node(
-    dev: GpuDevice,
-    g: heme.Graph,
-    output: heme.Node,
-) -> GpuTensor needs { Native } fails { Error, heme.Error } {
-    let (handle, plan) = open_and_configure_direct(g, dev.path, dev.ordinal, dev.options, false)?
-    defer Native.close(handle)
-    check_status(Native.forward(handle, plan.count))?
-    let step = plan_lookup(plan, output)?
-    if step.is_virtual { fail heme.Error.UnsupportedOp }
-    let shape = plan_shape(plan, step)
-    let result = if is_float_cuda_dtype(step.native_dtype) {
-        read_slot_tensor_with_elems(handle, step.slot, shape, step.numel)?
-    } else {
-        let expected = binding_byte_size(step, step.native_dtype)?
-        let raw = Vec.filled(expected, 0u8)
-        check_status(Native.read_bytes(handle, step.slot, mut raw.view_of_mut()))?
-        heme.TypedTensor.from_bytes(shape, step.heme_dtype, move raw)?.to_tensor()
-    }
-    gt_from_device_tensor(dev, move result)
-}
-
-/// Creates a differentiable leaf variable (`requires_grad = true`) on `t`.
-pub fn GpuTape.var(mut t: GpuTape, value: GpuTensor) -> GpuVar fails { Error } {
+/// Creates a differentiable leaf variable (`requires_grad = true`) on `t`, retaining `value`'s device buffer.
+pub fn GpuTape.var(
+    mut t: GpuTape,
+    value: GpuTensor,
+) -> GpuVar needs { Native } fails { Error } {
     gt_check_device(t.device, value.dev)?
-    let node = t.graph.parameter(value.to_tensor())
-    gt_push(mut t, value.clone(), node, true)
+    let shared = value.share()?
+    gt_push(mut t, move shared, .Leaf, true)
 }
 
 /// Wraps every `GpuTensor` in `values` as a differentiable leaf variable in order.
-pub fn GpuTape.vars(mut t: GpuTape, values: [GpuTensor]) -> Vec<GpuVar> fails { Error } {
+pub fn GpuTape.vars(
+    mut t: GpuTape,
+    values: [GpuTensor],
+) -> Vec<GpuVar> needs { Native } fails { Error } {
     for v in values { gt_check_device(t.device, v.dev)? }
     let out: Vec<GpuVar> = Vec.with_capacity(values.len())
     for v in values { out.push(t.var(v)?) }
@@ -315,17 +1590,50 @@ pub fn GpuTape.vars(mut t: GpuTape, values: [GpuTensor]) -> Vec<GpuVar> fails { 
 }
 
 /// Creates a non-differentiable constant leaf variable (`requires_grad = false`) on `t`.
-pub fn GpuTape.const_var(mut t: GpuTape, value: GpuTensor) -> GpuVar fails { Error } {
+pub fn GpuTape.const_var(
+    mut t: GpuTape,
+    value: GpuTensor,
+) -> GpuVar needs { Native } fails { Error } {
     gt_check_device(t.device, value.dev)?
-    let node = t.graph.constant(value.to_tensor())
-    gt_push(mut t, value.clone(), node, false)
+    let shared = value.share()?
+    gt_push(mut t, move shared, .Leaf, false)
 }
 
-/// Creates a non-differentiable scalar constant leaf variable on `t`.
-pub fn GpuTape.scalar(mut t: GpuTape, value: f32) -> GpuVar {
-    let node = t.graph.scalar(value)
-    let tensor = gt_from_device_tensor(t.device, heme.Tensor.scalar(value))
-    gt_push(mut t, move tensor, node, false)
+/// Creates a non-differentiable `F32` scalar constant leaf variable on `t`'s device.
+pub fn GpuTape.scalar(
+    mut t: GpuTape,
+    value: f32,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let gt = GpuTensor.scalar(t.device, value)?
+    gt_push(mut t, move gt, .Leaf, false)
+}
+
+/// Creates a non-differentiable scalar constant leaf variable of explicit `dtype` on `t`'s device.
+pub fn GpuTape.scalar_dtype(
+    mut t: GpuTape,
+    value: f32,
+    dtype: DType,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let gt = GpuTensor.scalar_dtype(t.device, value, dtype)?
+    gt_push(mut t, move gt, .Leaf, false)
+}
+
+/// Creates a non-differentiable `F64` scalar constant leaf variable on `t`'s device.
+pub fn GpuTape.scalar_f64(
+    mut t: GpuTape,
+    value: f64,
+) -> GpuVar needs { Native } fails { Error } {
+    let gt = GpuTensor.scalar_f64(t.device, value)?
+    gt_push(mut t, move gt, .Leaf, false)
+}
+
+/// Creates a non-differentiable `I64` scalar constant leaf variable on `t`'s device.
+pub fn GpuTape.scalar_i64(
+    mut t: GpuTape,
+    value: i64,
+) -> GpuVar needs { Native } fails { Error } {
+    let gt = GpuTensor.scalar_i64(t.device, value)?
+    gt_push(mut t, move gt, .Leaf, false)
 }
 
 /// Executes `body` with gradient recording disabled, restoring the prior state even on failure.
@@ -342,21 +1650,31 @@ pub fn GpuTape.no_grad<T>(
 /// Returns `true` when operations on `t` are currently recording backward edges.
 pub fn GpuTape.is_recording(t: GpuTape) -> bool { t.recording }
 
-/// Creates an untracked leaf sharing `v`'s current GPU value, cutting the gradient path cleanly.
-pub fn GpuTape.detach(mut t: GpuTape, v: GpuVar) -> GpuVar fails { heme.Error } {
-    let val = gt_entry(t, v)?.value.clone()
-    let node = t.graph.constant(val.to_tensor())
-    gt_push(mut t, move val, node, false)
+/// Creates an untracked leaf sharing `v`'s live device buffer (zero-copy), cutting gradient flow.
+pub fn GpuTape.detach(
+    mut t: GpuTape,
+    v: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let val = gt_entry(t, v)?.value.share()?
+    gt_push(mut t, move val, .Leaf, false)
 }
 
-/// Returns a cloned `GpuTensor` holding the eagerly evaluated value of `v`.
-pub fn GpuTape.value(t: GpuTape, v: GpuVar) -> GpuTensor fails { heme.Error } {
-    gt_entry(t, v)?.value.clone()
+/// Returns a zero-copy retained `GpuTensor` referencing `v`'s device buffer.
+pub fn GpuTape.value(
+    t: GpuTape,
+    v: GpuVar,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_entry(t, v)?.value.share()?
 }
 
-/// Returns the shape slice of `v`.
+/// Returns the shape slice of `v` without transferring data from device.
 pub fn GpuTape.shape(t: GpuTape, v: GpuVar) -> [u64] from { t } fails { heme.Error } {
     gt_entry(t, v)?.value.shape()
+}
+
+/// Returns the native device `DType` of `v`.
+pub fn GpuTape.dtype(t: GpuTape, v: GpuVar) -> DType fails { heme.Error } {
+    gt_entry(t, v)?.value.dtype()
 }
 
 /// Returns whether `v` tracks gradients on `t`.
@@ -364,1029 +1682,719 @@ pub fn GpuTape.requires_grad(t: GpuTape, v: GpuVar) -> bool fails { heme.Error }
     gt_entry(t, v)?.requires_grad
 }
 
-/// Clears all recorded entries and resets the internal backward graph while preserving recording mode.
-pub fn GpuTape.clear(mut t: GpuTape) {
+/// Releases all native device buffers retained by recorded tape entries and clears `t`.
+pub fn GpuTape.clear(mut t: GpuTape) needs { Native } {
+    for entry in t.entries {
+        Native.buf_free(entry.value.buf_handle)
+        match entry.op {
+            .Gather(_, idx, _)
+            | .ScatterAdd(_, idx, _, _)
+            | .IndexSelect(_, idx, _)
+            | .IndexAdd(_, idx, _, _)
+            | .QMatmul(_, idx, _, _, _) => Native.buf_free(idx.buf_handle)
+            _ => {}
+        }
+    }
     t.entries.clear()
-    t.graph = heme.Graph.new()
 }
 
 /// Returns the number of variable entries currently held by `t`.
 pub fn GpuTape.len(t: GpuTape) -> u64 { t.entries.len() }
 
-// --- Arithmetic, activations, and matrix products ---
+// --- 5. Zero-Recompute Device-Resident Reverse-Mode VJP & Backward Pass ---
 
-priv fn gt_op1(
-    mut t: GpuTape,
-    x: GpuVar,
-    allow_grad: bool,
-    build: (mut heme.Graph, heme.Node) -> heme.Node fails E,
-) -> GpuVar needs { Native } fails { Error, heme.Error, E } {
-    let ex = gt_entry(t, x)?
-    let x_node = ex.graph_node
-    let tracked = allow_grad && t.recording && ex.requires_grad
-    let eg = heme.Graph.new()
-    let ea = eg.constant(ex.value.to_tensor())
-    let eo = build(mut eg, ea)?
-    let out_val = gt_eval_node(t.device, eg, eo)?
-    let gnode = if tracked {
-        build(mut t.graph, x_node)?
-    } else {
-        t.graph.constant(out_val.to_tensor())
+priv const GT_INV_SQRT2: f32 = 0.7071067811865475f32
+priv const GT_INV_SQRT_2PI: f32 = 0.3989422804014327f32
+priv const GT_TWO_OVER_SQRT_PI: f32 = 1.1283791670955126f32
+
+priv fn gt_pad_source_index(i: u64, src_len: u64, before: u64, mode: heme.PadMode) -> u64 {
+    if i >= before && i < before + src_len { return i - before }
+    match mode {
+        .Constant(_) => 0
+        .Replicate => if i < before { 0 } else { src_len - 1 }
+        .Reflect => {
+            if i < before {
+                before - i
+            } else {
+                let over = i - (before + src_len) + 1
+                src_len - 1 - over
+            }
+        }
     }
-    gt_push(mut t, move out_val, gnode, tracked)
 }
 
-priv fn gt_op2(
-    mut t: GpuTape,
+priv fn gt_vjp_accum(
+    t: GpuTape,
+    mut grads: Vec<Option<(GpuVar, GpuTensor)>>,
     x: GpuVar,
-    y: GpuVar,
-    allow_grad: bool,
-    build: (mut heme.Graph, heme.Node, heme.Node) -> heme.Node fails E,
-) -> GpuVar needs { Native } fails { Error, heme.Error, E } {
-    let ex = gt_entry(t, x)?
-    let ey = gt_entry(t, y)?
-    let x_node = ex.graph_node
-    let y_node = ey.graph_node
-    let tracked = allow_grad && t.recording && (ex.requires_grad || ey.requires_grad)
-    let eg = heme.Graph.new()
-    let ea = eg.constant(ex.value.to_tensor())
-    let eb = eg.constant(ey.value.to_tensor())
-    let eo = build(mut eg, ea, eb)?
-    let out_val = gt_eval_node(t.device, eg, eo)?
-    let gnode = if tracked {
-        build(mut t.graph, x_node, y_node)?
-    } else {
-        t.graph.constant(out_val.to_tensor())
+    move delta: GpuTensor,
+) needs { Native } fails { Error, heme.Error } {
+    let ex = t.entries[x.slot]
+    if !ex.requires_grad {
+        Native.buf_free(delta.buf_handle)
+        return
     }
-    gt_push(mut t, move out_val, gnode, tracked)
+    let reduced = gt_sum_to(delta, ex.value.shape_dims)?
+    Native.buf_free(delta.buf_handle)
+    let contrib = if reduced.dtype != ex.value.dtype && is_float_cuda_dtype(ex.value.dtype) {
+        let casted = gt_exec_cast(reduced, ex.value.dtype)?
+        Native.buf_free(reduced.buf_handle)
+        move casted
+    } else {
+        move reduced
+    }
+    match move grads[x.slot].take() {
+        .Some(pair) => {
+            let sum = gt_exec_binary(pair.1, contrib, .Add)?
+            Native.buf_free(pair.1.buf_handle)
+            Native.buf_free(contrib.buf_handle)
+            grads[x.slot] = .Some((x, move sum))
+        }
+        .None => {
+            grads[x.slot] = .Some((x, move contrib))
+        }
+    }
 }
 
-priv fn gt_op3(
-    mut t: GpuTape,
-    x: GpuVar,
-    y: GpuVar,
-    z: GpuVar,
-    build: (mut heme.Graph, heme.Node, heme.Node, heme.Node) -> heme.Node fails E,
-) -> GpuVar needs { Native } fails { Error, heme.Error, E } {
-    let ex = gt_entry(t, x)?
-    let ey = gt_entry(t, y)?
-    let ez = gt_entry(t, z)?
-    let x_node = ex.graph_node
-    let y_node = ey.graph_node
-    let z_node = ez.graph_node
-    let tracked = t.recording && (ex.requires_grad || ey.requires_grad || ez.requires_grad)
-    let eg = heme.Graph.new()
-    let ea = eg.constant(ex.value.to_tensor())
-    let eb = eg.constant(ey.value.to_tensor())
-    let ec = eg.constant(ez.value.to_tensor())
-    let eo = build(mut eg, ea, eb, ec)?
-    let out_val = gt_eval_node(t.device, eg, eo)?
-    let gnode = if tracked {
-        build(mut t.graph, x_node, y_node, z_node)?
-    } else {
-        t.graph.constant(out_val.to_tensor())
-    }
-    gt_push(mut t, move out_val, gnode, tracked)
-}
-
-/// Applies a primitive elementwise unary operation eagerly on `t.device`.
-pub fn GpuTape.unary(
-    mut t: GpuTape,
-    x: GpuVar,
+priv fn gt_unary_vjp(
+    x: GpuTensor,
+    y: GpuTensor,
+    dy: GpuTensor,
     op: heme.Unary,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.unary(a, op)? }?
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let dev = x.dev
+    let dt = x.dtype
+    match op {
+        .Neg => gt_exec_unary(dy, .Neg)?
+        .Square => {
+            let two = GpuTensor.scalar_dtype(dev, 2.0, dt)?
+            defer Native.buf_free(two.buf_handle)
+            let tx = gt_exec_binary(x, two, .Mul)?
+            defer Native.buf_free(tx.buf_handle)
+            gt_exec_binary(dy, tx, .Mul)?
+        }
+        .Sqrt => {
+            let two = GpuTensor.scalar_dtype(dev, 2.0, dt)?
+            defer Native.buf_free(two.buf_handle)
+            let ty = gt_exec_binary(y, two, .Mul)?
+            defer Native.buf_free(ty.buf_handle)
+            gt_exec_binary(dy, ty, .Div)?
+        }
+        .Rsqrt => {
+            let nh = GpuTensor.scalar_dtype(dev, -0.5, dt)?
+            defer Native.buf_free(nh.buf_handle)
+            let y2 = gt_exec_unary(y, .Square)?
+            defer Native.buf_free(y2.buf_handle)
+            let y3 = gt_exec_binary(y2, y, .Mul)?
+            defer Native.buf_free(y3.buf_handle)
+            let s = gt_exec_binary(y3, nh, .Mul)?
+            defer Native.buf_free(s.buf_handle)
+            gt_exec_binary(dy, s, .Mul)?
+        }
+        .Exp => gt_exec_binary(dy, y, .Mul)?
+        .Log => gt_exec_binary(dy, x, .Div)?
+        .Tanh => {
+            let one = GpuTensor.scalar_dtype(dev, 1.0, dt)?
+            defer Native.buf_free(one.buf_handle)
+            let y2 = gt_exec_unary(y, .Square)?
+            defer Native.buf_free(y2.buf_handle)
+            let d = gt_exec_binary(one, y2, .Sub)?
+            defer Native.buf_free(d.buf_handle)
+            gt_exec_binary(dy, d, .Mul)?
+        }
+        .Sigmoid => {
+            let one = GpuTensor.scalar_dtype(dev, 1.0, dt)?
+            defer Native.buf_free(one.buf_handle)
+            let om = gt_exec_binary(one, y, .Sub)?
+            defer Native.buf_free(om.buf_handle)
+            let slope = gt_exec_binary(y, om, .Mul)?
+            defer Native.buf_free(slope.buf_handle)
+            gt_exec_binary(dy, slope, .Mul)?
+        }
+        .Softplus => {
+            let sig = gt_exec_unary(x, .Sigmoid)?
+            defer Native.buf_free(sig.buf_handle)
+            gt_exec_binary(dy, sig, .Mul)?
+        }
+        .Relu => {
+            let zero = GpuTensor.scalar_dtype(dev, 0.0, dt)?
+            defer Native.buf_free(zero.buf_handle)
+            let pos = gt_exec_binary(x, zero, .Gt)?
+            defer Native.buf_free(pos.buf_handle)
+            gt_exec_select(pos, dy, zero)?
+        }
+        .Positive | .Sign | .Floor | .Ceil | .Round => {
+            GpuTensor.zeros_dtype(dev, x.shape_dims, dt)?
+        }
+        .Abs => {
+            let sgn = gt_exec_unary(x, .Sign)?
+            defer Native.buf_free(sgn.buf_handle)
+            gt_exec_binary(dy, sgn, .Mul)?
+        }
+        .Sin => {
+            let cx = gt_exec_unary(x, .Cos)?
+            defer Native.buf_free(cx.buf_handle)
+            gt_exec_binary(dy, cx, .Mul)?
+        }
+        .Cos => {
+            let sx = gt_exec_unary(x, .Sin)?
+            defer Native.buf_free(sx.buf_handle)
+            let p = gt_exec_binary(dy, sx, .Mul)?
+            defer Native.buf_free(p.buf_handle)
+            gt_exec_unary(p, .Neg)?
+        }
+        .Erf => {
+            let c = GpuTensor.scalar_dtype(dev, GT_TWO_OVER_SQRT_PI, dt)?
+            defer Native.buf_free(c.buf_handle)
+            let x2 = gt_exec_unary(x, .Square)?
+            defer Native.buf_free(x2.buf_handle)
+            let nx2 = gt_exec_unary(x2, .Neg)?
+            defer Native.buf_free(nx2.buf_handle)
+            let ex = gt_exec_unary(nx2, .Exp)?
+            defer Native.buf_free(ex.buf_handle)
+            let slope = gt_exec_binary(ex, c, .Mul)?
+            defer Native.buf_free(slope.buf_handle)
+            gt_exec_binary(dy, slope, .Mul)?
+        }
+        .Silu => {
+            let one = GpuTensor.scalar_dtype(dev, 1.0, dt)?
+            defer Native.buf_free(one.buf_handle)
+            let s = gt_exec_unary(x, .Sigmoid)?
+            defer Native.buf_free(s.buf_handle)
+            let oms = gt_exec_binary(one, s, .Sub)?
+            defer Native.buf_free(oms.buf_handle)
+            let x_oms = gt_exec_binary(x, oms, .Mul)?
+            defer Native.buf_free(x_oms.buf_handle)
+            let inner = gt_exec_binary(one, x_oms, .Add)?
+            defer Native.buf_free(inner.buf_handle)
+            let slope = gt_exec_binary(s, inner, .Mul)?
+            defer Native.buf_free(slope.buf_handle)
+            gt_exec_binary(dy, slope, .Mul)?
+        }
+        .Gelu => {
+            let half = GpuTensor.scalar_dtype(dev, 0.5, dt)?
+            defer Native.buf_free(half.buf_handle)
+            let nhalf = GpuTensor.scalar_dtype(dev, -0.5, dt)?
+            defer Native.buf_free(nhalf.buf_handle)
+            let one = GpuTensor.scalar_dtype(dev, 1.0, dt)?
+            defer Native.buf_free(one.buf_handle)
+            let is2 = GpuTensor.scalar_dtype(dev, GT_INV_SQRT2, dt)?
+            defer Native.buf_free(is2.buf_handle)
+            let is2p = GpuTensor.scalar_dtype(dev, GT_INV_SQRT_2PI, dt)?
+            defer Native.buf_free(is2p.buf_handle)
+
+            let xs = gt_exec_binary(x, is2, .Mul)?
+            defer Native.buf_free(xs.buf_handle)
+            let erf_x = gt_exec_unary(xs, .Erf)?
+            defer Native.buf_free(erf_x.buf_handle)
+            let cdf_raw = gt_exec_binary(one, erf_x, .Add)?
+            defer Native.buf_free(cdf_raw.buf_handle)
+            let cdf = gt_exec_binary(half, cdf_raw, .Mul)?
+            defer Native.buf_free(cdf.buf_handle)
+
+            let x2 = gt_exec_unary(x, .Square)?
+            defer Native.buf_free(x2.buf_handle)
+            let arg = gt_exec_binary(nhalf, x2, .Mul)?
+            defer Native.buf_free(arg.buf_handle)
+            let ex = gt_exec_unary(arg, .Exp)?
+            defer Native.buf_free(ex.buf_handle)
+            let pdf = gt_exec_binary(is2p, ex, .Mul)?
+            defer Native.buf_free(pdf.buf_handle)
+            let x_pdf = gt_exec_binary(x, pdf, .Mul)?
+            defer Native.buf_free(x_pdf.buf_handle)
+            let slope = gt_exec_binary(cdf, x_pdf, .Add)?
+            defer Native.buf_free(slope.buf_handle)
+            gt_exec_binary(dy, slope, .Mul)?
+        }
+    }
 }
 
-/// Applies a primitive broadcasting elementwise binary operation eagerly on `t.device`.
-pub fn GpuTape.binary(
-    mut t: GpuTape,
-    x: GpuVar,
-    y: GpuVar,
+priv fn gt_extrema_mask(
+    va: GpuTensor,
+    vb: GpuTensor,
+    is_gt: bool,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let dt = gt_promote_dtype(va, vb)
+    let strict = gt_exec_binary(va, vb, if is_gt { .Gt } else { .Lt })?
+    defer Native.buf_free(strict.buf_handle)
+    let eq_m = gt_exec_binary(va, vb, .Eq)?
+    defer Native.buf_free(eq_m.buf_handle)
+    let half = GpuTensor.scalar_dtype(va.dev, 0.5, dt)?
+    defer Native.buf_free(half.buf_handle)
+    let tie = gt_exec_binary(eq_m, half, .Mul)?
+    defer Native.buf_free(tie.buf_handle)
+    gt_exec_binary(strict, tie, .Add)?
+}
+
+priv fn gt_binary_vjp(
+    t: GpuTape,
+    mut grads: Vec<Option<(GpuVar, GpuTensor)>>,
+    a: GpuVar,
+    b: GpuVar,
+    y: GpuTensor,
+    dy: GpuTensor,
     op: heme.Binary,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    let diff = !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge)
-    gt_op2(mut t, x, y, diff) { mut g, a, b => g.binary(a, b, op)? }?
-}
-
-/// Computes elementwise broadcasting addition `x + y` eagerly on `t.device`.
-pub fn GpuTape.add(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.binary(x, y, .Add)?
-}
-
-/// Computes elementwise broadcasting subtraction `x - y` eagerly on `t.device`.
-pub fn GpuTape.sub(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.binary(x, y, .Sub)?
-}
-
-/// Computes elementwise broadcasting multiplication `x * y` eagerly on `t.device`.
-pub fn GpuTape.mul(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.binary(x, y, .Mul)?
-}
-
-/// Computes elementwise broadcasting division `x / y` eagerly on `t.device`.
-pub fn GpuTape.div(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.binary(x, y, .Div)?
-}
-
-/// Computes elementwise negation `-x` eagerly on `t.device`.
-pub fn GpuTape.neg(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Neg)?
-}
-
-/// Computes elementwise square `x * x` eagerly on `t.device`.
-pub fn GpuTape.square(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Square)?
-}
-
-/// Computes elementwise square root `sqrt(x)` eagerly on `t.device`.
-pub fn GpuTape.sqrt(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Sqrt)?
-}
-
-/// Computes elementwise reciprocal square root `1 / sqrt(x)` eagerly on `t.device`.
-pub fn GpuTape.rsqrt(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Rsqrt)?
-}
-
-/// Computes elementwise exponential `exp(x)` eagerly on `t.device`.
-pub fn GpuTape.exp(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Exp)?
-}
-
-/// Computes elementwise natural logarithm `ln(x)` eagerly on `t.device`.
-pub fn GpuTape.log(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Log)?
-}
-
-/// Applies elementwise ReLU activation `max(0, x)` eagerly on `t.device`.
-pub fn GpuTape.relu(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Relu)?
-}
-
-/// Applies elementwise SiLU / Swish activation `x * sigmoid(x)` eagerly on `t.device`.
-pub fn GpuTape.silu(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Silu)?
-}
-
-/// Applies elementwise GELU activation eagerly on `t.device`.
-pub fn GpuTape.gelu(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Gelu)?
-}
-
-/// Applies elementwise hyperbolic tangent `tanh(x)` eagerly on `t.device`.
-pub fn GpuTape.tanh(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Tanh)?
-}
-
-/// Applies elementwise logistic sigmoid `1 / (1 + exp(-x))` eagerly on `t.device`.
-pub fn GpuTape.sigmoid(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.unary(x, .Sigmoid)?
-}
-
-/// Batched matrix product `[..., m, k] @ [..., k, n]` with 1D vector and batch broadcasting.
-pub fn GpuTape.matmul(
-    mut t: GpuTape,
-    x: GpuVar,
-    y: GpuVar,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op2(mut t, x, y, true) { mut g, a, b => g.matmul(a, b)? }?
-}
-
-// --- Shape and structural operations ---
-
-/// Reshapes `x` to `shape` while preserving element count and gradient flow.
-pub fn GpuTape.reshape(
-    mut t: GpuTape,
-    x: GpuVar,
-    shape: [u64],
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.reshape(a, shape)? }?
-}
-
-/// Broadcasts `x` to `shape` using right-aligned broadcasting rules.
-pub fn GpuTape.broadcast_to(
-    mut t: GpuTape,
-    x: GpuVar,
-    shape: [u64],
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.broadcast_to(a, shape)? }?
-}
-
-/// Permutes the axes of `x` according to bijection `axes`.
-pub fn GpuTape.permute(
-    mut t: GpuTape,
-    x: GpuVar,
-    axes: [u64],
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.permute(a, axes)? }?
-}
-
-/// Exchanges the two innermost axes of `x`.
-pub fn GpuTape.transpose(
-    mut t: GpuTape,
-    x: GpuVar,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.transpose(a)? }?
-}
-
-/// Strided slice along `axis` starting at `start` with `len` elements and step `stride`.
-pub fn GpuTape.slice(
-    mut t: GpuTape,
-    x: GpuVar,
-    axis: u64,
-    start: u64,
-    len: u64,
-    stride: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.slice(a, axis, start, len, stride)? }?
-}
-
-/// Contiguous slice along `axis` starting at `start` of length `len`.
-pub fn GpuTape.narrow(
-    mut t: GpuTape,
-    x: GpuVar,
-    axis: u64,
-    start: u64,
-    len: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.slice(x, axis, start, len, 1)?
-}
-
-/// Concatenates one or more variables along `axis`.
-pub fn GpuTape.concat(
-    mut t: GpuTape,
-    vars: [GpuVar],
-    axis: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    if vars.is_empty() { fail heme.Error.IncompatibleShapes }
-    let g_nodes: Vec<heme.Node> = Vec.with_capacity(vars.len())
-    let eg = heme.Graph.new()
-    let e_nodes: Vec<heme.Node> = Vec.with_capacity(vars.len())
-    let any_tracked = false
-    for v in vars {
-        let ev = gt_entry(t, v)?
-        if ev.requires_grad { any_tracked = true }
-        g_nodes.push(ev.graph_node)
-        e_nodes.push(eg.constant(ev.value.to_tensor()))
-    }
-    let eo = eg.concat(e_nodes, axis)?
-    let out_val = gt_eval_node(t.device, eg, eo)?
-    let tracked = t.recording && any_tracked
-    let gnode = if tracked {
-        if g_nodes.len() == 1 {
-            // Preserve a distinct graph node so intermediate gradients do not alias the input.
-            t.graph.reshape(g_nodes[0], out_val.shape())?
-        } else {
-            t.graph.concat(g_nodes, axis)?
+) needs { Native } fails { Error, heme.Error } {
+    let va = t.entries[a.slot].value
+    let vb = t.entries[b.slot].value
+    let dev = y.dev
+    let dt = y.dtype
+    if t.entries[a.slot].requires_grad {
+        match op {
+            .Add | .Sub => gt_vjp_accum(t, mut grads, a, dy.share()?)?
+            .Mul => gt_vjp_accum(t, mut grads, a, gt_exec_binary(dy, vb, .Mul)?)?
+            .Div => gt_vjp_accum(t, mut grads, a, gt_exec_binary(dy, vb, .Div)?)?
+            .Pow => {
+                let zero = GpuTensor.scalar_dtype(dev, 0.0, dt)?
+                defer Native.buf_free(zero.buf_handle)
+                let one = GpuTensor.scalar_dtype(dev, 1.0, dt)?
+                defer Native.buf_free(one.buf_handle)
+                let b_zero = gt_exec_binary(vb, zero, .Eq)?
+                defer Native.buf_free(b_zero.buf_handle)
+                let bm1 = gt_exec_binary(vb, one, .Sub)?
+                defer Native.buf_free(bm1.buf_handle)
+                let safe_a = gt_exec_select(b_zero, one, va)?
+                defer Native.buf_free(safe_a.buf_handle)
+                let pw = gt_exec_binary(safe_a, bm1, .Pow)?
+                defer Native.buf_free(pw.buf_handle)
+                let bp = gt_exec_binary(vb, pw, .Mul)?
+                defer Native.buf_free(bp.buf_handle)
+                let raw = gt_exec_binary(dy, bp, .Mul)?
+                defer Native.buf_free(raw.buf_handle)
+                gt_vjp_accum(t, mut grads, a, gt_exec_select(b_zero, zero, raw)?)?
+            }
+            .Min => {
+                let m = gt_extrema_mask(va, vb, false)?
+                defer Native.buf_free(m.buf_handle)
+                gt_vjp_accum(t, mut grads, a, gt_exec_binary(dy, m, .Mul)?)?
+            }
+            .Max => {
+                let m = gt_extrema_mask(va, vb, true)?
+                defer Native.buf_free(m.buf_handle)
+                gt_vjp_accum(t, mut grads, a, gt_exec_binary(dy, m, .Mul)?)?
+            }
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                gt_vjp_accum(t, mut grads, a, GpuTensor.zeros_dtype(dev, va.shape_dims, va.dtype)?)?
+            }
         }
+    }
+    if t.entries[b.slot].requires_grad {
+        match op {
+            .Add => gt_vjp_accum(t, mut grads, b, dy.share()?)?
+            .Sub => gt_vjp_accum(t, mut grads, b, gt_exec_unary(dy, .Neg)?)?
+            .Mul => gt_vjp_accum(t, mut grads, b, gt_exec_binary(dy, va, .Mul)?)?
+            .Div => {
+                let ydb = gt_exec_binary(y, vb, .Div)?
+                defer Native.buf_free(ydb.buf_handle)
+                let prod = gt_exec_binary(dy, ydb, .Mul)?
+                defer Native.buf_free(prod.buf_handle)
+                gt_vjp_accum(t, mut grads, b, gt_exec_unary(prod, .Neg)?)?
+            }
+            .Pow => {
+                let zero = GpuTensor.scalar_dtype(dev, 0.0, dt)?
+                defer Native.buf_free(zero.buf_handle)
+                let one = GpuTensor.scalar_dtype(dev, 1.0, dt)?
+                defer Native.buf_free(one.buf_handle)
+                let a_pos = gt_exec_binary(va, zero, .Gt)?
+                defer Native.buf_free(a_pos.buf_handle)
+                let y_nz = gt_exec_binary(y, zero, .Ne)?
+                defer Native.buf_free(y_nz.buf_handle)
+                let valid = gt_exec_binary(a_pos, y_nz, .Mul)?
+                defer Native.buf_free(valid.buf_handle)
+                let safe_a = gt_exec_select(a_pos, va, one)?
+                defer Native.buf_free(safe_a.buf_handle)
+                let log_a = gt_exec_unary(safe_a, .Log)?
+                defer Native.buf_free(log_a.buf_handle)
+                let yl = gt_exec_binary(y, log_a, .Mul)?
+                defer Native.buf_free(yl.buf_handle)
+                let raw = gt_exec_binary(dy, yl, .Mul)?
+                defer Native.buf_free(raw.buf_handle)
+                gt_vjp_accum(t, mut grads, b, gt_exec_select(valid, raw, zero)?)?
+            }
+            .Min => {
+                let m = gt_extrema_mask(va, vb, true)?
+                defer Native.buf_free(m.buf_handle)
+                gt_vjp_accum(t, mut grads, b, gt_exec_binary(dy, m, .Mul)?)?
+            }
+            .Max => {
+                let m = gt_extrema_mask(va, vb, false)?
+                defer Native.buf_free(m.buf_handle)
+                gt_vjp_accum(t, mut grads, b, gt_exec_binary(dy, m, .Mul)?)?
+            }
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                gt_vjp_accum(t, mut grads, b, GpuTensor.zeros_dtype(dev, vb.shape_dims, vb.dtype)?)?
+            }
+        }
+    }
+}
+
+priv fn gt_matmul_vjp(
+    t: GpuTape,
+    mut grads: Vec<Option<(GpuVar, GpuTensor)>>,
+    a: GpuVar,
+    b: GpuVar,
+    dy: GpuTensor,
+) needs { Native } fails { Error, heme.Error } {
+    let va = t.entries[a.slot].value
+    let vb = t.entries[b.slot].value
+    let ra = va.shape_dims.len()
+    let rb = vb.shape_dims.len()
+    let left_vec = ra == 1
+    let right_vec = rb == 1
+
+    let a_2d = if left_vec { gt_exec_reshape(va, [1, va.shape_dims[0]])? } else { va.share()? }
+    defer Native.buf_free(a_2d.buf_handle)
+    let b_2d = if right_vec { gt_exec_reshape(vb, [vb.shape_dims[0], 1])? } else { vb.share()? }
+    defer Native.buf_free(b_2d.buf_handle)
+
+    let m = a_2d.shape_dims[a_2d.shape_dims.len() - 2]
+    let n = b_2d.shape_dims[b_2d.shape_dims.len() - 1]
+    let dy_2d = if left_vec || right_vec {
+        let a_b = a_2d.shape_dims.view_of()[0..a_2d.shape_dims.len() - 2]
+        let b_b = b_2d.shape_dims.view_of()[0..b_2d.shape_dims.len() - 2]
+        let (batch_dims, _, _) = gt_broadcast_layout(a_b, b_b)?
+        let sh: Vec<u64> = Vec.with_capacity(batch_dims.len() + 2)
+        for d in batch_dims { sh.push(d) }
+        sh.push(m)
+        sh.push(n)
+        gt_exec_reshape(dy, sh)?
     } else {
-        t.graph.constant(out_val.to_tensor())
+        dy.share()?
     }
-    gt_push(mut t, move out_val, gnode, tracked)
-}
+    defer Native.buf_free(dy_2d.buf_handle)
 
-// --- Reductions and softmax ---
-
-priv fn gt_reduce(
-    mut t: GpuTape,
-    x: GpuVar,
-    op: heme.Reduction,
-    axis: Option<u64>,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, !(op is .Argmax | .Argmin)) { mut g, a => g.reduce(a, op, axis)? }?
-}
-
-/// Reduces all elements of `x` by summation into a scalar `GpuVar` eagerly on `t.device`.
-pub fn GpuTape.sum(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_reduce(mut t, x, .Sum, .None)?
-}
-
-/// Reduces `x` by summation along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
-pub fn GpuTape.sum_axis(
-    mut t: GpuTape,
-    x: GpuVar,
-    axis: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_reduce(mut t, x, .Sum, .Some(axis))?
-}
-
-/// Reduces all elements of `x` by arithmetic mean into a scalar `GpuVar` eagerly on `t.device`.
-pub fn GpuTape.mean(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_reduce(mut t, x, .Mean, .None)?
-}
-
-/// Reduces `x` by arithmetic mean along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
-pub fn GpuTape.mean_axis(
-    mut t: GpuTape,
-    x: GpuVar,
-    axis: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_reduce(mut t, x, .Mean, .Some(axis))?
-}
-
-/// Numerically stable log-softmax along `axis`.
-pub fn GpuTape.log_softmax(
-    mut t: GpuTape,
-    x: GpuVar,
-    axis: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.log_softmax(a, axis)? }?
-}
-
-/// Numerically stable softmax along `axis`.
-pub fn GpuTape.softmax(
-    mut t: GpuTape,
-    x: GpuVar,
-    axis: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op1(mut t, x, true) { mut g, a => g.softmax(a, axis)? }?
-}
-
-// --- Neural network operations ---
-
-priv fn gt_graph_layer_norm(
-    mut g: heme.Graph,
-    x: heme.Node,
-    weight: heme.Node,
-    bias: heme.Node,
-    eps: f32,
-) -> heme.Node fails { heme.Error } {
-    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
-    let shape = g.shape(x)?
-    if shape.is_empty() { fail .IncompatibleShapes }
-    let features = shape[shape.len() - 1]
-    if !g.shape(weight)?.eq([features]) || !g.shape(bias)?.eq([features]) {
-        fail .IncompatibleShapes
+    if t.entries[a.slot].requires_grad {
+        let bt = gt_exec_transpose(b_2d)?
+        defer Native.buf_free(bt.buf_handle)
+        let da_raw = gt_exec_matmul(dy_2d, bt)?
+        let da_sum = gt_sum_to(da_raw, a_2d.shape_dims)?
+        Native.buf_free(da_raw.buf_handle)
+        let da_fin = if left_vec {
+            let r = gt_exec_reshape(da_sum, va.shape_dims)?
+            Native.buf_free(da_sum.buf_handle)
+            move r
+        } else {
+            move da_sum
+        }
+        gt_vjp_accum(t, mut grads, a, move da_fin)?
     }
-    let axis = shape.len() - 1
-    let mean = g.mean_axis(x, axis)?
-    let centered = g.sub(x, mean)?
-    let variance = g.mean_axis(g.square(centered)?, axis)?
-    let deviation = g.sqrt(g.add(variance, g.scalar(eps))?)?
-    let normalized = g.div(centered, deviation)?
-    g.add(g.mul(normalized, weight)?, bias)?
-}
-
-priv fn gt_graph_rms_norm(
-    mut g: heme.Graph,
-    x: heme.Node,
-    weight: heme.Node,
-    eps: f32,
-) -> heme.Node fails { heme.Error } {
-    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
-    let shape = g.shape(x)?
-    if shape.is_empty() { fail .IncompatibleShapes }
-    let features = shape[shape.len() - 1]
-    if !g.shape(weight)?.eq([features]) { fail .IncompatibleShapes }
-    let axis = shape.len() - 1
-    let mean_sq = g.mean_axis(g.square(x)?, axis)?
-    let inv_rms = g.rsqrt(g.add(mean_sq, g.scalar(eps))?)?
-    g.mul(g.mul(x, inv_rms)?, weight)?
-}
-
-/// Last-axis layer normalization with learnable per-feature `weight` and `bias`.
-pub fn GpuTape.layer_norm(
-    mut t: GpuTape,
-    x: GpuVar,
-    weight: GpuVar,
-    bias: GpuVar,
-    eps: f32,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op3(mut t, x, weight, bias) { mut g, a, w, b => gt_graph_layer_norm(mut g, a, w, b, eps)? }?
-}
-
-/// Last-axis Root Mean Square Layer Normalization with learnable per-feature `weight`.
-pub fn GpuTape.rms_norm(
-    mut t: GpuTape,
-    x: GpuVar,
-    weight: GpuVar,
-    eps: f32,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op2(mut t, x, weight, true) { mut g, a, w => gt_graph_rms_norm(mut g, a, w, eps)? }?
-}
-
-/// General NHWC 2D cross-correlation supporting asymmetric stride/padding, dilation, and groups.
-pub fn GpuTape.conv2d_with(
-    mut t: GpuTape,
-    x: GpuVar,
-    weight: GpuVar,
-    window: heme.Window,
-    groups: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op2(mut t, x, weight, true) { mut g, a, w => g.conv2d_with(a, w, window, groups)? }?
-}
-
-/// Ungrouped, undilated NHWC 2D cross-correlation.
-pub fn GpuTape.conv2d(
-    mut t: GpuTape,
-    x: GpuVar,
-    weight: GpuVar,
-    stride: u64,
-    padding: u64,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    let kernel = gt_entry(t, weight)?.value.shape()
-    if kernel.len() != 4 { fail heme.Error.IncompatibleShapes }
-    let window = heme.Window { height: kernel[0], width: kernel[1], stride, padding }
-    t.conv2d_with(x, weight, window, 1)?
-}
-
-/// Scaled dot-product attention over the final two axes with `Full` or `Causal` masking.
-pub fn GpuTape.attention(
-    mut t: GpuTape,
-    q: GpuVar,
-    k: GpuVar,
-    v: GpuVar,
-    mask: heme.AttentionMask,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op3(mut t, q, k, v) { mut g, gq, gk, gv => g.attention(gq, gk, gv, mask)? }?
-}
-
-// --- Loss functions ---
-
-/// Mean squared error between equal-shaped `pred` and `target`.
-pub fn GpuTape.mse(
-    mut t: GpuTape,
-    pred: GpuVar,
-    target: GpuVar,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op2(mut t, pred, target, true) { mut g, a, b => g.mse(a, b)? }?
-}
-
-/// Mean cross-entropy from `logits` and soft/one-hot `target` along the final axis.
-pub fn GpuTape.cross_entropy(
-    mut t: GpuTape,
-    logits: GpuVar,
-    target: GpuVar,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_op2(mut t, logits, target, true) { mut g, a, b => g.cross_entropy(a, b)? }?
-}
-
-priv fn gt_validate_class_indices(
-    logits_shape: [u64],
-    targets: heme.IndexTensor,
-    ignore_index: Option<i64>,
-) fails { heme.Error } {
-    if logits_shape.is_empty() { fail .NotClasses }
-    let class_axis = logits_shape.len() - 1
-    let classes = logits_shape[class_axis]
-    let ts = targets.shape()
-    if ts.len() != class_axis { fail .IncompatibleShapes }
-    for i in 0..class_axis {
-        if ts[i] != logits_shape[i] { fail .IncompatibleShapes }
+    if t.entries[b.slot].requires_grad {
+        let at = gt_exec_transpose(a_2d)?
+        defer Native.buf_free(at.buf_handle)
+        let db_raw = gt_exec_matmul(at, dy_2d)?
+        let db_sum = gt_sum_to(db_raw, b_2d.shape_dims)?
+        Native.buf_free(db_raw.buf_handle)
+        let db_fin = if right_vec {
+            let r = gt_exec_reshape(db_sum, vb.shape_dims)?
+            Native.buf_free(db_sum.buf_handle)
+            move r
+        } else {
+            move db_sum
+        }
+        gt_vjp_accum(t, mut grads, b, move db_fin)?
     }
-    for raw in targets.data() {
-        if ignore_index is .Some(ign) && raw == ign { continue }
-        if raw < 0 || raw.to_u64() >= classes {
-            let bad = if raw < 0 { classes } else { raw.to_u64() }
-            fail .OutOfBounds { axis: class_axis, index: bad }
+}
+
+priv fn gt_propagate(
+    t: GpuTape,
+    mut grads: Vec<Option<(GpuVar, GpuTensor)>>,
+    y_var: GpuVar,
+    dy: GpuTensor,
+) needs { Native } fails { Error, heme.Error } {
+    let entry = t.entries[y_var.slot]
+    let y = entry.value
+    match entry.op {
+        .Leaf => {}
+        .Unary(x, kind) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = gt_unary_vjp(t.entries[x.slot].value, y, dy, kind)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Binary(a, b, kind) => gt_binary_vjp(t, mut grads, a, b, y, dy, kind)?
+        .Matmul(a, b) => gt_matmul_vjp(t, mut grads, a, b, dy)?
+        .Broadcast(x) => gt_vjp_accum(t, mut grads, x, dy.share()?)?
+        .Reshape(x) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = gt_exec_reshape(dy, t.entries[x.slot].value.shape_dims)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Permute(x, axes) => {
+            if t.entries[x.slot].requires_grad {
+                let inv = Vec.filled(axes.len(), 0u64)
+                for i in 0..axes.len() { inv[axes[i]] = i }
+                let dx = gt_exec_permute(dy, inv)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Slice { x, axis, start, len, stride } => {
+            if t.entries[x.slot].requires_grad {
+                let src_shape = t.entries[x.slot].value.shape_dims
+                let src_len = src_shape[axis]
+                let dx = if stride == 1 {
+                    if start == 0 && len == src_len {
+                        dy.share()?
+                    } else {
+                        gt_exec_pad_axis(dy, axis, start, src_len - start - len, .Constant(0.0))?
+                    }
+                } else {
+                    let idx_vals = Vec.from_fn(len) { j => (start + j * stride).to_i64() }
+                    let idx_gt = GpuTensor.from_indices(
+                        dy.dev, heme.IndexTensor.from_vec([len], move idx_vals)?,
+                    )?
+                    defer Native.buf_free(idx_gt.buf_handle)
+                    let zeros = GpuTensor.zeros_dtype(dy.dev, src_shape, dy.dtype)?
+                    defer Native.buf_free(zeros.buf_handle)
+                    gt_exec_index_add(zeros, idx_gt, dy, axis)?
+                }
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Concat(inputs, axis) => {
+            let off: u64 = 0
+            for v in inputs {
+                let len = t.entries[v.slot].value.shape_dims[axis]
+                if t.entries[v.slot].requires_grad {
+                    let dv = gt_exec_slice(dy, axis, off, len, 1)?
+                    gt_vjp_accum(t, mut grads, v, move dv)?
+                }
+                off += len
+            }
+        }
+        .Pad(x, axis, before, after, mode) => {
+            if t.entries[x.slot].requires_grad {
+                let src_shape = t.entries[x.slot].value.shape_dims
+                let src_len = src_shape[axis]
+                let dx = if before == 0 && after == 0 {
+                    dy.share()?
+                } else if mode is .Constant(_) {
+                    gt_exec_slice(dy, axis, before, src_len, 1)?
+                } else {
+                    let out_len = src_len + before + after
+                    let idx_vals = Vec.from_fn(out_len) { i =>
+                        gt_pad_source_index(i, src_len, before, mode).to_i64()
+                    }
+                    let idx_gt = GpuTensor.from_indices(
+                        dy.dev, heme.IndexTensor.from_vec([out_len], move idx_vals)?,
+                    )?
+                    defer Native.buf_free(idx_gt.buf_handle)
+                    let zeros = GpuTensor.zeros_dtype(dy.dev, src_shape, dy.dtype)?
+                    defer Native.buf_free(zeros.buf_handle)
+                    gt_exec_index_add(zeros, idx_gt, dy, axis)?
+                }
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Select(cond, a, b) => {
+            let vc = t.entries[cond.slot].value
+            let zero = GpuTensor.scalar_dtype(dy.dev, 0.0, dy.dtype)?
+            defer Native.buf_free(zero.buf_handle)
+            if t.entries[a.slot].requires_grad {
+                let da = gt_exec_select(vc, dy, zero)?
+                gt_vjp_accum(t, mut grads, a, move da)?
+            }
+            if t.entries[b.slot].requires_grad {
+                let db = gt_exec_select(vc, zero, dy)?
+                gt_vjp_accum(t, mut grads, b, move db)?
+            }
+        }
+        .Reduce(x, kind, axis) => {
+            if !t.entries[x.slot].requires_grad { return }
+            let vx = t.entries[x.slot].value
+            match kind {
+                .Sum | .Mean => {
+                    let scaled = if kind is .Mean {
+                        let denom = if axis is .Some(ax) { vx.shape_dims[ax] } else { vx.count }
+                        let inv = GpuTensor.scalar_dtype(dy.dev, 1.0 / denom.to_f32(), dy.dtype)?
+                        defer Native.buf_free(inv.buf_handle)
+                        gt_exec_binary(dy, inv, .Mul)?
+                    } else {
+                        dy.share()?
+                    }
+                    defer Native.buf_free(scaled.buf_handle)
+                    let dx = gt_exec_broadcast_to(scaled, vx.shape_dims)?
+                    gt_vjp_accum(t, mut grads, x, move dx)?
+                }
+                .Max | .Min => {
+                    let mask = gt_exec_binary(vx, y, .Eq)?
+                    defer Native.buf_free(mask.buf_handle)
+                    let cnt = gt_exec_reduce(mask, .Sum, axis)?
+                    defer Native.buf_free(cnt.buf_handle)
+                    let weights = gt_exec_binary(mask, cnt, .Div)?
+                    defer Native.buf_free(weights.buf_handle)
+                    let dx = gt_exec_binary(dy, weights, .Mul)?
+                    gt_vjp_accum(t, mut grads, x, move dx)?
+                }
+                .Prod => {
+                    let zero = GpuTensor.scalar_dtype(dy.dev, 0.0, vx.dtype)?
+                    defer Native.buf_free(zero.buf_handle)
+                    let one = GpuTensor.scalar_dtype(dy.dev, 1.0, vx.dtype)?
+                    defer Native.buf_free(one.buf_handle)
+                    let is_zero = gt_exec_binary(vx, zero, .Eq)?
+                    defer Native.buf_free(is_zero.buf_handle)
+                    let zc = gt_exec_reduce(is_zero, .Sum, axis)?
+                    defer Native.buf_free(zc.buf_handle)
+                    let safe_x = gt_exec_select(is_zero, one, vx)?
+                    defer Native.buf_free(safe_x.buf_handle)
+                    let nz_prod = gt_exec_reduce(safe_x, .Prod, axis)?
+                    defer Native.buf_free(nz_prod.buf_handle)
+                    let has_no_z = gt_exec_binary(zc, zero, .Eq)?
+                    defer Native.buf_free(has_no_z.buf_handle)
+                    let has_one_z = gt_exec_binary(zc, one, .Eq)?
+                    defer Native.buf_free(has_one_z.buf_handle)
+                    let grad_nz = gt_exec_binary(nz_prod, safe_x, .Div)?
+                    defer Native.buf_free(grad_nz.buf_handle)
+                    let grad_1z = gt_exec_select(is_zero, nz_prod, zero)?
+                    defer Native.buf_free(grad_1z.buf_handle)
+                    let fb = gt_exec_select(has_one_z, grad_1z, zero)?
+                    defer Native.buf_free(fb.buf_handle)
+                    let local = gt_exec_select(has_no_z, grad_nz, fb)?
+                    defer Native.buf_free(local.buf_handle)
+                    let dx = gt_exec_binary(dy, local, .Mul)?
+                    gt_vjp_accum(t, mut grads, x, move dx)?
+                }
+                .Argmax | .Argmin => {}
+            }
+        }
+        .LogSoftmax(x, axis) => {
+            if t.entries[x.slot].requires_grad {
+                let total = gt_exec_reduce(dy, .Sum, .Some(axis))?
+                defer Native.buf_free(total.buf_handle)
+                let probs = gt_exec_unary(y, .Exp)?
+                defer Native.buf_free(probs.buf_handle)
+                let scaled = gt_exec_binary(probs, total, .Mul)?
+                defer Native.buf_free(scaled.buf_handle)
+                let dx = gt_exec_binary(dy, scaled, .Sub)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Unfold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = gt_exec_fold(dy, t.entries[x.slot].value.shape_dims, window)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Fold(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = gt_exec_unfold(dy, window)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Unfold3d(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = gt_exec_fold3d(dy, t.entries[x.slot].value.shape_dims, window)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Fold3d(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = gt_exec_unfold3d(dy, window)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .Gather(src, idx, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = GpuTensor.zeros_dtype(dy.dev, t.entries[src.slot].value.shape_dims, dy.dtype)?
+                defer Native.buf_free(zeros.buf_handle)
+                let dsrc = gt_exec_scatter_add(zeros, idx, dy, axis)?
+                gt_vjp_accum(t, mut grads, src, move dsrc)?
+            }
+        }
+        .ScatterAdd(dst, idx, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                gt_vjp_accum(t, mut grads, dst, dy.share()?)?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = gt_exec_gather_axis(dy, idx, axis)?
+                gt_vjp_accum(t, mut grads, src, move dsrc)?
+            }
+        }
+        .IndexSelect(src, idx, axis) => {
+            if t.entries[src.slot].requires_grad {
+                let zeros = GpuTensor.zeros_dtype(dy.dev, t.entries[src.slot].value.shape_dims, dy.dtype)?
+                defer Native.buf_free(zeros.buf_handle)
+                let dsrc = gt_exec_index_add(zeros, idx, dy, axis)?
+                gt_vjp_accum(t, mut grads, src, move dsrc)?
+            }
+        }
+        .IndexAdd(dst, idx, src, axis) => {
+            if t.entries[dst.slot].requires_grad {
+                gt_vjp_accum(t, mut grads, dst, dy.share()?)?
+            }
+            if t.entries[src.slot].requires_grad {
+                let dsrc = gt_exec_index_select(dy, idx, axis)?
+                gt_vjp_accum(t, mut grads, src, move dsrc)?
+            }
+        }
+        .Cast(x, from_dt) => {
+            if t.entries[x.slot].requires_grad && is_float_cuda_dtype(from_dt) {
+                let dx = gt_exec_cast(dy, from_dt)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
+        }
+        .QMatmul(x, qw, m, k, n) => {
+            if t.entries[x.slot].requires_grad {
+                // Dequantize packed weight [N, K] on device via OP_CAST and compute dX = dY @ W.
+                let w_f_flat = gt_exec_cast(qw, dy.dtype)?
+                defer Native.buf_free(w_f_flat.buf_handle)
+                let w_f = gt_exec_reshape(w_f_flat, [n, k])?
+                defer Native.buf_free(w_f.buf_handle)
+                let dy_2d = gt_exec_reshape(dy, [m, n])?
+                defer Native.buf_free(dy_2d.buf_handle)
+                let dx_2d = gt_exec_matmul(dy_2d, w_f)?
+                defer Native.buf_free(dx_2d.buf_handle)
+                let dx = gt_exec_reshape(dx_2d, t.entries[x.slot].value.shape_dims)?
+                gt_vjp_accum(t, mut grads, x, move dx)?
+            }
         }
     }
 }
 
-/// Sparse cross-entropy from `logits` (`[..., C]`) and integer class `targets` (`[...]`)
-/// with configurable `ignore_index`, `label_smoothing`, and `LossReduction`.
-pub fn GpuTape.cross_entropy_indices_with(
-    mut t: GpuTape,
-    logits: GpuVar,
-    targets: heme.IndexTensor,
-    options: heme.CrossEntropyOptions,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    gt_validate_class_indices(gt_entry(t, logits)?.value.shape(), targets, options.ignore_index)?
-    gt_op1(mut t, logits, true) { mut g, a =>
-        let g_tgt = g.index_constant(targets)?
-        g.cross_entropy_indices(a, g_tgt, options)?
-    }?
+/// Computes `J(output)^T seed` directly on device by walking the recorded tape in reverse
+/// and reusing already-saved device activations (zero forward recomputation, zero host round-trip).
+pub fn GpuTape.vjp(
+    t: GpuTape,
+    output: GpuVar,
+    seed: GpuTensor,
+) -> GpuTapeGrads needs { Native } fails { Error, heme.Error } {
+    let entry = gt_entry(t, output)?
+    gt_check_device(t.device, seed.dev)?
+    if !entry.value.shape_dims.view_of().eq(seed.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    if !entry.requires_grad { fail heme.Error.NoGradient }
+    let limit = output.slot + 1
+    let grads: Vec<Option<(GpuVar, GpuTensor)>> = gt_none_vec(limit)
+    let seed_aligned = if seed.dtype != entry.value.dtype && is_float_cuda_dtype(entry.value.dtype) {
+        gt_exec_cast(seed, entry.value.dtype)?
+    } else {
+        seed.share()?
+    }
+    grads[output.slot] = .Some((output, move seed_aligned))
+
+    for j in 0..limit {
+        let i = limit - 1 - j
+        let pair_opt = move grads[i].take()
+        let .Some(pair) = pair_opt else { continue }
+        let var = pair.0
+        let dy = move pair.1
+        gt_propagate(t, mut grads, var, dy)?
+        grads[i] = .Some((var, move dy))
+    }
+    GpuTapeGrads { entries: move grads }
 }
 
-/// Mean sparse cross-entropy from `logits` (`[..., C]`) and integer class `targets` (`[...]`).
-pub fn GpuTape.cross_entropy_indices(
-    mut t: GpuTape,
-    logits: GpuVar,
-    targets: heme.IndexTensor,
-) -> GpuVar needs { Native } fails { Error, heme.Error } {
-    t.cross_entropy_indices_with(logits, targets, heme.CrossEntropyOptions {})?
-}
-
-// --- Reverse-mode backward pass ---
-
-/// Executes the full reverse-mode backward pass for scalar `loss` in one fused native HAL
-/// `Session` on `t.device`, returning device-computed gradients in `GpuTapeGrads`.
+/// Executes the full reverse-mode backward pass for scalar `loss` directly on `t.device`,
+/// reusing saved device activations without re-running forward.
 pub fn GpuTape.backward(
-    mut t: GpuTape,
+    t: GpuTape,
     loss: GpuVar,
 ) -> GpuTapeGrads needs { Native } fails { Error, heme.Error } {
     let entry = gt_entry(t, loss)?
-    if !entry.value.shape().is_empty() { fail heme.Error.NotScalar }
+    if !entry.value.shape_dims.is_empty() { fail heme.Error.NotScalar }
     if !entry.requires_grad { fail heme.Error.NoGradient }
-    let loss_node = entry.graph_node
-
-    let bwd_g = t.graph.clone()
-    let raw_grads = bwd_g.backward(loss_node)?
-    let (roots, has_consumer) = compute_has_consumers(bwd_g)
-    let zero_opt: Option<heme.Node> = .None
-
-    let limit = loss.slot + 1
-    let pinned: Vec<(u64, GpuVar, heme.Node)> = []
-    for i in 0..limit {
-        let e = t.entries[i]
-        if !e.requires_grad { continue }
-        if (try raw_grads.get(e.graph_node)) is .Ok(gnode) {
-            let sink = ensure_sink_cached(mut bwd_g, gnode, roots, has_consumer, mut zero_opt)?
-            pinned.push((i, e.var, sink))
-        }
-    }
-
-    let (handle, plan) = open_and_configure_direct(
-        bwd_g, t.device.path, t.device.ordinal, t.device.options, false,
-    )?
-    defer Native.close(handle)
-    check_status(Native.forward(handle, plan.count))?
-
-    let grad_entries: Vec<Option<(GpuVar, GpuTensor)>> = Vec.filled(limit, .None)
-    for item in pinned {
-        let b = plan_lookup(plan, item.2)?
-        let grad_t = read_slot_tensor_with_elems(handle, b.slot, plan_shape(plan, b), b.numel)?
-        grad_entries[item.0] = .Some((item.1, gt_from_device_tensor(t.device, move grad_t)))
-    }
-    GpuTapeGrads { entries: move grad_entries }
-}
-
-// --- 4. Eager GPU Optimizers (`GpuSgd` and `GpuAdam`) ---
-
-priv fn gt_validate_opt_grads(
-    dev: GpuDevice,
-    params: [GpuTensor],
-    vars: [GpuVar],
-    grads: GpuTapeGrads,
-) -> Vec<bool> fails { Error, heme.Error } {
-    let n = params.len()
-    if n != vars.len() { fail heme.Error.IncompatibleShapes }
-    let active: Vec<bool> = Vec.with_capacity(n)
-    for i in 0..n {
-        gt_check_device(dev, params[i].dev)?
-        let g_opt = gt_grad_view(grads, vars[i])?
-        if g_opt is .Some(g) {
-            gt_check_device(dev, g.dev)?
-            if !params[i].shape().eq(g.shape()) { fail heme.Error.IncompatibleShapes }
-            active.push(true)
-        } else {
-            active.push(false)
-        }
-    }
-    active
-}
-
-priv fn gt_run_opt_updates(
-    dev: GpuDevice,
-    g: heme.Graph,
-    updates: [(heme.Node, heme.Node)],
-    obj_node: heme.Node,
-    read_nodes: [heme.Node],
-) -> Vec<GpuTensor> needs { Native } fails { Error, heme.Error } {
-    let (handle, plan) = open_and_configure_direct(g, dev.path, dev.ordinal, dev.options, false)?
-    defer Native.close(handle)
-    for pair in updates {
-        check_status(Native.update(handle, slot(plan, pair.0), slot(plan, pair.1)))?
-    }
-    let loss_out: f32 = 0.0
-    check_status(Native.train(handle, slot(plan, obj_node), mut loss_out))?
-    let out: Vec<GpuTensor> = Vec.with_capacity(read_nodes.len())
-    for n in read_nodes {
-        let b = plan_lookup(plan, n)?
-        let t = read_slot_tensor_with_elems(handle, b.slot, plan_shape(plan, b), b.numel)?
-        out.push(gt_from_device_tensor(dev, move t))
-    }
-    out
-}
-
-/// Eager GPU SGD optimizer (momentum, Nesterov lookahead, and decoupled weight decay)
-/// executing updates natively on `device` via ABI v4 `Native.train` with atomic `NonFinite` rejection.
-pub struct GpuSgd {
-    priv device: GpuDevice
-    priv config: heme.EagerSgdConfig
-    priv velocities: Vec<Option<GpuTensor>>
-    priv steps: u64
-}
-
-/// Constructs a `GpuSgd` optimizer bound to `dev`, validating hyperparameters.
-pub fn GpuSgd.new(dev: GpuDevice, config: heme.EagerSgdConfig) -> GpuSgd fails { heme.Error } {
-    if !config.lr.is_finite()
-        || config.lr <= 0.0
-        || !config.weight_decay.is_finite()
-        || config.weight_decay < 0.0
-        || !config.momentum.is_finite()
-        || config.momentum < 0.0
-        || config.momentum >= 1.0 {
-        fail .InvalidHyperparameter
-    }
-    GpuSgd { device: dev.clone(), config, velocities: [], steps: 0 }
-}
-
-/// Returns a clone of the `GpuDevice` executing updates for this optimizer.
-pub fn GpuSgd.device(opt: GpuSgd) -> GpuDevice { opt.device.clone() }
-/// Returns the current learning rate configured on this `GpuSgd` optimizer.
-pub fn GpuSgd.lr(opt: GpuSgd) -> f32 { opt.config.lr }
-
-/// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
-pub fn GpuSgd.set_lr(mut opt: GpuSgd, lr: f32) fails { heme.Error } {
-    validate_lr(lr)?
-    opt.config.lr = lr
-}
-
-/// Returns the number of completed `GpuSgd.step` invocations since creation or the last `reset`.
-pub fn GpuSgd.step_count(opt: GpuSgd) -> u64 { opt.steps }
-
-/// Clears accumulated velocity buffers and resets the step counter.
-pub fn GpuSgd.reset(mut opt: GpuSgd) {
-    opt.velocities.clear()
-    opt.steps = 0
-}
-
-/// Applies one transactional GPU SGD update to `params` using gradients for `vars` in `grads`.
-/// Executes all active parameter and velocity updates in one native HAL `Native.train` call,
-/// rejecting non-finite gradients or updates atomically (`Error.NonFinite`) without mutating state.
-pub fn GpuSgd.step(
-    mut opt: GpuSgd,
-    mut params: Vec<GpuTensor>,
-    vars: [GpuVar],
-    grads: GpuTapeGrads,
-) needs { Native } fails { Error, heme.Error } {
-    let n = params.len()
-    if !opt.velocities.is_empty() && opt.velocities.len() != n {
-        fail heme.Error.IncompatibleShapes
-    }
-    let active = gt_validate_opt_grads(opt.device, params, vars, grads)?
-    for i in 0..n {
-        if active[i] && i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
-            if !prev_v.shape().eq(params[i].shape()) { fail heme.Error.IncompatibleShapes }
-        }
-    }
-
-    let g = heme.Graph.new()
-    let lr_n = g.scalar(opt.config.lr)
-    let mom = opt.config.momentum
-    let wd = opt.config.weight_decay
-    let nesterov = opt.config.nesterov
-    let mom_opt: Option<heme.Node> = if mom > 0.0 { .Some(g.scalar(mom)) } else { .None }
-    let wd_opt: Option<heme.Node> = if wd > 0.0 { .Some(g.scalar(wd)) } else { .None }
-    let zero_opt: Option<heme.Node> = .None
-
-    let updates: Vec<(heme.Node, heme.Node)> = Vec.with_capacity(if mom > 0.0 { n * 2 } else { n })
-    let readouts: Vec<(u64, heme.Node, Option<heme.Node>)> = Vec.with_capacity(n)
-    let obj_acc: Option<heme.Node> = .None
-
-    for i in 0..n {
-        if !active[i] { continue }
-        let .Some(grad_gt) = gt_grad_view(grads, vars[i])? else { continue }
-        let p_node = g.parameter(params[i].to_tensor())
-        let g_node = g.data(grad_gt.to_tensor())
-        let sentinel = g.sum(g.sub(g_node, g_node)?)?
-        obj_acc = if obj_acc is .Some(acc) { .Some(g.add(acc, sentinel)?) } else { .Some(sentinel) }
-
-        if mom_opt is .Some(mom_n) {
-            let (v_leaf, next_v) = if i < opt.velocities.len() && opt.velocities[i] is .Some(pv) {
-                let vl = g.state(pv.to_tensor())
-                let nv = g.add(g.mul(mom_n, vl)?, g_node)?
-                (vl, nv)
-            } else {
-                let zero_n = if zero_opt is .Some(z) {
-                    z
-                } else {
-                    let z = g.scalar(0.0)
-                    zero_opt = .Some(z)
-                    z
-                }
-                let vl = g.state(heme.Tensor.zeros(params[i].shape())?)
-                let nv = g.add(g_node, zero_n)?
-                (vl, nv)
-            }
-            let dir = if nesterov { g.add(g_node, g.mul(mom_n, next_v)?)? } else { next_v }
-            let delta = if wd_opt is .Some(wd_n) { g.add(dir, g.mul(wd_n, p_node)?)? } else { dir }
-            let next_p = g.sub(p_node, g.mul(lr_n, delta)?)?
-            updates.push((p_node, next_p))
-            updates.push((v_leaf, next_v))
-            readouts.push((i, p_node, .Some(v_leaf)))
-        } else {
-            let delta = if wd_opt is .Some(wd_n) { g.add(g_node, g.mul(wd_n, p_node)?)? } else { g_node }
-            let next_p = g.sub(p_node, g.mul(lr_n, delta)?)?
-            updates.push((p_node, next_p))
-            readouts.push((i, p_node, .None))
-        }
-    }
-
-    let .Some(obj_node) = obj_acc else {
-        opt.steps += 1
-        return
-    }
-
-    let read_nodes: Vec<heme.Node> = Vec.with_capacity(updates.len())
-    for item in readouts {
-        read_nodes.push(item.1)
-        if item.2 is .Some(v_node) { read_nodes.push(v_node) }
-    }
-    let results = gt_run_opt_updates(opt.device, g, updates, obj_node, read_nodes)?
-
-    if opt.velocities.is_empty() && mom > 0.0 {
-        opt.velocities = Vec.filled(n, .None)
-    }
-    let r_idx: u64 = 0
-    let expect_vel = false
-    for res in move results {
-        let item = readouts[r_idx]
-        if !expect_vel {
-            params[item.0] = move res
-            if item.2.is_some() {
-                expect_vel = true
-            } else {
-                r_idx += 1
-            }
-        } else {
-            opt.velocities[item.0] = .Some(move res)
-            expect_vel = false
-            r_idx += 1
-        }
-    }
-    opt.steps += 1
-}
-
-// --- GpuAdam ---
-
-priv struct gt_AdamSlot {
-    priv m: GpuTensor
-    priv v: GpuTensor
-    priv vmax: Option<GpuTensor>
-    priv steps: u64
-}
-
-priv struct gt_AdamReadout {
-    priv param_index: u64
-    priv p_node: heme.Node
-    priv m_node: heme.Node
-    priv v_node: heme.Node
-    priv vmax_node: Option<heme.Node>
-    priv next_steps: u64
-}
-
-/// Eager GPU Adam / AdamW optimizer (with optional AMSGrad) executing updates natively on
-/// `device` via ABI v4 `Native.train` with atomic `NonFinite` rejection.
-pub struct GpuAdam {
-    priv device: GpuDevice
-    priv config: heme.EagerAdamConfig
-    priv state: Vec<Option<gt_AdamSlot>>
-    priv steps: u64
-}
-
-/// Constructs a `GpuAdam` optimizer bound to `dev`, validating hyperparameters.
-pub fn GpuAdam.new(dev: GpuDevice, config: heme.EagerAdamConfig) -> GpuAdam fails { heme.Error } {
-    if !config.lr.is_finite()
-        || config.lr <= 0.0
-        || !config.weight_decay.is_finite()
-        || config.weight_decay < 0.0
-        || !config.beta1.is_finite()
-        || config.beta1 < 0.0
-        || config.beta1 >= 1.0
-        || !config.beta2.is_finite()
-        || config.beta2 < 0.0
-        || config.beta2 >= 1.0
-        || !config.epsilon.is_finite()
-        || config.epsilon <= 0.0 {
-        fail .InvalidHyperparameter
-    }
-    GpuAdam { device: dev.clone(), config, state: [], steps: 0 }
-}
-
-/// Returns a clone of the `GpuDevice` executing updates for this optimizer.
-pub fn GpuAdam.device(opt: GpuAdam) -> GpuDevice { opt.device.clone() }
-/// Returns the current learning rate configured on this `GpuAdam` optimizer.
-pub fn GpuAdam.lr(opt: GpuAdam) -> f32 { opt.config.lr }
-
-/// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
-pub fn GpuAdam.set_lr(mut opt: GpuAdam, lr: f32) fails { heme.Error } {
-    validate_lr(lr)?
-    opt.config.lr = lr
-}
-
-/// Returns the number of completed `GpuAdam.step` invocations since creation or the last `reset`.
-pub fn GpuAdam.step_count(opt: GpuAdam) -> u64 { opt.steps }
-
-/// Clears accumulated moment buffers and resets the step counter.
-pub fn GpuAdam.reset(mut opt: GpuAdam) {
-    opt.state.clear()
-    opt.steps = 0
-}
-
-/// Applies one transactional GPU Adam / AdamW update to `params` using gradients for `vars`.
-/// Executes all active parameter and moment updates in one native HAL `Native.train` call,
-/// rejecting non-finite gradients or updates atomically (`Error.NonFinite`) without mutating state.
-pub fn GpuAdam.step(
-    mut opt: GpuAdam,
-    mut params: Vec<GpuTensor>,
-    vars: [GpuVar],
-    grads: GpuTapeGrads,
-) needs { Native } fails { Error, heme.Error } {
-    let n = params.len()
-    if !opt.state.is_empty() && opt.state.len() != n {
-        fail heme.Error.IncompatibleShapes
-    }
-    let active = gt_validate_opt_grads(opt.device, params, vars, grads)?
-    for i in 0..n {
-        if active[i] && i < opt.state.len() && opt.state[i] is .Some(prev) {
-            if !prev.m.shape().eq(params[i].shape()) || !prev.v.shape().eq(params[i].shape()) {
-                fail heme.Error.IncompatibleShapes
-            }
-        }
-    }
-
-    let g = heme.Graph.new()
-    let lr_n = g.scalar(opt.config.lr)
-    let b1 = opt.config.beta1
-    let b2 = opt.config.beta2
-    let b1_opt: Option<heme.Node> = .None
-    let b2_opt: Option<heme.Node> = .None
-    let a1_n = g.scalar(1.0 - b1)
-    let a2_n = g.scalar(1.0 - b2)
-    let eps_n = g.scalar(opt.config.epsilon)
-    let wd = opt.config.weight_decay
-    let wd_opt: Option<heme.Node> = if wd > 0.0 { .Some(g.scalar(wd)) } else { .None }
-    let amsgrad = opt.config.amsgrad
-    let zero_opt: Option<heme.Node> = .None
-
-    let cached_step_t: u64 = 0
-    let cached_c1_n: Option<heme.Node> = .None
-    let cached_c2_n: Option<heme.Node> = .None
-
-    let updates: Vec<(heme.Node, heme.Node)> = Vec.with_capacity(if amsgrad { n * 4 } else { n * 3 })
-    let readouts: Vec<gt_AdamReadout> = Vec.with_capacity(n)
-    let obj_acc: Option<heme.Node> = .None
-
-    for i in 0..n {
-        if !active[i] { continue }
-        let .Some(grad_gt) = gt_grad_view(grads, vars[i])? else { continue }
-        let p_node = g.parameter(params[i].to_tensor())
-        let g_node = g.data(grad_gt.to_tensor())
-        let sentinel = g.sum(g.sub(g_node, g_node)?)?
-        obj_acc = if obj_acc is .Some(acc) { .Some(g.add(acc, sentinel)?) } else { .Some(sentinel) }
-
-        let g_sq = g.square(g_node)?
-        let has_prev = i < opt.state.len() && opt.state[i] is .Some(_)
-        let prev_steps: u64 = if i < opt.state.len() && opt.state[i] is .Some(prev) {
-            prev.steps
-        } else {
-            0
-        }
-        let step_t = prev_steps + 1
-        let (c1_n, c2_n) = if cached_step_t == step_t
-            && cached_c1_n is .Some(cc1)
-            && cached_c2_n is .Some(cc2)
-        {
-            (cc1, cc2)
-        } else {
-            let c1 = (1.0 - b1.to_f64().pow(step_t.to_f64())).to_f32()
-            let c2 = (1.0 - b2.to_f64().pow(step_t.to_f64())).to_f32()
-            let n1 = g.scalar(c1)
-            let n2 = g.scalar(c2)
-            cached_step_t = step_t
-            cached_c1_n = .Some(n1)
-            cached_c2_n = .Some(n2)
-            (n1, n2)
-        }
-
-        let (m_leaf, v_leaf, next_m, next_v) = if i < opt.state.len() && opt.state[i] is .Some(prev) {
-            let b1_n = if b1_opt is .Some(bn) {
-                bn
-            } else {
-                let bn = g.scalar(b1)
-                b1_opt = .Some(bn)
-                bn
-            }
-            let b2_n = if b2_opt is .Some(bn) {
-                bn
-            } else {
-                let bn = g.scalar(b2)
-                b2_opt = .Some(bn)
-                bn
-            }
-            let ml = g.state(prev.m.to_tensor())
-            let vl = g.state(prev.v.to_tensor())
-            let nm = g.add(g.mul(b1_n, ml)?, g.mul(a1_n, g_node)?)?
-            let nv = g.add(g.mul(b2_n, vl)?, g.mul(a2_n, g_sq)?)?
-            (ml, vl, nm, nv)
-        } else {
-            let z = heme.Tensor.zeros(params[i].shape())?
-            let ml = g.state(z.clone())
-            let vl = g.state(move z)
-            let nm = g.mul(a1_n, g_node)?
-            let nv = g.mul(a2_n, g_sq)?
-            (ml, vl, nm, nv)
-        }
-
-        let vmax_leaf_opt: Option<heme.Node> = .None
-        let eff_v = if amsgrad {
-            let (vm_leaf, next_vm) = if has_prev
-                && i < opt.state.len()
-                && opt.state[i] is .Some(prev)
-                && prev.vmax is .Some(prev_vm)
-            {
-                let vml = g.state(prev_vm.to_tensor())
-                let nvm = g.maximum(next_v, vml)?
-                (vml, nvm)
-            } else {
-                let zero_n = if zero_opt is .Some(zn) {
-                    zn
-                } else {
-                    let zn = g.scalar(0.0)
-                    zero_opt = .Some(zn)
-                    zn
-                }
-                let vml = g.state(heme.Tensor.zeros(params[i].shape())?)
-                // Distinct computed node so Native.update never aliases next_v's source slot.
-                let nvm = g.add(next_v, zero_n)?
-                (vml, nvm)
-            }
-            updates.push((vm_leaf, next_vm))
-            vmax_leaf_opt = .Some(vm_leaf)
-            next_vm
-        } else {
-            next_v
-        }
-
-        let m_hat = g.div(next_m, c1_n)?
-        let v_hat = g.div(eff_v, c2_n)?
-        let denom = g.add(g.sqrt(v_hat)?, eps_n)?
-        let dir = g.div(m_hat, denom)?
-        let delta = if wd_opt is .Some(wd_n) { g.add(dir, g.mul(wd_n, p_node)?)? } else { dir }
-        let next_p = g.sub(p_node, g.mul(lr_n, delta)?)?
-
-        updates.push((p_node, next_p))
-        updates.push((m_leaf, next_m))
-        updates.push((v_leaf, next_v))
-        readouts.push(gt_AdamReadout {
-            param_index: i,
-            p_node,
-            m_node: m_leaf,
-            v_node: v_leaf,
-            vmax_node: vmax_leaf_opt,
-            next_steps: step_t,
-        })
-    }
-
-    let .Some(obj_node) = obj_acc else {
-        opt.steps += 1
-        return
-    }
-
-    let read_nodes: Vec<heme.Node> = Vec.with_capacity(updates.len())
-    for r in readouts {
-        read_nodes.push(r.p_node)
-        read_nodes.push(r.m_node)
-        read_nodes.push(r.v_node)
-        if r.vmax_node is .Some(vm_n) { read_nodes.push(vm_n) }
-    }
-    let results = gt_run_opt_updates(opt.device, g, updates, obj_node, read_nodes)?
-
-    if opt.state.is_empty() {
-        opt.state = Vec.filled(n, .None)
-    }
-    let r_idx: u64 = 0
-    let phase: u64 = 0
-    let cur_m: Option<GpuTensor> = .None
-    let cur_v: Option<GpuTensor> = .None
-    for res in move results {
-        let r = readouts[r_idx]
-        if phase == 0 {
-            params[r.param_index] = move res
-            phase = 1
-        } else if phase == 1 {
-            cur_m = .Some(move res)
-            phase = 2
-        } else if phase == 2 {
-            if r.vmax_node.is_some() {
-                cur_v = .Some(move res)
-                phase = 3
-            } else {
-                let .Some(nm) = move cur_m.take() else { fail Error.InvalidPlan }
-                opt.state[r.param_index] = .Some(gt_AdamSlot {
-                    m: move nm,
-                    v: move res,
-                    vmax: .None,
-                    steps: r.next_steps,
-                })
-                phase = 0
-                r_idx += 1
-            }
-        } else {
-            let .Some(nm) = move cur_m.take() else { fail Error.InvalidPlan }
-            let .Some(nv) = move cur_v.take() else { fail Error.InvalidPlan }
-            opt.state[r.param_index] = .Some(gt_AdamSlot {
-                m: move nm,
-                v: move nv,
-                vmax: .Some(move res),
-                steps: r.next_steps,
-            })
-            phase = 0
-            r_idx += 1
-        }
-    }
-    opt.steps += 1
+    let one = GpuTensor.scalar_dtype(t.device, 1.0, entry.value.dtype)?
+    defer Native.buf_free(one.buf_handle)
+    t.vjp(loss, one)?
 }
