@@ -1,14 +1,137 @@
 /// Subword tokenizers: `WordPieceTokenizer` and SentencePiece-style `UnigramTokenizer`.
 namespace heme
 
+// --- Compact Byte Trie for Zero-Alloc Unigram Viterbi ---
+
+priv const TOK_TRIE_NONE: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy)
+priv struct TokTrieNode {
+    priv edges_start: u32
+    priv edges_len: u16
+    priv token_id: u32
+}
+
+priv struct TokByteTrie {
+    priv root_next: [u32; 256]
+    priv nodes: Vec<TokTrieNode>
+    priv edge_bytes: Vec<u8>
+    priv edge_children: Vec<u32>
+}
+
+priv fn tok_build_byte_trie_from_map(m: Map<Vec<u8>, u64>) -> TokByteTrie {
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    let root_next: [u32; 256] = [TOK_TRIE_NONE; 256]
+    let adj: Vec<Vec<(u8, u32)>> = [[]]
+    let tok_ids: Vec<u32> = [TOK_TRIE_NONE]
+
+    for idx in 0..ks.len() {
+        let bs = ks[idx].view_of()
+        let tid = vs[idx].to_u32()
+        if bs.is_empty() { continue }
+        let b0 = bs[0].to_u64()
+        let cur = root_next[b0]
+        if cur == TOK_TRIE_NONE {
+            cur = adj.len().to_u32()
+            root_next[b0] = cur
+            adj.push([])
+            tok_ids.push(TOK_TRIE_NONE)
+        }
+        for i in 1..bs.len() {
+            let b = bs[i]
+            let found = TOK_TRIE_NONE
+            for e in adj[cur.to_u64()] {
+                if e.0 == b {
+                    found = e.1
+                    break
+                }
+            }
+            if found == TOK_TRIE_NONE {
+                let nid = adj.len().to_u32()
+                adj[cur.to_u64()].push((b, nid))
+                adj.push([])
+                tok_ids.push(TOK_TRIE_NONE)
+                cur = nid
+            } else {
+                cur = found
+            }
+        }
+        if tok_ids[cur.to_u64()] == TOK_TRIE_NONE {
+            tok_ids[cur.to_u64()] = tid
+        }
+    }
+
+    let num_nodes = adj.len()
+    let total_edges: u64 = 0
+    for i in 0..num_nodes { total_edges += adj[i].len() }
+    let nodes: Vec<TokTrieNode> = Vec.with_capacity(num_nodes)
+    let edge_bytes: Vec<u8> = Vec.with_capacity(total_edges)
+    let edge_children: Vec<u32> = Vec.with_capacity(total_edges)
+    for i in 0..num_nodes {
+        let start = edge_bytes.len().to_u32()
+        let list = adj[i].clone()
+        list.sort_by() { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        for e in list {
+            edge_bytes.push_byte(e.0)
+            edge_children.push(e.1)
+        }
+        nodes.push(TokTrieNode {
+            edges_start: start,
+            edges_len: list.len().to_u16(),
+            token_id: tok_ids[i],
+        })
+    }
+    TokByteTrie { root_next, nodes, edge_bytes, edge_children }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tok_trie_step(
+    edge_bytes: [u8],
+    edge_children: [u32],
+    node: TokTrieNode,
+    b: u8,
+) -> u32 {
+    let len = node.edges_len.to_u64()
+    if len == 0 { return TOK_TRIE_NONE }
+    let start = node.edges_start.to_u64()
+    if len <= 8 {
+        for k in 0..len {
+            let eb = edge_bytes[start + k]
+            if eb == b { return edge_children[start + k] }
+            if eb > b { return TOK_TRIE_NONE }
+        }
+        return TOK_TRIE_NONE
+    }
+    let lo: u64 = 0
+    let hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let eb = edge_bytes[start + mid]
+        if eb == b {
+            return edge_children[start + mid]
+        } else if eb < b {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    TOK_TRIE_NONE
+}
+
 // --- WordPiece Tokenizer ---
 
 /// Greedy longest-match WordPiece tokenizer with configurable continuation prefix (default `##`).
 pub struct WordPieceTokenizer {
     priv vocab: Vec<str>
-    priv token_to_id: Map<str, u64>
+    priv token_to_id: Map<Vec<u8>, u64>
     priv unk_id: u64
     priv continuation_prefix: str
+    priv cont_prefix_bytes: Vec<u8>
+    priv max_token_bytes: u64
     priv max_word_chars: u64
     priv special: SpecialTokens
     priv special_literals: Vec<(str, u64)>
@@ -28,13 +151,19 @@ pub fn WordPieceTokenizer.new_with(
     tok_validate_special(special, vocab.len())?
 
     let owned_vocab: Vec<str> = Vec.with_capacity(vocab.len())
-    let token_to_id: Map<str, u64> = Map.with_capacity(vocab.len())
+    let token_to_id: Map<Vec<u8>, u64> = Map.with_capacity(vocab.len())
+    let max_token_bytes: u64 = 0
     for id in 0..vocab.len() {
-        if token_to_id.contains(vocab[id]) { fail .DuplicateName }
+        let raw: [u8] = vocab[id]
+        if tok_map_lookup_bytes(token_to_id, raw) is .Some(_) { fail .DuplicateName }
+        if raw.len() > max_token_bytes { max_token_bytes = raw.len() }
         owned_vocab.push(vocab[id].clone())
-        token_to_id.insert(vocab[id].clone(), id)
+        token_to_id.insert(raw.to_vec(), id)
     }
-    let .Some(unk_id) = token_to_id.get_cloned(unk_token) else { fail .InvalidHyperparameter }
+    let unk_raw: [u8] = unk_token
+    let .Some(unk_id) = tok_map_lookup_bytes(token_to_id, unk_raw) else {
+        fail .InvalidHyperparameter
+    }
     if special.unk is .Some(u) && u != unk_id { fail .InvalidHyperparameter }
     let resolved_special = SpecialTokens {
         bos: special.bos,
@@ -43,11 +172,14 @@ pub fn WordPieceTokenizer.new_with(
         unk: .Some(unk_id),
     }
     let special_literals = tok_collect_special_literals(vocab, resolved_special)
+    let cont_raw: [u8] = continuation_prefix
     WordPieceTokenizer {
         vocab: owned_vocab,
         token_to_id,
         unk_id,
         continuation_prefix: continuation_prefix.clone(),
+        cont_prefix_bytes: cont_raw.to_vec(),
+        max_token_bytes,
         max_word_chars,
         special: resolved_special,
         special_literals,
@@ -72,53 +204,113 @@ pub fn WordPieceTokenizer.token_str(tok: WordPieceTokenizer, id: u64) -> str fai
 }
 
 pub fn WordPieceTokenizer.id_of(tok: WordPieceTokenizer, token: str) -> Option<u64> {
-    tok.token_to_id.get_cloned(token)
+    let raw: [u8] = token
+    tok_map_lookup_bytes(tok.token_to_id, raw)
 }
 
-priv fn tok_wp_encode_word(tok: WordPieceTokenizer, word: str, mut out: Vec<u64>) {
-    let bounds = tok_char_boundaries(word)
-    let n_chars = bounds.len() - 1
+priv fn tok_wp_encode_word_bytes(
+    tok: WordPieceTokenizer,
+    word: [u8],
+    mut scratch: Vec<u8>,
+    mut bounds: Vec<u64>,
+    mut sub_ids: Vec<u64>,
+    mut out: Vec<u64>,
+) {
+    let wlen = word.len()
+    if wlen == 0 { return }
+    let all_ascii = for i in 0..wlen {
+        if word[i] >= 0x80u8 { break false }
+    } else {
+        true
+    }
+    let n_chars: u64 = if all_ascii {
+        wlen
+    } else {
+        bounds.clear()
+        bounds.push(0)
+        for i in 1..wlen {
+            if (word[i] & 0xC0u8) != 0x80u8 { bounds.push(i) }
+        }
+        bounds.push(wlen)
+        bounds.len() - 1
+    }
     if n_chars == 0 { return }
     if n_chars > tok.max_word_chars {
         out.push(tok.unk_id)
         return
     }
-    if tok.token_to_id.get_cloned(word) is .Some(exact) {
-        out.push(exact)
-        return
+    if wlen <= tok.max_token_bytes {
+        if tok_map_lookup_bytes(tok.token_to_id, word) is .Some(exact) {
+            out.push(exact)
+            return
+        }
     }
 
-    let sub_ids: Vec<u64> = []
+    let plen = tok.cont_prefix_bytes.len()
+    let max_tb = tok.max_token_bytes
+    sub_ids.clear()
     let start: u64 = 0
     let failed = false
     while start < n_chars {
+        let b0 = if all_ascii { start } else { bounds[start] }
         let end = n_chars
-        let found: Option<u64> = .None
-        while end > start {
-            let b0 = bounds[start]
-            let b1 = bounds[end]
-            let candidate = if start == 0 {
-                let b = std.text.Builder.with_capacity(b1 - b0)
-                b.push_str_range(word, b0, b1 - b0)
-                b.finish()
+        if start == 0 {
+            if all_ascii {
+                if end > max_tb { end = max_tb }
             } else {
-                let b = std.text.Builder.with_capacity(tok.continuation_prefix.len() + (b1 - b0))
-                b.push_str(tok.continuation_prefix)
-                b.push_str_range(word, b0, b1 - b0)
-                b.finish()
+                while end > start && bounds[end] - b0 > max_tb { end -= 1 }
             }
-            if tok.token_to_id.get_cloned(candidate) is .Some(id) {
-                found = .Some(id)
+            let found: Option<u64> = .None
+            while end > start {
+                let b1 = if all_ascii { end } else { bounds[end] }
+                if tok_map_lookup_bytes(tok.token_to_id, word[b0..b1]) is .Some(id) {
+                    found = .Some(id)
+                    break
+                }
+                end -= 1
+            }
+            if found is .Some(id) {
+                sub_ids.push(id)
+                start = end
+            } else {
+                failed = true
                 break
             }
-            end -= 1
-        }
-        if found is .Some(id) {
-            sub_ids.push(id)
-            start = end
         } else {
-            failed = true
-            break
+            if max_tb <= plen {
+                failed = true
+                break
+            }
+            let max_rem = max_tb - plen
+            if all_ascii {
+                if end - start > max_rem { end = start + max_rem }
+            } else {
+                while end > start && bounds[end] - b0 > max_rem { end -= 1 }
+            }
+            if end <= start {
+                failed = true
+                break
+            }
+            let max_b1 = if all_ascii { end } else { bounds[end] }
+            scratch.truncate(plen)
+            scratch.push_bytes(word[b0..max_b1])
+            let sc_view = scratch.view_of()
+            let found: Option<u64> = .None
+            while end > start {
+                let b1 = if all_ascii { end } else { bounds[end] }
+                if tok_map_lookup_bytes(tok.token_to_id, sc_view[0..plen + (b1 - b0)]) is .Some(id) {
+                    found = .Some(id)
+                    break
+                }
+                end -= 1
+            }
+            if found is .Some(id) {
+                sub_ids.push(id)
+                start = end
+            } else {
+                failed = true
+                break
+            }
         }
     }
     if failed {
@@ -128,33 +320,119 @@ priv fn tok_wp_encode_word(tok: WordPieceTokenizer, word: str, mut out: Vec<u64>
     }
 }
 
-priv fn tok_wp_encode_plain_range(
+priv fn tok_wp_encode_word_cached(
     tok: WordPieceTokenizer,
-    text: str,
-    start_byte: u64,
-    end_byte: u64,
+    raw: [u8],
+    w_start: u64,
+    w_end: u64,
+    mut c_raw: [u64; 512],
+    mut c_out: [u64; 512],
+    mut scratch: Vec<u8>,
+    mut bounds: Vec<u64>,
+    mut sub_ids: Vec<u64>,
     mut out: Vec<u64>,
 ) {
-    let i = start_byte
+    let wlen = w_end - w_start
+    if wlen > 0 && wlen <= 64 && w_start < 0x0000_FFFF_FFFF_FFFFu64 {
+        let slot = tok_hash_bytes(raw, w_start, wlen) & 511u64
+        let cr = c_raw[slot]
+        if (cr & 0xFFFFu64) == wlen && tok_bytes_eq_at(raw, w_start, cr >> 16, wlen) {
+            let co = c_out[slot]
+            let o0 = co >> 16
+            let olen = co & 0xFFFFu64
+            if olen == 1 {
+                out.push(out[o0])
+            } else {
+                out.reserve(olen)
+                for k in 0..olen { out.push(out[o0 + k]) }
+            }
+            return
+        }
+        let o0 = out.len()
+        tok_wp_encode_word_bytes(
+            tok, raw[w_start..w_end], mut scratch, mut bounds, mut sub_ids, mut out,
+        )
+        let olen = out.len() - o0
+        if olen < 65536 && o0 < 0x0000_FFFF_FFFF_FFFFu64 {
+            c_raw[slot] = (w_start << 16) | wlen
+            c_out[slot] = (o0 << 16) | olen
+        }
+    } else {
+        tok_wp_encode_word_bytes(
+            tok, raw[w_start..w_end], mut scratch, mut bounds, mut sub_ids, mut out,
+        )
+    }
+}
+
+priv fn tok_wp_encode_plain_bytes_cached(
+    tok: WordPieceTokenizer,
+    raw: [u8],
+    mut scratch: Vec<u8>,
+    mut bounds: Vec<u64>,
+    mut sub_ids: Vec<u64>,
+    mut out: Vec<u64>,
+) {
+    let c_raw: [u64; 512] = [0u64; 512]
+    let c_out: [u64; 512] = [0u64; 512]
+    let end_byte = raw.len()
+    let i: u64 = 0
     while i < end_byte {
-        while i < end_byte && std.text.is_ascii_space(std.text.byte(text, i)) { i += 1 }
+        while i < end_byte && std.text.is_ascii_space(raw[i]) { i += 1 }
         if i >= end_byte { break }
         let ws_start = i
-        while i < end_byte && !std.text.is_ascii_space(std.text.byte(text, i)) { i += 1 }
+        while i < end_byte && !std.text.is_ascii_space(raw[i]) { i += 1 }
         let j = ws_start
         while j < i {
-            let bj = std.text.byte(text, j)
-            if tok_is_ascii_punct(bj) {
-                let pb = std.text.Builder.with_capacity(1)
-                pb.push_str_range(text, j, 1)
-                tok_wp_encode_word(tok, pb.finish(), mut out)
+            if tok_is_ascii_punct(raw[j]) {
+                tok_wp_encode_word_cached(
+                    tok, raw, j, j + 1, mut c_raw, mut c_out, mut scratch, mut bounds, mut sub_ids,
+                    mut out,
+                )
                 j += 1
             } else {
                 let seg_start = j
-                while j < i && !tok_is_ascii_punct(std.text.byte(text, j)) { j += 1 }
-                let sb = std.text.Builder.with_capacity(j - seg_start)
-                sb.push_str_range(text, seg_start, j - seg_start)
-                tok_wp_encode_word(tok, sb.finish(), mut out)
+                while j < i && !tok_is_ascii_punct(raw[j]) { j += 1 }
+                tok_wp_encode_word_cached(
+                    tok, raw, seg_start, j, mut c_raw, mut c_out, mut scratch, mut bounds,
+                    mut sub_ids, mut out,
+                )
+            }
+        }
+    }
+}
+
+priv fn tok_wp_encode_plain_bytes(
+    tok: WordPieceTokenizer,
+    raw: [u8],
+    mut scratch: Vec<u8>,
+    mut bounds: Vec<u64>,
+    mut sub_ids: Vec<u64>,
+    mut out: Vec<u64>,
+) {
+    if raw.len() >= 48 {
+        tok_wp_encode_plain_bytes_cached(tok, raw, mut scratch, mut bounds, mut sub_ids, mut out)
+        return
+    }
+    let end_byte = raw.len()
+    let i: u64 = 0
+    while i < end_byte {
+        while i < end_byte && std.text.is_ascii_space(raw[i]) { i += 1 }
+        if i >= end_byte { break }
+        let ws_start = i
+        while i < end_byte && !std.text.is_ascii_space(raw[i]) { i += 1 }
+        let j = ws_start
+        while j < i {
+            if tok_is_ascii_punct(raw[j]) {
+                tok_wp_encode_word_bytes(
+                    tok, raw[j..j + 1], mut scratch, mut bounds, mut sub_ids, mut out,
+                )
+                j += 1
+            } else {
+                let seg_start = j
+                while j < i && !tok_is_ascii_punct(raw[j]) { j += 1 }
+                tok_wp_encode_word_bytes(
+                    tok, raw[seg_start..j], mut scratch, mut bounds, mut sub_ids, mut out,
+                )
             }
         }
     }
@@ -164,13 +442,67 @@ priv fn tok_wp_encode_plain_range(
 /// atomically before whitespace/punctuation splitting and greedy longest-match subword
 /// segmentation with continuation prefix `##`.
 pub fn WordPieceTokenizer.encode(tok: WordPieceTokenizer, text: str) -> Vec<u64> {
-    let out: Vec<u64> = []
-    if text.is_empty() { return out }
-    for seg in tok_split_specials(text, tok.special_literals.view_of()) {
-        match seg {
-            .Plain(start, end) => tok_wp_encode_plain_range(tok, text, start, end, mut out)
-            .Special(id) => out.push(id)
+    let raw: [u8] = text
+    let n = raw.len()
+    if n == 0 { return [] }
+    let out: Vec<u64> = Vec.with_capacity(n / 3 + 8)
+    let scratch: Vec<u8> = Vec.with_capacity(tok.max_token_bytes + 8)
+    scratch.push_bytes(tok.cont_prefix_bytes.view_of())
+    let bounds: Vec<u64> = Vec.with_capacity(64)
+    let sub_ids: Vec<u64> = Vec.with_capacity(16)
+    if tok.special_literals.is_empty() {
+        tok_wp_encode_plain_bytes(tok, raw, mut scratch, mut bounds, mut sub_ids, mut out)
+        return out
+    }
+    if tok_special_single_first_byte(tok.special_literals.view_of()) is .Some(b0) {
+        let pos: u64 = 0
+        let plain_start: u64 = 0
+        while pos < n {
+            let hit = std.bytes.find_byte(raw, pos, n, b0)
+            if hit >= n { break }
+            if tok_match_special_bytes_at(raw, hit, tok.special_literals.view_of()) is .Some(m) {
+                if hit > plain_start {
+                    tok_wp_encode_plain_bytes(
+                        tok, raw[plain_start..hit], mut scratch, mut bounds, mut sub_ids, mut out,
+                    )
+                }
+                out.push(m.1)
+                pos = hit + m.0
+                plain_start = pos
+            } else {
+                pos = hit + 1
+            }
         }
+        if plain_start < n {
+            tok_wp_encode_plain_bytes(
+                tok, raw[plain_start..n], mut scratch, mut bounds, mut sub_ids, mut out,
+            )
+        }
+        return out
+    }
+    let sp_mask = tok_build_special_mask(tok.special_literals.view_of())
+    let pos: u64 = 0
+    let plain_start: u64 = 0
+    while pos < n {
+        if tok_mask_has(sp_mask, raw[pos]) {
+            if tok_match_special_bytes_at(raw, pos, tok.special_literals.view_of()) is .Some(m) {
+                if pos > plain_start {
+                    tok_wp_encode_plain_bytes(
+                        tok, raw[plain_start..pos], mut scratch, mut bounds, mut sub_ids, mut out,
+                    )
+                }
+                out.push(m.1)
+                pos += m.0
+                plain_start = pos
+                continue
+            }
+        }
+        pos += 1
+    }
+    if plain_start < n {
+        tok_wp_encode_plain_bytes(
+            tok, raw[plain_start..n], mut scratch, mut bounds, mut sub_ids, mut out,
+        )
     }
     out
 }
@@ -219,7 +551,8 @@ pub fn WordPieceTokenizer.decode_skip_special(
 pub struct UnigramTokenizer {
     priv pieces: Vec<str>
     priv scores: Vec<f64>
-    priv token_to_id: Map<str, u64>
+    priv token_to_id: Map<Vec<u8>, u64>
+    priv trie: TokByteTrie
     priv max_piece_bytes: u64
     priv unk_id: u64
     priv unk_penalty: f64
@@ -245,7 +578,7 @@ pub fn UnigramTokenizer.new_with(
 
     let owned_pieces: Vec<str> = Vec.with_capacity(pieces.len())
     let scores: Vec<f64> = Vec.with_capacity(pieces.len())
-    let token_to_id: Map<str, u64> = Map.with_capacity(pieces.len())
+    let token_to_id: Map<Vec<u8>, u64> = Map.with_capacity(pieces.len())
     let max_piece_bytes: u64 = 0
     let min_score: f64 = 0.0
     let have_score = false
@@ -253,17 +586,19 @@ pub fn UnigramTokenizer.new_with(
     for id in 0..pieces.len() {
         let entry = pieces[id]
         if entry.0.is_empty() || !entry.1.is_finite() { fail .InvalidHyperparameter }
-        if token_to_id.contains(entry.0) { fail .DuplicateName }
+        let raw: [u8] = entry.0
+        if tok_map_lookup_bytes(token_to_id, raw) is .Some(_) { fail .DuplicateName }
         let sc = entry.1.to_f64()
         if !have_score || sc < min_score {
             min_score = sc
             have_score = true
         }
-        if entry.0.len() > max_piece_bytes { max_piece_bytes = entry.0.len() }
+        if raw.len() > max_piece_bytes { max_piece_bytes = raw.len() }
         owned_pieces.push(entry.0.clone())
         scores.push(sc)
-        token_to_id.insert(entry.0.clone(), id)
+        token_to_id.insert(raw.to_vec(), id)
     }
+    let trie = tok_build_byte_trie_from_map(token_to_id)
 
     let resolved_special = SpecialTokens {
         bos: special.bos,
@@ -275,6 +610,7 @@ pub fn UnigramTokenizer.new_with(
         pieces: owned_pieces,
         scores,
         token_to_id,
+        trie,
         max_piece_bytes,
         unk_id,
         unk_penalty: min_score - 10.0,
@@ -306,37 +642,20 @@ pub fn UnigramTokenizer.score_of(tok: UnigramTokenizer, id: u64) -> f32 fails { 
 }
 
 pub fn UnigramTokenizer.id_of(tok: UnigramTokenizer, piece: str) -> Option<u64> {
-    tok.token_to_id.get_cloned(piece)
+    let raw: [u8] = piece
+    tok_map_lookup_bytes(tok.token_to_id, raw)
 }
 
-priv fn tok_unigram_normalize(text: str, add_dummy_prefix: bool) -> str {
-    let out = std.text.Builder.with_capacity(text.len() + 4)
-    if add_dummy_prefix && !std.text.starts_with(text, TOK_SP_SPACE) {
-        out.push_str(TOK_SP_SPACE)
-    }
-    let bounds = tok_char_boundaries(text)
-    let n_chars = bounds.len() - 1
-    for c in 0..n_chars {
-        let b0 = bounds[c]
-        let b1 = bounds[c + 1]
-        if b1 - b0 == 1 && std.text.byte(text, b0) == 32u8 {
-            out.push_str(TOK_SP_SPACE)
-        } else {
-            out.push_str_range(text, b0, b1 - b0)
-        }
-    }
-    out.finish()
-}
-
-priv fn tok_unigram_viterbi_plain(
+priv fn tok_unigram_viterbi_plain_bytes(
     tok: UnigramTokenizer,
-    plain: str,
+    plain: [u8],
+    mut norm: Vec<u8>,
     mut out: Vec<u64>,
 ) -> f64 {
     if plain.is_empty() { return 0.0 }
-    let norm = tok_unigram_normalize(plain, tok.add_dummy_prefix)
-    let bounds = tok_char_boundaries(norm)
-    let n = bounds.len() - 1
+    tok_bpe_normalize_spm_bytes(plain, tok.add_dummy_prefix, mut norm)
+    let norm_raw = norm.view_of()
+    let n = norm_raw.len()
     if n == 0 { return 0.0 }
 
     let best_score = Vec.filled(n + 1, std.f64.NEG_INFINITY)
@@ -345,57 +664,66 @@ priv fn tok_unigram_viterbi_plain(
     let best_is_fallback = Vec.filled(n + 1, false)
     best_score[0] = 0.0
 
-    for i in 0..n {
+    let nodes = tok.trie.nodes.view_of()
+    let ebytes = tok.trie.edge_bytes.view_of()
+    let echild = tok.trie.edge_children.view_of()
+    let scores = tok.scores.view_of()
+
+    let i: u64 = 0
+    while i < n {
+        let clen = tok_utf8_char_len(norm_raw, i)
+        let next_i = i + clen
         let cur = best_score[i]
-        if !cur.is_finite() { continue }
-        for j in i + 1..n + 1 {
-            let b0 = bounds[i]
-            let b1 = bounds[j]
-            let byte_len = b1 - b0
-            if byte_len > tok.max_piece_bytes { break }
-            let cand_b = std.text.Builder.with_capacity(byte_len)
-            cand_b.push_str_range(norm, b0, byte_len)
-            let cand_str = cand_b.finish()
-            if tok.token_to_id.get_cloned(cand_str) is .Some(tid) {
-                let score = cur + tok.scores[tid]
-                if score > best_score[j] {
-                    best_score[j] = score
-                    best_prev[j] = i
-                    best_id[j] = tid
-                    best_is_fallback[j] = false
+        if cur.is_finite() {
+            let p = i
+            let node_idx = tok.trie.root_next[norm_raw[p].to_u64()]
+            while node_idx != TOK_TRIE_NONE {
+                let node = nodes[node_idx.to_u64()]
+                if node.token_id != TOK_TRIE_NONE {
+                    let tid = node.token_id.to_u64()
+                    let sc = cur + scores[tid]
+                    let end_p = p + 1
+                    if sc > best_score[end_p] {
+                        best_score[end_p] = sc
+                        best_prev[end_p] = i
+                        best_id[end_p] = tid
+                        best_is_fallback[end_p] = false
+                    }
                 }
+                p += 1
+                if p >= n { break }
+                node_idx = tok_trie_step(ebytes, echild, node, norm_raw[p])
+            }
+            let unk_score = cur + tok.unk_penalty
+            if unk_score > best_score[next_i] {
+                best_score[next_i] = unk_score
+                best_prev[next_i] = i
+                best_id[next_i] = tok.unk_id
+                best_is_fallback[next_i] = tok.byte_fallback
             }
         }
-        // Single-character UNK / byte-fallback guarantees reachability on any input.
-        let unk_score = cur + tok.unk_penalty
-        if unk_score > best_score[i + 1] {
-            best_score[i + 1] = unk_score
-            best_prev[i + 1] = i
-            best_id[i + 1] = tok.unk_id
-            best_is_fallback[i + 1] = tok.byte_fallback
-        }
+        i = next_i
     }
 
-    let rev_ids: Vec<u64> = []
-    let rev_pos: Vec<u64> = []
-    let rev_fb: Vec<bool> = []
+    let rev_ids: Vec<u64> = Vec.with_capacity(n / 3 + 4)
+    let rev_start: Vec<u64> = Vec.with_capacity(n / 3 + 4)
+    let rev_end: Vec<u64> = Vec.with_capacity(n / 3 + 4)
+    let rev_fb: Vec<bool> = Vec.with_capacity(n / 3 + 4)
     let pos = n
     while pos > 0 {
         let prev = best_prev[pos]
         rev_ids.push(best_id[pos])
-        rev_pos.push(prev)
+        rev_start.push(prev)
+        rev_end.push(pos)
         rev_fb.push(best_is_fallback[pos])
         pos = prev
     }
-    let norm_buf = std.bytes.Bytes.new()
-    norm_buf.push_str(norm)
-    let norm_raw = norm_buf.view_of()
-    for k in 0..rev_ids.len() {
-        let idx = rev_ids.len() - 1 - k
+    let m = rev_ids.len()
+    for k in 0..m {
+        let idx = m - 1 - k
         if rev_fb[idx] {
-            let ci = rev_pos[idx]
-            let b0 = bounds[ci]
-            let b1 = bounds[ci + 1]
+            let b0 = rev_start[idx]
+            let b1 = rev_end[idx]
             let all_ok = for b in b0..b1 {
                 if tok.byte_to_id[norm_raw[b].to_u64()] == TOK_NO_BYTE_ID { break false }
             } else {
@@ -416,26 +744,68 @@ priv fn tok_unigram_viterbi_plain(
 /// Runs exact Viterbi dynamic programming to find the highest log-probability segmentation
 /// of `text`, returning `(token_ids, total_log_prob)`.
 pub fn UnigramTokenizer.encode_scored(tok: UnigramTokenizer, text: str) -> (Vec<u64>, f64) {
-    if text.is_empty() { return ([], 0.0) }
+    let raw: [u8] = text
+    let n = raw.len()
+    if n == 0 { return ([], 0.0) }
+    let ids: Vec<u64> = Vec.with_capacity(n / 3 + 8)
+    let norm_buf: Vec<u8> = Vec.with_capacity(n + 32)
     if tok.special_literals.is_empty() {
-        let ids: Vec<u64> = []
-        let score = tok_unigram_viterbi_plain(tok, text, mut ids)
+        let score = tok_unigram_viterbi_plain_bytes(tok, raw, mut norm_buf, mut ids)
         return (move ids, score)
     }
-    let ids: Vec<u64> = []
-    let total_score: f64 = 0.0
-    for seg in tok_split_specials(text, tok.special_literals.view_of()) {
-        match seg {
-            .Plain(start, end) => {
-                let sb = std.text.Builder.with_capacity(end - start)
-                sb.push_str_range(text, start, end - start)
-                total_score += tok_unigram_viterbi_plain(tok, sb.finish(), mut ids)
-            }
-            .Special(sid) => {
-                ids.push(sid)
-                total_score += tok.scores[sid]
+    if tok_special_single_first_byte(tok.special_literals.view_of()) is .Some(b0) {
+        let total_score: f64 = 0.0
+        let pos: u64 = 0
+        let plain_start: u64 = 0
+        while pos < n {
+            let hit = std.bytes.find_byte(raw, pos, n, b0)
+            if hit >= n { break }
+            if tok_match_special_bytes_at(raw, hit, tok.special_literals.view_of()) is .Some(m) {
+                if hit > plain_start {
+                    total_score += tok_unigram_viterbi_plain_bytes(
+                        tok, raw[plain_start..hit], mut norm_buf, mut ids,
+                    )
+                }
+                ids.push(m.1)
+                total_score += tok.scores[m.1]
+                pos = hit + m.0
+                plain_start = pos
+            } else {
+                pos = hit + 1
             }
         }
+        if plain_start < n {
+            total_score += tok_unigram_viterbi_plain_bytes(
+                tok, raw[plain_start..n], mut norm_buf, mut ids,
+            )
+        }
+        return (move ids, total_score)
+    }
+    let sp_mask = tok_build_special_mask(tok.special_literals.view_of())
+    let total_score: f64 = 0.0
+    let pos: u64 = 0
+    let plain_start: u64 = 0
+    while pos < n {
+        if tok_mask_has(sp_mask, raw[pos]) {
+            if tok_match_special_bytes_at(raw, pos, tok.special_literals.view_of()) is .Some(m) {
+                if pos > plain_start {
+                    total_score += tok_unigram_viterbi_plain_bytes(
+                        tok, raw[plain_start..pos], mut norm_buf, mut ids,
+                    )
+                }
+                ids.push(m.1)
+                total_score += tok.scores[m.1]
+                pos += m.0
+                plain_start = pos
+                continue
+            }
+        }
+        pos += 1
+    }
+    if plain_start < n {
+        total_score += tok_unigram_viterbi_plain_bytes(
+            tok, raw[plain_start..n], mut norm_buf, mut ids,
+        )
     }
     (move ids, total_score)
 }
