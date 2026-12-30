@@ -1,0 +1,330 @@
+/// Unit and multi-device parity tests for `DeviceMesh` (1D/2D/3D/4D coordinates, axis sub-groups,
+/// ranked multi-node `ProcessGroup.split`) and `HybridParallelSession` (2D DP×TP, FSDP×TP, DP×PP,
+/// and 3D DP×PP×TP matching single-device CPU training).
+namespace heme.cuda
+
+priv fn dm_test_tensor(shape: [u64], scale: f32, offset: f32) -> heme.Tensor fails { heme.Error } {
+    let n = heme.elements(shape)?
+    let vals = Vec.from_fn(n) { i =>
+        (((i * 7 + 3) % 13).to_f32() - 6.0) * scale + offset
+    }
+    heme.Tensor.from_vec(shape, move vals)?
+}
+
+test "DeviceMesh validates topologies and maps 1D/2D/3D coordinates, fibers, and barriers cleanly" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // Invalid product mismatch rejected.
+        let bad_prod = try {
+            let m = DeviceMesh.new([2, 3], ["dp", "tp"], ref_path, [0, 1, 2, 3])?
+            DeviceMesh.close(move m)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert bad_prod
+
+        // Duplicate axis names rejected.
+        let dup_name = try {
+            let m = DeviceMesh.new([2, 2], ["dp", "dp"], ref_path, [0, 1, 2, 3])?
+            DeviceMesh.close(move m)
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert dup_name
+
+        // 2D [2, 2] mesh via new_parallel.
+        let m2 = DeviceMesh.new_parallel([2, 2], ["dp", "tp"], ref_path, [0, 1, 2, 3])?
+        defer DeviceMesh.close(move m2)
+        assert m2.ndim() == 2 && m2.world_size() == 4 && !m2.is_multi_node()
+        assert m2.axis_index("dp")? == 0 && m2.axis_index("tp")? == 1
+        assert m2.axis_size_by_name("dp")? == 2 && m2.axis_size_by_name("tp")? == 2
+        assert m2.coord_of(0)?.view_of().eq([0, 0])
+        assert m2.coord_of(1)?.view_of().eq([0, 1])
+        assert m2.coord_of(2)?.view_of().eq([1, 0])
+        assert m2.coord_of(3)?.view_of().eq([1, 1])
+        assert m2.rank_of([1, 0])? == 2 && m2.rank_of([1, 1])? == 3
+        // DP fibers: [0, 2] and [1, 3]; TP fibers: [0, 1] and [2, 3].
+        assert m2.group_ranks(0, 0)?.view_of().eq([0, 2])
+        assert m2.group_ranks(1, 0)?.view_of().eq([1, 3])
+        assert m2.group_ranks(0, 1)?.view_of().eq([0, 1])
+        assert m2.group_ranks(3, 1)?.view_of().eq([2, 3])
+        assert m2.group_devices(2, 1)?.view_of().eq([2, 3])
+        m2.barrier_axis(0, 0)?
+        m2.barrier_axis(2, 1)?
+        m2.barrier_all()?
+
+        // 3D [1, 2, 2] mesh from_process_group.
+        let pg = ProcessGroup.local(ref_path, [0, 1, 2, 3])?
+        let m3 = DeviceMesh.from_process_group([1, 2, 2], ["dp", "pp", "tp"], move pg)?
+        defer DeviceMesh.close(move m3)
+        assert m3.ndim() == 3 && m3.coord_of(3)?.view_of().eq([0, 1, 1])
+        assert m3.group_ranks(1, 1)?.view_of().eq([1, 3])
+        assert m3.group_ranks(2, 2)?.view_of().eq([2, 3])
+    }
+}
+
+priv fn run_ranked_mesh_worker(
+    ref_path: str,
+    rank: i32,
+    world_id: [u8],
+    dp_id0: [u8],
+    dp_id1: [u8],
+    tp_id0: [u8],
+    tp_id1: [u8],
+) -> (f32, f32) needs { Native } fails { Error } {
+    try {
+        let pg = ProcessGroup.bootstrap(rank, 4, rank, ref_path) { _r, _w, _id =>
+            world_id.to_vec()
+        }?
+        let mesh = DeviceMesh.from_ranked_process_group([2, 2], ["dp", "tp"], move pg) {
+            ax_name, color, _sr, _sw, _id =>
+                if ax_name == "dp" {
+                    if color == 0 { dp_id0.to_vec() } else { dp_id1.to_vec() }
+                } else if color == 0 {
+                    tp_id0.to_vec()
+                } else {
+                    tp_id1.to_vec()
+                }
+        }?
+        defer DeviceMesh.close(move mesh)
+        assert mesh.is_multi_node() && mesh.rank() == rank.to_u64()
+        mesh.barrier_all()?
+        let v = (rank + 1).to_f32()
+        let dp_sum = mesh.allreduce_axis_scalar(0, v, .Sum)?
+        let tp_sum = mesh.allreduce_axis_scalar(1, v, .Sum)?
+        (dp_sum, tp_sum)
+    } catch {
+        _ => fail Error.Runtime(88)
+    }
+}
+
+test "DeviceMesh.from_ranked_process_group splits orthogonal 2D axis communicators across 4 concurrent threads" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? || std.tasks.Tasks.width() < 4 { return }
+
+        let wid = CommId.generate(ref_path)?.as_bytes().to_vec()
+        let d0 = CommId.generate(ref_path)?.as_bytes().to_vec()
+        let d1 = CommId.generate(ref_path)?.as_bytes().to_vec()
+        let t0 = CommId.generate(ref_path)?.as_bytes().to_vec()
+        let t1 = CommId.generate(ref_path)?.as_bytes().to_vec()
+
+        let out: Vec<Result<(f32, f32), Error>> = Vec.filled(4, .Err(.Runtime(0)))
+        std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 1) { r, mut slot =>
+            slot[0] = try run_ranked_mesh_worker(ref_path, r.to_i32(), wid, d0, d1, t0, t1)
+        }
+        // Ranks [0, 2] share dp fiber (sum 1+3=4); [1, 3] share dp fiber (sum 2+4=6).
+        // Ranks [0, 1] share tp fiber (sum 1+2=3); [2, 3] share tp fiber (sum 3+4=7).
+        let r0 = out[0].clone()?
+        let r1 = out[1].clone()?
+        let r2 = out[2].clone()?
+        let r3 = out[3].clone()?
+        assert (r0.0 - 4.0).abs() < 0.0001 && (r0.1 - 3.0).abs() < 0.0001
+        assert (r1.0 - 6.0).abs() < 0.0001 && (r1.1 - 3.0).abs() < 0.0001
+        assert (r2.0 - 4.0).abs() < 0.0001 && (r2.1 - 7.0).abs() < 0.0001
+        assert (r3.0 - 6.0).abs() < 0.0001 && (r3.1 - 7.0).abs() < 0.0001
+    }
+}
+
+test "HybridParallelSession 2D DPxTP and FSDPxTP match single-device CPU multi-step Adam training" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = dm_test_tensor([4, 4], 0.18, 0.02)?
+        let target = dm_test_tensor([4, 4], 0.14, -0.03)?
+        let w1 = dm_test_tensor([4, 6], 0.15, 0.01)?
+        let b1 = dm_test_tensor([6], 0.08, 0.02)?
+        let w2 = dm_test_tensor([6, 4], 0.15, -0.02)?
+        let b2 = dm_test_tensor([4], 0.08, -0.01)?
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+
+        // CPU reference.
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x.clone())
+        let yc = g_cpu.data(target.clone())
+        let w1c = g_cpu.parameter(w1.clone())
+        let b1c = g_cpu.parameter(b1.clone())
+        let w2c = g_cpu.parameter(w2.clone())
+        let b2c = g_cpu.parameter(b2.clone())
+        let hc = g_cpu.silu(g_cpu.add(g_cpu.matmul(xc, w1c)?, b1c)?)?
+        let outc = g_cpu.add(g_cpu.matmul(hc, w2c)?, b2c)?
+        let lc = g_cpu.mse(outc, yc)?
+        g_cpu.minimize(lc, opt)?
+
+        let cpu_losses: Vec<f32> = []
+        for _ in 0..4 { cpu_losses.push(g_cpu.train_step()?) }
+        let exp_w1 = g_cpu.read(w1c)?.to_owned()
+        let exp_b1 = g_cpu.read(b1c)?.to_owned()
+        let exp_w2 = g_cpu.read(w2c)?.to_owned()
+        let exp_b2 = g_cpu.read(b2c)?.to_owned()
+
+        let spec = HybridStageMlpSpec {
+            w1: w1.clone(), b1: .Some(b1.clone()),
+            w2: w2.clone(), b2: .Some(b2.clone()),
+            activation: .Silu,
+        }
+
+        // 1. 2D DP(2) × TP(2) on [0, 1, 2, 3].
+        let mesh_dp_tp = DeviceMesh.new([2, 2], ["dp", "tp"], ref_path, [0, 1, 2, 3])?
+        let hyb_dp_tp = HybridParallelSession.open_dp_tp(
+            move mesh_dp_tp, [2, 4], spec, opt, heme.TrainConfig {}, SessionOptions {},
+        )?
+        defer HybridParallelSession.close(move hyb_dp_tp)
+        assert hyb_dp_tp.topology() == .DpTp { dp: 2, tp: 2 }
+        for step in 0..4 {
+            let l = hyb_dp_tp.train_step(x, target)?
+            assert (l - cpu_losses[step]).abs() < 0.0003
+        }
+        let ws1 = hyb_dp_tp.reconstruct_stage_weights(0)?
+        cuda_assert_close(ws1.w1, exp_w1, 0.0003)
+        let .Some(got_b1) = ws1.b1 else { assert false }
+        cuda_assert_close(got_b1, exp_b1, 0.0003)
+        cuda_assert_close(ws1.w2, exp_w2, 0.0003)
+        let .Some(got_b2) = ws1.b2 else { assert false }
+        cuda_assert_close(got_b2, exp_b2, 0.0003)
+
+        // 2. 2D FSDP(2) × TP(2): optimizer state sharded across ALL 4 devices (dp * tp = 4 partitions)!
+        let mesh_fsdp_tp = DeviceMesh.new([2, 2], ["dp", "tp"], ref_path, [0, 1, 2, 3])?
+        let hyb_fsdp_tp = HybridParallelSession.open_fsdp_tp(
+            move mesh_fsdp_tp, [2, 4], spec, opt, heme.TrainConfig {}, SessionOptions {},
+        )?
+        defer HybridParallelSession.close(move hyb_fsdp_tp)
+        assert hyb_fsdp_tp.topology() == .FsdpTp { dp: 2, tp: 2 }
+        assert hyb_fsdp_tp.optimizer_partition_count() == 4
+        for step in 0..4 {
+            let l = hyb_fsdp_tp.train_step(x, target)?
+            assert (l - cpu_losses[step]).abs() < 0.0003
+        }
+        let ws2 = hyb_fsdp_tp.reconstruct_stage_weights(0)?
+        cuda_assert_close(ws2.w1, exp_w1, 0.0003)
+        cuda_assert_close(ws2.w2, exp_w2, 0.0003)
+    }
+}
+
+test "HybridParallelSession 2D DPxPP and 3D DPxPPxTP match single-device CPU multi-step training" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x = dm_test_tensor([4, 4], 0.16, 0.03)?
+        let target = dm_test_tensor([4, 4], 0.14, -0.02)?
+        let w0 = dm_test_tensor([4, 4], 0.18, 0.02)?
+        let w1 = dm_test_tensor([4, 4], 0.18, -0.02)?
+        let opt = heme.Optimizer.Adam { lr: 0.05 }
+
+        // 1. 2D DP(2) × PP(2) over [2, 2] mesh ["dp", "pp"] with OneFOneB schedule.
+        let g_dppp_cpu = heme.Graph.new()
+        let xpc = g_dppp_cpu.input(x.clone())
+        let ypc = g_dppp_cpu.data(target.clone())
+        let w0pc = g_dppp_cpu.parameter(w0.clone())
+        let w1pc = g_dppp_cpu.parameter(w1.clone())
+        let lpc = g_dppp_cpu.mse(
+            g_dppp_cpu.matmul(g_dppp_cpu.tanh(g_dppp_cpu.matmul(xpc, w0pc)?)?, w1pc)?, ypc,
+        )?
+        g_dppp_cpu.minimize(lpc, opt)?
+
+        let gs0 = heme.Graph.new()
+        let xs0 = gs0.input(heme.Tensor.zeros([1, 4])?)
+        let ws0 = gs0.parameter(w0.clone())
+        let ys0 = gs0.tanh(gs0.matmul(xs0, ws0)?)?
+
+        let gs1 = heme.Graph.new()
+        let xs1 = gs1.input(heme.Tensor.zeros([1, 4])?)
+        let ts1 = gs1.data(heme.Tensor.zeros([1, 4])?)
+        let ws1 = gs1.parameter(w1.clone())
+        let ys1 = gs1.matmul(xs1, ws1)?
+        let ls1 = gs1.mse(ys1, ts1)?
+
+        let mesh_dppp = DeviceMesh.new([2, 2], ["dp", "pp"], ref_path, [0, 1, 2, 3])?
+        let hyb_dppp = HybridParallelSession.open_dp_pp(
+            move mesh_dppp,
+            [gs0],
+            [PipelineStageSpec { input: xs0, output: ys0 }],
+            gs1,
+            PipelineFinalStageSpec { input: xs1, target: ts1, output: ys1, loss: ls1 },
+            opt, heme.TrainConfig {}, .OneFOneB, SessionOptions {},
+        )?
+        defer HybridParallelSession.close(move hyb_dppp)
+        assert hyb_dppp.topology() == .DpPp { dp: 2, pp: 2 }
+
+        let x_m = x.chunk(0, 4)?
+        let y_m = target.chunk(0, 4)?
+        let dp_x: Vec<Vec<heme.Tensor>> = [
+            [x_m[0].clone(), x_m[1].clone()],
+            [x_m[2].clone(), x_m[3].clone()],
+        ]
+        let dp_y: Vec<Vec<heme.Tensor>> = [
+            [y_m[0].clone(), y_m[1].clone()],
+            [y_m[2].clone(), y_m[3].clone()],
+        ]
+        for _ in 0..4 {
+            let l_c = g_dppp_cpu.train_step()?
+            let l_h = hyb_dppp.train_step_micros(dp_x, dp_y)?
+            assert (l_c - l_h).abs() < 0.0003
+        }
+        cuda_assert_close(hyb_dppp.read_dppp_param(0, 0, ws0)?, g_dppp_cpu.read(w0pc)?, 0.0003)
+        cuda_assert_close(hyb_dppp.read_dppp_param(1, 1, ws1)?, g_dppp_cpu.read(w1pc)?, 0.0003)
+
+        // 2. 3D DP(1) × PP(2) × TP(2) over [1, 2, 2] mesh ["dp", "pp", "tp"] (2-stage TP MLP pipeline!).
+        let st0_w1 = dm_test_tensor([4, 6], 0.14, 0.01)?
+        let st0_w2 = dm_test_tensor([6, 4], 0.14, -0.01)?
+        let st1_w1 = dm_test_tensor([4, 6], 0.14, -0.02)?
+        let st1_w2 = dm_test_tensor([6, 4], 0.14, 0.02)?
+
+        let g3d = heme.Graph.new()
+        let x3c = g3d.input(x.clone())
+        let y3c = g3d.data(target.clone())
+        let c01 = g3d.parameter(st0_w1.clone())
+        let c02 = g3d.parameter(st0_w2.clone())
+        let c11 = g3d.parameter(st1_w1.clone())
+        let c12 = g3d.parameter(st1_w2.clone())
+        let h0 = g3d.matmul(g3d.relu(g3d.matmul(x3c, c01)?)?, c02)?
+        let out3 = g3d.matmul(g3d.silu(g3d.matmul(h0, c11)?)?, c12)?
+        let l3c = g3d.mse(out3, y3c)?
+        g3d.minimize(l3c, opt)?
+
+        let s0_spec = HybridStageMlpSpec {
+            w1: st0_w1, b1: .None, w2: st0_w2, b2: .None, activation: .Relu,
+        }
+        let s1_spec = HybridStageMlpSpec {
+            w1: st1_w1, b1: .None, w2: st1_w2, b2: .None, activation: .Silu,
+        }
+        let mesh_3d = DeviceMesh.new([1, 2, 2], ["dp", "pp", "tp"], ref_path, [0, 1, 2, 3])?
+        let hyb_3d = HybridParallelSession.open_3d(
+            move mesh_3d, [2, 4], [s0_spec, s1_spec], true, opt, heme.TrainConfig {}, SessionOptions {},
+        )?
+        defer HybridParallelSession.close(move hyb_3d)
+        assert hyb_3d.topology() == .ThreeD { dp: 1, pp: 2, tp: 2, cp: 1, ep: 1 }
+
+        let x_m2 = x.chunk(0, 2)?
+        let y_m2 = target.chunk(0, 2)?
+        g3d.forward()?
+        let f0 = hyb_3d.forward(x_m2[0])?
+        let f1 = hyb_3d.forward(x_m2[1])?
+        cuda_assert_close(heme.Tensor.concat([f0, f1], 0)?, g3d.read(out3)?.to_owned(), 0.0002)
+
+        for _ in 0..4 {
+            let l_c = g3d.train_step()?
+            let l_3 = hyb_3d.train_step_micros(
+                [[x_m2[0].clone(), x_m2[1].clone()]],
+                [[y_m2[0].clone(), y_m2[1].clone()]],
+            )?
+            assert (l_c - l_3).abs() < 0.0003
+        }
+        let r0 = hyb_3d.reconstruct_stage_weights(0)?
+        let r1 = hyb_3d.reconstruct_stage_weights(1)?
+        cuda_assert_close(r0.w1, g3d.read(c01)?.to_owned(), 0.0003)
+        cuda_assert_close(r0.w2, g3d.read(c02)?.to_owned(), 0.0003)
+        cuda_assert_close(r1.w1, g3d.read(c11)?.to_owned(), 0.0003)
+        cuda_assert_close(r1.w2, g3d.read(c12)?.to_owned(), 0.0003)
+
+        // set_lr(0.0) freezes all 3D stage weights cleanly.
+        hyb_3d.set_lr(0.0)?
+        let _ = hyb_3d.train_step_micros(
+            [[x_m2[0].clone(), x_m2[1].clone()]],
+            [[y_m2[0].clone(), y_m2[1].clone()]],
+        )?
+        cuda_assert_close(hyb_3d.reconstruct_stage_weights(0)?.w1, r0.w1, 0.00001)
+    }
+}

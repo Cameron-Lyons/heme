@@ -1,15 +1,16 @@
 /// ZeRO Stage 3 / Fully Sharded Data Parallel (FSDP) distributed GPU session (`FsdpSession`).
 ///
 /// Partitions parameters, gradients, AND optimizer states `1/W` across `W` devices with ZERO
-/// persistent full-model replicas on device. Supports BOTH:
-/// - **Whole-graph FSDP** (`FsdpSession.open`): on-demand `flat_allgather` -> ephemeral pooled
-///   forward+backward -> `flat_reduce_scatter(..., .Mean)` -> immediate `close_handles` -> atomic
-///   sharded per-rank optimizer step.
-/// - **Multi-unit FSDP** (`FsdpSession.open_units`): per-unit on-demand `flat_allgather` ->
-///   unit forward -> immediate `close_handles` before advancing to the next unit (caching ONLY
-///   boundary activations), then reverse-order per-unit `flat_allgather` -> VJP/backward ->
-///   `flat_reduce_scatter(..., .Mean)` -> immediate `close_handles` -> atomic sharded optimizer
-///   step.
+/// persistent full-model parameter replicas on device. Supports:
+/// - **Whole-parameter LPT sharding** (`FsdpShardingStrategy.WholeParam`) AND **intra-tensor
+///   1D `FlatParam` sharding** (`FsdpShardingStrategy.FlatParam`) so even a single parameter
+///   larger than one GPU is split `1/W` across all `W` ranks.
+/// - **Whole-graph FSDP** (`FsdpSession.open*`) AND **multi-unit FSDP** (`FsdpSession.open_units*`).
+/// - **Persistent pooled unit handles + `slot_alias_buf`** (eliminating per-step handle open/close).
+/// - **Typed leaf support** (`F16`, `BF16`, `I64`, `I32`, `Bool`, etc.).
+/// - **Unit prefetch / AllGather–compute overlap** via asynchronous `CollectiveWork`.
+/// - **Optional pinned-memory CPU parameter/optimizer offloading** (`FsdpConfig.cpu_offload`).
+/// - **Local and ranked multi-node `ProcessGroup` constructors** (`open_with_pg` / `open_units_with_pg`).
 namespace heme.cuda
 
 priv const FSDP_SLOT_BAKED: u8 = 0
@@ -19,10 +20,45 @@ priv const FSDP_SLOT_RNG: u8 = 3
 priv const FSDP_SLOT_MODE: u8 = 4
 priv const FSDP_SLOT_LEAF: u8 = 5
 
+/// Parameter sharding granularity for `FsdpSession`.
+@derive(Copy, Eq, Show)
+pub enum FsdpShardingStrategy {
+    /// Assigns each whole parameter tensor to one owning rank via LPT byte-load balancing.
+    WholeParam
+    /// Flattens each FSDP unit's parameters into a contiguous 1D `FlatParam` padded to a
+    /// multiple of `W` and shards `1/W` of every parameter (including single giant tensors)
+    /// evenly across all `W` ranks.
+    FlatParam
+}
+
+/// Configuration for `FsdpSession.open_with_config`, `open_units_with_config`, and `*_with_pg`.
+@derive(Copy, Eq, Show)
+pub struct FsdpConfig {
+    /// Parameter sharding granularity (`WholeParam` or intra-tensor `FlatParam`).
+    pub sharding: FsdpShardingStrategy = .WholeParam
+    /// Enables asynchronous next-unit parameter `AllGather` prefetching overlapped with compute.
+    pub prefetch: bool = true
+    /// Offloads each rank's `1/W` sharded parameters and optimizer state to CPU RAM between steps.
+    pub cpu_offload: bool = false
+    /// Pinned-memory and parameter/optimizer selection policy when `cpu_offload == true`.
+    pub offload_config: OffloadConfig = OffloadConfig {}
+    /// AllReduce bucket limit in bytes for auxiliary buffer synchronization.
+    pub bucket_bytes: u64 = PG_DEFAULT_BUCKET_BYTES
+}
+
 priv struct FsdpLeafStore {
     priv is_typed: bool
+    priv heme_dtype: heme.DType
     priv f32_shards: Vec<Vec<f32>>
     priv byte_shards: Vec<Vec<u8>>
+}
+
+priv struct FsdpOffloadSlot {
+    priv opt_idx: u64
+    priv slot: u64
+    priv byte_len: u64
+    priv pinned_handle: u64
+    priv host_fallback: Vec<u8>
 }
 
 priv struct FsdpUnit {
@@ -40,7 +76,7 @@ priv struct FsdpUnit {
     priv loss_slot: Option<u64>
     priv grad_out_slot: Option<u64>
     priv grad_in_slot: Option<u64>
-    // Trainable parameters owned by ranks in `opts` (ZERO persistent replicated weights!).
+    // Trainable parameters owned by ranks in `opts`.
     priv param_nodes: Vec<heme.Node>
     priv param_slots: Vec<u64>
     priv grad_slots: Vec<u64>
@@ -49,9 +85,22 @@ priv struct FsdpUnit {
     priv param_opt_slot: Vec<u64>
     priv grad_opt_slot: Vec<u64>
     priv param_shard_offset: Vec<u64>
+    // Intra-tensor `FlatParam` metadata (used when `sharding == .FlatParam`).
+    priv is_flat_param: bool
+    priv param_flat_offset: Vec<u64>
+    priv total_param_elems: u64
+    priv flat_param_opt_slots: Vec<u64>
+    priv flat_grad_opt_slots: Vec<u64>
     priv shard_elems: u64
     priv total_param_bytes: u64
+    // Persistent pooled unit execution handles + aliased parameter buffers + collective staging.
+    priv unit_handles: Vec<u64>
+    priv param_bufs: Vec<Vec<u64>>
+    priv comm_buf: FlatCollectiveBuf
+    priv packer: FlatParamPacker
+    priv uses_slot_alias: bool
     // Synchronized auxiliary model buffers (e.g. BatchNorm running stats).
+    priv aux_target_slots: Vec<u64>
     priv aux_source_slots: Vec<u64>
     priv aux_elems: Vec<u64>
     priv aux_buckets: Vec<Vec<u64>>
@@ -60,8 +109,10 @@ priv struct FsdpUnit {
     priv rng_nodes: Vec<heme.Node>
     priv rng_slots: Vec<u64>
     priv rng_state: Vec<Vec<f32>>
+    priv mode_slot: Option<u64>
     // Staged per-rank non-parameter mutable leaves (inputs, targets, hyperparams, frozen params).
     priv non_param_leaves: Vec<FsdpLeafStore>
+    priv non_param_slots: Vec<u64>
     // Fast slot-to-source dispatch table (length `plan.count`).
     priv slot_kind: Vec<u8>
     priv slot_index: Vec<u64>
@@ -94,13 +145,16 @@ priv struct FsdpUnitBwdOut {
     priv grad_in: Vec<Vec<f32>>
 }
 
-/// ZeRO Stage 3 / Fully Sharded Data Parallel (FSDP) session across `W` devices.
-/// Between steps (and between FSDP units), ONLY each rank's `1/W` owned parameter shard and `1/W`
-/// optimizer state reside on device — zero full-model parameter replicas persist on device.
+/// ZeRO Stage 3 / Fully Sharded Data Parallel (FSDP) session across `W` devices (local or
+/// ranked multi-node `ProcessGroup`). Supports whole-parameter and intra-tensor `FlatParam`
+/// sharding, persistent `slot_alias_buf` unit handles, typed leaves, unit prefetch overlap,
+/// and optional pinned-RAM CPU parameter/optimizer offloading.
 pub linear struct FsdpSession {
     priv path: str
     priv exec_options: SessionOptions
+    priv fsdp_config: FsdpConfig
     priv devices: Vec<i32>
+    priv world: u64
     priv units: Vec<FsdpUnit>
     priv training_mode: bool
     priv accum: HostAccum
@@ -111,6 +165,46 @@ pub linear struct FsdpSession {
     priv owned_opt_byte_counts: Vec<u64>
     priv total_param_byte_count: u64
     priv peak_unit_param_byte_count: u64
+    // Optional multi-node/local ProcessGroup, CPU offload shadow slots, and telemetry.
+    priv pg: Option<ProcessGroup>
+    priv offload_entries: Vec<FsdpOffloadSlot>
+    priv offload_using_pinned: bool
+    priv offload_bytes: u64
+    priv offload_prefetch_count: u64
+    priv offload_count: u64
+    priv unit_prefetch_count: u64
+    priv handle_reuse_count: u64
+}
+
+priv fn fsdp_is_ranked(s: FsdpSession) -> bool {
+    if s.pg is .Some(pg) { !pg.is_local_group } else { false }
+}
+
+priv fn fsdp_ranked_self(s: FsdpSession) -> Option<u64> {
+    if s.pg is .Some(pg) && !pg.is_local_group {
+        .Some(pg.rank_id.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn fsdp_comm_handle(s: FsdpSession) -> u64 {
+    if s.pg is .Some(pg) && !pg.is_local_group { pg.comm_handle } else { 0 }
+}
+
+priv fn fsdp_free_offload_slots(entries: [FsdpOffloadSlot]) needs { Native } {
+    for e in entries {
+        if e.pinned_handle != 0 { let _ = Native.host_free_pinned(e.pinned_handle) }
+    }
+}
+
+priv fn fsdp_close_units(units: [FsdpUnit]) needs { Native } {
+    for u in units {
+        close_flat_param_packer(u.packer)
+        close_flat_collective_buf(u.comm_buf)
+        close_handles(u.unit_handles)
+        free_buf_rows(u.param_bufs)
+    }
 }
 
 priv fn fsdp_build_unit(
@@ -118,8 +212,9 @@ priv fn fsdp_build_unit(
     grads: heme.Gradients,
     ep: FsdpUnitEndpoints,
     require_params: bool,
-    world: u64,
+    local_replicas: u64,
     exec_options: SessionOptions,
+    bucket_bytes: u64,
 ) -> FsdpUnitBuild fails { Error, heme.Error } {
     let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
         collect_grad_targets(mut g, grads, require_params)?
@@ -128,15 +223,14 @@ priv fn fsdp_build_unit(
     let param_slots = [slot(raw_plan, p) for p in param_nodes]
     let grad_slots = [slot(raw_plan, gn) for gn in grad_nodes]
     let param_elems = [t.numel() for t in init_params]
-    let total_param_bytes: u64 = 0
-    for e in param_elems { total_param_bytes += e * 4 }
+    let total_param_elems: u64 = 0
+    for e in param_elems { total_param_elems += e }
+    let total_param_bytes = total_param_elems * 4
 
     let aux_target_slots = [slot(raw_plan, u.target) for u in aux_updates]
     let aux_source_slots = [slot(raw_plan, u.source) for u in aux_updates]
     let aux_elems = [plan_lookup(raw_plan, u.source)?.numel for u in aux_updates]
-    let aux_buckets = partition_slot_buckets_elems(
-        aux_source_slots, aux_elems, PG_DEFAULT_BUCKET_BYTES,
-    )
+    let aux_buckets = partition_slot_buckets_elems(aux_source_slots, aux_elems, bucket_bytes)
     let aux_state: Vec<Vec<f32>> = Vec.with_capacity(aux_updates.len())
     for u in aux_updates {
         aux_state.push(g.read(u.target)?.data().to_vec())
@@ -147,8 +241,8 @@ priv fn fsdp_build_unit(
     for n in rng_counters {
         init_rng_row.push(g.read(n)?.data()[0])
     }
-    let rng_state: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for _ in 0..world { rng_state.push(init_rng_row.clone()) }
+    let rng_state: Vec<Vec<f32>> = Vec.with_capacity(local_replicas)
+    for _ in 0..local_replicas { rng_state.push(init_rng_row.clone()) }
 
     let mode_slot = opt_slot(raw_plan, g.mode_node())
     let slot_kind = Vec.filled(raw_plan.count, FSDP_SLOT_BAKED)
@@ -180,6 +274,7 @@ priv fn fsdp_build_unit(
     }
 
     let non_param_leaves: Vec<FsdpLeafStore> = []
+    let non_param_slots: Vec<u64> = []
     for b in raw_plan.nodes {
         if (b.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State))
             && !b.is_reshape
@@ -191,17 +286,19 @@ priv fn fsdp_build_unit(
             let byte_shards: Vec<Vec<u8>> = []
             if is_typed {
                 let raw = g.typed_read(b.node)?.bytes().to_vec()
-                for _ in 0..world { byte_shards.push(raw.clone()) }
+                for _ in 0..local_replicas { byte_shards.push(raw.clone()) }
             } else {
                 let vals = g.read(b.node)?.data().to_vec()
-                for _ in 0..world { f32_shards.push(vals.clone()) }
+                for _ in 0..local_replicas { f32_shards.push(vals.clone()) }
             }
             let li = non_param_leaves.len()
             slot_kind[b.slot] = FSDP_SLOT_LEAF
             slot_index[b.slot] = li
             skip_slots[b.slot] = true
+            non_param_slots.push(b.slot)
             non_param_leaves.push(FsdpLeafStore {
                 is_typed,
+                heme_dtype: b.heme_dtype,
                 f32_shards,
                 byte_shards,
             })
@@ -278,8 +375,19 @@ priv fn fsdp_build_unit(
         param_opt_slot: Vec.filled(n_p, 0u64),
         grad_opt_slot: Vec.filled(n_p, 0u64),
         param_shard_offset: Vec.filled(n_p, 0u64),
+        is_flat_param: false,
+        param_flat_offset: Vec.filled(n_p, 0u64),
+        total_param_elems,
+        flat_param_opt_slots: [],
+        flat_grad_opt_slots: [],
         shard_elems: 1,
         total_param_bytes,
+        unit_handles: [],
+        param_bufs: [],
+        comm_buf: empty_flat_collective_buf(),
+        packer: empty_flat_param_packer(),
+        uses_slot_alias: false,
+        aux_target_slots,
         aux_source_slots,
         aux_elems,
         aux_buckets,
@@ -287,24 +395,208 @@ priv fn fsdp_build_unit(
         rng_nodes: rng_counters,
         rng_slots,
         rng_state,
+        mode_slot,
         non_param_leaves,
+        non_param_slots,
         slot_kind,
         slot_index,
     }
     FsdpUnitBuild { unit, init_params }
 }
 
-priv fn fsdp_finalize_session(
+priv fn fsdp_open_unit_persistent_handles(
+    path: str,
+    devices: [i32],
+    exec_options: SessionOptions,
+    training_mode: bool,
+    mut unit: FsdpUnit,
+) needs { Native } fails { Error } {
+    let n_dev = devices.len()
+    let handles: Vec<u64> = Vec.with_capacity(n_dev)
+    let param_bufs: Vec<Vec<u64>> = Vec.with_capacity(n_dev)
+    errdefer {
+        close_handles(handles)
+        free_buf_rows(param_bufs)
+    }
+
+    let max_p: u64 = 1
+    for e in unit.param_elems { if e > max_p { max_p = e } }
+    let p_zeros = Vec.filled(max_p, 0.0f32)
+
+    let alias_ok = true
+    for r in 0..n_dev {
+        let h = open_native(path, devices[r], unit.plan.count)?
+        handles.push(h)
+        apply_options(h, exec_options)?
+        for slot_id in 0..unit.plan.ops.len() {
+            let op = unit.plan.ops[slot_id]
+            let kind = unit.slot_kind[slot_id]
+            let idx = unit.slot_index[slot_id]
+            if kind == FSDP_SLOT_PARAM {
+                let len = unit.param_elems[idx]
+                check_status(Native.append(h, op.spec, p_zeros.view_of()[0..len]))?
+            } else if kind == FSDP_SLOT_AUX {
+                check_status(Native.append(h, op.spec, unit.aux_state[idx]))?
+            } else if kind == FSDP_SLOT_RNG {
+                let scalar: [f32; 1] = [unit.rng_state[r][idx]]
+                check_status(Native.append(h, op.spec, scalar))?
+            } else if kind == FSDP_SLOT_MODE {
+                let scalar: [f32; 1] = [if training_mode { 1.0 } else { 0.0 }]
+                check_status(Native.append(h, op.spec, scalar))?
+            } else if kind == FSDP_SLOT_LEAF {
+                let lf = unit.non_param_leaves[idx]
+                if lf.is_typed {
+                    check_status(Native.append_typed(h, op.spec, lf.byte_shards[r]))?
+                } else {
+                    check_status(Native.append(h, op.spec, lf.f32_shards[r]))?
+                }
+            } else {
+                append_baked_op(h, op)?
+            }
+        }
+
+        // Alias every trainable parameter slot to a persistent device buffer via `slot_alias_buf`
+        // so AllGather writes gathered weights straight into the unit's live parameter memory!
+        let row_bufs: Vec<u64> = Vec.with_capacity(unit.param_slots.len())
+        errdefer free_buf_handles(row_bufs)
+        if alias_ok && !unit.param_slots.is_empty() {
+            let row_ok: bool = provide { std.mem.Arena } {
+                let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+                for pi in 0..unit.param_slots.len() {
+                    let bh: u64 = 0
+                    let rc = Native.buf_alloc(cpath, devices[r], unit.param_elems[pi], DTYPE_F32, mut bh)
+                    if rc == STATUS_UNSUPPORTED { break false }
+                    check_status(rc)?
+                    row_bufs.push(bh)
+                    let arc = Native.slot_alias_buf(h, unit.param_slots[pi], bh)
+                    if arc == STATUS_UNSUPPORTED { break false }
+                    check_status(arc)?
+                } else {
+                    true
+                }
+            }
+            if !row_ok { alias_ok = false }
+        }
+        param_bufs.push(move row_bufs)
+    }
+    if !alias_ok {
+        free_buf_rows(param_bufs)
+        param_bufs.clear()
+    }
+    unit.unit_handles = move handles
+    unit.param_bufs = move param_bufs
+    unit.uses_slot_alias = alias_ok && !unit.param_slots.is_empty()
+}
+
+priv fn fsdp_init_cpu_offload(
+    path: str,
+    devices: [i32],
+    opts: [SurrogateOpt],
+    config: OffloadConfig,
+) -> (Vec<FsdpOffloadSlot>, bool, u64) needs { Native } fails { Error } {
+    let entries: Vec<FsdpOffloadSlot> = []
+    errdefer fsdp_free_offload_slots(entries)
+    let pinned_ok = config.use_pinned_memory
+    let total_bytes: u64 = 0
+
+    for oi in 0..opts.len() {
+        let opt = opts[oi]
+        if opt.handle == 0 { continue }
+        for si in 0..opt.state_slots.len() {
+            let slot_id = opt.state_slots[si]
+            let is_param = for ps in opt.param_slots {
+                if ps == slot_id { break true }
+            } else {
+                false
+            }
+            let take = if is_param { config.offload_parameters } else { config.offload_optimizer_state }
+            if !take { continue }
+            let blen = opt.state_elems[si] * 4
+            let raw = Vec.filled(blen, 0u8)
+            check_status(Native.read_bytes(opt.handle, slot_id, mut raw.view_of_mut()))?
+            let ph: u64 = 0
+            if pinned_ok && blen > 0 {
+                let rc: i32 = provide { std.mem.Arena } {
+                    let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+                    Native.host_alloc_pinned(cpath, devices[oi], blen, mut ph)
+                }
+                if rc == STATUS_OK {
+                    check_status(Native.host_pinned_write(ph, raw))?
+                } else if rc == STATUS_UNSUPPORTED {
+                    pinned_ok = false
+                    ph = 0
+                } else {
+                    check_status(rc)?
+                }
+            }
+            let fallback: Vec<u8> = if ph != 0 { [] } else { move raw }
+            total_bytes += blen
+            entries.push(FsdpOffloadSlot {
+                opt_idx: oi,
+                slot: slot_id,
+                byte_len: blen,
+                pinned_handle: ph,
+                host_fallback: move fallback,
+            })
+        }
+    }
+    (move entries, pinned_ok && !entries.is_empty(), total_bytes)
+}
+
+priv fn fsdp_prefetch_opts_from_cpu(mut s: FsdpSession) needs { Native } fails { Error } {
+    if !s.fsdp_config.cpu_offload || s.offload_entries.is_empty() { return }
+    for e in s.offload_entries {
+        let h = s.opts[e.opt_idx].handle
+        if e.pinned_handle != 0 {
+            let tmp = Vec.filled(e.byte_len, 0u8)
+            check_status(Native.host_pinned_read(e.pinned_handle, mut tmp.view_of_mut()))?
+            check_status(Native.write_bytes(h, e.slot, tmp))?
+        } else {
+            check_status(Native.write_bytes(h, e.slot, e.host_fallback))?
+        }
+    }
+    s.offload_prefetch_count += 1
+}
+
+priv fn fsdp_offload_opts_to_cpu(mut s: FsdpSession) needs { Native } fails { Error } {
+    if !s.fsdp_config.cpu_offload || s.offload_entries.is_empty() { return }
+    for i in 0..s.offload_entries.len() {
+        let oi = s.offload_entries[i].opt_idx
+        let slot_id = s.offload_entries[i].slot
+        let blen = s.offload_entries[i].byte_len
+        let ph = s.offload_entries[i].pinned_handle
+        let h = s.opts[oi].handle
+        if ph != 0 {
+            let tmp = Vec.filled(blen, 0u8)
+            check_status(Native.read_bytes(h, slot_id, mut tmp.view_of_mut()))?
+            check_status(Native.host_pinned_write(ph, tmp))?
+        } else {
+            check_status(Native.read_bytes(
+                h, slot_id, mut s.offload_entries[i].host_fallback.view_of_mut(),
+            ))?
+        }
+    }
+    s.offload_count += 1
+}
+
+priv fn fsdp_finalize_session_ex(
     move builds: Vec<FsdpUnitBuild>,
     training_mode: bool,
     optimizer: heme.Optimizer,
     config: heme.TrainConfig,
+    fsdp_config: FsdpConfig,
     path: str,
     devices: [i32],
+    world: u64,
+    ranked_self: Option<u64>,
+    comm_handle: u64,
     options: SessionOptions,
     exec_options: SessionOptions,
+    move pg_opt: Option<ProcessGroup>,
 ) -> FsdpSession needs { Native } fails { Error, heme.Error } {
-    let world = devices.len()
+    errdefer {
+        if move pg_opt is .Some(pg) { ProcessGroup.close(move pg) }
+    }
     let n_units = builds.len()
     let units: Vec<FsdpUnit> = Vec.with_capacity(n_units)
     let unit_inits: Vec<Vec<heme.Tensor>> = Vec.with_capacity(n_units)
@@ -312,8 +604,8 @@ priv fn fsdp_finalize_session(
         units.push(move b.unit)
         unit_inits.push(move b.init_params)
     }
+    errdefer fsdp_close_units(units)
 
-    // Flatten parameter metadata across all units for global load-balanced `1/W` LPT partitioning.
     let all_param_elems: Vec<u64> = []
     let flat_unit: Vec<u64> = []
     let flat_local: Vec<u64> = []
@@ -332,77 +624,176 @@ priv fn fsdp_finalize_session(
     }
     if all_param_elems.is_empty() { fail heme.Error.NoParameters }
 
-    let global_owners = dist_lpt_assign_owners(all_param_elems, world)
-    for fi in 0..global_owners.len() {
-        let u = flat_unit[fi]
-        let pi = flat_local[fi]
-        units[u].param_owner[pi] = global_owners[fi]
-    }
-
-    // Compute per-unit shard offsets & padded `shard_elems` for per-unit AllGather / ReduceScatter.
-    for u in 0..n_units {
-        let rank_off = Vec.filled(world, 0u64)
-        for pi in 0..units[u].param_nodes.len() {
-            let owner = units[u].param_owner[pi]
-            units[u].param_shard_offset[pi] = rank_off[owner]
-            rank_off[owner] += units[u].param_elems[pi]
-        }
-        let max_sh: u64 = 1
-        for r in 0..world {
-            if rank_off[r] > max_sh { max_sh = rank_off[r] }
-        }
-        units[u].shard_elems = max_sh
-    }
-
-    // Open ONLY each rank's `1/W` sharded parameter + optimizer session on `devices[r]`.
-    let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
+    let opts: Vec<SurrogateOpt> = Vec.with_capacity(devices.len())
     errdefer close_surrogate_opts(opts)
     let owned_counts = Vec.filled(world, 0u64)
     let owned_param_byte_counts = Vec.filled(world, 0u64)
     let owned_opt_byte_counts = Vec.filled(world, 0u64)
     let local_cfg = sharded_local_config(config)
 
-    for r in 0..world {
-        let sh_units: Vec<u64> = []
-        let sh_locals: Vec<u64> = []
-        let sh_tensors: Vec<heme.Tensor> = []
-        let r_elems: u64 = 0
-        for u in 0..n_units {
-            for pi in 0..units[u].param_nodes.len() {
-                if units[u].param_owner[pi] == r {
-                    sh_units.push(u)
-                    sh_locals.push(pi)
-                    sh_tensors.push(unit_inits[u][pi].clone())
-                    r_elems += units[u].param_elems[pi]
+    match fsdp_config.sharding {
+        .WholeParam => {
+            let global_owners = dist_lpt_assign_owners(all_param_elems, world)
+            for fi in 0..global_owners.len() {
+                let u = flat_unit[fi]
+                let pi = flat_local[fi]
+                units[u].param_owner[pi] = global_owners[fi]
+            }
+            for u in 0..n_units {
+                let rank_off = Vec.filled(world, 0u64)
+                for pi in 0..units[u].param_nodes.len() {
+                    let owner = units[u].param_owner[pi]
+                    units[u].param_shard_offset[pi] = rank_off[owner]
+                    rank_off[owner] += units[u].param_elems[pi]
                 }
+                let max_sh: u64 = 1
+                for r in 0..world {
+                    if rank_off[r] > max_sh { max_sh = rank_off[r] }
+                }
+                units[u].shard_elems = max_sh
+            }
+
+            for r in 0..world {
+                let sh_units: Vec<u64> = []
+                let sh_locals: Vec<u64> = []
+                let sh_tensors: Vec<heme.Tensor> = []
+                let r_elems: u64 = 0
+                for u in 0..n_units {
+                    for pi in 0..units[u].param_nodes.len() {
+                        if units[u].param_owner[pi] == r {
+                            sh_units.push(u)
+                            sh_locals.push(pi)
+                            sh_tensors.push(unit_inits[u][pi].clone())
+                            r_elems += units[u].param_elems[pi]
+                        }
+                    }
+                }
+                owned_counts[r] = sh_tensors.len()
+                owned_param_byte_counts[r] = r_elems * 4
+                let build_opt = if ranked_self is .Some(my_r) { r == my_r } else { true }
+                if !build_opt { continue }
+                let dev_ord = if ranked_self.is_some() { devices[0] } else { devices[r] }
+                if sh_tensors.is_empty() {
+                    let probe = open_native(path, dev_ord, 1)?
+                    Native.close(probe)
+                    opts.push(empty_surrogate_opt())
+                    continue
+                }
+                let surr = open_surrogate_optimizer(
+                    sh_tensors, optimizer, local_cfg, path, dev_ord, options,
+                )?
+                owned_opt_byte_counts[r] = dist_surrogate_opt_state_bytes(surr)
+                for k in 0..sh_units.len() {
+                    let u = sh_units[k]
+                    let pi = sh_locals[k]
+                    units[u].param_opt_slot[pi] = surr.param_slots[k]
+                    units[u].grad_opt_slot[pi] = surr.grad_slots[k]
+                }
+                opts.push(move surr)
             }
         }
-        owned_counts[r] = sh_tensors.len()
-        owned_param_byte_counts[r] = r_elems * 4
-        if sh_tensors.is_empty() {
-            // Probe the device ordinal up front so invalid ordinals fail immediately at open().
-            let probe = open_native(path, devices[r], 1)?
-            Native.close(probe)
-            opts.push(empty_surrogate_opt())
-            continue
+        .FlatParam => {
+            // Intra-tensor 1D FlatParam sharding: flatten every unit's parameters into a
+            // contiguous 1D vector padded to a multiple of `world` and shard `1/W` to every rank!
+            let unit_flat_inits: Vec<Vec<f32>> = Vec.with_capacity(n_units)
+            for u in 0..n_units {
+                units[u].is_flat_param = true
+                let tot = units[u].total_param_elems
+                if tot == 0 {
+                    units[u].shard_elems = 1
+                    units[u].flat_param_opt_slots = Vec.filled(devices.len(), 0u64)
+                    units[u].flat_grad_opt_slots = Vec.filled(devices.len(), 0u64)
+                    unit_flat_inits.push([])
+                    continue
+                }
+                let sh_elems = (tot + world - 1) / world
+                units[u].shard_elems = sh_elems
+                let flat_vals = Vec.filled(sh_elems * world, 0.0f32)
+                let cur_off: u64 = 0
+                for pi in 0..units[u].param_nodes.len() {
+                    units[u].param_flat_offset[pi] = cur_off
+                    let len = units[u].param_elems[pi]
+                    let _ = std.slice.copy_from(
+                        mut flat_vals.slice_mut(cur_off, cur_off + len),
+                        unit_inits[u][pi].data(),
+                    )
+                    cur_off += len
+                }
+                units[u].flat_param_opt_slots = Vec.filled(devices.len(), 0u64)
+                units[u].flat_grad_opt_slots = Vec.filled(devices.len(), 0u64)
+                unit_flat_inits.push(move flat_vals)
+            }
+
+            for r in 0..world {
+                let sh_units: Vec<u64> = []
+                let sh_tensors: Vec<heme.Tensor> = []
+                let valid_elems_r: u64 = 0
+                let param_slices_r: u64 = 0
+                for u in 0..n_units {
+                    let tot = units[u].total_param_elems
+                    if tot == 0 { continue }
+                    let sh = units[u].shard_elems
+                    let start = r * sh
+                    let end = start + sh
+                    if start < tot {
+                        let valid_end = if end < tot { end } else { tot }
+                        valid_elems_r += valid_end - start
+                        param_slices_r += 1
+                    }
+                    let slice = unit_flat_inits[u].view_of()[start..end].to_vec()
+                    sh_units.push(u)
+                    sh_tensors.push(heme.Tensor.from_vec([sh], move slice)?)
+                }
+                owned_counts[r] = param_slices_r
+                owned_param_byte_counts[r] = valid_elems_r * 4
+
+                let build_opt = if ranked_self is .Some(my_r) { r == my_r } else { true }
+                if !build_opt { continue }
+                let local_opt_idx = opts.len()
+                let dev_ord = if ranked_self.is_some() { devices[0] } else { devices[r] }
+                let surr = open_surrogate_optimizer(
+                    sh_tensors, optimizer, local_cfg, path, dev_ord, options,
+                )?
+                owned_opt_byte_counts[r] = dist_surrogate_opt_state_bytes(surr)
+                for k in 0..sh_units.len() {
+                    let u = sh_units[k]
+                    units[u].flat_param_opt_slots[local_opt_idx] = surr.param_slots[k]
+                    units[u].flat_grad_opt_slots[local_opt_idx] = surr.grad_slots[k]
+                }
+                opts.push(move surr)
+            }
         }
-        let surr = open_surrogate_optimizer(
-            sh_tensors, optimizer, local_cfg, path, devices[r], options,
-        )?
-        owned_opt_byte_counts[r] = dist_surrogate_opt_state_bytes(surr)
-        for k in 0..sh_units.len() {
-            let u = sh_units[k]
-            let pi = sh_locals[k]
-            units[u].param_opt_slot[pi] = surr.param_slots[k]
-            units[u].grad_opt_slot[pi] = surr.grad_slots[k]
-        }
-        opts.push(move surr)
     }
+
+    // Open persistent pooled unit handles (with `slot_alias_buf`), flat collective buffers,
+    // and D2D packers ONCE per unit (eliminating per-step handle open/close!).
+    for u in 0..n_units {
+        fsdp_open_unit_persistent_handles(path, devices, exec_options, training_mode, mut units[u])?
+        if !units[u].param_nodes.is_empty() {
+            units[u].comm_buf = if ranked_self.is_some() {
+                open_flat_collective_buf_ranked(
+                    path, devices[0], world, comm_handle, units[u].shard_elems,
+                )?
+            } else {
+                open_flat_collective_buf(path, devices, units[u].shard_elems)?
+            }
+            units[u].packer = open_flat_param_packer(path, devices, units[u].param_elems)?
+        }
+    }
+
+    let (offload_entries, offload_using_pinned, offload_bytes): (Vec<FsdpOffloadSlot>, bool, u64) =
+        if fsdp_config.cpu_offload {
+            fsdp_init_cpu_offload(path, devices, opts, fsdp_config.offload_config)?
+        } else {
+            ([], false, 0)
+        }
 
     FsdpSession {
         path: path.clone(),
         exec_options,
+        fsdp_config,
         devices: devices.to_vec(),
+        world,
         units,
         training_mode,
         accum: host_accum_new(config, all_param_elems),
@@ -412,11 +803,18 @@ priv fn fsdp_finalize_session(
         owned_opt_byte_counts,
         total_param_byte_count,
         peak_unit_param_byte_count,
+        pg: move pg_opt,
+        offload_entries,
+        offload_using_pinned,
+        offload_bytes,
+        offload_prefetch_count: 0,
+        offload_count: if fsdp_config.cpu_offload { 1 } else { 0 },
+        unit_prefetch_count: 0,
+        handle_reuse_count: 0,
     }
 }
 
-/// Opens a whole-graph ZeRO Stage 3 / FSDP session across `devices`: partitions ALL model
-/// parameters and optimizer states `1/W` across ranks with ZERO persistent full-model replicas.
+/// Opens a whole-graph ZeRO Stage 3 / FSDP session across `devices` with default `FsdpConfig`.
 pub fn FsdpSession.open(
     mut g: heme.Graph,
     loss: heme.Node,
@@ -426,16 +824,39 @@ pub fn FsdpSession.open(
     devices: [i32],
     options: SessionOptions,
 ) -> FsdpSession needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
-    validate_dist_train_config(config)?
-    let training_mode = g.is_training()
-    let gradients = dist_backward(mut g, loss)?
-    let loss_sink = ensure_sink(mut g, loss)?
+    FsdpSession.open_with_config(
+        mut g, loss, optimizer, config, FsdpConfig {}, path, devices, options,
+    )?
+}
+
+priv fn fsdp_open_whole_core(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    fsdp_config: FsdpConfig,
+    path: str,
+    devices: [i32],
+    world: u64,
+    ranked_self: Option<u64>,
+    comm_h: u64,
+    options: SessionOptions,
+    move pg_opt: Option<ProcessGroup>,
+) -> FsdpSession needs { Native } fails { Error, heme.Error } {
+    let pg_holder = move pg_opt
+    errdefer {
+        if move pg_holder is .Some(group) { ProcessGroup.close(move group) }
+    }
     let exec_options = SessionOptions {
         math_mode: options.math_mode,
         enable_buffer_pool: true,
         storage_dtype: options.storage_dtype,
     }
+    let training_mode = g.is_training()
+    validate_dist_train_config(config)?
+    if fsdp_config.bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
+    let gradients = dist_backward(mut g, loss)?
+    let loss_sink = ensure_sink(mut g, loss)?
     let ep = FsdpUnitEndpoints {
         input: .None,
         target: .None,
@@ -444,35 +865,79 @@ pub fn FsdpSession.open(
         grad_out: .None,
         grad_in: .None,
     }
-    let build = fsdp_build_unit(mut g, gradients, ep, true, devices.len(), exec_options)?
+    let build = fsdp_build_unit(
+        mut g, gradients, ep, true, devices.len(), exec_options, fsdp_config.bucket_bytes,
+    )?
     let builds: Vec<FsdpUnitBuild> = Vec.with_capacity(1)
     builds.push(move build)
-    fsdp_finalize_session(
-        move builds, training_mode, optimizer, config, path, devices, options, exec_options,
+    let passed_pg = pg_holder.take()
+    let session = fsdp_finalize_session_ex(
+        move builds, training_mode, optimizer, config, fsdp_config, path, devices,
+        world, ranked_self, comm_h, options, exec_options, move passed_pg,
     )?
+    if move pg_holder is .Some(group) { ProcessGroup.close(move group) }
+    session
 }
 
-/// Opens a multi-unit ZeRO Stage 3 / FSDP session across `devices` with `inter_graphs.len() + 1`
-/// FSDP units. Parameters of every unit are partitioned `1/W` across `devices`; during forward
-/// and backward, each unit's full parameters are `flat_allgather`ed on-demand and its device
-/// contexts are IMMEDIATELY closed before advancing to the next unit.
-pub fn FsdpSession.open_units(
-    mut inter_graphs: Vec<heme.Graph>,
-    inter_specs: [PipelineStageSpec],
-    mut final_graph: heme.Graph,
-    final_spec: PipelineFinalStageSpec,
+/// Opens a whole-graph FSDP session with explicit `FsdpConfig` (selecting `.WholeParam` or
+/// intra-tensor `.FlatParam` sharding, unit prefetch, and optional CPU parameter/optimizer offload).
+pub fn FsdpSession.open_with_config(
+    mut g: heme.Graph,
+    loss: heme.Node,
     optimizer: heme.Optimizer,
     config: heme.TrainConfig,
+    fsdp_config: FsdpConfig,
     path: str,
     devices: [i32],
     options: SessionOptions,
 ) -> FsdpSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    fsdp_open_whole_core(
+        mut g, loss, optimizer, config, fsdp_config, path, devices, devices.len(),
+        .None, 0, options, .None,
+    )?
+}
+
+/// Opens a whole-graph FSDP session backed by an existing local or ranked multi-node `ProcessGroup`.
+pub fn FsdpSession.open_with_pg(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    fsdp_config: FsdpConfig,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> FsdpSession needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path()
+    let devices = pg.devices().to_vec()
+    let world = pg.world.to_u64()
+    let ranked_self: Option<u64> = if pg.is_local_group { .None } else { .Some(pg.rank_id.to_u64()) }
+    let comm_h = if pg.is_local_group { 0 } else { pg.comm_handle }
+    let pg_bucket = pg.bucket_bytes()
+    let eff_cfg = FsdpConfig {
+        sharding: fsdp_config.sharding,
+        prefetch: fsdp_config.prefetch,
+        cpu_offload: fsdp_config.cpu_offload,
+        offload_config: fsdp_config.offload_config,
+        bucket_bytes: if fsdp_config.bucket_bytes > 0 { fsdp_config.bucket_bytes } else { pg_bucket },
+    }
+    fsdp_open_whole_core(
+        mut g, loss, optimizer, config, eff_cfg, path, devices, world,
+        ranked_self, comm_h, options, .Some(move pg),
+    )?
+}
+
+priv fn fsdp_compile_unit_builds(
+    mut inter_graphs: Vec<heme.Graph>,
+    inter_specs: [PipelineStageSpec],
+    mut final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    local_replicas: u64,
+    exec_options: SessionOptions,
+    bucket_bytes: u64,
+) -> (Vec<FsdpUnitBuild>, bool) fails { Error, heme.Error } {
     let n_inter = inter_graphs.len()
     if n_inter == 0 || inter_specs.len() != n_inter { fail heme.Error.InvalidHyperparameter }
-    validate_devices(devices)?
-    validate_dist_train_config(config)?
-
-    // Validate adjacent unit activation boundary shapes before compiling any device plans.
     for k in 0..n_inter {
         let out_sh = inter_graphs[k].shape(inter_specs[k].output)?
         let next_in_sh = if k + 1 < n_inter {
@@ -482,19 +947,11 @@ pub fn FsdpSession.open_units(
         }
         if !out_sh.eq(next_in_sh) { fail heme.Error.IncompatibleShapes }
     }
-
     let training_mode = final_graph.is_training()
     for ig in inter_graphs {
         if !ig.is_training() { training_mode = false }
     }
-    let exec_options = SessionOptions {
-        math_mode: options.math_mode,
-        enable_buffer_pool: true,
-        storage_dtype: options.storage_dtype,
-    }
-    let world = devices.len()
     let builds: Vec<FsdpUnitBuild> = Vec.with_capacity(n_inter + 1)
-
     for k in 0..n_inter {
         let spec = inter_specs[k]
         let out_shape = inter_graphs[k].shape(spec.output)?.to_vec()
@@ -515,9 +972,10 @@ pub fn FsdpSession.open_units(
             grad_out: .Some(grad_out_leaf),
             grad_in,
         }
-        builds.push(fsdp_build_unit(mut inter_graphs[k], grads, ep, false, world, exec_options)?)
+        builds.push(fsdp_build_unit(
+            mut inter_graphs[k], grads, ep, false, local_replicas, exec_options, bucket_bytes,
+        )?)
     }
-
     let _ = final_graph.shape(final_spec.target)?
     let _ = final_graph.shape(final_spec.output)?
     let final_grads = dist_backward(mut final_graph, final_spec.loss)?
@@ -530,27 +988,170 @@ pub fn FsdpSession.open_units(
         grad_out: .None,
         grad_in: .Some(final_grad_in),
     }
-    builds.push(fsdp_build_unit(mut final_graph, final_grads, final_ep, false, world, exec_options)?)
+    builds.push(fsdp_build_unit(
+        mut final_graph, final_grads, final_ep, false, local_replicas, exec_options, bucket_bytes,
+    )?)
+    (move builds, training_mode)
+}
 
-    fsdp_finalize_session(
-        move builds, training_mode, optimizer, config, path, devices, options, exec_options,
+/// Opens a multi-unit ZeRO Stage 3 / FSDP session across `devices` with default `FsdpConfig`.
+pub fn FsdpSession.open_units(
+    mut inter_graphs: Vec<heme.Graph>,
+    inter_specs: [PipelineStageSpec],
+    mut final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> FsdpSession needs { Native } fails { Error, heme.Error } {
+    FsdpSession.open_units_with_config(
+        mut inter_graphs, inter_specs, mut final_graph, final_spec,
+        optimizer, config, FsdpConfig {}, path, devices, options,
     )?
 }
 
-/// Consumes `s` and releases all per-rank sharded parameter and optimizer sessions.
-pub fn FsdpSession.close(move s: FsdpSession) needs { Native } {
-    let FsdpSession { opts, .. } = s
-    close_surrogate_opts(opts)
+priv fn fsdp_open_units_core(
+    mut inter_graphs: Vec<heme.Graph>,
+    inter_specs: [PipelineStageSpec],
+    mut final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    fsdp_config: FsdpConfig,
+    path: str,
+    devices: [i32],
+    world: u64,
+    ranked_self: Option<u64>,
+    comm_h: u64,
+    options: SessionOptions,
+    move pg_opt: Option<ProcessGroup>,
+) -> FsdpSession needs { Native } fails { Error, heme.Error } {
+    let pg_holder = move pg_opt
+    errdefer {
+        if move pg_holder is .Some(group) { ProcessGroup.close(move group) }
+    }
+    let exec_options = SessionOptions {
+        math_mode: options.math_mode,
+        enable_buffer_pool: true,
+        storage_dtype: options.storage_dtype,
+    }
+    validate_dist_train_config(config)?
+    if fsdp_config.bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
+    let (builds, training_mode) = fsdp_compile_unit_builds(
+        mut inter_graphs, inter_specs, mut final_graph, final_spec,
+        devices.len(), exec_options, fsdp_config.bucket_bytes,
+    )?
+    let passed_pg = pg_holder.take()
+    let session = fsdp_finalize_session_ex(
+        move builds, training_mode, optimizer, config, fsdp_config, path, devices,
+        world, ranked_self, comm_h, options, exec_options, move passed_pg,
+    )?
+    if move pg_holder is .Some(group) { ProcessGroup.close(move group) }
+    session
 }
 
-/// Returns the number of participating devices (`W`) across which parameters and optimizer states are sharded.
-pub fn FsdpSession.world_size(s: FsdpSession) -> u64 { s.devices.len() }
+/// Opens a multi-unit FSDP session with explicit `FsdpConfig` (sharding strategy, prefetching,
+/// and optional pinned-RAM CPU offloading).
+pub fn FsdpSession.open_units_with_config(
+    mut inter_graphs: Vec<heme.Graph>,
+    inter_specs: [PipelineStageSpec],
+    mut final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    fsdp_config: FsdpConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> FsdpSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    fsdp_open_units_core(
+        mut inter_graphs, inter_specs, mut final_graph, final_spec,
+        optimizer, config, fsdp_config, path, devices, devices.len(),
+        .None, 0, options, .None,
+    )?
+}
+
+/// Opens a multi-unit FSDP session backed by an existing local or ranked multi-node `ProcessGroup`.
+pub fn FsdpSession.open_units_with_pg(
+    mut inter_graphs: Vec<heme.Graph>,
+    inter_specs: [PipelineStageSpec],
+    mut final_graph: heme.Graph,
+    final_spec: PipelineFinalStageSpec,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    fsdp_config: FsdpConfig,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> FsdpSession needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path()
+    let devices = pg.devices().to_vec()
+    let world = pg.world.to_u64()
+    let ranked_self: Option<u64> = if pg.is_local_group { .None } else { .Some(pg.rank_id.to_u64()) }
+    let comm_h = if pg.is_local_group { 0 } else { pg.comm_handle }
+    let pg_bucket = pg.bucket_bytes()
+    let eff_cfg = FsdpConfig {
+        sharding: fsdp_config.sharding,
+        prefetch: fsdp_config.prefetch,
+        cpu_offload: fsdp_config.cpu_offload,
+        offload_config: fsdp_config.offload_config,
+        bucket_bytes: if fsdp_config.bucket_bytes > 0 { fsdp_config.bucket_bytes } else { pg_bucket },
+    }
+    fsdp_open_units_core(
+        mut inter_graphs, inter_specs, mut final_graph, final_spec,
+        optimizer, config, eff_cfg, path, devices, world,
+        ranked_self, comm_h, options, .Some(move pg),
+    )?
+}
+
+/// Consumes `s` and releases all pinned CPU offload buffers, persistent unit handles, aliased
+/// device buffers, flat collective buffers, per-rank sharded optimizers, and any `ProcessGroup`.
+pub fn FsdpSession.close(move s: FsdpSession) needs { Native } {
+    let FsdpSession { units, opts, pg, offload_entries, .. } = s
+    fsdp_free_offload_slots(offload_entries)
+    fsdp_close_units(units)
+    close_surrogate_opts(opts)
+    if move pg is .Some(group) { ProcessGroup.close(move group) }
+}
+
+/// Returns the total number of participating ranks (`W`) across which parameters are sharded.
+pub fn FsdpSession.world_size(s: FsdpSession) -> u64 { s.world }
+/// Returns this process's rank ordinal (`0` for local in-process groups).
+pub fn FsdpSession.rank(s: FsdpSession) -> i32 {
+    if s.pg is .Some(pg) { pg.rank_id } else { 0 }
+}
+/// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
+pub fn FsdpSession.is_multi_node(s: FsdpSession) -> bool { fsdp_is_ranked(s) }
 /// Returns a borrowed slice of the device ordinals participating in this FSDP session in rank order.
 pub fn FsdpSession.devices(s: FsdpSession) -> [i32] from { s } { s.devices.view_of() }
 /// Returns the number of FSDP units (`1` for whole-graph mode, `>= 2` for multi-unit mode).
 pub fn FsdpSession.num_units(s: FsdpSession) -> u64 { s.units.len() }
+/// Returns the active `FsdpConfig` (sharding strategy, prefetching, CPU offloading).
+pub fn FsdpSession.config(s: FsdpSession) -> FsdpConfig { s.fsdp_config }
+/// Returns the active `FsdpShardingStrategy` (`WholeParam` or intra-tensor `FlatParam`).
+pub fn FsdpSession.sharding_strategy(s: FsdpSession) -> FsdpShardingStrategy {
+    s.fsdp_config.sharding
+}
+/// Returns `true` when CPU parameter/optimizer offloading is enabled on `s`.
+pub fn FsdpSession.is_cpu_offload_enabled(s: FsdpSession) -> bool { s.fsdp_config.cpu_offload }
+/// Returns CPU offload memory and transfer telemetry for `s`.
+pub fn FsdpSession.offload_stats(s: FsdpSession) -> CpuOffloadStats {
+    CpuOffloadStats {
+        offloaded_slots: s.offload_entries.len(),
+        offloaded_bytes: s.offload_bytes,
+        using_pinned_memory: s.offload_using_pinned,
+        prefetch_count: s.offload_prefetch_count,
+        offload_count: s.offload_count,
+    }
+}
+/// Returns the cumulative count of overlapped next-unit `AllGather` prefetches launched.
+pub fn FsdpSession.prefetch_count(s: FsdpSession) -> u64 { s.unit_prefetch_count }
+/// Returns the cumulative count of persistent unit-handle reuses (zero handle reopen overhead).
+pub fn FsdpSession.persistent_handle_reuses(s: FsdpSession) -> u64 { s.handle_reuse_count }
 
-/// Returns the number of trainable parameters owned by `rank`, or `0` if `rank` is out of range.
+/// Returns the number of trainable parameters (or flat shards in `FlatParam` mode) owned by `rank`.
 pub fn FsdpSession.owned_param_count(s: FsdpSession, rank: u64) -> u64 {
     if rank >= s.owned_counts.len() { 0 } else { s.owned_counts[rank] }
 }
@@ -560,8 +1161,7 @@ pub fn FsdpSession.owned_param_bytes(s: FsdpSession, rank: u64) -> u64 {
     if rank >= s.owned_param_byte_counts.len() { 0 } else { s.owned_param_byte_counts[rank] }
 }
 
-/// Returns the parameter bytes persistently resident on device `rank` between steps/units
-/// (strictly equal to `owned_param_bytes(rank)` — zero unowned parameters stay resident!).
+/// Returns the parameter bytes persistently resident on device `rank` between steps/units.
 pub fn FsdpSession.resident_param_bytes(s: FsdpSession, rank: u64) -> u64 {
     s.owned_param_bytes(rank)
 }
@@ -574,7 +1174,7 @@ pub fn FsdpSession.owned_opt_bytes(s: FsdpSession, rank: u64) -> u64 {
 /// Returns the total parameter bytes of the full unsharded model across all units.
 pub fn FsdpSession.total_param_bytes(s: FsdpSession) -> u64 { s.total_param_byte_count }
 
-/// Returns the parameter bytes of FSDP unit `unit` (gathered on-demand and immediately freed).
+/// Returns the parameter bytes of FSDP unit `unit`.
 pub fn FsdpSession.unit_param_bytes(s: FsdpSession, unit: u64) -> u64 {
     if unit >= s.units.len() { 0 } else { s.units[unit].total_param_bytes }
 }
@@ -585,23 +1185,22 @@ pub fn FsdpSession.peak_materialized_param_bytes(s: FsdpSession) -> u64 {
     s.peak_unit_param_byte_count
 }
 
-/// Returns per-rank persistent device memory statistics (ONLY `1/W` sharded parameter + gradient
-/// + optimizer state; zero persistent full-model replicas).
+/// Returns per-rank persistent sharded device memory statistics (`1/W` parameter + gradient
+/// + optimizer state; excludes reusable pooled execution workspaces).
 pub fn FsdpSession.memory_stats(
     s: FsdpSession,
 ) -> Vec<DeviceMemoryStats> needs { Native } fails { Error } {
-    let world = s.devices.len()
-    let out: Vec<DeviceMemoryStats> = Vec.with_capacity(world)
-    for r in 0..world {
+    let out: Vec<DeviceMemoryStats> = Vec.with_capacity(s.opts.len())
+    for r in 0..s.opts.len() {
         out.push(dist_query_memory_stats(s.opts[r].handle)?)
     }
     out
 }
 
-// --- Staging inputs, data, hyperparams, mode, and LR ---
+// --- Staging inputs, typed leaves, data, hyperparams, mode, and LR ---
 
-/// Stages distinct per-device input/data shards for leaf `node` in whole-graph FSDP mode;
-/// fails with `Error.InvalidPlan` in multi-unit mode.
+/// Stages distinct per-device input/data shards for leaf `node` (both `f32` AND typed leaves!)
+/// in whole-graph FSDP mode; fails with `Error.InvalidPlan` in multi-unit mode.
 pub fn FsdpSession.assign_shards(
     mut s: FsdpSession,
     node: heme.Node,
@@ -611,23 +1210,118 @@ pub fn FsdpSession.assign_shards(
     let target_slot = validate_assign_shards_slot(s.units[0].plan, s.devices.len(), node, shards)?
     if s.units[0].slot_kind[target_slot] != FSDP_SLOT_LEAF { fail heme.Error.ReadOnly }
     let li = s.units[0].slot_index[target_slot]
-    if s.units[0].non_param_leaves[li].is_typed { fail heme.Error.UnsupportedDType }
-    for r in 0..s.devices.len() {
-        s.units[0].non_param_leaves[li].f32_shards[r] = shards[r].data().to_vec()
+    if s.units[0].non_param_leaves[li].is_typed {
+        let h_dt = s.units[0].non_param_leaves[li].heme_dtype
+        for r in 0..s.devices.len() {
+            let tt = heme.TypedTensor.from_tensor(shards[r], h_dt)
+            s.units[0].non_param_leaves[li].byte_shards[r] = tt.bytes().to_vec()
+        }
+    } else {
+        for r in 0..s.devices.len() {
+            s.units[0].non_param_leaves[li].f32_shards[r] = shards[r].data().to_vec()
+        }
     }
 }
 
-/// Stages distinct per-device integer index shards for index leaf `node` in whole-graph FSDP mode.
+/// Stages distinct per-device typed input/data shards (`F16`, `BF16`, `I64`, `I32`, `Bool`, etc.)
+/// for leaf `node` in whole-graph FSDP mode without FP32 conversion.
+pub fn FsdpSession.assign_shards_typed(
+    mut s: FsdpSession,
+    node: heme.Node,
+    shards: [heme.TypedTensor],
+) fails { Error, heme.Error } {
+    if s.units.len() != 1 { fail Error.InvalidPlan }
+    let n_dev = s.devices.len()
+    if shards.len() != n_dev { fail heme.Error.IncompatibleShapes }
+    let step = plan_lookup(s.units[0].plan, node)?
+    if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) { fail heme.Error.ReadOnly }
+    let expected_shape = plan_shape(s.units[0].plan, step)
+    let expected_dt = step.heme_dtype
+    for sh in shards {
+        if !sh.shape().eq(expected_shape) { fail heme.Error.IncompatibleShapes }
+        if sh.dtype() != expected_dt { fail heme.Error.UnsupportedDType }
+    }
+    let target_slot = step.slot
+    if s.units[0].slot_kind[target_slot] != FSDP_SLOT_LEAF { fail heme.Error.ReadOnly }
+    let li = s.units[0].slot_index[target_slot]
+    if s.units[0].non_param_leaves[li].is_typed {
+        for r in 0..n_dev {
+            s.units[0].non_param_leaves[li].byte_shards[r] = shards[r].bytes().to_vec()
+        }
+    } else {
+        for r in 0..n_dev {
+            s.units[0].non_param_leaves[li].f32_shards[r] = shards[r].to_tensor().data().to_vec()
+        }
+    }
+}
+
+/// Stages a local rank's input/data leaf in whole-graph ranked multi-node FSDP mode.
+pub fn FsdpSession.assign_local(
+    mut s: FsdpSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) fails { Error, heme.Error } {
+    if s.units.len() != 1 || s.devices.len() != 1 { fail Error.InvalidPlan }
+    s.assign_shards(node, [value.clone()])?
+}
+
+/// Stages distinct per-device integer index shards for index leaf `node` in whole-graph FSDP mode
+/// (supporting both `F32` and native `I64`/`I32` typed index leaves!).
 pub fn FsdpSession.assign_index_shards(
     mut s: FsdpSession,
     node: heme.Node,
     shards: [heme.IndexTensor],
 ) fails { Error, heme.Error } {
+    if s.units.len() != 1 { fail Error.InvalidPlan }
+    let step = plan_lookup(s.units[0].plan, node)?
+    if step.heme_dtype is .I64 {
+        let typed_shards: Vec<heme.TypedTensor> = Vec.with_capacity(shards.len())
+        for sh in shards {
+            typed_shards.push(heme.TypedTensor.from_i64(sh.shape(), sh.data())?)
+        }
+        s.assign_shards_typed(node, typed_shards)?
+        return
+    }
     s.assign_shards(node, convert_index_shards(shards, s.devices.len())?)?
 }
 
-/// Writes `value` to leaf `node` within FSDP unit `unit_idx`, updating the owning rank's device slot
-/// for parameters or staging the value across all ranks for non-parameter leaves.
+priv fn fsdp_write_flat_param_value(
+    s: FsdpSession,
+    unit: FsdpUnit,
+    param_idx: u64,
+    data: [f32],
+) needs { Native } fails { Error } {
+    let base = unit.param_flat_offset[param_idx]
+    let len = unit.param_elems[param_idx]
+    let sh = unit.shard_elems
+    let ranked_self = fsdp_ranked_self(s)
+    for r in 0..s.world {
+        let r_lo = r * sh
+        let r_hi = r_lo + sh
+        let p_lo = base
+        let p_hi = base + len
+        if p_hi <= r_lo || p_lo >= r_hi { continue }
+        let local_opt_idx: u64 = if ranked_self is .Some(my_r) {
+            if r != my_r { continue }
+            0
+        } else {
+            r
+        }
+        let ov_lo = if p_lo > r_lo { p_lo } else { r_lo }
+        let ov_hi = if p_hi < r_hi { p_hi } else { r_hi }
+        let cur = read_slot_vec(s.opts[local_opt_idx].handle, unit.flat_param_opt_slots[local_opt_idx], sh)?
+        let _ = std.slice.copy_from(
+            mut cur.slice_mut(ov_lo - r_lo, ov_hi - r_lo),
+            data[ov_lo - p_lo..ov_hi - p_lo],
+        )
+        check_status(Native.write(
+            s.opts[local_opt_idx].handle, unit.flat_param_opt_slots[local_opt_idx], cur,
+        ))?
+    }
+}
+
+/// Writes `value` to leaf `node` within FSDP unit `unit_idx` (supporting both `f32` and typed
+/// leaves, and both `WholeParam` and intra-tensor `FlatParam` sharding).
 pub fn FsdpSession.assign_unit_all(
     mut s: FsdpSession,
     unit_idx: u64,
@@ -639,15 +1333,36 @@ pub fn FsdpSession.assign_unit_all(
     let kind = s.units[unit_idx].slot_kind[target_slot]
     let idx = s.units[unit_idx].slot_index[target_slot]
     if kind == FSDP_SLOT_PARAM {
-        let owner = s.units[unit_idx].param_owner[idx]
-        check_status(Native.write(
-            s.opts[owner].handle, s.units[unit_idx].param_opt_slot[idx], value.data(),
-        ))?
+        fsdp_prefetch_opts_from_cpu(mut s)?
+        if s.units[unit_idx].is_flat_param {
+            fsdp_write_flat_param_value(s, s.units[unit_idx], idx, value.data())?
+        } else {
+            let owner = s.units[unit_idx].param_owner[idx]
+            if fsdp_ranked_self(s) is .Some(my_r) {
+                if owner == my_r && s.opts[0].handle != 0 {
+                    check_status(Native.write(
+                        s.opts[0].handle, s.units[unit_idx].param_opt_slot[idx], value.data(),
+                    ))?
+                }
+            } else {
+                check_status(Native.write(
+                    s.opts[owner].handle, s.units[unit_idx].param_opt_slot[idx], value.data(),
+                ))?
+            }
+        }
+        fsdp_offload_opts_to_cpu(mut s)?
     } else if kind == FSDP_SLOT_LEAF {
-        if s.units[unit_idx].non_param_leaves[idx].is_typed { fail heme.Error.UnsupportedDType }
-        let raw = value.data().to_vec()
-        for r in 0..s.devices.len() {
-            s.units[unit_idx].non_param_leaves[idx].f32_shards[r] = raw.clone()
+        if s.units[unit_idx].non_param_leaves[idx].is_typed {
+            let h_dt = s.units[unit_idx].non_param_leaves[idx].heme_dtype
+            let raw = heme.TypedTensor.from_tensor(value, h_dt).bytes().to_vec()
+            for r in 0..s.devices.len() {
+                s.units[unit_idx].non_param_leaves[idx].byte_shards[r] = raw.clone()
+            }
+        } else {
+            let raw = value.data().to_vec()
+            for r in 0..s.devices.len() {
+                s.units[unit_idx].non_param_leaves[idx].f32_shards[r] = raw.clone()
+            }
         }
     } else if kind == FSDP_SLOT_AUX {
         s.units[unit_idx].aux_state[idx] = value.data().to_vec()
@@ -656,6 +1371,36 @@ pub fn FsdpSession.assign_unit_all(
         for r in 0..s.devices.len() { s.units[unit_idx].rng_state[r][idx] = v }
     } else {
         fail heme.Error.ReadOnly
+    }
+}
+
+/// Writes a typed tensor directly to a non-parameter leaf in FSDP unit `unit_idx`.
+pub fn FsdpSession.assign_unit_typed(
+    mut s: FsdpSession,
+    unit_idx: u64,
+    node: heme.Node,
+    value: heme.TypedTensor,
+) fails { heme.Error } {
+    if unit_idx >= s.units.len() { fail heme.Error.OutOfBounds { axis: 0, index: unit_idx } }
+    let step = plan_lookup(s.units[unit_idx].plan, node)?
+    if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) { fail heme.Error.ReadOnly }
+    if !value.shape().eq(plan_shape(s.units[unit_idx].plan, step)) {
+        fail heme.Error.IncompatibleShapes
+    }
+    if value.dtype() != step.heme_dtype { fail heme.Error.UnsupportedDType }
+    let target_slot = step.slot
+    if s.units[unit_idx].slot_kind[target_slot] != FSDP_SLOT_LEAF { fail heme.Error.ReadOnly }
+    let idx = s.units[unit_idx].slot_index[target_slot]
+    if s.units[unit_idx].non_param_leaves[idx].is_typed {
+        let raw = value.bytes().to_vec()
+        for r in 0..s.devices.len() {
+            s.units[unit_idx].non_param_leaves[idx].byte_shards[r] = raw.clone()
+        }
+    } else {
+        let vals = value.to_tensor().data().to_vec()
+        for r in 0..s.devices.len() {
+            s.units[unit_idx].non_param_leaves[idx].f32_shards[r] = vals.clone()
+        }
     }
 }
 
@@ -708,38 +1453,301 @@ pub fn FsdpSession.set_hyperparam(
     s.set_unit_hyperparam(0, node, value)?
 }
 
-/// Sets the session's mode flag to training (`1.0`) for all subsequently materialized FSDP unit handles.
+/// Sets the session's mode flag to training (`1.0`) for all FSDP units.
 pub fn FsdpSession.train(mut s: FsdpSession) { s.training_mode = true }
-/// Sets the session's mode flag to evaluation (`0.0`) for all subsequently materialized FSDP unit handles.
+/// Sets the session's mode flag to evaluation (`0.0`) for all FSDP units.
 pub fn FsdpSession.eval(mut s: FsdpSession) { s.training_mode = false }
 
-// --- On-demand per-unit AllGather, materialization, and ReduceScatter ---
+// --- Device-Resident AllGather, Persistent Handle Sync, Prefetch & ReduceScatter ---
+
+// Launches async `AllGather` for `unit`'s parameters into `unit.comm_buf` without blocking host.
+// Returns `.Some(CollectiveWork)` when device-resident AllGather was launched, `.None` if host fallback needed.
+priv fn fsdp_launch_unit_allgather_async(
+    s: FsdpSession,
+    unit: FsdpUnit,
+) -> Option<CollectiveWork> needs { Native } fails { Error } {
+    if unit.param_nodes.is_empty() { return .Some(completed_work(.AllGather)) }
+    if !unit.comm_buf.device_backed { return .None }
+    let cb = unit.comm_buf
+    let ranked_self = fsdp_ranked_self(s)
+
+    if unit.is_flat_param {
+        for local_r in 0..s.opts.len() {
+            let opt_h = s.opts[local_r].handle
+            if opt_h == 0 { continue }
+            let rc = Native.slot_copy_d2d(
+                cb.handles[local_r], cb.shard_slot, opt_h, unit.flat_param_opt_slots[local_r],
+            )
+            if rc == STATUS_UNSUPPORTED { return .None }
+            check_status(rc)?
+        }
+    } else {
+        if !unit.packer.active { return .None }
+        for pi in 0..unit.param_nodes.len() {
+            let owner = unit.param_owner[pi]
+            let local_idx: u64 = if ranked_self is .Some(my_r) {
+                if owner != my_r { continue }
+                0
+            } else {
+                owner
+            }
+            let rc_c = Native.slot_copy_d2d(
+                unit.packer.staging_handles[local_idx], pi,
+                s.opts[local_idx].handle, unit.param_opt_slot[pi],
+            )
+            if rc_c == STATUS_UNSUPPORTED { return .None }
+            check_status(rc_c)?
+            let rc_b = Native.buf_copy_d2d(
+                cb.shard_bufs[local_idx], unit.param_shard_offset[pi] * 4,
+                unit.packer.param_bufs[local_idx][pi], 0, unit.param_elems[pi] * 4,
+            )
+            if rc_b == STATUS_UNSUPPORTED { return .None }
+            check_status(rc_b)?
+        }
+    }
+
+    if cb.world_size == 1 {
+        let rc_b = Native.buf_copy_d2d(cb.full_bufs[0], 0, cb.shard_bufs[0], 0, cb.shard_elems * 4)
+        if rc_b == STATUS_UNSUPPORTED { return .None }
+        check_status(rc_b)?
+        return .Some(completed_work(.AllGather))
+    }
+    let rc = Native.collective_allgather(cb.comm_handle, cb.handles, cb.shard_slot, cb.full_slot)
+    if rc == STATUS_UNSUPPORTED { return .None }
+    check_status(rc)?
+    .Some(active_work(cb.comm_handle, cb.handles, .AllGather))
+}
+
+// Completes a prefetched (or newly launched) `AllGather` and scatters unit parameters directly
+// into `unit.unit_handles`'s aliased `param_bufs` via `buf_copy_d2d` (zero host copy!).
+priv fn fsdp_finish_unit_allgather_into_handles(
+    s: FsdpSession,
+    unit: FsdpUnit,
+    move prefetched: Option<CollectiveWork>,
+) needs { Native } fails { Error, heme.Error } {
+    if unit.param_nodes.is_empty() { return }
+    let work_opt: Option<CollectiveWork> = if move prefetched is .Some(w) {
+        .Some(move w)
+    } else {
+        fsdp_launch_unit_allgather_async(s, unit)?
+    }
+    if move work_opt is .Some(w) {
+        w.wait()?
+        let cb = unit.comm_buf
+        if unit.uses_slot_alias && cb.device_backed {
+            let n_dev = unit.unit_handles.len()
+            let sh = cb.shard_elems
+            for r in 0..n_dev {
+                let fb = cb.full_bufs[r]
+                for pi in 0..unit.param_slots.len() {
+                    let src_off_elems = if unit.is_flat_param {
+                        unit.param_flat_offset[pi]
+                    } else {
+                        unit.param_owner[pi] * sh + unit.param_shard_offset[pi]
+                    }
+                    check_status(Native.buf_copy_d2d(
+                        unit.param_bufs[r][pi], 0, fb, src_off_elems * 4, unit.param_elems[pi] * 4,
+                    ))?
+                }
+            }
+            return
+        }
+    }
+
+    // Host-staged fallback (only when backend lacks `slot_alias_buf` or `buf_copy_d2d`).
+    let gathered = fsdp_allgather_unit_params_host(s, unit)?
+    let sh = unit.shard_elems
+    for r in 0..unit.unit_handles.len() {
+        let h = unit.unit_handles[r]
+        for pi in 0..unit.param_slots.len() {
+            let base = if unit.is_flat_param {
+                unit.param_flat_offset[pi]
+            } else {
+                unit.param_owner[pi] * sh + unit.param_shard_offset[pi]
+            }
+            let len = unit.param_elems[pi]
+            check_status(Native.write(h, unit.param_slots[pi], gathered.view_of()[base..base + len]))?
+        }
+    }
+}
+
+priv fn fsdp_allgather_unit_params_host(
+    s: FsdpSession,
+    unit: FsdpUnit,
+) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
+    if unit.param_nodes.is_empty() { return [] }
+    if unit.is_flat_param {
+        let shards: Vec<Vec<f32>> = Vec.with_capacity(s.opts.len())
+        for local_r in 0..s.opts.len() {
+            shards.push(read_slot_vec(
+                s.opts[local_r].handle, unit.flat_param_opt_slots[local_r], unit.shard_elems,
+            )?)
+        }
+        return flat_allgather(unit.comm_buf, shards)?
+    }
+    if fsdp_ranked_self(s) is .Some(my_r) {
+        let my_shard = Vec.filled(unit.shard_elems, 0.0f32)
+        for pi in 0..unit.param_elems.len() {
+            if unit.param_owner[pi] == my_r {
+                let off = unit.param_shard_offset[pi]
+                let len = unit.param_elems[pi]
+                check_status(Native.read(
+                    s.opts[0].handle, unit.param_opt_slot[pi],
+                    mut my_shard.slice_mut(off, off + len),
+                ))?
+            }
+        }
+        return flat_allgather(unit.comm_buf, [move my_shard])?
+    }
+    allgather_sharded_params(
+        unit.comm_buf, s.opts, unit.param_elems, unit.param_owner,
+        unit.param_opt_slot, unit.param_shard_offset,
+    )?
+}
+
+priv fn fsdp_sync_unit_non_param_leaves(
+    s: FsdpSession,
+    unit: FsdpUnit,
+    override_input: Option<[Vec<f32>]>,
+    override_target: Option<[Vec<f32>]>,
+    override_grad_out: Option<[Vec<f32>]>,
+) needs { Native } fails { Error } {
+    let n_dev = unit.unit_handles.len()
+    let mode_val: [f32; 1] = [if s.training_mode { 1.0 } else { 0.0 }]
+    for r in 0..n_dev {
+        let h = unit.unit_handles[r]
+        for ai in 0..unit.aux_target_slots.len() {
+            check_status(Native.write(h, unit.aux_target_slots[ai], unit.aux_state[ai]))?
+        }
+        for ri in 0..unit.rng_slots.len() {
+            let scalar: [f32; 1] = [unit.rng_state[r][ri]]
+            check_status(Native.write(h, unit.rng_slots[ri], scalar))?
+        }
+        if unit.mode_slot is .Some(ms) {
+            check_status(Native.write(h, ms, mode_val))?
+        }
+        for li in 0..unit.non_param_slots.len() {
+            let sl = unit.non_param_slots[li]
+            if override_input is .Some(in_vecs) && unit.input_slot == .Some(sl) {
+                check_status(Native.write(h, sl, in_vecs[r]))?
+                continue
+            }
+            if override_target is .Some(t_vecs) && unit.target_slot == .Some(sl) {
+                check_status(Native.write(h, sl, t_vecs[r]))?
+                continue
+            }
+            if override_grad_out is .Some(go_vecs) && unit.grad_out_slot == .Some(sl) {
+                check_status(Native.write(h, sl, go_vecs[r]))?
+                continue
+            }
+            let lf = unit.non_param_leaves[li]
+            if lf.is_typed {
+                check_status(Native.write_bytes(h, sl, lf.byte_shards[r]))?
+            } else {
+                check_status(Native.write(h, sl, lf.f32_shards[r]))?
+            }
+        }
+    }
+}
+
+priv fn fsdp_reduce_scatter_flat_grads_device(
+    s: FsdpSession,
+    unit: FsdpUnit,
+) -> bool needs { Native } fails { Error } {
+    if unit.param_nodes.is_empty() { return true }
+    let cb = unit.comm_buf
+    if !cb.device_backed || !unit.packer.active { return false }
+    let n_dev = unit.unit_handles.len()
+    let zero_pad = Vec.filled(cb.full_elems, 0.0f32)
+    // Zero flat full buffer once if padded tail exists so padded elements stay exact 0.0.
+    if cb.full_elems > unit.total_param_elems {
+        for r in 0..n_dev {
+            check_status(Native.write(cb.handles[r], cb.full_slot, zero_pad))?
+        }
+    }
+    for r in 0..n_dev {
+        let sh = unit.packer.staging_handles[r]
+        let uh = unit.unit_handles[r]
+        let fb = cb.full_bufs[r]
+        for pi in 0..unit.param_slots.len() {
+            let rc_c = Native.slot_copy_d2d(sh, pi, uh, unit.grad_slots[pi])
+            if rc_c == STATUS_UNSUPPORTED { return false }
+            check_status(rc_c)?
+            let rc_b = Native.buf_copy_d2d(
+                fb, unit.param_flat_offset[pi] * 4,
+                unit.packer.param_bufs[r][pi], 0, unit.param_elems[pi] * 4,
+            )
+            if rc_b == STATUS_UNSUPPORTED { return false }
+            check_status(rc_b)?
+        }
+    }
+    if cb.world_size == 1 {
+        let rc_b = Native.buf_copy_d2d(cb.shard_bufs[0], 0, cb.full_bufs[0], 0, cb.shard_elems * 4)
+        if rc_b == STATUS_UNSUPPORTED { return false }
+        check_status(rc_b)?
+    } else {
+        let rc = Native.collective_reduce_scatter(
+            cb.comm_handle, cb.handles, cb.full_slot, cb.shard_slot, REDUCE_OP_MEAN,
+        )
+        if rc == STATUS_UNSUPPORTED { return false }
+        check_status(rc)?
+        wait_collective_handles(cb.comm_handle, cb.handles)?
+    }
+    for local_r in 0..s.opts.len() {
+        let opt_h = s.opts[local_r].handle
+        if opt_h == 0 { continue }
+        let rc = Native.slot_copy_d2d(
+            opt_h, unit.flat_grad_opt_slots[local_r], cb.handles[local_r], cb.shard_slot,
+        )
+        if rc == STATUS_UNSUPPORTED { return false }
+        check_status(rc)?
+    }
+    true
+}
+
+priv fn fsdp_reduce_scatter_flat_grads_host(
+    s: FsdpSession,
+    unit: FsdpUnit,
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    let n_dev = unit.unit_handles.len()
+    let cb = unit.comm_buf
+    let rank_full: Vec<Vec<f32>> = Vec.with_capacity(n_dev)
+    for r in 0..n_dev {
+        let flat = Vec.filled(cb.full_elems, 0.0f32)
+        for pi in 0..unit.param_elems.len() {
+            let base = unit.param_flat_offset[pi]
+            let len = unit.param_elems[pi]
+            check_status(Native.read(
+                unit.unit_handles[r], unit.grad_slots[pi], mut flat.slice_mut(base, base + len),
+            ))?
+        }
+        rank_full.push(move flat)
+    }
+    let shards = flat_reduce_scatter(cb, rank_full, .Mean)?
+    for sh in shards {
+        for v in sh { if !v.is_finite() { fail Error.NonFinite } }
+    }
+    // Reconstruct per-param reduced gradient vectors from sharded 1D flat slices for HostAccum.
+    if fsdp_is_ranked(s) { return shards }
+    let full_reduced: Vec<f32> = Vec.with_capacity(cb.full_elems)
+    for sh in shards {
+        for v in sh { full_reduced.push(v) }
+    }
+    let out: Vec<Vec<f32>> = Vec.with_capacity(unit.param_elems.len())
+    for pi in 0..unit.param_elems.len() {
+        let base = unit.param_flat_offset[pi]
+        out.push(full_reduced.view_of()[base..base + unit.param_elems[pi]].to_vec())
+    }
+    out
+}
+
+// --- Legacy helpers preserved for `cuda/training/gpu_trainer.blood` compatibility ---
 
 priv fn fsdp_allgather_unit_params(
     s: FsdpSession,
     unit: FsdpUnit,
 ) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
-    if unit.param_nodes.is_empty() { return [] }
-    let comm_buf = open_flat_collective_buf(s.path, s.devices, unit.shard_elems)?
-    defer close_flat_collective_buf(comm_buf)
-    allgather_sharded_params(
-        comm_buf, s.opts, unit.param_elems, unit.param_owner,
-        unit.param_opt_slot, unit.param_shard_offset,
-    )?
-}
-
-priv fn fsdp_reduce_scatter_unit_grads(
-    s: FsdpSession,
-    unit: FsdpUnit,
-    unit_handles: [u64],
-) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
-    if unit.param_nodes.is_empty() { return [] }
-    let comm_buf = open_flat_collective_buf(s.path, s.devices, unit.shard_elems)?
-    defer close_flat_collective_buf(comm_buf)
-    reduce_scatter_sharded_grads(
-        comm_buf, unit_handles, unit.grad_slots, unit.param_elems,
-        unit.param_owner, unit.param_shard_offset,
-    )?
+    fsdp_allgather_unit_params_host(s, unit)?
 }
 
 priv fn fsdp_materialize_one_handle(
@@ -778,7 +1786,11 @@ priv fn fsdp_materialize_one_handle(
         let kind = unit.slot_kind[slot_id]
         let idx = unit.slot_index[slot_id]
         if kind == FSDP_SLOT_PARAM {
-            let base = unit.param_owner[idx] * unit.shard_elems + unit.param_shard_offset[idx]
+            let base = if unit.is_flat_param {
+                unit.param_flat_offset[idx]
+            } else {
+                unit.param_owner[idx] * unit.shard_elems + unit.param_shard_offset[idx]
+            }
             let len = unit.param_elems[idx]
             check_status(Native.append(h, op.spec, gathered_params[base..base + len]))?
         } else if kind == FSDP_SLOT_AUX {
@@ -803,8 +1815,6 @@ priv fn fsdp_materialize_one_handle(
     h
 }
 
-// Materializes ephemeral device handles for ONE FSDP unit using its freshly AllGathered params.
-// Callers MUST pair with `defer close_handles(handles)` so unowned full params are freed right away.
 priv fn fsdp_materialize_unit_handles(
     s: FsdpSession,
     unit: FsdpUnit,
@@ -857,12 +1867,10 @@ priv fn fsdp_materialize_unit_handles_par(
     handles
 }
 
-priv fn fsdp_compute_next_rngs(
-    unit: FsdpUnit,
-) -> Vec<Vec<f32>> fails { Error } {
-    let world = unit.rng_state.len()
-    let out: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for r in 0..world {
+priv fn fsdp_compute_next_rngs(unit: FsdpUnit) -> Vec<Vec<f32>> fails { Error } {
+    let n_dev = unit.rng_state.len()
+    let out: Vec<Vec<f32>> = Vec.with_capacity(n_dev)
+    for r in 0..n_dev {
         let row: Vec<f32> = Vec.with_capacity(unit.rng_slots.len())
         for v in unit.rng_state[r] {
             let next = v + 1.0
@@ -875,14 +1883,17 @@ priv fn fsdp_compute_next_rngs(
 }
 
 priv fn fsdp_reduce_unit_aux(
+    s: FsdpSession,
     unit: FsdpUnit,
     unit_handles: [u64],
 ) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
     let aux_vals: Vec<Vec<f32>> = Vec.with_capacity(unit.aux_source_slots.len())
     if unit.aux_source_slots.is_empty() { return aux_vals }
-    bucketed_allreduce_prepartitioned(
-        unit_handles, unit.aux_source_slots, unit.aux_elems, unit.aux_buckets, .Mean,
+    let work = bucketed_allreduce_prepartitioned_comm(
+        fsdp_comm_handle(s), unit_handles, unit.aux_source_slots, unit.aux_elems,
+        unit.aux_buckets, .Mean,
     )?
+    work.wait()?
     for ai in 0..unit.aux_source_slots.len() {
         aux_vals.push(read_slot_vec(
             unit_handles[0], unit.aux_source_slots[ai], unit.aux_elems[ai],
@@ -924,18 +1935,39 @@ priv fn fsdp_stage_and_check_accum(
     let cursor: u64 = 0
     for u in 0..s.units.len() {
         let unit = s.units[u]
-        for pi in 0..unit.param_nodes.len() {
-            let owner = unit.param_owner[pi]
-            check_status(Native.write(
-                s.opts[owner].handle, unit.grad_opt_slot[pi], step_grads[cursor],
-            ))?
-            cursor += 1
+        if unit.param_nodes.is_empty() { continue }
+        if unit.is_flat_param {
+            let full_flat = Vec.filled(unit.shard_elems * s.world, 0.0f32)
+            for pi in 0..unit.param_nodes.len() {
+                let base = unit.param_flat_offset[pi]
+                let len = unit.param_elems[pi]
+                let _ = std.slice.copy_from(
+                    mut full_flat.slice_mut(base, base + len),
+                    step_grads[cursor],
+                )
+                cursor += 1
+            }
+            for r in 0..s.opts.len() {
+                let start = r * unit.shard_elems
+                check_status(Native.write(
+                    s.opts[r].handle, unit.flat_grad_opt_slots[r],
+                    full_flat.view_of()[start..start + unit.shard_elems],
+                ))?
+            }
+        } else {
+            for pi in 0..unit.param_nodes.len() {
+                let owner = unit.param_owner[pi]
+                check_status(Native.write(
+                    s.opts[owner].handle, unit.grad_opt_slot[pi], step_grads[cursor],
+                ))?
+                cursor += 1
+            }
         }
     }
     .Some((move unit_aux, move unit_next_rngs))
 }
 
-// --- Whole-graph FSDP forward & training ---
+// --- Whole-graph FSDP forward & training (using persistent handles + slot_alias_buf) ---
 
 priv fn fsdp_forward_read_seq(
     handles: [u64],
@@ -966,36 +1998,25 @@ priv fn fsdp_forward_read_par(
     out
 }
 
-priv fn fsdp_forward_shards_core(
-    s: FsdpSession,
-    output: heme.Node,
-    materialize: (FsdpSession, FsdpUnit, [f32]) -> Vec<u64> fails E,
-    run_read: ([u64], u64, u64, u64) -> Vec<Vec<f32>> fails E,
-) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error, E } {
-    if s.units.len() != 1 { fail Error.InvalidPlan }
-    let step = plan_lookup(s.units[0].plan, output)?
-    let shape = plan_shape(s.units[0].plan, step)
-    let n = step.numel
-    let gathered = fsdp_allgather_unit_params(s, s.units[0])?
-    let handles = materialize(s, s.units[0], gathered)?
-    defer close_handles(handles)
-    let vecs = run_read(handles, step.prefix, step.slot, n)?
-    let results: Vec<heme.Tensor> = Vec.with_capacity(vecs.len())
-    for v in move vecs { results.push(heme.Tensor.from_vec(shape, move v)?) }
-    results
-}
-
-/// Runs whole-graph forward inference up to `output`: on-demand `flat_allgather` -> ephemeral
-/// forward handles -> immediately closes handles freeing all unowned parameters.
+/// Runs whole-graph forward inference up to `output` reusing persistent unit handles + `slot_alias_buf`.
 pub fn FsdpSession.forward_shards(
     mut s: FsdpSession,
     output: heme.Node,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    fsdp_forward_shards_core(
-        s, output,
-        { fs, u, g => fsdp_materialize_unit_handles(fs, u, g, .None, .None, .None)? },
-        { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? },
-    )?
+    if s.units.len() != 1 { fail Error.InvalidPlan }
+    fsdp_prefetch_opts_from_cpu(mut s)?
+    let step = plan_lookup(s.units[0].plan, output)?
+    let shape = plan_shape(s.units[0].plan, step).to_vec()
+    let n = step.numel
+    let prefix = step.prefix
+    let out_slot = step.slot
+    fsdp_finish_unit_allgather_into_handles(s, s.units[0], .None)?
+    fsdp_sync_unit_non_param_leaves(s, s.units[0], .None, .None, .None)?
+    s.handle_reuse_count += 1
+    let vecs = fsdp_forward_read_seq(s.units[0].unit_handles, prefix, out_slot, n)?
+    let results: Vec<heme.Tensor> = Vec.with_capacity(vecs.len())
+    for v in move vecs { results.push(heme.Tensor.from_vec(shape, move v)?) }
+    results
 }
 
 /// Runs whole-graph forward inference up to `output` concurrently across all ranks via `Tasks`.
@@ -1003,80 +2024,157 @@ pub fn FsdpSession.forward_shards_parallel(
     mut s: FsdpSession,
     output: heme.Node,
 ) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    fsdp_forward_shards_core(
-        s, output,
-        { fs, u, g => fsdp_materialize_unit_handles_par(fs, u, g, .None, .None, .None)? },
-        { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? },
-    )?
+    if s.units.len() != 1 { fail Error.InvalidPlan }
+    fsdp_prefetch_opts_from_cpu(mut s)?
+    let step = plan_lookup(s.units[0].plan, output)?
+    let shape = plan_shape(s.units[0].plan, step).to_vec()
+    let n = step.numel
+    let prefix = step.prefix
+    let out_slot = step.slot
+    fsdp_finish_unit_allgather_into_handles(s, s.units[0], .None)?
+    fsdp_sync_unit_non_param_leaves(s, s.units[0], .None, .None, .None)?
+    s.handle_reuse_count += 1
+    let vecs = fsdp_forward_read_par(s.units[0].unit_handles, prefix, out_slot, n)?
+    let results: Vec<heme.Tensor> = Vec.with_capacity(vecs.len())
+    for v in move vecs { results.push(heme.Tensor.from_vec(shape, move v)?) }
+    results
 }
 
-priv fn fsdp_whole_bwd_core(
-    s: FsdpSession,
-    materialize: (FsdpSession, FsdpUnit, [f32]) -> Vec<u64> fails E,
+priv fn fsdp_step_ranked_opt(mut s: FsdpSession) needs { Native } fails { Error } {
+    let .Some(pg) = s.pg else { fail Error.InvalidPlan }
+    let opt_h = s.opts[0].handle
+    let bh = s.opts[0].backup_handle
+    if opt_h != 0 && bh != 0 {
+        for si in 0..s.opts[0].state_slots.len() {
+            check_status(Native.slot_copy_d2d(bh, si, opt_h, s.opts[0].state_slots[si]))?
+        }
+    }
+    let dummy: f32 = 0.0
+    let rc = if opt_h != 0 { Native.train(opt_h, s.opts[0].obj_slot, mut dummy) } else { STATUS_OK }
+    let any_err = pg_allreduce_scalar(pg, if rc == STATUS_OK { 0.0 } else { 1.0 }, .Max)?
+    if any_err > 0.0 {
+        if rc == STATUS_OK && opt_h != 0 && bh != 0 {
+            for si in 0..s.opts[0].state_slots.len() {
+                check_status(Native.slot_copy_d2d(opt_h, s.opts[0].state_slots[si], bh, si))?
+            }
+        }
+        if rc != STATUS_OK { check_status(rc)? }
+        fail Error.NonFinite
+    }
+}
+
+priv fn fsdp_can_use_direct_device_step(s: FsdpSession) -> bool {
+    !s.accum.enabled && !(s.accum.clip is .Norm { .. })
+}
+
+priv fn fsdp_whole_direct_train(
+    mut s: FsdpSession,
     run_loss: ([u64], u64, u64) -> f32 fails E,
-    reduce_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
-) -> FsdpStepCollect needs { Native } fails { Error, heme.Error, E } {
-    let unit = s.units[0]
-    let .Some(loss_slot) = unit.loss_slot else { fail Error.InvalidPlan }
-    let comm_buf = open_flat_collective_buf(s.path, s.devices, unit.shard_elems)?
-    defer close_flat_collective_buf(comm_buf)
-    let gathered: Vec<f32> = if unit.param_nodes.is_empty() {
-        []
+    step_opts: (mut [SurrogateOpt]) -> () fails E,
+) -> Option<f32> needs { Native } fails { Error, heme.Error, E } {
+    if !fsdp_can_use_direct_device_step(s) { return .None }
+    let .Some(loss_slot) = s.units[0].loss_slot else { fail Error.InvalidPlan }
+    fsdp_finish_unit_allgather_into_handles(s, s.units[0], .None)?
+    fsdp_sync_unit_non_param_leaves(s, s.units[0], .None, .None, .None)?
+    s.handle_reuse_count += 1
+    let local_loss = run_loss(s.units[0].unit_handles, s.units[0].plan.count, loss_slot)?
+    let mean_loss = if s.pg is .Some(pg) && !pg.is_local_group {
+        pg_allreduce_scalar(pg, local_loss, .Mean)?
     } else {
-        allgather_sharded_params(
-            comm_buf, s.opts, unit.param_elems, unit.param_owner,
-            unit.param_opt_slot, unit.param_shard_offset,
+        local_loss
+    }
+    if !mean_loss.is_finite() { fail Error.NonFinite }
+    let dev_ok = if s.units[0].is_flat_param {
+        fsdp_reduce_scatter_flat_grads_device(s, s.units[0])?
+    } else {
+        reduce_scatter_sharded_grads_device(
+            s.units[0].comm_buf, s.units[0].packer, s.units[0].unit_handles,
+            s.units[0].grad_slots, s.opts, s.units[0].param_elems, s.units[0].param_owner,
+            s.units[0].grad_opt_slot, s.units[0].param_shard_offset, fsdp_ranked_self(s),
         )?
     }
-    let handles = materialize(s, unit, gathered)?
-    defer close_handles(handles)
-    let mean_loss = run_loss(handles, unit.plan.count, loss_slot)?
-    let grads: Vec<Vec<f32>> = if unit.param_nodes.is_empty() {
-        []
+    if !dev_ok { return .None }
+    let aux_vals = fsdp_reduce_unit_aux(s, s.units[0], s.units[0].unit_handles)?
+    let next_rngs = fsdp_compute_next_rngs(s.units[0])?
+    if fsdp_is_ranked(s) {
+        fsdp_step_ranked_opt(mut s)?
     } else {
-        reduce_grads(comm_buf, handles, unit)?
+        step_opts(mut s.opts.view_of_mut())?
     }
-    let aux_vals = fsdp_reduce_unit_aux(unit, handles)?
-    let next_rngs = fsdp_compute_next_rngs(unit)?
-    FsdpStepCollect {
+    fsdp_commit_aux_and_rng(mut s, [move aux_vals], [move next_rngs])
+    fsdp_offload_opts_to_cpu(mut s)?
+    .Some(mean_loss)
+}
+
+priv fn fsdp_whole_host_train(
+    mut s: FsdpSession,
+    run_loss: ([u64], u64, u64) -> f32 fails E,
+    reduce_whole_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
+    step_opts: (mut [SurrogateOpt]) -> () fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
+    let .Some(loss_slot) = s.units[0].loss_slot else { fail Error.InvalidPlan }
+    fsdp_finish_unit_allgather_into_handles(s, s.units[0], .None)?
+    fsdp_sync_unit_non_param_leaves(s, s.units[0], .None, .None, .None)?
+    s.handle_reuse_count += 1
+    let local_loss = run_loss(s.units[0].unit_handles, s.units[0].plan.count, loss_slot)?
+    let mean_loss = if s.pg is .Some(pg) && !pg.is_local_group {
+        pg_allreduce_scalar(pg, local_loss, .Mean)?
+    } else {
+        local_loss
+    }
+    if !mean_loss.is_finite() { fail Error.NonFinite }
+    let grads: Vec<Vec<f32>> = if s.units[0].param_nodes.is_empty() {
+        []
+    } else if s.units[0].is_flat_param {
+        fsdp_reduce_scatter_flat_grads_host(s, s.units[0])?
+    } else {
+        reduce_whole_grads(s.units[0].comm_buf, s.units[0].unit_handles, s.units[0])?
+    }
+    let aux_vals = fsdp_reduce_unit_aux(s, s.units[0], s.units[0].unit_handles)?
+    let next_rngs = fsdp_compute_next_rngs(s.units[0])?
+    let collected = FsdpStepCollect {
         mean_loss,
         all_grads: move grads,
         unit_aux: [move aux_vals],
         unit_next_rngs: [move next_rngs],
     }
-}
-
-priv fn fsdp_finish_train(
-    mut s: FsdpSession,
-    move collected: FsdpStepCollect,
-    step_opts: (mut [SurrogateOpt]) -> () fails E,
-) -> f32 needs { Native } fails { Error, heme.Error, E } {
-    let mean_loss = collected.mean_loss
-    let .Some((unit_aux, unit_next_rngs)) = fsdp_stage_and_check_accum(mut s, move collected)? else {
+    let .Some((u_aux, u_rng)) = fsdp_stage_and_check_accum(mut s, move collected)? else {
         return mean_loss
     }
-    step_opts(mut s.opts.view_of_mut())?
+    if fsdp_is_ranked(s) {
+        fsdp_step_ranked_opt(mut s)?
+    } else {
+        step_opts(mut s.opts.view_of_mut())?
+    }
     host_accum_reset(mut s.accum)
-    fsdp_commit_aux_and_rng(mut s, move unit_aux, move unit_next_rngs)
+    fsdp_commit_aux_and_rng(mut s, move u_aux, move u_rng)
+    fsdp_offload_opts_to_cpu(mut s)?
     mean_loss
 }
 
-/// Runs one whole-graph ZeRO Stage 3 / FSDP training step: on-demand `flat_allgather` ->
-/// ephemeral pooled forward+backward -> `flat_reduce_scatter(..., .Mean)` -> immediate
-/// `close_handles` -> atomic sharded per-rank optimizer step (weights stay `1/W` sharded!).
+/// Runs one whole-graph ZeRO Stage 3 / FSDP training step using persistent `slot_alias_buf`
+/// handles, device-resident `AllGather` + `ReduceScatter`, atomic sharded optimizer step,
+/// and optional CPU offload.
 pub fn FsdpSession.train_step(
     mut s: FsdpSession,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
     if s.units.len() != 1 { fail Error.InvalidPlan }
-    let collected = fsdp_whole_bwd_core(
-        s,
-        { fs, u, g => fsdp_materialize_unit_handles(fs, u, g, .None, .None, .None)? },
+    fsdp_prefetch_opts_from_cpu(mut s)?
+    if fsdp_whole_direct_train(
+        mut s,
+        { hs, c, ls => seq_forward_mean_loss(hs, c, ls)? },
+        { mut opts => step_multi_opt_seq(mut opts)? },
+    )? is .Some(loss) {
+        return loss
+    }
+    fsdp_whole_host_train(
+        mut s,
         { hs, c, ls => seq_forward_mean_loss(hs, c, ls)? },
         { cb, hs, u => reduce_scatter_sharded_grads(
             cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
         )? },
+        { mut opts => step_multi_opt_seq(mut opts)? },
     )?
-    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_seq(mut opts)? }?
 }
 
 /// Runs one whole-graph FSDP training step executing forward+backward AND per-rank sharded
@@ -1085,18 +2183,25 @@ pub fn FsdpSession.train_step_parallel(
     mut s: FsdpSession,
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
     if s.units.len() != 1 { fail Error.InvalidPlan }
-    let collected = fsdp_whole_bwd_core(
-        s,
-        { fs, u, g => fsdp_materialize_unit_handles_par(fs, u, g, .None, .None, .None)? },
+    fsdp_prefetch_opts_from_cpu(mut s)?
+    if fsdp_whole_direct_train(
+        mut s,
+        { hs, c, ls => par_forward_mean_loss(hs, c, ls)? },
+        { mut opts => step_multi_opt_par(mut opts)? },
+    )? is .Some(loss) {
+        return loss
+    }
+    fsdp_whole_host_train(
+        mut s,
         { hs, c, ls => par_forward_mean_loss(hs, c, ls)? },
         { cb, hs, u => reduce_scatter_sharded_grads_par(
             cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
         )? },
+        { mut opts => step_multi_opt_par(mut opts)? },
     )?
-    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_par(mut opts)? }?
 }
 
-// --- Multi-unit FSDP per-layer on-demand forward & training ---
+// --- Multi-unit FSDP per-layer forward & training with unit prefetch overlap ---
 
 priv fn fsdp_validate_unit_inputs(
     s: FsdpSession,
@@ -1120,6 +2225,7 @@ priv fn fsdp_validate_unit_targets(
     }
 }
 
+// Preserved signature for `cuda/training/gpu_trainer.blood` eval adapters.
 priv fn fsdp_unit_fwd_out_core(
     s: FsdpSession,
     unit: FsdpUnit,
@@ -1135,6 +2241,7 @@ priv fn fsdp_unit_fwd_out_core(
     run_read(handles, prefix, out_slot, unit.output_elems)?
 }
 
+// Preserved signature for `cuda/training/gpu_trainer.blood` eval adapters.
 priv fn fsdp_final_unit_loss_core(
     s: FsdpSession,
     unit: FsdpUnit,
@@ -1150,68 +2257,29 @@ priv fn fsdp_final_unit_loss_core(
     run_loss(handles, unit.fwd_prefix, loss_slot)?
 }
 
-priv fn fsdp_unit_bwd_core(
-    s: FsdpSession,
-    unit: FsdpUnit,
-    in_vecs: [Vec<f32>],
-    override_target: Option<[Vec<f32>]>,
-    override_grad_out: Option<[Vec<f32>]>,
-    need_grad_in: bool,
-    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
-    run_fwd: ([u64], u64) -> () fails E,
-    reduce_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
-) -> FsdpUnitBwdOut needs { Native } fails { Error, heme.Error, E } {
-    let has_params = !unit.param_nodes.is_empty()
-    let comm_buf = if has_params {
-        open_flat_collective_buf(s.path, s.devices, unit.shard_elems)?
-    } else {
-        FlatCollectiveBuf {
-            handles: [],
-            full_slot: 0,
-            shard_slot: 0,
-            full_recv_slot: 0,
-            shard_elems: 0,
-            full_elems: 0,
-        }
-    }
-    defer close_flat_collective_buf(comm_buf)
-    let gathered: Vec<f32> = if has_params {
-        allgather_sharded_params(
-            comm_buf, s.opts, unit.param_elems, unit.param_owner,
-            unit.param_opt_slot, unit.param_shard_offset,
-        )?
-    } else {
-        []
-    }
-    let handles = materialize(s, unit, gathered, .Some(in_vecs), override_target, override_grad_out)?
-    defer close_handles(handles)
-    run_fwd(handles, unit.plan.count)?
-    let grads: Vec<Vec<f32>> = if has_params {
-        reduce_grads(comm_buf, handles, unit)?
-    } else {
-        []
-    }
-    let aux_vals = fsdp_reduce_unit_aux(unit, handles)?
-    let grad_in: Vec<Vec<f32>> = []
-    if need_grad_in {
-        let .Some(gi_slot) = unit.grad_in_slot else { fail heme.Error.NoGradient }
-        for h in handles { grad_in.push(read_slot_vec(h, gi_slot, unit.input_elems)?) }
-    }
-    FsdpUnitBwdOut { grads, aux_vals, grad_in }
-}
-
-priv fn fsdp_forward_units_core(
-    s: FsdpSession,
+priv fn fsdp_forward_units_persistent(
+    mut s: FsdpSession,
     input_shards: [heme.Tensor],
-    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
     run_read: ([u64], u64, u64, u64) -> Vec<Vec<f32>> fails E,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error, E } {
     fsdp_validate_unit_inputs(s, input_shards)?
+    fsdp_prefetch_opts_from_cpu(mut s)?
     let cur = [sh.data().to_vec() for sh in input_shards]
     let n_units = s.units.len()
+    let next_work: Option<CollectiveWork> = .None
     for u in 0..n_units {
-        cur = fsdp_unit_fwd_out_core(
-            s, s.units[u], cur, s.units[u].output_prefix, materialize, run_read,
+        let .Some(out_slot) = s.units[u].output_slot else { fail Error.InvalidPlan }
+        fsdp_finish_unit_allgather_into_handles(s, s.units[u], move next_work)?
+        next_work = .None
+        fsdp_sync_unit_non_param_leaves(s, s.units[u], .Some(cur), .None, .None)?
+        // Overlap next unit's AllGather prefetch with unit `u`'s forward compute!
+        if s.fsdp_config.prefetch && u + 1 < n_units && !s.units[u + 1].param_nodes.is_empty() {
+            next_work = fsdp_launch_unit_allgather_async(s, s.units[u + 1])?
+            if next_work.is_some() { s.unit_prefetch_count += 1 }
+        }
+        s.handle_reuse_count += 1
+        cur = run_read(
+            s.units[u].unit_handles, s.units[u].output_prefix, out_slot, s.units[u].output_elems,
         )?
     }
     let out_shape = s.units[n_units - 1].output_shape.clone()
@@ -1220,18 +2288,15 @@ priv fn fsdp_forward_units_core(
     results
 }
 
-/// Runs multi-unit forward inference across `input_shards`: for each unit `u`, on-demand
-/// `flat_allgather`s unit `u`'s parameters, runs forward up to `output_prefix` (never reading
-/// stale targets), and IMMEDIATELY frees unit `u`'s device handles before unit `u + 1`.
+/// Runs multi-unit forward inference across `input_shards` using persistent `slot_alias_buf`
+/// unit handles and overlapped next-unit `AllGather` prefetching.
 pub fn FsdpSession.forward_units(
     mut s: FsdpSession,
     input_shards: [heme.Tensor],
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    fsdp_forward_units_core(
-        s, input_shards,
-        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles(fs, u, g, oi, ot, og)? },
-        { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? },
-    )?
+    fsdp_forward_units_persistent(mut s, input_shards) { hs, p, sl, n =>
+        fsdp_forward_read_seq(hs, p, sl, n)?
+    }?
 }
 
 /// Runs multi-unit forward inference concurrently across ranks per unit via `std.tasks.Tasks`.
@@ -1239,42 +2304,66 @@ pub fn FsdpSession.forward_units_parallel(
     mut s: FsdpSession,
     input_shards: [heme.Tensor],
 ) -> Vec<heme.Tensor> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    fsdp_forward_units_core(
-        s, input_shards,
-        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles_par(fs, u, g, oi, ot, og)? },
-        { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? },
-    )?
+    fsdp_forward_units_persistent(mut s, input_shards) { hs, p, sl, n =>
+        fsdp_forward_read_par(hs, p, sl, n)?
+    }?
 }
 
-priv fn fsdp_units_collect_core(
-    s: FsdpSession,
+priv fn fsdp_train_units_persistent(
+    mut s: FsdpSession,
     input_shards: [heme.Tensor],
     target_shards: [heme.Tensor],
-    materialize: (FsdpSession, FsdpUnit, [f32], Option<[Vec<f32>]>, Option<[Vec<f32>]>, Option<[Vec<f32>]>) -> Vec<u64> fails E,
     run_read: ([u64], u64, u64, u64) -> Vec<Vec<f32>> fails E,
     run_loss: ([u64], u64, u64) -> f32 fails E,
     run_fwd: ([u64], u64) -> () fails E,
-    reduce_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
-) -> FsdpStepCollect needs { Native } fails { Error, heme.Error, E } {
+    reduce_whole_grads: (FlatCollectiveBuf, [u64], FsdpUnit) -> Vec<Vec<f32>> fails E,
+    step_opts: (mut [SurrogateOpt]) -> () fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
     fsdp_validate_unit_inputs(s, input_shards)?
     fsdp_validate_unit_targets(s, target_shards)?
+    fsdp_prefetch_opts_from_cpu(mut s)?
     let n_units = s.units.len()
     let last = n_units - 1
     let target_vecs = [sh.data().to_vec() for sh in target_shards]
 
+    // 1. Forward pass (u = 0..U-1) with overlapped next-unit AllGather prefetch.
     let saved_inputs: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
     let cur = [sh.data().to_vec() for sh in input_shards]
+    let next_work: Option<CollectiveWork> = .None
     for u in 0..last {
+        let .Some(out_slot) = s.units[u].output_slot else { fail Error.InvalidPlan }
         saved_inputs.push(move cur)
-        cur = fsdp_unit_fwd_out_core(
-            s, s.units[u], saved_inputs[u], s.units[u].fwd_prefix, materialize, run_read,
+        fsdp_finish_unit_allgather_into_handles(s, s.units[u], move next_work)?
+        next_work = .None
+        fsdp_sync_unit_non_param_leaves(s, s.units[u], .Some(saved_inputs[u]), .None, .None)?
+        if s.fsdp_config.prefetch && !s.units[u + 1].param_nodes.is_empty() {
+            next_work = fsdp_launch_unit_allgather_async(s, s.units[u + 1])?
+            if next_work.is_some() { s.unit_prefetch_count += 1 }
+        }
+        s.handle_reuse_count += 1
+        cur = run_read(
+            s.units[u].unit_handles, s.units[u].fwd_prefix, out_slot, s.units[u].output_elems,
         )?
     }
     saved_inputs.push(move cur)
-    let mean_loss = fsdp_final_unit_loss_core(
-        s, s.units[last], saved_inputs[last], target_vecs, materialize, run_loss,
+    let .Some(loss_slot) = s.units[last].loss_slot else { fail Error.InvalidPlan }
+    fsdp_finish_unit_allgather_into_handles(s, s.units[last], move next_work)?
+    next_work = .None
+    fsdp_sync_unit_non_param_leaves(
+        s, s.units[last], .Some(saved_inputs[last]), .Some(target_vecs), .None,
     )?
+    s.handle_reuse_count += 1
+    let local_loss = run_loss(s.units[last].unit_handles, s.units[last].fwd_prefix, loss_slot)?
+    let mean_loss = if s.pg is .Some(pg) && !pg.is_local_group {
+        pg_allreduce_scalar(pg, local_loss, .Mean)?
+    } else {
+        local_loss
+    }
+    if !mean_loss.is_finite() { fail Error.NonFinite }
 
+    // 2. Reverse-order backward pass (u = U-1..0) with overlapped prev-unit AllGather prefetch.
+    let direct_dev = fsdp_can_use_direct_device_step(s)
+    let all_direct_ok = direct_dev
     let unit_grads: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
     let unit_aux: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
     for _ in 0..n_units {
@@ -1284,54 +2373,112 @@ priv fn fsdp_units_collect_core(
     let grad_act: Vec<Vec<f32>> = []
     for rev in 0..n_units {
         let u = last - rev
-        let out = if u == last {
-            fsdp_unit_bwd_core(
-                s, s.units[u], saved_inputs[u], .Some(target_vecs), .None, u > 0,
-                materialize, run_fwd, reduce_grads,
+        // Unit `last` already has its gathered weights loaded from forward above!
+        if rev > 0 {
+            fsdp_finish_unit_allgather_into_handles(s, s.units[u], move next_work)?
+            next_work = .None
+        }
+        if u == last {
+            fsdp_sync_unit_non_param_leaves(
+                s, s.units[u], .Some(saved_inputs[u]), .Some(target_vecs), .None,
             )?
         } else {
-            fsdp_unit_bwd_core(
-                s, s.units[u], saved_inputs[u], .None, .Some(grad_act), u > 0,
-                materialize, run_fwd, reduce_grads,
+            fsdp_sync_unit_non_param_leaves(
+                s, s.units[u], .Some(saved_inputs[u]), .None, .Some(grad_act),
             )?
         }
-        unit_grads[u] = move out.grads
-        unit_aux[u] = move out.aux_vals
-        if u > 0 { grad_act = move out.grad_in }
+        // Prefetch unit `u - 1`'s weights asynchronously while unit `u` executes backward!
+        if s.fsdp_config.prefetch && u > 0 && !s.units[u - 1].param_nodes.is_empty() {
+            next_work = fsdp_launch_unit_allgather_async(s, s.units[u - 1])?
+            if next_work.is_some() { s.unit_prefetch_count += 1 }
+        }
+        s.handle_reuse_count += 1
+        run_fwd(s.units[u].unit_handles, s.units[u].plan.count)?
+
+        if !s.units[u].param_nodes.is_empty() {
+            if all_direct_ok {
+                let ok_u = if s.units[u].is_flat_param {
+                    fsdp_reduce_scatter_flat_grads_device(s, s.units[u])?
+                } else {
+                    reduce_scatter_sharded_grads_device(
+                        s.units[u].comm_buf, s.units[u].packer, s.units[u].unit_handles,
+                        s.units[u].grad_slots, s.opts, s.units[u].param_elems,
+                        s.units[u].param_owner, s.units[u].grad_opt_slot,
+                        s.units[u].param_shard_offset, fsdp_ranked_self(s),
+                    )?
+                }
+                if !ok_u { all_direct_ok = false }
+            }
+            if !all_direct_ok {
+                unit_grads[u] = if s.units[u].is_flat_param {
+                    fsdp_reduce_scatter_flat_grads_host(s, s.units[u])?
+                } else {
+                    reduce_whole_grads(s.units[u].comm_buf, s.units[u].unit_handles, s.units[u])?
+                }
+            }
+        }
+        unit_aux[u] = fsdp_reduce_unit_aux(s, s.units[u], s.units[u].unit_handles)?
+        if u > 0 {
+            let .Some(gi_slot) = s.units[u].grad_in_slot else { fail heme.Error.NoGradient }
+            let next_ga: Vec<Vec<f32>> = Vec.with_capacity(s.units[u].unit_handles.len())
+            for h in s.units[u].unit_handles {
+                next_ga.push(read_slot_vec(h, gi_slot, s.units[u].input_elems)?)
+            }
+            grad_act = move next_ga
+        }
+    }
+
+    let unit_next_rngs: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
+    for u in 0..n_units { unit_next_rngs.push(fsdp_compute_next_rngs(s.units[u])?) }
+
+    if all_direct_ok {
+        if fsdp_is_ranked(s) {
+            fsdp_step_ranked_opt(mut s)?
+        } else {
+            step_opts(mut s.opts.view_of_mut())?
+        }
+        fsdp_commit_aux_and_rng(mut s, move unit_aux, move unit_next_rngs)
+        fsdp_offload_opts_to_cpu(mut s)?
+        return mean_loss
     }
 
     let all_grads: Vec<Vec<f32>> = []
     for ug in move unit_grads {
         for gvec in move ug { all_grads.push(move gvec) }
     }
-    let unit_next_rngs: Vec<Vec<Vec<f32>>> = Vec.with_capacity(n_units)
-    for u in 0..n_units { unit_next_rngs.push(fsdp_compute_next_rngs(s.units[u])?) }
-    FsdpStepCollect { mean_loss, all_grads, unit_aux, unit_next_rngs }
+    let collected = FsdpStepCollect { mean_loss, all_grads, unit_aux, unit_next_rngs }
+    let .Some((u_aux, u_rng)) = fsdp_stage_and_check_accum(mut s, move collected)? else {
+        return mean_loss
+    }
+    if fsdp_is_ranked(s) {
+        fsdp_step_ranked_opt(mut s)?
+    } else {
+        step_opts(mut s.opts.view_of_mut())?
+    }
+    host_accum_reset(mut s.accum)
+    fsdp_commit_aux_and_rng(mut s, move u_aux, move u_rng)
+    fsdp_offload_opts_to_cpu(mut s)?
+    mean_loss
 }
 
-/// Runs one multi-unit FSDP training step:
-/// 1. Forward pass (`u = 0..U-1`): on-demand `flat_allgather` unit `u` -> run forward -> cache
-///    ONLY boundary activations -> IMMEDIATELY free unit `u`'s full-parameter device handles.
-/// 2. Backward pass (`u = U-1..0`): on-demand `flat_allgather` unit `u` -> run VJP/backward ->
-///    `flat_reduce_scatter(..., .Mean)` gradients to owning ranks -> IMMEDIATELY free unit `u`'s
-///    full-parameter device handles.
-/// 3. Atomic sharded per-rank optimizer step across all ranks (with `NonFinite` rollback!).
+/// Runs one multi-unit FSDP training step using persistent `slot_alias_buf` unit handles,
+/// overlapped unit `AllGather` prefetching, device-resident `ReduceScatter`, atomic sharded
+/// optimizer step, and optional CPU offloading.
 pub fn FsdpSession.train_step_units(
     mut s: FsdpSession,
     input_shards: [heme.Tensor],
     target_shards: [heme.Tensor],
 ) -> f32 needs { Native } fails { Error, heme.Error } {
-    let collected = fsdp_units_collect_core(
-        s, input_shards, target_shards,
-        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles(fs, u, g, oi, ot, og)? },
+    fsdp_train_units_persistent(
+        mut s, input_shards, target_shards,
         { hs, p, sl, n => fsdp_forward_read_seq(hs, p, sl, n)? },
         { hs, p, ls => seq_forward_mean_loss(hs, p, ls)? },
         { hs, c => for h in hs { check_status(Native.forward(h, c))? } },
         { cb, hs, u => reduce_scatter_sharded_grads(
             cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
         )? },
+        { mut opts => step_multi_opt_seq(mut opts)? },
     )?
-    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_seq(mut opts)? }?
 }
 
 /// Runs one multi-unit FSDP training step executing each unit's per-rank forward/backward AND
@@ -1341,23 +2488,54 @@ pub fn FsdpSession.train_step_units_parallel(
     input_shards: [heme.Tensor],
     target_shards: [heme.Tensor],
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    let collected = fsdp_units_collect_core(
-        s, input_shards, target_shards,
-        { fs, u, g, oi, ot, og => fsdp_materialize_unit_handles_par(fs, u, g, oi, ot, og)? },
+    fsdp_train_units_persistent(
+        mut s, input_shards, target_shards,
         { hs, p, sl, n => fsdp_forward_read_par(hs, p, sl, n)? },
         { hs, p, ls => par_forward_mean_loss(hs, p, ls)? },
         { hs, c => for rc in dist_par_forward_only(hs, c) { check_status(rc)? } },
         { cb, hs, u => reduce_scatter_sharded_grads_par(
             cb, hs, u.grad_slots, u.param_elems, u.param_owner, u.param_shard_offset,
         )? },
+        { mut opts => step_multi_opt_par(mut opts)? },
     )?
-    fsdp_finish_train(mut s, move collected) { mut opts => step_multi_opt_par(mut opts)? }?
 }
 
 // --- Parameter reading and full-model host reconstruction (`download` / `download_units`) ---
 
+priv fn fsdp_read_flat_param_tensor(
+    s: FsdpSession,
+    unit: FsdpUnit,
+    param_idx: u64,
+    shape: [u64],
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    let base = unit.param_flat_offset[param_idx]
+    let len = unit.param_elems[param_idx]
+    if fsdp_is_ranked(s) {
+        let gathered = fsdp_allgather_unit_params_host(s, unit)?
+        return heme.Tensor.from_vec(shape, gathered.view_of()[base..base + len].to_vec())?
+    }
+    let sh = unit.shard_elems
+    let out = Vec.filled(len, 0.0f32)
+    for r in 0..s.world {
+        let r_lo = r * sh
+        let r_hi = r_lo + sh
+        let p_lo = base
+        let p_hi = base + len
+        if p_hi <= r_lo || p_lo >= r_hi { continue }
+        let ov_lo = if p_lo > r_lo { p_lo } else { r_lo }
+        let ov_hi = if p_hi < r_hi { p_hi } else { r_hi }
+        let shard = read_slot_vec(s.opts[r].handle, unit.flat_param_opt_slots[r], sh)?
+        let _ = std.slice.copy_from(
+            mut out.slice_mut(ov_lo - p_lo, ov_hi - p_lo),
+            shard.view_of()[ov_lo - r_lo..ov_hi - r_lo],
+        )
+    }
+    heme.Tensor.from_vec(shape, move out)?
+}
+
 /// Reconstructs a parameter (or persistent model buffer / RNG counter) from unit `unit_idx`
-/// by reading directly from its owning rank's sharded device state.
+/// by reading directly from its owning rank(s)' sharded device state (supports both `WholeParam`
+/// and intra-tensor `FlatParam` sharding, plus typed leaves).
 pub fn FsdpSession.read_unit_param(
     s: FsdpSession,
     unit_idx: u64,
@@ -1372,6 +2550,16 @@ pub fn FsdpSession.read_unit_param(
     let idx = unit.slot_index[s_id]
     let shape = plan_shape(unit.plan, step)
     if kind == FSDP_SLOT_PARAM {
+        if unit.is_flat_param {
+            return fsdp_read_flat_param_tensor(s, unit, idx, shape)?
+        }
+        if fsdp_is_ranked(s) {
+            let gathered = fsdp_allgather_unit_params_host(s, unit)?
+            let base = unit.param_owner[idx] * unit.shard_elems + unit.param_shard_offset[idx]
+            return heme.Tensor.from_vec(
+                shape, gathered.view_of()[base..base + step.numel].to_vec(),
+            )?
+        }
         let owner = unit.param_owner[idx]
         return read_slot_tensor_with_elems(
             s.opts[owner].handle, unit.param_opt_slot[idx], shape, step.numel,
@@ -1399,7 +2587,7 @@ pub fn FsdpSession.read_unit_param(
     fail heme.Error.NotEvaluated
 }
 
-/// Reconstructs a full parameter (or model buffer) directly from its owning rank in whole-graph
+/// Reconstructs a full parameter (or model buffer) directly from its owning rank(s) in whole-graph
 /// FSDP mode.
 pub fn FsdpSession.read_param(
     s: FsdpSession,

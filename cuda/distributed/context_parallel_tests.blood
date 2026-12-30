@@ -181,3 +181,216 @@ test "RingAttentionSession handles chunk_len = 1, large logits stability, buffer
         cuda_assert_close(ring_neg.forward(q_pos, k_neg, v_neg, .Causal)?, ref_neg_causal, 0.0001)
     }
 }
+
+priv fn cp_cpu_masked_gqa_fwd_bwd(
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    grad_out: heme.Tensor,
+    bias_opt: Option<heme.Tensor>,
+    causal: bool,
+) -> (heme.Tensor, heme.Tensor, heme.Tensor, heme.Tensor) fails { heme.Error } {
+    let g = heme.Graph.new()
+    let gq = g.parameter(q.clone())
+    let gk = g.parameter(k.clone())
+    let gv = g.parameter(v.clone())
+    let hq = q.shape()[1]
+    let hkv = k.shape()[1]
+    let dh = q.shape()[3]
+    let group_sz = hq / hkv
+    let ke = if group_sz > 1 { g.repeat_interleave(gk, group_sz, 1)? } else { gk }
+    let ve = if group_sz > 1 { g.repeat_interleave(gv, group_sz, 1)? } else { gv }
+
+    let out = if bias_opt is .Some(bias_t) {
+        let scale = 1.0f32 / dh.to_f32().sqrt()
+        let scores = g.mul(g.matmul(gq, g.permute(ke, [0, 1, 3, 2])?)?, g.scalar(scale))?
+        let masked = g.add(scores, g.data(bias_t.clone()))?
+        let probs = g.softmax(masked, 3)?
+        g.matmul(probs, ve)?
+    } else {
+        g.attention(gq, ke, ve, if causal { .Causal } else { .Full })?
+    }
+    let obj = g.sum(g.mul(out, g.data(grad_out.clone()))?)?
+    g.forward()?
+    let y = g.read(out)?.to_owned()
+    let vjp = g.backward(obj)?
+    g.forward()?
+    (
+        y,
+        g.read(vjp.get(gq)?)?.to_owned(),
+        g.read(vjp.get(gk)?)?.to_owned(),
+        g.read(vjp.get(gv)?)?.to_owned(),
+    )
+}
+
+test "RingAttentionSession GQA, tiled FlashAttention, SlidingWindow, Custom mask, and backward match CPU" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // B=2, Hq=4, Hkv=2 (GQA!), T=8 across W=2 (chunk_len=4), tiled FlashAttention (tile_q=2, tile_kv=2).
+        let q = cp_test_tensor([2, 4, 8, 4], 0.22, 1)?
+        let k = cp_test_tensor([2, 2, 8, 4], 0.21, 5)?
+        let v = cp_test_tensor([2, 2, 8, 4], 0.19, 9)?
+        let dy = cp_test_tensor([2, 4, 8, 4], 0.18, 13)?
+
+        let cfg = RingAttentionConfig {
+            batch: 2,
+            num_heads: 4,
+            num_kv_heads: 2,
+            seq_len: 8,
+            head_dim: 4,
+            tile_q: 2,
+            tile_kv: 2,
+        }
+        let ring = RingAttentionSession.open_with_config(cfg, ref_path, [0, 1], SessionOptions {})?
+        defer RingAttentionSession.close(move ring)
+        assert ring.num_heads() == 4 && ring.num_kv_heads() == 2
+        let (tq, tkv) = ring.tile_sizes()
+        assert tq == 2 && tkv == 2
+
+        // 1. Causal GQA tiled forward + backward + backward_parallel.
+        let (y_c, dq_c, dk_c, dv_c) = cp_cpu_masked_gqa_fwd_bwd(q, k, v, dy, .None, true)?
+        let (got_y_c, got_lse_c) = ring.forward_with_lse(q, k, v, .Causal)?
+        assert got_lse_c.shape().eq([2, 4, 8, 1])
+        cuda_assert_close(got_y_c, y_c, 0.0002)
+        let bwd_c = ring.backward_masked(q, k, v, dy, .Causal)?
+        cuda_assert_close(bwd_c.dq, dq_c, 0.0003)
+        cuda_assert_close(bwd_c.dk, dk_c, 0.0003)
+        cuda_assert_close(bwd_c.dv, dv_c, 0.0003)
+
+        let bwd_par = ring.backward_parallel(q, k, v, dy, .Causal)?
+        cuda_assert_close(bwd_par.dq, dq_c, 0.0003)
+        cuda_assert_close(bwd_par.dk, dk_c, 0.0003)
+        cuda_assert_close(bwd_par.dv, dv_c, 0.0003)
+
+        // 2. Causal SlidingWindow(window_size=3) forward + backward.
+        let sw_bias = Vec.filled(64, -1.0e9f32)
+        for qi in 0..8 {
+            for kj in 0..8 {
+                if kj <= qi && qi - kj < 3 { sw_bias[qi * 8 + kj] = 0.0 }
+            }
+        }
+        let sw_t = heme.Tensor.from_vec([1, 1, 8, 8], move sw_bias)?
+        let (y_sw, dq_sw, dk_sw, dv_sw) = cp_cpu_masked_gqa_fwd_bwd(q, k, v, dy, .Some(sw_t), false)?
+        let sw_mask = RingAttentionMask.SlidingWindow { window_size: 3, causal: true }
+        cuda_assert_close(ring.forward_masked(q, k, v, sw_mask)?, y_sw, 0.0002)
+        let bwd_sw = ring.backward_masked(q, k, v, dy, sw_mask)?
+        cuda_assert_close(bwd_sw.dq, dq_sw, 0.0003)
+        cuda_assert_close(bwd_sw.dk, dk_sw, 0.0003)
+        cuda_assert_close(bwd_sw.dv, dv_sw, 0.0003)
+
+        // 3. Custom additive mask forward + backward.
+        let custom_vals = Vec.from_fn(64) { i => ((i % 7).to_f32() - 3.0) * 0.15 }
+        let custom_t = heme.Tensor.from_vec([8, 8], move custom_vals)?
+        let custom_4d = custom_t.clone().reshape([1, 1, 8, 8])?
+        let (y_cm, dq_cm, dk_cm, dv_cm) = cp_cpu_masked_gqa_fwd_bwd(q, k, v, dy, .Some(custom_4d), false)?
+        let cm_mask = RingAttentionMask.Custom(custom_t)
+        cuda_assert_close(ring.forward_masked(q, k, v, cm_mask)?, y_cm, 0.0002)
+        let bwd_cm = ring.backward_masked(q, k, v, dy, cm_mask)?
+        cuda_assert_close(bwd_cm.dq, dq_cm, 0.0003)
+        cuda_assert_close(bwd_cm.dk, dk_cm, 0.0003)
+        cuda_assert_close(bwd_cm.dv, dv_cm, 0.0003)
+    }
+}
+
+priv fn run_ranked_ring_worker(
+    ref_path: str,
+    rank: i32,
+    shared_id: [u8],
+    q_sh: heme.Tensor,
+    k_sh: heme.Tensor,
+    v_sh: heme.Tensor,
+) -> Vec<f32> needs { Native } fails { Error } {
+    try {
+        let pg = ProcessGroup.bootstrap(rank, 2, rank, ref_path) { _r, _w, _id =>
+            shared_id.to_vec()
+        }?
+        let cfg = RingAttentionConfig {
+            batch: 1, num_heads: 4, num_kv_heads: 2, seq_len: 8, head_dim: 4, tile_q: 2, tile_kv: 2,
+        }
+        let ring = RingAttentionSession.open_with_pg(cfg, move pg, SessionOptions {})?
+        defer RingAttentionSession.close(move ring)
+        assert ring.is_multi_node() && ring.rank() == rank.to_u64()
+        let out_sh = ring.forward_sharded([q_sh.clone()], [k_sh.clone()], [v_sh.clone()], .Causal)?
+        out_sh[0].data().to_vec()
+    } catch {
+        _ => fail Error.Runtime(96)
+    }
+}
+
+test "RingAttentionSession trainable Q/K/V/O train_step and ranked open_with_pg match CPU" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. Trainable Ring Attention (GQA: D=8, Hq=4, Hkv=2, Dh=2, T=8 across W=2).
+        let x = cp_test_tensor([2, 8, 8], 0.2, 2)?
+        let target = cp_test_tensor([2, 8, 8], 0.15, 7)?
+        let wq = cp_test_tensor([8, 8], 0.18, 3)?
+        let wk = cp_test_tensor([8, 4], 0.18, 5)?
+        let wv = cp_test_tensor([8, 4], 0.18, 9)?
+        let wo = cp_test_tensor([8, 8], 0.18, 11)?
+        let opt = heme.Optimizer.Adam { lr: 0.04 }
+
+        let g = heme.Graph.new()
+        let gx = g.input(x.clone())
+        let gy_t = g.data(target.clone())
+        let gwq = g.parameter(wq.clone())
+        let gwk = g.parameter(wk.clone())
+        let gwv = g.parameter(wv.clone())
+        let gwo = g.parameter(wo.clone())
+        let qn = g.permute(g.reshape(g.matmul(gx, gwq)?, [2, 8, 4, 2])?, [0, 2, 1, 3])?
+        let kn = g.repeat_interleave(
+            g.permute(g.reshape(g.matmul(gx, gwk)?, [2, 8, 2, 2])?, [0, 2, 1, 3])?, 2, 1,
+        )?
+        let vn = g.repeat_interleave(
+            g.permute(g.reshape(g.matmul(gx, gwv)?, [2, 8, 2, 2])?, [0, 2, 1, 3])?, 2, 1,
+        )?
+        let ctx = g.attention(qn, kn, vn, .Causal)?
+        let out = g.matmul(g.reshape(g.permute(ctx, [0, 2, 1, 3])?, [2, 8, 8])?, gwo)?
+        let loss_c = g.mse(out, gy_t)?
+        g.minimize(loss_c, opt)?
+
+        let cfg = RingAttentionConfig {
+            batch: 2, num_heads: 4, num_kv_heads: 2, seq_len: 8, head_dim: 2, tile_q: 2, tile_kv: 2,
+        }
+        let ring = RingAttentionSession.open_trainable(
+            cfg, wq, wk, wv, wo, opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer RingAttentionSession.close(move ring)
+
+        for _ in 0..3 {
+            let lc = g.train_step()?
+            let lr = ring.train_step(x, target, .Causal)?
+            assert (lc - lr).abs() < 0.0003
+        }
+        let rw = ring.reconstruct_weights()?
+        cuda_assert_close(rw.wq, g.read(gwq)?.to_owned(), 0.0004)
+        cuda_assert_close(rw.wk, g.read(gwk)?.to_owned(), 0.0004)
+        cuda_assert_close(rw.wv, g.read(gwv)?.to_owned(), 0.0004)
+        cuda_assert_close(rw.wo, g.read(gwo)?.to_owned(), 0.0004)
+
+        // 2. Ranked multi-node RingAttentionSession.open_with_pg across 2 concurrent threads.
+        if std.tasks.Tasks.width() >= 2 {
+            let q = cp_test_tensor([1, 4, 8, 4], 0.2, 4)?
+            let k = cp_test_tensor([1, 2, 8, 4], 0.2, 8)?
+            let v = cp_test_tensor([1, 2, 8, 4], 0.2, 12)?
+            let (ref_y, _, _, _) = cp_cpu_masked_gqa_fwd_bwd(q, k, v, q, .None, true)?
+            let q_sh = q.chunk(2, 2)?
+            let k_sh = k.chunk(2, 2)?
+            let v_sh = v.chunk(2, 2)?
+            let exp_sh = ref_y.chunk(2, 2)?
+
+            let cid = CommId.generate(ref_path)?.as_bytes().to_vec()
+            let results: Vec<Result<Vec<f32>, Error>> = Vec.filled(2, .Err(.Runtime(0)))
+            std.tasks.par_for_chunks_mut(mut results.view_of_mut(), 1) { r, mut slot =>
+                slot[0] = try run_ranked_ring_worker(
+                    ref_path, r.to_i32(), cid, q_sh[r], k_sh[r], v_sh[r],
+                )
+            }
+            cuda_assert_close(heme.Tensor.new([1, 4, 4, 4], results[0].clone()?)?, exp_sh[0], 0.0002)
+            cuda_assert_close(heme.Tensor.new([1, 4, 4, 4], results[1].clone()?)?, exp_sh[1], 0.0002)
+        }
+    }
+}

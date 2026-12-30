@@ -507,3 +507,379 @@ test "TensorParallelSession with SequenceParallelNorm and residual Transformer F
         cuda_assert_close(sc_rms, g_rms.read(rms.scale)?.to_owned(), 0.0002)
     }
 }
+
+test "TensorParallelSession train_step_parallel, open_with_pg, and device-side SequenceParallelNorm match CPU" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. SequenceParallelNorm device-side permute & open_with_pg.
+        let scale = heme.Tensor.new([4], [1.1, 0.9, 1.2, 0.8])?
+        let pg_sp = ProcessGroup.local(ref_path, [0, 1])?
+        let sp = SequenceParallelNorm.open_with_pg(
+            2, 4, 4, .RmsNorm, 1.0e-5, scale, .None, move pg_sp, SessionOptions {},
+        )?
+        defer SequenceParallelNorm.close(move sp)
+        assert sp.uses_device_permute() && sp.local_seq_len() == 2
+
+        let x_sp = tp_test_tensor([2, 4, 4], 0.25, 0.05)?
+        let g_sp = heme.Graph.new()
+        let gx_sp = g_sp.input(x_sp.clone())
+        let rms_sp = heme.RMSNorm.new(mut g_sp, 4, 1.0e-5)?
+        g_sp.assign(rms_sp.scale, scale.clone())?
+        let gy_sp = rms_sp.forward(mut g_sp, gx_sp)?
+        g_sp.forward()?
+        cuda_assert_close(sp.forward(x_sp)?, g_sp.read(gy_sp)?.to_owned(), 0.0001)
+
+        // 2. TensorParallelSession.open_with_pg + forward_parallel + train_step_parallel.
+        let x = tp_test_tensor([2, 4, 6], 0.2, 0.02)?
+        let target = tp_test_tensor([2, 4, 6], 0.15, -0.05)?
+        let w1 = tp_test_tensor([6, 8], 0.18, 0.03)?
+        let w2 = tp_test_tensor([8, 6], 0.18, -0.02)?
+
+        let g_cpu = heme.Graph.new()
+        let xc = g_cpu.input(x.clone())
+        let yc = g_cpu.data(target.clone())
+        let w1c = g_cpu.parameter(w1.clone())
+        let w2c = g_cpu.parameter(w2.clone())
+        let outc = g_cpu.add(g_cpu.matmul(g_cpu.silu(g_cpu.matmul(xc, w1c)?)?, w2c)?, xc)?
+        let lc = g_cpu.mse(outc, yc)?
+        g_cpu.minimize(lc, .Adam { lr: 0.05 })?
+
+        let pg_tp = ProcessGroup.local(ref_path, [0, 1])?
+        let tp = TensorParallelSession.open_with_pg(
+            [2, 4, 6], w1, .None, w2, .None, .None, .None,
+            TpMlpConfig { activation: .Silu, norm: .None, residual: true },
+            .Adam { lr: 0.05 }, heme.TrainConfig {},
+            move pg_tp, SessionOptions {},
+        )?
+        defer TensorParallelSession.close(move tp)
+
+        g_cpu.forward()?
+        cuda_assert_close(tp.forward_parallel(x)?, g_cpu.read(outc)?.to_owned(), 0.0001)
+        for _ in 0..3 {
+            let l_c = g_cpu.train_step()?
+            let l_t = tp.train_step_parallel(x, target)?
+            assert (l_c - l_t).abs() < 0.0002
+        }
+        let ws = tp.reconstruct_weights()?
+        cuda_assert_close(ws.w1, g_cpu.read(w1c)?.to_owned(), 0.0002)
+        cuda_assert_close(ws.w2, g_cpu.read(w2c)?.to_owned(), 0.0002)
+    }
+}
+
+priv fn cpu_gqa_rope_attn_node(
+    mut g: heme.Graph,
+    x: heme.Node,
+    wq: heme.Node,
+    wk: heme.Node,
+    wv: heme.Node,
+    wo: heme.Node,
+    bo: Option<heme.Node>,
+    batch: u64,
+    seq_len: u64,
+    num_heads: u64,
+    num_kv_heads: u64,
+    head_dim: u64,
+    mask: heme.AttentionMask,
+    rope_theta: Option<f32>,
+) -> heme.Node fails { heme.Error } {
+    let q_lin = g.matmul(x, wq)?
+    let k_lin = g.matmul(x, wk)?
+    let v_lin = g.matmul(x, wv)?
+    let q = g.permute(g.reshape(q_lin, [batch, seq_len, num_heads, head_dim])?, [0, 2, 1, 3])?
+    let k = g.permute(g.reshape(k_lin, [batch, seq_len, num_kv_heads, head_dim])?, [0, 2, 1, 3])?
+    let v = g.permute(g.reshape(v_lin, [batch, seq_len, num_kv_heads, head_dim])?, [0, 2, 1, 3])?
+    let (q_r, k_r) = if rope_theta is .Some(theta) {
+        let rc = heme.RotaryCache.new(seq_len, head_dim, theta)?
+        (heme.apply_rope(mut g, q, rc, 0)?, heme.apply_rope(mut g, k, rc, 0)?)
+    } else {
+        (q, k)
+    }
+    let group_sz = num_heads / num_kv_heads
+    let k_eff = if group_sz > 1 { g.repeat_interleave(k_r, group_sz, 1)? } else { k_r }
+    let v_eff = if group_sz > 1 { g.repeat_interleave(v, group_sz, 1)? } else { v }
+    let ctx = g.attention(q_r, k_eff, v_eff, mask)?
+    let flat = g.reshape(g.permute(ctx, [0, 2, 1, 3])?, [batch, seq_len, num_heads * head_dim])?
+    let out = g.matmul(flat, wo)?
+    if bo is .Some(b) { g.add(out, b)? } else { out }
+}
+
+test "TensorParallelAttention GQA + RoPE + SequenceParallel pre-norm forward/backward matches CPU" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // B=2, S=4, D=8, Hq=4, Hkv=2, Dh=2 across W=2 ranks (each rank holds 2 Q heads, 1 KV head).
+        let x = tp_test_tensor([2, 4, 8], 0.12, 0.05)?
+        let grad_out = tp_test_tensor([2, 4, 8], 0.11, -0.04)?
+        let wq = tp_test_tensor([8, 8], 0.10, 0.02)?
+        let wk = tp_test_tensor([8, 4], 0.10, -0.03)?
+        let wv = tp_test_tensor([8, 4], 0.10, 0.04)?
+        let wo = tp_test_tensor([8, 8], 0.10, -0.02)?
+        let bo = tp_test_tensor([8], 0.08, 0.01)?
+        let norm_sc = heme.Tensor.new([8], [1.0, 0.9, 1.1, 0.95, 1.05, 0.85, 1.15, 1.0])?
+
+        let cfg = TpAttentionConfig {
+            batch: 2,
+            seq_len: 4,
+            dim: 8,
+            num_heads: 4,
+            num_kv_heads: 2,
+            mask: .Causal,
+            rope_theta: .Some(10000.0),
+            norm: .Some(.RmsNorm),
+            norm_epsilon: 1.0e-5,
+            use_sequence_parallel: true,
+            residual: true,
+        }
+
+        // CPU reference.
+        let g = heme.Graph.new()
+        let gx = g.parameter(x.clone())
+        let rms = heme.RMSNorm.new(mut g, 8, 1.0e-5)?
+        g.assign(rms.scale, norm_sc.clone())?
+        let gwq = g.parameter(wq.clone())
+        let gwk = g.parameter(wk.clone())
+        let gwv = g.parameter(wv.clone())
+        let gwo = g.parameter(wo.clone())
+        let gbo = g.parameter(bo.clone())
+        let xn = rms.forward(mut g, gx)?
+        let attn_out = cpu_gqa_rope_attn_node(
+            mut g, xn, gwq, gwk, gwv, gwo, .Some(gbo), 2, 4, 4, 2, 2, .Causal, .Some(10000.0),
+        )?
+        let gy = g.add(attn_out, gx)?
+        let g_dy = g.data(grad_out.clone())
+        let g_obj = g.sum(g.mul(gy, g_dy)?)?
+        g.forward()?
+        let exp_y = g.read(gy)?.to_owned()
+        let vjp = g.backward(g_obj)?
+        g.forward()?
+
+        let tp_attn = TensorParallelAttention.open(
+            cfg, wq, wk, wv, wo, .Some(bo), .Some(norm_sc), .None,
+            ref_path, [0, 1], SessionOptions {},
+        )?
+        defer TensorParallelAttention.close(move tp_attn)
+        assert tp_attn.local_num_heads() == 2 && tp_attn.local_num_kv_heads() == 1
+
+        cuda_assert_close(tp_attn.forward(x)?, exp_y, 0.0002)
+        cuda_assert_close(tp_attn.forward_parallel(x)?, exp_y, 0.0002)
+
+        let grads = tp_attn.backward(x, grad_out)?
+        cuda_assert_close(grads.dx, g.read(vjp.get(gx)?)?.to_owned(), 0.0002)
+        cuda_assert_close(grads.dwq, g.read(vjp.get(gwq)?)?.to_owned(), 0.0002)
+        cuda_assert_close(grads.dwk, g.read(vjp.get(gwk)?)?.to_owned(), 0.0002)
+        cuda_assert_close(grads.dwv, g.read(vjp.get(gwv)?)?.to_owned(), 0.0002)
+        cuda_assert_close(grads.dwo, g.read(vjp.get(gwo)?)?.to_owned(), 0.0002)
+        let .Some(dbo) = grads.dbo else { assert false }
+        cuda_assert_close(dbo, g.read(vjp.get(gbo)?)?.to_owned(), 0.0002)
+        let .Some(dsc) = grads.d_norm_scale else { assert false }
+        cuda_assert_close(dsc, g.read(vjp.get(rms.scale)?)?.to_owned(), 0.0002)
+
+        let rw = tp_attn.reconstruct_weights()?
+        cuda_assert_close(rw.wq, wq, 0.00001)
+        cuda_assert_close(rw.wk, wk, 0.00001)
+        cuda_assert_close(rw.wo, wo, 0.00001)
+    }
+}
+
+test "VocabParallelEmbedding, VocabParallelLmHead, and vocab_parallel_cross_entropy match CPU across 2 and 4 devices" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. VocabParallelEmbedding (V=16, D=6, B=2, S=3) across 4 devices (4 tokens/rank).
+        let tokens: Vec<u64> = [0, 5, 15, 7, 12, 3]
+        let emb_w = tp_test_tensor([16, 6], 0.12, 0.04)?
+        let grad_emb_out = tp_test_tensor([2, 3, 6], 0.11, -0.03)?
+
+        let g_emb = heme.Graph.new()
+        let tok_idx = heme.IndexTensor.new([2, 3], [0i64, 5i64, 15i64, 7i64, 12i64, 3i64])?
+        let gt_in = g_emb.index_input(tok_idx)?
+        let gw_emb = g_emb.parameter(emb_w.clone())
+        let gy_emb = g_emb.index_select(gw_emb, gt_in, 0)?
+        let g_dy_emb = g_emb.data(grad_emb_out.clone())
+        let g_obj_emb = g_emb.sum(g_emb.mul(gy_emb, g_dy_emb)?)?
+        g_emb.forward()?
+        let exp_emb_y = g_emb.read(gy_emb)?.to_owned()
+        let emb_vjp = g_emb.backward(g_obj_emb)?
+        g_emb.forward()?
+        let exp_emb_dw = g_emb.read(emb_vjp.get(gw_emb)?)?.to_owned()
+
+        let vpe = VocabParallelEmbedding.open(2, 3, emb_w, ref_path, [0, 1, 2, 3], SessionOptions {})?
+        defer VocabParallelEmbedding.close(move vpe)
+        assert vpe.vocab_size() == 16 && vpe.local_vocab_size() == 4
+        cuda_assert_close(vpe.forward(tokens)?, exp_emb_y, 0.0001)
+        cuda_assert_close(vpe.backward(tokens, grad_emb_out)?, exp_emb_dw, 0.0001)
+        cuda_assert_close(vpe.reconstruct_weight()?, emb_w, 0.00001)
+
+        // 2. VocabParallelLmHead + exact 2-collective Megatron parallel cross-entropy (V=16, D=6).
+        let hidden = tp_test_tensor([2, 3, 6], 0.14, 0.02)?
+        let lm_w = tp_test_tensor([6, 16], 0.11, -0.03)?
+        let lm_b = tp_test_tensor([16], 0.09, 0.05)?
+        let targets: Vec<u64> = [14, 2, 9, 0, 15, 6]
+
+        let g_lm = heme.Graph.new()
+        let gx_lm = g_lm.parameter(hidden.clone())
+        let gw_lm = g_lm.parameter(lm_w.clone())
+        let gb_lm = g_lm.parameter(lm_b.clone())
+        let logits_cpu = g_lm.add(g_lm.matmul(gx_lm, gw_lm)?, gb_lm)?
+        let logits_2d = g_lm.reshape(logits_cpu, [6, 16])?
+        let tgt_1d = heme.IndexTensor.new([6], [14i64, 2i64, 9i64, 0i64, 15i64, 6i64])?
+        let g_tgt = g_lm.index_input(tgt_1d)?
+        let loss_cpu_node = g_lm.cross_entropy_indices(logits_2d, g_tgt, heme.CrossEntropyOptions {})?
+        g_lm.forward()?
+        let exp_logits = g_lm.read(logits_cpu)?.to_owned()
+        let exp_ce_loss = g_lm.read(loss_cpu_node)?.data()[0]
+        let lm_vjp = g_lm.backward(loss_cpu_node)?
+        g_lm.forward()?
+
+        let lm_head = VocabParallelLmHead.open(
+            2, 3, lm_w, .Some(lm_b), ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer VocabParallelLmHead.close(move lm_head)
+        let sharded_logits = lm_head.forward_sharded(hidden)?
+        assert sharded_logits.len() == 4
+        cuda_assert_close(lm_head.forward_gathered(hidden)?, exp_logits, 0.0001)
+
+        // Direct vocab_parallel_cross_entropy helper matches CPU CE too!
+        let (fn_loss, fn_dlogits_sh) = vocab_parallel_cross_entropy(sharded_logits, targets)?
+        assert (fn_loss - exp_ce_loss).abs() < 0.0001
+        assert fn_dlogits_sh.len() == 4
+
+        let res = lm_head.cross_entropy_loss_and_grad(hidden, targets)?
+        assert (res.loss - exp_ce_loss).abs() < 0.0001
+        cuda_assert_close(res.dx, g_lm.read(lm_vjp.get(gx_lm)?)?.to_owned(), 0.0002)
+        cuda_assert_close(res.dw, g_lm.read(lm_vjp.get(gw_lm)?)?.to_owned(), 0.0002)
+        let .Some(db_got) = res.db else { assert false }
+        cuda_assert_close(db_got, g_lm.read(lm_vjp.get(gb_lm)?)?.to_owned(), 0.0002)
+    }
+}
+
+test "TensorParallelTransformerSession 2-layer GQA+RoPE+SwiGLU LM matches CPU across train_step and train_step_parallel" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 2-layer Transformer LM: B=1, S=4, V=12, D=8, Hq=4, Hkv=2, FFN=12 across W=2 ranks.
+        let cfg = TpTransformerConfig {
+            batch: 1,
+            seq_len: 4,
+            vocab_size: 12,
+            dim: 8,
+            num_layers: 2,
+            num_heads: 4,
+            num_kv_heads: 2,
+            ffn_hidden_dim: 12,
+            ffn_kind: .SwiGlu,
+            norm: .RmsNorm,
+            norm_epsilon: 1.0e-5,
+            mask: .Causal,
+            rope_theta: .Some(10000.0),
+            use_sequence_parallel: true,
+        }
+        let emb_init = tp_test_tensor([12, 8], 0.10, 0.01)?
+        let l0 = TpTransformerLayerInit {
+            attn_norm_scale: heme.Tensor.ones([8])?,
+            attn_norm_bias: .None,
+            wq: tp_test_tensor([8, 8], 0.09, 0.02)?,
+            wk: tp_test_tensor([8, 4], 0.09, -0.01)?,
+            wv: tp_test_tensor([8, 4], 0.09, 0.03)?,
+            wo: tp_test_tensor([8, 8], 0.09, -0.02)?,
+            ffn_norm_scale: heme.Tensor.ones([8])?,
+            ffn_norm_bias: .None,
+            ffn_w1: tp_test_tensor([8, 12], 0.09, 0.01)?,
+            ffn_w_up: .Some(tp_test_tensor([8, 12], 0.09, -0.02)?),
+            ffn_w2: tp_test_tensor([12, 8], 0.09, 0.02)?,
+        }
+        let l1 = TpTransformerLayerInit {
+            attn_norm_scale: heme.Tensor.ones([8])?,
+            attn_norm_bias: .None,
+            wq: tp_test_tensor([8, 8], 0.09, -0.01)?,
+            wk: tp_test_tensor([8, 4], 0.09, 0.02)?,
+            wv: tp_test_tensor([8, 4], 0.09, -0.03)?,
+            wo: tp_test_tensor([8, 8], 0.09, 0.01)?,
+            ffn_norm_scale: heme.Tensor.ones([8])?,
+            ffn_norm_bias: .None,
+            ffn_w1: tp_test_tensor([8, 12], 0.09, -0.01)?,
+            ffn_w_up: .Some(tp_test_tensor([8, 12], 0.09, 0.02)?),
+            ffn_w2: tp_test_tensor([12, 8], 0.09, -0.02)?,
+        }
+        let fn_sc = heme.Tensor.ones([8])?
+        let lm_w = tp_test_tensor([8, 12], 0.09, 0.01)?
+        let init = TpTransformerInit {
+            token_embedding: emb_init.clone(),
+            layers: [l0.clone(), l1.clone()],
+            final_norm_scale: fn_sc.clone(),
+            final_norm_bias: .None,
+            lm_head: lm_w.clone(),
+        }
+        let tokens: Vec<u64> = [1, 7, 3, 10]
+        let targets: Vec<u64> = [7, 3, 10, 2]
+        let opt = heme.Optimizer.Adam { lr: 0.03 }
+
+        // Build identical 2-layer CPU Transformer LM reference.
+        let g = heme.Graph.new()
+        let g_tok = g.index_input(heme.IndexTensor.new([1, 4], [1i64, 7i64, 3i64, 10i64])?)?
+        let g_tgt = g.index_input(heme.IndexTensor.new([4], [7i64, 3i64, 10i64, 2i64])?)?
+        let g_emb = g.parameter(emb_init.clone())
+        let h = g.index_select(g_emb, g_tok, 0)?
+        let cpu_l0_wq = g.parameter(l0.wq.clone())
+        let cpu_l0_w2 = g.parameter(l0.ffn_w2.clone())
+        let layer_inits = [l0, l1]
+        for li in 0..2 {
+            let li_init = layer_inits[li]
+            let an = heme.RMSNorm.new(mut g, 8, 1.0e-5)?
+            let wq = if li == 0 { cpu_l0_wq } else { g.parameter(li_init.wq.clone()) }
+            let wk = g.parameter(li_init.wk.clone())
+            let wv = g.parameter(li_init.wv.clone())
+            let wo = g.parameter(li_init.wo.clone())
+            let ha = cpu_gqa_rope_attn_node(
+                mut g, an.forward(mut g, h)?, wq, wk, wv, wo, .None, 1, 4, 4, 2, 2, .Causal, .Some(10000.0),
+            )?
+            h = g.add(h, ha)?
+
+            let fn_l = heme.RMSNorm.new(mut g, 8, 1.0e-5)?
+            let hn = fn_l.forward(mut g, h)?
+            let wg = g.parameter(li_init.ffn_w1.clone())
+            let .Some(wu_t) = li_init.ffn_w_up else { assert false }
+            let wu = g.parameter(wu_t.clone())
+            let wd = if li == 0 { cpu_l0_w2 } else { g.parameter(li_init.ffn_w2.clone()) }
+            let gate = g.silu(g.matmul(hn, wg)?)?
+            let up = g.matmul(hn, wu)?
+            let ffn_out = g.matmul(g.mul(gate, up)?, wd)?
+            h = g.add(h, ffn_out)?
+        }
+        let final_n = heme.RMSNorm.new(mut g, 8, 1.0e-5)?
+        let h_fin = final_n.forward(mut g, h)?
+        let g_lm = g.parameter(lm_w.clone())
+        let logits_c = g.matmul(h_fin, g_lm)?
+        let loss_c = g.cross_entropy_indices(g.reshape(logits_c, [4, 12])?, g_tgt, heme.CrossEntropyOptions {})?
+        g.minimize(loss_c, opt)?
+
+        let tp_lm = TensorParallelTransformerSession.open(
+            cfg.clone(), init, opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer TensorParallelTransformerSession.close(move tp_lm)
+        assert tp_lm.num_layers() == 2 && tp_lm.world_size() == 2
+
+        g.forward()?
+        cuda_assert_close(tp_lm.forward_logits(tokens)?, g.read(logits_c)?.to_owned(), 0.0003)
+
+        for step in 0..3 {
+            let l_c = g.train_step()?
+            let l_t = if step % 2 == 0 {
+                tp_lm.train_step(tokens, targets)?
+            } else {
+                tp_lm.train_step_parallel(tokens, targets)?
+            }
+            assert (l_c - l_t).abs() < 0.0004
+        }
+        let ws_lm = tp_lm.reconstruct_weights()?
+        cuda_assert_close(ws_lm.token_embedding, g.read(g_emb)?.to_owned(), 0.0004)
+        cuda_assert_close(ws_lm.layers[0].wq, g.read(cpu_l0_wq)?.to_owned(), 0.0004)
+        cuda_assert_close(ws_lm.layers[0].ffn_w2, g.read(cpu_l0_w2)?.to_owned(), 0.0004)
+        cuda_assert_close(ws_lm.lm_head, g.read(g_lm)?.to_owned(), 0.0004)
+    }
+}

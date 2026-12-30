@@ -1,9 +1,11 @@
 /// Megatron-style Tensor Parallelism and Sequence Parallelism for `heme.cuda`:
 /// - `ColumnParallelLinear`: column-sharded linear projection with optional device-side `AllGather`
 /// - `RowParallelLinear`: row-sharded linear projection with device-side `AllReduce(Sum)` + bias
-/// - `SequenceParallelNorm`: sequence-sharded `LayerNorm` / `RMSNorm` (`ReduceScatter -> Norm -> AllGather`)
-/// - `TensorParallelSession`: multi-device TP MLP / pre-norm Transformer FFN with forward, backward,
-///   and sharded optimizer training (`train_step`) across `W` devices.
+/// - `SequenceParallelNorm`: sequence-sharded `LayerNorm` / `RMSNorm` with device-side `[B, S, D] <-> [S, B, D]`
+///   permutations (`Permute -> ReduceScatter -> Norm -> AllGather -> Permute`, zero host permutes)
+/// - `TensorParallelSession`: multi-device / multi-node TP MLP & pre-norm Transformer FFN with
+///   forward, backward, sharded optimizer training (`train_step`, `train_step_parallel`), and
+///   `ProcessGroup` support.
 namespace heme.cuda
 
 // --- Tensor Parallelism Configuration & Result Types ---
@@ -38,26 +40,94 @@ pub struct TpGradients {
     pub d_norm_bias: Option<heme.Tensor>
 }
 
-// --- Shared Internal Tensor-Parallel Helpers ---
+// --- Shared Internal Tensor-Parallel Collective & D2D Helpers ---
 
-priv fn tp_allgather_slot(
+priv fn tp_allreduce_slots(
     handles: [u64],
+    pg_opt: Option<ProcessGroup>,
+    slots: [u64],
+    elems: [u64],
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    if pg_opt is .Some(pg) && !pg.is_local() {
+        let hs: [u64; 1] = [handles[0]]
+        check_status(Native.collective_allreduce(
+            pg.comm_handle, hs, slots, collective_op_code(op),
+        ))?
+        return
+    }
+    bucketed_allreduce_slots_in_place(handles, slots, elems, op, PG_DEFAULT_BUCKET_BYTES)?
+}
+
+priv fn tp_allgather_slot_ex(
+    handles: [u64],
+    pg_opt: Option<ProcessGroup>,
     send_slot: u64,
     recv_slot: u64,
     send_elems: u64,
 ) needs { Native } fails { Error } {
+    if pg_opt is .Some(pg) && !pg.is_local() {
+        let hs: [u64; 1] = [handles[0]]
+        check_status(Native.collective_allgather(pg.comm_handle, hs, send_slot, recv_slot))?
+        return
+    }
     device_allgather_slot(handles, send_slot, recv_slot, send_elems)?
 }
 
-priv fn tp_reduce_scatter_slot(
+priv fn tp_reduce_scatter_slot_ex(
     handles: [u64],
+    pg_opt: Option<ProcessGroup>,
     send_slot: u64,
     recv_slot: u64,
     send_elems: u64,
     recv_elems: u64,
     op: CollectiveOp,
 ) needs { Native } fails { Error, heme.Error } {
+    if pg_opt is .Some(pg) && !pg.is_local() {
+        let hs: [u64; 1] = [handles[0]]
+        check_status(Native.collective_reduce_scatter(
+            pg.comm_handle, hs, send_slot, recv_slot, collective_op_code(op),
+        ))?
+        return
+    }
     device_reduce_scatter_slot(handles, send_slot, recv_slot, send_elems, recv_elems, op)?
+}
+
+priv fn tp_run_handles_forward_par(
+    handles: [u64],
+    prefix: u64,
+) needs { Native, std.tasks.Tasks } fails { Error } {
+    let n = handles.len()
+    if n <= 1 {
+        for h in handles { check_status(Native.forward(h, prefix))? }
+        return
+    }
+    let codes = Vec.filled(n, STATUS_OK)
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
+        out[0] = Native.forward(handles[r], prefix)
+    }
+    for rc in codes { check_status(rc)? }
+}
+
+priv fn tp_broadcast_from_slot_d2d(
+    src_handle: u64,
+    src_slot: u64,
+    dst_handles: [u64],
+    dst_slot: u64,
+    elems: u64,
+) needs { Native } fails { Error } {
+    let host_cache: Option<Vec<f32>> = .None
+    for dst_h in dst_handles {
+        let rc = Native.slot_copy_d2d(dst_h, dst_slot, src_handle, src_slot)
+        if rc == STATUS_OK { continue }
+        if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+        if host_cache.is_none() {
+            host_cache = .Some(read_slot_vec(src_handle, src_slot, elems)?)
+        }
+        if host_cache is .Some(buf) {
+            check_status(Native.write(dst_h, dst_slot, buf))?
+        }
+    }
 }
 
 priv fn tp_untranspose_allgather_cols(
@@ -84,45 +154,6 @@ priv fn tp_untranspose_allgather_cols(
     heme.Tensor.from_vec(out_shape, move out)?
 }
 
-priv fn tp_permute_bsd_to_sbd(src: [f32], batch: u64, seq_len: u64, dim: u64) -> Vec<f32> {
-    if batch == 1 { return src.to_vec() }
-    let out = Vec.filled(src.len(), 0.0f32)
-    for bi in 0..batch {
-        for si in 0..seq_len {
-            let src_off = (bi * seq_len + si) * dim
-            let dst_off = (si * batch + bi) * dim
-            let _ = std.slice.copy_from(
-                mut out.slice_mut(dst_off, dst_off + dim),
-                src[src_off..src_off + dim],
-            )
-        }
-    }
-    out
-}
-
-priv fn tp_permute_sbd_to_bsd(
-    src: [f32],
-    batch: u64,
-    seq_len: u64,
-    dim: u64,
-) -> heme.Tensor fails { heme.Error } {
-    if batch == 1 {
-        return heme.Tensor.from_vec([1, seq_len, dim], src.to_vec())?
-    }
-    let out = Vec.filled(src.len(), 0.0f32)
-    for si in 0..seq_len {
-        for bi in 0..batch {
-            let src_off = (si * batch + bi) * dim
-            let dst_off = (bi * seq_len + si) * dim
-            let _ = std.slice.copy_from(
-                mut out.slice_mut(dst_off, dst_off + dim),
-                src[src_off..src_off + dim],
-            )
-        }
-    }
-    heme.Tensor.from_vec([batch, seq_len, dim], move out)?
-}
-
 priv fn tp_make_sink_copy(mut g: heme.Graph, node: heme.Node) -> heme.Node fails { heme.Error } {
     g.add(node, g.scalar(0.0))?
 }
@@ -130,14 +161,18 @@ priv fn tp_make_sink_copy(mut g: heme.Graph, node: heme.Node) -> heme.Node fails
 // --- ColumnParallelLinear ---
 
 /// Megatron-style column-parallel linear layer sharding `W: [in_dim, out_dim]` across `W`
-/// devices as `W_r: [in_dim, out_dim / W]` (plus optional sharded bias `b_r: [out_dim / W]`).
+/// devices (or multi-node `ProcessGroup` ranks) as `W_r: [in_dim, out_dim / W]` (plus optional
+/// sharded bias `b_r: [out_dim / W]`).
 ///
 /// Runs local `x @ W_r (+ b_r)` on each device `r`, with optional device-side `AllGather`
 /// when `gather_output == true`. Backward computes local `(dW_r, db_r, dx_partial_r)` on each
-/// device and runs device-side `AllReduce(Sum)` on `dx_partial_r` across all devices.
+/// device and runs device-side `AllReduce(Sum)` on `dx_partial_r` across all ranks.
 pub linear struct ColumnParallelLinear {
+    priv pg: Option<ProcessGroup>
     priv handles: Vec<u64>
     priv devices: Vec<i32>
+    priv world: u64
+    priv ranked_self: Option<u64>
     priv input_shape: Vec<u64>
     priv out_shape: Vec<u64>
     priv shard_out_shape: Vec<u64>
@@ -159,18 +194,21 @@ pub linear struct ColumnParallelLinear {
     priv db_slot: Option<u64>
 }
 
-/// Opens a `ColumnParallelLinear` layer sharded along columns across `devices`.
-pub fn ColumnParallelLinear.open(
+priv fn col_parallel_open_core(
     input_shape: [u64],
     weight: heme.Tensor,
     bias: Option<heme.Tensor>,
     gather_output: bool,
     path: str,
     devices: [i32],
+    world: u64,
+    ranked_self: Option<u64>,
+    move pg_opt: Option<ProcessGroup>,
     options: SessionOptions,
 ) -> ColumnParallelLinear needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
-    let world = devices.len()
+    errdefer {
+        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
+    }
     if input_shape.len() < 2 || weight.rank() != 2 { fail heme.Error.IncompatibleShapes }
     let in_dim = weight.shape()[0]
     let out_dim = weight.shape()[1]
@@ -226,16 +264,26 @@ pub fn ColumnParallelLinear.open(
 
     let w_slot = slot(plan, w_node)
     let b_slot: Option<u64> = if b_node is .Some(bn) { .Some(slot(plan, bn)) } else { .None }
-    for r in 0..world {
-        check_status(Native.write(handles[r], w_slot, w_shards[r].data()))?
+    if ranked_self is .Some(my_rank) {
+        check_status(Native.write(handles[0], w_slot, w_shards[my_rank].data()))?
         if b_slot is .Some(bs) {
-            check_status(Native.write(handles[r], bs, b_shards[r].data()))?
+            check_status(Native.write(handles[0], bs, b_shards[my_rank].data()))?
+        }
+    } else {
+        for r in 0..world {
+            check_status(Native.write(handles[r], w_slot, w_shards[r].data()))?
+            if b_slot is .Some(bs) {
+                check_status(Native.write(handles[r], bs, b_shards[r].data()))?
+            }
         }
     }
 
     ColumnParallelLinear {
+        pg: move pg_opt,
         handles,
         devices: devices.to_vec(),
+        world,
+        ranked_self,
         input_shape: input_shape.to_vec(),
         out_shape,
         shard_out_shape,
@@ -258,14 +306,57 @@ pub fn ColumnParallelLinear.open(
     }
 }
 
-/// Consumes `layer` and releases all per-rank native device handles.
-pub fn ColumnParallelLinear.close(move layer: ColumnParallelLinear) needs { Native } {
-    let ColumnParallelLinear { handles, .. } = layer
-    close_handles(handles)
+/// Opens a `ColumnParallelLinear` layer sharded along columns across `devices`.
+pub fn ColumnParallelLinear.open(
+    input_shape: [u64],
+    weight: heme.Tensor,
+    bias: Option<heme.Tensor>,
+    gather_output: bool,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> ColumnParallelLinear needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    col_parallel_open_core(
+        input_shape, weight, bias, gather_output, path, devices, devices.len(), .None, .None, options,
+    )?
 }
 
-/// Returns the number of devices (`W`) across which output columns are sharded.
-pub fn ColumnParallelLinear.world_size(layer: ColumnParallelLinear) -> u64 { layer.handles.len() }
+/// Opens a `ColumnParallelLinear` layer backed by a local or ranked multi-node `ProcessGroup`.
+pub fn ColumnParallelLinear.open_with_pg(
+    input_shape: [u64],
+    weight: heme.Tensor,
+    bias: Option<heme.Tensor>,
+    gather_output: bool,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> ColumnParallelLinear needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path().clone()
+    let devices: Vec<i32> = if !pg.is_local() { [pg.device()] } else { pg.devices().to_vec() }
+    let world = pg.world_size().to_u64()
+    let ranked_self: Option<u64> = if !pg.is_local() { .Some(pg.rank().to_u64()) } else { .None }
+    col_parallel_open_core(
+        input_shape, weight, bias, gather_output, path, devices, world, ranked_self, .Some(move pg), options,
+    )?
+}
+
+/// Consumes `layer` and releases all per-rank native device handles and any owned `ProcessGroup`.
+pub fn ColumnParallelLinear.close(move layer: ColumnParallelLinear) needs { Native } {
+    let ColumnParallelLinear { pg, handles, .. } = layer
+    close_handles(handles)
+    if move pg is .Some(group) { ProcessGroup.close(move group) }
+}
+
+/// Returns the number of ranks (`W`) across which output columns are sharded.
+pub fn ColumnParallelLinear.world_size(layer: ColumnParallelLinear) -> u64 { layer.world }
+/// Returns this rank's index in multi-node ranked mode (or `0` in local multi-device mode).
+pub fn ColumnParallelLinear.rank(layer: ColumnParallelLinear) -> u64 {
+    if layer.ranked_self is .Some(r) { r } else { 0 }
+}
+/// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
+pub fn ColumnParallelLinear.is_multi_node(layer: ColumnParallelLinear) -> bool {
+    layer.ranked_self.is_some()
+}
 /// Returns a borrowed slice of the device ordinals owned by this layer in rank order.
 pub fn ColumnParallelLinear.devices(layer: ColumnParallelLinear) -> [i32] from { layer } {
     layer.devices.view_of()
@@ -283,19 +374,18 @@ pub fn ColumnParallelLinear.gather_output(layer: ColumnParallelLinear) -> bool {
     layer.gather_output_flag
 }
 
-/// Runs local column-parallel projection on every device and returns per-rank `[..., out_dim / W]`
-/// output shards without gathering across devices.
+/// Runs local column-parallel projection on every local rank and returns `[..., out_dim / W]`
+/// output shards without gathering across ranks.
 pub fn ColumnParallelLinear.forward_sharded(
     mut layer: ColumnParallelLinear,
     x: heme.Tensor,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
     if !x.shape().eq(layer.input_shape) { fail heme.Error.IncompatibleShapes }
-    let world = layer.handles.len()
     broadcast_to_handles(layer.handles, layer.x_slot, x.data())?
     for h in layer.handles {
         check_status(Native.forward(h, layer.fwd_prefix))?
     }
-    let out: Vec<heme.Tensor> = Vec.with_capacity(world)
+    let out: Vec<heme.Tensor> = Vec.with_capacity(layer.handles.len())
     let shard_elems = layer.rows * layer.local_out
     for h in layer.handles {
         out.push(read_slot_tensor_with_elems(h, layer.y_slot, layer.shard_out_shape, shard_elems)?)
@@ -303,80 +393,83 @@ pub fn ColumnParallelLinear.forward_sharded(
     out
 }
 
-/// Runs column-parallel projection across all `W` devices, performing device-side `AllGather`
+/// Runs column-parallel projection across all `W` ranks, performing device-side `AllGather`
 /// across ranks when `gather_output == true`, and returns the full `[..., out_dim]` output.
 pub fn ColumnParallelLinear.forward(
     mut layer: ColumnParallelLinear,
     x: heme.Tensor,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
     if !x.shape().eq(layer.input_shape) { fail heme.Error.IncompatibleShapes }
-    let world = layer.handles.len()
     broadcast_to_handles(layer.handles, layer.x_slot, x.data())?
     for h in layer.handles {
         check_status(Native.forward(h, layer.fwd_prefix))?
     }
     let send_elems = layer.rows * layer.local_out
     if layer.gathered_slot is .Some(g_slot) {
-        tp_allgather_slot(layer.handles, layer.y_slot, g_slot, send_elems)?
-        let raw = read_slot_vec(layer.handles[0], g_slot, world * send_elems)?
-        return tp_untranspose_allgather_cols(raw, world, layer.rows, layer.local_out, layer.out_shape)?
+        tp_allgather_slot_ex(layer.handles, layer.pg, layer.y_slot, g_slot, send_elems)?
+        let raw = read_slot_vec(layer.handles[0], g_slot, layer.world * send_elems)?
+        return tp_untranspose_allgather_cols(raw, layer.world, layer.rows, layer.local_out, layer.out_shape)?
     }
-    let shards: Vec<heme.Tensor> = Vec.with_capacity(world)
+    if layer.ranked_self.is_some() { fail heme.Error.InvalidHyperparameter }
+    let shards: Vec<heme.Tensor> = Vec.with_capacity(layer.world)
     for h in layer.handles {
         shards.push(read_slot_tensor_with_elems(h, layer.y_slot, layer.shard_out_shape, send_elems)?)
     }
     heme.Tensor.concat(shards, layer.out_shape.len() - 1)?
 }
 
-/// Reads the device-side `AllGather` result buffer from `rank` (requires `gather_output == true`).
+/// Reads the device-side `AllGather` result buffer from local `rank` (requires `gather_output == true`).
 pub fn ColumnParallelLinear.read_gathered_rank(
     layer: ColumnParallelLinear,
     rank: u64,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let world = layer.handles.len()
-    if rank >= world { fail heme.Error.OutOfBounds { axis: 0, index: rank } }
+    let local_idx = if layer.ranked_self is .Some(self_r) {
+        if rank != self_r { fail heme.Error.OutOfBounds { axis: 0, index: rank } }
+        0
+    } else {
+        if rank >= layer.handles.len() { fail heme.Error.OutOfBounds { axis: 0, index: rank } }
+        rank
+    }
     let .Some(g_slot) = layer.gathered_slot else { fail heme.Error.InvalidHyperparameter }
-    let raw = read_slot_vec(layer.handles[rank], g_slot, world * layer.rows * layer.local_out)?
-    tp_untranspose_allgather_cols(raw, world, layer.rows, layer.local_out, layer.out_shape)?
+    let raw = read_slot_vec(layer.handles[local_idx], g_slot, layer.world * layer.rows * layer.local_out)?
+    tp_untranspose_allgather_cols(raw, layer.world, layer.rows, layer.local_out, layer.out_shape)?
 }
 
-/// Runs column-parallel backward on all `W` devices given per-rank `dy_shards` (`[..., out_dim / W]`),
+/// Runs column-parallel backward on all local ranks given per-rank `dy_shards` (`[..., out_dim / W]`),
 /// performs device-side `AllReduce(Sum)` on `dx_partial`, and returns `(dx, dw_shards, db_shards)`.
 pub fn ColumnParallelLinear.backward(
     mut layer: ColumnParallelLinear,
     x: heme.Tensor,
     dy_shards: [heme.Tensor],
 ) -> (heme.Tensor, Vec<heme.Tensor>, Option<Vec<heme.Tensor>>) needs { Native } fails { Error, heme.Error } {
-    let world = layer.handles.len()
-    if !x.shape().eq(layer.input_shape) || dy_shards.len() != world {
+    let n_local = layer.handles.len()
+    if !x.shape().eq(layer.input_shape) || dy_shards.len() != n_local {
         fail heme.Error.IncompatibleShapes
     }
     for sh in dy_shards {
         if !sh.shape().eq(layer.shard_out_shape) { fail heme.Error.IncompatibleShapes }
     }
     broadcast_to_handles(layer.handles, layer.x_slot, x.data())?
-    for r in 0..world {
+    for r in 0..n_local {
         check_status(Native.write(layer.handles[r], layer.dy_slot, dy_shards[r].data()))?
         check_status(Native.forward(layer.handles[r], layer.plan_count))?
     }
     let dx_slots: [u64; 1] = [layer.dx_partial_slot]
     let dx_elems_n = layer.rows * layer.in_dim
     let dx_elems: [u64; 1] = [dx_elems_n]
-    bucketed_allreduce_slots_in_place(
-        layer.handles, dx_slots, dx_elems, .Sum, PG_DEFAULT_BUCKET_BYTES,
-    )?
+    tp_allreduce_slots(layer.handles, layer.pg, dx_slots, dx_elems, .Sum)?
     let dx = read_slot_tensor_with_elems(
         layer.handles[0], layer.dx_partial_slot, layer.input_shape, dx_elems_n,
     )?
     let dw_elems = layer.in_dim * layer.local_out
-    let dw_shards: Vec<heme.Tensor> = Vec.with_capacity(world)
+    let dw_shards: Vec<heme.Tensor> = Vec.with_capacity(n_local)
     for h in layer.handles {
         dw_shards.push(read_slot_tensor_with_elems(
             h, layer.dw_slot, [layer.in_dim, layer.local_out], dw_elems,
         )?)
     }
     let db_shards: Option<Vec<heme.Tensor>> = if layer.db_slot is .Some(dbs) {
-        let out_b: Vec<heme.Tensor> = Vec.with_capacity(world)
+        let out_b: Vec<heme.Tensor> = Vec.with_capacity(n_local)
         for h in layer.handles {
             out_b.push(read_slot_tensor_with_elems(h, dbs, [layer.local_out], layer.local_out)?)
         }
@@ -387,16 +480,22 @@ pub fn ColumnParallelLinear.backward(
     (move dx, move dw_shards, move db_shards)
 }
 
-/// Runs column-parallel backward given full `dy_full` (`[..., out_dim]`) and reconstructs full `(dx, dW, db)`.
+/// Runs column-parallel backward given full `dy_full` (`[..., out_dim]`) and reconstructs `(dx, dW, db)`
+/// (in ranked multi-node mode, returns `(dx, dw_local, db_local)` for this rank).
 pub fn ColumnParallelLinear.backward_full(
     mut layer: ColumnParallelLinear,
     x: heme.Tensor,
     dy_full: heme.Tensor,
 ) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
     if !dy_full.shape().eq(layer.out_shape) { fail heme.Error.IncompatibleShapes }
-    let world = layer.handles.len()
-    let dy_shards = dy_full.chunk(dy_full.rank() - 1, world)?
-    let (dx, dw_shards, db_shards) = layer.backward(x, dy_shards)?
+    let all_dy_shards = dy_full.chunk(dy_full.rank() - 1, layer.world)?
+    if layer.ranked_self is .Some(my_rank) {
+        let local_dy: [heme.Tensor; 1] = [all_dy_shards[my_rank].clone()]
+        let (dx, dw_s, db_s) = layer.backward(x, local_dy)?
+        let db: Option<heme.Tensor> = if db_s is .Some(bs) { .Some(bs[0].clone()) } else { .None }
+        return (move dx, dw_s[0].clone(), move db)
+    }
+    let (dx, dw_shards, db_shards) = layer.backward(x, all_dy_shards)?
     let dw = heme.Tensor.concat(dw_shards, 1)?
     let db: Option<heme.Tensor> = if db_shards is .Some(bs) {
         .Some(heme.Tensor.concat(bs, 0)?)
@@ -406,10 +505,14 @@ pub fn ColumnParallelLinear.backward_full(
     (move dx, move dw, move db)
 }
 
-/// Gathers sharded weights from all `W` devices into `[in_dim, out_dim]`.
+/// Gathers sharded weights from all local devices into `[in_dim, out_dim]` (or returns this rank's
+/// local `[in_dim, out_dim / W]` shard in ranked multi-node mode).
 pub fn ColumnParallelLinear.reconstruct_weight(
     layer: ColumnParallelLinear,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if layer.ranked_self.is_some() {
+        return read_slot_tensor(layer.handles[0], layer.w_slot, [layer.in_dim, layer.local_out])?
+    }
     let shards: Vec<heme.Tensor> = Vec.with_capacity(layer.handles.len())
     for h in layer.handles {
         shards.push(read_slot_tensor(h, layer.w_slot, [layer.in_dim, layer.local_out])?)
@@ -417,11 +520,14 @@ pub fn ColumnParallelLinear.reconstruct_weight(
     heme.Tensor.concat(shards, 1)?
 }
 
-/// Gathers sharded biases from all `W` devices into `[out_dim]` when present.
+/// Gathers sharded biases from all local devices into `[out_dim]` when present (or this rank's local shard).
 pub fn ColumnParallelLinear.reconstruct_bias(
     layer: ColumnParallelLinear,
 ) -> Option<heme.Tensor> needs { Native } fails { Error, heme.Error } {
     let .Some(bs) = layer.b_slot else { return .None }
+    if layer.ranked_self.is_some() {
+        return .Some(read_slot_tensor(layer.handles[0], bs, [layer.local_out])?)
+    }
     let shards: Vec<heme.Tensor> = Vec.with_capacity(layer.handles.len())
     for h in layer.handles {
         shards.push(read_slot_tensor(h, bs, [layer.local_out])?)
@@ -432,13 +538,16 @@ pub fn ColumnParallelLinear.reconstruct_bias(
 // --- RowParallelLinear ---
 
 /// Megatron-style row-parallel linear layer sharding `W: [in_dim, out_dim]` across `W`
-/// devices as `W_r: [in_dim / W, out_dim]`, executing local `x_r @ W_r` on each device,
-/// reducing partial outputs via device-side `AllReduce(Sum)`, and applying unsharded bias
-/// once after AllReduce.
+/// devices (or multi-node `ProcessGroup` ranks) as `W_r: [in_dim / W, out_dim]`, executing
+/// local `x_r @ W_r` on each rank, reducing partial outputs via device-side `AllReduce(Sum)`,
+/// and applying unsharded bias once after AllReduce.
 pub linear struct RowParallelLinear {
+    priv pg: Option<ProcessGroup>
     priv handles: Vec<u64>
     priv bias_handle: u64
     priv devices: Vec<i32>
+    priv world: u64
+    priv ranked_self: Option<u64>
     priv input_shape: Vec<u64>
     priv shard_in_shape: Vec<u64>
     priv out_shape: Vec<u64>
@@ -455,7 +564,6 @@ pub linear struct RowParallelLinear {
     priv dy_slot: u64
     priv dx_slot: u64
     priv dw_slot: u64
-    // Post-AllReduce bias-add & db reduction handle on `devices[0]` (handle == 0 if !has_bias).
     priv bias_fwd_prefix: u64
     priv bias_plan_count: u64
     priv bias_yin_slot: u64
@@ -465,18 +573,20 @@ pub linear struct RowParallelLinear {
     priv bias_db_slot: u64
 }
 
-/// Opens a `RowParallelLinear` layer sharded along rows across `devices`.
-/// `input_shape` is the full unsharded input shape `[..., in_dim]`.
-pub fn RowParallelLinear.open(
+priv fn row_parallel_open_core(
     input_shape: [u64],
     weight: heme.Tensor,
     bias: Option<heme.Tensor>,
     path: str,
     devices: [i32],
+    world: u64,
+    ranked_self: Option<u64>,
+    move pg_opt: Option<ProcessGroup>,
     options: SessionOptions,
 ) -> RowParallelLinear needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
-    let world = devices.len()
+    errdefer {
+        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
+    }
     if input_shape.len() < 2 || weight.rank() != 2 { fail heme.Error.IncompatibleShapes }
     let in_dim = weight.shape()[0]
     let out_dim = weight.shape()[1]
@@ -513,8 +623,12 @@ pub fn RowParallelLinear.open(
     errdefer close_handles(handles)
 
     let w_slot = slot(plan, w_node)
-    for r in 0..world {
-        check_status(Native.write(handles[r], w_slot, w_shards[r].data()))?
+    if ranked_self is .Some(my_rank) {
+        check_status(Native.write(handles[0], w_slot, w_shards[my_rank].data()))?
+    } else {
+        for r in 0..world {
+            check_status(Native.write(handles[r], w_slot, w_shards[r].data()))?
+        }
     }
 
     let has_bias = bias.is_some()
@@ -556,9 +670,12 @@ pub fn RowParallelLinear.open(
     }
 
     RowParallelLinear {
+        pg: move pg_opt,
         handles,
         bias_handle,
         devices: devices.to_vec(),
+        world,
+        ranked_self,
         input_shape: input_shape.to_vec(),
         shard_in_shape,
         out_shape,
@@ -585,15 +702,57 @@ pub fn RowParallelLinear.open(
     }
 }
 
-/// Consumes `layer` and releases all per-rank native device handles and any post-AllReduce bias handle.
-pub fn RowParallelLinear.close(move layer: RowParallelLinear) needs { Native } {
-    let RowParallelLinear { handles, bias_handle, .. } = layer
-    if bias_handle != 0 { Native.close(bias_handle) }
-    close_handles(handles)
+/// Opens a `RowParallelLinear` layer sharded along rows across `devices`.
+/// `input_shape` is the full unsharded input shape `[..., in_dim]`.
+pub fn RowParallelLinear.open(
+    input_shape: [u64],
+    weight: heme.Tensor,
+    bias: Option<heme.Tensor>,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> RowParallelLinear needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    row_parallel_open_core(
+        input_shape, weight, bias, path, devices, devices.len(), .None, .None, options,
+    )?
 }
 
-/// Returns the number of devices (`W`) across which input rows are sharded.
-pub fn RowParallelLinear.world_size(layer: RowParallelLinear) -> u64 { layer.handles.len() }
+/// Opens a `RowParallelLinear` layer backed by a local or ranked multi-node `ProcessGroup`.
+pub fn RowParallelLinear.open_with_pg(
+    input_shape: [u64],
+    weight: heme.Tensor,
+    bias: Option<heme.Tensor>,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> RowParallelLinear needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path().clone()
+    let devices: Vec<i32> = if !pg.is_local() { [pg.device()] } else { pg.devices().to_vec() }
+    let world = pg.world_size().to_u64()
+    let ranked_self: Option<u64> = if !pg.is_local() { .Some(pg.rank().to_u64()) } else { .None }
+    row_parallel_open_core(
+        input_shape, weight, bias, path, devices, world, ranked_self, .Some(move pg), options,
+    )?
+}
+
+/// Consumes `layer` and releases all per-rank native device handles, any bias handle, and any owned `ProcessGroup`.
+pub fn RowParallelLinear.close(move layer: RowParallelLinear) needs { Native } {
+    let RowParallelLinear { pg, handles, bias_handle, .. } = layer
+    if bias_handle != 0 { Native.close(bias_handle) }
+    close_handles(handles)
+    if move pg is .Some(group) { ProcessGroup.close(move group) }
+}
+
+/// Returns the number of ranks (`W`) across which input rows are sharded.
+pub fn RowParallelLinear.world_size(layer: RowParallelLinear) -> u64 { layer.world }
+/// Returns this rank's index in multi-node ranked mode (or `0` in local multi-device mode).
+pub fn RowParallelLinear.rank(layer: RowParallelLinear) -> u64 {
+    if layer.ranked_self is .Some(r) { r } else { 0 }
+}
+/// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
+pub fn RowParallelLinear.is_multi_node(layer: RowParallelLinear) -> bool {
+    layer.ranked_self.is_some()
+}
 /// Returns a borrowed slice of the device ordinals owned by this layer in rank order.
 pub fn RowParallelLinear.devices(layer: RowParallelLinear) -> [i32] from { layer } {
     layer.devices.view_of()
@@ -611,24 +770,23 @@ pub fn RowParallelLinear.forward_sharded(
     mut layer: RowParallelLinear,
     x_shards: [heme.Tensor],
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let world = layer.handles.len()
-    if x_shards.len() != world { fail heme.Error.IncompatibleShapes }
+    let n_local = layer.handles.len()
+    if x_shards.len() != n_local { fail heme.Error.IncompatibleShapes }
     for sh in x_shards {
         if !sh.shape().eq(layer.shard_in_shape) { fail heme.Error.IncompatibleShapes }
     }
-    for r in 0..world {
+    for r in 0..n_local {
         check_status(Native.write(layer.handles[r], layer.x_slot, x_shards[r].data()))?
         check_status(Native.forward(layer.handles[r], layer.fwd_prefix))?
     }
     let out_elems = layer.rows * layer.out_dim
     let slots: [u64; 1] = [layer.y_partial_slot]
     let elems: [u64; 1] = [out_elems]
-    bucketed_allreduce_slots_in_place(
-        layer.handles, slots, elems, .Sum, PG_DEFAULT_BUCKET_BYTES,
-    )?
+    tp_allreduce_slots(layer.handles, layer.pg, slots, elems, .Sum)?
     if layer.has_bias {
-        let reduced = read_slot_vec(layer.handles[0], layer.y_partial_slot, out_elems)?
-        check_status(Native.write(layer.bias_handle, layer.bias_yin_slot, reduced))?
+        copy_slot_d2d_or_fallback(
+            layer.bias_handle, layer.bias_yin_slot, layer.handles[0], layer.y_partial_slot, out_elems,
+        )?
         check_status(Native.forward(layer.bias_handle, layer.bias_fwd_prefix))?
         return read_slot_tensor_with_elems(
             layer.bias_handle, layer.bias_yout_slot, layer.out_shape, out_elems,
@@ -637,36 +795,40 @@ pub fn RowParallelLinear.forward_sharded(
     read_slot_tensor_with_elems(layer.handles[0], layer.y_partial_slot, layer.out_shape, out_elems)?
 }
 
-/// Splits `x_full` (`[..., in_dim]`) across devices and runs `forward_sharded`.
+/// Splits `x_full` (`[..., in_dim]`) across ranks and runs `forward_sharded`.
 pub fn RowParallelLinear.forward(
     mut layer: RowParallelLinear,
     x_full: heme.Tensor,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
     if !x_full.shape().eq(layer.input_shape) { fail heme.Error.IncompatibleShapes }
-    let shards = x_full.chunk(x_full.rank() - 1, layer.handles.len())?
-    layer.forward_sharded(shards)?
+    let all_shards = x_full.chunk(x_full.rank() - 1, layer.world)?
+    if layer.ranked_self is .Some(my_rank) {
+        let local: [heme.Tensor; 1] = [all_shards[my_rank].clone()]
+        return layer.forward_sharded(local)?
+    }
+    layer.forward_sharded(all_shards)?
 }
 
-/// Runs row-parallel backward on all `W` devices and returns `(dx_shards, dw_shards, db)`.
+/// Runs row-parallel backward on all local ranks and returns `(dx_shards, dw_shards, db)`.
 pub fn RowParallelLinear.backward(
     mut layer: RowParallelLinear,
     x_shards: [heme.Tensor],
     dy: heme.Tensor,
 ) -> (Vec<heme.Tensor>, Vec<heme.Tensor>, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
-    let world = layer.handles.len()
-    if x_shards.len() != world || !dy.shape().eq(layer.out_shape) {
+    let n_local = layer.handles.len()
+    if x_shards.len() != n_local || !dy.shape().eq(layer.out_shape) {
         fail heme.Error.IncompatibleShapes
     }
     for sh in x_shards {
         if !sh.shape().eq(layer.shard_in_shape) { fail heme.Error.IncompatibleShapes }
     }
-    for r in 0..world {
+    for r in 0..n_local {
         check_status(Native.write(layer.handles[r], layer.x_slot, x_shards[r].data()))?
         check_status(Native.write(layer.handles[r], layer.dy_slot, dy.data()))?
         check_status(Native.forward(layer.handles[r], layer.plan_count))?
     }
-    let dx_shards: Vec<heme.Tensor> = Vec.with_capacity(world)
-    let dw_shards: Vec<heme.Tensor> = Vec.with_capacity(world)
+    let dx_shards: Vec<heme.Tensor> = Vec.with_capacity(n_local)
+    let dw_shards: Vec<heme.Tensor> = Vec.with_capacity(n_local)
     let dx_elems = layer.rows * layer.local_in
     let dw_elems = layer.local_in * layer.out_dim
     for h in layer.handles {
@@ -689,24 +851,34 @@ pub fn RowParallelLinear.backward(
     (move dx_shards, move dw_shards, move db)
 }
 
-/// Runs row-parallel backward on full `x_full` and `dy`, returning reconstructed `(dx, dW, db)`.
+/// Runs row-parallel backward on full `x_full` and `dy`, returning reconstructed `(dx, dW, db)`
+/// (or this rank's local `(dx_local, dw_local, db)` in ranked multi-node mode).
 pub fn RowParallelLinear.backward_full(
     mut layer: RowParallelLinear,
     x_full: heme.Tensor,
     dy: heme.Tensor,
 ) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
     if !x_full.shape().eq(layer.input_shape) { fail heme.Error.IncompatibleShapes }
-    let x_shards = x_full.chunk(x_full.rank() - 1, layer.handles.len())?
+    let x_shards = x_full.chunk(x_full.rank() - 1, layer.world)?
+    if layer.ranked_self is .Some(my_rank) {
+        let local: [heme.Tensor; 1] = [x_shards[my_rank].clone()]
+        let (dx_s, dw_s, db) = layer.backward(local, dy)?
+        return (dx_s[0].clone(), dw_s[0].clone(), move db)
+    }
     let (dx_shards, dw_shards, db) = layer.backward(x_shards, dy)?
     let dx = heme.Tensor.concat(dx_shards, layer.input_shape.len() - 1)?
     let dw = heme.Tensor.concat(dw_shards, 0)?
     (move dx, move dw, move db)
 }
 
-/// Gathers row-sharded weights from all `W` devices into `[in_dim, out_dim]`.
+/// Gathers row-sharded weights from all local devices into `[in_dim, out_dim]` (or returns this
+/// rank's local `[in_dim / W, out_dim]` shard in ranked multi-node mode).
 pub fn RowParallelLinear.reconstruct_weight(
     layer: RowParallelLinear,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if layer.ranked_self.is_some() {
+        return read_slot_tensor(layer.handles[0], layer.w_slot, [layer.local_in, layer.out_dim])?
+    }
     let shards: Vec<heme.Tensor> = Vec.with_capacity(layer.handles.len())
     for h in layer.handles {
         shards.push(read_slot_tensor(h, layer.w_slot, [layer.local_in, layer.out_dim])?)
@@ -722,16 +894,20 @@ pub fn RowParallelLinear.reconstruct_bias(
     .Some(read_slot_tensor(layer.bias_handle, layer.bias_b_slot, [layer.out_dim])?)
 }
 
-// --- SequenceParallelNorm ---
+// --- SequenceParallelNorm (100% device-side BSD <-> SBD permutations) ---
 
 /// Megatron-LM Sequence-Parallel `LayerNorm` / `RMSNorm` over `[B, S, D]` (`S % W == 0`):
-/// - Forward: device-side `ReduceScatter(Sum)` along sequence -> `[B, S / W, D]` local
-///   `LayerNorm` / `RMSNorm` on each device -> device-side `AllGather` back to `[B, S, D]`.
-/// - Backward: device-side `ReduceScatter(Sum)` on `dy` along sequence -> local norm VJP ->
-///   device-side `AllGather` on `dx_local` and `AllReduce(Sum)` on norm parameter gradients.
+/// - Forward: device-side `Permute([B,S,D] -> [S,B,D]) -> ReduceScatter(Sum)` along sequence ->
+///   `[S / W, B, D]` local `LayerNorm` / `RMSNorm` -> device-side `AllGather` -> device-side
+///   `Permute([S,B,D] -> [B,S,D])` (zero host transpose round-trips!).
+/// - Backward: device-side `Permute -> ReduceScatter(Sum)` on `dy` -> local norm VJP ->
+///   device-side `AllGather -> Permute` on `dx_local` and `AllReduce(Sum)` on norm parameter gradients.
 pub linear struct SequenceParallelNorm {
+    priv pg: Option<ProcessGroup>
     priv handles: Vec<u64>
     priv devices: Vec<i32>
+    priv world: u64
+    priv ranked_self: Option<u64>
     priv norm_kind: heme.NormKind
     priv batch: u64
     priv seq_len: u64
@@ -739,24 +915,31 @@ pub linear struct SequenceParallelNorm {
     priv dim: u64
     priv full_elems: u64
     priv local_elems: u64
-    priv plan_count: u64
+    priv in_perm_prefix: u64
+    priv out_perm_prefix: u64
+    priv dy_perm_prefix: u64
+    priv dx_perm_prefix: u64
     priv fwd_prefix: u64
-    priv full_in_slot: u64
+    priv plan_count: u64
+    priv full_in_bsd_slot: u64
+    priv full_in_sbd_slot: u64
     priv local_in_slot: u64
     priv scale_slot: u64
     priv bias_slot: Option<u64>
     priv local_out_slot: u64
-    priv full_out_slot: u64
-    priv dy_full_slot: u64
+    priv full_out_sbd_slot: u64
+    priv full_out_bsd_slot: u64
+    priv dy_full_bsd_slot: u64
+    priv dy_full_sbd_slot: u64
     priv dy_local_slot: u64
     priv dx_local_slot: u64
-    priv dx_full_slot: u64
+    priv dx_full_sbd_slot: u64
+    priv dx_full_bsd_slot: u64
     priv dscale_slot: u64
     priv dbias_slot: Option<u64>
 }
 
-/// Opens a `SequenceParallelNorm` over `[batch, seq_len, dim]` (`seq_len % devices.len() == 0`).
-pub fn SequenceParallelNorm.open(
+priv fn sp_open_core(
     batch: u64,
     seq_len: u64,
     dim: u64,
@@ -766,10 +949,14 @@ pub fn SequenceParallelNorm.open(
     bias: Option<heme.Tensor>,
     path: str,
     devices: [i32],
+    world: u64,
+    ranked_self: Option<u64>,
+    move pg_opt: Option<ProcessGroup>,
     options: SessionOptions,
 ) -> SequenceParallelNorm needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
-    let world = devices.len()
+    errdefer {
+        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
+    }
     if batch == 0 || seq_len == 0 || dim == 0 || seq_len % world != 0
         || !epsilon.is_finite() || epsilon <= 0.0 {
         fail heme.Error.InvalidHyperparameter
@@ -787,14 +974,22 @@ pub fn SequenceParallelNorm.open(
     }
 
     let local_seq = seq_len / world
-    let full_elems = heme.elements([seq_len, batch, dim])?
+    let full_elems = heme.elements([batch, seq_len, dim])?
     let local_elems = heme.elements([local_seq, batch, dim])?
 
+    // Put all 4 device-side [B, S, D] <-> [S, B, D] permute sinks at the top of the graph so
+    // prefix execution of any permute never re-executes norm forward or VJP backward.
     let g = heme.Graph.new()
-    let full_in = g.input(heme.Tensor.zeros([seq_len, batch, dim])?)
-    let local_in = g.input(heme.Tensor.zeros([local_seq, batch, dim])?)
-    let full_out = g.input(heme.Tensor.zeros([seq_len, batch, dim])?)
+    let full_in_bsd = g.input(heme.Tensor.zeros([batch, seq_len, dim])?)
+    let full_in_sbd = g.permute(full_in_bsd, [1, 0, 2])?
+    let full_out_sbd = g.input(heme.Tensor.zeros([seq_len, batch, dim])?)
+    let full_out_bsd = g.permute(full_out_sbd, [1, 0, 2])?
+    let dy_full_bsd = g.input(heme.Tensor.zeros([batch, seq_len, dim])?)
+    let dy_full_sbd = g.permute(dy_full_bsd, [1, 0, 2])?
+    let dx_full_sbd = g.input(heme.Tensor.zeros([seq_len, batch, dim])?)
+    let dx_full_bsd = g.permute(dx_full_sbd, [1, 0, 2])?
 
+    let local_in = g.input(heme.Tensor.zeros([local_seq, batch, dim])?)
     let scale_node: heme.Node = g.scalar(0.0)
     let bias_node: Option<heme.Node> = .None
     let local_out_raw: heme.Node = match kind {
@@ -815,10 +1010,7 @@ pub fn SequenceParallelNorm.open(
     }
     let local_out_sink = tp_make_sink_copy(mut g, local_out_raw)?
 
-    let dy_full = g.input(heme.Tensor.zeros([seq_len, batch, dim])?)
     let dy_local = g.input(heme.Tensor.zeros([local_seq, batch, dim])?)
-    let dx_full = g.input(heme.Tensor.zeros([seq_len, batch, dim])?)
-
     let vjp = g.vjp(local_out_raw, dy_local)?
     let dx_local = ensure_sink(mut g, vjp.get(local_in)?)?
     let dscale = ensure_sink(mut g, vjp.get(scale_node)?)?
@@ -833,8 +1025,11 @@ pub fn SequenceParallelNorm.open(
     errdefer close_handles(handles)
 
     SequenceParallelNorm {
+        pg: move pg_opt,
         handles,
         devices: devices.to_vec(),
+        world,
+        ranked_self,
         norm_kind: kind,
         batch,
         seq_len,
@@ -842,31 +1037,80 @@ pub fn SequenceParallelNorm.open(
         dim,
         full_elems,
         local_elems,
-        plan_count: plan.count,
+        in_perm_prefix: plan_lookup(plan, full_in_sbd)?.prefix,
+        out_perm_prefix: plan_lookup(plan, full_out_bsd)?.prefix,
+        dy_perm_prefix: plan_lookup(plan, dy_full_sbd)?.prefix,
+        dx_perm_prefix: plan_lookup(plan, dx_full_bsd)?.prefix,
         fwd_prefix: plan_lookup(plan, local_out_sink)?.prefix,
-        full_in_slot: slot(plan, full_in),
+        plan_count: plan.count,
+        full_in_bsd_slot: slot(plan, full_in_bsd),
+        full_in_sbd_slot: slot(plan, full_in_sbd),
         local_in_slot: slot(plan, local_in),
         scale_slot: slot(plan, scale_node),
         bias_slot: if bias_node is .Some(bn) { .Some(slot(plan, bn)) } else { .None },
         local_out_slot: slot(plan, local_out_sink),
-        full_out_slot: slot(plan, full_out),
-        dy_full_slot: slot(plan, dy_full),
+        full_out_sbd_slot: slot(plan, full_out_sbd),
+        full_out_bsd_slot: slot(plan, full_out_bsd),
+        dy_full_bsd_slot: slot(plan, dy_full_bsd),
+        dy_full_sbd_slot: slot(plan, dy_full_sbd),
         dy_local_slot: slot(plan, dy_local),
         dx_local_slot: slot(plan, dx_local),
-        dx_full_slot: slot(plan, dx_full),
+        dx_full_sbd_slot: slot(plan, dx_full_sbd),
+        dx_full_bsd_slot: slot(plan, dx_full_bsd),
         dscale_slot: slot(plan, dscale),
         dbias_slot: if dbias is .Some(dbn) { .Some(slot(plan, dbn)) } else { .None },
     }
 }
 
-/// Consumes `sp` and releases all per-rank native device handles.
-pub fn SequenceParallelNorm.close(move sp: SequenceParallelNorm) needs { Native } {
-    let SequenceParallelNorm { handles, .. } = sp
-    close_handles(handles)
+/// Opens a `SequenceParallelNorm` over `[batch, seq_len, dim]` (`seq_len % devices.len() == 0`).
+pub fn SequenceParallelNorm.open(
+    batch: u64,
+    seq_len: u64,
+    dim: u64,
+    kind: heme.NormKind,
+    epsilon: f32,
+    scale: heme.Tensor,
+    bias: Option<heme.Tensor>,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> SequenceParallelNorm needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    sp_open_core(
+        batch, seq_len, dim, kind, epsilon, scale, bias, path, devices, devices.len(), .None, .None, options,
+    )?
 }
 
-/// Returns the number of devices (`W`) across which the sequence axis is sharded.
-pub fn SequenceParallelNorm.world_size(sp: SequenceParallelNorm) -> u64 { sp.handles.len() }
+/// Opens a `SequenceParallelNorm` backed by an existing local or ranked multi-node `ProcessGroup`.
+pub fn SequenceParallelNorm.open_with_pg(
+    batch: u64,
+    seq_len: u64,
+    dim: u64,
+    kind: heme.NormKind,
+    epsilon: f32,
+    scale: heme.Tensor,
+    bias: Option<heme.Tensor>,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> SequenceParallelNorm needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path().clone()
+    let devices: Vec<i32> = if !pg.is_local() { [pg.device()] } else { pg.devices().to_vec() }
+    let world = pg.world_size().to_u64()
+    let ranked_self: Option<u64> = if !pg.is_local() { .Some(pg.rank().to_u64()) } else { .None }
+    sp_open_core(
+        batch, seq_len, dim, kind, epsilon, scale, bias, path, devices, world, ranked_self, .Some(move pg), options,
+    )?
+}
+
+/// Consumes `sp` and releases all per-rank native device handles and any owned `ProcessGroup`.
+pub fn SequenceParallelNorm.close(move sp: SequenceParallelNorm) needs { Native } {
+    let SequenceParallelNorm { pg, handles, .. } = sp
+    close_handles(handles)
+    if move pg is .Some(group) { ProcessGroup.close(move group) }
+}
+
+/// Returns the number of ranks (`W`) across which the sequence axis is sharded.
+pub fn SequenceParallelNorm.world_size(sp: SequenceParallelNorm) -> u64 { sp.world }
 /// Returns a borrowed slice of the device ordinals owned by this norm in rank order.
 pub fn SequenceParallelNorm.devices(sp: SequenceParallelNorm) -> [i32] from { sp } {
     sp.devices.view_of()
@@ -875,6 +1119,8 @@ pub fn SequenceParallelNorm.devices(sp: SequenceParallelNorm) -> [i32] from { sp
 pub fn SequenceParallelNorm.kind(sp: SequenceParallelNorm) -> heme.NormKind { sp.norm_kind }
 /// Returns the per-device sequence shard length (`seq_len / world_size`).
 pub fn SequenceParallelNorm.local_seq_len(sp: SequenceParallelNorm) -> u64 { sp.local_seq }
+/// Returns `true` because `SequenceParallelNorm` executes `[B, S, D] <-> [S, B, D]` transposes on device.
+pub fn SequenceParallelNorm.uses_device_permute(_sp: SequenceParallelNorm) -> bool { true }
 
 /// Reads the replicated normalization scale parameter `[dim]` from rank 0 back to the host.
 pub fn SequenceParallelNorm.read_scale(
@@ -903,55 +1149,63 @@ priv fn sp_set_params(
     }
 }
 
-priv fn sp_exec_forward_sbd(
+// Executes the device-side sequence-parallel forward pipeline once `full_in_bsd_slot` has been
+// populated on every local handle; leaves `[B, S, D]` normalized output in `full_out_bsd_slot`
+// on EVERY local handle for zero-host-copy downstream `slot_copy_d2d`.
+priv fn sp_exec_forward_device_in_place(
     sp: SequenceParallelNorm,
-    rank_sbd_inputs: [Vec<f32>],
-) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let world = sp.handles.len()
-    for r in 0..world {
-        check_status(Native.write(sp.handles[r], sp.full_in_slot, rank_sbd_inputs[r]))?
+) needs { Native } fails { Error, heme.Error } {
+    for h in sp.handles {
+        check_status(Native.forward(h, sp.in_perm_prefix))?
     }
-    tp_reduce_scatter_slot(
-        sp.handles, sp.full_in_slot, sp.local_in_slot, sp.full_elems, sp.local_elems, .Sum,
+    tp_reduce_scatter_slot_ex(
+        sp.handles, sp.pg, sp.full_in_sbd_slot, sp.local_in_slot, sp.full_elems, sp.local_elems, .Sum,
     )?
     for h in sp.handles {
         check_status(Native.forward(h, sp.fwd_prefix))?
     }
-    tp_allgather_slot(sp.handles, sp.local_out_slot, sp.full_out_slot, sp.local_elems)?
-    let gathered = read_slot_vec(sp.handles[0], sp.full_out_slot, sp.full_elems)?
-    tp_permute_sbd_to_bsd(gathered, sp.batch, sp.seq_len, sp.dim)?
+    tp_allgather_slot_ex(sp.handles, sp.pg, sp.local_out_slot, sp.full_out_sbd_slot, sp.local_elems)?
+    for h in sp.handles {
+        check_status(Native.forward(h, sp.out_perm_prefix))?
+    }
 }
 
-priv fn sp_exec_backward_sbd(
+// Executes the device-side sequence-parallel backward pipeline once `dy_full_bsd_slot` has been
+// populated on every local handle; leaves `[B, S, D]` `dx` in `dx_full_bsd_slot` and reduced
+// `dscale`/`dbias` on every local handle.
+priv fn sp_exec_backward_device_in_place(
     sp: SequenceParallelNorm,
-    rank_sbd_dys: [Vec<f32>],
-) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
-    let world = sp.handles.len()
-    for r in 0..world {
-        check_status(Native.write(sp.handles[r], sp.dy_full_slot, rank_sbd_dys[r]))?
+) needs { Native } fails { Error, heme.Error } {
+    for h in sp.handles {
+        check_status(Native.forward(h, sp.dy_perm_prefix))?
     }
-    tp_reduce_scatter_slot(
-        sp.handles, sp.dy_full_slot, sp.dy_local_slot, sp.full_elems, sp.local_elems, .Sum,
+    tp_reduce_scatter_slot_ex(
+        sp.handles, sp.pg, sp.dy_full_sbd_slot, sp.dy_local_slot, sp.full_elems, sp.local_elems, .Sum,
     )?
     for h in sp.handles {
         check_status(Native.forward(h, sp.plan_count))?
     }
-    tp_allgather_slot(sp.handles, sp.dx_local_slot, sp.dx_full_slot, sp.local_elems)?
+    tp_allgather_slot_ex(sp.handles, sp.pg, sp.dx_local_slot, sp.dx_full_sbd_slot, sp.local_elems)?
     if sp.dbias_slot is .Some(dbs) {
         let slots: [u64; 2] = [sp.dscale_slot, dbs]
         let elems: [u64; 2] = [sp.dim, sp.dim]
-        bucketed_allreduce_slots_in_place(
-            sp.handles, slots, elems, .Sum, PG_DEFAULT_BUCKET_BYTES,
-        )?
+        tp_allreduce_slots(sp.handles, sp.pg, slots, elems, .Sum)?
     } else {
         let slots: [u64; 1] = [sp.dscale_slot]
         let elems: [u64; 1] = [sp.dim]
-        bucketed_allreduce_slots_in_place(
-            sp.handles, slots, elems, .Sum, PG_DEFAULT_BUCKET_BYTES,
-        )?
+        tp_allreduce_slots(sp.handles, sp.pg, slots, elems, .Sum)?
     }
-    let dx_sbd = read_slot_vec(sp.handles[0], sp.dx_full_slot, sp.full_elems)?
-    let dx = tp_permute_sbd_to_bsd(dx_sbd, sp.batch, sp.seq_len, sp.dim)?
+    for h in sp.handles {
+        check_status(Native.forward(h, sp.dx_perm_prefix))?
+    }
+}
+
+priv fn sp_read_backward_outputs(
+    sp: SequenceParallelNorm,
+) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    let dx = read_slot_tensor_with_elems(
+        sp.handles[0], sp.dx_full_bsd_slot, [sp.batch, sp.seq_len, sp.dim], sp.full_elems,
+    )?
     let dscale = read_slot_tensor_with_elems(sp.handles[0], sp.dscale_slot, [sp.dim], sp.dim)?
     let dbias: Option<heme.Tensor> = if sp.dbias_slot is .Some(dbs) {
         .Some(read_slot_tensor_with_elems(sp.handles[0], dbs, [sp.dim], sp.dim)?)
@@ -961,33 +1215,92 @@ priv fn sp_exec_backward_sbd(
     (move dx, move dscale, move dbias)
 }
 
+priv fn sp_stage_single_bsd(
+    sp: SequenceParallelNorm,
+    target_slot: u64,
+    x: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    if !x.shape().eq([sp.batch, sp.seq_len, sp.dim]) { fail heme.Error.IncompatibleShapes }
+    if sp.ranked_self is .Some(my_rank) {
+        if my_rank == 0 {
+            check_status(Native.write(sp.handles[0], target_slot, x.data()))?
+        } else {
+            let zeros = Vec.filled(sp.full_elems, 0.0f32)
+            check_status(Native.write(sp.handles[0], target_slot, zeros))?
+        }
+        return
+    }
+    check_status(Native.write(sp.handles[0], target_slot, x.data()))?
+    if sp.handles.len() > 1 {
+        let zeros = Vec.filled(sp.full_elems, 0.0f32)
+        for r in 1..sp.handles.len() {
+            check_status(Native.write(sp.handles[r], target_slot, zeros))?
+        }
+    }
+}
+
 priv fn sp_forward_borrowed(
     sp: SequenceParallelNorm,
     x: heme.Tensor,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    if !x.shape().eq([sp.batch, sp.seq_len, sp.dim]) { fail heme.Error.IncompatibleShapes }
-    let world = sp.handles.len()
-    let rank_inputs: Vec<Vec<f32>> = Vec.with_capacity(world)
-    rank_inputs.push(tp_permute_bsd_to_sbd(x.data(), sp.batch, sp.seq_len, sp.dim))
-    for _ in 1..world { rank_inputs.push(Vec.filled(sp.full_elems, 0.0f32)) }
-    sp_exec_forward_sbd(sp, rank_inputs)?
+    sp_stage_single_bsd(sp, sp.full_in_bsd_slot, x)?
+    sp_exec_forward_device_in_place(sp)?
+    read_slot_tensor_with_elems(
+        sp.handles[0], sp.full_out_bsd_slot, [sp.batch, sp.seq_len, sp.dim], sp.full_elems,
+    )?
+}
+
+// Runs sequence-parallel norm forward and copies each rank's `[B, S, D]` normalized output
+// directly on device into `dst_handles[r].dst_slot` via `slot_copy_d2d` (zero host round-trip).
+priv fn sp_forward_into_device_slots(
+    sp: SequenceParallelNorm,
+    x: heme.Tensor,
+    dst_handles: [u64],
+    dst_slot: u64,
+) needs { Native } fails { Error, heme.Error } {
+    sp_stage_single_bsd(sp, sp.full_in_bsd_slot, x)?
+    sp_exec_forward_device_in_place(sp)?
+    for r in 0..dst_handles.len() {
+        copy_slot_d2d_or_fallback(
+            dst_handles[r], dst_slot, sp.handles[r], sp.full_out_bsd_slot, sp.full_elems,
+        )?
+    }
+}
+
+// Copies per-rank partial `[B, S, D]` gradients directly on device from `src_handles[r].src_slot`
+// into `sp.handles[r].dy_full_bsd_slot` via `slot_copy_d2d` and executes sequence-parallel norm
+// backward with zero host permute or partial-gradient download.
+priv fn sp_backward_from_device_slots(
+    sp: SequenceParallelNorm,
+    src_handles: [u64],
+    src_slot: u64,
+) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    for r in 0..src_handles.len() {
+        copy_slot_d2d_or_fallback(
+            sp.handles[r], sp.dy_full_bsd_slot, src_handles[r], src_slot, sp.full_elems,
+        )?
+    }
+    sp_exec_backward_device_in_place(sp)?
+    sp_read_backward_outputs(sp)?
 }
 
 priv fn sp_backward_partials_borrowed(
     sp: SequenceParallelNorm,
     dy_partials: [heme.Tensor],
 ) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
-    let world = sp.handles.len()
-    if dy_partials.len() != world { fail heme.Error.IncompatibleShapes }
-    let dy_inputs: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for dp in dy_partials {
-        if !dp.shape().eq([sp.batch, sp.seq_len, sp.dim]) { fail heme.Error.IncompatibleShapes }
-        dy_inputs.push(tp_permute_bsd_to_sbd(dp.data(), sp.batch, sp.seq_len, sp.dim))
+    let n_local = sp.handles.len()
+    if dy_partials.len() != n_local { fail heme.Error.IncompatibleShapes }
+    for r in 0..n_local {
+        if !dy_partials[r].shape().eq([sp.batch, sp.seq_len, sp.dim]) {
+            fail heme.Error.IncompatibleShapes
+        }
+        check_status(Native.write(sp.handles[r], sp.dy_full_bsd_slot, dy_partials[r].data()))?
     }
-    sp_exec_backward_sbd(sp, dy_inputs)?
+    sp_exec_backward_device_in_place(sp)?
+    sp_read_backward_outputs(sp)?
 }
 
-/// Runs sequence-parallel normalization on `[B, S, D]` via device-side `ReduceScatter -> Norm -> AllGather`.
+/// Runs sequence-parallel normalization on `[B, S, D]` via device-side `Permute -> ReduceScatter -> Norm -> AllGather -> Permute`.
 pub fn SequenceParallelNorm.forward(
     mut sp: SequenceParallelNorm,
     x: heme.Tensor,
@@ -996,19 +1309,23 @@ pub fn SequenceParallelNorm.forward(
 }
 
 /// Runs sequence-parallel normalization over `W` partial `[B, S, D]` tensors whose sum is the input:
-/// `ReduceScatter(Sum)` along sequence -> local norm on each device -> `AllGather` back to `[B, S, D]`.
+/// device-side `Permute -> ReduceScatter(Sum)` along sequence -> local norm -> `AllGather -> Permute`.
 pub fn SequenceParallelNorm.forward_partials(
     mut sp: SequenceParallelNorm,
     partials: [heme.Tensor],
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let world = sp.handles.len()
-    if partials.len() != world { fail heme.Error.IncompatibleShapes }
-    let rank_inputs: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for p in partials {
-        if !p.shape().eq([sp.batch, sp.seq_len, sp.dim]) { fail heme.Error.IncompatibleShapes }
-        rank_inputs.push(tp_permute_bsd_to_sbd(p.data(), sp.batch, sp.seq_len, sp.dim))
+    let n_local = sp.handles.len()
+    if partials.len() != n_local { fail heme.Error.IncompatibleShapes }
+    for r in 0..n_local {
+        if !partials[r].shape().eq([sp.batch, sp.seq_len, sp.dim]) {
+            fail heme.Error.IncompatibleShapes
+        }
+        check_status(Native.write(sp.handles[r], sp.full_in_bsd_slot, partials[r].data()))?
     }
-    sp_exec_forward_sbd(sp, rank_inputs)?
+    sp_exec_forward_device_in_place(sp)?
+    read_slot_tensor_with_elems(
+        sp.handles[0], sp.full_out_bsd_slot, [sp.batch, sp.seq_len, sp.dim], sp.full_elems,
+    )?
 }
 
 /// Runs sequence-parallel norm backward given `[B, S, D]` `x` and `dy`, returning `(dx, dscale, dbias)`.
@@ -1021,21 +1338,16 @@ pub fn SequenceParallelNorm.backward(
         || !dy.shape().eq([sp.batch, sp.seq_len, sp.dim]) {
         fail heme.Error.IncompatibleShapes
     }
-    let world = sp.handles.len()
-    // Populate local_in on every rank via ReduceScatter.
-    let x_inputs: Vec<Vec<f32>> = Vec.with_capacity(world)
-    x_inputs.push(tp_permute_bsd_to_sbd(x.data(), sp.batch, sp.seq_len, sp.dim))
-    for _ in 1..world { x_inputs.push(Vec.filled(sp.full_elems, 0.0f32)) }
-    for r in 0..world {
-        check_status(Native.write(sp.handles[r], sp.full_in_slot, x_inputs[r]))?
+    sp_stage_single_bsd(sp, sp.full_in_bsd_slot, x)?
+    for h in sp.handles {
+        check_status(Native.forward(h, sp.in_perm_prefix))?
     }
-    tp_reduce_scatter_slot(
-        sp.handles, sp.full_in_slot, sp.local_in_slot, sp.full_elems, sp.local_elems, .Sum,
+    tp_reduce_scatter_slot_ex(
+        sp.handles, sp.pg, sp.full_in_sbd_slot, sp.local_in_slot, sp.full_elems, sp.local_elems, .Sum,
     )?
-    let dy_inputs: Vec<Vec<f32>> = Vec.with_capacity(world)
-    dy_inputs.push(tp_permute_bsd_to_sbd(dy.data(), sp.batch, sp.seq_len, sp.dim))
-    for _ in 1..world { dy_inputs.push(Vec.filled(sp.full_elems, 0.0f32)) }
-    sp_exec_backward_sbd(sp, dy_inputs)?
+    sp_stage_single_bsd(sp, sp.dy_full_bsd_slot, dy)?
+    sp_exec_backward_device_in_place(sp)?
+    sp_read_backward_outputs(sp)?
 }
 
 /// Runs sequence-parallel norm backward over `W` partial `dy_partials` (`[B, S, D]`) using the
@@ -1049,17 +1361,17 @@ pub fn SequenceParallelNorm.backward_partials_from_cached(
 
 // --- TensorParallelSession ---
 
-/// Multi-device Megatron Tensor-Parallel MLP / Transformer FFN session supporting forward,
-/// backward, and sharded optimizer training (`train_step`) across `W` devices:
+/// Multi-device / multi-node Megatron Tensor-Parallel MLP / Transformer FFN session supporting
+/// forward, backward, and sharded optimizer training (`train_step` and `train_step_parallel`)
+/// across `W` ranks:
 ///
 /// `[Optional SequenceParallelNorm] -> ColumnParallelLinear(W1, b1) -> Activation -> RowParallelLinear(W2, b2) [+ Optional Residual]`
 ///
-/// Each device `r` owns `W1_r: [in_dim, hidden / W]`, optional `b1_r: [hidden / W]`,
+/// Each rank `r` owns `W1_r: [in_dim, hidden / W]`, optional `b1_r: [hidden / W]`,
 /// `W2_r: [hidden / W, out_dim]`, and a dedicated sharded `SurrogateOpt` updating only its
-/// owned parameter shards. Forward reduces `y_partial_r` via device-side `AllReduce(Sum)`,
-/// and backward reduces `dx_partial_r` via device-side `AllReduce(Sum)` (or `ReduceScatter(Sum)`
-/// into `SequenceParallelNorm` when sequence parallelism is enabled).
+/// owned parameter shards.
 pub linear struct TensorParallelSession {
+    priv pg: Option<ProcessGroup>
     priv handles: Vec<u64>
     priv head_handle: u64
     priv sp_norm: Option<SequenceParallelNorm>
@@ -1075,7 +1387,6 @@ pub linear struct TensorParallelSession {
     priv has_b1: bool
     priv has_b2: bool
     priv has_norm_bias: bool
-    // Per-rank TP MLP slots.
     priv mlp_plan_count: u64
     priv mlp_fwd_prefix: u64
     priv x_slot: u64
@@ -1088,7 +1399,6 @@ pub linear struct TensorParallelSession {
     priv dw1_slot: u64
     priv db1_slot: Option<u64>
     priv dw2_slot: u64
-    // Post-AllReduce head (b2 + residual + MSE loss + dy/db2) on `devices[0]`.
     priv head_fwd_prefix: u64
     priv head_plan_count: u64
     priv head_ysum_slot: u64
@@ -1099,7 +1409,6 @@ pub linear struct TensorParallelSession {
     priv head_loss_slot: u64
     priv head_dy_slot: u64
     priv head_db2_slot: Option<u64>
-    // Optimizer & coordinator accumulation state.
     priv accum: HostAccum
 }
 
@@ -1136,6 +1445,33 @@ pub fn TensorParallelSession.open(
     )?
 }
 
+/// Opens a `TensorParallelSession` backed by an existing local `ProcessGroup`.
+pub fn TensorParallelSession.open_with_pg(
+    input_shape: [u64],
+    w1: heme.Tensor,
+    b1: Option<heme.Tensor>,
+    w2: heme.Tensor,
+    b2: Option<heme.Tensor>,
+    norm_scale: Option<heme.Tensor>,
+    norm_bias: Option<heme.Tensor>,
+    config: TpMlpConfig,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> TensorParallelSession needs { Native } fails { Error, heme.Error } {
+    if !pg.is_local() {
+        ProcessGroup.close(move pg)
+        fail heme.Error.InvalidHyperparameter
+    }
+    let path = pg.backend_path().clone()
+    let devices = pg.devices().to_vec()
+    tp_session_open_core(
+        input_shape, w1, b1, w2, b2, norm_scale, norm_bias,
+        config, optimizer, train_config, path, devices, .Some(move pg), options,
+    )?
+}
+
 /// Opens a `TensorParallelSession` with explicit initial `norm_scale` and `norm_bias` tensors.
 pub fn TensorParallelSession.open_with_norm_params(
     input_shape: [u64],
@@ -1153,6 +1489,31 @@ pub fn TensorParallelSession.open_with_norm_params(
     options: SessionOptions,
 ) -> TensorParallelSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
+    tp_session_open_core(
+        input_shape, w1, b1, w2, b2, norm_scale, norm_bias,
+        config, optimizer, train_config, path, devices, .None, options,
+    )?
+}
+
+priv fn tp_session_open_core(
+    input_shape: [u64],
+    w1: heme.Tensor,
+    b1: Option<heme.Tensor>,
+    w2: heme.Tensor,
+    b2: Option<heme.Tensor>,
+    norm_scale: Option<heme.Tensor>,
+    norm_bias: Option<heme.Tensor>,
+    config: TpMlpConfig,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    move pg_opt: Option<ProcessGroup>,
+    options: SessionOptions,
+) -> TensorParallelSession needs { Native } fails { Error, heme.Error } {
+    errdefer {
+        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
+    }
     validate_dist_train_config(train_config)?
     let world = devices.len()
     if input_shape.len() < 2 || w1.rank() != 2 || w2.rank() != 2 {
@@ -1177,7 +1538,6 @@ pub fn TensorParallelSession.open_with_norm_params(
     let out_shape = input_shape.to_vec()
     out_shape[out_shape.len() - 1] = out_dim
 
-    // Optional SequenceParallelNorm requires 3D [B, S, D] with S % W == 0.
     let sp_norm: Option<SequenceParallelNorm> = if config.norm is .Some(nkind) {
         if input_shape.len() != 3 { fail heme.Error.IncompatibleShapes }
         let .Some(sc) = norm_scale else { fail heme.Error.InvalidHyperparameter }
@@ -1200,7 +1560,6 @@ pub fn TensorParallelSession.open_with_norm_params(
     let has_b2 = b2.is_some()
     let has_norm_bias = config.norm is .Some(.LayerNorm)
 
-    // 1. Compile per-rank TP MLP forward + VJP backward graph.
     let g = heme.Graph.new()
     let x_node = g.input(heme.Tensor.zeros([rows, in_dim])?)
     let w1_node = g.parameter(heme.Tensor.zeros([in_dim, local_hidden])?)
@@ -1243,7 +1602,6 @@ pub fn TensorParallelSession.open_with_norm_params(
         check_status(Native.write(handles[r], w2_slot, w2_shards[r].data()))?
     }
 
-    // 2. Compile post-AllReduce head graph on devices[0]: y = y_sum (+ b2) (+ x_res), loss = mse(y, target).
     let hg = heme.Graph.new()
     let h_ysum = hg.input(heme.Tensor.zeros([rows, out_dim])?)
     let h_xres: Option<heme.Node> = if config.residual {
@@ -1276,7 +1634,6 @@ pub fn TensorParallelSession.open_with_norm_params(
     apply_options(head_handle, options)?
     configure(head_handle, hg, hplan)?
 
-    // 3. Open per-rank sharded SurrogateOpt sessions (rank 0 also owns unsharded b2 & norm params).
     let local_cfg = sharded_local_config(train_config)
     let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
     errdefer close_surrogate_opts(opts)
@@ -1317,6 +1674,7 @@ pub fn TensorParallelSession.open_with_norm_params(
     }
 
     TensorParallelSession {
+        pg: move pg_opt,
         handles,
         head_handle,
         sp_norm,
@@ -1359,13 +1717,14 @@ pub fn TensorParallelSession.open_with_norm_params(
 }
 
 /// Consumes `s` and releases all per-rank sharded optimizers, any `SequenceParallelNorm`,
-/// the head handle, and all rank handles.
+/// the head handle, all rank handles, and any owned `ProcessGroup`.
 pub fn TensorParallelSession.close(move s: TensorParallelSession) needs { Native } {
-    let TensorParallelSession { handles, head_handle, sp_norm, opts, .. } = s
+    let TensorParallelSession { pg, handles, head_handle, sp_norm, opts, .. } = s
     close_surrogate_opts(opts)
     if move sp_norm is .Some(sp) { SequenceParallelNorm.close(move sp) }
     if head_handle != 0 { Native.close(head_handle) }
     close_handles(handles)
+    if move pg is .Some(group) { ProcessGroup.close(move group) }
 }
 
 /// Returns the number of devices (`W`) participating in this tensor-parallel session.
@@ -1377,14 +1736,14 @@ pub fn TensorParallelSession.devices(s: TensorParallelSession) -> [i32] from { s
 /// Returns the `TpMlpConfig` describing activation, optional sequence-parallel norm, and residual connection.
 pub fn TensorParallelSession.config(s: TensorParallelSession) -> TpMlpConfig { s.cfg }
 
-priv fn tp_run_sp_forward(
+priv fn tp_stage_mlp_inputs(
     s: TensorParallelSession,
     x: heme.Tensor,
-) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+) needs { Native } fails { Error, heme.Error } {
     if s.sp_norm is .Some(sp) {
-        sp_forward_borrowed(sp, x)?
+        sp_forward_into_device_slots(sp, x, s.handles, s.x_slot)?
     } else {
-        x.clone()
+        broadcast_to_handles(s.handles, s.x_slot, x.data())?
     }
 }
 
@@ -1392,27 +1751,39 @@ priv fn tp_run_sp_backward(
     s: TensorParallelSession,
 ) -> Option<(heme.Tensor, heme.Tensor, Option<heme.Tensor>)> needs { Native } fails { Error, heme.Error } {
     let .Some(sp) = s.sp_norm else { return .None }
-    let dx_partials: Vec<heme.Tensor> = Vec.with_capacity(s.handles.len())
-    for h in s.handles {
-        dx_partials.push(read_slot_tensor(h, s.dx_partial_slot, s.input_shape)?)
-    }
-    .Some(sp_backward_partials_borrowed(sp, dx_partials)?)
+    .Some(sp_backward_from_device_slots(sp, s.handles, s.dx_partial_slot)?)
 }
 
-priv fn tp_run_mlp_forward(
+priv fn tp_run_mlp_forward_into_head(
     s: TensorParallelSession,
     x: heme.Tensor,
-) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
-    let mlp_in = tp_run_sp_forward(s, x)?
-    broadcast_to_handles(s.handles, s.x_slot, mlp_in.data())?
+) needs { Native } fails { Error, heme.Error } {
+    tp_stage_mlp_inputs(s, x)?
     for h in s.handles {
         check_status(Native.forward(h, s.mlp_fwd_prefix))?
     }
     let out_elems = s.rows * s.out_dim
     let slots: [u64; 1] = [s.y_partial_slot]
     let elems: [u64; 1] = [out_elems]
-    bucketed_allreduce_slots_in_place(s.handles, slots, elems, .Sum, PG_DEFAULT_BUCKET_BYTES)?
-    read_slot_vec(s.handles[0], s.y_partial_slot, out_elems)?
+    tp_allreduce_slots(s.handles, s.pg, slots, elems, .Sum)?
+    copy_slot_d2d_or_fallback(
+        s.head_handle, s.head_ysum_slot, s.handles[0], s.y_partial_slot, out_elems,
+    )?
+}
+
+priv fn tp_run_mlp_forward_into_head_par(
+    s: TensorParallelSession,
+    x: heme.Tensor,
+) needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    tp_stage_mlp_inputs(s, x)?
+    tp_run_handles_forward_par(s.handles, s.mlp_fwd_prefix)?
+    let out_elems = s.rows * s.out_dim
+    let slots: [u64; 1] = [s.y_partial_slot]
+    let elems: [u64; 1] = [out_elems]
+    tp_allreduce_slots(s.handles, s.pg, slots, elems, .Sum)?
+    copy_slot_d2d_or_fallback(
+        s.head_handle, s.head_ysum_slot, s.handles[0], s.y_partial_slot, out_elems,
+    )?
 }
 
 /// Runs distributed tensor-parallel forward across all `W` devices and returns `[..., out_dim]`.
@@ -1421,8 +1792,21 @@ pub fn TensorParallelSession.forward(
     x: heme.Tensor,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
     if !x.shape().eq(s.input_shape) { fail heme.Error.IncompatibleShapes }
-    let y_sum = tp_run_mlp_forward(s, x)?
-    check_status(Native.write(s.head_handle, s.head_ysum_slot, y_sum))?
+    tp_run_mlp_forward_into_head(s, x)?
+    if s.head_xres_slot is .Some(xrs) {
+        check_status(Native.write(s.head_handle, xrs, x.data()))?
+    }
+    check_status(Native.forward(s.head_handle, s.head_fwd_prefix))?
+    read_slot_tensor_with_elems(s.head_handle, s.head_yout_slot, s.out_shape, s.rows * s.out_dim)?
+}
+
+/// Runs distributed tensor-parallel forward concurrently across all `W` devices via `std.tasks.Tasks`.
+pub fn TensorParallelSession.forward_parallel(
+    mut s: TensorParallelSession,
+    x: heme.Tensor,
+) -> heme.Tensor needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    if !x.shape().eq(s.input_shape) { fail heme.Error.IncompatibleShapes }
+    tp_run_mlp_forward_into_head_par(s, x)?
     if s.head_xres_slot is .Some(xrs) {
         check_status(Native.write(s.head_handle, xrs, x.data()))?
     }
@@ -1440,7 +1824,7 @@ pub fn TensorParallelSession.backward(
     if !x.shape().eq(s.input_shape) || !dy.shape().eq(s.out_shape) {
         fail heme.Error.IncompatibleShapes
     }
-    let _ = tp_run_mlp_forward(s, x)?
+    tp_run_mlp_forward_into_head(s, x)?
     let world = s.handles.len()
 
     broadcast_to_handles(s.handles, s.dy_slot, dy.data())?
@@ -1487,9 +1871,7 @@ pub fn TensorParallelSession.backward(
     } else {
         let dx_slots: [u64; 1] = [s.dx_partial_slot]
         let dx_elems: [u64; 1] = [s.rows * s.in_dim]
-        bucketed_allreduce_slots_in_place(
-            s.handles, dx_slots, dx_elems, .Sum, PG_DEFAULT_BUCKET_BYTES,
-        )?
+        tp_allreduce_slots(s.handles, s.pg, dx_slots, dx_elems, .Sum)?
         read_slot_tensor(s.handles[0], s.dx_partial_slot, s.input_shape)?
     }
 
@@ -1497,48 +1879,14 @@ pub fn TensorParallelSession.backward(
     TpGradients { dx, dw1, db1, dw2, db2, d_norm_scale, d_norm_bias }
 }
 
-/// Runs one full distributed tensor-parallel training step (MSE loss against `target`) across
-/// all `W` devices: forward + AllReduce(Sum) -> loss & dy -> local backward + SP norm backward ->
-/// optional global norm clipping & accumulation -> per-rank sharded optimizer step.
-pub fn TensorParallelSession.train_step(
+priv fn tp_finish_train_step_core(
     mut s: TensorParallelSession,
-    x: heme.Tensor,
-    target: heme.Tensor,
-) -> f32 needs { Native } fails { Error, heme.Error } {
-    if !x.shape().eq(s.input_shape) || !target.shape().eq(s.out_shape) {
-        fail heme.Error.IncompatibleShapes
-    }
+    loss: f32,
+    move d_norm_scale_vec: Option<Vec<f32>>,
+    move d_norm_bias_vec: Option<Vec<f32>>,
+    step_opts: (mut [SurrogateOpt]) -> () fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
     let world = s.handles.len()
-
-    // 1. Forward + AllReduce(Sum) across W devices.
-    let y_sum = tp_run_mlp_forward(s, x)?
-    check_status(Native.write(s.head_handle, s.head_ysum_slot, y_sum))?
-    if s.head_xres_slot is .Some(xrs) {
-        check_status(Native.write(s.head_handle, xrs, x.data()))?
-    }
-    check_status(Native.write(s.head_handle, s.head_target_slot, target.data()))?
-    check_status(Native.forward(s.head_handle, s.head_plan_count))?
-
-    let loss_buf: [f32; 1] = [0.0]
-    check_status(Native.read(s.head_handle, s.head_loss_slot, mut loss_buf))?
-    let loss = loss_buf[0]
-    if !loss.is_finite() { fail Error.NonFinite }
-
-    // 2. Backward across W devices.
-    let dy = read_slot_vec(s.head_handle, s.head_dy_slot, s.rows * s.out_dim)?
-    broadcast_to_handles(s.handles, s.dy_slot, dy)?
-    for h in s.handles {
-        check_status(Native.forward(h, s.mlp_plan_count))?
-    }
-
-    let d_norm_scale_vec: Option<Vec<f32>> = .None
-    let d_norm_bias_vec: Option<Vec<f32>> = .None
-    if tp_run_sp_backward(s)? is .Some((_dx_n, dsc, dnb)) {
-        d_norm_scale_vec = .Some(dsc.data().to_vec())
-        if dnb is .Some(nb) { d_norm_bias_vec = .Some(nb.data().to_vec()) }
-    }
-
-    // 3. Collect all sharded + unsharded gradients in optimizer parameter order.
     let flat_grads: Vec<Vec<f32>> = []
     for r in 0..world {
         let h = s.handles[r]
@@ -1561,7 +1909,6 @@ pub fn TensorParallelSession.train_step(
     }
     check_grads_finite(flat_grads)?
 
-    // 4. Optional global gradient accumulation & global L2 norm clipping across all shards.
     let HostAccumResult { should_step, next_acc, step_grads } =
         host_accum_prepare(s.accum, move flat_grads)?
     if !should_step {
@@ -1569,7 +1916,6 @@ pub fn TensorParallelSession.train_step(
         return loss
     }
 
-    // 5. Stage gradients into per-rank sharded optimizers and step atomically.
     let cursor: u64 = 0
     for r in 0..world {
         let opt = s.opts[r]
@@ -1578,29 +1924,30 @@ pub fn TensorParallelSession.train_step(
             cursor += 1
         }
     }
-    step_multi_opt_seq(mut s.opts.view_of_mut())?
+    step_opts(mut s.opts.view_of_mut())?
 
-    // 6. Commit updated sharded parameters back to each rank (and broadcast unsharded params).
     host_accum_reset(mut s.accum)
     for r in 0..world {
         let opt = s.opts[r]
         let h = s.handles[r]
         let idx: u64 = 0
-        let new_w1 = read_slot_vec(opt.handle, opt.param_slots[idx], s.in_dim * s.local_hidden)?
-        check_status(Native.write(h, s.w1_slot, new_w1))?
+        copy_slot_d2d_or_fallback(
+            h, s.w1_slot, opt.handle, opt.param_slots[idx], s.in_dim * s.local_hidden,
+        )?
         idx += 1
         if s.b1_slot is .Some(bs1) {
-            let new_b1 = read_slot_vec(opt.handle, opt.param_slots[idx], s.local_hidden)?
-            check_status(Native.write(h, bs1, new_b1))?
+            copy_slot_d2d_or_fallback(h, bs1, opt.handle, opt.param_slots[idx], s.local_hidden)?
             idx += 1
         }
-        let new_w2 = read_slot_vec(opt.handle, opt.param_slots[idx], s.local_hidden * s.out_dim)?
-        check_status(Native.write(h, s.w2_slot, new_w2))?
+        copy_slot_d2d_or_fallback(
+            h, s.w2_slot, opt.handle, opt.param_slots[idx], s.local_hidden * s.out_dim,
+        )?
         idx += 1
         if r == 0 {
             if s.head_b2_slot is .Some(hb2) {
-                let new_b2 = read_slot_vec(opt.handle, opt.param_slots[idx], s.out_dim)?
-                check_status(Native.write(s.head_handle, hb2, new_b2))?
+                copy_slot_d2d_or_fallback(
+                    s.head_handle, hb2, opt.handle, opt.param_slots[idx], s.out_dim,
+                )?
                 idx += 1
             }
             if s.sp_norm is .Some(sp) {
@@ -1621,6 +1968,89 @@ pub fn TensorParallelSession.train_step(
         }
     }
     loss
+}
+
+/// Runs one full distributed tensor-parallel training step (MSE loss against `target`) across
+/// all `W` devices: forward + AllReduce(Sum) -> loss & dy -> local backward + SP norm backward ->
+/// optional global norm clipping & accumulation -> per-rank sharded optimizer step.
+pub fn TensorParallelSession.train_step(
+    mut s: TensorParallelSession,
+    x: heme.Tensor,
+    target: heme.Tensor,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    if !x.shape().eq(s.input_shape) || !target.shape().eq(s.out_shape) {
+        fail heme.Error.IncompatibleShapes
+    }
+
+    tp_run_mlp_forward_into_head(s, x)?
+    if s.head_xres_slot is .Some(xrs) {
+        check_status(Native.write(s.head_handle, xrs, x.data()))?
+    }
+    check_status(Native.write(s.head_handle, s.head_target_slot, target.data()))?
+    check_status(Native.forward(s.head_handle, s.head_plan_count))?
+
+    let loss_buf: [f32; 1] = [0.0]
+    check_status(Native.read(s.head_handle, s.head_loss_slot, mut loss_buf))?
+    let loss = loss_buf[0]
+    if !loss.is_finite() { fail Error.NonFinite }
+
+    tp_broadcast_from_slot_d2d(
+        s.head_handle, s.head_dy_slot, s.handles, s.dy_slot, s.rows * s.out_dim,
+    )?
+    for h in s.handles {
+        check_status(Native.forward(h, s.mlp_plan_count))?
+    }
+
+    let d_norm_scale_vec: Option<Vec<f32>> = .None
+    let d_norm_bias_vec: Option<Vec<f32>> = .None
+    if tp_run_sp_backward(s)? is .Some((_dx_n, dsc, dnb)) {
+        d_norm_scale_vec = .Some(dsc.data().to_vec())
+        if dnb is .Some(nb) { d_norm_bias_vec = .Some(nb.data().to_vec()) }
+    }
+
+    tp_finish_train_step_core(mut s, loss, move d_norm_scale_vec, move d_norm_bias_vec) { mut opts =>
+        step_multi_opt_seq(mut opts)?
+    }?
+}
+
+/// Runs one full distributed tensor-parallel training step executing per-rank forward, backward,
+/// and sharded optimizer steps concurrently across `std.tasks.Tasks`.
+pub fn TensorParallelSession.train_step_parallel(
+    mut s: TensorParallelSession,
+    x: heme.Tensor,
+    target: heme.Tensor,
+) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    if !x.shape().eq(s.input_shape) || !target.shape().eq(s.out_shape) {
+        fail heme.Error.IncompatibleShapes
+    }
+
+    tp_run_mlp_forward_into_head_par(s, x)?
+    if s.head_xres_slot is .Some(xrs) {
+        check_status(Native.write(s.head_handle, xrs, x.data()))?
+    }
+    check_status(Native.write(s.head_handle, s.head_target_slot, target.data()))?
+    check_status(Native.forward(s.head_handle, s.head_plan_count))?
+
+    let loss_buf: [f32; 1] = [0.0]
+    check_status(Native.read(s.head_handle, s.head_loss_slot, mut loss_buf))?
+    let loss = loss_buf[0]
+    if !loss.is_finite() { fail Error.NonFinite }
+
+    tp_broadcast_from_slot_d2d(
+        s.head_handle, s.head_dy_slot, s.handles, s.dy_slot, s.rows * s.out_dim,
+    )?
+    tp_run_handles_forward_par(s.handles, s.mlp_plan_count)?
+
+    let d_norm_scale_vec: Option<Vec<f32>> = .None
+    let d_norm_bias_vec: Option<Vec<f32>> = .None
+    if tp_run_sp_backward(s)? is .Some((_dx_n, dsc, dnb)) {
+        d_norm_scale_vec = .Some(dsc.data().to_vec())
+        if dnb is .Some(nb) { d_norm_bias_vec = .Some(nb.data().to_vec()) }
+    }
+
+    tp_finish_train_step_core(mut s, loss, move d_norm_scale_vec, move d_norm_bias_vec) { mut opts =>
+        step_multi_opt_par(mut opts)?
+    }?
 }
 
 /// Updates the learning rate on every rank's sharded optimizer.

@@ -17,6 +17,121 @@ priv fn close_handles(handles: [u64]) needs { Native } {
     }
 }
 
+priv fn free_buf_handles(bufs: [u64]) needs { Native } {
+    for b in bufs {
+        if b != 0 { Native.buf_free(b) }
+    }
+}
+
+// Copies a device slot directly from `src_handle:src_slot` into `dst_handle:dst_slot` via
+// ABI v4.1 `Native.slot_copy_d2d` without host round-trips, falling back to host read+write
+// only when `slot_copy_d2d` returns `STATUS_UNSUPPORTED`.
+priv fn copy_slot_d2d_or_fallback(
+    dst_handle: u64,
+    dst_slot: u64,
+    src_handle: u64,
+    src_slot: u64,
+    elems: u64,
+) needs { Native } fails { Error } {
+    let rc = Native.slot_copy_d2d(dst_handle, dst_slot, src_handle, src_slot)
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let tmp = read_slot_vec(src_handle, src_slot, elems)?
+    check_status(Native.write(dst_handle, dst_slot, tmp))?
+}
+
+// Typed byte version of `copy_slot_d2d_or_fallback` for arbitrary native dtypes.
+priv fn copy_slot_d2d_bytes_or_fallback(
+    dst_handle: u64,
+    dst_slot: u64,
+    src_handle: u64,
+    src_slot: u64,
+    byte_len: u64,
+) needs { Native } fails { Error } {
+    let rc = Native.slot_copy_d2d(dst_handle, dst_slot, src_handle, src_slot)
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let tmp = Vec.filled(byte_len, 0u8)
+    check_status(Native.read_bytes(src_handle, src_slot, mut tmp.view_of_mut()))?
+    check_status(Native.write_bytes(dst_handle, dst_slot, tmp))?
+}
+
+// Device-resident slot backup for zero-host-copy atomic rollback across multi-device steps.
+priv struct DeviceSlotBackup {
+    priv handles: Vec<u64>
+    priv active: bool
+}
+
+priv fn empty_device_slot_backup() -> DeviceSlotBackup {
+    DeviceSlotBackup { handles: [], active: false }
+}
+
+priv fn open_device_slot_backup(
+    path: str,
+    devices: [i32],
+    slot_elems: [u64],
+) -> DeviceSlotBackup needs { Native } fails { Error } {
+    if devices.is_empty() || slot_elems.is_empty() { return empty_device_slot_backup() }
+    let handles: Vec<u64> = Vec.with_capacity(devices.len())
+    errdefer close_handles(handles)
+    let max_elems: u64 = 1
+    for e in slot_elems { if e > max_elems { max_elems = e } }
+    let zeros = Vec.filled(max_elems, 0.0f32)
+    for ord in devices {
+        let h = open_native(path, ord, slot_elems.len())?
+        handles.push(h)
+        for e in slot_elems {
+            check_status(Native.append(h, Spec { count: e }, zeros.view_of()[0..e]))?
+        }
+    }
+    DeviceSlotBackup { handles, active: true }
+}
+
+priv fn close_device_slot_backup(backup: DeviceSlotBackup) needs { Native } {
+    close_handles(backup.handles)
+}
+
+// Snapshots `src_slots` from each replica handle into its co-located device backup handle via
+// `slot_copy_d2d` (zero host round-trip). Returns `false` if `slot_copy_d2d` is unsupported.
+priv fn snapshot_device_slot_backup(
+    backup: DeviceSlotBackup,
+    src_handles: [u64],
+    src_slots: [u64],
+) -> bool needs { Native } fails { Error } {
+    if !backup.active || backup.handles.len() != src_handles.len() { return false }
+    for r in 0..src_handles.len() {
+        let bh = backup.handles[r]
+        let sh = src_handles[r]
+        for i in 0..src_slots.len() {
+            let rc = Native.slot_copy_d2d(bh, i, sh, src_slots[i])
+            if rc == STATUS_UNSUPPORTED { return false }
+            check_status(rc)?
+        }
+    }
+    true
+}
+
+priv fn restore_device_slot_backup(
+    backup: DeviceSlotBackup,
+    dst_handles: [u64],
+    dst_slots: [u64],
+    succeeded: [bool],
+) needs { Native } fails { Error } {
+    for r in 0..dst_handles.len() {
+        if !succeeded[r] { continue }
+        let bh = backup.handles[r]
+        let dh = dst_handles[r]
+        for i in 0..dst_slots.len() {
+            check_status(Native.slot_copy_d2d(dh, dst_slots[i], bh, i))?
+        }
+    }
+}
+
+priv fn wait_collective_handles(comm_handle: u64, handles: [u64]) needs { Native } fails { Error } {
+    let work = active_work(comm_handle, handles, .AllReduce)
+    work.wait()?
+}
+
 priv fn reset_ready(mut ready: [u64]) {
     for i in 0..ready.len() { ready[i] = 0 }
 }
@@ -497,24 +612,28 @@ priv fn partition_slot_buckets_elems(
     buckets
 }
 
-priv fn bucketed_allreduce_prepartitioned(
+priv fn bucketed_allreduce_prepartitioned_comm(
+    comm_handle: u64,
     handles: [u64],
     slots: [u64],
     slot_elems: [u64],
     buckets: [Vec<u64>],
     op: CollectiveOp,
-) needs { Native } fails { Error, heme.Error } {
-    if handles.len() <= 1 || slots.is_empty() { return }
+) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
+    if (comm_handle == 0 && handles.len() <= 1) || handles.is_empty() || slots.is_empty() {
+        return completed_work(.AllReduce)
+    }
     let op_code = collective_op_code(op)
     let use_host = for b in buckets {
-        let rc = Native.collective_allreduce(0, handles, b, op_code)
+        let rc = Native.collective_allreduce(comm_handle, handles, b, op_code)
         if rc == STATUS_OK { continue }
         if rc == STATUS_UNSUPPORTED { break true }
         check_status(rc)?
     } else {
         false
     }
-    if !use_host { return }
+    if !use_host { return active_work(comm_handle, handles, .AllReduce) }
+    if comm_handle != 0 { fail Error.Unsupported }
     for i in 0..slots.len() {
         if op is .Mean {
             let rc_legacy = Native.allreduce_mean(handles, slots[i])
@@ -524,6 +643,18 @@ priv fn bucketed_allreduce_prepartitioned(
         let synced = host_allreduce_slot_op(handles, slots[i], slot_elems[i], op)?
         broadcast_to_handles(handles, slots[i], synced)?
     }
+    completed_work(.AllReduce)
+}
+
+priv fn bucketed_allreduce_prepartitioned(
+    handles: [u64],
+    slots: [u64],
+    slot_elems: [u64],
+    buckets: [Vec<u64>],
+    op: CollectiveOp,
+) needs { Native } fails { Error, heme.Error } {
+    let work = bucketed_allreduce_prepartitioned_comm(0, handles, slots, slot_elems, buckets, op)?
+    work.wait()?
 }
 
 // Device-side bucketed in-place AllReduce over `slots` across local `handles` using ABI v4
@@ -554,7 +685,8 @@ priv fn bucketed_allreduce_slots_in_place(
     bucketed_allreduce_prepartitioned(handles, slots, slot_elems, buckets, op)?
 }
 
-// Device-side Broadcast from `root` to all `handles`, with clean host fallback on HE_UNSUPPORTED.
+// Device-side Broadcast from `root` to all `handles`, preferring native collective_broadcast,
+// then peer `slot_copy_d2d` (zero host round-trip), with clean host fallback on HE_UNSUPPORTED.
 priv fn device_broadcast_slot(
     handles: [u64],
     target_slot: u64,
@@ -566,7 +698,18 @@ priv fn device_broadcast_slot(
     let rc = Native.collective_broadcast(0, handles, target_slot, root)
     if rc == STATUS_OK { return }
     if rc != STATUS_UNSUPPORTED { check_status(rc)? }
-    let src = read_slot_vec(handles[root.to_u64()], target_slot, elems)?
+    let root_idx = root.to_u64()
+    let root_h = handles[root_idx]
+    let d2d_ok = for r in 0..handles.len() {
+        if r == root_idx { continue }
+        let drc = Native.slot_copy_d2d(handles[r], target_slot, root_h, target_slot)
+        if drc == STATUS_UNSUPPORTED { break false }
+        check_status(drc)?
+    } else {
+        true
+    }
+    if d2d_ok { return }
+    let src = read_slot_vec(root_h, target_slot, elems)?
     broadcast_to_handles(handles, target_slot, src)?
 }
 
@@ -836,26 +979,113 @@ priv fn allreduce_slot_to_host(
     host_allreduce_slot_mean(handles, target_slot, elems)?
 }
 
-// --- Flat 2-Slot Device Collective Staging Buffer (ReduceScatter / AllGather / AllToAll) ---
+// --- Persistent Device-Backed Flat Collective Staging Buffer (ReduceScatter / AllGather / AllToAll) ---
+// Uses ABI v4.1 `Native.buf_alloc` + `Native.slot_alias_buf` + `Native.buf_copy_d2d` so
+// pack/collective/unpack cycles stay 100% device-resident without host CPU round-trips,
+// falling back transparently when a backend does not implement persistent device buffers.
 
 priv struct FlatCollectiveBuf {
     priv handles: Vec<u64>
+    priv full_bufs: Vec<u64>
+    priv shard_bufs: Vec<u64>
+    priv full_recv_bufs: Vec<u64>
     priv full_slot: u64
     priv shard_slot: u64
     priv full_recv_slot: u64
     priv shard_elems: u64
     priv full_elems: u64
+    priv comm_handle: u64
+    priv world_size: u64
+    priv device_backed: bool
 }
 
-priv fn open_flat_collective_buf(
+priv fn empty_flat_collective_buf() -> FlatCollectiveBuf {
+    FlatCollectiveBuf {
+        handles: [],
+        full_bufs: [],
+        shard_bufs: [],
+        full_recv_bufs: [],
+        full_slot: 0,
+        shard_slot: 1,
+        full_recv_slot: 2,
+        shard_elems: 0,
+        full_elems: 0,
+        comm_handle: 0,
+        world_size: 0,
+        device_backed: false,
+    }
+}
+
+priv fn try_alloc_and_alias_flat_bufs(
     path: str,
     devices: [i32],
+    handles: [u64],
+    full_elems: u64,
+    shard_elems: u64,
+) -> (Vec<u64>, Vec<u64>, Vec<u64>, bool) needs { Native } fails { Error } {
+    let n = devices.len()
+    let full_bufs: Vec<u64> = Vec.with_capacity(n)
+    let shard_bufs: Vec<u64> = Vec.with_capacity(n)
+    let full_recv_bufs: Vec<u64> = Vec.with_capacity(n)
+    errdefer {
+        free_buf_handles(full_recv_bufs)
+        free_buf_handles(shard_bufs)
+        free_buf_handles(full_bufs)
+    }
+    let ok: bool = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+        for r in 0..n {
+            let fb: u64 = 0
+            let rc0 = Native.buf_alloc(cpath, devices[r], full_elems, DTYPE_F32, mut fb)
+            if rc0 == STATUS_UNSUPPORTED { break false }
+            check_status(rc0)?
+            full_bufs.push(fb)
+
+            let sb: u64 = 0
+            let rc1 = Native.buf_alloc(cpath, devices[r], shard_elems, DTYPE_F32, mut sb)
+            if rc1 == STATUS_UNSUPPORTED { break false }
+            check_status(rc1)?
+            shard_bufs.push(sb)
+
+            let rb: u64 = 0
+            let rc2 = Native.buf_alloc(cpath, devices[r], full_elems, DTYPE_F32, mut rb)
+            if rc2 == STATUS_UNSUPPORTED { break false }
+            check_status(rc2)?
+            full_recv_bufs.push(rb)
+
+            let a0 = Native.slot_alias_buf(handles[r], 0, fb)
+            if a0 == STATUS_UNSUPPORTED { break false }
+            check_status(a0)?
+            let a1 = Native.slot_alias_buf(handles[r], 1, sb)
+            if a1 == STATUS_UNSUPPORTED { break false }
+            check_status(a1)?
+            let a2 = Native.slot_alias_buf(handles[r], 2, rb)
+            if a2 == STATUS_UNSUPPORTED { break false }
+            check_status(a2)?
+        } else {
+            true
+        }
+    }
+    if !ok {
+        free_buf_handles(full_recv_bufs)
+        free_buf_handles(shard_bufs)
+        free_buf_handles(full_bufs)
+        return ([], [], [], false)
+    }
+    (move full_bufs, move shard_bufs, move full_recv_bufs, true)
+}
+
+priv fn open_flat_collective_buf_ex(
+    path: str,
+    devices: [i32],
+    world_size: u64,
+    comm_handle: u64,
     shard_elems: u64,
 ) -> FlatCollectiveBuf needs { Native } fails { Error } {
-    let world = devices.len()
     let eff_shard = if shard_elems == 0 { 1 } else { shard_elems }
-    let full_elems = eff_shard * world
-    let handles: Vec<u64> = Vec.with_capacity(world)
+    let eff_world = if world_size == 0 { 1 } else { world_size }
+    let full_elems = eff_shard * eff_world
+    let handles: Vec<u64> = Vec.with_capacity(devices.len())
     errdefer close_handles(handles)
     let full_zeros = Vec.filled(full_elems, 0.0f32)
     let shard_zeros = Vec.filled(eff_shard, 0.0f32)
@@ -866,18 +1096,273 @@ priv fn open_flat_collective_buf(
         check_status(Native.append(h, Spec { count: eff_shard }, shard_zeros))?
         check_status(Native.append(h, Spec { count: full_elems }, full_zeros))?
     }
+    let (full_bufs, shard_bufs, full_recv_bufs, device_backed) =
+        try_alloc_and_alias_flat_bufs(path, devices, handles, full_elems, eff_shard)?
     FlatCollectiveBuf {
         handles,
+        full_bufs,
+        shard_bufs,
+        full_recv_bufs,
         full_slot: 0,
         shard_slot: 1,
         full_recv_slot: 2,
         shard_elems: eff_shard,
         full_elems,
+        comm_handle,
+        world_size: eff_world,
+        device_backed,
     }
+}
+
+priv fn open_flat_collective_buf(
+    path: str,
+    devices: [i32],
+    shard_elems: u64,
+) -> FlatCollectiveBuf needs { Native } fails { Error } {
+    open_flat_collective_buf_ex(path, devices, devices.len(), 0, shard_elems)?
+}
+
+priv fn open_flat_collective_buf_ranked(
+    path: str,
+    device: i32,
+    world_size: u64,
+    comm_handle: u64,
+    shard_elems: u64,
+) -> FlatCollectiveBuf needs { Native } fails { Error } {
+    let devs: [i32; 1] = [device]
+    open_flat_collective_buf_ex(path, devs, world_size, comm_handle, shard_elems)?
 }
 
 priv fn close_flat_collective_buf(buf: FlatCollectiveBuf) needs { Native } {
     close_handles(buf.handles)
+    free_buf_handles(buf.full_recv_bufs)
+    free_buf_handles(buf.shard_bufs)
+    free_buf_handles(buf.full_bufs)
+}
+
+// Per-rank persistent device-side staging slots aliased to `BufHandle`s so arbitrary slots from
+// any session can be packed into `FlatCollectiveBuf` and unpacked back via `slot_copy_d2d` +
+// `buf_copy_d2d` with ZERO host CPU memory transfers.
+priv struct FlatParamPacker {
+    priv staging_handles: Vec<u64>
+    priv param_bufs: Vec<Vec<u64>>
+    priv active: bool
+}
+
+priv fn empty_flat_param_packer() -> FlatParamPacker {
+    FlatParamPacker { staging_handles: [], param_bufs: [], active: false }
+}
+
+priv fn close_flat_param_packer(packer: FlatParamPacker) needs { Native } {
+    close_handles(packer.staging_handles)
+    for row in packer.param_bufs { free_buf_handles(row) }
+}
+
+priv fn free_buf_rows(rows: [Vec<u64>]) needs { Native } {
+    for row in rows { free_buf_handles(row) }
+}
+
+priv fn open_flat_param_packer(
+    path: str,
+    devices: [i32],
+    param_elems: [u64],
+) -> FlatParamPacker needs { Native } fails { Error } {
+    if devices.is_empty() || param_elems.is_empty() { return empty_flat_param_packer() }
+    let n_dev = devices.len()
+    let n_params = param_elems.len()
+    let staging_handles: Vec<u64> = Vec.with_capacity(n_dev)
+    let param_bufs: Vec<Vec<u64>> = Vec.with_capacity(n_dev)
+    errdefer {
+        close_handles(staging_handles)
+        free_buf_rows(param_bufs)
+    }
+    let max_p: u64 = 1
+    for e in param_elems { if e > max_p { max_p = e } }
+    let zeros = Vec.filled(max_p, 0.0f32)
+    let ok: bool = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed => fail Error.Load }
+        for r in 0..n_dev {
+            let sh = open_native(path, devices[r], n_params)?
+            staging_handles.push(sh)
+            let row_bufs: Vec<u64> = Vec.with_capacity(n_params)
+            errdefer free_buf_handles(row_bufs)
+            let row_ok = for pi in 0..n_params {
+                let elems = param_elems[pi]
+                check_status(Native.append(sh, Spec { count: elems }, zeros.view_of()[0..elems]))?
+                let bh: u64 = 0
+                let rc = Native.buf_alloc(cpath, devices[r], elems, DTYPE_F32, mut bh)
+                if rc == STATUS_UNSUPPORTED { break false }
+                check_status(rc)?
+                row_bufs.push(bh)
+                let arc = Native.slot_alias_buf(sh, pi, bh)
+                if arc == STATUS_UNSUPPORTED { break false }
+                check_status(arc)?
+            } else {
+                true
+            }
+            param_bufs.push(move row_bufs)
+            if !row_ok { break false }
+        } else {
+            true
+        }
+    }
+    if !ok {
+        close_handles(staging_handles)
+        free_buf_rows(param_bufs)
+        return empty_flat_param_packer()
+    }
+    FlatParamPacker { staging_handles, param_bufs, active: true }
+}
+
+// Device-resident ReduceScatter(Mean) from replica gradient slots directly into each owning
+// rank's `SurrogateOpt` gradient slots via `slot_copy_d2d` + `buf_copy_d2d` + native
+// `collective_reduce_scatter` (ZERO host CPU downloads/uploads!).
+// Returns `false` if the backend lacks ABI v4.1 D2D/buf support (caller falls back to host path).
+priv fn reduce_scatter_sharded_grads_device(
+    comm_buf: FlatCollectiveBuf,
+    packer: FlatParamPacker,
+    handles: [u64],
+    grad_slots: [u64],
+    opts: [SurrogateOpt],
+    param_elems: [u64],
+    param_owner: [u64],
+    grad_opt_slot: [u64],
+    param_shard_offset: [u64],
+    ranked_self: Option<u64>,
+) -> bool needs { Native } fails { Error } {
+    if !comm_buf.device_backed || !packer.active { return false }
+    let local_n = handles.len()
+    let shard_len = comm_buf.shard_elems
+    let n_params = param_elems.len()
+    // 1. Pack each local replica's gradient slots into its device flat buffer.
+    for r in 0..local_n {
+        let sh = packer.staging_handles[r]
+        let rh = handles[r]
+        let fb = comm_buf.full_bufs[r]
+        for pi in 0..n_params {
+            let rc_c = Native.slot_copy_d2d(sh, pi, rh, grad_slots[pi])
+            if rc_c == STATUS_UNSUPPORTED { return false }
+            check_status(rc_c)?
+            let dst_off_bytes = (param_owner[pi] * shard_len + param_shard_offset[pi]) * 4
+            let rc_b = Native.buf_copy_d2d(fb, dst_off_bytes, packer.param_bufs[r][pi], 0, param_elems[pi] * 4)
+            if rc_b == STATUS_UNSUPPORTED { return false }
+            check_status(rc_b)?
+        }
+    }
+    // 2. Execute device-side ReduceScatter(Mean) (or single-rank D2D copy when world == 1).
+    if comm_buf.world_size == 1 {
+        let rc_b = Native.buf_copy_d2d(
+            comm_buf.shard_bufs[0], 0, comm_buf.full_bufs[0], 0, shard_len * 4,
+        )
+        if rc_b == STATUS_UNSUPPORTED { return false }
+        check_status(rc_b)?
+    } else {
+        let rc = Native.collective_reduce_scatter(
+            comm_buf.comm_handle, comm_buf.handles, comm_buf.full_slot, comm_buf.shard_slot,
+            REDUCE_OP_MEAN,
+        )
+        if rc == STATUS_UNSUPPORTED { return false }
+        check_status(rc)?
+        wait_collective_handles(comm_buf.comm_handle, comm_buf.handles)?
+    }
+    // 3. Unpack each owning rank's reduced gradient shard directly into its optimizer grad slot.
+    for pi in 0..n_params {
+        let owner = param_owner[pi]
+        let local_idx: u64 = if ranked_self is .Some(my_rank) {
+            if owner != my_rank { continue }
+            0
+        } else {
+            owner
+        }
+        let off_bytes = param_shard_offset[pi] * 4
+        let rc_b = Native.buf_copy_d2d(
+            packer.param_bufs[local_idx][pi], 0, comm_buf.shard_bufs[local_idx], off_bytes,
+            param_elems[pi] * 4,
+        )
+        if rc_b == STATUS_UNSUPPORTED { return false }
+        check_status(rc_b)?
+        let rc_c = Native.slot_copy_d2d(
+            opts[local_idx].handle, grad_opt_slot[pi], packer.staging_handles[local_idx], pi,
+        )
+        if rc_c == STATUS_UNSUPPORTED { return false }
+        check_status(rc_c)?
+    }
+    true
+}
+
+// Device-resident AllGather of updated parameters from each owning rank's `SurrogateOpt` directly
+// back into every replica's parameter slots via `slot_copy_d2d` + `buf_copy_d2d` + native
+// `collective_allgather` (ZERO host CPU downloads/uploads!).
+priv fn allgather_sharded_params_device(
+    comm_buf: FlatCollectiveBuf,
+    packer: FlatParamPacker,
+    opts: [SurrogateOpt],
+    handles: [u64],
+    param_slots: [u64],
+    param_elems: [u64],
+    param_owner: [u64],
+    param_opt_slot: [u64],
+    param_shard_offset: [u64],
+    ranked_self: Option<u64>,
+) -> bool needs { Native } fails { Error } {
+    if !comm_buf.device_backed || !packer.active { return false }
+    let local_n = handles.len()
+    let shard_len = comm_buf.shard_elems
+    let n_params = param_elems.len()
+    // 1. Pack owned updated parameters from each owning optimizer into its device shard buffer.
+    for pi in 0..n_params {
+        let owner = param_owner[pi]
+        let local_idx: u64 = if ranked_self is .Some(my_rank) {
+            if owner != my_rank { continue }
+            0
+        } else {
+            owner
+        }
+        let rc_c = Native.slot_copy_d2d(
+            packer.staging_handles[local_idx], pi, opts[local_idx].handle, param_opt_slot[pi],
+        )
+        if rc_c == STATUS_UNSUPPORTED { return false }
+        check_status(rc_c)?
+        let rc_b = Native.buf_copy_d2d(
+            comm_buf.shard_bufs[local_idx], param_shard_offset[pi] * 4,
+            packer.param_bufs[local_idx][pi], 0, param_elems[pi] * 4,
+        )
+        if rc_b == STATUS_UNSUPPORTED { return false }
+        check_status(rc_b)?
+    }
+    // 2. Execute device-side AllGather across all ranks (or single-rank copy when world == 1).
+    if comm_buf.world_size == 1 {
+        let rc_b = Native.buf_copy_d2d(
+            comm_buf.full_bufs[0], 0, comm_buf.shard_bufs[0], 0, shard_len * 4,
+        )
+        if rc_b == STATUS_UNSUPPORTED { return false }
+        check_status(rc_b)?
+    } else {
+        let rc = Native.collective_allgather(
+            comm_buf.comm_handle, comm_buf.handles, comm_buf.shard_slot, comm_buf.full_slot,
+        )
+        if rc == STATUS_UNSUPPORTED { return false }
+        check_status(rc)?
+        wait_collective_handles(comm_buf.comm_handle, comm_buf.handles)?
+    }
+    // 3. Unpack full parameters from each rank's device full buffer into its replica param slots.
+    for r in 0..local_n {
+        let sh = packer.staging_handles[r]
+        let rh = handles[r]
+        let fb = comm_buf.full_bufs[r]
+        for pi in 0..n_params {
+            let src_off_bytes = (param_owner[pi] * shard_len + param_shard_offset[pi]) * 4
+            let rc_b = Native.buf_copy_d2d(
+                packer.param_bufs[r][pi], 0, fb, src_off_bytes, param_elems[pi] * 4,
+            )
+            if rc_b == STATUS_UNSUPPORTED { return false }
+            check_status(rc_b)?
+            let rc_c = Native.slot_copy_d2d(rh, param_slots[pi], sh, pi)
+            if rc_c == STATUS_UNSUPPORTED { return false }
+            check_status(rc_c)?
+        }
+    }
+    true
 }
 
 priv fn host_reduce_scatter_vecs(
@@ -981,25 +1466,26 @@ priv fn flat_reduce_scatter(
     rank_full: [Vec<f32>],
     op: CollectiveOp,
 ) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
-    let world = buf.handles.len()
-    if rank_full.len() != world { fail heme.Error.IncompatibleShapes }
-    if world == 1 {
+    let local_n = buf.handles.len()
+    if rank_full.len() != local_n { fail heme.Error.IncompatibleShapes }
+    if buf.world_size == 1 {
         return [rank_full[0].view_of()[0..buf.shard_elems].to_vec()]
     }
-    for r in 0..world {
+    for r in 0..local_n {
         check_status(Native.write(buf.handles[r], buf.full_slot, rank_full[r]))?
     }
     let rc = Native.collective_reduce_scatter(
-        0, buf.handles, buf.full_slot, buf.shard_slot, collective_op_code(op),
+        buf.comm_handle, buf.handles, buf.full_slot, buf.shard_slot, collective_op_code(op),
     )
     if rc == STATUS_OK {
-        let shards: Vec<Vec<f32>> = Vec.with_capacity(world)
-        for r in 0..world {
+        wait_collective_handles(buf.comm_handle, buf.handles)?
+        let shards: Vec<Vec<f32>> = Vec.with_capacity(local_n)
+        for r in 0..local_n {
             shards.push(read_slot_vec(buf.handles[r], buf.shard_slot, buf.shard_elems)?)
         }
         return shards
     }
-    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    if rc != STATUS_UNSUPPORTED || buf.comm_handle != 0 { check_status(rc)? }
     host_reduce_scatter_vecs(rank_full, buf.shard_elems, op)?
 }
 
@@ -1007,20 +1493,21 @@ priv fn flat_allgather(
     buf: FlatCollectiveBuf,
     rank_shards: [Vec<f32>],
 ) -> Vec<f32> needs { Native } fails { Error, heme.Error } {
-    let world = buf.handles.len()
-    if rank_shards.len() != world { fail heme.Error.IncompatibleShapes }
-    if world == 1 { return rank_shards[0].clone() }
-    for r in 0..world {
+    let local_n = buf.handles.len()
+    if rank_shards.len() != local_n { fail heme.Error.IncompatibleShapes }
+    if buf.world_size == 1 { return rank_shards[0].clone() }
+    for r in 0..local_n {
         check_status(Native.write(buf.handles[r], buf.shard_slot, rank_shards[r]))?
     }
-    let rc = Native.collective_allgather(0, buf.handles, buf.shard_slot, buf.full_slot)
+    let rc = Native.collective_allgather(buf.comm_handle, buf.handles, buf.shard_slot, buf.full_slot)
     if rc == STATUS_OK {
+        wait_collective_handles(buf.comm_handle, buf.handles)?
         return read_slot_vec(buf.handles[0], buf.full_slot, buf.full_elems)?
     }
-    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    if rc != STATUS_UNSUPPORTED || buf.comm_handle != 0 { check_status(rc)? }
     let out = Vec.filled(buf.full_elems, 0.0f32)
     let sh_len = buf.shard_elems
-    for r in 0..world {
+    for r in 0..local_n {
         let off = r * sh_len
         let _ = std.slice.copy_from(
             mut out.slice_mut(off, off + sh_len),
@@ -1034,26 +1521,29 @@ priv fn flat_alltoall(
     buf: FlatCollectiveBuf,
     rank_sends: [Vec<f32>],
 ) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
-    let world = buf.handles.len()
-    if rank_sends.len() != world { fail heme.Error.IncompatibleShapes }
-    if world == 1 { return [rank_sends[0].clone()] }
-    for r in 0..world {
+    let local_n = buf.handles.len()
+    if rank_sends.len() != local_n { fail heme.Error.IncompatibleShapes }
+    if buf.world_size == 1 { return [rank_sends[0].clone()] }
+    for r in 0..local_n {
         check_status(Native.write(buf.handles[r], buf.full_slot, rank_sends[r]))?
     }
-    let rc = Native.collective_alltoall(0, buf.handles, buf.full_slot, buf.full_recv_slot)
+    let rc = Native.collective_alltoall(
+        buf.comm_handle, buf.handles, buf.full_slot, buf.full_recv_slot,
+    )
     if rc == STATUS_OK {
-        let out: Vec<Vec<f32>> = Vec.with_capacity(world)
-        for r in 0..world {
+        wait_collective_handles(buf.comm_handle, buf.handles)?
+        let out: Vec<Vec<f32>> = Vec.with_capacity(local_n)
+        for r in 0..local_n {
             out.push(read_slot_vec(buf.handles[r], buf.full_recv_slot, buf.full_elems)?)
         }
         return out
     }
-    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    if rc != STATUS_UNSUPPORTED || buf.comm_handle != 0 { check_status(rc)? }
     let chunk = buf.shard_elems
-    let out: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for dst in 0..world {
+    let out: Vec<Vec<f32>> = Vec.with_capacity(local_n)
+    for dst in 0..local_n {
         let row = Vec.filled(buf.full_elems, 0.0f32)
-        for src in 0..world {
+        for src in 0..local_n {
             let s_off = dst * chunk
             let d_off = src * chunk
             let _ = std.slice.copy_from(
@@ -1128,8 +1618,10 @@ priv fn open_replicas(
 
 // Builds a lightweight surrogate-loss optimizer graph (`sum_i <w_i, g_in_i>`) on `device`
 // so `dL/dw_i == g_in_i` and every `heme.Optimizer` + `heme.TrainConfig` executes natively.
+// Includes an on-device `backup_handle` for zero-host-copy atomic rollback across ranks.
 priv struct SurrogateOpt {
     priv handle: u64
+    priv backup_handle: u64
     priv obj_slot: u64
     priv param_slots: Vec<u64>
     priv grad_slots: Vec<u64>
@@ -1142,6 +1634,7 @@ priv struct SurrogateOpt {
 priv fn empty_surrogate_opt() -> SurrogateOpt {
     SurrogateOpt {
         handle: 0,
+        backup_handle: 0,
         obj_slot: 0,
         param_slots: [],
         grad_slots: [],
@@ -1154,6 +1647,7 @@ priv fn empty_surrogate_opt() -> SurrogateOpt {
 
 priv fn close_surrogate_opts(opts: [SurrogateOpt]) needs { Native } {
     for opt in opts {
+        if opt.backup_handle != 0 { Native.close(opt.backup_handle) }
         if opt.handle != 0 { Native.close(opt.handle) }
     }
 }
@@ -1193,16 +1687,43 @@ priv fn open_surrogate_optimizer(
     let opt_updates = opt_g.updates()
     let state_slots: Vec<u64> = Vec.with_capacity(opt_updates.len())
     let state_elems: Vec<u64> = Vec.with_capacity(opt_updates.len())
+    let max_state_elem: u64 = 1
     let total_state_elems: u64 = 0
     for u in opt_updates {
         let tb = opt_plan.nodes[u.target.index()]
         state_slots.push(tb.slot)
         state_elems.push(tb.numel)
+        if tb.numel > max_state_elem { max_state_elem = tb.numel }
         total_state_elems += tb.numel
     }
-    let snap_buf = Vec.filled(total_state_elems, 0.0f32)
+    // Allocate a co-located device backup handle for D2D rollback (zero host snap_buf traffic!).
+    let backup_handle: u64 = 0
+    errdefer { if backup_handle != 0 { Native.close(backup_handle) } }
+    if !state_slots.is_empty() {
+        let bh = open_native(path, device, state_slots.len())?
+        errdefer Native.close(bh)
+        let zeros = Vec.filled(max_state_elem, 0.0f32)
+        for e in state_elems {
+            check_status(Native.append(bh, Spec { count: e }, zeros.view_of()[0..e]))?
+        }
+        // Probe whether `slot_copy_d2d` is supported; drop backup handle if unsupported.
+        let probe = Native.slot_copy_d2d(bh, 0, handle, state_slots[0])
+        if probe == STATUS_OK {
+            backup_handle = bh
+        } else if probe == STATUS_UNSUPPORTED {
+            Native.close(bh)
+        } else {
+            check_status(probe)?
+        }
+    }
+    let snap_buf: Vec<f32> = if backup_handle != 0 {
+        []
+    } else {
+        Vec.filled(total_state_elems, 0.0f32)
+    }
     SurrogateOpt {
-        handle, obj_slot, param_slots, grad_slots, lr_slots, state_slots, state_elems, snap_buf,
+        handle, backup_handle, obj_slot, param_slots, grad_slots, lr_slots,
+        state_slots, state_elems, snap_buf,
     }
 }
 
@@ -1231,13 +1752,20 @@ priv fn snapshot_multi_opt_in_place(
     for i in 0..opts.len() {
         let h = opts[i].handle
         if h == 0 { continue }
-        let off: u64 = 0
-        for si in 0..opts[i].state_slots.len() {
-            let elems = opts[i].state_elems[si]
-            check_status(Native.read(
-                h, opts[i].state_slots[si], mut opts[i].snap_buf.slice_mut(off, off + elems),
-            ))?
-            off += elems
+        let bh = opts[i].backup_handle
+        if bh != 0 {
+            for si in 0..opts[i].state_slots.len() {
+                check_status(Native.slot_copy_d2d(bh, si, h, opts[i].state_slots[si]))?
+            }
+        } else {
+            let off: u64 = 0
+            for si in 0..opts[i].state_slots.len() {
+                let elems = opts[i].state_elems[si]
+                check_status(Native.read(
+                    h, opts[i].state_slots[si], mut opts[i].snap_buf.slice_mut(off, off + elems),
+                ))?
+                off += elems
+            }
         }
     }
     true
@@ -1254,13 +1782,20 @@ priv fn rollback_multi_opt_on_err(
         for i in 0..opts.len() {
             if succeeded[i] {
                 let h = opts[i].handle
-                let off: u64 = 0
-                for si in 0..opts[i].state_slots.len() {
-                    let elems = opts[i].state_elems[si]
-                    check_status(Native.write(
-                        h, opts[i].state_slots[si], opts[i].snap_buf.view_of()[off..off + elems],
-                    ))?
-                    off += elems
+                let bh = opts[i].backup_handle
+                if bh != 0 {
+                    for si in 0..opts[i].state_slots.len() {
+                        check_status(Native.slot_copy_d2d(h, opts[i].state_slots[si], bh, si))?
+                    }
+                } else {
+                    let off: u64 = 0
+                    for si in 0..opts[i].state_slots.len() {
+                        let elems = opts[i].state_elems[si]
+                        check_status(Native.write(
+                            h, opts[i].state_slots[si], opts[i].snap_buf.view_of()[off..off + elems],
+                        ))?
+                        off += elems
+                    }
                 }
             }
         }

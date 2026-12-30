@@ -1,0 +1,520 @@
+/// Unit and end-to-end fault-recovery tests for `ElasticSupervisor` and reshardable
+/// `DistributedCheckpoint` (`HEME_DCKP` binary + CRC-32, exact Adam optimizer moment preservation,
+/// `.State` BatchNorm buffer preservation, and arbitrary `W_src -> W_dst` resharding across
+/// DP, ZeRO-1, ZeRO-2, FSDP `WholeParam` <-> `FlatParam`, Tensor Parallel, and Pipeline).
+namespace heme.cuda
+
+test "ElasticSupervisor tracks heartbeats, timeouts, failures, drains, scale-up, quorum, and ProcessGroup reconfig" {
+    provide { Native, std.tasks.PoolTasks } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let cfg = ElasticConfig {
+            min_world_size: 2,
+            max_world_size: 4,
+            heartbeat_timeout_ms: 1000,
+            max_restarts: 2,
+            quorum_fraction: 0.5,
+        }
+        let sup = ElasticSupervisor.new(cfg, [0, 1, 2, 3], 100)?
+        assert sup.generation() == 0 && sup.restart_count() == 0
+        assert sup.has_quorum() && !sup.needs_reconfigure()
+        assert sup.healthy_devices().view_of().eq([0, 1, 2, 3])
+
+        // Record heartbeats on ranks 0, 1, 2 at t=900; leave rank 3 stale at t=100.
+        sup.record_heartbeat(0, 900, 10)?
+        sup.record_heartbeat(1, 900, 10)?
+        sup.record_heartbeat(2, 900, 10)?
+        sup.mark_suspect(2)?
+        assert sup.rank_health(2)?.status == .Suspect
+
+        // Sweep timeouts at t=1200 -> rank 3 elapsed = 1100 > 1000 -> Failed!
+        let timed_out = sup.sweep_timeouts(1200)
+        assert timed_out.view_of().eq([3])
+        assert sup.failed_ranks().view_of().eq([3])
+        assert sup.needs_reconfigure() && sup.has_quorum()
+
+        // Explicitly fail rank 1 -> 2/4 = 0.5 still meets quorum!
+        sup.report_failure(1, -7)?
+        assert sup.healthy_devices().view_of().eq([0, 2])
+        assert sup.has_quorum()
+
+        // Reconfigure ProcessGroup -> compacts survivors [0, 2] to dense ranks [0, 1], gen = 1, restarts = 1!
+        let (plan1, pg1) = sup.reconfigure_process_group_parallel(ref_path)?
+        defer ProcessGroup.close(move pg1)
+        assert plan1.generation == 1 && plan1.new_world_size == 2
+        assert plan1.active_devices.view_of().eq([0, 2])
+        assert plan1.surviving_old_ranks.view_of().eq([0, 2])
+        assert plan1.removed_old_ranks.view_of().eq([1, 3])
+        assert pg1.world_size() == 2 && pg1.devices().eq([0, 2])
+        assert sup.generation() == 1 && sup.restart_count() == 1
+
+        // Scale up by adding device 1 and draining rank 1 (device 2) -> active [0, 1], gen = 2.
+        sup.add_device(1, 1300)?
+        sup.drain_rank(1)?
+        let (plan2, pg2) = sup.reconfigure_process_group(ref_path)?
+        defer ProcessGroup.close(move pg2)
+        assert plan2.generation == 2 && plan2.active_devices.view_of().eq([0, 1])
+        assert sup.restart_count() == 1 // graceful drain does NOT consume failure restart budget!
+        assert !sup.events().is_empty()
+
+        // Dropping below min_world_size (2) violates quorum and rejects reconfigure.
+        sup.report_failure(1, -9)?
+        assert !sup.has_quorum()
+        let no_quorum = try {
+            let _ = sup.plan_reconfigure()?
+            false
+        } catch { heme.Error.InvalidHyperparameter => true, _ => ? }
+        assert no_quorum
+    }
+}
+
+test "DistributedCheckpoint binary wire format, CRC-32 validation, save_with/load_with, and reshard_tensor_axis" {
+    let ckpt = DistributedCheckpoint {
+        metadata: CheckpointMetadata {
+            step: 42,
+            epoch: 3,
+            lr: 0.0025,
+            source_world_size: 4,
+            generation: 2,
+            strategy: .FsdpFlatParam,
+            tags: [("run", "smoke"), ("mesh", "2x2")],
+        },
+        params: [
+            CheckpointTensorEntry { name: "w0", shape: [2, 2], values: [1.0, -2.0, 3.5, 4.25] },
+        ],
+        optimizer_group_scalars: [0.81, 0.998001],
+        optimizer_params: [
+            CheckpointOptimizerParam {
+                param_name: "w0",
+                states: [[0.1, 0.2, 0.3, 0.4], [0.01, 0.02, 0.03, 0.04]],
+            },
+        ],
+        state_buffers: [
+            CheckpointTensorEntry { name: "bn_mean", shape: [2], values: [0.5, -0.5] },
+        ],
+        rng: CheckpointRngState { seed: 12345, step_offset: 42, counters: [7.0] },
+    }
+
+    // Round-trip through save_with / load_with callbacks (caps: [] clean).
+    let store: Vec<u8> = []
+    ckpt.save_with { raw => store = raw.to_vec() }
+    let loaded = DistributedCheckpoint.load_with({ => store.clone() })?
+    assert loaded.metadata.step == 42 && loaded.metadata.epoch == 3
+    assert (loaded.metadata.lr - 0.0025).abs() < 1.0e-7
+    assert loaded.metadata.source_world_size == 4 && loaded.metadata.generation == 2
+    assert loaded.metadata.strategy == .FsdpFlatParam
+    assert loaded.metadata.tags.len() == 2 && loaded.metadata.tags[1].1 == "2x2"
+    assert loaded.params[0].values.view_of().eq([1.0, -2.0, 3.5, 4.25])
+    assert loaded.optimizer_group_scalars.view_of().eq([0.81, 0.998001])
+    assert loaded.optimizer_params[0].states[1].view_of().eq([0.01, 0.02, 0.03, 0.04])
+    assert loaded.state_buffers[0].values.view_of().eq([0.5, -0.5])
+    assert loaded.rng.seed == 12345 && loaded.rng.counters.view_of().eq([7.0])
+
+    // Bit flip caught by CRC-32.
+    let corrupted = store.clone()
+    corrupted[20] = corrupted[20] ^ 0x55u8
+    let bad_crc = try {
+        let _ = DistributedCheckpoint.from_bytes(corrupted)?
+        false
+    } catch { heme.Error.IncompatibleCheckpoint => true, _ => ? }
+    assert bad_crc
+
+    // Truncation caught.
+    let bad_trunc = try {
+        let _ = DistributedCheckpoint.from_bytes(store[0..12])?
+        false
+    } catch { heme.Error.IncompatibleCheckpoint => true, _ => ? }
+    assert bad_trunc
+
+    // reshard_tensor_axis 4 shards -> 2 shards preserves exact merged tensor.
+    let full = heme.Tensor.new([2, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+    let sh4 = full.chunk(1, 4)?
+    let sh2 = reshard_tensor_axis(sh4, 1, 2)?
+    assert sh2.len() == 2 && sh2[0].shape().eq([2, 2])
+    cuda_assert_close(heme.Tensor.concat(sh2, 1)?, full, 0.00001)
+}
+
+test "Elastic fault recovery & resharding W=4->W=2 on DistributedSession preserves Adam moments and BatchNorm State" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x_all = heme.Tensor.new([8, 2], [
+            1.0, -0.5, -0.5, 1.0,  0.5, 0.5, -1.0, -0.25,
+            0.8, 0.3, -0.4, 0.9,   0.2, -0.7, -0.6, 0.4,
+        ])?
+        let y_all = heme.Tensor.new([8, 2], [
+            0.4, -0.2, -0.3, 0.6,  0.2, 0.3, -0.5, -0.1,
+            0.3, 0.1, -0.2, 0.5,   0.1, -0.4, -0.3, 0.2,
+        ])?
+        let w0_init = heme.Tensor.new([2, 2], [0.5, -0.25, 0.25, 0.5])?
+        let w1_init = heme.Tensor.new([2, 2], [0.3, 0.1, -0.2, 0.4])?
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+
+        // Uninterrupted 6-step CPU Adam reference (pure deterministic batch-invariant gradients).
+        let g_cpu = heme.Graph.new()
+        let (_, _, w0c, w1c, lc) = dist_two_matmul_graph(mut g_cpu, x_all, y_all, w0_init, w1_init)?
+        g_cpu.minimize(lc, opt)?
+        let cpu_losses: Vec<f32> = []
+        for _ in 0..6 { cpu_losses.push(g_cpu.train_step()?) }
+
+        // Phase 1: Train 3 steps on W = 4 ranks monitored by ElasticSupervisor.
+        let sup = ElasticSupervisor.new(ElasticConfig { min_world_size: 2 }, [0, 1, 2, 3], 0)?
+        let raw_bytes: Vec<u8> = {
+            let g4 = heme.Graph.new()
+            let (x4, y4, _, _, l4) = dist_two_matmul_graph(
+                mut g4, heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?, w0_init, w1_init,
+            )?
+            let pg4 = ProcessGroup.local(ref_path, [0, 1, 2, 3])?
+            let dp4 = DistributedSession.open_grad_allreduce_with_pg(
+                mut g4, l4, opt, heme.TrainConfig {}, move pg4, SessionOptions {},
+            )?
+            defer DistributedSession.close(move dp4)
+            dp4.assign_shards(x4, x_all.chunk(0, 4)?)?
+            dp4.assign_shards(y4, y_all.chunk(0, 4)?)?
+            for step in 0..3 {
+                let l = dp4.train_step()?
+                assert (l - cpu_losses[step]).abs() < 0.0003
+                for r in 0..4 { sup.record_heartbeat(r, (step + 1) * 100, step + 1)? }
+            }
+            DistributedCheckpoint.capture_distributed(dp4, 3, 0, 0.05, sup.generation(), 7)?.to_bytes()
+        }
+
+        // Simulate failures on ranks 1 & 3 and reconfigure to W = 2!
+        sup.report_failure(1, -1)?
+        sup.report_failure(3, -1)?
+        let g2 = heme.Graph.new()
+        let (x2, y2, w0_2, w1_2, l2) = dist_two_matmul_graph(
+            mut g2, heme.Tensor.zeros([4, 2])?, heme.Tensor.zeros([4, 2])?,
+            heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?,
+        )?
+        let (reconfig, pg2) = sup.reconfigure_process_group(ref_path)?
+        let dp2 = DistributedSession.open_grad_allreduce_with_pg(
+            mut g2, l2, opt, heme.TrainConfig {}, move pg2, SessionOptions {},
+        )?
+        defer DistributedSession.close(move dp2)
+        assert reconfig.new_world_size == 2 && reconfig.generation == 1
+
+        let restored = DistributedCheckpoint.from_bytes(raw_bytes)?
+        restored.restore_distributed(mut dp2)?
+
+        dp2.assign_shards(x2, x_all.chunk(0, 2)?)?
+        dp2.assign_shards(y2, y_all.chunk(0, 2)?)?
+        for step in 3..6 {
+            let l = dp2.train_step()?
+            assert (l - cpu_losses[step]).abs() < 0.0003
+        }
+        cuda_assert_close(dp2.read_replica(0, w0_2)?, g_cpu.read(w0c)?, 0.0003)
+        cuda_assert_close(dp2.read_replica(1, w1_2)?, g_cpu.read(w1c)?, 0.0003)
+
+        // Also verify BatchNorm1d `.State` running_mean/running_var buffers survive W=4 -> W=2 checkpoint!
+        let (saved_rm, saved_rv, bn_bytes) = {
+            let g_bn4 = heme.Graph.new()
+            let xbn4 = g_bn4.input(heme.Tensor.zeros([2, 2])?)
+            let ybn4 = g_bn4.data(heme.Tensor.zeros([2, 2])?)
+            let wbn4 = g_bn4.parameter(w0_init.clone())
+            let bn4 = heme.BatchNorm1d.named_new(mut g_bn4, "bn", 2, 0.25, 1.0e-5)?
+            let hbn4 = g_bn4.matmul(xbn4, wbn4)?
+            let nbn4 = bn4.forward(mut g_bn4, hbn4)?
+            let lbn4 = g_bn4.mse(nbn4, ybn4)?
+            let dp_bn4 = DistributedSession.open_grad_allreduce(
+                mut g_bn4, lbn4, opt, heme.TrainConfig {}, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            defer DistributedSession.close(move dp_bn4)
+            dp_bn4.assign_shards(xbn4, x_all.chunk(0, 4)?)?
+            dp_bn4.assign_shards(ybn4, y_all.chunk(0, 4)?)?
+            let _ = dp_bn4.train_step()?
+            let _ = dp_bn4.train_step()?
+            let rm = dp_bn4.read_replica(0, bn4.running_mean)?
+            let rv = dp_bn4.read_replica(0, bn4.running_var)?
+            let bs = DistributedCheckpoint.capture_distributed(dp_bn4, 2, 0, 0.05, 0, 9)?.to_bytes()
+            (move rm, move rv, move bs)
+        }
+
+        let g_bn2 = heme.Graph.new()
+        let xbn2 = g_bn2.input(heme.Tensor.zeros([4, 2])?)
+        let ybn2 = g_bn2.data(heme.Tensor.zeros([4, 2])?)
+        let wbn2 = g_bn2.parameter(heme.Tensor.zeros([2, 2])?)
+        let bn2 = heme.BatchNorm1d.named_new(mut g_bn2, "bn", 2, 0.25, 1.0e-5)?
+        let hbn2 = g_bn2.matmul(xbn2, wbn2)?
+        let nbn2 = bn2.forward(mut g_bn2, hbn2)?
+        let lbn2 = g_bn2.mse(nbn2, ybn2)?
+        let dp_bn2 = DistributedSession.open_grad_allreduce(
+            mut g_bn2, lbn2, opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer DistributedSession.close(move dp_bn2)
+        let bn_ckpt = DistributedCheckpoint.from_bytes(bn_bytes)?
+        assert bn_ckpt.state_buffers.len() >= 2
+        bn_ckpt.restore_distributed(mut dp_bn2)?
+        cuda_assert_close(dp_bn2.read_replica(0, bn2.running_mean)?, saved_rm, 0.00001)
+        cuda_assert_close(dp_bn2.read_replica(1, bn2.running_var)?, saved_rv, 0.00001)
+    }
+}
+
+test "DistributedCheckpoint reshards ZeRO-1, ZeRO-2, and FSDP (WholeParam <-> FlatParam) across W=4 <-> W=2 with exact Adam parity" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let x_all = heme.Tensor.new([4, 2], [
+            1.0, -0.5, -0.5, 1.0,
+            0.5, 0.5, -1.0, -0.25,
+        ])?
+        let y_all = heme.Tensor.new([4, 2], [
+            0.4, -0.2, -0.3, 0.6,
+            0.2, 0.3, -0.5, -0.1,
+        ])?
+        let w0_init = heme.Tensor.new([2, 2], [0.5, -0.25, 0.25, 0.5])?
+        let w1_init = heme.Tensor.new([2, 2], [0.3, 0.1, -0.2, 0.4])?
+        let opt = heme.Optimizer.Adam { lr: 0.05, weight_decay: 0.01 }
+
+        // Uninterrupted 6-step CPU Adam reference.
+        let g_cpu = heme.Graph.new()
+        let (_, _, w0c, w1c, lc) = dist_two_matmul_graph(mut g_cpu, x_all, y_all, w0_init, w1_init)?
+        g_cpu.minimize(lc, opt)?
+        let cpu_losses: Vec<f32> = []
+        for _ in 0..6 { cpu_losses.push(g_cpu.train_step()?) }
+        let exp_w0 = g_cpu.read(w0c)?.to_owned()
+        let exp_w1 = g_cpu.read(w1c)?.to_owned()
+
+        // 1. ZeRO-1: W=4 (3 steps) -> checkpoint -> W=2 (3 steps).
+        let z1_bytes = {
+            let gz1_4 = heme.Graph.new()
+            let (xz1_4, yz1_4, _, _, lz1_4) = dist_two_matmul_graph(
+                mut gz1_4, heme.Tensor.zeros([1, 2])?, heme.Tensor.zeros([1, 2])?, w0_init, w1_init,
+            )?
+            let z1_4 = Zero1DistributedSession.open(
+                mut gz1_4, lz1_4, opt, heme.TrainConfig {}, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            defer Zero1DistributedSession.close(move z1_4)
+            z1_4.assign_shards(xz1_4, x_all.chunk(0, 4)?)?
+            z1_4.assign_shards(yz1_4, y_all.chunk(0, 4)?)?
+            for _ in 0..3 { let _ = z1_4.train_step()? }
+            DistributedCheckpoint.capture_zero1(z1_4, 3, 0, 0.05, 0, 1)?.to_bytes()
+        }
+
+        let gz1_2 = heme.Graph.new()
+        let (xz1_2, yz1_2, w0z1, w1z1, lz1_2) = dist_two_matmul_graph(
+            mut gz1_2, heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?,
+            heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?,
+        )?
+        let z1_2 = Zero1DistributedSession.open(
+            mut gz1_2, lz1_2, opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer Zero1DistributedSession.close(move z1_2)
+        DistributedCheckpoint.from_bytes(z1_bytes)?.restore_zero1(mut z1_2)?
+        z1_2.assign_shards(xz1_2, x_all.chunk(0, 2)?)?
+        z1_2.assign_shards(yz1_2, y_all.chunk(0, 2)?)?
+        for step in 3..6 {
+            assert (z1_2.train_step()? - cpu_losses[step]).abs() < 0.0003
+        }
+        cuda_assert_close(z1_2.read_replica(0, w0z1)?, exp_w0, 0.0003)
+        cuda_assert_close(z1_2.read_replica(1, w1z1)?, exp_w1, 0.0003)
+
+        // 2. ZeRO-2: W=2 (3 steps) -> checkpoint -> W=4 (3 steps) (scale-up!).
+        let z2_bytes = {
+            let gz2_2 = heme.Graph.new()
+            let (xz2_2, yz2_2, _, _, lz2_2) = dist_two_matmul_graph(
+                mut gz2_2, heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?, w0_init, w1_init,
+            )?
+            let z2_2 = Zero2DistributedSession.open(
+                mut gz2_2, lz2_2, opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+            )?
+            defer Zero2DistributedSession.close(move z2_2)
+            z2_2.assign_shards(xz2_2, x_all.chunk(0, 2)?)?
+            z2_2.assign_shards(yz2_2, y_all.chunk(0, 2)?)?
+            for _ in 0..3 { let _ = z2_2.train_step()? }
+            DistributedCheckpoint.capture_zero2(z2_2, 3, 0, 0.05, 0, 2)?.to_bytes()
+        }
+
+        let gz2_4 = heme.Graph.new()
+        let (xz2_4, yz2_4, w0z2, w1z2, lz2_4) = dist_two_matmul_graph(
+            mut gz2_4, heme.Tensor.zeros([1, 2])?, heme.Tensor.zeros([1, 2])?,
+            heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?,
+        )?
+        let z2_4 = Zero2DistributedSession.open(
+            mut gz2_4, lz2_4, opt, heme.TrainConfig {}, ref_path, [0, 1, 2, 3], SessionOptions {},
+        )?
+        defer Zero2DistributedSession.close(move z2_4)
+        DistributedCheckpoint.from_bytes(z2_bytes)?.restore_zero2(mut z2_4)?
+        z2_4.assign_shards(xz2_4, x_all.chunk(0, 4)?)?
+        z2_4.assign_shards(yz2_4, y_all.chunk(0, 4)?)?
+        for step in 3..6 {
+            assert (z2_4.train_step()? - cpu_losses[step]).abs() < 0.0003
+        }
+        cuda_assert_close(z2_4.read_replica(0, w0z2)?, exp_w0, 0.0003)
+        cuda_assert_close(z2_4.read_replica(3, w1z2)?, exp_w1, 0.0003)
+
+        // 3. FSDP: WholeParam (W=4, 3 steps) -> FlatParam (W=2, 3 steps) cross-strategy & cross-world!
+        let fsdp_bytes = {
+            let gf4 = heme.Graph.new()
+            let (xf4, yf4, _, _, lf4) = dist_two_matmul_graph(
+                mut gf4, heme.Tensor.zeros([1, 2])?, heme.Tensor.zeros([1, 2])?, w0_init, w1_init,
+            )?
+            let fsdp4 = FsdpSession.open_with_config(
+                mut gf4, lf4, opt, heme.TrainConfig {},
+                FsdpConfig { sharding: .WholeParam }, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            defer FsdpSession.close(move fsdp4)
+            fsdp4.assign_shards(xf4, x_all.chunk(0, 4)?)?
+            fsdp4.assign_shards(yf4, y_all.chunk(0, 4)?)?
+            for _ in 0..3 { let _ = fsdp4.train_step()? }
+            DistributedCheckpoint.capture_fsdp(mut fsdp4, 3, 0, 0.05, 0, 3)?.to_bytes()
+        }
+
+        let gf2 = heme.Graph.new()
+        let (xf2, yf2, w0f2, w1f2, lf2) = dist_two_matmul_graph(
+            mut gf2, heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?,
+            heme.Tensor.zeros([2, 2])?, heme.Tensor.zeros([2, 2])?,
+        )?
+        let fsdp2 = FsdpSession.open_with_config(
+            mut gf2, lf2, opt, heme.TrainConfig {},
+            FsdpConfig { sharding: .FlatParam }, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer FsdpSession.close(move fsdp2)
+        DistributedCheckpoint.from_bytes(fsdp_bytes)?.restore_fsdp(mut fsdp2)?
+        fsdp2.assign_shards(xf2, x_all.chunk(0, 2)?)?
+        fsdp2.assign_shards(yf2, y_all.chunk(0, 2)?)?
+        for step in 3..6 {
+            assert (fsdp2.train_step()? - cpu_losses[step]).abs() < 0.0003
+        }
+        cuda_assert_close(fsdp2.read_param(w0f2)?, exp_w0, 0.0003)
+        cuda_assert_close(fsdp2.read_param(w1f2)?, exp_w1, 0.0003)
+    }
+}
+
+test "DistributedCheckpoint reshards TensorParallel (TP=4 -> TP=2) and restores Pipeline with exact Adam parity" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        // 1. TensorParallel TP=4 (3 steps) -> resharded TP=2 (3 steps) matching uninterrupted 6-step CPU!
+        let x = dm_test_tensor([2, 4, 4], 0.16, 0.02)?
+        let target = dm_test_tensor([2, 4, 4], 0.14, -0.02)?
+        let w1 = dm_test_tensor([4, 8], 0.15, 0.01)?
+        let b1 = dm_test_tensor([8], 0.08, 0.02)?
+        let w2 = dm_test_tensor([8, 4], 0.15, -0.02)?
+        let b2 = dm_test_tensor([4], 0.08, -0.01)?
+        let opt = heme.Optimizer.Adam { lr: 0.04 }
+
+        let g_tp_cpu = heme.Graph.new()
+        let xtc = g_tp_cpu.input(x.clone())
+        let ytc = g_tp_cpu.data(target.clone())
+        let w1tc = g_tp_cpu.parameter(w1.clone())
+        let b1tc = g_tp_cpu.parameter(b1.clone())
+        let w2tc = g_tp_cpu.parameter(w2.clone())
+        let b2tc = g_tp_cpu.parameter(b2.clone())
+        let out_tc = g_tp_cpu.add(
+            g_tp_cpu.matmul(g_tp_cpu.silu(g_tp_cpu.add(g_tp_cpu.matmul(xtc, w1tc)?, b1tc)?)?, w2tc)?,
+            b2tc,
+        )?
+        let ltc = g_tp_cpu.mse(out_tc, ytc)?
+        g_tp_cpu.minimize(ltc, opt)?
+        let tp_cpu_losses: Vec<f32> = []
+        for _ in 0..6 { tp_cpu_losses.push(g_tp_cpu.train_step()?) }
+
+        let tp_bytes = {
+            let tp4 = TensorParallelSession.open(
+                [2, 4, 4], w1, .Some(b1), w2, .Some(b2),
+                TpMlpConfig { activation: .Silu, norm: .None, residual: false },
+                opt, heme.TrainConfig {}, ref_path, [0, 1, 2, 3], SessionOptions {},
+            )?
+            defer TensorParallelSession.close(move tp4)
+            for step in 0..3 {
+                assert (tp4.train_step(x, target)? - tp_cpu_losses[step]).abs() < 0.0003
+            }
+            DistributedCheckpoint.capture_tensor_parallel(tp4, 3, 0, 0.04, 0, 4)?.to_bytes()
+        }
+
+        let tp2 = TensorParallelSession.open(
+            [2, 4, 4],
+            heme.Tensor.zeros([4, 8])?, .Some(heme.Tensor.zeros([8])?),
+            heme.Tensor.zeros([8, 4])?, .Some(heme.Tensor.zeros([4])?),
+            TpMlpConfig { activation: .Silu, norm: .None, residual: false },
+            opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer TensorParallelSession.close(move tp2)
+        DistributedCheckpoint.from_bytes(tp_bytes)?.restore_tensor_parallel(mut tp2)?
+        for step in 3..6 {
+            assert (tp2.train_step(x, target)? - tp_cpu_losses[step]).abs() < 0.0003
+        }
+        let ws = tp2.reconstruct_weights()?
+        cuda_assert_close(ws.w1, g_tp_cpu.read(w1tc)?.to_owned(), 0.0003)
+        cuda_assert_close(ws.w2, g_tp_cpu.read(w2tc)?.to_owned(), 0.0003)
+
+        // 2. PipelineSession capture + binary round-trip + restore preserving Adam moments.
+        let px = heme.Tensor.new([4, 2], [
+            1.0, -0.5, -0.5, 1.0,
+            0.5, 0.5, -1.0, -0.25,
+        ])?
+        let py = heme.Tensor.new([4, 2], [
+            0.4, -0.2, -0.3, 0.6,
+            0.2, 0.3, -0.5, -0.1,
+        ])?
+        let pw0 = heme.Tensor.new([2, 2], [0.5, -0.2, 0.25, 0.4])?
+        let pw1 = heme.Tensor.new([2, 2], [0.3, 0.1, -0.15, 0.45])?
+
+        let gp_cpu = heme.Graph.new()
+        let xpc = gp_cpu.input(px.clone())
+        let ypc = gp_cpu.data(py.clone())
+        let w0pc = gp_cpu.parameter(pw0.clone())
+        let w1pc = gp_cpu.parameter(pw1.clone())
+        let lpc = gp_cpu.mse(gp_cpu.matmul(gp_cpu.tanh(gp_cpu.matmul(xpc, w0pc)?)?, w1pc)?, ypc)?
+        gp_cpu.minimize(lpc, opt)?
+        let p_cpu_losses: Vec<f32> = []
+        for _ in 0..6 { p_cpu_losses.push(gp_cpu.train_step()?) }
+
+        let px_m = px.chunk(0, 2)?
+        let py_m = py.chunk(0, 2)?
+        let pipe_bytes = {
+            let gs0a = heme.Graph.new()
+            let x0a = gs0a.input(heme.Tensor.zeros([2, 2])?)
+            let w0a = gs0a.parameter(pw0.clone())
+            let y0a = gs0a.tanh(gs0a.matmul(x0a, w0a)?)?
+            let gs1a = heme.Graph.new()
+            let x1a = gs1a.input(heme.Tensor.zeros([2, 2])?)
+            let t1a = gs1a.data(heme.Tensor.zeros([2, 2])?)
+            let w1a = gs1a.parameter(pw1.clone())
+            let y1a = gs1a.matmul(x1a, w1a)?
+            let l1a = gs1a.mse(y1a, t1a)?
+            let inter_a: Vec<heme.Graph> = Vec.with_capacity(1)
+            inter_a.push(move gs0a)
+            let pipe_a = PipelineSession.open(
+                mut inter_a, [PipelineStageSpec { input: x0a, output: y0a }],
+                mut gs1a, PipelineFinalStageSpec { input: x1a, target: t1a, output: y1a, loss: l1a },
+                opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+            )?
+            defer PipelineSession.close(move pipe_a)
+            for step in 0..3 {
+                assert (pipe_a.train_step(px_m, py_m)? - p_cpu_losses[step]).abs() < 0.0003
+            }
+            DistributedCheckpoint.capture_pipeline(pipe_a, 3, 0, 0.04, 0, 5)?.to_bytes()
+        }
+
+        let gs0b = heme.Graph.new()
+        let x0b = gs0b.input(heme.Tensor.zeros([2, 2])?)
+        let w0b = gs0b.parameter(heme.Tensor.zeros([2, 2])?)
+        let y0b = gs0b.tanh(gs0b.matmul(x0b, w0b)?)?
+        let gs1b = heme.Graph.new()
+        let x1b = gs1b.input(heme.Tensor.zeros([2, 2])?)
+        let t1b = gs1b.data(heme.Tensor.zeros([2, 2])?)
+        let w1b = gs1b.parameter(heme.Tensor.zeros([2, 2])?)
+        let y1b = gs1b.matmul(x1b, w1b)?
+        let l1b = gs1b.mse(y1b, t1b)?
+        let inter_b: Vec<heme.Graph> = Vec.with_capacity(1)
+        inter_b.push(move gs0b)
+        let pipe_b = PipelineSession.open(
+            mut inter_b, [PipelineStageSpec { input: x0b, output: y0b }],
+            mut gs1b, PipelineFinalStageSpec { input: x1b, target: t1b, output: y1b, loss: l1b },
+            opt, heme.TrainConfig {}, ref_path, [0, 1], SessionOptions {},
+        )?
+        defer PipelineSession.close(move pipe_b)
+        DistributedCheckpoint.from_bytes(pipe_bytes)?.restore_pipeline(mut pipe_b)?
+        for step in 3..6 {
+            assert (pipe_b.train_step(px_m, py_m)? - p_cpu_losses[step]).abs() < 0.0003
+        }
+        cuda_assert_close(pipe_b.read_stage_param(0, w0b)?, gp_cpu.read(w0pc)?, 0.0003)
+        cuda_assert_close(pipe_b.read_stage_param(1, w1b)?, gp_cpu.read(w1pc)?, 0.0003)
+    }
+}

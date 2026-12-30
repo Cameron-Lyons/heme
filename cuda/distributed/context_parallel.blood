@@ -1,50 +1,792 @@
 /// Context / Ring Attention Parallelism (`RingAttentionSession`) for `heme.cuda`:
-/// splits `[B, H, T, Dh]` (`T % W == 0`, chunk size `C = T / W`) Q, K, V tensors into `W`
-/// sequence chunks across `W` devices and executes exact online-softmax Ring Attention
-/// (`.Full` and `.Causal` masks) in `W` ring steps with device-side P2P K/V ring passing
-/// (`ProcessGroup` / `pg_p2p_transfer_slot_checked`, with clean host fallback when P2P is unsupported).
+/// - Splits `[B, Hq, T, Dh]` queries and `[B, Hkv, T, Dh]` keys/values (`T % W == 0`,
+///   `Hq % Hkv == 0`) into `W` sequence chunks (`C = T / W`) across `W` devices or multi-node
+///   `ProcessGroup` ranks.
+/// - Executes **tiled online FlashAttention** (`tile_q`, `tile_kv`) so peak score memory stays
+///   `O(B * Hq * tile_q * tile_kv)` without materializing `[B, Hq, C, C]`.
+/// - Supports **GQA** (`Hkv != Hq`, transferring only `[B, Hkv, C, Dh]` KV chunks over P2P),
+///   `.Full`, `.Causal`, `.SlidingWindow`, and arbitrary `.Custom` additive masks.
+/// - Overlaps current-step tile compute with next-step double-buffered KV ring P2P transfers via
+///   dedicated ping-pong P2P staging handles and `std.tasks.Tasks`.
+/// - Provides exact FlashAttention-2 **backward** (`forward_with_lse`, `backward`, `backward_masked`,
+///   `backward_parallel`) and end-to-end **trainable** Q/K/V/O attention layer training
+///   (`open_trainable`, `train_step`, `train_step_parallel`, `set_lr`, `reconstruct_weights`).
 namespace heme.cuda
 
-/// Multi-device Ring Attention session executing exact online-softmax Flash/Ring Attention
-/// across `W` devices with ping-pong double-buffered KV ring transfers.
-///
-/// Each device `r` owns local `Q_r: [B, H, T / W, Dh]` and device-resident online-softmax
-/// running accumulators `(m_r, l_r, acc_r)`. At ring step `s in 0..W`, rank `r` processes K/V
-/// chunk `src = (r + W - s) % W`:
-/// - Step `s = 0` (`src == r`): initializes `(m_r, l_r, acc_r)` on diagonal block `(r, r)`
-///   (applying exact lower-triangular causal mask when `mask == .Causal`).
-/// - Steps `s = 1..W-1`: for `.Causal`, skips strictly upper-triangular blocks (`src > r`)
-///   and applies unmasked online-softmax updates on strictly lower blocks (`src < r`); for
-///   `.Full`, updates all blocks.
-/// - Between steps `s` and `s + 1`, rotates `(K, V)` from rank `r` to `(r + 1) % W` via
-///   `pg_p2p_transfer_slot_checked` into the opposite ping-pong buffer.
+// --- Public Configuration, Mask, Gradient, and Weight Types ---
+
+/// Configuration for `RingAttentionSession` supporting GQA (`num_kv_heads <= num_heads`)
+/// and tiled online FlashAttention (`tile_q`, `tile_kv`).
+@derive(Copy, Show)
+pub struct RingAttentionConfig {
+    pub batch: u64
+    pub num_heads: u64
+    pub num_kv_heads: u64
+    pub seq_len: u64
+    pub head_dim: u64
+    /// Query sub-tile length dividing `seq_len / world_size` (`0` uses full chunk).
+    pub tile_q: u64 = 0
+    /// Key/value sub-tile length dividing `seq_len / world_size` (`0` uses full chunk).
+    pub tile_kv: u64 = 0
+}
+
+/// Masking specification for `RingAttentionSession.forward_masked`, `backward_masked`, and `train_step`.
+pub enum RingAttentionMask {
+    /// Unmasked bidirectional attention.
+    Full
+    /// Lower-triangular causal mask (`key_pos <= query_pos`).
+    Causal
+    /// Sliding-window attention with window length `window_size >= 1`.
+    /// When `causal == true`, attends to `0 <= query_pos - key_pos < window_size`;
+    /// when `causal == false`, attends symmetrically to `|query_pos - key_pos| < window_size`.
+    SlidingWindow { window_size: u64, causal: bool = true }
+    /// Arbitrary additive score bias broadcastable to `[B, Hq, T, T]`
+    /// (accepts `[T, T]`, `[1, 1, T, T]`, `[B, 1, T, T]`, `[1, Hq, T, T]`, or `[B, Hq, T, T]`).
+    Custom(heme.Tensor)
+}
+
+/// Exact `(dq, dk, dv)` gradients produced by `RingAttentionSession.backward` / `backward_masked`.
+pub struct RingAttentionGradients {
+    pub dq: heme.Tensor
+    pub dk: heme.Tensor
+    pub dv: heme.Tensor
+}
+
+/// Reconstructed full-shape projection weights `(wq, wk, wv, wo)` from a trainable `RingAttentionSession`.
+pub struct RingAttentionWeights {
+    pub wq: heme.Tensor
+    pub wk: heme.Tensor
+    pub wv: heme.Tensor
+    pub wo: heme.Tensor
+}
+
+// --- Internal Mask & Tile Helpers ---
+
+@derive(Copy, Eq)
+priv enum CpTileMaskMode {
+    Skip
+    Unmasked
+    CausalDiag
+    CustomBias
+}
+
+priv fn cp_mask_from_attention_mask(mask: heme.AttentionMask) -> RingAttentionMask {
+    match mask {
+        .Full => .Full
+        .Causal => .Causal
+    }
+}
+
+priv fn cp_validate_mask(
+    mask: RingAttentionMask,
+    batch: u64,
+    heads: u64,
+    seq_len: u64,
+) fails { heme.Error } {
+    match mask {
+        .Full | .Causal => {}
+        .SlidingWindow { window_size, .. } => {
+            if window_size == 0 { fail .InvalidHyperparameter }
+        }
+        .Custom(bias) => {
+            let sh = bias.shape()
+            if sh.len() == 2 {
+                if sh[0] != seq_len || sh[1] != seq_len { fail .IncompatibleShapes }
+            } else if sh.len() == 4 {
+                if (sh[0] != 1 && sh[0] != batch)
+                    || (sh[1] != 1 && sh[1] != heads)
+                    || sh[2] != seq_len
+                    || sh[3] != seq_len {
+                    fail .IncompatibleShapes
+                }
+            } else {
+                fail .IncompatibleShapes
+            }
+        }
+    }
+}
+
+priv fn cp_classify_and_build_tile_bias(
+    mask: RingAttentionMask,
+    batch: u64,
+    heads: u64,
+    q_start: u64,
+    tile_q: u64,
+    kv_start: u64,
+    tile_kv: u64,
+) -> (CpTileMaskMode, Vec<f32>) {
+    let q_end = q_start + tile_q
+    let kv_end = kv_start + tile_kv
+    match mask {
+        .Full => (.Unmasked, [])
+        .Causal => {
+            if kv_start >= q_end { return (.Skip, []) }
+            if kv_end - 1 <= q_start { return (.Unmasked, []) }
+            if q_start == kv_start && tile_q == tile_kv { return (.CausalDiag, []) }
+            let tile = Vec.filled(batch * heads * tile_q * tile_kv, 0.0f32)
+            let plane = tile_q * tile_kv
+            for r in 0..tile_q {
+                let qp = q_start + r
+                for c in 0..tile_kv {
+                    let kp = kv_start + c
+                    if kp > qp {
+                        let off = r * tile_kv + c
+                        for bh in 0..batch * heads {
+                            tile[bh * plane + off] = std.f32.NEG_INFINITY
+                        }
+                    }
+                }
+            }
+            (.CustomBias, move tile)
+        }
+        .SlidingWindow { window_size, causal } => {
+            if causal {
+                if kv_start >= q_end || q_start >= (kv_end - 1) + window_size {
+                    return (.Skip, [])
+                }
+                if kv_end - 1 <= q_start && (q_end - 1) < kv_start + window_size {
+                    return (.Unmasked, [])
+                }
+            } else {
+                if kv_start >= (q_end - 1) + window_size || q_start >= (kv_end - 1) + window_size {
+                    return (.Skip, [])
+                }
+                if (q_end - 1) < kv_start + window_size && (kv_end - 1) < q_start + window_size {
+                    return (.Unmasked, [])
+                }
+            }
+            let plane = tile_q * tile_kv
+            let tile = Vec.filled(batch * heads * plane, 0.0f32)
+            let any_valid = false
+            for r in 0..tile_q {
+                let qp = q_start + r
+                for c in 0..tile_kv {
+                    let kp = kv_start + c
+                    let valid = if causal {
+                        kp <= qp && (qp - kp) < window_size
+                    } else {
+                        let dist = if qp >= kp { qp - kp } else { kp - qp }
+                        dist < window_size
+                    }
+                    if valid {
+                        any_valid = true
+                    } else {
+                        let off = r * tile_kv + c
+                        for bh in 0..batch * heads {
+                            tile[bh * plane + off] = std.f32.NEG_INFINITY
+                        }
+                    }
+                }
+            }
+            if !any_valid { return (.Skip, []) }
+            (.CustomBias, move tile)
+        }
+        .Custom(bias) => {
+            let sh = bias.shape()
+            let src = bias.data()
+            let seq_len = sh[sh.len() - 1]
+            let plane = tile_q * tile_kv
+            let tile = Vec.filled(batch * heads * plane, 0.0f32)
+            let all_neg_inf = true
+            let all_zero = true
+            let is_2d = sh.len() == 2
+            let b_stride: u64 = if is_2d || sh[0] == 1 { 0 } else { sh[1] * seq_len * seq_len }
+            let h_stride: u64 = if is_2d || sh[1] == 1 { 0 } else { seq_len * seq_len }
+            for b in 0..batch {
+                for h in 0..heads {
+                    let dst_bh = (b * heads + h) * plane
+                    let src_bh = b * b_stride + h * h_stride
+                    for r in 0..tile_q {
+                        let src_row = src_bh + (q_start + r) * seq_len + kv_start
+                        let dst_row = dst_bh + r * tile_kv
+                        for c in 0..tile_kv {
+                            let v = src[src_row + c]
+                            tile[dst_row + c] = v
+                            if v != std.f32.NEG_INFINITY { all_neg_inf = false }
+                            if v != 0.0 { all_zero = false }
+                        }
+                    }
+                }
+            }
+            if all_neg_inf { return (.Skip, []) }
+            if all_zero { return (.Unmasked, []) }
+            (.CustomBias, move tile)
+        }
+    }
+}
+
+priv fn cp_chunk_has_active_tile(
+    mask: RingAttentionMask,
+    q_rank: u64,
+    kv_rank: u64,
+    chunk_len: u64,
+) -> bool {
+    let q_start = q_rank * chunk_len
+    let q_end = q_start + chunk_len
+    let kv_start = kv_rank * chunk_len
+    let kv_end = kv_start + chunk_len
+    match mask {
+        .Full | .Custom(_) => true
+        .Causal => kv_start < q_end
+        .SlidingWindow { window_size, causal } => {
+            if causal {
+                kv_start < q_end && q_start < (kv_end - 1) + window_size
+            } else {
+                kv_start < (q_end - 1) + window_size && q_start < (kv_end - 1) + window_size
+            }
+        }
+    }
+}
+
+priv fn cp_extract_seq_tile(
+    chunk: [f32],
+    batch: u64,
+    heads: u64,
+    chunk_len: u64,
+    width: u64,
+    tile_start: u64,
+    tile_len: u64,
+) -> Vec<f32> {
+    if tile_start == 0 && tile_len == chunk_len { return chunk.to_vec() }
+    let bh = batch * heads
+    let out = Vec.filled(bh * tile_len * width, 0.0f32)
+    let src_stride = chunk_len * width
+    let dst_stride = tile_len * width
+    for idx in 0..bh {
+        let src_off = idx * src_stride + tile_start * width
+        let dst_off = idx * dst_stride
+        let _ = std.slice.copy_from(
+            mut out.slice_mut(dst_off, dst_off + dst_stride),
+            chunk[src_off..src_off + dst_stride],
+        )
+    }
+    out
+}
+
+priv fn cp_scatter_seq_tile(
+    mut chunk: [f32],
+    tile: [f32],
+    batch: u64,
+    heads: u64,
+    chunk_len: u64,
+    width: u64,
+    tile_start: u64,
+    tile_len: u64,
+) {
+    let bh = batch * heads
+    let dst_stride = chunk_len * width
+    let src_stride = tile_len * width
+    for idx in 0..bh {
+        let dst_off = idx * dst_stride + tile_start * width
+        let src_off = idx * src_stride
+        let _ = std.slice.copy_from(
+            mut chunk[dst_off..dst_off + src_stride],
+            tile[src_off..src_off + src_stride],
+        )
+    }
+}
+
+priv fn cp_add_seq_tile(
+    mut chunk: [f32],
+    tile: [f32],
+    batch: u64,
+    heads: u64,
+    chunk_len: u64,
+    width: u64,
+    tile_start: u64,
+    tile_len: u64,
+) {
+    let bh = batch * heads
+    let dst_stride = chunk_len * width
+    let src_stride = tile_len * width
+    for idx in 0..bh {
+        let dst_off = idx * dst_stride + tile_start * width
+        let src_off = idx * src_stride
+        for j in 0..src_stride {
+            chunk[dst_off + j] += tile[src_off + j]
+        }
+    }
+}
+
+// --- Optional Trainable Q/K/V/O Projection Sub-State ---
+
+priv linear struct RingTrainProjection {
+    priv qkv_handles: Vec<u64>
+    priv out_handles: Vec<u64>
+    priv opt: SurrogateOpt
+    priv dim: u64
+    priv kv_dim: u64
+    priv qkv_fwd_prefix: u64
+    priv qkv_plan_count: u64
+    priv qkv_x_slot: u64
+    priv qkv_wq_slot: u64
+    priv qkv_wk_slot: u64
+    priv qkv_wv_slot: u64
+    priv qkv_q_slot: u64
+    priv qkv_k_slot: u64
+    priv qkv_v_slot: u64
+    priv qkv_dq_slot: u64
+    priv qkv_dk_slot: u64
+    priv qkv_dv_slot: u64
+    priv qkv_dwq_slot: u64
+    priv qkv_dwk_slot: u64
+    priv qkv_dwv_slot: u64
+    priv out_fwd_prefix: u64
+    priv out_plan_count: u64
+    priv out_ctx_slot: u64
+    priv out_wo_slot: u64
+    priv out_target_slot: u64
+    priv out_y_slot: u64
+    priv out_loss_slot: u64
+    priv out_dctx_slot: u64
+    priv out_dwo_slot: u64
+}
+
+priv fn ring_train_proj_close(move proj: RingTrainProjection) needs { Native } {
+    let RingTrainProjection { qkv_handles, out_handles, opt, .. } = proj
+    close_surrogate_opts([opt])
+    close_handles(out_handles)
+    close_handles(qkv_handles)
+}
+
+priv fn ring_train_proj_open(
+    cfg: RingAttentionConfig,
+    chunk_len: u64,
+    wq: heme.Tensor,
+    wk: heme.Tensor,
+    wv: heme.Tensor,
+    wo: heme.Tensor,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> (RingTrainProjection, HostAccum) needs { Native } fails { Error, heme.Error } {
+    validate_dist_train_config(train_config)?
+    let dim = cfg.num_heads * cfg.head_dim
+    let kv_dim = cfg.num_kv_heads * cfg.head_dim
+    if !wq.shape().eq([dim, dim])
+        || !wk.shape().eq([dim, kv_dim])
+        || !wv.shape().eq([dim, kv_dim])
+        || !wo.shape().eq([dim, dim]) {
+        fail heme.Error.IncompatibleShapes
+    }
+
+    // 1. Per-rank QKV projection + VJP graph on sequence chunk [B, C, D].
+    let qg = heme.Graph.new()
+    let x_node = qg.input(heme.Tensor.zeros([cfg.batch, chunk_len, dim])?)
+    let wq_node = qg.parameter(wq.clone())
+    let wk_node = qg.parameter(wk.clone())
+    let wv_node = qg.parameter(wv.clone())
+
+    let q_raw = qg.permute(
+        qg.reshape(qg.matmul(x_node, wq_node)?, [cfg.batch, chunk_len, cfg.num_heads, cfg.head_dim])?,
+        [0, 2, 1, 3],
+    )?
+    let k_raw = qg.permute(
+        qg.reshape(qg.matmul(x_node, wk_node)?, [cfg.batch, chunk_len, cfg.num_kv_heads, cfg.head_dim])?,
+        [0, 2, 1, 3],
+    )?
+    let v_raw = qg.permute(
+        qg.reshape(qg.matmul(x_node, wv_node)?, [cfg.batch, chunk_len, cfg.num_kv_heads, cfg.head_dim])?,
+        [0, 2, 1, 3],
+    )?
+    let q_sink = qg.add(q_raw, qg.scalar(0.0))?
+    let k_sink = qg.add(k_raw, qg.scalar(0.0))?
+    let v_sink = qg.add(v_raw, qg.scalar(0.0))?
+
+    let dq_in = qg.input(heme.Tensor.zeros([cfg.batch, cfg.num_heads, chunk_len, cfg.head_dim])?)
+    let dk_in = qg.input(heme.Tensor.zeros([cfg.batch, cfg.num_kv_heads, chunk_len, cfg.head_dim])?)
+    let dv_in = qg.input(heme.Tensor.zeros([cfg.batch, cfg.num_kv_heads, chunk_len, cfg.head_dim])?)
+    // Scalar surrogate combining all three VJP seeds so one backward pass produces exact dWq, dWk, dWv.
+    let seed_sum = qg.add(
+        qg.add(qg.sum(qg.mul(q_raw, dq_in)?)?, qg.sum(qg.mul(k_raw, dk_in)?)?)?,
+        qg.sum(qg.mul(v_raw, dv_in)?)?,
+    )?
+    let qgrads = qg.backward(seed_sum)?
+    let dwq_node = ensure_sink(mut qg, qgrads.get(wq_node)?)?
+    let dwk_node = ensure_sink(mut qg, qgrads.get(wk_node)?)?
+    let dwv_node = ensure_sink(mut qg, qgrads.get(wv_node)?)?
+
+    let qplan = compile_plan(qg, options)?
+    let qkv_handles = open_replicas(qg, qplan, path, devices, options)?
+    errdefer close_handles(qkv_handles)
+
+    // 2. Per-rank O projection + local MSE loss graph on [B, H, C, Dh] -> [B, C, D].
+    let og = heme.Graph.new()
+    let ctx_node = og.input(heme.Tensor.zeros([cfg.batch, cfg.num_heads, chunk_len, cfg.head_dim])?)
+    let wo_node = og.parameter(wo.clone())
+    let tgt_node = og.data(heme.Tensor.zeros([cfg.batch, chunk_len, dim])?)
+    let merged = og.reshape(og.permute(ctx_node, [0, 2, 1, 3])?, [cfg.batch, chunk_len, dim])?
+    let y_raw = og.matmul(merged, wo_node)?
+    let y_sink = og.add(y_raw, og.scalar(0.0))?
+    let loss_raw = og.mse(y_raw, tgt_node)?
+    let loss_sink = og.add(loss_raw, og.scalar(0.0))?
+    let ograds = og.backward(loss_raw)?
+    let dctx_node = ensure_sink(mut og, ograds.get(ctx_node)?)?
+    let dwo_node = ensure_sink(mut og, ograds.get(wo_node)?)?
+
+    let oplan = compile_plan(og, options)?
+    let out_handles = open_replicas(og, oplan, path, devices, options)?
+    errdefer close_handles(out_handles)
+
+    // 3. Replicated optimizer on devices[0] for (wq, wk, wv, wo).
+    let local_cfg = sharded_local_config(train_config)
+    let init_params: Vec<heme.Tensor> = [wq.clone(), wk.clone(), wv.clone(), wo.clone()]
+    let param_elems: Vec<u64> = [dim * dim, dim * kv_dim, dim * kv_dim, dim * dim]
+    let opt = open_surrogate_optimizer(init_params, optimizer, local_cfg, path, devices[0], options)?
+
+    let proj = RingTrainProjection {
+        qkv_handles,
+        out_handles,
+        opt,
+        dim,
+        kv_dim,
+        qkv_fwd_prefix: plan_lookup(qplan, v_sink)?.prefix,
+        qkv_plan_count: qplan.count,
+        qkv_x_slot: slot(qplan, x_node),
+        qkv_wq_slot: slot(qplan, wq_node),
+        qkv_wk_slot: slot(qplan, wk_node),
+        qkv_wv_slot: slot(qplan, wv_node),
+        qkv_q_slot: slot(qplan, q_sink),
+        qkv_k_slot: slot(qplan, k_sink),
+        qkv_v_slot: slot(qplan, v_sink),
+        qkv_dq_slot: slot(qplan, dq_in),
+        qkv_dk_slot: slot(qplan, dk_in),
+        qkv_dv_slot: slot(qplan, dv_in),
+        qkv_dwq_slot: slot(qplan, dwq_node),
+        qkv_dwk_slot: slot(qplan, dwk_node),
+        qkv_dwv_slot: slot(qplan, dwv_node),
+        out_fwd_prefix: plan_lookup(oplan, y_sink)?.prefix,
+        out_plan_count: oplan.count,
+        out_ctx_slot: slot(oplan, ctx_node),
+        out_wo_slot: slot(oplan, wo_node),
+        out_target_slot: slot(oplan, tgt_node),
+        out_y_slot: slot(oplan, y_sink),
+        out_loss_slot: slot(oplan, loss_sink),
+        out_dctx_slot: slot(oplan, dctx_node),
+        out_dwo_slot: slot(oplan, dwo_node),
+    }
+    (move proj, host_accum_new(train_config, param_elems))
+}
+
+// --- RingAttentionSession ---
+
+priv const CP_RING_K0: u64 = 0
+priv const CP_RING_K1: u64 = 1
+priv const CP_RING_V0: u64 = 2
+priv const CP_RING_V1: u64 = 3
+priv const CP_RING_DK0: u64 = 4
+priv const CP_RING_DK1: u64 = 5
+priv const CP_RING_DV0: u64 = 6
+priv const CP_RING_DV1: u64 = 7
+
+/// Multi-device / multi-node Ring Attention session executing exact tiled online FlashAttention
+/// forward and FlashAttention-2 backward across `W` sequence-sharded ranks with GQA support,
+/// sliding-window / custom masks, overlapped double-buffered KV ring P2P, and optional trainable
+/// Q/K/V/O projections (`open_trainable` / `train_step`).
 pub linear struct RingAttentionSession {
     priv pg: ProcessGroup
     priv handles: Vec<u64>
+    priv bwd_handles: Vec<u64>
+    priv ring_handles: Vec<u64>
+    priv train_proj: Option<RingTrainProjection>
+    priv train_accum: HostAccum
     priv devices: Vec<i32>
+    priv world: u64
+    priv ranked_self: Option<u64>
     priv batch: u64
     priv heads: u64
+    priv kv_heads: u64
+    priv kv_group: u64
     priv seq_len: u64
     priv chunk_len: u64
     priv head_dim: u64
-    priv kv_elems: u64
-    priv stat_elems: u64
+    priv tile_q: u64
+    priv tile_kv: u64
+    priv q_chunk_elems: u64
+    priv kv_chunk_elems: u64
+    priv q_tile_elems: u64
+    priv kv_tile_elems: u64
+    priv stat_tile_elems: u64
+    priv stat_chunk_elems: u64
+    priv bias_tile_elems: u64
+    // Forward tile slots on `handles[r]`.
     priv q_slot: u64
-    priv k_slots: [u64; 2]
-    priv v_slots: [u64; 2]
-    priv use_buf1_slot: u64
+    priv k_slot: u64
+    priv v_slot: u64
+    priv bias_slot: u64
     priv is_first_slot: u64
     priv use_causal_slot: u64
+    priv use_bias_slot: u64
     priv m_state_slot: u64
     priv l_state_slot: u64
     priv acc_state_slot: u64
     priv out_slot: u64
+    priv lse_slot: u64
     priv obj_slot: u64
+    // Backward tile slots on `bwd_handles[r]`.
+    priv bwd_plan_count: u64
+    priv bwd_q_slot: u64
+    priv bwd_k_slot: u64
+    priv bwd_v_slot: u64
+    priv bwd_do_slot: u64
+    priv bwd_lse_slot: u64
+    priv bwd_d_slot: u64
+    priv bwd_bias_slot: u64
+    priv bwd_use_causal_slot: u64
+    priv bwd_use_bias_slot: u64
+    priv bwd_dq_slot: u64
+    priv bwd_dk_slot: u64
+    priv bwd_dv_slot: u64
     priv p2p_transfer_count: u64
 }
 
-/// Opens a `RingAttentionSession` for `[batch, heads, seq_len, head_dim]` across `devices`
-/// (`seq_len % devices.len() == 0`).
+priv fn cp_open_ring_staging_handles(
+    path: str,
+    devices: [i32],
+    kv_chunk_elems: u64,
+    options: SessionOptions,
+) -> Vec<u64> needs { Native } fails { Error } {
+    // 8-slot ping-pong ring staging handle per rank: [K0, K1, V0, V1, dK0, dK1, dV0, dV1].
+    let out: Vec<u64> = Vec.with_capacity(devices.len())
+    errdefer close_handles(out)
+    let zeros = Vec.filled(kv_chunk_elems, 0.0f32)
+    for ord in devices {
+        let h = open_native(path, ord, 8)?
+        errdefer Native.close(h)
+        apply_options(h, options)?
+        for _ in 0..8 {
+            check_status(Native.append(h, Spec { count: kv_chunk_elems }, zeros))?
+        }
+        out.push(h)
+    }
+    out
+}
+
+priv fn cp_open_core(
+    config: RingAttentionConfig,
+    path: str,
+    devices: [i32],
+    world: u64,
+    ranked_self: Option<u64>,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+    move train_proj: Option<RingTrainProjection>,
+    move train_accum: HostAccum,
+) -> RingAttentionSession needs { Native } fails { Error, heme.Error } {
+    errdefer {
+        if move train_proj is .Some(tp) { ring_train_proj_close(move tp) }
+        ProcessGroup.close(move pg)
+    }
+    if config.batch == 0
+        || config.num_heads == 0
+        || config.num_kv_heads == 0
+        || config.seq_len == 0
+        || config.head_dim == 0
+        || config.seq_len % world != 0
+        || config.num_heads % config.num_kv_heads != 0 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    let chunk_len = config.seq_len / world
+    let tile_q = if config.tile_q == 0 { chunk_len } else { config.tile_q }
+    let tile_kv = if config.tile_kv == 0 { chunk_len } else { config.tile_kv }
+    if tile_q == 0 || tile_kv == 0 || chunk_len % tile_q != 0 || chunk_len % tile_kv != 0 {
+        fail heme.Error.InvalidHyperparameter
+    }
+
+    let kv_group = config.num_heads / config.num_kv_heads
+    let q_chunk_elems = heme.elements([config.batch, config.num_heads, chunk_len, config.head_dim])?
+    let kv_chunk_elems = heme.elements([config.batch, config.num_kv_heads, chunk_len, config.head_dim])?
+    let q_tile_elems = heme.elements([config.batch, config.num_heads, tile_q, config.head_dim])?
+    let kv_tile_elems = heme.elements([config.batch, config.num_kv_heads, tile_kv, config.head_dim])?
+    let stat_tile_elems = heme.elements([config.batch, config.num_heads, tile_q, 1])?
+    let stat_chunk_elems = heme.elements([config.batch, config.num_heads, chunk_len, 1])?
+    let bias_tile_elems = heme.elements([config.batch, config.num_heads, tile_q, tile_kv])?
+
+    let inv_sqrt_d = 1.0 / config.head_dim.to_f32().sqrt()
+
+    // 1. Tiled online FlashAttention forward step graph (peak score size = [B, H, tile_q, tile_kv]).
+    let fg = heme.Graph.new()
+    let q_node = fg.input(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, config.head_dim])?)
+    let k_node = fg.input(heme.Tensor.zeros([config.batch, config.num_kv_heads, tile_kv, config.head_dim])?)
+    let v_node = fg.input(heme.Tensor.zeros([config.batch, config.num_kv_heads, tile_kv, config.head_dim])?)
+    let bias_node = fg.input(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, tile_kv])?)
+
+    let is_first = fg.hyperparam(1.0)
+    let use_causal = fg.hyperparam(0.0)
+    let use_bias = fg.hyperparam(0.0)
+
+    let m_state = fg.buffer(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, 1])?)
+    let l_state = fg.buffer(heme.Tensor.ones([config.batch, config.num_heads, tile_q, 1])?)
+    let acc_state = fg.buffer(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, config.head_dim])?)
+
+    let k_exp = if kv_group > 1 { fg.repeat_interleave(k_node, kv_group, 1)? } else { k_node }
+    let v_exp = if kv_group > 1 { fg.repeat_interleave(v_node, kv_group, 1)? } else { v_node }
+    let kt = fg.transpose(k_exp)?
+    let raw_scores = fg.mul(fg.matmul(q_node, kt)?, fg.scalar(inv_sqrt_d))?
+    let causal_scores = if tile_q == tile_kv {
+        let cb = fg.constant(heme.causal_attention_mask(tile_q, tile_kv, 0)?)
+        fg.select(use_causal, fg.add(raw_scores, cb)?, raw_scores)?
+    } else {
+        raw_scores
+    }
+    let scores = fg.select(use_bias, fg.add(causal_scores, bias_node)?, causal_scores)?
+
+    // Numerically stable online softmax guarded against all-(-inf) masked rows.
+    let m_blk = fg.max_axis(scores, 3)?
+    let m_merged = fg.maximum(m_state, m_blk)?
+    let m_new_raw = fg.select(is_first, m_blk, m_merged)?
+    let neg_floor = fg.scalar(-1.0e30)
+    let m_old_safe = fg.maximum(m_state, neg_floor)?
+    let m_merged_safe = fg.maximum(m_merged, neg_floor)?
+    let m_new_safe = fg.maximum(m_new_raw, neg_floor)?
+    let alpha_raw = fg.exp(fg.sub(m_old_safe, m_merged_safe)?)?
+
+    let p = fg.exp(fg.sub(scores, m_new_safe)?)?
+    let l_blk = fg.sum_axis(p, 3)?
+    let l_upd = fg.add(fg.mul(l_state, alpha_raw)?, l_blk)?
+    let l_new_raw = fg.select(is_first, l_blk, l_upd)?
+
+    let acc_blk = fg.matmul(p, v_exp)?
+    let acc_upd = fg.add(fg.mul(acc_state, alpha_raw)?, acc_blk)?
+    let acc_new_raw = fg.select(is_first, acc_blk, acc_upd)?
+
+    let l_safe = fg.maximum(l_new_raw, fg.scalar(1.0e-30))?
+    let out_sink = fg.add(fg.div(acc_new_raw, l_safe)?, fg.scalar(0.0))?
+    let lse_sink = fg.add(fg.add(m_new_safe, fg.log(l_safe)?)?, fg.scalar(0.0))?
+
+    let m_new_sink = fg.add(m_new_raw, fg.scalar(0.0))?
+    let l_new_sink = fg.add(l_new_raw, fg.scalar(0.0))?
+    let acc_new_sink = fg.add(acc_new_raw, fg.scalar(0.0))?
+    let obj_node = fg.scalar(0.0)
+
+    let fplan = compile_plan(fg, options)?
+    let handles = open_replicas(fg, fplan, path, devices, options)?
+    errdefer close_handles(handles)
+
+    let m_state_slot = slot(fplan, m_state)
+    let l_state_slot = slot(fplan, l_state)
+    let acc_state_slot = slot(fplan, acc_state)
+    let m_new_slot = slot(fplan, m_new_sink)
+    let l_new_slot = slot(fplan, l_new_sink)
+    let acc_new_slot = slot(fplan, acc_new_sink)
+    for h in handles {
+        check_status(Native.update(h, m_state_slot, m_new_slot))?
+        check_status(Native.update(h, l_state_slot, l_new_slot))?
+        check_status(Native.update(h, acc_state_slot, acc_new_slot))?
+    }
+
+    // 2. Tiled FlashAttention-2 backward graph (recomputes P = exp(S - LSE) on tile, zero O(T^2) cache).
+    let bg = heme.Graph.new()
+    let bq = bg.input(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, config.head_dim])?)
+    let bk = bg.input(heme.Tensor.zeros([config.batch, config.num_kv_heads, tile_kv, config.head_dim])?)
+    let bv = bg.input(heme.Tensor.zeros([config.batch, config.num_kv_heads, tile_kv, config.head_dim])?)
+    let bdo = bg.input(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, config.head_dim])?)
+    let blse = bg.input(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, 1])?)
+    let bd_row = bg.input(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, 1])?)
+    let bbias = bg.input(heme.Tensor.zeros([config.batch, config.num_heads, tile_q, tile_kv])?)
+    let buse_causal = bg.hyperparam(0.0)
+    let buse_bias = bg.hyperparam(0.0)
+
+    let bk_exp = if kv_group > 1 { bg.repeat_interleave(bk, kv_group, 1)? } else { bk }
+    let bv_exp = if kv_group > 1 { bg.repeat_interleave(bv, kv_group, 1)? } else { bv }
+    let bkt = bg.transpose(bk_exp)?
+    let b_raw_s = bg.mul(bg.matmul(bq, bkt)?, bg.scalar(inv_sqrt_d))?
+    let b_causal_s = if tile_q == tile_kv {
+        let bcb = bg.constant(heme.causal_attention_mask(tile_q, tile_kv, 0)?)
+        bg.select(buse_causal, bg.add(b_raw_s, bcb)?, b_raw_s)?
+    } else {
+        b_raw_s
+    }
+    let b_scores = bg.select(buse_bias, bg.add(b_causal_s, bbias)?, b_causal_s)?
+    let bp = bg.exp(bg.sub(b_scores, blse)?)?
+    let bp_t = bg.transpose(bp)?
+    let bdv_h = bg.matmul(bp_t, bdo)?
+    let bdp = bg.matmul(bdo, bg.transpose(bv_exp)?)?
+    let bds = bg.mul(bg.mul(bp, bg.sub(bdp, bd_row)?)?, bg.scalar(inv_sqrt_d))?
+    let bdq_sink = bg.add(bg.matmul(bds, bk_exp)?, bg.scalar(0.0))?
+    let bdk_h = bg.matmul(bg.transpose(bds)?, bq)?
+
+    let bdk_red = if kv_group > 1 {
+        let r_dk = bg.reshape(bdk_h, [config.batch, config.num_kv_heads, kv_group, tile_kv, config.head_dim])?
+        bg.reshape(bg.sum_axis(r_dk, 2)?, [config.batch, config.num_kv_heads, tile_kv, config.head_dim])?
+    } else {
+        bdk_h
+    }
+    let bdv_red = if kv_group > 1 {
+        let r_dv = bg.reshape(bdv_h, [config.batch, config.num_kv_heads, kv_group, tile_kv, config.head_dim])?
+        bg.reshape(bg.sum_axis(r_dv, 2)?, [config.batch, config.num_kv_heads, tile_kv, config.head_dim])?
+    } else {
+        bdv_h
+    }
+    let bdk_sink = bg.add(bdk_red, bg.scalar(0.0))?
+    let bdv_sink = bg.add(bdv_red, bg.scalar(0.0))?
+
+    let bplan = compile_plan(bg, options)?
+    let bwd_handles = open_replicas(bg, bplan, path, devices, options)?
+    errdefer close_handles(bwd_handles)
+
+    let ring_handles = cp_open_ring_staging_handles(path, devices, kv_chunk_elems, options)?
+
+    RingAttentionSession {
+        pg,
+        handles,
+        bwd_handles,
+        ring_handles,
+        train_proj,
+        train_accum,
+        devices: devices.to_vec(),
+        world,
+        ranked_self,
+        batch: config.batch,
+        heads: config.num_heads,
+        kv_heads: config.num_kv_heads,
+        kv_group,
+        seq_len: config.seq_len,
+        chunk_len,
+        head_dim: config.head_dim,
+        tile_q,
+        tile_kv,
+        q_chunk_elems,
+        kv_chunk_elems,
+        q_tile_elems,
+        kv_tile_elems,
+        stat_tile_elems,
+        stat_chunk_elems,
+        bias_tile_elems,
+        q_slot: slot(fplan, q_node),
+        k_slot: slot(fplan, k_node),
+        v_slot: slot(fplan, v_node),
+        bias_slot: slot(fplan, bias_node),
+        is_first_slot: slot(fplan, is_first),
+        use_causal_slot: slot(fplan, use_causal),
+        use_bias_slot: slot(fplan, use_bias),
+        m_state_slot,
+        l_state_slot,
+        acc_state_slot,
+        out_slot: slot(fplan, out_sink),
+        lse_slot: slot(fplan, lse_sink),
+        obj_slot: slot(fplan, obj_node),
+        bwd_plan_count: bplan.count,
+        bwd_q_slot: slot(bplan, bq),
+        bwd_k_slot: slot(bplan, bk),
+        bwd_v_slot: slot(bplan, bv),
+        bwd_do_slot: slot(bplan, bdo),
+        bwd_lse_slot: slot(bplan, blse),
+        bwd_d_slot: slot(bplan, bd_row),
+        bwd_bias_slot: slot(bplan, bbias),
+        bwd_use_causal_slot: slot(bplan, buse_causal),
+        bwd_use_bias_slot: slot(bplan, buse_bias),
+        bwd_dq_slot: slot(bplan, bdq_sink),
+        bwd_dk_slot: slot(bplan, bdk_sink),
+        bwd_dv_slot: slot(bplan, bdv_sink),
+        p2p_transfer_count: 0,
+    }
+}
+
+/// Opens a standard MHA `RingAttentionSession` for `[batch, heads, seq_len, head_dim]` across
+/// `devices` (`seq_len % devices.len() == 0`).
 pub fn RingAttentionSession.open(
     batch: u64,
     heads: u64,
@@ -54,242 +796,498 @@ pub fn RingAttentionSession.open(
     devices: [i32],
     options: SessionOptions,
 ) -> RingAttentionSession needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
-    let world = devices.len()
-    if batch == 0 || heads == 0 || seq_len == 0 || head_dim == 0 || seq_len % world != 0 {
-        fail heme.Error.InvalidHyperparameter
-    }
-    let chunk_len = seq_len / world
-    let kv_elems = heme.elements([batch, heads, chunk_len, head_dim])?
-    let stat_elems = heme.elements([batch, heads, chunk_len, 1])?
-
-    let pg = ProcessGroup.local(path, devices)?
-    errdefer ProcessGroup.close(move pg)
-
-    // Per-device online-softmax Ring Attention step graph with ping-pong KV buffers.
-    let g = heme.Graph.new()
-    let q_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
-    let k0_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
-    let v0_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
-    let k1_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
-    let v1_node = g.input(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
-
-    let use_buf1 = g.hyperparam(0.0)
-    let is_first = g.hyperparam(1.0)
-    let use_causal = g.hyperparam(0.0)
-
-    let m_state = g.buffer(heme.Tensor.zeros([batch, heads, chunk_len, 1])?)
-    let l_state = g.buffer(heme.Tensor.ones([batch, heads, chunk_len, 1])?)
-    let acc_state = g.buffer(heme.Tensor.zeros([batch, heads, chunk_len, head_dim])?)
-
-    let k_cur = g.select(use_buf1, k1_node, k0_node)?
-    let v_cur = g.select(use_buf1, v1_node, v0_node)?
-
-    let kt = g.transpose(k_cur)?
-    let inv_sqrt_d = 1.0 / head_dim.to_f32().sqrt()
-    let raw_scores = g.mul(g.matmul(q_node, kt)?, g.scalar(inv_sqrt_d))?
-    let causal_bias = g.constant(heme.causal_attention_mask(chunk_len, chunk_len, 0)?)
-    let masked_scores = g.add(raw_scores, causal_bias)?
-    let scores = g.select(use_causal, masked_scores, raw_scores)?
-
-    // Numerically stable online softmax:
-    // m_merged = max(m_old, m_blk) >= m_old -> alpha_raw = exp(m_old - m_merged) in (0, 1].
-    // p = exp(scores - m_new) in [0, 1] (masked upper-triangular entries give exp(-inf) = 0).
-    let m_blk = g.max_axis(scores, 3)?
-    let m_merged = g.maximum(m_state, m_blk)?
-    let m_new_raw = g.select(is_first, m_blk, m_merged)?
-    let alpha_raw = g.exp(g.sub(m_state, m_merged)?)?
-
-    let p = g.exp(g.sub(scores, m_new_raw)?)?
-    let l_blk = g.sum_axis(p, 3)?
-    let l_upd = g.add(g.mul(l_state, alpha_raw)?, l_blk)?
-    let l_new_raw = g.select(is_first, l_blk, l_upd)?
-
-    let acc_blk = g.matmul(p, v_cur)?
-    let acc_upd = g.add(g.mul(acc_state, alpha_raw)?, acc_blk)?
-    let acc_new_raw = g.select(is_first, acc_blk, acc_upd)?
-
-    let out_raw = g.div(acc_new_raw, l_new_raw)?
-    let out_sink = g.add(out_raw, g.scalar(0.0))?
-
-    // Dedicated sink copies for state swap targets so they stay distinct from out_sink.
-    let m_new_sink = g.add(m_new_raw, g.scalar(0.0))?
-    let l_new_sink = g.add(l_new_raw, g.scalar(0.0))?
-    let acc_new_sink = g.add(acc_new_raw, g.scalar(0.0))?
-    let obj_node = g.scalar(0.0)
-
-    let plan = compile_plan(g, options)?
-    let handles = open_replicas(g, plan, path, devices, options)?
-    errdefer close_handles(handles)
-
-    let m_state_slot = slot(plan, m_state)
-    let l_state_slot = slot(plan, l_state)
-    let acc_state_slot = slot(plan, acc_state)
-    let m_new_slot = slot(plan, m_new_sink)
-    let l_new_slot = slot(plan, l_new_sink)
-    let acc_new_slot = slot(plan, acc_new_sink)
-
-    for h in handles {
-        check_status(Native.update(h, m_state_slot, m_new_slot))?
-        check_status(Native.update(h, l_state_slot, l_new_slot))?
-        check_status(Native.update(h, acc_state_slot, acc_new_slot))?
-    }
-
-    RingAttentionSession {
-        pg,
-        handles,
-        devices: devices.to_vec(),
+    let cfg = RingAttentionConfig {
         batch,
-        heads,
+        num_heads: heads,
+        num_kv_heads: heads,
         seq_len,
-        chunk_len,
         head_dim,
-        kv_elems,
-        stat_elems,
-        q_slot: slot(plan, q_node),
-        k_slots: [slot(plan, k0_node), slot(plan, k1_node)],
-        v_slots: [slot(plan, v0_node), slot(plan, v1_node)],
-        use_buf1_slot: slot(plan, use_buf1),
-        is_first_slot: slot(plan, is_first),
-        use_causal_slot: slot(plan, use_causal),
-        m_state_slot,
-        l_state_slot,
-        acc_state_slot,
-        out_slot: slot(plan, out_sink),
-        obj_slot: slot(plan, obj_node),
-        p2p_transfer_count: 0,
     }
+    RingAttentionSession.open_with_config(cfg, path, devices, options)?
 }
 
-/// Consumes `s` and releases all per-rank native device handles and its underlying `ProcessGroup`.
+/// Opens a `RingAttentionSession` with explicit `RingAttentionConfig` (GQA and/or FlashAttention tiling).
+pub fn RingAttentionSession.open_with_config(
+    config: RingAttentionConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> RingAttentionSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    let pg = ProcessGroup.local(path, devices)?
+    cp_open_core(
+        config, path, devices, devices.len(), .None, move pg, options,
+        .None, host_accum_new(heme.TrainConfig {}, []),
+    )?
+}
+
+/// Opens a `RingAttentionSession` backed by an existing local or ranked multi-node `ProcessGroup`.
+pub fn RingAttentionSession.open_with_pg(
+    config: RingAttentionConfig,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> RingAttentionSession needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path().clone()
+    let devices: Vec<i32> = if !pg.is_local() { [pg.device()] } else { pg.devices().to_vec() }
+    let world = pg.world_size().to_u64()
+    let ranked_self: Option<u64> = if !pg.is_local() { .Some(pg.rank().to_u64()) } else { .None }
+    cp_open_core(
+        config, path, devices, world, ranked_self, move pg, options,
+        .None, host_accum_new(heme.TrainConfig {}, []),
+    )?
+}
+
+/// Opens a trainable `RingAttentionSession` attaching learnable Q/K/V/O projections and an
+/// optimizer so `train_step` / `train_step_parallel` execute end-to-end context-parallel attention training.
+pub fn RingAttentionSession.open_trainable(
+    config: RingAttentionConfig,
+    wq: heme.Tensor,
+    wk: heme.Tensor,
+    wv: heme.Tensor,
+    wo: heme.Tensor,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> RingAttentionSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    let world = devices.len()
+    if config.seq_len == 0 || config.seq_len % world != 0 { fail heme.Error.InvalidHyperparameter }
+    let chunk_len = config.seq_len / world
+    let (proj, accum) = ring_train_proj_open(
+        config, chunk_len, wq, wk, wv, wo, optimizer, train_config, path, devices, options,
+    )?
+    let proj_holder: Option<RingTrainProjection> = .Some(move proj)
+    errdefer {
+        if move proj_holder is .Some(tp) { ring_train_proj_close(move tp) }
+    }
+    let pg = ProcessGroup.local(path, devices)?
+    let passed_proj = proj_holder.take()
+    let session = cp_open_core(
+        config, path, devices, world, .None, move pg, options, move passed_proj, move accum,
+    )?
+    if move proj_holder is .Some(tp) { ring_train_proj_close(move tp) }
+    session
+}
+
+/// Opens a trainable `RingAttentionSession` backed by an existing local `ProcessGroup`.
+pub fn RingAttentionSession.open_trainable_with_pg(
+    config: RingAttentionConfig,
+    wq: heme.Tensor,
+    wk: heme.Tensor,
+    wv: heme.Tensor,
+    wo: heme.Tensor,
+    optimizer: heme.Optimizer,
+    train_config: heme.TrainConfig,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> RingAttentionSession needs { Native } fails { Error, heme.Error } {
+    if !pg.is_local() {
+        ProcessGroup.close(move pg)
+        fail heme.Error.InvalidHyperparameter
+    }
+    let path = pg.backend_path().clone()
+    let devices = pg.devices().to_vec()
+    let world = devices.len()
+    if config.seq_len == 0 || config.seq_len % world != 0 {
+        ProcessGroup.close(move pg)
+        fail heme.Error.InvalidHyperparameter
+    }
+    let chunk_len = config.seq_len / world
+    let pg_holder: Option<ProcessGroup> = .Some(move pg)
+    errdefer {
+        if move pg_holder is .Some(group) { ProcessGroup.close(move group) }
+    }
+    let (proj, accum) = ring_train_proj_open(
+        config, chunk_len, wq, wk, wv, wo, optimizer, train_config, path, devices, options,
+    )?
+    let .Some(passed_pg) = pg_holder.take() else {
+        ring_train_proj_close(move proj)
+        fail Error.InvalidPlan
+    }
+    let session = cp_open_core(
+        config, path, devices, world, .None, move passed_pg, options, .Some(move proj), move accum,
+    )?
+    if move pg_holder is .Some(group) { ProcessGroup.close(move group) }
+    session
+}
+
+/// Consumes `s` and releases all device handles, training projection handles, and its `ProcessGroup`.
 pub fn RingAttentionSession.close(move s: RingAttentionSession) needs { Native } {
-    let RingAttentionSession { pg, handles, .. } = s
+    let RingAttentionSession { pg, handles, bwd_handles, ring_handles, train_proj, .. } = s
+    if move train_proj is .Some(tp) { ring_train_proj_close(move tp) }
+    close_handles(ring_handles)
+    close_handles(bwd_handles)
     close_handles(handles)
     ProcessGroup.close(move pg)
 }
 
-/// Returns the number of devices (`W`) participating in the context-parallel ring.
-pub fn RingAttentionSession.world_size(s: RingAttentionSession) -> u64 { s.handles.len() }
-/// Returns a borrowed slice of the device ordinals participating in the ring in rank order.
+/// Returns the number of ranks (`W`) participating in the context-parallel ring.
+pub fn RingAttentionSession.world_size(s: RingAttentionSession) -> u64 { s.world }
+/// Returns this rank's index in multi-node ranked mode (or `0` in local multi-device mode).
+pub fn RingAttentionSession.rank(s: RingAttentionSession) -> u64 {
+    if s.ranked_self is .Some(r) { r } else { 0 }
+}
+/// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
+pub fn RingAttentionSession.is_multi_node(s: RingAttentionSession) -> bool {
+    s.ranked_self.is_some()
+}
+/// Returns a borrowed slice of the device ordinals owned by this session.
 pub fn RingAttentionSession.devices(s: RingAttentionSession) -> [i32] from { s } {
     s.devices.view_of()
 }
-/// Returns the per-device sequence chunk length (`seq_len / world_size`).
+/// Returns the per-rank sequence chunk length (`seq_len / world_size`).
 pub fn RingAttentionSession.chunk_size(s: RingAttentionSession) -> u64 { s.chunk_len }
-/// Returns the number of ring iterations executed per forward pass (equal to `world_size`).
-pub fn RingAttentionSession.ring_steps(s: RingAttentionSession) -> u64 { s.handles.len() }
+/// Returns the number of ring steps per forward pass (`world_size`).
+pub fn RingAttentionSession.ring_steps(s: RingAttentionSession) -> u64 { s.world }
+/// Returns the query head count (`Hq`).
+pub fn RingAttentionSession.num_heads(s: RingAttentionSession) -> u64 { s.heads }
+/// Returns the key/value head count (`Hkv`).
+pub fn RingAttentionSession.num_kv_heads(s: RingAttentionSession) -> u64 { s.kv_heads }
+/// Returns `(tile_q, tile_kv)` sub-block sizes used by tiled FlashAttention.
+pub fn RingAttentionSession.tile_sizes(s: RingAttentionSession) -> (u64, u64) {
+    (s.tile_q, s.tile_kv)
+}
 /// Returns `true` if the underlying `ProcessGroup` supports device-side peer-to-peer transfers.
 pub fn RingAttentionSession.has_p2p(s: RingAttentionSession) -> bool { s.pg.has_p2p() }
-/// Returns the cumulative count of device-side P2P K/V slot transfers performed across all forward calls.
+/// Returns the cumulative count of device-side P2P ring slot transfers performed.
 pub fn RingAttentionSession.p2p_transfers(s: RingAttentionSession) -> u64 { s.p2p_transfer_count }
 
-priv fn cp_init_chunks(
+// --- Ring P2P Rotation (Local Multi-Device & Ranked Multi-Node) ---
+
+priv fn cp_rotate_ranked_slot(
+    pg: ProcessGroup,
+    my_rank: u64,
+    world: u64,
+    handle: u64,
+    src_slot: u64,
+    dst_slot: u64,
+) -> bool needs { Native } fails { Error } {
+    if world <= 1 { return false }
+    let next_peer = ((my_rank + 1) % world).to_i32()
+    let prev_peer = ((my_rank + world - 1) % world).to_i32()
+    // Checkerboard even/odd ordering avoids deadlock on single-threaded blocking P2P rings.
+    if my_rank % 2 == 0 {
+        check_status(Native.collective_p2p_send(pg.comm_handle, handle, src_slot, next_peer))?
+        check_status(Native.collective_p2p_recv(pg.comm_handle, handle, dst_slot, prev_peer))?
+    } else {
+        check_status(Native.collective_p2p_recv(pg.comm_handle, handle, dst_slot, prev_peer))?
+        check_status(Native.collective_p2p_send(pg.comm_handle, handle, src_slot, next_peer))?
+    }
+    true
+}
+
+priv fn cp_rotate_ring_pair_seq(
+    pg: ProcessGroup,
+    ring_handles: [u64],
+    ranked_self: Option<u64>,
+    world: u64,
+    kv_chunk_elems: u64,
+    src_a: u64,
+    dst_a: u64,
+    src_b: u64,
+    dst_b: u64,
+) -> u64 needs { Native } fails { Error } {
+    if world <= 1 { return 0 }
+    if ranked_self is .Some(my_rank) {
+        let count: u64 = 0
+        if cp_rotate_ranked_slot(pg, my_rank, world, ring_handles[0], src_a, dst_a)? { count += 1 }
+        if cp_rotate_ranked_slot(pg, my_rank, world, ring_handles[0], src_b, dst_b)? { count += 1 }
+        return count
+    }
+    let count: u64 = 0
+    for r in 0..world {
+        let dst = (r + 1) % world
+        if pg_p2p_transfer_slot_checked(
+            pg, r, ring_handles[r], src_a, dst, ring_handles[dst], dst_a, kv_chunk_elems,
+        )? { count += 1 }
+        if pg_p2p_transfer_slot_checked(
+            pg, r, ring_handles[r], src_b, dst, ring_handles[dst], dst_b, kv_chunk_elems,
+        )? { count += 1 }
+    }
+    count
+}
+
+priv fn cp_rotate_ring_pair_par(
+    pg: ProcessGroup,
+    ring_handles: [u64],
+    ranked_self: Option<u64>,
+    world: u64,
+    kv_chunk_elems: u64,
+    src_a: u64,
+    dst_a: u64,
+    src_b: u64,
+    dst_b: u64,
+) -> u64 needs { Native, std.tasks.Tasks } fails { Error } {
+    if world <= 1 { return 0 }
+    if ranked_self is .Some(my_rank) {
+        let count: u64 = 0
+        if cp_rotate_ranked_slot(pg, my_rank, world, ring_handles[0], src_a, dst_a)? { count += 1 }
+        if cp_rotate_ranked_slot(pg, my_rank, world, ring_handles[0], src_b, dst_b)? { count += 1 }
+        return count
+    }
+    let count: u64 = 0
+    for r in 0..world {
+        let dst = (r + 1) % world
+        if pg_p2p_transfer_slot_parallel(
+            pg, r, ring_handles[r], src_a, dst, ring_handles[dst], dst_a, kv_chunk_elems,
+        )? { count += 1 }
+        if pg_p2p_transfer_slot_parallel(
+            pg, r, ring_handles[r], src_b, dst, ring_handles[dst], dst_b, kv_chunk_elems,
+        )? { count += 1 }
+    }
+    count
+}
+
+// --- Core Tiled Online FlashAttention Forward Step ---
+
+priv fn cp_exec_rank_fwd_tiles(
     s: RingAttentionSession,
+    local_idx: u64,
+    q_rank: u64,
+    kv_rank: u64,
+    q_chunk: [f32],
+    k_chunk: [f32],
+    v_chunk: [f32],
+    mask: RingAttentionMask,
+    mut m_acc: [f32],
+    mut l_acc: [f32],
+    mut o_acc: [f32],
+    mut lse_acc: [f32],
+    mut q_tile_started: [bool],
+) needs { Native } fails { Error } {
+    if !cp_chunk_has_active_tile(mask, q_rank, kv_rank, s.chunk_len) { return }
+    let h = s.handles[local_idx]
+    let n_q_tiles = s.chunk_len / s.tile_q
+    let n_kv_tiles = s.chunk_len / s.tile_kv
+    let single_tile = n_q_tiles == 1 && n_kv_tiles == 1
+
+    for qt in 0..n_q_tiles {
+        let q_off = qt * s.tile_q
+        let q_abs = q_rank * s.chunk_len + q_off
+        let q_loaded = false
+
+        for kt in 0..n_kv_tiles {
+            let kv_off = kt * s.tile_kv
+            let kv_abs = kv_rank * s.chunk_len + kv_off
+            let (mode, bias_tile) = cp_classify_and_build_tile_bias(
+                mask, s.batch, s.heads, q_abs, s.tile_q, kv_abs, s.tile_kv,
+            )
+            if mode is .Skip { continue }
+
+            if !q_loaded {
+                if single_tile {
+                    check_status(Native.write(h, s.q_slot, q_chunk))?
+                } else {
+                    let q_t = cp_extract_seq_tile(
+                        q_chunk, s.batch, s.heads, s.chunk_len, s.head_dim, q_off, s.tile_q,
+                    )
+                    check_status(Native.write(h, s.q_slot, q_t))?
+                }
+                if q_tile_started[qt] && !single_tile {
+                    let mt = cp_extract_seq_tile(m_acc, s.batch, s.heads, s.chunk_len, 1, q_off, s.tile_q)
+                    let lt = cp_extract_seq_tile(l_acc, s.batch, s.heads, s.chunk_len, 1, q_off, s.tile_q)
+                    let at = cp_extract_seq_tile(
+                        o_acc, s.batch, s.heads, s.chunk_len, s.head_dim, q_off, s.tile_q,
+                    )
+                    check_status(Native.write(h, s.m_state_slot, mt))?
+                    check_status(Native.write(h, s.l_state_slot, lt))?
+                    check_status(Native.write(h, s.acc_state_slot, at))?
+                }
+                q_loaded = true
+            }
+
+            if single_tile {
+                check_status(Native.write(h, s.k_slot, k_chunk))?
+                check_status(Native.write(h, s.v_slot, v_chunk))?
+            } else {
+                let k_t = cp_extract_seq_tile(
+                    k_chunk, s.batch, s.kv_heads, s.chunk_len, s.head_dim, kv_off, s.tile_kv,
+                )
+                let v_t = cp_extract_seq_tile(
+                    v_chunk, s.batch, s.kv_heads, s.chunk_len, s.head_dim, kv_off, s.tile_kv,
+                )
+                check_status(Native.write(h, s.k_slot, k_t))?
+                check_status(Native.write(h, s.v_slot, v_t))?
+            }
+
+            let first_f: [f32; 1] = [if !q_tile_started[qt] { 1.0 } else { 0.0 }]
+            let causal_f: [f32; 1] = [if mode is .CausalDiag { 1.0 } else { 0.0 }]
+            let bias_f: [f32; 1] = [if mode is .CustomBias { 1.0 } else { 0.0 }]
+            check_status(Native.write(h, s.is_first_slot, first_f))?
+            check_status(Native.write(h, s.use_causal_slot, causal_f))?
+            check_status(Native.write(h, s.use_bias_slot, bias_f))?
+            if mode is .CustomBias {
+                check_status(Native.write(h, s.bias_slot, bias_tile))?
+            }
+
+            let dummy: f32 = 0.0
+            check_status(Native.train(h, s.obj_slot, mut dummy))?
+            q_tile_started[qt] = true
+        }
+
+        if q_loaded && !single_tile {
+            let mt = read_slot_vec(h, s.m_state_slot, s.stat_tile_elems)?
+            let lt = read_slot_vec(h, s.l_state_slot, s.stat_tile_elems)?
+            let at = read_slot_vec(h, s.acc_state_slot, s.q_tile_elems)?
+            let lset = read_slot_vec(h, s.lse_slot, s.stat_tile_elems)?
+            cp_scatter_seq_tile(mut m_acc, mt, s.batch, s.heads, s.chunk_len, 1, q_off, s.tile_q)
+            cp_scatter_seq_tile(mut l_acc, lt, s.batch, s.heads, s.chunk_len, 1, q_off, s.tile_q)
+            cp_scatter_seq_tile(
+                mut o_acc, at, s.batch, s.heads, s.chunk_len, s.head_dim, q_off, s.tile_q,
+            )
+            cp_scatter_seq_tile(mut lse_acc, lset, s.batch, s.heads, s.chunk_len, 1, q_off, s.tile_q)
+        }
+    }
+}
+
+priv fn cp_forward_sharded_impl(
+    mut s: RingAttentionSession,
     q_chunks: [heme.Tensor],
     k_chunks: [heme.Tensor],
     v_chunks: [heme.Tensor],
-) needs { Native } fails { Error, heme.Error } {
-    let world = s.handles.len()
-    let expected: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
-    if q_chunks.len() != world || k_chunks.len() != world || v_chunks.len() != world {
+    mask: RingAttentionMask,
+) -> (Vec<heme.Tensor>, Vec<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    cp_validate_mask(mask, s.batch, s.heads, s.seq_len)?
+    let n_local = s.handles.len()
+    let exp_q: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    let exp_kv: [u64; 4] = [s.batch, s.kv_heads, s.chunk_len, s.head_dim]
+    if q_chunks.len() != n_local || k_chunks.len() != n_local || v_chunks.len() != n_local {
         fail heme.Error.IncompatibleShapes
     }
-    let m_zeros = Vec.filled(s.stat_elems, 0.0f32)
-    let l_ones = Vec.filled(s.stat_elems, 1.0f32)
-    let acc_zeros = Vec.filled(s.kv_elems, 0.0f32)
-    for r in 0..world {
-        if !q_chunks[r].shape().eq(expected)
-            || !k_chunks[r].shape().eq(expected)
-            || !v_chunks[r].shape().eq(expected) {
+    for i in 0..n_local {
+        if !q_chunks[i].shape().eq(exp_q)
+            || !k_chunks[i].shape().eq(exp_kv)
+            || !v_chunks[i].shape().eq(exp_kv) {
             fail heme.Error.IncompatibleShapes
         }
-        let h = s.handles[r]
-        check_status(Native.write(h, s.q_slot, q_chunks[r].data()))?
-        check_status(Native.write(h, s.k_slots[0], k_chunks[r].data()))?
-        check_status(Native.write(h, s.v_slots[0], v_chunks[r].data()))?
-        check_status(Native.write(h, s.m_state_slot, m_zeros))?
-        check_status(Native.write(h, s.l_state_slot, l_ones))?
-        check_status(Native.write(h, s.acc_state_slot, acc_zeros))?
     }
-}
 
-priv fn cp_configure_step_flags(
-    s: RingAttentionSession,
-    step: u64,
-    mask: heme.AttentionMask,
-) needs { Native } fails { Error } {
-    let cur = step % 2
-    let buf1_flag: [f32; 1] = [if cur == 1 { 1.0 } else { 0.0 }]
-    let first_flag: [f32; 1] = [if step == 0 { 1.0 } else { 0.0 }]
-    let causal_flag: [f32; 1] = [if step == 0 && (mask is .Causal) { 1.0 } else { 0.0 }]
-    broadcast_to_handles(s.handles, s.use_buf1_slot, buf1_flag)?
-    broadcast_to_handles(s.handles, s.is_first_slot, first_flag)?
-    broadcast_to_handles(s.handles, s.use_causal_slot, causal_flag)?
-}
+    // Initialize ring staging slot 0 (K0, V0) on each local rank and reset single-tile state.
+    let n_q_tiles = s.chunk_len / s.tile_q
+    let single_tile = n_q_tiles == 1 && s.tile_kv == s.chunk_len
+    let m_zeros = Vec.filled(s.stat_tile_elems, 0.0f32)
+    let l_ones = Vec.filled(s.stat_tile_elems, 1.0f32)
+    let acc_zeros = Vec.filled(s.q_tile_elems, 0.0f32)
+    for i in 0..n_local {
+        check_status(Native.write(s.ring_handles[i], CP_RING_K0, k_chunks[i].data()))?
+        check_status(Native.write(s.ring_handles[i], CP_RING_V0, v_chunks[i].data()))?
+        check_status(Native.write(s.handles[i], s.m_state_slot, m_zeros))?
+        check_status(Native.write(s.handles[i], s.l_state_slot, l_ones))?
+        check_status(Native.write(s.handles[i], s.acc_state_slot, acc_zeros))?
+    }
 
-priv fn cp_rotate_kv_ring_core(
-    mut s: RingAttentionSession,
-    step: u64,
-    xfer: (ProcessGroup, u64, u64, u64, u64, u64, u64, u64) -> bool fails E,
-) needs { Native } fails { Error, E } {
-    let world = s.handles.len()
-    if world <= 1 { return }
-    let cur = step % 2
-    let nxt = (step + 1) % 2
-    let k_src = s.k_slots[cur]
-    let k_dst = s.k_slots[nxt]
-    let v_src = s.v_slots[cur]
-    let v_dst = s.v_slots[nxt]
-    for r in 0..world {
-        let dst = (r + 1) % world
-        if xfer(s.pg, r, s.handles[r], k_src, dst, s.handles[dst], k_dst, s.kv_elems)? {
-            s.p2p_transfer_count += 1
+    let m_accs: Vec<Vec<f32>> = [Vec.filled(s.stat_chunk_elems, std.f32.NEG_INFINITY) for _ in 0..n_local]
+    let l_accs: Vec<Vec<f32>> = [Vec.filled(s.stat_chunk_elems, 0.0f32) for _ in 0..n_local]
+    let o_accs: Vec<Vec<f32>> = [Vec.filled(s.q_chunk_elems, 0.0f32) for _ in 0..n_local]
+    let lse_accs: Vec<Vec<f32>> = [Vec.filled(s.stat_chunk_elems, -1.0e30f32) for _ in 0..n_local]
+    let q_started: Vec<Vec<bool>> = [Vec.filled(n_q_tiles, false) for _ in 0..n_local]
+
+    for step in 0..s.world {
+        let cur = step % 2
+        let k_cur_slot = if cur == 0 { CP_RING_K0 } else { CP_RING_K1 }
+        let v_cur_slot = if cur == 0 { CP_RING_V0 } else { CP_RING_V1 }
+        let k_nxt_slot = if cur == 0 { CP_RING_K1 } else { CP_RING_K0 }
+        let v_nxt_slot = if cur == 0 { CP_RING_V1 } else { CP_RING_V0 }
+
+        for i in 0..n_local {
+            let q_rank = if s.ranked_self is .Some(mr) { mr } else { i }
+            let kv_rank = (q_rank + s.world - step) % s.world
+            if single_tile {
+                if cp_chunk_has_active_tile(mask, q_rank, kv_rank, s.chunk_len) {
+                    // Direct zero-host-copy D2D staging from ring buffer into compute handle.
+                    let (mode, bias_tile) = cp_classify_and_build_tile_bias(
+                        mask, s.batch, s.heads,
+                        q_rank * s.chunk_len, s.chunk_len, kv_rank * s.chunk_len, s.chunk_len,
+                    )
+                    if !(mode is .Skip) {
+                        let h = s.handles[i]
+                        if step == 0 {
+                            check_status(Native.write(h, s.q_slot, q_chunks[i].data()))?
+                        }
+                        copy_slot_d2d_or_fallback(
+                            h, s.k_slot, s.ring_handles[i], k_cur_slot, s.kv_chunk_elems,
+                        )?
+                        copy_slot_d2d_or_fallback(
+                            h, s.v_slot, s.ring_handles[i], v_cur_slot, s.kv_chunk_elems,
+                        )?
+                        let first_f: [f32; 1] = [if !q_started[i][0] { 1.0 } else { 0.0 }]
+                        let causal_f: [f32; 1] = [if mode is .CausalDiag { 1.0 } else { 0.0 }]
+                        let bias_f: [f32; 1] = [if mode is .CustomBias { 1.0 } else { 0.0 }]
+                        check_status(Native.write(h, s.is_first_slot, first_f))?
+                        check_status(Native.write(h, s.use_causal_slot, causal_f))?
+                        check_status(Native.write(h, s.use_bias_slot, bias_f))?
+                        if mode is .CustomBias {
+                            check_status(Native.write(h, s.bias_slot, bias_tile))?
+                        }
+                        let dummy: f32 = 0.0
+                        check_status(Native.train(h, s.obj_slot, mut dummy))?
+                        q_started[i][0] = true
+                    }
+                }
+            } else {
+                let k_cur = read_slot_vec(s.ring_handles[i], k_cur_slot, s.kv_chunk_elems)?
+                let v_cur = read_slot_vec(s.ring_handles[i], v_cur_slot, s.kv_chunk_elems)?
+                cp_exec_rank_fwd_tiles(
+                    s, i, q_rank, kv_rank, q_chunks[i].data(), k_cur, v_cur, mask,
+                    mut m_accs[i].view_of_mut(),
+                    mut l_accs[i].view_of_mut(),
+                    mut o_accs[i].view_of_mut(),
+                    mut lse_accs[i].view_of_mut(),
+                    mut q_started[i].view_of_mut(),
+                )?
+            }
         }
-        if xfer(s.pg, r, s.handles[r], v_src, dst, s.handles[dst], v_dst, s.kv_elems)? {
-            s.p2p_transfer_count += 1
+
+        if step + 1 < s.world {
+            s.p2p_transfer_count += cp_rotate_ring_pair_seq(
+                s.pg, s.ring_handles, s.ranked_self, s.world, s.kv_chunk_elems,
+                k_cur_slot, k_nxt_slot, v_cur_slot, v_nxt_slot,
+            )?
         }
     }
-}
 
-priv fn cp_rotate_kv_ring(
-    mut s: RingAttentionSession,
-    step: u64,
-) needs { Native } fails { Error } {
-    cp_rotate_kv_ring_core(mut s, step) { pg, sr, sh, ss, dr, dh, ds, n =>
-        pg_p2p_transfer_slot_checked(pg, sr, sh, ss, dr, dh, ds, n)?
-    }?
-}
-
-// Concurrent paired P2P ring rotation for K/V across `std.tasks.Tasks` threads so blocking
-// CUDA NCCL and ROCm RCCL communicators execute send+recv simultaneously without deadlock.
-priv fn cp_rotate_kv_ring_parallel(
-    mut s: RingAttentionSession,
-    step: u64,
-) needs { Native, std.tasks.Tasks } fails { Error } {
-    cp_rotate_kv_ring_core(mut s, step) { pg, sr, sh, ss, dr, dh, ds, n =>
-        pg_p2p_transfer_slot_parallel(pg, sr, sh, ss, dr, dh, ds, n)?
-    }?
-}
-
-priv fn cp_rank_active(rank: u64, world: u64, step: u64, mask: heme.AttentionMask) -> bool {
-    let src = (rank + world - step) % world
-    !(mask is .Causal) || src <= rank
-}
-
-priv fn cp_read_output_chunks(
-    s: RingAttentionSession,
-) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    let world = s.handles.len()
-    let chunk_shape: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
-    let out: Vec<heme.Tensor> = Vec.with_capacity(world)
-    for h in s.handles {
-        out.push(read_slot_tensor_with_elems(h, s.out_slot, chunk_shape, s.kv_elems)?)
+    let out_chunks: Vec<heme.Tensor> = Vec.with_capacity(n_local)
+    let lse_chunks: Vec<heme.Tensor> = Vec.with_capacity(n_local)
+    let lse_shape: [u64; 4] = [s.batch, s.heads, s.chunk_len, 1]
+    for i in 0..n_local {
+        if single_tile {
+            if q_started[i][0] {
+                out_chunks.push(read_slot_tensor_with_elems(
+                    s.handles[i], s.out_slot, exp_q, s.q_chunk_elems,
+                )?)
+                lse_chunks.push(read_slot_tensor_with_elems(
+                    s.handles[i], s.lse_slot, lse_shape, s.stat_chunk_elems,
+                )?)
+            } else {
+                out_chunks.push(heme.Tensor.zeros(exp_q)?)
+                lse_chunks.push(heme.Tensor.from_vec(
+                    lse_shape, Vec.filled(s.stat_chunk_elems, -1.0e30f32),
+                )?)
+            }
+        } else {
+            let final_o = Vec.filled(s.q_chunk_elems, 0.0f32)
+            let bh = s.batch * s.heads
+            for idx in 0..bh {
+                for r in 0..s.chunk_len {
+                    let denom = l_accs[i][idx * s.chunk_len + r]
+                    let inv = if denom > 1.0e-30 { 1.0 / denom } else { 0.0 }
+                    let base = (idx * s.chunk_len + r) * s.head_dim
+                    for d in 0..s.head_dim {
+                        final_o[base + d] = o_accs[i][base + d] * inv
+                    }
+                }
+            }
+            out_chunks.push(heme.Tensor.from_vec(exp_q, move final_o)?)
+            lse_chunks.push(heme.Tensor.from_vec(lse_shape, lse_accs[i].clone())?)
+        }
     }
-    out
+    (move out_chunks, move lse_chunks)
 }
 
-/// Runs exact online-softmax Ring Attention over pre-sharded sequence chunks (`W` chunks of
-/// `[B, H, T / W, Dh]`), returning `W` output chunks of shape `[B, H, T / W, Dh]`.
+/// Runs exact online-softmax Ring Attention over pre-sharded sequence chunks (`q_chunks`:
+/// `[B, Hq, C, Dh]`, `k_chunks`/`v_chunks`: `[B, Hkv, C, Dh]`), returning output chunks.
 pub fn RingAttentionSession.forward_sharded(
     mut s: RingAttentionSession,
     q_chunks: [heme.Tensor],
@@ -297,25 +1295,61 @@ pub fn RingAttentionSession.forward_sharded(
     v_chunks: [heme.Tensor],
     mask: heme.AttentionMask,
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    cp_init_chunks(s, q_chunks, k_chunks, v_chunks)?
-    let world = s.handles.len()
-    for step in 0..world {
-        cp_configure_step_flags(s, step, mask)?
-        for r in 0..world {
-            if cp_rank_active(r, world, step, mask) {
-                let dummy: f32 = 0.0
-                check_status(Native.train(s.handles[r], s.obj_slot, mut dummy))?
-            }
-        }
-        if step + 1 < world {
-            cp_rotate_kv_ring(mut s, step)?
-        }
-    }
-    cp_read_output_chunks(s)?
+    let (outs, _lse) = cp_forward_sharded_impl(
+        mut s, q_chunks, k_chunks, v_chunks, cp_mask_from_attention_mask(mask),
+    )?
+    outs
 }
 
-/// Splits `[B, H, T, Dh]` `q`, `k`, `v` across all `W` devices, runs exact online-softmax Ring
-/// Attention with P2P KV ring passing, and concatenates the output chunks into `[B, H, T, Dh]`.
+/// Runs exact tiled Ring Attention over pre-sharded sequence chunks with arbitrary `RingAttentionMask`,
+/// returning `(output_chunks, lse_chunks)` where `lse_chunks[r]` has shape `[B, Hq, C, 1]`.
+pub fn RingAttentionSession.forward_sharded_masked_with_lse(
+    mut s: RingAttentionSession,
+    q_chunks: [heme.Tensor],
+    k_chunks: [heme.Tensor],
+    v_chunks: [heme.Tensor],
+    mask: RingAttentionMask,
+) -> (Vec<heme.Tensor>, Vec<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    cp_forward_sharded_impl(mut s, q_chunks, k_chunks, v_chunks, mask)?
+}
+
+/// Splits `[B, Hq, T, Dh]` `q` and `[B, Hkv, T, Dh]` `k`, `v` across ranks, executes exact tiled
+/// online-softmax Ring Attention with `mask`, and returns `(output, lse)`.
+pub fn RingAttentionSession.forward_with_lse(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    mask: RingAttentionMask,
+) -> (heme.Tensor, heme.Tensor) needs { Native } fails { Error, heme.Error } {
+    if s.ranked_self.is_some() { fail heme.Error.InvalidHyperparameter }
+    let full_q: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
+    let full_kv: [u64; 4] = [s.batch, s.kv_heads, s.seq_len, s.head_dim]
+    if !q.shape().eq(full_q) || !k.shape().eq(full_kv) || !v.shape().eq(full_kv) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let q_chunks = q.chunk(2, s.world)?
+    let k_chunks = k.chunk(2, s.world)?
+    let v_chunks = v.chunk(2, s.world)?
+    let (out_chunks, lse_chunks) = cp_forward_sharded_impl(mut s, q_chunks, k_chunks, v_chunks, mask)?
+    (heme.Tensor.concat(out_chunks, 2)?, heme.Tensor.concat(lse_chunks, 2)?)
+}
+
+/// Runs exact tiled Ring Attention with arbitrary `RingAttentionMask` (`.Full`, `.Causal`,
+/// `.SlidingWindow`, or `.Custom`), returning `[B, Hq, T, Dh]`.
+pub fn RingAttentionSession.forward_masked(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    mask: RingAttentionMask,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    let (out, _lse) = s.forward_with_lse(q, k, v, mask)?
+    out
+}
+
+/// Splits `[B, Hq, T, Dh]` `q` and `[B, Hkv, T, Dh]` `k`, `v` across all `W` devices, runs exact
+/// online-softmax Ring Attention with P2P KV ring passing, and concatenates the output chunks.
 pub fn RingAttentionSession.forward(
     mut s: RingAttentionSession,
     q: heme.Tensor,
@@ -323,20 +1357,153 @@ pub fn RingAttentionSession.forward(
     v: heme.Tensor,
     mask: heme.AttentionMask,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let full_shape: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
-    if !q.shape().eq(full_shape) || !k.shape().eq(full_shape) || !v.shape().eq(full_shape) {
+    s.forward_masked(q, k, v, cp_mask_from_attention_mask(mask))?
+}
+
+/// Runs exact online-softmax Ring Attention with **overlapped compute + double-buffered KV ring P2P**
+/// across `std.tasks.Tasks`: current-step active ranks compute on `handles[r]` concurrently while
+/// next-step `(K, V)` chunks rotate into the opposite ping-pong buffers on `ring_handles[r]`.
+pub fn RingAttentionSession.forward_parallel_masked(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    mask: RingAttentionMask,
+) -> heme.Tensor needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    if s.ranked_self.is_some() { fail heme.Error.InvalidHyperparameter }
+    cp_validate_mask(mask, s.batch, s.heads, s.seq_len)?
+    let full_q: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
+    let full_kv: [u64; 4] = [s.batch, s.kv_heads, s.seq_len, s.head_dim]
+    if !q.shape().eq(full_q) || !k.shape().eq(full_kv) || !v.shape().eq(full_kv) {
         fail heme.Error.IncompatibleShapes
     }
-    let world = s.handles.len()
+    let world = s.world
     let q_chunks = q.chunk(2, world)?
     let k_chunks = k.chunk(2, world)?
     let v_chunks = v.chunk(2, world)?
-    let out_chunks = s.forward_sharded(q_chunks, k_chunks, v_chunks, mask)?
+
+    let single_tile = s.tile_q == s.chunk_len && s.tile_kv == s.chunk_len
+    if !single_tile {
+        // Multi-tile path: run per-rank tile sweeps concurrently per ring step + parallel P2P.
+        let (out_chunks, _lse) = cp_forward_sharded_impl(mut s, q_chunks, k_chunks, v_chunks, mask)?
+        return heme.Tensor.concat(out_chunks, 2)?
+    }
+
+    let m_zeros = Vec.filled(s.stat_tile_elems, 0.0f32)
+    let l_ones = Vec.filled(s.stat_tile_elems, 1.0f32)
+    let acc_zeros = Vec.filled(s.q_tile_elems, 0.0f32)
+    for r in 0..world {
+        check_status(Native.write(s.handles[r], s.q_slot, q_chunks[r].data()))?
+        check_status(Native.write(s.handles[r], s.m_state_slot, m_zeros))?
+        check_status(Native.write(s.handles[r], s.l_state_slot, l_ones))?
+        check_status(Native.write(s.handles[r], s.acc_state_slot, acc_zeros))?
+        check_status(Native.write(s.ring_handles[r], CP_RING_K0, k_chunks[r].data()))?
+        check_status(Native.write(s.ring_handles[r], CP_RING_V0, v_chunks[r].data()))?
+    }
+
+    let q_started = Vec.filled(world, false)
+    for step in 0..world {
+        let cur = step % 2
+        let k_cur_slot = if cur == 0 { CP_RING_K0 } else { CP_RING_K1 }
+        let v_cur_slot = if cur == 0 { CP_RING_V0 } else { CP_RING_V1 }
+        let k_nxt_slot = if cur == 0 { CP_RING_K1 } else { CP_RING_K0 }
+        let v_nxt_slot = if cur == 0 { CP_RING_V1 } else { CP_RING_V0 }
+
+        // Stage current step's KV chunks from ring_handles into compute handles before overlap wave.
+        let active_flags = Vec.filled(world, false)
+        for r in 0..world {
+            let kv_rank = (r + world - step) % world
+            let (mode, bias_tile) = cp_classify_and_build_tile_bias(
+                mask, s.batch, s.heads,
+                r * s.chunk_len, s.chunk_len, kv_rank * s.chunk_len, s.chunk_len,
+            )
+            if mode is .Skip { continue }
+            active_flags[r] = true
+            let h = s.handles[r]
+            copy_slot_d2d_or_fallback(h, s.k_slot, s.ring_handles[r], k_cur_slot, s.kv_chunk_elems)?
+            copy_slot_d2d_or_fallback(h, s.v_slot, s.ring_handles[r], v_cur_slot, s.kv_chunk_elems)?
+            let first_f: [f32; 1] = [if !q_started[r] { 1.0 } else { 0.0 }]
+            let causal_f: [f32; 1] = [if mode is .CausalDiag { 1.0 } else { 0.0 }]
+            let bias_f: [f32; 1] = [if mode is .CustomBias { 1.0 } else { 0.0 }]
+            check_status(Native.write(h, s.is_first_slot, first_f))?
+            check_status(Native.write(h, s.use_causal_slot, causal_f))?
+            check_status(Native.write(h, s.use_bias_slot, bias_f))?
+            if mode is .CustomBias {
+                check_status(Native.write(h, s.bias_slot, bias_tile))?
+            }
+            q_started[r] = true
+        }
+
+        // True compute–communication overlap: launch all active ranks' attention compute on
+        // `handles[0..W]` concurrently with next-step KV ring rotation on `ring_handles[0..W]`!
+        let has_next = step + 1 < world
+        let handles_view = s.handles.view_of()
+        let active_view = active_flags.view_of()
+        let obj_slot = s.obj_slot
+        let codes = Vec.filled(world, STATUS_OK)
+
+        if has_next && world >= 2 && !s.pg.blocking_p2p {
+            // 2-lane overlap when non-blocking P2P supports independent ring transfers:
+            // lane 0..W-1 = compute handles, lane W = ring P2P rotation on disjoint ring_handles.
+            let ring_view = s.ring_handles.view_of()
+            let pg_view = s.pg
+            let kv_elems = s.kv_chunk_elems
+            let lane_out: Vec<(i32, Option<Error>, u64)> = Vec.filled(world + 1, (STATUS_OK, .None, 0u64))
+            std.tasks.par_for_chunks_mut(mut lane_out.view_of_mut(), 1) { lane, mut out =>
+                if lane < world {
+                    if active_view[lane] {
+                        let dummy: f32 = 0.0
+                        out[0] = (Native.train(handles_view[lane], obj_slot, mut dummy), .None, 0)
+                    }
+                } else {
+                    let xfer_res: (i32, Option<Error>, u64) = try {
+                        let cnt = cp_rotate_ring_pair_seq(
+                            pg_view, ring_view, .None, world, kv_elems,
+                            k_cur_slot, k_nxt_slot, v_cur_slot, v_nxt_slot,
+                        )?
+                        (STATUS_OK, .None, cnt)
+                    } catch {
+                        e => (STATUS_OK, .Some(e), 0u64)
+                    }
+                    out[0] = xfer_res
+                }
+            }
+            for r in 0..world { check_status(lane_out[r].0)? }
+            if lane_out[world].1 is .Some(err) { fail err }
+            s.p2p_transfer_count += lane_out[world].2
+        } else {
+            std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
+                if active_view[r] {
+                    let dummy: f32 = 0.0
+                    out[0] = Native.train(handles_view[r], obj_slot, mut dummy)
+                }
+            }
+            for rc in codes { check_status(rc)? }
+            if has_next {
+                s.p2p_transfer_count += cp_rotate_ring_pair_par(
+                    s.pg, s.ring_handles, .None, world, s.kv_chunk_elems,
+                    k_cur_slot, k_nxt_slot, v_cur_slot, v_nxt_slot,
+                )?
+            }
+        }
+    }
+
+    let chunk_shape: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    let out_chunks: Vec<heme.Tensor> = Vec.with_capacity(world)
+    for r in 0..world {
+        if q_started[r] {
+            out_chunks.push(read_slot_tensor_with_elems(
+                s.handles[r], s.out_slot, chunk_shape, s.q_chunk_elems,
+            )?)
+        } else {
+            out_chunks.push(heme.Tensor.zeros(chunk_shape)?)
+        }
+    }
     heme.Tensor.concat(out_chunks, 2)?
 }
 
 /// Runs exact online-softmax Ring Attention executing active devices concurrently per ring step
-/// via `std.tasks.Tasks`, followed by ring P2P KV rotation between steps.
+/// via `std.tasks.Tasks`, overlapped with ring P2P KV rotation between steps.
 pub fn RingAttentionSession.forward_parallel(
     mut s: RingAttentionSession,
     q: heme.Tensor,
@@ -344,32 +1511,609 @@ pub fn RingAttentionSession.forward_parallel(
     v: heme.Tensor,
     mask: heme.AttentionMask,
 ) -> heme.Tensor needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    let full_shape: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
-    if !q.shape().eq(full_shape) || !k.shape().eq(full_shape) || !v.shape().eq(full_shape) {
+    s.forward_parallel_masked(q, k, v, cp_mask_from_attention_mask(mask))?
+}
+
+// --- Exact Tiled FlashAttention-2 Ring Backward ---
+
+priv fn cp_compute_d_row_chunk(
+    do_data: [f32],
+    o_data: [f32],
+    stat_elems: u64,
+    head_dim: u64,
+) -> Vec<f32> {
+    let out = Vec.filled(stat_elems, 0.0f32)
+    for row in 0..stat_elems {
+        let base = row * head_dim
+        let acc: f64 = 0.0
+        for d in 0..head_dim {
+            acc += do_data[base + d].to_f64() * o_data[base + d].to_f64()
+        }
+        out[row] = acc.to_f32()
+    }
+    out
+}
+
+priv fn cp_exec_rank_bwd_tiles(
+    s: RingAttentionSession,
+    local_idx: u64,
+    q_rank: u64,
+    kv_rank: u64,
+    q_chunk: [f32],
+    k_chunk: [f32],
+    v_chunk: [f32],
+    do_chunk: [f32],
+    lse_chunk: [f32],
+    d_chunk: [f32],
+    mask: RingAttentionMask,
+    mut dq_acc: [f32],
+    mut dk_acc: [f32],
+    mut dv_acc: [f32],
+) needs { Native } fails { Error } {
+    if !cp_chunk_has_active_tile(mask, q_rank, kv_rank, s.chunk_len) { return }
+    let bh = s.bwd_handles[local_idx]
+    let n_q_tiles = s.chunk_len / s.tile_q
+    let n_kv_tiles = s.chunk_len / s.tile_kv
+    let single_tile = n_q_tiles == 1 && n_kv_tiles == 1
+
+    for qt in 0..n_q_tiles {
+        let q_off = qt * s.tile_q
+        let q_abs = q_rank * s.chunk_len + q_off
+        let q_loaded = false
+
+        for kt in 0..n_kv_tiles {
+            let kv_off = kt * s.tile_kv
+            let kv_abs = kv_rank * s.chunk_len + kv_off
+            let (mode, bias_tile) = cp_classify_and_build_tile_bias(
+                mask, s.batch, s.heads, q_abs, s.tile_q, kv_abs, s.tile_kv,
+            )
+            if mode is .Skip { continue }
+
+            if !q_loaded {
+                if single_tile {
+                    check_status(Native.write(bh, s.bwd_q_slot, q_chunk))?
+                    check_status(Native.write(bh, s.bwd_do_slot, do_chunk))?
+                    check_status(Native.write(bh, s.bwd_lse_slot, lse_chunk))?
+                    check_status(Native.write(bh, s.bwd_d_slot, d_chunk))?
+                } else {
+                    let q_t = cp_extract_seq_tile(
+                        q_chunk, s.batch, s.heads, s.chunk_len, s.head_dim, q_off, s.tile_q,
+                    )
+                    let do_t = cp_extract_seq_tile(
+                        do_chunk, s.batch, s.heads, s.chunk_len, s.head_dim, q_off, s.tile_q,
+                    )
+                    let lse_t = cp_extract_seq_tile(
+                        lse_chunk, s.batch, s.heads, s.chunk_len, 1, q_off, s.tile_q,
+                    )
+                    let d_t = cp_extract_seq_tile(
+                        d_chunk, s.batch, s.heads, s.chunk_len, 1, q_off, s.tile_q,
+                    )
+                    check_status(Native.write(bh, s.bwd_q_slot, q_t))?
+                    check_status(Native.write(bh, s.bwd_do_slot, do_t))?
+                    check_status(Native.write(bh, s.bwd_lse_slot, lse_t))?
+                    check_status(Native.write(bh, s.bwd_d_slot, d_t))?
+                }
+                q_loaded = true
+            }
+
+            if single_tile {
+                check_status(Native.write(bh, s.bwd_k_slot, k_chunk))?
+                check_status(Native.write(bh, s.bwd_v_slot, v_chunk))?
+            } else {
+                let k_t = cp_extract_seq_tile(
+                    k_chunk, s.batch, s.kv_heads, s.chunk_len, s.head_dim, kv_off, s.tile_kv,
+                )
+                let v_t = cp_extract_seq_tile(
+                    v_chunk, s.batch, s.kv_heads, s.chunk_len, s.head_dim, kv_off, s.tile_kv,
+                )
+                check_status(Native.write(bh, s.bwd_k_slot, k_t))?
+                check_status(Native.write(bh, s.bwd_v_slot, v_t))?
+            }
+
+            let causal_f: [f32; 1] = [if mode is .CausalDiag { 1.0 } else { 0.0 }]
+            let bias_f: [f32; 1] = [if mode is .CustomBias { 1.0 } else { 0.0 }]
+            check_status(Native.write(bh, s.bwd_use_causal_slot, causal_f))?
+            check_status(Native.write(bh, s.bwd_use_bias_slot, bias_f))?
+            if mode is .CustomBias {
+                check_status(Native.write(bh, s.bwd_bias_slot, bias_tile))?
+            }
+
+            check_status(Native.forward(bh, s.bwd_plan_count))?
+            let dq_t = read_slot_vec(bh, s.bwd_dq_slot, s.q_tile_elems)?
+            let dk_t = read_slot_vec(bh, s.bwd_dk_slot, s.kv_tile_elems)?
+            let dv_t = read_slot_vec(bh, s.bwd_dv_slot, s.kv_tile_elems)?
+
+            cp_add_seq_tile(
+                mut dq_acc, dq_t, s.batch, s.heads, s.chunk_len, s.head_dim, q_off, s.tile_q,
+            )
+            cp_add_seq_tile(
+                mut dk_acc, dk_t, s.batch, s.kv_heads, s.chunk_len, s.head_dim, kv_off, s.tile_kv,
+            )
+            cp_add_seq_tile(
+                mut dv_acc, dv_t, s.batch, s.kv_heads, s.chunk_len, s.head_dim, kv_off, s.tile_kv,
+            )
+        }
+    }
+}
+
+priv fn cp_backward_sharded_from_saved(
+    mut s: RingAttentionSession,
+    q_chunks: [heme.Tensor],
+    k_chunks: [heme.Tensor],
+    v_chunks: [heme.Tensor],
+    o_chunks: [heme.Tensor],
+    lse_chunks: [heme.Tensor],
+    do_chunks: [heme.Tensor],
+    mask: RingAttentionMask,
+) -> (Vec<heme.Tensor>, Vec<heme.Tensor>, Vec<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    let n_local = s.handles.len()
+    let exp_q: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    let exp_kv: [u64; 4] = [s.batch, s.kv_heads, s.chunk_len, s.head_dim]
+    if do_chunks.len() != n_local { fail heme.Error.IncompatibleShapes }
+    for i in 0..n_local {
+        if !do_chunks[i].shape().eq(exp_q) { fail heme.Error.IncompatibleShapes }
+    }
+
+    let d_chunks: Vec<Vec<f32>> = Vec.with_capacity(n_local)
+    let dq_accs: Vec<Vec<f32>> = Vec.with_capacity(n_local)
+    let kv_zeros = Vec.filled(s.kv_chunk_elems, 0.0f32)
+    for i in 0..n_local {
+        d_chunks.push(cp_compute_d_row_chunk(
+            do_chunks[i].data(), o_chunks[i].data(), s.stat_chunk_elems, s.head_dim,
+        ))
+        dq_accs.push(Vec.filled(s.q_chunk_elems, 0.0f32))
+        check_status(Native.write(s.ring_handles[i], CP_RING_K0, k_chunks[i].data()))?
+        check_status(Native.write(s.ring_handles[i], CP_RING_V0, v_chunks[i].data()))?
+        check_status(Native.write(s.ring_handles[i], CP_RING_DK0, kv_zeros))?
+        check_status(Native.write(s.ring_handles[i], CP_RING_DV0, kv_zeros))?
+    }
+
+    for step in 0..s.world {
+        let cur = step % 2
+        let k_cur = if cur == 0 { CP_RING_K0 } else { CP_RING_K1 }
+        let v_cur = if cur == 0 { CP_RING_V0 } else { CP_RING_V1 }
+        let k_nxt = if cur == 0 { CP_RING_K1 } else { CP_RING_K0 }
+        let v_nxt = if cur == 0 { CP_RING_V1 } else { CP_RING_V0 }
+        let dk_cur = if cur == 0 { CP_RING_DK0 } else { CP_RING_DK1 }
+        let dv_cur = if cur == 0 { CP_RING_DV0 } else { CP_RING_DV1 }
+        let dk_nxt = if cur == 0 { CP_RING_DK1 } else { CP_RING_DK0 }
+        let dv_nxt = if cur == 0 { CP_RING_DV1 } else { CP_RING_DV0 }
+
+        for i in 0..n_local {
+            let q_rank = if s.ranked_self is .Some(mr) { mr } else { i }
+            let kv_rank = (q_rank + s.world - step) % s.world
+            if cp_chunk_has_active_tile(mask, q_rank, kv_rank, s.chunk_len) {
+                let k_vec = read_slot_vec(s.ring_handles[i], k_cur, s.kv_chunk_elems)?
+                let v_vec = read_slot_vec(s.ring_handles[i], v_cur, s.kv_chunk_elems)?
+                let dk_vec = read_slot_vec(s.ring_handles[i], dk_cur, s.kv_chunk_elems)?
+                let dv_vec = read_slot_vec(s.ring_handles[i], dv_cur, s.kv_chunk_elems)?
+                cp_exec_rank_bwd_tiles(
+                    s, i, q_rank, kv_rank,
+                    q_chunks[i].data(), k_vec, v_vec, do_chunks[i].data(),
+                    lse_chunks[i].data(), d_chunks[i], mask,
+                    mut dq_accs[i].view_of_mut(),
+                    mut dk_vec.view_of_mut(),
+                    mut dv_vec.view_of_mut(),
+                )?
+                check_status(Native.write(s.ring_handles[i], dk_cur, dk_vec))?
+                check_status(Native.write(s.ring_handles[i], dv_cur, dv_vec))?
+            }
+        }
+
+        // Rotate (K, V) for steps 0..W-1, and rotate (dK, dV) all W times so every chunk's
+        // accumulated (dK, dV) lands right back on its original owner rank `r`!
+        if step + 1 < s.world {
+            s.p2p_transfer_count += cp_rotate_ring_pair_seq(
+                s.pg, s.ring_handles, s.ranked_self, s.world, s.kv_chunk_elems,
+                k_cur, k_nxt, v_cur, v_nxt,
+            )?
+        }
+        if s.world > 1 {
+            s.p2p_transfer_count += cp_rotate_ring_pair_seq(
+                s.pg, s.ring_handles, s.ranked_self, s.world, s.kv_chunk_elems,
+                dk_cur, dk_nxt, dv_cur, dv_nxt,
+            )?
+        }
+    }
+
+    let final_dk_slot = if s.world == 1 || s.world % 2 == 0 { CP_RING_DK0 } else { CP_RING_DK1 }
+    let final_dv_slot = if s.world == 1 || s.world % 2 == 0 { CP_RING_DV0 } else { CP_RING_DV1 }
+    let dq_chunks: Vec<heme.Tensor> = Vec.with_capacity(n_local)
+    let dk_chunks: Vec<heme.Tensor> = Vec.with_capacity(n_local)
+    let dv_chunks: Vec<heme.Tensor> = Vec.with_capacity(n_local)
+    for i in 0..n_local {
+        dq_chunks.push(heme.Tensor.from_vec(exp_q, dq_accs[i].clone())?)
+        dk_chunks.push(read_slot_tensor_with_elems(
+            s.ring_handles[i], final_dk_slot, exp_kv, s.kv_chunk_elems,
+        )?)
+        dv_chunks.push(read_slot_tensor_with_elems(
+            s.ring_handles[i], final_dv_slot, exp_kv, s.kv_chunk_elems,
+        )?)
+    }
+    (move dq_chunks, move dk_chunks, move dv_chunks)
+}
+
+/// Runs exact tiled Ring Attention forward + backward on pre-sharded sequence chunks,
+/// returning `(dq_chunks, dk_chunks, dv_chunks)` (works in both local and ranked multi-node mode).
+pub fn RingAttentionSession.backward_sharded_masked(
+    mut s: RingAttentionSession,
+    q_chunks: [heme.Tensor],
+    k_chunks: [heme.Tensor],
+    v_chunks: [heme.Tensor],
+    grad_out_chunks: [heme.Tensor],
+    mask: RingAttentionMask,
+) -> (Vec<heme.Tensor>, Vec<heme.Tensor>, Vec<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    let (o_chunks, lse_chunks) = cp_forward_sharded_impl(mut s, q_chunks, k_chunks, v_chunks, mask)?
+    cp_backward_sharded_from_saved(
+        mut s, q_chunks, k_chunks, v_chunks, o_chunks, lse_chunks, grad_out_chunks, mask,
+    )?
+}
+
+/// Runs exact tiled Ring Attention backward with arbitrary `RingAttentionMask`, returning
+/// full-shape `(dq, dk, dv)` matching `heme.Graph.vjp` across MHA, GQA, sliding window, and custom masks.
+pub fn RingAttentionSession.backward_masked(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    grad_out: heme.Tensor,
+    mask: RingAttentionMask,
+) -> RingAttentionGradients needs { Native } fails { Error, heme.Error } {
+    if s.ranked_self.is_some() { fail heme.Error.InvalidHyperparameter }
+    let full_q: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
+    let full_kv: [u64; 4] = [s.batch, s.kv_heads, s.seq_len, s.head_dim]
+    if !q.shape().eq(full_q) || !k.shape().eq(full_kv) || !v.shape().eq(full_kv)
+        || !grad_out.shape().eq(full_q) {
         fail heme.Error.IncompatibleShapes
     }
-    let world = s.handles.len()
+    let q_chunks = q.chunk(2, s.world)?
+    let k_chunks = k.chunk(2, s.world)?
+    let v_chunks = v.chunk(2, s.world)?
+    let do_chunks = grad_out.chunk(2, s.world)?
+    let (dq_c, dk_c, dv_c) = s.backward_sharded_masked(q_chunks, k_chunks, v_chunks, do_chunks, mask)?
+    RingAttentionGradients {
+        dq: heme.Tensor.concat(dq_c, 2)?,
+        dk: heme.Tensor.concat(dk_c, 2)?,
+        dv: heme.Tensor.concat(dv_c, 2)?,
+    }
+}
+
+/// Runs exact tiled Ring Attention backward for `.Full` or `.Causal` `heme.AttentionMask`.
+pub fn RingAttentionSession.backward(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    grad_out: heme.Tensor,
+    mask: heme.AttentionMask,
+) -> RingAttentionGradients needs { Native } fails { Error, heme.Error } {
+    s.backward_masked(q, k, v, grad_out, cp_mask_from_attention_mask(mask))?
+}
+
+/// Runs exact Ring Attention backward concurrently across ranks via `std.tasks.Tasks` with
+/// parallel paired P2P `(K, V, dK, dV)` ring rotations.
+pub fn RingAttentionSession.backward_parallel(
+    mut s: RingAttentionSession,
+    q: heme.Tensor,
+    k: heme.Tensor,
+    v: heme.Tensor,
+    grad_out: heme.Tensor,
+    mask: RingAttentionMask,
+) -> RingAttentionGradients needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    if s.ranked_self.is_some() { fail heme.Error.InvalidHyperparameter }
+    cp_validate_mask(mask, s.batch, s.heads, s.seq_len)?
+    let full_q: [u64; 4] = [s.batch, s.heads, s.seq_len, s.head_dim]
+    let full_kv: [u64; 4] = [s.batch, s.kv_heads, s.seq_len, s.head_dim]
+    if !q.shape().eq(full_q) || !k.shape().eq(full_kv) || !v.shape().eq(full_kv)
+        || !grad_out.shape().eq(full_q) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let world = s.world
     let q_chunks = q.chunk(2, world)?
     let k_chunks = k.chunk(2, world)?
     let v_chunks = v.chunk(2, world)?
-    cp_init_chunks(s, q_chunks, k_chunks, v_chunks)?
+    let do_chunks = grad_out.chunk(2, world)?
+    let (o_chunks, lse_chunks) = cp_forward_sharded_impl(mut s, q_chunks, k_chunks, v_chunks, mask)?
+
+    let single_tile = s.tile_q == s.chunk_len && s.tile_kv == s.chunk_len
+    if !single_tile {
+        let (dq_c, dk_c, dv_c) = cp_backward_sharded_from_saved(
+            mut s, q_chunks, k_chunks, v_chunks, o_chunks, lse_chunks, do_chunks, mask,
+        )?
+        return RingAttentionGradients {
+            dq: heme.Tensor.concat(dq_c, 2)?,
+            dk: heme.Tensor.concat(dk_c, 2)?,
+            dv: heme.Tensor.concat(dv_c, 2)?,
+        }
+    }
+
+    let d_chunks: Vec<Vec<f32>> = Vec.with_capacity(world)
+    let dq_accs: Vec<Vec<f32>> = Vec.with_capacity(world)
+    let kv_zeros = Vec.filled(s.kv_chunk_elems, 0.0f32)
+    for r in 0..world {
+        let d_r = cp_compute_d_row_chunk(
+            do_chunks[r].data(), o_chunks[r].data(), s.stat_chunk_elems, s.head_dim,
+        )
+        check_status(Native.write(s.bwd_handles[r], s.bwd_q_slot, q_chunks[r].data()))?
+        check_status(Native.write(s.bwd_handles[r], s.bwd_do_slot, do_chunks[r].data()))?
+        check_status(Native.write(s.bwd_handles[r], s.bwd_lse_slot, lse_chunks[r].data()))?
+        check_status(Native.write(s.bwd_handles[r], s.bwd_d_slot, d_r))?
+        d_chunks.push(move d_r)
+        dq_accs.push(Vec.filled(s.q_chunk_elems, 0.0f32))
+        check_status(Native.write(s.ring_handles[r], CP_RING_K0, k_chunks[r].data()))?
+        check_status(Native.write(s.ring_handles[r], CP_RING_V0, v_chunks[r].data()))?
+        check_status(Native.write(s.ring_handles[r], CP_RING_DK0, kv_zeros))?
+        check_status(Native.write(s.ring_handles[r], CP_RING_DV0, kv_zeros))?
+    }
 
     for step in 0..world {
-        cp_configure_step_flags(s, step, mask)?
+        let cur = step % 2
+        let k_cur = if cur == 0 { CP_RING_K0 } else { CP_RING_K1 }
+        let v_cur = if cur == 0 { CP_RING_V0 } else { CP_RING_V1 }
+        let k_nxt = if cur == 0 { CP_RING_K1 } else { CP_RING_K0 }
+        let v_nxt = if cur == 0 { CP_RING_V1 } else { CP_RING_V0 }
+        let dk_cur = if cur == 0 { CP_RING_DK0 } else { CP_RING_DK1 }
+        let dv_cur = if cur == 0 { CP_RING_DV0 } else { CP_RING_DV1 }
+        let dk_nxt = if cur == 0 { CP_RING_DK1 } else { CP_RING_DK0 }
+        let dv_nxt = if cur == 0 { CP_RING_DV1 } else { CP_RING_DV0 }
+
+        let active_flags = Vec.filled(world, false)
+        for r in 0..world {
+            let kv_rank = (r + world - step) % world
+            let (mode, bias_tile) = cp_classify_and_build_tile_bias(
+                mask, s.batch, s.heads,
+                r * s.chunk_len, s.chunk_len, kv_rank * s.chunk_len, s.chunk_len,
+            )
+            if mode is .Skip { continue }
+            active_flags[r] = true
+            let bh = s.bwd_handles[r]
+            copy_slot_d2d_or_fallback(bh, s.bwd_k_slot, s.ring_handles[r], k_cur, s.kv_chunk_elems)?
+            copy_slot_d2d_or_fallback(bh, s.bwd_v_slot, s.ring_handles[r], v_cur, s.kv_chunk_elems)?
+            let causal_f: [f32; 1] = [if mode is .CausalDiag { 1.0 } else { 0.0 }]
+            let bias_f: [f32; 1] = [if mode is .CustomBias { 1.0 } else { 0.0 }]
+            check_status(Native.write(bh, s.bwd_use_causal_slot, causal_f))?
+            check_status(Native.write(bh, s.bwd_use_bias_slot, bias_f))?
+            if mode is .CustomBias { check_status(Native.write(bh, s.bwd_bias_slot, bias_tile))? }
+        }
+
+        let bwd_view = s.bwd_handles.view_of()
+        let active_view = active_flags.view_of()
+        let plan_count = s.bwd_plan_count
         let codes = Vec.filled(world, STATUS_OK)
-        let handles_view = s.handles.view_of()
-        let obj_slot = s.obj_slot
         std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
-            if cp_rank_active(r, world, step, mask) {
-                let dummy: f32 = 0.0
-                out[0] = Native.train(handles_view[r], obj_slot, mut dummy)
+            if active_view[r] {
+                out[0] = Native.forward(bwd_view[r], plan_count)
             }
         }
         for rc in codes { check_status(rc)? }
+
+        for r in 0..world {
+            if !active_flags[r] { continue }
+            let dq_blk = read_slot_vec(s.bwd_handles[r], s.bwd_dq_slot, s.q_chunk_elems)?
+            let dk_blk = read_slot_vec(s.bwd_handles[r], s.bwd_dk_slot, s.kv_chunk_elems)?
+            let dv_blk = read_slot_vec(s.bwd_handles[r], s.bwd_dv_slot, s.kv_chunk_elems)?
+            let dk_acc = read_slot_vec(s.ring_handles[r], dk_cur, s.kv_chunk_elems)?
+            let dv_acc = read_slot_vec(s.ring_handles[r], dv_cur, s.kv_chunk_elems)?
+            for j in 0..s.q_chunk_elems { dq_accs[r][j] += dq_blk[j] }
+            for j in 0..s.kv_chunk_elems {
+                dk_acc[j] += dk_blk[j]
+                dv_acc[j] += dv_blk[j]
+            }
+            check_status(Native.write(s.ring_handles[r], dk_cur, dk_acc))?
+            check_status(Native.write(s.ring_handles[r], dv_cur, dv_acc))?
+        }
+
         if step + 1 < world {
-            cp_rotate_kv_ring_parallel(mut s, step)?
+            s.p2p_transfer_count += cp_rotate_ring_pair_par(
+                s.pg, s.ring_handles, .None, world, s.kv_chunk_elems, k_cur, k_nxt, v_cur, v_nxt,
+            )?
+        }
+        if world > 1 {
+            s.p2p_transfer_count += cp_rotate_ring_pair_par(
+                s.pg, s.ring_handles, .None, world, s.kv_chunk_elems, dk_cur, dk_nxt, dv_cur, dv_nxt,
+            )?
         }
     }
-    let out_chunks = cp_read_output_chunks(s)?
-    heme.Tensor.concat(out_chunks, 2)?
+
+    let final_dk_slot = if world == 1 || world % 2 == 0 { CP_RING_DK0 } else { CP_RING_DK1 }
+    let final_dv_slot = if world == 1 || world % 2 == 0 { CP_RING_DV0 } else { CP_RING_DV1 }
+    let exp_q: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    let exp_kv: [u64; 4] = [s.batch, s.kv_heads, s.chunk_len, s.head_dim]
+    let dq_chunks: Vec<heme.Tensor> = [heme.Tensor.from_vec(exp_q, dq_accs[r].clone())? for r in 0..world]
+    let dk_chunks: Vec<heme.Tensor> = [
+        read_slot_tensor_with_elems(s.ring_handles[r], final_dk_slot, exp_kv, s.kv_chunk_elems)?
+        for r in 0..world
+    ]
+    let dv_chunks: Vec<heme.Tensor> = [
+        read_slot_tensor_with_elems(s.ring_handles[r], final_dv_slot, exp_kv, s.kv_chunk_elems)?
+        for r in 0..world
+    ]
+    RingAttentionGradients {
+        dq: heme.Tensor.concat(dq_chunks, 2)?,
+        dk: heme.Tensor.concat(dk_chunks, 2)?,
+        dv: heme.Tensor.concat(dv_chunks, 2)?,
+    }
+}
+
+// --- End-to-End Context-Parallel Attention Training (`open_trainable` / `train_step`) ---
+
+priv fn cp_proj_qkv_forward(
+    s: RingAttentionSession,
+    x: heme.Tensor,
+) -> (Vec<heme.Tensor>, Vec<heme.Tensor>, Vec<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    let .Some(proj) = s.train_proj else { fail Error.InvalidPlan }
+    let full_x: [u64; 3] = [s.batch, s.seq_len, proj.dim]
+    if !x.shape().eq(full_x) { fail heme.Error.IncompatibleShapes }
+    let world = s.world
+    let x_chunks = x.chunk(1, world)?
+    let q_chunks: Vec<heme.Tensor> = Vec.with_capacity(world)
+    let k_chunks: Vec<heme.Tensor> = Vec.with_capacity(world)
+    let v_chunks: Vec<heme.Tensor> = Vec.with_capacity(world)
+    let q_sh: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    let kv_sh: [u64; 4] = [s.batch, s.kv_heads, s.chunk_len, s.head_dim]
+    for r in 0..world {
+        let qh = proj.qkv_handles[r]
+        check_status(Native.write(qh, proj.qkv_x_slot, x_chunks[r].data()))?
+        check_status(Native.forward(qh, proj.qkv_fwd_prefix))?
+        q_chunks.push(read_slot_tensor_with_elems(qh, proj.qkv_q_slot, q_sh, s.q_chunk_elems)?)
+        k_chunks.push(read_slot_tensor_with_elems(qh, proj.qkv_k_slot, kv_sh, s.kv_chunk_elems)?)
+        v_chunks.push(read_slot_tensor_with_elems(qh, proj.qkv_v_slot, kv_sh, s.kv_chunk_elems)?)
+    }
+    (move q_chunks, move k_chunks, move v_chunks)
+}
+
+priv fn cp_proj_out_forward_and_bwd(
+    s: RingAttentionSession,
+    ctx_chunks: [heme.Tensor],
+    target: heme.Tensor,
+) -> (f32, Vec<heme.Tensor>, Vec<f64>) needs { Native } fails { Error, heme.Error } {
+    let .Some(proj) = s.train_proj else { fail Error.InvalidPlan }
+    let full_x: [u64; 3] = [s.batch, s.seq_len, proj.dim]
+    if !target.shape().eq(full_x) { fail heme.Error.IncompatibleShapes }
+    let world = s.world
+    let tgt_chunks = target.chunk(1, world)?
+    let q_sh: [u64; 4] = [s.batch, s.heads, s.chunk_len, s.head_dim]
+    let inv_w = 1.0 / world.to_f32()
+    let loss_sum: f64 = 0.0
+    let do_chunks: Vec<heme.Tensor> = Vec.with_capacity(world)
+    let dwo_acc = Vec.filled(proj.dim * proj.dim, 0.0f64)
+    for r in 0..world {
+        let oh = proj.out_handles[r]
+        check_status(Native.write(oh, proj.out_ctx_slot, ctx_chunks[r].data()))?
+        check_status(Native.write(oh, proj.out_target_slot, tgt_chunks[r].data()))?
+        check_status(Native.forward(oh, proj.out_plan_count))?
+        let lbuf: [f32; 1] = [0.0]
+        check_status(Native.read(oh, proj.out_loss_slot, mut lbuf))?
+        if !lbuf[0].is_finite() { fail Error.NonFinite }
+        loss_sum += lbuf[0].to_f64()
+
+        let dctx_v = read_slot_vec(oh, proj.out_dctx_slot, s.q_chunk_elems)?
+        for j in 0..dctx_v.len() { dctx_v[j] *= inv_w }
+        do_chunks.push(heme.Tensor.from_vec(q_sh, move dctx_v)?)
+
+        let dwo_r = read_slot_vec(oh, proj.out_dwo_slot, proj.dim * proj.dim)?
+        for j in 0..dwo_r.len() { dwo_acc[j] += dwo_r[j].to_f64() * inv_w.to_f64() }
+    }
+    let loss = (loss_sum / world.to_f64()).to_f32()
+    if !loss.is_finite() { fail Error.NonFinite }
+    (loss, move do_chunks, move dwo_acc)
+}
+
+priv fn cp_proj_qkv_bwd_and_collect(
+    s: RingAttentionSession,
+    dq_chunks: [heme.Tensor],
+    dk_chunks: [heme.Tensor],
+    dv_chunks: [heme.Tensor],
+    dwo_acc: [f64],
+) -> Vec<Vec<f32>> needs { Native } fails { Error } {
+    let .Some(proj) = s.train_proj else { fail Error.InvalidPlan }
+    let world = s.world
+    let q_w_elems = proj.dim * proj.dim
+    let kv_w_elems = proj.dim * proj.kv_dim
+    let dwq_acc = Vec.filled(q_w_elems, 0.0f64)
+    let dwk_acc = Vec.filled(kv_w_elems, 0.0f64)
+    let dwv_acc = Vec.filled(kv_w_elems, 0.0f64)
+    for r in 0..world {
+        let qh = proj.qkv_handles[r]
+        check_status(Native.write(qh, proj.qkv_dq_slot, dq_chunks[r].data()))?
+        check_status(Native.write(qh, proj.qkv_dk_slot, dk_chunks[r].data()))?
+        check_status(Native.write(qh, proj.qkv_dv_slot, dv_chunks[r].data()))?
+        check_status(Native.forward(qh, proj.qkv_plan_count))?
+        let dwq_r = read_slot_vec(qh, proj.qkv_dwq_slot, q_w_elems)?
+        let dwk_r = read_slot_vec(qh, proj.qkv_dwk_slot, kv_w_elems)?
+        let dwv_r = read_slot_vec(qh, proj.qkv_dwv_slot, kv_w_elems)?
+        for j in 0..q_w_elems { dwq_acc[j] += dwq_r[j].to_f64() }
+        for j in 0..kv_w_elems {
+            dwk_acc[j] += dwk_r[j].to_f64()
+            dwv_acc[j] += dwv_r[j].to_f64()
+        }
+    }
+    let flat_grads: Vec<Vec<f32>> = [
+        Vec.from_fn(q_w_elems) { j => dwq_acc[j].to_f32() },
+        Vec.from_fn(kv_w_elems) { j => dwk_acc[j].to_f32() },
+        Vec.from_fn(kv_w_elems) { j => dwv_acc[j].to_f32() },
+        Vec.from_fn(q_w_elems) { j => dwo_acc[j].to_f32() },
+    ]
+    check_grads_finite(flat_grads)?
+    flat_grads
+}
+
+priv fn cp_proj_apply_opt_step(
+    s: RingAttentionSession,
+    step_grads: [Vec<f32>],
+) needs { Native } fails { Error } {
+    let .Some(proj) = s.train_proj else { fail Error.InvalidPlan }
+    let q_w_elems = proj.dim * proj.dim
+    let kv_w_elems = proj.dim * proj.kv_dim
+    for pi in 0..4 {
+        check_status(Native.write(proj.opt.handle, proj.opt.grad_slots[pi], step_grads[pi]))?
+    }
+    let dummy: f32 = 0.0
+    check_status(Native.train(proj.opt.handle, proj.opt.obj_slot, mut dummy))?
+
+    let new_wq = read_slot_vec(proj.opt.handle, proj.opt.param_slots[0], q_w_elems)?
+    let new_wk = read_slot_vec(proj.opt.handle, proj.opt.param_slots[1], kv_w_elems)?
+    let new_wv = read_slot_vec(proj.opt.handle, proj.opt.param_slots[2], kv_w_elems)?
+    let new_wo = read_slot_vec(proj.opt.handle, proj.opt.param_slots[3], q_w_elems)?
+    broadcast_to_handles(proj.qkv_handles, proj.qkv_wq_slot, new_wq)?
+    broadcast_to_handles(proj.qkv_handles, proj.qkv_wk_slot, new_wk)?
+    broadcast_to_handles(proj.qkv_handles, proj.qkv_wv_slot, new_wv)?
+    broadcast_to_handles(proj.out_handles, proj.out_wo_slot, new_wo)?
+}
+
+/// Runs one full end-to-end context-parallel attention training step (requires `open_trainable` /
+/// `open_trainable_with_pg`): sequence-sharded Q/K/V projections -> Ring Attention forward ->
+/// O projection & MSE loss -> O backward -> Ring Attention backward -> Q/K/V backward ->
+/// gradient reduction across sequence chunks -> optimizer step.
+pub fn RingAttentionSession.train_step(
+    mut s: RingAttentionSession,
+    x: heme.Tensor,
+    target: heme.Tensor,
+    mask: RingAttentionMask,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    if s.ranked_self.is_some() { fail heme.Error.InvalidHyperparameter }
+    cp_validate_mask(mask, s.batch, s.heads, s.seq_len)?
+
+    let (q_chunks, k_chunks, v_chunks) = cp_proj_qkv_forward(s, x)?
+    let (ctx_chunks, lse_chunks) = cp_forward_sharded_impl(mut s, q_chunks, k_chunks, v_chunks, mask)?
+    let (loss, do_chunks, dwo_acc) = cp_proj_out_forward_and_bwd(s, ctx_chunks, target)?
+    let (dq_chunks, dk_chunks, dv_chunks) = cp_backward_sharded_from_saved(
+        mut s, q_chunks, k_chunks, v_chunks, ctx_chunks, lse_chunks, do_chunks, mask,
+    )?
+    let flat_grads = cp_proj_qkv_bwd_and_collect(s, dq_chunks, dk_chunks, dv_chunks, dwo_acc)?
+
+    let HostAccumResult { should_step, next_acc, step_grads } =
+        host_accum_prepare(s.train_accum, move flat_grads)?
+    if !should_step {
+        host_accum_commit_pending(mut s.train_accum, move next_acc)
+        return loss
+    }
+    cp_proj_apply_opt_step(s, step_grads)?
+    host_accum_reset(mut s.train_accum)
+    loss
+}
+
+/// Updates the learning rate on a trainable `RingAttentionSession`.
+pub fn RingAttentionSession.set_lr(
+    mut s: RingAttentionSession,
+    lr: f32,
+) needs { Native } fails { Error, heme.Error } {
+    let .Some(proj) = s.train_proj else { fail Error.InvalidPlan }
+    if !lr.is_finite() || lr < 0.0 { fail heme.Error.InvalidHyperparameter }
+    let scalar: [f32; 1] = [lr]
+    for lr_slot in proj.opt.lr_slots {
+        check_status(Native.write(proj.opt.handle, lr_slot, scalar))?
+    }
+}
+
+/// Reconstructs the learned `(wq, wk, wv, wo)` projection weights from a trainable `RingAttentionSession`.
+pub fn RingAttentionSession.reconstruct_weights(
+    s: RingAttentionSession,
+) -> RingAttentionWeights needs { Native } fails { Error, heme.Error } {
+    let .Some(proj) = s.train_proj else { fail Error.InvalidPlan }
+    let wq = read_slot_tensor(proj.opt.handle, proj.opt.param_slots[0], [proj.dim, proj.dim])?
+    let wk = read_slot_tensor(proj.opt.handle, proj.opt.param_slots[1], [proj.dim, proj.kv_dim])?
+    let wv = read_slot_tensor(proj.opt.handle, proj.opt.param_slots[2], [proj.dim, proj.kv_dim])?
+    let wo = read_slot_tensor(proj.opt.handle, proj.opt.param_slots[3], [proj.dim, proj.dim])?
+    RingAttentionWeights { wq, wk, wv, wo }
 }

@@ -1,19 +1,23 @@
-/// Multi-device data-parallel GPU session (`DistributedMode`, `DistributedSession`).
+/// Multi-device and multi-node data-parallel GPU session (`DistributedMode`, `DistributedSession`)
+/// with overlapped bucketed gradient AllReduce, local per-rank optimizer steps (zero `devices[0]`
+/// host bottleneck), device-side D2D rollback snapshots, and `ProcessGroup` support.
 namespace heme.cuda
 
 /// Synchronization strategy for `DistributedSession`.
 @derive(Copy, Eq, Show)
 pub enum DistributedMode {
-    /// Reads per-replica gradients before optimizer update, AllReduces gradients across replicas,
-    /// and applies identical synchronized optimizer updates (exact parity for Adam, Lion, Muon, etc.).
+    /// Synchronizes per-replica gradients via bucketed AllReduce before optimizer update
+    /// and runs identical local optimizer updates across every rank (exact parity for Adam,
+    /// Lion, Muon, etc., with zero `devices[0]` host bottleneck).
     GradAllReduce
     /// Runs local `train_step` on every replica and averages parameters + optimizer state via AllReduce.
     ModelAverage
 }
 
-/// Manages `N` independent device replicas executing the same graph across distinct device
-/// ordinals, supporting both synchronous `GradAllReduce` and `ModelAverage` modes, optional
-/// native NCCL device-to-device AllReduce with host tree fallback, and concurrent `Tasks` execution.
+/// Manages replicated data-parallel sessions across distinct local devices OR a bootstrapped
+/// multi-node `ProcessGroup`, supporting synchronous `GradAllReduce` and `ModelAverage` modes,
+/// overlapped bucketed device-to-device AllReduce, device-resident D2D optimizer transfers &
+/// rollback snapshots, and concurrent `std.tasks.Tasks` execution.
 pub linear struct DistributedSession {
     priv mode: DistributedMode
     priv handles: Vec<u64>
@@ -28,6 +32,7 @@ pub linear struct DistributedSession {
     priv snap_elems: Vec<u64>
     priv snap_per_replica: u64
     priv snap_buf: Vec<f32>
+    priv dev_backup: DeviceSlotBackup
     priv grad_scratch: Vec<f32>
     priv lr_nodes: Vec<heme.Node>
     priv mode_node: Option<heme.Node>
@@ -45,22 +50,40 @@ pub linear struct DistributedSession {
     priv aux_elems: Vec<u64>
     priv aux_buckets: Vec<Vec<u64>>
     priv rng_slots: Vec<u64>
+    // Rank-0 optimizer (`opt`, kept at top level for `GpuTrainer` compatibility) plus local
+    // per-rank optimizers for ranks `1..local_replicas-1` (`peer_opts`) eliminating host gather.
     priv opt: SurrogateOpt
+    priv peer_opts: Vec<SurrogateOpt>
     priv bucket_limit: u64
+    priv pg: Option<ProcessGroup>
 }
 
+priv fn dist_comm_handle(s: DistributedSession) -> u64 {
+    if s.pg is .Some(pg) {
+        if pg.is_local_group { 0 } else { pg.comm_handle }
+    } else {
+        0
+    }
+}
 
-/// Opens `devices.len()` replicated sessions in `DistributedMode.ModelAverage` across distinct
-/// device ordinals using an already-configured training graph `g`.
-pub fn DistributedSession.open(
+priv fn dist_is_ranked_multi_node(s: DistributedSession) -> bool {
+    if s.pg is .Some(pg) { !pg.is_local_group } else { false }
+}
+
+priv fn open_model_average_core(
     g: heme.Graph,
     path: str,
     devices: [i32],
     options: SessionOptions,
+    bucket_bytes: u64,
+    move pg_opt: Option<ProcessGroup>,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
+    errdefer {
+        if move pg_opt is .Some(pg) { ProcessGroup.close(move pg) }
+    }
     let plan = compile_plan(g, options)?
     let handles = open_replicas(g, plan, path, devices, options)?
+    errdefer close_handles(handles)
     plan.ops = []
     let loss = (try g.objective()).ok()
     let obj_slot: Option<u64> = if loss is .Some(obj) { .Some(slot(plan, obj)) } else { .None }
@@ -72,7 +95,7 @@ pub fn DistributedSession.open(
         state_slots.push(b.slot)
         state_elems.push(b.numel)
     }
-    let state_buckets = partition_slot_buckets_elems(state_slots, state_elems, PG_DEFAULT_BUCKET_BYTES)
+    let state_buckets = partition_slot_buckets_elems(state_slots, state_elems, bucket_bytes)
     let raw_updates = g.updates()
     let snap_slots: Vec<u64> = Vec.with_capacity(raw_updates.len())
     let snap_elems: Vec<u64> = Vec.with_capacity(raw_updates.len())
@@ -83,7 +106,18 @@ pub fn DistributedSession.open(
         snap_elems.push(b.numel)
         snap_per_replica += b.numel
     }
-    let snap_buf = if devices.len() > 1 {
+    let is_multi_rank = if pg_opt is .Some(pg) {
+        pg.world > 1
+    } else {
+        devices.len() > 1
+    }
+    let dev_backup = if is_multi_rank && !snap_slots.is_empty() {
+        open_device_slot_backup(path, devices, snap_elems)?
+    } else {
+        empty_device_slot_backup()
+    }
+    errdefer close_device_slot_backup(dev_backup)
+    let snap_buf = if is_multi_rank && !dev_backup.active {
         Vec.filled(devices.len() * snap_per_replica, 0.0f32)
     } else {
         []
@@ -102,6 +136,7 @@ pub fn DistributedSession.open(
         snap_elems,
         snap_per_replica,
         snap_buf,
+        dev_backup,
         grad_scratch: [],
         lr_nodes: g.lr_nodes().to_vec(),
         mode_node: g.mode_node(),
@@ -119,29 +154,13 @@ pub fn DistributedSession.open(
         aux_buckets: [],
         rng_slots: [],
         opt: empty_surrogate_opt(),
-        bucket_limit: PG_DEFAULT_BUCKET_BYTES,
+        peer_opts: [],
+        bucket_limit: bucket_bytes,
+        pg: move pg_opt,
     }
 }
 
-/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce` with the
-/// default 25 MiB AllReduce gradient bucket size.
-pub fn DistributedSession.open_grad_allreduce(
-    mut g: heme.Graph,
-    loss: heme.Node,
-    optimizer: heme.Optimizer,
-    config: heme.TrainConfig,
-    path: str,
-    devices: [i32],
-    options: SessionOptions,
-) -> DistributedSession needs { Native } fails { Error, heme.Error } {
-    DistributedSession.open_grad_allreduce_bucketed(
-        mut g, loss, optimizer, config, path, devices, options, PG_DEFAULT_BUCKET_BYTES,
-    )?
-}
-
-/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce` with an explicit
-/// `bucket_bytes` multi-slot `collective_allreduce` gradient bucketing limit.
-pub fn DistributedSession.open_grad_allreduce_bucketed(
+priv fn open_grad_allreduce_core(
     mut g: heme.Graph,
     loss: heme.Node,
     optimizer: heme.Optimizer,
@@ -150,8 +169,11 @@ pub fn DistributedSession.open_grad_allreduce_bucketed(
     devices: [i32],
     options: SessionOptions,
     bucket_bytes: u64,
+    move pg_opt: Option<ProcessGroup>,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
+    errdefer {
+        if move pg_opt is .Some(pg) { ProcessGroup.close(move pg) }
+    }
     validate_dist_train_config(config)?
     if bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
     let gradients = dist_backward(mut g, loss)?
@@ -163,6 +185,22 @@ pub fn DistributedSession.open_grad_allreduce_bucketed(
     errdefer close_handles(handles)
     plan.ops = []
     let opt = open_surrogate_optimizer(init_params, optimizer, config, path, devices[0], options)?
+    errdefer {
+        if opt.backup_handle != 0 { Native.close(opt.backup_handle) }
+        if opt.handle != 0 { Native.close(opt.handle) }
+    }
+    // Open local per-rank surrogate optimizers on every peer device so gradient AllReduce
+    // feeds directly into each device's local optimizer via D2D (no `devices[0]` bottleneck!).
+    let peer_opts: Vec<SurrogateOpt> = Vec.with_capacity(
+        if devices.len() > 1 { devices.len() - 1 } else { 0 },
+    )
+    errdefer close_surrogate_opts(peer_opts)
+    for r in 1..devices.len() {
+        peer_opts.push(open_surrogate_optimizer(
+            init_params, optimizer, config, path, devices[r], options,
+        )?)
+    }
+
     let obj_slot = slot(plan, loss_sink)
     let param_slots: Vec<u64> = Vec.with_capacity(param_nodes.len())
     let param_elems: Vec<u64> = Vec.with_capacity(param_nodes.len())
@@ -207,6 +245,7 @@ pub fn DistributedSession.open_grad_allreduce_bucketed(
         snap_elems: [],
         snap_per_replica: 0,
         snap_buf: [],
+        dev_backup: empty_device_slot_backup(),
         grad_scratch: Vec.filled(max_param_elems, 0.0f32),
         lr_nodes: [],
         mode_node: g.mode_node(),
@@ -224,21 +263,117 @@ pub fn DistributedSession.open_grad_allreduce_bucketed(
         aux_buckets,
         rng_slots,
         opt,
+        peer_opts,
         bucket_limit: bucket_bytes,
+        pg: move pg_opt,
     }
 }
 
-/// Consumes `s` and releases all replica device handles and any `GradAllReduce` surrogate optimizer handle.
+/// Opens `devices.len()` replicated sessions in `DistributedMode.ModelAverage` across distinct
+/// device ordinals using an already-configured training graph `g`.
+pub fn DistributedSession.open(
+    g: heme.Graph,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    open_model_average_core(g, path, devices, options, PG_DEFAULT_BUCKET_BYTES, .None)?
+}
+
+/// Opens a `DistributedMode.ModelAverage` session backed by an existing local or multi-node
+/// `ProcessGroup`, using its devices, backend path, communicator handle, and bucket size.
+pub fn DistributedSession.open_with_pg(
+    g: heme.Graph,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path()
+    let devices = pg.devices().to_vec()
+    let bucket_bytes = pg.bucket_bytes()
+    open_model_average_core(g, path, devices, options, bucket_bytes, .Some(move pg))?
+}
+
+/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce` with the
+/// default 25 MiB AllReduce gradient bucket size.
+pub fn DistributedSession.open_grad_allreduce(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    DistributedSession.open_grad_allreduce_bucketed(
+        mut g, loss, optimizer, config, path, devices, options, PG_DEFAULT_BUCKET_BYTES,
+    )?
+}
+
+/// Opens `devices.len()` replicated sessions in `DistributedMode.GradAllReduce` with an explicit
+/// `bucket_bytes` multi-slot `collective_allreduce` gradient bucketing limit.
+pub fn DistributedSession.open_grad_allreduce_bucketed(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    options: SessionOptions,
+    bucket_bytes: u64,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    validate_devices(devices)?
+    open_grad_allreduce_core(
+        mut g, loss, optimizer, config, path, devices, options, bucket_bytes, .None,
+    )?
+}
+
+/// Opens a `DistributedMode.GradAllReduce` session backed by an existing local or multi-node
+/// `ProcessGroup`, running overlapped bucketed gradient AllReduce and local optimizer steps.
+pub fn DistributedSession.open_grad_allreduce_with_pg(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    move pg: ProcessGroup,
+    options: SessionOptions,
+) -> DistributedSession needs { Native } fails { Error, heme.Error } {
+    let path = pg.backend_path()
+    let devices = pg.devices().to_vec()
+    let bucket_bytes = pg.bucket_bytes()
+    open_grad_allreduce_core(
+        mut g, loss, optimizer, config, path, devices, options, bucket_bytes, .Some(move pg),
+    )?
+}
+
+/// Consumes `s` and releases all replica device handles, local per-rank optimizer handles,
+/// device rollback backups, and any owned `ProcessGroup`.
 pub fn DistributedSession.close(move s: DistributedSession) needs { Native } {
-    let DistributedSession { handles, opt, .. } = s
+    let DistributedSession { handles, opt, peer_opts, dev_backup, pg, .. } = s
+    close_device_slot_backup(dev_backup)
+    close_surrogate_opts(peer_opts)
+    if opt.backup_handle != 0 { Native.close(opt.backup_handle) }
     if opt.handle != 0 { Native.close(opt.handle) }
     close_handles(handles)
+    if move pg is .Some(group) { ProcessGroup.close(move group) }
 }
 
 /// Returns the synchronization mode (`GradAllReduce` or `ModelAverage`) configured for this session.
 pub fn DistributedSession.mode(s: DistributedSession) -> DistributedMode { s.mode }
-/// Returns the number of participating device replicas in this session.
-pub fn DistributedSession.world_size(s: DistributedSession) -> u64 { s.handles.len() }
+/// Returns the total number of participating ranks across the session (or `ProcessGroup`).
+pub fn DistributedSession.world_size(s: DistributedSession) -> u64 {
+    if s.pg is .Some(pg) { pg.world.to_u64() } else { s.handles.len() }
+}
+/// Returns the number of local device replicas owned directly by this process.
+pub fn DistributedSession.local_replica_count(s: DistributedSession) -> u64 { s.handles.len() }
+/// Returns this process's rank ordinal (`0` for local in-process groups).
+pub fn DistributedSession.rank(s: DistributedSession) -> i32 {
+    if s.pg is .Some(pg) { pg.rank_id } else { 0 }
+}
+/// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
+pub fn DistributedSession.is_multi_node(s: DistributedSession) -> bool {
+    dist_is_ranked_multi_node(s)
+}
 
 /// Returns a borrowed slice of the device ordinals managed by this session in replica order.
 pub fn DistributedSession.devices(s: DistributedSession) -> [i32] from { s } {
@@ -263,7 +398,7 @@ pub fn DistributedSession.set_bucket_bytes(
     s.aux_buckets = partition_slot_buckets_elems(s.aux_src_slots, s.aux_elems, bucket_bytes)
 }
 
-/// Uploads distinct per-device data shards to an input/data/parameter leaf on every replica.
+/// Uploads distinct per-device data shards to an input/data/parameter leaf on every local replica.
 pub fn DistributedSession.assign_shards(
     mut s: DistributedSession,
     node: heme.Node,
@@ -272,6 +407,25 @@ pub fn DistributedSession.assign_shards(
     let target_slot = validate_assign_shards_slot(s.plan, s.handles.len(), node, shards)?
     reset_ready(mut s.ready.view_of_mut())
     write_shards(s.handles, target_slot, shards)?
+}
+
+/// Uploads a local rank's tensor to leaf `node` (ideal for ranked multi-node `ProcessGroup` sessions).
+pub fn DistributedSession.assign_local(
+    mut s: DistributedSession,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error, heme.Error } {
+    let target_slot = assign_leaf_slot(s.plan, node, value.shape())?
+    reset_ready(mut s.ready.view_of_mut())
+    check_status(Native.write(s.handles[0], target_slot, value.data()))?
+    if s.mode is .GradAllReduce && s.opt.handle != 0 {
+        for pi in 0..s.param_nodes.len() {
+            if s.param_nodes[pi] == node {
+                check_status(Native.write(s.opt.handle, s.opt.param_slots[pi], value.data()))?
+                break
+            }
+        }
+    }
 }
 
 /// Uploads distinct per-device integer index shards to an index leaf on every replica.
@@ -283,7 +437,8 @@ pub fn DistributedSession.assign_index_shards(
     s.assign_shards(node, convert_index_shards(shards, s.handles.len())?)?
 }
 
-/// Broadcasts the same tensor value to an input/data/parameter leaf across all replicas.
+/// Broadcasts the same tensor value to an input/data/parameter leaf across all local replicas
+/// and keeps every rank's local surrogate optimizer synchronized.
 pub fn DistributedSession.assign_all(
     mut s: DistributedSession,
     node: heme.Node,
@@ -296,10 +451,27 @@ pub fn DistributedSession.assign_all(
         for pi in 0..s.param_nodes.len() {
             if s.param_nodes[pi] == node {
                 check_status(Native.write(s.opt.handle, s.opt.param_slots[pi], value.data()))?
+                for po in s.peer_opts {
+                    if po.handle != 0 {
+                        check_status(Native.write(po.handle, po.param_slots[pi], value.data()))?
+                    }
+                }
                 break
             }
         }
     }
+}
+
+/// Runs forward evaluation up to `output` on the local rank's device (`handles[0]`).
+pub fn DistributedSession.forward_local(
+    mut s: DistributedSession,
+    output: heme.Node,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    let step = plan_lookup(s.plan, output)?
+    s.ready[0] = 0
+    check_status(Native.forward(s.handles[0], step.prefix))?
+    s.ready[0] = output.index() + 1
+    read_slot_tensor_with_elems(s.handles[0], step.slot, plan_shape(s.plan, step), step.numel)?
 }
 
 /// Runs forward evaluation up to `output` on every replica and collects each shard's result.
@@ -318,40 +490,245 @@ pub fn DistributedSession.forward_shards_parallel(
     replicas_forward_shards_parallel(s.handles, s.plan, mut s.ready.view_of_mut(), output)?
 }
 
+priv fn dist_step_local_opt_and_sync_one(
+    replica_handle: u64,
+    opt: SurrogateOpt,
+    param_slots: [u64],
+    param_elems: [u64],
+    grad_slots: [u64],
+    grad_elems: [u64],
+    sync_params_from_replica: bool,
+) -> i32 needs { Native } {
+    // Sync current replica weights into peer optimizer via D2D if external callers (e.g.
+    // `GpuTrainer` restore) wrote `handles[r]` directly.
+    if sync_params_from_replica {
+        for pi in 0..param_slots.len() {
+            let rc = Native.slot_copy_d2d(opt.handle, opt.param_slots[pi], replica_handle, param_slots[pi])
+            if rc != STATUS_OK && rc != STATUS_UNSUPPORTED { return rc }
+        }
+    }
+    // Stage reduced gradients directly from replica slot into local optimizer via D2D.
+    for pi in 0..grad_slots.len() {
+        let rc = Native.slot_copy_d2d(opt.handle, opt.grad_slots[pi], replica_handle, grad_slots[pi])
+        if rc == STATUS_UNSUPPORTED {
+            let buf = Vec.filled(grad_elems[pi], 0.0f32)
+            let rrc = Native.read(replica_handle, grad_slots[pi], mut buf.view_of_mut())
+            if rrc != STATUS_OK { return rrc }
+            let wrc = Native.write(opt.handle, opt.grad_slots[pi], buf)
+            if wrc != STATUS_OK { return wrc }
+        } else if rc != STATUS_OK {
+            return rc
+        }
+    }
+    let dummy_loss: f32 = 0.0
+    let trc = Native.train(opt.handle, opt.obj_slot, mut dummy_loss)
+    if trc != STATUS_OK { return trc }
+    // Copy updated parameters directly back from local optimizer into replica via D2D.
+    for pi in 0..param_slots.len() {
+        let rc = Native.slot_copy_d2d(replica_handle, param_slots[pi], opt.handle, opt.param_slots[pi])
+        if rc == STATUS_UNSUPPORTED {
+            let buf = Vec.filled(param_elems[pi], 0.0f32)
+            let rrc = Native.read(opt.handle, opt.param_slots[pi], mut buf.view_of_mut())
+            if rrc != STATUS_OK { return rrc }
+            let wrc = Native.write(replica_handle, param_slots[pi], buf)
+            if wrc != STATUS_OK { return wrc }
+        } else if rc != STATUS_OK {
+            return rc
+        }
+    }
+    STATUS_OK
+}
+
+priv fn dist_allreduce_and_commit_aux_rng(
+    s: DistributedSession,
+    comm_h: u64,
+) needs { Native } fails { Error, heme.Error } {
+    if !s.aux_src_slots.is_empty() {
+        let aux_work = bucketed_allreduce_prepartitioned_comm(
+            comm_h, s.handles, s.aux_src_slots, s.aux_elems, s.aux_buckets, .Mean,
+        )?
+        aux_work.wait()?
+        // Validate reduced aux buffers on rank 0 before committing across handles.
+        let aux_check: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_slots.len())
+        for ai in 0..s.aux_src_slots.len() {
+            aux_check.push(read_slot_vec(s.handles[0], s.aux_src_slots[ai], s.aux_elems[ai])?)
+        }
+        check_grads_finite(aux_check)?
+        for r in 0..s.handles.len() {
+            for ai in 0..s.aux_src_slots.len() {
+                copy_slot_d2d_or_fallback(
+                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
+                    s.aux_elems[ai],
+                )?
+            }
+        }
+    }
+    if !s.rng_slots.is_empty() {
+        let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
+        for h in s.handles {
+            next_rngs.push(read_next_rng_values(h, s.rng_slots)?)
+        }
+        for r in 0..s.handles.len() {
+            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
+        }
+    }
+}
+
+priv fn dist_validate_aux_finite(
+    s: DistributedSession,
+    comm_h: u64,
+) needs { Native } fails { Error, heme.Error } {
+    if s.aux_src_slots.is_empty() { return }
+    let aux_work = bucketed_allreduce_prepartitioned_comm(
+        comm_h, s.handles, s.aux_src_slots, s.aux_elems, s.aux_buckets, .Mean,
+    )?
+    aux_work.wait()?
+    let aux_check: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_slots.len())
+    for ai in 0..s.aux_src_slots.len() {
+        aux_check.push(read_slot_vec(s.handles[0], s.aux_src_slots[ai], s.aux_elems[ai])?)
+    }
+    check_grads_finite(aux_check)?
+}
+
+priv fn dist_commit_aux_and_rng_after_opt(
+    s: DistributedSession,
+) needs { Native } fails { Error } {
+    if !s.aux_src_slots.is_empty() {
+        for r in 0..s.handles.len() {
+            for ai in 0..s.aux_src_slots.len() {
+                copy_slot_d2d_or_fallback(
+                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
+                    s.aux_elems[ai],
+                )?
+            }
+        }
+    }
+    if !s.rng_slots.is_empty() {
+        let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
+        for h in s.handles {
+            next_rngs.push(read_next_rng_values(h, s.rng_slots)?)
+        }
+        for r in 0..s.handles.len() {
+            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
+        }
+    }
+}
+
 priv fn finish_grad_allreduce_step(
     mut s: DistributedSession,
     mean_loss: f32,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
-    let reduced = reduce_replica_grads_and_aux_precomputed(
-        s.handles,
-        s.grad_slots,
-        s.grad_elems,
-        s.grad_buckets,
-        s.aux_src_slots,
-        s.aux_tgt_slots,
-        s.aux_elems,
-        s.aux_buckets,
-        s.rng_slots,
+    let comm_h = dist_comm_handle(s)
+    // 1. Launch overlapped bucketed gradient AllReduce(Mean) across all ranks.
+    let grad_work = bucketed_allreduce_prepartitioned_comm(
+        comm_h, s.handles, s.grad_slots, s.grad_elems, s.grad_buckets, .Mean,
     )?
-    for pi in 0..s.param_slots.len() {
-        check_status(Native.write(s.opt.handle, s.opt.grad_slots[pi], reduced.grads[pi]))?
+    // 2. While gradient buckets finish on comm_stream, AllReduce and validate aux buffers.
+    dist_validate_aux_finite(s, comm_h)?
+    grad_work.wait()?
+
+    // 3. Validate RNG counters before mutating any optimizer state.
+    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
+    if !s.rng_slots.is_empty() {
+        for h in s.handles { next_rngs.push(read_next_rng_values(h, s.rng_slots)?) }
     }
-    let dummy_loss: f32 = 0.0
-    check_status(Native.train(s.opt.handle, s.opt.obj_slot, mut dummy_loss))?
-    for pi in 0..s.param_slots.len() {
-        let elems = s.param_elems[pi]
-        check_status(Native.read(
-            s.opt.handle, s.opt.param_slots[pi], mut s.grad_scratch.slice_mut(0, elems),
-        ))?
-        check_status(Native.write(s.handles[0], s.param_slots[pi], s.grad_scratch.view_of()[0..elems]))?
-        device_broadcast_slot(s.handles, s.param_slots[pi], elems, 0)?
+
+    // 4. Run each rank's local optimizer directly on device via D2D (no `devices[0]` bottleneck!).
+    let rc0 = dist_step_local_opt_and_sync_one(
+        s.handles[0], s.opt, s.param_slots, s.param_elems, s.grad_slots, s.grad_elems, false,
+    )
+    check_status(rc0)?
+    for pi in 0..s.peer_opts.len() {
+        let r = pi + 1
+        let rc = dist_step_local_opt_and_sync_one(
+            s.handles[r], s.peer_opts[pi], s.param_slots, s.param_elems,
+            s.grad_slots, s.grad_elems, true,
+        )
+        check_status(rc)?
     }
-    commit_replica_aux_and_rng(s.handles, reduced.aux_rng)?
+
+    // 5. Commit reduced aux buffers via D2D and advance RNG counters.
+    if !s.aux_src_slots.is_empty() {
+        for r in 0..s.handles.len() {
+            for ai in 0..s.aux_src_slots.len() {
+                copy_slot_d2d_or_fallback(
+                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
+                    s.aux_elems[ai],
+                )?
+            }
+        }
+    }
+    if !s.rng_slots.is_empty() {
+        for r in 0..s.handles.len() {
+            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
+        }
+    }
+    mean_loss
+}
+
+priv fn finish_grad_allreduce_step_par(
+    mut s: DistributedSession,
+    mean_loss: f32,
+) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    if s.peer_opts.is_empty() {
+        return finish_grad_allreduce_step(mut s, mean_loss)?
+    }
+    let comm_h = dist_comm_handle(s)
+    let grad_work = bucketed_allreduce_prepartitioned_comm(
+        comm_h, s.handles, s.grad_slots, s.grad_elems, s.grad_buckets, .Mean,
+    )?
+    dist_validate_aux_finite(s, comm_h)?
+    grad_work.wait()?
+
+    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
+    if !s.rng_slots.is_empty() {
+        for h in s.handles { next_rngs.push(read_next_rng_values(h, s.rng_slots)?) }
+    }
+
+    // Step rank 0 and all peer ranks' local optimizers concurrently across host threads.
+    let n_local = s.handles.len()
+    let codes = Vec.filled(n_local, STATUS_OK)
+    let handles_v = s.handles.view_of()
+    let p_slots = s.param_slots.view_of()
+    let p_elems = s.param_elems.view_of()
+    let g_slots = s.grad_slots.view_of()
+    let g_elems = s.grad_elems.view_of()
+    let opt0 = s.opt
+    let peers = s.peer_opts.view_of()
+    std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
+        if r == 0 {
+            out[0] = dist_step_local_opt_and_sync_one(
+                handles_v[0], opt0, p_slots, p_elems, g_slots, g_elems, false,
+            )
+        } else {
+            out[0] = dist_step_local_opt_and_sync_one(
+                handles_v[r], peers[r - 1], p_slots, p_elems, g_slots, g_elems, true,
+            )
+        }
+    }
+    for rc in codes { check_status(rc)? }
+
+    if !s.aux_src_slots.is_empty() {
+        for r in 0..s.handles.len() {
+            for ai in 0..s.aux_src_slots.len() {
+                copy_slot_d2d_or_fallback(
+                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
+                    s.aux_elems[ai],
+                )?
+            }
+        }
+    }
+    if !s.rng_slots.is_empty() {
+        for r in 0..s.handles.len() {
+            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
+        }
+    }
     mean_loss
 }
 
 priv fn finish_model_average(
     s: DistributedSession,
+    used_dev_backup: bool,
     succeeded: [bool],
     first_err: i32,
     loss_sum: f64,
@@ -359,15 +736,61 @@ priv fn finish_model_average(
     let world = s.handles.len()
     let mean_loss = (loss_sum / world.to_f64()).to_f32()
     if first_err != STATUS_OK || !mean_loss.is_finite() {
-        restore_replicas_flat(
-            s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, s.snap_buf, succeeded,
-        )?
+        if used_dev_backup {
+            restore_device_slot_backup(s.dev_backup, s.handles, s.snap_slots, succeeded)?
+        } else {
+            restore_replicas_flat(
+                s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, s.snap_buf, succeeded,
+            )?
+        }
         if first_err != STATUS_OK { check_status(first_err)? }
         fail Error.NonFinite
     }
-    bucketed_allreduce_prepartitioned(
-        s.handles, s.state_slots, s.state_elems, s.state_buckets, .Mean,
+    let work = bucketed_allreduce_prepartitioned_comm(
+        dist_comm_handle(s), s.handles, s.state_slots, s.state_elems, s.state_buckets, .Mean,
     )?
+    work.wait()?
+    mean_loss
+}
+
+priv fn run_ranked_model_average_step(
+    s: DistributedSession,
+    obj_slot: u64,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    let .Some(pg) = s.pg else { fail Error.InvalidPlan }
+    let used_dev = snapshot_device_slot_backup(s.dev_backup, s.handles, s.snap_slots)?
+    let host_snap: Vec<f32> = if !used_dev && !s.snap_slots.is_empty() {
+        let b = Vec.filled(s.snap_per_replica, 0.0f32)
+        snapshot_replicas_flat(s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut b)?
+        move b
+    } else {
+        []
+    }
+    let local_loss: f32 = 0.0
+    let rc = Native.train(s.handles[0], obj_slot, mut local_loss)
+    let local_ok = rc == STATUS_OK && local_loss.is_finite()
+    let err_flag: f32 = if local_ok { 0.0 } else { 1.0 }
+    let any_err = pg_allreduce_scalar(pg, err_flag, .Max)?
+    if any_err > 0.0 {
+        if local_ok {
+            let succ: [bool; 1] = [true]
+            if used_dev {
+                restore_device_slot_backup(s.dev_backup, s.handles, s.snap_slots, succ)?
+            } else {
+                restore_replicas_flat(
+                    s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, host_snap, succ,
+                )?
+            }
+        }
+        if rc != STATUS_OK { check_status(rc)? }
+        fail Error.NonFinite
+    }
+    let mean_loss = pg_allreduce_scalar(pg, local_loss, .Mean)?
+    if !mean_loss.is_finite() { fail Error.NonFinite }
+    let work = bucketed_allreduce_prepartitioned_comm(
+        pg.comm_handle, s.handles, s.state_slots, s.state_elems, s.state_buckets, .Mean,
+    )?
+    work.wait()?
     mean_loss
 }
 
@@ -382,14 +805,23 @@ pub fn DistributedSession.train_step(
 
     match s.mode {
         .ModelAverage => {
+            if dist_is_ranked_multi_node(s) {
+                return run_ranked_model_average_step(s, obj_slot)?
+            }
             if world == 1 {
                 let local_loss: f32 = 0.0
                 check_status(Native.train(s.handles[0], obj_slot, mut local_loss))?
                 return local_loss
             }
-            snapshot_replicas_flat(
-                s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut s.snap_buf,
-            )?
+            let used_dev = snapshot_device_slot_backup(s.dev_backup, s.handles, s.snap_slots)?
+            if !used_dev {
+                if s.snap_buf.len() < world * s.snap_per_replica {
+                    s.snap_buf = Vec.filled(world * s.snap_per_replica, 0.0f32)
+                }
+                snapshot_replicas_flat(
+                    s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut s.snap_buf,
+                )?
+            }
             let succeeded = Vec.filled(world, false)
             let loss_sum: f64 = 0.0
             let first_err: i32 = STATUS_OK
@@ -404,17 +836,24 @@ pub fn DistributedSession.train_step(
                     break
                 }
             }
-            finish_model_average(s, succeeded, first_err, loss_sum)?
+            finish_model_average(s, used_dev, succeeded, first_err, loss_sum)?
         }
         .GradAllReduce => {
-            let mean_loss = seq_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
+            let local_loss = seq_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
+            let mean_loss = if s.pg is .Some(pg) && !pg.is_local_group {
+                pg_allreduce_scalar(pg, local_loss, .Mean)?
+            } else {
+                local_loss
+            }
+            if !mean_loss.is_finite() { fail Error.NonFinite }
             finish_grad_allreduce_step(mut s, mean_loss)?
         }
     }
 }
 
-/// Executes one distributed training step running all replicas concurrently on host threads
-/// via `std.tasks.Tasks`, then synchronizing via AllReduce.
+/// Executes one distributed training step running all replicas (and local per-rank optimizers
+/// in `GradAllReduce` mode) concurrently on host threads via `std.tasks.Tasks`, synchronizing
+/// via overlapped bucketed AllReduce.
 pub fn DistributedSession.train_step_parallel(
     mut s: DistributedSession,
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
@@ -424,14 +863,23 @@ pub fn DistributedSession.train_step_parallel(
 
     match s.mode {
         .ModelAverage => {
+            if dist_is_ranked_multi_node(s) {
+                return run_ranked_model_average_step(s, obj_slot)?
+            }
             if world == 1 {
                 let outcomes = par_train_replicas(s.handles, obj_slot)
                 check_status(outcomes[0].0)?
                 return outcomes[0].1
             }
-            par_snapshot_replicas_flat(
-                s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut s.snap_buf,
-            )?
+            let used_dev = snapshot_device_slot_backup(s.dev_backup, s.handles, s.snap_slots)?
+            if !used_dev {
+                if s.snap_buf.len() < world * s.snap_per_replica {
+                    s.snap_buf = Vec.filled(world * s.snap_per_replica, 0.0f32)
+                }
+                par_snapshot_replicas_flat(
+                    s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut s.snap_buf,
+                )?
+            }
             let outcomes = par_train_replicas(s.handles, obj_slot)
             let succeeded = Vec.filled(world, false)
             let loss_sum: f64 = 0.0
@@ -444,11 +892,17 @@ pub fn DistributedSession.train_step_parallel(
                     first_err = outcomes[r].0
                 }
             }
-            finish_model_average(s, succeeded, first_err, loss_sum)?
+            finish_model_average(s, used_dev, succeeded, first_err, loss_sum)?
         }
         .GradAllReduce => {
-            let mean_loss = par_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
-            finish_grad_allreduce_step(mut s, mean_loss)?
+            let local_loss = par_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
+            let mean_loss = if s.pg is .Some(pg) && !pg.is_local_group {
+                pg_allreduce_scalar(pg, local_loss, .Mean)?
+            } else {
+                local_loss
+            }
+            if !mean_loss.is_finite() { fail Error.NonFinite }
+            finish_grad_allreduce_step_par(mut s, mean_loss)?
         }
     }
 }
@@ -472,6 +926,13 @@ pub fn DistributedSession.set_lr(
             if s.opt.lr_slots.is_empty() { fail heme.Error.NoOptimizer }
             for lr_slot in s.opt.lr_slots {
                 check_status(Native.write(s.opt.handle, lr_slot, scalar))?
+            }
+            for po in s.peer_opts {
+                if po.handle != 0 {
+                    for lr_slot in po.lr_slots {
+                        check_status(Native.write(po.handle, lr_slot, scalar))?
+                    }
+                }
             }
         }
     }
@@ -497,6 +958,11 @@ pub fn DistributedSession.set_group_lr(
                 fail heme.Error.OutOfBounds { axis: 0, index: group }
             }
             check_status(Native.write(s.opt.handle, s.opt.lr_slots[group], scalar))?
+            for po in s.peer_opts {
+                if po.handle != 0 {
+                    check_status(Native.write(po.handle, po.lr_slots[group], scalar))?
+                }
+            }
         }
     }
     reset_ready(mut s.ready.view_of_mut())
@@ -526,8 +992,8 @@ pub fn DistributedSession.eval(mut s: DistributedSession) needs { Native } fails
     }
 }
 
-/// Switches the matrix-multiplication math mode across all replicas and any surrogate optimizer handle
-/// while preserving buffer-pool and storage-dtype settings.
+/// Switches the matrix-multiplication math mode across all replicas and per-rank surrogate
+/// optimizer handles while preserving buffer-pool and storage-dtype settings.
 pub fn DistributedSession.set_math_mode(
     mut s: DistributedSession,
     mode: MathMode,
@@ -539,6 +1005,9 @@ pub fn DistributedSession.set_math_mode(
     }
     for h in s.handles { apply_options(h, next)? }
     if s.opt.handle != 0 { apply_options(s.opt.handle, next)? }
+    for po in s.peer_opts {
+        if po.handle != 0 { apply_options(po.handle, next)? }
+    }
     s.options = next
     reset_ready(mut s.ready.view_of_mut())
 }
