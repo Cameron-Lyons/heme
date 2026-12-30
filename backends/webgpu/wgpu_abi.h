@@ -299,6 +299,59 @@ typedef void (*WGPURequestDeviceCallback)(WGPURequestDeviceStatus status, WGPUDe
 typedef void (*WGPUBufferMapCallback)(WGPUBufferMapAsyncStatus status, void *userdata);
 typedef void (*WGPUQueueWorkDoneCallback)(WGPUQueueWorkDoneStatus status, void *userdata);
 
+#if defined(HEME_WEBGPU_STATIC_LINK)
+WGPUInstance wgpuCreateInstance(const WGPUInstanceDescriptor *descriptor);
+void wgpuInstanceRelease(WGPUInstance instance);
+void wgpuInstanceRequestAdapter(WGPUInstance instance, const WGPURequestAdapterOptions *options,
+                                WGPURequestAdapterCallback callback, void *userdata);
+void wgpuInstanceProcessEvents(WGPUInstance instance);
+void wgpuAdapterRelease(WGPUAdapter adapter);
+void wgpuAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor *descriptor,
+                              WGPURequestDeviceCallback callback, void *userdata);
+WGPUBool wgpuAdapterGetLimits(WGPUAdapter adapter, WGPUSupportedLimits *limits);
+void wgpuDeviceRelease(WGPUDevice device);
+WGPUQueue wgpuDeviceGetQueue(WGPUDevice device);
+WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor *descriptor);
+WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice device, const WGPUShaderModuleDescriptor *descriptor);
+WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice device, const WGPUBindGroupLayoutDescriptor *descriptor);
+WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice device, const WGPUPipelineLayoutDescriptor *descriptor);
+WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor *descriptor);
+WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice device, const WGPUBindGroupDescriptor *descriptor);
+WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice device, const WGPUCommandEncoderDescriptor *descriptor);
+void wgpuQueueRelease(WGPUQueue queue);
+void wgpuQueueSubmit(WGPUQueue queue, size_t commandCount, const WGPUCommandBuffer *commands);
+void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, uint64_t bufferOffset, const void *data, size_t size);
+void wgpuQueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallback callback, void *userdata);
+void wgpuBufferDestroy(WGPUBuffer buffer);
+void wgpuBufferRelease(WGPUBuffer buffer);
+void wgpuBufferReference(WGPUBuffer buffer);
+void wgpuBufferMapAsync(WGPUBuffer buffer, WGPUFlags mode, size_t offset, size_t size,
+                        WGPUBufferMapCallback callback, void *userdata);
+const void *wgpuBufferGetConstMappedRange(WGPUBuffer buffer, size_t offset, size_t size);
+void wgpuBufferUnmap(WGPUBuffer buffer);
+void wgpuShaderModuleRelease(WGPUShaderModule shaderModule);
+void wgpuBindGroupLayoutRelease(WGPUBindGroupLayout bindGroupLayout);
+void wgpuPipelineLayoutRelease(WGPUPipelineLayout pipelineLayout);
+void wgpuComputePipelineRelease(WGPUComputePipeline computePipeline);
+void wgpuBindGroupRelease(WGPUBindGroup bindGroup);
+WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder commandEncoder,
+                                                          const WGPUComputePassDescriptor *descriptor);
+void wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder commandEncoder, WGPUBuffer source,
+                                          uint64_t sourceOffset, WGPUBuffer destination,
+                                          uint64_t destinationOffset, uint64_t size);
+WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder commandEncoder,
+                                           const WGPUCommandBufferDescriptor *descriptor);
+void wgpuCommandEncoderRelease(WGPUCommandEncoder commandEncoder);
+void wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder computePassEncoder, WGPUComputePipeline pipeline);
+void wgpuComputePassEncoderSetBindGroup(WGPUComputePassEncoder computePassEncoder, uint32_t groupIndex,
+                                        WGPUBindGroup group, size_t dynamicOffsetCount, const uint32_t *dynamicOffsets);
+void wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder computePassEncoder, uint32_t workgroupCountX,
+                                              uint32_t workgroupCountY, uint32_t workgroupCountZ);
+void wgpuComputePassEncoderEnd(WGPUComputePassEncoder computePassEncoder);
+void wgpuComputePassEncoderRelease(WGPUComputePassEncoder computePassEncoder);
+void wgpuCommandBufferRelease(WGPUCommandBuffer commandBuffer);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

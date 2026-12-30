@@ -30,16 +30,20 @@ struct WgOpSpec {
     out_off: u32,
     pad0: u32,
     pad1: u32,
-    dims: array<u32, 16>,
-    left: array<u32, 16>,
-    right: array<u32, 16>,
+    dims: array<vec4<u32>, 4>,
+    left: array<vec4<u32>, 4>,
+    right: array<vec4<u32>, 4>,
 };
 
 @group(0) @binding(0) var<storage, read> buf_a: array<u32>;
 @group(0) @binding(1) var<storage, read> buf_b: array<u32>;
 @group(0) @binding(2) var<storage, read> buf_c: array<u32>;
 @group(0) @binding(3) var<storage, read_write> buf_out: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read> sp: WgOpSpec;
+@group(0) @binding(4) var<uniform> sp: WgOpSpec;
+
+fn sp_dim(i: u32) -> u32 { return sp.dims[i >> 2u][i & 3u]; }
+fn sp_left(i: u32) -> u32 { return sp.left[i >> 2u][i & 3u]; }
+fn sp_right(i: u32) -> u32 { return sp.right[i >> 2u][i & 3u]; }
 
 // HemeOp constants mirroring cuda/api.h
 const OP_LEAF: u32              = 0u;
@@ -550,13 +554,47 @@ fn strided_2(idx: u32) -> vec2<u32> {
     var oa = 0u;
     var ob = 0u;
     for (var d = i32(sp.rank) - 1; d >= 0; d = d - 1) {
-        let dim = sp.dims[d];
+        let ud = u32(d);
+        let dim = sp_dim(ud);
         let c = rem % dim;
         rem = rem / dim;
-        oa = oa + c * sp.left[d];
-        ob = ob + c * sp.right[d];
+        oa = oa + c * sp_left(ud);
+        ob = ob + c * sp_right(ud);
     }
     return vec2<u32>(oa, ob);
+}
+
+fn u64_shr(a: vec2<u32>, s: u32) -> vec2<u32> {
+    if (s == 0u) { return a; }
+    if (s >= 32u) { return vec2<u32>(a.y >> (s - 32u), 0u); }
+    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+fn u64_div(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    if ((b.x | b.y) == 0u) { return vec2<u32>(0u, 0u); }
+    var q = vec2<u32>(0u, 0u);
+    var r = vec2<u32>(0u, 0u);
+    for (var bit = 63; bit >= 0; bit = bit - 1) {
+        let ub = u32(bit);
+        let in_bit = select((a.y >> (ub - 32u)) & 1u, (a.x >> ub) & 1u, ub < 32u);
+        r = vec2<u32>((r.x << 1u) | in_bit, (r.y << 1u) | (r.x >> 31u));
+        if (!u64_lt(r, b)) {
+            r = u64_sub(r, b);
+            if (ub < 32u) { q.x = q.x | (1u << ub); }
+            else { q.y = q.y | (1u << (ub - 32u)); }
+        }
+    }
+    return q;
+}
+
+fn i64_div(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    if ((b.x | b.y) == 0u) { return vec2<u32>(0u, 0u); }
+    let na = (a.y & 0x80000000u) != 0u;
+    let nb = (b.y & 0x80000000u) != 0u;
+    let aa = select(a, u64_sub(vec2<u32>(0u, 0u), a), na);
+    let bb = select(b, u64_sub(vec2<u32>(0u, 0u), b), nb);
+    let q = u64_div(aa, bb);
+    return select(q, u64_sub(vec2<u32>(0u, 0u), q), na != nb);
 }
 
 fn round_math(x: f32) -> f32 {
@@ -575,22 +613,21 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (gid >= sp.count) { return; }
 
     if (sp.op == OP_RAND_UNIFORM) {
-        let ctr = u64_add(vec2<u32>(sp.left[0], sp.left[1]), vec2<u32>(gid, 0u));
-        var k0 = sp.flags_lo;
-        var k1 = sp.flags_hi;
-        var c0 = ctr.x; var c1 = ctr.y; var c2 = 0u; var c3 = 0u;
-        for (var r = 0u; r < 10u; r = r + 1u) {
-            let p0 = u64_mul(vec2<u32>(c0, 0u), vec2<u32>(0xD2511F53u, 0u));
-            let p1 = u64_mul(vec2<u32>(c2, 0u), vec2<u32>(0xCD9E8D57u, 0u));
-            let nc0 = p1.y ^ c1 ^ k0;
-            let nc1 = p1.x;
-            let nc2 = p0.y ^ c3 ^ k1;
-            let nc3 = p0.x;
-            c0 = nc0; c1 = nc1; c2 = nc2; c3 = nc3;
-            k0 = k0 + 0x9E3779B9u;
-            k1 = k1 + 0xBB67AE85u;
-        }
-        let u = f32(c0 >> 8u) * (1.0 / 16777216.0);
+        let seed_bits = vec2<u32>(bitcast<u32>(load_f32_src(0u, sp.a_off, sp.a_dt, 0u)), 0u);
+        let ctr_bits = vec2<u32>(bitcast<u32>(load_f32_src(1u, sp.b_off, sp.b_dt, 0u)), 0u);
+        let m1 = vec2<u32>(0x1ce4e5b9u, 0xbf58476du);
+        let m2 = vec2<u32>(0x133111ebu, 0x94d049bbu);
+        var base = u64_add(vec2<u32>(0x7f4a7c15u, 0x9e3779b9u), u64_mul(seed_bits, m1));
+        base = u64_add(base, u64_mul(ctr_bits, m2));
+        var z = u64_add(vec2<u32>(gid, 0u), base);
+        let z30 = u64_shr(z, 30u);
+        z = u64_mul(vec2<u32>(z.x ^ z30.x, z.y ^ z30.y), m1);
+        let z27 = u64_shr(z, 27u);
+        z = u64_mul(vec2<u32>(z.x ^ z27.x, z.y ^ z27.y), m2);
+        let z31 = u64_shr(z, 31u);
+        z = vec2<u32>(z.x ^ z31.x, z.y ^ z31.y);
+        let top24 = u64_shr(z, 40u).x;
+        let u = f32(top24) * 5.9604644775390625e-8;
         store_f32_out(sp.out_off, sp.out_dt, gid, u);
         return;
     }
@@ -601,12 +638,13 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
             var rem = gid;
             ia = 0u; ib = 0u; ic = 0u;
             for (var d = i32(sp.rank) - 1; d >= 0; d = d - 1) {
-                let dim = sp.dims[d];
+                let ud = u32(d);
+                let dim = sp_dim(ud);
                 let c = rem % dim;
                 rem = rem / dim;
-                ia = ia + c * sp.left[d];
-                ib = ib + c * sp.right[d];
-                ic = ic + c * sp.left[d + 8];
+                ia = ia + c * sp_left(ud);
+                ib = ib + c * sp_right(ud);
+                ic = ic + c * sp_left(ud + 8u);
             }
         }
         let cond = load_f32_src(0u, sp.a_off, sp.a_dt, ia) != 0.0;
@@ -628,9 +666,11 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let x = load_i64_src(0u, sp.a_off, sp.a_dt, gid);
             var y = x;
             let is_neg = !is_unsigned_dt(sp.a_dt) && ((x.y & 0x80000000u) != 0u);
+            let is_pos = !is_neg && ((x.x | x.y) != 0u);
             if (sp.op == OP_NEG) { y = u64_sub(vec2<u32>(0u, 0u), x); }
             else if (sp.op == OP_ABS) { y = select(x, u64_sub(vec2<u32>(0u, 0u), x), is_neg); }
             else if (sp.op == OP_RELU) { y = select(x, vec2<u32>(0u, 0u), is_neg); }
+            else if (sp.op == OP_POSITIVE) { y = vec2<u32>(select(0u, 1u, is_pos), 0u); }
             else if (sp.op == OP_SQUARE) { y = u64_mul(x, x); }
             else if (sp.op == OP_SIGN) {
                 if (is_neg) { y = vec2<u32>(0xffffffffu, 0xffffffffu); }
@@ -684,6 +724,7 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
             case OP_ADD: { y = u64_add(a, b); }
             case OP_SUB: { y = u64_sub(a, b); }
             case OP_MUL: { y = u64_mul(a, b); }
+            case OP_DIV: { y = select(i64_div(a, b), u64_div(a, b), uns); }
             case OP_MAX: { y = select(b, a, gt); }
             case OP_MIN: { y = select(b, a, lt); }
             case OP_EQ: { y = vec2<u32>(select(0u, 1u, eq), 0u); }
@@ -723,6 +764,8 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
 var<workgroup> sA: array<f32, 272>;
 var<workgroup> sB: array<f32, 272>;
 
+// 100% WGSL-uniform float tiled GEMM: `sp` is `var<uniform>` and there are ZERO non-uniform
+// returns before `workgroupBarrier()` (accepted cleanly by both Tint/Dawn and Naga/wgpu-native).
 @compute @workgroup_size(16, 16, 1)
 fn heme_gemm(@builtin(workgroup_id) wgid: vec3<u32>,
              @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -731,11 +774,11 @@ fn heme_gemm(@builtin(workgroup_id) wgid: vec3<u32>,
     let K = sp.inner;
     let batch = wgid.z;
     let batches = sp.count / (M * N);
-    if (batch >= batches) { return; }
+    let in_batch = batch < batches;
 
     var a_batch = 0u;
     var b_batch = 0u;
-    if (sp.rank > 0u) {
+    if (in_batch && sp.rank > 0u) {
         let ab = strided_2(batch);
         a_batch = ab.x;
         b_batch = ab.y;
@@ -747,34 +790,53 @@ fn heme_gemm(@builtin(workgroup_id) wgid: vec3<u32>,
     let row = wgid.y * 16u + lid.y;
     let col = wgid.x * 16u + lid.x;
 
-    if (is_int_dt(sp.out_dt) && is_int_dt(sp.a_dt) && is_int_dt(sp.b_dt)) {
-        if (row < M && col < N) {
-            var acc = vec2<u32>(0u, 0u);
-            for (var k = 0u; k < K; k = k + 1u) {
-                let va = load_i64_src(0u, sp.a_off, sp.a_dt, a_base + row * K + k);
-                let vb = load_i64_src(1u, sp.b_off, sp.b_dt, b_base + k * N + col);
-                acc = u64_add(acc, u64_mul(va, vb));
-            }
-            store_i64_out(sp.out_off, sp.out_dt, o_base + row * N + col, acc);
-        }
-        return;
-    }
-
     var acc = 0.0;
     for (var k0 = 0u; k0 < K; k0 = k0 + 16u) {
         let ak = k0 + lid.x;
         let bk = k0 + lid.y;
-        sA[lid.y * 17u + lid.x] = select(0.0, round_math(load_f32_src(0u, sp.a_off, sp.a_dt, a_base + row * K + ak)), row < M && ak < K);
-        sB[lid.y * 17u + lid.x] = select(0.0, round_math(load_f32_src(1u, sp.b_off, sp.b_dt, b_base + bk * N + col)), bk < K && col < N);
+        sA[lid.y * 17u + lid.x] = select(0.0, round_math(load_f32_src(0u, sp.a_off, sp.a_dt, a_base + row * K + ak)), in_batch && row < M && ak < K);
+        sB[lid.y * 17u + lid.x] = select(0.0, round_math(load_f32_src(1u, sp.b_off, sp.b_dt, b_base + bk * N + col)), in_batch && bk < K && col < N);
         workgroupBarrier();
         for (var k = 0u; k < 16u; k = k + 1u) {
             acc = fma(sA[lid.y * 17u + k], sB[k * 17u + lid.x], acc);
         }
         workgroupBarrier();
     }
-    if (row < M && col < N) {
+    if (in_batch && row < M && col < N) {
         store_f32_out(sp.out_off, sp.out_dt, o_base + row * N + col, acc);
     }
+}
+
+// Separate barrier-free exact 64-bit integer matmul entry point.
+@compute @workgroup_size(16, 16, 1)
+fn heme_gemm_int(@builtin(workgroup_id) wgid: vec3<u32>,
+                 @builtin(local_invocation_id) lid: vec3<u32>) {
+    let M = sp.rows;
+    let N = sp.cols;
+    let K = sp.inner;
+    let batch = wgid.z;
+    let batches = sp.count / (M * N);
+    if (batch >= batches) { return; }
+    let row = wgid.y * 16u + lid.y;
+    let col = wgid.x * 16u + lid.x;
+    if (row >= M || col >= N) { return; }
+    var a_batch = 0u;
+    var b_batch = 0u;
+    if (sp.rank > 0u) {
+        let ab = strided_2(batch);
+        a_batch = ab.x;
+        b_batch = ab.y;
+    }
+    let a_base = a_batch * M * K;
+    let b_base = b_batch * K * N;
+    let o_base = batch * M * N;
+    var acc = vec2<u32>(0u, 0u);
+    for (var k = 0u; k < K; k = k + 1u) {
+        let va = load_i64_src(0u, sp.a_off, sp.a_dt, a_base + row * K + k);
+        let vb = load_i64_src(1u, sp.b_off, sp.b_dt, b_base + k * N + col);
+        acc = u64_add(acc, u64_mul(va, vb));
+    }
+    store_i64_out(sp.out_off, sp.out_dt, o_base + row * N + col, acc);
 }
 
 @compute @workgroup_size(256)
@@ -789,10 +851,14 @@ fn heme_reduce(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
     if (is_int_dt(sp.a_dt) && (is_int_dt(sp.out_dt) || sp.op == OP_ARGMAX || sp.op == OP_ARGMIN)) {
         let uns = is_unsigned_dt(sp.a_dt);
-        if (sp.op == OP_SUM) {
+        if (sp.op == OP_SUM || sp.op == OP_MEAN) {
             var acc = vec2<u32>(0u, 0u);
             for (var c = 0u; c < cols; c = c + 1u) {
                 acc = u64_add(acc, load_i64_src(0u, sp.a_off, sp.a_dt, base + c * inner));
+            }
+            if (sp.op == OP_MEAN) {
+                let dv = vec2<u32>(cols, 0u);
+                acc = select(i64_div(acc, dv), u64_div(acc, dv), uns);
             }
             store_i64_out(sp.out_off, sp.out_dt, out_idx, acc);
             return;
@@ -888,10 +954,11 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         var rem = gid;
         var src = 0u;
         for (var d = i32(sp.rank) - 1; d >= 0; d = d - 1) {
-            let dim = sp.dims[d];
+            let ud = u32(d);
+            let dim = sp_dim(ud);
             let c = rem % dim;
             rem = rem / dim;
-            src = src + c * sp.left[d];
+            src = src + c * sp_left(ud);
         }
         if (is_int_dt(sp.out_dt) && sp.a_dt == sp.out_dt) {
             store_i64_out(sp.out_off, sp.out_dt, gid, load_i64_src(0u, sp.a_off, sp.a_dt, src));
@@ -902,7 +969,7 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
     }
     if (sp.op == OP_SLICE) {
         let inner = sp.inner; let cols = sp.cols;
-        let in_dim = sp.left[0]; let start = sp.left[1]; let step = sp.left[2];
+        let in_dim = sp_left(0u); let start = sp_left(1u); let step = sp_left(2u);
         let outer = gid / (cols * inner);
         let rem = gid % (cols * inner);
         let c = rem / inner; let ii = rem % inner;
@@ -911,7 +978,7 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         return;
     }
     if (sp.op == OP_CONCAT) {
-        let inner = sp.inner; let a_len = sp.left[0]; let b_len = sp.right[0];
+        let inner = sp.inner; let a_len = sp_left(0u); let b_len = sp_left(1u);
         let tot = a_len + b_len;
         let outer = gid / (tot * inner);
         let rem = gid % (tot * inner);
@@ -923,28 +990,36 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         return;
     }
     if (sp.op == OP_PAD) {
-        var rem = gid; var src = 0u; var oob = false; var stride = 1u;
-        for (var d = i32(sp.rank) - 1; d >= 0; d = d - 1) {
-            let out_d = sp.dims[d];
-            let c = rem % out_d;
-            rem = rem / out_d;
-            let pb = sp.left[d];
-            let in_d = out_d - pb - sp.right[d];
-            if (c < pb || c - pb >= in_d) { oob = true; }
-            else { src = src + (c - pb) * stride; }
-            stride = stride * in_d;
+        let in_cols = sp.cols; let inner = sp.inner;
+        let before = sp_left(0u); let after = sp_left(1u); let mode = sp_left(2u);
+        let out_cols = in_cols + before + after;
+        let outer = gid / (out_cols * inner);
+        let rem = gid % (out_cols * inner);
+        let oc = rem / inner; let ii = rem % inner;
+        var v = 0.0;
+        if (oc >= before && oc < before + in_cols) {
+            let ic = oc - before;
+            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
+        } else if (mode == 0u) {
+            v = bitcast<f32>(sp.flags_lo);
+        } else if (mode == 1u) {
+            let ic = select(2u * in_cols - 2u - (oc - before), before - oc, oc < before);
+            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
+        } else {
+            let ic = select(in_cols - 1u, 0u, oc < before);
+            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
         }
-        let v = select(load_f32_src(0u, sp.a_off, sp.a_dt, src), bitcast<f32>(sp.flags_lo), oob);
         store_f32_out(sp.out_off, sp.out_dt, gid, v);
         return;
     }
     if (sp.op == OP_UNFOLD) {
-        let H = sp.dims[1]; let W = sp.dims[2]; let C = sp.dims[3];
-        let kh = sp.left[0]; let kw = sp.left[1]; let sh = sp.left[2]; let ph = sp.left[3];
-        let sw = select(sh, sp.left[4], sp.left[4] != 0u);
-        let pw = select(ph, sp.left[5], sp.left[4] != 0u);
-        let dh = select(1u, sp.left[6], sp.left[6] != 0u);
-        let dw = select(1u, sp.left[7], sp.left[7] != 0u);
+        let H = sp_dim(1u); let W = sp_dim(2u); let C = sp_dim(3u);
+        let kh = sp_left(0u); let kw = sp_left(1u); let sh = sp_left(2u); let ph = sp_left(3u);
+        let has_ext = (sp_left(4u) | sp_left(5u) | sp_left(6u) | sp_left(7u)) != 0u;
+        let sw = select(sh, select(sh, sp_left(4u), sp_left(4u) != 0u), has_ext);
+        let pw = select(ph, sp_left(5u), has_ext);
+        let dh = select(1u, select(1u, sp_left(6u), sp_left(6u) != 0u), has_ext);
+        let dw = select(1u, select(1u, sp_left(7u), sp_left(7u) != 0u), has_ext);
         let oh = sp.rows; let ow = sp.cols; let K = kh * kw * C;
         let m = gid / K; let k = gid % K;
         let b = m / (oh * ow); let rem = m % (oh * ow);
@@ -961,12 +1036,13 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         return;
     }
     if (sp.op == OP_FOLD) {
-        let H = sp.dims[1]; let W = sp.dims[2]; let C = sp.dims[3];
-        let kh = sp.left[0]; let kw = sp.left[1]; let sh = sp.left[2]; let ph = sp.left[3];
-        let sw = select(sh, sp.left[4], sp.left[4] != 0u);
-        let pw = select(ph, sp.left[5], sp.left[4] != 0u);
-        let dh = select(1u, sp.left[6], sp.left[6] != 0u);
-        let dw = select(1u, sp.left[7], sp.left[7] != 0u);
+        let H = sp_dim(1u); let W = sp_dim(2u); let C = sp_dim(3u);
+        let kh = sp_left(0u); let kw = sp_left(1u); let sh = sp_left(2u); let ph = sp_left(3u);
+        let has_ext = (sp_left(4u) | sp_left(5u) | sp_left(6u) | sp_left(7u)) != 0u;
+        let sw = select(sh, select(sh, sp_left(4u), sp_left(4u) != 0u), has_ext);
+        let pw = select(ph, sp_left(5u), has_ext);
+        let dh = select(1u, select(1u, sp_left(6u), sp_left(6u) != 0u), has_ext);
+        let dw = select(1u, select(1u, sp_left(7u), sp_left(7u) != 0u), has_ext);
         let oh = sp.rows; let ow = sp.cols; let K = kh * kw * C;
         var tmp = gid;
         let ch = tmp % C; tmp = tmp / C;
@@ -990,25 +1066,36 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
     }
 }
 
+fn wg_topk_better(va: f32, ia: u32, vb: f32, ib: u32, largest: bool) -> bool {
+    let a_nan = wg_isnan(va);
+    let b_nan = wg_isnan(vb);
+    if (a_nan && b_nan) { return ia < ib; }
+    if (a_nan) { return false; }
+    if (b_nan) { return true; }
+    if (va == vb) { return ia < ib; }
+    return select(va < vb, va > vb, largest);
+}
+
 @compute @workgroup_size(256)
 fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let gid = gid3.x;
     if (sp.op == OP_TOPK_INDICES) {
-        let cols = sp.cols; let inner = sp.inner; let K = sp.rows;
-        if (gid >= sp.count / K) { return; }
+        let cols = sp.cols; let inner = sp.inner; let K = sp_left(0u);
+        if (gid >= sp.rows * inner) { return; }
+        let largest = sp.flags_lo != 0u;
         let outer = gid / inner; let ii = gid % inner;
         let in_base = outer * cols * inner + ii;
         let out_base = outer * K * inner + ii;
-        var prev_val = wg_inf();
+        var prev_val = 0.0;
         var prev_idx = 0u;
         var have_prev = false;
         for (var k = 0u; k < K; k = k + 1u) {
-            var best = -wg_inf();
+            var best = 0.0;
             var best_i = cols;
             for (var c = 0u; c < cols; c = c + 1u) {
                 let v = load_f32_src(0u, sp.a_off, sp.a_dt, in_base + c * inner);
-                if (have_prev && (v > prev_val || (v == prev_val && c <= prev_idx))) { continue; }
-                if (best_i == cols || v > best) { best = v; best_i = c; }
+                if (have_prev && !wg_topk_better(prev_val, prev_idx, v, c, largest)) { continue; }
+                if (best_i == cols || wg_topk_better(v, c, best, best_i, largest)) { best = v; best_i = c; }
             }
             prev_val = best; prev_idx = best_i; have_prev = true;
             store_f32_out(sp.out_off, sp.out_dt, out_base + k * inner, f32(best_i));
@@ -1017,7 +1104,7 @@ fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
     }
     if (gid >= sp.count) { return; }
     if (sp.op == OP_GATHER_AXIS) {
-        let inner = sp.inner; let in_dim = sp.left[0]; let out_dim = sp.cols;
+        let inner = sp.inner; let in_dim = sp_left(0u); let out_dim = sp.cols;
         let outer = gid / (out_dim * inner); let ii = gid % inner;
         let iv = load_i64_src(1u, sp.b_off, sp.b_dt, gid);
         var v = 0.0;
@@ -1028,7 +1115,7 @@ fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
         return;
     }
     if (sp.op == OP_INDEX_SELECT) {
-        let inner = sp.inner; let in_dim = sp.left[0]; let idx_len = sp.cols;
+        let inner = sp.inner; let in_dim = sp_left(0u); let idx_len = sp.cols;
         let outer = gid / (idx_len * inner); let rem = gid % (idx_len * inner);
         let c = rem / inner; let ii = rem % inner;
         let iv = load_i64_src(1u, sp.b_off, sp.b_dt, c);
@@ -1040,7 +1127,7 @@ fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
         return;
     }
     if (sp.op == OP_SCATTER_ADD) {
-        let inner = sp.inner; let dst_dim = sp.left[0]; let src_dim = sp.cols;
+        let inner = sp.inner; let dst_dim = sp_left(0u); let src_dim = sp.cols;
         let outer = gid / (dst_dim * inner); let rem = gid % (dst_dim * inner);
         let d = rem / inner; let ii = rem % inner;
         var acc = load_f32_src(0u, sp.a_off, sp.a_dt, gid);
@@ -1053,7 +1140,7 @@ fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
         return;
     }
     if (sp.op == OP_INDEX_ADD) {
-        let inner = sp.inner; let dst_dim = sp.left[0]; let idx_len = sp.cols;
+        let inner = sp.inner; let dst_dim = sp_left(0u); let idx_len = sp.cols;
         let outer = gid / (dst_dim * inner); let rem = gid % (dst_dim * inner);
         let d = rem / inner; let ii = rem % inner;
         var acc = load_f32_src(0u, sp.a_off, sp.a_dt, gid);
@@ -1158,7 +1245,7 @@ fn heme_qmatmul(@builtin(global_invocation_id) gid3: vec3<u32>) {
             acc = fma(bacc, sc, acc);
         }
     } else if (qk == QUANT_W4A16_INT4) {
-        let gs = select(32u, sp.left[0], sp.left[0] != 0u);
+        let gs = select(K, sp_left(0u), sp_left(0u) != 0u);
         let ng = K / gs;
         let k2 = K >> 1u;
         for (var g = 0u; g < ng; g = g + 1u) {
@@ -1181,7 +1268,9 @@ fn heme_qmatmul(@builtin(global_invocation_id) gid3: vec3<u32>) {
             let qw = select(i32(bw), i32(bw) - 256, bw >= 128u);
             iacc = iacc + qa * qw;
         }
-        acc = f32(iacc) * load_f32_src(2u, sp.c_off, sp.c_dt, m) * load_f32_src(2u, sp.c_off, sp.c_dt, M + n);
+        let sa = select(load_f32_src(2u, sp.c_off, sp.c_dt, m), load_f32_src(2u, sp.c_off, sp.c_dt, 0u), sp.aux == 1u);
+        let sw = select(load_f32_src(2u, sp.c_off, sp.c_dt, M + n), load_f32_src(2u, sp.c_off, sp.c_dt, 1u), sp.aux == 1u);
+        acc = f32(iacc) * sa * sw;
     }
     store_f32_out(sp.out_off, sp.out_dt, gid, acc);
 }
@@ -1190,13 +1279,13 @@ fn heme_qmatmul(@builtin(global_invocation_id) gid3: vec3<u32>) {
 fn heme_conv3d(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let gid = gid3.x;
     if (gid >= sp.count) { return; }
-    let D = sp.dims[1]; let H = sp.dims[2]; let W = sp.dims[3]; let C_in = sp.dims[4];
-    let oD = sp.dims[5]; let oH = sp.dims[6]; let oW = sp.dims[7]; let C_out = sp.dims[8];
-    let kD = sp.left[0]; let kH = sp.left[1]; let kW = sp.left[2];
-    let sd = sp.left[3]; let sh = sp.left[4]; let sw = sp.left[5];
-    let pd = sp.left[6]; let ph = sp.left[7]; let pw = sp.left[8];
-    let dd = sp.left[9]; let dh = sp.left[10]; let dw = sp.left[11];
-    let groups = select(1u, sp.left[12], sp.left[12] != 0u);
+    let D = sp_dim(1u); let H = sp_dim(2u); let W = sp_dim(3u); let C_in = sp_dim(4u);
+    let oD = sp_dim(5u); let oH = sp_dim(6u); let oW = sp_dim(7u); let C_out = sp_dim(8u);
+    let kD = sp_left(0u); let kH = sp_left(1u); let kW = sp_left(2u);
+    let sd = sp_left(3u); let sh = sp_left(4u); let sw = sp_left(5u);
+    let pd = sp_left(6u); let ph = sp_left(7u); let pw = sp_left(8u);
+    let dd = sp_left(9u); let dh = sp_left(10u); let dw = sp_left(11u);
+    let groups = select(1u, sp_left(12u), sp_left(12u) != 0u);
     let c_in_g = C_in / groups; let c_out_g = C_out / groups;
 
     let oc = gid % C_out;
@@ -1231,7 +1320,7 @@ fn heme_conv3d(@builtin(global_invocation_id) gid3: vec3<u32>) {
 @compute @workgroup_size(256)
 fn heme_grouped_gemm(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let gid = gid3.x;
-    let T = sp.rows; let N = sp.cols; let K = sp.inner; let E = sp.dims[0];
+    let T = sp.rows; let N = sp.cols; let K = sp.inner; let E = sp_dim(0u);
     if (gid >= T * N) { return; }
     let t = gid / N; let n = gid % N;
     let trans_b = sp.flags_lo != 0u;
@@ -1257,8 +1346,8 @@ fn heme_grouped_gemm(@builtin(global_invocation_id) gid3: vec3<u32>) {
 @compute @workgroup_size(64)
 fn heme_paged_attn(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let row = gid3.x;
-    let S = sp.dims[0]; let Hq = sp.dims[1]; let Hkv = sp.dims[2]; let Dh = sp.dims[3];
-    let num_blks = sp.dims[4]; let blk_sz = sp.dims[5]; let max_blks = sp.dims[6]; let win = sp.dims[7];
+    let S = sp_dim(0u); let Hq = sp_dim(1u); let Hkv = sp_dim(2u); let Dh = sp_dim(3u);
+    let num_blks = sp_dim(4u); let blk_sz = sp_dim(5u); let max_blks = sp_dim(6u); let win = sp_dim(7u);
     if (row >= S * Hq) { return; }
     let s = row / Hq; let h = row % Hq;
     let h_kv = h / (Hq / Hkv);
@@ -1308,23 +1397,40 @@ fn heme_paged_attn(@builtin(global_invocation_id) gid3: vec3<u32>) {
     }
 }
 
+fn wg_philox_uniform(seed: vec2<u32>, subseq: vec2<u32>, index: vec2<u32>) -> f32 {
+    var c0 = index.x;
+    var c1 = index.y ^ subseq.x;
+    var k0 = seed.x;
+    let k1 = seed.y ^ subseq.y;
+    for (var round = 0u; round < 10u; round = round + 1u) {
+        let prod = u64_mul(vec2<u32>(0xD256D193u, 0u), vec2<u32>(c0, 0u));
+        c0 = prod.y ^ k0 ^ c1;
+        c1 = prod.x;
+        k0 = k0 + 0x9E3779B9u;
+    }
+    return f32((c0 ^ k1) >> 8u) * 5.9604644775390625e-8;
+}
+
 @compute @workgroup_size(64)
 fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let row = gid3.x;
-    let num_seqs = sp.dims[0]; let Hq = sp.dims[2]; let Hkv = sp.dims[3]; let Dh = sp.dims[4];
-    let total_q = sp.dims[5]; let total_k = sp.dims[6]; let win = sp.dims[7];
-    let causal = sp.left[0] != 0u;
+    let num_seqs = sp_dim(0u); let Hq = sp_dim(2u); let Hkv = sp_dim(3u); let Dh = sp_dim(4u);
+    let total_q = sp_dim(5u); let total_k = sp_dim(6u); let win = sp_dim(7u);
+    let causal = (sp.flags_hi & 1u) != 0u;
     if (row >= total_q * Hq) { return; }
     let tq_g = row / Hq; let h = row % Hq;
     let h_kv = h / (Hq / Hkv);
-    var scale = bitcast<f32>(sp.flags_lo);
-    if (scale == 0.0) { scale = inverseSqrt(f32(Dh)); }
+    let scale = select(inverseSqrt(f32(Dh)), bitcast<f32>(sp.flags_lo), sp.flags_lo != 0u);
+    let dropout_p = bitcast<f32>(sp_left(0u));
+    let dropout_seed = vec2<u32>(sp_left(1u), sp.pad0);
+    let drop_scale = select(1.0, 1.0 / (1.0 - dropout_p), dropout_p > 0.0 && dropout_p < 1.0);
 
-    var q_lo = 0u; var q_hi = 0u; var k_lo = 0u; var k_hi = 0u; var found = false;
+    var q_lo = 0u; var q_hi = 0u; var k_lo = 0u; var k_hi = 0u; var seq_id = 0u; var found = false;
     for (var s = 0u; s < num_seqs; s = s + 1u) {
         let ql = load_i64_src(2u, sp.c_off, sp.c_dt, s);
         let qh = load_i64_src(2u, sp.c_off, sp.c_dt, s + 1u);
         if (ql.y == 0u && qh.y == 0u && tq_g >= ql.x && tq_g < qh.x) {
+            seq_id = s;
             q_lo = ql.x; q_hi = qh.x;
             k_lo = load_i64_src(2u, sp.c_off, sp.c_dt, (num_seqs + 1u) + s).x;
             k_hi = load_i64_src(2u, sp.c_off, sp.c_dt, (num_seqs + 1u) + s + 1u).x;
@@ -1341,6 +1447,7 @@ fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let local_q = tq_g - q_lo;
     let q_pos = local_q + select(0u, seq_k - seq_q, seq_k >= seq_q);
     let kv_plane = total_k * Hkv * Dh;
+    let subseq = vec2<u32>(seq_id * Hq + h, 0u);
 
     var m_i = -wg_inf();
     var l_i = 0.0;
@@ -1366,8 +1473,13 @@ fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let alpha = select(exp(m_i - m_new), 0.0, m_i == -wg_inf());
         let p = exp(sc - m_new);
         l_i = l_i * alpha + p;
+        var w = p;
+        if (dropout_p > 0.0) {
+            let u = wg_philox_uniform(dropout_seed, subseq, vec2<u32>(local_q * seq_k + lk, 0u));
+            w = select(p * drop_scale, 0.0, u < dropout_p);
+        }
         for (var d = 0u; d < Dh; d = d + 1u) {
-            acc[d] = fma(p, load_f32_src(1u, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
+            acc[d] = fma(w, load_f32_src(1u, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
         }
         m_i = m_new;
     }
@@ -1381,13 +1493,22 @@ fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
 fn heme_validate(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let gid = gid3.x;
     if (gid >= sp.count) { return; }
-    let v = load_f32_src(0u, sp.a_off, sp.a_dt, gid);
-    if (!wg_isfinite(v)) {
+    var fin = true;
+    var v = 0.0;
+    if (sp.a_dt == DT_F64) {
+        let w = (sp.a_off >> 2u) + (gid << 1u);
+        let hi = read_u32_src(0u, w + 1u);
+        fin = ((hi >> 20u) & 0x7ffu) != 0x7ffu;
+        if (sp.aux != 0u && gid == 0u) { v = load_f32_src(0u, sp.a_off, sp.a_dt, gid); }
+    } else {
+        v = load_f32_src(0u, sp.a_off, sp.a_dt, gid);
+        fin = wg_isfinite(v);
+    }
+    if (!fin) {
         atomicOr(&buf_out[0], 1u);
     }
     if (sp.aux != 0u && gid == 0u) {
         atomicStore(&buf_out[1], bitcast<u32>(v));
     }
 }
-
 )HEME_WGSL_END";

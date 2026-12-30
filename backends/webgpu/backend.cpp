@@ -106,6 +106,54 @@ struct WgpuApi {
     bool init() {
         if (loaded) return lib != nullptr;
         loaded = true;
+#if defined(HEME_WEBGPU_STATIC_LINK)
+        // Direct link against standard WebGPU C API (<webgpu/webgpu.h> / Dawn / wgpu-native / Emscripten).
+        lib = reinterpret_cast<void *>(1);
+#define HEME_BIND_WG(fn) fn = &::fn;
+        HEME_BIND_WG(wgpuCreateInstance)
+        HEME_BIND_WG(wgpuInstanceRelease)
+        HEME_BIND_WG(wgpuInstanceRequestAdapter)
+        HEME_BIND_WG(wgpuInstanceProcessEvents)
+        HEME_BIND_WG(wgpuAdapterRelease)
+        HEME_BIND_WG(wgpuAdapterRequestDevice)
+        HEME_BIND_WG(wgpuAdapterGetLimits)
+        HEME_BIND_WG(wgpuDeviceRelease)
+        HEME_BIND_WG(wgpuDeviceGetQueue)
+        HEME_BIND_WG(wgpuDeviceCreateBuffer)
+        HEME_BIND_WG(wgpuDeviceCreateShaderModule)
+        HEME_BIND_WG(wgpuDeviceCreateBindGroupLayout)
+        HEME_BIND_WG(wgpuDeviceCreatePipelineLayout)
+        HEME_BIND_WG(wgpuDeviceCreateComputePipeline)
+        HEME_BIND_WG(wgpuDeviceCreateBindGroup)
+        HEME_BIND_WG(wgpuDeviceCreateCommandEncoder)
+        HEME_BIND_WG(wgpuQueueRelease)
+        HEME_BIND_WG(wgpuQueueSubmit)
+        HEME_BIND_WG(wgpuQueueWriteBuffer)
+        HEME_BIND_WG(wgpuQueueOnSubmittedWorkDone)
+        HEME_BIND_WG(wgpuBufferDestroy)
+        HEME_BIND_WG(wgpuBufferRelease)
+        HEME_BIND_WG(wgpuBufferReference)
+        HEME_BIND_WG(wgpuBufferMapAsync)
+        HEME_BIND_WG(wgpuBufferGetConstMappedRange)
+        HEME_BIND_WG(wgpuBufferUnmap)
+        HEME_BIND_WG(wgpuShaderModuleRelease)
+        HEME_BIND_WG(wgpuBindGroupLayoutRelease)
+        HEME_BIND_WG(wgpuPipelineLayoutRelease)
+        HEME_BIND_WG(wgpuComputePipelineRelease)
+        HEME_BIND_WG(wgpuBindGroupRelease)
+        HEME_BIND_WG(wgpuCommandEncoderBeginComputePass)
+        HEME_BIND_WG(wgpuCommandEncoderCopyBufferToBuffer)
+        HEME_BIND_WG(wgpuCommandEncoderFinish)
+        HEME_BIND_WG(wgpuCommandEncoderRelease)
+        HEME_BIND_WG(wgpuComputePassEncoderSetPipeline)
+        HEME_BIND_WG(wgpuComputePassEncoderSetBindGroup)
+        HEME_BIND_WG(wgpuComputePassEncoderDispatchWorkgroups)
+        HEME_BIND_WG(wgpuComputePassEncoderEnd)
+        HEME_BIND_WG(wgpuComputePassEncoderRelease)
+        HEME_BIND_WG(wgpuCommandBufferRelease)
+#undef HEME_BIND_WG
+        return true;
+#else
 #if defined(_WIN32)
         const char *cands[] = {"wgpu_native.dll", "webgpu_dawn.dll", "dawn.dll"};
         for (const char *c : cands) {
@@ -178,6 +226,7 @@ struct WgpuApi {
             wgpuBufferReference = reinterpret_cast<decltype(wgpuBufferReference)>(sym(lib, "wgpuBufferAddRef"));
         }
         return true;
+#endif
     }
 
     static WgpuApi &get() {
@@ -233,6 +282,7 @@ struct WgSharedDevice {
 
     WGPUComputePipeline p_elem = nullptr;
     WGPUComputePipeline p_gemm = nullptr;
+    WGPUComputePipeline p_gemm_int = nullptr;
     WGPUComputePipeline p_reduce = nullptr;
     WGPUComputePipeline p_log_softmax = nullptr;
     WGPUComputePipeline p_structural = nullptr;
@@ -249,7 +299,7 @@ struct WgSharedDevice {
         auto &wg = WgpuApi::get();
         if (!wg.lib) return;
         auto rel_p = [&](WGPUComputePipeline &p) { if (p) { wg.wgpuComputePipelineRelease(p); p = nullptr; } };
-        rel_p(p_elem); rel_p(p_gemm); rel_p(p_reduce); rel_p(p_log_softmax);
+        rel_p(p_elem); rel_p(p_gemm); rel_p(p_gemm_int); rel_p(p_reduce); rel_p(p_log_softmax);
         rel_p(p_structural); rel_p(p_indexing); rel_p(p_cast); rel_p(p_qmatmul);
         rel_p(p_conv3d); rel_p(p_grouped_gemm); rel_p(p_paged_attn);
         rel_p(p_flash_varlen); rel_p(p_validate);
@@ -446,7 +496,9 @@ struct WgSharedDevice {
         for (uint32_t i = 0; i < 5; ++i) {
             entries[i].binding = i;
             entries[i].visibility = WGPUShaderStage_Compute;
-            entries[i].buffer.type = (i == 3u) ? WGPUBufferBindingType_Storage : WGPUBufferBindingType_ReadOnlyStorage;
+            if (i == 3u) entries[i].buffer.type = WGPUBufferBindingType_Storage;
+            else if (i == 4u) entries[i].buffer.type = WGPUBufferBindingType_Uniform;
+            else entries[i].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
         }
         WGPUBindGroupLayoutDescriptor bgld{};
         bgld.entryCount = 5;
@@ -471,6 +523,7 @@ struct WgSharedDevice {
         };
         if (!mk_pipe("heme_elementwise", p_elem) ||
             !mk_pipe("heme_gemm", p_gemm) ||
+            !mk_pipe("heme_gemm_int", p_gemm_int) ||
             !mk_pipe("heme_reduce", p_reduce) ||
             !mk_pipe("heme_log_softmax", p_log_softmax) ||
             !mk_pipe("heme_structural", p_structural) ||
@@ -485,15 +538,16 @@ struct WgSharedDevice {
             return HE_DEVICE;
         }
 
-        auto mk_buf = [&](uint64_t sz) -> WGPUBuffer {
+        auto mk_buf = [&](uint64_t sz, WGPUFlags usage) -> WGPUBuffer {
             WGPUBufferDescriptor bd{};
-            bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+            bd.usage = usage;
             bd.size = sz;
             return wg.wgpuDeviceCreateBuffer(device, &bd);
         };
-        dummy_buf = mk_buf(64);
-        spec_buf = mk_buf(sizeof(WgOpSpec));
-        val_buf = mk_buf(16);
+        const WGPUFlags st_usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+        dummy_buf = mk_buf(64, st_usage);
+        spec_buf = mk_buf(sizeof(WgOpSpec), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+        val_buf = mk_buf(16, st_usage);
         if (!dummy_buf || !spec_buf || !val_buf) return HE_ALLOC;
         return HE_OK;
     }
@@ -675,12 +729,13 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
                           WGPUBuffer bb, uint64_t ob, size_t szb, uint32_t dtb,
                           WGPUBuffer bc, uint64_t oc, size_t szc, uint32_t dtc,
                           WGPUBuffer bo, uint64_t oo, size_t szo, uint32_t dto,
-                          uint32_t math_mode) {
+                          uint32_t math_mode, uint32_t aux = 0u) {
     auto &wg = WgpuApi::get();
     WgOpSpec sp{};
     sp.op = static_cast<uint32_t>(s.op);
     sp.rank = static_cast<uint32_t>(s.rank);
     sp.math_mode = math_mode;
+    sp.aux = aux;
     sp.a_dt = dta; sp.b_dt = dtb; sp.c_dt = dtc; sp.out_dt = dto;
     sp.count = static_cast<uint32_t>(s.count);
     sp.rows = static_cast<uint32_t>(s.rows);
@@ -692,6 +747,7 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
     sp.b_off = static_cast<uint32_t>(ob);
     sp.c_off = static_cast<uint32_t>(oc);
     sp.out_off = static_cast<uint32_t>(oo);
+    sp.pad0 = static_cast<uint32_t>(s.left[1] >> 32);
     for (int d = 0; d < HEME_RANK; ++d) {
         sp.dims[d] = static_cast<uint32_t>(s.dims[d]);
         sp.left[d] = static_cast<uint32_t>(s.left[d]);
@@ -717,7 +773,7 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
     uint32_t gx = static_cast<uint32_t>((s.count + 255ULL) / 256ULL);
     uint32_t gy = 1u, gz = 1u;
     if (s.op == HE_MATMUL) {
-        pipe = sd.p_gemm;
+        pipe = (is_int_dtype(dta) && is_int_dtype(dtb) && is_int_dtype(dto)) ? sd.p_gemm_int : sd.p_gemm;
         gx = static_cast<uint32_t>((s.cols + 15ULL) / 16ULL);
         gy = static_cast<uint32_t>((s.rows + 15ULL) / 16ULL);
         gz = static_cast<uint32_t>(std::max<uint64_t>(s.count / (s.rows * s.cols), 1ULL));
@@ -732,7 +788,7 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
     } else if (s.op == HE_GATHER_AXIS || s.op == HE_SCATTER_ADD ||
                s.op == HE_INDEX_SELECT || s.op == HE_INDEX_ADD || s.op == HE_TOPK_INDICES) {
         pipe = sd.p_indexing;
-        const uint64_t work = (s.op == HE_TOPK_INDICES) ? (s.count / s.rows) : s.count;
+        const uint64_t work = (s.op == HE_TOPK_INDICES) ? (s.rows * s.inner) : s.count;
         gx = static_cast<uint32_t>((work + 255ULL) / 256ULL);
     } else if (s.op == HE_CAST) {
         pipe = sd.p_cast;
@@ -903,7 +959,7 @@ struct WebGpuRuntime {
         const auto &s = slots[i].spec;
         if (s.flags == 0 || s.flags > custom_ops.size() || !custom_ops[s.flags - 1].fn) return HE_INVALID;
         HE_TRY(dev->wait_queue_done());
-        const bool ha = (s.left[0] >= 1), hb = (s.left[0] >= 2), hc = (s.left[0] >= 3);
+        const bool ha = has_a_operand(s), hb = has_b_operand(s), hc = has_c_operand(s);
         std::vector<uint8_t> ba, bb, bc, bout(slots[i].byte_size, 0);
         auto pull = [&](uint64_t idx, std::vector<uint8_t> &buf) -> int {
             buf.resize(slots[idx].byte_size);
@@ -964,8 +1020,10 @@ struct WebGpuRuntime {
             dtc = slots[s.c].dtype;
         }
         if (!reg.resolve(slots[i].raw(), bo, oo, szo)) return HE_INVALID;
+        const uint32_t aux = (s.op == HE_QMATMUL && s.flags == HE_QUANT_W8A8 &&
+                              has_c_operand(s) && slots[s.c].spec.count == 2) ? 1u : 0u;
         return dispatch_wg_op(*dev, s, ba, oa, sza, dta, bb, ob, szb, dtb,
-                              bc, oc, szc, dtc, bo, oo, szo, slots[i].dtype, math_mode);
+                              bc, oc, szc, dtc, bo, oo, szo, slots[i].dtype, math_mode, aux);
     }
 
     int execute_forward(const Slot *slots, uint64_t count, uint8_t) {
@@ -1477,13 +1535,13 @@ struct WebGpuRuntime {
     }
 
     static bool buf_meta(void *buf, int32_t &dev_out, uint64_t &count_out,
-                         uint32_t &dtype_out, size_t &bytes_out) {
+                         uint32_t &dtype_out, uint64_t &bytes_out) {
         auto *h = static_cast<WgBufHandle *>(buf);
         if (!h || !h->storage || !h->storage->dev) return false;
         dev_out = h->storage->dev->ordinal;
         count_out = h->storage->count;
         dtype_out = h->storage->dtype;
-        bytes_out = h->storage->bytes;
+        bytes_out = static_cast<uint64_t>(h->storage->bytes);
         return true;
     }
 
@@ -1536,9 +1594,13 @@ struct WebGpuRuntime {
         if (has_a_operand(*spec) && !get_in(0, ba, sza, dta)) return HE_INVALID;
         if (has_b_operand(*spec) && !get_in(1, bb, szb, dtb)) return HE_INVALID;
         if (has_c_operand(*spec) && !get_in(2, bc, szc, dtc)) return HE_INVALID;
+        const uint32_t aux = (spec->op == HE_QMATMUL && spec->flags == HE_QUANT_W8A8 &&
+                              in_count > 2 && in_bufs && in_bufs[2] &&
+                              static_cast<WgBufHandle *>(in_bufs[2])->storage &&
+                              static_cast<WgBufHandle *>(in_bufs[2])->storage->count == 2) ? 1u : 0u;
         std::lock_guard<std::mutex> lock(sd->exec_mu);
         HE_TRY(dispatch_wg_op(*sd, *spec, ba, 0, sza, dta, bb, 0, szb, dtb, bc, 0, szc, dtc,
-                              oh->storage->buf, 0, oh->storage->alloc_bytes, oh->storage->dtype, math_mode));
+                              oh->storage->buf, 0, oh->storage->alloc_bytes, oh->storage->dtype, math_mode, aux));
         return sd->wait_queue_done();
     }
 

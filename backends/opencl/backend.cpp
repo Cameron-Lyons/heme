@@ -565,12 +565,14 @@ inline int enqueue_cl_op(ClSharedDevice &sd, cl_command_queue q, const HemeSpec 
                          cl_mem mb, uint64_t ob, uint32_t dtb,
                          cl_mem mc, uint64_t oc, uint32_t dtc,
                          cl_mem mout, uint64_t oout, uint32_t dtout,
-                         uint32_t math_mode, cl_event *ev_out = nullptr) {
+                         uint32_t math_mode, cl_event *ev_out = nullptr,
+                         uint32_t aux = 0u) {
     auto &cl = ClApi::get();
     ClOpSpec sp{};
     sp.op = static_cast<uint32_t>(s.op);
     sp.rank = static_cast<uint32_t>(s.rank);
     sp.math_mode = math_mode;
+    sp.aux = aux;
     sp.a_dt = dta;
     sp.b_dt = dtb;
     sp.c_dt = dtc;
@@ -638,7 +640,7 @@ inline int enqueue_cl_op(ClSharedDevice &sd, cl_command_queue q, const HemeSpec 
             !set_arg(sd.k_indexing, 2, sizeof(cl_mem), &c) ||
             !set_arg(sd.k_indexing, 3, sizeof(cl_mem), &o) ||
             !set_arg(sd.k_indexing, 4, sizeof(ClOpSpec), &sp)) return HE_DEVICE;
-        const uint64_t work = (s.op == HE_TOPK_INDICES) ? (s.count / s.rows) : s.count;
+        const uint64_t work = (s.op == HE_TOPK_INDICES) ? (s.rows * s.inner) : s.count;
         const size_t gsz = static_cast<size_t>(std::max<uint64_t>(work, 1ULL));
         err = cl.clEnqueueNDRangeKernel(q, sd.k_indexing, 1, nullptr, &gsz, nullptr, 0, nullptr, ev_out);
     } else if (s.op == HE_CAST) {
@@ -856,9 +858,9 @@ struct OpenCLRuntime {
         auto &cl = ClApi::get();
         if (cl.clFinish(q) != CL_SUCCESS) return HE_DEVICE;
 
-        const bool ha = (s.left[0] >= 1);
-        const bool hb = (s.left[0] >= 2);
-        const bool hc = (s.left[0] >= 3);
+        const bool ha = has_a_operand(s);
+        const bool hb = has_b_operand(s);
+        const bool hc = has_c_operand(s);
         std::vector<uint8_t> ba, bb, bc, bout(slots[i].byte_size, 0);
         auto read_slot = [&](uint64_t idx, std::vector<uint8_t> &buf) -> int {
             buf.resize(slots[idx].byte_size);
@@ -938,9 +940,11 @@ struct OpenCLRuntime {
             }
             if (!reg.resolve(slots[i].raw(), mo, oo, avo)) return HE_INVALID;
 
+            const uint32_t aux = (s.op == HE_QMATMUL && s.flags == HE_QUANT_W8A8 &&
+                                  has_c_operand(s) && slots[s.c].spec.count == 2) ? 1u : 0u;
             cl_event ev = nullptr;
             HE_TRY(enqueue_cl_op(*dev, q, s, ma, oa, dta, mb, ob, dtb, mc, oc, dtc,
-                                 mo, oo, slots[i].dtype, math_mode, step_ns ? &ev : nullptr));
+                                 mo, oo, slots[i].dtype, math_mode, step_ns ? &ev : nullptr, aux));
             if (step_ns) {
                 uint64_t ns = 0;
                 if (ev) {
@@ -991,9 +995,11 @@ struct OpenCLRuntime {
             if (has_b_operand(s)) { if (!reg.resolve(slots[s.b].raw(), mb, ob, avb)) return HE_INVALID; dtb = slots[s.b].dtype; }
             if (has_c_operand(s)) { if (!reg.resolve(slots[s.c].raw(), mc, oc, avc)) return HE_INVALID; dtc = slots[s.c].dtype; }
             if (!reg.resolve(slots[idx].raw(), mo, oo, avo)) return HE_INVALID;
+            const uint32_t aux = (s.op == HE_QMATMUL && s.flags == HE_QUANT_W8A8 &&
+                                  has_c_operand(s) && slots[s.c].spec.count == 2) ? 1u : 0u;
             cl_event ev = nullptr;
             HE_TRY(enqueue_cl_op(*dev, dev->queue, s, ma, oa, dta, mb, ob, dtb, mc, oc, dtc,
-                                 mo, oo, slots[idx].dtype, math_mode, &ev));
+                                 mo, oo, slots[idx].dtype, math_mode, &ev, aux));
             if (ev) {
                 cl.clWaitForEvents(1, &ev);
                 cl_ulong ts = 0, te = 0;
@@ -1551,13 +1557,13 @@ struct OpenCLRuntime {
     }
 
     static bool buf_meta(void *buf, int32_t &dev_out, uint64_t &count_out,
-                         uint32_t &dtype_out, size_t &bytes_out) {
+                         uint32_t &dtype_out, uint64_t &bytes_out) {
         auto *h = static_cast<ClBufHandle *>(buf);
         if (!h || !h->storage || !h->storage->dev) return false;
         dev_out = h->storage->dev->ordinal;
         count_out = h->storage->count;
         dtype_out = h->storage->dtype;
-        bytes_out = h->storage->bytes;
+        bytes_out = static_cast<uint64_t>(h->storage->bytes);
         return true;
     }
 
@@ -1615,9 +1621,13 @@ struct OpenCLRuntime {
         if (has_b_operand(*spec) && !get_in(1, mb, dtb)) return HE_INVALID;
         if (has_c_operand(*spec) && !get_in(2, mc, dtc)) return HE_INVALID;
 
+        const uint32_t aux = (spec->op == HE_QMATMUL && spec->flags == HE_QUANT_W8A8 &&
+                              in_count > 2 && in_bufs && in_bufs[2] &&
+                              static_cast<ClBufHandle *>(in_bufs[2])->storage &&
+                              static_cast<ClBufHandle *>(in_bufs[2])->storage->count == 2) ? 1u : 0u;
         std::lock_guard<std::mutex> lock(sd->exec_mu);
         HE_TRY(enqueue_cl_op(*sd, sd->queue, *spec, ma, 0, dta, mb, 0, dtb, mc, 0, dtc,
-                             oh->storage->mem, 0, oh->storage->dtype, math_mode));
+                             oh->storage->mem, 0, oh->storage->dtype, math_mode, nullptr, aux));
         return ClApi::get().clFinish(sd->queue) == CL_SUCCESS ? HE_OK : HE_DEVICE;
     }
 

@@ -3259,7 +3259,7 @@ struct Vulkan {
                 VkOpSpec sp{};
                 pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
                           ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
-                sp.aux = 4u;
+                sp.aux = 4u | (trans_a ? 16u : 0u) | (trans_b ? 32u : 0u);
                 return record_std_dispatch(rc, pipe_f64_ops, ra, rb, rcr, rout, sp,
                                            groups_1d(s.count), 1u, 1u, 0x3u, 0x8u);
             }

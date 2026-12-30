@@ -215,6 +215,9 @@ struct FlashVarlenParams {
     uint kv_dtype;
     uint cu_dtype;
     uint out_dtype;
+    float dropout_p;
+    uint pad;
+    ulong dropout_seed;
 };
 
 struct CrossEntropyRowsParams {
@@ -11005,6 +11008,22 @@ kernel void pack_validation_kernel(
 
 // --- ABI v4.1 Packed Variable-Length FlashAttention (`HE_OP_FLASH_ATTN_VARLEN`) ---
 
+inline float metal_philox_uniform(ulong seed, ulong subseq, ulong index) {
+    uint c0 = uint(index);
+    uint c1 = uint(index >> 32) ^ uint(subseq);
+    uint k0 = uint(seed);
+    uint k1 = uint(seed >> 32) ^ uint(subseq >> 32);
+    for (int round = 0; round < 10; ++round) {
+        ulong prod = ulong(0xD256D193u) * ulong(c0);
+        uint hi = uint(prod >> 32);
+        uint lo = uint(prod);
+        c0 = hi ^ k0 ^ c1;
+        c1 = lo;
+        k0 += 0x9E3779B9u;
+    }
+    return float((c0 ^ k1) >> 8) * 5.9604644775390625e-8f;
+}
+
 kernel void flash_attn_varlen_kernel(
     device const uchar *Q [[buffer(0)]],
     device const uchar *KV [[buffer(1)]],
@@ -11019,12 +11038,13 @@ kernel void flash_attn_varlen_kernel(
     uint h = uint(row % ulong(p.Hq));
     uint h_kv = h / (p.Hq / p.Hkv);
 
-    uint q_lo = 0u, q_hi = 0u, k_lo = 0u, k_hi = 0u;
+    uint q_lo = 0u, q_hi = 0u, k_lo = 0u, k_hi = 0u, seq_id = 0u;
     bool found = false;
     for (uint s = 0u; s < p.num_seqs; ++s) {
         long ql = load_scalar_as_i64(cu_seqlens, p.cu_dtype, ulong(s));
         long qh = load_scalar_as_i64(cu_seqlens, p.cu_dtype, ulong(s + 1u));
         if (long(tq_g) >= ql && long(tq_g) < qh) {
+            seq_id = s;
             q_lo = uint(ql);
             q_hi = uint(qh);
             k_lo = uint(load_scalar_as_i64(cu_seqlens, p.cu_dtype, ulong(p.num_seqs + 1u + s)));
@@ -11043,6 +11063,8 @@ kernel void flash_attn_varlen_kernel(
     uint local_q = tq_g - q_lo;
     uint q_pos = local_q + (seq_k >= seq_q ? (seq_k - seq_q) : 0u);
     ulong kv_plane = ulong(p.total_k) * ulong(p.Hkv) * ulong(p.Dh);
+    float drop_scale = (p.dropout_p > 0.0f && p.dropout_p < 1.0f) ? (1.0f / (1.0f - p.dropout_p)) : 1.0f;
+    ulong subseq = ulong(seq_id) * ulong(p.Hq) + ulong(h);
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
@@ -11068,8 +11090,13 @@ kernel void flash_attn_varlen_kernel(
         float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
         float pr = exp(sc - m_new);
         l_i = l_i * alpha + pr;
+        float w = pr;
+        if (p.dropout_p > 0.0f) {
+            float u = metal_philox_uniform(p.dropout_seed, subseq, ulong(local_q) * ulong(seq_k) + ulong(lk));
+            w = (u < p.dropout_p) ? 0.0f : (pr * drop_scale);
+        }
         for (uint d = 0u; d < p.Dh; ++d) {
-            acc[d] = fma(pr, load_scalar_as_f32(KV, p.kv_dtype, v_off + ulong(d)), acc[d] * alpha);
+            acc[d] = fma(w, load_scalar_as_f32(KV, p.kv_dtype, v_off + ulong(d)), acc[d] * alpha);
         }
         m_i = m_new;
     }

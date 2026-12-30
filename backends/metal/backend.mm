@@ -125,6 +125,9 @@ struct FlashVarlenParams {
     uint32_t kv_dtype;
     uint32_t cu_dtype;
     uint32_t out_dtype;
+    float dropout_p;
+    uint32_t pad;
+    uint64_t dropout_seed;
 };
 
 struct CrossEntropyRowsParams {
@@ -135,7 +138,7 @@ struct CrossEntropyRowsParams {
 };
 
 static_assert(sizeof(TypedIntParams) == sizeof(HemeSpec) + 24, "TypedIntParams layout mismatch");
-static_assert(sizeof(FlashVarlenParams) == 56, "FlashVarlenParams layout mismatch");
+static_assert(sizeof(FlashVarlenParams) == 72, "FlashVarlenParams layout mismatch");
 static_assert(sizeof(CrossEntropyRowsParams) == 24, "CrossEntropyRowsParams layout mismatch");
 
 inline bool is_metal_int_dtype(uint32_t dt) {
@@ -3638,13 +3641,17 @@ struct Metal {
             vp.total_q = static_cast<uint32_t>(s.dims[5]);
             vp.total_k = static_cast<uint32_t>(s.dims[6]);
             vp.window_size = static_cast<uint32_t>(s.dims[7]);
-            vp.causal = static_cast<uint32_t>(s.left[0] != 0 ? 1u : 0u);
-            vp.scale = s.flags ? bits_to_float(static_cast<uint32_t>(s.flags))
-                               : (1.0f / std::sqrt(static_cast<float>(vp.Dh)));
+            const uint32_t scale_bits = static_cast<uint32_t>(s.flags & 0xffffffffULL);
+            vp.causal = static_cast<uint32_t>(((s.flags >> 32) & 1ULL) != 0 ? 1u : 0u);
+            vp.scale = scale_bits ? bits_to_float(scale_bits)
+                                  : (1.0f / std::sqrt(static_cast<float>(vp.Dh)));
             vp.q_dtype = slots[a_slot].dtype;
             vp.kv_dtype = slots[b_slot].dtype;
             vp.cu_dtype = slots[c_slot].dtype;
             vp.out_dtype = dst.dtype;
+            vp.dropout_p = bits_to_float(static_cast<uint32_t>(s.left[0] & 0xffffffffULL));
+            vp.pad = 0u;
+            vp.dropout_seed = s.left[1];
             if (vp.Dh == 0u || vp.Dh > 256u || vp.Hkv == 0u || (vp.Hq % vp.Hkv) != 0u) return HE_INVALID;
             BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
                                 {buf_c, off_c, 2}, {buf_out, off_out, 3}};
@@ -7572,6 +7579,7 @@ struct Metal {
                     (__bridge id)kIOSurfaceBytesPerElement : @(1u),
                     (__bridge id)kIOSurfaceBytesPerRow : @(4096u),
                     (__bridge id)kIOSurfaceAllocSize : @(aligned_len),
+                    (__bridge id)kIOSurfaceIsGlobal : @YES,
                 };
                 IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
                 if (!surf) return HE_ALLOC;

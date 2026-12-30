@@ -993,8 +993,9 @@ void test_vulkan_v41_features(const HemeApi *vk, const HemeApi *ref) {
         fa.dims[0] = num_seqs; fa.dims[1] = 7; // max_seqlen_q
         fa.dims[2] = Hq; fa.dims[3] = Hkv; fa.dims[4] = Dh;
         fa.dims[5] = total_q; fa.dims[6] = total_k; fa.dims[7] = 0; // window_size
-        fa.left[0] = causal;
-        fa.flags = heme::float_to_bits(scale);
+        fa.left[0] = 0;
+        fa.left[1] = 0;
+        fa.flags = uint64_t(heme::float_to_bits(scale)) | (uint64_t(causal) << 32);
 
         g.append(sq, Q.data(), Q.size());
         g.append(skv, KV.data(), KV.size());

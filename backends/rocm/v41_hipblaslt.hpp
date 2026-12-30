@@ -29,10 +29,10 @@ enum RocmGemmEpilogue : uint32_t {
 
 #if HEME_ROCM_HAS_HIPBLASLT
 inline bool rocm_hip_dtype_fp8(uint32_t dt, hipDataType &out) {
-#if defined(HIP_R_8F_E4M3_FNUZ) && defined(HIP_R_8F_E5M2_FNUZ)
-    if (dt == HE_DTYPE_F8_E4M3) { out = HIP_R_8F_E4M3_FNUZ; return true; }
-    if (dt == HE_DTYPE_F8_E5M2) { out = HIP_R_8F_E5M2_FNUZ; return true; }
-#elif defined(HIP_R_8F_E4M3) && defined(HIP_R_8F_E5M2)
+// HIP_R_8F_E4M3 / HIP_R_8F_E5M2 are enum values (not preprocessor macros), introduced in ROCm 6.3+.
+// Note: OCP E4M3FN (bias=7) / E5M2 (bias=15) MUST NOT be raw-aliased to MI300 FNUZ (bias=8) without
+// rescaling; only direct OCP FP8 hardware types map 1:1 cleanly here.
+#if defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR > 6 || (HIP_VERSION_MAJOR == 6 && HIP_VERSION_MINOR >= 3))
     if (dt == HE_DTYPE_F8_E4M3) { out = HIP_R_8F_E4M3; return true; }
     if (dt == HE_DTYPE_F8_E5M2) { out = HIP_R_8F_E5M2; return true; }
 #else

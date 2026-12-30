@@ -502,8 +502,8 @@ __device__ inline void mcore_mma_16x16x16(const float * __restrict__ sA, uint32_
                                           const float * __restrict__ sB, uint32_t ldb,
                                           float * __restrict__ sC, uint32_t ldc,
                                           uint32_t lane) {
-#if (defined(__GFX11__) || defined(__GFX12__)) && defined(__HIP_DEVICE_COMPILE__)
-    // RDNA3/4 Wave32 hardware WMMA 16x16x16 f16 -> f32
+#if defined(__GFX11__) && defined(__HIP_DEVICE_COMPILE__)
+    // RDNA3 Wave32 hardware WMMA 16x16x16 f16 -> f32 (16-element f16 operand vectors)
     typedef _Float16 f16x16_t __attribute__((ext_vector_type(16)));
     typedef float f32x8_t __attribute__((ext_vector_type(8)));
     f16x16_t va, vb;
@@ -524,27 +524,50 @@ __device__ inline void mcore_mma_16x16x16(const float * __restrict__ sA, uint32_
     for (uint32_t i = 0; i < 8u; ++i) {
         sC[(i * 2u + half_lane) * ldc + row] = vc[i];
     }
+#elif defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
+    // RDNA4 Wave32 hardware WMMA 16x16x16 f16 -> f32 (8-element f16 operand vectors per half-wave)
+    typedef _Float16 f16x8_t __attribute__((ext_vector_type(8)));
+    typedef float f32x8_t __attribute__((ext_vector_type(8)));
+    f16x8_t va, vb;
+    f32x8_t vc;
+    const uint32_t row = lane & 15u;
+    const uint32_t half_lane = lane >> 4;
+#pragma unroll
+    for (uint32_t k = 0; k < 8u; ++k) {
+        va[k] = static_cast<_Float16>(sA[row * lda + half_lane * 8u + k]);
+        vb[k] = static_cast<_Float16>(sB[(half_lane * 8u + k) * ldb + row]);
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        vc[i] = sC[(half_lane * 8u + i) * ldc + row];
+    }
+    vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, vc);
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        sC[(half_lane * 8u + i) * ldc + row] = vc[i];
+    }
 #elif (defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
-    // CDNA2/3 Wave64 hardware MFMA 16x16x16 f16 -> f32
+    // CDNA2/3 Wave64 hardware MFMA 16x16x16 f16 -> f32:
+    // C/D matrix mapping: row = lane % 16, col = (lane / 16) * 4 + i.
     typedef _Float16 f16x4_t __attribute__((ext_vector_type(4)));
     typedef float f32x4_t __attribute__((ext_vector_type(4)));
     f16x4_t va, vb;
     f32x4_t vc;
-    const uint32_t col = lane & 15u;
+    const uint32_t rc = lane & 15u;
     const uint32_t grp = lane >> 4; // 0..3
 #pragma unroll
     for (uint32_t k = 0; k < 4u; ++k) {
-        va[k] = static_cast<_Float16>(sA[col * lda + grp * 4u + k]);
-        vb[k] = static_cast<_Float16>(sB[(grp * 4u + k) * ldb + col]);
+        va[k] = static_cast<_Float16>(sA[rc * lda + grp * 4u + k]);
+        vb[k] = static_cast<_Float16>(sB[(grp * 4u + k) * ldb + rc]);
     }
 #pragma unroll
     for (uint32_t i = 0; i < 4u; ++i) {
-        vc[i] = sC[(grp * 4u + i) * ldc + col];
+        vc[i] = sC[rc * ldc + grp * 4u + i];
     }
     vc = __builtin_amdgcn_mfma_f32_16x16x16f16(va, vb, vc, 0, 0, 0);
 #pragma unroll
     for (uint32_t i = 0; i < 4u; ++i) {
-        sC[(grp * 4u + i) * ldc + col] = vc[i];
+        sC[rc * ldc + grp * 4u + i] = vc[i];
     }
 #else
     (void)sA; (void)lda; (void)sB; (void)ldb; (void)sC; (void)ldc; (void)lane;
@@ -553,6 +576,7 @@ __device__ inline void mcore_mma_16x16x16(const float * __restrict__ sA, uint32_
 }
 
 // Matrix-core accelerated 16x16 FlashAttention forward kernel (F16/BF16 native inputs, Dh <= 256).
+// Streams D in <=64-wide chunks so LDS stays <= 31 KB even at Dh = 256 (well under AMD 64 KB limit).
 template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_fwd_mcore_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
@@ -562,9 +586,10 @@ __global__ void flash_attn_fwd_mcore_kernel(
     void * __restrict__ O, float * __restrict__ LSE,
     int32_t window_size, bool causal) {
     constexpr uint32_t Tile = 16u;
-    __shared__ float sQ[Tile][Dh + 1];
-    __shared__ float sK[Tile][Dh + 1];
-    __shared__ float sV[Tile][Dh + 1];
+    constexpr uint32_t Dc = (Dh < 64u) ? Dh : 64u;
+    __shared__ float sQ[Tile][Dc + 1];
+    __shared__ float sK[Tile][Dc + 1];
+    __shared__ float sV[Tile][Dc + 1];
     __shared__ float sS[Tile][Tile + 1];
     __shared__ float sO[Tile][Dh + 1];
     __shared__ float sM[Tile];
@@ -593,55 +618,47 @@ __global__ void flash_attn_fwd_mcore_kernel(
 
             for (uint32_t q0 = blockIdx.x * Tile; q0 < Tq; q0 += gridDim.x * Tile) {
                 for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                    const uint32_t r = idx / Dh, d = idx % Dh;
-                    const uint32_t qr = q0 + r;
-                    sQ[r][d] = (qr < Tq) ? (load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + d) * scale) : 0.0f;
-                    sO[r][d] = 0.0f;
+                    sO[idx / Dh][idx % Dh] = 0.0f;
                 }
                 if (tid < Tile) { sM[tid] = -INFINITY; sL[tid] = 0.0f; }
                 __syncthreads();
 
                 for (uint32_t k0 = 0; k0 < Tk; k0 += Tile) {
                     if (causal && k0 > (q0 + Tile - 1u + k_offset)) break;
-                    for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                        const uint32_t r = idx / Dh, d = idx % Dh;
-                        const uint32_t kr = k0 + r;
-                        if (kr < Tk) {
-                            sK[r][d] = load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + d);
-                            sV[r][d] = load_scalar_as_f32(V, q_dtype, kv_base + uint64_t(kr) * kv_stride + d);
-                        } else {
-                            sK[r][d] = 0.0f;
-                            sV[r][d] = 0.0f;
-                        }
-                    }
                     for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
                         sS[idx / Tile][idx % Tile] = 0.0f;
                     }
                     __syncthreads();
 
-                    // Compute 16x16 scores tile S = Q * K^T (WMMA/MFMA on GFX90A/94x/11/12, tiled fallback elsewhere)
+                    // Stream D in Dc-wide chunks for S = (Q*scale) * K^T
+                    for (uint32_t dc = 0; dc < Dh; dc += Dc) {
+                        for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                            const uint32_t r = idx / Dc, d = idx % Dc;
+                            const uint32_t qr = q0 + r, kr = k0 + r;
+                            sQ[r][d] = (qr < Tq) ? (load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) * scale) : 0.0f;
+                            sK[r][d] = (kr < Tk) ? load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
+                        }
+                        __syncthreads();
+
 #if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
-                    __shared__ float sKT[16][17];
-                    for (uint32_t d0 = 0; d0 < Dh; d0 += 16u) {
-                        for (uint32_t idx = tid; idx < 256u; idx += nt) {
-                            const uint32_t r = idx >> 4, c = idx & 15u;
-                            sKT[r][c] = sK[c][d0 + r];
+                        __shared__ float sKT[16][17];
+                        for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                            for (uint32_t idx = tid; idx < 256u; idx += nt) sKT[idx >> 4][idx & 15u] = sK[idx & 15u][d0 + (idx >> 4)];
+                            __syncthreads();
+                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sQ[0][d0], Dc + 1u, &sKT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
+                            __syncthreads();
                         }
-                        __syncthreads();
-                        if (tid < warpSize) {
-                            mcore_mma_16x16x16<uint16_t>(&sQ[0][d0], Dh + 1u, &sKT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
-                        }
-                        __syncthreads();
-                    }
 #else
-                    for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
-                        const uint32_t r = idx / Tile, c = idx % Tile;
-                        float acc = 0.0f;
-                        for (uint32_t d = 0; d < Dh; ++d) acc = fmaf(sQ[r][d], sK[c][d], acc);
-                        sS[r][c] = acc;
-                    }
-                    __syncthreads();
+                        for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
+                            const uint32_t r = idx / Tile, c = idx % Tile;
+                            float acc = sS[r][c];
+                            for (uint32_t d = 0; d < Dc; ++d) acc = fmaf(sQ[r][d], sK[c][d], acc);
+                            sS[r][c] = acc;
+                        }
+                        __syncthreads();
 #endif
+                    }
+
                     // Online softmax update per row r in [0..Tile)
                     if (tid < Tile) {
                         const uint32_t r = tid;
@@ -685,26 +702,31 @@ __global__ void flash_attn_fwd_mcore_kernel(
                     }
                     __syncthreads();
 
-                    // Accumulate O += P * V (WMMA/MFMA across Dh/16 output blocks on matrix-core targets)
-#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
-                    for (uint32_t d0 = 0; d0 < Dh; d0 += 16u) {
-                        if (tid < warpSize) {
-                            mcore_mma_16x16x16<uint16_t>(&sS[0][0], Tile + 1u, &sV[0][d0], Dh + 1u, &sO[0][d0], Dh + 1u, tid);
+                    // Stream V in Dc-wide chunks for O += P * V
+                    for (uint32_t dc = 0; dc < Dh; dc += Dc) {
+                        for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                            const uint32_t r = idx / Dc, d = idx % Dc;
+                            const uint32_t kr = k0 + r;
+                            sV[r][d] = (kr < Tk) ? load_scalar_as_f32(V, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
                         }
                         __syncthreads();
-                    }
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+                        for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sS[0][0], Tile + 1u, &sV[0][d0], Dc + 1u, &sO[0][dc + d0], Dh + 1u, tid);
+                            __syncthreads();
+                        }
 #else
-                    for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                        const uint32_t r = idx / Dh, d = idx % Dh;
-                        float acc = sO[r][d];
-                        for (uint32_t c = 0; c < Tile; ++c) acc = fmaf(sS[r][c], sV[c][d], acc);
-                        sO[r][d] = acc;
-                    }
-                    __syncthreads();
+                        for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                            const uint32_t r = idx / Dc, d = idx % Dc;
+                            float acc = sO[r][dc + d];
+                            for (uint32_t c = 0; c < Tile; ++c) acc = fmaf(sS[r][c], sV[c][d], acc);
+                            sO[r][dc + d] = acc;
+                        }
+                        __syncthreads();
 #endif
+                    }
                 }
 
-                // Store normalized output O and optional LSE
                 for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
                     const uint32_t r = idx / Dh, d = idx % Dh;
                     const uint32_t qr = q0 + r;
@@ -715,9 +737,7 @@ __global__ void flash_attn_fwd_mcore_kernel(
                 }
                 if (LSE != nullptr && tid < Tile) {
                     const uint32_t qr = q0 + tid;
-                    if (qr < Tq) {
-                        LSE[bh_tq + qr] = (sL[tid] == 0.0f) ? -INFINITY : (sM[tid] + logf(sL[tid]));
-                    }
+                    if (qr < Tq) LSE[bh_tq + qr] = (sL[tid] == 0.0f) ? -INFINITY : (sM[tid] + logf(sL[tid]));
                 }
                 __syncthreads();
             }
@@ -725,7 +745,7 @@ __global__ void flash_attn_fwd_mcore_kernel(
     }
 }
 
-// Matrix-core accelerated 16x16 FlashAttention backward dQ kernel (WMMA Wave32 / MFMA Wave64 + scalar fallback).
+// Matrix-core accelerated 16x16 FlashAttention backward dQ kernel (LDS <= 28 KB at Dh = 256).
 template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_bwd_dq_mcore_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
@@ -736,10 +756,9 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
     const float * __restrict__ lse_in, void * __restrict__ dQ,
     float * __restrict__ lse_out, float * __restrict__ D_out) {
     constexpr uint32_t Tile = 16u;
-    __shared__ float sQ[Tile][Dh + 1];
-    __shared__ float sDO[Tile][Dh + 1];
-    __shared__ float sK[Tile][Dh + 1];
-    __shared__ float sV[Tile][Dh + 1];
+    constexpr uint32_t Dc = (Dh < 64u) ? Dh : 64u;
+    __shared__ float sA[Tile][Dc + 1];
+    __shared__ float sB[Tile][Dc + 1];
     __shared__ float sS[Tile][Tile + 1];
     __shared__ float sDP[Tile][Tile + 1];
     __shared__ float sDQ[Tile][Dh + 1];
@@ -767,19 +786,7 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
             const uint32_t bh_tq = (b * Hq + h) * Tq;
 
             for (uint32_t q0 = blockIdx.x * Tile; q0 < Tq; q0 += gridDim.x * Tile) {
-                for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                    const uint32_t r = idx / Dh, d = idx % Dh;
-                    const uint32_t qr = q0 + r;
-                    if (qr < Tq) {
-                        const uint64_t off = q_base_h + uint64_t(qr) * q_stride + d;
-                        sQ[r][d] = load_scalar_as_f32(Q, q_dtype, off);
-                        sDO[r][d] = load_scalar_as_f32(dO, q_dtype, off);
-                    } else {
-                        sQ[r][d] = 0.0f;
-                        sDO[r][d] = 0.0f;
-                    }
-                    sDQ[r][d] = 0.0f;
-                }
+                for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) sDQ[idx / Dh][idx % Dh] = 0.0f;
                 if (tid < Tile) {
                     const uint32_t qr = q0 + tid;
                     float dv = 0.0f;
@@ -798,16 +805,17 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                 }
                 __syncthreads();
 
-                // Recompute LSE if not provided
                 if (!lse_in) {
                     if (tid < Tile) {
                         const uint32_t qr = q0 + tid;
                         if (qr < Tq) {
+                            const uint64_t qoff = q_base_h + uint64_t(qr) * q_stride;
                             float mx = -INFINITY;
                             for (uint32_t kc = 0; kc < Tk; ++kc) {
                                 float dot = 0.0f;
                                 for (uint32_t d = 0; d < Dh; ++d) {
-                                    dot = fmaf(sQ[tid][d], load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kc) * kv_stride + d), dot);
+                                    dot = fmaf(load_scalar_as_f32(Q, q_dtype, qoff + d),
+                                               load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kc) * kv_stride + d), dot);
                                 }
                                 float v = dot * scale;
                                 if (mask != nullptr) {
@@ -820,7 +828,8 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                             for (uint32_t kc = 0; kc < Tk; ++kc) {
                                 float dot = 0.0f;
                                 for (uint32_t d = 0; d < Dh; ++d) {
-                                    dot = fmaf(sQ[tid][d], load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kc) * kv_stride + d), dot);
+                                    dot = fmaf(load_scalar_as_f32(Q, q_dtype, qoff + d),
+                                               load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kc) * kv_stride + d), dot);
                                 }
                                 float v = dot * scale;
                                 if (mask != nullptr) {
@@ -838,49 +847,62 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                 }
 
                 for (uint32_t k0 = 0; k0 < Tk; k0 += Tile) {
-                    for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                        const uint32_t r = idx / Dh, d = idx % Dh;
-                        const uint32_t kr = k0 + r;
-                        if (kr < Tk) {
-                            sK[r][d] = load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + d);
-                            sV[r][d] = load_scalar_as_f32(V, q_dtype, kv_base + uint64_t(kr) * kv_stride + d);
-                        } else {
-                            sK[r][d] = 0.0f;
-                            sV[r][d] = 0.0f;
-                        }
-                    }
                     for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
                         sS[idx / Tile][idx % Tile] = 0.0f;
                         sDP[idx / Tile][idx % Tile] = 0.0f;
                     }
                     __syncthreads();
 
-#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
-                    __shared__ float sTmpT[16][17];
-                    for (uint32_t d0 = 0; d0 < Dh; d0 += 16u) {
-                        for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sK[idx & 15u][d0 + (idx >> 4)];
-                        __syncthreads();
-                        if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sQ[0][d0], Dh + 1u, &sTmpT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
-                        __syncthreads();
-                        for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sV[idx & 15u][d0 + (idx >> 4)];
-                        __syncthreads();
-                        if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sDO[0][d0], Dh + 1u, &sTmpT[0][0], 17u, &sDP[0][0], Tile + 1u, tid);
-                        __syncthreads();
-                    }
-#else
-                    for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
-                        const uint32_t r = idx / Tile, c = idx % Tile;
-                        float ds_acc = 0.0f, dp_acc = 0.0f;
-                        for (uint32_t d = 0; d < Dh; ++d) {
-                            ds_acc = fmaf(sQ[r][d], sK[c][d], ds_acc);
-                            dp_acc = fmaf(sDO[r][d], sV[c][d], dp_acc);
+                    for (uint32_t dc = 0; dc < Dh; dc += Dc) {
+                        for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                            const uint32_t r = idx / Dc, d = idx % Dc;
+                            const uint32_t qr = q0 + r, kr = k0 + r;
+                            sA[r][d] = (qr < Tq) ? load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
+                            sB[r][d] = (kr < Tk) ? load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
                         }
-                        sS[r][c] = ds_acc;
-                        sDP[r][c] = dp_acc;
-                    }
-                    __syncthreads();
+                        __syncthreads();
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+                        __shared__ float sTmpT[16][17];
+                        for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                            for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
+                            __syncthreads();
+                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
+                            __syncthreads();
+                        }
+#else
+                        for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
+                            const uint32_t r = idx / Tile, c = idx % Tile;
+                            float acc = sS[r][c];
+                            for (uint32_t d = 0; d < Dc; ++d) acc = fmaf(sA[r][d], sB[c][d], acc);
+                            sS[r][c] = acc;
+                        }
+                        __syncthreads();
 #endif
-                    // Compute dS = P * (dP - D) * scale into sS
+                        for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                            const uint32_t r = idx / Dc, d = idx % Dc;
+                            const uint32_t qr = q0 + r, kr = k0 + r;
+                            sA[r][d] = (qr < Tq) ? load_scalar_as_f32(dO, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
+                            sB[r][d] = (kr < Tk) ? load_scalar_as_f32(V, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
+                        }
+                        __syncthreads();
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+                        for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                            for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
+                            __syncthreads();
+                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sDP[0][0], Tile + 1u, tid);
+                            __syncthreads();
+                        }
+#else
+                        for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
+                            const uint32_t r = idx / Tile, c = idx % Tile;
+                            float acc = sDP[r][c];
+                            for (uint32_t d = 0; d < Dc; ++d) acc = fmaf(sA[r][d], sB[c][d], acc);
+                            sDP[r][c] = acc;
+                        }
+                        __syncthreads();
+#endif
+                    }
+
                     for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
                         const uint32_t r = idx / Tile, c = idx % Tile;
                         const uint32_t qr = q0 + r, kc = k0 + c;
@@ -900,29 +922,34 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                     }
                     __syncthreads();
 
-                    // Accumulate dQ += dS * K via WMMA/MFMA or tiled fallback
-#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
-                    for (uint32_t d0 = 0; d0 < Dh; d0 += 16u) {
-                        if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sS[0][0], Tile + 1u, &sK[0][d0], Dh + 1u, &sDQ[0][d0], Dh + 1u, tid);
+                    for (uint32_t dc = 0; dc < Dh; dc += Dc) {
+                        for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                            const uint32_t r = idx / Dc, d = idx % Dc;
+                            const uint32_t kr = k0 + r;
+                            sB[r][d] = (kr < Tk) ? load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
+                        }
                         __syncthreads();
-                    }
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+                        for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sS[0][0], Tile + 1u, &sB[0][d0], Dc + 1u, &sDQ[0][dc + d0], Dh + 1u, tid);
+                            __syncthreads();
+                        }
 #else
-                    for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                        const uint32_t r = idx / Dh, d = idx % Dh;
-                        float acc = sDQ[r][d];
-                        for (uint32_t c = 0; c < Tile; ++c) acc = fmaf(sS[r][c], sK[c][d], acc);
-                        sDQ[r][d] = acc;
-                    }
-                    __syncthreads();
+                        for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                            const uint32_t r = idx / Dc, d = idx % Dc;
+                            float acc = sDQ[r][dc + d];
+                            for (uint32_t c = 0; c < Tile; ++c) acc = fmaf(sS[r][c], sB[c][d], acc);
+                            sDQ[r][dc + d] = acc;
+                        }
+                        __syncthreads();
 #endif
+                    }
                 }
 
                 for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
                     const uint32_t r = idx / Dh, d = idx % Dh;
                     const uint32_t qr = q0 + r;
-                    if (qr < Tq) {
-                        store_f32_as_scalar(dQ, q_dtype, q_base_h + uint64_t(qr) * q_stride + d, sDQ[r][d]);
-                    }
+                    if (qr < Tq) store_f32_as_scalar(dQ, q_dtype, q_base_h + uint64_t(qr) * q_stride + d, sDQ[r][d]);
                 }
                 __syncthreads();
             }
@@ -930,7 +957,7 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
     }
 }
 
-// Matrix-core accelerated 16x16 FlashAttention backward dK/dV kernel (WMMA Wave32 / MFMA Wave64 + scalar fallback).
+// Matrix-core accelerated 16x16 FlashAttention backward dK/dV kernel (LDS <= 44.5 KB at Dh = 256).
 template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_bwd_dkv_mcore_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
@@ -940,10 +967,9 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
     const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
     void * __restrict__ dK, void * __restrict__ dV) {
     constexpr uint32_t Tile = 16u;
-    __shared__ float sK[Tile][Dh + 1];
-    __shared__ float sV[Tile][Dh + 1];
-    __shared__ float sQ[Tile][Dh + 1];
-    __shared__ float sDO[Tile][Dh + 1];
+    constexpr uint32_t Dc = (Dh < 64u) ? Dh : 64u;
+    __shared__ float sA[Tile][Dc + 1];
+    __shared__ float sB[Tile][Dc + 1];
     __shared__ float sPT[Tile][Tile + 1];
     __shared__ float sDST[Tile][Tile + 1];
     __shared__ float sDK[Tile][Dh + 1];
@@ -968,18 +994,8 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
 
             for (uint32_t k0 = blockIdx.x * Tile; k0 < Tk; k0 += gridDim.x * Tile) {
                 for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                    const uint32_t r = idx / Dh, d = idx % Dh;
-                    const uint32_t kr = k0 + r;
-                    if (kr < Tk) {
-                        const uint64_t off = kv_base + uint64_t(kr) * kv_stride + d;
-                        sK[r][d] = load_scalar_as_f32(K, q_dtype, off);
-                        sV[r][d] = load_scalar_as_f32(V, q_dtype, off);
-                    } else {
-                        sK[r][d] = 0.0f;
-                        sV[r][d] = 0.0f;
-                    }
-                    sDK[r][d] = 0.0f;
-                    sDV[r][d] = 0.0f;
+                    sDK[idx / Dh][idx % Dh] = 0.0f;
+                    sDV[idx / Dh][idx % Dh] = 0.0f;
                 }
                 __syncthreads();
 
@@ -991,18 +1007,6 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                     const uint32_t bh_tq = (b * Hq + h) * Tq;
 
                     for (uint32_t q0 = 0; q0 < Tq; q0 += Tile) {
-                        for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                            const uint32_t r = idx / Dh, d = idx % Dh;
-                            const uint32_t qr = q0 + r;
-                            if (qr < Tq) {
-                                const uint64_t off = q_base_h + uint64_t(qr) * q_stride + d;
-                                sQ[r][d] = load_scalar_as_f32(Q, q_dtype, off);
-                                sDO[r][d] = load_scalar_as_f32(dO, q_dtype, off);
-                            } else {
-                                sQ[r][d] = 0.0f;
-                                sDO[r][d] = 0.0f;
-                            }
-                        }
                         if (tid < Tile) {
                             const uint32_t qr = q0 + tid;
                             sLSE[tid] = (qr < Tq) ? LSE[bh_tq + qr] : -INFINITY;
@@ -1014,32 +1018,56 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                         }
                         __syncthreads();
 
-                        // Compute S^T = K * Q^T into sPT, and dP^T = V * dO^T into sDST
-#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
-                        __shared__ float sTmpT[16][17];
-                        for (uint32_t d0 = 0; d0 < Dh; d0 += 16u) {
-                            for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sQ[idx & 15u][d0 + (idx >> 4)];
-                            __syncthreads();
-                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sK[0][d0], Dh + 1u, &sTmpT[0][0], 17u, &sPT[0][0], Tile + 1u, tid);
-                            __syncthreads();
-                            for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sDO[idx & 15u][d0 + (idx >> 4)];
-                            __syncthreads();
-                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sV[0][d0], Dh + 1u, &sTmpT[0][0], 17u, &sDST[0][0], Tile + 1u, tid);
-                            __syncthreads();
-                        }
-#else
-                        for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
-                            const uint32_t kr_l = idx / Tile, qr_l = idx % Tile;
-                            float s_acc = 0.0f, dp_acc = 0.0f;
-                            for (uint32_t d = 0; d < Dh; ++d) {
-                                s_acc = fmaf(sK[kr_l][d], sQ[qr_l][d], s_acc);
-                                dp_acc = fmaf(sV[kr_l][d], sDO[qr_l][d], dp_acc);
+                        for (uint32_t dc = 0; dc < Dh; dc += Dc) {
+                            for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                                const uint32_t r = idx / Dc, d = idx % Dc;
+                                const uint32_t kr = k0 + r, qr = q0 + r;
+                                sA[r][d] = (kr < Tk) ? load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
+                                sB[r][d] = (qr < Tq) ? load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
                             }
-                            sPT[kr_l][qr_l] = s_acc;
-                            sDST[kr_l][qr_l] = dp_acc;
-                        }
-                        __syncthreads();
+                            __syncthreads();
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+                            __shared__ float sTmpT[16][17];
+                            for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                                for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
+                                __syncthreads();
+                                if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sPT[0][0], Tile + 1u, tid);
+                                __syncthreads();
+                            }
+#else
+                            for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
+                                const uint32_t r = idx / Tile, c = idx % Tile;
+                                float acc = sPT[r][c];
+                                for (uint32_t d = 0; d < Dc; ++d) acc = fmaf(sA[r][d], sB[c][d], acc);
+                                sPT[r][c] = acc;
+                            }
+                            __syncthreads();
 #endif
+                            for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                                const uint32_t r = idx / Dc, d = idx % Dc;
+                                const uint32_t kr = k0 + r, qr = q0 + r;
+                                sA[r][d] = (kr < Tk) ? load_scalar_as_f32(V, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
+                                sB[r][d] = (qr < Tq) ? load_scalar_as_f32(dO, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
+                            }
+                            __syncthreads();
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+                            for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                                for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
+                                __syncthreads();
+                                if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sDST[0][0], Tile + 1u, tid);
+                                __syncthreads();
+                            }
+#else
+                            for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
+                                const uint32_t r = idx / Tile, c = idx % Tile;
+                                float acc = sDST[r][c];
+                                for (uint32_t d = 0; d < Dc; ++d) acc = fmaf(sA[r][d], sB[c][d], acc);
+                                sDST[r][c] = acc;
+                            }
+                            __syncthreads();
+#endif
+                        }
+
                         for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
                             const uint32_t kr_l = idx / Tile, qr_l = idx % Tile;
                             const uint32_t kr = k0 + kr_l, qr = q0 + qr_l;
@@ -1060,28 +1088,36 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                         }
                         __syncthreads();
 
-                        // Accumulate dV += P^T * dO and dK += dS^T * Q via WMMA/MFMA or tiled fallback
-#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
-                        for (uint32_t d0 = 0; d0 < Dh; d0 += 16u) {
-                            if (tid < warpSize) {
-                                mcore_mma_16x16x16<uint16_t>(&sPT[0][0], Tile + 1u, &sDO[0][d0], Dh + 1u, &sDV[0][d0], Dh + 1u, tid);
-                                mcore_mma_16x16x16<uint16_t>(&sDST[0][0], Tile + 1u, &sQ[0][d0], Dh + 1u, &sDK[0][d0], Dh + 1u, tid);
+                        for (uint32_t dc = 0; dc < Dh; dc += Dc) {
+                            for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                                const uint32_t r = idx / Dc, d = idx % Dc;
+                                const uint32_t qr = q0 + r;
+                                sA[r][d] = (qr < Tq) ? load_scalar_as_f32(dO, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
+                                sB[r][d] = (qr < Tq) ? load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
                             }
                             __syncthreads();
-                        }
-#else
-                        for (uint32_t idx = tid; idx < Tile * Dh; idx += nt) {
-                            const uint32_t r = idx / Dh, d = idx % Dh;
-                            float av = sDV[r][d], ak = sDK[r][d];
-                            for (uint32_t c = 0; c < Tile; ++c) {
-                                av = fmaf(sPT[r][c], sDO[c][d], av);
-                                ak = fmaf(sDST[r][c], sQ[c][d], ak);
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+                            for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
+                                if (tid < warpSize) {
+                                    mcore_mma_16x16x16<uint16_t>(&sPT[0][0], Tile + 1u, &sA[0][d0], Dc + 1u, &sDV[0][dc + d0], Dh + 1u, tid);
+                                    mcore_mma_16x16x16<uint16_t>(&sDST[0][0], Tile + 1u, &sB[0][d0], Dc + 1u, &sDK[0][dc + d0], Dh + 1u, tid);
+                                }
+                                __syncthreads();
                             }
-                            sDV[r][d] = av;
-                            sDK[r][d] = ak;
-                        }
-                        __syncthreads();
+#else
+                            for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
+                                const uint32_t r = idx / Dc, d = idx % Dc;
+                                float av = sDV[r][dc + d], ak = sDK[r][dc + d];
+                                for (uint32_t c = 0; c < Tile; ++c) {
+                                    av = fmaf(sPT[r][c], sA[c][d], av);
+                                    ak = fmaf(sDST[r][c], sB[c][d], ak);
+                                }
+                                sDV[r][dc + d] = av;
+                                sDK[r][dc + d] = ak;
+                            }
+                            __syncthreads();
 #endif
+                        }
                     }
                 }
 
@@ -1280,6 +1316,8 @@ struct FlashVarlenParams {
     uint32_t kv_dtype;
     uint32_t cu_dtype;
     uint32_t out_dtype;
+    float dropout_p;
+    uint64_t dropout_seed;
 };
 
 __global__ void flash_attn_varlen_kernel(
@@ -1294,12 +1332,13 @@ __global__ void flash_attn_varlen_kernel(
     const uint32_t h = static_cast<uint32_t>(row % p.Hq);
     const uint32_t h_kv = h / (p.Hq / p.Hkv);
 
-    uint32_t q_lo = 0, q_hi = 0, k_lo = 0, k_hi = 0;
+    uint32_t q_lo = 0, q_hi = 0, k_lo = 0, k_hi = 0, seq_id = 0;
     bool found = false;
     for (uint32_t s = 0; s < p.num_seqs; ++s) {
         const int64_t ql = d_load_i64(cu_seqlens, p.cu_dtype, s);
         const int64_t qh = d_load_i64(cu_seqlens, p.cu_dtype, s + 1u);
         if (int64_t(tq_g) >= ql && int64_t(tq_g) < qh) {
+            seq_id = s;
             q_lo = static_cast<uint32_t>(ql);
             q_hi = static_cast<uint32_t>(qh);
             k_lo = static_cast<uint32_t>(d_load_i64(cu_seqlens, p.cu_dtype, (p.num_seqs + 1u) + s));
@@ -1318,6 +1357,8 @@ __global__ void flash_attn_varlen_kernel(
     const uint32_t local_q = tq_g - q_lo;
     const uint32_t q_pos = local_q + (seq_k >= seq_q ? (seq_k - seq_q) : 0u);
     const uint64_t kv_plane = uint64_t(p.total_k) * p.Hkv * p.Dh;
+    const float drop_scale = (p.dropout_p > 0.0f && p.dropout_p < 1.0f) ? (1.0f / (1.0f - p.dropout_p)) : 1.0f;
+    const uint64_t subseq = uint64_t(seq_id) * p.Hq + h;
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
@@ -1343,8 +1384,13 @@ __global__ void flash_attn_varlen_kernel(
         const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
         const float pr = expf(sc - m_new);
         l_i = l_i * alpha + pr;
+        float w = pr;
+        if (p.dropout_p > 0.0f) {
+            const float u = philox_uniform(p.dropout_seed, subseq, uint64_t(local_q) * seq_k + lk);
+            w = (u < p.dropout_p) ? 0.0f : (pr * drop_scale);
+        }
         for (uint32_t d = 0; d < p.Dh; ++d) {
-            acc[d] = fmaf(pr, load_scalar_as_f32(KV, p.kv_dtype, v_off + d), acc[d] * alpha);
+            acc[d] = fmaf(w, load_scalar_as_f32(KV, p.kv_dtype, v_off + d), acc[d] * alpha);
         }
         m_i = m_new;
     }

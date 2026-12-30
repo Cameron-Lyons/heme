@@ -7,11 +7,17 @@ static const char kHemeOpenClKernelSrc[] = R"HEME_CL_END(
 // tiled GEMM, QMatmul (5 modes), Conv3d, GroupedGemm, PagedAttention, FlashAttnVarlen,
 // reductions, log_softmax, structural ops, indexing/topk, and finiteness validation.
 
+#ifndef HEME_CL_HAS_FP64
 #ifdef cl_khr_fp64
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
 #define HEME_CL_HAS_FP64 1
 #else
 #define HEME_CL_HAS_FP64 0
+#endif
+#elif HEME_CL_HAS_FP64
+#ifdef cl_khr_fp64
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#endif
 #endif
 
 // Mirror of HemeOp constants from cuda/api.h (exact match!)
@@ -465,24 +471,18 @@ __kernel void heme_elementwise(
     if (gid >= sp.count) return;
 
     if (sp.op == OP_RAND_UNIFORM) {
-        ulong ctr = sp.left[0] + gid;
-        uint k0 = (uint)(sp.flags & 0xffffffffUL);
-        uint k1 = (uint)(sp.flags >> 32);
-        uint c0 = (uint)(ctr & 0xffffffffUL);
-        uint c1 = (uint)(ctr >> 32);
-        uint c2 = 0u, c3 = 0u;
-        for (int r = 0; r < 10; ++r) {
-            ulong p0 = (ulong)c0 * 0xD2511F53UL;
-            ulong p1 = (ulong)c2 * 0xCD9E8D57UL;
-            uint nc0 = (uint)(p1 >> 32) ^ c1 ^ k0;
-            uint nc1 = (uint)(p1 & 0xffffffffUL);
-            uint nc2 = (uint)(p0 >> 32) ^ c3 ^ k1;
-            uint nc3 = (uint)(p0 & 0xffffffffUL);
-            c0 = nc0; c1 = nc1; c2 = nc2; c3 = nc3;
-            k0 += 0x9E3779B9u;
-            k1 += 0xBB67AE85u;
-        }
-        float u = (float)(c0 >> 8) * (1.0f / 16777216.0f);
+        float seed_f = load_f32_dt(buf_a, sp.a_off, sp.a_dt, 0UL);
+        float ctr_f = load_f32_dt(buf_b, sp.b_off, sp.b_dt, 0UL);
+        ulong s_bits = (ulong)as_uint(seed_f);
+        ulong c_bits = (ulong)as_uint(ctr_f);
+        ulong base = 0x9e3779b97f4a7c15UL +
+                     s_bits * 0xbf58476d1ce4e5b9UL +
+                     c_bits * 0x94d049bb133111ebUL;
+        ulong z = gid + base;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
+        z = z ^ (z >> 31);
+        float u = (float)((uint)(z >> 40)) * 5.9604644775390625e-8f;
         store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, u);
         return;
     }
@@ -564,7 +564,7 @@ __kernel void heme_elementwise(
                 ulong y = x;
                 if (sp.op == OP_NEG) y = (ulong)(-(long)x);
                 else if (sp.op == OP_SQUARE) y = x * x;
-                else if (sp.op == OP_SIGN) y = (x > 0UL) ? 1UL : 0UL;
+                else if (sp.op == OP_SIGN || sp.op == OP_POSITIVE) y = (x > 0UL) ? 1UL : 0UL;
                 store_i64_dt(buf_out, sp.out_off, sp.out_dt, gid, (long)y);
             } else {
                 long x = load_i64_dt(buf_a, sp.a_off, sp.a_dt, gid);
@@ -572,6 +572,7 @@ __kernel void heme_elementwise(
                 if (sp.op == OP_NEG) y = -x;
                 else if (sp.op == OP_ABS) y = (x < 0L) ? -x : x;
                 else if (sp.op == OP_RELU) y = (x > 0L) ? x : 0L;
+                else if (sp.op == OP_POSITIVE) y = (x > 0L) ? 1L : 0L;
                 else if (sp.op == OP_SQUARE) y = x * x;
                 else if (sp.op == OP_SIGN) y = (x > 0L) ? 1L : ((x < 0L) ? -1L : 0L);
                 store_i64_dt(buf_out, sp.out_off, sp.out_dt, gid, y);
@@ -919,7 +920,7 @@ __kernel void heme_structural(
         return;
     }
     if (sp.op == OP_CONCAT) {
-        ulong inner = sp.inner, a_len = sp.left[0], b_len = sp.right[0];
+        ulong inner = sp.inner, a_len = sp.left[0], b_len = sp.left[1];
         ulong tot = a_len + b_len;
         ulong outer = gid / (tot * inner);
         ulong rem = gid % (tot * inner);
@@ -931,31 +932,36 @@ __kernel void heme_structural(
         return;
     }
     if (sp.op == OP_PAD) {
-        ulong rem = gid;
-        ulong src = 0UL;
-        int oob = 0;
-        ulong stride = 1UL;
-        for (int d = (int)sp.rank - 1; d >= 0; --d) {
-            ulong out_d = sp.dims[d];
-            ulong c = rem % out_d;
-            rem /= out_d;
-            ulong pb = sp.left[d];
-            ulong in_d = out_d - pb - sp.right[d];
-            if (c < pb || c - pb >= in_d) oob = 1;
-            else src += (c - pb) * stride;
-            stride *= in_d;
+        ulong in_cols = sp.cols, inner = sp.inner;
+        ulong before = sp.left[0], after = sp.left[1], mode = sp.left[2];
+        ulong out_cols = in_cols + before + after;
+        ulong outer = gid / (out_cols * inner);
+        ulong rem = gid % (out_cols * inner);
+        ulong oc = rem / inner, ii = rem % inner;
+        float v = 0.0f;
+        if (oc >= before && oc < before + in_cols) {
+            ulong ic = oc - before;
+            v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
+        } else if (mode == 0UL) {
+            v = as_float((uint)(sp.flags & 0xffffffffUL));
+        } else if (mode == 1UL) {
+            ulong ic = (oc < before) ? (before - oc) : (2UL * in_cols - 2UL - (oc - before));
+            v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
+        } else {
+            ulong ic = (oc < before) ? 0UL : (in_cols - 1UL);
+            v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
         }
-        float v = oob ? as_float((uint)(sp.flags & 0xffffffffUL)) : load_f32_dt(buf_a, sp.a_off, sp.a_dt, src);
         store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, v);
         return;
     }
     if (sp.op == OP_UNFOLD) {
-        ulong B = sp.dims[0], H = sp.dims[1], W = sp.dims[2], C = sp.dims[3];
+        ulong H = sp.dims[1], W = sp.dims[2], C = sp.dims[3];
         ulong kh = sp.left[0], kw = sp.left[1], sh = sp.left[2], ph = sp.left[3];
-        ulong sw = sp.left[4] ? sp.left[4] : sh;
-        ulong pw = sp.left[4] ? sp.left[5] : ph;
-        ulong dh = sp.left[6] ? sp.left[6] : 1UL;
-        ulong dw = sp.left[7] ? sp.left[7] : 1UL;
+        int has_ext = (sp.left[4] | sp.left[5] | sp.left[6] | sp.left[7]) != 0UL;
+        ulong sw = has_ext ? (sp.left[4] ? sp.left[4] : sh) : sh;
+        ulong pw = has_ext ? sp.left[5] : ph;
+        ulong dh = has_ext ? (sp.left[6] ? sp.left[6] : 1UL) : 1UL;
+        ulong dw = has_ext ? (sp.left[7] ? sp.left[7] : 1UL) : 1UL;
         ulong oh = sp.rows, ow = sp.cols;
         ulong K = kh * kw * C;
         ulong m = gid / K, k = gid % K;
@@ -973,12 +979,13 @@ __kernel void heme_structural(
         return;
     }
     if (sp.op == OP_FOLD) {
-        ulong B = sp.dims[0], H = sp.dims[1], W = sp.dims[2], C = sp.dims[3];
+        ulong H = sp.dims[1], W = sp.dims[2], C = sp.dims[3];
         ulong kh = sp.left[0], kw = sp.left[1], sh = sp.left[2], ph = sp.left[3];
-        ulong sw = sp.left[4] ? sp.left[4] : sh;
-        ulong pw = sp.left[4] ? sp.left[5] : ph;
-        ulong dh = sp.left[6] ? sp.left[6] : 1UL;
-        ulong dw = sp.left[7] ? sp.left[7] : 1UL;
+        int has_ext = (sp.left[4] | sp.left[5] | sp.left[6] | sp.left[7]) != 0UL;
+        ulong sw = has_ext ? (sp.left[4] ? sp.left[4] : sh) : sh;
+        ulong pw = has_ext ? sp.left[5] : ph;
+        ulong dh = has_ext ? (sp.left[6] ? sp.left[6] : 1UL) : 1UL;
+        ulong dw = has_ext ? (sp.left[7] ? sp.left[7] : 1UL) : 1UL;
         ulong oh = sp.rows, ow = sp.cols;
         ulong K = kh * kw * C;
         ulong tmp = gid;
@@ -1005,6 +1012,16 @@ __kernel void heme_structural(
     }
 }
 
+inline int cl_topk_better(float va, ulong ia, float vb, ulong ib, int largest) {
+    int a_nan = isnan(va);
+    int b_nan = isnan(vb);
+    if (a_nan && b_nan) return ia < ib;
+    if (a_nan) return 0;
+    if (b_nan) return 1;
+    if (va == vb) return ia < ib;
+    return largest ? (va > vb) : (va < vb);
+}
+
 __kernel void heme_indexing(
     __global const uchar *buf_a,
     __global const uchar *buf_b,
@@ -1013,26 +1030,26 @@ __kernel void heme_indexing(
     const ClOpSpec sp) {
     ulong gid = get_global_id(0);
     if (sp.op == OP_TOPK_INDICES) {
-        ulong cols = sp.cols, inner = sp.inner, K = sp.rows;
-        ulong num_rows = sp.count / K;
+        ulong cols = sp.cols, inner = sp.inner, K = sp.left[0];
+        ulong num_rows = sp.rows * inner;
         if (gid >= num_rows) return;
+        int largest = (sp.flags != 0UL);
         ulong outer = gid / inner, ii = gid % inner;
         ulong in_base = outer * cols * inner + ii;
         ulong out_base = outer * K * inner + ii;
-        // Iterative selection of top-K indices (deterministic tie-break by smaller index).
-        float prev_val = INFINITY;
+        float prev_val = 0.0f;
         ulong prev_idx = 0UL;
         int have_prev = 0;
         for (ulong k = 0UL; k < K; ++k) {
-            float best = -INFINITY;
+            float best = 0.0f;
             ulong best_i = cols;
             for (ulong c = 0UL; c < cols; ++c) {
                 float v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, in_base + c * inner);
-                if (have_prev) {
-                    if (v > prev_val) continue;
-                    if (v == prev_val && c <= prev_idx) continue;
+                if (have_prev && !cl_topk_better(prev_val, prev_idx, v, c, largest)) continue;
+                if (best_i == cols || cl_topk_better(v, c, best, best_i, largest)) {
+                    best = v;
+                    best_i = c;
                 }
-                if (best_i == cols || v > best) { best = v; best_i = c; }
             }
             prev_val = best;
             prev_idx = best_i;
@@ -1203,7 +1220,7 @@ __kernel void heme_qmatmul(
             acc = fma(bacc, sc, acc);
         }
     } else if (qk == QUANT_W4A16_INT4) {
-        ulong gs = sp.left[0] ? sp.left[0] : 32UL;
+        ulong gs = sp.left[0] ? sp.left[0] : K;
         ulong ng = K / gs;
         ulong k2 = K >> 1;
         for (ulong g = 0UL; g < ng; ++g) {
@@ -1223,8 +1240,10 @@ __kernel void heme_qmatmul(
         __global const char *qw = (__global const char *)(buf_b + sp.b_off);
         int iacc = 0;
         for (ulong k = 0UL; k < K; ++k) iacc += (int)qa[m * K + k] * (int)qw[n * K + k];
-        float sa = load_f32_dt(buf_c, sp.c_off, sp.c_dt, m);
-        float sw = load_f32_dt(buf_c, sp.c_off, sp.c_dt, M + n);
+        float sa = (sp.aux == 1u) ? load_f32_dt(buf_c, sp.c_off, sp.c_dt, 0UL)
+                                  : load_f32_dt(buf_c, sp.c_off, sp.c_dt, m);
+        float sw = (sp.aux == 1u) ? load_f32_dt(buf_c, sp.c_off, sp.c_dt, 1UL)
+                                  : load_f32_dt(buf_c, sp.c_off, sp.c_dt, M + n);
         acc = (float)iacc * sa * sw;
     }
     store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, acc);
@@ -1365,6 +1384,22 @@ __kernel void heme_paged_attn(
     }
 }
 
+inline float cl_philox_uniform(ulong seed, ulong subseq, ulong index) {
+    uint c0 = (uint)(index & 0xffffffffUL);
+    uint c1 = (uint)(index >> 32) ^ (uint)(subseq & 0xffffffffUL);
+    uint k0 = (uint)(seed & 0xffffffffUL);
+    uint k1 = (uint)(seed >> 32) ^ (uint)(subseq >> 32);
+    for (int round = 0; round < 10; ++round) {
+        ulong prod = (ulong)0xD256D193u * (ulong)c0;
+        uint hi = (uint)(prod >> 32);
+        uint lo = (uint)(prod & 0xffffffffUL);
+        c0 = hi ^ k0 ^ c1;
+        c1 = lo;
+        k0 += 0x9E3779B9u;
+    }
+    return (float)((c0 ^ k1) >> 8) * 5.9604644775390625e-8f;
+}
+
 __kernel void heme_flash_attn_varlen(
     __global const uchar *buf_q,
     __global const uchar *buf_kv,
@@ -1374,19 +1409,23 @@ __kernel void heme_flash_attn_varlen(
     ulong row = get_global_id(0); // tok_q * Hq + h
     ulong num_seqs = sp.dims[0], Hq = sp.dims[2], Hkv = sp.dims[3], Dh = sp.dims[4];
     ulong total_q = sp.dims[5], total_k = sp.dims[6], win = sp.dims[7];
-    int causal = (sp.left[0] != 0UL);
+    int causal = (((sp.flags >> 32) & 1UL) != 0UL);
     if (row >= total_q * Hq) return;
     ulong tq_g = row / Hq, h = row % Hq;
     ulong h_kv = h / (Hq / Hkv);
-    float scale = as_float((uint)(sp.flags & 0xffffffffUL));
-    if (scale == 0.0f) scale = rsqrt((float)Dh);
+    uint scale_bits = (uint)(sp.flags & 0xffffffffUL);
+    float scale = (scale_bits != 0u) ? as_float(scale_bits) : rsqrt((float)Dh);
+    float dropout_p = as_float((uint)(sp.left[0] & 0xffffffffUL));
+    ulong dropout_seed = sp.left[1];
+    float drop_scale = (dropout_p > 0.0f && dropout_p < 1.0f) ? (1.0f / (1.0f - dropout_p)) : 1.0f;
 
-    ulong q_lo = 0UL, q_hi = 0UL, k_lo = 0UL, k_hi = 0UL;
+    ulong q_lo = 0UL, q_hi = 0UL, k_lo = 0UL, k_hi = 0UL, seq_id = 0UL;
     int found = 0;
     for (ulong s = 0UL; s < num_seqs; ++s) {
         long ql = load_i64_dt(buf_cu, sp.c_off, sp.c_dt, s);
         long qh = load_i64_dt(buf_cu, sp.c_off, sp.c_dt, s + 1UL);
         if ((long)tq_g >= ql && (long)tq_g < qh) {
+            seq_id = s;
             q_lo = (ulong)ql; q_hi = (ulong)qh;
             k_lo = (ulong)load_i64_dt(buf_cu, sp.c_off, sp.c_dt, (num_seqs + 1UL) + s);
             k_hi = (ulong)load_i64_dt(buf_cu, sp.c_off, sp.c_dt, (num_seqs + 1UL) + s + 1UL);
@@ -1403,6 +1442,7 @@ __kernel void heme_flash_attn_varlen(
     ulong local_q = tq_g - q_lo;
     ulong q_pos = local_q + (seq_k >= seq_q ? (seq_k - seq_q) : 0UL);
     ulong kv_plane = total_k * Hkv * Dh;
+    ulong subseq = seq_id * Hq + h;
 
     float m_i = -INFINITY, l_i = 0.0f;
     float acc[256];
@@ -1427,8 +1467,13 @@ __kernel void heme_flash_attn_varlen(
         float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
         float p = exp(sc - m_new);
         l_i = l_i * alpha + p;
+        float w = p;
+        if (dropout_p > 0.0f) {
+            float u = cl_philox_uniform(dropout_seed, subseq, local_q * seq_k + lk);
+            w = (u < dropout_p) ? 0.0f : (p * drop_scale);
+        }
         for (ulong d = 0UL; d < Dh; ++d) {
-            acc[d] = fma(p, load_f32_dt(buf_kv, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
+            acc[d] = fma(w, load_f32_dt(buf_kv, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
         }
         m_i = m_new;
     }
@@ -1440,18 +1485,26 @@ __kernel void heme_flash_attn_varlen(
 
 __kernel void heme_validate(
     __global const uchar *buf_a,
-    __global uint *invalid_flag,
+    volatile __global uint *invalid_flag,
     __global float *loss_out,
     const ClOpSpec sp) {
     ulong gid = get_global_id(0);
     if (gid >= sp.count) return;
-    float v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, gid);
-    if (!isfinite(v)) {
+    int fin = 1;
+    float v = 0.0f;
+    if (sp.a_dt == DT_F64) {
+        ulong bits = ((__global const ulong *)(buf_a + sp.a_off))[gid];
+        fin = (((bits >> 52) & 0x7ffUL) != 0x7ffUL);
+        if (sp.aux != 0u && gid == 0UL) v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, gid);
+    } else {
+        v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, gid);
+        fin = isfinite(v);
+    }
+    if (!fin) {
         atomic_or(invalid_flag, 1u);
     }
     if (sp.aux != 0u && gid == 0UL) {
         loss_out[0] = v;
     }
 }
-
 )HEME_CL_END";

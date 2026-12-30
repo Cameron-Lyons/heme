@@ -10504,13 +10504,16 @@ struct Rocm {
             vp.total_q = static_cast<uint32_t>(s.dims[5]);
             vp.total_k = static_cast<uint32_t>(s.dims[6]);
             vp.window_size = static_cast<uint32_t>(s.dims[7]);
-            vp.causal = static_cast<uint32_t>(s.left[0] != 0ULL ? 1u : 0u);
-            vp.scale = s.flags ? bits_to_float(static_cast<uint32_t>(s.flags))
-                               : (1.0f / std::sqrt(static_cast<float>(vp.Dh)));
+            const uint32_t scale_bits = static_cast<uint32_t>(s.flags & 0xffffffffULL);
+            vp.causal = static_cast<uint32_t>(((s.flags >> 32) & 1ULL) != 0 ? 1u : 0u);
+            vp.scale = scale_bits ? bits_to_float(scale_bits)
+                                  : (1.0f / std::sqrt(static_cast<float>(vp.Dh)));
             vp.q_dtype = slots[a_slot].dtype;
             vp.kv_dtype = slots[b_slot].dtype;
             vp.cu_dtype = slots[c_slot].dtype;
             vp.out_dtype = dst.dtype;
+            vp.dropout_p = bits_to_float(static_cast<uint32_t>(s.left[0] & 0xffffffffULL));
+            vp.dropout_seed = s.left[1];
             const uint64_t rows = uint64_t(vp.total_q) * vp.Hq;
             const unsigned blocks = rocm_dev::grid_size((rows + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
             rocm_dev::flash_attn_varlen_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
@@ -10754,19 +10757,15 @@ struct Rocm {
             }
         }
 
-        // Pool-safe rollback helper matching CUDA's try_pooled_fuse semantics.
+        // Pool-safe fusion wrapper: under buffer pooling, ONLY invoke fusions that explicitly
+        // verify `pool_slots_safe(...)` BEFORE launching any kernel so overlapping pooled slots
+        // can never corrupt live inputs!
         auto try_pooled_fuse = [&](uint64_t &idx) -> bool {
-            const uint64_t saved_i = idx;
             if (!pool_active) return try_fuse_next(state, idx);
-            // Verify non-overlapping active slot ranges around idx before allowing multi-slot fusion.
-            if (idx + 1 < count && RocmScheduleState::ranges_overlap(slots[idx], slots[idx + 1])) {
-                return false;
-            }
-            if (!try_fuse_next(state, idx)) {
-                idx = saved_i;
-                return false;
-            }
-            return true;
+            if (slots[idx].dtype != HE_DTYPE_F32) return false;
+            return try_fuse_cross_entropy_rows(state, idx) ||
+                   try_fuse_bias_permute_0213(state, idx) ||
+                   try_fuse_mse_fwd_bwd(state, idx);
         };
 
         // Multi-stream DAG concurrency for independent non-overlapping elementwise/reduce ops
@@ -11170,13 +11169,13 @@ struct Rocm {
     }
 
     static bool buf_meta(void *buf, int32_t &dev, uint64_t &count,
-                         uint32_t &dtype, size_t &bytes) {
+                         uint32_t &dtype, uint64_t &bytes) {
         auto *h = static_cast<RocmDeviceBufHandle *>(buf);
         if (!h || !h->storage) return false;
         dev = h->storage->device;
         count = h->storage->count;
         dtype = h->storage->dtype;
-        bytes = h->storage->bytes;
+        bytes = static_cast<uint64_t>(h->storage->bytes);
         return true;
     }
 
