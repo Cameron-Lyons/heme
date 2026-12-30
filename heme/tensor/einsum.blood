@@ -258,6 +258,22 @@ priv fn ein_index_of(xs: [u64], target: u64) -> Option<u64> {
     .None
 }
 
+priv fn ein_is_identity_perm(perm: [u64]) -> bool {
+    for i in 0..perm.len() {
+        if perm[i] != i { return false }
+    }
+    true
+}
+
+priv fn ein_has_dup_labels(xs: [u64]) -> bool {
+    for i in 0..xs.len() {
+        for j in i + 1..xs.len() {
+            if xs[i] == xs[j] { return true }
+        }
+    }
+    false
+}
+
 priv fn ein_label_needed_elsewhere(
     lbl: u64,
     skip_a: u64,
@@ -302,6 +318,542 @@ priv fn ein_diag_indices(d: u64, mult: u64) -> IndexTensor fails { Error } {
     }
     let idx = Vec.from_fn(d) { i => (i * step).to_i64() }
     IndexTensor.from_vec([d], move idx)?
+}
+
+// --- Direct SIMD contraction & pattern kernels ---
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    assert n <= MAX_SIMD_LEN && b.len() == n
+    let z = std.simd.f32x8.splat(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let i: u64 = 0
+    while i + 32 <= n {
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), a0)
+        a1 = std.simd.f32x8.fma(
+            std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), a1,
+        )
+        a2 = std.simd.f32x8.fma(
+            std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), a2,
+        )
+        a3 = std.simd.f32x8.fma(
+            std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), a3,
+        )
+        i += 32
+    }
+    let acc = (a0 + a1) + (a2 + a3)
+    while i + 8 <= n {
+        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc)
+        i += 8
+    }
+    let s = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        s = std.f32.fma(a[i], b[i], s)
+        i += 1
+    }
+    s
+}
+
+// 4-row tiled AVX2 FMA GEMV sharing each f32x8 load of `x` across 4 rows of `a`.
+@inline(never)
+@overflow(wrap)
+priv fn ein_gemv_f32(a: [f32], x: [f32], mut y: [f32], m: u64, k: u64) {
+    assert m * k <= MAX_SIMD_LEN && a.len() >= m * k && x.len() >= k && y.len() >= m
+    let z = std.simd.f32x8.splat(0.0)
+    let k8 = (k / 8) * 8
+    let r: u64 = 0
+    while r + 4 <= m {
+        let r0 = a[r * k..(r + 1) * k]
+        let r1 = a[(r + 1) * k..(r + 2) * k]
+        let r2 = a[(r + 2) * k..(r + 3) * k]
+        let r3 = a[(r + 3) * k..(r + 4) * k]
+        let v0 = z
+        let v1 = z
+        let v2 = z
+        let v3 = z
+        let p: u64 = 0
+        while p < k8 {
+            let xv = std.simd.f32x8.load_slice(x, p)
+            v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(r0, p), xv, v0)
+            v1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(r1, p), xv, v1)
+            v2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(r2, p), xv, v2)
+            v3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(r3, p), xv, v3)
+            p += 8
+        }
+        let s0 = std.simd.f32x8.reduce_add(v0)
+        let s1 = std.simd.f32x8.reduce_add(v1)
+        let s2 = std.simd.f32x8.reduce_add(v2)
+        let s3 = std.simd.f32x8.reduce_add(v3)
+        while p < k {
+            let xp = x[p]
+            s0 = std.f32.fma(r0[p], xp, s0)
+            s1 = std.f32.fma(r1[p], xp, s1)
+            s2 = std.f32.fma(r2[p], xp, s2)
+            s3 = std.f32.fma(r3[p], xp, s3)
+            p += 1
+        }
+        y[r] = s0
+        y[r + 1] = s1
+        y[r + 2] = s2
+        y[r + 3] = s3
+        r += 4
+    }
+    while r < m {
+        y[r] = ein_dot_f32(a[r * k..(r + 1) * k], x[0..k])
+        r += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_outer_f32(u: [f32], v: [f32], mut out: [f32], m: u64, n: u64) {
+    assert m * n <= MAX_SIMD_LEN && u.len() >= m && v.len() >= n && out.len() >= m * n
+    let n8 = (n / 8) * 8
+    let i: u64 = 0
+    while i + 2 <= m {
+        let u0 = std.simd.f32x8.splat(u[i])
+        let u1 = std.simd.f32x8.splat(u[i + 1])
+        let o0 = i * n
+        let o1 = o0 + n
+        let j: u64 = 0
+        while j < n8 {
+            let vv = std.simd.f32x8.load_slice(v, j)
+            std.simd.f32x8.store_slice(u0 * vv, mut out, o0 + j)
+            std.simd.f32x8.store_slice(u1 * vv, mut out, o1 + j)
+            j += 8
+        }
+        let s0 = u[i]
+        let s1 = u[i + 1]
+        while j < n {
+            out[o0 + j] = s0 * v[j]
+            out[o1 + j] = s1 * v[j]
+            j += 1
+        }
+        i += 2
+    }
+    if i < m {
+        let u0 = std.simd.f32x8.splat(u[i])
+        let o0 = i * n
+        let j: u64 = 0
+        while j < n8 {
+            std.simd.f32x8.store_slice(u0 * std.simd.f32x8.load_slice(v, j), mut out, o0 + j)
+            j += 8
+        }
+        let s0 = u[i]
+        while j < n {
+            out[o0 + j] = s0 * v[j]
+            j += 1
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_hadamard_f32(a: [f32], b: [f32], mut out: [f32]) {
+    let n = out.len()
+    assert n <= MAX_SIMD_LEN && a.len() == n && b.len() == n
+    let i: u64 = 0
+    while i + 32 <= n {
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i), mut out, i,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.load_slice(a, i + 8) * std.simd.f32x8.load_slice(b, i + 8), mut out, i + 8,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.load_slice(a, i + 16) * std.simd.f32x8.load_slice(b, i + 16), mut out, i + 16,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.load_slice(a, i + 24) * std.simd.f32x8.load_slice(b, i + 24), mut out, i + 24,
+        )
+        i += 32
+    }
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i), mut out, i,
+        )
+        i += 8
+    }
+    while i < n {
+        out[i] = a[i] * b[i]
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_trace_2d(data: [f32], d: u64) -> f32 {
+    let stride = d + 1
+    assert d * d <= MAX_SIMD_LEN && data.len() >= d * d
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let i: u64 = 0
+    while i + 4 <= d {
+        s0 += data[i * stride].to_f64()
+        s1 += data[(i + 1) * stride].to_f64()
+        s2 += data[(i + 2) * stride].to_f64()
+        s3 += data[(i + 3) * stride].to_f64()
+        i += 4
+    }
+    let acc = (s0 + s1) + (s2 + s3)
+    while i < d {
+        acc += data[i * stride].to_f64()
+        i += 1
+    }
+    acc.to_f32()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_diag_2d(data: [f32], d: u64, mut out: [f32]) {
+    let stride = d + 1
+    assert d * d <= MAX_SIMD_LEN && data.len() >= d * d && out.len() == d
+    for i in 0..d { out[i] = data[i * stride] }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_batched_gemm_nn(
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+    batches: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+) {
+    let mk = m * k
+    let kn = k * n
+    let mn = m * n
+    assert a.len() >= batches * mk && b.len() >= batches * kn && c.len() >= batches * mn
+    for bi in 0..batches {
+        let ab = a[bi * mk..(bi + 1) * mk]
+        let bb = b[bi * kn..(bi + 1) * kn]
+        if m == 1 && n == 1 {
+            c[bi] = ein_dot_f32(ab, bb)
+        } else if n == 1 {
+            ein_gemv_f32(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, k)
+        } else if k == 1 {
+            ein_outer_f32(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, n)
+        } else if n >= 8 {
+            dense_product(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, n, k)
+        } else if n >= 4 {
+            narrow_product(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, n, k)
+        } else {
+            let co = bi * mn
+            for i in 0..m {
+                let ar = ab[i * k..(i + 1) * k]
+                for j in 0..n {
+                    let s: f32 = 0.0
+                    for p in 0..k { s = std.f32.fma(ar[p], bb[p * n + j], s) }
+                    c[co + i * n + j] = s
+                }
+            }
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_batched_gemm_nt(
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+    batches: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+) {
+    let mk = m * k
+    let nk = n * k
+    let mn = m * n
+    assert a.len() >= batches * mk && b.len() >= batches * nk && c.len() >= batches * mn
+    for bi in 0..batches {
+        let ab = a[bi * mk..(bi + 1) * mk]
+        let bb = b[bi * nk..(bi + 1) * nk]
+        if m == 1 && n == 1 {
+            c[bi] = ein_dot_f32(ab, bb)
+        } else if n == 1 {
+            ein_gemv_f32(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, k)
+        } else if k == 1 {
+            ein_outer_f32(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, n)
+        } else if n >= 8 {
+            dense_product_nt(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, n, k)
+        } else {
+            let co = bi * mn
+            for i in 0..m {
+                let ar = ab[i * k..(i + 1) * k]
+                for j in 0..n {
+                    c[co + i * n + j] = ein_dot_f32(ar, bb[j * k..(j + 1) * k])
+                }
+            }
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ein_batched_gemm_tn(
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+    batches: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+) {
+    let km = k * m
+    let kn = k * n
+    let mn = m * n
+    assert a.len() >= batches * km && b.len() >= batches * kn && c.len() >= batches * mn
+    for bi in 0..batches {
+        let ab = a[bi * km..(bi + 1) * km]
+        let bb = b[bi * kn..(bi + 1) * kn]
+        if m == 1 && n == 1 {
+            c[bi] = ein_dot_f32(ab, bb)
+        } else if k == 1 {
+            ein_outer_f32(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, n)
+        } else if n >= 8 {
+            dense_product_tn(ab, bb, mut c[bi * mn..(bi + 1) * mn], m, n, k)
+        } else {
+            let co = bi * mn
+            std.slice.fill(mut c[co..co + mn], 0.0f32)
+            for p in 0..k {
+                let ao = p * m
+                let bo = p * n
+                for i in 0..m {
+                    let av = ab[ao + i]
+                    let ci = co + i * n
+                    for j in 0..n { c[ci + j] = std.f32.fma(av, bb[bo + j], c[ci + j]) }
+                }
+            }
+        }
+    }
+}
+
+// Fast-path dispatcher for the most common 1- and 2-operand eager einsum idioms.
+// Returns `.Some(result)` only when operand counts, ranks, and dimensions are valid;
+// otherwise returns `.None` so full `ein_parse` handles validation and general expressions.
+priv fn ein_try_fast_path(expr: str, tensors: [Tensor]) -> Option<Tensor> {
+    if tensors.len() == 1 {
+        let a = tensors[0]
+        let s = a.shape()
+        match expr {
+            "ii->" | "ii" => {
+                if s.len() == 2 && s[0] == s[1] {
+                    return .Some(Tensor.scalar(ein_trace_2d(a.data(), s[0])))
+                }
+            }
+            "ii->i" => {
+                if s.len() == 2 && s[0] == s[1] {
+                    let d = s[0]
+                    let out = Vec.filled(d, 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_diag_2d(a.data(), d, mut om)
+                    return .Some(Tensor { dims: [d], values: out })
+                }
+            }
+            "bii->b" => {
+                if s.len() == 3 && s[1] == s[2] {
+                    let b = s[0]
+                    let d = s[1]
+                    let plane = d * d
+                    let data = a.data()
+                    let out = Vec.filled(b, 0.0f32)
+                    for bi in 0..b { out[bi] = ein_trace_2d(data[bi * plane..(bi + 1) * plane], d) }
+                    return .Some(Tensor { dims: [b], values: out })
+                }
+            }
+            "bii->bi" => {
+                if s.len() == 3 && s[1] == s[2] {
+                    let b = s[0]
+                    let d = s[1]
+                    let plane = d * d
+                    let data = a.data()
+                    let out = Vec.filled(b * d, 0.0f32)
+                    let om = out.view_of_mut()
+                    for bi in 0..b {
+                        ein_diag_2d(
+                            data[bi * plane..(bi + 1) * plane], d, mut om[bi * d..(bi + 1) * d],
+                        )
+                    }
+                    return .Some(Tensor { dims: [b, d], values: out })
+                }
+            }
+            "ij->" => {
+                if s.len() == 2 {
+                    return .Some(Tensor.scalar(sum_contiguous_f64(a.data()).to_f32()))
+                }
+            }
+            "ij->i" => {
+                if s.len() == 2 {
+                    let out = Vec.filled(s[0], 0.0f32)
+                    let om = out.view_of_mut()
+                    reduce_contiguous_rows(a.data(), s[0], s[1], .Sum, mut om)
+                    return .Some(Tensor { dims: [s[0]], values: out })
+                }
+            }
+            "ij->j" => {
+                if s.len() == 2 {
+                    let out = Vec.filled(s[1], 0.0f32)
+                    let om = out.view_of_mut()
+                    reduce_strided_rows(a.data(), 1, s[0], s[1], .Sum, mut om)
+                    return .Some(Tensor { dims: [s[1]], values: out })
+                }
+            }
+            "ij->ji" => {
+                if s.len() == 2 {
+                    let out = Vec.filled(a.numel(), 0.0f32)
+                    let om = out.view_of_mut()
+                    transpose_2d_batched(a.data(), mut om, 1, s[0], s[1])
+                    return .Some(Tensor { dims: [s[1], s[0]], values: out })
+                }
+            }
+            "bij->bji" => {
+                if s.len() == 3 {
+                    let out = Vec.filled(a.numel(), 0.0f32)
+                    let om = out.view_of_mut()
+                    transpose_2d_batched(a.data(), mut om, s[0], s[1], s[2])
+                    return .Some(Tensor { dims: [s[0], s[2], s[1]], values: out })
+                }
+            }
+            _ => {}
+        }
+        return .None
+    }
+    if tensors.len() == 2 {
+        let a = tensors[0]
+        let b = tensors[1]
+        let sa = a.shape()
+        let sb = b.shape()
+        match expr {
+            "i,i->" | "i,i" => {
+                if sa.len() == 1 && sb.len() == 1 && sa[0] == sb[0] {
+                    return .Some(Tensor.scalar(ein_dot_f32(a.data(), b.data())))
+                }
+            }
+            "ij,j->i" | "ij,j" => {
+                if sa.len() == 2 && sb.len() == 1 && sa[1] == sb[0] {
+                    let out = Vec.filled(sa[0], 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_gemv_f32(a.data(), b.data(), mut om, sa[0], sa[1])
+                    return .Some(Tensor { dims: [sa[0]], values: out })
+                }
+            }
+            "i,j->ij" => {
+                if sa.len() == 1 && sb.len() == 1 {
+                    let m = sa[0]
+                    let n = sb[0]
+                    let out = Vec.filled(m * n, 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_outer_f32(a.data(), b.data(), mut om, m, n)
+                    return .Some(Tensor { dims: [m, n], values: out })
+                }
+            }
+            "ij,ij->ij" => {
+                if sa.len() == 2 && sb.len() == 2 && sa[0] == sb[0] && sa[1] == sb[1] {
+                    let out = Vec.filled(a.numel(), 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_hadamard_f32(a.data(), b.data(), mut om)
+                    return .Some(Tensor { dims: [sa[0], sa[1]], values: out })
+                }
+            }
+            "ij,jk->ik" | "ij,jk" => {
+                if sa.len() == 2 && sb.len() == 2 && sa[1] == sb[0] {
+                    let m = sa[0]
+                    let k = sa[1]
+                    let n = sb[1]
+                    let out = Vec.filled(m * n, 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_nn(a.data(), b.data(), mut om, 1, m, n, k)
+                    return .Some(Tensor { dims: [m, n], values: out })
+                }
+            }
+            "ij,kj->ik" => {
+                if sa.len() == 2 && sb.len() == 2 && sa[1] == sb[1] {
+                    let m = sa[0]
+                    let k = sa[1]
+                    let n = sb[0]
+                    let out = Vec.filled(m * n, 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_nt(a.data(), b.data(), mut om, 1, m, n, k)
+                    return .Some(Tensor { dims: [m, n], values: out })
+                }
+            }
+            "ki,kj->ij" => {
+                if sa.len() == 2 && sb.len() == 2 && sa[0] == sb[0] {
+                    let k = sa[0]
+                    let m = sa[1]
+                    let n = sb[1]
+                    let out = Vec.filled(m * n, 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_tn(a.data(), b.data(), mut om, 1, m, n, k)
+                    return .Some(Tensor { dims: [m, n], values: out })
+                }
+            }
+            "bhqd,bhkd->bhqk" => {
+                if sa.len() == 4 && sb.len() == 4
+                    && sa[0] == sb[0] && sa[1] == sb[1] && sa[3] == sb[3]
+                {
+                    let batches = sa[0] * sa[1]
+                    let m = sa[2]
+                    let k = sa[3]
+                    let n = sb[2]
+                    let out = Vec.filled(batches * m * n, 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_nt(a.data(), b.data(), mut om, batches, m, n, k)
+                    return .Some(Tensor { dims: [sa[0], sa[1], m, n], values: out })
+                }
+            }
+            "bhqk,bhkd->bhqd" => {
+                if sa.len() == 4 && sb.len() == 4
+                    && sa[0] == sb[0] && sa[1] == sb[1] && sa[3] == sb[2]
+                {
+                    let batches = sa[0] * sa[1]
+                    let m = sa[2]
+                    let k = sa[3]
+                    let n = sb[3]
+                    let out = Vec.filled(batches * m * n, 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_nn(a.data(), b.data(), mut om, batches, m, n, k)
+                    return .Some(Tensor { dims: [sa[0], sa[1], m, n], values: out })
+                }
+            }
+            "bij,bjk->bik" => {
+                if sa.len() == 3 && sb.len() == 3 && sa[0] == sb[0] && sa[2] == sb[1] {
+                    let out = Vec.filled(sa[0] * sa[1] * sb[2], 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_nn(a.data(), b.data(), mut om, sa[0], sa[1], sb[2], sa[2])
+                    return .Some(Tensor { dims: [sa[0], sa[1], sb[2]], values: out })
+                }
+            }
+            "bij,bkj->bik" => {
+                if sa.len() == 3 && sb.len() == 3 && sa[0] == sb[0] && sa[2] == sb[2] {
+                    let out = Vec.filled(sa[0] * sa[1] * sb[1], 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_nt(a.data(), b.data(), mut om, sa[0], sa[1], sb[1], sa[2])
+                    return .Some(Tensor { dims: [sa[0], sa[1], sb[1]], values: out })
+                }
+            }
+            "bki,bkj->bij" => {
+                if sa.len() == 3 && sb.len() == 3 && sa[0] == sb[0] && sa[1] == sb[1] {
+                    let out = Vec.filled(sa[0] * sa[2] * sb[2], 0.0f32)
+                    let om = out.view_of_mut()
+                    ein_batched_gemm_tn(a.data(), b.data(), mut om, sa[0], sa[2], sb[2], sa[1])
+                    return .Some(Tensor { dims: [sa[0], sa[2], sb[2]], values: out })
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
 }
 
 // --- Shared Tensor / Graph einsum planning helpers ---
@@ -354,17 +906,15 @@ priv fn ein_keep_labels(k: u64, active_l: [Vec<u64>], out_labels: [u64]) -> Vec<
 }
 
 priv fn ein_splice_labels(
-    active_l: [Vec<u64>],
-    skip_i: u64,
-    skip_j: u64,
+    mut active_l: Vec<Vec<u64>>,
+    i: u64,
+    j: u64,
     move res_lbl: Vec<u64>,
-) -> Vec<Vec<u64>> {
-    let next_l: Vec<Vec<u64>> = Vec.with_capacity(active_l.len() - 1)
-    for idx in 0..active_l.len() {
-        if idx != skip_i && idx != skip_j { next_l.push(active_l[idx].clone()) }
-    }
-    next_l.push(move res_lbl)
-    next_l
+) {
+    let (lo, hi) = if i < j { (i, j) } else { (j, i) }
+    let _ = active_l.try_remove(hi)
+    let _ = active_l.try_remove(lo)
+    active_l.push(move res_lbl)
 }
 
 priv struct ein_PairPlan {
@@ -441,6 +991,133 @@ priv fn ein_plan_pair(
     }
 }
 
+// --- Exact DP optimal contraction order for <= 8 operands (fallback: greedy `ein_pick_pair`) ---
+
+@inline(always)
+@overflow(wrap)
+priv fn ein_mask_prod_f64(mask: u64, dims: [f64]) -> f64 {
+    let m = mask
+    let p: f64 = 1.0
+    while m != 0u64 {
+        p *= dims[m.trailing_zeros()]
+        m = m.clear_lowest()
+    }
+    p
+}
+
+priv fn ein_dp_reconstruct(
+    mask: u64,
+    dp_left: [u64],
+    mut cur_masks: Vec<u64>,
+    mut out_pairs: Vec<(u64, u64)>,
+) {
+    if mask.popcount() <= 1 { return }
+    let left = dp_left[mask]
+    let right = mask ^ left
+    ein_dp_reconstruct(left, dp_left, mut cur_masks, mut out_pairs)
+    ein_dp_reconstruct(right, dp_left, mut cur_masks, mut out_pairs)
+    let li = ein_index_of(cur_masks.view_of(), left) ?? 0
+    let ri = ein_index_of(cur_masks.view_of(), right) ?? 1
+    let (lo, hi) = if li < ri { (li, ri) } else { (ri, li) }
+    out_pairs.push((lo, hi))
+    let _ = cur_masks.try_remove(hi)
+    let _ = cur_masks.try_remove(lo)
+    cur_masks.push(mask)
+}
+
+// Computes exact FLOP-optimal binary contraction order (tie-breaking by intermediate size)
+// for `2 <= n <= 8` operands using subset DP (`O(3^n)` <= 3025 transitions).
+@overflow(wrap)
+priv fn ein_plan_order_dp(
+    active_labels: [Vec<u64>],
+    out_labels: [u64],
+    dim_sizes: Map<u64, u64>,
+) -> Option<Vec<(u64, u64)>> {
+    let n = active_labels.len()
+    if n < 2 || n > 8 { return .None }
+    let uniq: Vec<u64> = []
+    for k in 0..n {
+        for lbl in active_labels[k] {
+            if !ein_contains(uniq.view_of(), lbl) { uniq.push(lbl) }
+        }
+    }
+    for lbl in out_labels {
+        if !ein_contains(uniq.view_of(), lbl) { uniq.push(lbl) }
+    }
+    if uniq.len() > 64 { return .None }
+
+    let dims = Vec.from_fn(uniq.len()) { i => (dim_sizes.get_view(uniq[i]) ?? 1).to_f64() }
+    let op_masks = Vec.filled(n, 0u64)
+    for k in 0..n {
+        let m: u64 = 0
+        for lbl in active_labels[k] {
+            let bit = ein_index_of(uniq.view_of(), lbl) ?? 0
+            m = m | (1u64 << bit)
+        }
+        op_masks[k] = m
+    }
+    let out_mask: u64 = 0
+    for lbl in out_labels {
+        let bit = ein_index_of(uniq.view_of(), lbl) ?? 0
+        out_mask = out_mask | (1u64 << bit)
+    }
+
+    let total: u64 = 1u64 << n
+    let full = total - 1
+    let union_in = Vec.filled(total, 0u64)
+    for s in 1..total {
+        let low = s.trailing_zeros()
+        union_in[s] = union_in[s.clear_lowest()] | op_masks[low]
+    }
+    let live = Vec.filled(total, 0u64)
+    let live_size = Vec.filled(total, 1.0f64)
+    let dv = dims.view_of()
+    for s in 1..total {
+        let lm = union_in[s] & (out_mask | union_in[full ^ s])
+        live[s] = lm
+        live_size[s] = ein_mask_prod_f64(lm, dv)
+    }
+
+    let dp_flops = Vec.filled(total, std.f64.INFINITY)
+    let dp_size = Vec.filled(total, std.f64.INFINITY)
+    let dp_left = Vec.filled(total, 0u64)
+    for i in 0..n {
+        let bit = 1u64 << i
+        dp_flops[bit] = 0.0
+        dp_size[bit] = 0.0
+    }
+
+    for s in 1..total {
+        if s.popcount() <= 1 { continue }
+        let best_f = std.f64.INFINITY
+        let best_sz = std.f64.INFINITY
+        let best_a: u64 = 0
+        let a = (s - 1) & s
+        while a > 0 {
+            let b = s ^ a
+            if a < b {
+                let step_f = ein_mask_prod_f64(live[a] | live[b], dv)
+                let tot_f = dp_flops[a] + dp_flops[b] + step_f
+                let tot_sz = dp_size[a] + dp_size[b] + live_size[s]
+                if tot_f < best_f || (tot_f == best_f && tot_sz < best_sz) {
+                    best_f = tot_f
+                    best_sz = tot_sz
+                    best_a = a
+                }
+            }
+            a = (a - 1) & s
+        }
+        dp_flops[s] = best_f
+        dp_size[s] = best_sz
+        dp_left[s] = best_a
+    }
+
+    let cur_masks = Vec.from_fn(n) { i => 1u64 << i }
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(n - 1)
+    ein_dp_reconstruct(full, dp_left.view_of(), mut cur_masks, mut pairs)
+    .Some(move pairs)
+}
+
 // --- Eager Tensor helpers for einsum ---
 
 priv fn ein_tensor_expand_ell(
@@ -459,10 +1136,13 @@ priv fn ein_tensor_expand_ell(
 
 // Collapses any repeated labels within a single eager Tensor via generalized diagonal extraction.
 priv fn ein_tensor_dedup(
-    t: Tensor,
+    move t: Tensor,
     labels: [u64],
 ) -> (Tensor, Vec<u64>) fails { Error } {
-    let cur = t.clone()
+    if !ein_has_dup_labels(labels) {
+        return (move t, labels.to_vec())
+    }
+    let cur = move t
     let cur_lbl = labels.to_vec()
     while true {
         let dup_lbl: Option<u64> = .None
@@ -491,7 +1171,11 @@ priv fn ein_tensor_dedup(
         let perm: Vec<u64> = Vec.with_capacity(cur_lbl.len())
         for ax in other_axes { perm.push(ax) }
         for ax in dup_axes { perm.push(ax) }
-        let permuted = cur.permute(perm.view_of())?
+        let permuted = if ein_is_identity_perm(perm.view_of()) {
+            move cur
+        } else {
+            cur.permute(perm.view_of())?
+        }
         let ps = permuted.shape()
         let d = ps[other_axes.len()]
         let mult = dup_axes.len()
@@ -510,11 +1194,11 @@ priv fn ein_tensor_dedup(
 }
 
 priv fn ein_tensor_reduce_dead(
-    t: Tensor,
+    move t: Tensor,
     labels: [u64],
     keep: [u64],
 ) -> (Tensor, Vec<u64>) fails { Error } {
-    let cur = t.clone()
+    let cur = move t
     let cur_lbl = labels.to_vec()
     let i: u64 = 0
     while i < cur_lbl.len() {
@@ -533,11 +1217,11 @@ priv fn ein_tensor_reduce_dead(
 }
 
 priv fn ein_tensor_permute_to(
-    t: Tensor,
+    move t: Tensor,
     cur_lbl: [u64],
     target_lbl: [u64],
 ) -> Tensor fails { Error } {
-    if cur_lbl.eq(target_lbl) { return t.clone() }
+    if cur_lbl.eq(target_lbl) { return move t }
     t.permute(ein_perm_for(cur_lbl, target_lbl)?.view_of())?
 }
 
@@ -611,10 +1295,20 @@ priv fn ein_pick_pair(
     (best_i, best_j)
 }
 
+priv fn ein_concat3(xs: [u64], ys: [u64], zs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len() + ys.len() + zs.len())
+    for l in xs { out.push(l) }
+    for l in ys { out.push(l) }
+    for l in zs { out.push(l) }
+    out
+}
+
+// Direct NN / NT / TN GEMM lowering for eager tensor contraction pairs:
+// skips transposing B for NT (`bhqd,bhkd->bhqk`, `ij,kj->ik`) and skips transposing A for TN (`ki,kj->ij`).
 priv fn ein_tensor_contract_pair(
-    a: Tensor,
+    move a: Tensor,
     a_lbl: [u64],
-    b: Tensor,
+    move b: Tensor,
     b_lbl: [u64],
     batch: [u64],
     contract: [u64],
@@ -622,22 +1316,64 @@ priv fn ein_tensor_contract_pair(
     right_free: [u64],
     dim_sizes: Map<u64, u64>,
 ) -> (Tensor, Vec<u64>) fails { Error } {
-    let pp = ein_plan_pair(batch, contract, left_free, right_free, dim_sizes)
-    let a_p = ein_tensor_permute_to(a, a_lbl, pp.a_order.view_of())?
-    let b_p = ein_tensor_permute_to(b, b_lbl, pp.b_order.view_of())?
-    if pp.elemwise {
-        return (a_p.mul(b_p)?, move pp.out_lbl)
+    let out_lbl = ein_concat3(batch, left_free, right_free)
+    if contract.is_empty() && left_free.is_empty() && right_free.is_empty() {
+        let a_p = ein_tensor_permute_to(move a, a_lbl, batch)?
+        let b_p = ein_tensor_permute_to(move b, b_lbl, batch)?
+        let out = Vec.filled(a_p.numel(), 0.0f32)
+        let om = out.view_of_mut()
+        ein_hadamard_f32(a_p.data(), b_p.data(), mut om)
+        return (Tensor { dims: a_p.shape().to_vec(), values: out }, move out_lbl)
     }
-    let a_mat = a_p.reshape(pp.a_mat_shape.view_of())?
-    let b_mat = b_p.reshape(pp.b_mat_shape.view_of())?
-    let out = a_mat.matmul(b_mat)?.reshape(pp.out_shape.view_of())?
-    (move out, move pp.out_lbl)
+
+    let a_nn = ein_concat3(batch, left_free, contract)
+    let a_tn = ein_concat3(batch, contract, left_free)
+    let b_nn = ein_concat3(batch, contract, right_free)
+    let b_nt = ein_concat3(batch, right_free, contract)
+
+    let batches = ein_prod_dims(batch, dim_sizes)
+    let m = ein_prod_dims(left_free, dim_sizes)
+    let k = ein_prod_dims(contract, dim_sizes)
+    let n = ein_prod_dims(right_free, dim_sizes)
+
+    let out_shape: Vec<u64> = Vec.with_capacity(out_lbl.len())
+    for l in out_lbl { out_shape.push(dim_sizes.get_view(l) ?? 1) }
+    let total = elements(out_shape.view_of())?
+    let out_vals = Vec.filled(total, 0.0f32)
+    let om = out_vals.view_of_mut()
+
+    let a_is_nn = a_lbl.eq(a_nn.view_of())
+    let a_is_tn = !a_is_nn && !left_free.is_empty() && !contract.is_empty() && a_lbl.eq(a_tn.view_of())
+    let b_is_nn = b_lbl.eq(b_nn.view_of())
+    let b_is_nt = !b_is_nn && !right_free.is_empty() && !contract.is_empty() && b_lbl.eq(b_nt.view_of())
+
+    if a_is_nn && b_is_nt {
+        ein_batched_gemm_nt(a.data(), b.data(), mut om, batches, m, n, k)
+    } else if a_is_tn && b_is_nn {
+        ein_batched_gemm_tn(a.data(), b.data(), mut om, batches, m, n, k)
+    } else if a_is_nn && b_is_nn {
+        ein_batched_gemm_nn(a.data(), b.data(), mut om, batches, m, n, k)
+    } else if b_is_nt && (!a_is_tn || a.numel() <= b.numel()) {
+        let a_p = ein_tensor_permute_to(move a, a_lbl, a_nn.view_of())?
+        ein_batched_gemm_nt(a_p.data(), b.data(), mut om, batches, m, n, k)
+    } else if a_is_tn {
+        let b_p = ein_tensor_permute_to(move b, b_lbl, b_nn.view_of())?
+        ein_batched_gemm_tn(a.data(), b_p.data(), mut om, batches, m, n, k)
+    } else {
+        let a_p = ein_tensor_permute_to(move a, a_lbl, a_nn.view_of())?
+        let b_p = ein_tensor_permute_to(move b, b_lbl, b_nn.view_of())?
+        ein_batched_gemm_nn(a_p.data(), b_p.data(), mut om, batches, m, n, k)
+    }
+    (Tensor { dims: out_shape, values: out_vals }, move out_lbl)
 }
 
 /// Evaluates an Einstein summation expression eagerly over `tensors`.
 /// Supports explicit (`"ij,jk->ik"`, `"bhqd,bhkd->bhqk"`, `"ii->i"`, `"bij->bji"`),
 /// ellipsis (`"...ij,...jk->...ik"`), and implicit output modes.
 pub fn einsum(expr: str, tensors: [Tensor]) -> Tensor fails { Error } {
+    if ein_try_fast_path(expr, tensors) is .Some(fast) {
+        return move fast
+    }
     let shapes: Vec<Vec<u64>> = Vec.with_capacity(tensors.len())
     for t in tensors { shapes.push(t.shape().to_vec()) }
     let plan = ein_parse(expr, shapes.view_of())?
@@ -648,7 +1384,7 @@ pub fn einsum(expr: str, tensors: [Tensor]) -> Tensor fails { Error } {
         let expanded = ein_tensor_expand_ell(
             tensors[k], plan.op_labels[k].view_of(), plan.op_ell_broadcast[k].clone(),
         )?
-        let (deduped, lbls) = ein_tensor_dedup(expanded, plan.op_labels[k].view_of())?
+        let (deduped, lbls) = ein_tensor_dedup(move expanded, plan.op_labels[k].view_of())?
         active_t.push(move deduped)
         active_l.push(move lbls)
     }
@@ -657,35 +1393,45 @@ pub fn einsum(expr: str, tensors: [Tensor]) -> Tensor fails { Error } {
     for k in 0..active_t.len() {
         let keep = ein_keep_labels(k, active_l.view_of(), plan.out_labels.view_of())
         if keep.len() < active_l[k].len() {
-            let (reduced, new_lbl) = ein_tensor_reduce_dead(active_t[k], active_l[k].view_of(), keep.view_of())?
-            active_t[k] = move reduced
+            let cur_t = active_t.replace(k, Tensor.scalar(0.0)) catch { _ => fail .InvalidHyperparameter }
+            let (reduced, new_lbl) = ein_tensor_reduce_dead(
+                move cur_t, active_l[k].view_of(), keep.view_of(),
+            )?
+            let _ = active_t.replace(k, move reduced) catch { _ => fail .InvalidHyperparameter }
             active_l[k] = move new_lbl
         }
     }
 
-    // Greedy pairwise contractions.
+    // Exact DP optimal contraction schedule for <= 8 operands; greedy fallback for > 8.
+    let dp_schedule = ein_plan_order_dp(
+        active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes,
+    )
+    let step: u64 = 0
     while active_t.len() > 1 {
-        let (i, j) = ein_pick_pair(active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes)
+        let (i, j) = match dp_schedule {
+            .Some(sched) => sched[step]
+            .None => ein_pick_pair(active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes)
+        }
+        step += 1
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) }
         let (batch, contract, lf, rf) = ein_classify_pair(
-            active_l[i].view_of(), active_l[j].view_of(),
-            i, j, active_l.view_of(), plan.out_labels.view_of(),
+            active_l[lo].view_of(), active_l[hi].view_of(),
+            lo, hi, active_l.view_of(), plan.out_labels.view_of(),
         )
+        let .Some(t_hi) = active_t.try_remove(hi) else { fail .InvalidHyperparameter }
+        let .Some(t_lo) = active_t.try_remove(lo) else { fail .InvalidHyperparameter }
         let (res, res_lbl) = ein_tensor_contract_pair(
-            active_t[i], active_l[i].view_of(),
-            active_t[j], active_l[j].view_of(),
+            move t_lo, active_l[lo].view_of(),
+            move t_hi, active_l[hi].view_of(),
             batch.view_of(), contract.view_of(), lf.view_of(), rf.view_of(),
             plan.dim_sizes,
         )?
-        let next_t: Vec<Tensor> = Vec.with_capacity(active_t.len() - 1)
-        for idx in 0..active_t.len() {
-            if idx != i && idx != j { next_t.push(active_t[idx].clone()) }
-        }
-        next_t.push(move res)
-        active_t = next_t
-        active_l = ein_splice_labels(active_l.view_of(), i, j, move res_lbl)
+        active_t.push(move res)
+        ein_splice_labels(mut active_l, lo, hi, move res_lbl)
     }
 
-    ein_tensor_permute_to(active_t[0], active_l[0].view_of(), plan.out_labels.view_of())?
+    let .Some(final_t) = active_t.try_pop() else { fail .InvalidHyperparameter }
+    ein_tensor_permute_to(move final_t, active_l[0].view_of(), plan.out_labels.view_of())?
 }
 
 // --- Differentiable Graph helpers for Graph.einsum ---
@@ -711,6 +1457,9 @@ priv fn ein_graph_dedup(
     node: Node,
     labels: [u64],
 ) -> (Node, Vec<u64>) fails { Error } {
+    if !ein_has_dup_labels(labels) {
+        return (node, labels.to_vec())
+    }
     let cur = node
     let cur_lbl = labels.to_vec()
     while true {
@@ -841,26 +1590,32 @@ pub fn Graph.einsum(mut g: Graph, expr: str, nodes: [Node]) -> Node fails { Erro
         }
     }
 
+    let dp_schedule = ein_plan_order_dp(
+        active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes,
+    )
+    let step: u64 = 0
     while active_n.len() > 1 {
-        let (i, j) = ein_pick_pair(active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes)
+        let (i, j) = match dp_schedule {
+            .Some(sched) => sched[step]
+            .None => ein_pick_pair(active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes)
+        }
+        step += 1
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) }
         let (batch, contract, lf, rf) = ein_classify_pair(
-            active_l[i].view_of(), active_l[j].view_of(),
-            i, j, active_l.view_of(), plan.out_labels.view_of(),
+            active_l[lo].view_of(), active_l[hi].view_of(),
+            lo, hi, active_l.view_of(), plan.out_labels.view_of(),
         )
+        let .Some(n_hi) = active_n.try_remove(hi) else { fail .InvalidHyperparameter }
+        let .Some(n_lo) = active_n.try_remove(lo) else { fail .InvalidHyperparameter }
         let (res, res_lbl) = ein_graph_contract_pair(
             mut g,
-            active_n[i], active_l[i].view_of(),
-            active_n[j], active_l[j].view_of(),
+            n_lo, active_l[lo].view_of(),
+            n_hi, active_l[hi].view_of(),
             batch.view_of(), contract.view_of(), lf.view_of(), rf.view_of(),
             plan.dim_sizes,
         )?
-        let next_n: Vec<Node> = Vec.with_capacity(active_n.len() - 1)
-        for idx in 0..active_n.len() {
-            if idx != i && idx != j { next_n.push(active_n[idx]) }
-        }
-        next_n.push(res)
-        active_n = next_n
-        active_l = ein_splice_labels(active_l.view_of(), i, j, move res_lbl)
+        active_n.push(res)
+        ein_splice_labels(mut active_l, lo, hi, move res_lbl)
     }
 
     ein_graph_permute_to(mut g, active_n[0], active_l[0].view_of(), plan.out_labels.view_of())?
@@ -934,9 +1689,28 @@ pub fn Tensor.tensordot(
     axes_b: [u64],
 ) -> Tensor fails { Error } {
     let p = ein_tensordot_plan(a.shape(), b.shape(), axes_a, axes_b)?
-    let ap = a.permute(p.perm_a.view_of())?.reshape([p.m, p.k])?
-    let bp = b.permute(p.perm_b.view_of())?.reshape([p.k, p.n])?
-    ap.matmul(bp)?.reshape(p.out_shape.view_of())?
+    let out_vals = Vec.filled(p.m * p.n, 0.0f32)
+    let om = out_vals.view_of_mut()
+    let id_a = ein_is_identity_perm(p.perm_a.view_of())
+    let id_b = ein_is_identity_perm(p.perm_b.view_of())
+    if id_a && id_b {
+        ein_batched_gemm_nn(a.data(), b.data(), mut om, 1, p.m, p.n, p.k)
+        return Tensor { dims: p.out_shape, values: out_vals }
+    }
+    if id_a {
+        let bp = b.permute(p.perm_b.view_of())?
+        ein_batched_gemm_nn(a.data(), bp.data(), mut om, 1, p.m, p.n, p.k)
+        return Tensor { dims: p.out_shape, values: out_vals }
+    }
+    if id_b {
+        let ap = a.permute(p.perm_a.view_of())?
+        ein_batched_gemm_nn(ap.data(), b.data(), mut om, 1, p.m, p.n, p.k)
+        return Tensor { dims: p.out_shape, values: out_vals }
+    }
+    let ap = a.permute(p.perm_a.view_of())?
+    let bp = b.permute(p.perm_b.view_of())?
+    ein_batched_gemm_nn(ap.data(), bp.data(), mut om, 1, p.m, p.n, p.k)
+    Tensor { dims: p.out_shape, values: out_vals }
 }
 
 priv fn ein_tensordot_dims_axes(
@@ -966,9 +1740,17 @@ pub fn Graph.tensordot(
     axes_b: [u64],
 ) -> Node fails { Error } {
     let p = ein_tensordot_plan(g.shape(a)?, g.shape(b)?, axes_a, axes_b)?
-    let ap = g.permute(a, p.perm_a.view_of())?
+    let ap = if ein_is_identity_perm(p.perm_a.view_of()) {
+        a
+    } else {
+        g.permute(a, p.perm_a.view_of())?
+    }
     let ar = g.reshape(ap, [p.m, p.k])?
-    let bp = g.permute(b, p.perm_b.view_of())?
+    let bp = if ein_is_identity_perm(p.perm_b.view_of()) {
+        b
+    } else {
+        g.permute(b, p.perm_b.view_of())?
+    }
     let br = g.reshape(bp, [p.k, p.n])?
     let prod = g.matmul(ar, br)?
     g.reshape(prod, p.out_shape.view_of())?
