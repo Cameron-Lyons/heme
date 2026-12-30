@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Purpose: Compiles Vulkan GLSL compute shaders to SPIR-V and generates an embedded C header.
+# Needs: Python 3 and `glslc` (shaderc).
+# Run: python3 scripts/compile_vulkan.py backends/vulkan/shaders build/vulkan_shaders.inc glslc
 """Compile Vulkan GLSL compute shaders to SPIR-V and emit an embedded C header."""
 
 from __future__ import annotations

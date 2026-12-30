@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Purpose: Asserts zero errors, warnings, and advice findings from `blood lint --json`.
+# Needs: Python 3 (reads `blood lint --json` on stdin).
+# Run: make check-lint BLOOD_FLAGS=--frozen
 """Verify `blood lint --json` reports zero errors, warnings, and advice findings."""
 
 from __future__ import annotations

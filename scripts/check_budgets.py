@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Purpose: Asserts zero heap allocations and zero buffer copies across all 9 CPU benchmarks from `blood bench --json`.
+# Needs: Python 3 (reads `blood bench --json` on stdin).
+# Run: make check-budgets BLOOD_FLAGS=--frozen
 """Verify all 9 CPU benchmarks execute with zero heap allocations and zero buffer copies."""
 
 from __future__ import annotations

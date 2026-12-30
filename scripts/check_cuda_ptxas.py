@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Purpose: Verifies `ptxas -v` compiler logs report 0 stack frame bytes and 0 register spills across all CUDA kernels.
+# Needs: Python 3 and a `ptxas -v` build log (`make check-cuda`).
+# Run: python3 scripts/check_cuda_ptxas.py <arch> <ptxas.log>
 """Verify `ptxas -v` logs report zero stack frames and zero register spills for every kernel."""
 
 from __future__ import annotations

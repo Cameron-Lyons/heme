@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Purpose: Embeds Apple Metal MSL kernel source as a C byte-array header for `backends/metal/backend.mm`.
+# Needs: Python 3.
+# Run: python3 scripts/embed_metal.py backends/metal/kernels.metal build/metal_kernels.inc
 """Embed Apple Metal MSL source into a C byte-array header for `backends/metal/backend.mm`."""
 
 from __future__ import annotations

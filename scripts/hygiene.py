@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Purpose: Verifies toolchain pins, SHA-256 sums, ABI parity, Blood style, docs links, and CI workflow hardening.
+# Needs: Python 3.
+# Run: python3 scripts/hygiene.py
 """Repository consistency, ABI parity, and documentation link checks."""
 
 from __future__ import annotations
@@ -46,6 +49,34 @@ def check_versions() -> str:
     )
     assert f"blood toolchain use {ver}" in guide, (
         f"docs/guide.md must run `blood toolchain use {ver}`"
+    )
+
+    sums_path = ROOT / ".github/actions/setup/blood-toolchain.sha256"
+    assert sums_path.is_file(), f"missing pinned Blood toolchain checksums file: {sums_path.relative_to(ROOT)}"
+    sums_entries: dict[str, str] = {}
+    for lineno, raw_line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        assert len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[0]), (
+            f"malformed checksum line {lineno} in {sums_path.relative_to(ROOT)}: {raw_line!r}"
+        )
+        assert parts[1] not in sums_entries, (
+            f"duplicate checksum entry for {parts[1]} in {sums_path.relative_to(ROOT)}"
+        )
+        sums_entries[parts[1]] = parts[0]
+    expected_assets = (
+        f"blood-{ver}-linux-x86_64.tar.gz",
+        f"blood-{ver}-linux-arm64.tar.gz",
+        f"blood-{ver}-macos-arm64.tar.gz",
+        f"blood-{ver}-windows-x86_64.zip",
+        f"blood-{ver}-install.sh",
+        f"blood-{ver}-install.ps1",
+    )
+    missing_assets = [a for a in expected_assets if a not in sums_entries]
+    assert not missing_assets, (
+        f"{sums_path.relative_to(ROOT)} missing digests for Blood {ver}: {missing_assets}"
     )
     return ver
 
@@ -148,6 +179,12 @@ def check_workflows() -> None:
             if not re.match(r"^[^@]+@[0-9a-f]{40}$", ref):
                 unpinned.append(f"{yml.relative_to(ROOT)}:{lineno}: {ref}")
     assert not unpinned, f"GitHub Actions must be pinned to full commit SHAs: {unpinned}"
+
+    for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        wf_text = wf.read_text(encoding="utf-8")
+        assert re.search(r"^permissions:", wf_text, re.M), (
+            f"{wf.relative_to(ROOT)} must declare top-level `permissions:`"
+        )
 
     ci = read(".github/workflows/ci.yml")
     assert re.search(r"^permissions:\n  contents: read$", ci, re.M), (

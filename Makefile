@@ -107,14 +107,18 @@ VULKAN_SHADERS := \
 	$(VULKAN_BACKEND)/shaders/optimizer.comp
 
 # --- Targets ---
-.PHONY: help test bench cuda cuda-toolkit metal rocm vulkan test-native test-kernels test-cuda \
+.PHONY: help test bench cli docs cuda cuda-toolkit metal rocm vulkan test-native test-kernels test-cuda \
 	test-metal test-rocm test-vulkan test-sanitizers check-hygiene check-lint check-budgets \
-	check-cuda verify clean
+	check-types check-scripts check-oracle check-cuda verify clean
+
+CLI_ENTRY := $(shell sed -nE 's/^[[:space:]]*entry:[[:space:]]*"([^"]+)"[[:space:]]*$$/\1/p' apps/heme/package.blood 2>/dev/null)
 
 help:
 	@printf 'Targets:\n'
 	@printf '  test             Run workspace Blood tests\n'
 	@printf '  bench            Run CPU micro-benchmarks\n'
+	@printf '  cli              Build release Heme CLI binary into build/heme (when apps/heme is present)\n'
+	@printf '  docs             Install and build the VitePress documentation site in docs/\n'
 	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s, USE_NCCL=%s)\n' '$(CUDA_ARCH)' '$(USE_NCCL)'
 	@printf '  cuda-toolkit     Install CUDA 13 compiler/cuBLAS wheels into %s\n' '$(CUDA_CACHE)'
 	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS)\n'
@@ -130,8 +134,11 @@ help:
 	@printf '  check-hygiene    Verify versions, ABI parity, Blood style, docs links and CI workflows\n'
 	@printf '  check-lint       Assert zero Blood lint errors, warnings and advice findings\n'
 	@printf '  check-budgets    Assert zero heap allocations and buffer copies across CPU benchmarks\n'
+	@printf '  check-types      Run compile-time negative probes for linearity, types and capabilities\n'
+	@printf '  check-scripts    Verify script metadata headers match docs/reference/scripts.md\n'
+	@printf '  check-oracle     Validate numerical operators and binary interchange against Python oracle\n'
 	@printf '  check-cuda       Compile CUDA backend across %s with -Werror and zero-spill checks\n' '$(CUDA_ARCHS)'
-	@printf '  verify           Run full CPU, example, native and kernel verification suite\n'
+	@printf '  verify           Run full CPU, example, oracle, native and kernel verification suite\n'
 	@printf '  clean            Remove generated build artifacts\n'
 
 test:
@@ -139,6 +146,13 @@ test:
 
 bench:
 	blood bench $(BLOOD_FLAGS) --samples 15 --warmup-ms 75 --min-ms 10
+
+cli: build
+	@test -n "$(CLI_ENTRY)" || { echo 'apps/heme/package.blood not found or missing entry.'; exit 1; }
+	blood build $(BLOOD_FLAGS) --release $(CLI_ENTRY) -o build/heme
+
+docs:
+	cd docs && npm ci && npm run build
 
 cuda: build/libheme_cuda.so
 
@@ -230,18 +244,27 @@ check-budgets:
 	@out="$$(blood bench $(BLOOD_FLAGS) --samples 2 --warmup-ms 5 --min-ms 1 --json)" && \
 	printf '%s' "$$out" | $(PYTHON) scripts/check_budgets.py
 
+check-types:
+	sh scripts/check-types.sh
+
+check-scripts:
+	sh scripts/check-script-registry.sh
+
+check-oracle:
+	$(PYTHON) scripts/check_oracle.py
+
 test-sanitizers: build
-	BLOOD_TEST_VM=1 blood test $(BLOOD_FLAGS)
-	blood test $(BLOOD_FLAGS) --guard
-	blood test $(BLOOD_FLAGS) --guard=underflow
-	blood test $(BLOOD_FLAGS) --asan
-	blood test $(BLOOD_FLAGS) --release --asan
-	blood test $(BLOOD_FLAGS) --ubsan
-	blood test $(BLOOD_FLAGS) --release --ubsan
+	BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_VM=1 blood test $(BLOOD_FLAGS)
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) --guard
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) --guard=underflow
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) --asan
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) --release --asan
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) --ubsan
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) --release --ubsan
 	noaslr=""; command -v setarch >/dev/null 2>&1 && noaslr="setarch $$(uname -m) -R"; \
-		$$noaslr blood test $(BLOOD_FLAGS) --tsan && \
-		$$noaslr blood test $(BLOOD_FLAGS) --release --tsan
-	blood test $(BLOOD_FLAGS) heme/property_tests.blood --release --seeds 4096
+		BLOOD_NO_VERDICT_CACHE=1 $$noaslr blood test $(BLOOD_FLAGS) --tsan && \
+		BLOOD_NO_VERDICT_CACHE=1 $$noaslr blood test $(BLOOD_FLAGS) --release --tsan
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) heme/property_tests.blood --release --seeds 4096
 	mkdir -p build/san
 	for cc in gcc clang; do \
 		"$$cc" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c cuda/bridge.c -o "build/san/bridge_$$cc.o" || exit 1; \
@@ -283,17 +306,22 @@ verify: build
 	blood pkg fetch $(BLOOD_FLAGS)
 	blood check $(BLOOD_FLAGS)
 	$(MAKE) check-hygiene
+	$(MAKE) check-scripts
 	$(MAKE) check-lint
+	$(MAKE) check-types
+	$(MAKE) check-oracle
 	$(MAKE) build/libheme_reference.so
-	blood test $(BLOOD_FLAGS) --release
-	blood test $(BLOOD_FLAGS) heme/property_tests.blood --release --seeds 1024
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) --release
+	BLOOD_NO_VERDICT_CACHE=1 blood test $(BLOOD_FLAGS) heme/property_tests.blood --release --seeds 1024
 	blood build $(BLOOD_FLAGS) demo.xor.main -o build/xor
 	blood build $(BLOOD_FLAGS) demo.stripes.main -o build/stripes
 	blood build $(BLOOD_FLAGS) demo.checkpoint.main -o build/checkpoint
+	blood build $(BLOOD_FLAGS) demo.streaming_io.main -o build/streaming-io
 	blood build $(BLOOD_FLAGS) demo.cuda.main -o build/cuda-demo
 	./build/xor
 	./build/stripes
 	./build/checkpoint
+	./build/streaming-io
 	$(MAKE) test-native test-kernels
 
 clean:
