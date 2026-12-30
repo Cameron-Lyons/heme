@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -35,10 +36,18 @@ struct ReplayKey {
     uint64_t index;
     uint8_t phase;
     bool training;
+    uint64_t tag = 0;
     bool operator==(const ReplayKey &o) const {
-        return index == o.index && phase == o.phase && training == o.training;
+        return index == o.index && phase == o.phase && training == o.training && tag == o.tag;
     }
 };
+
+inline uint64_t mix_u64_pair(uint64_t a, uint64_t b) {
+    uint64_t h = a * 0x9e3779b97f4a7c15ULL ^ (b + 0xbf58476d1ce4e5b9ULL);
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
 
 // --- Plan validation ---
 
@@ -243,6 +252,33 @@ inline bool valid_paged_attn(const HemeSpec &s, const Slot *slots, size_t i, uin
     return c_dt == HE_DTYPE_I32 || c_dt == HE_DTYPE_I64 || c_dt == HE_DTYPE_F32;
 }
 
+inline bool valid_flash_attn_varlen(const HemeSpec &s, const Slot *slots, size_t i, uint32_t out_dt) {
+    if (s.rank != 8 || s.a >= i || s.b >= i || s.c >= i) return false;
+    if (!is_float_dtype(slots[s.a].dtype) || !is_float_dtype(slots[s.b].dtype) ||
+        !is_float_dtype(out_dt)) return false;
+    const uint64_t num_seqs = s.dims[0];
+    const uint64_t max_seqlen_q = s.dims[1];
+    const uint64_t Hq = s.dims[2];
+    const uint64_t Hkv = s.dims[3];
+    const uint64_t Dh = s.dims[4];
+    const uint64_t total_q = s.dims[5];
+    const uint64_t total_k = s.dims[6];
+    if (!num_seqs || !max_seqlen_q || !Hq || !Hkv || !Dh || !total_q || !total_k) return false;
+    if ((Hq % Hkv) != 0 || Dh > 256) return false;
+    if (s.rows != total_q || s.cols != Hq || s.inner != Dh) return false;
+    if (!prod3_eq(total_q, Hq, Dh, s.count) || slots[s.a].spec.count != s.count) return false;
+    uint64_t tk_hkv = 0, kv_plane = 0, kv_total = 0;
+    if (!mul_checked(total_k, Hkv, tk_hkv) || !mul_checked(tk_hkv, Dh, kv_plane) ||
+        !mul_checked(2ULL, kv_plane, kv_total) || slots[s.b].spec.count != kv_total) {
+        return false;
+    }
+    if (num_seqs == UINT64_MAX) return false;
+    uint64_t cu_len = 0;
+    if (!mul_checked(2ULL, num_seqs + 1ULL, cu_len) || slots[s.c].spec.count != cu_len) return false;
+    const uint32_t c_dt = slots[s.c].dtype;
+    return c_dt == HE_DTYPE_I32 || c_dt == HE_DTYPE_I64 || c_dt == HE_DTYPE_F32;
+}
+
 inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial,
                   bool raw_bytes = false, uint32_t storage_dtype = HE_DTYPE_F32) {
     if (!s.count || s.rank > HEME_RANK || !is_valid_dtype(static_cast<uint32_t>(s.dtype))) {
@@ -274,6 +310,7 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
     if (s.op == HE_CONV3D) return valid_conv3d(s, slots, i, out_dt);
     if (s.op == HE_GROUPED_GEMM) return valid_grouped_gemm(s, slots, i, out_dt);
     if (s.op == HE_PAGED_ATTN) return valid_paged_attn(s, slots, i, out_dt);
+    if (s.op == HE_OP_FLASH_ATTN_VARLEN) return valid_flash_attn_varlen(s, slots, i, out_dt);
 
     // General v3 ops (`HE_UNFOLD`..`HE_INDEX_ADD`) operate on scalar elements, never block-quantized buffers.
     if (is_quant_dtype(out_dt) || is_quant_dtype(slots[s.a].dtype)) return false;
@@ -308,8 +345,11 @@ inline bool valid(const HemeSpec &s, const Slot *slots, size_t i, size_t initial
     const uint64_t y = slots[s.b].spec.count;
     if (is_binary_op(s.op)) return fits(s, s.left, s.count, x) && fits(s, s.right, s.count, y);
     if (s.op == HE_MATMUL) {
-        if (!is_float_dtype(slots[s.a].dtype) || !is_float_dtype(slots[s.b].dtype) ||
-            !is_float_dtype(out_dt)) return false;
+        const bool all_float = is_float_dtype(slots[s.a].dtype) &&
+                               is_float_dtype(slots[s.b].dtype) && is_float_dtype(out_dt);
+        const bool all_int = is_int_dtype(slots[s.a].dtype) &&
+                             is_int_dtype(slots[s.b].dtype) && is_int_dtype(out_dt);
+        if (!all_float && !all_int) return false;
         if (!s.rows || !s.cols || !s.inner ||
             s.rows > INT_MAX || s.cols > INT_MAX || s.inner > INT_MAX) return false;
         const uint64_t a = s.rows * s.inner, b = s.inner * s.cols, c = s.rows * s.cols;
@@ -357,6 +397,11 @@ inline void host_pack_floats(const float *src, size_t n, uint32_t dtype, std::ve
     case HE_DTYPE_F32:
         if (bytes > 0) std::memcpy(dst, src, static_cast<size_t>(bytes));
         return;
+    case HE_DTYPE_F64: {
+        auto *d = reinterpret_cast<double *>(dst);
+        for (size_t k = 0; k < n; ++k) d[k] = static_cast<double>(src[k]);
+        return;
+    }
     case HE_DTYPE_F16: {
         auto *d = reinterpret_cast<uint16_t *>(dst);
         for (size_t k = 0; k < n; ++k) d[k] = f32_to_f16_rne(src[k]);
@@ -384,6 +429,11 @@ inline void host_unpack_floats(const uint8_t *src, size_t n, uint32_t dtype, flo
     case HE_DTYPE_F32:
         if (n > 0) std::memcpy(dst, src, n * sizeof(float));
         return;
+    case HE_DTYPE_F64: {
+        const auto *s = reinterpret_cast<const double *>(src);
+        for (size_t k = 0; k < n; ++k) dst[k] = static_cast<float>(s[k]);
+        return;
+    }
     case HE_DTYPE_F16: {
         const auto *s = reinterpret_cast<const uint16_t *>(src);
         for (size_t k = 0; k < n; ++k) dst[k] = f16_to_f32(s[k]);
@@ -406,6 +456,102 @@ inline void host_unpack_floats(const uint8_t *src, size_t n, uint32_t dtype, flo
     }
 }
 
+// --- Optional ABI v4.1 runtime capability detection traits ---
+
+namespace detail {
+
+template <typename T, typename = void> struct has_stream_ops : std::false_type {};
+template <typename T>
+struct has_stream_ops<T, std::void_t<
+    decltype(std::declval<T &>().stream_create(std::declval<void **>())),
+    decltype(std::declval<T &>().stream_destroy(std::declval<void *>())),
+    decltype(std::declval<T &>().stream_sync(std::declval<void *>())),
+    decltype(std::declval<T &>().event_create(std::declval<void **>())),
+    decltype(std::declval<T &>().event_destroy(std::declval<void *>())),
+    decltype(std::declval<T &>().event_record(std::declval<void *>(), std::declval<void *>())),
+    decltype(std::declval<T &>().event_wait(std::declval<void *>(), std::declval<void *>()))>>
+    : std::true_type {};
+
+template <typename T, typename = void> struct has_async_exec : std::false_type {};
+template <typename T>
+struct has_async_exec<T, std::void_t<
+    decltype(std::declval<T &>().execute_forward_async(
+        std::declval<const Slot *>(), std::declval<uint64_t>(), std::declval<uint8_t>(),
+        std::declval<void *>())),
+    decltype(std::declval<T &>().execute_train_async(
+        std::declval<const Slot *>(), std::declval<uint64_t>(), std::declval<const Update *>(),
+        std::declval<size_t>(), std::declval<uint64_t>(), std::declval<void *>(),
+        std::declval<float *>())),
+    decltype(std::declval<T &>().write_bytes_async(
+        std::declval<void *>(), std::declval<const uint8_t *>(), std::declval<size_t>(),
+        std::declval<void *>())),
+    decltype(std::declval<T &>().read_bytes_async(
+        std::declval<const void *>(), std::declval<uint8_t *>(), std::declval<size_t>(),
+        std::declval<void *>()))>>
+    : std::true_type {};
+
+template <typename T, typename = void> struct has_collective_async : std::false_type {};
+template <typename T>
+struct has_collective_async<T, std::void_t<
+    decltype(std::declval<T &>().collective_wait(std::declval<void *>(), std::declval<void *>())),
+    decltype(std::declval<T &>().collective_poll(std::declval<void *>(), std::declval<int32_t *>()))>>
+    : std::true_type {};
+
+template <typename T, typename = void> struct has_device_bufs : std::false_type {};
+template <typename T>
+struct has_device_bufs<T, std::void_t<
+    decltype(T::buf_alloc(std::declval<int32_t>(), std::declval<uint64_t>(),
+                          std::declval<uint32_t>(), std::declval<void **>())),
+    decltype(T::buf_free(std::declval<void *>())),
+    decltype(T::buf_write(std::declval<void *>(), std::declval<const uint8_t *>(),
+                          std::declval<size_t>())),
+    decltype(T::buf_read(std::declval<void *>(), std::declval<uint8_t *>(),
+                         std::declval<size_t>())),
+    decltype(T::buf_copy_d2d(std::declval<void *>(), std::declval<uint64_t>(),
+                             std::declval<void *>(), std::declval<uint64_t>(),
+                             std::declval<size_t>())),
+    decltype(T::exec_eager_op(std::declval<int32_t>(), std::declval<const HemeSpec *>(),
+                              std::declval<void *const *>(), std::declval<size_t>(),
+                              std::declval<void *>(), std::declval<uint32_t>())),
+    decltype(T::buf_raw_ptr(std::declval<void *>())),
+    decltype(T::buf_meta(std::declval<void *>(), std::declval<int32_t &>(),
+                         std::declval<uint64_t &>(), std::declval<uint32_t &>(),
+                         std::declval<uint64_t &>()))>>
+    : std::true_type {};
+
+template <typename T, typename = void> struct has_slot_d2d : std::false_type {};
+template <typename T>
+struct has_slot_d2d<T, std::void_t<
+    decltype(T::copy_slot_d2d(std::declval<T *>(), std::declval<void *>(),
+                              std::declval<T *>(), std::declval<const void *>(),
+                              std::declval<size_t>()))>>
+    : std::true_type {};
+
+template <typename T, typename = void> struct has_interop_ops : std::false_type {};
+template <typename T>
+struct has_interop_ops<T, std::void_t<
+    decltype(T::host_alloc_pinned(std::declval<int32_t>(), std::declval<size_t>(),
+                                  std::declval<void **>())),
+    decltype(T::host_free_pinned(std::declval<void *>())),
+    decltype(T::dlpack_export(std::declval<void *>(), std::declval<const int64_t *>(),
+                              std::declval<int32_t>(), std::declval<void **>())),
+    decltype(T::dlpack_import(std::declval<int32_t>(), std::declval<void *>(),
+                              std::declval<void **>(), std::declval<uint64_t *>(),
+                              std::declval<uint32_t *>())),
+    decltype(T::ipc_export_handle(std::declval<void *>(), std::declval<uint8_t *>(),
+                                  std::declval<size_t *>())),
+    decltype(T::ipc_import_handle(std::declval<int32_t>(), std::declval<const uint8_t *>(),
+                                  std::declval<size_t>(), std::declval<uint64_t>(),
+                                  std::declval<uint32_t>(), std::declval<void **>()))>>
+    : std::true_type {};
+
+template <typename T, typename = void> struct has_typed_objective : std::false_type {};
+template <typename T>
+struct has_typed_objective<T, std::void_t<decltype(T::supports_typed_objective)>>
+    : std::true_type {};
+
+} // namespace detail
+
 // --- Backend protocol engine ---
 
 // The command order, transfer contract, validation, buffer pooling and atomic update
@@ -418,6 +564,7 @@ class Program {
     Runtime runtime{};
     size_t capacity = 0, size = 0, changes = 0;
     uint64_t lazy_count = 0;
+    uint64_t swap_state_hash = 0;
     uint8_t phase = 0;
     HemeSessionOptions options{HE_MATH_PEDANTIC_F32, 0, HE_DTYPE_F32};
     bool pool_materialized = false;
@@ -427,6 +574,7 @@ class Program {
     void *pool_arena = nullptr;
     std::vector<uint8_t> slot_dedicated;
     std::vector<uint8_t> slot_is_bytes;
+    std::vector<uint8_t> slot_aliased;
     std::vector<uint8_t> update_target_seen;
     std::vector<uint8_t> update_source_seen;
     std::vector<uint8_t> host_byte_scratch;
@@ -549,6 +697,7 @@ class Program {
         if (!p->slots || !p->updates) return HE_ALLOC;
         p->slot_dedicated.assign(capacity, 0);
         p->slot_is_bytes.assign(capacity, 0);
+        p->slot_aliased.assign(capacity, 0);
         p->update_target_seen.assign(capacity, 0);
         p->update_source_seen.assign(capacity, 0);
         p->capacity = capacity;
@@ -651,7 +800,7 @@ class Program {
         HE_TRY(p.runtime.activate());
         HE_TRY(p.materialize_pool());
         p.lazy_count = 0;
-        const ReplayKey key{count, p.phase, false};
+        const ReplayKey key{count, p.phase, false, p.swap_state_hash};
         HE_TRY(p.runtime.replay(key, [&] {
             return p.runtime.execute_forward(p.slots.get(), count, p.phase);
         }));
@@ -662,13 +811,16 @@ class Program {
 
     static int train(void *ctx, uint64_t objective, float *loss) {
         auto &p = *static_cast<Program *>(ctx);
-        if (!p.changes || objective >= p.size || p.slots[objective].spec.count != 1 ||
-            p.slots[objective].dtype != HE_DTYPE_F32 || p.size != p.capacity)
+        if (!p.changes || !loss || objective >= p.size || p.slots[objective].spec.count != 1 ||
+            !is_float_dtype(p.slots[objective].dtype) || p.size != p.capacity)
             return HE_INVALID;
+        if (p.slots[objective].dtype != HE_DTYPE_F32 && !detail::has_typed_objective<Runtime>::value) {
+            return HE_UNSUPPORTED;
+        }
         HE_TRY(p.runtime.activate());
         HE_TRY(p.materialize_pool(objective));
         p.lazy_count = 0;
-        const ReplayKey key{objective, p.phase, true};
+        const ReplayKey key{objective, p.phase, true, p.swap_state_hash};
         HE_TRY(p.runtime.replay(key, [&] {
             return p.runtime.execute_train(p.slots.get(), p.size, p.updates.get(), p.changes, objective);
         }));
@@ -678,6 +830,8 @@ class Program {
             const auto &u = p.updates[i];
             std::swap(p.slots[u.target].data, p.slots[u.source].data);
             std::swap(p.slot_is_bytes[u.target], p.slot_is_bytes[u.source]);
+            std::swap(p.slot_aliased[u.target], p.slot_aliased[u.source]);
+            p.swap_state_hash ^= mix_u64_pair(u.target, u.source);
         }
         p.phase ^= 1;
         return HE_OK;
@@ -822,9 +976,12 @@ class Program {
                             float *loss) {
         auto &p = *static_cast<Program *>(ctx);
         if (!count || !targets || !sources || !loss || objective >= p.size ||
-            p.slots[objective].spec.count != 1 || p.slots[objective].dtype != HE_DTYPE_F32 ||
+            p.slots[objective].spec.count != 1 || !is_float_dtype(p.slots[objective].dtype) ||
             p.size != p.capacity) {
             return HE_INVALID;
+        }
+        if (p.slots[objective].dtype != HE_DTYPE_F32 && !detail::has_typed_objective<Runtime>::value) {
+            return HE_UNSUPPORTED;
         }
         if (p.subset_target_gen.size() < p.size) {
             p.subset_target_gen.assign(p.size, 0);
@@ -839,6 +996,7 @@ class Program {
         const uint32_t gen = p.subset_gen;
         p.subset_scratch.resize(count);
         uint64_t exec_limit = objective + 1;
+        uint64_t subset_sig = 14695981039346656037ULL ^ static_cast<uint64_t>(count);
         for (size_t k = 0; k < count; ++k) {
             const uint64_t t = targets[k];
             const uint64_t src = sources[k];
@@ -854,6 +1012,7 @@ class Program {
             p.subset_target_gen[t] = gen;
             p.subset_source_gen[src] = gen;
             p.subset_scratch[k] = Update{t, src};
+            subset_sig = (subset_sig ^ mix_u64_pair(t, src)) * 1099511628211ULL;
             if (src + 1 > exec_limit) exec_limit = src + 1;
         }
         HE_TRY(p.runtime.activate());
@@ -863,16 +1022,20 @@ class Program {
             HE_TRY(p.ensure_dedicated(p.subset_scratch[k].source));
         }
         p.lazy_count = 0;
-        HE_TRY(p.runtime.execute_train(p.slots.get(), exec_limit, p.subset_scratch.data(),
-                                       count, objective));
+        const ReplayKey key{objective, p.phase, true, mix_u64_pair(subset_sig, p.swap_state_hash)};
+        HE_TRY(p.runtime.replay(key, [&] {
+            return p.runtime.execute_train(p.slots.get(), exec_limit, p.subset_scratch.data(),
+                                           count, objective);
+        }));
         HE_TRY(p.runtime.finish_validation(loss));
         if (!std::isfinite(*loss)) return HE_NONFINITE;
-        p.runtime.invalidate_caches();
         for (size_t k = 0; k < count; ++k) {
-            std::swap(p.slots[p.subset_scratch[k].target].data,
-                      p.slots[p.subset_scratch[k].source].data);
-            std::swap(p.slot_is_bytes[p.subset_scratch[k].target],
-                      p.slot_is_bytes[p.subset_scratch[k].source]);
+            const uint64_t t = p.subset_scratch[k].target;
+            const uint64_t src = p.subset_scratch[k].source;
+            std::swap(p.slots[t].data, p.slots[src].data);
+            std::swap(p.slot_is_bytes[t], p.slot_is_bytes[src]);
+            std::swap(p.slot_aliased[t], p.slot_aliased[src]);
+            p.swap_state_hash ^= mix_u64_pair(t, src);
         }
         p.phase ^= 1;
         return HE_OK;
@@ -880,10 +1043,14 @@ class Program {
 
     static int allreduce_mean(void *const *contexts, size_t world_size, uint64_t slot) {
         if (!contexts || world_size == 0) return HE_INVALID;
-        if (world_size == 1) return HE_OK;
         auto *p0 = static_cast<Program *>(contexts[0]);
         if (!p0 || slot >= p0->size || !p0->slots[slot].data ||
-            p0->slots[slot].dtype != HE_DTYPE_F32) return HE_INVALID;
+            !is_float_dtype(p0->slots[slot].dtype)) return HE_INVALID;
+        if (world_size == 1) return HE_OK;
+        const uint32_t dt = p0->slots[slot].dtype;
+        if (dt != HE_DTYPE_F32) {
+            return collective_allreduce(nullptr, contexts, world_size, &slot, 1, HE_REDUCE_OP_MEAN);
+        }
         const uint64_t count = p0->slots[slot].spec.count;
         Runtime *rt_stack[kStackWorld];
         float *buf_stack[kStackWorld];
@@ -1184,13 +1351,391 @@ class Program {
                                              peer_rank);
     }
 
+    // --- ABI v4 optional trailing entrypoints (streams/events, persistent buffers, DLPack/IPC) ---
+
+    static int stream_create(void *ctx, void **stream_out) {
+        if constexpr (detail::has_stream_ops<Runtime>::value) {
+            if (!ctx || !stream_out) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.stream_create(stream_out);
+        } else {
+            (void)ctx; (void)stream_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int stream_destroy(void *ctx, void *stream) {
+        if constexpr (detail::has_stream_ops<Runtime>::value) {
+            if (!ctx) return HE_INVALID;
+            if (!stream) return HE_OK;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.stream_destroy(stream);
+        } else {
+            (void)ctx; (void)stream;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int stream_sync(void *ctx, void *stream) {
+        if constexpr (detail::has_stream_ops<Runtime>::value) {
+            if (!ctx) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.stream_sync(stream);
+        } else {
+            (void)ctx; (void)stream;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int event_create(void *ctx, void **event_out) {
+        if constexpr (detail::has_stream_ops<Runtime>::value) {
+            if (!ctx || !event_out) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.event_create(event_out);
+        } else {
+            (void)ctx; (void)event_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int event_destroy(void *ctx, void *event) {
+        if constexpr (detail::has_stream_ops<Runtime>::value) {
+            if (!ctx) return HE_INVALID;
+            if (!event) return HE_OK;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.event_destroy(event);
+        } else {
+            (void)ctx; (void)event;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int event_record(void *ctx, void *event, void *stream) {
+        if constexpr (detail::has_stream_ops<Runtime>::value) {
+            if (!ctx || !event) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.event_record(event, stream);
+        } else {
+            (void)ctx; (void)event; (void)stream;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int event_wait(void *ctx, void *stream, void *event) {
+        if constexpr (detail::has_stream_ops<Runtime>::value) {
+            if (!ctx || !event) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.event_wait(stream, event);
+        } else {
+            (void)ctx; (void)stream; (void)event;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int forward_async(void *ctx, uint64_t count, void *stream) {
+        if constexpr (detail::has_async_exec<Runtime>::value) {
+            auto &p = *static_cast<Program *>(ctx);
+            if (!ctx || count > p.size || p.size != p.capacity) return HE_INVALID;
+            HE_TRY(p.runtime.activate());
+            HE_TRY(p.materialize_pool());
+            p.lazy_count = 0;
+            HE_TRY(p.runtime.execute_forward_async(p.slots.get(), count, p.phase, stream));
+            p.lazy_count = count;
+            return HE_OK;
+        } else {
+            (void)ctx; (void)count; (void)stream;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int train_async(void *ctx, uint64_t objective, void *stream, float *loss_out) {
+        if constexpr (detail::has_async_exec<Runtime>::value) {
+            auto &p = *static_cast<Program *>(ctx);
+            if (!ctx || !p.changes || !loss_out || objective >= p.size ||
+                p.slots[objective].spec.count != 1 || !is_float_dtype(p.slots[objective].dtype) ||
+                p.size != p.capacity) {
+                return HE_INVALID;
+            }
+            HE_TRY(p.runtime.activate());
+            HE_TRY(p.materialize_pool(objective));
+            p.lazy_count = 0;
+            HE_TRY(p.runtime.execute_train_async(p.slots.get(), p.size, p.updates.get(),
+                                                 p.changes, objective, stream, loss_out));
+            if (!std::isfinite(*loss_out)) return HE_NONFINITE;
+            for (size_t i = 0; i < p.changes; ++i) {
+                const auto &u = p.updates[i];
+                std::swap(p.slots[u.target].data, p.slots[u.source].data);
+                std::swap(p.slot_is_bytes[u.target], p.slot_is_bytes[u.source]);
+                std::swap(p.slot_aliased[u.target], p.slot_aliased[u.source]);
+                p.swap_state_hash ^= mix_u64_pair(u.target, u.source);
+            }
+            p.phase ^= 1;
+            return HE_OK;
+        } else {
+            (void)ctx; (void)objective; (void)stream; (void)loss_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int write_async(void *ctx, uint64_t i, const uint8_t *data, size_t byte_len,
+                           void *stream) {
+        if constexpr (detail::has_async_exec<Runtime>::value) {
+            auto &p = *static_cast<Program *>(ctx);
+            if (!ctx || i >= p.size || p.slots[i].spec.op != HE_LEAF ||
+                byte_len != p.slots[i].byte_size || !p.slots[i].data || (byte_len > 0 && !data)) {
+                return HE_INVALID;
+            }
+            HE_TRY(p.runtime.activate());
+            p.lazy_count = 0;
+            return p.runtime.write_bytes_async(p.slots[i].raw(), data, byte_len, stream);
+        } else {
+            (void)ctx; (void)i; (void)data; (void)byte_len; (void)stream;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int read_async(void *ctx, uint64_t i, uint8_t *data, size_t byte_len, void *stream) {
+        if constexpr (detail::has_async_exec<Runtime>::value) {
+            auto &p = *static_cast<Program *>(ctx);
+            if (!ctx || i >= p.size || byte_len != p.slots[i].byte_size || !p.slots[i].data ||
+                (byte_len > 0 && !data)) {
+                return HE_INVALID;
+            }
+            HE_TRY(p.ensure_materialized_slot(i));
+            return p.runtime.read_bytes_async(p.slots[i].raw(), data, byte_len, stream);
+        } else {
+            (void)ctx; (void)i; (void)data; (void)byte_len; (void)stream;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int collective_wait(void *comm, void *ctx, void *stream) {
+        if constexpr (detail::has_collective_async<Runtime>::value) {
+            if (!ctx) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.collective_wait(comm, stream);
+        } else {
+            (void)comm; (void)ctx; (void)stream;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int collective_poll(void *comm, void *ctx, int32_t *done_out) {
+        if constexpr (detail::has_collective_async<Runtime>::value) {
+            if (!ctx || !done_out) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            HE_TRY(p.runtime.activate());
+            return p.runtime.collective_poll(comm, done_out);
+        } else {
+            (void)comm; (void)ctx; (void)done_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int buf_alloc(int32_t device, uint64_t count, uint32_t dtype, void **buf_out) {
+        if constexpr (detail::has_device_bufs<Runtime>::value) {
+            if (!buf_out || !count || !is_valid_dtype(dtype)) return HE_INVALID;
+            uint64_t bytes = 0;
+            if (!dtype_byte_size(dtype, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+            return Runtime::buf_alloc(device, count, dtype, buf_out);
+        } else {
+            (void)device; (void)count; (void)dtype; (void)buf_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static void buf_free(void *buf) {
+        if constexpr (detail::has_device_bufs<Runtime>::value) {
+            if (buf) Runtime::buf_free(buf);
+        } else {
+            (void)buf;
+        }
+    }
+
+    static int buf_write(void *buf, const uint8_t *data, size_t byte_len) {
+        if constexpr (detail::has_device_bufs<Runtime>::value) {
+            if (!buf || (byte_len > 0 && !data)) return HE_INVALID;
+            return Runtime::buf_write(buf, data, byte_len);
+        } else {
+            (void)buf; (void)data; (void)byte_len;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
+        if constexpr (detail::has_device_bufs<Runtime>::value) {
+            if (!buf || (byte_len > 0 && !data)) return HE_INVALID;
+            return Runtime::buf_read(buf, data, byte_len);
+        } else {
+            (void)buf; (void)data; (void)byte_len;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_byte_off,
+                            void *src_buf, uint64_t src_byte_off, size_t byte_len) {
+        if constexpr (detail::has_device_bufs<Runtime>::value) {
+            if (!dst_buf || !src_buf) return HE_INVALID;
+            return Runtime::buf_copy_d2d(dst_buf, dst_byte_off, src_buf, src_byte_off, byte_len);
+        } else {
+            (void)dst_buf; (void)dst_byte_off; (void)src_buf; (void)src_byte_off; (void)byte_len;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int exec_eager_op(int32_t device, const HemeSpec *spec,
+                             void *const *in_bufs, size_t in_count,
+                             void *out_buf, uint32_t math_mode) {
+        if constexpr (detail::has_device_bufs<Runtime>::value) {
+            if (!spec || !out_buf || math_mode > HE_MATH_FP8_E5M2) return HE_INVALID;
+            if (in_count > 0 && !in_bufs) return HE_INVALID;
+            return Runtime::exec_eager_op(device, spec, in_bufs, in_count, out_buf, math_mode);
+        } else {
+            (void)device; (void)spec; (void)in_bufs; (void)in_count; (void)out_buf; (void)math_mode;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int slot_copy_d2d(void *dst_ctx, uint64_t dst_slot, void *src_ctx, uint64_t src_slot) {
+        if constexpr (detail::has_slot_d2d<Runtime>::value) {
+            if (!dst_ctx || !src_ctx) return HE_INVALID;
+            auto &dst = *static_cast<Program *>(dst_ctx);
+            auto &src = *static_cast<Program *>(src_ctx);
+            if (dst_slot >= dst.size || src_slot >= src.size) return HE_INVALID;
+            if (dst.slots[dst_slot].spec.op != HE_LEAF) return HE_INVALID;
+            if (!dst.slots[dst_slot].data || !src.slots[src_slot].data) return HE_INVALID;
+            if (dst.slots[dst_slot].dtype != src.slots[src_slot].dtype ||
+                dst.slots[dst_slot].byte_size != src.slots[src_slot].byte_size) {
+                return HE_INVALID;
+            }
+            HE_TRY(src.ensure_materialized_slot(src_slot));
+            dst.lazy_count = 0;
+            return Runtime::copy_slot_d2d(&dst.runtime, dst.slots[dst_slot].raw(),
+                                          &src.runtime, src.slots[src_slot].raw(),
+                                          static_cast<size_t>(dst.slots[dst_slot].byte_size));
+        } else {
+            (void)dst_ctx; (void)dst_slot; (void)src_ctx; (void)src_slot;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int slot_alias_buf(void *ctx, uint64_t slot_id, void *buf) {
+        if constexpr (detail::has_device_bufs<Runtime>::value) {
+            if (!ctx || !buf) return HE_INVALID;
+            auto &p = *static_cast<Program *>(ctx);
+            if (slot_id >= p.size || p.slots[slot_id].spec.op != HE_LEAF) return HE_INVALID;
+            int32_t bdev = -1;
+            uint64_t bcount = 0, bbytes = 0;
+            uint32_t bdtype = 0;
+            if (!Runtime::buf_meta(buf, bdev, bcount, bdtype, bbytes)) return HE_INVALID;
+            if (bcount != p.slots[slot_id].spec.count || bdtype != p.slots[slot_id].dtype ||
+                bbytes != p.slots[slot_id].byte_size) {
+                return HE_INVALID;
+            }
+            void *raw = Runtime::buf_raw_ptr(buf);
+            if (!raw) return HE_INVALID;
+            HE_TRY(p.runtime.activate());
+            p.runtime.invalidate_caches();
+            if (p.slot_dedicated[slot_id] && !p.slot_aliased[slot_id] && p.slots[slot_id].data) {
+                p.free_slot_storage(p.slots[slot_id].data, p.slot_is_bytes[slot_id]);
+            }
+            p.slots[slot_id].data = static_cast<float *>(raw);
+            p.slot_dedicated[slot_id] = 1;
+            p.slot_aliased[slot_id] = 1;
+            p.lazy_count = 0;
+            return HE_OK;
+        } else {
+            (void)ctx; (void)slot_id; (void)buf;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int host_alloc_pinned(int32_t device, size_t byte_len, void **ptr_out) {
+        if constexpr (detail::has_interop_ops<Runtime>::value) {
+            if (!ptr_out || byte_len == 0) return HE_INVALID;
+            return Runtime::host_alloc_pinned(device, byte_len, ptr_out);
+        } else {
+            (void)device; (void)byte_len; (void)ptr_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int host_free_pinned(void *ptr) {
+        if constexpr (detail::has_interop_ops<Runtime>::value) {
+            if (!ptr) return HE_OK;
+            return Runtime::host_free_pinned(ptr);
+        } else {
+            (void)ptr;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim,
+                             void **dl_managed_out) {
+        if constexpr (detail::has_interop_ops<Runtime>::value) {
+            if (!buf || !dl_managed_out || ndim < 0 || ndim > HEME_RANK || (ndim > 0 && !shape)) {
+                return HE_INVALID;
+            }
+            return Runtime::dlpack_export(buf, shape, ndim, dl_managed_out);
+        } else {
+            (void)buf; (void)shape; (void)ndim; (void)dl_managed_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int dlpack_import(int32_t device, void *dl_managed, void **buf_out,
+                             uint64_t *count_out, uint32_t *dtype_out) {
+        if constexpr (detail::has_interop_ops<Runtime>::value) {
+            if (!dl_managed || !buf_out || !count_out || !dtype_out) return HE_INVALID;
+            return Runtime::dlpack_import(device, dl_managed, buf_out, count_out, dtype_out);
+        } else {
+            (void)device; (void)dl_managed; (void)buf_out; (void)count_out; (void)dtype_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
+        if constexpr (detail::has_interop_ops<Runtime>::value) {
+            if (!buf || !handle_out || !len_inout || *len_inout < HEME_IPC_HANDLE_SIZE) {
+                return HE_INVALID;
+            }
+            return Runtime::ipc_export_handle(buf, handle_out, len_inout);
+        } else {
+            (void)buf; (void)handle_out; (void)len_inout;
+            return HE_UNSUPPORTED;
+        }
+    }
+
+    static int ipc_import_handle(int32_t device, const uint8_t *handle, size_t len,
+                                 uint64_t count, uint32_t dtype, void **buf_out) {
+        if constexpr (detail::has_interop_ops<Runtime>::value) {
+            if (!handle || len == 0 || !count || !is_valid_dtype(dtype) || !buf_out) {
+                return HE_INVALID;
+            }
+            uint64_t bytes = 0;
+            if (!dtype_byte_size(dtype, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+            return Runtime::ipc_import_handle(device, handle, len, count, dtype, buf_out);
+        } else {
+            (void)device; (void)handle; (void)len; (void)count; (void)dtype; (void)buf_out;
+            return HE_UNSUPPORTED;
+        }
+    }
+
 public:
     ~Program() {
         if (size || pool_arena) {
             runtime.activate();
             runtime.sync();
             for (size_t i = 0; i < size; ++i) {
-                if (slot_dedicated[i] && slots[i].data) {
+                if (slot_dedicated[i] && !slot_aliased[i] && slots[i].data) {
                     free_slot_storage(slots[i].data, slot_is_bytes[i]);
                 }
             }
@@ -1211,7 +1756,34 @@ public:
             comm_unique_id, comm_init_rank, comm_destroy,
             collective_allreduce, collective_broadcast, collective_allgather,
             collective_reduce_scatter, collective_alltoall,
-            collective_p2p_send, collective_p2p_recv
+            collective_p2p_send, collective_p2p_recv,
+            detail::has_stream_ops<Runtime>::value ? &stream_create : nullptr,
+            detail::has_stream_ops<Runtime>::value ? &stream_destroy : nullptr,
+            detail::has_stream_ops<Runtime>::value ? &stream_sync : nullptr,
+            detail::has_stream_ops<Runtime>::value ? &event_create : nullptr,
+            detail::has_stream_ops<Runtime>::value ? &event_destroy : nullptr,
+            detail::has_stream_ops<Runtime>::value ? &event_record : nullptr,
+            detail::has_stream_ops<Runtime>::value ? &event_wait : nullptr,
+            detail::has_async_exec<Runtime>::value ? &forward_async : nullptr,
+            detail::has_async_exec<Runtime>::value ? &train_async : nullptr,
+            detail::has_async_exec<Runtime>::value ? &write_async : nullptr,
+            detail::has_async_exec<Runtime>::value ? &read_async : nullptr,
+            detail::has_collective_async<Runtime>::value ? &collective_wait : nullptr,
+            detail::has_collective_async<Runtime>::value ? &collective_poll : nullptr,
+            detail::has_device_bufs<Runtime>::value ? &buf_alloc : nullptr,
+            detail::has_device_bufs<Runtime>::value ? &buf_free : nullptr,
+            detail::has_device_bufs<Runtime>::value ? &buf_write : nullptr,
+            detail::has_device_bufs<Runtime>::value ? &buf_read : nullptr,
+            detail::has_device_bufs<Runtime>::value ? &buf_copy_d2d : nullptr,
+            detail::has_device_bufs<Runtime>::value ? &exec_eager_op : nullptr,
+            detail::has_slot_d2d<Runtime>::value ? &slot_copy_d2d : nullptr,
+            detail::has_device_bufs<Runtime>::value ? &slot_alias_buf : nullptr,
+            detail::has_interop_ops<Runtime>::value ? &host_alloc_pinned : nullptr,
+            detail::has_interop_ops<Runtime>::value ? &host_free_pinned : nullptr,
+            detail::has_interop_ops<Runtime>::value ? &dlpack_export : nullptr,
+            detail::has_interop_ops<Runtime>::value ? &dlpack_import : nullptr,
+            detail::has_interop_ops<Runtime>::value ? &ipc_export_handle : nullptr,
+            detail::has_interop_ops<Runtime>::value ? &ipc_import_handle : nullptr
         };
         return &table;
     }

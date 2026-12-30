@@ -5,13 +5,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Shared-library symbol export annotation for `heme_backend_v1` and plugin entrypoints.
+#ifndef HEME_API_EXPORT
+#ifdef _WIN32
+#define HEME_API_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define HEME_API_EXPORT __attribute__((visibility("default")))
+#else
+#define HEME_API_EXPORT
+#endif
+#endif
+
 // Versioned boundary between Blood's small C loader and the native runtime.
 // Dimensions, strides and counts are in elements, never bytes (except explicit `*_bytes` / `*_typed` APIs).
 enum {
     HEME_ABI = 4,
     HEME_RANK = 16,
     HEME_DEVICE_NAME_LEN = 128,
-    HEME_COMM_ID_MAX = 128
+    HEME_COMM_ID_MAX = 128,
+    HEME_IPC_HANDLE_SIZE = 64
 };
 
 enum HemeStatus {
@@ -43,7 +55,13 @@ enum HemeDType {
     // - Q8_0:   34 bytes/block = f16 scale (2B LE) + 32 int8 weights.
     HE_DTYPE_Q4_NF4 = 10,
     HE_DTYPE_Q4_0 = 11,
-    HE_DTYPE_Q8_0 = 12
+    HE_DTYPE_Q8_0 = 12,
+    // Extended scalar numeric dtypes (ABI v4 trailing additions):
+    HE_DTYPE_F64 = 13,
+    HE_DTYPE_I16 = 14,
+    HE_DTYPE_U16 = 15,
+    HE_DTYPE_U32 = 16,
+    HE_DTYPE_U64 = 17
 };
 
 enum HemeMathMode {
@@ -60,7 +78,10 @@ enum HemeDeviceKind {
     HE_KIND_ROCM = 2,
     HE_KIND_METAL = 3,
     HE_KIND_VULKAN = 4,
-    HE_KIND_REFERENCE = 5
+    HE_KIND_REFERENCE = 5,
+    HE_KIND_WEBGPU = 6,
+    HE_KIND_OPENCL = 7,
+    HE_KIND_CPU = 8
 };
 
 enum HemePadMode {
@@ -159,13 +180,14 @@ enum HemeOp {
     HE_INDEX_ADD = 83,
     HE_TOPK_INDICES = 84,
 
-    // ABI v4: Native dtype casts, quantized/3D/MoE/PagedAttn compute, and custom kernels
+    // ABI v4: Native dtype casts, quantized/3D/MoE/PagedAttn/VarlenAttn compute, and custom kernels
     HE_CAST = 90,
     HE_QMATMUL = 91,
     HE_CONV3D = 92,
     HE_GROUPED_GEMM = 93,
     HE_PAGED_ATTN = 94,
-    HE_CUSTOM = 95
+    HE_CUSTOM = 95,
+    HE_OP_FLASH_ATTN_VARLEN = 96
 };
 
 typedef struct {
@@ -269,6 +291,45 @@ typedef struct {
                                uint64_t send_slot, uint64_t recv_slot);
     int (*collective_p2p_send)(void *comm, void *context, uint64_t slot, int32_t peer_rank);
     int (*collective_p2p_recv)(void *comm, void *context, uint64_t slot, int32_t peer_rank);
+    // --- ABI v4 optional trailing extensions (NULL => bridge returns HE_UNSUPPORTED) ---
+    // Async execution, streams, events, and non-blocking collective synchronization
+    int (*stream_create)(void *context, void **stream_out);
+    int (*stream_destroy)(void *context, void *stream);
+    int (*stream_sync)(void *context, void *stream);
+    int (*event_create)(void *context, void **event_out);
+    int (*event_destroy)(void *context, void *event);
+    int (*event_record)(void *context, void *event, void *stream);
+    int (*event_wait)(void *context, void *stream, void *event);
+    int (*forward_async)(void *context, uint64_t count, void *stream);
+    int (*train_async)(void *context, uint64_t objective, void *stream, float *loss_out);
+    int (*write_async)(void *context, uint64_t slot, const uint8_t *data, size_t byte_len,
+                       void *stream);
+    int (*read_async)(void *context, uint64_t slot, uint8_t *data, size_t byte_len,
+                      void *stream);
+    int (*collective_wait)(void *comm, void *context, void *stream);
+    int (*collective_poll)(void *comm, void *context, int32_t *done_out);
+    // Persistent device buffers & single-op eager dispatch (device-resident GpuTensor/GpuTape)
+    int (*buf_alloc)(int32_t device, uint64_t count, uint32_t dtype, void **buf_out);
+    void (*buf_free)(void *buf);
+    int (*buf_write)(void *buf, const uint8_t *data, size_t byte_len);
+    int (*buf_read)(void *buf, uint8_t *data, size_t byte_len);
+    int (*buf_copy_d2d)(void *dst_buf, uint64_t dst_byte_off,
+                        void *src_buf, uint64_t src_byte_off, size_t byte_len);
+    int (*exec_eager_op)(int32_t device, const HemeSpec *spec,
+                         void *const *in_bufs, size_t in_count,
+                         void *out_buf, uint32_t math_mode);
+    // Zero-host-copy device-to-device slot transfers & shared-buffer aliasing
+    int (*slot_copy_d2d)(void *dst_ctx, uint64_t dst_slot, void *src_ctx, uint64_t src_slot);
+    int (*slot_alias_buf)(void *context, uint64_t slot, void *buf);
+    // Pinned host memory, DLPack v1.0 interop, and IPC memory handles
+    int (*host_alloc_pinned)(int32_t device, size_t byte_len, void **ptr_out);
+    int (*host_free_pinned)(void *ptr);
+    int (*dlpack_export)(void *buf, const int64_t *shape, int32_t ndim, void **dl_managed_out);
+    int (*dlpack_import)(int32_t device, void *dl_managed, void **buf_out,
+                         uint64_t *count_out, uint32_t *dtype_out);
+    int (*ipc_export_handle)(void *buf, uint8_t *handle_out, size_t *len_inout);
+    int (*ipc_import_handle)(int32_t device, const uint8_t *handle, size_t len,
+                             uint64_t count, uint32_t dtype, void **buf_out);
 } HemeApi;
 
 typedef const HemeApi *(*HemeEntry)(void);

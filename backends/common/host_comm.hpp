@@ -19,23 +19,37 @@
 namespace heme {
 
 inline double host_read_elem_f64(const void *buf, uint32_t dtype, uint64_t idx) {
-    if (dtype == HE_DTYPE_I64) {
-        return static_cast<double>(static_cast<const int64_t *>(buf)[idx]);
-    }
-    if (dtype == HE_DTYPE_I32) {
-        return static_cast<double>(static_cast<const int32_t *>(buf)[idx]);
-    }
-    return static_cast<double>(load_scalar_as_f32(buf, dtype, idx));
+    return load_scalar_as_f64(buf, dtype, idx);
 }
 
 inline void host_write_elem_f64(void *buf, uint32_t dtype, uint64_t idx, double v) {
     if (dtype == HE_DTYPE_I64) {
         static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(std::llround(v));
+    } else if (dtype == HE_DTYPE_U64) {
+        static_cast<uint64_t *>(buf)[idx] = static_cast<uint64_t>(std::llround(v));
     } else if (dtype == HE_DTYPE_I32) {
         static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(std::llround(v));
+    } else if (dtype == HE_DTYPE_U32) {
+        static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(std::llround(v));
+    } else if (dtype == HE_DTYPE_I16) {
+        static_cast<int16_t *>(buf)[idx] = static_cast<int16_t>(std::llround(v));
+    } else if (dtype == HE_DTYPE_U16) {
+        static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(std::llround(v));
     } else {
-        store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v));
+        store_f64_as_scalar(buf, dtype, idx, v);
     }
+}
+
+inline int64_t host_reduce_step_i64(int64_t acc, int64_t v, uint32_t reduce_op) {
+    if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) {
+        return static_cast<int64_t>(static_cast<uint64_t>(acc) + static_cast<uint64_t>(v));
+    }
+    return reduce_op == HE_REDUCE_OP_MAX ? (v > acc ? v : acc) : (v < acc ? v : acc);
+}
+
+inline uint64_t host_reduce_step_u64(uint64_t acc, uint64_t v, uint32_t reduce_op) {
+    if (reduce_op == HE_REDUCE_OP_SUM || reduce_op == HE_REDUCE_OP_MEAN) return acc + v;
+    return reduce_op == HE_REDUCE_OP_MAX ? (v > acc ? v : acc) : (v < acc ? v : acc);
 }
 
 inline double host_reduce_step(double acc, double v, uint32_t reduce_op) {
@@ -138,6 +152,34 @@ inline int host_reduce_in_place(void *const *bufs, size_t world_size, uint64_t c
         for (size_t r = 1; r < world_size; ++r) {
             std::memcpy(bufs[r], dst0, bytes);
         }
+        return HE_OK;
+    }
+    if (dtype == HE_DTYPE_I64) {
+        auto *dst0 = static_cast<int64_t *>(bufs[0]);
+        for (uint64_t k = 0; k < count; ++k) {
+            int64_t acc = dst0[k];
+            for (size_t r = 1; r < world_size; ++r) {
+                acc = host_reduce_step_i64(acc, static_cast<const int64_t *>(bufs[r])[k], reduce_op);
+            }
+            if (reduce_op == HE_REDUCE_OP_MEAN) acc /= static_cast<int64_t>(world_size);
+            dst0[k] = acc;
+        }
+        const size_t bytes = static_cast<size_t>(count) * sizeof(int64_t);
+        for (size_t r = 1; r < world_size; ++r) std::memcpy(bufs[r], dst0, bytes);
+        return HE_OK;
+    }
+    if (dtype == HE_DTYPE_U64) {
+        auto *dst0 = static_cast<uint64_t *>(bufs[0]);
+        for (uint64_t k = 0; k < count; ++k) {
+            uint64_t acc = dst0[k];
+            for (size_t r = 1; r < world_size; ++r) {
+                acc = host_reduce_step_u64(acc, static_cast<const uint64_t *>(bufs[r])[k], reduce_op);
+            }
+            if (reduce_op == HE_REDUCE_OP_MEAN) acc /= static_cast<uint64_t>(world_size);
+            dst0[k] = acc;
+        }
+        const size_t bytes = static_cast<size_t>(count) * sizeof(uint64_t);
+        for (size_t r = 1; r < world_size; ++r) std::memcpy(bufs[r], dst0, bytes);
         return HE_OK;
     }
     const double inv_world = 1.0 / static_cast<double>(world_size);

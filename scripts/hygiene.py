@@ -93,7 +93,7 @@ def check_abi_parity() -> None:
 
     c_enums = dict(
         re.findall(
-            r"\b(HEME_ABI|HEME_RANK|HEME_DEVICE_NAME_LEN|HEME_COMM_ID_MAX|HE_[A-Z0-9_]+)\s*=\s*(-?\d+)",
+            r"\b(HEME_ABI|HEME_RANK|HEME_DEVICE_NAME_LEN|HEME_COMM_ID_MAX|HEME_IPC_HANDLE_SIZE|HE_[A-Z0-9_]+)\s*=\s*(-?\d+)",
             api_h,
         )
     )
@@ -108,10 +108,15 @@ def check_abi_parity() -> None:
             cname = "HEME_DEVICE_NAME_LEN"
         elif bname == "COMM_ID_MAX":
             cname = "HEME_COMM_ID_MAX"
+        elif bname == "IPC_HANDLE_SIZE":
+            cname = "HEME_IPC_HANDLE_SIZE"
         elif bname.startswith("STATUS_"):
             cname = "HE_" + bname[len("STATUS_"):]
-        elif bname.startswith(("OP_", "DTYPE_", "MATH_", "KIND_", "PAD_", "REDUCE_OP_", "QUANT_")):
-            cname = "HE_" + (bname[len("OP_"):] if bname.startswith("OP_") else bname)
+        elif bname.startswith("OP_"):
+            cand = "HE_" + bname[len("OP_"):]
+            cname = cand if cand in c_enums else ("HE_" + bname)
+        elif bname.startswith(("DTYPE_", "MATH_", "KIND_", "PAD_", "REDUCE_OP_", "QUANT_")):
+            cname = "HE_" + bname
         else:
             raise AssertionError(f"unexpected Blood ABI constant: {bname}")
         assert cname in c_enums, f"missing {cname} in cuda/api.h"
