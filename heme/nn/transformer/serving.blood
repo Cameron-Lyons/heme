@@ -300,6 +300,33 @@ priv fn srv_parse_kv_dims(
     fail .IncompatibleShapes
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn srv_copy_block_simd(mut pool: [f32], src_base: u64, dst_base: u64, len: u64) {
+    assert src_base + len <= pool.len() && dst_base + len <= pool.len()
+    let i: u64 = 0
+    while i + 32 <= len {
+        let v0 = std.simd.f32x8.load_slice(pool, src_base + i)
+        let v1 = std.simd.f32x8.load_slice(pool, src_base + i + 8)
+        let v2 = std.simd.f32x8.load_slice(pool, src_base + i + 16)
+        let v3 = std.simd.f32x8.load_slice(pool, src_base + i + 24)
+        std.simd.f32x8.store_slice(v0, mut pool, dst_base + i)
+        std.simd.f32x8.store_slice(v1, mut pool, dst_base + i + 8)
+        std.simd.f32x8.store_slice(v2, mut pool, dst_base + i + 16)
+        std.simd.f32x8.store_slice(v3, mut pool, dst_base + i + 24)
+        i += 32
+    }
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(pool, src_base + i)
+        std.simd.f32x8.store_slice(v, mut pool, dst_base + i)
+        i += 8
+    }
+    while i < len {
+        pool[dst_base + i] = pool[src_base + i]
+        i += 1
+    }
+}
+
 /// Appends new key/value tokens (`[1, num_kv_heads, add_len, head_dim]` or
 /// `[num_kv_heads, add_len, head_dim]`) into `seq_id`'s paged KV blocks, allocating new
 /// physical blocks on demand and performing copy-on-write if writing into a shared block.
@@ -315,8 +342,7 @@ pub fn PagedKvCache.append_tokens(
     let add_len = srv_parse_kv_dims(ks, cache.num_kv_heads, cache.head_dim)?
     let k_src = new_k.data()
     let v_src = new_v.data()
-    for v in k_src { if !v.is_finite() { fail .NonFinite } }
-    for v in v_src { if !v.is_finite() { fail .NonFinite } }
+    if !all_finite_simd(k_src) || !all_finite_simd(v_src) { fail .NonFinite }
 
     let needed = cache.blocks_needed_for_append(seq_id, add_len)?
     if needed > cache.free_blocks.len() {
@@ -326,15 +352,21 @@ pub fn PagedKvCache.append_tokens(
     let .Some(bt) = cache.tables.remove(seq_id) else {
         fail .OutOfBounds { axis: 0, index: seq_id }
     }
-    let token_stride = cache.num_kv_heads * cache.head_dim
-    let block_elems = cache.block_size * token_stride
-    let src_h_stride = add_len * cache.head_dim
+    let bsz = cache.block_size
+    let head_dim = cache.head_dim
+    let num_kv_heads = cache.num_kv_heads
+    let token_stride = num_kv_heads * head_dim
+    let block_elems = bsz * token_stride
+    let src_h_stride = add_len * head_dim
 
+    let lb = bt.seq_len / bsz
+    let blk_off = bt.seq_len % bsz
+    let cur_pb: u64 = 0
+    let have_pb = false
     for t in 0..add_len {
-        let pos = bt.seq_len + t
-        let lb = pos / cache.block_size
-        let blk_off = pos % cache.block_size
-        let pb: u64 = if lb == bt.blocks.len() {
+        let pb: u64 = if have_pb && blk_off != 0 {
+            cur_pb
+        } else if lb == bt.blocks.len() {
             let fresh = srv_alloc_phys_block(mut cache)?
             bt.blocks.push(fresh)
             fresh
@@ -344,10 +376,8 @@ pub fn PagedKvCache.append_tokens(
                 let copy_pb = srv_alloc_phys_block(mut cache)?
                 let src_base = existing * block_elems
                 let dst_base = copy_pb * block_elems
-                for i in 0..block_elems {
-                    cache.k_pool[dst_base + i] = cache.k_pool[src_base + i]
-                    cache.v_pool[dst_base + i] = cache.v_pool[src_base + i]
-                }
+                srv_copy_block_simd(mut cache.k_pool.view_of_mut(), src_base, dst_base, block_elems)
+                srv_copy_block_simd(mut cache.v_pool.view_of_mut(), src_base, dst_base, block_elems)
                 cache.refcounts[existing] -= 1
                 bt.blocks[lb] = copy_pb
                 cache.cow_copies += 1
@@ -356,18 +386,777 @@ pub fn PagedKvCache.append_tokens(
                 existing
             }
         }
-        let slot_base = (pb * cache.block_size + blk_off) * token_stride
-        for h in 0..cache.num_kv_heads {
-            let dst_h = slot_base + h * cache.head_dim
-            let src_h = h * src_h_stride + t * cache.head_dim
-            for d in 0..cache.head_dim {
-                cache.k_pool[dst_h + d] = k_src[src_h + d]
-                cache.v_pool[dst_h + d] = v_src[src_h + d]
-            }
+        cur_pb = pb
+        have_pb = true
+        let slot_base = (pb * bsz + blk_off) * token_stride
+        let k_pool_mut = cache.k_pool.view_of_mut()
+        let v_pool_mut = cache.v_pool.view_of_mut()
+        for h in 0..num_kv_heads {
+            let dst_h = slot_base + h * head_dim
+            let src_h = h * src_h_stride + t * head_dim
+            let _ = std.slice.copy_from(
+                mut k_pool_mut[dst_h..dst_h + head_dim],
+                k_src[src_h..src_h + head_dim],
+            )
+            let _ = std.slice.copy_from(
+                mut v_pool_mut[dst_h..dst_h + head_dim],
+                v_src[src_h..src_h + head_dim],
+            )
+        }
+        blk_off += 1
+        if blk_off == bsz {
+            blk_off = 0
+            lb += 1
         }
     }
     bt.seq_len += add_len
     cache.tables.insert(seq_id, move bt)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn srv_rescale_acc(mut o: [f32], alpha: f32) {
+    let n = o.len()
+    assert n <= MAX_SIMD_LEN
+    if alpha == 0.0 {
+        std.slice.fill(mut o, 0.0)
+        return
+    }
+    let av = std.simd.f32x8.splat(alpha)
+    let d: u64 = 0
+    while d + 32 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(o, d) * av, mut o, d)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(o, d + 8) * av, mut o, d + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(o, d + 16) * av, mut o, d + 16)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(o, d + 24) * av, mut o, d + 24)
+        d += 32
+    }
+    while d + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(o, d) * av, mut o, d)
+        d += 8
+    }
+    while d < n {
+        o[d] *= alpha
+        d += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn srv_axpy_f32x8(mut o: [f32], v: [f32], p: f32) {
+    let n = o.len()
+    assert n <= MAX_SIMD_LEN && v.len() == n
+    let pv = std.simd.f32x8.splat(p)
+    let d: u64 = 0
+    while d + 32 <= n {
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(pv, std.simd.f32x8.load_slice(v, d), std.simd.f32x8.load_slice(o, d)),
+            mut o, d,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(
+                pv,
+                std.simd.f32x8.load_slice(v, d + 8),
+                std.simd.f32x8.load_slice(o, d + 8),
+            ),
+            mut o, d + 8,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(
+                pv,
+                std.simd.f32x8.load_slice(v, d + 16),
+                std.simd.f32x8.load_slice(o, d + 16),
+            ),
+            mut o, d + 16,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(
+                pv,
+                std.simd.f32x8.load_slice(v, d + 24),
+                std.simd.f32x8.load_slice(o, d + 24),
+            ),
+            mut o, d + 24,
+        )
+        d += 32
+    }
+    while d + 8 <= n {
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(pv, std.simd.f32x8.load_slice(v, d), std.simd.f32x8.load_slice(o, d)),
+            mut o, d,
+        )
+        d += 8
+    }
+    while d < n {
+        o[d] = std.f32.fma(p, v[d], o[d])
+        d += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn srv_dot4_f32x8(
+    q0: [f32],
+    q1: [f32],
+    q2: [f32],
+    q3: [f32],
+    k: [f32],
+) -> (f32, f32, f32, f32) {
+    let n = k.len()
+    assert n <= MAX_SIMD_LEN && q0.len() == n && q1.len() == n && q2.len() == n && q3.len() == n
+    let z = std.simd.f32x8.splat(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let b0 = z
+    let b1 = z
+    let b2 = z
+    let b3 = z
+    let d: u64 = 0
+    while d + 16 <= n {
+        let kv0 = std.simd.f32x8.load_slice(k, d)
+        let kv1 = std.simd.f32x8.load_slice(k, d + 8)
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q0, d), kv0, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q1, d), kv0, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q2, d), kv0, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q3, d), kv0, a3)
+        b0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q0, d + 8), kv1, b0)
+        b1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q1, d + 8), kv1, b1)
+        b2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q2, d + 8), kv1, b2)
+        b3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q3, d + 8), kv1, b3)
+        d += 16
+    }
+    a0 = a0 + b0
+    a1 = a1 + b1
+    a2 = a2 + b2
+    a3 = a3 + b3
+    while d + 8 <= n {
+        let kv = std.simd.f32x8.load_slice(k, d)
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q0, d), kv, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q1, d), kv, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q2, d), kv, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q3, d), kv, a3)
+        d += 8
+    }
+    let s0 = std.simd.f32x8.reduce_add(a0)
+    let s1 = std.simd.f32x8.reduce_add(a1)
+    let s2 = std.simd.f32x8.reduce_add(a2)
+    let s3 = std.simd.f32x8.reduce_add(a3)
+    while d < n {
+        let kv = k[d]
+        s0 = std.f32.fma(q0[d], kv, s0)
+        s1 = std.f32.fma(q1[d], kv, s1)
+        s2 = std.f32.fma(q2[d], kv, s2)
+        s3 = std.f32.fma(q3[d], kv, s3)
+        d += 1
+    }
+    (s0, s1, s2, s3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn srv_axpy4_f32x8(
+    mut o_all: [f32],
+    head_dim: u64,
+    v: [f32],
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+) {
+    assert head_dim <= MAX_SIMD_LEN / 4 && v.len() == head_dim && o_all.len() >= 4 * head_dim
+    let pv0 = std.simd.f32x8.splat(p0)
+    let pv1 = std.simd.f32x8.splat(p1)
+    let pv2 = std.simd.f32x8.splat(p2)
+    let pv3 = std.simd.f32x8.splat(p3)
+    let b1 = head_dim
+    let b2 = head_dim * 2
+    let b3 = head_dim * 3
+    let d: u64 = 0
+    while d + 8 <= head_dim {
+        let vv = std.simd.f32x8.load_slice(v, d)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(pv0, vv, std.simd.f32x8.load_slice(o_all, d)),
+            mut o_all, d,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(pv1, vv, std.simd.f32x8.load_slice(o_all, b1 + d)),
+            mut o_all, b1 + d,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(pv2, vv, std.simd.f32x8.load_slice(o_all, b2 + d)),
+            mut o_all, b2 + d,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(pv3, vv, std.simd.f32x8.load_slice(o_all, b3 + d)),
+            mut o_all, b3 + d,
+        )
+        d += 8
+    }
+    while d < head_dim {
+        let vv = v[d]
+        o_all[d] = std.f32.fma(p0, vv, o_all[d])
+        o_all[b1 + d] = std.f32.fma(p1, vv, o_all[b1 + d])
+        o_all[b2 + d] = std.f32.fma(p2, vv, o_all[b2 + d])
+        o_all[b3 + d] = std.f32.fma(p3, vv, o_all[b3 + d])
+        d += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn srv_chunk_online_softmax(
+    mut sc: [f32],
+    cnt: u64,
+    mut m_cur: f32,
+    mut l_cur: f64,
+) -> f32 {
+    assert cnt <= sc.len() && cnt > 0
+    let peak = sc[0]
+    let v8 = cnt / 8
+    let v8_end = v8 * 8
+    if v8 > 0 {
+        let mv = std.simd.f32x8.load_slice(sc, 0)
+        for q in 1..v8 {
+            mv = std.simd.f32x8.max(mv, std.simd.f32x8.load_slice(sc, q * 8))
+        }
+        peak = std.simd.f32x8.reduce_max(mv)
+        for c in v8_end..cnt {
+            if sc[c] > peak { peak = sc[c] }
+        }
+    } else {
+        for c in 1..cnt {
+            if sc[c] > peak { peak = sc[c] }
+        }
+    }
+    if !peak.is_finite() {
+        std.slice.fill(mut sc[0..cnt], 0.0)
+        return 1.0
+    }
+    let m_old = m_cur
+    let m_new = if m_old > peak { m_old } else { peak }
+    let alpha: f32 = if m_old.is_finite() {
+        if m_new == m_old { 1.0 } else { (m_old - m_new).exp() }
+    } else {
+        0.0
+    }
+    m_cur = m_new
+    let pv = std.simd.f32x8.splat(m_new)
+    let esum_v = std.simd.f32x8.splat(0.0)
+    for q in 0..v8 {
+        let c = q * 8
+        let ev = exp_nonpos_f32x8(std.simd.f32x8.load_slice(sc, c) - pv)
+        std.simd.f32x8.store_slice(ev, mut sc, c)
+        esum_v = esum_v + ev
+    }
+    let ea = esum_v.to_array()
+    let chunk_l: f64 = (ea[0].to_f64() + ea[1].to_f64())
+        + (ea[2].to_f64() + ea[3].to_f64())
+        + (ea[4].to_f64() + ea[5].to_f64())
+        + (ea[6].to_f64() + ea[7].to_f64())
+    for c in v8_end..cnt {
+        let d = sc[c] - m_new
+        let e: f32 = if d <= -87.33654475 { 0.0 } else { d.exp() }
+        sc[c] = e
+        chunk_l += e.to_f64()
+    }
+    l_cur = l_cur * alpha.to_f64() + chunk_l
+    alpha
+}
+
+@inline(always)
+priv fn srv_active_kv(kv_len: u64, offset: u64, qr: u64, causal: bool) -> u64 {
+    if !causal {
+        kv_len
+    } else if offset >= kv_len || qr >= kv_len - offset {
+        kv_len
+    } else {
+        offset + qr + 1
+    }
+}
+
+// GEMM-tiled FlashPagedAttention for multi-query / GQA groups (`group_size * q_len >= 12`):
+// gathers contiguous K/V tiles (`BK = 64`) ONCE per KV head and scores ALL `group_size * q_len`
+// queries sharing that KV head with `dense_product_nt` + online softmax + `dense_product`!
+@inline(never)
+@overflow(wrap)
+priv fn srv_paged_attn_gqa_gemm(
+    q_data: [f32],
+    kp: [f32],
+    vp: [f32],
+    blocks: [u64],
+    mut out: [f32],
+    num_kv_heads: u64,
+    group_size: u64,
+    q_len: u64,
+    kv_len: u64,
+    head_dim: u64,
+    block_size: u64,
+    token_stride: u64,
+    offset: u64,
+    causal: bool,
+) fails { Error } {
+    let inv_sqrt_d = (1.0 / head_dim.to_f64().sqrt()).to_f32()
+    let blk_elem_stride = block_size * token_stride
+    let group_rows = group_size * q_len
+    let bk_step: u64 = 64
+    let max_kv = srv_active_kv(kv_len, offset, q_len - 1, causal)
+    if srv_active_kv(kv_len, offset, 0, causal) == 0 { fail .NonFinite }
+
+    let k_tile = Vec.filled(bk_step * head_dim, 0.0f32)
+    let v_tile = Vec.filled(bk_step * head_dim, 0.0f32)
+    let s_tile = Vec.filled(group_rows * bk_step, 0.0f32)
+    let o_buf = Vec.filled(group_rows * head_dim, 0.0f32)
+    let pv_buf = Vec.filled(group_rows * head_dim, 0.0f32)
+    let row_m = Vec.filled(group_rows, std.f32.NEG_INFINITY)
+    let row_l = Vec.filled(group_rows, 0.0f64)
+    let row_alpha = Vec.filled(group_rows, 1.0f32)
+    let empty_b: [f32; 0] = []
+
+    for kvh in 0..num_kv_heads {
+        let kvh_off = kvh * head_dim
+        let q_grp_base = kvh * group_rows * head_dim
+        let q_grp = q_data[q_grp_base..q_grp_base + group_rows * head_dim]
+        for r in 0..group_rows {
+            row_m[r] = std.f32.NEG_INFINITY
+            row_l[r] = 0.0
+        }
+
+        let k0: u64 = 0
+        let lb: u64 = 0
+        let bo: u64 = 0
+        let first_tile = true
+        while k0 < max_kv {
+            let bk = std.num.min(bk_step, max_kv - k0)
+            // Gather `bk` paged K/V tokens into contiguous L1/L2 tiles ONCE for all `group_rows`!
+            let kt_m = k_tile.view_of_mut()
+            let vt_m = v_tile.view_of_mut()
+            let gathered: u64 = 0
+            while gathered < bk {
+                let take = std.num.min(bk - gathered, block_size - bo)
+                let blk_base = blocks[lb] * blk_elem_stride + kvh_off
+                for t in 0..take {
+                    let src_off = blk_base + (bo + t) * token_stride
+                    let dst_off = (gathered + t) * head_dim
+                    let _ = std.slice.copy_from(
+                        mut kt_m[dst_off..dst_off + head_dim],
+                        kp[src_off..src_off + head_dim],
+                    )
+                    let _ = std.slice.copy_from(
+                        mut vt_m[dst_off..dst_off + head_dim],
+                        vp[src_off..src_off + head_dim],
+                    )
+                }
+                gathered += take
+                bo += take
+                if bo == block_size {
+                    bo = 0
+                    lb += 1
+                }
+            }
+
+            let s_len = group_rows * bk
+            let sm = s_tile.view_of_mut()
+            if bk >= 8 {
+                dense_product_nt(
+                    q_grp, k_tile[0..bk * head_dim], mut sm[0..s_len], group_rows, bk, head_dim,
+                )
+            } else {
+                sdpa_scores_nt_small(
+                    q_grp, k_tile[0..bk * head_dim], mut sm[0..s_len], group_rows, bk, head_dim,
+                )
+            }
+
+            for r in 0..group_rows {
+                let qr = r % q_len
+                let active_kv = srv_active_kv(kv_len, offset, qr, causal)
+                let valid_cols: u64 = if k0 >= active_kv {
+                    0
+                } else {
+                    std.num.min(bk, active_kv - k0)
+                }
+                let mr = row_m[r]
+                let lr = row_l[r]
+                row_alpha[r] = sdpa_online_softmax_row(
+                    mut sm[r * bk..(r + 1) * bk],
+                    inv_sqrt_d,
+                    valid_cols,
+                    false,
+                    empty_b,
+                    0,
+                    0,
+                    k0,
+                    mut mr,
+                    mut lr,
+                )
+                row_m[r] = mr
+                row_l[r] = lr
+            }
+
+            if first_tile {
+                eager_gemm_dispatch(
+                    s_tile[0..s_len],
+                    v_tile[0..bk * head_dim],
+                    mut o_buf[0..group_rows * head_dim],
+                    group_rows,
+                    head_dim,
+                    bk,
+                )
+                first_tile = false
+            } else {
+                eager_gemm_dispatch(
+                    s_tile[0..s_len],
+                    v_tile[0..bk * head_dim],
+                    mut pv_buf[0..group_rows * head_dim],
+                    group_rows,
+                    head_dim,
+                    bk,
+                )
+                let om = o_buf.view_of_mut()
+                let pv_v = pv_buf.view_of()
+                for r in 0..group_rows {
+                    let rb = r * head_dim
+                    sdpa_accum_o_row(
+                        mut om[rb..rb + head_dim],
+                        pv_v[rb..rb + head_dim],
+                        row_alpha[r],
+                    )
+                }
+            }
+            k0 += bk
+        }
+
+        for r in 0..group_rows {
+            if !row_m[r].is_finite() { fail .NonFinite }
+            let rb = r * head_dim
+            let dst_off = q_grp_base + rb
+            sdpa_store_norm_row(
+                o_buf[rb..rb + head_dim],
+                mut out[dst_off..dst_off + head_dim],
+                (1.0 / row_l[r]).to_f32(),
+            )
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn srv_paged_attn_simd_with_buf(
+    q_data: [f32],
+    kp: [f32],
+    vp: [f32],
+    blocks: [u64],
+    mut out: [f32],
+    mut o_buf: [f32],
+    num_q_heads: u64,
+    group_size: u64,
+    q_len: u64,
+    kv_len: u64,
+    head_dim: u64,
+    block_size: u64,
+    token_stride: u64,
+    offset: u64,
+    causal: bool,
+) fails { Error } {
+    assert q_data.len() == num_q_heads * q_len * head_dim
+    assert out.len() == q_data.len()
+    assert o_buf.len() >= head_dim * 4
+    let inv_sqrt_d = (1.0 / head_dim.to_f64().sqrt()).to_f32()
+    let blk_elem_stride = block_size * token_stride
+    let num_kv_heads = num_q_heads / group_size
+    let sc0: [f32; 32] = [0.0; 32]
+    let sc1: [f32; 32] = [0.0; 32]
+    let sc2: [f32; 32] = [0.0; 32]
+    let sc3: [f32; 32] = [0.0; 32]
+
+    // GQA decode fast path (`q_len == 1 && group_size >= 4`): batch 4 Q heads sharing one KV head!
+    if q_len == 1 && group_size >= 4 {
+        let active_kv = srv_active_kv(kv_len, offset, 0, causal)
+        if active_kv == 0 { fail .NonFinite }
+        let num_blks = (active_kv + block_size - 1) / block_size
+        for kvh in 0..num_kv_heads {
+            let kvh_off = kvh * head_dim
+            let qh_start = kvh * group_size
+            let qh_end = qh_start + group_size
+            let qh = qh_start
+            while qh + 4 <= qh_end {
+                let q0_off = qh * head_dim
+                let q1_off = q0_off + head_dim
+                let q2_off = q1_off + head_dim
+                let q3_off = q2_off + head_dim
+                let q0s = q_data[q0_off..q0_off + head_dim]
+                let q1s = q_data[q1_off..q1_off + head_dim]
+                let q2s = q_data[q2_off..q2_off + head_dim]
+                let q3s = q_data[q3_off..q3_off + head_dim]
+                let m0 = std.f32.NEG_INFINITY
+                let m1 = std.f32.NEG_INFINITY
+                let m2 = std.f32.NEG_INFINITY
+                let m3 = std.f32.NEG_INFINITY
+                let l0: f64 = 0.0
+                let l1: f64 = 0.0
+                let l2: f64 = 0.0
+                let l3: f64 = 0.0
+                std.slice.fill(mut o_buf[0..head_dim * 4], 0.0)
+                let kt_base: u64 = 0
+                for lb in 0..num_blks {
+                    let blk_tokens = std.num.min(block_size, active_kv - kt_base)
+                    let blk_base = blocks[lb] * blk_elem_stride + kvh_off
+                    let bo0: u64 = 0
+                    while bo0 < blk_tokens {
+                        let cnt = std.num.min(16, blk_tokens - bo0)
+                        for c in 0..cnt {
+                            let k_off = blk_base + (bo0 + c) * token_stride
+                            let (d0, d1, d2, d3) = srv_dot4_f32x8(
+                                q0s, q1s, q2s, q3s, kp[k_off..k_off + head_dim],
+                            )
+                            sc0[c] = d0 * inv_sqrt_d
+                            sc1[c] = d1 * inv_sqrt_d
+                            sc2[c] = d2 * inv_sqrt_d
+                            sc3[c] = d3 * inv_sqrt_d
+                        }
+                        let al0 = srv_chunk_online_softmax(mut sc0[0..cnt], cnt, mut m0, mut l0)
+                        let al1 = srv_chunk_online_softmax(mut sc1[0..cnt], cnt, mut m1, mut l1)
+                        let al2 = srv_chunk_online_softmax(mut sc2[0..cnt], cnt, mut m2, mut l2)
+                        let al3 = srv_chunk_online_softmax(mut sc3[0..cnt], cnt, mut m3, mut l3)
+                        if al0 != 1.0 { srv_rescale_acc(mut o_buf[0..head_dim], al0) }
+                        if al1 != 1.0 { srv_rescale_acc(mut o_buf[head_dim..head_dim * 2], al1) }
+                        if al2 != 1.0 { srv_rescale_acc(mut o_buf[head_dim * 2..head_dim * 3], al2) }
+                        if al3 != 1.0 { srv_rescale_acc(mut o_buf[head_dim * 3..head_dim * 4], al3) }
+                        for c in 0..cnt {
+                            let v_off = blk_base + (bo0 + c) * token_stride
+                            srv_axpy4_f32x8(
+                                mut o_buf, head_dim, vp[v_off..v_off + head_dim],
+                                sc0[c], sc1[c], sc2[c], sc3[c],
+                            )
+                        }
+                        bo0 += cnt
+                    }
+                    kt_base += blk_tokens
+                }
+                sdpa_store_norm_row(o_buf[0..head_dim], mut out[q0_off..q0_off + head_dim], (1.0 / l0).to_f32())
+                sdpa_store_norm_row(o_buf[head_dim..head_dim * 2], mut out[q1_off..q1_off + head_dim], (1.0 / l1).to_f32())
+                sdpa_store_norm_row(o_buf[head_dim * 2..head_dim * 3], mut out[q2_off..q2_off + head_dim], (1.0 / l2).to_f32())
+                sdpa_store_norm_row(o_buf[head_dim * 3..head_dim * 4], mut out[q3_off..q3_off + head_dim], (1.0 / l3).to_f32())
+                qh += 4
+            }
+            while qh < qh_end {
+                let q_off = qh * head_dim
+                let qs = q_data[q_off..q_off + head_dim]
+                let m_cur = std.f32.NEG_INFINITY
+                let l_cur: f64 = 0.0
+                std.slice.fill(mut o_buf[0..head_dim], 0.0)
+                let kt_base: u64 = 0
+                for lb in 0..num_blks {
+                    let blk_tokens = std.num.min(block_size, active_kv - kt_base)
+                    let blk_base = blocks[lb] * blk_elem_stride + kvh_off
+                    let bo0: u64 = 0
+                    while bo0 < blk_tokens {
+                        let cnt = std.num.min(32, blk_tokens - bo0)
+                        for c in 0..cnt {
+                            let k_off = blk_base + (bo0 + c) * token_stride
+                            sc0[c] = eager_dot_f32x8(qs, kp[k_off..k_off + head_dim]) * inv_sqrt_d
+                        }
+                        let alpha = srv_chunk_online_softmax(mut sc0[0..cnt], cnt, mut m_cur, mut l_cur)
+                        if alpha != 1.0 { srv_rescale_acc(mut o_buf[0..head_dim], alpha) }
+                        for c in 0..cnt {
+                            let p = sc0[c]
+                            if p != 0.0 {
+                                let v_off = blk_base + (bo0 + c) * token_stride
+                                srv_axpy_f32x8(mut o_buf[0..head_dim], vp[v_off..v_off + head_dim], p)
+                            }
+                        }
+                        bo0 += cnt
+                    }
+                    kt_base += blk_tokens
+                }
+                sdpa_store_norm_row(o_buf[0..head_dim], mut out[q_off..q_off + head_dim], (1.0 / l_cur).to_f32())
+                qh += 1
+            }
+        }
+        return
+    }
+
+    for qh in 0..num_q_heads {
+        let kvh = qh / group_size
+        let kvh_off = kvh * head_dim
+        let qh_base = qh * q_len * head_dim
+        let qr: u64 = 0
+
+        // 4-query batched path: loads each K/V vector ONCE for 4 query rows.
+        while qr + 4 <= q_len {
+            let a0_kv = srv_active_kv(kv_len, offset, qr, causal)
+            let a1_kv = srv_active_kv(kv_len, offset, qr + 1, causal)
+            let a2_kv = srv_active_kv(kv_len, offset, qr + 2, causal)
+            let a3_kv = srv_active_kv(kv_len, offset, qr + 3, causal)
+            if a0_kv == 0 { fail .NonFinite }
+
+            let q0_off = qh_base + qr * head_dim
+            let q1_off = q0_off + head_dim
+            let q2_off = q1_off + head_dim
+            let q3_off = q2_off + head_dim
+            let q0s = q_data[q0_off..q0_off + head_dim]
+            let q1s = q_data[q1_off..q1_off + head_dim]
+            let q2s = q_data[q2_off..q2_off + head_dim]
+            let q3s = q_data[q3_off..q3_off + head_dim]
+
+            let m0 = std.f32.NEG_INFINITY
+            let m1 = std.f32.NEG_INFINITY
+            let m2 = std.f32.NEG_INFINITY
+            let m3 = std.f32.NEG_INFINITY
+            let l0: f64 = 0.0
+            let l1: f64 = 0.0
+            let l2: f64 = 0.0
+            let l3: f64 = 0.0
+
+            std.slice.fill(mut o_buf[0..head_dim * 4], 0.0)
+
+            let num_blks = (a3_kv + block_size - 1) / block_size
+            let kt_base: u64 = 0
+            for lb in 0..num_blks {
+                let blk_tokens = std.num.min(block_size, a3_kv - kt_base)
+                let blk_base = blocks[lb] * blk_elem_stride + kvh_off
+                let bo0: u64 = 0
+                while bo0 < blk_tokens {
+                    let cnt = std.num.min(16, blk_tokens - bo0)
+                    let chunk_kt = kt_base + bo0
+                    for c in 0..cnt {
+                        let k_off = blk_base + (bo0 + c) * token_stride
+                        let (d0, d1, d2, d3) = srv_dot4_f32x8(
+                            q0s, q1s, q2s, q3s, kp[k_off..k_off + head_dim],
+                        )
+                        let kt = chunk_kt + c
+                        sc0[c] = if kt < a0_kv { d0 * inv_sqrt_d } else { std.f32.NEG_INFINITY }
+                        sc1[c] = if kt < a1_kv { d1 * inv_sqrt_d } else { std.f32.NEG_INFINITY }
+                        sc2[c] = if kt < a2_kv { d2 * inv_sqrt_d } else { std.f32.NEG_INFINITY }
+                        sc3[c] = if kt < a3_kv { d3 * inv_sqrt_d } else { std.f32.NEG_INFINITY }
+                    }
+                    let al0 = srv_chunk_online_softmax(mut sc0[0..cnt], cnt, mut m0, mut l0)
+                    let al1 = srv_chunk_online_softmax(mut sc1[0..cnt], cnt, mut m1, mut l1)
+                    let al2 = srv_chunk_online_softmax(mut sc2[0..cnt], cnt, mut m2, mut l2)
+                    let al3 = srv_chunk_online_softmax(mut sc3[0..cnt], cnt, mut m3, mut l3)
+                    if al0 != 1.0 { srv_rescale_acc(mut o_buf[0..head_dim], al0) }
+                    if al1 != 1.0 { srv_rescale_acc(mut o_buf[head_dim..head_dim * 2], al1) }
+                    if al2 != 1.0 { srv_rescale_acc(mut o_buf[head_dim * 2..head_dim * 3], al2) }
+                    if al3 != 1.0 { srv_rescale_acc(mut o_buf[head_dim * 3..head_dim * 4], al3) }
+                    for c in 0..cnt {
+                        let v_off = blk_base + (bo0 + c) * token_stride
+                        srv_axpy4_f32x8(
+                            mut o_buf, head_dim, vp[v_off..v_off + head_dim],
+                            sc0[c], sc1[c], sc2[c], sc3[c],
+                        )
+                    }
+                    bo0 += cnt
+                }
+                kt_base += blk_tokens
+            }
+            if !m0.is_finite() || !m1.is_finite() || !m2.is_finite() || !m3.is_finite() {
+                fail .NonFinite
+            }
+            sdpa_store_norm_row(
+                o_buf[0..head_dim], mut out[q0_off..q0_off + head_dim], (1.0 / l0).to_f32(),
+            )
+            sdpa_store_norm_row(
+                o_buf[head_dim..head_dim * 2],
+                mut out[q1_off..q1_off + head_dim],
+                (1.0 / l1).to_f32(),
+            )
+            sdpa_store_norm_row(
+                o_buf[head_dim * 2..head_dim * 3],
+                mut out[q2_off..q2_off + head_dim],
+                (1.0 / l2).to_f32(),
+            )
+            sdpa_store_norm_row(
+                o_buf[head_dim * 3..head_dim * 4],
+                mut out[q3_off..q3_off + head_dim],
+                (1.0 / l3).to_f32(),
+            )
+            qr += 4
+        }
+
+        // Single-query fast path (decode `q_len == 1` and tail rows).
+        while qr < q_len {
+            let active_kv = srv_active_kv(kv_len, offset, qr, causal)
+            if active_kv == 0 { fail .NonFinite }
+            let q_off = qh_base + qr * head_dim
+            let qs = q_data[q_off..q_off + head_dim]
+            let m_cur = std.f32.NEG_INFINITY
+            let l_cur: f64 = 0.0
+            std.slice.fill(mut o_buf[0..head_dim], 0.0)
+            let num_blks = (active_kv + block_size - 1) / block_size
+            let kt_base: u64 = 0
+            for lb in 0..num_blks {
+                let blk_tokens = std.num.min(block_size, active_kv - kt_base)
+                let blk_base = blocks[lb] * blk_elem_stride + kvh_off
+                let bo0: u64 = 0
+                while bo0 < blk_tokens {
+                    let cnt = std.num.min(32, blk_tokens - bo0)
+                    for c in 0..cnt {
+                        let k_off = blk_base + (bo0 + c) * token_stride
+                        sc0[c] = eager_dot_f32x8(qs, kp[k_off..k_off + head_dim]) * inv_sqrt_d
+                    }
+                    let alpha = srv_chunk_online_softmax(mut sc0[0..cnt], cnt, mut m_cur, mut l_cur)
+                    if alpha != 1.0 { srv_rescale_acc(mut o_buf[0..head_dim], alpha) }
+                    for c in 0..cnt {
+                        let p = sc0[c]
+                        if p != 0.0 {
+                            let v_off = blk_base + (bo0 + c) * token_stride
+                            srv_axpy_f32x8(mut o_buf[0..head_dim], vp[v_off..v_off + head_dim], p)
+                        }
+                    }
+                    bo0 += cnt
+                }
+                kt_base += blk_tokens
+            }
+            if !m_cur.is_finite() { fail .NonFinite }
+            sdpa_store_norm_row(
+                o_buf[0..head_dim],
+                mut out[q_off..q_off + head_dim],
+                (1.0 / l_cur).to_f32(),
+            )
+            qr += 1
+        }
+    }
+}
+
+priv fn srv_paged_attn_simd(
+    q_data: [f32],
+    kp: [f32],
+    vp: [f32],
+    blocks: [u64],
+    mut out: [f32],
+    num_q_heads: u64,
+    group_size: u64,
+    q_len: u64,
+    kv_len: u64,
+    head_dim: u64,
+    block_size: u64,
+    token_stride: u64,
+    offset: u64,
+    causal: bool,
+) fails { Error } {
+    if q_len >= 4 && group_size * q_len >= 12 && head_dim >= 8 {
+        srv_paged_attn_gqa_gemm(
+            q_data, kp, vp, blocks, mut out,
+            num_q_heads / group_size, group_size, q_len, kv_len, head_dim,
+            block_size, token_stride, offset, causal,
+        )?
+        return
+    }
+    if head_dim * 4 <= 512 {
+        let o_stack: [f32; 512] = [0.0; 512]
+        srv_paged_attn_simd_with_buf(
+            q_data, kp, vp, blocks, mut out, mut o_stack[0..head_dim * 4],
+            num_q_heads, group_size, q_len, kv_len, head_dim, block_size,
+            token_stride, offset, causal,
+        )?
+    } else {
+        let o_heap = Vec.filled(head_dim * 4, 0.0f32)
+        srv_paged_attn_simd_with_buf(
+            q_data, kp, vp, blocks, mut out, mut o_heap.view_of_mut(),
+            num_q_heads, group_size, q_len, kv_len, head_dim, block_size,
+            token_stride, offset, causal,
+        )?
+    }
 }
 
 /// Computes scaled dot-product attention directly over `seq_id`'s paged physical KV blocks
@@ -400,69 +1189,27 @@ pub fn PagedKvCache.paged_attention_eager(
         fail .IncompatibleShapes
     }
     let q_data = queries.data()
-    for v in q_data { if !v.is_finite() { fail .NonFinite } }
+    if !all_finite_simd(q_data) { fail .NonFinite }
 
     let group_size = num_q_heads / cache.num_kv_heads
-    let kv_len = bt.seq_len
     let token_stride = cache.num_kv_heads * head_dim
-    let inv_sqrt_d = 1.0 / head_dim.to_f64().sqrt()
     let out = Vec.filled(q_data.len(), 0.0f32)
-    let scores = Vec.filled(kv_len, 0.0f64)
-    let probs = Vec.filled(kv_len, 0.0f64)
-    let out_acc = Vec.filled(head_dim, 0.0f64)
-    let kp = cache.k_pool.view_of()
-    let vp = cache.v_pool.view_of()
-    let blocks = bt.blocks.view_of()
-
-    for qh in 0..num_q_heads {
-        let kvh = qh / group_size
-        let qh_base = qh * q_len * head_dim
-        for qr in 0..q_len {
-            let q_off = qh_base + qr * head_dim
-            let max_score = std.f64.NEG_INFINITY
-            for kt in 0..kv_len {
-                if causal && kt > offset && kt - offset > qr {
-                    scores[kt] = std.f64.NEG_INFINITY
-                } else {
-                    let pb = blocks[kt / cache.block_size]
-                    let bo = kt % cache.block_size
-                    let k_off = (pb * cache.block_size + bo) * token_stride + kvh * head_dim
-                    let dot: f64 = 0.0
-                    for d in 0..head_dim {
-                        dot += q_data[q_off + d].to_f64() * kp[k_off + d].to_f64()
-                    }
-                    let s = dot * inv_sqrt_d
-                    scores[kt] = s
-                    if s > max_score { max_score = s }
-                }
-            }
-            if !max_score.is_finite() { fail .NonFinite }
-
-            let sum_exp: f64 = 0.0
-            for kt in 0..kv_len {
-                if scores[kt].is_finite() {
-                    let e = (scores[kt] - max_score).exp()
-                    probs[kt] = e
-                    sum_exp += e
-                } else {
-                    probs[kt] = 0.0
-                }
-            }
-            let inv_sum = 1.0 / sum_exp
-            for d in 0..head_dim { out_acc[d] = 0.0 }
-            for kt in 0..kv_len {
-                let p = probs[kt] * inv_sum
-                if p == 0.0 { continue }
-                let pb = blocks[kt / cache.block_size]
-                let bo = kt % cache.block_size
-                let v_off = (pb * cache.block_size + bo) * token_stride + kvh * head_dim
-                for d in 0..head_dim {
-                    out_acc[d] += p * vp[v_off + d].to_f64()
-                }
-            }
-            for d in 0..head_dim { out[q_off + d] = out_acc[d].to_f32() }
-        }
-    }
+    srv_paged_attn_simd(
+        q_data,
+        cache.k_pool.view_of(),
+        cache.v_pool.view_of(),
+        bt.blocks.view_of(),
+        mut out.view_of_mut(),
+        num_q_heads,
+        group_size,
+        q_len,
+        bt.seq_len,
+        head_dim,
+        cache.block_size,
+        token_stride,
+        offset,
+        causal,
+    )?
     Tensor.from_vec(qs, move out)?
 }
 
@@ -523,6 +1270,7 @@ priv struct SrvPrefixNode {
     priv chunk: Vec<u64>
     priv parent: Option<u64>
     priv children: Vec<u64>
+    priv child_map: Map<Vec<u64>, u64>
     priv block_id: Option<u64>
     priv last_access: u64
     priv alive: bool
@@ -552,6 +1300,7 @@ pub struct PrefixCacheStats {
 pub struct PrefixCache {
     pub block_size: u64
     priv nodes: Vec<SrvPrefixNode>
+    priv leaves: Vec<u64>
     priv clock: u64
     priv hits: u64
     priv misses: u64
@@ -568,6 +1317,7 @@ pub fn PrefixCache.new(block_size: u64) -> PrefixCache fails { Error } {
         chunk: [],
         parent: .None,
         children: [],
+        child_map: Map.new(),
         block_id: .None,
         last_access: 0,
         alive: true,
@@ -575,6 +1325,7 @@ pub fn PrefixCache.new(block_size: u64) -> PrefixCache fails { Error } {
     PrefixCache {
         block_size,
         nodes: [move root],
+        leaves: [],
         clock: 0,
         hits: 0,
         misses: 0,
@@ -585,22 +1336,23 @@ pub fn PrefixCache.new(block_size: u64) -> PrefixCache fails { Error } {
     }
 }
 
-priv fn srv_chunk_eq(a: [u64], b: [u64]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
+priv fn srv_find_child(pc: PrefixCache, node_idx: u64, chunk: [u64]) -> Option<u64> {
+    let slot = pc.nodes[node_idx].child_map.index_of_slice(chunk) catch {
+        std.NotFound => return .None
     }
-    true
+    let cid = pc.nodes[node_idx].child_map.values_view()[slot]
+    if pc.nodes[cid].alive { .Some(cid) } else { .None }
 }
 
-priv fn srv_find_child(pc: PrefixCache, node_idx: u64, chunk: [u64]) -> Option<u64> {
-    let children = pc.nodes[node_idx].children.view_of()
-    for cid in children {
-        if pc.nodes[cid].alive && srv_chunk_eq(pc.nodes[cid].chunk.view_of(), chunk) {
-            return .Some(cid)
+priv fn srv_swap_remove_u64(mut xs: Vec<u64>, target: u64) {
+    let n = xs.len()
+    for i in 0..n {
+        if xs[i] == target {
+            xs[i] = xs[n - 1]
+            xs.truncate(n - 1)
+            return
         }
     }
-    .None
 }
 
 /// Inserts all complete `block_size`-token prefix blocks from `token_ids` mapped to
@@ -631,16 +1383,23 @@ pub fn PrefixCache.insert(
                 let pb = physical_blocks[b]
                 kv_cache.retain_block(pb)?
                 let new_id = pc.nodes.len()
+                let chunk_vec = chunk.to_vec()
                 let node = SrvPrefixNode {
-                    chunk: chunk.to_vec(),
+                    chunk: chunk_vec.clone(),
                     parent: .Some(cur),
                     children: [],
+                    child_map: Map.new(),
                     block_id: .Some(pb),
                     last_access: now,
                     alive: true,
                 }
+                if cur != 0 && pc.nodes[cur].children.is_empty() {
+                    srv_swap_remove_u64(mut pc.leaves, cur)
+                }
                 pc.nodes.push(move node)
                 pc.nodes[cur].children.push(new_id)
+                pc.nodes[cur].child_map.insert(move chunk_vec, new_id)
+                pc.leaves.push(new_id)
                 pc.cached_blocks += 1
                 inserted += 1
                 cur = new_id
@@ -717,27 +1476,40 @@ pub fn PrefixCache.evict_lru(
     let freed: u64 = 0
     while freed < num_blocks {
         let victim: Option<u64> = .None
+        let victim_leaf_pos: u64 = 0
         let oldest: u64 = std.u64.MAX
-        for idx in 1..pc.nodes.len() {
+        let n_leaves = pc.leaves.len()
+        for li in 0..n_leaves {
+            let idx = pc.leaves[li]
             let n = pc.nodes[idx]
             if !n.alive || !n.children.is_empty() { continue }
             if n.block_id is .Some(pb) {
-                if kv_cache.refcount(pb)? == 1 && n.last_access <= oldest {
+                if kv_cache.refcount(pb)? == 1 {
                     let is_better = match victim {
                         .None => true
-                        .Some(_) => n.last_access < oldest
+                        .Some(prev_vid) => {
+                            n.last_access < oldest || (n.last_access == oldest && idx < prev_vid)
+                        }
                     }
                     if is_better {
                         oldest = n.last_access
                         victim = .Some(idx)
+                        victim_leaf_pos = li
                     }
                 }
             }
         }
         let .Some(vid) = victim else { break }
         let .Some(pb) = pc.nodes[vid].block_id else { break }
+        pc.leaves[victim_leaf_pos] = pc.leaves[n_leaves - 1]
+        pc.leaves.truncate(n_leaves - 1)
         if pc.nodes[vid].parent is .Some(pid) {
+            let v_chunk = pc.nodes[vid].chunk.clone()
             let _ = srv_remove_u64(mut pc.nodes[pid].children, vid)
+            let _ = pc.nodes[pid].child_map.remove(v_chunk)
+            if pid != 0 && pc.nodes[pid].children.is_empty() {
+                pc.leaves.push(pid)
+            }
         }
         pc.nodes[vid].alive = false
         pc.nodes[vid].block_id = .None
@@ -762,11 +1534,13 @@ pub fn PrefixCache.clear(mut pc: PrefixCache, mut kv_cache: PagedKvCache) fails 
         chunk: [],
         parent: .None,
         children: [],
+        child_map: Map.new(),
         block_id: .None,
         last_access: 0,
         alive: true,
     }
     pc.nodes = [move root]
+    pc.leaves = []
     pc.cached_blocks = 0
 }
 

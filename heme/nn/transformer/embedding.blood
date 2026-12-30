@@ -74,6 +74,81 @@ pub fn Embedding.forward(layer: Embedding, mut g: Graph, indices: Node) -> Node 
 
 // --- Positional Encodings ---
 
+@inline(never)
+@overflow(wrap)
+priv fn emb_fill_sinusoidal_simd(
+    inv_freqs: [f64],
+    mut values: [f32],
+    seq_len: u64,
+    dim: u64,
+) {
+    let half = inv_freqs.len()
+    let pairs = dim / 2
+    assert seq_len * dim <= MAX_SIMD_LEN && values.len() == seq_len * dim
+    let step_s = Vec.filled(half, 0.0f64)
+    let step_c = Vec.filled(half, 0.0f64)
+    let cur_s = Vec.filled(half, 0.0f64)
+    let cur_c = Vec.filled(half, 1.0f64)
+    for p in 0..half {
+        let (s, c) = inv_freqs[p].sin_cos()
+        step_s[p] = s
+        step_c[p] = c
+    }
+    let ss = step_s.view_of()
+    let sc = step_c.view_of()
+    let cs_m = cur_s.view_of_mut()
+    let cc_m = cur_c.view_of_mut()
+
+    for pos in 0..seq_len {
+        let base = pos * dim
+        if pos == 0 {
+            for p in 0..pairs {
+                values[base + p * 2] = 0.0
+                values[base + p * 2 + 1] = 1.0
+            }
+            if pairs < half { values[base + dim - 1] = 0.0 }
+            continue
+        }
+        if pos % 64 == 0 {
+            let pos_f = pos.to_f64()
+            for p in 0..half {
+                let (s, c) = (pos_f * inv_freqs[p]).sin_cos()
+                cs_m[p] = s
+                cc_m[p] = c
+            }
+        } else {
+            let p: u64 = 0
+            while p + 4 <= half {
+                let s = std.simd.f64x4.load_slice(cs_m, p)
+                let c = std.simd.f64x4.load_slice(cc_m, p)
+                let ds = std.simd.f64x4.load_slice(ss, p)
+                let dc = std.simd.f64x4.load_slice(sc, p)
+                let ns = std.simd.f64x4.fma(s, dc, c * ds)
+                let nc = std.simd.f64x4.fma(c, dc, -(s * ds))
+                std.simd.f64x4.store_slice(ns, mut cs_m, p)
+                std.simd.f64x4.store_slice(nc, mut cc_m, p)
+                p += 4
+            }
+            while p < half {
+                let s = cs_m[p]
+                let c = cc_m[p]
+                let ds = ss[p]
+                let dc = sc[p]
+                cs_m[p] = s * dc + c * ds
+                cc_m[p] = c * dc - s * ds
+                p += 1
+            }
+        }
+        for p in 0..pairs {
+            values[base + p * 2] = cs_m[p].to_f32()
+            values[base + p * 2 + 1] = cc_m[p].to_f32()
+        }
+        if pairs < half {
+            values[base + dim - 1] = cs_m[pairs].to_f32()
+        }
+    }
+}
+
 /// Fixed sinusoidal positional encoding table of shape `[seq_len, dim]`
 /// (`sin` on even channels, `cos` on odd channels, wavelength base 10000).
 pub fn sinusoidal_positional_encoding(seq_len: u64, dim: u64) -> Tensor fails { Error } {
@@ -81,16 +156,12 @@ pub fn sinusoidal_positional_encoding(seq_len: u64, dim: u64) -> Tensor fails { 
     let values = Vec.filled(n, 0.0f32)
     let log_base: f64 = 10000.0f64.ln()
     let dim_f = dim.to_f64()
-    for pos in 0..seq_len {
-        let pos_f = pos.to_f64()
-        let base = pos * dim
-        for i in 0..dim {
-            let pair = (i / 2) * 2
-            let inv_freq = (-log_base * pair.to_f64() / dim_f).exp()
-            let angle = pos_f * inv_freq
-            values[base + i] = if i % 2 == 0 { angle.sin().to_f32() } else { angle.cos().to_f32() }
-        }
+    let half = (dim + 1) / 2
+    let inv_freqs: Vec<f64> = Vec.with_capacity(half)
+    for p in 0..half {
+        inv_freqs.push((-log_base * (2 * p).to_f64() / dim_f).exp())
     }
+    emb_fill_sinusoidal_simd(inv_freqs.view_of(), mut values.view_of_mut(), seq_len, dim)
     Tensor.from_vec([seq_len, dim], move values)?
 }
 
@@ -322,18 +393,101 @@ pub fn RotaryCache.new_scaled(
 
     let cos_vals = Vec.filled(n, 0.0f32)
     let sin_vals = Vec.filled(n, 0.0f32)
-    for pos in 0..max_seq_len {
-        let pos_f = pos.to_f64()
-        let base = pos * half
-        for i in 0..half {
-            let (s, c) = (pos_f * inv_freqs[i]).sin_cos()
-            cos_vals[base + i] = (c * mscale).to_f32()
-            sin_vals[base + i] = (s * mscale).to_f32()
-        }
-    }
+    emb_fill_rotary_simd(
+        inv_freqs.view_of(),
+        mscale,
+        max_seq_len,
+        mut cos_vals.view_of_mut(),
+        mut sin_vals.view_of_mut(),
+    )
     let cos = Tensor.from_vec([max_seq_len, half], move cos_vals)?
     let sin = Tensor.from_vec([max_seq_len, half], move sin_vals)?
     RotaryCache { cos, sin, max_seq_len, head_dim, theta, attention_scale: mscale.to_f32() }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn emb_fill_rotary_simd(
+    inv_freqs: [f64],
+    mscale: f64,
+    max_seq_len: u64,
+    mut cos_vals: [f32],
+    mut sin_vals: [f32],
+) {
+    let half = inv_freqs.len()
+    assert max_seq_len * half <= MAX_SIMD_LEN
+    assert cos_vals.len() == max_seq_len * half && sin_vals.len() == max_seq_len * half
+    let step_s = Vec.filled(half, 0.0f64)
+    let step_c = Vec.filled(half, 0.0f64)
+    let cur_s = Vec.filled(half, 0.0f64)
+    let cur_c = Vec.filled(half, mscale)
+    for i in 0..half {
+        let (s, c) = inv_freqs[i].sin_cos()
+        step_s[i] = s
+        step_c[i] = c
+    }
+    let ss = step_s.view_of()
+    let sc = step_c.view_of()
+    let cs_m = cur_s.view_of_mut()
+    let cc_m = cur_c.view_of_mut()
+
+    for pos in 0..max_seq_len {
+        let base = pos * half
+        if pos == 0 {
+            let mf = mscale.to_f32()
+            std.slice.fill(mut cos_vals[0..half], mf)
+            std.slice.fill(mut sin_vals[0..half], 0.0)
+            continue
+        }
+        if pos % 64 == 0 {
+            let pos_f = pos.to_f64()
+            for i in 0..half {
+                let (s, c) = (pos_f * inv_freqs[i]).sin_cos()
+                let ms = s * mscale
+                let mc = c * mscale
+                cs_m[i] = ms
+                cc_m[i] = mc
+                sin_vals[base + i] = ms.to_f32()
+                cos_vals[base + i] = mc.to_f32()
+            }
+        } else {
+            let i: u64 = 0
+            while i + 4 <= half {
+                let s = std.simd.f64x4.load_slice(cs_m, i)
+                let c = std.simd.f64x4.load_slice(cc_m, i)
+                let ds = std.simd.f64x4.load_slice(ss, i)
+                let dc = std.simd.f64x4.load_slice(sc, i)
+                let ns = std.simd.f64x4.fma(s, dc, c * ds)
+                let nc = std.simd.f64x4.fma(c, dc, -(s * ds))
+                std.simd.f64x4.store_slice(ns, mut cs_m, i)
+                std.simd.f64x4.store_slice(nc, mut cc_m, i)
+                let sa = ns.to_array()
+                let ca = nc.to_array()
+                sin_vals[base + i] = sa[0].to_f32()
+                sin_vals[base + i + 1] = sa[1].to_f32()
+                sin_vals[base + i + 2] = sa[2].to_f32()
+                sin_vals[base + i + 3] = sa[3].to_f32()
+                cos_vals[base + i] = ca[0].to_f32()
+                cos_vals[base + i + 1] = ca[1].to_f32()
+                cos_vals[base + i + 2] = ca[2].to_f32()
+                cos_vals[base + i + 3] = ca[3].to_f32()
+                i += 4
+            }
+            while i < half {
+                let s = cs_m[i]
+                let c = cc_m[i]
+                let ds = ss[i]
+                let dc = sc[i]
+                let ns = s * dc + c * ds
+                let nc = c * dc - s * ds
+                cs_m[i] = ns
+                cc_m[i] = nc
+                sin_vals[base + i] = ns.to_f32()
+                cos_vals[base + i] = nc.to_f32()
+                i += 1
+            }
+        }
+    }
 }
 
 /// Builds a rotary position embedding cache for sequences up to `max_seq_len` and even `head_dim`.

@@ -60,6 +60,71 @@ pub fn MemoryPlan.pool_capacity_bytes(plan: MemoryPlan, pool_id: u64) -> Option<
     .Some(plan.pool_capacities[pool_id] * 4)
 }
 
+// --- Cached physical pool buffers (reused across warmed pooled calls with zero heap churn) ---
+
+priv struct PoolCache {
+    priv cached_slots: u64
+    priv pool_bufs: Vec<Option<Vec<f32>>>
+    priv slot_dims: Vec<Option<Vec<u64>>>
+    priv live_slots: Vec<Option<Tensor>>
+    priv pool_owner: Vec<Option<u64>>
+}
+
+priv fn new_pool_cache() -> PoolCache {
+    PoolCache {
+        cached_slots: 0,
+        pool_bufs: [],
+        slot_dims: [],
+        live_slots: [],
+        pool_owner: [],
+    }
+}
+
+priv fn prepare_pool_cache(
+    mut cache: PoolCache,
+    steps: [Step],
+    pool_caps: [u64],
+    need_live_slots: bool,
+) {
+    let n = steps.len()
+    let np = pool_caps.len()
+    if cache.cached_slots != n {
+        cache.slot_dims.clear()
+        cache.slot_dims.reserve(n)
+        for i in 0..n {
+            if steps[i].op is .Leaf {
+                cache.slot_dims.push(.None)
+            } else {
+                cache.slot_dims.push(.Some(steps[i].shape.clone()))
+            }
+        }
+        cache.cached_slots = n
+    }
+    while cache.pool_bufs.len() < np {
+        let pid = cache.pool_bufs.len()
+        cache.pool_bufs.push(.Some(Vec.with_capacity(pool_caps[pid])))
+    }
+    cache.pool_owner.clear()
+    cache.pool_owner.reserve(np)
+    for _ in 0..np { cache.pool_owner.push(.None) }
+    if need_live_slots {
+        cache.live_slots.clear()
+        cache.live_slots.reserve(n)
+        for _ in 0..n { cache.live_slots.push(.None) }
+    }
+}
+
+priv fn resize_pool_vec(mut values: Vec<f32>, need: u64) {
+    let cur = values.len()
+    if cur > need {
+        values.truncate(need)
+    } else if cur < need {
+        let extra = need - cur
+        values.reserve(extra)
+        for _ in 0..extra { values.push(0.0f32) }
+    }
+}
+
 // --- Operand traversal and live-interval analysis ---
 
 priv fn record_step_uses(steps: [Step], mut last_use: Vec<u64>, user_slot: u64) {
@@ -218,58 +283,690 @@ pub fn Graph.train_memory_stats(g: Graph) -> MemoryStats fails { Error } {
     g.plan_train_memory()?.stats()
 }
 
-// --- Pooled CPU forward execution ---
+// --- Direct unfused pooled step executor (bit-identical to `evaluate_unfused`, zero blas dispatch) ---
 
-priv fn resize_pool_vec(mut values: Vec<f32>, need: u64) {
-    if values.len() > need {
-        values.truncate(need)
-    } else if values.len() < need {
-        values.reserve(need - values.len())
-        while values.len() < need { values.push(0.0f32) }
+priv fn execute_pooled_step_direct(
+    s: Step,
+    primary: [Option<Tensor>],
+    fallback: [Option<Tensor>],
+    mut out: Tensor,
+) fails { Error } {
+    match s.op {
+        .Matmul(x, y) => {
+            let rank = s.shape.len()
+            let batch = s.shape.view_of()[0..rank - 2]
+            let lhs = lookup_value(primary, fallback, x)?
+            let rhs = lookup_value(primary, fallback, y)?
+            let m = s.shape[rank - 2]
+            let n = s.shape[rank - 1]
+            let k = lhs.shape()[lhs.rank() - 1]
+            let ad = lhs.data()
+            let bd = rhs.data()
+            let mn = m * n
+            if m == 0 || n == 0 { return }
+            let batches = out.values.len() / mn
+            if batches == 1 {
+                sgemm_direct(.NoTrans, .NoTrans, m, n, k, ad[0..m * k], bd[0..k * n], mut out.values.slice_mut(0, mn))
+            } else if is_shared_right_batch(batch, s.left_strides, s.right_strides) {
+                let tm = batches * m
+                sgemm_direct(.NoTrans, .NoTrans, tm, n, k, ad[0..tm * k], bd[0..k * n], mut out.values.slice_mut(0, tm * n))
+            } else if is_contiguous_batch(batch, s.left_strides, s.right_strides) {
+                let mk = m * k
+                let kn = k * n
+                for bi in 0..batches {
+                    sgemm_direct(
+                        .NoTrans, .NoTrans, m, n, k,
+                        ad[bi * mk..(bi + 1) * mk],
+                        bd[bi * kn..(bi + 1) * kn],
+                        mut out.values.slice_mut(bi * mn, (bi + 1) * mn),
+                    )
+                }
+            } else {
+                let mk = m * k
+                let kn = k * n
+                for bi in 0..batches {
+                    let xo = source_index(bi, batch, s.left_strides) * mk
+                    let yo = source_index(bi, batch, s.right_strides) * kn
+                    sgemm_direct(
+                        .NoTrans, .NoTrans, m, n, k,
+                        ad[xo..xo + mk], bd[yo..yo + kn],
+                        mut out.values.slice_mut(bi * mn, (bi + 1) * mn),
+                    )
+                }
+            }
+        }
+        _ => {
+            provide { blas.Ref, DenseGemm } {
+                execute_with_lookup(s, primary, fallback, mut out)?
+            }
+        }
     }
 }
 
-priv fn execute_pooled_steps(mut g: Graph, plan: MemoryPlan) -> Vec<Option<Tensor>> fails { Error } {
-    let n = g.steps.len()
-    let pool_free: Vec<Option<Vec<f32>>> = Vec.with_capacity(plan.pool_buffers)
-    for cap in plan.pool_capacities {
-        pool_free.push(.Some(Vec.with_capacity(cap)))
-    }
-    let pool_owner: Vec<Option<u64>> = Vec.filled(plan.pool_buffers, .None)
-    let live_slots: Vec<Option<Tensor>> = Vec.filled(n, .None)
-
-    provide { blas.Ref, DenseGemm } {
-        for i in 0..n {
-            if g.steps[i].op is .Leaf { continue }
-            let .Some(pid) = plan.slot_to_pool[i] else { fail .NotEvaluated }
-            let need = shape_numel(g.steps[i].shape)
-            let buf: Vec<f32> = if pool_owner[pid] is .Some(prev_slot) {
-                let .Some(prev_tensor) = live_slots[prev_slot].take() else { fail .NotEvaluated }
-                move prev_tensor.values
-            } else {
-                let .Some(fresh) = pool_free[pid].take() else { fail .NotEvaluated }
-                move fresh
+priv fn recycle_live_pool(mut cache: PoolCache) {
+    let np = cache.pool_owner.len()
+    for pid in 0..np {
+        if cache.pool_owner[pid] is .Some(owner) {
+            if move cache.live_slots[owner].take() is .Some(t) {
+                cache.slot_dims[owner] = .Some(move t.dims)
+                cache.pool_bufs[pid] = .Some(move t.values)
             }
-            resize_pool_vec(mut buf, need)
-            let out = Tensor { dims: g.steps[i].shape.clone(), values: move buf }
-            execute_with_lookup(g.steps[i], live_slots, g.values, mut out)?
-            live_slots[i] = .Some(move out)
-            pool_owner[pid] = .Some(i)
+            cache.pool_owner[pid] = .None
         }
     }
-    live_slots
+}
+
+priv fn run_unfused_pooled_into_cache(
+    g: Graph,
+    plan: MemoryPlan,
+    mut cache: PoolCache,
+) fails { Error } {
+    let n = g.steps.len()
+    prepare_pool_cache(mut cache, g.steps, plan.pool_capacities, true)
+    for i in 0..n {
+        if g.steps[i].op is .Leaf { continue }
+        let .Some(pid) = plan.slot_to_pool[i] else { fail .NotEvaluated }
+        let need = shape_numel(g.steps[i].shape)
+        let buf: Vec<f32> = if cache.pool_owner[pid] is .Some(prev_slot) {
+            let .Some(prev_t) = move cache.live_slots[prev_slot].take() else { fail .NotEvaluated }
+            cache.slot_dims[prev_slot] = .Some(move prev_t.dims)
+            move prev_t.values
+        } else {
+            let .Some(fresh) = move cache.pool_bufs[pid].take() else { fail .NotEvaluated }
+            move fresh
+        }
+        resize_pool_vec(mut buf, need)
+        let dims: Vec<u64> = match move cache.slot_dims[i].take() {
+            .Some(d) => move d
+            .None => g.steps[i].shape.clone()
+        }
+        let out = Tensor { dims: move dims, values: move buf }
+        let outcome = try execute_pooled_step_direct(g.steps[i], cache.live_slots, g.values, mut out)
+        cache.live_slots[i] = .Some(move out)
+        cache.pool_owner[pid] = .Some(i)
+        outcome?
+    }
 }
 
 /// Executes `g` allocating only `plan.pool_buffers` reusable CPU activation buffers,
 /// returning requested `outputs` with results bit-identical to unfused `Graph.forward()`.
 pub fn Graph.forward_pooled(mut g: Graph, outputs: [Node]) -> Vec<Tensor> fails { Error } {
     let plan = g.plan_memory(outputs)?
-    let live_slots = execute_pooled_steps(mut g, plan)?
-    let results: Vec<Tensor> = Vec.with_capacity(outputs.len())
-    for node in outputs {
-        results.push(lookup_value(live_slots, g.values, node)?.to_owned())
+    let cache: PoolCache = match move g.pool_cache.take() {
+        .Some(c) => move c
+        .None => new_pool_cache()
     }
+    let results: Vec<Tensor> = Vec.with_capacity(outputs.len())
+    let outcome = try {
+        run_unfused_pooled_into_cache(g, plan, mut cache)?
+        for node in outputs {
+            results.push(lookup_value(cache.live_slots, g.values, node)?.to_owned())
+        }
+    }
+    recycle_live_pool(mut cache)
+    g.pool_cache = .Some(move cache)
+    outcome?
     results
+}
+
+// --- Fused live-interval coloring over compiled `CpuPlan.instrs` for pooled training ---
+
+priv fn mark_read_use(mut last_use: [u64], steps: [Step], slot: u64, k: u64) {
+    if slot < steps.len() && !(steps[slot].op is .Leaf) && k > last_use[slot] {
+        last_use[slot] = k
+    }
+}
+
+priv fn record_instr_read_uses(instr: CpuInstr, steps: [Step], mut last_use: [u64], k: u64) {
+    match instr {
+        .Unary { a, .. }
+        | .Copy { a, .. }
+        | .FillScalar { a, .. }
+        | .Transpose2D { a, .. }
+        | .Permute0213 { a, .. }
+        | .GatherGeneral { a, .. }
+        | .ReduceAll { a, .. }
+        | .ReduceContig { a, .. }
+        | .ReduceStrided { a, .. }
+        | .LogSoftmaxContig { a, .. }
+        | .LogSoftmaxGeneral { a, .. }
+        | .Unfold { a, .. }
+        | .Fold { a, .. }
+        | .Slice { a, .. }
+        | .Pad { a, .. }
+        | .TopKIndices { a, .. }
+        | .FusedSoftmax { a, .. } => { mark_read_use(mut last_use, steps, a, k) }
+        .BinaryFlat { a, b, .. }
+        | .BinaryScalarLeft { a, b, .. }
+        | .BinaryScalarRight { a, b, .. }
+        | .BinaryRow2D { a, b, .. }
+        | .BinaryCol2D { a, b, .. }
+        | .BinaryGeneral { a, b, .. }
+        | .Matmul2D { a, b, .. }
+        | .MatmulContigBatch { a, b, .. }
+        | .MatmulGeneral { a, b, .. }
+        | .Concat { a, b, .. }
+        | .FusedBiasRelu2D { a, b, .. } => {
+            mark_read_use(mut last_use, steps, a, k)
+            mark_read_use(mut last_use, steps, b, k)
+        }
+        .Select { cond, a, b, .. } => {
+            mark_read_use(mut last_use, steps, cond, k)
+            mark_read_use(mut last_use, steps, a, k)
+            mark_read_use(mut last_use, steps, b, k)
+        }
+        .GatherAxis { src, index, .. } => {
+            mark_read_use(mut last_use, steps, src, k)
+            mark_read_use(mut last_use, steps, index, k)
+        }
+        .ScatterAdd { dst, index, src, .. } => {
+            mark_read_use(mut last_use, steps, dst, k)
+            mark_read_use(mut last_use, steps, index, k)
+            mark_read_use(mut last_use, steps, src, k)
+        }
+        .IndexSelect { src, indices, .. } => {
+            mark_read_use(mut last_use, steps, src, k)
+            mark_read_use(mut last_use, steps, indices, k)
+        }
+        .IndexAdd { dst, indices, src, .. } => {
+            mark_read_use(mut last_use, steps, dst, k)
+            mark_read_use(mut last_use, steps, indices, k)
+            mark_read_use(mut last_use, steps, src, k)
+        }
+        .RandUniform { seed, counter, .. } => {
+            mark_read_use(mut last_use, steps, seed, k)
+            mark_read_use(mut last_use, steps, counter, k)
+        }
+        .FusedScaleMaskSoftmax { scores, scale, mask, .. } => {
+            mark_read_use(mut last_use, steps, scores, k)
+            mark_read_use(mut last_use, steps, scale, k)
+            mark_read_use(mut last_use, steps, mask, k)
+        }
+        .FusedLayerNorm { x, scale, bias, eps, .. } => {
+            mark_read_use(mut last_use, steps, x, k)
+            mark_read_use(mut last_use, steps, scale, k)
+            mark_read_use(mut last_use, steps, bias, k)
+            mark_read_use(mut last_use, steps, eps, k)
+        }
+        .FusedRMSNorm { x, scale, eps, .. } => {
+            mark_read_use(mut last_use, steps, x, k)
+            mark_read_use(mut last_use, steps, scale, k)
+            mark_read_use(mut last_use, steps, eps, k)
+        }
+        .FusedMatmul2DBias { a, b, bias, .. } | .FusedMatmul2DBiasFull { a, b, bias, .. } => {
+            mark_read_use(mut last_use, steps, a, k)
+            mark_read_use(mut last_use, steps, b, k)
+            mark_read_use(mut last_use, steps, bias, k)
+        }
+        .FusedReluBackward { dy, x, .. }
+        | .FusedSiluBackward { dy, x, .. }
+        | .FusedGeluBackward { dy, x, .. } => {
+            mark_read_use(mut last_use, steps, dy, k)
+            mark_read_use(mut last_use, steps, x, k)
+        }
+        .FusedTanhBackward { dy, y, .. }
+        | .FusedSigmoidBackward { dy, y, .. }
+        | .FusedRsqrtBackward { dy, y, .. } => {
+            mark_read_use(mut last_use, steps, dy, k)
+            mark_read_use(mut last_use, steps, y, k)
+        }
+        .FusedSoftmaxBackward { dy, probs, .. } => {
+            mark_read_use(mut last_use, steps, dy, k)
+            mark_read_use(mut last_use, steps, probs, k)
+        }
+        .FusedLogSoftmaxBackward { dy, logs, .. } => {
+            mark_read_use(mut last_use, steps, dy, k)
+            mark_read_use(mut last_use, steps, logs, k)
+        }
+        .FusedSwiGLU { gate, up, .. } => {
+            mark_read_use(mut last_use, steps, gate, k)
+            mark_read_use(mut last_use, steps, up, k)
+        }
+        .FusedRoPE { x, cos, sin, .. } => {
+            mark_read_use(mut last_use, steps, x, k)
+            mark_read_use(mut last_use, steps, cos, k)
+            mark_read_use(mut last_use, steps, sin, k)
+        }
+        .FusedGradClipValue { g: gs, lo, hi, .. } => {
+            mark_read_use(mut last_use, steps, gs, k)
+            mark_read_use(mut last_use, steps, lo, k)
+            mark_read_use(mut last_use, steps, hi, k)
+        }
+        .FusedMseForward { pred, target, .. } => {
+            mark_read_use(mut last_use, steps, pred, k)
+            mark_read_use(mut last_use, steps, target, k)
+        }
+        .FusedSquareBackwardConst { x, scalar_slot, .. } => {
+            mark_read_use(mut last_use, steps, x, k)
+            mark_read_use(mut last_use, steps, scalar_slot, k)
+        }
+        .FusedAdamPowers { p1, b1, one, p2, b2, .. } => {
+            mark_read_use(mut last_use, steps, p1, k)
+            mark_read_use(mut last_use, steps, b1, k)
+            mark_read_use(mut last_use, steps, one, k)
+            mark_read_use(mut last_use, steps, p2, k)
+            mark_read_use(mut last_use, steps, b2, k)
+        }
+        .FusedAdamStep { grad, m_in, v_in, w_in, a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd, .. } => {
+            mark_read_use(mut last_use, steps, grad, k)
+            mark_read_use(mut last_use, steps, m_in, k)
+            mark_read_use(mut last_use, steps, v_in, k)
+            mark_read_use(mut last_use, steps, w_in, k)
+            mark_read_use(mut last_use, steps, a1, k)
+            mark_read_use(mut last_use, steps, a2, k)
+            mark_read_use(mut last_use, steps, b1, k)
+            mark_read_use(mut last_use, steps, b2, k)
+            mark_read_use(mut last_use, steps, c1, k)
+            mark_read_use(mut last_use, steps, c2, k)
+            mark_read_use(mut last_use, steps, eps, k)
+            mark_read_use(mut last_use, steps, lr, k)
+            if has_wd { mark_read_use(mut last_use, steps, wd, k) }
+        }
+        .FusedSgdStep { grad, m_in, w_in, beta, lr, has_mom, .. } => {
+            mark_read_use(mut last_use, steps, grad, k)
+            mark_read_use(mut last_use, steps, w_in, k)
+            mark_read_use(mut last_use, steps, lr, k)
+            if has_mom {
+                mark_read_use(mut last_use, steps, m_in, k)
+                mark_read_use(mut last_use, steps, beta, k)
+            }
+        }
+        .FusedRmspropStep { grad, sq_in, w_in, alpha, one_minus_a, eps, lr, wd, has_wd, .. } => {
+            mark_read_use(mut last_use, steps, grad, k)
+            mark_read_use(mut last_use, steps, sq_in, k)
+            mark_read_use(mut last_use, steps, w_in, k)
+            mark_read_use(mut last_use, steps, alpha, k)
+            mark_read_use(mut last_use, steps, one_minus_a, k)
+            mark_read_use(mut last_use, steps, eps, k)
+            mark_read_use(mut last_use, steps, lr, k)
+            if has_wd { mark_read_use(mut last_use, steps, wd, k) }
+        }
+        .FusedAdagradStep { grad, acc_in, w_in, eps, lr, wd, has_wd, .. } => {
+            mark_read_use(mut last_use, steps, grad, k)
+            mark_read_use(mut last_use, steps, acc_in, k)
+            mark_read_use(mut last_use, steps, w_in, k)
+            mark_read_use(mut last_use, steps, eps, k)
+            mark_read_use(mut last_use, steps, lr, k)
+            if has_wd { mark_read_use(mut last_use, steps, wd, k) }
+        }
+        .FusedLionStep { grad, m_in, w_in, a1, b1, a2, b2, lr, wd, has_wd, .. } => {
+            mark_read_use(mut last_use, steps, grad, k)
+            mark_read_use(mut last_use, steps, m_in, k)
+            mark_read_use(mut last_use, steps, w_in, k)
+            mark_read_use(mut last_use, steps, a1, k)
+            mark_read_use(mut last_use, steps, b1, k)
+            mark_read_use(mut last_use, steps, a2, k)
+            mark_read_use(mut last_use, steps, b2, k)
+            mark_read_use(mut last_use, steps, lr, k)
+            if has_wd { mark_read_use(mut last_use, steps, wd, k) }
+        }
+        .Extended { .. } => {}
+    }
+}
+
+priv fn collect_instr_writes(instr: CpuInstr, mut out_buf: [u64; 9]) -> u64 {
+    let c: u64 = 0
+    match instr {
+        .Unary { out, .. }
+        | .BinaryFlat { out, .. }
+        | .BinaryScalarLeft { out, .. }
+        | .BinaryScalarRight { out, .. }
+        | .BinaryRow2D { out, .. }
+        | .BinaryCol2D { out, .. }
+        | .BinaryGeneral { out, .. }
+        | .Matmul2D { out, .. }
+        | .MatmulContigBatch { out, .. }
+        | .MatmulGeneral { out, .. }
+        | .Copy { out, .. }
+        | .FillScalar { out, .. }
+        | .Transpose2D { out, .. }
+        | .Permute0213 { out, .. }
+        | .GatherGeneral { out, .. }
+        | .ReduceAll { out, .. }
+        | .ReduceContig { out, .. }
+        | .ReduceStrided { out, .. }
+        | .LogSoftmaxContig { out, .. }
+        | .LogSoftmaxGeneral { out, .. }
+        | .Unfold { out, .. }
+        | .Fold { out, .. }
+        | .Select { out, .. }
+        | .GatherAxis { out, .. }
+        | .ScatterAdd { out, .. }
+        | .IndexSelect { out, .. }
+        | .IndexAdd { out, .. }
+        | .Slice { out, .. }
+        | .Concat { out, .. }
+        | .Pad { out, .. }
+        | .TopKIndices { out, .. }
+        | .RandUniform { out, .. }
+        | .FusedMatmul2DBias { out, .. }
+        | .FusedBiasRelu2D { out, .. }
+        | .FusedReluBackward { out, .. }
+        | .FusedSiluBackward { out, .. }
+        | .FusedGeluBackward { out, .. }
+        | .FusedTanhBackward { out, .. }
+        | .FusedSigmoidBackward { out, .. }
+        | .FusedRsqrtBackward { out, .. }
+        | .FusedSoftmaxBackward { out, .. }
+        | .FusedLogSoftmaxBackward { out, .. }
+        | .FusedRoPE { out, .. }
+        | .FusedGradClipValue { out, .. }
+        | .FusedSquareBackwardConst { out, .. } => {
+            out_buf[0] = out
+            c = 1
+        }
+        .FusedSoftmax { log_out, prob_out, write_log, .. } => {
+            out_buf[0] = prob_out
+            c = 1
+            if write_log { out_buf[c] = log_out; c += 1 }
+        }
+        .FusedScaleMaskSoftmax {
+            scaled_out, logits_out, logs_out, probs_out, full, write_logs, ..
+        } => {
+            out_buf[0] = probs_out
+            c = 1
+            if full {
+                out_buf[1] = scaled_out
+                out_buf[2] = logits_out
+                out_buf[3] = logs_out
+                c = 4
+            } else if write_logs {
+                out_buf[1] = logs_out
+                c = 2
+            }
+        }
+        .FusedLayerNorm {
+            mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
+            norm_out, scaled_out, out, full, write_centered, write_dev, write_norm, ..
+        } => {
+            out_buf[0] = out
+            c = 1
+            if full {
+                out_buf[1] = mean_out
+                out_buf[2] = centered_out
+                out_buf[3] = sq_out
+                out_buf[4] = var_out
+                out_buf[5] = stab_out
+                out_buf[6] = dev_out
+                out_buf[7] = norm_out
+                out_buf[8] = scaled_out
+                c = 9
+            } else {
+                if write_centered { out_buf[c] = centered_out; c += 1 }
+                if write_dev { out_buf[c] = dev_out; c += 1 }
+                if write_norm { out_buf[c] = norm_out; c += 1 }
+            }
+        }
+        .FusedRMSNorm {
+            sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out,
+            full, write_inv_rms, write_norm, ..
+        } => {
+            out_buf[0] = out
+            c = 1
+            if full {
+                out_buf[1] = sq_out
+                out_buf[2] = mean_sq_out
+                out_buf[3] = stab_out
+                out_buf[4] = inv_rms_out
+                out_buf[5] = norm_out
+                c = 6
+            } else {
+                if write_inv_rms { out_buf[c] = inv_rms_out; c += 1 }
+                if write_norm { out_buf[c] = norm_out; c += 1 }
+            }
+        }
+        .FusedMatmul2DBiasFull { mm_out, copy_out, has_copy, bias_out, .. } => {
+            out_buf[0] = mm_out
+            out_buf[1] = bias_out
+            c = 2
+            if has_copy { out_buf[2] = copy_out; c = 3 }
+        }
+        .FusedSwiGLU { silu_out, out, write_silu, .. } => {
+            out_buf[0] = out
+            c = 1
+            if write_silu { out_buf[1] = silu_out; c = 2 }
+        }
+        .FusedMseForward { res_out, loss_out, .. } => {
+            out_buf[0] = res_out
+            out_buf[1] = loss_out
+            c = 2
+        }
+        .FusedAdamPowers { p1_out, c1_out, p2_out, c2_out, .. } => {
+            out_buf[0] = p1_out
+            out_buf[1] = c1_out
+            out_buf[2] = p2_out
+            out_buf[3] = c2_out
+            c = 4
+        }
+        .FusedAdamStep { m_out, v_out, w_out, .. } => {
+            out_buf[0] = m_out
+            out_buf[1] = v_out
+            out_buf[2] = w_out
+            c = 3
+        }
+        .FusedSgdStep { m_out, w_out, has_mom, .. } => {
+            out_buf[0] = w_out
+            c = 1
+            if has_mom { out_buf[1] = m_out; c = 2 }
+        }
+        .FusedRmspropStep { sq_out, w_out, .. } => {
+            out_buf[0] = sq_out
+            out_buf[1] = w_out
+            c = 2
+        }
+        .FusedAdagradStep { acc_out, w_out, .. } => {
+            out_buf[0] = acc_out
+            out_buf[1] = w_out
+            c = 2
+        }
+        .FusedLionStep { m_out, w_out, .. } => {
+            out_buf[0] = m_out
+            out_buf[1] = w_out
+            c = 2
+        }
+        .Extended { .. } => { c = 0 }
+    }
+    c
+}
+
+priv fn build_fused_pool_schedule(g: Graph, plan: CpuPlan) -> FusedPoolSchedule {
+    if plan.has_extended {
+        return FusedPoolSchedule {
+            built: true,
+            supported: false,
+            pool_buffers: 0,
+            pooled_bytes: 0,
+            slot_to_pool: [],
+            pool_capacities: [],
+        }
+    }
+    let steps = g.steps.view_of()
+    let n = steps.len()
+    let instrs = plan.instrs.view_of()
+    let m = instrs.len()
+    let last_use = Vec.filled(n, 0u64)
+
+    for k in 0..m {
+        let outs: [u64; 9] = [0u64; 9]
+        let oc = collect_instr_writes(instrs[k], mut outs)
+        for j in 0..oc {
+            let s = outs[j]
+            if k > last_use[s] { last_use[s] = k }
+        }
+        record_instr_read_uses(instrs[k], steps, mut last_use.view_of_mut(), k)
+    }
+
+    if g.objective is .Some(obj) && obj.slot < n && !(steps[obj.slot].op is .Leaf) {
+        last_use[obj.slot] = m
+    }
+    for u in g.updates {
+        if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
+            last_use[u.source.slot] = m
+        }
+    }
+
+    let slot_to_pool: Vec<Option<u64>> = Vec.filled(n, .None)
+    let pool_capacities: Vec<u64> = []
+    let pool_free_after: Vec<u64> = []
+    let outs: [u64; 9] = [0u64; 9]
+
+    for k in 0..m {
+        let oc = collect_instr_writes(instrs[k], mut outs)
+        for j in 0..oc {
+            let s = outs[j]
+            let need = shape_numel(steps[s].shape)
+            let best_fit: Option<u64> = .None
+            let best_fit_cap: u64 = std.u64.MAX
+            let best_grow: Option<u64> = .None
+            let best_grow_cap: u64 = 0
+            for p in 0..pool_capacities.len() {
+                if pool_free_after[p] >= k { continue }
+                let cap = pool_capacities[p]
+                if cap >= need {
+                    if cap < best_fit_cap {
+                        best_fit_cap = cap
+                        best_fit = .Some(p)
+                    }
+                } else if cap >= best_grow_cap {
+                    best_grow_cap = cap
+                    best_grow = .Some(p)
+                }
+            }
+            let chosen: u64 = if best_fit is .Some(p) {
+                p
+            } else if best_grow is .Some(p) {
+                pool_capacities[p] = need
+                p
+            } else {
+                let p = pool_capacities.len()
+                pool_capacities.push(need)
+                pool_free_after.push(0)
+                p
+            }
+            pool_free_after[chosen] = last_use[s]
+            slot_to_pool[s] = .Some(chosen)
+        }
+    }
+
+    let pooled_bytes: u64 = 0
+    for cap in pool_capacities { pooled_bytes += cap * 4 }
+    FusedPoolSchedule {
+        built: true,
+        supported: true,
+        pool_buffers: pool_capacities.len(),
+        pooled_bytes,
+        slot_to_pool,
+        pool_capacities,
+    }
+}
+
+priv fn recycle_g_values_pool(mut g: Graph, mut cache: PoolCache) {
+    let np = cache.pool_owner.len()
+    for pid in 0..np {
+        if cache.pool_owner[pid] is .Some(owner) {
+            if move g.values[owner].take() is .Some(t) {
+                cache.slot_dims[owner] = .Some(move t.dims)
+                cache.pool_bufs[pid] = .Some(move t.values)
+            }
+            cache.pool_owner[pid] = .None
+        }
+    }
+}
+
+priv fn run_fused_pooled_train(
+    mut g: Graph,
+    loss: Node,
+) -> f32 fails { Error } {
+    let cache: PoolCache = match move g.pool_cache.take() {
+        .Some(c) => move c
+        .None => new_pool_cache()
+    }
+    let result_val: f32 = 0.0
+    let outcome = try {
+        prepare_pool_cache(mut cache, g.steps, g.train_plan.pool_sched.pool_capacities, false)
+        let n_instrs = g.train_plan.instrs.len()
+        let all_updates_finite = true
+        let outs: [u64; 9] = [0u64; 9]
+
+        for k in 0..n_instrs {
+            let instr = g.train_plan.instrs[k]
+            let oc = collect_instr_writes(instr, mut outs)
+            for j in 0..oc {
+                let s = outs[j]
+                let .Some(pid) = g.train_plan.pool_sched.slot_to_pool[s] else { fail .NotEvaluated }
+                let need = shape_numel(g.steps[s].shape)
+                let buf: Vec<f32> = if cache.pool_owner[pid] is .Some(prev_slot) {
+                    let .Some(prev_t) = move g.values[prev_slot].take() else { fail .NotEvaluated }
+                    cache.slot_dims[prev_slot] = .Some(move prev_t.dims)
+                    move prev_t.values
+                } else {
+                    let .Some(fresh) = move cache.pool_bufs[pid].take() else { fail .NotEvaluated }
+                    move fresh
+                }
+                resize_pool_vec(mut buf, need)
+                let dims: Vec<u64> = match move cache.slot_dims[s].take() {
+                    .Some(d) => move d
+                    .None => g.steps[s].shape.clone()
+                }
+                g.values[s] = .Some(Tensor { dims: move dims, values: move buf })
+                cache.pool_owner[pid] = .Some(s)
+            }
+            let single = g.train_plan.instrs.view_of()[k..k + 1]
+            let steps_view = g.steps.view_of()
+            if !run_instrs_direct_slice(single, steps_view, mut g.values.view_of_mut(), 1)? {
+                all_updates_finite = false
+            }
+        }
+
+        let value = value_at(g.values, loss)?.item()?
+        if !value.is_finite() || !all_updates_finite { fail .NonFinite }
+        for slot in g.train_plan.unchecked_updates {
+            if !all_finite_simd(value_at_slot(g.values, slot)?.data()) { fail .NonFinite }
+        }
+
+        // Snapshot any leaf-sourced updates first so target mutations never alias a later source.
+        let has_leaf_src = for u in g.updates {
+            if g.steps[u.source.slot].op is .Leaf { break true }
+        } else {
+            false
+        }
+        let leaf_srcs: Vec<Option<Tensor>> = if has_leaf_src {
+            let v: Vec<Option<Tensor>> = Vec.with_capacity(g.updates.len())
+            for u in g.updates {
+                if g.steps[u.source.slot].op is .Leaf {
+                    v.push(.Some(value_at(g.values, u.source)?.to_owned()))
+                } else {
+                    v.push(.None)
+                }
+            }
+            move v
+        } else {
+            []
+        }
+
+        // Atomically commit all updates into target leaves (copying out of pooled buffers so
+        // physical pool buffers stay owned by `PoolCache` and computed `g.values` return to None).
+        for ui in 0..g.updates.len() {
+            let u = g.updates[ui]
+            let dst = take_buf(mut g, u.target.slot)?
+            let cp_ok = try {
+                let src_data = if has_leaf_src && leaf_srcs[ui] is .Some(t) {
+                    t.data()
+                } else {
+                    value_at(g.values, u.source)?.data()
+                }
+                let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src_data)
+            }
+            g.values[u.target.slot] = .Some(move dst)
+            cp_ok?
+        }
+        result_val = value
+    }
+    recycle_g_values_pool(mut g, mut cache)
+    g.pool_cache = .Some(move cache)
+    g.ready = 0
+    outcome?
+    result_val
 }
 
 priv fn validate_train_plan(g: Graph, loss: Node, plan: MemoryPlan) fails { Error } {
@@ -293,55 +990,92 @@ priv fn validate_train_plan(g: Graph, loss: Node, plan: MemoryPlan) fails { Erro
     }
 }
 
+priv fn ensure_fused_pool(mut g: Graph) fails { Error } {
+    let count = g.steps.len()
+    if g.train_plan.compiled_count != count {
+        g.train_plan = compile_plan(g, count, true)?
+    }
+    if !g.train_plan.pool_sched.built {
+        let fp = build_fused_pool_schedule(g, g.train_plan)
+        g.train_plan.pool_sched = move fp
+    }
+}
+
 /// Executes one training step using a pre-computed `MemoryPlan` (from `Graph.plan_train_memory()`),
-/// allocating only `plan.pool_buffers` reusable CPU buffers for all forward/backward/optimizer
+/// allocating at most `plan.pool_buffers` reusable CPU buffers for all forward/backward/optimizer
 /// intermediates while preserving atomic `NonFinite` rollback and keeping leaves intact.
 pub fn Graph.train_step_pooled_with(mut g: Graph, plan: MemoryPlan) -> f32 fails { Error } {
     let loss = g.objective()?
     validate_train_plan(g, loss, plan)?
     g.ready = 0
-    let live_slots = execute_pooled_steps(mut g, plan)?
-
-    // Verify scalar objective and every staged update source are finite BEFORE mutating any leaf.
-    let value = lookup_value(live_slots, g.values, loss)?.item()?
-    if !value.is_finite() { fail .NonFinite }
-    for u in g.updates {
-        if !all_finite_simd(lookup_value(live_slots, g.values, u.source)?.data()) {
-            fail .NonFinite
-        }
+    ensure_fused_pool(mut g)?
+    if g.train_plan.pool_sched.supported
+        && g.train_plan.pool_sched.pool_buffers <= plan.pool_buffers
+        && g.train_plan.pool_sched.pooled_bytes <= plan.pooled_bytes
+    {
+        return run_fused_pooled_train(mut g, loss)?
     }
 
-    // Snapshot any leaf-sourced updates first so target mutations never alias a later source.
-    let leaf_srcs: Vec<Option<Tensor>> = Vec.filled(g.updates.len(), .None)
-    for ui in 0..g.updates.len() {
-        let src_node = g.updates[ui].source
-        if live_slots[src_node.slot].is_none() {
-            leaf_srcs[ui] = .Some(value_at(g.values, src_node)?.to_owned())
-        }
+    // Fallback: direct unfused pooled execution honoring `plan.slot_to_pool` exactly.
+    let cache: PoolCache = match move g.pool_cache.take() {
+        .Some(c) => move c
+        .None => new_pool_cache()
     }
-
-    // Atomically commit all parameter, optimizer-state, and auxiliary buffer updates into leaves.
-    for ui in 0..g.updates.len() {
-        let u = g.updates[ui]
-        let src_data = if live_slots[u.source.slot] is .Some(t) {
-            t.data()
-        } else if leaf_srcs[ui] is .Some(t) {
-            t.data()
-        } else {
-            fail .NotEvaluated
+    let result_val: f32 = 0.0
+    let outcome = try {
+        run_unfused_pooled_into_cache(g, plan, mut cache)?
+        let value = lookup_value(cache.live_slots, g.values, loss)?.item()?
+        if !value.is_finite() { fail .NonFinite }
+        for u in g.updates {
+            if !all_finite_simd(lookup_value(cache.live_slots, g.values, u.source)?.data()) {
+                fail .NonFinite
+            }
         }
-        let dst = take_buf(mut g, u.target.slot)?
-        let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src_data)
-        g.values[u.target.slot] = .Some(move dst)
+        let leaf_srcs: Vec<Option<Tensor>> = Vec.filled(g.updates.len(), .None)
+        for ui in 0..g.updates.len() {
+            let src_node = g.updates[ui].source
+            if cache.live_slots[src_node.slot].is_none() {
+                leaf_srcs[ui] = .Some(value_at(g.values, src_node)?.to_owned())
+            }
+        }
+        for ui in 0..g.updates.len() {
+            let u = g.updates[ui]
+            let dst = take_buf(mut g, u.target.slot)?
+            let cp_ok = try {
+                let src_data = if cache.live_slots[u.source.slot] is .Some(t) {
+                    t.data()
+                } else if leaf_srcs[ui] is .Some(t) {
+                    t.data()
+                } else {
+                    fail .NotEvaluated
+                }
+                let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src_data)
+            }
+            g.values[u.target.slot] = .Some(move dst)
+            cp_ok?
+        }
+        result_val = value
     }
-
+    recycle_live_pool(mut cache)
+    g.pool_cache = .Some(move cache)
     g.ready = 0
-    value
+    outcome?
+    result_val
 }
 
 /// Plans and executes one pooled CPU training step, packing non-overlapping forward/backward/
 /// optimizer intermediates into reusable pool buffers with atomic `NonFinite` rollback.
 pub fn Graph.train_step_pooled(mut g: Graph) -> f32 fails { Error } {
+    let loss = g.objective()?
+    for u in g.updates {
+        let _ = g.step(u.target)?
+        let _ = g.step(u.source)?
+    }
+    g.ready = 0
+    ensure_fused_pool(mut g)?
+    if g.train_plan.pool_sched.supported {
+        return run_fused_pooled_train(mut g, loss)?
+    }
     let plan = g.plan_train_memory()?
     g.train_step_pooled_with(plan)?
 }
@@ -384,31 +1118,16 @@ priv fn remap_op(op: Op, start: u64, end: u64, remapped: [Option<Node>]) -> Op {
     remap_op_with(op) { n => remap_node(n, start, end, remapped) }
 }
 
-priv fn is_interior_computed(steps: [Step], slot: u64, start: u64, end: u64, output_slot: u64) -> bool {
-    slot >= start && slot <= end && slot != output_slot && !(steps[slot].op is .Leaf)
-}
-
-priv fn op_uses_interior(steps: [Step], op: Op, start: u64, end: u64, output_slot: u64) -> bool {
-    let (slots, arity) = op_input_slots(op)
-    for k in 0..arity {
-        if is_interior_computed(steps, slots[k], start, end, output_slot) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn segment_has_external_interior_use(
+priv fn segment_has_external_interior_use_fast(
     steps: [Step],
+    max_use: [u64],
     start: u64,
     end: u64,
     output_slot: u64,
-    limit: u64,
 ) -> bool {
-    for j in end + 1..limit {
-        if op_uses_interior(steps, steps[j].op, start, end, output_slot) {
-            return true
-        }
+    for s in start..end + 1 {
+        if s == output_slot || steps[s].op is .Leaf { continue }
+        if max_use[s] > end { return true }
     }
     false
 }
@@ -472,13 +1191,22 @@ pub fn Graph.backward_checkpointed(mut g: Graph, loss: Node) -> Gradients fails 
     let d = Gradients { entries: Vec.filled(n, .None) }
     d.entries[loss.slot] = .Some((loss, seed))
 
+    // Precompute last forward user per slot in O(N) so segment external-use checks are O(span).
+    let max_use = Vec.filled(n, 0u64)
+    for j in 0..n {
+        let (ins, arity) = op_input_slots(g.steps[j].op)
+        for k in 0..arity {
+            if ins[k] < n && j > max_use[ins[k]] { max_use[ins[k]] = j }
+        }
+    }
+
     for j in 0..n {
         let i = n - 1 - j
         let .Some(pair) = d.entries[i] else { continue }
         if find_segment_for_output(g.segments, i) is .Some(span) {
             let seg_start = span.0
             let seg_end = span.1
-            if !segment_has_external_interior_use(g.steps, seg_start, seg_end, i, n) {
+            if !segment_has_external_interior_use_fast(g.steps, max_use, seg_start, seg_end, i) {
                 let (clone_start, clone_end, cloned_out) = rematerialize_segment(mut g, seg_start, seg_end)
                 if clone_end > clone_start {
                     if d.entries.len() < clone_end {

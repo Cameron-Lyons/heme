@@ -65,12 +65,44 @@ priv fn gen_softmax_f64(logits: [f32]) -> Vec<f64> fails { Error } {
     if !max_v.is_finite() { fail .NonFinite }
     let probs = Vec.filled(n, 0.0f64)
     let sum: f64 = 0.0
-    for i in 0..n {
-        let v = logits[i]
-        if v.is_finite() {
-            let e = (v.to_f64() - max_v).exp()
-            probs[i] = e
-            sum += e
+    if max_v.abs() <= 1.0e20 && n <= MAX_SIMD_LEN {
+        let max_f32 = std.simd.f32x8.splat(max_v.to_f32())
+        let zero_v = std.simd.f32x8.splat(0.0)
+        let fmax_d = -87.33654475
+        let i: u64 = 0
+        while i + 8 <= n {
+            let v = std.simd.f32x8.load_slice(logits, i)
+            let d = std.simd.f32x8.min(v - max_f32, zero_v)
+            let earr = exp_nonpos_f32x8(d).to_array()
+            for lane in 0..8 {
+                let idx = i + lane
+                let lv = logits[idx]
+                if lv.is_finite() {
+                    let df = lv.to_f64() - max_v
+                    let e = if df < fmax_d { df.exp() } else { earr[lane].to_f64() }
+                    probs[idx] = e
+                    sum += e
+                }
+            }
+            i += 8
+        }
+        while i < n {
+            let lv = logits[i]
+            if lv.is_finite() {
+                let e = (lv.to_f64() - max_v).exp()
+                probs[i] = e
+                sum += e
+            }
+            i += 1
+        }
+    } else {
+        for i in 0..n {
+            let v = logits[i]
+            if v.is_finite() {
+                let e = (v.to_f64() - max_v).exp()
+                probs[i] = e
+                sum += e
+            }
         }
     }
     if !sum.is_finite() || sum <= 0.0 { fail .NonFinite }
@@ -103,6 +135,803 @@ priv fn gen_sample_categorical(probs: [f64], mut rng: std.rand.Rng) -> u64 fails
     fallback
 }
 
+@inline(always)
+priv fn gen_scored_worse(a: GenScoredId, b: GenScoredId) -> bool {
+    // Min-heap comparator: returns true when `a` is WORSE than `b` (smaller score or larger id).
+    a.score < b.score || (a.score == b.score && a.id > b.id)
+}
+
+priv fn gen_scored_heap_push_bounded(mut heap: Vec<GenScoredId>, cand: GenScoredId, k: u64) {
+    if heap.len() < k {
+        let i = heap.len()
+        heap.push(cand)
+        while i > 0 {
+            let p = (i - 1) / 2
+            if gen_scored_worse(heap[i], heap[p]) {
+                let tmp = heap[p]
+                heap[p] = heap[i]
+                heap[i] = tmp
+                i = p
+            } else {
+                break
+            }
+        }
+        return
+    }
+    if !gen_scored_worse(heap[0], cand) { return }
+    heap[0] = cand
+    let n = heap.len()
+    let i: u64 = 0
+    loop {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let worst = if r < n && gen_scored_worse(heap[r], heap[l]) { r } else { l }
+        if gen_scored_worse(heap[worst], heap[i]) {
+            let tmp = heap[i]
+            heap[i] = heap[worst]
+            heap[worst] = tmp
+            i = worst
+        } else {
+            break
+        }
+    }
+}
+
+priv fn gen_collect_penalized(
+    generated_ids: [u64],
+    vocab: u64,
+    src: [f32],
+    config: SamplingConfig,
+) -> Vec<(u64, f64)> fails { Error } {
+    let sorted = generated_ids.to_vec()
+    sorted.sort()
+    let rep = config.repetition_penalty.to_f64()
+    let pres = config.presence_penalty.to_f64()
+    let freq = config.frequency_penalty.to_f64()
+    let out: Vec<(u64, f64)> = []
+    let i: u64 = 0
+    let n = sorted.len()
+    while i < n {
+        let id = sorted[i]
+        if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+        let cnt: u64 = 1
+        while i + cnt < n && sorted[i + cnt] == id { cnt += 1 }
+        let raw = src[id]
+        if !raw.is_finite() && raw != std.f32.NEG_INFINITY { fail .NonFinite }
+        let s = raw.to_f64()
+        if s.is_finite() {
+            if config.repetition_penalty != 1.0 {
+                s = if s < 0.0 { s * rep } else { s / rep }
+            }
+            if config.presence_penalty != 0.0 { s -= pres }
+            if config.frequency_penalty != 0.0 { s -= freq * cnt.to_f64() }
+            if !s.is_finite() { fail .NonFinite }
+        }
+        out.push((id, s))
+        i += cnt
+    }
+    out
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gen_argmax_simd_nop_fast(src: [f32]) -> u64 fails { Error } {
+    let n = src.len()
+    assert n <= MAX_SIMD_LEN && n > 0
+    let fmax_v = std.simd.f32x8.splat(std.f32.MAX)
+    let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let m0 = neg_inf_v
+    let m1 = neg_inf_v
+    let m2 = neg_inf_v
+    let m3 = neg_inf_v
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24)
+        if !std.simd.boolx8.all(v0 <= fmax_v)
+            || !std.simd.boolx8.all(v1 <= fmax_v)
+            || !std.simd.boolx8.all(v2 <= fmax_v)
+            || !std.simd.boolx8.all(v3 <= fmax_v) {
+            fail .NonFinite
+        }
+        m0 = std.simd.f32x8.max(m0, v0)
+        m1 = std.simd.f32x8.max(m1, v1)
+        m2 = std.simd.f32x8.max(m2, v2)
+        m3 = std.simd.f32x8.max(m3, v3)
+        i += 32
+    }
+    let mv = std.simd.f32x8.max(std.simd.f32x8.max(m0, m1), std.simd.f32x8.max(m2, m3))
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        if !std.simd.boolx8.all(v <= fmax_v) { fail .NonFinite }
+        mv = std.simd.f32x8.max(mv, v)
+        i += 8
+    }
+    let peak = std.simd.f32x8.reduce_max(mv)
+    while i < n {
+        let v = src[i]
+        if !v.is_finite() && v != std.f32.NEG_INFINITY { fail .NonFinite }
+        if v > peak { peak = v }
+        i += 1
+    }
+    if !peak.is_finite() { fail .NonFinite }
+    let pv = std.simd.f32x8.splat(peak)
+    let j: u64 = 0
+    while j + 8 <= n {
+        let v = std.simd.f32x8.load_slice(src, j)
+        if !std.simd.boolx8.all(v < pv) {
+            for lane in 0..8 {
+                if src[j + lane] == peak { return j + lane }
+            }
+        }
+        j += 8
+    }
+    while j < n {
+        if src[j] == peak { return j }
+        j += 1
+    }
+    0
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gen_select_topk_fast(
+    src: [f32],
+    pen: [(u64, f64)],
+    inv_t: f64,
+    temp_f64: f64,
+    scale_temp: bool,
+    k: u64,
+) -> Vec<GenScoredId> fails { Error } {
+    let n = src.len()
+    assert n <= MAX_SIMD_LEN
+    let heap: Vec<GenScoredId> = Vec.with_capacity(k)
+    for entry in pen {
+        let s = entry.1
+        if s.is_finite() {
+            let scaled = if scale_temp { s * inv_t } else { s }
+            gen_scored_heap_push_bounded(mut heap, GenScoredId { score: scaled, id: entry.0 }, k)
+        }
+    }
+
+    let fmax_v = std.simd.f32x8.splat(std.f32.MAX)
+    let f32_max_f64 = std.f32.MAX.to_f64()
+    let pen_idx: u64 = 0
+    let pen_len = pen.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        if !std.simd.boolx8.all(v <= fmax_v) { fail .NonFinite }
+        let has_pen = pen_idx < pen_len && pen[pen_idx].0 < i + 8
+        if !has_pen && heap.len() == k {
+            let worst_s = heap[0].score
+            let raw_cut_f64 = if scale_temp { worst_s * temp_f64 } else { worst_s }
+            let safe_cut_f64 = raw_cut_f64 - raw_cut_f64.abs() * 1.0e-5 - 1.0e-30
+            if safe_cut_f64 > -f32_max_f64 && safe_cut_f64 < f32_max_f64 {
+                let cv = std.simd.f32x8.splat(safe_cut_f64.to_f32())
+                if std.simd.boolx8.all(v < cv) {
+                    i += 8
+                    continue
+                }
+            }
+        }
+        for lane in 0..8 {
+            let idx = i + lane
+            if pen_idx < pen_len && pen[pen_idx].0 == idx {
+                pen_idx += 1
+                continue
+            }
+            let rv = src[idx]
+            if rv.is_finite() {
+                let sc = if scale_temp { rv.to_f64() * inv_t } else { rv.to_f64() }
+                gen_scored_heap_push_bounded(mut heap, GenScoredId { score: sc, id: idx }, k)
+            }
+        }
+        i += 8
+    }
+    while i < n {
+        let rv = src[i]
+        if !rv.is_finite() && rv != std.f32.NEG_INFINITY { fail .NonFinite }
+        if pen_idx < pen_len && pen[pen_idx].0 == i {
+            pen_idx += 1
+            i += 1
+            continue
+        }
+        if rv.is_finite() {
+            let sc = if scale_temp { rv.to_f64() * inv_t } else { rv.to_f64() }
+            gen_scored_heap_push_bounded(mut heap, GenScoredId { score: sc, id: i }, k)
+        }
+        i += 1
+    }
+    if heap.is_empty() { fail .NonFinite }
+    heap.sort_by(gen_cmp_scored_desc)
+    heap
+}
+
+priv fn gen_filter_sorted_prefix(
+    active: [GenScoredId],
+    config: SamplingConfig,
+) -> (u64, Vec<f64>) {
+    let keep_len = active.len()
+    if config.top_k > 0 && config.top_k < keep_len {
+        keep_len = config.top_k
+    }
+    let max_s = active[0].score
+    let exp_vals = Vec.filled(keep_len, 0.0f64)
+    let exp_sum: f64 = 0.0
+    for i in 0..keep_len {
+        let e = (active[i].score - max_s).exp()
+        exp_vals[i] = e
+        exp_sum += e
+    }
+    let inv_sum = 1.0 / exp_sum
+
+    if config.min_p > 0.0 {
+        let p_max = exp_vals[0] * inv_sum
+        let thresh = config.min_p.to_f64() * p_max
+        let new_len: u64 = 1
+        while new_len < keep_len && (exp_vals[new_len] * inv_sum) >= thresh {
+            new_len += 1
+        }
+        keep_len = new_len
+        if config.top_p < 1.0 {
+            exp_sum = 0.0
+            for i in 0..keep_len { exp_sum += exp_vals[i] }
+            inv_sum = 1.0 / exp_sum
+        }
+    }
+
+    if config.top_p < 1.0 {
+        let cum: f64 = 0.0
+        let new_len: u64 = 0
+        let tp = config.top_p.to_f64()
+        for i in 0..keep_len {
+            new_len = i + 1
+            cum += exp_vals[i] * inv_sum
+            if cum >= tp { break }
+        }
+        keep_len = std.num.max(new_len, 1)
+    }
+    exp_vals.truncate(keep_len)
+    (keep_len, move exp_vals)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gen_diff_bucket(diff: f64) -> u64 {
+    if diff >= 0.0 { return 1023 }
+    let nd = -diff * 64.0
+    if nd >= 1023.0 { return 0 }
+    1023 - nd.floor().to_u64()
+}
+
+// O(V) exact 1024-bucket nucleus/min-p filter avoiding O(V log V) full-vocab sort on large vocabs.
+priv fn gen_filter_buckets_inplace(
+    mut scores_f64: [f64],
+    max_s: f64,
+    config: SamplingConfig,
+) {
+    let vocab = scores_f64.len()
+    let neg_inf = std.f64.NEG_INFINITY
+
+    // First apply min_p if enabled (threshold: exp(s - max_s) >= min_p, exact since inv_sum cancels).
+    if config.min_p > 0.0 {
+        let mp = config.min_p.to_f64()
+        let log_mp = mp.ln() - 1.0e-12
+        for i in 0..vocab {
+            let s = scores_f64[i]
+            if s.is_finite() {
+                let d = s - max_s
+                if d < log_mp || d.exp() < mp {
+                    scores_f64[i] = neg_inf
+                }
+            }
+        }
+    }
+    if config.top_p >= 1.0 { return }
+
+    // 1024-bucket histogram of exp(score - max_s) (resolution 1/64 in log-space).
+    let b_sum: [f64; 1024] = [0.0; 1024]
+    let b_cnt: [u64; 1024] = [0u64; 1024]
+    let total_sum: f64 = 0.0
+    let fmax_d = -87.33654475
+    let i: u64 = 0
+    while i + 8 <= vocab {
+        let d_arr: [f32; 8] = [
+            if scores_f64[i].is_finite() { (scores_f64[i] - max_s).to_f32() } else { -100.0 },
+            if scores_f64[i + 1].is_finite() { (scores_f64[i + 1] - max_s).to_f32() } else { -100.0 },
+            if scores_f64[i + 2].is_finite() { (scores_f64[i + 2] - max_s).to_f32() } else { -100.0 },
+            if scores_f64[i + 3].is_finite() { (scores_f64[i + 3] - max_s).to_f32() } else { -100.0 },
+            if scores_f64[i + 4].is_finite() { (scores_f64[i + 4] - max_s).to_f32() } else { -100.0 },
+            if scores_f64[i + 5].is_finite() { (scores_f64[i + 5] - max_s).to_f32() } else { -100.0 },
+            if scores_f64[i + 6].is_finite() { (scores_f64[i + 6] - max_s).to_f32() } else { -100.0 },
+            if scores_f64[i + 7].is_finite() { (scores_f64[i + 7] - max_s).to_f32() } else { -100.0 },
+        ]
+        let earr = exp_nonpos_f32x8(std.simd.f32x8.from_array(d_arr)).to_array()
+        for lane in 0..8 {
+            let idx = i + lane
+            let s = scores_f64[idx]
+            if s.is_finite() {
+                let d = s - max_s
+                let e = if d < fmax_d { d.exp() } else { earr[lane].to_f64() }
+                let bk = gen_diff_bucket(d)
+                b_sum[bk] += e
+                b_cnt[bk] += 1
+                total_sum += e
+            }
+        }
+        i += 8
+    }
+    while i < vocab {
+        let s = scores_f64[i]
+        if s.is_finite() {
+            let d = s - max_s
+            let e = d.exp()
+            let bk = gen_diff_bucket(d)
+            b_sum[bk] += e
+            b_cnt[bk] += 1
+            total_sum += e
+        }
+        i += 1
+    }
+
+    let target = config.top_p.to_f64() * total_sum
+    let cum_above: f64 = 0.0
+    let cut_bk: u64 = 0
+    for rev in 0..1024 {
+        let bk = 1023 - rev
+        if cum_above + b_sum[bk] >= target {
+            cut_bk = bk
+            break
+        }
+        cum_above += b_sum[bk]
+    }
+
+    // Collect ONLY boundary bucket `cut_bk` to sort, drop everything `< cut_bk`.
+    let mid: Vec<GenScoredId> = Vec.with_capacity(b_cnt[cut_bk])
+    for j in 0..vocab {
+        let s = scores_f64[j]
+        if !s.is_finite() { continue }
+        let bk = gen_diff_bucket(s - max_s)
+        if bk < cut_bk {
+            scores_f64[j] = neg_inf
+        } else if bk == cut_bk {
+            mid.push(GenScoredId { score: s, id: j })
+        }
+    }
+    if mid.is_empty() { return }
+    mid.sort_by(gen_cmp_scored_desc)
+    let cum = cum_above
+    let keep_mid: u64 = 0
+    for m_i in 0..mid.len() {
+        keep_mid = m_i + 1
+        cum += (mid[m_i].score - max_s).exp()
+        if cum >= target { break }
+    }
+    if cum_above == 0.0 && keep_mid == 0 { keep_mid = 1 }
+    for m_i in keep_mid..mid.len() {
+        scores_f64[mid[m_i].id] = neg_inf
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gen_sample_topp_fast(
+    src: [f32],
+    pen: [(u64, f64)],
+    config: SamplingConfig,
+    mut rng: std.rand.Rng,
+) -> Option<u64> fails { Error } {
+    let vocab = src.len()
+    if vocab < 256 || vocab > MAX_SIMD_LEN { return .None }
+    if config.temperature < 1.0e-4 || config.temperature > 1.0e4 { return .None }
+    let pen_len = pen.len()
+    for e in pen {
+        if e.1.is_finite() && e.1.abs() > 1.0e20 { return .None }
+    }
+
+    // Pass 1: 4x-unrolled AVX2 finiteness check + max logit.
+    let fmax_v = std.simd.f32x8.splat(std.f32.MAX)
+    let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let m0 = neg_inf_v
+    let m1 = neg_inf_v
+    let m2 = neg_inf_v
+    let m3 = neg_inf_v
+    let i: u64 = 0
+    while i + 32 <= vocab {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24)
+        if !std.simd.boolx8.all(v0 <= fmax_v)
+            || !std.simd.boolx8.all(v1 <= fmax_v)
+            || !std.simd.boolx8.all(v2 <= fmax_v)
+            || !std.simd.boolx8.all(v3 <= fmax_v) {
+            fail .NonFinite
+        }
+        m0 = std.simd.f32x8.max(m0, v0)
+        m1 = std.simd.f32x8.max(m1, v1)
+        m2 = std.simd.f32x8.max(m2, v2)
+        m3 = std.simd.f32x8.max(m3, v3)
+        i += 32
+    }
+    let mv = std.simd.f32x8.max(std.simd.f32x8.max(m0, m1), std.simd.f32x8.max(m2, m3))
+    while i + 8 <= vocab {
+        let v = std.simd.f32x8.load_slice(src, i)
+        if !std.simd.boolx8.all(v <= fmax_v) { fail .NonFinite }
+        mv = std.simd.f32x8.max(mv, v)
+        i += 8
+    }
+    let max_raw = std.simd.f32x8.reduce_max(mv)
+    while i < vocab {
+        let v = src[i]
+        if !(v <= std.f32.MAX) { fail .NonFinite }
+        if v > max_raw { max_raw = v }
+        i += 1
+    }
+    if pen_len > 0 {
+        // Recompute exact max accounting for sparse penalized slots.
+        let p_max = std.f32.NEG_INFINITY
+        let pi: u64 = 0
+        for e in pen {
+            if e.1.is_finite() {
+                let ef = e.1.to_f32()
+                if ef > p_max { p_max = ef }
+            }
+        }
+        let max_hit_pen = for e in pen {
+            if src[e.0] == max_raw { break true }
+        } else {
+            false
+        }
+        if max_hit_pen {
+            let best_u = p_max
+            for j in 0..vocab {
+                if pi < pen_len && pen[pi].0 == j {
+                    pi += 1
+                    continue
+                }
+                let rv = src[j]
+                if rv > best_u { best_u = rv }
+            }
+            max_raw = best_u
+        } else if p_max > max_raw {
+            max_raw = p_max
+        }
+    }
+    if !max_raw.is_finite() { fail .NonFinite }
+    if max_raw.abs() > 1.0e20 { return .None }
+
+    let temp_f64 = config.temperature.to_f64()
+    let inv_t = (1.0 / temp_f64).to_f32()
+    let inv_t_v = std.simd.f32x8.splat(inv_t)
+    let max_v = std.simd.f32x8.splat(max_raw)
+    let zero_v = std.simd.f32x8.splat(0.0)
+    let scale64_v = std.simd.f32x8.splat(-64.0)
+    let max_bk_f = std.simd.f32x8.splat(1023.0)
+    let bk_top_i = std.simd.i32x8.splat(1023)
+    let has_min_p = config.min_p > 0.0
+    let min_p_v = std.simd.f32x8.splat(config.min_p)
+    let need_top_p = config.top_p < 1.0
+
+    // Pass 2: vectorized exp((x - max) / T) into compact f32 buffer + L1-resident 1024-bucket histogram.
+    let exp_vals = Vec.filled(vocab, 0.0f32)
+    let ev_m = exp_vals.view_of_mut()
+    let b_sum: [f32; 1024] = [0.0; 1024]
+    let b_cnt: [u32; 1024] = [0u32; 1024]
+    let total_sum: f64 = 0.0
+    let pen_idx: u64 = 0
+    let p: u64 = 0
+    while p + 8 <= vocab {
+        let v = std.simd.f32x8.load_slice(src, p)
+        if pen_idx < pen_len && pen[pen_idx].0 < p + 8 {
+            let arr = v.to_array()
+            while pen_idx < pen_len && pen[pen_idx].0 < p + 8 {
+                let pe = pen[pen_idx]
+                arr[pe.0 - p] = if pe.1.is_finite() { pe.1.to_f32() } else { std.f32.NEG_INFINITY }
+                pen_idx += 1
+            }
+            v = std.simd.f32x8.from_array(arr)
+        }
+        let diff = std.simd.f32x8.min((v - max_v) * inv_t_v, zero_v)
+        let ev = exp_nonpos_f32x8(diff)
+        let valid = v > neg_inf_v
+        ev = std.simd.f32x8.select(valid, ev, zero_v)
+        if has_min_p {
+            ev = std.simd.f32x8.select(ev >= min_p_v, ev, zero_v)
+        }
+        std.simd.f32x8.store_slice(ev, mut ev_m, p)
+        total_sum += std.simd.f32x8.reduce_add(ev).to_f64()
+        if need_top_p {
+            let nd = std.simd.f32x8.min(std.simd.f32x8.max(diff * scale64_v, zero_v), max_bk_f)
+            let bk_arr = (bk_top_i - std.simd.f32x8.to_i32(nd)).to_array()
+            let earr = ev.to_array()
+            if std.simd.boolx8.all(ev > zero_v) {
+                for lane in 0..8 {
+                    let bk = bk_arr[lane].to_u64()
+                    b_sum[bk] += earr[lane]
+                    b_cnt[bk] += 1u32
+                }
+            } else {
+                for lane in 0..8 {
+                    let e_f = earr[lane]
+                    if e_f > 0.0 {
+                        let bk = bk_arr[lane].to_u64()
+                        b_sum[bk] += e_f
+                        b_cnt[bk] += 1u32
+                    }
+                }
+            }
+        }
+        p += 8
+    }
+    while p < vocab {
+        let rv = if pen_idx < pen_len && pen[pen_idx].0 == p {
+            let pv = pen[pen_idx].1
+            pen_idx += 1
+            if pv.is_finite() { pv.to_f32() } else { std.f32.NEG_INFINITY }
+        } else {
+            src[p]
+        }
+        if rv.is_finite() {
+            let d = std.f32.min((rv - max_raw) * inv_t, 0.0)
+            let e_f = d.to_f64().exp().to_f32()
+            if !has_min_p || e_f >= config.min_p {
+                ev_m[p] = e_f
+                if e_f > 0.0 {
+                    total_sum += e_f.to_f64()
+                    if need_top_p {
+                        let bk = gen_diff_bucket(d.to_f64())
+                        b_sum[bk] += e_f
+                        b_cnt[bk] += 1u32
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+    if !total_sum.is_finite() || total_sum <= 0.0 { fail .NonFinite }
+
+    let ev_view = exp_vals.view_of()
+
+    // Direct SIMD block-sum CDF sampling when `top_p >= 1.0`.
+    if !need_top_p {
+        let target = rng.unit() * total_sum
+        let cdf: f64 = 0.0
+        let last_pos: u64 = 0
+        let j: u64 = 0
+        while j + 8 <= vocab {
+            let ev = std.simd.f32x8.load_slice(ev_view, j)
+            let bsum = std.simd.f32x8.reduce_add(ev).to_f64()
+            if bsum > 0.0 {
+                if cdf + bsum > target {
+                    for lane in 0..8 {
+                        let e_f = ev_view[j + lane]
+                        if e_f > 0.0 {
+                            cdf += e_f.to_f64()
+                            last_pos = j + lane
+                            if target < cdf { return .Some(j + lane) }
+                        }
+                    }
+                } else {
+                    cdf += bsum
+                    last_pos = j + 7
+                }
+            }
+            j += 8
+        }
+        while j < vocab {
+            let e_f = ev_view[j]
+            if e_f > 0.0 {
+                cdf += e_f.to_f64()
+                last_pos = j
+                if target < cdf { return .Some(j) }
+            }
+            j += 1
+        }
+        return .Some(last_pos)
+    }
+
+    // Pass 3: find exact top_p boundary bucket `cut_bk` in 1024-bucket histogram.
+    let tp_target = config.top_p.to_f64() * total_sum
+    let cum_above: f64 = 0.0
+    let cut_bk: u64 = 0
+    for rev in 0..1024 {
+        let bk = 1023 - rev
+        let bs64 = b_sum[bk].to_f64()
+        if cum_above + bs64 >= tp_target {
+            cut_bk = bk
+            break
+        }
+        cum_above += bs64
+    }
+
+    // Conservative exp_vals guard window around `cut_bk` so AVX2 skips ~95%+ of vocabulary!
+    let hi_diff_f64: f64 = if cut_bk >= 1023 {
+        1.0
+    } else {
+        -((1023 - cut_bk).to_f64() / 64.0) + 0.02
+    }
+    let lo_diff_f64: f64 = if cut_bk == 0 {
+        -1000.0
+    } else {
+        -((1024 - cut_bk).to_f64() / 64.0) - 0.02
+    }
+    let hi_guard: f32 = if cut_bk >= 1023 { 2.0 } else { hi_diff_f64.exp().to_f32() }
+    let lo_guard: f32 = if cut_bk == 0 { 0.0 } else { lo_diff_f64.exp().to_f32() }
+    let hi_guard_v = std.simd.f32x8.splat(hi_guard)
+    let lo_guard_v = std.simd.f32x8.splat(lo_guard)
+
+    // Collect ONLY boundary bucket `cut_bk` (~50-300 tokens on 32K vocab) and sort it.
+    let mid: Vec<GenScoredId> = Vec.with_capacity(b_cnt[cut_bk].to_u64())
+    let p_mid: u64 = 0
+    let j: u64 = 0
+    while j + 8 <= vocab {
+        let ev = std.simd.f32x8.load_slice(ev_view, j)
+        let has_pen = p_mid < pen_len && pen[p_mid].0 < j + 8
+        let in_band = (ev > lo_guard_v) & (ev < hi_guard_v)
+        if !has_pen && !std.simd.boolx8.any(in_band) {
+            j += 8
+            continue
+        }
+        for lane in 0..8 {
+            let idx = j + lane
+            let rv = if p_mid < pen_len && pen[p_mid].0 == idx {
+                let pv = pen[p_mid].1
+                p_mid += 1
+                if pv.is_finite() { pv.to_f32() } else { std.f32.NEG_INFINITY }
+            } else {
+                src[idx]
+            }
+            let e_f = ev_view[idx]
+            if e_f > 0.0 && e_f > lo_guard && e_f < hi_guard {
+                let d = std.f32.min((rv - max_raw) * inv_t, 0.0)
+                let nd = std.f32.min(std.f32.max(-d * 64.0, 0.0), 1023.0)
+                let bk = (1023 - nd.to_i32()).to_u64()
+                if bk == cut_bk {
+                    mid.push(GenScoredId { score: d.to_f64(), id: idx })
+                }
+            }
+        }
+        j += 8
+    }
+    while j < vocab {
+        let rv = if p_mid < pen_len && pen[p_mid].0 == j {
+            let pv = pen[p_mid].1
+            p_mid += 1
+            if pv.is_finite() { pv.to_f32() } else { std.f32.NEG_INFINITY }
+        } else {
+            src[j]
+        }
+        let e_f = ev_view[j]
+        if e_f > 0.0 {
+            let d = std.f32.min((rv - max_raw) * inv_t, 0.0)
+            let bk = gen_diff_bucket(d.to_f64())
+            if bk == cut_bk {
+                mid.push(GenScoredId { score: d.to_f64(), id: j })
+            }
+        }
+        j += 1
+    }
+
+    let kept_sum = cum_above
+    let cut_score = std.f64.INFINITY
+    let cut_id: u64 = 0
+    if !mid.is_empty() {
+        mid.sort_by(gen_cmp_scored_desc)
+        let cum = cum_above
+        let keep_mid: u64 = 0
+        for m_i in 0..mid.len() {
+            keep_mid = m_i + 1
+            cum += ev_view[mid[m_i].id].to_f64()
+            if cum >= tp_target { break }
+        }
+        if cum_above == 0.0 && keep_mid == 0 { keep_mid = 1 }
+        if keep_mid > 0 {
+            kept_sum = cum
+            cut_score = mid[keep_mid - 1].score
+            cut_id = mid[keep_mid - 1].id
+        }
+    }
+    if kept_sum <= 0.0 { return .None }
+
+    // Pass 4: direct AVX2 band-masked CDF sampling over kept nucleus (zero scalar fallback on ~95%+ of chunks!).
+    let draw = rng.unit() * kept_sum
+    let cdf: f64 = 0.0
+    let last_kept: u64 = if !mid.is_empty() { mid[0].id } else { 0 }
+    let p_cdf: u64 = 0
+    let c: u64 = 0
+    while c + 8 <= vocab {
+        let ev = std.simd.f32x8.load_slice(ev_view, c)
+        let has_pen = p_cdf < pen_len && pen[p_cdf].0 < c + 8
+        let in_band = (ev > lo_guard_v) & (ev < hi_guard_v)
+        if !has_pen && !std.simd.boolx8.any(in_band) {
+            let kept_v = std.simd.f32x8.select(ev >= hi_guard_v, ev, zero_v)
+            let bsum = std.simd.f32x8.reduce_add(kept_v).to_f64()
+            if bsum > 0.0 {
+                if cdf + bsum > draw {
+                    let karr = kept_v.to_array()
+                    for lane in 0..8 {
+                        let e_f = karr[lane]
+                        if e_f > 0.0 {
+                            cdf += e_f.to_f64()
+                            last_kept = c + lane
+                            if draw < cdf { return .Some(c + lane) }
+                        }
+                    }
+                } else {
+                    cdf += bsum
+                    let karr = kept_v.to_array()
+                    for lane in 0..8 {
+                        if karr[lane] > 0.0 { last_kept = c + lane }
+                    }
+                }
+            }
+            c += 8
+            continue
+        }
+        for lane in 0..8 {
+            let idx = c + lane
+            let rv = if p_cdf < pen_len && pen[p_cdf].0 == idx {
+                let pv = pen[p_cdf].1
+                p_cdf += 1
+                if pv.is_finite() { pv.to_f32() } else { std.f32.NEG_INFINITY }
+            } else {
+                src[idx]
+            }
+            let e_f = ev_view[idx]
+            if e_f <= 0.0 || e_f <= lo_guard { continue }
+            let keep = if e_f >= hi_guard {
+                true
+            } else {
+                let d = std.f32.min((rv - max_raw) * inv_t, 0.0)
+                let nd = std.f32.min(std.f32.max(-d * 64.0, 0.0), 1023.0)
+                let bk = (1023 - nd.to_i32()).to_u64()
+                if bk > cut_bk {
+                    true
+                } else if bk == cut_bk {
+                    let df = d.to_f64()
+                    df > cut_score || (df == cut_score && idx <= cut_id)
+                } else {
+                    false
+                }
+            }
+            if keep {
+                cdf += e_f.to_f64()
+                last_kept = idx
+                if draw < cdf { return .Some(idx) }
+            }
+        }
+        c += 8
+    }
+    while c < vocab {
+        let rv = if p_cdf < pen_len && pen[p_cdf].0 == c {
+            let pv = pen[p_cdf].1
+            p_cdf += 1
+            if pv.is_finite() { pv.to_f32() } else { std.f32.NEG_INFINITY }
+        } else {
+            src[c]
+        }
+        let e_f = ev_view[c]
+        if e_f > 0.0 {
+            let d = std.f32.min((rv - max_raw) * inv_t, 0.0)
+            let bk = gen_diff_bucket(d.to_f64())
+            let keep = bk > cut_bk
+                || (bk == cut_bk && (d.to_f64() > cut_score || (d.to_f64() == cut_score && c <= cut_id)))
+            if keep {
+                cdf += e_f.to_f64()
+                last_kept = c
+                if draw < cdf { return .Some(c) }
+            }
+        }
+        c += 1
+    }
+    .Some(last_kept)
+}
+
 /// Applies repetition/presence/frequency penalties, temperature scaling, top-k, min-p,
 /// and top-p (nucleus) filtering to a 1D `[vocab_size]` logits tensor.
 /// Masked-out vocabulary entries are set to `-infinity` while always preserving at least
@@ -116,6 +945,36 @@ pub fn apply_logits_processors(
     if logits.rank() != 1 { fail .RankMismatch { expected: 1, actual: logits.rank() } }
     let vocab = logits.numel()
     let src = logits.data()
+    let needs_counts = config.repetition_penalty != 1.0
+        || config.presence_penalty != 0.0
+        || config.frequency_penalty != 0.0
+    let scale_temp = config.temperature > 0.0 && config.temperature != 1.0
+    let temp_f64 = config.temperature.to_f64()
+    let inv_t = if scale_temp { 1.0 / temp_f64 } else { 1.0 }
+
+    // Fast path: bounded min-heap when `top_k > 0 && top_k * 8 < vocab` and sparse penalties.
+    if config.top_k > 0 && config.top_k * 8 < vocab && generated_ids.len() * 8 < vocab {
+        let pen: Vec<(u64, f64)> = if !generated_ids.is_empty() && needs_counts {
+            gen_collect_penalized(generated_ids, vocab, src, config)?
+        } else {
+            for id in generated_ids {
+                if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+            }
+            []
+        }
+        let topk = gen_select_topk_fast(src, pen.view_of(), inv_t, temp_f64, scale_temp, config.top_k)?
+        let (keep_len, _) = gen_filter_sorted_prefix(topk.view_of(), config)
+        let max_kept = topk[0].score
+        let f32_max = std.f32.MAX.to_f64()
+        let shift: f64 = if max_kept > f32_max || max_kept < -f32_max { max_kept } else { 0.0 }
+        let scores = Vec.filled(vocab, std.f32.NEG_INFINITY)
+        for i in 0..keep_len {
+            let adj = topk[i].score - shift
+            scores[topk[i].id] = std.f64.max(-f32_max, std.f64.min(f32_max, adj)).to_f32()
+        }
+        return Tensor.from_vec([vocab], move scores)?
+    }
+
     let scores_f64 = Vec.filled(vocab, 0.0f64)
     for i in 0..vocab {
         if !src[i].is_finite() && src[i] != std.f32.NEG_INFINITY { fail .NonFinite }
@@ -123,30 +982,32 @@ pub fn apply_logits_processors(
     }
 
     // 1. Token count penalties (repetition, presence, frequency) in f64 to prevent f32 overflow.
-    let needs_counts = config.repetition_penalty != 1.0
-        || config.presence_penalty != 0.0
-        || config.frequency_penalty != 0.0
     if !generated_ids.is_empty() && needs_counts {
-        let counts = Vec.filled(vocab, 0u64)
-        for id in generated_ids {
-            if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
-            counts[id] += 1
-        }
-        let rep = config.repetition_penalty.to_f64()
-        let pres = config.presence_penalty.to_f64()
-        let freq = config.frequency_penalty.to_f64()
-        for id in 0..vocab {
-            let c = counts[id]
-            if c == 0 { continue }
-            let s = scores_f64[id]
-            if !s.is_finite() { continue }
-            if config.repetition_penalty != 1.0 {
-                s = if s < 0.0 { s * rep } else { s / rep }
+        if generated_ids.len() * 8 < vocab {
+            let pen = gen_collect_penalized(generated_ids, vocab, src, config)?
+            for e in pen { scores_f64[e.0] = e.1 }
+        } else {
+            let counts = Vec.filled(vocab, 0u64)
+            for id in generated_ids {
+                if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+                counts[id] += 1
             }
-            if config.presence_penalty != 0.0 { s -= pres }
-            if config.frequency_penalty != 0.0 { s -= freq * c.to_f64() }
-            if !s.is_finite() { fail .NonFinite }
-            scores_f64[id] = s
+            let rep = config.repetition_penalty.to_f64()
+            let pres = config.presence_penalty.to_f64()
+            let freq = config.frequency_penalty.to_f64()
+            for id in 0..vocab {
+                let c = counts[id]
+                if c == 0 { continue }
+                let s = scores_f64[id]
+                if !s.is_finite() { continue }
+                if config.repetition_penalty != 1.0 {
+                    s = if s < 0.0 { s * rep } else { s / rep }
+                }
+                if config.presence_penalty != 0.0 { s -= pres }
+                if config.frequency_penalty != 0.0 { s -= freq * c.to_f64() }
+                if !s.is_finite() { fail .NonFinite }
+                scores_f64[id] = s
+            }
         }
     } else {
         for id in generated_ids {
@@ -155,85 +1016,49 @@ pub fn apply_logits_processors(
     }
 
     // 2. Temperature scaling in f64 (`temperature == 0.0` leaves scores unscaled for greedy argmax).
-    if config.temperature > 0.0 && config.temperature != 1.0 {
-        let inv_t = 1.0 / config.temperature.to_f64()
+    let max_s = std.f64.NEG_INFINITY
+    let finite_cnt: u64 = 0
+    if scale_temp {
         for i in 0..vocab {
-            if scores_f64[i].is_finite() {
-                scores_f64[i] = scores_f64[i] * inv_t
+            let s = scores_f64[i]
+            if s.is_finite() {
+                let sc = s * inv_t
+                scores_f64[i] = sc
+                if sc > max_s { max_s = sc }
+                finite_cnt += 1
+            }
+        }
+    } else {
+        for i in 0..vocab {
+            let s = scores_f64[i]
+            if s.is_finite() {
+                if s > max_s { max_s = s }
+                finite_cnt += 1
+            }
+        }
+    }
+    if finite_cnt == 0 { fail .NonFinite }
+
+    let need_topk = config.top_k > 0 && config.top_k < finite_cnt
+    let need_filter = need_topk || config.min_p > 0.0 || config.top_p < 1.0
+    if need_filter {
+        if !need_topk && vocab >= 256 {
+            gen_filter_buckets_inplace(mut scores_f64.view_of_mut(), max_s, config)
+        } else {
+            let active: Vec<GenScoredId> = Vec.with_capacity(finite_cnt)
+            for i in 0..vocab {
+                if scores_f64[i].is_finite() {
+                    active.push(GenScoredId { score: scores_f64[i], id: i })
+                }
+            }
+            active.sort_by(gen_cmp_scored_desc)
+            let (keep_len, _) = gen_filter_sorted_prefix(active.view_of(), config)
+            for i in keep_len..active.len() {
+                scores_f64[active[i].id] = std.f64.NEG_INFINITY
             }
         }
     }
 
-    // Collect finite candidates sorted descending by score (tie-broken by smaller token ID).
-    let active: Vec<GenScoredId> = Vec.with_capacity(vocab)
-    for i in 0..vocab {
-        if scores_f64[i].is_finite() {
-            active.push(GenScoredId { score: scores_f64[i], id: i })
-        }
-    }
-    if active.is_empty() { fail .NonFinite }
-
-    let need_sort = (config.top_k > 0 && config.top_k < active.len())
-        || config.min_p > 0.0
-        || config.top_p < 1.0
-    if need_sort {
-        active.sort_by(gen_cmp_scored_desc)
-
-        // 3. Top-k truncation.
-        let keep_len = active.len()
-        if config.top_k > 0 && config.top_k < keep_len {
-            keep_len = config.top_k
-        }
-
-        // Compute normalized probabilities over the active prefix for min-p and top-p.
-        let max_s = active[0].score
-        let exp_vals = Vec.filled(keep_len, 0.0f64)
-        let exp_sum: f64 = 0.0
-        for i in 0..keep_len {
-            let e = (active[i].score - max_s).exp()
-            exp_vals[i] = e
-            exp_sum += e
-        }
-        let inv_sum = 1.0 / exp_sum
-
-        // 4. Min-p filtering: drop tokens with p < min_p * p_max (always keeping index 0).
-        if config.min_p > 0.0 {
-            let p_max = exp_vals[0] * inv_sum
-            let thresh = config.min_p.to_f64() * p_max
-            let new_len: u64 = 1
-            while new_len < keep_len && (exp_vals[new_len] * inv_sum) >= thresh {
-                new_len += 1
-            }
-            keep_len = new_len
-            // Renormalize before nucleus top-p if both are active.
-            if config.top_p < 1.0 {
-                exp_sum = 0.0
-                for i in 0..keep_len { exp_sum += exp_vals[i] }
-                inv_sum = 1.0 / exp_sum
-            }
-        }
-
-        // 5. Top-p (nucleus) filtering: keep minimal prefix whose cumulative prob >= top_p.
-        if config.top_p < 1.0 {
-            let cum: f64 = 0.0
-            let new_len: u64 = 0
-            let tp = config.top_p.to_f64()
-            for i in 0..keep_len {
-                new_len = i + 1
-                cum += exp_vals[i] * inv_sum
-                if cum >= tp { break }
-            }
-            keep_len = std.num.max(new_len, 1)
-        }
-
-        for i in keep_len..active.len() {
-            scores_f64[active[i].id] = std.f64.NEG_INFINITY
-        }
-    }
-
-    // Convert surviving f64 scores back to f32 without overflowing to +-inf:
-    // shift kept scores by `-max_kept` if `max_kept` exceeds f32 range (preserving exact
-    // softmax distribution and argmax), and clamp extreme kept negatives to `-f32.MAX`.
     let max_kept = std.f64.NEG_INFINITY
     for i in 0..vocab {
         if scores_f64[i].is_finite() && scores_f64[i] > max_kept {
@@ -263,20 +1088,73 @@ pub fn sample_next_token(
     config: SamplingConfig,
     mut rng: std.rand.Rng,
 ) -> u64 fails { Error } {
+    gen_validate_sampling(config)?
+    if logits.rank() != 1 { fail .RankMismatch { expected: 1, actual: logits.rank() } }
+    let vocab = logits.numel()
+    let src = logits.data()
+    let needs_counts = config.repetition_penalty != 1.0
+        || config.presence_penalty != 0.0
+        || config.frequency_penalty != 0.0
+
+    // Direct greedy argmax fast path (zero allocations when no penalties!).
+    if config.temperature == 0.0 {
+        if generated_ids.is_empty() || !needs_counts {
+            for id in generated_ids {
+                if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+            }
+            return gen_argmax_simd_nop_fast(src)?
+        }
+        if generated_ids.len() * 8 < vocab {
+            let pen = gen_collect_penalized(generated_ids, vocab, src, config)?
+            let top1 = gen_select_topk_fast(src, pen.view_of(), 1.0, 1.0, false, 1)?
+            return top1[0].id
+        }
+    }
+
+    // Direct top-k fast path: samples directly from the <= k heap survivors with zero 32K buffers!
+    if config.temperature > 0.0
+        && config.top_k > 0
+        && config.top_k * 8 < vocab
+        && generated_ids.len() * 8 < vocab {
+        let pen: Vec<(u64, f64)> = if !generated_ids.is_empty() && needs_counts {
+            gen_collect_penalized(generated_ids, vocab, src, config)?
+        } else {
+            for id in generated_ids {
+                if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+            }
+            []
+        }
+        let scale_temp = config.temperature != 1.0
+        let temp_f64 = config.temperature.to_f64()
+        let inv_t = if scale_temp { 1.0 / temp_f64 } else { 1.0 }
+        let topk = gen_select_topk_fast(src, pen.view_of(), inv_t, temp_f64, scale_temp, config.top_k)?
+        let (keep_len, exp_vals) = gen_filter_sorted_prefix(topk.view_of(), config)
+        let picked_idx = gen_sample_categorical(exp_vals[0..keep_len], mut rng)?
+        return topk[picked_idx].id
+    }
+
+    // Direct SIMD 1024-bucket temperature / min-p / top-p fast path (zero f64/Tensor allocs!).
+    if config.temperature > 0.0
+        && config.top_k == 0
+        && vocab >= 256
+        && generated_ids.len() * 8 < vocab {
+        let pen: Vec<(u64, f64)> = if !generated_ids.is_empty() && needs_counts {
+            gen_collect_penalized(generated_ids, vocab, src, config)?
+        } else {
+            for id in generated_ids {
+                if id >= vocab { fail .OutOfBounds { axis: 0, index: id } }
+            }
+            []
+        }
+        if gen_sample_topp_fast(src, pen.view_of(), config, mut rng)? is .Some(tok) {
+            return tok
+        }
+    }
+
     let processed = apply_logits_processors(logits, generated_ids, config)?
     let vals = processed.data()
     if config.temperature == 0.0 {
-        let best_id: u64 = 0
-        let best_val = std.f32.NEG_INFINITY
-        let found = false
-        for i in 0..vals.len() {
-            if !found || vals[i] > best_val {
-                best_val = vals[i]
-                best_id = i
-                found = true
-            }
-        }
-        return best_id
+        return gen_argmax_simd_nop_fast(vals)?
     }
     let probs = gen_softmax_f64(vals)?
     gen_sample_categorical(probs, mut rng)?
@@ -364,6 +1242,117 @@ priv fn gen_cmp_candidate_desc(a: GenBeamCandidate, b: GenBeamCandidate) -> std.
     }
 }
 
+@inline(always)
+priv fn gen_cand_worse(a: GenBeamCandidate, b: GenBeamCandidate) -> bool {
+    if a.raw_score < b.raw_score {
+        true
+    } else if a.raw_score > b.raw_score {
+        false
+    } else if a.beam_idx > b.beam_idx {
+        true
+    } else if a.beam_idx < b.beam_idx {
+        false
+    } else {
+        a.token_id > b.token_id
+    }
+}
+
+priv fn gen_cand_heap_push_bounded(mut heap: Vec<GenBeamCandidate>, cand: GenBeamCandidate, k: u64) {
+    if heap.len() < k {
+        let i = heap.len()
+        heap.push(cand)
+        while i > 0 {
+            let p = (i - 1) / 2
+            if gen_cand_worse(heap[i], heap[p]) {
+                let tmp = heap[p]
+                heap[p] = heap[i]
+                heap[i] = tmp
+                i = p
+            } else {
+                break
+            }
+        }
+        return
+    }
+    if !gen_cand_worse(heap[0], cand) { return }
+    heap[0] = cand
+    let n = heap.len()
+    let i: u64 = 0
+    loop {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let worst = if r < n && gen_cand_worse(heap[r], heap[l]) { r } else { l }
+        if gen_cand_worse(heap[worst], heap[i]) {
+            let tmp = heap[i]
+            heap[i] = heap[worst]
+            heap[worst] = tmp
+            i = worst
+        } else {
+            break
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gen_beam_scan_row_simd(
+    lp_row: [f32],
+    beam_idx: u64,
+    base_score: f64,
+    k_need: u64,
+    mut heap: Vec<GenBeamCandidate>,
+) fails { Error } {
+    let vocab = lp_row.len()
+    assert vocab <= MAX_SIMD_LEN
+    let fmax_v = std.simd.f32x8.splat(std.f32.MAX)
+    let f32_max_f64 = std.f32.MAX.to_f64()
+    let v: u64 = 0
+    while v + 8 <= vocab {
+        let vec = std.simd.f32x8.load_slice(lp_row, v)
+        if !std.simd.boolx8.all(vec <= fmax_v) { fail .NonFinite }
+        if heap.len() == k_need {
+            let worst_raw = heap[0].raw_score
+            let lp_cut = worst_raw - base_score
+            let safe_cut = lp_cut - (worst_raw.abs() + base_score.abs()) * 1.0e-5 - 1.0e-30
+            if safe_cut > -f32_max_f64 && safe_cut < f32_max_f64 {
+                let cv = std.simd.f32x8.splat(safe_cut.to_f32())
+                if std.simd.boolx8.all(vec < cv) {
+                    v += 8
+                    continue
+                }
+            }
+        }
+        for lane in 0..8 {
+            let lp = lp_row[v + lane]
+            if lp.is_finite() {
+                let raw = base_score + lp.to_f64()
+                if !raw.is_finite() { fail .NonFinite }
+                gen_cand_heap_push_bounded(
+                    mut heap,
+                    GenBeamCandidate { beam_idx, token_id: v + lane, raw_score: raw },
+                    k_need,
+                )
+            }
+        }
+        v += 8
+    }
+    while v < vocab {
+        let lp = lp_row[v]
+        if !lp.is_finite() && lp != std.f32.NEG_INFINITY { fail .NonFinite }
+        if lp.is_finite() {
+            let raw = base_score + lp.to_f64()
+            if !raw.is_finite() { fail .NonFinite }
+            gen_cand_heap_push_bounded(
+                mut heap,
+                GenBeamCandidate { beam_idx, token_id: v, raw_score: raw },
+                k_need,
+            )
+        }
+        v += 1
+    }
+}
+
 /// Performs one beam search expansion step from `active_beams` and `[active_beams.len(), vocab]`
 /// `log_probs`. Returns `(next_active_beams, newly_finished_hypotheses)`.
 pub fn beam_search_step(
@@ -379,25 +1368,24 @@ pub fn beam_search_step(
     let num_active = active_beams.len()
     let vocab = log_probs.shape()[1]
     let lp_data = log_probs.data()
-    let candidates: Vec<GenBeamCandidate> = Vec.with_capacity(num_active * vocab)
+    let k_need = if config.eos_token_id is .Some(_) {
+        config.num_beams + std.num.min(num_active, config.num_beams)
+    } else {
+        config.num_beams
+    }
+    let candidates: Vec<GenBeamCandidate> = Vec.with_capacity(k_need)
     for b in 0..num_active {
         if active_beams[b].finished { fail .InvalidHyperparameter }
         let base_score = active_beams[b].score
         if !base_score.is_finite() { fail .NonFinite }
         let row = b * vocab
-        for v in 0..vocab {
-            let lp = lp_data[row + v]
-            if !lp.is_finite() && lp != std.f32.NEG_INFINITY { fail .NonFinite }
-            if lp.is_finite() {
-                let raw = base_score + lp.to_f64()
-                if !raw.is_finite() { fail .NonFinite }
-                candidates.push(GenBeamCandidate {
-                    beam_idx: b,
-                    token_id: v,
-                    raw_score: raw,
-                })
-            }
-        }
+        gen_beam_scan_row_simd(
+            lp_data[row..row + vocab],
+            b,
+            base_score,
+            k_need,
+            mut candidates,
+        )?
     }
     if candidates.is_empty() { fail .NonFinite }
     candidates.sort_by(gen_cmp_candidate_desc)

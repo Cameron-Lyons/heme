@@ -4,7 +4,7 @@
 /// mixed-precision loss scaling (`EagerGradScaler`, `EagerAmpStep`), and EMA (`EagerEma`).
 namespace heme
 
-// --- Internal gradient extraction helpers ---
+// --- Internal gradient view, spare-buffer recycling, and AVX2 SIMD kernels ---
 
 priv fn tp_grad_opt(grads: TapeGrads, v: Var) -> Option<Tensor> fails { Error } {
     if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
@@ -25,8 +25,38 @@ priv fn tp_extract_grads(
     out
 }
 
+priv fn tp_validate_grad_var(grads: TapeGrads, v: Var) -> bool fails { Error } {
+    if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+        if pair.0 != v { fail .ForeignNode }
+        return true
+    }
+    false
+}
+
+priv fn tp_grad_view(grads: TapeGrads, v: Var) -> view Tensor from { grads } fails { Error } {
+    let .Some(pair) = grads.entries[v.slot] else { fail .NotEvaluated }
+    pair.1
+}
+
 priv fn tp_validate_lr_change(lr: f32) fails { Error } {
     if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+}
+
+priv fn tp_take_spare(mut spares: Vec<Option<Vec<f32>>>, i: u64, len: u64) -> Vec<f32> {
+    if i < spares.len() {
+        if move spares[i].take() is .Some(v) {
+            if v.len() == len { return move v }
+        }
+    }
+    Vec.filled(len, 0.0f32)
+}
+
+priv fn tp_put_spare(mut spares: Vec<Option<Vec<f32>>>, i: u64, move v: Vec<f32>) {
+    if spares.len() <= i {
+        spares.reserve(i + 1 - spares.len())
+        while spares.len() <= i { spares.push(.None) }
+    }
+    spares[i] = .Some(move v)
 }
 
 priv struct tp_Plan<S> {
@@ -58,6 +88,388 @@ priv fn tp_commit_indexed<S: std.Storable>(
     steps += 1
 }
 
+// --- AVX2 SIMD optimizer step kernels (branchless finite check, zero inner-loop branches) ---
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_sgd_nomom_simd(
+    g: [f32],
+    w_in: [f32],
+    mut w_out: [f32],
+    lr: f32,
+    wd: f32,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && g.len() == n && w_in.len() == n
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let gv = std.simd.f32x8.load_slice(g, i)
+        let wv = std.simd.f32x8.load_slice(w_in, i)
+        let delta = if has_wd { std.simd.f32x8.fma(wv, vwd, gv) } else { gv }
+        let wn = wv - delta * vlr
+        std.simd.f32x8.store_slice(wn, mut w_out, i)
+        bad = bad + (wn - wn)
+    }
+    let ok = vec8_finite(bad)
+    for i in v8 * 8..n {
+        let delta = if has_wd { g[i] + wd * w_in[i] } else { g[i] }
+        let wn = w_in[i] - lr * delta
+        if !wn.is_finite() { ok = false }
+        w_out[i] = wn
+    }
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_sgd_mom_simd(
+    g: [f32],
+    v_in: [f32],
+    w_in: [f32],
+    mut v_out: [f32],
+    mut w_out: [f32],
+    mom: f32,
+    lr: f32,
+    wd: f32,
+    has_prev: bool,
+    nesterov: bool,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && g.len() == n && w_in.len() == n && v_out.len() == n
+    if has_prev { assert v_in.len() == n }
+    let vmom = std.simd.f32x8.splat(mom)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let gv = std.simd.f32x8.load_slice(g, i)
+        let wv = std.simd.f32x8.load_slice(w_in, i)
+        let vn = if has_prev {
+            std.simd.f32x8.fma(std.simd.f32x8.load_slice(v_in, i), vmom, gv)
+        } else {
+            gv
+        }
+        let dir = if nesterov { std.simd.f32x8.fma(vn, vmom, gv) } else { vn }
+        let delta = if has_wd { std.simd.f32x8.fma(wv, vwd, dir) } else { dir }
+        let wn = wv - delta * vlr
+        std.simd.f32x8.store_slice(vn, mut v_out, i)
+        std.simd.f32x8.store_slice(wn, mut w_out, i)
+        bad = bad + (vn - vn) + (wn - wn)
+    }
+    let ok = vec8_finite(bad)
+    for i in v8 * 8..n {
+        let vn = if has_prev { mom * v_in[i] + g[i] } else { g[i] }
+        let dir = if nesterov { g[i] + mom * vn } else { vn }
+        let delta = if has_wd { dir + wd * w_in[i] } else { dir }
+        let wn = w_in[i] - lr * delta
+        if !vn.is_finite() || !wn.is_finite() { ok = false }
+        v_out[i] = vn
+        w_out[i] = wn
+    }
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_adam_first_simd(
+    grad: [f32],
+    w_in: [f32],
+    mut m_out: [f32],
+    mut v_out: [f32],
+    mut w_out: [f32],
+    a1: f32,
+    a2: f32,
+    c1: f32,
+    c2: f32,
+    eps: f32,
+    lr: f32,
+    wd: f32,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && grad.len() == n && w_in.len() == n
+    assert m_out.len() == n && v_out.len() == n
+    let va1 = std.simd.f32x8.splat(a1)
+    let va2 = std.simd.f32x8.splat(a2)
+    let inv_c1 = std.simd.f32x8.splat(1.0 / c1)
+    let inv_c2 = std.simd.f32x8.splat(1.0 / c2)
+    let veps = std.simd.f32x8.splat(eps)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let g = std.simd.f32x8.load_slice(grad, i)
+        let w = std.simd.f32x8.load_slice(w_in, i)
+        let mn = g * va1
+        let vn = (g * g) * va2
+        let m_hat = mn * inv_c1
+        let v_hat = vn * inv_c2
+        let dir = m_hat / (v_hat.sqrt() + veps)
+        let delta = if has_wd { std.simd.f32x8.fma(w, vwd, dir) } else { dir }
+        let wn = w - delta * vlr
+        std.simd.f32x8.store_slice(mn, mut m_out, i)
+        std.simd.f32x8.store_slice(vn, mut v_out, i)
+        std.simd.f32x8.store_slice(wn, mut w_out, i)
+        bad = bad + (mn - mn) + (vn - vn) + (wn - wn)
+    }
+    let ok = vec8_finite(bad)
+    for i in v8 * 8..n {
+        let g = grad[i]
+        let mn = a1 * g
+        let vn = a2 * g * g
+        let dir = (mn / c1) / ((vn / c2).sqrt() + eps)
+        let delta = if has_wd { dir + wd * w_in[i] } else { dir }
+        let wn = w_in[i] - lr * delta
+        if !mn.is_finite() || !vn.is_finite() || !wn.is_finite() { ok = false }
+        m_out[i] = mn
+        v_out[i] = vn
+        w_out[i] = wn
+    }
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_adam_amsgrad_simd(
+    grad: [f32],
+    m_in: [f32],
+    v_in: [f32],
+    vmax_in: [f32],
+    w_in: [f32],
+    mut m_out: [f32],
+    mut v_out: [f32],
+    mut vmax_out: [f32],
+    mut w_out: [f32],
+    a1: f32,
+    a2: f32,
+    b1: f32,
+    b2: f32,
+    c1: f32,
+    c2: f32,
+    eps: f32,
+    lr: f32,
+    wd: f32,
+    has_prev: bool,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && grad.len() == n && w_in.len() == n
+    assert m_out.len() == n && v_out.len() == n && vmax_out.len() == n
+    if has_prev { assert m_in.len() == n && v_in.len() == n && vmax_in.len() == n }
+    let va1 = std.simd.f32x8.splat(a1)
+    let va2 = std.simd.f32x8.splat(a2)
+    let vb1 = std.simd.f32x8.splat(b1)
+    let vb2 = std.simd.f32x8.splat(b2)
+    let inv_c1 = std.simd.f32x8.splat(1.0 / c1)
+    let inv_c2 = std.simd.f32x8.splat(1.0 / c2)
+    let veps = std.simd.f32x8.splat(eps)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let g = std.simd.f32x8.load_slice(grad, i)
+        let w = std.simd.f32x8.load_slice(w_in, i)
+        let mn = if has_prev {
+            std.simd.f32x8.fma(g, va1, std.simd.f32x8.load_slice(m_in, i) * vb1)
+        } else {
+            g * va1
+        }
+        let vn = if has_prev {
+            std.simd.f32x8.fma(g * g, va2, std.simd.f32x8.load_slice(v_in, i) * vb2)
+        } else {
+            (g * g) * va2
+        }
+        let vmx = if has_prev {
+            let pv = std.simd.f32x8.load_slice(vmax_in, i)
+            std.simd.f32x8.select(vn > pv, vn, pv)
+        } else {
+            vn
+        }
+        let dir = (mn * inv_c1) / ((vmx * inv_c2).sqrt() + veps)
+        let delta = if has_wd { std.simd.f32x8.fma(w, vwd, dir) } else { dir }
+        let wn = w - delta * vlr
+        std.simd.f32x8.store_slice(mn, mut m_out, i)
+        std.simd.f32x8.store_slice(vn, mut v_out, i)
+        std.simd.f32x8.store_slice(vmx, mut vmax_out, i)
+        std.simd.f32x8.store_slice(wn, mut w_out, i)
+        bad = bad + (mn - mn) + (vn - vn) + (wn - wn)
+    }
+    let ok = vec8_finite(bad)
+    for i in v8 * 8..n {
+        let g = grad[i]
+        let mn = if has_prev { b1 * m_in[i] + a1 * g } else { a1 * g }
+        let vn = if has_prev { b2 * v_in[i] + a2 * g * g } else { a2 * g * g }
+        let vmx = if has_prev && vn <= vmax_in[i] { vmax_in[i] } else { vn }
+        let dir = (mn / c1) / ((vmx / c2).sqrt() + eps)
+        let delta = if has_wd { dir + wd * w_in[i] } else { dir }
+        let wn = w_in[i] - lr * delta
+        if !mn.is_finite() || !vn.is_finite() || !wn.is_finite() { ok = false }
+        m_out[i] = mn
+        v_out[i] = vn
+        vmax_out[i] = vmx
+        w_out[i] = wn
+    }
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_rmsprop_first_simd(
+    grad: [f32],
+    w_in: [f32],
+    mut sq_out: [f32],
+    mut w_out: [f32],
+    one_minus_a: f32,
+    eps: f32,
+    lr: f32,
+    wd: f32,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && grad.len() == n && w_in.len() == n && sq_out.len() == n
+    let voma = std.simd.f32x8.splat(one_minus_a)
+    let veps = std.simd.f32x8.splat(eps)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let g = std.simd.f32x8.load_slice(grad, i)
+        let w = std.simd.f32x8.load_slice(w_in, i)
+        let sq = (g * g) * voma
+        let dir = g / (sq.sqrt() + veps)
+        let delta = if has_wd { std.simd.f32x8.fma(w, vwd, dir) } else { dir }
+        let wn = w - delta * vlr
+        std.simd.f32x8.store_slice(sq, mut sq_out, i)
+        std.simd.f32x8.store_slice(wn, mut w_out, i)
+        bad = bad + (sq - sq) + (dir - dir) + (wn - wn)
+    }
+    let ok = vec8_finite(bad)
+    for i in v8 * 8..n {
+        let g = grad[i]
+        let sq = one_minus_a * (g * g)
+        let dir = g / (sq.sqrt() + eps)
+        let delta = if has_wd { dir + wd * w_in[i] } else { dir }
+        let wn = w_in[i] - lr * delta
+        if !sq.is_finite() || !dir.is_finite() || !wn.is_finite() { ok = false }
+        sq_out[i] = sq
+        w_out[i] = wn
+    }
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_adagrad_first_simd(
+    grad: [f32],
+    w_in: [f32],
+    mut acc_out: [f32],
+    mut w_out: [f32],
+    eps: f32,
+    lr: f32,
+    wd: f32,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && grad.len() == n && w_in.len() == n && acc_out.len() == n
+    let veps = std.simd.f32x8.splat(eps)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let bad = std.simd.f32x8.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let g = std.simd.f32x8.load_slice(grad, i)
+        let w = std.simd.f32x8.load_slice(w_in, i)
+        let acc = g * g
+        let dir = g / (acc.sqrt() + veps)
+        let delta = if has_wd { std.simd.f32x8.fma(w, vwd, dir) } else { dir }
+        let wn = w - delta * vlr
+        std.simd.f32x8.store_slice(acc, mut acc_out, i)
+        std.simd.f32x8.store_slice(wn, mut w_out, i)
+        bad = bad + (acc - acc) + (wn - wn)
+    }
+    let ok = vec8_finite(bad)
+    for i in v8 * 8..n {
+        let g = grad[i]
+        let acc = g * g
+        let dir = g / (acc.sqrt() + eps)
+        let delta = if has_wd { dir + wd * w_in[i] } else { dir }
+        let wn = w_in[i] - lr * delta
+        if !acc.is_finite() || !wn.is_finite() { ok = false }
+        acc_out[i] = acc
+        w_out[i] = wn
+    }
+    ok
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_lion_first_simd(
+    grad: [f32],
+    w_in: [f32],
+    mut m_out: [f32],
+    mut w_out: [f32],
+    a1: f32,
+    a2: f32,
+    lr: f32,
+    wd: f32,
+    has_wd: bool,
+) -> bool {
+    let n = w_out.len()
+    assert n <= MAX_SIMD_LEN && grad.len() == n && w_in.len() == n && m_out.len() == n
+    let va1 = std.simd.f32x8.splat(a1)
+    let va2 = std.simd.f32x8.splat(a2)
+    let vlr = std.simd.f32x8.splat(lr)
+    let vwd = std.simd.f32x8.splat(wd)
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let none = std.simd.f32x8.splat(-1.0)
+    let bad = zero
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let g = std.simd.f32x8.load_slice(grad, i)
+        let w = std.simd.f32x8.load_slice(w_in, i)
+        let interp = g * va1
+        let pos = std.simd.f32x8.select(interp > zero, one, zero)
+        let sgn = std.simd.f32x8.select(interp < zero, none, pos)
+        let dir = std.simd.f32x8.select(interp != interp, interp, sgn)
+        let mn = g * va2
+        let delta = if has_wd { std.simd.f32x8.fma(w, vwd, dir) } else { dir }
+        let wn = w - delta * vlr
+        std.simd.f32x8.store_slice(mn, mut m_out, i)
+        std.simd.f32x8.store_slice(wn, mut w_out, i)
+        bad = bad + (interp - interp) + (mn - mn) + (wn - wn)
+    }
+    let ok = vec8_finite(bad)
+    for i in v8 * 8..n {
+        let g = grad[i]
+        let interp = a1 * g
+        let dir: f32 = if interp > 0.0 { 1.0 } else if interp < 0.0 { -1.0 } else { 0.0 }
+        let mn = a2 * g
+        let delta = if has_wd { dir + wd * w_in[i] } else { dir }
+        let wn = w_in[i] - lr * delta
+        if !interp.is_finite() || !mn.is_finite() || !wn.is_finite() { ok = false }
+        m_out[i] = mn
+        w_out[i] = wn
+    }
+    ok
+}
+
 // --- 1. EagerSgd ---
 
 /// Configuration for `EagerSgd` (SGD with optional momentum, Nesterov lookahead,
@@ -75,6 +487,8 @@ pub struct EagerSgdConfig {
 pub struct EagerSgd {
     priv config: EagerSgdConfig
     priv velocities: Vec<Option<Tensor>>
+    priv spare_p: Vec<Option<Vec<f32>>> = []
+    priv spare_v: Vec<Option<Vec<f32>>> = []
     priv steps: u64
 }
 
@@ -102,6 +516,8 @@ pub fn EagerSgd.step_count(opt: EagerSgd) -> u64 { opt.steps }
 /// Clears accumulated velocity buffers and resets the step counter.
 pub fn EagerSgd.reset(mut opt: EagerSgd) {
     opt.velocities.clear()
+    opt.spare_p.clear()
+    opt.spare_v.clear()
     opt.steps = 0
 }
 
@@ -119,7 +535,9 @@ priv fn tp_sgd_plan(
     let lr = opt.config.lr
     let mom = opt.config.momentum
     let wd = opt.config.weight_decay
+    let has_wd = wd > 0.0
     let nesterov = opt.config.nesterov
+    let empty_v: [f32; 1] = [0.0]
 
     for i in 0..n {
         let .Some(g) = grad_list[i] else { continue }
@@ -128,37 +546,28 @@ priv fn tp_sgd_plan(
         if !all_finite_simd(g.data()) { fail .NonFinite }
 
         let len = p.numel()
-        let pd = p.data()
-        let gd = g.data()
         let new_p = Vec.filled(len, 0.0f32)
-
         if mom > 0.0 {
             let new_v = Vec.filled(len, 0.0f32)
-            let has_prev = false
-            if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
+            let ok = if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
                 if !prev_v.shape().eq(p.shape()) { fail .IncompatibleShapes }
-                has_prev = true
+                tp_sgd_mom_simd(
+                    g.data(), prev_v.data(), p.data(),
+                    mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                    mom, lr, wd, true, nesterov, has_wd,
+                )
+            } else {
+                tp_sgd_mom_simd(
+                    g.data(), empty_v, p.data(),
+                    mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                    mom, lr, wd, false, nesterov, has_wd,
+                )
             }
-            for k in 0..len {
-                let v = if has_prev && opt.velocities[i] is .Some(prev_v) {
-                    mom * prev_v.data()[k] + gd[k]
-                } else {
-                    gd[k]
-                }
-                let dir = if nesterov { gd[k] + mom * v } else { v }
-                let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-                let updated = pd[k] - lr * delta
-                if !v.is_finite() || !updated.is_finite() { fail .NonFinite }
-                new_v[k] = v
-                new_p[k] = updated
-            }
+            if !ok { fail .NonFinite }
             next_vels[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_v })
         } else {
-            for k in 0..len {
-                let delta = if wd > 0.0 { gd[k] + wd * pd[k] } else { gd[k] }
-                let updated = pd[k] - lr * delta
-                if !updated.is_finite() { fail .NonFinite }
-                new_p[k] = updated
+            if !tp_sgd_nomom_simd(g.data(), p.data(), mut new_p.view_of_mut(), lr, wd, has_wd) {
+                fail .NonFinite
             }
         }
         next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
@@ -174,10 +583,93 @@ pub fn EagerSgd.step(
     vars: [Var],
     grads: TapeGrads,
 ) fails { Error } {
-    if params.len() != vars.len() { fail .IncompatibleShapes }
-    let grad_list = tp_extract_grads(grads, vars)?
-    let plan = tp_sgd_plan(opt, params, grad_list)?
-    tp_commit_indexed(mut params, mut opt.velocities, .None, move plan, opt.config.momentum > 0.0, mut opt.steps)
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+    if !opt.velocities.is_empty() && opt.velocities.len() != n { fail .IncompatibleShapes }
+
+    let staged_p: Vec<Option<Vec<f32>>> = Vec.filled(n, .None)
+    let staged_v: Vec<Option<Vec<f32>>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let mom = opt.config.momentum
+    let wd = opt.config.weight_decay
+    let has_wd = wd > 0.0
+    let nesterov = opt.config.nesterov
+    let empty_v: [f32; 1] = [0.0]
+
+    let outcome = try {
+        for i in 0..n {
+            if !tp_validate_grad_var(grads, vars[i])? { continue }
+            let p = params[i]
+            let gt = tp_grad_view(grads, vars[i])?
+            if !p.shape().eq(gt.shape()) { fail .IncompatibleShapes }
+            let gd = gt.data()
+            if !all_finite_simd(gd) { fail .NonFinite }
+
+            let len = p.numel()
+            let new_p = tp_take_spare(mut opt.spare_p, i, len)
+            if mom > 0.0 {
+                let new_v = tp_take_spare(mut opt.spare_v, i, len)
+                let ok = if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
+                    if !prev_v.shape().eq(p.shape()) {
+                        tp_put_spare(mut opt.spare_p, i, move new_p)
+                        tp_put_spare(mut opt.spare_v, i, move new_v)
+                        fail .IncompatibleShapes
+                    }
+                    tp_sgd_mom_simd(
+                        gd, prev_v.data(), p.data(),
+                        mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                        mom, lr, wd, true, nesterov, has_wd,
+                    )
+                } else {
+                    tp_sgd_mom_simd(
+                        gd, empty_v, p.data(),
+                        mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                        mom, lr, wd, false, nesterov, has_wd,
+                    )
+                }
+                staged_v[i] = .Some(move new_v)
+                staged_p[i] = .Some(move new_p)
+                if !ok { fail .NonFinite }
+            } else {
+                let ok = tp_sgd_nomom_simd(gd, p.data(), mut new_p.view_of_mut(), lr, wd, has_wd)
+                staged_p[i] = .Some(move new_p)
+                if !ok { fail .NonFinite }
+            }
+        }
+    }
+
+    if outcome is .Err(e) {
+        for i in 0..n {
+            if move staged_p[i].take() is .Some(v) { tp_put_spare(mut opt.spare_p, i, move v) }
+            if move staged_v[i].take() is .Some(v) { tp_put_spare(mut opt.spare_v, i, move v) }
+        }
+        fail e
+    }
+
+    if mom > 0.0 && opt.velocities.is_empty() {
+        opt.velocities = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move staged_p[i].take() is .Some(np) {
+            let old_p = std.mem.replace(mut params[i].values, move np)
+            tp_put_spare(mut opt.spare_p, i, move old_p)
+        }
+        if mom > 0.0 {
+            if move staged_v[i].take() is .Some(nv) {
+                match move opt.velocities[i].take() {
+                    .Some(prev) => {
+                        let old_v = move prev.values
+                        opt.velocities[i] = .Some(Tensor { dims: move prev.dims, values: move nv })
+                        tp_put_spare(mut opt.spare_v, i, move old_v)
+                    }
+                    .None => {
+                        opt.velocities[i] = .Some(Tensor { dims: params[i].dims.clone(), values: move nv })
+                    }
+                }
+            }
+        }
+    }
+    opt.steps += 1
 }
 
 // --- 2. EagerAdam ---
@@ -207,6 +699,10 @@ priv struct tp_AdamSlot {
 pub struct EagerAdam {
     priv config: EagerAdamConfig
     priv state: Vec<Option<tp_AdamSlot>>
+    priv spare_p: Vec<Option<Vec<f32>>> = []
+    priv spare_m: Vec<Option<Vec<f32>>> = []
+    priv spare_v: Vec<Option<Vec<f32>>> = []
+    priv spare_vmax: Vec<Option<Vec<f32>>> = []
     priv steps: u64
 }
 
@@ -236,6 +732,10 @@ pub fn EagerAdam.step_count(opt: EagerAdam) -> u64 { opt.steps }
 /// Clears accumulated moment buffers and resets the step counter.
 pub fn EagerAdam.reset(mut opt: EagerAdam) {
     opt.state.clear()
+    opt.spare_p.clear()
+    opt.spare_m.clear()
+    opt.spare_v.clear()
+    opt.spare_vmax.clear()
     opt.steps = 0
 }
 
@@ -257,7 +757,9 @@ priv fn tp_adam_plan(
     let a2 = 1.0 - b2
     let eps = opt.config.epsilon
     let wd = opt.config.weight_decay
+    let has_wd = wd > 0.0
     let amsgrad = opt.config.amsgrad
+    let empty_s: [f32; 1] = [0.0]
 
     for i in 0..n {
         let .Some(g) = grad_list[i] else { continue }
@@ -266,58 +768,53 @@ priv fn tp_adam_plan(
         if !all_finite_simd(g.data()) { fail .NonFinite }
 
         let len = p.numel()
-        let pd = p.data()
-        let gd = g.data()
-
-        let prev_steps: u64 = 0
-        let has_prev = false
-        if i < opt.state.len() && opt.state[i] is .Some(slot) {
-            if !slot.m.shape().eq(p.shape()) || !slot.v.shape().eq(p.shape()) {
-                fail .IncompatibleShapes
-            }
-            prev_steps = slot.steps
-            has_prev = true
-        }
-        let step_t = prev_steps + 1
-        let c1 = (1.0 - b1.to_f64().pow(step_t.to_f64())).to_f32()
-        let c2 = (1.0 - b2.to_f64().pow(step_t.to_f64())).to_f32()
-
         let new_p = Vec.filled(len, 0.0f32)
         let new_m = Vec.filled(len, 0.0f32)
         let new_v = Vec.filled(len, 0.0f32)
         let new_vmax: Vec<f32> = if amsgrad { Vec.filled(len, 0.0f32) } else { [] }
+        let step_t: u64 = 1
 
-        for k in 0..len {
-            let gk = gd[k]
-            let prev_m: f32 = 0.0
-            let prev_v: f32 = 0.0
-            let prev_vmax: f32 = 0.0
-            if has_prev && opt.state[i] is .Some(slot) {
-                prev_m = slot.m.data()[k]
-                prev_v = slot.v.data()[k]
-                if amsgrad && slot.vmax is .Some(vm) { prev_vmax = vm.data()[k] }
+        let ok = if i < opt.state.len() && opt.state[i] is .Some(slot) {
+            if !slot.m.shape().eq(p.shape()) || !slot.v.shape().eq(p.shape()) {
+                fail .IncompatibleShapes
             }
-            let mk = if has_prev { b1 * prev_m + a1 * gk } else { a1 * gk }
-            let vk = if has_prev { b2 * prev_v + a2 * gk * gk } else { a2 * gk * gk }
-            let eff_v = if amsgrad {
-                let vmax_k = if !has_prev || vk > prev_vmax { vk } else { prev_vmax }
-                new_vmax[k] = vmax_k
-                vmax_k
+            step_t = slot.steps + 1
+            let c1 = (1.0 - b1.to_f64().pow(step_t.to_f64())).to_f32()
+            let c2 = (1.0 - b2.to_f64().pow(step_t.to_f64())).to_f32()
+            if amsgrad {
+                let prev_vm = if slot.vmax is .Some(vm) { vm.data() } else { empty_s[0..1] }
+                tp_adam_amsgrad_simd(
+                    g.data(), slot.m.data(), slot.v.data(), prev_vm, p.data(),
+                    mut new_m.view_of_mut(), mut new_v.view_of_mut(),
+                    mut new_vmax.view_of_mut(), mut new_p.view_of_mut(),
+                    a1, a2, b1, b2, c1, c2, eps, lr, wd, true, has_wd,
+                )
             } else {
-                vk
+                adam_step_fused(
+                    g.data(), slot.m.data(), slot.v.data(), p.data(),
+                    mut new_m.view_of_mut(), mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                    a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd,
+                )
             }
-            let m_hat = mk / c1
-            let v_hat = eff_v / c2
-            let dir = m_hat / (v_hat.sqrt() + eps)
-            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-            let updated = pd[k] - lr * delta
-            if !mk.is_finite() || !vk.is_finite() || !updated.is_finite() {
-                fail .NonFinite
+        } else {
+            let c1 = (1.0 - b1.to_f64()).to_f32()
+            let c2 = (1.0 - b2.to_f64()).to_f32()
+            if amsgrad {
+                tp_adam_amsgrad_simd(
+                    g.data(), empty_s, empty_s, empty_s, p.data(),
+                    mut new_m.view_of_mut(), mut new_v.view_of_mut(),
+                    mut new_vmax.view_of_mut(), mut new_p.view_of_mut(),
+                    a1, a2, b1, b2, c1, c2, eps, lr, wd, false, has_wd,
+                )
+            } else {
+                tp_adam_first_simd(
+                    g.data(), p.data(),
+                    mut new_m.view_of_mut(), mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                    a1, a2, c1, c2, eps, lr, wd, has_wd,
+                )
             }
-            new_m[k] = mk
-            new_v[k] = vk
-            new_p[k] = updated
         }
+        if !ok { fail .NonFinite }
 
         let vmax_opt: Option<Tensor> = if amsgrad {
             .Some(Tensor { dims: p.dims.clone(), values: move new_vmax })
@@ -343,10 +840,161 @@ pub fn EagerAdam.step(
     vars: [Var],
     grads: TapeGrads,
 ) fails { Error } {
-    if params.len() != vars.len() { fail .IncompatibleShapes }
-    let grad_list = tp_extract_grads(grads, vars)?
-    let plan = tp_adam_plan(opt, params, grad_list)?
-    tp_commit_indexed(mut params, mut opt.state, .None, move plan, true, mut opt.steps)
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+    if !opt.state.is_empty() && opt.state.len() != n { fail .IncompatibleShapes }
+
+    let staged_p: Vec<Option<Vec<f32>>> = Vec.filled(n, .None)
+    let staged_m: Vec<Option<Vec<f32>>> = Vec.filled(n, .None)
+    let staged_v: Vec<Option<Vec<f32>>> = Vec.filled(n, .None)
+    let staged_vm: Vec<Option<Vec<f32>>> = if opt.config.amsgrad { Vec.filled(n, .None) } else { [] }
+    let staged_steps = Vec.filled(n, 0u64)
+
+    let lr = opt.config.lr
+    let b1 = opt.config.beta1
+    let b2 = opt.config.beta2
+    let a1 = 1.0 - b1
+    let a2 = 1.0 - b2
+    let eps = opt.config.epsilon
+    let wd = opt.config.weight_decay
+    let has_wd = wd > 0.0
+    let amsgrad = opt.config.amsgrad
+    let empty_s: [f32; 1] = [0.0]
+
+    let outcome = try {
+        for i in 0..n {
+            if !tp_validate_grad_var(grads, vars[i])? { continue }
+            let p = params[i]
+            let gt = tp_grad_view(grads, vars[i])?
+            if !p.shape().eq(gt.shape()) { fail .IncompatibleShapes }
+            let gd = gt.data()
+            if !all_finite_simd(gd) { fail .NonFinite }
+
+            let len = p.numel()
+            let new_p = tp_take_spare(mut opt.spare_p, i, len)
+            let new_m = tp_take_spare(mut opt.spare_m, i, len)
+            let new_v = tp_take_spare(mut opt.spare_v, i, len)
+            let new_vm: Vec<f32> = if amsgrad { tp_take_spare(mut opt.spare_vmax, i, len) } else { [] }
+            let step_t: u64 = 1
+
+            let ok = if i < opt.state.len() && opt.state[i] is .Some(slot) {
+                if !slot.m.shape().eq(p.shape()) || !slot.v.shape().eq(p.shape()) {
+                    tp_put_spare(mut opt.spare_p, i, move new_p)
+                    tp_put_spare(mut opt.spare_m, i, move new_m)
+                    tp_put_spare(mut opt.spare_v, i, move new_v)
+                    if amsgrad { tp_put_spare(mut opt.spare_vmax, i, move new_vm) }
+                    fail .IncompatibleShapes
+                }
+                step_t = slot.steps + 1
+                let c1 = (1.0 - b1.to_f64().pow(step_t.to_f64())).to_f32()
+                let c2 = (1.0 - b2.to_f64().pow(step_t.to_f64())).to_f32()
+                if amsgrad {
+                    let prev_vm = if slot.vmax is .Some(vm) { vm.data() } else { empty_s[0..1] }
+                    tp_adam_amsgrad_simd(
+                        gd, slot.m.data(), slot.v.data(), prev_vm, p.data(),
+                        mut new_m.view_of_mut(), mut new_v.view_of_mut(),
+                        mut new_vm.view_of_mut(), mut new_p.view_of_mut(),
+                        a1, a2, b1, b2, c1, c2, eps, lr, wd, true, has_wd,
+                    )
+                } else {
+                    adam_step_fused(
+                        gd, slot.m.data(), slot.v.data(), p.data(),
+                        mut new_m.view_of_mut(), mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                        a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd,
+                    )
+                }
+            } else {
+                let c1 = (1.0 - b1.to_f64()).to_f32()
+                let c2 = (1.0 - b2.to_f64()).to_f32()
+                if amsgrad {
+                    tp_adam_amsgrad_simd(
+                        gd, empty_s, empty_s, empty_s, p.data(),
+                        mut new_m.view_of_mut(), mut new_v.view_of_mut(),
+                        mut new_vm.view_of_mut(), mut new_p.view_of_mut(),
+                        a1, a2, b1, b2, c1, c2, eps, lr, wd, false, has_wd,
+                    )
+                } else {
+                    tp_adam_first_simd(
+                        gd, p.data(),
+                        mut new_m.view_of_mut(), mut new_v.view_of_mut(), mut new_p.view_of_mut(),
+                        a1, a2, c1, c2, eps, lr, wd, has_wd,
+                    )
+                }
+            }
+
+            staged_p[i] = .Some(move new_p)
+            staged_m[i] = .Some(move new_m)
+            staged_v[i] = .Some(move new_v)
+            if amsgrad { staged_vm[i] = .Some(move new_vm) }
+            staged_steps[i] = step_t
+            if !ok { fail .NonFinite }
+        }
+    }
+
+    if outcome is .Err(e) {
+        for i in 0..n {
+            if move staged_p[i].take() is .Some(v) { tp_put_spare(mut opt.spare_p, i, move v) }
+            if move staged_m[i].take() is .Some(v) { tp_put_spare(mut opt.spare_m, i, move v) }
+            if move staged_v[i].take() is .Some(v) { tp_put_spare(mut opt.spare_v, i, move v) }
+            if amsgrad {
+                if move staged_vm[i].take() is .Some(v) { tp_put_spare(mut opt.spare_vmax, i, move v) }
+            }
+        }
+        fail e
+    }
+
+    if opt.state.is_empty() {
+        opt.state = Vec.filled(n, .None)
+    }
+    for i in 0..n {
+        if move staged_p[i].take() is .Some(np) {
+            let old_p = std.mem.replace(mut params[i].values, move np)
+            tp_put_spare(mut opt.spare_p, i, move old_p)
+
+            let .Some(nm) = move staged_m[i].take() else { continue }
+            let .Some(nv) = move staged_v[i].take() else { continue }
+            let nvm_opt: Option<Vec<f32>> = if amsgrad { move staged_vm[i].take() } else { .None }
+            match move opt.state[i].take() {
+                .Some(prev) => {
+                    let old_m = move prev.m.values
+                    let old_v = move prev.v.values
+                    tp_put_spare(mut opt.spare_m, i, move old_m)
+                    tp_put_spare(mut opt.spare_v, i, move old_v)
+                    let next_vm: Option<Tensor> = match (move prev.vmax, move nvm_opt) {
+                        (.Some(pvm), .Some(nvm)) => {
+                            let old_vm = move pvm.values
+                            tp_put_spare(mut opt.spare_vmax, i, move old_vm)
+                            .Some(Tensor { dims: move pvm.dims, values: move nvm })
+                        }
+                        (.None, .Some(nvm)) => {
+                            .Some(Tensor { dims: params[i].dims.clone(), values: move nvm })
+                        }
+                        _ => .None
+                    }
+                    opt.state[i] = .Some(tp_AdamSlot {
+                        m: Tensor { dims: move prev.m.dims, values: move nm },
+                        v: Tensor { dims: move prev.v.dims, values: move nv },
+                        vmax: move next_vm,
+                        steps: staged_steps[i],
+                    })
+                }
+                .None => {
+                    let next_vm: Option<Tensor> = if move nvm_opt is .Some(nvm) {
+                        .Some(Tensor { dims: params[i].dims.clone(), values: move nvm })
+                    } else {
+                        .None
+                    }
+                    opt.state[i] = .Some(tp_AdamSlot {
+                        m: Tensor { dims: params[i].dims.clone(), values: move nm },
+                        v: Tensor { dims: params[i].dims.clone(), values: move nv },
+                        vmax: move next_vm,
+                        steps: staged_steps[i],
+                    })
+                }
+            }
+        }
+    }
+    opt.steps += 1
 }
 
 // --- 3. EagerRmsprop ---
@@ -404,6 +1052,120 @@ pub fn EagerRmsprop.reset(mut opt: EagerRmsprop) {
     opt.steps = 0
 }
 
+priv fn tp_rmsprop_one(
+    opt: EagerRmsprop,
+    i: u64,
+    p: Tensor,
+    gd: [f32],
+    alpha: f32,
+    one_minus_a: f32,
+    eps: f32,
+    mom: f32,
+    lr: f32,
+    wd: f32,
+    centered: bool,
+) -> (Tensor, tp_RmspropSlot) fails { Error } {
+    let len = p.numel()
+    let pd = p.data()
+    let has_wd = wd > 0.0
+    let new_p = Vec.filled(len, 0.0f32)
+    let new_sq = Vec.filled(len, 0.0f32)
+
+    if !centered && mom == 0.0 {
+        let ok = if i < opt.state.len() && opt.state[i] is .Some(slot) {
+            if !slot.sq_avg.shape().eq(p.shape()) { fail .IncompatibleShapes }
+            rmsprop_step_fused(
+                gd, slot.sq_avg.data(), pd,
+                mut new_sq.view_of_mut(), mut new_p.view_of_mut(),
+                alpha, one_minus_a, eps, lr, wd, has_wd,
+            )
+        } else {
+            tp_rmsprop_first_simd(
+                gd, pd, mut new_sq.view_of_mut(), mut new_p.view_of_mut(),
+                one_minus_a, eps, lr, wd, has_wd,
+            )
+        }
+        if !ok { fail .NonFinite }
+        return (
+            Tensor { dims: p.dims.clone(), values: move new_p },
+            tp_RmspropSlot {
+                sq_avg: Tensor { dims: p.dims.clone(), values: move new_sq },
+                g_avg: .None,
+                buf: .None,
+            },
+        )
+    }
+
+    let has_prev = false
+    if i < opt.state.len() && opt.state[i] is .Some(slot) {
+        if !slot.sq_avg.shape().eq(p.shape()) { fail .IncompatibleShapes }
+        has_prev = true
+    }
+    let new_ga: Vec<f32> = if centered { Vec.filled(len, 0.0f32) } else { [] }
+    let new_buf: Vec<f32> = if mom > 0.0 { Vec.filled(len, 0.0f32) } else { [] }
+    let empty_s: [f32; 1] = [0.0]
+    let prev_sq_s = if has_prev && opt.state[i] is .Some(slot) { slot.sq_avg.data() } else { empty_s[0..1] }
+    let prev_ga_s = if has_prev && centered && opt.state[i] is .Some(slot) {
+        if slot.g_avg is .Some(ga) { ga.data() } else { empty_s[0..1] }
+    } else {
+        empty_s[0..1]
+    }
+    let prev_buf_s = if has_prev && mom > 0.0 && opt.state[i] is .Some(slot) {
+        if slot.buf is .Some(bf) { bf.data() } else { empty_s[0..1] }
+    } else {
+        empty_s[0..1]
+    }
+
+    for k in 0..len {
+        let gk = gd[k]
+        let psq: f32 = if has_prev { prev_sq_s[k] } else { 0.0 }
+        let sq = alpha * psq + one_minus_a * (gk * gk)
+        let var = if centered {
+            let pga: f32 = if has_prev { prev_ga_s[k] } else { 0.0 }
+            let ga = alpha * pga + one_minus_a * gk
+            new_ga[k] = ga
+            let raw = sq - ga * ga
+            if raw > 0.0 { raw } else { 0.0 }
+        } else {
+            sq
+        }
+        let step_dir = gk / (var.sqrt() + eps)
+        let dir = if mom > 0.0 {
+            let pbf: f32 = if has_prev { prev_buf_s[k] } else { 0.0 }
+            let b = mom * pbf + step_dir
+            new_buf[k] = b
+            b
+        } else {
+            step_dir
+        }
+        let delta = if has_wd { dir + wd * pd[k] } else { dir }
+        let updated = pd[k] - lr * delta
+        if !sq.is_finite() || !dir.is_finite() || !updated.is_finite() { fail .NonFinite }
+        if centered && !new_ga[k].is_finite() { fail .NonFinite }
+        new_sq[k] = sq
+        new_p[k] = updated
+    }
+
+    let ga_opt: Option<Tensor> = if centered {
+        .Some(Tensor { dims: p.dims.clone(), values: move new_ga })
+    } else {
+        .None
+    }
+    let buf_opt: Option<Tensor> = if mom > 0.0 {
+        .Some(Tensor { dims: p.dims.clone(), values: move new_buf })
+    } else {
+        .None
+    }
+    (
+        Tensor { dims: p.dims.clone(), values: move new_p },
+        tp_RmspropSlot {
+            sq_avg: Tensor { dims: p.dims.clone(), values: move new_sq },
+            g_avg: move ga_opt,
+            buf: move buf_opt,
+        },
+    )
+}
+
 priv fn tp_rmsprop_plan(
     opt: EagerRmsprop,
     params: [Tensor],
@@ -428,75 +1190,11 @@ priv fn tp_rmsprop_plan(
         let p = params[i]
         if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
         if !all_finite_simd(g.data()) { fail .NonFinite }
-
-        let len = p.numel()
-        let pd = p.data()
-        let gd = g.data()
-
-        let has_prev = false
-        if i < opt.state.len() && opt.state[i] is .Some(slot) {
-            if !slot.sq_avg.shape().eq(p.shape()) { fail .IncompatibleShapes }
-            has_prev = true
-        }
-
-        let new_p = Vec.filled(len, 0.0f32)
-        let new_sq = Vec.filled(len, 0.0f32)
-        let new_ga: Vec<f32> = if centered { Vec.filled(len, 0.0f32) } else { [] }
-        let new_buf: Vec<f32> = if mom > 0.0 { Vec.filled(len, 0.0f32) } else { [] }
-
-        for k in 0..len {
-            let gk = gd[k]
-            let prev_sq: f32 = 0.0
-            let prev_ga: f32 = 0.0
-            let prev_buf: f32 = 0.0
-            if has_prev && opt.state[i] is .Some(slot) {
-                prev_sq = slot.sq_avg.data()[k]
-                if centered && slot.g_avg is .Some(ga) { prev_ga = ga.data()[k] }
-                if mom > 0.0 && slot.buf is .Some(bf) { prev_buf = bf.data()[k] }
-            }
-            let sq = alpha * prev_sq + one_minus_a * (gk * gk)
-            let var = if centered {
-                let ga = alpha * prev_ga + one_minus_a * gk
-                new_ga[k] = ga
-                let raw = sq - ga * ga
-                if raw > 0.0 { raw } else { 0.0 }
-            } else {
-                sq
-            }
-            let step_dir = gk / (var.sqrt() + eps)
-            let dir = if mom > 0.0 {
-                let b = mom * prev_buf + step_dir
-                new_buf[k] = b
-                b
-            } else {
-                step_dir
-            }
-            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-            let updated = pd[k] - lr * delta
-            if !sq.is_finite() || !dir.is_finite() || !updated.is_finite() {
-                fail .NonFinite
-            }
-            if centered && !new_ga[k].is_finite() { fail .NonFinite }
-            new_sq[k] = sq
-            new_p[k] = updated
-        }
-
-        let ga_opt: Option<Tensor> = if centered {
-            .Some(Tensor { dims: p.dims.clone(), values: move new_ga })
-        } else {
-            .None
-        }
-        let buf_opt: Option<Tensor> = if mom > 0.0 {
-            .Some(Tensor { dims: p.dims.clone(), values: move new_buf })
-        } else {
-            .None
-        }
-        next_slots[i] = .Some(tp_RmspropSlot {
-            sq_avg: Tensor { dims: p.dims.clone(), values: move new_sq },
-            g_avg: move ga_opt,
-            buf: move buf_opt,
-        })
-        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+        let (np, ns) = tp_rmsprop_one(
+            opt, i, p, g.data(), alpha, one_minus_a, eps, mom, lr, wd, centered,
+        )?
+        next_params[i] = .Some(move np)
+        next_slots[i] = .Some(move ns)
     }
     tp_Plan { next_params, next_state: next_slots }
 }
@@ -508,9 +1206,34 @@ pub fn EagerRmsprop.step(
     vars: [Var],
     grads: TapeGrads,
 ) fails { Error } {
-    if params.len() != vars.len() { fail .IncompatibleShapes }
-    let grad_list = tp_extract_grads(grads, vars)?
-    let plan = tp_rmsprop_plan(opt, params, grad_list)?
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+    if !opt.state.is_empty() && opt.state.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_slots: Vec<Option<tp_RmspropSlot>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let alpha = opt.config.alpha
+    let one_minus_a = 1.0 - alpha
+    let eps = opt.config.epsilon
+    let mom = opt.config.momentum
+    let wd = opt.config.weight_decay
+    let centered = opt.config.centered
+
+    for i in 0..n {
+        if !tp_validate_grad_var(grads, vars[i])? { continue }
+        let p = params[i]
+        let gt = tp_grad_view(grads, vars[i])?
+        if !p.shape().eq(gt.shape()) { fail .IncompatibleShapes }
+        let gd = gt.data()
+        if !all_finite_simd(gd) { fail .NonFinite }
+        let (np, ns) = tp_rmsprop_one(
+            opt, i, p, gd, alpha, one_minus_a, eps, mom, lr, wd, centered,
+        )?
+        next_params[i] = .Some(move np)
+        next_slots[i] = .Some(move ns)
+    }
+    let plan = tp_Plan { next_params, next_state: next_slots }
     tp_commit_indexed(mut params, mut opt.state, .None, move plan, true, mut opt.steps)
 }
 
@@ -555,6 +1278,38 @@ pub fn EagerAdagrad.reset(mut opt: EagerAdagrad) {
     opt.steps = 0
 }
 
+priv fn tp_adagrad_one(
+    opt: EagerAdagrad,
+    i: u64,
+    p: Tensor,
+    gd: [f32],
+    eps: f32,
+    lr: f32,
+    wd: f32,
+) -> (Tensor, Tensor) fails { Error } {
+    let len = p.numel()
+    let has_wd = wd > 0.0
+    let new_p = Vec.filled(len, 0.0f32)
+    let new_a = Vec.filled(len, 0.0f32)
+    let ok = if i < opt.accumulators.len() && opt.accumulators[i] is .Some(prev_a) {
+        if !prev_a.shape().eq(p.shape()) { fail .IncompatibleShapes }
+        adagrad_step_fused(
+            gd, prev_a.data(), p.data(),
+            mut new_a.view_of_mut(), mut new_p.view_of_mut(),
+            eps, lr, wd, has_wd,
+        )
+    } else {
+        tp_adagrad_first_simd(
+            gd, p.data(), mut new_a.view_of_mut(), mut new_p.view_of_mut(), eps, lr, wd, has_wd,
+        )
+    }
+    if !ok { fail .NonFinite }
+    (
+        Tensor { dims: p.dims.clone(), values: move new_p },
+        Tensor { dims: p.dims.clone(), values: move new_a },
+    )
+}
+
 priv fn tp_adagrad_plan(
     opt: EagerAdagrad,
     params: [Tensor],
@@ -575,34 +1330,9 @@ priv fn tp_adagrad_plan(
         let p = params[i]
         if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
         if !all_finite_simd(g.data()) { fail .NonFinite }
-
-        let len = p.numel()
-        let pd = p.data()
-        let gd = g.data()
-        let has_prev = false
-        if i < opt.accumulators.len() && opt.accumulators[i] is .Some(prev_a) {
-            if !prev_a.shape().eq(p.shape()) { fail .IncompatibleShapes }
-            has_prev = true
-        }
-        let new_p = Vec.filled(len, 0.0f32)
-        let new_a = Vec.filled(len, 0.0f32)
-        for k in 0..len {
-            let gk = gd[k]
-            let prev: f32 = if has_prev && opt.accumulators[i] is .Some(prev_a) {
-                prev_a.data()[k]
-            } else {
-                0.0
-            }
-            let acc = prev + gk * gk
-            let dir = gk / (acc.sqrt() + eps)
-            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-            let updated = pd[k] - lr * delta
-            if !acc.is_finite() || !updated.is_finite() { fail .NonFinite }
-            new_a[k] = acc
-            new_p[k] = updated
-        }
-        next_accs[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_a })
-        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+        let (np, na) = tp_adagrad_one(opt, i, p, g.data(), eps, lr, wd)?
+        next_params[i] = .Some(move np)
+        next_accs[i] = .Some(move na)
     }
     tp_Plan { next_params, next_state: next_accs }
 }
@@ -614,9 +1344,28 @@ pub fn EagerAdagrad.step(
     vars: [Var],
     grads: TapeGrads,
 ) fails { Error } {
-    if params.len() != vars.len() { fail .IncompatibleShapes }
-    let grad_list = tp_extract_grads(grads, vars)?
-    let plan = tp_adagrad_plan(opt, params, grad_list)?
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+    if !opt.accumulators.is_empty() && opt.accumulators.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_accs: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let eps = opt.config.epsilon
+    let wd = opt.config.weight_decay
+
+    for i in 0..n {
+        if !tp_validate_grad_var(grads, vars[i])? { continue }
+        let p = params[i]
+        let gt = tp_grad_view(grads, vars[i])?
+        if !p.shape().eq(gt.shape()) { fail .IncompatibleShapes }
+        let gd = gt.data()
+        if !all_finite_simd(gd) { fail .NonFinite }
+        let (np, na) = tp_adagrad_one(opt, i, p, gd, eps, lr, wd)?
+        next_params[i] = .Some(move np)
+        next_accs[i] = .Some(move na)
+    }
+    let plan = tp_Plan { next_params, next_state: next_accs }
     tp_commit_indexed(mut params, mut opt.accumulators, .None, move plan, true, mut opt.steps)
 }
 
@@ -663,6 +1412,42 @@ pub fn EagerLion.reset(mut opt: EagerLion) {
     opt.steps = 0
 }
 
+priv fn tp_lion_one(
+    opt: EagerLion,
+    i: u64,
+    p: Tensor,
+    gd: [f32],
+    a1: f32,
+    b1: f32,
+    a2: f32,
+    b2: f32,
+    lr: f32,
+    wd: f32,
+) -> (Tensor, Tensor) fails { Error } {
+    let len = p.numel()
+    let has_wd = wd > 0.0
+    let new_p = Vec.filled(len, 0.0f32)
+    let new_m = Vec.filled(len, 0.0f32)
+    let ok = if i < opt.moments.len() && opt.moments[i] is .Some(prev_m) {
+        if !prev_m.shape().eq(p.shape()) { fail .IncompatibleShapes }
+        lion_step_fused(
+            gd, prev_m.data(), p.data(),
+            mut new_m.view_of_mut(), mut new_p.view_of_mut(),
+            a1, b1, a2, b2, lr, wd, has_wd,
+        )
+    } else {
+        tp_lion_first_simd(
+            gd, p.data(), mut new_m.view_of_mut(), mut new_p.view_of_mut(),
+            a1, a2, lr, wd, has_wd,
+        )
+    }
+    if !ok { fail .NonFinite }
+    (
+        Tensor { dims: p.dims.clone(), values: move new_p },
+        Tensor { dims: p.dims.clone(), values: move new_m },
+    )
+}
+
 priv fn tp_lion_plan(
     opt: EagerLion,
     params: [Tensor],
@@ -686,43 +1471,9 @@ priv fn tp_lion_plan(
         let p = params[i]
         if !p.shape().eq(g.shape()) { fail .IncompatibleShapes }
         if !all_finite_simd(g.data()) { fail .NonFinite }
-
-        let len = p.numel()
-        let pd = p.data()
-        let gd = g.data()
-        let has_prev = false
-        if i < opt.moments.len() && opt.moments[i] is .Some(prev_m) {
-            if !prev_m.shape().eq(p.shape()) { fail .IncompatibleShapes }
-            has_prev = true
-        }
-        let new_p = Vec.filled(len, 0.0f32)
-        let new_m = Vec.filled(len, 0.0f32)
-        for k in 0..len {
-            let gk = gd[k]
-            let prev: f32 = if has_prev && opt.moments[i] is .Some(prev_m) {
-                prev_m.data()[k]
-            } else {
-                0.0
-            }
-            let interp = b1 * prev + a1 * gk
-            let dir: f32 = if interp > 0.0 {
-                1.0
-            } else if interp < 0.0 {
-                -1.0
-            } else {
-                0.0
-            }
-            let mk = b2 * prev + a2 * gk
-            let delta = if wd > 0.0 { dir + wd * pd[k] } else { dir }
-            let updated = pd[k] - lr * delta
-            if !interp.is_finite() || !mk.is_finite() || !updated.is_finite() {
-                fail .NonFinite
-            }
-            new_m[k] = mk
-            new_p[k] = updated
-        }
-        next_moms[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_m })
-        next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
+        let (np, nm) = tp_lion_one(opt, i, p, g.data(), a1, b1, a2, b2, lr, wd)?
+        next_params[i] = .Some(move np)
+        next_moms[i] = .Some(move nm)
     }
     tp_Plan { next_params, next_state: next_moms }
 }
@@ -734,9 +1485,31 @@ pub fn EagerLion.step(
     vars: [Var],
     grads: TapeGrads,
 ) fails { Error } {
-    if params.len() != vars.len() { fail .IncompatibleShapes }
-    let grad_list = tp_extract_grads(grads, vars)?
-    let plan = tp_lion_plan(opt, params, grad_list)?
+    let n = params.len()
+    if n != vars.len() { fail .IncompatibleShapes }
+    if !opt.moments.is_empty() && opt.moments.len() != n { fail .IncompatibleShapes }
+
+    let next_params: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let next_moms: Vec<Option<Tensor>> = Vec.filled(n, .None)
+    let lr = opt.config.lr
+    let b1 = opt.config.beta1
+    let a1 = 1.0 - b1
+    let b2 = opt.config.beta2
+    let a2 = 1.0 - b2
+    let wd = opt.config.weight_decay
+
+    for i in 0..n {
+        if !tp_validate_grad_var(grads, vars[i])? { continue }
+        let p = params[i]
+        let gt = tp_grad_view(grads, vars[i])?
+        if !p.shape().eq(gt.shape()) { fail .IncompatibleShapes }
+        let gd = gt.data()
+        if !all_finite_simd(gd) { fail .NonFinite }
+        let (np, nm) = tp_lion_one(opt, i, p, gd, a1, b1, a2, b2, lr, wd)?
+        next_params[i] = .Some(move np)
+        next_moms[i] = .Some(move nm)
+    }
+    let plan = tp_Plan { next_params, next_state: next_moms }
     tp_commit_indexed(mut params, mut opt.moments, .None, move plan, true, mut opt.steps)
 }
 
@@ -785,41 +1558,102 @@ pub fn EagerMuon.reset(mut opt: EagerMuon) {
     opt.steps = 0
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn tp_scale_inplace_f32(mut xs: [f32], scale: f32) {
+    let n = xs.len()
+    assert n <= MAX_SIMD_LEN
+    let vs = std.simd.f32x8.splat(scale)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xs, i) * vs, mut xs, i)
+    }
+    for i in v8 * 8..n { xs[i] *= scale }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_axpby_f32(a: [f32], ca: f32, b: [f32], cb: f32, mut out: [f32]) {
+    let n = out.len()
+    assert n <= MAX_SIMD_LEN && a.len() == n && b.len() == n
+    let va = std.simd.f32x8.splat(ca)
+    let vb = std.simd.f32x8.splat(cb)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let av = std.simd.f32x8.load_slice(a, i)
+        let bv = std.simd.f32x8.load_slice(b, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(bv, vb, av * va), mut out, i)
+    }
+    for i in v8 * 8..n { out[i] = a[i] * ca + b[i] * cb }
+}
+
 // Quintic Newton-Schulz orthogonalization matching `newton_schulz_matrix` in `core.blood`.
+// Uses transpose-free `sgemm_direct(.NoTrans, .Trans, ...)` and reused scratch buffers.
 priv fn tp_newton_schulz(u: Tensor, ns_steps: u64) -> Tensor fails { Error } {
     let orig_shape = u.shape().to_vec()
     let rank = orig_shape.len()
     let cols = orig_shape[rank - 1]
     let rows = elements(orig_shape[0..rank - 1])?
-    let mat = if rank == 2 { u.clone() } else { u.clone().reshape([rows, cols])? }
     let transposed = rows > cols
-    let x = if transposed { mat.transpose()? } else { move mat }
-
-    let coeff_a = Tensor.scalar(3.4445)
-    let coeff_b = Tensor.scalar(-4.7750)
-    let coeff_c = Tensor.scalar(2.0315)
-    let eps = Tensor.scalar(1.0e-7)
-
-    let max_abs = x.abs().max()
-    let safe_max = max_abs.gt(Tensor.scalar(0.0))?.select(max_abs, Tensor.scalar(1.0))?
-    let x_scaled = x.div(safe_max)?
-    let unit_frob = x_scaled.square().sum().sqrt()
-    let norm = unit_frob.add(eps.div(safe_max)?)?
-    x = x_scaled.div(norm)?
-
-    for _ in 0..ns_steps {
-        let xt = x.transpose()?
-        let a_mat = x.matmul(xt)?
-        let a2 = a_mat.matmul(a_mat)?
-        let b_mat = a_mat.mul(coeff_b)?.add(a2.mul(coeff_c)?)?
-        x = x.mul(coeff_a)?.add(b_mat.matmul(x)?)?
+    let m = if transposed { cols } else { rows }
+    let k = if transposed { rows } else { cols }
+    let mn = m * k
+    let x_vals = Vec.filled(mn, 0.0f32)
+    if transposed {
+        transpose_2d_batched(u.data(), mut x_vals.view_of_mut(), 1, rows, cols)
+    } else {
+        let _ = std.slice.copy_from(mut x_vals.view_of_mut(), u.data())
     }
-    if transposed { x = x.transpose()? }
+
+    let max_abs = tp_max_abs_f64(x_vals.view_of()).to_f32()
+    let safe_max = if max_abs > 0.0 { max_abs } else { 1.0 }
+    let inv_safe = 1.0 / safe_max
+    let sum_sq: f64 = 0.0
+    for i in 0..mn {
+        let s = x_vals[i] * inv_safe
+        x_vals[i] = s
+        sum_sq += (s * s).to_f64()
+    }
+    let norm = sum_sq.sqrt().to_f32() + 1.0e-7 * inv_safe
+    tp_scale_inplace_f32(mut x_vals.view_of_mut(), 1.0 / norm)
+
+    let a_buf = Vec.filled(m * m, 0.0f32)
+    let a2_buf = Vec.filled(m * m, 0.0f32)
+    let b_buf = Vec.filled(m * m, 0.0f32)
+    let bx_buf = Vec.filled(mn, 0.0f32)
+    let next_x = Vec.filled(mn, 0.0f32)
+    for _ in 0..ns_steps {
+        sgemm_direct(
+            .NoTrans, .Trans, m, m, k,
+            x_vals.view_of(), x_vals.view_of(), mut a_buf.view_of_mut(),
+        )
+        sgemm_direct(
+            .NoTrans, .NoTrans, m, m, m,
+            a_buf.view_of(), a_buf.view_of(), mut a2_buf.view_of_mut(),
+        )
+        tp_axpby_f32(a_buf.view_of(), -4.7750, a2_buf.view_of(), 2.0315, mut b_buf.view_of_mut())
+        sgemm_direct(
+            .NoTrans, .NoTrans, m, k, m,
+            b_buf.view_of(), x_vals.view_of(), mut bx_buf.view_of_mut(),
+        )
+        tp_axpby_f32(x_vals.view_of(), 3.4445, bx_buf.view_of(), 1.0, mut next_x.view_of_mut())
+        let _ = std.slice.copy_from(mut x_vals.view_of_mut(), next_x.view_of())
+    }
+
+    let out_vals = if transposed {
+        let tr = Vec.filled(mn, 0.0f32)
+        transpose_2d_batched(x_vals.view_of(), mut tr.view_of_mut(), 1, m, k)
+        move tr
+    } else {
+        move x_vals
+    }
     if rows > cols {
         let aspect = (rows.to_f64() / cols.to_f64()).sqrt().to_f32()
-        x = x.mul(Tensor.scalar(aspect))?
+        tp_scale_inplace_f32(mut out_vals.view_of_mut(), aspect)
     }
-    if rank == 2 { x } else { x.reshape(orig_shape)? }
+    Tensor { dims: move orig_shape, values: out_vals }
 }
 
 priv fn tp_muon_plan(
@@ -838,6 +1672,8 @@ priv fn tp_muon_plan(
     let nesterov = opt.config.nesterov
     let ns_steps = opt.config.ns_steps
     let wd = opt.config.weight_decay
+    let has_wd = wd > 0.0
+    let empty_s: [f32; 1] = [0.0]
 
     for i in 0..n {
         let .Some(g) = grad_list[i] else { continue }
@@ -846,23 +1682,21 @@ priv fn tp_muon_plan(
         if !all_finite_simd(g.data()) { fail .NonFinite }
 
         let len = p.numel()
-        let pd = p.data()
         let gd = g.data()
 
         let u_tensor = if mom > 0.0 {
             let new_v = Vec.filled(len, 0.0f32)
             let u_vals = Vec.filled(len, 0.0f32)
             let has_prev = false
-            if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
+            let pv_s = if i < opt.velocities.len() && opt.velocities[i] is .Some(prev_v) {
                 if !prev_v.shape().eq(p.shape()) { fail .IncompatibleShapes }
                 has_prev = true
+                prev_v.data()
+            } else {
+                empty_s[0..1]
             }
             for k in 0..len {
-                let v = if has_prev && opt.velocities[i] is .Some(prev_v) {
-                    mom * prev_v.data()[k] + gd[k]
-                } else {
-                    gd[k]
-                }
+                let v = if has_prev { mom * pv_s[k] + gd[k] } else { gd[k] }
                 let uk = if nesterov { gd[k] + mom * v } else { v }
                 if !v.is_finite() || !uk.is_finite() { fail .NonFinite }
                 new_v[k] = v
@@ -881,13 +1715,9 @@ priv fn tp_muon_plan(
         }
         if !all_finite_simd(dir_tensor.data()) { fail .NonFinite }
 
-        let dd = dir_tensor.data()
         let new_p = Vec.filled(len, 0.0f32)
-        for k in 0..len {
-            let delta = if wd > 0.0 { dd[k] + wd * pd[k] } else { dd[k] }
-            let updated = pd[k] - lr * delta
-            if !updated.is_finite() { fail .NonFinite }
-            new_p[k] = updated
+        if !tp_sgd_nomom_simd(dir_tensor.data(), p.data(), mut new_p.view_of_mut(), lr, wd, has_wd) {
+            fail .NonFinite
         }
         next_params[i] = .Some(Tensor { dims: p.dims.clone(), values: move new_p })
     }
@@ -907,7 +1737,7 @@ pub fn EagerMuon.step(
     tp_commit_indexed(mut params, mut opt.velocities, .None, move plan, opt.config.momentum > 0.0, mut opt.steps)
 }
 
-// --- 7. Eager Gradient Clipping ---
+// --- 7. Eager Gradient Clipping (AVX2 SIMD) ---
 
 priv fn tp_collect_grad_slots(grads: TapeGrads, vars: [Var]) -> Vec<u64> fails { Error } {
     let seen = Vec.filled(grads.entries.len(), false)
@@ -925,9 +1755,22 @@ priv fn tp_collect_grad_slots(grads: TapeGrads, vars: [Var]) -> Vec<u64> fails {
     slots
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn tp_clip_slice_value(mut xs: [f32], limit: f32) {
+    let n = xs.len()
+    assert n <= MAX_SIMD_LEN
     let lo = -limit
-    for k in 0..xs.len() {
+    let vlo = std.simd.f32x8.splat(lo)
+    let vhi = std.simd.f32x8.splat(limit)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let v = std.simd.f32x8.load_slice(xs, i)
+        let c = std.simd.f32x8.max(vlo, std.simd.f32x8.min(vhi, v))
+        std.simd.f32x8.store_slice(c, mut xs, i)
+    }
+    for k in v8 * 8..n {
         let x = xs[k]
         if x > limit {
             xs[k] = limit
@@ -937,8 +1780,70 @@ priv fn tp_clip_slice_value(mut xs: [f32], limit: f32) {
     }
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn tp_max_abs_f64(xs: [f32]) -> f64 {
+    let n = xs.len()
+    assert n <= MAX_SIMD_LEN
+    let z = std.simd.f32x8.splat(0.0)
+    let mv = z
+    let v8 = n / 8
+    for q in 0..v8 {
+        let v = std.simd.f32x8.load_slice(xs, q * 8)
+        let av = std.simd.f32x8.max(v, z - v)
+        mv = std.simd.f32x8.max(mv, av)
+    }
+    let best: f64 = fast_reduce_max_f32x8(mv).to_f64()
+    for i in v8 * 8..n {
+        let ax = xs[i].to_f64().abs()
+        if ax > best { best = ax }
+    }
+    best
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn tp_scaled_sum_sq_f64(xs: [f32], inv_max: f64) -> f64 {
+    let n = xs.len()
+    assert n <= MAX_SIMD_LEN
+    let inv4 = std.simd.f64x4.splat(inv_max)
+    let z4 = std.simd.f64x4.splat(0.0)
+    let a0 = z4
+    let a1 = z4
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let s0 = widen_f32x4(xs, i) * inv4
+        let s1 = widen_f32x4(xs, i + 4) * inv4
+        a0 = std.simd.f64x4.fma(s0, s0, a0)
+        a1 = std.simd.f64x4.fma(s1, s1, a1)
+    }
+    let total = std.simd.f64x4.reduce_add(a0 + a1)
+    for i in v8 * 8..n {
+        let s = xs[i].to_f64() * inv_max
+        total += s * s
+    }
+    total
+}
+
+@inline(never)
+@overflow(wrap)
 priv fn tp_scale_slice_f64(mut xs: [f32], scale: f64) {
-    for k in 0..xs.len() { xs[k] = (xs[k].to_f64() * scale).to_f32() }
+    let n = xs.len()
+    assert n <= MAX_SIMD_LEN
+    let sc4 = std.simd.f64x4.splat(scale)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let r0 = (widen_f32x4(xs, i) * sc4).to_array()
+        let r1 = (widen_f32x4(xs, i + 4) * sc4).to_array()
+        let packed = std.simd.f32x8.from_array([
+            r0[0].to_f32(), r0[1].to_f32(), r0[2].to_f32(), r0[3].to_f32(),
+            r1[0].to_f32(), r1[1].to_f32(), r1[2].to_f32(), r1[3].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(packed, mut xs, i)
+    }
+    for k in v8 * 8..n { xs[k] = (xs[k].to_f64() * scale).to_f32() }
 }
 
 /// Clips gradients for `vars` in `grads` elementwise to `[-limit, limit]`.
@@ -975,21 +1880,17 @@ pub fn eager_clip_grad_norm(
     let max_abs: f64 = 0.0
     for slot in slots {
         if grads.entries[slot] is .Some(pair) {
-            for x in pair.1.data() {
-                let ax = x.to_f64().abs()
-                if ax > max_abs { max_abs = ax }
-            }
+            let m = tp_max_abs_f64(pair.1.data())
+            if m > max_abs { max_abs = m }
         }
     }
     if slots.is_empty() || max_abs == 0.0 { return 0.0 }
 
+    let inv_max = 1.0 / max_abs
     let sum_sq: f64 = 0.0
     for slot in slots {
         if grads.entries[slot] is .Some(pair) {
-            for x in pair.1.data() {
-                let s = x.to_f64() / max_abs
-                sum_sq += s * s
-            }
+            sum_sq += tp_scaled_sum_sq_f64(pair.1.data(), inv_max)
         }
     }
     let total_norm = max_abs * sum_sq.sqrt()
@@ -1299,22 +2200,18 @@ priv fn tp_clip_grad_lists(
                 for g_opt in gs {
                     if g_opt is .Some(g) {
                         if !all_finite_simd(g.data()) { fail .NonFinite }
-                        for x in g.data() {
-                            let ax = x.to_f64().abs()
-                            if ax > max_abs { max_abs = ax }
-                        }
+                        let m = tp_max_abs_f64(g.data())
+                        if m > max_abs { max_abs = m }
                     }
                 }
             }
             if max_abs == 0.0 { return }
+            let inv_max = 1.0 / max_abs
             let sum_sq: f64 = 0.0
             for gs in group_grads {
                 for g_opt in gs {
                     if g_opt is .Some(g) {
-                        for x in g.data() {
-                            let s = x.to_f64() / max_abs
-                            sum_sq += s * s
-                        }
+                        sum_sq += tp_scaled_sum_sq_f64(g.data(), inv_max)
                     }
                 }
             }
@@ -1345,6 +2242,46 @@ pub fn EagerOptimizer.step(
 ) fails { Error } {
     let n = params.len()
     if n != vars.len() { fail .IncompatibleShapes }
+
+    // Fast zero-clone path for single unclipped group (the common case).
+    if opt.groups.len() == 1 && opt.clip is .None && opt.groups[0].indices.is_none() {
+        let .Some(st) = move opt.groups[0].opt.take() else { fail .NoOptimizer }
+        let outcome = match move st {
+            .Sgd(o) => {
+                let r = try o.step(mut params, vars, grads)
+                opt.groups[0].opt = .Some(.Sgd(move o))
+                r
+            }
+            .Adam(o) => {
+                let r = try o.step(mut params, vars, grads)
+                opt.groups[0].opt = .Some(.Adam(move o))
+                r
+            }
+            .Rmsprop(o) => {
+                let r = try o.step(mut params, vars, grads)
+                opt.groups[0].opt = .Some(.Rmsprop(move o))
+                r
+            }
+            .Adagrad(o) => {
+                let r = try o.step(mut params, vars, grads)
+                opt.groups[0].opt = .Some(.Adagrad(move o))
+                r
+            }
+            .Lion(o) => {
+                let r = try o.step(mut params, vars, grads)
+                opt.groups[0].opt = .Some(.Lion(move o))
+                r
+            }
+            .Muon(o) => {
+                let r = try o.step(mut params, vars, grads)
+                opt.groups[0].opt = .Some(.Muon(move o))
+                r
+            }
+        }
+        outcome?
+        opt.steps += 1
+        return
+    }
 
     // 1. Validate group indices and extract per-group gradients.
     let group_grads: Vec<Vec<Option<Tensor>>> = Vec.with_capacity(opt.groups.len())
@@ -1570,6 +2507,31 @@ pub fn EagerAmpStep.run(
 
 // --- 10. EagerEma ---
 
+@inline(never)
+@overflow(wrap)
+priv fn tp_ema_update_simd(cur: [f32], mut sh: [f32], d: f64, one_minus_d: f64) {
+    let n = sh.len()
+    assert n <= MAX_SIMD_LEN && cur.len() == n
+    let vd = std.simd.f64x4.splat(d)
+    let vomd = std.simd.f64x4.splat(one_minus_d)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let i = q * 8
+        let r0 = std.simd.f64x4.fma(widen_f32x4(cur, i), vomd, widen_f32x4(sh, i) * vd).to_array()
+        let r1 = std.simd.f64x4.fma(
+            widen_f32x4(cur, i + 4), vomd, widen_f32x4(sh, i + 4) * vd,
+        ).to_array()
+        let packed = std.simd.f32x8.from_array([
+            r0[0].to_f32(), r0[1].to_f32(), r0[2].to_f32(), r0[3].to_f32(),
+            r1[0].to_f32(), r1[1].to_f32(), r1[2].to_f32(), r1[3].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(packed, mut sh, i)
+    }
+    for j in v8 * 8..n {
+        sh[j] = (d * sh[j].to_f64() + one_minus_d * cur[j].to_f64()).to_f32()
+    }
+}
+
 /// Exponential Moving Average (`EagerEma`) shadow weight tracking over eager `Vec<Tensor>`
 /// parameters, with swap-in evaluation (`apply_to`), exact `restore`, and atomic `.NonFinite`
 /// protection matching `Ema`.
@@ -1620,11 +2582,7 @@ pub fn EagerEma.update_with_decay(
     let d = decay.to_f64()
     let one_minus_d = 1.0 - d
     for i in 0..params.len() {
-        let cur = params[i].data()
-        let sh = ema.shadows[i].values.view_of_mut()
-        for j in 0..sh.len() {
-            sh[j] = (d * sh[j].to_f64() + one_minus_d * cur[j].to_f64()).to_f32()
-        }
+        tp_ema_update_simd(params[i].data(), mut ema.shadows[i].values.view_of_mut(), d, one_minus_d)
     }
     ema.num_updates += 1
 }
@@ -1644,7 +2602,7 @@ pub fn EagerEma.apply_to(mut ema: EagerEma, mut params: Vec<Tensor>) fails { Err
         }
     }
     for i in 0..params.len() {
-        params[i] = ema.shadows[i].clone()
+        let _ = std.slice.copy_from(mut params[i].values.view_of_mut(), ema.shadows[i].data())
     }
     ema.applied = true
 }
@@ -1658,7 +2616,7 @@ pub fn EagerEma.restore(mut ema: EagerEma, mut params: Vec<Tensor>) fails { Erro
         if !params[i].shape().eq(ema.backup[i].shape()) { fail .IncompatibleShapes }
     }
     for i in 0..params.len() {
-        params[i] = ema.backup[i].clone()
+        let _ = std.slice.copy_from(mut params[i].values.view_of_mut(), ema.backup[i].data())
     }
     ema.backup.clear()
     ema.applied = false
