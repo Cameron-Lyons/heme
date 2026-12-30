@@ -6,26 +6,26 @@ code.
 
 ## Workspace packages and trust boundaries
 
-[`workspace.blood`](../workspace.blood) defines three Blood packages with strict
+[`workspace.blood`](https://github.com/Cameron-Lyons/heme/blob/main/workspace.blood) defines the Blood workspace packages with strict
 capability and FFI boundaries:
 
 | Package | Path | Namespace | Capabilities / FFI | Role |
 | --- | --- | --- | --- | --- |
-| `heme` | [`heme/`](../heme/package.blood) | `heme` | `caps: []`, zero FFI, zero `unsafe` | Core pure-Blood tensor, graph, autodiff, neural network, training, and model I/O library |
-| `heme.cuda` | [`cuda/`](../cuda/package.blood) | `heme.cuda` | `caps: []`, explicit `ffi` (`bridge.c`) | Optional GPU/HAL runtime (ABI v4), graph lowering, linear `Session`, `GpuTrainer`, eager `GpuTape`, and distributed sessions |
-| `demo` | [`examples/`](../package.blood) | `demo.*` | `caps: [.Stdio, .Env, .Fs]` | Runnable demos (incl. out-of-core `streaming_io.blood`), CPU micro-benchmarks, and CPU–GPU parity harness |
+| `heme` | [`heme/`](https://github.com/Cameron-Lyons/heme/blob/main/heme/package.blood) | `heme` | `caps: []`, zero FFI, zero `unsafe` | Core pure-Blood tensor, graph, autodiff, neural network, training, and model I/O library |
+| `heme.cuda` | [`cuda/`](https://github.com/Cameron-Lyons/heme/blob/main/cuda/package.blood) | `heme.cuda` | `caps: []`, explicit `ffi` (`bridge.c`) | Optional GPU/HAL runtime (ABI v4), graph lowering, linear `Session`, `GpuTrainer`, eager `GpuTape`, and distributed sessions |
+| `demo` | [`examples/`](https://github.com/Cameron-Lyons/heme/blob/main/package.blood) | `demo.*` | `caps: [.Stdio, .Env, .Fs]` | Runnable demos (incl. out-of-core `streaming_io.blood`), CPU micro-benchmarks, and CPU–GPU parity harness |
 
 Outside the Blood workspace packages sit:
 
-- [`backends/`](../backends/) — All native C/C++/CUDA/Metal/ROCm/Vulkan ABI v4
+- [`backends/`](https://github.com/Cameron-Lyons/heme/tree/main/backends) — All native C/C++/CUDA/Metal/ROCm/Vulkan ABI v4
   libraries (`HEME_ABI == 4`) and host C++ verification tests (`reference.cpp`,
   `abi_v4.cpp`, `vulkan_v4.cpp`, `gemm.cpp`, `kernels.cpp`). Keeping native
   backends out of `cuda/` keeps `blood pkg add ... --path cuda` lean and
   self-contained (it only needs `cuda/api.h`, `cuda/bridge.c`, and the
   `heme.cuda` Blood sources).
-- [`scripts/`](../scripts/) — Python build and verification helpers invoked by
-  [`Makefile`](../Makefile) and [CI](../.github/workflows/ci.yml).
-- [`docs/`](../docs/) — User, GPU/HAL, performance, and architecture guides.
+- [`scripts/`](https://github.com/Cameron-Lyons/heme/tree/main/scripts) — Build and verification helpers invoked by
+  [`Makefile`](https://github.com/Cameron-Lyons/heme/blob/main/Makefile) and [CI](https://github.com/Cameron-Lyons/heme/blob/main/.github/workflows/ci.yml).
+- [`docs/`](./index.md) — VitePress documentation site, guides, project docs, and compiler-generated API reference.
 
 ## Layered module flow
 
@@ -80,21 +80,21 @@ Outside the Blood workspace packages sit:
   `namespace heme`; all files under `cuda/` share `namespace heme.cuda`.
   Internal folders organize code by domain without changing caller paths.
 - **No `*_extra` grab-bags**: Every subsystem groups related functionality by
-  concern (e.g., all normalization layers in [`heme/nn/norm.blood`](../heme/nn/norm.blood),
-  all dropout layers in [`heme/nn/dropout.blood`](../heme/nn/dropout.blood), all
-  quantization code in [`heme/tensor/quant.blood`](../heme/tensor/quant.blood),
-  all serving/KV-paging code in [`heme/nn/transformer/serving.blood`](../heme/nn/transformer/serving.blood),
+  concern (e.g., all normalization layers in [`heme/nn/norm.blood`](https://github.com/Cameron-Lyons/heme/blob/main/heme/nn/norm.blood),
+  all dropout layers in [`heme/nn/dropout.blood`](https://github.com/Cameron-Lyons/heme/blob/main/heme/nn/dropout.blood), all
+  quantization code in [`heme/tensor/quant.blood`](https://github.com/Cameron-Lyons/heme/blob/main/heme/tensor/quant.blood),
+  all serving/KV-paging code in [`heme/nn/transformer/serving.blood`](https://github.com/Cameron-Lyons/heme/blob/main/heme/nn/transformer/serving.blood),
   and each interchange format under its own `heme/io/<format>/` folder).
 - **Colocated tests**: Unit tests live beside their source modules as
   `*_tests.blood`. Cross-subsystem randomized tests live in
-  [`heme/property_tests.blood`](../heme/property_tests.blood), and cross-format
-  I/O tests live in [`heme/io/interchange_tests.blood`](../heme/io/interchange_tests.blood).
-- **Single ABI source of truth**: [`cuda/api.h`](../cuda/api.h) defines
-  `HEME_ABI == 4` and `HemeSpec`. [`scripts/hygiene.py`](../scripts/hygiene.py)
+  [`heme/property_tests.blood`](https://github.com/Cameron-Lyons/heme/blob/main/heme/property_tests.blood), and cross-format
+  I/O tests live in [`heme/io/interchange_tests.blood`](https://github.com/Cameron-Lyons/heme/blob/main/heme/io/interchange_tests.blood).
+- **Single ABI source of truth**: [`cuda/api.h`](https://github.com/Cameron-Lyons/heme/blob/main/cuda/api.h) defines
+  `HEME_ABI == 4` and `HemeSpec`. [`scripts/hygiene.py`](https://github.com/Cameron-Lyons/heme/blob/main/scripts/hygiene.py)
   enforces exact constant, struct-field, and FFI-symbol parity across
-  `cuda/api.h`, [`cuda/abi.blood`](../cuda/abi.blood),
-  [`cuda/bridge.c`](../cuda/bridge.c), and
-  [`cuda/package.blood`](../cuda/package.blood).
+  `cuda/api.h`, [`cuda/abi.blood`](https://github.com/Cameron-Lyons/heme/blob/main/cuda/abi.blood),
+  [`cuda/bridge.c`](https://github.com/Cameron-Lyons/heme/blob/main/cuda/bridge.c), and
+  [`cuda/package.blood`](https://github.com/Cameron-Lyons/heme/blob/main/cuda/package.blood).
 
 ## Where to add new functionality
 

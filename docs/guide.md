@@ -10,10 +10,10 @@ pre-alpha. To start a separate program, run the following commands.
 blood new example
 cd example
 blood toolchain use 0.0.26
-blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path heme
+blood pkg add github:Cameron-Lyons/heme@v0.2.0 --path heme
 ```
 
-Replace `main.blood` with the [differentiation example](../README.md#add-heme-to-a-project)
+Replace `main.blood` with the [differentiation example](https://github.com/Cameron-Lyons/heme#add-heme-to-a-project)
 and run `blood run`. Commit the generated `package.lock` for reproducible builds.
 Blood resolves public names through the `heme` namespace without imports.
 
@@ -363,7 +363,7 @@ Configure training once outside the loop with `g.minimize(loss, optimizer)?`,
   `fit_async_prefetch`, `Trainer.fit_custom` / `fit_custom_with_callbacks` /
   `fit_custom_closures` accept a `TrainStepHooks<Context>` (`TrainStepResult`,
   `TrainMode`) so any backend — including GPU and distributed sessions via
-  [`GpuTrainer`](cuda.md#high-level-gpu-wrappers-cudatraining) — reuses the
+  [`GpuTrainer`](cuda.md#session-lifecycle-telemetry-and-gpu-training-wrappers) — reuses the
   exact same training loop.
 - **Datasets, out-of-core streaming, decoders & async loaders**:
   - Core datasets & loaders: `TensorDataset`/`DataLoader`, `IndexedDataset`/
@@ -376,7 +376,7 @@ Configure training once outside the loop with `g.minimize(loss, optimizer)?`,
     `LoaderCursor` resumability (`save_cursor`/`restore_cursor`).
   - Out-of-core streaming: `ByteRangeSource` trait (`SliceByteSource`,
     `FnByteSource`, plus OS mmap `FsByteSource` in
-    [`examples/streaming_io.blood`](../examples/streaming_io.blood)) powers
+    [`examples/streaming_io.blood`](https://github.com/Cameron-Lyons/heme/blob/main/examples/streaming_io.blood)) powers
     bounded-buffer `StreamingChunkReader` (`StreamFormat.{CsvFloats, BinaryF32,
     BinaryI64Tokens, CsvTokens}`, JSON `StreamCursor` save/restore) alongside
     `ChunkedStreamDataset`.
@@ -451,7 +451,7 @@ parameters, persistent model `.State` buffers (e.g. `BatchNorm1d`/`2d`/`3d`,
 `StaticKvCache`), optimizer state, and training metadata. `g.weights()?`
 preserves parameters and persistent model buffers while omitting optimizer state.
 Use `std.sys.Fs.write` and `std.sys.Fs.read` at the program boundary as in the
-[checkpoint example](../examples/checkpoint.blood). `g.restore(bytes)?`
+[checkpoint example](https://github.com/Cameron-Lyons/heme/blob/main/examples/checkpoint.blood). `g.restore(bytes)?`
 validates metadata, shapes, offsets, CRC32, and finiteness atomically.
 
 ### StateDict, SafeTensors, GGUF, and ONNX
@@ -472,7 +472,7 @@ validates metadata, shapes, offsets, CRC32, and finiteness atomically.
   `Graph.import_sharded_safetensors_from_sources`, `export_sharded_safetensors`)
   read individual tensors or shards out of core through `ByteRangeSource`
   without buffering multi-GB files in memory (see
-  [`examples/streaming_io.blood`](../examples/streaming_io.blood)).
+  [`examples/streaming_io.blood`](https://github.com/Cameron-Lyons/heme/blob/main/examples/streaming_io.blood)).
 - **GGUF v3 (all 22 GGML formats & out-of-core index)**: `GgufFile` and
   `g.export_gguf(tensor_type)` / `g.import_gguf(bytes, mode)` support typed GGUF
   metadata and all 22 `GgufTensorType` formats: unquantized (`F32`, `F16`, `BF16`,

@@ -201,8 +201,8 @@ Add both packages from the same version. The CPU package needs no FFI grant.
 The `heme.cuda` package builds `bridge.c` and requires explicit FFI permission.
 
 ```sh
-blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path heme
-blood pkg add github:Cameron-Lyons/heme@v0.1.1 --path cuda --name heme.cuda --allow-ffi
+blood pkg add github:Cameron-Lyons/heme@v0.2.0 --path heme
+blood pkg add github:Cameron-Lyons/heme@v0.2.0 --path cuda --name heme.cuda --allow-ffi
 ```
 
 Build a trusted native backend shared library (`libheme_cuda.so`,
@@ -416,6 +416,6 @@ probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulk
   `sm_89`, `sm_90` and `sm_120` with `-Werror` and verifies `heme_backend_v1`
   exports all **156 kernels** with zero stack frames and zero register spills.
 - `make test-cuda`, `make test-metal`, `make test-rocm`, and `make test-vulkan`
-  run the [CPU–GPU parity suite](../examples/parity.blood) on real hardware
+  build the target native library and run the [CPU–GPU parity suite](https://github.com/Cameron-Lyons/heme/blob/main/examples/parity.blood) on real hardware
   (with `make test-vulkan` also running `vulkan-v4-test` directly against
   `build/libheme_reference.so`).
