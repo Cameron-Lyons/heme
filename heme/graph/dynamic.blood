@@ -1,103 +1,194 @@
-/// LRU shape-cached static-graph execution (`DynamicGraph`) and variable-shape training (`DynamicTrainer`).
+/// O(1) LRU shape/dtype-cached static-graph execution (`DynamicGraph`) and variable-shape
+/// training/evaluation/inference (`DynamicTrainer`) with `TypedTensor`/`IndexTensor`,
+/// memory-pooled, and multi-threaded parallel execution modes.
 namespace heme
 
-// --- Dynamic shape LRU-cached static graph runner ---
+// --- Execution mode selection for dynamic shape caches ---
 
-priv struct ShapeCacheEntry {
-    priv shapes: Vec<Vec<u64>>
-    priv graph: Graph
-    priv input_nodes: Vec<Node>
-    priv output_nodes: Vec<Node>
-    priv last_used: u64
+/// Execution strategy used by `DynamicGraph` and `DynamicTrainer` for cached static graphs.
+@derive(Copy, Eq, Show)
+pub enum DynamicExecMode {
+    /// Standard fused CPU execution (`Graph.forward` / `Graph.train_step`).
+    Standard
+    /// Lifetime-based CPU buffer pooling (`Graph.forward_pooled` / `Graph.train_step_pooled`).
+    Pooled
+    /// Fused + lifetime-pooled CPU execution (`Graph.forward_pooled_fused` / `Graph.train_step_pooled`).
+    PooledFused
+    /// Multi-threaded parallel CPU execution (used by `_parallel` entrypoints).
+    Parallel
+    /// Combined lifetime-pooled + multi-threaded parallel CPU execution (used by `_parallel` entrypoints).
+    PooledParallel
 }
 
-/// LRU-bounded cache of compiled static `Graph` instances keyed by input shape signatures.
-/// Automatically builds and caches specialized graphs as batch sizes or sequence lengths change.
-pub struct DynamicGraph {
-    priv max_entries: u64
-    priv builder: Option<fn(mut Graph, [Node]) -> Result<Vec<Node>, Error>>
-    priv entries: Vec<ShapeCacheEntry>
-    priv hits: u64
-    priv misses: u64
-    priv tick: u64
+// --- O(1) LRU cache index (Map<str, u64> + intrusive doubly-linked list) ---
+
+priv struct LruIndex {
+    priv key_to_slot: Map<str, u64>
+    priv slot_keys: Vec<str>
+    priv prev: Vec<Option<u64>>
+    priv next: Vec<Option<u64>>
+    priv head: Option<u64>
+    priv tail: Option<u64>
 }
 
-/// Creates a `DynamicGraph` backed by a function or non-capturing builder returning
-/// `Result<Vec<Node>, Error>` (e.g. `|mut g, ins| try { ... }`).
-/// Fails `.InvalidHyperparameter` if `max_entries == 0`.
-pub fn DynamicGraph.new(
-    max_entries: u64,
-    builder: fn(mut Graph, [Node]) -> Result<Vec<Node>, Error>,
-) -> DynamicGraph fails { Error } {
-    if max_entries == 0 { fail .InvalidHyperparameter }
-    DynamicGraph {
-        max_entries,
-        builder: .Some(builder),
-        entries: [],
-        hits: 0,
-        misses: 0,
-        tick: 0,
+priv fn lru_new() -> LruIndex {
+    LruIndex {
+        key_to_slot: Map.new(),
+        slot_keys: [],
+        prev: [],
+        next: [],
+        head: .None,
+        tail: .None,
     }
 }
 
-/// Creates a `DynamicGraph` without a stored builder, for use with `run_with` and capturing closures.
-/// Fails `.InvalidHyperparameter` if `max_entries == 0`.
-pub fn DynamicGraph.empty(max_entries: u64) -> DynamicGraph fails { Error } {
-    if max_entries == 0 { fail .InvalidHyperparameter }
-    DynamicGraph {
-        max_entries,
-        builder: .None,
-        entries: [],
-        hits: 0,
-        misses: 0,
-        tick: 0,
+priv fn lru_lookup(lru: LruIndex, key: str) -> Option<u64> {
+    lru.key_to_slot.get_cloned(key)
+}
+
+priv fn lru_unlink(mut lru: LruIndex, slot: u64) {
+    let p = lru.prev[slot]
+    let n = lru.next[slot]
+    if p is .Some(ps) { lru.next[ps] = n } else { lru.head = n }
+    if n is .Some(ns) { lru.prev[ns] = p } else { lru.tail = p }
+    lru.prev[slot] = .None
+    lru.next[slot] = .None
+}
+
+priv fn lru_push_front(mut lru: LruIndex, slot: u64) {
+    lru.prev[slot] = .None
+    lru.next[slot] = lru.head
+    if lru.head is .Some(old_h) {
+        lru.prev[old_h] = .Some(slot)
+    } else {
+        lru.tail = .Some(slot)
     }
+    lru.head = .Some(slot)
+}
+
+priv fn lru_touch(mut lru: LruIndex, slot: u64) {
+    if lru.head is .Some(h) && h == slot { return }
+    lru_unlink(mut lru, slot)
+    lru_push_front(mut lru, slot)
+}
+
+// Inserts `key` at MRU position, returning `(slot, was_evicted)`. O(1) time.
+priv fn lru_insert(mut lru: LruIndex, key: str, max_entries: u64) -> (u64, bool) {
+    if lru.slot_keys.len() < max_entries {
+        let slot = lru.slot_keys.len()
+        lru.slot_keys.push(key.clone())
+        lru.prev.push(.None)
+        lru.next.push(.None)
+        lru.key_to_slot.insert(key.clone(), slot)
+        lru_push_front(mut lru, slot)
+        return (slot, false)
+    }
+    let victim = if lru.tail is .Some(t) { t } else { 0 }
+    let old_key = lru.slot_keys[victim].clone()
+    let _ = lru.key_to_slot.remove(old_key)
+    lru_unlink(mut lru, victim)
+    lru.slot_keys[victim] = key.clone()
+    lru.key_to_slot.insert(key.clone(), victim)
+    lru_push_front(mut lru, victim)
+    (victim, true)
+}
+
+priv fn lru_order_mru_to_lru(lru: LruIndex) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(lru.slot_keys.len())
+    let cur = lru.head
+    while cur is .Some(slot) {
+        out.push(slot)
+        cur = lru.next[slot]
+    }
+    out
+}
+
+priv fn lru_clear(mut lru: LruIndex) {
+    lru.key_to_slot.clear()
+    lru.slot_keys.clear()
+    lru.prev.clear()
+    lru.next.clear()
+    lru.head = .None
+    lru.tail = .None
+}
+
+// --- Canonical O(1) signature key builders ---
+
+priv fn dtype_sig_tag(dt: DType) -> str {
+    match dt {
+        .F32 => "f32"
+        .F64 => "f64"
+        .F16 => "f16"
+        .BF16 => "bf16"
+        .F8E4M3 => "f8e4m3"
+        .F8E5M2 => "f8e5m2"
+        .I64 => "i64"
+        .I32 => "i32"
+        .I8 => "i8"
+        .U8 => "u8"
+        .Bool => "bool"
+    }
+}
+
+priv fn push_shape_key(mut out: str, shape: [u64]) {
+    out.push("[")
+    for i in 0..shape.len() {
+        if i > 0 { out.push(",") }
+        out.push("${shape[i]}")
+    }
+    out.push("]")
+}
+
+priv fn f32_signature_key(inputs: [Tensor]) -> str {
+    let out = "f32:"
+    for i in 0..inputs.len() {
+        if i > 0 { out.push(";") }
+        push_shape_key(mut out, inputs[i].shape())
+    }
+    out
+}
+
+priv fn typed_signature_key(inputs: [TypedTensor]) -> str {
+    let out = "typed:"
+    for i in 0..inputs.len() {
+        if i > 0 { out.push(";") }
+        out.push(dtype_sig_tag(inputs[i].dtype))
+        push_shape_key(mut out, inputs[i].shape())
+    }
+    out
+}
+
+priv fn mixed_index_signature_key(inputs: [Tensor], indices: [IndexTensor]) -> str {
+    let out = "mix:"
+    for i in 0..inputs.len() {
+        if i > 0 { out.push(";") }
+        out.push("f32")
+        push_shape_key(mut out, inputs[i].shape())
+    }
+    out.push("|")
+    for i in 0..indices.len() {
+        if i > 0 { out.push(";") }
+        out.push("i64")
+        push_shape_key(mut out, indices[i].shape())
+    }
+    out
+}
+
+priv fn shapes_signature_key(shapes: [Vec<u64>]) -> str {
+    let out = "f32:"
+    for i in 0..shapes.len() {
+        if i > 0 { out.push(";") }
+        push_shape_key(mut out, shapes[i].view_of())
+    }
+    out
 }
 
 priv fn shapes_signature(inputs: [Tensor]) -> Vec<Vec<u64>> {
     [t.shape().to_vec() for t in inputs]
 }
 
-priv fn signature_matches(cached: [Vec<u64>], inputs: [Tensor]) -> bool {
-    if cached.len() != inputs.len() { return false }
-    for i in 0..cached.len() {
-        if !cached[i].view_of().eq(inputs[i].shape()) { return false }
-    }
-    true
-}
-
-priv fn find_lru_index(len: u64, matches: u64 -> bool) -> Option<u64> {
-    for i in 0..len {
-        if matches(i) { return .Some(i) }
-    }
-    .None
-}
-
-priv fn evict_lru_index(len: u64, last_used_at: u64 -> u64) -> u64 {
-    let victim: u64 = 0
-    let oldest = last_used_at(0)
-    for i in 1..len {
-        let used = last_used_at(i)
-        if used < oldest {
-            oldest = used
-            victim = i
-        }
-    }
-    victim
-}
-
-priv fn lru_order_desc(len: u64, last_used_at: u64 -> u64) -> Vec<u64> {
-    let order = Vec.from_fn(len) { i => i }
-    for i in 0..len {
-        let best = i
-        for j in i + 1..len {
-            if last_used_at(order[j]) > last_used_at(order[best]) {
-                best = j
-            }
-        }
-        if best != i { order.swap(i, best) }
-    }
-    order
+priv fn typed_shapes_signature(inputs: [TypedTensor]) -> Vec<Vec<u64>> {
+    [t.shape().to_vec() for t in inputs]
 }
 
 priv fn overwrite_leaf_in_place(mut g: Graph, node: Node, src: Tensor) fails { Error } {
@@ -115,35 +206,146 @@ priv fn overwrite_leaf_in_place(mut g: Graph, node: Node, src: Tensor) fails { E
             })
         }
     }
+    clear_typed_value(mut g, node.slot)
     g.ready = 0
 }
 
-priv fn run_cached_entry(mut entry: ShapeCacheEntry, inputs: [Tensor]) -> Vec<Tensor> fails { Error } {
-    for i in 0..inputs.len() {
-        overwrite_leaf_in_place(mut entry.graph, entry.input_nodes[i], inputs[i])?
+priv fn overwrite_typed_leaf_in_place(mut g: Graph, node: Node, src: TypedTensor) fails { Error } {
+    g.typed_assign(node, src.clone())?
+}
+
+// --- Dynamic shape O(1) LRU-cached static graph runner ---
+
+priv struct ShapeCacheEntry {
+    priv shapes: Vec<Vec<u64>>
+    priv graph: Graph
+    priv input_nodes: Vec<Node>
+    priv output_nodes: Vec<Node>
+}
+
+/// O(1) LRU-bounded cache of compiled static `Graph` instances keyed by input shape and dtype
+/// signatures. Automatically builds and caches specialized graphs as batch sizes, sequence
+/// lengths, or dtypes change, supporting standard, pooled, and parallel CPU execution.
+pub struct DynamicGraph {
+    priv max_entries: u64
+    priv exec_mode: DynamicExecMode
+    priv builder: Option<fn(mut Graph, [Node]) -> Result<Vec<Node>, Error>>
+    priv entries: Vec<ShapeCacheEntry>
+    priv lru: LruIndex
+    priv hits: u64
+    priv misses: u64
+}
+
+/// Creates a `DynamicGraph` backed by a function or non-capturing builder returning
+/// `Result<Vec<Node>, Error>` (e.g. `|mut g, ins| try { ... }`).
+/// Fails `.InvalidHyperparameter` if `max_entries == 0`.
+pub fn DynamicGraph.new(
+    max_entries: u64,
+    builder: fn(mut Graph, [Node]) -> Result<Vec<Node>, Error>,
+) -> DynamicGraph fails { Error } {
+    if max_entries == 0 { fail .InvalidHyperparameter }
+    DynamicGraph {
+        max_entries,
+        exec_mode: .Standard,
+        builder: .Some(builder),
+        entries: [],
+        lru: lru_new(),
+        hits: 0,
+        misses: 0,
     }
-    entry.graph.forward()?
-    let out: Vec<Tensor> = Vec.with_capacity(entry.output_nodes.len())
-    for node in entry.output_nodes {
-        let t = entry.graph.read(node)?
+}
+
+/// Creates a `DynamicGraph` without a stored builder, for use with `run_with` and capturing closures.
+/// Fails `.InvalidHyperparameter` if `max_entries == 0`.
+pub fn DynamicGraph.empty(max_entries: u64) -> DynamicGraph fails { Error } {
+    if max_entries == 0 { fail .InvalidHyperparameter }
+    DynamicGraph {
+        max_entries,
+        exec_mode: .Standard,
+        builder: .None,
+        entries: [],
+        lru: lru_new(),
+        hits: 0,
+        misses: 0,
+    }
+}
+
+/// Sets the execution strategy (`Standard`, `Pooled`, `PooledFused`, `Parallel`, `PooledParallel`)
+/// used by this `DynamicGraph`.
+pub fn DynamicGraph.set_exec_mode(mut d: DynamicGraph, mode: DynamicExecMode) {
+    d.exec_mode = mode
+}
+
+/// Returns the configured execution strategy of this `DynamicGraph`.
+pub fn DynamicGraph.exec_mode(d: DynamicGraph) -> DynamicExecMode { d.exec_mode }
+
+priv fn eval_entry_outputs_mode(
+    mut g: Graph,
+    output_nodes: [Node],
+    mode: DynamicExecMode,
+) -> Vec<Tensor> fails { Error } {
+    match mode {
+        .Pooled => g.forward_pooled(output_nodes)?
+        .PooledFused => g.forward_pooled_fused(output_nodes)?
+        _ => {
+            g.forward()?
+            let out: Vec<Tensor> = Vec.with_capacity(output_nodes.len())
+            for node in output_nodes {
+                let t = g.read(node)?
+                out.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+            }
+            out
+        }
+    }
+}
+
+priv fn eval_entry_outputs_parallel(
+    mut g: Graph,
+    output_nodes: [Node],
+    pooled: bool,
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    if pooled {
+        return g.forward_pooled_parallel(output_nodes)?
+    }
+    g.forward_parallel()?
+    let out: Vec<Tensor> = Vec.with_capacity(output_nodes.len())
+    for node in output_nodes {
+        let t = g.read(node)?
         out.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
     }
     out
 }
 
-/// Evaluates `inputs` using the cached static graph for their shape signature, or builds
-/// and caches a new static graph via `builder` on a cache miss.
+priv fn dg_store_entry(
+    mut d: DynamicGraph,
+    key: str,
+    move entry: ShapeCacheEntry,
+) {
+    let (slot, evicted) = lru_insert(mut d.lru, key, d.max_entries)
+    if !evicted && slot == d.entries.len() {
+        d.entries.push(move entry)
+    } else {
+        d.entries[slot] = move entry
+    }
+}
+
+/// Evaluates `inputs` using the cached static graph for their shape signature (O(1) lookup),
+/// or builds and caches a new static graph via `builder` on a cache miss.
 pub fn DynamicGraph.run_with(
     mut d: DynamicGraph,
     inputs: [Tensor],
     builder: (mut Graph, [Node]) -> Vec<Node> fails E,
 ) -> Vec<Tensor> fails { Error, E } {
-    let hit = find_lru_index(d.entries.len()) { i => signature_matches(d.entries[i].shapes, inputs) }
-    if hit is .Some(idx) {
+    let key = f32_signature_key(inputs)
+    if lru_lookup(d.lru, key) is .Some(idx) {
         d.hits += 1
-        d.tick += 1
-        d.entries[idx].last_used = d.tick
-        return run_cached_entry(mut d.entries[idx], inputs)?
+        lru_touch(mut d.lru, idx)
+        for i in 0..inputs.len() {
+            overwrite_leaf_in_place(mut d.entries[idx].graph, d.entries[idx].input_nodes[i], inputs[i])?
+        }
+        return eval_entry_outputs_mode(
+            mut d.entries[idx].graph, d.entries[idx].output_nodes.view_of(), d.exec_mode,
+        )?
     }
 
     let g = Graph.new()
@@ -153,28 +355,15 @@ pub fn DynamicGraph.run_with(
     }
     let output_nodes = builder(mut g, input_nodes)?
     for node in output_nodes { let _ = g.step(node)? }
-    g.forward()?
-    let out: Vec<Tensor> = Vec.with_capacity(output_nodes.len())
-    for node in output_nodes {
-        let t = g.read(node)?
-        out.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
-    }
+    let out = eval_entry_outputs_mode(mut g, output_nodes.view_of(), d.exec_mode)?
 
     d.misses += 1
-    d.tick += 1
-    let entry = ShapeCacheEntry {
+    dg_store_entry(mut d, key, ShapeCacheEntry {
         shapes: shapes_signature(inputs),
         graph: move g,
         input_nodes,
         output_nodes,
-        last_used: d.tick,
-    }
-    if d.entries.len() < d.max_entries {
-        d.entries.push(move entry)
-    } else {
-        let victim = evict_lru_index(d.entries.len()) { i => d.entries[i].last_used }
-        d.entries[victim] = move entry
-    }
+    })
     out
 }
 
@@ -189,6 +378,181 @@ pub fn DynamicGraph.run(mut d: DynamicGraph, inputs: [Tensor]) -> Vec<Tensor> fa
     }?
 }
 
+/// Evaluates `inputs` using lifetime-pooled CPU execution (`Graph.forward_pooled_fused`),
+/// caching compiled graphs in O(1) by shape signature.
+pub fn DynamicGraph.run_pooled_with(
+    mut d: DynamicGraph,
+    inputs: [Tensor],
+    builder: (mut Graph, [Node]) -> Vec<Node> fails E,
+) -> Vec<Tensor> fails { Error, E } {
+    let prev = d.exec_mode
+    d.exec_mode = .PooledFused
+    defer d.exec_mode = prev
+    d.run_with(inputs, builder)?
+}
+
+/// Evaluates `inputs` using multi-threaded parallel CPU execution (combining pooling when
+/// `d.exec_mode` is `.Pooled`, `.PooledFused`, or `.PooledParallel`).
+pub fn DynamicGraph.run_parallel_with(
+    mut d: DynamicGraph,
+    inputs: [Tensor],
+    builder: (mut Graph, [Node]) -> Result<Vec<Node>, Error>,
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    let pooled = d.exec_mode is .Pooled | .PooledFused | .PooledParallel
+    let key = f32_signature_key(inputs)
+    if lru_lookup(d.lru, key) is .Some(idx) {
+        d.hits += 1
+        lru_touch(mut d.lru, idx)
+        for i in 0..inputs.len() {
+            overwrite_leaf_in_place(mut d.entries[idx].graph, d.entries[idx].input_nodes[i], inputs[i])?
+        }
+        return eval_entry_outputs_parallel(
+            mut d.entries[idx].graph, d.entries[idx].output_nodes.view_of(), pooled,
+        )?
+    }
+
+    let g = Graph.new()
+    let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
+    for t in inputs {
+        input_nodes.push(g.input(Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+    }
+    let output_nodes = match builder(mut g, input_nodes) {
+        .Ok(nodes) => nodes
+        .Err(e) => fail e
+    }
+    for node in output_nodes { let _ = g.step(node)? }
+    let out = eval_entry_outputs_parallel(mut g, output_nodes.view_of(), pooled)?
+
+    d.misses += 1
+    dg_store_entry(mut d, key, ShapeCacheEntry {
+        shapes: shapes_signature(inputs),
+        graph: move g,
+        input_nodes,
+        output_nodes,
+    })
+    out
+}
+
+/// Evaluates `inputs` in parallel using the builder supplied to `DynamicGraph.new`.
+pub fn DynamicGraph.run_parallel(
+    mut d: DynamicGraph,
+    inputs: [Tensor],
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(build_fn) = d.builder else { fail .InvalidHyperparameter }
+    d.run_parallel_with(inputs) { mut g, ins =>
+        match build_fn(mut g, ins) {
+            .Ok(nodes) => .Ok(nodes.clone())
+            .Err(e) => .Err(e)
+        }
+    }?
+}
+
+/// Evaluates multi-dtype `TypedTensor` inputs (`F32`, `F64`, `F16`, `BF16`, `I64`, `I32`, `I8`,
+/// `U8`, `Bool`) using an O(1) LRU cache keyed by both shapes AND dtypes, returning typed outputs.
+pub fn DynamicGraph.run_typed_with(
+    mut d: DynamicGraph,
+    inputs: [TypedTensor],
+    builder: (mut Graph, [Node]) -> Vec<Node> fails E,
+) -> Vec<TypedTensor> fails { Error, E } {
+    let key = typed_signature_key(inputs)
+    if lru_lookup(d.lru, key) is .Some(idx) {
+        d.hits += 1
+        lru_touch(mut d.lru, idx)
+        for i in 0..inputs.len() {
+            overwrite_typed_leaf_in_place(
+                mut d.entries[idx].graph, d.entries[idx].input_nodes[i], inputs[i],
+            )?
+        }
+        d.entries[idx].graph.forward()?
+        let out: Vec<TypedTensor> = Vec.with_capacity(d.entries[idx].output_nodes.len())
+        for node in d.entries[idx].output_nodes {
+            out.push(d.entries[idx].graph.typed_read(node)?)
+        }
+        return out
+    }
+
+    let g = Graph.new()
+    let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
+    for tt in inputs {
+        input_nodes.push(g.typed_input(tt.clone()))
+    }
+    let output_nodes = builder(mut g, input_nodes)?
+    for node in output_nodes { let _ = g.step(node)? }
+    g.forward()?
+    let out: Vec<TypedTensor> = Vec.with_capacity(output_nodes.len())
+    for node in output_nodes {
+        out.push(g.typed_read(node)?)
+    }
+
+    d.misses += 1
+    dg_store_entry(mut d, key, ShapeCacheEntry {
+        shapes: typed_shapes_signature(inputs),
+        graph: move g,
+        input_nodes,
+        output_nodes,
+    })
+    out
+}
+
+/// Evaluates mixed floating-point `Tensor` inputs and `I64` `IndexTensor` inputs (e.g. token IDs
+/// and attention masks) with O(1) LRU caching keyed by all shapes.
+pub fn DynamicGraph.run_with_indices(
+    mut d: DynamicGraph,
+    inputs: [Tensor],
+    indices: [IndexTensor],
+    builder: (mut Graph, [Node], [Node]) -> Vec<Node> fails E,
+) -> Vec<Tensor> fails { Error, E } {
+    let key = mixed_index_signature_key(inputs, indices)
+    let n_f = inputs.len()
+    let n_i = indices.len()
+    if lru_lookup(d.lru, key) is .Some(idx) {
+        d.hits += 1
+        lru_touch(mut d.lru, idx)
+        for i in 0..n_f {
+            overwrite_leaf_in_place(mut d.entries[idx].graph, d.entries[idx].input_nodes[i], inputs[i])?
+        }
+        for j in 0..n_i {
+            let tt = TypedTensor.from_i64(indices[j].shape(), indices[j].data())?
+            overwrite_typed_leaf_in_place(
+                mut d.entries[idx].graph, d.entries[idx].input_nodes[n_f + j], tt,
+            )?
+        }
+        return eval_entry_outputs_mode(
+            mut d.entries[idx].graph, d.entries[idx].output_nodes.view_of(), d.exec_mode,
+        )?
+    }
+
+    let g = Graph.new()
+    let f_nodes: Vec<Node> = Vec.with_capacity(n_f)
+    let i_nodes: Vec<Node> = Vec.with_capacity(n_i)
+    let all_in: Vec<Node> = Vec.with_capacity(n_f + n_i)
+    let sig_shapes: Vec<Vec<u64>> = Vec.with_capacity(n_f + n_i)
+    for t in inputs {
+        let n = g.input(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        f_nodes.push(n)
+        all_in.push(n)
+        sig_shapes.push(t.shape().to_vec())
+    }
+    for ix in indices {
+        let n = g.i64_input(ix)?
+        i_nodes.push(n)
+        all_in.push(n)
+        sig_shapes.push(ix.shape().to_vec())
+    }
+    let output_nodes = builder(mut g, f_nodes, i_nodes)?
+    for node in output_nodes { let _ = g.step(node)? }
+    let out = eval_entry_outputs_mode(mut g, output_nodes.view_of(), d.exec_mode)?
+
+    d.misses += 1
+    dg_store_entry(mut d, key, ShapeCacheEntry {
+        shapes: sig_shapes,
+        graph: move g,
+        input_nodes: all_in,
+        output_nodes,
+    })
+    out
+}
+
 /// Returns the cumulative number of shape-signature cache hits.
 pub fn DynamicGraph.cache_hits(d: DynamicGraph) -> u64 { d.hits }
 /// Returns the cumulative number of shape-signature cache misses that compiled a new static graph.
@@ -198,23 +562,32 @@ pub fn DynamicGraph.max_entries(d: DynamicGraph) -> u64 { d.max_entries }
 
 /// Returns currently cached input shape signatures ordered from most-recently used to least.
 pub fn DynamicGraph.cached_shapes(d: DynamicGraph) -> Vec<Vec<Vec<u64>>> {
-    let order = lru_order_desc(d.entries.len()) { i => d.entries[i].last_used }
+    let order = lru_order_mru_to_lru(d.lru)
     [d.entries[idx].shapes.clone() for idx in order]
 }
 
 /// Evicts all cached static graphs while preserving hit/miss counters.
 pub fn DynamicGraph.clear(mut d: DynamicGraph) {
     d.entries.clear()
+    lru_clear(mut d.lru)
 }
 
-// --- Variable-shape cached static-graph trainer (`DynamicTrainer`) ---
+// --- Variable-shape O(1) LRU-cached static-graph trainer (`DynamicTrainer`) ---
 
 priv struct cw_TrainCacheEntry {
     priv shapes: Vec<Vec<u64>>
     priv graph: Graph
     priv input_nodes: Vec<Node>
     priv loss_node: Node
-    priv last_used: u64
+    priv has_optimizer: bool
+    priv state_version: u64
+}
+
+priv struct cw_PredictCacheEntry {
+    priv shapes: Vec<Vec<u64>>
+    priv graph: Graph
+    priv input_nodes: Vec<Node>
+    priv output_nodes: Vec<Node>
     priv state_version: u64
 }
 
@@ -226,18 +599,23 @@ priv struct cw_OptMasterState {
     priv raw_opt: Vec<Tensor>
 }
 
-/// Variable-shape LRU-cached static-graph trainer that compiles and caches specialized
-/// training graphs per input shape signature while automatically synchronizing parameters,
-/// persistent model buffers (such as BatchNorm running stats), learning rates, and
-/// optimizer state across every cached static graph and across LRU evictions.
+/// Variable-shape O(1) LRU-cached static-graph trainer that compiles and caches specialized
+/// training, evaluation (forward-only, without building backward/optimizer subgraphs), and
+/// prediction graphs per input shape+dtype signature while automatically synchronizing
+/// parameters, persistent model buffers, learning rates, and optimizer state across every
+/// cached graph and across LRU evictions.
 pub struct DynamicTrainer {
     priv max_entries: u64
+    priv exec_mode: DynamicExecMode
     priv optimizer: Optimizer
     priv config: TrainConfig
     priv current_lr: f32
     priv training_mode: bool
     priv builder: Option<fn(mut Graph, [Node]) -> Result<Node, Error>>
     priv entries: Vec<cw_TrainCacheEntry>
+    priv lru: LruIndex
+    priv predict_entries: Vec<cw_PredictCacheEntry>
+    priv predict_lru: LruIndex
     priv master_state_dict: Option<StateDict>
     priv master_opt_state: Option<cw_OptMasterState>
     priv master_rng_counters: Vec<Tensor>
@@ -246,12 +624,14 @@ pub struct DynamicTrainer {
     priv state_version: u64
     priv hits: u64
     priv misses: u64
+    priv predict_hits: u64
+    priv predict_misses: u64
     priv steps_taken: u64
-    priv tick: u64
 }
 
-/// Creates a `DynamicTrainer` for use with capturing closures via `train_step_with` and
-/// `eval_loss_with`. Fails `.InvalidHyperparameter` if `max_entries == 0` or config is invalid.
+/// Creates a `DynamicTrainer` for use with capturing closures via `train_step_with`,
+/// `eval_loss_with`, and `predict_with`. Fails `.InvalidHyperparameter` if `max_entries == 0`
+/// or config is invalid.
 pub fn DynamicTrainer.new(
     max_entries: u64,
     optimizer: Optimizer,
@@ -262,12 +642,16 @@ pub fn DynamicTrainer.new(
     validate_train_config(config)?
     DynamicTrainer {
         max_entries,
+        exec_mode: .Standard,
         optimizer,
         config,
         current_lr: optimizer_lr(optimizer),
         training_mode: true,
         builder: .None,
         entries: [],
+        lru: lru_new(),
+        predict_entries: [],
+        predict_lru: lru_new(),
         master_state_dict: .None,
         master_opt_state: .None,
         master_rng_counters: [],
@@ -276,8 +660,9 @@ pub fn DynamicTrainer.new(
         state_version: 0,
         hits: 0,
         misses: 0,
+        predict_hits: 0,
+        predict_misses: 0,
         steps_taken: 0,
-        tick: 0,
     }
 }
 
@@ -292,6 +677,15 @@ pub fn DynamicTrainer.new_with_fn(
     t.builder = .Some(builder)
     t
 }
+
+/// Sets the execution strategy (`Standard`, `Pooled`, `PooledFused`, `Parallel`, `PooledParallel`)
+/// used by this `DynamicTrainer`.
+pub fn DynamicTrainer.set_exec_mode(mut trainer: DynamicTrainer, mode: DynamicExecMode) {
+    trainer.exec_mode = mode
+}
+
+/// Returns the configured execution strategy of this `DynamicTrainer`.
+pub fn DynamicTrainer.exec_mode(trainer: DynamicTrainer) -> DynamicExecMode { trainer.exec_mode }
 
 priv fn cw_clone_tensor_list(src: [Tensor]) -> Vec<Tensor> {
     [Tensor { dims: t.dims.clone(), values: t.values.clone() } for t in src]
@@ -401,7 +795,12 @@ priv fn cw_active_param_names(g: Graph) -> Vec<str> {
     out
 }
 
-priv fn cw_snapshot_opt_state(mut trainer: DynamicTrainer, g: Graph) {
+priv fn cw_snapshot_opt_state_into(
+    mut master_opt_state: Option<cw_OptMasterState>,
+    optimizer: Optimizer,
+    config: TrainConfig,
+    g: Graph,
+) {
     let opt_nodes = cw_opt_state_nodes(g)
     let raw_opt: Vec<Tensor> = Vec.with_capacity(opt_nodes.len())
     for node in opt_nodes {
@@ -412,14 +811,14 @@ priv fn cw_snapshot_opt_state(mut trainer: DynamicTrainer, g: Graph) {
     if raw_opt.len() != opt_nodes.len() { return }
 
     let (accum_global_n, accum_per_p, opt_global_n, opt_per_p) =
-        cw_opt_slot_counts(trainer.optimizer, trainer.config)
+        cw_opt_slot_counts(optimizer, config)
     let active_names = cw_active_param_names(g)
     let p_count = active_names.len()
     let expected = accum_global_n + p_count * accum_per_p + opt_global_n + p_count * opt_per_p
 
     let prev_accum: std.OrderedMap<str, Tensor> = std.OrderedMap.new()
     let prev_opt: std.OrderedMap<str, Vec<Tensor>> = std.OrderedMap.new()
-    if trainer.master_opt_state is .Some(prev) {
+    if master_opt_state is .Some(prev) {
         for name in prev.param_accum.keys() {
             if prev.param_accum.get_view(name) is .Some(t) {
                 prev_accum.insert(name.clone(), Tensor { dims: t.dims.clone(), values: t.values.clone() })
@@ -469,7 +868,7 @@ priv fn cw_snapshot_opt_state(mut trainer: DynamicTrainer, g: Graph) {
         }
     }
 
-    trainer.master_opt_state = .Some(cw_OptMasterState {
+    master_opt_state = .Some(cw_OptMasterState {
         accum_global,
         opt_global,
         param_accum: prev_accum,
@@ -483,9 +882,10 @@ priv fn cw_snapshot_active(mut trainer: DynamicTrainer) {
     if aidx >= trainer.entries.len() { return }
     let g = trainer.entries[aidx].graph
     trainer.master_state_dict = .Some(g.state_dict())
-    cw_snapshot_opt_state(mut trainer, g)
+    if trainer.entries[aidx].has_optimizer {
+        cw_snapshot_opt_state_into(mut trainer.master_opt_state, trainer.optimizer, trainer.config, g)
+    }
 
-    // Snapshot RNG counters (preserving any extra slots from larger shapes).
     for i in 0..g.rng_counters.len() {
         let node = g.rng_counters[i]
         if g.values[node.slot] is .Some(t) {
@@ -617,12 +1017,9 @@ priv fn cw_clone_master_snapshot(trainer: DynamicTrainer) -> cw_MasterSnapshot {
     }
 }
 
-priv fn cw_apply_state_parts(mut g: Graph, snap: cw_MasterSnapshot) fails { Error } {
+priv fn cw_apply_forward_state_parts(mut g: Graph, snap: cw_MasterSnapshot) fails { Error } {
     if snap.state_dict is .Some(sd) {
         let _ = g.load_state_dict(sd, .Strict)?
-    }
-    if snap.opt_state is .Some(opt_st) {
-        cw_apply_opt_state(mut g, snap.optimizer, snap.config, opt_st)?
     }
     let rng_counters = snap.rng_counters.view_of()
     if !g.rng_counters.is_empty() && (!rng_counters.is_empty() || snap.steps_taken > 0) {
@@ -665,44 +1062,94 @@ priv fn cw_apply_state_parts(mut g: Graph, snap: cw_MasterSnapshot) fails { Erro
     }
 }
 
-priv fn cw_apply_master_state(trainer: DynamicTrainer, mut g: Graph) fails { Error } {
+priv fn cw_apply_state_parts(mut g: Graph, snap: cw_MasterSnapshot, apply_opt: bool) fails { Error } {
+    cw_apply_forward_state_parts(mut g, snap)?
+    if apply_opt {
+        if snap.opt_state is .Some(opt_st) {
+            cw_apply_opt_state(mut g, snap.optimizer, snap.config, opt_st)?
+        }
+    }
+}
+
+priv fn cw_apply_master_state(trainer: DynamicTrainer, mut g: Graph, apply_opt: bool) fails { Error } {
     let snap = cw_clone_master_snapshot(trainer)
-    cw_apply_state_parts(mut g, snap)?
+    cw_apply_state_parts(mut g, snap, apply_opt)?
 }
 
 priv fn cw_insert_train_entry(
     mut trainer: DynamicTrainer,
+    key: str,
     move entry: cw_TrainCacheEntry,
 ) -> u64 {
-    if trainer.entries.len() < trainer.max_entries {
-        let idx = trainer.entries.len()
-        trainer.entries.push(move entry)
-        idx
-    } else {
-        let victim = evict_lru_index(trainer.entries.len()) { i => trainer.entries[i].last_used }
-        if trainer.active_idx is .Some(aidx) && aidx == victim {
+    let (slot, evicted) = lru_insert(mut trainer.lru, key, trainer.max_entries)
+    if evicted {
+        if trainer.active_idx is .Some(aidx) && aidx == slot {
             cw_snapshot_active(mut trainer)
             trainer.active_idx = .None
         }
-        trainer.entries[victim] = move entry
-        victim
+        trainer.entries[slot] = move entry
+        slot
+    } else if slot == trainer.entries.len() {
+        trainer.entries.push(move entry)
+        slot
+    } else {
+        trainer.entries[slot] = move entry
+        slot
     }
 }
 
-priv fn cw_sync_entry_if_stale(mut trainer: DynamicTrainer, idx: u64) fails { Error } {
+priv fn cw_insert_predict_entry(
+    mut trainer: DynamicTrainer,
+    key: str,
+    move entry: cw_PredictCacheEntry,
+) -> u64 {
+    let (slot, evicted) = lru_insert(mut trainer.predict_lru, key, trainer.max_entries)
+    if !evicted && slot == trainer.predict_entries.len() {
+        trainer.predict_entries.push(move entry)
+    } else {
+        trainer.predict_entries[slot] = move entry
+    }
+    slot
+}
+
+priv fn cw_sync_entry_if_stale(mut trainer: DynamicTrainer, idx: u64, need_opt: bool) fails { Error } {
+    if need_opt && !trainer.entries[idx].has_optimizer {
+        cw_snapshot_active(mut trainer)
+        let loss_node = trainer.entries[idx].loss_node
+        trainer.entries[idx].graph.minimize_with(loss_node, trainer.optimizer, trainer.config)?
+        trainer.entries[idx].has_optimizer = true
+        let snap = cw_clone_master_snapshot(trainer)
+        cw_apply_state_parts(mut trainer.entries[idx].graph, snap, true)?
+        trainer.entries[idx].state_version = trainer.state_version
+        return
+    }
     if trainer.entries[idx].state_version == trainer.state_version { return }
     cw_snapshot_active(mut trainer)
     let snap = cw_clone_master_snapshot(trainer)
-    cw_apply_state_parts(mut trainer.entries[idx].graph, snap)?
+    cw_apply_state_parts(mut trainer.entries[idx].graph, snap, trainer.entries[idx].has_optimizer)?
     trainer.entries[idx].state_version = trainer.state_version
 }
 
-priv fn cw_run_train_hit(
+priv fn cw_exec_train_step_mode(mut g: Graph, mode: DynamicExecMode) -> f32 fails { Error } {
+    match mode {
+        .Pooled | .PooledFused => g.train_step_pooled()?
+        _ => g.train_step()?
+    }
+}
+
+priv fn cw_exec_train_step_parallel(
+    mut g: Graph,
+    pooled: bool,
+) -> f32 needs { std.tasks.Tasks } fails { Error } {
+    if pooled { g.train_step_pooled_parallel()? } else { g.train_step_parallel()? }
+}
+
+priv fn cw_run_train_hit_f32(
     mut trainer: DynamicTrainer,
     idx: u64,
     inputs: [Tensor],
 ) -> f32 fails { Error } {
-    cw_sync_entry_if_stale(mut trainer, idx)?
+    cw_sync_entry_if_stale(mut trainer, idx, true)?
     for i in 0..inputs.len() {
         overwrite_leaf_in_place(
             mut trainer.entries[idx].graph,
@@ -716,12 +1163,11 @@ priv fn cw_run_train_hit(
     } else {
         trainer.entries[idx].graph.eval()
     }
-    let loss = trainer.entries[idx].graph.train_step()?
+    let loss = cw_exec_train_step_mode(mut trainer.entries[idx].graph, trainer.exec_mode)?
     trainer.state_version += 1
     trainer.steps_taken += 1
     trainer.hits += 1
-    trainer.tick += 1
-    trainer.entries[idx].last_used = trainer.tick
+    lru_touch(mut trainer.lru, idx)
     trainer.entries[idx].state_version = trainer.state_version
     trainer.active_idx = .Some(idx)
     loss
@@ -729,90 +1175,91 @@ priv fn cw_run_train_hit(
 
 priv fn cw_finish_train_miss(
     mut trainer: DynamicTrainer,
+    key: str,
+    move shapes: Vec<Vec<u64>>,
     move g: Graph,
     move input_nodes: Vec<Node>,
     loss_node: Node,
-    inputs: [Tensor],
 ) -> f32 fails { Error } {
     let _ = g.step(loss_node)?
     g.minimize_with(loss_node, trainer.optimizer, trainer.config)?
     g.set_lr(trainer.current_lr)?
-    cw_apply_master_state(trainer, mut g)?
-    let loss = g.train_step()?
+    cw_apply_master_state(trainer, mut g, true)?
+    let loss = cw_exec_train_step_mode(mut g, trainer.exec_mode)?
 
     trainer.state_version += 1
     trainer.steps_taken += 1
     trainer.misses += 1
-    trainer.tick += 1
     let entry = cw_TrainCacheEntry {
-        shapes: shapes_signature(inputs),
+        shapes,
         graph: move g,
         input_nodes,
         loss_node,
-        last_used: trainer.tick,
+        has_optimizer: true,
         state_version: trainer.state_version,
     }
     trainer.active_idx = .None
-    let idx = cw_insert_train_entry(mut trainer, move entry)
+    let idx = cw_insert_train_entry(mut trainer, key, move entry)
     trainer.active_idx = .Some(idx)
     loss
 }
 
-priv fn cw_run_eval_hit(
+priv fn cw_run_eval_hit_common(
     mut trainer: DynamicTrainer,
     idx: u64,
-    inputs: [Tensor],
 ) -> f32 fails { Error } {
-    cw_sync_entry_if_stale(mut trainer, idx)?
-    for i in 0..inputs.len() {
-        overwrite_leaf_in_place(
-            mut trainer.entries[idx].graph,
-            trainer.entries[idx].input_nodes[i],
-            inputs[i],
-        )?
-    }
     trainer.entries[idx].graph.eval()
     let loss_node = trainer.entries[idx].loss_node
-    trainer.entries[idx].graph.forward_to(loss_node)?
-    let val = trainer.entries[idx].graph.read(loss_node)?.item()?
+    let val: f32 = match trainer.exec_mode {
+        .Pooled => trainer.entries[idx].graph.forward_pooled([loss_node])?[0].item()?
+        .PooledFused => trainer.entries[idx].graph.forward_pooled_fused([loss_node])?[0].item()?
+        _ => {
+            trainer.entries[idx].graph.forward_to(loss_node)?
+            trainer.entries[idx].graph.read(loss_node)?.item()?
+        }
+    }
     if trainer.training_mode { trainer.entries[idx].graph.train() }
     trainer.hits += 1
-    trainer.tick += 1
-    trainer.entries[idx].last_used = trainer.tick
+    lru_touch(mut trainer.lru, idx)
     val
 }
 
+// Forward-only eval miss: NEVER builds backward or optimizer subgraphs (`has_optimizer: false`)!
 priv fn cw_finish_eval_miss(
     mut trainer: DynamicTrainer,
+    key: str,
+    move shapes: Vec<Vec<u64>>,
     move g: Graph,
     move input_nodes: Vec<Node>,
     loss_node: Node,
-    inputs: [Tensor],
 ) -> f32 fails { Error } {
     let _ = g.step(loss_node)?
-    g.minimize_with(loss_node, trainer.optimizer, trainer.config)?
-    g.set_lr(trainer.current_lr)?
-    cw_apply_master_state(trainer, mut g)?
+    cw_apply_master_state(trainer, mut g, false)?
     g.eval()
-    g.forward_to(loss_node)?
-    let val = g.read(loss_node)?.item()?
+    let val: f32 = match trainer.exec_mode {
+        .Pooled => g.forward_pooled([loss_node])?[0].item()?
+        .PooledFused => g.forward_pooled_fused([loss_node])?[0].item()?
+        _ => {
+            g.forward_to(loss_node)?
+            g.read(loss_node)?.item()?
+        }
+    }
     if trainer.training_mode { g.train() }
 
     trainer.misses += 1
-    trainer.tick += 1
     let entry = cw_TrainCacheEntry {
-        shapes: shapes_signature(inputs),
+        shapes,
         graph: move g,
         input_nodes,
         loss_node,
-        last_used: trainer.tick,
+        has_optimizer: false,
         state_version: trainer.state_version,
     }
-    let _ = cw_insert_train_entry(mut trainer, move entry)
+    let _ = cw_insert_train_entry(mut trainer, key, move entry)
     val
 }
 
-priv fn cw_begin_miss(
+priv fn cw_begin_miss_f32(
     mut trainer: DynamicTrainer,
     inputs: [Tensor],
     apply_mode: bool,
@@ -828,7 +1275,7 @@ priv fn cw_begin_miss(
 }
 
 /// Runs one variable-shape training step using `builder(mut g, input_nodes) -> Result<Node, Error>`
-/// (e.g. `{ mut g, ins => try { ... } }`). Reuses the cached static graph on shape hits,
+/// (e.g. `{ mut g, ins => try { ... } }`). Reuses the cached static graph in O(1) on shape hits,
 /// synchronizes parameters, model buffers, learning rate, and optimizer state seamlessly across
 /// shapes, and returns the pre-update loss.
 pub fn DynamicTrainer.train_step_with(
@@ -836,18 +1283,16 @@ pub fn DynamicTrainer.train_step_with(
     inputs: [Tensor],
     builder: (mut Graph, [Node]) -> Result<Node, Error>,
 ) -> f32 fails { Error } {
-    let hit = find_lru_index(trainer.entries.len()) { i =>
-        signature_matches(trainer.entries[i].shapes, inputs)
+    let key = f32_signature_key(inputs)
+    if lru_lookup(trainer.lru, key) is .Some(idx) {
+        return cw_run_train_hit_f32(mut trainer, idx, inputs)?
     }
-    if hit is .Some(idx) {
-        return cw_run_train_hit(mut trainer, idx, inputs)?
-    }
-    let (g, input_nodes) = cw_begin_miss(mut trainer, inputs, true)
+    let (g, input_nodes) = cw_begin_miss_f32(mut trainer, inputs, true)
     let loss_node = match builder(mut g, input_nodes) {
         .Ok(n) => n
         .Err(e) => fail e
     }
-    cw_finish_train_miss(mut trainer, move g, move input_nodes, loss_node, inputs)?
+    cw_finish_train_miss(mut trainer, key, shapes_signature(inputs), move g, move input_nodes, loss_node)?
 }
 
 /// Runs one variable-shape training step using the function builder supplied to `new_with_fn`.
@@ -859,34 +1304,292 @@ pub fn DynamicTrainer.train_step(
     trainer.train_step_with(inputs) { mut g, ins => build_fn(mut g, ins) }?
 }
 
+/// Runs one variable-shape training step with lifetime-based CPU buffer pooling
+/// (`Graph.train_step_pooled`).
+pub fn DynamicTrainer.train_step_pooled_with(
+    mut trainer: DynamicTrainer,
+    inputs: [Tensor],
+    builder: (mut Graph, [Node]) -> Result<Node, Error>,
+) -> f32 fails { Error } {
+    let prev = trainer.exec_mode
+    trainer.exec_mode = .Pooled
+    defer trainer.exec_mode = prev
+    trainer.train_step_with(inputs, builder)?
+}
+
+/// Runs one variable-shape training step using multi-threaded parallel CPU execution
+/// (combining pooling when `exec_mode` is `.Pooled`, `.PooledFused`, or `.PooledParallel`).
+pub fn DynamicTrainer.train_step_parallel_with(
+    mut trainer: DynamicTrainer,
+    inputs: [Tensor],
+    builder: (mut Graph, [Node]) -> Result<Node, Error>,
+) -> f32 needs { std.tasks.Tasks } fails { Error } {
+    let pooled = trainer.exec_mode is .Pooled | .PooledFused | .PooledParallel
+    let key = f32_signature_key(inputs)
+    if lru_lookup(trainer.lru, key) is .Some(idx) {
+        cw_sync_entry_if_stale(mut trainer, idx, true)?
+        for i in 0..inputs.len() {
+            overwrite_leaf_in_place(
+                mut trainer.entries[idx].graph,
+                trainer.entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        trainer.entries[idx].graph.set_lr(trainer.current_lr)?
+        if trainer.training_mode {
+            trainer.entries[idx].graph.train()
+        } else {
+            trainer.entries[idx].graph.eval()
+        }
+        let loss = cw_exec_train_step_parallel(mut trainer.entries[idx].graph, pooled)?
+        trainer.state_version += 1
+        trainer.steps_taken += 1
+        trainer.hits += 1
+        lru_touch(mut trainer.lru, idx)
+        trainer.entries[idx].state_version = trainer.state_version
+        trainer.active_idx = .Some(idx)
+        return loss
+    }
+    let (g, input_nodes) = cw_begin_miss_f32(mut trainer, inputs, true)
+    let loss_node = match builder(mut g, input_nodes) {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    let _ = g.step(loss_node)?
+    g.minimize_with(loss_node, trainer.optimizer, trainer.config)?
+    g.set_lr(trainer.current_lr)?
+    cw_apply_master_state(trainer, mut g, true)?
+    let loss = cw_exec_train_step_parallel(mut g, pooled)?
+    trainer.state_version += 1
+    trainer.steps_taken += 1
+    trainer.misses += 1
+    let entry = cw_TrainCacheEntry {
+        shapes: shapes_signature(inputs),
+        graph: move g,
+        input_nodes,
+        loss_node,
+        has_optimizer: true,
+        state_version: trainer.state_version,
+    }
+    trainer.active_idx = .None
+    let idx = cw_insert_train_entry(mut trainer, key, move entry)
+    trainer.active_idx = .Some(idx)
+    loss
+}
+
+/// Runs one variable-shape training step with multi-dtype `TypedTensor` inputs (`F32`, `F64`,
+/// `I64`, `Bool`, etc.), caching by both shape and dtype signatures in O(1).
+pub fn DynamicTrainer.train_step_typed_with(
+    mut trainer: DynamicTrainer,
+    inputs: [TypedTensor],
+    builder: (mut Graph, [Node]) -> Result<Node, Error>,
+) -> f32 fails { Error } {
+    let key = typed_signature_key(inputs)
+    if lru_lookup(trainer.lru, key) is .Some(idx) {
+        cw_sync_entry_if_stale(mut trainer, idx, true)?
+        for i in 0..inputs.len() {
+            overwrite_typed_leaf_in_place(
+                mut trainer.entries[idx].graph,
+                trainer.entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        trainer.entries[idx].graph.set_lr(trainer.current_lr)?
+        if trainer.training_mode {
+            trainer.entries[idx].graph.train()
+        } else {
+            trainer.entries[idx].graph.eval()
+        }
+        let loss = cw_exec_train_step_mode(mut trainer.entries[idx].graph, trainer.exec_mode)?
+        trainer.state_version += 1
+        trainer.steps_taken += 1
+        trainer.hits += 1
+        lru_touch(mut trainer.lru, idx)
+        trainer.entries[idx].state_version = trainer.state_version
+        trainer.active_idx = .Some(idx)
+        return loss
+    }
+
+    cw_snapshot_active(mut trainer)
+    let g = Graph.new()
+    if !trainer.training_mode { g.eval() }
+    let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
+    for tt in inputs {
+        input_nodes.push(g.typed_input(tt.clone()))
+    }
+    let loss_node = match builder(mut g, input_nodes) {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    cw_finish_train_miss(
+        mut trainer, key, typed_shapes_signature(inputs), move g, move input_nodes, loss_node,
+    )?
+}
+
+/// Runs one variable-shape training step with mixed floating-point `Tensor` inputs and `I64`
+/// `IndexTensor` inputs (such as token IDs and target class indices).
+pub fn DynamicTrainer.train_step_with_indices(
+    mut trainer: DynamicTrainer,
+    inputs: [Tensor],
+    indices: [IndexTensor],
+    builder: (mut Graph, [Node], [Node]) -> Result<Node, Error>,
+) -> f32 fails { Error } {
+    let key = mixed_index_signature_key(inputs, indices)
+    let n_f = inputs.len()
+    let n_i = indices.len()
+    if lru_lookup(trainer.lru, key) is .Some(idx) {
+        cw_sync_entry_if_stale(mut trainer, idx, true)?
+        for i in 0..n_f {
+            overwrite_leaf_in_place(
+                mut trainer.entries[idx].graph,
+                trainer.entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        for j in 0..n_i {
+            let tt = TypedTensor.from_i64(indices[j].shape(), indices[j].data())?
+            overwrite_typed_leaf_in_place(
+                mut trainer.entries[idx].graph,
+                trainer.entries[idx].input_nodes[n_f + j],
+                tt,
+            )?
+        }
+        trainer.entries[idx].graph.set_lr(trainer.current_lr)?
+        if trainer.training_mode {
+            trainer.entries[idx].graph.train()
+        } else {
+            trainer.entries[idx].graph.eval()
+        }
+        let loss = cw_exec_train_step_mode(mut trainer.entries[idx].graph, trainer.exec_mode)?
+        trainer.state_version += 1
+        trainer.steps_taken += 1
+        trainer.hits += 1
+        lru_touch(mut trainer.lru, idx)
+        trainer.entries[idx].state_version = trainer.state_version
+        trainer.active_idx = .Some(idx)
+        return loss
+    }
+
+    cw_snapshot_active(mut trainer)
+    let g = Graph.new()
+    if !trainer.training_mode { g.eval() }
+    let f_nodes: Vec<Node> = Vec.with_capacity(n_f)
+    let i_nodes: Vec<Node> = Vec.with_capacity(n_i)
+    let all_in: Vec<Node> = Vec.with_capacity(n_f + n_i)
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(n_f + n_i)
+    for t in inputs {
+        let n = g.input(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        f_nodes.push(n)
+        all_in.push(n)
+        shapes.push(t.shape().to_vec())
+    }
+    for ix in indices {
+        let n = g.i64_input(ix)?
+        i_nodes.push(n)
+        all_in.push(n)
+        shapes.push(ix.shape().to_vec())
+    }
+    let loss_node = match builder(mut g, f_nodes, i_nodes) {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    cw_finish_train_miss(mut trainer, key, move shapes, move g, move all_in, loss_node)?
+}
+
 /// Evaluates scalar loss in `.eval()` mode with the latest synchronized weights without
-/// running an optimizer step or mutating model/optimizer state.
+/// building backward/optimizer graphs on cache misses or mutating model/optimizer state.
 pub fn DynamicTrainer.eval_loss_with(
     mut trainer: DynamicTrainer,
     inputs: [Tensor],
     builder: (mut Graph, [Node]) -> Result<Node, Error>,
 ) -> f32 fails { Error } {
-    let hit = find_lru_index(trainer.entries.len()) { i =>
-        signature_matches(trainer.entries[i].shapes, inputs)
+    let key = f32_signature_key(inputs)
+    if lru_lookup(trainer.lru, key) is .Some(idx) {
+        cw_sync_entry_if_stale(mut trainer, idx, false)?
+        for i in 0..inputs.len() {
+            overwrite_leaf_in_place(
+                mut trainer.entries[idx].graph,
+                trainer.entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        return cw_run_eval_hit_common(mut trainer, idx)?
     }
-    if hit is .Some(idx) {
-        return cw_run_eval_hit(mut trainer, idx, inputs)?
-    }
-    let (g, input_nodes) = cw_begin_miss(mut trainer, inputs, false)
+    let (g, input_nodes) = cw_begin_miss_f32(mut trainer, inputs, false)
     let loss_node = match builder(mut g, input_nodes) {
         .Ok(n) => n
         .Err(e) => fail e
     }
-    cw_finish_eval_miss(mut trainer, move g, move input_nodes, loss_node, inputs)?
+    cw_finish_eval_miss(mut trainer, key, shapes_signature(inputs), move g, move input_nodes, loss_node)?
 }
 
-/// Runs inference in `.eval()` mode over arbitrary input shapes using the trainer's latest
-/// synchronized parameters and model buffers.
+/// Evaluates scalar loss in `.eval()` mode on multi-dtype `TypedTensor` inputs without building
+/// backward or optimizer subgraphs.
+pub fn DynamicTrainer.eval_loss_typed_with(
+    mut trainer: DynamicTrainer,
+    inputs: [TypedTensor],
+    builder: (mut Graph, [Node]) -> Result<Node, Error>,
+) -> f32 fails { Error } {
+    let key = typed_signature_key(inputs)
+    if lru_lookup(trainer.lru, key) is .Some(idx) {
+        cw_sync_entry_if_stale(mut trainer, idx, false)?
+        for i in 0..inputs.len() {
+            overwrite_typed_leaf_in_place(
+                mut trainer.entries[idx].graph,
+                trainer.entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        return cw_run_eval_hit_common(mut trainer, idx)?
+    }
+    cw_snapshot_active(mut trainer)
+    let g = Graph.new()
+    let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
+    for tt in inputs {
+        input_nodes.push(g.typed_input(tt.clone()))
+    }
+    let loss_node = match builder(mut g, input_nodes) {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+    cw_finish_eval_miss(
+        mut trainer, key, typed_shapes_signature(inputs), move g, move input_nodes, loss_node,
+    )?
+}
+
+/// Runs cached inference in `.eval()` mode over arbitrary input shapes using the trainer's
+/// latest synchronized parameters and model buffers (O(1) LRU cache reuse across calls).
 pub fn DynamicTrainer.predict_with(
-    trainer: DynamicTrainer,
+    mut trainer: DynamicTrainer,
     inputs: [Tensor],
     builder: (mut Graph, [Node]) -> Result<Vec<Node>, Error>,
 ) -> Vec<Tensor> fails { Error } {
+    let key = f32_signature_key(inputs)
+    if lru_lookup(trainer.predict_lru, key) is .Some(idx) {
+        if trainer.predict_entries[idx].state_version != trainer.state_version {
+            cw_snapshot_active(mut trainer)
+            let snap = cw_clone_master_snapshot(trainer)
+            cw_apply_forward_state_parts(mut trainer.predict_entries[idx].graph, snap)?
+            trainer.predict_entries[idx].state_version = trainer.state_version
+        }
+        for i in 0..inputs.len() {
+            overwrite_leaf_in_place(
+                mut trainer.predict_entries[idx].graph,
+                trainer.predict_entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        trainer.predict_entries[idx].graph.eval()
+        trainer.predict_hits += 1
+        lru_touch(mut trainer.predict_lru, idx)
+        return eval_entry_outputs_mode(
+            mut trainer.predict_entries[idx].graph,
+            trainer.predict_entries[idx].output_nodes.view_of(),
+            trainer.exec_mode,
+        )?
+    }
+
+    cw_snapshot_active(mut trainer)
     let g = Graph.new()
     g.eval()
     let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
@@ -898,16 +1601,138 @@ pub fn DynamicTrainer.predict_with(
         .Err(e) => fail e
     }
     for node in output_nodes { let _ = g.step(node)? }
-    let sd = trainer.state_dict()
-    if !sd.is_empty() {
-        let _ = g.load_state_dict(sd, .Strict)?
+    cw_apply_master_state(trainer, mut g, false)?
+    let out = eval_entry_outputs_mode(mut g, output_nodes.view_of(), trainer.exec_mode)?
+
+    trainer.predict_misses += 1
+    let _ = cw_insert_predict_entry(mut trainer, key, cw_PredictCacheEntry {
+        shapes: shapes_signature(inputs),
+        graph: move g,
+        input_nodes,
+        output_nodes,
+        state_version: trainer.state_version,
+    })
+    out
+}
+
+/// Runs cached inference in `.eval()` mode over multi-dtype `TypedTensor` inputs using the
+/// trainer's latest synchronized parameters and model buffers.
+pub fn DynamicTrainer.predict_typed_with(
+    mut trainer: DynamicTrainer,
+    inputs: [TypedTensor],
+    builder: (mut Graph, [Node]) -> Result<Vec<Node>, Error>,
+) -> Vec<TypedTensor> fails { Error } {
+    let key = typed_signature_key(inputs)
+    if lru_lookup(trainer.predict_lru, key) is .Some(idx) {
+        if trainer.predict_entries[idx].state_version != trainer.state_version {
+            cw_snapshot_active(mut trainer)
+            let snap = cw_clone_master_snapshot(trainer)
+            cw_apply_forward_state_parts(mut trainer.predict_entries[idx].graph, snap)?
+            trainer.predict_entries[idx].state_version = trainer.state_version
+        }
+        for i in 0..inputs.len() {
+            overwrite_typed_leaf_in_place(
+                mut trainer.predict_entries[idx].graph,
+                trainer.predict_entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        trainer.predict_entries[idx].graph.eval()
+        trainer.predict_entries[idx].graph.forward()?
+        trainer.predict_hits += 1
+        lru_touch(mut trainer.predict_lru, idx)
+        let out: Vec<TypedTensor> = Vec.with_capacity(trainer.predict_entries[idx].output_nodes.len())
+        for node in trainer.predict_entries[idx].output_nodes {
+            out.push(trainer.predict_entries[idx].graph.typed_read(node)?)
+        }
+        return out
     }
+
+    cw_snapshot_active(mut trainer)
+    let g = Graph.new()
+    g.eval()
+    let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
+    for tt in inputs {
+        input_nodes.push(g.typed_input(tt.clone()))
+    }
+    let output_nodes = match builder(mut g, input_nodes) {
+        .Ok(nodes) => nodes
+        .Err(e) => fail e
+    }
+    for node in output_nodes { let _ = g.step(node)? }
+    cw_apply_master_state(trainer, mut g, false)?
     g.forward()?
-    let out: Vec<Tensor> = Vec.with_capacity(output_nodes.len())
+    let out: Vec<TypedTensor> = Vec.with_capacity(output_nodes.len())
     for node in output_nodes {
-        let t = g.read(node)?
-        out.push(Tensor { dims: t.dims.clone(), values: t.values.clone() })
+        out.push(g.typed_read(node)?)
     }
+
+    trainer.predict_misses += 1
+    let _ = cw_insert_predict_entry(mut trainer, key, cw_PredictCacheEntry {
+        shapes: typed_shapes_signature(inputs),
+        graph: move g,
+        input_nodes,
+        output_nodes,
+        state_version: trainer.state_version,
+    })
+    out
+}
+
+/// Runs cached parallel inference in `.eval()` mode over arbitrary input shapes.
+pub fn DynamicTrainer.predict_parallel_with(
+    mut trainer: DynamicTrainer,
+    inputs: [Tensor],
+    builder: (mut Graph, [Node]) -> Result<Vec<Node>, Error>,
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    let pooled = trainer.exec_mode is .Pooled | .PooledFused | .PooledParallel
+    let key = f32_signature_key(inputs)
+    if lru_lookup(trainer.predict_lru, key) is .Some(idx) {
+        if trainer.predict_entries[idx].state_version != trainer.state_version {
+            cw_snapshot_active(mut trainer)
+            let snap = cw_clone_master_snapshot(trainer)
+            cw_apply_forward_state_parts(mut trainer.predict_entries[idx].graph, snap)?
+            trainer.predict_entries[idx].state_version = trainer.state_version
+        }
+        for i in 0..inputs.len() {
+            overwrite_leaf_in_place(
+                mut trainer.predict_entries[idx].graph,
+                trainer.predict_entries[idx].input_nodes[i],
+                inputs[i],
+            )?
+        }
+        trainer.predict_entries[idx].graph.eval()
+        trainer.predict_hits += 1
+        lru_touch(mut trainer.predict_lru, idx)
+        return eval_entry_outputs_parallel(
+            mut trainer.predict_entries[idx].graph,
+            trainer.predict_entries[idx].output_nodes.view_of(),
+            pooled,
+        )?
+    }
+
+    cw_snapshot_active(mut trainer)
+    let g = Graph.new()
+    g.eval()
+    let input_nodes: Vec<Node> = Vec.with_capacity(inputs.len())
+    for t in inputs {
+        input_nodes.push(g.input(Tensor { dims: t.dims.clone(), values: t.values.clone() }))
+    }
+    let output_nodes = match builder(mut g, input_nodes) {
+        .Ok(nodes) => nodes
+        .Err(e) => fail e
+    }
+    for node in output_nodes { let _ = g.step(node)? }
+    cw_apply_master_state(trainer, mut g, false)?
+    let out = eval_entry_outputs_parallel(mut g, output_nodes.view_of(), pooled)?
+
+    trainer.predict_misses += 1
+    let _ = cw_insert_predict_entry(mut trainer, key, cw_PredictCacheEntry {
+        shapes: shapes_signature(inputs),
+        graph: move g,
+        input_nodes,
+        output_nodes,
+        state_version: trainer.state_version,
+    })
     out
 }
 
@@ -986,21 +1811,39 @@ pub fn DynamicTrainer.is_training(trainer: DynamicTrainer) -> bool { trainer.tra
 pub fn DynamicTrainer.cache_hits(trainer: DynamicTrainer) -> u64 { trainer.hits }
 /// Returns the cumulative number of shape-signature cache misses that compiled a new static graph.
 pub fn DynamicTrainer.cache_misses(trainer: DynamicTrainer) -> u64 { trainer.misses }
+/// Returns the cumulative number of cached `predict_with` hits.
+pub fn DynamicTrainer.predict_cache_hits(trainer: DynamicTrainer) -> u64 { trainer.predict_hits }
+/// Returns the cumulative number of cached `predict_with` misses that compiled a new inference graph.
+pub fn DynamicTrainer.predict_cache_misses(trainer: DynamicTrainer) -> u64 { trainer.predict_misses }
 /// Returns the total number of completed training steps across all cached shape graphs.
 pub fn DynamicTrainer.steps(trainer: DynamicTrainer) -> u64 { trainer.steps_taken }
 /// Returns the maximum number of shape-specialized training graphs retained in the LRU cache.
 pub fn DynamicTrainer.max_entries(trainer: DynamicTrainer) -> u64 { trainer.max_entries }
 
+/// Returns `true` if a cached entry exists for `shapes` and has a compiled backward/optimizer graph
+/// (`false` for forward-only entries created solely by `eval_loss_with`).
+pub fn DynamicTrainer.entry_has_optimizer(trainer: DynamicTrainer, shapes: [Vec<u64>]) -> bool {
+    let key = shapes_signature_key(shapes)
+    if lru_lookup(trainer.lru, key) is .Some(idx) {
+        trainer.entries[idx].has_optimizer
+    } else {
+        false
+    }
+}
+
 /// Returns currently cached input shape signatures ordered from most-recently used to least.
 pub fn DynamicTrainer.cached_shapes(trainer: DynamicTrainer) -> Vec<Vec<Vec<u64>>> {
-    let order = lru_order_desc(trainer.entries.len()) { i => trainer.entries[i].last_used }
+    let order = lru_order_mru_to_lru(trainer.lru)
     [trainer.entries[idx].shapes.clone() for idx in order]
 }
 
-/// Evicts all cached static graphs while preserving trained parameters, model buffers,
-/// optimizer state, and hit/miss counters.
+/// Evicts all cached static training, eval, and prediction graphs while preserving trained
+/// parameters, model buffers, optimizer state, and hit/miss counters.
 pub fn DynamicTrainer.clear(mut trainer: DynamicTrainer) {
     cw_snapshot_active(mut trainer)
     trainer.entries.clear()
+    lru_clear(mut trainer.lru)
+    trainer.predict_entries.clear()
+    lru_clear(mut trainer.predict_lru)
     trainer.active_idx = .None
 }

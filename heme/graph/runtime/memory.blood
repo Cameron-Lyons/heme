@@ -96,7 +96,7 @@ priv fn prepare_pool_cache(
         cache.slot_dims.clear()
         cache.slot_dims.reserve(n)
         for i in 0..n {
-            if steps[i].op is .Leaf {
+            if is_leaf_like(steps[i].op) {
                 cache.slot_dims.push(.None)
             } else {
                 cache.slot_dims.push(.Some(steps[i].shape.clone()))
@@ -131,12 +131,20 @@ priv fn resize_pool_vec(mut values: Vec<f32>, need: u64) {
 
 // --- Operand traversal and live-interval analysis ---
 
-priv fn record_step_uses(steps: [Step], mut last_use: Vec<u64>, user_slot: u64) {
-    let (slots, arity) = op_input_slots(steps[user_slot].op)
+priv fn record_step_uses(g: Graph, steps: [Step], mut last_use: Vec<u64>, user_slot: u64) {
+    let op = steps[user_slot].op
+    let (slots, arity) = op_input_slots(op)
     for k in 0..arity {
         let s = slots[k]
-        if s < steps.len() && !(steps[s].op is .Leaf) && user_slot > last_use[s] {
+        if s < steps.len() && !is_leaf_like(steps[s].op) && user_slot > last_use[s] {
             last_use[s] = user_slot
+        }
+    }
+    if step_has_extra_inputs(op) {
+        for s in collect_extra_inputs(g, op) {
+            if s < steps.len() && !is_leaf_like(steps[s].op) && user_slot > last_use[s] {
+                last_use[s] = user_slot
+            }
         }
     }
 }
@@ -152,41 +160,41 @@ priv fn build_memory_plan(
     let live_end = Vec.from_fn(n) { i => i }
 
     for j in 0..n {
-        record_step_uses(steps, mut live_end, j)
+        record_step_uses(g, steps, mut live_end, j)
     }
 
     // Pin objective, update sources, optional buffer updates, and requested outputs through end.
-    if g.objective is .Some(obj) && obj.slot < n && !(steps[obj.slot].op is .Leaf) {
+    if g.objective is .Some(obj) && obj.slot < n && !is_leaf_like(steps[obj.slot].op) {
         live_end[obj.slot] = n
     }
     for u in g.updates {
-        if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
+        if u.source.slot < n && !is_leaf_like(steps[u.source.slot].op) {
             live_end[u.source.slot] = n
         }
     }
     if pin_buffer_updates {
         for u in g.buffer_updates {
-            if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
+            if u.source.slot < n && !is_leaf_like(steps[u.source.slot].op) {
                 live_end[u.source.slot] = n
             }
         }
     }
     for node in outputs {
-        if !(steps[node.slot].op is .Leaf) {
+        if !is_leaf_like(steps[node.slot].op) {
             live_end[node.slot] = n
         }
     }
 
     // Exact peak concurrent live bytes across all execution steps using a sweep line.
     let elems_per_slot = Vec.from_fn(n) { i =>
-        if steps[i].op is .Leaf { 0u64 } else { shape_numel(steps[i].shape) }
+        if is_leaf_like(steps[i].op) { 0u64 } else { shape_numel(steps[i].shape) }
     }
     let free_at: Vec<u64> = Vec.filled(n + 1, 0u64)
     let current_live_bytes: u64 = 0
     let peak_bytes: u64 = 0
     let unpooled_bytes: u64 = 0
     for i in 0..n {
-        if !(steps[i].op is .Leaf) {
+        if !is_leaf_like(steps[i].op) {
             let b = elems_per_slot[i] * 4
             unpooled_bytes += b
             current_live_bytes += b
@@ -202,7 +210,7 @@ priv fn build_memory_plan(
     let pool_capacities: Vec<u64> = []
     let pool_free_after: Vec<u64> = []
     for i in 0..n {
-        if steps[i].op is .Leaf { continue }
+        if is_leaf_like(steps[i].op) { continue }
         let need = elems_per_slot[i]
         let best_fit: Option<u64> = .None
         let best_fit_cap: u64 = std.u64.MAX
@@ -362,15 +370,65 @@ priv fn recycle_live_pool(mut cache: PoolCache) {
     }
 }
 
+priv fn exec_extended_pooled_into_cache(
+    mut g: Graph,
+    i: u64,
+    move out: Tensor,
+    mut cache: PoolCache,
+) -> Tensor fails { Error } {
+    let op = g.steps[i].op
+    let staged: Vec<u64> = []
+    let (ins, arity) = op_input_slots(op)
+    for k in 0..arity {
+        let s = ins[k]
+        if s < g.steps.len() && !is_leaf_like(g.steps[s].op) && cache.live_slots[s].is_some() {
+            let dup = for ps in staged { if ps == s { break true } } else { false }
+            if !dup { staged.push(s) }
+        }
+    }
+    if step_has_extra_inputs(op) {
+        for s in collect_extra_inputs(g, op) {
+            if s < g.steps.len() && !is_leaf_like(g.steps[s].op) && cache.live_slots[s].is_some() {
+                let dup = for ps in staged { if ps == s { break true } } else { false }
+                if !dup { staged.push(s) }
+            }
+        }
+    }
+    let saved_g: Vec<Option<Tensor>> = Vec.with_capacity(staged.len())
+    for s in staged {
+        saved_g.push(move g.values[s].take())
+        g.values[s] = move cache.live_slots[s].take()
+    }
+    let prev_dst = move g.values[i].take()
+    g.values[i] = .Some(move out)
+    let outcome = try {
+        provide { blas.Ref, DenseGemm } {
+            exec_extended_step(mut g, i)?
+        }
+    }
+    let produced = match move g.values[i].take() {
+        .Some(t) => move t
+        .None => Tensor { dims: g.steps[i].shape.clone(), values: [] }
+    }
+    g.values[i] = move prev_dst
+    for idx in 0..staged.len() {
+        let s = staged[idx]
+        cache.live_slots[s] = move g.values[s].take()
+        g.values[s] = move saved_g[idx].take()
+    }
+    outcome?
+    produced
+}
+
 priv fn run_unfused_pooled_into_cache(
-    g: Graph,
+    mut g: Graph,
     plan: MemoryPlan,
     mut cache: PoolCache,
 ) fails { Error } {
     let n = g.steps.len()
     prepare_pool_cache(mut cache, g.steps, plan.pool_capacities, true)
     for i in 0..n {
-        if g.steps[i].op is .Leaf { continue }
+        if is_leaf_like(g.steps[i].op) { continue }
         let .Some(pid) = plan.slot_to_pool[i] else { fail .NotEvaluated }
         let need = shape_numel(g.steps[i].shape)
         let buf: Vec<f32> = if cache.pool_owner[pid] is .Some(prev_slot) {
@@ -387,43 +445,79 @@ priv fn run_unfused_pooled_into_cache(
             .None => g.steps[i].shape.clone()
         }
         let out = Tensor { dims: move dims, values: move buf }
-        let outcome = try execute_pooled_step_direct(g.steps[i], cache.live_slots, g.values, mut out)
-        cache.live_slots[i] = .Some(move out)
-        cache.pool_owner[pid] = .Some(i)
-        outcome?
+        if step_needs_typed_exec(g.steps, i) {
+            let produced = exec_extended_pooled_into_cache(mut g, i, move out, mut cache)?
+            cache.live_slots[i] = .Some(move produced)
+            cache.pool_owner[pid] = .Some(i)
+        } else {
+            let outcome = try execute_pooled_step_direct(g.steps[i], cache.live_slots, g.values, mut out)
+            cache.live_slots[i] = .Some(move out)
+            cache.pool_owner[pid] = .Some(i)
+            outcome?
+        }
     }
 }
 
+priv fn outputs_match_cached(cached: [u64], outputs: [Node]) -> bool {
+    if cached.len() != outputs.len() { return false }
+    for i in 0..outputs.len() {
+        if cached[i] != outputs[i].slot { return false }
+    }
+    true
+}
+
 /// Executes `g` allocating only `plan.pool_buffers` reusable CPU activation buffers,
-/// returning requested `outputs` with results bit-identical to unfused `Graph.forward()`.
+/// caching the computed `MemoryPlan` across repeated calls and supporting all extended/typed
+/// and control-flow ops with results bit-identical to unfused `Graph.forward()`.
 pub fn Graph.forward_pooled(mut g: Graph, outputs: [Node]) -> Vec<Tensor> fails { Error } {
-    let plan = g.plan_memory(outputs)?
+    for node in outputs { let _ = g.step(node)? }
+    let plan: MemoryPlan = if g.cached_mem_plan_count == g.steps.len()
+        && outputs_match_cached(g.cached_mem_plan_outputs.view_of(), outputs)
+        && g.cached_mem_plan.is_some()
+    {
+        let .Some(p) = move g.cached_mem_plan.take() else { fail .NotEvaluated }
+        move p
+    } else {
+        g.plan_memory(outputs)?
+    }
     let cache: PoolCache = match move g.pool_cache.take() {
         .Some(c) => move c
         .None => new_pool_cache()
     }
     let results: Vec<Tensor> = Vec.with_capacity(outputs.len())
     let outcome = try {
-        run_unfused_pooled_into_cache(g, plan, mut cache)?
+        run_unfused_pooled_into_cache(mut g, plan, mut cache)?
         for node in outputs {
             results.push(lookup_value(cache.live_slots, g.values, node)?.to_owned())
         }
     }
     recycle_live_pool(mut cache)
     g.pool_cache = .Some(move cache)
+    g.cached_mem_plan_count = g.steps.len()
+    g.cached_mem_plan_outputs.clear()
+    g.cached_mem_plan_outputs.reserve(outputs.len())
+    for node in outputs { g.cached_mem_plan_outputs.push(node.slot) }
+    g.cached_mem_plan = .Some(move plan)
     outcome?
     results
 }
 
-// --- Fused live-interval coloring over compiled `CpuPlan.instrs` for pooled training ---
+// --- Fused live-interval coloring over compiled `CpuPlan.instrs` for pooled forward & training ---
 
 priv fn mark_read_use(mut last_use: [u64], steps: [Step], slot: u64, k: u64) {
-    if slot < steps.len() && !(steps[slot].op is .Leaf) && k > last_use[slot] {
+    if slot < steps.len() && !is_leaf_like(steps[slot].op) && k > last_use[slot] {
         last_use[slot] = k
     }
 }
 
-priv fn record_instr_read_uses(instr: CpuInstr, steps: [Step], mut last_use: [u64], k: u64) {
+priv fn record_instr_read_uses(
+    g: Graph,
+    instr: CpuInstr,
+    steps: [Step],
+    elem_chains: [ElemChainDesc],
+    mut last_use: [u64],
+    k: u64,
+) {
     match instr {
         .Unary { a, .. }
         | .Copy { a, .. }
@@ -606,11 +700,53 @@ priv fn record_instr_read_uses(instr: CpuInstr, steps: [Step], mut last_use: [u6
             mark_read_use(mut last_use, steps, lr, k)
             if has_wd { mark_read_use(mut last_use, steps, wd, k) }
         }
-        .Extended { .. } => {}
+        .FusedMatmul2DAct { a, b, .. } | .FusedBiasAct2D { a, b, .. } => {
+            mark_read_use(mut last_use, steps, a, k)
+            mark_read_use(mut last_use, steps, b, k)
+        }
+        .FusedResidualLayerNorm { x, residual, scale, bias, eps, .. } => {
+            mark_read_use(mut last_use, steps, x, k)
+            mark_read_use(mut last_use, steps, residual, k)
+            mark_read_use(mut last_use, steps, scale, k)
+            mark_read_use(mut last_use, steps, bias, k)
+            mark_read_use(mut last_use, steps, eps, k)
+        }
+        .FusedResidualRMSNorm { x, residual, scale, eps, .. } => {
+            mark_read_use(mut last_use, steps, x, k)
+            mark_read_use(mut last_use, steps, residual, k)
+            mark_read_use(mut last_use, steps, scale, k)
+            mark_read_use(mut last_use, steps, eps, k)
+        }
+        .FusedFlashAttention { q, k: ks, v, scale, mask, has_mask, .. } => {
+            mark_read_use(mut last_use, steps, q, k)
+            mark_read_use(mut last_use, steps, ks, k)
+            mark_read_use(mut last_use, steps, v, k)
+            mark_read_use(mut last_use, steps, scale, k)
+            if has_mask { mark_read_use(mut last_use, steps, mask, k) }
+        }
+        .FusedElemChain { chain_idx, .. } => {
+            let ch = elem_chains[chain_idx]
+            mark_read_use(mut last_use, steps, ch.input_slot, k)
+            for op in ch.ops {
+                match op {
+                    .BinaryRight { rhs_slot, .. } => mark_read_use(mut last_use, steps, rhs_slot, k)
+                    .BinaryLeft { lhs_slot, .. } => mark_read_use(mut last_use, steps, lhs_slot, k)
+                    .Unary(_) => {}
+                }
+            }
+        }
+        .Extended { step_slot } => {
+            let op = steps[step_slot].op
+            let (ins, arity) = op_input_slots(op)
+            for j in 0..arity { mark_read_use(mut last_use, steps, ins[j], k) }
+            if step_has_extra_inputs(op) {
+                for s in collect_extra_inputs(g, op) { mark_read_use(mut last_use, steps, s, k) }
+            }
+        }
     }
 }
 
-priv fn collect_instr_writes(instr: CpuInstr, mut out_buf: [u64; 9]) -> u64 {
+priv fn collect_instr_writes(instr: CpuInstr, mut out_buf: [u64; 10]) -> u64 {
     let c: u64 = 0
     match instr {
         .Unary { out, .. }
@@ -770,51 +906,118 @@ priv fn collect_instr_writes(instr: CpuInstr, mut out_buf: [u64; 9]) -> u64 {
             out_buf[1] = w_out
             c = 2
         }
-        .Extended { .. } => { c = 0 }
+        .FusedMatmul2DAct { mm_out, out, write_mm, .. } => {
+            out_buf[0] = out
+            c = 1
+            if write_mm { out_buf[1] = mm_out; c = 2 }
+        }
+        .FusedBiasAct2D { bias_out, out, write_bias, .. } => {
+            out_buf[0] = out
+            c = 1
+            if write_bias { out_buf[1] = bias_out; c = 2 }
+        }
+        .FusedResidualLayerNorm {
+            add_out, mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
+            norm_out, scaled_out, out, full, write_add, write_centered, write_dev, write_norm, ..
+        } => {
+            out_buf[0] = out
+            c = 1
+            if full {
+                out_buf[1] = add_out
+                out_buf[2] = mean_out
+                out_buf[3] = centered_out
+                out_buf[4] = sq_out
+                out_buf[5] = var_out
+                out_buf[6] = stab_out
+                out_buf[7] = dev_out
+                out_buf[8] = norm_out
+                out_buf[9] = scaled_out
+                c = 10
+            } else {
+                if write_add { out_buf[c] = add_out; c += 1 }
+                if write_centered { out_buf[c] = centered_out; c += 1 }
+                if write_dev { out_buf[c] = dev_out; c += 1 }
+                if write_norm { out_buf[c] = norm_out; c += 1 }
+            }
+        }
+        .FusedResidualRMSNorm {
+            add_out, sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out,
+            full, write_add, write_inv_rms, write_norm, ..
+        } => {
+            out_buf[0] = out
+            c = 1
+            if full {
+                out_buf[1] = add_out
+                out_buf[2] = sq_out
+                out_buf[3] = mean_sq_out
+                out_buf[4] = stab_out
+                out_buf[5] = inv_rms_out
+                out_buf[6] = norm_out
+                c = 7
+            } else {
+                if write_add { out_buf[c] = add_out; c += 1 }
+                if write_inv_rms { out_buf[c] = inv_rms_out; c += 1 }
+                if write_norm { out_buf[c] = norm_out; c += 1 }
+            }
+        }
+        .FusedFlashAttention { out, .. } | .FusedElemChain { out, .. } => {
+            out_buf[0] = out
+            c = 1
+        }
+        .Extended { step_slot } => {
+            out_buf[0] = step_slot
+            c = 1
+        }
     }
     c
 }
 
-priv fn build_fused_pool_schedule(g: Graph, plan: CpuPlan) -> FusedPoolSchedule {
-    if plan.has_extended {
-        return FusedPoolSchedule {
-            built: true,
-            supported: false,
-            pool_buffers: 0,
-            pooled_bytes: 0,
-            slot_to_pool: [],
-            pool_capacities: [],
-        }
-    }
+priv fn build_fused_pool_schedule_for(
+    g: Graph,
+    plan: CpuPlan,
+    outputs: [Node],
+    pin_train: bool,
+) -> FusedPoolSchedule {
     let steps = g.steps.view_of()
     let n = steps.len()
     let instrs = plan.instrs.view_of()
+    let chains = plan.elem_chains.view_of()
     let m = instrs.len()
     let last_use = Vec.filled(n, 0u64)
 
     for k in 0..m {
-        let outs: [u64; 9] = [0u64; 9]
+        let outs: [u64; 10] = [0u64; 10]
         let oc = collect_instr_writes(instrs[k], mut outs)
         for j in 0..oc {
             let s = outs[j]
             if k > last_use[s] { last_use[s] = k }
         }
-        record_instr_read_uses(instrs[k], steps, mut last_use.view_of_mut(), k)
+        record_instr_read_uses(g, instrs[k], steps, chains, mut last_use.view_of_mut(), k)
     }
 
-    if g.objective is .Some(obj) && obj.slot < n && !(steps[obj.slot].op is .Leaf) {
-        last_use[obj.slot] = m
+    for node in outputs {
+        let s = if node.slot < plan.slot_alias.len() { plan.slot_alias[node.slot] } else { node.slot }
+        if s < n && !is_leaf_like(steps[s].op) { last_use[s] = m }
     }
-    for u in g.updates {
-        if u.source.slot < n && !(steps[u.source.slot].op is .Leaf) {
-            last_use[u.source.slot] = m
+    if pin_train {
+        if g.objective is .Some(obj) && obj.slot < n && !is_leaf_like(steps[obj.slot].op) {
+            let s = if obj.slot < plan.slot_alias.len() { plan.slot_alias[obj.slot] } else { obj.slot }
+            if s < n && !is_leaf_like(steps[s].op) { last_use[s] = m }
+        }
+        for u in g.updates {
+            let s = if u.source.slot < plan.slot_alias.len() { plan.slot_alias[u.source.slot] } else { u.source.slot }
+            if s < n && !is_leaf_like(steps[s].op) { last_use[s] = m }
+        }
+        for u in g.buffer_updates {
+            let s = if u.source.slot < plan.slot_alias.len() { plan.slot_alias[u.source.slot] } else { u.source.slot }
+            if s < n && !is_leaf_like(steps[s].op) { last_use[s] = m }
         }
     }
 
     let slot_to_pool: Vec<Option<u64>> = Vec.filled(n, .None)
     let pool_capacities: Vec<u64> = []
     let pool_free_after: Vec<u64> = []
-    let outs: [u64; 9] = [0u64; 9]
+    let outs: [u64; 10] = [0u64; 10]
 
     for k in 0..m {
         let oc = collect_instr_writes(instrs[k], mut outs)
@@ -866,6 +1069,10 @@ priv fn build_fused_pool_schedule(g: Graph, plan: CpuPlan) -> FusedPoolSchedule 
     }
 }
 
+priv fn build_fused_pool_schedule(g: Graph, plan: CpuPlan) -> FusedPoolSchedule {
+    build_fused_pool_schedule_for(g, plan, [], true)
+}
+
 priv fn recycle_g_values_pool(mut g: Graph, mut cache: PoolCache) {
     let np = cache.pool_owner.len()
     for pid in 0..np {
@@ -879,6 +1086,35 @@ priv fn recycle_g_values_pool(mut g: Graph, mut cache: PoolCache) {
     }
 }
 
+priv fn acquire_pool_outputs_into_g(
+    mut g: Graph,
+    mut cache: PoolCache,
+    slot_to_pool: [Option<u64>],
+    outs: [u64],
+    oc: u64,
+) fails { Error } {
+    for j in 0..oc {
+        let s = outs[j]
+        let .Some(pid) = slot_to_pool[s] else { fail .NotEvaluated }
+        let need = shape_numel(g.steps[s].shape)
+        let buf: Vec<f32> = if cache.pool_owner[pid] is .Some(prev_slot) {
+            let .Some(prev_t) = move g.values[prev_slot].take() else { fail .NotEvaluated }
+            cache.slot_dims[prev_slot] = .Some(move prev_t.dims)
+            move prev_t.values
+        } else {
+            let .Some(fresh) = move cache.pool_bufs[pid].take() else { fail .NotEvaluated }
+            move fresh
+        }
+        resize_pool_vec(mut buf, need)
+        let dims: Vec<u64> = match move cache.slot_dims[s].take() {
+            .Some(d) => move d
+            .None => g.steps[s].shape.clone()
+        }
+        g.values[s] = .Some(Tensor { dims: move dims, values: move buf })
+        cache.pool_owner[pid] = .Some(s)
+    }
+}
+
 priv fn run_fused_pooled_train(
     mut g: Graph,
     loss: Node,
@@ -889,38 +1125,29 @@ priv fn run_fused_pooled_train(
     }
     let result_val: f32 = 0.0
     let outcome = try {
+        install_folded_consts(mut g.values.view_of_mut(), g.train_plan.folded_consts.view_of())
         prepare_pool_cache(mut cache, g.steps, g.train_plan.pool_sched.pool_capacities, false)
         let n_instrs = g.train_plan.instrs.len()
         let all_updates_finite = true
-        let outs: [u64; 9] = [0u64; 9]
+        let outs: [u64; 10] = [0u64; 10]
 
         for k in 0..n_instrs {
             let instr = g.train_plan.instrs[k]
             let oc = collect_instr_writes(instr, mut outs)
-            for j in 0..oc {
-                let s = outs[j]
-                let .Some(pid) = g.train_plan.pool_sched.slot_to_pool[s] else { fail .NotEvaluated }
-                let need = shape_numel(g.steps[s].shape)
-                let buf: Vec<f32> = if cache.pool_owner[pid] is .Some(prev_slot) {
-                    let .Some(prev_t) = move g.values[prev_slot].take() else { fail .NotEvaluated }
-                    cache.slot_dims[prev_slot] = .Some(move prev_t.dims)
-                    move prev_t.values
-                } else {
-                    let .Some(fresh) = move cache.pool_bufs[pid].take() else { fail .NotEvaluated }
-                    move fresh
+            let s2p = g.train_plan.pool_sched.slot_to_pool.clone()
+            acquire_pool_outputs_into_g(mut g, mut cache, s2p.view_of(), outs, oc)?
+            if instr is .Extended { step_slot } {
+                provide { blas.Ref, DenseGemm } {
+                    exec_extended_step(mut g, step_slot)?
                 }
-                resize_pool_vec(mut buf, need)
-                let dims: Vec<u64> = match move cache.slot_dims[s].take() {
-                    .Some(d) => move d
-                    .None => g.steps[s].shape.clone()
+            } else {
+                let single = g.train_plan.instrs.view_of()[k..k + 1]
+                let chains = g.train_plan.elem_chains.view_of()
+                let steps_view = g.steps.view_of()
+                let r64 = g.rng_u64_by_slot.view_of()
+                if !run_instrs_direct_slice(single, steps_view, chains, r64, mut g.values.view_of_mut(), 1)? {
+                    all_updates_finite = false
                 }
-                g.values[s] = .Some(Tensor { dims: move dims, values: move buf })
-                cache.pool_owner[pid] = .Some(s)
-            }
-            let single = g.train_plan.instrs.view_of()[k..k + 1]
-            let steps_view = g.steps.view_of()
-            if !run_instrs_direct_slice(single, steps_view, mut g.values.view_of_mut(), 1)? {
-                all_updates_finite = false
             }
         }
 
@@ -932,14 +1159,14 @@ priv fn run_fused_pooled_train(
 
         // Snapshot any leaf-sourced updates first so target mutations never alias a later source.
         let has_leaf_src = for u in g.updates {
-            if g.steps[u.source.slot].op is .Leaf { break true }
+            if is_leaf_like(g.steps[u.source.slot].op) { break true }
         } else {
             false
         }
         let leaf_srcs: Vec<Option<Tensor>> = if has_leaf_src {
             let v: Vec<Option<Tensor>> = Vec.with_capacity(g.updates.len())
             for u in g.updates {
-                if g.steps[u.source.slot].op is .Leaf {
+                if is_leaf_like(g.steps[u.source.slot].op) {
                     v.push(.Some(value_at(g.values, u.source)?.to_owned()))
                 } else {
                     v.push(.None)
@@ -975,12 +1202,184 @@ priv fn run_fused_pooled_train(
     result_val
 }
 
+/// Evaluates `outputs` using both compiled CPU operator fusion (DCE, CSE, constant folding,
+/// algebraic simplification, FlashAttention, Residual+Norm, elementwise chains) and
+/// lifetime-based buffer pooling, supporting all extended, typed, and control-flow ops.
+pub fn Graph.forward_pooled_fused(mut g: Graph, outputs: [Node]) -> Vec<Tensor> fails { Error } {
+    for node in outputs { let _ = g.step(node)? }
+    let plan = compile_plan_for_outputs(g, outputs)?
+    let pool_sched = build_fused_pool_schedule_for(g, plan, outputs, false)
+    let cache: PoolCache = match move g.pool_cache.take() {
+        .Some(c) => move c
+        .None => new_pool_cache()
+    }
+    let results: Vec<Tensor> = Vec.with_capacity(outputs.len())
+    let outcome = try {
+        install_folded_consts(mut g.values.view_of_mut(), plan.folded_consts.view_of())
+        prepare_pool_cache(mut cache, g.steps, pool_sched.pool_capacities, false)
+        let n_instrs = plan.instrs.len()
+        let outs: [u64; 10] = [0u64; 10]
+        for k in 0..n_instrs {
+            let instr = plan.instrs[k]
+            let oc = collect_instr_writes(instr, mut outs)
+            acquire_pool_outputs_into_g(mut g, mut cache, pool_sched.slot_to_pool.view_of(), outs, oc)?
+            if instr is .Extended { step_slot } {
+                provide { blas.Ref, DenseGemm } {
+                    exec_extended_step(mut g, step_slot)?
+                }
+            } else {
+                let single = plan.instrs.view_of()[k..k + 1]
+                let chains = plan.elem_chains.view_of()
+                let steps_view = g.steps.view_of()
+                let r64 = g.rng_u64_by_slot.view_of()
+                let _ = run_instrs_direct_slice(single, steps_view, chains, r64, mut g.values.view_of_mut(), 1)?
+            }
+        }
+        for node in outputs {
+            let resolved = if node.slot < plan.slot_alias.len() {
+                plan.slot_alias[node.slot]
+            } else {
+                node.slot
+            }
+            results.push(value_at_slot(g.values, resolved)?.to_owned())
+        }
+    }
+    recycle_g_values_pool(mut g, mut cache)
+    g.pool_cache = .Some(move cache)
+    g.ready = 0
+    outcome?
+    results
+}
+
+/// Evaluates `outputs` combining fused CPU execution, lifetime-based buffer pooling, and
+/// multi-threaded intra-op parallelism via `std.tasks.Tasks`.
+pub fn Graph.forward_pooled_parallel(
+    mut g: Graph,
+    outputs: [Node],
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    for node in outputs { let _ = g.step(node)? }
+    let plan = compile_plan_for_outputs(g, outputs)?
+    let pool_sched = build_fused_pool_schedule_for(g, plan, outputs, false)
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    let cache: PoolCache = match move g.pool_cache.take() {
+        .Some(c) => move c
+        .None => new_pool_cache()
+    }
+    let results: Vec<Tensor> = Vec.with_capacity(outputs.len())
+    let outcome = try {
+        install_folded_consts(mut g.values.view_of_mut(), plan.folded_consts.view_of())
+        prepare_pool_cache(mut cache, g.steps, pool_sched.pool_capacities, false)
+        let n_instrs = plan.instrs.len()
+        let outs: [u64; 10] = [0u64; 10]
+        for k in 0..n_instrs {
+            let instr = plan.instrs[k]
+            let oc = collect_instr_writes(instr, mut outs)
+            acquire_pool_outputs_into_g(mut g, mut cache, pool_sched.slot_to_pool.view_of(), outs, oc)?
+            if instr is .Extended { step_slot } {
+                exec_extended_step_parallel(mut g, step_slot, w)?
+            } else {
+                let steps_view = g.steps.view_of()
+                let chains = plan.elem_chains.view_of()
+                let r64 = g.rng_u64_by_slot.view_of()
+                let _ = exec_instr_parallel_s(instr, steps_view, chains, r64, mut g.values.view_of_mut(), w)?
+            }
+        }
+        for node in outputs {
+            let resolved = if node.slot < plan.slot_alias.len() {
+                plan.slot_alias[node.slot]
+            } else {
+                node.slot
+            }
+            results.push(value_at_slot(g.values, resolved)?.to_owned())
+        }
+    }
+    recycle_g_values_pool(mut g, mut cache)
+    g.pool_cache = .Some(move cache)
+    g.ready = 0
+    outcome?
+    results
+}
+
+/// Executes one training step combining fused CPU execution, lifetime-based buffer pooling,
+/// multi-threaded intra-op parallelism, and atomic `NonFinite` rollback.
+pub fn Graph.train_step_pooled_parallel(mut g: Graph) -> f32 needs { std.tasks.Tasks } fails { Error } {
+    let loss = g.objective()?
+    for u in g.updates {
+        let _ = g.step(u.target)?
+        let _ = g.step(u.source)?
+    }
+    g.ready = 0
+    ensure_fused_pool(mut g)?
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    let cache: PoolCache = match move g.pool_cache.take() {
+        .Some(c) => move c
+        .None => new_pool_cache()
+    }
+    let result_val: f32 = 0.0
+    let outcome = try {
+        install_folded_consts(mut g.values.view_of_mut(), g.train_plan.folded_consts.view_of())
+        prepare_pool_cache(mut cache, g.steps, g.train_plan.pool_sched.pool_capacities, false)
+        let n_instrs = g.train_plan.instrs.len()
+        let all_updates_finite = true
+        let outs: [u64; 10] = [0u64; 10]
+        let s2p = g.train_plan.pool_sched.slot_to_pool.clone()
+        for k in 0..n_instrs {
+            let instr = g.train_plan.instrs[k]
+            let oc = collect_instr_writes(instr, mut outs)
+            acquire_pool_outputs_into_g(mut g, mut cache, s2p.view_of(), outs, oc)?
+            if instr is .Extended { step_slot } {
+                exec_extended_step_parallel(mut g, step_slot, w)?
+            } else {
+                let steps_view = g.steps.view_of()
+                let chains = g.train_plan.elem_chains.view_of()
+                let r64 = g.rng_u64_by_slot.view_of()
+                if !exec_instr_parallel_s(instr, steps_view, chains, r64, mut g.values.view_of_mut(), w)? {
+                    all_updates_finite = false
+                }
+            }
+        }
+        let value = value_at(g.values, loss)?.item()?
+        if !value.is_finite() || !all_updates_finite { fail .NonFinite }
+        for slot in g.train_plan.unchecked_updates {
+            if !all_finite_simd(value_at_slot(g.values, slot)?.data()) { fail .NonFinite }
+        }
+        let leaf_srcs: Vec<Option<Tensor>> = Vec.with_capacity(g.updates.len())
+        for u in g.updates {
+            if is_leaf_like(g.steps[u.source.slot].op) {
+                leaf_srcs.push(.Some(value_at(g.values, u.source)?.to_owned()))
+            } else {
+                leaf_srcs.push(.None)
+            }
+        }
+        for ui in 0..g.updates.len() {
+            let u = g.updates[ui]
+            let dst = take_buf(mut g, u.target.slot)?
+            let cp_ok = try {
+                let src_data = if leaf_srcs[ui] is .Some(t) {
+                    t.data()
+                } else {
+                    value_at(g.values, u.source)?.data()
+                }
+                let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src_data)
+            }
+            g.values[u.target.slot] = .Some(move dst)
+            cp_ok?
+        }
+        result_val = value
+    }
+    recycle_g_values_pool(mut g, mut cache)
+    g.pool_cache = .Some(move cache)
+    g.ready = 0
+    outcome?
+    result_val
+}
+
 priv fn validate_train_plan(g: Graph, loss: Node, plan: MemoryPlan) fails { Error } {
     let n = g.steps.len()
     if plan.total_slots != n || plan.slot_to_pool.len() != n || plan.live_end.len() != n {
         fail .InvalidHyperparameter
     }
-    if !(g.steps[loss.slot].op is .Leaf) {
+    if !is_leaf_like(g.steps[loss.slot].op) {
         if plan.slot_to_pool[loss.slot].is_none() || plan.live_end[loss.slot] < n {
             fail .InvalidHyperparameter
         }
@@ -988,7 +1387,7 @@ priv fn validate_train_plan(g: Graph, loss: Node, plan: MemoryPlan) fails { Erro
     for u in g.updates {
         let _ = g.step(u.target)?
         let _ = g.step(u.source)?
-        if !(g.steps[u.source.slot].op is .Leaf) {
+        if !is_leaf_like(g.steps[u.source.slot].op) {
             if plan.slot_to_pool[u.source.slot].is_none() || plan.live_end[u.source.slot] < n {
                 fail .InvalidHyperparameter
             }
@@ -1029,7 +1428,7 @@ pub fn Graph.train_step_pooled_with(mut g: Graph, plan: MemoryPlan) -> f32 fails
     }
     let result_val: f32 = 0.0
     let outcome = try {
-        run_unfused_pooled_into_cache(g, plan, mut cache)?
+        run_unfused_pooled_into_cache(mut g, plan, mut cache)?
         let value = lookup_value(cache.live_slots, g.values, loss)?.item()?
         if !value.is_finite() { fail .NonFinite }
         for u in g.updates {
@@ -1037,7 +1436,8 @@ pub fn Graph.train_step_pooled_with(mut g: Graph, plan: MemoryPlan) -> f32 fails
                 fail .NonFinite
             }
         }
-        let leaf_srcs: Vec<Option<Tensor>> = Vec.filled(g.updates.len(), .None)
+        let leaf_srcs: Vec<Option<Tensor>> = Vec.with_capacity(g.updates.len())
+        for _ in 0..g.updates.len() { leaf_srcs.push(.None) }
         for ui in 0..g.updates.len() {
             let src_node = g.updates[ui].source
             if cache.live_slots[src_node.slot].is_none() {
@@ -1124,20 +1524,6 @@ priv fn remap_op(op: Op, start: u64, end: u64, remapped: [Option<Node>]) -> Op {
     remap_op_with(op) { n => remap_node(n, start, end, remapped) }
 }
 
-priv fn segment_has_external_interior_use_fast(
-    steps: [Step],
-    max_use: [u64],
-    start: u64,
-    end: u64,
-    output_slot: u64,
-) -> bool {
-    for s in start..end + 1 {
-        if s == output_slot || steps[s].op is .Leaf { continue }
-        if max_use[s] > end { return true }
-    }
-    false
-}
-
 priv fn find_segment_for_output(
     segments: [CheckpointSegment],
     output_slot: u64,
@@ -1160,35 +1546,133 @@ priv fn rematerialize_segment(
     mut g: Graph,
     start: u64,
     end: u64,
-) -> (u64, u64, Node) {
+) -> (u64, u64, Node, Vec<Option<Node>>) {
     let span = end - start + 1
     let remapped: Vec<Option<Node>> = Vec.filled(span, .None)
     let clone_start = g.steps.len()
     for orig in start..end + 1 {
         let orig_op = g.steps[orig].op
-        if orig_op is .Leaf {
+        if is_leaf_like(orig_op) {
             remapped[orig - start] = .Some(g.steps[orig].node)
             continue
         }
-        let new_op = remap_op(orig_op, start, end, remapped)
+        let new_op: Op = match orig_op {
+            .Cond(cid) => {
+                let c = g.cond_ops[cid].clone()
+                c.pred = remap_node(c.pred, start, end, remapped)
+                for ci in 0..c.captures.len() {
+                    c.captures[ci] = remap_node(c.captures[ci], start, end, remapped)
+                }
+                c.output_nodes.clear()
+                let ncid = g.cond_ops.len()
+                g.cond_ops.push(move c)
+                .Cond(ncid)
+            }
+            .WhileLoop(wid) => {
+                let w = g.while_ops[wid].clone()
+                for wi in 0..w.init.len() {
+                    w.init[wi] = remap_node(w.init[wi], start, end, remapped)
+                }
+                for ci in 0..w.captures.len() {
+                    w.captures[ci] = remap_node(w.captures[ci], start, end, remapped)
+                }
+                w.output_nodes.clear()
+                w.last_states.clear()
+                w.last_typed_states.clear()
+                w.last_checkpoints.clear()
+                w.last_iters = 0
+                let nwid = g.while_ops.len()
+                g.while_ops.push(move w)
+                .WhileLoop(nwid)
+            }
+            .Scan(sid) => {
+                let sc = g.scan_ops[sid].clone()
+                for ci in 0..sc.init_carries.len() {
+                    sc.init_carries[ci] = remap_node(sc.init_carries[ci], start, end, remapped)
+                }
+                for xi in 0..sc.xs_list.len() {
+                    sc.xs_list[xi] = remap_node(sc.xs_list[xi], start, end, remapped)
+                }
+                for ci in 0..sc.captures.len() {
+                    sc.captures[ci] = remap_node(sc.captures[ci], start, end, remapped)
+                }
+                sc.output_nodes.clear()
+                sc.last_carries.clear()
+                sc.last_typed_carries.clear()
+                sc.last_checkpoints.clear()
+                let nsid = g.scan_ops.len()
+                g.scan_ops.push(move sc)
+                .Scan(nsid)
+            }
+            .PagedAttn(pid) => {
+                let sp = g.paged_attn_ops[pid].clone()
+                sp.q = remap_node(sp.q, start, end, remapped)
+                sp.k_cache = remap_node(sp.k_cache, start, end, remapped)
+                sp.v_cache = remap_node(sp.v_cache, start, end, remapped)
+                sp.block_tables = remap_node(sp.block_tables, start, end, remapped)
+                sp.context_lens = remap_node(sp.context_lens, start, end, remapped)
+                let npid = g.paged_attn_ops.len()
+                g.paged_attn_ops.push(move sp)
+                .PagedAttn(npid)
+            }
+            .FlashAttnVarlen(fid) => {
+                let sp = g.flash_attn_varlen_ops[fid].clone()
+                sp.q = remap_node(sp.q, start, end, remapped)
+                sp.k = remap_node(sp.k, start, end, remapped)
+                sp.v = remap_node(sp.v, start, end, remapped)
+                sp.cu_seqlens_q = remap_node(sp.cu_seqlens_q, start, end, remapped)
+                sp.cu_seqlens_k = remap_node(sp.cu_seqlens_k, start, end, remapped)
+                let nfid = g.flash_attn_varlen_ops.len()
+                g.flash_attn_varlen_ops.push(move sp)
+                .FlashAttnVarlen(nfid)
+            }
+            .Custom(cid) => {
+                let sp = g.custom_ops[cid].clone()
+                for ci in 0..sp.inputs.len() {
+                    sp.inputs[ci] = remap_node(sp.inputs[ci], start, end, remapped)
+                }
+                let ncid = g.custom_ops.len()
+                g.custom_ops.push(move sp)
+                .Custom(ncid)
+            }
+            other => remap_op(other, start, end, remapped)
+        }
         let dims = g.steps[orig].shape.clone()
         let axes = g.steps[orig].axes.clone()
         let left = g.steps[orig].left_strides.clone()
         let right = g.steps[orig].right_strides.clone()
+        let dt = g.steps[orig].dtype
         let tracked = g.steps[orig].tracked
         let cloned = mapped(mut g, new_op, move dims, tracked, move left, move right)
         g.steps[cloned.slot].axes = move axes
+        g.steps[cloned.slot].dtype = dt
+        match new_op {
+            .AuxOutput(primary, _) => {
+                register_aux_node(mut g, primary, cloned)
+                match g.steps[primary.slot].op {
+                    .Cond(cid) => { g.cond_ops[cid].output_nodes.push(cloned) }
+                    .WhileLoop(wid) => { g.while_ops[wid].output_nodes.push(cloned) }
+                    .Scan(sid) => { g.scan_ops[sid].output_nodes.push(cloned) }
+                    _ => {}
+                }
+            }
+            .Cond(cid) => { g.cond_ops[cid].output_nodes.push(cloned) }
+            .WhileLoop(wid) => { g.while_ops[wid].output_nodes.push(cloned) }
+            .Scan(sid) => { g.scan_ops[sid].output_nodes.push(cloned) }
+            _ => {}
+        }
         remapped[orig - start] = .Some(cloned)
     }
     let clone_end = g.steps.len()
     let out_node = if remapped[end - start] is .Some(n) { n } else { g.steps[end].node }
-    (clone_start, clone_end, out_node)
+    (clone_start, clone_end, out_node, move remapped)
 }
 
 /// Appends the reverse pass for scalar `loss`, rematerializing any recorded
 /// `CheckpointSegment` subgraphs as the backward walk reaches each segment output.
-/// Original interior segment activations remain dead after their forward segment finishes,
-/// reducing live-range peak memory visible to `Graph.plan_memory` and `Graph.memory_stats`.
+/// Supports multi-exit / skip-connection segments (transferring downstream skip gradients
+/// into rematerialized interior nodes), preserves node `dtype`, remaps control-flow/extra-input
+/// sub-ops, handles `.AuxOutput`, and applies registered gradient hooks.
 pub fn Graph.backward_checkpointed(mut g: Graph, loss: Node) -> Gradients fails { Error } {
     if g.shape(loss)?.len() != 0 { fail .NotScalar }
     if !g.steps[loss.slot].tracked { fail .NoGradient }
@@ -1197,42 +1681,57 @@ pub fn Graph.backward_checkpointed(mut g: Graph, loss: Node) -> Gradients fails 
     let d = Gradients { entries: Vec.filled(n, .None) }
     d.entries[loss.slot] = .Some((loss, seed))
 
-    // Precompute last forward user per slot in O(N) so segment external-use checks are O(span).
-    let max_use = Vec.filled(n, 0u64)
-    for j in 0..n {
-        let (ins, arity) = op_input_slots(g.steps[j].op)
-        for k in 0..arity {
-            if ins[k] < n && j > max_use[ins[k]] { max_use[ins[k]] = j }
-        }
-    }
-
     for j in 0..n {
         let i = n - 1 - j
-        let .Some(pair) = d.entries[i] else { continue }
-        if find_segment_for_output(g.segments, i) is .Some(span) {
-            let seg_start = span.0
-            let seg_end = span.1
-            if !segment_has_external_interior_use_fast(g.steps, max_use, seg_start, seg_end, i) {
-                let (clone_start, clone_end, cloned_out) = rematerialize_segment(mut g, seg_start, seg_end)
+        if d.entries[i] is .Some(pair) {
+            let dy_eff = apply_grad_hooks(mut g, pair.0, pair.1)?
+            if dy_eff != pair.1 {
+                d.entries[i] = .Some((pair.0, dy_eff))
+            }
+            if find_segment_for_output(g.segments, i) is .Some(span) {
+                let seg_start = span.0
+                let seg_end = span.1
+                let (clone_start, clone_end, cloned_out, remapped) =
+                    rematerialize_segment(mut g, seg_start, seg_end)
                 if clone_end > clone_start {
                     if d.entries.len() < clone_end {
                         d.entries.reserve(clone_end - d.entries.len())
                         while d.entries.len() < clone_end { d.entries.push(.None) }
                     }
-                    d.entries[cloned_out.slot] = .Some((cloned_out, pair.1))
+                    d.entries[cloned_out.slot] = .Some((cloned_out, dy_eff))
+                    // Transfer any downstream skip-connection gradients & aux touches from
+                    // original interior slots onto their rematerialized clones.
+                    for orig in seg_start..seg_end {
+                        if remapped[orig - seg_start] is .Some(cn) && cn.slot != orig {
+                            if d.entries[orig] is .Some(skip_pair) {
+                                let skip_dy = apply_grad_hooks(mut g, skip_pair.0, skip_pair.1)?
+                                d.entries[cn.slot] = .Some((cn, skip_dy))
+                                d.entries[orig] = .None
+                            }
+                            if orig < d.aux_touched.len() && d.aux_touched[orig] {
+                                mark_aux_touched(mut d, cn.slot)
+                                d.aux_touched[orig] = false
+                            }
+                        }
+                    }
                     let count = clone_end - clone_start
                     for m in 0..count {
                         let k = clone_end - 1 - m
-                        let .Some(local_pair) = d.entries[k] else { continue }
                         let op = g.steps[k].op
-                        propagate(mut g, mut d, local_pair.0, local_pair.1, op)?
+                        if d.entries[k] is .Some(local_pair) {
+                            propagate(mut g, mut d, local_pair.0, local_pair.1, op)?
+                        } else if k < d.aux_touched.len() && d.aux_touched[k] {
+                            propagate_multi_no_primary(mut g, mut d, g.steps[k].node, op)?
+                        }
                     }
                     continue
                 }
             }
+            let op = g.steps[i].op
+            propagate(mut g, mut d, pair.0, dy_eff, op)?
+        } else if i < d.aux_touched.len() && d.aux_touched[i] {
+            propagate_multi_no_primary(mut g, mut d, g.steps[i].node, g.steps[i].op)?
         }
-        let op = g.steps[i].op
-        propagate(mut g, mut d, pair.0, pair.1, op)?
     }
     d.entries.truncate(n)
     d

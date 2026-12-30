@@ -1,4 +1,6 @@
-/// Define-by-run eager reverse-mode autograd (`Var`, `Tape`, `TapeGrads`) and op recording.
+/// Define-by-run eager autograd (`Var`, `Tape`, `TapeGrads`) with multi-dtype `TypedTensor`
+/// execution, automatic mixed precision (`Tape.autocast`), version-checked in-place mutations,
+/// tensor backward hooks, custom `TapeFunction`, and leak-free `no_grad` memory management.
 namespace heme
 
 priv const TP_INV_SQRT2: f32 = 0.7071067811865475
@@ -18,6 +20,12 @@ pub struct Var {
 /// Returns the zero-based tape slot index of `v`.
 pub fn Var.index(v: Var) -> u64 { v.slot }
 
+priv struct tp_CustomOp {
+    priv name: str
+    priv inputs: Vec<Var>
+    priv mode: CustomDiffMode
+}
+
 priv enum tp_Op {
     Leaf
     Unary(Var, Unary)
@@ -30,6 +38,8 @@ priv enum tp_Op {
     LogSoftmax(Var, u64)
     Unfold(Var, Window)
     Fold(Var, Window)
+    Unfold3d(Var, Window3d)
+    Fold3d(Var, Window3d)
     Select(Var, Var, Var)
     Gather(Var, IndexTensor, u64)
     ScatterAdd(Var, IndexTensor, Var, u64)
@@ -38,14 +48,39 @@ priv enum tp_Op {
     Slice { x: Var, axis: u64, start: u64, len: u64, stride: u64 }
     Concat(Vec<Var>, u64)
     Pad(Var, u64, u64, u64, PadMode)
+    Cast(Var, DType)
     RandUniform(Vec<u64>, f32, f32)
+    Linalg {
+        a: Var
+        b: Option<Var>
+        op: LinalgOp
+        aux_idx: u8
+        aux_tensors: Vec<Tensor>
+    }
+    Fft { x: Var, axis: u64, op: FftOp }
+    QuantizedMatmul { x: Var, qid: u64, transpose_w: bool }
+    SparseMatmul { sid: u64, dense: Var, transpose_s: bool }
+    Structured24Matmul { x: Var, s24id: u64, transpose_w: bool }
+    FlashAttnVarlen {
+        q: Var
+        k: Var
+        v: Var
+        cu_q: IndexTensor
+        cu_k: IndexTensor
+        scale: f32
+        causal: bool
+        sliding_window: u64
+    }
+    Custom(u64)
     Checkpoint(u64)
+    CheckpointMulti(u64, u64)
 }
 
 priv enum tp_RecipeStep {
     Unused
     Input(u64)
     Const(Tensor)
+    TypedConst(TypedTensor)
     RandUniform(Vec<u64>, f32, f32)
     Computed(tp_Op, Vec<u64>)
 }
@@ -54,7 +89,19 @@ priv struct tp_Checkpoint {
     priv inputs: Vec<Var>
     priv steps: Vec<tp_RecipeStep>
     priv out_slot: u64
+    priv out_slots: Vec<u64>
     priv children: Vec<tp_Checkpoint>
+}
+
+priv enum tp_InplaceOp {
+    Add(Var)
+    Sub(Var)
+    Mul(Var, Tensor)
+    Div(Var, Tensor)
+    Scale(f32)
+    Relu(Tensor)
+    Clamp(f32, f32, Tensor)
+    ZeroOut
 }
 
 priv struct tp_Entry {
@@ -62,14 +109,33 @@ priv struct tp_Entry {
     priv value: Tensor
     priv op: tp_Op
     priv requires_grad: bool
+    priv dtype: DType = .F32
+    priv typed: Option<TypedTensor> = .None
+    priv version: u64 = 0
+    priv saved_versions: Vec<(u64, u64)> = []
+    priv inplace_log: Vec<tp_InplaceOp> = []
+    priv retain_grad: bool = false
+    priv hooks: Vec<GradHook> = []
+    priv ephemeral: bool = false
 }
 
-/// Dynamic define-by-run reverse-mode autograd tape.
+/// Dynamic define-by-run reverse-mode autograd tape supporting multi-dtype tensors,
+/// automatic mixed precision (`autocast`), backward hooks, custom ops, in-place version
+/// checks, activation checkpointing, and leak-free `no_grad` execution.
 pub struct Tape {
     priv entries: Vec<tp_Entry>
     priv checkpoints: Vec<tp_Checkpoint>
     priv recording: bool
     priv tracing: bool
+    priv autocast_dtype: Option<DType> = .None
+    priv no_grad_depth: u64 = 0
+    priv no_grad_written: Vec<u64> = []
+    priv free_no_grad_slots: Vec<u64> = []
+    priv custom_ops: Vec<tp_CustomOp> = []
+    priv quant_weights: Vec<QuantizedTensor> = []
+    priv ext_quant_weights: Vec<ExtQuantWeight> = []
+    priv sparse_weights: Vec<CsrWeightEntry> = []
+    priv s24_weights: Vec<Structured24Tensor> = []
 }
 
 /// Reverse-mode gradients produced by `Tape.backward` or `Tape.vjp`.
@@ -78,7 +144,8 @@ pub struct TapeGrads {
 }
 
 /// Returns a cloned gradient tensor for `v`, failing `.ForeignNode` if `v` belongs
-/// to another tape or `.NoGradient` if `v` did not contribute to the differentiated output.
+/// to another tape or `.NoGradient` if `v` did not contribute to the differentiated output
+/// (or was a dead non-leaf intermediate without `Tape.retain_grad`).
 pub fn TapeGrads.get(grads: TapeGrads, v: Var) -> Tensor fails { Error } {
     if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
         if pair.0 != v { fail .ForeignNode }
@@ -94,7 +161,16 @@ pub fn TapeGrads.has(grads: TapeGrads, v: Var) -> bool {
         && pair.0 == v
 }
 
-// --- Core tape lifecycle and variable creation ---
+/// Returns the number of gradient tensors currently retained in `grads`.
+pub fn TapeGrads.stored_count(grads: TapeGrads) -> u64 {
+    let count: u64 = 0
+    for e in grads.entries {
+        if e.is_some() { count += 1 }
+    }
+    count
+}
+
+// --- Core tape lifecycle, multi-dtype helpers, and leak-free no_grad management ---
 
 /// Creates an empty eager autograd tape with recording enabled.
 pub fn Tape.new() -> Tape {
@@ -106,28 +182,191 @@ priv fn tp_entry(t: Tape, v: Var) -> view tp_Entry from { t } fails { Error } {
     t.entries[v.slot]
 }
 
+priv fn tp_read_typed(t: Tape, v: Var) -> TypedTensor fails { Error } {
+    let e = tp_entry(t, v)?
+    if e.typed is .Some(tt) {
+        return TypedTensor {
+            dims: tt.dims.clone(),
+            dtype: tt.dtype,
+            bytes: tt.bytes.clone(),
+        }
+    }
+    TypedTensor.from_tensor(e.value, e.dtype)
+}
+
+priv fn tp_push_full(
+    mut t: Tape,
+    move value: Tensor,
+    move op: tp_Op,
+    requires_grad: bool,
+    dtype: DType,
+    move typed: Option<TypedTensor>,
+    move saved_versions: Vec<(u64, u64)>,
+) -> Var {
+    let is_ephem = !t.recording && !t.tracing && t.no_grad_depth > 0
+    let recorded_op = if requires_grad || (t.tracing && t.recording) {
+        move op
+    } else {
+        tp_Op.Leaf
+    }
+    let recorded_sv = if requires_grad { move saved_versions } else { [] }
+
+    if is_ephem {
+        if t.free_no_grad_slots.try_pop() is .Some(slot) && slot < t.entries.len() {
+            let var = Var { slot, id: std.sync.next_unique_id() }
+            t.entries[slot] = tp_Entry {
+                var,
+                value,
+                op: .Leaf,
+                requires_grad: false,
+                dtype,
+                typed,
+                version: 0,
+                saved_versions: [],
+                retain_grad: false,
+                hooks: [],
+                ephemeral: true,
+            }
+            t.no_grad_written.push(slot)
+            return var
+        }
+    }
+
+    let slot = t.entries.len()
+    let var = Var { slot, id: std.sync.next_unique_id() }
+    t.entries.push(tp_Entry {
+        var,
+        value,
+        op: move recorded_op,
+        requires_grad,
+        dtype,
+        typed,
+        version: 0,
+        saved_versions: move recorded_sv,
+        retain_grad: false,
+        hooks: [],
+        ephemeral: is_ephem,
+    })
+    if is_ephem { t.no_grad_written.push(slot) }
+    var
+}
+
 priv fn tp_push(
     mut t: Tape,
     move value: Tensor,
     move op: tp_Op,
     requires_grad: bool,
 ) -> Var {
-    let slot = t.entries.len()
-    let var = Var { slot, id: std.sync.next_unique_id() }
-    let recorded_op = if requires_grad || (t.tracing && t.recording) {
-        move op
+    tp_push_full(mut t, move value, move op, requires_grad, .F32, .None, [])
+}
+
+priv fn tp_push_saved(
+    mut t: Tape,
+    move value: Tensor,
+    move op: tp_Op,
+    requires_grad: bool,
+    saved_inputs: [Var],
+) -> Var {
+    let sv: Vec<(u64, u64)> = if requires_grad {
+        let v: Vec<(u64, u64)> = Vec.with_capacity(saved_inputs.len())
+        for inp in saved_inputs {
+            v.push((inp.slot, t.entries[inp.slot].version))
+        }
+        move v
     } else {
-        tp_Op.Leaf
+        []
     }
-    t.entries.push(tp_Entry { var, value, op: move recorded_op, requires_grad })
-    var
+    tp_push_full(mut t, move value, move op, requires_grad, .F32, .None, move sv)
 }
 
-priv fn tp_set_recording(mut t: Tape, enabled: bool) {
-    t.recording = enabled
+priv fn tp_push_typed(
+    mut t: Tape,
+    move tt: TypedTensor,
+    move op: tp_Op,
+    requires_grad: bool,
+    saved_inputs: [Var],
+) -> Var fails { Error } {
+    let dt = tt.dtype
+    let shadow = sd_typed_to_tensor(tt)?
+    let stored_tt: Option<TypedTensor> = if dt == .F32 { .None } else { .Some(move tt) }
+    let sv: Vec<(u64, u64)> = if requires_grad {
+        let v: Vec<(u64, u64)> = Vec.with_capacity(saved_inputs.len())
+        for inp in saved_inputs {
+            v.push((inp.slot, t.entries[inp.slot].version))
+        }
+        move v
+    } else {
+        []
+    }
+    tp_push_full(mut t, move shadow, move op, requires_grad, dt, move stored_tt, move sv)
 }
 
-/// Creates a differentiable leaf variable (`requires_grad = true`).
+priv fn tp_free_slot(mut t: Tape, slot: u64) {
+    if slot >= t.entries.len() { return }
+    let e = t.entries[slot]
+    if e.var.id == 0 { return }
+    t.entries[slot] = tp_Entry {
+        var: Var { slot, id: 0 },
+        value: Tensor { dims: [], values: [] },
+        op: .Leaf,
+        requires_grad: false,
+        dtype: .F32,
+        typed: .None,
+        version: 0,
+        saved_versions: [],
+        retain_grad: false,
+        hooks: [],
+        ephemeral: true,
+    }
+    t.free_no_grad_slots.push(slot)
+}
+
+priv fn tp_trim_trailing_dead(mut t: Tape) {
+    let trimmed = false
+    while !t.entries.is_empty() && t.entries[t.entries.len() - 1].var.id == 0 {
+        let _ = t.entries.try_pop()
+        trimmed = true
+    }
+    if trimmed {
+        let limit = t.entries.len()
+        let kept: Vec<u64> = []
+        for s in t.free_no_grad_slots {
+            if s < limit { kept.push(s) }
+        }
+        t.free_no_grad_slots = move kept
+    }
+}
+
+priv fn tp_exit_no_grad(mut t: Tape, prev_recording: bool, keep_last: bool) {
+    t.recording = prev_recording
+    if t.no_grad_depth > 0 { t.no_grad_depth -= 1 }
+    if t.no_grad_depth == 0 && !t.tracing {
+        let written = std.mem.take(mut t.no_grad_written)
+        if !written.is_empty() {
+            let keep_slot: Option<u64> = if keep_last {
+                .Some(written[written.len() - 1])
+            } else {
+                .None
+            }
+            for s in written {
+                let should_keep = if keep_slot is .Some(ks) { s == ks } else { false }
+                if !should_keep && s < t.entries.len() && t.entries[s].ephemeral {
+                    tp_free_slot(mut t, s)
+                }
+            }
+            if keep_slot is .Some(ks) && ks < t.entries.len() {
+                t.entries[ks].ephemeral = false
+            }
+            tp_trim_trailing_dead(mut t)
+        }
+    }
+}
+
+priv fn tp_set_autocast(mut t: Tape, prev: Option<DType>) {
+    t.autocast_dtype = prev
+}
+
+/// Creates a differentiable `F32` leaf variable (`requires_grad = true`).
 pub fn Tape.var(mut t: Tape, value: Tensor) -> Var {
     tp_push(mut t, value.clone(), .Leaf, true)
 }
@@ -139,7 +378,7 @@ pub fn Tape.vars(mut t: Tape, values: [Tensor]) -> Vec<Var> {
     out
 }
 
-/// Creates a non-differentiable constant leaf variable (`requires_grad = false`).
+/// Creates a non-differentiable `F32` constant leaf variable (`requires_grad = false`).
 pub fn Tape.const_var(mut t: Tape, value: Tensor) -> Var {
     tp_push(mut t, value.clone(), .Leaf, false)
 }
@@ -149,16 +388,170 @@ pub fn Tape.scalar(mut t: Tape, value: f32) -> Var {
     tp_push(mut t, Tensor.scalar(value), .Leaf, false)
 }
 
-/// Runs `body` with tape recording temporarily disabled, always restoring the
-/// prior recording state even if `body` fails. Nested calls compose cleanly.
+/// Creates a multi-dtype leaf variable (`requires_grad = true` for floating dtypes,
+/// `false` for integer/boolean dtypes), preserving native `TypedTensor` storage.
+pub fn Tape.typed_var(mut t: Tape, move value: TypedTensor) -> Var fails { Error } {
+    let req = value.dtype.is_floating()
+    tp_push_typed(mut t, move value, .Leaf, req, [])?
+}
+
+/// Creates a non-differentiable multi-dtype constant leaf variable.
+pub fn Tape.typed_const(mut t: Tape, move value: TypedTensor) -> Var fails { Error } {
+    tp_push_typed(mut t, move value, .Leaf, false, [])?
+}
+
+/// Creates an untracked `I64` index leaf variable preserving exact 64-bit integers.
+pub fn Tape.i64_var(mut t: Tape, value: IndexTensor) -> Var fails { Error } {
+    let tt = TypedTensor.from_i64(value.shape(), value.data())?
+    tp_push_typed(mut t, move tt, .Leaf, false, [])?
+}
+
+/// Creates an untracked `I64` constant leaf variable.
+pub fn Tape.i64_const(mut t: Tape, value: IndexTensor) -> Var fails { Error } {
+    t.i64_var(value)?
+}
+
+/// Creates an untracked `Bool` leaf variable.
+pub fn Tape.bool_var(mut t: Tape, shape: [u64], values: [bool]) -> Var fails { Error } {
+    let tt = TypedTensor.from_bool(shape, values)?
+    tp_push_typed(mut t, move tt, .Leaf, false, [])?
+}
+
+/// Returns the native `DType` of `v`.
+pub fn Tape.dtype(t: Tape, v: Var) -> DType fails { Error } {
+    tp_entry(t, v)?.dtype
+}
+
+/// Returns a cloned native `TypedTensor` holding the exact typed value of `v`.
+pub fn Tape.typed_value(t: Tape, v: Var) -> TypedTensor fails { Error } {
+    tp_read_typed(t, v)?
+}
+
+/// Reads an integer/numeric variable as an `IndexTensor` without `f32` precision loss.
+pub fn Tape.i64_value(t: Tape, v: Var) -> IndexTensor fails { Error } {
+    let tt = tp_read_typed(t, v)?
+    IndexTensor.from_vec(tt.shape(), tt.to_i64_vec())?
+}
+
+/// Casts `x` to `dtype`. Floating-to-floating casts propagate gradients via straight-through
+/// estimator (identity VJP/JVP); integer/boolean casts stop gradients.
+pub fn Tape.cast(mut t: Tape, x: Var, dtype: DType) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let src_dt = ex.dtype
+    let req = t.recording && ex.requires_grad && src_dt.is_floating() && dtype.is_floating()
+    let src_tt = tp_read_typed(t, x)?
+    let dst_tt = src_tt.cast(dtype)
+    tp_push_typed(mut t, move dst_tt, .Cast(x, dtype), req, [])?
+}
+
+/// Runs `body` with tape recording disabled, freeing all intermediate ephemeral tensors
+/// created during the block upon exiting the outermost `no_grad` (preserving only the final
+/// produced `Var` so `no_grad<Var>` works without leaking intermediates).
 pub fn Tape.no_grad<T>(
     mut t: Tape,
     body: (mut Tape) -> T fails E,
 ) -> T fails E {
     let prev = t.recording
     t.recording = false
-    defer tp_set_recording(mut t, prev)
+    t.no_grad_depth += 1
+    defer tp_exit_no_grad(mut t, prev, true)
     body(mut t)?
+}
+
+/// Runs `body` with tape recording disabled and frees EVERY ephemeral tensor created inside
+/// `body` on exit (ideal when `body` returns a `Tensor`, `f32`, or `()`).
+pub fn Tape.no_grad_eval<T>(
+    mut t: Tape,
+    body: (mut Tape) -> T fails E,
+) -> T fails E {
+    let prev = t.recording
+    t.recording = false
+    t.no_grad_depth += 1
+    defer tp_exit_no_grad(mut t, prev, false)
+    body(mut t)?
+}
+
+priv fn tp_exit_no_grad_many(mut t: Tape, prev: bool, kept_slots: [u64]) {
+    t.recording = prev
+    if t.no_grad_depth > 0 { t.no_grad_depth -= 1 }
+    if t.no_grad_depth == 0 && !t.tracing {
+        let keep_set: Set<u64> = Set.new()
+        for s in kept_slots { let _ = keep_set.insert(s) }
+        let written = std.mem.take(mut t.no_grad_written)
+        for s in written {
+            if keep_set.contains(s) {
+                if s < t.entries.len() { t.entries[s].ephemeral = false }
+            } else if s < t.entries.len() && t.entries[s].ephemeral {
+                tp_free_slot(mut t, s)
+            }
+        }
+        tp_trim_trailing_dead(mut t)
+    }
+}
+
+/// Runs `body` under `no_grad` returning multiple `Var`s, retaining ONLY those returned `Var`s
+/// and freeing every other intermediate tensor created inside `body`.
+pub fn Tape.no_grad_vars(
+    mut t: Tape,
+    body: (mut Tape) -> Vec<Var> fails E,
+) -> Vec<Var> fails E {
+    let prev = t.recording
+    t.recording = false
+    t.no_grad_depth += 1
+    let kept_slots: Vec<u64> = []
+    defer tp_exit_no_grad_many(mut t, prev, kept_slots.view_of())
+    let vars = body(mut t)?
+    for kv in vars { kept_slots.push(kv.slot) }
+    vars
+}
+
+/// Explicitly releases a non-required variable's tensor buffer from `t` to reclaim memory.
+pub fn Tape.release(mut t: Tape, v: Var) fails { Error } {
+    let _ = tp_entry(t, v)?
+    tp_free_slot(mut t, v.slot)
+    tp_trim_trailing_dead(mut t)
+}
+
+/// Runs `body` under automatic mixed precision (`dtype` must be floating-point, e.g. `.F16`
+/// or `.BF16`). Matrix multiplications (`matmul`, `linear`, `conv*`, `attention`) automatically
+/// downcast inputs to `dtype` with STE gradients while reductions, norms, softmax, and losses
+/// upcast to `.F32` for numerical stability.
+pub fn Tape.autocast<T>(
+    mut t: Tape,
+    dtype: DType,
+    body: (mut Tape) -> T fails E,
+) -> T fails { Error, E } {
+    if !dtype.is_floating() { fail .UnsupportedDType }
+    let prev = t.autocast_dtype
+    t.autocast_dtype = .Some(dtype)
+    defer tp_set_autocast(mut t, prev)
+    body(mut t)?
+}
+
+/// Returns the active `Tape.autocast` dtype (`.None` when autocast is disabled).
+pub fn Tape.autocast_dtype(t: Tape) -> Option<DType> { t.autocast_dtype }
+
+/// Marks non-leaf variable `v` to retain its gradient in `TapeGrads` after `Tape.vjp`/`backward`.
+pub fn Tape.retain_grad(mut t: Tape, v: Var) fails { Error } {
+    let _ = tp_entry(t, v)?
+    t.entries[v.slot].retain_grad = true
+}
+
+/// Registers a backward gradient hook (`GradHook`) on variable `v`.
+pub fn Tape.register_hook(mut t: Tape, v: Var, move hook: GradHook) fails { Error } {
+    let _ = tp_entry(t, v)?
+    t.entries[v.slot].hooks.push(move hook)
+}
+
+/// Clears all registered backward hooks on variable `v`.
+pub fn Tape.clear_hooks(mut t: Tape, v: Var) fails { Error } {
+    let _ = tp_entry(t, v)?
+    t.entries[v.slot].hooks.clear()
+}
+
+/// Returns the current in-place mutation version counter of `v` (starts at `0`).
+pub fn Tape.version(t: Tape, v: Var) -> u64 fails { Error } {
+    tp_entry(t, v)?.version
 }
 
 /// Returns `true` when operations on `t` are currently recording backward edges.
@@ -184,27 +577,77 @@ pub fn Tape.requires_grad(t: Tape, v: Var) -> bool fails { Error } {
     tp_entry(t, v)?.requires_grad && !t.tracing
 }
 
-/// Creates a new untracked leaf variable sharing `v`'s current tensor value,
+/// Creates a new untracked leaf variable sharing `v`'s current value and dtype,
 /// cutting the gradient path cleanly.
 pub fn Tape.detach(mut t: Tape, v: Var) -> Var fails { Error } {
-    let val = tp_entry(t, v)?.value.clone()
+    let e = tp_entry(t, v)?
+    let dt = e.dtype
+    if dt != .F32 {
+        let tt = tp_read_typed(t, v)?
+        return tp_push_typed(mut t, move tt, .Leaf, false, [])?
+    }
+    let val = e.value.clone()
     tp_push(mut t, move val, .Leaf, false)
 }
 
-/// Returns the number of variable entries currently held by `t`.
+/// Returns the number of entry slots currently allocated on `t`.
 pub fn Tape.len(t: Tape) -> u64 { t.entries.len() }
 
-/// Clears all recorded entries on `t` while keeping its current recording flag.
+/// Returns the number of live (non-freed) variable entries currently held by `t`.
+pub fn Tape.active_len(t: Tape) -> u64 {
+    let c: u64 = 0
+    for e in t.entries {
+        if e.var.id != 0 { c += 1 }
+    }
+    c
+}
+
+/// Clears all recorded entries, checkpoints, and side tables on `t` while keeping its current recording flag.
 pub fn Tape.clear(mut t: Tape) {
     t.entries.clear()
     t.checkpoints.clear()
+    t.no_grad_written.clear()
+    t.free_no_grad_slots.clear()
+    t.custom_ops.clear()
+    t.quant_weights.clear()
+    t.ext_quant_weights.clear()
+    t.sparse_weights.clear()
+    t.s24_weights.clear()
 }
 
-// --- Arithmetic, broadcasts, comparisons, and activations ---
+// Helper: upcast F16/BF16/F8 to F32 when autocast is active (for numerically sensitive ops).
+priv fn tp_autocast_f32_if_active(mut t: Tape, x: Var) -> Var fails { Error } {
+    if t.autocast_dtype.is_some() {
+        let dt = tp_entry(t, x)?.dtype
+        if dt is .F16 | .BF16 | .F8E4M3 | .F8E5M2 {
+            return t.cast(x, .F32)?
+        }
+    }
+    x
+}
 
-/// Applies a primitive elementwise unary operation eagerly.
+// --- Arithmetic, broadcasts, comparisons, and activations (with native multi-dtype support) ---
+
+priv fn tp_unary_needs_saved_x(op: Unary) -> bool {
+    !(op is .Neg | .Positive | .Sign | .Floor | .Ceil | .Round)
+}
+
+/// Applies a primitive elementwise unary operation eagerly, preserving native `dtype`.
 pub fn Tape.unary(mut t: Tape, x: Var, op: Unary) -> Var fails { Error } {
     let entry = tp_entry(t, x)?
+    let dt = entry.dtype
+    let tracked = t.recording && entry.requires_grad
+    if dt != .F32 {
+        let src_tt = tp_read_typed(t, x)?
+        let out_tt = tp_eval_typed_unary(src_tt, op)?
+        let out_tracked = tracked && out_tt.dtype.is_floating()
+        let saved: [Var; 1] = [x]
+        return if tp_unary_needs_saved_x(op) {
+            tp_push_typed(mut t, move out_tt, .Unary(x, op), out_tracked, saved)?
+        } else {
+            tp_push_typed(mut t, move out_tt, .Unary(x, op), out_tracked, [])?
+        }
+    }
     let out = if op is .Silu {
         let vals = Vec.filled(entry.value.numel(), 0.0f32)
         silu_unary_fast(entry.value.data(), mut vals.view_of_mut())
@@ -212,14 +655,40 @@ pub fn Tape.unary(mut t: Tape, x: Var, op: Unary) -> Var fails { Error } {
     } else {
         entry.value.unary(op)
     }
-    let tracked = t.recording && entry.requires_grad
-    tp_push(mut t, move out, .Unary(x, op), tracked)
+    if tp_unary_needs_saved_x(op) {
+        tp_push_saved(mut t, move out, .Unary(x, op), tracked, [x])
+    } else {
+        tp_push(mut t, move out, .Unary(x, op), tracked)
+    }
 }
 
-/// Applies a primitive broadcasting elementwise binary operation eagerly.
+priv fn tp_binary_needs_saved(op: Binary) -> bool {
+    op is .Mul | .Div | .Pow | .Min | .Max
+}
+
+/// Applies a primitive broadcasting elementwise binary operation eagerly, preserving native multi-dtype compute.
 pub fn Tape.binary(mut t: Tape, x: Var, y: Var, op: Binary) -> Var fails { Error } {
     let ex = tp_entry(t, x)?
     let ey = tp_entry(t, y)?
+    let dx = ex.dtype
+    let dy = ey.dtype
+    let is_cmp = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+    let tracked = if is_cmp {
+        false
+    } else {
+        t.recording && (ex.requires_grad || ey.requires_grad)
+    }
+    if dx != .F32 || dy != .F32 {
+        let tx = tp_read_typed(t, x)?
+        let ty = tp_read_typed(t, y)?
+        let out_tt = tp_eval_typed_binary(tx, ty, op)?
+        let out_tracked = tracked && out_tt.dtype.is_floating()
+        return if tp_binary_needs_saved(op) {
+            tp_push_typed(mut t, move out_tt, .Binary(x, y, op), out_tracked, [x, y])?
+        } else {
+            tp_push_typed(mut t, move out_tt, .Binary(x, y, op), out_tracked, [])?
+        }
+    }
     let sx = ex.value.shape()
     let sy = ey.value.shape()
     let out = if sx.eq(sy) {
@@ -241,12 +710,11 @@ pub fn Tape.binary(mut t: Tape, x: Var, y: Var, op: Binary) -> Var fails { Error
     } else {
         ex.value.binary(ey.value, op)?
     }
-    let tracked = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
-        false
+    if tp_binary_needs_saved(op) {
+        tp_push_saved(mut t, move out, .Binary(x, y, op), tracked, [x, y])
     } else {
-        t.recording && (ex.requires_grad || ey.requires_grad)
+        tp_push(mut t, move out, .Binary(x, y, op), tracked)
     }
-    tp_push(mut t, move out, .Binary(x, y, op), tracked)
 }
 
 /// Eagerly adds `x` and `y` elementwise with NumPy-style broadcasting.
@@ -327,7 +795,7 @@ pub fn Tape.clamp(mut t: Tape, x: Var, lo: f32, hi: f32) -> Var fails { Error } 
 }
 
 /// Elementwise ternary selection: picks `a` where `cond != 0.0`, else `b`.
-/// Broadcasts `cond`, `a`, and `b` to their common shape.
+/// Broadcasts `cond`, `a`, and `b` to their common shape, preserving native non-`F32` dtypes.
 pub fn Tape.select(mut t: Tape, cond: Var, a: Var, b: Var) -> Var fails { Error } {
     let cs = tp_entry(t, cond)?.value.shape().to_vec()
     let as_ = tp_entry(t, a)?.value.shape().to_vec()
@@ -341,9 +809,26 @@ pub fn Tape.select(mut t: Tape, cond: Var, a: Var, b: Var) -> Var fails { Error 
     let ec = tp_entry(t, cb)?
     let ea = tp_entry(t, ab)?
     let eb = tp_entry(t, bb)?
-    let out = ec.value.select(ea.value, eb.value)?
     let tracked = t.recording && (ea.requires_grad || eb.requires_grad)
-    tp_push(mut t, move out, .Select(cb, ab, bb), tracked)
+    if ea.dtype != .F32 || eb.dtype != .F32 || ec.dtype != .F32 {
+        let out_dt: DType = if ea.dtype == eb.dtype { ea.dtype } else { graph_promote_dtype(ea.dtype, eb.dtype) }
+        let c_bool = tp_read_typed(t, cb)?.to_bool_vec()
+        let att = tp_read_typed(t, ab)?.cast(out_dt)
+        let btt = tp_read_typed(t, bb)?.cast(out_dt)
+        let esz = out_dt.byte_size()
+        let out_bytes = Vec.filled(c_bool.len() * esz, 0u8)
+        for i in 0..c_bool.len() {
+            if c_bool[i] {
+                typed_elem_copy(att.bytes.view_of(), i, mut out_bytes.view_of_mut(), i, esz)
+            } else {
+                typed_elem_copy(btt.bytes.view_of(), i, mut out_bytes.view_of_mut(), i, esz)
+            }
+        }
+        let out_tt = TypedTensor { dims: dims.clone(), dtype: out_dt, bytes: out_bytes }
+        return tp_push_typed(mut t, move out_tt, .Select(cb, ab, bb), tracked && out_dt.is_floating(), [cb])?
+    }
+    let out = ec.value.select(ea.value, eb.value)?
+    tp_push_saved(mut t, move out, .Select(cb, ab, bb), tracked, [cb])
 }
 
 /// Leaky ReLU activation: `x` for `x > 0`, `negative_slope * x` otherwise.
@@ -356,7 +841,6 @@ pub fn Tape.leaky_relu(mut t: Tape, x: Var, negative_slope: f32) -> Var fails { 
 }
 
 /// Exponential linear unit: `x` for `x > 0`, `alpha * (exp(x) - 1)` otherwise.
-/// Masks the `exp` argument to `<= 0` so large positive inputs never overflow during backward.
 pub fn Tape.elu(mut t: Tape, x: Var, alpha: f32) -> Var fails { Error } {
     if !alpha.is_finite() || alpha < 0.0 { fail .InvalidHyperparameter }
     let zero = t.scalar(0.0)
@@ -383,8 +867,7 @@ pub fn Tape.hardswish(mut t: Tape, x: Var) -> Var fails { Error } {
     t.mul(x, gate)?
 }
 
-/// Hendrycks-Gimpel tanh approximation to GELU:
-/// `0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))`.
+/// Hendrycks-Gimpel tanh approximation to GELU.
 pub fn Tape.gelu_tanh(mut t: Tape, x: Var) -> Var fails { Error } {
     let x2 = t.square(x)?
     let x3 = t.mul(x2, x)?
@@ -415,13 +898,29 @@ pub fn Tape.activation(mut t: Tape, x: Var, act: Activation) -> Var fails { Erro
 
 // --- Matrix products and layout transforms ---
 
-/// Batched matrix product `[..., m, k] @ [..., k, n]` with 1D vector and batch broadcasting.
-pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
+/// Batched matrix product `[..., m, k] @ [..., k, n]` with 1D vector/batch broadcasting,
+/// native multi-dtype `TypedTensor` compute, and automatic `Tape.autocast` downcasting.
+pub fn Tape.matmul(mut t: Tape, x_in: Var, y_in: Var) -> Var fails { Error } {
+    let x = x_in
+    let y = y_in
+    if t.autocast_dtype is .Some(ac_dt) && ac_dt != .F32 {
+        let dx0 = tp_entry(t, x)?.dtype
+        let dy0 = tp_entry(t, y)?.dtype
+        if dx0.is_floating() && dx0 != ac_dt { x = t.cast(x, ac_dt)? }
+        if dy0.is_floating() && dy0 != ac_dt { y = t.cast(y, ac_dt)? }
+    }
     let ex0 = tp_entry(t, x)?
     let ey0 = tp_entry(t, y)?
+    if ex0.dtype != .F32 || ey0.dtype != .F32 {
+        let out_dt = graph_promote_dtype(ex0.dtype, ey0.dtype)
+        let tracked = t.recording && (ex0.requires_grad || ey0.requires_grad) && out_dt.is_floating()
+        let tx = tp_read_typed(t, x)?.cast(out_dt)
+        let ty = tp_read_typed(t, y)?.cast(out_dt)
+        let out_tt = typed_matmul(tx, ty)?
+        return tp_push_typed(mut t, move out_tt, .Matmul(x, y), tracked, [x, y])?
+    }
     let sx0 = ex0.value.shape()
     let sy0 = ey0.value.shape()
-    // Fast direct 2D path (zero layout Vec allocs, direct AVX2 sgemm without blas.Blas dispatch).
     if sx0.len() == 2 && sy0.len() == 2 {
         let m = sx0[0]
         let k = sx0[1]
@@ -431,9 +930,8 @@ pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
         let vals = Vec.filled(mn, 0.0f32)
         sgemm_direct(.NoTrans, .NoTrans, m, n, k, ex0.value.data(), ey0.value.data(), mut vals.view_of_mut())
         let tracked = t.recording && (ex0.requires_grad || ey0.requires_grad)
-        return tp_push(mut t, Tensor { dims: [m, n], values: vals }, .Matmul(x, y), tracked)
+        return tp_push_saved(mut t, Tensor { dims: [m, n], values: vals }, .Matmul(x, y), tracked, [x, y])
     }
-    // Fast direct shared-right batched Linear path: [..., m, k] @ [k, n].
     if sx0.len() > 2 && sy0.len() == 2 {
         let rx = sx0.len()
         let k = sx0[rx - 1]
@@ -446,7 +944,7 @@ pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
         let vals = Vec.filled(total, 0.0f32)
         sgemm_direct(.NoTrans, .NoTrans, total_m, n, k, ex0.value.data(), ey0.value.data(), mut vals.view_of_mut())
         let tracked = t.recording && (ex0.requires_grad || ey0.requires_grad)
-        return tp_push(mut t, Tensor { dims: move out_dims, values: vals }, .Matmul(x, y), tracked)
+        return tp_push_saved(mut t, Tensor { dims: move out_dims, values: vals }, .Matmul(x, y), tracked, [x, y])
     }
     let sx = sx0.to_vec()
     let sy = sy0.to_vec()
@@ -457,7 +955,7 @@ pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
         let ey = tp_entry(t, y)?
         let out = ex.value.matmul(ey.value)?
         let tracked = t.recording && (ex.requires_grad || ey.requires_grad)
-        return tp_push(mut t, move out, .Matmul(x, y), tracked)
+        return tp_push_saved(mut t, move out, .Matmul(x, y), tracked, [x, y])
     }
     let lhs = if p.left_vector { t.reshape(x, [1, p.inner])? } else { x }
     let rhs = if p.right_vector { t.reshape(y, [p.inner, 1])? } else { y }
@@ -465,31 +963,49 @@ pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
     let ey = tp_entry(t, rhs)?
     let prod_val = ex.value.matmul(ey.value)?
     let tracked = t.recording && (ex.requires_grad || ey.requires_grad)
-    let product = tp_push(mut t, move prod_val, .Matmul(lhs, rhs), tracked)
+    let product = tp_push_saved(mut t, move prod_val, .Matmul(lhs, rhs), tracked, [lhs, rhs])
     t.reshape(product, p.output)?
 }
 
-/// Reshapes `x` to `shape` while preserving element count and gradient flow.
+/// Reshapes `x` to `shape` while preserving element count, native `dtype`, and gradient flow.
 pub fn Tape.reshape(mut t: Tape, x: Var, shape: [u64]) -> Var fails { Error } {
     let ex = tp_entry(t, x)?
     let out = ex.value.clone().reshape(shape)?
     let tracked = t.recording && ex.requires_grad
+    let dt = ex.dtype
+    if dt != .F32 {
+        let tt = tp_read_typed(t, x)?
+        let out_tt = TypedTensor { dims: shape.to_vec(), dtype: tt.dtype, bytes: tt.bytes }
+        return tp_push_full(mut t, move out, .Reshape(x), tracked, dt, .Some(move out_tt), [])
+    }
     tp_push(mut t, move out, .Reshape(x), tracked)
 }
 
-/// Broadcasts `x` to `shape` using right-aligned broadcasting rules.
+/// Broadcasts `x` to `shape` using right-aligned broadcasting rules, preserving native `dtype`.
 pub fn Tape.broadcast_to(mut t: Tape, x: Var, shape: [u64]) -> Var fails { Error } {
     let ex = tp_entry(t, x)?
     let out = ex.value.broadcast_to(shape)?
     let tracked = t.recording && ex.requires_grad
+    let dt = ex.dtype
+    if dt != .F32 {
+        let tt = tp_read_typed(t, x)?
+        let out_tt = tp_typed_broadcast(tt, shape)?
+        return tp_push_full(mut t, move out, .Broadcast(x), tracked, dt, .Some(move out_tt), [])
+    }
     tp_push(mut t, move out, .Broadcast(x), tracked)
 }
 
-/// Permutes the axes of `x` according to bijection `axes`.
+/// Permutes the axes of `x` according to bijection `axes`, preserving native `dtype`.
 pub fn Tape.permute(mut t: Tape, x: Var, axes: [u64]) -> Var fails { Error } {
     let ex = tp_entry(t, x)?
     let out = ex.value.permute(axes)?
     let tracked = t.recording && ex.requires_grad
+    let dt = ex.dtype
+    if dt != .F32 {
+        let tt = tp_read_typed(t, x)?
+        let out_tt = tp_typed_permute(tt, axes)?
+        return tp_push_full(mut t, move out, .Permute(x, axes.to_vec()), tracked, dt, .Some(move out_tt), [])
+    }
     tp_push(mut t, move out, .Permute(x, axes.to_vec()), tracked)
 }
 
@@ -512,6 +1028,14 @@ pub fn Tape.slice(
     let ex = tp_entry(t, x)?
     let out = ex.value.slice(axis, start, len, stride)?
     let tracked = t.recording && ex.requires_grad
+    let dt = ex.dtype
+    if dt != .F32 {
+        let tt = tp_read_typed(t, x)?
+        let out_tt = tp_typed_slice(tt, axis, start, len, stride)?
+        return tp_push_full(
+            mut t, move out, .Slice { x, axis, start, len, stride }, tracked, dt, .Some(move out_tt), [],
+        )
+    }
     tp_push(mut t, move out, .Slice { x, axis, start, len, stride }, tracked)
 }
 
@@ -546,18 +1070,27 @@ pub fn Tape.squeeze(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
     t.reshape(x, dims)?
 }
 
-/// Concatenates one or more variables along `axis`.
+/// Concatenates one or more variables along `axis`, preserving matching non-`F32` native dtypes.
 pub fn Tape.concat(mut t: Tape, vars: [Var], axis: u64) -> Var fails { Error } {
     if vars.is_empty() { fail .IncompatibleShapes }
     let tensors: Vec<Tensor> = Vec.with_capacity(vars.len())
     let any_tracked = false
+    let first_dt = tp_entry(t, vars[0])?.dtype
+    let all_same_dt = true
     for v in vars {
         let ev = tp_entry(t, v)?
         if ev.requires_grad { any_tracked = true }
+        if ev.dtype != first_dt { all_same_dt = false }
         tensors.push(ev.value.clone())
     }
     let out = Tensor.concat(tensors, axis)?
     let tracked = t.recording && any_tracked
+    if all_same_dt && first_dt != .F32 {
+        let tts: Vec<TypedTensor> = Vec.with_capacity(vars.len())
+        for v in vars { tts.push(tp_read_typed(t, v)?) }
+        let out_tt = tp_typed_concat(tts.view_of(), axis)?
+        return tp_push_full(mut t, move out, .Concat(vars.to_vec(), axis), tracked, first_dt, .Some(move out_tt), [])
+    }
     tp_push(mut t, move out, .Concat(vars.to_vec(), axis), tracked)
 }
 
@@ -628,15 +1161,24 @@ pub fn Tape.flatten(mut t: Tape, x: Var) -> Var fails { Error } {
     t.reshape(x, [batch, width])?
 }
 
-// --- Reductions and softmax ---
+// --- Reductions and softmax (with autocast F32 stability & multi-dtype support) ---
 
 priv fn tp_reduce(
     mut t: Tape,
-    x: Var,
+    x_in: Var,
     op: Reduction,
     axis: Option<u64>,
 ) -> Var fails { Error } {
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
     let ex = tp_entry(t, x)?
+    let tracked = t.recording && ex.requires_grad && !(op is .Argmax | .Argmin)
+    let needs_save = op is .Max | .Min | .Prod
+    if ex.dtype != .F32 && (op is .Sum | .Mean) {
+        let tx = tp_read_typed(t, x)?
+        let out_tt = if op is .Sum { typed_sum(tx, axis)? } else { typed_mean(tx, axis)? }
+        let out_tracked = tracked && out_tt.dtype.is_floating()
+        return tp_push_typed(mut t, move out_tt, .Reduce(x, op, axis), out_tracked, [])?
+    }
     let out = if axis is .Some(i) {
         ex.value.reduce(i, op)?
     } else {
@@ -650,69 +1192,41 @@ priv fn tp_reduce(
             .Argmin => Tensor.scalar(aggregate(ex.value.data(), 0, ex.value.numel(), 1, .Argmin))
         }
     }
-    let tracked = t.recording && ex.requires_grad && !(op is .Argmax | .Argmin)
-    tp_push(mut t, move out, .Reduce(x, op, axis), tracked)
+    if needs_save {
+        tp_push_saved(mut t, move out, .Reduce(x, op, axis), tracked, [x])
+    } else {
+        tp_push(mut t, move out, .Reduce(x, op, axis), tracked)
+    }
 }
 
 /// Eagerly sums all elements of `x` into a rank-0 scalar variable.
 pub fn Tape.sum(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Sum, .None)? }
-
 /// Eagerly sums `x` along `axis`, preserving a singleton dimension at `axis`.
-pub fn Tape.sum_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Sum, .Some(axis))?
-}
-
+pub fn Tape.sum_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_reduce(mut t, x, .Sum, .Some(axis))? }
 /// Eagerly averages all elements of `x` into a rank-0 scalar variable.
 pub fn Tape.mean(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Mean, .None)? }
-
 /// Eagerly averages `x` along `axis`, preserving a singleton dimension at `axis`.
-pub fn Tape.mean_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Mean, .Some(axis))?
-}
-
+pub fn Tape.mean_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_reduce(mut t, x, .Mean, .Some(axis))? }
 /// Eagerly computes the maximum over all elements of `x` as a rank-0 scalar variable.
 pub fn Tape.max(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Max, .None)? }
-
 /// Eagerly computes the maximum along `axis`, preserving a singleton dimension at `axis`.
-pub fn Tape.max_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Max, .Some(axis))?
-}
-
+pub fn Tape.max_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_reduce(mut t, x, .Max, .Some(axis))? }
 /// Eagerly computes the minimum over all elements of `x` as a rank-0 scalar variable.
 pub fn Tape.min(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Min, .None)? }
-
 /// Eagerly computes the minimum along `axis`, preserving a singleton dimension at `axis`.
-pub fn Tape.min_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Min, .Some(axis))?
-}
-
+pub fn Tape.min_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_reduce(mut t, x, .Min, .Some(axis))? }
 /// Eagerly multiplies all elements of `x` into a rank-0 scalar variable.
 pub fn Tape.prod(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Prod, .None)? }
-
 /// Eagerly multiplies elements of `x` along `axis`, preserving a singleton dimension at `axis`.
-pub fn Tape.prod_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Prod, .Some(axis))?
-}
-
+pub fn Tape.prod_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_reduce(mut t, x, .Prod, .Some(axis))? }
 /// Eagerly computes untracked argmax indices along `axis`, preserving a singleton dimension at `axis`.
-pub fn Tape.argmax(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Argmax, .Some(axis))?
-}
-
+pub fn Tape.argmax(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_reduce(mut t, x, .Argmax, .Some(axis))? }
 /// Eagerly computes untracked argmin indices along `axis`, preserving a singleton dimension at `axis`.
-pub fn Tape.argmin(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Argmin, .Some(axis))?
-}
-
+pub fn Tape.argmin(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_reduce(mut t, x, .Argmin, .Some(axis))? }
 /// Eagerly computes the untracked flat global argmax index over all elements of `x` as a rank-0 scalar.
-pub fn Tape.argmax_all(mut t: Tape, x: Var) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Argmax, .None)?
-}
-
+pub fn Tape.argmax_all(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Argmax, .None)? }
 /// Eagerly computes the untracked flat global argmin index over all elements of `x` as a rank-0 scalar.
-pub fn Tape.argmin_all(mut t: Tape, x: Var) -> Var fails { Error } {
-    tp_reduce(mut t, x, .Argmin, .None)?
-}
+pub fn Tape.argmin_all(mut t: Tape, x: Var) -> Var fails { Error } { tp_reduce(mut t, x, .Argmin, .None)? }
 
 priv fn tp_lse(mut t: Tape, x: Var, axis: Option<u64>) -> Var fails { Error } {
     let peak = tp_reduce(mut t, x, .Max, axis)?
@@ -725,14 +1239,9 @@ priv fn tp_lse(mut t: Tape, x: Var, axis: Option<u64>) -> Var fails { Error } {
 }
 
 /// Numerically stable `log(sum(exp(x)))` over all elements, detaching `max`.
-pub fn Tape.log_sum_exp(mut t: Tape, x: Var) -> Var fails { Error } {
-    tp_lse(mut t, x, .None)?
-}
-
+pub fn Tape.log_sum_exp(mut t: Tape, x: Var) -> Var fails { Error } { tp_lse(mut t, x, .None)? }
 /// Numerically stable `log(sum(exp(x)))` along `axis`, detaching `max`.
-pub fn Tape.log_sum_exp_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
-    tp_lse(mut t, x, .Some(axis))?
-}
+pub fn Tape.log_sum_exp_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } { tp_lse(mut t, x, .Some(axis))? }
 
 /// Population variance along `axis`, preserving a singleton dimension.
 pub fn Tape.var_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
@@ -742,8 +1251,9 @@ pub fn Tape.var_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
     t.mean_axis(sq, axis)?
 }
 
-/// Numerically stable log-softmax along `axis`.
-pub fn Tape.log_softmax(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+/// Numerically stable log-softmax along `axis` (upcasting to `F32` under `Tape.autocast`).
+pub fn Tape.log_softmax(mut t: Tape, x_in: Var, axis: u64) -> Var fails { Error } {
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
     let ex = tp_entry(t, x)?
     let rank = ex.value.rank()
     let out = if rank > 0 && axis == rank - 1 {
@@ -771,12 +1281,7 @@ pub fn Tape.softmax(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
 // --- Indexing, sliding windows, and neural network operations ---
 
 /// Selects slices from `src` along `axis` at positions given by `indices`.
-pub fn Tape.index_select(
-    mut t: Tape,
-    src: Var,
-    indices: IndexTensor,
-    axis: u64,
-) -> Var fails { Error } {
+pub fn Tape.index_select(mut t: Tape, src: Var, indices: IndexTensor, axis: u64) -> Var fails { Error } {
     let es = tp_entry(t, src)?
     let out = es.value.index_select(indices, axis)?
     let tracked = t.recording && es.requires_grad
@@ -799,12 +1304,7 @@ pub fn Tape.index_add(
 }
 
 /// Gathers elements from `src` along `axis` at coordinates given by same-rank `index`.
-pub fn Tape.gather(
-    mut t: Tape,
-    src: Var,
-    index: IndexTensor,
-    axis: u64,
-) -> Var fails { Error } {
+pub fn Tape.gather(mut t: Tape, src: Var, index: IndexTensor, axis: u64) -> Var fails { Error } {
     let es = tp_entry(t, src)?
     let out = es.value.gather(index, axis)?
     let tracked = t.recording && es.requires_grad
@@ -845,7 +1345,6 @@ pub fn Tape.topk_indices(
 }
 
 /// Differentiable top-`k` values and indices along `axis`, sorted by `order`.
-/// Values are formed via `Tape.gather`, inheriting exact VJP, JVP, and higher-order AD.
 pub fn Tape.topk(
     mut t: Tape,
     x: Var,
@@ -859,11 +1358,7 @@ pub fn Tape.topk(
 }
 
 /// One-hot encodes integer-valued `indices` into shape `[..., classes]` as an untracked `Var`.
-pub fn Tape.one_hot(
-    mut t: Tape,
-    indices: IndexTensor,
-    classes: u64,
-) -> Var fails { Error } {
+pub fn Tape.one_hot(mut t: Tape, indices: IndexTensor, classes: u64) -> Var fails { Error } {
     if classes == 0 { fail .EmptyAxis(indices.rank()) }
     let dims = indices.shape().to_vec()
     dims.push(classes)
@@ -879,11 +1374,7 @@ pub fn Tape.one_hot(
 }
 
 /// One-hot encodes integer-valued float `indices` `Var` into shape `[..., classes]`.
-pub fn Tape.one_hot_var(
-    mut t: Tape,
-    indices: Var,
-    classes: u64,
-) -> Var fails { Error } {
+pub fn Tape.one_hot_var(mut t: Tape, indices: Var, classes: u64) -> Var fails { Error } {
     let dims = tp_entry(t, indices)?.value.shape().to_vec()
     dims.push(1)
     let expanded = t.reshape(indices, dims)?
@@ -1021,20 +1512,24 @@ pub fn Tape.max_pool2d(mut t: Tape, x: Var, window: Window) -> Var fails { Error
     t.reshape(pooled, output)?
 }
 
-/// Last-axis layer normalization with learnable per-feature `scale` and `bias`.
+/// Last-axis layer normalization with learnable per-feature `scale` and `bias`
+/// (upcasts to `F32` when `Tape.autocast` is active).
 pub fn Tape.layer_norm(
     mut t: Tape,
-    x: Var,
+    x_in: Var,
     scale: Var,
     bias: Var,
     epsilon: f32,
 ) -> Var fails { Error } {
     if !epsilon.is_finite() || epsilon <= 0.0 { fail .InvalidHyperparameter }
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
+    let sc = tp_autocast_f32_if_active(mut t, scale)?
+    let bi = tp_autocast_f32_if_active(mut t, bias)?
     let shape = tp_entry(t, x)?.value.shape()
     if shape.is_empty() { fail .IncompatibleShapes }
     let features = shape[shape.len() - 1]
-    if !tp_entry(t, scale)?.value.shape().eq([features])
-        || !tp_entry(t, bias)?.value.shape().eq([features]) {
+    if !tp_entry(t, sc)?.value.shape().eq([features])
+        || !tp_entry(t, bi)?.value.shape().eq([features]) {
         fail .IncompatibleShapes
     }
     let axis = shape.len() - 1
@@ -1043,25 +1538,28 @@ pub fn Tape.layer_norm(
     let variance = t.mean_axis(t.square(centered)?, axis)?
     let deviation = t.sqrt(t.add(variance, t.scalar(epsilon))?)?
     let normalized = t.div(centered, deviation)?
-    t.add(t.mul(normalized, scale)?, bias)?
+    t.add(t.mul(normalized, sc)?, bi)?
 }
 
-/// Last-axis Root Mean Square Layer Normalization with learnable per-feature `scale`.
+/// Last-axis Root Mean Square Layer Normalization with learnable per-feature `scale`
+/// (upcasts to `F32` when `Tape.autocast` is active).
 pub fn Tape.rms_norm(
     mut t: Tape,
-    x: Var,
+    x_in: Var,
     scale: Var,
     epsilon: f32,
 ) -> Var fails { Error } {
     if !epsilon.is_finite() || epsilon <= 0.0 { fail .InvalidHyperparameter }
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
+    let sc = tp_autocast_f32_if_active(mut t, scale)?
     let shape = tp_entry(t, x)?.value.shape()
     if shape.is_empty() { fail .IncompatibleShapes }
     let features = shape[shape.len() - 1]
-    if !tp_entry(t, scale)?.value.shape().eq([features]) { fail .IncompatibleShapes }
+    if !tp_entry(t, sc)?.value.shape().eq([features]) { fail .IncompatibleShapes }
     let axis = shape.len() - 1
     let mean_sq = t.mean_axis(t.square(x)?, axis)?
     let inv_rms = t.rsqrt(t.add(mean_sq, t.scalar(epsilon))?)?
-    t.mul(t.mul(x, inv_rms)?, scale)?
+    t.mul(t.mul(x, inv_rms)?, sc)?
 }
 
 /// Scaled dot-product attention over the final two axes with optional causal masking.
@@ -1095,10 +1593,12 @@ pub fn Tape.attention(
     t.matmul(probs, value)?
 }
 
-// --- Loss functions ---
+// --- Loss functions (with automatic F32 stability under autocast) ---
 
 /// Mean squared error between equal-shaped `predicted` and `target`.
-pub fn Tape.mse(mut t: Tape, predicted: Var, target: Var) -> Var fails { Error } {
+pub fn Tape.mse(mut t: Tape, predicted_in: Var, target_in: Var) -> Var fails { Error } {
+    let predicted = tp_autocast_f32_if_active(mut t, predicted_in)?
+    let target = tp_autocast_f32_if_active(mut t, target_in)?
     if !tp_entry(t, predicted)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
         fail .IncompatibleShapes
     }
@@ -1107,7 +1607,9 @@ pub fn Tape.mse(mut t: Tape, predicted: Var, target: Var) -> Var fails { Error }
 }
 
 /// Mean cross entropy from `logits` and probability/one-hot `target` along the final axis.
-pub fn Tape.cross_entropy(mut t: Tape, logits: Var, target: Var) -> Var fails { Error } {
+pub fn Tape.cross_entropy(mut t: Tape, logits_in: Var, target_in: Var) -> Var fails { Error } {
+    let logits = tp_autocast_f32_if_active(mut t, logits_in)?
+    let target = tp_autocast_f32_if_active(mut t, target_in)?
     let shape = tp_entry(t, logits)?.value.shape()
     if !shape.eq(tp_entry(t, target)?.value.shape()) { fail .IncompatibleShapes }
     if shape.is_empty() { fail .NotClasses }
@@ -1119,7 +1621,9 @@ pub fn Tape.cross_entropy(mut t: Tape, logits: Var, target: Var) -> Var fails { 
 }
 
 /// Mean binary cross entropy with logits using numerically stable softplus terms.
-pub fn Tape.bce_with_logits(mut t: Tape, logits: Var, target: Var) -> Var fails { Error } {
+pub fn Tape.bce_with_logits(mut t: Tape, logits_in: Var, target_in: Var) -> Var fails { Error } {
+    let logits = tp_autocast_f32_if_active(mut t, logits_in)?
+    let target = tp_autocast_f32_if_active(mut t, target_in)?
     if !tp_entry(t, logits)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
         fail .IncompatibleShapes
     }
@@ -1142,10 +1646,12 @@ priv fn tp_reduce_loss(mut t: Tape, elem: Var, reduction: LossReduction) -> Var 
 /// L1 (absolute error) loss with configurable `LossReduction`.
 pub fn Tape.l1_loss(
     mut t: Tape,
-    pred: Var,
-    target: Var,
+    pred_in: Var,
+    target_in: Var,
     reduction: LossReduction,
 ) -> Var fails { Error } {
+    let pred = tp_autocast_f32_if_active(mut t, pred_in)?
+    let target = tp_autocast_f32_if_active(mut t, target_in)?
     if !tp_entry(t, pred)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
         fail .IncompatibleShapes
     }
@@ -1156,12 +1662,14 @@ pub fn Tape.l1_loss(
 /// Huber loss with positive transition threshold `delta > 0` and configurable `LossReduction`.
 pub fn Tape.huber_loss(
     mut t: Tape,
-    pred: Var,
-    target: Var,
+    pred_in: Var,
+    target_in: Var,
     delta: f32,
     reduction: LossReduction,
 ) -> Var fails { Error } {
     if !delta.is_finite() || delta <= 0.0 { fail .InvalidHyperparameter }
+    let pred = tp_autocast_f32_if_active(mut t, pred_in)?
+    let target = tp_autocast_f32_if_active(mut t, target_in)?
     if !tp_entry(t, pred)?.value.shape().eq(tp_entry(t, target)?.value.shape()) {
         fail .IncompatibleShapes
     }

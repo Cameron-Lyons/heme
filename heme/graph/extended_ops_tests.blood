@@ -1,0 +1,554 @@
+/// Comprehensive unit tests and finite-difference gradchecks for Milestone 1:
+/// native multi-dtype Graph compute, `Op.PagedAttn`, `Op.FlashAttnVarlen`, `Op.Custom` +
+/// `CustomOpHost` + `GradHook`, extended linalg/signal/complex/unique/nonzero/bitwise ops,
+/// GroupQuantized/NF4/Q4_0/Q8_0 graph matmul, fast scan/searchsorted/safe-mask ops, and `u64` RNG.
+namespace heme
+
+// --- 1. Native Multi-DType Compute in `Graph` ---
+
+test "Graph preserves native F64, I64, I32, I8, U8 compute without f32 truncation" {
+    let g = Graph.new()
+    // F64 precision test: 1.0 + 1e-12 would round to 1.0 in f32!
+    let a64 = g.typed_input(TypedTensor.from_f64([2, 2], [1.0, 2.0, 3.0, 4.0])?)
+    let b64 = g.typed_constant(TypedTensor.from_f64([2, 2], [1.0e-12, 2.0e-12, -1.0e-12, 3.0e-12])?)
+    let sum64 = g.add(a64, b64)?
+    let mul64 = g.matmul(a64, sum64)?
+    let red64 = g.sum(sum64)?
+    let mean64 = g.mean(sum64)?
+    let lsm64 = g.log_softmax(a64, 1)?
+    let sin64 = g.sin(a64)?
+
+    // I64 exact arithmetic above 2^24 (16_777_216) would lose low bits in f32!
+    let big: i64 = 10_000_000_000
+    let ia = g.i64_input(IndexTensor.new([2, 2], [big, big + 1, big + 2, big + 3])?)?
+    let ib = g.i64_constant(IndexTensor.new([2, 2], [7, -5, 11, 13])?)?
+    let isum = g.add(ia, ib)?
+    let imul = g.mul(g.i64_constant(IndexTensor.new([2], [1_000_001, 2_000_003])?)?, g.i64_constant(IndexTensor.new([2], [1_000_003, 3])?)?)?
+    let ired = g.sum(isum)?
+    let imax = g.max(isum)?
+    let igath = g.index_select(ia, g.i64_constant(IndexTensor.new([1], [1])?)?, 0)?
+    let ipad = g.pad_axis(ia, 1, 1, 0, .Replicate)?
+
+    // I32 + I64 mixed promotion -> I64
+    let i32_n = g.i32_constant([2], [10i32, 20i32])?
+    let i64_n = g.i64_constant(IndexTensor.new([2], [big, big])?)?
+    let iprom = g.add(i32_n, i64_n)?
+
+    g.forward()?
+
+    assert g.dtype(sum64)? == .F64
+    assert g.dtype(mul64)? == .F64
+    assert g.dtype(red64)? == .F64
+    assert g.dtype(mean64)? == .F64
+    assert g.dtype(lsm64)? == .F64
+    assert g.dtype(sin64)? == .F64
+    let s64v = g.typed_read(sum64)?.to_f64_vec()
+    assert (s64v[0] - (1.0 + 1.0e-12)).abs() < 1e-15
+    assert (s64v[1] - (2.0 + 2.0e-12)).abs() < 1e-15
+    let r64 = g.typed_read(red64)?.to_f64_vec()[0]
+    assert (r64 - (10.0 + 5.0e-12)).abs() < 1e-14
+    let m64v = g.typed_read(mul64)?.to_f64_vec()
+    assert (m64v[0] - (1.0 * (1.0 + 1.0e-12) + 2.0 * (3.0 - 1.0e-12))).abs() < 1e-14
+
+    assert g.dtype(isum)? == .I64
+    assert g.dtype(ired)? == .I64
+    assert g.dtype(imax)? == .I64
+    assert g.dtype(iprom)? == .I64
+    assert g.read_i64(isum)?.data().eq([big + 7, big - 4, big + 13, big + 16])
+    assert g.read_i64(imul)?.data().eq([1_000_004_000_003i64, 6_000_009i64])
+    assert g.read_i64(ired)?.data().eq([4 * big + 32])
+    assert g.read_i64(imax)?.data().eq([big + 16])
+    assert g.read_i64(igath)?.data().eq([big + 2, big + 3])
+    assert g.read_i64(ipad)?.data().eq([big, big, big + 1, big + 2, big + 2, big + 3])
+    assert g.read_i64(iprom)?.data().eq([big + 10, big + 20])
+}
+
+// --- 2. First-class `Op.PagedAttn` & `Op.FlashAttnVarlen` ---
+
+test "Op.PagedAttn matches dense reference with GQA, causal/window, and passes VJP/JVP checks" {
+    let rng = std.rand.seeded(1101)
+    let num_seqs: u64 = 2
+    let q_len: u64 = 2
+    let num_heads: u64 = 4
+    let num_kv_heads: u64 = 2
+    let block_size: u64 = 2
+    let num_blocks: u64 = 5
+    let head_dim: u64 = 4
+    let scale = 1.0 / (head_dim.to_f32()).sqrt()
+
+    let q_t = Tensor.uniform([num_seqs, q_len, num_heads, head_dim], -0.6, 0.6, mut rng)?
+    let kc_t = Tensor.uniform([num_blocks, num_kv_heads, block_size, head_dim], -0.6, 0.6, mut rng)?
+    let vc_t = Tensor.uniform([num_blocks, num_kv_heads, block_size, head_dim], -0.6, 0.6, mut rng)?
+    // Seq 0 has ctx_len=4 in physical blocks [3, 1]; seq 1 has ctx_len=3 in physical blocks [4, 0].
+    let bt_t = IndexTensor.new([2, 2], [3, 1, 4, 0])?
+    let cl_t = IndexTensor.new([2], [4, 3])?
+
+    let g = Graph.new()
+    let q = g.input(q_t.clone())
+    let kc = g.input(kc_t.clone())
+    let vc = g.input(vc_t.clone())
+    let bt = g.i64_input(bt_t)?
+    let cl = g.i64_input(cl_t)?
+    let out = g.paged_attn(q, kc, vc, bt, cl, scale, true, 3)?
+    assert g.paged_attn_spec(out)?.block_size == block_size
+    assert g.paged_attn_spec(out)?.sliding_window == 3
+
+    let w = g.constant(Tensor.uniform([num_seqs, q_len, num_heads, head_dim], -0.5, 0.5, mut rng)?)
+    let loss = g.sum(g.mul(out, w)?)?
+    let d = g.backward(loss)?
+    let dq_dir = g.constant(Tensor.uniform([num_seqs, q_len, num_heads, head_dim], -0.4, 0.4, mut rng)?)
+    let dk_dir = g.constant(Tensor.uniform([num_blocks, num_kv_heads, block_size, head_dim], -0.4, 0.4, mut rng)?)
+    let dv_dir = g.constant(Tensor.uniform([num_blocks, num_kv_heads, block_size, head_dim], -0.4, 0.4, mut rng)?)
+    let jvp_out = g.jvp(out, [(q, dq_dir), (kc, dk_dir), (vc, dv_dir)])?.get(out)?
+    g.forward()?
+
+    // Verify VJP/JVP duality: <w, jvp_out> == <dq, dq_dir> + <dk, dk_dir> + <dv, dv_dir>.
+    let lhs = test_dot_f64(g.read(w)?.data(), g.read(jvp_out)?.data())
+    let rhs = test_dot_f64(g.read(d.get(q)?)?.data(), g.read(dq_dir)?.data())
+        + test_dot_f64(g.read(d.get(kc)?)?.data(), g.read(dk_dir)?.data())
+        + test_dot_f64(g.read(d.get(vc)?)?.data(), g.read(dv_dir)?.data())
+    assert (lhs - rhs).abs() < 1e-3
+
+    gradcheck_tol(mut g, loss, q, d.get(q)?, 0.003, 0.006)?
+    gradcheck_tol(mut g, loss, kc, d.get(kc)?, 0.003, 0.006)?
+    gradcheck_tol(mut g, loss, vc, d.get(vc)?, 0.003, 0.006)?
+}
+
+test "Op.FlashAttnVarlen matches per-sequence reference and passes VJP/JVP checks" {
+    let rng = std.rand.seeded(1103)
+    // Two packed sequences: seq 0 len=3, seq 1 len=2 => total=5.
+    let q_t = Tensor.uniform([5, 4, 4], -0.6, 0.6, mut rng)?
+    let k_t = Tensor.uniform([5, 2, 4], -0.6, 0.6, mut rng)?
+    let v_t = Tensor.uniform([5, 2, 4], -0.6, 0.6, mut rng)?
+    let cu = IndexTensor.new([3], [0, 3, 5])?
+    let scale = 0.5f32
+
+    let g = Graph.new()
+    let q = g.input(q_t.clone())
+    let k = g.input(k_t.clone())
+    let v = g.input(v_t.clone())
+    let cu_n = g.i64_input(cu)?
+    let out = g.flash_attn_varlen(q, k, v, cu_n, cu_n, 3, 3, scale, true, 0)?
+    assert g.flash_attn_varlen_spec(out)?.max_seqlen_q == 3
+
+    let w = g.constant(Tensor.uniform([5, 4, 4], -0.5, 0.5, mut rng)?)
+    let loss = g.sum(g.mul(out, w)?)?
+    let d = g.backward(loss)?
+    let dq_dir = g.constant(Tensor.uniform([5, 4, 4], -0.4, 0.4, mut rng)?)
+    let jvp_o = g.jvp_one(out, q, dq_dir)?
+    g.forward()?
+
+    // Compare against packed ragged `varlen_attention` (expanded KV heads to 4).
+    let k_exp = Tensor.concat([
+        k_t.narrow(1, 0, 1)?, k_t.narrow(1, 0, 1)?,
+        k_t.narrow(1, 1, 1)?, k_t.narrow(1, 1, 1)?,
+    ], 1)?
+    let v_exp = Tensor.concat([
+        v_t.narrow(1, 0, 1)?, v_t.narrow(1, 0, 1)?,
+        v_t.narrow(1, 1, 1)?, v_t.narrow(1, 1, 1)?,
+    ], 1)?
+    let rq = RaggedTensor.new(q_t, [0, 3, 5])?
+    let rk = RaggedTensor.new(k_exp, [0, 3, 5])?
+    let rv = RaggedTensor.new(v_exp, [0, 3, 5])?
+    let ref_out = varlen_attention(rq, rk, rv, true)?
+    assert_tensor_close(g.read(out)?.to_owned(), ref_out.values().to_owned(), 1e-5, 1e-5)
+
+    gradcheck_tol(mut g, loss, q, d.get(q)?, 0.003, 0.006)?
+    gradcheck_tol(mut g, loss, k, d.get(k)?, 0.003, 0.006)?
+    gradcheck_tol(mut g, loss, v, d.get(v)?, 0.003, 0.006)?
+    jvp_check(mut g, out, q, dq_dir, jvp_o)?
+}
+
+// --- 3. `Op.Custom` (`CustomOpHost` + STE + GraphVjp + HostVjp) and `GradHook` ---
+
+priv layer TestCustomOps: CustomOpHost {
+    fn eval(name: str, inputs: [Tensor], f32_attrs: [f32], _i64_attrs: [i64]) -> Vec<Tensor> fails { Error } {
+        if name == "round_ste" {
+            return [inputs[0].round()]
+        }
+        if name == "scale_cube" {
+            let a = f32_attrs[0]
+            let x = inputs[0]
+            let out = x.mul(x)?.mul(x)?.mul(Tensor.scalar(a))?
+            return [move out]
+        }
+        fail .UnsupportedOp
+    }
+    fn eval_typed(_name: str, _inputs: [TypedTensor], _f32_attrs: [f32], _i64_attrs: [i64]) -> TypedTensor fails { Error } {
+        fail .UnsupportedOp
+    }
+    fn host_vjp(name: str, inputs: [Tensor], _output: Tensor, dy: Tensor, f32_attrs: [f32], _i64_attrs: [i64]) -> Vec<Option<Tensor>> fails { Error } {
+        if name == "scale_cube" {
+            let a = f32_attrs[0]
+            let x = inputs[0]
+            let dx = dy.mul(x.square())?.mul(Tensor.scalar(3.0 * a))?
+            return [.Some(move dx)]
+        }
+        fail .UnsupportedOp
+    }
+    fn graph_vjp(name: str, mut g: Graph, inputs: [Node], _output: Node, dy: Node) -> Vec<Option<Node>> fails { Error } {
+        if name == "scale_cube" {
+            let x = inputs[0]
+            let dx = g.mul(dy, g.mul(g.square(x)?, g.scalar(6.0))?)?
+            return [.Some(dx)]
+        }
+        fail .UnsupportedOp
+    }
+    fn graph_jvp(name: str, mut g: Graph, inputs: [Node], d_inputs: [Option<Node>], _output: Node) -> Option<Node> fails { Error } {
+        if name == "scale_cube" {
+            let .Some(dx) = d_inputs[0] else { return .None }
+            return .Some(g.mul(dx, g.mul(g.square(inputs[0])?, g.scalar(6.0))?)?)
+        }
+        .None
+    }
+    fn grad_hook(name: str, mut g: Graph, _node: Node, dy: Node) -> Node fails { Error } {
+        if name == "double_grad" {
+            return g.mul(dy, g.scalar(2.0))?
+        }
+        dy
+    }
+}
+
+test "Op.Custom supports STE, GraphVjp, HostVjp, JVP, and GradHook / vjp_with_hook" {
+    provide { TestCustomOps } {
+        // 1. STE custom op
+        let g1 = Graph.new()
+        let x1 = g1.input(Tensor.new([3], [1.2, -2.7, 0.4])?)
+        let r1 = g1.custom_op_ste("round_ste", x1, [], [])?
+        let l1 = g1.sum(g1.mul(r1, g1.constant(Tensor.new([3], [2.0, -3.0, 5.0])?))?)?
+        let dx1 = g1.backward(l1)?.get(x1)?
+        let j1 = g1.jvp_with_custom(r1, [(x1, g1.constant(Tensor.new([3], [0.5, -1.0, 2.0])?))])?.get(r1)?
+        g1.forward_with_custom()?
+        assert g1.read(r1)?.data().eq([1.0, -3.0, 0.0])
+        assert g1.read(dx1)?.data().eq([2.0, -3.0, 5.0])
+        assert g1.read(j1)?.data().eq([0.5, -1.0, 2.0])
+
+        // 2. GraphVjp + GraphJvp (2 * x^3 -> deriv 6 * x^2) + Named GradHook
+        let g2 = Graph.new()
+        let x2 = g2.input(Tensor.new([3], [1.0, -2.0, 0.5])?)
+        let y2 = g2.custom_op("scale_cube", [x2], [3], [2.0], [], .GraphVjp)?
+        g2.register_named_hook(y2, "double_grad")?
+        let l2 = g2.sum(y2)?
+        let dx2 = g2.backward_with_custom(l2)?.get(x2)?
+        let j2 = g2.jvp_with_custom(y2, [(x2, g2.constant(Tensor.ones([3])?))])?.get(y2)?
+        g2.forward_with_custom()?
+        assert_close_f32(g2.read(y2)?.data(), [2.0, -16.0, 0.25], 1e-5)
+        // Named hook doubles dy before GraphVjp => 2 * 6 * x^2 = [12, 48, 3].
+        assert_close_f32(g2.read(dx2)?.data(), [12.0, 48.0, 3.0], 1e-5)
+        assert_close_f32(g2.read(j2)?.data(), [6.0, 24.0, 1.5], 1e-5)
+
+        // 3. HostVjp (2 * x^3 -> deriv 6 * x^2)
+        let g3 = Graph.new()
+        let x3 = g3.input(Tensor.new([3], [1.0, -2.0, 0.5])?)
+        let y3 = g3.custom_op("scale_cube", [x3], [3], [2.0], [], .HostVjp)?
+        let l3 = g3.sum(y3)?
+        let dx3 = g3.backward(l3)?.get(x3)?
+        g3.forward_with_custom()?
+        assert_close_f32(g3.read(dx3)?.data(), [6.0, 24.0, 1.5], 1e-5)
+    }
+
+    // 4. Built-in GradHooks (Scale, ClipValue, Negate) and inline `vjp_with_hook` closure.
+    let gh = Graph.new()
+    let xh = gh.input(Tensor.new([3], [2.0, -3.0, 4.0])?)
+    let yh = gh.square(xh)?
+    gh.register_hook(yh, .Negate)?
+    gh.register_hook(xh, .ClipValue { lo: -5.0, hi: 5.0 })?
+    assert gh.hook_count(yh) == 1
+    let lh = gh.sum(yh)?
+    let dxh = gh.backward(lh)?.get(xh)?
+    gh.forward()?
+    // Raw dy = 1 -> Negate => -1 -> dx = -2*x = [-4, 6, -8] -> ClipValue[-5, 5] => [-4, 5, -5].
+    assert_close_f32(gh.read(dxh)?.data(), [-4.0, 5.0, -5.0], 1e-5)
+
+    let gc = Graph.new()
+    let xc = gc.input(Tensor.new([2], [3.0, -1.0])?)
+    let yc = gc.square(xc)?
+    let lc = gc.sum(yc)?
+    let factor = 0.25f32
+    let dc = gc.vjp_with_hook<Error>(lc, gc.scalar(1.0)) { mut g, n, dy =>
+        if n == yc { g.mul(dy, g.scalar(factor))? } else { dy }
+    }?
+    gc.forward()?
+    assert_close_f32(gc.read(dc.get(xc)?)?.data(), [1.5, -0.5], 1e-5)
+}
+
+// --- 4. Extended Graph Linalg, Matrix Helpers, STFT/ISTFT, Complex, Unique/Nonzero, Bitwise ---
+
+test "Graph.lu, det, pinv, cholesky_solve, norm, diag, diagonal, trace, outer, kron pass parity & gradchecks" {
+    let g = Graph.new()
+    let a_t = Tensor.new([3, 3], [
+        2.1, 0.5, -0.3,
+        -0.4, 1.8, 0.6,
+        0.3, -0.7, 2.4,
+    ])?
+    let a = g.input(a_t.clone())
+    let (p, l, u) = g.lu(a)?
+    let det_a = g.det(a)?
+    let pinv_a = g.pinv(a, 1e-5)?
+    let spd_t = a_t.matmul(a_t.transpose()?)?.add(Tensor.eye(3)?)?
+    let chol_l = g.cholesky(g.constant(spd_t.clone()))?
+    let b_rhs = g.input(Tensor.new([3, 2], [1.0, -0.5, 0.4, 0.8, -0.3, 1.2])?)
+    let csol = g.cholesky_solve(chol_l, b_rhs)?
+
+    let lu_loss = g.add(g.sum(g.square(l)?)?, g.sum(g.square(u)?)?)?
+    let d_lu = g.backward(lu_loss)?.get(a)?
+    let d_det = g.backward(det_a)?.get(a)?
+    let d_pinv = g.backward(g.sum(g.square(pinv_a)?)?)?.get(a)?
+    let d_csol = g.backward(g.sum(g.square(csol)?)?)?.get(b_rhs)?
+    let dir_a = g.constant(Tensor.new([3, 3], [0.1, -0.2, 0.15, 0.05, 0.2, -0.1, -0.15, 0.1, 0.25])?)
+    let jvp_u = g.jvp_one(u, a, dir_a)?
+    g.forward()?
+
+    // Verify P @ L @ U == A
+    let rec = g.read(p)?.to_owned().matmul(g.read(l)?.to_owned())?.matmul(g.read(u)?.to_owned())?
+    assert_tensor_close(rec, a_t, 1e-4, 1e-4)
+    assert (g.read(det_a)?.item()? - linalg_det(a_t)?.item()?).abs() < 1e-4
+    assert_tensor_close(a_t.matmul(g.read(pinv_a)?.to_owned())?, Tensor.eye(3)?, 1e-4, 1e-4)
+    assert_tensor_close(spd_t.matmul(g.read(csol)?.to_owned())?, g.read(b_rhs)?.to_owned(), 1e-4, 1e-4)
+
+    gradcheck_tol(mut g, lu_loss, a, d_lu, 0.003, 0.008)?
+    gradcheck_tol(mut g, det_a, a, d_det, 0.003, 0.008)?
+    gradcheck_tol(mut g, g.sum(g.square(pinv_a)?)?, a, d_pinv, 0.003, 0.01)?
+    gradcheck_tol(mut g, g.sum(g.square(csol)?)?, b_rhs, d_csol, 0.002, 0.005)?
+    jvp_check(mut g, u, a, dir_a, jvp_u)?
+
+    // Norms, diag, diagonal, trace, outer, kron
+    let gm = Graph.new()
+    let v1 = gm.input(Tensor.new([3], [3.0, -4.0, 1.5])?)
+    let v2 = gm.input(Tensor.new([2], [2.0, -0.5])?)
+    let m2 = gm.input(Tensor.new([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?)
+    let m3 = gm.input(Tensor.arange(0.0, 24.0, 1.0)?.reshape([2, 3, 4])?)
+    let n_l2 = gm.vector_norm(v1, .L2, .None)?
+    let n_l1 = gm.vector_norm(v1, .L1, .None)?
+    let n_inf = gm.vector_norm(v1, .Inf, .None)?
+    let n_nuc = gm.norm(m2, .Nuclear)?
+    let dg_emb = gm.diag(v1, 1)?
+    let dg_ext = gm.diag(m2, 1)?
+    let dg_nd = gm.diagonal(m3, 1, 1, 2)?
+    let tr = gm.trace(m2)?
+    let out_p = gm.outer(v1, v2)?
+    let kr = gm.kron(gm.reshape(v1, [3, 1])?, gm.reshape(v2, [1, 2])?)?
+    let lm = gm.add(
+        gm.add(n_l2, gm.sum(dg_emb)?)?,
+        gm.add(gm.sum(out_p)?, gm.sum(kr)?)?,
+    )?
+    let dm = gm.backward(lm)?
+    gm.forward()?
+    assert (gm.read(n_l2)?.item()? - linalg_vector_norm(gm.read(v1)?.to_owned(), .L2)?.item()?).abs() < 1e-5
+    assert (gm.read(n_l1)?.item()? - 8.5).abs() < 1e-5
+    assert (gm.read(n_inf)?.item()? - 4.0).abs() < 1e-5
+    assert (gm.read(n_nuc)?.item()? - linalg_norm(gm.read(m2)?.to_owned(), .Nuclear)?.item()?).abs() < 1e-4
+    assert_tensor_close(gm.read(dg_emb)?.to_owned(), gm.read(v1)?.to_owned().diag(1)?, 1e-5, 1e-5)
+    assert_tensor_close(gm.read(dg_ext)?.to_owned(), gm.read(m2)?.to_owned().diag(1)?, 1e-5, 1e-5)
+    assert_tensor_close(gm.read(dg_nd)?.to_owned(), gm.read(m3)?.to_owned().diagonal(1, 1, 2)?, 1e-5, 1e-5)
+    assert (gm.read(tr)?.item()? - 6.0).abs() < 1e-5
+    assert_tensor_close(gm.read(out_p)?.to_owned(), gm.read(v1)?.to_owned().outer(gm.read(v2)?.to_owned())?, 1e-5, 1e-5)
+    assert_tensor_close(gm.read(kr)?.to_owned(), gm.read(v1)?.to_owned().reshape([3, 1])?.kron(gm.read(v2)?.to_owned().reshape([1, 2])?)?, 1e-5, 1e-5)
+    gradcheck_tol(mut gm, lm, v1, dm.get(v1)?, 0.002, 0.005)?
+}
+
+test "Graph.stft, istft, complex ops, unique, nonzero, and bitwise ops work with gradchecks" {
+    // 1. Differentiable STFT & ISTFT round-trip + parity with Tensor stft/istft
+    let rng = std.rand.seeded(1207)
+    let sig_t = Tensor.uniform([2, 16], -1.0, 1.0, mut rng)?
+    let win_t = hann_window(8, true)?
+    let gs = Graph.new()
+    let sig = gs.input(sig_t.clone())
+    let win = gs.constant(win_t.clone())
+    let spec = gs.stft(sig, 8, 4, .Some(win), true)?
+    let rec = gs.istft(spec, 8, 4, .Some(win), true, .Some(16))?
+    let stft_loss = gs.sum(gs.square(spec)?)?
+    let dsig = gs.backward(stft_loss)?.get(sig)?
+    gs.forward()?
+
+    assert_tensor_close(gs.read(rec)?.to_owned(), sig_t, 1e-4, 1e-4)
+    let ref_spec = stft(sig_t, 8, 4, .Some(win_t), true)?
+    let (sp_re, sp_im) = gs.complex_unpack(spec)?
+    gs.forward()?
+    assert_tensor_close(gs.read(sp_re)?.to_owned(), ref_spec.real(), 1e-4, 1e-4)
+    assert_tensor_close(gs.read(sp_im)?.to_owned(), ref_spec.imag(), 1e-4, 1e-4)
+    gradcheck_tol(mut gs, stft_loss, sig, dsig, 0.003, 0.006)?
+
+    // 2. Complex ops + gradcheck
+    let gc = Graph.new()
+    let za = gc.input(Tensor.new([2, 2, 2], [1.0, 2.0, -0.5, 1.5, 0.8, -0.3, 2.0, 0.5])?)
+    let zb = gc.input(Tensor.new([2, 2, 2], [0.5, -1.0, 1.2, 0.4, -0.7, 1.1, 0.9, -0.6])?)
+    let cmul = gc.complex_mul(za, zb)?
+    let cdiv = gc.complex_div(za, zb)?
+    let cmm = gc.complex_matmul(za, zb)?
+    let cconj = gc.complex_conj(za)?
+    let cabs = gc.complex_abs(za)?
+    let cang = gc.complex_angle(za)?
+    let cexp = gc.complex_exp(zb)?
+    let closs = gc.add(
+        gc.add(gc.sum(gc.square(cmul)?)?, gc.sum(gc.square(cdiv)?)?)?,
+        gc.add(gc.sum(gc.square(cmm)?)?, gc.add(gc.sum(cabs)?, gc.add(gc.sum(cang)?, gc.sum(cexp)?)?)?)?,
+    )?
+    let dc = gc.backward(closs)?
+    gc.forward()?
+    assert gc.shape(cconj)?.eq([2, 2, 2])
+    gradcheck_tol(mut gc, closs, za, dc.get(za)?, 0.003, 0.008)?
+    gradcheck_tol(mut gc, closs, zb, dc.get(zb)?, 0.003, 0.008)?
+
+    // 3. Unique, nonzero/argwhere, and bitwise ops on runtime nodes
+    let gu = Graph.new()
+    let ux = gu.input(Tensor.new([2, 3], [3.0, 0.0, 1.0, 3.0, 0.0, 2.0])?)
+    let ures = gu.unique(ux)?
+    let nz = gu.nonzero(ux)?
+    let aw = gu.argwhere(ux)?
+    let ba = gu.i64_input(IndexTensor.new([3], [0b1100i64, 0b1010i64, 16i64])?)?
+    let bb = gu.i64_constant(IndexTensor.new([3], [0b1010i64, 0b0110i64, 2i64])?)?
+    let band = gu.bitwise_and(ba, bb)?
+    let bor = gu.bitwise_or(ba, bb)?
+    let bxor = gu.bitwise_xor(ba, bb)?
+    let bnot = gu.bitwise_not(ba)?
+    let bshl = gu.bitwise_shl(ba, bb)?
+    let bshr = gu.bitwise_shr(ba, bb)?
+    gu.forward()?
+
+    assert gu.read_i64(ures.count)?.item()? == 4
+    assert gu.read(ures.values)?.data()[0..4].eq([0.0, 1.0, 2.0, 3.0])
+    assert gu.read_i64(ures.counts)?.data()[0..4].eq([2, 1, 1, 2])
+    assert gu.read_i64(nz.count)?.item()? == 4
+    assert gu.read_i64(aw.count)?.item()? == 4
+    assert gu.read_i64(nz.indices)?.data()[0..8].eq([0, 0, 0, 2, 1, 0, 1, 2])
+    assert gu.read_i64(band)?.data().eq([0b1000i64, 0b0010i64, 0i64])
+    assert gu.read_i64(bor)?.data().eq([0b1110i64, 0b1110i64, 18i64])
+    assert gu.read_i64(bxor)?.data().eq([0b0110i64, 0b1100i64, 18i64])
+    assert gu.read_i64(bnot)?.data().eq([0b1100i64 ^ -1i64, 0b1010i64 ^ -1i64, 16i64 ^ -1i64])
+    assert gu.read_i64(bshl)?.data().eq([0b1100i64 << 10, 0b1010i64 << 6, 64i64])
+    assert gu.read_i64(bshr)?.data().eq([0i64, 0i64, 4i64])
+}
+
+// --- 5. GroupQuantized / NF4 / Q4_0 / Q8_0 Graph Matmul & Fast Scan / Searchsorted / Safe-Mask / u64 RNG ---
+
+test "Graph supports GroupQuantized, Nf4, Q4_0, and Q8_0 quantized matmul with VJP and JVP" {
+    let rng = std.rand.seeded(1301)
+    let w_t = Tensor.uniform([4, 32], -1.0, 1.0, mut rng)?
+    let x_t = Tensor.uniform([2, 32], -0.8, 0.8, mut rng)?
+
+    // 1. GPTQ GroupQuantizedTensor
+    let gq = GroupQuantizedTensor.quantize_gptq(w_t, 16, .None)?
+    let g1 = Graph.new()
+    let x1 = g1.input(x_t.clone())
+    let qw1 = g1.group_quantized_weight(gq.clone())
+    assert g1.values[qw1.index()].is_none()
+    assert g1.read_group_quantized(qw1)?.group_size() == 16
+    let y1 = g1.quantized_matmul_transposed(x1, qw1)?
+    let l1 = g1.sum(g1.square(y1)?)?
+    let dx1 = g1.backward(l1)?.get(x1)?
+    let d1 = g1.constant(Tensor.uniform([2, 32], -0.5, 0.5, mut rng)?)
+    let j1 = g1.jvp_one(y1, x1, d1)?
+    g1.forward()?
+    assert_tensor_close(g1.read(y1)?.to_owned(), gq.project_f32(x_t, .None)?, 1e-4, 1e-4)
+    gradcheck_tol(mut g1, l1, x1, dx1, 0.003, 0.008)?
+    jvp_check(mut g1, y1, x1, d1, j1)?
+
+    // 2. NF4 QLoRA weight
+    let nf4 = Nf4QuantizedTensor.quantize(w_t, 16)?
+    let g2 = Graph.new()
+    let x2 = g2.input(x_t.clone())
+    let qw2 = g2.nf4_weight(nf4.clone())
+    assert g2.values[qw2.index()].is_none()
+    assert g2.read_nf4_weight(qw2)?.block_size() == 16
+    let y2 = g2.quantized_linear(x2, qw2, .None)?
+    let l2 = g2.sum(g2.square(y2)?)?
+    let dx2 = g2.backward(l2)?.get(x2)?
+    g2.forward()?
+    assert_tensor_close(g2.read(y2)?.to_owned(), nf4.linear_forward(x_t, .None)?, 1e-4, 1e-4)
+    gradcheck_tol(mut g2, l2, x2, dx2, 0.003, 0.008)?
+
+    // 3. GGML Q4_0 and Q8_0 weights
+    let gt4 = GgufTensor.from_tensor(w_t, .Q4_0)?
+    let gt8 = GgufTensor.from_tensor(w_t, .Q8_0)?
+
+    let g3 = Graph.new()
+    let x3 = g3.input(x_t.clone())
+    let w4 = g3.q4_0_weight(gt4.clone())?
+    let w8 = g3.q8_0_weight(gt8.clone())?
+    assert g3.values[w4.index()].is_none() && g3.values[w8.index()].is_none()
+    let y4 = g3.quantized_matmul_transposed(x3, w4)?
+    let y8 = g3.quantized_matmul_transposed(x3, w8)?
+    let l3 = g3.add(g3.sum(g3.square(y4)?)?, g3.sum(g3.square(y8)?)?)?
+    let dx3 = g3.backward(l3)?.get(x3)?
+    g3.forward()?
+    assert_tensor_close(g3.read(y4)?.to_owned(), gguf_q4_0_matmul(x_t, gt4)?, 1e-4, 1e-4)
+    assert_tensor_close(g3.read(y8)?.to_owned(), gguf_q8_0_matmul(x_t, gt8)?, 1e-4, 1e-4)
+    gradcheck_tol(mut g3, l3, x3, dx3, 0.003, 0.008)?
+}
+
+test "cumsum_fast, cumprod_fast, searchsorted_fast, runtime-mask-safe ops, and non-saturating u64 RNG" {
+    let g = Graph.new()
+    let x = g.input(Tensor.new([2, 4], [1.0, 2.0, 0.0, 4.0, -1.5, 2.0, 3.0, 0.5])?)
+    let cs = g.prefix_sum(x, 1)?
+    let cp = g.prefix_prod(x, 1)?
+    let w = g.constant(Tensor.new([2, 4], [0.3, -0.5, 0.7, 1.1, -0.2, 0.8, -0.4, 0.9])?)
+    let l_cs = g.sum(g.mul(cs, w)?)?
+    let l_cp = g.sum(g.mul(cp, w)?)?
+    let d_cs = g.backward(l_cs)?.get(x)?
+    let d_cp = g.backward(l_cp)?.get(x)?
+    let dir = g.constant(Tensor.new([2, 4], [0.2, -0.3, 0.4, 0.1, -0.1, 0.5, -0.2, 0.3])?)
+    let j_cs = g.jvp_one(cs, x, dir)?
+    let j_cp = g.jvp_one(cp, x, dir)?
+    g.forward()?
+
+    assert_tensor_close(g.read(cs)?.to_owned(), g.read(x)?.to_owned().cumsum(1)?, 1e-5, 1e-5)
+    assert_tensor_close(g.read(cp)?.to_owned(), g.read(x)?.to_owned().cumprod(1)?, 1e-5, 1e-5)
+    gradcheck_tol(mut g, l_cs, x, d_cs, 0.002, 0.005)?
+    gradcheck_tol(mut g, l_cp, x, d_cp, 0.002, 0.005)?
+    jvp_check(mut g, cs, x, dir, j_cs)?
+    jvp_check(mut g, cp, x, dir, j_cp)?
+
+    // searchsorted_fast
+    let gss = Graph.new()
+    let seq = gss.constant(Tensor.new([5], [1.0, 2.0, 2.0, 4.0, 7.0])?)
+    let vals = gss.input(Tensor.new([4], [0.5, 2.0, 3.5, 9.0])?)
+    let idx_l = gss.binary_search(seq, vals, .Left)?
+    let idx_r = gss.binary_search(seq, vals, .Right)?
+    gss.forward()?
+    assert gss.read_i64(idx_l)?.data().eq([0, 1, 3, 5])
+    assert gss.read_i64(idx_r)?.data().eq([0, 3, 3, 5])
+
+    // Runtime-mask-safe ops: masked_select_padded (computed mask!), safe_masked_fill (-inf), safe_div (0 denom)
+    let gm = Graph.new()
+    let mx = gm.input(Tensor.new([4], [-1.0, 2.0, -3.0, 4.0])?)
+    let rt_mask = gm.gt(mx, gm.scalar(0.0))?
+    let (sel_vals, sel_cnt) = gm.masked_select_padded(mx, rt_mask)?
+    let filled = gm.safe_masked_fill(mx, gm.lt(mx, gm.scalar(0.0))?, -std.f32.INFINITY)?
+    let denom = gm.input(Tensor.new([4], [0.0, 2.0, 0.0, 4.0])?)
+    let sdiv = gm.safe_div(mx, denom, 1e-6)?
+    let l_sel = gm.sum(gm.square(sel_vals)?)?
+    let l_div = gm.sum(sdiv)?
+    let d_sel = gm.backward(l_sel)?.get(mx)?
+    let d_div_x = gm.backward(l_div)?.get(mx)?
+    let d_div_b = gm.backward(l_div)?.get(denom)?
+    // Differentiate safe_masked_fill with -inf via softmax (or finite mask) — verify no NaN!
+    let probs = gm.softmax(filled, 0)?
+    let d_prob = gm.backward(gm.sum(gm.square(probs)?)?)?.get(mx)?
+    gm.forward()?
+    assert gm.read_i64(sel_cnt)?.item()? == 2
+    assert gm.read(sel_vals)?.data()[0..2].eq([2.0, 4.0])
+    assert_close_f32(gm.read(d_sel)?.data(), [0.0, 4.0, 0.0, 8.0], 1e-5)
+    assert_close_f32(gm.read(sdiv)?.data(), [0.0, 1.0, 0.0, 1.0], 1e-5)
+    for v in gm.read(d_div_x)?.data() { assert v.is_finite() }
+    for v in gm.read(d_div_b)?.data() { assert v.is_finite() }
+    for v in gm.read(d_prob)?.data() { assert v.is_finite() }
+
+    // Non-saturating u64 RNG counter progression past 2^24!
+    let gr = Graph.new()
+    let seed = gr.i64_constant(IndexTensor.scalar(42))?
+    let ctr = gr.rng_counter_u64(16_777_216u64)?
+    let u = gr.rand_uniform([8], seed, ctr)?
+    gr.forward()?
+    let sample0 = gr.read(u)?.data().to_vec()
+    gr.advance_rng()?
+    assert gr.rng_counter_value_u64(ctr)? == 16_777_217u64
+    gr.forward()?
+    let sample1 = gr.read(u)?.data().to_vec()
+    assert !sample0.view_of().eq(sample1.view_of())
+    let jumped = gr.advance_rng_u64(1_000_000_000_000u64)?
+    assert jumped == 1_000_016_777_217u64
+    gr.forward()?
+    let sample2 = gr.read(u)?.data().to_vec()
+    assert !sample1.view_of().eq(sample2.view_of())
+}

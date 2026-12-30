@@ -1,4 +1,6 @@
-/// Reverse-mode VJP and backward pass engine for eager `Tape` autograd.
+/// Reverse-mode VJP and backward pass engine for eager `Tape` autograd with saved-version
+/// checking for in-place ops, dead non-leaf gradient freeing, backward hooks, custom ops,
+/// multi-output checkpointing, and full op parity.
 namespace heme
 
 // --- AVX2 in-place & single-pass VJP helpers ---
@@ -188,9 +190,141 @@ priv fn tp_div_bwd_b(dy: [f32], y: [f32], vb: [f32], mut out: [f32]) {
     for i in v8 * 8..n { out[i] = -(dy[i] * (y[i] / vb[i])) }
 }
 
-// --- Reverse-mode backward pass and VJP ---
+// --- Registered backward hooks & saved-version validation ---
+
+priv fn tp_apply_registered_hooks(hooks: [GradHook], move dy: Tensor) -> Tensor fails { Error } {
+    let cur = move dy
+    for h in hooks {
+        match h {
+            .Scale(factor) => {
+                cur = cur.mul(Tensor.scalar(factor))?
+            }
+            .ClipValue { lo, hi } => {
+                let vals = cur.values.clone()
+                for i in 0..vals.len() {
+                    if vals[i] < lo { vals[i] = lo } else if vals[i] > hi { vals[i] = hi }
+                }
+                cur = Tensor { dims: cur.dims.clone(), values: vals }
+            }
+            .Zero => {
+                cur = Tensor.zeros(cur.shape())?
+            }
+            .Negate => {
+                cur = cur.neg()
+            }
+            .ClipNorm { max_norm, eps } => {
+                if !max_norm.is_finite() || max_norm <= 0.0 || !eps.is_finite() || eps < 0.0 {
+                    fail .InvalidHyperparameter
+                }
+                let sq: f64 = 0.0
+                for v in cur.data() { sq += v.to_f64() * v.to_f64() }
+                let nrm = sq.sqrt()
+                let denom = nrm + eps.to_f64()
+                if nrm > max_norm.to_f64() && denom > 0.0 {
+                    let s = (max_norm.to_f64() / denom).to_f32()
+                    cur = cur.mul(Tensor.scalar(s))?
+                }
+            }
+            .Named(_) => {}
+        }
+    }
+    cur
+}
+
+priv fn tp_op_uses_own_output(op: tp_Op) -> bool {
+    match op {
+        .Unary(_, kind) => kind is .Sqrt | .Exp | .Tanh | .Sigmoid | .Rsqrt
+        .Binary(_, _, kind) => kind is .Div | .Pow
+        .Reduce(_, kind, _) => kind is .Max | .Min
+        .LogSoftmax(_, _) | .Linalg { .. } | .FlashAttnVarlen { .. } | .Custom(_) => true
+        _ => false
+    }
+}
+
+priv fn tp_check_saved_versions(t: Tape, slot: u64) fails { Error } {
+    for sv in t.entries[slot].saved_versions {
+        let inp_slot = sv.0
+        let expected_ver = sv.1
+        if inp_slot >= t.entries.len() || t.entries[inp_slot].version != expected_ver {
+            fail .ReadOnly
+        }
+    }
+    if t.entries[slot].version != 0 && tp_op_uses_own_output(t.entries[slot].op) {
+        fail .ReadOnly
+    }
+}
+
+priv fn tp_unwind_inplace_log(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    slot: u64,
+    move dy_in: Tensor,
+) -> Tensor fails { Error } {
+    let n = t.entries[slot].inplace_log.len()
+    if n == 0 { return move dy_in }
+    let dy = move dy_in
+    for k in 0..n {
+        let idx = n - 1 - k
+        match t.entries[slot].inplace_log[idx] {
+            .Add(rhs) => {
+                if t.entries[rhs.slot].requires_grad {
+                    tp_accumulate_view_add(t, mut grads, rhs, dy)?
+                }
+            }
+            .Sub(rhs) => {
+                if t.entries[rhs.slot].requires_grad {
+                    tp_accumulate_view_sub(t, mut grads, rhs, dy)?
+                }
+            }
+            .Mul(rhs, pre_x) => {
+                let vr = t.entries[rhs.slot].value
+                if t.entries[rhs.slot].requires_grad {
+                    tp_accumulate(t, mut grads, rhs, dy.mul(pre_x)?)?
+                }
+                dy = dy.mul(vr)?
+            }
+            .Div(rhs, pre_x) => {
+                let vr = t.entries[rhs.slot].value
+                if t.entries[rhs.slot].requires_grad {
+                    let dr = dy.mul(pre_x.div(vr.square())?)?.neg()
+                    tp_accumulate(t, mut grads, rhs, move dr)?
+                }
+                dy = dy.div(vr)?
+            }
+            .Scale(factor) => {
+                dy = dy.mul(Tensor.scalar(factor))?
+            }
+            .Relu(pre_x) => {
+                let out = Vec.filled(dy.numel(), 0.0f32)
+                relu_backward_fused(dy.data(), pre_x.data(), mut out.view_of_mut())
+                dy = Tensor { dims: dy.dims.clone(), values: out }
+            }
+            .Clamp(lo, hi, pre_x) => {
+                let d_data = dy.data()
+                let x_data = pre_x.data()
+                let out = Vec.from_fn(d_data.len()) { i =>
+                    let v = x_data[i]
+                    if v >= lo && v <= hi { d_data[i] } else { 0.0 }
+                }
+                dy = Tensor { dims: dy.dims.clone(), values: out }
+            }
+            .ZeroOut => {
+                dy = Tensor.zeros(dy.shape())?
+            }
+        }
+    }
+    dy
+}
+
+priv fn tp_should_keep_grad(t: Tape, slot: u64, output_slot: u64) -> bool {
+    slot == output_slot || t.entries[slot].retain_grad || (t.entries[slot].op is .Leaf)
+}
+
+// --- Reverse-mode backward pass, VJP, hooks, and custom host VJP ---
 
 /// Computes reverse-mode gradients for a scalar loss variable on `t`.
+/// Dead non-leaf intermediate gradients are freed automatically during traversal unless
+/// opted in via `Tape.retain_grad`.
 pub fn Tape.backward(t: Tape, loss: Var) -> TapeGrads fails { Error } {
     let entry = tp_entry(t, loss)?
     if entry.value.rank() != 0 { fail .NotScalar }
@@ -198,24 +332,162 @@ pub fn Tape.backward(t: Tape, loss: Var) -> TapeGrads fails { Error } {
     t.vjp(loss, Tensor.scalar(1.0))?
 }
 
-/// Computes `J(output)^T seed` on `t`. `seed` must match `output`'s shape.
+/// Computes `J(output)^T seed` on `t`, freeing dead non-leaf intermediate gradients as
+/// reverse accumulation proceeds and validating saved tensor versions against in-place mutations.
 pub fn Tape.vjp(t: Tape, output: Var, seed: Tensor) -> TapeGrads fails { Error } {
+    provide { TapeCustomHost.Default } {
+        t.vjp_with_custom(output, seed)?
+    }
+}
+
+/// Computes reverse-mode gradients for scalar `loss` while dispatching `CustomDiffMode.HostVjp`
+/// custom ops through the active `TapeCustomHost` provider.
+pub fn Tape.backward_with_custom(
+    t: Tape,
+    loss: Var,
+) -> TapeGrads needs { TapeCustomHost } fails { Error } {
+    let entry = tp_entry(t, loss)?
+    if entry.value.rank() != 0 { fail .NotScalar }
+    if !entry.requires_grad { fail .NoGradient }
+    t.vjp_with_custom(loss, Tensor.scalar(1.0))?
+}
+
+/// Computes `J(output)^T seed` on `t` with active `TapeCustomHost` support.
+pub fn Tape.vjp_with_custom(
+    t: Tape,
+    output: Var,
+    seed: Tensor,
+) -> TapeGrads needs { TapeCustomHost } fails { Error } {
     let entry = tp_entry(t, output)?
     if !entry.value.shape().eq(seed.shape()) { fail .IncompatibleShapes }
     if !entry.requires_grad { fail .NoGradient }
     let n = output.slot + 1
-    let grads: Vec<Option<(Var, Tensor)>> = Vec.filled(n, .None)
+    let grads: Vec<Option<(Var, Tensor)>> = Vec.with_capacity(n)
+    for _ in 0..n { grads.push(.None) }
     grads[output.slot] = .Some((output, seed.clone()))
+    let cp_done = Vec.filled(t.checkpoints.len(), false)
+
     for j in 0..n {
         let i = n - 1 - j
         let pair_opt = move grads[i].take()
         let .Some(pair) = pair_opt else { continue }
         let var = pair.0
-        let dy = move pair.1
-        tp_propagate(t, mut grads, var, dy)?
-        grads[i] = .Some((var, move dy))
+        let dy = tp_apply_registered_hooks(t.entries[i].hooks.view_of(), move pair.1)?
+        tp_check_saved_versions(t, i)?
+
+        if t.entries[i].op is .CheckpointMulti(cp_idx, out_pos) {
+            if !cp_done[cp_idx] {
+                cp_done[cp_idx] = true
+                let n_outs = t.checkpoints[cp_idx].out_slots.len()
+                let dys: Vec<Option<Tensor>> = Vec.with_capacity(n_outs)
+                for _ in 0..n_outs { dys.push(.None) }
+                dys[out_pos] = .Some(dy.clone())
+                // Collect any earlier-slot outputs of the same checkpoint group in one pass.
+                let base_slot = i - out_pos
+                for k in 0..out_pos {
+                    let s = base_slot + k
+                    if move grads[s].take() is .Some(kp) {
+                        let kdy = tp_apply_registered_hooks(t.entries[s].hooks.view_of(), move kp.1)?
+                        dys[k] = .Some(kdy.clone())
+                        if tp_should_keep_grad(t, s, output.slot) {
+                            grads[s] = .Some((kp.0, move kdy))
+                        }
+                    }
+                }
+                tp_checkpoint_many_vjp(t, mut grads, cp_idx, dys.view_of())?
+            }
+            if tp_should_keep_grad(t, i, output.slot) {
+                grads[i] = .Some((var, move dy))
+            }
+            continue
+        }
+
+        let dy_prop = tp_unwind_inplace_log(t, mut grads, i, dy.clone())?
+        tp_propagate_custom(t, mut grads, var, dy_prop)?
+        if tp_should_keep_grad(t, i, output.slot) {
+            grads[i] = .Some((var, move dy))
+        }
     }
     TapeGrads { entries: move grads }
+}
+
+/// Computes `J(output)^T seed` on `t` while invoking an inline closure `hook(var, dy) -> new_dy`
+/// on every variable reached during reverse accumulation (after any registered `GradHook`s).
+pub fn Tape.vjp_with_hook(
+    t: Tape,
+    output: Var,
+    seed: Tensor,
+    hook: (Var, Tensor) -> Tensor fails E,
+) -> TapeGrads fails { Error, E } {
+    let entry = tp_entry(t, output)?
+    if !entry.value.shape().eq(seed.shape()) { fail .IncompatibleShapes }
+    if !entry.requires_grad { fail .NoGradient }
+    let n = output.slot + 1
+    let grads: Vec<Option<(Var, Tensor)>> = Vec.with_capacity(n)
+    for _ in 0..n { grads.push(.None) }
+    grads[output.slot] = .Some((output, seed.clone()))
+    let cp_done = Vec.filled(t.checkpoints.len(), false)
+
+    for j in 0..n {
+        let i = n - 1 - j
+        let pair_opt = move grads[i].take()
+        let .Some(pair) = pair_opt else { continue }
+        let var = pair.0
+        let dy0 = tp_apply_registered_hooks(t.entries[i].hooks.view_of(), move pair.1)?
+        let dy = hook(var, dy0)?
+        if !dy.shape().eq(t.entries[i].value.shape()) { fail .IncompatibleShapes }
+        tp_check_saved_versions(t, i)?
+
+        if t.entries[i].op is .CheckpointMulti(cp_idx, out_pos) {
+            if !cp_done[cp_idx] {
+                cp_done[cp_idx] = true
+                let n_outs = t.checkpoints[cp_idx].out_slots.len()
+                let dys: Vec<Option<Tensor>> = Vec.with_capacity(n_outs)
+                for _ in 0..n_outs { dys.push(.None) }
+                dys[out_pos] = .Some(dy.clone())
+                let base_slot = i - out_pos
+                for k in 0..out_pos {
+                    let s = base_slot + k
+                    if move grads[s].take() is .Some(kp) {
+                        let kdy0 = tp_apply_registered_hooks(t.entries[s].hooks.view_of(), move kp.1)?
+                        let kdy = hook(kp.0, kdy0)?
+                        if !kdy.shape().eq(t.entries[s].value.shape()) { fail .IncompatibleShapes }
+                        dys[k] = .Some(kdy.clone())
+                        if tp_should_keep_grad(t, s, output.slot) {
+                            grads[s] = .Some((kp.0, move kdy))
+                        }
+                    }
+                }
+                tp_checkpoint_many_vjp(t, mut grads, cp_idx, dys.view_of())?
+            }
+            if tp_should_keep_grad(t, i, output.slot) {
+                grads[i] = .Some((var, move dy))
+            }
+            continue
+        }
+
+        let dy_prop = tp_unwind_inplace_log(t, mut grads, i, dy.clone())?
+        provide { TapeCustomHost.Default } {
+            tp_propagate_custom(t, mut grads, var, dy_prop)?
+        }
+        if tp_should_keep_grad(t, i, output.slot) {
+            grads[i] = .Some((var, move dy))
+        }
+    }
+    TapeGrads { entries: move grads }
+}
+
+/// Computes reverse-mode gradients for scalar `loss` while invoking inline `hook(var, dy) -> new_dy`
+/// on every reached variable.
+pub fn Tape.backward_with_hook(
+    t: Tape,
+    loss: Var,
+    hook: (Var, Tensor) -> Tensor fails E,
+) -> TapeGrads fails { Error, E } {
+    let entry = tp_entry(t, loss)?
+    if entry.value.rank() != 0 { fail .NotScalar }
+    if !entry.requires_grad { fail .NoGradient }
+    t.vjp_with_hook(loss, Tensor.scalar(1.0), hook)?
 }
 
 priv fn tp_sum_to(move delta: Tensor, target_shape: [u64]) -> Tensor fails { Error } {
@@ -224,7 +496,6 @@ priv fn tp_sum_to(move delta: Tensor, target_shape: [u64]) -> Tensor fails { Err
     let rank = dshape.len()
     let trank = target_shape.len()
     let extra = rank - trank
-    // Fast single-pass reduction when ONLY leading axes are broadcast-expanded (e.g. bias grad).
     if extra > 0 {
         let suffix_match = for j in 0..trank {
             if dshape[extra + j] != target_shape[j] { break false }
@@ -501,13 +772,11 @@ priv fn tp_matmul_vjp(
     let need_a = t.entries[a.slot].requires_grad
     let need_b = t.entries[b.slot].requires_grad
 
-    // Fast transpose-free paths for 2D, shared-right 3D+ Linear, and equal-batch matmul.
     if ra >= 2 && rb >= 2 && rdy >= 2 {
         let m = va.shape()[ra - 2]
         let k = va.shape()[ra - 1]
         let n = vb.shape()[rb - 1]
 
-        // 1. 2D matmul: A[m, k] @ B[k, n] -> dy[m, n]
         if ra == 2 && rb == 2 && rdy == 2 {
             if need_a {
                 let da_vals = Vec.filled(m * k, 0.0f32)
@@ -522,7 +791,6 @@ priv fn tp_matmul_vjp(
             return
         }
 
-        // 2. Shared-right batched Linear: A[..., m, k] @ B[k, n] -> dy[..., m, n]
         if ra > 2 && rb == 2 && rdy == ra && va.shape()[0..ra - 2].eq(dy.shape()[0..rdy - 2]) {
             let total_m = dy.numel() / n
             if need_a {
@@ -533,7 +801,6 @@ priv fn tp_matmul_vjp(
                 tp_accumulate(t, mut grads, a, Tensor { dims: va.dims.clone(), values: da_vals })?
             }
             if need_b {
-                // Directly computes sum_batch(A_b^T @ dy_b) as a single GEMM into [k, n]!
                 let db_vals = Vec.filled(k * n, 0.0f32)
                 sgemm_direct(
                     .Trans, .NoTrans, k, n, total_m, va.data(), dy.data(), mut db_vals.view_of_mut(),
@@ -543,7 +810,6 @@ priv fn tp_matmul_vjp(
             return
         }
 
-        // 3. Equal-batch contiguous matmul: A[B..., m, k] @ B[B..., k, n] -> dy[B..., m, n]
         if ra == rb && ra == rdy
             && va.shape()[0..ra - 2].eq(vb.shape()[0..rb - 2])
             && va.shape()[0..ra - 2].eq(dy.shape()[0..rdy - 2])
@@ -583,7 +849,6 @@ priv fn tp_matmul_vjp(
         }
     }
 
-    // General broadcast fallback (1D vectors, mismatched batch ranks/broadcast dims).
     if need_a {
         let da = dy.matmul(vb.transpose()?)?
         tp_accumulate(t, mut grads, a, move da)?
@@ -594,16 +859,21 @@ priv fn tp_matmul_vjp(
     }
 }
 
-priv fn tp_propagate(
+priv fn tp_propagate_custom(
     t: Tape,
     mut grads: Vec<Option<(Var, Tensor)>>,
     y_var: Var,
     dy: Tensor,
-) fails { Error } {
+) needs { TapeCustomHost } fails { Error } {
     let entry = t.entries[y_var.slot]
     let y = entry.value
     match entry.op {
         .Leaf | .RandUniform(_, _, _) => {}
+        .Cast(x, _) => {
+            if t.entries[x.slot].requires_grad {
+                tp_accumulate_view_add(t, mut grads, x, dy)?
+            }
+        }
         .Unary(x, kind) => {
             if t.entries[x.slot].requires_grad {
                 let dx = tp_unary_vjp(t.entries[x.slot].value, y, dy, kind)?
@@ -723,6 +993,22 @@ priv fn tp_propagate(
                 tp_accumulate(t, mut grads, x, move dx)?
             }
         }
+        .Unfold3d(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let target_sh = t.entries[x.slot].value.shape()
+                let out = Vec.filled(elements(target_sh)?, 0.0f32)
+                fold3d_into(dy, target_sh, window, mut out.view_of_mut())
+                tp_accumulate(t, mut grads, x, Tensor { dims: target_sh.to_vec(), values: out })?
+            }
+        }
+        .Fold3d(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dims = t.entries[x.slot].value.shape()
+                let out = Vec.filled(elements(dims)?, 0.0f32)
+                unfold3d_into(dy, dims, window, mut out.view_of_mut())
+                tp_accumulate(t, mut grads, x, Tensor { dims: dims.to_vec(), values: out })?
+            }
+        }
         .Select(cond, a, b) => {
             let vc = t.entries[cond.slot].value
             let zero = Tensor.scalar(0.0)
@@ -817,8 +1103,30 @@ priv fn tp_propagate(
                 tp_accumulate(t, mut grads, x, move dx)?
             }
         }
+        .Linalg { a, b, op: lop, aux_idx, aux_tensors } => {
+            tp_linalg_vjp(t, mut grads, a, b, y, dy, lop, aux_idx, aux_tensors.view_of())?
+        }
+        .Fft { x, axis, op: fop } => {
+            tp_fft_vjp(t, mut grads, x, axis, fop, dy)?
+        }
+        .QuantizedMatmul { x, qid, transpose_w } => {
+            tp_quant_matmul_vjp(t, mut grads, x, qid, transpose_w, dy)?
+        }
+        .SparseMatmul { sid, dense, transpose_s } => {
+            tp_sparse_matmul_vjp(t, mut grads, sid, dense, transpose_s, dy)?
+        }
+        .Structured24Matmul { x, s24id, transpose_w } => {
+            tp_s24_matmul_vjp(t, mut grads, x, s24id, transpose_w, dy)?
+        }
+        .FlashAttnVarlen { q, k, v, cu_q, cu_k, scale, causal, sliding_window } => {
+            tp_flash_attn_varlen_vjp(t, mut grads, q, k, v, cu_q, cu_k, scale, causal, sliding_window, y, dy)?
+        }
+        .Custom(cid) => {
+            tp_custom_vjp(t, mut grads, cid, y, dy)?
+        }
         .Checkpoint(idx) => {
             tp_checkpoint_vjp(t, mut grads, idx, dy)?
         }
+        .CheckpointMulti(_, _) => {}
     }
 }

@@ -1,4 +1,4 @@
-/// Activation checkpointing and rematerialization for eager `Tape` autograd.
+/// Single- and multi-output activation checkpointing and rematerialization for eager `Tape` autograd.
 namespace heme
 
 priv fn tp_mark_op_inputs(op: tp_Op, mut needed: Vec<bool>, limit: u64) {
@@ -12,17 +12,28 @@ priv fn tp_mark_op_inputs(op: tp_Op, mut needed: Vec<bool>, limit: u64) {
         | .LogSoftmax(x, _)
         | .Unfold(x, _)
         | .Fold(x, _)
+        | .Unfold3d(x, _)
+        | .Fold3d(x, _)
         | .Gather(x, _, _)
         | .IndexSelect(x, _, _)
         | .Slice { x, .. }
-        | .Pad(x, _, _, _, _) => {
+        | .Pad(x, _, _, _, _)
+        | .Cast(x, _)
+        | .Fft { x, .. }
+        | .QuantizedMatmul { x, .. }
+        | .SparseMatmul { dense: x, .. }
+        | .Structured24Matmul { x, .. } => {
             if x.slot < limit { needed[x.slot] = true }
+        }
+        .Linalg { a, b, .. } => {
+            if a.slot < limit { needed[a.slot] = true }
+            if b is .Some(bv) && bv.slot < limit { needed[bv.slot] = true }
         }
         .Binary(a, b, _) | .Matmul(a, b) | .ScatterAdd(a, _, b, _) | .IndexAdd(a, _, b, _) => {
             if a.slot < limit { needed[a.slot] = true }
             if b.slot < limit { needed[b.slot] = true }
         }
-        .Select(c, a, b) => {
+        .Select(c, a, b) | .FlashAttnVarlen { q: c, k: a, v: b, .. } => {
             if c.slot < limit { needed[c.slot] = true }
             if a.slot < limit { needed[a.slot] = true }
             if b.slot < limit { needed[b.slot] = true }
@@ -32,24 +43,33 @@ priv fn tp_mark_op_inputs(op: tp_Op, mut needed: Vec<bool>, limit: u64) {
                 if v.slot < limit { needed[v.slot] = true }
             }
         }
-        .Checkpoint(_) => {}
+        .Custom(_) | .Checkpoint(_) | .CheckpointMulti(_, _) => {}
     }
 }
 
-priv fn tp_build_checkpoint_recipe(
+priv fn tp_build_checkpoint_recipe_many(
     move scratch: Tape,
     inputs: [Var],
-    out_slot: u64,
+    out_slots: [u64],
 ) -> tp_Checkpoint {
-    let n = out_slot + 1
+    let max_slot: u64 = 0
+    for s in out_slots {
+        if s > max_slot { max_slot = s }
+    }
+    let n = max_slot + 1
     let needed = Vec.filled(n, false)
-    needed[out_slot] = true
+    for s in out_slots { needed[s] = true }
     for j in 0..n {
         let i = n - 1 - j
         if !needed[i] { continue }
         match scratch.entries[i].op {
-            .Checkpoint(cidx) => {
+            .Checkpoint(cidx) | .CheckpointMulti(cidx, _) => {
                 for v in scratch.checkpoints[cidx].inputs {
+                    if v.slot < n { needed[v.slot] = true }
+                }
+            }
+            .Custom(cid) => {
+                for v in scratch.custom_ops[cid].inputs {
                     if v.slot < n { needed[v.slot] = true }
                 }
             }
@@ -70,7 +90,13 @@ priv fn tp_build_checkpoint_recipe(
         }
         let shape = scratch.entries[i].value.shape().to_vec()
         match scratch.entries[i].op {
-            .Leaf => steps.push(.Const(scratch.entries[i].value.clone()))
+            .Leaf => {
+                if scratch.entries[i].typed is .Some(tt) {
+                    steps.push(.TypedConst(tt.clone()))
+                } else {
+                    steps.push(.Const(scratch.entries[i].value.clone()))
+                }
+            }
             .RandUniform(rshape, seed, counter) => {
                 steps.push(.RandUniform(rshape.clone(), seed, counter))
             }
@@ -78,10 +104,12 @@ priv fn tp_build_checkpoint_recipe(
         }
     }
 
+    let primary_out = if out_slots.is_empty() { 0 } else { out_slots[0] }
     tp_Checkpoint {
         inputs: inputs.to_vec(),
         steps,
-        out_slot,
+        out_slot: primary_out,
+        out_slots: out_slots.to_vec(),
         children: move scratch.checkpoints,
     }
 }
@@ -93,18 +121,22 @@ priv fn tp_map_var(map: [Option<Var>], v: Var) -> Var fails { Error } {
     fail .NotEvaluated
 }
 
-priv fn tp_replay_checkpoint(
+priv fn tp_replay_checkpoint_many(
     mut target: Tape,
     cp: tp_Checkpoint,
     input_vars: [Var],
-) -> Var fails { Error } {
+) -> Vec<Var> fails { Error } {
     let n = cp.steps.len()
     let map: Vec<Option<Var>> = Vec.filled(n, .None)
+    let child_replayed: Vec<Option<Vec<Var>>> = Vec.with_capacity(cp.children.len())
+    for _ in 0..cp.children.len() { child_replayed.push(.None) }
+
     for i in 0..n {
         let v: Option<Var> = match cp.steps[i] {
             .Unused => .None
             .Input(k) => .Some(input_vars[k])
             .Const(val) => .Some(target.const_var(val))
+            .TypedConst(tt) => .Some(target.typed_const(tt.clone())?)
             .RandUniform(rshape, seed, counter) => {
                 let u = Tensor.rand_uniform(rshape, seed, counter)?
                 let op = if target.tracing {
@@ -129,6 +161,8 @@ priv fn tp_replay_checkpoint(
                     .LogSoftmax(x, axis) => target.log_softmax(tp_map_var(map, x)?, axis)?
                     .Unfold(x, window) => target.unfold(tp_map_var(map, x)?, window)?
                     .Fold(x, window) => target.fold(tp_map_var(map, x)?, shape, window)?
+                    .Unfold3d(x, window) => target.unfold3d(tp_map_var(map, x)?, window)?
+                    .Fold3d(x, window) => target.fold3d(tp_map_var(map, x)?, shape, window)?
                     .Select(c, a, b) => target.select(
                         tp_map_var(map, c)?,
                         tp_map_var(map, a)?,
@@ -161,19 +195,70 @@ priv fn tp_replay_checkpoint(
                     .Pad(x, axis, before, after, mode) => {
                         target.pad_axis(tp_map_var(map, x)?, axis, before, after, mode)?
                     }
+                    .Cast(x, dt) => target.cast(tp_map_var(map, x)?, dt)?
+                    .Fft { x, axis, op: fop } => tp_fft_replay(mut target, tp_map_var(map, x)?, axis, fop)?
+                    .Linalg { a, b, op: lop, aux_idx, .. } => {
+                        let ma = tp_map_var(map, a)?
+                        let mb: Option<Var> = if b is .Some(bv) { .Some(tp_map_var(map, bv)?) } else { .None }
+                        tp_linalg_replay(mut target, ma, mb, lop, aux_idx)?
+                    }
+                    .FlashAttnVarlen { q, k, v, cu_q, cu_k, scale, causal, sliding_window } => {
+                        tp_flash_attn_varlen_impl(
+                            mut target,
+                            tp_map_var(map, q)?,
+                            tp_map_var(map, k)?,
+                            tp_map_var(map, v)?,
+                            cu_q,
+                            cu_k,
+                            scale,
+                            causal,
+                            sliding_window,
+                        )?
+                    }
                     .Checkpoint(child_idx) => {
                         let child = cp.children[child_idx]
                         let child_ins: Vec<Var> = Vec.with_capacity(child.inputs.len())
                         for ci in child.inputs { child_ins.push(tp_map_var(map, ci)?) }
-                        tp_replay_checkpoint(mut target, child, child_ins)?
+                        let outs = tp_replay_checkpoint_many(mut target, child, child_ins)?
+                        outs[0]
                     }
+                    .CheckpointMulti(child_idx, out_pos) => {
+                        if child_replayed[child_idx] is .Some(cached) {
+                            cached[out_pos]
+                        } else {
+                            let child = cp.children[child_idx]
+                            let child_ins: Vec<Var> = Vec.with_capacity(child.inputs.len())
+                            for ci in child.inputs { child_ins.push(tp_map_var(map, ci)?) }
+                            let outs = tp_replay_checkpoint_many(mut target, child, child_ins)?
+                            let picked = outs[out_pos]
+                            child_replayed[child_idx] = .Some(move outs)
+                            picked
+                        }
+                    }
+                    .QuantizedMatmul { .. }
+                    | .SparseMatmul { .. }
+                    | .Structured24Matmul { .. }
+                    | .Custom(_) => fail .UnsupportedOp
                 }
                 .Some(res)
             }
         }
         map[i] = v
     }
-    tp_map_var(map, Var { slot: cp.out_slot, id: 0 })?
+    let out_vars: Vec<Var> = Vec.with_capacity(cp.out_slots.len())
+    for s in cp.out_slots {
+        out_vars.push(tp_map_var(map, Var { slot: s, id: 0 })?)
+    }
+    out_vars
+}
+
+priv fn tp_replay_checkpoint(
+    mut target: Tape,
+    cp: tp_Checkpoint,
+    input_vars: [Var],
+) -> Var fails { Error } {
+    let outs = tp_replay_checkpoint_many(mut target, cp, input_vars)?
+    outs[0]
 }
 
 /// Runs `forward_fn` over `inputs` under `no_grad` so no interior intermediate activations
@@ -190,25 +275,109 @@ pub fn Tape.checkpoint(
         checkpoints: [],
         recording: t.recording,
         tracing: true,
+        autocast_dtype: t.autocast_dtype,
     }
     let scratch_ins: Vec<Var> = Vec.with_capacity(inputs.len())
     for inp in inputs {
         let entry = tp_entry(t, inp)?
         let req = entry.requires_grad
         if req { any_tracked = true }
-        scratch_ins.push(tp_push(mut scratch, entry.value.clone(), .Leaf, req && t.recording))
+        if entry.dtype != .F32 {
+            let tt = tp_read_typed(t, inp)?
+            scratch_ins.push(tp_push_typed(mut scratch, move tt, .Leaf, req && t.recording, [])?)
+        } else {
+            scratch_ins.push(tp_push(mut scratch, entry.value.clone(), .Leaf, req && t.recording))
+        }
     }
     let sub_out = forward_fn(mut scratch, scratch_ins)?
     let out_entry = tp_entry(scratch, sub_out)?
     let out_val = out_entry.value.clone()
+    let out_dt = out_entry.dtype
+    let out_tt: Option<TypedTensor> = if out_dt != .F32 { .Some(tp_read_typed(scratch, sub_out)?) } else { .None }
     let out_tracked = t.recording && any_tracked && out_entry.requires_grad
     if !out_tracked {
-        return tp_push(mut t, move out_val, .Leaf, false)
+        return tp_push_full(mut t, move out_val, .Leaf, false, out_dt, move out_tt, [])
     }
-    let recipe = tp_build_checkpoint_recipe(move scratch, inputs, sub_out.slot)
+    let recipe = tp_build_checkpoint_recipe_many(move scratch, inputs, [sub_out.slot])
     let idx = t.checkpoints.len()
     t.checkpoints.push(move recipe)
-    tp_push(mut t, move out_val, .Checkpoint(idx), true)
+    tp_push_full(mut t, move out_val, .Checkpoint(idx), true, out_dt, move out_tt, [])
+}
+
+/// Multi-output activation checkpointing: runs `forward_fn` under `no_grad`, discarding all
+/// interior intermediates and recording a shared checkpoint recipe for all returned `Var`s.
+/// During `backward`, `vjp`, `jvp`, or `backward_differentiable`, the segment is rematerialized
+/// at most ONCE even when gradients flow into multiple outputs!
+pub fn Tape.checkpoint_many(
+    mut t: Tape,
+    inputs: [Var],
+    forward_fn: (mut Tape, [Var]) -> Vec<Var> fails E,
+) -> Vec<Var> fails { Error, E } {
+    let any_tracked = false
+    let scratch = Tape {
+        entries: [],
+        checkpoints: [],
+        recording: t.recording,
+        tracing: true,
+        autocast_dtype: t.autocast_dtype,
+    }
+    let scratch_ins: Vec<Var> = Vec.with_capacity(inputs.len())
+    for inp in inputs {
+        let entry = tp_entry(t, inp)?
+        let req = entry.requires_grad
+        if req { any_tracked = true }
+        if entry.dtype != .F32 {
+            let tt = tp_read_typed(t, inp)?
+            scratch_ins.push(tp_push_typed(mut scratch, move tt, .Leaf, req && t.recording, [])?)
+        } else {
+            scratch_ins.push(tp_push(mut scratch, entry.value.clone(), .Leaf, req && t.recording))
+        }
+    }
+    let sub_outs = forward_fn(mut scratch, scratch_ins)?
+    if sub_outs.is_empty() { return [] }
+
+    let out_slots: Vec<u64> = Vec.with_capacity(sub_outs.len())
+    let out_vals: Vec<Tensor> = Vec.with_capacity(sub_outs.len())
+    let out_dts: Vec<DType> = Vec.with_capacity(sub_outs.len())
+    let out_tts: Vec<Option<TypedTensor>> = Vec.with_capacity(sub_outs.len())
+    let out_reqs: Vec<bool> = Vec.with_capacity(sub_outs.len())
+    let any_out_tracked = false
+    for so in sub_outs {
+        let oe = tp_entry(scratch, so)?
+        out_slots.push(so.slot)
+        out_vals.push(oe.value.clone())
+        out_dts.push(oe.dtype)
+        if oe.dtype != .F32 {
+            out_tts.push(.Some(tp_read_typed(scratch, so)?))
+        } else {
+            out_tts.push(.None)
+        }
+        let tr = t.recording && any_tracked && oe.requires_grad
+        if tr { any_out_tracked = true }
+        out_reqs.push(tr)
+    }
+
+    if !any_out_tracked {
+        let res: Vec<Var> = Vec.with_capacity(sub_outs.len())
+        for k in 0..sub_outs.len() {
+            res.push(tp_push_full(
+                mut t, out_vals[k].clone(), .Leaf, false, out_dts[k], out_tts[k].clone(), [],
+            ))
+        }
+        return res
+    }
+
+    let recipe = tp_build_checkpoint_recipe_many(move scratch, inputs, out_slots.view_of())
+    let idx = t.checkpoints.len()
+    t.checkpoints.push(move recipe)
+    let res: Vec<Var> = Vec.with_capacity(sub_outs.len())
+    for k in 0..sub_outs.len() {
+        let op: tp_Op = if out_reqs[k] { .CheckpointMulti(idx, k) } else { .Leaf }
+        res.push(tp_push_full(
+            mut t, out_vals[k].clone(), move op, out_reqs[k], out_dts[k], out_tts[k].clone(), [],
+        ))
+    }
+    res
 }
 
 /// Returns the number of activation-checkpointed segments recorded on `t`.
@@ -217,7 +386,11 @@ pub fn Tape.checkpoint_count(t: Tape) -> u64 { t.checkpoints.len() }
 priv fn tp_checkpoint_saved_bytes(cp: tp_Checkpoint) -> u64 {
     let bytes: u64 = 0
     for step in cp.steps {
-        if step is .Const(val) { bytes += val.numel() * 4 }
+        match step {
+            .Const(val) => { bytes += val.values.len() * 4 }
+            .TypedConst(tt) => { bytes += tt.bytes.len() }
+            _ => {}
+        }
     }
     for child in cp.children {
         bytes += tp_checkpoint_saved_bytes(child)
@@ -225,12 +398,17 @@ priv fn tp_checkpoint_saved_bytes(cp: tp_Checkpoint) -> u64 {
     bytes
 }
 
-/// Returns total tensor bytes retained on `t` (all tape entries plus any constant tensors
-/// retained in checkpoint recipes), allowing verification of checkpoint memory savings.
+/// Returns total tensor bytes retained on `t` (live tape entries plus any constant tensors
+/// retained in checkpoint recipes), allowing verification of checkpoint and `no_grad` memory savings.
 pub fn Tape.saved_tensor_bytes(t: Tape) -> u64 {
     let bytes: u64 = 0
     for entry in t.entries {
-        bytes += entry.value.numel() * 4
+        if entry.var.id == 0 { continue }
+        if entry.typed is .Some(tt) {
+            bytes += tt.bytes.len()
+        } else {
+            bytes += entry.value.values.len() * 4
+        }
     }
     for cp in t.checkpoints {
         bytes += tp_checkpoint_saved_bytes(cp)
@@ -246,10 +424,14 @@ priv fn tp_checkpoint_vjp(
 ) fails { Error } {
     let cp = t.checkpoints[idx]
     let sub = Tape.new()
+    sub.autocast_dtype = t.autocast_dtype
     let sub_ins: Vec<Var> = Vec.with_capacity(cp.inputs.len())
     for inp in cp.inputs {
         let entry = t.entries[inp.slot]
-        if entry.requires_grad {
+        if entry.dtype != .F32 {
+            let tt = tp_read_typed(t, inp)?
+            sub_ins.push(tp_push_typed(mut sub, move tt, .Leaf, entry.requires_grad, [])?)
+        } else if entry.requires_grad {
             sub_ins.push(sub.var(entry.value))
         } else {
             sub_ins.push(sub.const_var(entry.value))
@@ -265,25 +447,85 @@ priv fn tp_checkpoint_vjp(
     }
 }
 
+priv fn tp_checkpoint_many_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    idx: u64,
+    dys: [Option<Tensor>],
+) fails { Error } {
+    let cp = t.checkpoints[idx]
+    let sub = Tape.new()
+    sub.autocast_dtype = t.autocast_dtype
+    let sub_ins: Vec<Var> = Vec.with_capacity(cp.inputs.len())
+    for inp in cp.inputs {
+        let entry = t.entries[inp.slot]
+        if entry.dtype != .F32 {
+            let tt = tp_read_typed(t, inp)?
+            sub_ins.push(tp_push_typed(mut sub, move tt, .Leaf, entry.requires_grad, [])?)
+        } else if entry.requires_grad {
+            sub_ins.push(sub.var(entry.value))
+        } else {
+            sub_ins.push(sub.const_var(entry.value))
+        }
+    }
+    let sub_outs = tp_replay_checkpoint_many(mut sub, cp, sub_ins)?
+    let surrogate: Option<Var> = .None
+    for k in 0..sub_outs.len() {
+        if k < dys.len() && dys[k] is .Some(dy_k) && sub.requires_grad(sub_outs[k])? {
+            let seed_v = sub.const_var(dy_k)
+            let term = sub.sum(sub.mul(sub_outs[k], seed_v)?)?
+            surrogate = match surrogate {
+                .Some(prev) => .Some(sub.add(prev, term)?)
+                .None => .Some(term)
+            }
+        }
+    }
+    let .Some(loss) = surrogate else { return }
+    let sub_grads = sub.backward(loss)?
+    for k in 0..cp.inputs.len() {
+        if sub_grads.has(sub_ins[k]) {
+            tp_accumulate(t, mut grads, cp.inputs[k], sub_grads.get(sub_ins[k])?)?
+        }
+    }
+}
+
 priv fn tp_checkpoint_jvp(
     t: Tape,
     tangents: [Option<(Var, Tensor)>],
     idx: u64,
 ) -> Option<Tensor> fails { Error } {
+    let outs = tp_checkpoint_many_jvp(t, tangents, idx)?
+    if outs.is_empty() { .None } else { outs[0].clone() }
+}
+
+priv fn tp_checkpoint_many_jvp(
+    t: Tape,
+    tangents: [Option<(Var, Tensor)>],
+    idx: u64,
+) -> Vec<Option<Tensor>> fails { Error } {
     let cp = t.checkpoints[idx]
+    let n_outs = cp.out_slots.len()
     let any_tangent = for inp in cp.inputs {
         if tp_tangent_of(tangents, inp).is_some() { break true }
     } else {
         false
     }
-    if !any_tangent { return .None }
+    if !any_tangent {
+        let empty: Vec<Option<Tensor>> = Vec.with_capacity(n_outs)
+        for _ in 0..n_outs { empty.push(.None) }
+        return empty
+    }
 
     let sub = Tape.new()
+    sub.autocast_dtype = t.autocast_dtype
     let sub_ins: Vec<Var> = Vec.with_capacity(cp.inputs.len())
     let pairs: Vec<(Var, Tensor)> = []
     for inp in cp.inputs {
         let entry = t.entries[inp.slot]
-        let sv = if entry.requires_grad {
+        let sv = if entry.dtype != .F32 {
+            let tt = tp_read_typed(t, inp)?
+            tp_push_typed(mut sub, move tt, .Leaf, entry.requires_grad, [])?
+        } else if entry.requires_grad {
             sub.var(entry.value)
         } else {
             sub.const_var(entry.value)
@@ -293,13 +535,21 @@ priv fn tp_checkpoint_jvp(
         }
         sub_ins.push(sv)
     }
-    let sub_out = tp_replay_checkpoint(mut sub, cp, sub_ins)?
-    let sub_tangents = sub.jvp(sub_out, pairs)?
-    if sub_tangents.has(sub_out) {
-        .Some(sub_tangents.get(sub_out)?)
-    } else {
-        .None
+    let sub_outs = tp_replay_checkpoint_many(mut sub, cp, sub_ins)?
+    let max_out = sub_outs[0]
+    for o in sub_outs {
+        if o.slot > max_out.slot { max_out = o }
     }
+    let sub_tangents = sub.jvp(max_out, pairs)?
+    let res: Vec<Option<Tensor>> = Vec.with_capacity(sub_outs.len())
+    for o in sub_outs {
+        if sub_tangents.has(o) {
+            res.push(.Some(sub_tangents.get(o)?))
+        } else {
+            res.push(.None)
+        }
+    }
+    res
 }
 
 priv fn tp_checkpoint_diff_vjp(
@@ -308,27 +558,45 @@ priv fn tp_checkpoint_diff_vjp(
     idx: u64,
     dy: Var,
 ) fails { Error } {
+    tp_checkpoint_many_diff_vjp(mut t, mut d, idx, [.Some(dy)])?
+}
+
+priv fn tp_checkpoint_many_diff_vjp(
+    mut t: Tape,
+    mut d: TapeDiffGrads,
+    idx: u64,
+    dys: [Option<Var>],
+) fails { Error } {
     let cp = t.checkpoints[idx].clone()
     let inputs = cp.inputs.clone()
     let remat_start = t.entries.len()
-    let remat_out = tp_replay_checkpoint(mut t, cp, inputs)?
-    if remat_out.slot < remat_start {
-        tp_diff_accumulate(mut t, mut d, remat_out, dy)?
-        return
+    let remat_outs = tp_replay_checkpoint_many(mut t, cp, inputs)?
+    let max_remat = remat_start
+    for ro in remat_outs {
+        if ro.slot + 1 > max_remat { max_remat = ro.slot + 1 }
     }
-    if !t.entries[remat_out.slot].requires_grad { return }
     let prev_d_len = d.entries.len()
-    let remat_end = remat_out.slot + 1
-    if d.entries.len() < remat_end {
-        d.entries.reserve(remat_end - d.entries.len())
-        while d.entries.len() < remat_end { d.entries.push(.None) }
+    if d.entries.len() < max_remat {
+        d.entries.reserve(max_remat - d.entries.len())
+        while d.entries.len() < max_remat { d.entries.push(.None) }
     }
-    d.entries[remat_out.slot] = .Some((remat_out, dy))
-    let count = remat_end - remat_start
-    for m in 0..count {
-        let k = remat_end - 1 - m
-        let .Some(local_pair) = d.entries[k] else { continue }
-        tp_diff_propagate(mut t, mut d, local_pair.0, local_pair.1)?
+    for k in 0..remat_outs.len() {
+        if k < dys.len() && dys[k] is .Some(dy_k) {
+            let ro = remat_outs[k]
+            if ro.slot < remat_start {
+                tp_diff_accumulate(mut t, mut d, ro, dy_k)?
+            } else if t.entries[ro.slot].requires_grad {
+                tp_diff_accumulate(mut t, mut d, ro, dy_k)?
+            }
+        }
+    }
+    if max_remat > remat_start {
+        let count = max_remat - remat_start
+        for m in 0..count {
+            let k = max_remat - 1 - m
+            let .Some(local_pair) = d.entries[k] else { continue }
+            tp_diff_propagate(mut t, mut d, local_pair.0, local_pair.1)?
+        }
     }
     d.entries.truncate(prev_d_len)
 }
