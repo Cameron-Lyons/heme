@@ -1,0 +1,543 @@
+/// Comprehensive tests for Milestone 1: op-level AMP autocast & FP8 delayed scaling,
+/// ExtendedOptimizer variants, stateful optimizers (Adam8Bit, PagedAdamW, Shampoo, SOAP,
+/// Sophia, Prodigy, ScheduleFreeAdamW, SAM, Lookahead), Strong Wolfe L-BFGS, SWA update_bn,
+/// new LR/momentum schedulers, and ORPO/KTO/SimPO/IPO/RewardModel/OnlineRollout RLHF.
+namespace heme
+
+priv fn m1_close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn m1_quad_graph() -> (Graph, Node, Node, Node) fails { Error } {
+    let g = Graph.new()
+    let w = g.parameter(Tensor.new([2, 2], [2.5, -1.5, 1.8, -2.2])?)
+    let b = g.parameter(Tensor.new([2], [1.2, -0.9])?)
+    let target_w = g.constant(Tensor.new([2, 2], [0.5, -0.25, 0.75, 0.25])?)
+    let target_b = g.constant(Tensor.new([2], [-0.2, 0.4])?)
+    let diff_w = g.sub(w, target_w)?
+    let diff_b = g.sub(b, target_b)?
+    let loss = g.add(g.mean(g.square(diff_w)?)?, g.mean(g.square(diff_b)?)?)?
+    (move g, w, b, loss)
+}
+
+test "op-level AutocastPolicy, apply_autocast, AmpTrainer.new_autocast, and FP8 delayed scaling" {
+    let bf16_pol = AutocastPolicy.bf16()
+    let g_cls = Graph.new()
+    let n0 = g_cls.data(Tensor.ones([2, 2])?)
+    let n1 = g_cls.data(Tensor.ones([2, 2])?)
+    assert bf16_pol.classify_op(.Matmul(n0, n1)) is .LowerPrecision
+    assert bf16_pol.classify_op(.LogSoftmax(n0, 1)) is .KeepFp32
+    assert bf16_pol.classify_op(.Reduce(n0, .Mean, .None)) is .KeepFp32
+    assert bf16_pol.classify_op(.Unary(n0, .Exp)) is .KeepFp32
+    assert bf16_pol.classify_op(.Binary(n0, n1, .Div)) is .KeepFp32
+    assert bf16_pol.classify_op(.Unary(n0, .Relu)) is .Promote
+
+    // Build MLP graph with Matmul (allowlist) + LogSoftmax + Mean (denylist)
+    let g = Graph.new()
+    let x = g.data(Tensor.new([4, 3], [
+        1.0, 0.5, -0.5,
+        -1.0, 0.2, 0.8,
+        0.3, -0.7, 1.2,
+        -0.4, 1.1, -0.2,
+    ])?)
+    let w = g.named_parameter("fc.weight", Tensor.new([3, 2], [0.4, -0.3, 0.2, 0.5, -0.1, 0.3])?)?
+    let logits = g.matmul(x, w)?
+    let lsm = g.log_softmax(logits, 1)?
+    let target = g.data(Tensor.new([4, 2], [
+        1.0, 0.0,
+        0.0, 1.0,
+        1.0, 0.0,
+        0.0, 1.0,
+    ])?)
+    let loss = g.neg(g.mean(g.mul(lsm, target)?)?)?
+
+    let scaler = GradScaler.new(128.0, 2.0, 0.5, 4)?
+    let amp = AmpTrainer.new_autocast(
+        mut g,
+        loss,
+        .Adam { lr: 0.05 },
+        TrainConfig {},
+        scaler,
+        AutocastPolicy.bf16(),
+    )?
+    // Verify master parameter stays F32, allowlist lowered, denylist pinned, weight cast cached.
+    assert g.dtype(w)? == .F32
+    assert amp.lowered_ops() >= 1
+    assert amp.fp32_pinned_ops() >= 2
+    assert amp.weight_casts().len() == 1
+    assert amp.weight_casts()[0].master_param == w
+    assert amp.weight_casts()[0].compute_dtype == .BF16
+
+    let first = amp.step(mut g)?
+    let last = first
+    for _ in 0..25 {
+        last = amp.step(mut g)?
+    }
+    assert first.stepped && last.stepped
+    assert last.loss < first.loss
+    assert amp.applied_steps() == 26
+
+    // Builder-time AutocastContext caches repeated parameter weight casts.
+    let g2 = Graph.new()
+    let ctx = AutocastContext.new(AutocastPolicy.fp16())
+    let x2 = g2.data(Tensor.ones([2, 2])?)
+    let w2 = g2.parameter(Tensor.ones([2, 2])?)
+    let y1 = ctx.matmul(mut g2, x2, w2)?
+    let y2 = ctx.matmul(mut g2, y1, w2)?
+    let _ = ctx.log_softmax(mut g2, y2, 1)?
+    assert ctx.weight_casts().len() == 1
+
+    // FP8 delayed amax scaling state (Hybrid E4M3 fwd + E5M2 bwd, circular history + margin).
+    let fp8 = Fp8DelayedScalingState.new(Fp8ScalingConfig {
+        format: .Hybrid,
+        amax_history_len: 3,
+        margin: 1,
+        amax_algo: .Max,
+    })?
+    let act_id = fp8.register("act", false)?
+    let grad_id = fp8.register("grad", true)?
+    assert fp8.scale_for(act_id)? == 1.0
+    let sample_t = Tensor.new([4], [2.0, -4.0, 1.0, 0.5])?
+    let dq0 = fp8.quantize_dequantize(act_id, sample_t)?
+    assert m1_close(dq0.data()[1], -4.0, 0.5)
+    // Scale updates ONLY on step_update (delayed!).
+    assert fp8.scale_for(act_id)? == 1.0
+    fp8.observe_amax(grad_id, 8.0)?
+    fp8.step_update()
+    // E4M3 max=448, amax=4, margin=1 -> (448/4)/2 = 56.0
+    assert m1_close(fp8.scale_for(act_id)?, 56.0, 1.0e-3)
+    // E5M2 max=57344, amax=8, margin=1 -> (57344/8)/2 = 3584.0
+    assert m1_close(fp8.scale_for(grad_id)?, 3584.0, 1.0e-2)
+
+    // AmpTrainer with FP8 autocast wires Fp8DelayedScalingState automatically.
+    let (g3, _, _, loss3) = m1_quad_graph()?
+    let amp_fp8 = AmpTrainer.new_autocast(
+        mut g3,
+        loss3,
+        .Adam { lr: 0.05 },
+        TrainConfig {},
+        GradScaler.new(1.0, 2.0, 0.5, 4)?,
+        AutocastPolicy.fp8_e4m3(),
+    )?
+    assert amp_fp8.fp8_state().is_some()
+    let _ = amp_fp8.step(mut g3)?
+}
+
+test "ExtendedOptimizer static-graph optimizers all converge cleanly" {
+    let opts: Vec<ExtendedOptimizer> = [
+        .AdaBelief { lr: 0.1, rectify: false },
+        .AdaBelief { lr: 0.1, rectify: true },
+        .RAdam { lr: 0.1 },
+        .NAdam { lr: 0.1 },
+        .Adadelta { lr: 2.0, rho: 0.9, epsilon: 1.0e-4 },
+        .Lamb { lr: 0.1, weight_decay: 0.0 },
+        .Lars { lr: 0.5, momentum: 0.9, trust_coef: 0.1, weight_decay: 0.0 },
+        .Adafactor { lr: 0.1, scale_parameter: true },
+    ]
+    for opt in opts {
+        let (g, _, _, loss) = m1_quad_graph()?
+        g.minimize_extended(loss, opt)?
+        let l0 = g.train_step()?
+        let l_last = l0
+        for _ in 0..45 {
+            l_last = g.train_step()?
+        }
+        assert l_last.is_finite()
+        assert l_last < l0 * 0.25
+        // Checkpoint round-trip works with ExtendedOptimizer metadata!
+        let ckpt = g.checkpoint()?
+        g.restore(ckpt)?
+    }
+}
+
+test "Adam8Bit, PagedAdamW, Prodigy, ScheduleFreeAdamW, SAM, and Lookahead converge" {
+    // 1. Adam8Bit: converges and uses far fewer state bytes than FP32 (8 B/elem)
+    let g1 = Graph.new()
+    let init_vals = Vec.from_fn(256) { i => ((i % 7).to_f32() - 3.0) * 0.4 }
+    let w1 = g1.parameter(Tensor.from_vec([16, 16], move init_vals)?)
+    let loss1 = g1.mean(g1.square(w1)?)?
+    let a8 = Adam8Bit.new(mut g1, loss1, Adam8BitConfig { lr: 0.1, block_size: 64 })?
+    // 256 elems * 2 bytes + 4 blocks * 2 * 4 bytes = 544 bytes vs 2048 bytes for FP32!
+    assert a8.state_bytes() == 544
+    let a8_l0 = a8.step(mut g1)?
+    let a8_last = a8_l0
+    for _ in 0..35 { a8_last = a8.step(mut g1)? }
+    assert a8_last < a8_l0 * 0.1
+
+    // 2. PagedAdamW: strictly enforces max_resident_pages with real page faults & evictions
+    let g2 = Graph.new()
+    let w2 = g2.parameter(Tensor.from_vec([16, 16], Vec.filled(256, 1.5f32))?)
+    let loss2 = g2.mean(g2.square(w2)?)?
+    let paged = PagedAdamW.new(mut g2, loss2, PagedAdamWConfig {
+        lr: 0.1,
+        page_size: 32,
+        max_resident_pages: 2,
+        compress_evicted: true,
+    })?
+    assert paged.total_pages() == 8
+    let p_l0 = paged.step(mut g2)?
+    let p_last = p_l0
+    for _ in 0..20 { p_last = paged.step(mut g2)? }
+    assert paged.resident_pages() <= 2
+    assert paged.page_faults() > 8
+    assert paged.evictions() > 0
+    assert p_last < p_l0 * 0.25
+
+    // 3. Prodigy: adapts d automatically from d0 = 1e-6
+    let (g3, _, _, loss3) = m1_quad_graph()?
+    let prod = Prodigy.new(mut g3, loss3, ProdigyConfig { lr: 1.0, d0: 1.0e-4 })?
+    let pr_l0 = prod.step(mut g3)?
+    let pr_last = pr_l0
+    for _ in 0..45 { pr_last = prod.step(mut g3)? }
+    assert prod.current_d() > 1.0e-4
+    assert pr_last < pr_l0 * 0.2
+
+    // 4. ScheduleFreeAdamW: converges and supports eval_mode / train_mode switching
+    let (g4, _, _, loss4) = m1_quad_graph()?
+    let sf = ScheduleFreeAdamW.new(mut g4, loss4, ScheduleFreeConfig { lr: 0.15, warmup_steps: 5 })?
+    let sf_l0 = sf.step(mut g4)?
+    let sf_last = sf_l0
+    for _ in 0..45 { sf_last = sf.step(mut g4)? }
+    assert sf_last < sf_l0 * 0.1
+    sf.eval_mode(mut g4)?
+    assert sf.is_eval_mode()
+    g4.forward_to(loss4)?
+    let eval_loss = g4.read(loss4)?.item()?
+    assert eval_loss < sf_l0 * 0.2
+    sf.train_mode(mut g4)?
+    assert !sf.is_eval_mode()
+
+    // 5. SAM & Adaptive SAM
+    let (g5, _, _, loss5) = m1_quad_graph()?
+    let sam = Sam.new(mut g5, loss5, SamConfig {
+        rho: 0.05,
+        adaptive: true,
+        base: .AdamW { lr: 0.1, weight_decay: 0.0 },
+    })?
+    let (s_l0, s_adv0) = sam.step(mut g5)?
+    assert s_adv0 >= s_l0
+    let s_last = s_l0
+    for _ in 0..35 {
+        let (bl, _) = sam.step(mut g5)?
+        s_last = bl
+    }
+    assert s_last < s_l0 * 0.1
+
+    // 6. Lookahead wrapping static-graph Adam
+    let (g6, _, _, loss6) = m1_quad_graph()?
+    g6.minimize(loss6, .Adam { lr: 0.1 })?
+    let la = Lookahead.new(g6, LookaheadConfig { k: 3, alpha: 0.5 })?
+    let (la_l0, sync0) = la.step(mut g6)?
+    assert !sync0
+    let la_last = la_l0
+    let sync_count: u64 = 0
+    for _ in 0..29 {
+        let (l, s) = la.step(mut g6)?
+        la_last = l
+        if s { sync_count += 1 }
+    }
+    assert sync_count == 10 && la.slow_steps() == 10
+    assert la_last < la_l0 * 0.15
+    la.apply_slow_weights(mut g6)?
+    la.restore_fast_weights(mut g6)?
+}
+
+test "Shampoo, SOAP, and Sophia (Gauss-Newton & Hutchinson) converge" {
+    // 1. Shampoo
+    let (g1, _, _, loss1) = m1_quad_graph()?
+    let sh = Shampoo.new(mut g1, loss1, ShampooConfig { lr: 0.1, precondition_frequency: 2 })?
+    let sh0 = sh.step(mut g1)?
+    let sh_last = sh0
+    for _ in 0..35 { sh_last = sh.step(mut g1)? }
+    assert sh_last < sh0 * 0.1
+
+    // 2. SOAP
+    let (g2, _, _, loss2) = m1_quad_graph()?
+    let sp = Soap.new(mut g2, loss2, SoapConfig { lr: 0.1, precondition_frequency: 3 })?
+    let sp0 = sp.step(mut g2)?
+    let sp_last = sp0
+    for _ in 0..35 { sp_last = sp.step(mut g2)? }
+    assert sp_last < sp0 * 0.1
+
+    // 3. Sophia (Gauss-Newton)
+    let (g3, _, _, loss3) = m1_quad_graph()?
+    let so_gn = Sophia.new(mut g3, loss3, SophiaConfig {
+        lr: 0.05,
+        beta1: 0.9,
+        rho: 1.0,
+        weight_decay: 0.0,
+        hessian_update_freq: 2,
+        estimator: .GaussNewton,
+    })?
+    let gn0 = so_gn.step(mut g3)?
+    let gn_last = gn0
+    for _ in 0..60 { gn_last = so_gn.step(mut g3)? }
+    assert gn_last < gn0 * 0.1
+    assert so_gn.hessian_updates() >= 25
+
+    // 4. Sophia (Hutchinson diagonal Hessian)
+    let (g4, _, _, loss4) = m1_quad_graph()?
+    let so_h = Sophia.new(mut g4, loss4, SophiaConfig {
+        lr: 0.05,
+        beta1: 0.9,
+        rho: 1.0,
+        weight_decay: 0.0,
+        hessian_update_freq: 5,
+        estimator: .Hutchinson,
+    })?
+    let h0 = so_h.step(mut g4)?
+    let h_last = h0
+    for _ in 0..60 { h_last = so_h.step(mut g4)? }
+    assert h_last < h0 * 0.1
+    assert so_h.hessian_updates() >= 10
+}
+
+test "Lbfgs StrongWolfe line search converges on Rosenbrock function" {
+    let g = Graph.new()
+    let x = g.parameter(Tensor.new([1], [-1.2])?)
+    let y = g.parameter(Tensor.new([1], [1.0])?)
+    let one = g.scalar(1.0)
+    let a = g.sub(one, x)?
+    let b = g.sub(y, g.square(x)?)?
+    let loss = g.sum(g.add(g.square(a)?, g.mul(g.square(b)?, g.scalar(100.0))?)?)?
+
+    let lbfgs = Lbfgs.new(mut g, loss, LbfgsConfig {
+        lr: 1.0,
+        history_size: 10,
+        line_search: .StrongWolfe,
+        c1: 1.0e-4,
+        c2: 0.9,
+        max_line_search: 25,
+        tolerance_grad: 1.0e-5,
+    })?
+    let final_loss = lbfgs.optimize(mut g, 60)?
+    assert final_loss < 1.0e-4
+    let xv = g.read(x)?.data()[0]
+    let yv = g.read(y)?.data()[0]
+    assert m1_close(xv, 1.0, 2.0e-2) && m1_close(yv, 1.0, 2.0e-2)
+}
+
+test "Swa.update_bn recomputes exact cumulative BatchNorm running statistics" {
+    let g = Graph.new()
+    let x = g.data(Tensor.zeros([2, 2])?)
+    let bn = BatchNorm1d.new(mut g, 2, 0.1, 1.0e-5)?
+    let _ = bn.forward(mut g, x)?
+
+    // Put graph in eval mode to verify update_bn restores eval mode afterward.
+    g.eval()
+    let swa = Swa.new(g, 0)?
+    swa.update(g)?
+
+    // Batch 1 (2 samples): channel 0 = [1, 3] (mean 2, unbiased var 2), channel 1 = [10, 14] (mean 12, var 8)
+    let b1 = Tensor.new([2, 2], [1.0, 10.0, 3.0, 14.0])?
+    // Batch 2 (2 samples): channel 0 = [5, 7] (mean 6, unbiased var 2), channel 1 = [2, 6] (mean 4, var 8)
+    let b2 = Tensor.new([2, 2], [5.0, 2.0, 7.0, 6.0])?
+    let processed = swa.update_bn(mut g, x, [move b1, move b2])?
+    assert processed == 4
+    assert !g.is_training()
+    assert !swa.is_applied()
+
+    // Sample-weighted cumulative average of batch stats: mean = [(2+6)/2=4, (12+4)/2=8], var = [2, 8]
+    let rm = g.read(bn.running_mean)?.data()
+    let rv = g.read(bn.running_var)?.data()
+    assert m1_close(rm[0], 4.0, 1.0e-4) && m1_close(rm[1], 8.0, 1.0e-4)
+    assert m1_close(rv[0], 2.0, 1.0e-4) && m1_close(rv[1], 8.0, 1.0e-4)
+}
+
+priv fn m1_lambda_decay(step: u64) -> f32 {
+    1.0 / (1.0 + step.to_f32())
+}
+
+test "ReduceOnPlateau Max/Rel/cooldown, Cyclic, InverseSqrt, OneCycle momentum, LambdaLr, and ChainedScheduler" {
+    // 1. ReduceOnPlateau Max + Rel + cooldown
+    let rp = ReduceOnPlateau.new_with_options(0.1, 0.5, 1, 0.001, 0.1, .Max, .Rel, 2)?
+    assert rp.mode() == .Max && rp.threshold_mode() == .Rel && rp.cooldown() == 2
+    assert m1_close(rp.step(0.50), 0.1, 1.0e-6) // initial best = 0.50
+    // 0.54 <= 0.50 * 1.1 = 0.55 -> NOT an improvement (bad_epochs = 1)
+    assert m1_close(rp.step(0.54), 0.1, 1.0e-6)
+    // Next non-improvement triggers reduction to 0.05 and starts cooldown=2
+    assert m1_close(rp.step(0.54), 0.05, 1.0e-6)
+    assert rp.in_cooldown() && rp.cooldown_counter() == 2
+    // During 2 cooldown steps, LR must NOT reduce again
+    assert m1_close(rp.step(0.1), 0.05, 1.0e-6)
+    assert m1_close(rp.step(0.1), 0.05, 1.0e-6)
+    assert !rp.in_cooldown()
+    // Serialize/deserialize preserves mode, threshold_mode, cooldown!
+    let json_s = rp.export_state().to_json()
+    let rp_j = ReduceOnPlateau.from_state(PlateauState.from_json(json_s)?)?
+    assert rp_j.mode() == .Max && rp_j.threshold_mode() == .Rel && rp_j.cooldown() == 2
+    let bin_s = rp.to_bytes()
+    let rp_b = ReduceOnPlateau.from_bytes(bin_s)?
+    assert rp_b.mode() == .Max && rp_b.threshold_mode() == .Rel && rp_b.cooldown() == 2
+
+    // 2. CyclicLR (Triangular, Triangular2, ExpRange) + momentum cycling
+    let cyc = ExtendedLrSchedule.Cyclic {
+        base_lr: 0.01,
+        max_lr: 0.11,
+        step_size_up: 2,
+        mode: .Triangular2,
+        cycle_momentum: true,
+        base_momentum: 0.8,
+        max_momentum: 0.9,
+    }
+    assert m1_close(cyc.lr_at(0)?, 0.01, 1.0e-6)
+    assert m1_close(cyc.lr_at(2)?, 0.11, 1.0e-6)
+    assert m1_close(cyc.lr_at(4)?, 0.01, 1.0e-6)
+    // Second cycle amplitude halved: 0.01 + 0.05 = 0.06
+    assert m1_close(cyc.lr_at(6)?, 0.06, 1.0e-6)
+    let m_peak = cyc.momentum_at(2)? ?? 0.0
+    assert m1_close(m_peak, 0.8, 1.0e-6)
+    let cyc_exp = ExtendedLrSchedule.Cyclic {
+        base_lr: 0.01,
+        max_lr: 0.11,
+        step_size_up: 2,
+        mode: .ExpRange(0.5),
+    }
+    // step 2: raw=1.0, scale=0.5^2=0.25 -> 0.01 + 0.10*0.25 = 0.035
+    assert m1_close(cyc_exp.lr_at(2)?, 0.035, 1.0e-6)
+
+    // 3. InverseSqrt (Noam / T5)
+    let isq = ExtendedLrSchedule.InverseSqrt { base_lr: 0.1, warmup_steps: 4, min_lr: 0.01 }
+    assert m1_close(isq.lr_at(0)?, 0.0, 1.0e-6)
+    assert m1_close(isq.lr_at(2)?, 0.05, 1.0e-6)
+    assert m1_close(isq.lr_at(4)?, 0.1, 1.0e-6)
+    // At step 16: elapsed=12, ref=4 -> 0.1 * sqrt(4/16) = 0.05
+    assert m1_close(isq.lr_at(16)?, 0.05, 1.0e-6)
+
+    // 4. OneCycle momentum / beta1 scheduling
+    let oc = ExtendedLrSchedule.OneCycle {
+        max_lr: 0.1,
+        total_steps: 10,
+        pct_start: 0.3,
+        cycle_momentum: true,
+        base_momentum: 0.85,
+        max_momentum: 0.95,
+    }
+    let (lr0, mom0) = oc.lr_and_momentum_at(0)?
+    let (lr3, mom3) = oc.lr_and_momentum_at(3)?
+    let (_, mom10) = oc.lr_and_momentum_at(10)?
+    assert lr3 > lr0
+    assert m1_close(mom0 ?? 0.0, 0.95, 1.0e-6)
+    assert m1_close(mom3 ?? 0.0, 0.85, 1.0e-6)
+    assert m1_close(mom10 ?? 0.0, 0.95, 1.0e-6)
+
+    // 5. LambdaLr & ChainedScheduler
+    let lam = LambdaLr.new(0.2, m1_lambda_decay)?
+    assert m1_close(lam.lr_at(0)?, 0.2, 1.0e-6)
+    assert m1_close(lam.lr_at(3)?, 0.05, 1.0e-6)
+    let scale = 0.25f32
+    assert m1_close(LambdaLr.eval_with(0.4, 2) { s => scale * s.to_f32() }?, 0.2, 1.0e-6)
+
+    let chain = ChainedScheduler.new(0.1)?
+    chain.add_core(.LinearWarmup { base_lr: 1.0, warmup_steps: 4 })?
+    chain.add_core(.Exponential { base_lr: 1.0, gamma: 0.5 })?
+    chain.add_lambda(m1_lambda_decay)?
+    // step 2: 0.1 * (2/4) * (0.5^2) * (1/3) = 0.1 * 0.5 * 0.25 / 3 = 0.004166667
+    assert m1_close(chain.lr_at(2)?, 0.004166667, 1.0e-6)
+    assert chain.num_schedules() == 3
+}
+
+test "ORPO, KTO, SimPO, IPO, RewardModel, and OnlineRolloutTrainer parity and training" {
+    // 1. ORPO graph vs eager parity + trainer step
+    let g_orpo = Graph.new()
+    let c_lp = g_orpo.parameter(Tensor.new([2], [-1.5, -1.2])?)
+    let r_lp = g_orpo.parameter(Tensor.new([2], [-1.0, -0.8])?)
+    let orpo_cfg = OrpoConfig { lambda: 0.2 }
+    let orpo_tr = OrpoTrainer.new(mut g_orpo, c_lp, r_lp, orpo_cfg, .Adam { lr: 0.1 }, TrainConfig {})?
+    let orpo_e0 = orpo_tr.eval_step(mut g_orpo)?
+    assert m1_close(orpo_e0.loss, g_orpo.read(orpo_tr.loss_node())?.item()?, 1.0e-5)
+    let orpo_m0 = orpo_tr.step(mut g_orpo)?
+    let orpo_ml = orpo_m0
+    for _ in 0..15 { orpo_ml = orpo_tr.step(mut g_orpo)? }
+    assert orpo_ml.loss < orpo_m0.loss
+
+    // 2. KTO graph vs eager parity + trainer step
+    let g_kto = Graph.new()
+    let p_kto = g_kto.parameter(Tensor.new([4], [-1.2, -0.9, -0.8, -1.1])?)
+    let ref_kto = g_kto.constant(Tensor.new([4], [-1.0, -1.0, -1.0, -1.0])?)
+    let lbl_kto = g_kto.constant(Tensor.new([4], [1.0, 1.0, 0.0, 0.0])?)
+    let kto_tr = KtoTrainer.new(
+        mut g_kto, p_kto, ref_kto, lbl_kto, KtoConfig { beta: 0.5 }, .Adam { lr: 0.1 }, TrainConfig {},
+    )?
+    let kto_e = kto_tr.eval_step(mut g_kto)?
+    assert m1_close(kto_e.loss, g_kto.read(kto_tr.loss_node())?.item()?, 1.0e-5)
+    let kto_m0 = kto_tr.step(mut g_kto)?
+    let kto_ml = kto_m0
+    for _ in 0..20 { kto_ml = kto_tr.step(mut g_kto)? }
+    assert kto_ml.loss < kto_m0.loss
+
+    // 3. SimPO graph vs eager parity + trainer step
+    let g_simpo = Graph.new()
+    let sc = g_simpo.parameter(Tensor.new([2], [-1.4, -1.1])?)
+    let sr = g_simpo.parameter(Tensor.new([2], [-1.0, -0.9])?)
+    let simpo_tr = SimpoTrainer.new(
+        mut g_simpo, sc, sr, SimpoConfig { beta: 2.0, gamma: 0.5 }, .Adam { lr: 0.1 }, TrainConfig {},
+    )?
+    let simpo_e = simpo_tr.eval_step(mut g_simpo)?
+    assert m1_close(simpo_e.loss, g_simpo.read(simpo_tr.loss_node())?.item()?, 1.0e-5)
+    let simpo_m0 = simpo_tr.step(mut g_simpo)?
+    let simpo_ml = simpo_m0
+    for _ in 0..15 { simpo_ml = simpo_tr.step(mut g_simpo)? }
+    assert simpo_ml.loss < simpo_m0.loss && simpo_ml.reward_accuracy >= 0.99
+
+    // 4. IPO graph vs eager parity + trainer step
+    let g_ipo = Graph.new()
+    let ipc = g_ipo.parameter(Tensor.new([2], [-1.2, -1.0])?)
+    let ipr = g_ipo.parameter(Tensor.new([2], [-1.0, -0.9])?)
+    let irc = g_ipo.constant(Tensor.new([2], [-1.0, -1.0])?)
+    let irr = g_ipo.constant(Tensor.new([2], [-1.0, -1.0])?)
+    let ipo_tr = IpoTrainer.new(
+        mut g_ipo, ipc, ipr, irc, irr, IpoConfig { beta: 0.5 }, .Adam { lr: 0.1 }, TrainConfig {},
+    )?
+    let ipo_e = ipo_tr.eval_step(mut g_ipo)?
+    assert m1_close(ipo_e.loss, g_ipo.read(ipo_tr.loss_node())?.item()?, 1.0e-5)
+    let ipo_m0 = ipo_tr.step(mut g_ipo)?
+    let ipo_ml = ipo_m0
+    for _ in 0..25 { ipo_ml = ipo_tr.step(mut g_ipo)? }
+    assert ipo_ml.loss < ipo_m0.loss * 0.2
+
+    // 5. RewardModelTrainer
+    let g_rm = Graph.new()
+    let rm_c = g_rm.parameter(Tensor.new([3], [-0.5, 0.0, -0.2])?)
+    let rm_r = g_rm.parameter(Tensor.new([3], [0.5, 0.4, 0.3])?)
+    let rm_tr = RewardModelTrainer.new(
+        mut g_rm, rm_c, rm_r, RewardModelConfig { margin: 0.2, center_rewards_coef: 0.01 },
+        .Adam { lr: 0.2 }, TrainConfig {},
+    )?
+    let rm0 = rm_tr.step(mut g_rm)?
+    let rml = rm0
+    for _ in 0..20 { rml = rm_tr.step(mut g_rm)? }
+    assert rml.loss < rm0.loss && rml.accuracy == 1.0
+
+    // 6. OnlineRolloutTrainer (GRPO loop)
+    let g_pol = Graph.new()
+    let pol_logps = g_pol.parameter(Tensor.new([4, 2], [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0])?)
+    let old_in = g_pol.data(Tensor.zeros([4, 2])?)
+    let ref_in = g_pol.data(Tensor.zeros([4, 2])?)
+    let adv_in = g_pol.data(Tensor.zeros([4, 2])?)
+    let grpo_tr = GrpoTrainer.new(
+        mut g_pol, pol_logps, old_in, ref_in, adv_in, .None, GrpoConfig {}, .Adam { lr: 0.05 }, TrainConfig {},
+    )?
+
+    let online = OnlineRolloutTrainer.new(OnlineRlhfConfig { group_size: 2, update_epochs: 2 })?
+    let prompts: Vec<Tensor> = [Tensor.new([2], [1.0, 2.0])?, Tensor.new([2], [3.0, 4.0])?]
+    let rep = online.run_grpo_step(
+        mut g_pol,
+        prompts,
+        { _g, prompt, gi =>
+            let resp = Tensor.new([2], [prompt.data()[0] + gi.to_f32(), prompt.data()[1]])?
+            let olp = Tensor.new([2], [-0.9 - 0.1 * gi.to_f32(), -1.0])?
+            (move resp, move olp)
+        },
+        { _p, _r => Tensor.new([2], [-1.0, -1.0])? },
+        { _p, resp => resp.data()[0] },
+        { mut gr, batch =>
+            gr.assign(old_in, batch.old_logps.clone())?
+            gr.assign(ref_in, batch.ref_logps.clone())?
+            gr.assign(adv_in, batch.advantages.clone())?
+            grpo_tr.step(mut gr)?
+        },
+    )?
+    assert rep.step == 1 && rep.num_rollouts == 4 && rep.mean_reward.is_finite()
+    assert online.total_rollouts() == 4
+}

@@ -1,0 +1,1246 @@
+/// Stateful advanced optimizers on `Graph`:
+/// - `Adam8Bit` (blockwise 8-bit dynamic-exponent quantized moments)
+/// - `PagedAdamW` (LRU-evicted paged optimizer state with bounded resident pages)
+/// - `Prodigy` (D-Adaptation learning-rate-free AdamW)
+/// - `ScheduleFreeAdamW` (Road Less Scheduled dual-iterate AdamW)
+/// - `Sam` (Sharpness-Aware Minimization and Adaptive SAM)
+/// - `Lookahead` (k-step fast weights + slow weight interpolation wrapper)
+namespace heme
+
+// --- Shared flat parameter/gradient helpers (prefix: aopt_) ---
+
+priv fn aopt_collect_pairs(mut g: Graph, loss: Node) -> (Vec<Node>, Vec<Node>, Vec<Vec<u64>>, u64) fails { Error } {
+    if g.shape(loss)?.len() != 0 { fail .NotScalar }
+    let count = g.steps.len()
+    errdefer discard_graph_steps(mut g, count)
+    let gradients = cw_backward_for_training(mut g, loss)?
+    let pairs = collect_all_pairs(g, gradients)
+    if pairs.is_empty() { fail .NoParameters }
+    let params: Vec<Node> = Vec.with_capacity(pairs.len())
+    let grads: Vec<Node> = Vec.with_capacity(pairs.len())
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(pairs.len())
+    let total: u64 = 0
+    for pair in pairs {
+        let sh = g.shape(pair.0)?.to_vec()
+        total += elements(sh)?
+        params.push(pair.0)
+        grads.push(pair.1)
+        shapes.push(move sh)
+    }
+    (move params, move grads, move shapes, total)
+}
+
+priv fn aopt_read_f32_param(g: Graph, node: Node) -> Vec<f32> fails { Error } {
+    let vals = g.read(node)?.data()
+    let out: Vec<f32> = Vec.with_capacity(vals.len())
+    for v in vals {
+        if !v.is_finite() { fail .NonFinite }
+        out.push(v)
+    }
+    out
+}
+
+priv fn aopt_write_f32_param(mut g: Graph, node: Node, shape: [u64], values: [f32]) fails { Error } {
+    for v in values {
+        if !v.is_finite() { fail .NonFinite }
+    }
+    let t = Tensor.from_vec(shape, values.to_vec())?
+    g.assign(node, move t)?
+}
+
+// --- Dynamic-exponent 8-bit quantization maps (bitsandbytes style) ---
+
+// Builds a 256-entry monotonically increasing nonlinear dynamic-exponent codebook in `[-1, 1]`
+// (signed) or `[0, 1]` (unsigned), concentrating resolution near zero like Dettmers et al. (2022).
+priv fn aopt_build_dynamic_map(signed: bool) -> Vec<f32> {
+    let table: Vec<f32> = Vec.with_capacity(256)
+    if signed {
+        // Symmetric nonlinear power-curve map covering [-1.0, 1.0] with exact 0.0 at index 128.
+        for i in 0..256u64 {
+            if i == 128 {
+                table.push(0.0)
+            } else if i < 128 {
+                let u = (128.0 - i.to_f64()) / 128.0
+                table.push((-u.pow(2.5)).to_f32())
+            } else {
+                let u = (i.to_f64() - 128.0) / 127.0
+                table.push(u.pow(2.5).to_f32())
+            }
+        }
+    } else {
+        for i in 0..256u64 {
+            let u = i.to_f64() / 255.0
+            table.push(u.pow(2.5).to_f32())
+        }
+    }
+    table
+}
+
+priv fn aopt_quantize_scalar(val: f32, table: [f32]) -> u8 {
+    // Binary search for nearest entry in monotonically increasing 256-entry `table`.
+    let lo: u64 = 0
+    let hi: u64 = 255
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if table[mid] < val {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return 0u8 }
+    let d_hi = (table[lo] - val).abs()
+    let d_lo = (val - table[lo - 1]).abs()
+    if d_lo <= d_hi { (lo - 1).to_u8() } else { lo.to_u8() }
+}
+
+priv fn aopt_quantize_block(
+    src: [f32],
+    start: u64,
+    end: u64,
+    table: [f32],
+    mut dst: [u8],
+) -> f32 {
+    let absmax: f32 = 0.0
+    for i in start..end {
+        let a = src[i].abs()
+        if a > absmax { absmax = a }
+    }
+    if absmax == 0.0 || !absmax.is_finite() {
+        let zero_code = aopt_quantize_scalar(0.0, table)
+        for i in start..end { dst[i] = zero_code }
+        return 0.0
+    }
+    let inv = 1.0 / absmax.to_f64()
+    for i in start..end {
+        let norm = (src[i].to_f64() * inv).to_f32()
+        dst[i] = aopt_quantize_scalar(norm, table)
+    }
+    absmax
+}
+
+// =========================================================================
+// 1. Adam8Bit (Blockwise 8-Bit Quantized AdamW — Dettmers et al. 2022)
+// =========================================================================
+
+/// Hyperparameters for `Adam8Bit` blockwise 8-bit quantized AdamW.
+@derive(Copy, Eq, Show)
+pub struct Adam8BitConfig {
+    pub lr: f32 = 0.001
+    pub beta1: f32 = 0.9
+    pub beta2: f32 = 0.999
+    pub epsilon: f32 = 1.0e-8
+    pub weight_decay: f32 = 0.01
+    /// Number of state elements sharing one FP32 blockwise absmax scale (`>= 1`).
+    pub block_size: u64 = 2048
+}
+
+priv struct Adam8BitParamState {
+    priv m_q: Vec<u8>
+    priv m_scale: Vec<f32>
+    priv v_q: Vec<u8>
+    priv v_scale: Vec<f32>
+}
+
+/// Blockwise 8-bit quantized AdamW optimizer storing first and second moments as
+/// 8-bit nonlinear dynamic-exponent codes with per-block FP32 absmax scales (~4x state savings).
+pub struct Adam8Bit {
+    priv objective: Node
+    priv params: Vec<Node>
+    priv grads: Vec<Node>
+    priv shapes: Vec<Vec<u64>>
+    priv states: Vec<Adam8BitParamState>
+    priv signed_map: Vec<f32>
+    priv unsigned_map: Vec<f32>
+    priv config: Adam8BitConfig
+    priv step_count: u64
+}
+
+/// Configures `Adam8Bit` over all unfrozen parameters reaching scalar `loss` on `g`.
+pub fn Adam8Bit.new(mut g: Graph, loss: Node, config: Adam8BitConfig) -> Adam8Bit fails { Error } {
+    if !valid_rate(config.lr, config.weight_decay)
+        || !valid_decay(config.beta1)
+        || !valid_decay(config.beta2)
+        || !config.epsilon.is_finite() || config.epsilon <= 0.0
+        || config.block_size == 0
+    {
+        fail .InvalidHyperparameter
+    }
+    let (params, grads, shapes, _) = aopt_collect_pairs(mut g, loss)?
+    let signed_map = aopt_build_dynamic_map(true)
+    let unsigned_map = aopt_build_dynamic_map(false)
+    let zero_s = aopt_quantize_scalar(0.0, signed_map)
+    let zero_u = aopt_quantize_scalar(0.0, unsigned_map)
+    let states: Vec<Adam8BitParamState> = Vec.with_capacity(params.len())
+    for sh in shapes {
+        let n = elements(sh)?
+        let n_blocks = (n + config.block_size - 1) / config.block_size
+        states.push(Adam8BitParamState {
+            m_q: Vec.filled(n, zero_s),
+            m_scale: Vec.filled(n_blocks, 0.0f32),
+            v_q: Vec.filled(n, zero_u),
+            v_scale: Vec.filled(n_blocks, 0.0f32),
+        })
+    }
+    Adam8Bit {
+        objective: loss,
+        params,
+        grads,
+        shapes,
+        states,
+        signed_map,
+        unsigned_map,
+        config,
+        step_count: 0,
+    }
+}
+
+/// Executes one blockwise-8-bit AdamW step on `g` and returns the pre-update scalar loss.
+pub fn Adam8Bit.step(mut opt: Adam8Bit, mut g: Graph) -> f32 fails { Error } {
+    let _ = g.step(opt.objective)?
+    g.forward()?
+    let loss_val = g.read(opt.objective)?.item()?
+    if !loss_val.is_finite() { fail .NonFinite }
+
+    let next_step = opt.step_count + 1
+    let b1 = opt.config.beta1.to_f64()
+    let b2 = opt.config.beta2.to_f64()
+    let lr = opt.config.lr.to_f64()
+    let wd = opt.config.weight_decay.to_f64()
+    let eps = opt.config.epsilon.to_f64()
+    let c1 = 1.0 - b1.pow(next_step.to_f64())
+    let c2 = 1.0 - b2.pow(next_step.to_f64())
+    let bs = opt.config.block_size
+
+    let pending_w: Vec<Vec<f32>> = Vec.with_capacity(opt.params.len())
+    let pending_st: Vec<Adam8BitParamState> = Vec.with_capacity(opt.params.len())
+
+    for pi in 0..opt.params.len() {
+        let w = aopt_read_f32_param(g, opt.params[pi])?
+        let grad = aopt_read_f32_param(g, opt.grads[pi])?
+        let n = w.len()
+        let st = opt.states[pi]
+        let new_m_q = Vec.filled(n, 0u8)
+        let new_v_q = Vec.filled(n, 0u8)
+        let n_blocks = st.m_scale.len()
+        let new_m_s = Vec.filled(n_blocks, 0.0f32)
+        let new_v_s = Vec.filled(n_blocks, 0.0f32)
+        let m_block = Vec.filled(std.num.min(bs, n), 0.0f32)
+        let v_block = Vec.filled(std.num.min(bs, n), 0.0f32)
+
+        for bi in 0..n_blocks {
+            let start = bi * bs
+            let end = std.num.min(start + bs, n)
+            let len = end - start
+            let ms = st.m_scale[bi].to_f64()
+            let vs = st.v_scale[bi].to_f64()
+            for j in 0..len {
+                let idx = start + j
+                let gv = grad[idx].to_f64()
+                let m_prev = opt.signed_map[st.m_q[idx].to_u64()].to_f64() * ms
+                let v_prev = opt.unsigned_map[st.v_q[idx].to_u64()].to_f64() * vs
+                let m_new = b1 * m_prev + (1.0 - b1) * gv
+                let v_new = b2 * v_prev + (1.0 - b2) * gv * gv
+                m_block[j] = m_new.to_f32()
+                v_block[j] = v_new.to_f32()
+                let m_hat = m_new / c1
+                let v_hat = v_new / c2
+                let upd = m_hat / (v_hat.sqrt() + eps) + wd * w[idx].to_f64()
+                let next_w = (w[idx].to_f64() - lr * upd).to_f32()
+                if !next_w.is_finite() { fail .NonFinite }
+                w[idx] = next_w
+            }
+            new_m_s[bi] = aopt_quantize_block(
+                m_block, 0, len, opt.signed_map, mut new_m_q.slice_mut(start, end),
+            )
+            new_v_s[bi] = aopt_quantize_block(
+                v_block, 0, len, opt.unsigned_map, mut new_v_q.slice_mut(start, end),
+            )
+        }
+        pending_w.push(move w)
+        pending_st.push(Adam8BitParamState {
+            m_q: move new_m_q,
+            m_scale: move new_m_s,
+            v_q: move new_v_q,
+            v_scale: move new_v_s,
+        })
+    }
+
+    for pi in 0..opt.params.len() {
+        aopt_write_f32_param(mut g, opt.params[pi], opt.shapes[pi], pending_w[pi])?
+    }
+    opt.states = move pending_st
+    opt.step_count = next_step
+    loss_val
+}
+
+/// Updates the learning rate in place.
+pub fn Adam8Bit.set_lr(mut opt: Adam8Bit, lr: f32) fails { Error } {
+    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    opt.config.lr = lr
+}
+
+/// Returns the current learning rate.
+pub fn Adam8Bit.lr(opt: Adam8Bit) -> f32 { opt.config.lr }
+/// Returns the number of completed steps.
+pub fn Adam8Bit.steps(opt: Adam8Bit) -> u64 { opt.step_count }
+
+/// Returns the total byte footprint of all quantized 8-bit moment arrays and blockwise scales.
+pub fn Adam8Bit.state_bytes(opt: Adam8Bit) -> u64 {
+    let total: u64 = 0
+    for st in opt.states {
+        total += st.m_q.len() + st.v_q.len() + (st.m_scale.len() + st.v_scale.len()) * 4
+    }
+    total
+}
+
+// =========================================================================
+// 2. PagedAdamW (Bounded-Resident LRU Paged Optimizer State)
+// =========================================================================
+
+/// Hyperparameters for `PagedAdamW` with fixed-size state pages and LRU eviction.
+@derive(Copy, Eq, Show)
+pub struct PagedAdamWConfig {
+    pub lr: f32 = 0.001
+    pub beta1: f32 = 0.9
+    pub beta2: f32 = 0.999
+    pub epsilon: f32 = 1.0e-8
+    pub weight_decay: f32 = 0.01
+    /// Number of parameter elements per state page (`>= 1`).
+    pub page_size: u64 = 1024
+    /// Maximum number of state pages kept hot/resident at once (`>= 1`).
+    pub max_resident_pages: u64 = 4
+    /// Compress evicted cold pages to BF16 (2 bytes/elem) instead of F32 (4 bytes/elem).
+    pub compress_evicted: bool = true
+}
+
+priv enum PagedStateStorage {
+    Resident { m: Vec<f32>, v: Vec<f32>, last_tick: u64 }
+    EvictedF32 { m: Vec<f32>, v: Vec<f32> }
+    EvictedBf16 { m_bf16: Vec<u16>, v_bf16: Vec<u16> }
+}
+
+/// Paged AdamW optimizer partitioning `(m, v)` state across fixed-size pages with a bounded
+/// resident working set, LRU eviction to cold storage, and page-fault/eviction telemetry.
+pub struct PagedAdamW {
+    priv objective: Node
+    priv params: Vec<Node>
+    priv grads: Vec<Node>
+    priv shapes: Vec<Vec<u64>>
+    priv param_offsets: Vec<u64>
+    priv total_elems: u64
+    priv pages: Vec<PagedStateStorage>
+    priv resident_count: u64
+    priv access_tick: u64
+    priv page_faults: u64
+    priv evictions: u64
+    priv config: PagedAdamWConfig
+    priv step_count: u64
+}
+
+/// Configures `PagedAdamW` over all unfrozen parameters reaching scalar `loss` on `g`.
+pub fn PagedAdamW.new(mut g: Graph, loss: Node, config: PagedAdamWConfig) -> PagedAdamW fails { Error } {
+    if !valid_rate(config.lr, config.weight_decay)
+        || !valid_decay(config.beta1)
+        || !valid_decay(config.beta2)
+        || !config.epsilon.is_finite() || config.epsilon <= 0.0
+        || config.page_size == 0
+        || config.max_resident_pages == 0
+    {
+        fail .InvalidHyperparameter
+    }
+    let (params, grads, shapes, total_elems) = aopt_collect_pairs(mut g, loss)?
+    let param_offsets: Vec<u64> = Vec.with_capacity(params.len())
+    let off: u64 = 0
+    for sh in shapes {
+        param_offsets.push(off)
+        off += elements(sh)?
+    }
+    let n_pages = (total_elems + config.page_size - 1) / config.page_size
+    let pages: Vec<PagedStateStorage> = Vec.with_capacity(n_pages)
+    for p in 0..n_pages {
+        let start = p * config.page_size
+        let len = std.num.min(config.page_size, total_elems - start)
+        if config.compress_evicted {
+            pages.push(.EvictedBf16 { m_bf16: Vec.filled(len, 0u16), v_bf16: Vec.filled(len, 0u16) })
+        } else {
+            pages.push(.EvictedF32 { m: Vec.filled(len, 0.0f32), v: Vec.filled(len, 0.0f32) })
+        }
+    }
+    PagedAdamW {
+        objective: loss,
+        params,
+        grads,
+        shapes,
+        param_offsets,
+        total_elems,
+        pages,
+        resident_count: 0,
+        access_tick: 0,
+        page_faults: 0,
+        evictions: 0,
+        config,
+        step_count: 0,
+    }
+}
+
+priv fn paged_f32_to_bf16_u16(v: f32) -> u16 {
+    let bits = v.to_bits()
+    let lsb = (bits >> 16) & 1u32
+    let rounded = bits.wrapping_add(0x7FFFu32.wrapping_add(lsb))
+    (rounded >> 16).to_u16()
+}
+
+priv fn paged_bf16_u16_to_f32(b: u16) -> f32 {
+    std.f32.from_bits(b.to_u32() << 16)
+}
+
+priv fn paged_evict_lru(mut opt: PagedAdamW, skip_page: u64) {
+    let victim: Option<u64> = .None
+    let oldest_tick: u64 = std.u64.MAX
+    for i in 0..opt.pages.len() {
+        if i == skip_page { continue }
+        if opt.pages[i] is .Resident { last_tick, .. } {
+            if last_tick < oldest_tick {
+                oldest_tick = last_tick
+                victim = .Some(i)
+            }
+        }
+    }
+    let .Some(vi) = victim else { return }
+    let old = std.Vec.replace(
+        mut opt.pages,
+        vi,
+        .EvictedF32 { m: [], v: [] },
+    ) ?? .EvictedF32 { m: [], v: [] }
+    if old is .Resident { m, v, .. } {
+        if opt.config.compress_evicted {
+            let m_bf = [paged_f32_to_bf16_u16(x) for x in m]
+            let v_bf = [paged_f32_to_bf16_u16(x) for x in v]
+            opt.pages[vi] = .EvictedBf16 { m_bf16: move m_bf, v_bf16: move v_bf }
+        } else {
+            opt.pages[vi] = .EvictedF32 { m: move m, v: move v }
+        }
+        opt.resident_count -= 1
+        opt.evictions += 1
+    }
+}
+
+priv fn paged_ensure_resident(mut opt: PagedAdamW, page_idx: u64) {
+    opt.access_tick += 1
+    let tick = opt.access_tick
+    if opt.pages[page_idx] is .Resident { .. } {
+        let cur = std.Vec.replace(mut opt.pages, page_idx, .EvictedF32 { m: [], v: [] })
+        ?? .EvictedF32 { m: [], v: [] }
+        if cur is .Resident { m, v, .. } {
+            opt.pages[page_idx] = .Resident { m: move m, v: move v, last_tick: tick }
+        }
+        return
+    }
+    while opt.resident_count >= opt.config.max_resident_pages {
+        paged_evict_lru(mut opt, page_idx)
+        if opt.resident_count >= opt.config.max_resident_pages { break }
+    }
+    let cold = std.Vec.replace(mut opt.pages, page_idx, .EvictedF32 { m: [], v: [] })
+        ?? .EvictedF32 { m: [], v: [] }
+    match cold {
+        .EvictedF32 { m, v } => {
+            opt.pages[page_idx] = .Resident { m: move m, v: move v, last_tick: tick }
+        }
+        .EvictedBf16 { m_bf16, v_bf16 } => {
+            let m = [paged_bf16_u16_to_f32(x) for x in m_bf16]
+            let v = [paged_bf16_u16_to_f32(x) for x in v_bf16]
+            opt.pages[page_idx] = .Resident { m: move m, v: move v, last_tick: tick }
+        }
+        .Resident { m, v, .. } => {
+            opt.pages[page_idx] = .Resident { m: move m, v: move v, last_tick: tick }
+            return
+        }
+    }
+    opt.resident_count += 1
+    opt.page_faults += 1
+}
+
+/// Executes one paged AdamW optimization step on `g`, paging state in/out within
+/// `max_resident_pages`, and returns the pre-update scalar loss.
+pub fn PagedAdamW.step(mut opt: PagedAdamW, mut g: Graph) -> f32 fails { Error } {
+    let _ = g.step(opt.objective)?
+    g.forward()?
+    let loss_val = g.read(opt.objective)?.item()?
+    if !loss_val.is_finite() { fail .NonFinite }
+
+    let next_step = opt.step_count + 1
+    let b1 = opt.config.beta1.to_f64()
+    let b2 = opt.config.beta2.to_f64()
+    let lr = opt.config.lr.to_f64()
+    let wd = opt.config.weight_decay.to_f64()
+    let eps = opt.config.epsilon.to_f64()
+    let c1 = 1.0 - b1.pow(next_step.to_f64())
+    let c2 = 1.0 - b2.pow(next_step.to_f64())
+    let ps = opt.config.page_size
+
+    let flat_w = Vec.filled(opt.total_elems, 0.0f32)
+    let flat_g = Vec.filled(opt.total_elems, 0.0f32)
+    for pi in 0..opt.params.len() {
+        let base = opt.param_offsets[pi]
+        let w = aopt_read_f32_param(g, opt.params[pi])?
+        let gr = aopt_read_f32_param(g, opt.grads[pi])?
+        for j in 0..w.len() {
+            flat_w[base + j] = w[j]
+            flat_g[base + j] = gr[j]
+        }
+    }
+
+    for page_idx in 0..opt.pages.len() {
+        paged_ensure_resident(mut opt, page_idx)
+        let start = page_idx * ps
+        let end = std.num.min(start + ps, opt.total_elems)
+        let cur = std.Vec.replace(mut opt.pages, page_idx, .EvictedF32 { m: [], v: [] })
+        ?? .EvictedF32 { m: [], v: [] }
+        if cur is .Resident { m, v, last_tick } {
+            let m_buf = move m
+            let v_buf = move v
+            for j in 0..(end - start) {
+                let idx = start + j
+                let gv = flat_g[idx].to_f64()
+                let m_new = b1 * m_buf[j].to_f64() + (1.0 - b1) * gv
+                let v_new = b2 * v_buf[j].to_f64() + (1.0 - b2) * gv * gv
+                m_buf[j] = m_new.to_f32()
+                v_buf[j] = v_new.to_f32()
+                let upd = (m_new / c1) / ((v_new / c2).sqrt() + eps) + wd * flat_w[idx].to_f64()
+                let nw = (flat_w[idx].to_f64() - lr * upd).to_f32()
+                if !nw.is_finite() {
+                    opt.pages[page_idx] = .Resident { m: move m_buf, v: move v_buf, last_tick }
+                    fail .NonFinite
+                }
+                flat_w[idx] = nw
+            }
+            opt.pages[page_idx] = .Resident { m: move m_buf, v: move v_buf, last_tick }
+        }
+    }
+
+    for pi in 0..opt.params.len() {
+        let base = opt.param_offsets[pi]
+        let len = elements(opt.shapes[pi])?
+        aopt_write_f32_param(mut g, opt.params[pi], opt.shapes[pi], flat_w.view_of()[base..base + len])?
+    }
+    opt.step_count = next_step
+    loss_val
+}
+
+/// Updates the learning rate in place.
+pub fn PagedAdamW.set_lr(mut opt: PagedAdamW, lr: f32) fails { Error } {
+    if !lr.is_finite() || lr < 0.0 { fail .InvalidHyperparameter }
+    opt.config.lr = lr
+}
+
+/// Returns the current learning rate.
+pub fn PagedAdamW.lr(opt: PagedAdamW) -> f32 { opt.config.lr }
+/// Returns the number of completed steps.
+pub fn PagedAdamW.steps(opt: PagedAdamW) -> u64 { opt.step_count }
+/// Returns the total number of state pages across all tracked parameters.
+pub fn PagedAdamW.total_pages(opt: PagedAdamW) -> u64 { opt.pages.len() }
+/// Returns the number of pages currently resident in hot memory.
+pub fn PagedAdamW.resident_pages(opt: PagedAdamW) -> u64 { opt.resident_count }
+/// Returns the cumulative count of cold-to-hot page faults.
+pub fn PagedAdamW.page_faults(opt: PagedAdamW) -> u64 { opt.page_faults }
+/// Returns the cumulative count of LRU page evictions.
+pub fn PagedAdamW.evictions(opt: PagedAdamW) -> u64 { opt.evictions }
+
+// =========================================================================
+// 3. Prodigy (D-Adaptation Learning-Rate-Free AdamW — Mishchenko & Defazio 2023)
+// =========================================================================
+
+/// Hyperparameters for `Prodigy` (D-Adaptation for AdamW).
+@derive(Copy, Eq, Show)
+pub struct ProdigyConfig {
+    /// Outer LR multiplier (typically `1.0` since `d` adapts automatically).
+    pub lr: f32 = 1.0
+    pub beta1: f32 = 0.9
+    pub beta2: f32 = 0.999
+    /// Optional separate decay for `s_k` and `r_k` (`0.0` defaults to `sqrt(beta2)`).
+    pub beta3: f32 = 0.0
+    pub epsilon: f32 = 1.0e-8
+    pub weight_decay: f32 = 0.0
+    /// Initial lower-bound estimate `d_0 > 0` for the distance to the optimum.
+    pub d0: f32 = 1.0e-6
+    /// Multiplier applied to the `d_hat` estimate (`> 0`).
+    pub d_coef: f32 = 1.0
+    /// Maximum per-step multiplicative growth factor for `d_k` (`> 1.0`).
+    pub growth_rate: f32 = 2.0
+    pub safeguard_warmup: bool = false
+}
+
+/// Prodigy (D-Adaptation) optimizer estimating the effective step size `d_k` automatically
+/// from inner products `<g_k, x_0 - x_k>` without manual learning-rate tuning.
+pub struct Prodigy {
+    priv objective: Node
+    priv params: Vec<Node>
+    priv grads: Vec<Node>
+    priv shapes: Vec<Vec<u64>>
+    priv x0: Vec<Vec<f64>>
+    priv m: Vec<Vec<f64>>
+    priv v: Vec<Vec<f64>>
+    priv s: Vec<Vec<f64>>
+    priv d: f64
+    priv d_denom: f64
+    priv r_sum: f64
+    priv config: ProdigyConfig
+    priv step_count: u64
+}
+
+/// Configures `Prodigy` over all unfrozen parameters reaching scalar `loss` on `g`.
+pub fn Prodigy.new(mut g: Graph, loss: Node, config: ProdigyConfig) -> Prodigy fails { Error } {
+    if !valid_rate(config.lr, config.weight_decay)
+        || !valid_decay(config.beta1)
+        || !valid_decay(config.beta2)
+        || !config.beta3.is_finite() || config.beta3 < 0.0 || config.beta3 >= 1.0
+        || !config.epsilon.is_finite() || config.epsilon <= 0.0
+        || !config.d0.is_finite() || config.d0 <= 0.0
+        || !config.d_coef.is_finite() || config.d_coef <= 0.0
+        || !config.growth_rate.is_finite() || config.growth_rate <= 1.0
+    {
+        fail .InvalidHyperparameter
+    }
+    let (params, grads, shapes, _) = aopt_collect_pairs(mut g, loss)?
+    let x0: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    let m: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    let v: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    let s: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    for i in 0..params.len() {
+        let w = aopt_read_f32_param(g, params[i])?
+        let n = w.len()
+        x0.push([val.to_f64() for val in w])
+        m.push(Vec.filled(n, 0.0f64))
+        v.push(Vec.filled(n, 0.0f64))
+        s.push(Vec.filled(n, 0.0f64))
+    }
+    Prodigy {
+        objective: loss,
+        params,
+        grads,
+        shapes,
+        x0,
+        m,
+        v,
+        s,
+        d: config.d0.to_f64(),
+        d_denom: 0.0,
+        r_sum: 0.0,
+        config,
+        step_count: 0,
+    }
+}
+
+/// Executes one Prodigy step on `g`, updating the adaptive `d` estimate and weights,
+/// and returns the pre-update scalar loss.
+pub fn Prodigy.step(mut opt: Prodigy, mut g: Graph) -> f32 fails { Error } {
+    let _ = g.step(opt.objective)?
+    g.forward()?
+    let loss_val = g.read(opt.objective)?.item()?
+    if !loss_val.is_finite() { fail .NonFinite }
+
+    let next_step = opt.step_count + 1
+    let b1 = opt.config.beta1.to_f64()
+    let b2 = opt.config.beta2.to_f64()
+    let b3 = if opt.config.beta3 > 0.0 { opt.config.beta3.to_f64() } else { b2.sqrt() }
+    let lr = opt.config.lr.to_f64()
+    let wd = opt.config.weight_decay.to_f64()
+    let eps = opt.config.epsilon.to_f64()
+    let d0 = opt.config.d0.to_f64()
+    let d_cur = opt.d
+    let dlr = d_cur * lr * (1.0 - b2.pow(next_step.to_f64())).sqrt() / (1.0 - b1.pow(next_step.to_f64()))
+
+    let ws: Vec<Vec<f32>> = Vec.with_capacity(opt.params.len())
+    let gs: Vec<Vec<f32>> = Vec.with_capacity(opt.params.len())
+    let r_dot: f64 = 0.0
+    for pi in 0..opt.params.len() {
+        let w = aopt_read_f32_param(g, opt.params[pi])?
+        let gr = aopt_read_f32_param(g, opt.grads[pi])?
+        for j in 0..w.len() {
+            r_dot += (opt.x0[pi][j] - w[j].to_f64()) * gr[j].to_f64()
+        }
+        ws.push(move w)
+        gs.push(move gr)
+    }
+
+    let weight_term = if opt.config.safeguard_warmup { d_cur } else { d_cur * d_cur / d0 }
+    let next_r = b3 * opt.r_sum + d_cur * lr * weight_term * r_dot
+    let next_denom: f64 = 0.0
+    for pi in 0..opt.params.len() {
+        let gr = gs[pi]
+        for j in 0..gr.len() {
+            let sv = b3 * opt.s[pi][j] + d_cur * lr * weight_term * gr[j].to_f64()
+            opt.s[pi][j] = sv
+            next_denom += sv.abs()
+        }
+    }
+
+    let d_next = d_cur
+    if next_denom > 1.0e-30 && next_r.is_finite() {
+        let d_hat = opt.config.d_coef.to_f64() * next_r / next_denom
+        if d_hat.is_finite() && d_hat > d_cur {
+            d_next = std.num.min(d_hat, d_cur * opt.config.growth_rate.to_f64())
+        }
+    }
+
+    let pending: Vec<Vec<f32>> = Vec.with_capacity(opt.params.len())
+    for pi in 0..opt.params.len() {
+        let w = ws[pi]
+        let gr = gs[pi]
+        let out = Vec.filled(w.len(), 0.0f32)
+        for j in 0..w.len() {
+            let gv = gr[j].to_f64()
+            let m_new = b1 * opt.m[pi][j] + (1.0 - b1) * d_cur * gv
+            let v_new = b2 * opt.v[pi][j] + (1.0 - b2) * d_cur * d_cur * gv * gv
+            opt.m[pi][j] = m_new
+            opt.v[pi][j] = v_new
+            let denom = v_new.sqrt() + d_cur * eps
+            let nw = (w[j].to_f64() * (1.0 - dlr * wd) - dlr * m_new / denom).to_f32()
+            if !nw.is_finite() { fail .NonFinite }
+            out[j] = nw
+        }
+        pending.push(move out)
+    }
+
+    for pi in 0..opt.params.len() {
+        aopt_write_f32_param(mut g, opt.params[pi], opt.shapes[pi], pending[pi])?
+    }
+    opt.r_sum = next_r
+    opt.d_denom = next_denom
+    opt.d = d_next
+    opt.step_count = next_step
+    loss_val
+}
+
+/// Returns the current D-Adaptation distance estimate `d_k`.
+pub fn Prodigy.current_d(opt: Prodigy) -> f32 { opt.d.to_f32() }
+/// Returns the effective learning rate `lr * d_k`.
+pub fn Prodigy.effective_lr(opt: Prodigy) -> f32 { (opt.config.lr.to_f64() * opt.d).to_f32() }
+/// Returns the number of completed steps.
+pub fn Prodigy.steps(opt: Prodigy) -> u64 { opt.step_count }
+
+// =========================================================================
+// 4. ScheduleFreeAdamW (Defazio et al. 2024)
+// =========================================================================
+
+/// Hyperparameters for `ScheduleFreeAdamW`.
+@derive(Copy, Eq, Show)
+pub struct ScheduleFreeConfig {
+    pub lr: f32 = 0.0025
+    /// Interpolation parameter `beta1` between primary `z` and averaged `x` (`0 < beta1 < 1`).
+    pub beta1: f32 = 0.9
+    pub beta2: f32 = 0.999
+    pub epsilon: f32 = 1.0e-8
+    pub weight_decay: f32 = 0.0
+    /// Optional linear warmup steps (`0` disables warmup).
+    pub warmup_steps: u64 = 0
+    /// Polynomial weighting exponent `r >= 0` for `c_{t+1}` averaging.
+    pub r: f32 = 0.0
+    /// Power of `lr_t` used in weighted averaging (`weight_lr_power >= 0`).
+    pub weight_lr_power: f32 = 2.0
+}
+
+/// Schedule-Free AdamW (Defazio et al. 2024) replacing explicit LR decay schedules with
+/// dual-iterate Polyak-Ruppert averaging (`y = (1 - beta1) * z + beta1 * x`).
+/// Call `eval_mode(mut g)` before validation/export and `train_mode(mut g)` before resuming training.
+pub struct ScheduleFreeAdamW {
+    priv objective: Node
+    priv params: Vec<Node>
+    priv grads: Vec<Node>
+    priv shapes: Vec<Vec<u64>>
+    priv z: Vec<Vec<f64>>
+    priv x: Vec<Vec<f64>>
+    priv v: Vec<Vec<f64>>
+    priv weight_sum: f64
+    priv in_eval: bool
+    priv config: ScheduleFreeConfig
+    priv step_count: u64
+}
+
+/// Configures `ScheduleFreeAdamW` over all unfrozen parameters reaching scalar `loss` on `g`.
+pub fn ScheduleFreeAdamW.new(
+    mut g: Graph,
+    loss: Node,
+    config: ScheduleFreeConfig,
+) -> ScheduleFreeAdamW fails { Error } {
+    if !valid_rate(config.lr, config.weight_decay)
+        || !config.beta1.is_finite() || config.beta1 <= 0.0 || config.beta1 >= 1.0
+        || !valid_decay(config.beta2)
+        || !config.epsilon.is_finite() || config.epsilon <= 0.0
+        || !config.r.is_finite() || config.r < 0.0
+        || !config.weight_lr_power.is_finite() || config.weight_lr_power < 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+    let (params, grads, shapes, _) = aopt_collect_pairs(mut g, loss)?
+    let z: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    let x: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    let v: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    for i in 0..params.len() {
+        let w = aopt_read_f32_param(g, params[i])?
+        let init = [val.to_f64() for val in w]
+        z.push(init.clone())
+        x.push(move init)
+        v.push(Vec.filled(w.len(), 0.0f64))
+    }
+    ScheduleFreeAdamW {
+        objective: loss,
+        params,
+        grads,
+        shapes,
+        z,
+        x,
+        v,
+        weight_sum: 0.0,
+        in_eval: false,
+        config,
+        step_count: 0,
+    }
+}
+
+/// Loads the averaged evaluation iterate `x` into `g`'s parameter leaves.
+pub fn ScheduleFreeAdamW.eval_mode(mut opt: ScheduleFreeAdamW, mut g: Graph) fails { Error } {
+    if opt.in_eval { return }
+    for pi in 0..opt.params.len() {
+        let vals = [val.to_f32() for val in opt.x[pi]]
+        aopt_write_f32_param(mut g, opt.params[pi], opt.shapes[pi], vals)?
+    }
+    opt.in_eval = true
+}
+
+/// Loads the interpolated training iterate `y = (1 - beta1) * z + beta1 * x` into `g`.
+pub fn ScheduleFreeAdamW.train_mode(mut opt: ScheduleFreeAdamW, mut g: Graph) fails { Error } {
+    if !opt.in_eval { return }
+    let b1 = opt.config.beta1.to_f64()
+    for pi in 0..opt.params.len() {
+        let len = opt.z[pi].len()
+        let vals: Vec<f32> = Vec.with_capacity(len)
+        for j in 0..len {
+            vals.push(((1.0 - b1) * opt.z[pi][j] + b1 * opt.x[pi][j]).to_f32())
+        }
+        aopt_write_f32_param(mut g, opt.params[pi], opt.shapes[pi], vals)?
+    }
+    opt.in_eval = false
+}
+
+/// Executes one Schedule-Free AdamW step on `g` (switching to training iterate `y` if needed)
+/// and returns the pre-update scalar loss.
+pub fn ScheduleFreeAdamW.step(mut opt: ScheduleFreeAdamW, mut g: Graph) -> f32 fails { Error } {
+    let _ = g.step(opt.objective)?
+    if opt.in_eval { opt.train_mode(mut g)? }
+    g.forward()?
+    let loss_val = g.read(opt.objective)?.item()?
+    if !loss_val.is_finite() { fail .NonFinite }
+
+    let next_step = opt.step_count + 1
+    let sched = if opt.config.warmup_steps > 0 && next_step < opt.config.warmup_steps {
+        next_step.to_f64() / opt.config.warmup_steps.to_f64()
+    } else {
+        1.0
+    }
+    let lr = opt.config.lr.to_f64() * sched
+    let b1 = opt.config.beta1.to_f64()
+    let b2 = opt.config.beta2.to_f64()
+    let wd = opt.config.weight_decay.to_f64()
+    let eps = opt.config.epsilon.to_f64()
+    let bias_corr2 = 1.0 - b2.pow(next_step.to_f64())
+
+    let w_t = (next_step.to_f64().pow(opt.config.r.to_f64()))
+        * (lr.pow(opt.config.weight_lr_power.to_f64()))
+    let next_weight_sum = opt.weight_sum + w_t
+    let ck = if next_weight_sum > 0.0 { w_t / next_weight_sum } else { 1.0 }
+
+    let pending_y: Vec<Vec<f32>> = Vec.with_capacity(opt.params.len())
+    for pi in 0..opt.params.len() {
+        let gr = aopt_read_f32_param(g, opt.grads[pi])?
+        let y_cur = aopt_read_f32_param(g, opt.params[pi])?
+        let len = gr.len()
+        let y_next = Vec.filled(len, 0.0f32)
+        for j in 0..len {
+            let gv = gr[j].to_f64()
+            let v_new = b2 * opt.v[pi][j] + (1.0 - b2) * gv * gv
+            opt.v[pi][j] = v_new
+            let denom = (v_new / bias_corr2).sqrt() + eps
+            let step_dir = gv / denom + wd * y_cur[j].to_f64()
+            let z_new = opt.z[pi][j] - lr * step_dir
+            let x_new = (1.0 - ck) * opt.x[pi][j] + ck * z_new
+            let y_new = ((1.0 - b1) * z_new + b1 * x_new).to_f32()
+            if !y_new.is_finite() { fail .NonFinite }
+            opt.z[pi][j] = z_new
+            opt.x[pi][j] = x_new
+            y_next[j] = y_new
+        }
+        pending_y.push(move y_next)
+    }
+
+    for pi in 0..opt.params.len() {
+        aopt_write_f32_param(mut g, opt.params[pi], opt.shapes[pi], pending_y[pi])?
+    }
+    opt.weight_sum = next_weight_sum
+    opt.step_count = next_step
+    loss_val
+}
+
+/// Returns `true` while `g` holds the averaged evaluation weights `x`.
+pub fn ScheduleFreeAdamW.is_eval_mode(opt: ScheduleFreeAdamW) -> bool { opt.in_eval }
+/// Returns the number of completed steps.
+pub fn ScheduleFreeAdamW.steps(opt: ScheduleFreeAdamW) -> u64 { opt.step_count }
+
+// =========================================================================
+// 5. SAM / Adaptive SAM (Sharpness-Aware Minimization — Foret et al. 2021)
+// =========================================================================
+
+/// Base update rule executed during `Sam.second_step` at the perturbed gradient.
+@derive(Copy, Eq, Show)
+pub enum SamBaseOptimizer {
+    Sgd { lr: f32, momentum: f32 = 0.0, weight_decay: f32 = 0.0 }
+    AdamW { lr: f32 = 0.001, beta1: f32 = 0.9, beta2: f32 = 0.999, epsilon: f32 = 1.0e-8, weight_decay: f32 = 0.01 }
+}
+
+/// Hyperparameters for `Sam` (Sharpness-Aware Minimization) and Adaptive SAM (`adaptive: true`).
+@derive(Copy, Eq, Show)
+pub struct SamConfig {
+    /// Perturbation radius `rho > 0`.
+    pub rho: f32 = 0.05
+    /// Enable scale-invariant Adaptive SAM (ASAM — Kwon et al. 2021).
+    pub adaptive: bool = false
+    /// Numerical epsilon guarding zero gradient norm (`> 0`).
+    pub epsilon: f32 = 1.0e-12
+    /// Base optimizer rule applied using the adversarial gradient `grad(L(w + e_hat))`.
+    pub base: SamBaseOptimizer = .Sgd { lr: 0.01 }
+}
+
+/// Sharpness-Aware Minimization (SAM / ASAM) optimizer minimizing worst-case loss within
+/// a `rho`-ball around the current weights. Supports both single-call `Sam.step(mut g)`
+/// and explicit two-phase `first_step` / `second_step`.
+pub struct Sam {
+    priv objective: Node
+    priv params: Vec<Node>
+    priv grads: Vec<Node>
+    priv shapes: Vec<Vec<u64>>
+    priv saved_w: Vec<Vec<f32>>
+    priv perturbed: bool
+    priv m: Vec<Vec<f64>>
+    priv v: Vec<Vec<f64>>
+    priv config: SamConfig
+    priv step_count: u64
+}
+
+priv fn sam_validate_config(config: SamConfig) fails { Error } {
+    if !config.rho.is_finite() || config.rho <= 0.0
+        || !config.epsilon.is_finite() || config.epsilon <= 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+    match config.base {
+        .Sgd { lr, momentum, weight_decay } => {
+            if !valid_rate(lr, weight_decay) || !valid_decay(momentum) {
+                fail .InvalidHyperparameter
+            }
+        }
+        .AdamW { lr, beta1, beta2, epsilon, weight_decay } => {
+            if !valid_rate(lr, weight_decay) || !valid_decay(beta1) || !valid_decay(beta2)
+                || !epsilon.is_finite() || epsilon <= 0.0
+            {
+                fail .InvalidHyperparameter
+            }
+        }
+    }
+}
+
+/// Configures `Sam` over all unfrozen parameters reaching scalar `loss` on `g`.
+pub fn Sam.new(mut g: Graph, loss: Node, config: SamConfig) -> Sam fails { Error } {
+    sam_validate_config(config)?
+    let (params, grads, shapes, _) = aopt_collect_pairs(mut g, loss)?
+    let m: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    let v: Vec<Vec<f64>> = Vec.with_capacity(params.len())
+    for sh in shapes {
+        let n = elements(sh)?
+        m.push(Vec.filled(n, 0.0f64))
+        v.push(Vec.filled(n, 0.0f64))
+    }
+    Sam {
+        objective: loss,
+        params,
+        grads,
+        shapes,
+        saved_w: [],
+        perturbed: false,
+        m,
+        v,
+        config,
+        step_count: 0,
+    }
+}
+
+/// Phase 1 of SAM: evaluates `g` at `w`, stores `w`, and perturbs weights to `w + e_hat`
+/// maximizing the local linear loss approximation within radius `rho`. Returns loss at `w`.
+pub fn Sam.first_step(mut sam: Sam, mut g: Graph) -> f32 fails { Error } {
+    let _ = g.step(sam.objective)?
+    g.forward()?
+    let loss_val = g.read(sam.objective)?.item()?
+    if !loss_val.is_finite() { fail .NonFinite }
+
+    let ws: Vec<Vec<f32>> = Vec.with_capacity(sam.params.len())
+    let gs: Vec<Vec<f32>> = Vec.with_capacity(sam.params.len())
+    let norm_sq: f64 = 0.0
+    for pi in 0..sam.params.len() {
+        let w = aopt_read_f32_param(g, sam.params[pi])?
+        let gr = aopt_read_f32_param(g, sam.grads[pi])?
+        for j in 0..w.len() {
+            let term = if sam.config.adaptive {
+                w[j].abs().to_f64() * gr[j].to_f64()
+            } else {
+                gr[j].to_f64()
+            }
+            norm_sq += term * term
+        }
+        ws.push(move w)
+        gs.push(move gr)
+    }
+    let scale = sam.config.rho.to_f64() / (norm_sq.sqrt() + sam.config.epsilon.to_f64())
+    sam.saved_w = [w.clone() for w in ws]
+
+    for pi in 0..sam.params.len() {
+        let w = ws[pi]
+        let gr = gs[pi]
+        let adv = Vec.filled(w.len(), 0.0f32)
+        for j in 0..w.len() {
+            let mult = if sam.config.adaptive {
+                let wv = w[j].to_f64()
+                wv * wv * scale
+            } else {
+                scale
+            }
+            let pw = (w[j].to_f64() + mult * gr[j].to_f64()).to_f32()
+            if !pw.is_finite() { fail .NonFinite }
+            adv[j] = pw
+        }
+        aopt_write_f32_param(mut g, sam.params[pi], sam.shapes[pi], adv)?
+    }
+    sam.perturbed = true
+    loss_val
+}
+
+/// Phase 2 of SAM: evaluates gradients at the perturbed point `w + e_hat`, restores `w`,
+/// and applies the base optimizer update using `grad(L(w + e_hat))`. Returns perturbed loss.
+pub fn Sam.second_step(mut sam: Sam, mut g: Graph) -> f32 fails { Error } {
+    if !sam.perturbed || sam.saved_w.len() != sam.params.len() { fail .NoOptimizer }
+    let _ = g.step(sam.objective)?
+    g.forward()?
+    let adv_loss = g.read(sam.objective)?.item()?
+    if !adv_loss.is_finite() {
+        for pi in 0..sam.params.len() {
+            aopt_write_f32_param(mut g, sam.params[pi], sam.shapes[pi], sam.saved_w[pi])?
+        }
+        sam.perturbed = false
+        fail .NonFinite
+    }
+
+    let next_step = sam.step_count + 1
+    let pending: Vec<Vec<f32>> = Vec.with_capacity(sam.params.len())
+    for pi in 0..sam.params.len() {
+        let gr = aopt_read_f32_param(g, sam.grads[pi])?
+        let w0 = sam.saved_w[pi]
+        let out = Vec.filled(w0.len(), 0.0f32)
+        match sam.config.base {
+            .Sgd { lr, momentum, weight_decay } => {
+                let lrf = lr.to_f64()
+                let mom = momentum.to_f64()
+                let wd = weight_decay.to_f64()
+                for j in 0..w0.len() {
+                    let gv = gr[j].to_f64()
+                    let vel = if mom > 0.0 {
+                        let v_new = mom * sam.m[pi][j] + gv
+                        sam.m[pi][j] = v_new
+                        v_new
+                    } else {
+                        gv
+                    }
+                    let nw = (w0[j].to_f64() - lrf * (vel + wd * w0[j].to_f64())).to_f32()
+                    if !nw.is_finite() { fail .NonFinite }
+                    out[j] = nw
+                }
+            }
+            .AdamW { lr, beta1, beta2, epsilon, weight_decay } => {
+                let lrf = lr.to_f64()
+                let b1 = beta1.to_f64()
+                let b2 = beta2.to_f64()
+                let eps = epsilon.to_f64()
+                let wd = weight_decay.to_f64()
+                let c1 = 1.0 - b1.pow(next_step.to_f64())
+                let c2 = 1.0 - b2.pow(next_step.to_f64())
+                for j in 0..w0.len() {
+                    let gv = gr[j].to_f64()
+                    let m_new = b1 * sam.m[pi][j] + (1.0 - b1) * gv
+                    let v_new = b2 * sam.v[pi][j] + (1.0 - b2) * gv * gv
+                    sam.m[pi][j] = m_new
+                    sam.v[pi][j] = v_new
+                    let upd = (m_new / c1) / ((v_new / c2).sqrt() + eps) + wd * w0[j].to_f64()
+                    let nw = (w0[j].to_f64() - lrf * upd).to_f32()
+                    if !nw.is_finite() { fail .NonFinite }
+                    out[j] = nw
+                }
+            }
+        }
+        pending.push(move out)
+    }
+
+    for pi in 0..sam.params.len() {
+        aopt_write_f32_param(mut g, sam.params[pi], sam.shapes[pi], pending[pi])?
+    }
+    sam.perturbed = false
+    sam.step_count = next_step
+    adv_loss
+}
+
+/// Executes both SAM phases (`first_step` followed by `second_step`) on the current batch,
+/// returning `(base_loss, perturbed_loss)`.
+pub fn Sam.step(mut sam: Sam, mut g: Graph) -> (f32, f32) fails { Error } {
+    let base_loss = sam.first_step(mut g)?
+    let adv_loss = sam.second_step(mut g)?
+    (base_loss, adv_loss)
+}
+
+/// Returns the number of completed two-phase SAM updates.
+pub fn Sam.steps(sam: Sam) -> u64 { sam.step_count }
+
+// =========================================================================
+// 6. Lookahead ("k steps forward, 1 step back" — Zhang et al. 2019)
+// =========================================================================
+
+/// Hyperparameters for `Lookahead`.
+@derive(Copy, Eq, Show)
+pub struct LookaheadConfig {
+    /// Number of fast inner-optimizer steps between slow-weight synchronizations (`>= 1`).
+    pub k: u64 = 5
+    /// Slow-weight interpolation rate in `(0, 1]` (`phi <- phi + alpha * (theta - phi)`).
+    pub alpha: f32 = 0.5
+}
+
+/// Lookahead meta-optimizer wrapping any `Graph` configured with `Graph.minimize*`:
+/// runs `k` fast inner steps, then interpolates slow weights `phi <- phi + alpha * (theta - phi)`
+/// and synchronizes fast weights `theta <- phi`.
+pub struct Lookahead {
+    priv params: Vec<Node>
+    priv slow_weights: Vec<Tensor>
+    priv fast_backup: Vec<Tensor>
+    priv config: LookaheadConfig
+    priv fast_steps: u64
+    priv slow_steps: u64
+    priv slow_applied: bool
+}
+
+/// Initializes `Lookahead` tracking all `.Parameter` leaves currently registered on `g`.
+pub fn Lookahead.new(g: Graph, config: LookaheadConfig) -> Lookahead fails { Error } {
+    let params = g.parameters()
+    Lookahead.new_for_params(g, params, config)?
+}
+
+/// Initializes `Lookahead` tracking an explicit slice of `.Parameter` leaves on `g`.
+pub fn Lookahead.new_for_params(
+    g: Graph,
+    params: [Node],
+    config: LookaheadConfig,
+) -> Lookahead fails { Error } {
+    if config.k == 0 || !config.alpha.is_finite() || config.alpha <= 0.0 || config.alpha > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    if params.is_empty() { fail .NoParameters }
+    let seen = Vec.filled(g.steps.len(), false)
+    let tracked: Vec<Node> = Vec.with_capacity(params.len())
+    let slow: Vec<Tensor> = Vec.with_capacity(params.len())
+    for p in params {
+        let step = g.step(p)?
+        if !(step.op is .Leaf(.Parameter)) { fail .ReadOnly }
+        if seen[p.slot] { fail .InvalidHyperparameter }
+        seen[p.slot] = true
+        let cur = g.read(p)?
+        if !all_finite_simd(cur.data()) { fail .NonFinite }
+        tracked.push(p)
+        slow.push(cur.to_owned())
+    }
+    Lookahead {
+        params: tracked,
+        slow_weights: slow,
+        fast_backup: [],
+        config,
+        fast_steps: 0,
+        slow_steps: 0,
+        slow_applied: false,
+    }
+}
+
+/// Synchronizes slow weights with the current fast weights on `g` (`phi <- phi + alpha * (theta - phi)`,
+/// `theta <- phi`), advancing `slow_steps`.
+pub fn Lookahead.sync_slow_weights(mut la: Lookahead, mut g: Graph) fails { Error } {
+    let alpha = la.config.alpha.to_f64()
+    let updated: Vec<Tensor> = Vec.with_capacity(la.params.len())
+    for i in 0..la.params.len() {
+        let cur = g.read(la.params[i])?
+        if !cur.shape().eq(la.slow_weights[i].shape()) { fail .IncompatibleShapes }
+        let fast_d = cur.data()
+        let slow_d = la.slow_weights[i].data()
+        let out = Vec.with_capacity(fast_d.len())
+        for j in 0..fast_d.len() {
+            if !fast_d[j].is_finite() { fail .NonFinite }
+            let blended = (slow_d[j].to_f64() + alpha * (fast_d[j].to_f64() - slow_d[j].to_f64())).to_f32()
+            if !blended.is_finite() { fail .NonFinite }
+            out.push(blended)
+        }
+        updated.push(Tensor.from_vec(la.slow_weights[i].shape(), move out)?)
+    }
+    for i in 0..la.params.len() {
+        g.assign(la.params[i], updated[i].clone())?
+    }
+    la.slow_weights = move updated
+    la.slow_steps += 1
+}
+
+/// Runs one inner `g.train_step()`, syncing slow weights every `k` actual optimizer updates,
+/// and returns `(loss, did_sync)`.
+pub fn Lookahead.step(mut la: Lookahead, mut g: Graph) -> (f32, bool) fails { Error } {
+    if la.slow_applied { la.restore_fast_weights(mut g)? }
+    let loss = g.train_step()?
+    let synced = false
+    if g.is_update_step() {
+        la.fast_steps += 1
+        if la.fast_steps % la.config.k == 0 {
+            la.sync_slow_weights(mut g)?
+            synced = true
+        }
+    }
+    (loss, synced)
+}
+
+/// Swaps slow weights `phi` into `g` for evaluation, backing up live fast weights `theta`.
+pub fn Lookahead.apply_slow_weights(mut la: Lookahead, mut g: Graph) fails { Error } {
+    if la.slow_applied { return }
+    la.fast_backup.clear()
+    la.fast_backup.reserve(la.params.len())
+    for i in 0..la.params.len() {
+        la.fast_backup.push(g.read(la.params[i])?.to_owned())
+    }
+    for i in 0..la.params.len() {
+        g.assign(la.params[i], la.slow_weights[i].clone())?
+    }
+    la.slow_applied = true
+}
+
+/// Restores the live fast weights backed up by `apply_slow_weights`.
+pub fn Lookahead.restore_fast_weights(mut la: Lookahead, mut g: Graph) fails { Error } {
+    if !la.slow_applied { return }
+    for i in 0..la.params.len() {
+        g.assign(la.params[i], la.fast_backup[i].clone())?
+    }
+    la.fast_backup.clear()
+    la.slow_applied = false
+}
+
+/// Returns the total number of fast inner steps observed.
+pub fn Lookahead.fast_steps(la: Lookahead) -> u64 { la.fast_steps }
+/// Returns the total number of slow-weight synchronizations performed.
+pub fn Lookahead.slow_steps(la: Lookahead) -> u64 { la.slow_steps }
+/// Borrows the current slow weight tensors.
+pub fn Lookahead.slow_weights(la: Lookahead) -> [Tensor] { la.slow_weights.view_of() }

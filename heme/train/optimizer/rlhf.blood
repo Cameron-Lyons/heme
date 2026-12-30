@@ -1064,3 +1064,1163 @@ pub fn PpoTrainer.kl_coef(tr: PpoTrainer) -> f32 {
 pub fn PpoTrainer.config(tr: PpoTrainer) -> PpoConfig { tr.config }
 /// Returns the number of PPO optimization steps executed so far.
 pub fn PpoTrainer.steps(tr: PpoTrainer) -> u64 { tr.steps_taken }
+
+// =========================================================================
+// 4. ORPO (Odds Ratio Preference Optimization — Hong et al. 2024)
+// =========================================================================
+
+/// Hyperparameters for Odds Ratio Preference Optimization (ORPO).
+@derive(Copy, Show)
+pub struct OrpoConfig {
+    /// Weight on the odds-ratio preference term added to the SFT NLL loss (`> 0`).
+    pub lambda: f32 = 0.1
+    /// Numerical floor guarding `1 - exp(logp)` against exact zero (`> 0`).
+    pub eps: f32 = 1.0e-7
+}
+
+/// Scalar loss and odds-ratio diagnostics emitted by eager `orpo_loss` and `OrpoTrainer`.
+@derive(Copy, Show)
+pub struct OrpoMetrics {
+    pub loss: f32
+    pub sft_loss: f32
+    pub odds_ratio_loss: f32
+    pub log_odds_ratio_mean: f32
+    pub chosen_log_odds_mean: f32
+    pub rejected_log_odds_mean: f32
+    pub reward_accuracy: f32
+}
+
+priv fn rlhf_validate_orpo_config(config: OrpoConfig) fails { Error } {
+    if !config.lambda.is_finite() || config.lambda <= 0.0
+        || !config.eps.is_finite() || config.eps <= 0.0 || config.eps >= 0.5
+    {
+        fail .InvalidHyperparameter
+    }
+}
+
+priv fn rlhf_log_odds_f64(logp: f64, eps: f64) -> f64 {
+    let p = std.num.clamp(logp.exp(), eps, 1.0 - eps)
+    logp - (1.0 - p).ln()
+}
+
+/// Records the reference-free ORPO objective on `g` from per-example length-averaged
+/// chosen and rejected log-probabilities (`<= 0`):
+/// `sft = -chosen_avg_logps`, `log_odds(lp) = lp - log(max(1 - exp(lp), eps))`,
+/// `loss = mean(sft + lambda * softplus(-(log_odds(chosen) - log_odds(rejected))))`.
+pub fn Graph.orpo_loss(
+    mut g: Graph,
+    chosen_avg_logps: Node,
+    rejected_avg_logps: Node,
+    config: OrpoConfig,
+) -> Node fails { Error } {
+    rlhf_validate_orpo_config(config)?
+    if !g.shape(chosen_avg_logps)?.eq(g.shape(rejected_avg_logps)?) {
+        fail .IncompatibleShapes
+    }
+    let one = g.scalar(1.0)
+    let eps_n = g.scalar(config.eps)
+    let p_c = g.clamp(g.exp(chosen_avg_logps)?, config.eps, 1.0 - config.eps)?
+    let p_r = g.clamp(g.exp(rejected_avg_logps)?, config.eps, 1.0 - config.eps)?
+    let lo_c = g.sub(chosen_avg_logps, g.log(g.maximum(g.sub(one, p_c)?, eps_n)?)?)?
+    let lo_r = g.sub(rejected_avg_logps, g.log(g.maximum(g.sub(one, p_r)?, eps_n)?)?)?
+    let log_or = g.sub(lo_c, lo_r)?
+    let or_loss = g.softplus(g.neg(log_or)?)?
+    let sft_loss = g.neg(chosen_avg_logps)?
+    let total = g.add(sft_loss, g.mul(or_loss, g.scalar(config.lambda))?)?
+    g.mean(total)?
+}
+
+/// Eager Odds Ratio Preference Optimization loss and diagnostics.
+pub fn orpo_loss(
+    chosen_avg_logps: Tensor,
+    rejected_avg_logps: Tensor,
+    config: OrpoConfig,
+) -> OrpoMetrics fails { Error } {
+    rlhf_validate_orpo_config(config)?
+    validate_finite_tensor(chosen_avg_logps)?
+    rlhf_check_tensor_matches(rejected_avg_logps, chosen_avg_logps.shape())?
+    let cd = chosen_avg_logps.data()
+    let rd = rejected_avg_logps.data()
+    let n = cd.len()
+    let lam = config.lambda.to_f64()
+    let eps = config.eps.to_f64()
+
+    let sft_sum: f64 = 0.0
+    let or_sum: f64 = 0.0
+    let lor_sum: f64 = 0.0
+    let loc_sum: f64 = 0.0
+    let lorj_sum: f64 = 0.0
+    let correct: u64 = 0
+    for i in 0..n {
+        let lc = cd[i].to_f64()
+        let lr = rd[i].to_f64()
+        let loc = rlhf_log_odds_f64(lc, eps)
+        let lorj = rlhf_log_odds_f64(lr, eps)
+        let lor = loc - lorj
+        let or_l = rlhf_softplus_f64(-lor)
+        sft_sum += -lc
+        or_sum += or_l
+        lor_sum += lor
+        loc_sum += loc
+        lorj_sum += lorj
+        if lor > 0.0 { correct += 1 }
+    }
+    let inv_n = 1.0 / n.to_f64()
+    let sft_m = sft_sum * inv_n
+    let or_m = or_sum * inv_n
+    OrpoMetrics {
+        loss: (sft_m + lam * or_m).to_f32(),
+        sft_loss: sft_m.to_f32(),
+        odds_ratio_loss: or_m.to_f32(),
+        log_odds_ratio_mean: (lor_sum * inv_n).to_f32(),
+        chosen_log_odds_mean: (loc_sum * inv_n).to_f32(),
+        rejected_log_odds_mean: (lorj_sum * inv_n).to_f32(),
+        reward_accuracy: (correct.to_f64() * inv_n).to_f32(),
+    }
+}
+
+/// Configures and drives Odds Ratio Preference Optimization on a `Graph`.
+@derive(Copy)
+pub struct OrpoTrainer {
+    priv chosen_avg_logps: Node
+    priv rejected_avg_logps: Node
+    priv loss_node: Node
+    priv config: OrpoConfig
+    priv steps_taken: u64
+}
+
+/// Attaches `Graph.orpo_loss` and configures `optimizer`/`train_config` on `g`.
+pub fn OrpoTrainer.new(
+    mut g: Graph,
+    chosen_avg_logps: Node,
+    rejected_avg_logps: Node,
+    config: OrpoConfig,
+    optimizer: Optimizer,
+    train_config: TrainConfig,
+) -> OrpoTrainer fails { Error } {
+    let loss_node = g.orpo_loss(chosen_avg_logps, rejected_avg_logps, config)?
+    g.minimize_with(loss_node, optimizer, train_config)?
+    OrpoTrainer { chosen_avg_logps, rejected_avg_logps, loss_node, config, steps_taken: 0 }
+}
+
+/// Executes one ORPO training step on `g`, returning loss and odds-ratio diagnostics.
+pub fn OrpoTrainer.step(mut tr: OrpoTrainer, mut g: Graph) -> OrpoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let c = g.read(tr.chosen_avg_logps)?.to_owned()
+    let r = g.read(tr.rejected_avg_logps)?.to_owned()
+    let m = orpo_loss(c, r, tr.config)?
+    let loss = g.train_step()?
+    if g.is_update_step() { tr.steps_taken += 1 }
+    OrpoMetrics { loss, ..m }
+}
+
+/// Evaluates ORPO metrics without mutating parameters.
+pub fn OrpoTrainer.eval_step(tr: OrpoTrainer, mut g: Graph) -> OrpoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let c = g.read(tr.chosen_avg_logps)?.to_owned()
+    let r = g.read(tr.rejected_avg_logps)?.to_owned()
+    orpo_loss(c, r, tr.config)?
+}
+
+/// Returns the scalar ORPO loss `Node`.
+pub fn OrpoTrainer.loss_node(tr: OrpoTrainer) -> Node { tr.loss_node }
+/// Returns the active `OrpoConfig`.
+pub fn OrpoTrainer.config(tr: OrpoTrainer) -> OrpoConfig { tr.config }
+/// Returns the number of ORPO optimizer updates executed.
+pub fn OrpoTrainer.steps(tr: OrpoTrainer) -> u64 { tr.steps_taken }
+
+// =========================================================================
+// 5. KTO (Kahneman-Tversky Optimization — Ethayarajh et al. 2024)
+// =========================================================================
+
+/// Hyperparameters for Kahneman-Tversky Optimization (KTO) with binary feedback.
+@derive(Copy, Show)
+pub struct KtoConfig {
+    /// Inverse temperature `beta > 0`.
+    pub beta: f32 = 0.1
+    /// Loss weight on desirable (`label == 1`) examples (`> 0`).
+    pub desirable_weight: f32 = 1.0
+    /// Loss weight on undesirable (`label == 0`) examples (`> 0`).
+    pub undesirable_weight: f32 = 1.0
+}
+
+/// Loss and KL/reward diagnostics emitted by eager `kto_loss` and `KtoTrainer`.
+@derive(Copy, Show)
+pub struct KtoMetrics {
+    pub loss: f32
+    pub kl_ref: f32
+    pub desirable_reward_mean: f32
+    pub undesirable_reward_mean: f32
+}
+
+priv fn rlhf_validate_kto_config(config: KtoConfig) fails { Error } {
+    if !config.beta.is_finite() || config.beta <= 0.0
+        || !config.desirable_weight.is_finite() || config.desirable_weight <= 0.0
+        || !config.undesirable_weight.is_finite() || config.undesirable_weight <= 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+}
+
+/// Records the Kahneman-Tversky Optimization (KTO) loss on `g` from unpaired examples:
+/// `logratios = policy_logps - ref_logps`, `z_ref = max(0, detach(mean(logratios)))`,
+/// desirable (`labels > 0.5`): `w_d * (1 - sigmoid(beta * (logratios - z_ref)))`,
+/// undesirable (`labels <= 0.5`): `w_u * (1 - sigmoid(beta * (z_ref - logratios)))`.
+pub fn Graph.kto_loss(
+    mut g: Graph,
+    policy_logps: Node,
+    ref_logps: Node,
+    labels: Node,
+    config: KtoConfig,
+) -> Node fails { Error } {
+    rlhf_validate_kto_config(config)?
+    let shape = g.shape(policy_logps)?.to_vec()
+    if !g.shape(ref_logps)?.eq(shape) || !g.shape(labels)?.eq(shape) {
+        fail .IncompatibleShapes
+    }
+    let logratios = g.sub(policy_logps, ref_logps)?
+    let kl_raw = g.mean(logratios)?
+    let z_ref = g.detach(g.maximum(kl_raw, g.scalar(0.0))?)?
+    let one = g.scalar(1.0)
+    let beta_n = g.scalar(config.beta)
+    let des_loss = g.mul(
+        g.sub(one, g.sigmoid(g.mul(g.sub(logratios, z_ref)?, beta_n)?)?)?,
+        g.scalar(config.desirable_weight),
+    )?
+    let und_loss = g.mul(
+        g.sub(one, g.sigmoid(g.mul(g.sub(z_ref, logratios)?, beta_n)?)?)?,
+        g.scalar(config.undesirable_weight),
+    )?
+    let is_des = g.gt(labels, g.scalar(0.5))?
+    let per_ex = g.select(is_des, des_loss, und_loss)?
+    g.mean(per_ex)?
+}
+
+/// Eager KTO loss and diagnostics over unpaired binary-labeled preference data.
+pub fn kto_loss(
+    policy_logps: Tensor,
+    ref_logps: Tensor,
+    labels: Tensor,
+    config: KtoConfig,
+) -> KtoMetrics fails { Error } {
+    rlhf_validate_kto_config(config)?
+    validate_finite_tensor(policy_logps)?
+    let shape = policy_logps.shape()
+    rlhf_check_tensor_matches(ref_logps, shape)?
+    rlhf_check_tensor_matches(labels, shape)?
+    let pl = policy_logps.data()
+    let rl = ref_logps.data()
+    let lb = labels.data()
+    let n = pl.len()
+    let beta = config.beta.to_f64()
+
+    let lr_sum: f64 = 0.0
+    for i in 0..n { lr_sum += pl[i].to_f64() - rl[i].to_f64() }
+    let z_ref = std.num.max(0.0, lr_sum / n.to_f64())
+
+    let loss_sum: f64 = 0.0
+    let des_r_sum: f64 = 0.0
+    let des_n: u64 = 0
+    let und_r_sum: f64 = 0.0
+    let und_n: u64 = 0
+    for i in 0..n {
+        let logratio = pl[i].to_f64() - rl[i].to_f64()
+        let reward = beta * logratio
+        if lb[i] > 0.5 {
+            let sig = 1.0 / (1.0 + (-beta * (logratio - z_ref)).exp())
+            loss_sum += config.desirable_weight.to_f64() * (1.0 - sig)
+            des_r_sum += reward
+            des_n += 1
+        } else {
+            let sig = 1.0 / (1.0 + (-beta * (z_ref - logratio)).exp())
+            loss_sum += config.undesirable_weight.to_f64() * (1.0 - sig)
+            und_r_sum += reward
+            und_n += 1
+        }
+    }
+    KtoMetrics {
+        loss: (loss_sum / n.to_f64()).to_f32(),
+        kl_ref: z_ref.to_f32(),
+        desirable_reward_mean: if des_n > 0 { (des_r_sum / des_n.to_f64()).to_f32() } else { 0.0 },
+        undesirable_reward_mean: if und_n > 0 { (und_r_sum / und_n.to_f64()).to_f32() } else { 0.0 },
+    }
+}
+
+/// Configures and drives Kahneman-Tversky Optimization on a `Graph`.
+pub struct KtoTrainer {
+    priv policy_logps: Node
+    priv ref_logps: Node
+    priv labels: Node
+    priv loss_node: Node
+    priv config: KtoConfig
+    priv steps_taken: u64
+}
+
+/// Attaches `Graph.kto_loss` and configures `optimizer`/`train_config` on `g`.
+pub fn KtoTrainer.new(
+    mut g: Graph,
+    policy_logps: Node,
+    ref_logps: Node,
+    labels: Node,
+    config: KtoConfig,
+    optimizer: Optimizer,
+    train_config: TrainConfig,
+) -> KtoTrainer fails { Error } {
+    let loss_node = g.kto_loss(policy_logps, ref_logps, labels, config)?
+    g.minimize_with(loss_node, optimizer, train_config)?
+    KtoTrainer { policy_logps, ref_logps, labels, loss_node, config, steps_taken: 0 }
+}
+
+/// Executes one KTO training step on `g`, returning loss and reward diagnostics.
+pub fn KtoTrainer.step(mut tr: KtoTrainer, mut g: Graph) -> KtoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let p = g.read(tr.policy_logps)?.to_owned()
+    let r = g.read(tr.ref_logps)?.to_owned()
+    let l = g.read(tr.labels)?.to_owned()
+    let m = kto_loss(p, r, l, tr.config)?
+    let loss = g.train_step()?
+    if g.is_update_step() { tr.steps_taken += 1 }
+    KtoMetrics { loss, ..m }
+}
+
+/// Evaluates KTO metrics without mutating parameters.
+pub fn KtoTrainer.eval_step(tr: KtoTrainer, mut g: Graph) -> KtoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let p = g.read(tr.policy_logps)?.to_owned()
+    let r = g.read(tr.ref_logps)?.to_owned()
+    let l = g.read(tr.labels)?.to_owned()
+    kto_loss(p, r, l, tr.config)?
+}
+
+/// Returns the scalar KTO loss `Node`.
+pub fn KtoTrainer.loss_node(tr: KtoTrainer) -> Node { tr.loss_node }
+/// Returns the active `KtoConfig`.
+pub fn KtoTrainer.config(tr: KtoTrainer) -> KtoConfig { tr.config }
+/// Returns the number of KTO optimizer updates executed.
+pub fn KtoTrainer.steps(tr: KtoTrainer) -> u64 { tr.steps_taken }
+
+// =========================================================================
+// 6. SimPO (Simple Preference Optimization — Meng et al. 2024)
+// =========================================================================
+
+/// Hyperparameters for Simple Preference Optimization (SimPO).
+@derive(Copy, Show)
+pub struct SimpoConfig {
+    /// Reward scaling factor `beta > 0`.
+    pub beta: f32 = 2.0
+    /// Target reward margin `gamma >= 0`.
+    pub gamma: f32 = 0.5
+    /// Optional label smoothing in `[0.0, 0.5)`.
+    pub label_smoothing: f32 = 0.0
+}
+
+priv fn rlhf_validate_simpo_config(config: SimpoConfig) fails { Error } {
+    if !config.beta.is_finite() || config.beta <= 0.0
+        || !config.gamma.is_finite() || config.gamma < 0.0
+        || !config.label_smoothing.is_finite()
+        || config.label_smoothing < 0.0
+        || config.label_smoothing >= 0.5
+    {
+        fail .InvalidHyperparameter
+    }
+}
+
+/// Records the reference-free SimPO objective on `g` using length-averaged log-probabilities:
+/// `margin = beta * (chosen_avg_logps - rejected_avg_logps) - gamma`,
+/// `loss = mean((1 - eps) * softplus(-margin) + eps * softplus(margin))`.
+pub fn Graph.simpo_loss(
+    mut g: Graph,
+    chosen_avg_logps: Node,
+    rejected_avg_logps: Node,
+    config: SimpoConfig,
+) -> Node fails { Error } {
+    rlhf_validate_simpo_config(config)?
+    if !g.shape(chosen_avg_logps)?.eq(g.shape(rejected_avg_logps)?) {
+        fail .IncompatibleShapes
+    }
+    let diff = g.sub(chosen_avg_logps, rejected_avg_logps)?
+    let margin = g.sub(g.mul(diff, g.scalar(config.beta))?, g.scalar(config.gamma))?
+    let pos_loss = g.softplus(g.neg(margin)?)?
+    let per_ex = if config.label_smoothing > 0.0 {
+        let neg_loss = g.softplus(margin)?
+        g.add(
+            g.mul(pos_loss, g.scalar(1.0 - config.label_smoothing))?,
+            g.mul(neg_loss, g.scalar(config.label_smoothing))?,
+        )?
+    } else {
+        pos_loss
+    }
+    g.mean(per_ex)?
+}
+
+/// Eager SimPO loss and implicit reward diagnostics (`DpoMetrics`).
+pub fn simpo_loss(
+    chosen_avg_logps: Tensor,
+    rejected_avg_logps: Tensor,
+    config: SimpoConfig,
+) -> DpoMetrics fails { Error } {
+    rlhf_validate_simpo_config(config)?
+    validate_finite_tensor(chosen_avg_logps)?
+    rlhf_check_tensor_matches(rejected_avg_logps, chosen_avg_logps.shape())?
+    let cd = chosen_avg_logps.data()
+    let rd = rejected_avg_logps.data()
+    let n = cd.len()
+    let beta = config.beta.to_f64()
+    let gamma = config.gamma.to_f64()
+    let eps = config.label_smoothing.to_f64()
+
+    let loss_sum: f64 = 0.0
+    let c_sum: f64 = 0.0
+    let r_sum: f64 = 0.0
+    let m_sum: f64 = 0.0
+    let correct: u64 = 0
+    for i in 0..n {
+        let rw = beta * cd[i].to_f64()
+        let rl = beta * rd[i].to_f64()
+        let raw_margin = rw - rl
+        let shifted = raw_margin - gamma
+        let l = if eps > 0.0 {
+            (1.0 - eps) * rlhf_softplus_f64(-shifted) + eps * rlhf_softplus_f64(shifted)
+        } else {
+            rlhf_softplus_f64(-shifted)
+        }
+        loss_sum += l
+        c_sum += rw
+        r_sum += rl
+        m_sum += raw_margin
+        if raw_margin > 0.0 { correct += 1 }
+    }
+    let inv_n = 1.0 / n.to_f64()
+    DpoMetrics {
+        loss: (loss_sum * inv_n).to_f32(),
+        chosen_reward_mean: (c_sum * inv_n).to_f32(),
+        rejected_reward_mean: (r_sum * inv_n).to_f32(),
+        reward_margin_mean: (m_sum * inv_n).to_f32(),
+        reward_accuracy: (correct.to_f64() * inv_n).to_f32(),
+    }
+}
+
+/// Configures and drives Simple Preference Optimization on a `Graph`.
+pub struct SimpoTrainer {
+    priv chosen_avg_logps: Node
+    priv rejected_avg_logps: Node
+    priv loss_node: Node
+    priv config: SimpoConfig
+    priv steps_taken: u64
+}
+
+/// Attaches `Graph.simpo_loss` and configures `optimizer`/`train_config` on `g`.
+pub fn SimpoTrainer.new(
+    mut g: Graph,
+    chosen_avg_logps: Node,
+    rejected_avg_logps: Node,
+    config: SimpoConfig,
+    optimizer: Optimizer,
+    train_config: TrainConfig,
+) -> SimpoTrainer fails { Error } {
+    let loss_node = g.simpo_loss(chosen_avg_logps, rejected_avg_logps, config)?
+    g.minimize_with(loss_node, optimizer, train_config)?
+    SimpoTrainer { chosen_avg_logps, rejected_avg_logps, loss_node, config, steps_taken: 0 }
+}
+
+/// Executes one SimPO training step on `g`, returning loss and reward diagnostics.
+pub fn SimpoTrainer.step(mut tr: SimpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let c = g.read(tr.chosen_avg_logps)?.to_owned()
+    let r = g.read(tr.rejected_avg_logps)?.to_owned()
+    let m = simpo_loss(c, r, tr.config)?
+    let loss = g.train_step()?
+    if g.is_update_step() { tr.steps_taken += 1 }
+    DpoMetrics { loss, ..m }
+}
+
+/// Evaluates SimPO metrics without mutating parameters.
+pub fn SimpoTrainer.eval_step(tr: SimpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let c = g.read(tr.chosen_avg_logps)?.to_owned()
+    let r = g.read(tr.rejected_avg_logps)?.to_owned()
+    simpo_loss(c, r, tr.config)?
+}
+
+/// Returns the scalar SimPO loss `Node`.
+pub fn SimpoTrainer.loss_node(tr: SimpoTrainer) -> Node { tr.loss_node }
+/// Returns the active `SimpoConfig`.
+pub fn SimpoTrainer.config(tr: SimpoTrainer) -> SimpoConfig { tr.config }
+/// Returns the number of SimPO optimizer updates executed.
+pub fn SimpoTrainer.steps(tr: SimpoTrainer) -> u64 { tr.steps_taken }
+
+// =========================================================================
+// 7. IPO (Identity Preference Optimization — Azar et al. 2023)
+// =========================================================================
+
+/// Hyperparameters for Identity Preference Optimization (IPO).
+@derive(Copy, Show)
+pub struct IpoConfig {
+    /// Regularization parameter `beta > 0` (target log-ratio margin is `1 / (2 * beta)`).
+    pub beta: f32 = 0.1
+}
+
+/// Records the squared-margin IPO objective on `g`:
+/// `diff = (policy_chosen - policy_rejected) - (ref_chosen - ref_rejected)`,
+/// `loss = mean((diff - 1 / (2 * beta))^2)`.
+pub fn Graph.ipo_loss(
+    mut g: Graph,
+    policy_chosen_logps: Node,
+    policy_rejected_logps: Node,
+    ref_chosen_logps: Node,
+    ref_rejected_logps: Node,
+    config: IpoConfig,
+) -> Node fails { Error } {
+    if !config.beta.is_finite() || config.beta <= 0.0 { fail .InvalidHyperparameter }
+    let shape = g.shape(policy_chosen_logps)?.to_vec()
+    if !g.shape(policy_rejected_logps)?.eq(shape)
+        || !g.shape(ref_chosen_logps)?.eq(shape)
+        || !g.shape(ref_rejected_logps)?.eq(shape)
+    {
+        fail .IncompatibleShapes
+    }
+    let pi_diff = g.sub(policy_chosen_logps, policy_rejected_logps)?
+    let ref_diff = g.sub(ref_chosen_logps, ref_rejected_logps)?
+    let logratio_diff = g.sub(pi_diff, ref_diff)?
+    let target = g.scalar((0.5 / config.beta.to_f64()).to_f32())
+    let err = g.sub(logratio_diff, target)?
+    g.mean(g.square(err)?)?
+}
+
+/// Eager IPO loss and implicit reward diagnostics (`DpoMetrics`).
+pub fn ipo_loss(
+    policy_chosen_logps: Tensor,
+    policy_rejected_logps: Tensor,
+    ref_chosen_logps: Tensor,
+    ref_rejected_logps: Tensor,
+    config: IpoConfig,
+) -> DpoMetrics fails { Error } {
+    if !config.beta.is_finite() || config.beta <= 0.0 { fail .InvalidHyperparameter }
+    validate_finite_tensor(policy_chosen_logps)?
+    let shape = policy_chosen_logps.shape()
+    rlhf_check_tensor_matches(policy_rejected_logps, shape)?
+    rlhf_check_tensor_matches(ref_chosen_logps, shape)?
+    rlhf_check_tensor_matches(ref_rejected_logps, shape)?
+    let pc = policy_chosen_logps.data()
+    let pr = policy_rejected_logps.data()
+    let rc = ref_chosen_logps.data()
+    let rr = ref_rejected_logps.data()
+    let n = pc.len()
+    let beta = config.beta.to_f64()
+    let target = 0.5 / beta
+
+    let loss_sum: f64 = 0.0
+    let c_sum: f64 = 0.0
+    let r_sum: f64 = 0.0
+    let m_sum: f64 = 0.0
+    let correct: u64 = 0
+    for i in 0..n {
+        let rc_i = pc[i].to_f64() - rc[i].to_f64()
+        let rr_i = pr[i].to_f64() - rr[i].to_f64()
+        let diff = rc_i - rr_i
+        let err = diff - target
+        loss_sum += err * err
+        c_sum += beta * rc_i
+        r_sum += beta * rr_i
+        m_sum += beta * diff
+        if diff > 0.0 { correct += 1 }
+    }
+    let inv_n = 1.0 / n.to_f64()
+    DpoMetrics {
+        loss: (loss_sum * inv_n).to_f32(),
+        chosen_reward_mean: (c_sum * inv_n).to_f32(),
+        rejected_reward_mean: (r_sum * inv_n).to_f32(),
+        reward_margin_mean: (m_sum * inv_n).to_f32(),
+        reward_accuracy: (correct.to_f64() * inv_n).to_f32(),
+    }
+}
+
+/// Configures and drives Identity Preference Optimization on a `Graph`.
+pub struct IpoTrainer {
+    priv policy_chosen_logps: Node
+    priv policy_rejected_logps: Node
+    priv ref_chosen_logps: Node
+    priv ref_rejected_logps: Node
+    priv loss_node: Node
+    priv config: IpoConfig
+    priv steps_taken: u64
+}
+
+/// Attaches `Graph.ipo_loss` and configures `optimizer`/`train_config` on `g`.
+pub fn IpoTrainer.new(
+    mut g: Graph,
+    policy_chosen_logps: Node,
+    policy_rejected_logps: Node,
+    ref_chosen_logps: Node,
+    ref_rejected_logps: Node,
+    config: IpoConfig,
+    optimizer: Optimizer,
+    train_config: TrainConfig,
+) -> IpoTrainer fails { Error } {
+    let loss_node = g.ipo_loss(
+        policy_chosen_logps, policy_rejected_logps, ref_chosen_logps, ref_rejected_logps, config,
+    )?
+    g.minimize_with(loss_node, optimizer, train_config)?
+    IpoTrainer {
+        policy_chosen_logps,
+        policy_rejected_logps,
+        ref_chosen_logps,
+        ref_rejected_logps,
+        loss_node,
+        config,
+        steps_taken: 0,
+    }
+}
+
+/// Executes one IPO training step on `g`, returning loss and reward diagnostics.
+pub fn IpoTrainer.step(mut tr: IpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let pc = g.read(tr.policy_chosen_logps)?.to_owned()
+    let pr = g.read(tr.policy_rejected_logps)?.to_owned()
+    let rc = g.read(tr.ref_chosen_logps)?.to_owned()
+    let rr = g.read(tr.ref_rejected_logps)?.to_owned()
+    let m = ipo_loss(pc, pr, rc, rr, tr.config)?
+    let loss = g.train_step()?
+    if g.is_update_step() { tr.steps_taken += 1 }
+    DpoMetrics { loss, ..m }
+}
+
+/// Evaluates IPO metrics without mutating parameters.
+pub fn IpoTrainer.eval_step(tr: IpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let pc = g.read(tr.policy_chosen_logps)?.to_owned()
+    let pr = g.read(tr.policy_rejected_logps)?.to_owned()
+    let rc = g.read(tr.ref_chosen_logps)?.to_owned()
+    let rr = g.read(tr.ref_rejected_logps)?.to_owned()
+    ipo_loss(pc, pr, rc, rr, tr.config)?
+}
+
+/// Returns the scalar IPO loss `Node`.
+pub fn IpoTrainer.loss_node(tr: IpoTrainer) -> Node { tr.loss_node }
+/// Returns the active `IpoConfig`.
+pub fn IpoTrainer.config(tr: IpoTrainer) -> IpoConfig { tr.config }
+/// Returns the number of IPO optimizer updates executed.
+pub fn IpoTrainer.steps(tr: IpoTrainer) -> u64 { tr.steps_taken }
+
+// =========================================================================
+// 8. Reward Model Training Helper (Bradley-Terry Pairwise Preference Loss)
+// =========================================================================
+
+/// Hyperparameters for Bradley-Terry pairwise reward model training.
+@derive(Copy, Show)
+pub struct RewardModelConfig {
+    /// Optional explicit preference margin subtracted from `chosen - rejected` (`>= 0`).
+    pub margin: f32 = 0.0
+    /// Optional reward-centering auxiliary regularization `coef * mean((chosen + rejected)^2)` (`>= 0`).
+    pub center_rewards_coef: f32 = 0.0
+}
+
+/// Loss and ranking diagnostics emitted by `reward_model_loss` and `RewardModelTrainer`.
+@derive(Copy, Show)
+pub struct RewardModelMetrics {
+    pub loss: f32
+    pub chosen_mean: f32
+    pub rejected_mean: f32
+    pub margin_mean: f32
+    pub accuracy: f32
+}
+
+priv fn rlhf_validate_rm_config(config: RewardModelConfig) fails { Error } {
+    if !config.margin.is_finite() || config.margin < 0.0
+        || !config.center_rewards_coef.is_finite() || config.center_rewards_coef < 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+}
+
+/// Records the Bradley-Terry pairwise reward-model loss on `g`:
+/// `mean(softplus(-(chosen - rejected - margin))) + center_rewards_coef * mean((chosen + rejected)^2)`.
+pub fn Graph.reward_model_loss(
+    mut g: Graph,
+    chosen_rewards: Node,
+    rejected_rewards: Node,
+    config: RewardModelConfig,
+) -> Node fails { Error } {
+    rlhf_validate_rm_config(config)?
+    if !g.shape(chosen_rewards)?.eq(g.shape(rejected_rewards)?) {
+        fail .IncompatibleShapes
+    }
+    let diff = g.sub(chosen_rewards, rejected_rewards)?
+    let shifted = if config.margin > 0.0 {
+        g.sub(diff, g.scalar(config.margin))?
+    } else {
+        diff
+    }
+    let bt_loss = g.mean(g.softplus(g.neg(shifted)?)?)?
+    if config.center_rewards_coef > 0.0 {
+        let sum_r = g.add(chosen_rewards, rejected_rewards)?
+        let reg = g.mul(g.mean(g.square(sum_r)?)?, g.scalar(config.center_rewards_coef))?
+        g.add(bt_loss, reg)?
+    } else {
+        bt_loss
+    }
+}
+
+/// Eager Bradley-Terry pairwise reward-model loss and accuracy diagnostics.
+pub fn reward_model_loss(
+    chosen_rewards: Tensor,
+    rejected_rewards: Tensor,
+    config: RewardModelConfig,
+) -> RewardModelMetrics fails { Error } {
+    rlhf_validate_rm_config(config)?
+    validate_finite_tensor(chosen_rewards)?
+    rlhf_check_tensor_matches(rejected_rewards, chosen_rewards.shape())?
+    let cd = chosen_rewards.data()
+    let rd = rejected_rewards.data()
+    let n = cd.len()
+    let margin = config.margin.to_f64()
+    let center = config.center_rewards_coef.to_f64()
+
+    let loss_sum: f64 = 0.0
+    let c_sum: f64 = 0.0
+    let r_sum: f64 = 0.0
+    let m_sum: f64 = 0.0
+    let correct: u64 = 0
+    for i in 0..n {
+        let c = cd[i].to_f64()
+        let r = rd[i].to_f64()
+        let d = c - r
+        let l = rlhf_softplus_f64(-(d - margin)) + center * (c + r) * (c + r)
+        loss_sum += l
+        c_sum += c
+        r_sum += r
+        m_sum += d
+        if d > 0.0 { correct += 1 }
+    }
+    let inv_n = 1.0 / n.to_f64()
+    RewardModelMetrics {
+        loss: (loss_sum * inv_n).to_f32(),
+        chosen_mean: (c_sum * inv_n).to_f32(),
+        rejected_mean: (r_sum * inv_n).to_f32(),
+        margin_mean: (m_sum * inv_n).to_f32(),
+        accuracy: (correct.to_f64() * inv_n).to_f32(),
+    }
+}
+
+/// Configures and drives Bradley-Terry pairwise reward-model training on a `Graph`.
+@derive(Copy)
+pub struct RewardModelTrainer {
+    priv chosen_rewards: Node
+    priv rejected_rewards: Node
+    priv loss_node: Node
+    priv config: RewardModelConfig
+    priv steps_taken: u64
+}
+
+/// Attaches `Graph.reward_model_loss` and configures `optimizer`/`train_config` on `g`.
+pub fn RewardModelTrainer.new(
+    mut g: Graph,
+    chosen_rewards: Node,
+    rejected_rewards: Node,
+    config: RewardModelConfig,
+    optimizer: Optimizer,
+    train_config: TrainConfig,
+) -> RewardModelTrainer fails { Error } {
+    let loss_node = g.reward_model_loss(chosen_rewards, rejected_rewards, config)?
+    g.minimize_with(loss_node, optimizer, train_config)?
+    RewardModelTrainer { chosen_rewards, rejected_rewards, loss_node, config, steps_taken: 0 }
+}
+
+/// Executes one reward-model training step on `g`, returning loss and ranking accuracy.
+pub fn RewardModelTrainer.step(
+    mut tr: RewardModelTrainer,
+    mut g: Graph,
+) -> RewardModelMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let c = g.read(tr.chosen_rewards)?.to_owned()
+    let r = g.read(tr.rejected_rewards)?.to_owned()
+    let m = reward_model_loss(c, r, tr.config)?
+    let loss = g.train_step()?
+    if g.is_update_step() { tr.steps_taken += 1 }
+    RewardModelMetrics { loss, ..m }
+}
+
+/// Evaluates reward-model loss and ranking accuracy without updating parameters.
+pub fn RewardModelTrainer.eval_step(
+    tr: RewardModelTrainer,
+    mut g: Graph,
+) -> RewardModelMetrics fails { Error } {
+    g.forward_to(tr.loss_node)?
+    let c = g.read(tr.chosen_rewards)?.to_owned()
+    let r = g.read(tr.rejected_rewards)?.to_owned()
+    reward_model_loss(c, r, tr.config)?
+}
+
+/// Returns the scalar reward-model loss `Node`.
+pub fn RewardModelTrainer.loss_node(tr: RewardModelTrainer) -> Node { tr.loss_node }
+/// Returns the active `RewardModelConfig`.
+pub fn RewardModelTrainer.config(tr: RewardModelTrainer) -> RewardModelConfig { tr.config }
+/// Returns the number of reward-model optimizer updates executed.
+pub fn RewardModelTrainer.steps(tr: RewardModelTrainer) -> u64 { tr.steps_taken }
+
+// =========================================================================
+// 9. Online Rollout / Generation RLHF Trainer Loop Abstraction
+// =========================================================================
+
+/// One generated rollout trajectory produced by a policy model and scored by a reward/verifier.
+pub struct RolloutSample {
+    /// Prompt tensor that seeded generation.
+    pub prompt: Tensor
+    /// Generated response tensor (e.g. token IDs or continuous actions).
+    pub response: Tensor
+    /// Behavior-policy log-probabilities recorded during generation (`old_logps`).
+    pub old_logps: Tensor
+    /// Frozen reference-policy log-probabilities for the same `(prompt, response)`.
+    pub ref_logps: Tensor
+    /// Scalar trajectory reward assigned by the reward model or verifier.
+    pub reward: f32
+    /// Optional per-token/per-step value predictions (used by online PPO).
+    pub values: Option<Tensor> = .None
+    /// Optional response token mask (`1.0` for response tokens, `0.0` for padding).
+    pub mask: Option<Tensor> = .None
+}
+
+/// Assembled rollout mini-batch passed into online GRPO or PPO policy update callbacks.
+pub struct RolloutBatch {
+    /// Individual generated samples (`num_prompts * group_size` for GRPO).
+    pub samples: Vec<RolloutSample>
+    /// Stacked old policy log-probabilities `[N, L]` (or `[N]` when scalar per sample).
+    pub old_logps: Tensor
+    /// Stacked reference policy log-probabilities `[N, L]` (or `[N]`).
+    pub ref_logps: Tensor
+    /// Per-sample scalar rewards `[N]`.
+    pub rewards: Tensor
+    /// Computed group-relative or GAE advantages broadcast to `old_logps`'s shape.
+    pub advantages: Tensor
+    /// Optional stacked value returns (populated by PPO rollouts).
+    pub returns: Option<Tensor>
+    /// Mean trajectory reward across the rollout batch.
+    pub mean_reward: f32
+    /// Mean approximate KL divergence between `old_logps` and `ref_logps`.
+    pub mean_ref_kl: f32
+}
+
+/// Hyperparameters for `OnlineRolloutTrainer` (online GRPO / PPO rollout-verify-update loops).
+@derive(Copy, Show)
+pub struct OnlineRlhfConfig {
+    /// Number of completions generated per prompt (`>= 2` for GRPO, `>= 1` for PPO).
+    pub group_size: u64 = 4
+    /// Number of policy optimization passes per collected rollout batch (`>= 1`).
+    pub update_epochs: u64 = 1
+    /// Numerical epsilon for advantage normalization (`> 0`).
+    pub adv_eps: f32 = 1.0e-8
+    /// Divide centered group advantages by group std (`true` = GRPO, `false` = Dr.GRPO).
+    pub normalize_std: bool = true
+    /// Discount factor `gamma` for online PPO GAE (`0 <= gamma <= 1`).
+    pub gamma: f32 = 0.99
+    /// GAE smoothing parameter `gae_lambda` (`0 <= gae_lambda <= 1`).
+    pub gae_lambda: f32 = 0.95
+}
+
+/// Summary telemetry emitted for each online RLHF rollout-and-update step.
+@derive(Copy, Show)
+pub struct OnlineRlhfStepReport {
+    pub step: u64
+    pub mean_reward: f32
+    pub mean_kl: f32
+    pub policy_loss: f32
+    pub clip_fraction: f32
+    pub num_rollouts: u64
+}
+
+/// Online RLHF loop orchestrator connecting a policy `Graph`, rollout/generation callback,
+/// reference log-prob callback, reward/verifier callback, and policy update callback
+/// (GRPO or PPO) without hard-coding a specific model architecture.
+@derive(Copy)
+pub struct OnlineRolloutTrainer {
+    priv config: OnlineRlhfConfig
+    priv steps_taken: u64
+    priv total_rollouts: u64
+}
+
+/// Creates a validated `OnlineRolloutTrainer`.
+pub fn OnlineRolloutTrainer.new(config: OnlineRlhfConfig) -> OnlineRolloutTrainer fails { Error } {
+    if config.group_size == 0
+        || config.update_epochs == 0
+        || !config.adv_eps.is_finite() || config.adv_eps <= 0.0
+        || !config.gamma.is_finite() || config.gamma < 0.0 || config.gamma > 1.0
+        || !config.gae_lambda.is_finite() || config.gae_lambda < 0.0 || config.gae_lambda > 1.0
+    {
+        fail .InvalidHyperparameter
+    }
+    OnlineRolloutTrainer { config, steps_taken: 0, total_rollouts: 0 }
+}
+
+priv fn rlhf_stack_1d_or_scalar(tensors: [Tensor]) -> Tensor fails { Error } {
+    if tensors.is_empty() { fail .InvalidHyperparameter }
+    let first_shape = tensors[0].shape()
+    let per_n = tensors[0].numel()
+    let batch = tensors.len()
+    let out: Vec<f32> = Vec.with_capacity(batch * per_n)
+    for t in tensors {
+        if !t.shape().eq(first_shape) { fail .IncompatibleShapes }
+        for v in t.data() {
+            if !v.is_finite() { fail .NonFinite }
+            out.push(v)
+        }
+    }
+    let dims: Vec<u64> = Vec.with_capacity(1 + first_shape.len())
+    dims.push(batch)
+    for d in first_shape { dims.push(d) }
+    Tensor.from_vec(dims, move out)?
+}
+
+/// Executes one online GRPO iteration over `prompts`:
+/// 1. Generates `group_size` responses and `old_logps` per prompt via `generate(policy_graph, prompt, sample_idx)`.
+/// 2. Computes frozen reference log-probabilities via `ref_logps(prompt, response)`.
+/// 3. Scores each `(prompt, response)` via `verifier(prompt, response) -> reward`.
+/// 4. Computes within-group normalized relative advantages via `grpo_group_advantages`.
+/// 5. Runs `update_epochs` passes of `policy_update(mut policy_graph, batch) -> GrpoMetrics`.
+pub fn OnlineRolloutTrainer.run_grpo_step(
+    mut trainer: OnlineRolloutTrainer,
+    mut policy_graph: Graph,
+    prompts: [Tensor],
+    generate: (Graph, Tensor, u64) -> (Tensor, Tensor) fails E,
+    ref_logps_fn: (Tensor, Tensor) -> Tensor fails E,
+    verifier: (Tensor, Tensor) -> f32 fails E,
+    policy_update: (mut Graph, RolloutBatch) -> GrpoMetrics fails E,
+) -> OnlineRlhfStepReport fails { Error, E } {
+    if prompts.is_empty() { fail .InvalidHyperparameter }
+    let num_prompts = prompts.len()
+    let g_size = trainer.config.group_size
+    let total = num_prompts * g_size
+    let samples: Vec<RolloutSample> = Vec.with_capacity(total)
+    let old_list: Vec<Tensor> = Vec.with_capacity(total)
+    let ref_list: Vec<Tensor> = Vec.with_capacity(total)
+    let rew_vals: Vec<f32> = Vec.with_capacity(total)
+    let rew_sum: f64 = 0.0
+
+    for pi in 0..num_prompts {
+        let prompt = prompts[pi]
+        for gi in 0..g_size {
+            let (response, old_lp) = generate(policy_graph, prompt, gi)?
+            let ref_lp = ref_logps_fn(prompt, response)?
+            if !old_lp.shape().eq(ref_lp.shape()) { fail .IncompatibleShapes }
+            let reward = verifier(prompt, response)?
+            if !reward.is_finite() { fail .NonFinite }
+            rew_sum += reward.to_f64()
+            rew_vals.push(reward)
+            old_list.push(old_lp.clone())
+            ref_list.push(ref_lp.clone())
+            samples.push(RolloutSample {
+                prompt: prompt.clone(),
+                response: move response,
+                old_logps: move old_lp,
+                ref_logps: move ref_lp,
+                reward,
+            })
+        }
+    }
+
+    let old_stacked = rlhf_stack_1d_or_scalar(old_list)?
+    let ref_stacked = rlhf_stack_1d_or_scalar(ref_list)?
+    let rew_2d = Tensor.from_vec([num_prompts, g_size], rew_vals.clone())?
+    let adv_2d = grpo_group_advantages(rew_2d, trainer.config.adv_eps, trainer.config.normalize_std)?
+    let adv_flat = adv_2d.data()
+    let per_sample = old_stacked.numel() / total
+    let adv_expanded: Vec<f32> = Vec.with_capacity(old_stacked.numel())
+    for i in 0..total {
+        let a = adv_flat[i]
+        for _ in 0..per_sample { adv_expanded.push(a) }
+    }
+    let advantages = Tensor.from_vec(old_stacked.shape(), move adv_expanded)?
+
+    // Compute approximate reference KL across rollouts.
+    let kl_sum: f64 = 0.0
+    let ol_d = old_stacked.data()
+    let rl_d = ref_stacked.data()
+    for i in 0..ol_d.len() {
+        let diff = rl_d[i].to_f64() - ol_d[i].to_f64()
+        kl_sum += diff.exp() - diff - 1.0
+    }
+    let mean_ref_kl = (kl_sum / ol_d.len().to_f64()).to_f32()
+    let rewards_1d = Tensor.from_vec([total], move rew_vals)?
+    let mean_reward = (rew_sum / total.to_f64()).to_f32()
+
+    let batch = RolloutBatch {
+        samples,
+        old_logps: move old_stacked,
+        ref_logps: move ref_stacked,
+        rewards: move rewards_1d,
+        advantages: move advantages,
+        returns: .None,
+        mean_reward,
+        mean_ref_kl,
+    }
+
+    let last_metrics = GrpoMetrics {
+        loss: 0.0,
+        policy_loss: 0.0,
+        kl_mean: mean_ref_kl,
+        clip_fraction: 0.0,
+        mean_ratio: 1.0,
+    }
+    for _ in 0..trainer.config.update_epochs {
+        last_metrics = policy_update(mut policy_graph, batch)?
+    }
+
+    trainer.steps_taken += 1
+    trainer.total_rollouts += total
+    OnlineRlhfStepReport {
+        step: trainer.steps_taken,
+        mean_reward,
+        mean_kl: last_metrics.kl_mean,
+        policy_loss: last_metrics.policy_loss,
+        clip_fraction: last_metrics.clip_fraction,
+        num_rollouts: total,
+    }
+}
+
+/// Runs multiple online GRPO rollout-verify-update rounds across `prompt_batches`.
+pub fn OnlineRolloutTrainer.run_grpo_loop(
+    mut trainer: OnlineRolloutTrainer,
+    mut policy_graph: Graph,
+    prompt_batches: [Vec<Tensor>],
+    generate: (Graph, Tensor, u64) -> (Tensor, Tensor) fails E,
+    ref_logps_fn: (Tensor, Tensor) -> Tensor fails E,
+    verifier: (Tensor, Tensor) -> f32 fails E,
+    policy_update: (mut Graph, RolloutBatch) -> GrpoMetrics fails E,
+) -> Vec<OnlineRlhfStepReport> fails { Error, E } {
+    let reports: Vec<OnlineRlhfStepReport> = Vec.with_capacity(prompt_batches.len())
+    for batch_prompts in prompt_batches {
+        let rep = trainer.run_grpo_step(
+            mut policy_graph,
+            batch_prompts,
+            generate,
+            ref_logps_fn,
+            verifier,
+            policy_update,
+        )?
+        reports.push(rep)
+    }
+    reports
+}
+
+/// Executes one online PPO rollout-verify-GAE-update iteration over `prompts`.
+/// `generate(policy_graph, prompt)` returns `(response, old_logps, value_estimates)` of matching shape `[T]`;
+/// terminal scalar reward from `verifier` is placed at the final step `T - 1` for GAE.
+pub fn OnlineRolloutTrainer.run_ppo_step(
+    mut trainer: OnlineRolloutTrainer,
+    mut policy_graph: Graph,
+    prompts: [Tensor],
+    generate: (Graph, Tensor) -> (Tensor, Tensor, Tensor) fails E,
+    ref_logps_fn: (Tensor, Tensor) -> Tensor fails E,
+    verifier: (Tensor, Tensor) -> f32 fails E,
+    policy_update: (mut Graph, RolloutBatch) -> PpoMetrics fails E,
+) -> OnlineRlhfStepReport fails { Error, E } {
+    if prompts.is_empty() { fail .InvalidHyperparameter }
+    let n = prompts.len()
+    let samples: Vec<RolloutSample> = Vec.with_capacity(n)
+    let old_list: Vec<Tensor> = Vec.with_capacity(n)
+    let ref_list: Vec<Tensor> = Vec.with_capacity(n)
+    let val_list: Vec<Tensor> = Vec.with_capacity(n)
+    let rew_vals: Vec<f32> = Vec.with_capacity(n)
+    let rew_sum: f64 = 0.0
+
+    for i in 0..n {
+        let prompt = prompts[i]
+        let (response, old_lp, vals) = generate(policy_graph, prompt)?
+        let ref_lp = ref_logps_fn(prompt, response)?
+        if !old_lp.shape().eq(ref_lp.shape()) || !old_lp.shape().eq(vals.shape()) {
+            fail .IncompatibleShapes
+        }
+        let reward = verifier(prompt, response)?
+        if !reward.is_finite() { fail .NonFinite }
+        rew_sum += reward.to_f64()
+        rew_vals.push(reward)
+        old_list.push(old_lp.clone())
+        ref_list.push(ref_lp.clone())
+        val_list.push(vals.clone())
+        samples.push(RolloutSample {
+            prompt: prompt.clone(),
+            response: move response,
+            old_logps: move old_lp,
+            ref_logps: move ref_lp,
+            reward,
+            values: .Some(move vals),
+        })
+    }
+
+    let old_stacked = rlhf_stack_1d_or_scalar(old_list)?
+    let ref_stacked = rlhf_stack_1d_or_scalar(ref_list)?
+    let val_stacked = rlhf_stack_1d_or_scalar(val_list)?
+    let horizon = old_stacked.numel() / n
+    let step_rews = Vec.filled(n * horizon, 0.0f32)
+    let dones = Vec.filled(n * horizon, 0.0f32)
+    for i in 0..n {
+        step_rews[i * horizon + (horizon - 1)] = rew_vals[i]
+        dones[i * horizon + (horizon - 1)] = 1.0
+    }
+    let rew_2d = Tensor.from_vec([n, horizon], move step_rews)?
+    let val_2d = Tensor.from_vec([n, horizon], val_stacked.data().to_vec())?
+    let done_2d = Tensor.from_vec([n, horizon], move dones)?
+    let next_v = Tensor.zeros([n])?
+    let (adv_2d, ret_2d) = compute_gae(
+        rew_2d, val_2d, done_2d, next_v, trainer.config.gamma, trainer.config.gae_lambda,
+    )?
+    let adv_norm = if trainer.config.normalize_std {
+        normalize_advantages(adv_2d, trainer.config.adv_eps)?
+    } else {
+        adv_2d
+    }
+    let advantages = Tensor.from_vec(old_stacked.shape(), adv_norm.data().to_vec())?
+    let returns = Tensor.from_vec(old_stacked.shape(), ret_2d.data().to_vec())?
+
+    let kl_sum: f64 = 0.0
+    let ol_d = old_stacked.data()
+    let rl_d = ref_stacked.data()
+    for i in 0..ol_d.len() {
+        let diff = ol_d[i].to_f64() - rl_d[i].to_f64()
+        kl_sum += (diff.exp() - 1.0) - diff
+    }
+    let mean_ref_kl = (kl_sum / ol_d.len().to_f64()).to_f32()
+    let mean_reward = (rew_sum / n.to_f64()).to_f32()
+    let rewards_1d = Tensor.from_vec([n], move rew_vals)?
+
+    let batch = RolloutBatch {
+        samples,
+        old_logps: move old_stacked,
+        ref_logps: move ref_stacked,
+        rewards: move rewards_1d,
+        advantages: move advantages,
+        returns: .Some(move returns),
+        mean_reward,
+        mean_ref_kl,
+    }
+
+    let last_metrics = PpoMetrics {
+        total_loss: 0.0,
+        policy_loss: 0.0,
+        value_loss: 0.0,
+        entropy_mean: 0.0,
+        approx_kl: mean_ref_kl,
+        clip_fraction: 0.0,
+        kl_coef: 0.0,
+    }
+    for _ in 0..trainer.config.update_epochs {
+        last_metrics = policy_update(mut policy_graph, batch)?
+    }
+
+    trainer.steps_taken += 1
+    trainer.total_rollouts += n
+    OnlineRlhfStepReport {
+        step: trainer.steps_taken,
+        mean_reward,
+        mean_kl: last_metrics.approx_kl,
+        policy_loss: last_metrics.policy_loss,
+        clip_fraction: last_metrics.clip_fraction,
+        num_rollouts: n,
+    }
+}
+
+/// Returns the active `OnlineRlhfConfig`.
+pub fn OnlineRolloutTrainer.config(tr: OnlineRolloutTrainer) -> OnlineRlhfConfig { tr.config }
+/// Returns the number of online RLHF iterations completed.
+pub fn OnlineRolloutTrainer.steps(tr: OnlineRolloutTrainer) -> u64 { tr.steps_taken }
+/// Returns the total number of trajectories generated across all steps.
+pub fn OnlineRolloutTrainer.total_rollouts(tr: OnlineRolloutTrainer) -> u64 { tr.total_rollouts }
