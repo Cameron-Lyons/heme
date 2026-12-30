@@ -1,0 +1,156 @@
+/// Device-resident GPU Stochastic Weight Averaging (`GpuSwa`).
+/// Maintains an equal-weight running average (`avg = avg + (param - avg) / (n + 1)`)
+/// entirely on device via `EmaBlendDevice` and `Native.slot_copy_d2d`.
+namespace heme.cuda
+
+/// Device-resident Stochastic Weight Averaging tracker for a `Session`.
+pub struct GpuSwa {
+    priv params: Vec<heme.Node>
+    priv blend: EmaBlendDevice
+    priv start_step: u64
+    priv update_interval: u64
+    priv n_averaged: u64
+    priv applied: bool
+    priv closed: bool
+}
+
+/// Initializes device-resident `GpuSwa` over all `.Parameter` leaves on `s` starting at
+/// `start_step` with `update_interval = 1`.
+pub fn GpuSwa.new(
+    s: Session,
+    start_step: u64,
+) -> GpuSwa needs { Native } fails { Error, heme.Error } {
+    GpuSwa.new_with_interval(s, start_step, 1)?
+}
+
+/// Initializes device-resident `GpuSwa` over all `.Parameter` leaves on `s` with an explicit
+/// `start_step` and `update_interval >= 1`.
+pub fn GpuSwa.new_with_interval(
+    s: Session,
+    start_step: u64,
+    update_interval: u64,
+) -> GpuSwa needs { Native } fails { Error, heme.Error } {
+    let params: Vec<heme.Node> = [
+        b.node for b in s.plan.nodes if b.leaf is .Some(.Parameter)
+    ]
+    GpuSwa.new_for_params(s, params, start_step, update_interval)?
+}
+
+/// Initializes device-resident `GpuSwa` over an explicit slice of `.Parameter` leaves on `s`.
+pub fn GpuSwa.new_for_params(
+    s: Session,
+    params: [heme.Node],
+    start_step: u64,
+    update_interval: u64,
+) -> GpuSwa needs { Native } fails { Error, heme.Error } {
+    if update_interval == 0 { fail heme.Error.InvalidHyperparameter }
+    if params.is_empty() { fail heme.Error.NoParameters }
+    let seen = Vec.filled(s.plan.nodes.len(), false)
+    let tracked: Vec<heme.Node> = Vec.with_capacity(params.len())
+    for param in params {
+        let step = plan_lookup(s.plan, param)?
+        if !(step.leaf is .Some(.Parameter)) { fail heme.Error.ReadOnly }
+        if seen[param.index()] { fail heme.Error.InvalidHyperparameter }
+        seen[param.index()] = true
+        tracked.push(param)
+    }
+    let blend = ema_build_blend_device(s, tracked)?
+    GpuSwa {
+        params: tracked,
+        blend,
+        start_step,
+        update_interval,
+        n_averaged: 0,
+        applied: false,
+        closed: false,
+    }
+}
+
+/// Incorporates `s`'s current device parameters into the equal-weight SWA average on GPU.
+pub fn GpuSwa.update(
+    mut swa: GpuSwa,
+    s: Session,
+) needs { Native } fails { Error, heme.Error } {
+    if swa.closed { fail Error.InvalidPlan }
+    let src_slots = ema_validate_plan_slots(s.plan, swa.params, swa.blend)?
+    let beta: f32 = if swa.n_averaged == 0 {
+        1.0
+    } else {
+        (1.0 / (swa.n_averaged + 1).to_f64()).to_f32()
+    }
+    let alpha: f32 = 1.0 - beta
+    ema_device_blend_from_handle(swa.blend, s.handle, src_slots, alpha, beta)?
+    swa.n_averaged += 1
+}
+
+/// Updates SWA on GPU when `step >= start_step` and `(step - start_step) % update_interval == 0`.
+pub fn GpuSwa.maybe_update(
+    mut swa: GpuSwa,
+    s: Session,
+    step: u64,
+) -> bool needs { Native } fails { Error, heme.Error } {
+    if step < swa.start_step { return false }
+    if (step - swa.start_step) % swa.update_interval != 0 { return false }
+    swa.update(s)?
+    true
+}
+
+/// Backs up live device parameters from `s` on GPU and copies SWA averaged weights onto `s` via D2D.
+pub fn GpuSwa.apply_to(
+    mut swa: GpuSwa,
+    mut s: Session,
+) needs { Native } fails { Error, heme.Error } {
+    if swa.closed { fail Error.InvalidPlan }
+    let dst_slots = ema_validate_plan_slots(s.plan, swa.params, swa.blend)?
+    let handles: [u64; 1] = [s.handle]
+    ema_device_apply_to_handles(swa.blend, handles, dst_slots, !swa.applied)?
+    s.ready = 0
+    swa.applied = true
+}
+
+/// Restores live training parameters previously backed up by `apply_to` onto `s` via D2D.
+pub fn GpuSwa.restore(
+    mut swa: GpuSwa,
+    mut s: Session,
+) needs { Native } fails { Error, heme.Error } {
+    if swa.closed { fail Error.InvalidPlan }
+    let dst_slots = ema_validate_plan_slots(s.plan, swa.params, swa.blend)?
+    if !swa.applied { return }
+    let handles: [u64; 1] = [s.handle]
+    ema_device_restore_to_handles(swa.blend, handles, dst_slots)?
+    s.ready = 0
+    swa.applied = false
+}
+
+/// Resets `n_averaged` to `0` while keeping the tracked parameter list and schedule settings.
+pub fn GpuSwa.reset(mut swa: GpuSwa) {
+    swa.n_averaged = 0
+}
+
+/// Releases native device resources owned by `swa` immediately (idempotent).
+pub fn GpuSwa.free(mut swa: GpuSwa) needs { Native } {
+    if !swa.closed && swa.blend.handle != 0 {
+        Native.close(swa.blend.handle)
+        swa.blend.handle = 0
+        swa.closed = true
+    }
+}
+
+/// Downloads the current device-resident SWA averaged parameter tensors to host.
+pub fn GpuSwa.averaged_values(
+    swa: GpuSwa,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    if swa.closed { fail Error.InvalidPlan }
+    ema_device_read_shadows(swa.blend)?
+}
+
+/// Returns the first step/epoch index at which `maybe_update` begins averaging weights.
+pub fn GpuSwa.start_step(swa: GpuSwa) -> u64 { swa.start_step }
+/// Returns the update stride between consecutive `maybe_update` averages.
+pub fn GpuSwa.update_interval(swa: GpuSwa) -> u64 { swa.update_interval }
+/// Returns the number of parameter snapshots incorporated into the running average.
+pub fn GpuSwa.n_averaged(swa: GpuSwa) -> u64 { swa.n_averaged }
+/// Returns `true` while SWA averaged weights are loaded onto the session.
+pub fn GpuSwa.is_applied(swa: GpuSwa) -> bool { swa.applied }
+/// Borrows the slice of tracked `.Parameter` leaf nodes.
+pub fn GpuSwa.params(swa: GpuSwa) -> [heme.Node] from { swa } { swa.params.view_of() }

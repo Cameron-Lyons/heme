@@ -1,0 +1,1744 @@
+/// Full operation, neural-network layer, loss, and native-kernel parity for eager
+/// device-resident `GpuTape` and `GpuTensor` executing directly via `Native.exec_eager_op`.
+namespace heme.cuda
+
+// --- 1. Direct Eager Device Ops on GpuTensor (`cast`, `qmatmul`, `paged_attn`, `grouped_gemm`, `flash_attn_varlen`) ---
+
+/// Casts `gt` elementwise on device to `target_dtype`, preserving shape with zero host round-trip.
+pub fn GpuTensor.cast(
+    gt: GpuTensor,
+    target_dtype: DType,
+) -> GpuTensor needs { Native } fails { Error } {
+    gt_exec_cast(gt, target_dtype)?
+}
+
+/// Executes dequant-on-the-fly quantized matrix multiplication (`HE_QMATMUL`) directly on device:
+/// `x` (`[M, K]` float) @ `w_packed` (`[N, K]` quantized `Q4Nf4`/`Q4_0`/`Q8_0`/`I8`)^T -> `[M, N]`.
+pub fn GpuTensor.quantized_matmul(
+    x: GpuTensor,
+    w_packed: GpuTensor,
+    quant: QuantKind,
+    n_out: u64,
+    group_size: u64,
+    scales: Option<GpuTensor>,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(x.dev, w_packed.dev)?
+    if x.shape_dims.len() != 2 { fail heme.Error.RankMismatch { expected: 2, actual: x.shape_dims.len() } }
+    let m = x.shape_dims[0]
+    let k = x.shape_dims[1]
+    if n_out == 0 { fail heme.Error.InvalidHyperparameter }
+    let out_shape: [u64; 2] = [m, n_out]
+    let count = gt_shape_numel(out_shape)?
+    let qcode: u64 = match quant {
+        .W4a16Int4 => QUANT_W4A16_INT4
+        .W4a16Nf4 => QUANT_W4A16_NF4
+        .W8a8 => QUANT_W8A8
+        .Q4_0 => QUANT_Q4_0
+        .Q8_0 => QUANT_Q8_0
+    }
+    let spec = Spec {
+        op: OP_QMATMUL,
+        a: 0,
+        b: 1,
+        c: 0,
+        count,
+        rows: m,
+        cols: n_out,
+        inner: k,
+        flags: qcode,
+        dtype: dtype_code(x.dtype).to_u64(),
+    }
+    spec.left[0] = group_size
+    if scales is .Some(sc) {
+        gt_check_device(x.dev, sc.dev)?
+        spec.c = 2
+        return gt_exec_spec(
+            x.dev, spec, [x.buf_handle, w_packed.buf_handle, sc.buf_handle],
+            out_shape, count, x.dtype,
+        )?
+    }
+    gt_exec_spec(x.dev, spec, [x.buf_handle, w_packed.buf_handle], out_shape, count, x.dtype)?
+}
+
+/// Executes eager PagedAttention (`HE_PAGED_ATTN`) directly on persistent device buffers.
+pub fn GpuTensor.paged_attention(
+    q: GpuTensor,
+    kv_cache: GpuTensor,
+    block_table: GpuTensor,
+    num_blocks: u64,
+    block_size: u64,
+    num_kv_heads: u64,
+    context_len: u64,
+    max_blocks_per_seq: u64,
+    causal: bool,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(q.dev, kv_cache.dev)?
+    gt_check_device(q.dev, block_table.dev)?
+    if q.shape_dims.len() != 4 { fail heme.Error.RankMismatch { expected: 4, actual: q.shape_dims.len() } }
+    let batch = q.shape_dims[0]
+    let seq_q = q.shape_dims[1]
+    let h_q = q.shape_dims[2]
+    let head_dim = q.shape_dims[3]
+    let spec = Spec {
+        op: OP_PAGED_ATTN,
+        a: 0,
+        b: 1,
+        c: 2,
+        count: q.count,
+        rows: batch,
+        cols: seq_q,
+        inner: head_dim,
+        rank: 8,
+        flags: if causal { 1 } else { 0 },
+        dtype: dtype_code(q.dtype).to_u64(),
+    }
+    spec.dims[0] = batch
+    spec.dims[1] = seq_q
+    spec.dims[2] = h_q
+    spec.dims[3] = num_kv_heads
+    spec.dims[4] = head_dim
+    spec.dims[5] = block_size
+    spec.dims[6] = max_blocks_per_seq
+    spec.dims[7] = num_blocks
+    spec.left[0] = context_len
+    gt_exec_spec(
+        q.dev, spec, [q.buf_handle, kv_cache.buf_handle, block_table.buf_handle],
+        q.shape_dims, q.count, q.dtype,
+    )?
+}
+
+/// Executes eager MoE Grouped GEMM (`HE_GROUPED_GEMM`) directly on persistent device buffers.
+pub fn GpuTensor.grouped_gemm(
+    a: GpuTensor,
+    b: GpuTensor,
+    offsets: GpuTensor,
+    num_groups: u64,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(a.dev, b.dev)?
+    gt_check_device(a.dev, offsets.dev)?
+    if a.shape_dims.len() != 2 || b.shape_dims.len() != 3 { fail heme.Error.IncompatibleShapes }
+    let total_m = a.shape_dims[0]
+    let k = a.shape_dims[1]
+    let n = b.shape_dims[2]
+    if b.shape_dims[0] != num_groups || b.shape_dims[1] != k { fail heme.Error.IncompatibleShapes }
+    let out_shape: [u64; 2] = [total_m, n]
+    let count = gt_shape_numel(out_shape)?
+    let spec = Spec {
+        op: OP_GROUPED_GEMM,
+        a: 0,
+        b: 1,
+        c: 2,
+        count,
+        rows: total_m,
+        cols: n,
+        inner: k,
+        flags: num_groups,
+        dtype: dtype_code(a.dtype).to_u64(),
+    }
+    gt_exec_spec(
+        a.dev, spec, [a.buf_handle, b.buf_handle, offsets.buf_handle], out_shape, count, a.dtype,
+    )?
+}
+
+/// Executes eager variable-length FlashAttention (`HE_OP_FLASH_ATTN_VARLEN`) directly on persistent device buffers.
+pub fn GpuTensor.flash_attn_varlen(
+    q: GpuTensor,
+    kv_packed: GpuTensor,
+    cu_seqlens_qk: GpuTensor,
+    num_seqs: u64,
+    max_seqlen_q: u64,
+    num_kv_heads: u64,
+    total_k: u64,
+    causal: bool,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    gt_check_device(q.dev, kv_packed.dev)?
+    gt_check_device(q.dev, cu_seqlens_qk.dev)?
+    if q.shape_dims.len() != 3 { fail heme.Error.RankMismatch { expected: 3, actual: q.shape_dims.len() } }
+    let total_q = q.shape_dims[0]
+    let h_q = q.shape_dims[1]
+    let head_dim = q.shape_dims[2]
+    let spec = Spec {
+        op: OP_FLASH_ATTN_VARLEN,
+        a: 0,
+        b: 1,
+        c: 2,
+        count: q.count,
+        rows: total_q,
+        cols: h_q,
+        inner: head_dim,
+        rank: 8,
+        flags: if causal { 1 } else { 0 },
+        dtype: dtype_code(q.dtype).to_u64(),
+    }
+    spec.dims[0] = num_seqs
+    spec.dims[1] = max_seqlen_q
+    spec.dims[2] = h_q
+    spec.dims[3] = num_kv_heads
+    spec.dims[4] = head_dim
+    spec.dims[5] = total_q
+    spec.dims[6] = total_k
+    spec.dims[7] = if causal { 1 } else { 0 }
+    gt_exec_spec(
+        q.dev, spec, [q.buf_handle, kv_packed.buf_handle, cu_seqlens_qk.buf_handle],
+        q.shape_dims, q.count, q.dtype,
+    )?
+}
+
+// --- 2. GpuTape Arithmetic, Activations, Comparisons, and Matrix Products ---
+
+/// Applies any primitive elementwise unary operation eagerly on `t.device`.
+pub fn GpuTape.unary(
+    mut t: GpuTape,
+    x: GpuVar,
+    op: heme.Unary,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_unary(ex.value, op)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Unary(x, op) } else { .Leaf }, tracked)
+}
+
+/// Applies any primitive broadcasting elementwise binary operation eagerly on `t.device`.
+pub fn GpuTape.binary(
+    mut t: GpuTape,
+    x: GpuVar,
+    y: GpuVar,
+    op: heme.Binary,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let ey = gt_entry(t, y)?
+    let out = gt_exec_binary(ex.value, ey.value, op)?
+    let diff = !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge)
+    let tracked = diff && t.recording && (ex.requires_grad || ey.requires_grad)
+    gt_push(mut t, move out, if tracked { .Binary(x, y, op) } else { .Leaf }, tracked)
+}
+
+/// Computes elementwise broadcasting addition `x + y` eagerly on `t.device`.
+pub fn GpuTape.add(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Add)?
+}
+
+/// Computes elementwise broadcasting subtraction `x - y` eagerly on `t.device`.
+pub fn GpuTape.sub(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Sub)?
+}
+
+/// Computes elementwise broadcasting multiplication `x * y` eagerly on `t.device`.
+pub fn GpuTape.mul(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Mul)?
+}
+
+/// Computes elementwise broadcasting division `x / y` eagerly on `t.device`.
+pub fn GpuTape.div(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Div)?
+}
+
+/// Computes elementwise broadcasting power `x ^ y` eagerly on `t.device`.
+pub fn GpuTape.pow(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Pow)?
+}
+
+/// Computes elementwise broadcasting minimum `min(x, y)` eagerly on `t.device`.
+pub fn GpuTape.minimum(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Min)?
+}
+
+/// Computes elementwise broadcasting maximum `max(x, y)` eagerly on `t.device`.
+pub fn GpuTape.maximum(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Max)?
+}
+
+/// Computes elementwise broadcasting equality mask `x == y` (`1.0` or `0.0`) eagerly on `t.device`.
+pub fn GpuTape.eq(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Eq)?
+}
+
+/// Computes elementwise broadcasting inequality mask `x != y` eagerly on `t.device`.
+pub fn GpuTape.ne(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Ne)?
+}
+
+/// Computes elementwise broadcasting `<` mask eagerly on `t.device`.
+pub fn GpuTape.lt(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Lt)?
+}
+
+/// Computes elementwise broadcasting `<=` mask eagerly on `t.device`.
+pub fn GpuTape.le(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Le)?
+}
+
+/// Computes elementwise broadcasting `>` mask eagerly on `t.device`.
+pub fn GpuTape.gt(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Gt)?
+}
+
+/// Computes elementwise broadcasting `>=` mask eagerly on `t.device`.
+pub fn GpuTape.ge(mut t: GpuTape, x: GpuVar, y: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.binary(x, y, .Ge)?
+}
+
+/// Computes elementwise negation `-x` eagerly on `t.device`.
+pub fn GpuTape.neg(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Neg)?
+}
+
+/// Computes elementwise square `x * x` eagerly on `t.device`.
+pub fn GpuTape.square(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Square)?
+}
+
+/// Computes elementwise square root `sqrt(x)` eagerly on `t.device`.
+pub fn GpuTape.sqrt(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Sqrt)?
+}
+
+/// Computes elementwise reciprocal square root `1 / sqrt(x)` eagerly on `t.device`.
+pub fn GpuTape.rsqrt(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Rsqrt)?
+}
+
+/// Computes elementwise exponential `exp(x)` eagerly on `t.device`.
+pub fn GpuTape.exp(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Exp)?
+}
+
+/// Computes elementwise natural logarithm `ln(x)` eagerly on `t.device`.
+pub fn GpuTape.log(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Log)?
+}
+
+/// Applies elementwise ReLU activation `max(0, x)` eagerly on `t.device`.
+pub fn GpuTape.relu(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Relu)?
+}
+
+/// Applies elementwise step indicator `x > 0 ? 1 : 0` eagerly on `t.device`.
+pub fn GpuTape.positive(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Positive)?
+}
+
+/// Computes elementwise absolute value `|x|` eagerly on `t.device`.
+pub fn GpuTape.abs(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Abs)?
+}
+
+/// Computes elementwise sign `{-1, 0, +1}` eagerly on `t.device`.
+pub fn GpuTape.sign(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Sign)?
+}
+
+/// Computes elementwise sine `sin(x)` eagerly on `t.device`.
+pub fn GpuTape.sin(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Sin)?
+}
+
+/// Computes elementwise cosine `cos(x)` eagerly on `t.device`.
+pub fn GpuTape.cos(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Cos)?
+}
+
+/// Computes elementwise error function `erf(x)` eagerly on `t.device`.
+pub fn GpuTape.erf(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Erf)?
+}
+
+/// Computes elementwise floor `floor(x)` eagerly on `t.device`.
+pub fn GpuTape.floor(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Floor)?
+}
+
+/// Computes elementwise ceiling `ceil(x)` eagerly on `t.device`.
+pub fn GpuTape.ceil(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Ceil)?
+}
+
+/// Computes elementwise round-to-nearest `round(x)` eagerly on `t.device`.
+pub fn GpuTape.round(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Round)?
+}
+
+/// Applies elementwise softplus `ln(1 + exp(x))` eagerly on `t.device`.
+pub fn GpuTape.softplus(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Softplus)?
+}
+
+/// Applies elementwise SiLU / Swish activation `x * sigmoid(x)` eagerly on `t.device`.
+pub fn GpuTape.silu(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Silu)?
+}
+
+/// Applies elementwise GELU activation eagerly on `t.device`.
+pub fn GpuTape.gelu(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Gelu)?
+}
+
+/// Applies elementwise hyperbolic tangent `tanh(x)` eagerly on `t.device`.
+pub fn GpuTape.tanh(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Tanh)?
+}
+
+/// Applies elementwise logistic sigmoid `1 / (1 + exp(-x))` eagerly on `t.device`.
+pub fn GpuTape.sigmoid(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.unary(x, .Sigmoid)?
+}
+
+/// Clamps elements of `x` to `[lo, hi]` eagerly on `t.device`.
+pub fn GpuTape.clamp(
+    mut t: GpuTape,
+    x: GpuVar,
+    lo: f32,
+    hi: f32,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi { fail heme.Error.InvalidHyperparameter }
+    let dt = gt_entry(t, x)?.value.dtype
+    let clamped_lo = t.maximum(x, t.scalar_dtype(lo, dt)?)?
+    t.minimum(clamped_lo, t.scalar_dtype(hi, dt)?)?
+}
+
+/// Batched matrix product `[..., m, k] @ [..., k, n]` with 1D vector and batch broadcasting.
+pub fn GpuTape.matmul(
+    mut t: GpuTape,
+    x: GpuVar,
+    y: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let ey = gt_entry(t, y)?
+    let out = gt_exec_matmul(ex.value, ey.value)?
+    let tracked = t.recording && (ex.requires_grad || ey.requires_grad)
+    gt_push(mut t, move out, if tracked { .Matmul(x, y) } else { .Leaf }, tracked)
+}
+
+/// Differentiable quantized matrix multiplication (`HE_QMATMUL`) with packed weights on device.
+/// Forward runs native dequant-on-the-fly `OP_QMATMUL`; backward differentiates w.r.t. `x`.
+pub fn GpuTape.quantized_matmul(
+    mut t: GpuTape,
+    x: GpuVar,
+    w_packed: GpuTensor,
+    quant: QuantKind,
+    n_out: u64,
+    group_size: u64,
+    scales: Option<GpuTensor>,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let x_shape = ex.value.shape_dims.clone()
+    let r = x_shape.len()
+    if r < 2 { fail heme.Error.IncompatibleShapes }
+    let k = x_shape[r - 1]
+    let m = ex.value.count / k
+    let x_2d = gt_exec_reshape(ex.value, [m, k])?
+    defer Native.buf_free(x_2d.buf_handle)
+    let out_2d = x_2d.quantized_matmul(w_packed, quant, n_out, group_size, scales)?
+    defer Native.buf_free(out_2d.buf_handle)
+    let out_shape = x_shape.clone()
+    out_shape[r - 1] = n_out
+    let out = gt_exec_reshape(out_2d, out_shape)?
+    let tracked = t.recording && ex.requires_grad
+    let op: gt_Op = if tracked {
+        .QMatmul(x, w_packed.share()?, m, k, n_out)
+    } else {
+        .Leaf
+    }
+    gt_push(mut t, move out, move op, tracked)
+}
+
+// --- 3. Cast, Select, Shape, Structural, Padding, Indexing, TopK, and RNG ---
+
+/// Casts `x` to `target_dtype` on device; differentiates cleanly across floating-point dtypes.
+pub fn GpuTape.cast(
+    mut t: GpuTape,
+    x: GpuVar,
+    target_dtype: DType,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let from_dt = ex.value.dtype
+    let out = gt_exec_cast(ex.value, target_dtype)?
+    let tracked = t.recording
+        && ex.requires_grad
+        && is_float_cuda_dtype(from_dt)
+        && is_float_cuda_dtype(target_dtype)
+    gt_push(mut t, move out, if tracked { .Cast(x, from_dt) } else { .Leaf }, tracked)
+}
+
+/// Elementwise broadcasted conditional selection `cond != 0 ? a : b` eagerly on `t.device`.
+pub fn GpuTape.select(
+    mut t: GpuTape,
+    cond: GpuVar,
+    a: GpuVar,
+    b: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ec = gt_entry(t, cond)?
+    let ea = gt_entry(t, a)?
+    let eb = gt_entry(t, b)?
+    let out = gt_exec_select(ec.value, ea.value, eb.value)?
+    let tracked = t.recording && (ea.requires_grad || eb.requires_grad)
+    gt_push(mut t, move out, if tracked { .Select(cond, a, b) } else { .Leaf }, tracked)
+}
+
+/// Zero-copy reshape of `x` to `shape` (retains the same device buffer handle) preserving gradient flow.
+pub fn GpuTape.reshape(
+    mut t: GpuTape,
+    x: GpuVar,
+    shape: [u64],
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_reshape(ex.value, shape)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Reshape(x) } else { .Leaf }, tracked)
+}
+
+/// Broadcasts `x` to `shape` using right-aligned broadcasting rules directly on `t.device`.
+pub fn GpuTape.broadcast_to(
+    mut t: GpuTape,
+    x: GpuVar,
+    shape: [u64],
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_broadcast_to(ex.value, shape)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Broadcast(x) } else { .Leaf }, tracked)
+}
+
+/// Permutes the axes of `x` according to bijection `axes` directly on `t.device`.
+pub fn GpuTape.permute(
+    mut t: GpuTape,
+    x: GpuVar,
+    axes: [u64],
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_permute(ex.value, axes)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Permute(x, axes.to_vec()) } else { .Leaf }, tracked)
+}
+
+/// Exchanges the two innermost axes of `x` directly on `t.device`.
+pub fn GpuTape.transpose(
+    mut t: GpuTape,
+    x: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let r = gt_entry(t, x)?.value.shape_dims.len()
+    if r < 2 { fail heme.Error.IncompatibleShapes }
+    let axes = Vec.from_fn(r) { i => i }
+    axes.swap(r - 2, r - 1)
+    t.permute(x, axes)?
+}
+
+/// Inserts a singleton axis at `axis` (zero-copy reshape).
+pub fn GpuTape.unsqueeze(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let sh = gt_entry(t, x)?.value.shape_dims
+    if axis > sh.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    let out_shape: Vec<u64> = Vec.with_capacity(sh.len() + 1)
+    for i in 0..axis { out_shape.push(sh[i]) }
+    out_shape.push(1)
+    for i in axis..sh.len() { out_shape.push(sh[i]) }
+    t.reshape(x, out_shape)?
+}
+
+/// Removes a singleton axis at `axis` (zero-copy reshape).
+pub fn GpuTape.squeeze(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let sh = gt_entry(t, x)?.value.shape_dims
+    if axis >= sh.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    if sh[axis] != 1 { fail heme.Error.IncompatibleShapes }
+    let out_shape: Vec<u64> = Vec.with_capacity(sh.len() - 1)
+    for i in 0..sh.len() {
+        if i != axis { out_shape.push(sh[i]) }
+    }
+    t.reshape(x, out_shape)?
+}
+
+/// Strided slice along `axis` starting at `start` with `len` elements and step `stride`.
+pub fn GpuTape.slice(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+    start: u64,
+    len: u64,
+    stride: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_slice(ex.value, axis, start, len, stride)?
+    let tracked = t.recording && ex.requires_grad
+    let op: gt_Op = if tracked {
+        .Slice { x, axis, start, len, stride }
+    } else {
+        .Leaf
+    }
+    gt_push(mut t, move out, move op, tracked)
+}
+
+/// Contiguous slice along `axis` starting at `start` of length `len`.
+pub fn GpuTape.narrow(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+    start: u64,
+    len: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.slice(x, axis, start, len, 1)?
+}
+
+/// Concatenates one or more device variables along `axis`.
+pub fn GpuTape.concat(
+    mut t: GpuTape,
+    vars: [GpuVar],
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if vars.is_empty() { fail heme.Error.IncompatibleShapes }
+    let any_tracked = false
+    let first = gt_entry(t, vars[0])?
+    if first.requires_grad { any_tracked = true }
+    let acc = first.value.share()?
+    for i in 1..vars.len() {
+        let ei = gt_entry(t, vars[i])?
+        if ei.requires_grad { any_tracked = true }
+        let merged = gt_exec_concat2(acc, ei.value, axis)?
+        Native.buf_free(acc.buf_handle)
+        acc = move merged
+    }
+    let tracked = t.recording && any_tracked
+    let op: gt_Op = if tracked { .Concat(vars.to_vec(), axis) } else { .Leaf }
+    gt_push(mut t, move acc, move op, tracked)
+}
+
+/// Stacks equal-shaped variables along a newly inserted `axis`.
+pub fn GpuTape.stack(
+    mut t: GpuTape,
+    vars: [GpuVar],
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if vars.is_empty() { fail heme.Error.IncompatibleShapes }
+    let expanded: Vec<GpuVar> = Vec.with_capacity(vars.len())
+    for v in vars { expanded.push(t.unsqueeze(v, axis)?) }
+    t.concat(expanded, axis)?
+}
+
+/// Pads `x` along `axis` with `before` and `after` elements using `mode` (`Constant`, `Reflect`, `Replicate`).
+pub fn GpuTape.pad_axis(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+    before: u64,
+    after: u64,
+    mode: heme.PadMode,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_pad_axis(ex.value, axis, before, after, mode)?
+    let tracked = t.recording && ex.requires_grad
+    let op: gt_Op = if tracked { .Pad(x, axis, before, after, mode) } else { .Leaf }
+    gt_push(mut t, move out, move op, tracked)
+}
+
+/// Pads `x` across all axes according to `pads` (`[(before, after)]`) using `mode`.
+pub fn GpuTape.pad(
+    mut t: GpuTape,
+    x: GpuVar,
+    pads: [(u64, u64)],
+    mode: heme.PadMode,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let r = gt_entry(t, x)?.value.shape_dims.len()
+    if pads.len() != r { fail heme.Error.IncompatibleShapes }
+    let cur = x
+    for ax in 0..r {
+        if pads[ax].0 > 0 || pads[ax].1 > 0 {
+            cur = t.pad_axis(cur, ax, pads[ax].0, pads[ax].1, mode)?
+        }
+    }
+    if cur == x {
+        return t.reshape(x, gt_entry(t, x)?.value.shape_dims.clone())?
+    }
+    cur
+}
+
+priv fn gt_validate_index_bounds(
+    indices: heme.IndexTensor,
+    axis: u64,
+    limit: u64,
+) fails { heme.Error } {
+    for raw in indices.data() {
+        if raw < 0 || raw.to_u64() >= limit {
+            let bad = if raw < 0 { limit } else { raw.to_u64() }
+            fail .OutOfBounds { axis, index: bad }
+        }
+    }
+}
+
+/// Gathers elements from `src` along `axis` at integer coordinates `index` directly on GPU.
+pub fn GpuTape.gather(
+    mut t: GpuTape,
+    src: GpuVar,
+    index: heme.IndexTensor,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let es = gt_entry(t, src)?
+    if axis >= es.value.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    gt_validate_index_bounds(index, axis, es.value.shape_dims[axis])?
+    let idx_gt = GpuTensor.from_indices(t.device, index)?
+    let out = gt_exec_gather_axis(es.value, idx_gt, axis)?
+    let tracked = t.recording && es.requires_grad
+    if tracked {
+        gt_push(mut t, move out, .Gather(src, move idx_gt, axis), true)
+    } else {
+        Native.buf_free(idx_gt.buf_handle)
+        gt_push(mut t, move out, .Leaf, false)
+    }
+}
+
+/// Adds `src` into `dst` along `axis` at integer coordinates `index` directly on GPU.
+pub fn GpuTape.scatter_add(
+    mut t: GpuTape,
+    dst: GpuVar,
+    index: heme.IndexTensor,
+    src: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ed = gt_entry(t, dst)?
+    let es = gt_entry(t, src)?
+    if axis >= ed.value.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    gt_validate_index_bounds(index, axis, ed.value.shape_dims[axis])?
+    let idx_gt = GpuTensor.from_indices(t.device, index)?
+    let out = gt_exec_scatter_add(ed.value, idx_gt, es.value, axis)?
+    let tracked = t.recording && (ed.requires_grad || es.requires_grad)
+    if tracked {
+        gt_push(mut t, move out, .ScatterAdd(dst, move idx_gt, src, axis), true)
+    } else {
+        Native.buf_free(idx_gt.buf_handle)
+        gt_push(mut t, move out, .Leaf, false)
+    }
+}
+
+/// Selects slices from `src` along `axis` at integer `indices` directly on GPU.
+pub fn GpuTape.index_select(
+    mut t: GpuTape,
+    src: GpuVar,
+    indices: heme.IndexTensor,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let es = gt_entry(t, src)?
+    if axis >= es.value.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    gt_validate_index_bounds(indices, axis, es.value.shape_dims[axis])?
+    let idx_gt = GpuTensor.from_indices(t.device, indices)?
+    let out = gt_exec_index_select(es.value, idx_gt, axis)?
+    let tracked = t.recording && es.requires_grad
+    if tracked {
+        gt_push(mut t, move out, .IndexSelect(src, move idx_gt, axis), true)
+    } else {
+        Native.buf_free(idx_gt.buf_handle)
+        gt_push(mut t, move out, .Leaf, false)
+    }
+}
+
+/// Accumulates slices from `src` into `dst` along `axis` at integer `indices` directly on GPU.
+pub fn GpuTape.index_add(
+    mut t: GpuTape,
+    dst: GpuVar,
+    indices: heme.IndexTensor,
+    src: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ed = gt_entry(t, dst)?
+    let es = gt_entry(t, src)?
+    if axis >= ed.value.shape_dims.len() { fail heme.Error.OutOfBounds { axis: 0, index: axis } }
+    gt_validate_index_bounds(indices, axis, ed.value.shape_dims[axis])?
+    let idx_gt = GpuTensor.from_indices(t.device, indices)?
+    let out = gt_exec_index_add(ed.value, idx_gt, es.value, axis)?
+    let tracked = t.recording && (ed.requires_grad || es.requires_grad)
+    if tracked {
+        gt_push(mut t, move out, .IndexAdd(dst, move idx_gt, src, axis), true)
+    } else {
+        Native.buf_free(idx_gt.buf_handle)
+        gt_push(mut t, move out, .Leaf, false)
+    }
+}
+
+/// Computes the top-`k` element indices along `axis` on GPU, returning a host `heme.IndexTensor`.
+pub fn GpuTape.topk_indices(
+    t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+    k: u64,
+    order: heme.TopKOrder,
+) -> heme.IndexTensor needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let idx_gt = gt_exec_topk_indices(ex.value, axis, k, order)?
+    defer Native.buf_free(idx_gt.buf_handle)
+    idx_gt.to_indices()?
+}
+
+/// Generates deterministic uniform `[0, 1)` samples on `t.device` matching `Graph.rand_uniform`.
+pub fn GpuTape.rand_uniform(
+    mut t: GpuTape,
+    shape: [u64],
+    seed: f32,
+    counter: f32,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let out = gt_exec_rand_uniform(t.device, shape, seed, counter)?
+    gt_push(mut t, move out, .Leaf, false)
+}
+
+// --- 4. Reductions and Softmax ---
+
+priv fn gt_reduce(
+    mut t: GpuTape,
+    x: GpuVar,
+    op: heme.Reduction,
+    axis: Option<u64>,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_reduce(ex.value, op, axis)?
+    let diff = !(op is .Argmax | .Argmin)
+    let tracked = diff && t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Reduce(x, op, axis) } else { .Leaf }, tracked)
+}
+
+/// Reduces all elements of `x` by summation into a scalar `GpuVar` eagerly on `t.device`.
+pub fn GpuTape.sum(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Sum, .None)?
+}
+
+/// Reduces `x` by summation along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
+pub fn GpuTape.sum_axis(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Sum, .Some(axis))?
+}
+
+/// Reduces all elements of `x` by arithmetic mean into a scalar `GpuVar` eagerly on `t.device`.
+pub fn GpuTape.mean(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Mean, .None)?
+}
+
+/// Reduces `x` by arithmetic mean along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
+pub fn GpuTape.mean_axis(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Mean, .Some(axis))?
+}
+
+/// Reduces all elements of `x` by maximum into a scalar `GpuVar` eagerly on `t.device`.
+pub fn GpuTape.max(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Max, .None)?
+}
+
+/// Reduces `x` by maximum along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
+pub fn GpuTape.max_axis(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Max, .Some(axis))?
+}
+
+/// Reduces all elements of `x` by minimum into a scalar `GpuVar` eagerly on `t.device`.
+pub fn GpuTape.min(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Min, .None)?
+}
+
+/// Reduces `x` by minimum along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
+pub fn GpuTape.min_axis(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Min, .Some(axis))?
+}
+
+/// Reduces all elements of `x` by product into a scalar `GpuVar` eagerly on `t.device`.
+pub fn GpuTape.prod(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Prod, .None)?
+}
+
+/// Reduces `x` by product along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
+pub fn GpuTape.prod_axis(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Prod, .Some(axis))?
+}
+
+/// Computes untracked argmax indices along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
+pub fn GpuTape.argmax(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Argmax, .Some(axis))?
+}
+
+/// Computes untracked argmin indices along `axis` (preserving a size-1 reduced axis) eagerly on `t.device`.
+pub fn GpuTape.argmin(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Argmin, .Some(axis))?
+}
+
+/// Computes the untracked global flat argmax scalar index eagerly on `t.device`.
+pub fn GpuTape.argmax_all(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Argmax, .None)?
+}
+
+/// Computes the untracked global flat argmin scalar index eagerly on `t.device`.
+pub fn GpuTape.argmin_all(mut t: GpuTape, x: GpuVar) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_reduce(mut t, x, .Argmin, .None)?
+}
+
+/// Numerically stable log-softmax along `axis` directly on `t.device`.
+pub fn GpuTape.log_softmax(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_log_softmax(ex.value, axis)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .LogSoftmax(x, axis) } else { .Leaf }, tracked)
+}
+
+/// Numerically stable softmax along `axis` directly on `t.device`.
+pub fn GpuTape.softmax(
+    mut t: GpuTape,
+    x: GpuVar,
+    axis: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let lsm = t.log_softmax(x, axis)?
+    t.exp(lsm)?
+}
+
+// --- 5. Windows, Convolutions, Pooling, Norms, Dropout, Embedding, RoPE, and Attention ---
+
+/// Extracts sliding 2D NHWC patches (`[N, out_h, out_w, kh, kw, C]`) directly on `t.device`.
+pub fn GpuTape.unfold(
+    mut t: GpuTape,
+    x: GpuVar,
+    window: heme.Window,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_unfold(ex.value, window)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Unfold(x, window) } else { .Leaf }, tracked)
+}
+
+/// Folds 2D patches back into an NHWC image tensor of `shape` directly on `t.device`.
+pub fn GpuTape.fold(
+    mut t: GpuTape,
+    x: GpuVar,
+    shape: [u64],
+    window: heme.Window,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_fold(ex.value, shape, window)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Fold(x, window) } else { .Leaf }, tracked)
+}
+
+/// Extracts sliding 3D NDHWC patches (`[N, out_d, out_h, out_w, kd, kh, kw, C]`) directly on `t.device`.
+pub fn GpuTape.unfold3d(
+    mut t: GpuTape,
+    x: GpuVar,
+    window: heme.Window3d,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_unfold3d(ex.value, window)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Unfold3d(x, window) } else { .Leaf }, tracked)
+}
+
+/// Folds 3D patches back into an NDHWC tensor of `shape` directly on `t.device`.
+pub fn GpuTape.fold3d(
+    mut t: GpuTape,
+    x: GpuVar,
+    shape: [u64],
+    window: heme.Window3d,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let out = gt_exec_fold3d(ex.value, shape, window)?
+    let tracked = t.recording && ex.requires_grad
+    gt_push(mut t, move out, if tracked { .Fold3d(x, window) } else { .Leaf }, tracked)
+}
+
+/// General NHWC 2D cross-correlation supporting asymmetric stride/padding, dilation, and groups.
+pub fn GpuTape.conv2d_with(
+    mut t: GpuTape,
+    x: GpuVar,
+    weight: GpuVar,
+    window: heme.Window,
+    groups: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if groups == 0 { fail heme.Error.InvalidHyperparameter }
+    let x_sh = gt_entry(t, x)?.value.shape_dims.clone()
+    let w_sh = gt_entry(t, weight)?.value.shape_dims.clone()
+    if x_sh.len() != 4 || w_sh.len() != 4 { fail heme.Error.IncompatibleShapes }
+    let c_in = x_sh[3]
+    let c_out = w_sh[3]
+    if w_sh[0] != window.height || w_sh[1] != window.width
+        || c_in % groups != 0 || c_out % groups != 0 || w_sh[2] != c_in / groups
+    {
+        fail heme.Error.IncompatibleShapes
+    }
+    let patches = t.unfold(x, window)?
+    let p_sh = gt_entry(t, patches)?.value.shape_dims.clone()
+    let n = p_sh[0]
+    let out_h = p_sh[1]
+    let out_w = p_sh[2]
+    let k_spatial = window.height * window.width
+    if groups == 1 {
+        let flat_x = t.reshape(patches, [n * out_h * out_w, k_spatial * c_in])?
+        let flat_w = t.reshape(weight, [k_spatial * c_in, c_out])?
+        let y_flat = t.matmul(flat_x, flat_w)?
+        return t.reshape(y_flat, [n, out_h, out_w, c_out])?
+    }
+    let cin_g = c_in / groups
+    let cout_g = c_out / groups
+    let p_g = t.reshape(patches, [n * out_h * out_w, k_spatial, groups, cin_g])?
+    let p_perm = t.permute(p_g, [2, 0, 1, 3])?
+    let p_mat = t.reshape(p_perm, [groups, n * out_h * out_w, k_spatial * cin_g])?
+    let w_g = t.reshape(weight, [k_spatial * cin_g, groups, cout_g])?
+    let w_perm = t.permute(w_g, [1, 0, 2])?
+    let y_g = t.matmul(p_mat, w_perm)?
+    let y_perm = t.permute(y_g, [1, 0, 2])?
+    t.reshape(y_perm, [n, out_h, out_w, c_out])?
+}
+
+/// Ungrouped, undilated NHWC 2D cross-correlation.
+pub fn GpuTape.conv2d(
+    mut t: GpuTape,
+    x: GpuVar,
+    weight: GpuVar,
+    stride: u64,
+    padding: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let kernel = gt_entry(t, weight)?.value.shape_dims.clone()
+    if kernel.len() != 4 { fail heme.Error.IncompatibleShapes }
+    let window = heme.Window { height: kernel[0], width: kernel[1], stride, padding }
+    t.conv2d_with(x, weight, window, 1)?
+}
+
+/// General NDHWC 3D cross-correlation supporting stride/padding/dilation and groups.
+/// Uses native `OP_CONV3D` when untracked (inference) and device-resident `unfold3d` + `matmul`
+/// when differentiable so both `dX` and `dW` execute 100% on GPU.
+pub fn GpuTape.conv3d_with(
+    mut t: GpuTape,
+    x: GpuVar,
+    weight: GpuVar,
+    options: heme.Conv3dOptions,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ex = gt_entry(t, x)?
+    let ew = gt_entry(t, weight)?
+    let tracked = t.recording && (ex.requires_grad || ew.requires_grad)
+    if !tracked {
+        let out = gt_exec_conv3d(ex.value, ew.value, options)?
+        return gt_push(mut t, move out, .Leaf, false)
+    }
+    let x_sh = ex.value.shape_dims.clone()
+    let w_sh = ew.value.shape_dims.clone()
+    if x_sh.len() != 5 || w_sh.len() != 5 { fail heme.Error.IncompatibleShapes }
+    let groups = options.groups.to_u64()
+    if groups == 0 { fail heme.Error.InvalidHyperparameter }
+    let c_in = x_sh[4]
+    let c_out = w_sh[4]
+    if c_in % groups != 0 || c_out % groups != 0 || w_sh[3] != c_in / groups {
+        fail heme.Error.IncompatibleShapes
+    }
+    let win = heme.Window3d {
+        depth: w_sh[0].to_u32(),
+        height: w_sh[1].to_u32(),
+        width: w_sh[2].to_u32(),
+        stride_d: options.stride_d,
+        stride_h: options.stride_h,
+        stride_w: options.stride_w,
+        padding_d: options.padding_d,
+        padding_h: options.padding_h,
+        padding_w: options.padding_w,
+        dilation_d: options.dilation_d,
+        dilation_h: options.dilation_h,
+        dilation_w: options.dilation_w,
+    }
+    let patches = t.unfold3d(x, win)?
+    let p_sh = gt_entry(t, patches)?.value.shape_dims.clone()
+    let n = p_sh[0]
+    let out_d = p_sh[1]
+    let out_h = p_sh[2]
+    let out_w = p_sh[3]
+    let k_vol = w_sh[0] * w_sh[1] * w_sh[2]
+    if groups == 1 {
+        let flat_x = t.reshape(patches, [n * out_d * out_h * out_w, k_vol * c_in])?
+        let flat_w = t.reshape(weight, [k_vol * c_in, c_out])?
+        let y_flat = t.matmul(flat_x, flat_w)?
+        return t.reshape(y_flat, [n, out_d, out_h, out_w, c_out])?
+    }
+    let cin_g = c_in / groups
+    let cout_g = c_out / groups
+    let p_g = t.reshape(patches, [n * out_d * out_h * out_w, k_vol, groups, cin_g])?
+    let p_perm = t.permute(p_g, [2, 0, 1, 3])?
+    let p_mat = t.reshape(p_perm, [groups, n * out_d * out_h * out_w, k_vol * cin_g])?
+    let w_g = t.reshape(weight, [k_vol * cin_g, groups, cout_g])?
+    let w_perm = t.permute(w_g, [1, 0, 2])?
+    let y_g = t.matmul(p_mat, w_perm)?
+    let y_perm = t.permute(y_g, [1, 0, 2])?
+    t.reshape(y_perm, [n, out_d, out_h, out_w, c_out])?
+}
+
+/// Ungrouped, undilated NDHWC 3D cross-correlation.
+pub fn GpuTape.conv3d(
+    mut t: GpuTape,
+    x: GpuVar,
+    weight: GpuVar,
+    stride: u64,
+    padding: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let opts = heme.Conv3dOptions.symmetric(stride, padding, 1, 1)?
+    t.conv3d_with(x, weight, opts)?
+}
+
+/// 2D average pooling over NHWC `[N, H, W, C]` directly on `t.device`.
+pub fn GpuTape.avg_pool2d(
+    mut t: GpuTape,
+    x: GpuVar,
+    window: heme.Window,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let patches = t.unfold(x, window)?
+    let dims = gt_entry(t, patches)?.value.shape_dims.clone()
+    let flat_win: [u64; 5] = [dims[0], dims[1], dims[2], dims[3] * dims[4], dims[5]]
+    let windows = t.reshape(patches, flat_win)?
+    let means = t.mean_axis(windows, 3)?
+    t.reshape(means, [dims[0], dims[1], dims[2], dims[5]])?
+}
+
+/// 2D max pooling over NHWC `[N, H, W, C]` directly on `t.device`.
+pub fn GpuTape.max_pool2d(
+    mut t: GpuTape,
+    x: GpuVar,
+    window: heme.Window,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ph = window.padding_h()
+    let pw = window.effective_padding_w()
+    if window.height == 0 || window.width == 0 || ph > window.height / 2 || pw > window.width / 2 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    let x_pad = if ph > 0 || pw > 0 {
+        let p1 = if ph > 0 {
+            t.pad_axis(x, 1, ph, ph, .Constant(-std.f32.MAX))?
+        } else {
+            x
+        }
+        if pw > 0 { t.pad_axis(p1, 2, pw, pw, .Constant(-std.f32.MAX))? } else { p1 }
+    } else {
+        x
+    }
+    let zero_pad_w = heme.Window.asymmetric(
+        window.height, window.width, window.stride_h(), window.effective_stride_w(),
+        0, 0, window.effective_dilation_h(), window.effective_dilation_w(),
+    )?
+    let patches = t.unfold(x_pad, zero_pad_w)?
+    let dims = gt_entry(t, patches)?.value.shape_dims.clone()
+    let flat_win: [u64; 5] = [dims[0], dims[1], dims[2], dims[3] * dims[4], dims[5]]
+    let windows = t.reshape(patches, flat_win)?
+    let mx = t.max_axis(windows, 3)?
+    t.reshape(mx, [dims[0], dims[1], dims[2], dims[5]])?
+}
+
+/// Last-axis layer normalization with learnable per-feature `weight` and `bias`.
+pub fn GpuTape.layer_norm(
+    mut t: GpuTape,
+    x: GpuVar,
+    weight: GpuVar,
+    bias: GpuVar,
+    eps: f32,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !eps.is_finite() || eps <= 0.0 { fail heme.Error.InvalidHyperparameter }
+    let shape = gt_entry(t, x)?.value.shape_dims.clone()
+    if shape.is_empty() { fail heme.Error.IncompatibleShapes }
+    let features = shape[shape.len() - 1]
+    if !gt_entry(t, weight)?.value.shape_dims.view_of().eq([features])
+        || !gt_entry(t, bias)?.value.shape_dims.view_of().eq([features])
+    {
+        fail heme.Error.IncompatibleShapes
+    }
+    let axis = shape.len() - 1
+    let mean = t.mean_axis(x, axis)?
+    let centered = t.sub(x, mean)?
+    let variance = t.mean_axis(t.square(centered)?, axis)?
+    let deviation = t.sqrt(t.add(variance, t.scalar(eps)?)?)?
+    let normalized = t.div(centered, deviation)?
+    t.add(t.mul(normalized, weight)?, bias)?
+}
+
+/// Last-axis Root Mean Square Layer Normalization with learnable per-feature `weight`.
+pub fn GpuTape.rms_norm(
+    mut t: GpuTape,
+    x: GpuVar,
+    weight: GpuVar,
+    eps: f32,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !eps.is_finite() || eps <= 0.0 { fail heme.Error.InvalidHyperparameter }
+    let shape = gt_entry(t, x)?.value.shape_dims.clone()
+    if shape.is_empty() { fail heme.Error.IncompatibleShapes }
+    let features = shape[shape.len() - 1]
+    if !gt_entry(t, weight)?.value.shape_dims.view_of().eq([features]) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let axis = shape.len() - 1
+    let mean_sq = t.mean_axis(t.square(x)?, axis)?
+    let inv_rms = t.rsqrt(t.add(mean_sq, t.scalar(eps)?)?)?
+    t.mul(t.mul(x, inv_rms)?, weight)?
+}
+
+/// Channels-last batch normalization over `[N, ..., C]` (rank >= 2) with device-resident
+/// `running_mean` and `running_var` updated in place on GPU during training.
+pub fn GpuTape.batch_norm(
+    mut t: GpuTape,
+    x: GpuVar,
+    scale: GpuVar,
+    bias: GpuVar,
+    mut running_mean: GpuTensor,
+    mut running_var: GpuTensor,
+    training: bool,
+    momentum: f32,
+    epsilon: f32,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !momentum.is_finite() || momentum < 0.0 || momentum > 1.0
+        || !epsilon.is_finite() || epsilon <= 0.0
+    {
+        fail heme.Error.InvalidHyperparameter
+    }
+    gt_check_device(t.device, running_mean.dev)?
+    gt_check_device(t.device, running_var.dev)?
+    let shape = gt_entry(t, x)?.value.shape_dims.clone()
+    if shape.len() < 2 { fail heme.Error.IncompatibleShapes }
+    let channels = shape[shape.len() - 1]
+    if !gt_entry(t, scale)?.value.shape_dims.view_of().eq([channels])
+        || !gt_entry(t, bias)?.value.shape_dims.view_of().eq([channels])
+        || !running_mean.shape_dims.view_of().eq([channels])
+        || !running_var.shape_dims.view_of().eq([channels])
+    {
+        fail heme.Error.IncompatibleShapes
+    }
+    let total = gt_shape_numel(shape)?
+    let samples = total / channels
+    let flat = t.reshape(x, [samples, channels])?
+    let normalized = if training {
+        let batch_mean_2d = t.mean_axis(flat, 0)?
+        let centered = t.sub(flat, batch_mean_2d)?
+        let batch_var_2d = t.mean_axis(t.square(centered)?, 0)?
+        let inv_std = t.rsqrt(t.add(batch_var_2d, t.scalar(epsilon)?)?)?
+        let norm = t.mul(centered, inv_std)?
+
+        // Update device-resident running_mean / running_var directly on GPU!
+        let bm_1d = gt_exec_reshape(gt_entry(t, batch_mean_2d)?.value, [channels])?
+        defer Native.buf_free(bm_1d.buf_handle)
+        let bv_1d = gt_exec_reshape(gt_entry(t, batch_var_2d)?.value, [channels])?
+        defer Native.buf_free(bv_1d.buf_handle)
+        let keep_sc = GpuTensor.scalar_dtype(t.device, 1.0 - momentum, running_mean.dtype)?
+        defer Native.buf_free(keep_sc.buf_handle)
+        let mom_sc = GpuTensor.scalar_dtype(t.device, momentum, running_mean.dtype)?
+        defer Native.buf_free(mom_sc.buf_handle)
+        let corr: f32 = if samples > 1 {
+            samples.to_f32() / (samples - 1).to_f32()
+        } else {
+            1.0
+        }
+        let mom_corr_sc = GpuTensor.scalar_dtype(t.device, momentum * corr, running_var.dtype)?
+        defer Native.buf_free(mom_corr_sc.buf_handle)
+
+        let rm_keep = gt_exec_binary(running_mean, keep_sc, .Mul)?
+        defer Native.buf_free(rm_keep.buf_handle)
+        let bm_add = gt_exec_binary(bm_1d, mom_sc, .Mul)?
+        defer Native.buf_free(bm_add.buf_handle)
+        let next_rm = gt_exec_binary(rm_keep, bm_add, .Add)?
+        let rv_keep = gt_exec_binary(running_var, keep_sc, .Mul)?
+        defer Native.buf_free(rv_keep.buf_handle)
+        let bv_add = gt_exec_binary(bv_1d, mom_corr_sc, .Mul)?
+        defer Native.buf_free(bv_add.buf_handle)
+        let next_rv = gt_exec_binary(rv_keep, bv_add, .Add)?
+
+        Native.buf_free(running_mean.buf_handle)
+        Native.buf_free(running_var.buf_handle)
+        running_mean = move next_rm
+        running_var = move next_rv
+        norm
+    } else {
+        let rm = t.const_var(running_mean)?
+        let rv = t.const_var(running_var)?
+        let diff = t.sub(flat, rm)?
+        let inv_std = t.rsqrt(t.add(rv, t.scalar(epsilon)?)?)?
+        t.mul(diff, inv_std)?
+    }
+    let affine = t.add(t.mul(normalized, scale)?, bias)?
+    t.reshape(affine, shape)?
+}
+
+/// Channels-last group normalization over `[N, ..., C]` (rank >= 2) directly on `t.device`.
+pub fn GpuTape.group_norm(
+    mut t: GpuTape,
+    x: GpuVar,
+    num_groups: u64,
+    scale: GpuVar,
+    bias: GpuVar,
+    epsilon: f32,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if num_groups == 0 || !epsilon.is_finite() || epsilon <= 0.0 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    let shape = gt_entry(t, x)?.value.shape_dims.clone()
+    let rank = shape.len()
+    if rank < 2 { fail heme.Error.IncompatibleShapes }
+    let batch = shape[0]
+    let channels = shape[rank - 1]
+    if channels % num_groups != 0 { fail heme.Error.InvalidHyperparameter }
+    if !gt_entry(t, scale)?.value.shape_dims.view_of().eq([channels])
+        || !gt_entry(t, bias)?.value.shape_dims.view_of().eq([channels])
+    {
+        fail heme.Error.IncompatibleShapes
+    }
+    let group_ch = channels / num_groups
+    let spatial = if rank == 2 { 1 } else { gt_shape_numel(shape[1..rank - 1])? }
+    let group_size = spatial * group_ch
+    let grouped = if spatial == 1 {
+        t.reshape(x, [batch, num_groups, group_ch])?
+    } else {
+        let split = t.reshape(x, [batch, spatial, num_groups, group_ch])?
+        let trans = t.permute(split, [0, 2, 1, 3])?
+        t.reshape(trans, [batch, num_groups, group_size])?
+    }
+    let mean = t.mean_axis(grouped, 2)?
+    let centered = t.sub(grouped, mean)?
+    let var = t.mean_axis(t.square(centered)?, 2)?
+    let inv_std = t.rsqrt(t.add(var, t.scalar(epsilon)?)?)?
+    let unit = t.mul(centered, inv_std)?
+    let normed = if spatial == 1 {
+        t.reshape(unit, shape)?
+    } else {
+        let unflat = t.reshape(unit, [batch, num_groups, spatial, group_ch])?
+        let restored = t.permute(unflat, [0, 2, 1, 3])?
+        t.reshape(restored, shape)?
+    }
+    t.add(t.mul(normed, scale)?, bias)?
+}
+
+@overflow(wrap)
+priv fn gt_mix_seed_f32(seed: u64) -> f32 {
+    let z = seed + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z = z ^ (z >> 31)
+    (z & 0x00ff_ffffu64).to_u32().to_f32()
+}
+
+/// Inverted elementwise dropout matching `Tape.dropout` and `Dropout.forward` bit-for-bit on GPU.
+pub fn GpuTape.dropout(
+    mut t: GpuTape,
+    x: GpuVar,
+    p: f32,
+    training: bool,
+    seed: u64,
+    counter: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !p.is_finite() || p < 0.0 || p >= 1.0 { fail heme.Error.InvalidHyperparameter }
+    let shape = gt_entry(t, x)?.value.shape_dims.clone()
+    if !training || p == 0.0 { return t.reshape(x, shape)? }
+    let u = t.rand_uniform(shape, gt_mix_seed_f32(seed), counter.to_f32())?
+    let keep = t.ge(u, t.scalar(p)?)?
+    let mask = t.mul(keep, t.scalar(1.0 / (1.0 - p))?)?
+    t.mul(x, mask)?
+}
+
+/// Lookup table embedding `weight[indices]` (`weight` shape `[V, D]`) directly on GPU.
+pub fn GpuTape.embedding(
+    mut t: GpuTape,
+    weight: GpuVar,
+    indices: heme.IndexTensor,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let rank = gt_entry(t, weight)?.value.shape_dims.len()
+    if rank != 2 { fail heme.Error.RankMismatch { expected: 2, actual: rank } }
+    t.index_select(weight, indices, 0)?
+}
+
+/// Applies differentiable rotate-half Rotary Positional Embeddings (RoPE) directly on GPU.
+pub fn GpuTape.rope(
+    mut t: GpuTape,
+    x: GpuVar,
+    cache: heme.RotaryCache,
+    offset: u64,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let shape = gt_entry(t, x)?.value.shape_dims.clone()
+    let rank = shape.len()
+    if (rank != 3 && rank != 4) || shape[rank - 1] != cache.head_dim {
+        fail heme.Error.IncompatibleShapes
+    }
+    let seq_len = shape[rank - 2]
+    if offset > cache.max_seq_len || seq_len > cache.max_seq_len - offset {
+        fail heme.Error.OutOfBounds { axis: rank - 2, index: offset + seq_len }
+    }
+    let cos_gt = GpuTensor.from_tensor(t.device, cache.cos.narrow(0, offset, seq_len)?)?
+    let sin_gt = GpuTensor.from_tensor(t.device, cache.sin.narrow(0, offset, seq_len)?)?
+    let cos_v = t.const_var(cos_gt)?
+    let sin_v = t.const_var(sin_gt)?
+    Native.buf_free(cos_gt.buf_handle)
+    Native.buf_free(sin_gt.buf_handle)
+    let last = rank - 1
+    let half = cache.head_dim / 2
+    let x1 = t.narrow(x, last, 0, half)?
+    let x2 = t.narrow(x, last, half, half)?
+    let y1 = t.sub(t.mul(x1, cos_v)?, t.mul(x2, sin_v)?)?
+    let y2 = t.add(t.mul(x1, sin_v)?, t.mul(x2, cos_v)?)?
+    t.concat([y1, y2], last)?
+}
+
+/// Scaled dot-product attention over the final two axes with `Full` or `Causal` masking on GPU.
+pub fn GpuTape.attention(
+    mut t: GpuTape,
+    q: GpuVar,
+    k: GpuVar,
+    v: GpuVar,
+    mask: heme.AttentionMask,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let qs = gt_entry(t, q)?.value.shape_dims.clone()
+    let ks = gt_entry(t, k)?.value.shape_dims.clone()
+    let vs = gt_entry(t, v)?.value.shape_dims.clone()
+    if qs.len() < 2 || ks.len() < 2 || vs.len() < 2 { fail heme.Error.IncompatibleShapes }
+    let head_dim = qs[qs.len() - 1]
+    if ks[ks.len() - 1] != head_dim || ks[ks.len() - 2] != vs[vs.len() - 2] {
+        fail heme.Error.IncompatibleShapes
+    }
+    let scale = 1.0 / head_dim.to_f32().sqrt()
+    let kt = t.transpose(k)?
+    let raw_scores = t.mul(t.matmul(q, kt)?, t.scalar(scale)?)?
+    let scores = match mask {
+        .Full => raw_scores
+        .Causal => {
+            let sq = qs[qs.len() - 2]
+            let sk = ks[ks.len() - 2]
+            let mask_vals = Vec.filled(sq * sk, 0.0f32)
+            for r in 0..sq {
+                for c in 0..sk {
+                    if c > r { mask_vals[r * sk + c] = -1.0e9 }
+                }
+            }
+            let mask_gt = GpuTensor.from_tensor(
+                t.device, heme.Tensor.from_vec([sq, sk], move mask_vals)?,
+            )?
+            let mask_v = t.const_var(mask_gt)?
+            Native.buf_free(mask_gt.buf_handle)
+            t.add(raw_scores, mask_v)?
+        }
+    }
+    let last_ax = gt_entry(t, scores)?.value.shape_dims.len() - 1
+    let attn = t.softmax(scores, last_ax)?
+    t.matmul(attn, v)?
+}
+
+// --- 6. Complete Core Loss Suite ---
+
+priv fn gt_reduce_loss(
+    mut t: GpuTape,
+    elem: GpuVar,
+    reduction: heme.LossReduction,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    match reduction {
+        .None => elem
+        .Sum => t.sum(elem)?
+        .Mean => t.mean(elem)?
+    }
+}
+
+/// Mean squared error between equal-shaped `pred` and `target` on GPU.
+pub fn GpuTape.mse(
+    mut t: GpuTape,
+    pred: GpuVar,
+    target: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !gt_entry(t, pred)?.value.shape_dims.view_of().eq(gt_entry(t, target)?.value.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    t.mean(t.square(t.sub(pred, target)?)?)?
+}
+
+/// Mean / sum / elementwise L1 absolute error loss `|pred - target|` on GPU.
+pub fn GpuTape.l1_loss(
+    mut t: GpuTape,
+    pred: GpuVar,
+    target: GpuVar,
+    reduction: heme.LossReduction,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !gt_entry(t, pred)?.value.shape_dims.view_of().eq(gt_entry(t, target)?.value.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let elem = t.abs(t.sub(pred, target)?)?
+    gt_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Smooth L1 loss with transition threshold `beta >= 0` on GPU.
+pub fn GpuTape.smooth_l1_loss(
+    mut t: GpuTape,
+    pred: GpuVar,
+    target: GpuVar,
+    beta: f32,
+    reduction: heme.LossReduction,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !beta.is_finite() || beta < 0.0 { fail heme.Error.InvalidHyperparameter }
+    if !gt_entry(t, pred)?.value.shape_dims.view_of().eq(gt_entry(t, target)?.value.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let diff = t.sub(pred, target)?
+    let abs_d = t.abs(diff)?
+    if beta == 0.0 { return gt_reduce_loss(mut t, abs_d, reduction)? }
+    let small = t.lt(abs_d, t.scalar(beta)?)?
+    let quad = t.mul(t.square(diff)?, t.scalar(0.5 / beta)?)?
+    let linear = t.sub(abs_d, t.scalar(0.5 * beta)?)?
+    let elem = t.select(small, quad, linear)?
+    gt_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Huber loss with transition threshold `delta > 0` on GPU.
+pub fn GpuTape.huber_loss(
+    mut t: GpuTape,
+    pred: GpuVar,
+    target: GpuVar,
+    delta: f32,
+    reduction: heme.LossReduction,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !delta.is_finite() || delta <= 0.0 { fail heme.Error.InvalidHyperparameter }
+    if !gt_entry(t, pred)?.value.shape_dims.view_of().eq(gt_entry(t, target)?.value.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let diff = t.sub(pred, target)?
+    let abs_d = t.abs(diff)?
+    let small = t.le(abs_d, t.scalar(delta)?)?
+    let quad = t.mul(t.square(diff)?, t.scalar(0.5)?)?
+    let linear = t.mul(t.scalar(delta), t.sub(abs_d, t.scalar(0.5 * delta)?)?)?
+    let elem = t.select(small, quad, linear)?
+    gt_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Numerically stable binary cross-entropy with logits on GPU.
+pub fn GpuTape.bce_with_logits(
+    mut t: GpuTape,
+    logits: GpuVar,
+    target: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !gt_entry(t, logits)?.value.shape_dims.view_of().eq(gt_entry(t, target)?.value.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let one = t.scalar(1.0)?
+    let comp = t.sub(one, target)?
+    let pos = t.softplus(t.neg(logits)?)?
+    let neg = t.softplus(logits)?
+    t.mean(t.add(t.mul(target, pos)?, t.mul(comp, neg)?)?)?
+}
+
+/// Pointwise KL divergence `target_probs * (log(target_probs) - log_probs)` on GPU.
+pub fn GpuTape.kl_div(
+    mut t: GpuTape,
+    log_probs: GpuVar,
+    target_probs: GpuVar,
+    reduction: heme.LossReduction,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !gt_entry(t, log_probs)?.value.shape_dims.view_of().eq(
+        gt_entry(t, target_probs)?.value.shape_dims.view_of(),
+    ) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let zero = t.scalar(0.0)?
+    let one = t.scalar(1.0)?
+    let pos = t.gt(target_probs, zero)?
+    let safe_p = t.select(pos, target_probs, one)?
+    let diff = t.sub(t.log(safe_p)?, log_probs)?
+    let raw = t.mul(target_probs, diff)?
+    let elem = t.select(pos, raw, zero)?
+    gt_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Cosine embedding loss along the final feature axis on GPU.
+pub fn GpuTape.cosine_embedding_loss(
+    mut t: GpuTape,
+    x1: GpuVar,
+    x2: GpuVar,
+    y: GpuVar,
+    margin: f32,
+    reduction: heme.LossReduction,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    if !margin.is_finite() { fail heme.Error.InvalidHyperparameter }
+    let s1 = gt_entry(t, x1)?.value.shape_dims.clone()
+    if s1.is_empty() || !s1.view_of().eq(gt_entry(t, x2)?.value.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let last = s1.len() - 1
+    let sy = gt_entry(t, y)?.value.shape_dims
+    if sy.len() != last { fail heme.Error.IncompatibleShapes }
+    for i in 0..last {
+        if sy[i] != s1[i] { fail heme.Error.IncompatibleShapes }
+    }
+    let dot = t.squeeze(t.sum_axis(t.mul(x1, x2)?, last)?, last)?
+    let n1 = t.squeeze(t.sqrt(t.sum_axis(t.square(x1)?, last)?)?, last)?
+    let n2 = t.squeeze(t.sqrt(t.sum_axis(t.square(x2)?, last)?)?, last)?
+    let denom = t.maximum(t.mul(n1, n2)?, t.scalar(1.0e-8)?)?
+    let cos = t.div(dot, denom)?
+    let zero = t.scalar(0.0)?
+    let one = t.scalar(1.0)?
+    let is_pos = t.gt(y, zero)?
+    let pos_loss = t.sub(one, cos)?
+    let neg_loss = t.relu(t.sub(cos, t.scalar(margin)?)?)?
+    let elem = t.select(is_pos, pos_loss, neg_loss)?
+    gt_reduce_loss(mut t, elem, reduction)?
+}
+
+/// Mean cross-entropy from `logits` and soft/one-hot `target` along the final axis on GPU.
+pub fn GpuTape.cross_entropy(
+    mut t: GpuTape,
+    logits: GpuVar,
+    target: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let ls = gt_entry(t, logits)?.value.shape_dims.clone()
+    if ls.is_empty() || !ls.view_of().eq(gt_entry(t, target)?.value.shape_dims.view_of()) {
+        fail heme.Error.IncompatibleShapes
+    }
+    let last = ls.len() - 1
+    let lp = t.log_softmax(logits, last)?
+    let per_sample = t.neg(t.sum_axis(t.mul(target, lp)?, last)?)?
+    t.mean(per_sample)?
+}
+
+priv fn gt_validate_ce_options(options: heme.CrossEntropyOptions) fails { heme.Error } {
+    if !options.label_smoothing.is_finite()
+        || options.label_smoothing < 0.0
+        || options.label_smoothing >= 1.0
+    {
+        fail .InvalidHyperparameter
+    }
+}
+
+priv fn gt_prepare_ce_targets(
+    mut t: GpuTape,
+    targets: heme.IndexTensor,
+    class_axis: u64,
+    classes: u64,
+    ignore_index: Option<i64>,
+) -> (heme.IndexTensor, Option<GpuVar>) needs { Native } fails { Error, heme.Error } {
+    let td = targets.data()
+    let n = td.len()
+    let safe_vals = Vec.filled(n, 0i64)
+    let valid_opt: Option<GpuVar> = if ignore_index is .Some(ign) {
+        let valid_vals = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            if td[i] == ign {
+                valid_vals[i] = 0.0
+                safe_vals[i] = 0
+            } else {
+                if td[i] < 0 || td[i].to_u64() >= classes {
+                    let bad = if td[i] < 0 { classes } else { td[i].to_u64() }
+                    fail heme.Error.OutOfBounds { axis: class_axis, index: bad }
+                }
+                valid_vals[i] = 1.0
+                safe_vals[i] = td[i]
+            }
+        }
+        let v_gt = GpuTensor.from_tensor(
+            t.device, heme.Tensor.from_vec(targets.shape(), move valid_vals)?,
+        )?
+        let v_var = t.const_var(v_gt)?
+        Native.buf_free(v_gt.buf_handle)
+        .Some(v_var)
+    } else {
+        for i in 0..n {
+            if td[i] < 0 || td[i].to_u64() >= classes {
+                let bad = if td[i] < 0 { classes } else { td[i].to_u64() }
+                fail heme.Error.OutOfBounds { axis: class_axis, index: bad }
+            }
+            safe_vals[i] = td[i]
+        }
+        .None
+    }
+    let exp_dims = targets.shape().to_vec()
+    exp_dims.push(1)
+    let safe_exp = heme.IndexTensor.from_vec(exp_dims, move safe_vals)?
+    (move safe_exp, valid_opt)
+}
+
+/// Negative log-likelihood loss from `log_probs` (`[..., C]`) and integer class `targets` (`[...]`) on GPU.
+pub fn GpuTape.nll_loss(
+    mut t: GpuTape,
+    log_probs: GpuVar,
+    targets: heme.IndexTensor,
+    options: heme.CrossEntropyOptions,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_validate_ce_options(options)?
+    let lp_shape = gt_entry(t, log_probs)?.value.shape_dims.clone()
+    if lp_shape.is_empty() { fail heme.Error.NotClasses }
+    let class_axis = lp_shape.len() - 1
+    let classes = lp_shape[class_axis]
+    let ts = targets.shape()
+    if ts.len() != class_axis { fail heme.Error.IncompatibleShapes }
+    for i in 0..class_axis {
+        if ts[i] != lp_shape[i] { fail heme.Error.IncompatibleShapes }
+    }
+    let (idx_exp, valid_opt) = gt_prepare_ce_targets(
+        mut t, targets, class_axis, classes, options.ignore_index,
+    )?
+    let gathered = t.gather(log_probs, idx_exp, class_axis)?
+    let picked = t.squeeze(gathered, class_axis)?
+    let nll = t.neg(picked)?
+    let raw = if options.label_smoothing > 0.0 {
+        let eps = options.label_smoothing
+        let smooth_mean = t.squeeze(t.mean_axis(log_probs, class_axis)?, class_axis)?
+        let smooth_loss = t.neg(smooth_mean)?
+        t.add(t.mul(nll, t.scalar(1.0 - eps)?)?, t.mul(smooth_loss, t.scalar(eps)?)?)?
+    } else {
+        nll
+    }
+    if valid_opt is .Some(valid) {
+        let zero = t.scalar(0.0)?
+        let masked = t.select(valid, raw, zero)?
+        return match options.reduction {
+            .None => masked
+            .Sum => t.sum(masked)?
+            .Mean => {
+                let total = t.sum(masked)?
+                let count = t.sum(valid)?
+                let one = t.scalar(1.0)?
+                let has_valid = t.gt(count, zero)?
+                let safe_count = t.select(has_valid, count, one)?
+                let avg = t.div(total, safe_count)?
+                t.select(has_valid, avg, zero)?
+            }
+        }
+    }
+    gt_reduce_loss(mut t, raw, options.reduction)?
+}
+
+/// Sparse cross-entropy from `logits` (`[..., C]`) and integer class `targets` (`[...]`)
+/// with configurable `ignore_index`, `label_smoothing`, and `LossReduction` on GPU.
+pub fn GpuTape.cross_entropy_indices_with(
+    mut t: GpuTape,
+    logits: GpuVar,
+    targets: heme.IndexTensor,
+    options: heme.CrossEntropyOptions,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    gt_validate_ce_options(options)?
+    let ls = gt_entry(t, logits)?.value.shape_dims.clone()
+    if ls.is_empty() { fail heme.Error.NotClasses }
+    let log_probs = t.log_softmax(logits, ls.len() - 1)?
+    t.nll_loss(log_probs, targets, options)?
+}
+
+/// Mean sparse cross-entropy from `logits` (`[..., C]`) and integer class `targets` (`[...]`) on GPU.
+pub fn GpuTape.cross_entropy_indices(
+    mut t: GpuTape,
+    logits: GpuVar,
+    targets: heme.IndexTensor,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    t.cross_entropy_indices_with(logits, targets, heme.CrossEntropyOptions {})?
+}

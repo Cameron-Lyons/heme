@@ -99,13 +99,15 @@ typedef struct BridgeDlManagedTensor {
     void (*deleter)(struct BridgeDlManagedTensor *self);
 } BridgeDlManagedTensor;
 
-typedef struct {
+typedef struct Session {
     BridgeLibHandle library;
     bool owned_library;
     const HemeApi *api;
     void *context;
     PluginLib *plugins;
     AliasedBufNode *aliased_bufs;
+    struct Session *prev;
+    struct Session *next;
     char path[];
 } Session;
 
@@ -124,6 +126,7 @@ typedef struct {
 
 static CachedLib g_lib_cache[HEME_LIB_CACHE_MAX];
 static size_t g_lib_cache_count = 0;
+static Session *g_live_sessions = NULL;
 static BufHandle *g_live_bufs = NULL;
 static PinnedHandle *g_live_pinned = NULL;
 
@@ -179,6 +182,28 @@ static void buf_handle_release(BufHandle *bh) {
 __attribute__((destructor))
 static void bridge_lib_cache_cleanup(void) {
     lib_cache_lock();
+    Session *sess = g_live_sessions;
+    g_live_sessions = NULL;
+    while (sess) {
+        Session *next = sess->next;
+        if (sess->api && sess->api->close && sess->context) sess->api->close(sess->context);
+        AliasedBufNode *ab = sess->aliased_bufs;
+        while (ab) {
+            AliasedBufNode *ab_next = ab->next;
+            free(ab);
+            ab = ab_next;
+        }
+        PluginLib *pl = sess->plugins;
+        while (pl) {
+            PluginLib *pl_next = pl->next;
+            if (pl->library) bridge_lib_close(pl->library);
+            free(pl);
+            pl = pl_next;
+        }
+        if (sess->owned_library && sess->library) bridge_lib_close(sess->library);
+        free(sess);
+        sess = next;
+    }
     BufHandle *bh = g_live_bufs;
     g_live_bufs = NULL;
     while (bh) {
@@ -338,6 +363,8 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
     s->context = NULL;
     s->plugins = NULL;
     s->aliased_bufs = NULL;
+    s->prev = NULL;
+    s->next = NULL;
     memcpy(s->path, path, path_len);
     status = api->open(device, count, &s->context);
     if (status != HE_OK) {
@@ -345,6 +372,11 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
         if (owned_lib) bridge_lib_close(lib);
         return status;
     }
+    lib_cache_lock();
+    s->next = g_live_sessions;
+    if (g_live_sessions) g_live_sessions->prev = s;
+    g_live_sessions = s;
+    lib_cache_unlock();
     *handle = (uintptr_t)s;
     return HE_OK;
 }
@@ -352,6 +384,13 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
 void heme_close(uint64_t handle) {
     Session *s = (Session *)(uintptr_t)handle;
     if (!s) return;
+    lib_cache_lock();
+    if (s->prev) s->prev->next = s->next;
+    else if (g_live_sessions == s) g_live_sessions = s->next;
+    if (s->next) s->next->prev = s->prev;
+    s->prev = NULL;
+    s->next = NULL;
+    lib_cache_unlock();
     s->api->close(s->context);
     AliasedBufNode *ab = s->aliased_bufs;
     while (ab) {

@@ -1,0 +1,1642 @@
+/// Device-resident eager GPU optimizers (`GpuSgd`, `GpuAdam`, `GpuRmsprop`, `GpuAdagrad`,
+/// `GpuLion`), GPU gradient clipping (`gpu_clip_grad_value`, `gpu_clip_grad_norm`),
+/// multi-group eager GPU training (`GpuParamGroup`, `gpu_split_weight_decay_groups`,
+/// `GpuOptimizer`), and eager GPU dynamic loss scaling (`GpuGradScaler`).
+/// Every parameter, moment, clipping, and scaling update executes directly on persistent
+/// device buffers via `Native.exec_eager_op` with atomic GPU `NonFinite` rejection.
+namespace heme.cuda
+
+// --- Shared Device-Resident Optimizer Validation & Transactional Staging Helpers ---
+
+priv fn gt_validate_opt_grads(
+    dev: GpuDevice,
+    params: [GpuTensor],
+    vars: [GpuVar],
+    grads: GpuTapeGrads,
+) -> Vec<bool> fails { Error, heme.Error } {
+    let n = params.len()
+    if n != vars.len() { fail heme.Error.IncompatibleShapes }
+    let active: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        gt_check_device(dev, params[i].dev)?
+        let g_opt = gt_grad_view(grads, vars[i])?
+        if g_opt is .Some(g) {
+            gt_check_device(dev, g.dev)?
+            if !params[i].shape_dims.view_of().eq(g.shape_dims.view_of()) {
+                fail heme.Error.IncompatibleShapes
+            }
+            active.push(true)
+        } else {
+            active.push(false)
+        }
+    }
+    active
+}
+
+priv fn gt_opt_free_vec(mut items: Vec<Option<GpuTensor>>) needs { Native } {
+    for i in 0..items.len() {
+        if move items[i].take() is .Some(t) { Native.buf_free(t.buf_handle) }
+    }
+}
+
+priv fn gt_opt_check_finite(t: GpuTensor) needs { Native } fails { Error, heme.Error } {
+    if !gt_is_finite_device(t)? { fail Error.NonFinite }
+}
+
+priv fn gt_opt_apply_wd_and_step(
+    p: GpuTensor,
+    dir: GpuTensor,
+    lr: f32,
+    wd: f32,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let dev = p.dev
+    let dt = p.dtype
+    let delta = if wd > 0.0 {
+        let wd_sc = GpuTensor.scalar_dtype(dev, wd, dt)?
+        defer Native.buf_free(wd_sc.buf_handle)
+        let decay = gt_exec_binary(p, wd_sc, .Mul)?
+        defer Native.buf_free(decay.buf_handle)
+        gt_exec_binary(dir, decay, .Add)?
+    } else {
+        dir.share()?
+    }
+    defer Native.buf_free(delta.buf_handle)
+    let lr_sc = GpuTensor.scalar_dtype(dev, lr, dt)?
+    defer Native.buf_free(lr_sc.buf_handle)
+    let step = gt_exec_binary(delta, lr_sc, .Mul)?
+    defer Native.buf_free(step.buf_handle)
+    let next_p = gt_exec_binary(p, step, .Sub)?
+    errdefer Native.buf_free(next_p.buf_handle)
+    gt_opt_check_finite(next_p)?
+    next_p
+}
+
+priv fn gt_opt_extract_grads(
+    grads: GpuTapeGrads,
+    vars: [GpuVar],
+) -> Vec<Option<GpuTensor>> needs { Native } fails { Error, heme.Error } {
+    let out: Vec<Option<GpuTensor>> = Vec.with_capacity(vars.len())
+    errdefer gt_opt_free_vec(mut out)
+    for v in vars {
+        if gt_grad_view(grads, v)? is .Some(g) {
+            out.push(.Some(g.share()?))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+priv fn gt_opt_commit_simple(
+    mut params: Vec<GpuTensor>,
+    mut state: Vec<Option<GpuTensor>>,
+    indices: Option<Vec<u64>>,
+    mut next_params: Vec<Option<GpuTensor>>,
+    mut next_state: Vec<Option<GpuTensor>>,
+    track_state: bool,
+    mut steps: u64,
+) needs { Native } {
+    let n = next_params.len()
+    if state.is_empty() && track_state {
+        state = gt_none_vec(n)
+    }
+    for i in 0..n {
+        if move next_params[i].take() is .Some(np) {
+            let dst = if indices is .Some(idxs) { idxs[i] } else { i }
+            Native.buf_free(params[dst].buf_handle)
+            params[dst] = move np
+        }
+        if track_state && move next_state[i].take() is .Some(ns) {
+            if move state[i].take() is .Some(old_s) { Native.buf_free(old_s.buf_handle) }
+            state[i] = .Some(move ns)
+        }
+    }
+    steps += 1
+}
+
+// --- 1. GpuSgd ---
+
+/// Eager device-resident GPU SGD optimizer (momentum, Nesterov lookahead, decoupled weight decay).
+pub struct GpuSgd {
+    priv device: GpuDevice
+    priv config: heme.EagerSgdConfig
+    priv velocities: Vec<Option<GpuTensor>>
+    priv steps: u64
+}
+
+/// Constructs a `GpuSgd` optimizer bound to `dev`, validating hyperparameters.
+pub fn GpuSgd.new(dev: GpuDevice, config: heme.EagerSgdConfig) -> GpuSgd fails { heme.Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0
+        || !config.momentum.is_finite()
+        || config.momentum < 0.0
+        || config.momentum >= 1.0
+    {
+        fail .InvalidHyperparameter
+    }
+    GpuSgd { device: dev.clone(), config, velocities: [], steps: 0 }
+}
+
+/// Returns a clone of the `GpuDevice` executing updates for this optimizer.
+pub fn GpuSgd.device(opt: GpuSgd) -> GpuDevice { opt.device.clone() }
+/// Returns the current learning rate configured on this `GpuSgd` optimizer.
+pub fn GpuSgd.lr(opt: GpuSgd) -> f32 { opt.config.lr }
+
+/// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
+pub fn GpuSgd.set_lr(mut opt: GpuSgd, lr: f32) fails { heme.Error } {
+    validate_lr(lr)?
+    opt.config.lr = lr
+}
+
+/// Returns the number of completed `GpuSgd.step` invocations since creation or the last `reset`.
+pub fn GpuSgd.step_count(opt: GpuSgd) -> u64 { opt.steps }
+
+/// Releases accumulated velocity device buffers and resets the step counter.
+pub fn GpuSgd.reset(mut opt: GpuSgd) needs { Native } {
+    gt_opt_free_vec(mut opt.velocities)
+    opt.velocities.clear()
+    opt.steps = 0
+}
+
+priv fn gt_sgd_plan(
+    opt: GpuSgd,
+    params: [GpuTensor],
+    grad_list: [Option<GpuTensor>],
+) -> (Vec<Option<GpuTensor>>, Vec<Option<GpuTensor>>) needs { Native } fails { Error, heme.Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail heme.Error.IncompatibleShapes }
+    if !opt.velocities.is_empty() && opt.velocities.len() != n {
+        fail heme.Error.IncompatibleShapes
+    }
+    let next_p: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_p)
+    let next_v: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_v)
+
+    let mom = opt.config.momentum
+    let wd = opt.config.weight_decay
+    let lr = opt.config.lr
+    let nesterov = opt.config.nesterov
+    for i in 0..n {
+        gt_check_device(opt.device, params[i].dev)?
+        let .Some(g) = grad_list[i] else { continue }
+        gt_check_device(opt.device, g.dev)?
+        if !params[i].shape_dims.view_of().eq(g.shape_dims.view_of()) {
+            fail heme.Error.IncompatibleShapes
+        }
+        gt_opt_check_finite(g)?
+        let dt = params[i].dtype
+        if mom > 0.0 {
+            let mom_sc = GpuTensor.scalar_dtype(opt.device, mom, dt)?
+            defer Native.buf_free(mom_sc.buf_handle)
+            let nv = if i < opt.velocities.len() && opt.velocities[i] is .Some(pv) {
+                if !pv.shape_dims.view_of().eq(params[i].shape_dims.view_of()) {
+                    fail heme.Error.IncompatibleShapes
+                }
+                let scaled_pv = gt_exec_binary(pv, mom_sc, .Mul)?
+                defer Native.buf_free(scaled_pv.buf_handle)
+                gt_exec_binary(scaled_pv, g, .Add)?
+            } else {
+                g.clone_device()?
+            }
+            errdefer Native.buf_free(nv.buf_handle)
+            gt_opt_check_finite(nv)?
+            let dir = if nesterov {
+                let m_nv = gt_exec_binary(nv, mom_sc, .Mul)?
+                defer Native.buf_free(m_nv.buf_handle)
+                gt_exec_binary(g, m_nv, .Add)?
+            } else {
+                nv.share()?
+            }
+            defer Native.buf_free(dir.buf_handle)
+            let np = gt_opt_apply_wd_and_step(params[i], dir, lr, wd)?
+            next_p[i] = .Some(move np)
+            next_v[i] = .Some(move nv)
+        } else {
+            let np = gt_opt_apply_wd_and_step(params[i], g, lr, wd)?
+            next_p[i] = .Some(move np)
+        }
+    }
+    (move next_p, move next_v)
+}
+
+/// Applies one transactional GPU SGD update directly on device buffers with atomic `NonFinite` rejection.
+pub fn GpuSgd.step(
+    mut opt: GpuSgd,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    grads: GpuTapeGrads,
+) needs { Native } fails { Error, heme.Error } {
+    let _ = gt_validate_opt_grads(opt.device, params, vars, grads)?
+    let glist = gt_opt_extract_grads(grads, vars)?
+    defer gt_opt_free_vec(mut glist)
+    let (np, nv) = gt_sgd_plan(opt, params, glist)?
+    gt_opt_commit_simple(
+        mut params, mut opt.velocities, .None, mut np, mut nv,
+        opt.config.momentum > 0.0, mut opt.steps,
+    )
+}
+
+// --- 2. GpuAdam ---
+
+priv struct gt_AdamSlot {
+    priv m: GpuTensor
+    priv v: GpuTensor
+    priv vmax: Option<GpuTensor>
+    priv steps: u64
+}
+
+priv fn gt_free_adam_slots(mut slots: Vec<Option<gt_AdamSlot>>) needs { Native } {
+    for i in 0..slots.len() {
+        if move slots[i].take() is .Some(sl) {
+            Native.buf_free(sl.m.buf_handle)
+            Native.buf_free(sl.v.buf_handle)
+            if sl.vmax is .Some(vm) { Native.buf_free(vm.buf_handle) }
+        }
+    }
+}
+
+/// Eager device-resident GPU Adam / AdamW optimizer (with optional AMSGrad).
+pub struct GpuAdam {
+    priv device: GpuDevice
+    priv config: heme.EagerAdamConfig
+    priv state: Vec<Option<gt_AdamSlot>>
+    priv steps: u64
+}
+
+/// Constructs a `GpuAdam` optimizer bound to `dev`, validating hyperparameters.
+pub fn GpuAdam.new(dev: GpuDevice, config: heme.EagerAdamConfig) -> GpuAdam fails { heme.Error } {
+    if !config.lr.is_finite()
+        || config.lr <= 0.0
+        || !config.weight_decay.is_finite()
+        || config.weight_decay < 0.0
+        || !config.beta1.is_finite()
+        || config.beta1 < 0.0
+        || config.beta1 >= 1.0
+        || !config.beta2.is_finite()
+        || config.beta2 < 0.0
+        || config.beta2 >= 1.0
+        || !config.epsilon.is_finite()
+        || config.epsilon <= 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+    GpuAdam { device: dev.clone(), config, state: [], steps: 0 }
+}
+
+/// Returns a clone of the `GpuDevice` executing updates for this optimizer.
+pub fn GpuAdam.device(opt: GpuAdam) -> GpuDevice { opt.device.clone() }
+/// Returns the current learning rate configured on this `GpuAdam` optimizer.
+pub fn GpuAdam.lr(opt: GpuAdam) -> f32 { opt.config.lr }
+
+/// Updates the learning rate in place (accepts non-negative finite values including `0.0`).
+pub fn GpuAdam.set_lr(mut opt: GpuAdam, lr: f32) fails { heme.Error } {
+    validate_lr(lr)?
+    opt.config.lr = lr
+}
+
+/// Returns the number of completed `GpuAdam.step` invocations since creation or the last `reset`.
+pub fn GpuAdam.step_count(opt: GpuAdam) -> u64 { opt.steps }
+
+/// Releases accumulated moment device buffers and resets the step counter.
+pub fn GpuAdam.reset(mut opt: GpuAdam) needs { Native } {
+    gt_free_adam_slots(mut opt.state)
+    opt.state.clear()
+    opt.steps = 0
+}
+
+priv fn gt_adam_plan(
+    opt: GpuAdam,
+    params: [GpuTensor],
+    grad_list: [Option<GpuTensor>],
+) -> (Vec<Option<GpuTensor>>, Vec<Option<gt_AdamSlot>>) needs { Native } fails { Error, heme.Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail heme.Error.IncompatibleShapes }
+    if !opt.state.is_empty() && opt.state.len() != n { fail heme.Error.IncompatibleShapes }
+    let next_p: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_p)
+    let next_s: Vec<Option<gt_AdamSlot>> = gt_none_vec(n)
+    errdefer gt_free_adam_slots(mut next_s)
+
+    let b1 = opt.config.beta1
+    let b2 = opt.config.beta2
+    let a1 = 1.0 - b1
+    let a2 = 1.0 - b2
+    let eps = opt.config.epsilon
+    let lr = opt.config.lr
+    let wd = opt.config.weight_decay
+    let amsgrad = opt.config.amsgrad
+
+    for i in 0..n {
+        gt_check_device(opt.device, params[i].dev)?
+        let .Some(g) = grad_list[i] else { continue }
+        gt_check_device(opt.device, g.dev)?
+        if !params[i].shape_dims.view_of().eq(g.shape_dims.view_of()) {
+            fail heme.Error.IncompatibleShapes
+        }
+        gt_opt_check_finite(g)?
+        let dt = params[i].dtype
+        let a1_sc = GpuTensor.scalar_dtype(opt.device, a1, dt)?
+        defer Native.buf_free(a1_sc.buf_handle)
+        let a2_sc = GpuTensor.scalar_dtype(opt.device, a2, dt)?
+        defer Native.buf_free(a2_sc.buf_handle)
+        let g2 = gt_exec_unary(g, .Square)?
+        defer Native.buf_free(g2.buf_handle)
+
+        let prev_steps: u64 = if i < opt.state.len() && opt.state[i] is .Some(prev) {
+            if !prev.m.shape_dims.view_of().eq(params[i].shape_dims.view_of())
+                || !prev.v.shape_dims.view_of().eq(params[i].shape_dims.view_of())
+            {
+                fail heme.Error.IncompatibleShapes
+            }
+            prev.steps
+        } else {
+            0
+        }
+        let step_t = prev_steps + 1
+        let c1 = (1.0 - b1.to_f64().pow(step_t.to_f64())).to_f32()
+        let c2 = (1.0 - b2.to_f64().pow(step_t.to_f64())).to_f32()
+
+        let (nm, nv) = if i < opt.state.len() && opt.state[i] is .Some(prev) {
+            let b1_sc = GpuTensor.scalar_dtype(opt.device, b1, dt)?
+            defer Native.buf_free(b1_sc.buf_handle)
+            let b2_sc = GpuTensor.scalar_dtype(opt.device, b2, dt)?
+            defer Native.buf_free(b2_sc.buf_handle)
+            let m_old = gt_exec_binary(prev.m, b1_sc, .Mul)?
+            defer Native.buf_free(m_old.buf_handle)
+            let m_add = gt_exec_binary(g, a1_sc, .Mul)?
+            defer Native.buf_free(m_add.buf_handle)
+            let nm_t = gt_exec_binary(m_old, m_add, .Add)?
+            errdefer Native.buf_free(nm_t.buf_handle)
+            let v_old = gt_exec_binary(prev.v, b2_sc, .Mul)?
+            defer Native.buf_free(v_old.buf_handle)
+            let v_add = gt_exec_binary(g2, a2_sc, .Mul)?
+            defer Native.buf_free(v_add.buf_handle)
+            let nv_t = gt_exec_binary(v_old, v_add, .Add)?
+            (move nm_t, move nv_t)
+        } else {
+            let nm_t = gt_exec_binary(g, a1_sc, .Mul)?
+            errdefer Native.buf_free(nm_t.buf_handle)
+            let nv_t = gt_exec_binary(g2, a2_sc, .Mul)?
+            (move nm_t, move nv_t)
+        }
+        errdefer {
+            Native.buf_free(nm.buf_handle)
+            Native.buf_free(nv.buf_handle)
+        }
+        gt_opt_check_finite(nm)?
+        gt_opt_check_finite(nv)?
+
+        let nvm_opt: Option<GpuTensor> = if amsgrad {
+            let vm = if i < opt.state.len()
+                && opt.state[i] is .Some(prev)
+                && prev.vmax is .Some(pvm)
+            {
+                gt_exec_binary(nv, pvm, .Max)?
+            } else {
+                nv.clone_device()?
+            }
+            .Some(move vm)
+        } else {
+            .None
+        }
+        errdefer {
+            if nvm_opt is .Some(vm) { Native.buf_free(vm.buf_handle) }
+        }
+        let eff_v = if nvm_opt is .Some(vm) { vm.share()? } else { nv.share()? }
+        defer Native.buf_free(eff_v.buf_handle)
+
+        let c1_sc = GpuTensor.scalar_dtype(opt.device, c1, dt)?
+        defer Native.buf_free(c1_sc.buf_handle)
+        let c2_sc = GpuTensor.scalar_dtype(opt.device, c2, dt)?
+        defer Native.buf_free(c2_sc.buf_handle)
+        let eps_sc = GpuTensor.scalar_dtype(opt.device, eps, dt)?
+        defer Native.buf_free(eps_sc.buf_handle)
+
+        let m_hat = gt_exec_binary(nm, c1_sc, .Div)?
+        defer Native.buf_free(m_hat.buf_handle)
+        let v_hat = gt_exec_binary(eff_v, c2_sc, .Div)?
+        defer Native.buf_free(v_hat.buf_handle)
+        let sq_v = gt_exec_unary(v_hat, .Sqrt)?
+        defer Native.buf_free(sq_v.buf_handle)
+        let denom = gt_exec_binary(sq_v, eps_sc, .Add)?
+        defer Native.buf_free(denom.buf_handle)
+        let dir = gt_exec_binary(m_hat, denom, .Div)?
+        defer Native.buf_free(dir.buf_handle)
+        let np = gt_opt_apply_wd_and_step(params[i], dir, lr, wd)?
+
+        next_p[i] = .Some(move np)
+        next_s[i] = .Some(gt_AdamSlot { m: move nm, v: move nv, vmax: move nvm_opt, steps: step_t })
+    }
+    (move next_p, move next_s)
+}
+
+priv fn gt_adam_commit(
+    mut opt: GpuAdam,
+    mut params: Vec<GpuTensor>,
+    indices: Option<Vec<u64>>,
+    mut next_p: Vec<Option<GpuTensor>>,
+    mut next_s: Vec<Option<gt_AdamSlot>>,
+) needs { Native } {
+    let n = next_p.len()
+    if opt.state.is_empty() { opt.state = gt_none_vec(n) }
+    for i in 0..n {
+        if move next_p[i].take() is .Some(np) {
+            let dst = if indices is .Some(idxs) { idxs[i] } else { i }
+            Native.buf_free(params[dst].buf_handle)
+            params[dst] = move np
+        }
+        if move next_s[i].take() is .Some(ns) {
+            if move opt.state[i].take() is .Some(old) {
+                Native.buf_free(old.m.buf_handle)
+                Native.buf_free(old.v.buf_handle)
+                if old.vmax is .Some(vm) { Native.buf_free(vm.buf_handle) }
+            }
+            opt.state[i] = .Some(move ns)
+        }
+    }
+    opt.steps += 1
+}
+
+/// Applies one transactional GPU Adam / AdamW update directly on device buffers with atomic `NonFinite` rejection.
+pub fn GpuAdam.step(
+    mut opt: GpuAdam,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    grads: GpuTapeGrads,
+) needs { Native } fails { Error, heme.Error } {
+    let _ = gt_validate_opt_grads(opt.device, params, vars, grads)?
+    let glist = gt_opt_extract_grads(grads, vars)?
+    defer gt_opt_free_vec(mut glist)
+    let (np, ns) = gt_adam_plan(opt, params, glist)?
+    gt_adam_commit(mut opt, mut params, .None, mut np, mut ns)
+}
+
+// --- 3. GpuRmsprop ---
+
+priv struct gt_RmspropSlot {
+    priv sq_avg: GpuTensor
+    priv g_avg: Option<GpuTensor>
+    priv buf: Option<GpuTensor>
+}
+
+priv fn gt_free_rmsprop_slots(mut slots: Vec<Option<gt_RmspropSlot>>) needs { Native } {
+    for i in 0..slots.len() {
+        if move slots[i].take() is .Some(sl) {
+            Native.buf_free(sl.sq_avg.buf_handle)
+            if sl.g_avg is .Some(ga) { Native.buf_free(ga.buf_handle) }
+            if sl.buf is .Some(bf) { Native.buf_free(bf.buf_handle) }
+        }
+    }
+}
+
+/// Eager device-resident GPU RMSprop optimizer (centered + momentum + decoupled weight decay).
+pub struct GpuRmsprop {
+    priv device: GpuDevice
+    priv config: heme.EagerRmspropConfig
+    priv state: Vec<Option<gt_RmspropSlot>>
+    priv steps: u64
+}
+
+/// Constructs a `GpuRmsprop` optimizer bound to `dev`, validating hyperparameters.
+pub fn GpuRmsprop.new(
+    dev: GpuDevice,
+    config: heme.EagerRmspropConfig,
+) -> GpuRmsprop fails { heme.Error } {
+    if !config.lr.is_finite() || config.lr <= 0.0
+        || !config.alpha.is_finite() || config.alpha < 0.0 || config.alpha >= 1.0
+        || !config.epsilon.is_finite() || config.epsilon <= 0.0
+        || !config.momentum.is_finite() || config.momentum < 0.0 || config.momentum >= 1.0
+        || !config.weight_decay.is_finite() || config.weight_decay < 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+    GpuRmsprop { device: dev.clone(), config, state: [], steps: 0 }
+}
+
+/// Returns a clone of the `GpuDevice` executing updates for this optimizer.
+pub fn GpuRmsprop.device(opt: GpuRmsprop) -> GpuDevice { opt.device.clone() }
+/// Returns the current learning rate configured on `opt`.
+pub fn GpuRmsprop.lr(opt: GpuRmsprop) -> f32 { opt.config.lr }
+
+/// Updates the learning rate in place (accepts finite `lr >= 0.0`).
+pub fn GpuRmsprop.set_lr(mut opt: GpuRmsprop, lr: f32) fails { heme.Error } {
+    validate_lr(lr)?
+    opt.config.lr = lr
+}
+
+/// Returns the number of committed optimization steps performed by `opt`.
+pub fn GpuRmsprop.step_count(opt: GpuRmsprop) -> u64 { opt.steps }
+
+/// Releases accumulated RMSprop device state buffers and resets the step counter.
+pub fn GpuRmsprop.reset(mut opt: GpuRmsprop) needs { Native } {
+    gt_free_rmsprop_slots(mut opt.state)
+    opt.state.clear()
+    opt.steps = 0
+}
+
+priv fn gt_rmsprop_plan(
+    opt: GpuRmsprop,
+    params: [GpuTensor],
+    grad_list: [Option<GpuTensor>],
+) -> (Vec<Option<GpuTensor>>, Vec<Option<gt_RmspropSlot>>) needs { Native } fails { Error, heme.Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail heme.Error.IncompatibleShapes }
+    if !opt.state.is_empty() && opt.state.len() != n { fail heme.Error.IncompatibleShapes }
+    let next_p: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_p)
+    let next_s: Vec<Option<gt_RmspropSlot>> = gt_none_vec(n)
+    errdefer gt_free_rmsprop_slots(mut next_s)
+
+    let alpha = opt.config.alpha
+    let oma = 1.0 - alpha
+    let eps = opt.config.epsilon
+    let mom = opt.config.momentum
+    let lr = opt.config.lr
+    let wd = opt.config.weight_decay
+    let centered = opt.config.centered
+
+    for i in 0..n {
+        gt_check_device(opt.device, params[i].dev)?
+        let .Some(g) = grad_list[i] else { continue }
+        gt_check_device(opt.device, g.dev)?
+        if !params[i].shape_dims.view_of().eq(g.shape_dims.view_of()) {
+            fail heme.Error.IncompatibleShapes
+        }
+        gt_opt_check_finite(g)?
+        let dt = params[i].dtype
+        let a_sc = GpuTensor.scalar_dtype(opt.device, alpha, dt)?
+        defer Native.buf_free(a_sc.buf_handle)
+        let oma_sc = GpuTensor.scalar_dtype(opt.device, oma, dt)?
+        defer Native.buf_free(oma_sc.buf_handle)
+        let g2 = gt_exec_unary(g, .Square)?
+        defer Native.buf_free(g2.buf_handle)
+
+        let n_sq = if i < opt.state.len() && opt.state[i] is .Some(prev) {
+            if !prev.sq_avg.shape_dims.view_of().eq(params[i].shape_dims.view_of()) {
+                fail heme.Error.IncompatibleShapes
+            }
+            let p1 = gt_exec_binary(prev.sq_avg, a_sc, .Mul)?
+            defer Native.buf_free(p1.buf_handle)
+            let p2 = gt_exec_binary(g2, oma_sc, .Mul)?
+            defer Native.buf_free(p2.buf_handle)
+            gt_exec_binary(p1, p2, .Add)?
+        } else {
+            gt_exec_binary(g2, oma_sc, .Mul)?
+        }
+        errdefer Native.buf_free(n_sq.buf_handle)
+        gt_opt_check_finite(n_sq)?
+
+        let n_ga_opt: Option<GpuTensor> = if centered {
+            let ga = if i < opt.state.len()
+                && opt.state[i] is .Some(prev)
+                && prev.g_avg is .Some(pga)
+            {
+                let p1 = gt_exec_binary(pga, a_sc, .Mul)?
+                defer Native.buf_free(p1.buf_handle)
+                let p2 = gt_exec_binary(g, oma_sc, .Mul)?
+                defer Native.buf_free(p2.buf_handle)
+                gt_exec_binary(p1, p2, .Add)?
+            } else {
+                gt_exec_binary(g, oma_sc, .Mul)?
+            }
+            errdefer Native.buf_free(ga.buf_handle)
+            gt_opt_check_finite(ga)?
+            .Some(move ga)
+        } else {
+            .None
+        }
+        errdefer {
+            if n_ga_opt is .Some(ga) { Native.buf_free(ga.buf_handle) }
+        }
+
+        let var = if n_ga_opt is .Some(ga) {
+            let ga2 = gt_exec_unary(ga, .Square)?
+            defer Native.buf_free(ga2.buf_handle)
+            let raw_v = gt_exec_binary(n_sq, ga2, .Sub)?
+            defer Native.buf_free(raw_v.buf_handle)
+            let zero = GpuTensor.scalar_dtype(opt.device, 0.0, dt)?
+            defer Native.buf_free(zero.buf_handle)
+            gt_exec_binary(raw_v, zero, .Max)?
+        } else {
+            n_sq.share()?
+        }
+        defer Native.buf_free(var.buf_handle)
+
+        let eps_sc = GpuTensor.scalar_dtype(opt.device, eps, dt)?
+        defer Native.buf_free(eps_sc.buf_handle)
+        let sqv = gt_exec_unary(var, .Sqrt)?
+        defer Native.buf_free(sqv.buf_handle)
+        let denom = gt_exec_binary(sqv, eps_sc, .Add)?
+        defer Native.buf_free(denom.buf_handle)
+        let step_dir = gt_exec_binary(g, denom, .Div)?
+        defer Native.buf_free(step_dir.buf_handle)
+
+        let n_buf_opt: Option<GpuTensor> = if mom > 0.0 {
+            let b = if i < opt.state.len()
+                && opt.state[i] is .Some(prev)
+                && prev.buf is .Some(pbf)
+            {
+                let m_sc = GpuTensor.scalar_dtype(opt.device, mom, dt)?
+                defer Native.buf_free(m_sc.buf_handle)
+                let mb = gt_exec_binary(pbf, m_sc, .Mul)?
+                defer Native.buf_free(mb.buf_handle)
+                gt_exec_binary(mb, step_dir, .Add)?
+            } else {
+                step_dir.clone_device()?
+            }
+            errdefer Native.buf_free(b.buf_handle)
+            gt_opt_check_finite(b)?
+            .Some(move b)
+        } else {
+            .None
+        }
+        errdefer {
+            if n_buf_opt is .Some(bf) { Native.buf_free(bf.buf_handle) }
+        }
+        let dir = if n_buf_opt is .Some(bf) { bf.share()? } else { step_dir.share()? }
+        defer Native.buf_free(dir.buf_handle)
+        let np = gt_opt_apply_wd_and_step(params[i], dir, lr, wd)?
+
+        next_p[i] = .Some(move np)
+        next_s[i] = .Some(gt_RmspropSlot {
+            sq_avg: move n_sq,
+            g_avg: move n_ga_opt,
+            buf: move n_buf_opt,
+        })
+    }
+    (move next_p, move next_s)
+}
+
+priv fn gt_rmsprop_commit(
+    mut opt: GpuRmsprop,
+    mut params: Vec<GpuTensor>,
+    indices: Option<Vec<u64>>,
+    mut next_p: Vec<Option<GpuTensor>>,
+    mut next_s: Vec<Option<gt_RmspropSlot>>,
+) needs { Native } {
+    let n = next_p.len()
+    if opt.state.is_empty() { opt.state = gt_none_vec(n) }
+    for i in 0..n {
+        if move next_p[i].take() is .Some(np) {
+            let dst = if indices is .Some(idxs) { idxs[i] } else { i }
+            Native.buf_free(params[dst].buf_handle)
+            params[dst] = move np
+        }
+        if move next_s[i].take() is .Some(ns) {
+            if move opt.state[i].take() is .Some(old) {
+                Native.buf_free(old.sq_avg.buf_handle)
+                if old.g_avg is .Some(ga) { Native.buf_free(ga.buf_handle) }
+                if old.buf is .Some(bf) { Native.buf_free(bf.buf_handle) }
+            }
+            opt.state[i] = .Some(move ns)
+        }
+    }
+    opt.steps += 1
+}
+
+/// Applies one transactional GPU RMSprop update directly on device buffers.
+pub fn GpuRmsprop.step(
+    mut opt: GpuRmsprop,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    grads: GpuTapeGrads,
+) needs { Native } fails { Error, heme.Error } {
+    let _ = gt_validate_opt_grads(opt.device, params, vars, grads)?
+    let glist = gt_opt_extract_grads(grads, vars)?
+    defer gt_opt_free_vec(mut glist)
+    let (np, ns) = gt_rmsprop_plan(opt, params, glist)?
+    gt_rmsprop_commit(mut opt, mut params, .None, mut np, mut ns)
+}
+
+// --- 4. GpuAdagrad ---
+
+/// Eager device-resident GPU Adagrad optimizer matching `EagerAdagrad` with atomic `NonFinite` rejection.
+pub struct GpuAdagrad {
+    priv device: GpuDevice
+    priv config: heme.EagerAdagradConfig
+    priv accumulators: Vec<Option<GpuTensor>>
+    priv steps: u64
+}
+
+/// Constructs a `GpuAdagrad` optimizer bound to `dev`, validating hyperparameters.
+pub fn GpuAdagrad.new(
+    dev: GpuDevice,
+    config: heme.EagerAdagradConfig,
+) -> GpuAdagrad fails { heme.Error } {
+    if !config.lr.is_finite() || config.lr <= 0.0
+        || !config.epsilon.is_finite() || config.epsilon <= 0.0
+        || !config.weight_decay.is_finite() || config.weight_decay < 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+    GpuAdagrad { device: dev.clone(), config, accumulators: [], steps: 0 }
+}
+
+/// Returns a clone of the `GpuDevice` executing updates for `opt`.
+pub fn GpuAdagrad.device(opt: GpuAdagrad) -> GpuDevice { opt.device.clone() }
+/// Returns the current learning rate configured on `opt`.
+pub fn GpuAdagrad.lr(opt: GpuAdagrad) -> f32 { opt.config.lr }
+
+/// Updates the learning rate in place (accepts finite `lr >= 0.0`).
+pub fn GpuAdagrad.set_lr(mut opt: GpuAdagrad, lr: f32) fails { heme.Error } {
+    validate_lr(lr)?
+    opt.config.lr = lr
+}
+
+/// Returns the number of committed optimization steps performed by `opt`.
+pub fn GpuAdagrad.step_count(opt: GpuAdagrad) -> u64 { opt.steps }
+
+/// Releases accumulated squared-gradient device buffers and resets the step counter.
+pub fn GpuAdagrad.reset(mut opt: GpuAdagrad) needs { Native } {
+    gt_opt_free_vec(mut opt.accumulators)
+    opt.accumulators.clear()
+    opt.steps = 0
+}
+
+priv fn gt_adagrad_plan(
+    opt: GpuAdagrad,
+    params: [GpuTensor],
+    grad_list: [Option<GpuTensor>],
+) -> (Vec<Option<GpuTensor>>, Vec<Option<GpuTensor>>) needs { Native } fails { Error, heme.Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail heme.Error.IncompatibleShapes }
+    if !opt.accumulators.is_empty() && opt.accumulators.len() != n {
+        fail heme.Error.IncompatibleShapes
+    }
+    let next_p: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_p)
+    let next_a: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_a)
+
+    let eps = opt.config.epsilon
+    let lr = opt.config.lr
+    let wd = opt.config.weight_decay
+    for i in 0..n {
+        gt_check_device(opt.device, params[i].dev)?
+        let .Some(g) = grad_list[i] else { continue }
+        gt_check_device(opt.device, g.dev)?
+        if !params[i].shape_dims.view_of().eq(g.shape_dims.view_of()) {
+            fail heme.Error.IncompatibleShapes
+        }
+        gt_opt_check_finite(g)?
+        let dt = params[i].dtype
+        let g2 = gt_exec_unary(g, .Square)?
+        defer Native.buf_free(g2.buf_handle)
+        let na = if i < opt.accumulators.len() && opt.accumulators[i] is .Some(pa) {
+            if !pa.shape_dims.view_of().eq(params[i].shape_dims.view_of()) {
+                fail heme.Error.IncompatibleShapes
+            }
+            gt_exec_binary(pa, g2, .Add)?
+        } else {
+            g2.clone_device()?
+        }
+        errdefer Native.buf_free(na.buf_handle)
+        gt_opt_check_finite(na)?
+        let sq = gt_exec_unary(na, .Sqrt)?
+        defer Native.buf_free(sq.buf_handle)
+        let eps_sc = GpuTensor.scalar_dtype(opt.device, eps, dt)?
+        defer Native.buf_free(eps_sc.buf_handle)
+        let denom = gt_exec_binary(sq, eps_sc, .Add)?
+        defer Native.buf_free(denom.buf_handle)
+        let dir = gt_exec_binary(g, denom, .Div)?
+        defer Native.buf_free(dir.buf_handle)
+        let np = gt_opt_apply_wd_and_step(params[i], dir, lr, wd)?
+        next_p[i] = .Some(move np)
+        next_a[i] = .Some(move na)
+    }
+    (move next_p, move next_a)
+}
+
+/// Applies one transactional GPU Adagrad update directly on device buffers.
+pub fn GpuAdagrad.step(
+    mut opt: GpuAdagrad,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    grads: GpuTapeGrads,
+) needs { Native } fails { Error, heme.Error } {
+    let _ = gt_validate_opt_grads(opt.device, params, vars, grads)?
+    let glist = gt_opt_extract_grads(grads, vars)?
+    defer gt_opt_free_vec(mut glist)
+    let (np, na) = gt_adagrad_plan(opt, params, glist)?
+    gt_opt_commit_simple(mut params, mut opt.accumulators, .None, mut np, mut na, true, mut opt.steps)
+}
+
+// --- 5. GpuLion ---
+
+/// Eager device-resident GPU Lion sign-momentum optimizer matching `EagerLion`.
+pub struct GpuLion {
+    priv device: GpuDevice
+    priv config: heme.EagerLionConfig
+    priv moments: Vec<Option<GpuTensor>>
+    priv steps: u64
+}
+
+/// Constructs a `GpuLion` optimizer bound to `dev`, validating hyperparameters.
+pub fn GpuLion.new(
+    dev: GpuDevice,
+    config: heme.EagerLionConfig,
+) -> GpuLion fails { heme.Error } {
+    if !config.lr.is_finite() || config.lr <= 0.0
+        || !config.beta1.is_finite() || config.beta1 < 0.0 || config.beta1 >= 1.0
+        || !config.beta2.is_finite() || config.beta2 < 0.0 || config.beta2 >= 1.0
+        || !config.weight_decay.is_finite() || config.weight_decay < 0.0
+    {
+        fail .InvalidHyperparameter
+    }
+    GpuLion { device: dev.clone(), config, moments: [], steps: 0 }
+}
+
+/// Returns a clone of the `GpuDevice` executing updates for `opt`.
+pub fn GpuLion.device(opt: GpuLion) -> GpuDevice { opt.device.clone() }
+/// Returns the current learning rate configured on `opt`.
+pub fn GpuLion.lr(opt: GpuLion) -> f32 { opt.config.lr }
+
+/// Updates the learning rate in place (accepts finite `lr >= 0.0`).
+pub fn GpuLion.set_lr(mut opt: GpuLion, lr: f32) fails { heme.Error } {
+    validate_lr(lr)?
+    opt.config.lr = lr
+}
+
+/// Returns the number of committed optimization steps performed by `opt`.
+pub fn GpuLion.step_count(opt: GpuLion) -> u64 { opt.steps }
+
+/// Releases accumulated Lion momentum device buffers and resets the step counter.
+pub fn GpuLion.reset(mut opt: GpuLion) needs { Native } {
+    gt_opt_free_vec(mut opt.moments)
+    opt.moments.clear()
+    opt.steps = 0
+}
+
+priv fn gt_lion_plan(
+    opt: GpuLion,
+    params: [GpuTensor],
+    grad_list: [Option<GpuTensor>],
+) -> (Vec<Option<GpuTensor>>, Vec<Option<GpuTensor>>) needs { Native } fails { Error, heme.Error } {
+    let n = params.len()
+    if n != grad_list.len() { fail heme.Error.IncompatibleShapes }
+    if !opt.moments.is_empty() && opt.moments.len() != n { fail heme.Error.IncompatibleShapes }
+    let next_p: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_p)
+    let next_m: Vec<Option<GpuTensor>> = gt_none_vec(n)
+    errdefer gt_opt_free_vec(mut next_m)
+
+    let b1 = opt.config.beta1
+    let a1 = 1.0 - b1
+    let b2 = opt.config.beta2
+    let a2 = 1.0 - b2
+    let lr = opt.config.lr
+    let wd = opt.config.weight_decay
+    for i in 0..n {
+        gt_check_device(opt.device, params[i].dev)?
+        let .Some(g) = grad_list[i] else { continue }
+        gt_check_device(opt.device, g.dev)?
+        if !params[i].shape_dims.view_of().eq(g.shape_dims.view_of()) {
+            fail heme.Error.IncompatibleShapes
+        }
+        gt_opt_check_finite(g)?
+        let dt = params[i].dtype
+        let a1_sc = GpuTensor.scalar_dtype(opt.device, a1, dt)?
+        defer Native.buf_free(a1_sc.buf_handle)
+        let a2_sc = GpuTensor.scalar_dtype(opt.device, a2, dt)?
+        defer Native.buf_free(a2_sc.buf_handle)
+
+        let (interp, nm) = if i < opt.moments.len() && opt.moments[i] is .Some(pm) {
+            if !pm.shape_dims.view_of().eq(params[i].shape_dims.view_of()) {
+                fail heme.Error.IncompatibleShapes
+            }
+            let b1_sc = GpuTensor.scalar_dtype(opt.device, b1, dt)?
+            defer Native.buf_free(b1_sc.buf_handle)
+            let b2_sc = GpuTensor.scalar_dtype(opt.device, b2, dt)?
+            defer Native.buf_free(b2_sc.buf_handle)
+            let t1 = gt_exec_binary(pm, b1_sc, .Mul)?
+            defer Native.buf_free(t1.buf_handle)
+            let t2 = gt_exec_binary(g, a1_sc, .Mul)?
+            defer Native.buf_free(t2.buf_handle)
+            let c_t = gt_exec_binary(t1, t2, .Add)?
+            errdefer Native.buf_free(c_t.buf_handle)
+            let m1 = gt_exec_binary(pm, b2_sc, .Mul)?
+            defer Native.buf_free(m1.buf_handle)
+            let m2 = gt_exec_binary(g, a2_sc, .Mul)?
+            defer Native.buf_free(m2.buf_handle)
+            let nm_t = gt_exec_binary(m1, m2, .Add)?
+            (move c_t, move nm_t)
+        } else {
+            let c_t = gt_exec_binary(g, a1_sc, .Mul)?
+            errdefer Native.buf_free(c_t.buf_handle)
+            let nm_t = gt_exec_binary(g, a2_sc, .Mul)?
+            (move c_t, move nm_t)
+        }
+        defer Native.buf_free(interp.buf_handle)
+        errdefer Native.buf_free(nm.buf_handle)
+        gt_opt_check_finite(nm)?
+        let dir = gt_exec_unary(interp, .Sign)?
+        defer Native.buf_free(dir.buf_handle)
+        let np = gt_opt_apply_wd_and_step(params[i], dir, lr, wd)?
+        next_p[i] = .Some(move np)
+        next_m[i] = .Some(move nm)
+    }
+    (move next_p, move next_m)
+}
+
+/// Applies one transactional GPU Lion update directly on device buffers.
+pub fn GpuLion.step(
+    mut opt: GpuLion,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    grads: GpuTapeGrads,
+) needs { Native } fails { Error, heme.Error } {
+    let _ = gt_validate_opt_grads(opt.device, params, vars, grads)?
+    let glist = gt_opt_extract_grads(grads, vars)?
+    defer gt_opt_free_vec(mut glist)
+    let (np, nm) = gt_lion_plan(opt, params, glist)?
+    gt_opt_commit_simple(mut params, mut opt.moments, .None, mut np, mut nm, true, mut opt.steps)
+}
+
+// --- 6. Device-Resident GPU Gradient Clipping ---
+
+priv fn gt_collect_grad_slots(
+    grads: GpuTapeGrads,
+    vars: [GpuVar],
+) -> Vec<u64> needs { Native } fails { Error, heme.Error } {
+    let seen = Vec.filled(grads.entries.len(), false)
+    let slots: Vec<u64> = Vec.with_capacity(vars.len())
+    for v in vars {
+        if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+            if pair.0 != v { fail heme.Error.ForeignNode }
+            if seen[v.slot] { continue }
+            seen[v.slot] = true
+            gt_opt_check_finite(pair.1)?
+            slots.push(v.slot)
+        }
+    }
+    slots
+}
+
+priv fn gt_clip_tensor_value(
+    g: GpuTensor,
+    limit: f32,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let lo = GpuTensor.scalar_dtype(g.dev, -limit, g.dtype)?
+    defer Native.buf_free(lo.buf_handle)
+    let hi = GpuTensor.scalar_dtype(g.dev, limit, g.dtype)?
+    defer Native.buf_free(hi.buf_handle)
+    let c1 = gt_exec_binary(g, lo, .Max)?
+    defer Native.buf_free(c1.buf_handle)
+    gt_exec_binary(c1, hi, .Min)?
+}
+
+priv fn gt_tensor_sum_sq(g: GpuTensor) -> f64 needs { Native } fails { Error, heme.Error } {
+    let gf = if g.dtype != .F32 && g.dtype != .F64 {
+        gt_exec_cast(g, .F32)?
+    } else {
+        g.share()?
+    }
+    defer Native.buf_free(gf.buf_handle)
+    let sq = gt_exec_unary(gf, .Square)?
+    defer Native.buf_free(sq.buf_handle)
+    let s = gt_exec_reduce(sq, .Sum, .None)?
+    defer Native.buf_free(s.buf_handle)
+    s.item_f64()?
+}
+
+priv fn gt_scale_tensor_device(
+    g: GpuTensor,
+    scale: f32,
+) -> GpuTensor needs { Native } fails { Error, heme.Error } {
+    let sc = GpuTensor.scalar_dtype(g.dev, scale, g.dtype)?
+    defer Native.buf_free(sc.buf_handle)
+    gt_exec_binary(g, sc, .Mul)?
+}
+
+/// Clips device gradients for `vars` in `grads` elementwise to `[-limit, limit]` directly on GPU.
+/// Rejects non-finite gradients with `Error.NonFinite` atomically before mutating any gradient.
+pub fn gpu_clip_grad_value(
+    mut grads: GpuTapeGrads,
+    vars: [GpuVar],
+    limit: f32,
+) needs { Native } fails { Error, heme.Error } {
+    if !limit.is_finite() || limit <= 0.0 { fail heme.Error.InvalidHyperparameter }
+    let slots = gt_collect_grad_slots(grads, vars)?
+    for sl in slots {
+        if move grads.entries[sl].take() is .Some(pair) {
+            let clipped = gt_clip_tensor_value(pair.1, limit)?
+            Native.buf_free(pair.1.buf_handle)
+            grads.entries[sl] = .Some((pair.0, move clipped))
+        }
+    }
+}
+
+/// Clips device gradients for `vars` in `grads` by global L2 norm `max_norm` (with stabilizer
+/// `epsilon`) directly on GPU, returning the pre-clipping total L2 norm.
+pub fn gpu_clip_grad_norm(
+    mut grads: GpuTapeGrads,
+    vars: [GpuVar],
+    max_norm: f32,
+    epsilon: f32,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    if !max_norm.is_finite() || max_norm <= 0.0 || !epsilon.is_finite() || epsilon <= 0.0 {
+        fail heme.Error.InvalidHyperparameter
+    }
+    let slots = gt_collect_grad_slots(grads, vars)?
+    if slots.is_empty() { return 0.0 }
+    let sum_sq: f64 = 0.0
+    for sl in slots {
+        if grads.entries[sl] is .Some(pair) {
+            let part = gt_tensor_sum_sq(pair.1)?
+            if !part.is_finite() { fail Error.NonFinite }
+            sum_sq += part
+        }
+    }
+    let total_norm = sum_sq.sqrt()
+    if !total_norm.is_finite() { fail Error.NonFinite }
+    if total_norm == 0.0 { return 0.0 }
+    let clip_coef = max_norm.to_f64() / (total_norm + epsilon.to_f64())
+    if clip_coef < 1.0 {
+        let coef_f32 = clip_coef.to_f32()
+        for sl in slots {
+            if move grads.entries[sl].take() is .Some(pair) {
+                let scaled = gt_scale_tensor_device(pair.1, coef_f32)?
+                Native.buf_free(pair.1.buf_handle)
+                grads.entries[sl] = .Some((pair.0, move scaled))
+            }
+        }
+    }
+    total_norm.to_f32()
+}
+
+// --- 7. GpuParamGroup & Unified Multi-Group GpuOptimizer ---
+
+/// Parameter subset (by index into `params` / `vars`) paired with its own `heme.Optimizer`.
+pub struct GpuParamGroup {
+    /// Zero-based indices into the parameter vector owned by this group.
+    pub indices: Vec<u64>
+    /// Optimizer configuration applied to parameters in `indices`.
+    pub optimizer: heme.Optimizer
+}
+
+/// Splits device parameters into two `GpuParamGroup`s: 2D+ tensors receive `base` (with weight
+/// decay) and 0D/1D tensors (biases, norm scales) receive `no_decay`.
+pub fn gpu_split_weight_decay_groups(
+    params: [GpuTensor],
+    base: heme.Optimizer,
+    no_decay: heme.Optimizer,
+) -> Vec<GpuParamGroup> {
+    let decay_idx: Vec<u64> = []
+    let no_decay_idx: Vec<u64> = []
+    for i in 0..params.len() {
+        if params[i].rank() >= 2 { decay_idx.push(i) } else { no_decay_idx.push(i) }
+    }
+    let groups: Vec<GpuParamGroup> = []
+    if !decay_idx.is_empty() {
+        groups.push(GpuParamGroup { indices: move decay_idx, optimizer: base })
+    }
+    if !no_decay_idx.is_empty() {
+        groups.push(GpuParamGroup { indices: move no_decay_idx, optimizer: no_decay })
+    }
+    groups
+}
+
+priv enum gt_OptState {
+    Sgd(GpuSgd)
+    Adam(GpuAdam)
+    Rmsprop(GpuRmsprop)
+    Adagrad(GpuAdagrad)
+    Lion(GpuLion)
+}
+
+priv enum gt_OptPlan {
+    Sgd(Vec<Option<GpuTensor>>, Vec<Option<GpuTensor>>)
+    Adam(Vec<Option<GpuTensor>>, Vec<Option<gt_AdamSlot>>)
+    Rmsprop(Vec<Option<GpuTensor>>, Vec<Option<gt_RmspropSlot>>)
+    Adagrad(Vec<Option<GpuTensor>>, Vec<Option<GpuTensor>>)
+    Lion(Vec<Option<GpuTensor>>, Vec<Option<GpuTensor>>)
+}
+
+priv struct gt_GroupSlot {
+    priv indices: Option<Vec<u64>>
+    priv opt: Option<gt_OptState>
+}
+
+priv fn gt_validate_clip(clip: heme.GradClip) fails { heme.Error } {
+    match clip {
+        .None => {}
+        .Value(limit) => if !limit.is_finite() || limit <= 0.0 { fail .InvalidHyperparameter }
+        .Norm { max_norm, epsilon } => {
+            if !max_norm.is_finite() || max_norm <= 0.0 || !epsilon.is_finite() || epsilon <= 0.0 {
+                fail .InvalidHyperparameter
+            }
+        }
+    }
+}
+
+priv fn gt_build_opt_state(dev: GpuDevice, opt: heme.Optimizer) -> gt_OptState fails { heme.Error } {
+    match opt {
+        .Sgd { lr, momentum, weight_decay, nesterov } => {
+            .Sgd(GpuSgd.new(dev, heme.EagerSgdConfig { lr, momentum, weight_decay, nesterov })?)
+        }
+        .Adam { lr, beta1, beta2, epsilon, weight_decay, amsgrad } => {
+            .Adam(GpuAdam.new(dev, heme.EagerAdamConfig {
+                lr, beta1, beta2, epsilon, weight_decay, amsgrad,
+            })?)
+        }
+        .Rmsprop { lr, alpha, epsilon, momentum, weight_decay, centered } => {
+            .Rmsprop(GpuRmsprop.new(dev, heme.EagerRmspropConfig {
+                lr, alpha, epsilon, momentum, weight_decay, centered,
+            })?)
+        }
+        .Adagrad { lr, epsilon, weight_decay } => {
+            .Adagrad(GpuAdagrad.new(dev, heme.EagerAdagradConfig { lr, epsilon, weight_decay })?)
+        }
+        .Lion { lr, beta1, beta2, weight_decay } => {
+            .Lion(GpuLion.new(dev, heme.EagerLionConfig { lr, beta1, beta2, weight_decay })?)
+        }
+        .Muon { .. } => fail .UnsupportedOp
+    }
+}
+
+priv fn gt_opt_state_lr(st: gt_OptState) -> f32 {
+    match st {
+        .Sgd(o) => o.lr()
+        .Adam(o) => o.lr()
+        .Rmsprop(o) => o.lr()
+        .Adagrad(o) => o.lr()
+        .Lion(o) => o.lr()
+    }
+}
+
+priv fn gt_opt_state_set_lr(move st: gt_OptState, lr: f32) -> gt_OptState fails { heme.Error } {
+    match move st {
+        .Sgd(o) => { o.set_lr(lr)?; .Sgd(move o) }
+        .Adam(o) => { o.set_lr(lr)?; .Adam(move o) }
+        .Rmsprop(o) => { o.set_lr(lr)?; .Rmsprop(move o) }
+        .Adagrad(o) => { o.set_lr(lr)?; .Adagrad(move o) }
+        .Lion(o) => { o.set_lr(lr)?; .Lion(move o) }
+    }
+}
+
+priv fn gt_opt_state_reset(move st: gt_OptState) -> gt_OptState needs { Native } {
+    match move st {
+        .Sgd(o) => { o.reset(); .Sgd(move o) }
+        .Adam(o) => { o.reset(); .Adam(move o) }
+        .Rmsprop(o) => { o.reset(); .Rmsprop(move o) }
+        .Adagrad(o) => { o.reset(); .Adagrad(move o) }
+        .Lion(o) => { o.reset(); .Lion(move o) }
+    }
+}
+
+priv fn gt_free_opt_plans(mut plans: Vec<gt_OptPlan>) needs { Native } {
+    for p in move std.mem.take(mut plans) {
+        match move p {
+            .Sgd(np, ns) | .Adagrad(np, ns) | .Lion(np, ns) => {
+                gt_opt_free_vec(mut np)
+                gt_opt_free_vec(mut ns)
+            }
+            .Adam(np, ns) => {
+                gt_opt_free_vec(mut np)
+                gt_free_adam_slots(mut ns)
+            }
+            .Rmsprop(np, ns) => {
+                gt_opt_free_vec(mut np)
+                gt_free_rmsprop_slots(mut ns)
+            }
+        }
+    }
+}
+
+priv fn gt_clip_group_grads_device(
+    mut group_grads: Vec<Vec<Option<GpuTensor>>>,
+    clip: heme.GradClip,
+) needs { Native } fails { Error, heme.Error } {
+    match clip {
+        .None => {}
+        .Value(limit) => {
+            for gs in group_grads {
+                for g_opt in gs {
+                    if g_opt is .Some(g) { gt_opt_check_finite(g)? }
+                }
+            }
+            for gi in 0..group_grads.len() {
+                for pi in 0..group_grads[gi].len() {
+                    if move group_grads[gi][pi].take() is .Some(g) {
+                        let clipped = gt_clip_tensor_value(g, limit)?
+                        Native.buf_free(g.buf_handle)
+                        group_grads[gi][pi] = .Some(move clipped)
+                    }
+                }
+            }
+        }
+        .Norm { max_norm, epsilon } => {
+            let sum_sq: f64 = 0.0
+            for gs in group_grads {
+                for g_opt in gs {
+                    if g_opt is .Some(g) {
+                        gt_opt_check_finite(g)?
+                        let part = gt_tensor_sum_sq(g)?
+                        if !part.is_finite() { fail Error.NonFinite }
+                        sum_sq += part
+                    }
+                }
+            }
+            let total_norm = sum_sq.sqrt()
+            if !total_norm.is_finite() { fail Error.NonFinite }
+            if total_norm == 0.0 { return }
+            let clip_coef = max_norm.to_f64() / (total_norm + epsilon.to_f64())
+            if clip_coef < 1.0 {
+                let coef_f32 = clip_coef.to_f32()
+                for gi in 0..group_grads.len() {
+                    for pi in 0..group_grads[gi].len() {
+                        if move group_grads[gi][pi].take() is .Some(g) {
+                            let scaled = gt_scale_tensor_device(g, coef_f32)?
+                            Native.buf_free(g.buf_handle)
+                            group_grads[gi][pi] = .Some(move scaled)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Unified multi-group eager GPU optimizer supporting `Sgd`, `Adam`, `Rmsprop`, `Adagrad`,
+/// and `Lion` with per-group learning rates, optional global `heme.GradClip`, and atomic
+/// device-resident `NonFinite` rollback across all parameter groups.
+pub struct GpuOptimizer {
+    priv device: GpuDevice
+    priv groups: Vec<gt_GroupSlot>
+    priv clip: heme.GradClip
+    priv steps: u64
+}
+
+/// Constructs a single-group `GpuOptimizer` bound to `dev`.
+pub fn GpuOptimizer.new(
+    dev: GpuDevice,
+    optimizer: heme.Optimizer,
+) -> GpuOptimizer fails { heme.Error } {
+    GpuOptimizer.new_with_clip(dev, optimizer, .None)?
+}
+
+/// Constructs a single-group `GpuOptimizer` with global gradient clipping.
+pub fn GpuOptimizer.new_with_clip(
+    dev: GpuDevice,
+    optimizer: heme.Optimizer,
+    clip: heme.GradClip,
+) -> GpuOptimizer fails { heme.Error } {
+    gt_validate_clip(clip)?
+    let st = gt_build_opt_state(dev, optimizer)?
+    GpuOptimizer {
+        device: dev.clone(),
+        groups: [gt_GroupSlot { indices: .None, opt: .Some(move st) }],
+        clip,
+        steps: 0,
+    }
+}
+
+/// Constructs a multi-group `GpuOptimizer` from disjoint `GpuParamGroup`s and optional `clip`.
+pub fn GpuOptimizer.from_groups(
+    dev: GpuDevice,
+    groups: [GpuParamGroup],
+    clip: heme.GradClip,
+) -> GpuOptimizer fails { heme.Error } {
+    if groups.is_empty() { fail .NoParameters }
+    gt_validate_clip(clip)?
+    let seen: Vec<u64> = []
+    let slots: Vec<gt_GroupSlot> = Vec.with_capacity(groups.len())
+    for g in groups {
+        for idx in g.indices {
+            let dup = for s in seen {
+                if s == idx { break true }
+            } else {
+                false
+            }
+            if dup { fail .InvalidHyperparameter }
+            seen.push(idx)
+        }
+        let st = gt_build_opt_state(dev, g.optimizer)?
+        slots.push(gt_GroupSlot { indices: .Some(g.indices.clone()), opt: .Some(move st) })
+    }
+    GpuOptimizer { device: dev.clone(), groups: move slots, clip, steps: 0 }
+}
+
+/// Returns a clone of the `GpuDevice` bound to `opt`.
+pub fn GpuOptimizer.device(opt: GpuOptimizer) -> GpuDevice { opt.device.clone() }
+/// Returns the number of parameter groups managed by `opt`.
+pub fn GpuOptimizer.num_groups(opt: GpuOptimizer) -> u64 { opt.groups.len() }
+/// Returns the number of committed optimization steps performed by `opt`.
+pub fn GpuOptimizer.step_count(opt: GpuOptimizer) -> u64 { opt.steps }
+/// Returns the current learning rate of parameter group `0`.
+pub fn GpuOptimizer.lr(opt: GpuOptimizer) -> f32 {
+    if opt.groups[0].opt is .Some(st) { gt_opt_state_lr(st) } else { 0.0 }
+}
+
+/// Returns the current learning rate of parameter group `group`.
+pub fn GpuOptimizer.group_lr(opt: GpuOptimizer, group: u64) -> f32 fails { heme.Error } {
+    if group >= opt.groups.len() { fail .OutOfBounds { axis: 0, index: group } }
+    let .Some(st) = opt.groups[group].opt else { fail .NoOptimizer }
+    gt_opt_state_lr(st)
+}
+
+/// Updates the learning rate of parameter group `group` in place (accepts finite `lr >= 0.0`).
+pub fn GpuOptimizer.set_group_lr(
+    mut opt: GpuOptimizer,
+    group: u64,
+    lr: f32,
+) fails { heme.Error } {
+    if group >= opt.groups.len() { fail .OutOfBounds { axis: 0, index: group } }
+    validate_lr(lr)?
+    let .Some(st) = move opt.groups[group].opt.take() else { fail .NoOptimizer }
+    let next_st = gt_opt_state_set_lr(move st, lr)?
+    opt.groups[group].opt = .Some(move next_st)
+}
+
+/// Updates the learning rate of every parameter group in place (accepts finite `lr >= 0.0`).
+pub fn GpuOptimizer.set_lr(mut opt: GpuOptimizer, lr: f32) fails { heme.Error } {
+    validate_lr(lr)?
+    for i in 0..opt.groups.len() {
+        let .Some(st) = move opt.groups[i].opt.take() else { fail .NoOptimizer }
+        let next_st = gt_opt_state_set_lr(move st, lr)?
+        opt.groups[i].opt = .Some(move next_st)
+    }
+}
+
+/// Releases all optimizer state device buffers across groups and resets the step counter.
+pub fn GpuOptimizer.reset(mut opt: GpuOptimizer) needs { Native } {
+    for i in 0..opt.groups.len() {
+        if move opt.groups[i].opt.take() is .Some(st) {
+            opt.groups[i].opt = .Some(gt_opt_state_reset(move st))
+        }
+    }
+    opt.steps = 0
+}
+
+priv fn gt_free_group_grads(mut ggs: Vec<Vec<Option<GpuTensor>>>) needs { Native } {
+    for i in 0..ggs.len() { gt_opt_free_vec(mut ggs[i]) }
+}
+
+priv fn gt_free_tensor_handles(items: [GpuTensor]) needs { Native } {
+    for p in items { Native.buf_free(p.buf_handle) }
+}
+
+/// Applies one transactional multi-group device update with optional global gradient clipping.
+/// On any non-finite gradient or update in any group, NO parameters or states are mutated.
+pub fn GpuOptimizer.step(
+    mut opt: GpuOptimizer,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    grads: GpuTapeGrads,
+) needs { Native } fails { Error, heme.Error } {
+    let n = params.len()
+    if n != vars.len() { fail heme.Error.IncompatibleShapes }
+    let group_grads: Vec<Vec<Option<GpuTensor>>> = Vec.with_capacity(opt.groups.len())
+    defer gt_free_group_grads(mut group_grads)
+
+    for g in opt.groups {
+        match g.indices {
+            .None => group_grads.push(gt_opt_extract_grads(grads, vars)?)
+            .Some(idxs) => {
+                let gs: Vec<Option<GpuTensor>> = Vec.with_capacity(idxs.len())
+                errdefer gt_opt_free_vec(mut gs)
+                for idx in idxs {
+                    if idx >= n { fail heme.Error.OutOfBounds { axis: 0, index: idx } }
+                    if gt_grad_view(grads, vars[idx])? is .Some(gt) {
+                        gs.push(.Some(gt.share()?))
+                    } else {
+                        gs.push(.None)
+                    }
+                }
+                group_grads.push(move gs)
+            }
+        }
+    }
+
+    gt_clip_group_grads_device(mut group_grads, opt.clip)?
+
+    let plans: Vec<gt_OptPlan> = Vec.with_capacity(opt.groups.len())
+    errdefer gt_free_opt_plans(mut plans)
+    for gi in 0..opt.groups.len() {
+        let g = opt.groups[gi]
+        let .Some(st) = g.opt else { fail heme.Error.NoOptimizer }
+        let sub_p: Vec<GpuTensor> = match g.indices {
+            .None => [p.share()? for p in params]
+            .Some(idxs) => [params[idx].share()? for idx in idxs]
+        }
+        defer gt_free_tensor_handles(sub_p)
+        let plan: gt_OptPlan = match st {
+            .Sgd(o) => {
+                let (np, nv) = gt_sgd_plan(o, sub_p, group_grads[gi])?
+                .Sgd(move np, move nv)
+            }
+            .Adam(o) => {
+                let (np, ns) = gt_adam_plan(o, sub_p, group_grads[gi])?
+                .Adam(move np, move ns)
+            }
+            .Rmsprop(o) => {
+                let (np, ns) = gt_rmsprop_plan(o, sub_p, group_grads[gi])?
+                .Rmsprop(move np, move ns)
+            }
+            .Adagrad(o) => {
+                let (np, na) = gt_adagrad_plan(o, sub_p, group_grads[gi])?
+                .Adagrad(move np, move na)
+            }
+            .Lion(o) => {
+                let (np, nm) = gt_lion_plan(o, sub_p, group_grads[gi])?
+                .Lion(move np, move nm)
+            }
+        }
+        plans.push(move plan)
+    }
+
+    let gi: u64 = 0
+    for plan in move plans {
+        let idx_opt = opt.groups[gi].indices.clone()
+        if move opt.groups[gi].opt.take() is .Some(st) {
+            let next_st: gt_OptState = match (move st, move plan) {
+                (.Sgd(o), .Sgd(np, nv)) => {
+                    gt_opt_commit_simple(
+                        mut params, mut o.velocities, idx_opt, mut np, mut nv,
+                        o.config.momentum > 0.0, mut o.steps,
+                    )
+                    .Sgd(move o)
+                }
+                (.Adam(o), .Adam(np, ns)) => {
+                    gt_adam_commit(mut o, mut params, idx_opt, mut np, mut ns)
+                    .Adam(move o)
+                }
+                (.Rmsprop(o), .Rmsprop(np, ns)) => {
+                    gt_rmsprop_commit(mut o, mut params, idx_opt, mut np, mut ns)
+                    .Rmsprop(move o)
+                }
+                (.Adagrad(o), .Adagrad(np, na)) => {
+                    gt_opt_commit_simple(
+                        mut params, mut o.accumulators, idx_opt, mut np, mut na, true, mut o.steps,
+                    )
+                    .Adagrad(move o)
+                }
+                (.Lion(o), .Lion(np, nm)) => {
+                    gt_opt_commit_simple(
+                        mut params, mut o.moments, idx_opt, mut np, mut nm, true, mut o.steps,
+                    )
+                    .Lion(move o)
+                }
+                (s, _) => move s
+            }
+            opt.groups[gi].opt = .Some(move next_st)
+        }
+        gi += 1
+    }
+    opt.steps += 1
+}
+
+// --- 8. Eager GPU Dynamic Loss Scaler (`GpuGradScaler`) ---
+
+/// Dynamic loss scaler for eager `GpuTape` mixed-precision training, performing loss scaling,
+/// gradient unscaling, and overflow detection directly on device buffers.
+@derive(Copy, Eq, Show)
+pub struct GpuGradScaler {
+    priv inner: heme.GradScaler
+    priv applied: u64
+    priv skipped: u64
+}
+
+/// Constructs a validated `GpuGradScaler` (`init_scale > 0`, `growth_factor > 1`,
+/// `0 < backoff_factor < 1`, `growth_interval >= 1`).
+pub fn GpuGradScaler.new(
+    init_scale: f32,
+    growth_factor: f32,
+    backoff_factor: f32,
+    growth_interval: u64,
+) -> GpuGradScaler fails { heme.Error } {
+    let inner = heme.GradScaler.new(init_scale, growth_factor, backoff_factor, growth_interval)?
+    GpuGradScaler { inner, applied: 0, skipped: 0 }
+}
+
+/// Default `GpuGradScaler` (`init_scale = 65536`, `growth_factor = 2`, `backoff = 0.5`,
+/// `growth_interval = 2000`).
+pub fn GpuGradScaler.default() -> GpuGradScaler fails { heme.Error } {
+    GpuGradScaler.new(65536.0, 2.0, 0.5, 2000)?
+}
+
+/// Returns the current dynamic loss scale factor.
+pub fn GpuGradScaler.current_scale(scaler: GpuGradScaler) -> f32 { scaler.inner.current_scale() }
+/// Returns the reciprocal `1.0 / current_scale()` used to unscale device gradients.
+pub fn GpuGradScaler.inv_scale(scaler: GpuGradScaler) -> f32 { scaler.inner.inv_scale() }
+/// Returns the cumulative number of AMP steps committed with finite gradients and updates.
+pub fn GpuGradScaler.applied_steps(scaler: GpuGradScaler) -> u64 { scaler.applied }
+/// Returns the cumulative number of AMP steps skipped due to overflow or non-finite values.
+pub fn GpuGradScaler.skipped_steps(scaler: GpuGradScaler) -> u64 { scaler.skipped }
+
+/// Multiplies scalar `loss` on `t` by the current dynamic loss scale factor on device.
+pub fn GpuGradScaler.scale(
+    scaler: GpuGradScaler,
+    mut t: GpuTape,
+    loss: GpuVar,
+) -> GpuVar needs { Native } fails { Error, heme.Error } {
+    let dt = {
+        let entry = gt_entry(t, loss)?
+        if !entry.value.shape_dims.is_empty() { fail heme.Error.NotScalar }
+        entry.value.dtype
+    }
+    let sc = t.scalar_dtype(scaler.inner.current_scale(), dt)?
+    t.mul(loss, sc)?
+}
+
+/// Divides device gradients for `vars` in `grads` by the current loss scale directly on GPU.
+/// Returns `true` if every unscaled gradient is finite, or `false` if any overflow/NaN occurred.
+pub fn GpuGradScaler.unscale(
+    scaler: GpuGradScaler,
+    mut grads: GpuTapeGrads,
+    vars: [GpuVar],
+) -> bool needs { Native } fails { Error, heme.Error } {
+    let seen = Vec.filled(grads.entries.len(), false)
+    let all_finite = true
+    let inv = scaler.inner.inv_scale()
+    let use_inv = inv >= std.f32.MIN_POSITIVE && inv.is_finite()
+    let scale_val = scaler.inner.current_scale()
+    for v in vars {
+        if v.slot < grads.entries.len() && grads.entries[v.slot] is .Some(pair) {
+            if pair.0 != v { fail heme.Error.ForeignNode }
+            if seen[v.slot] { continue }
+            seen[v.slot] = true
+            if move grads.entries[v.slot].take() is .Some(owned) {
+                let unscaled = if use_inv {
+                    gt_scale_tensor_device(owned.1, inv)?
+                } else {
+                    let sc = GpuTensor.scalar_dtype(owned.1.dev, scale_val, owned.1.dtype)?
+                    defer Native.buf_free(sc.buf_handle)
+                    gt_exec_binary(owned.1, sc, .Div)?
+                }
+                Native.buf_free(owned.1.buf_handle)
+                if !gt_is_finite_device(unscaled)? { all_finite = false }
+                grads.entries[v.slot] = .Some((owned.0, move unscaled))
+            }
+        }
+    }
+    all_finite
+}
+
+/// Updates the dynamic loss scale (backing off on `found_inf`, growing after `growth_interval` steps).
+pub fn GpuGradScaler.update(mut scaler: GpuGradScaler, found_inf: bool) {
+    scaler.inner.update(found_inf)
+}
+
+/// Executes one complete atomic eager GPU AMP step using a custom optimizer callback.
+/// `apply_opt` returns `true` when updates were committed or `false` if skipped due to `NonFinite`.
+pub fn GpuGradScaler.step_with(
+    mut scaler: GpuGradScaler,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    mut grads: GpuTapeGrads,
+    raw_loss: f32,
+    apply_opt: (mut Vec<GpuTensor>, [GpuVar], GpuTapeGrads) -> bool fails E,
+) -> heme.EagerAmpStep needs { Native } fails { Error, heme.Error, E } {
+    let grads_finite = scaler.unscale(mut grads, vars)?
+    if !raw_loss.is_finite() || !grads_finite {
+        scaler.inner.update(true)
+        scaler.skipped += 1
+        return heme.EagerAmpStep {
+            loss: raw_loss,
+            stepped: false,
+            scale: scaler.inner.current_scale(),
+        }
+    }
+    let ok = apply_opt(mut params, vars, grads)?
+    if ok {
+        scaler.inner.update(false)
+        scaler.applied += 1
+        heme.EagerAmpStep {
+            loss: raw_loss,
+            stepped: true,
+            scale: scaler.inner.current_scale(),
+        }
+    } else {
+        scaler.inner.update(true)
+        scaler.skipped += 1
+        heme.EagerAmpStep {
+            loss: raw_loss,
+            stepped: false,
+            scale: scaler.inner.current_scale(),
+        }
+    }
+}
+
+/// Executes one complete atomic eager GPU AMP step against a `GpuOptimizer`.
+pub fn GpuGradScaler.step(
+    mut scaler: GpuGradScaler,
+    mut opt: GpuOptimizer,
+    mut params: Vec<GpuTensor>,
+    vars: [GpuVar],
+    mut grads: GpuTapeGrads,
+    raw_loss: f32,
+) -> heme.EagerAmpStep needs { Native } fails { Error, heme.Error } {
+    scaler.step_with(mut params, vars, mut grads, raw_loss) { mut p, vs, gs =>
+        try {
+            opt.step(mut p, vs, gs)?
+            true
+        } catch {
+            Error.NonFinite => false
+            _ => ?
+        }
+    }?
+}

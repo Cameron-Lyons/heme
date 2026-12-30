@@ -1,20 +1,342 @@
-/// GPU exponential moving average shadow weights (`GpuEma`).
+/// Device-resident GPU exponential moving average shadow weights (`GpuEma`).
+/// Maintains EMA shadow buffers and live-weight backups directly on device inside a
+/// persistent blend session, copying via `Native.slot_copy_d2d` and blending
+/// `shadow = decay * shadow + (1 - decay) * param` entirely on GPU with atomic `NonFinite` checks.
 namespace heme.cuda
 
-/// Maintains Exponential Moving Average (`shadow = decay * shadow + (1 - decay) * param`)
-/// shadow weights synchronized with a device `Session`, supporting `update`, `apply_to`, and `restore`.
+priv struct EmaBlendDevice {
+    priv handle: u64
+    priv shadow_slots: Vec<u64>
+    priv staged_slots: Vec<u64>
+    priv backup_slots: Vec<u64>
+    priv apply_slots: Vec<u64>
+    priv alpha_slot: u64
+    priv beta_slot: u64
+    priv obj_slot: u64
+    priv total_ops: u64
+    priv param_dtypes: Vec<DType>
+    priv param_elems: Vec<u64>
+    priv param_shapes: Vec<Vec<u64>>
+}
+
+priv fn ema_copy_slot_between(
+    dst_handle: u64,
+    dst_slot: u64,
+    src_handle: u64,
+    src_slot: u64,
+    elems: u64,
+    dt: DType,
+) needs { Native } fails { Error } {
+    let rc = Native.slot_copy_d2d(dst_handle, dst_slot, src_handle, src_slot)
+    if rc == STATUS_OK { return }
+    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    let byte_len = dt.byte_size(elems)?
+    let raw = Vec.filled(byte_len, 0u8)
+    check_status(Native.read_bytes(src_handle, src_slot, mut raw.view_of_mut()))?
+    check_status(Native.write_bytes(dst_handle, dst_slot, raw))?
+}
+
+priv fn ema_build_blend_device(
+    s: Session,
+    params: [heme.Node],
+) -> EmaBlendDevice needs { Native } fails { Error, heme.Error } {
+    let n = params.len()
+    let param_dtypes: Vec<DType> = Vec.with_capacity(n)
+    let param_elems: Vec<u64> = Vec.with_capacity(n)
+    let param_shapes: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let extra_casts: u64 = 0
+    for node in params {
+        let b = plan_lookup(s.plan, node)?
+        if b.is_virtual { fail heme.Error.UnsupportedOp }
+        if !is_float_cuda_dtype(b.native_dtype) { fail heme.Error.UnsupportedOp }
+        param_dtypes.push(b.native_dtype)
+        param_elems.push(b.numel)
+        param_shapes.push(plan_shape(s.plan, b).to_vec())
+        if b.native_dtype != .F32 { extra_casts += 2 }
+    }
+
+    // Slot layout:
+    // - 2 scalars (alpha, beta)
+    // - per param i: shadow (F32), staged (native_dt), backup (native_dt),
+    //   [optional staged_f32 cast], mul_a, mul_b, next_shadow (F32),
+    //   sentinel_diff, sentinel_sum, [optional sentinel_acc], [optional apply_cast]
+    let total_slots = 2 + n * 8 + (if n > 1 { n - 1 } else { 0 }) + extra_casts
+    let handle = open_native(s.path, s.device, total_slots)?
+    errdefer Native.close(handle)
+    apply_options(handle, SessionOptions {
+        math_mode: .PedanticF32,
+        enable_buffer_pool: false,
+        storage_dtype: .F32,
+    })?
+
+    let cur_slot: u64 = 0
+    let alpha_slot = cur_slot
+    check_status(Native.append(handle, Spec { count: 1, dtype: DTYPE_F32.to_u64() }, [1.0]))?
+    cur_slot += 1
+    let beta_slot = cur_slot
+    check_status(Native.append(handle, Spec { count: 1, dtype: DTYPE_F32.to_u64() }, [0.0]))?
+    cur_slot += 1
+
+    let shadow_slots: Vec<u64> = Vec.with_capacity(n)
+    let staged_slots: Vec<u64> = Vec.with_capacity(n)
+    let backup_slots: Vec<u64> = Vec.with_capacity(n)
+    let apply_slots: Vec<u64> = Vec.with_capacity(n)
+    let update_pairs: Vec<(u64, u64)> = Vec.with_capacity(n)
+    let obj_slot: u64 = 0
+
+    for i in 0..n {
+        let elems = param_elems[i]
+        let dt = param_dtypes[i]
+        let dt_u64 = dtype_code(dt).to_u64()
+        let f32_u64 = DTYPE_F32.to_u64()
+        let zero_f32 = Vec.filled(elems, 0.0f32)
+
+        let sh_sl = cur_slot
+        check_status(Native.append(handle, Spec { count: elems, dtype: f32_u64 }, zero_f32))?
+        cur_slot += 1
+        shadow_slots.push(sh_sl)
+
+        let st_sl = cur_slot
+        if dt == .F32 {
+            check_status(Native.append(handle, Spec { count: elems, dtype: f32_u64 }, zero_f32))?
+        } else {
+            let zbytes = Vec.filled(dt.byte_size(elems)?, 0u8)
+            check_status(Native.append_typed(handle, Spec { count: elems, dtype: dt_u64 }, zbytes))?
+        }
+        cur_slot += 1
+        staged_slots.push(st_sl)
+
+        let bk_sl = cur_slot
+        if dt == .F32 {
+            check_status(Native.append(handle, Spec { count: elems, dtype: f32_u64 }, zero_f32))?
+        } else {
+            let zbytes = Vec.filled(dt.byte_size(elems)?, 0u8)
+            check_status(Native.append_typed(handle, Spec { count: elems, dtype: dt_u64 }, zbytes))?
+        }
+        cur_slot += 1
+        backup_slots.push(bk_sl)
+
+        let staged_f32 = if dt == .F32 {
+            st_sl
+        } else {
+            let cast_sl = cur_slot
+            check_status(Native.append_typed(
+                handle,
+                Spec { op: OP_CAST, a: st_sl, count: elems, dtype: f32_u64 },
+                [],
+            ))?
+            cur_slot += 1
+            cast_sl
+        }
+
+        // mul_a = alpha * shadow (broadcast scalar right)
+        let mul_a_spec = Spec { op: OP_MUL, a: sh_sl, b: alpha_slot, count: elems, dtype: f32_u64 }
+        if elems > 1 { index_map(mut mul_a_spec, [elems], [1], [0]) }
+        let mul_a_sl = cur_slot
+        check_status(Native.append(handle, mul_a_spec, []))?
+        cur_slot += 1
+
+        // mul_b = beta * staged_f32
+        let mul_b_spec = Spec {
+            op: OP_MUL, a: staged_f32, b: beta_slot, count: elems, dtype: f32_u64,
+        }
+        if elems > 1 { index_map(mut mul_b_spec, [elems], [1], [0]) }
+        let mul_b_sl = cur_slot
+        check_status(Native.append(handle, mul_b_spec, []))?
+        cur_slot += 1
+
+        // next_shadow = mul_a + mul_b
+        let next_sh_sl = cur_slot
+        check_status(Native.append(
+            handle,
+            Spec { op: OP_ADD, a: mul_a_sl, b: mul_b_sl, count: elems, dtype: f32_u64 },
+            [],
+        ))?
+        cur_slot += 1
+        update_pairs.push((sh_sl, next_sh_sl))
+
+        // Device-side NonFinite sentinel on staged_f32: sum(staged_f32 - staged_f32)
+        let diff_sl = cur_slot
+        check_status(Native.append(
+            handle,
+            Spec { op: OP_SUB, a: staged_f32, b: staged_f32, count: elems, dtype: f32_u64 },
+            [],
+        ))?
+        cur_slot += 1
+        let sum_sl = cur_slot
+        check_status(Native.append(
+            handle,
+            Spec { op: OP_SUM, a: diff_sl, count: 1, cols: elems, inner: 1, dtype: f32_u64 },
+            [],
+        ))?
+        cur_slot += 1
+
+        if i == 0 {
+            obj_slot = sum_sl
+        } else {
+            let acc_sl = cur_slot
+            check_status(Native.append(
+                handle,
+                Spec { op: OP_ADD, a: obj_slot, b: sum_sl, count: 1, dtype: f32_u64 },
+                [],
+            ))?
+            cur_slot += 1
+            obj_slot = acc_sl
+        }
+
+        if dt == .F32 {
+            apply_slots.push(sh_sl)
+        } else {
+            let app_sl = cur_slot
+            check_status(Native.append_typed(
+                handle,
+                Spec { op: OP_CAST, a: sh_sl, count: elems, dtype: dt_u64 },
+                [],
+            ))?
+            cur_slot += 1
+            apply_slots.push(app_sl)
+        }
+    }
+
+    for pair in update_pairs {
+        check_status(Native.update(handle, pair.0, pair.1))?
+    }
+
+    // Seed shadows on device from `s` (alpha = 0, beta = 1) with native GPU finiteness validation!
+    for i in 0..n {
+        let b = plan_lookup(s.plan, params[i])?
+        ema_copy_slot_between(handle, staged_slots[i], s.handle, b.slot, param_elems[i], param_dtypes[i])?
+    }
+    check_status(Native.write(handle, alpha_slot, [0.0f32]))?
+    check_status(Native.write(handle, beta_slot, [1.0f32]))?
+    let sentinel: f32 = 0.0
+    check_status(Native.train(handle, obj_slot, mut sentinel))?
+
+    EmaBlendDevice {
+        handle,
+        shadow_slots,
+        staged_slots,
+        backup_slots,
+        apply_slots,
+        alpha_slot,
+        beta_slot,
+        obj_slot,
+        total_ops: cur_slot,
+        param_dtypes,
+        param_elems,
+        param_shapes,
+    }
+}
+
+priv fn ema_device_blend_from_handle(
+    dev: EmaBlendDevice,
+    src_handle: u64,
+    src_slots: [u64],
+    alpha: f32,
+    beta: f32,
+) needs { Native } fails { Error } {
+    for i in 0..src_slots.len() {
+        ema_copy_slot_between(
+            dev.handle, dev.staged_slots[i], src_handle, src_slots[i],
+            dev.param_elems[i], dev.param_dtypes[i],
+        )?
+    }
+    check_status(Native.write(dev.handle, dev.alpha_slot, [alpha]))?
+    check_status(Native.write(dev.handle, dev.beta_slot, [beta]))?
+    let sentinel: f32 = 0.0
+    check_status(Native.train(dev.handle, dev.obj_slot, mut sentinel))?
+}
+
+priv fn ema_device_apply_to_handles(
+    dev: EmaBlendDevice,
+    dst_handles: [u64],
+    dst_slots: [u64],
+    backup_first: bool,
+) needs { Native } fails { Error } {
+    let n = dst_slots.len()
+    if backup_first {
+        for i in 0..n {
+            ema_copy_slot_between(
+                dev.handle, dev.backup_slots[i], dst_handles[0], dst_slots[i],
+                dev.param_elems[i], dev.param_dtypes[i],
+            )?
+        }
+    }
+    let need_cast = for dt in dev.param_dtypes {
+        if dt != .F32 { break true }
+    } else {
+        false
+    }
+    if need_cast {
+        check_status(Native.forward(dev.handle, dev.total_ops))?
+    }
+    for h in dst_handles {
+        for i in 0..n {
+            ema_copy_slot_between(
+                h, dst_slots[i], dev.handle, dev.apply_slots[i],
+                dev.param_elems[i], dev.param_dtypes[i],
+            )?
+        }
+    }
+}
+
+priv fn ema_device_restore_to_handles(
+    dev: EmaBlendDevice,
+    dst_handles: [u64],
+    dst_slots: [u64],
+) needs { Native } fails { Error } {
+    for h in dst_handles {
+        for i in 0..dst_slots.len() {
+            ema_copy_slot_between(
+                h, dst_slots[i], dev.handle, dev.backup_slots[i],
+                dev.param_elems[i], dev.param_dtypes[i],
+            )?
+        }
+    }
+}
+
+priv fn ema_device_read_shadows(
+    dev: EmaBlendDevice,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    let n = dev.shadow_slots.len()
+    let out: Vec<heme.Tensor> = Vec.with_capacity(n)
+    for i in 0..n {
+        let vals = read_slot_vec(dev.handle, dev.shadow_slots[i], dev.param_elems[i])?
+        out.push(heme.Tensor.from_vec(dev.param_shapes[i], move vals)?)
+    }
+    out
+}
+
+priv fn ema_validate_plan_slots(
+    plan: Plan,
+    params: [heme.Node],
+    dev: EmaBlendDevice,
+) -> Vec<u64> fails { heme.Error } {
+    let n = params.len()
+    let slots: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let step = plan_lookup(plan, params[i])?
+        if step.is_virtual { fail .UnsupportedOp }
+        if !plan_shape(plan, step).eq(dev.param_shapes[i]) { fail .IncompatibleShapes }
+        if step.native_dtype != dev.param_dtypes[i] { fail .IncompatibleShapes }
+        slots.push(step.slot)
+    }
+    slots
+}
+
+/// Maintains device-resident Exponential Moving Average (`shadow = decay * shadow + (1 - decay) * param`)
+/// shadow weights synchronized with a device `Session` or `DistributedSession`, executing all
+/// blends, backups, and swaps entirely on GPU with zero CPU scalar loops.
 pub struct GpuEma {
     priv params: Vec<heme.Node>
-    priv param_elems: Vec<u64>
-    priv shadows: Vec<heme.Tensor>
-    priv scratch: Vec<f32>
-    priv backup: Vec<heme.Tensor>
+    priv blend: EmaBlendDevice
     priv decay: f32
     priv num_updates: u64
     priv applied: bool
+    priv closed: bool
 }
 
-/// Initializes `GpuEma` tracking all `.Parameter` leaves present in `s`.
+/// Initializes a device-resident `GpuEma` tracking all `.Parameter` leaves present in `s`.
 pub fn GpuEma.new(
     s: Session,
     decay: f32,
@@ -25,7 +347,7 @@ pub fn GpuEma.new(
     GpuEma.new_for_params(s, params, decay)?
 }
 
-/// Initializes `GpuEma` tracking an explicit slice of `.Parameter` leaves on `s`.
+/// Initializes a device-resident `GpuEma` tracking an explicit slice of `.Parameter` leaves on `s`.
 pub fn GpuEma.new_for_params(
     s: Session,
     params: [heme.Node],
@@ -35,36 +357,77 @@ pub fn GpuEma.new_for_params(
     if params.is_empty() { fail heme.Error.NoParameters }
     let seen = Vec.filled(s.plan.nodes.len(), false)
     let tracked: Vec<heme.Node> = Vec.with_capacity(params.len())
-    let param_elems: Vec<u64> = Vec.with_capacity(params.len())
-    let shadows: Vec<heme.Tensor> = Vec.with_capacity(params.len())
-    let total_elems: u64 = 0
     for param in params {
         let step = plan_lookup(s.plan, param)?
         if !(step.leaf is .Some(.Parameter)) { fail heme.Error.ReadOnly }
         if seen[param.index()] { fail heme.Error.InvalidHyperparameter }
         seen[param.index()] = true
-        let cur = s.read(param)?
-        for v in cur.data() {
-            if !v.is_finite() { fail heme.Error.NonFinite }
-        }
         tracked.push(param)
-        param_elems.push(step.numel)
-        total_elems += step.numel
-        shadows.push(move cur)
     }
+    let blend = ema_build_blend_device(s, tracked)?
     GpuEma {
         params: tracked,
-        param_elems,
-        shadows,
-        scratch: Vec.filled(total_elems, 0.0f32),
-        backup: [],
+        blend,
         decay,
         num_updates: 0,
         applied: false,
+        closed: false,
     }
 }
 
-/// Updates shadow weights from `s` using `ema.decay`.
+/// Initializes a device-resident `GpuEma` tracking all `.Parameter` leaves of a `DistributedSession`.
+pub fn GpuEma.new_distributed(
+    dist: DistributedSession,
+    path: str,
+    device: i32,
+    decay: f32,
+) -> GpuEma needs { Native } fails { Error, heme.Error } {
+    if !decay.is_finite() || decay < 0.0 || decay >= 1.0 { fail heme.Error.InvalidHyperparameter }
+    let params: Vec<heme.Node> = [
+        b.node for b in dist.plan.nodes if b.leaf is .Some(.Parameter)
+    ]
+    if params.is_empty() { fail heme.Error.NoParameters }
+    // Build a temporary view struct using rank-0 handle to seed the device EMA session.
+    let n = params.len()
+    let param_dtypes: Vec<DType> = Vec.with_capacity(n)
+    let param_elems: Vec<u64> = Vec.with_capacity(n)
+    let param_shapes: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let src_slots: Vec<u64> = Vec.with_capacity(n)
+    for node in params {
+        let b = plan_lookup(dist.plan, node)?
+        if b.is_virtual || !is_float_cuda_dtype(b.native_dtype) { fail heme.Error.UnsupportedOp }
+        param_dtypes.push(b.native_dtype)
+        param_elems.push(b.numel)
+        param_shapes.push(plan_shape(dist.plan, b).to_vec())
+        src_slots.push(b.slot)
+    }
+    let dummy_g = heme.Graph.new()
+    let dummy_nodes: Vec<heme.Node> = Vec.with_capacity(n)
+    for i in 0..n {
+        dummy_nodes.push(dummy_g.parameter(heme.Tensor.zeros(param_shapes[i])?))
+    }
+    let tmp_s = Session.open_with(
+        dummy_g, path, device, SessionOptions { storage_dtype: dist.options.storage_dtype },
+    )?
+    defer Session.close(move tmp_s)
+    for i in 0..n {
+        let tb = plan_lookup(tmp_s.plan, dummy_nodes[i])?
+        ema_copy_slot_between(
+            tmp_s.handle, tb.slot, dist.handles[0], src_slots[i], param_elems[i], param_dtypes[i],
+        )?
+    }
+    let blend = ema_build_blend_device(tmp_s, dummy_nodes)?
+    GpuEma {
+        params,
+        blend,
+        decay,
+        num_updates: 0,
+        applied: false,
+        closed: false,
+    }
+}
+
+/// Updates device-resident EMA shadow weights from `s` on GPU using `ema.decay`.
 pub fn GpuEma.update(
     mut ema: GpuEma,
     s: Session,
@@ -72,105 +435,102 @@ pub fn GpuEma.update(
     ema.update_with_decay(s, ema.decay)?
 }
 
-/// Updates shadow weights from `s` using an explicit per-step `decay` (e.g., decay warmup).
+/// Updates device-resident EMA shadow weights from `s` on GPU using an explicit `decay`.
+/// Executes D2D parameter staging, blending, and atomic `NonFinite` validation entirely on GPU.
 pub fn GpuEma.update_with_decay(
     mut ema: GpuEma,
     s: Session,
     decay: f32,
 ) needs { Native } fails { Error, heme.Error } {
+    if ema.closed { fail Error.InvalidPlan }
     if !decay.is_finite() || decay < 0.0 || decay >= 1.0 { fail heme.Error.InvalidHyperparameter }
-    let n_params = ema.params.len()
-    let off: u64 = 0
-    for i in 0..n_params {
-        let node = ema.params[i]
-        let step = plan_lookup(s.plan, node)?
-        if step.is_virtual { fail heme.Error.UnsupportedOp }
-        if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
-        if !plan_shape(s.plan, step).eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
-        let elems = ema.param_elems[i]
-        if is_float_cuda_dtype(step.native_dtype) {
-            check_status(Native.read(
-                s.handle, step.slot, mut ema.scratch.slice_mut(off, off + elems),
-            ))?
-        } else {
-            let cur = s.read(node)?
-            let _ = std.slice.copy_from(
-                mut ema.scratch.slice_mut(off, off + elems), cur.data(),
-            )
-        }
-        let slice = ema.scratch.view_of()[off..off + elems]
-        for v in slice {
-            if !v.is_finite() { fail heme.Error.NonFinite }
-        }
-        off += elems
-    }
-    let d = decay.to_f64()
-    let one_minus_d = 1.0 - d
-    off = 0
-    for i in 0..n_params {
-        let elems = ema.param_elems[i]
-        let cur = ema.scratch.view_of()[off..off + elems]
-        let prev = ema.shadows[i].data()
-        let next: Vec<f32> = Vec.with_capacity(elems)
-        for j in 0..elems {
-            next.push((d * prev[j].to_f64() + one_minus_d * cur[j].to_f64()).to_f32())
-        }
-        ema.shadows[i] = heme.Tensor.from_vec(ema.shadows[i].shape(), move next)?
-        off += elems
-    }
+    let src_slots = ema_validate_plan_slots(s.plan, ema.params, ema.blend)?
+    ema_device_blend_from_handle(ema.blend, s.handle, src_slots, decay, 1.0 - decay)?
     ema.num_updates += 1
 }
 
-/// Backs up live device parameters from `s` (if not already applied) and uploads EMA shadow weights.
+/// Updates device-resident EMA shadow weights from rank 0 of `dist` on GPU.
+pub fn GpuEma.update_distributed(
+    mut ema: GpuEma,
+    dist: DistributedSession,
+) needs { Native } fails { Error, heme.Error } {
+    if ema.closed { fail Error.InvalidPlan }
+    let src_slots = ema_validate_plan_slots(dist.plan, ema.params, ema.blend)?
+    ema_device_blend_from_handle(
+        ema.blend, dist.handles[0], src_slots, ema.decay, 1.0 - ema.decay,
+    )?
+    ema.num_updates += 1
+}
+
+/// Backs up live device parameters from `s` on GPU and copies EMA shadow weights onto `s` via D2D.
 pub fn GpuEma.apply_to(
     mut ema: GpuEma,
     mut s: Session,
 ) needs { Native } fails { Error, heme.Error } {
-    let n_params = ema.params.len()
-    if !ema.applied {
-        let snapshots: Vec<heme.Tensor> = Vec.with_capacity(n_params)
-        for i in 0..n_params {
-            let cur = s.read(ema.params[i])?
-            if !cur.shape().eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
-            snapshots.push(move cur)
-        }
-        ema.backup = move snapshots
-    } else {
-        for i in 0..n_params {
-            let node = ema.params[i]
-            let step = plan_lookup(s.plan, node)?
-            if step.is_virtual { fail heme.Error.UnsupportedOp }
-            if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
-            if !plan_shape(s.plan, step).eq(ema.shadows[i].shape()) { fail heme.Error.IncompatibleShapes }
-        }
-    }
-    for i in 0..n_params {
-        s.assign(ema.params[i], ema.shadows[i])?
-    }
+    if ema.closed { fail Error.InvalidPlan }
+    let dst_slots = ema_validate_plan_slots(s.plan, ema.params, ema.blend)?
+    let handles: [u64; 1] = [s.handle]
+    ema_device_apply_to_handles(ema.blend, handles, dst_slots, !ema.applied)?
+    s.ready = 0
     ema.applied = true
 }
 
-/// Restores live training parameters previously backed up by `apply_to` onto `s`.
+/// Backs up live parameters from `dist` on GPU and copies EMA shadow weights onto all ranks via D2D.
+pub fn GpuEma.apply_to_distributed(
+    mut ema: GpuEma,
+    mut dist: DistributedSession,
+) needs { Native } fails { Error, heme.Error } {
+    if ema.closed { fail Error.InvalidPlan }
+    let dst_slots = ema_validate_plan_slots(dist.plan, ema.params, ema.blend)?
+    ema_device_apply_to_handles(ema.blend, dist.handles, dst_slots, !ema.applied)?
+    reset_ready(mut dist.ready.view_of_mut())
+    ema.applied = true
+}
+
+/// Restores live training parameters previously backed up on GPU by `apply_to` onto `s` via D2D.
 pub fn GpuEma.restore(
     mut ema: GpuEma,
     mut s: Session,
 ) needs { Native } fails { Error, heme.Error } {
-    for param in ema.params { let _ = plan_lookup(s.plan, param)? }
+    if ema.closed { fail Error.InvalidPlan }
+    let dst_slots = ema_validate_plan_slots(s.plan, ema.params, ema.blend)?
     if !ema.applied { return }
-    if ema.backup.len() != ema.params.len() { fail heme.Error.IncompatibleShapes }
-    for i in 0..ema.params.len() {
-        let step = plan_lookup(s.plan, ema.params[i])?
-        if !plan_shape(s.plan, step).eq(ema.backup[i].shape()) { fail heme.Error.IncompatibleShapes }
-    }
-    for i in 0..ema.params.len() {
-        s.assign(ema.params[i], ema.backup[i])?
-    }
-    ema.backup.clear()
+    let handles: [u64; 1] = [s.handle]
+    ema_device_restore_to_handles(ema.blend, handles, dst_slots)?
+    s.ready = 0
     ema.applied = false
 }
 
-/// Returns a borrowed slice of the current host-side EMA shadow tensors in tracked parameter order.
-pub fn GpuEma.shadow_values(ema: GpuEma) -> [heme.Tensor] from { ema } { ema.shadows.view_of() }
+/// Restores live training parameters previously backed up on GPU onto all ranks of `dist` via D2D.
+pub fn GpuEma.restore_distributed(
+    mut ema: GpuEma,
+    mut dist: DistributedSession,
+) needs { Native } fails { Error, heme.Error } {
+    if ema.closed { fail Error.InvalidPlan }
+    let dst_slots = ema_validate_plan_slots(dist.plan, ema.params, ema.blend)?
+    if !ema.applied { return }
+    ema_device_restore_to_handles(ema.blend, dist.handles, dst_slots)?
+    reset_ready(mut dist.ready.view_of_mut())
+    ema.applied = false
+}
+
+/// Releases native device resources held by `ema` immediately (idempotent).
+pub fn GpuEma.free(mut ema: GpuEma) needs { Native } {
+    if !ema.closed && ema.blend.handle != 0 {
+        Native.close(ema.blend.handle)
+        ema.blend.handle = 0
+        ema.closed = true
+    }
+}
+
+/// Downloads the current device-resident EMA shadow tensors to host in tracked parameter order.
+pub fn GpuEma.shadow_values(
+    ema: GpuEma,
+) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
+    if ema.closed { fail Error.InvalidPlan }
+    ema_device_read_shadows(ema.blend)?
+}
+
 /// Returns the default exponential decay factor used by `GpuEma.update`.
 pub fn GpuEma.decay(ema: GpuEma) -> f32 { ema.decay }
 /// Returns the number of shadow weight updates performed by this `GpuEma`.
