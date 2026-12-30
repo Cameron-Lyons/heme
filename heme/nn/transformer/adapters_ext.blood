@@ -1,0 +1,1015 @@
+/// Extended PEFT adapters (`DoRA`, `rsLoRA`, `LoRA+`, `VeRA`, `IA3`, `MultiLoraLinear`,
+/// `LoraEmbedding`, `LoraConv2d`, automatic LLM LoRA injection) and differentiable sparse MoE
+/// upgrades (shared+routed experts, sigmoid routing, aux-loss-free bias balancing, router z-loss,
+/// and differentiable token-gathered sparse MoE forward/backward).
+namespace heme
+
+// =========================================================================
+// 1. rsLoRA & LoRA+ Helpers
+// =========================================================================
+
+/// Wraps an existing `Linear` layer using Rank-Stabilized LoRA (`rsLoRA`, Kalajdzievski 2023),
+/// scaling updates by `alpha / sqrt(rank)` instead of `alpha / rank`.
+pub fn LoraLinear.from_linear_rslora(
+    mut g: Graph,
+    base: Linear,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> LoraLinear fails { Error } {
+    let layer = LoraLinear.from_linear(mut g, base, config, mut rng)?
+    layer.scale = config.alpha / config.rank.to_f32().sqrt()
+    layer
+}
+
+/// Creates a fresh frozen `Linear` layer wrapped with Rank-Stabilized LoRA (`alpha / sqrt(rank)`).
+pub fn LoraLinear.new_rslora(
+    mut g: Graph,
+    in_features: u64,
+    out_features: u64,
+    with_bias: bool,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> LoraLinear fails { Error } {
+    let layer = LoraLinear.new(mut g, in_features, out_features, with_bias, config, mut rng)?
+    layer.scale = config.alpha / config.rank.to_f32().sqrt()
+    layer
+}
+
+/// Separated LoRA+ parameter groups (Hayou et al., 2024) applying distinct learning rates
+/// `lr_a = base_lr` to `lora_a` matrices and `lr_b = base_lr * lr_ratio` to `lora_b` matrices.
+pub struct LoraPlusParamGroups {
+    pub lora_a_params: Vec<Node>
+    pub lora_b_params: Vec<Node>
+    pub lr_a: f32
+    pub lr_b: f32
+}
+
+/// Partitions `adapters` into LoRA+ parameter groups with `lr_b = base_lr * lr_ratio`.
+pub fn lora_plus_param_groups(
+    adapters: [LoraLinear],
+    base_lr: f32,
+    lr_ratio: f32 = 16.0,
+) -> LoraPlusParamGroups fails { Error } {
+    if !base_lr.is_finite() || base_lr <= 0.0 || !lr_ratio.is_finite() || lr_ratio <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let lora_a_params: Vec<Node> = Vec.with_capacity(adapters.len())
+    let lora_b_params: Vec<Node> = Vec.with_capacity(adapters.len())
+    for a in adapters {
+        lora_a_params.push(a.lora_a)
+        lora_b_params.push(a.lora_b)
+    }
+    LoraPlusParamGroups {
+        lora_a_params,
+        lora_b_params,
+        lr_a: base_lr,
+        lr_b: base_lr * lr_ratio,
+    }
+}
+
+// =========================================================================
+// 2. DoRA (Weight-Decomposed Low-Rank Adaptation, Liu et al. 2024)
+// =========================================================================
+
+/// Weight-Decomposed Low-Rank Adaptation (`DoRA`): decomposes the adapted weight into a learnable
+/// per-output-channel magnitude vector `magnitude: [1, out_features]` and normalized directional
+/// component `V = W_base + scale * (lora_a @ lora_b)`, computing `W_eff = magnitude * V / ||V||_c`.
+pub struct DoraLinear {
+    pub base_weight: Node
+    pub base_bias: Node
+    pub has_bias: bool
+    pub lora_a: Node
+    pub lora_b: Node
+    pub magnitude: Node
+    pub dropout: Option<Dropout>
+    pub rank: u64
+    pub alpha: f32
+    pub scale: f32
+    pub eps: f32
+    pub merged: bool
+}
+
+/// Wraps an existing `Linear` layer with frozen base weights and trainable DoRA `(lora_a, lora_b, magnitude)`.
+pub fn DoraLinear.from_linear(
+    mut g: Graph,
+    base: Linear,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+    rslora: bool = false,
+) -> DoraLinear fails { Error } {
+    adp_validate_lora_config(config)?
+    let w_shape = g.shape(base.weight)?.to_vec()
+    if w_shape.len() != 2 { fail .RankMismatch { expected: 2, actual: w_shape.len() } }
+    let in_f = w_shape[0]
+    let out_f = w_shape[1]
+    if in_f == 0 || out_f == 0 { fail .InvalidHyperparameter }
+    if g.step(base.weight)?.op is .Leaf(.Parameter) { g.freeze(base.weight)? }
+    if base.has_bias && g.step(base.bias)?.op is .Leaf(.Parameter) { g.freeze(base.bias)? }
+
+    // Initialize magnitude m_j = ||W[:, j]||_2 so DoRA starts as an exact identity map at step 0!
+    let w_t = g.read(base.weight)?.to_owned()
+    let wd = w_t.data()
+    let mag_vals = Vec.filled(out_f, 0.0f32)
+    for o in 0..out_f {
+        let s: f64 = 0.0
+        for i in 0..in_f {
+            let v = wd[i * out_f + o].to_f64()
+            s += v * v
+        }
+        mag_vals[o] = (s + 1.0e-12).sqrt().to_f32()
+    }
+    let magnitude = g.parameter(Tensor.from_vec([1, out_f], move mag_vals)?)
+    let (lora_a, lora_b, dropout) = adp_init_lora_pair(mut g, in_f, out_f, config, mut rng)?
+    let scale = if rslora {
+        config.alpha / config.rank.to_f32().sqrt()
+    } else {
+        config.alpha / config.rank.to_f32()
+    }
+    DoraLinear {
+        base_weight: base.weight,
+        base_bias: base.bias,
+        has_bias: base.has_bias,
+        lora_a,
+        lora_b,
+        magnitude,
+        dropout,
+        rank: config.rank,
+        alpha: config.alpha,
+        scale,
+        eps: 1.0e-6,
+        merged: false,
+    }
+}
+
+/// Creates a fresh frozen `Linear` layer wrapped with trainable DoRA adapters.
+pub fn DoraLinear.new(
+    mut g: Graph,
+    in_features: u64,
+    out_features: u64,
+    with_bias: bool,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> DoraLinear fails { Error } {
+    let base = if with_bias {
+        Linear.new(mut g, in_features, out_features, mut rng)?
+    } else {
+        Linear.new_no_bias(mut g, in_features, out_features, mut rng)?
+    }
+    DoraLinear.from_linear(mut g, base, config, mut rng, false)?
+}
+
+/// Returns trainable DoRA parameters `[lora_a, lora_b, magnitude]`.
+pub fn DoraLinear.parameters(layer: DoraLinear) -> Vec<Node> {
+    [layer.lora_a, layer.lora_b, layer.magnitude]
+}
+
+/// Forward pass computing `x @ (m * (W + s * A @ B) / ||W + s * A @ B||_c) (+ b)`.
+pub fn DoraLinear.forward(layer: DoraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
+    if layer.merged {
+        let base = g.matmul(x, layer.base_weight)?
+        return if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
+    }
+    let delta_w = g.mul(g.matmul(layer.lora_a, layer.lora_b)?, g.scalar(layer.scale))?
+    let v = g.add(layer.base_weight, delta_w)?
+    let col_norm = g.sqrt(g.add(g.sum_axis(g.square(v)?, 0)?, g.scalar(layer.eps * layer.eps))?)?
+    let w_eff = g.mul(layer.magnitude, g.div(v, col_norm)?)?
+    let h = cw_apply_opt_dropout(mut g, layer.dropout, x)?
+    let out = g.matmul(h, w_eff)?
+    if layer.has_bias { g.add(out, layer.base_bias)? } else { out }
+}
+
+/// Merges the DoRA effective weight into `base_weight` in place and sets `merged = true`.
+pub fn DoraLinear.merge_weight(mut layer: DoraLinear, mut g: Graph) -> Tensor fails { Error } {
+    if layer.merged { return g.read(layer.base_weight)?.to_owned() }
+    let w = g.read(layer.base_weight)?.to_owned()
+    let delta = adp_lora_delta(g, layer.lora_a, layer.lora_b, layer.scale)?
+    let v = w.add(delta)?
+    let mag = g.read(layer.magnitude)?.to_owned()
+    let in_f = v.shape()[0]
+    let out_f = v.shape()[1]
+    let vd = v.data()
+    let md = mag.data()
+    let merged_vals = Vec.filled(vd.len(), 0.0f32)
+    for o in 0..out_f {
+        let sq: f64 = 0.0
+        for i in 0..in_f {
+            let val = vd[i * out_f + o].to_f64()
+            sq += val * val
+        }
+        let inv = (md[o].to_f64()) / (sq + (layer.eps * layer.eps).to_f64()).sqrt()
+        for i in 0..in_f {
+            merged_vals[i * out_f + o] = (vd[i * out_f + o].to_f64() * inv).to_f32()
+        }
+    }
+    let merged = Tensor.from_vec([in_f, out_f], move merged_vals)?
+    g.assign(layer.base_weight, merged.clone())?
+    layer.merged = true
+    merged
+}
+
+// =========================================================================
+// 3. VeRA (Vector-based Random Matrix Adaptation, Kopiczko et al. 2024)
+// =========================================================================
+
+/// Vector-based Random Matrix Adaptation (`VeRA`): shares frozen random matrices `vera_a: [in, r]`
+/// and `vera_b: [r, out]` across layers and learns only tiny scaling vectors `lambda_d: [r]` and
+/// `lambda_b: [out]`: `y = x @ W_base (+ b_base) + ((x @ A) * lambda_d) @ B * lambda_b`.
+pub struct VeraLinear {
+    pub base_weight: Node
+    pub base_bias: Node
+    pub has_bias: bool
+    pub vera_a: Node
+    pub vera_b: Node
+    pub lambda_d: Node
+    pub lambda_b: Node
+    pub rank: u64
+}
+
+/// Generates frozen shared random projection matrices `(vera_a, vera_b)` for VeRA layers.
+pub fn vera_shared_matrices(
+    mut g: Graph,
+    in_features: u64,
+    out_features: u64,
+    rank: u64,
+    mut rng: std.rand.Rng,
+) -> (Node, Node) fails { Error } {
+    if in_features == 0 || out_features == 0 || rank == 0 { fail .InvalidHyperparameter }
+    let a = g.constant(
+        Initializer.KaimingUniform { mode: .FanIn, nonlinearity: .Some(.Linear) }
+            .sample([in_features, rank], mut rng)?,
+    )
+    let b = g.constant(
+        Initializer.KaimingUniform { mode: .FanIn, nonlinearity: .Some(.Linear) }
+            .sample([rank, out_features], mut rng)?,
+    )
+    (a, b)
+}
+
+/// Wraps an existing `Linear` layer with frozen shared `(vera_a, vera_b)` and trainable `(lambda_d, lambda_b)`.
+pub fn VeraLinear.from_linear(
+    mut g: Graph,
+    base: Linear,
+    vera_a: Node,
+    vera_b: Node,
+    d_init: f32 = 0.1,
+) -> VeraLinear fails { Error } {
+    if !d_init.is_finite() { fail .InvalidHyperparameter }
+    let ws = g.shape(base.weight)?.to_vec()
+    let as_ = g.shape(vera_a)?.to_vec()
+    let bs_ = g.shape(vera_b)?.to_vec()
+    if ws.len() != 2 || as_.len() != 2 || bs_.len() != 2 { fail .IncompatibleShapes }
+    if as_[0] != ws[0] || bs_[1] != ws[1] || as_[1] != bs_[0] { fail .IncompatibleShapes }
+    if g.step(base.weight)?.op is .Leaf(.Parameter) { g.freeze(base.weight)? }
+    if base.has_bias && g.step(base.bias)?.op is .Leaf(.Parameter) { g.freeze(base.bias)? }
+    let rank = as_[1]
+    let out_f = ws[1]
+    let lambda_d = g.parameter(Tensor.full([rank], d_init)?)
+    let lambda_b = g.parameter(Tensor.zeros([out_f])?)
+    VeraLinear {
+        base_weight: base.weight,
+        base_bias: base.bias,
+        has_bias: base.has_bias,
+        vera_a,
+        vera_b,
+        lambda_d,
+        lambda_b,
+        rank,
+    }
+}
+
+/// Returns only the tiny trainable scaling vectors `[lambda_d, lambda_b]`.
+pub fn VeraLinear.parameters(layer: VeraLinear) -> Vec<Node> {
+    [layer.lambda_d, layer.lambda_b]
+}
+
+/// Forward pass `x @ W_base (+ b_base) + (((x @ vera_a) * lambda_d) @ vera_b) * lambda_b`.
+pub fn VeraLinear.forward(layer: VeraLinear, mut g: Graph, x: Node) -> Node fails { Error } {
+    let base = g.matmul(x, layer.base_weight)?
+    let base_out = if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
+    let low = g.mul(g.matmul(x, layer.vera_a)?, layer.lambda_d)?
+    let delta = g.mul(g.matmul(low, layer.vera_b)?, layer.lambda_b)?
+    g.add(base_out, delta)?
+}
+
+// =========================================================================
+// 4. IA3 (Infused Adapter by Inhibiting and Amplifying Inner Activations, Liu et al. 2022)
+// =========================================================================
+
+/// IA3 rescaling wrapper around a frozen `Linear` layer: `y = (x @ W_base (+ b_base)) * scale`
+/// with `scale: [out_features]` initialized to all ones (identity at step 0).
+@derive(Copy)
+pub struct Ia3Linear {
+    pub base_weight: Node
+    pub base_bias: Node
+    pub has_bias: bool
+    pub scale: Node
+    pub merged: bool
+}
+
+/// Wraps an existing `Linear` layer with a trainable ones-initialized IA3 rescaling vector.
+pub fn Ia3Linear.from_linear(mut g: Graph, base: Linear) -> Ia3Linear fails { Error } {
+    let ws = g.shape(base.weight)?.to_vec()
+    if ws.len() != 2 { fail .RankMismatch { expected: 2, actual: ws.len() } }
+    if g.step(base.weight)?.op is .Leaf(.Parameter) { g.freeze(base.weight)? }
+    if base.has_bias && g.step(base.bias)?.op is .Leaf(.Parameter) { g.freeze(base.bias)? }
+    let scale = g.parameter(Tensor.ones([ws[1]])?)
+    Ia3Linear {
+        base_weight: base.weight,
+        base_bias: base.bias,
+        has_bias: base.has_bias,
+        scale,
+        merged: false,
+    }
+}
+
+/// Returns `[scale]`.
+pub fn Ia3Linear.parameters(layer: Ia3Linear) -> Vec<Node> { [layer.scale] }
+
+/// Forward pass multiplying the frozen projection output elementwise by `scale`.
+pub fn Ia3Linear.forward(layer: Ia3Linear, mut g: Graph, x: Node) -> Node fails { Error } {
+    let base = g.matmul(x, layer.base_weight)?
+    let out = if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
+    if layer.merged { out } else { g.mul(out, layer.scale)? }
+}
+
+/// Merges `scale` into `base_weight` (and `base_bias` when present) in place.
+pub fn Ia3Linear.merge_weight(mut layer: Ia3Linear, mut g: Graph) -> Tensor fails { Error } {
+    if layer.merged { return g.read(layer.base_weight)?.to_owned() }
+    let w = g.read(layer.base_weight)?.to_owned()
+    let s = g.read(layer.scale)?.to_owned()
+    let s_row = s.clone().reshape([1, s.numel()])?
+    let merged = w.mul(s_row)?
+    g.assign(layer.base_weight, merged.clone())?
+    if layer.has_bias {
+        let b = g.read(layer.base_bias)?.to_owned()
+        g.assign(layer.base_bias, b.mul(s)?)?
+    }
+    layer.merged = true
+    merged
+}
+
+/// Bundled Transformer IA3 adapter holding multiplicative rescaling vectors `(l_k, l_v, l_ff)`
+/// applied to attention keys, values, and FFN intermediate activations.
+@derive(Copy)
+pub struct Ia3Adapter {
+    pub l_k: Node
+    pub l_v: Node
+    pub l_ff: Node
+}
+
+/// Allocates ones-initialized IA3 vectors `(l_k: [kv_dim], l_v: [kv_dim], l_ff: [ffn_dim])`.
+pub fn Ia3Adapter.new(
+    mut g: Graph,
+    kv_dim: u64,
+    ffn_dim: u64,
+) -> Ia3Adapter fails { Error } {
+    if kv_dim == 0 || ffn_dim == 0 { fail .InvalidHyperparameter }
+    Ia3Adapter {
+        l_k: g.parameter(Tensor.ones([kv_dim])?),
+        l_v: g.parameter(Tensor.ones([kv_dim])?),
+        l_ff: g.parameter(Tensor.ones([ffn_dim])?),
+    }
+}
+
+/// Returns `[l_k, l_v, l_ff]`.
+pub fn Ia3Adapter.parameters(adp: Ia3Adapter) -> Vec<Node> {
+    [adp.l_k, adp.l_v, adp.l_ff]
+}
+
+// =========================================================================
+// 5. Multi-LoRA Batched Serving (`MultiLoraLinear`)
+// =========================================================================
+
+/// Single registered adapter slot inside a `MultiLoraLinear` pool.
+pub struct MultiLoraSlot {
+    pub name: str
+    pub lora_a: Node
+    pub lora_b: Node
+    pub rank: u64
+    pub scale: f32
+}
+
+/// Multi-LoRA batched serving linear layer sharing one frozen base weight across many registered
+/// LoRA adapters and dispatching heterogeneous per-batch-row `adapter_ids` in a single batched pass.
+pub struct MultiLoraLinear {
+    pub base_weight: Node
+    pub base_bias: Node
+    pub has_bias: bool
+    pub in_features: u64
+    pub out_features: u64
+    pub adapters: Vec<MultiLoraSlot>
+}
+
+/// Wraps a `Linear` layer into a `MultiLoraLinear` serving pool (freezing its base weights).
+pub fn MultiLoraLinear.from_linear(mut g: Graph, base: Linear) -> MultiLoraLinear fails { Error } {
+    let ws = g.shape(base.weight)?.to_vec()
+    if ws.len() != 2 { fail .RankMismatch { expected: 2, actual: ws.len() } }
+    if g.step(base.weight)?.op is .Leaf(.Parameter) { g.freeze(base.weight)? }
+    if base.has_bias && g.step(base.bias)?.op is .Leaf(.Parameter) { g.freeze(base.bias)? }
+    MultiLoraLinear {
+        base_weight: base.weight,
+        base_bias: base.bias,
+        has_bias: base.has_bias,
+        in_features: ws[0],
+        out_features: ws[1],
+        adapters: [],
+    }
+}
+
+/// Registers a new LoRA adapter under `name` and returns its integer `adapter_id`.
+pub fn MultiLoraLinear.add_adapter(
+    mut layer: MultiLoraLinear,
+    mut g: Graph,
+    name: str,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> u64 fails { Error } {
+    let (a, b, _) = adp_init_lora_pair(mut g, layer.in_features, layer.out_features, config, mut rng)?
+    let id = layer.adapters.len()
+    layer.adapters.push(MultiLoraSlot {
+        name: name.clone(),
+        lora_a: a,
+        lora_b: b,
+        rank: config.rank,
+        scale: config.alpha / config.rank.to_f32(),
+    })
+    id
+}
+
+/// Looks up a registered adapter ID by name.
+pub fn MultiLoraLinear.find_adapter(layer: MultiLoraLinear, name: str) -> Option<u64> {
+    for i in 0..layer.adapters.len() {
+        if layer.adapters[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Batched multi-adapter forward over `x: [B, ..., in_features]` where `adapter_ids[b]` selects
+/// either `.None` (base model only) or `.Some(id)` (base + adapter `id`) for batch row `b`.
+/// Evaluates only adapters actually referenced by `adapter_ids` using `index_select` + `index_add`.
+pub fn MultiLoraLinear.forward(
+    layer: MultiLoraLinear,
+    mut g: Graph,
+    x: Node,
+    adapter_ids: [Option<u64>],
+) -> Node fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() < 2 || xs[0] != adapter_ids.len() || xs[xs.len() - 1] != layer.in_features {
+        fail .IncompatibleShapes
+    }
+    let base = g.matmul(x, layer.base_weight)?
+    let out = if layer.has_bias { g.add(base, layer.base_bias)? } else { base }
+
+    let num_adp = layer.adapters.len()
+    let rows_by_adp: Vec<Vec<i64>> = Vec.with_capacity(num_adp)
+    for _ in 0..num_adp { rows_by_adp.push([]) }
+    for b in 0..adapter_ids.len() {
+        if adapter_ids[b] is .Some(aid) {
+            if aid >= num_adp { fail .OutOfBounds { axis: 0, index: aid } }
+            rows_by_adp[aid].push(b.to_i64())
+        }
+    }
+
+    for aid in 0..num_adp {
+        if rows_by_adp[aid].is_empty() { continue }
+        let slot = layer.adapters[aid]
+        let idx = g.index_constant(IndexTensor.from_vec([rows_by_adp[aid].len()], rows_by_adp[aid].clone())?)?
+        let x_sub = g.index_select(x, idx, 0)?
+        let delta = g.mul(g.matmul(g.matmul(x_sub, slot.lora_a)?, slot.lora_b)?, g.scalar(slot.scale))?
+        out = g.index_add(out, idx, delta, 0)?
+    }
+    out
+}
+
+// =========================================================================
+// 6. LoRA on Embedding (`LoraEmbedding`) and Conv2d (`LoraConv2d`)
+// =========================================================================
+
+/// Low-Rank Adaptation on an `Embedding` table:
+/// `out = base_weight[ids] + (alpha / r) * (lora_a[ids] @ lora_b)`.
+pub struct LoraEmbedding {
+    pub base_weight: Node
+    pub lora_a: Node
+    pub lora_b: Node
+    pub vocab_size: u64
+    pub dim: u64
+    pub rank: u64
+    pub scale: f32
+    pub merged: bool
+}
+
+/// Wraps an existing `Embedding` layer with frozen base weights and trainable LoRA A/B matrices.
+pub fn LoraEmbedding.from_embedding(
+    mut g: Graph,
+    base: Embedding,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> LoraEmbedding fails { Error } {
+    adp_validate_lora_config(config)?
+    if g.step(base.weight)?.op is .Leaf(.Parameter) { g.freeze(base.weight)? }
+    // For Embedding LoRA, lora_a is zeros `[vocab, r]` and lora_b is normal `[r, dim]` (identity start).
+    let lora_a = g.parameter(Tensor.zeros([base.vocab_size, config.rank])?)
+    let lora_b = g.parameter(
+        Initializer.Normal { mean: 0.0, std: 1.0 / config.rank.to_f32().sqrt() }
+            .sample([config.rank, base.dim], mut rng)?,
+    )
+    LoraEmbedding {
+        base_weight: base.weight,
+        lora_a,
+        lora_b,
+        vocab_size: base.vocab_size,
+        dim: base.dim,
+        rank: config.rank,
+        scale: config.alpha / config.rank.to_f32(),
+        merged: false,
+    }
+}
+
+/// Returns `[lora_a, lora_b]`.
+pub fn LoraEmbedding.parameters(layer: LoraEmbedding) -> Vec<Node> {
+    [layer.lora_a, layer.lora_b]
+}
+
+/// Forward lookup adding scaled low-rank embedding updates.
+pub fn LoraEmbedding.forward(layer: LoraEmbedding, mut g: Graph, indices: Node) -> Node fails { Error } {
+    let base = g.index_select(layer.base_weight, indices, 0)?
+    if layer.merged { return base }
+    let a_rows = g.index_select(layer.lora_a, indices, 0)?
+    let delta = g.mul(g.matmul(a_rows, layer.lora_b)?, g.scalar(layer.scale))?
+    g.add(base, delta)?
+}
+
+/// Merges `(alpha / r) * (lora_a @ lora_b)` into `base_weight` in place.
+pub fn LoraEmbedding.merge_weight(mut layer: LoraEmbedding, mut g: Graph) -> Tensor fails { Error } {
+    if layer.merged { return g.read(layer.base_weight)?.to_owned() }
+    let w = g.read(layer.base_weight)?.to_owned()
+    let merged = w.add(adp_lora_delta(g, layer.lora_a, layer.lora_b, layer.scale)?)?
+    g.assign(layer.base_weight, merged.clone())?
+    layer.merged = true
+    merged
+}
+
+/// Low-Rank Adaptation on an NHWC `Conv2d` layer decomposing the kernel update into a
+/// spatial bottleneck `conv_a` (`in_ch -> rank`, same window) followed by a `1x1` `conv_b`
+/// (`rank -> out_ch`, zero-initialized for identity start).
+pub struct LoraConv2d {
+    pub base: Conv2d
+    pub conv_a: Conv2d
+    pub conv_b: Conv2d
+    pub rank: u64
+    pub scale: f32
+    pub merged: bool
+}
+
+/// Wraps an existing NHWC `Conv2d` layer with frozen base parameters and trainable `conv_a`/`conv_b`.
+pub fn LoraConv2d.from_conv2d(
+    mut g: Graph,
+    base: Conv2d,
+    config: LoraConfig,
+    mut rng: std.rand.Rng,
+) -> LoraConv2d fails { Error } {
+    adp_validate_lora_config(config)?
+    if base.groups != 1 { fail .InvalidHyperparameter }
+    let ws = g.shape(base.weight)?.to_vec()
+    if ws.len() != 4 { fail .RankMismatch { expected: 4, actual: ws.len() } }
+    let in_ch = ws[2]
+    let out_ch = ws[3]
+    if g.step(base.weight)?.op is .Leaf(.Parameter) { g.freeze(base.weight)? }
+    if base.has_bias && g.step(base.bias)?.op is .Leaf(.Parameter) { g.freeze(base.bias)? }
+
+    let conv_a = Conv2d.new_no_bias(mut g, in_ch, config.rank, base.window(), mut rng)?
+    let b_weight = g.parameter(Tensor.zeros([1, 1, config.rank, out_ch])?)
+    let conv_b = Conv2d {
+        weight: b_weight,
+        bias: g.scalar(0.0),
+        groups: 1,
+        kh: 1u16,
+        kw: 1u16,
+        sh: 1u16,
+        sw: 1u16,
+        ph: 0u16,
+        pw: 0u16,
+        dh: 1u16,
+        dw: 1u16,
+        has_bias: false,
+    }
+    LoraConv2d {
+        base,
+        conv_a,
+        conv_b,
+        rank: config.rank,
+        scale: config.alpha / config.rank.to_f32(),
+        merged: false,
+    }
+}
+
+/// Returns `[conv_a.weight, conv_b.weight]`.
+pub fn LoraConv2d.parameters(layer: LoraConv2d) -> Vec<Node> {
+    [layer.conv_a.weight, layer.conv_b.weight]
+}
+
+/// Forward pass computing `base(x) + scale * conv_b(conv_a(x))`.
+pub fn LoraConv2d.forward(layer: LoraConv2d, mut g: Graph, x: Node) -> Node fails { Error } {
+    let base_out = layer.base.forward(mut g, x)?
+    if layer.merged { return base_out }
+    let low = layer.conv_a.forward(mut g, x)?
+    let up = layer.conv_b.forward(mut g, low)?
+    g.add(base_out, g.mul(up, g.scalar(layer.scale))?)?
+}
+
+/// Merges `scale * (conv_a @ conv_b)` into `base.weight` (`[kH, kW, in_ch, out_ch]`) in place.
+pub fn LoraConv2d.merge_weight(mut layer: LoraConv2d, mut g: Graph) -> Tensor fails { Error } {
+    if layer.merged { return g.read(layer.base.weight)?.to_owned() }
+    let w = g.read(layer.base.weight)?.to_owned()
+    let a = g.read(layer.conv_a.weight)?.to_owned()
+    let b = g.read(layer.conv_b.weight)?.to_owned()
+    let ws = w.shape().to_vec()
+    let spatial_in = ws[0] * ws[1] * ws[2]
+    let out_ch = ws[3]
+    let a_2d = a.reshape([spatial_in, layer.rank])?
+    let b_2d = b.reshape([layer.rank, out_ch])?
+    let delta = a_2d.matmul(b_2d)?.mul(Tensor.scalar(layer.scale))?.reshape(ws)?
+    let merged = w.add(delta)?
+    g.assign(layer.base.weight, merged.clone())?
+    layer.merged = true
+    merged
+}
+
+// =========================================================================
+// 7. Automatic LoRA Injection into `LlamaModel` and `Gpt2Model`
+// =========================================================================
+
+/// Selects which linear projections receive LoRA adapters during automatic model injection.
+@derive(Copy, Eq, Show)
+pub struct LoraTargetModules {
+    pub q_proj: bool = true
+    pub k_proj: bool = false
+    pub v_proj: bool = true
+    pub o_proj: bool = false
+    pub ffn: bool = false
+}
+
+/// Per-layer LoRA adapter bundle attached to a `TransformerBlock`.
+pub struct LoraBlockAdapters {
+    pub q_proj: Option<LoraLinear>
+    pub k_proj: Option<LoraLinear>
+    pub v_proj: Option<LoraLinear>
+    pub o_proj: Option<LoraLinear>
+    pub ffn_gate_or_fc1: Option<LoraLinear>
+    pub ffn_up: Option<LoraLinear>
+    pub ffn_down_or_fc2: Option<LoraLinear>
+}
+
+/// `LlamaModel` wrapped with automatically injected LoRA adapters across all layers,
+/// with all base weights frozen on `g` so optimizers train only `trainable_parameters`.
+pub struct LoraLlamaModel {
+    pub base: LlamaModel
+    pub layer_adapters: Vec<LoraBlockAdapters>
+    pub trainable_parameters: Vec<Node>
+}
+
+/// `Gpt2Model` wrapped with automatically injected LoRA adapters across all layers,
+/// with all base weights frozen on `g` so optimizers train only `trainable_parameters`.
+pub struct LoraGpt2Model {
+    pub base: Gpt2Model
+    pub layer_adapters: Vec<LoraBlockAdapters>
+    pub trainable_parameters: Vec<Node>
+}
+
+priv fn peft_freeze_node(mut g: Graph, n: Node) fails { Error } {
+    if g.step(n)?.op is .Leaf(.Parameter) { g.freeze(n)? }
+}
+
+priv fn peft_wrap_opt_lora(
+    mut g: Graph,
+    lin: Linear,
+    enabled: bool,
+    config: LoraConfig,
+    rslora: bool,
+    mut rng: std.rand.Rng,
+    mut trainable: Vec<Node>,
+) -> Option<LoraLinear> fails { Error } {
+    if !enabled {
+        peft_freeze_node(mut g, lin.weight)?
+        if lin.has_bias { peft_freeze_node(mut g, lin.bias)? }
+        return .None
+    }
+    let adp = if rslora {
+        LoraLinear.from_linear_rslora(mut g, lin, config, mut rng)?
+    } else {
+        LoraLinear.from_linear(mut g, lin, config, mut rng)?
+    }
+    trainable.push(adp.lora_a)
+    trainable.push(adp.lora_b)
+    .Some(move adp)
+}
+
+priv fn peft_inject_block(
+    mut g: Graph,
+    blk: TransformerBlock,
+    config: LoraConfig,
+    targets: LoraTargetModules,
+    rslora: bool,
+    mut rng: std.rand.Rng,
+    mut trainable: Vec<Node>,
+) -> LoraBlockAdapters fails { Error } {
+    // Freeze norms & non-targeted parameters.
+    for p in blk.parameters() { peft_freeze_node(mut g, p)? }
+    let q_proj = peft_wrap_opt_lora(mut g, blk.attn.query, targets.q_proj, config, rslora, mut rng, mut trainable)?
+    let k_proj = peft_wrap_opt_lora(mut g, blk.attn.key, targets.k_proj, config, rslora, mut rng, mut trainable)?
+    let v_proj = peft_wrap_opt_lora(mut g, blk.attn.value, targets.v_proj, config, rslora, mut rng, mut trainable)?
+    let o_proj = peft_wrap_opt_lora(mut g, blk.attn.output, targets.o_proj, config, rslora, mut rng, mut trainable)?
+    let (ffn_gate_or_fc1, ffn_up, ffn_down_or_fc2): (
+        Option<LoraLinear>,
+        Option<LoraLinear>,
+        Option<LoraLinear>,
+    ) = match blk.ffn {
+        .SwiGlu(sw) => (
+            peft_wrap_opt_lora(mut g, sw.gate_proj, targets.ffn, config, rslora, mut rng, mut trainable)?,
+            peft_wrap_opt_lora(mut g, sw.up_proj, targets.ffn, config, rslora, mut rng, mut trainable)?,
+            peft_wrap_opt_lora(mut g, sw.down_proj, targets.ffn, config, rslora, mut rng, mut trainable)?,
+        )
+        .GeGlu(gg) => (
+            peft_wrap_opt_lora(mut g, gg.gate_proj, targets.ffn, config, rslora, mut rng, mut trainable)?,
+            peft_wrap_opt_lora(mut g, gg.up_proj, targets.ffn, config, rslora, mut rng, mut trainable)?,
+            peft_wrap_opt_lora(mut g, gg.down_proj, targets.ffn, config, rslora, mut rng, mut trainable)?,
+        )
+        .Mlp(m) => (
+            peft_wrap_opt_lora(mut g, m.fc1, targets.ffn, config, rslora, mut rng, mut trainable)?,
+            .None,
+            peft_wrap_opt_lora(mut g, m.fc2, targets.ffn, config, rslora, mut rng, mut trainable)?,
+        )
+        .Moe(_) => (.None, .None, .None)
+    }
+    LoraBlockAdapters { q_proj, k_proj, v_proj, o_proj, ffn_gate_or_fc1, ffn_up, ffn_down_or_fc2 }
+}
+
+priv fn peft_lin_or_lora(
+    mut g: Graph,
+    lin: Linear,
+    adp: Option<LoraLinear>,
+    x: Node,
+) -> Node fails { Error } {
+    match adp {
+        .Some(l) => l.forward(mut g, x)?
+        .None => lin.forward(mut g, x)?
+    }
+}
+
+priv fn peft_forward_block_lora(
+    blk: TransformerBlock,
+    adp: LoraBlockAdapters,
+    mut g: Graph,
+    x: Node,
+    mask: AttentionMaskSpec,
+    rope: Option<RotaryCache>,
+) -> Node fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    let batch = xs[0]
+    let seq_len = xs[1]
+    let h1 = blk.norm1.forward(mut g, x)?
+    let attn = blk.attn
+    let q_lin = peft_lin_or_lora(mut g, attn.query, adp.q_proj, h1)?
+    let k_lin = peft_lin_or_lora(mut g, attn.key, adp.k_proj, h1)?
+    let v_lin = peft_lin_or_lora(mut g, attn.value, adp.v_proj, h1)?
+    let q0 = g.permute(g.reshape(q_lin, [batch, seq_len, attn.num_heads, attn.head_dim])?, [0, 2, 1, 3])?
+    let k0 = g.permute(g.reshape(k_lin, [batch, seq_len, attn.num_kv_heads, attn.head_dim])?, [0, 2, 1, 3])?
+    let v = g.permute(g.reshape(v_lin, [batch, seq_len, attn.num_kv_heads, attn.head_dim])?, [0, 2, 1, 3])?
+    let q1 = if attn.q_norm is .Some(qn) { qn.forward(mut g, q0)? } else { q0 }
+    let k1 = if attn.k_norm is .Some(kn) { kn.forward(mut g, k0)? } else { k0 }
+    let (q, k) = match rope {
+        .Some(rc) => if attn.use_rope {
+            (apply_rope(mut g, q1, rc, 0)?, apply_rope(mut g, k1, rc, 0)?)
+        } else {
+            (q1, k1)
+        }
+        .None => (q1, k1)
+    }
+    let repeats = attn.num_heads / attn.num_kv_heads
+    let k_exp = if repeats == 1 { k } else { g.repeat_interleave(k, repeats, 1)? }
+    let v_exp = if repeats == 1 { v } else { g.repeat_interleave(v, repeats, 1)? }
+    let ctx = g.scaled_dot_product_attention_ex(
+        q, k_exp, v_exp, mask, attn.attn_dropout, attn.attn_scale, attn.attn_logit_softcap, attn.sliding_window,
+    )?
+    let merged = g.reshape(g.permute(ctx, [0, 2, 1, 3])?, [batch, seq_len, attn.num_heads * attn.head_dim])?
+    let attn_out0 = peft_lin_or_lora(mut g, attn.output, adp.o_proj, merged)?
+    let attn_out = if blk.post_attn_norm is .Some(pan) { pan.forward(mut g, attn_out0)? } else { attn_out0 }
+    let x1 = g.add(x, attn_out)?
+
+    let h2 = blk.norm2.forward(mut g, x1)?
+    let ffn_raw = match blk.ffn {
+        .SwiGlu(sw) => {
+            let gate = g.silu(peft_lin_or_lora(mut g, sw.gate_proj, adp.ffn_gate_or_fc1, h2)?)?
+            let up = peft_lin_or_lora(mut g, sw.up_proj, adp.ffn_up, h2)?
+            peft_lin_or_lora(mut g, sw.down_proj, adp.ffn_down_or_fc2, g.mul(gate, up)?)?
+        }
+        .GeGlu(gg) => {
+            let glin = peft_lin_or_lora(mut g, gg.gate_proj, adp.ffn_gate_or_fc1, h2)?
+            let gate = if gg.approx_tanh { g.gelu_tanh(glin)? } else { g.gelu(glin)? }
+            let up = peft_lin_or_lora(mut g, gg.up_proj, adp.ffn_up, h2)?
+            peft_lin_or_lora(mut g, gg.down_proj, adp.ffn_down_or_fc2, g.mul(gate, up)?)?
+        }
+        .Mlp(m) => {
+            let mid = g.gelu(peft_lin_or_lora(mut g, m.fc1, adp.ffn_gate_or_fc1, h2)?)?
+            peft_lin_or_lora(mut g, m.fc2, adp.ffn_down_or_fc2, mid)?
+        }
+        .Moe(moe) => {
+            let (out, _) = moe.forward(mut g, h2)?
+            out
+        }
+    }
+    let ffn_out = if blk.post_ffn_norm is .Some(pfn) { pfn.forward(mut g, ffn_raw)? } else { ffn_raw }
+    g.add(x1, ffn_out)?
+}
+
+/// Automatically freezes all base parameters of `model` and injects trainable LoRA (or rsLoRA)
+/// adapters onto the selected `targets` across every layer.
+pub fn apply_lora_to_llama(
+    mut g: Graph,
+    move model: LlamaModel,
+    config: LoraConfig,
+    targets: LoraTargetModules,
+    mut rng: std.rand.Rng,
+    rslora: bool = false,
+) -> LoraLlamaModel fails { Error } {
+    peft_freeze_node(mut g, model.embed_tokens.weight)?
+    peft_freeze_node(mut g, model.norm.scale)?
+    if model.lm_head is .Some(head) { peft_freeze_node(mut g, head.weight)? }
+    let trainable: Vec<Node> = []
+    let layer_adapters: Vec<LoraBlockAdapters> = Vec.with_capacity(model.layers.len())
+    for i in 0..model.layers.len() {
+        layer_adapters.push(
+            peft_inject_block(mut g, model.layers[i], config, targets, rslora, mut rng, mut trainable)?,
+        )
+    }
+    LoraLlamaModel { base: move model, layer_adapters, trainable_parameters: trainable }
+}
+
+/// Causal forward pass through a LoRA-adapted `LlamaModel`.
+pub fn LoraLlamaModel.forward(
+    adapted: LoraLlamaModel,
+    mut g: Graph,
+    token_ids: Node,
+) -> Node fails { Error } {
+    let shape = g.shape(token_ids)?
+    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    let tok_emb = adapted.base.embed_tokens.forward(mut g, token_ids)?
+    let h = llm_apply_embed_scale(adapted.base, mut g, tok_emb)?
+    for i in 0..adapted.base.layers.len() {
+        h = peft_forward_block_lora(
+            adapted.base.layers[i],
+            adapted.layer_adapters[i],
+            mut g,
+            h,
+            .Causal,
+            .Some(adapted.base.rope.clone()),
+        )?
+    }
+    llm_finalize_logits(adapted.base, mut g, h)?
+}
+
+priv fn peft_merge_opt(mut slot: Option<LoraLinear>, mut g: Graph) fails { Error } {
+    if move slot.take() is .Some(l) {
+        let _ = l.merge_weight(mut g)?
+        slot = .Some(move l)
+    }
+}
+
+/// Merges all injected LoRA adapters into the base `LlamaModel` weights in place for zero-overhead inference.
+pub fn LoraLlamaModel.merge_all(mut adapted: LoraLlamaModel, mut g: Graph) fails { Error } {
+    for i in 0..adapted.layer_adapters.len() {
+        peft_merge_opt(mut adapted.layer_adapters[i].q_proj, mut g)?
+        peft_merge_opt(mut adapted.layer_adapters[i].k_proj, mut g)?
+        peft_merge_opt(mut adapted.layer_adapters[i].v_proj, mut g)?
+        peft_merge_opt(mut adapted.layer_adapters[i].o_proj, mut g)?
+        peft_merge_opt(mut adapted.layer_adapters[i].ffn_gate_or_fc1, mut g)?
+        peft_merge_opt(mut adapted.layer_adapters[i].ffn_up, mut g)?
+        peft_merge_opt(mut adapted.layer_adapters[i].ffn_down_or_fc2, mut g)?
+    }
+}
+
+/// Automatically freezes all base parameters of `Gpt2Model` and injects trainable LoRA adapters.
+pub fn apply_lora_to_gpt2(
+    mut g: Graph,
+    move model: Gpt2Model,
+    config: LoraConfig,
+    targets: LoraTargetModules,
+    mut rng: std.rand.Rng,
+    rslora: bool = false,
+) -> LoraGpt2Model fails { Error } {
+    peft_freeze_node(mut g, model.wte.weight)?
+    peft_freeze_node(mut g, model.wpe.weight)?
+    peft_freeze_node(mut g, model.ln_f.scale)?
+    peft_freeze_node(mut g, model.ln_f.bias)?
+    if model.lm_head is .Some(head) { peft_freeze_node(mut g, head.weight)? }
+    let trainable: Vec<Node> = []
+    let layer_adapters: Vec<LoraBlockAdapters> = Vec.with_capacity(model.blocks.len())
+    for i in 0..model.blocks.len() {
+        layer_adapters.push(
+            peft_inject_block(mut g, model.blocks[i], config, targets, rslora, mut rng, mut trainable)?,
+        )
+    }
+    LoraGpt2Model { base: move model, layer_adapters, trainable_parameters: trainable }
+}
+
+/// Causal forward pass through a LoRA-adapted `Gpt2Model`.
+pub fn LoraGpt2Model.forward(
+    adapted: LoraGpt2Model,
+    mut g: Graph,
+    token_ids: Node,
+) -> Node fails { Error } {
+    let shape = g.shape(token_ids)?
+    if shape.len() != 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    let tok = adapted.base.wte.forward(mut g, token_ids)?
+    let h = adapted.base.wpe.add_to(mut g, tok, 0)?
+    for i in 0..adapted.base.blocks.len() {
+        h = peft_forward_block_lora(
+            adapted.base.blocks[i], adapted.layer_adapters[i], mut g, h, .Causal, .None,
+        )?
+    }
+    let normed = adapted.base.ln_f.forward(mut g, h)?
+    mdl_project_lm_head(mut g, normed, adapted.base.wte.weight, adapted.base.lm_head)?
+}
+
+// =========================================================================
+// 8. Differentiable Sparse MoE Forward/Backward & Router Z-Loss
+// =========================================================================
+
+/// Differentiable true-sparse token-routed MoE forward/backward pass on `Graph`.
+///
+/// Unlike dense `MoeLayer.forward` (which runs every expert on all `tokens`), this method
+/// routes tokens using `router_probs` read from `plan` (produced by `route_tokens_sparse`) or
+/// computes the routing plan eagerly from `x_values`, then gathers ONLY the routed subset of
+/// tokens per expert via `g.index_select`, runs each active expert exclusively on its routed
+/// tokens, multiplies by differentiable `g.gather` router gate weights, and scatters outputs
+/// back via `g.index_add` — preserving full end-to-end autograd through both expert weights
+/// AND router logits!
+///
+/// Returns `(output, aux_loss, z_loss)`.
+pub fn MoeLayer.forward_sparse_graph(
+    layer: MoeLayer,
+    mut g: Graph,
+    x: Node,
+    plan: SparseRoutingPlan,
+    router_z_loss_coef: f32 = 0.0,
+) -> (Node, Node, Node) fails { Error } {
+    if !router_z_loss_coef.is_finite() || router_z_loss_coef < 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let orig_shape = g.shape(x)?.to_vec()
+    let rank = orig_shape.len()
+    if rank < 2 || orig_shape[rank - 1] != layer.config.dim { fail .IncompatibleShapes }
+    let dim = layer.config.dim
+    let tokens = elements(orig_shape)? / dim
+    if plan.num_tokens != tokens || plan.num_experts != layer.config.num_experts {
+        fail .IncompatibleShapes
+    }
+    let x_flat = if rank == 2 { x } else { g.reshape(x, [tokens, dim])? }
+    let logits = layer.router.forward(mut g, x_flat)?
+    let probs = g.softmax(logits, 1)?
+
+    let z_loss = if router_z_loss_coef > 0.0 {
+        let lse = g.log_sum_exp_axis(logits, 1)?
+        g.mul(g.mean(g.square(lse)?)?, g.scalar(router_z_loss_coef))?
+    } else {
+        g.scalar(0.0)
+    }
+
+    // Differentiable Switch/GShard aux loss + differentiable sparse top-k gate lookup.
+    let (topk_probs, topk_indices) = g.topk(probs, 1, layer.config.top_k, .Largest)?
+    let topk_w = if layer.config.norm_topk_prob
+        && layer.config.top_k > 1
+        && layer.config.top_k < layer.config.num_experts {
+        let denom = g.add(g.sum_axis(topk_probs, 1)?, g.scalar(1.0e-9))?
+        g.div(topk_probs, denom)?
+    } else {
+        topk_probs
+    }
+    let zeros_te = g.constant(Tensor.zeros([tokens, layer.config.num_experts])?)
+    let gates = g.scatter_add(zeros_te, topk_indices, topk_w, 1)?
+    let ones_tk = g.constant(Tensor.ones([tokens, layer.config.top_k])?)
+    let dispatch_mask = g.scatter_add(zeros_te, topk_indices, ones_tk, 1)?
+    let f_e = g.div(g.mean_axis(dispatch_mask, 0)?, g.scalar(layer.config.top_k.to_f32()))?
+    let p_e = g.mean_axis(probs, 0)?
+    let aux_loss = g.mul(
+        g.mul(g.sum(g.mul(f_e, p_e)?)?, g.scalar(layer.config.num_experts.to_f32()))?,
+        g.scalar(layer.config.aux_loss_weight),
+    )?
+
+    // True sparse per-expert execution + differentiable gather/scatter accumulation!
+    let acc = g.constant(Tensor.zeros([tokens, dim])?)
+    for e in 0..layer.config.num_experts {
+        let idxs = plan.expert_token_indices[e].view_of()
+        if idxs.is_empty() { continue }
+        let idx_i64 = Vec.from_fn(idxs.len()) { i => idxs[i].to_i64() }
+        let idx_node = g.index_constant(IndexTensor.from_vec([idxs.len()], move idx_i64)?)?
+        let x_e = g.index_select(x_flat, idx_node, 0)?
+        let y_e = layer.experts[e].forward(mut g, x_e)?
+        let gate_col = g.narrow(gates, 1, e, 1)?
+        let gate_e = g.index_select(gate_col, idx_node, 0)?
+        let weighted = g.mul(y_e, gate_e)?
+        acc = g.index_add(acc, idx_node, weighted, 0)?
+    }
+    let out = if rank == 2 { acc } else { g.reshape(acc, orig_shape)? }
+    (out, aux_loss, z_loss)
+}

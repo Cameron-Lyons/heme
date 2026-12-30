@@ -1,0 +1,641 @@
+/// Next-generation State-Space Models: **Mamba-2 SSD** (Structured State Space Duality, Dao & Gu 2024)
+/// and **RWKV-6 Finch** (data-dependent LoRA token-shift `ddlerp`, dynamic data-dependent decay,
+/// and multi-head matrix-valued WKV state, Peng et al. 2024).
+namespace heme
+
+// =========================================================================
+// 1. Mamba-2 Structured State Space Duality (`Mamba2Config`, `Mamba2Block`)
+// =========================================================================
+
+/// Configuration for `Mamba2Block` (Dao & Gu, 2024).
+@derive(Copy, Show)
+pub struct Mamba2Config {
+    pub d_model: u64
+    pub d_state: u64 = 16
+    pub d_conv: u64 = 4
+    pub expand: u64 = 2
+    pub headdim: u64 = 16
+    pub ngroups: u64 = 1
+    pub chunk_size: u64 = 16
+    pub norm_epsilon: f32 = 1.0e-5
+    pub bias: bool = false
+    pub conv_bias: bool = true
+}
+
+/// Recurrent per-layer state for single-token autoregressive `Mamba2Block.step`.
+@derive(Copy)
+pub struct Mamba2State {
+    pub conv_state: Node
+    /// Multi-head matrix state `[B, nheads, headdim, d_state]`.
+    pub ssm_state: Node
+}
+
+/// Mamba-2 SSD block projecting `[z, x, B, C, dt]` in parallel, running causal depthwise
+/// Conv1d on `[x, B, C]`, evaluating Structured State-Space Duality (SSD) with scalar per-head
+/// decay `a_t = exp(dt_t * A_h)`, gated RMSNorm (`norm(y * silu(z))`), and output projection.
+pub struct Mamba2Block {
+    pub in_proj: Linear
+    pub conv1d: Conv1d
+    pub dt_bias: Node
+    pub a_log: Node
+    pub d_skip: Node
+    pub norm: RMSNorm
+    pub out_proj: Linear
+    pub d_model: u64
+    pub d_inner: u64
+    pub d_state: u64
+    pub d_conv: u64
+    pub nheads: u64
+    pub headdim: u64
+    pub ngroups: u64
+    pub chunk_size: u64
+}
+
+priv fn ssm2_validate_mamba2_config(c: Mamba2Config) -> (u64, u64) fails { Error } {
+    if c.d_model == 0
+        || c.d_state == 0
+        || c.d_conv == 0
+        || c.expand == 0
+        || c.headdim == 0
+        || c.ngroups == 0
+        || c.chunk_size == 0
+        || !c.norm_epsilon.is_finite()
+        || c.norm_epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let d_inner = c.d_model * c.expand
+    if d_inner % c.headdim != 0 { fail .InvalidHyperparameter }
+    let nheads = d_inner / c.headdim
+    if nheads % c.ngroups != 0 { fail .InvalidHyperparameter }
+    (d_inner, nheads)
+}
+
+/// Constructs a `Mamba2Block` on `g`.
+pub fn Mamba2Block.new(
+    mut g: Graph,
+    config: Mamba2Config,
+    mut rng: std.rand.Rng,
+) -> Mamba2Block fails { Error } {
+    let (d_inner, nheads) = ssm2_validate_mamba2_config(config)?
+    let xbc_dim = d_inner + 2 * config.ngroups * config.d_state
+    let proj_dim = d_inner + xbc_dim + nheads
+    let in_proj = ssm_make_linear(mut g, config.d_model, proj_dim, config.bias, mut rng)?
+    let conv1d = Conv1d.new_with(
+        mut g,
+        xbc_dim,
+        xbc_dim,
+        config.d_conv,
+        Conv1dOptions {
+            stride: 1,
+            padding: config.d_conv - 1,
+            dilation: 1,
+            groups: xbc_dim,
+            bias: config.conv_bias,
+        },
+        mut rng,
+    )?
+    let dt_bias = g.parameter(ssm_init_dt_bias(nheads, 0.001, 0.1, mut rng)?)
+    let a_vals = Vec.from_fn(nheads) { h => ((h + 1).to_f64()).ln().to_f32() }
+    let a_log = g.parameter(Tensor.from_vec([nheads], move a_vals)?)
+    let d_skip = g.parameter(Tensor.ones([nheads])?)
+    let norm = RMSNorm.new(mut g, d_inner, config.norm_epsilon)?
+    let out_proj = ssm_make_linear(mut g, d_inner, config.d_model, config.bias, mut rng)?
+    Mamba2Block {
+        in_proj,
+        conv1d,
+        dt_bias,
+        a_log,
+        d_skip,
+        norm,
+        out_proj,
+        d_model: config.d_model,
+        d_inner,
+        d_state: config.d_state,
+        d_conv: config.d_conv,
+        nheads,
+        headdim: config.headdim,
+        ngroups: config.ngroups,
+        chunk_size: config.chunk_size,
+    }
+}
+
+/// Returns all learnable parameters of `Mamba2Block`.
+pub fn Mamba2Block.parameters(blk: Mamba2Block) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for p in blk.in_proj.parameters() { out.push(p) }
+    out.push(blk.conv1d.weight)
+    if blk.conv1d.has_bias { out.push(blk.conv1d.bias) }
+    out.push(blk.dt_bias)
+    out.push(blk.a_log)
+    out.push(blk.d_skip)
+    out.push(blk.norm.scale)
+    for p in blk.out_proj.parameters() { out.push(p) }
+    out
+}
+
+/// Allocates zero-initialized `Mamba2State` for `batch` sequences.
+pub fn Mamba2Block.init_state(blk: Mamba2Block, mut g: Graph, batch: u64) -> Mamba2State fails { Error } {
+    if batch == 0 { fail .EmptyAxis(0) }
+    let xbc_dim = blk.d_inner + 2 * blk.ngroups * blk.d_state
+    Mamba2State {
+        conv_state: g.constant(Tensor.zeros([batch, blk.d_conv, xbc_dim])?),
+        ssm_state: g.constant(Tensor.zeros([batch, blk.nheads, blk.headdim, blk.d_state])?),
+    }
+}
+
+/// Chunked Structured State-Space Duality (SSD) kernel over:
+/// - `x: [B, L, H, P]` (already scaled by `dt`)
+/// - `a: [B, L, H]` (negative log-decay per step: `dt * (-exp(a_log))`)
+/// - `b: [B, L, H, N]`, `c: [B, L, H, N]`
+///
+/// Computes exact intra-chunk 1-semiseparable attention `Y_diag = (L_mask * (C B^T)) X` and
+/// inter-chunk state propagation `h_c = exp(sum a) h_{c-1} + sum_s exp(a_{end} - a_s) B_s X_s`,
+/// matching single-step recurrence to floating-point precision while running as batched matmuls!
+pub fn mamba2_ssd_chunked(
+    mut g: Graph,
+    x: Node,
+    a: Node,
+    b: Node,
+    c: Node,
+    chunk_size: u64,
+) -> (Node, Node) fails { Error } {
+    if chunk_size == 0 { fail .InvalidHyperparameter }
+    let xs = g.shape(x)?.to_vec()
+    let as_ = g.shape(a)?.to_vec()
+    let bs = g.shape(b)?.to_vec()
+    let cs = g.shape(c)?.to_vec()
+    if xs.len() != 4 || as_.len() != 3 || bs.len() != 4 || cs.len() != 4 { fail .IncompatibleShapes }
+    let batch = xs[0]
+    let seq_len = xs[1]
+    let nheads = xs[2]
+    let headdim = xs[3]
+    let d_state = bs[3]
+    if as_[0] != batch || as_[1] != seq_len || as_[2] != nheads
+        || bs[0] != batch || bs[1] != seq_len || bs[2] != nheads
+        || cs[0] != batch || cs[1] != seq_len || cs[2] != nheads || cs[3] != d_state {
+        fail .IncompatibleShapes
+    }
+
+    let h_state = g.constant(Tensor.zeros([batch, nheads, headdim, d_state])?)
+    let y_chunks: Vec<Node> = []
+    let pos: u64 = 0
+    while pos < seq_len {
+        let clen = if pos + chunk_size <= seq_len { chunk_size } else { seq_len - pos }
+        // Permute chunk to [B, H, clen, *]
+        let x_c = g.permute(g.narrow(x, 1, pos, clen)?, [0, 2, 1, 3])?
+        let b_c = g.permute(g.narrow(b, 1, pos, clen)?, [0, 2, 1, 3])?
+        let c_c = g.permute(g.narrow(c, 1, pos, clen)?, [0, 2, 1, 3])?
+        let a_c = g.permute(g.narrow(a, 1, pos, clen)?, [0, 2, 1])?
+
+        // Cumulative sum `A_cs[t] = sum_{s <= t} a_c[s]` via lower-triangular matmul.
+        let tri_vals = Vec.filled(clen * clen, 0.0f32)
+        for r in 0..clen {
+            for col in 0..(r + 1) { tri_vals[r * clen + col] = 1.0 }
+        }
+        let lower_ones = g.constant(Tensor.from_vec([clen, clen], move tri_vals)?)
+        let a_cs = g.squeeze(g.matmul(lower_ones, g.unsqueeze(a_c, 3)?)?, 3)?
+
+        // 1-semiseparable decay matrix `L[t, s] = exp(A_cs[t] - A_cs[s])` for `s <= t`, else 0.
+        let diff = g.sub(g.unsqueeze(a_cs, 3)?, g.unsqueeze(a_cs, 2)?)?
+        let mask_vals = Vec.filled(clen * clen, 0.0f32)
+        for r in 0..clen {
+            for col in 0..(r + 1) { mask_vals[r * clen + col] = 1.0 }
+        }
+        let mask_t = g.constant(Tensor.from_vec([1, 1, clen, clen], move mask_vals)?)
+        let safe_diff = g.mul(diff, mask_t)?
+        let l_mat = g.mul(g.exp(safe_diff)?, mask_t)?
+
+        // 1. Intra-chunk quadratic SSD matmul: `(L * (C B^T)) X`.
+        let cb = g.matmul(c_c, g.transpose(b_c)?)?
+        let y_diag = g.matmul(g.mul(l_mat, cb)?, x_c)?
+
+        // 2. Inter-chunk off-diagonal contribution from incoming `h_state`:
+        // `Y_off[t] = exp(A_cs[t]) * (C_c[t] @ h_state^T)` -> `[B, H, clen, P]`.
+        let decay_from_start = g.unsqueeze(g.exp(a_cs)?, 3)?
+        let c_h = g.matmul(c_c, g.transpose(h_state)?)?
+        let y_off = g.mul(decay_from_start, c_h)?
+        let y_c = g.permute(g.add(y_diag, y_off)?, [0, 2, 1, 3])?
+        y_chunks.push(y_c)
+
+        // 3. Update `h_state` at end of chunk:
+        // `h_next = exp(A_cs[last]) * h_state + X_c^T @ (exp(A_cs[last] - A_cs) * B_c)`.
+        let a_last = g.narrow(a_cs, 2, clen - 1, 1)?
+        let decay_chunk = g.unsqueeze(g.exp(a_last)?, 3)?
+        let decay_to_end = g.unsqueeze(g.exp(g.sub(a_last, a_cs)?)?, 3)?
+        let b_decayed = g.mul(b_c, decay_to_end)?
+        let h_update = g.matmul(g.transpose(x_c)?, b_decayed)?
+        h_state = g.add(g.mul(decay_chunk, h_state)?, h_update)?
+
+        pos += clen
+    }
+    let y_full = if y_chunks.len() == 1 { y_chunks[0] } else { g.concat(y_chunks, 1)? }
+    (y_full, h_state)
+}
+
+/// Sequence forward pass `[B, L, d_model] -> [B, L, d_model]` using chunked SSD matmul duality.
+pub fn Mamba2Block.forward(blk: Mamba2Block, mut g: Graph, x: Node) -> Node fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() != 3 || xs[2] != blk.d_model { fail .IncompatibleShapes }
+    let batch = xs[0]
+    let seq_len = xs[1]
+    let ng_n = blk.ngroups * blk.d_state
+    let xbc_dim = blk.d_inner + 2 * ng_n
+
+    let zxbcdt = blk.in_proj.forward(mut g, x)?
+    let z = g.narrow(zxbcdt, 2, 0, blk.d_inner)?
+    let xbc_in = g.narrow(zxbcdt, 2, blk.d_inner, xbc_dim)?
+    let dt_raw = g.narrow(zxbcdt, 2, blk.d_inner + xbc_dim, blk.nheads)?
+
+    let conv_full = blk.conv1d.forward(mut g, xbc_in)?
+    let xbc = g.silu(g.narrow(conv_full, 1, 0, seq_len)?)?
+    let x_raw = g.narrow(xbc, 2, 0, blk.d_inner)?
+    let b_raw = g.narrow(xbc, 2, blk.d_inner, ng_n)?
+    let c_raw = g.narrow(xbc, 2, blk.d_inner + ng_n, ng_n)?
+
+    let dt = g.softplus(g.add(dt_raw, blk.dt_bias)?)?
+    let a_neg = g.neg(g.exp(blk.a_log)?)?
+    let a_dt = g.mul(dt, a_neg)?
+
+    let x_heads = g.reshape(x_raw, [batch, seq_len, blk.nheads, blk.headdim])?
+    let x_dt = g.mul(x_heads, g.unsqueeze(dt, 3)?)?
+    let repeats = blk.nheads / blk.ngroups
+    let b_g = g.reshape(b_raw, [batch, seq_len, blk.ngroups, blk.d_state])?
+    let c_g = g.reshape(c_raw, [batch, seq_len, blk.ngroups, blk.d_state])?
+    let b_h = if repeats == 1 { b_g } else { g.repeat_interleave(b_g, repeats, 2)? }
+    let c_h = if repeats == 1 { c_g } else { g.repeat_interleave(c_g, repeats, 2)? }
+
+    let (y_ssm, _) = mamba2_ssd_chunked(mut g, x_dt, a_dt, b_h, c_h, blk.chunk_size)?
+    let d_exp = g.reshape(blk.d_skip, [1, 1, blk.nheads, 1])?
+    let y_skip = g.add(y_ssm, g.mul(x_heads, d_exp)?)?
+    let y_flat = g.reshape(y_skip, [batch, seq_len, blk.d_inner])?
+    let y_gated_in = g.mul(y_flat, g.silu(z)?)?
+    let gated = blk.norm.forward(mut g, y_gated_in)?
+    blk.out_proj.forward(mut g, gated)?
+}
+
+/// Single-token recurrent Mamba-2 SSD step `[B, d_model] -> ([B, d_model], Mamba2State)`.
+pub fn Mamba2Block.step(
+    blk: Mamba2Block,
+    mut g: Graph,
+    x_t: Node,
+    state: Mamba2State,
+) -> (Node, Mamba2State) fails { Error } {
+    let xs = g.shape(x_t)?.to_vec()
+    if xs.len() != 2 || xs[1] != blk.d_model { fail .IncompatibleShapes }
+    let batch = xs[0]
+    let ng_n = blk.ngroups * blk.d_state
+    let xbc_dim = blk.d_inner + 2 * ng_n
+
+    let zxbcdt = blk.in_proj.forward(mut g, x_t)?
+    let z = g.narrow(zxbcdt, 1, 0, blk.d_inner)?
+    let xbc_cur = g.narrow(zxbcdt, 1, blk.d_inner, xbc_dim)?
+    let dt_raw = g.narrow(zxbcdt, 1, blk.d_inner + xbc_dim, blk.nheads)?
+
+    let slot = g.unsqueeze(xbc_cur, 1)?
+    let next_conv = if blk.d_conv == 1 {
+        slot
+    } else {
+        g.concat([g.narrow(state.conv_state, 1, 1, blk.d_conv - 1)?, slot], 1)?
+    }
+    let w_conv = g.reshape(blk.conv1d.weight, [1, blk.d_conv, xbc_dim])?
+    let c_raw_sum = g.squeeze(g.sum_axis(g.mul(next_conv, w_conv)?, 1)?, 1)?
+    let c_val = if blk.conv1d.has_bias { g.add(c_raw_sum, blk.conv1d.bias)? } else { c_raw_sum }
+    let xbc = g.silu(c_val)?
+
+    let x_raw = g.narrow(xbc, 1, 0, blk.d_inner)?
+    let b_raw = g.narrow(xbc, 1, blk.d_inner, ng_n)?
+    let c_raw = g.narrow(xbc, 1, blk.d_inner + ng_n, ng_n)?
+
+    let dt = g.softplus(g.add(dt_raw, blk.dt_bias)?)?
+    let da = g.exp(g.mul(dt, g.neg(g.exp(blk.a_log)?)?)?)?
+    let x_h = g.reshape(x_raw, [batch, blk.nheads, blk.headdim])?
+    let repeats = blk.nheads / blk.ngroups
+    let b_g = g.reshape(b_raw, [batch, blk.ngroups, blk.d_state])?
+    let c_g = g.reshape(c_raw, [batch, blk.ngroups, blk.d_state])?
+    let b_h = if repeats == 1 { b_g } else { g.repeat_interleave(b_g, repeats, 1)? }
+    let c_h = if repeats == 1 { c_g } else { g.repeat_interleave(c_g, repeats, 1)? }
+
+    let x_dt = g.mul(x_h, g.unsqueeze(dt, 2)?)?
+    let d_bx = g.matmul(g.unsqueeze(x_dt, 3)?, g.unsqueeze(b_h, 2)?)?
+    let next_ssm = g.add(g.mul(g.reshape(da, [batch, blk.nheads, 1, 1])?, state.ssm_state)?, d_bx)?
+    let y_ssm = g.squeeze(g.matmul(next_ssm, g.unsqueeze(c_h, 3)?)?, 3)?
+    let y_skip = g.add(y_ssm, g.mul(x_h, g.reshape(blk.d_skip, [1, blk.nheads, 1])?)?)?
+    let y_flat = g.reshape(y_skip, [batch, blk.d_inner])?
+    let y_gated_in = g.mul(y_flat, g.silu(z)?)?
+    let gated = blk.norm.forward(mut g, y_gated_in)?
+    let out_t = blk.out_proj.forward(mut g, gated)?
+    (out_t, Mamba2State { conv_state: next_conv, ssm_state: next_ssm })
+}
+
+// =========================================================================
+// 2. RWKV-6 Finch (`Rwkv6Config`, `Rwkv6State`, `Rwkv6Block`)
+// =========================================================================
+
+/// Configuration for `Rwkv6Block` (Finch architecture: data-dependent LoRA `ddlerp`,
+/// dynamic data-dependent decay `w_t = exp(-exp(w_0 + lora(x)))`, and multi-head matrix WKV state).
+@derive(Copy, Show)
+pub struct Rwkv6Config {
+    pub dim: u64
+    pub num_heads: u64
+    pub ffn_dim: u64
+    pub lora_rank: u64 = 16
+    pub decay_lora_rank: u64 = 16
+    pub norm_epsilon: f32 = 1.0e-5
+}
+
+/// Recurrent per-layer state for `Rwkv6Block.step` and `Rwkv6Block.forward_with_state`.
+@derive(Copy)
+pub struct Rwkv6State {
+    pub tm_prev_x: Node
+    /// Multi-head matrix-valued WKV state `[B, H, head_dim, head_dim]`.
+    pub wkv_state: Node
+    pub cm_prev_x: Node
+}
+
+/// RWKV-6 Finch block combining data-dependent LoRA token-shift mixing (`ddlerp`),
+/// dynamic data-dependent decay `w_t`, multi-head matrix WKV recurrence with `GroupNorm`,
+/// SiLU gating, and squared-ReLU Channel-Mixing.
+pub struct Rwkv6Block {
+    pub ln1: LayerNorm
+    pub time_maa_x: Node
+    pub time_maa_w: Node
+    pub time_maa_k: Node
+    pub time_maa_v: Node
+    pub time_maa_r: Node
+    pub time_maa_g: Node
+    pub time_maa_w1: Linear
+    pub time_maa_w2: Linear
+    pub time_decay: Node
+    pub time_decay_w1: Linear
+    pub time_decay_w2: Linear
+    pub time_faaaa: Node
+    pub tm_receptance: Linear
+    pub tm_key: Linear
+    pub tm_value: Linear
+    pub tm_gate: Linear
+    pub tm_output: Linear
+    pub ln_x: GroupNorm
+    pub ln2: LayerNorm
+    pub chan_mix_k: Node
+    pub chan_mix_r: Node
+    pub cm_key: Linear
+    pub cm_value: Linear
+    pub cm_receptance: Linear
+    pub dim: u64
+    pub num_heads: u64
+    pub head_dim: u64
+    pub ffn_dim: u64
+}
+
+/// Constructs an `Rwkv6Block` on `g`.
+pub fn Rwkv6Block.new(
+    mut g: Graph,
+    config: Rwkv6Config,
+    mut rng: std.rand.Rng,
+) -> Rwkv6Block fails { Error } {
+    if config.dim == 0
+        || config.num_heads == 0
+        || config.dim % config.num_heads != 0
+        || config.ffn_dim == 0
+        || config.lora_rank == 0
+        || config.decay_lora_rank == 0
+        || !config.norm_epsilon.is_finite()
+        || config.norm_epsilon <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let dim = config.dim
+    let head_dim = dim / config.num_heads
+    let ln1 = LayerNorm.new(mut g, dim, config.norm_epsilon)?
+    let time_maa_x = g.parameter(ssm_rwkv_mix_init(dim, 1.0)?)
+    let time_maa_w = g.parameter(ssm_rwkv_mix_init(dim, 0.5)?)
+    let time_maa_k = g.parameter(ssm_rwkv_mix_init(dim, 1.0)?)
+    let time_maa_v = g.parameter(ssm_rwkv_mix_init(dim, 0.5)?)
+    let time_maa_r = g.parameter(ssm_rwkv_mix_init(dim, 0.5)?)
+    let time_maa_g = g.parameter(ssm_rwkv_mix_init(dim, 0.5)?)
+    let time_maa_w1 = Linear.new_no_bias(mut g, dim, 5 * config.lora_rank, mut rng)?
+    let time_maa_w2 = Linear.new_no_bias(mut g, 5 * config.lora_rank, 5 * dim, mut rng)?
+    let time_decay = g.parameter(ssm_rwkv_decay_init(dim)?)
+    let time_decay_w1 = Linear.new_no_bias(mut g, dim, config.decay_lora_rank, mut rng)?
+    let time_decay_w2 = Linear.new(mut g, config.decay_lora_rank, dim, mut rng)?
+    let time_faaaa = g.parameter(Tensor.full([config.num_heads, head_dim], 0.1)?)
+    let tm_receptance = Linear.new_no_bias(mut g, dim, dim, mut rng)?
+    let tm_key = Linear.new_no_bias(mut g, dim, dim, mut rng)?
+    let tm_value = Linear.new_no_bias(mut g, dim, dim, mut rng)?
+    let tm_gate = Linear.new_no_bias(mut g, dim, dim, mut rng)?
+    let tm_output = Linear.new_no_bias(mut g, dim, dim, mut rng)?
+    let ln_x = GroupNorm.new(mut g, config.num_heads, dim, config.norm_epsilon)?
+
+    let ln2 = LayerNorm.new(mut g, dim, config.norm_epsilon)?
+    let chan_mix_k = g.parameter(ssm_rwkv_mix_init(dim, 1.0)?)
+    let chan_mix_r = g.parameter(ssm_rwkv_mix_init(dim, 1.0)?)
+    let cm_key = Linear.new_no_bias(mut g, dim, config.ffn_dim, mut rng)?
+    let cm_value = Linear.new_no_bias(mut g, config.ffn_dim, dim, mut rng)?
+    let cm_receptance = Linear.new_no_bias(mut g, dim, dim, mut rng)?
+
+    Rwkv6Block {
+        ln1,
+        time_maa_x,
+        time_maa_w,
+        time_maa_k,
+        time_maa_v,
+        time_maa_r,
+        time_maa_g,
+        time_maa_w1,
+        time_maa_w2,
+        time_decay,
+        time_decay_w1,
+        time_decay_w2,
+        time_faaaa,
+        tm_receptance,
+        tm_key,
+        tm_value,
+        tm_gate,
+        tm_output,
+        ln_x,
+        ln2,
+        chan_mix_k,
+        chan_mix_r,
+        cm_key,
+        cm_value,
+        cm_receptance,
+        dim,
+        num_heads: config.num_heads,
+        head_dim,
+        ffn_dim: config.ffn_dim,
+    }
+}
+
+/// Allocates zero-initialized `Rwkv6State` for `batch` sequences.
+pub fn Rwkv6Block.init_state(blk: Rwkv6Block, mut g: Graph, batch: u64) -> Rwkv6State fails { Error } {
+    if batch == 0 { fail .EmptyAxis(0) }
+    Rwkv6State {
+        tm_prev_x: g.constant(Tensor.zeros([batch, blk.dim])?),
+        wkv_state: g.constant(Tensor.zeros([batch, blk.num_heads, blk.head_dim, blk.head_dim])?),
+        cm_prev_x: g.constant(Tensor.zeros([batch, blk.dim])?),
+    }
+}
+
+/// Returns all learnable parameters of `Rwkv6Block`.
+pub fn Rwkv6Block.parameters(blk: Rwkv6Block) -> Vec<Node> {
+    let out: Vec<Node> = [
+        blk.ln1.scale,
+        blk.ln1.bias,
+        blk.time_maa_x,
+        blk.time_maa_w,
+        blk.time_maa_k,
+        blk.time_maa_v,
+        blk.time_maa_r,
+        blk.time_maa_g,
+        blk.time_maa_w1.weight,
+        blk.time_maa_w2.weight,
+        blk.time_decay,
+        blk.time_decay_w1.weight,
+        blk.time_decay_w2.weight,
+        blk.time_decay_w2.bias,
+        blk.time_faaaa,
+        blk.tm_receptance.weight,
+        blk.tm_key.weight,
+        blk.tm_value.weight,
+        blk.tm_gate.weight,
+        blk.tm_output.weight,
+        blk.ln_x.scale,
+        blk.ln_x.bias,
+        blk.ln2.scale,
+        blk.ln2.bias,
+        blk.chan_mix_k,
+        blk.chan_mix_r,
+        blk.cm_key.weight,
+        blk.cm_value.weight,
+        blk.cm_receptance.weight,
+    ]
+    out
+}
+
+priv fn ssm2_rwkv6_ddlerp_5(
+    blk: Rwkv6Block,
+    mut g: Graph,
+    x: Node,
+    xx: Node,
+) -> (Node, Node, Node, Node, Node) fails { Error } {
+    let xxx = g.add(x, g.mul(xx, blk.time_maa_x)?)?
+    let lora_h = g.tanh(blk.time_maa_w1.forward(mut g, xxx)?)?
+    let deltas = blk.time_maa_w2.forward(mut g, lora_h)?
+    let last = g.shape(x)?.len() - 1
+    let d_w = g.narrow(deltas, last, 0, blk.dim)?
+    let d_k = g.narrow(deltas, last, blk.dim, blk.dim)?
+    let d_v = g.narrow(deltas, last, 2 * blk.dim, blk.dim)?
+    let d_r = g.narrow(deltas, last, 3 * blk.dim, blk.dim)?
+    let d_g = g.narrow(deltas, last, 4 * blk.dim, blk.dim)?
+
+    let xw = g.add(x, g.mul(xx, g.add(blk.time_maa_w, d_w)?)?)?
+    let xk = g.add(x, g.mul(xx, g.add(blk.time_maa_k, d_k)?)?)?
+    let xv = g.add(x, g.mul(xx, g.add(blk.time_maa_v, d_v)?)?)?
+    let xr = g.add(x, g.mul(xx, g.add(blk.time_maa_r, d_r)?)?)?
+    let xg = g.add(x, g.mul(xx, g.add(blk.time_maa_g, d_g)?)?)?
+    (xw, xk, xv, xr, xg)
+}
+
+priv fn ssm2_rwkv6_wkv_step(
+    mut g: Graph,
+    r_t: Node,
+    k_t: Node,
+    v_t: Node,
+    w_t: Node,
+    u_bonus: Node,
+    state: Node,
+) -> (Node, Node) fails { Error } {
+    // r_t, k_t, v_t, w_t: [B, H, D]; state: [B, H, D, D]; u_bonus: [1, H, D, 1].
+    let kv = g.matmul(g.unsqueeze(k_t, 3)?, g.unsqueeze(v_t, 2)?)?
+    let state_with_u = g.add(state, g.mul(u_bonus, kv)?)?
+    let y_t = g.squeeze(g.matmul(g.unsqueeze(r_t, 2)?, state_with_u)?, 2)?
+    let next_state = g.add(g.mul(g.unsqueeze(w_t, 3)?, state)?, kv)?
+    (y_t, next_state)
+}
+
+/// Sequence forward pass `[B, L, dim] -> ([B, L, dim], Rwkv6State)`.
+pub fn Rwkv6Block.forward_with_state(
+    blk: Rwkv6Block,
+    mut g: Graph,
+    x: Node,
+    state: Rwkv6State,
+) -> (Node, Rwkv6State) fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() != 3 || xs[2] != blk.dim { fail .IncompatibleShapes }
+    let batch = xs[0]
+    let seq_len = xs[1]
+
+    let h1 = blk.ln1.forward(mut g, x)?
+    let (h1_prev, next_tm_prev) = ssm_shift_sequence(mut g, h1, state.tm_prev_x, seq_len)?
+    let xx = g.sub(h1_prev, h1)?
+    let (xw, xk, xv, xr, xg) = ssm2_rwkv6_ddlerp_5(blk, mut g, h1, xx)?
+
+    let r = g.reshape(blk.tm_receptance.forward(mut g, xr)?, [batch, seq_len, blk.num_heads, blk.head_dim])?
+    let k = g.reshape(blk.tm_key.forward(mut g, xk)?, [batch, seq_len, blk.num_heads, blk.head_dim])?
+    let v = g.reshape(blk.tm_value.forward(mut g, xv)?, [batch, seq_len, blk.num_heads, blk.head_dim])?
+    let gate = g.silu(blk.tm_gate.forward(mut g, xg)?)?
+
+    // Data-dependent decay `w = exp(-exp(time_decay + w2(tanh(w1(xw)))))`.
+    let w1_out = blk.time_decay_w1.forward(mut g, xw)?
+    let w1_act = g.tanh(w1_out)?
+    let w2_out = blk.time_decay_w2.forward(mut g, w1_act)?
+    let w_raw = g.add(blk.time_decay, w2_out)?
+    let w_decay = g.reshape(
+        g.exp(g.neg(g.exp(g.clamp(w_raw, -10.0, 4.0)?)?)?)?,
+        [batch, seq_len, blk.num_heads, blk.head_dim],
+    )?
+    let u_bonus = g.reshape(blk.time_faaaa, [1, blk.num_heads, blk.head_dim, 1])?
+
+    let cur_s = state.wkv_state
+    let ys: Vec<Node> = Vec.with_capacity(seq_len)
+    for t in 0..seq_len {
+        let r_t = g.squeeze(g.narrow(r, 1, t, 1)?, 1)?
+        let k_t = g.squeeze(g.narrow(k, 1, t, 1)?, 1)?
+        let v_t = g.squeeze(g.narrow(v, 1, t, 1)?, 1)?
+        let w_t = g.squeeze(g.narrow(w_decay, 1, t, 1)?, 1)?
+        let (y_t, next_s) = ssm2_rwkv6_wkv_step(mut g, r_t, k_t, v_t, w_t, u_bonus, cur_s)?
+        cur_s = next_s
+        ys.push(g.reshape(y_t, [batch, blk.dim])?)
+    }
+    let y_seq = g.stack(ys, 1)?
+    let y_4d = g.reshape(y_seq, [batch * seq_len, 1, 1, blk.dim])?
+    let y_gn_4d = blk.ln_x.forward(mut g, y_4d)?
+    let y_gn = g.reshape(y_gn_4d, [batch, seq_len, blk.dim])?
+    let y_mul = g.mul(y_gn, gate)?
+    let tm_out = blk.tm_output.forward(mut g, y_mul)?
+    let x1 = g.add(x, tm_out)?
+
+    // Channel-Mixing sublayer.
+    let h2 = blk.ln2.forward(mut g, x1)?
+    let (h2_prev, next_cm_prev) = ssm_shift_sequence(mut g, h2, state.cm_prev_x, seq_len)?
+    let xk2 = ssm_token_mix(mut g, h2, h2_prev, blk.chan_mix_k)?
+    let xr2 = ssm_token_mix(mut g, h2, h2_prev, blk.chan_mix_r)?
+    let k2 = g.square(g.relu(blk.cm_key.forward(mut g, xk2)?)?)?
+    let kv2 = blk.cm_value.forward(mut g, k2)?
+    let r2 = g.sigmoid(blk.cm_receptance.forward(mut g, xr2)?)?
+    let out = g.add(x1, g.mul(r2, kv2)?)?
+
+    (out, Rwkv6State { tm_prev_x: next_tm_prev, wkv_state: cur_s, cm_prev_x: next_cm_prev })
+}
+
+/// Sequence forward pass `[B, L, dim] -> [B, L, dim]` starting from zero initial state.
+pub fn Rwkv6Block.forward(blk: Rwkv6Block, mut g: Graph, x: Node) -> Node fails { Error } {
+    let xs = g.shape(x)?.to_vec()
+    if xs.len() != 3 || xs[2] != blk.dim { fail .IncompatibleShapes }
+    let init = blk.init_state(mut g, xs[0])?
+    let (out, _) = blk.forward_with_state(mut g, x, init)?
+    out
+}
+
+/// Single-token recurrent RWKV-6 step `[B, dim] -> ([B, dim], Rwkv6State)`.
+pub fn Rwkv6Block.step(
+    blk: Rwkv6Block,
+    mut g: Graph,
+    x_t: Node,
+    state: Rwkv6State,
+) -> (Node, Rwkv6State) fails { Error } {
+    let xs = g.shape(x_t)?.to_vec()
+    if xs.len() != 2 || xs[1] != blk.dim { fail .IncompatibleShapes }
+    let x_3d = g.unsqueeze(x_t, 1)?
+    let (out_3d, next_state) = blk.forward_with_state(mut g, x_3d, state)?
+    (g.squeeze(out_3d, 1)?, next_state)
+}

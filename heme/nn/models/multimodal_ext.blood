@@ -1,0 +1,197 @@
+/// Generative Vision-Language Model (`LlavaConfig`, `LlavaModel`): ViT vision encoder +
+/// 2-layer GELU MLP multimodal projector + `LlamaModel` causal language backbone.
+namespace heme
+
+/// Configuration for a generative LLaVA-style Vision-Language Model (`LlavaModel`).
+@derive(Show)
+pub struct LlavaConfig {
+    pub vision: ViTConfig
+    pub llm: LlamaConfig
+    /// Whether to drop the leading `[CLS]` token from vision encoder patch features (LLaVA-1.5 default).
+    pub drop_cls_token: bool = true
+    /// Optional hidden width of the 2-layer multimodal projector (defaults to `llm.dim`).
+    pub projector_hidden_dim: Option<u64> = .None
+}
+
+/// Generative Vision-Language Model fusing NHWC image patches through a `VisionTransformer`
+/// encoder and 2-layer GELU MLP projector into a `LlamaModel` causal decoder.
+pub struct LlavaModel {
+    pub vision_encoder: VisionTransformer
+    pub mm_projector_fc1: Linear
+    pub mm_projector_fc2: Linear
+    pub llm: LlamaModel
+    pub drop_cls_token: bool
+    pub num_image_tokens: u64
+    pub config: LlavaConfig
+}
+
+/// Constructs a `LlavaModel` on `g`.
+pub fn LlavaModel.new(
+    mut g: Graph,
+    config: LlavaConfig,
+    mut rng: std.rand.Rng,
+) -> LlavaModel fails { Error } {
+    let vision_encoder = VisionTransformer.new(mut g, config.vision, mut rng)?
+    let proj_hidden = match config.projector_hidden_dim {
+        .Some(d) => {
+            if d == 0 { fail .InvalidHyperparameter }
+            d
+        }
+        .None => config.llm.dim
+    }
+    let mm_projector_fc1 = Linear.new(mut g, config.vision.dim, proj_hidden, mut rng)?
+    let mm_projector_fc2 = Linear.new(mut g, proj_hidden, config.llm.dim, mut rng)?
+    let llm = LlamaModel.new(mut g, config.llm, mut rng)?
+    let num_image_tokens = if config.drop_cls_token {
+        vision_encoder.num_patches
+    } else {
+        vision_encoder.num_patches + 1
+    }
+    LlavaModel {
+        vision_encoder,
+        mm_projector_fc1,
+        mm_projector_fc2,
+        llm,
+        drop_cls_token: config.drop_cls_token,
+        num_image_tokens,
+        config: config.clone(),
+    }
+}
+
+/// Returns all learnable parameters across vision encoder, multimodal projector, and LLM.
+pub fn LlavaModel.parameters(model: LlavaModel) -> Vec<Node> {
+    let out: Vec<Node> = [
+        model.vision_encoder.patch_embed.weight,
+        model.vision_encoder.cls_token,
+        model.vision_encoder.pos_embed,
+    ]
+    if model.vision_encoder.patch_embed.has_bias {
+        out.push(model.vision_encoder.patch_embed.bias)
+    }
+    for blk in model.vision_encoder.blocks {
+        for p in blk.parameters() { out.push(p) }
+    }
+    out.push(model.vision_encoder.norm.scale)
+    out.push(model.vision_encoder.norm.bias)
+    for p in model.mm_projector_fc1.parameters() { out.push(p) }
+    for p in model.mm_projector_fc2.parameters() { out.push(p) }
+    out.push(model.llm.embed_tokens.weight)
+    for blk in model.llm.layers {
+        for p in blk.parameters() { out.push(p) }
+    }
+    out.push(model.llm.norm.scale)
+    if model.llm.lm_head is .Some(head) { out.push(head.weight) }
+    out
+}
+
+/// Returns only the trainable multimodal projector parameters (for Stage-1 LLaVA alignment).
+pub fn LlavaModel.projector_parameters(model: LlavaModel) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for p in model.mm_projector_fc1.parameters() { out.push(p) }
+    for p in model.mm_projector_fc2.parameters() { out.push(p) }
+    out
+}
+
+/// Encodes NHWC `[B, H, W, C]` images into projected LLM token embeddings `[B, num_image_tokens, llm.dim]`.
+pub fn LlavaModel.encode_image_tokens(
+    model: LlavaModel,
+    mut g: Graph,
+    images: Node,
+) -> Node fails { Error } {
+    let xs = g.shape(images)?.to_vec()
+    let vc = model.vision_encoder.config
+    if xs.len() != 4 || xs[1] != vc.image_height || xs[2] != vc.image_width || xs[3] != vc.in_channels {
+        fail .IncompatibleShapes
+    }
+    let batch = xs[0]
+    let patches = g.reshape(
+        model.vision_encoder.patch_embed.forward(mut g, images)?,
+        [batch, model.vision_encoder.num_patches, vc.dim],
+    )?
+    let cls = g.broadcast_to(model.vision_encoder.cls_token, [batch, 1, vc.dim])?
+    let h = g.add(g.concat([cls, patches], 1)?, model.vision_encoder.pos_embed)?
+    for blk in model.vision_encoder.blocks {
+        h = blk.forward(mut g, h, .Full)?
+    }
+    let normed = model.vision_encoder.norm.forward(mut g, h)?
+    let vis_tokens = if model.drop_cls_token {
+        g.narrow(normed, 1, 1, model.vision_encoder.num_patches)?
+    } else {
+        normed
+    }
+    let proj1 = g.gelu(model.mm_projector_fc1.forward(mut g, vis_tokens)?)?
+    model.mm_projector_fc2.forward(mut g, proj1)?
+}
+
+/// Runs the LLM backbone on pre-built `[B, L, llm.dim]` multimodal token embeddings -> `[B, L, vocab_size]`.
+pub fn LlavaModel.forward_embeddings(
+    model: LlavaModel,
+    mut g: Graph,
+    inputs_embeds: Node,
+) -> Node fails { Error } {
+    let es = g.shape(inputs_embeds)?.to_vec()
+    if es.len() != 3 || es[2] != model.llm.config.dim { fail .IncompatibleShapes }
+    if es[1] > model.llm.config.max_seq_len { fail .OutOfBounds { axis: 1, index: es[1] } }
+    let h = inputs_embeds
+    for layer in model.llm.layers {
+        h = layer.forward_with_rope(mut g, h, .Causal, model.llm.rope)?
+    }
+    llm_finalize_logits(model.llm, mut g, h)?
+}
+
+/// End-to-end multimodal causal forward fusing `images: [B, H, W, C]` with `text_ids: [B, T]`
+/// by inserting projected image tokens at `image_insert_pos` (`0` = prepended before text tokens,
+/// `k` = after the first `k` text tokens), returning `[B, num_image_tokens + T, vocab_size]` logits.
+pub fn LlavaModel.forward_multimodal(
+    model: LlavaModel,
+    mut g: Graph,
+    images: Node,
+    text_ids: Node,
+    image_insert_pos: u64 = 0,
+) -> Node fails { Error } {
+    let ts = g.shape(text_ids)?.to_vec()
+    if ts.len() != 2 { fail .RankMismatch { expected: 2, actual: ts.len() } }
+    let t_len = ts[1]
+    if image_insert_pos > t_len { fail .OutOfBounds { axis: 1, index: image_insert_pos } }
+    let total_len = t_len + model.num_image_tokens
+    if total_len > model.llm.config.max_seq_len {
+        fail .OutOfBounds { axis: 1, index: total_len }
+    }
+    let img_embeds = model.encode_image_tokens(mut g, images)?
+    let txt_raw = model.llm.embed_tokens.forward(mut g, text_ids)?
+    let txt_embeds = llm_apply_embed_scale(model.llm, mut g, txt_raw)?
+
+    let fused = if image_insert_pos == 0 {
+        g.concat([img_embeds, txt_embeds], 1)?
+    } else if image_insert_pos == t_len {
+        g.concat([txt_embeds, img_embeds], 1)?
+    } else {
+        let prefix = g.narrow(txt_embeds, 1, 0, image_insert_pos)?
+        let suffix = g.narrow(txt_embeds, 1, image_insert_pos, t_len - image_insert_pos)?
+        g.concat([prefix, img_embeds, suffix], 1)?
+    }
+    model.forward_embeddings(mut g, fused)?
+}
+
+/// Prefills image + text prompt into `LlamaModel` `KvCache`s for autoregressive VLM decoding.
+pub fn LlavaModel.prefill_multimodal_cached(
+    model: LlavaModel,
+    mut g: Graph,
+    images: Node,
+    text_ids: Node,
+    mut caches: [KvCache],
+) -> Node fails { Error } {
+    if caches.len() != model.llm.layers.len() { fail .IncompatibleShapes }
+    let img_embeds = model.encode_image_tokens(mut g, images)?
+    let txt_raw = model.llm.embed_tokens.forward(mut g, text_ids)?
+    let txt_embeds = llm_apply_embed_scale(model.llm, mut g, txt_raw)?
+    let h = g.concat([img_embeds, txt_embeds], 1)?
+    let total = g.shape(h)?[1]
+    if caches[0].seq_len + total > model.llm.config.max_seq_len {
+        fail .OutOfBounds { axis: 1, index: caches[0].seq_len + total }
+    }
+    for i in 0..model.llm.layers.len() {
+        h = model.llm.layers[i].forward_cached_with_rope(mut g, h, mut caches[i], model.llm.rope)?
+    }
+    llm_finalize_logits(model.llm, mut g, h)?
+}
