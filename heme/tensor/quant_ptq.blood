@@ -1,0 +1,1095 @@
+/// Post-Training Quantization (PTQ) calibration observers (`MinMaxObserver`,
+/// `MovingAverageMinMaxObserver`, `HistogramObserver`) and SmoothQuant activation-weight
+/// migration utilities (`SmoothQuantObserver`, `smoothquant_compute_scales`,
+/// `smoothquant_apply`, `SmoothQuantLinear`).
+namespace heme
+
+// --- Range-to-QuantParams helper ---
+
+/// Integer quantization mapping scheme combining signedness and symmetry.
+@derive(Copy, Eq, Show)
+pub enum QuantScheme {
+    /// Symmetric signed integers (`zero_point = 0`, `q in [-(2^(b-1)-1), 2^(b-1)-1]`).
+    SignedSymmetric
+    /// Asymmetric affine signed integers (`q in [-2^(b-1), 2^(b-1)-1]`, preserves `0.0`).
+    SignedAsymmetric
+    /// Asymmetric affine unsigned integers (`q in [0, 2^b - 1]`, preserves `0.0`).
+    UnsignedAsymmetric
+}
+
+/// Range calibration strategy used by `HistogramObserver` to choose clipping thresholds.
+@derive(Copy, Eq, Show)
+pub enum CalibrationMethod {
+    /// Use exact observed `[min, max]` without clipping.
+    MinMax
+    /// Clip symmetric distribution tails using the given percentile in `(0.0, 100.0]` (e.g. `99.9`).
+    Percentile(f32)
+    /// Minimize histogram-weighted L2 quantization + clipping mean-squared error.
+    Mse
+    /// Minimize TensorRT-style KL-divergence (entropy) between original and quantized histograms.
+    Entropy
+}
+
+/// Computes `QuantParams` (`scale`, `zero_point`, `bits`) from a calibrated `[min_val, max_val]`
+/// range for `bits in 2..=8` under the specified `QuantScheme`.
+pub fn quant_params_from_range(
+    min_val: f32,
+    max_val: f32,
+    bits: u8,
+    scheme: QuantScheme,
+) -> QuantParams fails { Error } {
+    if bits < 2u8 || bits > 8u8 { fail .InvalidHyperparameter }
+    if !min_val.is_finite() || !max_val.is_finite() || min_val > max_val {
+        fail .InvalidHyperparameter
+    }
+    if scheme is .SignedSymmetric {
+        let qmax = ((1i32 << (bits.to_i32() - 1)) - 1).to_f64()
+        let max_abs = std.f32.max(max_val.abs(), min_val.abs()).to_f64()
+        let raw = (max_abs / qmax).to_f32()
+        let scale = if !raw.is_finite() || raw <= 0.0 { 1.0f32 } else { raw }
+        return QuantParams { scale, zero_point: 0, bits }
+    }
+    let signed = scheme is .SignedAsymmetric
+    let qmin: i32 = if signed { -(1i32 << (bits.to_i32() - 1)) } else { 0 }
+    let qmax: i32 = if signed { (1i32 << (bits.to_i32() - 1)) - 1 } else { (1i32 << bits.to_i32()) - 1 }
+    let rmin = std.f32.min(min_val, 0.0).to_f64()
+    let rmax = std.f32.max(max_val, 0.0).to_f64()
+    let span = rmax - rmin
+    let levels = (qmax - qmin).to_f64()
+    let raw_scale = (span / levels).to_f32()
+    if span == 0.0 || !raw_scale.is_finite() || raw_scale <= 0.0 {
+        return QuantParams { scale: 1.0, zero_point: 0, bits }
+    }
+    let zp_f = qmin.to_f64() - rmin / raw_scale.to_f64()
+    let zp = zp_f.round().clamp(qmin.to_f64(), qmax.to_f64()).to_i32()
+    QuantParams { scale: raw_scale, zero_point: zp, bits }
+}
+
+// Helper computing per-channel (min, max) along `axis` with finite check.
+priv fn ptq_channel_minmax(t: Tensor, axis: u64) -> (Vec<f32>, Vec<f32>) fails { Error } {
+    let shape = t.shape()
+    if axis >= shape.len() { fail .InvalidAxis { axis, rank: shape.len() } }
+    let channels = shape[axis]
+    let outer: u64 = 1
+    for i in 0..axis { outer *= shape[i] }
+    let inner: u64 = 1
+    for i in axis + 1..shape.len() { inner *= shape[i] }
+    let vals = t.data()
+    let mins = Vec.filled(channels, std.f32.INFINITY)
+    let maxs = Vec.filled(channels, std.f32.NEG_INFINITY)
+    if inner >= 8 {
+        for o in 0..outer {
+            for c in 0..channels {
+                let base = (o * channels + c) * inner
+                let .Some((mn, mx)) = q_minmax_finite(vals[base..base + inner]) else {
+                    fail .NonFinite
+                }
+                if mn < mins[c] { mins[c] = mn }
+                if mx > maxs[c] { maxs[c] = mx }
+            }
+        }
+    } else {
+        validate_finite_tensor(t)?
+        for o in 0..outer {
+            for c in 0..channels {
+                let base = (o * channels + c) * inner
+                let cur_mn = mins[c]
+                let cur_mx = maxs[c]
+                for k in 0..inner {
+                    let v = vals[base + k]
+                    if v < cur_mn { cur_mn = v }
+                    if v > cur_mx { cur_mx = v }
+                }
+                mins[c] = cur_mn
+                maxs[c] = cur_mx
+            }
+        }
+    }
+    (move mins, move maxs)
+}
+
+// --- MinMaxObserver ---
+
+/// Post-training quantization observer tracking exact running `(min, max)` statistics
+/// across calibration batches, either per-tensor or per-channel along an axis.
+pub struct MinMaxObserver {
+    priv axis: Option<u64>
+    priv min_vals: Vec<f32>
+    priv max_vals: Vec<f32>
+    priv batches: u64
+}
+
+/// Creates a per-tensor `MinMaxObserver`.
+pub fn MinMaxObserver.new() -> MinMaxObserver {
+    MinMaxObserver { axis: .None, min_vals: [], max_vals: [], batches: 0 }
+}
+
+/// Creates a per-channel `MinMaxObserver` tracking independent min/max ranges along `axis`.
+pub fn MinMaxObserver.per_channel(axis: u64) -> MinMaxObserver {
+    MinMaxObserver { axis: .Some(axis), min_vals: [], max_vals: [], batches: 0 }
+}
+
+/// Updates `obs` with a calibration tensor `t` (rejecting non-finite values and shape mismatches).
+pub fn MinMaxObserver.observe(mut obs: MinMaxObserver, t: Tensor) fails { Error } {
+    if obs.axis is .Some(ax) {
+        let (bmin, bmax) = ptq_channel_minmax(t, ax)?
+        if obs.batches == 0 {
+            obs.min_vals = bmin
+            obs.max_vals = bmax
+        } else {
+            if bmin.len() != obs.min_vals.len() {
+                fail .SizeMismatch { expected: obs.min_vals.len(), actual: bmin.len() }
+            }
+            for c in 0..bmin.len() {
+                if bmin[c] < obs.min_vals[c] { obs.min_vals[c] = bmin[c] }
+                if bmax[c] > obs.max_vals[c] { obs.max_vals[c] = bmax[c] }
+            }
+        }
+        obs.batches += 1
+        return
+    }
+    let .Some((mn, mx)) = q_minmax_finite(t.data()) else { fail .NonFinite }
+    if obs.batches == 0 {
+        obs.min_vals = [mn]
+        obs.max_vals = [mx]
+    } else {
+        if mn < obs.min_vals[0] { obs.min_vals[0] = mn }
+        if mx > obs.max_vals[0] { obs.max_vals[0] = mx }
+    }
+    obs.batches += 1
+}
+
+/// Clears all accumulated calibration statistics in `obs`.
+pub fn MinMaxObserver.reset(mut obs: MinMaxObserver) {
+    obs.min_vals = []
+    obs.max_vals = []
+    obs.batches = 0
+}
+
+/// Returns the number of batches observed so far.
+pub fn MinMaxObserver.num_batches(obs: MinMaxObserver) -> u64 { obs.batches }
+
+/// Returns the observed channel axis, or `.None` for per-tensor observation.
+pub fn MinMaxObserver.channel_axis(obs: MinMaxObserver) -> Option<u64> { obs.axis }
+
+/// Returns the global `(min, max)` observed range across all batches (and channels, if per-channel).
+pub fn MinMaxObserver.range(obs: MinMaxObserver) -> (f32, f32) fails { Error } {
+    if obs.batches == 0 || obs.min_vals.is_empty() { fail .InvalidHyperparameter }
+    let mn = obs.min_vals[0]
+    let mx = obs.max_vals[0]
+    for i in 1..obs.min_vals.len() {
+        if obs.min_vals[i] < mn { mn = obs.min_vals[i] }
+        if obs.max_vals[i] > mx { mx = obs.max_vals[i] }
+    }
+    (mn, mx)
+}
+
+/// Returns per-channel `(min_vals, max_vals)` vectors collected by `obs`.
+pub fn MinMaxObserver.channel_ranges(obs: MinMaxObserver) -> (Vec<f32>, Vec<f32>) fails { Error } {
+    if obs.batches == 0 { fail .InvalidHyperparameter }
+    (obs.min_vals.clone(), obs.max_vals.clone())
+}
+
+/// Computes per-tensor `QuantParams` from the global range observed by `obs`.
+pub fn MinMaxObserver.quant_params(
+    obs: MinMaxObserver,
+    bits: u8,
+    scheme: QuantScheme,
+) -> QuantParams fails { Error } {
+    let (mn, mx) = obs.range()?
+    quant_params_from_range(mn, mx, bits, scheme)?
+}
+
+/// Computes per-channel `QuantParams` (one entry per observed channel) from `obs`.
+pub fn MinMaxObserver.per_channel_params(
+    obs: MinMaxObserver,
+    bits: u8,
+    scheme: QuantScheme,
+) -> Vec<QuantParams> fails { Error } {
+    if obs.batches == 0 { fail .InvalidHyperparameter }
+    let out: Vec<QuantParams> = Vec.with_capacity(obs.min_vals.len())
+    for c in 0..obs.min_vals.len() {
+        out.push(quant_params_from_range(obs.min_vals[c], obs.max_vals[c], bits, scheme)?)
+    }
+    out
+}
+
+// --- MovingAverageMinMaxObserver ---
+
+/// Post-training quantization observer tracking exponential moving average `(min, max)` statistics
+/// (`avg = (1 - c) * avg + c * batch_stat`), reducing sensitivity to single-batch outliers.
+pub struct MovingAverageMinMaxObserver {
+    priv axis: Option<u64>
+    priv averaging_constant: f32
+    priv min_vals: Vec<f32>
+    priv max_vals: Vec<f32>
+    priv batches: u64
+}
+
+/// Creates a per-tensor `MovingAverageMinMaxObserver` with `averaging_constant` in `(0.0, 1.0]`.
+pub fn MovingAverageMinMaxObserver.new(
+    averaging_constant: f32,
+) -> MovingAverageMinMaxObserver fails { Error } {
+    if !averaging_constant.is_finite() || averaging_constant <= 0.0 || averaging_constant > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    MovingAverageMinMaxObserver {
+        axis: .None,
+        averaging_constant,
+        min_vals: [],
+        max_vals: [],
+        batches: 0,
+    }
+}
+
+/// Creates a per-channel `MovingAverageMinMaxObserver` along `axis` with `averaging_constant` in `(0.0, 1.0]`.
+pub fn MovingAverageMinMaxObserver.per_channel(
+    axis: u64,
+    averaging_constant: f32,
+) -> MovingAverageMinMaxObserver fails { Error } {
+    if !averaging_constant.is_finite() || averaging_constant <= 0.0 || averaging_constant > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    MovingAverageMinMaxObserver {
+        axis: .Some(axis),
+        averaging_constant,
+        min_vals: [],
+        max_vals: [],
+        batches: 0,
+    }
+}
+
+/// Updates `obs` with a calibration tensor `t` using exponential moving average smoothing.
+pub fn MovingAverageMinMaxObserver.observe(
+    mut obs: MovingAverageMinMaxObserver,
+    t: Tensor,
+) fails { Error } {
+    let alpha = obs.averaging_constant.to_f64()
+    let keep = 1.0 - alpha
+    if obs.axis is .Some(ax) {
+        let (bmin, bmax) = ptq_channel_minmax(t, ax)?
+        if obs.batches == 0 {
+            obs.min_vals = bmin
+            obs.max_vals = bmax
+        } else {
+            if bmin.len() != obs.min_vals.len() {
+                fail .SizeMismatch { expected: obs.min_vals.len(), actual: bmin.len() }
+            }
+            for c in 0..bmin.len() {
+                obs.min_vals[c] = (keep * obs.min_vals[c].to_f64() + alpha * bmin[c].to_f64()).to_f32()
+                obs.max_vals[c] = (keep * obs.max_vals[c].to_f64() + alpha * bmax[c].to_f64()).to_f32()
+            }
+        }
+        obs.batches += 1
+        return
+    }
+    let .Some((mn, mx)) = q_minmax_finite(t.data()) else { fail .NonFinite }
+    if obs.batches == 0 {
+        obs.min_vals = [mn]
+        obs.max_vals = [mx]
+    } else {
+        obs.min_vals[0] = (keep * obs.min_vals[0].to_f64() + alpha * mn.to_f64()).to_f32()
+        obs.max_vals[0] = (keep * obs.max_vals[0].to_f64() + alpha * mx.to_f64()).to_f32()
+    }
+    obs.batches += 1
+}
+
+/// Clears all accumulated EMA statistics in `obs`.
+pub fn MovingAverageMinMaxObserver.reset(mut obs: MovingAverageMinMaxObserver) {
+    obs.min_vals = []
+    obs.max_vals = []
+    obs.batches = 0
+}
+
+/// Returns the number of batches observed so far.
+pub fn MovingAverageMinMaxObserver.num_batches(obs: MovingAverageMinMaxObserver) -> u64 { obs.batches }
+
+/// Returns the EMA `(min, max)` global range observed by `obs`.
+pub fn MovingAverageMinMaxObserver.range(obs: MovingAverageMinMaxObserver) -> (f32, f32) fails { Error } {
+    if obs.batches == 0 || obs.min_vals.is_empty() { fail .InvalidHyperparameter }
+    let mn = obs.min_vals[0]
+    let mx = obs.max_vals[0]
+    for i in 1..obs.min_vals.len() {
+        if obs.min_vals[i] < mn { mn = obs.min_vals[i] }
+        if obs.max_vals[i] > mx { mx = obs.max_vals[i] }
+    }
+    (mn, mx)
+}
+
+/// Returns the per-channel EMA `(min_vals, max_vals)` vectors collected by `obs`.
+pub fn MovingAverageMinMaxObserver.channel_ranges(
+    obs: MovingAverageMinMaxObserver,
+) -> (Vec<f32>, Vec<f32>) fails { Error } {
+    if obs.batches == 0 { fail .InvalidHyperparameter }
+    (obs.min_vals.clone(), obs.max_vals.clone())
+}
+
+/// Computes per-tensor `QuantParams` from the EMA range observed by `obs`.
+pub fn MovingAverageMinMaxObserver.quant_params(
+    obs: MovingAverageMinMaxObserver,
+    bits: u8,
+    scheme: QuantScheme,
+) -> QuantParams fails { Error } {
+    let (mn, mx) = obs.range()?
+    quant_params_from_range(mn, mx, bits, scheme)?
+}
+
+/// Computes per-channel `QuantParams` from the EMA channel ranges observed by `obs`.
+pub fn MovingAverageMinMaxObserver.per_channel_params(
+    obs: MovingAverageMinMaxObserver,
+    bits: u8,
+    scheme: QuantScheme,
+) -> Vec<QuantParams> fails { Error } {
+    if obs.batches == 0 { fail .InvalidHyperparameter }
+    let out: Vec<QuantParams> = Vec.with_capacity(obs.min_vals.len())
+    for c in 0..obs.min_vals.len() {
+        out.push(quant_params_from_range(obs.min_vals[c], obs.max_vals[c], bits, scheme)?)
+    }
+    out
+}
+
+// --- HistogramObserver ---
+
+/// Post-training quantization histogram observer with dynamic range expansion/re-binning
+/// and optimal clipping calibration via `Percentile`, `Mse` (L2 distortion), or `Entropy` (KL divergence).
+pub struct HistogramObserver {
+    priv num_bins: u64
+    priv histogram: Vec<f64>
+    priv min_val: f32
+    priv max_val: f32
+    priv total: u64
+    priv batches: u64
+}
+
+/// Creates a `HistogramObserver` with 2048 histogram bins.
+pub fn HistogramObserver.new() -> HistogramObserver {
+    HistogramObserver {
+        num_bins: 2048,
+        histogram: Vec.filled(2048, 0.0f64),
+        min_val: 0.0,
+        max_val: 0.0,
+        total: 0,
+        batches: 0,
+    }
+}
+
+/// Creates a `HistogramObserver` with a custom number of bins (`num_bins >= 16`).
+pub fn HistogramObserver.with_bins(num_bins: u64) -> HistogramObserver fails { Error } {
+    if num_bins < 16 { fail .InvalidHyperparameter }
+    HistogramObserver {
+        num_bins,
+        histogram: Vec.filled(num_bins, 0.0f64),
+        min_val: 0.0,
+        max_val: 0.0,
+        total: 0,
+        batches: 0,
+    }
+}
+
+// Re-bins an existing histogram `[old_min, old_max]` onto a wider range `[new_min, new_max]`
+// distributing each old bin linearly across overlapping destination bins.
+priv fn ptq_rebin_histogram(
+    old_hist: [f64],
+    old_min: f64,
+    old_max: f64,
+    new_min: f64,
+    new_max: f64,
+    num_bins: u64,
+) -> Vec<f64> {
+    let dst = Vec.filled(num_bins, 0.0f64)
+    let new_span = new_max - new_min
+    if new_span <= 0.0 {
+        let total = 0.0f64
+        for c in old_hist { total += c }
+        dst[0] = total
+        return dst
+    }
+    let nb_f = num_bins.to_f64()
+    let old_span = old_max - old_min
+    let new_w = new_span / nb_f
+    if old_span <= 0.0 {
+        let total = 0.0f64
+        for c in old_hist { total += c }
+        let idx = ((old_min - new_min) / new_w).floor().clamp(0.0, nb_f - 1.0).to_u64()
+        dst[idx] += total
+        return dst
+    }
+    let old_w = old_span / nb_f
+    for i in 0..num_bins {
+        let count = old_hist[i]
+        if count <= 0.0 { continue }
+        let lo = old_min + i.to_f64() * old_w
+        let hi = lo + old_w
+        let b0 = ((lo - new_min) / new_w).floor().clamp(0.0, nb_f - 1.0).to_u64()
+        let b1 = ((hi - new_min) / new_w).floor().clamp(0.0, nb_f - 1.0).to_u64()
+        if b0 == b1 {
+            dst[b0] += count
+        } else {
+            for b in b0..b1 + 1 {
+                let d_lo = new_min + b.to_f64() * new_w
+                let d_hi = d_lo + new_w
+                let ov_lo = std.f64.max(lo, d_lo)
+                let ov_hi = std.f64.min(hi, d_hi)
+                if ov_hi > ov_lo {
+                    dst[b] += count * ((ov_hi - ov_lo) / old_w)
+                }
+            }
+        }
+    }
+    dst
+}
+
+/// Accumulates values from `t` into `obs`'s histogram, dynamically expanding and re-binning if needed.
+pub fn HistogramObserver.observe(mut obs: HistogramObserver, t: Tensor) fails { Error } {
+    let vals = t.data()
+    let .Some((bmin, bmax)) = q_minmax_finite(vals) else { fail .NonFinite }
+    if obs.batches == 0 {
+        obs.min_val = bmin
+        obs.max_val = bmax
+    } else if bmin < obs.min_val || bmax > obs.max_val {
+        let new_min = std.f32.min(obs.min_val, bmin)
+        let new_max = std.f32.max(obs.max_val, bmax)
+        obs.histogram = ptq_rebin_histogram(
+            obs.histogram.view_of(),
+            obs.min_val.to_f64(),
+            obs.max_val.to_f64(),
+            new_min.to_f64(),
+            new_max.to_f64(),
+            obs.num_bins,
+        )
+        obs.min_val = new_min
+        obs.max_val = new_max
+    }
+    let span = obs.max_val.to_f64() - obs.min_val.to_f64()
+    if span <= 0.0 {
+        obs.histogram[0] += vals.len().to_f64()
+    } else {
+        let nb_f = obs.num_bins.to_f64()
+        let inv_w = nb_f / span
+        let lo = obs.min_val.to_f64()
+        let last_bin = obs.num_bins - 1
+        for v in vals {
+            let scaled = (v.to_f64() - lo) * inv_w
+            let bin = if scaled <= 0.0 {
+                0u64
+            } else if scaled >= nb_f {
+                last_bin
+            } else {
+                scaled.to_u64()
+            }
+            obs.histogram[bin] += 1.0
+        }
+    }
+    obs.total += vals.len()
+    obs.batches += 1
+}
+
+/// Resets `obs` to empty state while keeping its bin count.
+pub fn HistogramObserver.reset(mut obs: HistogramObserver) {
+    obs.histogram = Vec.filled(obs.num_bins, 0.0f64)
+    obs.min_val = 0.0
+    obs.max_val = 0.0
+    obs.total = 0
+    obs.batches = 0
+}
+
+/// Returns the number of batches observed by `obs`.
+pub fn HistogramObserver.num_batches(obs: HistogramObserver) -> u64 { obs.batches }
+/// Returns the total number of scalar elements accumulated into `obs`.
+pub fn HistogramObserver.total_count(obs: HistogramObserver) -> u64 { obs.total }
+/// Returns the configured histogram bin count.
+pub fn HistogramObserver.num_bins(obs: HistogramObserver) -> u64 { obs.num_bins }
+/// Returns a read-only view of the histogram bin counts.
+pub fn HistogramObserver.bins(obs: HistogramObserver) -> [f64] { obs.histogram.view_of() }
+
+/// Returns the full observed `[min_val, max_val]` range.
+pub fn HistogramObserver.range(obs: HistogramObserver) -> (f32, f32) fails { Error } {
+    if obs.batches == 0 { fail .InvalidHyperparameter }
+    (obs.min_val, obs.max_val)
+}
+
+/// Computes a percentile-clipped `(clip_min, clip_max)` range from `obs`'s histogram.
+/// `percentile` is in `(0.0, 100.0]` (e.g. `99.9` clips `0.05%` from each tail).
+pub fn HistogramObserver.calibrate_percentile(
+    obs: HistogramObserver,
+    percentile: f32,
+) -> (f32, f32) fails { Error } {
+    if obs.batches == 0 || !percentile.is_finite() || percentile <= 0.0 || percentile > 100.0 {
+        fail .InvalidHyperparameter
+    }
+    if percentile == 100.0 || obs.min_val == obs.max_val {
+        return (obs.min_val, obs.max_val)
+    }
+    let tail_frac = (100.0 - percentile.to_f64()) * 0.005
+    let total = 0.0f64
+    for c in obs.histogram { total += c }
+    if total <= 0.0 { return (obs.min_val, obs.max_val) }
+    let lo_target = total * tail_frac
+    let hi_target = total * (1.0 - tail_frac)
+    let lo_f = obs.min_val.to_f64()
+    let bw = (obs.max_val.to_f64() - lo_f) / obs.num_bins.to_f64()
+
+    let clip_min = lo_f
+    let acc = 0.0f64
+    for i in 0..obs.num_bins {
+        let c = obs.histogram[i]
+        if acc + c >= lo_target && c > 0.0 {
+            let frac = ((lo_target - acc) / c).clamp(0.0, 1.0)
+            clip_min = lo_f + (i.to_f64() + frac) * bw
+            break
+        }
+        acc += c
+    }
+
+    let clip_max = obs.max_val.to_f64()
+    acc = 0.0
+    for i in 0..obs.num_bins {
+        let c = obs.histogram[i]
+        if acc + c >= hi_target && c > 0.0 {
+            let frac = ((hi_target - acc) / c).clamp(0.0, 1.0)
+            clip_max = lo_f + (i.to_f64() + frac) * bw
+            break
+        }
+        acc += c
+    }
+    if clip_min > clip_max {
+        let mid = 0.5 * (clip_min + clip_max)
+        return (mid.to_f32(), mid.to_f32())
+    }
+    (clip_min.to_f32(), clip_max.to_f32())
+}
+
+// Evaluates histogram-weighted L2 quantization + clipping distortion for candidate `[cmin, cmax]`.
+priv fn ptq_hist_mse(
+    hist: [f64],
+    lo: f64,
+    bw: f64,
+    cmin: f64,
+    cmax: f64,
+    bits: u8,
+    signed: bool,
+    symmetric: bool,
+) -> f64 {
+    let qmin: f64 = if signed && symmetric {
+        -(((1i32 << (bits.to_i32() - 1)) - 1).to_f64())
+    } else if signed {
+        (-(1i32 << (bits.to_i32() - 1))).to_f64()
+    } else {
+        0.0
+    }
+    let qmax: f64 = if signed {
+        ((1i32 << (bits.to_i32() - 1)) - 1).to_f64()
+    } else {
+        ((1i32 << bits.to_i32()) - 1).to_f64()
+    }
+    let scale = if signed && symmetric {
+        let m = std.f64.max(cmin.abs(), cmax.abs())
+        if m <= 0.0 { 1.0 } else { m / qmax }
+    } else {
+        let rmin = std.f64.min(cmin, 0.0)
+        let rmax = std.f64.max(cmax, 0.0)
+        let sp = rmax - rmin
+        if sp <= 0.0 { 1.0 } else { sp / (qmax - qmin) }
+    }
+    let zp: f64 = if signed && symmetric {
+        0.0
+    } else {
+        let rmin = std.f64.min(cmin, 0.0)
+        (qmin - rmin / scale).round().clamp(qmin, qmax)
+    }
+    let inv_s = 1.0 / scale
+    let err = 0.0f64
+    for i in 0..hist.len() {
+        let w = hist[i]
+        if w <= 0.0 { continue }
+        let x = lo + (i.to_f64() + 0.5) * bw
+        let q = (x * inv_s + zp).round().clamp(qmin, qmax)
+        let dq = (q - zp) * scale
+        let d = x - dq
+        err += w * d * d
+    }
+    err
+}
+
+/// Finds the optimal clipping range `(clip_min, clip_max)` minimizing weighted L2 quantization
+/// + clipping mean-squared error over `obs`'s histogram.
+pub fn HistogramObserver.calibrate_mse(
+    obs: HistogramObserver,
+    bits: u8,
+    scheme: QuantScheme,
+) -> (f32, f32) fails { Error } {
+    if obs.batches == 0 || bits < 2u8 || bits > 8u8 { fail .InvalidHyperparameter }
+    if obs.min_val == obs.max_val { return (obs.min_val, obs.max_val) }
+    let hist = obs.histogram.view_of()
+    let lo = obs.min_val.to_f64()
+    let hi = obs.max_val.to_f64()
+    let bw = (hi - lo) / obs.num_bins.to_f64()
+    let signed = !(scheme is .UnsignedAsymmetric)
+
+    if scheme is .SignedSymmetric {
+        let max_abs = std.f64.max(lo.abs(), hi.abs())
+        let best_t = max_abs
+        let best_err = ptq_hist_mse(hist, lo, bw, -max_abs, max_abs, bits, true, true)
+        // Log-spaced low-end probes (heavy tails) plus coarse linear grid over [0.05, 1.0].
+        let low_fracs: [f64; 7] = [0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04]
+        for frac in low_fracs {
+            let t = max_abs * frac
+            let e = ptq_hist_mse(hist, lo, bw, -t, t, bits, true, true)
+            if e < best_err {
+                best_err = e
+                best_t = t
+            }
+        }
+        let steps: u64 = 80
+        for s in 1..steps {
+            let frac = 0.05 + 0.95 * (s.to_f64() / steps.to_f64())
+            let t = max_abs * frac
+            let e = ptq_hist_mse(hist, lo, bw, -t, t, bits, true, true)
+            if e < best_err {
+                best_err = e
+                best_t = t
+            }
+        }
+        let step_w = max_abs * (0.95 / steps.to_f64())
+        let refine_lo = std.f64.max(1.0e-12, best_t - step_w)
+        let refine_hi = std.f64.min(max_abs, best_t + step_w)
+        for s in 0..25 {
+            let t = refine_lo + (refine_hi - refine_lo) * (s.to_f64() / 24.0)
+            let e = ptq_hist_mse(hist, lo, bw, -t, t, bits, true, true)
+            if e < best_err {
+                best_err = e
+                best_t = t
+            }
+        }
+        return ((-best_t).to_f32(), best_t.to_f32())
+    }
+
+    // Asymmetric / unsigned: alternating coordinate search on lower and upper clipping bounds.
+    let best_lo = lo
+    let best_hi = hi
+    let best_err = ptq_hist_mse(hist, lo, bw, best_lo, best_hi, bits, signed, false)
+    let span = hi - lo
+    let grid: u64 = 48
+    for _pass in 0..2 {
+        let cur_lo = best_lo
+        for s in 0..grid + 1 {
+            let cand_hi = lo + span * (0.05 + 0.95 * (s.to_f64() / grid.to_f64()))
+            if cand_hi <= cur_lo { continue }
+            let e = ptq_hist_mse(hist, lo, bw, cur_lo, cand_hi, bits, signed, false)
+            if e < best_err {
+                best_err = e
+                best_hi = cand_hi
+            }
+        }
+        let cur_hi = best_hi
+        for s in 0..grid + 1 {
+            let cand_lo = lo + span * (0.95 * (s.to_f64() / grid.to_f64()))
+            if cand_lo >= cur_hi { continue }
+            let e = ptq_hist_mse(hist, lo, bw, cand_lo, cur_hi, bits, signed, false)
+            if e < best_err {
+                best_err = e
+                best_lo = cand_lo
+            }
+        }
+    }
+    (best_lo.to_f32(), best_hi.to_f32())
+}
+
+// Evaluates symmetric TensorRT-style KL divergence on a non-negative abs-value histogram
+// folded into `n_abs` bins when truncated at `cut_bins` and quantized into `q_bins` levels.
+priv fn ptq_kl_divergence(abs_hist: [f64], cut_bins: u64, q_bins: u64) -> f64 {
+    let n = abs_hist.len()
+    if cut_bins < q_bins || cut_bins > n { return std.f64.INFINITY }
+    let p = Vec.filled(cut_bins, 0.0f64)
+    let p_sum = 0.0f64
+    for i in 0..cut_bins {
+        p[i] = abs_hist[i]
+        p_sum += abs_hist[i]
+    }
+    let tail_mass = 0.0f64
+    for i in cut_bins..n { tail_mass += abs_hist[i] }
+    p[cut_bins - 1] += tail_mass
+    p_sum += tail_mass
+    if p_sum <= 0.0 { return 0.0 }
+
+    let q_expanded = Vec.filled(cut_bins, 0.0f64)
+    let q_sum = 0.0f64
+    let step = cut_bins.to_f64() / q_bins.to_f64()
+    for qb in 0..q_bins {
+        let start = (qb.to_f64() * step).floor().to_u64()
+        let end = if qb + 1 == q_bins {
+            cut_bins
+        } else {
+            ((qb + 1).to_f64() * step).floor().to_u64()
+        }
+        if end <= start { continue }
+        let mass = 0.0f64
+        let nonzero: u64 = 0
+        for i in start..end {
+            mass += p[i]
+            if p[i] > 0.0 { nonzero += 1 }
+        }
+        if nonzero > 0 {
+            let avg = mass / nonzero.to_f64()
+            for i in start..end {
+                if p[i] > 0.0 {
+                    q_expanded[i] = avg
+                    q_sum += avg
+                }
+            }
+        }
+    }
+    if q_sum <= 0.0 { return std.f64.INFINITY }
+
+    let kl = 0.0f64
+    let eps = 1.0e-12f64
+    for i in 0..cut_bins {
+        let pi = p[i] / p_sum
+        if pi > 0.0 {
+            let qi = std.f64.max(q_expanded[i] / q_sum, eps)
+            kl += pi * (pi / qi).ln()
+        }
+    }
+    kl
+}
+
+/// Finds a clipping range `(clip_min, clip_max)` minimizing KL-divergence (entropy)
+/// between the observed distribution and its `bits`-bit quantized approximation.
+pub fn HistogramObserver.calibrate_entropy(
+    obs: HistogramObserver,
+    bits: u8,
+    signed: bool,
+) -> (f32, f32) fails { Error } {
+    if obs.batches == 0 || bits < 2u8 || bits > 8u8 { fail .InvalidHyperparameter }
+    if obs.min_val == obs.max_val { return (obs.min_val, obs.max_val) }
+    let q_bins: u64 = if signed {
+        (1u64 << (bits.to_u64() - 1)) - 1
+    } else {
+        (1u64 << bits.to_u64()) - 1
+    }
+    let lo = obs.min_val.to_f64()
+    let hi = obs.max_val.to_f64()
+    let bw = (hi - lo) / obs.num_bins.to_f64()
+    let max_abs = std.f64.max(lo.abs(), hi.abs())
+    if max_abs <= 0.0 { return (0.0, 0.0) }
+
+    // Fold signed histogram into non-negative magnitude histogram with `n_abs` bins.
+    let n_abs: u64 = std.num.max(q_bins * 4, std.num.min(obs.num_bins, 1024))
+    let abs_hist = Vec.filled(n_abs, 0.0f64)
+    let inv_aw = n_abs.to_f64() / max_abs
+    for i in 0..obs.num_bins {
+        let c = obs.histogram[i]
+        if c <= 0.0 { continue }
+        let center = (lo + (i.to_f64() + 0.5) * bw).abs()
+        let b = (center * inv_aw).floor().clamp(0.0, (n_abs - 1).to_f64()).to_u64()
+        abs_hist[b] += c
+    }
+
+    let best_cut = n_abs
+    let best_kl = ptq_kl_divergence(abs_hist.view_of(), n_abs, q_bins)
+    let stride = std.num.max(1, (n_abs - q_bins) / 96)
+    let cut = q_bins
+    while cut <= n_abs {
+        let kl = ptq_kl_divergence(abs_hist.view_of(), cut, q_bins)
+        if kl < best_kl {
+            best_kl = kl
+            best_cut = cut
+        }
+        cut += stride
+    }
+    // Fine local search around best_cut.
+    let fine_lo = if best_cut > stride { std.num.max(q_bins, best_cut - stride) } else { q_bins }
+    let fine_hi = std.num.min(n_abs, best_cut + stride)
+    for c in fine_lo..fine_hi + 1 {
+        let kl = ptq_kl_divergence(abs_hist.view_of(), c, q_bins)
+        if kl < best_kl {
+            best_kl = kl
+            best_cut = c
+        }
+    }
+    let thresh = (best_cut.to_f64() / n_abs.to_f64()) * max_abs
+    if !signed && lo >= 0.0 {
+        return (0.0f32, thresh.to_f32())
+    }
+    ((-thresh).to_f32(), thresh.to_f32())
+}
+
+/// Computes `QuantParams` from `obs` using the selected `QuantScheme` and `CalibrationMethod`.
+pub fn HistogramObserver.quant_params(
+    obs: HistogramObserver,
+    bits: u8,
+    scheme: QuantScheme,
+    method: CalibrationMethod,
+) -> QuantParams fails { Error } {
+    let signed = !(scheme is .UnsignedAsymmetric)
+    let (mn, mx) = match method {
+        .MinMax => obs.range()?
+        .Percentile(p) => obs.calibrate_percentile(p)?
+        .Mse => obs.calibrate_mse(bits, scheme)?
+        .Entropy => obs.calibrate_entropy(bits, signed)?
+    }
+    quant_params_from_range(mn, mx, bits, scheme)?
+}
+
+// --- SmoothQuant (Xiao et al., 2023) activation-to-weight outlier migration ---
+
+/// Calibration observer collecting per-input-channel activation absmax statistics
+/// `max(|X[..., j]|)` across batches for SmoothQuant scale computation.
+pub struct SmoothQuantObserver {
+    priv in_features: u64
+    priv act_max: Vec<f32>
+    priv batches: u64
+}
+
+/// Creates a `SmoothQuantObserver` tracking `in_features` input channels.
+pub fn SmoothQuantObserver.new(in_features: u64) -> SmoothQuantObserver fails { Error } {
+    if in_features == 0 { fail .InvalidHyperparameter }
+    SmoothQuantObserver {
+        in_features,
+        act_max: Vec.filled(in_features, 0.0f32),
+        batches: 0,
+    }
+}
+
+/// Observes a calibration activation tensor `x` of shape `[..., in_features]` and updates
+/// per-channel maximum absolute values using AVX2 SIMD.
+pub fn SmoothQuantObserver.observe(mut obs: SmoothQuantObserver, x: Tensor) fails { Error } {
+    let shape = x.shape()
+    if shape.is_empty() || shape[shape.len() - 1] != obs.in_features {
+        fail .IncompatibleShapes
+    }
+    let rows = x.numel() / obs.in_features
+    if !q_quant_pc_inner1(x.data(), rows, obs.in_features, mut obs.act_max.view_of_mut()) {
+        fail .NonFinite
+    }
+    obs.batches += 1
+}
+
+/// Resets accumulated activation statistics in `obs`.
+pub fn SmoothQuantObserver.reset(mut obs: SmoothQuantObserver) {
+    obs.act_max = Vec.filled(obs.in_features, 0.0f32)
+    obs.batches = 0
+}
+
+/// Returns the number of batches observed by `obs`.
+pub fn SmoothQuantObserver.num_batches(obs: SmoothQuantObserver) -> u64 { obs.batches }
+
+/// Returns the observed per-channel activation absmax tensor of shape `[in_features]`.
+pub fn SmoothQuantObserver.act_scales(obs: SmoothQuantObserver) -> Tensor fails { Error } {
+    if obs.batches == 0 { fail .InvalidHyperparameter }
+    Tensor.from_vec([obs.in_features], obs.act_max.clone())?
+}
+
+/// Computes SmoothQuant per-input-channel migration scales:
+/// `s[j] = max(act_max[j], eps)^alpha / max(max_i |weight[i, j]|, eps)^(1 - alpha)`
+/// for `act_max: [in_features]`, `weight: [out_features, in_features]`, `alpha in [0.0, 1.0]`, `eps > 0`.
+/// Dead channels (`act_max[j] == 0` and `weight_max[j] == 0`) receive unit scale `1.0`.
+pub fn smoothquant_compute_scales(
+    act_max: Tensor,
+    weight: Tensor,
+    alpha: f32,
+    eps: f32,
+) -> Tensor fails { Error } {
+    if act_max.rank() != 1 { fail .RankMismatch { expected: 1, actual: act_max.rank() } }
+    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
+    if !alpha.is_finite() || alpha < 0.0 || alpha > 1.0 { fail .InvalidHyperparameter }
+    if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
+    let out_features = weight.shape()[0]
+    let in_features = weight.shape()[1]
+    if act_max.shape()[0] != in_features { fail .IncompatibleShapes }
+
+    let a_vals = act_max.data()
+    for v in a_vals {
+        if !v.is_finite() || v < 0.0 { fail .InvalidHyperparameter }
+    }
+    let w_max = Vec.filled(in_features, 0.0f32)
+    if !q_quant_pc_inner1(weight.data(), out_features, in_features, mut w_max.view_of_mut()) {
+        fail .NonFinite
+    }
+
+    let a_exp = alpha.to_f64()
+    let w_exp = 1.0 - a_exp
+    let eps_d = eps.to_f64()
+    let scales = Vec.filled(in_features, 1.0f32)
+    for j in 0..in_features {
+        let av = a_vals[j].to_f64()
+        let wv = w_max[j].to_f64()
+        if av == 0.0 && wv == 0.0 {
+            scales[j] = 1.0f32
+        } else {
+            let sa = std.f64.max(av, eps_d).pow(a_exp)
+            let sw = std.f64.max(wv, eps_d).pow(w_exp)
+            let s = (sa / sw).to_f32()
+            if !s.is_finite() || s <= 0.0 { fail .NonFinite }
+            scales[j] = s
+        }
+    }
+    Tensor.from_vec([in_features], move scales)?
+}
+
+/// Applies SmoothQuant channel scaling `(X_smooth, W_smooth) = (X / s, W * s)` for
+/// `x: [..., in_features]`, `weight: [out_features, in_features]`, and positive `scales: [in_features]`,
+/// preserving exact linear equivalence `X_smooth @ W_smooth^T == X @ weight^T`.
+pub fn smoothquant_apply(
+    x: Tensor,
+    weight: Tensor,
+    scales: Tensor,
+) -> (Tensor, Tensor) fails { Error } {
+    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
+    if scales.rank() != 1 { fail .RankMismatch { expected: 1, actual: scales.rank() } }
+    let out_features = weight.shape()[0]
+    let in_features = weight.shape()[1]
+    if scales.shape()[0] != in_features { fail .IncompatibleShapes }
+    let x_shape = x.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != in_features {
+        fail .IncompatibleShapes
+    }
+    let s_vals = scales.data()
+    let inv_s = Vec.filled(in_features, 1.0f32)
+    for j in 0..in_features {
+        let s = s_vals[j]
+        if !s.is_finite() || s <= 0.0 { fail .InvalidHyperparameter }
+        let inv = (1.0 / s.to_f64()).to_f32()
+        if !inv.is_finite() || inv <= 0.0 { fail .NonFinite }
+        inv_s[j] = inv
+    }
+
+    let x_rows = x.numel() / in_features
+    let x_out = Vec.filled(x.numel(), 0.0f32)
+    q_scale_rows_f32(x.data(), inv_s.view_of(), x_rows, in_features, mut x_out.view_of_mut())
+    let w_out = Vec.filled(weight.numel(), 0.0f32)
+    q_scale_rows_f32(weight.data(), s_vals, out_features, in_features, mut w_out.view_of_mut())
+    (
+        Tensor.from_vec(x_shape, move x_out)?,
+        Tensor.from_vec([out_features, in_features], move w_out)?,
+    )
+}
+
+/// SmoothQuant quantized linear layer (`y = ((x / s) @ (W * s)^T) + b`) storing inverse input
+/// smoothing scales, quantized smoothed weights `[out_features, in_features]`, optional bias,
+/// and optional static PTQ activation quantization parameters for W8A8 execution.
+pub struct SmoothQuantLinear {
+    priv inv_scales: Vec<f32>
+    priv weight: QuantizedTensor
+    priv bias: Option<Tensor>
+    priv act_params: Option<QuantParams>
+    priv in_features: u64
+    priv out_features: u64
+}
+
+/// Constructs a `SmoothQuantLinear` from an `[out_features, in_features]` weight matrix,
+/// optional `[out_features]` bias, calibrated per-channel activation absmax `act_max: [in_features]`,
+/// migration exponent `alpha in [0.0, 1.0]`, stability clamp `eps > 0`, and weight `QuantLinearMode`.
+pub fn SmoothQuantLinear.from_weights_out_in(
+    weight_out_in: Tensor,
+    bias: Option<Tensor>,
+    act_max: Tensor,
+    alpha: f32,
+    eps: f32,
+    mode: QuantLinearMode,
+) -> SmoothQuantLinear fails { Error } {
+    if weight_out_in.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_out_in.rank() }
+    }
+    let out_features = weight_out_in.shape()[0]
+    let in_features = weight_out_in.shape()[1]
+    tc_check_linear_bias(bias, out_features)?
+    let scales = smoothquant_compute_scales(act_max, weight_out_in, alpha, eps)?
+    let s_vals = scales.data()
+    let inv_scales = Vec.filled(in_features, 1.0f32)
+    for j in 0..in_features {
+        inv_scales[j] = (1.0 / s_vals[j].to_f64()).to_f32()
+    }
+    let w_smooth_vals = Vec.filled(weight_out_in.numel(), 0.0f32)
+    q_scale_rows_f32(weight_out_in.data(), s_vals, out_features, in_features, mut w_smooth_vals.view_of_mut())
+    let w_smooth = Tensor.from_vec([out_features, in_features], move w_smooth_vals)?
+    let q = match mode {
+        .Int8PerTensor => QuantizedTensor.quantize_i8_symmetric(w_smooth)?
+        .Int8PerChannel => QuantizedTensor.quantize_per_channel_i8(w_smooth, 0)?
+        .Int4PerTensor => QuantizedTensor.quantize_i4_symmetric(w_smooth)?
+    }
+    SmoothQuantLinear {
+        inv_scales,
+        weight: q,
+        bias: bias.clone(),
+        act_params: .None,
+        in_features,
+        out_features,
+    }
+}
+
+/// Constructs a `SmoothQuantLinear` from an `[in_features, out_features]` weight matrix
+/// (matching `QuantizedLinear.from_weights`), optional bias, and SmoothQuant calibration parameters.
+pub fn SmoothQuantLinear.from_weights(
+    weight_in_out: Tensor,
+    bias: Option<Tensor>,
+    act_max: Tensor,
+    alpha: f32,
+    eps: f32,
+    mode: QuantLinearMode,
+) -> SmoothQuantLinear fails { Error } {
+    let (wt, _, _) = q_transpose_linear_weight(weight_in_out, bias)?
+    SmoothQuantLinear.from_weights_out_in(wt, bias, act_max, alpha, eps, mode)?
+}
+
+/// Configures static calibrated signed 8-bit activation `QuantParams` for W8A8 inference.
+pub fn SmoothQuantLinear.set_act_params(
+    mut layer: SmoothQuantLinear,
+    params: QuantParams,
+) fails { Error } {
+    if !params.scale.is_finite() || params.scale <= 0.0 || params.bits != 8u8 || params.zero_point < -128 || params.zero_point > 127 {
+        fail .InvalidHyperparameter
+    }
+    layer.act_params = .Some(params)
+}
+
+/// Returns the input feature dimension (`K`) of `l`.
+pub fn SmoothQuantLinear.in_features(l: SmoothQuantLinear) -> u64 { l.in_features }
+/// Returns the output feature dimension (`N`) of `l`.
+pub fn SmoothQuantLinear.out_features(l: SmoothQuantLinear) -> u64 { l.out_features }
+/// Returns the inverse smoothing scales (`1 / s`) applied to input activations.
+pub fn SmoothQuantLinear.inv_scales(l: SmoothQuantLinear) -> [f32] { l.inv_scales.view_of() }
+/// Returns a borrowed view of the quantized smoothed `[out_features, in_features]` weights.
+pub fn SmoothQuantLinear.weight(l: SmoothQuantLinear) -> view QuantizedTensor from { l } { l.weight }
+
+/// Eager W8A32 / W4A32 forward pass applying inverse SmoothQuant activation scaling
+/// followed by tiled SIMD quantized linear projection.
+pub fn SmoothQuantLinear.forward(layer: SmoothQuantLinear, x: Tensor) -> Tensor fails { Error } {
+    let (out_dims, rows) = q_linear_layout(
+        layer.out_features, layer.in_features, x.shape(), x.numel(), .None,
+    )?
+    let x_smooth = Vec.filled(rows * layer.in_features, 0.0f32)
+    q_scale_rows_f32(x.data(), layer.inv_scales.view_of(), rows, layer.in_features, mut x_smooth.view_of_mut())
+    let out = Vec.filled(rows * layer.out_features, 0.0f32)
+    let bias_slice: Option<[f32]> = match layer.bias {
+        .Some(b) => .Some(b.data())
+        .None => .None
+    }
+    let w = layer.weight
+    let k = layer.in_features
+    q_tiled_project_f32(x_smooth.view_of(), rows, layer.out_features, k, bias_slice, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+        q_decode_qt_row_slice(w, o, k0, kc, k, mut dst)
+    }
+    Tensor.from_vec(out_dims.view_of(), move out)?
+}
+
+/// Eager W8A8 integer forward pass applying inverse SmoothQuant activation scaling,
+/// quantizing smoothed activations to signed 8-bit integers (using static `act_params` if set,
+/// or dynamic per-row symmetric quantization otherwise), and executing zero-pack AVX2 `VPMADDWD` GEMM.
+pub fn SmoothQuantLinear.forward_w8a8(layer: SmoothQuantLinear, x: Tensor) -> Tensor fails { Error } {
+    if layer.weight.block_storage.is_some() || !layer.weight.signed || layer.weight.bits() != 8u8 {
+        fail .UnsupportedDType
+    }
+    let (out_dims, rows) = q_linear_layout(
+        layer.out_features, layer.in_features, x.shape(), x.numel(), .None,
+    )?
+    let x_smooth_vals = Vec.filled(rows * layer.in_features, 0.0f32)
+    q_scale_rows_f32(x.data(), layer.inv_scales.view_of(), rows, layer.in_features, mut x_smooth_vals.view_of_mut())
+    let x2d = Tensor.from_vec([rows, layer.in_features], move x_smooth_vals)?
+    let xq = match layer.act_params {
+        .Some(p) => QuantizedTensor.quantize_with_params(x2d, p, true)?
+        .None => QuantizedTensor.quantize_per_channel_i8(x2d, 0)?
+    }
+    let y2d = quantized_matmul_i8_nt(xq, layer.weight, layer.bias)?
+    Tensor.from_vec(out_dims.view_of(), y2d.data().to_vec())?
+}

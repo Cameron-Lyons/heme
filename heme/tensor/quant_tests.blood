@@ -497,3 +497,295 @@ test "group-wise W4A16 GPTQ (with g_idx) and AWQ (with activation scaling) and G
         2, 4, 4, .Gptq, Vec.filled(4, 0u8), [1.0, 1.0], [0u8, 16u8], .None, .None,
     )) is .Err(.InvalidHyperparameter)
 }
+
+test "SIMD quantized GEMM fast paths match dequantized reference across odd and large shapes" {
+    let rng = std.rand.seeded(808)
+
+    // 1. W8A8 odd N (1, 2, 3, 5, 19), odd M (7), direct (K=37) and multi-pass (K=540), plus non-zero ZP.
+    let a_small = Tensor.from_vec([7, 37], Vec.from_fn(7 * 37) { _ => rng.range_f32(-1.5, 1.5) })?
+    let qa_small = QuantizedTensor.quantize_per_channel_i8(a_small, 0)?
+    let odd_ns: [u64; 5] = [1, 2, 3, 5, 19]
+    for n in odd_ns {
+        let b = Tensor.from_vec([37, n], Vec.from_fn(37 * n) { _ => rng.range_f32(-1.2, 1.2) })?
+        let qb = QuantizedTensor.quantize_per_channel_i8(b, 1)?
+        let y = quantized_matmul_i8(qa_small, qb)?
+        let y_ref = qa_small.dequantize().matmul(qb.dequantize())?
+        assert_close_f32(y.data(), y_ref.data(), 1e-3)
+        // Also exercise q_small_n_gemm (n=1,2,3) and per-column axis=1 SIMD decode.
+        let qa_col = QuantizedTensor.quantize_per_channel_i8(a_small, 1)?
+        assert_close_f32(qa_col.matmul_f32(b)?.data(), qa_col.dequantize().matmul(b)?.data(), 1e-3)
+    }
+
+    // Multi-pass W8A8 (K = 540 > Q_KC_I8 = 512) with asymmetric signed zero-points (tests AVX2 col_sums & rem panel).
+    let a_big = Tensor.from_vec([5, 540], Vec.from_fn(5 * 540) { _ => rng.range_f32(-0.5, 2.5) })?
+    let b_big = Tensor.from_vec([540, 19], Vec.from_fn(540 * 19) { _ => rng.range_f32(-2.0, 0.4) })?
+    let pa = quant_params_from_range(-0.5, 2.5, 8u8, .SignedAsymmetric)?
+    let pb = quant_params_from_range(-2.0, 0.4, 8u8, .SignedAsymmetric)?
+    assert pa.zero_point != 0 && pb.zero_point != 0
+    let qa_asym = QuantizedTensor.quantize_with_params(a_big, pa, true)?
+    let qb_asym = QuantizedTensor.quantize_with_params(b_big, pb, true)?
+    let y_big = quantized_matmul_i8(qa_asym, qb_asym)?
+    let y_big_ref = qa_asym.dequantize().matmul(qb_asym.dequantize())?
+    assert_close_f32(y_big.data(), y_big_ref.data(), 2e-2)
+
+    // 2. Direct NT W8A8 (quantized_matmul_i8_nt), QuantizedLinear.forward_w8a8, and QuantizedLinear.forward_f16.
+    let w_out_in = Tensor.from_vec([19, 64], Vec.from_fn(19 * 64) { _ => rng.range_f32(-0.8, 0.8) })?
+    let bias = Tensor.from_vec([19], Vec.from_fn(19) { i => (i.to_f32() - 9.0) * 0.05 })?
+    let x_rows = Tensor.from_vec([5, 64], Vec.from_fn(5 * 64) { _ => rng.range_f32(-0.6, 1.4) })?
+    let px = quant_params_from_range(-0.6, 1.4, 8u8, .SignedAsymmetric)?
+    let xq_asym = QuantizedTensor.quantize_with_params(x_rows, px, true)?
+    let wq_pc = QuantizedTensor.quantize_per_channel_i8(w_out_in, 0)?
+    let nt_out = quantized_matmul_i8_nt(xq_asym, wq_pc, .Some(bias.clone()))?
+    let nt_ref = xq_asym.dequantize().matmul(wq_pc.dequantize().transpose()?)?.add(bias)?
+    assert_close_f32(nt_out.data(), nt_ref.data(), 1e-3)
+
+    let qlin = QuantizedLinear.from_weights(w_out_in.transpose()?, .Some(bias.clone()), .Int8PerChannel)?
+    let x3d = Tensor.from_vec([2, 3, 64], Vec.from_fn(2 * 3 * 64) { _ => rng.range_f32(-0.7, 0.7) })?
+    let y_w8a8 = qlin.forward_w8a8(x3d)?
+    assert y_w8a8.shape().eq([2, 3, 19])
+    let y_fp32 = x3d.matmul(w_out_in.transpose()?)?.add(bias)?
+    assert_close_f32(y_w8a8.data(), y_fp32.data(), 0.12)
+
+    let qlin_i4 = QuantizedLinear.from_weights(w_out_in.transpose()?, .Some(bias.clone()), .Int4PerTensor)?
+    assert (try qlin_i4.forward_w8a8(x3d)) is .Err(.UnsupportedDType)
+    let x3d_f16 = TypedTensor.from_tensor(x3d, .F16)
+    let y_w4a16 = qlin_i4.forward_f16(x3d_f16)?
+    assert y_w4a16.dtype() == .F16 && y_w4a16.shape().eq([2, 3, 19])
+    assert_close_f32(
+        y_w4a16.to_tensor().data(),
+        x3d_f16.to_tensor().matmul(qlin_i4.weight().dequantize().transpose()?)?.add(bias)?.data(),
+        0.04,
+    )
+
+    // 3. Single-row (rows == 1) direct AVX2 GEMV fast paths for NF4 (plain + DQ) and GroupQuantized (GPTQ + AWQ).
+    let x1 = Tensor.from_vec([1, 64], Vec.from_fn(64) { _ => rng.range_f32(-0.9, 0.9) })?
+    let q_nf4 = Nf4QuantizedTensor.quantize(w_out_in, 32)?
+    let q_nf4_dq = Nf4QuantizedTensor.quantize_double(w_out_in, 32, 8)?
+    assert_close_f32(
+        q_nf4.linear_forward(x1, .Some(bias.clone()))?.data(),
+        x1.matmul(q_nf4.dequantize().transpose()?)?.add(bias)?.data(),
+        1e-4,
+    )
+    assert_close_f32(
+        q_nf4_dq.linear_forward(x1, .Some(bias.clone()))?.data(),
+        x1.matmul(q_nf4_dq.dequantize().transpose()?)?.add(bias)?.data(),
+        1e-4,
+    )
+
+    let q_gptq = GroupQuantizedTensor.quantize_gptq(w_out_in, 32, .None)?
+    let awq_s = Vec.from_fn(64) { i => 0.6 + (i % 7).to_f32() * 0.15 }
+    let q_awq = GroupQuantizedTensor.quantize_awq(w_out_in, 32, .Some(awq_s.view_of()))?
+    assert_close_f32(
+        q_gptq.project_f32(x1, .Some(bias.clone()))?.data(),
+        x1.matmul(q_gptq.dequantize().transpose()?)?.add(bias)?.data(),
+        1e-4,
+    )
+    assert_close_f32(
+        q_awq.project_f32(x1, .Some(bias.clone()))?.data(),
+        x1.matmul(q_awq.dequantize().transpose()?)?.add(bias)?.data(),
+        1e-4,
+    )
+
+    // 4. Batched tiled GGUF Q4_0 and Q8_0 (rows >= 6, out_n >= 16 -> 6x16 AVX2 panel path).
+    let w_gguf_f32 = Tensor.from_vec([19, 64], w_out_in.data().to_vec())?
+    let x_prefill = Tensor.from_vec([7, 64], Vec.from_fn(7 * 64) { _ => rng.range_f32(-0.8, 0.8) })?
+    let w_q4 = GgufTensor.from_tensor(w_gguf_f32, .Q4_0)?
+    let w_q8 = GgufTensor.from_tensor(w_gguf_f32, .Q8_0)?
+    assert_close_f32(
+        gguf_q4_0_matmul(x_prefill, w_q4)?.data(),
+        x_prefill.matmul(w_q4.to_tensor()?.transpose()?)?.data(),
+        1e-4,
+    )
+    assert_close_f32(
+        gguf_q8_0_matmul(x_prefill, w_q8)?.data(),
+        x_prefill.matmul(w_q8.to_tensor()?.transpose()?)?.data(),
+        1e-4,
+    )
+
+    // 5. QuantizedTensor.quantize_with_params (u8, i4 affine) & quantize_per_channel_with_params.
+    let p_u8 = quant_params_from_range(-1.0, 3.0, 8u8, .UnsignedAsymmetric)?
+    let tu = Tensor.new([4], [-1.0, 0.0, 1.5, 3.0])?
+    let qu = QuantizedTensor.quantize_with_params(tu, p_u8, false)?
+    assert_close_f32(qu.dequantize().data(), tu.data(), p_u8.scale + 1e-4)
+
+    let p_i4 = quant_params_from_range(-1.0, 6.0, 4u8, .SignedAsymmetric)?
+    let t4 = Tensor.new([5], [-1.0, 0.0, 2.0, 4.0, 6.0])?
+    let q4 = QuantizedTensor.quantize_with_params(t4, p_i4, true)?
+    assert_close_f32(q4.dequantize().data(), t4.data(), 0.5 * p_i4.scale + 1e-4)
+
+    let pc_obs = MinMaxObserver.per_channel(0)
+    pc_obs.observe(w_out_in)?
+    let pc_params = pc_obs.per_channel_params(8u8, .SignedSymmetric)?
+    let q_pc_cal = QuantizedTensor.quantize_per_channel_with_params(w_out_in, 0, pc_params.view_of(), true)?
+    assert_close_f32(q_pc_cal.dequantize().data(), wq_pc.dequantize().data(), 1e-5)
+}
+
+test "PTQ calibration observers: MinMax, MovingAverageMinMax, and Histogram (Percentile, MSE, Entropy)" {
+    // 1. MinMaxObserver per-tensor and per-channel across multiple batches.
+    let mm = MinMaxObserver.new()
+    assert mm.num_batches() == 0
+    assert (try mm.range()) is .Err(.InvalidHyperparameter)
+    mm.observe(Tensor.new([4], [-2.0, 0.5, 1.0, 3.0])?)?
+    mm.observe(Tensor.new([4], [-5.0, -1.0, 2.0, 1.5])?)?
+    assert mm.num_batches() == 2
+    let (mn, mx) = mm.range()?
+    assert mn == -5.0 && mx == 3.0
+    let qp_sym = mm.quant_params(8u8, .SignedSymmetric)?
+    assert qp_sym.zero_point == 0 && (qp_sym.scale - 5.0 / 127.0).abs() < 1e-6
+    let qp_u8 = mm.quant_params(8u8, .UnsignedAsymmetric)?
+    assert qp_u8.zero_point > 0 && (qp_u8.scale - 8.0 / 255.0).abs() < 1e-6
+    mm.reset()
+    assert mm.num_batches() == 0
+
+    let mm_pc = MinMaxObserver.per_channel(0)
+    mm_pc.observe(Tensor.new([2, 3], [-0.1, 0.0, 0.2, -10.0, 5.0, 20.0])?)?
+    mm_pc.observe(Tensor.new([2, 3], [-0.3, 0.1, 0.1, -30.0, 0.0, 10.0])?)?
+    let (cmin, cmax) = mm_pc.channel_ranges()?
+    assert_close_f32(cmin.view_of(), [-0.3, -30.0], 1e-6)
+    assert_close_f32(cmax.view_of(), [0.2, 20.0], 1e-6)
+    let pc_ps = mm_pc.per_channel_params(8u8, .SignedSymmetric)?
+    assert pc_ps.len() == 2 && pc_ps[0].scale < 0.01 && pc_ps[1].scale > 0.2
+    assert (try mm_pc.observe(Tensor.new([3, 3], Vec.filled(9, 1.0f32))?)) is .Err(.SizeMismatch)
+
+    // 2. MovingAverageMinMaxObserver damps transient outlier batches cleanly.
+    assert (try MovingAverageMinMaxObserver.new(0.0)) is .Err(.InvalidHyperparameter)
+    assert (try MovingAverageMinMaxObserver.new(1.5)) is .Err(.InvalidHyperparameter)
+    let ema = MovingAverageMinMaxObserver.new(0.1)?
+    ema.observe(Tensor.new([4], [-1.0, 0.0, 0.5, 1.0])?)?
+    ema.observe(Tensor.new([4], [-11.0, 0.0, 0.5, 11.0])?)?
+    let (emn, emx) = ema.range()?
+    // 0.9 * (-1.0) + 0.1 * (-11.0) = -2.0; 0.9 * 1.0 + 0.1 * 11.0 = 2.0.
+    assert (emn - (-2.0)).abs() < 1e-5 && (emx - 2.0).abs() < 1e-5
+
+    // 3. HistogramObserver with dynamic re-binning and outlier clipping beats naive MinMax.
+    let rng = std.rand.seeded(919)
+    let h = HistogramObserver.with_bins(512)?
+    // Batch 1: bell-shaped (approx normal) bulk values in [-1.0, 1.0].
+    let bulk_vals = Vec.from_fn(2000) { _ =>
+        (rng.range_f32(-1.0, 1.0) + rng.range_f32(-1.0, 1.0) + rng.range_f32(-1.0, 1.0)) / 3.0
+    }
+    h.observe(Tensor.from_vec([2000], bulk_vals.clone())?)?
+    // Batch 2: bell-shaped bulk plus 2 outliers at +-6.0 triggering dynamic range re-binning.
+    let b2 = Vec.from_fn(2000) { i =>
+        if i == 0 {
+            -6.0f32
+        } else if i == 1 {
+            6.0f32
+        } else {
+            (rng.range_f32(-1.0, 1.0) + rng.range_f32(-1.0, 1.0) + rng.range_f32(-1.0, 1.0)) / 3.0
+        }
+    }
+    h.observe(Tensor.from_vec([2000], move b2)?)?
+    assert h.num_batches() == 2 && h.total_count() == 4000
+    let (hmin, hmax) = h.range()?
+    assert hmin == -6.0 && hmax == 6.0
+
+    let p_mm = h.quant_params(4u8, .SignedSymmetric, .MinMax)?
+    let p_pct = h.quant_params(4u8, .SignedSymmetric, .Percentile(99.5))?
+    let p_mse = h.quant_params(4u8, .SignedSymmetric, .Mse)?
+    let p_ent = h.quant_params(4u8, .SignedSymmetric, .Entropy)?
+
+    // Clipped methods must choose a much smaller scale than naive MinMax (6 / 7 ~ 0.857).
+    assert p_pct.scale < p_mm.scale * 0.25
+    assert p_mse.scale < p_mm.scale * 0.35
+    assert p_ent.scale < p_mm.scale * 0.5
+
+    // Verify calibrated MSE and Percentile params achieve dramatically lower quantization MSE on bulk data!
+    let eval_t = Tensor.from_vec([2000], move bulk_vals)?
+    let dq_mm = QuantizedTensor.quantize_with_params(eval_t, p_mm, true)?.dequantize()
+    let dq_mse = QuantizedTensor.quantize_with_params(eval_t, p_mse, true)?.dequantize()
+    let dq_pct = QuantizedTensor.quantize_with_params(eval_t, p_pct, true)?.dequantize()
+    let err_mm = 0.0f64
+    let err_mse = 0.0f64
+    let err_pct = 0.0f64
+    for i in 0..2000 {
+        let orig = eval_t.data()[i].to_f64()
+        let d0 = orig - dq_mm.data()[i].to_f64()
+        let d1 = orig - dq_mse.data()[i].to_f64()
+        let d2 = orig - dq_pct.data()[i].to_f64()
+        err_mm += d0 * d0
+        err_mse += d1 * d1
+        err_pct += d2 * d2
+    }
+    assert err_mse < err_mm * 0.1
+    assert err_pct < err_mm * 0.1
+}
+
+test "SmoothQuant observer, scale computation, exact equivalence, and W8A8 outlier migration" {
+    let rng = std.rand.seeded(1024)
+    let in_f: u64 = 32
+    let out_f: u64 = 16
+
+    // Construct weights with moderate uniform magnitudes and activations with severe 80x channel outliers
+    // in channels 3 and 19 (classic transformer emergent outlier channels).
+    let w_out_in = Tensor.from_vec([out_f, in_f], Vec.from_fn(out_f * in_f) { _ => rng.range_f32(-0.5, 0.5) })?
+    let bias = Tensor.from_vec([out_f], Vec.from_fn(out_f) { i => (i.to_f32() - 8.0) * 0.04 })?
+    let x_cal1 = Tensor.from_vec([2, 4, in_f], Vec.from_fn(8 * in_f) { i =>
+        let c = i % in_f
+        let base = rng.range_f32(-0.4, 0.4)
+        if c == 3 || c == 19 { base * 80.0 } else { base }
+    })?
+    let x_cal2 = Tensor.from_vec([2, 4, in_f], Vec.from_fn(8 * in_f) { i =>
+        let c = i % in_f
+        let base = rng.range_f32(-0.4, 0.4)
+        if c == 3 || c == 19 { base * 80.0 } else { base }
+    })?
+
+    // 1. Observe activations with SmoothQuantObserver.
+    let sq_obs = SmoothQuantObserver.new(in_f)?
+    sq_obs.observe(x_cal1)?
+    sq_obs.observe(x_cal2)?
+    assert sq_obs.num_batches() == 2
+    let act_max = sq_obs.act_scales()?
+    assert act_max.shape().eq([in_f])
+    assert act_max.data()[3] > 10.0 && act_max.data()[19] > 10.0
+    assert act_max.data()[0] < 1.0
+
+    // 2. Compute scales and check exact mathematical invariance (X/s) @ (W*s)^T == X @ W^T.
+    let scales = smoothquant_compute_scales(act_max, w_out_in, 0.5, 1e-5)?
+    assert scales.data()[3] > 4.0 && scales.data()[19] > 4.0
+    let (x_sm, w_sm) = smoothquant_apply(x_cal1, w_out_in, scales)?
+    let y_exact = x_cal1.matmul(w_out_in.transpose()?)?
+    let y_sm_exact = x_sm.matmul(w_sm.transpose()?)?
+    assert_close_f32(y_sm_exact.data(), y_exact.data(), 1e-4)
+
+    // 3. Compare naive W8A8 QuantizedLinear vs SmoothQuantLinear (both dynamic and static PTQ-calibrated W8A8).
+    let w_in_out = w_out_in.transpose()?
+    let naive_lin = QuantizedLinear.from_weights(w_in_out, .Some(bias.clone()), .Int8PerChannel)?
+    let sq_lin = SmoothQuantLinear.from_weights(w_in_out, .Some(bias.clone()), act_max, 0.5, 1e-5, .Int8PerChannel)?
+    assert sq_lin.in_features() == in_f && sq_lin.out_features() == out_f
+
+    // Calibrate static activation QuantParams on smoothed activations via MinMaxObserver.
+    let act_obs = MinMaxObserver.new()
+    act_obs.observe(x_sm)?
+    let sq_lin_static = SmoothQuantLinear.from_weights_out_in(w_out_in, .Some(bias.clone()), act_max, 0.5, 1e-5, .Int8PerChannel)?
+    sq_lin_static.set_act_params(act_obs.quant_params(8u8, .SignedSymmetric)?)?
+
+    let y_ref = y_exact.add(bias)?
+    let y_naive = naive_lin.forward_w8a8(x_cal1)?
+    let y_sq_dyn = sq_lin.forward_w8a8(x_cal1)?
+    let y_sq_stat = sq_lin_static.forward_w8a8(x_cal1)?
+    let y_sq_f32 = sq_lin.forward(x_cal1)?
+    assert y_sq_dyn.shape().eq([2, 4, out_f])
+    assert y_sq_stat.shape().eq([2, 4, out_f])
+    assert_close_f32(y_sq_f32.data(), y_ref.data(), 0.25)
+
+    // Compute L1 errors: SmoothQuant migrates activation outliers into weights, slashing W8A8 quantization error!
+    let err_naive = 0.0f64
+    let err_sq_dyn = 0.0f64
+    let err_sq_stat = 0.0f64
+    for i in 0..y_ref.numel() {
+        let r = y_ref.data()[i].to_f64()
+        err_naive += (y_naive.data()[i].to_f64() - r).abs()
+        err_sq_dyn += (y_sq_dyn.data()[i].to_f64() - r).abs()
+        err_sq_stat += (y_sq_stat.data()[i].to_f64() - r).abs()
+    }
+    assert err_sq_dyn < err_naive * 0.5
+    assert err_sq_stat < err_naive * 0.5
+
+    // Dead channel (zero act and zero weight) yields unit scale 1.0 cleanly.
+    let z_act = Tensor.zeros([4])?
+    let z_w = Tensor.zeros([2, 4])?
+    let z_sc = smoothquant_compute_scales(z_act, z_w, 0.5, 1e-5)?
+    for v in z_sc.data() { assert v == 1.0 }
+}
