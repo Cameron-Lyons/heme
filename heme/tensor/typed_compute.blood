@@ -423,7 +423,12 @@ priv fn tc_typed_binary(
     b: TypedTensor,
     op: tc_BinOp,
 ) -> TypedTensor fails { Error } {
-    if a.dtype != b.dtype { fail .UnsupportedDType }
+    if a.dtype != b.dtype {
+        let target = DType.promote(a.dtype, b.dtype)?
+        let pa = if a.dtype == target { a.clone() } else { a.cast(target) }
+        let pb = if b.dtype == target { b.clone() } else { b.cast(target) }
+        return tc_typed_binary(pa, pb, op)?
+    }
     let dt = a.dtype
     if dt is .Bool && op is .Sub | .Div { fail .UnsupportedDType }
     let (dims, ls, rs) = broadcast_layout(a.dims.view_of(), b.dims.view_of())?
@@ -1517,10 +1522,15 @@ priv fn tc_gemm_u8(a: [u8], b: [u8], mut c: [u8], m: u64, n: u64, k: u64) {
     tc_gemm_i16_madd_to_u8(a16.view_of(), bt16.view_of(), mut c, m, n, k)
 }
 
-/// Native multi-dtype batched matrix multiplication (`F64` preserves full 53-bit precision,
-/// `I64`/`I32`/`I8`/`U8` use native integer arithmetic, `F16`/`BF16` accumulate in `f32`).
+/// Native multi-dtype batched matrix multiplication with mixed-dtype promotion (`F64` preserves
+/// full 53-bit precision, `I64`/`I32`/`I8`/`U8` use native integer arithmetic, `F16`/`BF16`/`FP8` accumulate in `f32`).
 pub fn typed_matmul(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
-    if a.dtype != b.dtype { fail .UnsupportedDType }
+    if a.dtype != b.dtype {
+        let target = DType.promote(a.dtype, b.dtype)?
+        let pa = if a.dtype == target { a.clone() } else { a.cast(target) }
+        let pb = if b.dtype == target { b.clone() } else { b.cast(target) }
+        return typed_matmul(pa, pb)?
+    }
     let dt = a.dtype
     if dt is .Bool { fail .UnsupportedDType }
     let p = product_shape(a.dims.view_of(), b.dims.view_of())?
@@ -2920,4 +2930,1294 @@ pub fn typed_softmax(t: TypedTensor, axis: u64) -> TypedTensor fails { Error } {
     }
     dt_encode_f64_to_bytes_slice(vals.view_of(), dt, mut out_m)
     TypedTensor { dims: t.dims.clone(), dtype: dt, bytes: out }
+}
+
+// =========================================================================
+// Expanded TypedTensor compute: promotion, unary/trig/math, comparisons,
+// reductions (max/min/prod/var/std/argmax/argmin), layout, indexing, and
+// native low-precision accumulation paths.
+// =========================================================================
+
+@derive(Copy, Eq)
+priv enum tcx_CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+@derive(Copy, Eq)
+priv enum tcx_ExtUnary {
+    Tan, Asin, Acos, Atan, Sinh, Cosh, Asinh, Acosh, Atanh,
+    Log1p, Expm1, Log2, Log10, Exp2,
+}
+
+priv fn tcx_float_result_dtype(dt: DType) -> DType {
+    if dt.is_floating() { dt } else { .F32 }
+}
+
+priv fn tcx_read_i64_at(raw: [u8], dt: DType, i: u64) -> i64 {
+    match dt {
+        .I64 => std.bytes.load_i64_le(raw, i * 8)
+        .I32 => std.bytes.load_i32_le(raw, i * 4).to_i64()
+        .I8 => raw[i].to_i8().to_i64()
+        .U8 => raw[i].to_i64()
+        .Bool => if raw[i] != 0u8 { 1i64 } else { 0i64 }
+        _ => tc_read_f64(raw, dt, i).to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn tcx_write_i64_at(mut out: [u8], dt: DType, i: u64, v: i64) {
+    match dt {
+        .I64 => std.bytes.store_u64_le_slice(mut out, i * 8, v.cast_unsigned())
+        .I32 => std.bytes.store_u32_le_slice(mut out, i * 4, v.to_i32().cast_unsigned())
+        .I8 => { out[i] = v.to_i8().to_u8() }
+        .U8 => { out[i] = v.to_u8() }
+        .Bool => { out[i] = if v != 0 { 1u8 } else { 0u8 } }
+        _ => tcx_write_f64_at(mut out, dt, i, v.to_f64())
+    }
+}
+
+priv fn tcx_write_f64_at(mut out: [u8], dt: DType, i: u64, v: f64) {
+    match dt {
+        .F64 => std.bytes.store_u64_le_slice(mut out, i * 8, v.to_bits())
+        .F32 => std.bytes.store_u32_le_slice(mut out, i * 4, v.to_f32().to_bits())
+        .F16 => std.bytes.store_u16_le_slice(mut out, i * 2, f32_to_f16_bits(v.to_f32()))
+        .BF16 => std.bytes.store_u16_le_slice(mut out, i * 2, f32_to_bf16_bits(v.to_f32()))
+        .F8E4M3 => { out[i] = f32_to_f8e4m3_bits(v.to_f32()) }
+        .F8E5M2 => { out[i] = f32_to_f8e5m2_bits(v.to_f32()) }
+        .I64 => std.bytes.store_u64_le_slice(mut out, i * 8, v.to_i64().cast_unsigned())
+        .I32 => std.bytes.store_u32_le_slice(mut out, i * 4, v.to_i32().cast_unsigned())
+        .I8 => { out[i] = v.to_i8().to_u8() }
+        .U8 => { out[i] = v.to_u8() }
+        .Bool => { out[i] = if v != 0.0 { 1u8 } else { 0u8 } }
+    }
+}
+
+@inline(always)
+priv fn tcx_f64_unary(v: f64, op: Unary) -> f64 {
+    match op {
+        .Neg => -v
+        .Square => v * v
+        .Sqrt => v.sqrt()
+        .Exp => v.exp()
+        .Log => v.ln()
+        .Tanh => v.tanh()
+        .Sigmoid => {
+            let z = (-v.abs()).exp()
+            if v >= 0.0 { 1.0 / (1.0 + z) } else { z / (1.0 + z) }
+        }
+        .Softplus => v.max(0.0) + (-v.abs()).exp().log1p()
+        .Relu => if v < 0.0 { 0.0 } else { v }
+        .Positive => if v > 0.0 { 1.0 } else { 0.0 }
+        .Abs => v.abs()
+        .Sign => {
+            if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else if v == 0.0 { 0.0 } else { v }
+        }
+        .Sin => v.sin()
+        .Cos => v.cos()
+        .Erf => v.erf()
+        .Rsqrt => 1.0 / v.sqrt()
+        .Floor => v.floor()
+        .Ceil => v.ceil()
+        .Round => v.round()
+        .Silu => {
+            let z = (-v.abs()).exp()
+            let s = if v >= 0.0 { 1.0 / (1.0 + z) } else { z / (1.0 + z) }
+            v * s
+        }
+        .Gelu => {
+            let inv_sqrt2: f64 = 0.707106781186547524400844362104849039
+            0.5 * v * (1.0 + (v * inv_sqrt2).erf())
+        }
+    }
+}
+
+@inline(always)
+priv fn tcx_f64_ext_unary(v: f64, op: tcx_ExtUnary) -> f64 {
+    match op {
+        .Tan => v.tan()
+        .Asin => v.asin()
+        .Acos => v.acos()
+        .Atan => v.atan()
+        .Sinh => v.sinh()
+        .Cosh => v.cosh()
+        .Asinh => {
+            let ax = v.abs()
+            (ax + (ax * ax + 1.0).sqrt()).ln().copysign(v)
+        }
+        .Acosh => {
+            if v < 1.0 { std.f64.NAN } else { (v + ((v - 1.0) * (v + 1.0)).sqrt()).ln() }
+        }
+        .Atanh => {
+            if v.abs() > 1.0 {
+                std.f64.NAN
+            } else if v == 1.0 {
+                std.f64.INFINITY
+            } else if v == -1.0 {
+                std.f64.NEG_INFINITY
+            } else {
+                0.5 * ((1.0 + v) / (1.0 - v)).ln()
+            }
+        }
+        .Log1p => v.log1p()
+        .Expm1 => v.expm1()
+        .Log2 => v.log2()
+        .Log10 => v.log10()
+        .Exp2 => v.exp2()
+    }
+}
+
+priv fn tcx_is_int_preserving_unary(op: Unary) -> bool {
+    match op {
+        .Neg | .Square | .Relu | .Positive | .Abs | .Sign | .Floor | .Ceil | .Round => true
+        _ => false
+    }
+}
+
+/// Applies any `Unary` op natively on `TypedTensor`.
+/// Floating dtypes stay in their native dtype (`F64` computes in 64-bit; `F16`/`BF16`/`FP8` compute
+/// in `f32` and round back); integer dtypes execute integer-closed ops (`Neg`/`Abs`/`Square`/`Relu`/
+/// `Sign`/`Floor`/`Ceil`/`Round`) natively in integer arithmetic and promote transcendentals to `F32`.
+@overflow(wrap)
+pub fn typed_unary(t: TypedTensor, op: Unary) -> TypedTensor {
+    if op is .Relu { return typed_relu(t) }
+    let dt = t.dtype
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    if !dt.is_floating() && tcx_is_int_preserving_unary(op) && !(dt is .Bool) {
+        let out = Vec.filled(raw.len(), 0u8)
+        let om = out.view_of_mut()
+        for i in 0..n {
+            let x = tcx_read_i64_at(raw, dt, i)
+            let y: i64 = match op {
+                .Neg => -x
+                .Square => x * x
+                .Abs => if x < 0 { -x } else { x }
+                .Sign => if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
+                .Positive => if x > 0 { 1 } else { 0 }
+                _ => x
+            }
+            tcx_write_i64_at(mut om, dt, i, y)
+        }
+        return TypedTensor { dims: t.dims.clone(), dtype: dt, bytes: out }
+    }
+    let out_dt = tcx_float_result_dtype(dt)
+    if out_dt is .F64 {
+        let out = Vec.filled(n * 8, 0u8)
+        let om = out.view_of_mut()
+        for i in 0..n {
+            let x = std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8))
+            std.bytes.store_u64_le_slice(mut om, i * 8, tcx_f64_unary(x, op).to_bits())
+        }
+        return TypedTensor { dims: t.dims.clone(), dtype: .F64, bytes: out }
+    }
+    let fvals = decode_dtype_to_f32_vec(raw, dt, n)
+    let res = Vec.filled(n, 0.0f32)
+    unary_into(fvals.view_of(), op, mut res.view_of_mut())
+    TypedTensor { dims: t.dims.clone(), dtype: out_dt, bytes: encode_f32_slice(res.view_of(), out_dt) }
+}
+
+priv fn tcx_ext_unary_eval(t: TypedTensor, op: tcx_ExtUnary) -> TypedTensor {
+    let dt = t.dtype
+    let out_dt = tcx_float_result_dtype(dt)
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let out = Vec.filled(n * out_dt.byte_size(), 0u8)
+    let om = out.view_of_mut()
+    if out_dt is .F64 {
+        for i in 0..n {
+            let x = std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8))
+            std.bytes.store_u64_le_slice(mut om, i * 8, tcx_f64_ext_unary(x, op).to_bits())
+        }
+    } else {
+        for i in 0..n {
+            let x = tc_read_f64(raw, dt, i)
+            tcx_write_f64_at(mut om, out_dt, i, tcx_f64_ext_unary(x, op))
+        }
+    }
+    TypedTensor { dims: t.dims.clone(), dtype: out_dt, bytes: out }
+}
+
+/// Elementwise negation on `TypedTensor`.
+pub fn typed_neg(t: TypedTensor) -> TypedTensor { typed_unary(t, .Neg) }
+/// Elementwise absolute value on `TypedTensor`.
+pub fn typed_abs(t: TypedTensor) -> TypedTensor { typed_unary(t, .Abs) }
+/// Elementwise square on `TypedTensor`.
+pub fn typed_square(t: TypedTensor) -> TypedTensor { typed_unary(t, .Square) }
+/// Elementwise square root on `TypedTensor`.
+pub fn typed_sqrt(t: TypedTensor) -> TypedTensor { typed_unary(t, .Sqrt) }
+/// Elementwise reciprocal square root on `TypedTensor`.
+pub fn typed_rsqrt(t: TypedTensor) -> TypedTensor { typed_unary(t, .Rsqrt) }
+/// Elementwise natural exponential on `TypedTensor`.
+pub fn typed_exp(t: TypedTensor) -> TypedTensor { typed_unary(t, .Exp) }
+/// Elementwise natural logarithm on `TypedTensor`.
+pub fn typed_log(t: TypedTensor) -> TypedTensor { typed_unary(t, .Log) }
+/// Elementwise hyperbolic tangent on `TypedTensor`.
+pub fn typed_tanh(t: TypedTensor) -> TypedTensor { typed_unary(t, .Tanh) }
+/// Elementwise sigmoid on `TypedTensor`.
+pub fn typed_sigmoid(t: TypedTensor) -> TypedTensor { typed_unary(t, .Sigmoid) }
+/// Elementwise softplus on `TypedTensor`.
+pub fn typed_softplus(t: TypedTensor) -> TypedTensor { typed_unary(t, .Softplus) }
+/// Elementwise sign on `TypedTensor`.
+pub fn typed_sign(t: TypedTensor) -> TypedTensor { typed_unary(t, .Sign) }
+/// Elementwise sine on `TypedTensor`.
+pub fn typed_sin(t: TypedTensor) -> TypedTensor { typed_unary(t, .Sin) }
+/// Elementwise cosine on `TypedTensor`.
+pub fn typed_cos(t: TypedTensor) -> TypedTensor { typed_unary(t, .Cos) }
+/// Elementwise error function on `TypedTensor`.
+pub fn typed_erf(t: TypedTensor) -> TypedTensor { typed_unary(t, .Erf) }
+/// Elementwise floor on `TypedTensor`.
+pub fn typed_floor(t: TypedTensor) -> TypedTensor { typed_unary(t, .Floor) }
+/// Elementwise ceiling on `TypedTensor`.
+pub fn typed_ceil(t: TypedTensor) -> TypedTensor { typed_unary(t, .Ceil) }
+/// Elementwise rounding on `TypedTensor`.
+pub fn typed_round(t: TypedTensor) -> TypedTensor { typed_unary(t, .Round) }
+/// Elementwise SiLU (`x * sigmoid(x)`) on `TypedTensor`.
+pub fn typed_silu(t: TypedTensor) -> TypedTensor { typed_unary(t, .Silu) }
+/// Elementwise GELU on `TypedTensor`.
+pub fn typed_gelu(t: TypedTensor) -> TypedTensor { typed_unary(t, .Gelu) }
+/// Elementwise tangent on `TypedTensor`.
+pub fn typed_tan(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Tan) }
+/// Elementwise inverse sine on `TypedTensor`.
+pub fn typed_asin(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Asin) }
+/// Elementwise inverse cosine on `TypedTensor`.
+pub fn typed_acos(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Acos) }
+/// Elementwise inverse tangent on `TypedTensor`.
+pub fn typed_atan(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Atan) }
+/// Elementwise hyperbolic sine on `TypedTensor`.
+pub fn typed_sinh(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Sinh) }
+/// Elementwise hyperbolic cosine on `TypedTensor`.
+pub fn typed_cosh(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Cosh) }
+/// Elementwise inverse hyperbolic sine on `TypedTensor`.
+pub fn typed_asinh(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Asinh) }
+/// Elementwise inverse hyperbolic cosine on `TypedTensor`.
+pub fn typed_acosh(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Acosh) }
+/// Elementwise inverse hyperbolic tangent on `TypedTensor`.
+pub fn typed_atanh(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Atanh) }
+/// Elementwise `ln(1 + x)` on `TypedTensor`.
+pub fn typed_log1p(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Log1p) }
+/// Elementwise `exp(x) - 1` on `TypedTensor`.
+pub fn typed_expm1(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Expm1) }
+/// Elementwise base-2 logarithm on `TypedTensor`.
+pub fn typed_log2(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Log2) }
+/// Elementwise base-10 logarithm on `TypedTensor`.
+pub fn typed_log10(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Log10) }
+/// Elementwise base-2 exponential (`2^x`) on `TypedTensor`.
+pub fn typed_exp2(t: TypedTensor) -> TypedTensor { tcx_ext_unary_eval(t, .Exp2) }
+
+/// Elementwise clamping of `t` to `[lo, hi]` in native dtype precision.
+pub fn typed_clamp(t: TypedTensor, lo: f64, hi: f64) -> TypedTensor fails { Error } {
+    if lo.is_nan() || hi.is_nan() || lo > hi { fail .InvalidHyperparameter }
+    let dt = t.dtype
+    let n = t.numel()
+    let raw = t.bytes.view_of()
+    let out = Vec.filled(raw.len(), 0u8)
+    let om = out.view_of_mut()
+    if !dt.is_floating() && !(dt is .Bool) {
+        let lo_i = lo.ceil().to_i64()
+        let hi_i = hi.floor().to_i64()
+        for i in 0..n {
+            let x = tcx_read_i64_at(raw, dt, i)
+            let c = if x < lo_i { lo_i } else if x > hi_i { hi_i } else { x }
+            tcx_write_i64_at(mut om, dt, i, c)
+        }
+        return TypedTensor { dims: t.dims.clone(), dtype: dt, bytes: out }
+    }
+    for i in 0..n {
+        let x = tc_read_f64(raw, dt, i)
+        let c = if x.is_nan() { x } else if x < lo { lo } else if x > hi { hi } else { x }
+        tcx_write_f64_at(mut om, dt, i, c)
+    }
+    TypedTensor { dims: t.dims.clone(), dtype: dt, bytes: out }
+}
+
+/// Broadcasted elementwise power (`a ** b`) with mixed-dtype promotion.
+pub fn typed_pow(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    let dt = DType.promote(a.dtype, b.dtype)?
+    let out_dt = tcx_float_result_dtype(dt)
+    let (dims, ls, rs) = broadcast_layout(a.dims.view_of(), b.dims.view_of())?
+    let (n, byte_len) = typed_layout(dims.view_of(), out_dt)?
+    let pa = if a.dtype == out_dt { a.clone() } else { a.cast(out_dt) }
+    let pb = if b.dtype == out_dt { b.clone() } else { b.cast(out_dt) }
+    let ab = pa.bytes.view_of()
+    let bb = pb.bytes.view_of()
+    let same = a.dims.view_of().eq(b.dims.view_of())
+    let dv = dims.view_of()
+    let lv = ls.view_of()
+    let rv = rs.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    for i in 0..n {
+        let ia = if same { i } else { source_index(i, dv, lv) }
+        let ib = if same { i } else { source_index(i, dv, rv) }
+        let r = tc_read_f64(ab, out_dt, ia).pow(tc_read_f64(bb, out_dt, ib))
+        tcx_write_f64_at(mut om, out_dt, i, r)
+    }
+    TypedTensor { dims, dtype: out_dt, bytes: out }
+}
+
+priv fn tcx_minmax_binary(a: TypedTensor, b: TypedTensor, is_max: bool) -> TypedTensor fails { Error } {
+    let dt = DType.promote(a.dtype, b.dtype)?
+    let pa = if a.dtype == dt { a.clone() } else { a.cast(dt) }
+    let pb = if b.dtype == dt { b.clone() } else { b.cast(dt) }
+    let (dims, ls, rs) = broadcast_layout(pa.dims.view_of(), pb.dims.view_of())?
+    let (n, byte_len) = typed_layout(dims.view_of(), dt)?
+    let ab = pa.bytes.view_of()
+    let bb = pb.bytes.view_of()
+    let same = pa.dims.view_of().eq(pb.dims.view_of())
+    let dv = dims.view_of()
+    let lv = ls.view_of()
+    let rv = rs.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    if !dt.is_floating() {
+        for i in 0..n {
+            let ia = if same { i } else { source_index(i, dv, lv) }
+            let ib = if same { i } else { source_index(i, dv, rv) }
+            let x = tcx_read_i64_at(ab, dt, ia)
+            let y = tcx_read_i64_at(bb, dt, ib)
+            let r = if is_max { std.num.max(x, y) } else { std.num.min(x, y) }
+            tcx_write_i64_at(mut om, dt, i, r)
+        }
+    } else {
+        for i in 0..n {
+            let ia = if same { i } else { source_index(i, dv, lv) }
+            let ib = if same { i } else { source_index(i, dv, rv) }
+            let x = tc_read_f64(ab, dt, ia)
+            let y = tc_read_f64(bb, dt, ib)
+            let r = if x.is_nan() || y.is_nan() {
+                std.f64.NAN
+            } else if (is_max && x >= y) || (!is_max && x <= y) {
+                x
+            } else {
+                y
+            }
+            tcx_write_f64_at(mut om, dt, i, r)
+        }
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+/// Broadcasted elementwise minimum with mixed-dtype promotion (propagates `NaN` on floats).
+pub fn typed_minimum(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    tcx_minmax_binary(a, b, false)?
+}
+
+/// Broadcasted elementwise maximum with mixed-dtype promotion (propagates `NaN` on floats).
+pub fn typed_maximum(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } {
+    tcx_minmax_binary(a, b, true)?
+}
+
+/// Broadcasted elementwise ternary selection (`cond != 0 ? a : b`) with dtype promotion of `a` and `b`.
+pub fn typed_select(
+    cond: TypedTensor,
+    a: TypedTensor,
+    b: TypedTensor,
+) -> TypedTensor fails { Error } {
+    let dt = DType.promote(a.dtype, b.dtype)?
+    let pa = if a.dtype == dt { a.clone() } else { a.cast(dt) }
+    let pb = if b.dtype == dt { b.clone() } else { b.cast(dt) }
+    let (d1, _, _) = broadcast_layout(cond.dims.view_of(), pa.dims.view_of())?
+    let (dims, _, _) = broadcast_layout(d1.view_of(), pb.dims.view_of())?
+    let (n, byte_len) = typed_layout(dims.view_of(), dt)?
+    let cs = strides_for(cond.dims.view_of(), dims.view_of())?
+    let as_ = strides_for(pa.dims.view_of(), dims.view_of())?
+    let bs = strides_for(pb.dims.view_of(), dims.view_of())?
+    let cb = cond.bytes.view_of()
+    let ab = pa.bytes.view_of()
+    let bb = pb.bytes.view_of()
+    let eb = dt.byte_size()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let dv = dims.view_of()
+    let csv = cs.view_of()
+    let asv = as_.view_of()
+    let bsv = bs.view_of()
+    for i in 0..n {
+        let ic = source_index(i, dv, csv)
+        let take_a = if cond.dtype.is_floating() {
+            tc_read_f64(cb, cond.dtype, ic) != 0.0
+        } else {
+            tcx_read_i64_at(cb, cond.dtype, ic) != 0
+        }
+        let dst_off = i * eb
+        if take_a {
+            let src_off = source_index(i, dv, asv) * eb
+            let _ = std.slice.copy_from(mut om[dst_off..dst_off + eb], ab[src_off..src_off + eb])
+        } else {
+            let src_off = source_index(i, dv, bsv) * eb
+            let _ = std.slice.copy_from(mut om[dst_off..dst_off + eb], bb[src_off..src_off + eb])
+        }
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+// --- Comparisons (returning `DType.Bool` `TypedTensor`) ---
+
+priv fn tcx_compare(a: TypedTensor, b: TypedTensor, op: tcx_CmpOp) -> TypedTensor fails { Error } {
+    let dt = DType.promote(a.dtype, b.dtype)?
+    let pa = if a.dtype == dt { a.clone() } else { a.cast(dt) }
+    let pb = if b.dtype == dt { b.clone() } else { b.cast(dt) }
+    let (dims, ls, rs) = broadcast_layout(pa.dims.view_of(), pb.dims.view_of())?
+    let n = elements(dims.view_of())?
+    let ab = pa.bytes.view_of()
+    let bb = pb.bytes.view_of()
+    let same = pa.dims.view_of().eq(pb.dims.view_of())
+    let dv = dims.view_of()
+    let lv = ls.view_of()
+    let rv = rs.view_of()
+    let out = Vec.filled(n, 0u8)
+    if !dt.is_floating() {
+        for i in 0..n {
+            let ia = if same { i } else { source_index(i, dv, lv) }
+            let ib = if same { i } else { source_index(i, dv, rv) }
+            let x = tcx_read_i64_at(ab, dt, ia)
+            let y = tcx_read_i64_at(bb, dt, ib)
+            let ok = match op {
+                .Eq => x == y
+                .Ne => x != y
+                .Lt => x < y
+                .Le => x <= y
+                .Gt => x > y
+                .Ge => x >= y
+            }
+            out[i] = if ok { 1u8 } else { 0u8 }
+        }
+    } else {
+        for i in 0..n {
+            let ia = if same { i } else { source_index(i, dv, lv) }
+            let ib = if same { i } else { source_index(i, dv, rv) }
+            let x = tc_read_f64(ab, dt, ia)
+            let y = tc_read_f64(bb, dt, ib)
+            let ok = match op {
+                .Eq => x == y
+                .Ne => x != y
+                .Lt => x < y
+                .Le => x <= y
+                .Gt => x > y
+                .Ge => x >= y
+            }
+            out[i] = if ok { 1u8 } else { 0u8 }
+        }
+    }
+    TypedTensor { dims, dtype: .Bool, bytes: out }
+}
+
+/// Broadcasted elementwise equality comparison (`a == b`) returning a `Bool` `TypedTensor`.
+pub fn typed_eq(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { tcx_compare(a, b, .Eq)? }
+/// Broadcasted elementwise inequality comparison (`a != b`) returning a `Bool` `TypedTensor`.
+pub fn typed_ne(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { tcx_compare(a, b, .Ne)? }
+/// Broadcasted elementwise less-than comparison (`a < b`) returning a `Bool` `TypedTensor`.
+pub fn typed_lt(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { tcx_compare(a, b, .Lt)? }
+/// Broadcasted elementwise less-than-or-equal comparison (`a <= b`) returning a `Bool` `TypedTensor`.
+pub fn typed_le(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { tcx_compare(a, b, .Le)? }
+/// Broadcasted elementwise greater-than comparison (`a > b`) returning a `Bool` `TypedTensor`.
+pub fn typed_gt(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { tcx_compare(a, b, .Gt)? }
+/// Broadcasted elementwise greater-than-or-equal comparison (`a >= b`) returning a `Bool` `TypedTensor`.
+pub fn typed_ge(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { tcx_compare(a, b, .Ge)? }
+
+// --- Reductions: max, min, prod, var, std, argmax, argmin & explicit accumulation ---
+
+priv fn tcx_reduce_extrema(
+    t: TypedTensor,
+    axis: Option<u64>,
+    is_max: bool,
+) -> TypedTensor fails { Error } {
+    let dt = t.dtype
+    let (out_dims, outer, width, inner) = tc_reduce_layout(t.dims.view_of(), t.numel(), axis)?
+    let (_, byte_len) = typed_layout(out_dims.view_of(), dt)?
+    let raw = t.bytes.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let plane = width * inner
+    if !dt.is_floating() {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let best = tcx_read_i64_at(raw, dt, obase + k)
+                for j in 1..width {
+                    let v = tcx_read_i64_at(raw, dt, obase + j * inner + k)
+                    if (is_max && v > best) || (!is_max && v < best) { best = v }
+                }
+                tcx_write_i64_at(mut om, dt, dbase + k, best)
+            }
+        }
+    } else {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let best = tc_read_f64(raw, dt, obase + k)
+                for j in 1..width {
+                    let v = tc_read_f64(raw, dt, obase + j * inner + k)
+                    if best.is_nan() || v.is_nan() {
+                        best = std.f64.NAN
+                    } else if (is_max && v > best) || (!is_max && v < best) {
+                        best = v
+                    }
+                }
+                tcx_write_f64_at(mut om, dt, dbase + k, best)
+            }
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: dt, bytes: out }
+}
+
+/// Native multi-dtype maximum globally (`axis = .None`) or along `axis` (keeping singleton dim).
+pub fn typed_max(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } {
+    tcx_reduce_extrema(t, axis, true)?
+}
+
+/// Native multi-dtype minimum globally (`axis = .None`) or along `axis` (keeping singleton dim).
+pub fn typed_min(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } {
+    tcx_reduce_extrema(t, axis, false)?
+}
+
+/// Native multi-dtype product globally (`axis = .None`) or along `axis` (keeping singleton dim).
+/// Floating types accumulate in `f64`; integers accumulate natively in `i64`; `Bool` reduces via AND.
+@overflow(wrap)
+pub fn typed_prod(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } {
+    let dt = t.dtype
+    let (out_dims, outer, width, inner) = tc_reduce_layout(t.dims.view_of(), t.numel(), axis)?
+    let (_, byte_len) = typed_layout(out_dims.view_of(), dt)?
+    let raw = t.bytes.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let plane = width * inner
+    if dt is .Bool {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let all_true = for j in 0..width {
+                    if raw[obase + j * inner + k] == 0u8 { break false }
+                } else {
+                    true
+                }
+                om[dbase + k] = if all_true { 1u8 } else { 0u8 }
+            }
+        }
+    } else if !dt.is_floating() {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let acc: i64 = 1
+                for j in 0..width { acc *= tcx_read_i64_at(raw, dt, obase + j * inner + k) }
+                tcx_write_i64_at(mut om, dt, dbase + k, acc)
+            }
+        }
+    } else {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let acc: f64 = 1.0
+                for j in 0..width { acc *= tc_read_f64(raw, dt, obase + j * inner + k) }
+                tcx_write_f64_at(mut om, dt, dbase + k, acc)
+            }
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: dt, bytes: out }
+}
+
+/// Native multi-dtype variance globally (`axis = .None`) or along `axis` (accumulated in `f64`).
+/// Integer/Bool inputs return `F32`; floating inputs preserve their native dtype.
+pub fn typed_var(
+    t: TypedTensor,
+    axis: Option<u64>,
+    unbiased: bool,
+) -> TypedTensor fails { Error } {
+    let dt = t.dtype
+    let out_dt = tcx_float_result_dtype(dt)
+    let (out_dims, outer, width, inner) = tc_reduce_layout(t.dims.view_of(), t.numel(), axis)?
+    if unbiased && width < 2 { fail .InvalidHyperparameter }
+    let (_, byte_len) = typed_layout(out_dims.view_of(), out_dt)?
+    let raw = t.bytes.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let plane = width * inner
+    let wf = width.to_f64()
+    let denom = if unbiased { (width - 1).to_f64() } else { wf }
+    for o in 0..outer {
+        let obase = o * plane
+        let dbase = o * inner
+        for k in 0..inner {
+            let sum: f64 = 0.0
+            for j in 0..width { sum += tc_read_f64(raw, dt, obase + j * inner + k) }
+            let mu = sum / wf
+            let sq: f64 = 0.0
+            for j in 0..width {
+                let d = tc_read_f64(raw, dt, obase + j * inner + k) - mu
+                sq += d * d
+            }
+            tcx_write_f64_at(mut om, out_dt, dbase + k, sq / denom)
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: out_dt, bytes: out }
+}
+
+/// Native multi-dtype standard deviation globally (`axis = .None`) or along `axis`.
+pub fn typed_std(
+    t: TypedTensor,
+    axis: Option<u64>,
+    unbiased: bool,
+) -> TypedTensor fails { Error } {
+    typed_sqrt(typed_var(t, axis, unbiased)?)
+}
+
+priv fn tcx_arg_extrema(
+    t: TypedTensor,
+    axis: Option<u64>,
+    is_max: bool,
+) -> IndexTensor fails { Error } {
+    let dt = t.dtype
+    let (out_dims, outer, width, inner) = tc_reduce_layout(t.dims.view_of(), t.numel(), axis)?
+    let out_n = elements(out_dims.view_of())?
+    let raw = t.bytes.view_of()
+    let indices = Vec.filled(out_n, 0i64)
+    let plane = width * inner
+    if !dt.is_floating() {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let best_idx: u64 = 0
+                let best_val = tcx_read_i64_at(raw, dt, obase + k)
+                for j in 1..width {
+                    let v = tcx_read_i64_at(raw, dt, obase + j * inner + k)
+                    if (is_max && v > best_val) || (!is_max && v < best_val) {
+                        best_val = v
+                        best_idx = j
+                    }
+                }
+                indices[dbase + k] = best_idx.to_i64()
+            }
+        }
+    } else {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let best_idx: u64 = 0
+                let best_val = tc_read_f64(raw, dt, obase + k)
+                for j in 1..width {
+                    let v = tc_read_f64(raw, dt, obase + j * inner + k)
+                    if (is_max && v > best_val) || (!is_max && v < best_val) {
+                        best_val = v
+                        best_idx = j
+                    }
+                }
+                indices[dbase + k] = best_idx.to_i64()
+            }
+        }
+    }
+    IndexTensor.from_vec(out_dims.view_of(), move indices)?
+}
+
+/// Indices of maximum elements globally (`axis = .None`) or along `axis` (keeping singleton dim).
+pub fn typed_argmax(t: TypedTensor, axis: Option<u64>) -> IndexTensor fails { Error } {
+    tcx_arg_extrema(t, axis, true)?
+}
+
+/// Indices of minimum elements globally (`axis = .None`) or along `axis` (keeping singleton dim).
+pub fn typed_argmin(t: TypedTensor, axis: Option<u64>) -> IndexTensor fails { Error } {
+    tcx_arg_extrema(t, axis, false)?
+}
+
+/// Low-precision matrix multiplication accumulating directly into `out_dtype`
+/// (e.g. `F16`/`BF16`/`FP8` -> `F32`/`F64` without intermediate rounding, or `I8`/`U8` -> `I32`/`I64`).
+pub fn typed_matmul_accum(
+    a: TypedTensor,
+    b: TypedTensor,
+    out_dtype: DType,
+) -> TypedTensor fails { Error } {
+    if out_dtype is .Bool { fail .UnsupportedDType }
+    if a.dtype != b.dtype {
+        let _ = DType.promote(a.dtype, b.dtype)?
+    }
+    let p = product_shape(a.dims.view_of(), b.dims.view_of())?
+    let (total, _) = typed_layout(p.output.view_of(), out_dtype)?
+    let m = p.rows
+    let n = p.cols
+    let k = p.inner
+    let mn = m * n
+    let mk = m * k
+    let kn = k * n
+    let batches = total / mn
+    let batch = p.output.view_of()[0..p.batch_rank]
+    let lv = p.left.view_of()
+    let rv = p.right.view_of()
+    // Fast F16/BF16/FP8/F32 inputs -> F32 output via native SIMD SGEMM without low-precision output rounding.
+    if out_dtype is .F32 && a.dtype.is_floating() && b.dtype.is_floating()
+        && !(a.dtype is .F64) && !(b.dtype is .F64)
+    {
+        let af = decode_dtype_to_f32_vec(a.bytes.view_of(), a.dtype, a.numel())
+        let bf = decode_dtype_to_f32_vec(b.bytes.view_of(), b.dtype, b.numel())
+        let cf = Vec.filled(total, 0.0f32)
+        let av = af.view_of()
+        let bv = bf.view_of()
+        let cm = cf.view_of_mut()
+        for bi in 0..batches {
+            let abase = if batches == 1 { 0 } else { source_index(bi, batch, lv) * mk }
+            let bbase = if batches == 1 { 0 } else { source_index(bi, batch, rv) * kn }
+            tc_sgemm_f32(
+                av[abase..abase + mk], bv[bbase..bbase + kn],
+                mut cm[bi * mn..(bi + 1) * mn], m, n, k,
+            )
+        }
+        return TypedTensor { dims: move p.output, dtype: .F32, bytes: encode_f32_slice(cf.view_of(), .F32) }
+    }
+    // General path: cast operands to accumulation dtype and dispatch native matmul.
+    let ca = if a.dtype == out_dtype { a.clone() } else { a.cast(out_dtype) }
+    let cb = if b.dtype == out_dtype { b.clone() } else { b.cast(out_dtype) }
+    typed_matmul(ca, cb)?
+}
+
+/// Sum reduction accumulating directly into `out_dtype` (e.g. `F16`/`BF16` -> `F32`, `I8`/`U8` -> `I32`/`I64`).
+@overflow(wrap)
+pub fn typed_sum_accum(
+    t: TypedTensor,
+    axis: Option<u64>,
+    out_dtype: DType,
+) -> TypedTensor fails { Error } {
+    if out_dtype is .Bool { fail .UnsupportedDType }
+    let dt = t.dtype
+    let (out_dims, outer, width, inner) = tc_reduce_layout(t.dims.view_of(), t.numel(), axis)?
+    let (_, byte_len) = typed_layout(out_dims.view_of(), out_dtype)?
+    let raw = t.bytes.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let plane = width * inner
+    if !dt.is_floating() && !out_dtype.is_floating() {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let acc: i64 = 0
+                for j in 0..width { acc += tcx_read_i64_at(raw, dt, obase + j * inner + k) }
+                tcx_write_i64_at(mut om, out_dtype, dbase + k, acc)
+            }
+        }
+    } else {
+        for o in 0..outer {
+            let obase = o * plane
+            let dbase = o * inner
+            for k in 0..inner {
+                let acc: f64 = 0.0
+                for j in 0..width { acc += tc_read_f64(raw, dt, obase + j * inner + k) }
+                tcx_write_f64_at(mut om, out_dtype, dbase + k, acc)
+            }
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: out_dtype, bytes: out }
+}
+
+// --- Byte-preserving layout ops on `TypedTensor` (reshape, transpose, permute, slice, concat, pad) ---
+
+/// Reshapes `t` to `shape` preserving element bytes exactly without conversion.
+pub fn typed_reshape(t: TypedTensor, shape: [u64]) -> TypedTensor fails { Error } {
+    let n = elements(shape)?
+    if n != t.numel() { fail .SizeMismatch { expected: n, actual: t.numel() } }
+    TypedTensor { dims: shape.to_vec(), dtype: t.dtype, bytes: t.bytes.clone() }
+}
+
+/// Permutes axes of `t` preserving element bytes exactly across all dtypes.
+pub fn typed_permute(t: TypedTensor, axes: [u64]) -> TypedTensor fails { Error } {
+    let (dims, strides) = permutation(t.dims.view_of(), axes)?
+    let n = t.numel()
+    let eb = t.dtype.byte_size()
+    let src = t.bytes.view_of()
+    let out = Vec.filled(src.len(), 0u8)
+    let om = out.view_of_mut()
+    let dv = dims.view_of()
+    let sv = strides.view_of()
+    for i in 0..n {
+        let s = source_index(i, dv, sv) * eb
+        let d = i * eb
+        let _ = std.slice.copy_from(mut om[d..d + eb], src[s..s + eb])
+    }
+    TypedTensor { dims, dtype: t.dtype, bytes: out }
+}
+
+/// Exchanges the last two axes of `t` preserving exact element bytes.
+pub fn typed_transpose(t: TypedTensor) -> TypedTensor fails { Error } {
+    let order = transpose_order(t.dims.len())?
+    typed_permute(t, order.view_of())?
+}
+
+/// Exchanges any two axes `axis0` and `axis1` of `t` preserving exact element bytes.
+pub fn typed_transpose_axes(t: TypedTensor, axis0: u64, axis1: u64) -> TypedTensor fails { Error } {
+    let rank = t.dims.len()
+    if axis0 >= rank { fail .InvalidAxis { axis: axis0, rank } }
+    if axis1 >= rank { fail .InvalidAxis { axis: axis1, rank } }
+    let order = Vec.from_fn(rank) { i => i }
+    order.swap(axis0, axis1)
+    typed_permute(t, order.view_of())?
+}
+
+/// Strided slice along `axis` starting at `start` with `len` elements and step `stride`.
+pub fn typed_slice(
+    t: TypedTensor,
+    axis: u64,
+    start: u64,
+    len: u64,
+    stride: u64,
+) -> TypedTensor fails { Error } {
+    let (dims, outer, src_axis, inner) = slice_layout(t.dims.view_of(), axis, start, len, stride)?
+    let eb = t.dtype.byte_size()
+    let (_, byte_len) = typed_layout(dims.view_of(), t.dtype)?
+    let src = t.bytes.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let inner_b = inner * eb
+    let src_stride = src_axis * inner_b
+    let out_stride = len * inner_b
+    if stride == 1 {
+        let copy_b = len * inner_b
+        let start_b = start * inner_b
+        for o in 0..outer {
+            let s = o * src_stride + start_b
+            let d = o * out_stride
+            let _ = std.slice.copy_from(mut om[d..d + copy_b], src[s..s + copy_b])
+        }
+    } else {
+        for o in 0..outer {
+            let sb = o * src_stride
+            let db = o * out_stride
+            for j in 0..len {
+                let s = sb + (start + j * stride) * inner_b
+                let d = db + j * inner_b
+                let _ = std.slice.copy_from(mut om[d..d + inner_b], src[s..s + inner_b])
+            }
+        }
+    }
+    TypedTensor { dims, dtype: t.dtype, bytes: out }
+}
+
+/// Contiguous slice along `axis` starting at `start` of length `len`.
+pub fn typed_narrow(t: TypedTensor, axis: u64, start: u64, len: u64) -> TypedTensor fails { Error } {
+    typed_slice(t, axis, start, len, 1)?
+}
+
+/// Concatenates one or more `TypedTensor`s along `axis`, automatically promoting mixed dtypes.
+pub fn typed_concat(tensors: [TypedTensor], axis: u64) -> TypedTensor fails { Error } {
+    if tensors.is_empty() { fail .IncompatibleShapes }
+    let first = tensors[0].dims.view_of()
+    let _ = axis_width(first, axis)?
+    let dt = tensors[0].dtype
+    let total_axis: u64 = 0
+    for i in 0..tensors.len() {
+        let s = tensors[i].dims.view_of()
+        if s.len() != first.len() { fail .RankMismatch { expected: first.len(), actual: s.len() } }
+        for d in 0..first.len() {
+            if d != axis && s[d] != first[d] { fail .IncompatibleShapes }
+        }
+        if total_axis > std.u64.MAX - s[axis] { fail .ShapeOverflow }
+        total_axis += s[axis]
+        dt = DType.promote(dt, tensors[i].dtype)?
+    }
+    let outer = elements(first[0..axis])?
+    let inner = elements(first[axis + 1..first.len()])?
+    let dims = first.to_vec()
+    dims[axis] = total_axis
+    let (_, byte_len) = typed_layout(dims.view_of(), dt)?
+    let eb = dt.byte_size()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let out_stride = total_axis * inner * eb
+    let axis_off: u64 = 0
+    for i in 0..tensors.len() {
+        let cur = if tensors[i].dtype == dt { tensors[i].clone() } else { tensors[i].cast(dt) }
+        let ax_len = cur.dims[axis]
+        let t_bytes = ax_len * inner * eb
+        let src = cur.bytes.view_of()
+        for o in 0..outer {
+            let s = o * t_bytes
+            let d = o * out_stride + axis_off * inner * eb
+            let _ = std.slice.copy_from(mut om[d..d + t_bytes], src[s..s + t_bytes])
+        }
+        axis_off += ax_len
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+/// Pads `t` along a single `axis` with `before` leading and `after` trailing entries.
+pub fn typed_pad_axis(
+    t: TypedTensor,
+    axis: u64,
+    before: u64,
+    after: u64,
+    mode: PadMode,
+) -> TypedTensor fails { Error } {
+    let (dims, outer, src_axis, inner) = pad_axis_layout(t.dims.view_of(), axis, before, after, mode)?
+    if before == 0 && after == 0 { return t.clone() }
+    let dt = t.dtype
+    let eb = dt.byte_size()
+    let (_, byte_len) = typed_layout(dims.view_of(), dt)?
+    let src = t.bytes.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let out_axis = src_axis + before + after
+    let inner_b = inner * eb
+    let src_stride = src_axis * inner_b
+    let out_stride = out_axis * inner_b
+    match mode {
+        .Constant(fill) => {
+            let fill_elem = Vec.filled(eb, 0u8)
+            tcx_write_f64_at(mut fill_elem.view_of_mut(), dt, 0, fill.to_f64())
+            let fv = fill_elem.view_of()
+            let mid_b = src_axis * inner_b
+            let before_b = before * inner_b
+            for o in 0..outer {
+                let sb = o * src_stride
+                let db = o * out_stride
+                for i in 0..before * inner {
+                    let pos = db + i * eb
+                    let _ = std.slice.copy_from(mut om[pos..pos + eb], fv)
+                }
+                let _ = std.slice.copy_from(mut om[db + before_b..db + before_b + mid_b], src[sb..sb + mid_b])
+                let after_start = db + before_b + mid_b
+                for i in 0..after * inner {
+                    let pos = after_start + i * eb
+                    let _ = std.slice.copy_from(mut om[pos..pos + eb], fv)
+                }
+            }
+        }
+        .Reflect | .Replicate => {
+            for o in 0..outer {
+                let sb = o * src_stride
+                let db = o * out_stride
+                for i in 0..out_axis {
+                    let si = pad_source_index(i, src_axis, before, mode)
+                    let s = sb + si * inner_b
+                    let d = db + i * inner_b
+                    let _ = std.slice.copy_from(mut om[d..d + inner_b], src[s..s + inner_b])
+                }
+            }
+        }
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+/// Pads `t` along every axis using `(before, after)` pairs in axis order `0..rank`.
+pub fn typed_pad(
+    t: TypedTensor,
+    pads: [(u64, u64)],
+    mode: PadMode,
+) -> TypedTensor fails { Error } {
+    if pads.len() != t.dims.len() {
+        fail .RankMismatch { expected: t.dims.len(), actual: pads.len() }
+    }
+    let cur = t.clone()
+    for ax in 0..pads.len() {
+        let p = pads[ax]
+        if p.0 > 0 || p.1 > 0 { cur = typed_pad_axis(cur, ax, p.0, p.1, mode)? }
+    }
+    cur
+}
+
+// --- Indexing ops on `TypedTensor`: gather, scatter_add, index_select, index_add ---
+
+/// Gathers values from `t` along `axis` at positions given by same-rank `index`, preserving exact bytes.
+pub fn typed_gather(t: TypedTensor, index: IndexTensor, axis: u64) -> TypedTensor fails { Error } {
+    let (dims, outer, src_axis, idx_axis, inner) = gather_layout(t.dims.view_of(), index.shape(), axis)?
+    let dt = t.dtype
+    let eb = dt.byte_size()
+    let (_, byte_len) = typed_layout(dims.view_of(), dt)?
+    let src = t.bytes.view_of()
+    let idx_data = index.data()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let src_stride = src_axis * inner
+    let idx_stride = idx_axis * inner
+    for o in 0..outer {
+        let sbase = o * src_stride
+        let ibase = o * idx_stride
+        for j in 0..idx_axis {
+            let row = ibase + j * inner
+            for k in 0..inner {
+                let picked = check_i64_index(idx_data[row + k], axis, src_axis)?
+                let s = (sbase + picked * inner + k) * eb
+                let d = (row + k) * eb
+                let _ = std.slice.copy_from(mut om[d..d + eb], src[s..s + eb])
+            }
+        }
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+/// Copies `t` and adds elements of `src` at coordinates `index` along `axis`, promoting dtypes if needed.
+@overflow(wrap)
+pub fn typed_scatter_add(
+    t: TypedTensor,
+    index: IndexTensor,
+    src: TypedTensor,
+    axis: u64,
+) -> TypedTensor fails { Error } {
+    let dt = DType.promote(t.dtype, src.dtype)?
+    let pt = if t.dtype == dt { t.clone() } else { t.cast(dt) }
+    let ps = if src.dtype == dt { src.clone() } else { src.cast(dt) }
+    let (dims, outer, dst_axis, idx_axis, inner) =
+        scatter_add_layout(pt.dims.view_of(), index.shape(), ps.dims.view_of(), axis)?
+    let idx_data = index.data()
+    let out = pt.bytes.clone()
+    let om = out.view_of_mut()
+    let sb = ps.bytes.view_of()
+    let dst_stride = dst_axis * inner
+    let idx_stride = idx_axis * inner
+    if dt is .Bool {
+        for o in 0..outer {
+            let dbase = o * dst_stride
+            let ibase = o * idx_stride
+            for j in 0..idx_axis {
+                let row = ibase + j * inner
+                for k in 0..inner {
+                    let picked = check_i64_index(idx_data[row + k], axis, dst_axis)?
+                    let dp = dbase + picked * inner + k
+                    if sb[row + k] != 0u8 { om[dp] = 1u8 }
+                }
+            }
+        }
+    } else if !dt.is_floating() {
+        for o in 0..outer {
+            let dbase = o * dst_stride
+            let ibase = o * idx_stride
+            for j in 0..idx_axis {
+                let row = ibase + j * inner
+                for k in 0..inner {
+                    let picked = check_i64_index(idx_data[row + k], axis, dst_axis)?
+                    let dp = dbase + picked * inner + k
+                    let acc = tcx_read_i64_at(om, dt, dp) + tcx_read_i64_at(sb, dt, row + k)
+                    tcx_write_i64_at(mut om, dt, dp, acc)
+                }
+            }
+        }
+    } else {
+        // Accumulate in f64 per destination slot so repeated scatter indices do not suffer
+        // repeated low-precision rounding drift (important for F16/BF16/FP8).
+        let acc = pt.to_f64_vec()
+        for o in 0..outer {
+            let dbase = o * dst_stride
+            let ibase = o * idx_stride
+            for j in 0..idx_axis {
+                let row = ibase + j * inner
+                for k in 0..inner {
+                    let picked = check_i64_index(idx_data[row + k], axis, dst_axis)?
+                    acc[dbase + picked * inner + k] += tc_read_f64(sb, dt, row + k)
+                }
+            }
+        }
+        dt_encode_f64_to_bytes_slice(acc.view_of(), dt, mut om)
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+/// Selects slices from `t` along `axis` for every coordinate in `indices`, preserving exact bytes.
+pub fn typed_index_select(
+    t: TypedTensor,
+    indices: IndexTensor,
+    axis: u64,
+) -> TypedTensor fails { Error } {
+    let (dims, outer, src_axis, idx_n, inner) =
+        index_select_layout(t.dims.view_of(), indices.shape(), axis)?
+    let dt = t.dtype
+    let eb = dt.byte_size()
+    let (_, byte_len) = typed_layout(dims.view_of(), dt)?
+    let idx_data = indices.data()
+    for v in idx_data {
+        let _ = check_i64_index(v, axis, src_axis)?
+    }
+    let src = t.bytes.view_of()
+    let out = Vec.filled(byte_len, 0u8)
+    let om = out.view_of_mut()
+    let inner_b = inner * eb
+    let src_stride = src_axis * inner_b
+    let out_stride = idx_n * inner_b
+    for o in 0..outer {
+        let sb = o * src_stride
+        let db = o * out_stride
+        for j in 0..idx_n {
+            let picked = idx_data[j].to_u64()
+            let s = sb + picked * inner_b
+            let d = db + j * inner_b
+            let _ = std.slice.copy_from(mut om[d..d + inner_b], src[s..s + inner_b])
+        }
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+/// Copies `t` and adds slices of `src` at positions specified by `indices` along `axis`, promoting dtypes.
+@overflow(wrap)
+pub fn typed_index_add(
+    t: TypedTensor,
+    indices: IndexTensor,
+    src: TypedTensor,
+    axis: u64,
+) -> TypedTensor fails { Error } {
+    let dt = DType.promote(t.dtype, src.dtype)?
+    let pt = if t.dtype == dt { t.clone() } else { t.cast(dt) }
+    let ps = if src.dtype == dt { src.clone() } else { src.cast(dt) }
+    let (dims, outer, dst_axis, idx_n, inner) =
+        index_add_layout(pt.dims.view_of(), indices.shape(), ps.dims.view_of(), axis)?
+    let idx_data = indices.data()
+    for v in idx_data {
+        let _ = check_i64_index(v, axis, dst_axis)?
+    }
+    let out = pt.bytes.clone()
+    let om = out.view_of_mut()
+    let sb = ps.bytes.view_of()
+    let dst_stride = dst_axis * inner
+    let src_stride = idx_n * inner
+    if dt is .Bool {
+        for o in 0..outer {
+            let dbase = o * dst_stride
+            let sbase = o * src_stride
+            for j in 0..idx_n {
+                let picked = idx_data[j].to_u64()
+                for k in 0..inner {
+                    if sb[sbase + j * inner + k] != 0u8 { om[dbase + picked * inner + k] = 1u8 }
+                }
+            }
+        }
+    } else if !dt.is_floating() {
+        for o in 0..outer {
+            let dbase = o * dst_stride
+            let sbase = o * src_stride
+            for j in 0..idx_n {
+                let picked = idx_data[j].to_u64()
+                let d0 = dbase + picked * inner
+                let s0 = sbase + j * inner
+                for k in 0..inner {
+                    let acc = tcx_read_i64_at(om, dt, d0 + k) + tcx_read_i64_at(sb, dt, s0 + k)
+                    tcx_write_i64_at(mut om, dt, d0 + k, acc)
+                }
+            }
+        }
+    } else {
+        let acc = pt.to_f64_vec()
+        for o in 0..outer {
+            let dbase = o * dst_stride
+            let sbase = o * src_stride
+            for j in 0..idx_n {
+                let picked = idx_data[j].to_u64()
+                let d0 = dbase + picked * inner
+                let s0 = sbase + j * inner
+                for k in 0..inner {
+                    acc[d0 + k] += tc_read_f64(sb, dt, s0 + k)
+                }
+            }
+        }
+        dt_encode_f64_to_bytes_slice(acc.view_of(), dt, mut om)
+    }
+    TypedTensor { dims, dtype: dt, bytes: out }
+}
+
+// --- Method wrappers on `TypedTensor` ---
+
+/// Broadcasted addition (`a + b`) with mixed-dtype promotion.
+pub fn TypedTensor.add(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_add(a, b)? }
+/// Broadcasted subtraction (`a - b`) with mixed-dtype promotion.
+pub fn TypedTensor.sub(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_sub(a, b)? }
+/// Broadcasted multiplication (`a * b`) with mixed-dtype promotion.
+pub fn TypedTensor.mul(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_mul(a, b)? }
+/// Broadcasted division (`a / b`) with mixed-dtype promotion.
+pub fn TypedTensor.div(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_div(a, b)? }
+/// Matrix multiplication (`a @ b`) with mixed-dtype promotion.
+pub fn TypedTensor.matmul(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_matmul(a, b)? }
+/// Elementwise unary op on `TypedTensor`.
+pub fn TypedTensor.unary(t: TypedTensor, op: Unary) -> TypedTensor { typed_unary(t, op) }
+/// Elementwise ReLU on `TypedTensor`.
+pub fn TypedTensor.relu(t: TypedTensor) -> TypedTensor { typed_relu(t) }
+/// Numerically stable softmax along `axis` on `TypedTensor`.
+pub fn TypedTensor.softmax(t: TypedTensor, axis: u64) -> TypedTensor fails { Error } { typed_softmax(t, axis)? }
+/// Elementwise equality comparison returning `Bool` `TypedTensor`.
+pub fn TypedTensor.eq(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_eq(a, b)? }
+/// Elementwise inequality comparison returning `Bool` `TypedTensor`.
+pub fn TypedTensor.ne(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_ne(a, b)? }
+/// Elementwise less-than comparison returning `Bool` `TypedTensor`.
+pub fn TypedTensor.lt(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_lt(a, b)? }
+/// Elementwise less-than-or-equal comparison returning `Bool` `TypedTensor`.
+pub fn TypedTensor.le(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_le(a, b)? }
+/// Elementwise greater-than comparison returning `Bool` `TypedTensor`.
+pub fn TypedTensor.gt(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_gt(a, b)? }
+/// Elementwise greater-than-or-equal comparison returning `Bool` `TypedTensor`.
+pub fn TypedTensor.ge(a: TypedTensor, b: TypedTensor) -> TypedTensor fails { Error } { typed_ge(a, b)? }
+/// Sum reduction on `TypedTensor`.
+pub fn TypedTensor.sum(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } { typed_sum(t, axis)? }
+/// Mean reduction on `TypedTensor`.
+pub fn TypedTensor.mean(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } { typed_mean(t, axis)? }
+/// Max reduction on `TypedTensor`.
+pub fn TypedTensor.max(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } { typed_max(t, axis)? }
+/// Min reduction on `TypedTensor`.
+pub fn TypedTensor.min(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } { typed_min(t, axis)? }
+/// Product reduction on `TypedTensor`.
+pub fn TypedTensor.prod(t: TypedTensor, axis: Option<u64>) -> TypedTensor fails { Error } { typed_prod(t, axis)? }
+/// Variance reduction on `TypedTensor`.
+pub fn TypedTensor.var(t: TypedTensor, axis: Option<u64>, unbiased: bool) -> TypedTensor fails { Error } {
+    typed_var(t, axis, unbiased)?
+}
+/// Standard deviation reduction on `TypedTensor`.
+pub fn TypedTensor.std(t: TypedTensor, axis: Option<u64>, unbiased: bool) -> TypedTensor fails { Error } {
+    typed_std(t, axis, unbiased)?
+}
+/// Reshapes `t` preserving exact bytes without copying storage.
+pub fn TypedTensor.reshape(move t: TypedTensor, shape: [u64]) -> TypedTensor fails { Error } {
+    let n = elements(shape)?
+    if n != t.numel() { fail .SizeMismatch { expected: n, actual: t.numel() } }
+    TypedTensor { dims: shape.to_vec(), dtype: t.dtype, bytes: move t.bytes }
+}
+/// Transposes the last two axes of `t`.
+pub fn TypedTensor.transpose(t: TypedTensor) -> TypedTensor fails { Error } { typed_transpose(t)? }
+/// Permutes axes of `t`.
+pub fn TypedTensor.permute(t: TypedTensor, axes: [u64]) -> TypedTensor fails { Error } { typed_permute(t, axes)? }
+/// Strided slice along `axis`.
+pub fn TypedTensor.slice(
+    t: TypedTensor,
+    axis: u64,
+    start: u64,
+    len: u64,
+    stride: u64,
+) -> TypedTensor fails { Error } {
+    typed_slice(t, axis, start, len, stride)?
+}
+/// Contiguous slice along `axis`.
+pub fn TypedTensor.narrow(t: TypedTensor, axis: u64, start: u64, len: u64) -> TypedTensor fails { Error } {
+    typed_narrow(t, axis, start, len)?
+}
+/// Concatenates `TypedTensor`s along `axis` with mixed-dtype promotion.
+pub fn TypedTensor.concat(tensors: [TypedTensor], axis: u64) -> TypedTensor fails { Error } {
+    typed_concat(tensors, axis)?
+}
+/// Pads `t` along every axis.
+pub fn TypedTensor.pad(t: TypedTensor, pads: [(u64, u64)], mode: PadMode) -> TypedTensor fails { Error } {
+    typed_pad(t, pads, mode)?
+}
+/// Gathers values along `axis` at positions given by `index`.
+pub fn TypedTensor.gather(t: TypedTensor, index: IndexTensor, axis: u64) -> TypedTensor fails { Error } {
+    typed_gather(t, index, axis)?
+}
+/// Scatter-adds `src` into a copy of `t` along `axis`.
+pub fn TypedTensor.scatter_add(
+    t: TypedTensor,
+    index: IndexTensor,
+    src: TypedTensor,
+    axis: u64,
+) -> TypedTensor fails { Error } {
+    typed_scatter_add(t, index, src, axis)?
+}
+/// Selects slices along `axis` at positions given by `indices`.
+pub fn TypedTensor.index_select(
+    t: TypedTensor,
+    indices: IndexTensor,
+    axis: u64,
+) -> TypedTensor fails { Error } {
+    typed_index_select(t, indices, axis)?
+}
+/// Adds slices of `src` into a copy of `t` along `axis` at positions given by `indices`.
+pub fn TypedTensor.index_add(
+    t: TypedTensor,
+    indices: IndexTensor,
+    src: TypedTensor,
+    axis: u64,
+) -> TypedTensor fails { Error } {
+    typed_index_add(t, indices, src, axis)?
 }
