@@ -1,0 +1,908 @@
+/// Module-level Post-Training Quantization (PTQ) observers, Quantization-Aware Training (QAT)
+/// `prepare`/`convert` wrappers, and SmoothQuant / AWQ / GPTQ / FP8 neural layer wrappers.
+namespace heme
+
+// =========================================================================
+// 1. PTQ Calibration Observers
+// =========================================================================
+
+/// Quantization symmetry and bit-width configuration for calibration observers.
+@derive(Copy, Eq, Show)
+pub struct ObserverConfig {
+    pub bits: u8 = 8
+    pub symmetric: bool = true
+    pub signed: bool = true
+}
+
+/// Min-max tensor observer accumulating exact global `(min_val, max_val)` across calibration batches.
+@derive(Copy, Show)
+pub struct MinMaxObserver {
+    pub config: ObserverConfig
+    pub min_val: f32
+    pub max_val: f32
+    pub num_batches: u64
+}
+
+/// Creates a fresh `MinMaxObserver`.
+pub fn MinMaxObserver.new(config: ObserverConfig = ObserverConfig {}) -> MinMaxObserver fails { Error } {
+    if config.bits < 2u8 || config.bits > 8u8 { fail .InvalidHyperparameter }
+    MinMaxObserver {
+        config,
+        min_val: std.f32.INFINITY,
+        max_val: std.f32.NEG_INFINITY,
+        num_batches: 0,
+    }
+}
+
+/// Updates running min/max statistics from calibration tensor `t`.
+pub fn MinMaxObserver.observe(mut obs: MinMaxObserver, t: Tensor) {
+    let data = t.data()
+    if data.is_empty() { return }
+    let lo = obs.min_val
+    let hi = obs.max_val
+    for v in data {
+        if v.is_finite() {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    obs.min_val = lo
+    obs.max_val = hi
+    obs.num_batches += 1
+}
+
+/// Resets observer statistics to the unobserved initial state.
+pub fn MinMaxObserver.reset(mut obs: MinMaxObserver) {
+    obs.min_val = std.f32.INFINITY
+    obs.max_val = std.f32.NEG_INFINITY
+    obs.num_batches = 0
+}
+
+priv fn ql_calc_qparams(lo: f32, hi: f32, cfg: ObserverConfig) -> QuantParams fails { Error } {
+    if !lo.is_finite() || !hi.is_finite() { fail .InvalidHyperparameter }
+    let bits = cfg.bits
+    if bits < 2u8 || bits > 8u8 { fail .InvalidHyperparameter }
+    let qmax = if cfg.signed {
+        (1i32 << (bits.to_i32() - 1)) - 1
+    } else {
+        (1i32 << bits.to_i32()) - 1
+    }
+    let qmin = if cfg.signed {
+        if cfg.symmetric { -qmax } else { -(1i32 << (bits.to_i32() - 1)) }
+    } else {
+        0i32
+    }
+    if cfg.symmetric {
+        let abs_max = lo.abs().max(hi.abs())
+        let scale = if abs_max > 1.0e-8 { abs_max / qmax.to_f32() } else { 1.0e-8 }
+        return QuantParams { scale, zero_point: 0i32, bits }
+    }
+    let eff_lo = lo.min(0.0)
+    let eff_hi = hi.max(0.0)
+    let span = eff_hi - eff_lo
+    let denom = (qmax - qmin).to_f32()
+    let scale = if span > 1.0e-8 { span / denom } else { 1.0e-8 }
+    let raw_zp = (qmin.to_f32() - eff_lo / scale).round().to_i32()
+    let zp = std.num.clamp(raw_zp, qmin, qmax)
+    QuantParams { scale, zero_point: zp, bits }
+}
+
+/// Computes calibrated `QuantParams` (`scale`, `zero_point`, `bits`) from observed range.
+pub fn MinMaxObserver.calculate_qparams(obs: MinMaxObserver) -> QuantParams fails { Error } {
+    if obs.num_batches == 0 { fail .InvalidHyperparameter }
+    ql_calc_qparams(obs.min_val, obs.max_val, obs.config)?
+}
+
+/// Exponential moving-average min-max observer suited for online QAT activation tracking.
+@derive(Copy, Show)
+pub struct MovingAverageMinMaxObserver {
+    pub config: ObserverConfig
+    pub averaging_constant: f32
+    pub min_val: f32
+    pub max_val: f32
+    pub num_batches: u64
+}
+
+/// Creates a `MovingAverageMinMaxObserver` with EMA smoothing constant `c` in `(0, 1]`.
+pub fn MovingAverageMinMaxObserver.new(
+    averaging_constant: f32 = 0.01,
+    config: ObserverConfig = ObserverConfig {},
+) -> MovingAverageMinMaxObserver fails { Error } {
+    if !averaging_constant.is_finite()
+        || averaging_constant <= 0.0
+        || averaging_constant > 1.0
+        || config.bits < 2u8
+        || config.bits > 8u8 {
+        fail .InvalidHyperparameter
+    }
+    MovingAverageMinMaxObserver {
+        config,
+        averaging_constant,
+        min_val: 0.0,
+        max_val: 0.0,
+        num_batches: 0,
+    }
+}
+
+/// Updates EMA min/max bounds from batch tensor `t`.
+pub fn MovingAverageMinMaxObserver.observe(mut obs: MovingAverageMinMaxObserver, t: Tensor) {
+    let data = t.data()
+    if data.is_empty() { return }
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for v in data {
+        if v.is_finite() {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() { return }
+    if obs.num_batches == 0 {
+        obs.min_val = lo
+        obs.max_val = hi
+    } else {
+        let c = obs.averaging_constant
+        obs.min_val = (1.0 - c) * obs.min_val + c * lo
+        obs.max_val = (1.0 - c) * obs.max_val + c * hi
+    }
+    obs.num_batches += 1
+}
+
+/// Computes calibrated `QuantParams` from EMA bounds.
+pub fn MovingAverageMinMaxObserver.calculate_qparams(
+    obs: MovingAverageMinMaxObserver,
+) -> QuantParams fails { Error } {
+    if obs.num_batches == 0 { fail .InvalidHyperparameter }
+    ql_calc_qparams(obs.min_val, obs.max_val, obs.config)?
+}
+
+/// Per-channel min-max observer tracking independent `(min, max)` bounds along `channel_axis`.
+pub struct PerChannelMinMaxObserver {
+    pub config: ObserverConfig
+    pub channel_axis: u64
+    pub min_vals: Vec<f32>
+    pub max_vals: Vec<f32>
+    pub num_batches: u64
+}
+
+/// Creates a `PerChannelMinMaxObserver` along `channel_axis`.
+pub fn PerChannelMinMaxObserver.new(
+    channel_axis: u64,
+    config: ObserverConfig = ObserverConfig {},
+) -> PerChannelMinMaxObserver fails { Error } {
+    if config.bits < 2u8 || config.bits > 8u8 { fail .InvalidHyperparameter }
+    PerChannelMinMaxObserver {
+        config,
+        channel_axis,
+        min_vals: [],
+        max_vals: [],
+        num_batches: 0,
+    }
+}
+
+/// Updates per-channel min/max statistics from tensor `t`.
+pub fn PerChannelMinMaxObserver.observe(
+    mut obs: PerChannelMinMaxObserver,
+    t: Tensor,
+) fails { Error } {
+    let shape = t.shape()
+    if obs.channel_axis >= shape.len() {
+        fail .InvalidAxis { axis: obs.channel_axis, rank: shape.len() }
+    }
+    let ch = shape[obs.channel_axis]
+    if obs.num_batches == 0 {
+        obs.min_vals = Vec.filled(ch, std.f32.INFINITY)
+        obs.max_vals = Vec.filled(ch, std.f32.NEG_INFINITY)
+    } else if obs.min_vals.len() != ch {
+        fail .IncompatibleShapes
+    }
+    let outer = elements(shape[0..obs.channel_axis])?
+    let inner = elements(shape[obs.channel_axis + 1..shape.len()])?
+    let src = t.data()
+    for o in 0..outer {
+        for c in 0..ch {
+            let base = (o * ch + c) * inner
+            let lo = obs.min_vals[c]
+            let hi = obs.max_vals[c]
+            for i in 0..inner {
+                let v = src[base + i]
+                if v.is_finite() {
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                }
+            }
+            obs.min_vals[c] = lo
+            obs.max_vals[c] = hi
+        }
+    }
+    obs.num_batches += 1
+}
+
+/// Returns calibrated per-channel `QuantParams` vector of length `channels`.
+pub fn PerChannelMinMaxObserver.calculate_qparams(
+    obs: PerChannelMinMaxObserver,
+) -> Vec<QuantParams> fails { Error } {
+    if obs.num_batches == 0 { fail .InvalidHyperparameter }
+    let out: Vec<QuantParams> = Vec.with_capacity(obs.min_vals.len())
+    for c in 0..obs.min_vals.len() {
+        out.push(ql_calc_qparams(obs.min_vals[c], obs.max_vals[c], obs.config)?)
+    }
+    out
+}
+
+/// Histogram observer supporting percentile clipping and MSE-optimal threshold search for PTQ.
+pub struct HistogramObserver {
+    pub config: ObserverConfig
+    pub num_bins: u64
+    pub min_val: f32
+    pub max_val: f32
+    pub histogram: Vec<f64>
+    pub num_batches: u64
+}
+
+/// Creates a `HistogramObserver` with `num_bins` bins (default `2048`).
+pub fn HistogramObserver.new(
+    num_bins: u64 = 2048,
+    config: ObserverConfig = ObserverConfig {},
+) -> HistogramObserver fails { Error } {
+    if num_bins < 16 || config.bits < 2u8 || config.bits > 8u8 { fail .InvalidHyperparameter }
+    HistogramObserver {
+        config,
+        num_bins,
+        min_val: std.f32.INFINITY,
+        max_val: std.f32.NEG_INFINITY,
+        histogram: Vec.filled(num_bins, 0.0f64),
+        num_batches: 0,
+    }
+}
+
+priv fn ql_rebin_histogram(
+    old_hist: [f64],
+    old_min: f32,
+    old_max: f32,
+    new_min: f32,
+    new_max: f32,
+    num_bins: u64,
+) -> Vec<f64> {
+    let dst = Vec.filled(num_bins, 0.0f64)
+    let old_span = (old_max - old_min).to_f64()
+    let new_span = (new_max - new_min).to_f64()
+    if new_span <= 0.0 {
+        let total: f64 = 0.0
+        for v in old_hist { total += v }
+        dst[0] = total
+        return dst
+    }
+    let nb_f = num_bins.to_f64()
+    for i in 0..old_hist.len() {
+        let cnt = old_hist[i]
+        if cnt == 0.0 { continue }
+        let center = old_min.to_f64() + ((i.to_f64() + 0.5) / old_hist.len().to_f64()) * old_span
+        let pos = ((center - new_min.to_f64()) / new_span) * nb_f
+        let bin = std.num.min(std.num.max(pos.floor().to_i64(), 0i64).to_u64(), num_bins - 1)
+        dst[bin] += cnt
+    }
+    dst
+}
+
+/// Accumulates histogram counts from calibration tensor `t`, dynamically expanding bounds as needed.
+pub fn HistogramObserver.observe(mut obs: HistogramObserver, t: Tensor) {
+    let data = t.data()
+    if data.is_empty() { return }
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for v in data {
+        if v.is_finite() {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() { return }
+    if obs.num_batches == 0 {
+        obs.min_val = lo
+        obs.max_val = hi
+    } else if lo < obs.min_val || hi > obs.max_val {
+        let new_min = lo.min(obs.min_val)
+        let new_max = hi.max(obs.max_val)
+        obs.histogram = ql_rebin_histogram(
+            obs.histogram, obs.min_val, obs.max_val, new_min, new_max, obs.num_bins,
+        )
+        obs.min_val = new_min
+        obs.max_val = new_max
+    }
+    let span = (obs.max_val - obs.min_val).to_f64()
+    let nb = obs.num_bins
+    if span <= 0.0 {
+        obs.histogram[0] += data.len().to_f64()
+    } else {
+        let inv_span = nb.to_f64() / span
+        let min64 = obs.min_val.to_f64()
+        for v in data {
+            if v.is_finite() {
+                let idx_f = ((v.to_f64() - min64) * inv_span).floor().to_i64()
+                let idx = std.num.min(std.num.max(idx_f, 0i64).to_u64(), nb - 1)
+                obs.histogram[idx] += 1.0
+            }
+        }
+    }
+    obs.num_batches += 1
+}
+
+/// Computes `QuantParams` clipped to symmetric percentile `percentile` (e.g. `0.999` for 99.9%).
+pub fn HistogramObserver.calculate_qparams_percentile(
+    obs: HistogramObserver,
+    percentile: f64 = 0.999,
+) -> QuantParams fails { Error } {
+    if obs.num_batches == 0 || !percentile.is_finite() || percentile <= 0.0 || percentile > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    let total: f64 = 0.0
+    for c in obs.histogram { total += c }
+    if total <= 0.0 { fail .InvalidHyperparameter }
+    let tail = 0.5 * (1.0 - percentile) * total
+    let nb = obs.num_bins
+    let span = (obs.max_val - obs.min_val).to_f64()
+    let lo_bin: u64 = 0
+    let acc_lo: f64 = 0.0
+    while lo_bin + 1 < nb && acc_lo + obs.histogram[lo_bin] < tail {
+        acc_lo += obs.histogram[lo_bin]
+        lo_bin += 1
+    }
+    let hi_bin: u64 = nb - 1
+    let acc_hi: f64 = 0.0
+    while hi_bin > lo_bin && acc_hi + obs.histogram[hi_bin] < tail {
+        acc_hi += obs.histogram[hi_bin]
+        hi_bin -= 1
+    }
+    let lo = (obs.min_val.to_f64() + (lo_bin.to_f64() / nb.to_f64()) * span).to_f32()
+    let hi = (obs.min_val.to_f64() + ((hi_bin + 1).to_f64() / nb.to_f64()) * span).to_f32()
+    ql_calc_qparams(lo, hi, obs.config)?
+}
+
+/// Computes MSE-optimal `QuantParams` by minimizing quantization reconstruction error over the histogram.
+pub fn HistogramObserver.calculate_qparams(obs: HistogramObserver) -> QuantParams fails { Error } {
+    if obs.num_batches == 0 { fail .InvalidHyperparameter }
+    let nb = obs.num_bins
+    let span = (obs.max_val - obs.min_val).to_f64()
+    if span <= 1.0e-12 {
+        return ql_calc_qparams(obs.min_val, obs.max_val, obs.config)?
+    }
+    let step = span / nb.to_f64()
+    let min64 = obs.min_val.to_f64()
+    let best_lo = obs.min_val
+    let best_hi = obs.max_val
+    let best_mse = std.f64.INFINITY
+    let levels = ((1u64 << obs.config.bits.to_u64()) - 1).to_f64()
+    // Grid search over candidate shrink ratios in [0.5, 1.0].
+    let steps: u64 = 20
+    for s in 0..=steps {
+        let ratio = 0.5 + 0.5 * (s.to_f64() / steps.to_f64())
+        let cand_lo = if obs.config.symmetric {
+            let amax = obs.min_val.abs().max(obs.max_val.abs()).to_f64() * ratio
+            -amax
+        } else {
+            let mid = 0.5 * (obs.min_val.to_f64() + obs.max_val.to_f64())
+            mid - 0.5 * span * ratio
+        }
+        let cand_hi = if obs.config.symmetric {
+            obs.min_val.abs().max(obs.max_val.abs()).to_f64() * ratio
+        } else {
+            let mid = 0.5 * (obs.min_val.to_f64() + obs.max_val.to_f64())
+            mid + 0.5 * span * ratio
+        }
+        let qstep = std.f64.max((cand_hi - cand_lo) / levels, 1.0e-12)
+        let mse: f64 = 0.0
+        for b in 0..nb {
+            let cnt = obs.histogram[b]
+            if cnt == 0.0 { continue }
+            let x = min64 + (b.to_f64() + 0.5) * step
+            let clamped = std.f64.min(std.f64.max(x, cand_lo), cand_hi)
+            let q = ((clamped - cand_lo) / qstep).round() * qstep + cand_lo
+            let err = x - q
+            mse += cnt * err * err
+        }
+        if mse < best_mse {
+            best_mse = mse
+            best_lo = cand_lo.to_f32()
+            best_hi = cand_hi.to_f32()
+        }
+    }
+    ql_calc_qparams(best_lo, best_hi, obs.config)?
+}
+
+// =========================================================================
+// 2. QAT Wrappers (`QatLinear`, `QatConv2d`) + prepare / convert
+// =========================================================================
+
+/// Quantization-Aware Training configuration for `QatLinear` and `QatConv2d`.
+@derive(Copy, Eq, Show)
+pub struct QatConfig {
+    pub weight_bits: u8 = 8
+    pub activation_bits: u8 = 8
+    pub quantize_activations: bool = true
+    pub per_channel_weights: bool = false
+}
+
+/// Quantization-Aware Training wrapper around `Linear` inserting Straight-Through Estimator
+/// fake-quantization on weights (and optionally activations) during forward passes, with
+/// `convert()` producing an eager quantized `QuantizedLinear`.
+pub struct QatLinear {
+    pub linear: Linear
+    pub config: QatConfig
+    pub weight_scale: Node
+    pub act_scale: Node
+    pub fake_quant_enabled: bool = true
+}
+
+/// Prepares an existing `Linear` layer for Quantization-Aware Training (`QAT`) on `g`.
+pub fn prepare_qat_linear(
+    mut g: Graph,
+    linear: Linear,
+    config: QatConfig = QatConfig {},
+) -> QatLinear fails { Error } {
+    if config.weight_bits < 2u8 || config.weight_bits > 8u8
+        || config.activation_bits < 2u8 || config.activation_bits > 8u8 {
+        fail .InvalidHyperparameter
+    }
+    let weight_scale = g.buffer(Tensor.scalar(1.0))
+    let act_scale = g.buffer(Tensor.scalar(1.0))
+    QatLinear { linear, config, weight_scale, act_scale }
+}
+
+/// Creates a new `QatLinear` layer directly with Glorot weights and QAT fake-quantization enabled.
+pub fn QatLinear.new(
+    mut g: Graph,
+    inputs: u64,
+    outputs: u64,
+    config: QatConfig,
+    mut rng: std.rand.Rng,
+) -> QatLinear fails { Error } {
+    let linear = Linear.new(mut g, inputs, outputs, mut rng)?
+    prepare_qat_linear(mut g, linear, config)?
+}
+
+/// Forward pass applying STE fake quantization to activations (when configured) and weights
+/// before computing `x_q @ W_q + b`.
+pub fn QatLinear.forward(layer: QatLinear, mut g: Graph, x: Node) -> Node fails { Error } {
+    if !layer.fake_quant_enabled {
+        return layer.linear.forward(mut g, x)?
+    }
+    let x_q = if layer.config.quantize_activations {
+        g.fake_quantize_symmetric_ste(x, layer.config.activation_bits)?
+    } else {
+        x
+    }
+    let w_q = g.fake_quantize_symmetric_ste(layer.linear.weight, layer.config.weight_bits)?
+    // Track latest calibrated scales into state buffers for inspection / conversion.
+    let qmax_w = ((1i32 << (layer.config.weight_bits.to_i32() - 1)) - 1).to_f32()
+    let w_scale_est = g.div(g.maximum(g.max(g.abs(layer.linear.weight)?)?, g.scalar(1.0e-7))?, g.scalar(qmax_w))?
+    g.add_buffer_update(layer.weight_scale, g.detach(w_scale_est)?)?
+    if layer.config.quantize_activations {
+        let qmax_a = ((1i32 << (layer.config.activation_bits.to_i32() - 1)) - 1).to_f32()
+        let a_scale_est = g.div(g.maximum(g.max(g.abs(x)?)?, g.scalar(1.0e-7))?, g.scalar(qmax_a))?
+        g.add_buffer_update(layer.act_scale, g.detach(a_scale_est)?)?
+    }
+    let prod = g.matmul(x_q, w_q)?
+    if layer.linear.has_bias { g.add(prod, layer.linear.bias)? } else { prod }
+}
+
+/// Converts a trained `QatLinear` layer on `g` into an eager `QuantizedLinear` inference layer.
+pub fn QatLinear.convert(layer: QatLinear, g: Graph) -> QuantizedLinear fails { Error } {
+    let w = g.read(layer.linear.weight)?.to_owned()
+    let b: Option<Tensor> = if layer.linear.has_bias {
+        .Some(g.read(layer.linear.bias)?.to_owned())
+    } else {
+        .None
+    }
+    let mode: QuantLinearMode = if layer.config.weight_bits <= 4u8 {
+        .Int4PerTensor
+    } else if layer.config.per_channel_weights {
+        .Int8PerChannel
+    } else {
+        .Int8PerTensor
+    }
+    QuantizedLinear.from_weights(w, b, mode)?
+}
+
+/// Returns learnable parameters of the wrapped `Linear`.
+pub fn QatLinear.parameters(layer: QatLinear) -> Vec<Node> { layer.linear.parameters() }
+/// Returns QAT scale tracking buffers `[weight_scale, act_scale]`.
+pub fn QatLinear.buffers(layer: QatLinear) -> Vec<Node> { [layer.weight_scale, layer.act_scale] }
+/// Returns named parameters of `QatLinear`.
+pub fn QatLinear.named_parameters(layer: QatLinear, g: Graph) -> Vec<(str, Node)> {
+    layer.linear.named_parameters(g)
+}
+/// Returns named buffers of `QatLinear`.
+pub fn QatLinear.named_buffers(layer: QatLinear, g: Graph) -> Vec<(str, Node)> {
+    cw_resolve_named(g, [("weight_scale", layer.weight_scale), ("act_scale", layer.act_scale)])
+}
+
+/// Quantization-Aware Training wrapper around `Conv2d` with STE fake quantization on weights and activations.
+pub struct QatConv2d {
+    pub conv: Conv2d
+    pub config: QatConfig
+    pub fake_quant_enabled: bool = true
+}
+
+/// Prepares an existing `Conv2d` layer for QAT.
+pub fn prepare_qat_conv2d(
+    conv: Conv2d,
+    config: QatConfig = QatConfig {},
+) -> QatConv2d fails { Error } {
+    if config.weight_bits < 2u8 || config.weight_bits > 8u8
+        || config.activation_bits < 2u8 || config.activation_bits > 8u8 {
+        fail .InvalidHyperparameter
+    }
+    QatConv2d { conv, config }
+}
+
+/// Forward pass applying STE fake quantization before NHWC 2D convolution.
+pub fn QatConv2d.forward(layer: QatConv2d, mut g: Graph, x: Node) -> Node fails { Error } {
+    if !layer.fake_quant_enabled {
+        return layer.conv.forward(mut g, x)?
+    }
+    let x_q = if layer.config.quantize_activations {
+        g.fake_quantize_symmetric_ste(x, layer.config.activation_bits)?
+    } else {
+        x
+    }
+    let w_q = g.fake_quantize_symmetric_ste(layer.conv.weight, layer.config.weight_bits)?
+    let out = g.conv2d_with(x_q, w_q, layer.conv.window(), layer.conv.groups)?
+    if layer.conv.has_bias { g.add(out, layer.conv.bias)? } else { out }
+}
+
+/// Converts a trained `QatConv2d` weight tensor into a per-channel INT8 (or INT4) `QuantizedTensor`.
+pub fn QatConv2d.convert_weight(layer: QatConv2d, g: Graph) -> QuantizedTensor fails { Error } {
+    let w = g.read(layer.conv.weight)?.to_owned()
+    if layer.config.weight_bits <= 4u8 {
+        QuantizedTensor.quantize_i4_symmetric(w)?
+    } else if layer.config.per_channel_weights {
+        QuantizedTensor.quantize_per_channel_i8(w, 3)?
+    } else {
+        QuantizedTensor.quantize_i8_symmetric(w)?
+    }
+}
+
+/// Returns learnable parameters of the wrapped `Conv2d`.
+pub fn QatConv2d.parameters(layer: QatConv2d) -> Vec<Node> { layer.conv.parameters() }
+
+// =========================================================================
+// 3. SmoothQuant, AWQ, GPTQ, and FP8 Module Wrappers
+// =========================================================================
+
+/// SmoothQuant W8A8 linear module (Xiao et al., 2023).
+/// Migrates activation outliers into weights via per-input-channel smoothing scale
+/// `s_j = max(|X_j|)^alpha / max(|W_j|)^(1 - alpha)` before symmetric INT8 quantization:
+/// `Y = (X / s) @ (diag(s) W) + b`.
+pub struct SmoothQuantLinear {
+    pub smooth_scales: Tensor
+    pub qweight: QuantizedTensor
+    pub bias: Option<Tensor>
+    pub in_features: u64
+    pub out_features: u64
+    pub alpha: f32
+}
+
+/// Computes SmoothQuant migration scales and quantizes `weight` (`[in_features, out_features]`)
+/// from calibration activations `calib_x` (`[..., in_features]`) with migration strength `alpha` in `[0, 1]`.
+pub fn SmoothQuantLinear.from_calibration(
+    weight_in_out: Tensor,
+    bias: Option<Tensor>,
+    calib_x: Tensor,
+    alpha: f32 = 0.5,
+) -> SmoothQuantLinear fails { Error } {
+    if !alpha.is_finite() || alpha < 0.0 || alpha > 1.0 { fail .InvalidHyperparameter }
+    if weight_in_out.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_in_out.rank() }
+    }
+    let in_f = weight_in_out.shape()[0]
+    let out_f = weight_in_out.shape()[1]
+    if calib_x.rank() == 0 || calib_x.shape()[calib_x.rank() - 1] != in_f {
+        fail .IncompatibleShapes
+    }
+    if bias is .Some(b) {
+        if b.rank() != 1 || b.shape()[0] != out_f { fail .IncompatibleShapes }
+    }
+    let x_rows = calib_x.numel() / in_f
+    let x_data = calib_x.data()
+    let act_max = Vec.filled(in_f, 1.0e-5f64)
+    for r in 0..x_rows {
+        let base = r * in_f
+        for j in 0..in_f {
+            let v = x_data[base + j].abs().to_f64()
+            if v > act_max[j] { act_max[j] = v }
+        }
+    }
+    let w_data = weight_in_out.data()
+    let w_max = Vec.filled(in_f, 1.0e-5f64)
+    for j in 0..in_f {
+        let base = j * out_f
+        for k in 0..out_f {
+            let v = w_data[base + k].abs().to_f64()
+            if v > w_max[j] { w_max[j] = v }
+        }
+    }
+    let a64 = alpha.to_f64()
+    let scales = Vec.from_fn(in_f) { j =>
+        let s = act_max[j].pow(a64) / w_max[j].pow(1.0 - a64)
+        std.f64.max(s, 1.0e-5).to_f32()
+    }
+    // Scale weights W_smooth[j, k] = W[j, k] * s[j], stored as [in, out] for quantized_matmul_i8.
+    let w_smooth = Vec.filled(in_f * out_f, 0.0f32)
+    for j in 0..in_f {
+        let sj = scales[j]
+        let base = j * out_f
+        for k in 0..out_f {
+            w_smooth[base + k] = w_data[base + k] * sj
+        }
+    }
+    let w_in_out = Tensor.from_vec([in_f, out_f], move w_smooth)?
+    let qweight = QuantizedTensor.quantize_per_channel_i8(w_in_out, 1)?
+    let smooth_scales = Tensor.from_vec([in_f], move scales)?
+    SmoothQuantLinear {
+        smooth_scales,
+        qweight,
+        bias: bias.clone(),
+        in_features: in_f,
+        out_features: out_f,
+        alpha,
+    }
+}
+
+/// Runs SmoothQuant W8A8 forward pass: divides `x` by `smooth_scales`, quantizes activations to
+/// symmetric INT8, multiplies against INT8 smoothed weights, and adds optional `bias`.
+pub fn SmoothQuantLinear.forward(layer: SmoothQuantLinear, x: Tensor) -> Tensor fails { Error } {
+    let shape = x.shape()
+    if shape.is_empty() || shape[shape.len() - 1] != layer.in_features {
+        fail .IncompatibleShapes
+    }
+    let rows = x.numel() / layer.in_features
+    let x_scaled = x.div(layer.smooth_scales)?
+    let x2d = x_scaled.reshape([rows, layer.in_features])?
+    let qx = QuantizedTensor.quantize_i8_symmetric(x2d)?
+    let y2d = quantized_matmul_i8(qx, layer.qweight)?
+    let out_shape = shape.to_vec()
+    out_shape[out_shape.len() - 1] = layer.out_features
+    let y = y2d.reshape(out_shape)?
+    if layer.bias is .Some(b) { y.add(b)? } else { y }
+}
+
+/// AWQ (Activation-aware Weight Quantization) 4-bit linear module wrapper.
+pub struct AwqLinear {
+    pub inner: GroupQuantizedLinear
+    pub channel_scales: Vec<f32>
+}
+
+/// Calibrates AWQ per-channel activation saliency scales from `calib_x` and builds an `AwqLinear`.
+pub fn AwqLinear.from_calibration(
+    weight_in_out: Tensor,
+    bias: Option<Tensor>,
+    calib_x: Tensor,
+    group_size: u64 = 128,
+    alpha: f32 = 0.5,
+) -> AwqLinear fails { Error } {
+    if weight_in_out.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_in_out.rank() }
+    }
+    let in_f = weight_in_out.shape()[0]
+    if calib_x.rank() == 0 || calib_x.shape()[calib_x.rank() - 1] != in_f {
+        fail .IncompatibleShapes
+    }
+    let x_rows = calib_x.numel() / in_f
+    let xdata = calib_x.data()
+    let act_sum = Vec.filled(in_f, 0.0f64)
+    for r in 0..x_rows {
+        let base = r * in_f
+        for j in 0..in_f { act_sum[j] += xdata[base + j].abs().to_f64() }
+    }
+    let inv_r = 1.0 / x_rows.to_f64()
+    let act_mags = Vec.from_fn(in_f) { j => (act_sum[j] * inv_r).to_f32() }
+    let channel_scales = awq_compute_channel_scales(act_mags, alpha)?
+    let inner = GroupQuantizedLinear.from_weights_awq(
+        weight_in_out, bias, group_size, .Some(channel_scales.view_of()),
+    )?
+    AwqLinear { inner, channel_scales }
+}
+
+/// Runs W4A32 AWQ forward pass `y = x @ W_awq + b`.
+pub fn AwqLinear.forward(layer: AwqLinear, x: Tensor) -> Tensor fails { Error } {
+    layer.inner.forward(x)?
+}
+
+/// Runs W4A16 AWQ forward pass `y = x @ W_awq + b` on `F16` activations.
+pub fn AwqLinear.forward_f16(layer: AwqLinear, x: TypedTensor) -> TypedTensor fails { Error } {
+    layer.inner.forward_f16(x)?
+}
+
+/// GPTQ 4-bit group-quantized linear module wrapper with activation-order (`act_order`) calibration.
+pub struct GptqLinear {
+    pub inner: GroupQuantizedLinear
+    pub g_idx: Option<Vec<u64>>
+}
+
+/// Calibrates diagonal Hessian saliency (`diag(X^T X)`) from `calib_x`, optionally enables
+/// `act_order` column permutation, and quantizes `weight_in_out` into a 4-bit `GptqLinear`.
+pub fn GptqLinear.from_calibration(
+    weight_in_out: Tensor,
+    bias: Option<Tensor>,
+    calib_x: Tensor,
+    group_size: u64 = 128,
+    act_order: bool = true,
+) -> GptqLinear fails { Error } {
+    if weight_in_out.rank() != 2 {
+        fail .RankMismatch { expected: 2, actual: weight_in_out.rank() }
+    }
+    let in_f = weight_in_out.shape()[0]
+    let out_f = weight_in_out.shape()[1]
+    if calib_x.rank() == 0 || calib_x.shape()[calib_x.rank() - 1] != in_f {
+        fail .IncompatibleShapes
+    }
+    if act_order {
+        let rows = calib_x.numel() / in_f
+        let xdata = calib_x.data()
+        let h_diag = Vec.filled(in_f, 0.0f64)
+        for r in 0..rows {
+            let base = r * in_f
+            for j in 0..in_f {
+                let v = xdata[base + j].to_f64()
+                h_diag[j] += v * v
+            }
+        }
+        // Sort input channels by descending Hessian diagonal and assign groups in saliency order.
+        let order: Vec<u64> = Vec.from_fn(in_f) { j => j }
+        for i in 1..in_f {
+            let key = order[i]
+            let key_h = h_diag[key]
+            let pos = i
+            while pos > 0 && h_diag[order[pos - 1]] < key_h {
+                order[pos] = order[pos - 1]
+                pos -= 1
+            }
+            order[pos] = key
+        }
+        let g_idx = Vec.filled(in_f, 0u64)
+        for rank_idx in 0..in_f {
+            g_idx[order[rank_idx]] = rank_idx / group_size
+        }
+        let inner = GroupQuantizedLinear.from_weights_gptq(
+            weight_in_out, bias, group_size, .Some(g_idx.view_of()),
+        )?
+        let _ = out_f
+        return GptqLinear { inner, g_idx: .Some(move g_idx) }
+    }
+    let inner = GroupQuantizedLinear.from_weights_gptq(weight_in_out, bias, group_size, .None)?
+    GptqLinear { inner, g_idx: .None }
+}
+
+/// Runs W4A32 GPTQ forward pass `y = x @ W_gptq + b`.
+pub fn GptqLinear.forward(layer: GptqLinear, x: Tensor) -> Tensor fails { Error } {
+    layer.inner.forward(x)?
+}
+
+/// Runs W4A16 GPTQ forward pass `y = x @ W_gptq + b` on `F16` activations.
+pub fn GptqLinear.forward_f16(layer: GptqLinear, x: TypedTensor) -> TypedTensor fails { Error } {
+    layer.inner.forward_f16(x)?
+}
+
+/// FP8 delayed-scaling linear layer wrapper (`E4M3` weights & activations, Transformer Engine style).
+/// Maintains rolling `amax` histories for inputs and weights to compute dynamic FP8 scaling factors
+/// `scale = FP8_E4M3_MAX / (max_amax * 2^margin)`.
+pub struct Fp8Linear {
+    pub weight: Tensor
+    pub bias: Option<Tensor>
+    pub in_features: u64
+    pub out_features: u64
+    pub margin: u32
+    pub history_len: u64
+    pub input_amax_history: Vec<f32>
+    pub weight_amax_history: Vec<f32>
+    pub input_scale: f32
+    pub weight_scale: f32
+}
+
+priv const FP8_E4M3_MAX: f32 = 448.0
+
+priv fn ql_tensor_amax(t: Tensor) -> f32 {
+    let amax: f32 = 0.0
+    for v in t.data() {
+        let av = v.abs()
+        if av.is_finite() && av > amax { amax = av }
+    }
+    amax
+}
+
+priv fn ql_fp8_scale_from_history(history: [f32], margin: u32) -> f32 {
+    let peak: f32 = 0.0
+    for v in history {
+        if v > peak { peak = v }
+    }
+    if peak <= 1.0e-12 { return 1.0 }
+    let margin_factor = (1u64 << std.num.min(margin.to_u64(), 10u64)).to_f32()
+    FP8_E4M3_MAX / (peak * margin_factor)
+}
+
+priv fn ql_fp8_roundtrip_e4m3(t: Tensor, scale: f32) -> Tensor {
+    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 1.0 }
+    let src = t.data()
+    let vals = Vec.from_fn(src.len()) { i =>
+        let scaled = src[i] * scale
+        let bits = f32_to_f8e4m3_bits(scaled)
+        f8e4m3_bits_to_f32(bits) * inv_scale
+    }
+    Tensor { dims: t.dims.clone(), values: vals }
+}
+
+/// Creates an `Fp8Linear` wrapper around `[in_features, out_features]` `weight` and optional `bias`.
+pub fn Fp8Linear.new(
+    weight: Tensor,
+    bias: Option<Tensor>,
+    history_len: u64 = 16,
+    margin: u32 = 0,
+) -> Fp8Linear fails { Error } {
+    if weight.rank() != 2 { fail .RankMismatch { expected: 2, actual: weight.rank() } }
+    if history_len == 0 { fail .InvalidHyperparameter }
+    let in_f = weight.shape()[0]
+    let out_f = weight.shape()[1]
+    if bias is .Some(b) {
+        if b.rank() != 1 || b.shape()[0] != out_f { fail .IncompatibleShapes }
+    }
+    let w_amax = ql_tensor_amax(weight)
+    let w_hist = Vec.filled(history_len, 0.0f32)
+    w_hist[0] = w_amax
+    let w_scale = ql_fp8_scale_from_history(w_hist, margin)
+    Fp8Linear {
+        weight: weight.clone(),
+        bias: bias.clone(),
+        in_features: in_f,
+        out_features: out_f,
+        margin,
+        history_len,
+        input_amax_history: Vec.filled(history_len, 0.0f32),
+        weight_amax_history: move w_hist,
+        input_scale: 1.0,
+        weight_scale: w_scale,
+    }
+}
+
+/// Runs FP8 E4M3 forward pass using current delayed scales, then updates the rolling `amax`
+/// histories and refreshes `input_scale` and `weight_scale` for the next iteration.
+pub fn Fp8Linear.forward(mut layer: Fp8Linear, x: Tensor) -> Tensor fails { Error } {
+    let shape = x.shape()
+    if shape.is_empty() || shape[shape.len() - 1] != layer.in_features {
+        fail .IncompatibleShapes
+    }
+    let x_amax = ql_tensor_amax(x)
+    // If history is completely cold (first call), seed input_scale immediately to avoid saturation.
+    let eff_in_scale = if layer.input_amax_history[0] == 0.0 && x_amax > 0.0 {
+        let tmp = [x_amax]
+        ql_fp8_scale_from_history(tmp, layer.margin)
+    } else {
+        layer.input_scale
+    }
+    let x_fp8 = ql_fp8_roundtrip_e4m3(x, eff_in_scale)
+    let w_fp8 = ql_fp8_roundtrip_e4m3(layer.weight, layer.weight_scale)
+    let y = x_fp8.matmul(w_fp8)?
+    let out = if layer.bias is .Some(b) { y.add(b)? } else { y }
+
+    // Shift rolling histories and update delayed scales.
+    let hl = layer.history_len
+    let i = hl - 1
+    while i > 0 {
+        layer.input_amax_history[i] = layer.input_amax_history[i - 1]
+        layer.weight_amax_history[i] = layer.weight_amax_history[i - 1]
+        i -= 1
+    }
+    layer.input_amax_history[0] = x_amax
+    layer.weight_amax_history[0] = ql_tensor_amax(layer.weight)
+    layer.input_scale = ql_fp8_scale_from_history(layer.input_amax_history, layer.margin)
+    layer.weight_scale = ql_fp8_scale_from_history(layer.weight_amax_history, layer.margin)
+    out
+}
+
+/// Returns the quantized `F8E4M3` `TypedTensor` representation of the scaled weight matrix.
+pub fn Fp8Linear.quantized_weight_typed(layer: Fp8Linear) -> TypedTensor {
+    match try layer.weight.mul(Tensor.scalar(layer.weight_scale)) {
+        .Ok(sw) => TypedTensor.from_tensor(sw, .F8E4M3)
+        .Err(_) => TypedTensor.from_tensor(layer.weight, .F8E4M3)
+    }
+}
