@@ -1,6 +1,7 @@
-/// Forward-mode JVP (`TapeTangents`, `Tape.jvp`, `Tape.jvp_one`) and higher-order
-/// differentiable reverse-mode AD (`TapeDiffGrads`, `Tape.backward_differentiable`,
-/// `Tape.vjp_differentiable`, `Tape.hvp`, `Tape.hvps`) for eager `Tape` autograd.
+/// Forward-mode JVP (`TapeTangents`, `Tape.jvp`, `Tape.jvp_one`, `Tape.jvp_with_custom`)
+/// and higher-order differentiable reverse-mode AD (`TapeDiffGrads`,
+/// `Tape.backward_differentiable`, `Tape.vjp_differentiable`, `Tape.hvp`, `Tape.hvps`)
+/// for eager `Tape` autograd.
 namespace heme
 
 // --- Forward-mode JVP (`TapeTangents`, `Tape.jvp`, `Tape.jvp_one`) ---
@@ -140,15 +141,19 @@ priv fn tp_jvp_binary(
     }
 }
 
-priv fn tp_propagate_forward(
+priv fn tp_propagate_forward_custom(
     t: Tape,
     entries: [Option<(Var, Tensor)>],
     y_var: Var,
-) -> Option<Tensor> fails { Error } {
+) -> Option<Tensor> needs { TapeCustomHost } fails { Error } {
     let entry = t.entries[y_var.slot]
     let y = entry.value
     match entry.op {
         .Leaf | .RandUniform(_, _, _) => .None
+        .Cast(x, dt) => {
+            if !dt.is_floating() || !t.entries[x.slot].dtype.is_floating() { return .None }
+            tp_tangent_of(entries, x)
+        }
         .Unary(x, kind) => {
             let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
             .Some(tp_unary_vjp(t.entries[x.slot].value, y, dx, kind)?)
@@ -248,6 +253,18 @@ priv fn tp_propagate_forward(
             let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
             .Some(dx.fold(y.shape(), window)?)
         }
+        .Unfold3d(x, window) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            let out = Vec.filled(y.numel(), 0.0f32)
+            unfold3d_into(dx, y.shape(), window, mut out.view_of_mut())
+            .Some(Tensor { dims: y.dims.clone(), values: out })
+        }
+        .Fold3d(x, window) => {
+            let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+            let out = Vec.filled(y.numel(), 0.0f32)
+            fold3d_into(dx, y.shape(), window, mut out.view_of_mut())
+            .Some(Tensor { dims: y.dims.clone(), values: out })
+        }
         .Select(cond, a, b) => {
             let vc = t.entries[cond.slot].value
             let da = tp_tangent_of(entries, a)
@@ -319,9 +336,31 @@ priv fn tp_propagate_forward(
             let tangent_mode: PadMode = if mode is .Constant(_) { .Constant(0.0) } else { mode }
             .Some(dx.pad_axis(axis, before, after, tangent_mode)?)
         }
+        .Linalg { a, b, op: lop, aux_idx, aux_tensors } => {
+            tp_linalg_jvp(t, entries, a, b, y, lop, aux_idx, aux_tensors.view_of())?
+        }
+        .Fft { x, axis, op: fop } => {
+            tp_fft_jvp(t, entries, x, axis, fop, y)?
+        }
+        .QuantizedMatmul { x, qid, transpose_w } => {
+            tp_quant_matmul_jvp(t, entries, x, qid, transpose_w, y)?
+        }
+        .SparseMatmul { sid, dense, transpose_s } => {
+            tp_sparse_matmul_jvp(t, entries, sid, dense, transpose_s, y)?
+        }
+        .Structured24Matmul { x, s24id, transpose_w } => {
+            tp_s24_matmul_jvp(t, entries, x, s24id, transpose_w, y)?
+        }
+        .FlashAttnVarlen { q, k, v, cu_q, cu_k, scale, causal, sliding_window } => {
+            tp_flash_attn_varlen_jvp(t, entries, q, k, v, cu_q, cu_k, scale, causal, sliding_window, y)?
+        }
+        .Custom(cid) => {
+            tp_custom_jvp(t, entries, cid, y)?
+        }
         .Checkpoint(idx) => {
             tp_checkpoint_jvp(t, entries, idx)?
         }
+        .CheckpointMulti(_, _) => .None
     }
 }
 
@@ -332,9 +371,21 @@ pub fn Tape.jvp(
     output: Var,
     inputs: [(Var, Tensor)],
 ) -> TapeTangents fails { Error } {
+    provide { TapeCustomHost.Default } {
+        t.jvp_with_custom(output, inputs)?
+    }
+}
+
+/// Computes forward-mode directional derivatives `J(output) * tangents` with active `TapeCustomHost`.
+pub fn Tape.jvp_with_custom(
+    t: Tape,
+    output: Var,
+    inputs: [(Var, Tensor)],
+) -> TapeTangents needs { TapeCustomHost } fails { Error } {
     let _ = tp_entry(t, output)?
     let n = output.slot + 1
-    let entries: Vec<Option<(Var, Tensor)>> = Vec.filled(n, .None)
+    let entries: Vec<Option<(Var, Tensor)>> = Vec.with_capacity(n)
+    for _ in 0..n { entries.push(.None) }
     for pair in inputs {
         let x = pair.0
         let dx = pair.1
@@ -351,9 +402,29 @@ pub fn Tape.jvp(
             }
         }
     }
+    let cp_done = Vec.filled(t.checkpoints.len(), false)
     for i in 0..n {
+        if t.entries[i].var.id == 0 { continue }
         let y_var = t.entries[i].var
-        let prop = tp_propagate_forward(t, entries, y_var)?
+        if t.entries[i].op is .CheckpointMulti(cp_idx, out_pos) {
+            if !cp_done[cp_idx] {
+                cp_done[cp_idx] = true
+                let outs = tp_checkpoint_many_jvp(t, entries.view_of(), cp_idx)?
+                let base_slot = i - out_pos
+                for k in 0..outs.len() {
+                    let s = base_slot + k
+                    if s < n && outs[k] is .Some(dy) {
+                        let kv = t.entries[s].var
+                        match move entries[s].take() {
+                            .Some(existing) => { entries[s] = .Some((kv, existing.1.add(dy)?)) }
+                            .None => { entries[s] = .Some((kv, dy.clone())) }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let prop = tp_propagate_forward_custom(t, entries.view_of(), y_var)?
         if prop is .Some(dy) {
             match move entries[i].take() {
                 .Some(existing) => {
@@ -382,9 +453,6 @@ pub fn Tape.jvp_one(
 // --- Higher-order differentiable reverse-mode AD (`backward_differentiable`, `vjp_differentiable`, `hvp`) ---
 
 /// Differentiable reverse-mode gradients recorded as `Var`s on a `Tape`.
-/// Any returned gradient `Var` can participate in further tape computations (such as
-/// WGAN-GP gradient penalties) and be differentiated again via `backward`, `vjp`, `jvp`,
-/// or another `backward_differentiable`.
 pub struct TapeDiffGrads {
     priv entries: Vec<Option<(Var, Var)>>
 }
@@ -570,6 +638,11 @@ priv fn tp_diff_propagate(
     let op = t.entries[y_var.slot].op.clone()
     match op {
         .Leaf | .RandUniform(_, _, _) => {}
+        .Cast(x, _) => {
+            if t.entries[x.slot].requires_grad {
+                tp_diff_accumulate(mut t, mut d, x, dy)?
+            }
+        }
         .Unary(x, kind) => {
             if t.entries[x.slot].requires_grad {
                 let dx = tp_diff_unary_vjp(mut t, x, y_var, dy, kind)?
@@ -666,6 +739,19 @@ priv fn tp_diff_propagate(
                 tp_diff_accumulate(mut t, mut d, x, dx)?
             }
         }
+        .Unfold3d(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dims = t.entries[x.slot].value.shape().to_vec()
+                let dx = t.fold3d(dy, dims, window)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Fold3d(x, window) => {
+            if t.entries[x.slot].requires_grad {
+                let dx = t.unfold3d(dy, window)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
         .Select(cond, a, b) => {
             let zero = t.scalar(0.0)
             if t.entries[a.slot].requires_grad {
@@ -757,9 +843,53 @@ priv fn tp_diff_propagate(
                 tp_diff_accumulate(mut t, mut d, x, dx)?
             }
         }
+        .Custom(cid) => {
+            let cspec = t.custom_ops[cid].clone()
+            if cspec.mode is .Ste && !cspec.inputs.is_empty() && t.entries[cspec.inputs[0].slot].requires_grad {
+                tp_diff_accumulate(mut t, mut d, cspec.inputs[0], dy)?
+            }
+        }
+        .Fft { x, axis, op: fop } => {
+            if t.entries[x.slot].requires_grad {
+                let dx = tp_fft_diff_vjp(mut t, x, axis, fop, dy)?
+                tp_diff_accumulate(mut t, mut d, x, dx)?
+            }
+        }
+        .Linalg { a, b, op: lop, aux_idx, aux_tensors } => {
+            tp_linalg_diff_vjp(mut t, mut d, a, b, y_var, dy, lop, aux_idx, aux_tensors.view_of())?
+        }
+        .QuantizedMatmul { x, qid, transpose_w } => {
+            if t.entries[x.slot].requires_grad {
+                let dx_t = tp_quant_matmul_grad_x(t, qid, transpose_w, t.entries[dy.slot].value)?
+                tp_diff_accumulate(mut t, mut d, x, t.const_var(dx_t))?
+            }
+        }
+        .SparseMatmul { sid, dense, transpose_s } => {
+            if t.entries[dense.slot].requires_grad {
+                let dd_t = tp_sparse_matmul_grad_dense(t, sid, transpose_s, t.entries[dy.slot].value)?
+                tp_diff_accumulate(mut t, mut d, dense, t.const_var(dd_t))?
+            }
+        }
+        .Structured24Matmul { x, s24id, transpose_w } => {
+            if t.entries[x.slot].requires_grad {
+                let dx_t = tp_s24_matmul_grad_x(t, s24id, transpose_w, t.entries[dy.slot].value)?
+                tp_diff_accumulate(mut t, mut d, x, t.const_var(dx_t))?
+            }
+        }
+        .FlashAttnVarlen { q, k, v, cu_q, cu_k, scale, causal, sliding_window } => {
+            let (dq, dk, dv) = tp_flash_attn_varlen_grad_tensors(
+                t.entries[q.slot].value, t.entries[k.slot].value, t.entries[v.slot].value,
+                cu_q, cu_k, scale, causal, sliding_window,
+                t.entries[y_var.slot].value, t.entries[dy.slot].value,
+            )?
+            if t.entries[q.slot].requires_grad { tp_diff_accumulate(mut t, mut d, q, t.const_var(dq))? }
+            if t.entries[k.slot].requires_grad { tp_diff_accumulate(mut t, mut d, k, t.const_var(dk))? }
+            if t.entries[v.slot].requires_grad { tp_diff_accumulate(mut t, mut d, v, t.const_var(dv))? }
+        }
         .Checkpoint(idx) => {
             tp_checkpoint_diff_vjp(mut t, mut d, idx, dy)?
         }
+        .CheckpointMulti(_, _) => {}
     }
 }
 
@@ -787,9 +917,25 @@ pub fn Tape.vjp_differentiable(
     let n = output.slot + 1
     let d = TapeDiffGrads { entries: Vec.filled(n, .None) }
     d.entries[output.slot] = .Some((output, seed))
+    let cp_done = Vec.filled(t.checkpoints.len(), false)
     for j in 0..n {
         let i = n - 1 - j
         let .Some(pair) = d.entries[i] else { continue }
+        if t.entries[i].op is .CheckpointMulti(cp_idx, out_pos) {
+            if !cp_done[cp_idx] {
+                cp_done[cp_idx] = true
+                let n_outs = t.checkpoints[cp_idx].out_slots.len()
+                let dys: Vec<Option<Var>> = Vec.filled(n_outs, .None)
+                dys[out_pos] = .Some(pair.1)
+                let base_slot = i - out_pos
+                for k in 0..out_pos {
+                    let s = base_slot + k
+                    if d.entries[s] is .Some(kp) { dys[k] = .Some(kp.1) }
+                }
+                tp_checkpoint_many_diff_vjp(mut t, mut d, cp_idx, dys.view_of())?
+            }
+            continue
+        }
         tp_diff_propagate(mut t, mut d, pair.0, pair.1)?
     }
     d
@@ -804,46 +950,36 @@ pub fn Tape.hvp(
     x: Var,
     v: Tensor,
 ) -> Tensor fails { Error } {
-    t.hvps(loss, [(x, v.clone())])?[0].clone()
+    let hvps = t.hvps(loss, [(x, v.clone())])?
+    hvps[0].clone()
 }
 
-/// Computes the multi-parameter Hessian-vector product `[sum_j (d^2 loss / dx_i dx_j) v_j]`
-/// in one differentiable reverse pass plus one forward JVP sweep.
+/// Computes joint Hessian-vector products `H(loss) * v` across multiple `(var, direction)`
+/// pairs in a single `backward_differentiable` + `jvp` pass.
 pub fn Tape.hvps(
     mut t: Tape,
     loss: Var,
     inputs: [(Var, Tensor)],
 ) -> Vec<Tensor> fails { Error } {
-    if inputs.is_empty() { return [] }
-    for pair in inputs {
-        let ex = tp_entry(t, pair.0)?
-        if !ex.value.shape().eq(pair.1.shape()) { fail .IncompatibleShapes }
-    }
-    let prev_rec = t.recording
-    t.recording = true
-    defer tp_set_recording(mut t, prev_rec)
-
     let dgrads = t.backward_differentiable(loss)?
-    let grad_vars: Vec<Var> = Vec.with_capacity(inputs.len())
-    let max_grad: Option<Var> = .None
+    let gvars: Vec<Var> = Vec.with_capacity(inputs.len())
+    let max_gv: Option<Var> = .None
     for pair in inputs {
         let gv = dgrads.get(pair.0)?
-        grad_vars.push(gv)
-        if max_grad is .Some(mg) {
-            if gv.slot > mg.slot { max_grad = .Some(gv) }
-        } else {
-            max_grad = .Some(gv)
+        gvars.push(gv)
+        max_gv = match max_gv {
+            .Some(prev) => if gv.slot > prev.slot { .Some(gv) } else { .Some(prev) }
+            .None => .Some(gv)
         }
     }
-    let .Some(top_var) = max_grad else { return [] }
-    let tangents = t.jvp(top_var, inputs)?
-    let out: Vec<Tensor> = Vec.with_capacity(inputs.len())
-    for i in 0..inputs.len() {
-        let gv = grad_vars[i]
-        if tangents.has(gv) {
-            out.push(tangents.get(gv)?)
+    let .Some(target) = max_gv else { return [] }
+    let tangents = t.jvp(target, inputs)?
+    let out: Vec<Tensor> = Vec.with_capacity(gvars.len())
+    for k in 0..gvars.len() {
+        if tangents.has(gvars[k]) {
+            out.push(tangents.get(gvars[k])?)
         } else {
-            out.push(Tensor.zeros(inputs[i].1.shape())?)
+            out.push(Tensor.zeros(t.entries[inputs[k].0.slot].value.shape())?)
         }
     }
     out

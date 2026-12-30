@@ -1,0 +1,2544 @@
+/// Extended eager `Tape` operations: native multi-dtype compute, custom `TapeFunction` /
+/// `TapeCustomHost` + STE, version-checked in-place mutations, native 3D sliding windows,
+/// linear algebra (Cholesky, triangular solve, solve, inv, slogdet, det, LU, pinv, QR, SVD,
+/// eigh, matrix norms/diag/trace/outer/kron/tril/triu) with exact VJP/JVP/higher-order AD,
+/// FFT/STFT/complex ops, and compressed quantized / sparse CSR / 2:4 / ragged varlen attention.
+namespace heme
+
+// --- Native multi-dtype `TypedTensor` compute & layout helpers ---
+
+priv fn tp_eval_typed_unary(xtt: TypedTensor, op: Unary) -> TypedTensor fails { Error } {
+    let dt = xtt.dtype
+    if op is .Relu { return typed_relu(xtt) }
+    let shape = xtt.shape()
+    if dt is .F64 {
+        let xv = xtt.to_f64_vec()
+        let out = Vec.from_fn(xv.len()) { i =>
+            let v = xv[i]
+            match op {
+                .Neg => -v
+                .Square => v * v
+                .Sqrt => v.sqrt()
+                .Exp => v.exp()
+                .Log => v.ln()
+                .Tanh => v.tanh()
+                .Sigmoid => 1.0 / (1.0 + (-v).exp())
+                .Softplus => if v > 20.0 { v } else { (1.0 + v.exp()).ln() }
+                .Relu => if v > 0.0 { v } else { 0.0 }
+                .Positive => if v > 0.0 { 1.0 } else { 0.0 }
+                .Abs => v.abs()
+                .Sign => if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+                .Sin => v.sin()
+                .Cos => v.cos()
+                .Erf => v.erf()
+                .Rsqrt => 1.0 / v.sqrt()
+                .Floor => v.floor()
+                .Ceil => v.ceil()
+                .Round => v.round()
+                .Silu => v / (1.0 + (-v).exp())
+                .Gelu => 0.5 * v * (1.0 + (v * 0.7071067811865475244).erf())
+            }
+        }
+        return TypedTensor.from_f64(shape, out.view_of())?
+    }
+    if dt is .I64 | .I32 | .I8 | .U8 {
+        let xv = xtt.to_i64_vec()
+        let out = Vec.from_fn(xv.len()) { i =>
+            let v = xv[i]
+            match op {
+                .Neg => v.wrapping_neg()
+                .Abs => if v < 0 { v.wrapping_neg() } else { v }
+                .Square => v.wrapping_mul(v)
+                .Relu => if v > 0 { v } else { 0 }
+                .Sign => if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+                .Floor | .Ceil | .Round => v
+                _ => v
+            }
+        }
+        return pack_i64_to_dtype(shape, out.view_of(), dt)?
+    }
+    let res_f32 = xtt.to_tensor().unary(op)
+    TypedTensor.from_tensor(res_f32, dt)
+}
+
+priv fn tp_eval_typed_binary(a: TypedTensor, b: TypedTensor, op: Binary) -> TypedTensor fails { Error } {
+    let (dims, ls, rs) = binary_layout(a.shape(), b.shape())?
+    let n = elements(dims.view_of())?
+    let flat = ls.is_empty()
+    if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+        if !a.dtype.is_floating() && !b.dtype.is_floating() {
+            let av = a.to_i64_vec()
+            let bv = b.to_i64_vec()
+            let out = Vec.from_fn(n) { i =>
+                let ia = if flat { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+                let ib = if flat { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+                match op {
+                    .Eq => av[ia] == bv[ib]
+                    .Ne => av[ia] != bv[ib]
+                    .Lt => av[ia] < bv[ib]
+                    .Le => av[ia] <= bv[ib]
+                    .Gt => av[ia] > bv[ib]
+                    .Ge => av[ia] >= bv[ib]
+                    _ => false
+                }
+            }
+            return TypedTensor.from_bool(dims.view_of(), out.view_of())?
+        }
+        let av = a.to_f64_vec()
+        let bv = b.to_f64_vec()
+        let out = Vec.from_fn(n) { i =>
+            let ia = if flat { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+            let ib = if flat { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+            match op {
+                .Eq => av[ia] == bv[ib]
+                .Ne => av[ia] != bv[ib]
+                .Lt => av[ia] < bv[ib]
+                .Le => av[ia] <= bv[ib]
+                .Gt => av[ia] > bv[ib]
+                .Ge => av[ia] >= bv[ib]
+                _ => false
+            }
+        }
+        return TypedTensor.from_bool(dims.view_of(), out.view_of())?
+    }
+    let out_dt = graph_promote_dtype(a.dtype, b.dtype)
+    let att = if a.dtype == out_dt { a } else { a.cast(out_dt) }
+    let btt = if b.dtype == out_dt { b } else { b.cast(out_dt) }
+    match op {
+        .Add => return typed_add(att, btt)?
+        .Sub => return typed_sub(att, btt)?
+        .Mul => return typed_mul(att, btt)?
+        .Div => return typed_div(att, btt)?
+        _ => {}
+    }
+    if out_dt is .F64 {
+        let av = att.to_f64_vec()
+        let bv = btt.to_f64_vec()
+        let out = Vec.from_fn(n) { i =>
+            let ia = if flat { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+            let ib = if flat { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+            let x = av[ia]
+            let y = bv[ib]
+            match op {
+                .Pow => x.pow(y)
+                .Min => if x.is_nan() { x } else if y.is_nan() { y } else if x < y { x } else { y }
+                .Max => if x.is_nan() { x } else if y.is_nan() { y } else if x > y { x } else { y }
+                _ => 0.0
+            }
+        }
+        return TypedTensor.from_f64(dims.view_of(), out.view_of())?
+    }
+    if out_dt is .I64 | .I32 | .I8 | .U8 {
+        let av = att.to_i64_vec()
+        let bv = btt.to_i64_vec()
+        let out = Vec.from_fn(n) { i =>
+            let ia = if flat { i } else { source_index(i, dims.view_of(), ls.view_of()) }
+            let ib = if flat { i } else { source_index(i, dims.view_of(), rs.view_of()) }
+            let x = av[ia]
+            let y = bv[ib]
+            match op {
+                .Min => if x < y { x } else { y }
+                .Max => if x > y { x } else { y }
+                .Pow => x.to_f64().pow(y.to_f64()).to_i64()
+                _ => 0
+            }
+        }
+        return pack_i64_to_dtype(dims.view_of(), out.view_of(), out_dt)?
+    }
+    let res = att.to_tensor().binary(btt.to_tensor(), op)?
+    TypedTensor.from_tensor(res, out_dt)
+}
+
+priv fn tp_typed_broadcast(src: TypedTensor, shape: [u64]) -> TypedTensor fails { Error } {
+    let strides = strides_for(src.shape(), shape)?
+    let out_n = elements(shape)?
+    let esz = src.dtype.byte_size()
+    let out_bytes = Vec.filled(out_n * esz, 0u8)
+    for i in 0..out_n {
+        let si = source_index(i, shape, strides.view_of())
+        typed_elem_copy(src.bytes.view_of(), si, mut out_bytes.view_of_mut(), i, esz)
+    }
+    TypedTensor { dims: shape.to_vec(), dtype: src.dtype, bytes: out_bytes }
+}
+
+priv fn tp_typed_permute(src: TypedTensor, axes: [u64]) -> TypedTensor fails { Error } {
+    let (out_dims, strides) = permutation(src.shape(), axes)?
+    let out_n = elements(out_dims.view_of())?
+    let esz = src.dtype.byte_size()
+    let out_bytes = Vec.filled(out_n * esz, 0u8)
+    for i in 0..out_n {
+        let si = source_index(i, out_dims.view_of(), strides.view_of())
+        typed_elem_copy(src.bytes.view_of(), si, mut out_bytes.view_of_mut(), i, esz)
+    }
+    TypedTensor { dims: out_dims, dtype: src.dtype, bytes: out_bytes }
+}
+
+priv fn tp_typed_slice(
+    src: TypedTensor,
+    axis: u64,
+    start: u64,
+    len: u64,
+    stride: u64,
+) -> TypedTensor fails { Error } {
+    let (out_dims, outer, src_axis, inner) = slice_layout(src.shape(), axis, start, len, stride)?
+    let out_n = elements(out_dims.view_of())?
+    let esz = src.dtype.byte_size()
+    let out_bytes = Vec.filled(out_n * esz, 0u8)
+    let src_stride = src_axis * inner
+    let dst_stride = len * inner
+    for o in 0..outer {
+        let sb = o * src_stride
+        let db = o * dst_stride
+        for j in 0..len {
+            let s_row = sb + (start + j * stride) * inner
+            let d_row = db + j * inner
+            for k in 0..inner {
+                typed_elem_copy(src.bytes.view_of(), s_row + k, mut out_bytes.view_of_mut(), d_row + k, esz)
+            }
+        }
+    }
+    TypedTensor { dims: out_dims, dtype: src.dtype, bytes: out_bytes }
+}
+
+priv fn tp_typed_concat(tts: [TypedTensor], axis: u64) -> TypedTensor fails { Error } {
+    if tts.is_empty() { fail .IncompatibleShapes }
+    let dt = tts[0].dtype
+    let esz = dt.byte_size()
+    let rank = tts[0].shape().len()
+    if axis >= rank { fail .InvalidAxis { axis, rank } }
+    let out_dims = tts[0].shape().to_vec()
+    let total_ax: u64 = 0
+    for tt in tts {
+        let sh = tt.shape()
+        if sh.len() != rank { fail .RankMismatch { expected: rank, actual: sh.len() } }
+        for d in 0..rank {
+            if d != axis && sh[d] != out_dims[d] { fail .IncompatibleShapes }
+        }
+        total_ax += sh[axis]
+    }
+    out_dims[axis] = total_ax
+    let out_n = elements(out_dims.view_of())?
+    let outer = elements(out_dims[0..axis])?
+    let inner = elements(out_dims[axis + 1..rank])?
+    let out_bytes = Vec.filled(out_n * esz, 0u8)
+    let d_stride = total_ax * inner
+    let ax_off: u64 = 0
+    for tt in tts {
+        let part_ax = tt.shape()[axis]
+        let p_stride = part_ax * inner
+        for o in 0..outer {
+            let sb = o * p_stride
+            let db = o * d_stride + ax_off * inner
+            for k in 0..p_stride {
+                typed_elem_copy(tt.bytes.view_of(), sb + k, mut out_bytes.view_of_mut(), db + k, esz)
+            }
+        }
+        ax_off += part_ax
+    }
+    TypedTensor { dims: out_dims, dtype: dt, bytes: out_bytes }
+}
+
+// --- Custom `TapeFunction` & `TapeCustomHost` ---
+
+/// Pluggable pure-Blood host service for user-defined custom eager `Tape` operations
+/// with custom forward, VJP (`vjp_with_custom`), and JVP (`jvp_with_custom`) implementations.
+pub service TapeCustomHost {
+    /// Evaluates custom op `name` forward on `inputs`.
+    fn forward(name: str, inputs: [Tensor]) -> Tensor from {} fails { Error }
+    /// Computes reverse-mode gradients `[d_input_i]` for custom op `name`.
+    fn vjp(name: str, inputs: [Tensor], output: Tensor, dy: Tensor) -> Vec<Option<Tensor>> from {} fails { Error }
+    /// Computes forward-mode output tangent for custom op `name`.
+    fn jvp(name: str, inputs: [Tensor], tangents: [Option<Tensor>], output: Tensor) -> Option<Tensor> from {} fails { Error }
+}
+
+/// Default `TapeCustomHost` layer rejecting unknown user custom ops with `.UnsupportedOp`.
+pub layer TapeCustomHost.Default: TapeCustomHost {
+    fn forward(_name: str, _inputs: [Tensor]) -> Tensor fails { Error } { fail .UnsupportedOp }
+    fn vjp(_name: str, _inputs: [Tensor], _output: Tensor, _dy: Tensor) -> Vec<Option<Tensor>> fails { Error } {
+        fail .UnsupportedOp
+    }
+    fn jvp(_name: str, _inputs: [Tensor], _tangents: [Option<Tensor>], _output: Tensor) -> Option<Tensor> fails { Error } {
+        .None
+    }
+}
+
+/// Descriptor for a reusable user-defined eager autograd function dispatched through `TapeCustomHost`.
+pub struct TapeFunction {
+    /// Logical operation name passed to `TapeCustomHost`.
+    pub name: str
+    /// Differentiation rule (`.HostVjp`, `.Ste`, or `.None`).
+    pub mode: CustomDiffMode = .HostVjp
+}
+
+/// Applies custom function `f` eagerly on `t`, recording its inputs for custom VJP/JVP or STE.
+pub fn TapeFunction.apply(
+    f: TapeFunction,
+    mut t: Tape,
+    inputs: [Var],
+) -> Var needs { TapeCustomHost } fails { Error } {
+    t.custom_op(f.name, inputs, f.mode)?
+}
+
+/// Runs a named custom op through `TapeCustomHost.forward` and records it on `t` with
+/// differentiation mode `mode` (`.HostVjp`, `.Ste`, or `.None`).
+pub fn Tape.custom_op(
+    mut t: Tape,
+    name: str,
+    inputs: [Var],
+    mode: CustomDiffMode,
+) -> Var needs { TapeCustomHost } fails { Error } {
+    if name.is_empty() { fail .InvalidHyperparameter }
+    let in_tensors: Vec<Tensor> = Vec.with_capacity(inputs.len())
+    let any_tracked = false
+    for v in inputs {
+        let ev = tp_entry(t, v)?
+        if ev.requires_grad { any_tracked = true }
+        in_tensors.push(ev.value.clone())
+    }
+    let out = TapeCustomHost.forward(name, in_tensors.view_of())?
+    let tracked = t.recording && any_tracked && !(mode is .None)
+    let cid = t.custom_ops.len()
+    t.custom_ops.push(tp_CustomOp { name: name.clone(), inputs: inputs.to_vec(), mode })
+    tp_push_saved(mut t, move out, .Custom(cid), tracked, inputs)
+}
+
+/// Runs an inline closure `forward_fn` eagerly on `inputs` and attaches a Straight-Through
+/// Estimator (STE) backward/JVP rule that passes gradients directly to `inputs[0]`.
+pub fn Tape.custom_ste(
+    mut t: Tape,
+    inputs: [Var],
+    forward_fn: ([Tensor]) -> Tensor fails E,
+) -> Var fails { Error, E } {
+    if inputs.is_empty() { fail .InvalidHyperparameter }
+    let in_tensors: Vec<Tensor> = Vec.with_capacity(inputs.len())
+    for v in inputs {
+        let ev = tp_entry(t, v)?
+        in_tensors.push(ev.value.clone())
+    }
+    let out = forward_fn(in_tensors.view_of())?
+    let tracked = t.recording && t.entries[inputs[0].slot].requires_grad
+    let cid = t.custom_ops.len()
+    let ste_name = "__ste"
+    t.custom_ops.push(tp_CustomOp { name: ste_name, inputs: inputs.to_vec(), mode: .Ste })
+    tp_push(mut t, move out, .Custom(cid), tracked)
+}
+
+priv fn tp_custom_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    cid: u64,
+    y: Tensor,
+    dy: Tensor,
+) needs { TapeCustomHost } fails { Error } {
+    let spec = t.custom_ops[cid]
+    match spec.mode {
+        .None => {}
+        .Ste => {
+            if !spec.inputs.is_empty() && t.entries[spec.inputs[0].slot].requires_grad {
+                tp_accumulate_view_add(t, mut grads, spec.inputs[0], dy)?
+            }
+        }
+        .HostVjp | .GraphVjp => {
+            let in_tensors: Vec<Tensor> = Vec.with_capacity(spec.inputs.len())
+            for v in spec.inputs { in_tensors.push(t.entries[v.slot].value.clone()) }
+            let d_ins = TapeCustomHost.vjp(spec.name, in_tensors.view_of(), y, dy)?
+            let lim = std.num.min(spec.inputs.len(), d_ins.len())
+            for k in 0..lim {
+                if d_ins[k] is .Some(dx) && t.entries[spec.inputs[k].slot].requires_grad {
+                    tp_accumulate(t, mut grads, spec.inputs[k], dx.clone())?
+                }
+            }
+        }
+    }
+}
+
+priv fn tp_custom_jvp(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    cid: u64,
+    y: Tensor,
+) -> Option<Tensor> needs { TapeCustomHost } fails { Error } {
+    let spec = t.custom_ops[cid]
+    let in_tensors: Vec<Tensor> = Vec.with_capacity(spec.inputs.len())
+    let tangents: Vec<Option<Tensor>> = Vec.with_capacity(spec.inputs.len())
+    let any = false
+    for v in spec.inputs {
+        in_tensors.push(t.entries[v.slot].value.clone())
+        let dt = tp_tangent_of(entries, v)
+        if dt.is_some() { any = true }
+        tangents.push(move dt)
+    }
+    if !any { return .None }
+    match spec.mode {
+        .None => .None
+        .Ste => if !spec.inputs.is_empty() { tp_tangent_of(entries, spec.inputs[0]) } else { .None }
+        .HostVjp | .GraphVjp => {
+            TapeCustomHost.jvp(spec.name, in_tensors.view_of(), tangents.view_of(), y)?
+        }
+    }
+}
+
+// --- Version-checked in-place tensor operations ---
+
+priv fn tp_prepare_inplace(
+    mut t: Tape,
+    x: Var,
+    move next_val: Tensor,
+    move log_step: Option<tp_InplaceOp>,
+) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    if !ex.value.shape().eq(next_val.shape()) { fail .IncompatibleShapes }
+    if t.recording && ex.requires_grad && (ex.op is .Leaf) {
+        fail .ReadOnly
+    }
+    let dt = ex.dtype
+    t.entries[x.slot].value = move next_val
+    t.entries[x.slot].typed = if dt == .F32 {
+        .None
+    } else {
+        .Some(TypedTensor.from_tensor(t.entries[x.slot].value, dt))
+    }
+    t.entries[x.slot].version += 1
+    if t.recording && t.entries[x.slot].requires_grad {
+        if move log_step is .Some(step) {
+            t.entries[x.slot].inplace_log.push(move step)
+        }
+    }
+    x
+}
+
+/// In-place addition `x += y`, incrementing `x`'s version counter for saved-tensor autograd checks.
+pub fn Tape.add_(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
+    let vx = tp_entry(t, x)?.value.clone()
+    let vy = tp_entry(t, y)?.value.clone()
+    let next = vx.add(vy)?
+    if !next.shape().eq(vx.shape()) { fail .IncompatibleShapes }
+    tp_prepare_inplace(mut t, x, move next, .Some(.Add(y)))?
+}
+
+/// In-place subtraction `x -= y`, incrementing `x`'s version counter.
+pub fn Tape.sub_(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
+    let vx = tp_entry(t, x)?.value.clone()
+    let vy = tp_entry(t, y)?.value.clone()
+    let next = vx.sub(vy)?
+    if !next.shape().eq(vx.shape()) { fail .IncompatibleShapes }
+    tp_prepare_inplace(mut t, x, move next, .Some(.Sub(y)))?
+}
+
+/// In-place multiplication `x *= y`, incrementing `x`'s version counter.
+pub fn Tape.mul_(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
+    let vx = tp_entry(t, x)?.value.clone()
+    let vy = tp_entry(t, y)?.value.clone()
+    let next = vx.mul(vy)?
+    if !next.shape().eq(vx.shape()) { fail .IncompatibleShapes }
+    tp_prepare_inplace(mut t, x, move next, .Some(.Mul(y, move vx)))?
+}
+
+/// In-place division `x /= y`, incrementing `x`'s version counter.
+pub fn Tape.div_(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
+    let vx = tp_entry(t, x)?.value.clone()
+    let vy = tp_entry(t, y)?.value.clone()
+    let next = vx.div(vy)?
+    if !next.shape().eq(vx.shape()) { fail .IncompatibleShapes }
+    tp_prepare_inplace(mut t, x, move next, .Some(.Div(y, move vx)))?
+}
+
+/// In-place scalar multiply `x *= factor`, incrementing `x`'s version counter.
+pub fn Tape.scale_(mut t: Tape, x: Var, factor: f32) -> Var fails { Error } {
+    let vx = tp_entry(t, x)?.value.clone()
+    let next = vx.mul(Tensor.scalar(factor))?
+    tp_prepare_inplace(mut t, x, move next, .Some(.Scale(factor)))?
+}
+
+/// In-place ReLU `x = max(x, 0)`, incrementing `x`'s version counter.
+pub fn Tape.relu_(mut t: Tape, x: Var) -> Var fails { Error } {
+    let vx = tp_entry(t, x)?.value.clone()
+    let next = vx.unary(.Relu)
+    tp_prepare_inplace(mut t, x, move next, .Some(.Relu(move vx)))?
+}
+
+/// In-place clamp `x = clamp(x, lo, hi)`, incrementing `x`'s version counter.
+pub fn Tape.clamp_(mut t: Tape, x: Var, lo: f32, hi: f32) -> Var fails { Error } {
+    if lo > hi { fail .InvalidHyperparameter }
+    let vx = tp_entry(t, x)?.value.clone()
+    let next = vx.maximum(Tensor.scalar(lo))?.minimum(Tensor.scalar(hi))?
+    tp_prepare_inplace(mut t, x, move next, .Some(.Clamp(lo, hi, move vx)))?
+}
+
+/// In-place fill `x = value`, incrementing `x`'s version counter.
+pub fn Tape.fill_(mut t: Tape, x: Var, value: f32) -> Var fails { Error } {
+    let sh = tp_entry(t, x)?.value.shape().to_vec()
+    let next = Tensor.full(sh.view_of(), value)?
+    tp_prepare_inplace(mut t, x, move next, .Some(.ZeroOut))?
+}
+
+/// In-place copy `x = src`, incrementing `x`'s version counter.
+pub fn Tape.copy_(mut t: Tape, x: Var, src: Tensor) -> Var fails { Error } {
+    tp_prepare_inplace(mut t, x, src.clone(), .Some(.ZeroOut))?
+}
+
+// --- Native 3D sliding windows (`unfold3d` / `fold3d`) ---
+
+/// Extracts native NDHWC 3D sliding-window patches `[N, out_d, out_h, out_w, kd, kh, kw, C]`.
+pub fn Tape.unfold3d(mut t: Tape, x: Var, window: Window3d) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let dims = patch_shape_3d(ex.value.shape(), window)?
+    let out_n = elements(dims.view_of())?
+    let vals = Vec.filled(out_n, 0.0f32)
+    unfold3d_into(ex.value, dims.view_of(), window, mut vals.view_of_mut())
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, Tensor { dims, values: vals }, .Unfold3d(x, window), tracked)
+}
+
+/// Adjoint of `unfold3d`, accumulating 3D patches back into NDHWC volume `shape`.
+pub fn Tape.fold3d(mut t: Tape, x: Var, shape: [u64], window: Window3d) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let expected = patch_shape_3d(shape, window)?
+    if !ex.value.shape().eq(expected.view_of()) { fail .IncompatibleShapes }
+    let out_n = elements(shape)?
+    let vals = Vec.filled(out_n, 0.0f32)
+    fold3d_into(ex.value, shape, window, mut vals.view_of_mut())
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, Tensor { dims: shape.to_vec(), values: vals }, .Fold3d(x, window), tracked)
+}
+
+// --- Differentiable Linear Algebra & Matrix Helpers ---
+
+/// Differentiable lower-triangular Cholesky factorization `L` (`L @ L^T = 0.5 * (A + A^T)`).
+pub fn Tape.cholesky(mut t: Tape, a_in: Var) -> Var fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let ea = tp_entry(t, a)?
+    let _ = linalg_require_square_shape(ea.value.shape())?
+    let sym = symmetrize_2d_tensor(ea.value)?
+    let out = linalg_cholesky(sym)?
+    let tracked = t.recording && ea.requires_grad
+    tp_push_saved(
+        mut t, move out, .Linalg { a, b: .None, op: .Cholesky, aux_idx: 0, aux_tensors: [] },
+        tracked, [a],
+    )
+}
+
+/// Differentiable triangular system solve `A @ X = B` (`A: [n, n]`, `B: [n]` or `[n, nrhs]`).
+pub fn Tape.triangular_solve(
+    mut t: Tape,
+    a_in: Var,
+    b_in: Var,
+    side: TriangularSide,
+    unit_diag: bool,
+) -> Var fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let b = tp_autocast_f32_if_active(mut t, b_in)?
+    let ea = tp_entry(t, a)?
+    let eb = tp_entry(t, b)?
+    let n = linalg_require_square_shape(ea.value.shape())?
+    linalg_require_rhs_shape(eb.value.shape(), n)?
+    let out = linalg_triangular_solve(ea.value, eb.value, side, unit_diag)?
+    let tracked = t.recording && (ea.requires_grad || eb.requires_grad)
+    tp_push_saved(
+        mut t,
+        move out,
+        .Linalg { a, b: .Some(b), op: .TriangularSolve { side, unit_diag }, aux_idx: 0, aux_tensors: [] },
+        tracked,
+        [a, b],
+    )
+}
+
+/// Differentiable linear system solve `A @ X = B` via partial-pivoting LU.
+pub fn Tape.solve(mut t: Tape, a_in: Var, b_in: Var) -> Var fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let b = tp_autocast_f32_if_active(mut t, b_in)?
+    let ea = tp_entry(t, a)?
+    let eb = tp_entry(t, b)?
+    let n = linalg_require_square_shape(ea.value.shape())?
+    linalg_require_rhs_shape(eb.value.shape(), n)?
+    let out = linalg_solve(ea.value, eb.value)?
+    let tracked = t.recording && (ea.requires_grad || eb.requires_grad)
+    tp_push_saved(
+        mut t, move out, .Linalg { a, b: .Some(b), op: .Solve, aux_idx: 0, aux_tensors: [] },
+        tracked, [a, b],
+    )
+}
+
+/// Differentiable matrix inverse `A^{-1}` for a square `[n, n]` matrix.
+pub fn Tape.inv(mut t: Tape, a_in: Var) -> Var fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let ea = tp_entry(t, a)?
+    let _ = linalg_require_square_shape(ea.value.shape())?
+    let out = linalg_inv(ea.value)?
+    let tracked = t.recording && ea.requires_grad
+    tp_push_saved(
+        mut t, move out, .Linalg { a, b: .None, op: .Inv, aux_idx: 0, aux_tensors: [] },
+        tracked, [a],
+    )
+}
+
+/// Differentiable sign and log-absolute-determinant `(sign, logabsdet)` of square `[n, n]` `A`.
+pub fn Tape.slogdet(mut t: Tape, a_in: Var) -> (Var, Var) fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let ea = tp_entry(t, a)?
+    let _ = linalg_require_square_shape(ea.value.shape())?
+    let res = linalg_slogdet(ea.value)?
+    let tracked = t.recording && ea.requires_grad
+    let sign = tp_push(mut t, Tensor.scalar(res.sign), .Leaf, false)
+    let logabsdet = tp_push_saved(
+        mut t, Tensor.scalar(res.logabsdet),
+        .Linalg { a, b: .None, op: .Slogdet, aux_idx: 0, aux_tensors: [] },
+        tracked, [a],
+    )
+    (sign, logabsdet)
+}
+
+/// Differentiable determinant `det(A) = sign * exp(logabsdet)` for a square `[n, n]` matrix.
+pub fn Tape.det(mut t: Tape, a: Var) -> Var fails { Error } {
+    let (sign, logabsdet) = t.slogdet(a)?
+    t.mul(sign, t.exp(logabsdet)?)?
+}
+
+/// Differentiable partial-pivoting LU decomposition `(P, L, U)` satisfying `A = P @ L @ U`.
+pub fn Tape.lu(mut t: Tape, a_in: Var) -> (Var, Var, Var) fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let ea = tp_entry(t, a)?
+    let _ = linalg_require_2d_shape(ea.value.shape())?
+    let res = linalg_lu(ea.value)?
+    let tracked = t.recording && ea.requires_grad
+    let p_t = res.p
+    let l_t = res.l
+    let u_t = res.u
+    let p_v = tp_push(mut t, p_t.clone(), .Leaf, false)
+    let l_v = tp_push_saved(
+        mut t, l_t.clone(),
+        .Linalg { a, b: .None, op: .Lu, aux_idx: 0, aux_tensors: [u_t.clone(), p_t.clone()] },
+        tracked, [a],
+    )
+    let u_v = tp_push_saved(
+        mut t, move u_t,
+        .Linalg { a, b: .None, op: .Lu, aux_idx: 1, aux_tensors: [move l_t, move p_t] },
+        tracked, [a],
+    )
+    (p_v, l_v, u_v)
+}
+
+/// Differentiable Householder QR decomposition `(Q, R)` (`A = Q @ R`) of `[m, n]` matrix `A`.
+pub fn Tape.qr(mut t: Tape, a_in: Var, mode: QrMode) -> (Var, Var) fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let ea = tp_entry(t, a)?
+    let _ = linalg_require_2d_shape(ea.value.shape())?
+    let res = linalg_qr(ea.value, mode)?
+    let tracked = t.recording && ea.requires_grad
+    let q_t = res.q
+    let r_t = res.r
+    let q_v = tp_push_saved(
+        mut t, q_t.clone(),
+        .Linalg { a, b: .None, op: .Qr(mode), aux_idx: 0, aux_tensors: [r_t.clone()] },
+        tracked, [a],
+    )
+    let r_v = tp_push_saved(
+        mut t, move r_t,
+        .Linalg { a, b: .None, op: .Qr(mode), aux_idx: 1, aux_tensors: [move q_t] },
+        tracked, [a],
+    )
+    (q_v, r_v)
+}
+
+/// Differentiable singular value decomposition `(U, S, Vt)` (`A = U @ diag(S) @ Vt`).
+pub fn Tape.svd(mut t: Tape, a_in: Var, mode: SvdMode) -> (Var, Var, Var) fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let ea = tp_entry(t, a)?
+    let _ = linalg_require_2d_shape(ea.value.shape())?
+    let res = linalg_svd(ea.value, mode)?
+    let tracked = t.recording && ea.requires_grad
+    let u_t = res.u
+    let s_t = res.s
+    let vt_t = res.vt
+    let u_v = tp_push_saved(
+        mut t, u_t.clone(),
+        .Linalg { a, b: .None, op: .Svd(mode), aux_idx: 0, aux_tensors: [s_t.clone(), vt_t.clone()] },
+        tracked, [a],
+    )
+    let s_v = tp_push_saved(
+        mut t, s_t.clone(),
+        .Linalg { a, b: .None, op: .Svd(mode), aux_idx: 1, aux_tensors: [u_t.clone(), vt_t.clone()] },
+        tracked, [a],
+    )
+    let vt_v = tp_push_saved(
+        mut t, move vt_t,
+        .Linalg { a, b: .None, op: .Svd(mode), aux_idx: 2, aux_tensors: [move u_t, move s_t] },
+        tracked, [a],
+    )
+    (u_v, s_v, vt_v)
+}
+
+/// Differentiable symmetric eigendecomposition `(eigenvalues, eigenvectors)` of `[n, n]` `A`.
+pub fn Tape.eigh(mut t: Tape, a_in: Var) -> (Var, Var) fails { Error } {
+    let a = tp_autocast_f32_if_active(mut t, a_in)?
+    let ea = tp_entry(t, a)?
+    let _ = linalg_require_square_shape(ea.value.shape())?
+    let res = linalg_eigh(ea.value)?
+    let tracked = t.recording && ea.requires_grad
+    let w_t = res.eigenvalues
+    let v_t = res.eigenvectors
+    let w_v = tp_push_saved(
+        mut t, w_t.clone(),
+        .Linalg { a, b: .None, op: .Eigh, aux_idx: 0, aux_tensors: [v_t.clone()] },
+        tracked, [a],
+    )
+    let v_v = tp_push_saved(
+        mut t, move v_t,
+        .Linalg { a, b: .None, op: .Eigh, aux_idx: 1, aux_tensors: [move w_t] },
+        tracked, [a],
+    )
+    (w_v, v_v)
+}
+
+/// Differentiable Moore-Penrose pseudoinverse `A^+` via thin SVD with relative cutoff `rcond`.
+pub fn Tape.pinv(mut t: Tape, a: Var, rcond: f32) -> Var fails { Error } {
+    if !rcond.is_finite() || rcond < 0.0 { fail .InvalidHyperparameter }
+    let (m, n) = linalg_require_2d_shape(tp_entry(t, a)?.value.shape())?
+    let k = std.num.min(m, n)
+    let (u, s, vt) = t.svd(a, .Thin)?
+    let s_max = t.detach(t.max(s)?)?
+    let cutoff = t.mul(s_max, t.scalar(rcond))?
+    let keep = t.gt(s, cutoff)?
+    let safe_s = t.select(keep, s, t.scalar(1.0))?
+    let inv_s = t.select(keep, t.div(t.scalar(1.0), safe_s)?, t.scalar(0.0))?
+    let v = t.transpose(vt)?
+    let v_scaled = t.mul(v, t.reshape(inv_s, [1, k])?)?
+    t.matmul(v_scaled, t.transpose(u)?)?
+}
+
+/// Differentiable Cholesky linear solve for `(L @ L^T) @ X = B` given lower-triangular `L`.
+pub fn Tape.cholesky_solve(mut t: Tape, l: Var, b: Var) -> Var fails { Error } {
+    let y = t.triangular_solve(l, b, .Lower, false)?
+    t.triangular_solve(t.transpose(l)?, y, .Upper, false)?
+}
+
+/// Differentiable vector norm over all elements (`axis = .None`) or along `axis`.
+pub fn Tape.vector_norm(
+    mut t: Tape,
+    x: Var,
+    ord: NormOrder,
+    axis: Option<u64>,
+) -> Var fails { Error } {
+    match ord {
+        .L1 => tp_reduce(mut t, t.abs(x)?, .Sum, axis)?
+        .L2 | .Fro => t.sqrt(tp_reduce(mut t, t.square(x)?, .Sum, axis)?)?
+        .Inf => tp_reduce(mut t, t.abs(x)?, .Max, axis)?
+        .NegInf => tp_reduce(mut t, t.abs(x)?, .Min, axis)?
+        .P(p) => {
+            if !p.is_finite() { fail .InvalidHyperparameter }
+            if p == 0.0 {
+                tp_reduce(mut t, t.ne(x, t.scalar(0.0))?, .Sum, axis)?
+            } else if p == 1.0 {
+                tp_reduce(mut t, t.abs(x)?, .Sum, axis)?
+            } else if p == 2.0 {
+                t.sqrt(tp_reduce(mut t, t.square(x)?, .Sum, axis)?)?
+            } else {
+                let ax = t.abs(x)?
+                let powered = t.pow(ax, t.scalar(p))?
+                let summed = tp_reduce(mut t, powered, .Sum, axis)?
+                t.pow(summed, t.scalar(1.0 / p))?
+            }
+        }
+        .Nuclear => fail .InvalidHyperparameter
+    }
+}
+
+/// Differentiable matrix or vector norm (`Fro`, `Nuclear`, `L2`, `L1`, `Inf`, `NegInf`, `P(p)`).
+pub fn Tape.norm(mut t: Tape, x: Var, ord: NormOrder) -> Var fails { Error } {
+    let rank = tp_entry(t, x)?.value.rank()
+    if rank == 2 {
+        match ord {
+            .Nuclear => {
+                let (_, s, _) = t.svd(x, .Thin)?
+                return t.sum(s)?
+            }
+            .L2 => {
+                let (_, s, _) = t.svd(x, .Thin)?
+                return t.max(s)?
+            }
+            .L1 => {
+                let col_sums = t.sum_axis(t.abs(x)?, 0)?
+                return t.max(col_sums)?
+            }
+            .Inf => {
+                let row_sums = t.sum_axis(t.abs(x)?, 1)?
+                return t.max(row_sums)?
+            }
+            .NegInf => {
+                let row_sums = t.sum_axis(t.abs(x)?, 1)?
+                return t.min(row_sums)?
+            }
+            .Fro | .P(_) => {}
+        }
+    }
+    t.vector_norm(x, ord, .None)?
+}
+
+/// Differentiable diagonal extraction (2D -> 1D) or embedding (1D -> 2D) at offset `diagonal`.
+pub fn Tape.diag(mut t: Tape, x: Var, diagonal: i64) -> Var fails { Error } {
+    let sh = tp_entry(t, x)?.value.shape().to_vec()
+    if sh.len() == 1 {
+        let n = sh[0]
+        let abs_k: u64 = if diagonal < 0 { (-diagonal).to_u64() } else { diagonal.to_u64() }
+        let sz = n + abs_k
+        let flat_idxs = Vec.from_fn(n) { i =>
+            let r = if diagonal < 0 { i + abs_k } else { i }
+            let c = if diagonal > 0 { i + abs_k } else { i }
+            (r * sz + c).to_i64()
+        }
+        let zeros = t.const_var(Tensor.zeros([sz * sz])?)
+        let idx = IndexTensor.from_vec([n], move flat_idxs)?
+        let flat = t.index_add(zeros, idx, x, 0)?
+        return t.reshape(flat, [sz, sz])?
+    }
+    if sh.len() == 2 {
+        let m = sh[0]
+        let n = sh[1]
+        let r0: u64 = if diagonal < 0 { (-diagonal).to_u64() } else { 0 }
+        let c0: u64 = if diagonal > 0 { diagonal.to_u64() } else { 0 }
+        if r0 >= m || c0 >= n { fail .OutOfBounds { axis: 0, index: std.num.max(r0, c0) } }
+        let dlen = std.num.min(m - r0, n - c0)
+        let flat_idxs = Vec.from_fn(dlen) { i => ((r0 + i) * n + (c0 + i)).to_i64() }
+        let flat = t.reshape(x, [m * n])?
+        let idx = IndexTensor.from_vec([dlen], move flat_idxs)?
+        return t.index_select(flat, idx, 0)?
+    }
+    fail .RankMismatch { expected: 2, actual: sh.len() }
+}
+
+/// Differentiable N-D diagonal extraction along `(dim1, dim2)` with `offset`.
+pub fn Tape.diagonal(mut t: Tape, x: Var, offset: i64, dim1: u64, dim2: u64) -> Var fails { Error } {
+    let sh = tp_entry(t, x)?.value.shape().to_vec()
+    let rank = sh.len()
+    if rank < 2 { fail .RankMismatch { expected: 2, actual: rank } }
+    if dim1 >= rank { fail .InvalidAxis { axis: dim1, rank } }
+    if dim2 >= rank { fail .InvalidAxis { axis: dim2, rank } }
+    if dim1 == dim2 { fail .InvalidHyperparameter }
+    let perm: Vec<u64> = Vec.with_capacity(rank)
+    let out_prefix: Vec<u64> = Vec.with_capacity(rank - 2)
+    for ax in 0..rank {
+        if ax != dim1 && ax != dim2 {
+            perm.push(ax)
+            out_prefix.push(sh[ax])
+        }
+    }
+    perm.push(dim1)
+    perm.push(dim2)
+    let px = t.permute(x, perm.view_of())?
+    let m = sh[dim1]
+    let n = sh[dim2]
+    let r0: u64 = if offset < 0 { (-offset).to_u64() } else { 0 }
+    let c0: u64 = if offset > 0 { offset.to_u64() } else { 0 }
+    if r0 >= m || c0 >= n { fail .OutOfBounds { axis: dim1, index: std.num.max(r0, c0) } }
+    let dlen = std.num.min(m - r0, n - c0)
+    let flat_sh = out_prefix.clone()
+    flat_sh.push(m * n)
+    let flat = t.reshape(px, flat_sh.view_of())?
+    let flat_idxs = Vec.from_fn(dlen) { i => ((r0 + i) * n + (c0 + i)).to_i64() }
+    let idx = IndexTensor.from_vec([dlen], move flat_idxs)?
+    t.index_select(flat, idx, flat_sh.len() - 1)?
+}
+
+/// Differentiable matrix trace (sum of main diagonal entries) of a 2D `[m, n]` variable.
+pub fn Tape.trace(mut t: Tape, x: Var) -> Var fails { Error } {
+    let sh = tp_entry(t, x)?.value.shape()
+    if sh.len() != 2 { fail .RankMismatch { expected: 2, actual: sh.len() } }
+    t.sum(t.diag(x, 0)?)?
+}
+
+/// Differentiable outer product `a_i * b_j` of two 1D vectors `[m]` and `[n]`, producing `[m, n]`.
+pub fn Tape.outer(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let sa = tp_entry(t, a)?.value.shape().to_vec()
+    let sb = tp_entry(t, b)?.value.shape().to_vec()
+    if sa.len() != 1 { fail .RankMismatch { expected: 1, actual: sa.len() } }
+    if sb.len() != 1 { fail .RankMismatch { expected: 1, actual: sb.len() } }
+    let a2 = t.reshape(a, [sa[0], 1])?
+    let b2 = t.reshape(b, [1, sb[0]])?
+    t.mul(a2, b2)?
+}
+
+/// Differentiable Kronecker product of arbitrary-rank variables `a` and `b`.
+pub fn Tape.kron(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let sa = tp_entry(t, a)?.value.shape().to_vec()
+    let sb = tp_entry(t, b)?.value.shape().to_vec()
+    let rank = std.num.max(sa.len(), sb.len())
+    if rank == 0 { return t.mul(a, b)? }
+    let a_pad = Vec.filled(rank, 1u64)
+    let b_pad = Vec.filled(rank, 1u64)
+    for i in 0..sa.len() { a_pad[rank - sa.len() + i] = sa[i] }
+    for i in 0..sb.len() { b_pad[rank - sb.len() + i] = sb[i] }
+    let a_inter = Vec.filled(rank * 2, 1u64)
+    let b_inter = Vec.filled(rank * 2, 1u64)
+    let out_sh = Vec.filled(rank, 1u64)
+    for i in 0..rank {
+        a_inter[2 * i] = a_pad[i]
+        b_inter[2 * i + 1] = b_pad[i]
+        out_sh[i] = a_pad[i] * b_pad[i]
+    }
+    let prod = t.mul(t.reshape(a, a_inter.view_of())?, t.reshape(b, b_inter.view_of())?)?
+    t.reshape(prod, out_sh.view_of())?
+}
+
+priv fn tp_tri_mask(mut t: Tape, x: Var, diagonal: i64, lower: bool) -> Var fails { Error } {
+    let shape = tp_entry(t, x)?.value.shape().to_vec()
+    if shape.len() < 2 { fail .RankMismatch { expected: 2, actual: shape.len() } }
+    let rows = shape[shape.len() - 2]
+    let cols = shape[shape.len() - 1]
+    let ones = Tensor.ones([rows, cols])?
+    let mask_t = if lower { ones.tril(diagonal)? } else { ones.triu(diagonal)? }
+    let mask = t.const_var(mask_t)
+    t.mul(x, mask)?
+}
+
+/// Differentiable lower-triangular mask keeping entries on and below `diagonal` in the last two axes.
+pub fn Tape.tril(mut t: Tape, x: Var, diagonal: i64) -> Var fails { Error } {
+    tp_tri_mask(mut t, x, diagonal, true)?
+}
+
+/// Differentiable upper-triangular mask keeping entries on and above `diagonal` in the last two axes.
+pub fn Tape.triu(mut t: Tape, x: Var, diagonal: i64) -> Var fails { Error } {
+    tp_tri_mask(mut t, x, diagonal, false)?
+}
+
+// --- Linalg tensor-level VJP, JVP, diff-VJP, and checkpoint replay helpers ---
+
+priv fn tp_t_sym(m: Tensor) -> Tensor fails { Error } {
+    m.add(m.transpose()?)?.mul(Tensor.scalar(0.5))?
+}
+
+priv fn tp_t_tril_half_diag(m: Tensor, n: u64) -> Tensor fails { Error } {
+    let vals = Vec.filled(n * n, 0.0f32)
+    let md = m.data()
+    for r in 0..n {
+        for c in 0..n {
+            let idx = r * n + c
+            vals[idx] = if r > c { md[idx] } else if r == c { 0.5 * md[idx] } else { 0.0 }
+        }
+    }
+    Tensor.from_vec([n, n], move vals)?
+}
+
+priv fn tp_t_tri_mask(m: Tensor, n: u64, side: TriangularSide, unit_diag: bool) -> Tensor fails { Error } {
+    let upper = side is .Upper
+    let md = m.data()
+    let vals = Vec.filled(n * n, 0.0f32)
+    for r in 0..n {
+        for c in 0..n {
+            let idx = r * n + c
+            let keep = if r == c { !unit_diag } else if upper { r < c } else { r > c }
+            if keep { vals[idx] = md[idx] }
+        }
+    }
+    Tensor.from_vec([n, n], move vals)?
+}
+
+priv fn tp_t_diag_embed(v: Tensor, n: u64) -> Tensor fails { Error } {
+    let vd = v.data()
+    let vals = Vec.filled(n * n, 0.0f32)
+    for i in 0..n { vals[i * n + i] = vd[i] }
+    Tensor.from_vec([n, n], move vals)?
+}
+
+priv fn tp_t_diag_extract(m: Tensor, n: u64) -> Tensor fails { Error } {
+    let md = m.data()
+    let vals = Vec.from_fn(n) { i => md[i * n + i] }
+    Tensor.from_vec([n], move vals)?
+}
+
+priv fn tp_t_inv_diff(vals: Tensor, n: u64, squared: bool) -> Tensor fails { Error } {
+    let vd = vals.data()
+    let out = Vec.filled(n * n, 0.0f32)
+    for i in 0..n {
+        let vi = vd[i].to_f64()
+        let wi = if squared { vi * vi } else { vi }
+        for j in 0..n {
+            if i == j { continue }
+            let vj = vd[j].to_f64()
+            let wj = if squared { vj * vj } else { vj }
+            let d = wj - wi
+            if d.abs() > 1.0e-12 { out[i * n + j] = (1.0 / d).to_f32() }
+        }
+    }
+    Tensor.from_vec([n, n], move out)?
+}
+
+priv fn tp_t_safe_inv_vec(s: Tensor) -> Tensor fails { Error } {
+    let sd = s.data()
+    let out = Vec.from_fn(sd.len()) { i =>
+        if sd[i].abs() > 1.0e-12 { 1.0 / sd[i] } else { 0.0 }
+    }
+    Tensor.from_vec(s.shape(), move out)?
+}
+
+priv fn tp_t_qr_vjp_tall(
+    q: Tensor,
+    r: Tensor,
+    dq: Option<Tensor>,
+    dr: Option<Tensor>,
+    k: u64,
+) -> Tensor fails { Error } {
+    let k_mat: Tensor = match (dq.clone(), dr.clone()) {
+        (.Some(dq_t), .Some(dr_t)) => dr_t.matmul(r.transpose()?)?.sub(q.transpose()?.matmul(dq_t)?)?
+        (.None, .Some(dr_t)) => dr_t.matmul(r.transpose()?)?
+        (.Some(dq_t), .None) => q.transpose()?.matmul(dq_t)?.neg()
+        (.None, .None) => Tensor.zeros([k, k])?
+    }
+    let upper_k = k_mat.triu(0)?
+    let strict_upper_k = k_mat.triu(1)?
+    let c_mat = upper_k.add(strict_upper_k.transpose()?)?
+    let qc = q.matmul(c_mat)?
+    let rhs = if dq is .Some(dq_t) { dq_t.add(qc)? } else { qc }
+    let da_t = linalg_triangular_solve(r, rhs.transpose()?, .Upper, false)?
+    da_t.transpose()?
+}
+
+priv fn tp_t_qr_jvp_tall(
+    q: Tensor,
+    r: Tensor,
+    da: Tensor,
+) -> (Tensor, Tensor) fails { Error } {
+    let pt = linalg_triangular_solve(r.transpose()?, da.transpose()?, .Lower, false)?
+    let p = pt.transpose()?
+    let m_mat = q.transpose()?.matmul(p)?
+    let sl = m_mat.tril(-1)?
+    let omega = sl.sub(sl.transpose()?)?
+    let dr = m_mat.sub(omega)?.matmul(r)?
+    let dq = q.matmul(omega)?.add(p.sub(q.matmul(m_mat)?)?)?
+    (move dq, move dr)
+}
+
+priv fn tp_linalg_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    a: Var,
+    b: Option<Var>,
+    y: Tensor,
+    dy: Tensor,
+    op: LinalgOp,
+    aux_idx: u8,
+    aux_tensors: [Tensor],
+) fails { Error } {
+    let va = t.entries[a.slot].value
+    let need_a = t.entries[a.slot].requires_grad
+    match op {
+        .Cholesky => {
+            if !need_a { return }
+            let n = va.shape()[0]
+            let lt = y.transpose()?
+            let p = tp_t_tril_half_diag(lt.matmul(dy)?, n)?
+            let s = tp_t_sym(p)?
+            let zt = linalg_triangular_solve(lt, s, .Upper, false)?
+            let da = linalg_triangular_solve(lt, zt.transpose()?, .Upper, false)?
+            tp_accumulate(t, mut grads, a, move da)?
+        }
+        .TriangularSolve { side, unit_diag } => {
+            let .Some(bv) = b else { return }
+            let n = va.shape()[0]
+            let is_1d = t.entries[bv.slot].value.rank() == 1
+            let flip_side: TriangularSide = if side is .Lower { .Upper } else { .Lower }
+            let g_sol = linalg_triangular_solve(va.transpose()?, dy, flip_side, unit_diag)?
+            if t.entries[bv.slot].requires_grad {
+                tp_accumulate(t, mut grads, bv, g_sol.clone())?
+            }
+            if need_a {
+                let g2 = if is_1d { g_sol.reshape([n, 1])? } else { g_sol }
+                let x2 = if is_1d { y.clone().reshape([n, 1])? } else { y }
+                let raw_da = g2.matmul(x2.transpose()?)?.neg()
+                let da = tp_t_tri_mask(raw_da, n, side, unit_diag)?
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+        }
+        .Solve => {
+            let .Some(bv) = b else { return }
+            let n = va.shape()[0]
+            let is_1d = t.entries[bv.slot].value.rank() == 1
+            let g_sol = linalg_solve(va.transpose()?, dy)?
+            if t.entries[bv.slot].requires_grad {
+                tp_accumulate(t, mut grads, bv, g_sol.clone())?
+            }
+            if need_a {
+                let g2 = if is_1d { g_sol.reshape([n, 1])? } else { g_sol }
+                let x2 = if is_1d { y.clone().reshape([n, 1])? } else { y }
+                let da = g2.matmul(x2.transpose()?)?.neg()
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+        }
+        .Inv => {
+            if !need_a { return }
+            let yt = y.transpose()?
+            let da = yt.matmul(dy)?.matmul(yt)?.neg()
+            tp_accumulate(t, mut grads, a, move da)?
+        }
+        .Slogdet => {
+            if !need_a { return }
+            let inv_a = linalg_inv(va)?
+            let da = inv_a.transpose()?.mul(dy)?
+            tp_accumulate(t, mut grads, a, move da)?
+        }
+        .Qr(mode) => {
+            if !need_a { return }
+            let m = va.shape()[0]
+            let n = va.shape()[1]
+            let q = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let r = if aux_idx == 0 { aux_tensors[0] } else { y }
+            let dq_opt: Option<Tensor> = if aux_idx == 0 { .Some(dy.clone()) } else { .None }
+            let dr_opt: Option<Tensor> = if aux_idx == 1 { .Some(dy.clone()) } else { .None }
+            if m >= n {
+                let q1 = if mode is .Complete && m > n { q.narrow(1, 0, n)? } else { q }
+                let r1 = if mode is .Complete && m > n { r.narrow(0, 0, n)? } else { r }
+                let dq1: Option<Tensor> = match dq_opt {
+                    .Some(dq_full) => {
+                        if mode is .Complete && m > n {
+                            let dq_left = dq_full.narrow(1, 0, n)?
+                            let dq2 = dq_full.narrow(1, n, m - n)?
+                            let q2 = q.narrow(1, n, m - n)?
+                            let corr = q2.matmul(dq2.transpose()?.matmul(q1)?)?
+                            .Some(dq_left.sub(corr)?)
+                        } else {
+                            .Some(move dq_full)
+                        }
+                    }
+                    .None => .None
+                }
+                let dr1: Option<Tensor> = match dr_opt {
+                    .Some(dr_full) => {
+                        if mode is .Complete && m > n {
+                            .Some(dr_full.narrow(0, 0, n)?)
+                        } else {
+                            .Some(move dr_full)
+                        }
+                    }
+                    .None => .None
+                }
+                let da = tp_t_qr_vjp_tall(q1, r1, dq1, dr1, n)?
+                tp_accumulate(t, mut grads, a, move da)?
+            } else {
+                let r1 = r.narrow(1, 0, m)?
+                let a2 = va.narrow(1, m, n - m)?
+                let dr1: Option<Tensor> = if dr_opt is .Some(dr_t) { .Some(dr_t.narrow(1, 0, m)?) } else { .None }
+                let dr2: Option<Tensor> = if dr_opt is .Some(dr_t) { .Some(dr_t.narrow(1, m, n - m)?) } else { .None }
+                let dq_tot: Option<Tensor> = match (dq_opt, dr2.clone()) {
+                    (.Some(dq_t), .Some(dr2_t)) => .Some(dq_t.add(a2.matmul(dr2_t.transpose()?)?)?)
+                    (.Some(dq_t), .None) => .Some(move dq_t)
+                    (.None, .Some(dr2_t)) => .Some(a2.matmul(dr2_t.transpose()?)?)
+                    (.None, .None) => .None
+                }
+                let da1 = tp_t_qr_vjp_tall(q, r1, dq_tot, dr1, m)?
+                let da2 = if dr2 is .Some(dr2_t) {
+                    q.matmul(dr2_t)?
+                } else {
+                    Tensor.zeros([m, n - m])?
+                }
+                let da = Tensor.concat([move da1, move da2], 1)?
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+        }
+        .Svd(mode) => {
+            if !need_a { return }
+            let m = va.shape()[0]
+            let n = va.shape()[1]
+            let k = std.num.min(m, n)
+            let u = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let s = if aux_idx == 1 { y } else if aux_idx == 0 { aux_tensors[0] } else { aux_tensors[1] }
+            let vt = if aux_idx == 2 { y } else { aux_tensors[1] }
+            let uk = if mode is .Full && m > k { u.narrow(1, 0, k)? } else { u }
+            let vtk = if mode is .Full && n > k { vt.narrow(0, 0, k)? } else { vt }
+            let vk = vtk.transpose()?
+            let s_inv_row = tp_t_safe_inv_vec(s)?.reshape([1, k])?
+            let s_col = s.clone().reshape([k, 1])?
+            let s_row = s.clone().reshape([1, k])?
+
+            if aux_idx == 1 {
+                let da = uk.matmul(tp_t_diag_embed(dy, k)?)?.matmul(vtk)?
+                tp_accumulate(t, mut grads, a, move da)?
+                return
+            }
+            let fm = tp_t_inv_diff(s, k, true)?
+            if aux_idx == 0 {
+                let du_k = if mode is .Full && m > k {
+                    let du1 = dy.narrow(1, 0, k)?
+                    let du2 = dy.narrow(1, k, m - k)?
+                    let u2 = u.narrow(1, k, m - k)?
+                    du1.sub(u2.matmul(du2.transpose()?.matmul(uk)?)?)?
+                } else {
+                    dy
+                }
+                let gu = uk.transpose()?.matmul(du_k)?
+                let ju_s = fm.mul(gu.sub(gu.transpose()?)?)?.mul(s_row)?
+                let da = uk.matmul(ju_s)?.matmul(vtk)?
+                if m > k {
+                    let du_perp = du_k.sub(uk.matmul(gu)?)?
+                    let extra = du_perp.mul(s_inv_row)?.matmul(vtk)?
+                    da = da.add(extra)?
+                }
+                tp_accumulate(t, mut grads, a, move da)?
+            } else {
+                let dv_k = if mode is .Full && n > k {
+                    let dv1 = dy.narrow(0, 0, k)?.transpose()?
+                    let dv2 = dy.narrow(0, k, n - k)?.transpose()?
+                    let v2 = vt.narrow(0, k, n - k)?.transpose()?
+                    dv1.sub(v2.matmul(dv2.transpose()?.matmul(vk)?)?)?
+                } else {
+                    dy.transpose()?
+                }
+                let gv = vk.transpose()?.matmul(dv_k)?
+                let s_jv = s_col.mul(fm.mul(gv.sub(gv.transpose()?)?)?)?
+                let da = uk.matmul(s_jv)?.matmul(vtk)?
+                if n > k {
+                    let dv_perp = dv_k.sub(vk.matmul(gv)?)?
+                    let extra = uk.mul(s_inv_row)?.matmul(dv_perp.transpose()?)?
+                    da = da.add(extra)?
+                }
+                tp_accumulate(t, mut grads, a, move da)?
+            }
+        }
+        .Eigh => {
+            if !need_a { return }
+            let n = va.shape()[0]
+            let w = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let v = if aux_idx == 0 { aux_tensors[0] } else { y }
+            let mid = if aux_idx == 0 {
+                tp_t_diag_embed(dy, n)?
+            } else {
+                let f_mat = tp_t_inv_diff(w, n, false)?
+                let k_mat = f_mat.mul(v.transpose()?.matmul(dy)?)?
+                tp_t_sym(k_mat)?
+            }
+            let da = v.matmul(mid)?.matmul(v.transpose()?)?
+            tp_accumulate(t, mut grads, a, move da)?
+        }
+        .Lu => {
+            if !need_a { return }
+            let m = va.shape()[0]
+            let n = va.shape()[1]
+            if m != n { fail .IncompatibleShapes }
+            let l = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let u = if aux_idx == 0 { aux_tensors[0] } else { y }
+            let p = aux_tensors[1]
+            let k_mat = if aux_idx == 0 {
+                l.transpose()?.matmul(dy)?.tril(-1)?
+            } else {
+                dy.matmul(u.transpose()?)?.triu(0)?
+            }
+            let z = linalg_triangular_solve(l.transpose()?, k_mat, .Upper, true)?
+            let wt = linalg_triangular_solve(u, z.transpose()?, .Upper, false)?
+            let da = p.matmul(wt.transpose()?)?
+            tp_accumulate(t, mut grads, a, move da)?
+        }
+    }
+}
+
+priv fn tp_linalg_jvp(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    a: Var,
+    b: Option<Var>,
+    y: Tensor,
+    op: LinalgOp,
+    aux_idx: u8,
+    aux_tensors: [Tensor],
+) -> Option<Tensor> fails { Error } {
+    let da_opt = tp_tangent_of(entries, a)
+    let db_opt: Option<Tensor> = if b is .Some(bv) { tp_tangent_of(entries, bv) } else { .None }
+    if da_opt.is_none() && db_opt.is_none() { return .None }
+    let va = t.entries[a.slot].value
+    match op {
+        .Cholesky => {
+            let .Some(da) = da_opt else { return .None }
+            let n = va.shape()[0]
+            let da_sym = tp_t_sym(da)?
+            let tmp = linalg_triangular_solve(y, da_sym, .Lower, false)?
+            let s = linalg_triangular_solve(y, tmp.transpose()?, .Lower, false)?
+            let phi = tp_t_tril_half_diag(s, n)?
+            .Some(y.matmul(phi)?)
+        }
+        .TriangularSolve { side, unit_diag } => {
+            let n = va.shape()[0]
+            let rhs: Tensor = match (da_opt, db_opt) {
+                (.Some(da), .Some(db)) => db.sub(tp_t_tri_mask(da, n, side, unit_diag)?.matmul(y)?)?
+                (.Some(da), .None) => tp_t_tri_mask(da, n, side, unit_diag)?.matmul(y)?.neg()
+                (.None, .Some(db)) => move db
+                (.None, .None) => return .None
+            }
+            .Some(linalg_triangular_solve(va, rhs, side, unit_diag)?)
+        }
+        .Solve => {
+            let rhs: Tensor = match (da_opt, db_opt) {
+                (.Some(da), .Some(db)) => db.sub(da.matmul(y)?)?
+                (.Some(da), .None) => da.matmul(y)?.neg()
+                (.None, .Some(db)) => move db
+                (.None, .None) => return .None
+            }
+            .Some(linalg_solve(va, rhs)?)
+        }
+        .Inv => {
+            let .Some(da) = da_opt else { return .None }
+            .Some(y.matmul(da)?.matmul(y)?.neg())
+        }
+        .Slogdet => {
+            let .Some(da) = da_opt else { return .None }
+            let inv_a = linalg_inv(va)?
+            .Some(inv_a.transpose()?.mul(da)?.sum())
+        }
+        .Qr(mode) => {
+            let .Some(da) = da_opt else { return .None }
+            let m = va.shape()[0]
+            let n = va.shape()[1]
+            let q = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let r = if aux_idx == 0 { aux_tensors[0] } else { y }
+            if m >= n {
+                let q1 = if mode is .Complete && m > n { q.narrow(1, 0, n)? } else { q }
+                let r1 = if mode is .Complete && m > n { r.narrow(0, 0, n)? } else { r }
+                let (dq1, dr1) = tp_t_qr_jvp_tall(q1, r1, da)?
+                if aux_idx == 0 {
+                    if mode is .Complete && m > n {
+                        let q2 = q.narrow(1, n, m - n)?
+                        let dq2 = q1.matmul(dq1.transpose()?.matmul(q2)?)?.neg()
+                        .Some(Tensor.concat([move dq1, move dq2], 1)?)
+                    } else {
+                        .Some(move dq1)
+                    }
+                } else {
+                    if mode is .Complete && m > n {
+                        let dr_z = Tensor.zeros([m - n, n])?
+                        .Some(Tensor.concat([move dr1, move dr_z], 0)?)
+                    } else {
+                        .Some(move dr1)
+                    }
+                }
+            } else {
+                let r1 = r.narrow(1, 0, m)?
+                let a2 = va.narrow(1, m, n - m)?
+                let da1 = da.narrow(1, 0, m)?
+                let da2 = da.narrow(1, m, n - m)?
+                let (dq, dr1) = tp_t_qr_jvp_tall(q, r1, da1)?
+                if aux_idx == 0 {
+                    .Some(move dq)
+                } else {
+                    let dr2 = dq.transpose()?.matmul(a2)?.add(q.transpose()?.matmul(da2)?)?
+                    .Some(Tensor.concat([move dr1, move dr2], 1)?)
+                }
+            }
+        }
+        .Svd(mode) => {
+            let .Some(da) = da_opt else { return .None }
+            let m = va.shape()[0]
+            let n = va.shape()[1]
+            let k = std.num.min(m, n)
+            let u = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let s = if aux_idx == 1 { y } else if aux_idx == 0 { aux_tensors[0] } else { aux_tensors[1] }
+            let vt = if aux_idx == 2 { y } else { aux_tensors[1] }
+            let uk = if mode is .Full && m > k { u.narrow(1, 0, k)? } else { u }
+            let vtk = if mode is .Full && n > k { vt.narrow(0, 0, k)? } else { vt }
+            let vk = vtk.transpose()?
+            let p = uk.transpose()?.matmul(da)?.matmul(vk)?
+            if aux_idx == 1 { return .Some(tp_t_diag_extract(p, k)?) }
+            let pt = p.transpose()?
+            let fm = tp_t_inv_diff(s, k, true)?
+            let s_row = s.clone().reshape([1, k])?
+            let s_col = s.clone().reshape([k, 1])?
+            let s_inv_row = tp_t_safe_inv_vec(s)?.reshape([1, k])?
+            if aux_idx == 0 {
+                let omega_u = fm.mul(p.mul(s_row)?.add(s_col.mul(pt)?)?)?
+                let du_k = uk.matmul(omega_u)?
+                if m > k {
+                    let du_perp = da.matmul(vk)?.sub(uk.matmul(p)?)?.mul(s_inv_row)?
+                    du_k = du_k.add(du_perp)?
+                }
+                if mode is .Full && m > k {
+                    let u2 = u.narrow(1, k, m - k)?
+                    let du2 = uk.matmul(du_k.transpose()?.matmul(u2)?)?.neg()
+                    return .Some(Tensor.concat([move du_k, move du2], 1)?)
+                }
+                .Some(move du_k)
+            } else {
+                let omega_v = fm.mul(s_col.mul(p)?.add(pt.mul(s_row)?)?)?
+                let dv_k = vk.matmul(omega_v)?
+                if n > k {
+                    let dv_perp = da.transpose()?.matmul(uk)?.sub(vk.matmul(pt)?)?.mul(s_inv_row)?
+                    dv_k = dv_k.add(dv_perp)?
+                }
+                let dvt_k = dv_k.transpose()?
+                if mode is .Full && n > k {
+                    let v2 = vt.narrow(0, k, n - k)?.transpose()?
+                    let dv2 = vk.matmul(dv_k.transpose()?.matmul(v2)?)?.neg()
+                    return .Some(Tensor.concat([move dvt_k, dv2.transpose()?], 0)?)
+                }
+                .Some(move dvt_k)
+            }
+        }
+        .Eigh => {
+            let .Some(da) = da_opt else { return .None }
+            let n = va.shape()[0]
+            let w = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let v = if aux_idx == 0 { aux_tensors[0] } else { y }
+            let da_sym = tp_t_sym(da)?
+            let m_mat = v.transpose()?.matmul(da_sym)?.matmul(v)?
+            if aux_idx == 0 {
+                .Some(tp_t_diag_extract(m_mat, n)?)
+            } else {
+                let fm = tp_t_inv_diff(w, n, false)?
+                .Some(v.matmul(fm.mul(m_mat)?)?)
+            }
+        }
+        .Lu => {
+            let .Some(da) = da_opt else { return .None }
+            let m = va.shape()[0]
+            let n = va.shape()[1]
+            if m != n { fail .IncompatibleShapes }
+            let l = if aux_idx == 0 { y } else { aux_tensors[0] }
+            let u = if aux_idx == 0 { aux_tensors[0] } else { y }
+            let p = aux_tensors[1]
+            let pt_da = p.transpose()?.matmul(da)?
+            let linv = linalg_triangular_solve(l, pt_da, .Lower, true)?
+            let mt = linalg_triangular_solve(u.transpose()?, linv.transpose()?, .Lower, false)?
+            let m_mat = mt.transpose()?
+            if aux_idx == 0 {
+                .Some(l.matmul(m_mat.tril(-1)?)?)
+            } else {
+                .Some(m_mat.triu(0)?.matmul(u)?)
+            }
+        }
+    }
+}
+
+priv fn tp_linalg_diff_vjp(
+    mut t: Tape,
+    mut d: TapeDiffGrads,
+    a: Var,
+    b: Option<Var>,
+    y_var: Var,
+    dy: Var,
+    op: LinalgOp,
+    aux_idx: u8,
+    aux_tensors: [Tensor],
+) fails { Error } {
+    let need_a = t.entries[a.slot].requires_grad
+    let n = t.entries[a.slot].value.shape()[0]
+    match op {
+        .Cholesky => {
+            if !need_a { return }
+            let lt = t.transpose(y_var)?
+            let lt_dl = t.matmul(lt, dy)?
+            let mask_vals = Vec.filled(n * n, 0.0f32)
+            for r in 0..n {
+                for c in 0..n {
+                    mask_vals[r * n + c] = if r > c { 1.0 } else if r == c { 0.5 } else { 0.0 }
+                }
+            }
+            let p = t.mul(lt_dl, t.const_var(Tensor.from_vec([n, n], move mask_vals)?))?
+            let s = t.mul(t.add(p, t.transpose(p)?)?, t.scalar(0.5))?
+            let zt = t.triangular_solve(lt, s, .Upper, false)?
+            let da = t.triangular_solve(lt, t.transpose(zt)?, .Upper, false)?
+            tp_diff_accumulate(mut t, mut d, a, da)?
+        }
+        .TriangularSolve { side, unit_diag } => {
+            let .Some(bv) = b else { return }
+            let is_1d = t.entries[bv.slot].value.rank() == 1
+            let flip_side: TriangularSide = if side is .Lower { .Upper } else { .Lower }
+            let g_sol = t.triangular_solve(t.transpose(a)?, dy, flip_side, unit_diag)?
+            if t.entries[bv.slot].requires_grad {
+                tp_diff_accumulate(mut t, mut d, bv, g_sol)?
+            }
+            if need_a {
+                let g2 = if is_1d { t.reshape(g_sol, [n, 1])? } else { g_sol }
+                let x2 = if is_1d { t.reshape(y_var, [n, 1])? } else { y_var }
+                let raw = t.neg(t.matmul(g2, t.transpose(x2)?)?)?
+                let mask = tp_t_tri_mask(Tensor.ones([n, n])?, n, side, unit_diag)?
+                let da = t.mul(raw, t.const_var(mask))?
+                tp_diff_accumulate(mut t, mut d, a, da)?
+            }
+        }
+        .Solve => {
+            let .Some(bv) = b else { return }
+            let is_1d = t.entries[bv.slot].value.rank() == 1
+            let g_sol = t.solve(t.transpose(a)?, dy)?
+            if t.entries[bv.slot].requires_grad {
+                tp_diff_accumulate(mut t, mut d, bv, g_sol)?
+            }
+            if need_a {
+                let g2 = if is_1d { t.reshape(g_sol, [n, 1])? } else { g_sol }
+                let x2 = if is_1d { t.reshape(y_var, [n, 1])? } else { y_var }
+                let da = t.neg(t.matmul(g2, t.transpose(x2)?)?)?
+                tp_diff_accumulate(mut t, mut d, a, da)?
+            }
+        }
+        .Inv => {
+            if !need_a { return }
+            let yt = t.transpose(y_var)?
+            let da = t.neg(t.matmul(t.matmul(yt, dy)?, yt)?)?
+            tp_diff_accumulate(mut t, mut d, a, da)?
+        }
+        .Slogdet => {
+            if !need_a { return }
+            let inv_a = t.inv(a)?
+            let da = t.mul(t.transpose(inv_a)?, dy)?
+            tp_diff_accumulate(mut t, mut d, a, da)?
+        }
+        _ => {
+            // Fall back to exact first-order tensor gradient wrapped as a tape Var for multi-output factorizations.
+            let tmp_n = t.entries.len()
+            let tmp_g: Vec<Option<(Var, Tensor)>> = Vec.with_capacity(tmp_n)
+            for _ in 0..tmp_n { tmp_g.push(.None) }
+            tp_linalg_vjp(
+                t, mut tmp_g, a, b, t.entries[y_var.slot].value.clone(),
+                t.entries[dy.slot].value.clone(), op, aux_idx, aux_tensors,
+            )?
+            if need_a && tmp_g[a.slot] is .Some(pair) {
+                tp_diff_accumulate(mut t, mut d, a, t.const_var(pair.1))?
+            }
+        }
+    }
+}
+
+priv fn tp_linalg_replay(
+    mut t: Tape,
+    a: Var,
+    b: Option<Var>,
+    op: LinalgOp,
+    aux_idx: u8,
+) -> Var fails { Error } {
+    match op {
+        .Cholesky => t.cholesky(a)?
+        .TriangularSolve { side, unit_diag } => {
+            let .Some(bv) = b else { fail .UnsupportedOp }
+            t.triangular_solve(a, bv, side, unit_diag)?
+        }
+        .Solve => {
+            let .Some(bv) = b else { fail .UnsupportedOp }
+            t.solve(a, bv)?
+        }
+        .Inv => t.inv(a)?
+        .Slogdet => {
+            let (_, lad) = t.slogdet(a)?
+            lad
+        }
+        .Qr(mode) => {
+            let (q, r) = t.qr(a, mode)?
+            if aux_idx == 0 { q } else { r }
+        }
+        .Svd(mode) => {
+            let (u, s, vt) = t.svd(a, mode)?
+            if aux_idx == 0 { u } else if aux_idx == 1 { s } else { vt }
+        }
+        .Eigh => {
+            let (w, v) = t.eigh(a)?
+            if aux_idx == 0 { w } else { v }
+        }
+        .Lu => {
+            let (_, l, u) = t.lu(a)?
+            if aux_idx == 0 { l } else { u }
+        }
+    }
+}
+
+// --- Differentiable FFT, STFT/ISTFT & Complex Ops ---
+
+priv fn tp_eval_fft_tensor(xt: Tensor, op: FftOp, axis: u64) -> Tensor fails { Error } {
+    let sh = xt.shape()
+    let out_dims: Vec<u64> = match op {
+        .Fft | .Ifft => {
+            let _ = fft_validate_complex_shape(sh, axis)?
+            sh.to_vec()
+        }
+        .Rfft => {
+            let n = axis_width(sh, axis)?
+            let d = sh.to_vec()
+            d[axis] = n / 2 + 1
+            d.push(2)
+            d
+        }
+        .Irfft(out_len) => {
+            let bins = fft_validate_complex_shape(sh, axis)?
+            if out_len == 0 { fail .EmptyAxis(axis) }
+            if out_len / 2 + 1 != bins { fail .IncompatibleShapes }
+            let d = sh[0..sh.len() - 1].to_vec()
+            d[axis] = out_len
+            d
+        }
+    }
+    let out_n = elements(out_dims.view_of())?
+    let vals = Vec.filled(out_n, 0.0f32)
+    exec_fft_step(xt, op, axis, mut vals.view_of_mut())?
+    Tensor { dims: out_dims, values: vals }
+}
+
+/// Differentiable complex-to-complex FFT along `axis` on `[..., N, ..., 2]`.
+pub fn Tape.fft(mut t: Tape, x_in: Var, axis: u64) -> Var fails { Error } {
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
+    let ex = tp_entry(t, x)?
+    let out = tp_eval_fft_tensor(ex.value, .Fft, axis)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Fft { x, axis, op: .Fft }, tracked)
+}
+
+/// Differentiable complex-to-complex inverse FFT (`1/N` normalized) along `axis`.
+pub fn Tape.ifft(mut t: Tape, x_in: Var, axis: u64) -> Var fails { Error } {
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
+    let ex = tp_entry(t, x)?
+    let out = tp_eval_fft_tensor(ex.value, .Ifft, axis)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Fft { x, axis, op: .Ifft }, tracked)
+}
+
+/// Differentiable real-to-complex FFT along `axis`, mapping `[..., N, ...]` -> `[..., N/2 + 1, ..., 2]`.
+pub fn Tape.rfft(mut t: Tape, x_in: Var, axis: u64) -> Var fails { Error } {
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
+    let ex = tp_entry(t, x)?
+    let out = tp_eval_fft_tensor(ex.value, .Rfft, axis)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Fft { x, axis, op: .Rfft }, tracked)
+}
+
+/// Differentiable inverse real FFT along `axis`, mapping `[..., bins, ..., 2]` -> `[..., out_n, ...]`.
+pub fn Tape.irfft(mut t: Tape, x_in: Var, axis: u64, n: Option<u64>) -> Var fails { Error } {
+    let x = tp_autocast_f32_if_active(mut t, x_in)?
+    let ex = tp_entry(t, x)?
+    let bins = fft_validate_complex_shape(ex.value.shape(), axis)?
+    let out_len: u64 = match n {
+        .Some(target) => {
+            if target == 0 { fail .EmptyAxis(axis) }
+            if target / 2 + 1 != bins { fail .IncompatibleShapes }
+            target
+        }
+        .None => if bins == 1 { 1 } else { 2 * (bins - 1) }
+    }
+    let out = tp_eval_fft_tensor(ex.value, .Irfft(out_len), axis)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .Fft { x, axis, op: .Irfft(out_len) }, tracked)
+}
+
+priv fn tp_fft_hermitian_tensor(
+    complex_rank: u64,
+    axis: u64,
+    bins: u64,
+    n_time: u64,
+    dc_nyquist_w: f32,
+    interior_w: f32,
+) -> Tensor fails { Error } {
+    let w_shape = Vec.filled(complex_rank, 1u64)
+    w_shape[axis] = bins
+    let is_even = (n_time & 1) == 0
+    let vals = Vec.from_fn(bins) { k =>
+        if k == 0 || (is_even && k == bins - 1) { dc_nyquist_w } else { interior_w }
+    }
+    Tensor.from_vec(w_shape.view_of(), move vals)?
+}
+
+priv fn tp_fft_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    x: Var,
+    axis: u64,
+    op: FftOp,
+    dy: Tensor,
+) fails { Error } {
+    if !t.entries[x.slot].requires_grad { return }
+    let xs = t.entries[x.slot].value.shape()
+    let dx = match op {
+        .Fft => {
+            let n = xs[axis]
+            tp_eval_fft_tensor(dy, .Ifft, axis)?.mul(Tensor.scalar(n.to_f32()))?
+        }
+        .Ifft => {
+            let n = xs[axis]
+            tp_eval_fft_tensor(dy, .Fft, axis)?.mul(Tensor.scalar(1.0 / n.to_f32()))?
+        }
+        .Rfft => {
+            let n = xs[axis]
+            let bins = dy.shape()[axis]
+            let scale = tp_fft_hermitian_tensor(dy.rank(), axis, bins, n, 1.0, 0.5)?
+            let scaled_dy = dy.mul(scale)?
+            tp_eval_fft_tensor(scaled_dy, .Irfft(n), axis)?.mul(Tensor.scalar(n.to_f32()))?
+        }
+        .Irfft(out_len) => {
+            let bins = xs[axis]
+            let inv_n = 1.0 / out_len.to_f32()
+            let weights = tp_fft_hermitian_tensor(xs.len(), axis, bins, out_len, inv_n, 2.0 * inv_n)?
+            tp_eval_fft_tensor(dy, .Rfft, axis)?.mul(weights)?
+        }
+    }
+    tp_accumulate(t, mut grads, x, move dx)?
+}
+
+priv fn tp_fft_jvp(
+    _t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    x: Var,
+    axis: u64,
+    op: FftOp,
+    _y: Tensor,
+) -> Option<Tensor> fails { Error } {
+    let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+    .Some(tp_eval_fft_tensor(dx, op, axis)?)
+}
+
+priv fn tp_fft_diff_vjp(
+    mut t: Tape,
+    x: Var,
+    axis: u64,
+    op: FftOp,
+    dy: Var,
+) -> Var fails { Error } {
+    let xs = t.entries[x.slot].value.shape().to_vec()
+    match op {
+        .Fft => {
+            let n = xs[axis]
+            t.mul(t.ifft(dy, axis)?, t.scalar(n.to_f32()))?
+        }
+        .Ifft => {
+            let n = xs[axis]
+            t.mul(t.fft(dy, axis)?, t.scalar(1.0 / n.to_f32()))?
+        }
+        .Rfft => {
+            let n = xs[axis]
+            let dy_sh = t.entries[dy.slot].value.shape().to_vec()
+            let scale = t.const_var(tp_fft_hermitian_tensor(dy_sh.len(), axis, dy_sh[axis], n, 1.0, 0.5)?)
+            let scaled_dy = t.mul(dy, scale)?
+            t.mul(t.irfft(scaled_dy, axis, .Some(n))?, t.scalar(n.to_f32()))?
+        }
+        .Irfft(out_len) => {
+            let bins = xs[axis]
+            let inv_n = 1.0 / out_len.to_f32()
+            let w = t.const_var(tp_fft_hermitian_tensor(xs.len(), axis, bins, out_len, inv_n, 2.0 * inv_n)?)
+            t.mul(t.rfft(dy, axis)?, w)?
+        }
+    }
+}
+
+priv fn tp_fft_replay(mut t: Tape, x: Var, axis: u64, op: FftOp) -> Var fails { Error } {
+    match op {
+        .Fft => t.fft(x, axis)?
+        .Ifft => t.ifft(x, axis)?
+        .Rfft => t.rfft(x, axis)?
+        .Irfft(n) => t.irfft(x, axis, .Some(n))?
+    }
+}
+
+priv fn tp_require_complex(t: Tape, z: Var) -> Vec<u64> fails { Error } {
+    let sh = tp_entry(t, z)?.value.shape().to_vec()
+    if sh.is_empty() || sh[sh.len() - 1] != 2 { fail .IncompatibleShapes }
+    sh
+}
+
+/// Packs matching real and imaginary `Var`s `[...]` into a complex `[..., 2]` variable.
+pub fn Tape.complex_pack(mut t: Tape, re: Var, im: Var) -> Var fails { Error } {
+    let rs = tp_entry(t, re)?.value.shape().to_vec()
+    if !rs.view_of().eq(tp_entry(t, im)?.value.shape()) { fail .IncompatibleShapes }
+    t.stack([re, im], rs.len())?
+}
+
+/// Unpacks a complex `[..., 2]` variable into its `(real, imag)` component variables `[...]`.
+pub fn Tape.complex_unpack(mut t: Tape, z: Var) -> (Var, Var) fails { Error } {
+    let sh = tp_require_complex(t, z)?
+    let last = sh.len() - 1
+    let re = t.squeeze(t.narrow(z, last, 0, 1)?, last)?
+    let im = t.squeeze(t.narrow(z, last, 1, 1)?, last)?
+    (re, im)
+}
+
+/// Convenience paired real/imag FFT returning `(re_out, im_out)`.
+pub fn Tape.fft_pair(mut t: Tape, re: Var, im: Var, axis: u64) -> (Var, Var) fails { Error } {
+    let c = t.complex_pack(re, im)?
+    t.complex_unpack(t.fft(c, axis)?)?
+}
+
+/// Convenience paired real/imag inverse FFT returning `(re_out, im_out)`.
+pub fn Tape.ifft_pair(mut t: Tape, re: Var, im: Var, axis: u64) -> (Var, Var) fails { Error } {
+    let c = t.complex_pack(re, im)?
+    t.complex_unpack(t.ifft(c, axis)?)?
+}
+
+/// Convenience real-to-complex FFT returning `(re_out, im_out)`.
+pub fn Tape.rfft_pair(mut t: Tape, x: Var, axis: u64) -> (Var, Var) fails { Error } {
+    t.complex_unpack(t.rfft(x, axis)?)?
+}
+
+/// Convenience paired complex-to-real inverse FFT returning real signal `Var`.
+pub fn Tape.irfft_pair(mut t: Tape, re: Var, im: Var, axis: u64, n: Option<u64>) -> Var fails { Error } {
+    t.irfft(t.complex_pack(re, im)?, axis, n)?
+}
+
+/// Complex elementwise addition on `[..., 2]` packed complex variables.
+pub fn Tape.complex_add(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let _ = tp_require_complex(t, a)?
+    let _ = tp_require_complex(t, b)?
+    t.add(a, b)?
+}
+
+/// Complex elementwise subtraction on `[..., 2]` packed complex variables.
+pub fn Tape.complex_sub(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let _ = tp_require_complex(t, a)?
+    let _ = tp_require_complex(t, b)?
+    t.sub(a, b)?
+}
+
+/// Complex elementwise multiplication on `[..., 2]` packed complex variables.
+pub fn Tape.complex_mul(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let (ar, ai) = t.complex_unpack(a)?
+    let (br, bi) = t.complex_unpack(b)?
+    let re = t.sub(t.mul(ar, br)?, t.mul(ai, bi)?)?
+    let im = t.add(t.mul(ar, bi)?, t.mul(ai, br)?)?
+    t.complex_pack(re, im)?
+}
+
+/// Complex elementwise division `a / b` on `[..., 2]` packed complex variables.
+pub fn Tape.complex_div(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let (ar, ai) = t.complex_unpack(a)?
+    let (br, bi) = t.complex_unpack(b)?
+    let denom = t.add(t.square(br)?, t.square(bi)?)?
+    let re = t.div(t.add(t.mul(ar, br)?, t.mul(ai, bi)?)?, denom)?
+    let im = t.div(t.sub(t.mul(ai, br)?, t.mul(ar, bi)?)?, denom)?
+    t.complex_pack(re, im)?
+}
+
+/// Complex conjugate `(re, -im)` on a `[..., 2]` complex variable.
+pub fn Tape.complex_conj(mut t: Tape, z: Var) -> Var fails { Error } {
+    let (re, im) = t.complex_unpack(z)?
+    t.complex_pack(re, t.neg(im)?)?
+}
+
+/// Complex magnitude `sqrt(re^2 + im^2)` of a `[..., 2]` complex variable.
+pub fn Tape.complex_abs(mut t: Tape, z: Var) -> Var fails { Error } {
+    let (re, im) = t.complex_unpack(z)?
+    t.sqrt(t.add(t.square(re)?, t.square(im)?)?)?
+}
+
+/// Complex phase angle `atan2(im, re)` of a `[..., 2]` complex variable.
+pub fn Tape.complex_angle(mut t: Tape, z: Var) -> Var fails { Error } {
+    let (re, im) = t.complex_unpack(z)?
+    t.atan2(im, re)?
+}
+
+/// Complex exponential `exp(re) * (cos(im), sin(im))` of a `[..., 2]` complex variable.
+pub fn Tape.complex_exp(mut t: Tape, z: Var) -> Var fails { Error } {
+    let (re, im) = t.complex_unpack(z)?
+    let mag = t.exp(re)?
+    t.complex_pack(t.mul(mag, t.cos(im)?)?, t.mul(mag, t.sin(im)?)?)?
+}
+
+/// Complex matrix multiplication on `[..., M, K, 2]` x `[..., K, N, 2]`.
+pub fn Tape.complex_matmul(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let (ar, ai) = t.complex_unpack(a)?
+    let (br, bi) = t.complex_unpack(b)?
+    let re = t.sub(t.matmul(ar, br)?, t.matmul(ai, bi)?)?
+    let im = t.add(t.matmul(ar, bi)?, t.matmul(ai, br)?)?
+    t.complex_pack(re, im)?
+}
+
+/// Differentiable Short-Time Fourier Transform for 1D `[L]` -> `[n_fft/2 + 1, frames, 2]`
+/// or 2D `[B, L]` -> `[B, n_fft/2 + 1, frames, 2]` packed complex spectrogram.
+pub fn Tape.stft(
+    mut t: Tape,
+    signal: Var,
+    n_fft: u64,
+    hop_length: u64,
+    window: Option<Var>,
+    center: bool,
+) -> Var fails { Error } {
+    if n_fft < 2 || hop_length == 0 { fail .InvalidHyperparameter }
+    let sh = tp_entry(t, signal)?.value.shape().to_vec()
+    let rank = sh.len()
+    if rank != 1 && rank != 2 { fail .RankMismatch { expected: 1, actual: rank } }
+    let batches: u64 = if rank == 2 { sh[0] } else { 1 }
+    let sig_len = sh[rank - 1]
+    let pad = if center { n_fft / 2 } else { 0 }
+    let padded_len = sig_len + 2 * pad
+    if padded_len < n_fft { fail .IncompatibleShapes }
+    let num_frames = 1 + (padded_len - n_fft) / hop_length
+
+    let cur = if rank == 1 { t.reshape(signal, [1, sig_len])? } else { signal }
+    if pad > 0 { cur = t.pad_axis(cur, 1, pad, pad, .Reflect)? }
+    let vol = t.reshape(cur, [batches, 1, padded_len, 1])?
+    let win_desc = Window { height: 1, width: n_fft, stride: 1, stride_w: .Some(hop_length.to_u32()) }
+    let patches = t.unfold(vol, win_desc)?
+    let frames = t.reshape(patches, [batches, num_frames, n_fft])?
+    let windowed = match window {
+        .Some(w) => {
+            let w_sh = tp_entry(t, w)?.value.shape()
+            if w_sh.len() != 1 || w_sh[0] != n_fft { fail .IncompatibleShapes }
+            t.mul(frames, t.reshape(w, [1, 1, n_fft])?)?
+        }
+        .None => frames
+    }
+    let spec = t.rfft(windowed, 2)?
+    let transposed = t.permute(spec, [0, 2, 1, 3])?
+    if rank == 1 { t.squeeze(transposed, 0)? } else { transposed }
+}
+
+/// Differentiable Inverse Short-Time Fourier Transform mapping `[freq_bins, frames, 2]` -> `[L]`
+/// or `[B, freq_bins, frames, 2]` -> `[B, L]` via overlap-add `fold`.
+pub fn Tape.istft(
+    mut t: Tape,
+    spec: Var,
+    n_fft: u64,
+    hop_length: u64,
+    window: Option<Var>,
+    center: bool,
+    length: Option<u64>,
+) -> Var fails { Error } {
+    if n_fft < 2 || hop_length == 0 { fail .InvalidHyperparameter }
+    let sh = tp_entry(t, spec)?.value.shape().to_vec()
+    let rank = sh.len()
+    if rank != 3 && rank != 4 { fail .RankMismatch { expected: 3, actual: rank } }
+    if sh[rank - 1] != 2 { fail .IncompatibleShapes }
+    let batches: u64 = if rank == 4 { sh[0] } else { 1 }
+    let freq_bins = sh[rank - 3]
+    let num_frames = sh[rank - 2]
+    if freq_bins != n_fft / 2 + 1 { fail .IncompatibleShapes }
+    let padded_len = (num_frames - 1) * hop_length + n_fft
+
+    let cur = if rank == 3 { t.unsqueeze(spec, 0)? } else { spec }
+    let permuted = t.permute(cur, [0, 2, 1, 3])?
+    let time_frames = t.irfft(permuted, 2, .Some(n_fft))?
+    let win_v: Var = match window {
+        .Some(w) => {
+            let w_sh = tp_entry(t, w)?.value.shape()
+            if w_sh.len() != 1 || w_sh[0] != n_fft { fail .IncompatibleShapes }
+            w
+        }
+        .None => t.const_var(Tensor.ones([n_fft])?)
+    }
+    let weighted = t.mul(time_frames, t.reshape(win_v, [1, 1, n_fft])?)?
+    let patches = t.reshape(weighted, [batches, 1, num_frames, 1, n_fft, 1])?
+    let win_desc = Window { height: 1, width: n_fft, stride: 1, stride_w: .Some(hop_length.to_u32()) }
+    let folded = t.fold(patches, [batches, 1, padded_len, 1], win_desc)?
+    let numer = t.reshape(folded, [batches, padded_len])?
+
+    let w2 = t.square(win_v)?
+    let w2_bcast = t.broadcast_to(t.reshape(w2, [1, 1, 1, 1, n_fft, 1])?, [1, 1, num_frames, 1, n_fft, 1])?
+    let denom_fold = t.fold(w2_bcast, [1, 1, padded_len, 1], win_desc)?
+    let denom = t.maximum(t.reshape(denom_fold, [1, padded_len])?, t.scalar(1.0e-8))?
+    let full_sig = t.div(numer, denom)?
+
+    let pad = if center { n_fft / 2 } else { 0 }
+    let trimmed = if length is .Some(target_len) {
+        if pad + target_len > padded_len { fail .IncompatibleShapes }
+        t.narrow(full_sig, 1, pad, target_len)?
+    } else if center {
+        if padded_len <= 2 * pad { fail .IncompatibleShapes }
+        t.narrow(full_sig, 1, pad, padded_len - 2 * pad)?
+    } else {
+        full_sig
+    }
+    if rank == 3 { t.squeeze(trimmed, 0)? } else { trimmed }
+}
+
+// --- Compressed Quantized, Sparse CSR, Structured 2:4 & Ragged Ops ---
+
+priv fn tp_quant_weight_shape(t: Tape, qid: u64) -> (u64, u64) fails { Error } {
+    if qid < EXT_QUANT_TAG {
+        let q = t.quant_weights[qid]
+        if q.shape().len() != 2 { fail .RankMismatch { expected: 2, actual: q.shape().len() } }
+        return (q.shape()[0], q.shape()[1])
+    }
+    let eid = qid - EXT_QUANT_TAG
+    if eid >= t.ext_quant_weights.len() { fail .UnsupportedOp }
+    match t.ext_quant_weights[eid] {
+        .Group(gq) => (gq.shape()[0], gq.shape()[1])
+        .Nf4(nf) => (nf.shape()[0], nf.shape()[1])
+        .Q4_0(gt) | .Q8_0(gt) => (gt.shape()[0], gt.shape()[1])
+    }
+}
+
+priv fn tp_exec_quant_matmul_tensor(
+    t: Tape,
+    xt: Tensor,
+    qid: u64,
+    transpose_w: bool,
+) -> Tensor fails { Error } {
+    let (w_rows, w_cols) = tp_quant_weight_shape(t, qid)?
+    let k = if transpose_w { w_cols } else { w_rows }
+    let n = if transpose_w { w_rows } else { w_cols }
+    let x_shape = xt.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != k { fail .IncompatibleShapes }
+    let out_shape = x_shape.to_vec()
+    out_shape[out_shape.len() - 1] = n
+    let out_n = elements(out_shape.view_of())?
+    let xd = xt.data()
+    let rows = xd.len() / k
+    let out = Vec.filled(out_n, 0.0f32)
+
+    if qid < EXT_QUANT_TAG {
+        let q = t.quant_weights[qid]
+        if transpose_w {
+            q_tiled_project_f32(xd, rows, n, k, .None, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+                q_decode_qt_row_slice(q, o, k0, kc, w_cols, mut dst)
+            }
+        } else {
+            q_tiled_nn_gemm_f32(xd, rows, k, n, mut out.view_of_mut()) { row, mut dst =>
+                q_decode_qt_row_slice(q, row, 0, w_cols, w_cols, mut dst)
+            }
+        }
+        return Tensor { dims: out_shape, values: out }
+    }
+    let eid = qid - EXT_QUANT_TAG
+    match t.ext_quant_weights[eid] {
+        .Group(gq) => {
+            if transpose_w {
+                if gq.act_scales is .Some(asc) {
+                    let x_scaled = Vec.filled(rows * k, 0.0f32)
+                    q_scale_rows_f32(xd, asc.view_of(), rows, k, mut x_scaled.view_of_mut())
+                    q_tiled_project_f32(x_scaled.view_of(), rows, n, k, .None, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+                        gq_decode_row_slice(gq, o, k0, kc, false, mut dst)
+                    }
+                } else {
+                    q_tiled_project_f32(xd, rows, n, k, .None, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+                        gq_decode_row_slice(gq, o, k0, kc, true, mut dst)
+                    }
+                }
+            } else {
+                q_tiled_nn_gemm_f32(xd, rows, k, n, mut out.view_of_mut()) { row, mut dst =>
+                    gq_decode_row_slice(gq, row, 0, w_cols, true, mut dst)
+                }
+            }
+        }
+        .Nf4(nf) => {
+            if transpose_w {
+                q_tiled_project_f32(xd, rows, n, k, .None, mut out.view_of_mut()) { o, k0, kc, mut dst =>
+                    nf4_decode_slice(nf, o * w_cols + k0, kc, mut dst)
+                }
+            } else {
+                q_tiled_nn_gemm_f32(xd, rows, k, n, mut out.view_of_mut()) { row, mut dst =>
+                    nf4_decode_slice(nf, row * w_cols, w_cols, mut dst)
+                }
+            }
+        }
+        .Q4_0(gt) => {
+            if transpose_w {
+                return gguf_q4_0_matmul(xt, gt)?
+            }
+            if w_cols % 32 != 0 { fail .IncompatibleShapes }
+            let bpr = w_cols / 32
+            let row_bytes = bpr * 18
+            let raw = gt.bytes()
+            q_tiled_nn_gemm_f32(xd, rows, k, n, mut out.view_of_mut()) { row, mut dst =>
+                q_gguf_decode_blocks(raw, row * row_bytes, 0, bpr, true, mut dst)
+            }
+        }
+        .Q8_0(gt) => {
+            if transpose_w {
+                return gguf_q8_0_matmul(xt, gt)?
+            }
+            if w_cols % 32 != 0 { fail .IncompatibleShapes }
+            let bpr = w_cols / 32
+            let row_bytes = bpr * 34
+            let raw = gt.bytes()
+            q_tiled_nn_gemm_f32(xd, rows, k, n, mut out.view_of_mut()) { row, mut dst =>
+                q_gguf_decode_blocks(raw, row * row_bytes, 0, bpr, false, mut dst)
+            }
+        }
+    }
+    Tensor { dims: out_shape, values: out }
+}
+
+priv fn tp_push_quant_matmul(
+    mut t: Tape,
+    x: Var,
+    qid: u64,
+    transpose_w: bool,
+) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let out = tp_exec_quant_matmul_tensor(t, ex.value, qid, transpose_w)?
+    let tracked = t.recording && ex.requires_grad
+    tp_push(mut t, move out, .QuantizedMatmul { x, qid, transpose_w }, tracked)
+}
+
+/// Compressed dequant-on-the-fly `QuantizedTensor` matrix multiplication `x @ W` (or `x @ W^T`).
+pub fn Tape.quantized_matmul(
+    mut t: Tape,
+    x: Var,
+    weight: QuantizedTensor,
+    transpose_w: bool,
+) -> Var fails { Error } {
+    if weight.shape().len() != 2 { fail .RankMismatch { expected: 2, actual: weight.shape().len() } }
+    let qid = t.quant_weights.len()
+    t.quant_weights.push(weight.clone())
+    tp_push_quant_matmul(mut t, x, qid, transpose_w)?
+}
+
+/// Compressed quantized linear projection `x @ W^T (+ bias)` over `QuantizedTensor`.
+pub fn Tape.quantized_linear(
+    mut t: Tape,
+    x: Var,
+    weight: QuantizedTensor,
+    bias: Option<Var>,
+) -> Var fails { Error } {
+    let y = t.quantized_matmul(x, weight, true)?
+    if bias is .Some(b) { t.add(y, b)? } else { y }
+}
+
+/// Compressed GPTQ/AWQ `GroupQuantizedTensor` matrix multiplication `x @ W` (or `x @ W^T`).
+pub fn Tape.group_quantized_matmul(
+    mut t: Tape,
+    x: Var,
+    weight: GroupQuantizedTensor,
+    transpose_w: bool,
+) -> Var fails { Error } {
+    if weight.shape().len() != 2 { fail .RankMismatch { expected: 2, actual: weight.shape().len() } }
+    let eid = t.ext_quant_weights.len()
+    t.ext_quant_weights.push(.Group(weight.clone()))
+    tp_push_quant_matmul(mut t, x, EXT_QUANT_TAG + eid, transpose_w)?
+}
+
+/// Compressed QLoRA `Nf4QuantizedTensor` matrix multiplication `x @ W` (or `x @ W^T`).
+pub fn Tape.nf4_matmul(
+    mut t: Tape,
+    x: Var,
+    weight: Nf4QuantizedTensor,
+    transpose_w: bool,
+) -> Var fails { Error } {
+    if weight.shape().len() != 2 { fail .RankMismatch { expected: 2, actual: weight.shape().len() } }
+    let eid = t.ext_quant_weights.len()
+    t.ext_quant_weights.push(.Nf4(weight.clone()))
+    tp_push_quant_matmul(mut t, x, EXT_QUANT_TAG + eid, transpose_w)?
+}
+
+/// Compressed GGML `Q4_0` matrix multiplication `x @ W` (or `x @ W^T`).
+pub fn Tape.gguf_q4_0_matmul(
+    mut t: Tape,
+    x: Var,
+    weight: GgufTensor,
+    transpose_w: bool,
+) -> Var fails { Error } {
+    if weight.shape().len() != 2 { fail .RankMismatch { expected: 2, actual: weight.shape().len() } }
+    let eid = t.ext_quant_weights.len()
+    t.ext_quant_weights.push(.Q4_0(weight.clone()))
+    tp_push_quant_matmul(mut t, x, EXT_QUANT_TAG + eid, transpose_w)?
+}
+
+/// Compressed GGML `Q8_0` matrix multiplication `x @ W` (or `x @ W^T`).
+pub fn Tape.gguf_q8_0_matmul(
+    mut t: Tape,
+    x: Var,
+    weight: GgufTensor,
+    transpose_w: bool,
+) -> Var fails { Error } {
+    if weight.shape().len() != 2 { fail .RankMismatch { expected: 2, actual: weight.shape().len() } }
+    let eid = t.ext_quant_weights.len()
+    t.ext_quant_weights.push(.Q8_0(weight.clone()))
+    tp_push_quant_matmul(mut t, x, EXT_QUANT_TAG + eid, transpose_w)?
+}
+
+priv fn tp_quant_matmul_grad_x(t: Tape, qid: u64, transpose_w: bool, dy: Tensor) -> Tensor fails { Error } {
+    tp_exec_quant_matmul_tensor(t, dy, qid, !transpose_w)?
+}
+
+priv fn tp_quant_matmul_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    x: Var,
+    qid: u64,
+    transpose_w: bool,
+    dy: Tensor,
+) fails { Error } {
+    if t.entries[x.slot].requires_grad {
+        let dx = tp_quant_matmul_grad_x(t, qid, transpose_w, dy)?
+        tp_accumulate(t, mut grads, x, move dx)?
+    }
+}
+
+priv fn tp_quant_matmul_jvp(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    x: Var,
+    qid: u64,
+    transpose_w: bool,
+    _y: Tensor,
+) -> Option<Tensor> fails { Error } {
+    let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+    .Some(tp_exec_quant_matmul_tensor(t, dx, qid, transpose_w)?)
+}
+
+priv fn tp_exec_sparse_matmul_tensor(
+    t: Tape,
+    sid: u64,
+    xt: Tensor,
+    transpose_s: bool,
+) -> Tensor fails { Error } {
+    let entry = t.sparse_weights[sid]
+    let csr = if transpose_s { entry.csr_t } else { entry.csr }
+    let x_shape = xt.shape()
+    let rank = x_shape.len()
+    if rank == 0 { fail .RankMismatch { expected: 2, actual: 0 } }
+    let in_k = csr.cols
+    let out_m = csr.rows
+    let (out_shape, n): (Vec<u64>, u64) = if rank == 1 {
+        if x_shape[0] != in_k { fail .IncompatibleShapes }
+        ([out_m], 1)
+    } else {
+        if x_shape[rank - 2] != in_k { fail .IncompatibleShapes }
+        let d = x_shape.to_vec()
+        d[rank - 2] = out_m
+        (move d, x_shape[rank - 1])
+    }
+    let out_n = elements(out_shape.view_of())?
+    let batches = xt.numel() / (in_k * n)
+    let xd = xt.data()
+    let x_stride = in_k * n
+    let o_stride = out_m * n
+    let out = Vec.filled(out_n, 0.0f32)
+    for bi in 0..batches {
+        let xb = bi * x_stride
+        let ob = bi * o_stride
+        for r in 0..out_m {
+            let out_base = ob + r * n
+            sp_csr_row_fma_simd(
+                mut out.slice_mut(out_base, out_base + n),
+                xd,
+                xb,
+                n,
+                csr.row_ptrs[r],
+                csr.row_ptrs[r + 1],
+                csr.col_indices.view_of(),
+                csr.values.view_of(),
+            )
+        }
+    }
+    Tensor { dims: out_shape, values: out }
+}
+
+/// Differentiable sparse-dense matrix product `S @ dense` (or `S^T @ dense`) over CSR storage.
+pub fn Tape.spmm(
+    mut t: Tape,
+    sparse: CsrTensor,
+    dense: Var,
+    transpose_s: bool,
+) -> Var fails { Error } {
+    let ed = tp_entry(t, dense)?
+    let d_val = ed.value.clone()
+    let tracked = t.recording && ed.requires_grad
+    let csr_t = sparse.transpose()
+    let sid = t.sparse_weights.len()
+    t.sparse_weights.push(CsrWeightEntry { csr: sparse.clone(), csr_t })
+    let out = tp_exec_sparse_matmul_tensor(t, sid, d_val, transpose_s)?
+    tp_push(mut t, move out, .SparseMatmul { sid, dense, transpose_s }, tracked)
+}
+
+priv fn tp_sparse_matmul_grad_dense(
+    t: Tape,
+    sid: u64,
+    transpose_s: bool,
+    dy: Tensor,
+) -> Tensor fails { Error } {
+    tp_exec_sparse_matmul_tensor(t, sid, dy, !transpose_s)?
+}
+
+priv fn tp_sparse_matmul_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    sid: u64,
+    dense: Var,
+    transpose_s: bool,
+    dy: Tensor,
+) fails { Error } {
+    if t.entries[dense.slot].requires_grad {
+        let dd = tp_sparse_matmul_grad_dense(t, sid, transpose_s, dy)?
+        tp_accumulate(t, mut grads, dense, move dd)?
+    }
+}
+
+priv fn tp_sparse_matmul_jvp(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    sid: u64,
+    dense: Var,
+    transpose_s: bool,
+    _y: Tensor,
+) -> Option<Tensor> fails { Error } {
+    let .Some(dd) = tp_tangent_of(entries, dense) else { return .None }
+    .Some(tp_exec_sparse_matmul_tensor(t, sid, dd, transpose_s)?)
+}
+
+priv fn tp_exec_s24_matmul_tensor(
+    t: Tape,
+    xt: Tensor,
+    s24id: u64,
+    transpose_w: bool,
+) -> Tensor fails { Error } {
+    let s24 = t.s24_weights[s24id]
+    let w_rows = s24.rows
+    let w_cols = s24.cols
+    let in_k = if transpose_w { w_cols } else { w_rows }
+    let out_n = if transpose_w { w_rows } else { w_cols }
+    let x_shape = xt.shape()
+    if x_shape.is_empty() || x_shape[x_shape.len() - 1] != in_k { fail .IncompatibleShapes }
+    let out_shape = x_shape.to_vec()
+    out_shape[out_shape.len() - 1] = out_n
+    let total = elements(out_shape.view_of())?
+    let xd = xt.data()
+    let rows = xd.len() / in_k
+    let groups_per_row = w_cols / 4
+    let out = Vec.filled(total, 0.0f32)
+
+    if !transpose_w {
+        for r in 0..rows {
+            let xb = r * w_rows
+            let ob = r * w_cols
+            let g_idx: u64 = 0
+            for k in 0..w_rows {
+                let xv = xd[xb + k]
+                for grp in 0..groups_per_row {
+                    let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
+                    let cb = ob + grp * 4
+                    out[cb + i0] += xv * v0
+                    out[cb + i1] += xv * v1
+                    g_idx += 1
+                }
+            }
+        }
+    } else {
+        for r in 0..rows {
+            let xb = r * w_cols
+            let ob = r * w_rows
+            let g_idx: u64 = 0
+            for c in 0..w_rows {
+                let acc: f32 = 0.0
+                for grp in 0..groups_per_row {
+                    let (i0, i1, v0, v1) = sp_unpack_24_pair(s24, g_idx)
+                    let tb = xb + grp * 4
+                    acc += xd[tb + i0] * v0 + xd[tb + i1] * v1
+                    g_idx += 1
+                }
+                out[ob + c] = acc
+            }
+        }
+    }
+    Tensor { dims: out_shape, values: out }
+}
+
+/// Differentiable 2:4 structured sparse matmul `x @ s24_w` (or `x @ s24_w^T`).
+pub fn Tape.structured24_matmul(
+    mut t: Tape,
+    x: Var,
+    weight: Structured24Tensor,
+    transpose_w: bool,
+) -> Var fails { Error } {
+    let ex = tp_entry(t, x)?
+    let x_val = ex.value.clone()
+    let tracked = t.recording && ex.requires_grad
+    let s24id = t.s24_weights.len()
+    t.s24_weights.push(weight.clone())
+    let out = tp_exec_s24_matmul_tensor(t, x_val, s24id, transpose_w)?
+    tp_push(mut t, move out, .Structured24Matmul { x, s24id, transpose_w }, tracked)
+}
+
+priv fn tp_s24_matmul_grad_x(t: Tape, s24id: u64, transpose_w: bool, dy: Tensor) -> Tensor fails { Error } {
+    tp_exec_s24_matmul_tensor(t, dy, s24id, !transpose_w)?
+}
+
+priv fn tp_s24_matmul_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    x: Var,
+    s24id: u64,
+    transpose_w: bool,
+    dy: Tensor,
+) fails { Error } {
+    if t.entries[x.slot].requires_grad {
+        let dx = tp_s24_matmul_grad_x(t, s24id, transpose_w, dy)?
+        tp_accumulate(t, mut grads, x, move dx)?
+    }
+}
+
+priv fn tp_s24_matmul_jvp(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    x: Var,
+    s24id: u64,
+    transpose_w: bool,
+    _y: Tensor,
+) -> Option<Tensor> fails { Error } {
+    let .Some(dx) = tp_tangent_of(entries, x) else { return .None }
+    .Some(tp_exec_s24_matmul_tensor(t, dx, s24id, transpose_w)?)
+}
+
+/// Variable-length packed sequence variable on a `Tape` with CSR-style cumulative `offsets` `[batch + 1]`.
+pub struct TapeRaggedVar {
+    /// Packed values variable of shape `[total_tokens, ...]`.
+    pub values: Var
+    /// Monotonic cumulative sequence boundary offsets `[0, l_0, l_0 + l_1, ..., total_tokens]`.
+    pub offsets: Vec<u64>
+}
+
+/// Wraps a packed `values` `Var` and cumulative `offsets` `[batch + 1]` into a validated `TapeRaggedVar`.
+pub fn Tape.ragged_var(t: Tape, values: Var, offsets: [u64]) -> TapeRaggedVar fails { Error } {
+    let sh = tp_entry(t, values)?.value.shape()
+    if sh.is_empty() || offsets.len() < 2 || offsets[0] != 0 || offsets[offsets.len() - 1] != sh[0] {
+        fail .IncompatibleShapes
+    }
+    for i in 1..offsets.len() {
+        if offsets[i] < offsets[i - 1] { fail .IncompatibleShapes }
+    }
+    TapeRaggedVar { values, offsets: offsets.to_vec() }
+}
+
+/// Zero-padding differentiable linear projection on a packed `TapeRaggedVar` (`values @ W^T (+ bias)`).
+pub fn Tape.ragged_linear(
+    mut t: Tape,
+    x: TapeRaggedVar,
+    weight: Var,
+    bias: Option<Var>,
+) -> TapeRaggedVar fails { Error } {
+    let wt = t.transpose(weight)?
+    let y = t.matmul(x.values, wt)?
+    let out = if bias is .Some(b) { t.add(y, b)? } else { y }
+    TapeRaggedVar { values: out, offsets: x.offsets.clone() }
+}
+
+priv fn tp_offsets_to_index_tensor(offsets: [u64]) -> IndexTensor fails { Error } {
+    let vals = Vec.from_fn(offsets.len()) { i => offsets[i].to_i64() }
+    IndexTensor.from_vec([offsets.len()], move vals)?
+}
+
+priv fn tp_flash_attn_varlen_impl(
+    mut t: Tape,
+    q: Var,
+    k: Var,
+    v: Var,
+    cu_q: IndexTensor,
+    cu_k: IndexTensor,
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+) -> Var fails { Error } {
+    if !scale.is_finite() { fail .InvalidHyperparameter }
+    let eq = tp_entry(t, q)?
+    let ek = tp_entry(t, k)?
+    let ev = tp_entry(t, v)?
+    let q_sh = eq.value.shape()
+    let k_sh = ek.value.shape()
+    let v_sh = ev.value.shape()
+    if q_sh.len() != 3 || k_sh.len() != 3 || !k_sh.eq(v_sh) { fail .IncompatibleShapes }
+    if cu_q.rank() != 1 || cu_k.rank() != 1 || cu_q.numel() != cu_k.numel() || cu_q.numel() < 2 {
+        fail .IncompatibleShapes
+    }
+    if q_sh[2] != k_sh[2] || k_sh[1] == 0 || q_sh[1] % k_sh[1] != 0 { fail .IncompatibleShapes }
+    let out_vals = Vec.filled(eq.value.numel(), 0.0f32)
+    exec_flash_attn_varlen_core(
+        eq.value, ek.value, ev.value, cu_q.data(), cu_k.data(),
+        scale, causal, sliding_window, mut out_vals.view_of_mut(),
+    )?
+    let tracked = t.recording && (eq.requires_grad || ek.requires_grad || ev.requires_grad)
+    let out_t = Tensor { dims: q_sh.to_vec(), values: out_vals }
+    tp_push_saved(
+        mut t,
+        move out_t,
+        .FlashAttnVarlen {
+            q, k, v, cu_q: cu_q.clone(), cu_k: cu_k.clone(), scale, causal, sliding_window,
+        },
+        tracked,
+        [q, k, v],
+    )
+}
+
+/// Differentiable packed variable-length FlashAttention on `Tape` (`[total_q, H, D]`,
+/// `[total_k, H_kv, D]`) with online-softmax tiling, exact VJP, and exact JVP.
+pub fn Tape.varlen_attention(
+    mut t: Tape,
+    q: TapeRaggedVar,
+    k: TapeRaggedVar,
+    v: TapeRaggedVar,
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+) -> TapeRaggedVar fails { Error } {
+    if !k.offsets.view_of().eq(v.offsets.view_of()) || q.offsets.len() != k.offsets.len() {
+        fail .IncompatibleShapes
+    }
+    let cu_q = tp_offsets_to_index_tensor(q.offsets.view_of())?
+    let cu_k = tp_offsets_to_index_tensor(k.offsets.view_of())?
+    let out = tp_flash_attn_varlen_impl(
+        mut t, q.values, k.values, v.values, cu_q, cu_k, scale, causal, sliding_window,
+    )?
+    TapeRaggedVar { values: out, offsets: q.offsets.clone() }
+}
+
+priv fn tp_index_to_f32_tensor(idx: IndexTensor) -> Tensor fails { Error } {
+    let d = idx.data()
+    Tensor.from_vec(idx.shape(), Vec.from_fn(d.len()) { i => d[i].to_f32() })?
+}
+
+priv fn tp_flash_attn_varlen_grad_tensors(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    cu_q: IndexTensor,
+    cu_k: IndexTensor,
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+    y: Tensor,
+    dy: Tensor,
+) -> (Tensor, Tensor, Tensor) fails { Error } {
+    let cu_qt = tp_index_to_f32_tensor(cu_q)?
+    let cu_kt = tp_index_to_f32_tensor(cu_k)?
+    let outs = flash_attn_varlen_bwd_exec(
+        [q.clone(), k.clone(), v.clone(), cu_qt, cu_kt, y.clone(), dy.clone()],
+        [scale],
+        [if causal { 1i64 } else { 0i64 }, sliding_window.to_i64()],
+    )?
+    (outs[0].clone(), outs[1].clone(), outs[2].clone())
+}
+
+priv fn tp_flash_attn_varlen_vjp(
+    t: Tape,
+    mut grads: Vec<Option<(Var, Tensor)>>,
+    q: Var,
+    k: Var,
+    v: Var,
+    cu_q: IndexTensor,
+    cu_k: IndexTensor,
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+    y: Tensor,
+    dy: Tensor,
+) fails { Error } {
+    let nq = t.entries[q.slot].requires_grad
+    let nk = t.entries[k.slot].requires_grad
+    let nv = t.entries[v.slot].requires_grad
+    if !nq && !nk && !nv { return }
+    let (dq, dk, dv) = tp_flash_attn_varlen_grad_tensors(
+        t.entries[q.slot].value, t.entries[k.slot].value, t.entries[v.slot].value,
+        cu_q, cu_k, scale, causal, sliding_window, y, dy,
+    )?
+    if nq { tp_accumulate(t, mut grads, q, move dq)? }
+    if nk { tp_accumulate(t, mut grads, k, move dk)? }
+    if nv { tp_accumulate(t, mut grads, v, move dv)? }
+}
+
+priv fn tp_flash_attn_varlen_jvp(
+    t: Tape,
+    entries: [Option<(Var, Tensor)>],
+    q: Var,
+    k: Var,
+    v: Var,
+    cu_q: IndexTensor,
+    cu_k: IndexTensor,
+    scale: f32,
+    causal: bool,
+    sliding_window: u64,
+    _y: Tensor,
+) -> Option<Tensor> fails { Error } {
+    let dq_opt = tp_tangent_of(entries, q)
+    let dk_opt = tp_tangent_of(entries, k)
+    let dv_opt = tp_tangent_of(entries, v)
+    if dq_opt.is_none() && dk_opt.is_none() && dv_opt.is_none() { return .None }
+    let dq = if move dq_opt is .Some(x) { move x } else { Tensor.zeros(t.entries[q.slot].value.shape())? }
+    let dk = if move dk_opt is .Some(x) { move x } else { Tensor.zeros(t.entries[k.slot].value.shape())? }
+    let dv = if move dv_opt is .Some(x) { move x } else { Tensor.zeros(t.entries[v.slot].value.shape())? }
+    let cu_qt = tp_index_to_f32_tensor(cu_q)?
+    let cu_kt = tp_index_to_f32_tensor(cu_k)?
+    let out = flash_attn_varlen_jvp_exec(
+        [
+            t.entries[q.slot].value.clone(),
+            t.entries[k.slot].value.clone(),
+            t.entries[v.slot].value.clone(),
+            cu_qt, cu_kt, dq, dk, dv,
+        ],
+        [scale],
+        [if causal { 1i64 } else { 0i64 }, sliding_window.to_i64()],
+    )?
+    .Some(move out)
+}

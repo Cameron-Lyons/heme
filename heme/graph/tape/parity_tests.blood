@@ -1,0 +1,585 @@
+/// Comprehensive unit tests for Milestone 5 eager `Tape` parity: multi-dtype `TypedTensor` &
+/// `autocast`, linalg/FFT/STFT/complex, einsum/tensordot, extended trig/math/logic/bitwise,
+/// structural/indexing/sorting/scans/stats, dynamic `Var` indices, native 3D conv/unfold3d/fold3d,
+/// quantized/sparse/2:4/ragged varlen attention, custom `TapeFunction`/STE, backward hooks,
+/// version-checked in-place ops, multi-output `checkpoint_many`, leak-free `no_grad`, and dead
+/// non-leaf gradient freeing.
+namespace heme
+
+priv fn tp_pt_max_diff(a: Tensor, b: Tensor) -> f32 {
+    assert a.shape().eq(b.shape())
+    let ad = a.data()
+    let bd = b.data()
+    let mx: f32 = 0.0
+    for i in 0..ad.len() {
+        let d = (ad[i] - bd[i]).abs()
+        if d > mx { mx = d }
+    }
+    mx
+}
+
+priv fn tp_pt_fd_grad(
+    base: Tensor,
+    eps: f32,
+    f: (mut Tape, Var) -> Var fails E,
+) -> Tensor fails { Error, E } {
+    let n = base.numel()
+    let grad = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let vp = base.values.clone()
+        vp[i] += eps
+        let tp = Tape.new()
+        let xp = tp.var(Tensor { dims: base.dims.clone(), values: vp })
+        let yp = f(mut tp, xp)?
+        let fp = tp.value(yp)?.item()?
+
+        let vm = base.values.clone()
+        vm[i] -= eps
+        let tm = Tape.new()
+        let xm = tm.var(Tensor { dims: base.dims.clone(), values: vm })
+        let ym = f(mut tm, xm)?
+        let fm = tm.value(ym)?.item()?
+
+        grad[i] = (fp - fm) / (2.0 * eps)
+    }
+    Tensor { dims: base.dims.clone(), values: grad }
+}
+
+priv layer tp_TestCustomHost: TapeCustomHost {
+    fn forward(name: str, inputs: [Tensor]) -> Tensor fails { Error } {
+        if name == "cubic_scale" {
+            let x = inputs[0]
+            let s = inputs[1]
+            return x.mul(x)?.mul(x)?.mul(s)?
+        }
+        fail .UnsupportedOp
+    }
+    fn vjp(name: str, inputs: [Tensor], _output: Tensor, dy: Tensor) -> Vec<Option<Tensor>> fails { Error } {
+        if name == "cubic_scale" {
+            let x = inputs[0]
+            let s = inputs[1]
+            let dx = dy.mul(Tensor.scalar(3.0))?.mul(x.square())?.mul(s)?
+            let ds = dy.mul(x.mul(x)?.mul(x)?)?
+            let out: Vec<Option<Tensor>> = []
+            out.push(.Some(move dx))
+            out.push(.Some(move ds))
+            return out
+        }
+        fail .UnsupportedOp
+    }
+    fn jvp(
+        name: str,
+        inputs: [Tensor],
+        tangents: [Option<Tensor>],
+        _output: Tensor,
+    ) -> Option<Tensor> fails { Error } {
+        if name == "cubic_scale" {
+            let x = inputs[0]
+            let s = inputs[1]
+            let acc: Option<Tensor> = .None
+            if tangents[0] is .Some(dx) {
+                let term = dx.mul(Tensor.scalar(3.0))?.mul(x.square())?.mul(s)?
+                acc = .Some(move term)
+            }
+            if tangents[1] is .Some(ds) {
+                let term = ds.mul(x.mul(x)?.mul(x)?)?
+                acc = match move acc {
+                    .Some(prev) => .Some(prev.add(term)?)
+                    .None => .Some(move term)
+                }
+            }
+            return acc
+        }
+        .None
+    }
+}
+
+test "tape multi-dtype F64/I64/Bool execution, cast STE, and autocast mixed precision" {
+    // 1. Native F64 precision preserved without F32 truncation.
+    let t = Tape.new()
+    let big: f64 = 16777216.0
+    let a64 = t.typed_var(TypedTensor.from_f64([2], [big, big + 1.0])?)?
+    let b64 = t.typed_const(TypedTensor.from_f64([2], [1.0, 2.0])?)?
+    let s64 = t.add(a64, b64)?
+    assert t.dtype(s64)? == .F64
+    let sv = t.typed_value(s64)?.to_f64_vec()
+    assert (sv[0] - (big + 1.0)).abs() == 0.0
+    assert (sv[1] - (big + 3.0)).abs() == 0.0
+
+    // 2. Native I64 > 2^24 arithmetic, slice, concat, reshape preserved exactly.
+    let hi: i64 = 100_000_001
+    let i1 = t.i64_const(IndexTensor.from_vec([2], [hi, hi + 1])?)?
+    let i2 = t.i64_const(IndexTensor.from_vec([2], [2, 3])?)?
+    let isum = t.add(i1, i2)?
+    assert t.dtype(isum)? == .I64
+    let iv = t.i64_value(isum)?.data()
+    assert iv[0] == hi + 2 && iv[1] == hi + 4
+    let icat = t.concat([i1, i2], 0)?
+    assert t.dtype(icat)? == .I64
+    let icat_d = t.i64_value(icat)?.data()
+    assert icat_d[0] == hi && icat_d[3] == 3
+
+    // 3. Cast STE gradients + JVP + diff-VJP.
+    let x = t.var(Tensor.from_vec([3], [1.25, -0.5, 2.0])?)
+    let xf16 = t.cast(x, .F16)?
+    assert t.dtype(xf16)? == .F16
+    let back = t.cast(xf16, .F32)?
+    let y = t.sum(t.square(back)?)?
+    let g = t.backward(y)?
+    let gx = g.get(x)?
+    assert (gx.data()[0] - 2.5).abs() < 1e-2 && (gx.data()[2] - 4.0).abs() < 1e-2
+    let jv = t.jvp_one(y, x, Tensor.from_vec([3], [1.0, 1.0, 1.0])?)?
+    assert (jv.item()? - (2.5 - 1.0 + 4.0)).abs() < 1e-2
+
+    // 4. Autocast (.F16): matmul runs in F16, layer_norm/mse upcast to F32, gradients flow cleanly.
+    assert t.autocast_dtype().is_none()
+    let w = t.var(Tensor.from_vec([2, 3], [0.5, -0.25, 0.75, -0.5, 0.5, 0.25])?)
+    let inp = t.var(Tensor.from_vec([2, 2], [1.0, 0.5, -0.5, 1.5])?)
+    let scale = t.var(Tensor.ones([3])?)
+    let bias = t.var(Tensor.zeros([3])?)
+    let target = t.const_var(Tensor.from_vec([2, 3], [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])?)
+    let (mm_dt, ln_dt, loss_v) = t.autocast(.F16) { mut tp =>
+        assert tp.autocast_dtype() is .Some(.F16)
+        let mm = tp.matmul(inp, w)?
+        let dt_mm = tp.dtype(mm)?
+        let ln = tp.layer_norm(mm, scale, bias, 1e-5)?
+        let dt_ln = tp.dtype(ln)?
+        let loss = tp.mse(ln, target)?
+        (dt_mm, dt_ln, loss)
+    }?
+    assert t.autocast_dtype().is_none()
+    assert mm_dt == .F16
+    assert ln_dt == .F32
+    assert t.dtype(loss_v)? == .F32
+    let ag = t.backward(loss_v)?
+    assert ag.has(w) && ag.has(inp) && ag.has(scale) && ag.has(bias)
+}
+
+test "tape linalg parity (cholesky, solve, inv, slogdet, det, lu, pinv, qr, svd, eigh, norms, diag, kron)" {
+    let spd = Tensor.from_vec([3, 3], [4.0, 1.0, 0.5, 1.0, 3.5, 0.4, 0.5, 0.4, 2.5])?
+    let mat = Tensor.from_vec([3, 3], [2.2, 0.4, -0.3, 0.5, 1.9, 0.6, -0.2, 0.3, 2.4])?
+    let rhs = Tensor.from_vec([3, 2], [1.0, -0.5, 0.3, 1.2, -0.7, 0.8])?
+    let rect = Tensor.from_vec([3, 2], [1.3, -0.4, 0.7, 1.5, -0.5, 0.9])?
+
+    // Cholesky + cholesky_solve VJP & JVP
+    let t = Tape.new()
+    let a = t.var(spd)
+    let b = t.var(rhs)
+    let l = t.cholesky(a)?
+    let sol = t.cholesky_solve(l, b)?
+    let loss = t.sum(t.square(sol)?)?
+    let g = t.backward(loss)?
+    let fd_a = tp_pt_fd_grad(spd.clone(), 1e-3) { mut tp, av =>
+        let bv = tp.const_var(rhs.clone())
+        let lv = tp.cholesky(av)?
+        tp.sum(tp.square(tp.cholesky_solve(lv, bv)?)?)?
+    }?
+    assert tp_pt_max_diff(g.get(a)?, fd_a) < 5e-3
+    let dir = Tensor.from_vec([3, 3], [0.2, 0.1, -0.1, 0.1, -0.2, 0.05, -0.1, 0.05, 0.3])?
+    let jvp_val = t.jvp_one(loss, a, dir)?.item()?
+    let dot_v = g.get(a)?.mul(dir)?.sum().item()?
+    assert (jvp_val - dot_v).abs() < 2e-3
+
+    // Solve, inv, det, lu VJP & JVP
+    let t2 = Tape.new()
+    let m = t2.var(mat)
+    let rb = t2.var(rhs)
+    let s1 = t2.solve(m, rb)?
+    let inv_m = t2.inv(m)?
+    let d_m = t2.det(m)?
+    let (p_lu, l_lu, u_lu) = t2.lu(m)?
+    // Verify P @ L @ U == A
+    let recon = t2.matmul(t2.matmul(p_lu, l_lu)?, u_lu)?
+    assert tp_pt_max_diff(t2.value(recon)?, mat) < 1e-4
+    let w_mat = t2.const_var(Tensor.from_vec([3, 3], [0.3, -0.2, 0.5, 0.1, 0.4, -0.3, 0.2, 0.6, -0.1])?)
+    let loss2 = t2.add(
+        t2.add(t2.sum(t2.square(s1)?)?, t2.sum(t2.mul(inv_m, w_mat)?)?)?,
+        t2.add(d_m, t2.add(t2.sum(t2.mul(l_lu, w_mat)?)?, t2.sum(t2.mul(u_lu, w_mat)?)?)?)?,
+    )?
+    let g2 = t2.backward(loss2)?
+    let fd_m = tp_pt_fd_grad(mat.clone(), 1e-3) { mut tp, mv =>
+        let rv = tp.const_var(rhs.clone())
+        let wm = tp.const_var(Tensor.from_vec([3, 3], [0.3, -0.2, 0.5, 0.1, 0.4, -0.3, 0.2, 0.6, -0.1])?)
+        let (_, l2, u2) = tp.lu(mv)?
+        tp.add(
+            tp.add(tp.sum(tp.square(tp.solve(mv, rv)?)?)?, tp.sum(tp.mul(tp.inv(mv)?, wm)?)?)?,
+            tp.add(tp.det(mv)?, tp.add(tp.sum(tp.mul(l2, wm)?)?, tp.sum(tp.mul(u2, wm)?)?)?)?,
+        )?
+    }?
+    assert tp_pt_max_diff(g2.get(m)?, fd_m) < 2e-2
+    let dir2 = Tensor.from_vec([3, 3], [0.1, -0.2, 0.3, 0.2, 0.1, -0.1, -0.3, 0.2, 0.15])?
+    let jvp2 = t2.jvp_one(loss2, m, dir2)?.item()?
+    let dot2 = g2.get(m)?.mul(dir2)?.sum().item()?
+    assert (jvp2 - dot2).abs() < 2e-3
+
+    // QR, SVD, pinv, eigh, matrix norms/diag/trace/outer/kron
+    let t3 = Tape.new()
+    let r = t3.var(rect)
+    let (q, rm) = t3.qr(r, .Reduced)?
+    let (u, s, vt) = t3.svd(r, .Thin)?
+    let pi = t3.pinv(r, 1e-5)?
+    let loss3 = t3.add(
+        t3.add(t3.sum(t3.square(rm)?)?, t3.sum(t3.square(s)?)?)?,
+        t3.add(t3.sum(t3.square(pi)?)?, t3.add(t3.norm(r, .Nuclear)?, t3.sum(t3.mul(q, u)?)?)?)?,
+    )?
+    let g3 = t3.backward(loss3)?
+    let dir3 = Tensor.from_vec([3, 2], [0.2, -0.1, 0.15, 0.25, -0.3, 0.1])?
+    let jvp3 = t3.jvp_one(loss3, r, dir3)?.item()?
+    let dot3 = g3.get(r)?.mul(dir3)?.sum().item()?
+    assert (jvp3 - dot3).abs() < 2e-3
+    assert t3.value(vt)?.shape().eq([2, 2])
+
+    let t4 = Tape.new()
+    let ea = t4.var(spd)
+    let (evals, evecs) = t4.eigh(ea)?
+    let tr = t4.trace(ea)?
+    let d_sum = t4.sum(t4.diag(ea, 0)?)?
+    assert (t4.value(tr)?.item()? - t4.value(d_sum)?.item()?).abs() < 1e-5
+    let l4 = t4.add(t4.sum(t4.square(evals)?)?, t4.sum(t4.mul(evecs, t4.tril(ea, 0)?)?)?)?
+    let g4 = t4.backward(l4)?
+    let jvp4 = t4.jvp_one(l4, ea, dir)?.item()?
+    let dot4 = g4.get(ea)?.mul(dir)?.sum().item()?
+    assert (jvp4 - dot4).abs() < 2e-3
+
+    // outer & kron check
+    let t5 = Tape.new()
+    let v1 = t5.var(Tensor.from_vec([2], [1.0, 2.0])?)
+    let v2 = t5.var(Tensor.from_vec([3], [3.0, 4.0, 5.0])?)
+    let o = t5.outer(v1, v2)?
+    assert t5.value(o)?.data().eq([3.0, 4.0, 5.0, 6.0, 8.0, 10.0])
+    let k = t5.kron(t5.reshape(v1, [2, 1])?, t5.reshape(v2, [1, 3])?)?
+    assert tp_pt_max_diff(t5.value(k)?, t5.value(o)?) < 1e-6
+}
+
+test "tape FFT, STFT/ISTFT, complex ops, einsum, and tensordot VJP & JVP" {
+    // FFT / IFFT / RFFT / IRFFT + STFT / ISTFT round-trip + gradcheck
+    let sig_t = Tensor.from_vec([16], [
+        0.5, -0.3, 0.8, 0.1, -0.6, 0.4, 0.9, -0.2,
+        0.3, -0.7, 0.2, 0.6, -0.4, 0.5, -0.1, 0.7,
+    ])?
+    let t = Tape.new()
+    let x = t.var(sig_t)
+    let sp = t.rfft(x, 0)?
+    let rec = t.irfft(sp, 0, .Some(16))?
+    assert tp_pt_max_diff(t.value(rec)?, sig_t) < 1e-5
+    let st = t.stft(x, 8, 4, .None, true)?
+    let isig = t.istft(st, 8, 4, .None, true, .Some(16))?
+    assert tp_pt_max_diff(t.value(isig)?, sig_t) < 1e-4
+
+    let c_mag = t.complex_abs(sp)?
+    let c_mul = t.complex_mul(sp, t.complex_conj(sp)?)?
+    let loss = t.add(t.sum(t.square(c_mag)?)?, t.sum(c_mul)?)?
+    let g = t.backward(loss)?
+    let fd = tp_pt_fd_grad(sig_t.clone(), 1e-3) { mut tp, xv =>
+        let sp2 = tp.rfft(xv, 0)?
+        tp.add(tp.sum(tp.square(tp.complex_abs(sp2)?)?)?, tp.sum(tp.complex_mul(sp2, tp.complex_conj(sp2)?)?)?)?
+    }?
+    assert tp_pt_max_diff(g.get(x)?, fd) < 1e-2
+    let dir = Tensor.from_vec([16], [
+        0.1, -0.2, 0.3, -0.1, 0.2, 0.1, -0.3, 0.2,
+        -0.1, 0.2, -0.2, 0.1, 0.3, -0.2, 0.1, -0.1,
+    ])?
+    let jv = t.jvp_one(loss, x, dir)?.item()?
+    let dv = g.get(x)?.mul(dir)?.sum().item()?
+    assert (jv - dv).abs() < 2e-3
+
+    // Einsum + tensordot exact match against Graph + gradcheck
+    let a_t = Tensor.from_vec([2, 3, 4], Vec.from_fn(24) { i => (i.to_f32() - 10.0) * 0.15 })?
+    let b_t = Tensor.from_vec([2, 4, 5], Vec.from_fn(40) { i => (i.to_f32() - 18.0) * 0.12 })?
+    let te = Tape.new()
+    let av = te.var(a_t)
+    let bv = te.var(b_t)
+    let e_out = te.einsum("bik,bkj->bij", [av, bv])?
+    let td_out = te.tensordot(av, bv, [2], [1])?
+    let expected_e = einsum("bik,bkj->bij", [a_t.clone(), b_t.clone()])?
+    assert tp_pt_max_diff(te.value(e_out)?, expected_e) < 1e-5
+    let expected_td = a_t.tensordot(b_t, [2], [1])?
+    assert tp_pt_max_diff(te.value(td_out)?, expected_td) < 1e-5
+    let c_t = Tensor.from_vec([4, 3], Vec.from_fn(12) { i => (i.to_f32() - 5.0) * 0.2 })?
+    let td_d = te.tensordot_dims(av, te.const_var(c_t), 1)?
+    assert tp_pt_max_diff(te.value(td_d)?, a_t.tensordot_dims(c_t, 1)?) < 1e-5
+    let eloss = te.sum(te.square(e_out)?)?
+    let eg = te.backward(eloss)?
+    let jve = te.jvp_one(eloss, av, Tensor.ones([2, 3, 4])?)?.item()?
+    let dve = eg.get(av)?.sum().item()?
+    assert (jve - dve).abs() < 2e-3
+}
+
+test "tape extended trig/math/logic/bitwise, structural/sorting/stats, and dynamic Var indices" {
+    let t = Tape.new()
+    let x_t = Tensor.from_vec([4], [-0.6, -0.1, 0.25, 0.7])?
+    let y_t = Tensor.from_vec([4], [0.5, 0.8, -0.4, 0.9])?
+    let x = t.var(x_t)
+    let y = t.var(y_t)
+    let expr = t.add(
+        t.add(t.tan(x)?, t.add(t.asin(x)?, t.acos(x)?)?)?,
+        t.add(
+            t.add(t.atan(x)?, t.atan2(y, x)?)?,
+            t.add(
+                t.add(t.sinh(x)?, t.cosh(x)?)?,
+                t.add(t.asinh(x)?, t.add(t.atanh(x)?, t.add(t.log1p(x)?, t.expm1(x)?)?)?)?,
+            )?,
+        )?,
+    )?
+    let loss = t.sum(t.add(expr, t.add(t.exp2(x)?, t.add(t.log2(t.add(x, t.scalar(2.0))?)?, t.log10(t.add(x, t.scalar(2.0))?)?)?)?)?)?
+    let g = t.backward(loss)?
+    let jv = t.jvp_one(loss, x, Tensor.from_vec([4], [0.1, -0.2, 0.15, 0.05])?)?.item()?
+    let dv = g.get(x)?.mul(Tensor.from_vec([4], [0.1, -0.2, 0.15, 0.05])?)?.sum().item()?
+    assert (jv - dv).abs() < 1e-3
+
+    // Bitwise ops on native I64 Var
+    let bi1 = t.i64_const(IndexTensor.from_vec([3], [0b1100, 0b1010, 15])?)?
+    let bi2 = t.i64_const(IndexTensor.from_vec([3], [0b1010, 0b0011, 2])?)?
+    assert t.i64_value(t.bitwise_and(bi1, bi2)?)?.data().eq([0b1000, 0b0010, 2])
+    assert t.i64_value(t.bitwise_or(bi1, bi2)?)?.data().eq([0b1110, 0b1011, 15])
+    assert t.i64_value(t.bitwise_xor(bi1, bi2)?)?.data().eq([0b0110, 0b1001, 13])
+    assert t.i64_value(t.bitwise_shl(bi1, t.i64_const(IndexTensor.from_vec([1], [1])?)?)?)?.data()[0] == 24
+    assert t.i64_value(t.bitwise_shr(bi1, t.i64_const(IndexTensor.from_vec([1], [1])?)?)?)?.data()[0] == 6
+
+    // Structural, sorting, scans, stats, and dynamic Var indices
+    let ts = Tape.new()
+    let m = ts.var(Tensor.from_vec([2, 3], [3.0, 1.0, 2.0, 6.0, 4.0, 5.0])?)
+    let rep = ts.repeat(m, [2, 1])?
+    assert ts.value(rep)?.shape().eq([4, 3])
+    let flp = ts.flip(m, [1])?
+    assert ts.value(flp)?.data().eq([2.0, 1.0, 3.0, 5.0, 4.0, 6.0])
+    let rll = ts.roll(m, 1, 1)?
+    assert ts.value(rll)?.data().eq([2.0, 3.0, 1.0, 5.0, 6.0, 4.0])
+    let cs = ts.cumsum(m, 1)?
+    assert ts.value(cs)?.data().eq([3.0, 4.0, 6.0, 6.0, 10.0, 15.0])
+    let cp = ts.cumprod(m, 1)?
+    assert ts.value(cp)?.data().eq([3.0, 3.0, 6.0, 6.0, 24.0, 120.0])
+    let (sv, _) = ts.sort(m, 1, false)?
+    assert ts.value(sv)?.data().eq([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let ss = ts.searchsorted(
+        ts.const_var(Tensor.from_vec([4], [1.0, 2.0, 4.0, 7.0])?),
+        ts.const_var(Tensor.from_vec([3], [0.5, 2.0, 5.0])?),
+        .Left,
+    )?
+    assert ts.dtype(ss)? == .I64 && ts.i64_value(ss)?.data().eq([0, 1, 3])
+    let vu = ts.var_unbiased(m)?
+    assert (ts.value(vu)?.item()? - 3.5).abs() < 1e-4
+    let su = ts.std_unbiased(m)?
+    assert (ts.value(su)?.item()? - 3.5f32.sqrt()).abs() < 1e-4
+
+    // Dynamic Var indices (gather_var, index_select_var, embedding_var, scatter_var)
+    let idx_v = ts.i64_const(IndexTensor.from_vec([2, 2], [2, 0, 1, 2])?)?
+    let gv = ts.gather_var(m, idx_v, 1)?
+    assert ts.value(gv)?.data().eq([2.0, 3.0, 4.0, 5.0])
+    let emb = ts.embedding_var(m, ts.i64_const(IndexTensor.from_vec([2], [1, 0])?)?)?
+    assert ts.value(emb)?.data().eq([6.0, 4.0, 5.0, 3.0, 1.0, 2.0])
+    let sc = ts.scatter_var(
+        ts.const_var(Tensor.zeros([2, 3])?),
+        idx_v,
+        ts.const_var(Tensor.from_vec([2, 2], [10.0, 20.0, 30.0, 40.0])?),
+        1,
+        .Assign,
+    )?
+    assert ts.value(sc)?.data().eq([20.0, 0.0, 10.0, 0.0, 30.0, 40.0])
+}
+
+test "tape native 3D conv/unfold3d/fold3d, quantized, sparse, 2:4, and ragged varlen attention" {
+    // 1. Native unfold3d/fold3d + conv3d + conv_transpose3d
+    let x_t = Tensor.from_vec([1, 3, 3, 3, 2], Vec.from_fn(54) { i => (i.to_f32() - 25.0) * 0.05 })?
+    let w_t = Tensor.from_vec([2, 2, 2, 2, 3], Vec.from_fn(48) { i => (i.to_f32() - 20.0) * 0.04 })?
+    let t = Tape.new()
+    let xv = t.var(x_t)
+    let wv = t.var(w_t)
+    let y3 = t.conv3d(xv, wv, 1, 0)?
+    let g3 = t.backward(t.sum(t.square(y3)?)?)?
+    let jv3 = t.jvp_one(t.sum(t.square(y3)?)?, xv, Tensor.ones([1, 3, 3, 3, 2])?)?.item()?
+    assert (jv3 - g3.get(xv)?.sum().item()?).abs() < 2e-3
+
+    let wt_t = Tensor.from_vec([2, 2, 2, 2, 3], Vec.from_fn(48) { i => (i.to_f32() - 15.0) * 0.05 })?
+    let ct_in = t.var(Tensor.from_vec([1, 2, 2, 2, 3], Vec.from_fn(24) { i => (i.to_f32() - 10.0) * 0.1 })?)
+    let ct_w = t.var(wt_t)
+    let ct_y = t.conv_transpose3d(ct_in, ct_w, 1, 0, 0)?
+    assert t.value(ct_y)?.shape().eq([1, 3, 3, 3, 2])
+    let ct_loss = t.sum(t.square(ct_y)?)?
+    let ct_g = t.backward(ct_loss)?
+    let ct_jv = t.jvp_one(ct_loss, ct_in, Tensor.ones([1, 2, 2, 2, 3])?)?.item()?
+    assert (ct_jv - ct_g.get(ct_in)?.sum().item()?).abs() < 2e-3
+
+    // 2. Quantized, group-quantized, NF4, sparse CSR, and 2:4 matmul VJP + JVP
+    let q_in = Tensor.from_vec([2, 8], Vec.from_fn(16) { i => (i.to_f32() - 7.0) * 0.15 })?
+    let w_dense = Tensor.from_vec([4, 8], Vec.from_fn(32) { i => ((i % 7).to_f32() - 3.0) * 0.25 })?
+    let qw = QuantizedTensor.quantize_i8_symmetric(w_dense)?
+    let gqw = GroupQuantizedTensor.quantize_gptq(w_dense, 4, .None)?
+    let nf4w = Nf4QuantizedTensor.quantize(w_dense, 4)?
+    let csr = CsrTensor.from_dense(Tensor.from_vec([4, 2], [1.0, 0.0, 0.0, 2.0, -1.0, 0.5, 0.0, 3.0])?, 0.0)?
+    let s24 = Structured24Tensor.prune(w_dense)?
+
+    let tq = Tape.new()
+    let qx = tq.var(q_in)
+    let yq1 = tq.quantized_matmul(qx, qw, true)?
+    let yq2 = tq.group_quantized_matmul(qx, gqw, true)?
+    let yq3 = tq.nf4_matmul(qx, nf4w, true)?
+    let y24 = tq.structured24_matmul(qx, s24, true)?
+    let ysp = tq.spmm(csr, qx, false)?
+    let qloss = tq.add(
+        tq.add(tq.sum(tq.square(yq1)?)?, tq.sum(tq.square(yq2)?)?)?,
+        tq.add(tq.sum(tq.square(yq3)?)?, tq.add(tq.sum(tq.square(y24)?)?, tq.sum(tq.square(ysp)?)?)?)?,
+    )?
+    let qg = tq.backward(qloss)?
+    let qdir = Tensor.from_vec([2, 8], Vec.from_fn(16) { i => if i % 2 == 0 { 0.2 } else { -0.15 } })?
+    let qjv = tq.jvp_one(qloss, qx, qdir)?.item()?
+    let qdv = qg.get(qx)?.mul(qdir)?.sum().item()?
+    assert (qjv - qdv).abs() < 2e-3
+
+    // 3. Ragged packed varlen_attention VJP & JVP
+    let tr = Tape.new()
+    let rq = tr.var(Tensor.from_vec([5, 2, 4], Vec.from_fn(40) { i => (i.to_f32() - 18.0) * 0.08 })?)
+    let rk = tr.var(Tensor.from_vec([5, 2, 4], Vec.from_fn(40) { i => (i.to_f32() - 12.0) * 0.07 })?)
+    let rv = tr.var(Tensor.from_vec([5, 2, 4], Vec.from_fn(40) { i => (i.to_f32() - 22.0) * 0.06 })?)
+    let q_rag = tr.ragged_var(rq, [0, 2, 5])?
+    let k_rag = tr.ragged_var(rk, [0, 2, 5])?
+    let v_rag = tr.ragged_var(rv, [0, 2, 5])?
+    let attn = tr.varlen_attention(q_rag, k_rag, v_rag, 0.5, true, 0)?
+    let aloss = tr.sum(tr.square(attn.values)?)?
+    let ag = tr.backward(aloss)?
+    let adir = Tensor.from_vec([5, 2, 4], Vec.from_fn(40) { i => if i % 3 == 0 { 0.1 } else { -0.05 } })?
+    let ajv = tr.jvp_one(aloss, rq, adir)?.item()?
+    let adv = ag.get(rq)?.mul(adir)?.sum().item()?
+    assert (ajv - adv).abs() < 1e-3
+}
+
+test "tape custom TapeFunction, STE, backward hooks, in-place version checks, checkpoint_many, no_grad leak fix, and dead grad freeing" {
+    // 1. Custom TapeFunction (forward + VJP + JVP) + Tape.custom_ste
+    provide { tp_TestCustomHost } {
+        let t = Tape.new()
+        let x = t.var(Tensor.from_vec([3], [1.0, 2.0, -1.5])?)
+        let s = t.var(Tensor.from_vec([3], [0.5, -1.0, 2.0])?)
+        let f = TapeFunction { name: "cubic_scale", mode: .HostVjp }
+        let y = f.apply(mut t, [x, s])?
+        assert tp_pt_max_diff(t.value(y)?, Tensor.from_vec([3], [0.5, -8.0, -6.75])?) < 1e-5
+        let loss = t.sum(y)?
+        let g = t.backward_with_custom(loss)?
+        // d/dx (s * x^3) = 3 * s * x^2 = [1.5, -12.0, 13.5]
+        assert tp_pt_max_diff(g.get(x)?, Tensor.from_vec([3], [1.5, -12.0, 13.5])?) < 1e-5
+        // d/ds (s * x^3) = x^3 = [1.0, 8.0, -3.375]
+        assert tp_pt_max_diff(g.get(s)?, Tensor.from_vec([3], [1.0, 8.0, -3.375])?) < 1e-5
+        let jv = t.jvp_with_custom(loss, [(x, Tensor.from_vec([3], [1.0, 1.0, 1.0])?)])?
+        assert (jv.get(loss)?.item()? - 3.0).abs() < 1e-5
+
+        // Inline STE custom op
+        let q = t.custom_ste([x]) { ins => ins[0].round() }?
+        let qloss = t.sum(t.mul(q, t.scalar(2.0))?)?
+        let qg = t.backward(qloss)?
+        assert tp_pt_max_diff(qg.get(x)?, Tensor.from_vec([3], [2.0, 2.0, 2.0])?) < 1e-5
+    }
+
+    // 2. Registered backward hooks + inline backward_with_hook
+    let th = Tape.new()
+    let hx = th.var(Tensor.from_vec([3], [2.0, -3.0, 4.0])?)
+    let hy = th.mul(hx, hx)?
+    th.register_hook(hy, .Scale(0.5))?
+    let hloss = th.sum(hy)?
+    let hg = th.backward(hloss)?
+    // Normally d/dx sum(x^2) = 2x; scaled by 0.5 at hy -> x = [2, -3, 4].
+    assert tp_pt_max_diff(hg.get(hx)?, Tensor.from_vec([3], [2.0, -3.0, 4.0])?) < 1e-5
+    let hg2 = th.backward_with_hook(hloss) { v, dy =>
+        if v == hx { dy.neg() } else { dy }
+    }?
+    assert tp_pt_max_diff(hg2.get(hx)?, Tensor.from_vec([3], [-2.0, 3.0, -4.0])?) < 1e-5
+
+    // 3. In-place ops & saved-tensor version checking
+    let ti = Tape.new()
+    let leaf = ti.var(Tensor.from_vec([3], [1.0, -2.0, 3.0])?)
+    let c = ti.const_var(Tensor.from_vec([3], [2.0, 2.0, 2.0])?)
+    // Mutating a tracked leaf under recording MUST fail .ReadOnly.
+    let leaf_mut = try ti.add_(leaf, c)
+    assert leaf_mut is .Err(.ReadOnly)
+    assert ti.version(leaf)? == 0
+
+    // Safe non-leaf in-place chain (add -> mul_ -> relu_) produces exact autograd gradients!
+    let mid = ti.add(leaf, c)?
+    let _ = ti.mul_(mid, ti.const_var(Tensor.from_vec([3], [2.0, 2.0, 2.0])?))?
+    let _ = ti.relu_(mid)?
+    assert ti.version(mid)? == 2
+    let iloss = ti.sum(mid)?
+    let ig = ti.backward(iloss)?
+    // mid = relu((leaf + 2) * 2) = relu([6, 0, 10]) -> d/dleaf = [2, 0, 2]
+    assert tp_pt_max_diff(ig.get(leaf)?, Tensor.from_vec([3], [2.0, 0.0, 2.0])?) < 1e-5
+
+    // Mutating a tensor AFTER another op saved it MUST fail .ReadOnly during backward!
+    let ti2 = Tape.new()
+    let x2 = ti2.var(Tensor.from_vec([3], [1.0, 2.0, 3.0])?)
+    let y2 = ti2.add(x2, ti2.scalar(1.0))?
+    let z2 = ti2.mul(y2, y2)? // saves y2 at version 0
+    let _ = ti2.add_(y2, ti2.scalar(5.0))? // bumps y2 to version 1
+    let bad_bwd = try ti2.backward(ti2.sum(z2)?)
+    assert bad_bwd is .Err(.ReadOnly)
+
+    // 4. Multi-output Tape.checkpoint_many (VJP + JVP + HVP parity)
+    let tc = Tape.new()
+    let cx = tc.var(Tensor.from_vec([4], [0.5, -0.3, 0.8, -0.2])?)
+    let cw = tc.var(Tensor.from_vec([4], [1.2, 0.7, -0.5, 0.9])?)
+    let outs = tc.checkpoint_many([cx, cw]) { mut tp, ins =>
+        let h1 = tp.tanh(tp.mul(ins[0], ins[1])?)?
+        let h2 = tp.add(h1, tp.square(ins[0])?)?
+        let out1 = tp.mul(h2, ins[1])?
+        let out2 = tp.exp(h1)?
+        [out1, out2]
+    }?
+    assert outs.len() == 2
+    let closs = tc.add(tc.sum(tc.square(outs[0])?)?, tc.sum(outs[1])?)?
+    let cg = tc.backward(closs)?
+
+    let tr_ref = Tape.new()
+    let rx = tr_ref.var(Tensor.from_vec([4], [0.5, -0.3, 0.8, -0.2])?)
+    let rw = tr_ref.var(Tensor.from_vec([4], [1.2, 0.7, -0.5, 0.9])?)
+    let rh1 = tr_ref.tanh(tr_ref.mul(rx, rw)?)?
+    let rh2 = tr_ref.add(rh1, tr_ref.square(rx)?)?
+    let rloss = tr_ref.add(tr_ref.sum(tr_ref.square(tr_ref.mul(rh2, rw)?)?)?, tr_ref.sum(tr_ref.exp(rh1)?)?)?
+    let rg = tr_ref.backward(rloss)?
+    assert tp_pt_max_diff(cg.get(cx)?, rg.get(rx)?) < 1e-5
+    assert tp_pt_max_diff(cg.get(cw)?, rg.get(rw)?) < 1e-5
+    let cdir = Tensor.from_vec([4], [0.3, -0.2, 0.4, -0.1])?
+    assert (tc.jvp_one(closs, cx, cdir)?.item()? - tr_ref.jvp_one(rloss, rx, cdir)?.item()?).abs() < 1e-5
+    assert tp_pt_max_diff(tc.hvp(closs, cx, cdir)?, tr_ref.hvp(rloss, rx, cdir)?) < 1e-4
+
+    // 5. Tape.no_grad memory leak fix: 120-step inference loop keeps O(1) saved bytes & active entries!
+    let tng = Tape.new()
+    let seed_v = tng.var(Tensor.ones([64])?)
+    let base_bytes = tng.saved_tensor_bytes()
+    for _ in 0..120 {
+        let _val = tng.no_grad_eval { mut tp =>
+            let a = tp.add(seed_v, tp.scalar(1.0))?
+            let b = tp.mul(a, a)?
+            let c = tp.tanh(b)?
+            tp.value(tp.sum(c)?)?.item()?
+        }?
+    }
+    assert tng.active_len() == 1
+    assert tng.saved_tensor_bytes() == base_bytes
+
+    // Also test returning a Var from Tape.no_grad releases intermediates and keeps only the returned Var.
+    let res_v = tng.no_grad { mut tp =>
+        let cur = seed_v
+        for _ in 0..40 {
+            cur = tp.add(tp.mul(cur, tp.scalar(0.99))?, tp.scalar(0.01))?
+        }
+        cur
+    }?
+    assert tng.active_len() == 2
+    assert tng.saved_tensor_bytes() == 2 * base_bytes
+    assert (tng.value(res_v)?.data()[0] - 1.0).abs() < 1e-4
+
+    // 6. Dead non-leaf gradient freeing during backward + retain_grad opt-in.
+    let td = Tape.new()
+    let dl = td.var(Tensor.from_vec([4], [1.0, 2.0, 3.0, 4.0])?)
+    let m1 = td.mul(dl, td.scalar(2.0))?
+    let m2 = td.add(m1, td.scalar(1.0))?
+    let m3 = td.square(m2)?
+    let dloss = td.sum(m3)?
+    let dg1 = td.backward(dloss)?
+    assert dg1.has(dl) && dg1.has(dloss)
+    assert !dg1.has(m1) && !dg1.has(m2) && !dg1.has(m3)
+    assert dg1.stored_count() == 2
+
+    td.retain_grad(m2)?
+    let dg2 = td.backward(dloss)?
+    assert dg2.has(dl) && dg2.has(m2) && dg2.has(dloss)
+    assert !dg2.has(m1) && !dg2.has(m3)
+    assert dg2.stored_count() == 3
+}

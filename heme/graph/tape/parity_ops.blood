@@ -1,0 +1,844 @@
+/// Full `Graph`/`Tensor` operator parity on eager `Tape`: `einsum`/`tensordot`, extended
+/// trig/hyperbolic/math/logic/bitwise ops, structural/indexing/sorting/scan/variance/std ops,
+/// and dynamic `Var`-indexed gather/scatter/select/add/embedding helpers.
+namespace heme
+
+// --- Differentiable Einsum & Tensordot ---
+
+priv fn tp_ein_expand_ell(
+    mut t: Tape,
+    v: Var,
+    cur_labels: [u64],
+    target_opt: Option<Vec<u64>>,
+) -> Var fails { Error } {
+    let .Some(target) = target_opt else { return v }
+    let src_shape = tp_entry(t, v)?.value.shape().to_vec()
+    if src_shape.len() == target.len() {
+        return t.broadcast_to(v, target.view_of())?
+    }
+    let padded = ein_ell_padded_shape(src_shape.view_of(), cur_labels, target.len())
+    let r = t.reshape(v, padded.view_of())?
+    t.broadcast_to(r, target.view_of())?
+}
+
+priv fn tp_ein_dedup(
+    mut t: Tape,
+    v: Var,
+    labels: [u64],
+) -> (Var, Vec<u64>) fails { Error } {
+    if !ein_has_dup_labels(labels) {
+        return (v, labels.to_vec())
+    }
+    let cur = v
+    let cur_lbl = labels.to_vec()
+    while true {
+        let pair: Option<(u64, u64)> = .None
+        for i in 0..cur_lbl.len() {
+            for j in i + 1..cur_lbl.len() {
+                if cur_lbl[i] == cur_lbl[j] {
+                    pair = .Some((i, j))
+                    break
+                }
+            }
+            if pair.is_some() { break }
+        }
+        let .Some((ax1, ax2)) = pair else { break }
+
+        let shape = tp_entry(t, cur)?.value.shape().to_vec()
+        let rank = shape.len()
+        let d = shape[ax1]
+        let arange_idx = IndexTensor.arange(0, d.to_i64())?
+        let base_idx = t.i64_const(arange_idx)?
+
+        let view_shape = Vec.filled(rank, 1u64)
+        view_shape[ax1] = d
+        let idx_reshaped = t.reshape(base_idx, view_shape.view_of())?
+
+        let idx_shape = shape.clone()
+        idx_shape[ax2] = 1
+        let idx_bcast = if view_shape.view_of().eq(idx_shape.view_of()) {
+            idx_reshaped
+        } else {
+            t.broadcast_to(idx_reshaped, idx_shape.view_of())?
+        }
+
+        let gathered = t.gather_var(cur, idx_bcast, ax2)?
+        cur = t.squeeze(gathered, ax2)?
+        cur_lbl = ein_remove_at(cur_lbl.view_of(), ax2)
+    }
+    (cur, move cur_lbl)
+}
+
+priv fn tp_ein_reduce_dead(
+    mut t: Tape,
+    v: Var,
+    labels: [u64],
+    keep: [u64],
+) -> (Var, Vec<u64>) fails { Error } {
+    let cur = v
+    let cur_lbl = labels.to_vec()
+    let i: u64 = 0
+    while i < cur_lbl.len() {
+        if !ein_contains(keep, cur_lbl[i]) {
+            if tp_entry(t, cur)?.value.rank() == 1 {
+                cur = t.sum(cur)?
+            } else {
+                let s = t.sum_axis(cur, i)?
+                cur = t.squeeze(s, i)?
+            }
+            cur_lbl = ein_remove_at(cur_lbl.view_of(), i)
+        } else {
+            i += 1
+        }
+    }
+    (cur, move cur_lbl)
+}
+
+priv fn tp_ein_permute_to(
+    mut t: Tape,
+    v: Var,
+    cur_lbl: [u64],
+    target_lbl: [u64],
+) -> Var fails { Error } {
+    if cur_lbl.eq(target_lbl) { return v }
+    t.permute(v, ein_perm_for(cur_lbl, target_lbl)?.view_of())?
+}
+
+priv fn tp_ein_contract_pair(
+    mut t: Tape,
+    a: Var,
+    a_lbl: [u64],
+    b: Var,
+    b_lbl: [u64],
+    batch: [u64],
+    contract: [u64],
+    left_free: [u64],
+    right_free: [u64],
+    dim_sizes: Map<u64, u64>,
+) -> (Var, Vec<u64>) fails { Error } {
+    let pp = ein_plan_pair(batch, contract, left_free, right_free, dim_sizes)
+    let a_p = tp_ein_permute_to(mut t, a, a_lbl, pp.a_order.view_of())?
+    let b_p = tp_ein_permute_to(mut t, b, b_lbl, pp.b_order.view_of())?
+    if pp.elemwise {
+        return (t.mul(a_p, b_p)?, move pp.out_lbl)
+    }
+    let a_mat = t.reshape(a_p, pp.a_mat_shape.view_of())?
+    let b_mat = t.reshape(b_p, pp.b_mat_shape.view_of())?
+    let prod = t.matmul(a_mat, b_mat)?
+    let out = t.reshape(prod, pp.out_shape.view_of())?
+    (out, move pp.out_lbl)
+}
+
+/// Differentiable Einstein summation contraction on eager `Tape`, inheriting exact VJP,
+/// JVP, and higher-order differentiation through primitive `Tape` ops.
+pub fn Tape.einsum(mut t: Tape, expr: str, vars: [Var]) -> Var fails { Error } {
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(vars.len())
+    for v in vars { shapes.push(tp_entry(t, v)?.value.shape().to_vec()) }
+    let plan = ein_parse(expr, shapes.view_of())?
+
+    let active_v: Vec<Var> = Vec.with_capacity(vars.len())
+    let active_l: Vec<Vec<u64>> = Vec.with_capacity(vars.len())
+    for k in 0..vars.len() {
+        let expanded = tp_ein_expand_ell(
+            mut t, vars[k], plan.op_labels[k].view_of(), plan.op_ell_broadcast[k].clone(),
+        )?
+        let (deduped, lbls) = tp_ein_dedup(mut t, expanded, plan.op_labels[k].view_of())?
+        active_v.push(deduped)
+        active_l.push(move lbls)
+    }
+
+    for k in 0..active_v.len() {
+        let keep = ein_keep_labels(k, active_l.view_of(), plan.out_labels.view_of())
+        if keep.len() < active_l[k].len() {
+            let (reduced, new_lbl) = tp_ein_reduce_dead(
+                mut t, active_v[k], active_l[k].view_of(), keep.view_of(),
+            )?
+            active_v[k] = reduced
+            active_l[k] = move new_lbl
+        }
+    }
+
+    let dp_schedule = ein_plan_order_dp(
+        active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes,
+    )
+    let step: u64 = 0
+    while active_v.len() > 1 {
+        let (i, j) = match dp_schedule {
+            .Some(sched) => sched[step]
+            .None => ein_pick_pair(active_l.view_of(), plan.out_labels.view_of(), plan.dim_sizes)
+        }
+        step += 1
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) }
+        let (batch, contract, lf, rf) = ein_classify_pair(
+            active_l[lo].view_of(), active_l[hi].view_of(),
+            lo, hi, active_l.view_of(), plan.out_labels.view_of(),
+        )
+        let .Some(v_hi) = active_v.try_remove(hi) else { fail .InvalidHyperparameter }
+        let .Some(v_lo) = active_v.try_remove(lo) else { fail .InvalidHyperparameter }
+        let (res, res_lbl) = tp_ein_contract_pair(
+            mut t,
+            v_lo, active_l[lo].view_of(),
+            v_hi, active_l[hi].view_of(),
+            batch.view_of(), contract.view_of(), lf.view_of(), rf.view_of(),
+            plan.dim_sizes,
+        )?
+        active_v.push(res)
+        ein_splice_labels(mut active_l, lo, hi, move res_lbl)
+    }
+
+    tp_ein_permute_to(mut t, active_v[0], active_l[0].view_of(), plan.out_labels.view_of())?
+}
+
+/// Differentiable tensor contraction of `a` and `b` along paired axes `(axes_a[i], axes_b[i])`.
+pub fn Tape.tensordot(
+    mut t: Tape,
+    a: Var,
+    b: Var,
+    axes_a: [u64],
+    axes_b: [u64],
+) -> Var fails { Error } {
+    let p = ein_tensordot_plan(
+        tp_entry(t, a)?.value.shape(),
+        tp_entry(t, b)?.value.shape(),
+        axes_a,
+        axes_b,
+    )?
+    let ap = if ein_is_identity_perm(p.perm_a.view_of()) {
+        a
+    } else {
+        t.permute(a, p.perm_a.view_of())?
+    }
+    let ar = t.reshape(ap, [p.m, p.k])?
+    let bp = if ein_is_identity_perm(p.perm_b.view_of()) {
+        b
+    } else {
+        t.permute(b, p.perm_b.view_of())?
+    }
+    let br = t.reshape(bp, [p.k, p.n])?
+    let prod = t.matmul(ar, br)?
+    t.reshape(prod, p.out_shape.view_of())?
+}
+
+/// Differentiable contraction of the last `dims` axes of `a` with the first `dims` axes of `b`.
+pub fn Tape.tensordot_dims(mut t: Tape, a: Var, b: Var, dims: u64) -> Var fails { Error } {
+    let (axes_a, axes_b) = ein_tensordot_dims_axes(
+        tp_entry(t, a)?.value.rank(),
+        tp_entry(t, b)?.value.rank(),
+        dims,
+    )?
+    t.tensordot(a, b, axes_a.view_of(), axes_b.view_of())?
+}
+
+// --- Extended Differentiable Trig, Hyperbolic, Math, Predicates, Logic & Bitwise Ops ---
+
+/// Differentiable elementwise tangent `sin(x) / cos(x)` in radians.
+pub fn Tape.tan(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.div(t.sin(x)?, t.cos(x)?)?
+}
+
+priv fn tp_atan_nonneg(mut t: Tape, t0: Var) -> Var fails { Error } {
+    let one = t.scalar(1.0)
+    let gt1 = t.gt(t0, one)?
+    let safe_t0 = t.select(gt1, t0, one)?
+    let t1 = t.select(gt1, t.div(one, safe_t0)?, t0)?
+    let u1 = t.div(t1, t.add(one, t.sqrt(t.add(one, t.square(t1)?)?)?)?)?
+    let u2 = t.div(u1, t.add(one, t.sqrt(t.add(one, t.square(u1)?)?)?)?)?
+    let z = t.square(u2)?
+    let p = t.add(t.scalar(-1.0 / 7.0), t.mul(z, t.scalar(1.0 / 9.0))?)?
+    p = t.add(t.scalar(1.0 / 5.0), t.mul(z, p)?)?
+    p = t.add(t.scalar(-1.0 / 3.0), t.mul(z, p)?)?
+    p = t.add(one, t.mul(z, p)?)?
+    let reduced = t.mul(t.scalar(4.0), t.mul(u2, p)?)?
+    t.select(gt1, t.sub(t.scalar(std.f32.HALF_PI), reduced)?, reduced)?
+}
+
+/// Differentiable elementwise arctangent `atan(x)` in `(-pi/2, pi/2)`.
+pub fn Tape.atan(mut t: Tape, x: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    let neg_mask = t.lt(x, zero)?
+    let ax = t.select(neg_mask, t.neg(x)?, x)?
+    let pos_atan = tp_atan_nonneg(mut t, ax)?
+    t.select(neg_mask, t.neg(pos_atan)?, pos_atan)?
+}
+
+/// Differentiable elementwise arcsine `asin(x)` in `[-pi/2, pi/2]`.
+pub fn Tape.asin(mut t: Tape, x: Var) -> Var fails { Error } {
+    let one = t.scalar(1.0)
+    let rad = t.sqrt(t.sub(one, t.square(x)?)?)?
+    let ratio = t.div(x, t.add(one, rad)?)?
+    t.mul(t.scalar(2.0), t.atan(ratio)?)?
+}
+
+/// Differentiable elementwise arccosine `acos(x)` in `[0, pi]`.
+pub fn Tape.acos(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.sub(t.scalar(std.f32.HALF_PI), t.asin(x)?)?
+}
+
+/// Differentiable elementwise two-argument arctangent `atan2(y, x)` in `[-pi, pi]`.
+pub fn Tape.atan2(mut t: Tape, y: Var, x: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let pi = t.scalar(std.f32.PI)
+    let neg_pi = t.scalar(-std.f32.PI)
+    let half_pi = t.scalar(std.f32.HALF_PI)
+    let neg_half_pi = t.scalar(-std.f32.HALF_PI)
+
+    let ax = t.abs(x)?
+    let ay = t.abs(y)?
+    let x_dom = t.ge(ax, ay)?
+    let both_zero = t.mul(t.eq(x, zero)?, t.eq(y, zero)?)?
+    let use_x = t.mul(x_dom, t.sub(one, both_zero)?)?
+    let use_y = t.sub(one, x_dom)?
+
+    let safe_x_for_x = t.select(use_x, x, one)?
+    let safe_y_for_x = t.select(use_x, y, zero)?
+    let base_x = t.atan(t.div(safe_y_for_x, safe_x_for_x)?)?
+    let x_gt0 = t.gt(x, zero)?
+    let y_ge0 = t.ge(y, zero)?
+    let x_neg_res = t.select(y_ge0, t.add(base_x, pi)?, t.add(base_x, neg_pi)?)?
+    let x_dom_res = t.select(x_gt0, base_x, x_neg_res)?
+
+    let safe_x_for_y = t.select(use_y, x, zero)?
+    let safe_y_for_y = t.select(use_y, y, one)?
+    let base_y = t.atan(t.div(safe_x_for_y, safe_y_for_y)?)?
+    let y_gt0 = t.gt(y, zero)?
+    let y_dom_res = t.select(y_gt0, t.sub(half_pi, base_y)?, t.sub(neg_half_pi, base_y)?)?
+
+    let nonzero_res = t.select(x_dom, x_dom_res, y_dom_res)?
+    t.select(both_zero, zero, nonzero_res)?
+}
+
+/// Differentiable elementwise hyperbolic sine `(exp(x) - exp(-x)) / 2`.
+pub fn Tape.sinh(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.mul(t.scalar(0.5), t.sub(t.exp(x)?, t.exp(t.neg(x)?)?)?)?
+}
+
+/// Differentiable elementwise hyperbolic cosine `(exp(x) + exp(-x)) / 2`.
+pub fn Tape.cosh(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.mul(t.scalar(0.5), t.add(t.exp(x)?, t.exp(t.neg(x)?)?)?)?
+}
+
+/// Differentiable elementwise inverse hyperbolic sine `asinh(x)`.
+pub fn Tape.asinh(mut t: Tape, x: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    let one = t.scalar(1.0)
+    let ln2 = t.scalar(2.0f64.ln().to_f32())
+    let neg_mask = t.lt(x, zero)?
+    let ax = t.select(neg_mask, t.neg(x)?, x)?
+    let big = t.gt(ax, t.scalar(1.0e10))?
+    let safe_small = t.select(big, zero, ax)?
+    let root = t.sqrt(t.add(t.square(safe_small)?, one)?)?
+    let mag_small = t.log(t.add(safe_small, root)?)?
+    let safe_big = t.select(big, ax, one)?
+    let mag_big = t.add(t.log(safe_big)?, ln2)?
+    let mag = t.select(big, mag_big, mag_small)?
+    t.select(neg_mask, t.neg(mag)?, mag)?
+}
+
+/// Differentiable elementwise inverse hyperbolic cosine `acosh(x)` for `x >= 1`.
+pub fn Tape.acosh(mut t: Tape, x: Var) -> Var fails { Error } {
+    let one = t.scalar(1.0)
+    let ln2 = t.scalar(2.0f64.ln().to_f32())
+    let big = t.gt(x, t.scalar(1.0e10))?
+    let safe_small = t.select(big, t.scalar(2.0), x)?
+    let rad = t.sqrt(t.mul(t.sub(safe_small, one)?, t.add(safe_small, one)?)?)?
+    let res_small = t.log(t.add(safe_small, rad)?)?
+    let safe_big = t.select(big, x, one)?
+    let res_big = t.add(t.log(safe_big)?, ln2)?
+    t.select(big, res_big, res_small)?
+}
+
+/// Differentiable elementwise inverse hyperbolic tangent `atanh(x)` for `|x| < 1`.
+pub fn Tape.atanh(mut t: Tape, x: Var) -> Var fails { Error } {
+    let one = t.scalar(1.0)
+    let ratio = t.div(t.add(one, x)?, t.sub(one, x)?)?
+    t.mul(t.scalar(0.5), t.log(ratio)?)?
+}
+
+/// Differentiable `ln(1 + x)` with small-`|x|` Taylor branch avoiding cancellation.
+pub fn Tape.log1p(mut t: Tape, x: Var) -> Var fails { Error } {
+    let one = t.scalar(1.0)
+    let small = t.lt(t.abs(x)?, t.scalar(1e-3))?
+    let safe_x = t.select(small, x, t.scalar(0.0))?
+    let poly = t.mul(
+        safe_x,
+        t.sub(one, t.mul(safe_x, t.sub(t.scalar(0.5), t.mul(safe_x, t.scalar(1.0 / 3.0))?)?)?)?,
+    )?
+    let direct = t.log(t.add(one, x)?)?
+    t.select(small, poly, direct)?
+}
+
+/// Differentiable `exp(x) - 1` with small-`|x|` Taylor branch avoiding cancellation.
+pub fn Tape.expm1(mut t: Tape, x: Var) -> Var fails { Error } {
+    let one = t.scalar(1.0)
+    let small = t.lt(t.abs(x)?, t.scalar(1e-3))?
+    let safe_x = t.select(small, x, t.scalar(0.0))?
+    let p = t.add(t.scalar(1.0 / 6.0), t.mul(safe_x, t.scalar(1.0 / 24.0))?)?
+    p = t.add(t.scalar(0.5), t.mul(safe_x, p)?)?
+    p = t.add(one, t.mul(safe_x, p)?)?
+    let poly = t.mul(safe_x, p)?
+    let direct = t.sub(t.exp(x)?, one)?
+    t.select(small, poly, direct)?
+}
+
+/// Differentiable elementwise base-2 logarithm `log2(x)`.
+pub fn Tape.log2(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.mul(t.log(x)?, t.scalar((1.0 / 2.0f64.ln()).to_f32()))?
+}
+
+/// Differentiable elementwise base-10 logarithm `log10(x)`.
+pub fn Tape.log10(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.mul(t.log(x)?, t.scalar((1.0 / 10.0f64.ln()).to_f32()))?
+}
+
+/// Differentiable elementwise base-2 exponential `2^x`.
+pub fn Tape.exp2(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.exp(t.mul(x, t.scalar(2.0f64.ln().to_f32()))?)?
+}
+
+/// Differentiable truncated floating-point remainder `a - trunc(a / b) * b`.
+pub fn Tape.fmod(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let q = t.div(a, b)?
+    let trunc_q = t.select(t.ge(q, t.scalar(0.0))?, t.floor(q)?, t.ceil(q)?)?
+    t.sub(a, t.mul(t.detach(trunc_q)?, b)?)?
+}
+
+/// Differentiable floored floating-point remainder `a - floor(a / b) * b`.
+pub fn Tape.remainder(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let q = t.floor(t.div(a, b)?)?
+    t.sub(a, t.mul(t.detach(q)?, b)?)?
+}
+
+/// Tests each element for NaN (`x != x`), returning an untracked mask.
+pub fn Tape.isnan(mut t: Tape, x: Var) -> Var fails { Error } { t.ne(x, x)? }
+
+/// Tests each element for positive or negative infinity (`|x| == inf`).
+pub fn Tape.isinf(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.eq(t.abs(x)?, t.scalar(std.f32.INFINITY))?
+}
+
+/// Tests each element for finiteness (`|x| < inf`, false for NaN/Inf).
+pub fn Tape.isfinite(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.lt(t.abs(x)?, t.scalar(std.f32.INFINITY))?
+}
+
+/// Elementwise logical negation (`x == 0.0`).
+pub fn Tape.logical_not(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.eq(x, t.scalar(0.0))?
+}
+
+/// Elementwise logical AND (`a != 0 && b != 0`) with broadcasting.
+pub fn Tape.logical_and(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    t.mul(t.ne(a, zero)?, t.ne(b, zero)?)?
+}
+
+/// Elementwise logical OR (`a != 0 || b != 0`) with broadcasting.
+pub fn Tape.logical_or(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    t.maximum(t.ne(a, zero)?, t.ne(b, zero)?)?
+}
+
+/// Elementwise logical XOR (`(a != 0) != (b != 0)`) with broadcasting.
+pub fn Tape.logical_xor(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    let zero = t.scalar(0.0)
+    t.ne(t.ne(a, zero)?, t.ne(b, zero)?)?
+}
+
+priv fn tp_bitwise_binary(mut t: Tape, a: Var, b: Var, code: i64) -> Var fails { Error } {
+    let da = tp_entry(t, a)?.dtype
+    let db = tp_entry(t, b)?.dtype
+    if da.is_floating() || db.is_floating() { fail .UnsupportedDType }
+    let att = tp_read_typed(t, a)?
+    let btt = tp_read_typed(t, b)?
+    let out_tt = bitwise_binary_exec([att, btt], [code])?
+    tp_push_typed(mut t, move out_tt, .Leaf, false, [])?
+}
+
+/// Elementwise bitwise AND (`a & b`) on integer/bool `Tape` variables with broadcasting.
+pub fn Tape.bitwise_and(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    tp_bitwise_binary(mut t, a, b, 0)?
+}
+
+/// Elementwise bitwise OR (`a | b`) on integer/bool `Tape` variables with broadcasting.
+pub fn Tape.bitwise_or(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    tp_bitwise_binary(mut t, a, b, 1)?
+}
+
+/// Elementwise bitwise XOR (`a ^ b`) on integer/bool `Tape` variables with broadcasting.
+pub fn Tape.bitwise_xor(mut t: Tape, a: Var, b: Var) -> Var fails { Error } {
+    tp_bitwise_binary(mut t, a, b, 2)?
+}
+
+/// Elementwise bitwise left shift (`a << shift`) on integer `Tape` variables.
+pub fn Tape.bitwise_shl(mut t: Tape, a: Var, shift: Var) -> Var fails { Error } {
+    tp_bitwise_binary(mut t, a, shift, 3)?
+}
+
+/// Elementwise arithmetic bitwise right shift (`a >> shift`) on integer `Tape` variables.
+pub fn Tape.bitwise_shr(mut t: Tape, a: Var, shift: Var) -> Var fails { Error } {
+    tp_bitwise_binary(mut t, a, shift, 4)?
+}
+
+/// Elementwise bitwise NOT (`!a`) on integer/bool `Tape` variables.
+pub fn Tape.bitwise_not(mut t: Tape, a: Var) -> Var fails { Error } {
+    let dt = tp_entry(t, a)?.dtype
+    if dt.is_floating() { fail .UnsupportedDType }
+    let att = tp_read_typed(t, a)?
+    let out_tt = bitwise_not_exec([att])?
+    tp_push_typed(mut t, move out_tt, .Leaf, false, [])?
+}
+
+// --- Structural, Indexing, Sorting, Scans & Variance/Std Parity ---
+
+priv fn tp_repeat_aligned(mut t: Tape, x: Var, reps: [u64]) -> Var fails { Error } {
+    let cur = x
+    let rank = tp_entry(t, cur)?.value.rank()
+    let extra = reps.len() - rank
+    if extra > 0 {
+        let padded: Vec<u64> = Vec.with_capacity(reps.len())
+        for _ in 0..extra { padded.push(1) }
+        for d in tp_entry(t, cur)?.value.shape().to_vec() { padded.push(d) }
+        cur = t.reshape(cur, padded.view_of())?
+    }
+    for i in 0..reps.len() {
+        let r = reps[i]
+        if r == 1 { continue }
+        let cur_sh = tp_entry(t, cur)?.value.shape().to_vec()
+        let (before, target, after) = repeat_axis_shapes(cur_sh.view_of(), i, r, false)?
+        let r1 = t.reshape(cur, before.view_of())?
+        let b1 = t.broadcast_to(r1, target.view_of())?
+        cur = t.reshape(b1, after.view_of())?
+    }
+    cur
+}
+
+/// Differentiably repeats `x` along each axis (`repeats.len() >= rank`).
+pub fn Tape.repeat(mut t: Tape, x: Var, repeats: [u64]) -> Var fails { Error } {
+    let rank = tp_entry(t, x)?.value.rank()
+    if repeats.len() < rank { fail .RankMismatch { expected: rank, actual: repeats.len() } }
+    tp_repeat_aligned(mut t, x, repeats)?
+}
+
+/// Differentiably tiles `x` according to `reps`, prepending `1`s to whichever has lower rank.
+pub fn Tape.tile(mut t: Tape, x: Var, reps: [u64]) -> Var fails { Error } {
+    let rank = tp_entry(t, x)?.value.rank()
+    tp_repeat_aligned(mut t, x, tile_reps(rank, reps).view_of())?
+}
+
+/// Differentiably repeats each element along `axis` `repeats` consecutive times.
+pub fn Tape.repeat_interleave(
+    mut t: Tape,
+    x: Var,
+    repeats: u64,
+    axis: u64,
+) -> Var fails { Error } {
+    let s = tp_entry(t, x)?.value.shape().to_vec()
+    let _ = axis_width(s.view_of(), axis)?
+    if repeats == 0 { fail .InvalidHyperparameter }
+    if repeats == 1 { return tp_identity_var(mut t, x)? }
+    let (before, target, after) = repeat_axis_shapes(s.view_of(), axis, repeats, true)?
+    let r1 = t.reshape(x, before.view_of())?
+    let b1 = t.broadcast_to(r1, target.view_of())?
+    t.reshape(b1, after.view_of())?
+}
+
+/// Differentiably reverses elements of `x` along every axis in `axes`.
+pub fn Tape.flip(mut t: Tape, x: Var, axes: [u64]) -> Var fails { Error } {
+    let shape = tp_entry(t, x)?.value.shape().to_vec()
+    ex_validate_flip_axes(shape.len(), axes)?
+    let cur = x
+    for ax in axes {
+        let d = shape[ax]
+        let rev = Vec.from_fn(d) { i => (d - 1 - i).to_i64() }
+        let idx = IndexTensor.from_vec([d], move rev)?
+        cur = t.index_select(cur, idx, ax)?
+    }
+    cur
+}
+
+/// Differentiably circularly shifts elements along `axis` by `shift` positions.
+pub fn Tape.roll(mut t: Tape, x: Var, shift: i64, axis: u64) -> Var fails { Error } {
+    let dim = axis_width(tp_entry(t, x)?.value.shape(), axis)?
+    let s = ex_roll_offset(shift, dim)
+    if s == 0 { return tp_identity_var(mut t, x)? }
+    let tail = t.narrow(x, axis, dim - s, s)?
+    let head = t.narrow(x, axis, 0, dim - s)?
+    t.concat([tail, head], axis)?
+}
+
+/// Differentiable N-D coordinate grids from 1D tape variables under `Ij` or `Xy` indexing.
+pub fn Tape.meshgrid(
+    mut t: Tape,
+    vars: [Var],
+    indexing: MeshgridIndexing,
+) -> Vec<Var> fails { Error } {
+    let n = vars.len()
+    if n == 0 { fail .InvalidHyperparameter }
+    let lengths: Vec<u64> = Vec.with_capacity(n)
+    for v in vars {
+        let s = tp_entry(t, v)?.value.shape()
+        if s.len() != 1 { fail .RankMismatch { expected: 1, actual: s.len() } }
+        lengths.push(s[0])
+    }
+    let (grid_shape, reshape_shapes) = ex_meshgrid_plan(lengths.view_of(), indexing)?
+    let out: Vec<Var> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = t.reshape(vars[i], reshape_shapes[i].view_of())?
+        out.push(t.broadcast_to(r, grid_shape.view_of())?)
+    }
+    out
+}
+
+/// Differentiable masked fill replacing elements of `x` with `value` where `mask != 0.0`.
+pub fn Tape.masked_fill(mut t: Tape, x: Var, mask: Var, value: f32) -> Var fails { Error } {
+    t.select(mask, t.scalar(value), x)?
+}
+
+/// Differentiable masked select extracting elements of `x` where `mask != 0.0` as a 1D `Var`.
+pub fn Tape.masked_select(mut t: Tape, x: Var, mask: Var) -> Var fails { Error } {
+    let x_shape = tp_entry(t, x)?.value.shape().to_vec()
+    let m_tensor = tp_entry(t, mask)?.value.clone()
+    let (dims, _, _) = broadcast_layout(x_shape.view_of(), m_tensor.shape())?
+    let m_bcast = m_tensor.broadcast_to(dims.view_of())?
+    let m_data = m_bcast.data()
+    let indices: Vec<i64> = []
+    for i in 0..m_data.len() {
+        if m_data[i] != 0.0 { indices.push(i.to_i64()) }
+    }
+    if indices.is_empty() { fail .EmptyAxis(0) }
+    let n_sel = indices.len()
+    let xb = if x_shape.view_of().eq(dims.view_of()) {
+        x
+    } else {
+        t.broadcast_to(x, dims.view_of())?
+    }
+    let flat_x = t.reshape(xb, [elements(dims.view_of())?])?
+    let idx = IndexTensor.from_vec([n_sel], move indices)?
+    t.index_select(flat_x, idx, 0)?
+}
+
+/// Differentiable scatter onto `dst` along `axis` supporting `Assign`, `Add`, `Min`, and `Max`.
+pub fn Tape.scatter(
+    mut t: Tape,
+    dst: Var,
+    index: IndexTensor,
+    src: Var,
+    axis: u64,
+    reduce: ScatterReduce,
+) -> Var fails { Error } {
+    if reduce is .Add {
+        return t.scatter_add(dst, index, src, axis)?
+    }
+    let dst_shape = tp_entry(t, dst)?.value.shape().to_vec()
+    let idx_shape = index.shape().to_vec()
+    let src_shape = tp_entry(t, src)?.value.shape().to_vec()
+    let (_, _, _, idx_axis, _) = scatter_add_layout(
+        dst_shape.view_of(), idx_shape.view_of(), src_shape.view_of(), axis,
+    )?
+    let zeros_dst = t.const_var(Tensor.zeros(dst_shape.view_of())?)
+    let slice_shape = idx_shape.clone()
+    slice_shape[axis] = 1
+    let ones_slice = t.const_var(Tensor.ones(slice_shape.view_of())?)
+    let idx_var = t.i64_const(index)?
+
+    let cur = dst
+    for j in 0..idx_axis {
+        let idx_j = tp_var_to_index_tensor(t, t.narrow(idx_var, axis, j, 1)?)?
+        let src_j = t.narrow(src, axis, j, 1)?
+        let hit_j = t.scatter_add(zeros_dst, idx_j, ones_slice, axis)?
+        let val_j = t.scatter_add(zeros_dst, idx_j, src_j, axis)?
+        let merged = match reduce {
+            .Assign => val_j
+            .Add => t.add(cur, val_j)?
+            .Min => t.minimum(cur, val_j)?
+            .Max => t.maximum(cur, val_j)?
+        }
+        cur = t.select(hit_j, merged, cur)?
+    }
+    cur
+}
+
+/// Differentiable cumulative sum along `axis`.
+pub fn Tape.cumsum(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let shape = tp_entry(t, x)?.value.shape().to_vec()
+    let width = axis_width(shape.view_of(), axis)?
+    if width == 1 { return tp_identity_var(mut t, x)? }
+    let rank = shape.len()
+    let last = rank - 1
+    let upper = Tensor.ones([width, width])?.triu(0)?
+    let u_var = t.const_var(upper)
+    if axis == last {
+        return t.matmul(x, u_var)?
+    }
+    let perm = Vec.from_fn(rank) { i => i }
+    perm.swap(axis, last)
+    let px = t.permute(x, perm.view_of())?
+    let py = t.matmul(px, u_var)?
+    t.permute(py, perm.view_of())?
+}
+
+/// Differentiable cumulative product along `axis` (handles positive, negative, and zero values).
+pub fn Tape.cumprod(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let width = axis_width(tp_entry(t, x)?.value.shape(), axis)?
+    if width == 1 { return tp_identity_var(mut t, x)? }
+    let parts: Vec<Var> = Vec.with_capacity(width)
+    let cur = t.narrow(x, axis, 0, 1)?
+    parts.push(cur)
+    for j in 1..width {
+        let elem = t.narrow(x, axis, j, 1)?
+        cur = t.mul(cur, elem)?
+        parts.push(cur)
+    }
+    t.concat(parts.view_of(), axis)?
+}
+
+/// Returns sort indices along `axis` (`descending == true` for largest-first).
+pub fn Tape.argsort(
+    t: Tape,
+    x: Var,
+    axis: u64,
+    descending: bool,
+) -> IndexTensor fails { Error } {
+    let width = axis_width(tp_entry(t, x)?.value.shape(), axis)?
+    let order: TopKOrder = if descending { .Largest } else { .Smallest }
+    t.topk_indices(x, axis, width, order)?
+}
+
+/// Differentiable sort along `axis`, returning `(sorted_values, sort_indices)`.
+pub fn Tape.sort(
+    mut t: Tape,
+    x: Var,
+    axis: u64,
+    descending: bool,
+) -> (Var, IndexTensor) fails { Error } {
+    let indices = t.argsort(x, axis, descending)?
+    let values = t.gather(x, indices, axis)?
+    (values, move indices)
+}
+
+/// Binary-search insertion indices along the last axis of ascending `sorted_seq`, returning
+/// an exact `I64` untracked `Var`.
+pub fn Tape.searchsorted(
+    mut t: Tape,
+    sorted_seq: Var,
+    values: Var,
+    side: SearchSide,
+) -> Var fails { Error } {
+    let es = tp_entry(t, sorted_seq)?
+    let ev = tp_entry(t, values)?
+    let idx = es.value.searchsorted(ev.value, side)?
+    t.i64_const(idx)?
+}
+
+/// Population variance over all elements of `x` as a rank-0 scalar `Var`.
+pub fn Tape.var_all(mut t: Tape, x: Var) -> Var fails { Error } {
+    let mu = t.mean(x)?
+    let centered = t.sub(x, mu)?
+    t.mean(t.square(centered)?)?
+}
+
+/// Sample (Bessel-corrected, `N - 1`) variance over all elements of `x`.
+pub fn Tape.var_unbiased(mut t: Tape, x: Var) -> Var fails { Error } {
+    let n = tp_entry(t, x)?.value.numel()
+    if n < 2 { fail .InvalidHyperparameter }
+    let mu = t.mean(x)?
+    let centered = t.sub(x, mu)?
+    let ss = t.sum(t.square(centered)?)?
+    t.mul(ss, t.scalar(1.0 / (n - 1).to_f32()))?
+}
+
+/// Sample (Bessel-corrected, `N - 1`) variance along `axis`, preserving a singleton dimension.
+pub fn Tape.var_axis_unbiased(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    let width = axis_width(tp_entry(t, x)?.value.shape(), axis)?
+    if width < 2 { fail .InvalidHyperparameter }
+    let mu = t.mean_axis(x, axis)?
+    let centered = t.sub(x, mu)?
+    let ss = t.sum_axis(t.square(centered)?, axis)?
+    t.mul(ss, t.scalar(1.0 / (width - 1).to_f32()))?
+}
+
+/// Population standard deviation over all elements of `x` (`sqrt(var_all(x) + 1e-12)`).
+pub fn Tape.std(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.sqrt(t.add(t.var_all(x)?, t.scalar(1.0e-12))?)?
+}
+
+/// Population standard deviation along `axis`, preserving a singleton dimension.
+pub fn Tape.std_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    t.sqrt(t.add(t.var_axis(x, axis)?, t.scalar(1.0e-12))?)?
+}
+
+/// Sample (Bessel-corrected) standard deviation over all elements of `x`.
+pub fn Tape.std_unbiased(mut t: Tape, x: Var) -> Var fails { Error } {
+    t.sqrt(t.add(t.var_unbiased(x)?, t.scalar(1.0e-12))?)?
+}
+
+/// Sample (Bessel-corrected) standard deviation along `axis`, preserving a singleton dimension.
+pub fn Tape.std_axis_unbiased(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
+    t.sqrt(t.add(t.var_axis_unbiased(x, axis)?, t.scalar(1.0e-12))?)?
+}
+
+// --- Dynamic `Var`-Indexed Operations ---
+
+priv fn tp_var_to_index_tensor(t: Tape, idx_var: Var) -> IndexTensor fails { Error } {
+    let e = tp_entry(t, idx_var)?
+    if e.typed is .Some(tt) && !tt.dtype.is_floating() {
+        return IndexTensor.from_vec(tt.shape(), tt.to_i64_vec())?
+    }
+    IndexTensor.from_tensor(e.value)?
+}
+
+/// Dynamic `Var`-indexed gather along `axis` (accepts integer or float-valued `index` `Var`).
+pub fn Tape.gather_var(mut t: Tape, src: Var, index: Var, axis: u64) -> Var fails { Error } {
+    let idx = tp_var_to_index_tensor(t, index)?
+    t.gather(src, idx, axis)?
+}
+
+/// Dynamic `Var`-indexed scatter-add along `axis`.
+pub fn Tape.scatter_add_var(
+    mut t: Tape,
+    dst: Var,
+    index: Var,
+    src: Var,
+    axis: u64,
+) -> Var fails { Error } {
+    let idx = tp_var_to_index_tensor(t, index)?
+    t.scatter_add(dst, idx, src, axis)?
+}
+
+/// Dynamic `Var`-indexed general scatter along `axis` (`Assign`/`Add`/`Min`/`Max`).
+pub fn Tape.scatter_var(
+    mut t: Tape,
+    dst: Var,
+    index: Var,
+    src: Var,
+    axis: u64,
+    reduce: ScatterReduce,
+) -> Var fails { Error } {
+    let idx = tp_var_to_index_tensor(t, index)?
+    t.scatter(dst, idx, src, axis, reduce)?
+}
+
+/// Dynamic `Var`-indexed `index_select` along `axis`.
+pub fn Tape.index_select_var(mut t: Tape, src: Var, indices: Var, axis: u64) -> Var fails { Error } {
+    let idx = tp_var_to_index_tensor(t, indices)?
+    t.index_select(src, idx, axis)?
+}
+
+/// Dynamic `Var`-indexed `index_add` along `axis`.
+pub fn Tape.index_add_var(
+    mut t: Tape,
+    dst: Var,
+    indices: Var,
+    src: Var,
+    axis: u64,
+) -> Var fails { Error } {
+    let idx = tp_var_to_index_tensor(t, indices)?
+    t.index_add(dst, idx, src, axis)?
+}
+
+/// Dynamic `Var`-indexed embedding lookup into 2D `[vocab, dim]` table `weight`.
+pub fn Tape.embedding_var(mut t: Tape, weight: Var, indices: Var) -> Var fails { Error } {
+    let idx = tp_var_to_index_tensor(t, indices)?
+    t.embedding(weight, idx)?
+}
