@@ -1,0 +1,665 @@
+/// Training (`heme train`), evaluation (`heme eval`), and microbenchmark (`heme bench`) commands.
+namespace heme.cli
+
+/// Configuration for `heme train` (populated via CLI flags and/or a JSON config file).
+@derive(Eq, Show)
+pub struct TrainCommandConfig {
+    pub data_path: str = ""
+    pub data_format: str = "auto"
+    pub input_dim: u64 = 2
+    pub hidden_dim: u64 = 16
+    pub output_dim: u64 = 1
+    pub optimizer: str = "adam"
+    pub lr: f32 = 0.02
+    pub weight_decay: f32 = 0.0
+    pub steps: u64 = 50
+    pub seed: u64 = 7
+    pub save_path: Option<str> = .None
+    pub resume_path: Option<str> = .None
+    pub backend: Option<str> = .None
+    pub device: i32 = 0
+}
+
+/// Summary report returned by `run_train_command`.
+@derive(Eq, Show)
+pub struct TrainCommandReport {
+    pub samples: u64
+    pub steps: u64
+    pub initial_loss: f32
+    pub final_loss: f32
+    pub backend_label: str
+    pub saved_checkpoint: Option<str>
+    pub transcript: str
+}
+
+/// Summary report returned by `run_eval_command`.
+@derive(Eq, Show)
+pub struct EvalCommandReport {
+    pub samples: u64
+    pub mse_loss: f32
+    pub mae_loss: f32
+    pub accuracy: Option<f32>
+    pub backend_label: str
+    pub summary: str
+}
+
+/// Single microbenchmark timing entry produced by `heme bench`.
+@derive(Eq, Show, std.Json)
+pub struct BenchEntry {
+    pub name: str
+    pub backend: str
+    pub iters: u64
+    pub total_ms: f64
+    pub mean_ms: f64
+    pub throughput_label: str
+}
+
+/// Parses a JSON training config file overriding fields in `base`.
+pub fn parse_train_config_json(
+    json: str,
+    base: TrainCommandConfig,
+) -> TrainCommandConfig fails { Error } {
+    let cfg = base.clone()
+    parse_train_config_json_inner(json, mut cfg) catch {
+        std.json.Bad => fail Error.InvalidArgument("malformed training config JSON")
+        _ => ?
+    }
+    cfg
+}
+
+priv fn parse_train_config_json_inner(
+    json: str,
+    mut cfg: TrainCommandConfig,
+) fails { Error, std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    if !(cur.kind()? is .Object) { fail Error.InvalidArgument("train config must be a JSON object") }
+    while cur.next_field()? is .Some(f) {
+        let fval = f.value
+        if f.key_eq("data") || f.key_eq("data_path") {
+            cfg.data_path = fval.as_str()?
+        } else if f.key_eq("format") || f.key_eq("data_format") {
+            cfg.data_format = fval.as_str()?
+        } else if f.key_eq("input_dim") {
+            cfg.input_dim = fval.as_u64()?
+        } else if f.key_eq("hidden_dim") {
+            cfg.hidden_dim = fval.as_u64()?
+        } else if f.key_eq("output_dim") {
+            cfg.output_dim = fval.as_u64()?
+        } else if f.key_eq("optimizer") {
+            cfg.optimizer = fval.as_str()?
+        } else if f.key_eq("lr") {
+            cfg.lr = fval.as_f64()?.to_f32()
+        } else if f.key_eq("weight_decay") {
+            cfg.weight_decay = fval.as_f64()?.to_f32()
+        } else if f.key_eq("steps") {
+            cfg.steps = fval.as_u64()?
+        } else if f.key_eq("seed") {
+            cfg.seed = fval.as_u64()?
+        } else if f.key_eq("save") || f.key_eq("save_path") {
+            cfg.save_path = .Some(fval.as_str()?)
+        } else if f.key_eq("resume") || f.key_eq("resume_path") {
+            cfg.resume_path = .Some(fval.as_str()?)
+        } else if f.key_eq("backend") {
+            cfg.backend = .Some(fval.as_str()?)
+        } else {
+            fval.skip_value()?
+        }
+    }
+}
+
+priv fn infer_dataset_format(path: str, explicit: str) -> str {
+    if explicit != "auto" && !explicit.is_empty() { return explicit.clone() }
+    if std.text.ends_with(path, ".parquet") { return "parquet" }
+    if std.text.ends_with(path, ".jsonl") || std.text.ends_with(path, ".ndjson") { return "jsonl" }
+    "csv"
+}
+
+/// Loads `(features [N, in_dim], targets [N, out_dim])` from CSV, JSONL, or Parquet via `MappedFile`.
+pub fn load_tabular_dataset(
+    path: str,
+    fmt: str,
+    input_dim: u64,
+    output_dim: u64,
+) -> (heme.Tensor, heme.Tensor) needs { std.sys.Fs } fails { Error } {
+    let resolved_fmt = infer_dataset_format(path, fmt)
+    let mapped = MappedFile.open(path)?
+    let res = try {
+        let src = mapped.as_source()
+        if resolved_fmt == "parquet" {
+            let pf = heme.ParquetFile.parse_from_source(mut src) catch { e => fail Error.Heme(e) }
+            let cols = pf.column_names()
+            if cols.len() < input_dim + output_dim {
+                fail Error.InvalidArgument(
+                    "Parquet file '$path' has ${cols.len()} columns, expected at least ${input_dim + output_dim}",
+                )
+            }
+            let x_cols: Vec<heme.Tensor> = []
+            for i in 0..input_dim {
+                let col = pf.read_f32_column_from_source(mut src, cols[i]) catch {
+                    e => fail Error.Heme(e)
+                }
+                x_cols.push(move col)
+            }
+            let y_cols: Vec<heme.Tensor> = []
+            for j in 0..output_dim {
+                let col = pf.read_f32_column_from_source(mut src, cols[input_dim + j]) catch {
+                    e => fail Error.Heme(e)
+                }
+                y_cols.push(move col)
+            }
+            let n = x_cols[0].numel()
+            let x_vals = Vec.filled(n * input_dim, 0.0f32)
+            let y_vals = Vec.filled(n * output_dim, 0.0f32)
+            for r in 0..n {
+                for c in 0..input_dim { x_vals[r * input_dim + c] = x_cols[c].data()[r] }
+                for c in 0..output_dim { y_vals[r * output_dim + c] = y_cols[c].data()[r] }
+            }
+            let xt = heme.Tensor.from_vec([n, input_dim], move x_vals) catch {
+                e => fail Error.Heme(e)
+            }
+            let yt = heme.Tensor.from_vec([n, output_dim], move y_vals) catch {
+                e => fail Error.Heme(e)
+            }
+            (move xt, move yt)
+        } else if resolved_fmt == "jsonl" {
+            let reader = heme.JsonlStreamReader.new(
+                64, 4096, 262_144, heme.ParserLimits.default(),
+            ) catch {
+                e => fail Error.Heme(e)
+            }
+            let f_keys: Vec<str> = Vec.with_capacity(input_dim)
+            for i in 0..input_dim { f_keys.push("x$i") }
+            let t_keys: Vec<str> = Vec.with_capacity(output_dim)
+            if output_dim == 1 {
+                t_keys.push("y")
+            } else {
+                for j in 0..output_dim { t_keys.push("y$j") }
+            }
+            let x_vals: Vec<f32> = []
+            let y_vals: Vec<f32> = []
+            let rows: u64 = 0
+            while (reader.next_float_batch(mut src, f_keys.view_of(), t_keys.view_of()) catch {
+                e => fail Error.Heme(e)
+            }) is .Some((fx, fy_opt)) {
+                let .Some(fy) = fy_opt else {
+                    fail Error.InvalidArgument("JSONL dataset '$path' missing target columns")
+                }
+                let batch_rows = fx.shape()[0]
+                rows += batch_rows
+                for v in fx.data() { x_vals.push(v) }
+                for v in fy.data() { y_vals.push(v) }
+            }
+            if rows == 0 { fail Error.InvalidArgument("JSONL dataset '$path' contained 0 records") }
+            let xt = heme.Tensor.from_vec([rows, input_dim], move x_vals) catch {
+                e => fail Error.Heme(e)
+            }
+            let yt = heme.Tensor.from_vec([rows, output_dim], move y_vals) catch {
+                e => fail Error.Heme(e)
+            }
+            (move xt, move yt)
+        } else {
+            let reader = heme.StreamingChunkReader.new(
+                .CsvFloats { num_features: input_dim, num_targets: output_dim, has_header: true },
+                64,
+                4096,
+                262_144,
+            ) catch { e => fail Error.Heme(e) }
+            let x_vals: Vec<f32> = []
+            let y_vals: Vec<f32> = []
+            let rows: u64 = 0
+            while (reader.next_float_chunk(mut src) catch { e => fail Error.Heme(e) }) is .Some((fx, fy_opt)) {
+                let .Some(fy) = fy_opt else {
+                    fail Error.InvalidArgument("CSV dataset '$path' missing target columns")
+                }
+                rows += fx.shape()[0]
+                for v in fx.data() { x_vals.push(v) }
+                for v in fy.data() { y_vals.push(v) }
+            }
+            if rows == 0 { fail Error.InvalidArgument("CSV dataset '$path' contained 0 rows") }
+            let xt = heme.Tensor.from_vec([rows, input_dim], move x_vals) catch {
+                e => fail Error.Heme(e)
+            }
+            let yt = heme.Tensor.from_vec([rows, output_dim], move y_vals) catch {
+                e => fail Error.Heme(e)
+            }
+            (move xt, move yt)
+        }
+    }
+    MappedFile.close(move mapped)
+    res?
+}
+
+priv fn make_optimizer(name: str, lr: f32, weight_decay: f32) -> heme.Optimizer fails { Error } {
+    match name {
+        "sgd" | "SGD" => .Sgd { lr }
+        "adam" | "Adam" => .Adam { lr, weight_decay }
+        "adamw" | "AdamW" => .Adam { lr, weight_decay: if weight_decay > 0.0 { weight_decay } else { 0.01 } }
+        _ => fail Error.InvalidArgument("unsupported --optimizer '$name' (expected sgd, adam, or adamw)")
+    }
+}
+
+priv fn build_mlp_train_graph(
+    move x_data: heme.Tensor,
+    move y_data: heme.Tensor,
+    cfg: TrainCommandConfig,
+) -> (heme.Graph, heme.Node, heme.Node) fails { Error } {
+    let g = heme.Graph.new()
+    let x = g.constant(move x_data)
+    let y = g.constant(move y_data)
+    let rng = std.rand.seeded(cfg.seed)
+    let l1 = heme.Linear.new(mut g, cfg.input_dim, cfg.hidden_dim, mut rng) catch {
+        e => fail Error.Heme(e)
+    }
+    let l2 = heme.Linear.new(mut g, cfg.hidden_dim, cfg.output_dim, mut rng) catch {
+        e => fail Error.Heme(e)
+    }
+    g.name_node(l1.weight, "fc1.weight") catch { e => fail Error.Heme(e) }
+    g.name_node(l1.bias, "fc1.bias") catch { e => fail Error.Heme(e) }
+    g.name_node(l2.weight, "fc2.weight") catch { e => fail Error.Heme(e) }
+    g.name_node(l2.bias, "fc2.bias") catch { e => fail Error.Heme(e) }
+    let model = heme.Sequential { layers: [.Linear(l1), .Tanh, .Linear(l2)] }
+    let pred = model.forward(mut g, x) catch { e => fail Error.Heme(e) }
+    let loss = g.mse(pred, y) catch { e => fail Error.Heme(e) }
+    let opt = make_optimizer(cfg.optimizer, cfg.lr, cfg.weight_decay)?
+    g.minimize(loss, opt) catch { e => fail Error.Heme(e) }
+    (move g, pred, loss)
+}
+
+priv fn run_train_on_backend(
+    mut g: heme.Graph,
+    loss_node: heme.Node,
+    bp: str,
+    device: i32,
+    steps: u64,
+    interval: u64,
+    sync_back: bool,
+    mut transcript: str,
+) -> (f32, f32) needs { heme.cuda.Native } fails { heme.cuda.Error, heme.Error } {
+    let sess = heme.cuda.Session.open(g, bp, device)?
+    defer heme.cuda.Session.close(move sess)
+    let initial_loss: f32 = 0.0
+    for step in 0..steps {
+        let cur = sess.train_step()?
+        if step == 0 { initial_loss = cur }
+        if step % interval == 0 { transcript.push("  step $step\tloss $cur\n") }
+    }
+    sess.forward()?
+    let lt = sess.read(loss_node)?
+    let final_loss = lt.item()?
+    if sync_back {
+        for pair in g.named_parameters() {
+            let pt = sess.read(pair.1)?
+            g.assign(pair.1, move pt)?
+        }
+    }
+    (initial_loss, final_loss)
+}
+
+/// Runs `heme train` on CSV/JSONL/Parquet data with CPU or optional `--backend` HAL execution,
+/// supporting checkpoint save (`--save`) and resume (`--resume`).
+pub fn run_train_command(
+    config: TrainCommandConfig,
+) -> TrainCommandReport needs { std.sys.Fs, heme.cuda.Native } fails { Error } {
+    if config.steps == 0 { fail Error.InvalidArgument("--steps must be greater than 0") }
+    if !config.lr.is_finite() || config.lr <= 0.0 {
+        fail Error.InvalidArgument("--lr must be finite and greater than 0")
+    }
+    if config.data_path.is_empty() {
+        fail Error.InvalidArgument("--data (or config 'data_path') is required")
+    }
+
+    let (x_data, y_data) = load_tabular_dataset(
+        config.data_path, config.data_format, config.input_dim, config.output_dim,
+    )?
+    let samples = x_data.shape()[0]
+    let (g, _, loss_node) = build_mlp_train_graph(move x_data, move y_data, config)?
+
+    if config.resume_path is .Some(rpath) {
+        let ckpt_bytes = std.sys.Fs.read(rpath) catch {
+            e => fail Error.Io("could not read resume checkpoint '$rpath': $e")
+        }
+        g.restore_relaxed(ckpt_bytes.view_of()) catch { e => fail Error.Heme(e) }
+    }
+
+    let backend_label = match config.backend {
+        .Some(bp) => "hal:$bp"
+        .None => "cpu"
+    }
+    let transcript = "Heme $HEME_VERSION train ($samples samples, ${config.input_dim}->${config.hidden_dim}->${config.output_dim} MLP, ${config.optimizer} lr=${config.lr}, ${config.steps} steps, $backend_label)\n"
+    let interval = if config.steps >= 5 { config.steps / 5 } else { 1 }
+    let initial_loss: f32 = 0.0
+    let final_loss: f32 = 0.0
+
+    if config.backend is .Some(bp) {
+        let (init_l, fin_l) = run_train_on_backend(
+            mut g, loss_node, bp, config.device, config.steps, interval, config.save_path.is_some(), mut transcript,
+        ) catch {
+            heme.cuda.Error.Load => fail Error.Cuda(.Load)
+            heme.cuda.Error.IncompatibleBackend => fail Error.Cuda(.IncompatibleBackend)
+            heme.cuda.Error.NoDevice => fail Error.Cuda(.NoDevice)
+            heme.cuda.Error.Allocation => fail Error.Cuda(.Allocation)
+            heme.cuda.Error.InvalidPlan => fail Error.Cuda(.InvalidPlan)
+            heme.cuda.Error.NonFinite => fail Error.Cuda(.NonFinite)
+            heme.cuda.Error.Blas => fail Error.Cuda(.Blas)
+            heme.cuda.Error.Unsupported => fail Error.Cuda(.Unsupported)
+            heme.cuda.Error.Runtime(code) => fail Error.Cuda(.Runtime(code))
+            heme.cuda.Error.RankLimit(r) => fail Error.Cuda(.RankLimit(r))
+            e => fail Error.Heme(e)
+        }
+        initial_loss = init_l
+        final_loss = fin_l
+    } else {
+        for step in 0..config.steps {
+            let cur = g.train_step() catch { e => fail Error.Heme(e) }
+            if step == 0 { initial_loss = cur }
+            final_loss = cur
+            if step % interval == 0 { transcript.push("  step $step\tloss $cur\n") }
+        }
+        g.forward_to(loss_node) catch { e => fail Error.Heme(e) }
+        let lt = g.read(loss_node) catch { e => fail Error.Heme(e) }
+        final_loss = lt.item() catch { e => fail Error.Heme(e) }
+    }
+
+    transcript.push("  final\tloss $final_loss\n")
+    if config.save_path is .Some(spath) {
+        let ckpt = g.checkpoint() catch { e => fail Error.Heme(e) }
+        std.sys.Fs.write(spath, ckpt) catch {
+            e => fail Error.Io("could not write checkpoint '$spath': $e")
+        }
+        transcript.push("  saved checkpoint -> $spath\n")
+    }
+
+    TrainCommandReport {
+        samples,
+        steps: config.steps,
+        initial_loss,
+        final_loss,
+        backend_label,
+        saved_checkpoint: config.save_path.clone(),
+        transcript,
+    }
+}
+
+priv fn run_eval_on_backend(
+    g: heme.Graph,
+    pred_node: heme.Node,
+    loss_node: heme.Node,
+    bp: str,
+    device: i32,
+) -> (heme.Tensor, f32) needs { heme.cuda.Native } fails { heme.cuda.Error, heme.Error } {
+    let sess = heme.cuda.Session.open(g, bp, device)?
+    defer heme.cuda.Session.close(move sess)
+    sess.forward()?
+    let p = sess.read(pred_node)?
+    let l = sess.read(loss_node)?.item()?
+    (move p, l)
+}
+
+/// Evaluates a saved checkpoint or SafeTensors model on a tabular dataset (CSV/JSONL/Parquet).
+pub fn run_eval_command(
+    model_path: str,
+    config: TrainCommandConfig,
+) -> EvalCommandReport needs { std.sys.Fs, heme.cuda.Native } fails { Error } {
+    let (x_data, y_data) = load_tabular_dataset(
+        config.data_path, config.data_format, config.input_dim, config.output_dim,
+    )?
+    let samples = x_data.shape()[0]
+    let (g, pred_node, loss_node) = build_mlp_train_graph(move x_data, y_data.clone(), config)?
+
+    let sd = decode_file_to_state_dict(model_path, .None, true)?
+    let _ = g.load_state_dict(sd, .NonStrict) catch { e => fail Error.Heme(e) }
+
+    let backend_label = match config.backend {
+        .Some(bp) => "hal:$bp"
+        .None => "cpu"
+    }
+
+    let (pred_t, mse_loss): (heme.Tensor, f32) = if config.backend is .Some(bp) {
+        run_eval_on_backend(g, pred_node, loss_node, bp, config.device) catch {
+            heme.cuda.Error.Load => fail Error.Cuda(.Load)
+            heme.cuda.Error.IncompatibleBackend => fail Error.Cuda(.IncompatibleBackend)
+            heme.cuda.Error.NoDevice => fail Error.Cuda(.NoDevice)
+            heme.cuda.Error.Allocation => fail Error.Cuda(.Allocation)
+            heme.cuda.Error.InvalidPlan => fail Error.Cuda(.InvalidPlan)
+            heme.cuda.Error.NonFinite => fail Error.Cuda(.NonFinite)
+            heme.cuda.Error.Blas => fail Error.Cuda(.Blas)
+            heme.cuda.Error.Unsupported => fail Error.Cuda(.Unsupported)
+            heme.cuda.Error.Runtime(code) => fail Error.Cuda(.Runtime(code))
+            heme.cuda.Error.RankLimit(r) => fail Error.Cuda(.RankLimit(r))
+            e => fail Error.Heme(e)
+        }
+    } else {
+        g.forward() catch { e => fail Error.Heme(e) }
+        let p = (g.read(pred_node) catch { e => fail Error.Heme(e) }).to_owned()
+        let lt = g.read(loss_node) catch { e => fail Error.Heme(e) }
+        let l = lt.item() catch { e => fail Error.Heme(e) }
+        (move p, l)
+    }
+
+    let pd = pred_t.data()
+    let yd = y_data.data()
+    let abs_sum: f64 = 0.0
+    for i in 0..pd.len() {
+        abs_sum += (pd[i] - yd[i]).abs().to_f64()
+    }
+    let mae_loss = if pd.is_empty() { 0.0f32 } else { (abs_sum / pd.len().to_f64()).to_f32() }
+
+    let acc_opt: Option<f32> = if config.output_dim >= 2 {
+        let pred_cls = pred_t.argmax() catch { e => fail Error.Heme(e) }
+        let tgt_cls = y_data.argmax() catch { e => fail Error.Heme(e) }
+        let correct: u64 = 0
+        for i in 0..samples {
+            if pred_cls[i] == tgt_cls[i] { correct += 1 }
+        }
+        .Some((correct.to_f64() / samples.to_f64()).to_f32())
+    } else {
+        .None
+    }
+
+    let summary = "Eval ($samples samples, $backend_label): mse=$mse_loss, mae=$mae_loss"
+    if acc_opt is .Some(acc) { summary.push(", accuracy=$acc") }
+    EvalCommandReport { samples, mse_loss, mae_loss, accuracy: acc_opt, backend_label, summary }
+}
+
+priv fn bench_matmul_on_backend(
+    move a: heme.Tensor,
+    move b: heme.Tensor,
+    bp: str,
+    device: i32,
+    iters: u64,
+) -> u64 needs { heme.cuda.Native } fails { heme.cuda.Error, heme.Error } {
+    let g = heme.Graph.new()
+    let na = g.constant(move a)
+    let nb = g.constant(move b)
+    let _ = g.matmul(na, nb)?
+    let sess = heme.cuda.Session.open(g, bp, device)?
+    defer heme.cuda.Session.close(move sess)
+    sess.forward()?
+    let bt0 = std.perf.now_ns()
+    for _ in 0..iters {
+        sess.forward()?
+    }
+    std.perf.now_ns() - bt0
+}
+
+/// Runs built-in tensor, matmul, attention, MLP, and tiny LLM microbenchmarks with nanosecond
+/// timing and optional native HAL `--backend PATH` benchmarking.
+pub fn run_bench_suite(
+    suite: str,
+    iters: u64,
+    size: u64,
+    backend: Option<str>,
+    device: i32,
+) -> Vec<BenchEntry> needs { heme.cuda.Native } fails { Error } {
+    if iters == 0 { fail Error.InvalidArgument("--iters must be greater than 0") }
+    if size < 4 { fail Error.InvalidArgument("--size must be at least 4") }
+
+    let entries: Vec<BenchEntry> = []
+    let run_all = suite == "all" || suite.is_empty()
+
+    if run_all || suite == "matmul" {
+        let rng = std.rand.seeded(11)
+        let a = heme.Tensor.uniform([size, size], -1.0, 1.0, mut rng) catch { e => fail Error.Heme(e) }
+        let b = heme.Tensor.uniform([size, size], -1.0, 1.0, mut rng) catch { e => fail Error.Heme(e) }
+        let _ = a.matmul(b) catch { e => fail Error.Heme(e) }
+        let t0 = std.perf.now_ns()
+        for _ in 0..iters {
+            let _ = a.matmul(b) catch { e => fail Error.Heme(e) }
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let total_ms = elapsed_ns.to_f64() / 1_000_000.0
+        let mean_ms = total_ms / iters.to_f64()
+        let flops = 2.0 * size.to_f64() * size.to_f64() * size.to_f64() * iters.to_f64()
+        let gflops = if elapsed_ns > 0 { flops / elapsed_ns.to_f64() } else { 0.0 }
+        entries.push(BenchEntry {
+            name: "matmul_${size}x${size}",
+            backend: "cpu",
+            iters,
+            total_ms,
+            mean_ms,
+            throughput_label: "$gflops GFLOP/s",
+        })
+
+        if backend is .Some(bp) {
+            let bns = bench_matmul_on_backend(a.clone(), b.clone(), bp, device, iters) catch {
+                heme.cuda.Error.Load => fail Error.Cuda(.Load)
+                heme.cuda.Error.IncompatibleBackend => fail Error.Cuda(.IncompatibleBackend)
+                heme.cuda.Error.NoDevice => fail Error.Cuda(.NoDevice)
+                heme.cuda.Error.Allocation => fail Error.Cuda(.Allocation)
+                heme.cuda.Error.InvalidPlan => fail Error.Cuda(.InvalidPlan)
+                heme.cuda.Error.NonFinite => fail Error.Cuda(.NonFinite)
+                heme.cuda.Error.Blas => fail Error.Cuda(.Blas)
+                heme.cuda.Error.Unsupported => fail Error.Cuda(.Unsupported)
+                heme.cuda.Error.Runtime(code) => fail Error.Cuda(.Runtime(code))
+                heme.cuda.Error.RankLimit(r) => fail Error.Cuda(.RankLimit(r))
+                e => fail Error.Heme(e)
+            }
+            let b_ms = bns.to_f64() / 1_000_000.0
+            let b_gflops = if bns > 0 { flops / bns.to_f64() } else { 0.0 }
+            entries.push(BenchEntry {
+                name: "matmul_${size}x${size}",
+                backend: "hal:$bp",
+                iters,
+                total_ms: b_ms,
+                mean_ms: b_ms / iters.to_f64(),
+                throughput_label: "$b_gflops GFLOP/s",
+            })
+        }
+    }
+
+    if run_all || suite == "attention" {
+        let seq_len: u64 = std.num.min(size, 64)
+        let head_dim: u64 = 16
+        let rng = std.rand.seeded(19)
+        let g = heme.Graph.new()
+        let q = g.constant(heme.Tensor.uniform([1, 2, seq_len, head_dim], -0.5, 0.5, mut rng) catch {
+            e => fail Error.Heme(e)
+        })
+        let k = g.constant(heme.Tensor.uniform([1, 2, seq_len, head_dim], -0.5, 0.5, mut rng) catch {
+            e => fail Error.Heme(e)
+        })
+        let v = g.constant(heme.Tensor.uniform([1, 2, seq_len, head_dim], -0.5, 0.5, mut rng) catch {
+            e => fail Error.Heme(e)
+        })
+        let _ = g.scaled_dot_product_attention(q, k, v, .Causal) catch { e => fail Error.Heme(e) }
+        g.forward() catch { e => fail Error.Heme(e) }
+        let t0 = std.perf.now_ns()
+        for _ in 0..iters {
+            g.forward() catch { e => fail Error.Heme(e) }
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let total_ms = elapsed_ns.to_f64() / 1_000_000.0
+        entries.push(BenchEntry {
+            name: "sdpa_h2_t${seq_len}_d${head_dim}",
+            backend: "cpu",
+            iters,
+            total_ms,
+            mean_ms: total_ms / iters.to_f64(),
+            throughput_label: "${iters} fwd passes",
+        })
+    }
+
+    if run_all || suite == "mlp" {
+        let g = heme.Graph.new()
+        let rng = std.rand.seeded(23)
+        let x = g.constant(heme.Tensor.uniform([16, 32], -1.0, 1.0, mut rng) catch {
+            e => fail Error.Heme(e)
+        })
+        let y = g.constant(heme.Tensor.zeros([16, 8]) catch { e => fail Error.Heme(e) })
+        let l1 = heme.Linear.new(mut g, 32, 32, mut rng) catch { e => fail Error.Heme(e) }
+        let l2 = heme.Linear.new(mut g, 32, 8, mut rng) catch { e => fail Error.Heme(e) }
+        let model = heme.Sequential { layers: [.Linear(l1), .Relu, .Linear(l2)] }
+        let out = model.forward(mut g, x) catch { e => fail Error.Heme(e) }
+        let loss = g.mse(out, y) catch { e => fail Error.Heme(e) }
+        g.minimize(loss, .Adam { lr: 0.01 }) catch { e => fail Error.Heme(e) }
+        let _ = g.train_step() catch { e => fail Error.Heme(e) }
+        let t0 = std.perf.now_ns()
+        for _ in 0..iters {
+            let _ = g.train_step() catch { e => fail Error.Heme(e) }
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let total_ms = elapsed_ns.to_f64() / 1_000_000.0
+        entries.push(BenchEntry {
+            name: "mlp_train_32x32x8",
+            backend: "cpu",
+            iters,
+            total_ms,
+            mean_ms: total_ms / iters.to_f64(),
+            throughput_label: "${iters} train steps",
+        })
+    }
+
+    if run_all || suite == "llm" {
+        let g = heme.Graph.new()
+        let rng = std.rand.seeded(29)
+        let cfg = heme.LlamaConfig {
+            vocab_size: 64,
+            max_seq_len: 64,
+            dim: 32,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            hidden_dim: 64,
+        }
+        let model = heme.LlamaModel.new(mut g, cfg, mut rng) catch { e => fail Error.Heme(e) }
+        let gen_cfg = heme.GenerationConfig {
+            max_new_tokens: 8,
+            sampling: heme.SamplingConfig { temperature: 0.0 },
+        }
+        let total_toks: u64 = 0
+        let t0 = std.perf.now_ns()
+        for _ in 0..iters {
+            let gen_rng = std.rand.seeded(1)
+            let toks = model.generate(mut g, [1, 2, 3, 4], gen_cfg, mut gen_rng) { _ => true } catch {
+                e => fail Error.Heme(e)
+            }
+            total_toks += toks.len()
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let total_ms = elapsed_ns.to_f64() / 1_000_000.0
+        let tok_s = if elapsed_ns > 0 {
+            (total_toks.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()
+        } else {
+            0.0
+        }
+        entries.push(BenchEntry {
+            name: "llama_tiny_decode",
+            backend: "cpu",
+            iters,
+            total_ms,
+            mean_ms: total_ms / iters.to_f64(),
+            throughput_label: "$tok_s tok/s",
+        })
+    }
+
+    entries
+}
+
+/// Formats benchmark entries as a readable terminal table.
+pub fn format_bench_text(entries: [BenchEntry]) -> str {
+    let out = "Heme $HEME_VERSION Microbenchmarks\n"
+    for e in entries {
+        out.push("  ${e.name}  [${e.backend}]  iters=${e.iters}  mean=${e.mean_ms} ms  (${e.throughput_label})\n")
+    }
+    out
+}

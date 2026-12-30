@@ -4,7 +4,7 @@ namespace heme.cli
 /// Current Heme package suite version reported by `heme info` and `heme --version`.
 pub const HEME_VERSION: str = "0.2.0"
 
-/// Error raised by CLI file inspection, verification, conversion, or backend probing.
+/// Error raised by CLI file inspection, verification, conversion, serving, or backend probing.
 @derive(Eq, Show)
 pub enum Error {
     /// Failed to read or write a file through `std.sys.Fs`.
@@ -13,14 +13,16 @@ pub enum Error {
     Heme(heme.Error)
     /// Underlying `heme.cuda` native HAL failure.
     Cuda(heme.cuda.Error)
-    /// File bytes could not be recognized as SafeTensors, Heme checkpoint, GGUF, or ONNX.
+    /// File bytes could not be recognized as any supported container format.
     UnknownFormat(str)
-    /// Integrity check failed (such as CRC32 mismatch or non-finite checkpoint tensor).
+    /// Integrity check failed (such as CRC32 mismatch, ONNX import error, or non-finite tensor).
     VerificationFailed(str)
-    /// Requested conversion format or direction is unsupported or ambiguous.
+    /// Requested conversion format, quantization, or direction is unsupported or ambiguous.
     InvalidConversion(str)
     /// Command-line flag value failed validation (such as non-finite learning rate).
     InvalidArgument(str)
+    /// Network or HTTP protocol error during `serve` or `download`.
+    Network(str)
 }
 
 /// Returns a clear human-readable diagnostic message for `e`.
@@ -33,6 +35,7 @@ pub fn Error.message(e: Error) -> str {
         .VerificationFailed(msg) => "verification failed: $msg"
         .InvalidConversion(msg) => "conversion error: $msg"
         .InvalidArgument(msg) => "invalid argument: $msg"
+        .Network(msg) => "network error: $msg"
     }
 }
 
@@ -43,10 +46,20 @@ pub enum ModelFormat {
     HemeCheckpoint
     /// Standard HuggingFace / PyTorch SafeTensors v1 file.
     SafeTensors
-    /// GGUF v3 quantized or floating-point model file.
+    /// Sharded HuggingFace SafeTensors index (`model.safetensors.index.json`).
+    SafeTensorsSharded
+    /// GGUF v1/v2/v3 quantized or floating-point model file.
     Gguf
+    /// Multi-shard split GGUF model checkpoint (`split.count > 1`).
+    GgufSharded
     /// ONNX binary `ModelProto` computation graph.
     Onnx
+    /// PyTorch `.pt`/`.pth`/`.bin` ZIP weight checkpoint.
+    PyTorch
+    /// NumPy `.npy` single-array binary file.
+    Npy
+    /// NumPy `.npz` ZIP archive of named arrays.
+    Npz
 }
 
 /// Returns a readable label for `fmt`.
@@ -54,8 +67,13 @@ pub fn ModelFormat.label(fmt: ModelFormat) -> str {
     match fmt {
         .HemeCheckpoint => "heme-checkpoint"
         .SafeTensors => "safetensors"
+        .SafeTensorsSharded => "safetensors-sharded"
         .Gguf => "gguf"
+        .GgufSharded => "gguf-sharded"
         .Onnx => "onnx"
+        .PyTorch => "pytorch"
+        .Npy => "npy"
+        .Npz => "npz"
     }
 }
 
@@ -86,7 +104,7 @@ pub struct MetadataEntry {
 /// Structured summary returned by `inspect_bytes` and `inspect_file`.
 @derive(Eq, Show, std.Json)
 pub struct ModelSummary {
-    /// Detected format label (`"heme-checkpoint"`, `"safetensors"`, `"gguf"`, or `"onnx"`).
+    /// Detected format label.
     pub format: str
     /// Total input file length in bytes.
     pub file_bytes: u64
@@ -130,6 +148,21 @@ pub struct DemoReport {
     pub transcript: str
 }
 
+/// Options controlling `convert_file_with_options`.
+@derive(Eq, Show)
+pub struct ConvertOptions {
+    /// Optional explicit input format override (`"auto"`, `"safetensors"`, `"checkpoint"`, `"gguf"`, `"onnx"`, `"pytorch"`, `"npy"`, `"npz"`).
+    pub from_format: Option<str> = .None
+    /// Optional explicit output format override (`"safetensors"`, `"checkpoint"`, `"gguf"`, `"npz"`, `"pytorch"`, `"json"`).
+    pub to_format: Option<str> = .None
+    /// Optional quantization / dtype target (`"f32"`, `"f16"`, `"bf16"`, `"q4_0"`, `"q8_0"`).
+    pub quant: Option<str> = .None
+    /// Optional maximum shard payload bytes for sharded SafeTensors (+ `index.json`) or split GGUF.
+    pub shard_size: Option<u64> = .None
+    /// Strip `optimizer.*` tensors when converting checkpoints.
+    pub weights_only: bool = false
+}
+
 priv fn checked_shape_numel(shape: [u64]) -> u64 fails { Error } {
     let total: u64 = 1
     for d in shape {
@@ -159,7 +192,8 @@ priv fn format_gguf_dtype(dt: heme.GgufTensorType) -> str {
     }
 }
 
-priv fn format_device_kind(kind: heme.cuda.DeviceKind) -> str {
+/// Formats a `heme.cuda.DeviceKind` into a readable backend label.
+pub fn format_device_kind(kind: heme.cuda.DeviceKind) -> str {
     match kind {
         .Cuda => "CUDA"
         .Rocm => "ROCm"
@@ -198,107 +232,248 @@ priv fn is_gguf_magic(bytes: [u8]) -> bool {
         && bytes[3] == 0x46u8
 }
 
-priv fn looks_like_safetensors(bytes: [u8]) -> bool {
-    if bytes.len() < 10 { return false }
-    let header_len = std.bytes.load_u64_le(bytes, 0)
-    if header_len == 0 || header_len > bytes.len() - 8 { return false }
-    let i: u64 = 8
-    let end = 8 + header_len
-    while i < end && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+priv fn is_npy_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 6
+        && bytes[0] == 0x93u8
+        && bytes[1] == 0x4Eu8
+        && bytes[2] == 0x55u8
+        && bytes[3] == 0x4Du8
+        && bytes[4] == 0x50u8
+        && bytes[5] == 0x59u8
+}
+
+priv fn is_zip_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == 0x50u8
+        && bytes[1] == 0x4Bu8
+        && (bytes[2] == 0x03u8 || bytes[2] == 0x05u8)
+        && (bytes[3] == 0x04u8 || bytes[3] == 0x06u8)
+}
+
+priv fn looks_like_json_object(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
         i += 1
     }
-    i < end && bytes[i] == 123u8
+    i < bytes.len() && bytes[i] == 123u8
 }
 
-priv fn is_heme_checkpoint_header(hdr: heme.SafeTensorsHeader) -> bool {
-    hdr.metadata_value("heme_version").is_some()
-        && hdr.metadata_value("optimizer").is_some()
-        && hdr.metadata_value("crc32").is_some()
+priv fn looks_like_safetensors_head(head: [u8], total_len: u64) -> bool {
+    if head.len() < 9 || total_len < 10 { return false }
+    let header_len = std.bytes.load_u64_le(head, 0)
+    if header_len == 0 || header_len > total_len - 8 { return false }
+    let i: u64 = 8
+    let end = std.num.min(head.len(), 8 + header_len)
+    while i < end && (head[i] == 32u8 || head[i] == 9u8 || head[i] == 10u8 || head[i] == 13u8) {
+        i += 1
+    }
+    i < end && head[i] == 123u8
 }
 
-/// Auto-detects the format of `bytes` and returns a structured `ModelSummary`.
-pub fn inspect_bytes(bytes: [u8]) -> ModelSummary fails { Error } {
-    if is_gguf_magic(bytes) {
-        let idx = heme.GgufIndex.parse(bytes) catch { e => fail Error.Heme(e) }
-        let meta: Vec<MetadataEntry> = [
-            MetadataEntry { key: "gguf.version", value: "${idx.version}" },
-            MetadataEntry { key: "gguf.alignment", value: "${idx.alignment}" },
-        ]
-        for k in idx.metadata_keys() {
-            if idx.metadata(k) is .Some(v) {
-                meta.push(MetadataEntry { key: k.clone(), value: format_gguf_value(v) })
-            }
-        }
-        let tensors: Vec<TensorSummary> = []
-        let total_params: u64 = 0
-        let total_bytes: u64 = 0
-        for name in idx.tensor_names() {
-            if idx.tensor_desc(name) is .Some(desc) {
-                let numel = checked_shape_numel(desc.dims)?
-                total_params += numel
-                total_bytes += desc.byte_len
-                tensors.push(TensorSummary {
-                    name: desc.name.clone(),
-                    dtype: format_gguf_dtype(desc.tensor_type),
-                    shape: desc.dims.clone(),
-                    numel,
-                    bytes: desc.byte_len,
-                })
-            }
-        }
-        return ModelSummary {
-            format: ModelFormat.Gguf.label(),
-            file_bytes: bytes.len(),
-            tensor_count: tensors.len(),
-            total_params,
-            total_tensor_bytes: total_bytes,
-            metadata: meta,
-            tensors,
+priv fn looks_like_safetensors(bytes: [u8]) -> bool {
+    looks_like_safetensors_head(bytes, bytes.len())
+}
+
+priv fn raw_hdr_metadata_value(hdr: heme.SafeTensorsRawHeader, key: str) -> Option<str> {
+    for entry in hdr.metadata {
+        if entry.0 == key { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+priv fn is_heme_checkpoint_raw_header(hdr: heme.SafeTensorsRawHeader) -> bool {
+    raw_hdr_metadata_value(hdr, "heme_version").is_some()
+        && raw_hdr_metadata_value(hdr, "optimizer").is_some()
+        && raw_hdr_metadata_value(hdr, "crc32").is_some()
+}
+
+priv fn zip_is_pytorch(zip: heme.ZipIndex) -> bool {
+    for name in zip.names() {
+        if name == "data.pkl" || std.text.ends_with(name, "/data.pkl") { return true }
+    }
+    false
+}
+
+priv fn zip_is_npz(zip: heme.ZipIndex) -> bool {
+    for name in zip.names() {
+        if std.text.ends_with(name, ".npy") { return true }
+    }
+    false
+}
+
+priv fn summary_from_gguf_index(idx: heme.GgufIndex, file_bytes: u64) -> ModelSummary fails { Error } {
+    let meta: Vec<MetadataEntry> = [
+        MetadataEntry { key: "gguf.version", value: "${idx.version}" },
+        MetadataEntry { key: "gguf.alignment", value: "${idx.alignment}" },
+    ]
+    for k in idx.metadata_keys() {
+        if idx.metadata(k) is .Some(v) {
+            meta.push(MetadataEntry { key: k.clone(), value: format_gguf_value(v) })
         }
     }
-
-    if looks_like_safetensors(bytes) {
-        let hdr = heme.SafeTensorsHeader.parse(bytes) catch { e => fail Error.Heme(e) }
-        let fmt = if is_heme_checkpoint_header(hdr) {
-            ModelFormat.HemeCheckpoint
-        } else {
-            ModelFormat.SafeTensors
-        }
-        let meta: Vec<MetadataEntry> = []
-        for entry in hdr.metadata {
-            meta.push(MetadataEntry { key: entry.0.clone(), value: entry.1.clone() })
-        }
-        let tensors: Vec<TensorSummary> = []
-        let total_params: u64 = 0
-        let total_bytes: u64 = 0
-        for name in hdr.names() {
-            if hdr.entry(name) is .Some(e) {
-                let numel = checked_shape_numel(e.shape)?
-                let blen = e.byte_len()
-                total_params += numel
-                total_bytes += blen
-                tensors.push(TensorSummary {
-                    name: e.name.clone(),
-                    dtype: e.dtype.safetensors_name(),
-                    shape: e.shape.clone(),
-                    numel,
-                    bytes: blen,
-                })
-            }
-        }
-        return ModelSummary {
-            format: fmt.label(),
-            file_bytes: bytes.len(),
-            tensor_count: tensors.len(),
-            total_params,
-            total_tensor_bytes: total_bytes,
-            metadata: meta,
-            tensors,
+    let tensors: Vec<TensorSummary> = []
+    let total_params: u64 = 0
+    let total_bytes: u64 = 0
+    for name in idx.tensor_names() {
+        if idx.tensor_desc(name) is .Some(desc) {
+            let numel = checked_shape_numel(desc.dims)?
+            total_params += numel
+            total_bytes += desc.byte_len
+            tensors.push(TensorSummary {
+                name: desc.name.clone(),
+                dtype: format_gguf_dtype(desc.tensor_type),
+                shape: desc.dims.clone(),
+                numel,
+                bytes: desc.byte_len,
+            })
         }
     }
+    ModelSummary {
+        format: ModelFormat.Gguf.label(),
+        file_bytes,
+        tensor_count: tensors.len(),
+        total_params,
+        total_tensor_bytes: total_bytes,
+        metadata: meta,
+        tensors,
+    }
+}
 
+priv fn summary_from_st_raw_header(
+    hdr: heme.SafeTensorsRawHeader,
+    file_bytes: u64,
+) -> ModelSummary fails { Error } {
+    let fmt = if is_heme_checkpoint_raw_header(hdr) {
+        ModelFormat.HemeCheckpoint
+    } else {
+        ModelFormat.SafeTensors
+    }
+    let meta: Vec<MetadataEntry> = []
+    for entry in hdr.metadata {
+        meta.push(MetadataEntry { key: entry.0.clone(), value: entry.1.clone() })
+    }
+    let tensors: Vec<TensorSummary> = []
+    let total_params: u64 = 0
+    let total_bytes: u64 = 0
+    for name in hdr.names() {
+        if hdr.entry(name) is .Some(e) {
+            let numel = checked_shape_numel(e.shape)?
+            let blen = e.data_end - e.data_start
+            total_params += numel
+            total_bytes += blen
+            tensors.push(TensorSummary {
+                name: e.name.clone(),
+                dtype: e.elem.safetensors_name(),
+                shape: e.shape.clone(),
+                numel,
+                bytes: blen,
+            })
+        }
+    }
+    ModelSummary {
+        format: fmt.label(),
+        file_bytes,
+        tensor_count: tensors.len(),
+        total_params,
+        total_tensor_bytes: total_bytes,
+        metadata: meta,
+        tensors,
+    }
+}
+
+priv fn summary_from_npy(arr: heme.NpyArray, file_bytes: u64) -> ModelSummary fails { Error } {
+    let numel = checked_shape_numel(arr.shape())?
+    let blen = arr.raw.bytes.len()
+    let order_str = if arr.fortran_order { "F" } else { "C" }
+    let meta: Vec<MetadataEntry> = [
+        MetadataEntry { key: "npy.version", value: "${arr.version_major}.0" },
+        MetadataEntry { key: "npy.order", value: order_str },
+    ]
+    let tensors: Vec<TensorSummary> = [
+        TensorSummary {
+            name: "array",
+            dtype: arr.elem().safetensors_name(),
+            shape: arr.shape().to_vec(),
+            numel,
+            bytes: blen,
+        },
+    ]
+    ModelSummary {
+        format: ModelFormat.Npy.label(),
+        file_bytes,
+        tensor_count: 1,
+        total_params: numel,
+        total_tensor_bytes: blen,
+        metadata: meta,
+        tensors,
+    }
+}
+
+priv fn summary_from_npz(arch: heme.NpzArchive, file_bytes: u64) -> ModelSummary fails { Error } {
+    let tensors: Vec<TensorSummary> = []
+    let total_params: u64 = 0
+    let total_bytes: u64 = 0
+    for name in arch.names() {
+        if arch.get(name) is .Some(arr) {
+            let numel = checked_shape_numel(arr.shape())?
+            let blen = arr.raw.bytes.len()
+            total_params += numel
+            total_bytes += blen
+            tensors.push(TensorSummary {
+                name: name.clone(),
+                dtype: arr.elem().safetensors_name(),
+                shape: arr.shape().to_vec(),
+                numel,
+                bytes: blen,
+            })
+        }
+    }
+    ModelSummary {
+        format: ModelFormat.Npz.label(),
+        file_bytes,
+        tensor_count: tensors.len(),
+        total_params,
+        total_tensor_bytes: total_bytes,
+        metadata: [MetadataEntry { key: "npz.entries", value: "${tensors.len()}" }],
+        tensors,
+    }
+}
+
+priv fn summary_from_pytorch(ckpt: heme.PyTorchCheckpoint, file_bytes: u64) -> ModelSummary fails { Error } {
+    let tensors: Vec<TensorSummary> = []
+    let total_params: u64 = 0
+    let total_bytes: u64 = 0
+    for name in ckpt.names() {
+        if ckpt.get(name) is .Some(rt) {
+            let numel = checked_shape_numel(rt.shape())?
+            let blen = rt.bytes.len()
+            total_params += numel
+            total_bytes += blen
+            tensors.push(TensorSummary {
+                name: name.clone(),
+                dtype: rt.elem.safetensors_name(),
+                shape: rt.shape().to_vec(),
+                numel,
+                bytes: blen,
+            })
+        }
+    }
+    ModelSummary {
+        format: ModelFormat.PyTorch.label(),
+        file_bytes,
+        tensor_count: tensors.len(),
+        total_params,
+        total_tensor_bytes: total_bytes,
+        metadata: [MetadataEntry { key: "pytorch.format", value: "zip-pickle" }],
+        tensors,
+    }
+}
+
+priv fn summary_from_onnx(bytes: [u8]) -> ModelSummary fails { Error } {
     let scan = scan_onnx_model(bytes) catch {
-        _ => fail Error.UnknownFormat("not a valid SafeTensors, Heme checkpoint, GGUF, or ONNX file")
+        _ => fail Error.UnknownFormat(
+            "not a valid SafeTensors, Heme checkpoint, GGUF, ONNX, PyTorch, or NumPy file",
+        )
     }
     let meta: Vec<MetadataEntry> = []
     if scan.ir_version > 0i64 {
@@ -342,12 +517,252 @@ pub fn inspect_bytes(bytes: [u8]) -> ModelSummary fails { Error } {
     }
 }
 
-/// Reads `path` through `std.sys.Fs` and returns its auto-detected `ModelSummary`.
-pub fn inspect_file(path: str) -> ModelSummary needs { std.sys.Fs } fails { Error } {
-    let bytes = std.sys.Fs.read(path) catch {
-        e => fail Error.Io("could not read '$path': $e")
+/// Auto-detects the format of `bytes` and returns a structured `ModelSummary`.
+pub fn inspect_bytes(bytes: [u8]) -> ModelSummary fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    if is_gguf_magic(bytes) {
+        let idx = heme.GgufIndex.parse_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        return summary_from_gguf_index(idx, bytes.len())?
     }
-    inspect_bytes(bytes)?
+    if is_npy_magic(bytes) {
+        let arr = heme.NpyArray.decode_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        return summary_from_npy(arr, bytes.len())?
+    }
+    if is_zip_magic(bytes) {
+        let zip = heme.ZipIndex.parse_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        if zip_is_pytorch(zip) {
+            let ckpt = heme.PyTorchCheckpoint.decode_with_limits(bytes, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            return summary_from_pytorch(ckpt, bytes.len())?
+        }
+        if zip_is_npz(zip) {
+            let arch = heme.NpzArchive.decode_with_limits(bytes, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            return summary_from_npz(arch, bytes.len())?
+        }
+    }
+    if looks_like_safetensors(bytes) {
+        let hdr = heme.SafeTensorsRawHeader.parse_with_limits(bytes, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        return summary_from_st_raw_header(hdr, bytes.len())?
+    }
+    summary_from_onnx(bytes)?
+}
+
+priv fn discover_split_gguf_siblings(
+    path: str,
+    idx: heme.GgufIndex,
+) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let split_count: u64 = match idx.metadata("split.count") {
+        .Some(.U16(v)) => v.to_u64()
+        .Some(.U32(v)) => v.to_u64()
+        .Some(.U64(v)) => v
+        .Some(.I32(v)) => if v > 0i32 { v.to_u64() } else { 0 }
+        .Some(.I64(v)) => if v > 0i64 { v.to_u64() } else { 0 }
+        _ => 0
+    }
+    if split_count <= 1 { return .None }
+    let suffix = "-of-${format_shard_num_5(split_count)}.gguf"
+    if !std.text.ends_with(path, suffix) { return .None }
+    let stem_with_idx = strip_str_suffix(path, suffix)
+    if stem_with_idx.len() < 6 { return .None }
+    let bs = std.bytes.of_str(stem_with_idx)
+    if bs[bs.len() - 6] != 45u8 { return .None }
+    let prefix = std.text.from_utf8_lossy(bs[0..bs.len() - 6])
+    let paths: Vec<str> = Vec.with_capacity(split_count)
+    for i in 1..split_count + 1 {
+        let candidate = "${prefix}-${format_shard_num_5(i)}${suffix}"
+        let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if !exists { return .None }
+        paths.push(move candidate)
+    }
+    .Some(move paths)
+}
+
+priv fn inspect_sharded_safetensors_index(
+    index_path: str,
+    index_bytes: [u8],
+) -> ModelSummary needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let idx = heme.SafeTensorsIndex.parse_with_limits(index_bytes, lim) catch {
+        e => fail Error.Heme(e)
+    }
+    let dir = path_dirname(index_path)
+    let shard_names = idx.shards()
+    let meta: Vec<MetadataEntry> = [
+        MetadataEntry { key: "safetensors.shards", value: "${shard_names.len()}" },
+    ]
+    for entry in idx.metadata {
+        meta.push(MetadataEntry { key: entry.0.clone(), value: entry.1.clone() })
+    }
+    let tensors: Vec<TensorSummary> = []
+    let total_file_bytes: u64 = index_bytes.len()
+    let total_params: u64 = 0
+    let total_tensor_bytes: u64 = 0
+
+    for sname in shard_names {
+        let spath = path_join(dir, sname)
+        let mapped = MappedFile.open(spath)?
+        total_file_bytes += mapped.file_len()
+        let res = try {
+            let src = mapped.as_source()
+            let hdr = heme.SafeTensorsRawHeader.parse_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            for tname in idx.tensors_in_shard(sname) {
+                let .Some(e) = hdr.entry(tname) else {
+                    fail Error.VerificationFailed(
+                        "index maps tensor '$tname' to shard '$sname', but shard does not contain it",
+                    )
+                }
+                let numel = checked_shape_numel(e.shape)?
+                let blen = e.data_end - e.data_start
+                total_params += numel
+                total_tensor_bytes += blen
+                tensors.push(TensorSummary {
+                    name: e.name.clone(),
+                    dtype: e.elem.safetensors_name(),
+                    shape: e.shape.clone(),
+                    numel,
+                    bytes: blen,
+                })
+            }
+        }
+        MappedFile.close(move mapped)
+        res?
+    }
+    ModelSummary {
+        format: ModelFormat.SafeTensorsSharded.label(),
+        file_bytes: total_file_bytes,
+        tensor_count: tensors.len(),
+        total_params,
+        total_tensor_bytes,
+        metadata: meta,
+        tensors,
+    }
+}
+
+priv fn inspect_split_gguf_paths(paths: [str]) -> ModelSummary needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let meta: Vec<MetadataEntry> = [
+        MetadataEntry { key: "gguf.shards", value: "${paths.len()}" },
+    ]
+    let tensors: Vec<TensorSummary> = []
+    let total_file_bytes: u64 = 0
+    let total_params: u64 = 0
+    let total_tensor_bytes: u64 = 0
+
+    for i in 0..paths.len() {
+        let mapped = MappedFile.open(paths[i])?
+        total_file_bytes += mapped.file_len()
+        let res = try {
+            let src = mapped.as_source()
+            let idx = heme.GgufIndex.parse_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            if i == 0 {
+                meta.push(MetadataEntry { key: "gguf.version", value: "${idx.version}" })
+                for k in idx.metadata_keys() {
+                    if idx.metadata(k) is .Some(v) {
+                        meta.push(MetadataEntry { key: k.clone(), value: format_gguf_value(v) })
+                    }
+                }
+            }
+            for name in idx.tensor_names() {
+                if idx.tensor_desc(name) is .Some(desc) {
+                    let numel = checked_shape_numel(desc.dims)?
+                    total_params += numel
+                    total_tensor_bytes += desc.byte_len
+                    tensors.push(TensorSummary {
+                        name: desc.name.clone(),
+                        dtype: format_gguf_dtype(desc.tensor_type),
+                        shape: desc.dims.clone(),
+                        numel,
+                        bytes: desc.byte_len,
+                    })
+                }
+            }
+        }
+        MappedFile.close(move mapped)
+        res?
+    }
+    ModelSummary {
+        format: ModelFormat.GgufSharded.label(),
+        file_bytes: total_file_bytes,
+        tensor_count: tensors.len(),
+        total_params,
+        total_tensor_bytes,
+        metadata: meta,
+        tensors,
+    }
+}
+
+/// Inspects `path` via OS `mmap` / streaming `MappedByteSource` without reading multi-GB files
+/// into heap RAM, supporting SafeTensors (single & sharded `index.json`), Heme checkpoints,
+/// GGUF (single & split), ONNX, PyTorch `.pt`/`.pth`, and NumPy `.npy`/`.npz`.
+pub fn inspect_file(path: str) -> ModelSummary needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let mapped = MappedFile.open(path)?
+    defer MappedFile.close(move mapped)
+    let total_len = mapped.file_len()
+    let head = mapped.as_bytes()[0..std.num.min(total_len, 64)].to_vec()
+
+    if is_gguf_magic(head.view_of()) {
+        let src = mapped.as_source()
+        let idx = heme.GgufIndex.parse_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        if discover_split_gguf_siblings(path, idx) is .Some(siblings) {
+            return inspect_split_gguf_paths(siblings.view_of())?
+        }
+        return summary_from_gguf_index(idx, total_len)?
+    }
+
+    if is_npy_magic(head.view_of()) {
+        let src = mapped.as_source()
+        let arr = heme.NpyArray.decode_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        return summary_from_npy(arr, total_len)?
+    }
+
+    if is_zip_magic(head.view_of()) {
+        let src = mapped.as_source()
+        let zip = heme.ZipIndex.parse_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        if zip_is_pytorch(zip) {
+            let ckpt = heme.PyTorchCheckpoint.decode_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            return summary_from_pytorch(ckpt, total_len)?
+        }
+        if zip_is_npz(zip) {
+            let arch = heme.NpzArchive.decode_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            return summary_from_npz(arch, total_len)?
+        }
+        fail Error.UnknownFormat("ZIP archive '$path' is neither a PyTorch checkpoint nor a NumPy .npz")
+    }
+
+    if looks_like_safetensors_head(head.view_of(), total_len) {
+        let src = mapped.as_source()
+        let hdr = heme.SafeTensorsRawHeader.parse_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        return summary_from_st_raw_header(hdr, total_len)?
+    }
+
+    if std.text.ends_with(path, ".index.json") || looks_like_json_object(head.view_of()) {
+        let json_bytes = mapped.as_bytes().to_vec()
+        return inspect_sharded_safetensors_index(path, json_bytes.view_of())?
+    }
+
+    summary_from_onnx(mapped.as_bytes())?
 }
 
 /// Formats `summary` as a readable multi-line table for terminal display.
@@ -408,10 +823,91 @@ priv fn verify_f32_payload_finite(bytes: [u8]) -> bool {
     true
 }
 
-/// Verifies container framing, offsets, CRC32 checksum (for Heme checkpoints), and payload bounds.
+priv fn verify_checkpoint_header_streaming<S: heme.ByteRangeSource>(
+    hdr: heme.SafeTensorsRawHeader,
+    mut src: S,
+    file_bytes: u64,
+) -> VerifyReport fails { Error } {
+    let ver = raw_hdr_metadata_value(hdr, "heme_version") ?? ""
+    if ver != "1" {
+        fail Error.VerificationFailed("unsupported heme_version '$ver' (expected '1')")
+    }
+    let expected_crc = raw_hdr_metadata_value(hdr, "crc32") ?? ""
+    // Stream payload in 1 MiB chunks for CRC32 so multi-GB checkpoints stay bounded in RAM.
+    let crc: u32 = 0u32
+    let off = hdr.payload_offset
+    let end = hdr.payload_offset + hdr.payload_bytes
+    let chunk_sz: u64 = 1_048_576
+    while off < end {
+        let want = std.num.min(chunk_sz, end - off)
+        let chunk = src.read_range(off, want) catch { e => fail Error.Heme(e) }
+        if chunk.len() != want {
+            fail Error.VerificationFailed("truncated checkpoint payload at offset $off")
+        }
+        crc = std.hash.crc32_from(crc, chunk.view_of())
+        off += want
+    }
+    if expected_crc != "$crc" {
+        fail Error.VerificationFailed(
+            "CRC32 mismatch: header recorded $expected_crc, payload computed $crc",
+        )
+    }
+    for name in hdr.names() {
+        if hdr.entry(name) is .Some(e) {
+            if e.elem != .F32 {
+                fail Error.VerificationFailed(
+                    "checkpoint tensor '${e.name}' has dtype ${e.elem.safetensors_name()} (expected F32)",
+                )
+            }
+            let t_off = hdr.payload_offset + e.data_start
+            let t_end = hdr.payload_offset + e.data_end
+            let cur = t_off
+            while cur < t_end {
+                let want = std.num.min(chunk_sz, t_end - cur)
+                let slice = src.read_range(cur, want) catch { err => fail Error.Heme(err) }
+                if slice.len() != want || !verify_f32_payload_finite(slice.view_of()) {
+                    fail Error.VerificationFailed(
+                        "checkpoint tensor '${e.name}' contains non-finite (NaN or Inf) values",
+                    )
+                }
+                cur += want
+            }
+        }
+    }
+    let opt = raw_hdr_metadata_value(hdr, "optimizer") ?? "unknown"
+    VerifyReport {
+        format: .HemeCheckpoint,
+        tensor_count: hdr.len(),
+        file_bytes,
+        detail: "Heme checkpoint v1 verified (crc32=$crc, optimizer=$opt, ${hdr.len()} F32 tensors finite)",
+    }
+}
+
+priv fn verify_onnx_bytes(bytes: [u8]) -> VerifyReport fails { Error } {
+    let scan = scan_onnx_model(bytes) catch {
+        _ => fail Error.UnknownFormat(
+            "not a valid SafeTensors, Heme checkpoint, GGUF, ONNX, PyTorch, or NumPy file",
+        )
+    }
+    let imported = heme.import_onnx_with_limits(bytes, [], heme.IoParserLimits.default()) catch {
+        e => fail Error.VerificationFailed(
+            "ONNX graph validation via heme.import_onnx failed: ${e.message()}",
+        )
+    }
+    VerifyReport {
+        format: .Onnx,
+        tensor_count: scan.initializers.len(),
+        file_bytes: bytes.len(),
+        detail: "ONNX ModelProto verified via heme.import_onnx (ir=${scan.ir_version}, opset=${scan.opset_version}, ${scan.node_count} nodes, ${imported.inputs.len()} inputs, ${imported.outputs.len()} outputs, ${scan.initializers.len()} initializers)",
+    }
+}
+
+/// Verifies container framing, offsets, CRC32 checksum (for Heme checkpoints), ONNX graph
+/// importability via `heme.import_onnx`, and payload bounds.
 pub fn verify_bytes(bytes: [u8]) -> VerifyReport fails { Error } {
+    let lim = heme.IoParserLimits.default()
     if is_gguf_magic(bytes) {
-        let idx = heme.GgufIndex.parse(bytes) catch { e => fail Error.Heme(e) }
+        let idx = heme.GgufIndex.parse_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
         return VerifyReport {
             format: .Gguf,
             tensor_count: idx.tensor_len(),
@@ -420,46 +916,51 @@ pub fn verify_bytes(bytes: [u8]) -> VerifyReport fails { Error } {
         }
     }
 
-    if looks_like_safetensors(bytes) {
-        let hdr = heme.SafeTensorsHeader.parse(bytes) catch { e => fail Error.Heme(e) }
-        if is_heme_checkpoint_header(hdr) {
-            let ver = hdr.metadata_value("heme_version") ?? ""
-            if ver != "1" {
-                fail Error.VerificationFailed("unsupported heme_version '$ver' (expected '1')")
+    if is_npy_magic(bytes) {
+        let arr = heme.NpyArray.decode_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        let sh = format_shape(arr.shape())
+        return VerifyReport {
+            format: .Npy,
+            tensor_count: 1,
+            file_bytes: bytes.len(),
+            detail: "NumPy .npy v${arr.version_major}.0 verified (${arr.elem().safetensors_name()} $sh, ${arr.raw.bytes.len()} B)",
+        }
+    }
+
+    if is_zip_magic(bytes) {
+        let zip = heme.ZipIndex.parse_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        if zip_is_pytorch(zip) {
+            let ckpt = heme.PyTorchCheckpoint.decode_with_limits(bytes, lim) catch {
+                e => fail Error.Heme(e)
             }
-            let expected_crc = hdr.metadata_value("crc32") ?? ""
-            let payload = bytes[hdr.payload_offset..bytes.len()]
-            let actual_crc = std.hash.crc32(payload)
-            if expected_crc != "$actual_crc" {
-                fail Error.VerificationFailed(
-                    "CRC32 mismatch: header recorded $expected_crc, payload computed $actual_crc",
-                )
-            }
-            for name in hdr.names() {
-                if hdr.entry(name) is .Some(e) {
-                    if e.dtype != .F32 {
-                        fail Error.VerificationFailed(
-                            "checkpoint tensor '${e.name}' has dtype ${e.dtype.safetensors_name()} (expected F32)",
-                        )
-                    }
-                    let start = hdr.payload_offset + e.data_start
-                    let end = hdr.payload_offset + e.data_end
-                    if !verify_f32_payload_finite(bytes[start..end]) {
-                        fail Error.VerificationFailed(
-                            "checkpoint tensor '${e.name}' contains non-finite (NaN or Inf) values",
-                        )
-                    }
-                }
-            }
-            let opt = hdr.metadata_value("optimizer") ?? "unknown"
             return VerifyReport {
-                format: .HemeCheckpoint,
-                tensor_count: hdr.len(),
+                format: .PyTorch,
+                tensor_count: ckpt.len(),
                 file_bytes: bytes.len(),
-                detail: "Heme checkpoint v1 verified (crc32=$actual_crc, optimizer=$opt, ${hdr.len()} F32 tensors finite)",
+                detail: "PyTorch ZIP checkpoint verified (${ckpt.len()} tensors, safe allowlisted pickle)",
             }
         }
-        let _ = heme.SafeTensorsFile.decode(bytes) catch { e => fail Error.Heme(e) }
+        if zip_is_npz(zip) {
+            let arch = heme.NpzArchive.decode_with_limits(bytes, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            return VerifyReport {
+                format: .Npz,
+                tensor_count: arch.len(),
+                file_bytes: bytes.len(),
+                detail: "NumPy .npz archive verified (${arch.len()} arrays)",
+            }
+        }
+    }
+
+    if looks_like_safetensors(bytes) {
+        let hdr = heme.SafeTensorsRawHeader.parse_with_limits(bytes, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        if is_heme_checkpoint_raw_header(hdr) {
+            let src = heme.SliceByteSource.new(bytes.to_vec())
+            return verify_checkpoint_header_streaming(hdr, mut src, bytes.len())?
+        }
         return VerifyReport {
             format: .SafeTensors,
             tensor_count: hdr.len(),
@@ -468,65 +969,338 @@ pub fn verify_bytes(bytes: [u8]) -> VerifyReport fails { Error } {
         }
     }
 
-    let scan = scan_onnx_model(bytes) catch {
-        _ => fail Error.UnknownFormat("not a valid SafeTensors, Heme checkpoint, GGUF, or ONNX file")
+    verify_onnx_bytes(bytes)?
+}
+
+priv fn verify_sharded_safetensors_index(
+    index_path: str,
+    index_bytes: [u8],
+) -> VerifyReport needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let idx = heme.SafeTensorsIndex.parse_with_limits(index_bytes, lim) catch {
+        e => fail Error.Heme(e)
+    }
+    let dir = path_dirname(index_path)
+    let shard_names = idx.shards()
+    let total_bytes: u64 = index_bytes.len()
+    let verified_tensors: u64 = 0
+
+    for sname in shard_names {
+        let spath = path_join(dir, sname)
+        let mapped = MappedFile.open(spath)?
+        total_bytes += mapped.file_len()
+        let res = try {
+            let src = mapped.as_source()
+            let hdr = heme.SafeTensorsRawHeader.parse_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            for tname in idx.tensors_in_shard(sname) {
+                if hdr.entry(tname) is .None {
+                    fail Error.VerificationFailed(
+                        "missing tensor '$tname' declared in shard '$sname'",
+                    )
+                }
+                verified_tensors += 1
+            }
+        }
+        MappedFile.close(move mapped)
+        res?
     }
     VerifyReport {
-        format: .Onnx,
-        tensor_count: scan.initializers.len(),
-        file_bytes: bytes.len(),
-        detail: "ONNX protobuf structure verified (ir=${scan.ir_version}, opset=${scan.opset_version}, ${scan.node_count} nodes, ${scan.initializers.len()} initializers)",
+        format: .SafeTensorsSharded,
+        tensor_count: verified_tensors,
+        file_bytes: total_bytes,
+        detail: "Sharded SafeTensors index verified (${shard_names.len()} shards, $verified_tensors tensors)",
     }
 }
 
-/// Reads `path` via `std.sys.Fs` and validates its framing and checksums.
-pub fn verify_file(path: str) -> VerifyReport needs { std.sys.Fs } fails { Error } {
-    let bytes = std.sys.Fs.read(path) catch {
-        e => fail Error.Io("could not read '$path': $e")
+priv fn verify_split_gguf_paths(paths: [str]) -> VerifyReport needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let total_bytes: u64 = 0
+    let total_tensors: u64 = 0
+    let ver: u32 = 3u32
+    let seen: Set<str> = Set.new()
+
+    for i in 0..paths.len() {
+        let mapped = MappedFile.open(paths[i])?
+        total_bytes += mapped.file_len()
+        let res = try {
+            let src = mapped.as_source()
+            let idx = heme.GgufIndex.parse_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            if i == 0 { ver = idx.version }
+            for name in idx.tensor_names() {
+                if seen.contains(name) {
+                    fail Error.VerificationFailed("duplicate tensor '$name' across split GGUF shards")
+                }
+                let _ = seen.insert(name.clone())
+                total_tensors += 1
+            }
+        }
+        MappedFile.close(move mapped)
+        res?
     }
-    verify_bytes(bytes)?
+    VerifyReport {
+        format: .GgufSharded,
+        tensor_count: total_tensors,
+        file_bytes: total_bytes,
+        detail: "Split GGUF v$ver verified (${paths.len()} shards, $total_tensors tensors)",
+    }
+}
+
+/// Validates `path` via OS `mmap` / streaming `MappedByteSource` without full-file heap reads.
+pub fn verify_file(path: str) -> VerifyReport needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let mapped = MappedFile.open(path)?
+    defer MappedFile.close(move mapped)
+    let total_len = mapped.file_len()
+    let head = mapped.as_bytes()[0..std.num.min(total_len, 64)].to_vec()
+
+    if is_gguf_magic(head.view_of()) {
+        let src = mapped.as_source()
+        let idx = heme.GgufIndex.parse_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        if discover_split_gguf_siblings(path, idx) is .Some(siblings) {
+            return verify_split_gguf_paths(siblings.view_of())?
+        }
+        return VerifyReport {
+            format: .Gguf,
+            tensor_count: idx.tensor_len(),
+            file_bytes: total_len,
+            detail: "GGUF v${idx.version} header, alignment (${idx.alignment} B), and ${idx.tensor_len()} tensor spans verified (${src.read_calls()} range reads, ${src.total_bytes_read()} B scanned)",
+        }
+    }
+
+    if is_npy_magic(head.view_of()) {
+        let src = mapped.as_source()
+        let arr = heme.NpyArray.decode_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        let sh = format_shape(arr.shape())
+        return VerifyReport {
+            format: .Npy,
+            tensor_count: 1,
+            file_bytes: total_len,
+            detail: "NumPy .npy v${arr.version_major}.0 verified (${arr.elem().safetensors_name()} $sh, ${arr.raw.bytes.len()} B)",
+        }
+    }
+
+    if is_zip_magic(head.view_of()) {
+        let src = mapped.as_source()
+        let zip = heme.ZipIndex.parse_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        if zip_is_pytorch(zip) {
+            let ckpt = heme.PyTorchCheckpoint.decode_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            return VerifyReport {
+                format: .PyTorch,
+                tensor_count: ckpt.len(),
+                file_bytes: total_len,
+                detail: "PyTorch ZIP checkpoint verified (${ckpt.len()} tensors, safe allowlisted pickle)",
+            }
+        }
+        if zip_is_npz(zip) {
+            let arch = heme.NpzArchive.decode_from_source_with_limits(mut src, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            return VerifyReport {
+                format: .Npz,
+                tensor_count: arch.len(),
+                file_bytes: total_len,
+                detail: "NumPy .npz archive verified (${arch.len()} arrays)",
+            }
+        }
+        fail Error.UnknownFormat("ZIP archive '$path' is neither a PyTorch checkpoint nor a NumPy .npz")
+    }
+
+    if looks_like_safetensors_head(head.view_of(), total_len) {
+        let src = mapped.as_source()
+        let hdr = heme.SafeTensorsRawHeader.parse_from_source_with_limits(mut src, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        if is_heme_checkpoint_raw_header(hdr) {
+            return verify_checkpoint_header_streaming(hdr, mut src, total_len)?
+        }
+        return VerifyReport {
+            format: .SafeTensors,
+            tensor_count: hdr.len(),
+            file_bytes: total_len,
+            detail: "SafeTensors v1 header (${hdr.header_len} B), ${hdr.len()} contiguous tensor spans, and ${hdr.payload_bytes} B payload verified",
+        }
+    }
+
+    if std.text.ends_with(path, ".index.json") || looks_like_json_object(head.view_of()) {
+        let json_bytes = mapped.as_bytes().to_vec()
+        return verify_sharded_safetensors_index(path, json_bytes.view_of())?
+    }
+
+    verify_onnx_bytes(mapped.as_bytes())?
 }
 
 priv fn infer_target_format(out_path: str, explicit: Option<str>) -> str fails { Error } {
     if explicit is .Some(fmt) {
-        if fmt == "safetensors" || fmt == "checkpoint" || fmt == "gguf" || fmt == "json" {
+        if fmt == "safetensors" || fmt == "checkpoint" || fmt == "gguf"
+            || fmt == "npz" || fmt == "pytorch" || fmt == "json" {
             return fmt.clone()
         }
         fail Error.InvalidConversion(
-            "unsupported --to format '$fmt' (expected safetensors, checkpoint, gguf, or json)",
+            "unsupported --to format '$fmt' (expected safetensors, checkpoint, gguf, npz, pytorch, or json)",
         )
     }
     if std.text.ends_with(out_path, ".json") { return "json" }
     if std.text.ends_with(out_path, ".gguf") { return "gguf" }
+    if std.text.ends_with(out_path, ".npz") { return "npz" }
+    if std.text.ends_with(out_path, ".pt") || std.text.ends_with(out_path, ".pth") {
+        return "pytorch"
+    }
     if std.text.ends_with(out_path, ".ckpt") || std.text.ends_with(out_path, ".heme") {
         return "checkpoint"
     }
     if std.text.ends_with(out_path, ".safetensors") { return "safetensors" }
     fail Error.InvalidConversion(
-        "could not infer output format from '$out_path'; pass --to safetensors|checkpoint|gguf|json",
+        "could not infer output format from '$out_path'; pass --to safetensors|checkpoint|gguf|npz|pytorch|json",
     )
 }
 
-priv fn decode_to_state_dict(bytes: [u8], weights_only: bool) -> heme.StateDict fails { Error } {
-    if is_gguf_magic(bytes) {
-        let gg = heme.GgufFile.decode(bytes) catch { e => fail Error.Heme(e) }
-        return gg.to_state_dict() catch { e => fail Error.Heme(e) }
+priv fn parse_gguf_quant(quant_opt: Option<str>) -> heme.GgufTensorType fails { Error } {
+    let .Some(q) = quant_opt else { return .F32 }
+    match q {
+        "f32" | "F32" => .F32
+        "f16" | "F16" => .F16
+        "bf16" | "BF16" => .BF16
+        "q4_0" | "Q4_0" => .Q4_0
+        "q8_0" | "Q8_0" => .Q8_0
+        _ => fail Error.InvalidArgument(
+            "unsupported --quant '$q' for GGUF (expected f32, f16, bf16, q4_0, or q8_0)",
+        )
     }
-    if looks_like_safetensors(bytes) {
-        let st = heme.SafeTensorsFile.decode(bytes) catch { e => fail Error.Heme(e) }
-        if !weights_only { return st.tensors }
-        let filtered = heme.StateDict.new()
-        for name in st.tensors.names() {
-            if std.text.starts_with(name, "optimizer.") { continue }
-            if st.tensors.get(name) is .Some(tt) {
-                filtered.insert(name, move tt.to_owned())
+}
+
+priv fn parse_st_dtype(quant_opt: Option<str>) -> Option<heme.DType> fails { Error } {
+    let .Some(q) = quant_opt else { return .None }
+    match q {
+        "f32" | "F32" => .Some(.F32)
+        "f16" | "F16" => .Some(.F16)
+        "bf16" | "BF16" => .Some(.BF16)
+        "f8_e4m3" | "F8_E4M3" => .Some(.F8E4M3)
+        "f8_e5m2" | "F8_E5M2" => .Some(.F8E5M2)
+        _ => fail Error.InvalidArgument(
+            "unsupported --quant '$q' for floating-point target (use `heme quantize` for NF4/W8A8/Q4_0/Q8_0)",
+        )
+    }
+}
+
+priv fn filter_state_dict(move state: heme.StateDict, weights_only: bool) -> heme.StateDict {
+    if !weights_only { return state }
+    let filtered = heme.StateDict.new()
+    for name in state.names() {
+        if std.text.starts_with(name, "optimizer.") { continue }
+        if state.get(name) is .Some(tt) {
+            filtered.insert(name, move tt.to_owned())
+        }
+    }
+    filtered
+}
+
+/// Decodes model weights from bytes in SafeTensors, Heme checkpoint, GGUF, ONNX, PyTorch,
+/// `.npy`, or `.npz` format into a `heme.StateDict`.
+pub fn decode_to_state_dict_with_from(
+    bytes: [u8],
+    from_fmt: Option<str>,
+    weights_only: bool,
+) -> heme.StateDict fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let explicit = from_fmt ?? "auto"
+
+    if explicit == "gguf" || (explicit == "auto" && is_gguf_magic(bytes)) {
+        let gg = heme.GgufFile.decode_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        let sd = gg.to_state_dict() catch { e => fail Error.Heme(e) }
+        return filter_state_dict(move sd, weights_only)
+    }
+    if explicit == "npy" || (explicit == "auto" && is_npy_magic(bytes)) {
+        let arr = heme.NpyArray.decode_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        let sd = heme.StateDict.new()
+        sd.insert("array", arr.to_typed() catch { e => fail Error.Heme(e) })
+        return sd
+    }
+    if explicit == "pytorch" || explicit == "npz" || (explicit == "auto" && is_zip_magic(bytes)) {
+        let zip = heme.ZipIndex.parse_with_limits(bytes, lim) catch { e => fail Error.Heme(e) }
+        if explicit == "pytorch" || (explicit == "auto" && zip_is_pytorch(zip)) {
+            let ckpt = heme.PyTorchCheckpoint.decode_with_limits(bytes, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            let sd = ckpt.to_state_dict() catch { e => fail Error.Heme(e) }
+            return filter_state_dict(move sd, weights_only)
+        }
+        if explicit == "npz" || (explicit == "auto" && zip_is_npz(zip)) {
+            let arch = heme.NpzArchive.decode_with_limits(bytes, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            let sd = arch.to_state_dict() catch { e => fail Error.Heme(e) }
+            return filter_state_dict(move sd, weights_only)
+        }
+    }
+    if explicit == "safetensors" || explicit == "checkpoint"
+        || (explicit == "auto" && looks_like_safetensors(bytes)) {
+        let st = heme.SafeTensorsRawFile.decode_with_limits(bytes, lim) catch {
+            e => fail Error.Heme(e)
+        }
+        let sd = st.to_state_dict() catch { e => fail Error.Heme(e) }
+        return filter_state_dict(move sd, weights_only)
+    }
+    if explicit == "onnx" || explicit == "auto" {
+        let sd = extract_onnx_state_dict(bytes) catch {
+            _ => fail Error.InvalidConversion(
+                "could not decode weights as SafeTensors, checkpoint, GGUF, ONNX, PyTorch, or NumPy",
+            )
+        }
+        return filter_state_dict(move sd, weights_only)
+    }
+    fail Error.InvalidConversion("unsupported --from format '$explicit'")
+}
+
+priv fn decode_file_to_state_dict(
+    in_path: str,
+    from_fmt: Option<str>,
+    weights_only: bool,
+) -> heme.StateDict needs { std.sys.Fs } fails { Error } {
+    let lim = heme.IoParserLimits.default()
+    let mapped = MappedFile.open(in_path)?
+    defer MappedFile.close(move mapped)
+    let total_len = mapped.file_len()
+    let head = mapped.as_bytes()[0..std.num.min(total_len, 64)].to_vec()
+
+    // Handle sharded SafeTensors index.json input.
+    if std.text.ends_with(in_path, ".index.json") || looks_like_json_object(head.view_of()) {
+        let json_bytes = mapped.as_bytes().to_vec()
+        let idx = heme.SafeTensorsIndex.parse_with_limits(json_bytes.view_of(), lim) catch {
+            e => fail Error.Heme(e)
+        }
+        let dir = path_dirname(in_path)
+        let sd = heme.StateDict.new()
+        for sname in idx.shards() {
+            let spath = path_join(dir, sname)
+            let sm = MappedFile.open(spath)?
+            defer MappedFile.close(move sm)
+            let ssrc = sm.as_source()
+            let hdr = heme.SafeTensorsRawHeader.parse_from_source_with_limits(mut ssrc, lim) catch {
+                e => fail Error.Heme(e)
+            }
+            for tname in idx.tensors_in_shard(sname) {
+                let rt = hdr.read_raw_tensor_from_source(mut ssrc, tname) catch {
+                    e => fail Error.Heme(e)
+                }
+                sd.insert(tname, rt.to_typed() catch { e => fail Error.Heme(e) })
             }
         }
-        return filtered
+        return filter_state_dict(move sd, weights_only)
     }
-    fail Error.InvalidConversion(
-        "tensor conversion supports SafeTensors, Heme checkpoint, and GGUF inputs (use --to json for ONNX summaries)",
-    )
+
+    decode_to_state_dict_with_from(mapped.as_bytes(), from_fmt, weights_only)?
 }
 
 priv fn encode_heme_checkpoint_from_state(state: heme.StateDict) -> Vec<u8> fails { Error } {
@@ -573,12 +1347,49 @@ priv fn encode_heme_checkpoint_from_state(state: heme.StateDict) -> Vec<u8> fail
     out
 }
 
+priv fn cast_state_dict_if_needed(
+    move state: heme.StateDict,
+    target_dt: Option<heme.DType>,
+) -> heme.StateDict fails { Error } {
+    let .Some(dt) = target_dt else { return state }
+    let out = heme.StateDict.new()
+    for name in state.names() {
+        let t = state.tensor(name) catch { e => fail Error.Heme(e) }
+        out.insert(name, heme.TypedTensor.from_tensor(t, dt))
+    }
+    out
+}
+
+priv fn build_gguf_from_state(
+    state: heme.StateDict,
+    quant_opt: Option<str>,
+) -> heme.GgufFile fails { Error } {
+    let qtype = parse_gguf_quant(quant_opt)?
+    let gg = heme.GgufFile.new()
+    gg.set_metadata("general.architecture", .String("heme"))
+    gg.set_metadata("heme.converted_by", .String("heme-$HEME_VERSION"))
+    let blk = qtype.block_elements()
+    for name in state.names() {
+        let t = state.tensor(name) catch { e => fail Error.Heme(e) }
+        // Block-quantized GGUF formats (Q4_0, Q8_0) require element count divisible by block_elements;
+        // fallback 1D/tiny norm/bias tensors cleanly to F32 when not divisible by 32.
+        let use_type: heme.GgufTensorType = if blk > 1 && (t.numel() == 0 || t.numel() % blk != 0) {
+            .F32
+        } else {
+            qtype
+        }
+        let gt = heme.GgufTensor.from_tensor(t, use_type) catch { e => fail Error.Heme(e) }
+        gg.add_tensor(name, move gt)
+    }
+    gg
+}
+
 /// Converts model bytes from `input_bytes` into `target_fmt` (`"safetensors"`, `"checkpoint"`,
-/// `"gguf"`, or `"json"`). When `weights_only` is true, `optimizer.*` tensors are omitted.
-pub fn convert_bytes(
+/// `"gguf"`, `"npz"`, `"pytorch"`, or `"json"`).
+pub fn convert_bytes_with_options(
     input_bytes: [u8],
     target_fmt: str,
-    weights_only: bool,
+    options: ConvertOptions,
 ) -> Vec<u8> fails { Error } {
     if target_fmt == "json" {
         let summary = inspect_bytes(input_bytes)?
@@ -587,9 +1398,12 @@ pub fn convert_bytes(
         out.push_byte(10u8)
         return out
     }
-    let state = decode_to_state_dict(input_bytes, weights_only)?
+    let state = decode_to_state_dict_with_from(
+        input_bytes, options.from_format, options.weights_only,
+    )?
     if target_fmt == "safetensors" {
-        let st = heme.SafeTensorsFile.from_state_dict(move state)
+        let casted = cast_state_dict_if_needed(move state, parse_st_dtype(options.quant)?)?
+        let st = heme.SafeTensorsFile.from_state_dict(move casted)
         st.insert_metadata("converted_by", "heme-$HEME_VERSION")
         return st.encode() catch { e => fail Error.Heme(e) }
     }
@@ -597,40 +1411,216 @@ pub fn convert_bytes(
         return encode_heme_checkpoint_from_state(state)?
     }
     if target_fmt == "gguf" {
-        let gg = heme.GgufFile.new()
-        gg.set_metadata("general.architecture", .String("heme"))
-        gg.set_metadata("heme.converted_by", .String("heme-$HEME_VERSION"))
-        for name in state.names() {
-            let t = state.tensor(name) catch { e => fail Error.Heme(e) }
-            let gt = heme.GgufTensor.from_tensor(t, .F32) catch { e => fail Error.Heme(e) }
-            gg.add_tensor(name, move gt)
-        }
+        let gg = build_gguf_from_state(state, options.quant)?
         return gg.encode() catch { e => fail Error.Heme(e) }
+    }
+    if target_fmt == "npz" {
+        let casted = cast_state_dict_if_needed(move state, parse_st_dtype(options.quant)?)?
+        let arch = heme.NpzArchive.from_state_dict(casted)
+        return arch.encode() catch { e => fail Error.Heme(e) }
+    }
+    if target_fmt == "pytorch" {
+        let casted = cast_state_dict_if_needed(move state, parse_st_dtype(options.quant)?)?
+        let ckpt = heme.PyTorchCheckpoint.from_state_dict(casted)
+        return ckpt.encode() catch { e => fail Error.Heme(e) }
     }
     fail Error.InvalidConversion("unsupported target format '$target_fmt'")
 }
 
-/// Reads `in_path`, converts to `out_path` (inferring target format unless `to_format` is set),
-/// writes the converted artifact via `std.sys.Fs`, and returns a summary line.
+/// Legacy signature preserved for compatibility with existing callers.
+pub fn convert_bytes(
+    input_bytes: [u8],
+    target_fmt: str,
+    weights_only: bool,
+) -> Vec<u8> fails { Error } {
+    convert_bytes_with_options(
+        input_bytes,
+        target_fmt,
+        ConvertOptions { weights_only },
+    )?
+}
+
+priv fn write_sharded_safetensors(
+    move state: heme.StateDict,
+    out_path: str,
+    max_shard_bytes: u64,
+    quant_opt: Option<str>,
+) -> str needs { std.sys.Fs } fails { Error } {
+    if max_shard_bytes == 0 {
+        fail Error.InvalidArgument("--shard-size must be greater than 0")
+    }
+    let casted = cast_state_dict_if_needed(move state, parse_st_dtype(quant_opt)?)?
+    let names = casted.names()
+    let groups: Vec<Vec<str>> = []
+    let cur_group: Vec<str> = []
+    let cur_bytes: u64 = 0
+    let total_payload_bytes: u64 = 0
+
+    for name in names {
+        let t_bytes: u64 = match casted.get(name) {
+            .Some(tt) => tt.bytes().len()
+            .None => 0
+        }
+        total_payload_bytes += t_bytes
+        if !cur_group.is_empty() && cur_bytes + t_bytes > max_shard_bytes {
+            groups.push(move cur_group)
+            cur_group = []
+            cur_bytes = 0
+        }
+        cur_group.push(name.clone())
+        cur_bytes += t_bytes
+    }
+    if !cur_group.is_empty() { groups.push(move cur_group) }
+    if groups.is_empty() { groups.push([]) }
+
+    let dir = path_dirname(out_path)
+    let base = path_basename(out_path)
+    let stem = strip_str_suffix(
+        strip_str_suffix(base, ".safetensors.index.json"),
+        ".safetensors",
+    )
+    let n_shards = groups.len()
+    let idx = heme.SafeTensorsIndex.new()
+    idx.total_size = .Some(total_payload_bytes)
+    idx.metadata.push(("converted_by", "heme-$HEME_VERSION"))
+
+    let total_written: u64 = 0
+    for s in 0..n_shards {
+        let shard_leaf = "${stem}-${format_shard_num_5(s + 1)}-of-${format_shard_num_5(n_shards)}.safetensors"
+        let shard_path = path_join(dir, shard_leaf)
+        let st = heme.SafeTensorsFile.new()
+        st.insert_metadata("converted_by", "heme-$HEME_VERSION")
+        for tname in groups[s] {
+            if casted.get(tname) is .Some(tt) {
+                st.insert(tname, tt.to_owned())
+                idx.insert(tname, shard_leaf) catch { e => fail Error.Heme(e) }
+            }
+        }
+        let encoded = st.encode() catch { e => fail Error.Heme(e) }
+        total_written += encoded.len()
+        std.sys.Fs.write(shard_path, encoded) catch {
+            e => fail Error.Io("could not write shard '$shard_path': $e")
+        }
+    }
+
+    let index_path = if std.text.ends_with(out_path, ".index.json") {
+        out_path.clone()
+    } else {
+        path_join(dir, "${stem}.safetensors.index.json")
+    }
+    let idx_json = idx.encode_json()
+    std.sys.Fs.write(index_path, std.bytes.of_str(idx_json)) catch {
+        e => fail Error.Io("could not write index '$index_path': $e")
+    }
+    "Converted into $n_shards SafeTensors shards ($total_written bytes) + index $index_path"
+}
+
+priv fn write_split_gguf(
+    state: heme.StateDict,
+    out_path: str,
+    max_shard_bytes: u64,
+    quant_opt: Option<str>,
+) -> str needs { std.sys.Fs } fails { Error } {
+    if max_shard_bytes == 0 {
+        fail Error.InvalidArgument("--shard-size must be greater than 0")
+    }
+    let gg = build_gguf_from_state(state, quant_opt)?
+    let shards = heme.gguf_split_file(gg, max_shard_bytes) catch { e => fail Error.Heme(e) }
+    let dir = path_dirname(out_path)
+    let stem = strip_str_suffix(path_basename(out_path), ".gguf")
+    let n_shards = shards.len()
+    let total_written: u64 = 0
+    for i in 0..n_shards {
+        let leaf = "${stem}-${format_shard_num_5(i + 1)}-of-${format_shard_num_5(n_shards)}.gguf"
+        let spath = path_join(dir, leaf)
+        let bytes = shards[i].encode() catch { e => fail Error.Heme(e) }
+        total_written += bytes.len()
+        std.sys.Fs.write(spath, bytes) catch {
+            e => fail Error.Io("could not write GGUF shard '$spath': $e")
+        }
+    }
+    "Converted into $n_shards split GGUF shards ($total_written bytes) under $dir"
+}
+
+/// Converts `in_path` to `out_path` with full `ConvertOptions` (format, `--quant`, `--shard-size`,
+/// `--from`, `--weights-only`).
+pub fn convert_file_with_options(
+    in_path: str,
+    out_path: str,
+    options: ConvertOptions,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let target = infer_target_format(out_path, options.to_format)?
+    if target == "json" {
+        let summary = inspect_file(in_path)?
+        let out = std.bytes.of_str(format_summary_json(summary))
+        out.push_byte(10u8)
+        let out_len = out.len()
+        std.sys.Fs.write(out_path, out) catch {
+            e => fail Error.Io("could not write '$out_path': $e")
+        }
+        return "Converted $in_path -> $out_path (json, $out_len bytes)"
+    }
+
+    let state = decode_file_to_state_dict(in_path, options.from_format, options.weights_only)?
+
+    if options.shard_size is .Some(sz) {
+        if target == "safetensors" {
+            return write_sharded_safetensors(move state, out_path, sz, options.quant)?
+        }
+        if target == "gguf" {
+            return write_split_gguf(state, out_path, sz, options.quant)?
+        }
+    }
+
+    let converted: Vec<u8> = if target == "safetensors" {
+        let casted = cast_state_dict_if_needed(move state, parse_st_dtype(options.quant)?)?
+        let st = heme.SafeTensorsFile.from_state_dict(move casted)
+        st.insert_metadata("converted_by", "heme-$HEME_VERSION")
+        st.encode() catch { e => fail Error.Heme(e) }
+    } else if target == "checkpoint" {
+        encode_heme_checkpoint_from_state(state)?
+    } else if target == "gguf" {
+        let gg = build_gguf_from_state(state, options.quant)?
+        gg.encode() catch { e => fail Error.Heme(e) }
+    } else if target == "npz" {
+        let casted = cast_state_dict_if_needed(move state, parse_st_dtype(options.quant)?)?
+        let arch = heme.NpzArchive.from_state_dict(casted)
+        arch.encode() catch { e => fail Error.Heme(e) }
+    } else if target == "pytorch" {
+        let casted = cast_state_dict_if_needed(move state, parse_st_dtype(options.quant)?)?
+        let ckpt = heme.PyTorchCheckpoint.from_state_dict(casted)
+        ckpt.encode() catch { e => fail Error.Heme(e) }
+    } else {
+        fail Error.InvalidConversion("unsupported target format '$target'")
+    }
+
+    let out_len = converted.len()
+    std.sys.Fs.write(out_path, converted) catch {
+        e => fail Error.Io("could not write '$out_path': $e")
+    }
+    let quant_note = match options.quant {
+        .Some(q) => ", quant=$q"
+        .None => ""
+    }
+    "Converted $in_path -> $out_path ($target$quant_note, $out_len bytes)"
+}
+
+/// Legacy signature preserved for compatibility with callers without quant/sharding options.
 pub fn convert_file(
     in_path: str,
     out_path: str,
     to_format: Option<str>,
     weights_only: bool,
 ) -> str needs { std.sys.Fs } fails { Error } {
-    let target = infer_target_format(out_path, to_format)?
-    let input_bytes = std.sys.Fs.read(in_path) catch {
-        e => fail Error.Io("could not read '$in_path': $e")
-    }
-    let converted = convert_bytes(input_bytes, target, weights_only)?
-    let out_len = converted.len()
-    std.sys.Fs.write(out_path, converted) catch {
-        e => fail Error.Io("could not write '$out_path': $e")
-    }
-    "Converted $in_path -> $out_path ($target, $out_len bytes)"
+    convert_file_with_options(
+        in_path,
+        out_path,
+        ConvertOptions { to_format: to_format.clone(), weights_only },
+    )?
 }
 
-/// Runs the built-in two-layer XOR Adam training demo for `steps` iterations with learning rate `lr`.
+/// Runs the built-in two-layer XOR Adam training demo for `steps` iterations with learning rate `lr`
+/// on CPU.
 pub fn run_demo(steps: u64, lr: f32) -> DemoReport fails { Error } {
     if steps == 0 {
         fail Error.InvalidArgument("--steps must be greater than 0")
@@ -674,15 +1664,88 @@ pub fn run_demo(steps: u64, lr: f32) -> DemoReport fails { Error } {
     DemoReport { steps, initial_loss, final_loss, predicted, transcript }
 }
 
+priv fn run_demo_backend_inner(
+    steps: u64,
+    lr: f32,
+    backend_path: str,
+    device: i32,
+) -> DemoReport needs { heme.cuda.Native } fails { heme.cuda.Error, heme.Error } {
+    let g = heme.Graph.new()
+    let x = g.constant(heme.Tensor.new([4, 2], [
+        0.0, 0.0,
+        0.0, 1.0,
+        1.0, 0.0,
+        1.0, 1.0,
+    ])?)
+    let y = g.constant(heme.Tensor.one_hot([0, 1, 1, 0], 2)?)
+    let rng = std.rand.seeded(7)
+    let hidden = heme.Linear.new(mut g, 2, 8, mut rng)?
+    let output = heme.Linear.new(mut g, 8, 2, mut rng)?
+    let model = heme.Sequential { layers: [.Linear(hidden), .Tanh, .Linear(output)] }
+    let logits = model.forward(mut g, x)?
+    let loss_node = g.cross_entropy(logits, y)?
+    g.minimize(loss_node, .Adam { lr })?
+
+    let sess = heme.cuda.Session.open(g, backend_path, device)?
+    defer heme.cuda.Session.close(move sess)
+
+    let interval = if steps >= 4 { steps / 4 } else { 1 }
+    let transcript = "Heme $HEME_VERSION XOR demo (2->8->2 MLP, Adam lr=$lr, $steps steps, backend=$backend_path device=$device)\n"
+    let initial_loss: f32 = 0.0
+    for step in 0..steps {
+        let cur = sess.train_step()?
+        if step == 0 { initial_loss = cur }
+        if step % interval == 0 {
+            transcript.push("  step $step\tloss $cur\n")
+        }
+    }
+    sess.forward()?
+    let loss_t = sess.read(loss_node)?
+    let final_loss = loss_t.item()?
+    let logits_t = sess.read(logits)?
+    let predicted = logits_t.argmax()?
+    transcript.push("  step $steps\tloss $final_loss\n")
+    transcript.push("  predicted: $predicted (target: [0, 1, 1, 0])\n")
+    DemoReport { steps, initial_loss, final_loss, predicted, transcript }
+}
+
+/// Runs the built-in XOR Adam training demo on a native ABI v4 HAL backend (`--backend PATH`).
+pub fn run_demo_backend(
+    steps: u64,
+    lr: f32,
+    backend_path: str,
+    device: i32,
+) -> DemoReport needs { heme.cuda.Native } fails { Error } {
+    if steps == 0 {
+        fail Error.InvalidArgument("--steps must be greater than 0")
+    }
+    if !lr.is_finite() || lr <= 0.0 {
+        fail Error.InvalidArgument("--lr must be finite and greater than 0")
+    }
+    run_demo_backend_inner(steps, lr, backend_path, device) catch {
+        heme.cuda.Error.Load => fail Error.Cuda(.Load)
+        heme.cuda.Error.IncompatibleBackend => fail Error.Cuda(.IncompatibleBackend)
+        heme.cuda.Error.NoDevice => fail Error.Cuda(.NoDevice)
+        heme.cuda.Error.Allocation => fail Error.Cuda(.Allocation)
+        heme.cuda.Error.InvalidPlan => fail Error.Cuda(.InvalidPlan)
+        heme.cuda.Error.NonFinite => fail Error.Cuda(.NonFinite)
+        heme.cuda.Error.Blas => fail Error.Cuda(.Blas)
+        heme.cuda.Error.Unsupported => fail Error.Cuda(.Unsupported)
+        heme.cuda.Error.Runtime(code) => fail Error.Cuda(.Runtime(code))
+        heme.cuda.Error.RankLimit(r) => fail Error.Cuda(.RankLimit(r))
+        e => fail Error.Heme(e)
+    }
+}
+
 /// Formats Heme version, package capability boundaries, and supported model formats.
 pub fn format_info() -> str {
     let out = "Heme $HEME_VERSION\n"
     out.push("Packages:\n")
     out.push("  heme $HEME_VERSION       caps: [] (pure Blood, zero FFI, zero unsafe)\n")
-    out.push("  heme.cuda $HEME_VERSION  caps: [] + opt-in ffi (ABI v4 HAL: CUDA, Metal, ROCm, Vulkan, Reference)\n")
-    out.push("  heme.cli $HEME_VERSION   caps: [.Stdio, .Fs, .Env]\n")
+    out.push("  heme.cuda $HEME_VERSION  caps: [] + opt-in ffi (ABI v4 HAL: CUDA, Metal, ROCm, Vulkan, OpenCL, WebGPU, CPU, Reference)\n")
+    out.push("  heme.cli $HEME_VERSION   caps: [.Stdio, .Fs, .Env, .Net, .Process, .Clock]\n")
     out.push("Formats:\n")
-    out.push("  SafeTensors v1, Heme Checkpoint (SafeTensors + CRC32), GGUF v3, ONNX ModelProto\n")
+    out.push("  SafeTensors v1 (single & sharded index.json), Heme Checkpoint (CRC32), GGUF v3 (single & split), ONNX ModelProto, PyTorch (.pt/.pth), NumPy (.npy/.npz)\n")
     out
 }
 

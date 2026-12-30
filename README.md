@@ -31,9 +31,10 @@ eager tensors (and define-by-run `Tape` / `GpuTape` autograd) for interactive
 calculations, or record a `Graph` once and reuse it for zero-allocation
 inference, reverse- and forward-mode differentiation, training, and model
 export. The same graph runs on single- or multi-threaded CPU or through Heme's
-pluggable **ABI v4** GPU HAL — NVIDIA CUDA
+pluggable **ABI v4** HAL — NVIDIA CUDA
 ([verified on Tesla T4, L4 and A100 GPUs](#cuda-verification-and-benchmarks)),
-Apple Metal + MPS, AMD ROCm (HIP + rocBLAS), and Vulkan 1.1+ compute.
+Apple Metal + MPS, AMD ROCm (HIP + rocBLAS), Vulkan 1.1+ compute, OpenCL 1.2+,
+WebGPU, and a multi-threaded SIMD CPU HAL.
 
 ## Try it in 5 minutes
 
@@ -69,14 +70,37 @@ predicted [0, 1, 1, 0]
 | [Stream SafeTensors, GGUF, and CSV files out of core](examples/streaming_io.blood) | `blood run demo.streaming_io.main` |
 | [Train XOR on an NVIDIA GPU](examples/cuda.blood) | `make cuda && blood run demo.cuda.main` |
 
-### CLI & standalone starter
+### CLI, foreign bindings & standalone starter
 
 - **Command-line tool (`apps/heme/`)**: Build the `heme` CLI from the workspace
-  (`make cli` → `build/heme`) to inspect SafeTensors/GGUF/ONNX/Heme checkpoints
-  (`inspect`), verify CRC32 & header integrity (`verify`), convert between Heme
-  checkpoints, SafeTensors, GGUF, and JSON summaries (`convert`), run the
-  built-in XOR training demo (`demo`), or print package and HAL device info
-  (`info`).
+  (`make cli` → `build/heme`) with 15 subcommands:
+  - **Model & format tools** (out-of-core OS `mmap` / streaming `ByteRangeSource`,
+    sharded SafeTensors `index.json`, and split GGUF support): `inspect`, `verify`
+    (CRC32 checkpoints, SafeTensors, GGUF, real `heme.import_onnx` ONNX graph
+    validation, PyTorch `.pt`/`.pth`, NumPy `.npy`/`.npz`), `convert` (with
+    `--from`, `--to`, `--quant <f32|f16|bf16|q4_0|q8_0>`, `--shard-size`, and
+    ONNX/PyTorch/NPZ extraction), and `quantize` (`Q4_0`, `Q8_0`, `NF4`, `W8A8`,
+    `F16`, `BF16` to GGUF or SafeTensors).
+  - **LLM inference, chat & serving**: `run` / `generate` (GGUF & SafeTensors
+    Llama/GPT-2, `--quantized`, `--backend PATH`, `--json-schema` & `--grammar`
+    GBNF constrained decoding), `chat` (`ChatTemplate` single-turn & REPL), and
+    `serve` (OpenAI-compatible HTTP/1.1 + SSE streaming server for
+    `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` backed
+    by `LlmEngine` + `ContinuousBatchScheduler`).
+  - **Training, diagnostics & Hub**: `train` / `eval` (CSV, JSONL, Parquet,
+    JSON configs, checkpoint save/resume, optional `--backend`), `bench`,
+    `doctor` (toolchain & HAL library auto-discovery + device probing),
+    `download` (HuggingFace Hub client + SHA-256 verified local cache), `demo`
+    (with optional `--backend`), and `info`.
+- **Embeddable C11 & Python bindings (`bindings/c/`, `bindings/python/`)**:
+  Load any Heme ABI v4.1 HAL shared library from C/C++/Rust/Go (`libheme_c` via
+  `make c-bindings` or `CMakeLists.txt`) or Python (`heme` package with NumPy
+  interop, full DLPack v1.0 `__dlpack__`/`from_dlpack`, eager ops, sessions,
+  streams/events, and IPC handles via `make test-python`).
+- **Cross-platform CMake & fuzzing (`CMakeLists.txt`, `fuzz/`)**: Build native
+  HAL libraries and `heme_c` on Windows (MSVC/ClangCL `.dll`), Linux, and macOS
+  with CMake, and exercise all 16 pure-Blood binary parsers plus the ABI v4.1
+  C++ boundary with `make test-fuzz` (see [fuzz/README.md](fuzz/README.md)).
 - **Standalone starter (`examples/starter/`)**: Copy-pasteable external Blood
   project outside the workspace manifest showing how to depend on
   `github:Cameron-Lyons/heme@v0.2.0`.
@@ -204,14 +228,16 @@ flowchart LR
         IO["heme/io<br/>SafeTensors · GGUF v3 · ONNX 18"]
     end
 
-    subgraph hal["Optional GPU HAL — heme.cuda (allow_ffi: true)"]
+    subgraph hal["Optional GPU & Native HAL — heme.cuda (allow_ffi: true)"]
         S["cuda/ (ABI v4)<br/>Session · GpuTape · GpuTrainer<br/>DP · ZeRO/FSDP · TP · CP · PP"]
-        B["backends/ (libheme_*.so/.dylib)<br/>CUDA (156 kernels) · Metal (63)<br/>ROCm · Vulkan (11 SPIR-V) · Ref"]
+        B["backends/ (libheme_*.so/.dylib/.dll)<br/>CUDA · Metal · ROCm · Vulkan<br/>OpenCL · WebGPU · CPU · Ref"]
+        F["bindings/c & bindings/python<br/>libheme_c · NumPy · DLPack v1.0"]
     end
 
     T --> G --> N --> IO
     G -. "lower to HemeSpec" .-> S
     S <-->|"C ABI v4 (HEME_ABI == 4)"| B
+    F <-->|"C ABI v4"| B
 ```
 
 See the [Architecture map](docs/architecture.md),

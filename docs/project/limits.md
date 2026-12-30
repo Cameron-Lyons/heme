@@ -16,8 +16,8 @@ judge what is solid today and where you need extra caution.
 | Tier | Subsystems | Verification status | Caveats |
 | --- | --- | --- | --- |
 | **Tier 1 — Battle-tested** | Core `heme` CPU tensors, SIMD GEMM, `Graph` VJP/JVP/fusion/pooling, `Tape`, core NN layers & 21 losses, optimizers, SafeTensors v1, Heme CRC32 checkpoints, **NVIDIA CUDA (`sm_75`/`sm_80`/`sm_89`)** | Verified every commit in CI (release tests, 1,024–4,096-seed property tests, VM/guard/ASan/UBSan/TSan sanitizers, 0-alloc budgets, C++20 host kernel tests) plus real-GPU parity & 27,900-sample benchmarks on **Tesla T4, L4, and A100** | No NVIDIA GPU runner on GitHub-hosted CI; hardware CUDA runs are executed manually/periodically on real GPUs (`sm_90`/`sm_120` are compile- and zero-spill-verified via `ptxas`, not hardware-benchmarked yet) |
-| **Tier 2 — Build & host-conformance verified** | **Apple Metal + MPS** (`backends/metal`), **Vulkan 1.1+ compute** (`backends/vulkan`), host **ABI v4 reference backend**, `apps/heme` CLI | Metal compiles cleanly on `macos-arm64` CI with `-Werror`; Vulkan shaders compile via `glslc` and pass `vulkan-v4-test` + `demo.parity.main` when a Vulkan driver is available; ABI v4 contract & distributed logic are exercised against the 4-virtual-device reference backend in CI | Less real-hardware training mileage across diverse Apple Silicon / Intel / AMD / software Vulkan drivers than CUDA; performance tuning on Metal and Vulkan is newer than CUDA |
-| **Tier 3 — Newer / lightly hardware-verified** | **AMD ROCm** (`backends/rocm`), multi-node **NCCL / RCCL** collectives, distributed sessions (`Zero1`/`Zero2`, `FsdpSession`, `TensorParallelSession`, `RingAttentionSession`, `ExpertParallelMoeSession`, `PipelineSession`), pure-Blood **GGUF v3 / ONNX opset 18 / Parquet / Arrow IPC / TAR / PNG / WAV** codecs, advanced model wrappers (SSM/Diffusion/CLIP/RLHF) | Unit-tested in Blood and/or verified against the C++ host reference backend on CPU | ROCm and multi-node NCCL/RCCL have **not** been validated on multi-node AMD/NVIDIA production clusters in CI; format codecs cover Heme's supported op/dtype subsets rather than the full wild ecosystem of third-party files |
+| **Tier 2 — Build & host-conformance verified** | **Apple Metal + MPS** (`backends/metal`), **Vulkan 1.1+ compute** (`backends/vulkan`), **CPU HAL** (`backends/cpu`), **OpenCL 1.2+** (`backends/opencl`), **WebGPU** (`backends/webgpu`), host **ABI v4 reference backend**, `apps/heme` 15-command CLI & OpenAI HTTP/SSE server, `bindings/c/` C11 API & `bindings/python/` (NumPy + DLPack v1.0), Windows MSVC/CMake build | Metal compiles on `macos-arm64` CI with `-Werror`; Vulkan shaders compile via `glslc` and pass `vulkan-v4-test` + `demo.parity.main` when a Vulkan driver is available; CPU HAL, OpenCL, WebGPU, C/Python bindings, and Windows CMake/MSVC builds are verified in CI; ABI v4 contract & distributed logic are exercised against the 4-virtual-device reference backend in CI | Less real-hardware training mileage across diverse Apple Silicon / Intel / AMD / OpenCL / WebGPU drivers than CUDA; performance tuning on newer HALs lags CUDA |
+| **Tier 3 — Newer / lightly hardware-verified** | **AMD ROCm** (`backends/rocm`), multi-node **NCCL / RCCL** collectives, distributed sessions (`Zero1`/`Zero2`, `FsdpSession`, `TensorParallelSession`, `RingAttentionSession`, `ExpertParallelMoeSession`, `PipelineSession`), pure-Blood **GGUF v3 / ONNX opset 18 / PyTorch `.pt` / NumPy `.npy`/`.npz` / Parquet / Arrow IPC / TAR / image & audio** codecs, advanced model wrappers (SSM/Diffusion/CLIP/RLHF) | Unit-tested in Blood, cross-checked against the expanded Python stdlib oracle (`scripts/check_oracle.py`), and exercised by the 16-parser & ABI v4 fuzz harnesses (`fuzz/`, `make test-fuzz`) | ROCm and multi-node NCCL/RCCL have **not** been validated on multi-node AMD/NVIDIA production clusters in CI (a `workflow_dispatch` self-hosted `.github/workflows/gpu-hardware.yml` workflow is provided for hardware runners); format codecs cover Heme's supported op/dtype subsets rather than every third-party file in the wild |
 
 If you hit a numerical mismatch, driver quirk, or unsupported third-party model file in
 Tier 2 or Tier 3, please file an issue with a minimal reproducer rather than assuming it
@@ -78,25 +78,30 @@ Heme enforces a strict package-level trust split:
 Heme includes pure-Blood binary codecs and readers for:
 
 - **Model formats**: SafeTensors v1 (`SafeTensorsFile`, `SafeTensorsHeader`,
-  `SafeTensorsIndex`), GGUF v3 (all 22 GGML quantization types), ONNX opset 18
-  (pure-Blood Protobuf decoder/encoder), and Heme CRC32 checkpoints.
-- **Data & media formats**: Apache Parquet (including Snappy decompression), Apache
-  Arrow IPC streams/files, WebDataset TAR archives, PNG/BMP/PPM/PGM images, and WAV
-  audio.
+  `SafeTensorsIndex`), GGUF v3 (all 22 GGML quantization types + split GGUF),
+  ONNX opset 18 (pure-Blood Protobuf decoder/encoder), PyTorch `.pt`/`.pth`
+  (allowlisted non-executing pickle VM), NumPy `.npy`/`.npz`, and Heme CRC32
+  checkpoints.
+- **Data & media formats**: Apache Parquet (including Snappy decompression),
+  Apache Arrow IPC streams/files, WebDataset TAR archives, PNG/JPEG/WebP/GIF/
+  TIFF/BMP/PPM/PGM images, and WAV/FLAC/MP3 audio.
 
-While these parsers validate headers, bounds, tensor byte sizes, and CRC32 checksums
-where defined, **they have not been audited or continuously fuzzed against hostile
-untrusted inputs**:
+All 16 parsers expose explicit caller-configurable resource caps
+(`IoParserLimits` and `ParserLimits`) and are exercised by the deterministic
+mutation and bomb corpus in `fuzz/fuzz_parsers.blood` (alongside the C++
+`libFuzzer` harness `fuzz/fuzz_abi_v4.cpp` for the native HAL boundary).
+However, **they have not undergone an external third-party security audit or
+multi-day continuous OSS-Fuzz campaign**:
 
-- Decompressors (Snappy in Parquet, zlib/DEFLATE in PNG) and metadata tables can still
-  amplify memory usage on crafted files (decompression bombs or huge declared tensor
-  dimensions).
+- Always pass strict `IoParserLimits` / `ParserLimits` when decoding untrusted
+  network inputs to cap header sizes, decompressed output bytes, nesting depth,
+  and image pixel dimensions.
 - ONNX import supports Heme's mapped opset 18 operator subset; exotic ops, custom
   domains, or control-flow subgraphs from arbitrary external ONNX models may fail with
   an unsupported-operator error rather than executing silently.
-- Treat model checkpoints and training datasets as **trusted inputs**, or enforce
-  explicit file-size, memory, and sandbox limits outside the process before passing
-  bytes to Heme's decoders. See [`SECURITY.md`](https://github.com/Cameron-Lyons/heme/blob/main/SECURITY.md)
+- Treat untrusted model checkpoints and datasets defensively by combining Heme's
+  `IoParserLimits`/`ParserLimits` with OS-level process/memory sandboxing. See
+  [`SECURITY.md`](https://github.com/Cameron-Lyons/heme/blob/main/SECURITY.md)
   for vulnerability reporting scope.
 
 ## Pre-1.0 Blood toolchain & compatibility pin

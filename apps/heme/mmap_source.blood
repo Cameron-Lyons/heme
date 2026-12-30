@@ -1,0 +1,198 @@
+/// Reusable OS `mmap` / streaming `ByteRangeSource` and `IoByteSink` file adapters for `heme.cli`.
+/// Uses `std.sys.Fs.open` + `std.sys.Fs.mmap_ro_fd` so multi-GB checkpoints and GGUF/SafeTensors
+/// shards are demand-paged by the OS without buffering entire files in RAM (and works identically
+/// under `std.sys.MemFs` for deterministic tests).
+namespace heme.cli
+
+/// Owns a read-only OS memory mapping (`std.ReadMap`) opened via `std.sys.Fs`.
+/// Consume with `MappedFile.close(move f)` (e.g. via `defer`).
+pub linear struct MappedFile {
+    priv map: std.ReadMap
+}
+
+/// Opens `path` read-only via `std.sys.Fs` and maps it for out-of-core byte-range reads.
+pub fn MappedFile.open(path: str) -> MappedFile needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => fail Error.Io("could not open '$path': $e")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = std.sys.Fs.mmap_ro_fd(fd) catch {
+        e => fail Error.Io("could not map '$path': $e")
+    }
+    MappedFile { map }
+}
+
+/// Returns the total byte length of the mapped file.
+pub fn MappedFile.file_len(file: MappedFile) -> u64 { file.map.len() }
+
+/// Borrows the mapped file's read-only byte slice directly (zero-copy).
+pub fn MappedFile.as_bytes(file: MappedFile) -> [u8] from { file } { file.map.view_of() }
+
+/// Borrows a non-copying `MappedByteSource` view implementing `heme.ByteRangeSource`.
+pub fn MappedFile.as_source(file: MappedFile) -> MappedByteSource from { file } {
+    MappedByteSource {
+        map: file.map,
+        read_calls: 0,
+        total_bytes_read: 0,
+        max_request_len: 0,
+    }
+}
+
+/// Unmaps the underlying read-only file mapping cleanly.
+pub fn MappedFile.close(move file: MappedFile) {
+    let MappedFile { map } = move file
+    let unmapped = try {
+        map.close()?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !unmapped { return }
+}
+
+/// File-backed out-of-core `heme.ByteRangeSource` borrowing a read-only `std.ReadMap` so
+/// parsers read only requested headers or tensor spans without materializing multi-GB files.
+@derive(Copy)
+pub struct MappedByteSource {
+    priv map: view std.ReadMap
+    priv read_calls: u64
+    priv total_bytes_read: u64
+    priv max_request_len: u64
+}
+
+/// Returns the total byte length of the underlying mapped file.
+pub fn MappedByteSource.file_len(src: MappedByteSource) -> u64 { src.map.len() }
+
+/// Returns the number of `read_range` calls performed against this source.
+pub fn MappedByteSource.read_calls(src: MappedByteSource) -> u64 { src.read_calls }
+
+/// Returns the cumulative number of bytes copied out across all `read_range` calls.
+pub fn MappedByteSource.total_bytes_read(src: MappedByteSource) -> u64 { src.total_bytes_read }
+
+/// Returns the largest single byte-range request length observed by this source.
+priv fn MappedByteSource.max_request_len(src: MappedByteSource) -> u64 { src.max_request_len }
+
+impl heme.ByteRangeSource for MappedByteSource {
+    fn total_len(src: MappedByteSource) -> Option<u64> {
+        .Some(src.map.len())
+    }
+
+    fn read_range(mut src: MappedByteSource, offset: u64, len: u64) -> Vec<u8> fails { heme.Error } {
+        src.read_calls += 1
+        if len > src.max_request_len { src.max_request_len = len }
+        let total = src.map.len()
+        if offset >= total || len == 0 { return [] }
+        let take = std.num.min(len, total - offset)
+        src.total_bytes_read += take
+        src.map.view_of()[offset..offset + take].to_vec()
+    }
+}
+
+/// Streaming file writer that buffers bounded chunks (up to 1 MiB) and flushes directly to
+/// `std.sys.Fs.write_all` via an open file descriptor, implementing `heme.IoByteSink`.
+pub linear struct FileStreamSink {
+    priv fd: std.os.Fd
+    priv total_written: u64
+}
+
+/// Creates/truncates `path` for streaming writes.
+pub fn FileStreamSink.create(path: str) -> FileStreamSink needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch {
+        e => fail Error.Io("could not create '$path': $e")
+    }
+    FileStreamSink { fd, total_written: 0 }
+}
+
+/// Writes `bytes` directly to the open file descriptor.
+pub fn FileStreamSink.write_bytes(
+    mut sink: FileStreamSink,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { Error } {
+    if bytes.is_empty() { return }
+    std.sys.Fs.write_all(sink.fd, bytes) catch {
+        e => fail Error.Io("write failed: $e")
+    }
+    sink.total_written += bytes.len()
+}
+
+/// Returns total bytes written to `sink`.
+pub fn FileStreamSink.bytes_written(sink: FileStreamSink) -> u64 { sink.total_written }
+
+/// Closes the underlying file descriptor.
+pub fn FileStreamSink.close(move sink: FileStreamSink) needs { std.sys.Fs } fails { Error } {
+    let FileStreamSink { fd, .. } = move sink
+    std.sys.Fs.close(move fd) catch {
+        e => fail Error.Io("close failed: $e")
+    }
+}
+
+/// Quietly closes `sink` on error paths.
+pub fn FileStreamSink.close_quiet(move sink: FileStreamSink) needs { std.sys.Fs } {
+    let FileStreamSink { fd, .. } = move sink
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Path helpers operating purely on strings (POSIX & Windows separator aware).
+pub fn path_dirname(path: str) -> str {
+    let bs = std.bytes.of_str(path)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == 47u8 || bs[i] == 92u8 {
+            if i == 0 { return "/" }
+            return std.text.from_utf8_lossy(bs[0..i])
+        }
+    }
+    "."
+}
+
+/// Extracts the filename component of `path`.
+pub fn path_basename(path: str) -> str {
+    let bs = std.bytes.of_str(path)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == 47u8 || bs[i] == 92u8 {
+            return std.text.from_utf8_lossy(bs[i + 1..bs.len()])
+        }
+    }
+    path.clone()
+}
+
+/// Joins directory `dir` and child `leaf`.
+pub fn path_join(dir: str, leaf: str) -> str {
+    if dir.is_empty() || dir == "." { return leaf.clone() }
+    if std.text.ends_with(dir, "/") || std.text.ends_with(dir, "\\") {
+        return "$dir$leaf"
+    }
+    "$dir/$leaf"
+}
+
+/// Strips `suffix` from `s` if present.
+pub fn strip_str_suffix(s: str, suffix: str) -> str {
+    if std.text.ends_with(s, suffix) {
+        let bs = std.bytes.of_str(s)
+        let slen = std.bytes.of_str(suffix).len()
+        return std.text.from_utf8_lossy(bs[0..bs.len() - slen])
+    }
+    s.clone()
+}
+
+/// Reads a UTF-8 text file via `std.sys.Fs.read_text`, mapping both `IoError` and `Malformed`
+/// UTF-8 into `Error.Io`.
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed => fail Error.Io("file '$path' is not valid UTF-8")
+        e => fail Error.Io("could not read '$path': $e")
+    }
+}
+
+/// Formats `n` zero-padded to 5 digits (e.g. `1` -> `"00001"`), matching HuggingFace/GGUF shard naming.
+pub fn format_shard_num_5(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    let pad = if s.len() < 5 { 5 - s.len() } else { 0 }
+    for _ in 0..pad { out.push("0") }
+    out.push(s)
+    out
+}

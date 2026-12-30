@@ -8,13 +8,27 @@ CUDA_ARCHS ?= sm_75 sm_80 sm_89 sm_90 sm_120
 CUDA_FLAGS ?=
 USE_NCCL ?= 0
 USE_RCCL ?= 0
+USE_HIPBLASLT ?= 0
+USE_CBLAS ?= 0
+USE_WEBGPU_STATIC ?= 0
 HIPCC ?= $(shell command -v hipcc 2>/dev/null)
 ROCM_FLAGS ?=
 GLSLC ?= $(shell command -v glslc 2>/dev/null)
 VULKAN_FLAGS ?=
+CPU_FLAGS ?=
+OPENCL_FLAGS ?=
+WEBGPU_FLAGS ?=
 BLOOD_FLAGS ?=
+CC ?= cc
 CXX ?= c++
 PYTHON ?= python3
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S),Darwin)
+RT_LIB :=
+else
+RT_LIB := -lrt
+endif
 
 ifeq ($(USE_NCCL),1)
 NCCL_FLAGS := -DHEME_USE_NCCL
@@ -32,6 +46,30 @@ RCCL_FLAGS :=
 RCCL_LIBS :=
 endif
 
+ifeq ($(USE_HIPBLASLT),1)
+HIPBLASLT_FLAGS := -DHEME_USE_HIPBLASLT
+HIPBLASLT_LIBS := -lhipblaslt
+else
+HIPBLASLT_FLAGS :=
+HIPBLASLT_LIBS :=
+endif
+
+ifeq ($(USE_CBLAS),1)
+CBLAS_FLAGS := -DHEME_USE_CBLAS
+CBLAS_LIBS := -lcblas
+else
+CBLAS_FLAGS :=
+CBLAS_LIBS :=
+endif
+
+ifeq ($(USE_WEBGPU_STATIC),1)
+WEBGPU_LINK_FLAGS := -DHEME_WEBGPU_STATIC_LINK
+WEBGPU_LIBS := -lwgpu_native
+else
+WEBGPU_LINK_FLAGS :=
+WEBGPU_LIBS := -ldl
+endif
+
 ifeq ($(NVCC),$(CACHED_CUDA)/bin/nvcc)
 CUBLAS ?= -l:libcublas.so.13 -l:libcublasLt.so.13 -Xlinker -rpath -Xlinker $(CACHED_CUDA)/lib
 else
@@ -44,6 +82,9 @@ CUDA_BACKEND := backends/cuda
 METAL_BACKEND := backends/metal
 ROCM_BACKEND := backends/rocm
 VULKAN_BACKEND := backends/vulkan
+CPU_BACKEND := backends/cpu
+OPENCL_BACKEND := backends/opencl
+WEBGPU_BACKEND := backends/webgpu
 BACKEND_TESTS := backends/tests
 
 CORE_HEADERS := \
@@ -107,8 +148,9 @@ VULKAN_SHADERS := \
 	$(VULKAN_BACKEND)/shaders/optimizer.comp
 
 # --- Targets ---
-.PHONY: help test bench cli docs cuda cuda-toolkit metal rocm vulkan test-native test-kernels test-cuda \
-	test-metal test-rocm test-vulkan test-sanitizers check-hygiene check-lint check-budgets \
+.PHONY: help test bench cli docs cuda cuda-toolkit metal rocm vulkan cpu opencl webgpu \
+	c-bindings test-python test-fuzz test-native test-kernels test-cuda test-metal \
+	test-rocm test-vulkan test-cpu test-sanitizers check-hygiene check-lint check-budgets \
 	check-types check-scripts check-oracle check-cuda verify clean
 
 CLI_ENTRY := $(shell sed -nE 's/^[[:space:]]*entry:[[:space:]]*"([^"]+)"[[:space:]]*$$/\1/p' apps/heme/package.blood 2>/dev/null)
@@ -121,15 +163,22 @@ help:
 	@printf '  docs             Install and build the VitePress documentation site in docs/\n'
 	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s, USE_NCCL=%s)\n' '$(CUDA_ARCH)' '$(USE_NCCL)'
 	@printf '  cuda-toolkit     Install CUDA 13 compiler/cuBLAS wheels into %s\n' '$(CUDA_CACHE)'
-	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS)\n'
-	@printf '  rocm             Build build/libheme_rocm.so (AMD ROCm HIP + rocBLAS, USE_RCCL=%s)\n' '$(USE_RCCL)'
+	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS + IOSurface)\n'
+	@printf '  rocm             Build build/libheme_rocm.so (AMD ROCm HIP + rocBLAS, USE_RCCL=%s, USE_HIPBLASLT=%s)\n' '$(USE_RCCL)' '$(USE_HIPBLASLT)'
 	@printf '  vulkan           Build build/libheme_vulkan.so (Vulkan 1.1 compute)\n'
+	@printf '  cpu              Build build/libheme_cpu.so (multi-threaded SIMD CPU HAL, USE_CBLAS=%s)\n' '$(USE_CBLAS)'
+	@printf '  opencl           Build build/libheme_opencl.so (OpenCL 1.2+ HAL via dynamic ICD)\n'
+	@printf '  webgpu           Build build/libheme_webgpu.so (WebGPU HAL, USE_WEBGPU_STATIC=%s)\n' '$(USE_WEBGPU_STATIC)'
+	@printf '  c-bindings       Build build/libheme_c.so and run C11 bindings unit tests\n'
+	@printf '  test-python      Run Python bindings unittest suite (NumPy & DLPack v1.0)\n'
+	@printf '  test-fuzz        Run Blood binary-parser fuzz corpus and C++ ABI v4 fuzzer\n'
 	@printf '  test-native      Run host C++ reference parity and cuBLAS layout tests\n'
 	@printf '  test-kernels     Run synchronized C++20 host tests of CUDA kernel bodies\n'
 	@printf '  test-cuda        Build CUDA library and run GPU parity tests\n'
 	@printf '  test-metal       Build Metal library and run Apple GPU parity tests\n'
 	@printf '  test-rocm        Build ROCm library and run AMD GPU parity tests\n'
 	@printf '  test-vulkan      Build Vulkan library and run Vulkan GPU parity tests\n'
+	@printf '  test-cpu         Build CPU HAL library and run ABI v4 + CPU backend tests\n'
 	@printf '  test-sanitizers  Run Blood and native C/C++ sanitizer, guard and VM lanes\n'
 	@printf '  check-hygiene    Verify versions, ABI parity, Blood style, docs links and CI workflows\n'
 	@printf '  check-lint       Assert zero Blood lint errors, warnings and advice findings\n'
@@ -162,6 +211,12 @@ rocm: build/libheme_rocm.so
 
 vulkan: build/libheme_vulkan.so
 
+cpu: build/libheme_cpu.so
+
+opencl: build/libheme_opencl.so
+
+webgpu: build/libheme_webgpu.so
+
 cuda-toolkit:
 	uv pip install --target "$(CUDA_CACHE)" 'nvidia-cuda-nvcc>=13,<14' \
 		'nvidia-cuda-cccl>=13,<14' 'nvidia-cublas>=13,<14'
@@ -181,19 +236,58 @@ build/metal_kernels.inc: $(METAL_BACKEND)/kernels.metal scripts/embed_metal.py |
 
 build/libheme_metal.dylib: $(METAL_BACKEND)/backend.mm build/metal_kernels.inc $(CORE_HEADERS) | build
 	clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -shared -fPIC \
-		-I build $< -framework Metal -framework MetalPerformanceShaders -framework Foundation -o $@
+		-I build $< -framework Metal -framework MetalPerformanceShaders \
+		-framework Foundation -framework IOSurface -o $@
 
-build/libheme_rocm.so: $(ROCM_BACKEND)/backend.hip $(CORE_HEADERS) | build
+build/libheme_rocm.so: $(ROCM_BACKEND)/backend.hip $(wildcard $(ROCM_BACKEND)/v41_kernels.hpp $(ROCM_BACKEND)/v41_hipblaslt.hpp) $(CORE_HEADERS) | build
 	@test -n "$(HIPCC)" || { echo 'Install ROCm (hipcc + rocBLAS) first.'; exit 1; }
 	"$(HIPCC)" -std=c++17 -O3 -shared -fPIC -Wall -Wextra -Werror \
-		$(RCCL_FLAGS) $(ROCM_FLAGS) $< -lrocblas $(RCCL_LIBS) -o $@
+		$(RCCL_FLAGS) $(HIPBLASLT_FLAGS) $(ROCM_FLAGS) $< -lrocblas $(RCCL_LIBS) $(HIPBLASLT_LIBS) -o $@
 
 build/vulkan_shaders.inc: $(VULKAN_SHADERS) scripts/compile_vulkan.py | build
 	@test -n "$(GLSLC)" || { echo 'Install shaderc (glslc) to compile Vulkan SPIR-V shaders.'; exit 1; }
 	$(PYTHON) scripts/compile_vulkan.py $(VULKAN_BACKEND)/shaders $@ "$(GLSLC)"
 
-build/libheme_vulkan.so: $(VULKAN_BACKEND)/backend.cpp $(VULKAN_BACKEND)/vk_abi.h build/vulkan_shaders.inc $(CORE_HEADERS) | build
+build/libheme_vulkan.so: $(VULKAN_BACKEND)/backend.cpp $(VULKAN_BACKEND)/vk_abi.h $(wildcard $(VULKAN_BACKEND)/vk_ext_shaders.h) build/vulkan_shaders.inc $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC -I build $(VULKAN_FLAGS) $< -lvulkan -o $@
+
+build/libheme_cpu.so: $(CPU_BACKEND)/backend.cpp $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread -shared -fPIC \
+		$(CBLAS_FLAGS) $(CPU_FLAGS) $< -ldl $(RT_LIB) $(CBLAS_LIBS) -o $@
+
+build/libheme_opencl.so: $(OPENCL_BACKEND)/backend.cpp $(wildcard $(OPENCL_BACKEND)/kernels_embed.h) $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread -shared -fPIC \
+		$(OPENCL_FLAGS) $< -ldl -o $@
+
+build/libheme_webgpu.so: $(WEBGPU_BACKEND)/backend.cpp $(wildcard $(WEBGPU_BACKEND)/wgpu_abi.h $(WEBGPU_BACKEND)/shaders_embed.h) $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread -shared -fPIC \
+		$(WEBGPU_LINK_FLAGS) $(WEBGPU_FLAGS) $< $(WEBGPU_LIBS) -o $@
+
+# --- Embeddable C11 and Python bindings ---
+build/libheme_c.so: bindings/c/heme_c.c bindings/c/heme_c.h cuda/api.h $(BACKEND_COMMON)/dlpack.h | build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared $< -ldl -o $@
+
+build/test-heme-c: bindings/c/test_heme_c.c build/libheme_c.so bindings/c/heme_c.h | build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $< -Lbuild -lheme_c -Wl,-rpath,'$$ORIGIN' -lm -o $@
+
+c-bindings: build/libheme_c.so build/libheme_reference.so build/test-heme-c
+	./build/test-heme-c ./build/libheme_reference.so
+
+test-python: build/libheme_c.so build/libheme_reference.so
+	$(PYTHON) -m unittest discover -s bindings/python/tests -v
+
+# --- Fuzzing harnesses ---
+build/fuzz-abi-v4: fuzz/fuzz_abi_v4.cpp $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -DHEME_FUZZ_STANDALONE $< -ldl -o $@
+
+test-fuzz: build/libheme_reference.so build/fuzz-abi-v4
+	@tmp="$$(mktemp -d)" && trap 'rm -rf "$$tmp"' EXIT && \
+		for entry in workspace.blood package.blood package.lock heme cuda examples apps; do \
+			[ -e "$$entry" ] && cp -R "$$entry" "$$tmp/"; \
+		done && \
+		cp fuzz/fuzz_parsers.blood "$$tmp/examples/_fuzz_parsers.blood" && \
+		(cd "$$tmp" && blood test $(BLOOD_FLAGS) examples/_fuzz_parsers.blood)
+	./build/fuzz-abi-v4 ./build/libheme_reference.so
 
 # --- Host native tests ---
 build/libheme_reference.so: $(BACKEND_TESTS)/reference.cpp $(CORE_HEADERS) | build
@@ -203,6 +297,9 @@ build/gemm-test: $(BACKEND_TESTS)/gemm.cpp $(CUDA_BACKEND)/gemm.hpp $(BACKEND_CO
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror $< -o $@
 
 build/abi-v4-test: $(BACKEND_TESTS)/abi_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
+
+build/cpu-backend-test: $(BACKEND_TESTS)/cpu_backend_test.cpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
 build/vulkan-v4-test: $(BACKEND_TESTS)/vulkan_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
@@ -215,6 +312,11 @@ test-native: build/libheme_reference.so build/gemm-test build/abi-v4-test
 	./build/gemm-test
 	./build/abi-v4-test
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_reference.so
+
+test-cpu: cpu build/abi-v4-test build/cpu-backend-test
+	./build/abi-v4-test ./build/libheme_cpu.so
+	./build/cpu-backend-test ./build/libheme_cpu.so
+	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_cpu.so
 
 test-kernels: build/kernel-test
 	./build/kernel-test
@@ -268,6 +370,7 @@ test-sanitizers: build
 	mkdir -p build/san
 	for cc in gcc clang; do \
 		"$$cc" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c cuda/bridge.c -o "build/san/bridge_$$cc.o" || exit 1; \
+		"$$cc" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c bindings/c/heme_c.c -o "build/san/heme_c_$$cc.o" || exit 1; \
 	done
 	noaslr=""; command -v setarch >/dev/null 2>&1 && noaslr="setarch $$(uname -m) -R"; \
 	for cxx in g++ clang++; do \
@@ -322,7 +425,7 @@ verify: build
 	./build/stripes
 	./build/checkpoint
 	./build/streaming-io
-	$(MAKE) test-native test-kernels
+	$(MAKE) test-native test-kernels c-bindings test-python test-fuzz
 
 clean:
 	rm -rf build

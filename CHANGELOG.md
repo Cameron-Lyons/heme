@@ -7,6 +7,68 @@ releases may introduce breaking changes).
 
 ## [Unreleased]
 
+### Added
+
+- **Full 15-command `apps/heme` CLI & OpenAI-compatible HTTP/SSE server**:
+  - Reusable OS `mmap` / streaming `ByteRangeSource` (`apps/heme/mmap_source.blood`)
+    powering `inspect` and `verify` without buffering multi-GB files in RAM,
+    with sharded SafeTensors (`model.safetensors.index.json`) and split GGUF
+    auto-discovery.
+  - Real ONNX graph validation via `heme.import_onnx` in `verify`, ONNX weight
+    extraction (`--from onnx`), PyTorch `.pt`/`.pth` and NumPy `.npy`/`.npz`
+    inspection/verification/conversion (`--to npz`, `--to pytorch`), GGUF
+    `--quant <f32|f16|bf16|q4_0|q8_0>` conversion, and `--shard-size` sharded
+    SafeTensors & split GGUF export.
+  - New subcommands: `quantize` (`q4_0`, `q8_0`, `nf4`, `w8a8`, `f16`, `bf16`
+    to GGUF/SafeTensors), `run` / `generate` (Llama & GPT-2 GGUF/SafeTensors
+    with `--quantized`, `--backend PATH`, `--json-schema`, and `--grammar` GBNF
+    constrained decoding), `chat` (`ChatTemplate` single-turn & REPL), `serve`
+    (OpenAI-compatible HTTP/1.1 + SSE streaming server for
+    `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` backed
+    by `LlmEngine` + `ContinuousBatchScheduler`), `train` & `eval`
+    (CSV/JSONL/Parquet + JSON config + checkpoint save/resume + `--backend`),
+    `bench`, `doctor` (toolchain & HAL auto-discovery + device probing),
+    `download` (HuggingFace Hub downloader + SHA-256 verified local cache), and
+    `demo --backend PATH`.
+- **Embeddable C11 & Python bindings (`bindings/c/`, `bindings/python/`)**:
+  - C11 shared library (`bindings/c/heme_c.{h,c}` + `test_heme_c.c`) wrapping
+    Heme ABI v4.1 backends (`cuda/api.h`) and DLPack v1.0 (`dlpack.h`) with
+    sessions, persistent device buffers, async streams/events, eager ops,
+    collectives, pinned host memory, DLPack, and IPC handles.
+  - Pure-Python `heme` package (`bindings/python/`) over `ctypes` providing
+    `Backend`, `Device`, `Session`, `Stream`, `Event`, `Tensor`, NumPy interop
+    (`from_numpy`/`to_numpy`), full DLPack v1.0 `PyCapsule` protocol
+    (`__dlpack__`, `__dlpack_device__`, `from_dlpack`), eager ops, IPC handles,
+    and a `unittest` suite (`make test-python`).
+- **Cross-platform CMake, Makefile, and CI/Release upgrades**:
+  - `CMakeLists.txt` supporting Windows MSVC/ClangCL (`.dll` exports) and
+    Linux/macOS for `heme_reference`, `heme_c`, `heme_cpu`, `heme_opencl`,
+    `heme_webgpu`, `heme_vulkan`, `heme_cuda`, `heme_rocm`, and `heme_metal`.
+  - New `Makefile` targets (`cpu`, `test-cpu`, `opencl`, `webgpu`,
+    `c-bindings`, `test-python`, `test-fuzz`) and updated Vulkan, ROCm
+    (`USE_HIPBLASLT=1`), and Metal (`-framework IOSurface`) recipes.
+  - Upgraded `.github/workflows/ci.yml` (full Windows build/tests/CMake +
+    `backends-bindings` CI lane for Vulkan/CPU/OpenCL/WebGPU/ROCm/C/Python/fuzz),
+    `.github/workflows/release.yml` (Windows `heme.exe` + `.dll`s and
+    `libheme_{c,cpu,opencl,webgpu}` release artifacts), and new self-hosted
+    real-GPU workflow `.github/workflows/gpu-hardware.yml`.
+- **Fuzzing harnesses & expanded external Python oracle**:
+  - `fuzz/fuzz_parsers.blood` exercising all 16 pure-Blood binary parsers
+    (ONNX, GGUF, SafeTensors, PyTorch, NumPy, Parquet, Arrow, TAR, PNG, JPEG,
+    WebP, GIF, TIFF, WAV, FLAC, MP3) against hostile, mutated, and bomb inputs
+    under `IoParserLimits` and `ParserLimits`, plus `fuzz/fuzz_abi_v4.cpp`
+    (`libFuzzer` + standalone deterministic runner against ABI v4.1 backends).
+  - Expanded stdlib-only `scripts/check_oracle.py` to independently cross-verify
+    GGUF v3 headers & `Q4_0`/`Q8_0` dequantization math, NumPy `.npy`/`.npz`,
+    PyTorch `.pt` ZIP + non-executing `pickletools` structure, and extended
+    ONNX opset 18+ graphs (`Gemm`/`Relu`/`LogSoftmax`/`Exp` + `import_onnx`).
+
+### Fixed
+
+- Fixed a `u64` integer underflow in `heme/train/data/arrow.blood`
+  (`fb_field_pos`) discovered by `fuzz/fuzz_parsers.blood` when a malformed
+  Arrow IPC FlatBuffer declares `vlen > buf.len()`.
+
 ### Changed
 
 - Upgraded pinned Blood toolchain and `blas` dependency from `0.0.26` to

@@ -1,0 +1,704 @@
+/// OpenAI-compatible HTTP/1.1 + SSE streaming server (`heme serve`) backed by `heme.LlmEngine`,
+/// `heme.ContinuousBatchScheduler`, and `heme.ChatTemplate` (with optional `heme.cuda.GpuLlmSession`).
+/// Exposes pure, socket-free HTTP request parsing, routing, JSON/SSE framing, and engine dispatch
+/// so unit tests exercise every endpoint deterministically alongside the live `std.sys.Net` listener.
+namespace heme.cli
+
+/// Parsed HTTP/1.1 request head and body.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub version: str
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+/// Formatted HTTP/1.1 response ready to serialize to a socket or inspect in tests.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub content_type: str
+    pub body: str
+    pub is_sse: bool = false
+}
+
+priv fn http_ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn http_trim_ascii(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let lo: u64 = 0
+    let hi = raw.len()
+    while lo < hi && (raw[lo] == 32u8 || raw[lo] == 9u8 || raw[lo] == 13u8 || raw[lo] == 10u8) {
+        lo += 1
+    }
+    while hi > lo && (raw[hi - 1] == 32u8 || raw[hi - 1] == 9u8 || raw[hi - 1] == 13u8 || raw[hi - 1] == 10u8) {
+        hi -= 1
+    }
+    std.text.from_utf8_lossy(raw[lo..hi])
+}
+
+priv fn http_find_subslice(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() || start > hay.len() - needle.len() {
+        return .None
+    }
+    let last = hay.len() - needle.len()
+    for i in start..last + 1 {
+        let matched = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+/// Parses a raw HTTP/1.1 request buffer into `HttpRequest`.
+pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { Error } {
+    let sep: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+    let (head_end, body_start): (u64, u64) = match http_find_subslice(raw, sep, 0) {
+        .Some(pos) => (pos, pos + 4)
+        .None => {
+            let lf_sep: [u8; 2] = [10u8, 10u8]
+            match http_find_subslice(raw, lf_sep, 0) {
+                .Some(pos) => (pos, pos + 2)
+                .None => fail Error.Network("incomplete HTTP request header")
+            }
+        }
+    }
+    let head_str = std.bytes.to_str(raw[0..head_end]) catch {
+        _ => fail Error.Network("non-UTF-8 HTTP request header")
+    }
+    let lines = std.text.split(head_str, "\n")
+    if lines.is_empty() { fail Error.Network("empty HTTP request") }
+
+    let req_line = http_trim_ascii(lines[0])
+    let parts = std.text.split(req_line, " ")
+    if parts.len() < 2 { fail Error.Network("malformed HTTP request line '$req_line'") }
+    let method = parts[0].clone()
+    let raw_target = parts[1].clone()
+    let path = match std.text.find_sub_in(raw_target, 0, raw_target.len(), "?") {
+        .Some(q) => raw_target[0..q].clone()
+        .None => raw_target
+    }
+    let version = if parts.len() >= 3 { parts[2].clone() } else { "HTTP/1.1" }
+
+    let headers: Vec<(str, str)> = []
+    let content_len: Option<u64> = .None
+    for i in 1..lines.len() {
+        let line = http_trim_ascii(lines[i])
+        if line.is_empty() { continue }
+        if std.text.find_sub_in(line, 0, line.len(), ":") is .Some(colon) {
+            let k = http_ascii_lower(http_trim_ascii(line[0..colon]))
+            let v = http_trim_ascii(line[colon + 1..line.len()])
+            if k == "content-length" {
+                let parsed_cl: Option<u64> = try std.num.parse_u64(v)
+                if parsed_cl is .Some(n) { content_len = .Some(n) }
+            }
+            headers.push((move k, move v))
+        }
+    }
+
+    let body_end = match content_len {
+        .Some(n) => std.num.min(raw.len(), body_start + n)
+        .None => raw.len()
+    }
+    let body = if body_start < body_end {
+        std.text.from_utf8_lossy(raw[body_start..body_end])
+    } else {
+        ""
+    }
+    HttpRequest { method, path, version, headers, body }
+}
+
+/// Looks up a case-insensitive header value on `req`.
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    let want = http_ascii_lower(name)
+    for pair in req.headers {
+        if pair.0 == want { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Serializes `resp` into an HTTP/1.1 wire response string.
+pub fn format_http_response(resp: HttpResponse) -> str {
+    let out = "HTTP/1.1 ${resp.status} ${resp.reason}\r\n"
+    out.push("Content-Type: ${resp.content_type}\r\n")
+    out.push("Access-Control-Allow-Origin: *\r\n")
+    out.push("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+    out.push("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    if resp.is_sse {
+        out.push("Cache-Control: no-cache\r\n")
+    }
+    out.push("Content-Length: ${resp.body.len()}\r\n")
+    out.push("Connection: close\r\n\r\n")
+    out.push(resp.body)
+    out
+}
+
+/// Formats one Server-Sent Events (SSE) JSON chunk frame (`data: <json>\n\n`).
+pub fn format_sse_chunk(json_payload: str) -> str {
+    "data: $json_payload\n\n"
+}
+
+/// Formats the terminal OpenAI SSE stream sentinel (`data: [DONE]\n\n`).
+pub fn format_sse_done() -> str {
+    "data: [DONE]\n\n"
+}
+
+priv fn json_error_response(status: u16, reason: str, message: str) -> HttpResponse {
+    let body = "{\"error\":{\"message\":${std.json.encode(message)},\"type\":\"invalid_request_error\"}}"
+    HttpResponse { status, reason: reason.clone(), content_type: "application/json", body }
+}
+
+/// Parsed OpenAI `/v1/chat/completions` JSON request payload.
+pub struct ChatCompletionRequest {
+    pub model: str
+    pub messages: Vec<heme.ChatMessage>
+    pub max_tokens: u64
+    pub temperature: f32
+    pub top_p: f32
+    pub top_k: u64
+    pub stream: bool
+    pub seed: u64
+    pub stop: Vec<str>
+}
+
+/// Parsed OpenAI `/v1/completions` JSON request payload.
+pub struct TextCompletionRequest {
+    pub model: str
+    pub prompt: str
+    pub max_tokens: u64
+    pub temperature: f32
+    pub top_p: f32
+    pub top_k: u64
+    pub stream: bool
+    pub seed: u64
+    pub stop: Vec<str>
+}
+
+priv fn parse_stop_field(mut cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match cur.kind()? {
+        .Str => { out.push(cur.as_str()?) }
+        .Array => {
+            while cur.next_elem()? is .Some(item) {
+                let it = item
+                if it.kind()? is .Str { out.push(it.as_str()?) } else { it.skip_value()? }
+            }
+        }
+        _ => { cur.skip_value()? }
+    }
+    out
+}
+
+priv fn parse_chat_completion_json(body: str) -> ChatCompletionRequest fails { Error } {
+    parse_chat_completion_json_inner(body) catch {
+        std.json.Bad => fail Error.InvalidArgument("malformed JSON in /v1/chat/completions body")
+        _ => ?
+    }
+}
+
+priv fn parse_chat_completion_json_inner(
+    body: str,
+) -> ChatCompletionRequest fails { Error, std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(body))
+    if !(cur.kind()? is .Object) { fail Error.InvalidArgument("request body must be a JSON object") }
+    let model = ""
+    let messages: Vec<heme.ChatMessage> = []
+    let max_tokens: u64 = 64
+    let temperature: f32 = 0.0
+    let top_p: f32 = 1.0
+    let top_k: u64 = 0
+    let stream = false
+    let seed: u64 = 42
+    let stop: Vec<str> = []
+
+    while cur.next_field()? is .Some(field) {
+        let fval = field.value
+        if field.key_eq("model") {
+            model = fval.as_str()?
+        } else if field.key_eq("messages") {
+            if !(fval.kind()? is .Array) {
+                fail Error.InvalidArgument("'messages' must be an array")
+            }
+            while fval.next_elem()? is .Some(item) {
+                let it = item
+                if !(it.kind()? is .Object) {
+                    fail Error.InvalidArgument("each message must be an object")
+                }
+                let role = ""
+                let content = ""
+                while it.next_field()? is .Some(mf) {
+                    let mval = mf.value
+                    if mf.key_eq("role") {
+                        role = mval.as_str()?
+                    } else if mf.key_eq("content") {
+                        if mval.kind()? is .Str {
+                            content = mval.as_str()?
+                        } else {
+                            mval.skip_value()?
+                        }
+                    } else {
+                        mval.skip_value()?
+                    }
+                }
+                messages.push(heme.ChatMessage { role, content })
+            }
+        } else if field.key_eq("max_tokens") || field.key_eq("max_completion_tokens") {
+            if fval.kind()? is .Number {
+                max_tokens = fval.as_u64()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("temperature") {
+            if fval.kind()? is .Number {
+                temperature = fval.as_f64()?.to_f32()
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("top_p") {
+            if fval.kind()? is .Number {
+                top_p = fval.as_f64()?.to_f32()
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("top_k") {
+            if fval.kind()? is .Number {
+                top_k = fval.as_u64()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("stream") {
+            if fval.kind()? is .Bool {
+                stream = fval.as_bool()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("seed") {
+            if fval.kind()? is .Number {
+                seed = fval.as_u64()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("stop") {
+            stop = parse_stop_field(mut fval)?
+        } else {
+            fval.skip_value()?
+        }
+    }
+    if messages.is_empty() {
+        fail Error.InvalidArgument("'messages' array must be non-empty")
+    }
+    ChatCompletionRequest { model, messages, max_tokens, temperature, top_p, top_k, stream, seed, stop }
+}
+
+priv fn parse_text_completion_json(body: str) -> TextCompletionRequest fails { Error } {
+    parse_text_completion_json_inner(body) catch {
+        std.json.Bad => fail Error.InvalidArgument("malformed JSON in /v1/completions body")
+        _ => ?
+    }
+}
+
+priv fn parse_text_completion_json_inner(
+    body: str,
+) -> TextCompletionRequest fails { Error, std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(body))
+    if !(cur.kind()? is .Object) { fail Error.InvalidArgument("request body must be a JSON object") }
+    let model = ""
+    let prompt = ""
+    let max_tokens: u64 = 64
+    let temperature: f32 = 0.0
+    let top_p: f32 = 1.0
+    let top_k: u64 = 0
+    let stream = false
+    let seed: u64 = 42
+    let stop: Vec<str> = []
+
+    while cur.next_field()? is .Some(field) {
+        let fval = field.value
+        if field.key_eq("model") {
+            model = fval.as_str()?
+        } else if field.key_eq("prompt") {
+            if fval.kind()? is .Str {
+                prompt = fval.as_str()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("max_tokens") {
+            if fval.kind()? is .Number {
+                max_tokens = fval.as_u64()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("temperature") {
+            if fval.kind()? is .Number {
+                temperature = fval.as_f64()?.to_f32()
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("top_p") {
+            if fval.kind()? is .Number {
+                top_p = fval.as_f64()?.to_f32()
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("top_k") {
+            if fval.kind()? is .Number {
+                top_k = fval.as_u64()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("stream") {
+            if fval.kind()? is .Bool {
+                stream = fval.as_bool()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("seed") {
+            if fval.kind()? is .Number {
+                seed = fval.as_u64()?
+            } else {
+                fval.skip_value()?
+            }
+        } else if field.key_eq("stop") {
+            stop = parse_stop_field(mut fval)?
+        } else {
+            fval.skip_value()?
+        }
+    }
+    TextCompletionRequest { model, prompt, max_tokens, temperature, top_p, top_k, stream, seed, stop }
+}
+
+/// Runtime state for the OpenAI-compatible HTTP server, wrapping `heme.LlmEngine` +
+/// `heme.ContinuousBatchScheduler` + `heme.ChatTemplate` + `heme.LoadedTokenizer`.
+pub struct OpenAiServerState {
+    pub model_id: str
+    pub engine: heme.LlmEngine
+    pub tokenizer: heme.LoadedTokenizer
+    pub chat_template: heme.ChatTemplate
+    pub backend_label: str
+    pub request_counter: u64
+}
+
+/// Constructs an `OpenAiServerState` from a `LoadedLlmModel`, initializing `heme.LlmEngine`
+/// with a `ContinuousBatchScheduler` and paged KV cache.
+pub fn OpenAiServerState.from_loaded(
+    move loaded: LoadedLlmModel,
+    template_name: str,
+    max_num_seqs: u64,
+    num_kv_blocks: u64,
+) -> OpenAiServerState fails { Error } {
+    let sched = heme.SchedulerConfig {
+        max_batch_tokens: 256,
+        max_num_seqs,
+        max_prefill_chunk: 64,
+        enable_prefix_cache: true,
+    }
+    let block_size: u64 = 16
+    let engine = match loaded.kind {
+        .Llama(model) => {
+            heme.LlmEngine.from_llama(model, loaded.graph, num_kv_blocks, block_size, sched) catch {
+                e => fail Error.Heme(e)
+            }
+        }
+        .Gpt2(model) => {
+            heme.LlmEngine.from_gpt2(model, loaded.graph, num_kv_blocks, block_size, sched) catch {
+                e => fail Error.Heme(e)
+            }
+        }
+    }
+    let chat_template = resolve_chat_template(template_name, loaded.chat_template)?
+    OpenAiServerState {
+        model_id: loaded.model_name,
+        engine,
+        tokenizer: loaded.tokenizer,
+        chat_template,
+        backend_label: "cpu",
+        request_counter: 0,
+    }
+}
+
+priv fn server_run_engine_prompt(
+    mut state: OpenAiServerState,
+    prompt_text: str,
+    max_tokens: u64,
+    temperature: f32,
+    top_k: u64,
+    top_p: f32,
+    seed: u64,
+    stop_strings: [str],
+) -> (Vec<u64>, Vec<u64>, str) fails { Error } {
+    let prompt_ids = state.tokenizer.encode(prompt_text) catch { e => fail Error.Heme(e) }
+    if prompt_ids.is_empty() {
+        let sp = state.tokenizer.special_tokens()
+        prompt_ids.push(sp.bos ?? 0u64)
+    }
+    let sp = state.tokenizer.special_tokens()
+    let stop_ids: Vec<u64> = []
+    if sp.eos is .Some(eos) { stop_ids.push(eos) }
+    let stop_seqs: Vec<Vec<u64>> = []
+    for s in stop_strings {
+        if !s.is_empty() {
+            if (try state.tokenizer.encode(s)) is .Ok(ids) && !ids.is_empty() {
+                stop_seqs.push(move ids)
+            }
+        }
+    }
+    let params = heme.RequestParams {
+        sampling: heme.SamplingConfig { temperature, top_k, top_p },
+        stop_token_ids: stop_ids,
+        stop_sequences: stop_seqs,
+    }
+    let _ = state.engine.add_request_with_params(prompt_ids.view_of(), max_tokens, params) catch {
+        e => fail Error.Heme(e)
+    }
+    let rng = std.rand.seeded(seed)
+    let comps = state.engine.run_all(mut rng) catch { e => fail Error.Heme(e) }
+    let gen_ids: Vec<u64> = if !comps.is_empty() {
+        comps[comps.len() - 1].generated_tokens.clone()
+    } else {
+        []
+    }
+    let finish_reason = if gen_ids.len() >= max_tokens && max_tokens > 0 { "length" } else { "stop" }
+    (move prompt_ids, move gen_ids, finish_reason)
+}
+
+/// Dispatches a parsed `HttpRequest` against `state` (`GET /health`, `GET /v1/models`,
+/// `POST /v1/chat/completions`, `POST /v1/completions`, `OPTIONS *`) and returns an `HttpResponse`.
+pub fn handle_http_request(
+    mut state: OpenAiServerState,
+    req: HttpRequest,
+    created_unix: i64,
+) -> HttpResponse {
+    if req.method == "OPTIONS" {
+        return HttpResponse {
+            status: 204u16,
+            reason: "No Content",
+            content_type: "text/plain",
+            body: "",
+        }
+    }
+
+    if req.path == "/health" {
+        if req.method != "GET" {
+            return json_error_response(405u16, "Method Not Allowed", "expected GET /health")
+        }
+        let body = "{\"status\":\"ok\",\"model\":${std.json.encode(state.model_id)},\"backend\":${std.json.encode(state.backend_label)},\"version\":${std.json.encode(HEME_VERSION)}}"
+        return HttpResponse { status: 200u16, reason: "OK", content_type: "application/json", body }
+    }
+
+    if req.path == "/v1/models" {
+        if req.method != "GET" {
+            return json_error_response(405u16, "Method Not Allowed", "expected GET /v1/models")
+        }
+        let body = "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(state.model_id)},\"object\":\"model\",\"created\":$created_unix,\"owned_by\":\"heme\"}]}"
+        return HttpResponse { status: 200u16, reason: "OK", content_type: "application/json", body }
+    }
+
+    if req.path == "/v1/chat/completions" {
+        if req.method != "POST" {
+            return json_error_response(405u16, "Method Not Allowed", "expected POST /v1/chat/completions")
+        }
+        let parsed = parse_chat_completion_json(req.body) catch {
+            e => return json_error_response(400u16, "Bad Request", e.message())
+        }
+        let rendered = heme.apply_chat_template(
+            state.chat_template,
+            parsed.messages.view_of(),
+            heme.ChatTemplateOptions { add_generation_prompt: true },
+        ) catch {
+            e => return json_error_response(400u16, "Bad Request", e.message())
+        }
+        let (prompt_ids, gen_ids, finish_reason) = server_run_engine_prompt(
+            mut state,
+            rendered,
+            parsed.max_tokens,
+            parsed.temperature,
+            parsed.top_k,
+            parsed.top_p,
+            parsed.seed,
+            parsed.stop.view_of(),
+        ) catch {
+            e => return json_error_response(500u16, "Internal Server Error", e.message())
+        }
+        state.request_counter += 1
+        let comp_id = "chatcmpl-heme-${state.request_counter}"
+        let model_out = if parsed.model.is_empty() { state.model_id.clone() } else { parsed.model.clone() }
+
+        if parsed.stream {
+            let sse = ""
+            let role_chunk = "{\"id\":${std.json.encode(comp_id)},\"object\":\"chat.completion.chunk\",\"created\":$created_unix,\"model\":${std.json.encode(model_out)},\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}"
+            sse.push(format_sse_chunk(role_chunk))
+            for tid in gen_ids {
+                let piece = state.tokenizer.decode_skip_special([tid]) catch {
+                    e => return json_error_response(500u16, "Internal Server Error", e.message())
+                }
+                if piece.is_empty() { continue }
+                let tok_chunk = "{\"id\":${std.json.encode(comp_id)},\"object\":\"chat.completion.chunk\",\"created\":$created_unix,\"model\":${std.json.encode(model_out)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(piece)}},\"finish_reason\":null}]}"
+                sse.push(format_sse_chunk(tok_chunk))
+            }
+            let end_chunk = "{\"id\":${std.json.encode(comp_id)},\"object\":\"chat.completion.chunk\",\"created\":$created_unix,\"model\":${std.json.encode(model_out)},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":${std.json.encode(finish_reason)}}]}"
+            sse.push(format_sse_chunk(end_chunk))
+            sse.push(format_sse_done())
+            return HttpResponse {
+                status: 200u16,
+                reason: "OK",
+                content_type: "text/event-stream",
+                body: sse,
+                is_sse: true,
+            }
+        }
+
+        let content = state.tokenizer.decode_skip_special(gen_ids.view_of()) catch {
+            e => return json_error_response(500u16, "Internal Server Error", e.message())
+        }
+        let p_cnt = prompt_ids.len()
+        let c_cnt = gen_ids.len()
+        let t_cnt = p_cnt + c_cnt
+        let body = "{\"id\":${std.json.encode(comp_id)},\"object\":\"chat.completion\",\"created\":$created_unix,\"model\":${std.json.encode(model_out)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(content)}},\"finish_reason\":${std.json.encode(finish_reason)}}],\"usage\":{\"prompt_tokens\":$p_cnt,\"completion_tokens\":$c_cnt,\"total_tokens\":$t_cnt}}"
+        return HttpResponse { status: 200u16, reason: "OK", content_type: "application/json", body }
+    }
+
+    if req.path == "/v1/completions" {
+        if req.method != "POST" {
+            return json_error_response(405u16, "Method Not Allowed", "expected POST /v1/completions")
+        }
+        let parsed = parse_text_completion_json(req.body) catch {
+            e => return json_error_response(400u16, "Bad Request", e.message())
+        }
+        let (prompt_ids, gen_ids, finish_reason) = server_run_engine_prompt(
+            mut state,
+            parsed.prompt,
+            parsed.max_tokens,
+            parsed.temperature,
+            parsed.top_k,
+            parsed.top_p,
+            parsed.seed,
+            parsed.stop.view_of(),
+        ) catch {
+            e => return json_error_response(500u16, "Internal Server Error", e.message())
+        }
+        state.request_counter += 1
+        let comp_id = "cmpl-heme-${state.request_counter}"
+        let model_out = if parsed.model.is_empty() { state.model_id.clone() } else { parsed.model.clone() }
+
+        if parsed.stream {
+            let sse = ""
+            for tid in gen_ids {
+                let piece = state.tokenizer.decode_skip_special([tid]) catch {
+                    e => return json_error_response(500u16, "Internal Server Error", e.message())
+                }
+                if piece.is_empty() { continue }
+                let tok_chunk = "{\"id\":${std.json.encode(comp_id)},\"object\":\"text_completion\",\"created\":$created_unix,\"model\":${std.json.encode(model_out)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(piece)},\"finish_reason\":null}]}"
+                sse.push(format_sse_chunk(tok_chunk))
+            }
+            let end_chunk = "{\"id\":${std.json.encode(comp_id)},\"object\":\"text_completion\",\"created\":$created_unix,\"model\":${std.json.encode(model_out)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(finish_reason)}}]}"
+            sse.push(format_sse_chunk(end_chunk))
+            sse.push(format_sse_done())
+            return HttpResponse {
+                status: 200u16,
+                reason: "OK",
+                content_type: "text/event-stream",
+                body: sse,
+                is_sse: true,
+            }
+        }
+
+        let text = state.tokenizer.decode_skip_special(gen_ids.view_of()) catch {
+            e => return json_error_response(500u16, "Internal Server Error", e.message())
+        }
+        let p_cnt = prompt_ids.len()
+        let c_cnt = gen_ids.len()
+        let t_cnt = p_cnt + c_cnt
+        let body = "{\"id\":${std.json.encode(comp_id)},\"object\":\"text_completion\",\"created\":$created_unix,\"model\":${std.json.encode(model_out)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(text)},\"finish_reason\":${std.json.encode(finish_reason)}}],\"usage\":{\"prompt_tokens\":$p_cnt,\"completion_tokens\":$c_cnt,\"total_tokens\":$t_cnt}}"
+        return HttpResponse { status: 200u16, reason: "OK", content_type: "application/json", body }
+    }
+
+    json_error_response(404u16, "Not Found", "unknown route '${req.path}'")
+}
+
+priv fn read_full_http_request(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { Error } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let max_req: u64 = 4_194_304
+    let expected_total: Option<u64> = .None
+    let sep: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+
+    while rx.len() < max_req {
+        let got = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            e => fail Error.Network("socket read failed: $e")
+        }
+        if got == 0 { break }
+        if expected_total is .None {
+            if http_find_subslice(rx.view_of(), sep, 0) is .Some(hend) {
+                let body_start = hend + 4
+                let content_len: u64 = 0
+                if (try parse_http_request(rx.view_of())) is .Ok(partial) {
+                    if partial.header("content-length") is .Some(cl_str) {
+                        let parsed_cl: Option<u64> = try std.num.parse_u64(cl_str)
+                        if parsed_cl is .Some(n) { content_len = n }
+                    }
+                }
+                expected_total = .Some(body_start + content_len)
+            }
+        }
+        if expected_total is .Some(want) && rx.len() >= want { break }
+    }
+    rx.into_vec()
+}
+
+/// Starts the live HTTP/1.1 + SSE OpenAI-compatible server on `host:port`.
+/// When `max_requests > 0`, stops cleanly after serving that many requests (useful for smoke tests).
+pub fn serve_openai_http(
+    mut state: OpenAiServerState,
+    host: str,
+    port: u16,
+    max_requests: u64,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let addr = std.sys.SocketAddr.parse_ip(host, port) catch {
+        _ => fail Error.InvalidArgument("invalid listen address '$host:$port'")
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        e => fail Error.Network("failed to listen on $host:$port: $e")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => port }
+    std.sys.Stdio.write_out(
+        "Heme $HEME_VERSION OpenAI-compatible server listening on http://$host:$bound_port (model=${state.model_id})\n",
+    ) catch { e => fail Error.Io("stdout write failed: $e") }
+
+    let served: u64 = 0
+    while max_requests == 0 || served < max_requests {
+        let client = std.sys.Net.accept(listener) catch {
+            e => fail Error.Network("accept failed: $e")
+        }
+        let raw_res = try read_full_http_request(client)
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let resp = match raw_res {
+            .Err(e) => json_error_response(400u16, "Bad Request", e.message())
+            .Ok(raw) => if raw.is_empty() {
+                json_error_response(400u16, "Bad Request", "empty request")
+            } else {
+                match (try parse_http_request(raw.view_of())) {
+                    .Ok(req) => handle_http_request(mut state, req, now_s)
+                    .Err(e) => json_error_response(400u16, "Bad Request", e.message())
+                }
+            }
+        }
+        let wire = format_http_response(resp)
+        std.sys.Net.send(client, std.bytes.of_str(wire)) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme serve: client disconnected")
+        }
+        std.sys.Net.close_quiet(move client)
+        served += 1
+    }
+}
