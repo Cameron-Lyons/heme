@@ -21,19 +21,9 @@ pub struct AutoCheckpointPlan {
     pub estimated_saved_bytes: u64
 }
 
-priv fn ac_is_multi_output_linalg(op: LinalgOp) -> bool {
-    op is .Slogdet | .Qr(_) | .Svd(_) | .Eigh | .Lu
-}
-
 priv fn ac_is_rematerializable_step(step: Step) -> bool {
-    if step.dtype != .F32 { return false }
     match step.op {
-        .Leaf(_) => true
-        .QuantizedLeaf(_) | .SparseLeaf(_) | .Structured24Leaf(_) => false
-        .Cast(_, _) => false
-        .AuxOutput(_, _) => false
-        .Linalg { op: lop, .. } => !ac_is_multi_output_linalg(lop)
-        op if step_is_control_flow(op) => false
+        .WhileLoopBwd(_) | .WhileLoopJvp(_) | .ScanBwd(_) | .ScanJvp(_) => false
         _ => true
     }
 }
@@ -49,8 +39,13 @@ priv fn ac_is_heavy_op(op: Op) -> bool {
         | .Unfold3d(_, _)
         | .Fold3d(_, _)
         | .LogSoftmax(_, _)
-        | .Fft { .. } => true
-        .Linalg { op: lop, .. } => !ac_is_multi_output_linalg(lop)
+        | .Fft { .. }
+        | .Linalg { .. }
+        | .PagedAttn(_)
+        | .FlashAttnVarlen(_)
+        | .Cond(_)
+        | .WhileLoop(_)
+        | .Scan(_) => true
         _ => false
     }
 }
@@ -88,20 +83,22 @@ priv fn ac_is_valid_segment_span(
 ) -> bool {
     if start >= end { return false }
     if is_leaf_like(steps[end].op) || !ac_is_rematerializable_step(steps[end]) { return false }
-    let interior_computed: u64 = 0
+    // Support skip-connection (multi-exit) segments: interior skip exits remain pinned across
+    // downstream skips, while the segment is valid whenever all steps are rematerializable and
+    // at least one interior computed activation dies at or before `end` (saving memory!).
+    let reclaimable: u64 = 0
     for k in start..end {
         if !ac_is_rematerializable_step(steps[k]) { return false }
         if is_leaf_like(steps[k].op) { continue }
-        interior_computed += 1
-        if last_use[k] > end { return false }
+        if last_use[k] <= end { reclaimable += 1 }
     }
-    interior_computed > 0
+    reclaimable > 0
 }
 
-priv fn ac_span_interior_bytes(steps: [Step], start: u64, end: u64) -> u64 {
+priv fn ac_span_interior_bytes(steps: [Step], last_use: [u64], start: u64, end: u64) -> u64 {
     let total: u64 = 0
     for k in start..end {
-        if !is_leaf_like(steps[k].op) {
+        if !is_leaf_like(steps[k].op) && last_use[k] <= end {
             total = sat_add_u64(total, ac_step_bytes(steps, k))
         }
     }
@@ -181,7 +178,8 @@ priv fn ac_discover_layers(
                 peek += 1
             }
 
-            let valid_cut = max_interior_use <= cur
+            let reclaimable_here = ac_span_interior_bytes(steps, last_use, start, cur) > 0
+            let valid_cut = max_interior_use <= cur || reclaimable_here
             let ready_to_cut = if has_any_heavy {
                 valid_cut && heavy_seen && computed_in_block >= 2 && (next_is_heavy || peek >= loss_slot)
             } else {
@@ -197,12 +195,12 @@ priv fn ac_discover_layers(
             layers.push(LayerBlock {
                 start,
                 end: end_slot,
-                interior_bytes: ac_span_interior_bytes(steps, start, end_slot),
+                interior_bytes: ac_span_interior_bytes(steps, last_use, start, end_slot),
                 has_heavy: heavy_seen,
             })
             i = end_slot + 1
         } else {
-            // Try closing at the last valid single-exit point before any barrier or loss_slot.
+            // Try closing at the last valid segment boundary before any barrier or loss_slot.
             let fallback_end: Option<u64> = .None
             let scan_end = if hit_barrier { cur } else { loss_slot - 1 }
             while scan_end > start {
@@ -216,7 +214,7 @@ priv fn ac_discover_layers(
                 layers.push(LayerBlock {
                     start,
                     end: end_slot,
-                    interior_bytes: ac_span_interior_bytes(steps, start, end_slot),
+                    interior_bytes: ac_span_interior_bytes(steps, last_use, start, end_slot),
                     has_heavy: ac_span_has_heavy(steps, start, end_slot),
                 })
                 i = end_slot + 1
@@ -384,7 +382,7 @@ pub fn Graph.auto_checkpoint_plan(
 
     let saved: u64 = 0
     for seg in segments {
-        saved = sat_add_u64(saved, ac_span_interior_bytes(steps, seg.start, seg.end))
+        saved = sat_add_u64(saved, ac_span_interior_bytes(steps, last_use.view_of(), seg.start, seg.end))
     }
     let checkpointed_bytes = if uncheckpointed_bytes >= saved {
         uncheckpointed_bytes - saved
@@ -414,40 +412,45 @@ pub fn Graph.apply_auto_checkpoint(
     plan
 }
 
-priv fn ac_loss_uses_aux_output(g: Graph, loss: Node) -> bool {
-    let limit = loss.slot + 1
-    let steps = g.steps.view_of()
-    let reachable = Vec.filled(limit, false)
-    reachable[loss.slot] = true
-    for rev in 0..limit {
-        let i = limit - 1 - rev
-        if !reachable[i] { continue }
-        let op = steps[i].op
-        if op is .AuxOutput(_, _) { return true }
-        let (ins, arity) = op_input_slots(op)
-        for k in 0..arity {
-            if ins[k] < limit { reachable[ins[k]] = true }
-        }
-        if step_has_extra_inputs(op) {
-            for s in collect_extra_inputs(g, op) {
-                if s < limit { reachable[s] = true }
-            }
-        }
-    }
-    false
-}
-
 /// Convenience helper combining `Graph.apply_auto_checkpoint` and `Graph.backward_checkpointed`.
-/// Falls back cleanly to `Graph.backward(loss)` when no safe checkpoint segments are selected
-/// or when `loss` depends on multi-output `.AuxOutput` nodes.
+/// Handles skip connections (multi-exit segments), typed nodes, control-flow sub-ops, and
+/// `.AuxOutput` nodes natively; falls back to `Graph.backward(loss)` only if no segments are selected.
 pub fn Graph.backward_auto_checkpointed(
     mut g: Graph,
     loss: Node,
     policy: CheckpointPolicy,
 ) -> Gradients fails { Error } {
     let plan = g.apply_auto_checkpoint(loss, policy)?
-    if plan.segments.is_empty() || ac_loss_uses_aux_output(g, loss) {
+    if plan.segments.is_empty() {
         return g.backward(loss)?
     }
     g.backward_checkpointed(loss)?
+}
+
+/// Applies automatic activation checkpointing under `policy` and configures `g` to minimize
+/// `loss` with `optimizer` (so subsequent `train_step()` / `train_step_pooled()` calls use
+/// checkpointed rematerialization automatically).
+pub fn Graph.minimize_auto_checkpointed(
+    mut g: Graph,
+    loss: Node,
+    optimizer: Optimizer,
+    policy: CheckpointPolicy,
+) -> AutoCheckpointPlan fails { Error } {
+    let plan = g.apply_auto_checkpoint(loss, policy)?
+    g.minimize(loss, optimizer)?
+    plan
+}
+
+/// Applies automatic activation checkpointing under `policy` and configures `g` to minimize
+/// `loss` with `optimizer` and `config`.
+pub fn Graph.minimize_auto_checkpointed_with(
+    mut g: Graph,
+    loss: Node,
+    optimizer: Optimizer,
+    config: TrainConfig,
+    policy: CheckpointPolicy,
+) -> AutoCheckpointPlan fails { Error } {
+    let plan = g.apply_auto_checkpoint(loss, policy)?
+    g.minimize_with(loss, optimizer, config)?
+    plan
 }

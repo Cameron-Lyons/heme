@@ -1524,20 +1524,6 @@ priv fn remap_op(op: Op, start: u64, end: u64, remapped: [Option<Node>]) -> Op {
     remap_op_with(op) { n => remap_node(n, start, end, remapped) }
 }
 
-priv fn segment_has_external_interior_use_fast(
-    steps: [Step],
-    max_use: [u64],
-    start: u64,
-    end: u64,
-    output_slot: u64,
-) -> bool {
-    for s in start..end + 1 {
-        if s == output_slot || is_leaf_like(steps[s].op) { continue }
-        if max_use[s] > end { return true }
-    }
-    false
-}
-
 priv fn find_segment_for_output(
     segments: [CheckpointSegment],
     output_slot: u64,
@@ -1560,7 +1546,7 @@ priv fn rematerialize_segment(
     mut g: Graph,
     start: u64,
     end: u64,
-) -> (u64, u64, Node) {
+) -> (u64, u64, Node, Vec<Option<Node>>) {
     let span = end - start + 1
     let remapped: Vec<Option<Node>> = Vec.filled(span, .None)
     let clone_start = g.steps.len()
@@ -1592,6 +1578,8 @@ priv fn rematerialize_segment(
                 }
                 w.output_nodes.clear()
                 w.last_states.clear()
+                w.last_typed_states.clear()
+                w.last_checkpoints.clear()
                 w.last_iters = 0
                 let nwid = g.while_ops.len()
                 g.while_ops.push(move w)
@@ -1599,13 +1587,19 @@ priv fn rematerialize_segment(
             }
             .Scan(sid) => {
                 let sc = g.scan_ops[sid].clone()
-                sc.init_carry = remap_node(sc.init_carry, start, end, remapped)
-                sc.xs = remap_node(sc.xs, start, end, remapped)
+                for ci in 0..sc.init_carries.len() {
+                    sc.init_carries[ci] = remap_node(sc.init_carries[ci], start, end, remapped)
+                }
+                for xi in 0..sc.xs_list.len() {
+                    sc.xs_list[xi] = remap_node(sc.xs_list[xi], start, end, remapped)
+                }
                 for ci in 0..sc.captures.len() {
                     sc.captures[ci] = remap_node(sc.captures[ci], start, end, remapped)
                 }
                 sc.output_nodes.clear()
                 sc.last_carries.clear()
+                sc.last_typed_carries.clear()
+                sc.last_checkpoints.clear()
                 let nsid = g.scan_ops.len()
                 g.scan_ops.push(move sc)
                 .Scan(nsid)
@@ -1671,13 +1665,14 @@ priv fn rematerialize_segment(
     }
     let clone_end = g.steps.len()
     let out_node = if remapped[end - start] is .Some(n) { n } else { g.steps[end].node }
-    (clone_start, clone_end, out_node)
+    (clone_start, clone_end, out_node, move remapped)
 }
 
 /// Appends the reverse pass for scalar `loss`, rematerializing any recorded
 /// `CheckpointSegment` subgraphs as the backward walk reaches each segment output.
-/// Preserves node `dtype`, remaps control-flow/extra-input sub-ops, handles `.AuxOutput`,
-/// and applies registered gradient hooks.
+/// Supports multi-exit / skip-connection segments (transferring downstream skip gradients
+/// into rematerialized interior nodes), preserves node `dtype`, remaps control-flow/extra-input
+/// sub-ops, handles `.AuxOutput`, and applies registered gradient hooks.
 pub fn Graph.backward_checkpointed(mut g: Graph, loss: Node) -> Gradients fails { Error } {
     if g.shape(loss)?.len() != 0 { fail .NotScalar }
     if !g.steps[loss.slot].tracked { fail .NoGradient }
@@ -1685,21 +1680,6 @@ pub fn Graph.backward_checkpointed(mut g: Graph, loss: Node) -> Gradients fails 
     let n = loss.slot + 1
     let d = Gradients { entries: Vec.filled(n, .None) }
     d.entries[loss.slot] = .Some((loss, seed))
-
-    // Precompute last forward user per slot in O(N) including control-flow/extra inputs.
-    let max_use = Vec.filled(n, 0u64)
-    for j in 0..n {
-        let op = g.steps[j].op
-        let (ins, arity) = op_input_slots(op)
-        for k in 0..arity {
-            if ins[k] < n && j > max_use[ins[k]] { max_use[ins[k]] = j }
-        }
-        if step_has_extra_inputs(op) {
-            for s in collect_extra_inputs(g, op) {
-                if s < n && j > max_use[s] { max_use[s] = j }
-            }
-        }
-    }
 
     for j in 0..n {
         let i = n - 1 - j
@@ -1711,26 +1691,40 @@ pub fn Graph.backward_checkpointed(mut g: Graph, loss: Node) -> Gradients fails 
             if find_segment_for_output(g.segments, i) is .Some(span) {
                 let seg_start = span.0
                 let seg_end = span.1
-                if !segment_has_external_interior_use_fast(g.steps, max_use, seg_start, seg_end, i) {
-                    let (clone_start, clone_end, cloned_out) = rematerialize_segment(mut g, seg_start, seg_end)
-                    if clone_end > clone_start {
-                        if d.entries.len() < clone_end {
-                            d.entries.reserve(clone_end - d.entries.len())
-                            while d.entries.len() < clone_end { d.entries.push(.None) }
-                        }
-                        d.entries[cloned_out.slot] = .Some((cloned_out, dy_eff))
-                        let count = clone_end - clone_start
-                        for m in 0..count {
-                            let k = clone_end - 1 - m
-                            let op = g.steps[k].op
-                            if d.entries[k] is .Some(local_pair) {
-                                propagate(mut g, mut d, local_pair.0, local_pair.1, op)?
-                            } else if k < d.aux_touched.len() && d.aux_touched[k] {
-                                propagate_multi_no_primary(mut g, mut d, g.steps[k].node, op)?
+                let (clone_start, clone_end, cloned_out, remapped) =
+                    rematerialize_segment(mut g, seg_start, seg_end)
+                if clone_end > clone_start {
+                    if d.entries.len() < clone_end {
+                        d.entries.reserve(clone_end - d.entries.len())
+                        while d.entries.len() < clone_end { d.entries.push(.None) }
+                    }
+                    d.entries[cloned_out.slot] = .Some((cloned_out, dy_eff))
+                    // Transfer any downstream skip-connection gradients & aux touches from
+                    // original interior slots onto their rematerialized clones.
+                    for orig in seg_start..seg_end {
+                        if remapped[orig - seg_start] is .Some(cn) && cn.slot != orig {
+                            if d.entries[orig] is .Some(skip_pair) {
+                                let skip_dy = apply_grad_hooks(mut g, skip_pair.0, skip_pair.1)?
+                                d.entries[cn.slot] = .Some((cn, skip_dy))
+                                d.entries[orig] = .None
+                            }
+                            if orig < d.aux_touched.len() && d.aux_touched[orig] {
+                                mark_aux_touched(mut d, cn.slot)
+                                d.aux_touched[orig] = false
                             }
                         }
-                        continue
                     }
+                    let count = clone_end - clone_start
+                    for m in 0..count {
+                        let k = clone_end - 1 - m
+                        let op = g.steps[k].op
+                        if d.entries[k] is .Some(local_pair) {
+                            propagate(mut g, mut d, local_pair.0, local_pair.1, op)?
+                        } else if k < d.aux_touched.len() && d.aux_touched[k] {
+                            propagate_multi_no_primary(mut g, mut d, g.steps[k].node, op)?
+                        }
+                    }
+                    continue
                 }
             }
             let op = g.steps[i].op
