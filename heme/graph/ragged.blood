@@ -1,6 +1,7 @@
 /// Packed variable-length ragged / nested tensors (`RaggedTensor`, `NestedTensor`, `RaggedNode`),
-/// padding-free `ragged_linear`, and padding-free variable-length scaled dot-product attention
-/// (`varlen_attention` eager + `Graph.varlen_attention` differentiable).
+/// per-sequence reductions/softmax/norm/concat/gather, padding-free `ragged_linear`,
+/// stack-tiled online-softmax eager `varlen_attention`, and O(1)-IR `Graph.varlen_attention`
+/// lowered to first-class `Op.FlashAttnVarlen`.
 namespace heme
 
 // --- RaggedTensor: packed contiguous values + cumulative offsets (`cu_seqlens`) ---
@@ -161,7 +162,7 @@ pub fn RaggedTensor.to_padded(r: RaggedTensor, pad_value: f32) -> (Tensor, Tenso
     (move padded, move mask)
 }
 
-// --- Elementwise and reduction ops on `RaggedTensor` ---
+// --- Elementwise and per-sequence ops on `RaggedTensor` ---
 
 /// Applies elementwise unary operation `op` across all packed elements, preserving sequence offsets.
 pub fn RaggedTensor.unary(r: RaggedTensor, op: Unary) -> RaggedTensor {
@@ -261,7 +262,296 @@ pub fn RaggedTensor.mean_per_item(r: RaggedTensor) -> Tensor fails { Error } {
     ragged_reduce_per_item(r, true)?
 }
 
-// --- NestedTensor wrapper (PyTorch NestedTensor naming parity) ---
+/// Computes the per-sequence maximum along each item's token axis, returning a dense
+/// `[batch_size, ...inner]` tensor. Fails `.EmptyAxis(0)` if any sequence has length 0.
+pub fn RaggedTensor.max_per_item(r: RaggedTensor) -> Tensor fails { Error } {
+    let b = r.batch_size()
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    out_shape.push(b)
+    for d in inner_shape { out_shape.push(d) }
+    let out = Vec.filled(b * inner_elems, 0.0f32)
+    let src = r.values.data()
+    for i in 0..b {
+        let s = r.offsets[i]
+        let e = r.offsets[i + 1]
+        if e == s { fail .EmptyAxis(0) }
+        let ob = i * inner_elems
+        for k in 0..inner_elems {
+            let best = src[s * inner_elems + k]
+            for t in (s + 1)..e {
+                let v = src[t * inner_elems + k]
+                if v > best || v.is_nan() { best = v }
+            }
+            out[ob + k] = best
+        }
+    }
+    Tensor { dims: out_shape, values: out }
+}
+
+/// Computes the per-sequence minimum along each item's token axis, returning a dense
+/// `[batch_size, ...inner]` tensor. Fails `.EmptyAxis(0)` if any sequence has length 0.
+pub fn RaggedTensor.min_per_item(r: RaggedTensor) -> Tensor fails { Error } {
+    let b = r.batch_size()
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    out_shape.push(b)
+    for d in inner_shape { out_shape.push(d) }
+    let out = Vec.filled(b * inner_elems, 0.0f32)
+    let src = r.values.data()
+    for i in 0..b {
+        let s = r.offsets[i]
+        let e = r.offsets[i + 1]
+        if e == s { fail .EmptyAxis(0) }
+        let ob = i * inner_elems
+        for k in 0..inner_elems {
+            let best = src[s * inner_elems + k]
+            for t in (s + 1)..e {
+                let v = src[t * inner_elems + k]
+                if v < best || v.is_nan() { best = v }
+            }
+            out[ob + k] = best
+        }
+    }
+    Tensor { dims: out_shape, values: out }
+}
+
+/// Applies numerically stable softmax along each variable-length sequence's token axis
+/// independently for each inner feature position, returning a `RaggedTensor` with identical offsets.
+pub fn RaggedTensor.softmax_per_item(r: RaggedTensor) -> RaggedTensor fails { Error } {
+    let b = r.batch_size()
+    let inner_elems = elements(r.inner_shape())?
+    let src = r.values.data()
+    let out = Vec.filled(src.len(), 0.0f32)
+    for i in 0..b {
+        let s = r.offsets[i]
+        let e = r.offsets[i + 1]
+        if e == s { continue }
+        for k in 0..inner_elems {
+            let max_v = std.f64.NEG_INFINITY
+            for t in s..e {
+                let v = src[t * inner_elems + k].to_f64()
+                if v > max_v { max_v = v }
+            }
+            let sum_e: f64 = 0.0
+            for t in s..e {
+                let ex = (src[t * inner_elems + k].to_f64() - max_v).exp()
+                out[t * inner_elems + k] = ex.to_f32()
+                sum_e += ex
+            }
+            let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+            for t in s..e {
+                out[t * inner_elems + k] = (out[t * inner_elems + k].to_f64() * inv).to_f32()
+            }
+        }
+    }
+    RaggedTensor {
+        values: Tensor { dims: r.values.dims.clone(), values: out },
+        offsets: r.offsets.clone(),
+    }
+}
+
+/// Alias for `RaggedTensor.softmax_per_item`.
+pub fn RaggedTensor.softmax(r: RaggedTensor) -> RaggedTensor fails { Error } {
+    r.softmax_per_item()?
+}
+
+/// Computes the per-sequence Lp vector norm (`p > 0`, including `p == 1.0`, `p == 2.0`,
+/// and `std.f32.INFINITY`) along each item's token axis, returning `[batch_size, ...inner]`.
+pub fn RaggedTensor.norm_per_item(r: RaggedTensor, p: f32) -> Tensor fails { Error } {
+    if p.is_nan() || p <= 0.0 { fail .InvalidHyperparameter }
+    let b = r.batch_size()
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    out_shape.push(b)
+    for d in inner_shape { out_shape.push(d) }
+    let out = Vec.filled(b * inner_elems, 0.0f32)
+    let src = r.values.data()
+    let is_inf = !p.is_finite()
+    let p64 = p.to_f64()
+    let inv_p = if is_inf { 0.0 } else { 1.0 / p64 }
+    for i in 0..b {
+        let s = r.offsets[i]
+        let e = r.offsets[i + 1]
+        if e == s { continue }
+        let ob = i * inner_elems
+        for k in 0..inner_elems {
+            if is_inf {
+                let m: f64 = 0.0
+                for t in s..e {
+                    let av = src[t * inner_elems + k].to_f64().abs()
+                    if av > m { m = av }
+                }
+                out[ob + k] = m.to_f32()
+            } else if p == 2.0 {
+                let acc: f64 = 0.0
+                for t in s..e {
+                    let v = src[t * inner_elems + k].to_f64()
+                    acc += v * v
+                }
+                out[ob + k] = acc.sqrt().to_f32()
+            } else if p == 1.0 {
+                let acc: f64 = 0.0
+                for t in s..e { acc += src[t * inner_elems + k].to_f64().abs() }
+                out[ob + k] = acc.to_f32()
+            } else {
+                let acc: f64 = 0.0
+                for t in s..e {
+                    let av = src[t * inner_elems + k].to_f64().abs()
+                    if av > 0.0 { acc += (p64 * av.ln()).exp() }
+                }
+                out[ob + k] = if acc > 0.0 { (inv_p * acc.ln()).exp().to_f32() } else { 0.0 }
+            }
+        }
+    }
+    Tensor { dims: out_shape, values: out }
+}
+
+/// Concatenates two `RaggedTensor`s with identical sequence offsets along inner feature axis `axis`
+/// (`axis >= 1`), e.g. combining `[total, D1]` and `[total, D2]` along `axis = 1` into `[total, D1 + D2]`.
+pub fn RaggedTensor.concat(a: RaggedTensor, b: RaggedTensor, axis: u64) -> RaggedTensor fails { Error } {
+    if axis == 0 {
+        return RaggedTensor.concat_sequences(a, b)?
+    }
+    if !a.offsets.view_of().eq(b.offsets.view_of()) { fail .IncompatibleShapes }
+    let v = Tensor.concat([a.values.clone(), b.values.clone()], axis)?
+    RaggedTensor { values: move v, offsets: a.offsets.clone() }
+}
+
+/// Concatenates each corresponding pair of sequences `(a[i], b[i])` along the token axis `0`,
+/// producing a `RaggedTensor` of the same batch size with lengths `len_a[i] + len_b[i]`.
+pub fn RaggedTensor.concat_sequences(a: RaggedTensor, b: RaggedTensor) -> RaggedTensor fails { Error } {
+    let batch = a.batch_size()
+    if b.batch_size() != batch { fail .IncompatibleShapes }
+    if !a.inner_shape().eq(b.inner_shape()) { fail .IncompatibleShapes }
+    let inner_shape = a.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let total_len = a.total_len() + b.total_len()
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    out_shape.push(total_len)
+    for d in inner_shape { out_shape.push(d) }
+    let out_vals: Vec<f32> = Vec.with_capacity(total_len * inner_elems)
+    let out_offsets: Vec<u64> = Vec.with_capacity(batch + 1)
+    out_offsets.push(0)
+    let ad = a.values.data()
+    let bd = b.values.data()
+    let cur: u64 = 0
+    for i in 0..batch {
+        let as0 = a.offsets[i]
+        let ae0 = a.offsets[i + 1]
+        let bs0 = b.offsets[i]
+        let be0 = b.offsets[i + 1]
+        for v in ad[as0 * inner_elems..ae0 * inner_elems] { out_vals.push(v) }
+        for v in bd[bs0 * inner_elems..be0 * inner_elems] { out_vals.push(v) }
+        cur += (ae0 - as0) + (be0 - bs0)
+        out_offsets.push(cur)
+    }
+    RaggedTensor {
+        values: Tensor { dims: out_shape, values: out_vals },
+        offsets: out_offsets,
+    }
+}
+
+/// Concatenates multiple `RaggedTensor` batches along the batch dimension, merging all sequences
+/// into one contiguous packed batch.
+pub fn RaggedTensor.concat_batches(batches: [RaggedTensor]) -> RaggedTensor fails { Error } {
+    if batches.is_empty() { fail .EmptyAxis(0) }
+    let inner_shape = batches[0].inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let total_len: u64 = 0
+    let total_batch: u64 = 0
+    for r in batches {
+        if !r.inner_shape().eq(inner_shape) { fail .IncompatibleShapes }
+        if total_len > std.u64.MAX - r.total_len() { fail .ShapeOverflow }
+        total_len += r.total_len()
+        total_batch += r.batch_size()
+    }
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    out_shape.push(total_len)
+    for d in inner_shape { out_shape.push(d) }
+    let out_vals: Vec<f32> = Vec.with_capacity(total_len * inner_elems)
+    let out_offsets: Vec<u64> = Vec.with_capacity(total_batch + 1)
+    out_offsets.push(0)
+    let base: u64 = 0
+    for r in batches {
+        for v in r.values.data() { out_vals.push(v) }
+        for i in 1..r.offsets.len() {
+            out_offsets.push(base + r.offsets[i])
+        }
+        base += r.total_len()
+    }
+    RaggedTensor {
+        values: Tensor { dims: out_shape, values: out_vals },
+        offsets: out_offsets,
+    }
+}
+
+/// Gathers tokens from each sequence `i` using local per-sequence indices `indices[i]`
+/// (each entry in `0..lengths[i]`), returning a new `RaggedTensor` with gathered sequences.
+pub fn RaggedTensor.gather_per_item(
+    r: RaggedTensor,
+    indices: [Vec<u64>],
+) -> RaggedTensor fails { Error } {
+    let b = r.batch_size()
+    if indices.len() != b { fail .IncompatibleShapes }
+    let inner_shape = r.inner_shape()
+    let inner_elems = elements(inner_shape)?
+    let total_out: u64 = 0
+    let out_offsets: Vec<u64> = Vec.with_capacity(b + 1)
+    out_offsets.push(0)
+    for i in 0..b {
+        let len = r.offsets[i + 1] - r.offsets[i]
+        for idx in indices[i] {
+            if idx >= len { fail .OutOfBounds { axis: 0, index: idx } }
+        }
+        total_out += indices[i].len()
+        out_offsets.push(total_out)
+    }
+    let out_shape: Vec<u64> = Vec.with_capacity(inner_shape.len() + 1)
+    out_shape.push(total_out)
+    for d in inner_shape { out_shape.push(d) }
+    let _ = elements(out_shape.view_of())?
+    let out_vals: Vec<f32> = Vec.with_capacity(total_out * inner_elems)
+    let src = r.values.data()
+    for i in 0..b {
+        let base = r.offsets[i]
+        for idx in indices[i] {
+            let off = (base + idx) * inner_elems
+            for v in src[off..off + inner_elems] { out_vals.push(v) }
+        }
+    }
+    RaggedTensor {
+        values: Tensor { dims: out_shape, values: out_vals },
+        offsets: out_offsets,
+    }
+}
+
+/// Gathers tokens from each sequence using `IndexTensor` local indices (supports negative indexing).
+pub fn RaggedTensor.gather(
+    r: RaggedTensor,
+    indices: [IndexTensor],
+) -> RaggedTensor fails { Error } {
+    let b = r.batch_size()
+    if indices.len() != b { fail .IncompatibleShapes }
+    let u_indices: Vec<Vec<u64>> = Vec.with_capacity(b)
+    for i in 0..b {
+        if indices[i].rank() != 1 { fail .RankMismatch { expected: 1, actual: indices[i].rank() } }
+        let len = r.offsets[i + 1] - r.offsets[i]
+        let row: Vec<u64> = Vec.with_capacity(indices[i].numel())
+        for raw in indices[i].data() {
+            let norm = if raw < 0 { raw + len.to_i64() } else { raw }
+            let pos = check_i64_index(norm, 0, len)?
+            row.push(pos)
+        }
+        u_indices.push(move row)
+    }
+    r.gather_per_item(u_indices.view_of())?
+}
+
+// --- NestedTensor wrapper (full compute parity with RaggedTensor) ---
 
 /// Nested jagged tensor storing variable-length sequences contiguously (`RaggedTensor` companion).
 pub struct NestedTensor {
@@ -292,10 +582,114 @@ pub fn NestedTensor.cu_seqlens(nt: NestedTensor) -> [u64] { nt.inner.offsets.vie
 pub fn NestedTensor.lengths(nt: NestedTensor) -> Vec<u64> { nt.inner.lengths() }
 /// Returns the number of variable-length sequences in the nested batch.
 pub fn NestedTensor.batch_size(nt: NestedTensor) -> u64 { nt.inner.batch_size() }
+/// Returns the total packed token length across all sequences.
+pub fn NestedTensor.total_len(nt: NestedTensor) -> u64 { nt.inner.total_len() }
+/// Returns the maximum sequence length across the nested batch.
+pub fn NestedTensor.max_seqlen(nt: NestedTensor) -> u64 { nt.inner.max_seqlen() }
+/// Returns the trailing feature dimensions shared by all sequences.
+pub fn NestedTensor.inner_shape(nt: NestedTensor) -> [u64] { nt.inner.inner_shape() }
+/// Extracts sequence `batch_idx` from the nested tensor.
+pub fn NestedTensor.slice_item(nt: NestedTensor, batch_idx: u64) -> Tensor fails { Error } {
+    nt.inner.slice_item(batch_idx)?
+}
+/// Converts `nt` to a padded dense tensor `[B, max_len, ...inner]` and `[B, max_len]` mask.
+pub fn NestedTensor.to_padded(nt: NestedTensor, pad_value: f32) -> (Tensor, Tensor) fails { Error } {
+    nt.inner.to_padded(pad_value)?
+}
 /// Splits `nt` back into its constituent variable-length `Tensor`s, failing `.EmptyAxis(0)` if any sequence is empty.
 pub fn NestedTensor.unbind(nt: NestedTensor) -> Vec<Tensor> fails { Error } { nt.inner.unbind()? }
 
-// --- Padding-free `ragged_linear` and `varlen_attention` (eager) ---
+/// Applies elementwise unary op `op` across all packed elements of `nt`.
+pub fn NestedTensor.unary(nt: NestedTensor, op: Unary) -> NestedTensor {
+    NestedTensor { inner: nt.inner.unary(op) }
+}
+/// Applies elementwise ReLU to `nt`.
+pub fn NestedTensor.relu(nt: NestedTensor) -> NestedTensor { NestedTensor { inner: nt.inner.relu() } }
+/// Applies elementwise GELU to `nt`.
+pub fn NestedTensor.gelu(nt: NestedTensor) -> NestedTensor { NestedTensor { inner: nt.inner.gelu() } }
+/// Applies elementwise SiLU to `nt`.
+pub fn NestedTensor.silu(nt: NestedTensor) -> NestedTensor { NestedTensor { inner: nt.inner.silu() } }
+/// Applies elementwise tanh to `nt`.
+pub fn NestedTensor.tanh(nt: NestedTensor) -> NestedTensor { NestedTensor { inner: nt.inner.tanh() } }
+/// Applies elementwise sigmoid to `nt`.
+pub fn NestedTensor.sigmoid(nt: NestedTensor) -> NestedTensor { NestedTensor { inner: nt.inner.sigmoid() } }
+/// Negates every element of `nt`.
+pub fn NestedTensor.neg(nt: NestedTensor) -> NestedTensor { NestedTensor { inner: nt.inner.neg() } }
+/// Scales every element of `nt` by `factor`.
+pub fn NestedTensor.scale(nt: NestedTensor, factor: f32) -> NestedTensor fails { Error } {
+    NestedTensor { inner: nt.inner.scale(factor)? }
+}
+/// Elementwise addition of two `NestedTensor`s with matching offsets.
+pub fn NestedTensor.add(a: NestedTensor, b: NestedTensor) -> NestedTensor fails { Error } {
+    NestedTensor { inner: a.inner.add(b.inner)? }
+}
+/// Elementwise subtraction of two `NestedTensor`s with matching offsets.
+pub fn NestedTensor.sub(a: NestedTensor, b: NestedTensor) -> NestedTensor fails { Error } {
+    NestedTensor { inner: a.inner.sub(b.inner)? }
+}
+/// Elementwise multiplication of two `NestedTensor`s with matching offsets.
+pub fn NestedTensor.mul(a: NestedTensor, b: NestedTensor) -> NestedTensor fails { Error } {
+    NestedTensor { inner: a.inner.mul(b.inner)? }
+}
+/// Elementwise division of two `NestedTensor`s with matching offsets.
+pub fn NestedTensor.div(a: NestedTensor, b: NestedTensor) -> NestedTensor fails { Error } {
+    NestedTensor { inner: a.inner.div(b.inner)? }
+}
+/// Broadcasts feature `bias` across all packed tokens in `nt`.
+pub fn NestedTensor.add_bias(nt: NestedTensor, bias: Tensor) -> NestedTensor fails { Error } {
+    NestedTensor { inner: nt.inner.add_bias(bias)? }
+}
+/// Sums each sequence in `nt` into `[batch_size, ...inner]`.
+pub fn NestedTensor.sum_per_item(nt: NestedTensor) -> Tensor fails { Error } {
+    nt.inner.sum_per_item()?
+}
+/// Averages each sequence in `nt` into `[batch_size, ...inner]`.
+pub fn NestedTensor.mean_per_item(nt: NestedTensor) -> Tensor fails { Error } {
+    nt.inner.mean_per_item()?
+}
+/// Computes per-sequence max of `nt` into `[batch_size, ...inner]`.
+pub fn NestedTensor.max_per_item(nt: NestedTensor) -> Tensor fails { Error } {
+    nt.inner.max_per_item()?
+}
+/// Computes per-sequence min of `nt` into `[batch_size, ...inner]`.
+pub fn NestedTensor.min_per_item(nt: NestedTensor) -> Tensor fails { Error } {
+    nt.inner.min_per_item()?
+}
+/// Computes per-sequence softmax along each sequence's token axis.
+pub fn NestedTensor.softmax_per_item(nt: NestedTensor) -> NestedTensor fails { Error } {
+    NestedTensor { inner: nt.inner.softmax_per_item()? }
+}
+/// Computes per-sequence Lp norm along each sequence's token axis.
+pub fn NestedTensor.norm_per_item(nt: NestedTensor, p: f32) -> Tensor fails { Error } {
+    nt.inner.norm_per_item(p)?
+}
+/// Concatenates two `NestedTensor`s along `axis` (`axis == 0` concatenates per-item sequences; `axis >= 1` concatenates features).
+pub fn NestedTensor.concat(a: NestedTensor, b: NestedTensor, axis: u64) -> NestedTensor fails { Error } {
+    NestedTensor { inner: a.inner.concat(b.inner, axis)? }
+}
+/// Gathers local per-sequence token indices from `nt`.
+pub fn NestedTensor.gather_per_item(nt: NestedTensor, indices: [Vec<u64>]) -> NestedTensor fails { Error } {
+    NestedTensor { inner: nt.inner.gather_per_item(indices)? }
+}
+/// Padding-free linear projection on `NestedTensor`.
+pub fn NestedTensor.linear(
+    nt: NestedTensor,
+    weight: Tensor,
+    bias: Option<Tensor>,
+) -> NestedTensor fails { Error } {
+    NestedTensor { inner: ragged_linear(nt.inner, weight, bias)? }
+}
+/// Padding-free variable-length scaled dot-product attention on `NestedTensor`.
+pub fn NestedTensor.varlen_attention(
+    q: NestedTensor,
+    k: NestedTensor,
+    v: NestedTensor,
+    causal: bool,
+) -> NestedTensor fails { Error } {
+    NestedTensor { inner: varlen_attention(q.inner, k.inner, v.inner, causal)? }
+}
+
+// --- Padding-free `ragged_linear` and tiled online-softmax `varlen_attention` (eager) ---
 
 /// Padding-free linear projection `y = x @ weight (+ bias)` executed as a single packed GEMM
 /// over `[total_tokens, ..., in_features]` without allocating or computing on padding tokens.
@@ -315,6 +709,9 @@ pub fn ragged_linear(
     RaggedTensor { values: move final_v, offsets: x.offsets.clone() }
 }
 
+// Zero-allocation stack-tiled online FlashAttention kernel per packed sequence (no Vec<f64> heap alloc!).
+@inline(never)
+@overflow(wrap)
 priv fn varlen_sdpa_slice(
     q_data: [f32],
     k_data: [f32],
@@ -330,45 +727,95 @@ priv fn varlen_sdpa_slice(
     causal: bool,
     mut out: [f32],
 ) {
-    let scale = 1.0 / head_dim.to_f64().sqrt()
+    let scale = (1.0 / head_dim.to_f64().sqrt()).to_f32()
     let repeats = num_heads / num_kv_heads
     let q_tok_stride = num_heads * head_dim
     let k_tok_stride = num_kv_heads * head_dim
     let v_tok_stride = num_kv_heads * v_dim
     let o_tok_stride = num_heads * v_dim
-    let scores = Vec.filled(kv_len, 0.0f64)
+
+    // Bc = 32 fixed stack tile for streaming online softmax (zero heap allocation!).
+    let tile_scores: [f32; 32] = [0.0; 32]
+    let d8 = head_dim / 8
+    let v8 = v_dim / 8
 
     for h in 0..num_heads {
         let kvh = h / repeats
         for qi in 0..q_len {
             let q_off = (q_start + qi) * q_tok_stride + h * head_dim
-            let max_s = std.f64.NEG_INFINITY
-            let limit = if causal { std.num.min(qi + 1, kv_len) } else { kv_len }
-            for ki in 0..limit {
-                let k_off = (kv_start + ki) * k_tok_stride + kvh * head_dim
-                let dot: f64 = 0.0
-                for d in 0..head_dim {
-                    dot += q_data[q_off + d].to_f64() * k_data[k_off + d].to_f64()
-                }
-                let sc = dot * scale
-                scores[ki] = sc
-                if sc > max_s { max_s = sc }
-            }
-            let sum_exp: f64 = 0.0
-            for ki in 0..limit {
-                let e = (scores[ki] - max_s).exp()
-                scores[ki] = e
-                sum_exp += e
-            }
-            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
             let o_off = (q_start + qi) * o_tok_stride + h * v_dim
-            for d in 0..v_dim {
-                let acc: f64 = 0.0
-                for ki in 0..limit {
-                    let v_off = (kv_start + ki) * v_tok_stride + kvh * v_dim
-                    acc += (scores[ki] * inv_sum) * v_data[v_off + d].to_f64()
+            let limit = if causal { std.num.min(qi + 1, kv_len) } else { kv_len }
+            for d in 0..v_dim { out[o_off + d] = 0.0 }
+            if limit == 0 { continue }
+
+            let m_run = std.f32.NEG_INFINITY
+            let l_run: f32 = 0.0
+            let kb: u64 = 0
+            while kb < limit {
+                let k_end = std.num.min(kb + 32, limit)
+                let tile_n = k_end - kb
+                let m_blk = std.f32.NEG_INFINITY
+                for ti in 0..tile_n {
+                    let ki = kb + ti
+                    let k_off = (kv_start + ki) * k_tok_stride + kvh * head_dim
+                    let vacc = std.simd.f32x8.splat(0.0)
+                    for q in 0..d8 {
+                        let off = q * 8
+                        let qv = std.simd.f32x8.load_slice(q_data, q_off + off)
+                        let kv = std.simd.f32x8.load_slice(k_data, k_off + off)
+                        vacc = std.simd.f32x8.fma(qv, kv, vacc)
+                    }
+                    let dot = std.simd.f32x8.reduce_add(vacc)
+                    for d in d8 * 8..head_dim {
+                        dot += q_data[q_off + d] * k_data[k_off + d]
+                    }
+                    let sc = dot * scale
+                    tile_scores[ti] = sc
+                    if sc > m_blk { m_blk = sc }
                 }
-                out[o_off + d] = acc.to_f32()
+
+                let m_new = if m_blk > m_run { m_blk } else { m_run }
+                let alpha = if l_run > 0.0 { (m_run - m_new).exp() } else { 0.0 }
+                if l_run > 0.0 && alpha != 1.0 {
+                    let va = std.simd.f32x8.splat(alpha)
+                    for q in 0..v8 {
+                        let off = o_off + q * 8
+                        let ov = std.simd.f32x8.load_slice(out, off) * va
+                        std.simd.f32x8.store_slice(ov, mut out, off)
+                    }
+                    for d in v8 * 8..v_dim { out[o_off + d] = out[o_off + d] * alpha }
+                }
+                l_run = l_run * alpha
+
+                for ti in 0..tile_n {
+                    let w = (tile_scores[ti] - m_new).exp()
+                    l_run += w
+                    let ki = kb + ti
+                    let v_off = (kv_start + ki) * v_tok_stride + kvh * v_dim
+                    let vw = std.simd.f32x8.splat(w)
+                    for q in 0..v8 {
+                        let off = q * 8
+                        let ov = std.simd.f32x8.load_slice(out, o_off + off)
+                        let vv = std.simd.f32x8.load_slice(v_data, v_off + off)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(vw, vv, ov), mut out, o_off + off)
+                    }
+                    for d in v8 * 8..v_dim {
+                        out[o_off + d] = out[o_off + d] + w * v_data[v_off + d]
+                    }
+                }
+                m_run = m_new
+                kb = k_end
+            }
+
+            if l_run > 0.0 {
+                let inv_l = 1.0 / l_run
+                let vinv = std.simd.f32x8.splat(inv_l)
+                for q in 0..v8 {
+                    let off = o_off + q * 8
+                    let ov = std.simd.f32x8.load_slice(out, off) * vinv
+                    std.simd.f32x8.store_slice(ov, mut out, off)
+                }
+                for d in v8 * 8..v_dim { out[o_off + d] = out[o_off + d] * inv_l }
             }
         }
     }
@@ -376,8 +823,8 @@ priv fn varlen_sdpa_slice(
 
 /// Padding-free variable-length scaled dot-product attention across a packed batch of sequences.
 /// Supports `[total_tokens, D]` (single head) and `[total_tokens, H, Dh]` (multi-head & GQA)
-/// layouts, executing attention strictly within each sequence's `[offsets[b]..offsets[b+1]]`
-/// bounds with zero padding compute and zero cross-sequence leakage.
+/// layouts, executing stack-tiled online-softmax attention strictly within each sequence's
+/// `[offsets[b]..offsets[b+1]]` bounds with zero padding compute and zero cross-sequence leakage.
 pub fn varlen_attention(
     q: RaggedTensor,
     k: RaggedTensor,
@@ -470,8 +917,9 @@ pub fn Graph.ragged_linear(
 }
 
 /// Differentiable padding-free variable-length scaled dot-product attention in `Graph` IR.
-/// Supports `[total_tokens, D]` and `[total_tokens, H, Dh]` (including GQA) with full VJP & JVP
-/// and strict per-sequence isolation.
+/// Lowers directly to first-class `Op.FlashAttnVarlen` in `O(1)` graph nodes (independent of batch size)
+/// whenever `head_dim == v_dim`, supporting `[total_tokens, D]` and `[total_tokens, H, Dh]`
+/// (including GQA) with full VJP & JVP and strict per-sequence isolation.
 pub fn Graph.varlen_attention(
     mut g: Graph,
     q: RaggedNode,
@@ -491,14 +939,47 @@ pub fn Graph.varlen_attention(
     if qs.len() != 2 && qs.len() != 3 { fail .RankMismatch { expected: 3, actual: qs.len() } }
 
     let is_multihead = qs.len() == 3
-    let repeats: u64 = if is_multihead {
+    let (head_dim, v_dim, repeats): (u64, u64, u64) = if is_multihead {
         if ks[1] != vs[1] || ks[2] != qs[2] || qs[1] % ks[1] != 0 { fail .IncompatibleShapes }
-        qs[1] / ks[1]
+        (qs[2], vs[2], qs[1] / ks[1])
     } else {
         if ks[1] != qs[1] { fail .IncompatibleShapes }
-        1
+        (qs[1], vs[1], 1)
     }
 
+    let max_q: u64 = 0
+    let max_k: u64 = 0
+    for b in 0..batch {
+        let ql = q.offsets[b + 1] - q.offsets[b]
+        let kl = k.offsets[b + 1] - k.offsets[b]
+        if ql == 0 || kl == 0 { fail .EmptyAxis(0) }
+        if causal && ql != kl { fail .IncompatibleShapes }
+        if ql > max_q { max_q = ql }
+        if kl > max_k { max_k = kl }
+    }
+
+    // Fast O(1)-IR packed path via first-class `Op.FlashAttnVarlen` (zero per-sequence unrolling!).
+    if head_dim == v_dim {
+        let cu_q_vals = [o.to_i64() for o in q.offsets]
+        let cu_k_vals = [o.to_i64() for o in k.offsets]
+        let cu_q = g.i64_constant(IndexTensor.from_vec([q.offsets.len()], move cu_q_vals)?)?
+        let cu_k = g.i64_constant(IndexTensor.from_vec([k.offsets.len()], move cu_k_vals)?)?
+        let scale = (1.0 / head_dim.to_f64().sqrt()).to_f32()
+        if is_multihead {
+            let out = g.flash_attn_varlen(
+                q.values, k.values, v.values, cu_q, cu_k, max_q, max_k, scale, causal, 0,
+            )?
+            return RaggedNode { values: out, offsets: q.offsets.clone() }
+        }
+        let q3 = g.reshape(q.values, [qs[0], 1, head_dim])?
+        let k3 = g.reshape(k.values, [ks[0], 1, head_dim])?
+        let v3 = g.reshape(v.values, [vs[0], 1, head_dim])?
+        let out3 = g.flash_attn_varlen(q3, k3, v3, cu_q, cu_k, max_q, max_k, scale, causal, 0)?
+        let out2 = g.reshape(out3, [qs[0], head_dim])?
+        return RaggedNode { values: out2, offsets: q.offsets.clone() }
+    }
+
+    // Fallback when `v_dim != head_dim`.
     let mask_spec: AttentionMaskSpec = if causal { .Causal } else { .Full }
     let seq_outs: Vec<Node> = Vec.with_capacity(batch)
     for b in 0..batch {
@@ -506,8 +987,6 @@ pub fn Graph.varlen_attention(
         let ql = q.offsets[b + 1] - q0
         let k0 = k.offsets[b]
         let kl = k.offsets[b + 1] - k0
-        if ql == 0 || kl == 0 { fail .EmptyAxis(0) }
-        if causal && ql != kl { fail .IncompatibleShapes }
         let qb = g.narrow(q.values, 0, q0, ql)?
         let kb = g.narrow(k.values, 0, k0, kl)?
         let vb = g.narrow(v.values, 0, k0, kl)?

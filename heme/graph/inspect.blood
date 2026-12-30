@@ -1,5 +1,6 @@
-/// Graph inspection, summary reporting, Graphviz DOT visualization, and step-level CPU
-/// profiling via `std.perf.now_ns()` (zero capabilities).
+/// Graph inspection, summary reporting, Graphviz DOT visualization, and step/instruction-level
+/// CPU profiling (unfused, fused, parallel, and custom BLAS) with memory/allocation/peak-RAM
+/// tracking and Chrome Trace / Perfetto JSON export via `std.perf.now_ns()` (zero capabilities).
 namespace heme
 
 // --- Operation labels and FLOP estimation ---
@@ -136,6 +137,8 @@ priv fn op_label(op: Op) -> str {
 priv fn op_trace_category(label: str) -> str {
     if std.text.starts_with(label, "Leaf.") {
         "leaf"
+    } else if std.text.starts_with(label, "Fused.") {
+        "fused"
     } else if std.text.contains(label, "Matmul") {
         "matmul"
     } else if std.text.starts_with(label, "Unary.") || std.text.starts_with(label, "Binary.")
@@ -151,6 +154,8 @@ priv fn op_trace_category(label: str) -> str {
         "fft"
     } else if label == "Cond" || std.text.starts_with(label, "WhileLoop") || std.text.starts_with(label, "Scan") {
         "control_flow"
+    } else if label == "PagedAttn" || label == "FlashAttnVarlen" {
+        "attention"
     } else {
         "op"
     }
@@ -163,6 +168,11 @@ priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
 
 priv fn sat_add_u64(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn step_tensor_bytes(steps: [Step], slot: u64) -> u64 {
+    let s = steps[slot]
+    sat_mul_u64(shape_numel(s.shape), s.dtype.byte_size())
 }
 
 priv fn unary_flops_per_elem(op: Unary) -> u64 {
@@ -293,7 +303,7 @@ pub fn Graph.summary(g: Graph) -> GraphSummary {
             _ => {
                 estimated_activation_bytes = sat_add_u64(
                     estimated_activation_bytes,
-                    sat_mul_u64(numel, 4),
+                    sat_mul_u64(numel, s.dtype.byte_size()),
                 )
             }
         }
@@ -398,9 +408,21 @@ pub fn Graph.to_dot(g: Graph) -> str {
     out
 }
 
-// --- Per-step CPU profiler ---
+// --- Per-step / per-fused-instruction CPU profiler with memory/allocation/peak-RAM tracking ---
 
-/// Timing and cost measurement for one recorded graph step.
+/// Execution mode recorded by `ProfileReport`.
+@derive(Copy, Eq, Show)
+pub enum ProfileMode {
+    /// Step-by-step unfused CPU execution (`Graph.profile`, `Graph.profile_to`).
+    Unfused
+    /// Compiled & fused CPU execution plan (`Graph.profile_fused`, `Graph.profile_to_fused`).
+    Fused
+    /// Compiled, fused & multi-threaded parallel CPU execution (`Graph.profile_parallel`).
+    Parallel
+}
+
+/// Timing, FLOP, memory/allocation, and effective bandwidth measurement for one profiled step
+/// or fused instruction.
 pub struct StepProfile {
     pub slot: u64
     pub name: Option<str>
@@ -409,12 +431,24 @@ pub struct StepProfile {
     pub elapsed_ns: u64
     pub estimated_flops: u64
     pub start_ns: u64 = 0
+    pub dtype: DType = .F32
+    pub live_bytes: u64 = 0
+    pub alloc_bytes: u64 = 0
+    pub mem_read_bytes: u64 = 0
+    pub mem_write_bytes: u64 = 0
+    pub bandwidth_gb_s: f64 = 0.0
+    pub fused_ops: u64 = 1
 }
 
-/// Complete step-by-step CPU execution profile produced by `Graph.profile` or `Graph.profile_to`.
+/// Complete CPU execution profile produced by `Graph.profile*`, including per-step timings,
+/// peak live memory, actual buffer allocation bytes, and total memory traffic.
 pub struct ProfileReport {
     pub total_ns: u64
     pub steps: Vec<StepProfile>
+    pub mode: ProfileMode = .Unfused
+    pub peak_live_bytes: u64 = 0
+    pub total_alloc_bytes: u64 = 0
+    pub total_bytes_moved: u64 = 0
 }
 
 /// Returns up to `k` steps sorted by descending `elapsed_ns` (ties broken by ascending `slot`).
@@ -440,9 +474,15 @@ pub fn ProfileReport.top_slowest(r: ProfileReport, k: u64) -> Vec<StepProfile> {
     out
 }
 
-/// Formats `r` as a readable profiling table showing timing, share of total runtime, and FLOPs.
+/// Formats `r` as a readable profiling table showing timing, share of total runtime, FLOPs,
+/// live RAM, allocations, and effective bandwidth.
 pub fn ProfileReport.to_string(r: ProfileReport) -> str {
-    let out = "ProfileReport (total: ${r.total_ns} ns, steps: ${r.steps.len()})\n"
+    let mode_s = match r.mode {
+        .Unfused => "Unfused"
+        .Fused => "Fused"
+        .Parallel => "Parallel"
+    }
+    let out = "ProfileReport (mode: ${mode_s}, total: ${r.total_ns} ns, steps: ${r.steps.len()}, peak_live: ${r.peak_live_bytes} B, alloc: ${r.total_alloc_bytes} B)\n"
     for sp in r.steps {
         let shape_str = format_shape(sp.shape)
         let pct: u64 = if r.total_ns > 0 {
@@ -451,9 +491,9 @@ pub fn ProfileReport.to_string(r: ProfileReport) -> str {
             0
         }
         if sp.name is .Some(n) {
-            out.push("  #${sp.slot} [${n}] ${sp.op_label} ${shape_str}: ${sp.elapsed_ns} ns (${pct}%), ${sp.estimated_flops} flops\n")
+            out.push("  #${sp.slot} [${n}] ${sp.op_label} ${shape_str}: ${sp.elapsed_ns} ns (${pct}%), ${sp.estimated_flops} flops, live=${sp.live_bytes} B, alloc=${sp.alloc_bytes} B\n")
         } else {
-            out.push("  #${sp.slot} ${sp.op_label} ${shape_str}: ${sp.elapsed_ns} ns (${pct}%), ${sp.estimated_flops} flops\n")
+            out.push("  #${sp.slot} ${sp.op_label} ${shape_str}: ${sp.elapsed_ns} ns (${pct}%), ${sp.estimated_flops} flops, live=${sp.live_bytes} B, alloc=${sp.alloc_bytes} B\n")
         }
     }
     out
@@ -479,8 +519,16 @@ priv fn format_ns_as_us(ns: u64) -> str {
     }
 }
 
-/// Emits a Chrome Trace Event Format / Perfetto-compatible JSON string containing
-/// `traceEvents` with complete-duration spans (`"ph":"X"`, `"ts"`, `"dur"`, `"name"`, `"cat"`).
+priv fn format_f64_2dp(v: f64) -> str {
+    if !v.is_finite() || v <= 0.0 { return "0.00" }
+    let scaled = (v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Emits a Chrome Trace Event Format JSON string containing one `"ph":"X"` span per profiled
+/// step/instruction (`"ts"`, `"dur"`, `"name"`, `"cat"`, `"args"`).
 pub fn ProfileReport.to_chrome_trace_json(r: ProfileReport) -> str {
     let out = "{\"traceEvents\":["
     let cursor_ns: u64 = 0
@@ -505,62 +553,574 @@ pub fn ProfileReport.to_chrome_trace_json(r: ProfileReport) -> str {
     out
 }
 
-priv fn profile_prefix(mut g: Graph, count: u64) -> ProfileReport fails { Error } {
+/// Emits an enriched Perfetto / Chrome Trace JSON document including process/thread metadata
+/// (`"ph":"M"`), memory/allocation counter tracks (`"ph":"C"` for `live_bytes`, `peak_live_bytes`,
+/// and cumulative `alloc_bytes`), and complete duration spans (`"ph":"X"`) carrying `dtype`,
+/// `live_bytes`, `alloc_bytes`, `mem_read_bytes`, `mem_write_bytes`, `bandwidth_gb_s`, and `fused_ops`.
+pub fn ProfileReport.to_perfetto_trace_json(r: ProfileReport) -> str {
+    let mode_s = match r.mode {
+        .Unfused => "cpu_unfused"
+        .Fused => "cpu_fused"
+        .Parallel => "cpu_parallel"
+    }
+    let out = "{\"traceEvents\":["
+    out.push("{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"heme (${mode_s})\"}}")
+    out.push(",{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":1,\"args\":{\"name\":\"executor\"}}")
+    let cursor_ns: u64 = 0
+    let running_peak: u64 = 0
+    let cum_alloc: u64 = 0
+    for i in 0..r.steps.len() {
+        let sp = r.steps[i]
+        let ts_ns = if sp.start_ns > 0 && sp.start_ns >= cursor_ns {
+            sp.start_ns
+        } else {
+            cursor_ns
+        }
+        cursor_ns = sat_add_u64(ts_ns, sp.elapsed_ns)
+        if sp.live_bytes > running_peak { running_peak = sp.live_bytes }
+        cum_alloc = sat_add_u64(cum_alloc, sp.alloc_bytes)
+        let raw_name = if sp.name is .Some(n) { "${n} (${sp.op_label})" } else { sp.op_label.clone() }
+        let name_esc = escape_json_str(raw_name)
+        let op_esc = escape_json_str(sp.op_label)
+        let cat = op_trace_category(sp.op_label)
+        let dt_s = dtype_sig_tag(sp.dtype)
+        let ts_us = format_ns_as_us(ts_ns)
+        let dur_us = format_ns_as_us(sp.elapsed_ns)
+        let bw_s = format_f64_2dp(sp.bandwidth_gb_s)
+        out.push(",{\"name\":\"${name_esc}\",\"cat\":\"${cat}\",\"ph\":\"X\",\"ts\":${ts_us},\"dur\":${dur_us},\"pid\":1,\"tid\":1,\"args\":{\"slot\":${sp.slot},\"op\":\"${op_esc}\",\"dtype\":\"${dt_s}\",\"shape\":${format_shape(sp.shape)},\"flops\":${sp.estimated_flops},\"elapsed_ns\":${sp.elapsed_ns},\"live_bytes\":${sp.live_bytes},\"alloc_bytes\":${sp.alloc_bytes},\"mem_read_bytes\":${sp.mem_read_bytes},\"mem_write_bytes\":${sp.mem_write_bytes},\"bandwidth_gb_s\":${bw_s},\"fused_ops\":${sp.fused_ops}}}")
+        out.push(",{\"name\":\"memory\",\"ph\":\"C\",\"ts\":${ts_us},\"pid\":1,\"tid\":1,\"args\":{\"live_bytes\":${sp.live_bytes},\"peak_live_bytes\":${running_peak},\"alloc_bytes\":${cum_alloc}}}")
+    }
+    out.push("],\"displayTimeUnit\":\"ns\",\"metadata\":{\"mode\":\"${mode_s}\",\"total_ns\":${r.total_ns},\"peak_live_bytes\":${r.peak_live_bytes},\"total_alloc_bytes\":${r.total_alloc_bytes},\"total_bytes_moved\":${r.total_bytes_moved}}}")
+    out
+}
+
+// --- Liveness & memory traffic helpers for profiling ---
+
+priv fn prof_compute_last_uses(g: Graph, count: u64) -> Vec<u64> {
+    let last_use = Vec.from_fn(count) { i => i }
+    for i in 0..count {
+        let op = g.steps[i].op
+        let (slots, arity) = op_input_slots(op)
+        for k in 0..arity {
+            if slots[k] < count && i > last_use[slots[k]] { last_use[slots[k]] = i }
+        }
+        if step_has_extra_inputs(op) {
+            for s in collect_extra_inputs(g, op) {
+                if s < count && i > last_use[s] { last_use[s] = i }
+            }
+        }
+    }
+    // Pin leaves & update sources to `count` so persistent state stays counted as live.
+    for i in 0..count {
+        if is_leaf_like(g.steps[i].op) { last_use[i] = count }
+    }
+    for u in g.updates {
+        if u.source.slot < count { last_use[u.source.slot] = count }
+        if u.target.slot < count { last_use[u.target.slot] = count }
+    }
+    last_use
+}
+
+priv fn prof_step_read_bytes(g: Graph, slot: u64) -> u64 {
+    let op = g.steps[slot].op
+    if is_leaf_like(op) { return 0 }
+    let bytes: u64 = 0
+    let (slots, arity) = op_input_slots(op)
+    for k in 0..arity {
+        bytes = sat_add_u64(bytes, step_tensor_bytes(g.steps, slots[k]))
+    }
+    if step_has_extra_inputs(op) {
+        for s in collect_extra_inputs(g, op) {
+            bytes = sat_add_u64(bytes, step_tensor_bytes(g.steps, s))
+        }
+    }
+    bytes
+}
+
+priv fn prof_bandwidth_gb_s(read_b: u64, write_b: u64, elapsed_ns: u64) -> f64 {
+    if elapsed_ns == 0 { return 0.0 }
+    let moved = sat_add_u64(read_b, write_b)
+    // bytes / ns == GB/s (10^9 B/s = 1 B/ns).
+    moved.to_f64() / elapsed_ns.to_f64()
+}
+
+priv fn prof_slot_allocated_bytes(g: Graph, slot: u64) -> u64 {
+    let b: u64 = 0
+    if slot < g.values.len() && g.values[slot] is .Some(t) {
+        b = sat_add_u64(b, sat_mul_u64(t.values.len(), 4))
+    }
+    if slot < g.typed_values.len() && g.typed_values[slot] is .Some(tt) {
+        b = sat_add_u64(b, tt.bytes.len())
+    }
+    b
+}
+
+// --- Unfused profiling (default BLAS & custom BLAS) ---
+
+priv fn profile_prefix_with_blas(
+    mut g: Graph,
+    count: u64,
+) -> ProfileReport needs { blas.Blas } fails { Error } {
     g.ready = 0
+    let last_use = prof_compute_last_uses(g, count)
+    let dead_at: Vec<Vec<u64>> = Vec.with_capacity(count + 1)
+    for _ in 0..count + 1 { dead_at.push([]) }
+    let live_bytes: u64 = 0
+    for i in 0..count {
+        let sb = step_tensor_bytes(g.steps, i)
+        if is_leaf_like(g.steps[i].op) {
+            live_bytes = sat_add_u64(live_bytes, sb)
+        } else if last_use[i] < count {
+            dead_at[last_use[i]].push(sb)
+        }
+    }
+    let peak_live = live_bytes
+    let total_alloc: u64 = 0
+    let total_moved: u64 = 0
+
     let profiles: Vec<StepProfile> = Vec.with_capacity(count)
     let sum_ns: u64 = 0
     let wall_start = std.perf.now_ns()
-    provide { blas.Ref, DenseGemm } {
-        for i in 0..count {
-            let s_op = g.steps[i].op
-            let flops = estimate_step_flops(g.steps, i)
-            let label = op_label(s_op)
-            let name = g.node_name(g.steps[i].node)
-            let shape = g.steps[i].shape.clone()
-            let t0 = std.perf.now_ns()
-            let start_ns = if t0 >= wall_start { t0 - wall_start } else { 0 }
-            let elapsed: u64 = if is_leaf_like(s_op) {
-                0
-            } else if step_needs_typed_exec(g.steps, i) {
-                let s0 = std.perf.now_ns()
-                exec_extended_step(mut g, i)?
-                let s1 = std.perf.now_ns()
-                if s1 >= s0 { s1 - s0 } else { 0 }
-            } else {
-                let dst = take_buf(mut g, i)?
-                let s0 = std.perf.now_ns()
-                let outcome = try execute(g.steps[i], g.values, mut dst)
-                let s1 = std.perf.now_ns()
-                g.values[i] = .Some(move dst)
-                outcome?
-                if s1 >= s0 { s1 - s0 } else { 0 }
-            }
-            sum_ns = sat_add_u64(sum_ns, elapsed)
-            profiles.push(StepProfile {
-                slot: i,
-                name,
-                op_label: label,
-                shape,
-                elapsed_ns: elapsed,
-                estimated_flops: flops,
-                start_ns,
-            })
+
+    for i in 0..count {
+        let s_op = g.steps[i].op
+        let flops = estimate_step_flops(g.steps, i)
+        let label = op_label(s_op)
+        let name = g.node_name(g.steps[i].node)
+        let shape = g.steps[i].shape.clone()
+        let dt = g.steps[i].dtype
+        let write_b = if is_leaf_like(s_op) { 0 } else { step_tensor_bytes(g.steps, i) }
+        let read_b = prof_step_read_bytes(g, i)
+        let before_alloc = prof_slot_allocated_bytes(g, i)
+
+        let t0 = std.perf.now_ns()
+        let start_ns = if t0 >= wall_start { t0 - wall_start } else { 0 }
+        let elapsed: u64 = if is_leaf_like(s_op) {
+            0
+        } else if step_needs_typed_exec(g.steps, i) {
+            let s0 = std.perf.now_ns()
+            exec_extended_step(mut g, i)?
+            let s1 = std.perf.now_ns()
+            if s1 >= s0 { s1 - s0 } else { 0 }
+        } else {
+            let dst = take_buf(mut g, i)?
+            let s0 = std.perf.now_ns()
+            let outcome = try execute(g.steps[i], g.values, mut dst)
+            let s1 = std.perf.now_ns()
+            g.values[i] = .Some(move dst)
+            outcome?
+            if s1 >= s0 { s1 - s0 } else { 0 }
         }
+
+        let after_alloc = prof_slot_allocated_bytes(g, i)
+        let step_alloc = if after_alloc > before_alloc { after_alloc - before_alloc } else { 0 }
+        if !is_leaf_like(s_op) {
+            live_bytes = sat_add_u64(live_bytes, write_b)
+            if live_bytes > peak_live { peak_live = live_bytes }
+        }
+        let step_live = live_bytes
+        for freed in dead_at[i] {
+            if live_bytes >= freed { live_bytes -= freed } else { live_bytes = 0 }
+        }
+        total_alloc = sat_add_u64(total_alloc, step_alloc)
+        total_moved = sat_add_u64(total_moved, sat_add_u64(read_b, write_b))
+        sum_ns = sat_add_u64(sum_ns, elapsed)
+
+        profiles.push(StepProfile {
+            slot: i,
+            name,
+            op_label: label,
+            shape,
+            elapsed_ns: elapsed,
+            estimated_flops: flops,
+            start_ns,
+            dtype: dt,
+            live_bytes: step_live,
+            alloc_bytes: step_alloc,
+            mem_read_bytes: read_b,
+            mem_write_bytes: write_b,
+            bandwidth_gb_s: prof_bandwidth_gb_s(read_b, write_b, elapsed),
+            fused_ops: 1,
+        })
     }
+
     let wall_end = std.perf.now_ns()
     let wall_ns = if wall_end >= wall_start { wall_end - wall_start } else { 0 }
     let total_ns = std.num.max(wall_ns, sum_ns)
     g.ready = count
-    ProfileReport { total_ns, steps: profiles }
+    ProfileReport {
+        total_ns,
+        steps: profiles,
+        mode: .Unfused,
+        peak_live_bytes: peak_live,
+        total_alloc_bytes: total_alloc,
+        total_bytes_moved: total_moved,
+    }
 }
 
-/// Evaluates all steps in `g` individually while measuring per-step CPU latency via `std.perf.now_ns()`.
+/// Evaluates all steps in `g` individually while measuring per-step CPU latency, live/peak RAM,
+/// buffer allocations, and effective memory bandwidth via `std.perf.now_ns()`.
 pub fn Graph.profile(mut g: Graph) -> ProfileReport fails { Error } {
-    profile_prefix(mut g, g.steps.len())?
+    provide { blas.Ref, DenseGemm } {
+        profile_prefix_with_blas(mut g, g.steps.len())?
+    }
 }
 
 /// Evaluates and profiles the prefix of `g` ending at `output`.
 pub fn Graph.profile_to(mut g: Graph, output: Node) -> ProfileReport fails { Error } {
     let _ = g.step(output)?
-    profile_prefix(mut g, output.slot + 1)?
+    provide { blas.Ref, DenseGemm } {
+        profile_prefix_with_blas(mut g, output.slot + 1)?
+    }
+}
+
+/// Evaluates and profiles all steps in `g` using a caller-supplied `blas.Blas` provider.
+pub fn Graph.profile_with(mut g: Graph) -> ProfileReport needs { blas.Blas } fails { Error } {
+    profile_prefix_with_blas(mut g, g.steps.len())?
+}
+
+// --- Fused and Parallel CPU plan profiling ---
+
+priv fn prof_instr_meta(
+    g: Graph,
+    instr: CpuInstr,
+    elem_chains: [ElemChainDesc],
+) -> (u64, str, u64, u64) {
+    // Returns (primary_out_slot, label, estimated_flops, fused_ops_count).
+    match instr {
+        .Unary { op, out, .. } => (out, unary_label(op), estimate_step_flops(g.steps, out), 1)
+        .BinaryFlat { op, out, .. }
+        | .BinaryScalarLeft { op, out, .. }
+        | .BinaryScalarRight { op, out, .. }
+        | .BinaryRow2D { op, out, .. }
+        | .BinaryCol2D { op, out, .. }
+        | .BinaryGeneral { op, out, .. } => (out, binary_label(op), estimate_step_flops(g.steps, out), 1)
+        .Matmul2D { m, n, k, out, .. } => (out, "Matmul", sat_mul_u64(sat_mul_u64(2, m), sat_mul_u64(n, k)), 1)
+        .MatmulContigBatch { batches, m, n, k, out, .. } => {
+            (out, "Matmul", sat_mul_u64(sat_mul_u64(2, batches), sat_mul_u64(m, sat_mul_u64(n, k))), 1)
+        }
+        .MatmulGeneral { out, .. } => (out, "Matmul", estimate_step_flops(g.steps, out), 1)
+        .Copy { out, .. } => (out, "Copy", 0, 1)
+        .FillScalar { out, .. } => (out, "FillScalar", 0, 1)
+        .Transpose2D { out, .. } => (out, "Transpose2D", 0, 1)
+        .Permute0213 { out, .. } => (out, "Permute0213", 0, 1)
+        .GatherGeneral { out, .. } => (out, "GatherGeneral", 0, 1)
+        .ReduceAll { op, out, .. }
+        | .ReduceContig { op, out, .. }
+        | .ReduceStrided { op, out, .. } => (out, reduction_label(op), estimate_step_flops(g.steps, out), 1)
+        .LogSoftmaxContig { out, .. }
+        | .LogSoftmaxGeneral { out, .. } => (out, "LogSoftmax", estimate_step_flops(g.steps, out), 1)
+        .Unfold { out, .. } => (out, "Unfold", 0, 1)
+        .Fold { out, .. } => (out, "Fold", 0, 1)
+        .Select { out, .. } => (out, "Select", shape_numel(g.steps[out].shape), 1)
+        .GatherAxis { out, .. } => (out, "Gather", 0, 1)
+        .ScatterAdd { out, .. } => (out, "ScatterAdd", estimate_step_flops(g.steps, out), 1)
+        .IndexSelect { out, .. } => (out, "IndexSelect", 0, 1)
+        .IndexAdd { out, .. } => (out, "IndexAdd", estimate_step_flops(g.steps, out), 1)
+        .Slice { out, .. } => (out, "Slice", 0, 1)
+        .Concat { out, .. } => (out, "Concat", 0, 1)
+        .Pad { out, .. } => (out, "Pad", 0, 1)
+        .TopKIndices { out, .. } => (out, "TopKIndices", estimate_step_flops(g.steps, out), 1)
+        .RandUniform { out, .. } => (out, "RandUniform", estimate_step_flops(g.steps, out), 1)
+        .FusedSoftmax { rows, width, prob_out, .. } => {
+            (prob_out, "Fused.Softmax", sat_mul_u64(5, sat_mul_u64(rows, width)), 2)
+        }
+        .FusedScaleMaskSoftmax { batches, seq_rows, width, probs_out, .. } => {
+            (probs_out, "Fused.ScaleMaskSoftmax", sat_mul_u64(7, sat_mul_u64(batches, sat_mul_u64(seq_rows, width))), 4)
+        }
+        .FusedLayerNorm { rows, width, out, .. } => {
+            (out, "Fused.LayerNorm", sat_mul_u64(8, sat_mul_u64(rows, width)), 9)
+        }
+        .FusedRMSNorm { rows, width, out, .. } => {
+            (out, "Fused.RMSNorm", sat_mul_u64(6, sat_mul_u64(rows, width)), 6)
+        }
+        .FusedMatmul2DBias { m, n, k, relu, out, .. } => {
+            let lbl = if relu { "Fused.MatmulBiasRelu" } else { "Fused.MatmulBias" }
+            let f = sat_add_u64(sat_mul_u64(sat_mul_u64(2, m), sat_mul_u64(n, k)), sat_mul_u64(m, n))
+            (out, lbl, f, if relu { 3 } else { 2 })
+        }
+        .FusedMatmul2DBiasFull { m, n, k, bias_out, .. } => {
+            let f = sat_add_u64(sat_mul_u64(sat_mul_u64(2, m), sat_mul_u64(n, k)), sat_mul_u64(m, n))
+            (bias_out, "Fused.MatmulBias", f, 2)
+        }
+        .FusedBiasRelu2D { rows, width, out, .. } => {
+            (out, "Fused.BiasRelu", sat_mul_u64(2, sat_mul_u64(rows, width)), 2)
+        }
+        .FusedMatmul2DAct { m, n, k, act, out, .. } => {
+            let lbl = if act == 1 { "Fused.MatmulSilu" } else { "Fused.MatmulGelu" }
+            let act_f: u64 = if act == 1 { 5 } else { 8 }
+            let f = sat_add_u64(sat_mul_u64(sat_mul_u64(2, m), sat_mul_u64(n, k)), sat_mul_u64(act_f, sat_mul_u64(m, n)))
+            (out, lbl, f, 2)
+        }
+        .FusedBiasAct2D { rows, width, act, out, .. } => {
+            let lbl = if act == 1 { "Fused.BiasSilu" } else if act == 2 { "Fused.BiasGelu" } else { "Fused.BiasRelu" }
+            (out, lbl, sat_mul_u64(6, sat_mul_u64(rows, width)), 2)
+        }
+        .FusedResidualLayerNorm { rows, width, out, .. } => {
+            (out, "Fused.ResidualLayerNorm", sat_mul_u64(9, sat_mul_u64(rows, width)), 10)
+        }
+        .FusedResidualRMSNorm { rows, width, out, .. } => {
+            (out, "Fused.ResidualRMSNorm", sat_mul_u64(7, sat_mul_u64(rows, width)), 7)
+        }
+        .FusedFlashAttention { batches, q_len, kv_len, head_dim, out, .. } => {
+            let qk = sat_mul_u64(sat_mul_u64(2, batches), sat_mul_u64(q_len, sat_mul_u64(kv_len, head_dim)))
+            (out, "Fused.FlashAttention", sat_mul_u64(2, qk), 5)
+        }
+        .FusedElemChain { chain_idx, out } => {
+            let ops_n = if chain_idx < elem_chains.len() { elem_chains[chain_idx].ops.len() } else { 2 }
+            (out, "Fused.ElemChain", sat_mul_u64(ops_n, shape_numel(g.steps[out].shape)), ops_n)
+        }
+        .FusedReluBackward { out, .. } => (out, "Fused.ReluBackward", shape_numel(g.steps[out].shape), 2)
+        .FusedSwiGLU { out, .. } => (out, "Fused.SwiGLU", sat_mul_u64(6, shape_numel(g.steps[out].shape)), 2)
+        .FusedSiluBackward { out, .. } => (out, "Fused.SiluBackward", sat_mul_u64(6, shape_numel(g.steps[out].shape)), 4)
+        .FusedGeluBackward { out, .. } => (out, "Fused.GeluBackward", sat_mul_u64(10, shape_numel(g.steps[out].shape)), 5)
+        .FusedTanhBackward { out, .. } => (out, "Fused.TanhBackward", sat_mul_u64(3, shape_numel(g.steps[out].shape)), 3)
+        .FusedSigmoidBackward { out, .. } => (out, "Fused.SigmoidBackward", sat_mul_u64(3, shape_numel(g.steps[out].shape)), 3)
+        .FusedRsqrtBackward { out, .. } => (out, "Fused.RsqrtBackward", sat_mul_u64(3, shape_numel(g.steps[out].shape)), 3)
+        .FusedSoftmaxBackward { rows, width, out, .. } => {
+            (out, "Fused.SoftmaxBackward", sat_mul_u64(4, sat_mul_u64(rows, width)), 4)
+        }
+        .FusedLogSoftmaxBackward { rows, width, out, .. } => {
+            (out, "Fused.LogSoftmaxBackward", sat_mul_u64(4, sat_mul_u64(rows, width)), 4)
+        }
+        .FusedRoPE { out, .. } => (out, "Fused.RoPE", sat_mul_u64(4, shape_numel(g.steps[out].shape)), 4)
+        .FusedGradClipValue { out, .. } => (out, "Fused.GradClipValue", sat_mul_u64(2, shape_numel(g.steps[out].shape)), 2)
+        .FusedMseForward { res_out, loss_out, .. } => {
+            (loss_out, "Fused.MseForward", sat_mul_u64(3, shape_numel(g.steps[res_out].shape)), 3)
+        }
+        .FusedSquareBackwardConst { out, .. } => (out, "Fused.SquareBackward", sat_mul_u64(2, shape_numel(g.steps[out].shape)), 2)
+        .FusedAdamPowers { p1_out, .. } => (p1_out, "Fused.AdamPowers", 4, 4)
+        .FusedAdamStep { w_out, .. } => (w_out, "Fused.AdamStep", sat_mul_u64(12, shape_numel(g.steps[w_out].shape)), 10)
+        .FusedSgdStep { w_out, .. } => (w_out, "Fused.SgdStep", sat_mul_u64(4, shape_numel(g.steps[w_out].shape)), 3)
+        .FusedRmspropStep { w_out, .. } => (w_out, "Fused.RmspropStep", sat_mul_u64(8, shape_numel(g.steps[w_out].shape)), 6)
+        .FusedAdagradStep { w_out, .. } => (w_out, "Fused.AdagradStep", sat_mul_u64(6, shape_numel(g.steps[w_out].shape)), 5)
+        .FusedLionStep { w_out, .. } => (w_out, "Fused.LionStep", sat_mul_u64(8, shape_numel(g.steps[w_out].shape)), 6)
+        .Extended { step_slot } => {
+            (step_slot, op_label(g.steps[step_slot].op), estimate_step_flops(g.steps, step_slot), 1)
+        }
+    }
+}
+
+priv fn profile_compiled_plan(
+    mut g: Graph,
+    plan: CpuPlan,
+    ready_count: u64,
+    mode: ProfileMode,
+) -> ProfileReport fails { Error } {
+    g.ready = 0
+    install_folded_consts(mut g.values.view_of_mut(), plan.folded_consts.view_of())
+
+    let leaf_bytes: u64 = 0
+    for i in 0..ready_count {
+        if is_leaf_like(g.steps[i].op) {
+            leaf_bytes = sat_add_u64(leaf_bytes, step_tensor_bytes(g.steps, i))
+        }
+    }
+    let live_bytes = leaf_bytes
+    let peak_live = live_bytes
+    let total_alloc: u64 = 0
+    let total_moved: u64 = 0
+
+    let n_instrs = plan.instrs.len()
+    let profiles: Vec<StepProfile> = Vec.with_capacity(n_instrs)
+    let sum_ns: u64 = 0
+    let wall_start = std.perf.now_ns()
+
+    for k in 0..n_instrs {
+        let instr = plan.instrs[k]
+        let (out_slot, label, flops, fused_ops) = prof_instr_meta(g, instr, plan.elem_chains.view_of())
+        let name = g.node_name(g.steps[out_slot].node)
+        let shape = g.steps[out_slot].shape.clone()
+        let dt = g.steps[out_slot].dtype
+        let write_b = step_tensor_bytes(g.steps, out_slot)
+        let read_b = prof_step_read_bytes(g, out_slot)
+        let before_alloc = prof_slot_allocated_bytes(g, out_slot)
+
+        let t0 = std.perf.now_ns()
+        let start_ns = if t0 >= wall_start { t0 - wall_start } else { 0 }
+        let s0 = std.perf.now_ns()
+        if instr is .Extended { step_slot } {
+            provide { blas.Ref, DenseGemm } {
+                exec_extended_step(mut g, step_slot)?
+            }
+        } else {
+            let steps = g.steps.view_of()
+            let r64 = g.rng_u64_by_slot.view_of()
+            let _ = run_instrs_direct_slice(
+                plan.instrs.view_of()[k..k + 1], steps, plan.elem_chains.view_of(), r64,
+                mut g.values.view_of_mut(), 1,
+            )?
+        }
+        let s1 = std.perf.now_ns()
+        let elapsed = if s1 >= s0 { s1 - s0 } else { 0 }
+
+        let after_alloc = prof_slot_allocated_bytes(g, out_slot)
+        let step_alloc = if after_alloc > before_alloc { after_alloc - before_alloc } else { 0 }
+        live_bytes = sat_add_u64(live_bytes, write_b)
+        if live_bytes > peak_live { peak_live = live_bytes }
+        total_alloc = sat_add_u64(total_alloc, step_alloc)
+        total_moved = sat_add_u64(total_moved, sat_add_u64(read_b, write_b))
+        sum_ns = sat_add_u64(sum_ns, elapsed)
+
+        profiles.push(StepProfile {
+            slot: out_slot,
+            name,
+            op_label: label,
+            shape,
+            elapsed_ns: elapsed,
+            estimated_flops: flops,
+            start_ns,
+            dtype: dt,
+            live_bytes,
+            alloc_bytes: step_alloc,
+            mem_read_bytes: read_b,
+            mem_write_bytes: write_b,
+            bandwidth_gb_s: prof_bandwidth_gb_s(read_b, write_b, elapsed),
+            fused_ops,
+        })
+    }
+
+    let wall_end = std.perf.now_ns()
+    let wall_ns = if wall_end >= wall_start { wall_end - wall_start } else { 0 }
+    let total_ns = std.num.max(wall_ns, sum_ns)
+    g.ready = ready_count
+    ProfileReport {
+        total_ns,
+        steps: profiles,
+        mode,
+        peak_live_bytes: peak_live,
+        total_alloc_bytes: total_alloc,
+        total_bytes_moved: total_moved,
+    }
+}
+
+priv fn profile_compiled_plan_parallel(
+    mut g: Graph,
+    plan: CpuPlan,
+    ready_count: u64,
+) -> ProfileReport needs { std.tasks.Tasks } fails { Error } {
+    g.ready = 0
+    install_folded_consts(mut g.values.view_of_mut(), plan.folded_consts.view_of())
+
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    let leaf_bytes: u64 = 0
+    for i in 0..ready_count {
+        if is_leaf_like(g.steps[i].op) {
+            leaf_bytes = sat_add_u64(leaf_bytes, step_tensor_bytes(g.steps, i))
+        }
+    }
+    let live_bytes = leaf_bytes
+    let peak_live = live_bytes
+    let total_alloc: u64 = 0
+    let total_moved: u64 = 0
+
+    let n_instrs = plan.instrs.len()
+    let profiles: Vec<StepProfile> = Vec.with_capacity(n_instrs)
+    let sum_ns: u64 = 0
+    let wall_start = std.perf.now_ns()
+
+    for k in 0..n_instrs {
+        let instr = plan.instrs[k]
+        let (out_slot, label, flops, fused_ops) = prof_instr_meta(g, instr, plan.elem_chains.view_of())
+        let name = g.node_name(g.steps[out_slot].node)
+        let shape = g.steps[out_slot].shape.clone()
+        let dt = g.steps[out_slot].dtype
+        let write_b = step_tensor_bytes(g.steps, out_slot)
+        let read_b = prof_step_read_bytes(g, out_slot)
+        let before_alloc = prof_slot_allocated_bytes(g, out_slot)
+
+        let t0 = std.perf.now_ns()
+        let start_ns = if t0 >= wall_start { t0 - wall_start } else { 0 }
+        let s0 = std.perf.now_ns()
+        if instr is .Extended { step_slot } {
+            exec_extended_step_parallel(mut g, step_slot, w)?
+        } else {
+            let steps = g.steps.view_of()
+            let r64 = g.rng_u64_by_slot.view_of()
+            let _ = exec_instr_parallel_s(
+                instr, steps, plan.elem_chains.view_of(), r64, mut g.values.view_of_mut(), w,
+            )?
+        }
+        let s1 = std.perf.now_ns()
+        let elapsed = if s1 >= s0 { s1 - s0 } else { 0 }
+
+        let after_alloc = prof_slot_allocated_bytes(g, out_slot)
+        let step_alloc = if after_alloc > before_alloc { after_alloc - before_alloc } else { 0 }
+        live_bytes = sat_add_u64(live_bytes, write_b)
+        if live_bytes > peak_live { peak_live = live_bytes }
+        total_alloc = sat_add_u64(total_alloc, step_alloc)
+        total_moved = sat_add_u64(total_moved, sat_add_u64(read_b, write_b))
+        sum_ns = sat_add_u64(sum_ns, elapsed)
+
+        profiles.push(StepProfile {
+            slot: out_slot,
+            name,
+            op_label: label,
+            shape,
+            elapsed_ns: elapsed,
+            estimated_flops: flops,
+            start_ns,
+            dtype: dt,
+            live_bytes,
+            alloc_bytes: step_alloc,
+            mem_read_bytes: read_b,
+            mem_write_bytes: write_b,
+            bandwidth_gb_s: prof_bandwidth_gb_s(read_b, write_b, elapsed),
+            fused_ops,
+        })
+    }
+
+    let wall_end = std.perf.now_ns()
+    let wall_ns = if wall_end >= wall_start { wall_end - wall_start } else { 0 }
+    let total_ns = std.num.max(wall_ns, sum_ns)
+    g.ready = ready_count
+    ProfileReport {
+        total_ns,
+        steps: profiles,
+        mode: .Parallel,
+        peak_live_bytes: peak_live,
+        total_alloc_bytes: total_alloc,
+        total_bytes_moved: total_moved,
+    }
+}
+
+/// Compiles and profiles the optimized & fused CPU execution plan for all steps in `g`.
+pub fn Graph.profile_fused(mut g: Graph) -> ProfileReport fails { Error } {
+    let count = g.steps.len()
+    let plan = compile_plan(g, count, false)?
+    g.forward_plan = plan.clone()
+    g.last_plan_kind = 0
+    profile_compiled_plan(mut g, plan, count, .Fused)?
+}
+
+/// Compiles and profiles the DCE-pruned, fused CPU execution plan ending at `output`.
+pub fn Graph.profile_to_fused(mut g: Graph, output: Node) -> ProfileReport fails { Error } {
+    let _ = g.step(output)?
+    let plan = compile_plan_for_outputs(g, [output])?
+    g.forward_to_plan = plan.clone()
+    g.last_plan_kind = 2
+    profile_compiled_plan(mut g, plan, output.slot + 1, .Fused)?
+}
+
+/// Compiles and profiles the fused, multi-threaded parallel CPU execution plan for `g`.
+pub fn Graph.profile_parallel(
+    mut g: Graph,
+) -> ProfileReport needs { std.tasks.Tasks } fails { Error } {
+    let count = g.steps.len()
+    let plan = compile_plan(g, count, false)?
+    g.forward_plan = plan.clone()
+    g.last_plan_kind = 0
+    profile_compiled_plan_parallel(mut g, plan, count)?
+}
+
+/// Compiles and profiles the DCE-pruned, fused, multi-threaded parallel CPU plan ending at `output`.
+pub fn Graph.profile_to_parallel(
+    mut g: Graph,
+    output: Node,
+) -> ProfileReport needs { std.tasks.Tasks } fails { Error } {
+    let _ = g.step(output)?
+    let plan = compile_plan_for_outputs(g, [output])?
+    g.forward_to_plan = plan.clone()
+    g.last_plan_kind = 2
+    profile_compiled_plan_parallel(mut g, plan, output.slot + 1)?
 }

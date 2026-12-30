@@ -456,3 +456,153 @@ test "DynamicTrainer preserves Adam optimizer state across shape-varying Dropout
     }
     assert last_loss < first_loss
 }
+
+test "DynamicTrainer caches predict_with, skips optimizer in eval_loss_with, supports TypedTensor/IndexTensor, pooled, parallel, and O(1) LRU" {
+    let rng = std.rand.seeded(7901)
+    let opt = Optimizer.Adam { lr: 0.04, weight_decay: 0.01 }
+    let tr = DynamicTrainer.new(4, opt, TrainConfig {})?
+
+    let x1 = Tensor.uniform([3, 4], -0.8, 0.8, mut rng)?
+    let y1 = Tensor.uniform([3, 2], -0.5, 0.5, mut rng)?
+    let x2 = Tensor.uniform([5, 4], -0.8, 0.8, mut rng)?
+    let y2 = Tensor.uniform([5, 2], -0.5, 0.5, mut rng)?
+
+    // 1. eval_loss_with on unseen shape [5,4] must NOT build backward/optimizer graph!
+    let _ = tr.train_step_with([x1.clone(), y1.clone()]) { mut g, ins => cw_dyn_mlp_loss(mut g, ins) }?
+    assert tr.entry_has_optimizer([[3, 4], [3, 2]])
+    let eval_l = tr.eval_loss_with([x2.clone(), y2.clone()]) { mut g, ins => cw_dyn_mlp_loss(mut g, ins) }?
+    assert eval_l.is_finite()
+    assert !tr.entry_has_optimizer([[5, 4], [5, 2]])
+    // Calling train_step_with on [5,4] upgrades the cached entry cleanly!
+    let tr_l = tr.train_step_with([x2.clone(), y2.clone()]) { mut g, ins => cw_dyn_mlp_loss(mut g, ins) }?
+    assert (tr_l - eval_l).abs() < 1e-5
+    assert tr.entry_has_optimizer([[5, 4], [5, 2]])
+
+    // 2. predict_with caches compiled inference graphs across calls AND stays synced after training!
+    let pred_a = tr.predict_with([x1.clone()]) { mut g, ins =>
+        try {
+            let r = std.rand.seeded(707)
+            let l1 = Linear.named_new(mut g, "l1", 4, 6, mut r)?
+            let l2 = Linear.named_new(mut g, "l2", 6, 2, mut r)?
+            let h = g.tanh(l1.forward(mut g, ins[0])?)?
+            [l2.forward(mut g, h)?]
+        }
+    }?
+    assert tr.predict_cache_misses() == 1 && tr.predict_cache_hits() == 0
+    let pred_b = tr.predict_with([x1.clone()]) { mut g, ins =>
+        try {
+            let r = std.rand.seeded(707)
+            let l1 = Linear.named_new(mut g, "l1", 4, 6, mut r)?
+            let l2 = Linear.named_new(mut g, "l2", 6, 2, mut r)?
+            let h = g.tanh(l1.forward(mut g, ins[0])?)?
+            [l2.forward(mut g, h)?]
+        }
+    }?
+    assert tr.predict_cache_misses() == 1 && tr.predict_cache_hits() == 1
+    assert pred_a[0].data().eq(pred_b[0].data())
+
+    // After another train_step, cached predict_with refreshes synced weights automatically!
+    let _ = tr.train_step_with([x1.clone(), y1.clone()]) { mut g, ins => cw_dyn_mlp_loss(mut g, ins) }?
+    let pred_c = tr.predict_with([x1.clone()]) { mut g, ins =>
+        try {
+            let r = std.rand.seeded(707)
+            let l1 = Linear.named_new(mut g, "l1", 4, 6, mut r)?
+            let l2 = Linear.named_new(mut g, "l2", 6, 2, mut r)?
+            let h = g.tanh(l1.forward(mut g, ins[0])?)?
+            [l2.forward(mut g, h)?]
+        }
+    }?
+    assert tr.predict_cache_misses() == 1 && tr.predict_cache_hits() == 2
+    assert !pred_a[0].data().eq(pred_c[0].data())
+
+    // 3. TypedTensor (F64 + I64 > 2^24) and IndexTensor support on DynamicGraph & DynamicTrainer!
+    let dg = DynamicGraph.empty(4)?
+    let big_i: i64 = 33_554_437
+    let t_f64 = TypedTensor.from_f64([2], [1.000000000123, 2.000000000456])?
+    let t_i64 = TypedTensor.from_i64([2], [big_i, big_i + 2])?
+    let typed_out = dg.run_typed_with([t_f64.clone(), t_i64.clone()]) { mut g, ins =>
+        [g.add(ins[0], ins[0])?, g.add(ins[1], ins[1])?]
+    }?
+    assert typed_out[0].dtype == .F64 && typed_out[1].dtype == .I64
+    assert (typed_out[0].to_f64_vec()[0] - 2.000000000246).abs() < 1e-12
+    assert typed_out[1].to_i64_vec().view_of().eq([big_i * 2, (big_i + 2) * 2])
+    // Cache hit on same shape+dtype!
+    let typed_out2 = dg.run_typed_with([t_f64, t_i64]) { mut g, ins =>
+        [g.add(ins[0], ins[0])?, g.add(ins[1], ins[1])?]
+    }?
+    assert dg.cache_hits() == 1 && dg.cache_misses() == 1
+    assert typed_out2[1].to_i64_vec().view_of().eq([big_i * 2, (big_i + 2) * 2])
+
+    // Mixed Tensor + IndexTensor embedding lookup training.
+    let idx_tr = DynamicTrainer.new(3, .Adam { lr: 0.05 }, TrainConfig {})?
+    let ids = IndexTensor.new([3], [0, 2, 1])?
+    let tgt = Tensor.ones([3, 4])?
+    let idx_l1 = idx_tr.train_step_with_indices([tgt.clone()], [ids.clone()]) { mut g, fs, ixs =>
+        try {
+            let r = std.rand.seeded(55)
+            let emb = Embedding.named_new(mut g, "emb", 4, 4, mut r)?
+            let looked = g.index_select(emb.weight, ixs[0], 0)?
+            g.mse(looked, fs[0])?
+        }
+    }?
+    let idx_l2 = idx_tr.train_step_with_indices([tgt], [ids]) { mut g, fs, ixs =>
+        try {
+            let r = std.rand.seeded(55)
+            let emb = Embedding.named_new(mut g, "emb", 4, 4, mut r)?
+            let looked = g.index_select(emb.weight, ixs[0], 0)?
+            g.mse(looked, fs[0])?
+        }
+    }?
+    assert idx_tr.cache_hits() == 1 && idx_l2 < idx_l1
+
+    // 4. Pooled execution matches Standard execution!
+    let dg_p = DynamicGraph.empty(4)?
+    let inp = Tensor.uniform([4, 8], -0.5, 0.5, mut rng)?
+    let std_out = dg_p.run_with([inp.clone()]) { mut g, ins => [g.gelu(g.add(ins[0], ins[0])?)?] }?
+    let pool_out = dg_p.run_pooled_with([inp.clone()]) { mut g, ins => [g.gelu(g.add(ins[0], ins[0])?)?] }?
+    assert_tensor_close(pool_out[0], std_out[0], 1e-5, 1e-5)
+
+    // 5. O(1) LRU stress check: 32 shapes into capacity 4 retains exact 4 most-recent in MRU order.
+    let lru_dg = DynamicGraph.new(4, dyn_scale_relu)?
+    for k in 1u64..33u64 {
+        let _ = lru_dg.run([Tensor.ones([k])?])?
+    }
+    let cached = lru_dg.cached_shapes()
+    assert cached.len() == 4
+    assert cached[0][0].view_of().eq([32])
+    assert cached[1][0].view_of().eq([31])
+    assert cached[2][0].view_of().eq([30])
+    assert cached[3][0].view_of().eq([29])
+}
+
+test "DynamicGraph and DynamicTrainer parallel and pooled-parallel execution modes" {
+    let rng = std.rand.seeded(7909)
+    let inp = Tensor.uniform([4, 8], -0.5, 0.5, mut rng)?
+    let x1 = Tensor.uniform([3, 4], -0.8, 0.8, mut rng)?
+    let y1 = Tensor.uniform([3, 2], -0.5, 0.5, mut rng)?
+
+    let dg_ref = DynamicGraph.empty(4)?
+    let std_out = dg_ref.run_with([inp.clone()]) { mut g, ins => [g.gelu(g.add(ins[0], ins[0])?)?] }?
+
+    provide { std.tasks.PoolTasks } {
+        let dg_p = DynamicGraph.empty(4)?
+        dg_p.set_exec_mode(.PooledParallel)
+        let par_out = dg_p.run_parallel_with([inp]) { mut g, ins => try { [g.gelu(g.add(ins[0], ins[0])?)?] } }?
+        assert_tensor_close(par_out[0], std_out[0], 1e-5, 1e-5)
+
+        let tr_par = DynamicTrainer.new(2, .Adam { lr: 0.03 }, TrainConfig {})?
+        tr_par.set_exec_mode(.PooledParallel)
+        let lp = tr_par.train_step_parallel_with([x1.clone(), y1]) { mut g, ins => cw_dyn_mlp_loss(mut g, ins) }?
+        assert lp.is_finite()
+        let pp = tr_par.predict_parallel_with([x1]) { mut g, ins =>
+            try {
+                let r = std.rand.seeded(707)
+                let l1 = Linear.named_new(mut g, "l1", 4, 6, mut r)?
+                let l2 = Linear.named_new(mut g, "l2", 6, 2, mut r)?
+                let h = g.tanh(l1.forward(mut g, ins[0])?)?
+                [l2.forward(mut g, h)?]
+            }
+        }?
+        assert pp[0].shape().eq([3, 2])
+    }
+}
