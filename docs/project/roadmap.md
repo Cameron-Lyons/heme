@@ -5,7 +5,7 @@ description: What Heme v0.2.0 ships today, open engineering gaps, and the depend
 
 # Roadmap
 
-Heme is pre-1.0 (`v0.2.0`, pinned to Blood `0.0.26`). Until `1.0.0`, no backward
+Heme is pre-1.0 (`v0.2.0`, pinned to Blood `0.0.28`). Until `1.0.0`, no backward
 compatibility is promised across minor `0.x` releases. This page summarizes what ships
 today, where the honest gaps remain, and the order of work that comes next.
 

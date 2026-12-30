@@ -7,6 +7,15 @@ releases may introduce breaking changes).
 
 ## [Unreleased]
 
+### Changed
+
+- Upgraded pinned Blood toolchain and `blas` dependency from `0.0.26` to
+  `0.0.28` (updating `.github/actions/setup/blood-toolchain.sha256` across
+  Linux x86_64/arm64, macOS arm64, Windows x86_64, and installers, and
+  replacing `Vec.filled(n, .None)` on unbounded generic `Option<S>` in
+  `heme/graph/tape/optimizers.blood` to satisfy Blood 0.0.27+'s `T: std.Clone`
+  bound on `Vec.filled`).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

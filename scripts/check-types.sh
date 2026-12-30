@@ -5,7 +5,7 @@
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+PATH="$PATH:$HOME/.blood/bin:$HOME/.local/bin"
 export PATH
 
 work=$(mktemp -d)

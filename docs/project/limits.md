@@ -5,7 +5,7 @@ description: Stability tiers, fixed-shape vs dynamic trade-offs, FFI dlopen trus
 
 # Limits
 
-Heme (`v0.2.0`) is pre-1.0 software pinned to **Blood 0.0.26**. It exposes a broad
+Heme (`v0.2.0`) is pre-1.0 software pinned to **Blood 0.0.28**. It exposes a broad
 surface across tensors, static and eager autodiff, neural networks, interchange codecs,
 and native GPU backends—and those areas do **not** all share the same maturity or
 real-hardware test mileage. This page documents those boundaries plainly so you can
@@ -101,7 +101,7 @@ untrusted inputs**:
 
 ## Pre-1.0 Blood toolchain & compatibility pin
 
-- **Blood 0.0.26 pin**: `workspace.blood` pins `toolchain: "0.0.26"` and `package.lock`
+- **Blood 0.0.28 pin**: `workspace.blood` pins `toolchain: "0.0.28"` and `package.lock`
   pins exact dependency refs. Blood `0.0.x` is pre-alpha and breaks syntax, stdlib, or
   compiler behavior between releases. A separate daily canary workflow tests Heme
   against the latest Blood release so upstream breaks surface quickly without making

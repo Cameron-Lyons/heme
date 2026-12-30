@@ -522,7 +522,7 @@ def find_blood_bin() -> str:
         str(pathlib.Path.home() / ".blood" / "bin"),
         str(pathlib.Path.home() / ".local" / "bin"),
     ]
-    search_path = os.pathsep.join([*extra, env_path])
+    search_path = os.pathsep.join([env_path, *extra])
     found = shutil.which("blood", path=search_path)
     if not found:
         raise RuntimeError("Could not find `blood` executable on PATH, ~/.blood/bin, or ~/.local/bin")

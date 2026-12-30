@@ -70,7 +70,7 @@ function pointers (and optional custom-op shared libraries via
 
 ## Pre-1.0 security notice
 
-Heme is pre-1.0 (`0.x`) and targets pinned Blood releases (`0.0.26`). Treat
+Heme is pre-1.0 (`0.x`) and targets pinned Blood releases (`0.0.28`). Treat
 untrusted model weights, datasets, and native backend paths with defense in
 depth (OS sandboxing, memory limits, and checksum verification of release
 artifacts via `SHA256SUMS.txt`).
