@@ -1,0 +1,860 @@
+/// Direct quantized GGUF loading (`GgufTensor.to_quantized_tensor`, `Graph.import_gguf_quantized`)
+/// and multi-shard split GGUF support (`ShardedGgufIndex`, `gguf_split_file`).
+namespace heme
+
+// --- Direct quantized loading without dense F32 materialization ---
+
+priv fn gguf_dims_to_2d(dims: [u64]) -> (u64, u64) fails { Error } {
+    let n = elements(dims)?
+    if n == 0 { return (0, 0) }
+    if dims.is_empty() { return (1, 1) }
+    if dims.len() == 1 { return (1, dims[0]) }
+    let cols = dims[dims.len() - 1]
+    if cols == 0 { return (0, 0) }
+    (n / cols, cols)
+}
+
+priv fn gguf_wrap_block_storage(
+    dims: [u64],
+    count: u64,
+    mode: QloraQuantMode,
+    block_size: u64,
+    move packed_data: Vec<u8>,
+    move block_scales: Vec<f32>,
+) -> QuantizedTensor fails { Error } {
+    let (in_features, out_features) = gguf_dims_to_2d(dims)?
+    let st = QloraStorage {
+        in_features,
+        out_features,
+        mode,
+        block_size,
+        scale_group_size: 1,
+        packed_data,
+        block_scales,
+        quant_scales: [],
+        second_scales: [],
+        second_offsets: [],
+    }
+    let bits = st.bits()
+    QuantizedTensor {
+        dims: dims.to_vec(),
+        count,
+        data: [],
+        params: [QuantParams { scale: 1.0, zero_point: 0, bits }],
+        signed: true,
+        channel_axis: .None,
+        block_storage: .Some(move st),
+    }
+}
+
+priv fn gguf_q4_0_to_quantized(dims: [u64], raw: [u8], n: u64) -> QuantizedTensor fails { Error } {
+    let blocks = n / 32
+    let packed: Vec<u8> = Vec.with_capacity(n / 2)
+    let scales: Vec<f32> = Vec.with_capacity(blocks)
+    let nibs: [u8; 32] = [0u8; 32]
+    for b in 0..blocks {
+        let off = b * 18
+        let d = gguf_f16_to_f32(std.bytes.load_u16_le(raw, off))
+        if !d.is_finite() { fail .NonFinite }
+        scales.push(d)
+        // GGUF Q4_0 stores unsigned nibble `u in 0..15` representing `u - 8 in -8..7`.
+        // XOR with 8 converts bit-exact to two's-complement 4-bit signed nibble (`q_sign_extend_i4(u ^ 8) == u - 8`).
+        for j in 0..16 {
+            let byte = raw[off + 2 + j]
+            nibs[j] = (byte & 0x0Fu8) ^ 8u8
+            nibs[j + 16] = (byte >> 4) ^ 8u8
+        }
+        for p in 0..16 {
+            packed.push_byte(nibs[p * 2] | (nibs[p * 2 + 1] << 4))
+        }
+    }
+    gguf_wrap_block_storage(dims, n, .Int4Blockwise, 32, move packed, move scales)?
+}
+
+priv fn gguf_q8_block_to_quantized(
+    dims: [u64],
+    raw: [u8],
+    n: u64,
+    blk_elems: u64,
+    blk_bytes: u64,
+    qs_offset: u64,
+    f32_scale: bool,
+) -> QuantizedTensor fails { Error } {
+    let blocks = n / blk_elems
+    let packed: Vec<u8> = Vec.with_capacity(n)
+    let scales: Vec<f32> = Vec.with_capacity(blocks)
+    for b in 0..blocks {
+        let off = b * blk_bytes
+        let d: f32 = if f32_scale {
+            std.f32.from_bits(std.bytes.load_u32_le(raw, off))
+        } else {
+            gguf_f16_to_f32(std.bytes.load_u16_le(raw, off))
+        }
+        if !d.is_finite() { fail .NonFinite }
+        scales.push(d)
+        packed.push_bytes(raw[off + qs_offset..off + qs_offset + blk_elems])
+    }
+    gguf_wrap_block_storage(dims, n, .Int8Blockwise, blk_elems, move packed, move scales)?
+}
+
+priv fn gguf_q5_0_to_quantized(dims: [u64], raw: [u8], n: u64) -> QuantizedTensor fails { Error } {
+    let blocks = n / 32
+    let packed: Vec<u8> = Vec.with_capacity(n)
+    let scales: Vec<f32> = Vec.with_capacity(blocks)
+    let blk_vals: [u8; 32] = [0u8; 32]
+    for b in 0..blocks {
+        let off = b * 22
+        let d = gguf_f16_to_f32(std.bytes.load_u16_le(raw, off))
+        if !d.is_finite() { fail .NonFinite }
+        scales.push(d)
+        let qh = std.bytes.load_u32_le(raw, off + 2)
+        for j in 0..16 {
+            let byte = raw[off + 6 + j]
+            let h0: u8 = if ((qh >> j.to_u32()) & 1u32) != 0u32 { 16u8 } else { 0u8 }
+            let h1: u8 = if ((qh >> (j + 16).to_u32()) & 1u32) != 0u32 { 16u8 } else { 0u8 }
+            let v0 = ((byte & 0x0Fu8) | h0).to_i32() - 16
+            let v1 = ((byte >> 4) | h1).to_i32() - 16
+            blk_vals[j] = v0.to_i8().to_u8()
+            blk_vals[j + 16] = v1.to_i8().to_u8()
+        }
+        packed.push_bytes(blk_vals)
+    }
+    gguf_wrap_block_storage(dims, n, .Int8Blockwise, 32, move packed, move scales)?
+}
+
+priv fn gguf_iq4_nl_to_quantized(dims: [u64], raw: [u8], n: u64) -> QuantizedTensor fails { Error } {
+    let blocks = n / 32
+    let packed: Vec<u8> = Vec.with_capacity(n)
+    let scales: Vec<f32> = Vec.with_capacity(blocks)
+    let blk_vals: [u8; 32] = [0u8; 32]
+    for b in 0..blocks {
+        let off = b * 18
+        let d = gguf_f16_to_f32(std.bytes.load_u16_le(raw, off))
+        if !d.is_finite() { fail .NonFinite }
+        scales.push(d)
+        for j in 0..16 {
+            let byte = raw[off + 2 + j]
+            let v0 = GGUF_KVALUES_IQ4NL_BIASED[(byte & 0x0Fu8).to_u64()].to_i32() - 128
+            let v1 = GGUF_KVALUES_IQ4NL_BIASED[(byte >> 4).to_u64()].to_i32() - 128
+            blk_vals[j] = v0.to_i8().to_u8()
+            blk_vals[j + 16] = v1.to_i8().to_u8()
+        }
+        packed.push_bytes(blk_vals)
+    }
+    gguf_wrap_block_storage(dims, n, .Int8Blockwise, 32, move packed, move scales)?
+}
+
+priv fn gguf_iq4_xs_to_quantized(dims: [u64], raw: [u8], n: u64) -> QuantizedTensor fails { Error } {
+    let blocks = n / 256
+    let packed: Vec<u8> = Vec.with_capacity(n)
+    let scales: Vec<f32> = Vec.with_capacity(blocks * 8)
+    let blk_vals: [u8; 32] = [0u8; 32]
+    for b in 0..blocks {
+        let off = b * 136
+        let d = gguf_f16_to_f32(std.bytes.load_u16_le(raw, off))
+        if !d.is_finite() { fail .NonFinite }
+        let scales_h = std.bytes.load_u16_le(raw, off + 2)
+        for ib in 0..8 {
+            let sl = (raw[off + 4 + ib / 2] >> (4 * (ib % 2)).to_u8()) & 0x0Fu8
+            let sh = ((scales_h >> (2 * ib).to_u16()) & 3u16).to_u8()
+            let ls = (sl | (sh << 4)).to_i32() - 32
+            let dl = d * ls.to_f32()
+            if !dl.is_finite() { fail .NonFinite }
+            scales.push(dl)
+            let qoff = off + 8 + ib * 16
+            for j in 0..16 {
+                let byte = raw[qoff + j]
+                let v0 = GGUF_KVALUES_IQ4NL_BIASED[(byte & 0x0Fu8).to_u64()].to_i32() - 128
+                let v1 = GGUF_KVALUES_IQ4NL_BIASED[(byte >> 4).to_u64()].to_i32() - 128
+                blk_vals[j] = v0.to_i8().to_u8()
+                blk_vals[j + 16] = v1.to_i8().to_u8()
+            }
+            packed.push_bytes(blk_vals)
+        }
+    }
+    gguf_wrap_block_storage(dims, n, .Int8Blockwise, 32, move packed, move scales)?
+}
+
+priv fn gguf_mxfp4_to_quantized(dims: [u64], raw: [u8], n: u64) -> QuantizedTensor fails { Error } {
+    let blocks = n / 32
+    let packed: Vec<u8> = Vec.with_capacity(n)
+    let scales: Vec<f32> = Vec.with_capacity(blocks)
+    let blk_vals: [u8; 32] = [0u8; 32]
+    for b in 0..blocks {
+        let off = b * 17
+        let d = gguf_e8m0_to_f32_half(raw[off])
+        if !d.is_finite() { fail .NonFinite }
+        scales.push(d)
+        for j in 0..16 {
+            let byte = raw[off + 1 + j]
+            blk_vals[j] = GGUF_KVALUES_MXFP4[(byte & 0x0Fu8).to_u64()].to_u8()
+            blk_vals[j + 16] = GGUF_KVALUES_MXFP4[(byte >> 4).to_u64()].to_u8()
+        }
+        packed.push_bytes(blk_vals)
+    }
+    gguf_wrap_block_storage(dims, n, .Int8Blockwise, 32, move packed, move scales)?
+}
+
+@overflow(wrap)
+priv fn gguf_tq1_0_to_quantized(dims: [u64], raw: [u8], n: u64) -> QuantizedTensor fails { Error } {
+    let blocks = n / 256
+    let packed: Vec<u8> = Vec.with_capacity(n / 2)
+    let scales: Vec<f32> = Vec.with_capacity(blocks)
+    let nibs: [u8; 256] = [0u8; 256]
+    let pow3: [u8; 5] = [1u8, 3u8, 9u8, 27u8, 81u8]
+    for b in 0..blocks {
+        let off = b * 54
+        let d = gguf_f16_to_f32(std.bytes.load_u16_le(raw, off + 52))
+        if !d.is_finite() { fail .NonFinite }
+        scales.push(d)
+        let k: u64 = 0
+        for nn in 0..5 {
+            let p = pow3[nn]
+            for m in 0..32 {
+                let q = raw[off + m] * p
+                let xi = ((q.to_u16() * 3u16) >> 8u16).to_i32() - 1
+                nibs[k] = xi.to_i8().to_u8() & 0x0Fu8
+                k += 1
+            }
+        }
+        for nn in 0..5 {
+            let p = pow3[nn]
+            for m in 0..16 {
+                let q = raw[off + 32 + m] * p
+                let xi = ((q.to_u16() * 3u16) >> 8u16).to_i32() - 1
+                nibs[k] = xi.to_i8().to_u8() & 0x0Fu8
+                k += 1
+            }
+        }
+        for nn in 0..4 {
+            let p = pow3[nn]
+            for j in 0..4 {
+                let q = raw[off + 48 + j] * p
+                let xi = ((q.to_u16() * 3u16) >> 8u16).to_i32() - 1
+                nibs[k] = xi.to_i8().to_u8() & 0x0Fu8
+                k += 1
+            }
+        }
+        for p in 0..128 { packed.push_byte(nibs[p * 2] | (nibs[p * 2 + 1] << 4)) }
+    }
+    gguf_wrap_block_storage(dims, n, .Int4Blockwise, 256, move packed, move scales)?
+}
+
+priv fn gguf_tq2_0_to_quantized(dims: [u64], raw: [u8], n: u64) -> QuantizedTensor fails { Error } {
+    let blocks = n / 256
+    let packed: Vec<u8> = Vec.with_capacity(n / 2)
+    let scales: Vec<f32> = Vec.with_capacity(blocks)
+    let nibs: [u8; 256] = [0u8; 256]
+    for b in 0..blocks {
+        let off = b * 66
+        let d = gguf_f16_to_f32(std.bytes.load_u16_le(raw, off + 64))
+        if !d.is_finite() { fail .NonFinite }
+        scales.push(d)
+        let k: u64 = 0
+        for half in 0..2 {
+            let qoff = off + half * 32
+            for l in 0..4 {
+                let sh = (l * 2).to_u8()
+                for m in 0..32 {
+                    let xi = ((raw[qoff + m] >> sh) & 3u8).to_i32() - 1
+                    nibs[k] = xi.to_i8().to_u8() & 0x0Fu8
+                    k += 1
+                }
+            }
+        }
+        for p in 0..128 { packed.push_byte(nibs[p * 2] | (nibs[p * 2 + 1] << 4)) }
+    }
+    gguf_wrap_block_storage(dims, n, .Int4Blockwise, 256, move packed, move scales)?
+}
+
+// Re-quantizes one block of dequantized floats into 32-element Int8Blockwise subblocks without
+// ever materializing a full dense `f32` tensor for the entire weight.
+priv fn gguf_repack_f32_chunk_i8(
+    vals: [f32],
+    sub_size: u64,
+    mut packed: Vec<u8>,
+    mut scales: Vec<f32>,
+) fails { Error } {
+    let pos: u64 = 0
+    while pos < vals.len() {
+        let end = std.num.min(pos + sub_size, vals.len())
+        let amax: f32 = 0.0
+        for i in pos..end {
+            let v = vals[i]
+            if !v.is_finite() { fail .NonFinite }
+            let av = v.abs()
+            if av > amax { amax = av }
+        }
+        let sc = if amax == 0.0 { 1.0 } else { amax / 127.0 }
+        let inv = if amax == 0.0 { 0.0 } else { 1.0 / sc }
+        scales.push(sc)
+        for i in pos..end {
+            let q = (vals[i] * inv).round().clamp(-127.0, 127.0).to_i8()
+            packed.push_byte(q.to_u8())
+        }
+        pos = end
+    }
+}
+
+priv fn gguf_stream_repack_to_quantized(t: GgufTensor) -> QuantizedTensor fails { Error } {
+    let n = elements(t.dims)?
+    if n == 0 {
+        return QuantizedTensor {
+            dims: t.dims.clone(),
+            count: 0,
+            data: [],
+            params: [QuantParams { scale: 1.0, zero_point: 0, bits: 8 }],
+            signed: true,
+            channel_axis: .None,
+            block_storage: .None,
+        }
+    }
+    let blk_e = t.tensor_type.block_elements()
+    let blk_b = t.tensor_type.block_bytes()
+    let sub_size: u64 = if blk_e >= 32 { 32 } else { std.num.min(64, n) }
+    let packed: Vec<u8> = Vec.with_capacity(n)
+    let scales: Vec<f32> = Vec.with_capacity((n + sub_size - 1) / sub_size)
+    let raw = t.bytes.view_of()
+    if blk_e > 1 {
+        let num_blocks = n / blk_e
+        for b in 0..num_blocks {
+            let slice = raw[b * blk_b..(b + 1) * blk_b]
+            let tmp = GgufTensor {
+                dims: [blk_e],
+                tensor_type: t.tensor_type,
+                bytes: slice.to_vec(),
+            }
+            let deq = tmp.to_tensor()?
+            gguf_repack_f32_chunk_i8(deq.data(), sub_size, mut packed, mut scales)?
+        }
+    } else {
+        let pos: u64 = 0
+        while pos < n {
+            let take = std.num.min(sub_size, n - pos)
+            let tmp = GgufTensor {
+                dims: [take],
+                tensor_type: t.tensor_type,
+                bytes: raw[pos * blk_b..(pos + take) * blk_b].to_vec(),
+            }
+            let deq = tmp.to_tensor()?
+            gguf_repack_f32_chunk_i8(deq.data(), sub_size, mut packed, mut scales)?
+            pos += take
+        }
+    }
+    gguf_wrap_block_storage(t.dims.view_of(), n, .Int8Blockwise, sub_size, move packed, move scales)?
+}
+
+/// Directly converts `t` into a compressed Heme `QuantizedTensor` without materializing a dense
+/// `f32` tensor for the full weight:
+/// - `Q4_0`, `TQ1_0`, `TQ2_0` convert bit-exact to `Int4Blockwise` `QloraStorage`.
+/// - `Q8_0`, `Q8_1`, `Q8_K`, `Q5_0`, `IQ4_NL`, `IQ4_XS`, `MXFP4` convert bit-exact to `Int8Blockwise`.
+/// - `I8` wraps raw signed bytes directly with scale `1.0`.
+/// - Other block/scalar formats stream one block at a time into `Int8Blockwise` `QloraStorage`.
+pub fn GgufTensor.to_quantized_tensor(t: GgufTensor) -> QuantizedTensor fails { Error } {
+    let n = elements(t.dims)?
+    let raw = t.bytes.view_of()
+    match t.tensor_type {
+        .Q4_0 => gguf_q4_0_to_quantized(t.dims.view_of(), raw, n)?
+        .Q8_0 => gguf_q8_block_to_quantized(t.dims.view_of(), raw, n, 32, 34, 2, false)?
+        .Q8_1 => gguf_q8_block_to_quantized(t.dims.view_of(), raw, n, 32, 36, 4, false)?
+        .Q8_K => gguf_q8_block_to_quantized(t.dims.view_of(), raw, n, 256, 292, 4, true)?
+        .Q5_0 => gguf_q5_0_to_quantized(t.dims.view_of(), raw, n)?
+        .IQ4_NL => gguf_iq4_nl_to_quantized(t.dims.view_of(), raw, n)?
+        .IQ4_XS => gguf_iq4_xs_to_quantized(t.dims.view_of(), raw, n)?
+        .MXFP4 => gguf_mxfp4_to_quantized(t.dims.view_of(), raw, n)?
+        .TQ1_0 => gguf_tq1_0_to_quantized(t.dims.view_of(), raw, n)?
+        .TQ2_0 => gguf_tq2_0_to_quantized(t.dims.view_of(), raw, n)?
+        .I8 => QuantizedTensor {
+            dims: t.dims.clone(),
+            count: n,
+            data: t.bytes.clone(),
+            params: [QuantParams { scale: 1.0, zero_point: 0, bits: 8 }],
+            signed: true,
+            channel_axis: .None,
+            block_storage: .None,
+        }
+        _ => gguf_stream_repack_to_quantized(t)?
+    }
+}
+
+/// Extracts tensor `name` from `bytes` via `idx` and converts it directly into a compressed
+/// `QuantizedTensor` without materializing a dense `f32` tensor.
+pub fn GgufIndex.load_quantized_tensor(
+    idx: GgufIndex,
+    bytes: [u8],
+    name: str,
+) -> QuantizedTensor fails { Error } {
+    idx.read_tensor(bytes, name)?.to_quantized_tensor()?
+}
+
+/// Out-of-core quantized tensor loader: reads ONLY the byte span of `name` from `source` and
+/// converts it directly into a compressed `QuantizedTensor` without dense `f32` dequantization.
+pub fn GgufIndex.load_quantized_tensor_from_source<S: ByteRangeSource>(
+    idx: GgufIndex,
+    mut source: S,
+    name: str,
+) -> QuantizedTensor fails { Error } {
+    idx.read_tensor_from_source(mut source, name)?.to_quantized_tensor()?
+}
+
+/// Handle table returned by `Graph.import_gguf_quantized*`, mapping tensor names to compressed
+/// `Op.QuantizedLeaf` graph nodes (`Graph.quantized_weight`) and their original `GgufTensorType`.
+pub struct GgufQuantizedWeights {
+    /// GGUF format version (`1`, `2`, or `3`) parsed from the container.
+    pub version: u32
+    priv nodes: std.OrderedMap<str, Node>
+    priv types: std.OrderedMap<str, GgufTensorType>
+}
+
+/// Returns the `QuantizedLeaf` `Node` for tensor `name`, if loaded.
+pub fn GgufQuantizedWeights.node(w: GgufQuantizedWeights, name: str) -> Option<Node> {
+    if w.nodes.get_view(name) is .Some(v) { .Some(v) } else { .None }
+}
+
+/// Returns the original `GgufTensorType` of tensor `name`, if loaded.
+pub fn GgufQuantizedWeights.tensor_type(
+    w: GgufQuantizedWeights,
+    name: str,
+) -> Option<GgufTensorType> {
+    if w.types.get_view(name) is .Some(v) { .Some(v) } else { .None }
+}
+
+/// Returns all loaded tensor names in deterministic GGUF order.
+pub fn GgufQuantizedWeights.names(w: GgufQuantizedWeights) -> Vec<str> { w.nodes.keys() }
+
+/// Returns the number of loaded quantized weight leaves.
+pub fn GgufQuantizedWeights.len(w: GgufQuantizedWeights) -> u64 { w.nodes.len() }
+
+/// Returns `true` if `name` was loaded into the graph.
+pub fn GgufQuantizedWeights.contains(w: GgufQuantizedWeights, name: str) -> bool {
+    w.nodes.contains(name)
+}
+
+/// Loads all tensors from a GGUF buffer directly into `g` as compressed `QuantizedLeaf` nodes
+/// (`Graph.quantized_weight`) without dequantizing them to dense `f32` weights, enforcing `limits`.
+pub fn Graph.import_gguf_quantized_with_limits(
+    mut g: Graph,
+    bytes: [u8],
+    limits: IoParserLimits,
+) -> GgufQuantizedWeights fails { Error } {
+    let idx = GgufIndex.parse_with_limits(bytes, limits)?
+    let names = idx.tensor_names()
+    let nodes: std.OrderedMap<str, Node> = std.OrderedMap.with_capacity(names.len())
+    let types: std.OrderedMap<str, GgufTensorType> = std.OrderedMap.with_capacity(names.len())
+    for name in names {
+        let gt = idx.read_tensor(bytes, name)?
+        let tt = gt.tensor_type()
+        let q = gt.to_quantized_tensor()?
+        let node = g.quantized_weight(move q)
+        nodes.insert(name.clone(), node)
+        types.insert(name.clone(), tt)
+    }
+    GgufQuantizedWeights { version: idx.version, nodes, types }
+}
+
+/// Loads all tensors from a GGUF buffer directly into `g` as compressed `QuantizedLeaf` nodes
+/// without dequantizing them to dense `f32` weights.
+pub fn Graph.import_gguf_quantized(
+    mut g: Graph,
+    bytes: [u8],
+) -> GgufQuantizedWeights fails { Error } {
+    g.import_gguf_quantized_with_limits(bytes, IoParserLimits.default())?
+}
+
+/// Out-of-core direct quantized GGUF importer over any `ByteRangeSource`, enforcing `limits`.
+pub fn Graph.import_gguf_quantized_from_source_with_limits<S: ByteRangeSource>(
+    mut g: Graph,
+    mut source: S,
+    limits: IoParserLimits,
+) -> GgufQuantizedWeights fails { Error } {
+    let idx = GgufIndex.parse_from_source_with_limits(mut source, limits)?
+    let names = idx.tensor_names()
+    let nodes: std.OrderedMap<str, Node> = std.OrderedMap.with_capacity(names.len())
+    let types: std.OrderedMap<str, GgufTensorType> = std.OrderedMap.with_capacity(names.len())
+    for name in names {
+        let gt = idx.read_tensor_from_source(mut source, name)?
+        let tt = gt.tensor_type()
+        let q = gt.to_quantized_tensor()?
+        let node = g.quantized_weight(move q)
+        nodes.insert(name.clone(), node)
+        types.insert(name.clone(), tt)
+    }
+    GgufQuantizedWeights { version: idx.version, nodes, types }
+}
+
+/// Out-of-core direct quantized GGUF importer over any `ByteRangeSource`.
+pub fn Graph.import_gguf_quantized_from_source<S: ByteRangeSource>(
+    mut g: Graph,
+    mut source: S,
+) -> GgufQuantizedWeights fails { Error } {
+    g.import_gguf_quantized_from_source_with_limits(mut source, IoParserLimits.default())?
+}
+
+// --- Multi-shard / split GGUF (`ShardedGgufIndex`) ---
+
+priv fn gguf_meta_as_u64(idx: GgufIndex, key: str) -> Option<u64> fails { Error } {
+    let .Some(val) = idx.metadata(key) else { return .None }
+    match val {
+        .U8(v) => .Some(v.to_u64())
+        .U16(v) => .Some(v.to_u64())
+        .U32(v) => .Some(v.to_u64())
+        .U64(v) => .Some(v)
+        .I8(v) => if v < 0i8 { fail .BadFormat } else { .Some(v.to_u64()) }
+        .I16(v) => if v < 0i16 { fail .BadFormat } else { .Some(v.to_u64()) }
+        .I32(v) => if v < 0i32 { fail .BadFormat } else { .Some(v.to_u64()) }
+        .I64(v) => if v < 0i64 { fail .BadFormat } else { .Some(v.to_u64()) }
+        _ => fail .BadFormat
+    }
+}
+
+/// Unified lazy index over a multi-shard / split GGUF checkpoint (`split.no`, `split.count`,
+/// `split.tensors.count`). Supports both in-memory shard slices and out-of-core `ByteRangeSource`
+/// arrays, resolving every tensor to its owning shard without copying payload bytes.
+pub struct ShardedGgufIndex {
+    priv shards: Vec<GgufIndex>
+    /// Maps logical shard number (`0..split_count`) -> caller-supplied physical shard index.
+    priv logical_to_phys: Vec<u64>
+    /// Maps tensor name -> physical index in the caller's `shards` / `sources` slice.
+    priv tensor_to_phys: std.OrderedMap<str, u64>
+    /// Total declared split count (`split.count`, or `shards.len()` if unsplit metadata).
+    pub split_count: u64
+    /// Optional declared aggregate tensor count (`split.tensors.count`).
+    pub declared_total_tensors: Option<u64>
+}
+
+priv fn gguf_build_sharded_index(
+    move shards: Vec<GgufIndex>,
+    limits: IoParserLimits,
+) -> ShardedGgufIndex fails { Error } {
+    if shards.is_empty() { fail .BadFormat }
+    let n_shards = shards.len()
+    let has_split_meta = false
+    let declared_count: Option<u64> = .None
+    let declared_total: Option<u64> = .None
+
+    for i in 0..n_shards {
+        let sc = gguf_meta_as_u64(shards[i], "split.count")?
+        let sn = gguf_meta_as_u64(shards[i], "split.no")?
+        let st = gguf_meta_as_u64(shards[i], "split.tensors.count")?
+        if sc.is_some() || sn.is_some() || st.is_some() { has_split_meta = true }
+        if sc is .Some(c) {
+            if c == 0 || c != n_shards { fail .BadFormat }
+            if declared_count is .Some(prev) && prev != c { fail .BadFormat }
+            declared_count = .Some(c)
+        }
+        if st is .Some(t) {
+            if declared_total is .Some(prev) && prev != t { fail .BadFormat }
+            declared_total = .Some(t)
+        }
+    }
+
+    let logical_to_phys: Vec<u64> = Vec.filled(n_shards, 0)
+    let seen = Vec.filled(n_shards, false)
+    if has_split_meta {
+        for i in 0..n_shards {
+            let .Some(no) = gguf_meta_as_u64(shards[i], "split.no")? else { fail .BadFormat }
+            if no >= n_shards || seen[no] { fail .BadFormat }
+            seen[no] = true
+            logical_to_phys[no] = i
+        }
+    } else {
+        for i in 0..n_shards { logical_to_phys[i] = i }
+    }
+
+    let tensor_to_phys: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    for logical in 0..n_shards {
+        let phys = logical_to_phys[logical]
+        let names = shards[phys].tensor_names()
+        for name in names {
+            if tensor_to_phys.contains(name) { fail .DuplicateName }
+            tensor_to_phys.insert(name.clone(), phys)
+            limits.check_tensor_count(tensor_to_phys.len())?
+        }
+    }
+
+    if declared_total is .Some(expected_total) && tensor_to_phys.len() != expected_total {
+        fail .BadFormat
+    }
+
+    ShardedGgufIndex {
+        shards,
+        logical_to_phys,
+        tensor_to_phys,
+        split_count: n_shards,
+        declared_total_tensors: declared_total,
+    }
+}
+
+/// Parses and validates a multi-shard GGUF checkpoint from in-memory shard byte buffers,
+/// enforcing `limits` and `split.no` / `split.count` / `split.tensors.count` consistency.
+pub fn ShardedGgufIndex.parse_with_limits(
+    shards: [Vec<u8>],
+    limits: IoParserLimits,
+) -> ShardedGgufIndex fails { Error } {
+    if shards.is_empty() { fail .BadFormat }
+    let parsed: Vec<GgufIndex> = Vec.with_capacity(shards.len())
+    for shard in shards {
+        parsed.push(GgufIndex.parse_with_limits(shard.view_of(), limits)?)
+    }
+    gguf_build_sharded_index(move parsed, limits)?
+}
+
+/// Parses and validates a multi-shard GGUF checkpoint from in-memory shard byte buffers.
+pub fn ShardedGgufIndex.parse(shards: [Vec<u8>]) -> ShardedGgufIndex fails { Error } {
+    ShardedGgufIndex.parse_with_limits(shards, IoParserLimits.default())?
+}
+
+/// Out-of-core parser for a multi-shard GGUF checkpoint across `ByteRangeSource` shards,
+/// reading ONLY headers in bounded chunks and enforcing `limits`.
+pub fn ShardedGgufIndex.parse_from_sources_with_limits<S: ByteRangeSource>(
+    mut sources: [S],
+    limits: IoParserLimits,
+) -> ShardedGgufIndex fails { Error } {
+    if sources.is_empty() { fail .BadFormat }
+    let parsed: Vec<GgufIndex> = Vec.with_capacity(sources.len())
+    for i in 0..sources.len() {
+        parsed.push(GgufIndex.parse_from_source_with_limits(mut sources[i], limits)?)
+    }
+    gguf_build_sharded_index(move parsed, limits)?
+}
+
+/// Out-of-core parser for a multi-shard GGUF checkpoint across `ByteRangeSource` shards.
+pub fn ShardedGgufIndex.parse_from_sources<S: ByteRangeSource>(
+    mut sources: [S],
+) -> ShardedGgufIndex fails { Error } {
+    ShardedGgufIndex.parse_from_sources_with_limits(mut sources, IoParserLimits.default())?
+}
+
+/// Returns the number of GGUF shards in `idx`.
+pub fn ShardedGgufIndex.shard_count(idx: ShardedGgufIndex) -> u64 { idx.shards.len() }
+
+/// Returns the total number of tensors across all shards in `idx`.
+pub fn ShardedGgufIndex.tensor_len(idx: ShardedGgufIndex) -> u64 { idx.tensor_to_phys.len() }
+
+/// Returns all tensor names across all shards in logical shard order (`split.no = 0, 1, ...`).
+pub fn ShardedGgufIndex.tensor_names(idx: ShardedGgufIndex) -> Vec<str> {
+    idx.tensor_to_phys.keys()
+}
+
+/// Returns `true` if any shard in `idx` contains tensor `name`.
+pub fn ShardedGgufIndex.contains(idx: ShardedGgufIndex, name: str) -> bool {
+    idx.tensor_to_phys.contains(name)
+}
+
+/// Returns the physical shard index owning tensor `name`, if present.
+pub fn ShardedGgufIndex.shard_for(idx: ShardedGgufIndex, name: str) -> Option<u64> {
+    if idx.tensor_to_phys.get_view(name) is .Some(v) { .Some(v) } else { .None }
+}
+
+/// Borrows the parsed `GgufIndex` for logical shard `split_no` (`0..split_count`), if in range.
+pub fn ShardedGgufIndex.shard_index(
+    idx: ShardedGgufIndex,
+    split_no: u64,
+) -> Option<view GgufIndex> from { idx } {
+    if split_no >= idx.logical_to_phys.len() { return .None }
+    let phys = idx.logical_to_phys[split_no]
+    .Some(idx.shards[phys])
+}
+
+/// Borrows the `GgufTensorDesc` for tensor `name`, if present.
+pub fn ShardedGgufIndex.tensor_desc(
+    idx: ShardedGgufIndex,
+    name: str,
+) -> Option<view GgufTensorDesc> from { idx } {
+    let .Some(phys) = idx.tensor_to_phys.get_view(name) else { return .None }
+    idx.shards[phys].tensor_desc(name)
+}
+
+/// Looks up metadata key `key` starting at logical shard 0 (where GGML places global model metadata)
+/// and falling back to subsequent shards if absent on shard 0.
+pub fn ShardedGgufIndex.metadata(
+    idx: ShardedGgufIndex,
+    key: str,
+) -> Option<view GgufValue> from { idx } {
+    for logical in 0..idx.logical_to_phys.len() {
+        let phys = idx.logical_to_phys[logical]
+        if idx.shards[phys].metadata(key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Extracts tensor `name` on demand from the owning in-memory shard buffer.
+pub fn ShardedGgufIndex.read_tensor(
+    idx: ShardedGgufIndex,
+    shards: [Vec<u8>],
+    name: str,
+) -> GgufTensor fails { Error } {
+    if shards.len() != idx.shards.len() { fail .BadFormat }
+    let .Some(phys) = idx.tensor_to_phys.get_view(name) else { fail .UnknownParameter }
+    idx.shards[phys].read_tensor(shards[phys].view_of(), name)?
+}
+
+/// Extracts and dequantizes tensor `name` from the owning in-memory shard buffer.
+pub fn ShardedGgufIndex.read_f32_tensor(
+    idx: ShardedGgufIndex,
+    shards: [Vec<u8>],
+    name: str,
+) -> Tensor fails { Error } {
+    idx.read_tensor(shards, name)?.to_tensor()?
+}
+
+/// Extracts tensor `name` from the owning in-memory shard directly as a compressed `QuantizedTensor`.
+pub fn ShardedGgufIndex.load_quantized_tensor(
+    idx: ShardedGgufIndex,
+    shards: [Vec<u8>],
+    name: str,
+) -> QuantizedTensor fails { Error } {
+    idx.read_tensor(shards, name)?.to_quantized_tensor()?
+}
+
+/// Out-of-core single-tensor extraction from the owning shard in `sources`.
+pub fn ShardedGgufIndex.read_tensor_from_sources<S: ByteRangeSource>(
+    idx: ShardedGgufIndex,
+    mut sources: [S],
+    name: str,
+) -> GgufTensor fails { Error } {
+    if sources.len() != idx.shards.len() { fail .BadFormat }
+    let .Some(phys) = idx.tensor_to_phys.get_view(name) else { fail .UnknownParameter }
+    idx.shards[phys].read_tensor_from_source(mut sources[phys], name)?
+}
+
+/// Out-of-core single-tensor extraction and dequantization from the owning shard in `sources`.
+pub fn ShardedGgufIndex.read_f32_tensor_from_sources<S: ByteRangeSource>(
+    idx: ShardedGgufIndex,
+    mut sources: [S],
+    name: str,
+) -> Tensor fails { Error } {
+    idx.read_tensor_from_sources(mut sources, name)?.to_tensor()?
+}
+
+/// Out-of-core single-tensor extraction directly into a compressed `QuantizedTensor`.
+pub fn ShardedGgufIndex.load_quantized_tensor_from_sources<S: ByteRangeSource>(
+    idx: ShardedGgufIndex,
+    mut sources: [S],
+    name: str,
+) -> QuantizedTensor fails { Error } {
+    idx.read_tensor_from_sources(mut sources, name)?.to_quantized_tensor()?
+}
+
+/// Lazily and atomically loads matching graph parameters across all in-memory GGUF shards.
+pub fn ShardedGgufIndex.load_into_graph(
+    idx: ShardedGgufIndex,
+    shards: [Vec<u8>],
+    mut g: Graph,
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    if shards.len() != idx.shards.len() { fail .BadFormat }
+    let plan = strm_plan_graph_load(g, idx.tensor_names(), mode)?
+    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(plan.needed.len())
+    for item in plan.needed {
+        gguf_stage_param(g, item.1, idx.read_tensor(shards, item.0)?, mut pending)?
+    }
+    strm_commit_graph_load(mut g, move pending, move plan)
+}
+
+/// Out-of-core atomic graph loader across multiple `ByteRangeSource` GGUF shards, reading
+/// ONLY matching parameter spans after validating `mode`.
+pub fn ShardedGgufIndex.load_into_graph_from_sources<S: ByteRangeSource>(
+    idx: ShardedGgufIndex,
+    mut sources: [S],
+    mut g: Graph,
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    if sources.len() != idx.shards.len() { fail .BadFormat }
+    let plan = strm_plan_graph_load(g, idx.tensor_names(), mode)?
+    let pending: Vec<(Node, Tensor)> = Vec.with_capacity(plan.needed.len())
+    for item in plan.needed {
+        gguf_stage_param(g, item.1, idx.read_tensor_from_sources(mut sources, item.0)?, mut pending)?
+    }
+    strm_commit_graph_load(mut g, move pending, move plan)
+}
+
+/// Loads all tensors across all `ByteRangeSource` shards directly into `g` as compressed
+/// `QuantizedLeaf` nodes without dense `f32` dequantization.
+pub fn ShardedGgufIndex.load_quantized_into_graph_from_sources<S: ByteRangeSource>(
+    idx: ShardedGgufIndex,
+    mut sources: [S],
+    mut g: Graph,
+) -> GgufQuantizedWeights fails { Error } {
+    if sources.len() != idx.shards.len() { fail .BadFormat }
+    let names = idx.tensor_names()
+    let nodes: std.OrderedMap<str, Node> = std.OrderedMap.with_capacity(names.len())
+    let types: std.OrderedMap<str, GgufTensorType> = std.OrderedMap.with_capacity(names.len())
+    let ver = idx.shards[idx.logical_to_phys[0]].version
+    for name in names {
+        let gt = idx.read_tensor_from_sources(mut sources, name)?
+        let tt = gt.tensor_type()
+        let q = gt.to_quantized_tensor()?
+        let node = g.quantized_weight(move q)
+        nodes.insert(name.clone(), node)
+        types.insert(name.clone(), tt)
+    }
+    GgufQuantizedWeights { version: ver, nodes, types }
+}
+
+/// Splits a `GgufFile` into multiple spec-compliant split GGUF files (`split.no`, `split.count`,
+/// `split.tensors.count`), each holding up to `max_shard_data_bytes` of tensor data (at least one
+/// tensor per shard when `file` is non-empty). Global metadata is attached to shard 0.
+pub fn gguf_split_file(file: GgufFile, max_shard_data_bytes: u64) -> Vec<GgufFile> fails { Error } {
+    if max_shard_data_bytes == 0 { fail .InvalidHyperparameter }
+    let names = file.tensor_names()
+    let total_tensors = names.len()
+    let buckets: Vec<Vec<str>> = []
+    if total_tensors == 0 {
+        buckets.push([])
+    } else {
+        let cur_bucket: Vec<str> = []
+        let cur_bytes: u64 = 0
+        for name in names {
+            if file.tensor(name) is .Some(t) {
+                let tbytes = t.bytes().len()
+                if !cur_bucket.is_empty() && cur_bytes + tbytes > max_shard_data_bytes {
+                    buckets.push(move cur_bucket)
+                    cur_bucket = []
+                    cur_bytes = 0
+                }
+                cur_bucket.push(name.clone())
+                cur_bytes += tbytes
+            }
+        }
+        if !cur_bucket.is_empty() { buckets.push(move cur_bucket) }
+    }
+
+    let split_count = buckets.len()
+    if split_count > 65535 { fail .BadFormat }
+    if total_tensors > std.i32.MAX.to_u64() { fail .ShapeOverflow }
+
+    let out: Vec<GgufFile> = Vec.with_capacity(split_count)
+    let align_val: Option<u32> = if file.metadata("general.alignment") is .Some(.U32(a)) {
+        .Some(a)
+    } else {
+        .None
+    }
+    for s_idx in 0..split_count {
+        let shard = GgufFile.new()
+        if s_idx == 0 {
+            let mkeys = file.metadata_keys()
+            for k in mkeys {
+                if k == "split.no" || k == "split.count" || k == "split.tensors.count" {
+                    continue
+                }
+                if file.metadata(k) is .Some(v) {
+                    shard.set_metadata(k, gguf_clone_value(v))
+                }
+            }
+        } else if align_val is .Some(a) {
+            shard.set_metadata("general.alignment", .U32(a))
+        }
+        shard.set_metadata("split.no", .U16(s_idx.to_u16()))
+        shard.set_metadata("split.count", .U16(split_count.to_u16()))
+        shard.set_metadata("split.tensors.count", .I32(total_tensors.to_i32()))
+        for name in buckets[s_idx] {
+            if file.tensor(name) is .Some(t) {
+                let cloned = GgufTensor.from_bytes(t.shape(), t.tensor_type(), t.bytes().to_vec())?
+                shard.add_tensor(name, move cloned)
+            }
+        }
+        out.push(move shard)
+    }
+    out
+}

@@ -1,0 +1,465 @@
+/// Pure-Blood (`caps: []`) ZIP archive reader (Stored + RFC 1951 DEFLATE, ZIP64) and
+/// streaming Stored ZIP writer shared by `.npz` (NumPy) and `.pt`/`.pth`/`.bin` (PyTorch) codecs.
+namespace heme
+
+priv const ZIP_SIG_LOCAL: u32 = 0x04034B50u32
+priv const ZIP_SIG_CD: u32 = 0x02014B50u32
+priv const ZIP_SIG_EOCD: u32 = 0x06054B50u32
+priv const ZIP_SIG_ZIP64_EOCD: u32 = 0x06064B50u32
+priv const ZIP_SIG_ZIP64_LOC: u32 = 0x07064B50u32
+
+/// Compression method of a ZIP archive entry.
+@derive(Copy, Eq, Show)
+pub enum ZipMethod {
+    Stored
+    Deflate
+}
+
+/// Metadata descriptor for one file inside a parsed ZIP archive (without copying payload bytes).
+pub struct ZipEntry {
+    pub name: str
+    pub method: ZipMethod
+    pub crc32: u32
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub local_header_offset: u64
+}
+
+/// Parsed ZIP Central Directory index supporting both in-memory slices and out-of-core
+/// `ByteRangeSource` extraction with strict `IoParserLimits` validation.
+pub struct ZipIndex {
+    priv entries: std.OrderedMap<str, ZipEntry>
+}
+
+priv fn zip_validate_name(name: str) fails { Error } {
+    if name.is_empty() { fail .BadFormat }
+    let bs = std.bytes.of_str(name)
+    if bs[0] == 47u8 || bs[0] == 92u8 { fail .BadFormat }
+    for i in 0..bs.len() {
+        if bs[i] == 0u8 || bs[i] == 92u8 { fail .BadFormat }
+        // Reject `..` path segments.
+        if bs[i] == 46u8 && i + 1 < bs.len() && bs[i + 1] == 46u8 {
+            let left_sep = i == 0 || bs[i - 1] == 47u8
+            let right_sep = i + 2 == bs.len() || bs[i + 2] == 47u8
+            if left_sep && right_sep { fail .BadFormat }
+        }
+    }
+}
+
+priv fn zip_find_eocd(tail: [u8]) -> Option<u64> {
+    if tail.len() < 22 { return .None }
+    let max_back = std.num.min(tail.len() - 22, 65535)
+    for back in 0..max_back + 1 {
+        let pos = tail.len() - 22 - back
+        if std.bytes.load_u32_le(tail, pos) == ZIP_SIG_EOCD {
+            let comment_len = std.bytes.load_u16_le(tail, pos + 20).to_u64()
+            if pos + 22 + comment_len == tail.len() {
+                return .Some(pos)
+            }
+        }
+    }
+    .None
+}
+
+priv fn zip_parse_zip64_extra(
+    extra: [u8],
+    mut uncomp: u64,
+    mut comp: u64,
+    mut loc_off: u64,
+) fails { Error } {
+    let p: u64 = 0
+    while p + 4 <= extra.len() {
+        let hdr_id = std.bytes.load_u16_le(extra, p)
+        let data_sz = std.bytes.load_u16_le(extra, p + 2).to_u64()
+        p += 4
+        if data_sz > extra.len() - p { fail .BadFormat }
+        if hdr_id == 0x0001u16 {
+            let ep = p
+            let eend = p + data_sz
+            if uncomp == 0xFFFF_FFFFu64 {
+                if ep + 8 > eend { fail .BadFormat }
+                uncomp = std.bytes.load_u64_le(extra, ep)
+                ep += 8
+            }
+            if comp == 0xFFFF_FFFFu64 {
+                if ep + 8 > eend { fail .BadFormat }
+                comp = std.bytes.load_u64_le(extra, ep)
+                ep += 8
+            }
+            if loc_off == 0xFFFF_FFFFu64 {
+                if ep + 8 > eend { fail .BadFormat }
+                loc_off = std.bytes.load_u64_le(extra, ep)
+            }
+            return
+        }
+        p += data_sz
+    }
+}
+
+priv fn zip_parse_cd_bytes(
+    cd: [u8],
+    expected_entries: u64,
+    total_len: u64,
+    limits: IoParserLimits,
+) -> ZipIndex fails { Error } {
+    limits.check_header_bytes(cd.len())?
+    limits.check_tensor_count(expected_entries)?
+    let entries: std.OrderedMap<str, ZipEntry> = std.OrderedMap.new()
+    let pos: u64 = 0
+    for _ in 0..expected_entries {
+        if pos + 46 > cd.len() { fail .BadFormat }
+        if std.bytes.load_u32_le(cd, pos) != ZIP_SIG_CD { fail .BadFormat }
+        let flags = std.bytes.load_u16_le(cd, pos + 8)
+        if (flags & 1u16) != 0u16 { fail .UnsupportedOp }
+        let method_code = std.bytes.load_u16_le(cd, pos + 10)
+        let method: ZipMethod = if method_code == 0u16 {
+            .Stored
+        } else if method_code == 8u16 {
+            .Deflate
+        } else {
+            fail .UnsupportedOp
+        }
+        let crc32 = std.bytes.load_u32_le(cd, pos + 16)
+        let comp = std.bytes.load_u32_le(cd, pos + 20).to_u64()
+        let uncomp = std.bytes.load_u32_le(cd, pos + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(cd, pos + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(cd, pos + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(cd, pos + 32).to_u64()
+        let loc_off = std.bytes.load_u32_le(cd, pos + 42).to_u64()
+        let var_total = name_len + extra_len + comment_len
+        if var_total > cd.len() - (pos + 46) { fail .BadFormat }
+        let name_slice = cd[pos + 46..pos + 46 + name_len]
+        let name = std.bytes.to_str(name_slice) catch { std.Malformed => fail Error.BadFormat }
+        let extra_slice = cd[pos + 46 + name_len..pos + 46 + name_len + extra_len]
+        if uncomp == 0xFFFF_FFFFu64 || comp == 0xFFFF_FFFFu64 || loc_off == 0xFFFF_FFFFu64 {
+            zip_parse_zip64_extra(extra_slice, mut uncomp, mut comp, mut loc_off)?
+        }
+        pos += 46 + var_total
+        // Skip directory entries cleanly.
+        if name.len() > 0 && name.byte(name.len() - 1) == 47u8 { continue }
+        zip_validate_name(name)?
+        limits.check_tensor_bytes(uncomp)?
+        if loc_off > total_len || comp > total_len - loc_off { fail .BadFormat }
+        if entries.contains(name) { fail .DuplicateName }
+        let entry = ZipEntry {
+            name: name.clone(),
+            method,
+            crc32,
+            compressed_size: comp,
+            uncompressed_size: uncomp,
+            local_header_offset: loc_off,
+        }
+        entries.insert(move name, move entry)
+    }
+    ZipIndex { entries }
+}
+
+priv fn zip_resolve_eocd_params(
+    tail: [u8],
+    tail_base: u64,
+    total_len: u64,
+    eocd_rel: u64,
+) -> (u64, u64, u64, Option<u64>) fails { Error } {
+    let n_entries = std.bytes.load_u16_le(tail, eocd_rel + 10).to_u64()
+    let cd_size = std.bytes.load_u32_le(tail, eocd_rel + 12).to_u64()
+    let cd_off = std.bytes.load_u32_le(tail, eocd_rel + 16).to_u64()
+    let need_z64 = n_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF
+    if need_z64 {
+        if eocd_rel < 20 {
+            let loc_abs = tail_base + eocd_rel
+            if loc_abs < 20 { fail .BadFormat }
+            return (n_entries, cd_size, cd_off, .Some(loc_abs - 20))
+        }
+        let loc_pos = eocd_rel - 20
+        if std.bytes.load_u32_le(tail, loc_pos) != ZIP_SIG_ZIP64_LOC { fail .BadFormat }
+        let z64_off = std.bytes.load_u64_le(tail, loc_pos + 8)
+        if z64_off > total_len || total_len - z64_off < 56 { fail .BadFormat }
+        return (n_entries, cd_size, cd_off, .Some(z64_off))
+    }
+    (n_entries, cd_size, cd_off, .None)
+}
+
+/// Parses a ZIP archive's Central Directory from an in-memory buffer under `limits`.
+pub fn ZipIndex.parse_with_limits(bytes: [u8], limits: IoParserLimits) -> ZipIndex fails { Error } {
+    let total = bytes.len()
+    let tail_len = std.num.min(total, 65557)
+    let tail_base = total - tail_len
+    let tail = bytes[tail_base..total]
+    let .Some(eocd_rel) = zip_find_eocd(tail) else { fail .BadFormat }
+    let (n_entries, cd_size, cd_off, z64_hint) = zip_resolve_eocd_params(
+        tail, tail_base, total, eocd_rel,
+    )?
+    if z64_hint is .Some(off) {
+        let z64_off = if eocd_rel < 20 {
+            if std.bytes.load_u32_le(bytes, off) != ZIP_SIG_ZIP64_LOC { fail .BadFormat }
+            std.bytes.load_u64_le(bytes, off + 8)
+        } else {
+            off
+        }
+        if z64_off > total || total - z64_off < 56 { fail .BadFormat }
+        if std.bytes.load_u32_le(bytes, z64_off) != ZIP_SIG_ZIP64_EOCD { fail .BadFormat }
+        n_entries = std.bytes.load_u64_le(bytes, z64_off + 32)
+        cd_size = std.bytes.load_u64_le(bytes, z64_off + 40)
+        cd_off = std.bytes.load_u64_le(bytes, z64_off + 48)
+    }
+    limits.check_header_bytes(cd_size)?
+    if cd_off > total || cd_size > total - cd_off { fail .BadFormat }
+    zip_parse_cd_bytes(bytes[cd_off..cd_off + cd_size], n_entries, total, limits)?
+}
+
+/// Parses a ZIP archive's Central Directory from an in-memory buffer with default limits.
+pub fn ZipIndex.parse(bytes: [u8]) -> ZipIndex fails { Error } {
+    ZipIndex.parse_with_limits(bytes, IoParserLimits.default())?
+}
+
+/// Out-of-core ZIP Central Directory parser over any `ByteRangeSource` with known `total_len`.
+pub fn ZipIndex.parse_from_source_with_limits<S: ByteRangeSource>(
+    mut source: S,
+    limits: IoParserLimits,
+) -> ZipIndex fails { Error } {
+    let .Some(total) = source.total_len() else { fail .BadFormat }
+    if total < 22 { fail .BadFormat }
+    let tail_len = std.num.min(total, 65557)
+    let tail_base = total - tail_len
+    let tail = io_source_read_exact(mut source, tail_base, tail_len)?
+    let .Some(eocd_rel) = zip_find_eocd(tail.view_of()) else { fail .BadFormat }
+    let (n_entries, cd_size, cd_off, z64_hint) = zip_resolve_eocd_params(
+        tail.view_of(), tail_base, total, eocd_rel,
+    )?
+    if z64_hint is .Some(off) {
+        let z64_off = if eocd_rel < 20 {
+            let loc = io_source_read_exact(mut source, off, 20)?
+            if std.bytes.load_u32_le(loc, 0) != ZIP_SIG_ZIP64_LOC { fail .BadFormat }
+            std.bytes.load_u64_le(loc, 8)
+        } else {
+            off
+        }
+        if z64_off > total || total - z64_off < 56 { fail .BadFormat }
+        let z64 = io_source_read_exact(mut source, z64_off, 56)?
+        if std.bytes.load_u32_le(z64, 0) != ZIP_SIG_ZIP64_EOCD { fail .BadFormat }
+        n_entries = std.bytes.load_u64_le(z64, 32)
+        cd_size = std.bytes.load_u64_le(z64, 40)
+        cd_off = std.bytes.load_u64_le(z64, 48)
+    }
+    limits.check_header_bytes(cd_size)?
+    if cd_off > total || cd_size > total - cd_off { fail .BadFormat }
+    let cd = io_source_read_exact(mut source, cd_off, cd_size)?
+    zip_parse_cd_bytes(cd.view_of(), n_entries, total, limits)?
+}
+
+/// Returns the number of file entries in `idx`.
+pub fn ZipIndex.len(idx: ZipIndex) -> u64 { idx.entries.len() }
+/// Returns all entry names in Central Directory order.
+pub fn ZipIndex.names(idx: ZipIndex) -> Vec<str> { idx.entries.keys() }
+/// Returns `true` if `idx` contains an entry named `name`.
+pub fn ZipIndex.contains(idx: ZipIndex, name: str) -> bool { idx.entries.contains(name) }
+/// Borrows the `ZipEntry` descriptor for `name`, if present.
+pub fn ZipIndex.entry(idx: ZipIndex, name: str) -> Option<view ZipEntry> from { idx } {
+    idx.entries.get_view(name)
+}
+
+priv fn zip_extract_payload(
+    entry: ZipEntry,
+    comp_bytes: [u8],
+    limits: IoParserLimits,
+) -> Vec<u8> fails { Error } {
+    limits.check_tensor_bytes(entry.uncompressed_size)?
+    let out: Vec<u8> = match entry.method {
+        .Stored => {
+            if comp_bytes.len() != entry.uncompressed_size { fail .BadFormat }
+            comp_bytes.to_vec()
+        }
+        .Deflate => {
+            let (raw, _) = inflate_deflate(comp_bytes)?
+            if raw.len() != entry.uncompressed_size { fail .BadFormat }
+            raw
+        }
+    }
+    if std.hash.crc32(out.view_of()) != entry.crc32 { fail .BadFormat }
+    out
+}
+
+/// Extracts and validates the full uncompressed payload of entry `name` from `bytes`.
+pub fn ZipIndex.read_entry_with_limits(
+    idx: ZipIndex,
+    bytes: [u8],
+    name: str,
+    limits: IoParserLimits,
+) -> Vec<u8> fails { Error } {
+    let .Some(entry) = idx.entries.get_view(name) else { fail .UnknownParameter }
+    let off = entry.local_header_offset
+    if off > bytes.len() || bytes.len() - off < 30 { fail .BadFormat }
+    if std.bytes.load_u32_le(bytes, off) != ZIP_SIG_LOCAL { fail .BadFormat }
+    let fn_len = std.bytes.load_u16_le(bytes, off + 26).to_u64()
+    let ex_len = std.bytes.load_u16_le(bytes, off + 28).to_u64()
+    let data_off = off + 30 + fn_len + ex_len
+    if data_off > bytes.len() || entry.compressed_size > bytes.len() - data_off {
+        fail .BadFormat
+    }
+    zip_extract_payload(entry, bytes[data_off..data_off + entry.compressed_size], limits)?
+}
+
+/// Extracts entry `name` from `bytes` using default parser limits.
+pub fn ZipIndex.read_entry(idx: ZipIndex, bytes: [u8], name: str) -> Vec<u8> fails { Error } {
+    idx.read_entry_with_limits(bytes, name, IoParserLimits.default())?
+}
+
+/// Out-of-core extraction of entry `name` from `source`, reading ONLY that entry's local header
+/// and compressed payload.
+pub fn ZipIndex.read_entry_from_source_with_limits<S: ByteRangeSource>(
+    idx: ZipIndex,
+    mut source: S,
+    name: str,
+    limits: IoParserLimits,
+) -> Vec<u8> fails { Error } {
+    let .Some(entry) = idx.entries.get_view(name) else { fail .UnknownParameter }
+    let off = entry.local_header_offset
+    let lfh = io_source_read_exact(mut source, off, 30)?
+    if std.bytes.load_u32_le(lfh, 0) != ZIP_SIG_LOCAL { fail .BadFormat }
+    let fn_len = std.bytes.load_u16_le(lfh, 26).to_u64()
+    let ex_len = std.bytes.load_u16_le(lfh, 28).to_u64()
+    let data_off = off + 30 + fn_len + ex_len
+    let comp = io_source_read_exact(mut source, data_off, entry.compressed_size)?
+    zip_extract_payload(entry, comp.view_of(), limits)?
+}
+
+// --- Streaming Stored ZIP Writer (supports ZIP64 when offsets/sizes >= 4 GiB) ---
+
+priv struct ZipWrittenEntry {
+    priv name: str
+    priv crc32: u32
+    priv size: u64
+    priv local_offset: u64
+}
+
+/// Incremental streaming ZIP archive writer emitting Stored (uncompressed) entries directly
+/// to an `IoByteSink` without buffering the whole archive in memory.
+pub struct ZipStreamWriter {
+    priv entries: Vec<ZipWrittenEntry>
+    priv offset: u64
+    priv finished: bool
+}
+
+/// Creates a new `ZipStreamWriter` starting at byte offset 0.
+pub fn ZipStreamWriter.new() -> ZipStreamWriter {
+    ZipStreamWriter { entries: [], offset: 0, finished: false }
+}
+
+/// Writes one Stored entry `(name, payload)` directly to `sink` in bounded chunks.
+pub fn ZipStreamWriter.write_entry<S: IoByteSink>(
+    mut w: ZipStreamWriter,
+    mut sink: S,
+    name: str,
+    payload: [u8],
+) fails { Error } {
+    if w.finished { fail .BadFormat }
+    zip_validate_name(name)?
+    let name_bytes = std.bytes.of_str(name)
+    if name_bytes.len() > 65535 { fail .BadFormat }
+    let crc = std.hash.crc32(payload)
+    let sz = payload.len()
+    let loc_off = w.offset
+    let use_z64 = sz >= 0xFFFF_FFFFu64
+
+    let lfh: Vec<u8> = Vec.with_capacity(30 + name_bytes.len() + if use_z64 { 20 } else { 0 })
+    lfh.push_u32_le(ZIP_SIG_LOCAL)
+    lfh.push_u16_le(if use_z64 { 45u16 } else { 20u16 })
+    lfh.push_u16_le(0x0800u16) // UTF-8 filename flag
+    lfh.push_u16_le(0u16)      // Stored
+    lfh.push_u16_le(0u16)
+    lfh.push_u16_le(0u16)
+    lfh.push_u32_le(crc)
+    lfh.push_u32_le(if use_z64 { 0xFFFF_FFFFu32 } else { sz.to_u32() })
+    lfh.push_u32_le(if use_z64 { 0xFFFF_FFFFu32 } else { sz.to_u32() })
+    lfh.push_u16_le(name_bytes.len().to_u16())
+    lfh.push_u16_le(if use_z64 { 20u16 } else { 0u16 })
+    lfh.push_bytes(name_bytes)
+    if use_z64 {
+        lfh.push_u16_le(0x0001u16)
+        lfh.push_u16_le(16u16)
+        lfh.push_u64_le(sz)
+        lfh.push_u64_le(sz)
+    }
+    sink.write_chunk(lfh.view_of())?
+    io_sink_write_chunked(mut sink, payload, IO_SINK_CHUNK_BYTES)?
+    w.offset += lfh.len() + sz
+    w.entries.push(ZipWrittenEntry { name: name.clone(), crc32: crc, size: sz, local_offset: loc_off })
+}
+
+/// Writes the Central Directory and End of Central Directory (with ZIP64 records when needed)
+/// to finalize the ZIP stream.
+pub fn ZipStreamWriter.finish<S: IoByteSink>(mut w: ZipStreamWriter, mut sink: S) fails { Error } {
+    if w.finished { fail .BadFormat }
+    w.finished = true
+    let cd_start = w.offset
+    let cd_bytes: u64 = 0
+    for e in w.entries {
+        let nb = std.bytes.of_str(e.name)
+        let z64_sz = e.size >= 0xFFFF_FFFFu64
+        let z64_off = e.local_offset >= 0xFFFF_FFFFu64
+        let extra_data_len: u64 = (if z64_sz { 16 } else { 0 }) + (if z64_off { 8 } else { 0 })
+        let extra_len: u64 = if extra_data_len > 0 { 4 + extra_data_len } else { 0 }
+        let rec: Vec<u8> = Vec.with_capacity(46 + nb.len() + extra_len)
+        rec.push_u32_le(ZIP_SIG_CD)
+        rec.push_u16_le(if extra_len > 0 { 45u16 } else { 20u16 })
+        rec.push_u16_le(if extra_len > 0 { 45u16 } else { 20u16 })
+        rec.push_u16_le(0x0800u16)
+        rec.push_u16_le(0u16)
+        rec.push_u16_le(0u16)
+        rec.push_u16_le(0u16)
+        rec.push_u32_le(e.crc32)
+        rec.push_u32_le(if z64_sz { 0xFFFF_FFFFu32 } else { e.size.to_u32() })
+        rec.push_u32_le(if z64_sz { 0xFFFF_FFFFu32 } else { e.size.to_u32() })
+        rec.push_u16_le(nb.len().to_u16())
+        rec.push_u16_le(extra_len.to_u16())
+        rec.push_u16_le(0u16)
+        rec.push_u16_le(0u16)
+        rec.push_u16_le(0u16)
+        rec.push_u32_le(0u32)
+        rec.push_u32_le(if z64_off { 0xFFFF_FFFFu32 } else { e.local_offset.to_u32() })
+        rec.push_bytes(nb)
+        if extra_len > 0 {
+            rec.push_u16_le(0x0001u16)
+            rec.push_u16_le(extra_data_len.to_u16())
+            if z64_sz {
+                rec.push_u64_le(e.size)
+                rec.push_u64_le(e.size)
+            }
+            if z64_off { rec.push_u64_le(e.local_offset) }
+        }
+        sink.write_chunk(rec.view_of())?
+        cd_bytes += rec.len()
+    }
+    let n = w.entries.len()
+    let need_z64 = n >= 0xFFFF || cd_bytes >= 0xFFFF_FFFFu64 || cd_start >= 0xFFFF_FFFFu64
+    if need_z64 {
+        let z64_eocd_off = cd_start + cd_bytes
+        let z64: Vec<u8> = Vec.with_capacity(56 + 20)
+        z64.push_u32_le(ZIP_SIG_ZIP64_EOCD)
+        z64.push_u64_le(44u64)
+        z64.push_u16_le(45u16)
+        z64.push_u16_le(45u16)
+        z64.push_u32_le(0u32)
+        z64.push_u32_le(0u32)
+        z64.push_u64_le(n)
+        z64.push_u64_le(n)
+        z64.push_u64_le(cd_bytes)
+        z64.push_u64_le(cd_start)
+        // ZIP64 EOCD Locator
+        z64.push_u32_le(ZIP_SIG_ZIP64_LOC)
+        z64.push_u32_le(0u32)
+        z64.push_u64_le(z64_eocd_off)
+        z64.push_u32_le(1u32)
+        sink.write_chunk(z64.view_of())?
+    }
+    let eocd: Vec<u8> = Vec.with_capacity(22)
+    eocd.push_u32_le(ZIP_SIG_EOCD)
+    eocd.push_u16_le(0u16)
+    eocd.push_u16_le(0u16)
+    eocd.push_u16_le(if n >= 0xFFFF { 0xFFFFu16 } else { n.to_u16() })
+    eocd.push_u16_le(if n >= 0xFFFF { 0xFFFFu16 } else { n.to_u16() })
+    eocd.push_u32_le(if cd_bytes >= 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { cd_bytes.to_u32() })
+    eocd.push_u32_le(if cd_start >= 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { cd_start.to_u32() })
+    eocd.push_u16_le(0u16)
+    sink.write_chunk(eocd.view_of())?
+}

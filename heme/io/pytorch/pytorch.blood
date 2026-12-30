@@ -1,0 +1,1093 @@
+/// Pure-Blood (`caps: []`) safe, non-executing PyTorch `.pt`/`.pth`/`.bin` weight reader
+/// and writer. Parses PyTorch ZIP archives (`<prefix>/data.pkl` + `<prefix>/data/<key>`)
+/// with a strict allowlist Python pickle VM (protocols 0..5) enforcing `IoParserLimits` so
+/// untrusted checkpoints can never execute arbitrary code or trigger unbounded allocation.
+namespace heme
+
+priv const PT_MAX_OPCODES: u64 = 4_000_000
+
+// --- Safe non-executing Pickle AST ---
+
+priv struct PtTensorRef {
+    priv storage_key: str
+    priv elem: IoElemType
+    priv storage_offset: u64
+    priv shape: Vec<u64>
+    priv strides: Vec<u64>
+    priv requires_grad: bool
+}
+
+priv enum PklVal {
+    NoneVal
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    List(Vec<PklVal>)
+    Tuple(Vec<PklVal>)
+    Dict(Vec<(PklVal, PklVal)>)
+    Global(str, str)
+    Storage { elem: IoElemType, key: str, numel: u64 }
+    Tensor(PtTensorRef)
+}
+
+priv fn pt_storage_elem_type(module: str, name: str) -> Option<IoElemType> {
+    if module != "torch" && module != "torch.storage" { return .None }
+    match name {
+        "FloatStorage" | "float32" => .Some(.F32)
+        "DoubleStorage" | "float64" => .Some(.F64)
+        "HalfStorage" | "float16" => .Some(.F16)
+        "BFloat16Storage" | "bfloat16" => .Some(.BF16)
+        "IntStorage" | "int32" => .Some(.I32)
+        "LongStorage" | "int64" => .Some(.I64)
+        "ShortStorage" | "int16" => .Some(.I16)
+        "CharStorage" | "int8" => .Some(.I8)
+        "ByteStorage" | "uint8" | "UntypedStorage" => .Some(.U8)
+        "BoolStorage" | "bool" => .Some(.Bool)
+        "ComplexFloatStorage" | "complex64" => .Some(.C64)
+        "ComplexDoubleStorage" | "complex128" => .Some(.C128)
+        "Float8_e4m3fnStorage" | "float8_e4m3fn" => .Some(.F8E4M3)
+        "Float8_e5m2Storage" | "float8_e5m2" => .Some(.F8E5M2)
+        _ => .None
+    }
+}
+
+priv fn pt_storage_name_for_elem(et: IoElemType) -> Option<str> {
+    match et {
+        .F32 => .Some("FloatStorage")
+        .F64 => .Some("DoubleStorage")
+        .F16 => .Some("HalfStorage")
+        .BF16 => .Some("BFloat16Storage")
+        .I32 => .Some("IntStorage")
+        .I64 => .Some("LongStorage")
+        .I16 => .Some("ShortStorage")
+        .I8 => .Some("CharStorage")
+        .U8 => .Some("ByteStorage")
+        .Bool => .Some("BoolStorage")
+        .C64 => .Some("ComplexFloatStorage")
+        .C128 => .Some("ComplexDoubleStorage")
+        .F8E4M3 => .Some("Float8_e4m3fnStorage")
+        .F8E5M2 => .Some("Float8_e5m2Storage")
+        .U16 | .U32 | .U64 | .F8E8M0 => .None
+    }
+}
+
+// Strict security allowlist: ONLY safe tensor/container constructors are accepted.
+// Any OS, eval, exec, subprocess, import, or arbitrary Python callable is rejected immediately.
+priv fn pt_is_allowed_global(module: str, name: str) -> bool {
+    if module == "collections" && name == "OrderedDict" { return true }
+    if (module == "builtins" || module == "__builtin__")
+        && (name == "dict" || name == "list" || name == "tuple"
+            || name == "set" || name == "frozenset" || name == "slice" || name == "bytearray")
+    {
+        return true
+    }
+    if module == "torch._utils"
+        && (name == "_rebuild_tensor" || name == "_rebuild_tensor_v2"
+            || name == "_rebuild_tensor_v3" || name == "_rebuild_parameter"
+            || name == "_rebuild_parameter_with_state")
+    {
+        return true
+    }
+    if module == "torch.storage" && (name == "_TypedStorage" || name == "TypedStorage") {
+        return true
+    }
+    if module == "torch" && name == "Size" { return true }
+    pt_storage_elem_type(module, name).is_some()
+}
+
+priv fn pt_read_line(data: [u8], mut pos: u64) -> str fails { Error } {
+    let start = pos
+    while pos < data.len() && data[pos] != 10u8 { pos += 1 }
+    if pos >= data.len() { fail .BadFormat }
+    let end = if pos > start && data[pos - 1] == 13u8 { pos - 1 } else { pos }
+    pos += 1
+    std.bytes.to_str(data[start..end]) catch { std.Malformed => fail Error.BadFormat }
+}
+
+priv fn pt_parse_i64_ascii(s: str) -> i64 fails { Error } {
+    let bs = std.bytes.of_str(s)
+    if bs.is_empty() { fail .BadFormat }
+    let end = bs.len()
+    if bs[end - 1] == 76u8 || bs[end - 1] == 108u8 { end -= 1 }
+    if end == 0 { fail .BadFormat }
+    let i: u64 = 0
+    let neg = false
+    if bs[0] == 45u8 {
+        neg = true
+        i = 1
+    } else if bs[0] == 43u8 {
+        i = 1
+    }
+    if i >= end { fail .BadFormat }
+    let acc: u64 = 0
+    while i < end {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { fail .BadFormat }
+        let d = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10 { fail .ShapeOverflow }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        if acc == 9223372036854775808u64 { return std.i64.MIN }
+        if acc > std.i64.MAX.to_u64() { fail .ShapeOverflow }
+        -(acc.to_i64())
+    } else {
+        if acc > std.i64.MAX.to_u64() { fail .ShapeOverflow }
+        acc.to_i64()
+    }
+}
+
+priv fn pt_parse_long_le(raw: [u8]) -> i64 fails { Error } {
+    if raw.is_empty() { return 0i64 }
+    if raw.len() > 8 {
+        // Check sign-extension beyond 8 bytes.
+        let sign_byte: u8 = if (raw[raw.len() - 1] & 0x80u8) != 0u8 { 0xFFu8 } else { 0u8 }
+        for k in 8..raw.len() {
+            if raw[k] != sign_byte { fail .ShapeOverflow }
+        }
+    }
+    let neg = (raw[raw.len() - 1] & 0x80u8) != 0u8
+    let acc: u64 = if neg { std.u64.MAX } else { 0u64 }
+    let n = std.num.min(raw.len(), 8)
+    for k in 0..n {
+        let shift = k * 8
+        let mask = (0xFFu64 << shift) ^ std.u64.MAX
+        acc = (acc & mask) | (raw[k].to_u64() << shift)
+    }
+    acc.cast_signed()
+}
+
+priv fn pt_unquote_py_str(s: str) -> str fails { Error } {
+    let bs = std.bytes.of_str(s)
+    if bs.len() < 2 { fail .BadFormat }
+    let q = bs[0]
+    if (q != 39u8 && q != 34u8) || bs[bs.len() - 1] != q { fail .BadFormat }
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    let end = bs.len() - 1
+    while i < end {
+        if bs[i] == 92u8 && i + 1 < end {
+            i += 1
+            let esc = bs[i]
+            if esc == 110u8 {
+                out.push_byte(10u8)
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+            } else {
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(bs[i])
+        }
+        i += 1
+    }
+    std.bytes.to_str(out.view_of()) catch { std.Malformed => fail Error.BadFormat }
+}
+
+priv fn pt_as_u64_list(val: PklVal) -> Vec<u64> fails { Error } {
+    let elems: [PklVal] = match val {
+        .Tuple(xs) => xs.view_of()
+        .List(xs) => xs.view_of()
+        _ => fail .BadFormat
+    }
+    let out: Vec<u64> = Vec.with_capacity(elems.len())
+    for e in elems {
+        if e is .Int(v) {
+            if v < 0i64 { fail .BadFormat }
+            out.push(v.to_u64())
+        } else {
+            fail .BadFormat
+        }
+    }
+    out
+}
+
+priv fn pt_eval_persid(pid: PklVal) -> PklVal fails { Error } {
+    // Standard PyTorch persistent id tuple: ('storage', StorageClass, key, location, numel)
+    let .Tuple(items) = pid else { fail .BadFormat }
+    if items.len() < 5 { fail .BadFormat }
+    let .Str(tag) = items[0] else { fail .BadFormat }
+    if tag != "storage" { fail .BadFormat }
+    let .Global(mod_name, cls_name) = items[1] else { fail .BadFormat }
+    let .Some(elem) = pt_storage_elem_type(mod_name, cls_name) else { fail .UnsupportedDType }
+    let key: str = match items[2] {
+        .Str(s) => s.clone()
+        .Int(v) => "$v"
+        _ => fail .BadFormat
+    }
+    let .Int(numel_i) = items[4] else { fail .BadFormat }
+    if numel_i < 0i64 { fail .BadFormat }
+    .Storage { elem, key, numel: numel_i.to_u64() }
+}
+
+priv fn pt_eval_reduce(callable: PklVal, args_val: PklVal) -> PklVal fails { Error } {
+    let .Global(mod_name, fn_name) = callable else { fail .BadFormat }
+    let args: Vec<PklVal> = match args_val {
+        .Tuple(xs) => xs.clone()
+        .List(xs) => xs.clone()
+        _ => fail .BadFormat
+    }
+
+    if mod_name == "collections" && fn_name == "OrderedDict" {
+        let pairs: Vec<(PklVal, PklVal)> = []
+        if args.len() == 1 {
+            if args[0] is .List(items) {
+                for it in items {
+                    if it is .Tuple(kv) && kv.len() == 2 {
+                        pairs.push((kv[0].clone(), kv[1].clone()))
+                    } else if it is .List(kv) && kv.len() == 2 {
+                        pairs.push((kv[0].clone(), kv[1].clone()))
+                    } else {
+                        fail .BadFormat
+                    }
+                }
+            } else if args[0] is .Dict(d) {
+                return .Dict(d.clone())
+            }
+        }
+        return .Dict(move pairs)
+    }
+
+    if mod_name == "builtins" || mod_name == "__builtin__" {
+        if fn_name == "dict" { return .Dict([]) }
+        if fn_name == "list" {
+            if args.len() == 1 && args[0] is .List(xs) { return .List(xs.clone()) }
+            if args.len() == 1 && args[0] is .Tuple(xs) { return .List(xs.clone()) }
+            return .List([])
+        }
+        if fn_name == "tuple" {
+            if args.len() == 1 && args[0] is .List(xs) { return .Tuple(xs.clone()) }
+            if args.len() == 1 && args[0] is .Tuple(xs) { return .Tuple(xs.clone()) }
+            return .Tuple([])
+        }
+        if fn_name == "set" || fn_name == "frozenset" { return .List([]) }
+        if fn_name == "bytearray" {
+            if args.len() >= 1 && args[0] is .Bytes(bs) { return .Bytes(bs.clone()) }
+            return .Bytes([])
+        }
+        if fn_name == "slice" { return .Tuple(move args) }
+    }
+
+    if mod_name == "torch" && fn_name == "Size" {
+        if args.len() == 1 { return args[0].clone() }
+        return .Tuple(move args)
+    }
+
+    if mod_name == "torch.storage" && (fn_name == "_TypedStorage" || fn_name == "TypedStorage") {
+        // _TypedStorage(wrap_storage=..., dtype=...) — preserve underlying Storage if passed.
+        if args.len() >= 1 && args[0] is .Storage { .. } { return args[0].clone() }
+        return .NoneVal
+    }
+
+    if mod_name == "torch._utils" {
+        if fn_name == "_rebuild_tensor" || fn_name == "_rebuild_tensor_v2" || fn_name == "_rebuild_tensor_v3" {
+            // (storage, storage_offset, size, stride, [requires_grad, backward_hooks])
+            if args.len() < 4 { fail .BadFormat }
+            let .Storage { elem, key, .. } = args[0] else { fail .BadFormat }
+            let .Int(off_i) = args[1] else { fail .BadFormat }
+            if off_i < 0i64 { fail .BadFormat }
+            let shape = pt_as_u64_list(args[2].clone())?
+            let strides = pt_as_u64_list(args[3].clone())?
+            if strides.len() != shape.len() { fail .BadFormat }
+            let req_grad = if args.len() >= 5 && args[4] is .Bool(b) { b } else { false }
+            let final_elem = if fn_name == "_rebuild_tensor_v3" && args.len() >= 7 {
+                if args[6] is .Global(m, n) {
+                    pt_storage_elem_type(m, n) ?? elem
+                } else {
+                    elem
+                }
+            } else {
+                elem
+            }
+            return .Tensor(PtTensorRef {
+                storage_key: key.clone(),
+                elem: final_elem,
+                storage_offset: off_i.to_u64(),
+                shape,
+                strides,
+                requires_grad: req_grad,
+            })
+        }
+        if fn_name == "_rebuild_parameter" || fn_name == "_rebuild_parameter_with_state" {
+            if args.is_empty() { fail .BadFormat }
+            let .Tensor(mut_t) = args[0].clone() else { fail .BadFormat }
+            if args.len() >= 2 && args[1] is .Bool(b) { mut_t.requires_grad = b }
+            return .Tensor(move mut_t)
+        }
+    }
+
+    fail .BadFormat
+}
+
+priv fn pt_pop(mut stack: Vec<PklVal>) -> PklVal fails { Error } {
+    stack.pop() catch { std.NotFound => fail Error.BadFormat }
+}
+
+priv fn pt_pop_to_mark(mut stack: Vec<PklVal>, mut marks: Vec<u64>) -> Vec<PklVal> fails { Error } {
+    let m = marks.pop() catch { std.NotFound => fail Error.BadFormat }
+    if m > stack.len() { fail .BadFormat }
+    let n = stack.len() - m
+    let out: Vec<PklVal> = Vec.with_capacity(n)
+    for i in m..stack.len() { out.push(stack[i].clone()) }
+    stack.truncate(m)
+    out
+}
+
+priv fn pt_exec_pickle(data: [u8], limits: IoParserLimits) -> PklVal fails { Error } {
+    limits.check_header_bytes(data.len())?
+    let stack: Vec<PklVal> = []
+    let marks: Vec<u64> = []
+    let memo: Map<u64, PklVal> = []
+    let pos: u64 = 0
+    let steps: u64 = 0
+
+    while pos < data.len() {
+        steps += 1
+        if steps > PT_MAX_OPCODES { fail .BadFormat }
+        let op = data[pos]
+        pos += 1
+
+        if op == 0x80u8 {
+            // PROTO
+            if pos >= data.len() { fail .BadFormat }
+            let ver = data[pos]
+            pos += 1
+            if ver > 5u8 { fail .BadFormat }
+        } else if op == 0x95u8 {
+            // FRAME (protocol 4+)
+            if data.len() - pos < 8 { fail .BadFormat }
+            let frame_len = std.bytes.load_u64_le(data, pos)
+            pos += 8
+            if frame_len > data.len() - pos { fail .BadFormat }
+        } else if op == 0x2Eu8 {
+            // STOP
+            return pt_pop(mut stack)?
+        } else if op == 0x28u8 {
+            // MARK
+            limits.check_depth(marks.len() + 1)?
+            marks.push(stack.len())
+        } else if op == 0x30u8 {
+            // POP
+            if !marks.is_empty() && marks[marks.len() - 1] == stack.len() {
+                marks.truncate(marks.len() - 1)
+            } else {
+                let _ = pt_pop(mut stack)?
+            }
+        } else if op == 0x31u8 {
+            // POP_MARK
+            let _ = pt_pop_to_mark(mut stack, mut marks)?
+        } else if op == 0x32u8 {
+            // DUP
+            if stack.is_empty() { fail .BadFormat }
+            stack.push(stack[stack.len() - 1].clone())
+        } else if op == 0x4Eu8 {
+            // NONE
+            stack.push(.NoneVal)
+        } else if op == 0x88u8 {
+            // NEWTRUE
+            stack.push(.Bool(true))
+        } else if op == 0x89u8 {
+            // NEWFALSE
+            stack.push(.Bool(false))
+        } else if op == 0x49u8 {
+            // INT (ASCII)
+            let line = pt_read_line(data, mut pos)?
+            if line == "00" {
+                stack.push(.Bool(false))
+            } else if line == "01" {
+                stack.push(.Bool(true))
+            } else {
+                stack.push(.Int(pt_parse_i64_ascii(line)?))
+            }
+        } else if op == 0x4Au8 {
+            // BININT (i32 LE)
+            if data.len() - pos < 4 { fail .BadFormat }
+            let v = std.bytes.load_i32_le(data, pos).to_i64()
+            pos += 4
+            stack.push(.Int(v))
+        } else if op == 0x4Bu8 {
+            // BININT1 (u8)
+            if pos >= data.len() { fail .BadFormat }
+            let v = data[pos].to_i64()
+            pos += 1
+            stack.push(.Int(v))
+        } else if op == 0x4Du8 {
+            // BININT2 (u16 LE)
+            if data.len() - pos < 2 { fail .BadFormat }
+            let v = std.bytes.load_u16_le(data, pos).to_i64()
+            pos += 2
+            stack.push(.Int(v))
+        } else if op == 0x4Cu8 {
+            // LONG (ASCII)
+            let line = pt_read_line(data, mut pos)?
+            stack.push(.Int(pt_parse_i64_ascii(line)?))
+        } else if op == 0x8Au8 {
+            // LONG1
+            if pos >= data.len() { fail .BadFormat }
+            let n = data[pos].to_u64()
+            pos += 1
+            if n > data.len() - pos { fail .BadFormat }
+            let v = pt_parse_long_le(data[pos..pos + n])?
+            pos += n
+            stack.push(.Int(v))
+        } else if op == 0x8Bu8 {
+            // LONG4
+            if data.len() - pos < 4 { fail .BadFormat }
+            let n_i = std.bytes.load_i32_le(data, pos)
+            pos += 4
+            if n_i < 0i32 || n_i.to_u64() > data.len() - pos { fail .BadFormat }
+            let n = n_i.to_u64()
+            let v = pt_parse_long_le(data[pos..pos + n])?
+            pos += n
+            stack.push(.Int(v))
+        } else if op == 0x46u8 {
+            // FLOAT (ASCII)
+            let line = pt_read_line(data, mut pos)?
+            let fv = std.num.parse_f64(line) catch { _ => fail Error.BadFormat }
+            stack.push(.Float(fv))
+        } else if op == 0x47u8 {
+            // BINFLOAT (IEEE-754 f64 big-endian)
+            if data.len() - pos < 8 { fail .BadFormat }
+            let bits: u64 = (data[pos].to_u64() << 56)
+                | (data[pos + 1].to_u64() << 48)
+                | (data[pos + 2].to_u64() << 40)
+                | (data[pos + 3].to_u64() << 32)
+                | (data[pos + 4].to_u64() << 24)
+                | (data[pos + 5].to_u64() << 16)
+                | (data[pos + 6].to_u64() << 8)
+                | data[pos + 7].to_u64()
+            pos += 8
+            stack.push(.Float(std.f64.from_bits(bits)))
+        } else if op == 0x53u8 {
+            // STRING (quoted ASCII)
+            let line = pt_read_line(data, mut pos)?
+            stack.push(.Str(pt_unquote_py_str(line)?))
+        } else if op == 0x56u8 {
+            // UNICODE (raw line)
+            let line = pt_read_line(data, mut pos)?
+            stack.push(.Str(move line))
+        } else if op == 0x54u8 || op == 0x58u8 {
+            // BINSTRING / BINUNICODE (u32 LE len)
+            if data.len() - pos < 4 { fail .BadFormat }
+            let n = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4
+            if n > data.len() - pos { fail .BadFormat }
+            let s = std.bytes.to_str(data[pos..pos + n]) catch { std.Malformed => fail Error.BadFormat }
+            pos += n
+            stack.push(.Str(move s))
+        } else if op == 0x55u8 || op == 0x8Cu8 {
+            // SHORT_BINSTRING / SHORT_BINUNICODE (u8 len)
+            if pos >= data.len() { fail .BadFormat }
+            let n = data[pos].to_u64()
+            pos += 1
+            if n > data.len() - pos { fail .BadFormat }
+            let s = std.bytes.to_str(data[pos..pos + n]) catch { std.Malformed => fail Error.BadFormat }
+            pos += n
+            stack.push(.Str(move s))
+        } else if op == 0x8Du8 {
+            // BINUNICODE8 (u64 LE len)
+            if data.len() - pos < 8 { fail .BadFormat }
+            let n = std.bytes.load_u64_le(data, pos)
+            pos += 8
+            if n > data.len() - pos { fail .BadFormat }
+            let s = std.bytes.to_str(data[pos..pos + n]) catch { std.Malformed => fail Error.BadFormat }
+            pos += n
+            stack.push(.Str(move s))
+        } else if op == 0x43u8 {
+            // SHORT_BINBYTES (u8 len)
+            if pos >= data.len() { fail .BadFormat }
+            let n = data[pos].to_u64()
+            pos += 1
+            if n > data.len() - pos { fail .BadFormat }
+            stack.push(.Bytes(data[pos..pos + n].to_vec()))
+            pos += n
+        } else if op == 0x42u8 {
+            // BINBYTES (u32 LE len)
+            if data.len() - pos < 4 { fail .BadFormat }
+            let n = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4
+            if n > data.len() - pos { fail .BadFormat }
+            stack.push(.Bytes(data[pos..pos + n].to_vec()))
+            pos += n
+        } else if op == 0x8Eu8 || op == 0x96u8 {
+            // BINBYTES8 / BYTEARRAY8 (u64 LE len)
+            if data.len() - pos < 8 { fail .BadFormat }
+            let n = std.bytes.load_u64_le(data, pos)
+            pos += 8
+            if n > data.len() - pos { fail .BadFormat }
+            stack.push(.Bytes(data[pos..pos + n].to_vec()))
+            pos += n
+        } else if op == 0x29u8 {
+            // EMPTY_TUPLE
+            stack.push(.Tuple([]))
+        } else if op == 0x74u8 {
+            // TUPLE
+            let items = pt_pop_to_mark(mut stack, mut marks)?
+            stack.push(.Tuple(move items))
+        } else if op == 0x85u8 {
+            // TUPLE1
+            let a = pt_pop(mut stack)?
+            stack.push(.Tuple([move a]))
+        } else if op == 0x86u8 {
+            // TUPLE2
+            let b = pt_pop(mut stack)?
+            let a = pt_pop(mut stack)?
+            stack.push(.Tuple([move a, move b]))
+        } else if op == 0x87u8 {
+            // TUPLE3
+            let c = pt_pop(mut stack)?
+            let b = pt_pop(mut stack)?
+            let a = pt_pop(mut stack)?
+            stack.push(.Tuple([move a, move b, move c]))
+        } else if op == 0x5Du8 || op == 0x8Fu8 {
+            // EMPTY_LIST / EMPTY_SET
+            stack.push(.List([]))
+        } else if op == 0x6Cu8 {
+            // LIST
+            let items = pt_pop_to_mark(mut stack, mut marks)?
+            stack.push(.List(move items))
+        } else if op == 0x91u8 {
+            // FROZENSET
+            let items = pt_pop_to_mark(mut stack, mut marks)?
+            stack.push(.Tuple(move items))
+        } else if op == 0x61u8 {
+            // APPEND
+            let v = pt_pop(mut stack)?
+            let top = pt_pop(mut stack)?
+            let .List(xs) = move top else { fail .BadFormat }
+            xs.push(move v)
+            stack.push(.List(move xs))
+        } else if op == 0x65u8 || op == 0x90u8 {
+            // APPENDS / ADDITEMS
+            let items = pt_pop_to_mark(mut stack, mut marks)?
+            let top = pt_pop(mut stack)?
+            let .List(xs) = move top else { fail .BadFormat }
+            for it in move items { xs.push(move it) }
+            stack.push(.List(move xs))
+        } else if op == 0x7Du8 {
+            // EMPTY_DICT
+            stack.push(.Dict([]))
+        } else if op == 0x64u8 {
+            // DICT
+            let items = pt_pop_to_mark(mut stack, mut marks)?
+            if items.len() % 2 != 0 { fail .BadFormat }
+            let pairs: Vec<(PklVal, PklVal)> = Vec.with_capacity(items.len() / 2)
+            let k: u64 = 0
+            while k < items.len() {
+                pairs.push((items[k].clone(), items[k + 1].clone()))
+                k += 2
+            }
+            stack.push(.Dict(move pairs))
+        } else if op == 0x73u8 {
+            // SETITEM
+            let v = pt_pop(mut stack)?
+            let k = pt_pop(mut stack)?
+            let top = pt_pop(mut stack)?
+            let .Dict(pairs) = move top else { fail .BadFormat }
+            pairs.push((move k, move v))
+            stack.push(.Dict(move pairs))
+        } else if op == 0x75u8 {
+            // SETITEMS
+            let items = pt_pop_to_mark(mut stack, mut marks)?
+            if items.len() % 2 != 0 { fail .BadFormat }
+            let top = pt_pop(mut stack)?
+            let .Dict(pairs) = move top else { fail .BadFormat }
+            let k: u64 = 0
+            while k < items.len() {
+                pairs.push((items[k].clone(), items[k + 1].clone()))
+                k += 2
+            }
+            stack.push(.Dict(move pairs))
+        } else if op == 0x70u8 {
+            // PUT (ASCII)
+            let idx = pt_parse_i64_ascii(pt_read_line(data, mut pos)?)?
+            if idx < 0i64 || stack.is_empty() { fail .BadFormat }
+            memo.insert(idx.to_u64(), stack[stack.len() - 1].clone())
+        } else if op == 0x71u8 {
+            // BINPUT
+            if pos >= data.len() || stack.is_empty() { fail .BadFormat }
+            let idx = data[pos].to_u64()
+            pos += 1
+            memo.insert(idx, stack[stack.len() - 1].clone())
+        } else if op == 0x72u8 {
+            // LONG_BINPUT
+            if data.len() - pos < 4 || stack.is_empty() { fail .BadFormat }
+            let idx = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4
+            memo.insert(idx, stack[stack.len() - 1].clone())
+        } else if op == 0x94u8 {
+            // MEMOIZE
+            if stack.is_empty() { fail .BadFormat }
+            let idx = memo.len()
+            memo.insert(idx, stack[stack.len() - 1].clone())
+        } else if op == 0x67u8 {
+            // GET (ASCII)
+            let idx = pt_parse_i64_ascii(pt_read_line(data, mut pos)?)?
+            if idx < 0i64 { fail .BadFormat }
+            let .Some(v) = memo.get_cloned(idx.to_u64()) else { fail .BadFormat }
+            stack.push(move v)
+        } else if op == 0x68u8 {
+            // BINGET
+            if pos >= data.len() { fail .BadFormat }
+            let idx = data[pos].to_u64()
+            pos += 1
+            let .Some(v) = memo.get_cloned(idx) else { fail .BadFormat }
+            stack.push(move v)
+        } else if op == 0x6Au8 {
+            // LONG_BINGET
+            if data.len() - pos < 4 { fail .BadFormat }
+            let idx = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4
+            let .Some(v) = memo.get_cloned(idx) else { fail .BadFormat }
+            stack.push(move v)
+        } else if op == 0x63u8 {
+            // GLOBAL (module\nname\n)
+            let mod_name = pt_read_line(data, mut pos)?
+            let cls_name = pt_read_line(data, mut pos)?
+            if !pt_is_allowed_global(mod_name, cls_name) { fail .BadFormat }
+            stack.push(.Global(move mod_name, move cls_name))
+        } else if op == 0x93u8 {
+            // STACK_GLOBAL
+            let cls_val = pt_pop(mut stack)?
+            let mod_val = pt_pop(mut stack)?
+            let .Str(mod_name) = mod_val else { fail .BadFormat }
+            let .Str(cls_name) = cls_val else { fail .BadFormat }
+            if !pt_is_allowed_global(mod_name, cls_name) { fail .BadFormat }
+            stack.push(.Global(move mod_name, move cls_name))
+        } else if op == 0x52u8 || op == 0x81u8 {
+            // REDUCE / NEWOBJ
+            let args = pt_pop(mut stack)?
+            let callable = pt_pop(mut stack)?
+            stack.push(pt_eval_reduce(callable, args)?)
+        } else if op == 0x92u8 {
+            // NEWOBJ_EX
+            let _ = pt_pop(mut stack)?
+            let args = pt_pop(mut stack)?
+            let callable = pt_pop(mut stack)?
+            stack.push(pt_eval_reduce(callable, args)?)
+        } else if op == 0x62u8 {
+            // BUILD (pop state; preserve tensor/dict on top of stack without executing arbitrary __setstate__)
+            let state = pt_pop(mut stack)?
+            if stack.is_empty() { fail .BadFormat }
+            // Support OrderedDict.__setstate__ / dict state updates if top is Dict and state is Dict.
+            if stack[stack.len() - 1] is .Dict(_) && state is .Dict(spairs) {
+                let top = pt_pop(mut stack)?
+                let .Dict(pairs) = move top else { fail .BadFormat }
+                for kv in move spairs { pairs.push(move kv) }
+                stack.push(.Dict(move pairs))
+            }
+        } else if op == 0x51u8 {
+            // BINPERSID
+            let pid = pt_pop(mut stack)?
+            stack.push(pt_eval_persid(pid)?)
+        } else if op == 0x50u8 {
+            // PERSID (ASCII line) — unsupported arbitrary persistent id string.
+            let _ = pt_read_line(data, mut pos)?
+            fail .UnsupportedOp
+        } else {
+            // Unknown or unsafe opcode (EXT*, INST, OBJ, etc.) rejected cleanly.
+            fail .BadFormat
+        }
+    }
+    fail .BadFormat
+}
+
+// --- Materialize PyTorch tensors (including strided/offset views) from ZIP storage files ---
+
+priv fn pt_collect_tensors(
+    val: PklVal,
+    prefix: str,
+    depth: u64,
+    limits: IoParserLimits,
+    mut out: Vec<(str, PtTensorRef)>,
+) fails { Error } {
+    limits.check_depth(depth)?
+    match val {
+        .Tensor(tref) => {
+            limits.check_tensor_count(out.len() + 1)?
+            let name = if prefix.is_empty() { "tensor" } else { prefix.clone() }
+            out.push((move name, tref.clone()))
+        }
+        .Dict(pairs) => {
+            for pair in pairs {
+                let key_str: str = match pair.0 {
+                    .Str(s) => s.clone()
+                    .Int(i) => "$i"
+                    _ => continue
+                }
+                let next_prefix = if prefix.is_empty() {
+                    key_str
+                } else {
+                    "${prefix}.${key_str}"
+                }
+                pt_collect_tensors(pair.1, next_prefix, depth + 1, limits, mut out)?
+            }
+        }
+        .List(items) | .Tuple(items) => {
+            for i in 0..items.len() {
+                let next_prefix = if prefix.is_empty() { "$i" } else { "${prefix}.${i}" }
+                pt_collect_tensors(items[i], next_prefix, depth + 1, limits, mut out)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn pt_is_c_contiguous(shape: [u64], strides: [u64]) -> bool {
+    if shape.is_empty() { return true }
+    let expect: u64 = 1
+    for k in 0..shape.len() {
+        let ax = shape.len() - 1 - k
+        if shape[ax] != 1 && strides[ax] != expect { return false }
+        expect *= shape[ax]
+    }
+    true
+}
+
+priv fn pt_materialize_tensor(
+    tref: PtTensorRef,
+    storage: [u8],
+    limits: IoParserLimits,
+) -> RawTensor fails { Error } {
+    let eb = tref.elem.byte_size()
+    let expected_bytes = io_raw_expected_bytes(tref.shape, tref.elem)?
+    limits.check_tensor_bytes(expected_bytes)?
+    if expected_bytes == 0 {
+        return RawTensor.new(tref.shape, tref.elem, [])?
+    }
+    if pt_is_c_contiguous(tref.shape, tref.strides) {
+        if tref.storage_offset > std.u64.MAX / eb { fail .ShapeOverflow }
+        let start = tref.storage_offset * eb
+        if start > storage.len() || expected_bytes > storage.len() - start { fail .BadFormat }
+        return RawTensor.new(tref.shape, tref.elem, storage[start..start + expected_bytes].to_vec())?
+    }
+    // General strided gather for transposed / sliced PyTorch tensors.
+    let rank = tref.shape.len()
+    let total_elems = expected_bytes / eb
+    let c_strides = Vec.filled(rank, 1u64)
+    for k in 1..rank {
+        let idx = rank - 1 - k
+        c_strides[idx] = c_strides[idx + 1] * tref.shape[idx + 1]
+    }
+    let out = Vec.filled(expected_bytes, 0u8)
+    let dst = out.view_of_mut()
+    for lin in 0..total_elems {
+        let rem = lin
+        let src_elem = tref.storage_offset
+        for d in 0..rank {
+            let coord = rem / c_strides[d]
+            rem = rem % c_strides[d]
+            if coord > 0 && tref.strides[d] > std.u64.MAX / coord { fail .ShapeOverflow }
+            let delta = coord * tref.strides[d]
+            if delta > std.u64.MAX - src_elem { fail .ShapeOverflow }
+            src_elem += delta
+        }
+        if src_elem > std.u64.MAX / eb { fail .ShapeOverflow }
+        let s_off = src_elem * eb
+        if s_off > storage.len() || eb > storage.len() - s_off { fail .BadFormat }
+        let d_off = lin * eb
+        let _ = std.slice.copy_from(mut dst[d_off..d_off + eb], storage[s_off..s_off + eb])
+    }
+    RawTensor.new(tref.shape, tref.elem, move out)?
+}
+
+priv fn pt_find_data_pkl(zip: ZipIndex) -> (str, str) fails { Error } {
+    for name in zip.names() {
+        if name == "data.pkl" { return (name.clone(), "") }
+        if std.text.ends_with(name, "/data.pkl") {
+            let bs = std.bytes.of_str(name)
+            let pref = std.bytes.to_str(bs[0..bs.len() - 8]) catch { std.Malformed => fail Error.BadFormat }
+            return (name.clone(), move pref)
+        }
+    }
+    fail .BadFormat
+}
+
+/// Decoded or constructed PyTorch `.pt`/`.pth`/`.bin` weight checkpoint holding named
+/// `RawTensor`s in deterministic order.
+pub struct PyTorchCheckpoint {
+    priv tensors: std.OrderedMap<str, RawTensor>
+}
+
+/// Creates an empty `PyTorchCheckpoint`.
+pub fn PyTorchCheckpoint.new() -> PyTorchCheckpoint {
+    PyTorchCheckpoint { tensors: std.OrderedMap.new() }
+}
+
+/// Wraps a `StateDict` into a `PyTorchCheckpoint`.
+pub fn PyTorchCheckpoint.from_state_dict(sd: StateDict) -> PyTorchCheckpoint {
+    let n = sd.entries.len()
+    let tensors: std.OrderedMap<str, RawTensor> = std.OrderedMap.with_capacity(n)
+    for i in 0..n {
+        if sd.entries.key_view_at(i) is .Some(k) {
+            if sd.entries.value_view_at(i) is .Some(tt) {
+                tensors.insert(k.to_owned(), RawTensor.from_typed(tt.clone()))
+            }
+        }
+    }
+    PyTorchCheckpoint { tensors }
+}
+
+/// Inserts or replaces a `RawTensor` under `name`.
+pub fn PyTorchCheckpoint.insert(mut ckpt: PyTorchCheckpoint, name: str, move tensor: RawTensor) {
+    ckpt.tensors.insert(name.clone(), move tensor)
+}
+
+/// Borrows the `RawTensor` stored under `name`, if present.
+pub fn PyTorchCheckpoint.get(
+    ckpt: PyTorchCheckpoint,
+    name: str,
+) -> Option<view RawTensor> from { ckpt } {
+    ckpt.tensors.get_view(name)
+}
+
+/// Returns the number of tensors in `ckpt`.
+pub fn PyTorchCheckpoint.len(ckpt: PyTorchCheckpoint) -> u64 { ckpt.tensors.len() }
+/// Returns all tensor names in deterministic order.
+pub fn PyTorchCheckpoint.names(ckpt: PyTorchCheckpoint) -> Vec<str> { ckpt.tensors.keys() }
+
+/// Converts all tensors in `ckpt` to a native Heme `StateDict`.
+pub fn PyTorchCheckpoint.to_state_dict(ckpt: PyTorchCheckpoint) -> StateDict fails { Error } {
+    let n = ckpt.tensors.len()
+    let sd = StateDict.with_capacity(n)
+    for i in 0..n {
+        if ckpt.tensors.key_view_at(i) is .Some(k) {
+            if ckpt.tensors.value_view_at(i) is .Some(rt) {
+                sd.entries.insert(k.to_owned(), rt.to_typed()?)
+            }
+        }
+    }
+    sd
+}
+
+/// Safely decodes a PyTorch `.pt`/`.pth`/`.bin` ZIP checkpoint under `limits` without
+/// executing arbitrary Python code.
+pub fn PyTorchCheckpoint.decode_with_limits(
+    bytes: [u8],
+    limits: IoParserLimits,
+) -> PyTorchCheckpoint fails { Error } {
+    let zip = ZipIndex.parse_with_limits(bytes, limits)?
+    let (pkl_name, prefix) = pt_find_data_pkl(zip)?
+    let pkl_bytes = zip.read_entry_with_limits(bytes, pkl_name, limits)?
+    let root = pt_exec_pickle(pkl_bytes.view_of(), limits)?
+    let refs: Vec<(str, PtTensorRef)> = []
+    pt_collect_tensors(root, "", 0, limits, mut refs)?
+
+    let storage_cache: Map<str, Vec<u8>> = []
+    let tensors: std.OrderedMap<str, RawTensor> = std.OrderedMap.with_capacity(refs.len())
+    for item in refs {
+        let skey = item.1.storage_key
+        if !storage_cache.contains(skey) {
+            let entry_path = "${prefix}data/${skey}"
+            let raw = zip.read_entry_with_limits(bytes, entry_path, limits)?
+            storage_cache.insert(skey.clone(), move raw)
+        }
+        let .Some(sbytes) = storage_cache.get_view(skey) else { fail .BadFormat }
+        let rt = pt_materialize_tensor(item.1, sbytes.view_of(), limits)?
+        if tensors.contains(item.0) { fail .DuplicateName }
+        tensors.insert(item.0.clone(), move rt)
+    }
+    PyTorchCheckpoint { tensors }
+}
+
+/// Safely decodes a PyTorch `.pt`/`.pth`/`.bin` ZIP checkpoint using default limits.
+pub fn PyTorchCheckpoint.decode(bytes: [u8]) -> PyTorchCheckpoint fails { Error } {
+    PyTorchCheckpoint.decode_with_limits(bytes, IoParserLimits.default())?
+}
+
+/// Out-of-core PyTorch `.pt`/`.pth`/`.bin` checkpoint reader over any `ByteRangeSource`.
+pub fn PyTorchCheckpoint.decode_from_source_with_limits<S: ByteRangeSource>(
+    mut source: S,
+    limits: IoParserLimits,
+) -> PyTorchCheckpoint fails { Error } {
+    let zip = ZipIndex.parse_from_source_with_limits(mut source, limits)?
+    let (pkl_name, prefix) = pt_find_data_pkl(zip)?
+    let pkl_bytes = zip.read_entry_from_source_with_limits(mut source, pkl_name, limits)?
+    let root = pt_exec_pickle(pkl_bytes.view_of(), limits)?
+    let refs: Vec<(str, PtTensorRef)> = []
+    pt_collect_tensors(root, "", 0, limits, mut refs)?
+
+    let storage_cache: Map<str, Vec<u8>> = []
+    let tensors: std.OrderedMap<str, RawTensor> = std.OrderedMap.with_capacity(refs.len())
+    for item in refs {
+        let skey = item.1.storage_key
+        if !storage_cache.contains(skey) {
+            let entry_path = "${prefix}data/${skey}"
+            let raw = zip.read_entry_from_source_with_limits(mut source, entry_path, limits)?
+            storage_cache.insert(skey.clone(), move raw)
+        }
+        let .Some(sbytes) = storage_cache.get_view(skey) else { fail .BadFormat }
+        let rt = pt_materialize_tensor(item.1, sbytes.view_of(), limits)?
+        if tensors.contains(item.0) { fail .DuplicateName }
+        tensors.insert(item.0.clone(), move rt)
+    }
+    PyTorchCheckpoint { tensors }
+}
+
+// --- Pure-Blood PyTorch ZIP checkpoint writer (protocol 2) ---
+
+priv fn pt_pkl_push_str(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    if bs.len() < 256 {
+        out.push_byte(0x8Cu8) // SHORT_BINUNICODE
+        out.push_byte(bs.len().to_u8())
+    } else {
+        out.push_byte(0x58u8) // BINUNICODE
+        out.push_u32_le(bs.len().to_u32())
+    }
+    out.push_bytes(bs)
+}
+
+priv fn pt_pkl_push_u64(mut out: Vec<u8>, v: u64) {
+    if v < 256 {
+        out.push_byte(0x4Bu8) // BININT1
+        out.push_byte(v.to_u8())
+    } else if v < 65536 {
+        out.push_byte(0x4Du8) // BININT2
+        out.push_u16_le(v.to_u16())
+    } else if v <= std.i32.MAX.to_u64() {
+        out.push_byte(0x4Au8) // BININT
+        out.push_u32_le(v.to_u32())
+    } else {
+        out.push_byte(0x8Au8) // LONG1
+        out.push_byte(8u8)
+        out.push_u64_le(v)
+    }
+}
+
+priv fn pt_pkl_push_u64_tuple(mut out: Vec<u8>, xs: [u64]) {
+    if xs.is_empty() {
+        out.push_byte(0x29u8)
+    } else if xs.len() == 1 {
+        pt_pkl_push_u64(mut out, xs[0])
+        out.push_byte(0x85u8)
+    } else if xs.len() == 2 {
+        pt_pkl_push_u64(mut out, xs[0])
+        pt_pkl_push_u64(mut out, xs[1])
+        out.push_byte(0x86u8)
+    } else if xs.len() == 3 {
+        pt_pkl_push_u64(mut out, xs[0])
+        pt_pkl_push_u64(mut out, xs[1])
+        pt_pkl_push_u64(mut out, xs[2])
+        out.push_byte(0x87u8)
+    } else {
+        out.push_byte(0x28u8)
+        for v in xs { pt_pkl_push_u64(mut out, v) }
+        out.push_byte(0x74u8)
+    }
+}
+
+priv fn pt_pkl_push_global(mut out: Vec<u8>, mod_name: str, cls_name: str) {
+    out.push_byte(0x63u8) // GLOBAL
+    out.push_str(mod_name)
+    out.push_byte(10u8)
+    out.push_str(cls_name)
+    out.push_byte(10u8)
+}
+
+/// Streams `ckpt` as a standard PyTorch `.pt` ZIP archive (`archive/data.pkl` + `archive/data/<k>`)
+/// directly into `sink`.
+pub fn PyTorchCheckpoint.encode_to_sink<S: IoByteSink>(
+    ckpt: PyTorchCheckpoint,
+    mut sink: S,
+) fails { Error } {
+    let n = ckpt.tensors.len()
+    let pkl: Vec<u8> = []
+    pkl.push_byte(0x80u8)
+    pkl.push_byte(0x02u8) // Protocol 2 (universally accepted by PyTorch)
+    pt_pkl_push_global(mut pkl, "collections", "OrderedDict")
+    pkl.push_byte(0x29u8) // ()
+    pkl.push_byte(0x52u8) // REDUCE -> OrderedDict()
+    pkl.push_byte(0x28u8) // MARK for SETITEMS
+
+    for i in 0..n {
+        if ckpt.tensors.key_view_at(i) is .Some(k) {
+            if ckpt.tensors.value_view_at(i) is .Some(rt) {
+                let .Some(storage_cls) = pt_storage_name_for_elem(rt.elem) else {
+                    fail .UnsupportedDType
+                }
+                pt_pkl_push_str(mut pkl, k.to_owned())
+                pt_pkl_push_global(mut pkl, "torch._utils", "_rebuild_tensor_v2")
+                pkl.push_byte(0x28u8) // MARK for _rebuild_tensor_v2 args
+                // Persistent storage ref: ('storage', torch.<T>Storage, '<i>', 'cpu', numel)
+                pkl.push_byte(0x28u8)
+                pt_pkl_push_str(mut pkl, "storage")
+                pt_pkl_push_global(mut pkl, "torch", storage_cls)
+                pt_pkl_push_str(mut pkl, "$i")
+                pt_pkl_push_str(mut pkl, "cpu")
+                pt_pkl_push_u64(mut pkl, rt.numel())
+                pkl.push_byte(0x74u8) // TUPLE
+                pkl.push_byte(0x51u8) // BINPERSID
+                // storage_offset = 0
+                pt_pkl_push_u64(mut pkl, 0)
+                // size tuple
+                pt_pkl_push_u64_tuple(mut pkl, rt.dims)
+                // C-order stride tuple
+                let rank = rt.dims.len()
+                let strides = Vec.filled(rank, 1u64)
+                for s in 1..rank {
+                    let idx = rank - 1 - s
+                    strides[idx] = strides[idx + 1] * rt.dims[idx + 1]
+                }
+                pt_pkl_push_u64_tuple(mut pkl, strides)
+                // requires_grad = False
+                pkl.push_byte(0x89u8)
+                // backward_hooks = OrderedDict()
+                pt_pkl_push_global(mut pkl, "collections", "OrderedDict")
+                pkl.push_byte(0x29u8)
+                pkl.push_byte(0x52u8)
+                pkl.push_byte(0x74u8) // args TUPLE
+                pkl.push_byte(0x52u8) // REDUCE
+            }
+        }
+    }
+    pkl.push_byte(0x75u8) // SETITEMS
+    pkl.push_byte(0x2Eu8) // STOP
+
+    let zw = ZipStreamWriter.new()
+    zw.write_entry(mut sink, "archive/data.pkl", pkl.view_of())?
+    zw.write_entry(mut sink, "archive/version", std.bytes.of_str("3\n"))?
+    for i in 0..n {
+        if ckpt.tensors.value_view_at(i) is .Some(rt) {
+            zw.write_entry(mut sink, "archive/data/$i", rt.bytes.view_of())?
+        }
+    }
+    zw.finish(mut sink)?
+}
+
+/// Encodes `ckpt` into a PyTorch `.pt` ZIP byte buffer.
+pub fn PyTorchCheckpoint.encode(ckpt: PyTorchCheckpoint) -> Vec<u8> fails { Error } {
+    let sink = VecByteSink.new()
+    ckpt.encode_to_sink(mut sink)?
+    sink.into_bytes()
+}
+
+// --- Graph integration ---
+
+/// Safely decodes a PyTorch `.pt`/`.pth`/`.bin` ZIP checkpoint and atomically loads
+/// matching weights into the named parameters of `g`.
+pub fn Graph.import_pytorch(
+    mut g: Graph,
+    bytes: [u8],
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    let ckpt = PyTorchCheckpoint.decode(bytes)?
+    let sd = ckpt.to_state_dict()?
+    g.load_state_dict(sd, mode)?
+}
+
+/// Out-of-core PyTorch checkpoint loader over any `ByteRangeSource`.
+pub fn Graph.import_pytorch_from_source<S: ByteRangeSource>(
+    mut g: Graph,
+    mut source: S,
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    let ckpt = PyTorchCheckpoint.decode_from_source_with_limits(mut source, IoParserLimits.default())?
+    let sd = ckpt.to_state_dict()?
+    g.load_state_dict(sd, mode)?
+}

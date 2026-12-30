@@ -1,4 +1,5 @@
-/// GGUF v3 file container (`GgufFile`), binary wire helpers, and `Graph` export/import.
+/// GGUF v1/v2/v3 file container (`GgufFile`), streaming writer (`encode_to_sink`),
+/// rich metadata export options (`GgufExportOptions`), binary wire helpers, and `Graph` export/import.
 namespace heme
 
 // --- GGUF v3 file container ---
@@ -103,11 +104,54 @@ priv fn gguf_push_str(mut out: Vec<u8>, s: str) {
     out.push_str(s)
 }
 
-priv fn gguf_read_str(mut r: std.bytes.Reader) -> str fails { Error } {
-    let .Some(len) = r.u64_le() else { fail .BadFormat }
+priv fn gguf_read_count_for_version(
+    mut r: std.bytes.Reader,
+    version: u32,
+) -> u64 fails { Error } {
+    if version == 1u32 {
+        let .Some(v) = r.u32_le() else { fail .BadFormat }
+        v.to_u64()
+    } else {
+        let .Some(v) = r.u64_le() else { fail .BadFormat }
+        v
+    }
+}
+
+priv fn gguf_read_str_for_version(
+    mut r: std.bytes.Reader,
+    version: u32,
+) -> str fails { Error } {
+    let len = gguf_read_count_for_version(mut r, version)?
     if len > r.remaining() { fail .BadFormat }
     let .Some(slice) = r.take(len) else { fail .BadFormat }
-    std.bytes.to_str(slice) catch { std.Malformed => fail Error.BadFormat }
+    let trimmed = if version == 1u32 && !slice.is_empty() && slice[slice.len() - 1] == 0u8 {
+        slice[0..slice.len() - 1]
+    } else {
+        slice
+    }
+    std.bytes.to_str(trimmed) catch { std.Malformed => fail Error.BadFormat }
+}
+
+priv fn gguf_clone_value(val: GgufValue) -> GgufValue {
+    match val {
+        .U8(v) => .U8(v)
+        .I8(v) => .I8(v)
+        .U16(v) => .U16(v)
+        .I16(v) => .I16(v)
+        .U32(v) => .U32(v)
+        .I32(v) => .I32(v)
+        .F32(v) => .F32(v)
+        .Bool(v) => .Bool(v)
+        .String(s) => .String(s.clone())
+        .Array(vt, elems) => {
+            let out: Vec<GgufValue> = Vec.with_capacity(elems.len())
+            for e in elems { out.push(gguf_clone_value(e)) }
+            .Array(vt, move out)
+        }
+        .U64(v) => .U64(v)
+        .I64(v) => .I64(v)
+        .F64(v) => .F64(v)
+    }
 }
 
 priv fn gguf_encode_value(mut out: Vec<u8>, val: GgufValue, depth: u64) fails { Error } {
@@ -139,9 +183,11 @@ priv fn gguf_encode_value(mut out: Vec<u8>, val: GgufValue, depth: u64) fails { 
 priv fn gguf_decode_value(
     mut r: std.bytes.Reader,
     vt: GgufValueType,
+    version: u32,
     depth: u64,
+    max_depth: u64,
 ) -> GgufValue fails { Error } {
-    if depth > GGUF_MAX_ARRAY_DEPTH { fail .BadFormat }
+    if depth > max_depth { fail .BadFormat }
     match vt {
         .U8 => {
             let .Some(v) = r.u8() else { fail .BadFormat }
@@ -181,17 +227,17 @@ priv fn gguf_decode_value(
                 fail .BadFormat
             }
         }
-        .String => .String(gguf_read_str(mut r)?)
+        .String => .String(gguf_read_str_for_version(mut r, version)?)
         .Array => {
             let .Some(elem_code) = r.u32_le() else { fail .BadFormat }
             let .Some(elem_type) = GgufValueType.from_code(elem_code) else { fail .BadFormat }
-            let .Some(len) = r.u64_le() else { fail .BadFormat }
-            let min_elem = gguf_min_value_wire_bytes(elem_type)
+            let len = gguf_read_count_for_version(mut r, version)?
+            let min_elem = gguf_min_value_wire_bytes_for_version(elem_type, version)
             if len > r.remaining() / min_elem { fail .BadFormat }
             let init_cap = if len < 4096 { len } else { 4096 }
             let elems: Vec<GgufValue> = Vec.with_capacity(init_cap)
             for _ in 0..len {
-                elems.push(gguf_decode_value(mut r, elem_type, depth + 1)?)
+                elems.push(gguf_decode_value(mut r, elem_type, version, depth + 1, max_depth)?)
             }
             .Array(elem_type, move elems)
         }
@@ -327,10 +373,137 @@ pub fn GgufFile.encode(file: GgufFile) -> Vec<u8> fails { Error } {
     out
 }
 
-/// Decodes a GGUF v3 binary buffer into a `GgufFile`, reversing GGML dimensions to row-major
-/// and validating magic, version, metadata types, alignment, bounds, and non-overlapping spans.
-pub fn GgufFile.decode(bytes: [u8]) -> GgufFile fails { Error } {
-    let idx = GgufIndex.parse(bytes)?
+/// Streams `file` directly into `sink` as a spec-compliant GGUF v3 byte stream
+/// (bit-identical to `GgufFile.encode`), emitting the header first and then each tensor
+/// payload in bounded chunks without materializing the entire file in a single `Vec<u8>`.
+pub fn GgufFile.encode_to_sink<S: IoByteSink>(file: GgufFile, mut sink: S) fails { Error } {
+    file.encode_to_sink_chunked(mut sink, IO_SINK_CHUNK_BYTES)?
+}
+
+/// Streams `file` into `sink` with tensor payloads split into chunks of at most `chunk_bytes`
+/// (`0` writes each tensor in a single chunk).
+pub fn GgufFile.encode_to_sink_chunked<S: IoByteSink>(
+    file: GgufFile,
+    mut sink: S,
+    chunk_bytes: u64,
+) fails { Error } {
+    let alignment = file.alignment()?
+    let n_meta = file.metadata_map.len()
+    let n_tensors = file.tensor_map.len()
+
+    let offsets: Vec<u64> = Vec.with_capacity(n_tensors)
+    let cur_off: u64 = 0
+    for i in 0..n_tensors {
+        if file.tensor_map.value_view_at(i) is .Some(t) {
+            let n = elements(t.dims)?
+            gguf_validate_shape_for_type(t.dims.view_of(), t.tensor_type)?
+            let expected = t.tensor_type.byte_size(n)?
+            if t.bytes.len() != expected {
+                fail .SizeMismatch { expected, actual: t.bytes.len() }
+            }
+            cur_off = gguf_align_up(cur_off, alignment)?
+            offsets.push(cur_off)
+            if expected > std.i64.MAX.to_u64() - cur_off { fail .ShapeOverflow }
+            cur_off += expected
+        }
+    }
+
+    let header_size: u64 = 24
+    for i in 0..n_meta {
+        if file.metadata_map.key_view_at(i) is .Some(key) {
+            if file.metadata_map.value_view_at(i) is .Some(val) {
+                header_size += 8 + key.len() + 4 + gguf_value_wire_size(val, 0)?
+            }
+        }
+    }
+    for i in 0..n_tensors {
+        if file.tensor_map.key_view_at(i) is .Some(name) {
+            if file.tensor_map.value_view_at(i) is .Some(t) {
+                let rank = t.dims.len()
+                if rank > GGUF_MAX_RANK.to_u64() { fail .BadFormat }
+                header_size += 8 + name.len() + 4 + rank * 8 + 4 + 8
+            }
+        }
+    }
+
+    let hdr: Vec<u8> = Vec.with_capacity(header_size)
+    hdr.push_str("GGUF")
+    hdr.push_u32_le(GGUF_VERSION)
+    hdr.push_u64_le(n_tensors)
+    hdr.push_u64_le(n_meta)
+    for i in 0..n_meta {
+        if file.metadata_map.key_view_at(i) is .Some(key) {
+            if file.metadata_map.value_view_at(i) is .Some(val) {
+                gguf_push_str(mut hdr, key)
+                hdr.push_u32_le(val.value_type().to_code())
+                gguf_encode_value(mut hdr, val, 0)?
+            }
+        }
+    }
+    for i in 0..n_tensors {
+        if file.tensor_map.key_view_at(i) is .Some(name) {
+            if file.tensor_map.value_view_at(i) is .Some(t) {
+                gguf_push_str(mut hdr, name)
+                let rank = t.dims.len()
+                hdr.push_u32_le(rank.to_u32())
+                for d in 0..rank {
+                    hdr.push_u64_le(t.dims[rank - 1 - d])
+                }
+                hdr.push_u32_le(t.tensor_type.to_code())
+                hdr.push_u64_le(offsets[i])
+            }
+        }
+    }
+    io_sink_write_chunked(mut sink, hdr.view_of(), chunk_bytes)?
+
+    if n_tensors > 0 {
+        let zero_chunk = if chunk_bytes > 0 && chunk_bytes < 64 { chunk_bytes } else { 64 }
+        let written: u64 = hdr.len()
+        let data_start = gguf_align_up(written, alignment)?
+        if data_start > written {
+            let left = data_start - written
+            let zeros: [u8; 64] = [0u8; 64]
+            while left > 0 {
+                let take = std.num.min(left, zero_chunk)
+                sink.write_chunk(zeros[0..take])?
+                left -= take
+            }
+            written = data_start
+        }
+        for i in 0..n_tensors {
+            if file.tensor_map.value_view_at(i) is .Some(t) {
+                let target = data_start + offsets[i]
+                if target > written {
+                    let left = target - written
+                    let zeros: [u8; 64] = [0u8; 64]
+                    while left > 0 {
+                        let take = std.num.min(left, zero_chunk)
+                        sink.write_chunk(zeros[0..take])?
+                        left -= take
+                    }
+                    written = target
+                }
+                io_sink_write_chunked(mut sink, t.bytes.view_of(), chunk_bytes)?
+                written += t.bytes.len()
+            }
+        }
+        let aligned_end = gguf_align_up(written, alignment)?
+        if aligned_end > written {
+            let left = aligned_end - written
+            let zeros: [u8; 64] = [0u8; 64]
+            while left > 0 {
+                let take = std.num.min(left, zero_chunk)
+                sink.write_chunk(zeros[0..take])?
+                left -= take
+            }
+        }
+    }
+}
+
+/// Decodes a GGUF v1/v2/v3 binary buffer into a `GgufFile`, enforcing `limits`, reversing
+/// GGML dimensions to row-major, and validating magic, version, metadata, alignment, and spans.
+pub fn GgufFile.decode_with_limits(bytes: [u8], limits: IoParserLimits) -> GgufFile fails { Error } {
+    let idx = GgufIndex.parse_with_limits(bytes, limits)?
     let n = idx.descriptors.len()
     let tensor_map: std.OrderedMap<str, GgufTensor> = std.OrderedMap.with_capacity(n)
     let data_start = idx.data_start
@@ -351,41 +524,305 @@ pub fn GgufFile.decode(bytes: [u8]) -> GgufFile fails { Error } {
     GgufFile { metadata_map: move idx.metadata_map, tensor_map }
 }
 
-// --- Graph integration ---
+/// Decodes a GGUF v1/v2/v3 binary buffer into a `GgufFile`, reversing GGML dimensions to row-major
+/// and validating magic, version, metadata types, alignment, bounds, and non-overlapping spans.
+pub fn GgufFile.decode(bytes: [u8]) -> GgufFile fails { Error } {
+    GgufFile.decode_with_limits(bytes, IoParserLimits.default())?
+}
 
-/// Exports all graph parameters to a GGUF v3 binary buffer using `tensor_type`.
-/// For block-quantized formats, tensors whose innermost dimension is not divisible by the format's
-/// block size automatically fall back to `GgufTensorType.F32` (matching llama.cpp / GGML convention).
-pub fn Graph.export_gguf(g: Graph, tensor_type: GgufTensorType) -> Vec<u8> fails { Error } {
+/// Decodes a GGUF v1/v2/v3 container from any `ByteRangeSource`, enforcing `limits`.
+pub fn GgufFile.decode_from_source_with_limits<S: ByteRangeSource>(
+    mut source: S,
+    limits: IoParserLimits,
+) -> GgufFile fails { Error } {
+    let idx = GgufIndex.parse_from_source_with_limits(mut source, limits)?
+    let n = idx.descriptors.len()
+    let tensor_map: std.OrderedMap<str, GgufTensor> = std.OrderedMap.with_capacity(n)
+    let names = idx.tensor_names()
+    for name in names {
+        let gt = idx.read_tensor_from_source(mut source, name)?
+        tensor_map.insert(name.clone(), move gt)
+    }
+    GgufFile { metadata_map: move idx.metadata_map, tensor_map }
+}
+
+/// Decodes a GGUF v1/v2/v3 container from any `ByteRangeSource`.
+pub fn GgufFile.decode_from_source<S: ByteRangeSource>(
+    mut source: S,
+) -> GgufFile fails { Error } {
+    GgufFile.decode_from_source_with_limits(mut source, IoParserLimits.default())?
+}
+
+// --- Rich metadata export options & Graph integration ---
+
+/// Rich metadata configuration for `Graph.export_gguf_with_options` and `Graph.export_gguf_to_sink`.
+/// Populates standard `general.*`, `<architecture>.*`, and `tokenizer.ggml.*` GGUF KV keys.
+pub struct GgufExportOptions {
+    /// Model architecture prefix (written to `general.architecture`, e.g. `"llama"`, `"heme"`).
+    pub architecture: str = "heme"
+    /// Optional human-readable model name (`general.name`).
+    pub model_name: str = ""
+    /// Tensor data alignment in bytes (power of two, written to `general.alignment` if != 32).
+    pub alignment: u32 = 32u32
+    /// Optional maximum sequence / context length (`<arch>.context_length`).
+    pub context_length: Option<u32> = .None
+    /// Optional hidden / embedding width (`<arch>.embedding_length`).
+    pub embedding_length: Option<u32> = .None
+    /// Optional number of transformer layers (`<arch>.block_count`).
+    pub block_count: Option<u32> = .None
+    /// Optional query attention head count (`<arch>.attention.head_count`).
+    pub head_count: Option<u32> = .None
+    /// Optional key/value attention head count for GQA/MQA (`<arch>.attention.head_count_kv`).
+    pub head_count_kv: Option<u32> = .None
+    /// Optional FFN intermediate width (`<arch>.feed_forward_length`).
+    pub feed_forward_length: Option<u32> = .None
+    /// Optional RMSNorm epsilon (`<arch>.attention.layer_norm_rms_epsilon`).
+    pub rms_norm_eps: Option<f32> = .None
+    /// Optional RoPE base frequency (`<arch>.rope.freq_base`).
+    pub rope_freq_base: Option<f32> = .None
+    /// Optional tokenizer family (`tokenizer.ggml.model`, e.g. `"llama"`, `"gpt2"`).
+    pub tokenizer_model: str = ""
+    /// Optional vocabulary strings (`tokenizer.ggml.tokens`).
+    pub tokenizer_tokens: Vec<str> = []
+    /// Optional per-token scores (`tokenizer.ggml.scores`).
+    pub tokenizer_scores: Vec<f32> = []
+    /// Optional BOS token ID (`tokenizer.ggml.bos_token_id`).
+    pub tokenizer_bos_id: Option<u32> = .None
+    /// Optional EOS token ID (`tokenizer.ggml.eos_token_id`).
+    pub tokenizer_eos_id: Option<u32> = .None
+    /// Additional custom key-value metadata entries appended in order.
+    pub extra_metadata: Vec<(str, GgufValue)> = []
+}
+
+/// Returns default `GgufExportOptions` (`architecture: "heme"`, `alignment: 32`).
+pub fn GgufExportOptions.default() -> GgufExportOptions { GgufExportOptions {} }
+
+priv fn gguf_build_export_metadata(
+    options: GgufExportOptions,
+) -> std.OrderedMap<str, GgufValue> fails { Error } {
+    let align = options.alignment.to_u64()
+    if align == 0 || (align & (align - 1)) != 0 { fail .BadFormat }
+    let arch = if options.architecture.is_empty() { "heme" } else { options.architecture }
+    let meta: std.OrderedMap<str, GgufValue> = std.OrderedMap.new()
+    meta.insert("general.architecture", .String(arch.clone()))
+    if !options.model_name.is_empty() {
+        meta.insert("general.name", .String(options.model_name.clone()))
+    }
+    if options.alignment != 32u32 {
+        meta.insert("general.alignment", .U32(options.alignment))
+    }
+    if options.context_length is .Some(v) {
+        meta.insert("${arch}.context_length", .U32(v))
+    }
+    if options.embedding_length is .Some(v) {
+        meta.insert("${arch}.embedding_length", .U32(v))
+    }
+    if options.block_count is .Some(v) {
+        meta.insert("${arch}.block_count", .U32(v))
+    }
+    if options.head_count is .Some(v) {
+        meta.insert("${arch}.attention.head_count", .U32(v))
+    }
+    if options.head_count_kv is .Some(v) {
+        meta.insert("${arch}.attention.head_count_kv", .U32(v))
+    }
+    if options.feed_forward_length is .Some(v) {
+        meta.insert("${arch}.feed_forward_length", .U32(v))
+    }
+    if options.rms_norm_eps is .Some(v) {
+        if !v.is_finite() { fail .NonFinite }
+        meta.insert("${arch}.attention.layer_norm_rms_epsilon", .F32(v))
+    }
+    if options.rope_freq_base is .Some(v) {
+        if !v.is_finite() { fail .NonFinite }
+        meta.insert("${arch}.rope.freq_base", .F32(v))
+    }
+    if !options.tokenizer_model.is_empty() {
+        meta.insert("tokenizer.ggml.model", .String(options.tokenizer_model.clone()))
+    }
+    if !options.tokenizer_tokens.is_empty() {
+        let toks: Vec<GgufValue> = Vec.with_capacity(options.tokenizer_tokens.len())
+        for tok in options.tokenizer_tokens { toks.push(.String(tok.clone())) }
+        meta.insert("tokenizer.ggml.tokens", .Array(.String, move toks))
+    }
+    if !options.tokenizer_scores.is_empty() {
+        let sc: Vec<GgufValue> = Vec.with_capacity(options.tokenizer_scores.len())
+        for s in options.tokenizer_scores {
+            if !s.is_finite() { fail .NonFinite }
+            sc.push(.F32(s))
+        }
+        meta.insert("tokenizer.ggml.scores", .Array(.F32, move sc))
+    }
+    if options.tokenizer_bos_id is .Some(v) {
+        meta.insert("tokenizer.ggml.bos_token_id", .U32(v))
+    }
+    if options.tokenizer_eos_id is .Some(v) {
+        meta.insert("tokenizer.ggml.eos_token_id", .U32(v))
+    }
+    for kv in options.extra_metadata {
+        meta.insert(kv.0.clone(), gguf_clone_value(kv.1))
+    }
+    meta
+}
+
+/// Streams all graph parameters directly into `sink` as a GGUF v3 file with rich metadata
+/// from `options`, quantizing and emitting one tensor at a time without buffering the full
+/// exported file in memory.
+pub fn Graph.export_gguf_to_sink<S: IoByteSink>(
+    g: Graph,
+    tensor_type: GgufTensorType,
+    options: GgufExportOptions,
+    mut sink: S,
+) fails { Error } {
+    let meta = gguf_build_export_metadata(options)?
+    let alignment = gguf_alignment_from_meta(meta)?
     let params = sd_param_entries(g)
-    let file = GgufFile.new()
-    file.set_metadata("general.architecture", .String("heme"))
+    let n_meta = meta.len()
+    let n_tensors = params.len()
     let blk = tensor_type.block_elements()
+
+    let target_types: Vec<GgufTensorType> = Vec.with_capacity(n_tensors)
+    let offsets: Vec<u64> = Vec.with_capacity(n_tensors)
+    let cur_off: u64 = 0
+    let header_size: u64 = 24
+    for i in 0..n_meta {
+        if meta.key_view_at(i) is .Some(key) {
+            if meta.value_view_at(i) is .Some(val) {
+                header_size += 8 + key.len() + 4 + gguf_value_wire_size(val, 0)?
+            }
+        }
+    }
     for entry in params {
         let tensor = g.read(entry.1)?
         validate_finite_tensor(tensor)?
         let shape = tensor.shape()
-        let target_type: GgufTensorType = if blk > 1
+        if shape.len() > GGUF_MAX_RANK.to_u64() { fail .BadFormat }
+        let tt: GgufTensorType = if blk > 1
             && (shape.is_empty() || shape[shape.len() - 1] % blk != 0)
         {
             .F32
         } else {
             tensor_type
         }
-        let gt = GgufTensor.from_tensor(tensor, target_type)?
-        file.add_tensor(entry.0, move gt)
+        let expected = tt.byte_size(tensor.numel())?
+        cur_off = gguf_align_up(cur_off, alignment)?
+        target_types.push(tt)
+        offsets.push(cur_off)
+        if expected > std.i64.MAX.to_u64() - cur_off { fail .ShapeOverflow }
+        cur_off += expected
+        header_size += 8 + entry.0.len() + 4 + shape.len() * 8 + 4 + 8
     }
-    file.encode()?
+
+    let hdr: Vec<u8> = Vec.with_capacity(header_size)
+    hdr.push_str("GGUF")
+    hdr.push_u32_le(GGUF_VERSION)
+    hdr.push_u64_le(n_tensors)
+    hdr.push_u64_le(n_meta)
+    for i in 0..n_meta {
+        if meta.key_view_at(i) is .Some(key) {
+            if meta.value_view_at(i) is .Some(val) {
+                gguf_push_str(mut hdr, key)
+                hdr.push_u32_le(val.value_type().to_code())
+                gguf_encode_value(mut hdr, val, 0)?
+            }
+        }
+    }
+    for i in 0..n_tensors {
+        let entry = params[i]
+        let shape = g.read(entry.1)?.shape()
+        let rank = shape.len()
+        gguf_push_str(mut hdr, entry.0)
+        hdr.push_u32_le(rank.to_u32())
+        for d in 0..rank { hdr.push_u64_le(shape[rank - 1 - d]) }
+        hdr.push_u32_le(target_types[i].to_code())
+        hdr.push_u64_le(offsets[i])
+    }
+    io_sink_write_chunked(mut sink, hdr.view_of(), IO_SINK_CHUNK_BYTES)?
+
+    if n_tensors > 0 {
+        let written: u64 = hdr.len()
+        let data_start = gguf_align_up(written, alignment)?
+        if data_start > written {
+            io_sink_write_zeros(mut sink, data_start - written)?
+            written = data_start
+        }
+        for i in 0..n_tensors {
+            let tensor = g.read(params[i].1)?
+            let gt = GgufTensor.from_tensor(tensor, target_types[i])?
+            let target = data_start + offsets[i]
+            if target > written {
+                io_sink_write_zeros(mut sink, target - written)?
+                written = target
+            }
+            io_sink_write_chunked(mut sink, gt.bytes(), IO_SINK_CHUNK_BYTES)?
+            written += gt.bytes().len()
+        }
+        let aligned_end = gguf_align_up(written, alignment)?
+        if aligned_end > written {
+            io_sink_write_zeros(mut sink, aligned_end - written)?
+        }
+    }
 }
 
-/// Decodes a GGUF v3 binary buffer (dequantizing quantized blocks) and atomically loads
+/// Exports all graph parameters to a GGUF v3 binary buffer using `tensor_type` and rich
+/// metadata from `options`.
+pub fn Graph.export_gguf_with_options(
+    g: Graph,
+    tensor_type: GgufTensorType,
+    options: GgufExportOptions,
+) -> Vec<u8> fails { Error } {
+    let sink = VecByteSink.new()
+    g.export_gguf_to_sink(tensor_type, options, mut sink)?
+    sink.into_bytes()
+}
+
+/// Exports all graph parameters to a GGUF v3 binary buffer using `tensor_type`.
+/// For block-quantized formats, tensors whose innermost dimension is not divisible by the format's
+/// block size automatically fall back to `GgufTensorType.F32` (matching llama.cpp / GGML convention).
+pub fn Graph.export_gguf(g: Graph, tensor_type: GgufTensorType) -> Vec<u8> fails { Error } {
+    g.export_gguf_with_options(tensor_type, GgufExportOptions.default())?
+}
+
+/// Decodes a GGUF v1/v2/v3 binary buffer enforcing `limits` and atomically loads matching
+/// weights into the named parameters of `g`.
+pub fn Graph.import_gguf_with_limits(
+    mut g: Graph,
+    bytes: [u8],
+    mode: LoadMode,
+    limits: IoParserLimits,
+) -> LoadReport fails { Error } {
+    let idx = GgufIndex.parse_with_limits(bytes, limits)?
+    idx.load_into_graph(bytes, mut g, mode)?
+}
+
+/// Decodes a GGUF v1/v2/v3 binary buffer (dequantizing quantized blocks) and atomically loads
 /// matching weights into the named parameters of `g`.
 pub fn Graph.import_gguf(
     mut g: Graph,
     bytes: [u8],
     mode: LoadMode,
 ) -> LoadReport fails { Error } {
-    let file = GgufFile.decode(bytes)?
-    let state = file.to_state_dict()?
-    g.load_state_dict(state, mode)?
+    g.import_gguf_with_limits(bytes, mode, IoParserLimits.default())?
+}
+
+/// Streams a GGUF v1/v2/v3 checkpoint from `source` enforcing `limits` and atomically loads
+/// matching weights into the named parameters of `g`.
+pub fn Graph.import_gguf_from_source_with_limits<S: ByteRangeSource>(
+    mut g: Graph,
+    mut source: S,
+    mode: LoadMode,
+    limits: IoParserLimits,
+) -> LoadReport fails { Error } {
+    let idx = GgufIndex.parse_from_source_with_limits(mut source, limits)?
+    idx.load_into_graph_from_source(mut source, mut g, mode)?
+}
+
+/// Streams a GGUF v1/v2/v3 checkpoint from `source` and atomically loads matching weights into
+/// the named parameters of `g`.
+pub fn Graph.import_gguf_from_source<S: ByteRangeSource>(
+    mut g: Graph,
+    mut source: S,
+    mode: LoadMode,
+) -> LoadReport fails { Error } {
+    g.import_gguf_from_source_with_limits(mut source, mode, IoParserLimits.default())?
 }
