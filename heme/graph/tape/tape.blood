@@ -205,7 +205,13 @@ pub fn Tape.clear(mut t: Tape) {
 /// Applies a primitive elementwise unary operation eagerly.
 pub fn Tape.unary(mut t: Tape, x: Var, op: Unary) -> Var fails { Error } {
     let entry = tp_entry(t, x)?
-    let out = entry.value.unary(op)
+    let out = if op is .Silu {
+        let vals = Vec.filled(entry.value.numel(), 0.0f32)
+        silu_unary_fast(entry.value.data(), mut vals.view_of_mut())
+        Tensor { dims: entry.value.dims.clone(), values: vals }
+    } else {
+        entry.value.unary(op)
+    }
     let tracked = t.recording && entry.requires_grad
     tp_push(mut t, move out, .Unary(x, op), tracked)
 }
@@ -214,7 +220,27 @@ pub fn Tape.unary(mut t: Tape, x: Var, op: Unary) -> Var fails { Error } {
 pub fn Tape.binary(mut t: Tape, x: Var, y: Var, op: Binary) -> Var fails { Error } {
     let ex = tp_entry(t, x)?
     let ey = tp_entry(t, y)?
-    let out = ex.value.binary(ey.value, op)?
+    let sx = ex.value.shape()
+    let sy = ey.value.shape()
+    let out = if sx.eq(sy) {
+        let vals = Vec.filled(ex.value.numel(), 0.0f32)
+        binary_flat(ex.value.data(), ey.value.data(), op, mut vals.view_of_mut())
+        Tensor { dims: ex.value.dims.clone(), values: vals }
+    } else if sx.len() == 2 && sy.len() == 1 && sx[1] == sy[0] {
+        let vals = Vec.filled(ex.value.numel(), 0.0f32)
+        binary_row_2d(ex.value.data(), ey.value.data(), op, sx[0], sx[1], mut vals.view_of_mut())
+        Tensor { dims: ex.value.dims.clone(), values: vals }
+    } else if sy.is_empty() {
+        let vals = Vec.filled(ex.value.numel(), 0.0f32)
+        binary_scalar_right(ex.value.data(), ey.value.data()[0], op, mut vals.view_of_mut())
+        Tensor { dims: ex.value.dims.clone(), values: vals }
+    } else if sx.is_empty() {
+        let vals = Vec.filled(ey.value.numel(), 0.0f32)
+        binary_scalar_left(ex.value.data()[0], ey.value.data(), op, mut vals.view_of_mut())
+        Tensor { dims: ey.value.dims.clone(), values: vals }
+    } else {
+        ex.value.binary(ey.value, op)?
+    }
     let tracked = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
         false
     } else {
@@ -358,8 +384,39 @@ pub fn Tape.activation(mut t: Tape, x: Var, act: Activation) -> Var fails { Erro
 
 /// Batched matrix product `[..., m, k] @ [..., k, n]` with 1D vector and batch broadcasting.
 pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var fails { Error } {
-    let sx = tp_entry(t, x)?.value.shape().to_vec()
-    let sy = tp_entry(t, y)?.value.shape().to_vec()
+    let ex0 = tp_entry(t, x)?
+    let ey0 = tp_entry(t, y)?
+    let sx0 = ex0.value.shape()
+    let sy0 = ey0.value.shape()
+    // Fast direct 2D path (zero layout Vec allocs, direct AVX2 sgemm without blas.Blas dispatch).
+    if sx0.len() == 2 && sy0.len() == 2 {
+        let m = sx0[0]
+        let k = sx0[1]
+        if k != sy0[0] { fail .IncompatibleShapes }
+        let n = sy0[1]
+        let mn = elements([m, n])?
+        let vals = Vec.filled(mn, 0.0f32)
+        sgemm_direct(.NoTrans, .NoTrans, m, n, k, ex0.value.data(), ey0.value.data(), mut vals.view_of_mut())
+        let tracked = t.recording && (ex0.requires_grad || ey0.requires_grad)
+        return tp_push(mut t, Tensor { dims: [m, n], values: vals }, .Matmul(x, y), tracked)
+    }
+    // Fast direct shared-right batched Linear path: [..., m, k] @ [k, n].
+    if sx0.len() > 2 && sy0.len() == 2 {
+        let rx = sx0.len()
+        let k = sx0[rx - 1]
+        if k != sy0[0] { fail .IncompatibleShapes }
+        let n = sy0[1]
+        let out_dims = sx0.to_vec()
+        out_dims[rx - 1] = n
+        let total = elements(out_dims)?
+        let total_m = if n == 0 { 0 } else { total / n }
+        let vals = Vec.filled(total, 0.0f32)
+        sgemm_direct(.NoTrans, .NoTrans, total_m, n, k, ex0.value.data(), ey0.value.data(), mut vals.view_of_mut())
+        let tracked = t.recording && (ex0.requires_grad || ey0.requires_grad)
+        return tp_push(mut t, Tensor { dims: move out_dims, values: vals }, .Matmul(x, y), tracked)
+    }
+    let sx = sx0.to_vec()
+    let sy = sy0.to_vec()
     let p = product_shape(sx, sy)?
     let _ = elements(p.output)?
     if !p.left_vector && !p.right_vector {
@@ -641,7 +698,19 @@ pub fn Tape.var_axis(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
 /// Numerically stable log-softmax along `axis`.
 pub fn Tape.log_softmax(mut t: Tape, x: Var, axis: u64) -> Var fails { Error } {
     let ex = tp_entry(t, x)?
-    let out = ex.value.log_softmax(axis)?
+    let rank = ex.value.rank()
+    let out = if rank > 0 && axis == rank - 1 {
+        let width = ex.value.shape()[axis]
+        let rows = ex.value.numel() / width
+        let vals = Vec.filled(ex.value.numel(), 0.0f32)
+        let dummy: [f32; 1] = [0.0]
+        softmax_fused_fast(
+            ex.value.data(), rows, width, mut vals.view_of_mut(), true, mut dummy, false,
+        )
+        Tensor { dims: ex.value.dims.clone(), values: vals }
+    } else {
+        ex.value.log_softmax(axis)?
+    }
     let tracked = t.recording && ex.requires_grad
     tp_push(mut t, move out, .LogSoftmax(x, axis), tracked)
 }

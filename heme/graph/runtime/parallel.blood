@@ -6,8 +6,14 @@
 /// `heme` completely pure (`caps: []`, zero FFI, zero `unsafe`).
 namespace heme
 
-priv const PARALLEL_ELEMWISE_THRESHOLD: u64 = 4096
+priv const PARALLEL_ELEMWISE_THRESHOLD: u64 = 65_536
+priv const PARALLEL_HEAVY_THRESHOLD: u64 = 16_384
 priv const PARALLEL_MATMUL_MIN_ROWS: u64 = 12
+priv const PARALLEL_MATMUL_MIN_MACS: u64 = 524_288
+priv const PARALLEL_BMM_MIN_MACS: u64 = 524_288
+priv const PARALLEL_LEVEL_MIN_OP_COST: u64 = 8_192
+priv const PARALLEL_LEVEL_MIN_BATCH_COST: u64 = 24_000
+priv const PARALLEL_LEVEL_MAX_INTEROP_COST: u64 = 2_500_000
 
 // --- Parallel GEMM kernels ---
 
@@ -30,38 +36,152 @@ priv fn sgemm_block(a: [f32], b: [f32], mut c: [f32], m: u64, n: u64, k: u64) {
     }
 }
 
-priv fn choose_row_chunk(rows: u64, width: u64) -> u64 {
-    let target_chunks = width * 2
+priv fn choose_row_chunk_gemm(rows: u64, n: u64, k: u64, width: u64) -> u64 {
+    // Keep B-panel repacking amortised when n*k exceeds L2, ensure >= 1M MACs per chunk
+    // on medium GEMMs, and generate enough chunks on large GEMMs to work-steal across P+E cores.
+    let max_chunks = if n * k <= 262_144 { width * 6 } else { width * 4 }
+    let work_chunks = (rows * n * k) / 524_288
+    let target_chunks = std.num.min(max_chunks, std.num.max(width * 2, work_chunks))
     let raw = (rows + target_chunks - 1) / target_chunks
     // Align to 6 rows so every Tile6x16 microkernel executes the exact same FMA order.
     let aligned = ((raw + 5) / 6) * 6
     if aligned < 6 { 6 } else { aligned }
 }
 
-priv fn matmul_2d_parallel_into(
+priv fn matmul_2d_trans_parallel_into(
     a: [f32],
     b: [f32],
     mut out: [f32],
     m: u64,
     n: u64,
     k: u64,
+    trans_a: blas.Transpose,
+    trans_b: blas.Transpose,
 ) needs { std.tasks.Tasks } {
     if m == 0 || n == 0 { return }
-    if m < PARALLEL_MATMUL_MIN_ROWS {
-        sgemm_block(a[0..m * k], b[0..k * n], mut out[0..m * n], m, n, k)
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    if k == 0 {
+        par_fill_slice(0.0, mut out[0..m * n], w)
         return
     }
-    let w = std.num.max(std.tasks.Tasks.width(), 2)
-    let rows_per_chunk = choose_row_chunk(m, w)
+    let macs = m * n * k
+    if m < PARALLEL_MATMUL_MIN_ROWS
+        || macs < PARALLEL_MATMUL_MIN_MACS
+        || (trans_a is .Trans && trans_b is .Trans)
+        || (trans_a is .Trans && n < 8)
+    {
+        sgemm_direct(trans_a, trans_b, m, n, k, a[0..m * k], b[0..k * n], mut out[0..m * n])
+        return
+    }
+    let rows_per_chunk = choose_row_chunk_gemm(m, n, k, w)
     if rows_per_chunk >= m {
-        sgemm_block(a[0..m * k], b[0..k * n], mut out[0..m * n], m, n, k)
+        sgemm_direct(trans_a, trans_b, m, n, k, a[0..m * k], b[0..k * n], mut out[0..m * n])
+        return
+    }
+    let chunk_elems = rows_per_chunk * n
+    if trans_a is .NoTrans && trans_b is .NoTrans {
+        std.tasks.par_for_chunks_mut(mut out[0..m * n], chunk_elems) { chunk_idx, mut c_chunk =>
+            let r0 = chunk_idx * rows_per_chunk
+            let rm = c_chunk.len() / n
+            sgemm_block(a[r0 * k..(r0 + rm) * k], b[0..k * n], mut c_chunk, rm, n, k)
+        }
+        return
+    }
+    if trans_a is .NoTrans && trans_b is .Trans {
+        std.tasks.par_for_chunks_mut(mut out[0..m * n], chunk_elems) { chunk_idx, mut c_chunk =>
+            let r0 = chunk_idx * rows_per_chunk
+            let rm = c_chunk.len() / n
+            sgemm_direct(
+                .NoTrans, .Trans, rm, n, k,
+                a[r0 * k..(r0 + rm) * k], b[0..n * k], mut c_chunk,
+            )
+        }
+        return
+    }
+    // trans_a is .Trans && trans_b is .NoTrans && n >= 8
+    std.tasks.par_for_chunks_mut(mut out[0..m * n], chunk_elems) { chunk_idx, mut c_chunk =>
+        let r0 = chunk_idx * rows_per_chunk
+        let rm = c_chunk.len() / n
+        dense_product_tn_rows(a, m, r0, rm, b, mut c_chunk, n, k)
+    }
+}
+
+priv fn matmul_2d_bias_parallel_into(
+    a: [f32],
+    b: [f32],
+    bias: [f32],
+    relu: bool,
+    mut out: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    if m < PARALLEL_MATMUL_MIN_ROWS || m * n * k < PARALLEL_MATMUL_MIN_MACS {
+        dense_product_bias(a, b, bias, relu, mut out, m, n, k)
+        return
+    }
+    let rows_per_chunk = choose_row_chunk_gemm(m, n, k, w)
+    if rows_per_chunk >= m {
+        dense_product_bias(a, b, bias, relu, mut out, m, n, k)
         return
     }
     let chunk_elems = rows_per_chunk * n
     std.tasks.par_for_chunks_mut(mut out[0..m * n], chunk_elems) { chunk_idx, mut c_chunk =>
         let r0 = chunk_idx * rows_per_chunk
         let rm = c_chunk.len() / n
-        sgemm_block(a[r0 * k..(r0 + rm) * k], b[0..k * n], mut c_chunk, rm, n, k)
+        dense_product_bias(a[r0 * k..(r0 + rm) * k], b, bias, relu, mut c_chunk, rm, n, k)
+    }
+}
+
+priv fn matmul_contig_batch_parallel_into(
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    batches: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    trans_a: blas.Transpose,
+    trans_b: blas.Transpose,
+) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 || batches == 0 { return }
+    if batches == 1 {
+        matmul_2d_trans_parallel_into(a, b, mut out, m, n, k, trans_a, trans_b)
+        return
+    }
+    let mk = m * k
+    let kn = k * n
+    let mn = m * n
+    let macs = batches * m * n * k
+    if macs < PARALLEL_BMM_MIN_MACS {
+        for bi in 0..batches {
+            sgemm_direct(
+                trans_a, trans_b, m, n, k,
+                a[bi * mk..(bi + 1) * mk],
+                b[bi * kn..(bi + 1) * kn],
+                mut out[bi * mn..(bi + 1) * mn],
+            )
+        }
+        return
+    }
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    let target = w * 2
+    let b_per_chunk = if batches <= target { 1 } else { (batches + target - 1) / target }
+    std.tasks.par_for_chunks_mut(mut out[0..batches * mn], b_per_chunk * mn) { chunk_idx, mut c_chunk =>
+        let b0 = chunk_idx * b_per_chunk
+        let count = c_chunk.len() / mn
+        for local in 0..count {
+            let bi = b0 + local
+            let z = local * mn
+            sgemm_direct(
+                trans_a, trans_b, m, n, k,
+                a[bi * mk..(bi + 1) * mk],
+                b[bi * kn..(bi + 1) * kn],
+                mut c_chunk[z..z + mn],
+            )
+        }
     }
 }
 
@@ -80,38 +200,39 @@ priv fn matmul_parallel_into(
     let mn = m * n
     let batches = out.len() / mn
     if batches == 1 {
-        matmul_2d_parallel_into(a, b, mut out, m, n, k)
+        matmul_2d_trans_parallel_into(a, b, mut out, m, n, k, .NoTrans, .NoTrans)
         return
     }
     if is_shared_right_batch(batch, left, right) {
-        matmul_2d_parallel_into(a, b, mut out, batches * m, n, k)
+        matmul_2d_trans_parallel_into(a, b, mut out, batches * m, n, k, .NoTrans, .NoTrans)
+        return
+    }
+    if is_contiguous_batch(batch, left, right) {
+        matmul_contig_batch_parallel_into(a, b, mut out, batches, m, n, k, .NoTrans, .NoTrans)
         return
     }
     let mk = m * k
     let kn = k * n
-    let w = std.num.max(std.tasks.Tasks.width(), 2)
-    if is_contiguous_batch(batch, left, right) {
-        let b_per_chunk = if batches <= w * 2 { 1 } else { (batches + w * 2 - 1) / (w * 2) }
-        std.tasks.par_for_chunks_mut(mut out, b_per_chunk * mn) { chunk_idx, mut c_chunk =>
-            let b0 = chunk_idx * b_per_chunk
-            let count = c_chunk.len() / mn
-            for local in 0..count {
-                let bi = b0 + local
-                let z = local * mn
-                sgemm_block(
-                    a[bi * mk..(bi + 1) * mk],
-                    b[bi * kn..(bi + 1) * kn],
-                    mut c_chunk[z..z + mn],
-                    m, n, k,
-                )
-            }
+    if batches * m * n * k < PARALLEL_BMM_MIN_MACS {
+        for bi in 0..batches {
+            let x = source_index(bi, batch, left) * mk
+            let y = source_index(bi, batch, right) * kn
+            sgemm_block(a[x..x + mk], b[y..y + kn], mut out[bi * mn..(bi + 1) * mn], m, n, k)
         }
         return
     }
-    std.tasks.par_for_chunks_mut(mut out, mn) { bi, mut c_chunk =>
-        let x = source_index(bi, batch, left) * mk
-        let y = source_index(bi, batch, right) * kn
-        sgemm_block(a[x..x + mk], b[y..y + kn], mut c_chunk, m, n, k)
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    let b_per_chunk = if batches <= w { 1 } else { (batches + w - 1) / w }
+    std.tasks.par_for_chunks_mut(mut out, b_per_chunk * mn) { chunk_idx, mut c_chunk =>
+        let b0 = chunk_idx * b_per_chunk
+        let count = c_chunk.len() / mn
+        for local in 0..count {
+            let bi = b0 + local
+            let x = source_index(bi, batch, left) * mk
+            let y = source_index(bi, batch, right) * kn
+            let z = local * mn
+            sgemm_block(a[x..x + mk], b[y..y + kn], mut c_chunk[z..z + mn], m, n, k)
+        }
     }
 }
 
@@ -135,20 +256,24 @@ pub fn Tensor.matmul_parallel(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.
     Tensor { dims: move p.output, values: out }
 }
 
-// --- Parallel elementwise and levelized Graph execution ---
+// --- Parallel elementwise and kernel helpers ---
 
 priv fn parallel_chunk_len(n: u64, width: u64) -> u64 {
     let target = width * 2
     let raw = (n + target - 1) / target
     // Align to 8 floats (1 AVX2 vector) for aligned SIMD inner loops.
     let aligned = ((raw + 7) / 8) * 8
-    if aligned < 64 { 64 } else { aligned }
+    if aligned < 256 { 256 } else { aligned }
 }
 
 priv fn par_chunk_count(items: u64, width: u64) -> u64 {
     let target = width * 2
     let raw = (items + target - 1) / target
     if raw < 1 { 1 } else { raw }
+}
+
+priv fn is_heavy_unary(op: Unary) -> bool {
+    op is .Exp | .Log | .Tanh | .Sigmoid | .Softplus | .Sin | .Cos | .Erf | .Silu | .Gelu
 }
 
 priv fn par_copy_slice(src: [f32], mut dst: [f32], w: u64) needs { std.tasks.Tasks } {
@@ -449,7 +574,6 @@ priv fn par_reduce_all(data: [f32], op: Reduction, w: u64) -> f32 needs { std.ta
             total.to_f32()
         }
         .Argmax | .Argmin => {
-            // Preserve exact single-threaded NaN semantics: if element 0 is NaN, index 0 wins.
             if data[0].is_nan() { return 0.0f32 }
             let is_max = op is .Argmax
             let partials = Vec.filled(num_chunks, (0.0f32, 0u64, false))
@@ -486,46 +610,50 @@ priv fn par_reduce_all(data: [f32], op: Reduction, w: u64) -> f32 needs { std.ta
     }
 }
 
-priv fn par_reduce_axis(
-    xt: Tensor,
-    axis: u64,
+priv fn par_reduce_contig(
+    data: [f32],
+    rows: u64,
+    width: u64,
     op: Reduction,
     w: u64,
     mut out: [f32],
-) needs { std.tasks.Tasks } fails { Error } {
-    let data = xt.data()
-    let width = xt.dims[axis]
-    let step = elements(xt.shape()[axis + 1..xt.rank()])?
+) needs { std.tasks.Tasks } {
     if data.len() < PARALLEL_ELEMWISE_THRESHOLD {
-        reduce_into(xt, axis, op, mut out)?
+        reduce_contiguous_rows(data, rows, width, op, mut out)
         return
     }
-    if step == 1 {
-        let rows = out.len()
-        if rows >= 2 {
-            let r_chunk = par_chunk_count(rows, w)
-            std.tasks.par_for_chunks_mut(mut out, r_chunk) { ci, mut dst =>
-                let r0 = ci * r_chunk
-                let rc = dst.len()
-                reduce_contiguous_rows(
-                    data[r0 * width..(r0 + rc) * width], rc, width, op, mut dst,
-                )
-            }
-        } else {
-            out[0] = par_reduce_all(data, op, w)
+    if rows >= 2 {
+        let r_chunk = par_chunk_count(rows, w)
+        std.tasks.par_for_chunks_mut(mut out, r_chunk) { ci, mut dst =>
+            let r0 = ci * r_chunk
+            let rc = dst.len()
+            reduce_contiguous_rows(data[r0 * width..(r0 + rc) * width], rc, width, op, mut dst)
         }
+    } else {
+        out[0] = par_reduce_all(data, op, w)
+    }
+}
+
+priv fn par_reduce_strided(
+    data: [f32],
+    outer: u64,
+    width: u64,
+    step: u64,
+    op: Reduction,
+    w: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if data.len() < PARALLEL_ELEMWISE_THRESHOLD {
+        reduce_strided_rows(data, outer, width, step, op, mut out)
         return
     }
-    let outer = out.len() / step
     let plane = width * step
     if outer >= 2 {
         let o_chunk = par_chunk_count(outer, w)
         std.tasks.par_for_chunks_mut(mut out, o_chunk * step) { ci, mut dst =>
             let o0 = ci * o_chunk
             let oc = dst.len() / step
-            reduce_strided_rows(
-                data[o0 * plane..(o0 + oc) * plane], oc, width, step, op, mut dst,
-            )
+            reduce_strided_rows(data[o0 * plane..(o0 + oc) * plane], oc, width, step, op, mut dst)
         }
         return
     }
@@ -546,7 +674,30 @@ priv fn par_reduce_axis(
     }
 }
 
-priv fn par_log_softmax(
+priv fn par_log_softmax_contig(
+    src: [f32],
+    rows: u64,
+    width: u64,
+    w: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if src.len() < PARALLEL_HEAVY_THRESHOLD || rows < 2 {
+        let dummy: [f32; 1] = [0.0]
+        softmax_fused_fast(src, rows, width, mut out, true, mut dummy, false)
+        return
+    }
+    let r_chunk = par_chunk_count(rows, w)
+    std.tasks.par_for_chunks_mut(mut out, r_chunk * width) { ci, mut dst =>
+        let r0 = ci * r_chunk
+        let rc = dst.len() / width
+        let dummy: [f32; 1] = [0.0]
+        softmax_fused_fast(
+            src[r0 * width..(r0 + rc) * width], rc, width, mut dst, true, mut dummy, false,
+        )
+    }
+}
+
+priv fn par_log_softmax_general(
     xt: Tensor,
     axis: u64,
     w: u64,
@@ -556,22 +707,12 @@ priv fn par_log_softmax(
     let step = elements(xt.shape()[axis + 1..xt.rank()])?
     let src = xt.data()
     let n = src.len()
-    if n < PARALLEL_ELEMWISE_THRESHOLD {
+    if n < PARALLEL_HEAVY_THRESHOLD {
         log_softmax_into(xt, axis, mut out)?
         return
     }
     if step == 1 {
-        let rows = n / width
-        if rows >= 2 {
-            let r_chunk = par_chunk_count(rows, w)
-            std.tasks.par_for_chunks_mut(mut out, r_chunk * width) { ci, mut dst =>
-                let r0 = ci * r_chunk
-                let rc = dst.len() / width
-                log_softmax_contiguous(src[r0 * width..(r0 + rc) * width], rc, width, mut dst)
-            }
-        } else {
-            log_softmax_contiguous(src, 1, width, mut out)
-        }
+        par_log_softmax_contig(src, n / width, width, w, mut out)
         return
     }
     let outer = (n / width) / step
@@ -600,8 +741,6 @@ priv fn par_log_softmax(
         }
         return
     }
-    // outer == 1, step >= 2: pass 1 computes (peak, log_sum_exp) per column in parallel;
-    // pass 2 writes contiguous rows in parallel.
     let stats = Vec.filled(step, (0.0f32, 0.0f32))
     let c_chunk = par_chunk_count(step, w)
     std.tasks.par_for_chunks_mut(mut stats.view_of_mut(), c_chunk) { ci, mut st =>
@@ -640,7 +779,7 @@ priv fn par_unfold(
     let batches = dims[0]
     let out_h = dims[1]
     let total_rows = batches * out_h
-    if out.len() < PARALLEL_ELEMWISE_THRESHOLD || total_rows < 2 {
+    if out.len() < PARALLEL_HEAVY_THRESHOLD || total_rows < 2 {
         unfold_into(xt, dims, win, mut out)
         return
     }
@@ -706,7 +845,7 @@ priv fn par_fold(
     let batches = shape[0]
     let img_h = shape[1]
     let total_rows = batches * img_h
-    if (out.len() < PARALLEL_ELEMWISE_THRESHOLD && xt.numel() < PARALLEL_ELEMWISE_THRESHOLD)
+    if (out.len() < PARALLEL_HEAVY_THRESHOLD && xt.numel() < PARALLEL_HEAVY_THRESHOLD)
         || total_rows < 2 {
         fold_into(xt, shape, win, mut out)
         return
@@ -814,7 +953,7 @@ priv fn par_scatter_add(
     w: u64,
     mut out: [f32],
 ) needs { std.tasks.Tasks } fails { Error } {
-    if out.len() < PARALLEL_ELEMWISE_THRESHOLD && index.len() < PARALLEL_ELEMWISE_THRESHOLD {
+    if out.len() < PARALLEL_HEAVY_THRESHOLD && index.len() < PARALLEL_HEAVY_THRESHOLD {
         scatter_add_into(dst_in, index, src, outer, dst_axis, idx_axis, inner, axis, mut out)?
         return
     }
@@ -874,25 +1013,16 @@ priv fn par_index_select(
     w: u64,
     mut out: [f32],
 ) needs { std.tasks.Tasks } fails { Error } {
+    if out.len() < PARALLEL_ELEMWISE_THRESHOLD || outer * idx_n < 2 {
+        index_select_into(src, indices, outer, src_axis, idx_n, inner, axis, mut out)?
+        return
+    }
     let valid_idx: Vec<u64> = Vec.with_capacity(idx_n)
     for j in 0..idx_n {
         valid_idx.push(check_f32_index(indices[j], axis, src_axis)?)
     }
     let total_slices = outer * idx_n
     let src_stride = src_axis * inner
-    if out.len() < PARALLEL_ELEMWISE_THRESHOLD || total_slices < 2 {
-        let out_stride = idx_n * inner
-        for o in 0..outer {
-            let sbase = o * src_stride
-            let obase = o * out_stride
-            for j in 0..idx_n {
-                let s = sbase + valid_idx[j] * inner
-                let d = obase + j * inner
-                let _ = std.slice.copy_from(mut out[d..d + inner], src[s..s + inner])
-            }
-        }
-        return
-    }
     let v_view = valid_idx.view_of()
     let s_chunk = par_chunk_count(total_slices, w)
     std.tasks.par_for_chunks_mut(mut out, s_chunk * inner) { ci, mut dst =>
@@ -921,13 +1051,13 @@ priv fn par_index_add(
     w: u64,
     mut out: [f32],
 ) needs { std.tasks.Tasks } fails { Error } {
+    if out.len() < PARALLEL_HEAVY_THRESHOLD && src.len() < PARALLEL_HEAVY_THRESHOLD {
+        index_add_into(dst_in, indices, src, outer, dst_axis, idx_n, inner, axis, mut out)?
+        return
+    }
     let valid_idx: Vec<u64> = Vec.with_capacity(idx_n)
     for j in 0..idx_n {
         valid_idx.push(check_f32_index(indices[j], axis, dst_axis)?)
-    }
-    if out.len() < PARALLEL_ELEMWISE_THRESHOLD && src.len() < PARALLEL_ELEMWISE_THRESHOLD {
-        index_add_into(dst_in, indices, src, outer, dst_axis, idx_n, inner, axis, mut out)?
-        return
     }
     let v_view = valid_idx.view_of()
     let dst_stride = dst_axis * inner
@@ -1135,7 +1265,7 @@ priv fn par_topk_indices(
     w: u64,
     mut out: [f32],
 ) needs { std.tasks.Tasks } {
-    if src.len() < PARALLEL_ELEMWISE_THRESHOLD && out.len() < PARALLEL_ELEMWISE_THRESHOLD {
+    if src.len() < PARALLEL_HEAVY_THRESHOLD && out.len() < PARALLEL_HEAVY_THRESHOLD {
         topk_indices_into(src, outer, src_axis, k, inner, order, mut out)
         return
     }
@@ -1206,7 +1336,7 @@ priv fn par_rand_uniform_chunk(base: u64, lo: u64, mut dst: [f32]) {
 
 @overflow(wrap)
 priv fn par_rand_uniform(seed: f32, counter: f32, w: u64, mut out: [f32]) needs { std.tasks.Tasks } {
-    if out.len() < PARALLEL_ELEMWISE_THRESHOLD {
+    if out.len() < PARALLEL_HEAVY_THRESHOLD {
         rand_uniform_into(seed, counter, mut out)
         return
     }
@@ -1221,283 +1351,2157 @@ priv fn par_rand_uniform(seed: f32, counter: f32, w: u64, mut out: [f32]) needs 
     }
 }
 
-priv fn execute_step_parallel_op(
-    s: Step,
-    inputs: [Option<Tensor>],
-    mut out: Tensor,
-) needs { std.tasks.Tasks } fails { Error } {
-    let w = std.num.max(std.tasks.Tasks.width(), 2)
-    match s.op {
-        .Leaf(_) => {}
-        .Unary(x, op) => {
-            let src = value_at(inputs, x)?.data()
-            let n = out.values.len()
-            if n >= PARALLEL_ELEMWISE_THRESHOLD {
-                let clen = parallel_chunk_len(n, w)
-                std.tasks.par_for_chunks_mut(mut out.values.view_of_mut(), clen) { idx, mut dst =>
-                    let lo = idx * clen
-                    unary_into(src[lo..lo + dst.len()], op, mut dst)
-                }
-            } else {
-                unary_into(src, op, mut out.values.view_of_mut())
-            }
-        }
-        .Binary(x, y, op) => {
-            let ad = value_at(inputs, x)?.data()
-            let bd = value_at(inputs, y)?.data()
-            let n = out.values.len()
-            if s.left_strides.is_empty() {
-                if n >= PARALLEL_ELEMWISE_THRESHOLD {
-                    let clen = parallel_chunk_len(n, w)
-                    std.tasks.par_for_chunks_mut(mut out.values.view_of_mut(), clen) { idx, mut dst =>
-                        let lo = idx * clen
-                        let hi = lo + dst.len()
-                        binary_flat(ad[lo..hi], bd[lo..hi], op, mut dst)
-                    }
-                } else {
-                    binary_flat(ad, bd, op, mut out.values.view_of_mut())
-                }
-            } else {
-                par_binary_broadcast(
-                    ad, bd, op, s.shape, s.left_strides, s.right_strides, w, mut out.values.view_of_mut(),
-                )
-            }
-        }
-        .Matmul(x, y) => {
-            let rank = s.shape.len()
-            let batch = s.shape.view_of()[0..rank - 2]
-            let lhs = value_at(inputs, x)?
-            let rhs = value_at(inputs, y)?
-            let k = lhs.shape()[lhs.rank() - 1]
-            matmul_parallel_into(
-                lhs.data(),
-                rhs.data(),
-                s.shape[rank - 2],
-                s.shape[rank - 1],
-                k,
-                batch,
-                s.left_strides,
-                s.right_strides,
-                mut out.values.view_of_mut(),
-            )
-        }
-        .Reshape(x) => {
-            par_copy_slice(value_at(inputs, x)?.data(), mut out.values.view_of_mut(), w)
-        }
-        .Broadcast(x) | .Permute(x) => {
-            par_gather_into(
-                value_at(inputs, x)?.data(),
-                s.shape,
-                s.left_strides,
-                w,
-                mut out.values.view_of_mut(),
-            )
-        }
-        .Reduce(x, op, .Some(axis)) => {
-            par_reduce_axis(value_at(inputs, x)?, axis, op, w, mut out.values.view_of_mut())?
-        }
-        .Reduce(x, op, .None) => {
-            out.values[0] = par_reduce_all(value_at(inputs, x)?.data(), op, w)
-        }
-        .LogSoftmax(x, axis) => {
-            par_log_softmax(value_at(inputs, x)?, axis, w, mut out.values.view_of_mut())?
-        }
-        .Unfold(x, win) => {
-            par_unfold(value_at(inputs, x)?, s.shape, win, w, mut out.values.view_of_mut())
-        }
-        .Fold(x, win) => {
-            par_fold(value_at(inputs, x)?, s.shape, win, w, mut out.values.view_of_mut())
-        }
-        .Select(cond, a, b) => {
-            let cd = value_at(inputs, cond)?.data()
-            let ad = value_at(inputs, a)?.data()
-            let bd = value_at(inputs, b)?.data()
-            let n = out.values.len()
-            if n >= PARALLEL_ELEMWISE_THRESHOLD {
-                let clen = parallel_chunk_len(n, w)
-                std.tasks.par_for_chunks_mut(mut out.values.view_of_mut(), clen) { idx, mut dst =>
-                    let lo = idx * clen
-                    let hi = lo + dst.len()
-                    select_flat(cd[lo..hi], ad[lo..hi], bd[lo..hi], mut dst)
-                }
-            } else {
-                select_flat(cd, ad, bd, mut out.values.view_of_mut())
-            }
-        }
-        .Gather(src, index, axis) => {
-            let st = value_at(inputs, src)?
-            let it = value_at(inputs, index)?
-            let (_, outer, src_axis, idx_axis, inner) = gather_layout(st.shape(), it.shape(), axis)?
-            par_gather_axis(
-                st.data(), it.data(), outer, src_axis, idx_axis, inner, axis, w,
-                mut out.values.view_of_mut(),
-            )?
-        }
-        .ScatterAdd(dst, index, src, axis) => {
-            let dt = value_at(inputs, dst)?
-            let it = value_at(inputs, index)?
-            let st = value_at(inputs, src)?
-            let (_, outer, dst_axis, idx_axis, inner) =
-                scatter_add_layout(dt.shape(), it.shape(), st.shape(), axis)?
-            par_scatter_add(
-                dt.data(), it.data(), st.data(), outer, dst_axis, idx_axis, inner, axis, w,
-                mut out.values.view_of_mut(),
-            )?
-        }
-        .IndexSelect(src, indices, axis) => {
-            let st = value_at(inputs, src)?
-            let it = value_at(inputs, indices)?
-            let (_, outer, src_axis, idx_n, inner) =
-                index_select_layout(st.shape(), it.shape(), axis)?
-            par_index_select(
-                st.data(), it.data(), outer, src_axis, idx_n, inner, axis, w,
-                mut out.values.view_of_mut(),
-            )?
-        }
-        .IndexAdd(dst, indices, src, axis) => {
-            let dt = value_at(inputs, dst)?
-            let it = value_at(inputs, indices)?
-            let st = value_at(inputs, src)?
-            let (_, outer, dst_axis, idx_n, inner) =
-                index_add_layout(dt.shape(), it.shape(), st.shape(), axis)?
-            par_index_add(
-                dt.data(), it.data(), st.data(), outer, dst_axis, idx_n, inner, axis, w,
-                mut out.values.view_of_mut(),
-            )?
-        }
-        .Slice { x, axis, start, len, stride } => {
-            let xt = value_at(inputs, x)?
-            let (_, outer, src_axis, inner) = slice_layout(xt.shape(), axis, start, len, stride)?
-            par_slice(
-                xt.data(), outer, src_axis, start, len, stride, inner, w,
-                mut out.values.view_of_mut(),
-            )
-        }
-        .Concat(a, b, axis) => {
-            let at = value_at(inputs, a)?
-            let bt = value_at(inputs, b)?
-            let (_, outer, a_axis, b_axis, inner) = concat_layout(at.shape(), bt.shape(), axis)?
-            par_concat(
-                at.data(), bt.data(), outer, a_axis, b_axis, inner, w,
-                mut out.values.view_of_mut(),
-            )
-        }
-        .Pad(x, axis, before, after, mode) => {
-            let xt = value_at(inputs, x)?
-            let (_, outer, src_axis, inner) =
-                pad_axis_layout(xt.shape(), axis, before, after, mode)?
-            par_pad(
-                xt.data(), outer, src_axis, before, after, inner, mode, w,
-                mut out.values.view_of_mut(),
-            )
-        }
-        .TopKIndices(x, axis, k, order) => {
-            let xt = value_at(inputs, x)?
-            let (_, outer, src_axis, inner) = topk_layout(xt.shape(), axis, k)?
-            par_topk_indices(
-                xt.data(), outer, src_axis, k, inner, order, w,
-                mut out.values.view_of_mut(),
-            )
-        }
-        .RandUniform(seed, counter) => {
-            let s_val = value_at(inputs, seed)?.data()[0]
-            let c_val = value_at(inputs, counter)?.data()[0]
-            par_rand_uniform(s_val, c_val, w, mut out.values.view_of_mut())
-        }
-        _ => {
-            provide { blas.Ref, DenseGemm } {
-                execute(s, inputs, mut out)?
-            }
-        }
-    }
-}
-
-priv fn step_level(op: Op, levels: [u64]) -> u64 {
-    let (slots, arity) = op_input_slots(op)
-    if arity == 0 { return 0 }
-    let best: u64 = 0
-    for k in 0..arity {
-        let d = levels[slots[k]]
-        if d > best { best = d }
-    }
-    best + 1
-}
-
-priv fn build_dag_levels(steps: [Step]) -> Vec<Vec<u64>> {
-    let n = steps.len()
-    let depth = Vec.filled(n, 0u64)
-    let max_depth: u64 = 0
-    for i in 0..n {
-        let d = step_level(steps[i].op, depth)
-        depth[i] = d
-        if d > max_depth { max_depth = d }
-    }
-    let groups: Vec<Vec<u64>> = Vec.with_capacity(max_depth)
-    for _ in 0..max_depth { groups.push([]) }
-    for i in 0..n {
-        if depth[i] > 0 { groups[depth[i] - 1].push(i) }
-    }
-    groups
-}
+// --- Compiled CpuPlan DAG level schedule (built once, cached on CpuPlan) ---
 
 priv struct ParallelWorkItem {
-    priv slot: u64
-    priv buf: Tensor
+    priv instr_idx: u64
+    priv out_count: u64
+    priv out0: u64
+    priv out1: u64
+    priv out2: u64
+    priv buf0: Tensor
+    priv buf1: Tensor
+    priv buf2: Tensor
+    priv all_finite: bool
     priv err: Option<Error>
 }
 
-/// Evaluates `g` using levelized parallel DAG scheduling across independent graph operations
-/// together with parallel matmul and elementwise chunk execution.
+priv fn instr_max_input_level(
+    instr: CpuInstr,
+    slot_level: [u64],
+    steps: [Step],
+    g: Graph,
+) -> u64 {
+    let best: u64 = 0
+    match instr {
+        .Unary { a, .. }
+        | .Copy { a, .. }
+        | .FillScalar { a, .. }
+        | .Transpose2D { a, .. }
+        | .Permute0213 { a, .. }
+        | .GatherGeneral { a, .. }
+        | .ReduceAll { a, .. }
+        | .ReduceContig { a, .. }
+        | .ReduceStrided { a, .. }
+        | .LogSoftmaxContig { a, .. }
+        | .LogSoftmaxGeneral { a, .. }
+        | .Unfold { a, .. }
+        | .Fold { a, .. }
+        | .Slice { a, .. }
+        | .Pad { a, .. }
+        | .TopKIndices { a, .. }
+        | .FusedSoftmax { a, .. } => { best = slot_level[a] }
+        .BinaryFlat { a, b, .. }
+        | .BinaryScalarLeft { a, b, .. }
+        | .BinaryScalarRight { a, b, .. }
+        | .BinaryRow2D { a, b, .. }
+        | .BinaryCol2D { a, b, .. }
+        | .BinaryGeneral { a, b, .. }
+        | .Matmul2D { a, b, .. }
+        | .MatmulContigBatch { a, b, .. }
+        | .MatmulGeneral { a, b, .. }
+        | .Concat { a, b, .. }
+        | .FusedBiasRelu2D { a, b, .. } => {
+            best = std.num.max(slot_level[a], slot_level[b])
+        }
+        .Select { cond, a, b, .. } => {
+            best = std.num.max(slot_level[cond], std.num.max(slot_level[a], slot_level[b]))
+        }
+        .GatherAxis { src, index, .. } => {
+            best = std.num.max(slot_level[src], slot_level[index])
+        }
+        .ScatterAdd { dst, index, src, .. } => {
+            best = std.num.max(slot_level[dst], std.num.max(slot_level[index], slot_level[src]))
+        }
+        .IndexSelect { src, indices, .. } => {
+            best = std.num.max(slot_level[src], slot_level[indices])
+        }
+        .IndexAdd { dst, indices, src, .. } => {
+            best = std.num.max(slot_level[dst], std.num.max(slot_level[indices], slot_level[src]))
+        }
+        .RandUniform { seed, counter, .. } => {
+            best = std.num.max(slot_level[seed], slot_level[counter])
+        }
+        .FusedScaleMaskSoftmax { scores, scale, mask, .. } => {
+            best = std.num.max(slot_level[scores], std.num.max(slot_level[scale], slot_level[mask]))
+        }
+        .FusedLayerNorm { x, scale, bias, eps, .. } => {
+            let l0 = std.num.max(slot_level[x], slot_level[scale])
+            let l1 = std.num.max(slot_level[bias], slot_level[eps])
+            best = std.num.max(l0, l1)
+        }
+        .FusedRMSNorm { x, scale, eps, .. } => {
+            best = std.num.max(slot_level[x], std.num.max(slot_level[scale], slot_level[eps]))
+        }
+        .FusedMatmul2DBias { a, b, bias, .. } | .FusedMatmul2DBiasFull { a, b, bias, .. } => {
+            best = std.num.max(slot_level[a], std.num.max(slot_level[b], slot_level[bias]))
+        }
+        .FusedReluBackward { dy, x, .. }
+        | .FusedSiluBackward { dy, x, .. }
+        | .FusedGeluBackward { dy, x, .. } => {
+            best = std.num.max(slot_level[dy], slot_level[x])
+        }
+        .FusedTanhBackward { dy, y, .. }
+        | .FusedSigmoidBackward { dy, y, .. }
+        | .FusedRsqrtBackward { dy, y, .. } => {
+            best = std.num.max(slot_level[dy], slot_level[y])
+        }
+        .FusedSoftmaxBackward { dy, probs, .. } => {
+            best = std.num.max(slot_level[dy], slot_level[probs])
+        }
+        .FusedLogSoftmaxBackward { dy, logs, .. } => {
+            best = std.num.max(slot_level[dy], slot_level[logs])
+        }
+        .FusedSwiGLU { gate, up, .. } => {
+            best = std.num.max(slot_level[gate], slot_level[up])
+        }
+        .FusedRoPE { x, cos, sin, .. } => {
+            best = std.num.max(slot_level[x], std.num.max(slot_level[cos], slot_level[sin]))
+        }
+        .FusedGradClipValue { g: gs, lo, hi, .. } => {
+            best = std.num.max(slot_level[gs], std.num.max(slot_level[lo], slot_level[hi]))
+        }
+        .FusedMseForward { pred, target, .. } => {
+            best = std.num.max(slot_level[pred], slot_level[target])
+        }
+        .FusedSquareBackwardConst { x, scalar_slot, .. } => {
+            best = std.num.max(slot_level[x], slot_level[scalar_slot])
+        }
+        .FusedAdamPowers { p1, b1, one, p2, b2, .. } => {
+            let l0 = std.num.max(slot_level[p1], slot_level[b1])
+            let l1 = std.num.max(slot_level[one], std.num.max(slot_level[p2], slot_level[b2]))
+            best = std.num.max(l0, l1)
+        }
+        .FusedAdamStep { grad, m_in, v_in, w_in, a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd, .. } => {
+            let l0 = std.num.max(std.num.max(slot_level[grad], slot_level[m_in]),
+                std.num.max(slot_level[v_in], slot_level[w_in]))
+            let l1 = std.num.max(std.num.max(slot_level[a1], slot_level[a2]),
+                std.num.max(slot_level[b1], slot_level[b2]))
+            let l2 = std.num.max(std.num.max(slot_level[c1], slot_level[c2]),
+                std.num.max(slot_level[eps], slot_level[lr]))
+            best = std.num.max(l0, std.num.max(l1, l2))
+            if has_wd { best = std.num.max(best, slot_level[wd]) }
+        }
+        .FusedSgdStep { grad, m_in, w_in, beta, lr, has_mom, .. } => {
+            best = std.num.max(slot_level[grad], std.num.max(slot_level[w_in], slot_level[lr]))
+            if has_mom {
+                best = std.num.max(best, std.num.max(slot_level[m_in], slot_level[beta]))
+            }
+        }
+        .FusedRmspropStep { grad, sq_in, w_in, alpha, one_minus_a, eps, lr, wd, has_wd, .. } => {
+            let l0 = std.num.max(std.num.max(slot_level[grad], slot_level[sq_in]),
+                std.num.max(slot_level[w_in], slot_level[alpha]))
+            let l1 = std.num.max(std.num.max(slot_level[one_minus_a], slot_level[eps]), slot_level[lr])
+            best = std.num.max(l0, l1)
+            if has_wd { best = std.num.max(best, slot_level[wd]) }
+        }
+        .FusedAdagradStep { grad, acc_in, w_in, eps, lr, wd, has_wd, .. } => {
+            let l0 = std.num.max(std.num.max(slot_level[grad], slot_level[acc_in]), slot_level[w_in])
+            let l1 = std.num.max(slot_level[eps], slot_level[lr])
+            best = std.num.max(l0, l1)
+            if has_wd { best = std.num.max(best, slot_level[wd]) }
+        }
+        .FusedLionStep { grad, m_in, w_in, a1, b1, a2, b2, lr, wd, has_wd, .. } => {
+            let l0 = std.num.max(std.num.max(slot_level[grad], slot_level[m_in]),
+                std.num.max(slot_level[w_in], slot_level[lr]))
+            let l1 = std.num.max(std.num.max(slot_level[a1], slot_level[b1]),
+                std.num.max(slot_level[a2], slot_level[b2]))
+            best = std.num.max(l0, l1)
+            if has_wd { best = std.num.max(best, slot_level[wd]) }
+        }
+        .Extended { step_slot } => {
+            let op = steps[step_slot].op
+            let (ins, arity) = op_input_slots(op)
+            for k in 0..arity {
+                if ins[k] < slot_level.len() {
+                    best = std.num.max(best, slot_level[ins[k]])
+                }
+            }
+            if step_is_control_flow(op) {
+                for s in collect_control_flow_inputs(g, op) {
+                    if s < slot_level.len() { best = std.num.max(best, slot_level[s]) }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn mark_instr_output_levels(instr: CpuInstr, mut slot_level: [u64], d: u64) {
+    match instr {
+        .Unary { out, .. }
+        | .BinaryFlat { out, .. }
+        | .BinaryScalarLeft { out, .. }
+        | .BinaryScalarRight { out, .. }
+        | .BinaryRow2D { out, .. }
+        | .BinaryCol2D { out, .. }
+        | .BinaryGeneral { out, .. }
+        | .Matmul2D { out, .. }
+        | .MatmulContigBatch { out, .. }
+        | .MatmulGeneral { out, .. }
+        | .Copy { out, .. }
+        | .FillScalar { out, .. }
+        | .Transpose2D { out, .. }
+        | .Permute0213 { out, .. }
+        | .GatherGeneral { out, .. }
+        | .ReduceAll { out, .. }
+        | .ReduceContig { out, .. }
+        | .ReduceStrided { out, .. }
+        | .LogSoftmaxContig { out, .. }
+        | .LogSoftmaxGeneral { out, .. }
+        | .Unfold { out, .. }
+        | .Fold { out, .. }
+        | .Select { out, .. }
+        | .GatherAxis { out, .. }
+        | .ScatterAdd { out, .. }
+        | .IndexSelect { out, .. }
+        | .IndexAdd { out, .. }
+        | .Slice { out, .. }
+        | .Concat { out, .. }
+        | .Pad { out, .. }
+        | .TopKIndices { out, .. }
+        | .RandUniform { out, .. }
+        | .FusedMatmul2DBias { out, .. }
+        | .FusedBiasRelu2D { out, .. }
+        | .FusedReluBackward { out, .. }
+        | .FusedSiluBackward { out, .. }
+        | .FusedGeluBackward { out, .. }
+        | .FusedTanhBackward { out, .. }
+        | .FusedSigmoidBackward { out, .. }
+        | .FusedRsqrtBackward { out, .. }
+        | .FusedSoftmaxBackward { out, .. }
+        | .FusedLogSoftmaxBackward { out, .. }
+        | .FusedRoPE { out, .. }
+        | .FusedGradClipValue { out, .. }
+        | .FusedSquareBackwardConst { out, .. } => { slot_level[out] = d }
+        .FusedSoftmax { log_out, prob_out, write_log, .. } => {
+            slot_level[prob_out] = d
+            if write_log { slot_level[log_out] = d }
+        }
+        .FusedScaleMaskSoftmax {
+            scaled_out, logits_out, logs_out, probs_out, full, write_logs, ..
+        } => {
+            slot_level[probs_out] = d
+            if full {
+                slot_level[scaled_out] = d
+                slot_level[logits_out] = d
+                slot_level[logs_out] = d
+            } else if write_logs {
+                slot_level[logs_out] = d
+            }
+        }
+        .FusedLayerNorm {
+            mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
+            norm_out, scaled_out, out, full, write_centered, write_dev, write_norm, ..
+        } => {
+            slot_level[out] = d
+            if full {
+                slot_level[mean_out] = d
+                slot_level[centered_out] = d
+                slot_level[sq_out] = d
+                slot_level[var_out] = d
+                slot_level[stab_out] = d
+                slot_level[dev_out] = d
+                slot_level[norm_out] = d
+                slot_level[scaled_out] = d
+            } else {
+                if write_centered { slot_level[centered_out] = d }
+                if write_dev { slot_level[dev_out] = d }
+                if write_norm { slot_level[norm_out] = d }
+            }
+        }
+        .FusedRMSNorm {
+            sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out,
+            full, write_inv_rms, write_norm, ..
+        } => {
+            slot_level[out] = d
+            if full {
+                slot_level[sq_out] = d
+                slot_level[mean_sq_out] = d
+                slot_level[stab_out] = d
+                slot_level[inv_rms_out] = d
+                slot_level[norm_out] = d
+            } else {
+                if write_inv_rms { slot_level[inv_rms_out] = d }
+                if write_norm { slot_level[norm_out] = d }
+            }
+        }
+        .FusedMatmul2DBiasFull { mm_out, copy_out, has_copy, bias_out, .. } => {
+            slot_level[mm_out] = d
+            slot_level[bias_out] = d
+            if has_copy { slot_level[copy_out] = d }
+        }
+        .FusedSwiGLU { silu_out, out, write_silu, .. } => {
+            slot_level[out] = d
+            if write_silu { slot_level[silu_out] = d }
+        }
+        .FusedMseForward { res_out, loss_out, .. } => {
+            slot_level[res_out] = d
+            slot_level[loss_out] = d
+        }
+        .FusedAdamPowers { p1_out, c1_out, p2_out, c2_out, .. } => {
+            slot_level[p1_out] = d
+            slot_level[c1_out] = d
+            slot_level[p2_out] = d
+            slot_level[c2_out] = d
+        }
+        .FusedAdamStep { m_out, v_out, w_out, .. } => {
+            slot_level[m_out] = d
+            slot_level[v_out] = d
+            slot_level[w_out] = d
+        }
+        .FusedSgdStep { m_out, w_out, has_mom, .. } => {
+            slot_level[w_out] = d
+            if has_mom { slot_level[m_out] = d }
+        }
+        .FusedRmspropStep { sq_out, w_out, .. } => {
+            slot_level[sq_out] = d
+            slot_level[w_out] = d
+        }
+        .FusedAdagradStep { acc_out, w_out, .. } => {
+            slot_level[acc_out] = d
+            slot_level[w_out] = d
+        }
+        .FusedLionStep { m_out, w_out, .. } => {
+            slot_level[m_out] = d
+            slot_level[w_out] = d
+        }
+        .Extended { step_slot } => {
+            slot_level[step_slot] = d
+        }
+    }
+}
+
+// Returns `(out0, out1, out2, count)` for instructions eligible for inter-op work-item batching
+// (1..=3 output slots, non-Extended). `count == 0` routes the instruction to `seq_instrs`.
+priv fn instr_interop_outputs(instr: CpuInstr) -> (u64, u64, u64, u64) {
+    match instr {
+        .Unary { out, .. }
+        | .BinaryFlat { out, .. }
+        | .BinaryScalarLeft { out, .. }
+        | .BinaryScalarRight { out, .. }
+        | .BinaryRow2D { out, .. }
+        | .BinaryCol2D { out, .. }
+        | .BinaryGeneral { out, .. }
+        | .Matmul2D { out, .. }
+        | .MatmulContigBatch { out, .. }
+        | .MatmulGeneral { out, .. }
+        | .Copy { out, .. }
+        | .FillScalar { out, .. }
+        | .Transpose2D { out, .. }
+        | .Permute0213 { out, .. }
+        | .GatherGeneral { out, .. }
+        | .ReduceAll { out, .. }
+        | .ReduceContig { out, .. }
+        | .ReduceStrided { out, .. }
+        | .LogSoftmaxContig { out, .. }
+        | .LogSoftmaxGeneral { out, .. }
+        | .Unfold { out, .. }
+        | .Fold { out, .. }
+        | .Select { out, .. }
+        | .GatherAxis { out, .. }
+        | .ScatterAdd { out, .. }
+        | .IndexSelect { out, .. }
+        | .IndexAdd { out, .. }
+        | .Slice { out, .. }
+        | .Concat { out, .. }
+        | .Pad { out, .. }
+        | .TopKIndices { out, .. }
+        | .RandUniform { out, .. }
+        | .FusedMatmul2DBias { out, .. }
+        | .FusedBiasRelu2D { out, .. }
+        | .FusedReluBackward { out, .. }
+        | .FusedSiluBackward { out, .. }
+        | .FusedGeluBackward { out, .. }
+        | .FusedTanhBackward { out, .. }
+        | .FusedSigmoidBackward { out, .. }
+        | .FusedRsqrtBackward { out, .. }
+        | .FusedSoftmaxBackward { out, .. }
+        | .FusedLogSoftmaxBackward { out, .. }
+        | .FusedRoPE { out, .. }
+        | .FusedGradClipValue { out, .. }
+        | .FusedSquareBackwardConst { out, .. } => (out, 0, 0, 1)
+        .FusedSoftmax { log_out, prob_out, write_log, .. } => {
+            if write_log { (prob_out, log_out, 0, 2) } else { (prob_out, 0, 0, 1) }
+        }
+        .FusedScaleMaskSoftmax { logs_out, probs_out, full, write_logs, .. } => {
+            if full {
+                (0, 0, 0, 0)
+            } else if write_logs {
+                (probs_out, logs_out, 0, 2)
+            } else {
+                (probs_out, 0, 0, 1)
+            }
+        }
+        .FusedMatmul2DBiasFull { mm_out, copy_out, has_copy, bias_out, .. } => {
+            if has_copy { (mm_out, bias_out, copy_out, 3) } else { (mm_out, bias_out, 0, 2) }
+        }
+        .FusedSwiGLU { silu_out, out, write_silu, .. } => {
+            if write_silu { (out, silu_out, 0, 2) } else { (out, 0, 0, 1) }
+        }
+        .FusedMseForward { res_out, loss_out, .. } => (res_out, loss_out, 0, 2)
+        .FusedAdamStep { m_out, v_out, w_out, .. } => (m_out, v_out, w_out, 3)
+        .FusedSgdStep { m_out, w_out, has_mom, .. } => {
+            if has_mom { (w_out, m_out, 0, 2) } else { (w_out, 0, 0, 1) }
+        }
+        .FusedRmspropStep { sq_out, w_out, .. } => (sq_out, w_out, 0, 2)
+        .FusedAdagradStep { acc_out, w_out, .. } => (acc_out, w_out, 0, 2)
+        .FusedLionStep { m_out, w_out, .. } => (m_out, w_out, 0, 2)
+        _ => (0, 0, 0, 0)
+    }
+}
+
+priv fn instr_work_cost(instr: CpuInstr, steps: [Step]) -> u64 {
+    match instr {
+        .Matmul2D { m, n, k, .. }
+        | .FusedMatmul2DBias { m, n, k, .. }
+        | .FusedMatmul2DBiasFull { m, n, k, .. } => m * n * k
+        .MatmulContigBatch { batches, m, n, k, .. } => batches * m * n * k
+        .MatmulGeneral { m, n, k, out, .. } => {
+            let mn = m * n
+            let batches = if mn == 0 { 0 } else { shape_numel(steps[out].shape) / mn }
+            batches * m * n * k
+        }
+        .Unary { op, out, .. } => {
+            let n = shape_numel(steps[out].shape)
+            if is_heavy_unary(op) { n * 4 } else { n }
+        }
+        .FusedAdamStep { w_out, .. }
+        | .FusedSgdStep { w_out, .. }
+        | .FusedRmspropStep { w_out, .. }
+        | .FusedAdagradStep { w_out, .. }
+        | .FusedLionStep { w_out, .. } => shape_numel(steps[w_out].shape) * 4
+        .FusedSoftmax { rows, width, .. }
+        | .FusedSoftmaxBackward { rows, width, .. }
+        | .FusedLogSoftmaxBackward { rows, width, .. }
+        | .LogSoftmaxContig { rows, width, .. } => rows * width * 4
+        .FusedScaleMaskSoftmax { batches, seq_rows, width, .. } => batches * seq_rows * width * 4
+        .FusedSwiGLU { out, .. }
+        | .FusedSiluBackward { out, .. }
+        | .FusedGeluBackward { out, .. }
+        | .FusedTanhBackward { out, .. }
+        | .FusedSigmoidBackward { out, .. }
+        | .FusedRsqrtBackward { out, .. }
+        | .FusedRoPE { out, .. }
+        | .LogSoftmaxGeneral { out, .. }
+        | .Unfold { out, .. }
+        | .Fold { out, .. }
+        | .RandUniform { out, .. } => shape_numel(steps[out].shape) * 4
+        .ReduceAll { a, .. } => shape_numel(steps[a].shape)
+        .ReduceContig { rows, width, .. } => rows * width
+        .ReduceStrided { outer, width, step, .. } => outer * width * step
+        .FusedMseForward { res_out, .. } => shape_numel(steps[res_out].shape) * 2
+        .BinaryFlat { out, .. }
+        | .BinaryScalarLeft { out, .. }
+        | .BinaryScalarRight { out, .. }
+        | .BinaryRow2D { out, .. }
+        | .BinaryCol2D { out, .. }
+        | .BinaryGeneral { out, .. }
+        | .Copy { out, .. }
+        | .FillScalar { out, .. }
+        | .Transpose2D { out, .. }
+        | .Permute0213 { out, .. }
+        | .GatherGeneral { out, .. }
+        | .Select { out, .. }
+        | .GatherAxis { out, .. }
+        | .ScatterAdd { out, .. }
+        | .IndexSelect { out, .. }
+        | .IndexAdd { out, .. }
+        | .Slice { out, .. }
+        | .Concat { out, .. }
+        | .Pad { out, .. }
+        | .TopKIndices { out, .. }
+        | .FusedBiasRelu2D { out, .. }
+        | .FusedReluBackward { out, .. }
+        | .FusedGradClipValue { out, .. }
+        | .FusedSquareBackwardConst { out, .. } => shape_numel(steps[out].shape)
+        _ => 0
+    }
+}
+
+priv fn build_parallel_schedule(g: Graph, instrs: [CpuInstr]) -> ParallelSchedule {
+    let steps = g.steps.view_of()
+    let n_instr = instrs.len()
+    let slot_level = Vec.filled(steps.len(), 0u64)
+    let instr_level = Vec.filled(n_instr, 0u64)
+    let max_depth: u64 = 0
+
+    for k in 0..n_instr {
+        let instr = instrs[k]
+        let d = instr_max_input_level(instr, slot_level, steps, g) + 1
+        instr_level[k] = d
+        if d > max_depth { max_depth = d }
+        mark_instr_output_levels(instr, mut slot_level.view_of_mut(), d)
+    }
+
+    let groups: Vec<Vec<u64>> = Vec.with_capacity(max_depth)
+    for _ in 0..max_depth { groups.push([]) }
+    for k in 0..n_instr {
+        groups[instr_level[k] - 1].push(k)
+    }
+
+    let par_instrs: Vec<u64> = []
+    let seq_instrs: Vec<u64> = []
+    let levels: Vec<ParallelLevel> = Vec.with_capacity(max_depth)
+
+    for grp in groups {
+        if grp.is_empty() { continue }
+        let par_start = par_instrs.len()
+        let seq_start = seq_instrs.len()
+        if grp.len() == 1 {
+            seq_instrs.push(grp[0])
+            levels.push(ParallelLevel { par_start, par_len: 0, seq_start, seq_len: 1 })
+            continue
+        }
+        // Separate independent ops at this level into inter-op batchable medium ops vs
+        // sequential (tiny ops run on 1 core directly; huge ops run full-width intra-op).
+        let medium: Vec<u64> = []
+        let medium_cost: u64 = 0
+        for idx in grp {
+            let instr = instrs[idx]
+            let (_, _, _, out_c) = instr_interop_outputs(instr)
+            let cost = instr_work_cost(instr, steps)
+            if out_c > 0
+                && cost >= PARALLEL_LEVEL_MIN_OP_COST
+                && cost <= PARALLEL_LEVEL_MAX_INTEROP_COST
+            {
+                medium.push(idx)
+                medium_cost += cost
+            } else {
+                seq_instrs.push(idx)
+            }
+        }
+        if medium.len() >= 2 && medium_cost >= PARALLEL_LEVEL_MIN_BATCH_COST {
+            for idx in medium { par_instrs.push(idx) }
+        } else {
+            for idx in medium { seq_instrs.push(idx) }
+        }
+        levels.push(ParallelLevel {
+            par_start,
+            par_len: par_instrs.len() - par_start,
+            seq_start,
+            seq_len: seq_instrs.len() - seq_start,
+        })
+    }
+
+    ParallelSchedule {
+        built: true,
+        par_instrs,
+        seq_instrs,
+        levels,
+    }
+}
+
+// --- Worker executor for inter-op batched CpuInstr (runs directly on 1 core, zero nested spawn) ---
+
+@inline(never)
+priv fn exec_work_item_direct(
+    instr: CpuInstr,
+    steps: [Step],
+    vals: [Option<Tensor>],
+    mut item: ParallelWorkItem,
+) fails { Error } {
+    match instr {
+        .Unary { a, op, .. } => {
+            let src = value_at_slot(vals, a)?.data()
+            if op is .Silu {
+                silu_unary_fast(src, mut item.buf0.values.view_of_mut())
+            } else {
+                unary_into(src, op, mut item.buf0.values.view_of_mut())
+            }
+        }
+        .BinaryFlat { a, b, op, .. } => {
+            binary_flat(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                op, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .BinaryScalarLeft { a, b, op, .. } => {
+            binary_scalar_left(
+                value_at_slot(vals, a)?.data()[0],
+                value_at_slot(vals, b)?.data(),
+                op, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .BinaryScalarRight { a, b, op, .. } => {
+            binary_scalar_right(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data()[0],
+                op, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .BinaryRow2D { a, b, op, rows, width, .. } => {
+            binary_row_2d(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                op, rows, width, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .BinaryCol2D { a, b, op, rows, width, .. } => {
+            binary_col_2d(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                op, rows, width, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .BinaryGeneral { a, b, op, step_slot, .. } => {
+            let st = steps[step_slot]
+            binary_into(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                op, st.shape, st.left_strides, st.right_strides,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .Matmul2D { a, b, m, n, k, trans_a, trans_b, .. } => {
+            sgemm_direct(
+                trans_a, trans_b, m, n, k,
+                value_at_slot(vals, a)?.data()[0..m * k],
+                value_at_slot(vals, b)?.data()[0..k * n],
+                mut item.buf0.values.slice_mut(0, m * n),
+            )
+        }
+        .MatmulContigBatch { a, b, batches, m, n, k, trans_a, trans_b, .. } => {
+            let ad = value_at_slot(vals, a)?.data()
+            let bd = value_at_slot(vals, b)?.data()
+            let mk = m * k
+            let kn = k * n
+            let mn = m * n
+            for bi in 0..batches {
+                sgemm_direct(
+                    trans_a, trans_b, m, n, k,
+                    ad[bi * mk..(bi + 1) * mk],
+                    bd[bi * kn..(bi + 1) * kn],
+                    mut item.buf0.values.slice_mut(bi * mn, (bi + 1) * mn),
+                )
+            }
+        }
+        .MatmulGeneral { a, b, m, n, k, step_slot, .. } => {
+            let st = steps[step_slot]
+            let rank = st.shape.len()
+            let batch = st.shape.view_of()[0..rank - 2]
+            let ad = value_at_slot(vals, a)?.data()
+            let bd = value_at_slot(vals, b)?.data()
+            let mk = m * k
+            let kn = k * n
+            let mn = m * n
+            let batches = item.buf0.values.len() / mn
+            for bi in 0..batches {
+                let x = source_index(bi, batch, st.left_strides) * mk
+                let y = source_index(bi, batch, st.right_strides) * kn
+                sgemm_direct(
+                    .NoTrans, .NoTrans, m, n, k,
+                    ad[x..x + mk], bd[y..y + kn],
+                    mut item.buf0.values.slice_mut(bi * mn, (bi + 1) * mn),
+                )
+            }
+        }
+        .Copy { a, .. } => {
+            let _ = std.slice.copy_from(
+                mut item.buf0.values.view_of_mut(),
+                value_at_slot(vals, a)?.data(),
+            )
+        }
+        .FillScalar { a, .. } => {
+            std.slice.fill(mut item.buf0.values.view_of_mut(), value_at_slot(vals, a)?.data()[0])
+        }
+        .Transpose2D { a, batches, src_rows, src_cols, .. } => {
+            transpose_2d_batched(
+                value_at_slot(vals, a)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                batches, src_rows, src_cols,
+            )
+        }
+        .Permute0213 { a, batches, d2, d1, inner, .. } => {
+            permute_0213_into(
+                value_at_slot(vals, a)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                batches, d2, d1, inner,
+            )
+        }
+        .GatherGeneral { a, step_slot, .. } => {
+            let st = steps[step_slot]
+            gather_into(
+                value_at_slot(vals, a)?.data(),
+                st.shape, st.left_strides,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .ReduceAll { a, op, .. } => {
+            let data = value_at_slot(vals, a)?.data()
+            item.buf0.values[0] = aggregate(data, 0, data.len(), 1, op)
+        }
+        .ReduceContig { a, rows, width, op, .. } => {
+            reduce_contiguous_rows(
+                value_at_slot(vals, a)?.data(), rows, width, op,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .ReduceStrided { a, outer, width, step, op, .. } => {
+            reduce_strided_rows(
+                value_at_slot(vals, a)?.data(), outer, width, step, op,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .LogSoftmaxContig { a, rows, width, .. } => {
+            let dummy: [f32; 1] = [0.0]
+            softmax_fused_fast(
+                value_at_slot(vals, a)?.data(), rows, width,
+                mut item.buf0.values.view_of_mut(), true, mut dummy, false,
+            )
+        }
+        .LogSoftmaxGeneral { a, axis, .. } => {
+            log_softmax_into(value_at_slot(vals, a)?, axis, mut item.buf0.values.view_of_mut())?
+        }
+        .Unfold { a, window, step_slot, .. } => {
+            unfold_into(
+                value_at_slot(vals, a)?, steps[step_slot].shape, window,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .Fold { a, window, step_slot, .. } => {
+            fold_into(
+                value_at_slot(vals, a)?, steps[step_slot].shape, window,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .Select { cond, a, b, .. } => {
+            select_flat(
+                value_at_slot(vals, cond)?.data(),
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .GatherAxis { src, index, outer, src_axis, idx_axis, inner, axis, .. } => {
+            gather_axis_into(
+                value_at_slot(vals, src)?.data(),
+                value_at_slot(vals, index)?.data(),
+                outer, src_axis, idx_axis, inner, axis,
+                mut item.buf0.values.view_of_mut(),
+            )?
+        }
+        .ScatterAdd { dst, index, src, outer, dst_axis, idx_axis, inner, axis, .. } => {
+            scatter_add_into(
+                value_at_slot(vals, dst)?.data(),
+                value_at_slot(vals, index)?.data(),
+                value_at_slot(vals, src)?.data(),
+                outer, dst_axis, idx_axis, inner, axis,
+                mut item.buf0.values.view_of_mut(),
+            )?
+        }
+        .IndexSelect { src, indices, outer, src_axis, idx_n, inner, axis, .. } => {
+            index_select_into(
+                value_at_slot(vals, src)?.data(),
+                value_at_slot(vals, indices)?.data(),
+                outer, src_axis, idx_n, inner, axis,
+                mut item.buf0.values.view_of_mut(),
+            )?
+        }
+        .IndexAdd { dst, indices, src, outer, dst_axis, idx_n, inner, axis, .. } => {
+            index_add_into(
+                value_at_slot(vals, dst)?.data(),
+                value_at_slot(vals, indices)?.data(),
+                value_at_slot(vals, src)?.data(),
+                outer, dst_axis, idx_n, inner, axis,
+                mut item.buf0.values.view_of_mut(),
+            )?
+        }
+        .Slice { a, outer, src_axis, start, len, stride, inner, .. } => {
+            slice_into(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, start, len, stride, inner,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .Concat { a, b, outer, a_axis, b_axis, inner, .. } => {
+            concat_into(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                outer, a_axis, b_axis, inner,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .Pad { a, outer, src_axis, before, after, inner, mode, .. } => {
+            pad_into(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, before, after, inner, mode,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .TopKIndices { a, outer, src_axis, k, inner, order, .. } => {
+            topk_indices_into(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, k, inner, order,
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .RandUniform { seed, counter, .. } => {
+            rand_uniform_into(
+                value_at_slot(vals, seed)?.data()[0],
+                value_at_slot(vals, counter)?.data()[0],
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedSoftmax { a, rows, width, write_log, .. } => {
+            if write_log {
+                softmax_fused_fast(
+                    value_at_slot(vals, a)?.data(), rows, width,
+                    mut item.buf1.values.view_of_mut(), true,
+                    mut item.buf0.values.view_of_mut(), true,
+                )
+            } else {
+                let dummy: [f32; 1] = [0.0]
+                softmax_fused_fast(
+                    value_at_slot(vals, a)?.data(), rows, width,
+                    mut dummy, false,
+                    mut item.buf0.values.view_of_mut(), true,
+                )
+            }
+        }
+        .FusedScaleMaskSoftmax { scores, scale, mask, batches, seq_rows, width, write_logs, .. } => {
+            if write_logs {
+                scale_mask_softmax_train(
+                    value_at_slot(vals, scores)?.data(),
+                    value_at_slot(vals, scale)?.data()[0],
+                    value_at_slot(vals, mask)?.data(),
+                    batches, seq_rows, width,
+                    mut item.buf1.values.view_of_mut(), true,
+                    mut item.buf0.values.view_of_mut(),
+                )
+            } else {
+                let dummy: [f32; 1] = [0.0]
+                scale_mask_softmax_train(
+                    value_at_slot(vals, scores)?.data(),
+                    value_at_slot(vals, scale)?.data()[0],
+                    value_at_slot(vals, mask)?.data(),
+                    batches, seq_rows, width,
+                    mut dummy, false,
+                    mut item.buf0.values.view_of_mut(),
+                )
+            }
+        }
+        .FusedMatmul2DBias { a, b, bias, m, n, k, relu, .. } => {
+            dense_product_bias(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                value_at_slot(vals, bias)?.data(),
+                relu, mut item.buf0.values.view_of_mut(), m, n, k,
+            )
+        }
+        .FusedMatmul2DBiasFull { a, b, bias, m, n, k, has_copy, .. } => {
+            dense_product_bias_both(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                value_at_slot(vals, bias)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                mut item.buf1.values.view_of_mut(),
+                m, n, k,
+            )
+            if has_copy {
+                let _ = std.slice.copy_from(
+                    mut item.buf2.values.view_of_mut(),
+                    item.buf0.values.view_of(),
+                )
+            }
+        }
+        .FusedBiasRelu2D { a, b, rows, width, .. } => {
+            bias_relu_2d_fused(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                rows, width, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedReluBackward { dy, x, .. } => {
+            relu_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, x)?.data(),
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedSwiGLU { gate, up, write_silu, .. } => {
+            if write_silu {
+                swiglu_fused(
+                    value_at_slot(vals, gate)?.data(),
+                    value_at_slot(vals, up)?.data(),
+                    mut item.buf1.values.view_of_mut(), true,
+                    mut item.buf0.values.view_of_mut(),
+                )
+            } else {
+                let dummy: [f32; 1] = [0.0]
+                swiglu_fused(
+                    value_at_slot(vals, gate)?.data(),
+                    value_at_slot(vals, up)?.data(),
+                    mut dummy, false,
+                    mut item.buf0.values.view_of_mut(),
+                )
+            }
+        }
+        .FusedSiluBackward { dy, x, .. } => {
+            silu_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, x)?.data(),
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedGeluBackward { dy, x, .. } => {
+            gelu_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, x)?.data(),
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedTanhBackward { dy, y, .. } => {
+            tanh_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, y)?.data(),
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedSigmoidBackward { dy, y, .. } => {
+            sigmoid_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, y)?.data(),
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedRsqrtBackward { dy, y, .. } => {
+            rsqrt_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, y)?.data(),
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedSoftmaxBackward { dy, probs, rows, width, .. } => {
+            softmax_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, probs)?.data(),
+                rows, width, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedLogSoftmaxBackward { dy, logs, rows, width, .. } => {
+            log_softmax_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, logs)?.data(),
+                rows, width, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedRoPE { x, cos, sin, outer, seq_len, half, .. } => {
+            rope_fused(
+                value_at_slot(vals, x)?.data(),
+                value_at_slot(vals, cos)?.data(),
+                value_at_slot(vals, sin)?.data(),
+                outer, seq_len, half, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedGradClipValue { g: gs, lo, hi, .. } => {
+            grad_clip_value_fused(
+                value_at_slot(vals, gs)?.data(),
+                value_at_slot(vals, lo)?.data()[0],
+                value_at_slot(vals, hi)?.data()[0],
+                mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedMseForward { pred, target, .. } => {
+            mse_forward_fused(
+                value_at_slot(vals, pred)?.data(),
+                value_at_slot(vals, target)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                mut item.buf1.values.view_of_mut(),
+            )
+        }
+        .FusedSquareBackwardConst { x, scalar_slot, .. } => {
+            let s = 2.0 * value_at_slot(vals, scalar_slot)?.data()[0]
+            binary_scalar_right(
+                value_at_slot(vals, x)?.data(), s, .Mul, mut item.buf0.values.view_of_mut(),
+            )
+        }
+        .FusedAdamStep {
+            grad, m_in, v_in, w_in, a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd, ..
+        } => {
+            let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
+            item.all_finite = adam_step_fused(
+                value_at_slot(vals, grad)?.data(),
+                value_at_slot(vals, m_in)?.data(),
+                value_at_slot(vals, v_in)?.data(),
+                value_at_slot(vals, w_in)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                mut item.buf1.values.view_of_mut(),
+                mut item.buf2.values.view_of_mut(),
+                value_at_slot(vals, a1)?.data()[0],
+                value_at_slot(vals, a2)?.data()[0],
+                value_at_slot(vals, b1)?.data()[0],
+                value_at_slot(vals, b2)?.data()[0],
+                value_at_slot(vals, c1)?.data()[0],
+                value_at_slot(vals, c2)?.data()[0],
+                value_at_slot(vals, eps)?.data()[0],
+                value_at_slot(vals, lr)?.data()[0],
+                wd_val, has_wd,
+            )
+        }
+        .FusedSgdStep { grad, m_in, w_in, beta, lr, has_mom, .. } => {
+            if has_mom {
+                item.all_finite = sgd_step_fused(
+                    value_at_slot(vals, grad)?.data(),
+                    value_at_slot(vals, m_in)?.data(),
+                    value_at_slot(vals, w_in)?.data(),
+                    mut item.buf1.values.view_of_mut(),
+                    mut item.buf0.values.view_of_mut(),
+                    value_at_slot(vals, beta)?.data()[0],
+                    value_at_slot(vals, lr)?.data()[0],
+                    true,
+                )
+            } else {
+                let di: [f32; 1] = [0.0]
+                let dout: [f32; 1] = [0.0]
+                item.all_finite = sgd_step_fused(
+                    value_at_slot(vals, grad)?.data(),
+                    di,
+                    value_at_slot(vals, w_in)?.data(),
+                    mut dout,
+                    mut item.buf0.values.view_of_mut(),
+                    0.0,
+                    value_at_slot(vals, lr)?.data()[0],
+                    false,
+                )
+            }
+        }
+        .FusedRmspropStep { grad, sq_in, w_in, alpha, one_minus_a, eps, lr, wd, has_wd, .. } => {
+            let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
+            item.all_finite = rmsprop_step_fused(
+                value_at_slot(vals, grad)?.data(),
+                value_at_slot(vals, sq_in)?.data(),
+                value_at_slot(vals, w_in)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                mut item.buf1.values.view_of_mut(),
+                value_at_slot(vals, alpha)?.data()[0],
+                value_at_slot(vals, one_minus_a)?.data()[0],
+                value_at_slot(vals, eps)?.data()[0],
+                value_at_slot(vals, lr)?.data()[0],
+                wd_val, has_wd,
+            )
+        }
+        .FusedAdagradStep { grad, acc_in, w_in, eps, lr, wd, has_wd, .. } => {
+            let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
+            item.all_finite = adagrad_step_fused(
+                value_at_slot(vals, grad)?.data(),
+                value_at_slot(vals, acc_in)?.data(),
+                value_at_slot(vals, w_in)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                mut item.buf1.values.view_of_mut(),
+                value_at_slot(vals, eps)?.data()[0],
+                value_at_slot(vals, lr)?.data()[0],
+                wd_val, has_wd,
+            )
+        }
+        .FusedLionStep { grad, m_in, w_in, a1, b1, a2, b2, lr, wd, has_wd, .. } => {
+            let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
+            item.all_finite = lion_step_fused(
+                value_at_slot(vals, grad)?.data(),
+                value_at_slot(vals, m_in)?.data(),
+                value_at_slot(vals, w_in)?.data(),
+                mut item.buf0.values.view_of_mut(),
+                mut item.buf1.values.view_of_mut(),
+                value_at_slot(vals, a1)?.data()[0],
+                value_at_slot(vals, b1)?.data()[0],
+                value_at_slot(vals, a2)?.data()[0],
+                value_at_slot(vals, b2)?.data()[0],
+                value_at_slot(vals, lr)?.data()[0],
+                wd_val, has_wd,
+            )
+        }
+        _ => {}
+    }
+}
+
+// --- Intra-op parallel executor for single CpuInstr ---
+
+@inline(never)
+priv fn exec_instr_parallel_s(
+    instr: CpuInstr,
+    steps: [Step],
+    mut vals: [Option<Tensor>],
+    w: u64,
+) -> bool needs { std.tasks.Tasks } fails { Error } {
+    match instr {
+        .Unary { a, op, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let src = value_at_slot(vals, a)?.data()
+            let n = dst.values.len()
+            let thresh = if is_heavy_unary(op) {
+                PARALLEL_HEAVY_THRESHOLD
+            } else {
+                PARALLEL_ELEMWISE_THRESHOLD
+            }
+            if n >= thresh {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { idx, mut d =>
+                    let lo = idx * clen
+                    if op is .Silu {
+                        silu_unary_fast(src[lo..lo + d.len()], mut d)
+                    } else {
+                        unary_into(src[lo..lo + d.len()], op, mut d)
+                    }
+                }
+            } else if op is .Silu {
+                silu_unary_fast(src, mut dst.values.view_of_mut())
+            } else {
+                unary_into(src, op, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .BinaryFlat { a, b, op, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let ad = value_at_slot(vals, a)?.data()
+            let bd = value_at_slot(vals, b)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { idx, mut d =>
+                    let lo = idx * clen
+                    let hi = lo + d.len()
+                    binary_flat(ad[lo..hi], bd[lo..hi], op, mut d)
+                }
+            } else {
+                binary_flat(ad, bd, op, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .BinaryScalarLeft { a, b, op, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let s = value_at_slot(vals, a)?.data()[0]
+            let bd = value_at_slot(vals, b)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { idx, mut d =>
+                    let lo = idx * clen
+                    binary_scalar_left(s, bd[lo..lo + d.len()], op, mut d)
+                }
+            } else {
+                binary_scalar_left(s, bd, op, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .BinaryScalarRight { a, b, op, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let ad = value_at_slot(vals, a)?.data()
+            let s = value_at_slot(vals, b)?.data()[0]
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { idx, mut d =>
+                    let lo = idx * clen
+                    binary_scalar_right(ad[lo..lo + d.len()], s, op, mut d)
+                }
+            } else {
+                binary_scalar_right(ad, s, op, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .BinaryRow2D { a, b, op, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let ad = value_at_slot(vals, a)?.data()
+            let bd = value_at_slot(vals, b)?.data()
+            if rows * width >= PARALLEL_ELEMWISE_THRESHOLD && rows >= 2 {
+                let r_chunk = par_chunk_count(rows, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                    let r0 = ci * r_chunk
+                    let rc = d.len() / width
+                    binary_row_2d(ad[r0 * width..(r0 + rc) * width], bd, op, rc, width, mut d)
+                }
+            } else {
+                binary_row_2d(ad, bd, op, rows, width, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .BinaryCol2D { a, b, op, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let ad = value_at_slot(vals, a)?.data()
+            let bd = value_at_slot(vals, b)?.data()
+            if rows * width >= PARALLEL_ELEMWISE_THRESHOLD && rows >= 2 {
+                let r_chunk = par_chunk_count(rows, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                    let r0 = ci * r_chunk
+                    let rc = d.len() / width
+                    binary_col_2d(
+                        ad[r0 * width..(r0 + rc) * width], bd[r0..r0 + rc], op, rc, width, mut d,
+                    )
+                }
+            } else {
+                binary_col_2d(ad, bd, op, rows, width, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .BinaryGeneral { a, b, op, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let st = steps[step_slot]
+            par_binary_broadcast(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                op, st.shape, st.left_strides, st.right_strides, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Matmul2D { a, b, m, n, k, trans_a, trans_b, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try {
+                matmul_2d_trans_parallel_into(
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
+                    mut dst.values.view_of_mut(),
+                    m, n, k, trans_a, trans_b,
+                )
+            }
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .MatmulContigBatch { a, b, batches, m, n, k, trans_a, trans_b, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try {
+                matmul_contig_batch_parallel_into(
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
+                    mut dst.values.view_of_mut(),
+                    batches, m, n, k, trans_a, trans_b,
+                )
+            }
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .MatmulGeneral { a, b, m, n, k, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try {
+                let st = steps[step_slot]
+                let rank = st.shape.len()
+                let batch = st.shape.view_of()[0..rank - 2]
+                matmul_parallel_into(
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
+                    m, n, k, batch, st.left_strides, st.right_strides,
+                    mut dst.values.view_of_mut(),
+                )
+            }
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .Copy { a, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_copy_slice(value_at_slot(vals, a)?.data(), mut dst.values.view_of_mut(), w)
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FillScalar { a, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_fill_slice(value_at_slot(vals, a)?.data()[0], mut dst.values.view_of_mut(), w)
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Transpose2D { a, batches, src_rows, src_cols, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let src = value_at_slot(vals, a)?.data()
+            let plane = src_rows * src_cols
+            if batches >= 2 && batches * plane >= PARALLEL_ELEMWISE_THRESHOLD {
+                let b_chunk = par_chunk_count(batches, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), b_chunk * plane) { ci, mut d =>
+                    let b0 = ci * b_chunk
+                    let bc = d.len() / plane
+                    transpose_2d_batched(
+                        src[b0 * plane..(b0 + bc) * plane], mut d, bc, src_rows, src_cols,
+                    )
+                }
+            } else {
+                transpose_2d_batched(src, mut dst.values.view_of_mut(), batches, src_rows, src_cols)
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Permute0213 { a, batches, d2, d1, inner, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let src = value_at_slot(vals, a)?.data()
+            let plane = d1 * d2 * inner
+            if batches >= 2 && batches * plane >= PARALLEL_ELEMWISE_THRESHOLD {
+                let b_chunk = par_chunk_count(batches, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), b_chunk * plane) { ci, mut d =>
+                    let b0 = ci * b_chunk
+                    let bc = d.len() / plane
+                    permute_0213_into(
+                        src[b0 * plane..(b0 + bc) * plane], mut d, bc, d2, d1, inner,
+                    )
+                }
+            } else {
+                permute_0213_into(src, mut dst.values.view_of_mut(), batches, d2, d1, inner)
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .GatherGeneral { a, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let st = steps[step_slot]
+            par_gather_into(
+                value_at_slot(vals, a)?.data(),
+                st.shape, st.left_strides, w, mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .ReduceAll { a, op, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            dst.values[0] = par_reduce_all(value_at_slot(vals, a)?.data(), op, w)
+            vals[out] = .Some(move dst)
+            true
+        }
+        .ReduceContig { a, rows, width, op, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_reduce_contig(
+                value_at_slot(vals, a)?.data(), rows, width, op, w, mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .ReduceStrided { a, outer, width, step, op, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_reduce_strided(
+                value_at_slot(vals, a)?.data(), outer, width, step, op, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .LogSoftmaxContig { a, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_log_softmax_contig(
+                value_at_slot(vals, a)?.data(), rows, width, w, mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .LogSoftmaxGeneral { a, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try par_log_softmax_general(
+                value_at_slot(vals, a)?, axis, w, mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .Unfold { a, window, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_unfold(
+                value_at_slot(vals, a)?, steps[step_slot].shape, window, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Fold { a, window, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_fold(
+                value_at_slot(vals, a)?, steps[step_slot].shape, window, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Select { cond, a, b, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let cd = value_at_slot(vals, cond)?.data()
+            let ad = value_at_slot(vals, a)?.data()
+            let bd = value_at_slot(vals, b)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { idx, mut d =>
+                    let lo = idx * clen
+                    let hi = lo + d.len()
+                    select_flat(cd[lo..hi], ad[lo..hi], bd[lo..hi], mut d)
+                }
+            } else {
+                select_flat(cd, ad, bd, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .GatherAxis { src, index, outer, src_axis, idx_axis, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try par_gather_axis(
+                value_at_slot(vals, src)?.data(),
+                value_at_slot(vals, index)?.data(),
+                outer, src_axis, idx_axis, inner, axis, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .ScatterAdd { dst: dst_slot, index, src, outer, dst_axis, idx_axis, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try par_scatter_add(
+                value_at_slot(vals, dst_slot)?.data(),
+                value_at_slot(vals, index)?.data(),
+                value_at_slot(vals, src)?.data(),
+                outer, dst_axis, idx_axis, inner, axis, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .IndexSelect { src, indices, outer, src_axis, idx_n, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try par_index_select(
+                value_at_slot(vals, src)?.data(),
+                value_at_slot(vals, indices)?.data(),
+                outer, src_axis, idx_n, inner, axis, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .IndexAdd { dst: dst_slot, indices, src, outer, dst_axis, idx_n, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try par_index_add(
+                value_at_slot(vals, dst_slot)?.data(),
+                value_at_slot(vals, indices)?.data(),
+                value_at_slot(vals, src)?.data(),
+                outer, dst_axis, idx_n, inner, axis, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .Slice { a, outer, src_axis, start, len, stride, inner, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_slice(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, start, len, stride, inner, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Concat { a, b, outer, a_axis, b_axis, inner, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_concat(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                outer, a_axis, b_axis, inner, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Pad { a, outer, src_axis, before, after, inner, mode, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_pad(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, before, after, inner, mode, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .TopKIndices { a, outer, src_axis, k, inner, order, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_topk_indices(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, k, inner, order, w,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .RandUniform { seed, counter, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            par_rand_uniform(
+                value_at_slot(vals, seed)?.data()[0],
+                value_at_slot(vals, counter)?.data()[0],
+                w, mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedMatmul2DBias { a, b, bias, m, n, k, relu, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try {
+                matmul_2d_bias_parallel_into(
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
+                    value_at_slot(vals, bias)?.data(),
+                    relu, mut dst.values.view_of_mut(), m, n, k,
+                )
+            }
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .FusedMatmul2DBiasFull { a, b, bias, m, n, k, mm_out, copy_out, has_copy, bias_out } => {
+            if m >= PARALLEL_MATMUL_MIN_ROWS && m * n * k >= 262_144 {
+                let dst_mm = take_buf_s(mut vals, steps, mm_out)?
+                let dst_b = take_buf_s(mut vals, steps, bias_out)?
+                let outcome = try {
+                    matmul_2d_trans_parallel_into(
+                        value_at_slot(vals, a)?.data(),
+                        value_at_slot(vals, b)?.data(),
+                        mut dst_mm.values.view_of_mut(),
+                        m, n, k, .NoTrans, .NoTrans,
+                    )
+                    let md = dst_mm.values.view_of()
+                    let bd = value_at_slot(vals, bias)?.data()
+                    if m * n >= PARALLEL_ELEMWISE_THRESHOLD && m >= 2 {
+                        let r_chunk = par_chunk_count(m, w)
+                        std.tasks.par_for_chunks_mut(mut dst_b.values.view_of_mut(), r_chunk * n) { ci, mut d =>
+                            let r0 = ci * r_chunk
+                            let rc = d.len() / n
+                            binary_row_2d(md[r0 * n..(r0 + rc) * n], bd, .Add, rc, n, mut d)
+                        }
+                    } else {
+                        binary_row_2d(md, bd, .Add, m, n, mut dst_b.values.view_of_mut())
+                    }
+                }
+                if has_copy && outcome.is_ok() {
+                    let dst_cp = take_buf_s(mut vals, steps, copy_out)?
+                    par_copy_slice(dst_mm.values.view_of(), mut dst_cp.values.view_of_mut(), w)
+                    vals[copy_out] = .Some(move dst_cp)
+                }
+                vals[mm_out] = .Some(move dst_mm)
+                vals[bias_out] = .Some(move dst_b)
+                outcome?
+            } else {
+                exec_matmul_2d_bias_full_s(
+                    mut vals, steps, a, b, bias, m, n, k, mm_out, copy_out, has_copy, bias_out,
+                )?
+            }
+            true
+        }
+        .FusedSoftmax { a, rows, width, log_out, prob_out, write_log } => {
+            if !write_log && rows * width >= PARALLEL_HEAVY_THRESHOLD && rows >= 4 {
+                let pout = take_buf_s(mut vals, steps, prob_out)?
+                let outcome = try {
+                    let src = value_at_slot(vals, a)?.data()
+                    let r_chunk = par_chunk_count(rows, w)
+                    std.tasks.par_for_chunks_mut(mut pout.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                        let r0 = ci * r_chunk
+                        let rc = d.len() / width
+                        let dummy: [f32; 1] = [0.0]
+                        softmax_fused_fast(
+                            src[r0 * width..(r0 + rc) * width], rc, width, mut dummy, false, mut d, true,
+                        )
+                    }
+                }
+                vals[prob_out] = .Some(move pout)
+                outcome?
+            } else if write_log && rows * width >= PARALLEL_ELEMWISE_THRESHOLD && rows >= 4 {
+                let lout = take_buf_s(mut vals, steps, log_out)?
+                let pout = take_buf_s(mut vals, steps, prob_out)?
+                let outcome = try {
+                    par_log_softmax_contig(
+                        value_at_slot(vals, a)?.data(), rows, width, w, mut lout.values.view_of_mut(),
+                    )
+                    let ld = lout.values.view_of()
+                    let clen = parallel_chunk_len(rows * width, w)
+                    std.tasks.par_for_chunks_mut(mut pout.values.view_of_mut(), clen) { ci, mut d =>
+                        let lo = ci * clen
+                        exp_nonpos_slice(ld[lo..lo + d.len()], mut d)
+                    }
+                }
+                vals[log_out] = .Some(move lout)
+                vals[prob_out] = .Some(move pout)
+                outcome?
+            } else {
+                exec_fused_softmax_s(mut vals, steps, a, rows, width, log_out, prob_out, write_log)?
+            }
+            true
+        }
+        .FusedScaleMaskSoftmax {
+            scores, scale, mask, batches, seq_rows, width,
+            scaled_out, logits_out, logs_out, probs_out, full, write_logs,
+        } => {
+            let plane = seq_rows * width
+            let total = batches * plane
+            if !full && !write_logs && total >= PARALLEL_HEAVY_THRESHOLD && batches >= 2 {
+                let pout = take_buf_s(mut vals, steps, probs_out)?
+                let outcome = try {
+                    let sd = value_at_slot(vals, scores)?.data()
+                    let sc = value_at_slot(vals, scale)?.data()[0]
+                    let md = value_at_slot(vals, mask)?.data()
+                    let b_chunk = if batches <= w * 2 { 1 } else { (batches + w * 2 - 1) / (w * 2) }
+                    std.tasks.par_for_chunks_mut(mut pout.values.view_of_mut(), b_chunk * plane) { ci, mut d =>
+                        let b0 = ci * b_chunk
+                        let bc = d.len() / plane
+                        let dummy: [f32; 1] = [0.0]
+                        scale_mask_softmax_train(
+                            sd[b0 * plane..(b0 + bc) * plane], sc, md, bc, seq_rows, width,
+                            mut dummy, false, mut d,
+                        )
+                    }
+                }
+                vals[probs_out] = .Some(move pout)
+                outcome?
+            } else if full && total >= PARALLEL_ELEMWISE_THRESHOLD && batches >= 2 {
+                let sout = take_buf_s(mut vals, steps, scaled_out)?
+                let lgt = take_buf_s(mut vals, steps, logits_out)?
+                let lout = take_buf_s(mut vals, steps, logs_out)?
+                let pout = take_buf_s(mut vals, steps, probs_out)?
+                let outcome = try {
+                    let sc = value_at_slot(vals, scale)?.data()[0]
+                    let sd = value_at_slot(vals, scores)?.data()
+                    let md = value_at_slot(vals, mask)?.data()
+                    let clen = parallel_chunk_len(total, w)
+                    std.tasks.par_for_chunks_mut(mut sout.values.view_of_mut(), clen) { ci, mut d =>
+                        let lo = ci * clen
+                        binary_scalar_right(sd[lo..lo + d.len()], sc, .Mul, mut d)
+                    }
+                    let scd = sout.values.view_of()
+                    let b_chunk = if batches <= w * 2 { 1 } else { (batches + w * 2 - 1) / (w * 2) }
+                    std.tasks.par_for_chunks_mut(mut lgt.values.view_of_mut(), b_chunk * plane) { ci, mut d =>
+                        let b0 = ci * b_chunk
+                        let bc = d.len() / plane
+                        for loc in 0..bc {
+                            let s0 = (b0 + loc) * plane
+                            let d0 = loc * plane
+                            binary_flat(scd[s0..s0 + plane], md[0..plane], .Add, mut d[d0..d0 + plane])
+                        }
+                    }
+                    par_log_softmax_contig(
+                        lgt.values.view_of(), batches * seq_rows, width, w,
+                        mut lout.values.view_of_mut(),
+                    )
+                    let ld = lout.values.view_of()
+                    std.tasks.par_for_chunks_mut(mut pout.values.view_of_mut(), clen) { ci, mut d =>
+                        let lo = ci * clen
+                        exp_nonpos_slice(ld[lo..lo + d.len()], mut d)
+                    }
+                }
+                vals[scaled_out] = .Some(move sout)
+                vals[logits_out] = .Some(move lgt)
+                vals[logs_out] = .Some(move lout)
+                vals[probs_out] = .Some(move pout)
+                outcome?
+            } else {
+                exec_fused_scale_mask_softmax_s(
+                    mut vals, steps, scores, scale, mask, batches, seq_rows, width,
+                    scaled_out, logits_out, logs_out, probs_out, full, write_logs,
+                )?
+            }
+            true
+        }
+        .FusedLayerNorm {
+            x, scale, bias, eps, rows, width,
+            mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
+            norm_out, scaled_out, out, full, write_centered, write_dev, write_norm,
+        } => {
+            if !full && !write_centered && !write_dev && !write_norm
+                && rows * width >= PARALLEL_ELEMWISE_THRESHOLD && rows >= 4
+            {
+                let y_out = take_buf_s(mut vals, steps, out)?
+                let xd = value_at_slot(vals, x)?.data()
+                let sd = value_at_slot(vals, scale)?.data()
+                let bd = value_at_slot(vals, bias)?.data()
+                let ev = value_at_slot(vals, eps)?.data()[0]
+                let r_chunk = par_chunk_count(rows, w)
+                std.tasks.par_for_chunks_mut(mut y_out.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                    let r0 = ci * r_chunk
+                    let rc = d.len() / width
+                    let dc: [f32; 1] = [0.0]
+                    let dd: [f32; 1] = [0.0]
+                    let dn: [f32; 1] = [0.0]
+                    layernorm_fused_train(
+                        xd[r0 * width..(r0 + rc) * width], sd, bd, ev, rc, width,
+                        mut dc, false, mut dd, false, mut dn, false, mut d,
+                    )
+                }
+                vals[out] = .Some(move y_out)
+            } else {
+                exec_fused_layernorm_s(
+                    mut vals, steps, x, scale, bias, eps, rows, width,
+                    mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
+                    norm_out, scaled_out, out, full, write_centered, write_dev, write_norm,
+                )?
+            }
+            true
+        }
+        .FusedRMSNorm {
+            x, scale, eps, rows, width,
+            sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out,
+            full, write_inv_rms, write_norm,
+        } => {
+            if !full && !write_inv_rms && !write_norm
+                && rows * width >= PARALLEL_ELEMWISE_THRESHOLD && rows >= 4
+            {
+                let y_out = take_buf_s(mut vals, steps, out)?
+                let xd = value_at_slot(vals, x)?.data()
+                let sd = value_at_slot(vals, scale)?.data()
+                let ev = value_at_slot(vals, eps)?.data()[0]
+                let r_chunk = par_chunk_count(rows, w)
+                std.tasks.par_for_chunks_mut(mut y_out.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                    let r0 = ci * r_chunk
+                    let rc = d.len() / width
+                    let di: [f32; 1] = [0.0]
+                    let dn: [f32; 1] = [0.0]
+                    rmsnorm_fused_train(
+                        xd[r0 * width..(r0 + rc) * width], sd, ev, rc, width,
+                        mut di, false, mut dn, false, mut d,
+                    )
+                }
+                vals[out] = .Some(move y_out)
+            } else {
+                exec_fused_rmsnorm_s(
+                    mut vals, steps, x, scale, eps, rows, width,
+                    sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out,
+                    full, write_inv_rms, write_norm,
+                )?
+            }
+            true
+        }
+        .FusedSwiGLU { gate, up, silu_out, out, write_silu } => {
+            if !write_silu && shape_numel(steps[out].shape) >= PARALLEL_HEAVY_THRESHOLD {
+                let dst = take_buf_s(mut vals, steps, out)?
+                let gd = value_at_slot(vals, gate)?.data()
+                let ud = value_at_slot(vals, up)?.data()
+                let clen = parallel_chunk_len(dst.values.len(), w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    let hi = lo + d.len()
+                    let dummy: [f32; 1] = [0.0]
+                    swiglu_fused(gd[lo..hi], ud[lo..hi], mut dummy, false, mut d)
+                }
+                vals[out] = .Some(move dst)
+            } else {
+                exec_fused_swiglu_s(mut vals, steps, gate, up, silu_out, out, write_silu)?
+            }
+            true
+        }
+        .FusedBiasRelu2D { a, b, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let ad = value_at_slot(vals, a)?.data()
+            let bd = value_at_slot(vals, b)?.data()
+            if rows * width >= PARALLEL_ELEMWISE_THRESHOLD && rows >= 2 {
+                let r_chunk = par_chunk_count(rows, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                    let r0 = ci * r_chunk
+                    let rc = d.len() / width
+                    bias_relu_2d_fused(ad[r0 * width..(r0 + rc) * width], bd, rc, width, mut d)
+                }
+            } else {
+                bias_relu_2d_fused(ad, bd, rows, width, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedReluBackward { dy, x, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let xd = value_at_slot(vals, x)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    let hi = lo + d.len()
+                    relu_backward_fused(dyd[lo..hi], xd[lo..hi], mut d)
+                }
+            } else {
+                relu_backward_fused(dyd, xd, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedSiluBackward { dy, x, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let xd = value_at_slot(vals, x)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_HEAVY_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    let hi = lo + d.len()
+                    silu_backward_fused(dyd[lo..hi], xd[lo..hi], mut d)
+                }
+            } else {
+                silu_backward_fused(dyd, xd, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedGeluBackward { dy, x, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let xd = value_at_slot(vals, x)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_HEAVY_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    let hi = lo + d.len()
+                    gelu_backward_fused(dyd[lo..hi], xd[lo..hi], mut d)
+                }
+            } else {
+                gelu_backward_fused(dyd, xd, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedTanhBackward { dy, y, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let yd = value_at_slot(vals, y)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    let hi = lo + d.len()
+                    tanh_backward_fused(dyd[lo..hi], yd[lo..hi], mut d)
+                }
+            } else {
+                tanh_backward_fused(dyd, yd, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedSigmoidBackward { dy, y, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let yd = value_at_slot(vals, y)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    let hi = lo + d.len()
+                    sigmoid_backward_fused(dyd[lo..hi], yd[lo..hi], mut d)
+                }
+            } else {
+                sigmoid_backward_fused(dyd, yd, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedRsqrtBackward { dy, y, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let yd = value_at_slot(vals, y)?.data()
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    let hi = lo + d.len()
+                    rsqrt_backward_fused(dyd[lo..hi], yd[lo..hi], mut d)
+                }
+            } else {
+                rsqrt_backward_fused(dyd, yd, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedSoftmaxBackward { dy, probs, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let pd = value_at_slot(vals, probs)?.data()
+            if rows * width >= PARALLEL_HEAVY_THRESHOLD && rows >= 4 {
+                let r_chunk = par_chunk_count(rows, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                    let r0 = ci * r_chunk
+                    let rc = d.len() / width
+                    let s0 = r0 * width
+                    let s1 = (r0 + rc) * width
+                    softmax_backward_fused(dyd[s0..s1], pd[s0..s1], rc, width, mut d)
+                }
+            } else {
+                softmax_backward_fused(dyd, pd, rows, width, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedLogSoftmaxBackward { dy, logs, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let dyd = value_at_slot(vals, dy)?.data()
+            let ld = value_at_slot(vals, logs)?.data()
+            if rows * width >= PARALLEL_HEAVY_THRESHOLD && rows >= 4 {
+                let r_chunk = par_chunk_count(rows, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), r_chunk * width) { ci, mut d =>
+                    let r0 = ci * r_chunk
+                    let rc = d.len() / width
+                    let s0 = r0 * width
+                    let s1 = (r0 + rc) * width
+                    log_softmax_backward_fused(dyd[s0..s1], ld[s0..s1], rc, width, mut d)
+                }
+            } else {
+                log_softmax_backward_fused(dyd, ld, rows, width, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedRoPE { x, cos, sin, outer, seq_len, half, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let xd = value_at_slot(vals, x)?.data()
+            let cd = value_at_slot(vals, cos)?.data()
+            let sd = value_at_slot(vals, sin)?.data()
+            let plane = seq_len * (half * 2)
+            if outer >= 2 && outer * plane >= PARALLEL_HEAVY_THRESHOLD {
+                let o_chunk = par_chunk_count(outer, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), o_chunk * plane) { ci, mut d =>
+                    let o0 = ci * o_chunk
+                    let oc = d.len() / plane
+                    rope_fused(xd[o0 * plane..(o0 + oc) * plane], cd, sd, oc, seq_len, half, mut d)
+                }
+            } else {
+                rope_fused(xd, cd, sd, outer, seq_len, half, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedGradClipValue { g: gs, lo, hi, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let gd = value_at_slot(vals, gs)?.data()
+            let lov = value_at_slot(vals, lo)?.data()[0]
+            let hiv = value_at_slot(vals, hi)?.data()[0]
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let s0 = ci * clen
+                    grad_clip_value_fused(gd[s0..s0 + d.len()], lov, hiv, mut d)
+                }
+            } else {
+                grad_clip_value_fused(gd, lov, hiv, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedMseForward { pred, target, res_out, loss_out } => {
+            exec_fused_mse_forward_s(mut vals, steps, pred, target, res_out, loss_out)?
+            true
+        }
+        .FusedSquareBackwardConst { x, scalar_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let xd = value_at_slot(vals, x)?.data()
+            let s = 2.0 * value_at_slot(vals, scalar_slot)?.data()[0]
+            let n = dst.values.len()
+            if n >= PARALLEL_ELEMWISE_THRESHOLD {
+                let clen = parallel_chunk_len(n, w)
+                std.tasks.par_for_chunks_mut(mut dst.values.view_of_mut(), clen) { ci, mut d =>
+                    let lo = ci * clen
+                    binary_scalar_right(xd[lo..lo + d.len()], s, .Mul, mut d)
+                }
+            } else {
+                binary_scalar_right(xd, s, .Mul, mut dst.values.view_of_mut())
+            }
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedAdamPowers { p1, b1, one, p1_out, c1_out, p2, b2, p2_out, c2_out } => {
+            exec_fused_adam_powers_s(
+                mut vals, steps, p1, b1, one, p1_out, c1_out, p2, b2, p2_out, c2_out,
+            )?
+        }
+        .FusedAdamStep {
+            grad, m_in, v_in, w_in, m_out, v_out, w_out,
+            a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd,
+        } => {
+            exec_fused_adam_step_s(
+                mut vals, steps, grad, m_in, v_in, w_in, m_out, v_out, w_out,
+                a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd,
+            )?
+        }
+        .FusedSgdStep { grad, m_in, w_in, m_out, w_out, beta, lr, has_mom } => {
+            exec_fused_sgd_step_s(
+                mut vals, steps, grad, m_in, w_in, m_out, w_out, beta, lr, has_mom,
+            )?
+        }
+        _ => exec_cold_instr_s(mut vals, steps, instr)?
+    }
+}
+
+priv fn run_plan_parallel(
+    mut g: Graph,
+    training: bool,
+) -> bool needs { std.tasks.Tasks } fails { Error } {
+    let count = g.steps.len()
+    if training {
+        if g.train_plan.compiled_count != count {
+            g.train_plan = compile_plan(g, count, true)?
+        }
+        if !g.train_plan.par_sched.built {
+            let sched = build_parallel_schedule(g, g.train_plan.instrs.view_of())
+            g.train_plan.par_sched = move sched
+        }
+    } else {
+        if g.forward_plan.compiled_count != count {
+            g.forward_plan = compile_plan(g, count, false)?
+        }
+        if !g.forward_plan.par_sched.built {
+            let sched = build_parallel_schedule(g, g.forward_plan.instrs.view_of())
+            g.forward_plan.par_sched = move sched
+        }
+    }
+
+    let w = std.num.max(std.tasks.Tasks.width(), 2)
+    let all_finite = true
+    let n_levels = if training {
+        g.train_plan.par_sched.levels.len()
+    } else {
+        g.forward_plan.par_sched.levels.len()
+    }
+    let items: Vec<ParallelWorkItem> = match move g.par_items.take() {
+        .Some(v) => move v
+        .None => []
+    }
+
+    let run_outcome = try {
+        for li in 0..n_levels {
+            let lvl = if training {
+                g.train_plan.par_sched.levels[li]
+            } else {
+                g.forward_plan.par_sched.levels[li]
+            }
+
+            if lvl.par_len > 0 {
+                items.clear()
+                let prep_ok = try {
+                    for pi in 0..lvl.par_len {
+                        let idx = if training {
+                            g.train_plan.par_sched.par_instrs[lvl.par_start + pi]
+                        } else {
+                            g.forward_plan.par_sched.par_instrs[lvl.par_start + pi]
+                        }
+                        let instr = if training {
+                            g.train_plan.instrs[idx]
+                        } else {
+                            g.forward_plan.instrs[idx]
+                        }
+                        let (o0, o1, o2, oc) = instr_interop_outputs(instr)
+                        let b0 = take_buf(mut g, o0)?
+                        let b1: Tensor = if oc >= 2 {
+                            take_buf(mut g, o1)?
+                        } else {
+                            Tensor { dims: [], values: [] }
+                        }
+                        let b2: Tensor = if oc >= 3 {
+                            take_buf(mut g, o2)?
+                        } else {
+                            Tensor { dims: [], values: [] }
+                        }
+                        items.push(ParallelWorkItem {
+                            instr_idx: idx,
+                            out_count: oc,
+                            out0: o0,
+                            out1: o1,
+                            out2: o2,
+                            buf0: move b0,
+                            buf1: move b1,
+                            buf2: move b2,
+                            all_finite: true,
+                            err: .None,
+                        })
+                    }
+                }
+                if prep_ok is .Err(e) {
+                    while !items.is_empty() {
+                        let .Ok(it) = try { items.pop()? } else { break }
+                        if it.out_count >= 1 { g.values[it.out0] = .Some(move it.buf0) }
+                        if it.out_count >= 2 { g.values[it.out1] = .Some(move it.buf1) }
+                        if it.out_count >= 3 { g.values[it.out2] = .Some(move it.buf2) }
+                    }
+                    fail e
+                }
+
+                let steps_view = g.steps.view_of()
+                let vals_view = g.values.view_of()
+                let instrs_view = if training {
+                    g.train_plan.instrs.view_of()
+                } else {
+                    g.forward_plan.instrs.view_of()
+                }
+                std.tasks.par_for_chunks_mut(mut items.view_of_mut(), 1) { _, mut chunk =>
+                    let idx = chunk[0].instr_idx
+                    let outcome = try exec_work_item_direct(
+                        instrs_view[idx], steps_view, vals_view, mut chunk[0],
+                    )
+                    if outcome is .Err(e) { chunk[0].err = .Some(e) }
+                }
+
+                let first_err: Option<Error> = .None
+                for it in items {
+                    if !it.all_finite { all_finite = false }
+                    if first_err.is_none() && it.err is .Some(e) { first_err = .Some(e) }
+                }
+                while !items.is_empty() {
+                    let .Ok(it) = try { items.pop()? } else { break }
+                    if it.out_count >= 1 { g.values[it.out0] = .Some(move it.buf0) }
+                    if it.out_count >= 2 { g.values[it.out1] = .Some(move it.buf1) }
+                    if it.out_count >= 3 { g.values[it.out2] = .Some(move it.buf2) }
+                }
+                if first_err is .Some(e) { fail e }
+            }
+
+            for si in 0..lvl.seq_len {
+                let idx = if training {
+                    g.train_plan.par_sched.seq_instrs[lvl.seq_start + si]
+                } else {
+                    g.forward_plan.par_sched.seq_instrs[lvl.seq_start + si]
+                }
+                let instr = if training {
+                    g.train_plan.instrs[idx]
+                } else {
+                    g.forward_plan.instrs[idx]
+                }
+                if instr is .Extended { step_slot } {
+                    provide { blas.Ref, DenseGemm } {
+                        exec_extended_step(mut g, step_slot)?
+                    }
+                } else {
+                    let steps_view = g.steps.view_of()
+                    if !exec_instr_parallel_s(instr, steps_view, mut g.values.view_of_mut(), w)? {
+                        all_finite = false
+                    }
+                }
+            }
+        }
+    }
+    g.par_items = .Some(move items)
+    run_outcome?
+    all_finite
+}
+
+/// Evaluates `g` using cached levelized parallel DAG scheduling over the compiled fused
+/// `CpuPlan` together with adaptive parallel GEMM, BMM, and SIMD kernel execution.
 pub fn Graph.forward_parallel(mut g: Graph) needs { std.tasks.Tasks } fails { Error } {
     let count = g.steps.len()
     g.ready = 0
-    let levels = build_dag_levels(g.steps)
-    for level in levels {
-        if level.is_empty() { continue }
-        if level.len() == 1 {
-            let slot = level[0]
-            let dst = take_buf(mut g, slot)?
-            let outcome = try execute_step_parallel_op(g.steps[slot], g.values, mut dst)
-            g.values[slot] = .Some(move dst)
-            outcome?
-            continue
-        }
-        // Multiple independent ops at this DAG level: extract destination buffers,
-        // run all ops concurrently with read-only access to prior levels, then restore.
-        let items: Vec<ParallelWorkItem> = Vec.with_capacity(level.len())
-        for slot in level {
-            let dst = take_buf(mut g, slot)?
-            items.push(ParallelWorkItem { slot, buf: move dst, err: .None })
-        }
-        let steps_view = g.steps.view_of()
-        let vals_view = g.values.view_of()
-        std.tasks.par_for_chunks_mut(mut items.view_of_mut(), 1) { _, mut chunk =>
-            let s = steps_view[chunk[0].slot]
-            let outcome = try execute_step_parallel_op(s, vals_view, mut chunk[0].buf)
-            if outcome is .Err(e) { chunk[0].err = .Some(e) }
-        }
-        let first_err: Option<Error> = .None
-        for item in move items {
-            g.values[item.slot] = .Some(move item.buf)
-            if first_err.is_none() && item.err is .Some(e) { first_err = .Some(e) }
-        }
-        if first_err is .Some(e) { fail e }
-    }
+    let _ = run_plan_parallel(mut g, false)?
     g.ready = count
 }
 
-/// Executes one training step in parallel across independent ops and matrix/elementwise chunks,
+/// Executes one fused training step in parallel across independent ops and matrix/kernel chunks,
 /// preserving `Graph.train_step`'s atomic non-finite rollback guarantee.
 pub fn Graph.train_step_parallel(mut g: Graph) -> f32 needs { std.tasks.Tasks } fails { Error } {
     let loss = g.objective()?
-    g.forward_parallel()?
+    let all_updates_finite = run_plan_parallel(mut g, true)?
     let value = value_at(g.values, loss)?.item()?
-    if !value.is_finite() {
+    if !value.is_finite() || !all_updates_finite {
         g.ready = 0
         fail .NonFinite
     }
-    for update in g.updates {
-        if !all_finite_simd(value_at(g.values, update.source)?.data()) {
+    for slot in g.train_plan.unchecked_updates {
+        if !all_finite_simd(value_at_slot(g.values, slot)?.data()) {
             g.ready = 0
             fail .NonFinite
         }
@@ -1507,7 +3511,44 @@ pub fn Graph.train_step_parallel(mut g: Graph) -> f32 needs { std.tasks.Tasks } 
     value
 }
 
-// --- Collective reductions ---
+// --- Collective reductions (AVX2 f64-accumulated SIMD) ---
+
+@inline(never)
+@overflow(wrap)
+priv fn allreduce_into_slice(shards: [Tensor], mean: bool, mut out: [f32]) {
+    let n = out.len()
+    let ns = shards.len()
+    assert n <= MAX_SIMD_LEN && ns > 0
+    let inv = if mean { 1.0 / ns.to_f64() } else { 1.0 }
+    let inv4 = std.simd.f64x4.splat(inv)
+    let z4 = std.simd.f64x4.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let j = q * 8
+        let lo = z4
+        let hi = z4
+        for s in 0..ns {
+            let v = std.simd.f32x8.load_slice(shards[s].values, j)
+            accum_f32x8_as_f64x4(v, mut lo, mut hi)
+        }
+        if mean {
+            lo = lo * inv4
+            hi = hi * inv4
+        }
+        let a = lo.to_array()
+        let b = hi.to_array()
+        let packed = std.simd.f32x8.from_array([
+            a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+            b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(packed, mut out, j)
+    }
+    for j in v8 * 8..n {
+        let acc: f64 = 0.0
+        for s in 0..ns { acc += shards[s].values[j].to_f64() }
+        out[j] = if mean { (acc * inv).to_f32() } else { acc.to_f32() }
+    }
+}
 
 priv fn allreduce_impl(shards: [Tensor], mean: bool) -> Tensor fails { Error } {
     if shards.is_empty() { fail .IncompatibleShapes }
@@ -1519,14 +3560,8 @@ priv fn allreduce_impl(shards: [Tensor], mean: bool) -> Tensor fails { Error } {
     if shards.len() == 1 {
         return Tensor { dims: shape.to_vec(), values: shards[0].data().to_vec() }
     }
-    let inv = if mean { 1.0 / shards.len().to_f64() } else { 1.0 }
-    let out: Vec<f32> = Vec.with_capacity(n)
-    for j in 0..n {
-        let acc: f64 = 0.0
-        for s in 0..shards.len() { acc += shards[s].values[j].to_f64() }
-        let val = if mean { acc * inv } else { acc }
-        out.push(val.to_f32())
-    }
+    let out = Vec.filled(n, 0.0f32)
+    allreduce_into_slice(shards, mean, mut out.view_of_mut())
     Tensor { dims: shape.to_vec(), values: out }
 }
 
@@ -1557,7 +3592,6 @@ priv struct CpuReplica {
     priv param_nodes: Vec<Node>
     priv grad_nodes: Vec<Node>
     priv last_loss: f32
-    priv last_grads: Vec<Tensor>
     priv last_err: Option<Error>
 }
 
@@ -1597,7 +3631,6 @@ priv fn build_replica(
         param_nodes,
         grad_nodes,
         last_loss: 0.0,
-        last_grads: [],
         last_err: .None,
     }
 }
@@ -1616,7 +3649,6 @@ pub fn DataParallelCpu.new(
         replicas.push(build_replica(builder)?)
     }
 
-    // Verify all replicas share identical parameter layouts and sync initial weights from replica 0.
     let ref_count = replicas[0].param_nodes.len()
     let ref_params: Vec<Tensor> = Vec.with_capacity(ref_count)
     for p in replicas[0].param_nodes {
@@ -1635,8 +3667,6 @@ pub fn DataParallelCpu.new(
         }
     }
 
-    // Build a lightweight surrogate-loss optimizer graph (`sum_i <w_i, g_i>`) so `dL/dw_i == g_i`
-    // and every `Optimizer` variant uses `Graph.minimize` / `Graph.train_step` natively.
     let opt_graph = Graph.new()
     let opt_params: Vec<Node> = Vec.with_capacity(ref_count)
     let opt_grads: Vec<Node> = Vec.with_capacity(ref_count)
@@ -1676,44 +3706,77 @@ pub fn DataParallelCpu.parameters(dp: DataParallelCpu) -> Vec<Tensor> fails { Er
     out
 }
 
+priv fn assign_f32_in_place(mut g: Graph, node: Node, src: Tensor) fails { Error } {
+    let step = g.step(node)?
+    if !(step.op is .Leaf(.Input) | .Leaf(.Data) | .Leaf(.Parameter)) { fail .ReadOnly }
+    if !src.shape().eq(step.shape) { fail .IncompatibleShapes }
+    if step.dtype != .F32 {
+        g.assign(node, src.clone())?
+        return
+    }
+    let dst = take_buf(mut g, node.slot)?
+    let _ = std.slice.copy_from(mut dst.values.view_of_mut(), src.data())
+    g.values[node.slot] = .Some(move dst)
+    g.ready = 0
+}
+
 priv fn run_one_replica(mut rep: CpuReplica, x: Tensor, y: Tensor) fails { Error } {
-    rep.graph.assign(rep.spec.input, Tensor { dims: x.dims.clone(), values: x.values.clone() })?
-    rep.graph.assign(rep.spec.target, Tensor { dims: y.dims.clone(), values: y.values.clone() })?
+    assign_f32_in_place(mut rep.graph, rep.spec.input, x)?
+    assign_f32_in_place(mut rep.graph, rep.spec.target, y)?
     rep.graph.forward()?
     let loss_val = rep.graph.read(rep.spec.loss)?.item()?
     if !loss_val.is_finite() { fail .NonFinite }
     rep.last_loss = loss_val
-    rep.last_grads.clear()
     for gn in rep.grad_nodes {
         let gt = rep.graph.read(gn)?
         if !all_finite_simd(gt.data()) { fail .NonFinite }
-        rep.last_grads.push(Tensor { dims: gt.dims.clone(), values: gt.values.clone() })
     }
 }
 
-priv fn apply_data_parallel_update(
-    mut dp: DataParallelCpu,
-    avg_grads: [Tensor],
+@inline(never)
+@overflow(wrap)
+priv fn average_replica_grad_into(
+    replicas: [CpuReplica],
+    pi: u64,
+    mut dst: [f32],
 ) fails { Error } {
-    let n_params = avg_grads.len()
-    for pi in 0..n_params {
-        let g = avg_grads[pi]
-        dp.opt_graph.assign(
-            dp.opt_grads[pi],
-            Tensor { dims: g.dims.clone(), values: g.values.clone() },
-        )?
+    let n = dst.len()
+    let n_rep = replicas.len()
+    assert n <= MAX_SIMD_LEN && n_rep > 0
+    if n_rep == 1 {
+        let g0 = value_at(replicas[0].graph.values, replicas[0].grad_nodes[pi])?.data()
+        let _ = std.slice.copy_from(mut dst, g0[0..n])
+        return
     }
-    let _ = dp.opt_graph.train_step()?
-    // Broadcast updated parameters from opt_graph to every replica.
-    for pi in 0..n_params {
-        let updated = dp.opt_graph.read(dp.opt_params[pi])?
-        for r in 0..dp.replicas.len() {
-            let pnode = dp.replicas[r].param_nodes[pi]
-            dp.replicas[r].graph.assign(
-                pnode,
-                Tensor { dims: updated.dims.clone(), values: updated.values.clone() },
-            )?
+    let inv = 1.0 / n_rep.to_f64()
+    let inv4 = std.simd.f64x4.splat(inv)
+    let z4 = std.simd.f64x4.splat(0.0)
+    let v8 = n / 8
+    for q in 0..v8 {
+        let j = q * 8
+        let lo = z4
+        let hi = z4
+        for r in 0..n_rep {
+            let gd = value_at(replicas[r].graph.values, replicas[r].grad_nodes[pi])?.data()
+            accum_f32x8_as_f64x4(std.simd.f32x8.load_slice(gd, j), mut lo, mut hi)
         }
+        lo = lo * inv4
+        hi = hi * inv4
+        let a = lo.to_array()
+        let b = hi.to_array()
+        let packed = std.simd.f32x8.from_array([
+            a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+            b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(packed, mut dst, j)
+    }
+    for j in v8 * 8..n {
+        let acc: f64 = 0.0
+        for r in 0..n_rep {
+            let gd = value_at(replicas[r].graph.values, replicas[r].grad_nodes[pi])?.data()
+            acc += gd[j].to_f64()
+        }
+        dst[j] = (acc * inv).to_f32()
     }
 }
 
@@ -1740,23 +3803,32 @@ pub fn DataParallelCpu.step_shards(
         if dp.replicas[r].last_err is .Some(e) { fail e }
     }
 
-    let n_params = dp.replicas[0].param_nodes.len()
-    let avg_grads: Vec<Tensor> = Vec.with_capacity(n_params)
-    for pi in 0..n_params {
-        let shards: Vec<Tensor> = Vec.with_capacity(n_rep)
-        for r in 0..n_rep {
-            let g = dp.replicas[r].last_grads[pi]
-            shards.push(Tensor { dims: g.dims.clone(), values: g.values.clone() })
-        }
-        avg_grads.push(allreduce_mean(shards)?)
-    }
-
     let total_loss: f64 = 0.0
     for r in 0..n_rep { total_loss += dp.replicas[r].last_loss.to_f64() }
     let mean_loss = (total_loss / n_rep.to_f64()).to_f32()
     if !mean_loss.is_finite() { fail .NonFinite }
 
-    apply_data_parallel_update(mut dp, avg_grads)?
+    // Average replica gradients directly into `opt_graph`'s gradient leaf buffers in-place.
+    let n_params = dp.opt_grads.len()
+    for pi in 0..n_params {
+        let gnode = dp.opt_grads[pi]
+        let dst = take_buf(mut dp.opt_graph, gnode.slot)?
+        let outcome = try average_replica_grad_into(dp.replicas, pi, mut dst.values.view_of_mut())
+        dp.opt_graph.values[gnode.slot] = .Some(move dst)
+        outcome?
+    }
+    dp.opt_graph.ready = 0
+
+    let _ = dp.opt_graph.train_step()?
+
+    // Broadcast updated parameters from opt_graph into every replica in-place (zero clones).
+    for pi in 0..n_params {
+        let updated = dp.opt_graph.read(dp.opt_params[pi])?
+        for r in 0..n_rep {
+            let pnode = dp.replicas[r].param_nodes[pi]
+            assign_f32_in_place(mut dp.replicas[r].graph, pnode, updated)?
+        }
+    }
     mean_loss
 }
 

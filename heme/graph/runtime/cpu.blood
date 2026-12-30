@@ -1,4 +1,4 @@
-/// Lazy-allocating CPU graph evaluator, plan execution runtime, and unfused prefix fallback.
+/// Lazy-allocating CPU graph evaluator, direct low-overhead plan runtime, and unfused fallback.
 namespace heme
 
 // --- Public evaluation entry points ---
@@ -6,9 +6,13 @@ namespace heme
 /// Evaluates every recorded expression, including any requested derivatives.
 /// Run again after replacing an input or parameter. The graph never grows here.
 pub fn Graph.forward(mut g: Graph) fails { Error } {
-    provide { blas.Ref, DenseGemm } {
-        g.forward_with()?
+    let count = g.steps.len()
+    if g.forward_plan.compiled_count != count {
+        g.forward_plan = compile_plan(g, count, false)?
     }
+    g.ready = 0
+    let _ = run_plan_direct(mut g, false, g.forward_plan.instrs.len())?
+    g.ready = count
 }
 
 /// Evaluates every recorded expression using a caller-supplied `blas.Blas` provider.
@@ -18,7 +22,7 @@ pub fn Graph.forward_with(mut g: Graph) needs { blas.Blas } fails { Error } {
         g.forward_plan = compile_plan(g, count, false)?
     }
     g.ready = 0
-    let _ = run_plan(mut g, false, g.forward_plan.instrs.len())?
+    let _ = run_plan_blas(mut g, false, g.forward_plan.instrs.len())?
     g.ready = count
 }
 
@@ -28,32 +32,31 @@ pub fn Graph.forward_to(mut g: Graph, output: Node) fails { Error } {
     let _ = g.step(output)?
     let target = output.slot
     let count = target + 1
-    provide { blas.Ref, DenseGemm } {
-        if count == g.steps.len() {
-            g.forward_with()?
+    if count == g.steps.len() {
+        g.forward()?
+        return
+    }
+    if g.forward_plan.compiled_count == g.steps.len() {
+        let limit = find_boundary(g.forward_plan.end_slots, target)
+        if limit > 0 {
+            g.ready = 0
+            let _ = run_plan_direct(mut g, false, limit)?
+            g.ready = count
             return
         }
-        if g.forward_plan.compiled_count == g.steps.len() {
-            // Find an exact instruction boundary ending at `target` (zero allocations).
-            let limit = find_boundary(g.forward_plan.end_slots, target)
-            if limit > 0 {
-                g.ready = 0
-                let _ = run_plan(mut g, false, limit)?
-                g.ready = count
-                return
-            }
-        }
+    }
+    provide { blas.Ref, DenseGemm } {
         evaluate_unfused(mut g, count)?
     }
 }
 
-priv fn evaluate_train(mut g: Graph) -> bool needs { blas.Blas } fails { Error } {
+priv fn evaluate_train(mut g: Graph) -> bool fails { Error } {
     let count = g.steps.len()
     if g.train_plan.compiled_count != count {
         g.train_plan = compile_plan(g, count, true)?
     }
     g.ready = 0
-    run_plan(mut g, true, g.train_plan.instrs.len())?
+    run_plan_direct(mut g, true, g.train_plan.instrs.len())?
 }
 
 priv fn find_boundary(end_slots: [u64], target: u64) -> u64 {
@@ -65,7 +68,117 @@ priv fn find_boundary(end_slots: [u64], target: u64) -> u64 {
     0
 }
 
-// --- Plan execution runtime ---
+// --- Direct GEMM dispatch (bypasses blas.Blas effect layer on default CPU path) ---
+
+@inline(always)
+@overflow(wrap)
+priv fn sgemm_direct(
+    trans_a: blas.Transpose,
+    trans_b: blas.Transpose,
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+) {
+    if m == 0 || n == 0 { return }
+    if k == 0 {
+        std.slice.fill(mut c[0..m * n], 0.0)
+        return
+    }
+    if trans_a is .NoTrans && trans_b is .NoTrans {
+        if n >= 8 {
+            dense_product(a, b, mut c, m, n, k)
+            return
+        }
+        if n >= 4 {
+            narrow_product(a, b, mut c, m, n, k)
+            return
+        }
+        for i in 0..m {
+            let a_row = i * k
+            let c_row = i * n
+            for j in 0..n {
+                let acc: f32 = 0.0
+                for p in 0..k { acc += a[a_row + p] * b[p * n + j] }
+                c[c_row + j] = acc
+            }
+        }
+        return
+    }
+    if trans_a is .NoTrans && trans_b is .Trans {
+        if n >= 8 {
+            dense_product_nt(a, b, mut c, m, n, k)
+            return
+        }
+        for i in 0..m {
+            let a_row = i * k
+            let c_row = i * n
+            for j in 0..n {
+                let b_row = j * k
+                let acc: f32 = 0.0
+                for p in 0..k { acc += a[a_row + p] * b[b_row + p] }
+                c[c_row + j] = acc
+            }
+        }
+        return
+    }
+    if trans_a is .Trans && trans_b is .NoTrans {
+        if n >= 8 {
+            dense_product_tn(a, b, mut c, m, n, k)
+            return
+        }
+        for i in 0..m {
+            let c_row = i * n
+            for j in 0..n {
+                let acc: f32 = 0.0
+                for p in 0..k { acc += a[p * m + i] * b[p * n + j] }
+                c[c_row + j] = acc
+            }
+        }
+        return
+    }
+    for i in 0..m {
+        let c_row = i * n
+        for j in 0..n {
+            let b_row = j * k
+            let acc: f32 = 0.0
+            for p in 0..k { acc += a[p * m + i] * b[b_row + p] }
+            c[c_row + j] = acc
+        }
+    }
+}
+
+// Fast direct SIMD Silu fallback for standalone `.Unary(Silu)` when not fused into SwiGLU.
+@inline(never)
+@overflow(wrap)
+priv fn silu_unary_fast(x: [f32], mut out: [f32]) {
+    let n = out.len()
+    assert n <= MAX_SIMD_LEN && x.len() == n
+    let v16 = n / 16
+    for q in 0..v16 {
+        let i = q * 16
+        let x0 = std.simd.f32x8.load_slice(x, i)
+        let x1 = std.simd.f32x8.load_slice(x, i + 8)
+        std.simd.f32x8.store_slice(x0 * sigmoid_f32x8(x0), mut out, i)
+        std.simd.f32x8.store_slice(x1 * sigmoid_f32x8(x1), mut out, i + 8)
+    }
+    let v8 = n / 8
+    for q in v16 * 2..v8 {
+        let i = q * 8
+        let xv = std.simd.f32x8.load_slice(x, i)
+        std.simd.f32x8.store_slice(xv * sigmoid_f32x8(xv), mut out, i)
+    }
+    for i in v8 * 8..n {
+        let v = x[i]
+        let z = (-v.abs()).exp()
+        let s = if v >= 0.0 { 1.0 / (1.0 + z) } else { z / (1.0 + z) }
+        out[i] = v * s
+    }
+}
+
+// --- Slot buffer helpers (slice-based to hoist COW checks out of hot dispatch loop) ---
 
 @inline(always)
 priv fn value_at_slot(values: [Option<Tensor>], slot: u64) -> view Tensor from { values } fails { Error } {
@@ -78,11 +191,24 @@ priv fn alloc_buf(g: Graph, slot: u64) -> Tensor fails { Error } {
     Tensor.zeros(g.steps[slot].shape)?
 }
 
+@inline(never)
+priv fn alloc_buf_step(steps: [Step], slot: u64) -> Tensor fails { Error } {
+    Tensor.zeros(steps[slot].shape)?
+}
+
 @inline(always)
 priv fn take_buf(mut g: Graph, slot: u64) -> Tensor fails { Error } {
     match move g.values[slot].take() {
         .Some(t) => move t
         .None => alloc_buf(g, slot)?
+    }
+}
+
+@inline(always)
+priv fn take_buf_s(mut vals: [Option<Tensor>], steps: [Step], slot: u64) -> Tensor fails { Error } {
+    match move vals[slot].take() {
+        .Some(t) => move t
+        .None => alloc_buf_step(steps, slot)?
     }
 }
 
@@ -105,9 +231,72 @@ priv fn call_sgemm(
     }
 }
 
+// --- Out-of-line instruction executors (keeps run_plan_direct compact & L1I-resident) ---
+
 @inline(never)
-priv fn exec_matmul_2d(
-    mut g: Graph,
+priv fn exec_matmul_2d_direct(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
+    a: u64,
+    b: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    trans_a: blas.Transpose,
+    trans_b: blas.Transpose,
+    out: u64,
+) fails { Error } {
+    let dst = take_buf_s(mut vals, steps, out)?
+    let outcome = try {
+        sgemm_direct(
+            trans_a, trans_b, m, n, k,
+            value_at_slot(vals, a)?.data()[0..m * k],
+            value_at_slot(vals, b)?.data()[0..k * n],
+            mut dst.values.slice_mut(0, m * n),
+        )
+    }
+    vals[out] = .Some(move dst)
+    outcome?
+}
+
+@inline(never)
+priv fn exec_matmul_contig_batch_direct(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
+    a: u64,
+    b: u64,
+    batches: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    trans_a: blas.Transpose,
+    trans_b: blas.Transpose,
+    out: u64,
+) fails { Error } {
+    let dst = take_buf_s(mut vals, steps, out)?
+    let mk = m * k
+    let kn = k * n
+    let mn = m * n
+    let outcome = try {
+        let ad = value_at_slot(vals, a)?.data()
+        let bd = value_at_slot(vals, b)?.data()
+        for bi in 0..batches {
+            sgemm_direct(
+                trans_a, trans_b, m, n, k,
+                ad[bi * mk..(bi + 1) * mk],
+                bd[bi * kn..(bi + 1) * kn],
+                mut dst.values.slice_mut(bi * mn, (bi + 1) * mn),
+            )
+        }
+    }
+    vals[out] = .Some(move dst)
+    outcome?
+}
+
+@inline(never)
+priv fn exec_matmul_2d_blas(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     a: u64,
     b: u64,
     m: u64,
@@ -117,25 +306,63 @@ priv fn exec_matmul_2d(
     trans_b: blas.Transpose,
     out: u64,
 ) needs { blas.Blas } fails { Error } {
-    let dst = take_buf(mut g, out)?
+    let dst = take_buf_s(mut vals, steps, out)?
     let lda = if trans_a is .NoTrans { k } else { m }
     let ldb = if trans_b is .NoTrans { n } else { k }
     let outcome = try {
         let block = dst.values.slice_mut(0, m * n)
         call_sgemm(
             trans_a, trans_b, m, n, k,
-            value_at_slot(g.values, a)?.data()[0..m * k], lda,
-            value_at_slot(g.values, b)?.data()[0..k * n], ldb,
+            value_at_slot(vals, a)?.data()[0..m * k], lda,
+            value_at_slot(vals, b)?.data()[0..k * n], ldb,
             mut block, n,
         )?
     }
-    g.values[out] = .Some(move dst)
+    vals[out] = .Some(move dst)
     outcome?
 }
 
 @inline(never)
-priv fn exec_matmul_2d_bias(
-    mut g: Graph,
+priv fn exec_matmul_contig_batch_blas(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
+    a: u64,
+    b: u64,
+    batches: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    trans_a: blas.Transpose,
+    trans_b: blas.Transpose,
+    out: u64,
+) needs { blas.Blas } fails { Error } {
+    let dst = take_buf_s(mut vals, steps, out)?
+    let lda = if trans_a is .NoTrans { k } else { m }
+    let ldb = if trans_b is .NoTrans { n } else { k }
+    let mk = m * k
+    let kn = k * n
+    let mn = m * n
+    let outcome = try {
+        let ad = value_at_slot(vals, a)?.data()
+        let bd = value_at_slot(vals, b)?.data()
+        for bi in 0..batches {
+            let block = dst.values.slice_mut(bi * mn, (bi + 1) * mn)
+            call_sgemm(
+                trans_a, trans_b, m, n, k,
+                ad[bi * mk..(bi + 1) * mk], lda,
+                bd[bi * kn..(bi + 1) * kn], ldb,
+                mut block, n,
+            )?
+        }
+    }
+    vals[out] = .Some(move dst)
+    outcome?
+}
+
+@inline(never)
+priv fn exec_matmul_2d_bias_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     a: u64,
     b: u64,
     bias: u64,
@@ -145,118 +372,102 @@ priv fn exec_matmul_2d_bias(
     relu: bool,
     out: u64,
 ) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    dense_product_bias(
-        value_at_slot(g.values, a)?.data(),
-        value_at_slot(g.values, b)?.data(),
-        value_at_slot(g.values, bias)?.data(),
-        relu,
-        mut dst.values.view_of_mut(),
-        m, n, k,
-    )
-    g.values[out] = .Some(move dst)
-}
-
-@inline(never)
-priv fn exec_matmul_contig_batch(
-    mut g: Graph,
-    a: u64,
-    b: u64,
-    batches: u64,
-    m: u64,
-    n: u64,
-    k: u64,
-    out: u64,
-) needs { blas.Blas } fails { Error } {
-    let dst = take_buf(mut g, out)?
-    let mk = m * k
-    let kn = k * n
-    let mn = m * n
+    let dst = take_buf_s(mut vals, steps, out)?
     let outcome = try {
-        let ad = value_at_slot(g.values, a)?.data()
-        let bd = value_at_slot(g.values, b)?.data()
-        for bi in 0..batches {
-            let block = dst.values.slice_mut(bi * mn, (bi + 1) * mn)
-            call_sgemm(
-                .NoTrans, .NoTrans, m, n, k,
-                ad[bi * mk..(bi + 1) * mk], k,
-                bd[bi * kn..(bi + 1) * kn], n,
-                mut block, n,
-            )?
-        }
+        dense_product_bias(
+            value_at_slot(vals, a)?.data(),
+            value_at_slot(vals, b)?.data(),
+            value_at_slot(vals, bias)?.data(),
+            relu,
+            mut dst.values.view_of_mut(),
+            m, n, k,
+        )
     }
-    g.values[out] = .Some(move dst)
+    vals[out] = .Some(move dst)
     outcome?
 }
 
 @inline(never)
-priv fn exec_matmul_general(
-    mut g: Graph,
+priv fn exec_matmul_2d_bias_full_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     a: u64,
     b: u64,
+    bias: u64,
     m: u64,
     n: u64,
     k: u64,
-    step_slot: u64,
-    out: u64,
-) needs { blas.Blas } fails { Error } {
-    let dst = take_buf(mut g, out)?
+    mm_out: u64,
+    copy_out: u64,
+    has_copy: bool,
+    bias_out: u64,
+) fails { Error } {
+    let dst_mm = take_buf_s(mut vals, steps, mm_out)?
+    let dst_bias = take_buf_s(mut vals, steps, bias_out)?
     let outcome = try {
-        let st = g.steps[step_slot]
-        let rank = st.shape.len()
-        let batch = st.shape.view_of()[0..rank - 2]
-        matmul_into(
-            value_at_slot(g.values, a)?.data(),
-            value_at_slot(g.values, b)?.data(),
-            m, n, k, batch, st.left_strides, st.right_strides,
-            mut dst.values,
-        )?
+        dense_product_bias_both(
+            value_at_slot(vals, a)?.data(),
+            value_at_slot(vals, b)?.data(),
+            value_at_slot(vals, bias)?.data(),
+            mut dst_mm.values.view_of_mut(),
+            mut dst_bias.values.view_of_mut(),
+            m, n, k,
+        )
     }
-    g.values[out] = .Some(move dst)
+    if has_copy && outcome.is_ok() {
+        let dst_cp = take_buf_s(mut vals, steps, copy_out)?
+        let _ = std.slice.copy_from(mut dst_cp.values.view_of_mut(), dst_mm.values.view_of())
+        vals[copy_out] = .Some(move dst_cp)
+    }
+    vals[mm_out] = .Some(move dst_mm)
+    vals[bias_out] = .Some(move dst_bias)
     outcome?
 }
 
 @inline(never)
-priv fn exec_copy(mut g: Graph, a: u64, out: u64) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    let _ = std.slice.copy_from(
-        mut dst.values.view_of_mut(),
-        value_at_slot(g.values, a)?.data(),
-    )
-    g.values[out] = .Some(move dst)
-}
-
-@inline(never)
-priv fn exec_fill(mut g: Graph, a: u64, out: u64) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    std.slice.fill(mut dst.values.view_of_mut(), value_at_slot(g.values, a)?.data()[0])
-    g.values[out] = .Some(move dst)
-}
-
-@inline(never)
-priv fn exec_fused_softmax(
-    mut g: Graph,
+priv fn exec_fused_softmax_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     a: u64,
     rows: u64,
     width: u64,
     log_out: u64,
     prob_out: u64,
+    write_log: bool,
 ) fails { Error } {
-    let pout = take_buf(mut g, prob_out)?
-    let lout = take_buf(mut g, log_out)?
-    softmax_contiguous_fused(
-        value_at_slot(g.values, a)?.data(),
-        rows, width,
-        mut lout.values.view_of_mut(), true,
-        mut pout.values.view_of_mut(), true,
-    )
-    g.values[log_out] = .Some(move lout)
-    g.values[prob_out] = .Some(move pout)
+    let pout = take_buf_s(mut vals, steps, prob_out)?
+    if write_log {
+        let lout = take_buf_s(mut vals, steps, log_out)?
+        let outcome = try {
+            softmax_fused_fast(
+                value_at_slot(vals, a)?.data(),
+                rows, width,
+                mut lout.values.view_of_mut(), true,
+                mut pout.values.view_of_mut(), true,
+            )
+        }
+        vals[log_out] = .Some(move lout)
+        vals[prob_out] = .Some(move pout)
+        outcome?
+    } else {
+        let dummy: [f32; 1] = [0.0]
+        let outcome = try {
+            softmax_fused_fast(
+                value_at_slot(vals, a)?.data(),
+                rows, width,
+                mut dummy, false,
+                mut pout.values.view_of_mut(), true,
+            )
+        }
+        vals[prob_out] = .Some(move pout)
+        outcome?
+    }
 }
 
 @inline(never)
-priv fn exec_fused_scale_mask_softmax(
-    mut g: Graph,
+priv fn exec_fused_scale_mask_softmax_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     scores: u64,
     scale: u64,
     mask: u64,
@@ -267,30 +478,67 @@ priv fn exec_fused_scale_mask_softmax(
     logits_out: u64,
     logs_out: u64,
     probs_out: u64,
+    full: bool,
+    write_logs: bool,
 ) fails { Error } {
-    let pout = take_buf(mut g, probs_out)?
-    let sout = take_buf(mut g, scaled_out)?
-    let lgt_out = take_buf(mut g, logits_out)?
-    let lout = take_buf(mut g, logs_out)?
-    scale_mask_softmax_fused(
-        value_at_slot(g.values, scores)?.data(),
-        value_at_slot(g.values, scale)?.data()[0],
-        value_at_slot(g.values, mask)?.data(),
-        batches, seq_rows, width,
-        mut sout.values.view_of_mut(),
-        mut lgt_out.values.view_of_mut(),
-        mut lout.values.view_of_mut(),
-        mut pout.values.view_of_mut(),
-    )
-    g.values[scaled_out] = .Some(move sout)
-    g.values[logits_out] = .Some(move lgt_out)
-    g.values[logs_out] = .Some(move lout)
-    g.values[probs_out] = .Some(move pout)
+    let pout = take_buf_s(mut vals, steps, probs_out)?
+    if full {
+        let sout = take_buf_s(mut vals, steps, scaled_out)?
+        let lgt_out = take_buf_s(mut vals, steps, logits_out)?
+        let lout = take_buf_s(mut vals, steps, logs_out)?
+        let outcome = try {
+            scale_mask_softmax_fused(
+                value_at_slot(vals, scores)?.data(),
+                value_at_slot(vals, scale)?.data()[0],
+                value_at_slot(vals, mask)?.data(),
+                batches, seq_rows, width,
+                mut sout.values.view_of_mut(),
+                mut lgt_out.values.view_of_mut(),
+                mut lout.values.view_of_mut(),
+                mut pout.values.view_of_mut(),
+            )
+        }
+        vals[scaled_out] = .Some(move sout)
+        vals[logits_out] = .Some(move lgt_out)
+        vals[logs_out] = .Some(move lout)
+        vals[probs_out] = .Some(move pout)
+        outcome?
+    } else if write_logs {
+        let lout = take_buf_s(mut vals, steps, logs_out)?
+        let outcome = try {
+            scale_mask_softmax_train(
+                value_at_slot(vals, scores)?.data(),
+                value_at_slot(vals, scale)?.data()[0],
+                value_at_slot(vals, mask)?.data(),
+                batches, seq_rows, width,
+                mut lout.values.view_of_mut(), true,
+                mut pout.values.view_of_mut(),
+            )
+        }
+        vals[logs_out] = .Some(move lout)
+        vals[probs_out] = .Some(move pout)
+        outcome?
+    } else {
+        let dummy: [f32; 1] = [0.0]
+        let outcome = try {
+            scale_mask_softmax_train(
+                value_at_slot(vals, scores)?.data(),
+                value_at_slot(vals, scale)?.data()[0],
+                value_at_slot(vals, mask)?.data(),
+                batches, seq_rows, width,
+                mut dummy, false,
+                mut pout.values.view_of_mut(),
+            )
+        }
+        vals[probs_out] = .Some(move pout)
+        outcome?
+    }
 }
 
 @inline(never)
-priv fn exec_fused_layernorm(
-    mut g: Graph,
+priv fn exec_fused_layernorm_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     x: u64,
     scale: u64,
     bias: u64,
@@ -306,66 +554,209 @@ priv fn exec_fused_layernorm(
     norm_out: u64,
     scaled_out: u64,
     out: u64,
+    full: bool,
+    write_centered: bool,
+    write_dev: bool,
+    write_norm: bool,
 ) fails { Error } {
-    let y_out = take_buf(mut g, out)?
-    let m_out = take_buf(mut g, mean_out)?
-    let c_out = take_buf(mut g, centered_out)?
-    let q_out = take_buf(mut g, sq_out)?
-    let v_out = take_buf(mut g, var_out)?
-    let st_out = take_buf(mut g, stab_out)?
-    let d_out = take_buf(mut g, dev_out)?
-    let n_out = take_buf(mut g, norm_out)?
-    let sc_out = take_buf(mut g, scaled_out)?
-    layernorm_fused_full(
-        value_at_slot(g.values, x)?.data(),
-        value_at_slot(g.values, scale)?.data(),
-        value_at_slot(g.values, bias)?.data(),
-        value_at_slot(g.values, eps)?.data()[0],
-        rows, width,
-        mut m_out.values.view_of_mut(),
-        mut c_out.values.view_of_mut(),
-        mut q_out.values.view_of_mut(),
-        mut v_out.values.view_of_mut(),
-        mut st_out.values.view_of_mut(),
-        mut d_out.values.view_of_mut(),
-        mut n_out.values.view_of_mut(),
-        mut sc_out.values.view_of_mut(),
-        mut y_out.values.view_of_mut(),
-    )
-    g.values[mean_out] = .Some(move m_out)
-    g.values[centered_out] = .Some(move c_out)
-    g.values[sq_out] = .Some(move q_out)
-    g.values[var_out] = .Some(move v_out)
-    g.values[stab_out] = .Some(move st_out)
-    g.values[dev_out] = .Some(move d_out)
-    g.values[norm_out] = .Some(move n_out)
-    g.values[scaled_out] = .Some(move sc_out)
-    g.values[out] = .Some(move y_out)
+    let y_out = take_buf_s(mut vals, steps, out)?
+    if full {
+        let m_out = take_buf_s(mut vals, steps, mean_out)?
+        let c_out = take_buf_s(mut vals, steps, centered_out)?
+        let q_out = take_buf_s(mut vals, steps, sq_out)?
+        let v_out = take_buf_s(mut vals, steps, var_out)?
+        let st_out = take_buf_s(mut vals, steps, stab_out)?
+        let d_out = take_buf_s(mut vals, steps, dev_out)?
+        let n_out = take_buf_s(mut vals, steps, norm_out)?
+        let sc_out = take_buf_s(mut vals, steps, scaled_out)?
+        let outcome = try {
+            layernorm_fused_full(
+                value_at_slot(vals, x)?.data(),
+                value_at_slot(vals, scale)?.data(),
+                value_at_slot(vals, bias)?.data(),
+                value_at_slot(vals, eps)?.data()[0],
+                rows, width,
+                mut m_out.values.view_of_mut(),
+                mut c_out.values.view_of_mut(),
+                mut q_out.values.view_of_mut(),
+                mut v_out.values.view_of_mut(),
+                mut st_out.values.view_of_mut(),
+                mut d_out.values.view_of_mut(),
+                mut n_out.values.view_of_mut(),
+                mut sc_out.values.view_of_mut(),
+                mut y_out.values.view_of_mut(),
+            )
+        }
+        vals[mean_out] = .Some(move m_out)
+        vals[centered_out] = .Some(move c_out)
+        vals[sq_out] = .Some(move q_out)
+        vals[var_out] = .Some(move v_out)
+        vals[stab_out] = .Some(move st_out)
+        vals[dev_out] = .Some(move d_out)
+        vals[norm_out] = .Some(move n_out)
+        vals[scaled_out] = .Some(move sc_out)
+        vals[out] = .Some(move y_out)
+        outcome?
+        return
+    }
+    let c_buf: Tensor = if write_centered { take_buf_s(mut vals, steps, centered_out)? } else { Tensor { dims: [], values: [] } }
+    let d_buf: Tensor = if write_dev { take_buf_s(mut vals, steps, dev_out)? } else { Tensor { dims: [], values: [] } }
+    let n_buf: Tensor = if write_norm { take_buf_s(mut vals, steps, norm_out)? } else { Tensor { dims: [], values: [] } }
+    let outcome = try {
+        let xd = value_at_slot(vals, x)?.data()
+        let sd = value_at_slot(vals, scale)?.data()
+        let bd = value_at_slot(vals, bias)?.data()
+        let ev = value_at_slot(vals, eps)?.data()[0]
+        layernorm_fused_train(
+            xd, sd, bd, ev, rows, width,
+            mut c_buf.values.view_of_mut(), write_centered,
+            mut d_buf.values.view_of_mut(), write_dev,
+            mut n_buf.values.view_of_mut(), write_norm,
+            mut y_out.values.view_of_mut(),
+        )
+    }
+    if write_centered { vals[centered_out] = .Some(move c_buf) }
+    if write_dev { vals[dev_out] = .Some(move d_buf) }
+    if write_norm { vals[norm_out] = .Some(move n_buf) }
+    vals[out] = .Some(move y_out)
+    outcome?
 }
 
 @inline(never)
-priv fn exec_fused_mse_forward(
-    mut g: Graph,
+priv fn exec_fused_rmsnorm_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
+    x: u64,
+    scale: u64,
+    eps: u64,
+    rows: u64,
+    width: u64,
+    sq_out: u64,
+    mean_sq_out: u64,
+    stab_out: u64,
+    inv_rms_out: u64,
+    norm_out: u64,
+    out: u64,
+    full: bool,
+    write_inv_rms: bool,
+    write_norm: bool,
+) fails { Error } {
+    let y_out = take_buf_s(mut vals, steps, out)?
+    if full {
+        let sq = take_buf_s(mut vals, steps, sq_out)?
+        let ms = take_buf_s(mut vals, steps, mean_sq_out)?
+        let st = take_buf_s(mut vals, steps, stab_out)?
+        let ir = take_buf_s(mut vals, steps, inv_rms_out)?
+        let nr = take_buf_s(mut vals, steps, norm_out)?
+        let outcome = try {
+            rmsnorm_fused_full(
+                value_at_slot(vals, x)?.data(),
+                value_at_slot(vals, scale)?.data(),
+                value_at_slot(vals, eps)?.data()[0],
+                rows, width,
+                mut sq.values.view_of_mut(),
+                mut ms.values.view_of_mut(),
+                mut st.values.view_of_mut(),
+                mut ir.values.view_of_mut(),
+                mut nr.values.view_of_mut(),
+                mut y_out.values.view_of_mut(),
+            )
+        }
+        vals[sq_out] = .Some(move sq)
+        vals[mean_sq_out] = .Some(move ms)
+        vals[stab_out] = .Some(move st)
+        vals[inv_rms_out] = .Some(move ir)
+        vals[norm_out] = .Some(move nr)
+        vals[out] = .Some(move y_out)
+        outcome?
+        return
+    }
+    let ir_buf: Tensor = if write_inv_rms { take_buf_s(mut vals, steps, inv_rms_out)? } else { Tensor { dims: [], values: [] } }
+    let nr_buf: Tensor = if write_norm { take_buf_s(mut vals, steps, norm_out)? } else { Tensor { dims: [], values: [] } }
+    let outcome = try {
+        let xd = value_at_slot(vals, x)?.data()
+        let sd = value_at_slot(vals, scale)?.data()
+        let ev = value_at_slot(vals, eps)?.data()[0]
+        rmsnorm_fused_train(
+            xd, sd, ev, rows, width,
+            mut ir_buf.values.view_of_mut(), write_inv_rms,
+            mut nr_buf.values.view_of_mut(), write_norm,
+            mut y_out.values.view_of_mut(),
+        )
+    }
+    if write_inv_rms { vals[inv_rms_out] = .Some(move ir_buf) }
+    if write_norm { vals[norm_out] = .Some(move nr_buf) }
+    vals[out] = .Some(move y_out)
+    outcome?
+}
+
+@inline(never)
+priv fn exec_fused_swiglu_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
+    gate: u64,
+    up: u64,
+    silu_out: u64,
+    out: u64,
+    write_silu: bool,
+) fails { Error } {
+    let dst = take_buf_s(mut vals, steps, out)?
+    if write_silu {
+        let sout = take_buf_s(mut vals, steps, silu_out)?
+        let outcome = try {
+            swiglu_fused(
+                value_at_slot(vals, gate)?.data(),
+                value_at_slot(vals, up)?.data(),
+                mut sout.values.view_of_mut(), true,
+                mut dst.values.view_of_mut(),
+            )
+        }
+        vals[silu_out] = .Some(move sout)
+        vals[out] = .Some(move dst)
+        outcome?
+    } else {
+        let dummy: [f32; 1] = [0.0]
+        let outcome = try {
+            swiglu_fused(
+                value_at_slot(vals, gate)?.data(),
+                value_at_slot(vals, up)?.data(),
+                mut dummy, false,
+                mut dst.values.view_of_mut(),
+            )
+        }
+        vals[out] = .Some(move dst)
+        outcome?
+    }
+}
+
+@inline(never)
+priv fn exec_fused_mse_forward_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     pred: u64,
     target: u64,
     res_out: u64,
     loss_out: u64,
 ) fails { Error } {
-    let rout = take_buf(mut g, res_out)?
-    let lout = take_buf(mut g, loss_out)?
-    mse_forward_fused(
-        value_at_slot(g.values, pred)?.data(),
-        value_at_slot(g.values, target)?.data(),
-        mut rout.values.view_of_mut(),
-        mut lout.values.view_of_mut(),
-    )
-    g.values[res_out] = .Some(move rout)
-    g.values[loss_out] = .Some(move lout)
+    let rout = take_buf_s(mut vals, steps, res_out)?
+    let lout = take_buf_s(mut vals, steps, loss_out)?
+    let outcome = try {
+        mse_forward_fused(
+            value_at_slot(vals, pred)?.data(),
+            value_at_slot(vals, target)?.data(),
+            mut rout.values.view_of_mut(),
+            mut lout.values.view_of_mut(),
+        )
+    }
+    vals[res_out] = .Some(move rout)
+    vals[loss_out] = .Some(move lout)
+    outcome?
 }
 
 @inline(never)
-priv fn exec_fused_adam_powers(
-    mut g: Graph,
+priv fn exec_fused_adam_powers_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     p1: u64,
     b1: u64,
     one: u64,
@@ -376,31 +767,32 @@ priv fn exec_fused_adam_powers(
     p2_out: u64,
     c2_out: u64,
 ) -> bool fails { Error } {
-    let o_p1 = take_buf(mut g, p1_out)?
-    let o_c1 = take_buf(mut g, c1_out)?
-    let o_p2 = take_buf(mut g, p2_out)?
-    let o_c2 = take_buf(mut g, c2_out)?
+    let o_p1 = take_buf_s(mut vals, steps, p1_out)?
+    let o_c1 = take_buf_s(mut vals, steps, c1_out)?
+    let o_p2 = take_buf_s(mut vals, steps, p2_out)?
+    let o_c2 = take_buf_s(mut vals, steps, c2_out)?
     let ok = adam_powers_fused(
-        value_at_slot(g.values, p1)?.data()[0],
-        value_at_slot(g.values, b1)?.data()[0],
-        value_at_slot(g.values, one)?.data()[0],
+        value_at_slot(vals, p1)?.data()[0],
+        value_at_slot(vals, b1)?.data()[0],
+        value_at_slot(vals, one)?.data()[0],
         mut o_p1.values.view_of_mut(),
         mut o_c1.values.view_of_mut(),
-        value_at_slot(g.values, p2)?.data()[0],
-        value_at_slot(g.values, b2)?.data()[0],
+        value_at_slot(vals, p2)?.data()[0],
+        value_at_slot(vals, b2)?.data()[0],
         mut o_p2.values.view_of_mut(),
         mut o_c2.values.view_of_mut(),
     )
-    g.values[p1_out] = .Some(move o_p1)
-    g.values[c1_out] = .Some(move o_c1)
-    g.values[p2_out] = .Some(move o_p2)
-    g.values[c2_out] = .Some(move o_c2)
+    vals[p1_out] = .Some(move o_p1)
+    vals[c1_out] = .Some(move o_c1)
+    vals[p2_out] = .Some(move o_p2)
+    vals[c2_out] = .Some(move o_c2)
     ok
 }
 
 @inline(never)
-priv fn exec_fused_adam_step(
-    mut g: Graph,
+priv fn exec_fused_adam_step_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     grad: u64,
     m_in: u64,
     v_in: u64,
@@ -419,38 +811,39 @@ priv fn exec_fused_adam_step(
     wd: u64,
     has_wd: bool,
 ) -> bool fails { Error } {
-    let om = take_buf(mut g, m_out)?
-    let ov = take_buf(mut g, v_out)?
-    let ow = take_buf(mut g, w_out)?
-    let wd_val = if has_wd { value_at_slot(g.values, wd)?.data()[0] } else { 0.0 }
+    let om = take_buf_s(mut vals, steps, m_out)?
+    let ov = take_buf_s(mut vals, steps, v_out)?
+    let ow = take_buf_s(mut vals, steps, w_out)?
+    let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
     let ok = adam_step_fused(
-        value_at_slot(g.values, grad)?.data(),
-        value_at_slot(g.values, m_in)?.data(),
-        value_at_slot(g.values, v_in)?.data(),
-        value_at_slot(g.values, w_in)?.data(),
+        value_at_slot(vals, grad)?.data(),
+        value_at_slot(vals, m_in)?.data(),
+        value_at_slot(vals, v_in)?.data(),
+        value_at_slot(vals, w_in)?.data(),
         mut om.values.view_of_mut(),
         mut ov.values.view_of_mut(),
         mut ow.values.view_of_mut(),
-        value_at_slot(g.values, a1)?.data()[0],
-        value_at_slot(g.values, a2)?.data()[0],
-        value_at_slot(g.values, b1)?.data()[0],
-        value_at_slot(g.values, b2)?.data()[0],
-        value_at_slot(g.values, c1)?.data()[0],
-        value_at_slot(g.values, c2)?.data()[0],
-        value_at_slot(g.values, eps)?.data()[0],
-        value_at_slot(g.values, lr)?.data()[0],
+        value_at_slot(vals, a1)?.data()[0],
+        value_at_slot(vals, a2)?.data()[0],
+        value_at_slot(vals, b1)?.data()[0],
+        value_at_slot(vals, b2)?.data()[0],
+        value_at_slot(vals, c1)?.data()[0],
+        value_at_slot(vals, c2)?.data()[0],
+        value_at_slot(vals, eps)?.data()[0],
+        value_at_slot(vals, lr)?.data()[0],
         wd_val,
         has_wd,
     )
-    g.values[m_out] = .Some(move om)
-    g.values[v_out] = .Some(move ov)
-    g.values[w_out] = .Some(move ow)
+    vals[m_out] = .Some(move om)
+    vals[v_out] = .Some(move ov)
+    vals[w_out] = .Some(move ow)
     ok
 }
 
 @inline(never)
-priv fn exec_fused_sgd_step(
-    mut g: Graph,
+priv fn exec_fused_sgd_step_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
     grad: u64,
     m_in: u64,
     w_in: u64,
@@ -460,419 +853,603 @@ priv fn exec_fused_sgd_step(
     lr: u64,
     has_mom: bool,
 ) -> bool fails { Error } {
-    let ow = take_buf(mut g, w_out)?
+    let ow = take_buf_s(mut vals, steps, w_out)?
     let ok = if has_mom {
-        let om = take_buf(mut g, m_out)?
+        let om = take_buf_s(mut vals, steps, m_out)?
         let fin = sgd_step_fused(
-            value_at_slot(g.values, grad)?.data(),
-            value_at_slot(g.values, m_in)?.data(),
-            value_at_slot(g.values, w_in)?.data(),
+            value_at_slot(vals, grad)?.data(),
+            value_at_slot(vals, m_in)?.data(),
+            value_at_slot(vals, w_in)?.data(),
             mut om.values.view_of_mut(),
             mut ow.values.view_of_mut(),
-            value_at_slot(g.values, beta)?.data()[0],
-            value_at_slot(g.values, lr)?.data()[0],
+            value_at_slot(vals, beta)?.data()[0],
+            value_at_slot(vals, lr)?.data()[0],
             true,
         )
-        g.values[m_out] = .Some(move om)
+        vals[m_out] = .Some(move om)
         fin
     } else {
         let dummy_in: [f32; 1] = [0.0]
         let dummy_out: [f32; 1] = [0.0]
         sgd_step_fused(
-            value_at_slot(g.values, grad)?.data(),
+            value_at_slot(vals, grad)?.data(),
             dummy_in,
-            value_at_slot(g.values, w_in)?.data(),
+            value_at_slot(vals, w_in)?.data(),
             mut dummy_out,
             mut ow.values.view_of_mut(),
             0.0,
-            value_at_slot(g.values, lr)?.data()[0],
+            value_at_slot(vals, lr)?.data()[0],
             false,
         )
     }
-    g.values[w_out] = .Some(move ow)
+    vals[w_out] = .Some(move ow)
     ok
 }
 
 @inline(never)
-priv fn exec_log_softmax_general(mut g: Graph, a: u64, axis: u64, out: u64) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    let outcome = try log_softmax_into(
-        value_at_slot(g.values, a)?,
-        axis, mut dst.values.view_of_mut(),
-    )
-    g.values[out] = .Some(move dst)
-    outcome?
+priv fn exec_cold_instr_s(
+    mut vals: [Option<Tensor>],
+    steps: [Step],
+    instr: CpuInstr,
+) -> bool fails { Error } {
+    match instr {
+        .BinaryGeneral { a, b, op, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let st = steps[step_slot]
+            binary_into(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                op, st.shape, st.left_strides, st.right_strides,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .MatmulGeneral { a, b, m, n, k, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try {
+                let st = steps[step_slot]
+                let rank = st.shape.len()
+                let batch = st.shape.view_of()[0..rank - 2]
+                let ad = value_at_slot(vals, a)?.data()
+                let bd = value_at_slot(vals, b)?.data()
+                let mk = m * k
+                let kn = k * n
+                let mn = m * n
+                let batches = dst.values.len() / mn
+                for bi in 0..batches {
+                    let x = source_index(bi, batch, st.left_strides) * mk
+                    let y = source_index(bi, batch, st.right_strides) * kn
+                    sgemm_direct(
+                        .NoTrans, .NoTrans, m, n, k,
+                        ad[x..x + mk], bd[y..y + kn],
+                        mut dst.values.slice_mut(bi * mn, (bi + 1) * mn),
+                    )
+                }
+            }
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .GatherGeneral { a, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let st = steps[step_slot]
+            gather_into(
+                value_at_slot(vals, a)?.data(),
+                st.shape, st.left_strides,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .LogSoftmaxGeneral { a, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try log_softmax_into(
+                value_at_slot(vals, a)?,
+                axis, mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .Unfold { a, window, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            unfold_into(
+                value_at_slot(vals, a)?,
+                steps[step_slot].shape, window,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Fold { a, window, step_slot, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            fold_into(
+                value_at_slot(vals, a)?,
+                steps[step_slot].shape, window,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Select { cond, a, b, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            select_flat(
+                value_at_slot(vals, cond)?.data(),
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .GatherAxis { src, index, outer, src_axis, idx_axis, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try gather_axis_into(
+                value_at_slot(vals, src)?.data(),
+                value_at_slot(vals, index)?.data(),
+                outer, src_axis, idx_axis, inner, axis,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .ScatterAdd { dst: dst_slot, index, src, outer, dst_axis, idx_axis, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try scatter_add_into(
+                value_at_slot(vals, dst_slot)?.data(),
+                value_at_slot(vals, index)?.data(),
+                value_at_slot(vals, src)?.data(),
+                outer, dst_axis, idx_axis, inner, axis,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .IndexSelect { src, indices, outer, src_axis, idx_n, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try index_select_into(
+                value_at_slot(vals, src)?.data(),
+                value_at_slot(vals, indices)?.data(),
+                outer, src_axis, idx_n, inner, axis,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .IndexAdd { dst: dst_slot, indices, src, outer, dst_axis, idx_n, inner, axis, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let outcome = try index_add_into(
+                value_at_slot(vals, dst_slot)?.data(),
+                value_at_slot(vals, indices)?.data(),
+                value_at_slot(vals, src)?.data(),
+                outer, dst_axis, idx_n, inner, axis,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            outcome?
+            true
+        }
+        .Slice { a, outer, src_axis, start, len, stride, inner, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            slice_into(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, start, len, stride, inner,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Concat { a, b, outer, a_axis, b_axis, inner, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            concat_into(
+                value_at_slot(vals, a)?.data(),
+                value_at_slot(vals, b)?.data(),
+                outer, a_axis, b_axis, inner,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .Pad { a, outer, src_axis, before, after, inner, mode, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            pad_into(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, before, after, inner, mode,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .TopKIndices { a, outer, src_axis, k, inner, order, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            topk_indices_into(
+                value_at_slot(vals, a)?.data(),
+                outer, src_axis, k, inner, order,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .RandUniform { seed, counter, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            let s = value_at_slot(vals, seed)?.data()[0]
+            let c = value_at_slot(vals, counter)?.data()[0]
+            rand_uniform_into(s, c, mut dst.values.view_of_mut())
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedSiluBackward { dy, x, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            silu_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, x)?.data(),
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedGeluBackward { dy, x, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            gelu_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, x)?.data(),
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedTanhBackward { dy, y, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            tanh_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, y)?.data(),
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedSigmoidBackward { dy, y, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            sigmoid_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, y)?.data(),
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedRsqrtBackward { dy, y, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            rsqrt_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, y)?.data(),
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedSoftmaxBackward { dy, probs, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            softmax_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, probs)?.data(),
+                rows, width,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedLogSoftmaxBackward { dy, logs, rows, width, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            log_softmax_backward_fused(
+                value_at_slot(vals, dy)?.data(),
+                value_at_slot(vals, logs)?.data(),
+                rows, width,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedRoPE { x, cos, sin, outer, seq_len, half, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            rope_fused(
+                value_at_slot(vals, x)?.data(),
+                value_at_slot(vals, cos)?.data(),
+                value_at_slot(vals, sin)?.data(),
+                outer, seq_len, half,
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedGradClipValue { g: g_slot, lo, hi, out } => {
+            let dst = take_buf_s(mut vals, steps, out)?
+            grad_clip_value_fused(
+                value_at_slot(vals, g_slot)?.data(),
+                value_at_slot(vals, lo)?.data()[0],
+                value_at_slot(vals, hi)?.data()[0],
+                mut dst.values.view_of_mut(),
+            )
+            vals[out] = .Some(move dst)
+            true
+        }
+        .FusedRmspropStep { grad, sq_in, w_in, sq_out, w_out, alpha, one_minus_a, eps, lr, wd, has_wd } => {
+            let osq = take_buf_s(mut vals, steps, sq_out)?
+            let ow = take_buf_s(mut vals, steps, w_out)?
+            let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
+            let ok = rmsprop_step_fused(
+                value_at_slot(vals, grad)?.data(),
+                value_at_slot(vals, sq_in)?.data(),
+                value_at_slot(vals, w_in)?.data(),
+                mut osq.values.view_of_mut(),
+                mut ow.values.view_of_mut(),
+                value_at_slot(vals, alpha)?.data()[0],
+                value_at_slot(vals, one_minus_a)?.data()[0],
+                value_at_slot(vals, eps)?.data()[0],
+                value_at_slot(vals, lr)?.data()[0],
+                wd_val, has_wd,
+            )
+            vals[sq_out] = .Some(move osq)
+            vals[w_out] = .Some(move ow)
+            ok
+        }
+        .FusedAdagradStep { grad, acc_in, w_in, acc_out, w_out, eps, lr, wd, has_wd } => {
+            let oacc = take_buf_s(mut vals, steps, acc_out)?
+            let ow = take_buf_s(mut vals, steps, w_out)?
+            let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
+            let ok = adagrad_step_fused(
+                value_at_slot(vals, grad)?.data(),
+                value_at_slot(vals, acc_in)?.data(),
+                value_at_slot(vals, w_in)?.data(),
+                mut oacc.values.view_of_mut(),
+                mut ow.values.view_of_mut(),
+                value_at_slot(vals, eps)?.data()[0],
+                value_at_slot(vals, lr)?.data()[0],
+                wd_val, has_wd,
+            )
+            vals[acc_out] = .Some(move oacc)
+            vals[w_out] = .Some(move ow)
+            ok
+        }
+        .FusedLionStep { grad, m_in, w_in, m_out, w_out, a1, b1, a2, b2, lr, wd, has_wd } => {
+            let om = take_buf_s(mut vals, steps, m_out)?
+            let ow = take_buf_s(mut vals, steps, w_out)?
+            let wd_val = if has_wd { value_at_slot(vals, wd)?.data()[0] } else { 0.0 }
+            let ok = lion_step_fused(
+                value_at_slot(vals, grad)?.data(),
+                value_at_slot(vals, m_in)?.data(),
+                value_at_slot(vals, w_in)?.data(),
+                mut om.values.view_of_mut(),
+                mut ow.values.view_of_mut(),
+                value_at_slot(vals, a1)?.data()[0],
+                value_at_slot(vals, b1)?.data()[0],
+                value_at_slot(vals, a2)?.data()[0],
+                value_at_slot(vals, b2)?.data()[0],
+                value_at_slot(vals, lr)?.data()[0],
+                wd_val, has_wd,
+            )
+            vals[m_out] = .Some(move om)
+            vals[w_out] = .Some(move ow)
+            ok
+        }
+        _ => true
+    }
 }
 
+// Compact hot-path instruction dispatcher over borrowed slices (zero per-op COW checks,
+// small L1I footprint, direct GEMM with zero blas.Blas effect dispatch).
 @inline(never)
-priv fn exec_gather_axis(
-    mut g: Graph,
-    src: u64,
-    index: u64,
-    outer: u64,
-    src_axis: u64,
-    idx_axis: u64,
-    inner: u64,
-    axis: u64,
-    out: u64,
-) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    let outcome = try gather_axis_into(
-        value_at_slot(g.values, src)?.data(),
-        value_at_slot(g.values, index)?.data(),
-        outer, src_axis, idx_axis, inner, axis,
-        mut dst.values.view_of_mut(),
-    )
-    g.values[out] = .Some(move dst)
-    outcome?
-}
-
-@inline(never)
-priv fn exec_scatter_add(
-    mut g: Graph,
-    dst_slot: u64,
-    index: u64,
-    src: u64,
-    outer: u64,
-    dst_axis: u64,
-    idx_axis: u64,
-    inner: u64,
-    axis: u64,
-    out: u64,
-) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    let outcome = try scatter_add_into(
-        value_at_slot(g.values, dst_slot)?.data(),
-        value_at_slot(g.values, index)?.data(),
-        value_at_slot(g.values, src)?.data(),
-        outer, dst_axis, idx_axis, inner, axis,
-        mut dst.values.view_of_mut(),
-    )
-    g.values[out] = .Some(move dst)
-    outcome?
-}
-
-@inline(never)
-priv fn exec_index_select(
-    mut g: Graph,
-    src: u64,
-    indices: u64,
-    outer: u64,
-    src_axis: u64,
-    idx_n: u64,
-    inner: u64,
-    axis: u64,
-    out: u64,
-) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    let outcome = try index_select_into(
-        value_at_slot(g.values, src)?.data(),
-        value_at_slot(g.values, indices)?.data(),
-        outer, src_axis, idx_n, inner, axis,
-        mut dst.values.view_of_mut(),
-    )
-    g.values[out] = .Some(move dst)
-    outcome?
-}
-
-@inline(never)
-priv fn exec_index_add(
-    mut g: Graph,
-    dst_slot: u64,
-    indices: u64,
-    src: u64,
-    outer: u64,
-    dst_axis: u64,
-    idx_n: u64,
-    inner: u64,
-    axis: u64,
-    out: u64,
-) fails { Error } {
-    let dst = take_buf(mut g, out)?
-    let outcome = try index_add_into(
-        value_at_slot(g.values, dst_slot)?.data(),
-        value_at_slot(g.values, indices)?.data(),
-        value_at_slot(g.values, src)?.data(),
-        outer, dst_axis, idx_n, inner, axis,
-        mut dst.values.view_of_mut(),
-    )
-    g.values[out] = .Some(move dst)
-    outcome?
-}
-
-@inline(never)
-priv fn run_plan(mut g: Graph, training: bool, limit: u64) -> bool needs { blas.Blas } fails { Error } {
+priv fn run_instrs_direct_slice(
+    instrs: [CpuInstr],
+    steps: [Step],
+    mut vals: [Option<Tensor>],
+    limit: u64,
+) -> bool fails { Error } {
     let all_finite = true
     for k in 0..limit {
-        let instr = if training { g.train_plan.instrs[k] } else { g.forward_plan.instrs[k] }
+        let instr = instrs[k]
         match instr {
             .Unary { a, op, out } => {
-                let dst = take_buf(mut g, out)?
-                unary_into(value_at_slot(g.values, a)?.data(), op, mut dst.values.view_of_mut())
-                g.values[out] = .Some(move dst)
+                let dst = take_buf_s(mut vals, steps, out)?
+                let src = value_at_slot(vals, a)?.data()
+                if op is .Silu {
+                    silu_unary_fast(src, mut dst.values.view_of_mut())
+                } else {
+                    unary_into(src, op, mut dst.values.view_of_mut())
+                }
+                vals[out] = .Some(move dst)
             }
             .BinaryFlat { a, b, op, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 binary_flat(
-                    value_at_slot(g.values, a)?.data(),
-                    value_at_slot(g.values, b)?.data(),
-                    op,
-                    mut dst.values.view_of_mut(),
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
+                    op, mut dst.values.view_of_mut(),
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .BinaryScalarLeft { a, b, op, out } => {
-                let dst = take_buf(mut g, out)?
-                let s = value_at_slot(g.values, a)?.data()[0]
-                binary_scalar_left(s, value_at_slot(g.values, b)?.data(), op, mut dst.values.view_of_mut())
-                g.values[out] = .Some(move dst)
+                let dst = take_buf_s(mut vals, steps, out)?
+                let s = value_at_slot(vals, a)?.data()[0]
+                binary_scalar_left(s, value_at_slot(vals, b)?.data(), op, mut dst.values.view_of_mut())
+                vals[out] = .Some(move dst)
             }
             .BinaryScalarRight { a, b, op, out } => {
-                let dst = take_buf(mut g, out)?
-                let s = value_at_slot(g.values, b)?.data()[0]
-                binary_scalar_right(value_at_slot(g.values, a)?.data(), s, op, mut dst.values.view_of_mut())
-                g.values[out] = .Some(move dst)
+                let dst = take_buf_s(mut vals, steps, out)?
+                let s = value_at_slot(vals, b)?.data()[0]
+                binary_scalar_right(value_at_slot(vals, a)?.data(), s, op, mut dst.values.view_of_mut())
+                vals[out] = .Some(move dst)
             }
             .BinaryRow2D { a, b, op, rows, width, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 binary_row_2d(
-                    value_at_slot(g.values, a)?.data(),
-                    value_at_slot(g.values, b)?.data(),
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
                     op, rows, width, mut dst.values.view_of_mut(),
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .BinaryCol2D { a, b, op, rows, width, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 binary_col_2d(
-                    value_at_slot(g.values, a)?.data(),
-                    value_at_slot(g.values, b)?.data(),
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
                     op, rows, width, mut dst.values.view_of_mut(),
                 )
-                g.values[out] = .Some(move dst)
-            }
-            .BinaryGeneral { a, b, op, step_slot, out } => {
-                let dst = take_buf(mut g, out)?
-                let st = g.steps[step_slot]
-                binary_into(
-                    value_at_slot(g.values, a)?.data(),
-                    value_at_slot(g.values, b)?.data(),
-                    op, st.shape, st.left_strides, st.right_strides,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .Matmul2D { a, b, m, n, k, trans_a, trans_b, out } => {
-                exec_matmul_2d(mut g, a, b, m, n, k, trans_a, trans_b, out)?
+                exec_matmul_2d_direct(mut vals, steps, a, b, m, n, k, trans_a, trans_b, out)?
             }
-            .MatmulContigBatch { a, b, batches, m, n, k, out } => {
-                exec_matmul_contig_batch(mut g, a, b, batches, m, n, k, out)?
+            .MatmulContigBatch { a, b, batches, m, n, k, trans_a, trans_b, out } => {
+                exec_matmul_contig_batch_direct(
+                    mut vals, steps, a, b, batches, m, n, k, trans_a, trans_b, out,
+                )?
             }
-            .MatmulGeneral { a, b, m, n, k, step_slot, out } => {
-                exec_matmul_general(mut g, a, b, m, n, k, step_slot, out)?
+            .Copy { a, out } => {
+                let dst = take_buf_s(mut vals, steps, out)?
+                let _ = std.slice.copy_from(
+                    mut dst.values.view_of_mut(),
+                    value_at_slot(vals, a)?.data(),
+                )
+                vals[out] = .Some(move dst)
             }
-            .Copy { a, out } => exec_copy(mut g, a, out)?
-            .FillScalar { a, out } => exec_fill(mut g, a, out)?
+            .FillScalar { a, out } => {
+                let dst = take_buf_s(mut vals, steps, out)?
+                std.slice.fill(mut dst.values.view_of_mut(), value_at_slot(vals, a)?.data()[0])
+                vals[out] = .Some(move dst)
+            }
             .Transpose2D { a, batches, src_rows, src_cols, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 transpose_2d_batched(
-                    value_at_slot(g.values, a)?.data(),
+                    value_at_slot(vals, a)?.data(),
                     mut dst.values.view_of_mut(),
                     batches, src_rows, src_cols,
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .Permute0213 { a, batches, d2, d1, inner, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 permute_0213_into(
-                    value_at_slot(g.values, a)?.data(),
+                    value_at_slot(vals, a)?.data(),
                     mut dst.values.view_of_mut(),
                     batches, d2, d1, inner,
                 )
-                g.values[out] = .Some(move dst)
-            }
-            .GatherGeneral { a, step_slot, out } => {
-                let dst = take_buf(mut g, out)?
-                let st = g.steps[step_slot]
-                gather_into(
-                    value_at_slot(g.values, a)?.data(),
-                    st.shape, st.left_strides,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .ReduceAll { a, op, out } => {
-                let dst = take_buf(mut g, out)?
-                let data = value_at_slot(g.values, a)?.data()
+                let dst = take_buf_s(mut vals, steps, out)?
+                let data = value_at_slot(vals, a)?.data()
                 dst.values[0] = aggregate(data, 0, data.len(), 1, op)
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .ReduceContig { a, rows, width, op, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 reduce_contiguous_rows(
-                    value_at_slot(g.values, a)?.data(),
+                    value_at_slot(vals, a)?.data(),
                     rows, width, op, mut dst.values.view_of_mut(),
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .ReduceStrided { a, outer, width, step, op, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 reduce_strided_rows(
-                    value_at_slot(g.values, a)?.data(),
+                    value_at_slot(vals, a)?.data(),
                     outer, width, step, op, mut dst.values.view_of_mut(),
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .LogSoftmaxContig { a, rows, width, out } => {
-                let dst = take_buf(mut g, out)?
-                log_softmax_contiguous(
-                    value_at_slot(g.values, a)?.data(),
-                    rows, width, mut dst.values.view_of_mut(),
+                let dst = take_buf_s(mut vals, steps, out)?
+                let dummy: [f32; 1] = [0.0]
+                softmax_fused_fast(
+                    value_at_slot(vals, a)?.data(),
+                    rows, width,
+                    mut dst.values.view_of_mut(), true,
+                    mut dummy, false,
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
-            .LogSoftmaxGeneral { a, axis, out } => {
-                exec_log_softmax_general(mut g, a, axis, out)?
-            }
-            .Unfold { a, window, step_slot, out } => {
-                let dst = take_buf(mut g, out)?
-                unfold_into(
-                    value_at_slot(g.values, a)?,
-                    g.steps[step_slot].shape, window,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
-            }
-            .Fold { a, window, step_slot, out } => {
-                let dst = take_buf(mut g, out)?
-                fold_into(
-                    value_at_slot(g.values, a)?,
-                    g.steps[step_slot].shape, window,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
-            }
-            .Select { cond, a, b, out } => {
-                let dst = take_buf(mut g, out)?
-                select_flat(
-                    value_at_slot(g.values, cond)?.data(),
-                    value_at_slot(g.values, a)?.data(),
-                    value_at_slot(g.values, b)?.data(),
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
-            }
-            .GatherAxis { src, index, outer, src_axis, idx_axis, inner, axis, out } => {
-                exec_gather_axis(mut g, src, index, outer, src_axis, idx_axis, inner, axis, out)?
-            }
-            .ScatterAdd { dst, index, src, outer, dst_axis, idx_axis, inner, axis, out } => {
-                exec_scatter_add(mut g, dst, index, src, outer, dst_axis, idx_axis, inner, axis, out)?
-            }
-            .IndexSelect { src, indices, outer, src_axis, idx_n, inner, axis, out } => {
-                exec_index_select(mut g, src, indices, outer, src_axis, idx_n, inner, axis, out)?
-            }
-            .IndexAdd { dst, indices, src, outer, dst_axis, idx_n, inner, axis, out } => {
-                exec_index_add(mut g, dst, indices, src, outer, dst_axis, idx_n, inner, axis, out)?
-            }
-            .Slice { a, outer, src_axis, start, len, stride, inner, out } => {
-                let dst = take_buf(mut g, out)?
-                slice_into(
-                    value_at_slot(g.values, a)?.data(),
-                    outer, src_axis, start, len, stride, inner,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
-            }
-            .Concat { a, b, outer, a_axis, b_axis, inner, out } => {
-                let dst = take_buf(mut g, out)?
-                concat_into(
-                    value_at_slot(g.values, a)?.data(),
-                    value_at_slot(g.values, b)?.data(),
-                    outer, a_axis, b_axis, inner,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
-            }
-            .Pad { a, outer, src_axis, before, after, inner, mode, out } => {
-                let dst = take_buf(mut g, out)?
-                pad_into(
-                    value_at_slot(g.values, a)?.data(),
-                    outer, src_axis, before, after, inner, mode,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
-            }
-            .TopKIndices { a, outer, src_axis, k, inner, order, out } => {
-                let dst = take_buf(mut g, out)?
-                topk_indices_into(
-                    value_at_slot(g.values, a)?.data(),
-                    outer, src_axis, k, inner, order,
-                    mut dst.values.view_of_mut(),
-                )
-                g.values[out] = .Some(move dst)
-            }
-            .RandUniform { seed, counter, out } => {
-                let dst = take_buf(mut g, out)?
-                let s = value_at_slot(g.values, seed)?.data()[0]
-                let c = value_at_slot(g.values, counter)?.data()[0]
-                rand_uniform_into(s, c, mut dst.values.view_of_mut())
-                g.values[out] = .Some(move dst)
-            }
-            .FusedSoftmax { a, rows, width, log_out, prob_out } => {
-                exec_fused_softmax(mut g, a, rows, width, log_out, prob_out)?
+            .FusedSoftmax { a, rows, width, log_out, prob_out, write_log } => {
+                exec_fused_softmax_s(mut vals, steps, a, rows, width, log_out, prob_out, write_log)?
             }
             .FusedScaleMaskSoftmax {
                 scores, scale, mask, batches, seq_rows, width,
-                scaled_out, logits_out, logs_out, probs_out,
+                scaled_out, logits_out, logs_out, probs_out, full, write_logs,
             } => {
-                exec_fused_scale_mask_softmax(
-                    mut g, scores, scale, mask, batches, seq_rows, width,
-                    scaled_out, logits_out, logs_out, probs_out,
+                exec_fused_scale_mask_softmax_s(
+                    mut vals, steps, scores, scale, mask, batches, seq_rows, width,
+                    scaled_out, logits_out, logs_out, probs_out, full, write_logs,
                 )?
             }
             .FusedLayerNorm {
                 x, scale, bias, eps, rows, width,
                 mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
-                norm_out, scaled_out, out,
+                norm_out, scaled_out, out, full, write_centered, write_dev, write_norm,
             } => {
-                exec_fused_layernorm(
-                    mut g, x, scale, bias, eps, rows, width,
+                exec_fused_layernorm_s(
+                    mut vals, steps, x, scale, bias, eps, rows, width,
                     mean_out, centered_out, sq_out, var_out, stab_out, dev_out,
-                    norm_out, scaled_out, out,
+                    norm_out, scaled_out, out, full, write_centered, write_dev, write_norm,
+                )?
+            }
+            .FusedRMSNorm {
+                x, scale, eps, rows, width,
+                sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out,
+                full, write_inv_rms, write_norm,
+            } => {
+                exec_fused_rmsnorm_s(
+                    mut vals, steps, x, scale, eps, rows, width,
+                    sq_out, mean_sq_out, stab_out, inv_rms_out, norm_out, out,
+                    full, write_inv_rms, write_norm,
                 )?
             }
             .FusedMatmul2DBias { a, b, bias, m, n, k, relu, out } => {
-                exec_matmul_2d_bias(mut g, a, b, bias, m, n, k, relu, out)?
+                exec_matmul_2d_bias_s(mut vals, steps, a, b, bias, m, n, k, relu, out)?
+            }
+            .FusedMatmul2DBiasFull { a, b, bias, m, n, k, mm_out, copy_out, has_copy, bias_out } => {
+                exec_matmul_2d_bias_full_s(
+                    mut vals, steps, a, b, bias, m, n, k, mm_out, copy_out, has_copy, bias_out,
+                )?
             }
             .FusedBiasRelu2D { a, b, rows, width, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 bias_relu_2d_fused(
-                    value_at_slot(g.values, a)?.data(),
-                    value_at_slot(g.values, b)?.data(),
+                    value_at_slot(vals, a)?.data(),
+                    value_at_slot(vals, b)?.data(),
                     rows, width, mut dst.values.view_of_mut(),
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
             }
             .FusedReluBackward { dy, x, out } => {
-                let dst = take_buf(mut g, out)?
+                let dst = take_buf_s(mut vals, steps, out)?
                 relu_backward_fused(
-                    value_at_slot(g.values, dy)?.data(),
-                    value_at_slot(g.values, x)?.data(),
+                    value_at_slot(vals, dy)?.data(),
+                    value_at_slot(vals, x)?.data(),
                     mut dst.values.view_of_mut(),
                 )
-                g.values[out] = .Some(move dst)
+                vals[out] = .Some(move dst)
+            }
+            .FusedSwiGLU { gate, up, silu_out, out, write_silu } => {
+                exec_fused_swiglu_s(mut vals, steps, gate, up, silu_out, out, write_silu)?
             }
             .FusedMseForward { pred, target, res_out, loss_out } => {
-                exec_fused_mse_forward(mut g, pred, target, res_out, loss_out)?
+                exec_fused_mse_forward_s(mut vals, steps, pred, target, res_out, loss_out)?
             }
             .FusedSquareBackwardConst { x, scalar_slot, out } => {
-                let dst = take_buf(mut g, out)?
-                let s = 2.0 * value_at_slot(g.values, scalar_slot)?.data()[0]
-                binary_scalar_right(value_at_slot(g.values, x)?.data(), s, .Mul, mut dst.values.view_of_mut())
-                g.values[out] = .Some(move dst)
+                let dst = take_buf_s(mut vals, steps, out)?
+                let s = 2.0 * value_at_slot(vals, scalar_slot)?.data()[0]
+                binary_scalar_right(value_at_slot(vals, x)?.data(), s, .Mul, mut dst.values.view_of_mut())
+                vals[out] = .Some(move dst)
             }
             .FusedAdamPowers { p1, b1, one, p1_out, c1_out, p2, b2, p2_out, c2_out } => {
-                if !exec_fused_adam_powers(mut g, p1, b1, one, p1_out, c1_out, p2, b2, p2_out, c2_out)? {
+                if !exec_fused_adam_powers_s(
+                    mut vals, steps, p1, b1, one, p1_out, c1_out, p2, b2, p2_out, c2_out,
+                )? {
                     all_finite = false
                 }
             }
@@ -880,22 +1457,165 @@ priv fn run_plan(mut g: Graph, training: bool, limit: u64) -> bool needs { blas.
                 grad, m_in, v_in, w_in, m_out, v_out, w_out,
                 a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd,
             } => {
-                if !exec_fused_adam_step(
-                    mut g, grad, m_in, v_in, w_in, m_out, v_out, w_out,
+                if !exec_fused_adam_step_s(
+                    mut vals, steps, grad, m_in, v_in, w_in, m_out, v_out, w_out,
                     a1, a2, b1, b2, c1, c2, eps, lr, wd, has_wd,
                 )? {
                     all_finite = false
                 }
             }
             .FusedSgdStep { grad, m_in, w_in, m_out, w_out, beta, lr, has_mom } => {
-                if !exec_fused_sgd_step(
-                    mut g, grad, m_in, w_in, m_out, w_out, beta, lr, has_mom,
+                if !exec_fused_sgd_step_s(
+                    mut vals, steps, grad, m_in, w_in, m_out, w_out, beta, lr, has_mom,
                 )? {
                     all_finite = false
                 }
             }
-            .Extended { step_slot } => {
+            _ => {
+                if !exec_cold_instr_s(mut vals, steps, instr)? {
+                    all_finite = false
+                }
+            }
+        }
+    }
+    all_finite
+}
+
+@inline(never)
+priv fn run_plan_direct(mut g: Graph, training: bool, limit: u64) -> bool fails { Error } {
+    let has_ext = if training { g.train_plan.has_extended } else { g.forward_plan.has_extended }
+    if !has_ext {
+        let instrs = if training { g.train_plan.instrs.view_of() } else { g.forward_plan.instrs.view_of() }
+        let steps = g.steps.view_of()
+        return run_instrs_direct_slice(instrs, steps, mut g.values.view_of_mut(), limit)?
+    }
+    let all_finite = true
+    let k: u64 = 0
+    while k < limit {
+        let instr = if training { g.train_plan.instrs[k] } else { g.forward_plan.instrs[k] }
+        if instr is .Extended { step_slot } {
+            provide { blas.Ref, DenseGemm } {
                 exec_extended_step(mut g, step_slot)?
+            }
+            k += 1
+            continue
+        }
+        // Run maximal contiguous non-extended chunk over slices.
+        let end = k + 1
+        while end < limit {
+            let nxt = if training { g.train_plan.instrs[end] } else { g.forward_plan.instrs[end] }
+            if nxt is .Extended { break }
+            end += 1
+        }
+        let instrs = if training {
+            g.train_plan.instrs.view_of()[k..end]
+        } else {
+            g.forward_plan.instrs.view_of()[k..end]
+        }
+        let steps = g.steps.view_of()
+        if !run_instrs_direct_slice(instrs, steps, mut g.values.view_of_mut(), end - k)? {
+            all_finite = false
+        }
+        k = end
+    }
+    all_finite
+}
+
+@inline(never)
+priv fn run_explicit_plan_direct(mut g: Graph, plan: CpuPlan) -> bool fails { Error } {
+    let limit = plan.instrs.len()
+    if !plan.has_extended {
+        let steps = g.steps.view_of()
+        return run_instrs_direct_slice(
+            plan.instrs.view_of(), steps, mut g.values.view_of_mut(), limit,
+        )?
+    }
+    let all_finite = true
+    let k: u64 = 0
+    while k < limit {
+        let instr = plan.instrs[k]
+        if instr is .Extended { step_slot } {
+            provide { blas.Ref, DenseGemm } {
+                exec_extended_step(mut g, step_slot)?
+            }
+            k += 1
+            continue
+        }
+        let end = k + 1
+        while end < limit {
+            if plan.instrs[end] is .Extended { break }
+            end += 1
+        }
+        let steps = g.steps.view_of()
+        if !run_instrs_direct_slice(
+            plan.instrs.view_of()[k..end], steps, mut g.values.view_of_mut(), end - k,
+        )? {
+            all_finite = false
+        }
+        k = end
+    }
+    all_finite
+}
+
+// Plan executor honoring a caller-provided `blas.Blas` service (used by `Graph.forward_with`).
+@inline(never)
+priv fn run_plan_blas(mut g: Graph, training: bool, limit: u64) -> bool needs { blas.Blas } fails { Error } {
+    let all_finite = true
+    for k in 0..limit {
+        let instr = if training { g.train_plan.instrs[k] } else { g.forward_plan.instrs[k] }
+        match instr {
+            .Extended { step_slot } => exec_extended_step(mut g, step_slot)?
+            .Matmul2D { a, b, m, n, k: kk, trans_a, trans_b, out } => {
+                let steps = g.steps.view_of()
+                exec_matmul_2d_blas(mut g.values.view_of_mut(), steps, a, b, m, n, kk, trans_a, trans_b, out)?
+            }
+            .MatmulContigBatch { a, b, batches, m, n, k: kk, trans_a, trans_b, out } => {
+                let steps = g.steps.view_of()
+                exec_matmul_contig_batch_blas(
+                    mut g.values.view_of_mut(), steps, a, b, batches, m, n, kk, trans_a, trans_b, out,
+                )?
+            }
+            .MatmulGeneral { a, b, m, n, k: kk, step_slot, out } => {
+                let dst = take_buf(mut g, out)?
+                let outcome = try {
+                    let st = g.steps[step_slot]
+                    let rank = st.shape.len()
+                    let batch = st.shape.view_of()[0..rank - 2]
+                    matmul_into(
+                        value_at_slot(g.values, a)?.data(),
+                        value_at_slot(g.values, b)?.data(),
+                        m, n, kk, batch, st.left_strides, st.right_strides,
+                        mut dst.values,
+                    )?
+                }
+                g.values[out] = .Some(move dst)
+                outcome?
+            }
+            .FusedMatmul2DBiasFull { a, b, bias, m, n, k: kk, mm_out, copy_out, has_copy, bias_out } => {
+                let steps = g.steps.view_of()
+                exec_matmul_2d_blas(mut g.values.view_of_mut(), steps, a, b, m, n, kk, .NoTrans, .NoTrans, mm_out)?
+                if has_copy {
+                    let dst_cp = take_buf(mut g, copy_out)?
+                    let _ = std.slice.copy_from(
+                        mut dst_cp.values.view_of_mut(),
+                        value_at_slot(g.values, mm_out)?.data(),
+                    )
+                    g.values[copy_out] = .Some(move dst_cp)
+                }
+                let dst_bias = take_buf(mut g, bias_out)?
+                binary_row_2d(
+                    value_at_slot(g.values, mm_out)?.data(),
+                    value_at_slot(g.values, bias)?.data(),
+                    .Add, m, n, mut dst_bias.values.view_of_mut(),
+                )
+                g.values[bias_out] = .Some(move dst_bias)
+            }
+            _ => {
+                let single: [CpuInstr; 1] = [instr]
+                let steps = g.steps.view_of()
+                if !run_instrs_direct_slice(single, steps, mut g.values.view_of_mut(), 1)? {
+                    all_finite = false
+                }
             }
         }
     }
