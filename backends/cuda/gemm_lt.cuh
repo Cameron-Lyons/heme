@@ -73,6 +73,9 @@ class CublasLtEngine {
         cublasLtMatrixLayout_t lC = nullptr;
         cublasLtMatmulAlgo_t algo{};
         const void *last_bias = nullptr;
+        const float *last_scale_a = nullptr;
+        const float *last_scale_b = nullptr;
+        const float *last_scale_d = nullptr;
         bool valid = false;
         bool use_custom_small = false;
     };
@@ -87,6 +90,17 @@ class CublasLtEngine {
     float *out_f32_scratch[max_streams]{};
     size_t out_f32_cap[max_streams]{};
     float *fp8_unit_scale = nullptr;
+    // Per-stream dynamic FP8 amax + quantize/dequantize scale buffers (zero host sync, graph-safe!).
+    unsigned int *fp8_amax_a[max_streams]{};
+    unsigned int *fp8_amax_b[max_streams]{};
+    float *fp8_scale_a[max_streams]{};
+    float *fp8_inv_a[max_streams]{};
+    float *fp8_scale_b[max_streams]{};
+    float *fp8_inv_b[max_streams]{};
+    float *fp8_ch_inv_a[max_streams]{};
+    float *fp8_ch_inv_b[max_streams]{};
+    size_t fp8_ch_a_cap[max_streams]{};
+    size_t fp8_ch_b_cap[max_streams]{};
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
     int cc_major = 7;
     int cc_minor = 5;
@@ -292,6 +306,9 @@ class CublasLtEngine {
         const bool desc_ok =
             create_descs(key, bias, entry.desc, entry.lB, entry.lA, entry.lC) == CUBLAS_STATUS_SUCCESS;
         entry.last_bias = bias;
+        entry.last_scale_a = fp8_unit_scale;
+        entry.last_scale_b = fp8_unit_scale;
+        entry.last_scale_d = fp8_unit_scale;
 
         cublasLtMatmulPreference_t pref = nullptr;
         if (desc_ok && cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
@@ -409,7 +426,10 @@ class CublasLtEngine {
 
     int execute_lt_direct(cudaStream_t stream, unsigned stream_idx, const Key &key,
                           const void *pa, const void *pb, const void *bias,
-                          const void *c_ptr, void *out) {
+                          const void *c_ptr, void *out,
+                          const float *scale_a_ptr = nullptr,
+                          const float *scale_b_ptr = nullptr,
+                          const float *scale_d_ptr = nullptr) {
         CachedAlgo &ca = lookup_or_tune(key, bias, pa, pb, c_ptr, out, stream, stream_idx);
         if (!ca.valid) return HE_BLAS;
         if (ca.use_custom_small) {
@@ -422,6 +442,35 @@ class CublasLtEngine {
                 return HE_BLAS;
             }
             ca.last_bias = bias;
+        }
+        if (is_fp8_dtype(key.in_a_dtype) || is_fp8_dtype(key.in_b_dtype)) {
+            // Note: cuBLASLt computes C^T = B^T @ A^T, so cuBLASLt A_SCALE scales `pb` and B_SCALE scales `pa`!
+            const float *lt_sa = scale_b_ptr ? scale_b_ptr : fp8_unit_scale;
+            const float *lt_sb = scale_a_ptr ? scale_a_ptr : fp8_unit_scale;
+            if (lt_sa != ca.last_scale_a) {
+                if (cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                                   &lt_sa, sizeof(lt_sa)) != CUBLAS_STATUS_SUCCESS) {
+                    return HE_BLAS;
+                }
+                ca.last_scale_a = lt_sa;
+            }
+            if (lt_sb != ca.last_scale_b) {
+                if (cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                                   &lt_sb, sizeof(lt_sb)) != CUBLAS_STATUS_SUCCESS) {
+                    return HE_BLAS;
+                }
+                ca.last_scale_b = lt_sb;
+            }
+        }
+        if (is_fp8_dtype(key.out_dtype)) {
+            const float *lt_sd = scale_d_ptr ? scale_d_ptr : fp8_unit_scale;
+            if (lt_sd != ca.last_scale_d) {
+                if (cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER,
+                                                   &lt_sd, sizeof(lt_sd)) != CUBLAS_STATUS_SUCCESS) {
+                    return HE_BLAS;
+                }
+                ca.last_scale_d = lt_sd;
+            }
         }
         const float alpha = 1.0f;
         const float beta = key.add_c ? 1.0f : 0.0f;
@@ -462,6 +511,18 @@ public:
         HE_TRY(status(cudaMalloc(&fp8_unit_scale, sizeof(float))));
         const float one = 1.0f;
         HE_TRY(status(cudaMemcpy(fp8_unit_scale, &one, sizeof(float), cudaMemcpyHostToDevice)));
+        for (unsigned i = 0; i < max_streams; ++i) {
+            HE_TRY(status(cudaMalloc(&fp8_amax_a[i], sizeof(unsigned int))));
+            HE_TRY(status(cudaMalloc(&fp8_amax_b[i], sizeof(unsigned int))));
+            HE_TRY(status(cudaMalloc(&fp8_scale_a[i], sizeof(float))));
+            HE_TRY(status(cudaMalloc(&fp8_inv_a[i], sizeof(float))));
+            HE_TRY(status(cudaMalloc(&fp8_scale_b[i], sizeof(float))));
+            HE_TRY(status(cudaMalloc(&fp8_inv_b[i], sizeof(float))));
+            HE_TRY(status(cudaMemcpy(fp8_scale_a[i], &one, sizeof(float), cudaMemcpyHostToDevice)));
+            HE_TRY(status(cudaMemcpy(fp8_inv_a[i], &one, sizeof(float), cudaMemcpyHostToDevice)));
+            HE_TRY(status(cudaMemcpy(fp8_scale_b[i], &one, sizeof(float), cudaMemcpyHostToDevice)));
+            HE_TRY(status(cudaMemcpy(fp8_inv_b[i], &one, sizeof(float), cudaMemcpyHostToDevice)));
+        }
         return HE_OK;
     }
 
@@ -520,6 +581,14 @@ public:
             fp8_unit_scale = nullptr;
         }
         for (unsigned i = 0; i < max_streams; ++i) {
+            if (fp8_amax_a[i]) { cudaFree(fp8_amax_a[i]); fp8_amax_a[i] = nullptr; }
+            if (fp8_amax_b[i]) { cudaFree(fp8_amax_b[i]); fp8_amax_b[i] = nullptr; }
+            if (fp8_scale_a[i]) { cudaFree(fp8_scale_a[i]); fp8_scale_a[i] = nullptr; }
+            if (fp8_inv_a[i]) { cudaFree(fp8_inv_a[i]); fp8_inv_a[i] = nullptr; }
+            if (fp8_scale_b[i]) { cudaFree(fp8_scale_b[i]); fp8_scale_b[i] = nullptr; }
+            if (fp8_inv_b[i]) { cudaFree(fp8_inv_b[i]); fp8_inv_b[i] = nullptr; }
+            if (fp8_ch_inv_a[i]) { cudaFree(fp8_ch_inv_a[i]); fp8_ch_inv_a[i] = nullptr; fp8_ch_a_cap[i] = 0; }
+            if (fp8_ch_inv_b[i]) { cudaFree(fp8_ch_inv_b[i]); fp8_ch_inv_b[i] = nullptr; fp8_ch_b_cap[i] = 0; }
             if (out_f32_scratch[i]) {
                 cudaFree(out_f32_scratch[i]);
                 out_f32_scratch[i] = nullptr;
@@ -605,19 +674,67 @@ public:
 
         const void *pa = a;
         const void *pb = b;
+        const float *dyn_inv_a = nullptr;
+        const float *dyn_inv_b = nullptr;
+        bool use_per_channel_fp8 = false;
         if (a_dtype != target_in_dt || b_dtype != target_in_dt) {
             const size_t need_a = (a_dtype != target_in_dt)
                 ? (target_in_dt == HE_DTYPE_F32 ? a_elems * 2 : a_elems) : 0;
             const size_t need_b = (b_dtype != target_in_dt)
                 ? (target_in_dt == HE_DTYPE_F32 ? b_elems * 2 : b_elems) : 0;
             HE_TRY(ensure_stream_scratch(stream, stream_idx, need_a, need_b));
-            if (a_dtype != target_in_dt) {
-                HE_TRY(launch_cast(stream, a_dtype, target_in_dt, a_elems, a, cast_a[stream_idx]));
-                pa = cast_a[stream_idx];
-            }
-            if (b_dtype != target_in_dt) {
-                HE_TRY(launch_cast(stream, b_dtype, target_in_dt, b_elems, b, cast_b[stream_idx]));
-                pb = cast_b[stream_idx];
+            if (is_fp8_dtype(target_in_dt)) {
+                // Per-channel (rowwise A & colwise B) scaling for unbatched, untransposed linear GEMMs
+                // without fused bias/residual epilogues; dynamic per-tensor amax scaling otherwise!
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                                        cap_st != cudaStreamCaptureStatusNone);
+                const bool can_pc = (batches == 1 && !trans_a && trans_b &&
+                                     epi == LT_EPI_NONE && !add_c &&
+                                     a_dtype != target_in_dt && b_dtype != target_in_dt &&
+                                     (!capturing || (fp8_ch_a_cap[stream_idx] >= static_cast<size_t>(m) &&
+                                                     fp8_ch_b_cap[stream_idx] >= static_cast<size_t>(n))));
+                if (can_pc) {
+                    HE_TRY(grow_dev_buf(fp8_ch_inv_a[stream_idx], fp8_ch_a_cap[stream_idx],
+                                        static_cast<size_t>(m), nullptr));
+                    HE_TRY(grow_dev_buf(fp8_ch_inv_b[stream_idx], fp8_ch_b_cap[stream_idx],
+                                        static_cast<size_t>(n), nullptr));
+                    HE_TRY(launch_fp8_per_channel_quant(
+                        stream, a_dtype, target_in_dt, uint64_t(m), uint64_t(k),
+                        a, reinterpret_cast<uint8_t *>(cast_a[stream_idx]), fp8_ch_inv_a[stream_idx]));
+                    HE_TRY(launch_fp8_per_channel_quant(
+                        stream, b_dtype, target_in_dt, uint64_t(n), uint64_t(k),
+                        b, reinterpret_cast<uint8_t *>(cast_b[stream_idx]), fp8_ch_inv_b[stream_idx]));
+                    pa = cast_a[stream_idx];
+                    pb = cast_b[stream_idx];
+                    use_per_channel_fp8 = true;
+                } else {
+                    if (a_dtype != target_in_dt) {
+                        HE_TRY(launch_fp8_dynamic_quant(
+                            stream, a_dtype, target_in_dt, a_elems, a,
+                            reinterpret_cast<uint8_t *>(cast_a[stream_idx]),
+                            fp8_amax_a[stream_idx], fp8_scale_a[stream_idx], fp8_inv_a[stream_idx]));
+                        pa = cast_a[stream_idx];
+                        dyn_inv_a = fp8_inv_a[stream_idx];
+                    }
+                    if (b_dtype != target_in_dt) {
+                        HE_TRY(launch_fp8_dynamic_quant(
+                            stream, b_dtype, target_in_dt, b_elems, b,
+                            reinterpret_cast<uint8_t *>(cast_b[stream_idx]),
+                            fp8_amax_b[stream_idx], fp8_scale_b[stream_idx], fp8_inv_b[stream_idx]));
+                        pb = cast_b[stream_idx];
+                        dyn_inv_b = fp8_inv_b[stream_idx];
+                    }
+                }
+            } else {
+                if (a_dtype != target_in_dt) {
+                    HE_TRY(launch_cast(stream, a_dtype, target_in_dt, a_elems, a, cast_a[stream_idx]));
+                    pa = cast_a[stream_idx];
+                }
+                if (b_dtype != target_in_dt) {
+                    HE_TRY(launch_cast(stream, b_dtype, target_in_dt, b_elems, b, cast_b[stream_idx]));
+                    pb = cast_b[stream_idx];
+                }
             }
         }
 
@@ -636,16 +753,24 @@ public:
 
         const Key key{m, n, k, batches, trans_a, trans_b, epi, add_c, eff_mode,
                       target_in_dt, target_in_dt, lt_out_dt, eff_bdt};
-        int rc = execute_lt_direct(stream, stream_idx, key, pa, pb, bias, c_ptr, lt_out);
+        int rc = execute_lt_direct(stream, stream_idx, key, pa, pb, bias, c_ptr, lt_out,
+                                   dyn_inv_a, dyn_inv_b, nullptr);
         if (rc != HE_OK && lt_out_dt != HE_DTYPE_F32 && !add_c) {
             HE_TRY(ensure_stream_scratch(stream, stream_idx, 0, 0, out_elems));
             lt_out = out_f32_scratch[stream_idx];
             lt_out_dt = HE_DTYPE_F32;
             const Key f32_key{m, n, k, batches, trans_a, trans_b, epi, false, eff_mode,
                               target_in_dt, target_in_dt, HE_DTYPE_F32, eff_bdt};
-            rc = execute_lt_direct(stream, stream_idx, f32_key, pa, pb, bias, nullptr, lt_out);
+            rc = execute_lt_direct(stream, stream_idx, f32_key, pa, pb, bias, nullptr, lt_out,
+                                   dyn_inv_a, dyn_inv_b, nullptr);
+        }
+        if (rc == HE_OK && use_per_channel_fp8) {
+            HE_TRY(launch_fp8_apply_channel_scales(
+                stream, uint64_t(m), uint64_t(n),
+                fp8_ch_inv_a[stream_idx], fp8_ch_inv_b[stream_idx], lt_out_dt, lt_out));
         }
         if (rc != HE_OK && is_fp8_dtype(target_in_dt)) {
+            use_per_channel_fp8 = false;
             HE_TRY(ensure_stream_scratch(stream, stream_idx, a_elems, b_elems));
             HE_TRY(launch_cast(stream, a_dtype, HE_DTYPE_F16, a_elems, a, cast_a[stream_idx]));
             HE_TRY(launch_cast(stream, b_dtype, HE_DTYPE_F16, b_elems, b, cast_b[stream_idx]));

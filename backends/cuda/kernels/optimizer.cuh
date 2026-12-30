@@ -662,4 +662,12 @@ __global__ void pack_validation_kernel(const int *invalid, const float *objectiv
     }
 }
 
+__global__ void pack_validation_typed_kernel(const int *invalid, uint32_t obj_dtype,
+                                             const void *objective, HostValidation *dst) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        dst->failed = *invalid;
+        dst->loss = load_scalar_as_f32(objective, obj_dtype, 0);
+    }
+}
+
 } // namespace heme

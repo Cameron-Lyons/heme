@@ -2,6 +2,7 @@
 // WMMA/varlen/Dh=256 FlashAttention, PagedAttention, quantized/Conv3d/MoE kernels,
 // custom op hooks, overlapped multi-node NCCL collectives, and `heme_backend_v1` export.
 #include "dag.cuh"
+#include "../common/dlpack_util.hpp"
 #include "../common/engine.hpp"
 #include "fusion.cuh"
 #include "gemm.hpp"
@@ -10,11 +11,98 @@
 #include "nccl.cuh"
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace heme {
 
+enum class CudaBufKind : uint8_t {
+    Owned = 0,
+    ImportedIpc = 1,
+    ImportedDlpack = 2
+};
+
+struct CudaBufStorage {
+    int32_t device = -1;
+    void *ptr = nullptr;
+    uint64_t count = 0;
+    uint32_t dtype = HE_DTYPE_F32;
+    uint64_t byte_size = 0;
+    CudaBufKind kind = CudaBufKind::Owned;
+    DLManagedTensor *dl_owner = nullptr;
+
+    ~CudaBufStorage() {
+        if (kind == CudaBufKind::ImportedDlpack) {
+            if (dl_owner && dl_owner->deleter) dl_owner->deleter(dl_owner);
+            return;
+        }
+        if (!ptr) return;
+        if (device >= 0 && cudaSetDevice(device) != cudaSuccess) return;
+        if (kind == CudaBufKind::ImportedIpc) {
+            (void)cudaIpcCloseMemHandle(ptr);
+        } else {
+            (void)cudaFree(ptr);
+        }
+        ptr = nullptr;
+    }
+};
+
+struct CudaBufHandle {
+    std::shared_ptr<CudaBufStorage> storage;
+};
+
+struct CudaDlpackManager {
+    std::shared_ptr<CudaBufStorage> storage;
+    int64_t shape[HEME_RANK]{};
+};
+
+inline void cuda_dlpack_deleter(DLManagedTensor *self) {
+    if (!self) return;
+    delete static_cast<CudaDlpackManager *>(self->manager_ctx);
+    delete self;
+}
+
+inline int matmul_f64(cublasHandle_t blas, const HemeSpec &s,
+                      const double *a, const double *b, double *out) {
+    const int m = static_cast<int>(s.rows);
+    const int n = static_cast<int>(s.cols);
+    const int k = static_cast<int>(s.inner);
+    const uint64_t lhs_size = s.rows * s.inner;
+    const uint64_t rhs_size = s.inner * s.cols;
+    const uint64_t dst_size = s.rows * s.cols;
+    const uint64_t batches = s.count / dst_size;
+    const double alpha = 1.0, beta = 0.0;
+    auto multiply = [&](const double *lhs, const double *rhs, double *dst, int rows) {
+        return cublasDgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, n, rows, k, &alpha,
+                           rhs, n, lhs, k, &beta, dst, n) == CUBLAS_STATUS_SUCCESS
+                   ? HE_OK
+                   : HE_BLAS;
+    };
+    if (batches == 1) return multiply(a, b, out, m);
+    const auto layout = batch_layout(s);
+    if (layout == BatchLayout::SharedRight && batches <= static_cast<uint64_t>(INT_MAX) / s.rows) {
+        return multiply(a, b, out, static_cast<int>(batches * s.rows));
+    }
+    if (layout == BatchLayout::Paired && batches <= static_cast<uint64_t>(INT_MAX)) {
+        return cublasDgemmStridedBatched(
+                   blas, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha,
+                   b, n, rhs_size, a, k, lhs_size, &beta, out, n, dst_size,
+                   static_cast<int>(batches)) == CUBLAS_STATUS_SUCCESS
+                   ? HE_OK
+                   : HE_BLAS;
+    }
+    for (uint64_t bi = 0; bi < batches; ++bi) {
+        const double *lhs = a + offset(s, bi, s.left) * lhs_size;
+        const double *rhs = b + offset(s, bi, s.right) * rhs_size;
+        HE_TRY(multiply(lhs, rhs, out + bi * dst_size, m));
+    }
+    return HE_OK;
+}
+
 struct Cuda {
+    static constexpr bool supports_typed_objective = true;
     static constexpr unsigned num_streams = 4;
     static constexpr uint32_t max_mlp2_parts = 48;
     static constexpr size_t max_stage_bytes = 16ULL * 1024 * 1024;
@@ -42,6 +130,9 @@ struct Cuda {
     cudaStream_t comm_stream = nullptr;
     cudaEvent_t comm_ready_ev = nullptr;
     cudaEvent_t comm_done_ev = nullptr;
+    cudaEvent_t async_in_ev = nullptr;
+    cudaEvent_t async_out_ev = nullptr;
+    bool comm_pending = false;
     std::vector<cudaEvent_t> event_pool;
     cublasHandle_t blas = nullptr;
     CublasLtEngine lt{};
@@ -118,8 +209,8 @@ struct Cuda {
     int end_comm() {
         HE_TRY(activate());
         HE_TRY(status(cudaEventRecord(comm_done_ev, comm_stream)));
-        HE_TRY(status(cudaStreamWaitEvent(stream, comm_done_ev, 0)));
-        return status(cudaStreamSynchronize(comm_stream));
+        comm_pending = true;
+        return status(cudaStreamWaitEvent(stream, comm_done_ev, 0));
     }
 
     int apply_blas_math_mode() {
@@ -175,6 +266,8 @@ struct Cuda {
         HE_TRY(status(cudaStreamCreateWithFlags(&comm_stream, cudaStreamNonBlocking)));
         HE_TRY(status(cudaEventCreateWithFlags(&comm_ready_ev, cudaEventDisableTiming)));
         HE_TRY(status(cudaEventCreateWithFlags(&comm_done_ev, cudaEventDisableTiming)));
+        HE_TRY(status(cudaEventCreateWithFlags(&async_in_ev, cudaEventDisableTiming)));
+        HE_TRY(status(cudaEventCreateWithFlags(&async_out_ev, cudaEventDisableTiming)));
         HE_TRY(status(cudaEventCreateWithFlags(&stage_done_ev, cudaEventDisableTiming)));
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
             cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
@@ -208,13 +301,15 @@ struct Cuda {
     }
 
     ~Cuda() {
-        if (device >= 0) (void)activate();
+        if (device >= 0 && cudaSetDevice(device) != cudaSuccess) return;
         if (comm_stream) cudaStreamSynchronize(comm_stream);
         if (stream) cudaStreamSynchronize(stream);
         graph_cache.destroy();
         if (prof_ev1) cudaEventDestroy(prof_ev1);
         if (prof_ev0) cudaEventDestroy(prof_ev0);
         if (stage_done_ev) cudaEventDestroy(stage_done_ev);
+        if (async_out_ev) cudaEventDestroy(async_out_ev);
+        if (async_in_ev) cudaEventDestroy(async_in_ev);
         if (comm_done_ev) cudaEventDestroy(comm_done_ev);
         if (comm_ready_ev) cudaEventDestroy(comm_ready_ev);
         for (cudaEvent_t ev : event_pool) cudaEventDestroy(ev);
@@ -293,6 +388,10 @@ struct Cuda {
     }
 
     int sync() {
+        if (comm_pending) {
+            HE_TRY(status(cudaStreamSynchronize(comm_stream)));
+            comm_pending = false;
+        }
         const int rc = status(cudaStreamSynchronize(stream));
         stage_busy = false;
         return rc;
@@ -413,6 +512,15 @@ struct Cuda {
 
     int stage_validation(const float *objective) {
         pack_validation_kernel<<<1, 1, 0, stream>>>(invalid, objective, dev_val);
+        HE_TRY(status(cudaGetLastError()));
+        if (mapped_val) return HE_OK;
+        return status(cudaMemcpyAsync(host_val, dev_val, sizeof(HostValidation),
+                                      cudaMemcpyDeviceToHost, stream));
+    }
+
+    int stage_validation_slot(const Slot &obj) {
+        if (obj.dtype == HE_DTYPE_F32) return stage_validation(obj.data);
+        pack_validation_typed_kernel<<<1, 1, 0, stream>>>(invalid, obj.dtype, obj.raw(), dev_val);
         HE_TRY(status(cudaGetLastError()));
         if (mapped_val) return HE_OK;
         return status(cudaMemcpyAsync(host_val, dev_val, sizeof(HostValidation),
@@ -824,6 +932,28 @@ struct Cuda {
                               slots[c_slot].raw(), dst.raw());
             return status(cudaGetLastError());
         }
+        if (s.op == HE_OP_FLASH_ATTN_VARLEN) {
+            const uint32_t num_seqs = static_cast<uint32_t>(s.dims[0]);
+            const uint32_t max_seqlen_q = static_cast<uint32_t>(s.dims[1]);
+            const uint32_t Hq = static_cast<uint32_t>(s.dims[2]);
+            const uint32_t Hkv = static_cast<uint32_t>(s.dims[3]);
+            const uint32_t Dh = static_cast<uint32_t>(s.dims[4]);
+            const uint64_t total_k = s.dims[6];
+            const int32_t window_size = static_cast<int32_t>(s.dims[7]);
+            const uint32_t scale_bits = static_cast<uint32_t>(s.flags & 0xffffffffULL);
+            const float scale = scale_bits ? bits_to_float(scale_bits)
+                                           : (1.0f / std::sqrt(static_cast<float>(Dh)));
+            const bool causal = ((s.flags >> 32) & 1ULL) != 0;
+            const float dropout_p = bits_to_float(static_cast<uint32_t>(s.left[0] & 0xffffffffULL));
+            const uint64_t dropout_seed = s.left[1];
+            HE_TRY(status(cudaMemsetAsync(dst.raw(), 0, static_cast<size_t>(dst.byte_size), st)));
+            launch_flash_attn_varlen_slot(
+                st, num_seqs, max_seqlen_q, Hq, Hkv, Dh, total_k,
+                slots[a_slot].dtype, slots[b_slot].dtype, slots[c_slot].dtype, dst.dtype,
+                slots[a_slot].raw(), slots[b_slot].raw(), slots[c_slot].raw(),
+                scale, window_size, causal, dropout_p, dropout_seed, dst.raw());
+            return status(cudaGetLastError());
+        }
         if (s.op == HE_CUSTOM) {
             if (s.flags == 0 || s.flags > custom_ops.size()) return HE_INVALID;
             const auto &entry = custom_ops[static_cast<size_t>(s.flags - 1)];
@@ -848,6 +978,12 @@ struct Cuda {
             return entry.fn(&args, entry.user_data);
         }
         if (s.op == HE_MATMUL) {
+            if (slots[a_slot].dtype == HE_DTYPE_F64 && slots[b_slot].dtype == HE_DTYPE_F64 &&
+                dst.dtype == HE_DTYPE_F64 && st_idx == 0) {
+                return matmul_f64(blas, s, static_cast<const double *>(slots[a_slot].raw()),
+                                  static_cast<const double *>(slots[b_slot].raw()),
+                                  static_cast<double *>(dst.raw()));
+            }
             return launch_matmul_typed(st, st_idx, s,
                                        slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
                                        slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
@@ -866,6 +1002,200 @@ struct Cuda {
                               has_a ? slots[a_slot].data : nullptr,
                               has_b ? slots[b_slot].data : nullptr,
                               has_c ? slots[c_slot].data : nullptr, dst.data);
+        }
+
+        // Native typed structural / indexing / scatter / gather / TopK kernels
+        // (zero float32 truncation on I64/I32 indices or F64/I64/I32/F16/BF16/FP8 values!).
+        if (s.op == HE_SELECT) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            select_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.count, slots[a_slot].dtype, slots[b_slot].dtype, slots[c_slot].dtype, dst.dtype,
+                slots[a_slot].raw(), slots[b_slot].raw(), slots[c_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_SLICE) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            slice_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.left[1], s.cols, s.left[2], s.inner,
+                slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_CONCAT) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            concat_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.left[1], s.inner,
+                slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
+                slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_PAD) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            pad_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.cols, s.left[0], s.left[1], s.left[2],
+                static_cast<uint32_t>(s.flags), s.inner,
+                slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_GATHER_AXIS) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            gather_axis_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner,
+                slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
+                slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_SCATTER_ADD) {
+            if (slots[a_slot].dtype == dst.dtype) {
+                HE_TRY(status(cudaMemcpyAsync(dst.raw(), slots[a_slot].raw(),
+                                              static_cast<size_t>(dst.byte_size),
+                                              cudaMemcpyDeviceToDevice, st)));
+            } else {
+                HE_TRY(launch_cast(st, slots[a_slot].dtype, dst.dtype, s.count,
+                                   slots[a_slot].raw(), dst.raw()));
+            }
+            const uint64_t work = s.rows * s.cols * s.inner;
+            const unsigned blocks = grid_size((work + block_size - 1) / block_size);
+            scatter_add_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner,
+                slots[b_slot].dtype, slots[c_slot].dtype, dst.dtype,
+                slots[b_slot].raw(), slots[c_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_INDEX_SELECT) {
+            const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+            index_select_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner,
+                slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
+                slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_INDEX_ADD) {
+            if (slots[a_slot].dtype == dst.dtype) {
+                HE_TRY(status(cudaMemcpyAsync(dst.raw(), slots[a_slot].raw(),
+                                              static_cast<size_t>(dst.byte_size),
+                                              cudaMemcpyDeviceToDevice, st)));
+            } else {
+                HE_TRY(launch_cast(st, slots[a_slot].dtype, dst.dtype, s.count,
+                                   slots[a_slot].raw(), dst.raw()));
+            }
+            const uint64_t work = s.rows * s.cols * s.inner;
+            const unsigned blocks = grid_size((work + block_size - 1) / block_size);
+            index_add_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.left[0], s.cols, s.inner,
+                slots[b_slot].dtype, slots[c_slot].dtype, dst.dtype,
+                slots[b_slot].raw(), slots[c_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+        if (s.op == HE_TOPK_INDICES) {
+            const uint64_t slices = s.rows * s.inner;
+            const unsigned blocks = grid_size((slices + block_size - 1) / block_size);
+            topk_indices_typed_kernel<<<blocks, block_size, 0, st>>>(
+                s.rows, s.cols, s.left[0], s.inner, s.flags != 0,
+                slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+            return status(cudaGetLastError());
+        }
+
+        // Native IEEE-754 F64 compute path (zero f32 truncation).
+        if (has_a && slots[a_slot].dtype == HE_DTYPE_F64 &&
+            (!has_b || slots[b_slot].dtype == HE_DTYPE_F64) &&
+            (dst.dtype == HE_DTYPE_F64 || is_reduce_op(s.op))) {
+            if (is_reduce_op(s.op)) {
+                reduce_f64_kernel<<<grid_size(s.count), row_threads(s.count, s.cols), 0, st>>>(
+                    s, dst.dtype, static_cast<const double *>(slots[a_slot].raw()), dst.raw());
+                return status(cudaGetLastError());
+            }
+            if (dst.dtype == HE_DTYPE_F64 &&
+                (is_unary_op(s.op) || is_binary_op(s.op) || s.op == HE_GATHER)) {
+                const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+                if (is_ext_unary_op(s.op) || s.op == HE_POW) {
+                    map_f64_ext_kernel<<<blocks, block_size, 0, st>>>(
+                        s, static_cast<const double *>(slots[a_slot].raw()),
+                        has_b ? static_cast<const double *>(slots[b_slot].raw()) : nullptr,
+                        static_cast<double *>(dst.raw()));
+                } else {
+                    map_f64_basic_kernel<<<blocks, block_size, 0, st>>>(
+                        s, static_cast<const double *>(slots[a_slot].raw()),
+                        has_b ? static_cast<const double *>(slots[b_slot].raw()) : nullptr,
+                        static_cast<double *>(dst.raw()));
+                }
+                return status(cudaGetLastError());
+            }
+        }
+
+        // Native exact integer compute path for I64/I32/I16/I8/U64/U32/U16/U8/BOOL (zero f32 truncation!).
+        const bool int_inputs =
+            has_a && (is_int_dtype(slots[a_slot].dtype) || slots[a_slot].dtype == HE_DTYPE_BOOL) &&
+            (!has_b || is_int_dtype(slots[b_slot].dtype) || slots[b_slot].dtype == HE_DTYPE_BOOL);
+        if (int_inputs) {
+            if (is_reduce_op(s.op)) {
+                const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+                reduce_int_kernel<<<blocks, block_size, 0, st>>>(
+                    s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+                return status(cudaGetLastError());
+            }
+            const bool exact_int_op =
+                s.op == HE_GATHER || s.op == HE_COPY || s.op == HE_NEG || s.op == HE_SQUARE ||
+                s.op == HE_RELU || s.op == HE_POSITIVE || s.op == HE_ABS || s.op == HE_SIGN ||
+                s.op == HE_FLOOR || s.op == HE_CEIL || s.op == HE_ROUND || is_binary_op(s.op);
+            if (exact_int_op && (is_int_dtype(dst.dtype) || dst.dtype == HE_DTYPE_BOOL)) {
+                const bool use_u =
+                    is_unsigned_int_dtype(slots[a_slot].dtype) &&
+                    (!has_b || is_unsigned_int_dtype(slots[b_slot].dtype) || slots[b_slot].dtype == HE_DTYPE_BOOL);
+                const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+                map_int_kernel<<<blocks, block_size, 0, st>>>(
+                    s, slots[a_slot].dtype, has_b ? slots[b_slot].dtype : static_cast<uint32_t>(HE_DTYPE_I64),
+                    dst.dtype, use_u, slots[a_slot].raw(), has_b ? slots[b_slot].raw() : nullptr, dst.raw());
+                return status(cudaGetLastError());
+            }
+        }
+
+        // Native FP16 / BF16 reductions (including argmax/argmin with integer/f32 output!).
+        if (is_reduce_op(s.op) && has_a &&
+            (slots[a_slot].dtype == HE_DTYPE_F16 || slots[a_slot].dtype == HE_DTYPE_BF16)) {
+            launch_reduce_half(st, s, slots[a_slot].dtype == HE_DTYPE_BF16, dst.dtype,
+                               static_cast<const uint16_t *>(slots[a_slot].raw()), dst.raw());
+            return status(cudaGetLastError());
+        }
+
+        // Native FP8 (E4M3FN / E5M2) flat elementwise fast path (zero F32 staging casts!).
+        if (dst.dtype == HE_DTYPE_F8_E4M3 || dst.dtype == HE_DTYPE_F8_E5M2) {
+            const uint32_t dt = dst.dtype;
+            const bool is_e5m2 = (dt == HE_DTYPE_F8_E5M2);
+            auto *out8 = static_cast<uint8_t *>(dst.raw());
+            if ((is_basic_unary_op(s.op) || s.op == HE_SILU || s.op == HE_GELU ||
+                 s.op == HE_ABS || s.op == HE_RSQRT) &&
+                s.rank == 0 && has_a && slots[a_slot].dtype == dt) {
+                launch_flat_fp8(st, s.op, s.count, FLAT_UNARY, is_e5m2,
+                                slots[a_slot].raw(), nullptr, dt, out8);
+                return status(cudaGetLastError());
+            }
+            if (is_basic_binary_op(s.op) && has_a && has_b) {
+                if (s.rank == 0 && slots[a_slot].dtype == dt && slots[b_slot].dtype == dt) {
+                    launch_flat_fp8(st, s.op, s.count, FLAT_BINARY, is_e5m2,
+                                    slots[a_slot].raw(), slots[b_slot].raw(), dt, out8);
+                    return status(cudaGetLastError());
+                }
+                if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0 &&
+                    slots[a_slot].dtype == dt && is_float_dtype(slots[b_slot].dtype)) {
+                    launch_flat_fp8(st, s.op, s.count, FLAT_RIGHT_SCALAR, is_e5m2,
+                                    slots[a_slot].raw(), slots[b_slot].raw(),
+                                    slots[b_slot].dtype, out8);
+                    return status(cudaGetLastError());
+                }
+                if (s.rank == 1 && s.left[0] == 0 && s.right[0] == 1 &&
+                    slots[b_slot].dtype == dt && is_float_dtype(slots[a_slot].dtype)) {
+                    launch_flat_fp8(st, s.op, s.count, FLAT_LEFT_SCALAR, is_e5m2,
+                                    slots[a_slot].raw(), slots[b_slot].raw(),
+                                    slots[a_slot].dtype, out8);
+                    return status(cudaGetLastError());
+                }
+            }
+            if (s.op == HE_GATHER && has_a && s.rank == 1 && s.left[0] == 0 &&
+                is_float_dtype(slots[a_slot].dtype)) {
+                launch_flat_fp8(st, s.op, s.count, FLAT_FILL, is_e5m2,
+                                slots[a_slot].raw(), nullptr, slots[a_slot].dtype, out8);
+                return status(cudaGetLastError());
+            }
         }
 
         // Native FP16 / BF16 direct compute fast path (zero F32 staging casts!).
@@ -1068,7 +1398,10 @@ struct Cuda {
         const bool allow_full_fusion = !pool_active && !has_typed;
         const bool allow_typed_fusion = !pool_active && has_typed;
         const bool allow_pool_fusion = pool_active && !has_typed;
-        const bool eff_elide = (allow_full_fusion || allow_typed_fusion || allow_pool_fusion) && elide_dead;
+        const bool allow_pool_typed_fusion = pool_active && has_typed;
+        const bool eff_elide =
+            (allow_full_fusion || allow_typed_fusion || allow_pool_fusion || allow_pool_typed_fusion) &&
+            elide_dead;
 
         ScheduleState state(slots, count, training, eff_elide, updates, changes, objective,
                             blas, &lt, reduce_scratch, invalid, allow_full_fusion, pool_active);
@@ -1122,43 +1455,48 @@ struct Cuda {
                 ++i;
                 continue;
             }
+            auto try_pooled_fuse = [&](auto &&fuse_fn) -> bool {
+                const uint64_t saved_i = i;
+                const size_t saved_tasks = state.tasks.size();
+                if (!fuse_fn(state, i)) return false;
+                bool safe = true;
+                for (size_t tk = saved_tasks; tk < state.tasks.size() && safe; ++tk) {
+                    if (!state.pool_task_safe(state.tasks[tk])) safe = false;
+                }
+                for (size_t t1 = saved_tasks; t1 < state.tasks.size() && safe; ++t1) {
+                    for (size_t t2 = t1 + 1; t2 < state.tasks.size() && safe; ++t2) {
+                        for (uint64_t w : state.tasks[t1].writes) {
+                            if (state.elided_slots[w]) continue;
+                            for (uint64_t r : state.tasks[t2].reads) {
+                                if (r != w && ScheduleState::ranges_overlap(slots[w], slots[r])) {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                            if (!safe) break;
+                        }
+                    }
+                }
+                if (safe) return true;
+                // Roll back unsafe pooled fusion (buffer overlap detected) and emit op unfused.
+                for (size_t tk = saved_tasks; tk < state.tasks.size(); ++tk) {
+                    for (uint64_t w : state.tasks[tk].writes) {
+                        state.elided_slots[w] = 0;
+                        state.checked[w] = 0;
+                    }
+                }
+                state.tasks.resize(saved_tasks);
+                i = saved_i;
+                return false;
+            };
             if (allow_full_fusion) {
                 if (try_fuse_next(state, i)) continue;
             } else if (allow_typed_fusion) {
                 if (try_fuse_typed_next(state, i)) continue;
             } else if (allow_pool_fusion) {
-                const uint64_t saved_i = i;
-                const size_t saved_tasks = state.tasks.size();
-                if (try_fuse_next(state, i)) {
-                    bool safe = true;
-                    for (size_t tk = saved_tasks; tk < state.tasks.size() && safe; ++tk) {
-                        if (!state.pool_task_safe(state.tasks[tk])) safe = false;
-                    }
-                    for (size_t t1 = saved_tasks; t1 < state.tasks.size() && safe; ++t1) {
-                        for (size_t t2 = t1 + 1; t2 < state.tasks.size() && safe; ++t2) {
-                            for (uint64_t w : state.tasks[t1].writes) {
-                                if (state.elided_slots[w]) continue;
-                                for (uint64_t r : state.tasks[t2].reads) {
-                                    if (r != w && ScheduleState::ranges_overlap(slots[w], slots[r])) {
-                                        safe = false;
-                                        break;
-                                    }
-                                }
-                                if (!safe) break;
-                            }
-                        }
-                    }
-                    if (safe) continue;
-                    // Roll back unsafe pooled fusion (buffer overlap detected) and emit op unfused.
-                    for (size_t tk = saved_tasks; tk < state.tasks.size(); ++tk) {
-                        for (uint64_t w : state.tasks[tk].writes) {
-                            state.elided_slots[w] = 0;
-                            state.checked[w] = 0;
-                        }
-                    }
-                    state.tasks.resize(saved_tasks);
-                    i = saved_i;
-                }
+                if (try_pooled_fuse(try_fuse_next)) continue;
+            } else if (allow_pool_typed_fusion) {
+                if (try_pooled_fuse(try_fuse_typed_next)) continue;
             }
 
             FusedTask task;
@@ -1203,7 +1541,7 @@ struct Cuda {
         HE_TRY(dispatch_dag<num_streams>(
             state.tasks, count, stream, side_streams,
             [this](size_t idx, int &err) { return get_event(idx, err); }));
-        if (training) return stage_validation(slots[objective].data);
+        if (training) return stage_validation_slot(slots[objective]);
         return HE_OK;
     }
 
@@ -1301,6 +1639,433 @@ struct Cuda {
                       const Update *updates, size_t changes, uint64_t objective) {
         return execute_schedule(slots, size, true, true, updates, changes, objective, 0);
     }
+
+    // --- ABI v4.1 Async streams & events ---
+
+    int stream_create(void **stream_out) {
+        cudaStream_t st = nullptr;
+        HE_TRY(status(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)));
+        *stream_out = static_cast<void *>(st);
+        return HE_OK;
+    }
+
+    int stream_destroy(void *user_stream) {
+        return status(cudaStreamDestroy(static_cast<cudaStream_t>(user_stream)));
+    }
+
+    int stream_sync(void *user_stream) {
+        cudaStream_t st = user_stream ? static_cast<cudaStream_t>(user_stream) : stream;
+        return status(cudaStreamSynchronize(st));
+    }
+
+    int event_create(void **event_out) {
+        cudaEvent_t ev = nullptr;
+        HE_TRY(status(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)));
+        *event_out = static_cast<void *>(ev);
+        return HE_OK;
+    }
+
+    int event_destroy(void *ev) {
+        return status(cudaEventDestroy(static_cast<cudaEvent_t>(ev)));
+    }
+
+    int event_record(void *ev, void *user_stream) {
+        cudaStream_t st = user_stream ? static_cast<cudaStream_t>(user_stream) : stream;
+        return status(cudaEventRecord(static_cast<cudaEvent_t>(ev), st));
+    }
+
+    int event_wait(void *user_stream, void *ev) {
+        cudaStream_t st = user_stream ? static_cast<cudaStream_t>(user_stream) : stream;
+        return status(cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(ev), 0));
+    }
+
+    int execute_forward_async(const Slot *slots, uint64_t count, uint8_t phase, void *user_stream) {
+        cudaStream_t ust = static_cast<cudaStream_t>(user_stream);
+        if (ust && ust != stream) {
+            HE_TRY(status(cudaEventRecord(async_in_ev, ust)));
+            HE_TRY(status(cudaStreamWaitEvent(stream, async_in_ev, 0)));
+        }
+        HE_TRY(execute_forward(slots, count, phase));
+        if (ust && ust != stream) {
+            HE_TRY(status(cudaEventRecord(async_out_ev, stream)));
+            HE_TRY(status(cudaStreamWaitEvent(ust, async_out_ev, 0)));
+        }
+        return HE_OK;
+    }
+
+    int execute_train_async(const Slot *slots, uint64_t size,
+                            const Update *updates, size_t changes, uint64_t objective,
+                            void *user_stream, float *loss_out) {
+        cudaStream_t ust = static_cast<cudaStream_t>(user_stream);
+        if (ust && ust != stream) {
+            HE_TRY(status(cudaEventRecord(async_in_ev, ust)));
+            HE_TRY(status(cudaStreamWaitEvent(stream, async_in_ev, 0)));
+        }
+        HE_TRY(execute_train(slots, size, updates, changes, objective));
+        HE_TRY(finish_validation(loss_out));
+        if (ust && ust != stream) {
+            HE_TRY(status(cudaEventRecord(async_out_ev, stream)));
+            HE_TRY(status(cudaStreamWaitEvent(ust, async_out_ev, 0)));
+        }
+        return HE_OK;
+    }
+
+    int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *user_stream) {
+        if (bytes == 0) return HE_OK;
+        cudaStream_t st = user_stream ? static_cast<cudaStream_t>(user_stream) : stream;
+        return status(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st));
+    }
+
+    int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *user_stream) {
+        if (bytes == 0) return HE_OK;
+        cudaStream_t st = user_stream ? static_cast<cudaStream_t>(user_stream) : stream;
+        return status(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, st));
+    }
+
+    int collective_wait(void * /*comm*/, void *user_stream) {
+        if (!comm_pending) return HE_OK;
+        cudaStream_t st = user_stream ? static_cast<cudaStream_t>(user_stream) : stream;
+        return status(cudaStreamWaitEvent(st, comm_done_ev, 0));
+    }
+
+    int collective_poll(void * /*comm*/, int32_t *done_out) {
+        if (!comm_pending) {
+            *done_out = 1;
+            return HE_OK;
+        }
+        const cudaError_t err = cudaEventQuery(comm_done_ev);
+        if (err == cudaSuccess) {
+            comm_pending = false;
+            *done_out = 1;
+            return HE_OK;
+        }
+        if (err == cudaErrorNotReady) {
+            *done_out = 0;
+            return HE_OK;
+        }
+        return status(err);
+    }
+
+    // --- ABI v4.1 Persistent device buffers, D2D copy, and zero-session eager execution ---
+
+    static Cuda *acquire_eager_runtime(int32_t dev, int &err_out) {
+        static std::mutex mu;
+        static std::unordered_map<int32_t, std::unique_ptr<Cuda>> pool;
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = pool.find(dev);
+        if (it != pool.end()) {
+            err_out = it->second->activate();
+            return err_out == HE_OK ? it->second.get() : nullptr;
+        }
+        auto rt = std::make_unique<Cuda>();
+        err_out = rt->init(dev);
+        if (err_out != HE_OK) return nullptr;
+        Cuda *raw = rt.get();
+        pool.emplace(dev, std::move(rt));
+        return raw;
+    }
+
+    static int buf_alloc(int32_t dev, uint64_t count, uint32_t dtype, void **buf_out) {
+        int devices = 0;
+        HE_TRY(status(cudaGetDeviceCount(&devices)));
+        if (dev < 0 || dev >= devices) return HE_DEVICE;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+        HE_TRY(status(cudaSetDevice(dev)));
+        void *ptr = nullptr;
+        HE_TRY(status(cudaMalloc(&ptr, bytes > 0 ? static_cast<size_t>(bytes) : 1)));
+        if (bytes > 0) {
+            const int zrc = status(cudaMemset(ptr, 0, static_cast<size_t>(bytes)));
+            if (zrc != HE_OK) {
+                cudaFree(ptr);
+                return zrc;
+            }
+        }
+        auto st = std::make_shared<CudaBufStorage>();
+        st->device = dev;
+        st->ptr = ptr;
+        st->count = count;
+        st->dtype = dtype;
+        st->byte_size = bytes;
+        st->kind = CudaBufKind::Owned;
+        auto *h = new (std::nothrow) CudaBufHandle{std::move(st)};
+        if (!h) return HE_ALLOC;
+        *buf_out = h;
+        return HE_OK;
+    }
+
+    static void buf_free(void *buf) {
+        delete static_cast<CudaBufHandle *>(buf);
+    }
+
+    static int buf_write(void *buf, const uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<CudaBufHandle *>(buf);
+        if (!h || !h->storage || byte_len != h->storage->byte_size) return HE_INVALID;
+        if (byte_len == 0) return HE_OK;
+        HE_TRY(status(cudaSetDevice(h->storage->device)));
+        return status(cudaMemcpy(h->storage->ptr, data, byte_len, cudaMemcpyHostToDevice));
+    }
+
+    static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<CudaBufHandle *>(buf);
+        if (!h || !h->storage || byte_len != h->storage->byte_size) return HE_INVALID;
+        if (byte_len == 0) return HE_OK;
+        HE_TRY(status(cudaSetDevice(h->storage->device)));
+        return status(cudaMemcpy(data, h->storage->ptr, byte_len, cudaMemcpyDeviceToHost));
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
+                            void *src_buf, uint64_t src_off, size_t byte_len) {
+        auto *dh = static_cast<CudaBufHandle *>(dst_buf);
+        auto *sh = static_cast<CudaBufHandle *>(src_buf);
+        if (!dh || !sh || !dh->storage || !sh->storage) return HE_INVALID;
+        if (dst_off > dh->storage->byte_size || byte_len > dh->storage->byte_size - dst_off) {
+            return HE_INVALID;
+        }
+        if (src_off > sh->storage->byte_size || byte_len > sh->storage->byte_size - src_off) {
+            return HE_INVALID;
+        }
+        if (byte_len == 0) return HE_OK;
+        auto *dp = static_cast<uint8_t *>(dh->storage->ptr) + dst_off;
+        const auto *sp = static_cast<const uint8_t *>(sh->storage->ptr) + src_off;
+        if (dh->storage->device == sh->storage->device) {
+            HE_TRY(status(cudaSetDevice(dh->storage->device)));
+            return status(cudaMemcpy(dp, sp, byte_len, cudaMemcpyDeviceToDevice));
+        }
+        return status(cudaMemcpyPeer(dp, dh->storage->device, sp, sh->storage->device, byte_len));
+    }
+
+    static void *buf_raw_ptr(void *buf) {
+        auto *h = static_cast<CudaBufHandle *>(buf);
+        return (h && h->storage) ? h->storage->ptr : nullptr;
+    }
+
+    static bool buf_meta(void *buf, int32_t &dev, uint64_t &count,
+                         uint32_t &dtype, uint64_t &byte_size) {
+        auto *h = static_cast<CudaBufHandle *>(buf);
+        if (!h || !h->storage) return false;
+        dev = h->storage->device;
+        count = h->storage->count;
+        dtype = h->storage->dtype;
+        byte_size = h->storage->byte_size;
+        return true;
+    }
+
+    static int copy_slot_d2d(Cuda *dst_rt, void *dst_ptr,
+                             Cuda *src_rt, const void *src_ptr, size_t bytes) {
+        if (!dst_rt || !src_rt) return HE_INVALID;
+        if (bytes == 0) return HE_OK;
+        if (dst_rt->device == src_rt->device) {
+            HE_TRY(dst_rt->activate());
+            if (dst_rt->stream != src_rt->stream) {
+                HE_TRY(status(cudaEventRecord(src_rt->async_out_ev, src_rt->stream)));
+                HE_TRY(status(cudaStreamWaitEvent(dst_rt->stream, src_rt->async_out_ev, 0)));
+            }
+            HE_TRY(status(cudaMemcpyAsync(dst_ptr, src_ptr, bytes,
+                                          cudaMemcpyDeviceToDevice, dst_rt->stream)));
+            return dst_rt->sync();
+        }
+        HE_TRY(src_rt->activate());
+        HE_TRY(src_rt->sync());
+        HE_TRY(dst_rt->activate());
+        const cudaError_t prc =
+            cudaMemcpyPeerAsync(dst_ptr, dst_rt->device, src_ptr, src_rt->device, bytes, dst_rt->stream);
+        if (prc == cudaSuccess) return dst_rt->sync();
+        cudaGetLastError();
+        // Host-staged fallback if P2P is unavailable between devices.
+        std::vector<uint8_t> tmp(bytes);
+        HE_TRY(src_rt->activate());
+        HE_TRY(src_rt->read_bytes(src_ptr, tmp.data(), bytes));
+        HE_TRY(dst_rt->activate());
+        return dst_rt->write_bytes(dst_ptr, tmp.data(), bytes);
+    }
+
+    static int exec_eager_op(int32_t dev, const HemeSpec *spec,
+                             void *const *in_bufs, size_t in_count,
+                             void *out_buf, uint32_t eager_math_mode) {
+        if (!spec || !out_buf || in_count > 3) return HE_INVALID;
+        auto *ob = static_cast<CudaBufHandle *>(out_buf);
+        if (!ob->storage || ob->storage->device != dev) return HE_INVALID;
+        Slot slots[4]{};
+        for (size_t k = 0; k < in_count; ++k) {
+            auto *ib = static_cast<CudaBufHandle *>(in_bufs[k]);
+            if (!ib || !ib->storage || ib->storage->device != dev) return HE_INVALID;
+            HemeSpec ls{};
+            ls.op = HE_LEAF;
+            ls.count = ib->storage->count;
+            ls.dtype = ib->storage->dtype;
+            slots[k] = Slot{
+                ls,
+                static_cast<float *>(ib->storage->ptr),
+                ib->storage->dtype,
+                ib->storage->byte_size
+            };
+        }
+        HemeSpec out_spec = *spec;
+        out_spec.dtype = ob->storage->dtype;
+        if (!valid(out_spec, slots, in_count, 0, true, ob->storage->dtype)) return HE_INVALID;
+        if (out_spec.count != ob->storage->count) return HE_INVALID;
+        slots[in_count] = Slot{
+            out_spec,
+            static_cast<float *>(ob->storage->ptr),
+            ob->storage->dtype,
+            ob->storage->byte_size
+        };
+
+        static std::mutex exec_mu;
+        std::lock_guard<std::mutex> lock(exec_mu);
+        int rc = HE_OK;
+        Cuda *rt = acquire_eager_runtime(dev, rc);
+        if (!rt) return rc;
+        if (rt->math_mode != eager_math_mode) {
+            const HemeSessionOptions opt{eager_math_mode, 0, HE_DTYPE_F32};
+            HE_TRY(rt->set_options(&opt));
+        }
+        bool has_typed = false;
+        HE_TRY(rt->ensure_scratch_for(slots, in_count + 1, has_typed));
+        const uint64_t a_sl = has_a_operand(out_spec) ? out_spec.a : 0;
+        const uint64_t b_sl = has_b_operand(out_spec) ? out_spec.b : 0;
+        const uint64_t c_sl = has_c_operand(out_spec) ? out_spec.c : 0;
+        HE_TRY(rt->compute_slot_on(rt->stream, 0, slots, in_count, a_sl, b_sl, c_sl));
+        return rt->sync();
+    }
+
+    // --- ABI v4.1 Pinned host memory, DLPack v1.0, and CUDA IPC ---
+
+    static int host_alloc_pinned(int32_t dev, size_t byte_len, void **ptr_out) {
+        if (dev >= 0) {
+            int devices = 0;
+            HE_TRY(status(cudaGetDeviceCount(&devices)));
+            if (dev >= devices) return HE_DEVICE;
+            HE_TRY(status(cudaSetDevice(dev)));
+        }
+        return status(cudaHostAlloc(ptr_out, byte_len, cudaHostAllocDefault));
+    }
+
+    static int host_free_pinned(void *ptr) {
+        return status(cudaFreeHost(ptr));
+    }
+
+    static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim,
+                             void **dl_managed_out) {
+        auto *h = static_cast<CudaBufHandle *>(buf);
+        if (!h || !h->storage) return HE_INVALID;
+        DLDataType dldt{};
+        if (!heme_dtype_to_dlpack(h->storage->dtype, dldt)) return HE_UNSUPPORTED;
+        uint64_t expected = 1;
+        for (int32_t d = 0; d < ndim; ++d) {
+            if (shape[d] <= 0) return HE_INVALID;
+            if (!mul_checked(expected, static_cast<uint64_t>(shape[d]), expected)) return HE_INVALID;
+        }
+        if (expected != h->storage->count) return HE_INVALID;
+
+        auto *mgr = new (std::nothrow) CudaDlpackManager{};
+        auto *dlm = new (std::nothrow) DLManagedTensor{};
+        if (!mgr || !dlm) {
+            delete mgr;
+            delete dlm;
+            return HE_ALLOC;
+        }
+        mgr->storage = h->storage;
+        for (int32_t d = 0; d < ndim; ++d) mgr->shape[d] = shape[d];
+        dlm->dl_tensor.data = h->storage->ptr;
+        dlm->dl_tensor.device = DLDevice{kDLCUDA, h->storage->device};
+        dlm->dl_tensor.ndim = ndim;
+        dlm->dl_tensor.dtype = dldt;
+        dlm->dl_tensor.shape = ndim > 0 ? mgr->shape : nullptr;
+        dlm->dl_tensor.strides = nullptr;
+        dlm->dl_tensor.byte_offset = 0;
+        dlm->manager_ctx = mgr;
+        dlm->deleter = cuda_dlpack_deleter;
+        *dl_managed_out = dlm;
+        return HE_OK;
+    }
+
+    static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
+                             uint64_t *count_out, uint32_t *dtype_out) {
+        auto *dlm = static_cast<DLManagedTensor *>(dl_managed);
+        const DLTensor &t = dlm->dl_tensor;
+        if (t.device.device_type != kDLCUDA && t.device.device_type != kDLCUDAManaged) {
+            return HE_UNSUPPORTED;
+        }
+        if (t.device.device_type == kDLCUDA && t.device.device_id != dev) return HE_DEVICE;
+        if (t.ndim < 0 || t.ndim > HEME_RANK || (t.ndim > 0 && !t.shape)) return HE_INVALID;
+        uint32_t hdt = 0;
+        if (!dlpack_to_heme_dtype(t.dtype, hdt)) return HE_UNSUPPORTED;
+        uint64_t count = 1;
+        for (int32_t d = 0; d < t.ndim; ++d) {
+            if (t.shape[d] <= 0) return HE_INVALID;
+            if (!mul_checked(count, static_cast<uint64_t>(t.shape[d]), count)) return HE_INVALID;
+        }
+        if (t.strides != nullptr) {
+            int64_t expected_stride = 1;
+            for (int32_t d = t.ndim - 1; d >= 0; --d) {
+                if (t.shape[d] > 1 && t.strides[d] != expected_stride) return HE_UNSUPPORTED;
+                expected_stride *= t.shape[d];
+            }
+        }
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(hdt, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+        if (!t.data && bytes > 0) return HE_INVALID;
+
+        auto st = std::make_shared<CudaBufStorage>();
+        st->device = dev;
+        st->ptr = t.data ? static_cast<void *>(static_cast<uint8_t *>(t.data) + t.byte_offset) : nullptr;
+        st->count = count;
+        st->dtype = hdt;
+        st->byte_size = bytes;
+        st->kind = CudaBufKind::ImportedDlpack;
+        st->dl_owner = dlm;
+        auto *h = new (std::nothrow) CudaBufHandle{std::move(st)};
+        if (!h) {
+            st->dl_owner = nullptr; // Caller still owns dlm on failure.
+            return HE_ALLOC;
+        }
+        *buf_out = h;
+        *count_out = count;
+        *dtype_out = hdt;
+        return HE_OK;
+    }
+
+    static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
+        static_assert(sizeof(cudaIpcMemHandle_t) <= HEME_IPC_HANDLE_SIZE,
+                      "cudaIpcMemHandle_t exceeds HEME_IPC_HANDLE_SIZE");
+        auto *h = static_cast<CudaBufHandle *>(buf);
+        if (!h || !h->storage || !h->storage->ptr) return HE_INVALID;
+        if (*len_inout < sizeof(cudaIpcMemHandle_t)) return HE_INVALID;
+        HE_TRY(status(cudaSetDevice(h->storage->device)));
+        cudaIpcMemHandle_t ipc{};
+        HE_TRY(status(cudaIpcGetMemHandle(&ipc, h->storage->ptr)));
+        std::memcpy(handle_out, &ipc, sizeof(ipc));
+        *len_inout = sizeof(ipc);
+        return HE_OK;
+    }
+
+    static int ipc_import_handle(int32_t dev, const uint8_t *handle, size_t len,
+                                 uint64_t count, uint32_t dtype, void **buf_out) {
+        if (len != sizeof(cudaIpcMemHandle_t)) return HE_INVALID;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+        int devices = 0;
+        HE_TRY(status(cudaGetDeviceCount(&devices)));
+        if (dev < 0 || dev >= devices) return HE_DEVICE;
+        HE_TRY(status(cudaSetDevice(dev)));
+        cudaIpcMemHandle_t ipc{};
+        std::memcpy(&ipc, handle, sizeof(ipc));
+        void *ptr = nullptr;
+        HE_TRY(status(cudaIpcOpenMemHandle(&ptr, ipc, cudaIpcMemLazyEnablePeerAccess)));
+        auto st = std::make_shared<CudaBufStorage>();
+        st->device = dev;
+        st->ptr = ptr;
+        st->count = count;
+        st->dtype = dtype;
+        st->byte_size = bytes;
+        st->kind = CudaBufKind::ImportedIpc;
+        auto *h = new (std::nothrow) CudaBufHandle{std::move(st)};
+        if (!h) return HE_ALLOC;
+        *buf_out = h;
+        return HE_OK;
+    }
 };
 
 // Direct C entrypoint for packed varlen FlashAttention (also ensures all Dh=32..256 varlen
@@ -1321,6 +2086,6 @@ int heme_cuda_flash_attn_varlen(
 
 } // namespace heme
 
-extern "C" const HemeApi *heme_backend_v1() {
+extern "C" HEME_API_EXPORT const HemeApi *heme_backend_v1() {
     return heme::Program<heme::Cuda>::api();
 }

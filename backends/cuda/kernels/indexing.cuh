@@ -535,4 +535,384 @@ __global__ void topk_indices_block_kernel(uint64_t outer, uint64_t src_axis, uin
     }
 }
 
+// --- Native Typed Structural, Indexing, Gather/Scatter, and Top-K Kernels ---
+// Preserves exact F64 / I64 / I32 / U64 / U32 / F16 / BF16 / FP8 values and exact I64/I32 indices
+// with ZERO float32 truncation!
+
+__device__ HEME_FORCEINLINE uint32_t scalar_dtype_bytes(uint32_t dt) {
+    switch (dt) {
+    case HE_DTYPE_F64:
+    case HE_DTYPE_I64:
+    case HE_DTYPE_U64: return 8u;
+    case HE_DTYPE_F32:
+    case HE_DTYPE_I32:
+    case HE_DTYPE_U32: return 4u;
+    case HE_DTYPE_F16:
+    case HE_DTYPE_BF16:
+    case HE_DTYPE_I16:
+    case HE_DTYPE_U16: return 2u;
+    default: return 1u;
+    }
+}
+
+__device__ HEME_FORCEINLINE void copy_typed_elem(void *dst, uint64_t dst_idx, uint32_t dst_dt,
+                                                 const void *src, uint64_t src_idx, uint32_t src_dt) {
+    if (dst_dt == src_dt) {
+        const uint32_t eb = scalar_dtype_bytes(dst_dt);
+        if (eb == 8u) static_cast<uint64_t *>(dst)[dst_idx] = static_cast<const uint64_t *>(src)[src_idx];
+        else if (eb == 4u) static_cast<uint32_t *>(dst)[dst_idx] = static_cast<const uint32_t *>(src)[src_idx];
+        else if (eb == 2u) static_cast<uint16_t *>(dst)[dst_idx] = static_cast<const uint16_t *>(src)[src_idx];
+        else static_cast<uint8_t *>(dst)[dst_idx] = static_cast<const uint8_t *>(src)[src_idx];
+        return;
+    }
+    if (src_dt == HE_DTYPE_F64 || dst_dt == HE_DTYPE_F64) {
+        store_f64_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_f64(src, src_dt, src_idx));
+    } else if (is_unsigned_int_dtype(src_dt) && is_unsigned_int_dtype(dst_dt)) {
+        store_u64_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_u64(src, src_dt, src_idx));
+    } else if (is_int_dtype(src_dt) || is_int_dtype(dst_dt)) {
+        store_i64_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_i64(src, src_dt, src_idx));
+    } else {
+        store_f32_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_f32(src, src_dt, src_idx));
+    }
+}
+
+__device__ HEME_FORCEINLINE void zero_typed_elem(void *dst, uint64_t dst_idx, uint32_t dst_dt) {
+    const uint32_t eb = scalar_dtype_bytes(dst_dt);
+    if (eb == 8u) static_cast<uint64_t *>(dst)[dst_idx] = 0ULL;
+    else if (eb == 4u) static_cast<uint32_t *>(dst)[dst_idx] = 0u;
+    else if (eb == 2u) static_cast<uint16_t *>(dst)[dst_idx] = 0u;
+    else static_cast<uint8_t *>(dst)[dst_idx] = 0u;
+}
+
+__device__ HEME_FORCEINLINE void atomic_add_half16(uint16_t *base, uint64_t idx, float delta, bool is_bf16) {
+    const uintptr_t byte_addr = reinterpret_cast<uintptr_t>(base + idx);
+    const uintptr_t aligned_addr = byte_addr & ~uintptr_t(3);
+    const unsigned shift = static_cast<unsigned>((byte_addr & uintptr_t(2)) << 3);
+    const unsigned int mask = 0xFFFFu << shift;
+    auto *word_ptr = reinterpret_cast<unsigned int *>(aligned_addr);
+    unsigned int old_w = *word_ptr;
+    while (true) {
+        const uint16_t cur_h = static_cast<uint16_t>((old_w >> shift) & 0xFFFFu);
+        const float cur_f = is_bf16 ? bf16_to_f32(cur_h) : f16_to_f32(cur_h);
+        const uint16_t next_h = is_bf16 ? f32_to_bf16_rne(cur_f + delta) : f32_to_f16_rne(cur_f + delta);
+        const unsigned int next_w = (old_w & ~mask) | (static_cast<unsigned int>(next_h) << shift);
+        const unsigned int prev = atomicCAS(word_ptr, old_w, next_w);
+        if (prev == old_w) break;
+        old_w = prev;
+    }
+}
+
+__device__ HEME_FORCEINLINE void atomic_add_typed_elem(void *dst, uint64_t dst_idx, uint32_t dst_dt,
+                                                       const void *src, uint64_t src_idx, uint32_t src_dt) {
+    if (dst_dt == HE_DTYPE_F32) {
+        atomicAdd(static_cast<float *>(dst) + dst_idx, load_scalar_as_f32(src, src_dt, src_idx));
+    } else if (dst_dt == HE_DTYPE_F64) {
+        atomicAdd(static_cast<double *>(dst) + dst_idx, load_scalar_as_f64(src, src_dt, src_idx));
+    } else if (dst_dt == HE_DTYPE_I32 || dst_dt == HE_DTYPE_U32) {
+        const uint32_t delta = static_cast<uint32_t>(
+            is_unsigned_int_dtype(src_dt) ? load_scalar_as_u64(src, src_dt, src_idx)
+                                          : static_cast<uint64_t>(load_scalar_as_i64(src, src_dt, src_idx)));
+        atomicAdd(reinterpret_cast<unsigned int *>(dst) + dst_idx, static_cast<unsigned int>(delta));
+    } else if (dst_dt == HE_DTYPE_I64 || dst_dt == HE_DTYPE_U64) {
+        const uint64_t delta = is_unsigned_int_dtype(src_dt)
+                                   ? load_scalar_as_u64(src, src_dt, src_idx)
+                                   : static_cast<uint64_t>(load_scalar_as_i64(src, src_dt, src_idx));
+        atomicAdd(reinterpret_cast<unsigned long long *>(dst) + dst_idx,
+                  static_cast<unsigned long long>(delta));
+    } else if (dst_dt == HE_DTYPE_F16 || dst_dt == HE_DTYPE_BF16) {
+        atomic_add_half16(static_cast<uint16_t *>(dst), dst_idx,
+                          load_scalar_as_f32(src, src_dt, src_idx), dst_dt == HE_DTYPE_BF16);
+    } else if (dst_dt == HE_DTYPE_I16 || dst_dt == HE_DTYPE_U16) {
+        const uintptr_t byte_addr = reinterpret_cast<uintptr_t>(static_cast<uint16_t *>(dst) + dst_idx);
+        const uintptr_t aligned_addr = byte_addr & ~uintptr_t(3);
+        const unsigned shift = static_cast<unsigned>((byte_addr & uintptr_t(2)) << 3);
+        const unsigned int mask = 0xFFFFu << shift;
+        const uint16_t delta = static_cast<uint16_t>(load_scalar_as_i64(src, src_dt, src_idx));
+        auto *word_ptr = reinterpret_cast<unsigned int *>(aligned_addr);
+        unsigned int old_w = *word_ptr;
+        while (true) {
+            const uint16_t cur = static_cast<uint16_t>((old_w >> shift) & 0xFFFFu);
+            const uint16_t next = static_cast<uint16_t>(cur + delta);
+            const unsigned int next_w = (old_w & ~mask) | (static_cast<unsigned int>(next) << shift);
+            const unsigned int prev = atomicCAS(word_ptr, old_w, next_w);
+            if (prev == old_w) break;
+            old_w = prev;
+        }
+    } else {
+        // 8-bit dtypes (F8_E4M3, F8_E5M2, I8, U8, BOOL) via 32-bit aligned CAS.
+        const uintptr_t byte_addr = reinterpret_cast<uintptr_t>(static_cast<uint8_t *>(dst) + dst_idx);
+        const uintptr_t aligned_addr = byte_addr & ~uintptr_t(3);
+        const unsigned shift = static_cast<unsigned>((byte_addr & uintptr_t(3)) << 3);
+        const unsigned int mask = 0xFFu << shift;
+        auto *word_ptr = reinterpret_cast<unsigned int *>(aligned_addr);
+        unsigned int old_w = *word_ptr;
+        while (true) {
+            const uint8_t cur_b = static_cast<uint8_t>((old_w >> shift) & 0xFFu);
+            uint8_t next_b = cur_b;
+            if (dst_dt == HE_DTYPE_F8_E4M3) {
+                next_b = f32_to_f8_e4m3_rne(f8_e4m3_to_f32(cur_b) + load_scalar_as_f32(src, src_dt, src_idx));
+            } else if (dst_dt == HE_DTYPE_F8_E5M2) {
+                next_b = f32_to_f8_e5m2_rne(f8_e5m2_to_f32(cur_b) + load_scalar_as_f32(src, src_dt, src_idx));
+            } else if (dst_dt == HE_DTYPE_BOOL) {
+                next_b = (cur_b != 0u || load_scalar_as_i64(src, src_dt, src_idx) != 0) ? 1u : 0u;
+            } else {
+                next_b = static_cast<uint8_t>(cur_b + static_cast<uint8_t>(load_scalar_as_i64(src, src_dt, src_idx)));
+            }
+            const unsigned int next_w = (old_w & ~mask) | (static_cast<unsigned int>(next_b) << shift);
+            const unsigned int prev = atomicCAS(word_ptr, old_w, next_w);
+            if (prev == old_w) break;
+            old_w = prev;
+        }
+    }
+}
+
+__global__ void select_typed_kernel(uint64_t count,
+                                    uint32_t cond_dt, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
+                                    const void * __restrict__ cond,
+                                    const void * __restrict__ a,
+                                    const void * __restrict__ b,
+                                    void * __restrict__ out) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += stride) {
+        const bool take_a = is_int_dtype(cond_dt) || cond_dt == HE_DTYPE_BOOL
+                                ? (load_scalar_as_i64(cond, cond_dt, i) != 0)
+                                : (load_scalar_as_f64(cond, cond_dt, i) != 0.0);
+        if (take_a) copy_typed_elem(out, i, out_dt, a, i, a_dt);
+        else copy_typed_elem(out, i, out_dt, b, i, b_dt);
+    }
+}
+
+__global__ void slice_typed_kernel(uint64_t outer, uint64_t src_axis, uint64_t start,
+                                   uint64_t len, uint64_t stride_ax, uint64_t inner,
+                                   uint32_t src_dt, uint32_t out_dt,
+                                   const void * __restrict__ src, void * __restrict__ out) {
+    const uint64_t count = outer * len * inner;
+    const bool small32 = count <= UINT32_MAX;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t gstride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += gstride) {
+        uint64_t o = 0, j = 0, k = 0;
+        decode_3d_idx(i, len, inner, small32, o, j, k);
+        copy_typed_elem(out, i, out_dt, src, (o * src_axis + start + j * stride_ax) * inner + k, src_dt);
+    }
+}
+
+__global__ void concat_typed_kernel(uint64_t outer, uint64_t a_axis, uint64_t b_axis, uint64_t inner,
+                                    uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
+                                    const void * __restrict__ a, const void * __restrict__ b,
+                                    void * __restrict__ out) {
+    const uint64_t out_axis = a_axis + b_axis;
+    const uint64_t count = outer * out_axis * inner;
+    const bool small32 = count <= UINT32_MAX;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t gstride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += gstride) {
+        uint64_t o = 0, j = 0, k = 0;
+        decode_3d_idx(i, out_axis, inner, small32, o, j, k);
+        if (j < a_axis) copy_typed_elem(out, i, out_dt, a, (o * a_axis + j) * inner + k, a_dt);
+        else copy_typed_elem(out, i, out_dt, b, (o * b_axis + (j - a_axis)) * inner + k, b_dt);
+    }
+}
+
+__global__ void pad_typed_kernel(uint64_t outer, uint64_t src_axis, uint64_t before, uint64_t after,
+                                 uint64_t mode, uint32_t fill_bits, uint64_t inner,
+                                 uint32_t src_dt, uint32_t out_dt,
+                                 const void * __restrict__ src, void * __restrict__ out) {
+    const uint64_t out_axis = src_axis + before + after;
+    const uint64_t count = outer * out_axis * inner;
+    const bool small32 = count <= UINT32_MAX;
+    const float fill = bits_to_float(fill_bits);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t gstride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += gstride) {
+        uint64_t o = 0, j = 0, k = 0;
+        decode_3d_idx(i, out_axis, inner, small32, o, j, k);
+        if (j >= before && j < before + src_axis) {
+            copy_typed_elem(out, i, out_dt, src, (o * src_axis + (j - before)) * inner + k, src_dt);
+        } else if (mode == HE_PAD_CONSTANT) {
+            store_f32_as_scalar(out, out_dt, i, fill);
+        } else if (mode == HE_PAD_REFLECT) {
+            const uint64_t sj = j < before ? (before - j) : (src_axis - 2 - (j - before - src_axis));
+            copy_typed_elem(out, i, out_dt, src, (o * src_axis + sj) * inner + k, src_dt);
+        } else {
+            const uint64_t sj = j < before ? 0 : (src_axis - 1);
+            copy_typed_elem(out, i, out_dt, src, (o * src_axis + sj) * inner + k, src_dt);
+        }
+    }
+}
+
+__global__ void gather_axis_typed_kernel(uint64_t outer, uint64_t src_axis, uint64_t idx_axis,
+                                         uint64_t inner, uint32_t src_dt, uint32_t idx_dt,
+                                         uint32_t out_dt,
+                                         const void * __restrict__ src,
+                                         const void * __restrict__ index,
+                                         void * __restrict__ out) {
+    const uint64_t count = outer * idx_axis * inner;
+    const bool small32 = count <= UINT32_MAX;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += stride) {
+        uint64_t o = 0, j = 0, k = 0;
+        decode_3d_idx(i, idx_axis, inner, small32, o, j, k);
+        uint64_t idx = 0;
+        if (decode_index_typed(index, idx_dt, i, src_axis, idx)) {
+            copy_typed_elem(out, i, out_dt, src, (o * src_axis + idx) * inner + k, src_dt);
+        } else {
+            zero_typed_elem(out, i, out_dt);
+        }
+    }
+}
+
+__global__ void scatter_add_typed_kernel(uint64_t outer, uint64_t dst_axis, uint64_t idx_axis,
+                                         uint64_t inner, uint32_t idx_dt, uint32_t src_dt,
+                                         uint32_t dst_dt,
+                                         const void * __restrict__ index,
+                                         const void * __restrict__ src,
+                                         void * __restrict__ out) {
+    const uint64_t count = outer * idx_axis * inner;
+    const bool small32 = count <= UINT32_MAX;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += stride) {
+        uint64_t o = 0, j = 0, k = 0;
+        decode_3d_idx(i, idx_axis, inner, small32, o, j, k);
+        uint64_t idx = 0;
+        if (decode_index_typed(index, idx_dt, i, dst_axis, idx)) {
+            atomic_add_typed_elem(out, (o * dst_axis + idx) * inner + k, dst_dt, src, i, src_dt);
+        }
+    }
+}
+
+__global__ void index_select_typed_kernel(uint64_t outer, uint64_t src_axis, uint64_t idx_n,
+                                          uint64_t inner, uint32_t src_dt, uint32_t idx_dt,
+                                          uint32_t out_dt,
+                                          const void * __restrict__ src,
+                                          const void * __restrict__ indices,
+                                          void * __restrict__ out) {
+    const uint64_t count = outer * idx_n * inner;
+    const bool small32 = count <= UINT32_MAX;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += stride) {
+        uint64_t o = 0, j = 0, k = 0;
+        decode_3d_idx(i, idx_n, inner, small32, o, j, k);
+        uint64_t idx = 0;
+        if (decode_index_typed(indices, idx_dt, j, src_axis, idx)) {
+            copy_typed_elem(out, i, out_dt, src, (o * src_axis + idx) * inner + k, src_dt);
+        } else {
+            zero_typed_elem(out, i, out_dt);
+        }
+    }
+}
+
+__global__ void index_add_typed_kernel(uint64_t outer, uint64_t dst_axis, uint64_t idx_n,
+                                       uint64_t inner, uint32_t idx_dt, uint32_t src_dt,
+                                       uint32_t dst_dt,
+                                       const void * __restrict__ indices,
+                                       const void * __restrict__ src,
+                                       void * __restrict__ out) {
+    const uint64_t count = outer * idx_n * inner;
+    const bool small32 = count <= UINT32_MAX;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = tid; i < count; i += stride) {
+        uint64_t o = 0, j = 0, k = 0;
+        decode_3d_idx(i, idx_n, inner, small32, o, j, k);
+        uint64_t idx = 0;
+        if (decode_index_typed(indices, idx_dt, j, dst_axis, idx)) {
+            atomic_add_typed_elem(out, (o * dst_axis + idx) * inner + k, dst_dt, src, i, src_dt);
+        }
+    }
+}
+
+__device__ HEME_FORCEINLINE bool topk_better_f64(double va, uint64_t ia, double vb, uint64_t ib, bool largest) {
+    const bool a_nan = (va != va);
+    const bool b_nan = (vb != vb);
+    if (a_nan && b_nan) return ia < ib;
+    if (a_nan) return false;
+    if (b_nan) return true;
+    if (va == vb) return ia < ib;
+    return largest ? (va > vb) : (va < vb);
+}
+
+__global__ void topk_indices_typed_kernel(uint64_t outer, uint64_t src_axis, uint64_t k,
+                                          uint64_t inner, bool largest,
+                                          uint32_t src_dt, uint32_t out_dt,
+                                          const void * __restrict__ src, void * __restrict__ out) {
+    const uint64_t slices = outer * inner;
+    const uint64_t src_stride = src_axis * inner;
+    const uint64_t out_stride = k * inner;
+    const bool is_u = is_unsigned_int_dtype(src_dt);
+    const bool is_i = is_signed_int_dtype(src_dt);
+    for (uint64_t s = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; s < slices;
+         s += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t o = inner == 1ULL ? s : (s / inner);
+        const uint64_t m = inner == 1ULL ? 0ULL : (s - o * inner);
+        const uint64_t sbase = o * src_stride + m;
+        const uint64_t obase = o * out_stride + m;
+        if (is_u) {
+            bool has_prev = false;
+            uint64_t prev_val = 0ULL, prev_idx = 0ULL;
+            for (uint64_t r = 0; r < k; ++r) {
+                bool found = false;
+                uint64_t best_val = 0ULL, best_idx = 0ULL;
+                for (uint64_t j = 0; j < src_axis; ++j) {
+                    const uint64_t v = load_scalar_as_u64(src, src_dt, sbase + j * inner);
+                    if (has_prev) {
+                        const bool after_prev = (prev_val == v) ? (prev_idx < j)
+                                                                : (largest ? (prev_val > v) : (prev_val < v));
+                        if (!after_prev) continue;
+                    }
+                    if (!found || (v == best_val ? (j < best_idx) : (largest ? (v > best_val) : (v < best_val)))) {
+                        best_val = v; best_idx = j; found = true;
+                    }
+                }
+                store_u64_as_scalar(out, out_dt, obase + r * inner, best_idx);
+                prev_val = best_val; prev_idx = best_idx; has_prev = true;
+            }
+        } else if (is_i) {
+            bool has_prev = false;
+            int64_t prev_val = 0;
+            uint64_t prev_idx = 0ULL;
+            for (uint64_t r = 0; r < k; ++r) {
+                bool found = false;
+                int64_t best_val = 0;
+                uint64_t best_idx = 0ULL;
+                for (uint64_t j = 0; j < src_axis; ++j) {
+                    const int64_t v = load_scalar_as_i64(src, src_dt, sbase + j * inner);
+                    if (has_prev) {
+                        const bool after_prev = (prev_val == v) ? (prev_idx < j)
+                                                                : (largest ? (prev_val > v) : (prev_val < v));
+                        if (!after_prev) continue;
+                    }
+                    if (!found || (v == best_val ? (j < best_idx) : (largest ? (v > best_val) : (v < best_val)))) {
+                        best_val = v; best_idx = j; found = true;
+                    }
+                }
+                store_u64_as_scalar(out, out_dt, obase + r * inner, best_idx);
+                prev_val = best_val; prev_idx = best_idx; has_prev = true;
+            }
+        } else {
+            bool has_prev = false;
+            double prev_val = 0.0;
+            uint64_t prev_idx = 0ULL;
+            for (uint64_t r = 0; r < k; ++r) {
+                bool found = false;
+                double best_val = 0.0;
+                uint64_t best_idx = 0ULL;
+                for (uint64_t j = 0; j < src_axis; ++j) {
+                    const double v = load_scalar_as_f64(src, src_dt, sbase + j * inner);
+                    if (has_prev && !topk_better_f64(prev_val, prev_idx, v, j, largest)) continue;
+                    if (!found || topk_better_f64(v, j, best_val, best_idx, largest)) {
+                        best_val = v; best_idx = j; found = true;
+                    }
+                }
+                store_u64_as_scalar(out, out_dt, obase + r * inner, best_idx);
+                prev_val = best_val; prev_idx = best_idx; has_prev = true;
+            }
+        }
+    }
+}
+
 } // namespace heme

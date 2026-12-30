@@ -17,9 +17,33 @@ thread_local Index threadIdx{}, blockIdx{}, blockDim{1, 1, 1}, gridDim{1, 1, 1};
 thread_local std::barrier<> *barrier;
 void atomicExch(int *p, int value) { std::atomic_ref<int>(*p).exchange(value); }
 int atomicAdd(int *p, int value) { return std::atomic_ref<int>(*p).fetch_add(value); }
+unsigned int atomicAdd(unsigned int *p, unsigned int value) {
+    return std::atomic_ref<unsigned int>(*p).fetch_add(value);
+}
+unsigned long long atomicAdd(unsigned long long *p, unsigned long long value) {
+    return std::atomic_ref<unsigned long long>(*p).fetch_add(value);
+}
+unsigned int atomicMax(unsigned int *p, unsigned int value) {
+    std::atomic_ref<unsigned int> ref(*p);
+    unsigned int old = ref.load(std::memory_order_relaxed);
+    while (old < value && !ref.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
+    return old;
+}
+unsigned int atomicCAS(unsigned int *p, unsigned int compare, unsigned int val) {
+    std::atomic_ref<unsigned int> ref(*p);
+    unsigned int expected = compare;
+    ref.compare_exchange_strong(expected, val, std::memory_order_relaxed);
+    return expected;
+}
 float atomicAdd(float *p, float value) {
     std::atomic_ref<float> ref(*p);
     float old = ref.load(std::memory_order_relaxed);
+    while (!ref.compare_exchange_weak(old, old + value, std::memory_order_relaxed)) {}
+    return old;
+}
+double atomicAdd(double *p, double value) {
+    std::atomic_ref<double> ref(*p);
+    double old = ref.load(std::memory_order_relaxed);
     while (!ref.compare_exchange_weak(old, old + value, std::memory_order_relaxed)) {}
     return old;
 }
@@ -2026,6 +2050,231 @@ void exercise_fp8_and_typed_casts() {
     assert(fin_ok == 0 && fin_bad == 1);
 }
 
+void exercise_pillar4_cuda_upgrades() {
+    // 1. Dynamic per-tensor & per-channel FP8 scaling kernels.
+    {
+        alignas(16) float a[16];
+        for (int i = 0; i < 16; ++i) a[i] = float(i - 7) * 1000.0f; // far outside unscaled E4M3 range (448)!
+        unsigned int amax_bits = 0;
+        float sc = 0.0f, inv_sc = 0.0f;
+        uint8_t q[16]{};
+        launch({1, 1, 1}, {32, 1, 1}, [&] {
+            heme::fp8_amax_kernel(HE_DTYPE_F32, 16, a, &amax_bits);
+        });
+        launch({1, 1, 1}, {1, 1, 1}, [&] {
+            heme::fp8_finalize_scale_kernel(&amax_bits, 448.0f, &sc, &inv_sc);
+        });
+        launch({1, 1, 1}, {16, 1, 1}, [&] {
+            heme::fp8_cast_scaled_kernel(HE_DTYPE_F32, HE_DTYPE_F8_E4M3, 16, a, &sc, q);
+        });
+        assert(sc > 0.0f && inv_sc > 0.0f);
+        close(sc * inv_sc, 1.0f, 1e-5f);
+        for (int i = 0; i < 16; ++i) {
+            const float recon = heme::f8_e4m3_to_f32(q[i]) * inv_sc;
+            close(recon, a[i], 0.08f);
+        }
+
+        // Per-channel (rowwise) FP8 quantization + post-GEMM de-scale.
+        float mat[8] = {1000.0f, -500.0f, 250.0f, 750.0f, 0.01f, -0.02f, 0.03f, -0.04f};
+        uint8_t q_pc[8]{};
+        float row_inv[2]{};
+        launch({2, 1, 1}, {32, 1, 1}, [&] {
+            heme::fp8_cast_per_channel_kernel(HE_DTYPE_F32, HE_DTYPE_F8_E4M3, 2, 4, 448.0f,
+                                              mat, q_pc, row_inv);
+        });
+        float deq_pc[8]{};
+        for (int i = 0; i < 8; ++i) deq_pc[i] = heme::f8_e4m3_to_f32(q_pc[i]);
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::fp8_apply_channel_scales_kernel(2, 4, row_inv, nullptr, HE_DTYPE_F32, deq_pc);
+        });
+        for (int i = 0; i < 8; ++i) close(deq_pc[i], mat[i], 0.08f);
+    }
+
+    // 2. Native F64 & exact I64/U64 arithmetic, reductions, casts, and typed indexing (ZERO f32 truncation!).
+    {
+        const double d_a[4] = {1.0e12, 2.0e12, -1.0e12, 0.125};
+        const double d_b[4] = {1.0, 2.0, 3.0, 0.25};
+        double d_out[4]{};
+        HemeSpec sp{};
+        sp.op = HE_ADD; sp.count = 4; sp.dtype = HE_DTYPE_F64;
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::map_f64_basic_kernel(sp, d_a, d_b, d_out);
+        });
+        assert(d_out[0] == 1000000000001.0 && d_out[3] == 0.375);
+
+        const double trig_x[4] = {-2.3, 0.0, 1.25, 10.5};
+        double sin_o[4]{}, cos_o[4]{}, pow_o[4]{};
+        const double pow_e[4] = {3.0, 0.0, 2.5, -1.0};
+        HemeSpec tsp{};
+        tsp.count = 4; tsp.dtype = HE_DTYPE_F64;
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            tsp.op = HE_SIN; heme::map_f64_ext_kernel(tsp, trig_x, nullptr, sin_o);
+            tsp.op = HE_COS; heme::map_f64_ext_kernel(tsp, trig_x, nullptr, cos_o);
+            tsp.op = HE_POW; heme::map_f64_ext_kernel(tsp, trig_x, pow_e, pow_o);
+        });
+        for (int k = 0; k < 4; ++k) {
+            assert(std::fabs(sin_o[k] - std::sin(trig_x[k])) < 1e-13);
+            assert(std::fabs(cos_o[k] - std::cos(trig_x[k])) < 1e-13);
+            assert(std::fabs(pow_o[k] - std::pow(trig_x[k], pow_e[k])) < 1e-12);
+        }
+
+        double d_sum = 0.0;
+        HemeSpec rsp{};
+        rsp.op = HE_SUM; rsp.count = 1; rsp.cols = 4; rsp.inner = 1; rsp.dtype = HE_DTYPE_F64;
+        launch({1, 1, 1}, {32, 1, 1}, [&] {
+            heme::reduce_f64_kernel(rsp, HE_DTYPE_F64, d_out, &d_sum);
+        });
+        assert(std::fabs(d_sum - 2000000000006.375) < 1e-6);
+
+        // Exact I64 arithmetic beyond 24-bit f32 mantissa!
+        const int64_t ia[4] = {1000000000000LL, -999999999LL, 123456789012LL, 7LL};
+        const int64_t ib[4] = {12345LL, 999999999LL, -123456789000LL, 3LL};
+        int64_t iout[4]{};
+        sp.op = HE_ADD; sp.count = 4; sp.dtype = HE_DTYPE_I64;
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::map_int_kernel(sp, HE_DTYPE_I64, HE_DTYPE_I64, HE_DTYPE_I64, false, ia, ib, iout);
+        });
+        assert(iout[0] == 1000000012345LL && iout[1] == 0LL && iout[2] == 12LL && iout[3] == 10LL);
+
+        int64_t isum = 0;
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::reduce_int_kernel(rsp, HE_DTYPE_I64, HE_DTYPE_I64, iout, &isum);
+        });
+        assert(isum == 1000000012367LL);
+
+        // Exact I64 <-> F64 cast & F64 finiteness + pack_validation_typed_kernel.
+        double d_from_i64[4]{};
+        int64_t i64_rt[4]{};
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::cast_exact_64_kernel(HE_DTYPE_I64, HE_DTYPE_F64, 4, ia, d_from_i64);
+            heme::cast_exact_64_kernel(HE_DTYPE_F64, HE_DTYPE_I64, 4, d_from_i64, i64_rt);
+        });
+        for (int k = 0; k < 4; ++k) assert(i64_rt[k] == ia[k]);
+
+        double f64_loss = 2.75;
+        int f64_bad = 0;
+        heme::HostValidation hv{};
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::finite_typed_kernel(HE_DTYPE_F64, d_a, 4, &f64_bad);
+        });
+        launch({1, 1, 1}, {1, 1, 1}, [&] {
+            heme::pack_validation_typed_kernel(&f64_bad, HE_DTYPE_F64, &f64_loss, &hv);
+        });
+        assert(hv.failed == 0 && hv.loss == 2.75f);
+
+        // Typed index_select & index_add with I64 indices and BF16 values (CAS atomicAdd!).
+        uint16_t tbl[6];
+        for (int k = 0; k < 6; ++k) tbl[k] = heme::f32_to_bf16_rne(float(k + 1));
+        const int64_t idx2[2] = {2, 0};
+        uint16_t picked[4]{};
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::index_select_typed_kernel(1, 3, 2, 2, HE_DTYPE_BF16, HE_DTYPE_I64, HE_DTYPE_BF16,
+                                            tbl, idx2, picked);
+        });
+        close(heme::bf16_to_f32(picked[0]), 5.0f, 1e-3f);
+        close(heme::bf16_to_f32(picked[2]), 1.0f, 1e-3f);
+
+        uint16_t acc_tbl[6];
+        for (int k = 0; k < 6; ++k) acc_tbl[k] = heme::f32_to_bf16_rne(0.0f);
+        const int64_t dup_idx[2] = {1, 1};
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::index_add_typed_kernel(1, 3, 2, 2, HE_DTYPE_I64, HE_DTYPE_BF16, HE_DTYPE_BF16,
+                                         dup_idx, picked, acc_tbl);
+        });
+        close(heme::bf16_to_f32(acc_tbl[2]), 6.0f, 2e-2f);
+        close(heme::bf16_to_f32(acc_tbl[3]), 8.0f, 2e-2f);
+    }
+
+    // 3. FP16 & BF16 WMMA FlashAttention Backward vs exact F32 reference!
+    for (bool is_bf16 : {false, true}) {
+        constexpr uint32_t B = 1, Hq = 2, Hkv = 1, Tq = 6, Tk = 8, Dh = 32;
+        const size_t qn = B * Hq * Tq * Dh, kvn = B * Hkv * Tk * Dh;
+        std::vector<float> Qf(qn), Kf(kvn), Vf(kvn), dOf(qn);
+        std::vector<uint16_t> Qh(qn), Kh(kvn), Vh(kvn), Oh(qn), dOh(qn);
+        auto enc = [&](float v) { return is_bf16 ? heme::f32_to_bf16_rne(v) : heme::f32_to_f16_rne(v); };
+        auto dec = [&](uint16_t h) { return is_bf16 ? heme::bf16_to_f32(h) : heme::f16_to_f32(h); };
+        for (size_t i = 0; i < qn; ++i) {
+            Qf[i] = float(int(i % 13) - 6) * 0.15f;
+            dOf[i] = float(int((i * 5) % 11) - 5) * 0.12f;
+            Qh[i] = enc(Qf[i]);
+            dOh[i] = enc(dOf[i]);
+        }
+        for (size_t i = 0; i < kvn; ++i) {
+            Kf[i] = float(int((i * 3) % 11) - 5) * 0.15f;
+            Vf[i] = float(int((i * 7) % 9) - 4) * 0.15f;
+            Kh[i] = enc(Kf[i]);
+            Vh[i] = enc(Vf[i]);
+        }
+        float scale = 1.0f / std::sqrt(float(Dh));
+        std::vector<float> Of(qn, 0.0f), lse_f(B * Hq * Tq, 0.0f), D_f(B * Hq * Tq, 0.0f);
+        std::vector<float> dQf_ref(qn, 0.0f), dKf_ref(kvn, 0.0f), dVf_ref(kvn, 0.0f);
+        launch({1, Hq, B}, {32, 4, 1}, [&] {
+            heme::flash_attn_fwd_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Qf.data(), Kf.data(), Vf.data(),
+                &scale, nullptr, 1, Of.data(), lse_f.data());
+            heme::flash_attn_bwd_dq_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Qf.data(), Kf.data(), Vf.data(), Of.data(), dOf.data(),
+                &scale, nullptr, 1, lse_f.data(), dQf_ref.data(), nullptr, D_f.data());
+        });
+        launch({1, Hkv, B}, {32, 4, 1}, [&] {
+            heme::flash_attn_bwd_dkv_kernel<Dh, false>(
+                B, Hq, Hkv, Tq, Tk, Qf.data(), Kf.data(), Vf.data(), dOf.data(),
+                lse_f.data(), D_f.data(), &scale, nullptr, 1, dKf_ref.data(), dVf_ref.data());
+        });
+        for (size_t i = 0; i < qn; ++i) Oh[i] = enc(Of[i]);
+
+        std::vector<uint16_t> dQh(qn, 0), dKh(kvn, 0), dVh(kvn, 0);
+        std::vector<float> lse_h(B * Hq * Tq, 0.0f), D_h(B * Hq * Tq, 0.0f);
+        launch({1, Hq, B}, {32, 1, 1}, [&] {
+            if (is_bf16) {
+                heme::flash_attn_wmma_bwd_dq_kernel<Dh, true, false, 1>(
+                    B, Hq, Hkv, Tq, Tk, Qh.data(), Kh.data(), Vh.data(), Oh.data(), dOh.data(),
+                    &scale, nullptr, 1, nullptr, dQh.data(), lse_h.data(), D_h.data());
+            } else {
+                heme::flash_attn_wmma_bwd_dq_kernel<Dh, false, false, 1>(
+                    B, Hq, Hkv, Tq, Tk, Qh.data(), Kh.data(), Vh.data(), Oh.data(), dOh.data(),
+                    &scale, nullptr, 1, nullptr, dQh.data(), lse_h.data(), D_h.data());
+            }
+        });
+        launch({1, Hkv, B}, {32, 1, 1}, [&] {
+            if (is_bf16) {
+                heme::flash_attn_wmma_bwd_dkv_kernel<Dh, true, false, 1>(
+                    B, Hq, Hkv, Tq, Tk, Qh.data(), Kh.data(), Vh.data(), dOh.data(),
+                    lse_h.data(), D_h.data(), &scale, nullptr, 1, dKh.data(), dVh.data());
+            } else {
+                heme::flash_attn_wmma_bwd_dkv_kernel<Dh, false, false, 1>(
+                    B, Hq, Hkv, Tq, Tk, Qh.data(), Kh.data(), Vh.data(), dOh.data(),
+                    lse_h.data(), D_h.data(), &scale, nullptr, 1, dKh.data(), dVh.data());
+            }
+        });
+        const float tol = is_bf16 ? 4e-2f : 8e-3f;
+        for (size_t i = 0; i < qn; ++i) close(dec(dQh[i]), dQf_ref[i], tol);
+        for (size_t i = 0; i < kvn; ++i) {
+            close(dec(dKh[i]), dKf_ref[i], tol);
+            close(dec(dVh[i]), dVf_ref[i], tol);
+        }
+    }
+
+    // 4. Generic varlen FlashAttention kernel (non-power-of-two Dh = 12, causal + I64 cu_seqlens).
+    {
+        constexpr uint32_t num_seqs = 2, Hq = 2, Hkv = 1, Dh = 12;
+        const int64_t cu_both[6] = {0, 2, 5, 0, 2, 5}; // seq0 len 2, seq1 len 3
+        constexpr uint64_t total_q = 5, total_k = 5;
+        std::vector<float> Q(total_q * Hq * Dh), KV(2 * total_k * Hkv * Dh), O(total_q * Hq * Dh, 0.0f);
+        for (size_t i = 0; i < Q.size(); ++i) Q[i] = float(int(i % 9) - 4) * 0.2f;
+        for (size_t i = 0; i < KV.size(); ++i) KV[i] = float(int((i * 3) % 7) - 3) * 0.2f;
+        const float scale = 1.0f / std::sqrt(float(Dh));
+        launch({3, Hq, num_seqs}, {32, 1, 1}, [&] {
+            heme::flash_attn_varlen_generic_kernel(
+                num_seqs, Hq, Hkv, Dh, total_k, HE_DTYPE_F32, HE_DTYPE_F32, HE_DTYPE_I64, HE_DTYPE_F32,
+                Q.data(), KV.data(), cu_both, scale, 0, true, 0.0f, 0ULL, O.data());
+        });
+        // First query token of seq 0 under causal mask must equal V[0] exactly!
+        const uint64_t kv_plane = total_k * Hkv * Dh;
+        for (uint32_t d = 0; d < Dh; ++d) close(O[d], KV[kv_plane + d], 1e-5f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2052,5 +2301,6 @@ int main() {
     exercise_quantized_gemm();
     exercise_conv3d_and_moe();
     exercise_fp8_and_typed_casts();
+    exercise_pillar4_cuda_upgrades();
     std::puts("Passed synchronized host tests of CUDA kernel bodies.");
 }

@@ -572,4 +572,217 @@ __global__ void reduce_arg_kernel(HemeSpec spec, const float * __restrict__ x,
     }
 }
 
+// --- Native F64, FP16/BF16, and exact I64/I32/U64/U32 reductions (zero f32 truncation) ---
+
+struct OptDouble {
+    double val;
+    int valid;
+};
+
+#ifdef __CUDACC__
+template <>
+__device__ inline OptDouble shfl_xor<OptDouble>(OptDouble v, unsigned mask, unsigned width) {
+    return {__shfl_xor_sync(0xffffffffu, v.val, mask, width),
+            __shfl_xor_sync(0xffffffffu, v.valid, mask, width)};
+}
+#endif
+
+__device__ inline OptDouble combine_minmax_f64(OptDouble a, OptDouble b, bool is_max) {
+    if (!a.valid) return b;
+    if (!b.valid) return a;
+    if (a.val != a.val) return a;
+    if (b.val != b.val) return b;
+    return (is_max ? (a.val > b.val) : (a.val < b.val)) ? a : b;
+}
+
+struct ArgPairF64 {
+    double val;
+    uint64_t idx;
+    int valid;
+};
+
+#ifdef __CUDACC__
+template <>
+__device__ inline ArgPairF64 shfl_xor<ArgPairF64>(ArgPairF64 v, unsigned mask, unsigned width) {
+    return {__shfl_xor_sync(0xffffffffu, v.val, mask, width),
+            static_cast<uint64_t>(__shfl_xor_sync(0xffffffffu,
+                static_cast<unsigned long long>(v.idx), mask, width)),
+            __shfl_xor_sync(0xffffffffu, v.valid, mask, width)};
+}
+#endif
+
+__device__ inline ArgPairF64 combine_arg_f64(ArgPairF64 a, ArgPairF64 b, bool is_max) {
+    if (!a.valid) return b;
+    if (!b.valid) return a;
+    const int ra = (a.val != a.val) ? (a.idx == 0 ? 2 : 0) : 1;
+    const int rb = (b.val != b.val) ? (b.idx == 0 ? 2 : 0) : 1;
+    if (ra != rb) return ra > rb ? a : b;
+    if (ra == 1 && a.val != b.val) return (is_max ? (a.val > b.val) : (a.val < b.val)) ? a : b;
+    return a.idx < b.idx ? a : b;
+}
+
+// Native F64 reduction supporting SUM, MEAN, PROD, MAX, MIN, ARGMAX, ARGMIN.
+__global__ void reduce_f64_kernel(HemeSpec spec, uint32_t dst_dt,
+                                  const double * __restrict__ x, void * __restrict__ out) {
+    __shared__ double dscratch[scratch_size];
+    __shared__ OptDouble mscratch[scratch_size];
+    __shared__ ArgPairF64 ascratch[scratch_size];
+    const uint64_t cols = spec.cols, inner = spec.inner;
+    for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
+        const uint64_t start = inner == 1 ? (row * cols) : row_start(spec, row);
+        if (spec.op == HE_SUM || spec.op == HE_MEAN) {
+            double local = 0.0;
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) local += x[start + j * inner];
+            const double sum = combine_block<double, false>(local, dscratch);
+            if (!threadIdx.x) {
+                store_f64_as_scalar(out, dst_dt, row, spec.op == HE_SUM ? sum : sum / double(cols));
+            }
+        } else if (spec.op == HE_REDUCE_PROD) {
+            double local = 1.0;
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) local *= x[start + j * inner];
+            const double prod = combine_block_op(
+                local, 1.0, dscratch, [](double a, double b) { return a * b; });
+            if (!threadIdx.x) store_f64_as_scalar(out, dst_dt, row, prod);
+        } else if (spec.op == HE_REDUCE_MAX || spec.op == HE_REDUCE_MIN) {
+            const bool is_max = (spec.op == HE_REDUCE_MAX);
+            OptDouble local{0.0, 0};
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
+                local = combine_minmax_f64(local, OptDouble{x[start + j * inner], 1}, is_max);
+            }
+            const OptDouble res = combine_block_op(
+                local, OptDouble{0.0, 0}, mscratch,
+                [is_max](OptDouble a, OptDouble b) { return combine_minmax_f64(a, b, is_max); });
+            if (!threadIdx.x) store_f64_as_scalar(out, dst_dt, row, res.val);
+        } else {
+            const bool is_max = (spec.op == HE_ARGMAX);
+            ArgPairF64 local{0.0, 0, 0};
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
+                local = combine_arg_f64(local, ArgPairF64{x[start + j * inner], j, 1}, is_max);
+            }
+            const ArgPairF64 res = combine_block_op(
+                local, ArgPairF64{0.0, 0, 0}, ascratch,
+                [is_max](ArgPairF64 a, ArgPairF64 b) { return combine_arg_f64(a, b, is_max); });
+            if (!threadIdx.x) store_u64_as_scalar(out, dst_dt, row, res.idx);
+        }
+    }
+}
+
+// Native FP16 / BF16 reduction directly reading uint16_t and accumulating in FP64 (zero staging!).
+template <bool IsBf16>
+__global__ void reduce_half_kernel(HemeSpec spec, uint32_t dst_dt,
+                                   const uint16_t * __restrict__ x, void * __restrict__ out) {
+    __shared__ double dscratch[scratch_size];
+    __shared__ OptFloat mscratch[scratch_size];
+    __shared__ ArgPair ascratch[scratch_size];
+    auto dec = [](uint16_t h) -> float { return IsBf16 ? bf16_to_f32(h) : f16_to_f32(h); };
+    const uint64_t cols = spec.cols, inner = spec.inner;
+    for (uint64_t row = blockIdx.x; row < spec.count; row += gridDim.x) {
+        const uint64_t start = inner == 1 ? (row * cols) : row_start(spec, row);
+        if (spec.op == HE_SUM || spec.op == HE_MEAN) {
+            double local = 0.0;
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
+                local += static_cast<double>(dec(x[start + j * inner]));
+            }
+            const double sum = combine_block<double, false>(local, dscratch);
+            if (!threadIdx.x) {
+                store_f32_as_scalar(out, dst_dt, row,
+                                    static_cast<float>(spec.op == HE_SUM ? sum : sum / double(cols)));
+            }
+        } else if (spec.op == HE_REDUCE_PROD) {
+            double local = 1.0;
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
+                local *= static_cast<double>(dec(x[start + j * inner]));
+            }
+            const double prod = combine_block_op(
+                local, 1.0, dscratch, [](double a, double b) { return a * b; });
+            if (!threadIdx.x) store_f32_as_scalar(out, dst_dt, row, static_cast<float>(prod));
+        } else if (spec.op == HE_REDUCE_MAX || spec.op == HE_REDUCE_MIN) {
+            const bool is_max = (spec.op == HE_REDUCE_MAX);
+            OptFloat local{0.0f, 0};
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
+                local = combine_minmax(local, OptFloat{dec(x[start + j * inner]), 1}, is_max);
+            }
+            const OptFloat res = combine_block_op(
+                local, OptFloat{0.0f, 0}, mscratch,
+                [is_max](OptFloat a, OptFloat b) { return combine_minmax(a, b, is_max); });
+            if (!threadIdx.x) store_f32_as_scalar(out, dst_dt, row, res.val);
+        } else {
+            const bool is_max = (spec.op == HE_ARGMAX);
+            ArgPair local{0.0f, 0, 0};
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
+                local = combine_arg(local, ArgPair{dec(x[start + j * inner]), j, 1}, is_max);
+            }
+            const ArgPair res = combine_block_op(
+                local, ArgPair{0.0f, 0, 0}, ascratch,
+                [is_max](ArgPair a, ArgPair b) { return combine_arg(a, b, is_max); });
+            if (!threadIdx.x) store_u64_as_scalar(out, dst_dt, row, res.idx);
+        }
+    }
+}
+
+// Native exact integer reductions for I64/I32/I16/I8/U64/U32/U16/U8/BOOL (zero f32 truncation).
+__global__ void reduce_int_kernel(HemeSpec spec, uint32_t src_dt, uint32_t dst_dt,
+                                  const void * __restrict__ x, void * __restrict__ out) {
+    const uint64_t cols = spec.cols, inner = spec.inner;
+    const bool use_unsigned = is_unsigned_int_dtype(src_dt);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t row = tid; row < spec.count; row += stride) {
+        const uint64_t start = inner == 1 ? (row * cols) : row_start(spec, row);
+        if (use_unsigned) {
+            if (spec.op == HE_SUM || spec.op == HE_MEAN) {
+                uint64_t acc = 0ULL;
+                for (uint64_t j = 0; j < cols; ++j) acc += load_scalar_as_u64(x, src_dt, start + j * inner);
+                store_u64_as_scalar(out, dst_dt, row, spec.op == HE_SUM ? acc : (acc / cols));
+            } else if (spec.op == HE_REDUCE_PROD) {
+                uint64_t acc = 1ULL;
+                for (uint64_t j = 0; j < cols; ++j) acc *= load_scalar_as_u64(x, src_dt, start + j * inner);
+                store_u64_as_scalar(out, dst_dt, row, acc);
+            } else {
+                const bool is_max = (spec.op == HE_REDUCE_MAX || spec.op == HE_ARGMAX);
+                uint64_t best = load_scalar_as_u64(x, src_dt, start);
+                uint64_t best_idx = 0ULL;
+                for (uint64_t j = 1; j < cols; ++j) {
+                    const uint64_t v = load_scalar_as_u64(x, src_dt, start + j * inner);
+                    if (is_max ? (v > best) : (v < best)) { best = v; best_idx = j; }
+                }
+                store_u64_as_scalar(out, dst_dt, row,
+                                    (spec.op == HE_ARGMAX || spec.op == HE_ARGMIN) ? best_idx : best);
+            }
+        } else {
+            if (spec.op == HE_SUM || spec.op == HE_MEAN) {
+                int64_t acc = 0;
+                for (uint64_t j = 0; j < cols; ++j) {
+                    acc = static_cast<int64_t>(
+                        static_cast<uint64_t>(acc) +
+                        static_cast<uint64_t>(load_scalar_as_i64(x, src_dt, start + j * inner)));
+                }
+                store_i64_as_scalar(out, dst_dt, row,
+                                    spec.op == HE_SUM ? acc : (acc / static_cast<int64_t>(cols)));
+            } else if (spec.op == HE_REDUCE_PROD) {
+                int64_t acc = 1;
+                for (uint64_t j = 0; j < cols; ++j) {
+                    acc = static_cast<int64_t>(
+                        static_cast<uint64_t>(acc) *
+                        static_cast<uint64_t>(load_scalar_as_i64(x, src_dt, start + j * inner)));
+                }
+                store_i64_as_scalar(out, dst_dt, row, acc);
+            } else {
+                const bool is_max = (spec.op == HE_REDUCE_MAX || spec.op == HE_ARGMAX);
+                int64_t best = load_scalar_as_i64(x, src_dt, start);
+                uint64_t best_idx = 0ULL;
+                for (uint64_t j = 1; j < cols; ++j) {
+                    const int64_t v = load_scalar_as_i64(x, src_dt, start + j * inner);
+                    if (is_max ? (v > best) : (v < best)) { best = v; best_idx = j; }
+                }
+                if (spec.op == HE_ARGMAX || spec.op == HE_ARGMIN) {
+                    store_u64_as_scalar(out, dst_dt, row, best_idx);
+                } else {
+                    store_i64_as_scalar(out, dst_dt, row, best);
+                }
+            }
+        }
+    }
+}
+
 } // namespace heme

@@ -537,6 +537,129 @@ inline void launch_flash_attn_bwd(
     });
 }
 
+inline void launch_flash_attn_wmma_bwd(
+    cudaStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
+    uint32_t Dh, bool is_bf16, bool interleaved,
+    const uint16_t *Q, const uint16_t *K, const uint16_t *V,
+    const uint16_t *O, const uint16_t *dO,
+    const float *scale_ptr, const void *mask, uint32_t mask_rows,
+    const float *lse_in, float *lse_scratch, float *D_scratch,
+    uint16_t *dQ, uint16_t *dK, uint16_t *dV,
+    uint32_t mask_dtype = HE_DTYPE_F32) {
+    const float *lse_for_dkv = lse_in ? lse_in : lse_scratch;
+    dispatch_flash_cfg(Dh, interleaved, [&](auto dh_tag, auto il_tag) {
+        constexpr uint32_t D = decltype(dh_tag)::value;
+        constexpr bool IL = decltype(il_tag)::value;
+        constexpr unsigned W = (D == 256u) ? 1u : ((D == 128u) ? 2u : 4u);
+        const dim3 block(32, W);
+        const uint32_t tile_r = 16u * W;
+        const dim3 grid_dq(grid_size((Tq + tile_r - 1u) / tile_r), grid_size(Hq), grid_size(B));
+        const dim3 grid_dkv(grid_size((Tk + tile_r - 1u) / tile_r), grid_size(Hkv), grid_size(B));
+        if (is_bf16) {
+            flash_attn_wmma_bwd_dq_kernel<D, true, IL, W><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch, mask_dtype);
+            flash_attn_wmma_bwd_dkv_kernel<D, true, IL, W><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV, mask_dtype);
+        } else {
+            flash_attn_wmma_bwd_dq_kernel<D, false, IL, W><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
+                lse_in, dQ, lse_scratch, D_scratch, mask_dtype);
+            flash_attn_wmma_bwd_dkv_kernel<D, false, IL, W><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV, mask_dtype);
+        }
+    });
+}
+
+inline void launch_flash_attn_varlen_slot(
+    cudaStream_t stream, uint32_t num_seqs, uint32_t max_seqlen_q,
+    uint32_t Hq, uint32_t Hkv, uint32_t Dh, uint64_t total_k,
+    uint32_t q_dt, uint32_t kv_dt, uint32_t cu_dt, uint32_t out_dt,
+    const void *Q, const void *KV, const void *cu_both,
+    float scale, int32_t window_size, bool causal,
+    float dropout_p, uint64_t dropout_seed, void *O) {
+    if (q_dt == HE_DTYPE_F32 && kv_dt == HE_DTYPE_F32 && out_dt == HE_DTYPE_F32 &&
+        cu_dt == HE_DTYPE_I32 && (Dh == 32u || Dh == 64u || Dh == 128u || Dh == 256u)) {
+        const auto *cu32 = static_cast<const int32_t *>(cu_both);
+        const auto *kvf = static_cast<const float *>(KV);
+        const uint64_t kv_plane = total_k * Hkv * Dh;
+        launch_flash_attn_varlen_fwd(
+            stream, num_seqs, max_seqlen_q, Hq, Hkv, Dh,
+            cu32, cu32 + (num_seqs + 1u),
+            static_cast<const float *>(Q), kvf, kvf + kv_plane,
+            scale, window_size, causal, dropout_p, dropout_seed,
+            static_cast<float *>(O), nullptr);
+        return;
+    }
+    const unsigned threads = Dh <= 32u ? 32u : (Dh <= 128u ? 128u : 256u);
+    const dim3 grid(grid_size(max_seqlen_q), grid_size(Hq), grid_size(num_seqs));
+    flash_attn_varlen_generic_kernel<<<grid, threads, 0, stream>>>(
+        num_seqs, Hq, Hkv, Dh, total_k, q_dt, kv_dt, cu_dt, out_dt,
+        Q, KV, cu_both, scale, window_size, causal, dropout_p, dropout_seed, O);
+}
+
+inline void launch_flat_fp8(cudaStream_t stream, uint64_t op, uint64_t count, FlatMode mode,
+                            bool is_e5m2, const void *a, const void *b,
+                            uint32_t scalar_dtype, uint8_t *out) {
+    const unsigned blocks = grid_size((count + block_size - 1) / block_size);
+    if (is_e5m2) {
+        flat_map_fp8_kernel<true><<<blocks, block_size, 0, stream>>>(
+            op, count, mode, a, b, scalar_dtype, out);
+    } else {
+        flat_map_fp8_kernel<false><<<blocks, block_size, 0, stream>>>(
+            op, count, mode, a, b, scalar_dtype, out);
+    }
+}
+
+inline void launch_reduce_half(cudaStream_t stream, const HemeSpec &s, bool is_bf16,
+                               uint32_t dst_dt, const uint16_t *x, void *out) {
+    const unsigned threads = row_threads(s.count, s.cols);
+    if (is_bf16) {
+        reduce_half_kernel<true><<<grid_size(s.count), threads, 0, stream>>>(s, dst_dt, x, out);
+    } else {
+        reduce_half_kernel<false><<<grid_size(s.count), threads, 0, stream>>>(s, dst_dt, x, out);
+    }
+}
+
+inline int launch_fp8_dynamic_quant(
+    cudaStream_t stream, uint32_t src_dtype, uint32_t dst_fp8_dtype, uint64_t count,
+    const void *src, uint8_t *dst,
+    unsigned int *amax_bits, float *scale_dev, float *inv_scale_dev) {
+    HE_TRY(status(cudaMemsetAsync(amax_bits, 0, sizeof(unsigned int), stream)));
+    const uint64_t work4 = count >= 4 ? (count >> 2) : count;
+    const unsigned blocks = grid_size((work4 + block_size - 1) / block_size);
+    const float fmt_max = (dst_fp8_dtype == HE_DTYPE_F8_E5M2) ? 57344.0f : 448.0f;
+    fp8_amax_kernel<<<blocks, block_size, 0, stream>>>(src_dtype, count, src, amax_bits);
+    HE_TRY(status(cudaGetLastError()));
+    fp8_finalize_scale_kernel<<<1, 1, 0, stream>>>(amax_bits, fmt_max, scale_dev, inv_scale_dev);
+    HE_TRY(status(cudaGetLastError()));
+    fp8_cast_scaled_kernel<<<blocks, block_size, 0, stream>>>(
+        src_dtype, dst_fp8_dtype, count, src, scale_dev, dst);
+    return status(cudaGetLastError());
+}
+
+inline int launch_fp8_per_channel_quant(
+    cudaStream_t stream, uint32_t src_dtype, uint32_t dst_fp8_dtype,
+    uint64_t rows, uint64_t cols, const void *src, uint8_t *dst, float *row_inv_scales) {
+    const float fmt_max = (dst_fp8_dtype == HE_DTYPE_F8_E5M2) ? 57344.0f : 448.0f;
+    const unsigned threads = row_threads(rows, cols);
+    fp8_cast_per_channel_kernel<<<grid_size(rows), threads, 0, stream>>>(
+        src_dtype, dst_fp8_dtype, rows, cols, fmt_max, src, dst, row_inv_scales);
+    return status(cudaGetLastError());
+}
+
+inline int launch_fp8_apply_channel_scales(
+    cudaStream_t stream, uint64_t rows, uint64_t cols,
+    const float *row_inv_a, const float *col_inv_b, uint32_t out_dtype, void *out) {
+    const uint64_t total = rows * cols;
+    const unsigned blocks = grid_size((total + block_size - 1) / block_size);
+    fp8_apply_channel_scales_kernel<<<blocks, block_size, 0, stream>>>(
+        rows, cols, row_inv_a, col_inv_b, out_dtype, out);
+    return status(cudaGetLastError());
+}
+
 inline void launch_conv3d(
     cudaStream_t stream, const Conv3dParams &p,
     const void *x, const void *weight, const void *bias, void *out) {
@@ -865,6 +988,14 @@ inline int launch_cast(
     } else if (src_dtype == HE_DTYPE_F8_E5M2 && dst_dtype == HE_DTYPE_F32) {
         f8_e5m2_to_f32_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const uint8_t *>(src), static_cast<float *>(dst));
+    } else if (src_dtype == HE_DTYPE_F64 || dst_dtype == HE_DTYPE_F64 ||
+               src_dtype == HE_DTYPE_I64 || dst_dtype == HE_DTYPE_I64 ||
+               src_dtype == HE_DTYPE_U64 || dst_dtype == HE_DTYPE_U64 ||
+               src_dtype == HE_DTYPE_I32 || dst_dtype == HE_DTYPE_I32 ||
+               src_dtype == HE_DTYPE_U32 || dst_dtype == HE_DTYPE_U32 ||
+               src_dtype == HE_DTYPE_I16 || dst_dtype == HE_DTYPE_I16 ||
+               src_dtype == HE_DTYPE_U16 || dst_dtype == HE_DTYPE_U16) {
+        cast_exact_64_kernel<<<blocks, block_size, 0, stream>>>(src_dtype, dst_dtype, count, src, dst);
     } else {
         cast_scalar_kernel<<<blocks, block_size, 0, stream>>>(src_dtype, dst_dtype, count, src, dst);
     }
