@@ -329,8 +329,11 @@ pub fn TensorView.contiguous(v: TensorView) -> Tensor {
         return Tensor { dims: v.dims.clone(), values }
     }
     let values = Vec.filled(n, 0.0f32)
-    gather_rows_strided(
-        v.storage, v.offset, v.dims.view_of(), v.strides.view_of(), mut values.view_of_mut(),
+    gather_into(
+        v.storage[v.offset..v.storage.len()],
+        v.dims.view_of(),
+        v.strides.view_of(),
+        mut values.view_of_mut(),
     )
     Tensor { dims: v.dims.clone(), values }
 }
@@ -585,7 +588,9 @@ priv fn vw_reduce_all(v: TensorView, op: Reduction) -> Tensor {
             let best = v.storage[v.offset]
             for row in 0..rows {
                 let base = v.offset + source_index(row, dims[0..last], strides[0..last])
-                if s_last == 0 {
+                if s_last == 1 {
+                    best = f32_max_nan(best, max_contiguous_f32(v.storage[base..base + width]))
+                } else if s_last == 0 {
                     best = f32_max_nan(best, v.storage[base])
                 } else {
                     for j in 0..width { best = f32_max_nan(best, v.storage[base + j * s_last]) }
@@ -597,7 +602,9 @@ priv fn vw_reduce_all(v: TensorView, op: Reduction) -> Tensor {
             let best = v.storage[v.offset]
             for row in 0..rows {
                 let base = v.offset + source_index(row, dims[0..last], strides[0..last])
-                if s_last == 0 {
+                if s_last == 1 {
+                    best = f32_min_nan(best, min_contiguous_f32(v.storage[base..base + width]))
+                } else if s_last == 0 {
                     best = f32_min_nan(best, v.storage[base])
                 } else {
                     for j in 0..width { best = f32_min_nan(best, v.storage[base + j * s_last]) }
@@ -660,6 +667,101 @@ pub fn TensorView.min_axis(v: TensorView, axis: u64) -> Tensor fails { Error } {
     v.reduce(axis, .Min)?
 }
 
+// SIMD strided A @ B^T (a_cs == 1, b_rs == 1, arbitrary a_rs / b_cs): 2x2-tiled AVX2 FMA.
+@inline(never)
+@overflow(wrap)
+priv fn vw_matmul_strided_nt(
+    a: [f32], a_base: u64, a_rs: u64,
+    b: [f32], b_base: u64, b_cs: u64,
+    mut out: [f32], c_base: u64,
+    m: u64, n: u64, k: u64,
+) {
+    let z = std.simd.f32x8.splat(0.0)
+    let k8 = k / 8
+    let k8_end = k8 * 8
+    let r: u64 = 0
+    while r + 2 <= m {
+        let a0 = a[a_base + r * a_rs..a_base + r * a_rs + k]
+        let a1 = a[a_base + (r + 1) * a_rs..a_base + (r + 1) * a_rs + k]
+        let c0 = c_base + r * n
+        let c1 = c0 + n
+        for c in 0..n {
+            let bc = b[b_base + c * b_cs..b_base + c * b_cs + k]
+            let v0 = z
+            let v1 = z
+            for q in 0..k8 {
+                let t = q * 8
+                let bv = std.simd.f32x8.load_slice(bc, t)
+                v0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a0, t), bv, v0)
+                v1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a1, t), bv, v1)
+            }
+            let s0 = std.simd.f32x8.reduce_add(v0)
+            let s1 = std.simd.f32x8.reduce_add(v1)
+            for t in k8_end..k {
+                let bv = bc[t]
+                s0 = std.f32.fma(a0[t], bv, s0)
+                s1 = std.f32.fma(a1[t], bv, s1)
+            }
+            out[c0 + c] = s0
+            out[c1 + c] = s1
+        }
+        r += 2
+    }
+    if r < m {
+        let a0 = a[a_base + r * a_rs..a_base + r * a_rs + k]
+        let c0 = c_base + r * n
+        for c in 0..n {
+            let bc = b[b_base + c * b_cs..b_base + c * b_cs + k]
+            let v0 = z
+            for q in 0..k8 {
+                let t = q * 8
+                v0 = std.simd.f32x8.fma(
+                    std.simd.f32x8.load_slice(a0, t),
+                    std.simd.f32x8.load_slice(bc, t),
+                    v0,
+                )
+            }
+            let s0 = std.simd.f32x8.reduce_add(v0)
+            for t in k8_end..k { s0 = std.f32.fma(a0[t], bc[t], s0) }
+            out[c0 + c] = s0
+        }
+    }
+}
+
+// SIMD strided A @ B (a_cs == 1, b_cs == 1, arbitrary a_rs / b_rs): AVX2 FMA ikj loop.
+@inline(never)
+@overflow(wrap)
+priv fn vw_matmul_strided_nn(
+    a: [f32], a_base: u64, a_rs: u64,
+    b: [f32], b_base: u64, b_rs: u64,
+    mut out: [f32], c_base: u64,
+    m: u64, n: u64, k: u64,
+) {
+    let n8 = n / 8
+    let n8_end = n8 * 8
+    for r in 0..m {
+        let ar = a[a_base + r * a_rs..a_base + r * a_rs + k]
+        let c_row = c_base + r * n
+        for t in 0..k {
+            let av = ar[t]
+            let av8 = std.simd.f32x8.splat(av)
+            let br = b[b_base + t * b_rs..b_base + t * b_rs + n]
+            for q in 0..n8 {
+                let c = q * 8
+                let cv = std.simd.f32x8.fma(
+                    av8,
+                    std.simd.f32x8.load_slice(br, c),
+                    std.simd.f32x8.load_slice(out, c_row + c),
+                )
+                std.simd.f32x8.store_slice(cv, mut out, c_row + c)
+            }
+            for c in n8_end..n {
+                out[c_row + c] = std.f32.fma(av, br[c], out[c_row + c])
+            }
+        }
+    }
+}
+
 /// Direct 2D and batched strided matrix multiplication (`[..., m, k] @ [..., k, n]`)
 /// operating directly on transposed, permuted, sliced, and broadcasted `TensorView`s
 /// without calling `.contiguous()`.
@@ -683,6 +785,11 @@ pub fn TensorView.matmul(a: TensorView, b: TensorView) -> Tensor fails { Error }
     let b_rs = b.strides[right_rank]
     let b_cs = if p.right_vector { 0 } else { b.strides[b.dims.len() - 1] }
 
+    let dense_a_nn = a_cs == 1 && (m == 1 || a_rs == k)
+    let dense_a_tn = a_rs == 1 && (k == 1 || a_cs == m)
+    let dense_b_nn = b_cs == 1 && (k == 1 || b_rs == n)
+    let dense_b_nt = b_rs == 1 && (n == 1 || b_cs == k)
+
     let values = Vec.filled(total, 0.0f32)
     let out = values.view_of_mut()
     let bd_view = batch_dims.view_of()
@@ -694,33 +801,51 @@ pub fn TensorView.matmul(a: TensorView, b: TensorView) -> Tensor fails { Error }
         let b_base = b.offset + if batches == 1 { 0 } else { source_index(bi, bd_view, bb_view) }
         let c_base = bi * mn
 
-        if a_cs == 1 && b_rs == 1 {
-            // Fast path for A @ B^T style views where both inner K slices are contiguous.
-            for r in 0..m {
-                let a_row = a_base + r * a_rs
-                let c_row = c_base + r * n
-                for c in 0..n {
-                    let b_col = b_base + c * b_cs
-                    let acc: f64 = 0.0
-                    for t in 0..k {
-                        acc += a.storage[a_row + t].to_f64() * b.storage[b_col + t].to_f64()
-                    }
-                    out[c_row + c] = acc.to_f32()
-                }
+        if dense_a_nn && dense_b_nn {
+            let as_ = a.storage[a_base..a_base + m * k]
+            let bs_ = b.storage[b_base..b_base + k * n]
+            if n >= 8 {
+                dense_product(as_, bs_, mut out[c_base..c_base + mn], m, n, k)
+            } else if n >= 4 {
+                narrow_product(as_, bs_, mut out[c_base..c_base + mn], m, n, k)
+            } else if n == 1 {
+                gemv_n1(as_, bs_, mut out[c_base..c_base + mn], m, k)
+            } else {
+                gemm_n2_n3(as_, bs_, mut out[c_base..c_base + mn], m, n, k)
             }
+        } else if dense_a_nn && dense_b_nt && n >= 8 {
+            dense_product_nt(
+                a.storage[a_base..a_base + m * k],
+                b.storage[b_base..b_base + n * k],
+                mut out[c_base..c_base + mn],
+                m, n, k,
+            )
+        } else if dense_a_nn && dense_b_nt && n == 1 {
+            gemv_n1(
+                a.storage[a_base..a_base + m * k],
+                b.storage[b_base..b_base + k],
+                mut out[c_base..c_base + mn],
+                m, k,
+            )
+        } else if dense_a_tn && dense_b_nn && n >= 8 {
+            dense_product_tn(
+                a.storage[a_base..a_base + k * m],
+                b.storage[b_base..b_base + k * n],
+                mut out[c_base..c_base + mn],
+                m, n, k,
+            )
+        } else if a_cs == 1 && b_rs == 1 {
+            vw_matmul_strided_nt(
+                a.storage, a_base, a_rs,
+                b.storage, b_base, b_cs,
+                mut out, c_base, m, n, k,
+            )
         } else if a_cs == 1 && b_cs == 1 {
-            // Cache-friendly row-major strided ikj loop.
-            for r in 0..m {
-                let a_row = a_base + r * a_rs
-                let c_row = c_base + r * n
-                for t in 0..k {
-                    let av = a.storage[a_row + t]
-                    let b_row = b_base + t * b_rs
-                    for c in 0..n {
-                        out[c_row + c] += av * b.storage[b_row + c]
-                    }
-                }
-            }
+            vw_matmul_strided_nn(
+                a.storage, a_base, a_rs,
+                b.storage, b_base, b_rs,
+                mut out, c_base, m, n, k,
+            )
         } else {
             // Fully general arbitrary-stride 2D matmul.
             for r in 0..m {
